@@ -25,6 +25,7 @@
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_device_operation.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_ksplit.hpp"
+#include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_columns.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_lanes.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_padgrid.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_placement.hpp"
@@ -269,6 +270,7 @@ tt::tt_metal::MemoryConfig plan_output_memory_config(const Plan& plan, const tt:
         case PlanKind::Ksplit: return ksplit_output_memory_config(plan);
         case PlanKind::Lanes: return lanes_output_memory_config(plan);
         case PlanKind::Spans: return spans_output_memory_config(plan);
+        case PlanKind::Columns: return columns_output_memory_config(plan);
         case PlanKind::Base:
         case PlanKind::NeoChannels:
         case PlanKind::Planes: break;
@@ -934,6 +936,8 @@ std::optional<Conv2dCodegenResult> run_plan(const Conv2dCall& c, const Plan& pla
     const bool lanes = plan.kind == PlanKind::Lanes;
     // regime SPANS in place: a row-major input on the device, the output on its shards' cores
     const bool spans = plan.kind == PlanKind::Spans;
+    // regime COLUMNS: a tiled input on the device, the output on its shards
+    const bool columns = plan.kind == PlanKind::Columns;
 
     auto* device = call_device(c);
     const auto grid = device->compute_with_storage_grid_size();
@@ -961,10 +965,10 @@ std::optional<Conv2dCodegenResult> run_plan(const Conv2dCall& c, const Plan& pla
              static_cast<std::uint32_t>(c.out_channels)}),
         tt::tt_metal::TensorLayout(c.input.dtype(), tt::tt_metal::PageConfig(Layout::TILE), out_memory));
     Tensor output = ttnn::create_device_tensor(out_spec, device);
-    // A LanesPlan's or a SpansPlan's store, for the call: allocated after the output, freed after the dispatch, it
-    // leaves no hole. It is a tensor on every core, so it needs a free block of its size beside what L1 holds with the
-    // output there; where L1 has none, or a SpansPlan's input and store lie too low for the unpackers' descriptors, the
-    // plan cannot run.
+    // A LanesPlan's, a SpansPlan's or a ColumnsPlan's store, for the call: allocated after the output, freed after
+    // the dispatch, it leaves no hole. It is a tensor on every core, so it needs a free block of its size beside what
+    // L1 holds with the output there; where L1 has none, or a SpansPlan's input and store lie too low for the
+    // unpackers' descriptors, the plan cannot run.
     std::optional<Tensor> store;
     if (lanes) {
         if (!l1_has_a_free_block_of(plan.lanes_store_tiles() * plan.geo.tile_bytes, device)) {
@@ -991,8 +995,16 @@ std::optional<Conv2dCodegenResult> run_plan(const Conv2dCall& c, const Plan& pla
             return std::nullopt;
         }
     }
-    // The plan's program must end below the lowest tensor in L1 as L1 is at the dispatch: with the output there (and a
-    // LanesPlan's or a SpansPlan's store), and then with the op's copy of a host input.
+    if (columns) {
+        if (!l1_has_a_free_block_of(plan.columns_store_tiles() * plan.geo.tile_bytes, device)) {
+            no_room = no_free_block_of(plan.columns_store_tiles() * plan.geo.tile_bytes, device);
+            output.deallocate(true);
+            return std::nullopt;
+        }
+        store = ttnn::create_device_tensor(columns_store_spec(plan, grid, c.input.dtype()), device);
+    }
+    // The plan's program must end below the lowest tensor in L1 as L1 is at the dispatch: with the output there (and
+    // a LanesPlan's, a SpansPlan's or a ColumnsPlan's store), and then with the op's copy of a host input.
     if (!fits_below_l1_tensors(plan, device)) {
         no_room = no_room_below_l1_tensors(plan, device);
         if (store) {

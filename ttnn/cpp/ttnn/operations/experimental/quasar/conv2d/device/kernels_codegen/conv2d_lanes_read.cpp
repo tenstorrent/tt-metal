@@ -17,6 +17,8 @@
 // before it has streamed the last one out; with one in flight it is asked only after the data has landed here.
 // A lane (one of two streams) is one bank's: its reader has the shorter loop of one bank and one id.
 //
+// A column's reader (LANES_BANK_ROW_TILES, conv2d_lanes.hpp) reads its slice of the banks' tiles: every run lies
+// `bank_tile` tiles further on in its bank's tiles of the bias and of a K tile.
 
 #include <cstdint>
 
@@ -57,7 +59,12 @@ void kernel_main() {
     const LocalTensorAccessor<uint32_t> store_tensor(tensor::store);
     const uint32_t store = lanes::l1_address(store_tensor);
     static_assert(lanes::bias_bank_tile(0) == 0, "the first group's bias tiles are a bank's first");
+#ifdef LANES_BANK_ROW_TILES
+    // A column: its tiles of a bank's row, from the row's start.
+    const uint64_t column = static_cast<uint64_t>(get_arg(args::bank_tile)) * lanes::tile_bytes;
+#else
     constexpr uint64_t column = 0;
+#endif
 
     if constexpr (lanes::streams == lanes::num_banks) {
         // A lane: every slot is one run of the stream's own bank, all on one transaction id.

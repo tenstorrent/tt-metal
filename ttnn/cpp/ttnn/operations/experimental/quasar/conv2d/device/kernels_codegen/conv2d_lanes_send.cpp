@@ -20,6 +20,10 @@
 //     which is longer by the next group's rows;
 //   - at most `send_window` packets of the hart are unacknowledged, however fast the store fills.
 //
+// LANES_SEND_UNICAST (a column's sender, conv2d_lanes.hpp): each packet goes to every core of the rectangle as a
+// unicast write on the runtime's unicast write channel, instead of one multicast. A core's packets then follow one
+// another on one channel, so its marks arrive in the slots' order as a multicast's do; the window counts packets,
+// each acknowledged by every core.
 
 #include <cstdint>
 
@@ -66,6 +70,40 @@ void kernel_main() {
 
     // One packet of `bytes` from the store's `from` into `to` of the store of every core of the rectangle. Not
     // inlined: every packet of the hart runs this one copy.
+#ifdef LANES_SEND_UNICAST
+    // The store of each core of the rectangle (the sender itself is no destination): worked out once, a packet's
+    // place is an offset from it. The host counts a rectangle's cores as this loop does (`dests` of `rect`) and
+    // names the most of any rectangle of the kernel's senders, `send_most_dests`.
+    constexpr uint32_t kMostCores = 31;
+    static_assert(get_arg(args::send_most_dests) <= kMostCores, "a store's address for each core of a rectangle");
+    uint64_t core_store[kMostCores];
+    uint32_t cores = 0;
+    for (uint32_t y = sy; y <= ey; ++y) {
+        for (uint32_t x = sx; x <= ex; ++x) {
+            if (x != my_x[noc_index] || y != my_y[noc_index]) {
+                core_store[cores++] = get_noc_addr(x, y, store, noc_index);
+            }
+        }
+    }
+    // Runtime direct: Noc::async_write takes a channel only as an option of its own and no transaction id to count.
+    auto send = [&](uint32_t from, uint32_t to, uint32_t bytes) __attribute__((noinline)) {
+        for (uint32_t i = 0; i < cores; ++i) {
+            ncrisc_noc_fast_write<noc_mode, true>(
+                noc_index,
+                write_cmd_buf,
+                store + from,
+                core_store[i] + to,
+                bytes,
+                NOC_UNICAST_WRITE_VC,
+                false,  // one core
+                false,  // not linked
+                1,
+                true,
+                false,  // acknowledged
+                trid);
+        }
+    };
+#else
     // The rectangle's address of the store's start: a packet's place is an offset from it (the place in a core's L1
     // is the low part of the address). The send holds what it needs by value: between two marks it is the hart's
     // whole round.
@@ -86,6 +124,7 @@ void kernel_main() {
             false,  // acknowledged
             trid);
     };
+#endif
     const uint32_t most_unacknowledged = (window - 1) * dests;
     for (uint32_t slot = 0; slot < lanes::slots; ++slot) {
         const uint32_t mark = lanes::mark_at(stream, slot);

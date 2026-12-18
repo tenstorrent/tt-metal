@@ -6,13 +6,15 @@
 
 // The plan rule of the codegen conv2d (plan_of and the plan rules it calls). It decides which design a call gets and
 // every field of its plan: the base design (regimes WS2D, BAND, UNBAND, TAPS and its spans: PlanKind::Base), PADGRID
-// (PlanKind::Pad, with STAIR and BLOCKS, and its row pass for a tiled input), PLANES (PlanKind::Planes, with its wave),
-// NEO_CHANNELS (PlanKind::NeoChannels, with its head-first wave), KSPLIT (PlanKind::Ksplit: its K groups, the K slice's
-// geometry and the call's own), LANES (PlanKind::Lanes: the weights as two lanes the engines follow) and SPANS in place
-// (PlanKind::Spans). Each design's program is built by its factory (conv2d_codegen_program_factory.cpp,
+// (PlanKind::Pad, with STAIR and BLOCKS, and its row pass for a tiled input), PLANES (PlanKind::Planes, with its
+// wave), NEO_CHANNELS (PlanKind::NeoChannels, with its head-first wave), KSPLIT (PlanKind::Ksplit: its K groups, the
+// K slice's geometry and the call's own), LANES (PlanKind::Lanes: the weights as two lanes the engines follow),
+// SPANS in place (PlanKind::Spans) and COLUMNS (PlanKind::Columns: the output's channel tiles dealt to the grid's
+// columns, a weight stream each). Each design's program is built by its factory (conv2d_codegen_program_factory.cpp,
 // conv2d_codegen_padgrid.cpp, conv2d_codegen_planes.cpp, conv2d_codegen_neo_channels.cpp, conv2d_codegen_ksplit.cpp,
 // conv2d_codegen_lanes.cpp and at stride 2 conv2d_codegen_lanes_s2.cpp and conv2d_codegen_lanes_s2p.cpp,
-// conv2d_codegen_spans.cpp).
+// conv2d_codegen_spans.cpp, conv2d_codegen_columns.cpp and at stride 2 conv2d_codegen_columns_s2.cpp, both over the
+// streams of conv2d_codegen_stream.cpp).
 //
 // Every quantity is a function of the call's static parameters (shapes, dtypes, layouts, placements, the device's
 // grid and its static L1 sizes). The arithmetic is in double precision, term by term in a fixed order, each operation
@@ -172,9 +174,57 @@ inline constexpr i64 kSpansSeamPieces = 8;
 inline constexpr i64 kSpansPacketTiles = 4;
 inline constexpr i64 kSpansMaxPackets = 7;
 inline constexpr i64 kSpansSlackSticks = 16;
-// The channel tiles of a unit of the holders' pass of every plan at stride 2, the LanesPlan's too (half of DEST:
+// COLUMNS: the grid its map is made for. Every core computes, a part of the padded tile-rows each, a part a grid
+// row; the cores of the last row are the columns' injectors too.
+inline constexpr i64 kColumnsGridX = 8;
+inline constexpr i64 kColumnsGridY = 4;
+// The slots whose reads a column's reader keeps in flight.
+inline constexpr i64 kColumnsReadWindow = 5;
+// The packets a column's sender keeps unacknowledged: multicast packets, and packets that are a unicast write.
+inline constexpr i64 kColumnsSendWindow = 4;
+inline constexpr i64 kColumnsUnicastSendWindow = 2;
+// The harts of a core that bring the real rows of its shard of the output home (the first of them gathers the band
+// before): every data-movement hart of a core that only computes (one fewer where the columns are relayed: the
+// relay's), and on an injector those its reader and sender leave.
+inline constexpr i64 kColumnsMoveThreads = 6;
+inline constexpr i64 kColumnsInjectorMoveThreads = 4;
+// The most sweeps of a column's engines along K (a pair of the column's channel tiles a sweep).
+inline constexpr i64 kColumnsMostSweeps = 2;
+// COLUMNS at stride 2: the most sweeps of a column's engines along K. A NEO counts the sweeps it has
+// packed in a field of a few bits (conv2d_lanes.hpp: lanes::packed_count_mask), and a column's slots are a sweep's
+// K tiles and bias for every sweep.
+inline constexpr i64 kColumnsStridedMostSweeps = 4;
+// COLUMNS, the 3x3 window at stride 2: the bands of a core's store (a parity class of the input each). And the
+// channel tiles of a unit of the holders' pass of every plan at stride 2, the LanesPlan's too (half of DEST:
 // device/kernels_codegen/conv2d_s2_pass.hpp).
+inline constexpr i64 kColumnsStridedBands = 4;
 inline constexpr i64 kColumnsPassUnitTiles = 8;
+// A slot's mark, and the most bytes of a slot's packet: a column of more channel tiles has more groups, not larger
+// packets (twice the firmware's packet, which the sender's hart sets its command buffer to: conv2d_lanes_send.cpp).
+inline constexpr i64 kColumnsMarkBytes = 64;
+inline constexpr i64 kColumnsPacketCap = 16384;
+// COLUMNS: how an injector's packets reach the other clusters of its column.
+//   Multicast        one multicast a packet, every column's injector on the runtime's multicast channel.
+//   Relay            a unicast write to the next cluster of the column alone, on the runtime's unicast write channel:
+//                    every cluster but the last sends a packet on to the next one once it is whole in its own store.
+// The relay is the plan's: a NIU sends a packet once whatever the column's length, and the stream takes no multicast
+// reservation.
+enum class ColumnsDelivery { Multicast, Relay };
+const char* columns_delivery_name(ColumnsDelivery delivery);
+inline constexpr ColumnsDelivery kColumnsDelivery = ColumnsDelivery::Relay;
+// COLUMNS: the real output rows go from the cores' stagings into the output's shards by reads: the core of each shard
+// reads its rows from the stagings, a column at a time as the columns pack. The stream's packets are then the only
+// writes of the program while engines still follow the stream's marks.
+// COLUMNS: the band down a CHAIN (device/kernels_codegen/conv2d_columns_store.hpp). The cores of a grid row hold the
+// same band. With a chain the cores of two columns side by side in the middle of the grid gather it from the
+// holders, each the head of a line of cores that goes outward along its row, and every other core copies it from
+// the core before it in its line, in blocks of about kColumnsChainBlockBytes of the band region. A core answers its
+// readers one at a time, so every core has one copier at most: a head gathers for one line.
+// The calls at stride 2 take their bands so (a band is what their engines wait for). The 3x3 window at stride 1
+// does not: its band is a fifth of its column's stream, and the stream's end is what its engines end on.
+inline constexpr i64 kColumnsChainHeadWest = 3;  // the head of the line that goes to column 0
+inline constexpr i64 kColumnsChainHeadEast = 4;  // the head of the line that goes to the grid's last column
+inline constexpr i64 kColumnsChainBlockBytes = 16384;
 
 enum class Source { Shard, L1, Dram };
 // Where the op puts an input that comes from the host: None for an input on the device.
@@ -265,7 +315,15 @@ struct Geometry {
 // the kept sticks into planes and the cores of the output's shards gather their rows of them and compute
 // (conv2d_codegen_lanes_s2.cpp), or (lanes_local, a 3x3 window) the cores of the input's shards compute and the
 // cores of the output's shards read their rows home (conv2d_codegen_lanes_s2p.cpp).
-enum class PlanKind { Base, NeoChannels, Ksplit, Planes, Pad, Lanes, Spans };
+// Columns (a 3x3 window at stride 1 with one zero of padding on a tiled input in L1, one tile-row a shard, whose
+// weights are far more than a cluster's interface takes while the DRAM's banks give them; and at stride 2 a 1x1 or
+// such a 3x3 window, columns_strided): the output's channel tiles are dealt to the grid's columns; the core of a
+// column in the grid's last row reads the column's weight tiles from both banks and sends them, K tile by K tile, to
+// the column's other cores; every core of the column computes a part of the output positions in one sweep along K
+// (at stride 1 its window tiles tilized from a padded band that it gathers from row-major copies of the input's
+// shards); the real output rows go from where they were computed into the output's shards (conv2d_codegen_columns.hpp,
+// conv2d_codegen_columns_s2.cpp).
+enum class PlanKind { Base, NeoChannels, Ksplit, Planes, Pad, Lanes, Spans, Columns };
 
 // SPANS in place: a cluster's tile-rows of the output and the input rows they read (counted over the whole input,
 // image after image): in_count rows from in_first, of which local_count from local_first are the cluster's own: they
@@ -394,6 +452,18 @@ struct Plan {
     i64 spans_rows = 0, spans_head = 0, spans_tail = 0;
     bool spans_staged = false;
     std::vector<std::pair<i64, i64>> spans_cores;
+    // COLUMNS: how an injector's packets reach its column (its reader's and sender's windows are lanes_read_window
+    // and lanes_send_window).
+    ColumnsDelivery columns_delivery = kColumnsDelivery;
+    // COLUMNS at stride 2. With a 1x1 window (columns_s2_choice) the tile-rows dealt to a column's clusters are the
+    // output's own (no padded grid), a holder's twin is the even sticks of its shard of the input, and a band is a
+    // stick a position (conv2d_codegen_columns_s2.cpp). With the 3x3 window (columns_window_s2_choice) the grid is
+    // the padded one of the output's positions, a twin both parities of a shard's sticks, and a core's store has
+    // four bands, a parity class of the input each (the 3x3 plan's program: conv2d_codegen_columns.cpp).
+    bool columns_strided = false;
+    // COLUMNS: the band comes down a chain along each grid row, in blocks of about kColumnsChainBlockBytes of the
+    // band region.
+    bool columns_chain = false;
 
     i64 C() const { return kCompute; }
     i64 n_b() const;
@@ -703,6 +773,51 @@ struct Plan {
     i64 spans_seam_sticks() const;
     i64 spans_store_tiles() const;
     i64 spans_under_sticks() const { return spans_staged ? 0 : spans_head * geo.w; }
+    // COLUMNS: the columns (g_n: the grid's) and the parts of the padded tile-rows a column's clusters take (g_m); a
+    // sweep's channel tiles, of each bank and of both (a pair), a column's sweeps and its channel tiles; the slots of
+    // its stream (a sweep's bias tiles and its tiles of every K tile, sweep after sweep, and the end mark's) and the
+    // stream's tiles of the store (the signal page and the slots, each a tile of room for its mark and a sweep's
+    // tiles); the padded tile-rows of the call and of the largest part; the band's, the staging's and the twin's
+    // tiles of the store, and the store's (the kernels' layout: conv2d_columns_store.hpp, conv2d_columns.hpp).
+    i64 columns_run_tiles() const { return 1; }
+    i64 columns_tiles() const { return kLanes * columns_run_tiles(); }
+    i64 columns_sweeps() const { return geo.n_t() / (columns_tiles() * g_n); }
+    i64 columns_column_tiles() const { return columns_sweeps() * columns_tiles(); }
+    i64 columns_slots() const { return columns_sweeps() * (geo.k_t() + 1) + 1; }
+    i64 columns_stream_tiles() const { return 1 + columns_slots() * (columns_tiles() + 1); }
+    i64 columns_tile_rows() const;
+    i64 columns_part_rows() const;
+    i64 columns_band_tiles() const;
+    i64 columns_stage_tiles() const { return columns_part_rows() * columns_column_tiles(); }
+    i64 columns_twin_tiles() const;
+    i64 columns_store_tiles() const {
+        return columns_stream_tiles() + columns_band_tiles() + columns_stage_tiles() + columns_twin_tiles();
+    }
+    // A chain's block of the band region, in sticks (0: no chain); the store shard of the core that a core of grid
+    // column x in grid row y copies its band from (-1: the core is a head, or there is no chain), and that of the
+    // core that copies from it (-1: none: the core is the last of its line).
+    i64 columns_chain_block_sticks() const {
+        return columns_chain ? std::max<i64>(1, kColumnsChainBlockBytes / geo.stick_bytes()) : 0;
+    }
+    i64 columns_chain_source(i64 x, i64 y) const {
+        if (!columns_chain || x == kColumnsChainHeadWest || x == kColumnsChainHeadEast) {
+            return -1;
+        }
+        return y * g_n + (x < kColumnsChainHeadWest ? x + 1 : x - 1);
+    }
+    i64 columns_chain_next(i64 x, i64 y) const {
+        if (!columns_chain || x == 0 || x == g_n - 1) {
+            return -1;
+        }
+        return y * g_n + (x <= kColumnsChainHeadWest ? x - 1 : x + 1);
+    }
+    // Where a core of grid column x starts its band, of `turns` of the way round it. Without a chain every core
+    // gathers and starts a column's share further round than its neighbour; with one a line's cores take the band's
+    // blocks in the line's order, the two lines half a band apart (a holder answers one reader at a time, and the
+    // lines' heads read the same twins).
+    i64 columns_band_turn(i64 x, i64 turns) const {
+        return !columns_chain ? x * turns / g_n : (x >= kColumnsChainHeadEast ? turns / 2 : 0);
+    }
     // The head-first wave: its shares in K tile-rows (PLANES: its own cut of the slice), their count, its DRAM readers
     // a group, and whether the plan's wave is the head-first one for N groups of `rects` rectangles each
     std::vector<i64> head_rows() const;
