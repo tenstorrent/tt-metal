@@ -171,18 +171,39 @@ def test_tiny_above_caps_native(device, M, th, B, odt):
     assert p >= 0.999, f"PCC {p:.5f} ({info})"
 
 
-# above the caps, what the tiny 1D / 2D do not take: a 16x32 call with a bias (retiled to 32x32, as before), an 8x32
-# call with a block-float weight (refused: tt-metal's 1D / 2D refuse it, its reuse config is the only one)
-def test_tiny_above_caps_bias_16_retiled(device):
-    M, K, N = 512, 2048, 1024
+# above the caps with a bias in the input's tiles (TINY2: fused by the tiny 2D / 1D, NAT7-3) and a block-float output
+# or activation (64 B-aligned slots, NAT7-1): native, nothing converted; an 8x32 call with a block-float weight: refused
+# (tt-metal's 1D / 2D refuse it, its reuse config is the only one)
+@pytest.mark.parametrize("th, M", [(16, 512), (16, 1024), (8, 256)])
+@pytest.mark.parametrize("bdt", ["bf16", "fp32"])
+def test_tiny_above_caps_bias_native(device, th, M, bdt):
+    K, N = 2048, 1024
     w = ttnn.from_torch(torch.randn(K, N) / math.sqrt(K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     a = ttnn.from_torch(torch.randn(1, 1, M, K) * 0.5, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
-                        tile=ttnn.Tile((16, 32)))
-    b = ttnn.from_torch(torch.randn(1, N), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
-                        tile=ttnn.Tile((16, 32)))
-    ref = ttnn.to_torch(a).float().reshape(M, K) @ ttnn.to_torch(w).float() + ttnn.to_torch(b).float().reshape(1, -1)[:, :N]
+                        tile=ttnn.Tile((th, 32)))
+    b = ttnn.from_torch(torch.randn(1, N), dtype=DT[bdt], layout=ttnn.TILE_LAYOUT, device=device, tile=ttnn.Tile((th, 32)))
+    ref = ttnn.to_torch(a).float().reshape(M, K) @ ttnn.to_torch(w).float() + ttnn.to_torch(b).float().reshape(-1, N)[:1]
     y = amm.linear(a, w, bias=b, dtype=ttnn.bfloat16, math_fidelity="HiFi4")
+    info = dict(amm.last_info(w) or {})
+    assert str(info.get("mode")) in ("1D", "2D") and list(y.tile.tile_shape) == [th, 32], (info, y.tile.tile_shape)
+    assert not info.get("io"), info.get("io")
     assert pcc(ttnn.to_torch(y).float().reshape(M, N), ref) >= 0.999
+
+
+@pytest.mark.parametrize("adt, odt, M", [("bf16", "bf8", 512), ("bf16", "bf4", 512), ("bf8", "bf16", 512),
+                                         ("bf4", "bf16", 1024), ("bf8", "bf8", 300), ("bf16", "bf8", 256)])
+def test_tiny16_bfp_2d_native(device, adt, odt, M):
+    K, N = 2048, 1024
+    w = ttnn.from_torch(torch.randn(K, N) / math.sqrt(K), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    a = ttnn.from_torch(torch.randn(1, 1, M, K) * 0.5, dtype=DT[adt], layout=ttnn.TILE_LAYOUT, device=device,
+                        tile=ttnn.Tile((16, 32)))
+    ref = ttnn.to_torch(a).float().reshape(M, K) @ ttnn.to_torch(w).float()
+    kw = {"plan": "2D"} if M <= 256 else {}
+    y = amm.matmul(a, w, dtype=DT[odt], math_fidelity="HiFi2", **kw)
+    info = dict(amm.last_info(w) or {})
+    assert str(info.get("mode")) == "2D" and y.dtype == DT[odt] and list(y.tile.tile_shape) == [16, 32], info
+    assert not info.get("io"), info.get("io")
+    assert pcc(ttnn.to_torch(y).float().reshape(M, N), ref) >= min(PCC[adt], PCC[odt]) - (0.01 if "bf4" in (adt, odt) else 0)
 
 
 def test_tiny8_above_caps_bfp_weight_refused(device):
