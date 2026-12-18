@@ -18,8 +18,9 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 16:16 | Router accumulation | 0.10 | 0.07 | Three 24-tile dot products with an FP32 SFPU sum reproduced both near ties at visits 18 and 23. Removed the experiment and retained all acceptance checks. |
 | 16:20 | Attribute numerical differences | 0.10 | 0.04 | 75c913454f9 added packed CPU arithmetic at the device-selected expert IDs. Tested at a0bbd34910. Matched-choice rank relative error was 0.00185–0.00207 for visits 18, 23 and 47. The independent choice checks still failed on the same two near ties. |
 | 16:40 | Profile and split DRAM readers | 0.22 | 0.15 | f02957a74d6, opt-in only. Gate and up reads on the writer for 2–4 worker rows reduced median worker time from 97.8 to 91.5–93.0 µs at B1. At B16, two rows reduced visits 0 and 5 from 686.62/582.22 to 623.00/532.52 µs. Outputs identical across all tested variants. |
-| 16:52 | Trim final decoder expert wave | 0.10 | active | Skip unused gate/up and down stripes for the last incomplete group. |
-| 16:50 | Match decoder expert sums | 0.16 | active | Gather current FP32 partial before each expert contribution and scatter updated values. |
+| 17:00 | Expert accuracy attribution on CPU | 0.12 | active | Compare outer scales in FP32 and two-term BF16 representations against selected experts from micro_fp32. |
+| 16:52 | Trim final decoder expert wave | 0.10 | 0.14 | 7d503b4ddd0 omitted unused experts. Across 5 visits, three rows of gate/up on the writer lowered B1/B3/B16 median worker times from 97.77/298.92/577.56 µs to 88.26/222.82/500.52 µs. 60 probes passed with identical overlaps. |
+| 16:50 | Match decoder expert sums | 0.16 | 0.15 | 076a3f21922 gathered the FP32 partial before each expert. First 32 rows on all 4 ranks now agree bitwise with decoder on 25 cases over five visits. Full shared prefixes agree at all lengths. 2048 tokens took 10.58 ms vs 10.38 ms on visit 5. Independent CPU routing discrepancies persist at visits 18 and 23. |
 
 ### Device results on 8f3296e606b
 
