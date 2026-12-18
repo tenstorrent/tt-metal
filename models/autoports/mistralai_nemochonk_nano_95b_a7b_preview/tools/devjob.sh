@@ -43,8 +43,11 @@ fi
 START=$(date -u +%FT%TZ)
 echo "[devjob] start $NAME at $START commit $COMMIT lane $LANE log $LOG" >&2
 # never start on busy boards (someone else's process)
-if lsof $NODES >/dev/null 2>&1; then
-  echo "[devjob] boards busy:" >&2; lsof $NODES >&2
+# holders of the device nodes: lsof takes minutes on this host (k3s/weka mounts), a /proc scan takes ~0.1 s
+holders() { local pat; for n in $NODES; do pat="$pat -o -lname $n"; done
+  find /proc/[0-9]*/fd -maxdepth 1 \( ${pat# -o } \) 2>/dev/null | cut -d/ -f3 | sort -u; }
+if [ -n "$(holders)" ]; then
+  echo "[devjob] boards busy:" >&2; for p in $(holders); do ps -o pid,user,args -p $p | tail -1 >&2; done
   echo "$NAME $COMMIT $START $(date -u +%FT%TZ) rc=BUSY $LOG" >> "$JOBLOG"; exit 75
 fi
 PYTHONUNBUFFERED=1 setsid bash -c "$(printf '%q ' "$@")" > "$LOG" 2>&1 &
@@ -77,7 +80,7 @@ case "$RC" in timeout|stall) UNCLEAN=1;; esac
 grep -q "TT_THROW\|TT_FATAL\|Segmentation fault\|core dumped" "$LOG" && UNCLEAN=1
 if [ "$UNCLEAN" = 1 ]; then
   # wait for our processes to release the boards
-  for i in $(seq 1 30); do lsof -u "$USER" $NODES >/dev/null 2>&1 || break; sleep 2; done
+  for i in $(seq 1 30); do [ -n "$(holders)" ] || break; sleep 2; done
   if true; then
     echo "[devjob] unclean exit (rc=$RC): tt-smi -r, wait 60 s" | tee -a "$LOG" >&2
     if [ "$LANE" = all ]; then tt-smi -r >> "$LOG" 2>&1; else TT_VISIBLE_DEVICES=$TT_VISIBLE_DEVICES tt-smi -r >> "$LOG" 2>&1; fi
