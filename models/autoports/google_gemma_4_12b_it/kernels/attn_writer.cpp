@@ -223,6 +223,7 @@ void kernel_main() {
     auto push_users_before = [&](uint32_t nd) {
         while (red_next < BMAX && (P.npc[red_next] == 0 || P.bq[red_next] < nd)) {
             if (P.npc[red_next] != 0) {
+                free_pushed();  // this user's pieces may need blocks pushed earlier in this batch
                 push_user(red_next);
             }
             ++red_next;
@@ -334,10 +335,11 @@ void kernel_main() {
         const uint32_t head = red / RPH, part = red % RPH;
         for (; red_next < BMAX; ++red_next) {
             if (P.npc[red_next] != 0) {
-                push_user(red_next);
                 free_pushed();
+                push_user(red_next);
             }
         }
+        free_pushed();
         if (P.nblk == 0) {  // no active user: one zero block (zero output)
             zero_l1(ostk, 32 * RBR);
             cb_reserve_back(CB_MREF, 1);
