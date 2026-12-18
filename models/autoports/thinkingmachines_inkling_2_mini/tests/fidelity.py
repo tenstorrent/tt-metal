@@ -20,7 +20,13 @@ from ..tt.decoder.graph import Backbone, Plan, cache_pages
 from ..tt.decoder.variants import VARIANTS
 from ..tt.roofline import VISITS
 
-PLANES = {"Q": "INK_LOW_QKV", "O": "INKLING_LOW_WO", "X": "INK_MOE_LOW_X", "A": "INK_MOE_LOW_A"}
+PLANES = {
+    "G": "INKLING_LOW_GATE",
+    "Q": "INK_LOW_QKV",
+    "O": "INKLING_LOW_WO",
+    "X": "INK_MOE_LOW_X",
+    "A": "INK_MOE_LOW_A",
+}
 
 
 def run(mesh, opts):

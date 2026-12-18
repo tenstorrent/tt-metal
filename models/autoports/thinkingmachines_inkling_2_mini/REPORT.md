@@ -1,4 +1,4 @@
-Current item: reduce redundant vector work in the prompt and decode controllers | started 2026-12-18 17:59:33 UTC | next: check precision sweeps and combine the live adapter | latest B1 32768 DRAM utilization: 45.04% at c0545647df2
+Current item: compare 32K output projection precision and coordinated prompt improvements | started 2026-12-18 18:04:49 UTC | next: decide production kernel selection and launch API checks | latest B1 32768 DRAM utilization: 45.39% at 87ec43e484f QO
 
 # Inkling 2 Mini on QB2
 
@@ -13,29 +13,29 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 17:56:42 UTC
+## Run cost at 2026-12-18 18:04:50 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$254.7977 API-equivalent · 480,913,120 tokens
+$264.7098 API-equivalent · 496,744,228 tokens
 
-2.5698 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+2.7053 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 475370711 | 471697484 | 0 | 894374 | 476265085 | 253.8398 | 12.5940 |
+| gpt-6.3-astra | 491160100 | 487233241 | 0 | 936093 | 492096193 | 263.7519 | 13.2608 |
 | gpt-6.2-sol | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| Total (elapsed) | 479990866 | 476203383 | 0 | 922254 | 480913120 | 254.7977 | 2.5698 |
+| Total (elapsed) | 495780255 | 491739140 | 0 | 963973 | 496744228 | 264.7098 | 2.7053 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 164158833 | 162615547 | 0 | 308592 | 164467425 | 89.7362 | 2.5698 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 114412940 | 113654688 | 0 | 242111 | 114655051 | 61.2123 | 2.5572 |
-| 01a289bf-de20-7943-88d3-07c960d5a0b2 | 106295225 | 105561100 | 0 | 170961 | 106466186 | 54.9359 | 2.5566 |
+| main | 171039997 | 169409643 | 0 | 326710 | 171366707 | 93.8751 | 2.7053 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 117928677 | 117076062 | 0 | 254282 | 118182959 | 63.8226 | 2.6980 |
+| 01a289bf-de20-7943-88d3-07c960d5a0b2 | 108063001 | 107269670 | 0 | 177200 | 108240201 | 56.3425 | 2.6739 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 90503713 | 89866149 | 0 | 172710 | 90676423 | 47.9554 | 2.3641 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 2.5463 |
-| Total (elapsed) | 479990866 | 476203383 | 0 | 922254 | 480913120 | 254.7977 | 2.5698 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 94128425 | 93477866 | 0 | 177901 | 94306326 | 49.7117 | 2.4980 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 2.6858 |
+| Total (elapsed) | 495780255 | 491739140 | 0 | 963973 | 496744228 | 264.7098 | 2.7053 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -96,8 +96,11 @@ $254.7977 API-equivalent · 480,913,120 tokens
 | multicast activation completion and specialize one-row packing | 2432883 | 2423909 | 0 | 3259 | 2436142 | 1.1717 | 0.0175 |
 | verify short-eval task manifests and images | 4302324 | 4283615 | 0 | 6076 | 4308400 | 2.1062 | 0.0288 |
 | send normalized controller pairs directly in matmul tile order | 10009550 | 9962312 | 0 | 12875 | 10022425 | 4.8778 | 0.0399 |
-| attribute prompt traffic and eval sampling from measured counters | 10884316 | 10785799 | 0 | 22954 | 10907270 | 6.0206 | 0.0618 |
-| Total (elapsed) | 479990866 | 476203383 | 0 | 922254 | 480913120 | 254.7977 | 2.5698 |
+| attribute prompt traffic and eval sampling from measured counters | 10884316 | 10785799 | 0 | 22954 | 10907270 | 6.0206 | 0.0619 |
+| stage hybrid adapter and 32K replay controls | 2921512 | 2792885 | 0 | 12157 | 2933669 | 2.6325 | 0.0476 |
+| reduce redundant vector work in the prompt and decode controllers | 11103082 | 10994854 | 0 | 26527 | 11129609 | 6.3248 | 0.0750 |
+| check attention gating precision and ordered expert reuse | 1764795 | 1748018 | 0 | 3035 | 1767830 | 0.9548 | 0.0128 |
+| Total (elapsed) | 495780255 | 491739140 | 0 | 963973 | 496744228 | 264.7098 | 2.7053 |
 
 <!-- /measured-costs -->
 
@@ -638,3 +641,78 @@ The full suffix, resumed 17+444 and serial teacher forcing yielded bit-identical
 At 49f5ff27fe2 all five visits matched with multicast release (0.006 h). B1 median gain 1.81 μs, range −6.41 to 7.72, B16 0.16 μs, range −3.81 to 8.24. Too noisy to select without a full trace.
 
 Estimate 0.10 h. In a single-block stripe, every token's query score cancels. Eliminate that dot product and aggregate 16 norms together, saving 15 of 16 reduction and inverse calls per 16-row stripe. The measured first-visit pipelined MLP bound is 1.15 ms per 2048. Expect ~0.5 ms per applicable stage. For multi-block stripes at B16 the measured products take 18.76 μs, mix 25.58 μs on a controlled visit. Store reduce results directly to their final scalar positions and reuse each coefficient for three vectors, expecting ~5 μs per branch or ~20 ms per 2048 across all visits.
+
+### Gate precision and ordered expert reuse
+
+Estimate 0.09 h + 0.05 device h. The input to the attention sigmoid also passes through BF16. Use its lower term (G) on fixed attention and rerun matched precision tests. At 5841ad1ad75 ten ordered wide probes and dynamic replay agreed with narrow. d320fefc1bd measured 32K local attention B1/B16 41.93/153.84 μs and global 134.10/1421.72 μs with grouped setup and low WO.
+
+3b29b0bb11f matched all 25 comparisons (0.009 h device), per-visit median savings 0.87, −2.49, 6.99, 24.85, 46.14 μs for 1/2/4/8/16 rows. Use direct tiles for at least four rows, preserving the original for the two smallest sizes. The B16 reduction projects to 1.107 ms across 24 visits. At e96d974349 ordered grouped S expertise with weight reuse and activation column relays measured 1.18–1.28 ms vs 2.11 at 128 and 6.70–6.87 vs 10.67 at 2048 on visits 0/5. Projected gain ~41 ms and ~185 ms over 48 visits, in addition to the residual overlap above. Exercise together under INK_WIDE_FAST. Probe low-input expert sharing for the correction variants.
+
+### Precision sweep with identical attention schedules
+
+87ec43e484f, 0.0364 device h. Each comparison covers 579 teacher-forced positions with 553 scored. S preserves the expert tensor scales but supplies one BF16 term for intermediate activations. Q/O/X/A supply a second term for the QKV, attention output, MLP input and weighted SwiGLU activations respectively. All variants use the same polynomial attention path, ordering, TP sum and scaling. More terms do not uniformly improve KL. The first 128 positions dominate the error. O achieved the best p95 and top-1 in this sweep. Compare with longer history and the most precise complete configuration before committing to a speed trade.
+
+| Terms | Mean KL | p95 KL | Top-1 % | First 128 mean | First 128 p95 | First 128 top-1 % |
+|---|---:|---:|---:|---:|---:|---:|
+| S | 0.01179 | 0.04057 | 96.20 | 0.02673 | 0.14321 | 92.19 |
+| QOXA | 0.01887 | 0.04861 | 96.56 | 0.06309 | 0.31496 | 92.97 |
+| QO | 0.02683 | 0.05024 | 96.02 | 0.09843 | 0.26134 | 90.62 |
+| XA | 0.02328 | 0.04984 | 96.38 | 0.05636 | 0.17759 | 91.41 |
+| X | 0.01404 | 0.05428 | 96.56 | 0.03492 | 0.19639 | 92.97 |
+| Q | 0.02542 | 0.05211 | 96.93 | 0.08391 | 0.20340 | 93.75 |
+| O | 0.01458 | 0.03280 | 97.47 | 0.04421 | 0.18558 | 94.53 |
+| QOX | 0.01577 | 0.03688 | 96.93 | 0.03118 | 0.16788 | 93.75 |
+
+Per group, measured / floor / excess in μs. Steps use the same B1/B16 cache geometry as the earlier decode sweep.
+
+S
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 11.1225 | 5.0086 | 45.03% |
+| 1 | 32,768 | 12.1324 | 5.6024 | 46.18% |
+| 16 | 128 | 43.8943 | 15.9282 | 36.29% |
+| 16 | 32,768 | 57.8918 | 25.5074 | 44.06% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 3241 / 1157 / 2084 | 1855 / 354 / 1500 | 1056 / 6 / 1051 | 4222 / 3041 / 1181 | 749 / 450 / 299 |
+| 1 | 32,768 | 3241 / 1157 / 2084 | 2859 / 948 / 1911 | 1126 / 6 / 1121 | 4226 / 3041 / 1185 | 680 / 450 / 230 |
+| 16 | 128 | 13809 / 1157 / 12652 | 5593 / 539 / 5054 | 4199 / 88 / 4112 | 19429 / 13695 / 5735 | 863 / 450 / 413 |
+| 16 | 32,768 | 13802 / 1157 / 12646 | 19560 / 10040 / 9520 | 3985 / 88 / 3897 | 19579 / 13772 / 5806 | 965 / 450 / 515 |
+
+QO
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 11.2989 | 5.0086 | 44.33% |
+| 1 | 32,768 | 12.3419 | 5.6024 | 45.39% |
+| 16 | 128 | 45.0063 | 15.9516 | 35.44% |
+| 16 | 32,768 | 58.8082 | 25.4141 | 43.22% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 3443 / 1157 / 2286 | 1848 / 354 / 1494 | 1062 / 6 / 1057 | 4204 / 3041 / 1163 | 741 / 450 / 291 |
+| 1 | 32,768 | 3440 / 1157 / 2283 | 2914 / 948 / 1965 | 1091 / 6 / 1085 | 4211 / 3041 / 1170 | 687 / 450 / 237 |
+| 16 | 128 | 14766 / 1157 / 13609 | 5753 / 539 / 5214 | 4156 / 88 / 4068 | 19501 / 13718 / 5783 | 832 / 450 / 381 |
+| 16 | 32,768 | 14760 / 1157 / 13604 | 19613 / 10040 / 9572 | 4223 / 88 / 4135 | 19342 / 13679 / 5663 | 870 / 450 / 420 |
+
+QOXA
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 11.7534 | 5.0086 | 42.61% |
+| 1 | 32,768 | 12.8163 | 5.6024 | 43.71% |
+| 16 | 128 | 50.7171 | 15.9127 | 31.38% |
+| 16 | 32,768 | 64.6543 | 25.4530 | 39.37% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 3752 / 1157 / 2595 | 1841 / 354 / 1487 | 1086 / 6 / 1080 | 4381 / 3041 / 1340 | 694 / 450 / 244 |
+| 1 | 32,768 | 3750 / 1157 / 2593 | 2871 / 948 / 1923 | 1095 / 6 / 1090 | 4376 / 3041 / 1335 | 723 / 450 / 273 |
+| 16 | 128 | 15704 / 1157 / 14547 | 5707 / 539 / 5168 | 4639 / 88 / 4551 | 23677 / 13679 / 9998 | 990 / 450 / 540 |
+| 16 | 32,768 | 15704 / 1157 / 14547 | 19698 / 10040 / 9658 | 4685 / 88 / 4597 | 23619 / 13718 / 9901 | 949 / 450 / 498 |
+
+S B1 32K at 12.1324 ms reduces the gap to 50% to 0.9276 ms. The TP vector and local synchronization changes collectively removed 0.305 ms relative to c0545647df2 at 32K. Differences in the union of active experts change the floor at B16.
+
+Estimate 0.07 h for the O long-context check with grouped attention setup, controller tiles, vector reuse, ordered experts and residual overlap. Expect the measured 128-token expert improvement to outweigh the extra output projection pass. Require equality between serial decoding, cold prefill and a branch inside the suffix.

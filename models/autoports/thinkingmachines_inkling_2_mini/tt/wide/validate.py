@@ -18,6 +18,7 @@ from ...reference.metrics import compare
 from ...reference.weights import Checkpoint
 from ...serving.launch import CHECKPOINT
 from ..decoder.graph import Backbone, cache_pages
+from ..decoder.variants import VARIANTS
 from ..decoder.weights import put
 from ..roofline import VISITS, fpu_s, prefill_macs
 from .graph import Prompt
@@ -146,7 +147,7 @@ if __name__ == "__main__":
     p.add_argument(
         "--variant",
         nargs="+",
-        choices=("INK_STRIPE_VECTOR", "INK_STRIPE_RATIONAL", "INK_MOE_LOW_X", "INK_MOE_LOW_A", "INKLING_POLY_EXP"),
+        choices=(*VARIANTS, "INK_WIDE_FAST"),
         default=(),
     )
     args = p.parse_args()
@@ -159,7 +160,7 @@ if __name__ == "__main__":
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=384 << 20
     )
     try:
-        model = Backbone(mesh, Checkpoint(CHECKPOINT), scaled=args.scaled)
+        model = Backbone(mesh, Checkpoint(CHECKPOINT), scaled=args.scaled, direct=True)
         kv = [cache_pages(mesh, (max(args.rows) + 127) // 128) for _ in VISITS]
         for rows in args.rows:
             point(model, kv, rows, args)
