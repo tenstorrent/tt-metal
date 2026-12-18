@@ -181,6 +181,7 @@ def run(
     share_startup,
     pilot_bins,
     handoff_tail,
+    balance_tail,
     local_pilot,
     aligned_loaders,
     key_masks,
@@ -390,6 +391,7 @@ def run(
         share_startup=share_startup,
         pilot_bins=pilot_bins,
         handoff_tail=handoff_tail,
+        balance_tail=balance_tail,
         local_pilot=local_pilot,
         aligned_loaders=aligned_loaders,
         key_masks=key_masks,
@@ -892,6 +894,7 @@ def check_case(mesh, args, ckpt, path):
                 a.share_startup,
                 a.pilot_bins,
                 a.handoff_tail,
+                a.balance_tail,
                 a.local_pilot,
                 a.aligned_loaders,
                 a.key_masks,
@@ -980,6 +983,7 @@ def main():
     parser.add_argument("--share-startup", action="store_true")
     parser.add_argument("--pilot-bins", action="store_true")
     parser.add_argument("--handoff-tail", action="store_true")
+    parser.add_argument("--balance-tail", action="store_true")
     parser.add_argument("--local-pilot", action="store_true")
     parser.add_argument("--aligned-loaders", action="store_true")
     parser.add_argument("--key-masks", action="store_true")

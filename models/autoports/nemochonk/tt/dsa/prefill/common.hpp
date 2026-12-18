@@ -186,6 +186,18 @@ constexpr uint32_t boundary(uint32_t count, uint32_t index) {
         return direct_mid(count);
     }
 #endif
+#ifdef BALANCE_TAIL
+    // At a long prefix, scoring the most recent keys produces more
+    // candidates. Move the two slowest streams' earlier pages to peers
+    // without changing key order. The largest boundary slope is 126/144,
+    // so a 16-page query window still defers at most 14 score pages.
+    static_assert(SHARDS == 6 && TOKENS == 512 && SAMPLE_THRESHOLD == 4 && PILOT_TAIL == 81920);
+    if (count > 524288 && index < SHARDS) {
+        const auto pages = (count + 31) / 32;
+        const auto skew = index <= 3 ? 3 * index : index + 1;
+        return (pages * 24 * index + (pages - 16384) * skew) / 144 * 32;
+    }
+#endif
     return index == SHARDS ? count : ((count + 31) / 32) * index / SHARDS * 32;
 }
 #ifdef SAMPLE_THRESHOLD

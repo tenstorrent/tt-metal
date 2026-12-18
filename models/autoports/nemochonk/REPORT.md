@@ -1,4 +1,4 @@
-Current item: Match seeded decode benchmark to server weights and verify index prefetch | Started 2026-12-18T19:30:06Z | Next: Profile long prompt attention and launch settings | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
+Current item: Balance contiguous index shards above 512K on captured prompts | Started 2026-12-18T19:33:42Z | Next: Check server steps with long concurrent prompts | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1904,3 +1904,11 @@ Bound and design 0.05 h estimated, 0.029 h elapsed. B16 HTTP 1797619490 averaged
 Estimate 0.11 h plus 0.10 h device. The MoE trial CLI can request BFP8_B W1 for B1 alone, retaining rounded BF16 for larger batches. The server also provides native BFP8_B reads at B16. Resolve the standalone generator through the same launcher and verify the layout on loaded layers. Hold the benchmark's original time series, independently seeded KV plus guard and replay-step storage, and serve separately. At B16 32768 the prior L5 7.69 µs index prefetch win would save 61.5 µs over eight layers. Compare the full model and saved expert IDs.
 
 19:31 UTC. Offline decode implementation 0.019 h. 188 CPU checks and seven image tests passed, the B16 launch plan resolves with native W1, protection, split expert layout and mixed GDP. Reserve one guard per user as in HTTP and verify the dimensions, storage and count of every split and attention layer. Keep the existing unmodified single guard for direct diagnostic commands.
+
+### Long attention balance
+
+19:33 UTC. 1797622135 12c1e392b8 (HTTP, protected native W1, shadow V, one plane) returned B1 128/4096/32768 TTFT 66.24/505.99/4308.31 ms and 150.43/146.88/142.13 tokens/s. B16 431.26/4404.59/37451.88 ms TTFT at 44.73/19.17/3.58 tokens/s per user including interleaved prompt steps. Full active intervals took 22.15/21.91/22.54 ms. No host decode or preemption. The 32768 result motivates scheduler work.
+
+Bound 0.05 h estimate, 0.028 h elapsed. 1797617615 prefix 811008, mean index 18.04 µs/query, scan 16.30, of which shared 12.64. HiFi4 tiled floor 1.47 and the last shard's NoC service bound 3.36 for ~3968 shared pages. On 7/8 layers the last scan finished on shard 5. Shard 3 was also consistently late, 14.6–16.2 vs 13.4–15.1 for 0–2. Transfer 6/144 of pages above 524288 out of shard 5 and 4/144 out of shard 3 to 0–2,4 in proportions 3/3/3/1. Preserve sorted non-overlapping ranges and all pilot and cutoff conditions. At 811008 shorten the last shard by ~373 pages (0.60–1.19 µs at half to full average tail cost), keep over 122880 in that shard to reuse its five pilot samples at the 81920 cutoff. Estimate 0.15 h engineering + 0.04 h replay.
+
+19:34 UTC. Prototype 0.017 h. C++ UBSan using common.hpp checked 3151872 shard intervals across every changed sequence length for contiguity, legal pilot reads, nonoverlap, available shared intervals, multicast pair alignment, final cutoff room and deferred score storage. Observed maximum lag 13 pages of 14. At window end 811520, shard widths 141216,141248,141248,127264,137248,123296.
