@@ -1989,21 +1989,30 @@ void kernel_main() {
         NL_cb_wait_front(cb_cm, 1);
         NL_cb_reserve_back(cb_cout, 8);
         NL_pack_reconfig_data_format(cb_cout);
-        for (uint32_t k = 0; k < 8; ++k) {
+        for (uint32_t k0 = 0; k0 < 8; k0 += 3) {  // 3 d tiles per DST round (+ the 1 / (U x ONES) tile)
+            const uint32_t n = (8 - k0 < 3) ? 8 - k0 : 3;
             NL_tile_regs_acquire();
             NL_reconfig_data_format(cb_stack, cb_m);
             NL_matmul_init(cb_m, cb_stack, 0);
-            NL_matmul_tiles(cb_m, cb_stack, 0, k, 0);
+            for (uint32_t j = 0; j < n; ++j) {
+                NL_matmul_tiles(cb_m, cb_stack, 0, k0 + j, j);
+            }
             NL_reconfig_data_format_srca(cb_cm);
             NL_copy_init(cb_cm);
-            NL_copy_tile(cb_cm, 0, 1);
+            NL_copy_tile(cb_cm, 0, 3);
             NL_mul_binary_tile_init();
-            NL_mul_binary_tile(0, 1, 0);
+            for (uint32_t j = 0; j < n; ++j) {
+                NL_mul_binary_tile(j, 3, j);
+            }
             MATH((ncf_sfpu::round_srcb_init()));
-            MATH((ncf_sfpu::round_srcb_tile(0)));
+            for (uint32_t j = 0; j < n; ++j) {
+                MATH((ncf_sfpu::round_srcb_tile(j)));
+            }
             NL_tile_regs_commit();
             NL_tile_regs_wait();
-            NL_pack_tile(0, cb_cout, k);
+            for (uint32_t j = 0; j < n; ++j) {
+                NL_pack_tile(j, cb_cout, k0 + j);
+            }
             NL_tile_regs_release();
         }
         NL_cb_push_back(cb_cout, 8);
