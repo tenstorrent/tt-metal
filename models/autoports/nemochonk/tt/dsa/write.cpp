@@ -19,7 +19,14 @@ void kernel_main() {
     Epoch epoch{};
     cb_reserve_back(RADIX, 1);
 #ifdef PHASE_TAGS
+#ifdef NEMO_BATCH_TAGS
+    static_assert(batch == 16 && HEADS == 16 && GROUPS == 4);
+    // The final tie-count exchange also uses semaphore 8. Its goal
+    // must include the row handshake in initialize_histograms().
+    epoch.row = SIDE;
+#else
     static_assert(batch == 1);
+#endif
     initialize_histograms(id, get_write_ptr(RADIX));
 #endif
 #ifdef TP_INDEX

@@ -1,4 +1,4 @@
-Current item: Refresh the stage, HTTP and cost checkpoints from captured evidence | Started 2026-12-18T19:45:38Z | Next: Combine pilot bins with striped long attention and profile 1M | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
+Current item: Hide B16 histogram barriers and combine key lookahead with the KV pipeline | Started 2026-12-18T19:48:42Z | Next: Validate 4x4 tagged selection and compare full B16 decode | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1968,3 +1968,11 @@ Bound 0.05 h estimate, 0.028 h elapsed. 1797617615 prefix 811008, mean index 18.
 19:46 UTC. Evidence refresh estimate 0.05 h, elapsed 0.021 h plus the upcoming prompt-route replay, estimated 0.04 h device. report_speed.py reproduces the totals for all ten generator measurements. 1797622135 recorded active users and decode expert IDs. The prompt floor calculator still needs matching T128 and T2048 expert counts. Replay these exact prompts with the same launcher settings before generating its detailed HTTP table.
 
 1797623013 L5 projection lead 0/1/2/3 at two passes 9628.9/9642.5/9635.3/9629.7 µs. L27 9644.5/9654.3/9658.9/9652.9. No gain, leave off. All 16 results exact.
+
+### 16-user attention
+
+19:48 UTC. 1797623099 B16 exact KV pipeline sweep. L5 at C32768/4096/2048 ran 312.491/214.300/189.302 µs for the control and 308.188/209.926/182.544 for all three changes, the fastest combination at all positions. The control spent a median 19.40 µs on the 4×4 histogram exchanges at 32768. Each round includes three signal exchanges after the payloads. Tag every counter with a phase bit and check receipt inside the existing sum, extending the B1 8×8 exchange to the four independent 4×4 groups. The 64 partial counts need 48 cycles per worker to receive at least 3×64 words at four per cycle, and at least 96 adds per phase over the two reductions. At seven rounds even one word/cycle and one add/cycle is ~1.50 µs before handshaking, inbox polling, L1 and routing overhead. The B1 tag measurements suggest 6–10 µs/layer recoverable. Estimate 0.18 h development, 0.06 h on device. Only use the single-wave, 16-user heads_bins geometry under its count bound.
+
+1797623200 direct multicast consumption 29.418 µs/query on the eight replayed 811008 prefixes. At 6.792 µs before the shared interval and 14.694 µs through the shared interval, behind striped and early-stream. Keep off.
+
+19:51 UTC. B16 phase tags implemented in 0.05 h. The initial CPU proof loop failed to reset the test tag between seeds. Restarting each matrix at its round's own tag verified all 264 count arrays, including 131072 identical digits and the post-round clear. 189 host and 7 image tests pass. Keep disabled pending exact replay.

@@ -3,7 +3,12 @@
 
 namespace dsa {
 // Up to seven digit rounds per selection, including saturated tails.
+#ifdef NEMO_BATCH_TAGS
+static_assert(N == 16 && SIDE == 4 && BINS == 16 && GROUPS == 4);
+static_assert(rounds(16) == 1);
+#else
 static_assert(N == 64 && SIDE == 8 && BINS == 8);
+#endif
 #ifdef TP_INDEX
 // A rank sees at most 262144 keys, or 262400 with one additional
 // padded table row of 32 pages. Two selections use up to 14 tags.
@@ -18,8 +23,8 @@ constexpr uint32_t COUNT_MASK = (1u << 18) - 1;
 constexpr uint32_t phase_bit(uint32_t round) { return 1u << (18 + round); }
 #endif
 inline void initialize_histograms(uint32_t id, uint32_t buf) {
-    // Clear any tags from an earlier launch before receivers are eligible
-    // for remote writes. Two dimensions give all 64 workers this guarantee.
+    // Clear stale tags before any remote phase writes. Two dimensions
+    // synchronize every worker within this query group.
     for (uint32_t i = 0; i < 3 * 64; ++i) {
         words(buf + 256)[i] = 0;
     }
@@ -132,6 +137,11 @@ inline void tagged_histogram(uint32_t id, uint32_t buf, Epoch& epoch) {
     send_phase<true, false>(id, buf, inbox);
 #ifdef TP_INDEX
     constexpr uint32_t shift = 0;
+#elif defined(NEMO_BATCH_TAGS)
+    // Four identical one-hot tags add into the next even bit.
+    // The sum of all counts stays below the first tag.
+    constexpr uint32_t shift = 2;
+    static_assert((1u << shift) == SIDE && phase_bit(6) <= (0xffffffffu >> (2 * shift)));
 #else
     constexpr uint32_t shift = 3;
 #endif

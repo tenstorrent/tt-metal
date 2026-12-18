@@ -65,6 +65,10 @@ def run(mesh, args):
                 layer.stage.log_key_vc = True
             layer.stage.key_vc = args.key_vc
             layer.stage.key_network = args.key_network
+            if args.kv_pipeline is not None:
+                layer.stage.kv_pipeline = args.kv_pipeline
+            if args.histogram is not None:
+                layer.stage.histogram = args.histogram
             if args.prefetch_keys is not None:
                 layer.stage.prefetch_keys = args.prefetch_keys
             if args.key_wave is not None:
@@ -403,6 +407,8 @@ def main():
     )
     p.add_argument("--server-weights", action="store_true", help="Apply and verify the HTTP worker's weight settings")
     p.add_argument("--trace-bytes", type=int, default=128000000)
+    p.add_argument("--kv-pipeline", type=int, choices=range(8), help="B16 heads_bins KV pipeline")
+    p.add_argument("--histogram", type=int, choices=range(5), help="B16 heads_bins histogram schedule")
     p.add_argument("--prefetch-keys", type=int, choices=range(17), help="B16 heads_bins index prefetch")
     p.add_argument("--key-wave", type=int, choices=(1, 2, 4))
     p.add_argument("--key-network", type=int, choices=range(8), default=0)
@@ -475,6 +481,10 @@ def main():
     p.add_argument("--contexts", type=int, nargs="+", default=[4096, 32768])
     ring_option(p)
     a = p.parse_args()
+    if (a.histogram is not None or a.kv_pipeline is not None) and (
+        a.batch != 16 or a.index_mode not in (None, "heads_bins")
+    ):
+        p.error("KV pipeline and histogram controls require --batch 16 and heads_bins")
     if a.prefetch_keys is not None and (a.batch != 16 or a.index_mode not in (None, "heads_bins")):
         p.error("Index key prefetch requires --batch 16 and heads_bins")
     if a.dsa_timing and not a.profile:

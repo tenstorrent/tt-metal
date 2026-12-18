@@ -260,6 +260,10 @@ def bind(
         cache_options.append(("LOCAL_RANGES", "1"))
     if filtered or batch_filter or local_filter:
         cache_options.append(("FILTER_INDEX", "1"))
+    if bins and histogram:
+        assert requested_index_mode == "heads_bins" and histogram in range(1, 5)
+        assert heads and batch == 16 and groups == 4 and table.shape[-1] * block_size <= 131072
+        cache_options.extend([("NEMO_BATCH_TAGS", "1"), ("PHASE_TAGS", "1"), ("HIST_SCHEDULE", str(histogram - 1))])
     if bins:
         cache_options.append(("DSA_BIN_RANGES", "1"))
     if tagged or stream:

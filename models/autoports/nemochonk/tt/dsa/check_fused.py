@@ -363,7 +363,7 @@ def main():
         default=[f"{Attention.single_depth},{Attention.single_credits}"],
         help="Projection depth,credits pairs. Credits 0 uses the original double buffer.",
     )
-    parser.add_argument("--histogram", nargs="+", type=int, choices=range(4), default=[Attention.histogram])
+    parser.add_argument("--histogram", nargs="+", type=int, choices=range(5), default=[Attention.histogram])
     parser.add_argument("--probability", type=int, nargs="+", choices=range(4), default=[Attention.probability])
     parser.add_argument("--kv-pipeline", type=int, nargs="+", choices=range(8), default=[0])
     parser.add_argument("--key-waves", type=int, nargs="+", choices=(1, 2, 4), default=[1])
@@ -404,6 +404,14 @@ def main():
         args.key_bursts[0] != 1 or args.batch != 1 or not (args.check_cache or args.check_packed_cache)
     ):
         parser.error("Key bursts require B1, KV publication checks, and a leading 1 KiB control")
+    if (
+        any(args.histogram)
+        and args.batch != 1
+        and (args.histogram[0] or args.modes != ["heads_bins"] or args.batch != 16 or not args.check_cache)
+    ):
+        parser.error("Use --histogram 0 N with --check-cache --modes heads_bins --batch 16")
+    if args.batch == 1 and 4 in args.histogram:
+        parser.error("Histogram schedule 4 requires batch 16")
     if any(args.ahead_pages) and (
         args.ahead_pages[0] or args.modes != ["all_digits"] or args.batch != 1 or not args.check_cache
     ):
