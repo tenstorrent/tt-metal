@@ -94,3 +94,20 @@ When host sampling is required, converting TP4 logits to the contiguous active v
 ## Full startup test
 
 Estimate 0.16 h plus queue to implement and run tests.hybrid_wide through tools/job.py with INKLING_FILTER_PARALLEL=1. It uses scaled direct weights and the S variant, seven dynamic widths from 32 to 2,048, the narrow prefill and five decode plans, and ten sampler traces. At 1M context capacity with the same static cache and trace reservation it checks DRAM and trace allocations. It then prefills 127 real input positions per user and compares async B4 and B8 outputs across a page-only refresh with three greedy host steps. The test defines its own offline generator configuration.
+
+At 3aa27256d62 tests.hybrid_wide passed from 18:04:50 to 18:06:06 UTC (75.85 s on hardware, elapsed 0.16 h including queue). The run used scaled direct weights and all 18 S flags enumerated in the script. All seven dynamic widths warmed and captured. Sizes below are cumulative bytes per chip, with the 512 MiB trace region reserved separately.
+
+| Stage | DRAM allocated | TRACE allocated |
+| --- | ---: | ---: |
+| Weights | 13,851,918,336 | 0 |
+| Shared KV | 27,843,198,976 | 0 |
+| Narrow prefill and B1/2/4/8/16 decode plans | 27,925,835,776 | 0 |
+| Wide plans and samplers | 28,498,629,632 | 0 |
+| Prefill warmup | 28,499,907,584 | 0 |
+| Decode and sampler warmup | 28,501,103,616 | 0 |
+| Narrow capture | 28,501,103,616 | 21,233,664 |
+| Wide capture | 28,501,103,616 | 53,936,128 |
+| All 10 sampler traces | 28,501,103,616 | 54,673,408 |
+| After replay | 28,501,103,616 | 54,673,408 |
+
+Remaining DRAM was 5,140,756,480 bytes with 642,594,560 contiguous per bank. Remaining trace space was 482,197,504 bytes. For both B4 and B8, the test filled 127 input tokens per active row with dynamic prefill, then compared three delayed token readbacks against the argmax of host logits at zero-based positions 127, 128 and 129. All 36 active tokens and every inactive slot matched through the page-only refresh at 128. The four shared rows produced the same token triples across both batch sizes. This is a capacity and feedback test with short histories. The ten CPU hybrid unit tests also passed.
