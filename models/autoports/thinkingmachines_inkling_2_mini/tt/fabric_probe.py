@@ -13,7 +13,7 @@ from .layer import kernel, workers
 from .platform_probe import traced_us
 
 
-def probe(mesh, rows, phases, repeats):
+def probe(mesh, rows, phases, repeats, stress):
     print(f"Building transport {rows=} {phases=}", flush=True)
     fabric = Fabric(mesh, rows, phases)
     coords, cores = workers(72)
@@ -64,6 +64,26 @@ def probe(mesh, rows, phases, repeats):
     verify()
     us = traced_us(mesh, launch, repeats=repeats)
     verify()
+    if stress:
+        # Reusing the same inputs can mask stale data on replay. Replace all
+        # ranks together and check every phase after each fresh transfer.
+        trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+        try:
+            launch()
+        finally:
+            ttnn.end_trace_capture(mesh, trace, cq_id=0)
+        try:
+            for _ in range(stress):
+                tiles.normal_(generator=rng)
+                expected = (tiles[0] + tiles[1]) + (tiles[2] + tiles[3])
+                host = ttnn.from_torch(
+                    tiles.reshape(-1, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper
+                )
+                ttnn.copy_host_to_device_tensor(host, x)
+                ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+                verify()
+        finally:
+            ttnn.release_trace(mesh, trace)
     print(f"{rows=} {phases=} {us:.3f} us/program with input read, FP32 copy, all-reduce, output write", flush=True)
 
 
@@ -72,12 +92,13 @@ if __name__ == "__main__":
     p.add_argument("--rows", nargs="+", type=int, default=[1, 16, 32])
     p.add_argument("--phases", type=int, default=2)
     p.add_argument("--repeats", type=int, default=64)
+    p.add_argument("--stress", type=int, default=4)
     args = p.parse_args()
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=33554432)
     try:
         for rows in args.rows:
-            probe(mesh, rows, args.phases, args.repeats)
+            probe(mesh, rows, args.phases, args.repeats, args.stress)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
