@@ -5,6 +5,8 @@ from pathlib import Path
 
 import ttnn
 
+from .. import cache
+
 KERNELS = Path(__file__).resolve().parent
 
 
@@ -29,7 +31,7 @@ def bind(
     tokens = projected.shape[-2] if tokens is None else tokens
     assert 0 < tokens <= min(projected.shape[-2], out.shape[-2])
     assert projected.shape[-1] == 2304 and out.shape[-1] == 1024
-    assert kv.shape[-1] == 512 and ik_cache.shape[-1] == 128
+    assert ik_cache.shape[-1] == 128
     assert block_size > 0 and pos.shape[-1] <= 512
     assert timing is None or (timing.shape[-1] == 16 and timing.shape[-2] >= tokens)
     assert selected is None or (selected.shape[-1] == 2048 and selected.shape[-2] >= tokens)
@@ -99,6 +101,7 @@ def bind(
     ]
     if params is not None:
         cbs.extend(cb(i, 1, 28 <= i <= 31) for i in range(24, 33))
+    cache_options = cache.configure(kv, cores, cbs, 16)
     tensors = [projected, pos, table, kv, ik_cache, out]
     ct = [
         tokens,
@@ -117,7 +120,12 @@ def bind(
 
     def kernel(name, args, config, grid=cores):
         return ttnn.KernelDescriptor(
-            kernel_source=str(KERNELS / name), core_ranges=grid, compile_time_args=ct, runtime_args=args, config=config
+            kernel_source=str(KERNELS / name),
+            defines=cache_options,
+            core_ranges=grid,
+            compile_time_args=ct,
+            runtime_args=args,
+            config=config,
         )
 
     cfg = ttnn.ComputeConfigDescriptor(

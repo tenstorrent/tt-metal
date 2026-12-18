@@ -6,6 +6,8 @@ from pathlib import Path
 
 import ttnn
 
+from . import cache
+
 KERNELS = Path(__file__).resolve().parent
 WORKERS = 64
 
@@ -42,8 +44,8 @@ def bind(
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
     pos and table are row-major int32 DRAM, one row of absolute positions and
-    one row per user respectively. kv and ik_cache are row-major BF16 DRAM,
-    one row per physical token. Inputs released by one sem 3 increment on the
+    one row per user respectively. ik_cache is row-major BF16 DRAM. kv is
+    either row-major BF16 per slot or one compressed tile per pair of slots. Inputs released by one sem 3 increment on the
     leader. Output ready after eight sem 4 increments on the boundary.
     """
     boundary = ttnn.CoreCoord(0, 1)
@@ -53,7 +55,7 @@ def bind(
     grid = mesh.compute_with_storage_grid_size()
     workers = [ttnn.CoreCoord(i, j) for j in range(grid.y) for i in range(grid.x) if (i, j) not in omit][:WORKERS]
     assert len(workers) == WORKERS
-    assert kv.shape[-1] == 512 and ik_cache.shape[-1] == 128
+    assert ik_cache.shape[-1] == 128
     assert table.shape[-2] >= batch and pos.shape[-1] >= batch
     assert 1 <= batch <= 16 and block_size > 0
     pos_bytes, table_bytes = pos.shape[-1] * 4, table.shape[-1] * 4
@@ -107,6 +109,7 @@ def bind(
         cb(43, 12 + (stripe * 8 + 2047) // 2048),
         cb(44, 1),
     ]
+    cache_options = cache.configure(kv, cores, cbs, 16)
     read_rt, write_rt, compute_rt = (ttnn.RuntimeArgs() for _ in range(3))
     tensors = (pos, table, kv, ik_cache)
     common = [packed(boundary), y, *peers]
@@ -132,6 +135,7 @@ def bind(
     def kernel(name, compile_args, runtime_args, config):
         return ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / name),
+            defines=cache_options,
             core_ranges=cores,
             compile_time_args=compile_args,
             runtime_args=runtime_args,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "io.hpp"
+#include "../cache_io.hpp"
 #include "norm_input.hpp"
 
 namespace pf {
@@ -29,9 +30,12 @@ void kernel_main() {
     const auto x = TensorAccessor(xa, get_arg_val<uint32_t>(1), 4608);
     const auto pos = TensorAccessor(pa, get_arg_val<uint32_t>(2), POS_BYTES);
     const auto table = TensorAccessor(ta, get_arg_val<uint32_t>(3), TABLE_BYTES);
-    const auto kv = TensorAccessor(ka, get_arg_val<uint32_t>(4), 1024);
+    const auto kv = TensorAccessor(ka, get_arg_val<uint32_t>(4), packed_kv::bytes);
     const auto ik = TensorAccessor(ia, get_arg_val<uint32_t>(5), 256);
 
+#ifdef BFP8_CACHE
+    cb_reserve_back(48, 1);
+#endif
     cb_reserve_back(INFO, 1);
     cb_reserve_back(TEMP, 1);
     cb_reserve_back(ONES, 1);
@@ -68,7 +72,11 @@ void kernel_main() {
         noc_async_read(src + 2048, tmp, 1024);
         noc_async_read(src + 4224, tmp + 1024, 256);
         noc_async_read_barrier();
+#ifdef BFP8_CACHE
+        packed_kv::store(kv, dst, tmp);
+#else
         noc_async_write(tmp, kv.get_noc_addr(dst), 1024);
+#endif
         if constexpr (KEY_NORM) {
             cb_reserve_back(27, 1);
             for (uint32_t offset = 0; offset < 2048; offset += 256) {
@@ -172,15 +180,19 @@ void kernel_main() {
             for (uint32_t pass = 0; pass < 2; ++pass) {
                 const auto bound = pass == 0 ? index_tiles(valid) * 32 : groups(count) * 256;
                 for (uint32_t k = 0; k < bound; k += 32) {
+                    const auto n = k >= valid ? 0 : (k + 32 <= valid ? 32 : valid - k);
+#ifdef BFP8_CACHE
+                    packed_kv::gather<256>(kv, [&](uint32_t j) { return physical[k + j]; }, n, pass);
+#else
                     cb_reserve_back(DATA, 8);
                     const auto dst = get_write_ptr(DATA);
-                    const auto n = k >= valid ? 0 : (k + 32 <= valid ? 32 : valid - k);
                     for (uint32_t j = 0; j < n; ++j) {
                         noc_async_read(kv.get_noc_addr(physical[k + j]) + pass * 512, dst + j * 512, 512);
                     }
                     zero(dst + n * 512, (32 - n) * 512);
                     noc_async_read_barrier();
                     cb_push_back(DATA, 8);
+#endif
                 }
             }
         }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "noc.hpp"
+#include "cache_io.hpp"
 
 void kernel_main() {
     using namespace dsa;
@@ -13,10 +14,13 @@ void kernel_main() {
     constexpr auto ia = TensorAccessorArgs<ka.next_compile_time_args_offset()>();
     const auto pos = TensorAccessor(pa, get_arg_val<uint32_t>(73), pos_bytes);
     const auto table = TensorAccessor(ta, get_arg_val<uint32_t>(74), table_bytes);
-    const auto cache = TensorAccessor(ka, get_arg_val<uint32_t>(75), 1024);
+    const auto cache = TensorAccessor(ka, get_arg_val<uint32_t>(75), packed_kv::bytes);
     const auto keys = TensorAccessor(ia, get_arg_val<uint32_t>(76), 256);
     const auto id = get_arg_val<uint32_t>(0);
     const auto bx = get_arg_val<uint32_t>(1);
+#ifdef BFP8_CACHE
+    cb_reserve_back(48, 1);
+#endif
     cb_reserve_back(SCRATCH, 1);
     const auto scratch = get_write_ptr(SCRATCH);
     noc_async_read(pos.get_noc_addr(0), scratch, pos_bytes);
@@ -75,10 +79,19 @@ void kernel_main() {
                 noc_async_read(at(bx, get_arg_val<uint32_t>(71) + b * stride), tmp + 1024, 256);
                 noc_async_read_barrier();
                 const auto slot = physical(absolute);
+#ifdef BFP8_CACHE
+                packed_kv::store(cache, slot, tmp);
+#else
                 noc_async_write(tmp, cache.get_noc_addr(slot), 1024);
+#endif
                 noc_async_write(tmp + 1024, keys.get_noc_addr(slot), 256);
                 noc_async_write_barrier();
             }
+#ifdef BFP8_CACHE
+            if (!active) {
+                packed_kv::store(cache, 0, 0, false);
+            }
+#endif
             for (uint32_t worker = 1; worker < N; ++worker) {
                 signal(peer(worker), 4);
             }
@@ -132,18 +145,25 @@ void kernel_main() {
         } else {
             cb_push_back(INFO, 1);
         }
-        cb_reserve_back(KV_RM, 16);
-        const auto base = get_write_ptr(KV_RM);
         const uint32_t start = id * 32;
         const uint32_t valid = count <= start ? 0 : (count >= start + 32 ? 32 : count - start);
-        for (uint32_t i = 0; i < valid; ++i) {
+        auto selected_slot = [&](uint32_t i) {
             const auto token = count > TOPK ? words(get_read_ptr(SELECTED))[i] : start + i;
-            noc_async_read(cache.get_noc_addr(physical(token)), base + i * 1024, 1024);
+            return physical(token);
+        };
+#ifdef BFP8_CACHE
+        packed_kv::gather<512>(cache, selected_slot, valid);
+#else
+        cb_reserve_back(KV_RM, 16);
+        const auto base = get_write_ptr(KV_RM);
+        for (uint32_t i = 0; i < valid; ++i) {
+            noc_async_read(cache.get_noc_addr(selected_slot(i)), base + i * 1024, 1024);
         }
         zero(base + valid * 1024, (32 - valid) * 1024);
         noc_async_read_barrier();
-        cb_push_back(Q_RM, 8);
         cb_push_back(KV_RM, 16);
+#endif
+        cb_push_back(Q_RM, 8);
         if (count > TOPK) {
             cb_pop_front(SELECTED, 1);
         }

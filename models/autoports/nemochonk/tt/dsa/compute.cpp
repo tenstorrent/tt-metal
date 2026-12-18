@@ -10,6 +10,7 @@
 #include "api/compute/reduce.h"
 #include "api/compute/tilize.h"
 #include "common.hpp"
+#include "cache_compute.hpp"
 
 namespace dsa {
 ALWI void configure(uint32_t a, uint32_t b, uint32_t out) {
@@ -142,8 +143,16 @@ void kernel_main() {
         cb_wait_front(COMBINE, 1);
     }
     for (uint32_t b = 0; b < batch; ++b) {
+#ifdef BFP8_CACHE
+        if (id == 0) {
+            packed_kv::convert<45, 46, 1>();
+        }
+#endif
         index_scores();
         tilize_row<Q_RM, Q, 8>();
+#ifdef BFP8_CACHE
+        packed_kv::convert<47, KV_RM, 16>();
+#endif
         tilize_row<KV_RM, KV, 16>();
         cb_wait_front(Q, 8);
         cb_wait_front(KV, 16);

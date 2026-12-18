@@ -11,6 +11,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/tilize.h"
 #include "common.hpp"
+#include "../cache_compute.hpp"
 #include "norm.hpp"
 
 namespace pf {
@@ -21,6 +22,23 @@ ALWI void configure(uint32_t a, uint32_t b, uint32_t out) {
 
 template <uint32_t In, uint32_t Out, uint32_t Width, uint32_t Height = 1>
 ALWI void tilize_rows() {
+#ifdef BFP8_CACHE
+    if constexpr (In == DATA) {
+        cb_reserve_back(Out, Width * Height);
+        for (uint32_t i = 0; i < Height; ++i) {
+            packed_kv::convert<47, DATA, 8>();
+            configure(In, In, Out);
+            tilize_init(In, Width, Out);
+            cb_wait_front(In, Width);
+            tilize_block(In, Width, Out, 0, i * Width);
+            cb_pop_front(In, Width);
+            tilize_uninit(In, Out);
+        }
+        cb_push_back(Out, Width * Height);
+        cb_wait_front(Out, Width * Height);
+        return;
+    }
+#endif
     configure(In, In, Out);
     tilize_init(In, Width, Out);
     cb_reserve_back(Out, Width * Height);
@@ -212,10 +230,15 @@ void kernel_main() {
     PACK(start = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     const auto id = get_arg_val<uint32_t>(0);
     cb_wait_front(ONES, 1);
+    using Norm = index_norm::LayerNorm<24, 1>;
     if constexpr (KEY_NORM) {
-        using Norm = index_norm::LayerNorm<24, 1>;
         Norm::parameters();
-        for (uint32_t i = id; i < TOKENS; i += WORKERS) {
+    }
+    for (uint32_t i = id; i < TOKENS; i += WORKERS) {
+#ifdef BFP8_CACHE
+        packed_kv::convert<45, 46, 1>();
+#endif
+        if constexpr (KEY_NORM) {
             Norm::row();
         }
     }

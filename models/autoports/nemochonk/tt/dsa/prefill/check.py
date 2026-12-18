@@ -11,11 +11,11 @@ import torch.nn.functional as F
 import ttnn
 
 from ....reference.fp32 import Checkpoint, snapshot_path
-from ..check import compare, extend, projections
+from ..check import compare, extend, pack_cache, projections
 from . import bind
 
 
-def run(mesh, prefix, tokens, block, data, w, gold, repeats, profile, workers, queries, fabric):
+def run(mesh, prefix, tokens, block, data, w, gold, repeats, profile, workers, queries, fabric, compressed):
     q, kv, iq, ik, mix = data
     end = prefix + tokens
     kv = extend(kv, end)
@@ -55,7 +55,7 @@ def run(mesh, prefix, tokens, block, data, w, gold, repeats, profile, workers, q
 
     inputs = upload(host, True)
     out = upload(torch.full((tokens, 1024), torch.nan, dtype=torch.bfloat16))
-    state = [upload(x) for x in (pos, table, cache, keys)]
+    state = [upload(x) for x in (pos, table, pack_cache(cache) if compressed else cache, keys)]
     selected = upload(torch.full((tokens, 2048), -1, dtype=torch.int32))
     timing = upload(torch.zeros(tokens, 16, dtype=torch.int32)) if profile else None
     op = bind(
@@ -86,7 +86,7 @@ def run(mesh, prefix, tokens, block, data, w, gold, repeats, profile, workers, q
     assert all(torch.equal(ids[0], rank) for rank in ids[1:])
     cache[slots[live]] = kv[live].bfloat16()
     keys[slots[live]] = ik[live].bfloat16()
-    for actual, target in zip(state[2:], (cache, keys)):
+    for actual, target in zip(state[2:], (pack_cache(cache) if compressed else cache, keys)):
         for t in ttnn.get_device_tensors(actual):
             torch.testing.assert_close(ttnn.to_torch(t), target, rtol=0, atol=0, equal_nan=True)
     print("caches match")
@@ -148,6 +148,7 @@ def main():
     parser.add_argument("--workers", type=int, default=110)
     parser.add_argument("--queries", type=int, default=4)
     parser.add_argument("--fabric", action="store_true")
+    parser.add_argument("--compressed", action="store_true")
     a = parser.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(30)
@@ -162,7 +163,21 @@ def main():
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
         for p in a.prefix:
-            run(mesh, p, a.tokens, a.block, tensors, w, gold, a.repeats, a.profile, a.workers, a.queries, a.fabric)
+            run(
+                mesh,
+                p,
+                a.tokens,
+                a.block,
+                tensors,
+                w,
+                gold,
+                a.repeats,
+                a.profile,
+                a.workers,
+                a.queries,
+                a.fabric,
+                a.compressed,
+            )
     finally:
         ttnn.close_mesh_device(mesh)
 

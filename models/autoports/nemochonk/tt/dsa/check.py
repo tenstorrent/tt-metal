@@ -38,6 +38,18 @@ def projections(x, w):
     return q, kv, iq, ik, mix
 
 
+def pack_cache(kv):
+    """Pair adjacent slots and encode the raw BFP8_B tile without a permutation."""
+    rows = kv.shape[0]
+    vals = kv.float().nan_to_num().reshape(-1, 16)
+    maximum = vals.abs().amax(1)
+    exponent = torch.frexp(maximum).exponent - 1
+    shared = torch.where(maximum == 0, 0, exponent + 127).to(torch.uint8).reshape(rows // 2, 64)
+    quantized = torch.ldexp(vals, 6 - exponent[:, None]).round().clamp(-127, 127)
+    signed = (quantized.abs().to(torch.uint8) | ((quantized < 0).to(torch.uint8) << 7)).reshape(rows // 2, 1024)
+    return torch.cat((shared, signed), 1).view(torch.int32)
+
+
 def extend(source, rows):
     # No precomputed long-layer goldens are required for the sparse kernel
     # stress test. Preserve real rows, then add distinct noisy cache rows.
@@ -52,7 +64,7 @@ def extend(source, rows):
     return x
 
 
-def run(mesh, inputs, w, gold, positions, block, timing, ties=False, dump=False):
+def run(mesh, inputs, w, gold, positions, block, timing, ties=False, dump=False, compressed=False):
     batch = len(positions)
     q, kv, iq, ik, mix = inputs
     rows = max(positions) + 1
@@ -118,7 +130,7 @@ def run(mesh, inputs, w, gold, positions, block, timing, ties=False, dump=False)
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
-    state = list(map(upload, (pos, table, cache, keys)))
+    state = list(map(upload, (pos, table, pack_cache(cache) if compressed else cache, keys)))
     selected = upload(torch.full((batch, 2048), -1, dtype=torch.int32))
     addrs = [vectors_tt.buffer_address() + offset * 2 for offset in (0, 1024, 1280, 1536, 2048, 2176)]
     trace = [upload(torch.zeros(batch, -(-rows // 32), 32, dtype=torch.int32))] if dump else []
@@ -207,7 +219,7 @@ def run(mesh, inputs, w, gold, positions, block, timing, ties=False, dump=False)
         slot = slots[user, p]
         cache[slot] = kv[p].bfloat16()
         keys[slot] = ik[p].bfloat16()
-    for device_cache, target in zip(state[2:], (cache, keys)):
+    for device_cache, target in zip(state[2:], (pack_cache(cache) if compressed else cache, keys)):
         for rank in ttnn.get_device_tensors(device_cache):
             torch.testing.assert_close(ttnn.to_torch(rank), target, rtol=0, atol=0, equal_nan=True)
     print("cache checks passed")
@@ -228,6 +240,7 @@ def main():
     parser.add_argument("--timing", action="store_true")
     parser.add_argument("--ties", action="store_true")
     parser.add_argument("--dump-scores", action="store_true")
+    parser.add_argument("--compressed", action="store_true")
     a = parser.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(27)
@@ -243,7 +256,7 @@ def main():
     try:
         cases = [a.positions] if a.batch else [[p] for p in a.positions]
         for case in cases:
-            assert run(mesh, inputs, w, gold, case, a.block, a.timing, a.ties, a.dump_scores)
+            assert run(mesh, inputs, w, gold, case, a.block, a.timing, a.ties, a.dump_scores, a.compressed)
     finally:
         ttnn.close_mesh_device(mesh)
 
