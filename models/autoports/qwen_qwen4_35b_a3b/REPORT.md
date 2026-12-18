@@ -395,3 +395,9 @@
   Per-part gap at 4096 (measured / floor, ms): hc_mix 573 / 14, gdn_proj 312 / 21, moe_routed 249 / 33, all-reduce
   71, qsa_indexer 65 / 0.2, qsa_proj 51 / 6, moe_router 43 / 4, qsa_attention 42 / 3. At 128 the cost is op count
   (~22 µs/op). Next: hc_mix as one fused program (largest gap at every length, ~3 h), GDN prologue as one program.
+- 20:50 batch invariance decision: MOE_RT_STATIC (fixed, popularity-balanced expert→core map) gives batched ==
+  solo MoE rows (0/32 rows differ with half the batch replaced) but costs +1.9 % of the B=32 step (+0.86 ms; random
+  routes +2.7 %) because the imbalance is per batch. It buys determinism across batch compositions, not accuracy vs
+  fp32, so it stays **off** (choice: keep/drop by served speed and accuracy). Known limit: served outputs depend on
+  which requests share the batch (the API test test_non_uniform_seeding fails for this reason). LI=23 MoE unit test
+  fails identically on the pre-round commit 9ed65ee9e1a (one routing row outside the test's tie margin), not new.
