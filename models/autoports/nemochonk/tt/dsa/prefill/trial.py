@@ -22,6 +22,7 @@ def main():
         "full_stripe",
         "compact",
         "direct",
+        "dense_groups",
         "refine",
     )
     for name in options:

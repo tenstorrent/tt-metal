@@ -42,6 +42,7 @@ def bind(
     share_cutoff=False,
     fine_cutoff=False,
     trim_merge=False,
+    dense_groups=False,
     prefetch_index=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
@@ -156,6 +157,9 @@ def bind(
     tensors = [projected, pos, table, kv, ik_cache, out]
     if own_queries:
         cache_options.append(("OWN_QUERIES", "1"))
+    if dense_groups:
+        assert own_queries and n * 8 >= tokens
+        cache_options.append(("DENSE_GROUPS", "1"))
     if prefetch_index:
         assert split_index
         cache_options.append(("PREFETCH_INDEX", "1"))
@@ -269,7 +273,7 @@ def bind(
             )
         return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
 
-    program = exchange.program(ct, build, projected if own_queries else None) if exchange else build(0)
+    program = exchange.program(ct, build, projected if own_queries else None, dense_groups) if exchange else build(0)
     if probe is not None:
         tensors.insert(-1, trace)
     if selected is not None:

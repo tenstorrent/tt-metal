@@ -390,6 +390,14 @@ void kernel_main() {
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, live);
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, live);
 #endif
+#ifdef DENSE_GROUPS
+    const bool dense = grouped_dense(start, live);
+    if (id == 0) {
+        const auto xy = get_arg_val<uint32_t>(SENDER_ARG);
+        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(0)), dense ? 2 : 1);
+        noc_async_atomic_barrier();
+    }
+#endif
     if constexpr (RANKS > 1 && !ALL_HEADS) {
         // A full launch below TOP has no IDs to exchange. One worker
         // releases the sender, preserving the on-chip cache barrier.
@@ -411,6 +419,44 @@ void kernel_main() {
         }
         noc_async_write_barrier();
     }
+#ifdef DENSE_GROUPS
+    if (dense) {
+        const auto first = id * 8;
+        const auto n = rows(first, 8, live);
+        if (n) {
+            const auto begin = stamp();
+            cb_wait_front(OUT, 8);
+            // The selector is idle, so use its L1 allocation to assemble
+            // the eight local output rows in DRAM order.
+            const auto result = get_write_ptr(SORT);
+            for (uint32_t d = 0; d < 8; ++d) {
+                for (uint32_t h = 0; h < 4 * n; ++h) {
+                    const auto src = get_read_ptr(OUT) + d * 2048 + h / 16 * 1024 + h % 16 * 32;
+                    const auto offset = result + h * 512 + d * 64;
+                    noc_async_read(get_noc_addr(src), offset, 32);
+                    noc_async_read(get_noc_addr(src + 512), offset + 32, 32);
+                }
+            }
+            noc_async_read_barrier();
+            cb_pop_front(OUT, 8);
+            for (uint32_t r = 0; r < n; ++r) {
+                noc_async_write(result + r * 2048, dst.get_noc_addr(first + r), 2048);
+            }
+            noc_async_write_barrier();
+            if constexpr (profile) {
+                auto timing = words(flat);
+                timing[0] = id;
+                timing[1] = n;
+                timing[2] = timing[3] = timing[4] = 0;
+                timing[5] = timing[6] = stamp() - begin;
+                const auto debug = TensorAccessor(pa, get_arg_val<uint32_t>(8), 64);
+                noc_async_write(flat, debug.get_noc_addr(first), 64);
+                noc_async_write_barrier();
+            }
+        }
+        return;
+    }
+#endif
     const auto rank = get_arg_val<uint32_t>(RANK_ARG);
     for (uint32_t epoch = 0; epoch < TOKENS; epoch += EPOCH) {
         const auto i = group_start(epoch, id);

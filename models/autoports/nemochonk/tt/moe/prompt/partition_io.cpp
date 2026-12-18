@@ -9,6 +9,9 @@
 #include "events.hpp"
 #ifdef MOE_PAYLOAD
 #include "projection_io.hpp"
+#ifdef NEMO_OVERLAP_SUM
+#include "weighted_io.hpp"
+#endif
 #endif
 constexpr uint32_t k = get_compile_time_arg_val(0);
 constexpr uint32_t capacity = get_compile_time_arg_val(1);
@@ -41,11 +44,34 @@ void kernel_main() {
     for (uint32_t i = 0; i < 8; ++i) {
         noc_semaphore_set(count(i), 0);
     }
+#ifdef NEMO_OVERLAP_SUM
+    // The tiler's final shortcut panel has arrived. Reuse these four
+    // counters for W2 arrivals before releasing the planner barrier.
+    if (lane == 3) {
+        for (uint32_t i = 8; i < 12; ++i) {
+            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(i)), 0);
+        }
+    }
+#endif
     noc_semaphore_inc(remote(planner, get_semaphore(5)), 1);
     noc_async_atomic_barrier();
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
     events::stamp(2);
     if (lane == 3) {
+#ifdef NEMO_OVERLAP_SUM
+        auto selected = TensorAccessor(a, get_arg_val<uint32_t>(15), 128);
+        auto partial = TensorAccessor(a, get_arg_val<uint32_t>(16), 8192);
+        weighted::zero_pad();
+        for (uint32_t base = 0; base < rows; base += 128) {
+            const uint32_t p = base / 128, shift = 8 * (3 - p % 4);
+            auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4));
+            noc_semaphore_wait_min(flag, 24 * (0x01010101u & (~0u << shift)));
+            for (uint32_t row = base + bank; row < base + 128 && row < rows; row += 8) {
+                weighted::row(row, selected, out, partial, get_write_ptr(21));
+            }
+            projection::signal(projection::fabric, projection::links, p / 4, 2u << shift);
+        }
+#endif
         return;
     }
     noc_async_read(remote(planner, list), list, 2 * stride * (capacity + 1));
@@ -112,7 +138,15 @@ void kernel_main() {
     constexpr uint32_t panels = (rows + 127) / 128;
     auto ready = [&](uint32_t next) {
         while (panel < panels && records[1 + panel] <= next) {
+#ifdef NEMO_OVERLAP_SUM
+            for (uint32_t j = 0; j < 8; ++j) {
+                uint32_t peer = get_arg_val<uint32_t>(projection::tilers + 2 * j + 1);
+                noc_semaphore_inc(remote(peer, get_semaphore(8 + panel / 4)), 1u << (8 * (3 - panel % 4)));
+            }
+            noc_async_atomic_barrier();
+#else
             projection::signal(projection::workers, projection::helpers, 8 + panel / 4, 1u << (8 * (3 - panel % 4)));
+#endif
             ++panel;
         }
     };

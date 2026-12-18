@@ -28,7 +28,15 @@ def main():
     p.add_argument("--rotate", type=int, default=Pipeline.rotate)
     p.add_argument("--issue", type=int, choices=(1, 2), default=Pipeline.issue)
     p.add_argument("--window", type=int, choices=(64, 128, 256), default=Prompt.window)
-    for option in ("stream_plan", "stream_tail", "parallel", "fast_projection", "panel_projection", "l1_projection"):
+    for option in (
+        "overlap_sum",
+        "stream_plan",
+        "stream_tail",
+        "parallel",
+        "fast_projection",
+        "panel_projection",
+        "l1_projection",
+    ):
         p.add_argument(
             "--" + option.replace("_", "-"), action=argparse.BooleanOptionalAction, default=getattr(Prompt, option)
         )
@@ -57,6 +65,7 @@ def main():
     Pipeline.partition = a.partition
     Pipeline.group_rows = a.group_rows
     Pipeline.ahead, Pipeline.rotate, Pipeline.issue = a.ahead, a.rotate, a.issue
+    Prompt.overlap_sum = a.overlap_sum
     Prompt.stream_tail = a.stream_tail
     Prompt.stream_plan = a.stream_plan
     Prompt.parallel, Prompt.fast_projection, Prompt.panel_projection = a.parallel, a.fast_projection, a.panel_projection

@@ -46,6 +46,7 @@ def run(
     share_cutoff,
     fine_cutoff,
     trim_merge,
+    dense_groups,
     prefetch_index,
 ):
     q, kv, iq, ik, mix = data
@@ -126,6 +127,7 @@ def run(
         share_cutoff=share_cutoff,
         fine_cutoff=fine_cutoff,
         trim_merge=trim_merge,
+        dense_groups=dense_groups,
         prefetch_index=prefetch_index,
         refine=refine,
         canonical=canonical,
@@ -288,6 +290,7 @@ def main():
     parser.add_argument("--share-cutoff", action="store_true")
     parser.add_argument("--fine-cutoff", action="store_true")
     parser.add_argument("--trim-merge", action="store_true")
+    parser.add_argument("--dense-groups", action="store_true")
     parser.add_argument("--prefetch-index", action="store_true")
     parser.add_argument("--split-index", action="store_true")
     parser.add_argument("--refine", action=argparse.BooleanOptionalAction)
@@ -346,6 +349,7 @@ def main():
                 a.share_cutoff,
                 a.fine_cutoff,
                 a.trim_merge,
+                a.dense_groups,
                 a.prefetch_index,
             )
     finally:

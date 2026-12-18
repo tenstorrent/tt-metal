@@ -118,7 +118,9 @@ void kernel_main() {
         const auto i = first + rank * QUERIES;
         const auto nr = rows(i, QUERIES, live);
         const auto end = start + i + nr;
-        const bool sparse = ALL_HEADS || exchange_needed(start, live) || (nr && end > TOP);
+        const bool dense = grouped_dense(start, live);
+        const uint32_t packed = rows(id * 8, 8, live);
+        const bool sparse = !dense && (ALL_HEADS || exchange_needed(start, live) || (nr && end > TOP));
         if (nr && end > TOP) {
             cb_reserve_back(IQ_RM, 4);
             cb_reserve_back(WEIGHTS, 1);
@@ -220,14 +222,20 @@ void kernel_main() {
             cb_wait_front(IDS, ID_PAGES);
             invalidate_l1_cache();
         }
-        for (uint32_t r = 0; r < live_rows(first, id, live, rank); ++r) {
-            const auto row = query_row(first, id, r, rank);
+        const auto work = dense ? uint32_t(packed != 0) : live_rows(first, id, live, rank);
+        for (uint32_t r = 0; r < work; ++r) {
+            const auto row = dense ? id * 8 + packed - 1 : query_row(first, id, r, rank);
             const uint32_t count = start + row + 1;
             const auto valid = length(count);
             const auto cut = valid % 32;
             cb_reserve_back(Q_RM, 8);
             const auto q = get_write_ptr(Q_RM);
-            if constexpr (ALL_HEADS) {
+            if (dense) {
+                for (uint32_t j = 0; j < packed; ++j) {
+                    noc_async_read(x.get_noc_addr(id * 8 + j), q + j * 2048, 2048);
+                }
+                zero(q + packed * 2048, (8 - packed) * 2048);
+            } else if constexpr (ALL_HEADS) {
                 if (r == 0) {
                     noc_semaphore_wait_min(words(get_semaphore(DELIVERED)), 3 * LOCAL_ROWS);
                 }
@@ -243,7 +251,15 @@ void kernel_main() {
             cb_reserve_back(MASK, 1);
             zero(get_write_ptr(MASK), 2048);
             noc_async_read_barrier();
-            if (cut) {
+            if (dense) {
+                auto p = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(MASK));
+                for (uint32_t h = 0; h < packed * 4; ++h) {
+                    const uint32_t valid_cols = (start + id * 8) % 32 + h / 4 + 1;
+                    for (uint32_t c = valid_cols; c < 32; ++c) {
+                        p[h / 16 * 512 + c / 16 * 256 + h % 16 * 16 + c % 16] = 0xf149;
+                    }
+                }
+            } else if (cut) {
                 auto p = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(MASK));
                 for (uint32_t c = cut; c < 32; ++c) {
                     for (uint32_t h = 0; h < HEADS; ++h) {

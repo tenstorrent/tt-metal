@@ -40,6 +40,7 @@ class DSA:
     paired = False
     full_stripe = False
     direct = False
+    dense_groups = False
     refine = None
 
     def __init__(self, mesh, w):
@@ -97,6 +98,7 @@ class DSA:
                 queries=queries,
                 shards=shards,
                 own_queries=owned,
+                dense_groups=self.dense_groups and owned,
                 compact=compact,
                 paired=self.paired and rows in (128, 256, 512),
                 full_stripe=self.full_stripe and not compact,

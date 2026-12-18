@@ -186,7 +186,11 @@ ALWI void softmax(uint32_t n) {
     for (uint32_t i = 0; i < n; ++i) {
         tile_regs_acquire();
         sub_tiles_bcast_cols(SCORES, MAXIMUM, i, 0, 0);
+#ifdef DENSE_GROUPS
+        exp_tile(0, VectorMode::RC);
+#else
         exp_tile(0, VectorMode::R);
+#endif
         pack_result<PROBS>();
     }
     cb_push_back(PROBS, 64);
@@ -288,14 +292,17 @@ void kernel_main() {
     const auto rank = get_arg_val<uint32_t>(1);
     for (uint32_t epoch = 0; epoch < TOKENS; epoch += EPOCH) {
         const auto i = group_start(epoch, id);
-        const auto nr = live_rows(i, id, live, rank);
+        const bool dense = grouped_dense(start, live);
+        const auto packed = rows(id * 8, 8, live);
+        const auto nr = dense ? uint32_t(packed != 0) : live_rows(i, id, live, rank);
         const auto mine = i + rank * QUERIES;
         const auto end = start + mine + rows(mine, QUERIES, live);
         if (mine < live && end > TOP) {
             rank_scores(boundary(end, id % SHARDS + 1) - boundary(end, id % SHARDS));
         }
         for (uint32_t r = 0; r < nr; ++r) {
-            const auto n = index_tiles(length(start + query_row(i, id, r, rank) + 1));
+            const auto row = dense ? id * 8 + packed - 1 : query_row(i, id, r, rank);
+            const auto n = index_tiles(length(start + row + 1));
             qk(n);
             softmax(n);
             pv(n);

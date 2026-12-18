@@ -11,6 +11,14 @@
 void kernel_main() {
     using namespace pf;
     static_assert(ALL_HEADS && RANKS == 4 && EPOCH == TOKENS);
+#ifdef DENSE_GROUPS
+    // Worker zero makes the same dynamic decision on every rank.
+    auto mode = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
+    noc_semaphore_wait_min(mode, 1);
+    if (*mode == 2) {
+        return;
+    }
+#endif
     const auto rank = get_arg_val<uint32_t>(0);
     const auto entry = get_arg_val<uint32_t>(1);
     const auto sender = get_arg_val<uint32_t>(2);

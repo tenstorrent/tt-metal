@@ -102,9 +102,13 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 out.buffer_address(),
                 *dest,
                 *sources[bank * 3 : bank * 3 + 3],
-                *([0] * 21 + full.io_args(i, k) if full else []),
+                *(
+                    [ids.buffer_address(), full.mem["partial"].buffer_address()] + [0] * 19 + full.io_args(i, k)
+                    if full
+                    else []
+                ),
             ]
-            cm[c.x][c.y] = [int(k == 32 or lane < 2), int(lane == 3)]
+            cm[c.x][c.y] = [int(k == 32 or lane < 2), int(lane == 3), (rows + 7 - bank) // 8]
         ct = [k, capacity, rows, full.h if full else 0, full.links if full else 0]
         kernels.extend(
             [

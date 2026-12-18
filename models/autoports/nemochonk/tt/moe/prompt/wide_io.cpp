@@ -4,6 +4,7 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "../topk.hpp"
+#include "weighted_io.hpp"
 
 namespace {
 constexpr uint32_t rows = get_compile_time_arg_val(0);
@@ -117,14 +118,9 @@ void kernel_main() {
     events::stamp(4);
     notify(plan, 1, 4);
 #endif
-    // Expert scatter writes the first 768 values in each 1024-value page.
-    // Install zero tails once; each row reuses this same ten-page CB.
-    for (uint32_t e = 0; e < 10; ++e) {
-        auto p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(18) + 2048 * e + 1536);
-        for (uint32_t j = 0; j < 128; ++j) {
-            p[j] = 0;
-        }
-    }
+#ifndef NEMO_OVERLAP_SUM
+    weighted::zero_pad();
+#endif
 #ifndef NEMO_STREAM_TAIL
     wait(6, 24);
 #endif
@@ -134,27 +130,9 @@ void kernel_main() {
     constexpr uint32_t last = 5;
 #endif
     events::stamp(last);
-    auto sum_row = [&](uint32_t row) {
-        cb_reserve_back(18, 10);
-        noc_async_read(selected.get_noc_addr(row), scratch, 128);
-        for (uint32_t e = 0; e < 10; ++e) {
-            noc_async_read(products.get_noc_addr(10 * row + e), get_write_ptr(18) + 2048 * e, 1536);
-        }
-        noc_async_read_barrier();
-        cb_push_back(18, 10);
-        invalidate_l1_cache();
-        auto weights = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + 64);
-        for (uint32_t e = 0; e < 10; ++e) {
-            ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, weights[e]);
-        }
-        cb_wait_front(19, 1);
-        noc_async_write(get_read_ptr(19), partial.get_noc_addr(row) + 6144, 2048);
-        noc_async_write_barrier();
-        cb_pop_front(19, 1);
-    };
 #ifndef NEMO_STREAM_TAIL
     for (uint32_t row = first; row < rows; row += helpers) {
-        sum_row(row);
+        weighted::row(row, selected, products, partial, scratch);
     }
     events::stamp(last + 1);
     notify(senders, links, 6);
@@ -164,14 +142,14 @@ void kernel_main() {
         const uint32_t end = base + panel < rows ? base + panel : rows;
         const uint32_t completed = (end + helpers - 1 - first) / helpers;
         const uint32_t window = completed - base / helpers;
-#ifdef NEMO_STREAM_TAIL
+#if defined(NEMO_STREAM_TAIL) && !defined(NEMO_OVERLAP_SUM)
         static_assert(panel == 128 && helpers == 16);
         uint32_t p = base / panel;
         uint32_t shift = 8 * (3 - p % 4);
         auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4));
         noc_semaphore_wait_min(flag, 24 * (0x01010101u & (~0u << shift)));
         for (uint32_t row = base + first; row < end; row += helpers) {
-            sum_row(row);
+            weighted::row(row, selected, products, partial, scratch);
         }
         notify(senders, links, p / 4, 1u << shift);
         if (!base) {

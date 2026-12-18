@@ -23,6 +23,7 @@ def buffers(grid, k, partition=False):
 
 
 class Prompt:
+    overlap_sum = False
     stream_tail = False
     stream_plan = False
     window = 256
@@ -234,6 +235,13 @@ class Prompt:
             for k in ks:
                 if role(k) in {"exchange.cpp", "plan.cpp", "wide_io.cpp", "wide.cpp", "pull.cpp"}:
                     k.defines = [*k.defines, ("NEMO_STREAM_TAIL", "1")]
+        if self.overlap_sum and self.rows > 512:
+            assert Pipeline.partition and self.l1 and tail
+            tilers = ranges(self.tilers[1::2])
+            cbs.extend([cb(tilers, [i], size, BF16) for i, size in ((18, 10), (19, 1), (21, 1))])
+            for k in ks:
+                if role(k) in {"exchange.cpp", "experts.cpp", "wide_io.cpp", "wide.cpp", "pull.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_OVERLAP_SUM", "1")]
         if timeline is not None:
             # A union across different CB layouts can allocate inside the
             # shared workers' last output CB. Match each producer's range.

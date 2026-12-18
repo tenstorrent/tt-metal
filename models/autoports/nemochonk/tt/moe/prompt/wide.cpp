@@ -2,31 +2,10 @@
 // Parallel per-row processing: dual wide readers, weighted expert sum,
 // TP4 latent normalization and shared+routed three-stream residual update.
 #include "../../gdp/connection/wide.hpp"
+#include "weighted.hpp"
 
 namespace {
-constexpr uint32_t products = 18, partial = 19, latent = 17, gamma_latent = 16, normed = 15, expanded = 14;
-
-void sum_projections() {
-    cb_wait_front(products, 10);
-    cb_reserve_back(partial, 1);
-    compute_kernel_hw_startup(products, products, partial);
-    tile_regs_acquire();
-    for (uint32_t i = 0; i < 10; ++i) {
-        copy_init(products);
-        copy_tile(products, i, i != 0);
-        uint32_t weight = 0;
-        MATH(weight = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
-        binop_with_scalar_tile_init();
-        mul_unary_tile(i != 0, weight);
-        if (i) {
-            add_binary_tile_init();
-            add_binary_tile(0, 1, 0);
-        }
-    }
-    emit(partial, 1);
-    cb_push_back(partial, 1);
-    cb_pop_front(products, 10);
-}
+constexpr uint32_t latent = 17, gamma_latent = 16, normed = 15, expanded = 14;
 
 void normalize_latent(uint32_t row) {
     compute_kernel_hw_startup(received, received, latent);
@@ -103,7 +82,7 @@ void kernel_main() {
     constexpr uint32_t panel = NEMO_MOE_WINDOW / 16;
     for (uint32_t base = 0; base < count; base += panel) {
         const uint32_t window = count - base < panel ? count - base : panel;
-#ifdef NEMO_STREAM_TAIL
+#if defined(NEMO_STREAM_TAIL) && !defined(NEMO_OVERLAP_SUM)
         for (uint32_t i = 0; i < window; ++i) {
             sum_projections();
         }

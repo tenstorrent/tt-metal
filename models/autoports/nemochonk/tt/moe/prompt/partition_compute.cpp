@@ -10,6 +10,9 @@
 
 #ifdef MOE_PAYLOAD
 #include "projection.hpp"
+#ifdef NEMO_OVERLAP_SUM
+#include "weighted.hpp"
+#endif
 #endif
 
 #include "partition_probe.hpp"
@@ -17,6 +20,12 @@ void kernel_main() {
 #ifdef MOE_PAYLOAD
     projection::run();
     if (get_arg_val<uint32_t>(1)) {
+#ifdef NEMO_OVERLAP_SUM
+        const uint32_t count = get_arg_val<uint32_t>(2);
+        for (uint32_t row = 0; row < count; ++row) {
+            sum_projections();
+        }
+#endif
         return;
     }
 #endif
