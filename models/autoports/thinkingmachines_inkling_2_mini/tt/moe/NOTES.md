@@ -69,6 +69,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 21:50 | Share one router stream over paired inputs | 0.17 | 0.07 | Native builds with and without input scattering, all 2048 cache ownership checks and the old instruction streams passed. |
 | 21:57 | Start down projection before the last nine activation stripes | 0.11 | 0.04 | Five native builds passed, with unchanged default instructions. Host simulation checked 124416 face transfers. |
 | 22:00 | Split gate and up reads between networks | 0.16 | 0.04 | Native builds passed for one and two rows. Simulated 1452 FIFO interleavings. |
+| 22:05 | Parallel top-eight for paired prefill | 0.13 | 0.04 | Compiled N and EHNY and verified unchanged TMXACD native instructions. Host check compared 8192 buffers to the original selection. |
 
 ### Device results on 8f3296e606b
 
@@ -404,3 +405,9 @@ SEVEN under PUSH assigns physical rows 3 and 4 to sorted expert slots 7 and 6. I
 The B1 critical path at 2c8aaec2bc ended with row 3 finishing W13 and W2 at 73.26 and 79.55 µs. Writer rows 0–2 finished W13 at 56.85 µs. TANDEM assigns the first 72 tiles of each row 3 weight stripe to the writer while the reader fetches the next 72 tiles concurrently. TWIN includes both rows 3 and 4. The gate uses CB51 and the up projection uses CB48, in the same order as before.
 
 BRISC W13 traffic per wave rises from 7.96 MB to 9.29 or 10.62 MB, leaving 22.56 or 21.23 MB for NCRISC. The DRAM bound remains 63.36 µs including one router. The target is a 1–3 µs improvement in the last down-weight arrival and a 2–5 µs earlier release of the activation gather. The host checks covered 8–128 selected experts, three schedules and both W2 burst lengths. The first offline MATH build lacked INK_MOE_EARLY in its local command. Recompilation with the same flags as the diagnostic passed.
+
+### Parallel top-eight selection
+
+At 2048 positions each router worker scans 32 sets of 128 scores. The 390 µs from entry to the latest router finish at d2d89cb323 includes the projection and these scans. N selects the decode kernel's unrolled candidate loop. Y adds an independent scan on the reader for the last 16 rows, under paired routing E. The reader waits for a CB58 credit, writes its records and publishes CB59 before the writer releases the score buffer. Both use the existing 4 KiB of CB42 for two independent 1 KiB windows and 2 KiB of token records. No extra DRAM traffic is required.
+
+The expected reduction for 16 fewer serialized rows at 4–5 µs per scan is 64–80 µs. In the host comparison, paired buffers covered every valid length from one to 32, positive and negative bias-adjusted scores, ties and both processor orders. All IDs and normalized weight bits matched the scalar loop, including on outputs using the register candidate loop.

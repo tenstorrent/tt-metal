@@ -5,6 +5,9 @@
 #include "layout.hpp"
 #ifdef INK_MOE_TEAM
 #include "team/writer.hpp"
+#ifdef INK_MOE_DUAL_ROUTE
+#include "team/select.hpp"
+#endif
 #elif defined(INK_MOE_RESIDENT)
 #include "long/writer.hpp"
 #endif
@@ -302,6 +305,9 @@ void kernel_main() {
 #endif
             scores.wait_front(8);
 #endif
+#ifdef INK_MOE_DUAL_ROUTE
+            resident::select_half<false>(remaining);
+#else
             const auto logits = reinterpret_cast<Words>(scores.get_read_ptr());
             for (uint32_t i = 0; i < router_step && part + i < remaining; ++i) {
                 for (uint32_t col = 0; col < 4; ++col) {
@@ -321,6 +327,7 @@ void kernel_main() {
                 }
                 route(storage, storage + 256 + 16 * (part + i));
             }
+#endif
 #ifdef INK_MOE_ROUTER_PAIR
             scores.pop_front(16);
 #else

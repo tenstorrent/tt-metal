@@ -5,6 +5,9 @@
 #include "layout.hpp"
 #ifdef INK_MOE_TEAM
 #include "team/reader.hpp"
+#ifdef INK_MOE_DUAL_ROUTE
+#include "team/select.hpp"
+#endif
 #elif defined(INK_MOE_RESIDENT)
 #include "long/reader.hpp"
 #endif
@@ -112,6 +115,11 @@ void kernel_main() {
         }
     }
 #ifdef INK_MOE_OUTER
+#ifdef INK_MOE_DUAL_ROUTE
+    if (worker * 32 < rows) {
+        ink::moe::prefill::resident::select_half<true>(rows - worker * 32);
+    }
+#endif
     DataflowBuffer factors(52);
     factors.reserve_back(1);
     noc.async_read(TensorAccessor(b, get_arg_val<uint32_t>(6)), factors, 1024, {.page_id = 0}, {.offset_bytes = 2048});
