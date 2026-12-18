@@ -36,6 +36,7 @@ class Prompt:
     gate_panels = True
     planner = None
     feed = 0
+    stage_shared = False
     gate_readers = None
     routing = 0
     diagonals = 0
@@ -110,6 +111,10 @@ class Prompt:
                 self.spares = self.shared[1::2]
                 assert len(self.spares) == self.h
             self.shared = self.shared[::2]
+        if self.stage_shared:
+            assert 512 <= rows <= 4096 and self.partitioned and self.paired_shared == 2
+            assert not (self.feed or self.share_tiles or self.stage_mix & 1)
+            assert not Pipeline.shared_network and self.l1 and len(self.spares) == 16
         if self.feed:
             assert 512 <= rows <= 4096 and self.partitioned and self.paired_shared == 2
             assert self.feed in (2, 3, 4) and (self.feed < 4 or rows <= 2048)
@@ -151,6 +156,8 @@ class Prompt:
             rt.extend(coords(self.mesh, self.tilers + self.gate + self.down))
             if self.feed and k == 24:
                 rt.extend(coords(self.mesh, self.spares[:12]))
+        if not k and self.stage_shared:
+            rt.extend(coords(self.mesh, self.spares))
         return rt
 
     def shared_kernels(self):
@@ -239,6 +246,8 @@ class Prompt:
         peers = coords(self.mesh, [b.core, *self.senders, self.plan, *self.gate, *self.down, *self.shared])
         if self.l1:
             peers.extend(coords(self.mesh, self.tilers))
+            if self.stage_shared:
+                peers.extend(coords(self.mesh, self.spares))
         rd, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for i, c in enumerate(workers):
             rd[c.x][c.y] = [i, *[t.buffer_address() for t in ios], *peers]
@@ -296,6 +305,8 @@ class Prompt:
             # Only the old residual and gamma pass. No registration as
             # a fabric consumer and no alias of any receive pages.
             space = [cb(grid, [i], count, ttnn.float32 if i in fp32 else BF16) for i, count in sizes if i <= 11]
+            if self.stage_shared:
+                space.extend([cb(grid, [25], 12, BF16), cb(grid, [27], 96, BF16)])
             if self.feed:
                 capacity = (n * 10 + 31 * 512) // 32
                 stride = 68 if n > 2048 else 96
@@ -398,6 +409,10 @@ class Prompt:
             for k in ks:
                 if role(k) in {"exchange.cpp", "wide.cpp", "wide_io.cpp", "shared_io.cpp", "shared_compute.cpp"}:
                     k.defines = [*k.defines, ("NEMO_SIDE_SHORTCUT", "1")]
+        if self.stage_shared:
+            for k in ks:
+                if role(k) in {"shared_io.cpp", "shared_compute.cpp", "wide_io.cpp", "wide.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_STAGE_SHARED", str(self.rows))]
         if self.prefetch:
             assert self.l1
             for k in ks:
@@ -540,7 +555,7 @@ class Prompt:
                 + self.helpers
                 + self.spares
                 + ([self.plan] if early else [])
-                + (self.shared if self.stage_mix & 1 else [])
+                + (self.shared if self.stage_mix & 1 or self.stage_shared else [])
             )
             sems.extend(
                 ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, participants, 0)

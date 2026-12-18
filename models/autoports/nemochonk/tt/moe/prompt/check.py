@@ -244,6 +244,7 @@ def main():
     p.add_argument(
         "--projection-ahead", type=int, nargs="+", choices=(0, 1, 2, 4, 6, 8), default=[int(Prompt.projection_ahead)]
     )
+    p.add_argument("--stage-shared", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.stage_shared)])
     p.add_argument("--feed", type=int, nargs="+", choices=(0, 2, 3, 4), default=[Prompt.feed])
     p.add_argument("--routing", type=int, nargs="+", choices=range(16), default=[Prompt.routing])
     p.add_argument("--diagonals", type=int, nargs="+", choices=range(4), default=[Prompt.diagonals])
@@ -318,6 +319,7 @@ def main():
                     lag,
                     notify,
                     route_rows,
+                    stage_shared,
                     feed,
                     routing,
                     diagonals,
@@ -341,6 +343,7 @@ def main():
                     a.w1_lag,
                     a.async_notify,
                     a.route_rows,
+                    a.stage_shared,
                     a.feed,
                     a.routing,
                     a.diagonals,
@@ -378,6 +381,8 @@ def main():
                     print("packet tiles", packet_tiles, flush=True)
                     Prompt.projection_ahead = ahead
                     Prompt.route_rows = route_rows
+                    Prompt.stage_shared = bool(stage_shared)
+                    print("stage shared", stage_shared, flush=True)
                     Prompt.feed = feed
                     print("feed", feed, flush=True)
                     Prompt.routing = routing

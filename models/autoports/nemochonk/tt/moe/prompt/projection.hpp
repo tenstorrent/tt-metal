@@ -59,25 +59,31 @@ void run() {
             matmul_block_init<true>(tilized, weights, 0, 1, 1, 96);
             pack_untilize_dest_init<1>(result);
 #else
-            pack_reconfig_data_format(tilized);
+#ifdef NEMO_STAGE_SHARED
+            if (pass) {
+#endif
+                pack_reconfig_data_format(tilized);
 #ifdef NEMO_FAST_PROMPT_PROJECTION
-            fast_tilize_init_with_dt<true>(input, 32, tilized);
+                fast_tilize_init_with_dt<true>(input, 32, tilized);
 #else
             tilize_init<true>(input, 32, tilized);
 #endif
-            for (uint32_t i = 0; i < stripes * blocks; ++i) {
-                cb_wait_front(input, 32);
-                cb_reserve_back(tilized, 32);
+                for (uint32_t i = 0; i < stripes * blocks; ++i) {
+                    cb_wait_front(input, 32);
+                    cb_reserve_back(tilized, 32);
 #ifdef NEMO_FAST_PROMPT_PROJECTION
-                fast_tilize_block<true>(input, 32, tilized);
+                    fast_tilize_block<true>(input, 32, tilized);
 #else
                 tilize_block<true>(input, 32, tilized);
 #endif
-                cb_push_back(tilized, 32);
-                cb_pop_front(input, 32);
-            }
+                    cb_push_back(tilized, 32);
+                    cb_pop_front(input, 32);
+                }
 #ifdef NEMO_FAST_PROMPT_PROJECTION
-            fast_tilize_uninit<true>(input, tilized, 32);
+                fast_tilize_uninit<true>(input, tilized, 32);
+#ifdef NEMO_STAGE_SHARED
+            }
+#endif
             cb_wait_front(tilized, 32 * stripes * blocks);
             matmul_block_init<true>(tilized, weights, 0, 1, blocks, 32 * stripes);
             pack_untilize_dest_init<1>(result);

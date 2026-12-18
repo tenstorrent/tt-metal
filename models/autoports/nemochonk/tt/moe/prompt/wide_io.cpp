@@ -126,12 +126,47 @@ void kernel_main() {
         } else {
 #ifndef NEMO_SHARED_PANELS
             notify(shared, shared_workers, 0);
+#ifdef NEMO_STAGE_SHARED
+            notify(shared + shared_workers + 16, 16, 0);
+#endif
 #endif
         }
     }
 #if defined(NEMO_SHORTCUT_ONLY) || defined(NEMO_TWIN_SPARE)
 #ifdef NEMO_FEED
     feed_latents(first);
+#elif defined(NEMO_STAGE_SHARED)
+    // All shortcut workers have identical local CB addresses. Publish
+    // the start of the 512-row ring before the first ready count.
+    static_assert(shared_workers == 16);
+    constexpr uint32_t panel = rows > 2048 ? 256 : 128;
+    const auto x = TensorAccessor(a, get_arg_val<uint32_t>(4), 6144);
+    if (!first) {
+        notify(shared, shared_workers, 3, get_write_ptr(27));
+    }
+    wait(0, 16);
+    for (uint32_t base = 0; base < rows; base += panel) {
+        const uint32_t p = base / panel;
+        if (base >= 512) {
+            const uint32_t done = p - 512 / panel;
+            const uint32_t mask = 0x10101010u & (~0u << (8 * (3 - done % 4)));
+            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + done / 4)), mask);
+        }
+        const auto end = base + panel < rows ? base + panel : rows;
+        for (uint32_t row = base; row < end; row += 32) {
+            cb_reserve_back(25, 6);
+            const auto dst = get_write_ptr(25);
+            for (uint32_t j = 0; j < 32 && row + j < end; ++j) {
+                noc_async_read_one_packet(x.get_noc_addr(row + j) + first * 384, dst + j * 384, 384);
+            }
+            noc_async_read_barrier();
+            cb_push_back(25, 6);
+        }
+        const uint32_t tiles = ((end - base + 31) / 32) * 6;
+        cb_wait_front(27, tiles);
+        notify(shared, shared_workers, 8 + p / 4, 1u << (8 * (3 - p % 4)));
+        cb_pop_front(27, tiles);
+    }
 #endif
     return;
 #endif

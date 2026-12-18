@@ -1,4 +1,4 @@
-Current item: Measure real prompt occupancy and savings from weight reuse | Started 2026-12-18T11:57:12Z | Next: Verify fused T4096 high water and replay | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
+Current item: Stage the shared expert input once per prompt panel | Started 2026-12-18T11:58:57Z | Next: Check exact weight accuracy and real 4096 timings | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -607,3 +607,7 @@ T4096 initial L1 W2 scratch estimate 776512 bytes vs ~735104 available at 149 Ki
 11:57 UTC. Contiguous 4K completed in 574.86 s (0.160 h CPU). Reproduce with reference/prompt_trace.py --generate. At 28 routed layers the mean number of distinct experts is 447.86, range 365–510. T4096 vs 2×T2048 vs 8×T512 vs 32×T128 takes 1534.96 vs 1795.39 vs 3254.86 vs 7322.29 groups of up to 32 rows. Each group reads 1,671,168 bytes per chip for both projections, so 14.5% fewer groups reduces this traffic by 0.850 ms of DRAM time per layer, 23.8 ms for 4K. Extrapolating ~5 µs/group gives 36.5 ms.
 
 1797594913 fast tail matched exactly at T512 plus 262144/524288/1048064 regional context but 23.38/38.43/71.50 vs 23.35/38.93/71.81 µs per row is marginal. 1797594980 T128/512/2048 prompt routing 0/1/9/13 exact, 0 vs 9 at 2048 6280/6269 L5 and 6019/6015 L27. <0.2% on this part. Keep the default. Reproduce prefix collision on the original two-eviction control and a separate one-eviction diagnostic measuring per-request forced spans. Preserve checks against every cold ID on both workloads.
+
+11:59 UTC. 1797595038 alternate latent feeders completed exactly but regressed T2048 at L5 6268→6419/6421/6425 µs and L27 6022→6383/6369/6366 µs. Extra downstream NoC synchronization outweighs W2 row assembly. Drop.
+
+Try an independent use of those workers after shortcut readout, estimate 0.24 h. The 16 paired shared workers each re-read and tile the entire W1 input. At T2048 these 201 MB start around 920 µs and end around 2480 µs, overlapping expert weights and delaying all shared reductions. 16 former shortcut workers can prepare one copy from 12.58 MB DRAM with 512 rows of staging and a local gather, retiring after 16 consumers. Saves 188.74 MB or 369 µs of DRAM time, also removes tilize setup and 96 transfer barriers per 1024 rows on each consumer. W1 math floor 583 µs/core versus 1550 µs observed. Expect 100–300 µs T2048 before W2 limits progress. Check 512/513/2048 against the existing tiler.

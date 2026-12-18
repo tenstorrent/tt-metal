@@ -244,70 +244,100 @@ void run() {
                     events::stamp(1 + pass * 2);
                 }
             }
-#ifdef NEMO_SHARED_TILES
-            const uint32_t width = 2 * stripes;
-            const uint32_t row = start + (index / 16) * 32;
-            cb_reserve_back(25, 8);
-            for (uint32_t r = 0; r < 32 && row + r < batch; ++r) {
-                noc_async_read_one_packet(
-                    x.get_noc_addr(row + r) + (index % 16) * width * 64,
-                    get_write_ptr(25) + r * width * 64,
-                    width * 64);
-            }
-            noc_async_read_barrier();
-            cb_push_back(25, 8);
-            cb_wait_front(30, 6);
-            // The previous slot is safe to overwrite because publication
-            // of panel p also acknowledges all reads of panel p-1. CB30
-            // has two slots. Workers publish after tilization on every pass.
-            signal(shared, shared_workers, 1);
-            const uint32_t epoch = pass * ((batch + 63) / 64) + start / 64 + 1;
-            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), epoch * 32);
-            cb_reserve_back(27, 32 * width);
-#ifdef NEMO_SHARED_CAST
-            // This slot belongs to the current window on all workers.
-            // Each producer has completed the previous compute step
-            // before pushing its tilized slice and signalling semaphore 1.
-            // CB27 has identical offsets and page order on the rectangle.
-            const auto lo = arg(shared);
-            const auto hi = arg(shared + 31);
-            const auto a = noc_index == 0 ? lo : hi;
-            const auto b = noc_index == 0 ? hi : lo;
-            const auto target = get_noc_multicast_addr(
-                a >> 16, a & 65535, b >> 16, b & 65535, get_write_ptr(27) + index * width * 2048);
-            noc_async_write_multicast_loopback_src(get_read_ptr(30), target, width * 2048, 32);
-            noc_async_write_barrier();
-            signal(shared, shared_workers, 2);
-            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), epoch * 32);
-#else
-            for (uint32_t j = 0; j < 32; ++j) {
-                const uint32_t lane = (j + index) % 32;
-                const uint32_t xy = arg(shared + lane);
-                const uint64_t src = get_noc_addr(xy >> 16, xy & 65535, get_read_ptr(30));
-                noc_async_read_one_packet(src, get_write_ptr(27) + lane * width * 2048, width * 2048);
-            }
-            noc_async_read_barrier();
+#ifdef NEMO_STAGE_SHARED
+            if (!pass) {
+                static_assert(role == 0 && shared_workers == 16 && blocks == 1);
+                constexpr uint32_t panel = batch > 2048 ? 256 : 128;
+                constexpr uint32_t sources = shared + shared_workers;
+                const uint32_t p = start / panel;
+                if (start % panel == 0) {
+                    const auto mask = 0x10101010u & (~0u << (8 * (3 - p % 4)));
+                    noc_semaphore_wait_min(
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4)), mask);
+                }
+                auto* address = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
+                noc_semaphore_wait_min(address, 1);
+                const uint32_t from = *address + start / 32 % 16 * 12288;
+                cb_reserve_back(27, 96);
+                const uint32_t dst = get_write_ptr(27);
+                for (uint32_t i = 0; i < 16; ++i) {
+                    const uint32_t lane = (index + i) % 16;
+                    const uint32_t xy = arg(sources + lane);
+                    noc_async_read_one_packet(get_noc_addr(xy >> 16, xy & 65535, from), dst + lane * 12288, 12288);
+                }
+                noc_async_read_barrier();
+                cb_push_back(27, 96);
+                if ((start + 32) % panel == 0 || start + 32 >= batch) {
+                    signal(sources, 16, 8 + p / 4, 1u << (8 * (3 - p % 4)));
+                }
+            } else
 #endif
-            cb_pop_front(30, 6);
-            cb_push_back(27, 32 * width);
+            {
+#ifdef NEMO_SHARED_TILES
+                const uint32_t width = 2 * stripes;
+                const uint32_t row = start + (index / 16) * 32;
+                cb_reserve_back(25, 8);
+                for (uint32_t r = 0; r < 32 && row + r < batch; ++r) {
+                    noc_async_read_one_packet(
+                        x.get_noc_addr(row + r) + (index % 16) * width * 64,
+                        get_write_ptr(25) + r * width * 64,
+                        width * 64);
+                }
+                noc_async_read_barrier();
+                cb_push_back(25, 8);
+                cb_wait_front(30, 6);
+                // The previous slot is safe to overwrite because publication
+                // of panel p also acknowledges all reads of panel p-1. CB30
+                // has two slots. Workers publish after tilization on every pass.
+                signal(shared, shared_workers, 1);
+                const uint32_t epoch = pass * ((batch + 63) / 64) + start / 64 + 1;
+                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), epoch * 32);
+                cb_reserve_back(27, 32 * width);
+#ifdef NEMO_SHARED_CAST
+                // This slot belongs to the current window on all workers.
+                // Each producer has completed the previous compute step
+                // before pushing its tilized slice and signalling semaphore 1.
+                // CB27 has identical offsets and page order on the rectangle.
+                const auto lo = arg(shared);
+                const auto hi = arg(shared + 31);
+                const auto a = noc_index == 0 ? lo : hi;
+                const auto b = noc_index == 0 ? hi : lo;
+                const auto target = get_noc_multicast_addr(
+                    a >> 16, a & 65535, b >> 16, b & 65535, get_write_ptr(27) + index * width * 2048);
+                noc_async_write_multicast_loopback_src(get_read_ptr(30), target, width * 2048, 32);
+                noc_async_write_barrier();
+                signal(shared, shared_workers, 2);
+                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), epoch * 32);
+#else
+                for (uint32_t j = 0; j < 32; ++j) {
+                    const uint32_t lane = (j + index) % 32;
+                    const uint32_t xy = arg(shared + lane);
+                    const uint64_t src = get_noc_addr(xy >> 16, xy & 65535, get_read_ptr(30));
+                    noc_async_read_one_packet(src, get_write_ptr(27) + lane * width * 2048, width * 2048);
+                }
+                noc_async_read_barrier();
+#endif
+                cb_pop_front(30, 6);
+                cb_push_back(27, 32 * width);
 #elif defined(NEMO_L1_PROJECTION)
 #if !defined(NEMO_PROJECTION_AHEAD) && !defined(NEMO_EARLY_PIECES)
-            collect(start, index);
+                collect(start, index);
 #endif
 #else
-            for (uint32_t b = 0; b < blocks; ++b) {
-                for (uint32_t s = 0; s < stripes; ++s) {
-                    cb_reserve_back(25, 32);
-                    uint32_t tile = get_write_ptr(25);
-                    for (uint32_t r = 0; r < 32 && start + b * 32 + r < batch; ++r) {
-                        auto src = x.get_noc_addr(start + b * 32 + r) + s * 2048;
-                        noc_async_read_one_packet(src, tile + r * 2048, 2048);
+                for (uint32_t b = 0; b < blocks; ++b) {
+                    for (uint32_t s = 0; s < stripes; ++s) {
+                        cb_reserve_back(25, 32);
+                        uint32_t tile = get_write_ptr(25);
+                        for (uint32_t r = 0; r < 32 && start + b * 32 + r < batch; ++r) {
+                            auto src = x.get_noc_addr(start + b * 32 + r) + s * 2048;
+                            noc_async_read_one_packet(src, tile + r * 2048, 2048);
+                        }
+                        noc_async_read_barrier();
+                        cb_push_back(25, 32);
                     }
-                    noc_async_read_barrier();
-                    cb_push_back(25, 32);
                 }
-            }
 #endif
+            }
 #ifdef NEMO_DIAGONALS
             const auto output_row = fetch_row(start, index);
 #else
