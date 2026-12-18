@@ -48,8 +48,22 @@ def compute_config(exact):
     return config
 
 
-def stage(mesh, packed, history, state, projected, result, mask, rows, groups=8, excluded=None, diagnostic=None):
-    """Return kernels, CBs and semaphores. Projected rows are ready at launch.
+def stage(
+    mesh,
+    packed,
+    history,
+    state,
+    projected,
+    result,
+    mask,
+    rows,
+    groups=8,
+    excluded=None,
+    diagnostic=None,
+    sync=None,
+    workers=None,
+):
+    """Return kernels, CBs and semaphores. Optional sync connects upstream and downstream GEMMs.
 
     Per rank the row-major BF16 projected/result tensors have shapes
     [rows*6,784] and [rows*6,64]. History, state and packed weights follow
@@ -66,6 +80,9 @@ def stage(mesh, packed, history, state, projected, result, mask, rows, groups=8,
     # Use contiguous heads within each worker group.
     scans = slots[:6]
     preparers = slots[6 : 6 + 6 * groups]
+    if sync is not None:
+        sync.link("up", workers, "prepare", preparers, 0)
+        sync.link("scan", scans, "down", workers, 1)
     pg = core_set(preparers)
     sg = core_set(scans)
     combined = core_set(scans + preparers)
@@ -112,13 +129,18 @@ def stage(mesh, packed, history, state, projected, result, mask, rows, groups=8,
             cta.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         rt = ttnn.RuntimeArgs()
         for i, c in enumerate(preparers if is_prep else scans):
-            rt[c.x][c.y] = [*(t.buffer_address() for t in tensors), *extra(i % 6, i // 6)]
+            values = [*(t.buffer_address() for t in tensors), *extra(i % 6, i // 6)]
+            if sync is not None and name in ("prepare_read", "scan_write"):
+                tag = "prepare" if is_prep else "scan"
+                values.extend(sync(c, tag))
+            rt[c.x][c.y] = values
         return ttnn.KernelDescriptor(
             kernel_source=str(HERE / "prefill" / (name + ".cpp")),
             core_ranges=pg if is_prep else sg,
             compile_time_args=cta,
             runtime_args=rt,
             config=config,
+            defines=[("FUSED_PROJ", "1")] if sync is not None else [],
         )
 
     def xy(core):

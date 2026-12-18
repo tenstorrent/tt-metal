@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "sync.hpp"
+
+// Grouping describes DRAM pages only. One GDP row spans six 784-element
+// groups, so the two halves of a tile can land on different pages.
+void kernel_main() {
+    constexpr uint32_t m = get_compile_time_arg_val(0), k_down = get_compile_time_arg_val(1);
+    constexpr uint32_t up = get_compile_time_arg_val(2), down = get_compile_time_arg_val(3);
+    constexpr uint32_t first = get_compile_time_arg_val(4), stop = get_compile_time_arg_val(5);
+    constexpr uint32_t groups = get_compile_time_arg_val(7), proj_width = get_compile_time_arg_val(8);
+    constexpr auto args = TensorAccessorArgs<9>();
+    const uint32_t index = get_arg_val<uint32_t>(0), rows = get_arg_val<uint32_t>(1);
+    uint32_t sync = 6;
+    for (uint32_t pass = first; pass < stop; ++pass) {
+        const uint32_t kgroups = pass ? groups : 1;
+        const uint32_t ngroups = pass ? 1 : groups;
+        const uint32_t ktiles = pass ? k_down : 96;
+        const uint32_t cols = pass ? down : up;
+        const uint32_t src_page = ktiles * 64 / kgroups;
+        const uint32_t dst_page = pass ? 6144 : proj_width * 2 / ngroups;
+        const auto src = TensorAccessor(args, get_arg_val<uint32_t>(2 + pass * 2), src_page);
+        const auto dest = TensorAccessor(args, get_arg_val<uint32_t>(3 + pass * 2), dst_page);
+        await_input(sync);
+        for (uint32_t start = 0; start < rows; start += m * 32) {
+            for (uint32_t i = 0; i < m; ++i) {
+                cb_reserve_back(0, ktiles);
+                uint32_t p = get_write_ptr(0);
+                for (uint32_t t = 0; t < 32 && start + i * 32 + t < rows; ++t) {
+                    for (uint32_t g = 0; g < kgroups; ++g) {
+                        auto address = src.get_noc_addr((start + i * 32 + t) * kgroups + g);
+                        noc_async_read(address, p, src_page);
+                        p += src_page;
+                    }
+                }
+                // Padded rows are independent GEMM rows and never published.
+                noc_async_read_barrier();
+                cb_push_back(0, ktiles);
+            }
+            for (uint32_t c = 0; c < cols; ++c) {
+                cb_wait_front(16, m);
+                for (uint32_t half = 0; half < 2; ++half) {
+                    uint32_t off = (index * cols + c) * 64 + half * 32;
+                    uint32_t page = off / dst_page;
+                    if (page >= ngroups) {
+                        continue;
+                    }
+                    uint32_t offset = off % dst_page;
+                    for (uint32_t t = 0; t < m * 32 && start + t < rows; ++t) {
+                        uint32_t p = get_read_ptr(16) + (t / 16) * 1024 + half * 512 + (t % 16) * 32;
+                        noc_async_write(p, dest.get_noc_addr((start + t) * ngroups + page) + offset, 32);
+                    }
+                }
+                noc_async_write_barrier();
+                cb_pop_front(16, m);
+            }
+        }
+        signal_next(sync);
+        sync += 4 + get_arg_val<uint32_t>(sync + 3);
+    }
+}

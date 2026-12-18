@@ -1,4 +1,4 @@
-Current item: full stack teacher forcing | Started 2026-12-18T01:52:24Z | Next: batched decode | B1 32768 decode DRAM utilization: unmeasured
+Current item: B1 decode profile and serving | Started 2026-12-18T02:04:57Z | Next: batched decode | B1 32768 decode DRAM utilization: unmeasured
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -60,3 +60,22 @@ The f97f64e97a unsegmented replicated embedding upload stalled. Triage blocked o
 ## Full-stack decode
 
 Plan 1.5 agent hours for traced B1 and logits on short trajectories. Expected unoptimized latency about 11 ms at short contexts from the sum of standalone layer times. B1 scratch has to fit below 1.5 MiB on the fabric core. Reuse L1 allocations between serialized layers. Emit all 72 sublayers as 72 distinct fused programs, plus token lookup, vocabulary head, and sampler. The endpoints respectively consume the sampled token, span the full vocabulary after the last residual, and depend on the vocabulary reduction and generation settings. Keep token slots, recurrent state selection, KV mapping and positions device-resident during replay.
+
+### First full-stack results
+
+- MoE sweep 471c22975f through 6a8dd036b4. 0.196 h elapsed with queue interleaving. 28 fused layers, mean 158.757 µs (158.145–159.507). Positions 0/17/235/511. All ranks agreed, 109/112 exactly matched the ten fp32 experts. Three swaps of the final expert at the cutoff. Mixer key and position (5,0), (14,0), (27,511) had margins 0.00008240, 0.00017336, 0.00008371 and output relative L2 0.002310, 0.009276, 0.044030. Last exceeds 0.04, minimum residual PCC 0.9990305. All 112 matched the fp32 gate on the **device** shortcut input. Rounding before gate selection can change the chosen expert, even though its effect on the output depends heavily on the token. Investigate more precise residuals before release.
+- 0082d07c36 failed simultaneous endpoint binding (L1 overrun by 22,976 bytes). Shared buffers across buckets. 91b69863d6 passed 1/4/8/16 endpoint generator checks. 0e51e6b0f0 traced seven sublayers including one DSA, one MoE, three GDP and two dense FFNs. At position 23 relative residual error 0.00451, compact 0.00462.
+- fd1742b381 completed 512 short positions on the B1 stack in 0.194 h from integration start. Per-token teacher forcing on input IDs with traced lookup, 72 fused sublayers and head. 482 scored, model path before vLLM. At 511 fixed position, 64 timed steps 12.2618 ms original and 12.0104 ms compact (0.2514 ms gained vs 0.4864 ms expected). Keep original for now pending long accuracy and served results. Initial weight cache 89.25 GiB, full load 35.41 s. Transfer in groups of 64 experts, cache by checkpoint and layout version.
+
+| Variant | Positions | KL mean | KL p95 | Top-1 |
+|---|---|---:|---:|---:|
+| Original | 0–511 | 0.002494 | 0.005098 | 98.55% |
+| Original | 0–127 | 0.005809 | 0.008847 | 98.44% |
+| Original | 128–255 | 0.001948 | 0.008462 | 100.00% |
+| Original | 256–383 | 0.001162 | 0.004463 | 96.69% |
+| Original | 384–511 | 0.000884 | 0.002645 | 99.22% |
+| Compact | 0–511 | 0.001932 | 0.004938 | 98.13% |
+
+### First profile
+
+Plan 0.5 h for full replay and an initial generator vs HTTP check. The layer sum is about 10.5 ms at short contexts, leaving about 1.8 ms to identify. Measure at target context using cache rows extended with seeded noise from real layer vectors while prefill integration is underway. Untimed host initialization, no host sampling. Repeat with real prefill for release. B1 32768 planned floor 5.787 ms, which counts all replicated latent expansion weights (0.194 ms more than the initial sharded assumption).

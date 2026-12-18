@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "api/dataflow/dataflow_api.h"
+#include "../projection/sync.hpp"
 
 void kernel_main() {
     constexpr auto sa = TensorAccessorArgs<1>();
@@ -32,6 +32,9 @@ void kernel_main() {
         noc_async_write_barrier();
         cb_pop_front(32, 2);
     }
+#ifdef FUSED_PROJ
+    signal_next(7);
+#endif
     cb_wait_front(26, 8);
     for (uint32_t i = 0; i < 8; ++i) {
         noc_async_write(get_read_ptr(26) + 4096 * i, state.get_noc_addr(head * 8 + i), 4096);

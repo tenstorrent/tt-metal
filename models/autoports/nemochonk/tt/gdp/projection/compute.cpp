@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/tilize.h"
+#include "api/compute/matmul.h"
+#include "api/compute/pack.h"
+
+void kernel_main() {
+    constexpr uint32_t m = get_compile_time_arg_val(0), k_down = get_compile_time_arg_val(1);
+    constexpr uint32_t up = get_compile_time_arg_val(2), down = get_compile_time_arg_val(3);
+    constexpr uint32_t first = get_compile_time_arg_val(4), stop = get_compile_time_arg_val(5);
+    constexpr uint32_t chunk = get_compile_time_arg_val(6);
+    compute_kernel_hw_startup(0, 1, 2);
+    for (uint32_t pass = first; pass < stop; ++pass) {
+        const uint32_t kt = pass ? k_down : 96;
+        const uint32_t cols = pass ? down : up;
+        for (uint32_t start = 0; start < get_arg_val<uint32_t>(0); start += m * 32) {
+            tilize_init<true>(0, kt, 2);
+            for (uint32_t i = 0; i < m; ++i) {
+                cb_wait_front(0, kt);
+                cb_reserve_back(2, kt);
+                tilize_block<true>(0, kt, 2);
+                cb_push_back(2, kt);
+                cb_pop_front(0, kt);
+            }
+            tilize_uninit(0, 2);
+            cb_wait_front(2, m * kt);
+            matmul_init(2, 1);
+            for (uint32_t c = 0; c < cols; ++c) {
+                tile_regs_acquire();
+                for (uint32_t k = 0; k < kt; k += chunk) {
+                    cb_wait_front(1, chunk);
+                    for (uint32_t n = 0; n < chunk; ++n) {
+                        for (uint32_t i = 0; i < m; ++i) {
+                            matmul_tiles(2, 1, i * kt + k + n, n, i);
+                        }
+                    }
+                    cb_pop_front(1, chunk);
+                }
+                tile_regs_commit();
+                cb_reserve_back(16, m);
+                tile_regs_wait();
+                for (uint32_t i = 0; i < m; ++i) {
+                    pack_tile(i, 16);
+                }
+                tile_regs_release();
+                cb_push_back(16, m);
+            }
+            cb_pop_front(2, m * kt);
+        }
+    }
+}

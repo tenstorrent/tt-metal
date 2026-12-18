@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "api/dataflow/dataflow_api.h"
+#include "../projection/sync.hpp"
 
 namespace {
 void zeros(uint32_t p, uint32_t bytes) {
@@ -53,6 +53,9 @@ void kernel_main() {
     noc_async_read_barrier();
     cb_push_back(24, 4);
     auto w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(p);
+#ifdef FUSED_PROJ
+    await_input(7);
+#endif
     for (uint32_t start = first * 8; start < rows; start += groups * 8) {
         uint32_t valid = rows - start < 8 ? rows - start : 8;
         cb_reserve_back(25, 11);

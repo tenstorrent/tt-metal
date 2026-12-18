@@ -1,0 +1,172 @@
+# SPDX-License-Identifier: Apache-2.0
+"""TT projection pairs using the same bank-sharded weights for generation and prompt chunks."""
+
+import math
+
+import ttnn
+
+from ..dense import BF16, coords, stream
+from . import prefill_op
+from .op import HERE
+from .prefill_op import cb, core_set
+
+
+def allocate(mesh, rows, width):
+    return ttnn.empty(
+        [rows, width],
+        dtype=BF16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
+class Sync:
+    """Disjoint phase dependencies within one program."""
+
+    def __init__(self, mesh):
+        self.mesh = mesh
+        self.needs = {}
+        self.signals = {}
+        self.cores = {}
+
+    def link(self, source, producers, target, consumers, slot):
+        assert target not in self.needs and source not in self.signals
+        self.needs[target] = [slot, len(producers)]
+        self.signals[source] = [slot, len(consumers), *coords(self.mesh, consumers)]
+        self.cores.setdefault(slot, {}).update({(c.x, c.y): c for c in producers + consumers})
+
+    def __call__(self, core, tag):
+        return self.needs.get(tag, [0, 0]) + self.signals.get(tag, [0, 0])
+
+    def semaphores(self):
+        return [
+            ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set(list(c.values())), initial_value=0)
+            for i, c in self.cores.items()
+        ]
+
+
+def assembled(parts, sync, tensors):
+    kernels, cbs, sems = [], [], sync.semaphores()
+    tensors = list(tensors)
+    result = tensors.pop()
+    for k, c, s, t in parts:
+        kernels.extend(k)
+        cbs.extend(c)
+        sems.extend(s)
+        tensors.extend(t)
+    tensors.append(result)
+    program = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
+    return lambda: ttnn.generic_op(tensors, program)
+
+
+class ProjectionPair:
+    """Bind one GDP or DSA projection pair to buffers holding contiguous prompt rows."""
+
+    def __init__(self, decode, stage=None, groups=8):
+        self.mesh = decode.mesh_device
+        self.stage = decode.stage if stage is None else stage
+        self.decode = decode
+        self.groups = groups
+        self.dsa = hasattr(self.stage, "normalized_cols")
+        self.pages = 1 if self.dsa else 6
+        self.mask = None if self.dsa else prefill_op.constants(self.mesh)
+        avoid = getattr(self.stage, "norm_cores", ())
+        self.layout = stream._BankStreamOp(self.mesh, decode.readers, exclude=avoid)
+        self.workers = [a[0] for a in self.layout.assignments]
+
+    def fragment(self, x, projected, mixed, partial, rows, first, stop, sync):
+        pair = self.decode
+        m = 1 if rows <= 32 else 2 if rows <= 64 else 4
+        k = self.stage.out_k
+        down = 12 // pair.readers
+        chunk = math.gcd(96, k)
+        tiles = 96 * pair.cols + down * k
+        grid = self.layout.cores
+        cbs = [cb(grid, [i], n, BF16) for i, n in [(0, 96), (1, chunk * 2), (2, 96 * m), (16, m * 2)]]
+        rt, wt, ct = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for c, b, r, _ in self.layout.assignments:
+            index = b * pair.readers + r
+            src = x
+            if self.dsa:
+                lower, upper = self.stage.normalized_cols
+                assert lower % (32 * pair.cols) == upper % (32 * pair.cols) == 0
+                if lower <= index * pair.cols * 32 < upper:
+                    src = self.stage.normalized_x
+            rt[c.x][c.y] = [pair.weights.buffer_address(), b, r * tiles * 2048, rows]
+            deps = []
+            for i in range(first, stop):
+                deps.extend(sync(c, ("up", "down")[i]))
+            wt[c.x][c.y] = [
+                index,
+                rows,
+                src.buffer_address(),
+                projected.buffer_address(),
+                mixed.buffer_address(),
+                partial.buffer_address(),
+                *deps,
+            ]
+            ct[c.x][c.y] = [rows]
+        args = [m, k, pair.cols, down, first, stop, chunk, self.pages, self.stage.in_width]
+
+        def kernel(name, config, rt, extra=()):
+            return ttnn.KernelDescriptor(
+                kernel_source=str(HERE / "projection" / (name + ".cpp")),
+                core_ranges=grid,
+                compile_time_args=[*args, *extra],
+                runtime_args=rt,
+                config=config,
+            )
+
+        kernels = [
+            kernel("read", ttnn.ReaderConfigDescriptor(), rt),
+            kernel("io", ttnn.WriterConfigDescriptor(), wt, ttnn.TensorAccessorArgs(x).get_compile_time_args()),
+            kernel(
+                "compute",
+                ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+                ),
+                ct,
+            ),
+        ]
+        return kernels, cbs, [], [pair.weights]
+
+    def bind(self, x, rows):
+        stage = self.stage
+        projected = allocate(self.mesh, rows * self.pages, stage.in_width // self.pages)
+        mixed = allocate(self.mesh, rows * self.pages, 32 * stage.out_k // self.pages)
+        partial = allocate(self.mesh, rows, 3072)
+        args = x, projected, mixed, partial, rows
+        sync = Sync(self.mesh)
+        if self.dsa:
+            stage.allocate(rows)
+            norm = [ttnn.CoreCoord(*xy) for xy in stage.norm_cores]
+            sync.link("qnorm", norm, "up", self.workers, 0)
+            up = assembled([stage.qnorm(x, rows, sync), self.fragment(*args, 0, 1, sync)], sync, [x, projected])
+            body = stage.bind(projected, mixed, rows)
+            blank = Sync(self.mesh)
+            down = assembled([self.fragment(*args, 1, 2, blank)], blank, [mixed, partial])
+
+            def run():
+                up()
+                body()
+                down()
+
+        else:
+            state = [stage.packed, stage.history, stage.state]
+            body = prefill_op.stage(
+                self.mesh,
+                *state,
+                projected,
+                mixed,
+                self.mask,
+                rows,
+                self.groups,
+                self.layout.cores,
+                sync=sync,
+                workers=self.workers,
+            )
+            run = assembled(
+                [(*body, [*state, self.mask]), self.fragment(*args, 0, 2, sync)], sync, [x, projected, mixed, partial]
+            )
+        return run, projected, mixed, partial
