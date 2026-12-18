@@ -38,6 +38,50 @@ inline void clear(uint32_t hist, uint32_t n = 2048) {
     }
 }
 
+#ifdef CANONICAL_ORDER
+// Stable low and high digit passes over the final winners. Both scratch
+// regions are private to this worker and unused once ranking is complete.
+template <bool High>
+inline void digit_pass(uint32_t src, uint32_t dst, uint32_t histogram, uint32_t last) {
+    auto counts = words(histogram);
+    const uint32_t bins = High ? (last >> 10) + 1 : 1024;
+    const auto digit = [](uint32_t v) { return High ? v >> 10 : v & 1023u; };
+    clear(histogram, bins);
+    auto in = words(src);
+    auto out = words(dst);
+    for (uint32_t j = 0; j < TOP; ++j) {
+        auto d = digit(in[j]);
+        counts[d] = counts[d] + 1;
+    }
+    uint32_t start = 0;
+    for (uint32_t i = 0; i < bins; ++i) {
+        const auto count = counts[i];
+        counts[i] = start;
+        start += count;
+    }
+    for (uint32_t j = 0; j < TOP; ++j) {
+        const auto pos = in[j];
+        const auto d = digit(pos);
+        const auto ix = counts[d];
+        counts[d] = ix + 1;
+        out[ix] = pos;
+    }
+}
+
+inline void chronological(uint32_t id, uint32_t first, uint32_t owned, uint32_t local) {
+    const auto scratch = get_write_ptr(CUTOFF);
+    const auto hist = scratch + TOP * 4;
+    for (uint32_t i = 0; i < LOCAL_ROWS; ++i) {
+        const auto r = (id % SHARDS) * LOCAL_ROWS + i;
+        if (r < owned && first + r >= TOP) {
+            const auto ids = local + i * TOP * 4;
+            digit_pass<false>(ids, scratch, hist, first + r);
+            digit_pass<true>(scratch, ids, hist, first + r);
+        }
+    }
+}
+#endif
+
 inline void add(uint32_t hist, uint32_t key) {
     auto p = words(hist);
     const auto d = coarse(key);
@@ -499,6 +543,9 @@ void kernel_main() {
                     release_winners(id);
 #endif
                 }
+#ifdef CANONICAL_ORDER
+                chronological(id, start + mine, owned, local);
+#endif
             }
             if constexpr (RANKS > 1 && !ALL_HEADS) {
                 share(id, dst_id);

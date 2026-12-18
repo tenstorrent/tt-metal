@@ -23,6 +23,7 @@ def buffers(grid, k):
 
 
 class Prompt:
+    window = 256
     parallel = False
     fast_projection = False
     panel_projection = False
@@ -181,6 +182,12 @@ class Prompt:
             ks.extend(extra)
             cbs.extend(buf)
         grid = ranges(self.up + self.down + self.shared + self.helpers + self.senders + [self.plan])
+        # Distinct arrival counters protect overlapping receive slots.
+        window = self.window if self.rows > 256 else 256
+        assert window in (64, 128, 256)
+        for k in ks:
+            if Path(k.kernel_source).name in {"shared_io.cpp", "exchange.cpp", "wide_io.cpp", "wide.cpp"}:
+                k.defines = [*k.defines, ("NEMO_MOE_WINDOW", str(window))]
         if self.fast_projection or self.l1:
             for k in ks:
                 k.defines = [*k.defines, ("NEMO_FAST_PROMPT_PROJECTION", "1")]
@@ -234,6 +241,7 @@ class Prompt:
                     rt,
                     moe=True,
                 )
+                sender.defines = [*sender.defines, ("NEMO_MOE_WINDOW", str(window))]
                 Port(self.mesh, core)._add_sender(pos, desc, sender, link)
             program[ttnn.MeshCoordinateRange(pos, pos)] = desc
         tensors = [

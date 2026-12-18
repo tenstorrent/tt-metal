@@ -40,8 +40,9 @@ void kernel_main() {
             // Pair the existing cross-rank heartbeat with local credits.
             // Every worker has consumed window n before any sender on
             // any rank may overwrite its 16 receive slots in n+1.
-            if (rows > 256 && i % 256 < links && i >= 256) {
-                noc_semaphore_wait_min(registered, workers * (1 + i / 256));
+            constexpr uint32_t window = NEMO_MOE_WINDOW;
+            if (i >= 256 && i % window < links) {
+                noc_semaphore_wait_min(registered, workers * (2 + (i - 256) / window));
             }
 #endif
             for (uint32_t j = 0; j < 2; ++j) {
@@ -65,7 +66,9 @@ void kernel_main() {
         index %= 16;
 #endif
         uint32_t slot = base + index * 4 * payload_bytes;
-#ifdef NEMO_ROW_READY
+#ifdef MOE_PAYLOAD
+        uint32_t arrival = get_semaphore((i % 256) / NEMO_MOE_WINDOW);
+#elif defined(NEMO_ROW_READY)
         uint32_t arrival = get_write_ptr(53) + index * 64;
 #else
         uint32_t arrival = get_semaphore(5);

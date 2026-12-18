@@ -32,6 +32,7 @@ def bind(
     prune=False,
     compact=False,
     own_queries=False,
+    canonical=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -135,6 +136,10 @@ def bind(
     tensors = [projected, pos, table, kv, ik_cache, out]
     if own_queries:
         cache_options.append(("OWN_QUERIES", "1"))
+    if canonical:
+        # High digit counts use the score buffer after the temporary IDs.
+        assert table.shape[-1] * block_size <= (64 * 1024 - 2048) * 1024
+        cache_options.append(("CANONICAL_ORDER", "1"))
     if prune or compact:
         cache_options.append(("PRUNE_INDEX", "1"))
     if compact:

@@ -130,7 +130,9 @@ def main():
     p.add_argument("--fast-projection", action="store_true", default=Prompt.fast_projection)
     p.add_argument("--panel-projection", action="store_true", default=Prompt.panel_projection)
     p.add_argument("--l1-projection", action="store_true", default=Prompt.l1_projection)
+    p.add_argument("--window", type=int, choices=(64, 128, 256), default=Prompt.window)
     a = p.parse_args()
+    Prompt.window = a.window
     Prompt.l1_projection = a.l1_projection
     Prompt.panel_projection = a.panel_projection
     Prompt.fast_projection = a.fast_projection

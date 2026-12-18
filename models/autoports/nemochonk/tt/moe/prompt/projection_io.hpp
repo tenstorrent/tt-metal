@@ -117,9 +117,10 @@ void run() {
 #endif
             }
 #endif
-            if (pass == 2 && start % 256 == 0) {
+            if (pass == 2 && start % NEMO_MOE_WINDOW == 0) {
                 noc_semaphore_wait_min(
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)), (1 + start / 256) * helpers);
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)),
+                    (1 + start / NEMO_MOE_WINDOW) * helpers);
             }
             if constexpr (role == 0) {
                 if (start == 0) {
@@ -158,7 +159,7 @@ void run() {
                 noc_async_write_barrier();
                 cb_pop_front(28, blocks);
             }
-            if (pass == 2 && ((start + blocks * 32) % 256 == 0 || start + blocks * 32 >= batch)) {
+            if (pass == 2 && ((start + blocks * 32) % NEMO_MOE_WINDOW == 0 || start + blocks * 32 >= batch)) {
                 signal(workers, helpers, 7);
             }
         }

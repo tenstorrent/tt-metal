@@ -98,8 +98,9 @@ void kernel_main() {
         sum_projections();
     }
     cb_wait_front(gamma_latent, 1);
-    for (uint32_t base = 0; base < count; base += 16) {
-        const uint32_t window = count - base < 16 ? count - base : 16;
+    constexpr uint32_t panel = NEMO_MOE_WINDOW / 16;
+    for (uint32_t base = 0; base < count; base += panel) {
+        const uint32_t window = count - base < panel ? count - base : panel;
         cb_wait_front(received, 16 * window);
         for (uint32_t i = 0; i < window; ++i) {
             normalize_latent(i);

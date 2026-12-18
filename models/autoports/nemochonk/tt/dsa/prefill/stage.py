@@ -29,6 +29,7 @@ class DSA:
     sharing = "auto"
     own_queries = False
     compact = False
+    canonical = False
 
     def __init__(self, mesh, w):
         self.mesh = mesh
@@ -59,7 +60,7 @@ class DSA:
 
     def bind(self, projected, mixed, rows, metadata=None, row_offset=0):
         assert self.cache is not None
-        options = {}
+        options = dict(canonical=self.canonical)
         sharing = self.sharing
         if sharing == "auto":
             # At 128 rows, give each TP-local query two workers. Larger
@@ -78,7 +79,7 @@ class DSA:
         if sharing is not None:
             queries, shards = sharing
             owned = self.own_queries and rows in (128, 256, 512)
-            options = dict(fabric=True, queries=queries, shards=shards, own_queries=owned, compact=self.compact)
+            options.update(fabric=True, queries=queries, shards=shards, own_queries=owned, compact=self.compact)
         return bind(
             self.mesh,
             projected,

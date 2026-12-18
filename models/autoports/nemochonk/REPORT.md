@@ -1,4 +1,4 @@
-Current item: Desynchronize expert column reads and profile in-flight group transfers | Started 2026-12-18T04:16:51Z | Next: Larger cold prompts and SWE checkpoint | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Overlap prompt MoE fabric delivery with latent expansion during SWE | Started 2026-12-18T04:19:37Z | Next: Verify SWE and measure expert reuse | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -287,3 +287,7 @@ Estimate 0.3 h. Exact useful GDP widths per rank are 4632 total, 3364 eligible f
 59d6729848 1797567341. 56-reader route passes at 256, 512 and 2048. T2048 planner ready at 4.927 vs 6.708 ms, saving 1.781 ms vs 1.70 predicted. Whole block 19.520 vs 20.999 ms. T512 6.726 ms. 1797567374 BFP8_B head alone B1 507.713 µs (floor 417.792), B4 538.885, B16 654.510, 24/24 top-1, peak KL 0.000408.
 
 Estimate 0.14 h for column order and packet overlap. Each of 56 readers fetches K=24 or 32 source columns in the same order. Sustaining 43.2 GB/s per core for 852 groups of M32 requires at least 1.29 ms for 32 columns, vs 10.29 ms observed for the combined transfers, matmuls, weight reads and scatter. A fully serialized column costs 1.52 µs per group. Test a different starting column per reader (target 0.4–1.0 ms), and varying the synchronization interval, holding the order of each dot product fixed.
+
+### TP4 receive overlap
+
+SWE-easy 1797567445-59d6729848 started at 04:17:26 with 4 slots, 131072 context, 524288 KV and 16 GDP snapshots. In parallel estimate 0.20 h for the existing 16-row receive buffer to cover two or four windows. T2048 1797567341 shows 204.64 µs waiting for the first 256-row TP transfer and a total of 3.49 ms in transfer, latent projection and combination. Seven later transfers could save at most ~1.43 ms if equally costly and fully covered. Give each in-flight window independent packet counts. Every rank must release its slots before any sender reuses them. Target 0.9 ms. Preserve 256-row baseline and check odd tails and repeated transfers against goldens.

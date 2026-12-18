@@ -36,6 +36,7 @@ def run(
     own_queries,
     ties,
     check_baseline,
+    canonical,
 ):
     q, kv, iq, ik, mix = data
     if ties:
@@ -101,6 +102,7 @@ def run(
         prune=prune,
         compact=compact,
         own_queries=own_queries,
+        canonical=canonical,
         metadata=state[0] if pad_to else None,
     )
     op()
@@ -126,6 +128,9 @@ def run(
         ids = [assembled]
     else:
         assert all(torch.equal(ids[0], rank) for rank in ids[1:])
+    if canonical:
+        sparse = ids[0][max(0, 2048 - prefix) : tokens]
+        assert (sparse.diff(dim=-1) > 0).all()
     cache[slots[live]] = kv[live].bfloat16()
     keys[slots[live]] = ik[live].bfloat16()
     for actual, target in zip(state[2:], (pack_cache(cache) if compressed else cache, keys)):
@@ -190,6 +195,7 @@ def run(
             queries=queries,
             fabric=fabric,
             shards=shards,
+            canonical=canonical,
             metadata=state[0] if pad_to else None,
         )
         baseline()
@@ -214,6 +220,7 @@ def main():
     parser.add_argument("--prune", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--own-queries", action="store_true")
+    parser.add_argument("--canonical", action="store_true")
     parser.add_argument("--check-baseline", action="store_true")
     parser.add_argument("--ties", action="store_true")
     parser.add_argument("--shards", type=int, default=1)
@@ -254,6 +261,7 @@ def main():
                 a.own_queries,
                 a.ties,
                 a.check_baseline,
+                a.canonical,
             )
     finally:
         ttnn.close_mesh_device(mesh)

@@ -152,11 +152,16 @@ void kernel_main() {
     }
     events::stamp(last + 1);
     notify(senders, links, 6);
-    for (uint32_t base = 0; base < rows; base += 256) {
-        const uint32_t end = base + 256 < rows ? base + 256 : rows;
+    constexpr uint32_t panel = NEMO_MOE_WINDOW;
+    for (uint32_t base = 0; base < rows; base += panel) {
+        const uint32_t end = base + panel < rows ? base + panel : rows;
         const uint32_t completed = (end + helpers - 1 - first) / helpers;
         const uint32_t window = completed - base / helpers;
-        wait(5, completed * (1 + 3 * packets));
+        // A later window can arrive first. Count one complete group of
+        // packets per slot, including the empty lanes of a partial tail.
+        const uint32_t generation = base / 256;
+        const uint32_t slot = base % 256 / panel;
+        wait(slot, (generation * (panel / 16) + window) * (1 + 3 * packets));
         if (base == 0) {
             events::stamp(last + 2);
         }
@@ -174,7 +179,7 @@ void kernel_main() {
         if (base == 0) {
             events::stamp(last + 3);
         }
-        wait(7, 32 * (1 + base / 256));
+        wait(7, 32 * (1 + base / panel));
         for (uint32_t row = base + first; row < end; row += helpers) {
             cb_reserve_back(14, 3);
             noc_async_read(routed.get_noc_addr(row), get_write_ptr(14), 6144);
@@ -188,7 +193,7 @@ void kernel_main() {
             noc_async_write_barrier();
             cb_pop_front(12, 9);
         }
-        if (end < rows) {
+        if (base + 256 < rows) {
             notify(senders, links, 5);
         }
     }
