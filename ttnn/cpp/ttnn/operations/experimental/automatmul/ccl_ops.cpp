@@ -959,10 +959,11 @@ CollectiveWeightPtr wrap_ag_weight(const Tensor& t, prim::Fidelity fid, uint32_t
         }
     }
     auto base = wrap_weight(t, fid, false);
-    // GCL4: a weight in L1 (tt-metal's fused AG takes it: Galaxy 291832 probe ag_w_l1, PCC 1.0) is served by the split
-    // path (the gather, then automatmul's matmul reading the L1 weight in place); the fused programs read DRAM strips
-    if (base->batch > 1 || base->trb) {
-        throw std::invalid_argument("automatmul: an all-gather weight is a [K, N'] matrix per die");
+    if (base->tw != 32) {  // NAT8 (DESIGN §2.73): the fused collectives' programs take 32x32 weight tiles
+        throw std::invalid_argument("automatmul: a fused collective's weight must be in 32x32 tiles (32x16: DESIGN 2.73)");
+    }
+    if (base->batch > 1 || base->l1_banks || base->trb) {
+        throw std::invalid_argument("automatmul: an all-gather weight is a DRAM [K, N'] matrix per die");
     }
     auto lay = std::make_shared<prim::WeightLayout>(*base);
     lay->cached_hash_ = 0;
@@ -997,6 +998,9 @@ CollectiveWeightPtr wrap_rs_weight(const Tensor& t, prim::Fidelity fid, std::opt
     }
     auto& ring = mesh_check(mesh, axis);
     auto lay = wrap_weight(t, fid, false);
+    if (lay->tw != 32) {  // NAT8 (DESIGN §2.73)
+        throw std::invalid_argument("automatmul: a fused collective's weight must be in 32x32 tiles (32x16: DESIGN 2.73)");
+    }
     if (lay->batch > 1 || lay->l1_banks || lay->trb) {
         throw std::invalid_argument("automatmul: a reduce-scatter weight is a DRAM [K_r, N] matrix per die");
     }
@@ -1054,8 +1058,12 @@ Tensor all_gather_matmul(
     }
     // GCL4 (F22): a bias with SwiGLU (tt-metal's fused AG takes it: Galaxy 293045 probe, PCC 1.0, the bias added before
     // the gate / up fold) runs the split path, whose 2D program fuses the bias before the fold (matmul_io)
-    const bool pair_bias = pair && o.bias.has_value();
+    const bool pair_bias = false;  // (GCL4 F22 held: the 2D program's bias before the fold is not landed)
     if (o.bias) {
+        if (pair) {
+            throw std::invalid_argument("automatmul: a bias with the SwiGLU epilogue is not served (the 2D program "
+                                        "fuses a bias before a plain activation only)");
+        }
         check_bias(*o.bias, L.N);
     }
     // A 2D fabric config (GCL-6): the gather kernels use the 1D fabric API: tt-metal's all_gather (natural K order),
@@ -1097,8 +1105,9 @@ Tensor all_gather_matmul(
     // GCL4 (C8): output chunks written natively by the fused program too (CCL_OCHUNK=1 while it is checked; the split
     // path's native chunks below share the hook): the plans (fused and split prices) under the chunk constraint. Not
     // with SwiGLU, an L1-sharded output, a permuted in-place weight (its output columns scatter over every chunk)
-    const bool och_native = nch > 1 && prim::debug::get("CCL_OCHUNK") == std::optional<std::string>("1");
-    const bool fused_och = och_native && !pair && !sh_out && !L.out_perm && !o.output;
+    // (the fused program's chunk writes: their own hook CCL_OCHUNK_FUSED=1, checked apart from the split path's)
+    const bool fused_och = nch > 1 && prim::debug::get("CCL_OCHUNK_FUSED") == std::optional<std::string>("1") && !pair &&
+                           !sh_out && !L.out_perm && !o.output;
     if (fused_och) {
         epi.ochunk = (outN / 32) / nch;
     }

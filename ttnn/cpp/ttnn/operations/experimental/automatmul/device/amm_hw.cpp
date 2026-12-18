@@ -41,6 +41,8 @@ uint32_t tile_bytes(WeightDtype d) {
     return 0;
 }
 
+uint32_t tile_bytes(WeightDtype d, uint32_t tw) { return (tile_bytes(d) * tw / 32 + 63) / 64 * 64; }
+
 std::vector<uint32_t> divisors(uint32_t x) {
     std::vector<uint32_t> d;
     for (uint32_t i = 1; i <= x; ++i) {

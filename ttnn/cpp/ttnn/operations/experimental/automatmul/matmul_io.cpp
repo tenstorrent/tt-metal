@@ -55,6 +55,15 @@ using tt::tt_metal::TensorMemoryLayout;
 
 [[noreturn]] void refuse(const std::string& m) { throw std::invalid_argument("automatmul: " + m); }
 
+// NAT11 hotfix 2 (SUPPORT_MATRIX defect T-3): a 16x32-tile input the tiny-tile plans do not read is refused; it is never
+// retiled to 32x32 (to_layout ROW_MAJOR then TILE returned wrong data: Galaxy 292916, bf16 M 1024 K 2048, PCC 0.015)
+[[noreturn]] void refuse_retile16(uint32_t M) {
+    refuse("a bfloat16 activation in 16x32 tiles at M = " + std::to_string(M) +
+           " has no tiny-tile plan here (above 256 rows, a bias the plan cannot fuse, or no shape fits), and ttnn's "
+           "retile of 16x32 tiles to 32x32 (to_layout) returns wrong data on Blackhole: pass 32x32 tiles, or "
+           "fallback=True (ttnn.matmul)");
+}
+
 bool is_float(DataType d) {
     return d == DataType::BFLOAT16 || d == DataType::FLOAT32 || d == DataType::BFLOAT8_B || d == DataType::BFLOAT4_B;
 }
@@ -247,20 +256,9 @@ Tensor io_impl(
     }
     const bool pair = activation.has_value() && prim::hw::is_pair(prim::hw::act_key(activation));
     if (bias.has_value() && pair) {
-        // GCL4 (F22): a row bias of the paired weight's width [.., 1, N] (32x32 tiles, one weight) is fused by the 2D
-        // program before the gate / up fold (as tt-metal's fused SwiGLU adds it); anything else is refused (the bias
-        // must precede the fold, which no post-op can do)
-        const auto& bs = bias->logical_shape();
-        uint64_t lead = 1;
-        for (size_t i = 0; i + 1 < bs.rank(); ++i) {
-            lead *= bs[i];
-        }
-        if (lead != 1 || bs[-1] != layout->N || layout->batch != 1 || bias->layout() != Layout::TILE ||
-            bias->tensor_spec().tile().get_height() != 32 || a_in.tensor_spec().tile().get_height() != 32 ||
-            (force.has_value() && *force != "2D")) {
-            refuse("a bias with activation='swiglu' is fused by the 2D program only: a row bias [.., 1, " +
-                   std::to_string(layout->N) + "] (the paired weight's width) in 32x32 tiles, 32x32-tile input, one weight");
-        }
+        // (GCL4 F22, held: the 2D program's bias before the SwiGLU fold is wrong on the transposed grid, QB2 293572)
+        refuse("a bias with activation='swiglu' is not supported (the bias would have to precede the pair's fold)");
+    }
     }
     // NAT6 (F7): the activation a bias added after the call carries (act(x W + b)), resolved before any device work, so
     // a call is refused before its matmul runs, never after (it leaked the result before)
@@ -276,6 +274,57 @@ Tensor io_impl(
     const DataType out_dt = dtype.value_or(output.has_value() ? output->dtype() : a_in.dtype());
     if (!is_float(out_dt)) {
         refuse(std::string("output dtype must be bfloat16, float32, bfloat8_b or bfloat4_b, got ") + dt_name(out_dt));
+    }
+    // NAT8 (DESIGN §2.73): a weight in 32x16 tiles is served natively (the 1D / 2D programs; output in [32, 16] tiles, as
+    // tt-metal) on an interleaved 32x32-tile input and an interleaved output written as it is; no conversion route
+    // around it (ttnn's untilize of 32x16 tiles is wrong on Blackhole, NAT round 3)
+    if (layout->tw != 32) {
+        const auto t = a_in.tensor_spec().tile();
+        // exabox 292611 (QB2): transpose_a (its in0 transpose pass) and a float32 activation with a bfloat4_b output came
+        // out wrong with 32x16 weight tiles (PCC -0.005 / 0.009; every other combination right): refused (DESIGN 2.73)
+        if (transpose_a) {
+            refuse("transpose_a with a weight in 32x16 tiles is not supported (DESIGN 2.73)");
+        }
+        // exabox 292436 (Galaxy): bfloat8_b / bfloat4_b outputs in [32, 16] tiles (544 / 288 B pages) came out wrong
+        // or different from die to die on some calls (right on others, and on QB2): refused (DESIGN 2.73, §4 NAT8-2)
+        if (out_dt == DataType::BFLOAT8_B || out_dt == DataType::BFLOAT4_B) {
+            refuse("a bfloat8_b / bfloat4_b output with a weight in 32x16 tiles is not supported (DESIGN 2.73); use "
+                   "bfloat16 / float32");
+        }
+        const MemoryConfig wmc =
+            output.has_value() ? output->memory_config() : memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
+        if (bias.has_value()) {
+            // a [1, N] row bias in the output's [32, 16] tiles is fused by the 1D / 2D programs (its pages line up with
+            // the output's columns, as tt-metal's FUSE_BIAS reads them); any other bias would need an add after, which
+            // ttnn's eltwise add refuses for 32x16 tiles (binary_ng's 32x32-tile check)
+            const auto bt = bias->tensor_spec().tile();
+            const auto& bs = bias->logical_shape();
+            uint64_t blead = 1;
+            for (size_t i = 0; i + 1 < bs.rank(); ++i) {
+                blead *= bs[i];
+            }
+            // (bf16 / fp32: 1024 / 2048 B pages, DRAM-aligned in the bias CB; a block-float 32x16 page is 544 / 288 B)
+            if (bias->layout() != Layout::TILE || bt.get_height() != 32 || bt.get_width() != layout->tw || blead != 1 ||
+                bs[-1] != layout->N || (bias->dtype() != DataType::BFLOAT16 && bias->dtype() != DataType::FLOAT32) ||
+                pair) {
+                refuse("with a weight in 32x16 tiles a bias is fused as a [1, N] bf16 / fp32 row in 32x16 tiles; this "
+                       "bias would be added after the call, which ttnn's eltwise add refuses for 32x16 tiles "
+                       "(DESIGN 2.73)");
+            }
+        }
+        if (a_in.layout() != Layout::TILE || t.get_height() != 32 || t.get_width() != 32 ||
+            sharded(a_in.memory_config()) || sharded(wmc)) {
+            refuse("a weight in 32x16 tiles takes an interleaved TILE input in 32x32 tiles and an interleaved output "
+                   "(DESIGN 2.73)");
+        }
+        if (output.has_value()) {
+            const auto ot = output->tensor_spec().tile();
+            if (output->layout() != Layout::TILE || ot.get_height() != 32 || ot.get_width() != layout->tw ||
+                output->dtype() != out_dt) {
+                refuse("output_tensor with a weight in 32x16 tiles must be in TILE layout with [32, 16] tiles, in the "
+                       "output dtype (written in place, as tt-metal)");
+            }
+        }
     }
 
     // ---- input: layout, tile, dtype, transpose, placement, leading dims
@@ -332,8 +381,10 @@ Tensor io_impl(
                        "x32 tiles is read natively only by the decode plans (M <= 32, one batch); its retile through "
                        "typecast returns wrong data on Blackhole: pass 32x32 tiles");
             }
-            a = keep(ttnn::to_layout(ttnn::to_layout(a, Layout::ROW_MAJOR), Layout::TILE));
-            io.push_back("in0: " + std::to_string(th) + "x" + std::to_string(tw) + " tiles -> 32x32 (to_layout x2)");
+            // NAT11 hotfix 2 (2026-12-18, SUPPORT_MATRIX defect T-3): the retile to 32x32 (to_layout ROW_MAJOR, then
+            // TILE) returned wrong data for bf16 16x32 tiles (Galaxy 292916 / QB2 292896: M 1024 K 2048, PCC 0.015,
+            // every row), so no 16x32 retile runs: refused before any device work
+            refuse_retile16(M);
         }
     }
     // bf16 / fp32 / bf8 / bf4 activations are unpacked by the kernels as given (NAT, IO-3) in 32x32 tiles; the
@@ -459,8 +510,8 @@ Tensor io_impl(
         const auto bt = bias->tensor_spec().tile();
         // NAT6 (R9b): with th-row input tiles (th < 32) the bias in the same th x 32 tiles is fused too (the tiny-tile
         // BANDS plans' bias CB in the input's tiles), as tt-metal fuses it (get_post_process_bias: padded[-2] == th)
-        bias_try = lead == 1 && layout->batch == 1 && bs[-1] == layout->N &&  // (GCL4 F22: with SwiGLU, the paired N)
-                   bias->layout() == Layout::TILE && bt.get_height() == th && bt.get_width() == 32 &&
+        bias_try = !pair && lead == 1 && layout->batch == 1 && bs[-1] == (pair ? layout->n_half : layout->N) &&
+                   bias->layout() == Layout::TILE && bt.get_height() == th && bt.get_width() == layout->tw &&
                    // NAT: any float bias dtype (its CB format), interleaved or sharded (the kernels read it through
                    // its TensorAccessor), with any output placement
                    (bias->dtype() == DataType::BFLOAT16 || bias->dtype() == DataType::BFLOAT8_B ||
@@ -480,19 +531,8 @@ Tensor io_impl(
         }
         const auto bt = bias->tensor_spec().tile();
         if (th != 32) {
-            if (th == 16 && allow_tiny && !force.has_value() && a.dtype() == DataType::BFLOAT16) {
-                // the add after needs 32x32 tiles: the call on 32x32 tiles (the 16x32 retile is exact; as R13 below).
-                // Beyond tt-metal, whose linear fails here (binary_ng's 32x32-tile check)
-                Tensor a32 = ttnn::to_layout(ttnn::to_layout(a, Layout::ROW_MAJOR), Layout::TILE);
-                for (auto& t : temps) {
-                    t.deallocate(true);
-                }
-                io.push_back("in0: 16x32 tiles with a bias added after the call -> 32x32 (to_layout x2)");
-                Tensor r = io_impl(a32, w, layout, activation, out_dt, memory_config, output, bias, false, force,
-                                   kernel_dir, arg_tables, io, false, coff);
-                a32.deallocate(true);
-                return r;
-            }
+            // (NAT11 hotfix 2: the 16x32 retile that ran the call on 32x32 tiles here returned wrong data, defect T-3:
+            // refused like every tiny-tile bias that cannot be fused)
             refuse("a bias with " + std::to_string(th) + "x32-tile input is fused only as a [1, N] row in the input's " +
                    std::to_string(th) + "x32 tiles (as tt-metal); any other bias would be added after the call, which "
                    "ttnn's eltwise add refuses for tiny tiles (tt-metal's linear fails the same way)");
@@ -549,7 +589,7 @@ Tensor io_impl(
         // NAT6 (R12a): with a bias the kernels fuse (bias_try: every plan family fuses a row bias) the call writes in
         // place too; a bias added after (not fusable) is added into output_tensor in place (below)
         out_inplace = (!bias.has_value() || bias_try) && output->layout() == Layout::TILE && output->dtype() == core_dt &&
-                      ot.get_height() == th && ot.get_width() == 32 && mc_native && out_dt == output->dtype();
+                      ot.get_height() == th && ot.get_width() == layout->tw && mc_native && out_dt == output->dtype();
     }
     const bool post0 = !dt_native || !mc_native || (output.has_value() && !out_inplace);
     // matmul()'s own output: the requested placement where it writes that natively, else interleaved in the requested
@@ -577,7 +617,7 @@ Tensor io_impl(
     try {
         const BiasAfterScope bias_after_scope;  // GCL4: an unfused bias is added below (bias_after), with the activation
         // (GCL4 F22: a bias with SwiGLU is planned on the 2D program, the only one that fuses it before the fold)
-        const auto force_c = (pair && bias.has_value()) ? std::optional<std::string>(force.value_or("2D")) : force;
+        const auto& force_c = force;
         yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force_c, kernel_dir, arg_tables,
                     bias_try ? bias : std::nullopt, tra_native, coff);
     } catch (const std::invalid_argument&) {
@@ -590,26 +630,9 @@ Tensor io_impl(
                    std::to_string(M) + " for this weight (no BANDS shape fits its L1 room), "
                    "and ttnn cannot retile them on device correctly: pass 32x32 tiles");
         }
-        // 16-row tiles the planner has no plan for at this M and weight (no BANDS shape fits the L1 room): the same
-        // call on 32x32 tiles (nothing ran yet)
-        Tensor a32 = ttnn::to_layout(ttnn::to_layout(a, Layout::ROW_MAJOR), Layout::TILE);
-        for (auto& t : temps) {
-            t.deallocate(true);
-        }
-        io.push_back("in0: " + std::to_string(th) + "x32 tiles without a tiny-tile plan -> 32x32 (to_layout x2)");
-        // NAT6: a bias in the input's 16x32 tiles goes to 32x32 tiles with it (the retile of 16x32 tiles is exact)
-        std::optional<Tensor> b32;
-        if (bias.has_value() && bias->layout() == Layout::TILE && bias->tensor_spec().tile().get_height() == th) {
-            b32 = ttnn::to_layout(ttnn::to_layout(*bias, Layout::ROW_MAJOR), Layout::TILE);
-            io.push_back("bias: " + std::to_string(th) + "x32 tiles -> 32x32 (to_layout x2, with the input)");
-        }
-        Tensor r = io_impl(a32, w, layout, activation, out_dt, memory_config, output, b32 ? b32 : bias, false, force,
-                           kernel_dir, arg_tables, io, false, coff);
-        a32.deallocate(true);
-        if (b32) {
-            b32->deallocate(true);
-        }
-        return r;
+        // 16-row tiles the planner has no plan for at this M and weight (no BANDS shape fits the L1 room): nothing ran
+        // yet. NAT11 hotfix 2: the call is not retried on 32x32 tiles (the 16x32 retile returned wrong data, T-3)
+        refuse_retile16(M);
     }
     Tensor y = *yc;
     // NAT: the bias still to add (none when the kernels fused it)

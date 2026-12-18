@@ -12644,7 +12644,16 @@ tt-metal), tt-metal runs the same extra op itself, or "open" (tt-metal reads it 
   buffer after the output (4x). Hotfix: any dtype conversion of a tiny-tile result is refused before the matmul runs
   (test_io_tiny_typecast_out_refused, with a sentinel); TINY2 (R10) packs those outputs in the kernels instead. Every
   other ttnn::typecast in the op sees 32x32 tiles (matmul_io's bias-after route runs on 32x32 tiles: tiny tiles with a
-  bias that cannot fuse are retiled or refused first; ccl_ops' reduce-scatter route takes 32x32-tile x only).
+  bias that cannot fuse are refused first; ccl_ops' reduce-scatter route takes 32x32-tile x only).
+- **No 16x32 retile either (NAT11 hotfix 2, 2026-12-18; SUPPORT_MATRIX defect T-3).** matmul_io retiled a bf16 16x32
+  input to 32x32 (to_layout ROW_MAJOR, then TILE) above 256 rows, where no tiny-tile plan fits, and to run a bias that
+  cannot be fused on 32x32 tiles. That retile returns wrong data: bf16 16x32 M 1024 K 2048, default call (io "in0: 16x32
+  tiles -> 32x32 (to_layout x2)"), PCC 0.015 with every row wrong on Galaxy 292916 and QB2 292896; the same values in
+  32x32 tiles 0.99999, and tt-metal's matmul on the 16x32 tensor 0.99997. The earlier "16x32 retile is exact" came from
+  small shapes. All three retile sites are refused before any device work (pass 32x32 tiles or fallback=True; ttnn.matmul
+  is correct there); test_io_tiles[16x32 M 512] now expects the refusal, test_nat6_tiny_input_bias32 too. The round trip
+  per M / K with a sentinel (diag11) records which shapes the retile breaks and whether it also overruns. Native serving
+  of these inputs comes back through NAT7's tiny-tile 1D / 2D (R2 / R3), never through to_layout.
 - **Measured (QB2 qb2-120-p01t01, exabox 289362, tree 5ba104e9667; nat5_cmp.py ABBA, traced, us per call).** ROWS
   bias 4096 x 2560 x 256 bf8 in place: native ROWS 71.59 (priced 71.44) vs the old routes ROWS + ttnn.add 81.86 and
   fused 2D 78.49, tt-metal's best 110.84 (2D ibw 8; default 141.37): 0.646 of tt. fp32 16x32-tile activation, 2048 x
@@ -12984,6 +12993,30 @@ door_kresp's factors price 89 %
 fastest on the device). Part of it is the harvest: the op places on the column model and d0's physical columns differ,
 so the routes the doors share are not the modelled ones. Both read phases end 2-2.4 k cycles after the model's while the
 tails (last block's compute + writer) are 1 k shorter than priced (pcn 1: 2.0 k, pcn 2: 2.7 k measured).
+
+**1D_KGRID landed (PLN3, 2026-12-18; 73fbeceecbc).** On the head 0ed29737dc2 (CAL's clock per MeshDevice and FIT2's
+duty form, piece 10, which removed the 75 W clock error behind the pcn 1 -> pcn 2 move above) the door factor between
+kresp_clock's grid points moves two picks, both on the Galaxy, both measured faster: tra_m32 prep pcn 2 ibw 8 1x2 tt near
+(the head's pick, 13.752 priced) -> pcn 1 ibw 16 tt near (13.728), and il_q27_inproj_m128 prep under the fabric bit
+ibw 32 -> 16 (72.720 -> 72.412). Prices only: glx sub84 / sub86o prep -1.5 / -1.0 %, glx tra_m32 fabric on -0.7 %, qb2
+t5120_m128 prep +1.6 % (every die). Default on; debug hook 1D_KGRID=0: the nearest grid point's factor (A / B only).
+test_automatmul_door_clock steps every configuration at 25 MHz. Offline vs 0ed29737dc2 (model mode): 332 / 498 / fabric
+on 1 / 0 / 1 picks (above); 551 accuracy model stamped -0.010 / 0.065 -> -0.009 / 0.064, solved +0.004 / 0.055 (same),
+die mode stamped -0.008 / 0.065 -> -0.008 / 0.064, solved +0.005 / 0.056 (same) (with the straddle term above); clock scans
+at 25 MHz 1.35-0.8 GHz: 0 rises (105 1D-picked cases, 18 door_clock configurations); determinism bit-identical (3 reps
+on fresh threads, fabric on); planning max 74 ms; krn audit of both moved programs clean (doors OK, RVL SAFE, writes
+posted), fabric off and on.
+
+- Device (round 2; tree pln3_73fbeceecbc = this change on 0ed29737dc2, gated build, -Werror; template v2, reset first, end
+  reset served, host reset on exit; `scratchpad/pln3/dev/out_29189{6,7}`). Galaxy 291896 (bh-glx-110-a09u20 dies 1
+  (0x3ffb) and 0 (0x3fbf)), ABBA new / old / tt, us: tra_m32 prep (the device planner's pick: pcn 1 ibw 16 tt near)
+  13.626 / 13.624 vs pcn 2 ibw 8 1x2 13.742 / 13.739 (d1, **0.992**), 13.541 / 13.532 vs 13.752 / 13.751 (d0, **0.984**);
+  tt-metal 14.257 / 14.235, 14.324 / 14.206 (0.956 / 0.951). il_q27_inproj_m128 prep under FABRIC_BIT=1 (the planner's
+  ibw 16, dedicated in0 sender) 71.512 / 71.394 vs ibw 32 73.131 / 73.122 (d1, **0.977**), 73.978 / 73.877 vs 75.464 /
+  75.480 (d0, **0.980**); tt-metal 83.16 / 83.39, 85.97 / 85.84 (0.858 / 0.861). PCC 0.999963-0.999965 every arm.
+  test_automatmul_door_clock (every configuration at 25 MHz steps) 9 passed and test_automatmul_plan_determinism 1 passed
+  on the Galaxy and on QB2 291897 (qb2-120-p01t01), whose tra_m32 pick is unchanged (pcn 2 ibw 8 near, 13.72 / 13.67 on
+  d0 / d1). Both moves faster than the picks they replace and under tt-metal's best.
 
 **PLN3-1, the in-situ door rate: the column model's routes on a 7-west die (found, not priced).** QB2 291897
 (qb2-120-p01t01 d1, mask 0x3fd7, 7 west; tree pln3_73fbeceecbc; template v2, reset first, end reset served) repeats
@@ -13565,12 +13598,19 @@ the split path's 2D program writes the chunk tensors itself:
 - The fused path (the gather fused with the 2D program) still slices, as does a call without a 2D plan, SwiGLU,
   a sharded memory_config or unequal `chunk_sizes`; each slice is recorded in the weight's `last_info()["io"]`.
 - Test: `test_automatmul_ccl_chunks.py`; race: `p_race_och.py` (the crossing writes, both consumer NoCs).
+- Device (2026-12-18): the first build wrote every chunk into chunk 0 (QB2 291947: mm2d wrote the output's address as
+  each chunk slot's value and the arg-table conversion derives a fixup's offset from the value). Fixed: the program
+  factory (and the collective launches) set each chunk slot's value to its chunk's address first; QB2 293172: the split
+  path's chunks 16 / 16, race 4 x 100k clean. Native chunks stay off by default (CCL_OCHUNK=1 for the split path,
+  CCL_OCHUNK_FUSED=1 for the fused program's, unchecked) until the chunked bench's process kill (291947 / 293572, the
+  first S 2048 arm after native chunk calls) is explained; chunked calls slice.
 
 **F21, (a) / L1 weight, (b) / C3 (GCL4, after the landing; tt-metal acceptance from GCL4's probes, Galaxy 291832).**
 - F21: tt-metal's MMRS signatures' `fused_activation` runs as the split path's matmul activation (bias included),
   before the reduction, as tt-metal applies it (probe rs_relu, PCC 1.0 against the per-partial activation).
-- An all-gather weight in L1 (tt-metal's fused AG takes it, probe ag_w_l1) runs the split path, which reads it in
-  place; a forced fused path is refused (the fused programs read DRAM strips).
+- An all-gather weight in L1 (tt-metal's fused AG takes it, probe ag_w_l1): HELD, still refused. Served by the split
+  path it ran 1.12 / 1.07 x tt's fused AG (QB2 293572, q4_gdn_out S 512 / 2048); it is served when the fused AG reads
+  it (open).
 - C3: an L1 output with a 2D shard spec is written by the fused AG program's 2D writers through its TensorAccessor
   (io.out_sharded), not converted after; priced as an L1 output (the writes' routes to the shard cores are not priced
   apart: open). DRAM-sharded outputs, folded x and chunked calls keep the conversion.
@@ -13580,7 +13620,9 @@ the gate / up fold (Galaxy 293045 probe: PCC 1.0 against that order). automatmul
 the row bias of the paired width before the fold (mm2d_compute: the bias pass, then `epi_pack<2>`), so matmul_io plans
 a SwiGLU + bias call on the 2D program (forced; any other plan or bias shape is refused before anything runs, and a
 TT_FATAL guards the unfused case, whose bias after the fold would be wrong). all_gather_matmul serves it on the split
-path (the fused AG keeps refusing it: a forced fused path raises).
+path (the fused AG keeps refusing it: a forced fused path raises). HELD (not on the head): the 100k race returned NaN on the transposed 2D grid (QB2 293572, S 1024, N' 4352,
+tr 1; S 512 tr 0 clean): a bias with SwiGLU stays refused until the transposed program's bias pass is fixed. The
+compute change (the bias pass's `epi_pack<2>`) stays in mm2d_compute; no host path builds it.
 
 **C4 (the RS split path is two ops: automatmul's matmul, then tt-metal's RS): does not count against the bar.** The
 bar's condition is "tt-metal's fused op is one program and faster"; it is one program but slower on every benched RS
@@ -13818,6 +13860,91 @@ arms on one tree: old = `AMM_DEBUG=CAL2=0`, new = default, or forced configs; cm
   joint landing (R2D5 il_starve, FIT4 BLKMAX, OWL1) re-checks them, together with CAL2-6 (padded subblocks) for the
   dt_dn_bf8 loss. Coordinator's call whether to accept the two QB2 losses for the residual gain instead.
 
+### 2.73 Weights in 32x16 tiles, read natively by the 1D and 2D programs (NAT8, NAT6-2, 2026-12-18)
+
+Branch `tcheda/automatmul-nat8` (head 96589ba8594 + NAT6 5275d15b4eb). Closes §4 NAT6-2. Tools:
+`scratchpad/nat8/` (`gates/`: INT's offline harness, + `h/pharn_t16.cpp` / `krn/krn_audit_t16.cpp` with a `w=t16`
+weight and `cases_t16.txt`; `job/`: the device job, probe, ABBA and race scripts).
+- **What tt-metal does.** ttnn.matmul takes an in1 in 32x16 tiles (ttnn.Tile((32, 16))); validation asks only in0
+  width == in1 height == 32. Nt is counted in in1-tile widths (get_N_dim(b, in1_tile) = N / 16), the CBs take their tile
+  from the tensors (in1: [32, 16], output and interm0: get_output_tile = [in0 h, in1 w] = [32, 16]), the in1 CB pages
+  are DRAM-aligned (in1_aligned_tile_size: bf8 544 -> 576 B, bf4 288 -> 320 B) and the compute is the stock
+  matmul_block, whose LLK runs the in1 32x16 MOP (llk_math_matmul.h matmul_configure_mop is_in1_32x16). Exabox 291640:
+  PCC 0.99997, output in [32, 16] tiles.
+- **What automatmul does now (mirror).** WeightLayout::tw = 16: the weight is Nt = N / 16 pages of 32x16 tiles,
+  tb = their DRAM-aligned bytes (hw::tile_bytes(d, 16)), read tile by tile through its TensorAccessor (il: DRAM
+  interleaved, any DRAM-sharded layout (dsh), L1 interleaved / WIDTH / BLOCK_SHARDED, as the 32x32 il weights). The 1D
+  and 2D programs give the in1 / output / partials CBs TileDescriptor(32, 16) (the kernels take tile sizes from the
+  CBs: get_tile_size, the aligned in1 stride; AMM_OW_TB = the [32, 16] page), run matmul_block (AMM_FAST_MM off:
+  mm_fast.h's row MOP is 32x32-only), whole subblocks (no remainder / padded subblock), and write the output in
+  [th, 16] tiles (bands_output_spec / tra_output_spec / the L1S spec: Tile({th, w.tw})). No kernel source changed.
+  output_tensor / output_tile take [32, 16] (native_matmul, matmul_io, the Python output_tile check).
+- **Pricing, from what the FPU does (cost2d / cost1d, Cfg::tw).** Per tile pair the in1 32x16 MOP issues 8 MVMULs per
+  fidelity phase (4 8-row groups x 1 output face column x 2 K faces; 16 for 32x32): mv = 8 x phases, the hardware's
+  count. The in1 tile's SrcA unpack (one UNPACR of 2 faces, llk_unpack_AB_matmul.h) keeps the measured 16 / 17 cycles
+  of a 4-face tile, a bound: the measurement does not split them into per-tile and per-datum parts. (First priced at
+  half, a datum rate; exabox 292040 QB2 measured the 1D 1 x 1 subblock pick of M 512, K = N = 4096 bf8 HiFi2 at 212.7 us
+  against 157.9 priced and 192.7 for tt-metal's best (1.10): the per-tile part dominates. With the bound the pick moves
+  to 4 x 1 subblocks, which reuse the in1 tile down the column.) The activation's re-unpack (+9; 16 + 9 / sh) is of the 32x32 in0 tile, unchanged; matmul_block's
+  C_MMB_PAIR and the subblock call C_SUB_CALL are per call, unchanged. The FPU duty of the TDP activity (kernel_busy,
+  busy_1d, the grids' busy_lo) counts 8 MVMULs per pair. Output pages are half a 32x32 tile's bytes (oscale x 16 / 32:
+  every output byte, page and door term), the partials CB tile 32 x 16 fp32 (2048 B). Bounds, not fits: the pack
+  thread per [32, 16] tile, the partials reload and c_blk keep their 32x32-tile values (a 2-face tile moves half the
+  datums, at most a 4-face tile's time; the measured section costs are not split into per-face and per-tile parts).
+- **Plan classes.** 1D and 2D (both read tile by tile). 2D at Mt = 1 runs one grid row (11-12 cores; decode M = 32,
+  K = N = 4096 bf8: 133 us priced) where 1D's slices span the grid (58 us priced), so both are offered and priced.
+  Not offered, with the reason: BANDS / ROWS / GATHER (strip / bank-anchored weight reads of 32-wide columns, 32x32 CBs:
+  a weight read tile by tile is 1D / 2D only, as every il weight); the batched and sparse programs (refused at wrap:
+  a batched or expert weight in 32x16 tiles); the fused collectives (refused: their programs and gathers are 32x32).
+- **Refused, with the reason.** (a) transpose_b and Tile((32, 16), transpose_tile=True): Blackhole's LLK has no
+  transposed in1 32x16 MOP (llk_math_matmul.h asserts "Transpose with input 1 dimensions 32x16 not supported");
+  (b) a bias other than a [1, N] bf16 / fp32 row in 32x16 tiles (an add after needs 32x32 tiles: binary_ng's check;
+  a block-float 32x16 bias page, 544 / 288 B, is not DRAM-aligned in the bias CB). A [1, N] bias in the output's
+  [32, 16] tiles is fused by 1D / 2D: its pages line up with the output's 16-wide columns (the in1 sender's FUSE_BIAS
+  read, page = the bias CB's [32, 16] tile), the bias and scratch CBs carry 32x16 tiles and the bias pass
+  (add_tiles_bcast_rows) runs on 2-face tiles; bias_tb and the scratch priced at [32, 16] bytes; (c) an
+  activation in 16x32 / 8x32 tiles (the 1D / 2D programs read 32-row tiles; no retile: ttnn's untilize of tiny tiles
+  is wrong on BH); (d) an L1-sharded input or output (the L1S / GATHER programs are 32x32; no reshard);
+  (e) program_config.untilize_out (no untilize of 32x16 tiles: wrong on BH); (f) transpose_a and (g) a float32
+  activation with a bfloat4_b output: both came out wrong on device with 32x16 weight tiles (exabox 292611 QB2: PCC
+  -0.005 / 0.009; every other activation / output dtype pair right, bf4 outputs at tt-metal's own 0.984), cause not
+  found (§4 NAT8-3). What tt-metal does on each: see the probe below.
+- **Block-float outputs in [32, 16] tiles: refused (§4 NAT8-2).** After the writer fix below they matched tt on QB2
+  (292611), but on Galaxy (292436, tree d2bc9455f65) bf16-in / bf8-out came out wrong (PCC 0.004) and, under the fabric
+  bit on a 1 x 2 submesh, bf8 / bf4 outputs differed from die to die, while other bf8 / bf4-output calls were right:
+  an intermittent fault of the 544 / 288 B pages (their L1 offsets in the output CB are not 64 B-aligned) is the lead.
+  Refused before any device work until the output CB steps by aligned pages.
+- **Block-float outputs in [32, 16] tiles: a writer fix (kept).** exabox 292041 (Galaxy) gave PCC nan / 0.00 for bf8 / bf4
+  outputs on the 1D plan: 1D's DRAM writer (amm_out_r1.h, the in0 RISC on NoC1) addressed page p at bank offset
+  (p / 8) x tile bytes, but a [32, 16] bf8 / bf4 page is 544 / 288 B and the buffer's page stride is DRAM-aligned
+  (576 / 320 B). The writer now steps by the aligned page (PS; every 32x32 tile size is a multiple of 64, so PS == TB
+  and the code is the same as before for them). The 2D writers address pages through the output's TensorAccessor
+  (aligned already).
+- **Device, first run (exabox 292041 Galaxy, tree 98c253d29a4; test_automatmul_nat8.py, plain and under the fabric
+  bit on a 1 x 2 submesh, identical):** 54 passed: every weight dtype (bf16 / bf8 / bf4 / fp32) at M 32-512, K
+  256-2048, N 16-2048 incl. N % 32 == 16, each within 1e-4 PCC of ttnn.matmul on the same tensors; LoFi / HiFi2 /
+  HiFi4; the spill (K 4096 / 8192, fp32 and bf16 Dst) vs ttnn.matmul; DRAM interleaved / DRAM WIDTH_SHARDED / L1
+  interleaved / L1 WIDTH_SHARDED weights; bf16 / bf8 / fp32 activations with bf16 / fp32 outputs; output_tensor in
+  place, output_tile; the prepared-weight comparison; forced 1D and 2D at M 32 / 256 / 1024; planning; the fused
+  32x16 bias (1D / 2D, with silu, bf16 / fp32 bias); the refusals. 15 failed: the bf8 / bf4 outputs on the 1D plan
+  (the writer's page stride, fixed below), the activation cells, where ttnn.linear (the reference) raised: tt-metal
+  runs linear's activation= as a trailing unary_chain, which takes 32x32 tiles only ("Unary supports only 32x32
+  tiles, but the input tensor has a 32x16 tile"), so ttnn.linear refuses every activation with a 32x16 weight
+  (automatmul fuses them: beyond tt), and a test check that counted the batch fold's view as a conversion (fixed).
+- **Epilogue on [32, 16] tiles (the 4-face question).** The in1 32x16 MOP writes the output tile's two faces to Dst
+  rows 0-31 of the tile's slot (DEST rows 0-15 for in0 rows 0-15, 16-31 for 16-31: ADDR_MOD_1/2/4 of the MOP), the
+  region of faces 0-1 of a 32x32 slot. act_half's 16-row form (AMM_ACT_HALF, AMM_ACT_ROWS 16: VectorMode::R, the
+  macro schedule's 16 SFPU rows per tile) covers exactly that, so the bf16-grade forms run there (priced
+  act_cycles(key, 16)); tt-metal's own forms (whole tile, VectorMode::RC: math_approx_mode=False, selu, ...) also run
+  on faces 2-3, which hold no output (the packer packs 2 faces), as tt-metal runs them. The packer's ReLU is per packed
+  datum. Device check: test_automatmul_nat8.py::test_w16_activation (both forms, vs torch and ttnn.linear).
+- **Offline gates (scratchpad/nat8/gates, base = 45ebfb9015c):** 332 + 498 picks: 0 changed (6b07c4a109c), both runs
+  identical (determinism), planning max 0.075 s; 551 accuracy identical (stamped -0.009 / 0.064, solved +0.004 /
+  0.055); krn audit 0 / 830 exposed, fabric off and FABRIC_BIT=1, no diff vs base. 32x16 cases (cases_t16.txt, 9
+  calls, 1D and 2D programs): krn audit 0 / 9 exposed fabric off and on (doors OK: the il reads take the accessor's
+  doors as 32x32 il weights; a bf16 32x16 tile is 1024 B, the fp32 one 2048 B split under the fabric bit), planning
+  <= 23 ms.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -13982,12 +14109,9 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   over-prices full-die near layouts (t5120_m128 prep 1D -> BANDS, glx priced 80.9 -> 97.0 us); by the user's harvest
   decision a margin is for cells that would otherwise be over tt-metal, and none is. Beyond it the least-loaded doors run
   about 4 % over the price (ramp and a small uniform loss), FIT4's block-period side.
-- **PLN2-1: the 1D strip door factor saws between kresp_clock's 0.1 GHz grid points (open; fix held).** Up to +7 % in
-  cycles at each half step as the clock falls (§2.54). The fix (1D_KGRID=1) is monotone at every clock; in model mode it
-  moves glx sub86o prep amm -> tt near (measured 0.994 / 1.000), glx il_q27_inproj fabric on (0.979) and glx tra_m32
-  prep pcn 1 -> pcn 2 1x2, 0.4-3.0 % slower (291302) and 1.3 % (290746). The tra move is the Galaxy clock solve (pcn 1
-  solved 1.324 vs 1.346 stamped; at the stamped or any pinned clock 1D_KGRID keeps pcn 1) plus PLN3-1; held until one of
-  the two is priced.
+- **PLN2-1: the 1D strip door factor saws between kresp_clock's 0.1 GHz grid points.** CLOSED (PLN3, §2.61): 1D_KGRID
+  landed on 0ed29737dc2; its two moves (Galaxy tra_m32 prep pcn 2 ibw 8 -> pcn 1 ibw 16, il_q27_inproj prep under the
+  fabric bit ibw 32 -> 16) measure 0.984-0.992 and 0.977-0.980 of the picks they replace (291896).
 - **PLN-2: the fused bias read itself was unpriced in 2D / 1D / GATHER.** CLOSED (PLN2, §2.54): priced from its data
   movement in all three; hidden behind the last block on every suite cell (no price moves).
 - **PF-1: 2D fp32 ibw 4, the absolute time and the prefetch loss (open; not release-blocking: the pick side is
@@ -16049,6 +16173,15 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   - Next: the per-block zones were lost to the profiler buffer (block 1-2 stamps of 64 requests per core fill it before
     block 1's I1_BAR); rerun with 16 stamped requests per core and blocks 0-3 zoned only, then price the rows' share of
     the doors with the credit window as the slot count (a closed form in the window, not a queue test).
+  **FIT4 (2026-12-18): the zones are in (exabox 291729, qb2-120-p03t06 d0 at 1.35 GHz, tree 8c47acd3797, FIT2's
+  fit2_zones.py: 16 stamped requests of block 1 per core and every block's I1_* / X_* zones, 20 / 10 blocks complete; out
+  /data/tcheda/ibwx/out_291729 prof_h8on / h8off / h16on / h16off, an/fz_an.py).** il_head_m32 in place pcn 20 1 x 4
+  blind, 97 readers. ILNOC1 on, ibw 8: kernel end 1.164 / 1.177 M cycles (BRISC / NCRISC; 862 / 872 us), steady block
+  period 56.6-59.4 k from block 6, each block's landings spread over ~0.1 M (about two blocks) between the first and the
+  last reader, block 0's own 9 k .. 162 k; ibw 16: 1.220 / 1.237 M, period 122-130 k. ILNOC1 off: blocks land in pairs
+  (a 10-11 k step then a 70-150 k step: the readers run two blocks ahead in turns), 1.215 / 1.229 M (ibw 8), 1.225 /
+  1.240 M (ibw 16). The head prices on 925.1 / 928.4 us (ibw 8 / 16; +6 / +3 % over the zoned NCRISC end) and off
+  1106.8 / 1107.2 us (+23 / +21 %): DBK-1's tail is the larger miss with ILNOC1 off (not the default).
 - **FIT2-2 (2026-12-17, §2.48 FIT2 piece 5): C_REM_SWITCH -> 0 and C_BLK_FB from 289682.** Measured; 48 + 66 and 33 +
   39 pick moves offline: land with their own device ABBA.
 - **FIT2-3 (CLOSED 2026-12-18, FIT4): the harvest margin on the Galaxy is right, not an over-price.** About half the
@@ -16152,10 +16285,31 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   - GCL3 (§2.55): device checks after this section was written: QB2 290788 50 / 50 bench points at or below tt
     (geomean 0.685); Galaxy 290786 63 / 65 (geomean 0.763), two bf8 q_gdn_out points still above tt (GCL3-2).
 
-- **NAT6-2: weight tiles 32x16 (open, counts against the bar).** tt-metal's matmul takes an in1 in 32x16 tiles (output
-  tiles [th, 16]; exabox 291640 PCC 0.99997). automatmul has no 16-wide tile path (CBs, matmul_block, writers, the
-  pricing's tile bytes) and ttnn cannot retile 32x16 tiles correctly on BH (untilize wrong, measured 2026-12-01).
-  No call site in models/ (grep 2026-12-18).
+- **NAT6-2: weight tiles 32x16 (closed by NAT8, §2.73).** Native in the 1D / 2D programs (output in [32, 16] tiles).
+  Left: the configurations §2.73 refuses (bias, transpose_b / transposed tiles, tiny-tile or L1-sharded I/O,
+  batched / sparse / collective weights), each with tt-metal's behaviour from the NAT8 probe.
+- **NAT8-2: block-float outputs with 32x16 weight tiles (refused, §2.73).** tt-metal serves them (bf8 0.99994, bf4
+  0.98437). Fix: output CB pages DRAM-aligned (576 / 320 B) and every writer's L1 offset by the page size; then the
+  race and a die-to-die check under the fabric bit.
+- **NAT8-3: transpose_a and float32-in / bfloat4_b-out with 32x16 weight tiles (refused, §2.73 (f) / (g)).** Wrong
+  data on device (292611). Suspects: the in0 transpose pass's unpacker / packer reconfiguration back to 2-face tiles
+  (transpose_init / pack_reconfig_data_format on the 4-face in0 CB), and the bf4 pack after a tf32 SrcB. Not probed on
+  tt-metal yet.
+- **NAT8-4: 32x16 prices against the device (QB2 exabox 292611, tree 3d16f62fd0d; ABBA, forced 1D / 2D, us priced /
+  measured).** decode M 32 K = N = 4096 bf8: 1D 58.3 / 65.0, 2D 133.4 / 102.6; M 128 N 1040 bf16: 1D 20.8 / 21.7,
+  2D 27.9 / 24.5; M 512 K = N = 4096 bf8: 1D (4 x 1) 159.5 / 200.0, 2D 186.3 / 188.8; M 1024 K 8192 N 1536 bf8 LoFi:
+  2D 169.1 / 154.6; M 4096 K 4096 N 2048: 2D 454.8 / 627.5; M 256 bf4 LoFi + silu (math_approx_mode=False): 1D 54.0 /
+  54.6, 2D 57.2 / 46.6. The 2D in1 exposure (exp_in1) is over-priced where it binds (decode, M 128, bf4: the tile-by-tile
+  read of 576 / 320 B pages), the 1D compute under-priced at M 512 (matmul_block on 1-column subblocks), the 2D compute
+  at M 4096 under-priced (or its solved clock high). Two picks are over tt-metal's best on the same I/O for it: M 512
+  (1D 200.0 vs tt 2D 192.6, 1.04; our 2D 188.8 would be 0.98) and M 256 bf4 + silu (1D 54.6 vs tt 2D + fused silu
+  45.5, 1.20; our 2D 46.6, 1.025). Galaxy (292436, tree d2bc9455f65), new / tt's best: decode 68.7 / 68.1 (1.009, 1D),
+  M 128 0.935, M 512 284.0 / 255.9 (1.11, 1D; our 2D 250.2 would be 0.98), M 1024 LoFi 0.893, M 4096 0.954, bf4 + silu
+  44.6 / 44.5 (1.002, 2D picked there). Open: per-mechanism stamps (the il reader's small pages, matmul_block's per-call
+  cost on 1-column subblocks) before any price change.
+- **NAT8-1: the pack, reload and c_blk of [32, 16] tiles are priced at their 32x32 values (bounds, §2.73).** A
+  one-core stamp of the pack section and the partials reload with 2-face tiles (act_probe / CMO's AMM_SKIP_MM probe)
+  would replace them; they bind only at small K blocks (pack-bound subblocks) and in the last block's reload.
 - **NAT6-1: the il price of a DRAM-sharded weight (WeightLayout::dsh).** A weight read tile by tile whose pages are
   not interleaved (ND / HEIGHT / other WIDTH_SHARDED, batched non-HS) is priced with the interleaved page map (each K
   row's tiles rotating over the 8 banks). Its true bank loads follow the shard map (e.g. WIDTH_SHARDED on 4 banks: half
