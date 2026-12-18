@@ -154,6 +154,9 @@ constexpr bool EXP_SPEC = NAMED("EXP_SPEC") != 0;
 // small-write runs (combiner head rows, the leader's output rows) as stateful one-packet NoC writes, grouped by
 // destination core (each plain noc_async_write reprograms the command buffer: ~60 ticks a 32 B write)
 constexpr bool EXP_OUTW = NAMED("EXP_OUTW") != 0;
+// pass 1 (keys + histogram) with 4 independent score loads in flight (L1 loads ~12-20 ticks each; the histogram's
+// local stores in between kept the compiler from hoisting them: ~27 ticks a key)
+constexpr bool EXP_FASTH = NAMED("EXP_FASTH") != 0;
 constexpr uint32_t s_entry = NAMED("s_entry");    // CCL core: leaders entered the program (NB; entry handshake)
 
 // common runtime args (per chip)
@@ -823,14 +826,27 @@ void kernel_main() {
                     const uint32_t lim = (g + i * G == jlast) ? lim_last : 32;
                     const uint32_t c0 = (f & 1) * 16;
                     const uint32_t nv = lim <= c0 ? 0 : (lim - c0 < 16 ? lim - c0 : 16);
-                    for (uint32_t c = 0; c < nv; ++c) {
-                        uint32_t k16 = okey(src[c]) >> 16;
+                    auto put = [&](uint32_t v, uint32_t c) {
+                        uint32_t k16 = okey(v) >> 16;
                         k16 += (k16 == 0);
                         H[k16 >> 8]++;
                         if constexpr (EXP_SPEC) {
                             if ((k16 >> 8) == b1p) H2[k16 & 0xFF]++;
                         }
                         kr[c] = (uint16_t)k16;
+                    };
+                    uint32_t c = 0;
+                    if constexpr (EXP_FASTH) {
+                        for (; c + 4 <= nv; c += 4) {
+                            const uint32_t v0 = src[c], v1 = src[c + 1], v2 = src[c + 2], v3 = src[c + 3];
+                            put(v0, c);
+                            put(v1, c + 1);
+                            put(v2, c + 2);
+                            put(v3, c + 3);
+                        }
+                    }
+                    for (; c < nv; ++c) {
+                        put(src[c], c);
                     }
                     for (uint32_t c = nv; c < 16; ++c) {
                         kr[c] = 0;  // not a key
