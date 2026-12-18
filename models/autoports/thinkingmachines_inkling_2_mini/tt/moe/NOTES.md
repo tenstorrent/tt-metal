@@ -70,6 +70,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 21:57 | Start down projection before the last nine activation stripes | 0.11 | 0.04 | Five native builds passed, with unchanged default instructions. Host simulation checked 124416 face transfers. |
 | 22:00 | Split gate and up reads between networks | 0.16 | 0.04 | Native builds passed for one and two rows. Simulated 1452 FIFO interleavings. |
 | 22:05 | Parallel top-eight for paired prefill | 0.13 | 0.04 | Compiled N and EHNY and verified unchanged TMXACD native instructions. Host check compared 8192 buffers to the original selection. |
+| 22:07 | Interleaved gate and up columns | 0.1 | 0.04 | Both O and OW native builds passed. Verified 54288 gate/up sequences and unchanged TMXACD instructions. |
 
 ### Device results on 8f3296e606b
 
@@ -411,3 +412,9 @@ BRISC W13 traffic per wave rises from 7.96 MB to 9.29 or 10.62 MB, leaving 22.56
 At 2048 positions each router worker scans 32 sets of 128 scores. The 390 µs from entry to the latest router finish at d2d89cb323 includes the projection and these scans. N selects the decode kernel's unrolled candidate loop. Y adds an independent scan on the reader for the last 16 rows, under paired routing E. The reader waits for a CB58 credit, writes its records and publishes CB59 before the writer releases the score buffer. Both use the existing 4 KiB of CB42 for two independent 1 KiB windows and 2 KiB of token records. No extra DRAM traffic is required.
 
 The expected reduction for 16 fewer serialized rows at 4–5 µs per scan is 64–80 µs. In the host comparison, paired buffers covered every valid length from one to 32, positive and negative bias-adjusted scores, ties and both processor orders. All IDs and normalized weight bits matched the scalar loop, including on outputs using the register candidate loop.
+
+### Reuse an input tile across gate and up
+
+O writes each eight-tile gate burst and matching up burst to alternating pages of CB1. A two-column row MOP then consumes both sets of weights with one traversal of the input. At 98 iterations this avoids rereading 13.78 MiB per core without changing the DRAM or arithmetic floor. The matrix engine still receives 144 tile products per block and each output has the same K order. At 32 bytes per cycle the avoided input reads represent about 335 µs of L1 service.
+
+W under O also releases the last-use weight stripe in 16-tile groups. This allows the next read to begin roughly 6 µs earlier than releasing all 144 pages at once, or up to 72 µs across twelve changes of expert. Host checks simulated producer stalls, isolated and repeated experts and lengths through 116 blocks. The target is a 0.1–0.2 ms improvement at 2048 tokens.

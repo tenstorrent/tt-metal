@@ -43,7 +43,29 @@ inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBu
         const uint32_t e = plan->expert[b];
         mark(16 + 6 * i);
         if (i == 0 || e != plan->expert[start + wave_index(i - 1, worker, waves)]) {
+#ifdef INK_MOE_W13_COLUMNS
+            // Keep the DRAM layout. Interleave gate and up pairs in CB1
+            // so the two-column product can reuse each input tile.
+            const uint32_t base = (e * 9 + worker % 9) * 144;
+            DataflowBuffer pair_weights(1);
+            for (uint32_t k = 0; k < 72; k += 8) {
+                pair_weights.reserve_back(16);
+                for (uint32_t c = 0; c < 2; ++c) {
+                    for (uint32_t j = 0; j < 8; ++j) {
+                        noc.async_read(
+                            pair,
+                            pair_weights,
+                            2048,
+                            {.page_id = base + c * 72 + k + j},
+                            {.offset_bytes = (2 * j + c) * 2048});
+                    }
+                }
+                noc.async_read_barrier();
+                pair_weights.push_back(16);
+            }
+#else
             ink::stream<1, 144, 16>(pair, (e * 9 + worker % 9) * 144);
+#endif
         }
 #ifdef INK_MOE_SPLIT_X
         else {

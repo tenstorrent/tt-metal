@@ -78,6 +78,10 @@ def program(
     team = "T" in experiment
     router_pair = "E" in experiment
     dual_route = "Y" in experiment
+    if "O" in experiment and (not team or "M" not in experiment):
+        raise ValueError("O requires TM for the paired row MOP")
+    if "W" in experiment and "O" not in experiment:
+        raise ValueError("W requires O")
     if dual_route and not router_pair:
         raise ValueError("Y requires paired router E")
     if (router_pair and not team) or ("H" in experiment and not router_pair):
@@ -120,11 +124,13 @@ def program(
         "H": "SCATTER_INPUT",
         "N": "ROUTE",
         "Y": "DUAL_ROUTE",
+        "O": "W13_COLUMNS",
+        "W": "W13_STREAM",
     }
     short_flags = {"F": "COUNT8", "L": "LOOKAHEAD", "Z": "PAD_LAST", "Q": "ROUTE_QUARTERS"}
     quarters = "Q" in experiment
     if resident and set(experiment) - test_flags.keys():
-        raise ValueError("Expected resident XA diagnostics P M X A T U C D V G R B I J K E H N Y")
+        raise ValueError("Expected resident XA diagnostics P M X A T U C D V G R B I J K E H N Y O W")
     if experiment and not resident:
         if set(experiment) - short_flags.keys():
             raise ValueError("Expected short XA diagnostics F, L, Z or Q")

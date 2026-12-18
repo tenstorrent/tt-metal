@@ -38,6 +38,38 @@ inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
     lap<1>();
 #endif
     reconfig_data_format<SrcOrder::Reverse>(0, 1);
+#ifdef INK_MOE_W13_COLUMNS
+    matmul_block_init<true>(0, 1, 0, 2, 1, 72);
+    tile_regs_acquire();
+    DataflowBuffer weights(1);
+    const bool retire = (factors.read_tile_value<uint32_t>(0, factors_flags + i) & 256u) != 0;
+#ifdef INK_MOE_W13_STREAM
+    // On the last use of this stripe, release each 16-tile group
+    // immediately for the reader's next gate/up burst.
+    if (retire) {
+        for (uint32_t k = 0; k < 72; k += 8) {
+            if (load) {
+                weights.wait_front(16);
+            }
+            matmul_block_k<true>(0, 1, k, 0, 0, 0, 2, 1, 72, 8, 2);
+            weights.pop_front(16);
+        }
+    } else
+#endif
+        if (load) {
+        for (uint32_t k = 0; k < 72; k += 8) {
+            weights.wait_front(2 * k + 16);
+            matmul_block_k<true>(0, 1, k, 2 * k, 0, 0, 2, 1, 72, 8, 2);
+        }
+    } else {
+        matmul_block_k<true>(0, 1, 0, 0, 0, 0, 2, 1, 72, 72, 2);
+    }
+#ifndef INK_MOE_W13_STREAM
+    if (retire) {
+        weights.pop_front(144);
+    }
+#endif
+#else
 #ifdef INK_MOE_ROW_MOP
     matmul_block_init<true>(0, 1);
 #else
@@ -64,6 +96,7 @@ inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
     if (retire) {
         weights.pop_front(144);
     }
+#endif
 #ifdef INK_MOE_PHASES
     lap<2>();
 #endif
