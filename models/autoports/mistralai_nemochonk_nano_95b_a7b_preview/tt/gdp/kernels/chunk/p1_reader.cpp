@@ -13,7 +13,13 @@ void kernel_main() {
     const uint32_t kraw = get_write_ptr(cb_kraw);  // scratch (never pushed)
     for (uint32_t it = first; it < first + items; ++it) {
         const uint32_t h = it / nch, c = it % nch;
-        read_rows_t(k, K_TILES_ROW, 4, h, c, kraw, cb_k);
-        read_rows_t(v, V_TILES_ROW, 2, h, c, kraw, cb_v);
+        {
+            DeviceZoneScopedN("c1-rk");
+            read_rows_t(k, K_TILES_ROW, 4, h, c, kraw, cb_k);
+        }
+        {
+            DeviceZoneScopedN("c1-rv");
+            read_rows_t(v, V_TILES_ROW, 2, h, c, kraw, cb_v);
+        }
     }
 }

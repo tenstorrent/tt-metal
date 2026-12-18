@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "chunk_cbs.h"
 
 namespace gcd {
