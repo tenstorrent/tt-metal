@@ -136,11 +136,16 @@ row written per user per step):
 
 | case | traced | floor | ratio |
 |---|---|---|---|
-| B=1, 4K | 276 us | 47.6 us | 5.8x |
-| B=1, 32K | 338 us | 51.5 us | 6.6x |
-| B=32, 4K | 896 us | 200 us | 4.5x |
-| B=32, 32K | 1845 us | 322 us | 5.7x |
+| B=1, 4K | 288 us | 47.6 us | 6.0x |
+| B=1, 32K | 341 us | 51.5 us | 6.6x |
+| B=2, 32K | 361 us | | |
+| B=4, 32K | 439 us | | |
+| B=32, 4K | 867 us | 200 us | 4.3x |
+| B=32, 32K | 1665 us | 322 us | 5.2x |
 | B=1, 1M | not run | 187 us | |
+
+(run r27, mesh opened with `open_q4_mesh`: CBs start at 0x2d7c0 and end at 0x1540c0, 172 KB below the lowest L1
+buffer; the hub / HC cores set the peak, the ATT cores use 808-1054 KB.)
 
 Per part (chip 0 device stamps, 1.35 GHz ticks, from program start; us):
 
@@ -150,7 +155,7 @@ Per part (chip 0 device stamps, 1.35 GHz ticks, from program start; us):
 | x multicast + projection done (floor 11.4 MB: 24 us) | 15 | 15 | 15 | 15 |
 | attention rows pulled | 17 | 17 | 21 | 20 |
 | q/iq norm, tail cache RMW, comp-key scan | 18 | 21 | 47 | 204 |
-| radix top-512 select | 36 | 93 | 92 | 595 |
+| radix top-512 select (r27: compaction, two-level merge, local at G=1) | 41 | 84 | 58 | 403 |
 | K/V chunks + flash-decode | 26 | 31 | 568 | 853 |
 | max exchange, partials | 15 | 9 | 7 | 7 |
 | fold + rows to hub | 27 | 27 | 23 | 23 |
@@ -170,7 +175,17 @@ as stored):
 | B=1 32K | GQ + XDEV | 0.99981 / 0.98857 | 0.99330 | 0 / 4 |
 | B=32 4K | GQ | 0.99936 / 0.99411 | 0.99755 | 92 / 130 |
 | B=32 4K | GQ + XDEV | 0.99892 / 0.99878 (worst users 0.967, 0.981) | 0.99865 | 6 / 72 |
-| B=32 32K | GQ + XDEV | 0.99573 / 0.97591 (worst users 0.86-0.91) | 0.98463 | 0 / 190 |
+| B=32 32K | GQ + XDEV (r22, before the fixes below) | 0.99573 / 0.97591 (worst users 0.86-0.91) | 0.98463 | 0 / 190 |
+| B=2 32K | GQ + XDEV (r27) | 0.99988 / 0.99528 | 0.99623 | 0 / 8 |
+| B=4 32K | GQ + XDEV (r27) | 0.99892 / 0.99772 | 0.99727 | 0 / 18 |
+| B=32 4K | GQ + XDEV (r27) | 0.99892 / 0.99878 (worst users 0.967, 0.981) | 0.99865 | 6 / 72 |
+| B=32 32K | GQ + XDEV (r27) | 0.99939 / 0.99840 (worst users 0.987, 0.988) | 0.99861 | 0 / 190 |
+
+**Attention over the device's own selection** (the test recomputes the golden with the device-selected blocks):
+every user of every case above is at PCC >= 0.99987 (B=1 4K fp32 golden: 0.99983). All the remaining per-user
+outliers (B=32 4K users 14 / 12, B=32 32K users 27 / 0, B=1 32K chip 1) come from selection near-ties: blocks whose
+index score is within 0.05-0.5% of the 512th score are swapped, and for these users a swapped block carries
+attention weight (ref selection vs device selection: PCC 0.987-0.996 in fp32 torch alone).
 
 Near-tie: reference score within 0.5% of the 512th score. Device scores track the reference at PCC 0.99992; the
 differing blocks have score gaps of 0.05-2% (bf16 comp keys and iq; bfp8 index weights in the non-GQ golden).
@@ -186,11 +201,46 @@ the flash-decode, chunk plan, max exchange and partial transport are right.
 
 The remaining error sources:
 1. The tf32 truncation of fp32 operands in the FPU norm / RoPE / q.K (an exact SFPU path was tried, see limits).
-2. **An open bug**: the fp32-golden B=1 4K result dropped to 0.93 / 0.89 once, when it ran directly after a B=32
-   32K process in the same job. Standalone it reproduces 0.99961 / 0.99779 exactly. Some buffer is read before it
-   is fully written and depends on leftover L1/DRAM contents. This is the first suspect for the B=32 outlier users.
-   Candidates: rows of partially filled K/V chunk tiles outside the gathered 4-token rows, the scan's comp-key
-   tiles past the last owned page, and the radix mailboxes.
+2. **The read-before-write report (0.93 / 0.89 after a B=32 32K process)**: not reproduced in 6 attempts. These
+   included the exact r20 sequence (B=32 32K with 10 traced reruns, then B=1 4K fp32) with and without poisoning,
+   and fresh-process and in-process reruns. The test now poisons by default (`POISON=1`): a small program fills the
+   whole CB region of L1 on all 110 cores with 0x7FC07FC0, NaN as bf16 and fp32 (tests/l1_poison.py,
+   kernels/poison_l1.cpp). The output, hyper-state and rb buffers start as NaN, and cache rows / raw-key slots past
+   each user's position are NaN. Every case gives bit-identical results to the unpoisoned runs, so no L1 byte is read
+   before it is written. `DETREP=N` reruns the step N times from restored caches, re-poisoning each time, and
+   compares outputs and (with `DBG=1`) all attention-core CB dumps bitwise. Two real defects were found and fixed
+   on the way:
+   - **Running-max race**: TRISC used `cb_mloc` as the per-chunk staging CB of the running max. BRISC waits on
+     `cb_mloc` to send the final m to the leader, so it could pass on any staged (intermediate) m. That gives a
+     wrong group max M, which the math tolerates up to rounding: one 1-ulp nondeterministic output was seen in
+     3 reruns at B=1 32K. Staging now has its own CB (`mst`, the 64th CB id).
+   - **Tail block**: the partial 4-token tail block was gathered whole from the cache. Rows past the decoded
+     position hold whatever the page's previous owner left, which may be NaN / Inf, and a 0 softmax weight does not
+     cancel those. Now only the valid rows are read and the rest are zeroed (`QSA_TAILZERO=0` restores the old
+     behaviour, for comparison).
+   The B=32 32K outliers of r22 (0.86-0.91) are gone in every run since (r23-r27, worst 0.987, explained by
+   selection). Old-tail vs new-tail at B=32 32K is identical with finite stale rows, so the change between r22 and
+   r23 is not attributable from the data. The candidates are the leftover-state dependence (no longer reproducible)
+   and the running-max race.
+
+### q precision (tools/qsa_quant_study.py, CPU, layer 3, 4K, 8 users x 2 chips, one substitution at a time)
+
+| variant | q max err / max abs q | q rms rel | attn-out PCC min |
+|---|---|---|---|
+| mixed x in bf16 | 2.1e-3 | 1.6e-3 | 0.999996 |
+| **q/gate weight bfp8** | **1.05e-2** | **7.8e-3** | **0.99993** |
+| q/gate weight bf16 | 0 | 0 | 1.0 |
+| (1 + q_norm.w) in bf16 | 3.0e-3 | 1.8e-3 | 0.999995 |
+| norm with tf32 FPU operands | 1.5e-3 | 7e-4 | 0.999999 |
+| RoPE matmul with tf32 operands | 1.1e-3 | 3.6e-4 | 1.0 |
+| q.K with tf32 q / P in bf16 | 0 / 0 | | 0.9999998 / 0.9999993 |
+| all device formats | 1.15e-2 | 8.2e-3 | 0.99991 |
+| all, but q/gate weight bf16 | 4.2e-3 | 2.6e-3 | 0.99998 |
+
+The bfp8 q/gate weight is the dominant term, about 90% of the q error variance. bf16 for that weight alone
+removes it, but costs 8.4 MB more weight reads per chip per QSA layer: about +17.5 us at 480 GB/s, a 37% increase
+over the 47.6 us B=1 floor. I would keep bfp8 unless the logits-level check says otherwise (attn-out PCC 0.99993 vs
+0.99998). The device's own q error vs the GQ golden (about 0.7%) matched the mixed-x difference out of the HC mix.
 
 ## Limits and next steps
 
@@ -209,6 +259,12 @@ The remaining error sources:
   with one-hot bins, or a single 12-bit pass with a narrowed key range).
 - **1M context**: not measured. The page-table row (64 KB) and keys (64 B per owned page) fit in the ATT core's DM
   scratch at B=1 (G=43). At B=32 one core per user would need 1 MB of keys and does not fit.
+- **Radix select (r27)**: candidate compaction (each round scans only the keys that match the prefix so far),
+  local at G = 1 (no messages), and a two-level merge for G > 8 (members to a sub-leader, then sub-leaders to the
+  leader). B=32 32K went from 595 to 403 us and B=32 4K from 92 to 58 us. B=1 is unchanged (41 / 84 us): the
+  leader's round-1 merge of about 1.5K list entries costs about 20 cycles per entry, and the extra level adds about
+  5 us of latency. Next: fewer rounds via a key-range-adaptive first round (the keys share 1-3 exponents, so the
+  8-bit exponent round 0 hardly splits them), and splitting the merge by bin range over 2-4 cores.
 - **Selection ties**: exact fp32 ties at the 512th key select all tied blocks (more than 512).
 - **Accuracy limit**: the remaining error is input-side. Device q differs from the golden q by up to about 0.75%
   per element even when the golden uses the device weight formats (bfp8 weights, bf16 mixed x). The mixed x out
