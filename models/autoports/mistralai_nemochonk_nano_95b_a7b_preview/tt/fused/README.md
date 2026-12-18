@@ -148,7 +148,7 @@ kernels from the files on disk at run time, and an edit made while a job is queu
 | program | B | us | floor us | ratio | accuracy |
 |---|---|---|---|---|---|
 | streamer w1+w2 (20 MB/chip) | 1 / 16 | 42.6 / 49.5 | 39.2 | 1.09 / 1.26 | gain 1.00001 / 1.00006 (HiFi2) |
-| dense FFN sublayer (40 MB/chip at TP=2) | 1 / 16 | 86.1 / 114.6 | 78.3 | 1.10 / 1.46 | update PCC 0.99999, gain 1.0008-1.0014 (hub rsqrt bias, fixed by a Newton step) |
+| dense FFN sublayer (40 MB/chip at TP=2) | 1 / 16 | 86.1 / 114.6 | 78.3 | 1.10 / 1.46 | update PCC 0.999994, gain(fp32) 1.0001 / 1.0003 (was 1.001: the unpacker truncates the fp32 sum-of-squares operands to TF32; now rounded to TF32 first, norm gain 1.0005 -> 1.00015) |
 | GDP mixer sublayer (16.4 MB/chip) | 1 / 16 (upc 2) | 71.9 / 187 | 32.0 | 2.24 / 5.8 | update PCC 0.999998+, gain 1.0000 +- 1e-4 over 3 steps |
 | LM head (65536 vocab/chip, bfp8) | 1 | 456.7 | 418 | 1.09 | PCC 0.999996, gain 1.0004 |
 | LM head (4096 vocab/chip) | 16 | 42.3 | 26.1 | 1.62 | |
