@@ -24,20 +24,13 @@
 using namespace tt;
 using namespace tt::tt_metal;
 
-// This test requires simulator environment
 TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarMultiSemaphorePipeline) {
-    // Skip if simulator is not available
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
-    }
-
     auto mesh_device = devices_[0];
 
     // We are going to use the first device (0) and the first core (0, 0) on the device.
     const NodeCoord node{0, 0};
     // Command queue lets us submit work (execute programs and read/write buffers) to the device.
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     // Prepare a workload and a device coordinate range that spans the mesh.
     distributed::MeshWorkload workload;
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
@@ -177,14 +170,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarMultiSemaphorePipeline) {
     ASSERT_EQ(actual_data, expected_data);
 }
 
-// This test requires simulator environment
 TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarMultipleClustersMultiSemaphorePipeline) {
-    // Skip if simulator is not available
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
-    }
-
     auto mesh_device = devices_[0];
 
     if (mesh_device->compute_with_storage_grid_size().x < 2) {
@@ -194,7 +180,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarMultipleClustersMultiSemaphorePi
     const NodeCoord node_0{0, 0};
     const NodeCoord node_1{1, 0};
 
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
 
     distributed::MeshWorkload workload;
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
@@ -582,7 +568,7 @@ static void run_snake_chain(
         }
     }
 
-    distributed::MeshCommandQueue& cq = mesh_device.mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device.mesh_command_queue(0);
     distributed::MeshWorkload workload;
     distributed::MeshCoordinateRange device_range(mesh_device.shape());
     Program program(mesh_device, spec);
@@ -610,9 +596,6 @@ static void run_snake_chain(
 }
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, RingChainFull) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "simulator/emulator only";
-    }
     const auto g = this->device().compute_with_storage_grid_size();
     if (g.x < 8 || g.y < 4) {
         GTEST_SKIP() << "need the full 8x4 grid";
@@ -634,9 +617,6 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, RingChainFull) {
 
 // Longest single cross-node hop: opposite corners {0,0} <-> {7,3}.
 TEST_F(QuasarMeshDeviceSingleCardFixture, SnakeCornerToCorner) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "simulator/emulator only";
-    }
     const auto g = this->device().compute_with_storage_grid_size();
     if (g.x < 8 || g.y < 4) {
         GTEST_SKIP() << "need the full 8x4 grid";
@@ -646,9 +626,6 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, SnakeCornerToCorner) {
 
 // Sweep a few payload sizes across the full 32-node snake.
 TEST_F(QuasarMeshDeviceSingleCardFixture, SnakePayloadSweep) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "simulator/emulator only";
-    }
     const auto g = this->device().compute_with_storage_grid_size();
     if (g.x < 8 || g.y < 4) {
         GTEST_SKIP() << "need the full 8x4 grid";
@@ -673,9 +650,6 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, SnakePayloadSweep) {
 
 // Fan-out: all 32 nodes read the same DRAM value at once (broadcast through shared DRAM).
 TEST_F(QuasarMeshDeviceSingleCardFixture, FanOutBroadcast) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "simulator/emulator only";
-    }
     const auto g = this->device().compute_with_storage_grid_size();
     if (g.x < 8 || g.y < 4) {
         GTEST_SKIP() << "need the full 8x4 grid";
@@ -725,7 +699,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, FanOutBroadcast) {
     Program program(this->device(), spec);
     program.set_program_run_args(params);
     workload.add_program(distributed::MeshCoordinateRange(this->device().shape()), std::move(program));
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), workload, true);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), workload, true);
 
     uint32_t ok = 0, fail = 0;
     for (uint32_t y = 0; y < g.y; ++y) {
@@ -743,9 +717,6 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, FanOutBroadcast) {
 // own slot with a value unique to its coordinates. Reader loads a per-node DRAM seed, writer
 // stages it back out.
 TEST_F(QuasarMeshDeviceSingleCardFixture, FanInGather) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "simulator/emulator only";
-    }
     const auto g = this->device().compute_with_storage_grid_size();
     if (g.x < 8 || g.y < 4) {
         GTEST_SKIP() << "need the full 8x4 grid";
@@ -820,7 +791,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, FanInGather) {
     Program program(this->device(), spec);
     program.set_program_run_args(params);
     workload.add_program(distributed::MeshCoordinateRange(this->device().shape()), std::move(program));
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), workload, true);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), workload, true);
 
     uint32_t ok = 0, fail = 0;
     for (uint32_t y = 0; y < g.y; ++y) {
@@ -837,9 +808,6 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, FanInGather) {
 
 // Run each of the 4 rows as its own independent chain.
 TEST_F(QuasarMeshDeviceSingleCardFixture, PerRowChains) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "simulator/emulator only";
-    }
     const auto g = this->device().compute_with_storage_grid_size();
     if (g.x < 8 || g.y < 4) {
         GTEST_SKIP() << "need the full 8x4 grid";
@@ -859,9 +827,6 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, PerRowChains) {
 // Each run_snake_chain call blocks, so the 8 columns run one after another, each finishes its
 // enqueue, readback, and check before the next starts.
 TEST_F(QuasarMeshDeviceSingleCardFixture, PerColumnChains) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "simulator/emulator only";
-    }
     const auto g = this->device().compute_with_storage_grid_size();
     if (g.x < 8 || g.y < 4) {
         GTEST_SKIP() << "need the full 8x4 grid";
@@ -881,9 +846,6 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, PerColumnChains) {
 // barrier semaphore once over the NoC. The target waits for all N-1 increments, then records
 // completion in L1. Exercises maximum semaphore fan-in onto a single counter.
 TEST_F(QuasarMeshDeviceSingleCardFixture, GridBarrierAllToOne) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "simulator/emulator only";
-    }
     const auto g = this->device().compute_with_storage_grid_size();
     if (g.x != 8 || g.y != 4) {
         GTEST_SKIP() << "need the full 8x4 grid";
@@ -892,7 +854,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, GridBarrierAllToOne) {
     const uint32_t num_signalers = g.x * g.y - 1;  // everyone except the target
     // The target's result slot is a single-core L1 MeshBuffer on the target node, result_addr is
     // threaded into the kernel and host I/O (seed + read-back) goes through the mesh command queue.
-    distributed::MeshCommandQueue& cq = this->device().mesh_command_queue();
+    distributed::MeshCommandQueue& cq = this->device().mesh_command_queue(0);
     const CoreRangeSet result_grid(CoreRange(target, target));
     const ShardSpecBuffer result_shard(
         result_grid,
@@ -967,9 +929,6 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, GridBarrierAllToOne) {
 }
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, SnakeChain3) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "simulator/emulator only";
-    }
     // Uses logical nodes {0,0},{1,0},{2,0}; skip (don't fault) on grids narrower than 3 (e.g. 1x3 CI).
     if (this->device().compute_with_storage_grid_size().x < 3) {
         GTEST_SKIP() << "need a >=3-wide grid";
@@ -979,9 +938,6 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, SnakeChain3) {
 }
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, SnakeChainRow) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "simulator/emulator only";
-    }
     if (this->device().compute_with_storage_grid_size().x < 8) {
         GTEST_SKIP() << "need an 8-wide grid";
     }
@@ -994,9 +950,6 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, SnakeChainRow) {
 }
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, SnakeChainFull) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "simulator/emulator only";
-    }
     const auto g = this->device().compute_with_storage_grid_size();
     if (g.x < 8 || g.y < 4) {
         GTEST_SKIP() << "need the full 8x4 grid";

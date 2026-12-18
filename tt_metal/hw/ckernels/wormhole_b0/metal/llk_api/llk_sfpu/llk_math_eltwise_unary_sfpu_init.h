@@ -45,6 +45,11 @@ void hardshrink_init();
 void hardtanh_init();
 void heaviside_init();
 void i0_init();
+void isfinite_init();
+void isinf_init();
+void isnan_init();
+void isneginf_init();
+void isposinf_init();
 void left_shift_init();
 void less_than_equal_zero_init();
 void less_than_zero_init();
@@ -71,7 +76,7 @@ void unary_ne_init();
 
 // Residual per-op inits for ops used via bare SFPU_UNARY_INIT(OP) (no callback). The bare
 // delegate below (_llk_math_eltwise_unary_sfpu_init_once_()) programs config_reg per op, so these program only the
-// op's residual state (op-specific ADDR_MOD_6 where needed + reset the RWC counters).
+// op's residual state (reset the RWC counters).
 // Rounding-family ops (ceil/floor/trunc/frac/round): pure-arithmetic SFPI kernels with no LUT/ADDR_MOD_6
 // state (production shares rounding_op_tile_init -> SFPU_UNARY_INIT(unused)); only reset the RWC counters.
 inline void ceil_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
@@ -86,26 +91,13 @@ inline void round_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
 inline void trunc_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
-inline void isfinite_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
-
-inline void isinf_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
-
-inline void isnan_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
-
-inline void isneginf_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
-
-inline void isposinf_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
-
 inline void negative_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
 inline void silu_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
 inline void threshold_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
-inline void typecast_init() {
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
-    math::reset_counters(p_setrwc::SET_ABD_F);
-}
+inline void typecast_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
 inline void unused_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
@@ -242,9 +234,8 @@ inline void llk_math_eltwise_unary_sfpu_init() {
         _llk_math_eltwise_unary_sfpu_init_<SfpuType::exponential>();
     } else {
         // Generic fallback: ops without a self-contained sfpu::<op>_init()
-        // get the full generic unary SFPU init (config reg + op-specific ADDR_MOD_6 via
-        // eltwise_unary_sfpu_configure_addrmod<OP>, which has a default valid for any SfpuType + counter
-        // reset). Keeps the bare no-arg delegate instantiable across the whole SfpuType set.
+        // get the full generic unary SFPU init (config reg + counter reset). Keeps the bare no-arg delegate
+        // instantiable across the whole SfpuType set.
         _llk_math_eltwise_unary_sfpu_init_<sfpu_op>();
     }
 }

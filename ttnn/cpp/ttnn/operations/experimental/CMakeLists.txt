@@ -30,11 +30,15 @@ add_subdirectory(matmul_decode)
 add_subdirectory(quasar)
 add_subdirectory(reduction)
 
+# metalium-developers-ops-leads, tt-ops-code-gen
+add_subdirectory(all_to_all_matmul)
+
 # metalium-developers-sdpa
 add_subdirectory(high_bw_all_gather)
 add_subdirectory(indexer_score)
+add_subdirectory(indexer_fused)
 add_subdirectory(kda)
-add_subdirectory(sparse_kv_push)
+add_subdirectory(sparse_kv_dispatch)
 add_subdirectory(topk_large_indices)
 
 # metallium-maintainers-llama-models
@@ -81,6 +85,7 @@ add_subdirectory(ssm)
 add_subdirectory(tensor_prefetcher)
 add_subdirectory(test)
 add_subdirectory(topk_router_gpt)
+add_subdirectory(untilize_and_split_heads)
 
 # Umbrella target for everything migrated into this file: ttnncpp links this
 # one target instead of enumerating these op libraries itself. Add/remove
@@ -100,10 +105,12 @@ target_link_libraries(
         TTNN::Ops::Experimental::MatmulDecode
         TTNN::Ops::Experimental::Quasar
         TTNN::Ops::Experimental::Reduction
+        TTNN::Ops::Experimental::AllToAllMatmul
         TTNN::Ops::Experimental::HighBwAllGather
         TTNN::Ops::Experimental::IndexerScore
+        TTNN::Ops::Experimental::IndexerFused
         TTNN::Ops::Experimental::KDA
-        TTNN::Ops::Experimental::SparseKvPush
+        TTNN::Ops::Experimental::SparseKvDispatch
         TTNN::Ops::Experimental::TopkLargeIndices
         TTNN::Ops::Experimental::Gemma4
         TTNN::Ops::Experimental::IndexedPageCache
@@ -133,6 +140,7 @@ target_link_libraries(
         TTNN::Ops::Experimental::TensorPrefetcher
         TTNN::Ops::Experimental::Test
         TTNN::Ops::Experimental::TopkRouterGpt
+        TTNN::Ops::Experimental::UntilizeAndSplitHeads
 )
 
 # target_link_libraries() alone is not enough: per the CMake docs, an OBJECT
@@ -158,9 +166,11 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::MatmulDecode>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::Quasar>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::Reduction>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::AllToAllMatmul>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::HighBwAllGather>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IndexerScore>
-        $<TARGET_OBJECTS:TTNN::Ops::Experimental::SparseKvPush>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::IndexerFused>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::SparseKvDispatch>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::TopkLargeIndices>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::Gemma4>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IndexedPageCache>
@@ -189,4 +199,5 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::TensorPrefetcher>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::Test>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::TopkRouterGpt>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::UntilizeAndSplitHeads>
 )

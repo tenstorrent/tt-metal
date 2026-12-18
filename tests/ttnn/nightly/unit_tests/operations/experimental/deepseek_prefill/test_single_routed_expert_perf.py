@@ -45,18 +45,18 @@ _LOW_ISL_MARGIN = 0.08
 # (2026-10-23), each case a median of _ITERS dispatches. Recalibrate on the perf runner (DDR-speed
 # dependent): each case logs an "RT-CAL" line in this dict's format, so one run regenerates the table.
 _EXPECTED_NS: dict[tuple[str, int], int] = {
-    ("kimi_k2_7", 0): 1_966,
-    ("kimi_k2_7", 32): 124_359,
-    ("kimi_k2_7", 64): 124_565,
-    ("kimi_k2_7", 96): 125_633,
-    ("kimi_k2_7", 128): 126_939,
-    ("kimi_k2_7", 256): 130_984,
-    ("kimi_k2_7", 512): 149_362,
-    ("kimi_k2_7", 768): 199_282,
-    ("kimi_k2_7", 1024): 260_971,
-    ("kimi_k2_7", 2048): 507_555,
-    ("kimi_k2_7", 4096): 1_007_220,
-    ("kimi_k2_7", 5120): 1_252_930,
+    ("moe_7168x2048", 0): 1_966,
+    ("moe_7168x2048", 32): 124_359,
+    ("moe_7168x2048", 64): 124_565,
+    ("moe_7168x2048", 96): 125_633,
+    ("moe_7168x2048", 128): 126_939,
+    ("moe_7168x2048", 256): 130_984,
+    ("moe_7168x2048", 512): 149_362,
+    ("moe_7168x2048", 768): 199_282,
+    ("moe_7168x2048", 1024): 260_971,
+    ("moe_7168x2048", 2048): 507_555,
+    ("moe_7168x2048", 4096): 1_007_220,
+    ("moe_7168x2048", 5120): 1_252_930,
     ("glm_53", 0): 1_945,
     ("glm_53", 32): 102_729,
     ("glm_53", 64): 103_136,
@@ -77,18 +77,18 @@ _EXPECTED_NS: dict[tuple[str, int], int] = {
 # at 512, flat from 1024 up -- so the interleaved bands reject the low-ISL cases outright. Same
 # calibration as above.
 _NDSHARD_EXPECTED_NS: dict[tuple[str, int], int] = {
-    ("kimi_k2_7", 0): 1_894,
-    ("kimi_k2_7", 32): 98_741,
-    ("kimi_k2_7", 64): 97_564,
-    ("kimi_k2_7", 96): 98_584,
-    ("kimi_k2_7", 128): 98_536,
-    ("kimi_k2_7", 256): 103_627,
-    ("kimi_k2_7", 512): 137_798,
-    ("kimi_k2_7", 768): 200_584,
-    ("kimi_k2_7", 1024): 264_731,
-    ("kimi_k2_7", 2048): 509_620,
-    ("kimi_k2_7", 4096): 1_001_749,
-    ("kimi_k2_7", 5120): 1_248_580,
+    ("moe_7168x2048", 0): 1_894,
+    ("moe_7168x2048", 32): 98_741,
+    ("moe_7168x2048", 64): 97_564,
+    ("moe_7168x2048", 96): 98_584,
+    ("moe_7168x2048", 128): 98_536,
+    ("moe_7168x2048", 256): 103_627,
+    ("moe_7168x2048", 512): 137_798,
+    ("moe_7168x2048", 768): 200_584,
+    ("moe_7168x2048", 1024): 264_731,
+    ("moe_7168x2048", 2048): 509_620,
+    ("moe_7168x2048", 4096): 1_001_749,
+    ("moe_7168x2048", 5120): 1_248_580,
     ("glm_53", 0): 1_882,
     ("glm_53", 32): 86_813,
     ("glm_53", 64): 86_176,
@@ -141,7 +141,7 @@ _K3_SITU_NDSHARD_EXPECTED_NS: dict[int, int] = {
     5120: 1_343_579,
 }
 
-# K3's DRAM weight read is 18.58 MB against a ~117 us floor, so its knee sits later than kimi_k2_7's
+# K3's DRAM weight read is 18.58 MB against a ~117 us floor, so its knee sits later than moe_7168x2048's
 # or glm_53's: 512 is the first case where compute starts to cover the read, and 768 still spread
 # 3.7-4.1% across three sweeps, which the usual 3% would not hold. Both keep _LOW_ISL_MARGIN;
 # everything past 768 holds inside 3%.

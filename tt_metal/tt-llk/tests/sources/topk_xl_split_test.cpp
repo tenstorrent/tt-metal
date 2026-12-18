@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // topk_xl_test.cpp's fused K = 512, 1024 and 2048 rows with each chunk split across MATH and PACK (sfpu/experimental/ckernel_sfpu_topk_xl_split.h);
-// it must pack the same result bit for bit. It reads TOPK_XL_K, FUSED_E2E, NUM_CHUNKS, TAIL_ELEMENTS, NUM_ROWS, SEG_BASE and ASCENDING (the
+// it must pack the same result bit for bit. It reads TOPK_XL_K, FUSED_E2E, NUM_CHUNKS, TAIL_ELEMENTS, NUM_ROWS, SEG_BASE, FIRST_CHUNK and ASCENDING (the
 // direction of the last chunk's rebuild); the other TOPK_XL parameters must stay at their defaults. Blackhole only.
 
 #include <cstdint>
@@ -27,7 +27,7 @@ static_assert(
 
 constexpr std::uint32_t ELEMENTS_PER_TILE = ckernel::TILE_R_DIM * ckernel::TILE_C_DIM;
 constexpr std::uint32_t TILES_PER_SEQ     = TOPK_XL_K / ELEMENTS_PER_TILE + (TOPK_XL_K < ELEMENTS_PER_TILE ? 1 : 0);
-static_assert(TOPK_XL_NUM_CHUNKS >= 1 && TOPK_XL_NUM_CHUNKS <= 32, "the chunk id stamp holds 32 chunks");
+static_assert(TOPK_XL_NUM_CHUNKS >= 1 && TOPK_XL_FIRST_CHUNK < 32 && TOPK_XL_NUM_CHUNKS <= 32 - TOPK_XL_FIRST_CHUNK, "the chunk id stamp holds 32 chunks");
 
 inline constexpr std::uint32_t chunk_active_elements(std::uint32_t c)
 {
@@ -66,9 +66,7 @@ inline void topk_xl_split_perf_unpack_mock(std::uint32_t elements)
             _perf_unpack_stream_set_valid<true, true, PERF_RUN_TYPE>(1);
             return;
         }
-        (void)mailbox_read(ThreadId::MathThreadId);
-        wait_for_dest_available();
-        t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
+        _perf_unpack_to_dest_handshakes();
         if (elements < ELEMENTS_PER_TILE)
         {
             _perf_unpack_stream_set_valid<true, true, PERF_RUN_TYPE>(1);
@@ -86,7 +84,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
 #endif
     const std::uint32_t src_format = formats.unpack_A_src;
@@ -284,7 +281,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
     const std::uint32_t math_format = formats.math;
 
@@ -353,7 +349,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
     {
@@ -382,7 +377,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         topk_xl_split::pack_row<TOPK_XL_K>(
                             TOPK_XL_NUM_CHUNKS,
                             TOPK_XL_ASCENDING /*mirror_last*/,
-                            [] { topk_xl_split::split_indices<TOPK_XL_K, true /*stall_after*/>(TOPK_XL_SEG_BASE); });
+                            [] { topk_xl_split::split_indices<TOPK_XL_K, true /*stall_after*/>(TOPK_XL_SEG_BASE); },
+                            TOPK_XL_FIRST_CHUNK);
                     }
                     if constexpr (pack_l1)
                     {

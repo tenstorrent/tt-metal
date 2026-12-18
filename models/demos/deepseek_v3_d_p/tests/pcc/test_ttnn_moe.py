@@ -23,8 +23,6 @@ from tracy import signpost
 import ttnn
 from models.common.utility_functions import is_blackhole, profiler
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import (
@@ -39,6 +37,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
     torus_y_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
 from models.demos.deepseek_v3_d_p.tests.reference_runners import run_reference_moe
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     ExpertMapping,
@@ -52,7 +51,6 @@ from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     get_gate_outputs,
     get_sp_mesh_composer,
     get_tp_mesh_composer,
-    routed_expert_combine_overlap_arg,
 )
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe import TtMoe
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode, assert_gate_mode_matches_adapter
@@ -172,7 +170,7 @@ def run_model(
     the clamp; it is part of the weight-cache key. ``score_func`` is the gate's router affinity,
     None keeping the gate config's default. ``skip_upstream_reference`` drops the vendored-model
     cross-check. ``overlap_routed_expert_with_combine`` goes straight to TtMoe: off unless the caller passes
-    routed_expert_combine_overlap_arg for a model that opts in (Kimi K2.7, GLM 5.3, Mistral Small 4).
+    routed_expert_combine_overlap_arg for a model that opts in (GLM 5.3, Mistral Small 4).
     ``moe_transport`` and the two channel depths go straight to TtMoe too; every caller passes both.
 
     A HASH_HOST / HASH_DEVICE ``gate_fallback_mode`` selects hash routing: the tid2eid table and
@@ -942,7 +940,6 @@ def _ci_unsupported_param_combos_ds_moe(**params):
     ],
     indirect=["mesh_device", "device_params"],
 )
-@pytest.mark.parametrize("variant", ["deepseek_v3_d_p"], indirect=True, ids=["deepseek_v3"])
 def test_ds_moe(
     variant,
     config_only,
@@ -985,21 +982,6 @@ def test_ds_moe(
     )
 
 
-# The fabric2d dispatch and combine ops need a ring on axis 0 and a fabric payload that fits one routed
-# token, which moe_fabric_payload gives a model that opts in. Only the 8x4 TorusXY Galaxy case is defined: an 8x1
-# case cannot run on a Galaxy and no CI job collects it.
-def _fabric2d_torus_xy_8x4(model_cfg):
-    return [
-        pytest.param(
-            (8, 4),
-            torus_xy_device_params(fabric_payload_size=moe_fabric_payload(model_cfg)),
-            2 if is_blackhole() else 1,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4",
-        )
-    ]
-
-
 def _run_moe_case(
     *,
     variant,
@@ -1039,116 +1021,6 @@ def _run_moe_case(
         gate_fallback_mode,
         request,
         **run_model_kwargs,
-    )
-
-
-@pytest.mark.parametrize(
-    (
-        "seq_len_per_chip, emb_dim, hidden_dim, num_routed_experts, num_experts_per_tok, "
-        "dispatch_buffer_capacity_factor, gate_fallback_mode, run_pcc_check"
-    ),
-    [
-        # fmt: off
-        pytest.param(PREFILL_CHUNK_TOKENS_PER_CHIP, KimiK27Config.EMB_SIZE, KimiK27Config.MOE_INTERMEDIATE_SIZE, KimiK27Config.NUM_ROUTED_EXPERTS, KimiK27Config.NUM_EXPERTS_PER_TOKEN, 5, GateComputeMode.DEVICE_FP32, True, marks=[pytest.mark.skipif(not is_blackhole(), reason="Blackhole only"), pytest.mark.timeout(0)], id="kimi-5k-pcc"),
-        # fmt: on
-    ],
-)
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        pytest.param(
-            (4, 2),
-            fabric2d_device_params(fabric_payload_size=moe_fabric_payload(DeepSeekV3Config)),
-            2 if is_blackhole() else 1,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 2), topology="mesh-4x2"),
-            id="fabric2d-mesh-4x2",
-        ),
-        pytest.param(
-            (2, 4),
-            fabric2d_device_params(fabric_payload_size=moe_fabric_payload(DeepSeekV3Config)),
-            2 if is_blackhole() else 1,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
-            id="fabric2d-mesh-2x4",
-        ),
-        pytest.param(
-            (8, 4),
-            torus_xy_device_params(fabric_payload_size=moe_fabric_payload(KimiK27Config)),
-            2 if is_blackhole() else 1,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4",
-        ),
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.parametrize("variant", ["kimi_k2_7"], indirect=True, ids=["kimi"])
-def test_kimi_moe(
-    variant,
-    config_only,
-    mesh_device,
-    device_params,
-    seq_len_per_chip,
-    emb_dim,
-    hidden_dim,
-    num_routed_experts,
-    num_experts_per_tok,
-    dispatch_buffer_capacity_factor,
-    run_pcc_check,
-    num_links,
-    gate_fallback_mode,
-    request,
-):
-    _run_moe_case(
-        variant=variant,
-        config_only=config_only,
-        mesh_device=mesh_device,
-        device_params=device_params,
-        seq_len_per_chip=seq_len_per_chip,
-        emb_dim=emb_dim,
-        hidden_dim=hidden_dim,
-        num_routed_experts=num_routed_experts,
-        num_experts_per_tok=num_experts_per_tok,
-        dispatch_buffer_capacity_factor=dispatch_buffer_capacity_factor,
-        run_pcc_check=run_pcc_check,
-        num_links=num_links,
-        gate_fallback_mode=gate_fallback_mode,
-        request=request,
-        overlap_routed_expert_with_combine=routed_expert_combine_overlap_arg(KimiK27Config),
-        dispatch_fwd_vc_pages=64,
-        combine_fwd_vc_pages=64,
-    )
-
-
-# The kimi-5k-pcc row with moe_transport="fabric2d". "fabric2d" rather than moe_transport_arg so the case fails
-# instead of falling back to dispatch and combine. The PCC bars are the direct path's own: the transport itself is
-# checked byte for byte in the op tests; this is the end-to-end check with the real routed-expert output.
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    _fabric2d_torus_xy_8x4(KimiK27Config),
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.parametrize("variant", ["kimi_k2_7"], indirect=True, ids=["kimi"])
-@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
-@pytest.mark.timeout(0)
-def test_kimi_moe_fabric2d(variant, config_only, mesh_device, device_params, num_links, request):
-    _run_moe_case(
-        variant=variant,
-        config_only=config_only,
-        mesh_device=mesh_device,
-        device_params=device_params,
-        seq_len_per_chip=PREFILL_CHUNK_TOKENS_PER_CHIP,
-        emb_dim=KimiK27Config.EMB_SIZE,
-        hidden_dim=KimiK27Config.MOE_INTERMEDIATE_SIZE,
-        num_routed_experts=KimiK27Config.NUM_ROUTED_EXPERTS,
-        num_experts_per_tok=KimiK27Config.NUM_EXPERTS_PER_TOKEN,
-        dispatch_buffer_capacity_factor=5,
-        run_pcc_check=True,
-        num_links=num_links,
-        gate_fallback_mode=GateComputeMode.DEVICE_FP32,
-        request=request,
-        overlap_routed_expert_with_combine=routed_expert_combine_overlap_arg(KimiK27Config),
-        moe_transport="fabric2d",
-        dispatch_fwd_vc_pages=KimiK27Config.MOE_FWD_VC_PAGES,
-        combine_fwd_vc_pages=KimiK27Config.MOE_FWD_VC_PAGES,
     )
 
 
@@ -1264,10 +1136,8 @@ def test_mistral4_moe(
         # experts == 256, n_groups == 8, topk_groups == 4 and n_activated == 8, and n_groups here
         # comes from the deepseek_v3 variant config, so 64 experts cannot reach a device gate.
         pytest.param(GateComputeMode.HOST_ALL, None, None, id="clamped-host"),
-        pytest.param(GateComputeMode.HASH_HOST, DeepSeekV4ProConfig.SCORE_FUNC, "HASH_HOST", id="clamped-hash_host"),
-        pytest.param(
-            GateComputeMode.HASH_DEVICE, DeepSeekV4ProConfig.SCORE_FUNC, "HASH_DEVICE", id="clamped-hash_device"
-        ),
+        pytest.param(GateComputeMode.HASH_HOST, ProShape.SCORE_FUNC, "HASH_HOST", id="clamped-hash_host"),
+        pytest.param(GateComputeMode.HASH_DEVICE, ProShape.SCORE_FUNC, "HASH_DEVICE", id="clamped-hash_device"),
     ],
 )
 @pytest.mark.parametrize(
@@ -1352,9 +1222,9 @@ def test_dsv4_moe(
         topology,
         gate_fallback_mode,
         request,
-        routed_activation=ROUTED_EXPERT_ACTIVATION_BY_NAME[DeepSeekV4ProConfig.ROUTED_EXPERT_ACTIVATION],
-        shared_activation=DeepSeekV4ProConfig.SHARED_EXPERT_ACTIVATION,
-        clamped_silu_glu_limit=DeepSeekV4ProConfig.SWIGLU_LIMIT,
+        routed_activation=ROUTED_EXPERT_ACTIVATION_BY_NAME[ProShape.ROUTED_EXPERT_ACTIVATION],
+        shared_activation=ProShape.SHARED_EXPERT_ACTIVATION,
+        clamped_silu_glu_limit=ProShape.SWIGLU_LIMIT,
         # Measured on this row at the gate_up_scale below: shared 0.999253, routed 0.968570,
         # final 0.976015, and identical across the 4x2 and 8x1 topologies to within 2e-5. The
         # generic run_model defaults (0.997 / 0.96 / 0.982) were never measured for the routed

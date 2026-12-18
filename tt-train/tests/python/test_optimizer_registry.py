@@ -9,7 +9,8 @@ import pytest
 import ttml
 import ttnn
 from ttml.common import muon_optimizer
-from ttml.common.utils import create_optimizer
+from ttml.common.config import TrainingConfig
+from ttml.common.utils import apply_precision, create_optimizer
 from ttml.modules import AbstractModuleBase, Parameter
 
 from tensor_helpers import stored_dtypes
@@ -295,39 +296,8 @@ def test_registry_resolves_param_groups_from_modules(expect_error):
         ttml.optimizers.create_optimizer({"type": "AdamW", "param_groups": [{"modules": ["gama"]}]}, params)
 
 
-def test_pipeline_stage_allows_param_groups_empty_on_this_stage(expect_error, tmp_path):
-    """Under pipeline parallelism a stage holds only its own params, so a group may match nothing there."""
-    import yaml
-    from ttml.common.utils import create_optimizer
-
-    model = _make_stage_model()
-    # "tok_emb" lives on another stage, so the group is empty on this one.
-    optimizer_cfg = {"type": "AdamW", "lr": 1e-3, "param_groups": [{"modules": ["tok_emb"], "lr": 2e-3}]}
-
-    with expect_error(RuntimeError, "matches no parameters"):
-        create_optimizer(model, {"training_config": {"optimizer": optimizer_cfg}})
-
-    # The training configs point training_config.multihost_config at a separate multihost YAML file.
-    multihost_path = tmp_path / "pp_multihost.yaml"
-    multihost_path.write_text(
-        yaml.safe_dump({"multihost_config": {"enabled": True, "pipeline_parallel_config": {"num_blocks": 2}}})
-    )
-    opt = create_optimizer(
-        model, {"training_config": {"optimizer": optimizer_cfg, "multihost_config": str(multihost_path)}}
-    )
-    assert opt.get_group_lrs() == pytest.approx([1e-3, 2e-3])
-    assert "allow_empty_param_groups" not in optimizer_cfg  # the caller's config is not mutated
-
-    # A multihost config without pipeline parallelism keeps the empty-group error.
-    no_pp_path = tmp_path / "ddp_multihost.yaml"
-    no_pp_path.write_text(yaml.safe_dump({"multihost_config": {"enabled": True, "num_workers": 2}}))
-    with expect_error(RuntimeError, "matches no parameters"):
-        create_optimizer(model, {"training_config": {"optimizer": optimizer_cfg, "multihost_config": str(no_pp_path)}})
-
-
 def test_muon_with_adamw_passes_allow_empty_param_groups_to_both_sections(expect_error):
-    """The top-level allow_empty_param_groups (set by trainers under pipeline parallelism) reaches the inner sections,
-    where the param groups are."""
+    """The top-level allow_empty_param_groups reaches the inner sections, where the param groups are."""
     from ttml.common.muon_optimizer import MuonWithAdamW
 
     params = _make_stage_model().parameters()  # "weight" goes to Muon, "bias" to AdamW
@@ -365,6 +335,17 @@ def test_muon_with_adamw_group_options_cover_both_inner_optimizers(expect_error)
     opt.set_param_group_option(1, "weight_decay", 0.05)  # AdamW's group
     assert opt.muon_optimizer().get_param_groups()[0]["momentum"] == pytest.approx(0.9)
     assert opt.adamw_optimizer().get_param_groups()[0]["weight_decay"] == pytest.approx(0.05)
+
+
+def test_muon_with_adamw_steps_reach_both_inner_optimizers():
+    """MuonWithAdamW.get_steps/set_steps forward to the C++ MuonComposite and AdamW, whose bindings they call."""
+    from ttml.common.muon_optimizer import MuonWithAdamW
+
+    opt = MuonWithAdamW({}, ttml.NamedParameters())
+    opt.set_steps(5)
+    assert opt.get_steps() == 5
+    assert opt.muon_optimizer().get_steps() == 5
+    assert opt.adamw_optimizer().get_steps() == 5
 
 
 @pytest.mark.requires_device
@@ -562,3 +543,77 @@ def test_create_optimizer_rejects_an_unknown_precision_key(expect_error):
     config = {"training_config": {"precision": {"params_dtype": "float32"}, "optimizer": {"type": "AdamW"}}}
     with expect_error(RuntimeError, "Unknown key precision.params_dtype"):
         create_optimizer(_ModelWithoutParameters(), config)
+
+
+# The checks behind these bindings are covered case by case by ParameterDtypeTest in C++; Python adds the dict-to-YAML
+# conversion and the exception type, so each binding keeps one valid and one invalid case.
+
+
+def test_validate_precision_config_checks_without_applying(gradient_reduce_default, expect_error):
+    """A runner checks the block right after loading its config; a valid block stores nothing, an invalid one raises
+    what apply_precision_config would. No device needed."""
+    gradient_reduce_default(ttnn.DataType.BFLOAT16)
+    ttml.core.validate_precision_config({"precision": {"master_dtype": "float32", "reduce_dtype": "float32"}})
+    assert ttml.autograd.AutoContext.get_instance().get_gradient_reduce_dtype() == ttnn.DataType.BFLOAT16
+
+    with expect_error(RuntimeError, 'precision.reduce_dtype must be "bfloat16" or "float32"'):
+        ttml.core.validate_precision_config({"precision": {"reduce_dtype": "float16"}})
+
+
+def test_training_config_checks_the_precision_block_and_exposes_it(expect_error):
+    """TrainingConfig, which the runners build right after loading the YAML, checks the precision block, so a typo stops
+    the run before the model is built, and hands the block on as ``.precision``. No device needed."""
+    precision = {"master_dtype": "float32", "reduce_dtype": "float32"}
+    assert TrainingConfig({"training_config": {"precision": precision}}).precision == precision
+    with expect_error(RuntimeError, "Unknown key precision.master_dtpye"):
+        TrainingConfig({"training_config": {"precision": {"master_dtpye": "float32"}}})
+
+
+def test_apply_precision_takes_ttnn_dtypes_and_none_means_no_block(gradient_reduce_default):
+    """A ``ttnn.DataType`` value means what its YAML name does, as it does for ``fully_shard`` and
+    ``ttml.sync_gradients``; ``None`` is no block and stores no reduce dtype, as ``create_optimizer`` does for a config
+    without one. No parameter is touched, so this needs no device."""
+    apply_precision(_ModelWithoutParameters(), {"reduce_dtype": ttnn.DataType.FLOAT32})
+    assert ttml.autograd.AutoContext.get_instance().get_gradient_reduce_dtype() == ttnn.DataType.FLOAT32
+
+    apply_precision(_ModelWithoutParameters(), None)
+    assert ttml.autograd.AutoContext.get_instance().get_gradient_reduce_dtype() is None
+
+
+@pytest.mark.parametrize("value", [ttnn.DataType.UINT32, 32])
+def test_apply_precision_rejects_values_that_would_read_as_unset(expect_error, value):
+    """Anything but a name, None or a bf16/fp32 ``ttnn.DataType`` would reach C++ as a YAML null and read as unset, so
+    it raises naming the key. No device needed."""
+    with expect_error(TypeError, "precision.reduce_dtype must be"):
+        apply_precision(_ModelWithoutParameters(), {"reduce_dtype": value})
+
+
+@pytest.mark.parametrize("block", [ttnn.DataType.FLOAT32, ("master_dtype", "float32"), "float32"])
+def test_apply_precision_rejects_a_block_that_is_not_a_dict(gradient_reduce_default, expect_error, block):
+    """A block that isn't a mapping could reach C++ as a YAML null and read as no block, clearing the stored reduce
+    dtype without a word, so it raises. No device needed."""
+    gradient_reduce_default(ttnn.DataType.FLOAT32)
+    with expect_error(TypeError, "precision must be a dict"):
+        apply_precision(_ModelWithoutParameters(), block)
+    assert ttml.autograd.AutoContext.get_instance().get_gradient_reduce_dtype() == ttnn.DataType.FLOAT32
+
+
+def test_create_optimizer_takes_ttnn_dtypes_in_a_whole_config(gradient_reduce_default, expect_error):
+    """The block of a whole config goes through the same conversion as ``apply_precision``'s. No device needed."""
+    gradient_reduce_default(None)
+    config = {"training_config": {"precision": {"reduce_dtype": ttnn.DataType.FLOAT32}, "optimizer": {"type": "AdamW"}}}
+    create_optimizer(_ModelWithoutParameters(), config)
+    assert ttml.autograd.AutoContext.get_instance().get_gradient_reduce_dtype() == ttnn.DataType.FLOAT32
+
+    config["training_config"]["precision"] = {"reduce_dtype": ttnn.DataType.UINT32}
+    with expect_error(TypeError, "precision.reduce_dtype must be BFLOAT16 or FLOAT32"):
+        create_optimizer(_ModelWithoutParameters(), config)
+
+
+def test_training_config_checks_ttnn_dtypes_when_the_config_is_parsed(expect_error):
+    """TrainingConfig's early check reads the block as ``apply_precision`` will, so a ``ttnn.DataType`` it can't take
+    stops the run before the model is built, and one it can take passes. No device needed."""
+    precision = {"reduce_dtype": ttnn.DataType.FLOAT32}
+    assert TrainingConfig({"training_config": {"precision": precision}}).precision == precision
+    with expect_error(TypeError, "precision.reduce_dtype must be BFLOAT16 or FLOAT32"):
+        TrainingConfig({"training_config": {"precision": {"reduce_dtype": ttnn.DataType.UINT32}}})
