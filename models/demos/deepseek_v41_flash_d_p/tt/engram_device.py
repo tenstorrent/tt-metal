@@ -217,7 +217,7 @@ void kernel_main() {
         } else {
             noc_semaphore_inc(get_noc_addr(rows_sem), 0u - expect);
             noc_async_atomic_barrier();
-#if !DIRECT
+#if !DIRECT && !PARALLEL
             const auto IB = TensorAccessor(ib_args, inbox, PKT);
             volatile tt_l1_ptr uint32_t* ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ptr_l1);
             volatile tt_l1_ptr uint32_t* mw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1);
@@ -259,7 +259,7 @@ void kernel_main() {
 #endif
         }
     }
-#if !DIRECT
+#if !DIRECT && !PARALLEL
     {  // the pointer table to DRAM (pages of 32 pointers: one convert unit's), then the convert cores start
         const auto PT = TensorAccessor(pt_args, ptab, 128);
         for (uint32_t pg = 0; pg < NL * SLOTS * Q / 32; ++pg) {
@@ -273,6 +273,11 @@ void kernel_main() {
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, go), 1);
     }
     noc_async_atomic_barrier();
+#if PARALLEL && !DIRECT
+    // Each converter validates its disjoint subset before publishing completion.
+    if (!wait_min(get_semaphore(2), n_conv)) sv[4] = 1;
+    sv[5] = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
+#endif
     noc_async_write(stat, ST.get_noc_addr(0), 64);
     // the explicit tail served this chunk only: cleared once every hash core is done (they all are: rows arrived)
     const auto TL = TensorAccessor(tl_args, tailp, 64);
@@ -760,7 +765,9 @@ void kernel_main() {
         noc_async_writes_flushed();  // (the meta words left L1 before the next destination's are written)
     };
     if (ok && DIAG != 1) {
-        for (uint32_t h = 0; h < n_hash; ++h) {
+        // For this shape hash core h covers exactly destination h.
+        for (uint32_t i = 0; i < (PARALLEL ? n_mine : n_hash); ++i) {
+            const uint32_t h = PARALLEL ? get_arg_val<uint32_t>(mine + i) : i;
             const uint32_t xy = get_arg_val<uint32_t>(hash_xy + h);
             const uint64_t src_items = get_noc_addr(xy >> 16, xy & 0xFFFF, items_base);
             noc_async_read(src_items, win, 16);
@@ -866,14 +873,46 @@ void kernel_main() {
         return;
     }
     constexpr uint32_t TR = Q / 32;
+#if PARALLEL && !DIRECT
+    // Each worker owns one slot in one layer. Only contiguous source ranges
+    // intersecting this logical table can contain its rows.
+    const uint32_t lower = get_arg_val<uint32_t>(a++);
+    const uint32_t upper = get_arg_val<uint32_t>(a++);
+    const uint32_t meta = ptrs + Q * 4;
+    for (uint32_t src = lower; src < upper; ++src) {
+        noc_async_read(IB.get_noc_addr(src * REGION), meta + (src - lower) * PKT, PKT);
+    }
+    noc_async_read_barrier();
+    volatile tt_l1_ptr uint32_t* plans = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ptrs);
+    uint32_t count = 0;
+    for (uint32_t src = lower; src < upper; ++src) {
+        const auto words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta + (src - lower) * PKT);
+        const uint32_t n = words[0];
+        if (n > 4 * Q) continue;
+        for (uint32_t j = 0; j < n; ++j) {
+            const uint32_t w = words[j + 1];
+            const uint32_t idx = w & 0xFFFF;
+            if (idx < Q * SLOTS && ((w >> 31) * SLOTS + idx % SLOTS) == u0 / TR) {
+                plans[idx / SLOTS] = (src << 20) | (j << 2) | ((w >> 29) & 3u);
+                ++count;
+            }
+        }
+    }
+    const uint32_t lo = my_q * Q;
+    const uint32_t expected = valid <= lo ? 0 : ((valid - lo) < Q ? valid - lo : Q);
+    if (count != expected) {
+        noc_semaphore_inc(get_noc_addr(hub_xy >> 16, hub_xy & 0xFFFF, get_semaphore(3)), 1);
+        noc_async_atomic_barrier();
+    }
+#endif
     for (uint32_t u = u0; u < u1; ++u) {
         const uint32_t l = u / (TR * SLOTS);
-        const uint32_t tr = (u / SLOTS) % TR;
-        const uint32_t slot = u % SLOTS;
+        const uint32_t tr = PARALLEL ? u % TR : (u / SLOTS) % TR;
+        const uint32_t slot = PARALLEL ? (u / TR) % SLOTS : u % SLOTS;
         const uint32_t t0 = my_q * Q + tr * 32;  // the tile row's first token (chunk offset)
         const uint32_t live = valid <= t0 ? 0 : ((valid - t0) < 32 ? (valid - t0) : 32);
         uint32_t delta[32];
-        if (live) {
+        if (live && (DIRECT || !PARALLEL)) {
 #if DIRECT
             const uint32_t xy = get_arg_val<uint32_t>(a + slot);
             const uint32_t plan = get_write_ptr(0) + 8192 + (l * Q + tr * 32) * 4;
@@ -886,7 +925,7 @@ void kernel_main() {
         }
         volatile tt_l1_ptr uint32_t* pv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ptrs);
         for (uint32_t i = 0; i < live; ++i) {
-            const uint32_t pw = pv[i];
+            const uint32_t pw = pv[(PARALLEL && !DIRECT ? tr * 32 : 0) + i];
             const uint32_t src = pw >> 20, j = (pw >> 2) & 0x3FFFF;
             delta[i] = (pw & 3u) * 16;
             if (src >= NCHIPS || j >= (REGION - META_P) * RPP) {  // (never: a bad pointer reads nothing)
@@ -928,6 +967,10 @@ void kernel_main() {
         }
         noc_async_write_barrier();
     }
+#if PARALLEL && !DIRECT
+    noc_semaphore_inc(get_noc_addr(hub_xy >> 16, hub_xy & 0xFFFF, get_semaphore(2)), 1);
+    noc_async_atomic_barrier();
+#endif
 }
 """
 )
@@ -1159,7 +1202,17 @@ class EngramLookup:
     natural-order ids [1, W] uint32 per chip (mesh row r: chunk offsets [r W, (r + 1) W), pads clamped) for the
     embedding."""
 
-    def __init__(self, mesh, hasher, tables: dict, chunk: int, links: int | None = None, *, direct: bool = False):
+    def __init__(
+        self,
+        mesh,
+        hasher,
+        tables: dict,
+        chunk: int,
+        links: int | None = None,
+        *,
+        direct: bool = False,
+        parallel: bool = False,
+    ):
         from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
 
         from .window_send import _torus, segments
@@ -1177,9 +1230,10 @@ class EngramLookup:
         assert hasher.max_ngram_size == 4 and hasher.tail_len == 3, "the kernel's hash is for 4-grams"
         self.slots = 3 * self.heads
         self.direct = direct
-        if direct:
+        self.parallel = parallel
+        if direct or parallel:
             if (self.R, self.C, self.Q, self.slots, len(self.layers)) != (8, 4, 160, 24, 2):
-                raise ValueError("Distributed direct requires 8x4, 160 tokens per chip and two 24-slot tables")
+                raise ValueError("Parallel lookup requires 8x4, 160 tokens per chip and two 24-slot tables")
             self.routes, self.slot_args = _direct_routes(self.n, self.layers, self.tables, self.owned)
 
         self.width = self.slots * 256
@@ -1198,6 +1252,8 @@ class EngramLookup:
         L = len(self.layers)
         self.rpp = max(1, min(16, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // STAGE))
         self.pkt = self.rpp * STAGE
+        if parallel and not direct and self.pkt < (4 * self.Q + 1) * 4:
+            raise ValueError("Parallel range needs one packet per source for metadata")
         if direct and self.pkt < 704:
             raise ValueError("Distributed direct requires room for one request list")
         nrows = L * self.Q * self.slots
@@ -1257,6 +1313,7 @@ class EngramLookup:
 
         def source(kernel):
             return (
+                f"#define PARALLEL {int(self.parallel)}u\n"
                 f"#define DIRECT {int(self.direct)}u\n#define RESPONSE_ROWS {self.rpp * -(-self.Q // self.rpp)}u\n"
                 + _defines(kernel)
             )
@@ -1264,7 +1321,12 @@ class EngramLookup:
         hub = ttnn.CoreCoord(0, 0)
         send_cores = [ttnn.CoreCoord(1 + i, 0) for i in range(1 + 4 * self.links)]
         hash_cores = [ttnn.CoreCoord(i % 8, 1 + i // 8) for i in range(HASH_CORES)]
-        conv_cores = [ttnn.CoreCoord(i % 8, 1 + HASH_CORES // 8 + i // 8) for i in range(CONVERT_CORES)]
+        # One converter per (layer, slot). Fit all 48 on the 10x10 common grid.
+        conv_cores = (
+            [ttnn.CoreCoord(i % 10, 5 + i // 10) for i in range(48)]
+            if self.parallel
+            else [ttnn.CoreCoord(i % 8, 1 + HASH_CORES // 8 + i // 8) for i in range(CONVERT_CORES)]
+        )
         self.cores = 1 + len(hash_cores) + len(conv_cores) + len(send_cores)
         hash_xy = [_xy(mesh, c) for c in hash_cores]
         conv_xy = [_xy(mesh, c) for c in conv_cores]
@@ -1316,7 +1378,10 @@ class EngramLookup:
                 prog = ttnn.ProgramDescriptor()
                 used = [hub] + hash_cores + conv_cores + send_cores[: len(dirs)]
                 all_crs = _crs(used)
-                prog.semaphores = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_crs, initial_value=0) for i in (0, 1)]
+                prog.semaphores = [
+                    ttnn.SemaphoreDescriptor(id=i, core_ranges=all_crs, initial_value=0)
+                    for i in range(4 if self.parallel and not self.direct else 2)
+                ]
                 cbs = [
                     ttnn.CBDescriptor(
                         total_size=items_bytes,
@@ -1333,7 +1398,14 @@ class EngramLookup:
                         self.chunk * 4 + 2 * (self.chunk // HASH_CORES + 3) * 4 + 6 * 64 + 64 * 64 + 256,
                         hash_cores,
                     ),
-                    "conv": (32 * STAGE + 8 * 1088 + 128 + 64, conv_cores),
+                    "conv": (
+                        32 * STAGE
+                        + 8 * 1088
+                        + 128
+                        + 64
+                        + (self.Q * 4 + 3 * self.pkt if self.parallel and not self.direct else 0),
+                        conv_cores,
+                    ),
                     "send": (
                         2 * self.rpp * STAGE + 256 * 8 + 16 * 160 + (1 + L * self.Q * self.slots) * 4 + 128,
                         send_cores[: len(dirs)],
@@ -1472,7 +1544,7 @@ class EngramLookup:
                 units = L * (self.Q // 32) * self.slots
                 rt = ttnn.RuntimeArgs()
                 for k, cc in enumerate(conv_cores):
-                    rt[cc.x][cc.y] = [
+                    conv_args = [
                         0,
                         0,
                         int(self.inbox.buffer_address()),
@@ -1485,6 +1557,13 @@ class EngramLookup:
                         units * k // len(conv_cores),
                         units * (k + 1) // len(conv_cores),
                     ] + (hash_xy[: self.slots] if self.direct else [])
+                    if self.parallel and not self.direct:
+                        layer = self.layers[k // self.slots]
+                        slot = k % self.slots
+                        entry = self.slot_args[layer, slot]
+                        nc = self.tables[layer].nc
+                        conv_args += [entry[4] // nc, (entry[4] + entry[1] - 1) // nc + 1]
+                    rt[cc.x][cc.y] = conv_args
                 kernels.append(
                     ttnn.KernelDescriptor(
                         kernel_source=source(_CONV),
