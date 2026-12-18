@@ -448,6 +448,17 @@ static std::optional<ttnn::Tensor> rebuilt_on_default_tile_grid(
     if (tensor.padded_shape() == default_padded_shape) {
         return std::nullopt;
     }
+    // The rebuild folds dims 0..rank-4 into one batch, which only keeps the logical batches in order when the dims
+    // between the first and the last four are unpadded.
+    for (int i = 1; i + 4 <= static_cast<int>(logical.rank()); ++i) {
+        TT_FATAL(
+            padded[i] == logical[i],
+            "matmul: an operand padded in batch dim {} (padded shape {}, logical shape {}) is not supported; only the "
+            "first batch dim and the last three dims may carry whole padding tiles at rank > 4",
+            i,
+            padded,
+            logical);
+    }
     // The rebuild's kernels run on the matmul's sub-device.
     std::optional<tt::tt_metal::CoreRangeSet> sub_core_grid;
     if (sub_device_id.has_value()) {

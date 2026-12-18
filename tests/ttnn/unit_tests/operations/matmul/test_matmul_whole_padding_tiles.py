@@ -143,3 +143,13 @@ def test_matmul_transposed_tile_b_with_whole_padding_tiles(device, b_logical_sha
         ttnn.matmul(a, ttnn.from_torch(torch_b, layout=ttnn.TILE_LAYOUT, device=device, tile=transposed))
     )
     assert_equal(expected, ttnn.to_torch(ttnn.matmul(a, b)))
+
+
+def test_matmul_rank_5_padded_middle_batch_dim_is_rejected(device, expect_error):
+    """At rank > 4 the rebuild folds the batch dims into one, which needs the dims between the first and the last
+    four unpadded; a padded middle batch dim is rejected with a matmul error."""
+    torch.manual_seed(0)
+    torch_a = torch.randn([2, 2, 1, 64, 96]).bfloat16()
+    b = _plain(device, torch.randn([96, 64]).bfloat16())
+    with expect_error(RuntimeError, "padded in batch dim 1"):
+        ttnn.matmul(_padded(device, torch_a, [2, 3, 1, 64, 96]), b)
