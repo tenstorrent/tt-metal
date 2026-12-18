@@ -39,7 +39,7 @@ class Attention:
     def projection_schedule(self):
         if self.single_projection is not None:
             return self.single_projection
-        return 2 if self.active_index_mode in ("all_digits", "tp_digits") else 0
+        return 2 if self.active_index_mode in ("all_digits", "tp_digits", "tp_bitmap_pad") else 0
 
     index_groups = 4
     batch_mode = 2
@@ -100,7 +100,10 @@ class Attention:
         groups = self.index_groups if batch >= 4 and capacity <= 262144 else 1
         if mode is None:
             if batch == 1 and long_table:
-                mode = "tp_digits" if capacity <= 1048576 else "tp_filter_dual"
+                if block == 32 and capacity <= 1049600:
+                    mode = "tp_bitmap_pad"
+                else:
+                    mode = "tp_digits" if capacity <= 1048576 else "tp_filter_dual"
             elif batch == 1 and block % 32 == 0 and 2048 <= capacity <= 131072:
                 mode = "all_digits" if kv.shape[-1] == 512 and not dsa.cache.TILED_INDEX else "dual_prefix"
             elif groups == 4 and block % 32 == 0 and capacity >= 4096:
