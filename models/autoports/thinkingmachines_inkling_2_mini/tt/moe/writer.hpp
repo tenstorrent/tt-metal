@@ -167,6 +167,9 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                 schedule[1 + count++] = i;
             }
         }
+#ifdef INK_MOE_TRIM
+        schedule[129] = (count - 1) % 8 + 1;
+#endif
         while (count % 8) {
             schedule[1 + count++] = 0;
         }
@@ -209,37 +212,50 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
             noc.async_write_zeros(gathered, 72 * 2048);
             noc.write_zeros_l1_barrier();
         }
-        scales.reserve_back(1);
-        const auto tile = reinterpret_cast<Words>(scales.get_write_ptr());
-        const auto scale = matrix + 32 * (wave * 8 + worker / 9);
-        for (uint32_t row = 0; row < 32; ++row) {
-            const uint32_t value = scale[row];
-            const uint32_t offset = (row / 16) * 512 + (row % 16) * 16;
+#ifdef INK_MOE_TRIM
+        const uint32_t live = wave + 1 == waves ? schedule[129] : 8;
+        const bool active = worker < 9 * live;
+        if (active) {
+#endif
+            scales.reserve_back(1);
+            const auto tile = reinterpret_cast<Words>(scales.get_write_ptr());
+            const auto scale = matrix + 32 * (wave * 8 + worker / 9);
+            for (uint32_t row = 0; row < 32; ++row) {
+                const uint32_t value = scale[row];
+                const uint32_t offset = (row / 16) * 512 + (row % 16) * 16;
 #pragma GCC unroll 16
-            for (uint32_t j = 0; j < 16; ++j) {
-                tile[offset + j] = value;
-                tile[offset + j + 256] = value;
+                for (uint32_t j = 0; j < 16; ++j) {
+                    tile[offset + j] = value;
+                    tile[offset + j + 256] = value;
+                }
             }
-        }
-        scales.push_back(1);
+            scales.push_back(1);
 #ifdef INK_MOE_WRITER_ROWS
-        if (worker < 9 * INK_MOE_WRITER_ROWS) {
-            const uint32_t expert = schedule[1 + wave * 8 + worker / 9];
-            mark(64 + 3 * wave);
-            ink::stream<51, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
-            mark(65 + 3 * wave);
+            if (worker < 9 * INK_MOE_WRITER_ROWS) {
+                const uint32_t expert = schedule[1 + wave * 8 + worker / 9];
+                mark(64 + 3 * wave);
+                ink::stream<51, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
+                mark(65 + 3 * wave);
+            }
+#endif
+            // Ping-pong the source so a fast producer can advance one wave
+            // while its peers are reading the previous one. The next barrier
+            // covers all 72 peers' reads before a slot is reused.
+            source.wait_front(1);
+#ifdef INK_MOE_TRIM
         }
 #endif
-        // Ping-pong the source so a fast producer can advance one wave
-        // while its peers are reading the previous one. The next barrier
-        // covers all 72 peers' reads before a slot is reused.
-        source.wait_front(1);
         mark(6 + wave * 3);
         barrier(72 + rows + 72 * (wave + 1), 3 + wave);
         mark(7 + wave * 3);
         const uint32_t bytes = rows == 1 ? 32 : rows <= 16 ? 1024 : 2048;
         for (uint32_t j = 0; j < 72; ++j) {
             const uint32_t peer = (j + worker) % 72;
+#ifdef INK_MOE_TRIM
+            if (peer >= 9 * live) {
+                continue;
+            }
+#endif
             auto read = [&](uint32_t offset) {
                 noc.async_read(
                     UnicastEndpoint{},
@@ -256,7 +272,12 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
         noc.async_read_barrier();
         gathered.push_back(72);
         mark(8 + wave * 3);
-        source.pop_front(1);
+#ifdef INK_MOE_TRIM
+        if (active)
+#endif
+        {
+            source.pop_front(1);
+        }
     }
     barrier(72 + rows + 72 * (waves + 1), 3 + waves);
     noc.async_atomic_barrier();

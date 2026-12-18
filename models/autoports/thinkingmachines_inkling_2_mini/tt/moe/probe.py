@@ -62,6 +62,8 @@ def program(tensors, rows, writer_rows=0):
     )
     addresses = [w.buffer_address() for w in weights]
     flags = [("INK_MOE_WRITER_ROWS", str(writer_rows))] if writer_rows else []
+    if writer_rows:
+        flags.append(("INK_MOE_TRIM", "1"))
     extra = [addresses[2]] if writer_rows else []
     scratch = [buffer(cores, 51, ttnn.bfloat16, 16)] if writer_rows else []
     return ttnn.ProgramDescriptor(
@@ -137,7 +139,7 @@ def report_times(t, waves):
     report("top8", 3, 4, 1)
     print()
     report("pair read", 64, 65)
-    report("down read", 65, 66)
+    report("down read", 112, 66)
     report("pair+SiTU", 5, 6)
     report("gather", 7, 8)
     report("down tail", 8 + (waves - 1) * 3, 55)

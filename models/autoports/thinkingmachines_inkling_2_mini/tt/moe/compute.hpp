@@ -13,9 +13,9 @@
 
 namespace ink::moe {
 template <uint32_t X, uint32_t W, uint32_t Block>
-inline void project_into(uint32_t dst) {
+inline void project_into(uint32_t dst, uint32_t k_tiles = 72) {
     DataflowBuffer weights(W);
-    for (uint32_t k = 0; k < 72; k += Block) {
+    for (uint32_t k = 0; k < k_tiles; k += Block) {
         weights.wait_front(Block);
         for (uint32_t j = 0; j < Block; ++j) {
             matmul_block(X, W, k + j, j, dst, 0, 1, 1, 1);
@@ -74,23 +74,33 @@ inline void compute(uint32_t worker) {
     }
     count.wait_front(1);
     const uint32_t waves = count.read_tile_value<uint32_t>(0, 0);
+#ifdef INK_MOE_TRIM
+    const uint32_t tail = count.read_tile_value<uint32_t>(0, 1);
+#endif
     count.pop_front(1);
     for (uint32_t wave = 0; wave < waves; ++wave) {
-#ifdef INK_MOE_WRITER_ROWS
-        if (worker < 9 * INK_MOE_WRITER_ROWS) {
-            gate_and_up<51>();
-        } else
+#ifdef INK_MOE_TRIM
+        const uint32_t live = wave + 1 == waves ? tail : 8;
+        if (worker < 9 * live) {
 #endif
-        {
-            gate_and_up<1>();
+#ifdef INK_MOE_WRITER_ROWS
+            if (worker < 9 * INK_MOE_WRITER_ROWS) {
+                gate_and_up<51>();
+            } else
+#endif
+            {
+                gate_and_up<1>();
+            }
+            // Uses 4*tanh(g/4) * sigmoid(g) * 25*tanh(u/25).
+            situ_glu_tile_init();
+            situ_glu_tile(0, 1, 0);
+            load_scalar_tile<45>(2);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 2, 0);
+            store_tiles<46>();
+#ifdef INK_MOE_TRIM
         }
-        // Uses 4*tanh(g/4) * sigmoid(g) * 25*tanh(u/25).
-        situ_glu_tile_init();
-        situ_glu_tile(0, 1, 0);
-        load_scalar_tile<45>(2);
-        mul_binary_tile_init();
-        mul_binary_tile(0, 2, 0);
-        store_tiles<46>();
+#endif
 
         activation.wait_front(72);
         tile_regs_acquire();
@@ -99,7 +109,11 @@ inline void compute(uint32_t worker) {
         }
         reconfig_data_format<SrcOrder::Reverse>(47, 48);
         matmul_block_init(47, 48);
+#ifdef INK_MOE_TRIM
+        project_into<47, 48, 9>(0, 9 * live);
+#else
         project_into<47, 48, 9>(0);
+#endif
         activation.pop_front(72);
         if (wave + 1 == waves) {
             store_tiles<16>();
