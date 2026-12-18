@@ -361,22 +361,11 @@ inline uint32_t umod(uint64_t x, uint32_t p, uint64_t m) {
 
 // torch.remainder of the int64 x by p > 0
 inline uint32_t floormod(uint64_t x, uint32_t p, uint64_t m) {
-#if SPLIT
-    // For negative x, x mod p = p - 1 - (~x mod p). The reciprocal
-    // underestimates the quotient by at most one, so the residual is
-    // below 2*p and fits in one word for the validated table sizes.
-    const bool neg = (x >> 63) != 0;
-    const uint64_t y = neg ? ~x : x;
-    uint32_t r = static_cast<uint32_t>(y) - static_cast<uint32_t>(mulhi64(y, m)) * p;
-    if (r >= p) r -= p;
-    return neg ? p - 1 - r : r;
-#else
     if (static_cast<int64_t>(x) >= 0) {
         return umod(x, p, m);
     }
     const uint32_t r = umod(~x + 1, p, m);
     return r ? p - r : 0;
-#endif
 }
 
 void kernel_main() {
@@ -1559,7 +1548,6 @@ class EngramLookup:
         self.slots = 3 * self.heads
         self.direct = direct
         self.parallel = parallel
-        self.split_sender = split_sender
         if direct or parallel:
             if (self.R, self.C, self.Q, self.slots, len(self.layers)) != (8, 4, 160, 24, 2):
                 raise ValueError("Parallel lookup requires 8x4, 160 tokens per chip and two 24-slot tables")
@@ -1588,6 +1576,7 @@ class EngramLookup:
         self.pipeline = pipeline
         if split_sender and not pipeline:
             raise ValueError("Independent reader requires the direct pipeline")
+        self.split_sender = split_sender
         if parallel and not direct and self.pkt < (4 * self.Q + 1) * 4:
             raise ValueError("Parallel range needs one packet per source for metadata")
         if direct and self.pkt < 704:
@@ -1630,8 +1619,6 @@ class EngramLookup:
         out = []
         for slot in range(self.slots):
             p = int(h.primes[li].reshape(-1)[slot])
-            if self.split_sender and not 1 < p <= (1 << 31):
-                raise ValueError("Split sender requires 1 < modulus <= 2**31")
             off = int(h.offsets[li][slot])
             if off < hi and off + p > lo:
                 out.append((slot, p, *_barrett(p), off))
@@ -1721,7 +1708,7 @@ class EngramLookup:
                 assigned = [[d for d in range(n) if dest_sender[d] == k] for k in range(len(dirs))]
                 if self.split_sender:
                     for destinations in assigned:
-                        destinations.sort(key=lambda d: ((d // C - r) % R, (d % C - c) % C))
+                        destinations.sort(key=lambda d: (-min((d // C - r) % R, (r - d // C) % R), (d % C - c) % C))
                 max_peers = max(map(len, assigned))
                 prog = ttnn.ProgramDescriptor()
                 used = [hub] + hash_cores + conv_cores + send_cores[: len(dirs)]
