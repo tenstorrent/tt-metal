@@ -93,6 +93,20 @@ def cbd(idx, cores_crs, ntiles, dtype=ttnn.bfloat16, tile=ACT_TILE, tensor=None,
     return ttnn.CBDescriptor(total_size=ntiles * page, core_ranges=cores_crs, format_descriptors=[fmt])
 
 
+class _RA(dict):
+    """rt[x][y] = args, converted to ttnn.RuntimeArgs per kernel core set."""
+
+    def __missing__(self, x):
+        self[x] = {}
+        return self[x]
+
+    def to_ttnn(self, cores):
+        r = ttnn.RuntimeArgs()
+        for c in cores:
+            r[c.x][c.y] = self[c.x][c.y]
+        return r
+
+
 def seg(kind, a, b, nt, kt, j0, ncols, ct):
     return [kind, a, b, nt, kt, j0, ncols, ct]
 
@@ -127,6 +141,9 @@ class DecodeLayerM:
             assert len({v.x for v in vs}) == 1 and vys == list(range(vys[0], vys[0] + g.y)), vys
             self.mc += [vs[0].x, vys[-1], vys[0], g.y]
         self.col_of = [cols.index(c.x) for c in self.cores]
+        # Half-0 cores (bank workers) read on NOC0 and write on NOC1; half-1 cores (partners) the other way round:
+        # partners reading on NOC0 share the bank worker's router (probe: 16 readers 357-371 GB/s), on NOC1 428-459.
+        self.halves = [[c for o, c in enumerate(self.cores) if o % 2 == h] for h in (0, 1)]
         self.ring_tiles = ring_tiles or int(os.environ.get("GEMMA4_RING_TILES", "560"))
         # constant tiles in DRAM
         self.ones = ttnn.from_torch(torch.ones(32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
@@ -203,7 +220,7 @@ class DecodeLayerM:
             ("log_page", 2048),
             ("ts", int(ts is not None)),
         ]
-        rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        rd, wr, cp = _RA(), _RA(), _RA()
         scalar = f32_bits(L["scalar"])
         for o, c in enumerate(self.cores):
             bank, half = o // 2, o % 2
@@ -234,7 +251,7 @@ class DecodeLayerM:
             wr[c.x][c.y] = (
                 [o]
                 + self.xy
-                + self.mc
+                + self.mc_for(o)
                 + [self.col_of[o]]
                 + [
                     self.bufs.xn.buffer_address(),
@@ -265,7 +282,7 @@ class DecodeLayerM:
             ("log_page", 2048 if logits.tile.tile_shape[0] == 32 else self.atb),
             ("ts", 0),
         ]
-        rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        rd, wr, cp = _RA(), _RA(), _RA()
         nt = lm_head.shape[-1] // 32
         per = nt // 16
         for o, c in enumerate(self.cores):
@@ -277,12 +294,21 @@ class DecodeLayerM:
             wr[c.x][c.y] = (
                 [o]
                 + self.xy
-                + self.mc
+                + self.mc_for(o)
                 + [self.col_of[o]]
                 + [self.bufs.xn.buffer_address(), 0, 0, 0, 0, logits.buffer_address(), 0, per]
                 + pages
             )
         return self._program(named, rd, wr, cp, 0, lm_head.dtype, fidelity, lmhead=True)
+
+    def mc_for(self, o):
+        """Multicast rectangles in the order of owner o's writer NOC (NOC1 for half 0: start = larger y)."""
+        if o % 2 == 0:
+            return list(self.mc)
+        m = list(self.mc)
+        for c in range(2):
+            m[4 * c + 1], m[4 * c + 2] = m[4 * c + 2], m[4 * c + 1]
+        return m
 
     def _cbd(self, idx, cores_crs, ntiles, tile=None, **kw):
         return cbd(idx, cores_crs, ntiles, tile=tile or self.tile, **kw)
@@ -290,38 +316,40 @@ class DecodeLayerM:
     def _program(self, named, rd, wr, cp, n_attn, wdt, fidelity, lmhead=False):
         crs = self.crs
         src = lambda n: os.path.join(KDIR, n)
-        kernels = [
-            ttnn.KernelDescriptor(
-                kernel_source=src("m_reader.cpp"),
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=crs,
-                named_compile_time_args=named,
-                runtime_args=rd,
-                config=ttnn.DataMovementConfigDescriptor(
-                    processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0
+        kernels = []
+        for h, cores in enumerate(self.halves):
+            hcrs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+            rnoc, wnoc = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1) if h == 0 else (ttnn.NOC.NOC_1, ttnn.NOC.NOC_0)
+            kernels += [
+                ttnn.KernelDescriptor(
+                    kernel_source=src("m_reader.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=hcrs,
+                    named_compile_time_args=named,
+                    runtime_args=rd.to_ttnn(cores),
+                    config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=rnoc),
                 ),
-            ),
-            ttnn.KernelDescriptor(
-                kernel_source=src("m_writer.cpp"),
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=crs,
-                named_compile_time_args=named,
-                runtime_args=wr,
-                config=ttnn.DataMovementConfigDescriptor(
-                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1
+                ttnn.KernelDescriptor(
+                    kernel_source=src("m_writer.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=hcrs,
+                    named_compile_time_args=named,
+                    runtime_args=wr.to_ttnn(cores),
+                    config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=wnoc),
                 ),
-            ),
+            ]
+        kernels.append(
             ttnn.KernelDescriptor(
                 kernel_source=src("m_compute.cpp"),
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=crs,
                 named_compile_time_args=named,
-                runtime_args=cp,
+                runtime_args=cp.to_ttnn(self.cores),
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=fidelity, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
                 ),
-            ),
-        ]
+            )
+        )
         T32 = ttnn.Tile([32, 32])
         b = self.bufs
         cbs = [
