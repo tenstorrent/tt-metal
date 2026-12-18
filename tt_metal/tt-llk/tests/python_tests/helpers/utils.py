@@ -353,8 +353,8 @@ def calculate_pcc(golden, input):
     # much faster. float64 keeps it as accurate as numpy's.
     stacked = torch.stack([golden.flatten(), input.flatten()]).to(torch.float64)
     corr = torch.corrcoef(stacked)
-    # float64 can still lose the variance (int64 lanes past 2**53) or overflow it
-    # (|x| past ~1e154). corrcoef then has NaNs, scored like the both-constant case.
+    # NaN only if a side's float64 variance is 0 (int64 lanes past 2**53 lose it) or
+    # overflows (|x| past ~1e154). Fails open to 1.0, like the both-constant case.
     if torch.isnan(corr).any():
         return 1.0
     return corr[0, 1].item()

@@ -185,7 +185,7 @@ def test_calculate_pcc_matches_masked_numpy_corrcoef(dtype, num_elements):
         ([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], 1.0),
         ([1.0, float("nan"), 3.0], [1.0, float("nan"), 3.0], 1.0),
         ([1.0, 2.0, float("nan"), 4.0], [1.0, float("inf"), 3.0, float("-inf")], None),
-        # The float64 variance overflows, so the correlation is undefined.
+        # Not computable in float64 (true r = 0.5), falls back to 1.0.
         ([1e200, -1e200, 3e200], [1.0, 2.0, 3.0], 1.0),
     ],
     ids=[
