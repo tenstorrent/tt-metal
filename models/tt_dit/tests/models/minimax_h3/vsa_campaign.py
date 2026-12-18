@@ -4,14 +4,16 @@
 
 """The campaign inputs VSA vs dense is measured on, and their packed layouts computed from the inputs themselves.
 
-A VSA perf case is a packed prefix (1D segments) plus the target video grid. Rather than copying those from a pipeline
-log, ``campaign_layout`` rebuilds them from the request -- prompt file, reference files, duration, canvas -- with
+A VSA perf case is its VSA segments: the dense prefix runs, each reference video a region (its token grid), and the
+target video grid last. Rather than copying those from a pipeline log, ``campaign_layout`` rebuilds them from the
+request -- prompt file, reference files, duration, canvas -- with
 ``ref2va_layout_from_inputs``, the same host-side steps the pipeline runs before its first device op. It needs the H3
 benchmark asset pack (``H3BENCH_ASSETS``) and the checkpoint's tokenizer / processor / VAE configs
 (``MINIMAX_H3_MODEL_PATH``); no device and no weights beyond those configs.
 
-``LOGGED_LAYOUTS`` are the same 12 requests as the BH 4x8 pipeline logged them (2026-12-02, main of 2026-11-30); they
-are the fallback when the assets are absent and the reference the regeneration is checked against. A request the
+``LOGGED_LAYOUTS`` are the same 12 requests as the BH 4x8 pipeline logged them (2026-12-02, main of 2026-11-30), as
+``(1D prefix, video grid)`` with reference videos as plain runs; they are the fallback when the assets are absent and
+the reference the regeneration is checked against (its regions flattened). A request the
 current pipeline refuses (``campaign_request_rejection``) is not measured. REF2VA-M's two videos carry soundtracks, which
 the reference limits count as audio since #67999 (4 > 3), so its case loads the second video without one
 (``video_audio=[True, False]``); its layouts here are the pipeline's for that request (logged 2026-12-04), and the
@@ -30,6 +32,7 @@ from ....models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3VaeConfig
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_AUDIO_LATENTS_PER_SECOND
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import ref2va_layout_from_inputs
 from ....pipelines.minimax_h3.references import check_references
+from ....pipelines.minimax_h3.vsa_geometry import Segment
 from .test_pdd_bench_samples_minimax_h3 import CASES as BENCH_CASES
 from .test_pdd_bench_samples_minimax_h3 import FRAMES, HEIGHT, WIDTH, _references
 
@@ -107,8 +110,9 @@ def campaign_request_rejection(case: str, *, assets: str, weights: str) -> str |
 @lru_cache(maxsize=None)
 def campaign_layout(
     case: str, seconds: int, *, assets: str, weights: str
-) -> tuple[tuple[int, ...], tuple[int, int, int]]:
-    """``(prefix_segments, video_grid)`` of H3 benchmark ``case`` at ``seconds``, computed from its input files."""
+) -> tuple[tuple[Segment, ...], tuple[int, int, int]]:
+    """``(segments, video_grid)`` of H3 benchmark ``case`` at ``seconds``, computed from its input files: the VSA
+    segments with each reference video a region and the generated video last."""
     spec = BENCH_CASES[case]
     tokenizer, image_processor, video_processor = _processors(weights)
     _, grid, segments = ref2va_layout_from_inputs(
