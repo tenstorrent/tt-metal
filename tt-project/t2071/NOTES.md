@@ -117,3 +117,22 @@ first 6e5b9ae9e5392b48, second (t1451 gone) 5fecb7a12388ebcc. Last one: to do.
    final.txt as proof; then the table (folder, size before, action, reason), GB freed, note ids, `copied.tsv` and
    `cmp.matched.tsv`, ledger ids, `no_push`, follow-up or statement: exabox staging (weights, caches, trees,
    device env, scoring env via `exabox/score-stage.sh cache` then `env`) must be redone before the next exabox job.
+
+## State at 18:00 PST 12-17 (run 8503)
+
+- The first driver ended rc=4 (`no 'DONE dit_cache' after 150 looks`): the removals are slow, not failed. `trees`
+  (19,547 MiB of small files) took from 12:49 to 16:53 PST; `RM trees: rc=0 left=no`. `jit` passed its check at
+  16:57 PST and its `rm` runs. Removed so far 657,433 MiB (642 GiB by du). Remote pids: phase 1 1091145, phase 2
+  1188394 (waits behind phase 1); phase 3 is started by the driver.
+- `driver.sh` now waits long (phase 1 up to 24 h, phases 2 and 3 12 h each), looks every 5 minutes, checks that the
+  remote script is alive (two looks with it gone and no DONE: rc 6), retries a failed ssh step 12 times, and the
+  final read also lists the sizes left (`===DU`). Relaunched from run 8503 with `ttp detach t2071-driver`.
+- Ledger this run: closed #7943; #6401 edited (final text comes from finish.sh).
+- `finish.sh` + `finish.py`: the wait's `on_pass_cmd`, model-free. Checks `driver.log` ends `driver done` and every
+  planned folder has `RM <name>: rc=0 left=no` in `final.txt`; edits ledger #6362, #6401, #7750; sends the last reply
+  on note 12c73cc4f8828be1 (text in `data/t2071/last-note.txt`, output in `last-note.out`); writes the `done`
+  hand-off. Each step leaves a marker (`.ledger-<id>.ok`, `.note-last.ok`) in `/home/smarton/fasth3/data/t2071`, so a
+  second run repeats nothing.
+- If a wake comes instead: read the tail of `/home/smarton/fasth3/data/t2071/driver.log` and finish.sh's output.
+  rc 6 or a `NOT REMOVED` line: read `t2071-rm.log` on exabox (one look), remove what is left with
+  `rm-remote2.sh <names>` the same way, relaunch the driver. Then `bash tt-project/t2071/finish.sh`.
