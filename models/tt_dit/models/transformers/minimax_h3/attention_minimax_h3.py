@@ -26,7 +26,7 @@ from ....utils.device_constants import (
 from ....utils.mochi import get_rot_transformation_mat
 from ....utils.substate import pop_substate, rename_substate
 from ....utils.tensor import bf16_tensor
-from .agmm_config import AgmmMode, agmm_kwargs, agmm_pins
+from .agmm_config import AgmmMode, agmm_kwargs, agmm_pins, use_fused_agmm
 from .length_classes import LENGTH_CLASSES, length_class
 from .vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 
@@ -232,9 +232,11 @@ class MiniMaxH3Attention(Module):
                 ccl_manager=ccl_manager,
             )
 
-        # all_gather_minimal_matmul_async folds the TP all-gather into the matmul. Ring only: on a
-        # line topology WanAttention measured the unfused path faster, so match that condition.
-        self.use_fused_agmm = ccl_manager.topology == ttnn.Topology.Ring and tp_factor > 1
+        # all_gather_minimal_matmul_async folds the TP all-gather into the matmul. On a Ring, and on a Linear TP axis
+        # of two devices when opted in (`use_fused_agmm`): on longer lines WanAttention measured the unfused path faster.
+        self.use_fused_agmm = use_fused_agmm(ccl_manager.topology, tp_factor)
+        for linear in (self.to_qkv, self.to_out):
+            linear.fused_agmm_on_linear = self.use_fused_agmm
 
         # Ring SDPA reuses the joint-attention entry point with empty joint inputs, as WanAttention does.
         self.dummy_joint_input = bf16_tensor(torch.zeros((1, self.n_local_heads, 0, head_dim)), device=mesh_device)
