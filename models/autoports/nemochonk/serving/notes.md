@@ -266,3 +266,23 @@ copies and acquire/release flags. It checked both result lines against
 the one-processor path on 140 passes with B2, 3, 4, 7, 8 and 16,
 including history updates, inactive rows and mixed cutoffs. This CPU
 simulation does not verify NoC, fabric or physical L1 ordering.
+
+At 09:14 UTC, estimate 0.08 agent h to add opt-in min-p pruning by
+regions and 0.12 agent h to audit 32,768-token time to first token.
+The sampler floor is unchanged. On every 16th row of the 512-row short
+golden at temperature 0.8 and min-p 0.005, the most loaded processor
+on each B16 group would inspect 7,168 values each in pass two after
+whole-row pruning. At 128 columns per region those counts become
+2,560 and 1,664. At 64 columns they become 1,472 and 960, with extra
+reduction and bookkeeping on pass one. Estimated saving 25–45 µs at
+B16. The experiment requires 512 B per worker at B16 for 128-column
+regions, or 1,024 B at 64 columns, with no additional DRAM transfers.
+
+Staging the `--region 64`, `128` and `256` variants took 0.03 agent h
+through CPU checks. The default 1,024-column region keeps the full
+scan when the worker holds any eligible value. All seven CPU checks
+passed. On 1,024 rows the 64-column variant preserved the greedy winner,
+including ties and negative zeros, and on finite rows it matched the
+filtered selection for seven cutoffs. Two-thread simulation across
+three region sizes also preserved both scan rounds, history updates
+and token position inputs on 140 comparisons.

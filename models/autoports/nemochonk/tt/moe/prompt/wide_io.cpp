@@ -32,7 +32,9 @@ void wait(uint32_t sem, uint32_t n) {
 void kernel_main() {
     events::stamp(0);
     uint32_t first = get_arg_val<uint32_t>(0);
+#ifndef NEMO_SHORTCUT_ONLY
     notify(senders, links, 5);
+#endif
     cb_reserve_back(6, 1);
     auto scale = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(6));
     for (uint32_t j = 0; j < 512; ++j) {
@@ -53,7 +55,12 @@ void kernel_main() {
 #else
     constexpr uint32_t first_pass = 0;
 #endif
-    for (uint32_t pass = first_pass; pass < 2; ++pass) {
+#ifdef NEMO_SHORTCUT_ONLY
+    constexpr uint32_t passes = 1;
+#else
+    constexpr uint32_t passes = 2;
+#endif
+    for (uint32_t pass = first_pass; pass < passes; ++pass) {
         auto gamma = TensorAccessor(a, get_arg_val<uint32_t>(5 + pass), 6144);
         cb_reserve_back(5, 3);
         noc_async_read(gamma.get_noc_addr(0), get_write_ptr(5), 6144);
@@ -107,6 +114,9 @@ void kernel_main() {
 #endif
         }
     }
+#ifdef NEMO_SHORTCUT_ONLY
+    return;
+#endif
 #ifndef NEMO_PARALLEL_ROUTE
     auto bias = TensorAccessor(a, get_arg_val<uint32_t>(7), 2048);
     auto scores = TensorAccessor(a, get_arg_val<uint32_t>(8), 2048);

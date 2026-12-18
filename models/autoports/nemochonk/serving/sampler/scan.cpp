@@ -68,7 +68,10 @@ void kernel_main() {
     constexpr uint32_t page = get_compile_time_arg_val(1);
     constexpr bool fast = get_compile_time_arg_val(4);
     using Split = ScanRows<get_compile_time_arg_val(5)>;
-    constexpr auto args = TensorAccessorArgs<6>();
+    constexpr uint32_t region = get_compile_time_arg_val(6);
+    constexpr uint32_t records = region == columns ? 0 : columns / region;
+    constexpr uint32_t scratch = (batch * records * 4 + 127) & ~127U;
+    constexpr auto args = TensorAccessorArgs<7>();
     const auto logits = TensorAccessor(args, get_arg_val<uint32_t>(0), page * 4);
     const uint32_t work = get_arg_val<uint32_t>(1);
     auto table = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_arg_val<uint32_t>(2));
@@ -92,7 +95,7 @@ void kernel_main() {
     noc_async_read_barrier();
     if constexpr (get_compile_time_arg_val(2)) {
         update_history<args.next_compile_time_args_offset(), get_compile_time_arg_val(3) != 0, Split>(
-            base, out + line + control_size, first, block, logits);
+            base, out + line + control_size + scratch, first, block, logits);
     }
     // Semaphores 0 and 1 are otherwise used only on the reducer core.
     // The helper cannot signal completion of round two until the primary
@@ -114,10 +117,11 @@ void kernel_main() {
         }
         for (uint32_t r = Split::first; r < batch; r += Split::step) {
             const auto row = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + r * columns * 4);
+            auto bounds = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out + line + control_size) + r * records;
             Peak choice{0, 0xffffffffU};
             if (!round) {
                 if constexpr (fast) {
-                    choice = peak<columns>(row, first);
+                    choice = region_peak<columns, region>(row, first, bounds);
                 } else {
                     for (uint32_t j = 0; j < columns; ++j) {
                         const uint32_t score = key(row[j]);
@@ -135,8 +139,10 @@ void kernel_main() {
                 const float temperature = __builtin_bit_cast(float, t);
                 if (!fast || result[2 * r] >= threshold) {
                     choice = fast && threshold > 0x80000000U
-                                 ? filtered<true, columns>(row, first, threshold, pos, lo, hi, temperature, table)
-                                 : filtered<false, columns>(row, first, threshold, pos, lo, hi, temperature, table);
+                                 ? region_filtered<true, columns, region>(
+                                       row, first, threshold, pos, lo, hi, temperature, table, bounds)
+                                 : region_filtered<false, columns, region>(
+                                       row, first, threshold, pos, lo, hi, temperature, table, bounds);
                 }
             }
             result[2 * r] = choice.score;

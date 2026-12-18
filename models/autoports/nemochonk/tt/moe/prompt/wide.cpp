@@ -74,7 +74,12 @@ void kernel_main() {
 #else
     constexpr uint32_t first_pass = 0;
 #endif
-    for (uint32_t pass = first_pass; pass < 2; ++pass) {
+#ifdef NEMO_SHORTCUT_ONLY
+    constexpr uint32_t passes = 1;
+#else
+    constexpr uint32_t passes = 2;
+#endif
+    for (uint32_t pass = first_pass; pass < passes; ++pass) {
         cb_wait_front(gamma_w, 3);
         for (uint32_t i = 0; i < count; ++i) {
             if (pass == 0) {
@@ -85,6 +90,9 @@ void kernel_main() {
         }
         cb_pop_front(gamma_w, 3);
     }
+#ifdef NEMO_SHORTCUT_ONLY
+    return;
+#endif
 #ifndef NEMO_STREAM_TAIL
     for (uint32_t i = 0; i < count; ++i) {
         sum_projections();

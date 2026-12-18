@@ -36,6 +36,7 @@ class Sampler:
 
     fast_scan = True
     dual_scan = False
+    region = 1024
 
     def __init__(self, mesh, *, penalty_capacity=0):
         if tuple(mesh.shape) != (1, 4):
@@ -138,6 +139,8 @@ class Sampler:
             int(dump),
             int(self.fast_scan),
         ]
+        if self.region not in (64, 128, 256, 1024) or (self.region != 1024 and not self.fast_scan):
+            raise ValueError("Invalid sampler region size or policy")
         dual = self.dual_scan and batch > 1
         access = list(ttnn.TensorAccessorArgs(logits).get_compile_time_args())
         extra_buffers = [self.history, self.controls] if enabled else []
@@ -151,6 +154,8 @@ class Sampler:
             merge_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         work = self.scratch.buffer_address()
         size = 4096 * batch + 128 + 320 + (4096 * batch + 384 * (1 + dual) if enabled else 0)
+        if self.region < 1024:
+            size += ((batch * 4 * (1024 // self.region) + 127) // 128) * 128
         for rank in range(4):
             coord = ttnn.MeshCoordinate(0, rank)
             scan_args = [
@@ -160,8 +165,12 @@ class Sampler:
                 )
                 for block, core in enumerate(self.blocks)
             ]
-            scan = _kernel("scan.cpp", self.workers, [*scan_ct, int(dual), *access], scan_args)
-            helper = [_kernel("scan.cpp", self.workers, [*scan_ct, 2, *access], scan_args, sender=True)] if dual else []
+            scan = _kernel("scan.cpp", self.workers, [*scan_ct, int(dual), self.region, *access], scan_args)
+            helper = (
+                [_kernel("scan.cpp", self.workers, [*scan_ct, 2, self.region, *access], scan_args, sender=True)]
+                if dual
+                else []
+            )
             merge = _kernel(
                 "reduce.cpp",
                 self.root,

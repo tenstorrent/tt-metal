@@ -73,4 +73,53 @@ inline Peak filtered(
     return result;
 }
 
+// One ordered maximum per region lets the second pass skip contiguous
+// parts of a row. Compare in ascending token order to preserve exact ties.
+template <uint32_t n, uint32_t region, typename Row, typename Bounds>
+inline Peak region_peak(Row row, uint32_t first, Bounds bounds) {
+    static_assert(n % region == 0);
+    if constexpr (n == region) {
+        return peak<n>(row, first);
+    } else {
+        Peak best{0, 0xffffffffU};
+        for (uint32_t i = 0; i < n; i += region) {
+            const Peak item = peak<region>(row + i, first + i);
+            bounds[i / region] = item.score;
+            if (item.score > best.score) {
+                best = item;
+            }
+        }
+        return best;
+    }
+}
+
+template <bool positive, uint32_t n, uint32_t region, typename Row, typename Table, typename Bounds>
+inline Peak region_filtered(
+    Row row,
+    uint32_t first,
+    uint32_t threshold,
+    uint32_t pos,
+    uint32_t lo,
+    uint32_t hi,
+    float temperature,
+    Table table,
+    Bounds bounds) {
+    if constexpr (n == region) {
+        return filtered<positive, n>(row, first, threshold, pos, lo, hi, temperature, table);
+    } else {
+        Peak best{0, 0xffffffffU};
+        for (uint32_t i = 0; i < n; i += region) {
+            if (bounds[i / region] < threshold) {
+                continue;
+            }
+            const auto item =
+                filtered<positive, region>(row + i, first + i, threshold, pos, lo, hi, temperature, table);
+            if (item.score > best.score) {
+                best = item;
+            }
+        }
+        return best;
+    }
+}
+
 }  // namespace sample

@@ -79,8 +79,12 @@ class Prompt:
         self.side = self.side_shortcut and self.l1
         if self.side:
             assert self.precise_read and not self.share_tiles and Pipeline.shared_network < 2
+        self.spares = []
         if self.paired_shared:
             assert self.partitioned and self.l1 and not (self.share_tiles or self.side or Pipeline.shared_network)
+            if self.paired_shared == 2:
+                self.spares = self.shared[1::2]
+                assert len(self.spares) == self.h
             self.shared = self.shared[::2]
         self.tilers = [c for i, c in enumerate(self.up) if i % 4 >= 2]
         names = (
@@ -173,8 +177,9 @@ class Prompt:
             return ks, [cb(grid, [idx], n, BF16) for idx, n in ((25, 32), (26, 192), (27, 96), (28, 4))]
         return ks, buffers(grid, 0)
 
-    def wide_kernels(self):
-        grid = ranges(self.helpers)
+    def wide_kernels(self, shortcut=False):
+        workers = self.spares if shortcut else self.helpers
+        grid = ranges(workers)
         both = grid.merge(ranges(self.senders))
         n = self.rows
         b = self.b
@@ -202,7 +207,7 @@ class Prompt:
         if self.l1:
             peers.extend(coords(self.mesh, self.tilers))
         rd, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        for i, c in enumerate(self.helpers):
+        for i, c in enumerate(workers):
             rd[c.x][c.y] = [i, *[t.buffer_address() for t in ios], *peers]
             cm[c.x][c.y] = [*l.wide.scalars, ceil((n - i) / self.h), *l.router.scalars]
         ct = [n, self.h, self.links, ceil(8192 / b.chunk), *ttnn.TensorAccessorArgs(self.res).get_compile_time_args()]
@@ -244,6 +249,14 @@ class Prompt:
             (19, 1),
             (21, 3),
         ]
+        if self.spares:
+            flag = "NEMO_SHORTCUT_ONLY" if shortcut else "NEMO_SIDE_SHORTCUT"
+            for k in ks:
+                k.defines = [*k.defines, (flag, "1")]
+        if shortcut:
+            # Only the old residual and gamma pass. No registration as
+            # a fabric consumer and no alias of any receive pages.
+            return ks, [cb(grid, [i], count, ttnn.float32 if i in fp32 else BF16) for i, count in sizes if i <= 11]
         cbs = [recv] + [cb(grid, [i], count, ttnn.float32 if i in fp32 else BF16) for i, count in sizes]
         if self.precise_stat:
             cbs.append(cb(grid, [22], 1, ttnn.float32))
@@ -295,7 +308,11 @@ class Prompt:
             extra, buf = f()
             ks.extend(extra)
             cbs.extend(buf)
-        grid = ranges(self.up + self.down + self.shared + self.helpers + self.senders + [self.plan])
+        if self.spares:
+            extra, buf = self.wide_kernels(shortcut=True)
+            ks.extend(extra)
+            cbs.extend(buf)
+        grid = ranges(self.up + self.down + self.shared + self.helpers + self.spares + self.senders + [self.plan])
         # Distinct arrival counters protect overlapping receive slots.
         window = self.window if self.panels else 256
         assert window in (64, 128, 256)
@@ -393,6 +410,8 @@ class Prompt:
             # shared workers' last output CB. Match each producer's range.
             for cores in (self.up, self.down, self.helpers, [self.plan]):
                 cbs.append(raw(ranges(cores), 29, 128))
+            if self.spares:
+                cbs.append(raw(ranges(self.spares), 29, 128))
             cbs.append(raw(ranges(self.shared), 29, 128 + 8192 if self.guard_projection else 128))
             for k in ks:
                 if role(k) in {"plan.cpp", "exchange.cpp", "wide_io.cpp", "shared_io.cpp"}:
@@ -408,6 +427,7 @@ class Prompt:
                 self.up
                 + self.down
                 + self.helpers
+                + self.spares
                 + ([self.plan] if early else [])
                 + (self.shared if self.stage_mix & 1 else [])
             )

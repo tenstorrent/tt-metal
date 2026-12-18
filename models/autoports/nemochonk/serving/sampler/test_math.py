@@ -125,6 +125,9 @@ int main() {
         }
         const auto got = peak<n>(row, first);
         if (got.score != expected.score || got.id != expected.id) return 2;
+        uint32_t bounds[16];
+        const auto segmented = region_peak<n,64>(row, first, bounds);
+        if (segmented.score != expected.score || segmented.id != expected.id) return 9;
         if (k < 128) continue; // Arbitrary NaN payloads exercised the raw-key ordering.
         uint32_t thresholds[] = {key(0xff800000U), key(0xbf800000U), key(0U), key(1U),
                                  key(0x41000000U), got.score, got.score + 1};
@@ -142,6 +145,10 @@ int main() {
                     : filtered<false,n>(row,first,threshold,k,1U,0xffffffffU,0x1p-22f,noise);
             }
             if (chosen.score != control.score || chosen.id != control.id) return 3;
+            const auto pruned = threshold > 0x80000000U
+                    ? region_filtered<true,n,64>(row,first,threshold,k,1U,0xffffffffU,0x1p-22f,noise,bounds)
+                    : region_filtered<false,n,64>(row,first,threshold,k,1U,0xffffffffU,0x1p-22f,noise,bounds);
+            if (pruned.score != control.score || pruned.id != control.id) return 10;
         }
     }
 }

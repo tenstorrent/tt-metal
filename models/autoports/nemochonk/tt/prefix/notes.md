@@ -360,3 +360,11 @@ the matching cold prompt. Offsets below are zero based.
 
 Only the three stale control requests had different terminal logits.
 Both server exits and the enclosing job reported status 0.
+
+On 1797585159 at 8c1e4d53b1 the B16 server with early retirement
+logged one retired pin at each of the four hits (1,152, 4,160, 4,160
+and 14,304 tokens). All five 256-token greedy outputs and terminal
+logit hashes matched the cold controls with no generated pages
+published or reused. This sequential test exercises the B16 server's
+cache behavior on one trajectory. It does not measure concurrent
+pressure or disambiguation of duplicate requests.
