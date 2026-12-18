@@ -267,6 +267,7 @@ SliceDeviceOperation::spec_return_value_t SliceDeviceOperation::compute_output_s
         std::optional<tt::tt_metal::ShardSpec> derived;
         if (input_tensor.is_sharded() && input_tensor.memory_config().shard_spec().has_value() &&
             input_tensor.memory_config().memory_layout() == output_mem_config.memory_layout() &&
+            input_tensor.memory_config().buffer_type() == output_mem_config.buffer_type() &&
             input_tensor.logical_shape().rank() == output_tensor_shape.rank()) {
             auto adjusted = ttnn::operations::data_movement::transpose::adjust_shard_spec_to_shape(
                 *input_tensor.memory_config().shard_spec(), input_tensor.logical_shape(), output_tensor_shape);
@@ -283,7 +284,7 @@ SliceDeviceOperation::spec_return_value_t SliceDeviceOperation::compute_output_s
         }
         if (!derived.has_value()) {
             derived = ttnn::operations::data_movement::transpose::generate_transpose_shard_spec(
-                input_tensor, output_tensor_shape, output_mem_config.memory_layout());
+                input_tensor, output_tensor_shape, output_mem_config.memory_layout(), output_mem_config.buffer_type());
         }
         output_mem_config =
             tt::tt_metal::MemoryConfig(output_mem_config.memory_layout(), output_mem_config.buffer_type(), derived);

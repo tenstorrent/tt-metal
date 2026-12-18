@@ -78,7 +78,7 @@ Override default llama 8B templates for a different model:
 | `--name <name>` | Experiment set name (used in directory and file names) |
 | `--model-template <path>` | Model config YAML template |
 | `--training-template <path>` | Training config YAML template |
-| `--binary <path>` | Training binary (default: nano_gpt) |
+| `--binary <path>` | Training script or binary (default: `train.py`) |
 | `--max-steps <n>` | Steps per experiment (default: 8) |
 | `--phases <p1 p2 ...>` | Run only specific phases |
 | `--experiments <name ...>` | Run only named experiments |

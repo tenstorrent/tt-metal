@@ -5,6 +5,7 @@
 #include <limits>
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt_stl/assert.hpp>
 
@@ -625,11 +626,7 @@ void validate_input_params(
 
 uint32_t get_aligned_stick_size(const ttnn::Shape& shape, const Tensor& tensor) {
     const uint32_t stick_nbytes = shape[-1] * tensor.element_size();
-    const auto buffer_type = tensor.buffer()->buffer_type();  // rejects host/deallocated tensors before device()
-    const auto props = tt::tt_metal::experimental::get_device_properties(*tensor.device());
-    const uint32_t alignment =
-        buffer_type == tt::tt_metal::BufferType::DRAM ? props.dram_alignment() : props.node_local_mem_alignment();
-    return tt::round_up(stick_nbytes, alignment);
+    return tt::align(stick_nbytes, tensor.mesh_buffer().alignment());
 }
 
 pool2d_slice_l1_usage calculate_L1_usage_for_pool2d_slice(

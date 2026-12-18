@@ -17,94 +17,18 @@
 //
 // fp32_dest_acc_en=True (required for e4m3 on Blackhole; also gives fp32 reduce/divide precision).
 
-#include <cstdint>
-
-#include "api/compute/common.h"
-#include "api/compute/reduce.h"
-#include "api/compute/reconfig_data_format.h"
-#include "api/compute/tile_move_copy.h"
-#include "api/compute/compute_kernel_api.h"  // abs_tile / abs_tile_init
-#include "api/compute/binary_max_min.h"
-#include "api/compute/bcast.h"
-#include "api/compute/copy_dest_values.h"
-#include "api/compute/eltwise_unary/recip.h"
-#include "api/compute/eltwise_unary/clamp.h"
-#include "api/compute/eltwise_unary/binop_with_scalar.h"
-#include "api/compute/pack_untilize.h"
-#include "api/dataflow/circular_buffer.h"
+#include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/per_token_cast_to_fp8/device/kernels/compute/fp8_block_quant.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
-
-#ifdef TRISC_MATH
-namespace ckernel::sfpu {
-
-// The input is positive and normal because the amax is clamped before this
-// helper runs. Preserve an exact power of two; otherwise increment its biased
-// exponent and clear the mantissa.
-template <int ITERATIONS = 8>
-inline void calculate_ceil_power_of_two() {
-    for (int d = 0; d < ITERATIONS; ++d) {
-        sfpi::vFloat value = sfpi::dst_reg[0];
-        sfpi::vInt exponent = sfpi::exexp(value, sfpi::ExponentMode::Biased);
-        sfpi::vFloat mantissa = sfpi::setexp(value, 127);
-        sfpi::vFloat result = sfpi::setexp(sfpi::vFloat(1.0f), exponent);
-        v_if(mantissa != 1.0f) { result = sfpi::setexp(sfpi::vFloat(1.0f), exponent + 1); }
-        v_endif;
-        sfpi::dst_reg[0] = result;
-        sfpi::dst_reg++;
-    }
-}
-
-}  // namespace ckernel::sfpu
-
-inline void ceil_power_of_two_tile(uint32_t idst) {
-    SFPU_UNARY_CALL(
-        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_ceil_power_of_two, (8 /* ITERATIONS */), idst, VectorMode::RC);
-}
-
-namespace ckernel::sfpu {
-
-// Round an fp32 value to e4m3's 3 mantissa bits, nearest even, so the truncating fp32 -> e4m3 packer
-// that follows is exact for normal e4m3 values. Same "add 0x7ffff + lsb, clear the low 20 bits" trick
-// as float32_to_bf16_rne. A device amax a hair below the true amax can leave |x/scale| just above 448,
-// which would now round to 480 (0x7F, NaN in e4m3fn), so saturate to 448 as the truncating pack did.
-template <int ITERATIONS = 8>
-inline void calculate_round_to_e4m3_rne() {
-    for (int d = 0; d < ITERATIONS; ++d) {
-        sfpi::vFloat value = sfpi::dst_reg[0];
-        sfpi::vUInt bits = sfpi::as<sfpi::vUInt>(value);
-        bits = bits + 0x7ffffU + ((bits >> 20) & 1);
-        bits = bits & 0xfff00000U;
-        sfpi::vFloat result = sfpi::as<sfpi::vFloat>(bits);
-        v_if(sfpi::abs(result) > 448.0f) { result = sfpi::copysgn(sfpi::vFloat(448.0f), value); }
-        v_endif;
-        sfpi::dst_reg[0] = result;
-        sfpi::dst_reg++;
-    }
-}
-
-}  // namespace ckernel::sfpu
-
-inline void round_to_e4m3_rne_tile(uint32_t idst) {
-    SFPU_UNARY_CALL(
-        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_round_to_e4m3_rne, (8 /* ITERATIONS */), idst, VectorMode::RC);
-}
-#endif
 
 void kernel_main() {
     constexpr uint32_t cb_in_id = get_compile_time_arg_val(0);
-    CircularBuffer cb_in(cb_in_id);
     constexpr uint32_t cb_tile_id = get_compile_time_arg_val(1);
-    CircularBuffer cb_tile(cb_tile_id);
     constexpr uint32_t cb_scaler_id = get_compile_time_arg_val(2);
     CircularBuffer cb_scaler(cb_scaler_id);
     constexpr uint32_t cb_abs_id = get_compile_time_arg_val(3);
-    CircularBuffer cb_abs(cb_abs_id);
     constexpr uint32_t cb_scale_tiles_id = get_compile_time_arg_val(4);
-    CircularBuffer cb_scale_tiles(cb_scale_tiles_id);
     constexpr uint32_t cb_inv_scale_tiles_id = get_compile_time_arg_val(5);
-    CircularBuffer cb_inv_scale_tiles(cb_inv_scale_tiles_id);
     constexpr uint32_t cb_output_e4m3_id = get_compile_time_arg_val(6);
-    CircularBuffer cb_output_e4m3(cb_output_e4m3_id);
     constexpr uint32_t clamp_min_bits = get_compile_time_arg_val(7);
     constexpr uint32_t clamp_max_bits = get_compile_time_arg_val(8);
     constexpr uint32_t inv_448_bits = get_compile_time_arg_val(9);
@@ -114,11 +38,6 @@ void kernel_main() {
     constexpr uint32_t tile_w = get_compile_time_arg_val(10);
     constexpr bool round_scale_to_power_of_two = get_compile_time_arg_val(11) != 0;
     constexpr uint32_t block_wt = block_w / tile_w;  // BlockWt
-    constexpr uint32_t block_ht = 1;                 // BlockHt
-    constexpr uint32_t tiles_per_block = block_ht * block_wt;
-
-    constexpr uint32_t IDST0 = 0;
-    constexpr uint32_t IDST1 = 1;
 
     uint32_t num_blocks = get_arg_val<uint32_t>(0);  // tile_h x 128 blocks for this core
 
@@ -129,131 +48,26 @@ void kernel_main() {
     cb_scaler.wait_front(1);  // reader-filled 1.0 scaler, reused for every reduce
 
     for (uint32_t blk = 0; blk < num_blocks; ++blk) {
-        {
-            // ----- Phase 1: get input tiles into fp32 cb_tile -----
+        // ----- Phase 1: get input tiles into fp32 cb_tile -----
 #ifdef INPUT_TILE_LAYOUT
-            // TILE input is already tiled, so copy instead of tilize. The fp32 copy is also what makes
-            // bf16 correct: reading bf16 cb_in into the reduce would expose only 2 faces (cols 0-15)
-            // and corrupt the per-128 amax.
-            reconfig_data_format_srca(cb_in_id);
-            pack_reconfig_data_format(cb_tile_id);
-            copy_init(cb_in_id);
-            cb_in.wait_front(tiles_per_block);
-            cb_tile.reserve_back(tiles_per_block);
-            for (uint32_t k = 0; k < tiles_per_block; ++k) {
-                tile_regs_acquire();
-                copy_tile(cb_in_id, k, IDST0);
-                tile_regs_commit();
-                tile_regs_wait();
-                pack_tile(IDST0, cb_tile_id);
-                tile_regs_release();
-            }
-            cb_tile.push_back(tiles_per_block);
-            cb_in.pop_front(tiles_per_block);
+        // TILE input is already tiled, so copy instead of tilize.
+        fp8_block_quant::copy_block_to_fp32<cb_in_id, cb_tile_id, block_wt>();
 #else
-            // ROW_MAJOR input: tilize the row-major block into tiles.
-            compute_kernel_lib::tilize<tiles_per_block, cb_in_id, cb_tile_id>(block_ht);
+        // ROW_MAJOR input: tilize the row-major block into tiles.
+        compute_kernel_lib::tilize<block_wt, cb_in_id, cb_tile_id>(1);
 #endif
-
-            // ----- Phase 2: block amax -> scale (col 0) and 1/scale (col 0) -----
-            cb_tile.wait_front(tiles_per_block);  // read by index; popped after the divide
-            for (uint32_t block_h_idx = 0; block_h_idx < block_ht; ++block_h_idx) {
-                // Abs the block row's tiles into cb_abs. Use reconfig_full_operand_srca so the SrcA tile/face
-                // geometry is reprogrammed for cb_tile too (not just the format): after a bf16 tilize the fp32
-                // cb_tile would otherwise be read with a stale geometry and copy_tile would misread it
-                // (corrupting the amax for bf16 input).
-                reconfig_full_operand_srca(cb_tile_id);
-                pack_reconfig_data_format(cb_abs_id);
-                copy_init(cb_tile_id);
-                cb_abs.reserve_back(block_wt);
-                abs_tile_init();
-                for (uint32_t k = 0; k < block_wt; ++k) {
-                    tile_regs_acquire();
-                    copy_tile(cb_tile_id, block_h_idx * block_wt + k, IDST0);
-                    abs_tile(IDST0);
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    pack_tile(IDST0, cb_abs_id);
-                    tile_regs_release();
-                }
-                cb_abs.push_back(block_wt);
-
-                // reduce -> per-row max (col 0), accumulate, clamp, *1/448 -> scale (slot 0);
-                // copy to slot 1 and recip -> 1/scale (slot 1). One acquire produces both, so each
-                // block row's 1/scale is its own scale (no CB reload, which would always read row 0).
-                cb_abs.wait_front(block_wt);
-                cb_scale_tiles.reserve_back(1);
-                cb_inv_scale_tiles.reserve_back(1);
-                tile_regs_acquire();
-                reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_abs_id, cb_scaler_id, cb_scale_tiles_id);
-                for (uint32_t k = 0; k < block_wt; ++k) {
-                    reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_abs_id, cb_scaler_id, k, 0, k);
-                }
-                reduce_uninit();
-
-                binary_max_tile_init();
-                for (uint32_t i = 1; i < block_wt; i++) {
-                    binary_max_tile(IDST0, i, IDST0);  // slot 0 = amax
-                }
-
-                clamp_tile_init();
-                clamp_tile(IDST0, clamp_min_bits, clamp_max_bits);  // slot 0 = clamp(amax)
-                binop_with_scalar_tile_init();
-                mul_unary_tile(IDST0, inv_448_bits);  // slot 0 = scale = clamp(amax)/448
-                if constexpr (round_scale_to_power_of_two) {
-                    // UE8M0-style scale: 2^ceil(log2(scale)), formed directly from the
-                    // float32 exponent and mantissa so power-of-two boundaries are exact.
-                    MATH((ceil_power_of_two_tile(IDST0)));
-                }
-                copy_dest_values_init();
-                copy_dest_values<DataFormat::Float32>(IDST0, IDST1);  // slot 1 = scale
-                recip_tile_init();
-                recip_tile(IDST1);  // slot 1 = 1/scale (col 0 valid; other cols = 1/0 = inf, unused by bcast)
-                tile_regs_commit();
-
-                tile_regs_wait();
-                pack_tile(IDST0, cb_scale_tiles_id);      // scale output
-                pack_tile(IDST1, cb_inv_scale_tiles_id);  // 1/scale for the divide (same fp32 format)
-                tile_regs_release();
-
-                cb_scale_tiles.push_back(1);
-                cb_inv_scale_tiles.push_back(1);
-
-                cb_abs.pop_front(block_wt);
-            }
-
-            // ----- Phase 3: divide (cb_tile * bcast_col(1/scale)) into DST, then pack_untilize straight
-            // to e4m3 -- fused divide+untilize, no cb_out_tile L1 round-trip and no separate untilize pass.
-            // In 32-bit DST (fp32_dest_acc) the half-sync pack-untilize cap is 4 tiles = one block. -----
-            reconfig_data_format(cb_tile_id, cb_inv_scale_tiles_id);
-            mul_bcast_cols_init(cb_tile_id, cb_inv_scale_tiles_id);
-            pack_untilize_dest_init<tiles_per_block, tiles_per_block>(cb_output_e4m3_id);
-            cb_inv_scale_tiles.wait_front(block_ht);
-            cb_output_e4m3.reserve_back(tiles_per_block);
-            tile_regs_acquire();
-            for (uint32_t block_h_idx = 0; block_h_idx < block_ht; ++block_h_idx) {
-                for (uint32_t k = 0; k < block_wt; ++k) {
-                    mul_tiles_bcast_cols(
-                        cb_tile_id,
-                        cb_inv_scale_tiles_id,
-                        block_h_idx * block_wt + k,
-                        block_h_idx,
-                        block_h_idx * block_wt + k);
-                }
-            }
-            // Round to nearest even at e4m3 precision before the truncating pack (see the header comment).
-            MATH((SFPU_UNARY_INIT(unused)));
-            for (uint32_t i = 0; i < tiles_per_block; ++i) {
-                MATH((round_to_e4m3_rne_tile(i)));
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_untilize_dest<tiles_per_block>(cb_output_e4m3_id);
-            tile_regs_release();
-            cb_output_e4m3.push_back(tiles_per_block);
-            cb_tile.pop_front(tiles_per_block);
-            cb_inv_scale_tiles.pop_front(block_ht);
-            pack_untilize_uninit(cb_output_e4m3_id);
-        }
+        // ----- Phases 2-3: scale, divide, round, untilize to e4m3 -----
+        fp8_block_quant::quantize_block<
+            cb_tile_id,
+            cb_scaler_id,
+            cb_abs_id,
+            cb_scale_tiles_id,
+            cb_inv_scale_tiles_id,
+            cb_output_e4m3_id,
+            block_wt,
+            clamp_min_bits,
+            clamp_max_bits,
+            inv_448_bits,
+            round_scale_to_power_of_two>();
     }
 }
