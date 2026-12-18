@@ -18,6 +18,8 @@ class Pipeline:
     ahead = 0
     rotate = 0
     issue = 1
+    burst = 4
+    combined_writes = False
 
 
 def placement(mesh):
@@ -59,6 +61,8 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
         + (
             [
                 ("MOE_GROUP", str(group_rows)),
+                ("MOE_BURST", str(Pipeline.burst)),
+                ("MOE_COMBINED_WRITES", str(int(Pipeline.combined_writes))),
                 ("MOE_AHEAD", str(Pipeline.ahead)),
                 ("MOE_ROTATE", str(Pipeline.rotate)),
                 ("MOE_ISSUE", str(Pipeline.issue)),
@@ -78,7 +82,9 @@ def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
     assert 1 <= rows <= 2048
     m = group_rows or (8 if rows <= 256 else 16 if rows <= 512 else Pipeline.group_rows)
     assert m in (8, 16, 32)
+    assert Pipeline.burst % Pipeline.issue == 0
     if Pipeline.multicast:
+        assert Pipeline.burst == 4
         assert m == 16 and Pipeline.ahead == 2 and Pipeline.issue == 1
     page = m * 64
     record = 32 * ((m + 17) // 16)
@@ -156,7 +162,7 @@ def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
         if k == 32:
             if not full:
                 cbs.append(raw(cores, 23, rows * 64))
-            cbs.append(cb(17, BF16, page, 4, tiny=True, rows=m))
+            cbs.append(cb(17, BF16, page, Pipeline.burst, tiny=True, rows=m))
         address = coords(mesh, [plan])[0]
         endpoints = coords(mesh, peers)
         for i, c in enumerate(group):

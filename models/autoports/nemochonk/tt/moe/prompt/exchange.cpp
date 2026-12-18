@@ -14,7 +14,7 @@
 #include "ckernel_defs.h"
 constexpr uint32_t k = get_compile_time_arg_val(0);
 constexpr uint32_t capacity = get_compile_time_arg_val(1);
-constexpr uint32_t burst = 4;
+constexpr uint32_t burst = MOE_BURST;
 constexpr uint32_t stride = (MOE_GROUP + 17) / 16 * 16;
 constexpr uint32_t bytes = MOE_GROUP * 64;
 constexpr uint32_t right = MOE_GROUP == 8 ? 256 : 512;
@@ -231,14 +231,19 @@ void kernel_main() {
                 cb_pop_front(16, count);
             }
         } else {
-            if constexpr (ahead > 0) {
-                const uint32_t next = start + ahead * burst;
-                if (next < groups) {
-                    reorder(next, groups - next < burst ? groups - next : burst);
+            auto advance = [&]() {
+                if constexpr (ahead > 0) {
+                    const uint32_t next = start + ahead * burst;
+                    if (next < groups) {
+                        reorder(next, groups - next < burst ? groups - next : burst);
+                    }
                 }
+            };
+            if constexpr (!MOE_COMBINED_WRITES) {
+                advance();
             }
             for (uint32_t i = 0; i < count; ++i) {
-                cb_wait_front(17, 1);
+                cb_wait_front(17, MOE_COMBINED_WRITES ? i + 1 : 1);
 #ifndef NEMO_PROBE_SCATTER
                 auto entry = records + stride * (1 + start + i);
                 uint32_t n = entry[1];
@@ -251,13 +256,24 @@ void kernel_main() {
                         noc_async_write_one_packet(x + right, dst + 1568, 32);
                     }
 #endif
-                    auto src = get_read_ptr(17) + row_offset(r);
+                    auto src = get_read_ptr(17) + (MOE_COMBINED_WRITES ? i * bytes : 0) + row_offset(r);
                     noc_async_write_one_packet(src, dst, 32);
                     noc_async_write_one_packet(src + right, dst + 32, 32);
                 }
-                noc_async_write_barrier();
+                if constexpr (!MOE_COMBINED_WRITES) {
+                    noc_async_write_barrier();
+                }
 #endif
-                cb_pop_front(17, 1);
+                if constexpr (!MOE_COMBINED_WRITES) {
+                    cb_pop_front(17, 1);
+                }
+            }
+            if constexpr (MOE_COMBINED_WRITES) {
+                // The output CB holds a complete burst. Finish one
+                // column's next tile gathers before fencing the writes.
+                advance();
+                noc_async_write_barrier();
+                cb_pop_front(17, count);
             }
 #ifdef NEMO_STREAM_TAIL
             while (panel < panels && records[1 + panel] <= start + count) {

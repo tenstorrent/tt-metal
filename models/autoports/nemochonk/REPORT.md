@@ -1,4 +1,4 @@
-Current item: Isolate grouped MoE scatter and reordering costs during hard SWE | Started 2026-12-18T05:04:16Z | Next: Compare 32K layer outputs, evaluate earlier precision candidates | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Overlap expert output writes with next latent reorder | Started 2026-12-18T05:06:08Z | Next: Compare streamed tail and aggregate results | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -327,27 +327,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 04:34:52 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 260 completed attempts, including 54 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 05:06:16 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 298 completed attempts, including 60 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$332.4113 API-equivalent · 600,590,507 tokens
+$387.2238 API-equivalent · 704,869,162 tokens
 
-3.3848 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+3.9081 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 596604199 | 591133800 | 0 | 1289969 | 597894168 | 331.8155 | 16.7273 |
+| gpt-6.3-astra | 700694356 | 694482315 | 0 | 1478467 | 702172823 | 386.6279 | 19.3068 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 599281758 | 593737532 | 0 | 1308749 | 600590507 | 332.4113 | 3.3848 |
+| Total (elapsed) | 703371915 | 697086047 | 0 | 1497247 | 704869162 | 387.2238 | 3.9081 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 193023909 | 191471541 | 0 | 315660 | 193339569 | 101.6340 | 3.3848 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 132745449 | 131523676 | 0 | 330254 | 133075703 | 75.5938 | 3.3740 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 143464639 | 141926216 | 0 | 350268 | 143814907 | 83.0886 | 3.3738 |
+| main | 230884988 | 229035973 | 0 | 367554 | 231252542 | 121.1087 | 3.9081 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 154164388 | 152726990 | 0 | 386138 | 154550526 | 88.0355 | 3.8940 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 163303350 | 161639611 | 0 | 388188 | 163691538 | 93.4933 | 3.8835 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 127370202 | 126212367 | 0 | 293787 | 127663989 | 71.4991 | 3.2316 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 3.3631 |
-| Total (elapsed) | 599281758 | 593737532 | 0 | 1308749 | 600590507 | 332.4113 | 3.3848 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 152341630 | 151079741 | 0 | 336587 | 152678217 | 83.9905 | 3.7484 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 3.8728 |
+| Total (elapsed) | 703371915 | 697086047 | 0 | 1497247 | 704869162 | 387.2238 | 3.9081 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -396,9 +396,24 @@ $332.4113 API-equivalent · 600,590,507 tokens
 | Correct shortcut RMS reduction and separate cache effects from baseline route errors | 3082035 | 3062347 | 0 | 5792 | 3087827 | 1.6141 | 0.0158 |
 | Trace full-model time and routing with in-batch expert reuse | 12200726 | 12100597 | 0 | 24215 | 12224941 | 6.6099 | 0.0678 |
 | Multicast expert inputs and isolate the million-token index error | 11443094 | 11373328 | 0 | 22010 | 11465104 | 5.9879 | 0.0515 |
-| Total (elapsed) | 599281758 | 593737532 | 0 | 1308749 | 600590507 | 332.4113 | 3.3848 |
+| Tie hardware attempts and costs to commits and work items | 763746 | 759178 | 0 | 2474 | 766220 | 0.4392 | 0.0057 |
+| Correct the SFPU build and measure the first 2048 combined schedule | 9816014 | 9758932 | 0 | 18097 | 9834111 | 5.0841 | 0.0363 |
+| Test FP32 wide residual storage on the shortcut path | 7828145 | 7791858 | 0 | 13109 | 7841254 | 3.9314 | 0.0308 |
+| Verify all-layer sparse prefill ownership and short SWE hard readiness | 8677905 | 8614891 | 0 | 13754 | 8691659 | 4.5002 | 0.0503 |
+| Verify CB29 repair, audit fused programs and run hard SWE | 3877880 | 3823631 | 0 | 10655 | 3888535 | 2.3896 | 0.0322 |
+| Stream completed expert rows into fabric while later groups run | 6366774 | 6314889 | 0 | 12280 | 6379054 | 3.4322 | 0.0356 |
+| Bound expert weight reuse and inter-core transfer savings | 6690705 | 6624133 | 0 | 17599 | 6708304 | 3.8862 | 0.0391 |
+| Measure accuracy with FP32 storage in all decode residuals | 7346237 | 7301198 | 0 | 13617 | 7359854 | 3.8255 | 0.0295 |
+| Reduce decode expert idle time and verify route-weight savings | 11939757 | 11805206 | 0 | 18992 | 11958749 | 6.5582 | 0.0592 |
+| Pipeline expert planning with parallel selection | 9157464 | 9099444 | 0 | 14409 | 9171873 | 4.6803 | 0.0382 |
+| Verify combined prompt schedules against 2048 baseline | 2692451 | 2669917 | 0 | 4861 | 2697312 | 1.4427 | 0.0107 |
+| Free the fabric sender semaphore slots and verify streamed expert reduction | 6954897 | 6922314 | 0 | 12336 | 6967233 | 3.5230 | 0.0415 |
+| Retain the low part of the shortcut through the gate dot product | 2998900 | 2980639 | 0 | 5814 | 3004714 | 1.5709 | 0.0180 |
+| Trace 32K KL regression after larger scheduler chunks | 12853848 | 12795212 | 0 | 18388 | 12872236 | 6.3227 | 0.0631 |
+| Isolate grouped MoE scatter and reordering costs during hard SWE | 5891305 | 5853463 | 0 | 10868 | 5902173 | 3.0788 | 0.0309 |
+| Overlap expert output writes with next latent reorder | 234129 | 233610 | 0 | 1245 | 235374 | 0.1474 | 0.0022 |
+| Total (elapsed) | 703371915 | 697086047 | 0 | 1497247 | 704869162 | 387.2238 | 3.9081 |
 <!-- cost-end -->
-
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
 ### Wide residual storage trial
@@ -448,3 +463,5 @@ b66e9e5e2f 1797569454 completed the audit of static CBs in 51 layouts / 6846 des
 Outlier 32799 alone contributes (0.412091-0.172534)/482 = 0.000497 of the mean difference, higher than the entire regression. All three paths have the same top-1 there. 32769 increased 0.12280→0.20180, 32768 decreased 0.14984→0.07194. Generate 32K fp32 layer references for the 512-row suffix (estimated CPU 0.5–1 h under load). SWE hard started on f7decc1889 at 05:01:53 UTC.
 
 05:04 UTC. Estimate 0.12 h for diagnostic controls. In the 5.3 ms M16 residual when the matmul, gather and DRAM loads are suppressed, the serial planner takes ~0.75 ms and the W2 worker makes 40960 local 32-byte reads and 40960 remote 32-byte writes, with 1456 output barriers. The standalone diagnostic additionally writes activations and group metadata from slot zero. Disable that instrumentation for representative timings and bound the two 32-byte streams and their interaction.
+
+05:06 UTC. Estimate 0.15 h. At T2048 M16 standalone, 1456 barriers at even 150 ns each cost 218 µs. Grouping output writes by four and overlapping completion with the next reorder might save ~0.2–0.4 ms. Vary the publication burst while keeping 32 groups ahead. Each burst adds one 24-by-32 and one 32-by-24 semaphore fanout. Estimate 0.1 ms from halving synchronization at 8 groups vs 4, unless backpressure or larger buffers cost more. Test against the exact up and down outputs of the original.

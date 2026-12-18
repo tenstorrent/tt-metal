@@ -103,7 +103,7 @@ def run(mesh, layer, gold, w, rows, raw, group_rows):
     groups = ((counts + group_rows - 1) // group_rows).sum().item()
     floor = distinct * 2 * 768 * 1024 * 17 / 16 / 512000
     print(
-        f"{rows} rows, M{group_rows}, lead {Pipeline.ahead}, rotate {Pipeline.rotate}, issue {Pipeline.issue}, multicast {Pipeline.multicast}, {distinct} experts, {groups} blocks, {floor:.3f} us weight floor, {elapsed:.3f} us traced",
+        f"{rows} rows, M{group_rows}, lead {Pipeline.ahead}, rotate {Pipeline.rotate}, issue {Pipeline.issue}, multicast {Pipeline.multicast}, burst {Pipeline.burst}, bulk {Pipeline.combined_writes}, {distinct} experts, {groups} blocks, {floor:.3f} us weight floor, {elapsed:.3f} us traced",
         flush=True,
     )
 
@@ -121,6 +121,9 @@ def main():
     p.add_argument("--rotate", nargs="+", type=int, default=[Pipeline.rotate])
     p.add_argument("--issue", nargs="+", type=int, choices=(1, 2, 4), default=[Pipeline.issue])
     p.add_argument("--multicast", nargs="+", type=int, choices=(0, 1), default=[0])
+    p.add_argument("--burst", nargs="+", type=int, choices=(2, 4, 8, 16), default=[Pipeline.burst])
+    p.add_argument("--combined-writes", nargs="+", type=int, choices=(0, 1), default=[0])
+    p.add_argument("--lead-groups", type=int, help="Hold lead distance constant across burst widths")
     a = p.parse_args()
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
@@ -135,7 +138,14 @@ def main():
         layer = MoE(mesh, ckpt, a.layer, a.cache)
         for rows in a.rows:
             prior = None
-            for group, lead, rotation, issue, multicast in product(a.groups, a.ahead, a.rotate, a.issue, a.multicast):
+            for group, lead, rotation, issue, multicast, burst, writes in product(
+                a.groups, a.ahead, a.rotate, a.issue, a.multicast, a.burst, a.combined_writes
+            ):
+                Pipeline.burst = burst
+                Pipeline.combined_writes = bool(writes)
+                if a.lead_groups is not None:
+                    assert a.lead_groups % burst == 0
+                    lead = a.lead_groups // burst
                 Pipeline.multicast = bool(multicast)
                 Pipeline.ahead, Pipeline.rotate, Pipeline.issue = lead, rotation, issue
                 actual = run(mesh, layer, gold, w, rows, lambda name: ckpt.raw(f"layers.{a.layer}." + name), group)
