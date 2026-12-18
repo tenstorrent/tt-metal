@@ -29,6 +29,11 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
         noc_async_read_barrier();
         cb_push_back(IK_RM, 4);
     };
+#ifdef PILOT_HISTOGRAM
+    for (uint32_t r = 0; r < 4; ++r) {
+        clear(hist + r * 8192);
+    }
+#endif
     if constexpr (Half) {
         stage(0);
         stage(32);
@@ -38,6 +43,21 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
         invalidate_l1_cache();
         auto scores = words(get_read_ptr(cb));
         for (uint32_t r = 0; r < 4; ++r) {
+#ifdef PILOT_HISTOGRAM
+            const auto row = hist + r * 8192;
+            auto even = narrow_counts(row);
+            auto odd = narrow_counts(row + FINE_BYTES);
+            for (uint32_t f = 0; f < 2; ++f) {
+                const auto src = scores + f * 256 + (4 * Half + r) * 16;
+#pragma GCC unroll 2
+                for (uint32_t j = 0; j < 16; j += 2) {
+                    const auto a = cutoff_bin(ordered(src[j]));
+                    const auto b = cutoff_bin(ordered(src[j + 1]));
+                    even[a] = even[a] + 1;
+                    odd[b] = odd[b] + 1;
+                }
+            }
+#else
             auto dst = words(base + r * 32768) + k;
             // The histogram ignores order. Traverse each face in place.
             for (uint32_t f = 0; f < 2; ++f) {
@@ -46,6 +66,7 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
                     dst[16 * f + j] = ordered(scores[f * 256 + (4 * Half + r) * 16 + j]);
                 }
             }
+#endif
         }
         cb_pop_front(cb, 1);
         if constexpr (Half) {

@@ -63,7 +63,15 @@ constexpr uint32_t sample_keys(uint32_t total, uint32_t nr) {
     if (nr != QUERIES || total < 196608) {
         return 0;
     }
+#ifdef PILOT_HISTOGRAM
+    static_assert(PILOT_HISTOGRAM >= 4 && PILOT_HISTOGRAM <= 12 && SAMPLE_THRESHOLD == 4);
+    // Leave one aligned page at each edge around the five disjoint
+    // recent blocks. A single block from the previous shard also fits.
+    const auto blocks = (total / SHARDS - 64) / (5 * TOP);
+    return TOP * (blocks < PILOT_HISTOGRAM ? blocks : PILOT_HISTOGRAM);
+#else
     return TOP * ((SAMPLE_THRESHOLD == 4 && total < 262144) ? 3 : SAMPLE_THRESHOLD);
+#endif
 }
 #endif
 #ifdef EXPAND_COMPACT

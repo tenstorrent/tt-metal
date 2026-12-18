@@ -120,6 +120,7 @@ def run(
     align_cutoff,
     global_cutoff,
     sample_threshold,
+    pilot_histogram,
     fast_cutoff,
     fifth_cutoff,
     spaced_cutoff,
@@ -304,6 +305,7 @@ def run(
         early_stream=early_stream,
         interleave_rows=interleave_rows,
         sample_threshold=sample_threshold,
+        pilot_histogram=pilot_histogram,
         fast_cutoff=fast_cutoff,
         fifth_cutoff=fifth_cutoff,
         spaced_cutoff=spaced_cutoff,
@@ -742,6 +744,7 @@ def check_case(mesh, args, ckpt, path):
                 a.align_cutoff,
                 global_cutoff,
                 a.sample_threshold,
+                a.pilot_histogram,
                 fast_cutoff and global_cutoff,
                 a.fifth_cutoff and global_cutoff,
                 spaced_cutoff,
@@ -793,6 +796,7 @@ def main():
     samples = parser.add_mutually_exclusive_group()
     samples.add_argument("--sample-threshold", action="store_const", const=1, default=0)
     samples.add_argument("--sample-blocks", dest="sample_threshold", choices=(1, 2, 3, 4), type=int)
+    parser.add_argument("--pilot-histogram", choices=(4, 6, 8, 10, 12), type=int, default=0)
     parser.add_argument("--fast-cutoff", action="store_true")
     parser.add_argument("--fifth-cutoff", action="store_true")
     parser.add_argument("--spaced-cutoff", action="store_true")

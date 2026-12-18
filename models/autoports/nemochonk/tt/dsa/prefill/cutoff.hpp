@@ -27,6 +27,31 @@ constexpr uint32_t FINE_BYTES = 4096;
 constexpr uint32_t SUMMARY_BYTES = 128;
 static_assert(CHUNK + TOP == 8192);
 inline auto narrow_counts(uint32_t addr) { return reinterpret_cast<volatile tt_l1_ptr uint16_t*>(words(addr)); }
+template <bool Split>
+inline void histogram_summary(uint32_t row) {
+    for (uint32_t group = 0; group < 32; ++group) {
+        uint32_t a = 0, b = 0;
+        // Even the largest pilot has <=24576 scores for the entire
+        // row. Adjacent halfwords can be added without a carry.
+#pragma GCC unroll 8
+        for (uint32_t i = 0; i < 32; i += 2) {
+            const auto address = row + (group * 32 + i) * 4;
+            auto x = words(address)[0], y = words(address)[1];
+            if constexpr (Split) {
+                x += words(address + FINE_BYTES)[0];
+                y += words(address + FINE_BYTES)[1];
+                words(address)[0] = x;
+                words(address)[1] = y;
+            }
+            a += x;
+            b += y;
+        }
+        // Summary overlaps the upper histogram. All columns touched
+        // here have been consumed by the end of the first group.
+        const auto sum = a + b;
+        words(row + FINE_BYTES)[group] = (sum & 65535) + (sum >> 16);
+    }
+}
 inline void packed_histogram(uint32_t row, uint32_t input, uint32_t n) {
     const auto keys = words(input);
     auto counts = narrow_counts(row);
@@ -55,18 +80,7 @@ inline void packed_histogram(uint32_t row, uint32_t input, uint32_t n) {
     for (; j < n; ++j) {
         add_key(keys[j]);
     }
-    for (uint32_t group = 0; group < 32; ++group) {
-        uint32_t a = 0, b = 0;
-        // Neither halfword can overflow with at most 8192 keys in
-        // the entire source list. Fold adjacent columns in pairs.
-#pragma GCC unroll 16
-        for (uint32_t i = 0; i < 32; i += 2) {
-            a += words(row)[group * 32 + i];
-            b += words(row)[group * 32 + i + 1];
-        }
-        const auto sum = a + b;
-        words(row + FINE_BYTES)[group] = (sum & 65535) + (sum >> 16);
-    }
+    histogram_summary<false>(row);
 }
 
 template <bool Pilot, typename Peer>
@@ -151,7 +165,14 @@ inline void global_cutoff(
     for (uint32_t r = 0; r < 4; ++r) {
         const auto row = hist + r * 8192;
 #ifdef FAST_CUTOFF
-        packed_histogram(row, base + 32768 * r, sizes[r]);
+#ifdef PILOT_HISTOGRAM
+        if constexpr (Pilot) {
+            histogram_summary<true>(row);
+        } else
+#endif
+        {
+            packed_histogram(row, base + 32768 * r, sizes[r]);
+        }
 #else
         const auto keys = words(base + r * 32768);
         clear(row);

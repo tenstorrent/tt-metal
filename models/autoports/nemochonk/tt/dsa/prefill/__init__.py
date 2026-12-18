@@ -109,6 +109,7 @@ def bind(
     align_cutoff=False,
     global_cutoff=False,
     sample_threshold=False,
+    pilot_histogram=0,
     fast_cutoff=False,
     fifth_cutoff=False,
     spaced_cutoff=False,
@@ -494,6 +495,9 @@ def bind(
         assert queries == 8 and shards == 6 and (not cache.TILED_INDEX or tiled_scan)
         assert sample_threshold in (1, 2, 3, 4)
         cache_options.append(("SAMPLE_THRESHOLD", str(int(sample_threshold))))
+    if pilot_histogram:
+        assert sample_threshold == 4 and fast_cutoff and pilot_histogram in (4, 6, 8, 10, 12)
+        cache_options.append(("PILOT_HISTOGRAM", str(pilot_histogram)))
     if fast_cutoff:
         assert global_cutoff and fine_cutoff
         cache_options.append(("FAST_CUTOFF", "1"))
