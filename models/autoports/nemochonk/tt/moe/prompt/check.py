@@ -235,6 +235,7 @@ def main():
     p.add_argument(
         "--prompt-activation", type=int, nargs="+", choices=(0, 1), default=[int(Pipeline.prompt_activation)]
     )
+    p.add_argument("--lane-pairing", nargs="+", type=int, choices=range(11), default=[Pipeline.lane_pairing])
     p.add_argument("--lane-networks", nargs="+", type=int, choices=range(8), default=[Pipeline.lane_networks])
     p.add_argument("--networks", type=int, nargs="+", choices=range(4), default=[Pipeline.networks])
     p.add_argument("--balance", type=int, nargs="+", choices=range(17), default=[Pipeline.balance])
@@ -296,6 +297,7 @@ def main():
                     block,
                     paired_shared,
                     lane_networks,
+                    lane_pairing,
                 ) in product(
                     modes,
                     a.projection_ahead,
@@ -308,6 +310,7 @@ def main():
                     a.block,
                     a.paired_shared,
                     a.lane_networks,
+                    a.lane_pairing,
                 ):
                     Prompt.paired_shared = paired_shared
                     print("paired shared", paired_shared, flush=True)
@@ -334,6 +337,8 @@ def main():
                     print("activation", activation, flush=True)
                     Pipeline.networks = networks
                     Pipeline.lane_networks = lane_networks
+                    Pipeline.lane_pairing = lane_pairing
+                    print("lane pairing", lane_pairing, flush=True)
                     print("lane networks", lane_networks, flush=True)
                     print("stage mix", stage, "networks", networks, flush=True)
                     print("small groups", small, flush=True)

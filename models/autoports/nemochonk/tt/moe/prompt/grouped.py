@@ -23,6 +23,7 @@ class Pipeline:
     assemble_up = False
     networks = 0
     lane_networks = 0
+    lane_pairing = 0
     block = 0
     stages = 0
     packet_tiles = 4
@@ -89,6 +90,19 @@ def placement(mesh):
         groups.append(group)
     if Pipeline.shared_network:
         groups.append(shared)
+    if Pipeline.lane_pairing:
+        # Exchange W2 worker ownership among the three lanes. Keep each
+        # weight stripe on the same bank and leave gate placement alone.
+        assert Pipeline.partition and Pipeline.lanes == 3
+        permutations = ((2, 1, 0), (1, 2, 0), (2, 0, 1), (0, 2, 1), (1, 0, 2))
+        skew, code = divmod(Pipeline.lane_pairing - 1, len(permutations))
+        down = groups[1]
+        for i in range(8):
+            start = 3 * i
+            order = permutations[code]
+            if skew and i % 2:
+                order = (0, 1, 2)
+            down[start : start + 3] = [down[start + lane] for lane in order]
     return (*groups, [ttnn.CoreCoord(*c) for c in sorted(free)])
 
 
