@@ -40,14 +40,18 @@ def main():
             st.page_table[s] = perm[s * mb : (s + 1) * mb]
         P = Qwen4Prefill(md, W, st, max_chunk=4096)
         TR = PrefillTrace(P, buckets=(128, 256))
-        # (T, slot, token offset): first per bucket captures, the rest replay
+        # (T, slot, token offset); serving order: untraced warm-up of every shape (the references), capture_all on
+        # an idle slot, then traced requests with untraced continuations in between (the allocation tracker checks
+        # each replay: TT_METAL_TRACE_ALLOC_TRACKING=1)
         cases = [(128, 1, 0), (100, 2, 300), (77, 3, 900), (128, 1, 1500), (200, 2, 50), (256, 3, 1000), (130, 1, 700)]
+        ref = []
         for T, slot, o in cases:
-            toks = base[o : o + T]
-            cont = base[o + T : o + T + 40]
             assert TR.eligible(T, 0), T
-            a = P.prefill(toks, slot, 0)
-            a2 = P.prefill(cont, slot, T)
+            toks, cont = base[o : o + T], base[o + T : o + T + 40]
+            ref.append((P.prefill(toks, slot, 0), P.prefill(cont, slot, T)))
+        TR.capture_all(0)
+        for (T, slot, o), (a, a2) in zip(cases, ref):
+            toks, cont = base[o : o + T], base[o + T : o + T + 40]
             b = TR.prefill(toks, slot)
             b2 = P.prefill(cont, slot, T)
             d1 = (a - b).abs().max().item()

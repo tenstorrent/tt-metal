@@ -207,6 +207,8 @@ class Qwen4Prefill:
         # traced prefill (tt/prefill_trace.py): named persistent device inputs replace every request-dependent upload
         # and runtime argument while set (None: untraced)
         self._tin = None
+        self._req_masks = {}
+        self._slot_f = [self.up(torch.full((1, 1, 1, 1), float(s)), BF16) for s in range(self.S.page_table.shape[0])]
         # prefill starts that are not a multiple of BLOCK take the old QSA path, which compiles per start offset;
         # counted here (and logged) so a served run can show it never happens
         self.stats = defaultdict(int)
@@ -435,21 +437,17 @@ class Qwen4Prefill:
         """rows_rm [1, 1, n, C] RM -> state[:, 0, slot, :] (state [n, 1, 32, C] bf16 TILE), written in place:
         where(row == slot, rows, state) over the whole (small) state tensor, then ttnn.copy into its buffer."""
         n, C = st.shape[0], st.shape[-1]
-        if self._tin is None:
-            key = ("slotmask", n, C, slot)
-            if key not in self._consts:
-                m = torch.zeros(n, 1, 32, C)
-                m[:, :, slot, :] = 1.0
-                self._consts[key] = self.up(m, BF16)
-            mask = self._consts[key]
-        else:  # traced: the slot is device data; mask = (row index == slot), once per state shape and replay
-            mk = ("slotmask", n, C)
-            if mk not in self._tin:
-                ik = ("rowidx", n, C)
-                if ik not in self._consts:
-                    self._consts[ik] = self.up(torch.arange(32.0).reshape(1, 1, 32, 1).repeat(n, 1, 1, C), BF16)
-                self._tin[mk] = ttnn.eq(self._consts[ik], self._tin["slot_f"])
-            mask = self._tin[mk]
+        # mask = (row index == slot), once per state shape and request; the slot is a device scalar (preallocated
+        # per slot; traced: the trace's input), so no per-slot state-sized constant is allocated while serving
+        memo = self._req_masks if self._tin is None else self._tin
+        mk = ("slotmask", n, C)
+        if mk not in memo:
+            ik = ("rowidx", n, C)
+            if ik not in self._consts:
+                self._consts[ik] = self.up(torch.arange(32.0).reshape(1, 1, 32, 1).repeat(n, 1, 1, C), BF16)
+            sf = self._slot_f[slot] if self._tin is None else self._tin["slot_f"]
+            memo[mk] = ttnn.eq(self._consts[ik], sf)
+        mask = memo[mk]
         r = ttnn.repeat(ttnn.reshape(rows_rm, [n, 1, 1, C]), ttnn.Shape([1, 1, 32, 1]))
         r = ttnn.typecast(ttnn.to_layout(r, TILE), BF16)
         new = ttnn.where(mask, r, st)
@@ -1317,6 +1315,7 @@ class Qwen4Prefill:
         Tp = self.padded_len(T)
         fresh = p0 == 0
         ctx.update(T=T, Tp=Tp, slot=slot, p0=p0, fresh=fresh, pt_row=self.S.page_table[slot])
+        self._req_masks = {}
         self.T("embed_host")
         tok_t = torch.tensor(tokens, dtype=torch.long)
         pad_tok = torch.cat([tok_t, tok_t[-1:].repeat(Tp - T)])

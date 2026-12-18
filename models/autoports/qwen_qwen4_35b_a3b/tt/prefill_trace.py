@@ -6,8 +6,8 @@ readback) runs untraced after the replay. Every request-dependent value the laye
 input (Qwen4Prefill._tin), so the trace is independent of the token count, the slot and the page table:
   emb [1,1,Tp,2048] bf16, rowmask [1,1,Tp,1] fp32, pe<li> (PLE rows), tail<n> / tr0_<n> (state_tail row index and
   tile-row offset), slot / slot_f (GDN state page offset, state-row mask), pt_fill / pt_attn / cs (QSA pages).
-The first request of a bucket compiles and runs untraced on the input buffers, then captures (capture does not
-execute); later requests copy their inputs into the buffers and replay. Results are bit-identical to the untraced
+The first request of a bucket (or capture_all at warm-up, the serving order) compiles and runs untraced on the input
+buffers, then captures (capture does not execute); later requests copy their inputs into the buffers and replay. Results are bit-identical to the untraced
 prefill (tests/test_prefill_trace.py)."""
 
 from __future__ import annotations
@@ -124,6 +124,14 @@ class PrefillTrace:
         self.tr[Tp] = (tid, bufs, h_t)
         self.stats["captures"] += 1
         return lg
+
+    def capture_all(self, slot, token=0):
+        """Capture every bucket now (after Qwen4Prefill.warmup_shapes, before serving): no trace is captured while
+        serving, so no buffer that outlives a request is allocated after a capture by the traced path itself.
+        Writes slot `slot`'s state and the blocks of its page-table row (use an idle slot)."""
+        for Tp in self.buckets:
+            if Tp not in self.tr:
+                self.prefill([token] * Tp, slot)
 
     def release(self):
         for tid, _, _ in self.tr.values():
