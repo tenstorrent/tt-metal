@@ -1,4 +1,4 @@
-Current item: combine high and low attention output projections | started 2026-12-18 17:40:38 UTC | next: trace longer causal chunks and hybrid cache | latest B1 32768 DRAM utilization: 42.97% at c3776a00ca5
+Current item: measure long prefill and 32K fp32 accuracy with six dynamic cache groups | started 2026-12-18 17:41:50 UTC | next: combine corrected projections in wide prefill | latest B1 32768 DRAM utilization: 42.97% at c3776a00ca5
 
 # Inkling 2 Mini on QB2
 
@@ -498,3 +498,7 @@ Estimate 0.055 h. In the CPU perturbation at visit 6, BF16 rounding before the a
 The isolated 43ae5d6b067 direct upload ran ordinary and scaled weights for visits 0,18,47. On the first five pairs the 1.69–2.20 s load fell to 0.68–0.73 s. Use this as an opt-in experiment on complete 24-layer uploads and compare the cache results.
 
 Last pair at visit 47 unscaled 2.05 → 1.22 s. All six layer outputs matched exactly. Upload probe took 0.008 h device.
+
+### Traced causal prefill over a sliding page pool
+
+Estimate 0.18 h engineering and 0.045 h device. Trace dynamic 128 and 2048 row shapes for hybrid cache and use real long-reference text. At 2048 the 1.681 s median predicts a lower bound of ~27 s for 32K before accounting for the increasing global attention. The previously served 16-row path took 12.81 s for 4096 and would take ~102 s for 32K at constant per-token cost. Look for >3× improvement with exact reuse at page boundaries. Compare next-token logits on the 32K suffix as well as a cold versus shared final projection. Use activation precision selected by variant and six disjoint page groups.

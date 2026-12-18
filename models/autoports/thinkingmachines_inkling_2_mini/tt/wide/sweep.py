@@ -1,0 +1,144 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Measure dynamic prompt replay, real history and the next teacher-forced suffix."""
+
+import argparse
+import logging
+import os
+from pathlib import Path
+from time import perf_counter
+
+import torch
+
+import ttnn
+
+from ...reference.metrics import compare
+from ...reference.weights import Checkpoint
+from ...serving.launch import CHECKPOINT
+from ..decoder.graph import Backbone, Plan, cache_pages
+from ..hybrid_layout import BLOCK, BUFFER_COUNT, GROUPS, WINDOW, check_pages
+from ..roofline import VISITS, fpu_s, prefill_macs
+from ..tail import LOCAL
+from .sequence import Sequence
+
+CHUNK = 2048
+
+
+def check(mesh, args):
+    root = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts" / args.corpus
+
+    def read(k):
+        return torch.load(root / (k + ".pt"), map_location="cpu", weights_only=True)
+
+    ids = read("ids").int()
+    labels = read("positions").long()
+    length = int(labels[0]) + 1
+    assert torch.equal(labels, torch.arange(length - 1, len(ids)))
+    net = Backbone(mesh, Checkpoint(CHECKPOINT), scaled="INK_MOE_OUTER" in args.variant, direct=True)
+    pages = (args.context + BLOCK - 1) // BLOCK
+    # In each sliding group, recycle only past the first query's local
+    # window. The five rings and absolute global pages have disjoint IDs.
+    slots = (WINDOW - 1 + CHUNK + BLOCK - 1) // BLOCK + 1
+    count = 1 + pages + (GROUPS - 1) * slots
+    store = [cache_pages(mesh, count) for _ in range(BUFFER_COUNT)]
+    cache = [store[v // GROUPS] for v in range(len(VISITS))]
+    order = torch.randperm(count - 1, generator=torch.Generator().manual_seed(537)).int() + 1
+
+    def table(start, end):
+        pos = torch.arange((end + BLOCK - 1) // BLOCK)
+        t = torch.stack([*(pages + i * slots + pos % slots for i in range(GROUPS - 1)), pos])
+        t = order[t]
+        t[:-1, : max(0, start - WINDOW + 1) // BLOCK] = 0
+        check_pages(t[None], torch.tensor([end - 1]), count, torch.tensor([start]))
+        return t
+
+    kw = dict(variant=args.variant, hybrid=True)
+    narrow = Plan(net, cache, 16, args.context, chunk=True, **kw)
+    one = Plan(net, cache, 1, args.context, **kw)
+    sequence = Sequence(net, cache, args.context, widths=(128, 256, 512, 2048), **kw)
+    out = net.tail.allocate(1, LOCAL)
+
+    def prompt(start, end):
+        begin = perf_counter()
+        y = sequence.forward(ids[start:end], start, table(start, end), narrow, out)
+        elapsed = perf_counter() - begin
+        assert torch.isfinite(y).all()
+        print("prefix", start, end, elapsed, flush=True)
+        return y, elapsed
+
+    try:
+        for p in (one, narrow):
+            p.update(ids[:1], torch.tensor([0]), table(0, 1)[None])
+            p.eager(project=p is one)
+        sequence.warm(count)
+        net.tail.project(narrow.final, 1, out=out, last_indices=[0])
+        ttnn.synchronize_device(mesh)
+        one.capture()
+        narrow.capture(project=False)
+        sequence.capture()
+        print("captured", flush=True)
+
+        def point(n, elapsed):
+            fpu = fpu_s(prefill_macs(n).total(), 1350, 4)
+            print(
+                "prompt point",
+                n,
+                "s",
+                elapsed,
+                "FPU_s",
+                fpu,
+                "util",
+                fpu / elapsed,
+                "tokens_s",
+                n / elapsed,
+                flush=True,
+            )
+
+        y, t = prompt(0, 128)
+        point(128, t)
+        elapsed = 0
+        for start in range(0, length, CHUNK):
+            end = min(start + CHUNK, length)
+            y, t = prompt(start, end)
+            elapsed += t
+            if end in (4096, 32768, length):
+                point(end, elapsed)
+        results = [y]
+        begin = perf_counter()
+        for i in range(length, len(ids)):
+            one.update(ids[i : i + 1], torch.tensor([i]), table(i, i + 1)[None])
+            one.execute()
+            results.append(net.tail.to_host(one.logits).clone())
+            if i % 128 == 0:
+                print("teacher", i, "elapsed", perf_counter() - begin, flush=True)
+        got = torch.cat(results)
+        print("long scores", compare(read("logits"), got, labels, read("mask")), flush=True)
+        cold, _ = prompt(length, len(ids))
+        torch.testing.assert_close(cold, got[-1:], atol=0, rtol=0)
+        prompt(length, length + 17)
+        resumed, _ = prompt(length + 17, len(ids))
+        torch.testing.assert_close(resumed, cold, atol=0, rtol=0)
+        print("teacher-forced and resumed suffix exact", flush=True)
+    finally:
+        sequence.close()
+        narrow.close()
+        one.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--context", type=int, default=65536)
+    parser.add_argument("--corpus", choices=("long", "long131k"), default="long")
+    parser.add_argument("--variant", nargs="+", required=True)
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
+    torch.set_num_threads(4)
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=512 << 20
+    )
+    try:
+        check(mesh, args)
+    finally:
+        ttnn.close_mesh_device(mesh)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
