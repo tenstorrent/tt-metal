@@ -162,9 +162,10 @@ class DecodeStep:
                   pt=page_table if pad else None, pt16=mqa_io["pt"] if pad else None).role()
         progs.append(ep)
         gres = None
-        # NEMO_ROUTES_DUMP: the MoE landings stay resident so each MoE program's route records can be read after it
-        # (record_routes; for tools/roofline.py --routes). Resident MoE landings: ~102 KB more at B=16
-        mres = MR.MoEResident(mesh, B, lay["moe"]["red"], mode="resident" if self.record_routes else None)
+        # NEMO_ROUTES_DUMP: the MoE routes landing stays resident (MoEResident mode "routes", B x 128 B; the other
+        # landings stay program landings) so each MoE program's route records can be read after it (record_routes;
+        # for tools/roofline.py --routes)
+        mres = MR.MoEResident(mesh, B, lay["moe"]["red"], mode="routes" if self.record_routes else None)
         self.mres = mres
         self._keep = [slot_tab]
         # cross-program prefetch: GDP and dense FFN programs (same streamer cores, 209 KB rings) take alternating
