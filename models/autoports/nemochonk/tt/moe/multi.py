@@ -112,13 +112,18 @@ class Group:
         columns = 192 if correction else 96
 
         credits = layer.credits[0 if up else 1] if rows == 16 else 3
+        alias = rows == 16 and layer.cache_level >= 3 and role in (GATE, LATENT)
+        if alias:
+            assert striped and reuse
         if reuse and role != SHARED:
             assert 2 <= credits <= 12
             depth = 17 if up else 13
             if rows == 16 and layer.cache_level:
                 # The gate also owns two 96-tile activation streams. Only
                 # the dedicated W1 columns have room for 22 entries.
-                depth = (22 if role == EXPERT and layer.cache_level == 2 else 18) if up else 16
+                depth = (22 if role == EXPERT and layer.cache_level >= 2 else 18) if up else 16
+                if alias:
+                    depth = (22 if up else 18) if layer.cache_level == 3 else (24 if up else 19)
 
         def kernel(name, config, values):
             return ttnn.KernelDescriptor(
@@ -142,6 +147,7 @@ class Group:
                     else []
                 )
                 + ([("NEMO_INPUT_GROUPS", "1")] if name == "compute" and layer.input_groups else [])
+                + ([("NEMO_MOE_ALIAS_INPUT", "1")] if alias else [])
                 + ([("NEMO_MOE_STRIPE", "1")] if striped else [])
                 + (
                     [("NEMO_ROW_ACTIVATION", "1")]
@@ -171,9 +177,11 @@ class Group:
             m = min(rows, 8)
             groups = rows // m
             f32 = role == GATE
+            activation = cb(0, BF16, 64 * m, columns * groups, tiny=True, rows=m)
+            if not alias:
+                cbs.append(activation)
             cbs.extend(
                 [
-                    cb(0, BF16, 64 * m, columns * groups, tiny=True, rows=m),
                     cb(16, ttnn.float32 if f32 else BF16, (128 if f32 else 64) * m, groups, tiny=True, rows=m),
                     cb(10, BF16, 2048, 6 if correction else 3 if f32 else 2),
                 ]
@@ -208,6 +216,11 @@ class Group:
                 # 32 BFP8_B tiles and 17 BF16 tiles occupy identical space.
                 size = (columns_size + 31) // 32 * 32 * 1088
                 assert size >= 96 * 2048
+                if alias:
+                    # Projection stripes use disjoint ranges in this allocation.
+                    # All consumers finish before any selected weight is read.
+                    assert size >= 96 * 2048 + activation.total_size
+                    assert size % (64 * m) == 0
                 cbs.append(
                     ttnn.CBDescriptor(
                         total_size=size,
@@ -215,6 +228,7 @@ class Group:
                         format_descriptors=[
                             ttnn.CBFormatDescriptor(buffer_index=1, data_format=BF16, page_size=2048),
                             ttnn.CBFormatDescriptor(buffer_index=3, data_format=layout.BFP, page_size=1088),
+                            *(activation.format_descriptors if alias else []),
                         ],
                     )
                 )

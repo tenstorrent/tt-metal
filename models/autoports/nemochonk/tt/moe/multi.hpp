@@ -6,6 +6,11 @@ constexpr uint32_t batch = get_compile_time_arg_val(1);
 constexpr uint32_t routers = get_compile_time_arg_val(2);
 #if NEMO_MOE_STRIPE
 constexpr uint32_t m = batch < 8 ? batch : 8, groups = batch / m;
+#ifdef NEMO_MOE_ALIAS_INPUT
+constexpr uint32_t activation_offset = 96 * 2048 / (64 * m);
+#else
+constexpr uint32_t activation_offset = 0;
+#endif
 static_assert(batch % m == 0 && (role == gate || role == latent));
 #endif
 constexpr bool routed = role == gate || role == expert;

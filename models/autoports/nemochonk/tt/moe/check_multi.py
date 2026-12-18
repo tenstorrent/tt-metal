@@ -105,7 +105,7 @@ def main():
     p.add_argument(
         "--credits", nargs="+", default=[",".join(map(str, MoE.credits))], help="W1,W2 in-flight cache entries"
     )
-    p.add_argument("--cache-level", nargs="+", type=int, choices=range(3), default=[MoE.cache_level])
+    p.add_argument("--cache-level", nargs="+", type=int, choices=range(5), default=[MoE.cache_level])
     p.add_argument("--striped", nargs="+", type=int, choices=(0, 1), default=[0])
     p.add_argument("--reader-mode", type=int, nargs="+", choices=range(8), default=[MoE.reader_mode])
     p.add_argument("--bank-mode", type=int, choices=range(10), nargs="+", default=[MoE.bank_mode])

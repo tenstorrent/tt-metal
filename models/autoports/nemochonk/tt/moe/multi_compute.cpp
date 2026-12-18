@@ -92,13 +92,13 @@ void kernel_main() {
     if constexpr (role != expert) {
         compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
 #if NEMO_MOE_STRIPE
-        cb_wait_front(0, groups * reader_tiles);
+        cb_wait_front(0, activation_offset + groups * reader_tiles);
         cb_wait_front(1, 96);
         for (uint32_t g = 0; g < groups; ++g) {
             matmul_init(0, 1);
             tile_regs_acquire();
             for (uint32_t k = 0; k < reader_tiles; ++k) {
-                matmul_tiles(0, 1, g * reader_tiles + k, k % 96, 0);
+                matmul_tiles(0, 1, activation_offset + g * reader_tiles + k, k % 96, 0);
             }
             if constexpr (role == gate) {
                 sigmoid_tile_init();
@@ -107,7 +107,7 @@ void kernel_main() {
             emit<16>();
         }
         cb_pop_front(1, 96);
-        cb_pop_front(0, groups * reader_tiles);
+        cb_pop_front(0, activation_offset + groups * reader_tiles);
 #else
         cb_wait_front(0, batch * reader_tiles);
         reused<0, 1, 96, 16>();

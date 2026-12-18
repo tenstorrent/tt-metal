@@ -1,4 +1,4 @@
-Current item: Prototype removal of padded-lane expert traffic | Started 2026-12-18T11:49:50Z | Next: Measure dynamic batch latency and DSA loader overlap | B1 32768 decode DRAM utilization: 67.246% forward, 67.092% with sampling (seeded KV)
+Current item: Reuse gate input storage for the B16 expert cache | Started 2026-12-18T11:53:05Z | Next: Measure real 4096 dispatch, live validation and DSA timing | B1 32768 decode DRAM utilization: 67.246% forward, 67.092% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -588,3 +588,14 @@ Explicit token ID diagnosis. Completion protocol clears the ordinary logprob cou
 GDP paired convolution, projected 4–6 µs per B16 layer from overlap within 83–104 µs critical region. Compare with prior order and check inactive states. See tt/gdp/notes.md.
 
 11:50 UTC. Inactive rows have position -1. The B8 and B16 route paths can replace the unused selections with ten copies of one dummy expert and weights of zero. With B9 on a B16 trace, a maximum of 69 loads per layer saved versus 160 at 1.67 MB each. Typical expectation when all padded inputs resemble one another is only 9 loads per layer, about 0.82 ms DRAM minimum per model step. Also saves skipped route selection until the next active one. One extra 128-byte read per parallel decision (each at most 16 workers), overlapped with residual fetch. Test trailing and interspersed inactive rows with all live values exact on every chip. Estimate 0.2 h. 1797594454 fifth global cutoff exact 32.02/54.52 µs. 1797594508 parity band checks match. DSA loader overlap hides ≤1.5–3 µs/token on long tables (tt/dsa/README.md).
+
+11:53 UTC. Served routes 1797594523 (5aba3076d0), 128 in /128 out, one repeat, 127 decode steps each. Recorder enabled. No host sampling. 3556 layer-steps per point. Reconstruction via report_http.py checked every recorded step and token count.
+
+| Users | Mean active experts | DRAM floor ms/step | Served ms/user token | Share | TTFT ms | Tokens/s/user |
+|---|---:|---:|---:|---:|---:|---:|
+|2|19.12|6.108|10.420|58.62%|108.46|95.97|
+|4|36.29|7.702|12.975|59.36%|185.33|77.07|
+|8|65.90|10.466|16.636|62.91%|337.84|60.11|
+|16|110.57|14.666|23.449|62.54%|622.81|42.65|
+
+Simulating B16 via report_reuse.reads with 3 outstanding stripes and horizon 96 gives 122.36,119.56,116.06,114.49 W2 or W1 reads with 16,18,22,28 total slots. Reuse the gate and latent input space after the last projection. Allocate one storage block with the first 96 BF16 tiles for projection weights and the rest for 8-row activation tiles. Reclaim both as BFP8_B only after all projections have reported readiness. Compare 22/18 and 24/19 vs 18/16 (dedicated W1 held at 22). Lower bound saved ~0.22 ms/step at 22/18, excluding overhead. Estimate 0.15 h. 1797594648 mixed RNG negative control reproduced 89/89/75 mismatching tokens from scored/joined/staggered compared to solo. Companion policy queued.
