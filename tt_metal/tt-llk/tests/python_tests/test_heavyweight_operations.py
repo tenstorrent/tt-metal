@@ -46,6 +46,7 @@ from helpers.golden_generator.heavyweight.operations import (
     Registers,
     ReuseDestLayout,
     SfpuModel,
+    SfpuSpec,
     Typecast,
     get_golden,
     profile_for,
@@ -1563,14 +1564,7 @@ def _typecast(values, src, dst, dest_format, trace=None, model=SfpuModel.Granula
     """`values` copied to Dest as `dest_format`, cast from `src` to `dst`, and
     packed to `dst`. Float16_b goes through SrcA, as its variants do."""
     direct = src != DataFormat.Float16_b
-    golden = get_golden(
-        DataCopySpec(
-            None if direct else DataCopyType.A2D,
-            unpack_to_dest=direct,
-            sfpu=Typecast(src, dst),
-        ),
-        QUASAR,
-    )
+    golden = get_golden(SfpuSpec(Typecast(src, dst), unpack_to_dest=direct), QUASAR)
     return golden.run(
         values,
         src,
@@ -1724,6 +1718,27 @@ def test_typecast_refuses_float16():
         ValueError, match="not modelled"
     ):  # allow-pytest.raises: host-only test
         Typecast(DataFormat.Float16, DataFormat.Float32)
+
+
+@pytest.mark.parametrize("arch", [WORMHOLE, BLACKHOLE], ids=lambda a: a.name)
+def test_sfpu_golden_is_quasar_only(arch):
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="Sfpu is modelled for Quasar"
+    ):  # allow-pytest.raises: host-only test
+        get_golden(SfpuSpec(Typecast(DataFormat.Int32, DataFormat.Float32)), arch)
+
+
+@pytest.mark.parametrize("direct", [True, False], ids=["unpack_to_dest", "a2d"])
+def test_sfpu_golden_copies_into_dest_runs_the_op_and_packs(direct):
+    trace = []
+    src, dst = (
+        (DataFormat.Int32, DataFormat.Float32)
+        if direct
+        else (DataFormat.Float16_b, DataFormat.UInt16)
+    )
+    _typecast(torch.ones(TILE), src, dst, src, trace=trace)
+    copy = ["l1_to_dest(in0)"] if direct else ["l1_to_srcA(in0)", "datacopy"]
+    assert [r.name for r in trace] == copy + ["typecast(dest)", "dest_to_l1(out)"]
 
 
 @pytest.mark.parametrize("arch", [WORMHOLE, BLACKHOLE], ids=lambda a: a.name)

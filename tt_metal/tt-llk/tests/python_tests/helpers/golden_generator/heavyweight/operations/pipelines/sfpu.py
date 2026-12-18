@@ -1,31 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 
-"""SFPU ops, each a transcription of a kernel's SFPU instructions.
+"""SFPU: an op on each tile in Dest, between the copy into Dest and the pack.
 
-An op runs in place on one Dest tile, between the copy into Dest and the pack.
-With ``SfpuModel.Granular`` it drives the Vector Unit of the data-transfer
-blocks one instruction at a time, over a Dst of 16-bit cells. With
+Each op is a transcription of a kernel's SFPU instructions. With
+``SfpuModel.Granular`` it drives the Vector Unit of the data-transfer blocks
+one instruction at a time, over a Dst of 16-bit cells. With
 ``SfpuModel.Simplified`` it computes the same result on the Dest values with
 torch, which is faster but checks nothing about the instructions.
 """
 
-from dataclasses import dataclass
-from enum import Enum, auto
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Optional, Sequence, Union
 
 import torch
 from helpers.format_config import DataFormat
 from helpers.llk_params import format_dict
 from helpers.tile_constants import MAX_FACE_R_DIM
 
-from ..data_transfer_blocks.data_transfer_blocks import (
+from ...data_transfer_blocks.data_transfer_blocks import (
     DEST_32_BIT_FORMATS,
     saturate_to_integer,
 )
-from ..data_transfer_blocks.l1_support import Geometry
-from ..data_transfer_blocks.storage import INT_FORMAT_RANGE
-from ..data_transfer_blocks.units.sfpu import (
+from ...data_transfer_blocks.l1_support import Geometry
+from ...data_transfer_blocks.storage import INT_FORMAT_RANGE
+from ...data_transfer_blocks.units.sfpu import (
     AbsMod1,
     CastMod1,
     ConfigMod1,
@@ -39,18 +38,12 @@ from ..data_transfer_blocks.units.sfpu import (
     StochRndMod1,
     VectorUnit,
 )
+from ..chain import Chain, Dest, In, Out, Reg, Registers, Slot, Step
+from ..golden import FoldLayout, Golden, OpConfig, SfpuModel
 
 if TYPE_CHECKING:
-    from ..data_transfer_blocks.data_transfer_blocks import DataTransferBlocks
-
-
-class SfpuModel(Enum):
-    """How a golden runs an SFPU op on Dest."""
-
-    #: Instruction by instruction on the Vector Unit model.
-    Granular = auto()
-    #: The op's result computed straight on the Dest values with torch.
-    Simplified = auto()
+    from ...data_transfer_blocks.data_transfer_blocks import DataTransferBlocks
+    from ..arch import Arch
 
 
 _FLOAT_FORMATS = frozenset({DataFormat.Float32, DataFormat.Float16_b})
@@ -337,4 +330,83 @@ def _simplified_store(values: torch.Tensor, dest_format: DataFormat) -> torch.Te
     return values.to(format_dict[dest_format])
 
 
-__all__ = ["SfpuModel", "Typecast", "harness_boot"]
+#: An op `SfpuGolden` runs on each tile in Dest.
+SfpuOp = Union[Typecast]
+
+
+class SfpuGolden(Golden):
+    """An SFPU op on each tile, between the copy into Dest and the pack, as
+    the SFPU test kernels run it."""
+
+    op_name = "sfpu"
+
+    def __init__(
+        self,
+        op: SfpuOp,
+        arch: Optional["Arch"] = None,
+        blocks=None,
+        *,
+        unpack_to_dest: bool = True,
+    ):
+        """`op` runs on every tile in Dest. `unpack_to_dest` is the harness's
+        flag: True unpacks each tile straight to Dest, and False unpacks it to
+        SrcA and MOVs it to Dest, as the kernel's A2D datacopy does."""
+        super().__init__(arch, blocks)
+        self.op = op
+        self.unpack_to_dest = unpack_to_dest
+
+    def output_tile_count(
+        self, layout: FoldLayout, operand_tiles: Sequence[int]
+    ) -> int:
+        """One output tile per input tile."""
+        if layout.num_tiles_per_output != 1:
+            raise ValueError(
+                f"{type(self).__name__} runs on each tile on its own, so "
+                f"num_tiles_per_output must be 1, got {layout.num_tiles_per_output}"
+            )
+        return super().output_tile_count(layout, operand_tiles)
+
+    def build_chain(self, cfg: OpConfig) -> Chain:
+        # The packer reads what the op leaves in Dest.
+        pack_cfg = replace(cfg, dest_format=self.op.dest_format_after(cfg.dest_format))
+        chain = Chain()
+        for tile in range(cfg.output_tiles):
+            if self.unpack_to_dest:
+                chain.then(self.l1_to_dest(cfg, source=In(0, tile), into=Dest(tile)))
+            else:
+                chain.then(self.l1_to_srcA(cfg, source=In(0, tile)))
+                chain.then(
+                    self.src_to_dest(
+                        cfg,
+                        lambda regs: regs[Reg.SRC_A],
+                        into=Dest(tile),
+                        mov=True,
+                        name="datacopy",
+                    )
+                )
+            if self.op.runs_on_sfpu:
+                chain.then(self.sfpu_on_dest(cfg, Dest(tile)))
+            chain.then(self.dest_to_l1(pack_cfg, into=Out(tile), source=Dest(tile)))
+        return chain
+
+    def sfpu_on_dest(self, cfg: OpConfig, slot: Slot) -> Step:
+        """The op, in place on the Dest tile `slot`."""
+
+        def run(regs: Registers) -> None:
+            regs[slot] = self.op.apply(
+                self.blocks,
+                regs[slot],
+                cfg.dest_format,
+                cfg.geometry,
+                cfg.sfpu_model,
+            )
+
+        return Step(
+            f"{type(self.op).__name__.lower()}({slot})",
+            run,
+            reads=(slot,),
+            writes=(slot,),
+        )
+
+
+__all__ = ["SfpuGolden", "SfpuOp", "Typecast", "harness_boot"]

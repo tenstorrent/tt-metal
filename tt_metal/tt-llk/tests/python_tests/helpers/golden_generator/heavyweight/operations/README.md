@@ -30,15 +30,15 @@ that runs them.
 | File | What is in it |
 |---|---|
 | `chain.py` | `Chain`, `Step`, `Registers`, `StageRecord` — the execution engine. No hardware. |
-| `golden.py` | `Golden`, `OpConfig` — turns blocks into chainable steps, and runs them. |
+| `golden.py` | `Golden`, `OpConfig`, `SfpuModel` — turns blocks into chainable steps, and runs them. |
 | `arch.py` | `ArchProfile`, the three architectures, and the per-architecture factories |
 | `specs.py` | `Op`, and one frozen spec per operation naming its arguments |
-| `sfpu.py` | SFPU ops, each a transcription of a kernel's SFPU instructions, and `SfpuModel`. Today only `Typecast` |
 | `pipelines/datacopy.py` | `DataCopyGolden` |
 | `pipelines/matmul.py` | `MatmulGolden` |
 | `pipelines/eltwise.py` | `EltwiseBinaryGolden` |
 | `pipelines/reuse_dest.py` | `EltwiseBinaryReuseDestGolden` |
 | `pipelines/reduce.py` | `ReduceGolden` |
+| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today only `Typecast` |
 
 Layering, each knowing strictly less about the hardware than the one below:
 
@@ -269,7 +269,6 @@ read), `into` (slot written), `index` (which entry of `cfg.in_formats` applies).
 | `dest_to_srcA(cfg, source=Dest(), into=Reg.SRC_A, src_format=None)` | `dest` → `srcA` | Re-quantizes to a 19-bit datum. Conversion is driven by the **Dest** format. |
 | `dest_to_srcB(cfg, source=Dest(), into=Reg.SRC_B, src_format=None)` | `dest` → `srcB` | |
 | `dest_to_l1(cfg, into=Out(), source=Dest())` | `dest` → `out` | Applies Dest precision, ReLU, edge mask, then really packs. |
-| `sfpu_on_dest(cfg, op, slot=Dest())` | `dest` → `dest` | Runs the SFPU op `op` in place, as `cfg.sfpu_model` says. Dest then holds `op.dest_format_after(cfg.dest_format)`, so the pack after it is built from a config carrying that format. |
 
 ### `src_to_dest(cfg, fn, *, reads=(Reg.SRC_A,), into=Dest(), accumulate=False, mov=False, name=None)`
 
@@ -427,37 +426,6 @@ sets it itself, as the unary broadcast test does for Float16_b.
 `DataCopySpec(..., acc_to_dest=A)` takes two operands: the first is copied into
 Dest, then the second overwrites it (`False`) or adds onto it (`True`), as the
 kernel's `ACC_TO_DEST` pass does with an ELWADD that accumulates.
-
-**SFPU op.** `DataCopySpec(..., sfpu=Typecast(src, dst))` runs
-`calculate_typecast<src, dst>` on each tile in Dest after the copy and before
-the pack, as the unary SFPU test kernel does. `src` is what the kernel loads
-Dest as, and `dst` what it converts to.
-
-`run(..., sfpu_model=...)` picks how the op runs:
-
-| `SfpuModel` | What runs |
-|---|---|
-| `Granular`, the default | The tile goes into a `DstBits`, and the op issues the kernel's instructions to a `VectorUnit`: the harness boot, the init, then the loop body once for all `num_faces * 8` passes, each at its own address. The instructions are those the compiler emits for each pair, read from the disassembled kernel |
-| `Simplified` | The same result computed on the Dest values with torch, without Dst cells or LRegs. Faster, and it checks nothing about the instructions. Meant for an op too slow to run instruction by instruction |
-
-The loop body by branch, as `_calculate_typecast_arith_sfp_rows_` compiles:
-
-| Branch | Instructions |
-|---|---|
-| float to float | SFPSTOCHRND to FP16B if that is the destination. The two pairs the kernel copies without an SFPU pass, Float16_b to Float32 and back, add no step, and the packer converts. |
-| float to int | SFPNONLINEAR ReLU for an unsigned destination, then one SFPSTOCHRND that rounds and saturates. Int32 is an SFPCAST, and from Float32 the lanes below 32767.5 take the Int16 SFPSTOCHRND instead, under SFPGT. |
-| int to float | SFPCAST to fp32, then SFPSTOCHRND to FP16B if that is the destination. |
-| int to int | For a signed source and an unsigned destination, negatives become 0 under SFPGT and SFPMOV. Then an SFPSTOCHRND to an 8-bit destination. A 16-bit destination narrows in the store, which wraps. |
-
-An Int32 source is loaded as two's complement and turned sign-magnitude by
-SFPCAST, and an Int32 result is turned back before the store. A 32-bit Dest
-stores a Float16_b result as fp32 and an 8-bit result as a whole Int32 word,
-sign-magnitude, which the packer narrows. Every other result is stored in its
-own format. Run it with `dest_format` set to the format the SFPU loads.
-
-Both models match the Quasar simulator bit for bit on all 132 typecast
-variants the simulator runs. The 12 it skips cast to Int8 through a rounding
-mode the simulator lacks, so those are checked on silicon only.
 
 ## `MatmulGolden` — `pipelines/matmul.py`
 
@@ -707,7 +675,8 @@ for information that is `ops + architectures`.
 | Wormhole · Blackhole | Block float — `Bfp8`, `Bfp8_b`, `Bfp4_b`, `Bfp2_b` | **No MX.** |
 
 Available today: `Op.DataCopy`, `Op.EltwiseBinary` and `Op.Matmul` on all
-three, and `Op.EltwiseBinaryReuseDest` and `Op.Reduce` on Quasar only.
+three, and `Op.EltwiseBinaryReuseDest`, `Op.Reduce` and `Op.Sfpu` on Quasar
+only.
 
 ## `ReduceGolden` — `pipelines/reduce.py`
 
@@ -736,6 +705,49 @@ folds `n` data tiles into each output, as reduce-to-one does, and
 `num_faces_r_dim` gives the face grid of a 32x16 or 16x32 tile.
 `tilize_ct_dim=N` says the data holds whole rows of `N` tiles, which the
 unpacker tilizes before the pools read them.
+
+## `SfpuGolden` — `pipelines/sfpu.py`
+
+```python
+SfpuGolden(op, arch=None, blocks=None, *, unpack_to_dest=True)
+```
+
+`SfpuSpec(op, unpack_to_dest=True)` copies each tile into Dest, runs the SFPU
+op `op` on it in place, and packs it, as the SFPU test kernels do.
+`unpack_to_dest` is the harness's flag: True unpacks straight to Dest, and
+False unpacks to SrcA and MOVs to Dest, as the kernel's A2D datacopy does. The
+op says what Dest holds once it has run (`dest_format_after`), and the pack
+reads that. The ops live in the same module, each a transcription of a
+kernel's SFPU instructions.
+
+`Typecast(src, dst)` runs `calculate_typecast<src, dst>`. `src` is what the
+kernel loads Dest as, and `dst` what it converts to.
+
+`run(..., sfpu_model=...)` picks how the op runs:
+
+| `SfpuModel` | What runs |
+|---|---|
+| `Granular`, the default | The tile goes into a `DstBits`, and the op issues the kernel's instructions to a `VectorUnit`: the harness boot, the init, then the loop body once for all `num_faces * 8` passes, each at its own address. The instructions are those the compiler emits for each pair, read from the disassembled kernel |
+| `Simplified` | The same result computed on the Dest values with torch, without Dst cells or LRegs. Faster, and it checks nothing about the instructions. Meant for an op too slow to run instruction by instruction |
+
+The loop body by branch, as `_calculate_typecast_arith_sfp_rows_` compiles:
+
+| Branch | Instructions |
+|---|---|
+| float to float | SFPSTOCHRND to FP16B if that is the destination. The two pairs the kernel copies without an SFPU pass, Float16_b to Float32 and back, add no step, and the packer converts. |
+| float to int | SFPNONLINEAR ReLU for an unsigned destination, then one SFPSTOCHRND that rounds and saturates. Int32 is an SFPCAST, and from Float32 the lanes below 32767.5 take the Int16 SFPSTOCHRND instead, under SFPGT. |
+| int to float | SFPCAST to fp32, then SFPSTOCHRND to FP16B if that is the destination. |
+| int to int | For a signed source and an unsigned destination, negatives become 0 under SFPGT and SFPMOV. Then an SFPSTOCHRND to an 8-bit destination. A 16-bit destination narrows in the store, which wraps. |
+
+An Int32 source is loaded as two's complement and turned sign-magnitude by
+SFPCAST, and an Int32 result is turned back before the store. A 32-bit Dest
+stores a Float16_b result as fp32 and an 8-bit result as a whole Int32 word,
+sign-magnitude, which the packer narrows. Every other result is stored in its
+own format. Run it with `dest_format` set to the format the SFPU loads.
+
+Both models match the Quasar simulator bit for bit on all 132 typecast
+variants the simulator runs. The 12 it skips cast to Int8 through a rounding
+mode the simulator lacks, so those are checked on silicon only.
 
 ## One factory, three registries
 
