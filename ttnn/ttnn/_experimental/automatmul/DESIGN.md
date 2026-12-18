@@ -14493,7 +14493,11 @@ runs it after the call by one ttnn.unary_chain (py `_UNARY_AFTER`, recorded in l
 activation; a native form needs scratch Dst tiles beside the subblock (§4 NAT13-1). The probe measures the chains as built
 (test_unary_cycles; job 292986 used a Python mirror of these defines on the older tree,
 test_dedicated_defines_mirror checks the mirror against the C++). Accuracy: test_dedicated_ops compares each against
-torch and against tt-metal's own unary_chain on the same values (identity weight): NAT13_DED.
+torch and against tt-metal's own unary_chain on the same values (identity weight): QB2 293494 and Galaxy 293458 (2026-12-18), max error vs torch, ours / tt-metal's: hardswish bf16 7.8e-3 / 1.2e-7 (one bf16
+ulp; fp32 1.2e-7 both), logsigmoid 1.6e-2 / 1.8e-2 (fp32 5.2e-5 / 1.8e-2), mac_tss 1.6e-2 / 0 (fp32 0 / 0), where_tss 0 / 0,
+logit_eps 1.6e-2 / 1.3e-5 (fp32 1.53e-5 / 1.29e-5: the eps scalars in fp32, NAT13), logit without eps 1.53e-5 in fp32 (tt-metal
+refuses that form), identity 0 / 0, lgamma 3.8e-2 / 3.8e-2 (after the call, as tt); PCC >= 0.999996 everywhere; sin vs
+ttnn.sin at |x| 1-1000: identical errors (fp32 5.96e-8, bf16 1.95e-3).
 
 **Parameter-only ops.** get_defines takes FILL, ROUND, RELU_MAX / MIN, POWER, POWER_ITERATIVE, HEAVISIDE, REMAINDER, FMOD,
 RDIV, RSUB, RPOW, the four *_UNARY_SFPU, the six UNARY_ compares, PRELU_SFPU, MAXIMUM / MINIMUM, CELU, SOFTCAP,
@@ -14518,7 +14522,17 @@ the same subblock-size assumption as ACT_LM_TILES_PER_CALL). Table source (NAT13
 
 **Offline (NAT13, nat12 3d67b4f55b3 vs the head a7736148d28).** 0 / 332 and 0 / 498 moves (no UNARY activation in the sets; the pack-thread activations' prices are unchanged), determinism (two runs equal), plan max 0.081 s warm under the gate's 8-way load, accuracy 551 identical (stamped -0.009 / 0.064), krn audit 857 OK with fabric off and on, 0 diff (the UNARY epilogue changes the compute kernel's defines only, no DRAM request). Mock JIT (a P150 mock, every plan family x exp / recip / sin / leaky_relu / mish and every dedicated-kernel op, RDIV, TYPECAST): 0 failures.
 
-**Device.** NAT12_DEVICE.
+**Device.** Tests, races and ABBA on both platforms. QB2 293039 (tree 3d67b4f55b3, before the two routes): nat12 392
+passed, act 127, act_fast 254, epi 118, use 16, io 631; race 5 x 100k bad 0 (bands_exp, d1_exp, d2_exp, d2_bias_sin,
+rows_recip); ABBA new / old_chain, new / best tt: exp_m32 0.92 / 0.69, exp_m256 0.90 / 0.77, exp_m2048 0.89 / 0.80, sin_m512
+0.87 / 0.81, leaky_relu 0.90 / 0.78, abs 0.89 / 0.80, erf_m512 1.000 / 0.90, mish_m128 1.32 / 1.017 (fused on 1D; hence the
+two routes). QB2 293494 (tree nat17 f0739a5bbe1 = this code + row-major, head c6975aa95ee): nat12 477 passed, act 127,
+act_fast 254, epi 118; PAR 324 lines (ours vs torch >= tt-metal's own - 1e-3; worst -1.2e-5); race d2_bias_sin bad 0; ABBA
+mish_m128 1.000 / 0.768 (BANDS + unary_chain, 51.32 vs 51.33 us), erf_m512 0.999 / 0.920, recip_m1024 0.927 / 0.842, sqrt_m32
+0.905 / 0.548, log_m4096 0.933 / 0.836. Galaxy 293458 (tree 3f521e443ff, bh-glx-110-a09u02): nat12 413 passed, dedicated 26
+passed, fabric bit (test_fab_nat12) 217 passed; PAR 324, worst -1.2e-5; race 5 x 100k bad 0 on both consumer NoCs; ABBA
+exp_m256 0.894 / 0.843, erf_m512 1.000 / 0.869, leaky_m256 0.899 / 0.847, abs_m2048 0.860 / 0.684, mish_m128 1.060 / 0.865
+(fused 1D 71.3 us priced below BANDS + unary_chain 67.2: §4 NAT17-1).
 
 ## 3. Rejected or removed: do not retry
 
@@ -16909,6 +16923,13 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   row's tiles rotating over the 8 banks). Its true bank loads follow the shard map (e.g. WIDTH_SHARDED on 4 banks: half
   the banks, twice the bytes each). Mechanism to add: the page -> bank map from the buffer's distribution spec in
   cost1d il_col_reads / the 2D il read and plan_batched's bank count.
+- **NAT17-1 (2026-12-18, §2.81 "Two routes"): Galaxy mish_m128 picks fused 1D (71.3 us) over BANDS + unary_chain (67.2 us).**
+  Priced the other way round on the Galaxy 75 W die (QB2 picks the route after, 51.32 vs 51.33). Still <= tt (0.865). Missing
+  mechanism in the fused 1D epilogue's math-thread share or in unary_after_us at the Galaxy clock; to measure (zones of the 1D
+  final subblocks with mish, and the unary_chain op alone, on Galaxy).
+- **NAT17-2 (2026-12-18): row-major planning time.** Both routes planned (tiled walk, then the native walk bounded by it):
+  serial max 0.089 s (glx q27_inproj_p128 prep; median 9 ms) is the bar (< 100 ms); 0.101 s on that case under the harness's
+  8-way load is host-load-induced.
 - **NAT13-1 (2026-12-18, §2.81 "Dedicated-kernel ops"): LGAMMA runs after the call (ttnn.unary_chain).** Its tt-metal
   kernel (lgamma_kernel / lgamma_fast_kernel) needs five Dst tiles (Stirling, the reflection's sin and floor, a where),
   so it has no one-tile SFPU form; ttnn.linear runs it (as every activation) by unary_chain too, so this is parity, not
