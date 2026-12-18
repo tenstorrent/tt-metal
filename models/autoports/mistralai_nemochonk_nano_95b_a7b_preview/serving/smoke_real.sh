@@ -53,6 +53,12 @@ if [[ " $* " == *" bench "* ]]; then  # served speed: 128/128 at 1 user, then co
   python $M/tools/served_bench.py --url http://127.0.0.1:$PORT --model mistralai/NemoChonk-Nano-95B-A7B-Preview --json-out $B/sweep_b1.json sweep --batch 1 --prompt 2048,8192,32768 --out 128 --repeats 1 2>&1 | tail -15
   cat "$NEMOCHONK_STATS_PATH" 2>/dev/null; echo
 fi
+if [[ " $* " == *" bench16 "* ]]; then  # served speed at batch 16 (server MAX_NUM_SEQS=16) and 1 for comparison
+  B=$ROOT/runs/nemochonk-claude/bench16_$(date +%H%M)
+  mkdir -p $B
+  python $M/tools/served_bench.py --url http://127.0.0.1:$PORT --model mistralai/NemoChonk-Nano-95B-A7B-Preview --json-out $B/sweep_b16.json sweep --batch 1,16 --prompt 128,4096 --out 128 --repeats 2 2>&1 | tail -15
+  cat "$NEMOCHONK_STATS_PATH" 2>/dev/null; echo
+fi
 if [[ " $* " == *" reasonprobe "* ]]; then  # evidence for the empty-content API failures (reasoning_probe.py)
   python3 $M/serving/reasoning_probe.py $PORT $ROOT/runs/nemochonk-claude/reasonprobe_$(date +%H%M).json 2>&1 | tail -60
 fi
