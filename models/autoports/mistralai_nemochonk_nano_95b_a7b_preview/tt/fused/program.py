@@ -167,11 +167,34 @@ class FusedProgram:
         self.trace_slot = 0  # word offset per core into a shared step trace (StepTrace)
         self.io_tensors: list = []
         self._land_end = 0  # bytes of landing CBs so far (from the CB base)
+        self._local = {}  # name -> (core, bytes): one-core landings, after the program-wide ones (local_landing)
+        self._local_frozen = False  # a local landing's address was resolved: no program-wide landing may follow
         self._next_cb = 0
         self._next_sem = 0
         self.chips = [ttnn.MeshCoordinate(0, c) for c in range(mesh.shape[1])]
 
     # ------------------------------------------------------------------ resources
+    def local_landing(self, name, core, nbytes):
+        """A landing on one core only (a staging buffer only that core reads, written by same-chip producers): a
+        static CB on `core` emitted right after the program-wide landings, so it costs L1 on that core only. Its
+        address (landing_addr) = CB base + all program-wide landings + the local landings declared before it on the
+        same core; resolve it once every program-wide landing is declared (later ones raise)."""
+        if name in self._local or name in self.cbs:
+            raise ValueError(f"landing {name} declared twice")
+        self._local[name] = (core, -(-nbytes // CB_ALIGN) * CB_ALIGN)
+        return name
+
+    def landing_addr(self, name):
+        self._local_frozen = True
+        core, _ = self._local[name]
+        off = 0
+        for n, (c, nb) in self._local.items():
+            if n == name:
+                break
+            if (c.x, c.y) == (core.x, core.y):
+                off += nb
+        return cb_base(self.mesh) + self._land_end + off
+
     def landing(self, name, dtype, pages, tile=(32, 32), page=None, consumers=()):
         """A program-local landing: static CBs emitted before every other CB of the program, covering every kernel
         core, so its address is the CB base plus the landings declared before it (the same on every core, known on
@@ -184,6 +207,9 @@ class FusedProgram:
             raise ValueError(f"CB {name} allocated twice")
         page = page if page is not None else tile_bytes(dtype, tile[0])
         size = page * pages
+        if self._local_frozen:
+            raise ValueError(f"landing {name}: program-wide landings must be declared before a local landing's "
+                             "address is resolved")
         addr = cb_base(self.mesh) + self._land_end
         self._land_end += -(-size // CB_ALIGN) * CB_ALIGN
         nland = sum(1 for c in self.cbs.values() if c.landing)
@@ -373,6 +399,12 @@ class FusedProgram:
                 rest = [c for k, c in allc.items() if k not in mine]
                 if rest:
                     cbs.append(CB(cb.pad_id, cb.name + ".pad", rest, cb.page, cb.pages, cb.dtype, cb.tile).descriptor())
+        # one-core landings: right after, in declaration order per core (ids counted down after the landings' pads)
+        allk = {(c.x, c.y) for r in self.roles for c in r.cores}
+        nl = sum(1 for c in self.cbs.values() if c.landing)
+        for k, (n, (core, nb)) in enumerate(self._local.items()):
+            assert (core.x, core.y) in allk, f"local landing {n}: core {core} runs no kernel of the program"
+            cbs.append(CB(NUM_CB - 1 - nl - k, n, [core], nb, 1, ttnn.uint32, (32, 32)).descriptor())
         for cb in self.cbs.values():
             if cb.landing:
                 continue

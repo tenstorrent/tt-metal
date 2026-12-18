@@ -60,16 +60,23 @@ class LineAllGather:
         # this chip's partial, on the CCL core: written by this chip's producers, read by the CCL core, inside this
         # program only (remote chips write their partials to the hub Z resident, not here) -> a program landing
         nb = p.H * p.RT * p.F * 4096
-        if LANDING_MODE == "cb":
-            self.buf_base = prog.landing("ccl.stage", ttnn.uint32, nb // 4096, page=4096)[1]
+        if LANDING_MODE == "cb":  # one-core landing on the CCL core (resolved at first use: buf_addr)
+            self._local = prog.local_landing(f"ccl.stage.{core.x}.{core.y}", core, nb)
+            self._buf_base = None
         else:
             self.buf = scratch(self.mesh, nb)
             prog.io_tensors.append(self.buf)
-            self.buf_base = self.buf.buffer_address()
+            self._local, self._buf_base = None, self.buf.buffer_address()
         self.sem = prog.sem("ccl.ready", [core])
         self.ready_count = None  # set by the block builder: producer signals expected
         self.tile = 4096
         self.per_packet = max(1, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // self.tile)
+
+    @property
+    def buf_base(self):
+        if self._buf_base is None:
+            self._buf_base = self.prog.landing_addr(self._local)
+        return self._buf_base
 
     def buf_addr(self, h, rt=0, byte_off=0):
         return self.buf_base + h * self.slot_bytes + rt * self.plan.F * 4096 + byte_off
