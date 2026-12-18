@@ -57,6 +57,7 @@ from .storage import (  # noqa: F401
 )
 from .units.fidelity import PhaseMemo
 from .units.pack_effects import PackEdgeMask
+from .units.sfpu import Dst, Sfpu, VectorUnit
 from .units.warn import UnmodelledHardwareWarning  # noqa: F401
 
 
@@ -341,6 +342,26 @@ class DataTransferBlocks:
     def fpu_warn_split_unmodelled(self, trace_label: str) -> None:
         """Say so when a multiply here falls back to the exact product."""
         self.arch.fpu.warn_split_unmodelled(trace_label)
+
+    # ------------------------------------------------------------------
+    # SFPU methods, forwarded the same way. Only Quasar has one.
+    # ------------------------------------------------------------------
+
+    @property
+    def _sfpu(self) -> Sfpu:
+        if self.arch.sfpu is None:
+            raise ValueError(
+                f"the SFPU is not modelled on {self.chip_architecture.name}"
+            )
+        return self.arch.sfpu
+
+    def sfpu_dst(self) -> Dst:
+        """A Dst for the SFPU to work on, all zeros."""
+        return self._sfpu.dst()
+
+    def sfpu_vector_unit(self, dst: Dst, passes: int) -> VectorUnit:
+        """The SFPU in its reset state on `dst`, run as `passes` loop trips."""
+        return self._sfpu.vector_unit(dst, passes)
 
 
 # Factory functions rather than subclasses, because a subclass would bring back

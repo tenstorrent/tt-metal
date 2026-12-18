@@ -11,6 +11,7 @@ block methods here, and :meth:`Golden.run` executes it. A test only needs:
 """
 
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from typing import (
     TYPE_CHECKING,
     Callable,
@@ -78,6 +79,15 @@ class PackEffects:
     l1_acc: L1Accumulation = L1Accumulation.No
 
 
+class SfpuModel(Enum):
+    """How a golden runs an SFPU op on Dest."""
+
+    #: Instruction by instruction on the Vector Unit model.
+    Granular = auto()
+    #: The op's result computed straight on the Dest values with torch.
+    Simplified = auto()
+
+
 @dataclass
 class OpConfig:
     """The settings a chain is built from, fixed before it runs."""
@@ -93,6 +103,8 @@ class OpConfig:
     #: Instance of the op's :attr:`Golden.LAYOUT`.
     layout: object = field(default_factory=FoldLayout)
     pack: PackEffects = field(default_factory=PackEffects)
+    #: How an SFPU op runs on Dest.
+    sfpu_model: SfpuModel = SfpuModel.Granular
 
 
 def check_source_layout(
@@ -576,6 +588,7 @@ class Golden:
         output_tiles: int = 1,
         layout: Optional[object] = None,
         pack: Optional[PackEffects] = None,
+        sfpu_model: SfpuModel = SfpuModel.Granular,
     ) -> Tuple[List[DataFormat], OpConfig]:
         """Normalise one run's arguments into an :class:`OpConfig`.
 
@@ -602,6 +615,7 @@ class Golden:
             output_tiles=output_tiles,
             layout=layout,
             pack=pack,
+            sfpu_model=sfpu_model,
         )
         self.last_dest_format = cfg.dest_format
         return in_formats, cfg
@@ -670,6 +684,7 @@ class Golden:
         layout: Optional[object] = None,
         pack: Optional[PackEffects] = None,
         l1_acc_onto: Optional[torch.Tensor] = None,
+        sfpu_model: SfpuModel = SfpuModel.Granular,
     ) -> torch.Tensor:
         """Run the operation on stimuli and return the result values.
 
@@ -679,6 +694,9 @@ class Golden:
         the kernel's ``NUM_FACES_R_DIM``, which only a broadcast reads.
         `l1_acc_onto` is what the output buffer holds before the run, such as
         an earlier run's result, which ``PackEffects(l1_acc=Yes)`` adds onto.
+        `sfpu_model` is how an SFPU op runs. ``SfpuModel.Simplified`` skips the
+        instruction model and computes the op's result straight on Dest, for
+        an op too slow to run instruction by instruction.
         """
         if isinstance(stimuli, torch.Tensor) or is_l1_image(stimuli):
             stimuli = [stimuli]
@@ -705,6 +723,7 @@ class Golden:
             dest_format=dest_format,
             dest_acc=dest_acc,
             pack=pack,
+            sfpu_model=sfpu_model,
         )
         # Only a tensor's layout needs inferring.
         dense_layout = dense_layout or all(is_l1_image(v) for v in stimuli)

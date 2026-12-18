@@ -22,12 +22,13 @@ from .arch import (
     profile_for,
 )
 from .chain import Chain, Dest, In, Out, Reg, Registers, Slot, StageRecord, Step
-from .golden import FoldLayout, Golden, OpConfig, PackEffects
+from .golden import FoldLayout, Golden, OpConfig, PackEffects, SfpuModel
 from .pipelines.datacopy import DataCopyGolden
 from .pipelines.eltwise import EltwiseBinaryGolden
 from .pipelines.matmul import MatmulGolden, MatmulLayout
 from .pipelines.reduce import ReduceGolden
 from .pipelines.reuse_dest import EltwiseBinaryReuseDestGolden, ReuseDestLayout
+from .pipelines.sfpu import SfpuGolden, SfpuOp, Typecast
 from .specs import (
     OP_SPECS,
     DataCopySpec,
@@ -37,6 +38,7 @@ from .specs import (
     Op,
     OpSpec,
     ReduceSpec,
+    SfpuSpec,
 )
 
 __all__ = [
@@ -52,6 +54,7 @@ __all__ = [
     "MatmulSpec",
     "OpSpec",
     "ReduceSpec",
+    "SfpuSpec",
     "profile_for",
     "Chain",
     "DataCopyGolden",
@@ -70,9 +73,13 @@ __all__ = [
     "Reg",
     "Registers",
     "ReuseDestLayout",
+    "SfpuGolden",
+    "SfpuModel",
+    "SfpuOp",
     "Slot",
     "Op",
     "StageRecord",
     "Step",
+    "Typecast",
     "get_golden",
 ]
