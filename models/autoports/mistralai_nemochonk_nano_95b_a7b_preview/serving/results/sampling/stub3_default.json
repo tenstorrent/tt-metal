@@ -1,0 +1,73 @@
+{
+ "summary": {
+  "mode": "default",
+  "sampling": {},
+  "seconds": 7.2,
+  "stats_delta": {
+   "decode_steps": 219,
+   "host_sampled": 0,
+   "device_sampled": 219,
+   "device_grammar_steps": 216,
+   "prefill_sampled_steps": 9,
+   "prefill_host": 0,
+   "prefill_device": 9,
+   "prefill_device_grammar": 9
+  },
+  "decode_host_share": 0.0,
+  "prefill_host_share": 0.0,
+  "repeat_identical": false
+ },
+ "outputs": {
+  "think_high": {
+   "content": "Nameonen primary colors.",
+   "reasoning": "\u0f0b\u0f62ata step.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 12
+  },
+  "think_low": {
+   "content": " the quick\u0430\u043b\u0435 fox",
+   "reasoning": "\u0c2e\u0c46\u538bclos.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 11
+  },
+  "system": {
+   "content": "app is -specific ro \u10e8\u10d4\u10d8\u10eb\u10daguests?",
+   "reasoning": "Stub \u10e6\u10d0\u10db step.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 15
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": " \u067e\u06d5\u06cc reasoning step \u0db8\u0dc4",
+   "tool_calls": [
+    [
+     "aily_\u0433\u0438\u043b",
+     "{\"city\u0644\u0639 \" \t\t\t\t\t\t\n\n  \n\n \t\t\t\t\t\n      \n                                   \n                                                     \t\t    \t\t\t\t\t\t\t\t\t\t\t\t \t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\r                                      \t \n\n\n\n\n\n\n\n\n\n\n\n\t\t\t\t\t\t\t\t\t\t\t\t\t                                                                                                                                                                                                                                                                \n\n\n\n\n\n\n\n\n\n                                                                                                                                                          \t      \n                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             \t\t\t\t\t\t\t\t\t\t\t\t\t\t                                     \n \n\t\t\t      :null ,\"\u0627\u0646\u062f\u06d0 tempo vice\u06be\u0646 marque[C quality let Vend novi Neben \u0627\u0644\u0634\u064a\u062eauer Verwendunginput\u0c41\u0c2e sottutors m\u00fcmk\u00fcn adres \u0baa\u0bbe\u0bb0MA\u57ce\u663e\u7136 \u0788label '>=loten tort caval"
+    ]
+   ],
+   "finish": "tool_calls",
+   "usage": 80
+  },
+  "tool_result": {
+   "content": " \u00d1 \u0630\u0644\u0643 \u0ca8\u0cbf\u0cae\u0ccd\u0cae pont",
+   "reasoning": "\u0d41\u0d1f\u0d46 \u0b05\u05d5\u05de\u05d4 \u0448\u0430\u0442",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 11
+  },
+  "stream": {
+   "content": "\u0e32\u0e01 worksleted",
+   "reasoning": "Stub political step."
+  },
+  "long_prompt": {
+   "content": "\u09c0\u09dfmarathan: word \u043a\u0438\u0441\u0f0b\u0f54\u0f66\u0578\u0582\u0569\u0575\u0561\u0576 word2 word\u044d\u043d word\u0eb7 dir5 \u0563\u0580onne sale INF[name8=>End word\u00e6\u043dPTION yet word12\u011fa \u0442\u043e\u0440 word14",
+   "reasoning": " \u0dba\u0dd4unten stepreq",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 40
+  }
+ }
+}

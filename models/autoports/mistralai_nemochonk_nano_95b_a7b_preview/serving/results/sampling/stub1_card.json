@@ -1,0 +1,77 @@
+{
+ "summary": {
+  "mode": "card",
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.005
+  },
+  "seconds": 4.5,
+  "stats_delta": {
+   "decode_steps": 234,
+   "host_sampled": 0,
+   "device_sampled": 234,
+   "device_grammar_steps": 222,
+   "prefill_sampled_steps": 14,
+   "prefill_host": 0,
+   "prefill_device": 14,
+   "prefill_device_grammar": 14
+  },
+  "decode_host_share": 0.0,
+  "prefill_host_share": 0.0,
+  "repeat_identical": false
+ },
+ "outputs": {
+  "think_high": {
+   "content": "867rag primaryjudicentries",
+   "reasoning": "Stub\u0bb7 \u062d\u06a9\u0648\u0645\u062a \u0436\u0430\u049b",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 12
+  },
+  "think_low": {
+   "content": " quale \u0964\u0964 formsinin",
+   "reasoning": " \u0628\u062d reasoning step vis\u00e3o",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 11
+  },
+  "system": {
+   "content": " priorit is \u09ac\u09be\u0982\u09b2\u09be\u09a6\u09c7\u09b6small\u0438\u0493atum dh r\u00e9seaux",
+   "reasoning": " \u041d\u0430 \u043c\u0430\u049b\u0441 step describes",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 15
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": "Stub \u0443\u0440 step.",
+   "tool_calls": [
+    [
+     "\ubdab\u0ec8\u0e87weather",
+     "{\"city\": \"\u0927\u094d\u092fub\"}"
+    ]
+   ],
+   "finish": "tool_calls",
+   "usage": 19
+  },
+  "tool_result": {
+   "content": "Weather costs Paris movement",
+   "reasoning": "\u0f0b\u0f66ersch\u5185\u5bb9 \u0aa1",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 11
+  },
+  "stream": {
+   "content": "unter\u17da\u0d4d\u0d1a",
+   "reasoning": " Tip\u0dd9\u0db1\ucc98."
+  },
+  "long_prompt": {
+   "content": "active\u09a8\u09f0 Estater\u00f3 word Dimension word\u17ca\u17b8 obtener2 word3{mm4 word5 h\u00f66 word7[name8\u05e4\u05d99495 \u03c4\u03b1 word11otros miljoenaring\u00e9tairestud14",
+   "reasoning": "\\\":[]-item\u5341\u516d.",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 40
+  }
+ }
+}

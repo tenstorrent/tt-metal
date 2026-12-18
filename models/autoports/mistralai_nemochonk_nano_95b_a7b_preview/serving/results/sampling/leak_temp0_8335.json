@@ -1,0 +1,70 @@
+{
+ "summary": {
+  "mode": "temp0",
+  "sampling": {
+   "temperature": 0
+  },
+  "seconds": 3.7,
+  "stats_delta": {
+   "decode_steps": 0,
+   "host_sampled": 0,
+   "device_sampled": 0,
+   "device_grammar_steps": 0,
+   "prefill_sampled_steps": 0,
+   "prefill_host": 0,
+   "prefill_device": 0,
+   "prefill_device_grammar": 0
+  },
+  "decode_host_share": 0.0,
+  "prefill_host_share": 0.0,
+  "repeat_identical": true
+ },
+ "outputs": {
+  "think_high": {
+   "content": "[THINK]Stub reasoning step.[/THINK]Name three primary colors.",
+   "reasoning": null,
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 15
+  },
+  "think_low": {
+   "content": "[THINK]Stub reasoning step.[/THINK] the quick brown fox",
+   "reasoning": null,
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 14
+  },
+  "system": {
+   "content": "[THINK]Stub reasoning step.[/THINK]What is 17 times 23?",
+   "reasoning": null,
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 18
+  },
+  "tool_call": {
+   "content": "[THINK]Stub reasoning step.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"stub\"}",
+   "reasoning": null,
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 19
+  },
+  "tool_result": {
+   "content": "[THINK]Stub reasoning step.[/THINK]Weather in Paris?",
+   "reasoning": null,
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 14
+  },
+  "stream": {
+   "content": "[THINK]Stub reasoning step.[/THINK] streaming works fine",
+   "reasoning": ""
+  },
+  "long_prompt": {
+   "content": "[THINK]Stub reasoning step.[/THINK]Summarise: word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word",
+   "reasoning": null,
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 40
+  }
+ }
+}

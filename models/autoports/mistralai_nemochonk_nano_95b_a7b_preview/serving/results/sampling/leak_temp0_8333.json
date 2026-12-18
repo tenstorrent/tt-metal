@@ -1,0 +1,75 @@
+{
+ "summary": {
+  "mode": "temp0",
+  "sampling": {
+   "temperature": 0
+  },
+  "seconds": 5.2,
+  "stats_delta": {
+   "decode_steps": 0,
+   "host_sampled": 0,
+   "device_sampled": 0,
+   "device_grammar_steps": 0,
+   "prefill_sampled_steps": 0,
+   "prefill_host": 0,
+   "prefill_device": 0,
+   "prefill_device_grammar": 0
+  },
+  "decode_host_share": 0.0,
+  "prefill_host_share": 0.0,
+  "repeat_identical": true
+ },
+ "outputs": {
+  "think_high": {
+   "content": "Name three8\u3002\n\n \u04a8\u10d8 colors.",
+   "reasoning": "Stub reasoning step.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 15
+  },
+  "think_low": {
+   "content": " the quick\u0430\u0433atus\u0013 brown fox",
+   "reasoning": "Stub reasoning step.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 14
+  },
+  "system": {
+   "content": "What isentections reg 17 times 23?",
+   "reasoning": "Stub reasoning step.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 18
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": "Stub reasoning step.",
+   "tool_calls": [
+    [
+     "get_weather",
+     "{\"city\": \"stub\"}"
+    ]
+   ],
+   "finish": "tool_calls",
+   "usage": 19
+  },
+  "tool_result": {
+   "content": "Weather in\u0740\uc774\u0627 Paris?",
+   "reasoning": "Stub reasoning step.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 14
+  },
+  "stream": {
+   "content": " streaming worksables\u0014\u201d fine",
+   "reasoning": "Stub reasoning step."
+  },
+  "long_prompt": {
+   "content": "Summarph v \u0b01\u1032\u1037 word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word",
+   "reasoning": "Stub reasoning step.",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 40
+  }
+ }
+}

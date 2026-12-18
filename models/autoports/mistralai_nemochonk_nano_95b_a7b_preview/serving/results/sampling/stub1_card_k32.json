@@ -1,0 +1,78 @@
+{
+ "summary": {
+  "mode": "card_k32",
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.005,
+   "top_k": 32
+  },
+  "seconds": 4.4,
+  "stats_delta": {
+   "decode_steps": 266,
+   "host_sampled": 0,
+   "device_sampled": 266,
+   "device_grammar_steps": 258,
+   "prefill_sampled_steps": 14,
+   "prefill_host": 0,
+   "prefill_device": 14,
+   "prefill_device_grammar": 14
+  },
+  "decode_host_share": 0.0,
+  "prefill_host_share": 0.0,
+  "repeat_identical": false
+ },
+ "outputs": {
+  "think_high": {
+   "content": "Name \u0645\u06d5\u0631\u5757 \u0928\u0917\u0930.",
+   "reasoning": " heads reasoning $$\u0434\u0435\u043d\u0438\u044f",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 12
+  },
+  "think_low": {
+   "content": " \u05db\u05dc meets Ansch loro",
+   "reasoning": "Stub invent wi.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 11
+  },
+  "system": {
+   "content": " \u0422\u04e9\u0440 \u516c\u65a4Bar \u0d24antie  uniqu?",
+   "reasoning": " membros reasoningpoffNF",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 15
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": "imate\u0640\u0639 demand \u0499",
+   "tool_calls": [
+    [
+     "getxyweather",
+     "{\"\uc870\": \"uh \u0432\u0441\u0435\u0433\u0434\u0430 ticket\u0c3e\u0c32\u0c41 video Wikorias\ub108alo Europa\u00e9rieurePos\u062e\u0627\u0628 bisa aziend \u03bf quelle\u5386\u0bbe\u0bcdInterface crescimentoschapissing \u1275ITilla siguhyperlink conceito Aten \u0446\u0435\u043b\u057d\u056f trava ada\u0a3f\u0a06\u0a02 inches055\u0628\u06d5\u0631\u0433\u0430\u0439ERRORagraph\u0a28aho{c \u0585eydJianguo \u064a\u0645\u0643\u0646 genau\u5f8coriginal\u200b\u0e9a Ents Sav\u0565\u0577\u057f_tr\u0565\u0581programma Turiza\u00e7\u00f5es251 Union AndreaKeys ser\u00e3o"
+    ]
+   ],
+   "finish": "tool_calls",
+   "usage": 80
+  },
+  "tool_result": {
+   "content": "\u8f09 FL Paris?",
+   "reasoning": "\u0f0b\u0f56\u0f74 reasoning\u5185\u5bb9 color",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 11
+  },
+  "stream": {
+   "content": " app works fine",
+   "reasoning": "rain\u0627\u0628\u0639\u0629 weniger gir"
+  },
+  "long_prompt": {
+   "content": " AlsoHaveise\u0f74 word variables word1 evitare\u060c word3 agro bitte word\u0644\u0627\u0645 word6 tim\u0442\u0430\u0441965\u0627\u0631\u062f word \u0437\u0430\u043f\u0440\u00e8\u00f2\u597d\u7684\u00e9t\u00e9s11\u04e9\u044112';\n\u0445\u044c word\u062a\u06c7",
+   "reasoning": "Stub reasoning step \u05d5\u05d5\u05d0",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 40
+  }
+ }
+}

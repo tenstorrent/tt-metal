@@ -1,0 +1,78 @@
+{
+ "summary": {
+  "mode": "topk",
+  "sampling": {
+   "temperature": 0.7,
+   "top_k": 20,
+   "top_p": 0.95,
+   "seed": 11
+  },
+  "seconds": 5.3,
+  "stats_delta": {
+   "decode_steps": 200,
+   "host_sampled": 0,
+   "device_sampled": 200,
+   "device_grammar_steps": 192,
+   "prefill_sampled_steps": 14,
+   "prefill_host": 0,
+   "prefill_device": 14,
+   "prefill_device_grammar": 14
+  },
+  "decode_host_share": 0.0,
+  "prefill_host_share": 0.0,
+  "repeat_identical": true
+ },
+ "outputs": {
+  "think_high": {
+   "content": " equivalent three primary colors\u056b\u0576\u0579",
+   "reasoning": " KM reasoning step227",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 12
+  },
+  "think_low": {
+   "content": " the quickilidade \u0ca8\u0cbf\u0cb0",
+   "reasoning": "Stub\u8bdd\u6846 hate\u529f",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 11
+  },
+  "system": {
+   "content": "What is 17\u06b3\u58d5\u102b reality",
+   "reasoning": "Stub\u064a\u0649ici.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 15
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": "Stub reasoning step\u0642\u062a\u0649",
+   "tool_calls": [
+    [
+     "get_\u0ccd\u0cb8",
+     "{\"city\": \"stub\"}"
+    ]
+   ],
+   "finish": "tool_calls",
+   "usage": 19
+  },
+  "tool_result": {
+   "content": "Weather in Paris?",
+   "reasoning": "Stub reasoning step.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 11
+  },
+  "stream": {
+   "content": " streaming works fine",
+   "reasoning": "Stub reasoningl\u00e9\u0563\u0561\u0575\u056b\u0576"
+  },
+  "long_prompt": {
+   "content": "Summariser\u00f3 word0 word1 word2 word3 word4 \u0648\u0639\u0644\u06495 word6 word \u043a\u0430\u043b\u0434\u044b word8 word9 word10 word11 word12 word13 word14",
+   "reasoning": "Stub reasoning step.",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 40
+  }
+ }
+}

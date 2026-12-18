@@ -69,10 +69,12 @@ Check `Applied TT_MODEL_CLASS_OVERRIDES` in the server log (all processes).
    `device=False` on every step; with both parsers removed `device=True`. Options: (a) implement device grammar in the real sampler (bitmask over 262144 ids);
    (b) write own thinking/tool parsers registered with `--reasoning-parser-plugin` that need no grammar (must set `skip_special_tokens=False` and parse token ids);
    (c) accept host sampling and make the readback cheap (compact/selective readback capabilities).
+   **Resolved by (a)**, extended to prefill: see "Device sampling under the card setup".
 3. **min_p=0.005 (the card's recipe) forces host sampling** for the whole step (`has_active_logitsprocs`: `MinPLogitsProcessor` with `min_p_count`), and an unset `top_k`
    with temperature > 0 does too (device sampler bound `max_device_top_k` = 32). `DEVICE_TOP_K=32` handles the second; min_p has no device path in the plugin
    (`TTSamplingParams` has no min_p field). To put the card recipe on the device the sampler, `TTSamplingParams` and `check_perform_device_sampling` all need min_p,
    or the recipe is served as top_k=32 / min_p dropped and the difference recorded (probability mass of the cut ranks, vllm-serving skill).
+   **min_p resolved** (device min_p, plugin `supports_device_min_p`); unset top_k still needs `DEVICE_TOP_K=32` (see "Device sampling under the card setup").
 4. `min_tokens` also forces host sampling (host-only logits processor); `served_bench.py` therefore uses `ignore_eos`, never `min_tokens`.
 5. Prefix caching: hybrid GDP state cannot be rebuilt from KV blocks; declare `supports_prefix_caching` only with model-owned state snapshots (and
    `prefix_cache_recurrent_state_in_model: True`, see MODEL_CAPABILITIES.md) and prove cold == warm with `served_probe.py session`.
@@ -146,3 +148,91 @@ applied by vLLM (the real model must be checked on the real adapter). Pass: n, m
 temperature 0 / top_k 1 / top_p 0.01. Probes: determinism (10 concurrent, staggered), batched == solo (10), session reuse == cold (prefix caching off, so trivial) all PASS.
 `results/stub_nemochonk_api_report.json` has the per-test result. Stub numbers (7 ms/token, CPU) are meaningless for speed.
 Host share on the stub: with parsers on, 100% of steps host-sampled (grammar); without parsers, device-sampled whenever top_k in 1..32.
+
+## Device sampling under the card setup (2026-12-18, serving-sampling)
+Goal: with `--reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice` and the card recipe
+(temperature 1.0 / top_p 1.0 / min_p 0.005), every prefill and decode step sampled on device with vLLM's host semantics.
+Before: 100% of decode steps host-sampled on the real model (125/125, `stats_smoke.json`, job `smoke1`).
+
+**Decision (item 1): implement the device-grammar contract, not our own parsers.** The mistral parsers' grammar is a real
+sampling constraint, not only a parsing aid. Rendered for this tokenizer (`get_lark_from_jinja`, auto tool choice):
+`body: think? (content | fcalls)`, `think: <[34]> content <[35]>`, `fcalls: content? (<[9]> /.+/ <[32]> %json{"type":"object"})+`,
+`content: /(.|\n)+/`. Regex lexemes never match special tokens, so the mask forbids `[INST]`, `<pad>`, a second `[THINK]`,
+a `[/THINK]` outside the think block and EOS before any content, and it forces tool arguments to be a JSON object (and, with
+named / required tool choice or `response_format`, the schema). Parsers without a grammar would sample a different
+distribution whenever the model puts mass on those tokens, so their outputs cannot be identical by construction. The
+contract keeps vLLM's parsing and grammar unchanged and moves only the mask application onto the chip. The plugin contract
+covers decode only (structured prefill stays on the host), so it was extended to the final prefill chunk (plugin commit
+`8b578be`, documented in the plugin's DEVICE_GRAMMAR_CONTRACT.md section 4b and MODEL_CAPABILITIES.md).
+
+**What was built**
+* `models/common/sampling/tt_sampling.py` (commit `5a7f4920cf5`): `enable_min_p()`, `reset_params(min_p=)`, and `_apply_min_p` on the
+  gathered candidates: keep `logit - max >= T ln(min_p)` (vLLM `MinPLogitsProcessor`: after temperature, `p >= min_p * p_max`, needs no
+  normaliser). The cut is computed in fp32 on the SFPU. Offsets live in a persistent per-row tensor (trace-safe; -1e30 = off). The existing
+  grammar path (`enable_device_grammar` / `update_grammar_bitmask`, the mask applied to the full logits before top-k) is used as is.
+  The tt_transformers `SamplingGenerator` does not pass min_p yet; this model uses `TTSampling` directly.
+* `tt/generator.py`: allocates the min_p and grammar buffers with the sampler (before any trace); a third trace (grammar-on sampler
+  step); the forward is split from sampling (`forward_decode` / `sample_decode(grammar=)`); `update_grammar(mask, slots=)` (prefill rows
+  are mapped to their slots); `sample_prefill(grammar=)`.
+* `tt/generator_vllm.py`: capabilities `supports_device_grammar`, `supports_device_grammar_prefill`, `supports_device_min_p`.
+  Deferred decode (`decode_forward(defer_device_sampling=True)` returns one opaque payload; `sample_deferred_decode` applies the captured
+  sampling reload, the mask and the sampler trace) and deferred final-prefill sampling (`sample_deferred_prefill`). One pending payload,
+  validation before any state change, logprobs rejected, failure latch. Stats now cover prefill too, and the file is written every step.
+  `NEMOCHONK_MINP_PROBE` records the min_p mass beyond rank 32 for host-read logits.
+* Plugin (`vllm-tt-plugin` commit `8b578be`): `TTSamplingParams.min_p` (input batch, condense, padded decode, slice);
+  `supports_device_min_p` makes an active min_p device-eligible (other host-only processors still route to the host); deferred structured
+  prefill (`prefill_forward(defer_device_sampling=True)`, then `sample_deferred_prefill` with the mask in prefill row order).
+  Host suite: the same 9 pre-existing failures as the base (`test_structured_decode_submits_next_forward_before_readback`, two
+  `test_sample_time_grammar` tests; they fail identically without these changes); 2533 pass; 15 new tests pass.
+* Stub (`stub_adapter.py`) mirrors the device: `device_candidates()` = grammar mask, top-32 candidates, min_p, top-k, temperature,
+  top-p; the same deferred contract. `STUB_DEVICE_GRAMMAR=0` / `STUB_DEVICE_MIN_P=0` restore the old host routing for A/B runs.
+  `STUB_LEAK=1` makes echo scripts try to emit `[INST]`, `[SYSTEM_PROMPT]` and `<pad>` mid-content.
+* `serve.sh` imports the snapjob snapshot (`$SNAP`) instead of the live tree inside device jobs. `smoke_real.sh sampling` mode;
+  `card_sampling_check.py`; `check_sampler_semantics.py`; `tests/test_sampler_card.py`.
+
+**What min_p means with the device's top-32 bound.** The device draws from the 32 best candidates (after the grammar mask). min_p is
+exact on them, since the cut is relative to the maximum. Device = vLLM exactly when (a) the request has `top_k <= 32` (explicit, or the
+server default `DEVICE_TOP_K=32`; the host then truncates to the same k) or (b) top_k is unset and at most 32 tokens pass min_p. An
+unset top_k with temperature > 0 is still routed to the host unless the server sets `DEVICE_TOP_K=32` (vLLM semantics are kept by default).
+**Measured on real logits** (job `sampling_real`, interim decode, card recipe host-sampled with `NEMOCHONK_MINP_PROBE`; 295 rows = 7 prompt
+ends + 288 decode rows of reasoning text, T=1): min_p=0.005 survivors max 26, median 3. In no row did more than 32 tokens pass min_p, so
+**the mass of the min_p distribution beyond rank 32 was 0 in every row**: top-32 + min_p equals vLLM's min_p on this sample. Without min_p,
+the full-softmax mass beyond rank 32 is mean 4.4e-4, p99 4.6e-3, max 7.1e-2 (what `DEVICE_TOP_K=32` alone would change). Small sample:
+re-measure on eval traffic.
+
+**Known remaining difference (existing, unchanged by this work): top-k ties.** vLLM's `apply_top_k_top_p` keeps every token tied with the
+k-th value; `ttnn.sampling` keeps exactly k. With bf16 logits, ties at the cut happen. On synthetic bf16 logits, 149 of 800 cases had a tie
+among the top k+1 (mean total variation 1.7e-2). The real logits are peaked (median p_max 0.89), so the effect is smaller there but not
+measured. Greedy uses the lowest-index tie-break on both sides.
+
+**Evidence**
+| check | where | result |
+|---|---|---|
+| semantics, host-only: device distribution vs vLLM's own host functions (grammar, temperature, `MinPLogitsProcessor`, `apply_top_k_top_p`) | `check_sampler_semantics.py`, `results/sampler_semantics.txt` | 531 tie-free cases (greedy or top_k <= 32, masks of density 1 / 0.5 / 0.01, min_p 0 to 0.2, T 0.6 to 1.3, top_p) match to TV 8e-8. Unset top_k reported separately |
+| device sampler on the 1x4 ring (QB2Sampling, 262144 vocab), eager and traced | `tests/test_sampler_card.py`, `results/sampling/real_0806/sampler_card.txt` | 35/35: min_p boundaries (T=1 and T=2), mask across all 4 vocab shards, mask + min_p, greedy, frequencies vs the host distribution within 2.2 sigma (n=192 per config), traced replay picks up a new mask |
+| stub, both parsers, `DEVICE_TOP_K=32`: chat traffic (reasoning high/low, system, tool call, tool result, streamed, ~4K-token chunked prompt), staggered, x2 | `card_sampling_check.py`, `results/sampling/stub1_*.json` | decode host_share 0 and prefill host 0 in modes temp0 (163 decode / 11 prefill steps), topk (200/14), card (234/14), card_k32 (266/14); greedy and seeded repeats identical |
+| stub, card recipe as server default (`GEN_CONFIG`, requests carry no sampling fields) | `results/sampling/stub3_default.json` | 219 decode / 9 prefill steps, all device |
+| stub greedy identity: device grammar vs the old host-grammar path (`STUB_DEVICE_GRAMMAR=0`) | `stub2_temp0_hostpath.json` vs `stub1_temp0.json` | 7/7 outputs identical (host path: 156/156 decode and 9/9 prefill on the host) |
+| stub grammar actually acting (`STUB_LEAK=1`): device grammar vs host grammar vs no parsers | `leak_temp0_8333/8334/8335.json` | device == host on 7/7; both differ from the no-grammar run (forbidden tokens replaced by the next allowed one) |
+| API tests (tt-inference-server 22), stub, both parsers | `results/sampling/api_stub_parameter_report.json` | 13 pass / 9 fail: the same 9 `test_penalties` as before (stub has no repetition to penalise). Penalties and logprobs tests are host-sampled by design (no device penalties; no logprobs under grammar) |
+| served probes (completions, no grammar): determinism, batched == solo, session | `served_probe.py all` | PASS; 5705 decode + 40 prefill steps, all device |
+| **real model**, job `sampling_real` (log `runs/nemochonk-claude/joblogs/sampling_real.20261218T075626Z.log`, commit 811d6617364, `NEMOCHONK_INTERIM_DECODE=1`, prefix caching off) | `results/sampling/real_0806/` | smoke A (T=0) "391", smoke B (T=0.7, top_k 20) coherent; temp0 52 decode / 8 prefill steps, topk 27/5, card_k32 27/5: **host_share 0, prefill host 0, all with grammar**; temp0 x2 identical. The card recipe with unset top_k (probe run) is host-sampled by design: 50/50 |
+
+**Hours (estimate / actual), 2026-12-18 07:18 to 08:20 UTC**
+| item | estimate | actual |
+|---|---|---|
+| 1 grammar: read, decide, adapter contract (decode + prefill), plugin prefill extension | 3.0 h | 0.4 h |
+| 2 min_p: TTSampling, adapter, plugin routing + tests | 2.0 h | 0.25 h |
+| 3 prove: stub emulation, semantics check, stub runs, API tests, probes, device test, real smoke (7 min on the boards, 10 min queue) | 2.5 h | 0.4 h |
+
+**Remaining (estimates)**
+* Product (traced) decode: re-run `smoke_real.sh sampling` without `NEMOCHONK_INTERIM_DECODE` once DecodeStep serves. This exercises
+  the grammar-on sample trace and the min_p ops inside the trace on the real model (only the eager sampler + the isolated traced test ran) (0.3 h).
+* Re-run the min_p probe on eval traffic (GPQA / SWE replies, long reasoning) to firm up "0 mass beyond 32" (0.3 h, rides on an eval).
+* Prefix caching + device grammar together (this run had prefix caching off) (0.2 h, part of the prefix check).
+* Decide whether to serve the card recipe with `DEVICE_TOP_K=32` (exact whenever <= 32 tokens pass min_p, which held in every measured row)
+  or keep host sampling for unset top_k. Alternative: a plugin capability that routes "unset top_k + min_p" rows to the device (1 h).
+* Top-k ties at the cut (ttnn.sampling keeps exactly k): measure on real logits; a fix needs a sampling-kernel change (2-4 h).
+* Penalties remain host-only (`supports_device_penalties: False`); logprobs under grammar are host-only by plugin contract.
+* Incident: at 07:26 a host-side check imported vLLM with the TT plugin enabled, which imported the real `ttnn` (no device opened, nothing
+  run). Later host checks used `VLLM_PLUGINS=` and `serving/fake_ttnn`.

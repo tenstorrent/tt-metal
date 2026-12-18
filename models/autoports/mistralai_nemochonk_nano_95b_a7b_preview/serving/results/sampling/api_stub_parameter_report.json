@@ -1,0 +1,202 @@
+{
+  "endpoint_url": "http://127.0.0.1:8331/v1/chat/completions",
+  "model_name": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+  "model_impl": "unknown-impl",
+  "task_name": "vllm_chat_completions",
+  "results": {
+    "test_n": [
+      {
+        "test_start_ts": "2026-12-18T07:46:19.437704",
+        "test_end_ts": "2026-12-18T07:46:19.781913",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_n[2]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_n[2]"
+      },
+      {
+        "test_start_ts": "2026-12-18T07:46:19.782310",
+        "test_end_ts": "2026-12-18T07:46:20.227417",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_n[3]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_n[3]"
+      }
+    ],
+    "test_max_tokens": [
+      {
+        "test_start_ts": "2026-12-18T07:46:20.227880",
+        "test_end_ts": "2026-12-18T07:46:20.440140",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_max_tokens[5]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_max_tokens[5]"
+      },
+      {
+        "test_start_ts": "2026-12-18T07:46:20.440524",
+        "test_end_ts": "2026-12-18T07:46:20.680736",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_max_tokens[10]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_max_tokens[10]"
+      }
+    ],
+    "test_stop": [
+      {
+        "test_start_ts": "2026-12-18T07:46:20.681101",
+        "test_end_ts": "2026-12-18T07:46:21.001110",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_stop[stop_seq0]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_stop[stop_seq0]"
+      },
+      {
+        "test_start_ts": "2026-12-18T07:46:21.001441",
+        "test_end_ts": "2026-12-18T07:46:21.305904",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_stop[stop_seq1]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_stop[stop_seq1]"
+      }
+    ],
+    "test_seed_reproducibility": [
+      {
+        "test_start_ts": "2026-12-18T07:46:21.306245",
+        "test_end_ts": "2026-12-18T07:46:21.892004",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_seed_reproducibility",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_seed_reproducibility"
+      }
+    ],
+    "test_coherence_verbatim_echo": [
+      {
+        "test_start_ts": "2026-12-18T07:46:21.892364",
+        "test_end_ts": "2026-12-18T07:46:22.181018",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_coherence_verbatim_echo",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_coherence_verbatim_echo"
+      }
+    ],
+    "test_non_uniform_seeding": [
+      {
+        "test_start_ts": "2026-12-18T07:46:22.181452",
+        "test_end_ts": "2026-12-18T07:46:27.667341",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_non_uniform_seeding",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_non_uniform_seeding"
+      }
+    ],
+    "test_logprobs": [
+      {
+        "test_start_ts": "2026-12-18T07:46:27.667884",
+        "test_end_ts": "2026-12-18T07:46:28.395945",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_logprobs",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_logprobs"
+      }
+    ],
+    "test_determinism_parameters": [
+      {
+        "test_start_ts": "2026-12-18T07:46:28.396638",
+        "test_end_ts": "2026-12-18T07:46:29.479423",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_determinism_parameters[temperature-0.0]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_determinism_parameters[temperature-0.0]"
+      },
+      {
+        "test_start_ts": "2026-12-18T07:46:29.480784",
+        "test_end_ts": "2026-12-18T07:46:30.883381",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_determinism_parameters[top_k-1]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_determinism_parameters[top_k-1]"
+      },
+      {
+        "test_start_ts": "2026-12-18T07:46:30.883758",
+        "test_end_ts": "2026-12-18T07:46:31.847407",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_determinism_parameters[top_p-0.01]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_determinism_parameters[top_p-0.01]"
+      }
+    ],
+    "test_penalties": [
+      {
+        "test_start_ts": "2026-12-18T07:46:31.847742",
+        "test_end_ts": "2026-12-18T07:46:33.644181",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[presence_penalty-1.2-repeat_trap-messages0]",
+        "status": "failed",
+        "message": "Traceback:\nAssertionError: Test failed: presence_penalty=1.2 on repeat_trap: the penalty had no effect: every seed's output is identical to its baseline:\n    seed 1234: baseline 'Write a very repetitive story.' | penalized 'Write a very repetitive story.'\n    seed 1: baseline 'Write a very repetitive story.' | penalized 'Write a very repetitive story.'\n    seed 2: baseline 'Write a very repetitive story.' | penalized 'Write a very repetitive story.'\n    seed 3: baseline 'Write a very repetitive story.' | penalized 'Write a very repetitive story.'\n    seed 4: baseline 'Write a very repetitive story.' | penalized 'Write a very repetitive story.'\nassert \"the penalty had no effect: every seed's output is identical to its baseline:\\n  seed 1234: baseline 'Write a very rep...y repetitive story.'\\n  seed 4: baseline 'Write a very repetitive story.' | penalized 'Write a very repetitive story.'\" is None",
+        "test_node_name": "test_penalties[presence_penalty-1.2-repeat_trap-messages0]"
+      },
+      {
+        "test_start_ts": "2026-12-18T07:46:33.644469",
+        "test_end_ts": "2026-12-18T07:46:35.695274",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[presence_penalty-1.2-natural_repetition-messages1]",
+        "status": "failed",
+        "message": "Traceback:\nAssertionError: Test failed: presence_penalty=1.2 on natural_repetition: the penalty had no effect: every seed's output is identical to its baseline:\n    seed 1234: baseline 'Write a paragraph about bananas using simple language.' | penalized 'Write a paragraph about bananas using simple language.'\n    seed 1: baseline 'Write a paragraph about bananas using simple language.' | penalized 'Write a paragraph about bananas using simple language.'\n    seed 2: baseline 'Write a paragraph about bananas using simple language.' | penalized 'Write a paragraph about bananas using simple language.'\n    seed 3: baseline 'Write a paragraph about bananas using simple language.' | penalized 'Write a paragraph about bananas using simple language.'\n    seed 4: baseline 'Write a paragraph about bananas using simple language.' | penalized 'Write a paragraph about bananas using simple language.'\nassert \"the penalty had no effect: every seed's output is identical to its baseline:\\n  seed 1234: baseline 'Write a paragrap...a paragraph about bananas using simple language.' | penalized 'Write a paragraph about bananas using simple language.'\" is None",
+        "test_node_name": "test_penalties[presence_penalty-1.2-natural_repetition-messages1]"
+      },
+      {
+        "test_start_ts": "2026-12-18T07:46:35.695583",
+        "test_end_ts": "2026-12-18T07:46:38.269344",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[presence_penalty-1.2-semantic_repetition-messages2]",
+        "status": "failed",
+        "message": "Traceback:\nAssertionError: Test failed: presence_penalty=1.2 on semantic_repetition: the penalty had no effect: every seed's output is identical to its baseline:\n    seed 1234: baseline 'Write a creative story about a dragon named Blaze.' | penalized 'Write a creative story about a dragon named Blaze.'\n    seed 1: baseline 'Write a creative story about a dragon named Blaze.' | penalized 'Write a creative story about a dragon named Blaze.'\n    seed 2: baseline 'Write a creative story about a dragon named Blaze.' | penalized 'Write a creative story about a dragon named Blaze.'\n    seed 3: baseline 'Write a creative story about a dragon named Blaze.' | penalized 'Write a creative story about a dragon named Blaze.'\n    seed 4: baseline 'Write a creative story about a dragon named Blaze.' | penalized 'Write a creative story about a dragon named Blaze.'\nassert \"the penalty had no effect: every seed's output is identical to its baseline:\\n  seed 1234: baseline 'Write a creative... 'Write a creative story about a dragon named Blaze.' | penalized 'Write a creative story about a dragon named Blaze.'\" is None",
+        "test_node_name": "test_penalties[presence_penalty-1.2-semantic_repetition-messages2]"
+      },
+      {
+        "test_start_ts": "2026-12-18T07:46:38.269826",
+        "test_end_ts": "2026-12-18T07:46:40.368701",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[frequency_penalty-1.2-repeat_trap-messages0]",
+        "status": "failed",
+        "message": "Traceback:\nAssertionError: Test failed: frequency_penalty=1.2 on repeat_trap: the penalty had no effect: every seed's output is identical to its baseline:\n    seed 1234: baseline 'Write a very repetitive story.' | penalized 'Write a very repetitive story.'\n    seed 1: baseline 'Write a very repetitive story.' | penalized 'Write a very repetitive story.'\n    seed 2: baseline 'Write a very repetitive story.' | penalized 'Write a very repetitive story.'\n    seed 3: baseline 'Write a very repetitive story.' | penalized 'Write a very repetitive story.'\n    seed 4: baseline 'Write a very repetitive story.' | penalized 'Write a very repetitive story.'\nassert \"the penalty had no effect: every seed's output is identical to its baseline:\\n  seed 1234: baseline 'Write a very rep...y repetitive story.'\\n  seed 4: baseline 'Write a very repetitive story.' | penalized 'Write a very repetitive story.'\" is None",
+        "test_node_name": "test_penalties[frequency_penalty-1.2-repeat_trap-messages0]"
+      },
+      {
+        "test_start_ts": "2026-12-18T07:46:40.369039",
+        "test_end_ts": "2026-12-18T07:46:43.828261",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[frequency_penalty-1.2-natural_repetition-messages1]",
+        "status": "failed",
+        "message": "Traceback:\nAssertionError: Test failed: frequency_penalty=1.2 on natural_repetition: the penalty had no effect: every seed's output is identical to its baseline:\n    seed 1234: baseline 'Write a paragraph about bananas using simple language.' | penalized 'Write a paragraph about bananas using simple language.'\n    seed 1: baseline 'Write a paragraph about bananas using simple language.' | penalized 'Write a paragraph about bananas using simple language.'\n    seed 2: baseline 'Write a paragraph about bananas using simple language.' | penalized 'Write a paragraph about bananas using simple language.'\n    seed 3: baseline 'Write a paragraph about bananas using simple language.' | penalized 'Write a paragraph about bananas using simple language.'\n    seed 4: baseline 'Write a paragraph about bananas using simple language.' | penalized 'Write a paragraph about bananas using simple language.'\nassert \"the penalty had no effect: every seed's output is identical to its baseline:\\n  seed 1234: baseline 'Write a paragrap...a paragraph about bananas using simple language.' | penalized 'Write a paragraph about bananas using simple language.'\" is None",
+        "test_node_name": "test_penalties[frequency_penalty-1.2-natural_repetition-messages1]"
+      },
+      {
+        "test_start_ts": "2026-12-18T07:46:43.828718",
+        "test_end_ts": "2026-12-18T07:46:47.514639",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[frequency_penalty-1.2-semantic_repetition-messages2]",
+        "status": "failed",
+        "message": "Traceback:\nAssertionError: Test failed: frequency_penalty=1.2 on semantic_repetition: the penalty had no effect: every seed's output is identical to its baseline:\n    seed 1234: baseline 'Write a creative story about a dragon named Blaze.' | penalized 'Write a creative story about a dragon named Blaze.'\n    seed 1: baseline 'Write a creative story about a dragon named Blaze.' | penalized 'Write a creative story about a dragon named Blaze.'\n    seed 2: baseline 'Write a creative story about a dragon named Blaze.' | penalized 'Write a creative story about a dragon named Blaze.'\n    seed 3: baseline 'Write a creative story about a dragon named Blaze.' | penalized 'Write a creative story about a dragon named Blaze.'\n    seed 4: baseline 'Write a creative story about a dragon named Blaze.' | penalized 'Write a creative story about a dragon named Blaze.'\nassert \"the penalty had no effect: every seed's output is identical to its baseline:\\n  seed 1234: baseline 'Write a creative... 'Write a creative story about a dragon named Blaze.' | penalized 'Write a creative story about a dragon named Blaze.'\" is None",
+        "test_node_name": "test_penalties[frequency_penalty-1.2-semantic_repetition-messages2]"
+      },
+      {
+        "test_start_ts": "2026-12-18T07:46:47.515185",
+        "test_end_ts": "2026-12-18T07:46:49.894853",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[repetition_penalty-1.5-repeat_trap-messages0]",
+        "status": "failed",
+        "message": "Traceback:\nAssertionError: Test failed: repetition_penalty=1.5 on repeat_trap: repetition_penalty did not increase diversity: mean unique ratio 1.0000 -> 1.0000 (seed 1234: unique ratio 1.0000 -> 1.0000, top-word share 0.2000 -> 0.2000; seed 1: unique ratio 1.0000 -> 1.0000, top-word share 0.2000 -> 0.2000; seed 2: unique ratio 1.0000 -> 1.0000, top-word share 0.2000 -> 0.2000; seed 3: unique ratio 1.0000 -> 1.0000, top-word share 0.2000 -> 0.2000; seed 4: unique ratio 1.0000 -> 1.0000, top-word share 0.2000 -> 0.2000)\n    seed 1234: baseline 'Write a very repetitive story.' | penalized 'Write a very repetitive story.'\n    seed 1: baseline 'Write a very repetitive story.' | penalized 'Write a very repetitive story.'\n    seed 2: baseline 'Write a very repetitive story.' | penalized 'Write a very repetitive story.'\n    seed 3: baseline 'Write a very repetitive story.' | penalized 'Write a very repetitive story.'\n    seed 4: baseline 'Write a very repetitive story.' | penalized 'Write a very repetitive storyNF'\nassert \"repetition_penalty did not increase diversity: mean unique ratio 1.0000 -> 1.0000 (seed 1234: unique ratio 1.0000 -> ... repetitive story.'\\n  seed 4: baseline 'Write a very repetitive story.' | penalized 'Write a very repetitive storyNF'\" is None",
+        "test_node_name": "test_penalties[repetition_penalty-1.5-repeat_trap-messages0]"
+      },
+      {
+        "test_start_ts": "2026-12-18T07:46:49.895180",
+        "test_end_ts": "2026-12-18T07:46:52.496139",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[repetition_penalty-1.5-natural_repetition-messages1]",
+        "status": "failed",
+        "message": "Traceback:\nAssertionError: Test failed: repetition_penalty=1.5 on natural_repetition: the penalty had no effect: every seed's output is identical to its baseline:\n    seed 1234: baseline 'Write a paragraph about bananas using simple language.' | penalized 'Write a paragraph about bananas using simple language.'\n    seed 1: baseline 'Write a paragraph about bananas using simple language.' | penalized 'Write a paragraph about bananas using simple language.'\n    seed 2: baseline 'Write a paragraph about bananas using simple language.' | penalized 'Write a paragraph about bananas using simple language.'\n    seed 3: baseline 'Write a paragraph about bananas using simple language.' | penalized 'Write a paragraph about bananas using simple language.'\n    seed 4: baseline 'Write a paragraph about bananas using simple language.' | penalized 'Write a paragraph about bananas using simple language.'\nassert \"the penalty had no effect: every seed's output is identical to its baseline:\\n  seed 1234: baseline 'Write a paragrap...a paragraph about bananas using simple language.' | penalized 'Write a paragraph about bananas using simple language.'\" is None",
+        "test_node_name": "test_penalties[repetition_penalty-1.5-natural_repetition-messages1]"
+      },
+      {
+        "test_start_ts": "2026-12-18T07:46:52.496523",
+        "test_end_ts": "2026-12-18T07:46:55.266300",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[repetition_penalty-1.5-semantic_repetition-messages2]",
+        "status": "failed",
+        "message": "Traceback:\nAssertionError: Test failed: repetition_penalty=1.5 on semantic_repetition: repetition_penalty did not increase diversity: mean unique ratio 0.8889 -> 0.8883 (seed 1234: unique ratio 0.8889 -> 0.8889, top-word share 0.2222 -> 0.2222; seed 1: unique ratio 0.8889 -> 0.8750, top-word share 0.2222 -> 0.2500; seed 2: unique ratio 0.8889 -> 0.8889, top-word share 0.2222 -> 0.2222; seed 3: unique ratio 0.8889 -> 0.8889, top-word share 0.2222 -> 0.2222; seed 4: unique ratio 0.8889 -> 0.9000, top-word share 0.2222 -> 0.2000)\n    seed 1234: baseline 'Write a creative story about a dragon named Blaze.' | penalized 'Write a creative story about a dragon named Blaze.'\n    seed 1: baseline 'Write a creative story about a dragon named Blaze.' | penalized 'Write a creative story about a dragon namedentalze.'\n    seed 2: baseline 'Write a creative story about a dragon named Blaze.' | penalized 'Write a creative story about a dragon named Blaze.'\n    seed 3: baseline 'Write a creative story about a dragon named Blaze.' | penalized 'Write a creative story about a dragon named Blaze.'\n    seed 4: baseline 'Write a creative story about a dragon named Blaze.' | penalized 'Write a creative story about a dragon named Bla Fact.'\nassert \"repetition_penalty did not increase diversity: mean unique ratio 0.8889 -> 0.8883 (seed 1234: unique ratio 0.8889 -> ...rite a creative story about a dragon named Blaze.' | penalized 'Write a creative story about a dragon named Bla Fact.'\" is None",
+        "test_node_name": "test_penalties[repetition_penalty-1.5-semantic_repetition-messages2]"
+      }
+    ]
+  }
+}
