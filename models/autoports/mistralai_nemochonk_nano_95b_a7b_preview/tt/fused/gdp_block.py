@@ -26,37 +26,29 @@ PROJ_TILES = 145  # 4640 / 32
 WO_K = 384  # 6 local heads x 64
 
 
-def line_cells(free, n_lines, length, grid):
-    """`n_lines` disjoint straight lines of `length` free cells (along rows first, then columns)."""
+def rect_cells(free, n, area, grid):
+    """`n` disjoint free rectangles of `area` cells (lines first, then the squarest shapes): [[(x, y), ...], ...]."""
     free = set(free)
-    lines = []
-    for y in range(grid.y):
-        x = 0
-        while x + length <= grid.x and len(lines) < n_lines:
-            cells = [(x + i, y) for i in range(length)]
-            if all(c in free for c in cells):
-                lines.append(cells)
-                free.difference_update(cells)
-                x += length
-            else:
-                x += 1
-    for x in range(grid.x):
-        y = 0
-        while y + length <= grid.y and len(lines) < n_lines:
-            cells = [(x, y + i) for i in range(length)]
-            if all(c in free for c in cells):
-                lines.append(cells)
-                free.difference_update(cells)
-                y += length
-            else:
-                y += 1
-    if len(lines) < n_lines:
-        raise RuntimeError(f"no room for {n_lines} lines of {length} cores")
-    return lines
+    shapes = sorted({(w, area // w) for w in range(1, area + 1) if area % w == 0},
+                    key=lambda s: (min(s) != 1, -max(s) if min(s) == 1 else abs(s[0] - s[1]), -s[0]))
+    out = []
+    for w, h in shapes:
+        for y0 in range(grid.y - h + 1):
+            for x0 in range(grid.x - w + 1):
+                if len(out) == n:
+                    return out
+                cells = [(x, y) for y in range(y0, y0 + h) for x in range(x0, x0 + w)]
+                if all(c in free for c in cells):
+                    out.append(cells)
+                    free.difference_update(cells)
+    if len(out) < n:
+        raise RuntimeError(f"no room for {n} rectangles of {area} cores")
+    return out
 
 
 def gdp_placement(mesh, B, upc, taken):
-    """{(h, g): core}: the cores of (head h, row tile rt) on one straight line of free cells (one multicast each)."""
+    """{(h, g): core}: the cores of (head h, row tile rt) on one free rectangle (a line where possible): one multicast
+    per (head, row tile) for every projection run."""
     from ..gdp import decode as gd
 
     R, RT = rows_for(B)
@@ -67,7 +59,7 @@ def gdp_placement(mesh, B, upc, taken):
     for rt in range(RT):
         users = min(R, B - rt * R)
         L = (users + upc - 1) // upc
-        lines = line_cells(free, gd.H_LOCAL, L, grid)
+        lines = rect_cells(free, gd.H_LOCAL, L, grid)
         for h, cells in enumerate(lines):
             for i, (x, y) in enumerate(cells):
                 out[(h, g0 + i)] = ttnn.CoreCoord(x, y)
