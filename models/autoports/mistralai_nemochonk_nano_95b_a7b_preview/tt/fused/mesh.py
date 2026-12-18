@@ -9,9 +9,26 @@ TP = 4
 MESH_SHAPE = (1, TP)
 
 
+# Blackhole Tensix L1: 1536 KB; the default unreserved region starts at align64(MEM_MAP_END 41888 + 69 KB kernel-config
+# ring) = 112576, so the default worker L1 is 1460288 B. A smaller worker L1 enlarges the kernel-config ring, which
+# lets the dispatcher write the next program's binaries and runtime args while the current one runs (hardware.md:
+# program gap ~0.5 us with the ring enlarged by 32 KB, 6-24 us with the default ring).
+BH_DEFAULT_WORKER_L1 = 1460288
+
+
+def worker_l1_for(extra_config_kb: int) -> int:
+    return BH_DEFAULT_WORKER_L1 - extra_config_kb * 1024
+
+
 def open_mesh(trace_region_size: int = 400_000_000, l1_small_size: int = 0, worker_l1_size: int | None = None):
-    """The model's mesh (tt/common.py: FABRIC_1D_RING, 8 KB packets): fused programs share the process with it."""
+    """The model's mesh (tt/common.py: FABRIC_1D_RING, 8 KB packets): fused programs share the process with it.
+    NCF_KCFG_EXTRA_KB (env) enlarges the kernel-config ring for experiments."""
+    import os
+
     from ..common import open_mesh as _open
+
+    if worker_l1_size is None and os.environ.get("NCF_KCFG_EXTRA_KB"):
+        worker_l1_size = worker_l1_for(int(os.environ["NCF_KCFG_EXTRA_KB"]))
 
     return _open(trace_region_size=trace_region_size, l1_small_size=l1_small_size, worker_l1_size=worker_l1_size)
 
