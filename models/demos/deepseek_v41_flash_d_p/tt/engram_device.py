@@ -414,8 +414,24 @@ void kernel_main() {
     uint32_t n_items = 0;
     const uint32_t end = hi < valid ? hi : valid;
     if (ok && (lo < end || (DIRECT && history_lo < valid))) {
-        for (uint32_t r = 0; r < SP; ++r) {
-            noc_async_read(ALL.get_noc_addr(r), ids_l1 + r * W * 4, W * 4);
+#if SPLIT
+        // For a page-aligned chunk, Q divides W. Each slot touches just one page
+        // plus at most three preceding IDs. Lane zero also copies a history slice.
+        if (start % W == 0) {
+            const auto page = [&](uint32_t d) { return (start / W + d / W) % SP; };
+            auto fetch = [&](uint32_t r) { noc_async_read(ALL.get_noc_addr(r), ids_l1 + r * W * 4, W * 4); };
+            const uint32_t current = page(lo);
+            const uint32_t previous = lo ? page(lo - 3) : current;
+            fetch(current);
+            if (previous != current) fetch(previous);
+            const uint32_t history = page(history_lo);
+            if (!LANE && history != current && history != previous) fetch(history);
+        } else
+#endif
+        {
+            for (uint32_t r = 0; r < SP; ++r) {
+                noc_async_read(ALL.get_noc_addr(r), ids_l1 + r * W * 4, W * 4);
+            }
         }
         noc_async_read_barrier();
         volatile tt_l1_ptr uint32_t* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids_l1);
