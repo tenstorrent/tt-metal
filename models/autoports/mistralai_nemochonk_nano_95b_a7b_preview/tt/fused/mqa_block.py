@@ -28,6 +28,14 @@ W_SCALE = I_D ** -0.5 * I_H ** -0.5
 I_EPS = 1e-6
 
 
+def mqa_const(mesh):
+    """The MQA stage's constant tiles (part of its io dict)."""
+    from ..mqa.decode import const_tiles
+
+    return ttnn.from_torch(const_tiles(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+
+
 def _box(mesh, cores):
     xs, ys = [c.x for c in cores], [c.y for c in cores]
     box = [ttnn.CoreCoord(x, y) for y in range(min(ys), max(ys) + 1) for x in range(min(xs), max(xs) + 1)]
@@ -135,7 +143,7 @@ class MqaMixer:
         p1.enable_trace()
 
         # ---------------- P2: the MQA stage
-        self.stage = MQADecode(mesh, cache, B, max_ctx, ncores=32, io=io, trace=True)
+        self.stage = MQADecode(mesh, cache, B, max_ctx, ncores=64, io=io, trace=True)  # own program: 64 cores (8x8)
 
         # ---------------- P3: wo
         self.p3 = p3 = FusedProgram(mesh, f"mqa_wo.p{parity}")

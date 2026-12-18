@@ -17,7 +17,7 @@ from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import ckpt
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused import mesh as fmesh
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.hub import D, HubPlan, ResidualState
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.moe_ffn import rect_of
-from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.mqa_block import MqaMixer
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.mqa_block import MqaMixer, mqa_const
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.resident import Landings
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.streamer import (
     GAIN_TOL, dram_bank_cores, gain, round_srcb)
@@ -110,7 +110,7 @@ def main():
         io = dict(q=rm((B, 1024 * TP), ttnn.bfloat16, True), qi=rm((B, 512), ttnn.bfloat16),
                   wi=rm((B, 32), ttnn.bfloat16), kvnew=rm((B, 512), ttnn.bfloat16), kinew=rm((B, 128), ttnn.bfloat16),
                   pos=rm((1, 32), ttnn.int32, data=pos32), pt=rm((B, npt), ttnn.int32, data=ptm),
-                  out=rm((B, 1024 * TP), ttnn.bfloat16, True))
+                  out=rm((B, 1024 * TP), ttnn.bfloat16, True), const=mqa_const(mesh))
         t0 = time.time()
         mx = MqaMixer(mesh, state, land, cache, W, pw, io, max_ctx=npt * BS, gamma=gamma, read_logits=rl.tolist(),
                       placement=placement, ccl_core=ccl, relay_core=relay, parity=0, head="first")

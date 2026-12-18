@@ -21,7 +21,7 @@ from .fused.gdp_block import GdpMixer, gdp_placement
 from .fused.hub import HubPlan, ResidualState, rows_for
 from .fused.lm_head import LMHead
 from .fused.moe_ffn import MoEFFN, MoEWeights, moe_layout
-from .fused.mqa_block import MqaMixer
+from .fused.mqa_block import MqaMixer, mqa_const
 from .fused.program import FusedProgram
 from .fused.resident import Landings
 from .fused.streamer import dram_bank_cores
@@ -198,7 +198,7 @@ class DecodeStep:
                     wi=rm((B, 32), ttnn.bfloat16), kvnew=rm((B, 512), ttnn.bfloat16),
                     kinew=rm((B, 128), ttnn.bfloat16), pos=rm((1, 32), ttnn.int32),
                     pt=page_table if W16 == self.W else rm((B, W16), ttnn.int32),
-                    out=rm((B, 1024 * TP), ttnn.bfloat16, True))
+                    out=rm((B, 1024 * TP), ttnn.bfloat16, True), const=mqa_const(mesh))
 
     # ------------------------------------------------------------------ run
     def __call__(self, tok, pos, page_table, logits):
