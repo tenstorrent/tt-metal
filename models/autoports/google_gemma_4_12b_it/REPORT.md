@@ -29,6 +29,17 @@ ring), program gaps 0.90 ms (sliding↔full binary changes 43–64 µs, same kin
 The short-text failures are a few fragile positions (KL 5–15) that a 0.2% perturbation flips; the CPU bit-exact
 simulation puts the largest share on the bfp8 KV cache. Fix in progress: bf16 KV cache by default.
 
+### Served check and API parameter tests (per commit)
+| commit | served probes (determinism 10 staggered users to 4000 tokens, batched=solo, session reuse, seeds, device sampling) | API parameter suite (tt-inference-server, 22 tests) | failures: class and evidence |
+|---|---|---|---|
+| fused core, 20261218T063810Z run (before 99a0159594d) | determinism FAIL (divergence at tokens 16–196); rest not run | 22/22 fail | not a model defect in the API tests: the server had exited (devjob timeout 900 s after the 697 s probe), all HTTP 500 / connection refused. Determinism: real defect, batch-variant attention (a user's partial-softmax split depended on the other active users) -> fixed in the attention stage (6fbc71e04f6 … 5cc9b5f0e3f, bitwise invariance test) |
+| 3111396516b (real2) | all FAIL with HTTP 500 | 22/22 fail | real defect (served only): the trace allocation tracker refused replay because the decode L1 buffers are re-allocated after each prefill (`Found 3 device buffer(s) still alive before trace replay`); fixed in e0f78535f0c (acknowledged as the traces' own working buffers) |
+| e0f78535f0c (real3, work/serve/real3/20261218T090552Z) | ALL PASS (determinism: no divergence over 10 users, 2 of them 4000 tokens; batched equal; warm session 896/1019 cached, equal to cold; seeds incl. 2^63-1 and -5 repeat; 0 host-sampled steps for card sampling) | 22/22 pass (697 s) | none |
+
+Host-sampled share over the whole real3 server run: 32% of decode steps (6473 of 20190): all from the API suite's
+penalty / logprobs requests, which the device sampler does not cover (plugin falls back to host sampling); the probes
+with card sampling (temperature/top_p/top_k 64, seeds) ran 100% on device.
+
 ## Attempts log (estimated vs actual agent-hours)
 
 | # | Item | Expected gain / goal | Est h | Actual h | Result |
@@ -69,6 +80,7 @@ simulation puts the largest share on the bfp8 KV cache. Fix in progress: bf16 KV
 | P10 | SDPA q chunk per call to fill the grid | −20 ms at 512@32K | 0.4 | 0.4 | 311 → 256 ms |
 | P11 | GELU fused into the gate matmul | −1 ms at 128 | 0.3 | 0.3 | none; kept (accuracy unchanged) |
 | P12 | Sharded RMSNorm probe | −5 ms per prompt | 0.3 | 0.3 | rejected: different reduction order breaks bit-exact resume |
+| P13 | Bank-local small-M matmul (tt/pmm.py: 16 bank-adjacent readers forward weight columns to 94 compute cores, rotating activation multicast; stock compute kernel, so bit-identical to ttnn) | matmuls 41 → ~28 ms at 128 tokens (floor 24.7) | 3 | 6.5 | bit-identical to ttnn at every shape and M (GELU fused too); µs ttnn/pmm at M=128: gate 227/192, down 191/232, 3840×4096 62/108, 3840×2048 54/136, 2048×3840 47/78; at M=512 pmm is slower everywhere (sum over the probe: ttnn 2.49 ms, pmm 3.17 ms). Reads plus forwarding on the reader cores cap near 360 GB/s; credit-ahead made no difference. Writes under transaction ids with per-id barriers hung (bisected), replaced by flush-then-signal. Kept OFF (`GEMMA4_PREFILL_PMM_MAX_M=0`) |
 
 Prefill now (commit 0de3bda9314): 128 tok 69.6 ms, 4096 0.95 s (FPU util 0.36), 32768 9.4 s (0.30), 262144 201.7 s (0.24, earlier build). Cached-prefix chunks: 512@4K 158 ms, 2048@4K 528 ms, 512@32K 259 ms, 2048@32K 803 ms.
 
