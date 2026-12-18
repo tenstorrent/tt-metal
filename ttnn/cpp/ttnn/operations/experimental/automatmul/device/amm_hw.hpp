@@ -35,6 +35,9 @@ inline constexpr uint32_t STRIPS_PER_BANK = 4;  // the prepared weight's strips 
 // TB: bytes of one 32x32 weight tile (bf8 / bf4: mantissas + 64 B of shared exponents). Spec: tile formats; CAT L1-9.
 // DESIGN §1.6.
 uint32_t tile_bytes(WeightDtype d);  // TB
+// NAT8: bytes of one 32 x tw weight tile (tw 16: half the datums and exponents), DRAM-aligned (64 B) as tt-metal's
+// interleaved in1 CB pages (matmul_multicore_reuse_mcast_2d_program_factory.cpp in1_aligned_tile_size)
+uint32_t tile_bytes(WeightDtype d, uint32_t tw);
 std::vector<uint32_t> divisors(uint32_t x);
 // 32 strip widths [bank][j], each q or q+1 tiles, bank sums balanced within one column
 std::vector<std::vector<uint32_t>> strip_widths(uint32_t Nt);
@@ -68,7 +71,7 @@ tt::DataFormat dt_format(Dt d);  // Float16_b / Float32 / Bfp8_b / Bfp4_b
 // the row MOP, per pair. K (stamped): mm_fast.h's one-core probe (HiFi2 34.3-34.9 vs 32.1-32.6, HiFi4 66.3 vs 64.1);
 // CMO's 2 x 1 / 4 x 1 matmul_block subblocks 2.25-2.5 per pair.
 inline constexpr double C_SUB_CALL = 16.0, C_MMB_PAIR = 2.2;
-// TINY2 (DESIGN.md 2.74): matmul_block on 8 / 16-row activation tiles, AICLK cycles per (activation tile x 32x32
+// TINY2 (DESIGN.md 2.77): matmul_block on 8 / 16-row activation tiles, AICLK cycles per (activation tile x 32x32
 // weight tile) pair. K (stamped): one-core probe QB2 292943 (qb2-120-p01t01, scratchpad/tiny2/probe tp_mm.cpp: the BANDS
 // spill loop's matmul_block calls over resident operands, wall-clock stamps per TRISC, the per-call slope from KB 4 and
 // 16 K tiles per Dst acquire, every subblock 1x1..8x1, bf16 / bf8 / bf4 weights, bf16 / fp32 activations):
@@ -89,7 +92,7 @@ double mm_pair_cycles(
     uint32_t th, uint32_t sh, uint32_t sw, Fidelity fid, uint32_t w_tile_bytes, uint32_t kdepth = 16,
     std::optional<bool> fast = std::nullopt);
 uint32_t mvmul_phases(Fidelity fid);
-// NAT14 (DESIGN.md 2.75): the FPU's MVMUL cycles of one tile pair, the TDP duty's numerator: 16 per fidelity phase on a
+// NAT14 (DESIGN.md 2.78): the FPU's MVMUL cycles of one tile pair, the TDP duty's numerator: 16 per fidelity phase on a
 // 32-row in0 tile (4 face pairs x 4 cycles, 8-row groups); 8 per phase on an in0 tile of <= 16 rows, both th 8 and th 16
 // (Spec: llk_math_matmul.h's 16x32 in0 class; TINY2's one-core probe QB2 292943: 11.05 / 12.05 cycles per pair per phase)
 inline uint32_t mvmul_pair_cycles(uint32_t th, Fidelity fid) { return (th < 32 ? 8u : 16u) * mvmul_phases(fid); }
@@ -99,6 +102,8 @@ double act_cycles(const std::optional<ActKey>& key, uint32_t half);
 // extra cycles on a core that packs `tiles` final output tiles (_hw.act_tail_cycles)
 double act_tail_cycles(const std::optional<ActKey>& key, uint32_t tiles, uint32_t M, uint32_t th);
 uint32_t out_tile_bytes(uint32_t th, Dt odt);
+// NAT8: an output tile th x tw (tw 16: tt-metal's [th, 16] output tile of a 32x16-tile weight)
+inline uint32_t out_tile_bytes(uint32_t th, Dt odt, uint32_t tw) { return out_tile_bytes(th, odt) * tw / 32; }
 // ISR-7: fp32 Dst unless the weight's layout asks for a bf16 one (WeightLayout::dst_fp32 false, the caller's
 // compute_kernel_config) and the output is bf16 (an fp32 output keeps the fp32 accumulator); the partials CBs follow
 inline bool dst_fp32(bool w_dst_fp32, bool fp32_out) { return w_dst_fp32 || fp32_out; }

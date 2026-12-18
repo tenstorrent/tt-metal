@@ -134,14 +134,14 @@ std::optional<PlanC> Planner::plan2d_sharded(uint32_t M, bool out_l1, uint32_t i
 }
 
 bool Planner::tiny2d_ok(uint32_t th) const {
-    // TINY2 (DESIGN.md 2.74, NAT7-1): block-float th-row pages sit in 64 B-aligned CB slots (the 2D; plan1d keeps whole
+    // TINY2 (DESIGN.md 2.77, NAT7-1): block-float th-row pages sit in 64 B-aligned CB slots (the 2D; plan1d keeps whole
     // 64 B pages): a bf8 / bf4 16x32 activation (8x32 block-float activations: refused by tt-metal and matmul_io) and a
     // bf8 / bf4 output at 8 / 16 rows
     const auto any = [](Dt d) { return d == Dt::BF16 || d == Dt::FP32 || d == Dt::BF8 || d == Dt::BF4; };
     const bool fdt = (epi_.idt == Dt::BF16 || epi_.idt == Dt::FP32 || (th == 16 && any(epi_.idt))) && any(epi_.odt);
     // (8-row tiles with a block-float weight: tt-metal's 1D / 2D refuse them, its reuse config takes them, PCC 0.99999
     // (F1, QB2 292973); the tiny 2D runs them right (QB2 292973 t2_sweep bfpw arm), so they are offered (TINY2, DESIGN.md
-    // 2.74; debug hook TINY8_BFPW=0: not, A / B)
+    // 2.77; debug hook TINY8_BFPW=0: not, A / B)
     const bool wok = th == 16 || (th == 8 && (w_.wdtype == WeightDtype::BF16 || w_.wdtype == WeightDtype::FP32 ||
                                               debug::get_or("TINY8_BFPW", "") != "0"));
     // TINY2 (NAT7-3): a bias fused in th x 32 tiles (bf16 / fp32: whole 64 B pages; mm2d_compute's bias pass); before,
@@ -165,7 +165,9 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
         kw.out_perm = w_.out_perm;
         kw.dst16 = !hw::dst_fp32(w_.dst_fp32, epi_.fp32_out());
     }
-    const double osc = hw::out_scale(epi_.act, epi_.odt);  // AutoMatmulWeight.epi_kw
+    // NAT8 (DESIGN §2.73): a 32x16-tile weight's output tiles are [32, 16]: half a 32x32 tile's bytes per output page
+    // (every 2048 x oscale of the 2D price is an output page's bytes)
+    const double osc = hw::out_scale(epi_.act, epi_.odt) * double(w_.tw) / 32.0;  // AutoMatmulWeight.epi_kw
     if (hw::is_pair(epi_.act) || osc != 1.0) {
         kw.pair = hw::is_pair(epi_.act);
         kw.oscale = osc;
@@ -174,10 +176,14 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
     kw.tt_only = tt_only;
     kw.bias = epi_.bias && !hw::is_pair(epi_.act);  // NAT: 2D fuses a bias
-    kw.bias_tb = hw::dt_tile_bytes(epi_.bdt, 32);
+    kw.bias_tb = hw::dt_tile_bytes(epi_.bdt, 32) * w_.tw / 32;  // (NAT8: a bias in the output's [32, tw] tiles)
     kw.il = w_.il;    // NAT: the weight read tile by tile (tt-metal's in1 read)
     kw.trb = w_.trb;  // NAT: [N, K]: transposed tiles (matmul_block, no row loop)
     kw.mmb = w_.ttr && w_.tr_tiles();  // NWT R2: transposed-tile storage: matmul_block, whole subblocks
+    // NAT8 (DESIGN §2.73): 32x16 weight tiles: matmul_block (mm_fast.h's row MOP is 32x32-only), whole subblocks, the
+    // pair priced on the in1 32x16 MOP (cost2d mm_pair_cycles tw)
+    kw.tw = w_.tw;
+    kw.mmb = kw.mmb || w_.tw != 32;
     kw.bpb = w_.bpb;  // NAT-14
     kw.l1b = w_.l1_banks;  // NAT-4: an L1 weight (its banks' serving)
     kw.l1bps = w_.l1_shard_cores.empty() ? 0 : w_.l1_bps;  // NWT-3: the in-place batched weight
@@ -295,8 +301,11 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
             add_terms(q.terms, b->second.terms);  // USE2
             return q;
         }
+        // NAT8 (DESIGN §2.73): a [32, 16] output tile's epilogue covers Dst faces 0-1 (act_half's 16-row form; the
+        // program's act_defines, mm2d_program.cpp); N counted in the weight's tiles (w_.Nt of 32 x tw)
+        const uint32_t ahalf = w_.tw == 32 ? 0 : hw::act_half(epi_.act, 16, 16);
         auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg},
-                              {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cycles(epi_.act, 0), 1, kw);
+                              {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cycles(epi_.act, ahalf), 1, kw);
         // R2D (DESIGN 2.49; default on since R2D3, 2.60; 2D_NATW=0: off): an in-place interleaved weight (out_perm)
         // with an L1-sharded output is also planned read in natural column order (the il read: one request per tile
         // over the 8 banks, no permutation, so a writer's columns are consecutive output columns on one or two shard
@@ -454,6 +463,9 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     // (NAT5: in0_column_offset: BANDS / ROWS read the window through astream_out's Kt_in / AMM_IN_KOFF on a natural-K-order
     // weight; a bank-major one (kt8) keeps 1D / 2D)
     const bool tiles_only = w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev;
+    if (w_.tw != 32 && (fP || (fs && *fs != "1D" && *fs != "2D"))) {  // NAT8 (DESIGN §2.73)
+        throw std::invalid_argument("a weight in 32x16 tiles is planned 1D / 2D only");
+    }
     if (tiles_only && (fP || (fs && *fs != "1D" && *fs != "2D"))) {
         throw std::invalid_argument(w_.il ? "this weight is read tile by tile in place (1D / 2D plans only)"
                                           : "transpose_a / in0_column_offset / a sub-device: 1D / 2D plans only");

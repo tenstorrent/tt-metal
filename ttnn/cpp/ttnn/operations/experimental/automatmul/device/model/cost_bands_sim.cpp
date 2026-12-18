@@ -59,7 +59,7 @@ namespace ttnn::experimental::prim::automatmul::cost {
 
 
 namespace {
-// NAT14 (DESIGN.md 2.75): a tiny-tile (th 8 / 16) compute's TDP activity, as cost2d's kernel_busy: its cycles x
+// NAT14 (DESIGN.md 2.78): a tiny-tile (th 8 / 16) compute's TDP activity, as cost2d's kernel_busy: its cycles x
 // clk::duty_k at the FPU duty d = MVMUL cycles (hw::mvmul_pair_cycles: 8 x phases per pair) / those cycles. A tiny pair
 // runs ~24 cycles at HiFi2 (TINY2, QB2 292943) of which 16 are MVMULs: counting every cycle at the contour kernel's
 // duty over-stated the activity and solved the clock low. 32-row tiles: the cycles as before.

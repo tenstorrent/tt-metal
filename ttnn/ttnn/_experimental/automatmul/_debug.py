@@ -123,10 +123,12 @@ ones this package applies (the ops' arguments):
                       it over-prices the read-ahead fill against the device)
   TINY2D=0            C++ (NAT7): the 1D / 2D programs on tiny tiles only where BANDS / GATHER have no plan, as before
                       2026-12-18 (default: priced beside them; A / B)
-  TINY_P=1            C++ (TINY2, DESIGN.md 2.74): BANDS shapes of tiny tiles in P > 1 bands (default: one band); the
+  TINY_P=1            C++ (TINY2, DESIGN.md 2.77): BANDS shapes of tiny tiles in P > 1 bands (default: one band); the
                       device check of those programs
-  TINY8_BFPW=0        C++ (TINY2, DESIGN.md 2.74): the 1D / 2D tiny-tile programs not offered on 8-row tiles with a
+  TINY8_BFPW=0        C++ (TINY2, DESIGN.md 2.77): the 1D / 2D tiny-tile programs not offered on 8-row tiles with a
                       block-float weight (default: offered; tt-metal takes those only in its reuse config) (A / B)
+  2D_DUTY=0           C++ (TINY3, DESIGN.md 2.77 (c2)): the 2D's power per busy cycle read off DUTY_K (extrapolated below
+                      its range) as before, instead of the 1D's table DUTY_K_IL (A / B)
   2D_NATW=0           C++: an in-place interleaved weight with an L1-sharded output planned with its strips only, as
                       before R2D3 (default on: also planned read in natural column order, the il read with no output
                       permutation, the cheaper plan wins; it moves no pick without 2D_OWL1; DESIGN.md 2.49, 2.60; A / B)
@@ -196,7 +198,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "A
                    "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "2D_I1VC", "BANDS_GSND", "BANDS_GPROG", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_TRAOV", "2D_TRAOV", "2D_BLKMAX", "1D_BLKMAX", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY", "1D_SDOY", "CAL2",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
-                   "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "TINY2D", "TINY12D", "TINY_P", "TINY8_BFPW"})
+                   "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "TINY2D", "TINY12D", "TINY_P", "TINY8_BFPW", "2D_DUTY"})
 
 
 def _check(names, where):
