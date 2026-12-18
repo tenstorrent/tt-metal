@@ -86,6 +86,7 @@ class QW:
 
 
 DBG = int(os.environ.get("DBG", "0"))
+TIE_REL = 5e-3  # bf16 comp keys and iq: per-score relative error ~1e-3
 # attention-core dump layout (kernel att_dump): (name, tiles, fp32?)
 DUMP = [
     ("gq", 28, 1),
@@ -760,12 +761,14 @@ def main():
                 diff = dsel ^ rsel
                 sc = gold["scores"][u]
                 thr = sc.sort(descending=True).values[TOPK - 1]
-                ties = [b for b in diff if abs(sc[b] - thr) <= 2e-3 * abs(thr) + 1e-6]
+                # near-tie: reference score within TIE_REL of the 512th score (device scores use bf16 / tf32 operands)
+                gaps = sorted(abs(sc[b] - thr).item() / abs(thr).item() for b in diff)
+                ties = [b for b in diff if abs(sc[b] - thr) <= TIE_REL * abs(thr) + 1e-6]
                 dscore = keys.to(torch.int32).view(torch.float32)
                 if c == 0 and u < 4:
                     print(
                         f"   user {u}: selected {len(dsel)} (ref {len(rsel)}), differ {len(diff)} "
-                        f"(near-ties {len(ties)}), score pcc {pcc(dscore, sc):.6f}, rounds {int(dbgt[c, u, 1])}"
+                        f"(near-ties {len(ties)}, rel gaps {[round(g, 5) for g in gaps[:8]]}), score pcc {pcc(dscore, sc):.6f}, rounds {int(dbgt[c, u, 1])}"
                     )
                 nmis += len(diff) - len(ties)
                 nties += len(ties)

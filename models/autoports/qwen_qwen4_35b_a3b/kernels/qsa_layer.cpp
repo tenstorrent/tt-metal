@@ -596,7 +596,7 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
     auto set_bias = [&](uint32_t slot, uint32_t nv) {
         for (uint32_t r = 0; r < 4; r++) {
             const uint32_t col = 4 * slot + r;
-            const uint16_t v = r < nv ? 0 : 0xF149;
+            const uint16_t v = r < nv ? 0 : 0xC61C;
             uint16_t* bw = reinterpret_cast<uint16_t*>(bias_words);
             bw[col] = v;
         }

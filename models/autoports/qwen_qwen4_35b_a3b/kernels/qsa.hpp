@@ -217,8 +217,9 @@ __attribute__((noinline)) void scores(
 }
 
 // flash-decode over nch chunks. q: 8 fp32 tiles (pre-scaled by 1/16). Per chunk: k 8 bf16 tiles, bias 1 bf16 tile
-// (row 0: 0 / -1e30 per token), v 8 bf16 tiles. State: cb_m (fp32, 2 slots), cb_l (2), cb_o (16): new values are
-// pushed after the old ones, then the old ones popped. Leaves 1 m, 1 l, 8 o tiles in front.
+// (row 0: 0 / -9984 per token (exp underflows to 0; larger magnitudes break the SFPU exp range reduction)), v 8 bf16
+// tiles. State: cb_m (fp32, 2 slots), cb_l (2), cb_o (16): new values are pushed after the old ones, then the old ones
+// popped. Leaves 1 m, 1 l, 8 o tiles in front.
 __attribute__((noinline)) void attn(
     uint32_t cb_q,
     uint32_t cb_k,
