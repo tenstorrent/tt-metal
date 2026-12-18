@@ -10,6 +10,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
 #include "api/debug/assert.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "at_geom.hpp"
 
 constexpr uint32_t cb_q = get_compile_time_arg_val(0);
@@ -81,6 +82,7 @@ void kernel_main() {
         if (j >= gm.nne) {
             break;
         }
+        DeviceZoneScopedN("AT-RD");
         const uint32_t start = at_split_start(gm, j);
         const uint32_t end = at_split_end(gm, j);
         const uint32_t nch = (end - start + CK - 1) / CK;

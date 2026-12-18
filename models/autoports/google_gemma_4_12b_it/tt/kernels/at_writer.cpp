@@ -11,6 +11,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
+#include "api/debug/kernel_profiler.hpp"
 #include "at_geom.hpp"
 
 constexpr uint32_t cb_scale = get_compile_time_arg_val(0);
@@ -119,6 +120,7 @@ void kernel_main() {
         if ((b >> l) & 1) {
             root = false;
             if (b * ipw < gm.nne) {
+                DeviceZoneScopedN("AT-SEND");
                 const uint32_t dw = w - (1u << l);
                 const uint32_t dx = get_arg_val<uint32_t>(wc0 + 2 * dw);
                 const uint32_t dy = get_arg_val<uint32_t>(wc0 + 2 * dw + 1);
@@ -138,6 +140,7 @@ void kernel_main() {
             break;
         }
         if ((b + (1u << l)) * ipw < gm.nne) {
+            DeviceZoneScopedN("AT-RECV");
             cb_reserve_back(cb_io, DHt);
             cb_reserve_back(cb_im, 1);
             cb_reserve_back(cb_il, 1);
@@ -151,6 +154,7 @@ void kernel_main() {
     }
 
     if (root) {
+        DeviceZoneScopedN("AT-OUT");
         cb_wait_front(cb_fin, DHt);
         const uint32_t src0 = get_read_ptr(cb_fin);
         const uint32_t drow = (u >> 4) * 1024 + (u & 15) * 32;

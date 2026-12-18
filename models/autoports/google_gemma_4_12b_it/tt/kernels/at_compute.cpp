@@ -24,6 +24,7 @@
 #include "api/compute/matmul.h"
 #include "api/compute/reduce.h"
 #include "ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
+#include "api/debug/kernel_profiler.hpp"
 #include "at_geom.hpp"
 
 constexpr uint32_t cb_q = get_compile_time_arg_val(0);
@@ -176,10 +177,13 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_q, cb_k, cb_qk);
     matmul_init(cb_q, cb_k);
 
-    cb_wait_front(cb_ctrl, 1);
+    {
+        DeviceZoneScopedN("AT-WAITQ");
+        cb_wait_front(cb_ctrl, 1);
+        cb_wait_front(cb_q, DHt);
+    }
     const int32_t pos = (int32_t)read_tile_value(cb_ctrl, 0, 0);
     const AtGeom gm = at_geom(pos, WIN, S, CK);
-    cb_wait_front(cb_q, DHt);
 
     bool full[MAXLEV] = {false, false, false, false, false};
     bool cur = false;  // (acc, pmax, psum) holds a partial
@@ -187,10 +191,12 @@ void kernel_main() {
         const uint32_t j = j0 + i;
         cur = j < gm.nne;
         if (cur) {
+            DeviceZoneScopedN("AT-LEAF");
             flash_split(gm, j);
         }
         uint32_t idx = i, L = 0;
         while (idx & 1) {
+            DeviceZoneScopedN("AT-FOLD");
             if (cur) {
                 merge(lev_o(L), lev_m(L), lev_l(L), cb_acc, cb_pmax, cb_psum);
             } else if (full[L]) {
@@ -211,6 +217,7 @@ void kernel_main() {
 
     bool root = true;
     for (uint32_t l = 0; l < rounds; ++l) {
+        DeviceZoneScopedN("AT-RND");
         if ((b >> l) & 1) {
             root = false;
             if (cur) {
@@ -228,6 +235,7 @@ void kernel_main() {
     }
 
     if (root) {
+        DeviceZoneScopedN("AT-FIN");
         reconfig_data_format(cb_psum, cb_psum);
         pack_reconfig_data_format(cb_psum);
         recip_block_inplace(cb_psum, 1);

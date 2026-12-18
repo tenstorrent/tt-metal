@@ -3,7 +3,8 @@
 whatever the batch); traced timing of both.
 
 Usage: python tests/test_attn.py   env: AT_B ("1,4,16"), AT_KIND ("sliding,global"), AT_MAXPOS (per kind, default
-       "5000,40000"), AT_TIME (traced iterations, 0 = skip), AT_SPLITS / AT_CHUNK (override the kind's defaults), AT_KSCALE (key std, default 0.3)
+       "5000,40000"), AT_TIME (traced iterations, 0 = skip), AT_SPLITS / AT_CHUNK (override the kind's defaults), AT_KSCALE (key std, default 0.3),
+       AT_PROF=1 (2 eager calls per case, read by the device profiler: run under python -m tracy)
 """
 import os
 import time
@@ -156,6 +157,12 @@ def run_kind(mesh, cfg, kind, batches, maxpos, iters):
         assert pcc(got0, ref) >= pcc(st, ref) - 2e-4, "fused attention less accurate than stock"
         assert e_f <= 1.25 * e_s + 0.01, (e_f, e_s)
         rows0[B] = got0[0]
+        if os.environ.get("AT_PROF"):  # eager calls for the device profiler (zones in the kernels)
+            for _ in range(2):
+                ttnn.generic_op(io, prog)
+                ttnn.synchronize_device(mesh)
+                ttnn.ReadDeviceProfiler(mesh)
+            print(f"PROF {kind} B={B}", flush=True)
         if iters:
             for name, fn in (("fused", lambda: ttnn.generic_op(io, prog)), ("stock", stock)):
                 fn()
