@@ -1,4 +1,4 @@
-Current item: Repair the B16 tagged histogram completion barrier and diagnose the stalled trace | Started 2026-12-18T20:50:22Z | Next: Replay mixed GDP columns and candidate DSA schedules | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Test exact mixed GDP projection reuse in padding columns | Started 2026-12-18T20:52:16Z | Next: Review B1 BF16 long key routing and batch unpack completion | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1114,3 +1114,9 @@ Combined, C32768 saves 160.5 µs (170.9 µs additive). Forward 6.3829/6.5806 ms,
 Concurrent flow-control and paired matmul changes for million-token prompt attention. See tt/dsa/prefill/MULTICAST.md for throughput bounds and 0.26 h of CPU evidence. Target 1–2 µs/query at 811008, test expanded BF16 against existing eight-layer capture.
 
 20:51 UTC. Initialize the B16 tagged column epoch at SIDE, as for rows. With noc_semaphore_wait_min on semaphore 9 the goal for selected IDs is now 4 + 16 = 20. Source and mask tests covered all 65536 arrival subsets per barrier. The previous column target could release with an incomplete set in 2516 cases. The new target accepts only the full mask. CPU checks 210+7 passed. Engineering 0.022 h. Add the 2×1 and 2×1×1 W2/digit/histogram combinations for the B16 paired replay because W2 alone beat both by 93 µs in the provisional C32768 result. First retest the complete layer at three positions, three histogram schedules, both KV pipelines, with and without key prefetch.
+
+20:52 UTC. 1797626729 watchdog at 20:51:40, status −9 after triage at 20:51:49, runner reset and cooldown. Device 1 worker 12-7 (8,5) had CB44 selected IDs 1 pushed / 0 popped, CB21 KV 0/0. All fifteen others visible in the group consumed CB44 1/1, CB21 64/64 and CB24 4/4, consistent with an invalid gather on a stale ID. Triage also flagged unrelated BRISC NoC indices as 3 or 128. No causal claim pending device retest. Commit dbd9a5d7ef9, 0.032 h including observed recovery start.
+
+20:52 UTC. Estimate 0.14 h development and 0.025 h device. The largest B1 gap in 1797626619 combined is GDP at 2.1655 vs 1.3560 ms. Its 31 mixed layers still fetch 13 padding columns each. Replicate 12 BFP8_B columns into bank 7 and leave one unused, as for full BF16. Each omitted column saves 96 × 1088 bytes. Per-chip time bound 2.652 µs/layer, max-bank time −1.632 µs/layer or 51 µs/step. For B16 the same placement could expose 0–51 µs. Keep paced W2 and BF16 V projection widths unchanged. Exact validation against the unrebalanced mix on both paths.
+
+20:53 UTC. Mixed GDP trial staging 0.015 h. Simulated all rotations and target offsets for depth 4/10. The new mapping covers 147 distinct columns with the original format. Each of the eight BF16 rings wraps exactly and the W2 global pacing still uses the protected reader on every bank. Physical W1 read time at peak 39.840→37.188 µs (max bank 38.208).

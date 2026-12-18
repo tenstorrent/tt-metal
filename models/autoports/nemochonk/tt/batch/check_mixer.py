@@ -47,11 +47,14 @@ def run(
     state_vc=-1,
     reset_vc=False,
     release=0,
+    replicas=False,
 ):
     mesh = b.mesh_device
     sparse = ckpt.config["hybrid_layer_pattern"][index] == "*"
     if GDP.bfp8_from is not None and index >= GDP.bfp8_from:
-        rebalance = False
+        if replicas:
+            assert not sparse and GDP.shadow_v and rebalance and schedule == 97 and batches == [16] and control
+        rebalance = replicas
     layer = Mixer(
         mesh, ckpt, index, Attention if sparse else GDP, 3 if sparse else 4, rebalance=rebalance and not sparse
     )
@@ -214,6 +217,7 @@ def main():
     p.add_argument("--tile16", action="store_true")
     p.add_argument("--tiled-readout", action="store_true")
     p.add_argument("--rebalance", action="store_true")
+    p.add_argument("--mixed-replicas", action="store_true", help="Compare B16 mixed W1 layouts at schedule 97")
     p.add_argument(
         "--gather",
         type=int,
@@ -305,9 +309,20 @@ def main():
         for i in a.layers:
             paired = a.paired_conv or any(s & 32 for s in a.schedule)
             guard = (False, True) if paired and ckpt.config["hybrid_layer_pattern"][i] == "M" else (False,)
-            for depth, gather, mode, schedule, state_vc, release, inactive in itertools.product(
-                a.depth, a.gather, a.gdp_readout, a.schedule, a.state_vc, a.release, guard
+            if a.mixed_replicas:
+                assert GDP.bfp8_from is not None and i >= GDP.bfp8_from
+            for depth, gather, mode, schedule, state_vc, release, inactive, replicas in itertools.product(
+                a.depth,
+                a.gather,
+                a.gdp_readout,
+                a.schedule,
+                a.state_vc,
+                a.release,
+                guard,
+                (False, True) if a.mixed_replicas else (False,),
             ):
+                if a.mixed_replicas:
+                    print("mixed replicas", int(replicas), flush=True)
                 if a.state_vc != [-1] or a.reset_vc:
                     assert ckpt.config["hybrid_layer_pattern"][i] == "M"
                     print("state VC", state_vc, "reset", a.reset_vc, flush=True)
@@ -349,6 +364,7 @@ def main():
                     state_vc,
                     a.reset_vc,
                     release,
+                    replicas,
                 )
     finally:
         ttnn.close_mesh_device(mesh)

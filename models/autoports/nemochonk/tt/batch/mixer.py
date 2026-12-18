@@ -26,7 +26,10 @@ def bind_mixer(layer, b, site, res, out, batch):
     gather = sparse and stage.batch_mode >= 1
     waves = striped and batch == 16 and layer.head_waves and getattr(stage, "batch_waves", True)
     overlap = striped and not waves and getattr(stage, "batch_overlap", False)
-    rebalance = overlap and layer.rebalance and not layer.bfp8 and getattr(stage, "batch_rebalance", False)
+    # Mixed W1 stores replicas in the low-precision padding of bank
+    # seven. Its BF16 readers are unchanged and still release paced W2.
+    replicas = not layer.bfp8 or (batch == 16 and layer.protect_v and layer.shadow_v)
+    rebalance = overlap and layer.rebalance and replicas and getattr(stage, "batch_rebalance", False)
     divide = [("NEMO_REBALANCE", "1")] if rebalance else []
     rows = 16 if striped and batch == 16 and getattr(stage, "tile16", False) else min(batch, 8)
     batch_gather = getattr(stage, "batch_gather", 0) if striped else 0
@@ -56,7 +59,7 @@ def bind_mixer(layer, b, site, res, out, batch):
     six_deep = (rebalance or paired_protected) and schedule == 97 and batch == 16
     state_vc = getattr(stage, "state_vc", 5 if six_deep else -1) if probe_vc else -1
     reset_vc = [("NEMO_RESET_VC", "1")] if probe_vc and getattr(stage, "reset_vc", False) else []
-    defer_w2 = bool(schedule & 1 and rebalance)
+    defer_w2 = bool(schedule & 1 and rebalance and not protected)
     pace = bool(schedule & 1 and protected)
     grouped = [("NEMO_GROUPED_UNPACK", "1")] if schedule & 2 else []
     prefix = []

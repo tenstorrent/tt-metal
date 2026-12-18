@@ -61,6 +61,9 @@ def main():
     parser.add_argument("--near-values", action="store_true")
     parser.add_argument("--split-values", action="store_true")
     parser.add_argument("--rebalance", action="store_true")
+    parser.add_argument(
+        "--mixed-replicas", action="store_true", help="Compare mixed W1 with and without replica columns"
+    )
     parser.add_argument("--bank-profile", action="store_true")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument(
@@ -88,10 +91,17 @@ def main():
     good = True
     try:
         b = Exchange(mesh)
-        for i, value_depth in product(args.layers, args.value_depth):
+        if args.mixed_replicas:
+            assert args.control and args.pace_output and not (args.rebalance or args.split_values)
+            assert GDP.shadow_v and GDP.bfp8_from is not None and min(args.layers) >= GDP.bfp8_from
+        for i, value_depth, replicas in product(
+            args.layers, args.value_depth, (False, True) if args.mixed_replicas else (False,)
+        ):
+            if args.mixed_replicas:
+                print("mixed replicas", int(replicas), flush=True)
             gold = torch.load(goldens / f"layer_{i:02d}.pt", weights_only=True, mmap=True)
             print("Loading mixer", i)
-            layer = Mixer(mesh, ckpt, i, readers=args.readers)
+            layer = Mixer(mesh, ckpt, i, readers=args.readers, rebalance=replicas)
 
             layer.stage.compact = args.compact or args.early_gate
             layer.stage.early_gate = args.early_gate
