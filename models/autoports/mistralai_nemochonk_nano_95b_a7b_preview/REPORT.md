@@ -57,7 +57,18 @@ All 40 blocks on the 1x4 mesh, plain-text prompt (prose + start of a Python func
 Greedy continuation by 1-token prefill steps: '        s = s + x\n    return s\n\nThis' (correct code). No fp32
 golden (denied, see log).
 
-## Prefill speed, baseline (07:40Z, job bench_prefill1; ttnn-op prefill, 8192-token chunks, warm)
+## Prefill speed, current (10:10Z, jobs bench_prefill3/4 at fe88bc91ecd; fused residual kernels, MoE expert load balance, GDP chunked kernel)
+| length | seconds | tokens/s | floor (s) | FPU util | baseline (07:40Z) |
+|---|---|---|---|---|---|
+| 128 | 0.094 | 1368 | 0.049 (weight read) | 0.52 of the weight-read floor | 0.100 |
+| 4096 | 0.583 | 7027 | 0.057 | 0.098 | 1.020 |
+| 32768 | 4.942 | 6631 | 0.478 | 0.097 | 8.373 |
+| 1048576 | not run yet | | 35.7 | | |
+8192 breakdown (synchronized): MoE 0.318 s, GDP 0.244, residual write+read (fused) 0.190, MQA 0.112, all-reduces
+0.062, dense 0.034; total 0.969 s (was 1.977). At 32K the 8K chunks grow 1.08 -> 1.42 s with position: the MQA
+prefill is still dense masked SDPA (L^2); its sparse (top-2048) attention kernel is the MQA agent's next prefill item.
+
+## Prefill speed, baseline (superseded) (07:40Z, job bench_prefill1; ttnn-op prefill, 8192-token chunks, warm)
 | length | seconds | tokens/s | floor (s) | FPU util |
 |---|---|---|---|---|
 | 128 | 0.100 | 1278 | 0.049 (weight read: every expert touched) | 0.49 of the weight-read floor |
