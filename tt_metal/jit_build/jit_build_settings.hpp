@@ -105,16 +105,14 @@ inline void emit_semaphore_binding_tokens(std::ostream& os, const std::vector<Se
 }
 
 // A tensor binding token's constructor arguments: the LLK metadata initializer, then the byte offset of the node's
-// bank index in the per-node runtime args.
+// page check word in the per-node runtime args.
 // The JIT's kernel bindings header and the emulator's both embed this string verbatim.
 inline std::string tensor_binding_token_args(
-    const LLKMetadata& llk_metadata,
-    std::optional<uint32_t> bank_index_rta_offset,
-    tt::ARCH arch) {
-    const std::string bank_index = bank_index_rta_offset.has_value()
-                                       ? std::to_string(*bank_index_rta_offset) + "u"
-                                       : std::string("::tensor_accessor::kNoBankIndexRtaOffset");
-    return serialize_llk_metadata(llk_metadata, arch) + ", " + bank_index;
+    const LLKMetadata& llk_metadata, std::optional<uint32_t> page_check_rta_offset, tt::ARCH arch) {
+    const std::string page_check = page_check_rta_offset.has_value()
+                                       ? std::to_string(*page_check_rta_offset) + "u"
+                                       : std::string("::tensor_accessor::kNoPageCheckRtaOffset");
+    return serialize_llk_metadata(llk_metadata, arch) + ", " + page_check;
 }
 
 // Metal 2.0: precomputed layout of a kernel's common runtime args (CRTA) buffer.
@@ -160,7 +158,7 @@ struct KernelCrtaLayout {
 // Metal 2.0: layout of each node's runtime-args (RTA) buffer, the per-node counterpart of KernelCrtaLayout:
 //   [ user-named RTAs | per-node TensorBinding section | fabric connection section | vararg RTAs ]
 // Section 2 holds, in binding order, the base-address word of each per-node tensor binding and, in LLK debug mode,
-// the bank index word of each L1 tensor binding (after the address word when a binding has both).
+// the page check word of each L1 tensor binding (after the address word when a binding has both).
 // Section 3 holds the words of each fabric connection binding (see FabricConnectionBindingHandle).
 struct KernelRtaLayout {
     // Section 1 size, in words. The user-named RTAs: one word per scalar, then the RTA arrays
@@ -296,8 +294,8 @@ public:
     //    dynamic_tensor_shape=true). The binding occupies (1 + num_runtime_field_crta_words)
     //    CRTA words in total.
     //  - llk_metadata: the operand's host format and tile, baked onto the binding token.
-    //  - bank_index_rta_offset: byte offset of the node's bank index in the per-node runtime args, baked onto the
-    //    binding token (std::nullopt when the kernel has no bank index for the binding).
+    //  - page_check_rta_offset: byte offset of the node's page check word in the per-node runtime args, baked onto
+    //    the binding token (std::nullopt when the kernel has no page check word for the binding).
     // (The tensor_parameter_name is also part of TensorBindingHandle, but we don't need it for codegen.)
     virtual void process_tensor_binding_handles(const std::function<void(
                                                     const std::string& accessor_name,
@@ -306,7 +304,7 @@ public:
                                                     uint32_t addr_offset,
                                                     uint32_t num_runtime_field_crta_words,
                                                     const LLKMetadata&,
-                                                    std::optional<uint32_t> bank_index_rta_offset)>&) const {}
+                                                    std::optional<uint32_t> page_check_rta_offset)>&) const {}
 
     // Scratchpad binding callback emits the codegen-relevant fields:
     //  - accessor_name: kernel-side identifier, used as the symbol name in the `scratch::` namespace

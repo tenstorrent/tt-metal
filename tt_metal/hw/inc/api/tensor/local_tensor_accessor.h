@@ -79,7 +79,7 @@ public:
 #if defined(ENABLE_LLK_ASSERT)
         // Any runtime accessor fields follow the base-address word, as for a TensorAccessor built from the token.
         init_page_check<TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>>(
-            token.bank_index_rta_offset_, tensor_accessor::detail::read_bank_index(token));
+            token.page_check_rta_offset_, tensor_accessor::detail::read_page_check_word(token));
 #else
         (void)token;
 #endif
@@ -102,7 +102,7 @@ public:
         tt_buf_rw::note_opaque();
 #if defined(ENABLE_LLK_ASSERT)
         init_page_check<typename tensor_accessor::PerNodeTensorBindingToken<CTA_OFFSET, ADDR_RTA_OFFSET>::args_t>(
-            token.bank_index_rta_offset_, tensor_accessor::detail::read_bank_index(token));
+            token.page_check_rta_offset_, tensor_accessor::detail::read_page_check_word(token));
 #else
         (void)token;
 #endif
@@ -178,13 +178,13 @@ public:
 
 private:
 #if defined(ENABLE_LLK_ASSERT)
-    // Turns on the page check of a sharded tensor described by `Args`, given the binding token's bank index offset
-    // and this node's bank index. Leaves it off for an interleaved tensor, when the token has no bank index, or when
-    // the page size is not known.
+    // Turns on the page check of a sharded tensor described by `Args`, given the binding token's page check word
+    // offset and this node's page check word (its bank index). Leaves it off for an interleaved tensor, when the token
+    // has no page check word, or when the page size is not known.
     template <typename Args>
-    void init_page_check(uint32_t bank_index_rta_offset, uint32_t bank_index) noexcept {
+    void init_page_check(uint32_t page_check_rta_offset, uint32_t bank_index) noexcept {
         if constexpr (Args::is_sharded) {
-            if (bank_index_rta_offset == tensor_accessor::kNoBankIndexRtaOffset || Args::AlignedPageSize == 0) {
+            if (page_check_rta_offset == tensor_accessor::kNoPageCheckRtaOffset || Args::AlignedPageSize == 0) {
                 return;
             }
             page_layout_ = make_lta_layout<Args>(bank_index);

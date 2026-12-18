@@ -386,7 +386,7 @@ LoweredKernel LowerKernel(
     //    (after the user CTA-vararg prefix)
     //  - assign each binding a slot in the kernel's CRTA buffer (TensorBinding address section),
     //    or in each node's RTA buffer for a per-node binding (after the user-named RTAs, scalar and array)
-    //  - in LLK debug mode, also assign each L1 binding a bank index word in each node's RTA buffer
+    //  - in LLK debug mode, also assign each L1 binding a page check word in each node's RTA buffer
     const auto& cta_varargs = kernel_spec.advanced_options.compile_time_varargs;
     const uint32_t vararg_cta_count = static_cast<uint32_t>(cta_varargs.size());
     const bool llk_debug = ResolveLLKDebugEnabled(kernel_spec.advanced_options.llk_debug_mode, llk_asserts_option);
