@@ -45,6 +45,7 @@ class Prompt:
     share_tiles = False
     paired_shared = None
     overlap_sum = True
+    sum_ahead = 0
     half_sum = None  # choose the panel length from the physical prompt bucket
     stream_tail = True
     stream_plan = True
@@ -519,8 +520,13 @@ class Prompt:
         if self.overlap_sum and (self.rows > 512 or self.partitioned):
             assert Pipeline.partition and self.l1 and tail
             tilers = ranges(self.tilers[1::2])
-            cbs.extend([cb(tilers, [i], size, BF16) for i, size in ((18, 10), (19, 1), (21, 1))])
+            assert self.sum_ahead in range(4)
+            products = 20 if self.sum_ahead & 1 else 10
+            partials = 2 if self.sum_ahead & 2 else 1
+            cbs.extend([cb(tilers, [i], size, BF16) for i, size in ((18, products), (19, partials), (21, 1))])
             for k in ks:
+                if self.sum_ahead and role(k) == "exchange.cpp":
+                    k.defines = [*k.defines, ("NEMO_SUM_AHEAD", str(self.sum_ahead))]
                 if role(k) in {"exchange.cpp", "experts.cpp", "wide_io.cpp", "wide.cpp", "pull.cpp"}:
                     k.defines = [*k.defines, ("NEMO_OVERLAP_SUM", "1")]
             if self.half_sum:

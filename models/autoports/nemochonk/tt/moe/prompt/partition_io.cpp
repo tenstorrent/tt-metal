@@ -106,7 +106,11 @@ void kernel_main() {
 #ifdef NEMO_OVERLAP_SUM
         auto selected = TensorAccessor(a, get_arg_val<uint32_t>(15), 128);
         auto partial = TensorAccessor(a, get_arg_val<uint32_t>(16), 8192);
+#ifdef NEMO_SUM_AHEAD
+        weighted::zero_pad(weighted::ahead ? 20 : 10);
+#else
         weighted::zero_pad();
+#endif
         events::stamp(3);
         constexpr uint32_t width = sum_panels::rows;
         for (uint32_t base = 0; base < rows; base += width) {
@@ -119,9 +123,14 @@ void kernel_main() {
             auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4));
 #endif
             noc_semaphore_wait_min(flag, 24 * (0x01010101u & (~0u << shift)));
+#ifdef NEMO_SUM_AHEAD
+            weighted::panel(
+                base + bank, base + width < rows ? base + width : rows, selected, out, partial, get_write_ptr(21));
+#else
             for (uint32_t row = base + bank; row < base + width && row < rows; row += 8) {
                 weighted::row(row, selected, out, partial, get_write_ptr(21));
             }
+#endif
             events::stamp(sum_panels::stamp(p));
 #if defined(NEMO_HALF_SUM) || defined(NEMO_MOE_LARGE)
             // Eight arrivals fit in a nibble. Pack eight panels per semaphore.

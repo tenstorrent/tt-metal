@@ -1,4 +1,4 @@
-Current item: Reuse all retired stripes and evict the farthest next use | Started 2026-12-18T12:16:57Z | Next: Measure cold prompt impact from 4096 physical bucket | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
+Current item: Pipeline routed expert sums using alternate input and result slots | Started 2026-12-18T12:18:53Z | Next: Measure the 4096 integration and raw overlaps | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -664,3 +664,5 @@ On all 3556 layer-steps of HTTP 1797594523, level 4 W2 (19) cache at horizons 80
 12:17 UTC. Farthest eviction implementation estimate 0.18 h. Only search the resident slot table on a miss with nothing free. In 3556 simulated B16 layer-steps, a full search occurs 5.32 times per W2 worker and 1.78–2.95 per W1. Budget about 7 µs of overhead per layer for the label and victim searches before the expected gain disappears. Keep the three outstanding DMA credits, return a free slot only when the last use retires and protect cached hits through the last credit as well.
 
 1797596132 at a447febe31 after local KV and early release. Two prompt trials 128/4096/32768 averaged 60.741 ms/0.63959 s/5.50049 s (previous 61.31 ms/0.65928 s/5.62928 s), 129 ms gained at 32K. Audited layouts and complete prompt comparisons passed. Still 0.9 s over 32K served TTFT target even before service overhead.
+
+12:18 UTC. 1797596074 T4096 L5 final W2 scatter at 9245 µs, weighted sum completes at 10720. Sixteen weighted rows per worker per 128 rows, >10 µs each at the tail. Overlap the next row of 10×1536 bytes with current sum and retire the previous 2KiB output during the next sum. The 62.9 MB input costs at least 123 µs/chip, amid other traffic, barriers currently serialized. Ceiling ~1475 µs at the sum, ~0.3–0.6 ms at the layer after W2 overlap. Estimate 0.15 h. 1797596217 B8/16 selectors 0,1,9,13 exact. B16 times L5 597/597/595/596, L27 558/557/557/556, L61 578/576/575/576 µs. Only ~50 µs per full step, retest alongside capacity gains.

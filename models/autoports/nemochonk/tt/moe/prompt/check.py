@@ -244,6 +244,7 @@ def main():
     p.add_argument(
         "--projection-ahead", type=int, nargs="+", choices=(0, 1, 2, 4, 6, 8), default=[int(Prompt.projection_ahead)]
     )
+    p.add_argument("--sum-ahead", type=int, nargs="+", choices=range(4), default=[Prompt.sum_ahead])
     p.add_argument("--split-shared", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.split_shared)])
     p.add_argument("--stage-shared", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.stage_shared)])
     p.add_argument("--feed", type=int, nargs="+", choices=(0, 2, 3, 4), default=[Prompt.feed])
@@ -322,6 +323,7 @@ def main():
                     defer_scatter,
                     notify,
                     route_rows,
+                    sum_ahead,
                     split_shared,
                     stage_shared,
                     feed,
@@ -348,6 +350,7 @@ def main():
                     a.defer_scatter,
                     a.async_notify,
                     a.route_rows,
+                    a.sum_ahead,
                     a.split_shared,
                     a.stage_shared,
                     a.feed,
@@ -387,6 +390,8 @@ def main():
                     print("packet tiles", packet_tiles, flush=True)
                     Prompt.projection_ahead = ahead
                     Prompt.route_rows = route_rows
+                    Prompt.sum_ahead = sum_ahead
+                    print("sum ahead", sum_ahead, flush=True)
                     Prompt.split_shared = bool(split_shared)
                     print("split shared", split_shared, flush=True)
                     Prompt.stage_shared = bool(stage_shared)
