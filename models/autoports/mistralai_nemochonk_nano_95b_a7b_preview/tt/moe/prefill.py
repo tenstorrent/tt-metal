@@ -786,8 +786,10 @@ def latent_x(w: MoEWeights, u):
 
 
 # Bucket-padded prefill chunks (model.prefill_pad): rows [n_valid, T) are padding and get no experts (they cost no
-# expert reads or compute; their routed output is 0). Opt-in until verified on device (test_moe_prefill --pad).
-PAD_SKIP = os.environ.get("NEMO_MOE_PAD_SKIP", "0") == "1"
+# expert reads or compute; their routed output is 0). Default on after job moe_padskip (7a1a576): valid rows
+# bit-identical to the unpadded run (T 1280 / n_valid 1100, 8192 / 6145), padded rows finite; T=8192 with 2047 padded
+# rows 10.85 -> 10.27 ms. NEMO_MOE_PAD_SKIP=0 turns it off.
+PAD_SKIP = os.environ.get("NEMO_MOE_PAD_SKIP", "1") == "1"
 
 
 def moe_prefill(w: MoEWeights, g, u, return_debug=False, n_valid=None):
