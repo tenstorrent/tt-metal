@@ -396,7 +396,7 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids_l1);
         volatile tt_l1_ptr uint32_t* comp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(comp_l1);
         volatile tt_l1_ptr uint32_t* nat = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(nat_l1);
-        if (lo < end) {
+        if (lo < end && (!DIRECT || history_lo < SLOTS * Q)) {
             // the 3 positions before lo: from the chunk, else the slot's explicit tail (compressed ids, flag set), else
             // the slot's id history, else DEAD
             uint32_t premapped = 0;
@@ -1126,6 +1126,33 @@ def _barrett(p: int) -> tuple[int, int]:
 
 
 # ==================================================================================================== lookup
+def _direct_routes(chips: int, layers: list, tables: dict, owned_by) -> tuple[list, dict]:
+    """Encode two 12-bit owner records following a 6-bit chip number."""
+    # An owner intersects at most two slots per layer. Within a slot, at
+    # most three consecutive owners participate. Residues encode unique
+    # positions without per-row destination fields on the wire.
+    routes = []
+    slot_args = {}
+    for owner in range(chips):
+        route = owner
+        for li, layer in enumerate(layers):
+            owned = owned_by(owner, layer)
+            if not 1 <= len(owned) <= 2:
+                raise ValueError("At most two slots per owner per layer")
+            route |= len(owned) << (6 + li * 12)
+            for j, entry in enumerate(owned):
+                slot = entry[0]
+                route |= slot << (8 + li * 12 + j * 5)
+                slot_args[layer, slot] = entry
+        routes.append(route)
+    for (layer, slot), entry in slot_args.items():
+        nc = tables[layer].nc
+        if (entry[4] + entry[1] - 1) // nc - entry[4] // nc >= 3:
+            raise ValueError("At most three owners per slot")
+
+    return routes, slot_args
+
+
 class EngramLookup:
     """The fused device engram lookup of every engram layer of a model (module docstring). ``__call__(ids_in, hist,
     start, valid)`` -> {layer: rows [1, 1, Q, 6144] bfloat8_b TILE per chip (the chip's own tokens; persistent)} and the
@@ -1153,27 +1180,7 @@ class EngramLookup:
         if direct:
             if (self.R, self.C, self.Q, self.slots, len(self.layers)) != (8, 4, 160, 24, 2):
                 raise ValueError("Distributed direct requires 8x4, 160 tokens per chip and two 24-slot tables")
-            # An owner intersects at most two slots per layer. Within a slot, at
-            # most three consecutive owners participate. Residues encode unique
-            # positions without per-row destination fields on the wire.
-            self.routes = []
-            self.slot_args = {}
-            for owner in range(self.n):
-                route = owner
-                for li, layer in enumerate(self.layers):
-                    owned = self.owned(owner, layer)
-                    if not 1 <= len(owned) <= 2:
-                        raise ValueError("At most two slots per owner per layer")
-                    route |= len(owned) << (6 + li * 12)
-                    for j, entry in enumerate(owned):
-                        slot = entry[0]
-                        route |= slot << (8 + li * 12 + j * 5)
-                        self.slot_args[layer, slot] = entry
-                self.routes.append(route)
-            for (layer, slot), entry in self.slot_args.items():
-                nc = self.tables[layer].nc
-                if (entry[4] + entry[1] - 1) // nc - entry[4] // nc >= 3:
-                    raise ValueError("At most three owners per slot")
+            self.routes, self.slot_args = _direct_routes(self.n, self.layers, self.tables, self.owned)
 
         self.width = self.slots * 256
         self.vocab = int(hasher.token_map.shape[0])
@@ -1276,7 +1283,9 @@ class EngramLookup:
         outs = [out0, out1 if L > 1 else out0]
         ta = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
         max_items = (self.chunk // HASH_CORES) * self.slots * L
-        items_bytes = 16 + 8 * max_items
+        # Direct uses the same L1 base on every worker. Request lists occupy
+        # [0,4224), then two 160-entry pointer arrays at offset 8192.
+        items_bytes = 8192 + 2 * self.Q * 4 if self.direct else 16 + 8 * max_items
         md = ttnn.MeshProgramDescriptor()
         for r in range(R):
             for c in range(C):
