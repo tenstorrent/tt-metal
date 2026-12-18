@@ -15,7 +15,9 @@ using Vec = vfloat32m4_t;
 constexpr unsigned lanes = 16;
 
 inline Vec splat(float c) {
-    return __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vmv_v_x_u32m4(__builtin_bit_cast(uint32_t, c), lanes));
+    uint32_t bits = __builtin_bit_cast(uint32_t, c);
+    asm volatile("" : "+r"(bits));
+    return __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vmv_v_x_u32m4(bits, lanes));
 }
 inline Vec mul(Vec a, Vec b) { return __riscv_vfmul_vv_f32m4(a, b, lanes); }
 inline Vec add(Vec a, Vec b) { return __riscv_vfadd_vv_f32m4(a, b, lanes); }
@@ -34,12 +36,16 @@ inline void bf16_store(uint16_t* dst, Vec v) {
     __riscv_vse16_v_u16m2(dst, __riscv_vnsrl_wx_u16m2(rounded, 16, lanes), lanes);
 }
 inline Vec lane(Vec v, unsigned i) { return __riscv_vrgather_vx_f32m4(v, i, lanes); }
+inline Vec broadcast(vfloat32m1_t v) {
+    auto bits = __riscv_vmv_x_s_u32m1_u32(__riscv_vreinterpret_v_f32m1_u32m1(v));
+    return __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vmv_v_x_u32m4(bits, lanes));
+}
 inline Vec sum(Vec v, unsigned n = lanes) {
     auto zero = __riscv_vreinterpret_v_u32m1_f32m1(__riscv_vmv_v_x_u32m1(0, 1));
     auto r = __riscv_vfredusum_vs_f32m4_f32m1(v, zero, n);
-    return lane(__riscv_vlmul_ext_v_f32m1_f32m4(r), 0);
+    return broadcast(r);
 }
-static __attribute__((noinline, unused)) Vec rinv(Vec v) {
+inline Vec rinv(Vec v) {
     const auto half = __riscv_vsrl_vx_u32m4(__riscv_vreinterpret_v_f32m4_u32m4(v), 1, lanes);
     Vec r = __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vrsub_vx_u32m4(half, 0x5f375a86, lanes));
     // Positive normal inputs only. Refine a bit-level inverse square root estimate.
@@ -48,7 +54,7 @@ static __attribute__((noinline, unused)) Vec rinv(Vec v) {
     }
     return r;
 }
-static __attribute__((noinline, unused)) Vec reciprocal(Vec v) {
+inline Vec reciprocal(Vec v) {
     auto bits = __riscv_vreinterpret_v_f32m4_u32m4(v);
     Vec r = __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vrsub_vx_u32m4(bits, 0x7ef311c3, lanes));
     for (unsigned i = 0; i < 3; ++i) {
@@ -57,7 +63,7 @@ static __attribute__((noinline, unused)) Vec reciprocal(Vec v) {
     return r;
 }
 inline Vec rms_inv(Vec sums) { return rinv(madd(sums, splat(1.f / hidden), splat(1.e-6f))); }
-static __attribute__((noinline, unused)) Vec exp_negative(Vec x) {
+inline Vec exp_negative(Vec x) {
     // Truncate the log2 argument, then approximate exp on [-ln 2,0].
     Vec x2 = mul(__riscv_vfmax_vv_f32m4(x, splat(-80.f), lanes), splat(1.44269504089f));
     auto k = __riscv_vfcvt_rtz_x_f_v_i32m4(x2, lanes);
@@ -75,12 +81,12 @@ static __attribute__((noinline, unused)) Vec exp_negative(Vec x) {
     return mul(madd(p, z, splat(1.f)), scale);
 }
 
-static __attribute__((noinline, unused)) Vec coefficients(Vec squares, Vec dots, unsigned blocks) {
+inline Vec coefficients(Vec squares, Vec dots, unsigned blocks) {
     const auto inv = rms_inv(squares);
     auto scores = mul(mul(dots, inv), splat(1.f / 48));
     auto init = __riscv_vlmul_trunc_v_f32m4_f32m1(scores);
     auto m = __riscv_vfredmax_vs_f32m4_f32m1(scores, init, blocks);
-    auto maxval = lane(__riscv_vlmul_ext_v_f32m1_f32m4(m), 0);
+    auto maxval = broadcast(m);
     auto weights = exp_negative(sub(scores, maxval));
     return mul(mul(weights, reciprocal(sum(weights, blocks))), inv);
 }
