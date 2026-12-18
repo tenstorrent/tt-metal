@@ -514,3 +514,76 @@ Token count, slot, routing, page table and (block-aligned) start position are ru
   request in slot 0 starts at p0 = 0 (as after server start). The current lengths loop (`QWEN4_WARMUP_LENS`) is then redundant.
 - Check: `tests/debug_prefill_cache.py --warmup --max-ctx N` runs warm-up, then prefill cases at new T, slot, routing and p0. It
   prints the call sites of any program compiled after warm-up (PASS = none). Warm-up time and program count: see below.
+
+### 7.2 Served on the fused decoder (16:26Z, logs/serve_qwen4_fused5.log; adapter at 021913a9542, frozen root)
+
+The **fused decode backend now serves**. The trace allocation tracker stays on. The run used async decode with no host sync per step (`QWEN4_FUSED_SYNC=0`, the default) and buckets
+B=1 and B=32: `mask_layers` holds GdnAttnLayer, QsaAttnLayer and PleLayer, so multi-user is allowed. It ran **12,317 served decode steps** with
+0 hangs and 0 tracker errors. Host-sampled steps: **0 / 12,317**. Unaligned prefill starts (`P.stats["unaligned"]`): **0**.
+`deferred_tail_tokens` was 0: vLLM's chunks were block-aligned in this run.
+
+What it took in the adapter (my files only):
+- `warmup_model_prefill` calls `P.warmup_shapes(max_ctx=max_model_len, max_chunk=P.max_chunk)` before the decode capture.
+  Then it runs every slot-state op once per slot (snapshot, restore, remap gather, decoder slot load): these compile per slot index.
+- Snapshots are host copies.
+- The decoder slot load after prefill is done in the adapter: the raw indexer page is read through the prefill page-copy program
+  at a runtime page offset. Qwen4Decoder.load_prefill_slot uses ttnn.slice at the block id, which compiles one program per block
+  after capture; the tracker refused the replay (serve_qwen4_fused4.log). **Owner of decoder.py: please switch it.**
+- remap_slots is called once, not once per bucket. It permutes the shared Qwen4State.idx_rawbuf, so calling it per bucket permuted it twice.
+- Non-final prefill chunks that end off a block boundary defer the tail to the next chunk, so every prefill starts aligned.
+- The server runs from a frozen root at one fixed path (`FROZEN_STABLE=1 tools/frozen_root.sh`), so the kernel JIT cache stays warm.
+
+**max-model-len 65536, KV pool 6176 blocks (395,264 tokens, `QWEN4_KV_TOKENS=393216`).** DRAM is 25.89 / 31.58 GiB per chip.
+Prefill warm-up at max_ctx 65536 takes 44 s with a warm JIT cache (2987 programs) and 345 s cold; server start to healthy is 100 s.
+I kept 65536 for three reasons: prefill was validated to 32K (pf_job20); a 64K prompt prefills in about 55 s; and the pool holds 6 users at
+the full 64K, or 32 users at 12K. A higher limit adds one context bucket per doubling, about +15 % warm-up.
+
+**128/128 point** (1 user, warm, random token-id prompts, no prefix hit; 3 runs): TTFT **0.702 s**, **13.57 ms/token**,
+**73.7 tok/s/user**.
+- Ceilings: active parameters 3.30 B, so the ceiling step is 5.90 ms and the decode ceiling 169.6 tok/s; the TTFT ceiling is 62.5 ms.
+  Decode = 43 % of the ceiling; TTFT = 11.2× its ceiling.
+- **Tier: none.** Decode passes FUNCTIONAL (≥ 10 %), but TTFT misses FUNCTIONAL's ≤ 10× (625 ms) by 77 ms.
+  COMPLETE needs ≥ 84.8 tok/s and TTFT ≤ 125 ms.
+- Share of floors: decode 4.09 / 13.57 = 0.30; TTFT 39.8 ms / 702 ms = 0.057.
+
+**Cold TTFT** (1 user): 2048 → 1.61 s, 8192 → 5.69 s, 32768 → 24.6 s. Shares of their floors (40.4 / 148.6 / 592.3 ms): 0.025 / 0.026 / 0.024.
+
+**Served vs the decoder benchmark (11.7 ms/step, B=1):** the served step is 13.57 ms, a 1.9 ms gap. In it:
+- PLE n-gram ids + gather (0.38 ms) and PLE upload (0.13 ms) run while the device idles between exec_a and exec_b.
+- A token-read round trip after exec_a.
+- The plugin's per-step host work. This overlaps exec_b only partly.
+
+The host was loaded (load average 17 from two 6-core reference jobs of another agent). Offline, the same adapter's PLE step took 5 ms under that load,
+against 0.3 ms earlier. Steady steps upload only the PLE rows (steady 11,869, page-table-only 385, reload 63 of 12,317).
+
+**Served checks** (tools/serving/qwen4_checks.py, qwen4_probe.py). All functional checks pass: greedy text, chat reasoning, tool call,
+prefix cache (832 of 890 cached, same text), concurrent_4 == solo. The probe:
+- Determinism, 10 concurrent staggered requests run twice (one generating 3000 tokens, one a 28K-token prompt continued as a
+  session): **token ids differ between runs**, first difference at token 13-267.
+- Batched == solo: **differs** at token 16-100.
+- Session reuse == cold: 28,096 of 28,193 tokens reused (2.5 s vs 21.7 s); **differs at token 2**. Restore vs a cold prefill changes
+  the padded shapes, so this is the known rounding case.
+- Cause under test: B=1 and B=32 are different programs, and a request moves between them as others join and leave
+  (see 7.2.1).
+
+**Greedy vs teacher-forced (tests/test_vllm_fused.py, after the QSA fix f98b12d158a).**
+- Teacher-forced decode logits vs prefill logits, 64 positions after a 128-token prompt: KL mean 0.208, p95 1.15, top-1 84.4 %.
+  This is in line with acc_decode's first-64 hand-off KL (0.097) and long dec-vs-prefill (0.12-0.15). It is above my 0.10 bound, so the test reports FAIL.
+- The greedy first divergence is at token 5 (reference p 0.176 vs 0.117 for the device token, rank 1): a near tie.
+- The logits-variant step's argmax equals the teacher-forced prefill's.
+
+#### 7.2.1 Determinism: not the bucket switch; points at per-slot state left from before the first requests
+In a rerun with every step on the B=32 bucket (`QWEN4_FUSED_FORCE_B32=1`, logs/serve_qwen4_fused6_b32.log), run 1 vs run 2 and run 1 vs solo
+still differ, **at the same token indices as with mixed buckets**: r0 at 16, r1 at 72, r2 at 93. So switching between
+B=1 and B=32 is not the cause. Run 1 is the first traffic after start-up, and the same per-request indices show up whether it is compared
+with run 2 or with solo. This suggests run 1 decodes from per-slot decode state that its prefill did not reset.
+- On slot 0, that state is warm-up junk: warmup_shapes leaves junk there, and so do my slot-state warm-up ops and the decode capture,
+  which runs with every slot active.
+- On other slots, it is a previous request's state.
+
+Prefill rewrites gdn_rec, gdn_conv, ple_conv and the K/V and indexer pages; the adapter's slot load zeroes and refills idx_rawbuf. To check:
+- whether any decoder-only per-slot tensor (QSA or other) survives a new request's prefill;
+- whether run 2 == solo. The probe now prints `run2_vs_solo`; that comparison was not in these runs.
+
+Owner: decoder / adapter jointly. Next run: probe with `run2_vs_solo`, and a run with a reset of the decoder-only per-slot state in
+`after_prefill`, once that state's list is known.
