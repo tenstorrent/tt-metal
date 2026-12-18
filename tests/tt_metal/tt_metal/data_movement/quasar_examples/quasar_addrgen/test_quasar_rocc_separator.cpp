@@ -37,9 +37,7 @@
 #include "llrt/get_platform_architecture.hpp"
 #include "llrt/rtoptions.hpp"
 
-namespace tt::tt_metal {
-
-namespace rocc_separator {
+namespace tt::tt_metal::rocc_separator {
 
 // The workaround, from tt-metal #59836, as -mtt-fix-qsrrocc (sfpi 8.3.0 and 8.5.0) applies it to builtins; inline asm
 // gets nothing from the compiler, so these rules are what catches it:
@@ -350,7 +348,7 @@ void check_group(
     }
     std::vector<size_t> labels;
     for (size_t i = 0; i < insns.size(); ++i) {
-        if (symbols.count(insns[i].addr)) {
+        if (symbols.contains(insns[i].addr)) {
             labels.push_back(i);
         }
     }
@@ -880,6 +878,7 @@ uint32_t bne_a0_zero(int32_t offset) {
 // Runs the checker on `words` as one function at address 0; returns the addresses of the reported instructions.
 std::set<uint64_t> reported_victims(const std::vector<uint32_t>& words) {
     std::vector<Insn> insns;
+    insns.reserve(words.size());
     for (size_t i = 0; i < words.size(); ++i) {
         insns.push_back({4 * i, words[i], false, fmt::format("i{}", i)});
     }
@@ -972,6 +971,4 @@ TEST(RoccSeparatorChecker, NarrowRuleAihwe6506) {
     }
 }
 
-}  // namespace rocc_separator
-
-}  // namespace tt::tt_metal
+}  // namespace tt::tt_metal::rocc_separator
