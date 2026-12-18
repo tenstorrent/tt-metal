@@ -147,6 +147,68 @@ static __attribute__((noinline)) void mirror_queries(unsigned branch, unsigned l
 }
 #endif
 
+#ifdef INK_STRIPE_ROTATE
+#if !defined(INK_STRIPE_MIRROR) || !defined(INK_STRIPE_ROWS)
+#error "Rotating full stripes require the mirror bank and row groups"
+#endif
+static __attribute__((noinline)) void rotate_stripes(
+    unsigned worker, bool separate, Group grid, DataflowBuffer& result, DataflowBuffer& landing) {
+    // CB7 holds two complete 96-channel stripes at B16 with corrections.
+    // The three QKV groups own 24Q, 15Q+9K and 13Q+11V readers respectively.
+    // At a shared front each group already has complete tiles from share_rows.
+    constexpr unsigned bytes = 3 * 2048;
+    unsigned source = worker / 24;
+    unsigned first = worker % 24;
+    unsigned src = result.get_read_ptr();
+    if (separate) {
+        if (worker < 24) {
+            const control::Group all{peers};
+            for (unsigned base : {24u, 48u}) {
+                auto xy = all.coord(base + worker);
+                noc_async_write<bytes>(src, get_noc_addr(xy & 255, xy >> 8, src + bytes), bytes);
+            }
+        } else if (worker < 52) {
+            src += bytes;
+            source = worker < 39 ? 1 : 2;
+            first = worker - (worker < 39 ? 24 : 39);
+        } else {
+            source = worker < 61 ? 1 : 2;
+            first = worker < 61 ? worker - 52 + 15 : worker - 61 + 13;
+        }
+    }
+    stripe::stamp(13);
+    grid.finish(worker, true, 72);
+    stripe::stamp(14);
+    const control::Group senders{peers + source * 24};
+    const auto dst = landing.get_write_ptr();
+#ifdef INK_STRIPE_SPLIT_READS
+    constexpr unsigned packet = 2048;
+#else
+    constexpr unsigned packet = bytes;
+#endif
+    // In each round every sender serves exactly one consumer. The
+    // offset within the result is always the producer's local index.
+    for (unsigned offset = 0; offset < bytes; offset += packet) {
+        unsigned peer = first;
+        for (unsigned i = 0; i < 24; ++i) {
+            const auto xy = senders.coord(peer);
+            noc_async_read<packet>(get_noc_addr(xy & 255, xy >> 8, src + offset), dst + peer * bytes + offset, packet);
+#ifdef INK_STRIPE_REVERSE
+            peer = peer ? peer - 1 : 23;
+#else
+            peer = peer == 23 ? 0 : peer + 1;
+#endif
+        }
+    }
+    noc_async_read_barrier();
+    // Retire both halves of CB7 only after the last remote read.
+    grid.finish(worker, true, 72);
+    result.pop_front(3);
+    stripe::stamp(15);
+    landing.push_back(72);
+}
+#endif
+
 static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     unsigned n = p.blocks + (mlp && p.save);
     auto params = TensorAccessor(TensorAccessorArgs<0>(), get_arg_val<uint32_t>(args + 17 + mlp));
@@ -201,6 +263,12 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
 #ifdef INK_STRIPE_ROWS
         if (part.split) {
             share_rows(part, local, result, split_input(mlp));
+        }
+#endif
+#ifdef INK_STRIPE_ROTATE
+        if (p.rows == 16 && split_input(mlp)) {
+            rotate_stripes(p.worker, groups == 3, grid, result, landing);
+            return;
         }
 #endif
 #ifdef INK_PULL_STRIPES

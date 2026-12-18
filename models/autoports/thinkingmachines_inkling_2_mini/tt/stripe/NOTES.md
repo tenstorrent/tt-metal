@@ -217,3 +217,37 @@ Reuse the 48-tile controller bank. INK_CTRL_PRIORITY instead holds helpers
 until down reads complete, to delay competing QKV traffic. Both target a
 3–6 µs cut in the exposed front stage, possibly lost to QKV. Extra reader
 marks in the optional profile measure the tradeoff.
+
+17e95aa29d1 built offline for all five RISCs, with no whole-vector PACK spills.
+Agent time 0.11 h including commit waits. Log 17e95aa29d-1797625385, B1 visits
+18/23/41/29/30, 0.012 device h. All 10 comparisons and profiled replays exact.
+Median latest read completion times from the start of the writer, in µs,
+come from the extra reader marks at CB42 words 704–707.
+
+| Read order | Down read | All controller reads | QKV | Down phase | Front | MLP | Visit saved |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stage with all B1 options through tiny | 25.72 | 29.18 | 34.90 | 12.02 | 36.93 | 22.40 | 0 |
+| Balance | 22.36 | 25.46 | 34.83 | 11.02 | 36.39 | 22.36 | 2.10 |
+| Priority | 5.55 | 23.08 | 34.38 | 1.42 | 30.80 | 22.36 | 7.55 |
+
+The balanced down read ends before forwarding, which is included in the
+controller completion column. Priority brings the 1.77 MB down read to 5.55 µs
+against 3.46 µs at peak. The delay moves partly to up and gates (3.48→7.17 µs).
+With QKV at 34.38 µs there is little scope for additional front savings on
+the critical path until QKV reads accelerate. Priority saved −1.35, 6.42, 9.24,
+12.33 and 7.55 µs on full visits in the order above.
+
+## Rotate full-tile pulls at B16
+
+Estimate 0.11 agent h and 0.018 device h. At e384a88e3e5 the sends and row
+exchange on controlled visits cost 25.02 µs QKV and 23.91 µs MLP after TREE.
+Each worker receives 24×6144 bytes (3.41 µs at 43.2 GB/s). With row sharing,
+the injection floor reaches 3.52 µs. INK_STRIPE_ROTATE assigns 24 consumers
+to each group of 24 producers, including the mirrored Q stripes. A worker
+pulls consecutive stripes starting at a distinct index in its group. The
+matching order gives one request per producer in each round. The second
+completion barrier protects both halves of CB7 until all reads complete.
+INK_STRIPE_REVERSE flips the order, and INK_STRIPE_SPLIT_READS uses three
+rounds of 2048-byte reads to shorten queue residence. No added DRAM or L1.
+Aim to save 6–10 µs per stage after two barriers, i.e. 0.58–0.96 ms per B16
+step of savings if removing 6–10 µs from each front and MLP on 48 visits.
