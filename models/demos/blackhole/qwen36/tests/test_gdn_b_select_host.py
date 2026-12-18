@@ -79,6 +79,7 @@ def projection(monkeypatch):
     gdn = TPGatedDeltaNet.__new__(TPGatedDeltaNet)
     gdn.Nv, gdn.qkv_dim_tp, gdn.qkvz_dim_tp = 6, QZ, AZ
     gdn._fuse_ab = gdn._fuse_agmm = True
+    gdn._gdn_l1 = False
     gdn.args = SimpleNamespace(prefill_agmm_bf8=False, ccl_topology=lambda: None)
     gdn.tw, gdn.tt_ccl, gdn.cfg = {"qkvz": "w_qkvz"}, None, "hifi2"
     gdn._cfg_onehot = "onehot"

@@ -56,6 +56,8 @@ Conventions (mirror tests/yolo_ops/):
 
 from __future__ import annotations
 
+import os
+
 import pytest  # noqa: F401  (re-exported convenience for op files)
 import torch  # noqa: F401
 
@@ -141,6 +143,102 @@ def xfail_on_quasar(reason: str) -> None:
     """Mark the running case xfail on Quasar for a known, tracked Quasar limitation."""
     if is_quasar():
         pytest.xfail(reason)
+
+
+# =============================================================================
+# bfloat8_b stand-ins (Quasar has no block-float formats)
+# =============================================================================
+
+# Quasar has no bfloat8_b (``is_supported_quasar`` in tt_backend_api_types.cpp), so a bfloat8_b
+# case is rejected before the op runs. The same three env switches as the oft_ops / gpt_oss /
+# panoptic_deeplab suites pick what bfloat8_b is run as instead (set at most one):
+#
+#   * ``TTNN_GRAPH_OPS_BF8_AS_BF16=1``   bfloat8_b -> bfloat16
+#   * ``TTNN_GRAPH_OPS_BF8_AS_MXFP8R=1`` bfloat8_b -> MXFP8R (``ttnn.mxfp8_e5m2``, 5-bit exponent)
+#   * ``TTNN_GRAPH_OPS_BF8_AS_MXFP8P=1`` bfloat8_b -> MXFP8P (``ttnn.mxfp8_e4m3``, 4-bit exponent)
+#
+# The switches apply on every architecture, so a stand-in can also be checked on Wormhole /
+# Blackhole. Only the files that call ``bf8_dtype`` honour them. Other suites can import these
+# helpers from here, so different suites always pick the same stand-in.
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "") not in ("", "0", "false", "False")
+
+
+BF8_AS_BF16 = _env_flag("TTNN_GRAPH_OPS_BF8_AS_BF16")
+BF8_AS_MXFP8R = _env_flag("TTNN_GRAPH_OPS_BF8_AS_MXFP8R")
+BF8_AS_MXFP8P = _env_flag("TTNN_GRAPH_OPS_BF8_AS_MXFP8P")
+if BF8_AS_BF16 + BF8_AS_MXFP8R + BF8_AS_MXFP8P > 1:
+    raise ValueError(
+        "set at most one of TTNN_GRAPH_OPS_BF8_AS_BF16, TTNN_GRAPH_OPS_BF8_AS_MXFP8R, TTNN_GRAPH_OPS_BF8_AS_MXFP8P"
+    )
+
+# ttnn dtype that bfloat8_b is replaced with, or None when no switch is set.
+BF8_STAND_IN = (
+    ttnn.bfloat16 if BF8_AS_BF16 else ttnn.mxfp8_e5m2 if BF8_AS_MXFP8R else ttnn.mxfp8_e4m3 if BF8_AS_MXFP8P else None
+)
+
+# Block-float dtypes: values share a per-block exponent, so results get a looser PCC floor.
+BLOCK_FLOAT_DTYPES = (ttnn.bfloat8_b, ttnn.mxfp8_e5m2, ttnn.mxfp8_e4m3)
+
+
+def bf8_dtype(name: str):
+    """The ttnn dtype for ``DTYPES`` key ``name``, with bfloat8_b replaced by the switch's stand-in."""
+    dtype = DTYPES[name]
+    if dtype == ttnn.bfloat8_b and BF8_STAND_IN is not None:
+        return BF8_STAND_IN
+    return dtype
+
+
+def xfail_bf8_on_quasar(*names: str) -> None:
+    """xfail on Quasar when a bfloat8_b case runs with no ``TTNN_GRAPH_OPS_BF8_AS_*`` switch set."""
+    if BF8_STAND_IN is None and "bfp8" in names:
+        xfail_on_quasar(
+            "Quasar has no bfloat8_b format; set TTNN_GRAPH_OPS_BF8_AS_BF16, "
+            "TTNN_GRAPH_OPS_BF8_AS_MXFP8R or TTNN_GRAPH_OPS_BF8_AS_MXFP8P to run it as a stand-in"
+        )
+
+
+def is_mx_stand_in(name: str) -> bool:
+    """True when ``DTYPES`` key ``name`` is bfloat8_b and the switch replaces it with an MX format."""
+    return name == "bfp8" and BF8_STAND_IN in (ttnn.mxfp8_e5m2, ttnn.mxfp8_e4m3)
+
+
+def xfail_bf16_mx_activation_on_quasar(a_dt: str, b_dt: str) -> None:
+    """xfail on Quasar for a bf16 + bfloat8_b binary op with a fused activation when bfloat8_b runs as MX.
+
+    Quasar binary_ng refuses a bf16 and an MX operand with an activation (#69692).
+    """
+    if sorted((a_dt, b_dt)) == ["bf16", "bfp8"] and is_mx_stand_in("bfp8"):
+        xfail_on_quasar(
+            "Quasar binary_ng refuses a bf16 + MX pair with a fused activation (#69692); "
+            "run it with TTNN_GRAPH_OPS_BF8_AS_BF16"
+        )
+
+
+# =============================================================================
+# uint32 stand-in (Quasar has no uint32 format)
+# =============================================================================
+
+# Quasar has no uint32 either (``is_supported_quasar``), so a uint32 tensor is rejected before the
+# op runs. ``TTNN_GRAPH_OPS_UINT32_AS_INT32=1`` runs uint32 tensors as int32 instead. Results are
+# the same as long as every value stays below 2^31; tests that use ``uint32_dtype`` keep them there.
+# Like the bfloat8_b switches, it applies on every architecture, so the stand-in can also be
+# checked on Wormhole / Blackhole.
+
+UINT32_AS_INT32 = _env_flag("TTNN_GRAPH_OPS_UINT32_AS_INT32")
+
+
+def uint32_dtype():
+    """``ttnn.uint32``, or ``ttnn.int32`` when ``TTNN_GRAPH_OPS_UINT32_AS_INT32`` is set."""
+    return ttnn.int32 if UINT32_AS_INT32 else ttnn.uint32
+
+
+def xfail_uint32_on_quasar() -> None:
+    """xfail on Quasar when a uint32 case runs without ``TTNN_GRAPH_OPS_UINT32_AS_INT32``."""
+    if not UINT32_AS_INT32:
+        xfail_on_quasar("Quasar has no uint32 format; set TTNN_GRAPH_OPS_UINT32_AS_INT32 to run it as int32")
 
 
 # =============================================================================
@@ -241,14 +339,15 @@ def run_binary(
 
     ``a_mem`` / ``b_mem`` / ``out_mem`` are ``resolve_memcfg`` specs. ``relu`` fuses ReLU via
     ``activations`` (the ResNet residual adds ran with ``PACK_RELU``). ``b_transform`` maps the
-    random torch ``b`` into the op's valid domain (e.g. nonzero divisors).
+    random torch ``b`` into the op's valid domain (e.g. nonzero divisors). A ``"bfp8"`` operand
+    runs as the ``TTNN_GRAPH_OPS_BF8_AS_*`` stand-in when one is set (see ``bf8_dtype``).
     """
     a_torch = torch_rand(a_shape)
     b_torch = torch_rand(b_shape)
     if b_transform is not None:
         b_torch = b_transform(b_torch)
-    a = to_tt_mem(a_torch, mesh, a_mem, dtype=DTYPES[a_dt], layout=layout)
-    b = to_tt_mem(b_torch, mesh, b_mem, dtype=DTYPES[b_dt], layout=layout)
+    a = to_tt_mem(a_torch, mesh, a_mem, dtype=bf8_dtype(a_dt), layout=layout)
+    b = to_tt_mem(b_torch, mesh, b_mem, dtype=bf8_dtype(b_dt), layout=layout)
 
     kwargs = {"memory_config": resolve_memcfg(out_mem, mesh)}
     if relu:

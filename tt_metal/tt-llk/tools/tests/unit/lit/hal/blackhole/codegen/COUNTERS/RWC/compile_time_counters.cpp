@@ -40,7 +40,7 @@ extern "C" __attribute__((noinline, used)) void increment_dest()
 // CHECK-NEXT: ttincrwc 0,8,0,0{{$}}
 // CHECK-NEXT: ret
 
-// Without a SETRWC-only field, AdvanceAndReset is encoded in INCRWC.
+// Without a SETRWC-only field, AdvanceAndReset is encoded in SETRWC by default, as production writes it.
 extern "C" __attribute__((noinline, used)) void advance_and_reset_dest()
 {
     constexpr auto base = rwc::MathCounter {.dest = rwc::AdvanceAndReset(8)};
@@ -48,6 +48,17 @@ extern "C" __attribute__((noinline, used)) void advance_and_reset_dest()
 }
 
 // CHECK-LABEL: <advance_and_reset_dest>:
+// CHECK-NEXT: ttsetrwc 0,4,8,0,0,4{{$}}
+// CHECK-NEXT: ret
+
+// The flexible encoding can ask for INCRWC instead.
+extern "C" __attribute__((noinline, used)) void advance_and_reset_dest_incrwc()
+{
+    constexpr auto base = rwc::MathCounter {.dest = rwc::AdvanceAndReset(8), .flexible = rwc::Encoding::Incrwc};
+    counters::set<base>();
+}
+
+// CHECK-LABEL: <advance_and_reset_dest_incrwc>:
 // CHECK-NEXT: ttincrwc 4,8,0,0{{$}}
 // CHECK-NEXT: ret
 
@@ -59,7 +70,7 @@ extern "C" __attribute__((noinline, used)) void rewind_sources()
 }
 
 // CHECK-LABEL: <rewind_sources>:
-// CHECK-NEXT: ttincrwc 3,0,0,0{{$}}
+// CHECK-NEXT: ttsetrwc 0,3,0,0,0,3{{$}}
 // CHECK-NEXT: ret
 
 // A one-sided rewind sets only that source's CR bit.
@@ -70,7 +81,7 @@ extern "C" __attribute__((noinline, used)) void rewind_src_b()
 }
 
 // CHECK-LABEL: <rewind_src_b>:
-// CHECK-NEXT: ttincrwc 2,0,2,0{{$}}
+// CHECK-NEXT: ttsetrwc 0,2,0,2,0,2{{$}}
 // CHECK-NEXT: ret
 
 // Set needs SETRWC, so the SrcA rewind joins it with SrcA's CR and write bits.

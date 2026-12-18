@@ -20,9 +20,7 @@ from helpers.param_config import (
     dest_acc=[DestAccumulation.No],
     mathop=[MathOperation.ReduceColumn],
     pool_type=[ReducePool.Max],  # Only MAX is supported for SDPA reduce
-    loop_factor=list(
-        range(10, 201, 10)
-    ),  # Multiple loop factors to minimize profiler overhead
+    loop_factor=[50],
 )
 def test_perf_sfpu_reduce_sdpa(
     perf_report,

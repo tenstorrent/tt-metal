@@ -50,6 +50,15 @@ public:
         uint32_t fifo_size,
         H2DMode h2d_mode);
 
+    // Owner, worker-core receiver in a caller's L1 buffer. Mirrors H2DSocket's MeshBuffer ctor.
+    H2DSocketImpl(
+        MeshDevice& mesh_device,
+        const MeshCoreCoord& recv_core,
+        uint32_t fifo_size,
+        const MeshBuffer& l1_buffer,
+        uint32_t l1_offset,
+        H2DMode h2d_mode);
+
     // Owner, L2CPU receiver. Mirrors H2DSocket's L2CPU ctor.
     H2DSocketImpl(
         MeshDevice& mesh_device,
@@ -105,9 +114,7 @@ public:
     void notify_receiver_unfenced();
     void barrier(std::optional<uint32_t> timeout_ms);
     // True when pages go through the socket's own receiver window rather than the cluster.write_core fallback.
-    bool writes_through_window() const {
-        return receiver_core_window_ != nullptr || (core_writer_ != nullptr && core_writer_->windowed());
-    }
+    bool writes_through_window() const;
 
 private:
     H2DSocketImpl() = default;
@@ -145,6 +152,8 @@ private:
         const PinnedBufferInfo& bytes_acked_info,
         const PinnedBufferInfo& data_info);
     void init_receiver_tlb(const std::shared_ptr<MeshDevice>& mesh_device);
+    // Owner-rank setup of a worker-core receiver; needs config_buffer_address_ and aligned_data_buf_start_ set.
+    void init_owner_endpoint(const std::shared_ptr<MeshDevice>& mesh_device);
 
     // Mock owner only: alias bytes_acked_ptr_ to bytes_sent_ so the FIFO reads as drained.
     // Connectors remain context-free and do not use this path.

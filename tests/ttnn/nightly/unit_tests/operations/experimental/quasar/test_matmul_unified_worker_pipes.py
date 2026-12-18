@@ -41,8 +41,7 @@ def _compute_kernel_config(device):
         # HiFi4 with fp32 accumulation miscomputes isolated elements on Wormhole (the op warns); HiFi3 there.
         math_fidelity=ttnn.MathFidelity.HiFi3 if arch == ttnn.device.Arch.WORMHOLE_B0 else ttnn.MathFidelity.HiFi4,
         math_approx_mode=False,
-        # A 32-bit DST over K chunks longer than 2 tiles hangs on Quasar (#62102), apart from the pipes.
-        fp32_dest_acc_en=arch != ttnn.device.Arch.QUASAR,
+        fp32_dest_acc_en=True,
         packer_l1_acc=True,
     )
 
@@ -75,7 +74,7 @@ def test_unified_matmul_worker_pipes(
     layout = _Layout(device, recv_per_reader)
     layout.in0_block_w = in0_block_w
     entry_sizes = [layout.entry_size(dtype, per_core_n) for dtype, per_core_n in _TWO_TENSORS]
-    _space, pipes = _make_pipes(device, layout, _ring_size(entry_sizes))
+    _space, pipes = _make_pipes(device, layout, _ring_size(device, entry_sizes))
     runs = [_make_weights(device, layout, _TWO_TENSORS, num_layers, seed=run) for run in range(2)]
 
     torch.manual_seed(1234)
@@ -189,7 +188,7 @@ def test_unified_matmul_minimal_worker_pipe(device, num_layers, num_receivers, i
         device,
         sender_cores=layout.sender_cores,
         receiver_domain=layout.receiver_cores,
-        ring_size=round_up(5 * layout.entry_size // 2, ttnn.get_l1_alignment()),
+        ring_size=round_up(5 * layout.entry_size // 2, ttnn.get_l1_alignment(device)),
         max_receivers_per_pipe=num_receivers,
     )
     pipes = space.create_pipes(layout.mapping)
@@ -244,7 +243,7 @@ def test_rejects_a_guessed_K_chunk_over_worker_pipes(device, expect_error, cores
         device,
         sender_cores=layout.sender_cores,
         receiver_domain=layout.receiver_cores,
-        ring_size=round_up(5 * layout.entry_size // 2, ttnn.get_l1_alignment()),
+        ring_size=round_up(5 * layout.entry_size // 2, ttnn.get_l1_alignment(device)),
         max_receivers_per_pipe=1,
     )
     pipes = space.create_pipes(layout.mapping)
