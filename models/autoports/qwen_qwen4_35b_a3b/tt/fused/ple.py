@@ -60,8 +60,25 @@ def _dev(t, md, dt):
     return ttnn.to_device(x, md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
+def pack_ple_weights(wk, wv):
+    """wk [2048, 8192] (= key_proj^T), wv [2048, 2048] -> [32, 20480*32]: interleaved page P = (jl*320 + k*5 + q)*8 + b
+    holds tile (k, s*64 + j) of wk (q = s < 4) or (k, j) of wv (q = 4), j = 8 jl + b. Worker j's tiles are contiguous
+    in bank j % 8 (bank-local tile index (j / 8) * 320 + k*5 + q)."""
+    wt = wk.reshape(64, 32, 256, 32).permute(0, 2, 1, 3)  # [k, n, 32, 32]
+    vt = wv.reshape(64, 32, 64, 32).permute(0, 2, 1, 3)
+    jl, k, q, b = torch.meshgrid(torch.arange(8), torch.arange(64), torch.arange(5), torch.arange(8), indexing="ij")
+    P = (((jl * 64 + k) * 5 + q) * 8 + b).reshape(-1)
+    j = (8 * jl + b).reshape(-1)
+    k, q = k.reshape(-1), q.reshape(-1)
+    out = torch.empty(64 * 320, 32, 32)
+    mk = q < 4
+    out[P[mk]] = wt[k[mk], q[mk] * 64 + j[mk]]
+    out[P[~mk]] = vt[k[~mk], j[~mk]]
+    return out.permute(1, 0, 2).reshape(32, 64 * 320 * 32)
+
+
 def load_ple_decode(L, li):
-    """Decode-side PLE tensors (replicated). Wk / Wv share the cache entries of tt.weights.load_ple."""
+    """Decode-side PLE tensors (replicated): bank-packed Wk|Wv, (1+wk)(1+wq), 1+wc, conv taps."""
     pf = f"layers.{li}.ple."
     key = f"L{li}.ple"
     raw = lambda n: L.raw(pf + n).float()  # noqa: E731
@@ -84,8 +101,12 @@ def load_ple_decode(L, li):
         return t
 
     return dict(
-        Wk=L.put(f"{key}.Wk", lambda: raw("key_proj.weight").T.contiguous(), ttnn.bfloat8_b, False),
-        Wv=L.put(f"{key}.Wv", lambda: raw("value_proj.weight").T.contiguous(), ttnn.bfloat8_b, False),
+        wp=L.put(
+            f"{key}.dec_wpack",
+            lambda: pack_ple_weights(raw("key_proj.weight").T, raw("value_proj.weight").T),
+            ttnn.bfloat8_b,
+            False,
+        ),
         wqk=L.put(f"{key}.dec_wqk", b_wqk, ttnn.float32, False),
         wc=L.put(f"{key}.dec_wc", b_wc, ttnn.float32, False),
         cw=L.put(f"{key}.dec_cw", b_cw, ttnn.bfloat16, False),
@@ -115,7 +136,7 @@ def build(md, plan, t, ts):
     hub_crs = crs([cc(HUB)])
     wh_crs = crs([cc(c) for c in plan.wk] + [cc(HUB)])
     cb = CBAlloc(all_crs)
-    for name, fmt, n in [("emb", "bf16", 64), ("g", "fp32", 2), ("pr", "fp32", 64), ("ts", "bf16", 2)]:
+    for name, fmt, n in [("emb", "bf16", 64), ("g", "fp32", 8), ("pr", "fp32", 64), ("ts", "bf16", 2)]:
         cb.add(name, fmt, n)
     cb.add("cst", "bf16", 21, wh_crs)
     for name, fmt, n in [
@@ -130,7 +151,6 @@ def build(md, plan, t, ts):
         ("a", "fp32", 4),
         ("sq", "fp32", 13),
         ("part", "fp32", 1),
-        ("gc", "fp32", 8),
         ("gv", "fp32", 4),
         ("t", "fp32", 4),
         ("cin", "fp32", 4),
@@ -141,6 +161,7 @@ def build(md, plan, t, ts):
     l1_wk = cb.total
     cb.add("hs", "fp32", 1, hub_crs)
     cb.add("hx", "fp32", 4, hub_crs)
+    cb.add("hy", "fp32", 2, hub_crs)
     sems = ["sem_emb", "sem_pr", "sem_g"]
     named = cb.named_args() + [(s, i) for i, s in enumerate(sems)] + [("kc", plan.kc), ("dfl", plan.dfl)]
     noc = lambda c: md.worker_core_from_logical_core(cc(c))  # noqa: E731
@@ -149,8 +170,8 @@ def build(md, plan, t, ts):
     common = [
         t["hin"].buffer_address(),
         t["emb"].buffer_address(),
-        t["Wk"].buffer_address(),
-        t["Wv"].buffer_address(),
+        t["wp"].buffer_address(),
+        t["wp"].buffer_address(),
         t["wqk"].buffer_address(),
         t["wc"].buffer_address(),
         t["cw"].buffer_address(),
@@ -225,7 +246,7 @@ class PleLayer:
         self.cst = _dev(ple_consts(), md, ttnn.bfloat16)
         self.t = dict(hin=hin, hout=hout, emb=emb, st=conv_state, cst=self.cst, **w)
         self.prog, self.l1_wk = build(md, self.plan, self.t, shared.ts)
-        self.io = [hin, emb, w["Wk"], w["Wv"], w["wqk"], w["wc"], w["cw"], conv_state, hout, self.cst, shared.ts]
+        self.io = [hin, emb, w["wp"], w["wqk"], w["wc"], w["cw"], conv_state, hout, self.cst, shared.ts]
 
     def run(self):
         ttnn.generic_op(self.io, self.prog)

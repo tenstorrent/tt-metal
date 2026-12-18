@@ -30,8 +30,8 @@ constexpr uint32_t cb_emb = NCT("cb_emb"), cb_g = NCT("cb_g"), cb_pr = NCT("cb_p
 constexpr uint32_t cb_cst = NCT("cb_cst"), cb_w = NCT("cb_w"), cb_h = NCT("cb_h"), cb_wqk = NCT("cb_wqk"),
                    cb_wc = NCT("cb_wc"), cb_cw = NCT("cb_cw"), cb_st = NCT("cb_st"), cb_key = NCT("cb_key"),
                    cb_val = NCT("cb_val"), cb_a = NCT("cb_a"), cb_sq = NCT("cb_sq"), cb_part = NCT("cb_part"),
-                   cb_gc = NCT("cb_gc"), cb_gv = NCT("cb_gv"), cb_t = NCT("cb_t"), cb_cin = NCT("cb_cin"),
-                   cb_cinb = NCT("cb_cinb"), cb_out = NCT("cb_out"), cb_hs = NCT("cb_hs"), cb_hx = NCT("cb_hx");
+                   cb_gv = NCT("cb_gv"), cb_t = NCT("cb_t"), cb_cin = NCT("cb_cin"), cb_cinb = NCT("cb_cinb"),
+                   cb_out = NCT("cb_out"), cb_hs = NCT("cb_hs"), cb_hx = NCT("cb_hx"), cb_hy = NCT("cb_hy");
 
 constexpr uint32_t SEM_EMB = NCT("sem_emb"), SEM_PR = NCT("sem_pr"), SEM_G = NCT("sem_g");
 
@@ -49,8 +49,8 @@ constexpr uint32_t C_E = 0, C_SH = 13, C_BC = 16, C_P = 17, N_CST = 21;
 enum CA : uint32_t {
     A_H = 0,  // hin [32, 8192] bf16
     A_EMB,    // emb [32, 2048] bf16
-    A_WK,     // [2048, 8192] bfp8
-    A_WV,     // [2048, 2048] bfp8
+    A_WK,     // bank-packed [Wk | Wv] tiles, bfp8 (pack_ple_weights)
+    A_WV,     // unused
     A_WQK,    // [32, 8192] fp32, row 0 = (1 + wk)(1 + wq)
     A_WC,     // [32, 8192] fp32, row 0 = 1 + norm_conv
     A_CW,     // [4*32, 8192] bf16, tile row t: row 0 = conv tap t
@@ -129,39 +129,7 @@ void kernel_main() {
         cb_push_back(cb_h, 4);
         cb_push_back(cb_wqk, 4);
         stamp<cb_ts>(1);
-        // weights: k-major, slot k*5 + q (q < 4: Wk column s*64 + j, q = 4: Wv column j); all in bank j % 8
-        const uint32_t bank = j % 8;
-        const uint8_t rn = (uint8_t)pa(P_RN);
-        const uint64_t bk64 = get_noc_addr_from_bank_id<true>(bank, ca(A_WK), rn);
-        const uint32_t bk = (uint32_t)bk64;
-        const uint32_t bv = (uint32_t)get_noc_addr_from_bank_id<true>(bank, ca(A_WV), rn);
-        reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, rn);
-        noc_async_read_one_packet_set_state(bk64, WT_BYTES, 0, rn);
-        const uint32_t ring = get_write_ptr(cb_w);
-        const uint32_t jl = j / 8;
-        for (uint32_t i = 0; i < NCH + DFL; i++) {
-            if (i < NCH) {
-                const uint32_t trid = (i & 7) + 1;
-                noc_async_read_set_trid(trid, rn);
-                uint32_t l1 = ring + i * KC * NQ * WT_BYTES;
-                for (uint32_t k = i * KC; k < (i + 1) * KC; k++) {
-                    for (uint32_t s = 0; s < 4; s++) {
-                        noc_async_read_one_packet_with_state_with_trid(
-                            bk, (k * 32 + s * 8 + jl) * WT_BYTES, l1, trid, rn);
-                        l1 += WT_BYTES;
-                    }
-                    noc_async_read_one_packet_with_state_with_trid(bv, (k * 8 + jl) * WT_BYTES, l1, trid, rn);
-                    l1 += WT_BYTES;
-                }
-            }
-            if (i >= DFL) {
-                noc_async_read_barrier_with_trid(((i - DFL) & 7) + 1, rn);
-                cb_reserve_back(cb_w, KC * NQ);
-                cb_push_back(cb_w, KC * NQ);
-            }
-        }
-        stamp<cb_ts>(2);
-        // late inputs: conv state (9 rows), conv taps, conv norm
+        // state inputs first (the BRISC shifts rows 0..7 while the weights stream)
         cb_reserve_back(cb_st, 36);
         for (uint32_t r = 0; r < 9; r++) {
             read_pages(ca(A_ST), cb_st, r * 4, r * 256 + j, 4, 64);
@@ -177,6 +145,34 @@ void kernel_main() {
         cb_push_back(cb_cw, 16);
         cb_push_back(cb_wc, 4);
         stamp<cb_ts>(3);
+        // weights (bank-packed, tt/fused/ple.py pack_ple_weights): worker j's 320 tiles are contiguous in bank j % 8
+        // at bank-local tile (j / 8) * 320, k-major, slot k*5 + q (q < 4: Wk column s*64 + j, q = 4: Wv column j)
+        const uint32_t bank = j % 8;
+        const uint8_t rn = (uint8_t)pa(P_RN);
+        const uint64_t bk64 = get_noc_addr_from_bank_id<true>(bank, ca(A_WK), rn);
+        const uint32_t bk = (uint32_t)bk64;
+        reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, rn);
+        noc_async_read_one_packet_set_state(bk64, NQ * WT_BYTES, 0, rn);
+        const uint32_t ring = get_write_ptr(cb_w);
+        const uint32_t jl = j / 8;
+        for (uint32_t i = 0; i < NCH + DFL; i++) {
+            if (i < NCH) {
+                const uint32_t trid = (i & 7) + 1;
+                noc_async_read_set_trid(trid, rn);
+                uint32_t l1 = ring + i * KC * NQ * WT_BYTES;
+                for (uint32_t k = i * KC; k < (i + 1) * KC; k++) {
+                    noc_async_read_one_packet_with_state_with_trid(
+                        bk, (jl * KT * NQ + k * NQ) * WT_BYTES, l1, trid, rn);
+                    l1 += NQ * WT_BYTES;
+                }
+            }
+            if (i >= DFL) {
+                noc_async_read_barrier_with_trid(((i - DFL) & 7) + 1, rn);
+                cb_reserve_back(cb_w, KC * NQ);
+                cb_push_back(cb_w, KC * NQ);
+            }
+        }
+        stamp<cb_ts>(2);
     }
     if constexpr (Role::wk || Role::hub) {
         ts_flush<cb_ts>(ca(A_TS), cidx);
@@ -190,8 +186,8 @@ void kernel_main() {
         cb_reserve_back(cb_pr, NW);
         cb_push_back(cb_pr, NW);
         stamp<cb_ts>(2);
-        cb_wait_front(cb_g, 2);
-        mcast_all(get_read_ptr(cb_g), 2 * 4096, get_semaphore(SEM_G));
+        cb_wait_front(cb_g, 8);
+        mcast_all(get_read_ptr(cb_g), 8 * 4096, get_semaphore(SEM_G));
         stamp<cb_ts>(3);
         ts_flush<cb_ts>(ca(A_TS), cidx);
     }
@@ -214,8 +210,8 @@ void kernel_main() {
         noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(hx, hy, get_semaphore(SEM_PR)), 1);
         wait_sem(get_semaphore(SEM_G), 1);
-        cb_reserve_back(cb_g, 2);
-        cb_push_back(cb_g, 2);
+        cb_reserve_back(cb_g, 8);
+        cb_push_back(cb_g, 8);
         stamp<cb_ts>(6);
         // state row 8 <- cin; hout
         cb_wait_front(cb_cinb, 4);
@@ -263,8 +259,8 @@ void kernel_main() {
         }
         cb_push_back(cb_hx, 4);
         cb_wait_front(cb_hx, 4);
-        cb_reserve_back(cb_g, 2);
-        cfg_un(cb_hx, cb_g);
+        cb_reserve_back(cb_hy, 2);
+        cfg_un(cb_hx, cb_hy);
         copy_init(cb_hx);
         tile_regs_acquire();
         copy_tile(cb_hx, 0, 0);  // K
@@ -314,10 +310,24 @@ void kernel_main() {
         mul_binary_tile(0, 1, 1);
         tile_regs_commit();
         tile_regs_wait();
-        pack_to(0, cb_g, 0);
-        pack_to(1, cb_g, 1);
+        pack_to(0, cb_hy, 0);
+        pack_to(1, cb_hy, 1);
         tile_regs_release();
-        cb_push_back(cb_g, 2);
+        cb_push_back(cb_hy, 2);
+        // g[s] = sg_s in col 0, g[4 + s] = cs_s in col 0 (column-broadcast operands for the workers)
+        cb_wait_front(cb_hy, 2);
+        cb_reserve_back(cb_g, 8);
+        cfg_mm(cb_hy, cb_cst, cb_g);
+        matmul_init(cb_hy, cb_cst);
+        for (uint32_t i = 0; i < 8; i++) {
+            tile_regs_acquire();
+            matmul_tiles(cb_hy, cb_cst, i / 4, C_P + (i % 4), 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_to(0, cb_g, i);
+            tile_regs_release();
+        }
+        cb_push_back(cb_g, 8);
     }
     if constexpr (Role::wk) {
         compute_kernel_hw_startup(cb_emb, cb_w, cb_key);
@@ -392,29 +402,15 @@ void kernel_main() {
         pack_to(0, cb_part, 0);
         tile_regs_release();
         cb_push_back(cb_part, 1);
-        // per-row scalars from the hub: gc[s] = sg_s in col 0, gc[4 + s] = cs_s in col 0
-        cb_wait_front(cb_g, 2);
-        cb_reserve_back(cb_gc, 8);
-        cfg_mm(cb_g, cb_cst, cb_gc);
-        matmul_init(cb_g, cb_cst);
-        for (uint32_t i = 0; i < 8; i++) {
-            tile_regs_acquire();
-            matmul_tiles(cb_g, cb_cst, i / 4, C_P + (i % 4), 0);
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_to(0, cb_gc, i);
-            tile_regs_release();
-        }
-        cb_push_back(cb_gc, 8);
-        cb_wait_front(cb_gc, 8);
+        cb_wait_front(cb_g, 8);  // g[s] = sg_s, g[4 + s] = cs_s (col 0)
         // gv_s = val * sg_s; t_s = val * cs_s
         cb_reserve_back(cb_gv, 4);
         cb_reserve_back(cb_t, 4);
-        cfg_bin(cb_val, cb_gc, cb_gv);
-        mul_bcast_cols_init(cb_val, cb_gc);
+        cfg_bin(cb_val, cb_g, cb_gv);
+        mul_bcast_cols_init(cb_val, cb_g);
         for (uint32_t i = 0; i < 8; i++) {
             tile_regs_acquire();
-            mul_tiles_bcast_cols(cb_val, cb_gc, 0, i, 0);
+            mul_tiles_bcast_cols(cb_val, cb_g, 0, i, 0);
             tile_regs_commit();
             tile_regs_wait();
             pack_to(0, i < 4 ? cb_gv : cb_t, i % 4);
