@@ -87,6 +87,31 @@ def _hc_blob_host(L, li, banks=None):
     return pack_blobs(hb, banks if banks is not None else balanced_banks([x.shape[0] for x in hb]))
 
 
+def dp_raw():
+    """MOE_DP_RAW=1: the HC down partial runs on 4 column tiles of one stream (s = j // 16) without r, and the
+    reducers apply r per stream (hc_mix.hpp hc_xnw / red_down_r): dp no longer waits for the r multicast."""
+    return os.environ.get("MOE_DP_RAW", "0") == "1"
+
+
+def _hc_blob_host_raw(L, li, banks=None):
+    """dp_raw blob per HC core j: wd tiles of the 4 column tiles 4q..4q+3 of stream s (s = j // 16, q = j % 16),
+    order [i * 9 + n], then the same wu row tiles as _hc_blob_host (the up/gate stage keeps column j of every stream).
+    """
+    pa = f"layers.{li}.mlp_hyper_connection."
+    wdT = torch.zeros(8192, 288)
+    wdT[:, :256] = L.raw(pa + "input_mix_weight_down.weight").float().T
+    wdT[:, 256:260] = L.raw(pa + "block_inject_weight.weight").float().T
+    td = tiles_of(wdT)  # [256, 9]
+    tu = tiles_of(L.raw(pa + "input_mix_weight_up.weight").float().T.contiguous())  # [8, 256]
+    hb = []
+    for j in HC:
+        s, q = j // 16, j % 16
+        a = [td[s * 64 + 4 * q + i, n] for i in range(4) for n in range(9)]
+        b = [tu[k, s_ * 64 + j] for s_ in range(4) for k in range(8)]
+        hb.append(torch.stack(a + b))
+    return pack_blobs(hb, banks if banks is not None else balanced_banks([x.shape[0] for x in hb]))
+
+
 def hc_banks(md):
     """MOE_HC_NEAR=1: HC core j reads its blob (NCRISC, NOC1) from a bank near it (pack.near_banks); default 0: the
     balanced assignment (bank j % 8). Measured: no gain, see docs/MOE_LAYER.md."""
@@ -97,7 +122,8 @@ def hc_banks(md):
 
 
 def hc_blob(L, li, md):
-    PACK_CACHE = pack_dir(_hc_blob_host)  # cache dir keyed by the packing code (tt/fused/pack_key.py)
+    fn = _hc_blob_host_raw if dp_raw() else _hc_blob_host
+    PACK_CACHE = pack_dir(fn)  # cache dir keyed by the packing code (tt/fused/pack_key.py)
     banks = hc_banks(md)
     key = f"L{li}.moe_hc.hw" + ("" if banks is None else ".near1")
     pt, pm = os.path.join(PACK_CACHE, key + ".tensorbin"), os.path.join(PACK_CACHE, key + ".meta.pt")
@@ -105,7 +131,7 @@ def hc_blob(L, li, md):
         host, p0 = ttnn.load_tensor(pt), torch.load(pm)
     else:
         os.makedirs(PACK_CACHE, exist_ok=True)
-        w, p0 = _hc_blob_host(L, li, banks)
+        w, p0 = fn(L, li, banks)
         host = ttnn.from_torch(
             w, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(md)
         )
@@ -146,65 +172,70 @@ def rt_map(li, R, B=32):
 
 def layout(EXP, RT, EXPR, R, KB, NBLK):
     la = LayoutAlloc()
-    for name, fmt, n, cores in [
-        # multicast / remote targets first (same offset on every core of the set). Order matters: a CB goes at the
-        # max top over its cores, so role-private CBs of small roles come last (leaders are never expert cores).
-        ("xm", "bf16", 64, XFR + [MHUB]),
-        ("r", "bf16", 4, HCR + [MHUB]),
-        ("h", "bf16", 8, HCR + [MHUB]),
-        ("inj", "bf16", 4, HCR + [MHUB]),
-        ("hcst", "bf16", 12, HCR + [MHUB] + RED),
-        ("cst", "bf16", 33, EXPR + [RHUB]),
-        ("W", "fp32", 9, EXPR + [RHUB]),
-        ("rt", "bf16", 1, EXPR + [RHUB]),
-        # HC mix + partial sum + combine
-        ("pin", "fp32", R, HC),
-        ("x", "fp32", 4, HC),
-        ("xc", "fp32", 4, HC),
-        ("nw", "bf16", 4, HC),
-        ("wd", "bfp8", 36, HC),
-        ("wu", "bfp8", 32, HC),
-        ("sq", "fp32", 4, HC),
-        ("ss", "fp32", 1, HC),
-        ("xn", "bf16", 4, HC),
-        ("dp", "fp32", 9, HC),
-        ("g", "bf16", 4, HC),
-        ("bin", "bf16", 1, HC),
-        ("tmp", "bf16", 4, HC),
-        ("yp", "bf16", 1, HC),
-        ("rr", "bf16", 1, HC),
-        ("hn", "fp32", 4, HC),
-        # experts
-        ("hx", "bf16", 16, EXP),
-        ("gu", "bfp8", NBLK * 2 * KB, EXP),
-        ("dn", "bfp8", 3 * 64, EXP),
-        ("eh", "bf16", 2, EXP),
-        ("acc", "fp32", 16, EXP),
-        ("po", "fp32", 8, EXP),
-        # routers
-        ("lg", "fp32", 9, RT + [RHUB]),
-        ("tk", "bf16", 8, RT + [RHUB]),
-        ("rq", "fp32", 3, RT),
-        ("wr", "bf16", 16, RT),
-        ("rpo", "fp32", 1, RT),
-        ("tks", "bf16", 1, RT),
-        # leaders, hubs
-        ("ssr", "fp32", 8, LEAD + [MHUB]),
-        ("ssl", "fp32", 1, LEAD),
-        ("hs", "fp32", 16, [MHUB]),
-        ("rdp", "fp32", 64, RED),
-        ("rh", "bf16", 4, RED),
-        ("rt1", "fp32", 1, RED),
-        ("gg", "bf16", 64, [MHUB]),
-        ("sel", "fp32", 1, [RHUB]),
-        ("ws", "fp32", 1, [RHUB]),
-        ("p", "fp32", 1, [RHUB]),
-        ("s", "fp32", 1, [RHUB]),
-        ("fid", "bf16", 1, [RHUB]),
-        ("tok", "bf16", 1, [RHUB]),
-        ("tok2", "bf16", 1, [RHUB]),
-        ("ido", "bf16", 1, [RHUB]),
-    ]:
+    for name, fmt, n, cores in (
+        [
+            # multicast / remote targets first (same offset on every core of the set). Order matters: a CB goes at the
+            # max top over its cores, so role-private CBs of small roles come last (leaders are never expert cores).
+            ("xm", "bf16", 64, XFR + [MHUB]),
+            ("r", "bf16", 4, HCR + [MHUB] + (RED if dp_raw() else [])),
+            ("h", "bf16", 8, HCR + [MHUB]),
+            ("inj", "bf16", 4, HCR + [MHUB]),
+            ("hcst", "bf16", 12, HCR + [MHUB] + RED),
+            ("cst", "bf16", 33, EXPR + [RHUB]),
+            ("W", "fp32", 9, EXPR + [RHUB]),
+            ("rt", "bf16", 1, EXPR + [RHUB]),
+            # HC mix + partial sum + combine
+            ("pin", "fp32", R, HC),
+            ("x", "fp32", 4, HC),
+            ("xc", "fp32", 4, HC),
+            ("nw", "bf16", 4, HC),
+            ("wd", "bfp8", 36, HC),
+            ("wu", "bfp8", 32, HC),
+            ("sq", "fp32", 4, HC),
+            ("ss", "fp32", 1, HC),
+            ("xn", "bf16", 4, HC),
+            ("dp", "fp32", 9, HC),
+            ("g", "bf16", 4, HC),
+            ("bin", "bf16", 1, HC),
+            ("tmp", "bf16", 4, HC),
+            ("yp", "bf16", 1, HC),
+            ("rr", "bf16", 1, HC),
+            ("hn", "fp32", 4, HC),
+        ]
+        + ([("xd", "fp32", 4, HC), ("nwd", "bf16", 4, HC), ("xt", "bf16", 4, HC)] if dp_raw() else [])
+        + [
+            # experts
+            ("hx", "bf16", 16, EXP),
+            ("gu", "bfp8", NBLK * 2 * KB, EXP),
+            ("dn", "bfp8", 3 * 64, EXP),
+            ("eh", "bf16", 2, EXP),
+            ("acc", "fp32", 16, EXP),
+            ("po", "fp32", 8, EXP),
+            # routers
+            ("lg", "fp32", 9, RT + [RHUB]),
+            ("tk", "bf16", 8, RT + [RHUB]),
+            ("rq", "fp32", 3, RT),
+            ("wr", "bf16", 16, RT),
+            ("rpo", "fp32", 1, RT),
+            ("tks", "bf16", 1, RT),
+            # leaders, hubs
+            ("ssr", "fp32", 8, LEAD + [MHUB]),
+            ("ssl", "fp32", 1, LEAD),
+            ("hs", "fp32", 16, [MHUB]),
+            ("rdp", "fp32", 64, RED),
+            ("rh", "bf16", 4, RED),
+            ("rt1", "fp32", 1, RED),
+            ("gg", "bf16", 64, [MHUB]),
+            ("sel", "fp32", 1, [RHUB]),
+            ("ws", "fp32", 1, [RHUB]),
+            ("p", "fp32", 1, [RHUB]),
+            ("s", "fp32", 1, [RHUB]),
+            ("fid", "bf16", 1, [RHUB]),
+            ("tok", "bf16", 1, [RHUB]),
+            ("tok2", "bf16", 1, [RHUB]),
+            ("ido", "bf16", 1, [RHUB]),
+        ]
+    ):
         if RES and name in ("wd", "wu"):
             continue
         la.add(name, fmt, n, cores)
@@ -272,7 +303,10 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1, res=(0, 0, 0),
             ("res", int(RES)),
             # resident blob refill point: 0 after this program's HC mix, 1 after the expert partials are in
             ("res_at", int(os.environ.get("MOE_RES_AT", "0"))),
+            ("dp_raw", int(dp_raw())),
         ]
+        # dp_raw CBs only exist with MOE_DP_RAW=1; the kernel names them in every build
+        + ([] if dp_raw() else [("cb_xd", 0), ("cb_nwd", 0), ("cb_xt", 0)])
     )
     allc = list(range(110))
     cores = crs([core(i) for i in allc])

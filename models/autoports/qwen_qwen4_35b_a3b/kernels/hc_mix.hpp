@@ -267,6 +267,127 @@ ALWI void red_down(uint32_t n, uint32_t nin) {
     }
 }
 
+// ---------------------------------------------------------------- dp without r (moe_layer dp_raw)
+// The down partial of HC core j covers 4 column tiles of ONE stream s = j / 16 (x tiles s*64 + 4*(j%16) + i), so
+// dp_j = r_s * ((x_s * nw_s) @ wd_j) and r factors out: the core sends the raw partial before r is known and the
+// reducers apply r_s per stream group (red_down_r).
+// sums of squares of 4 tiles of stream s: ss = sum_i x_i^2 @ E_s (row sums land in column s)
+template <uint32_t cb_x, uint32_t cb_cst, uint32_t cb_sq, uint32_t cb_ss>
+ALWI void hc_sumsq_s(uint32_t s) {
+    cb_wait_front(cb_x, 4);
+    cb_wait_front(cb_cst, 12);
+    cb_reserve_back(cb_sq, 4);
+    cfg_bin(cb_x, cb_x, cb_sq);
+    mul_init(cb_x, cb_x);
+    for (uint32_t i = 0; i < 4; i++) {
+        tile_regs_acquire();
+        mul_tiles(cb_x, cb_x, i, i, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, cb_sq, i);
+        tile_regs_release();
+    }
+    cb_push_back(cb_sq, 4);
+    cb_wait_front(cb_sq, 4);
+    cb_reserve_back(cb_ss, 1);
+    cfg_mm(cb_sq, cb_cst, cb_ss);
+    matmul_init(cb_sq, cb_cst);
+    tile_regs_acquire();
+    for (uint32_t i = 0; i < 4; i++) {
+        matmul_tiles(cb_sq, cb_cst, i, 0 /*E_0*/ + s, 0);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_to(0, cb_ss, 0);
+    tile_regs_release();
+    cb_push_back(cb_ss, 1);
+}
+
+// t_i = x_i * nw_i[row0] (no r)
+template <uint32_t cb_x, uint32_t cb_nw, uint32_t cb_out>
+ALWI void hc_xnw() {
+    cb_wait_front(cb_x, 4);
+    cb_wait_front(cb_nw, 4);
+    cb_reserve_back(cb_out, 4);
+    cfg_bin(cb_x, cb_nw, cb_out);
+    mul_bcast_rows_init(cb_x, cb_nw);
+    for (uint32_t i = 0; i < 4; i++) {
+        tile_regs_acquire();
+        mul_tiles_bcast_rows(cb_x, cb_nw, i, i, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, cb_out, i);
+        tile_regs_release();
+    }
+    cb_push_back(cb_out, 4);
+}
+
+// red_down with r applied: d_n = sum_s r_s[col 0] * (sum of slots 16s .. 16s+15 of cb_in), r_s from cb_r (bf16,
+// exact in DEST; the multiply and the stream adds are fp32 SFPU ops). Then as red_down.
+template <uint32_t cb_in, uint32_t cb_cst, uint32_t cb_tmp, uint32_t cb_out, uint32_t cb_r>
+ALWI void red_down_r(uint32_t n) {
+    cb_wait_front(cb_in, 64);
+    const bool inj = n == NT_H;
+    const uint32_t dst_cb = inj ? cb_tmp : cb_out;
+    cb_reserve_back(dst_cb, 1);
+    tile_regs_acquire();
+    for (uint32_t s = 0; s < 4; s++) {
+        const uint32_t k = s == 0 ? 0 : 1;  // DEST 0: total, 1: stream sum, 2: r_s
+        cfg_un(cb_in, dst_cb);
+        copy_init(cb_in);
+        copy_tile(cb_in, 16 * s, k);
+        reconfig_data_format(cb_in, cb_in);
+        add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_in);
+        for (uint32_t i = 1; i < 16; i++) {
+            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_in, 16 * s + i, k);
+        }
+        if (s == 0) {
+            cb_wait_front(cb_r, 4);
+        }
+        cfg_un(cb_r, dst_cb);
+        copy_init(cb_r);
+        copy_tile(cb_r, s, 2);
+        sfpu_mul_bcast_col_init();
+        sfpu_mul_bcast_col(k, 2);
+        if (s > 0) {
+            add_binary_tile_init();
+            add_binary_tile(0, 1, 0);
+        }
+    }
+    binop_with_scalar_tile_init();
+    mul_unary_tile(0, 0x3e800000u);  // /4
+    if (!inj) {
+        silu_tile_init();
+        silu_tile(0);
+    } else {
+        sigmoid_tile_init();
+        sigmoid_tile(0);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, 0x40000000u);  // *2
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_to(0, dst_cb, 0);
+    tile_regs_release();
+    cb_push_back(dst_cb, 1);
+    if (inj) {
+        cb_wait_front(cb_tmp, 1);
+        cb_wait_front(cb_cst, 12);
+        cb_reserve_back(cb_out, 4);
+        cfg_mm(cb_tmp, cb_cst, cb_out);
+        matmul_init(cb_tmp, cb_cst);
+        for (uint32_t s = 0; s < 4; s++) {
+            tile_regs_acquire();
+            matmul_tiles(cb_tmp, cb_cst, 0, 4 /*P_0*/ + s, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_to(0, cb_out, s);
+            tile_regs_release();
+        }
+        cb_push_back(cb_out, 4);
+    }
+}
+
 // ---------------------------------------------------------------- hub compute
 // R = rsqrt(sum/2048 + eps) [cols 0..3]; r_s = R @ P_s -> cb_r[s]
 template <uint32_t cb_ssr, uint32_t cb_hs, uint32_t cb_cst, uint32_t cb_r>

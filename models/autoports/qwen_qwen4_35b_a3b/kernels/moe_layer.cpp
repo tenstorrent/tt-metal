@@ -65,6 +65,9 @@ constexpr uint32_t cb_x = NCT("cb_x"), cb_hcst = NCT("cb_hcst"), cb_nw = NCT("cb
                    cb_hs = NCT("cb_hs"), cb_tmp = NCT("cb_tmp"), cb_yp = NCT("cb_yp"), cb_rr = NCT("cb_rr"),
                    cb_xc = NCT("cb_xc"), cb_hn = NCT("cb_hn"), cb_gg = NCT("cb_gg"), cb_rdp = NCT("cb_rdp"),
                    cb_rh = NCT("cb_rh"), cb_rt1 = NCT("cb_rt1");
+// dp_raw (hc_mix.hpp hc_xnw / red_down_r): the down partial on 4 column tiles of one stream, without r
+constexpr bool DP_RAW = NCT("dp_raw") != 0;
+constexpr uint32_t cb_xd = NCT("cb_xd"), cb_nwd = NCT("cb_nwd"), cb_xt = NCT("cb_xt");
 
 constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("sem_r"), SEM_H = NCT("sem_h"),
                    SEM_XF = NCT("sem_xf"), SEM_GO = NCT("sem_go"), SEM_XG = NCT("sem_xg"), SEM_WR = NCT("sem_wr"),
@@ -328,6 +331,17 @@ void kernel_main() {
     // ------------------------------------------------------------------ HC mix inputs (first on DRAM)
     if constexpr (Role::hc) {
         const uint32_t j = idx;
+        if constexpr (DP_RAW) {  // down-layout x and nw first: 4 column tiles of stream j / 16 (sums of squares, dp)
+            const uint32_t pd = (j / 16) * 64 + (j % 16) * 4;
+            cb_reserve_back(cb_xd, 4);
+            read_pages(CA(A_HIN), cb_xd, 0, pd, 4, 1);
+            cb_reserve_back(cb_nwd, 4);
+            read_pages(CA(A_HNW), cb_nwd, 0, pd, 4, 1);
+            noc_async_read_barrier();
+            cb_push_back(cb_xd, 4);
+            cb_push_back(cb_nwd, 4);
+            stamp<cb_ts>(43);
+        }
         cb_reserve_back(cb_x, 4);
         read_pages(CA(A_HIN), cb_x, 0, j, 4, 64);
         cb_reserve_back(cb_nw, 4);
@@ -431,6 +445,12 @@ void kernel_main() {
         cb_reserve_back(cb_rdp, 64);
         cb_push_back(cb_rdp, 64);
         stamp<cb_ts>(12);
+        if constexpr (DP_RAW) {  // r from the mix hub (sent to the reducers before the HC-rect multicast)
+            wait_sem(get_semaphore(SEM_R), 1);
+            cb_reserve_back(cb_r, 4);
+            cb_push_back(cb_r, 4);
+            stamp<cb_ts>(13);
+        }
     }
     // ------------------------------------------------------------------ prefetch (activation independent)
     auto prefetch = [&]() {
@@ -717,6 +737,17 @@ void kernel_main() {
     }
     if constexpr (Role::mhub) {
         cb_wait_front(cb_r, 4);
+        if constexpr (DP_RAW) {  // the reducers apply r (red_down_r): they get it first, 9 unicasts
+            const uint32_t a = get_read_ptr(cb_r), nb = 4 * get_tile_size(cb_r);
+            for (uint32_t n = 0; n < hc::NT_D; n++) {
+                noc_async_write(a, get_noc_addr(CA(A_RED + 2 * n), CA(A_RED + 2 * n + 1), a), nb);
+            }
+            noc_async_write_barrier();
+            for (uint32_t n = 0; n < hc::NT_D; n++) {
+                noc_semaphore_inc(get_noc_addr(CA(A_RED + 2 * n), CA(A_RED + 2 * n + 1), get_semaphore(SEM_R)), 1);
+            }
+            stamp<cb_ts>(18);
+        }
         mcast_tiles(
             cb_r, 0, 4, CA(A_HCR), CA(A_HCR + 1), CA(A_HCR + 2), CA(A_HCR + 3), CA(A_HCR + 4), get_semaphore(SEM_R));
         stamp<cb_ts>(10);
@@ -980,8 +1011,14 @@ void kernel_main() {
     // HC mix
     Q4_TS(0);
     if constexpr (Role::hc) {
-        hc::hc_sumsq<cb_x, cb_hcst, cb_sq, cb_ss>();
-        Q4_TS(1);
+        if constexpr (DP_RAW) {
+            hc::hc_sumsq_s<cb_xd, cb_hcst, cb_sq, cb_ss>(idx / 16);
+            Q4_TS(1);
+            hc::hc_xnw<cb_xd, cb_nwd, cb_xt>();
+        } else {
+            hc::hc_sumsq<cb_x, cb_hcst, cb_sq, cb_ss>();
+            Q4_TS(1);
+        }
     }
     if constexpr (Role::leader) {
         cb_wait_front(cb_ssr, 8);
@@ -995,16 +1032,30 @@ void kernel_main() {
         Q4_TS(7);
     }
     if constexpr (Role::hc) {
-        hc::hc_normalize<cb_x, cb_r, cb_nw, cb_tmp, cb_xn>();
-        Q4_TS(2);
-        hc::hc_down_partial<cb_xn, cb_wd, cb_dp>();
-        Q4_TS(3);
-        if constexpr (NCT("res")) {
-            cb_pop_front(cb_wd, 36);  // frees the region for the resident-blob refill (NCRISC res_fill)
+        if constexpr (DP_RAW) {  // down first (no r), then normalize for the up/gate stage
+            hc::hc_down_partial<cb_xt, cb_wd, cb_dp>();
+            Q4_TS(3);
+            if constexpr (NCT("res")) {
+                cb_pop_front(cb_wd, 36);
+            }
+            hc::hc_normalize<cb_x, cb_r, cb_nw, cb_tmp, cb_xn>();
+            Q4_TS(2);
+        } else {
+            hc::hc_normalize<cb_x, cb_r, cb_nw, cb_tmp, cb_xn>();
+            Q4_TS(2);
+            hc::hc_down_partial<cb_xn, cb_wd, cb_dp>();
+            Q4_TS(3);
+            if constexpr (NCT("res")) {
+                cb_pop_front(cb_wd, 36);  // frees the region for the resident-blob refill (NCRISC res_fill)
+            }
         }
     }
     if constexpr (Role::red) {
-        hc::red_down<cb_rdp, cb_hcst, cb_rt1, cb_rh>(idx - RED0, 64);
+        if constexpr (DP_RAW) {
+            hc::red_down_r<cb_rdp, cb_hcst, cb_rt1, cb_rh, cb_r>(idx - RED0);
+        } else {
+            hc::red_down<cb_rdp, cb_hcst, cb_rt1, cb_rh>(idx - RED0, 64);
+        }
         Q4_TS(8);
     }
     if constexpr (Role::hc) {
