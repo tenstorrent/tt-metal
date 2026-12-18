@@ -1,4 +1,4 @@
-Current item: Test lossless MXFP4 expansion into BFP8_B expert tiles | Started 2026-12-18T08:01:39Z | Next: Check token accuracy and throughput across the full prompt and decode schedules | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Adopt packed prefill after exact HTTP comparisons and profile the 384-row attention window | Started 2026-12-18T08:07:25Z | Next: Overlap shared FFN transfers with grouped experts | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -846,3 +846,7 @@ New accuracy attempt, estimate 0.4 h. The checkpoint stores MXFP4 groups across 
 08:02 UTC. 1797580830 tiled B3/B4 packed groups exact 12/12, B3 202→165 ms, B4 277→159 ms. 1797580899 paired GDP controls at eb1be73f6c, prep overlap 2388.8 vs 2421.9 µs, first prep 35.4 vs 39.5. Estimate 0.18 h for 40 workers with 24 caching weight tiles, targeting panel 110 vs 123 µs. 1797580926 Q8/S6 paired unpack failed TT_FATAL, standalone config ring 70688 B vs 72720 B needed. Use production 133 KiB ring in the standalone check, as in check_windows, with correspondingly less free L1, then validate every prefix. Estimate 0.06 h.
 
 08:05 UTC. Estimate 0.12 h for replicating the last two GDP decay rows on the prep writer during solve. The agent's CPU check matched all 1728 tiles. This avoids one softplus, two exponentials and two matrix products per prep block. At 2–4 µs per block across five groups and 16 panels, up to 160–320 µs per 2048 tokens if the extra workers avoid W1 stalls.
+
+08:07 UTC. 1797581041 on 9050beef72 with packing disabled and the same M32 arithmetic, 128 in/out × 3. B1 84.88 ms TTFT and 118.38 tok/s, B16 1078.40 ms, 32.63 tok/s/user, 416.52 aggregate decode, 411.94 including prompt, wall 4.972 s, 0/381 host steps in both. Cross-checked the two cold JSON files against 1797580439, same 16 inputs and all serial and concurrent IDs for both policies. B16 TTFT improvement 326 ms (30.2%), throughput including prefill +7.36%. Full-occupancy decode step remained 29.916 ms. Packing does not apply to B1. Default to four lanes when the capacity is at least four, prefix snapshots and stand-in are off, and the trace reservation permits it. Use 96 MB on those launches and 64 MB otherwise. See [packed prompts](tt/packed.md) for resource overhead and effort. Recheck actual 96 MB launch with final expert precision.
+
+Estimate 0.04 h for an isolated 384-row attention profile with standard four-way partition and live cache. Current estimate ~1.4 s of 6.16 s at T32768 is attention, leaving a further gap even at zero attention time.

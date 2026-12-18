@@ -50,15 +50,16 @@ than the measured full occupancy dispatch spacing. Retain the two-to-one
 policy. Removing interleaving risks leaving the first stream waiting
 for the other 15 prefills, over 96 s for long prompts.
 
-## Opt-in four-lane experiment
+## Four-lane implementation
 
-Use `--pack-prefill 4` and `--trace-bytes 128000000` in a server
-with four or more lanes and prefix caching disabled. The B16 server
-had only 17,588,224 bytes of trace space remaining after capture at
-the default reservation. Short requests of 5–128 tokens with zero
+On a server with at least four lanes, automatic packing uses
+`--pack-prefill 4` with a 96,000,000-byte trace reserve. The original
+B16 server had only 17,588,224 bytes of trace space remaining within
+its 64,000,000-byte reserve. Use `--pack-prefill 0` to run a control.
+Short requests of 5–128 tokens with zero
 starting positions and a final row are eligible. Tiny standalone
 prompts, prefix-enabled sessions, partial prefills, continuations,
-longer requests and incomplete groups retain the existing path.
+longer requests and groups of one or two retain the existing path.
 
 Four independent 128-row segments share the original 512-row
 embedding, dense and MoE programs. All GDP and DSA programs run as
@@ -112,3 +113,75 @@ doubles peak stalls. One-to-one costs about 0.25/0.94 s before
 additional transition overhead. Estimated maximum gaps approach
 0.4 s at that setting. Queueing and route differences account for
 a further 0.36/1.47 s of unexplained time in the baseline estimate.
+
+## HTTP validation
+
+The initial B16 attempt 1797580039 at b0e1f845ce failed before
+serving. An eight-group MoE program requested static circular buffers
+through address 966272 on a core with a live buffer at 964416.
+The 32-group schedule had passed direct validation in 1797579854.
+With that schedule and the same 133 KiB dispatch ring, 1797580439
+at ea7ea5703b completed the B16 check. Both the packed and serial
+paths use the same head, projection scratch and exchange buffers.
+The four additional sets of logits, metadata and tables live in DRAM.
+
+The `serving.check_packed` run compared 16 concurrent responses to
+16 separate cold calls with the same inputs, once using temperature
+1 and min-p 0.005 with distinct explicit seeds and again using greedy
+sampling. All 4,096 output IDs matched. The two comparisons and
+three B16 timing repeats each received one request then fifteen.
+Every 15-request group exercised three sets of four and one set of
+three. B1 used the ordinary unbatched prefill throughout. Each B16
+repeat issued exactly 127 full decode launches. All samples stayed
+on the device. No preemptions or replayed prompts were observed.
+
+At the 128,000,000-byte diagnostic reservation, the final B16 trace
+allocation was 68,853,760 bytes per chip. The allocator reported
+1,338,292,224 DRAM bytes free there, with a largest free block of
+166,640,000 bytes per bank. A 96,000,000-byte reserve provides
+27.1 MB of trace headroom. The launcher selects 64,000,000 bytes
+for serial service. Manual budgets below 96,000,000 bytes suppress
+automatic packing. Explicit settings take precedence.
+
+The tail implementation, launcher and 23 CPU tests used about
+0.15 agent h through 07:57 UTC, including the allocation review.
+
+Job 1797580830 at eb1be73f6c enabled the tiled index cache and
+checked both group sizes, including the inactive fourth segment.
+Each size and length mix passed three exact comparisons against
+serial prefill. The B4 trace allocation was 61,366,272 bytes per chip.
+
+| Token lengths | Serial median, ms | Packed median, ms |
+| --- | ---: | ---: |
+| 128, 128, 128, 128 | 277.23 | 158.63 |
+| 127, 5, 33, 83 | 229.38 | 163.60 |
+| 128, 128, 128 | 202.07 | 165.03 |
+| 17, 61, 113 | 178.97 | 160.20 |
+
+The serial control 1797581041 at 9050beef72 used the same 32-group
+MoE schedule, B16 geometry, 128,000,000-byte trace arena, and
+three 1+15 prompt splits. Both runs had 378 intervals between
+successive full-batch decode launches. The builds differed in
+experimental kernels, so the comparison reflects two snapshots.
+B1 had no packed groups in either case. Its mean first-token times
+were 84.9 ms in the control and 78.7 ms in the packed server.
+
+| B16, 128 in and 128 out | Serial | Four-lane |
+| --- | ---: | ---: |
+| Mean TTFT, s | 1.078 | 0.752 |
+| Mean wall time, s | 4.972 | 4.631 |
+| Wall throughput, tokens/s | 411.94 | 442.25 |
+| Decode throughput, tokens/s | 416.52 | 447.84 |
+| Mean interval between full launches, ms | 29.916 | 29.916 |
+| Maximum stream gap, s | 1.102 | 0.767 |
+| Mean time in generator prefill calls, s | 1.078 | 0.701 |
+| Trace bytes per chip | 49,455,104 | 68,853,760 |
+| DRAM free per chip, bytes | 1,340,532,736 | 1,338,292,224 |
+
+The extra trace occupies 19,398,656 bytes per chip. The additional
+DRAM workspace at a matched reserve is 2,240,512 bytes per chip.
+
+Across the two HTTP runs the 16 prompts were identical for each
+sampling policy. For each policy all 2,048 IDs agreed in all four
+streams, covering the serial and concurrent control and both streams
+on the packed server.

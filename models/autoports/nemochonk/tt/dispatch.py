@@ -6,6 +6,25 @@
 UNRESERVED = 1_530_976
 DEFAULT_RING_KIB = 133
 DEFAULT_TRACE_BYTES = 64_000_000
+PACKED_TRACE_BYTES = 96_000_000
+
+
+def service_options(parser):
+    parser.add_argument("--trace-bytes", type=int, help="Per-chip trace reserve, selected automatically by default")
+    parser.add_argument(
+        "--pack-prefill", type=int, choices=(0, 4), help="Use a four-lane trace for short cold prompts or 0 to disable"
+    )
+
+
+def resolve_service(args):
+    # A caller reserving the smaller historical arena can retain that
+    # memory budget without also needing to disable packing explicitly.
+    if args.pack_prefill is None:
+        room = args.trace_bytes is None or args.trace_bytes >= PACKED_TRACE_BYTES
+        eligible = args.users >= 4 and not args.prefix_slots and not args.standin
+        args.pack_prefill = 4 if eligible and room else 0
+    if args.trace_bytes is None:
+        args.trace_bytes = PACKED_TRACE_BYTES if args.pack_prefill else DEFAULT_TRACE_BYTES
 
 
 def ring_option(parser):

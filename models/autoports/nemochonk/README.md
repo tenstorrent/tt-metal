@@ -107,9 +107,18 @@ to the CPU sampler, changing seeded draws for other users.
 | `--context` | 32,768 | Per-request prompt plus generation limit, up to 1,048,576 |
 | `--kv-tokens` | automatic | Shared KV pool before rounding and output guards |
 | `--chunk` | 2,048 | Scheduler token budget per iteration |
-| `--trace-bytes` | 64,000,000 | Per-chip trace reserve |
+| `--trace-bytes` | automatic | 96,000,000 bytes per chip with packing, otherwise 64,000,000 |
+| `--pack-prefill` | automatic | Select four lanes or use 0 to force serial prefill |
 | `--ring-kib` | 133 | Kernel configuration ring size |
 | `--prefix-slots` | 0 | Optional recurrent-state snapshots, up to 32 |
+
+With four or more users and prefix caching off, the server can share
+feed-forward work for groups of three or four cold prompts containing
+5–128 tokens each. Each request keeps its own recurrent state, physical
+pages and attention history. Longer inputs and partial prompts take
+the serial path. Setting a trace budget below 96,000,000 bytes turns
+off automatic packing. Prefix-enabled sessions use the serial path
+to retain every requested snapshot.
 
 Automatic KV sizing uses `max(context, min(users * context, 524288))`.
 The plugin rounds up to 32-token pages and reserves an additional page per

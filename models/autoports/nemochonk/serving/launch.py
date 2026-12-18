@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 from ..tt.cache_size import CacheSize, default_tokens, prefix_features
-from ..tt.dispatch import DEFAULT_TRACE_BYTES, ring_option, worker_l1_size
+from ..tt.dispatch import resolve_service, ring_option, service_options, worker_l1_size
 
 BASE = Path(__file__).resolve().parent
 ROOT = BASE.parents[3]
@@ -36,14 +36,7 @@ def options(argv=None):
     parser.add_argument("--chunk", type=int, default=2048)
     ring_option(parser)
     prefix_features(parser)
-    parser.add_argument("--trace-bytes", type=int, default=DEFAULT_TRACE_BYTES)
-    parser.add_argument(
-        "--pack-prefill",
-        type=int,
-        choices=(0, 4),
-        default=0,
-        help="Group independent short prompts into a 512-row trace",
-    )
+    service_options(parser)
     parser.add_argument(
         "--prefix-slots", type=int, choices=range(33), default=0, help="Enable vLLM APC and this many GDP snapshots"
     )
@@ -56,6 +49,7 @@ def options(argv=None):
     args = parser.parse_args(argv)
     if not 1 <= args.users <= 16 or not 32 <= args.context <= 1048576:
         parser.error("users must be in [1,16] and context in [32,1048576]")
+    resolve_service(args)
     if args.pack_prefill and (args.users < args.pack_prefill or args.standin or args.prefix_slots):
         parser.error("Packed prefill needs four or more users with prefix caching and the stand-in disabled")
     if args.chunk < args.users:

@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 import torch
 
 from ..eval.common import collect_metrics, counter_delta
-from ..tt.dispatch import DEFAULT_TRACE_BYTES, ring_option
+from ..tt.dispatch import ring_option, service_options
 from .check_server import server
 from .launch import NAME
 
@@ -27,14 +27,7 @@ def settings(parser, *, users=1, context=None):
     parser.add_argument("--kv-tokens", type=int)
     parser.add_argument("--chunk", type=int, default=128)
     ring_option(parser)
-    parser.add_argument("--trace-bytes", type=int, default=DEFAULT_TRACE_BYTES)
-    parser.add_argument(
-        "--pack-prefill",
-        type=int,
-        choices=(0, 4),
-        default=0,
-        help="Group independent short prompts into a 512-row trace",
-    )
+    service_options(parser)
     parser.add_argument("--ready-timeout", type=int, default=1800)
 
 
@@ -44,7 +37,7 @@ def flags(args):
         value = getattr(args, key)
         if value is not None:
             result.extend(["--" + key.replace("_", "-"), str(value)])
-    if getattr(args, "pack_prefill", 0):
+    if getattr(args, "pack_prefill", None) is not None:
         result.extend(["--pack-prefill", str(args.pack_prefill)])
     return result
 

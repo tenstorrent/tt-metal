@@ -21,9 +21,18 @@ recurrent storage, and prefill execution. All three share one 1×4 ring on CQ0.
   generator calls this only during warmup.
 - `prefill(cache, chunks, starts, page_table, slots, final)` consumes lists of
   1-D CPU integer token tensors, absolute start positions, physical state lanes
-  and end-of-prompt flags. The generator serializes a scheduler batch as
-  singleton calls in request order. It snapshots each final row before the
-  next one overwrites the shared head output. `page_table` is a CPU int32 matrix,
+  and end-of-prompt flags. The generator processes the scheduler batch in
+  request order. With four or more server lanes and snapshots off, it
+  can send three or four consecutive complete cold prompts of 5–128
+  tokens through one [packed trace](packed.md). The four logical
+  segments share only token-local work. Each has its own state ID,
+  page table, final-row metadata and logits. The inactive fourth lane
+  receives a zero valid count. Otherwise the generator uses singleton
+  prefill calls. Each output row is copied before reuse of the head
+  storage. The launcher reserves 96 MB per chip with packing, 64 MB
+  otherwise. Use `--pack-prefill 0` to disable. An explicit budget below
+  96 MB also disables automatic packing.
+  `page_table` is a CPU int32 matrix,
   padded with page 0 to the decode width. Row i represents only
   `[starts[i], starts[i] + len(chunks[i]))`. For a zero start the model must
   initialize the lane, including convolution and recurrent history. Otherwise

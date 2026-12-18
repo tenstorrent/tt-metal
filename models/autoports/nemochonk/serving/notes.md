@@ -150,3 +150,22 @@ FPU-bound even when the union includes every expert. As an initial
 check 1797572932-eb230df82c reproduced traced logits exactly for all
 six short route captures. The three 128-token unions counted 6,683,
 6,453 and 6,478 experts across layers.
+
+## Automatic prompt packing
+
+The server, sweep and evaluation wrappers select four-lane packing when
+the real model supports four or more users, snapshots are disabled and
+the trace budget is automatic or at least 96,000,000 bytes per chip.
+An explicit `--pack-prefill 0` retains singleton prefill. Only groups
+of three or four complete, cold 5–128 token requests can share one
+trace. Prefix-enabled servers always use the snapshot-aware serial
+path. The standard auto reserve is 96,000,000 bytes with packing and
+64,000,000 otherwise. Manual values take precedence. The route capture
+and direct checks retain their own budgets.
+
+See [packed prompt validation](../tt/packed.md) for the exact state
+and output comparisons and allocator measurements. The B16 T128
+three-repeat HTTP control used a matching diagnostic reserve.
+At 07:38 UTC the estimated work for the tail was 0.12 agent h.
+The tail, automatic launch selection, CPU tests and HTTP comparisons
+took 0.18 active agent h through 08:06 UTC, excluding queue wait.
