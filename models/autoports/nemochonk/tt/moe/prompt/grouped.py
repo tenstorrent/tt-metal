@@ -27,6 +27,7 @@ class Pipeline:
     lane_pairing = 0
     block = 0
     stages = 0
+    w1_lag = 0
     packet_tiles = 4
     read_mode = 0
     pack_rows = None  # use packed writes on the 32-row partition only
@@ -146,6 +147,7 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
                 ("MOE_ASSEMBLE_UP", str(int(Pipeline.assemble_up))),
                 ("MOE_BLOCK", str(Pipeline.block)),
                 ("MOE_STAGES", str(Pipeline.stages)),
+                ("MOE_W1_LAG", str(Pipeline.w1_lag)),
                 ("MOE_MCAST", str(int(Pipeline.multicast))),
             ]
             if group_rows

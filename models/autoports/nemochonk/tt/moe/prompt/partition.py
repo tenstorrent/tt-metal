@@ -10,6 +10,9 @@ from .grouped import Pipeline, kernel, placement, raw
 
 def parts(layer, rows, ids, latent, out, m, full=None):
     assert m in (16, 32) and (not Pipeline.packed(m) or m == 32)
+    if Pipeline.w1_lag:
+        assert not (Pipeline.pairs or Pipeline.assemble_up or Pipeline.stages)
+        assert 0 < Pipeline.w1_lag <= 3 and Pipeline.w1_lag < Pipeline.ahead
     if Pipeline.assemble_up:
         assert not Pipeline.pairs
     if Pipeline.pairs:
@@ -87,7 +90,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         if Pipeline.pairs and k == 24:
             cbs.extend(cb(i, BF16, page, k, tiny=True, rows=m) for i in (0, 17))
         else:
-            cbs.append(cb(0, BF16, page, 2 * k, tiny=True, rows=m))
+            slots = max(2, Pipeline.w1_lag) if k == 24 else 2
+            cbs.append(cb(0, BF16, page, slots * k, tiny=True, rows=m))
         if k == 24 and Pipeline.assemble_up:
             cbs.append(raw(active, 23, 2 * lead * 3 * page + rows * (64 if full else 192)))
         if k == 32:

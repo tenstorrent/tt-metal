@@ -327,7 +327,10 @@ void kernel_main() {
     // With a one-group lag, gather the next input while math consumes
     // this one. Two early latents suffice to start W1. Each arrival of
     // W2 input then releases the next latent before draining prior W2.
-    constexpr uint32_t lag = (MOE_STAGES & (k == 24 ? 1 : 2)) ? 1 : 0;
+    // With multiple gathers in flight CB0 backpressure is local. W1
+    // launches before awaiting W2, which seeds the first lead entries.
+    constexpr uint32_t lag = k == 24 && MOE_W1_LAG ? MOE_W1_LAG : ((MOE_STAGES & (k == 24 ? 1 : 2)) ? 1 : 0);
+    static_assert(lag < lead);
     static_assert(lead >= 2);
     events::Stalls stalls;
     stalls.start();

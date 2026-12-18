@@ -1,4 +1,4 @@
-Current item: Overlap standard attention traffic and recurrent activation reads | Started 2026-12-18T09:53:56Z | Next: Test expert layer lookahead and qualify long table defaults | B1 32768 decode DRAM utilization: 65.811% forward, 65.614% with sampling (seeded KV)
+Current item: Release MoE W1 outputs behind the next one to three input gathers | Started 2026-12-18T09:54:47Z | Next: Promote exact compressed attention and benchmark a million tokens | B1 32768 decode DRAM utilization: 65.811% forward, 65.614% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1237,3 +1237,5 @@ T2048 MoE took ~6.8 ms, active expert work ~4.5 ms with ~2.78 ms physical weight
 09:54 UTC. 1797587442 at ea713c356b BFP8_B head only, B16 BF16 cache. Short from 0 and after 128 KL mean/p95 and top-1 .002324/.005184/98.76%, .001235/.004553/98.59%. 32768 .001828/.005323/98.76%, agent .001987/.008524/98.83%. Pass. Await compact KV. 1797587538 ffc2eccb7f all 30 comparisons passed. Splitting the gathered input into 4 parts lowered T2048 L5/27 from 6785/6519 to 6581/6306 µs vs 291 µs bound. Two parts saved 101/88 µs. At most 95 ms saved per 32768 prompt. Try in combination.
 
 Trial independent sender links for alternating query owners (0.20 h, target 0.10–0.20 µs/token) and start first GDP activation read during the previous panel's last dot products (0.08 h, target 75–150 µs per T2048). Schedules and bounds in tt/dsa/README.md and tt/gdp/notes.md.
+
+09:54 UTC. Four projection pieces in 1797587538 also improved 128 rows 1996/1385→1984/1376 µs and 513 3243/2806→3208/2758. Use by default. Retest W1 lookahead at 0, 1, 2 and 3 expert groups with these pieces. W1 spends ~5 µs gathering on top of ~10.5 waiting for math and weights under the 16.5 µs cadence. The next gather can hide at most 5 µs × 284 groups per lane if the other projection stays ahead. W2 presently spends 6.1 µs/group waiting for publication, issuing and waiting on peers. Standalone one-group gain 251 µs in 1797578332, seek 100–300 here. Estimate 0.13 h. W1 has a 24-group output ring. W2 releases the next latent after gathering all eight producers. The initial eight latent groups leave room for the longest three-group lag.

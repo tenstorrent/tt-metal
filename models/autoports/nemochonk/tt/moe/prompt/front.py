@@ -27,7 +27,7 @@ class Prompt:
     precise_read = True
     precise_stat = True
     side_shortcut = False
-    projection_ahead = False
+    projection_ahead = 4
     stage_mix = 4  # overlap expanded and residual transfers at readout
     profile_stalls = False
     pair_tail = False
