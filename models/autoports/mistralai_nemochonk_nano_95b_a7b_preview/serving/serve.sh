@@ -25,7 +25,7 @@ BLOCK_SIZE=${BLOCK_SIZE:-128}                   # KV page size in tokens (the ad
 MAX_BATCHED_TOKENS=${MAX_BATCHED_TOKENS:-8192} # chunked-prefill budget per step (plugin default for `vllm serve` is 2048)
 PREFIX_CACHING=${PREFIX_CACHING:-1}            # needs model_capabilities supports_prefix_caching (+ model-owned GDP state snapshots)
 TRACE_REGION=${TRACE_REGION:-268435456}
-L1_SMALL=${L1_SMALL:-16384}
+L1_SMALL=${L1_SMALL:-24576}
 # Sampling recipe. min_p>0 in a request, or unset top_k with temperature>0, moves the step's whole batch to the HOST
 # sampler (plugin check_perform_device_sampling). DEVICE_TOP_K=32 sets the default top_k for requests that do not set
 # one (README "Default top-k for device sampling"); it is an approximation of "all tokens" - record it if used.
