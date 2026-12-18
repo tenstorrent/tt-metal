@@ -12,9 +12,10 @@ from ..dense import BF16, HIDDEN, args, coords, flat, ring, stream
 HERE = Path(__file__).resolve().parent
 
 
-def layout(shard):
+def layout(shard, reader, readers):
     """Place a [65536,3072] vocabulary slice in contiguous 32-token columns per DRAM bank."""
-    return shard.reshape(8, 256, 32, HIDDEN).transpose(-1, -2).reshape(8, -1, 32).transpose(0, 1).reshape(-1, 256)
+    columns = shard.reshape(8, readers, 256 // readers, 32, HIDDEN)[:, reader]
+    return columns.transpose(-1, -2).reshape(8, -1, 32).transpose(0, 1).reshape(-1, 256)
 
 
 def compute():
@@ -77,13 +78,17 @@ class Head(stream._BankStreamOp):
         self.readout = _Readout(mesh, ckpt)
         self.peers = coords(mesh, [a[0] for a in self.assignments])
         w = ckpt.raw("output.weight")
-        host = ttnn.from_torch(
-            torch.stack([layout(shard) for shard in w.chunk(4)]).unsqueeze(0),
-            dtype=BF16,
-            layout=ttnn.TILE_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh.shape, dims=(None, 1)),
-        )
-        self.weights = ttnn.to_device(host, mesh, memory_config=stream.stream_weight_memory_config(mesh, 256 * HIDDEN))
+        # A separate tensor for each reader ordinal bounds the largest host transfer.
+        self.weights = []
+        memory = stream.stream_weight_memory_config(mesh, (256 // readers) * HIDDEN)
+        for r in range(readers):
+            host = ttnn.from_torch(
+                torch.stack([layout(shard, r, readers) for shard in w.chunk(4)]).unsqueeze(0),
+                dtype=BF16,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh.shape, dims=(None, 1)),
+            )
+            self.weights.append(ttnn.to_device(host, mesh, memory_config=memory))
 
     def bind(self, res, batch=1):
         """Return (run, logits) with 64 pages of 1,024 FP32 values per row per rank."""
@@ -107,7 +112,7 @@ class Head(stream._BankStreamOp):
         read_rt = ttnn.RuntimeArgs()
         write_rt = ttnn.RuntimeArgs()
         for core, bank, r, vc in self.assignments:
-            read_rt[core.x][core.y] = [self.weights.buffer_address(), bank, vc, r * cols * 96 * 2048]
+            read_rt[core.x][core.y] = [self.weights[r].buffer_address(), bank, vc, 0]
             write_rt[core.x][core.y] = [
                 logits.buffer_address(),
                 x.buffer_address(),
@@ -144,5 +149,5 @@ class Head(stream._BankStreamOp):
         )
         sem = ttnn.SemaphoreDescriptor(1, ttnn.CoreType.WORKER, self.cores.merge(self.readout.cores), 0)
         program = ttnn.ProgramDescriptor(kernels=[reader, writer, project, *kernels], semaphores=[sem], cbs=cbs)
-        tensors = [res, self.weights, self.readout.gamma, x, logits]
+        tensors = [res, *self.weights, self.readout.gamma, x, logits]
         return lambda: ttnn.generic_op(tensors, program), logits, x

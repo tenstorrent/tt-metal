@@ -36,3 +36,17 @@ activation rounding had maximum KL 1.53e-5 and relative L2 0.0042, matching all 
 tokens against saved FP32. This probe used FP32 arithmetic inside the norm and
 projection. It isolates boundary rounding and does not measure TT arithmetic.
 The standalone test also checks that replay and the first row across buckets are exact.
+
+## Split uploads 01:41 UTC
+
+The f97f64e97a stand-alone probe printed only "upload embedding" for over 120 s. It
+had separate host conversion and device upload and a single 1.5 GiB allocation per rank.
+The log did not distinguish a transfer stall from a first-op stall. Split the embedding
+into 16 row ranges, each 96 MiB replicated or 24 MiB in the TP4 option. Lookup selects
+a base address with the high four bits of the token. Added an explicit "embedding uploaded"
+message, first and last token from every range, and --tp-embedding. The output weight
+is also split by reader ordinal, with the default 4 readers requesting 96 MiB per transfer
+per rank. CPU checks recovered every output weight and all 32 boundary IDs exactly.
+Actual time 0.16 agent hours so far. The sharded option uses a pre-write arrival barrier,
+one multicast in each direction per row into the first wide stream, and a completion
+increment on each sender's last packet before duplication to the other two streams.
