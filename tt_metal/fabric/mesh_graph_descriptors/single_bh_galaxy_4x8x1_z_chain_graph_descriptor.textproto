@@ -1,7 +1,7 @@
 # Single BH galaxy carved into 4 Z-connected [8,1] meshes, wired as a Z-chain 0->1->2->3.
 #
 # Each mesh is one column of the logical 8x4 galaxy (SP=8 x TP=1), the stage shape the
-# single-process prefill pipeline measurements use, so numbers are comparable to those.
+# single-process Mistral Small 4 pipeline measurements use, so numbers are comparable to those.
 # A column spans two trays, so its device set cannot be read off tray discovery; the per-rank
 # TT_VISIBLE_DEVICES in pipeline_prefill_request_intragalaxy_4rank_8x1.yaml come from
 # create_submeshes(MeshShape(8,1)) on a live mesh.
