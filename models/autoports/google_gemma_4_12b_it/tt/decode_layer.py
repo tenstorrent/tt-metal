@@ -312,7 +312,7 @@ class DecodeLayerM:
         full = self.cfg.is_full(layer_idx)
         wdt = L["wq"].dtype
         ring = self.ring_for(wdt)
-        limit = carry_tiles() if next_L is not None and next_L["wq"].dtype == wdt else 0
+        limit = min(carry_tiles(), ring) if next_L is not None and next_L["wq"].dtype == wdt else 0
         self.carry_out = {}
         named = [
             ("ring_tiles", self.ring_for(wdt)),
