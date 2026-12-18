@@ -9,7 +9,7 @@ import torch
 import ttnn
 
 from ..reference.fp32 import Checkpoint, snapshot_path
-from .dense import Dense, flat, ring
+from .dense import Dense, Exchange, flat, ring
 from .probe import traced_us
 
 
@@ -40,7 +40,7 @@ def main():
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     good = True
     try:
-        boundary = ring.DecodeBoundary(mesh, 3072, 1e-5, 1, sites=(0, 1), links=1, ccl="fabric")
+        boundary = Exchange(mesh)
         for index in a.layers:
             gold = torch.load(a.goldens / f"layer_{index-1:02d}.pt", map_location="cpu", weights_only=True)
             layer = Dense(mesh, ckpt, index, a.readers)

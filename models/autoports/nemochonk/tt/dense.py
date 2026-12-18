@@ -166,3 +166,33 @@ class Dense(stream._BankStreamOp):
         program = b.sending_program(build, partial, site, self.cores)
         tensors = [res, self.weights, self.wide.gamma, x, partial, b.sites[site][0], update, out]
         return lambda: ttnn.generic_op(tensors, program), x, update
+
+
+class Exchange:
+    """Use the fabric-only portion of the GPT-OSS sender on 3072-wide flat vectors."""
+
+    _cb = ring.DecodeBoundary._cb
+    _neighbor = ring.DecodeBoundary._neighbor
+    _sender_kernel = ring.DecodeBoundary._sender_kernel
+    _add_sender = ring.DecodeBoundary._add_sender
+    sending_program = ring.DecodeBoundary.sending_program
+    links = 1
+    cluster_axis = 1
+    ring = 4
+    fwd_hops = 2
+    bwd_hops = 1
+    mc = False
+    payload = 6144
+
+    def __init__(self, mesh):
+        self.mesh_device = mesh
+        self.core = ttnn.CoreCoord(0, 1)
+        self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(self.core, self.core)])
+        grid = mesh.compute_with_storage_grid_size()
+        all_workers = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+        self.coords = [ttnn.MeshCoordinate(0, i) for i in range(4)]
+        phys = mesh.worker_core_from_logical_core(self.core)
+        self.noc_xy = (phys.x, phys.y)
+        self.sites = [(flat(mesh, 12), ttnn.create_global_semaphore(mesh, all_workers, 0)) for _ in range(2)]
+        self.chunk = min(self.payload, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // 2048 * 2048)
+        self.chunks = -(-self.payload // self.chunk)
