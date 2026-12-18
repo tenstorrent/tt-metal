@@ -195,6 +195,13 @@ loading the next job's weights through those phases.
 16 distinct prompts (test_decode_step since 39eaaa1). Before it the test cycled 4 prompts over the rows (4 distinct
 route sets in step 1, fewer distinct experts): 17.2-17.4 ms then. NEMO_NPROMPTS=4 reproduces the old load (b16bisect).
 
+Real-route floor (decode_routes, 65b03d0, MoEResident mode="routes"; routes_b16_21.npy, tools/roofline.py --routes):
+116.0 unique experts per MoE layer over the 16 rows (min 97, max 134), step floor 13.83 ms. Measured 21.19 ms gives
+DRAM utilization 0.65. The uniform-random estimate was 138.6 experts and 16.67 ms. Gaps vs floor:
+- interim MQA: 4.4 ms vs about 0.7 ms
+- GDP: 3.93 ms vs 1.41 ms
+- MoE: 12.25 ms vs 11.14 ms (1.10x)
+
 ## Dispatch gap between programs (tests/probe_dispatch.py, card, NOP programs back to back in a trace)
 
 | program shape | us per program beyond the kernel |
