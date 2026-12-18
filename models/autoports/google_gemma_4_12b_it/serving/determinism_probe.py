@@ -10,7 +10,7 @@ Checks:
 Exit code 1 on any mismatch. Usage:
   determinism_probe.py --url http://127.0.0.1:8011 --model NAME [--n 10] [--out-len 64 --long-out-len 512]
       [--prompt-len 200] [--long-tokens 4000] [--vocab 30000] [--seed 7] [--out report.json]
-Prompts are random token-id lists (exact lengths). For the gemma4 acceptance run use --n 10 --long-out-len 10000
+Prompts are token-id slices of a natural-language corpus file (exact lengths, via /tokenize). For the gemma4 acceptance run use --n 10 --long-out-len 10000
 --long-tokens 30000 (minutes).
 """
 import argparse
@@ -62,14 +62,29 @@ def main():
     ap.add_argument("--long-tokens", type=int, default=2000)
     ap.add_argument("--vocab", type=int, default=30000)
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument(
+        "--corpus",
+        default="/home/ttuser/bringup-gemma4-12b-p300/vllm-tt-plugin/README.md",
+        help="text file used for prompts",
+    )
     ap.add_argument("--out", default="probe_report.json")
     a = ap.parse_args()
     rng = random.Random(a.seed)
+    # Natural-language prompts (random token ids give near-tied logits and flip greedy argmax on any numeric noise).
+    text = open(a.corpus).read()
+    corp = post(a.url + "/tokenize", {"model": a.model, "prompt": text})["tokens"]
+    if len(corp) < a.long_tokens + 3000:
+        corp = corp * (1 + (a.long_tokens + 3000) // len(corp))
+
+    def slice_(n):
+        o = rng.randrange(0, len(corp) - n)
+        return corp[o : o + n]
+
     reqs = []
     for i in range(a.n):
         pl = a.prompt_len + rng.randrange(0, 100)
         ol = a.long_out_len if i == 0 else a.out_len + rng.randrange(0, a.out_len)  # request 0 is the long generation
-        reqs.append(([rng.randrange(1000, a.vocab) for _ in range(pl)], ol))
+        reqs.append((slice_(pl), ol))
     rep = {"time": time.strftime("%FT%TZ", time.gmtime()), "args": vars(a), "checks": {}}
     ok = True
 
@@ -85,17 +100,30 @@ def main():
         [t.join() for t in ths]
         return out
 
+    def reset():
+        try:
+            post(a.url + "/reset_prefix_cache", {})
+            return True
+        except Exception as e:  # needs VLLM_SERVER_DEV_MODE=1
+            print("reset_prefix_cache failed:", e)
+            return False
+
+    reset()
     c1 = concurrent()
+    reset()
     c2 = concurrent()
     d = [first_diff(x, y) for x, y in zip(c1, c2)]
     rep["checks"]["concurrent_twice_identical"] = {"pass": all(v is None for v in d), "first_diff": d}
-    solo = [gen(a, *r)[0] for r in reqs]
+    solo = []
+    for r in reqs:
+        reset()  # every phase cold, so cached-prefix numerics cannot mask or fake a mismatch
+        solo.append(gen(a, *r)[0])
     d = [first_diff(x, y) for x, y in zip(c1, solo)]
     rep["checks"]["batched_equals_solo"] = {"pass": all(v is None for v in d), "first_diff": d, "n_users": a.n}
 
     # session reuse vs cold
-    P = [rng.randrange(1000, a.vocab) for _ in range(a.long_tokens)]
-    ext = [rng.randrange(1000, a.vocab) for _ in range(60)]
+    P = slice_(a.long_tokens)
+    ext = slice_(60)
     ans, _ = gen(a, P, a.out_len)
     warm_ids, u = gen(a, P + ans + ext, a.out_len)
     cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
