@@ -1,4 +1,4 @@
-Current item: separate history error from corrected decode at 32K | started 2026-12-18 23:12:09 UTC | next: profile fused stages on the most precise variant | latest B1 32768 DRAM utilization: 51.03% repeated pages at e4d7090b4e7 with early release, 50.92% real text at a92f48f87c6
+Current item: profile 512K allocation and stages of corrected arithmetic through 32K | started 2026-12-18 23:14:35 UTC | next: measure the first changed choice at each calculation stage | latest B1 32768 DRAM utilization: 51.03% repeated pages at e4d7090b4e7 with early release, 50.92% real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -25,35 +25,35 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
-[Device job ledger](DEVICE_RUNS.md) · 308 completed jobs through 2026-12-18 23:07:34 UTC. Total 6.9200 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 312 completed jobs through 2026-12-18 23:14:17 UTC. Total 7.0315 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 22:59:51 UTC
+## Run cost at 2026-12-18 23:14:35 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$673.2452 API-equivalent · 1,255,190,871 tokens
+$690.5418 API-equivalent · 1,288,049,533 tokens
 
-7.6222 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+7.8679 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1246416655 | 1236514754 | 0 | 2454043 | 1248870698 | 671.9828 | 36.6643 |
+| gpt-6.3-astra | 1279213588 | 1269086864 | 0 | 2515772 | 1281729360 | 689.2794 | 37.8182 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 1252700521 | 1242656047 | 0 | 2490350 | 1255190871 | 673.2452 | 7.6222 |
+| Total (elapsed) | 1285497454 | 1275228157 | 0 | 2552079 | 1288049533 | 690.5418 | 7.8679 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 507392086 | 503205031 | 0 | 917642 | 508309728 | 271.4841 | 7.6222 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 274440338 | 272303037 | 0 | 545879 | 274986217 | 147.8548 | 7.5941 |
+| main | 522839710 | 518587681 | 0 | 943657 | 523783367 | 279.1976 | 7.8679 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 280856217 | 278603702 | 0 | 565448 | 281421665 | 152.0795 | 7.8530 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 254025971 | 252138251 | 0 | 557291 | 254583262 | 138.2487 | 7.4263 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 262287895 | 260368517 | 0 | 569206 | 262857101 | 142.2707 | 7.6448 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 96714395 | 95871226 | 0 | 241775 | 96956170 | 54.7648 | 3.4541 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.5987 |
-| Total (elapsed) | 1252700521 | 1242656047 | 0 | 2490350 | 1255190871 | 673.2452 | 7.6222 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 99385901 | 98529755 | 0 | 246005 | 99631906 | 56.1013 | 3.6654 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.8182 |
+| Total (elapsed) | 1285497454 | 1275228157 | 0 | 2552079 | 1288049533 | 690.5418 | 7.8679 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -253,9 +253,15 @@ $673.2452 API-equivalent · 1,255,190,871 tokens
 | plan local QKV masking in the fused schedules | 4190676 | 4142987 | 0 | 9310 | 4199986 | 2.4111 | 0.0295 |
 | reduce long QKV accumulation error with four FP32 sums | 10847672 | 10770415 | 0 | 29935 | 10877607 | 6.1236 | 0.0618 |
 | limit truncation before expert selection on narrow and wide paths | 6864762 | 6824436 | 0 | 12906 | 6877668 | 3.5686 | 0.0392 |
-| combine local QKV masks with four independent accumulators | 5169293 | 5142993 | 0 | 12726 | 5182019 | 2.7766 | 0.0304 |
-| time the corrected graph at measured cache capacity | 782763 | 777876 | 0 | 669 | 783432 | 0.3770 | 0.0047 |
-| Total (elapsed) | 1252700521 | 1242656047 | 0 | 2490350 | 1255190871 | 673.2452 | 7.6222 |
+| combine local QKV masks with four independent accumulators | 5169293 | 5142993 | 0 | 12726 | 5182019 | 2.7766 | 0.0319 |
+| time the corrected graph at measured cache capacity | 4508473 | 4485793 | 0 | 8076 | 4516549 | 2.2988 | 0.0327 |
+| fit high precision decode without splitting the program | 6963661 | 6933957 | 0 | 9661 | 6973322 | 3.3977 | 0.0332 |
+| compare precision at 32K with prompt reuse and serial teacher forcing | 4602332 | 4579974 | 0 | 10257 | 4612589 | 2.4211 | 0.0293 |
+| bound precision by visit on reasoning and SWE texts | 6661904 | 6593437 | 0 | 13483 | 6675387 | 3.7244 | 0.0504 |
+| test short FP32 expert sums and corrected activation tails | 819961 | 808674 | 0 | 1577 | 821538 | 0.4768 | 0.0080 |
+| cut repeated instruction work in local mask products | 6441718 | 6387317 | 0 | 14038 | 6455756 | 3.5517 | 0.0640 |
+| separate history error from corrected decode at 32K | 3581647 | 3560834 | 0 | 5306 | 3586953 | 1.8031 | 0.0312 |
+| Total (elapsed) | 1285497454 | 1275228157 | 0 | 2552079 | 1288049533 | 690.5418 | 7.8679 |
 
 <!-- /measured-costs -->
 
@@ -2472,3 +2478,28 @@ At 250b908cb56 (.0414 device h) on the corrected local four-way schedule with ex
 Extend the stored-history intervention to the corrected two-half layout, and measure per-visit error and propagated route changes. The first suffix row's logit comes from the original prefill. Retain it in all comparisons. Estimate .06 h code, .07 h device.
 
 CPU layout tests checked the signed residual, high and low order, all four shards, page boundaries, invalid configuration and exact reconstruction of 1, 127, 128, 129, 256 and 1023 rows. Each observed page is compared with its original FP32 history before replacement. Keep the cache checksum and final restoration test on the full tensor.
+
+### Precision over fixed visit ranges
+
+At b52c14e47dd (.0403 device h) every first segment retained exactly the routes of the full-precision device schedule. The final restoration recovered every logit and route on both fixtures. These eager seconds exclude final projection, and include host dispatch. Do not use as traced measurements. Boundaries are fixed across all inputs. At visit 9 the first changed set on the SWE fixture predates every nonzero switch under test, limiting the attainable improvement. The 30-visit and shorter switches are also distinguishable from full precision on the short fixture. No defaults changed.
+
+| Fixture | Precise visits | Eager s | Changed sets | Mean KL | p95 | Top-1 % |
+|---|---:|---:|---:|---:|---:|---:|
+| agent_first | 48 | 1.54074 | 4630 | 0.13432608 | 0.40289351 | 92.308 |
+| agent_first | 0 | 0.78027 | 14248 | 0.39666973 | 2.23020008 | 83.302 |
+| agent_first | 18 | 0.77717 | 5111 | 0.12072427 | 0.44981517 | 91.651 |
+| agent_first | 24 | 0.98036 | 4876 | 0.13190939 | 0.39320633 | 92.214 |
+| agent_first | 30 | 1.10745 | 4729 | 0.13366120 | 0.40505211 | 91.651 |
+| agent_first | 36 | 1.26495 | 4679 | 0.13474668 | 0.42810159 | 92.214 |
+| agent_first | 42 | 1.42891 | 4639 | 0.13415519 | 0.40341615 | 92.308 |
+| agent_first | 48 | 1.53838 | 4630 | 0.13432608 | 0.40289351 | 92.308 |
+| short | 48 | 0.93958 | 1 | 0.00000409 | 0.00000828 | 100.000 |
+| short | 0 | 0.72688 | 3959 | 0.01138037 | 0.02231574 | 97.649 |
+| short | 18 | 0.74357 | 696 | 0.00103452 | 0.00432070 | 99.277 |
+| short | 24 | 0.75538 | 407 | 0.00101203 | 0.00288918 | 99.458 |
+| short | 30 | 0.72218 | 212 | 0.00033698 | 0.00070912 | 99.819 |
+| short | 36 | 0.76258 | 61 | 0.00025273 | 0.00028495 | 100.000 |
+| short | 42 | 0.87258 | 6 | 0.00003789 | 0.00001156 | 100.000 |
+| short | 48 | 0.95845 | 1 | 0.00000409 | 0.00000828 | 100.000 |
+
+At 7a51c055251 (.0133 h) distributed row changes matched all 24 rank and trace comparisons. Grouped coefficients, face operations and gate scheduling lowered the 2048-row visit 18 front / post mix from 3886.19 / 1203.67 to 3210.65 / 1017.53 µs. Scope is about 20 ms across 24 controlled visits. Use the dynamic traced measurement to choose further work. For the 512K allocation measure all stages at 128, 4K and 32K now with the same arithmetic and expert schedule as 250b908cb56. This also tests the actual timing ceiling of a run of the full length. Estimate .09 device h, including a second instrumentation pass and B16 branches.
