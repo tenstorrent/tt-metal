@@ -33,7 +33,7 @@ class Group:
         self.cores = ranges([w[0] for w in workers])
         self.peers = coords(mesh, [w[0] for w in workers])
 
-    def fragment(self, layer, b, rows, routers, storage):
+    def fragment(self, layer, b, rows, routers, storage, depth, pipeline):
         role = self.role
         n = len(routers)
         shortcut, scores, selected, latent, acts = storage
@@ -109,9 +109,9 @@ class Group:
         else:
             cbs.extend(
                 [
-                    vec(2, rows * 24 if up else 320),
-                    cb(3, layout.BFP, 1088, 4 * (24 if up else 32)),
-                    vec(17, 1 if up else rows),
+                    vec(2, rows * 24 if up else (640 if pipeline else 320)),
+                    cb(3, layout.BFP, 1088, depth * (24 if up else 32)),
+                    vec(17, (8 if pipeline else 1) if up else rows),
                     cb(6, BF16, 2048, 1),
                 ]
             )
@@ -175,7 +175,7 @@ class Routes:
         return cbs, [read, mix]
 
 
-def bind_moe(layer, b, site, old, res, out, batch):
+def bind_moe(layer, b, site, old, res, out, batch, *, depth=4, pipeline=False, profile=False):
     assignments, routers = placement(b, min(batch, 4))
     groups = [Group(layer.mesh, i, cores) for i, cores in enumerate(assignments)]
     shared, gate, down, up = groups
@@ -193,8 +193,27 @@ def bind_moe(layer, b, site, old, res, out, batch):
 
         add(router.fragment(layer, b, batch, old, storage, down.peers + gate.peers + up.peers))
         for group in groups:
-            add(group.fragment(layer, b, batch, router.peers, storage))
-        sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, involved, 0) for i in range(1, 8)]
+            add(group.fragment(layer, b, batch, router.peers, storage, depth, pipeline))
+        if profile or pipeline:
+            defines = [("NEMO_MOE_PIPELINE", str(int(pipeline)))]
+            if profile:
+                defines.append(("NEMO_MOE_PROFILE", str(storage[2].buffer_address())))
+                for index in (28, 29):
+                    cbs.append(
+                        ttnn.CBDescriptor(
+                            total_size=64,
+                            core_ranges=involved,
+                            format_descriptors=[
+                                ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.uint32, page_size=64)
+                            ],
+                        )
+                    )
+            for kernel in kernels:
+                if kernel.kernel_source in {
+                    str(HERE / name) for name in ("multi_route.cpp", "multi_weight.cpp", "multi_traffic.cpp")
+                }:
+                    kernel.defines = defines
+        sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, involved, 0) for i in range(1, 16 if pipeline else 8)]
         return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 
     plan = b.sending_program(build, site, producers, batch, moe=True)

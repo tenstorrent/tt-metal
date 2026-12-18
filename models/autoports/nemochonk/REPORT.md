@@ -1,4 +1,4 @@
-Current item: MoE gate traffic and projection overlap during GPQA-10 | Started 2026-12-18T03:13:51Z | Next: profile full step, API suite | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
+Current item: B16 MoE pipelining during GPQA-10 | Started 2026-12-18T03:16:49Z | Next: validate timing changes and prefix correctness | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -167,3 +167,7 @@ Batched accounting implementation in 0.085 h including warmup monitoring. Index 
 
 ee088cfbc7 layer 5 position 17. Profiled 159.557 µs with alternating fabric slots, 0.0036 h job. On rank 0, shared weights ready after 46.83 µs, gate weights after 44.06. Normalized shortcut 26.39, all gate and latent products 55.00, selected IDs 71.08. W1 results begin at 77.07, last rank-0 worker-0 result at 112.51. All ten ready at 121.71. W2 compute ends 133.89, reduced latent normalized 141.28, final projection 144.56. Other ranks select IDs at 69.69–71.61.
 Plan 0.2 h. Prioritize gate weight fetches over the 17.301 MB of shared and expansion weights. The gate and latent inputs alone have a 15.36 µs DRAM floor. A decision 25 µs earlier could eliminate most of the DRAM gap between shared and expert reads. Let W2 start after the first two activations, expecting to save another 8–10 µs. Sweep independently, keep the simple variant if results are close. Combined upper bound about 1 ms/token.
+
+## B16 MoE pipeline
+
+Estimate 0.22 h. Position 16 layer test reads 160 experts, 522.24 µs of expert traffic without reuse. The 114 unique weights on the example 16-row prompt would take 372.1 µs. Shared, router and latent weights add 49.15 µs. Compared with 947.7 µs measured, batching the per-row traffic barriers and increasing weight depth could save up to 376 µs for a 160-read implementation. A four-expert weight FIFO runs dry whenever W2 stalls for ten W1 activations. Try 12 to allow >1 row of lookahead. Separately remove the 32-producer stop after each row. Stream signals independently with eight semaphore words carrying two exact row counts each. Expect 50–120 µs combined before weight reuse or changing numerics. Confirm exact tensors against the baseline on all four ranks.

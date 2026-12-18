@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
+#include "timeline.hpp"
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "multi.hpp"
@@ -31,6 +32,8 @@ void scatter(uint32_t dst) {
 }
 
 void kernel_main() {
+    Timeline<29, 4 + role> tape;
+    tape.mark(0);
     uint32_t slot = get_arg_val<uint32_t>(0);
     uint32_t src = get_arg_val<uint32_t>(1);
     uint32_t output = get_arg_val<uint32_t>(2);
@@ -43,10 +46,12 @@ void kernel_main() {
     if constexpr (role != expert) {
         wait(1, role == shared ? 1 : routers);
         gather<0, 96>(src);
+        tape.mark(1);
     }
     if constexpr (role == shared) {
         cb_reserve_back(2, 32 * batch);
         cb_wait_front(16, batch);
+        tape.mark(2);
         for (uint32_t i = 0; i < 32; ++i) {
             auto dst = addr(get_arg_val<uint32_t>(peer_arg + i), get_write_ptr(2) + slot * 64 * batch);
             noc_async_write(get_read_ptr(16), dst, 64 * batch);
@@ -58,24 +63,30 @@ void kernel_main() {
         }
         noc_async_atomic_barrier();
         wait(2, 32);
+        tape.mark(3);
         cb_push_back(2, 32 * batch);
         for (uint32_t i = 0; i < 3; ++i) {
             scatter<17>(output + slot * 192 + i * 64);
         }
         signal(leader, 0);
+        tape.mark(4);
         noc_async_atomic_barrier();
         wait(6, 1);
+        tape.mark(5);
         gather<4, 24>(latent_addr);
         for (uint32_t i = 0; i < 3; ++i) {
             scatter<18>(target + slot * 192 + i * 64);
         }
         signal(leader, 7);
+        tape.mark(6);
     }
     if constexpr (role == latent || role == gate) {
         if constexpr (role == latent) {
             scatter<16>(latent_addr + slot * 64);
+            tape.mark(2);
         } else {
             scatter<16, 128>(scores + (slot / 4 * 2 + slot % 4) * 128);
+            tape.mark(2);
         }
         for (uint32_t r = 0; r < routers; ++r) {
             signal(get_arg_val<uint32_t>(peer_arg + r), 2);
@@ -84,6 +95,7 @@ void kernel_main() {
     }
     if constexpr (routed) {
         wait(4, routers);
+        tape.mark(3);
         gather<2, 24>(latent_addr);
         cb_reserve_back(7, 1);
         for (uint32_t u = 0; u < batch; ++u) {
@@ -100,9 +112,14 @@ void kernel_main() {
                 noc_async_write_barrier();
                 cb_pop_front(17, 1);
             }
+            tape.mark(4 + u / 2);
+#if NEMO_MOE_PIPELINE
+            noc_semaphore_inc(addr(get_arg_val<uint32_t>(peer_arg), get_semaphore(8 + u / 2)), 1u << (16 * (u % 2)));
+#else
             signal(get_arg_val<uint32_t>(peer_arg), 5);
             noc_async_atomic_barrier();
             wait(5, u + 1);
+#endif
         }
     }
     if constexpr (role == latent) {
@@ -112,9 +129,13 @@ void kernel_main() {
             noc_async_read(row(u, acts), get_write_ptr(2), 20480);
             noc_async_read_barrier();
             cb_push_back(2, 320);
+            tape.mark(4 + u / 2);
         }
         scatter<17>(output + 6144 + slot * 64);
         signal(leader, 0);
     }
     noc_async_atomic_barrier();
+    tape.mark(15);
+    auto target_xy = leader;
+    tape.finish(target_xy >> 16, target_xy & 65535, role == expert ? slot - 2 : slot);
 }

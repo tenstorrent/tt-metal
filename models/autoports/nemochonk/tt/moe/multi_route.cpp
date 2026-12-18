@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
+#include "timeline.hpp"
 #include "topk.hpp"
 constexpr uint32_t batch = get_compile_time_arg_val(0);
 constexpr uint32_t routers = get_compile_time_arg_val(1);
@@ -10,6 +11,8 @@ void notify(uint32_t worker, uint32_t id) {
     noc_semaphore_inc(remote(get_arg_val<uint32_t>(worker_arg + worker), get_semaphore(id)), 1);
 }
 void kernel_main() {
+    Timeline<28, 8> tape;
+    tape.mark(0);
     const uint32_t first = get_arg_val<uint32_t>(0);
     auto addr = [&](uint32_t i, uint32_t arg) {
         return remote(get_arg_val<uint32_t>(7 + first + i * routers), get_arg_val<uint32_t>(arg));
@@ -36,6 +39,7 @@ void kernel_main() {
     noc_async_read_barrier();
     cb_push_back(3, 9 * rows);
     cb_push_back(5, 3);
+    tape.mark(1);
     for (uint32_t u = 0; u < rows; ++u) {
         cb_wait_front(10, 3);
         noc_async_write(get_read_ptr(10), addr(u, 2), 6144);
@@ -49,10 +53,12 @@ void kernel_main() {
     }
     noc_async_atomic_barrier();
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 40);
+    tape.mark(2);
     for (uint32_t u = 0; u < rows; ++u) {
         noc_async_read(addr(u, 3), buffer + 2048, 2048);
         noc_async_read_barrier();
         select_experts(buffer);
+        tape.mark(3 + u);
         noc_async_write(buffer + 4096, addr(u, 4), 128);
         noc_async_write_barrier();
     }
@@ -66,14 +72,33 @@ void kernel_main() {
     if (first == 0) {
         // Each row has its own activation buffer. Release its down projection
         // while the producers immediately start the following row.
+#if !NEMO_MOE_PIPELINE
         auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5));
+#endif
         for (uint32_t u = 0; u < batch; ++u) {
+#if NEMO_MOE_PIPELINE
+            // A producer may finish the high half first with respect to
+            // another producer. Each 16-bit field has exactly 32 arrivals.
+            auto* counter = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + u / 2));
+            const uint32_t shift = 16 * (u % 2);
+            while (((*counter >> shift) & 0xffff) != 32) {
+                invalidate_l1_cache();
+            }
+            for (uint32_t i = 0; i < 24; ++i) {
+                notify(i, 5);
+            }
+#else
             noc_semaphore_wait(ready, 32);
             noc_semaphore_set(ready, 0);
             for (uint32_t i = 0; i < 56; ++i) {
                 notify(i, 5);
             }
+#endif
             noc_async_atomic_barrier();
+            tape.mark(7 + u / 2);
         }
     }
+    tape.mark(15);
+    auto target_xy = get_arg_val<uint32_t>(7);
+    tape.finish(target_xy >> 16, target_xy & 65535, first);
 }

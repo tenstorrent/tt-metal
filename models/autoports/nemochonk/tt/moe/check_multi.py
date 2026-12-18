@@ -47,6 +47,9 @@ def main():
     p.add_argument("--cache", type=Path)
     p.add_argument("--layers", nargs="+", type=int, default=[5])
     p.add_argument("--batches", nargs="+", type=int, default=[2, 4, 8, 16])
+    p.add_argument("--profile", action="store_true")
+    p.add_argument("--depth", nargs="+", type=int, default=[4])
+    p.add_argument("--pipeline", nargs="+", type=int, choices=[0, 1], default=[0])
     a = p.parse_args()
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
@@ -65,14 +68,40 @@ def main():
             for batch in a.batches:
                 print("binding", batch)
                 args = (old, res, b.residuals[1], batch)
-                op, view = bind_moe(model, b, 0, *args)
-                print("launch", batch)
-                op()
-                assert validate(batch, view, gold, pos[:batch], bias)
-                other, _ = bind_moe(model, b, 1, *args)
-                us = traced_us(mesh, lambda: (op(), other()), group=2) / 2
-                print(f"layer {index} B{batch} {us:.3f} us")
-                assert validate(batch, view, gold, pos[:batch], bias)
+                baseline = {}
+                for depth in a.depth:
+                    for pipeline in a.pipeline:
+                        print("depth", depth, "pipeline", pipeline, flush=True)
+                        op, view = bind_moe(model, b, 0, *args, depth=depth, pipeline=pipeline, profile=a.profile)
+                        op()
+                        for rank, t in enumerate(ttnn.get_device_tensors(view["output"])):
+                            actual = ttnn.to_torch(t).clone()
+                            assert torch.equal(actual, baseline.setdefault(rank, actual))
+                        assert validate(batch, view, gold, pos[:batch], bias)
+                        other, _ = bind_moe(model, b, 1, *args, depth=depth, pipeline=pipeline)
+                        us = traced_us(mesh, lambda: (op(), other()), group=2) / 2
+                        print(f"layer {index} B{batch} {us:.3f} us depth={depth} pipeline={pipeline}")
+                        assert validate(batch, view, gold, pos[:batch], bias)
+                        if a.profile:
+                            marks = (
+                                unpack(view["selected"], batch)[0].view(torch.int32)[32 : 32 + 9 * 16].reshape(9, 16)
+                            )
+                            times = (marks - marks[8, 0]) / 1350
+                            for label, line in zip(
+                                [
+                                    "shared_w",
+                                    "gate_w",
+                                    "latent_w",
+                                    "expert_w",
+                                    "shared",
+                                    "gate",
+                                    "latent",
+                                    "expert",
+                                    "route",
+                                ],
+                                times,
+                            ):
+                                print("events", label, " ".join(f"{t:.2f}" if abs(t) < 2000 else "-" for t in line))
     finally:
         ttnn.close_mesh_device(mesh)
 
