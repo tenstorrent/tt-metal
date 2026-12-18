@@ -5,7 +5,9 @@
 #pragma once
 
 #include "device_fixture.hpp"
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -202,6 +204,39 @@ inline std::vector<MatmulTestConfig> get_matmul_test_configs() {
     };
 
     return configs;
+}
+
+// Whether the config's R x C grid, from its start core, fits in the device's compute grid.
+inline bool fits_compute_grid(distributed::MeshDevice& mesh_device, const MatmulTestConfig& config) {
+    const CoreCoord compute_grid = mesh_device.compute_with_storage_grid_size();
+    return config.start_logical_core.x + config.num_subblocks_c_dim <= compute_grid.x &&
+           config.start_logical_core.y + config.num_subblocks_r_dim <= compute_grid.y;
+}
+
+// Quasar has no legacy kernels, so there the in0 and in1 kernels run as a Metal 2.0 program on `cores`. Each kernel
+// binds its own sender, sender_valid, receiver, barrier and barrier_done semaphores, which start at 0.
+inline Program create_matmul_program_2_0(
+    distributed::MeshDevice& mesh_device,
+    const CoreRangeSet& cores,
+    std::vector<KernelSpec> kernels,
+    const ProgramRunArgs& run_args) {
+    ProgramSpec spec{.name = "dm_matmul"};
+    WorkUnitSpec work_unit{.name = "matmul_cores", .target_nodes = cores};
+    for (auto& kernel : kernels) {
+        for (const std::string semaphore : {"sender", "sender_valid", "receiver", "barrier", "barrier_done"}) {
+            const SemaphoreSpecName name{kernel.unique_id.get() + "_" + semaphore};
+            spec.semaphores.push_back({.unique_id = name, .target_nodes = cores});
+            kernel.semaphore_bindings.push_back({.semaphore_spec_name = name, .accessor_name = semaphore});
+        }
+        kernel.num_threads = 1;
+        kernel.hw_config = DataMovementHardwareConfig{};
+        work_unit.kernels.push_back(kernel.unique_id);
+        spec.kernels.push_back(std::move(kernel));
+    }
+    spec.work_units.push_back(std::move(work_unit));
+    Program program(mesh_device, spec);
+    program.set_program_run_args(run_args);
+    return program;
 }
 
 struct MatmulTestNameGenerator {
