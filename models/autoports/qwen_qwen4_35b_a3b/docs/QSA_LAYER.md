@@ -353,3 +353,17 @@ wait, off the critical path); QSA_GQZERO=2, the default. B=32 4K went from about
 - **Kernel text**: the ATT group is close to the 70 KB kernel-config limit (DM at -Os, compute at -O2). Further
   TRISC code needs a split into more role groups (e.g. leader / tail-owner variants).
 - **Prefill**: see the note above. Prefill must fill `idx_rawbuf` and should drop the full `idx_raw` cache.
+
+## Selection and K/V read updates (r46 to r48)
+
+- **Gather select (QSA_GSEL, default 1).** It is used only where the radix needs a two-level merge (G > 8) and nb ≤ 1024. Every core sends its keys to the leader, which runs a quickselect and returns one result round.
+  - Outputs are bit-identical to the radix.
+  - Measured in r46: B=1 4K 269.0 → 262.4 µs, B=2 4K -6 µs, B=4 4K -10 µs.
+  - At nb = 2048 it was 41 µs slower, and at B=8 (G=5) 10 µs slower, so those cases stay on the radix.
+- **K/V block-run coalescing (QSA_COAL, default 1).** Consecutive selected 4-token blocks of one tile row that land in consecutive chunk slots are read as one run per face half (up to 4 blocks) instead of one 128 B read per block.
+  - Outputs are bit-identical, deterministic across 3 reruns.
+  - Measured in r48: B=32 4K 900.4 → 794.6 µs, B=1 4K 263.1 → 256.5 µs, B=32 32K 1699.5 → 1712.7 µs (flat).
+  - At 32K the selection is scattered: 16390 partial blocks fall in 15619 runs on chip 0, so there is almost nothing to merge.
+- **B=32 32K time split (chip 0, r48).** Indexer scan about 154 µs, radix select at G=1 (nb = 8192 per core) about 415 µs, K/V chunk loop about 880 µs.
+  - At 32K the selection takes about as much time as the chunk loop, so it is the next lever.
+  - The test prints a read-cost bound from the device selection: "K/V read bound". The model behind it (3 ns/request + 4.3 µs/MB) overestimates the measured loop by about 2x at B=32, so use it only to compare options.

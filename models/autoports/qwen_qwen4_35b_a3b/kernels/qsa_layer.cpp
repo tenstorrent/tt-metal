@@ -537,7 +537,7 @@ FORCE_INLINE void kv_barrier() {
 // run (up to 4 blocks = 16 rows of one face per read) instead of one 128 B read per block and face half: the K/V row
 // reads are bound by the chip-wide DRAM request rate (about 3 ns per request), not by bytes.
 #ifndef QSA_COAL
-#define QSA_COAL 0
+#define QSA_COAL 1
 #endif
 struct RunGather {
     uint32_t cache = 0, pg = 0, tr = 0, i0 = 0, s0 = 0, n = 0, dst = 0;
