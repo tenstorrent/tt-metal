@@ -217,9 +217,18 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
         la.named_args()
         + list(sems.items())
         + [("gu_kb", KB), ("gu_nblk", NBLK), ("gu_depth", DEPTH), ("dp_noc", DP_NOC)]
-        # weight streams over both NOCs (dynamic NOC mode): gate/up blocks alternate, HC blob chunks alternate
+        # weight streams over both NOCs (dynamic NOC mode). gu_split n: every n-th gate/up block on the other NOC, so
+        # both NOCs carry ~equal bytes with the down stream (one NOC caps a bank at ~42-49 GB/s, both ~63; bench_dram).
+        # Measured (chip0 end): B=1 100.8 -> 96.5 us (n=3), B=32 690 -> 626 us (n=4). HC blob chunks alternate.
         + [
-            ("gu_split", int(os.environ.get("MOE_GU_SPLIT", "0"))),
+            (
+                "gu_split",
+                int(
+                    os.environ.get(
+                        "MOE_GU_SPLIT", ("3" if B <= 8 else "4") if os.environ.get("MOE_DYN_NOC", "1") == "1" else "0"
+                    )
+                ),
+            ),
             ("hc_split", int(os.environ.get("MOE_HC_SPLIT", "1"))),
             ("gu_chain", int(os.environ.get("MOE_GU_CHAIN", "0"))),
             ("tk_split", int(os.environ.get("MOE_TK_SPLIT", "1"))),
