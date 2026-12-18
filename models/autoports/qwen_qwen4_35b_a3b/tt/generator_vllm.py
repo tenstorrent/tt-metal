@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """vLLM adapter for Qwen4-35B-A3B on a P300 (1x2 mesh, TP=2), loaded by vllm-tt-plugin through
-TT_MODEL_CLASS_OVERRIDES="TTQwen4MoeForConditionalGeneration=models.autoports.qwen_qwen4_35b_a3b.tt.generator_vllm:Qwen4ForCausalLM"
+TT_MODEL_CLASS_OVERRIDES="Qwen4MoeForConditionalGeneration=models.autoports.qwen_qwen4_35b_a3b.tt.generator_vllm:Qwen4ForCausalLM"
 
 Contract: vllm-tt-plugin docs/MODEL_INTERFACE.md (+ MODEL_EXECUTION / LIFECYCLE / CAPABILITIES / DECODE_RELOAD_CONTRACT).
 Design notes: docs/SERVING_NOTES.md section 2 (interface checklist) and section 7 (this adapter).

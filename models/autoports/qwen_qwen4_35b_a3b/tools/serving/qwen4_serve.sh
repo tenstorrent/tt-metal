@@ -16,7 +16,7 @@ export PYTHONPATH=$ROOT
 export HF_HOME=/home/vkovacevic/bringup-qwen4-p300/hf HF_HUB_OFFLINE=1
 export MESH_DEVICE=P300 TT_METAL_TRACE_ALLOC_TRACKING=1
 export QWEN4_DECODE_BACKEND=${QWEN4_DECODE_BACKEND:-scaffold}
-export TT_MODEL_CLASS_OVERRIDES="TTQwen4MoeForConditionalGeneration=models.autoports.qwen_qwen4_35b_a3b.tt.generator_vllm:Qwen4ForCausalLM"
+export TT_MODEL_CLASS_OVERRIDES="Qwen4MoeForConditionalGeneration=models.autoports.qwen_qwen4_35b_a3b.tt.generator_vllm:Qwen4ForCausalLM"
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-65536}
 if [ "$QWEN4_DECODE_BACKEND" == "fused" ]; then
   DEF_TT='{"tt": {"sample_on_device_mode": "decode_only", "trace_mode": "decode_only", "trace_region_size": 268435456, "worker_l1_size": 1386560}}'
