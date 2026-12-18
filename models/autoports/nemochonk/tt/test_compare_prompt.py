@@ -78,6 +78,16 @@ class ComparePrompt(unittest.TestCase):
         self.assertEqual({v.get("dram_reorder", 0) for v in seen}, {0, 1, 2, 3})
         self.assertEqual({v.get("lane_bias", 0) for v in seen}, {0, 7, 12})
 
+    def test_pipeline(self):
+        from .read_channels import available, pipeline_schedules
+
+        variants = pipeline_schedules()
+        self.assertEqual(variants["all_late2"], available()["all_late2"])
+        for n in (64, 96):
+            key = f"reuse{n}"
+            self.assertEqual(variants[key], dict(variants["split_tilize"], lane_reuse=n))
+            self.assertEqual(available()[key], variants[key])
+
     def test_channels(self):
         from .read_channels import CHANNELS, available, channel_schedules, local_schedules
 

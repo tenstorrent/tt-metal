@@ -56,16 +56,18 @@ class Offline(unittest.TestCase):
                 self.assertTrue(stage.striped_tail)
                 self.assertEqual(getattr(stage, "pilot_bins", False), mode != "striped")
                 self.assertEqual(getattr(stage, "balance_tail", False), mode == "balanced")
-                ring = mode in ("ring", "handoff", "flow", "isolated", "peers")
+                ring = mode in ("ring", "handoff", "flow", "isolated", "peers", "peers_hand")
                 self.assertEqual(getattr(stage, "ring_pairs", 0), 3 if ring else 0)
                 self.assertEqual(stage.detach_at, 0 if ring else 3456)
-                self.assertEqual(getattr(stage, "handoff_tail", False), mode in ("handoff", "flow", "isolated"))
+                self.assertEqual(
+                    getattr(stage, "handoff_tail", False), mode in ("handoff", "flow", "isolated", "peers_hand")
+                )
                 for field in ("flow_ring", "pair_stream", "window_stream"):
-                    self.assertEqual(getattr(stage, field, False), mode in ("flow", "isolated", "peers"))
+                    self.assertEqual(getattr(stage, field, False), mode in ("flow", "isolated", "peers", "peers_hand"))
                 self.assertEqual(getattr(stage, "shared_tiles", False), ring)
                 self.assertEqual(getattr(stage, "isolated_loaders", False), mode == "isolated")
                 for field in ("relay_ring", "peer_signals"):
-                    self.assertEqual(getattr(stage, field, False), mode == "peers")
+                    self.assertEqual(getattr(stage, field, False), mode in ("peers", "peers_hand"))
                 self.assertEqual(getattr(stage, "key_masks", False), ring)
                 self.assertEqual(getattr(stage, "local_pilot", False), ring)
                 self.assertEqual(getattr(stage, "aligned_loaders", False), ring)

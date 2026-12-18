@@ -1,4 +1,4 @@
-Current item: Overlap B2–16 gate and latent weight reads on spare GDP workers | Started 2026-12-18T23:41:55Z | Next: Qualify the faster schedule and finish gate error diagnosis | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
+Current item: Qualify the 4096-row expert pipeline and million-token relay | Started 2026-12-18T23:47:52Z | Next: Check HTTP accuracy and four-way scatter | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1589,3 +1589,7 @@ Batched weight lookahead, estimate .24 h code + checks and .06 h device. B16 C32
 23:44 UTC. Automatic reset and cooldown took 103 s. 1797637430 at f16bff50c4 in 9 s reproduced all 15 correct assignments and the same failure. Diagnostic logit capture of B16 L5, mean/max absolute difference before sigmoid .000176415/.000942945. CPU sigmoid of captured logits vs device 1.50e−9/5.96e−8, so the error is in projection. Relative RMS projection error .00006698, correlation −.0312 with the low term, .494 with the total. The low term is present. Next isolate FPU rounding from weight and input delivery. Gate investigation and capture .047 h plus .005 h analysis.
 
 Batched lead prototype 0.053 h. CPU checks on 55 simulated placements with 10–64 available workers and 2–16 decode slots, including cardinality, disjointness and page splits. B16 residual retention .017 h implementation after .047 h analysis, 512 CPU descriptor comparisons including 64 enabled cases. 252+7 host tests passed. First paired integration includes static CB checks and compares every sampled output and route.
+
+23:47 UTC. 1797637439 f16bff50c4 (77 s) P811008 tagged prefetch 14.207 µs/query vs 14.151 handoff alone, 8.339 vs 8.187 in scan. Drop prefetch. Extend handoff validation to 35 cases from 32768 through 1044480. Host configuration and tests .03 h estimate. 1797637516 f16bff50c4 (65 s) T4096 L5/27 all 14 pipeline snapshots exact. Control 9076/9048 µs, split+tilize 8777/8808, plus lane reuse 8854/8704, plus packing 8840/8814. Potential saving 7–9 ms at 4096. Compare all 28 layers with alternating order and exact rank checks before selecting. Estimate .04 h implementation + .04 h device.
+
+1797637581 f16bff50c4 (54 s) paired four-mover DSA 50 exact synthetic checks. At prefixes 0/4096/8192/12288/16384/20480/24576/28672 saves 52/179/208/285/240/277/298/364 µs per DSA vs two movers. Sum times the attention depth gives the 32K upper bound on TTFT improvement. No gain at 32768 where the native schedule switches. Qualify in the standard layout, estimate .03 h.

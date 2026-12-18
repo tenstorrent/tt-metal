@@ -63,12 +63,17 @@ def bind_schedule(prompt, p, layer, index, settings):
     x = p.residuals
     with ExitStack() as stack:
         for key, value in settings.items():
-            stack.enter_context(patch.object(prompt, key, value))
+            if key == "pack_activation":
+                from .moe.prompt.grouped import Pipeline
+
+                stack.enter_context(patch.object(Pipeline, key, value))
+            else:
+                stack.enter_context(patch.object(prompt, key, value))
         op, _ = prompt(layer, p.exchange, x[(index - 1) % 3], x[index % 3], x[(index + 1) % 3], 4096).bind()
         return op
 
 
-def prepare_experts(p, model, *, channels=False):
+def prepare_experts(p, model, *, channels=False, pipeline=False):
     from .moe.prompt.front import Prompt
     from .moe.prompt.grouped import Pipeline
 
@@ -80,6 +85,13 @@ def prepare_experts(p, model, *, channels=False):
     # Slot reuse uses the original global plan and is incompatible
     # with the lane-local records. Compare against the active control.
     p.expert_schedules = local_schedules() if Prompt.local_plans else schedules()
+    if pipeline:
+        from .read_channels import pipeline_schedules
+
+        assert Prompt.local_plans and Pipeline.expert_vc == "one"
+        p.expert_schedules = pipeline_schedules()
+        for name in ("split_tilize", "reuse96"):
+            p.expert_schedules[name + "_pack"] = dict(p.expert_schedules[name], pack_activation=2)
     if channels:
         assert Prompt.local_plans and Pipeline.expert_vc == "one"
         p.expert_schedules = channel_schedules()

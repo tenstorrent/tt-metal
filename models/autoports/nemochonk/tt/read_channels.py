@@ -50,5 +50,15 @@ def channel_schedules():
     }
 
 
+def pipeline_schedules():
+    control = channel_schedules()["all_late2"]
+    both = dict(control, packed_split=True, tilize_latent=True)
+    return {
+        "all_late2": control,
+        "split_tilize": both,
+        **{f"reuse{n}": dict(both, lane_reuse=n) for n in (64, 96)},
+    }
+
+
 def available():
-    return {**local_schedules(), **channel_schedules()}
+    return {**local_schedules(), **channel_schedules(), **pipeline_schedules()}
