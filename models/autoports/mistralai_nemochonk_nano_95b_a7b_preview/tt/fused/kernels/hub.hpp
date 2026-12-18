@@ -56,6 +56,14 @@ struct Cfg {
     // test only: 0 normal; the activation carries 1 a, 2 rs, 3 gamma, 4 rs without the rsqrt (sum of squares),
     // 5 + h the parts tile of hub h
     static constexpr uint32_t debug = get_named_compile_time_arg_val("hub_debug");
+    // reducer exchange (NCF_HUB_REDUCER): every hub core sends its part to hub core 0 only; core 0 (is_red) sums the
+    // totals, takes the rsqrt and multicasts rs into the rsl landing of every hub core (1 + H messages instead of H^2)
+    static constexpr bool reducer = get_named_compile_time_arg_val("hub_reducer") == 1;
+    static constexpr bool is_red = get_named_compile_time_arg_val("hub_is_red") == 1;
+    static constexpr uint32_t rsl = get_named_compile_time_arg_val("hub_cb_rsl");
+    static constexpr uint32_t rs_in = reducer ? rsl : rs;  // the norm's rs: the landing in reducer mode
+    static constexpr bool totals = !reducer || is_red;
+    static_assert(!(reducer && debug >= 5), "debug >= 5 (parts tiles in the act) needs the all-to-all exchange");
     static constexpr uint32_t NX = 3 * RT * F;
     static constexpr uint32_t NZ = 4 * RT * F;
     static constexpr uint32_t NA = RT * F;
@@ -87,6 +95,7 @@ FORCE_INLINE void reader(ArgCursor pc, Tracer& tr) {
     const uint32_t nbanks = pc.next();
     const uint32_t gpage = pc.next();
     const uint32_t gaddr_sc = pc.next();  // pre-read gamma (same page layout); 0 without pre-read
+    const uint32_t rsem = pc.next();      // reducer mode: rs landing semaphore (one increment per round)
     // persistent X: hand it to compute
     cb_reserve_back(C::x, C::NX);
     cb_push_back(C::x, C::NX);
@@ -112,9 +121,16 @@ FORCE_INLINE void reader(ArgCursor pc, Tracer& tr) {
     }
     if constexpr (C::pre_read) {
         // parts landing round 0 (slots [0, H)); round 1 lands in slots [H, 2H): no race between the rounds
-        cb_reserve_back(C::parts, C::H * C::RT);
-        noc_semaphore_wait_min(sem_ptr(resolve_sem(psem)), C::H);
-        cb_push_back(C::parts, C::H * C::RT);
+        if constexpr (C::totals) {
+            cb_reserve_back(C::parts, C::H * C::RT);
+            noc_semaphore_wait_min(sem_ptr(resolve_sem(psem)), C::H);
+            cb_push_back(C::parts, C::H * C::RT);
+        }
+        if constexpr (C::reducer) {
+            cb_reserve_back(C::rsl, C::RT);
+            noc_semaphore_wait_min(sem_ptr(resolve_sem(rsem)), 1);
+            cb_push_back(C::rsl, C::RT);
+        }
         tr.mark(0x14);
     }
     if constexpr (C::head_write) {
@@ -125,9 +141,16 @@ FORCE_INLINE void reader(ArgCursor pc, Tracer& tr) {
         tr.mark(0x10);
     }
     if constexpr (C::do_read) {
-        cb_reserve_back(C::parts, C::H * C::RT);
-        noc_semaphore_wait_min(sem_ptr(resolve_sem(psem)), C::pre_read ? 2 * C::H : C::H);
-        cb_push_back(C::parts, C::H * C::RT);
+        if constexpr (C::totals) {
+            cb_reserve_back(C::parts, C::H * C::RT);
+            noc_semaphore_wait_min(sem_ptr(resolve_sem(psem)), C::pre_read ? 2 * C::H : C::H);
+            cb_push_back(C::parts, C::H * C::RT);
+        }
+        if constexpr (C::reducer) {
+            cb_reserve_back(C::rsl, C::RT);
+            noc_semaphore_wait_min(sem_ptr(resolve_sem(rsem)), C::pre_read ? 2u : 1u);
+            cb_push_back(C::rsl, C::RT);
+        }
         tr.mark(0x11);
     }
     if constexpr (C::tail_write) {
@@ -160,6 +183,19 @@ FORCE_INLINE void writer(ArgCursor pc, Tracer& tr) {
         }
         cb_pop_front(C::part, C::RT);
         tr.mark(0x20 + 2 * round);
+        // reducer mode, core 0: rs (RT tiles) to every hub core's rsl landing (slot = round); others: none
+        const uint32_t nrd = pc.next();
+        if constexpr (C::reducer && C::is_red) {
+            cb_wait_front(C::rs, C::RT);
+            for (uint32_t d = 0; d < nrd; ++d) {
+                Dest rd;
+                rd.load(pc);
+                rd.write(get_read_ptr(C::rs), 0, C::RT * 4096);
+                rd.signal();
+            }
+            cb_pop_front(C::rs, C::RT);
+            tr.mark(0x28 + round);
+        }
         const uint32_t nd = pc.next();
         cb_wait_front(C::act, C::NA);
         const uint32_t src = get_read_ptr(C::act);
@@ -302,7 +338,8 @@ FORCE_INLINE void stats_norm(const uint32_t* w, Tracer& tr, uint32_t mk) {
     cb_push_back(C::part, C::RT);
     cb_pop_front(C::sq, C::NA);
     tr.mark(0x32 + mk);
-    // totals over the hub cores, rsqrt
+    // totals over the hub cores, rsqrt (reducer mode: core 0 only)
+    if constexpr (C::totals) {
     cb_wait_front(C::parts, C::H * C::RT);
     cb_wait_front(C::p, 1);
     cb_reserve_back(C::rs, C::RT);
@@ -329,11 +366,12 @@ FORCE_INLINE void stats_norm(const uint32_t* w, Tracer& tr, uint32_t mk) {
     if constexpr (C::debug < 5) {
         cb_pop_front(C::parts, C::H * C::RT);
     }
+    }
     tr.mark(0x33 + mk);
     // normalize
     reconfig_data_format_srca(C::a);
     cb_wait_front(C::a, C::NA);
-    cb_wait_front(C::rs, C::RT);
+    cb_wait_front(C::rs_in, C::RT);
     cb_wait_front(C::gamma, C::NA);
     cb_reserve_back(C::act, C::NA);
     for (uint32_t r = 0; r < C::RT; ++r) {
@@ -342,8 +380,8 @@ FORCE_INLINE void stats_norm(const uint32_t* w, Tracer& tr, uint32_t mk) {
             tile_regs_acquire();
             copy_init(C::a);
             copy_tile(C::a, i, 0);
-            copy_init(C::rs);
-            copy_tile(C::rs, r, 1);
+            copy_init(C::rs_in);
+            copy_tile(C::rs_in, r, 1);
             copy_init(C::gamma);
             copy_tile(C::gamma, i, 2);
             if constexpr (C::debug >= 5) {
@@ -368,7 +406,7 @@ FORCE_INLINE void stats_norm(const uint32_t* w, Tracer& tr, uint32_t mk) {
     }
     cb_push_back(C::act, C::NA);
     cb_pop_front(C::a, C::NA);
-    cb_pop_front(C::rs, C::RT);
+    cb_pop_front(C::rs_in, C::RT);
     cb_pop_front(C::gamma, C::NA);
     if constexpr (C::debug >= 5) {
         cb_pop_front(C::parts, C::H * C::RT);

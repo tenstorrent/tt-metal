@@ -20,7 +20,7 @@ from . import ckpt
 from .fused.dense_ffn import FF, DenseFFN
 from .fused.embed import Embed, SlotTable
 from .fused.gdp_block import GdpMixer, gdp_placement
-from .fused.hub import HubPlan, ResidualState, rows_for
+from .fused.hub import HubPlan, ResidualState, hub_count, rows_for
 from .fused.lm_head import LMHead
 from .fused.moe_ffn import MoEFFN, MoEWeights, moe_bank_cores, moe_layout
 from .fused.mqa_block import MQA_ROWS, MqaMixer, MqaMixerFused, mqa_const, mqa_placement
@@ -54,7 +54,7 @@ def decode_layout(mesh, B, *, upc, per_bank=4, moe_per_bank=3, hubs=None, mqa=Fa
         except RuntimeError:
             pass
     grid = mesh.compute_with_storage_grid_size()
-    H = hubs or (3 if B <= 8 else 12)
+    H = hubs or hub_count(B)
     stream = dram_bank_cores(mesh, per_bank)
     rows = tuple(_rows or ())
     st_cores = {(c.x, c.y) for _, c in stream}

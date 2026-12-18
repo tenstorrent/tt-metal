@@ -3,6 +3,7 @@ role (read + RMSNorm -> activation multicast; write of the all-reduced update). 
 from __future__ import annotations
 
 import math
+import os
 import struct
 
 import torch
@@ -12,6 +13,14 @@ from .program import Role, Variant, KERNEL_DIR, crs, cb_addr
 from .streamer import Dest, noc_xy
 
 D = 3072
+# reducer exchange of the RMSNorm statistics (kernels/hub.hpp Cfg::reducer), opt-in
+REDUCER = os.environ.get("NCF_HUB_REDUCER", "0") == "1"
+
+
+def hub_count(B):
+    """Hub cores of the decode layouts: 3 for B <= 8, else NCF_HUB_H16 (default 12; 24 = one flat tile per core at
+    B=16, for the reducer exchange: the all-to-all one grows as H^2)."""
+    return 3 if B <= 8 else int(os.environ.get("NCF_HUB_H16", "12"))
 NSTREAM = 3
 NCHIP = 4
 
@@ -224,6 +233,10 @@ class Hub:
         if dump:
             self.dumps["j"], self.dumps["p"] = (state.consts["j"], 1), (state.consts["p"], 1)
         self.cb_rs = dc("rs", p.RT)
+        # reducer exchange (NCF_HUB_REDUCER=1, opt-in): parts to hub core 0 only, rs multicast back (kernels/hub.hpp)
+        self.reducer = REDUCER and self.do_read
+        self.cb_rsl = c("hub.rsl", hc, ttnn.float32, nr * p.RT) if self.reducer else self.cb_rs
+        self.s_rs = prog.sem("hub.rs", hc) if self.reducer else 0
         self.cb_act = c("hub.act", hc, ttnn.bfloat16, p.RT * p.F)
         self.s_parts = prog.sem("hub.parts", hc)
         self.gamma_t = gamma_tensor(mesh, p, gamma) if self.do_read else None
@@ -262,6 +275,19 @@ class Hub:
                                         (D // 32) * tb)])
         return [relay_sem, p.H]
 
+    def _rs_dests(self, addr):
+        """Reducer (hub core 0) -> the rsl landing of every hub core, itself included: one loopback multicast if the
+        hub cores fill their bounding rectangle, else one unicast each."""
+        p = self.plan
+        mesh = self.prog.mesh
+        xs, ys = [c.x for c in p.cores], [c.y for c in p.cores]
+        if p.H > 1 and (max(xs) - min(xs) + 1) * (max(ys) - min(ys) + 1) == p.H:
+            a = noc_xy(mesh, ttnn.CoreCoord(min(xs), min(ys)))
+            b = noc_xy(mesh, ttnn.CoreCoord(max(xs), max(ys)))
+            lo, hi = (min(a[0], b[0]), min(a[1], b[1])), (max(a[0], b[0]), max(a[1], b[1]))
+            return [Dest(1, *lo, *hi, addr, self.s_rs, p.H, 1)]
+        return [Dest(0, *noc_xy(mesh, c), *noc_xy(mesh, c), addr, self.s_rs) for c in p.cores]
+
     @property
     def zsem(self):
         return self.state.zsem[self.parity]
@@ -277,7 +303,7 @@ class Hub:
                      hub_cb_j=self.cb_j, hub_cb_p=self.cb_p, hub_cb_rs=self.cb_rs, hub_cb_act=self.cb_act,
                      hub_rt=p.RT, hub_f=p.F, hub_h=p.H, hub_r=p.R, hub_head_write=int(self.head_write),
                      hub_tail_write=int(self.tail_write), hub_read=int(self.do_read), hub_debug=self.debug,
-                     hub_pre_read=int(self.pre_read))
+                     hub_pre_read=int(self.pre_read), hub_reducer=int(self.reducer), hub_cb_rsl=self.cb_rsl)
         nbanks = mesh.dram_grid_size().x
         cidx = {(c.x, c.y): i for i, c in enumerate(p.cores)}
 
@@ -286,7 +312,7 @@ class Hub:
             zc = self.zcount[h] if self.zcount is not None else 0
             gaddr = self.gamma_t.buffer_address() if self.gamma_t is not None else 0
             gsc = self.pre_gamma_t.buffer_address() if self.pre_read else 0
-            return [self.state.zsem[self.zin], zc, self.s_parts, gaddr, nbanks, h * p.RT * p.F, gsc]
+            return [self.state.zsem[self.zin], zc, self.s_parts, gaddr, nbanks, h * p.RT * p.F, gsc, self.s_rs]
 
         def brisc(chip, core):
             h = cidx[(core.x, core.y)]
@@ -295,25 +321,37 @@ class Hub:
             words = []
             rounds = [self.pre_act_dests, self.act_dests] if self.pre_read else [self.act_dests]
             for rnd, dests in enumerate(rounds):
-                words.append(p.H)
                 slot = (rnd * p.H + h) * p.RT * 4096
-                for k in range(p.H):
+                to = [0] if self.reducer else range(p.H)
+                words.append(len(to))
+                for k in to:
                     words += Dest(0, *hx[k], *hx[k], cb_addr(self.cb_parts, slot), self.s_parts).words()
+                rds = (self._rs_dests(cb_addr(self.cb_rsl, rnd * p.RT * 4096)) if self.reducer and h == 0 else [])
+                words.append(len(rds))
+                for d in rds:
+                    words += d.words()
                 ds = [d for fn in dests for d in fn(chip, h, core)]
                 words.append(len(ds))
                 for d in ds:
                     words += d.words()
             return words
 
+        if self.reducer:
+            variants = [Variant(cores=p.cores[:1], named={"hub_is_red": 1})]
+            if p.H > 1:
+                variants.append(Variant(cores=p.cores[1:], named={"hub_is_red": 0}))
+        else:
+            variants = [Variant(cores=p.cores, named={"hub_is_red": 0})]
         role = Role(
             name="hub",
             source=f"{KERNEL_DIR}/hub_role.cpp",
             named=named,
-            variants=[Variant(cores=p.cores)],
+            variants=variants,
             fidelity=ttnn.MathFidelity.HiFi4,
             fp32_dest=True,
             dst_full_sync=True,
-            unpack_fp32_cbs=(self.cb_x, self.cb_z, self.cb_a, self.cb_rs, self.cb_gamma),
+            unpack_fp32_cbs=tuple(dict.fromkeys((self.cb_x, self.cb_z, self.cb_a, self.cb_rs, self.cb_gamma,
+                                                 self.cb_rsl))),
             common={"trisc": self.coeff_words},
             per_core={"ncrisc": ncrisc, "brisc": brisc},
         )

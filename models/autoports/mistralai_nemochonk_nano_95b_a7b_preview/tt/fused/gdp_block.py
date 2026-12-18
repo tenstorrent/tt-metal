@@ -18,7 +18,7 @@ import torch
 import ttnn
 
 from .ccl import LineAllGather
-from .hub import D, Hub, ResidualState, rows_for
+from .hub import D, Hub, ResidualState, hub_count, rows_for
 from .program import KERNEL_DIR, NO_SEM, FusedProgram, Role, Variant, crs, tile_bytes
 from .resident import Landings, grid_cores
 from .streamer import EPI_NONE, Dest, Job, Streamers, noc_xy
@@ -91,7 +91,7 @@ def default_layout(mesh, B, upc, per_bank=4, hubs=None):
     the first hub rectangle (squarest first, every position) that leaves room for the GDP rectangles."""
     from .streamer import dram_bank_cores
 
-    hubs = hubs or (3 if B <= 8 else 12)
+    hubs = hubs or hub_count(B)
     grid = mesh.compute_with_storage_grid_size()
     placement = dram_bank_cores(mesh, per_bank)
     taken0 = {(c.x, c.y) for _, c in placement}
