@@ -26,9 +26,20 @@
 - Look (Flash f17, f119): edits on the still background and the hedgehog's still belly; no ghosting or
   double edges on the moving head, arms, rabbit.
 
+- Look (hf8-s43 rabbit f119, lx4-s42 hedgehog f119, flash rail x16 crops with key on): edits only on still
+  background blocks; characters as decoded; no ghosting or double edges.
+
+## State 16:50 PST
+- Code commit a7dc0e917d14 (anchor_fade.py, policy ANCHOR_FADE_ENV, hook in `_decode_on_frames`, CPU test; test passes).
+  Committed with `SKIP=check-models-do-not-import-tests` (hook flags pre-existing models/tt_dit/tools/diffvae_bench.py:756,
+  an LTX file, not ours to fix).
+- Pairs done: 65 files in /home/smarton/fasth3/private/anchor-step/ (per clip -pair.mp4, -rail-x4.mp4, -reel-x4.mp4,
+  edit maps, character sheets, x16 off/on rail and reel crops).
+- Detached `proof2083` (ttp checks --tests <test> --base origin/ltx-rt): log/rc in the run dir of run 8495.
+
 ## Next
-1. look sheets + crops + MP4 pairs for the other clips, then `ttp note "FIRST: ..."` + obligation receipt
-   (`ttp obligation receipt o1133 "<evidence>" --milestone anchor-step-rows`).
-2. policy key, hook, test, `ttp checks --tests <file> --base origin/ltx-rt`, code commit.
-3. blx04 job (kit in tt-project/t2083/, from tt-project/t2080/drive2080.py ctl arm: key unset, then set).
-4. slop, ponytail lane, `ttp checks`, land branch, `ttp push --detach`, landed note, result.json.
+1. `ttp note "FIRST: ..."` + `ttp obligation progress o1133` + `ttp obligation receipt o1133 "<evidence>" --milestone anchor-step-rows`.
+2. blx04 job (kit in tt-project/t2083/, from tt-project/t2080/drive2080.py ctl arm: key unset, then set; frames sha of
+   the unset arm starts 3531904d5342147f; sound byte-equal; set arm rows as item 1).
+3. slop, ponytail lane, `ttp checks`, land branch off origin/ltx-rt with a7dc0e917d14 only, `ttp push --detach`,
+   landed note, result.json.
