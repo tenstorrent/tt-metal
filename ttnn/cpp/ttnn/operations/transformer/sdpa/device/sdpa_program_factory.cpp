@@ -1529,8 +1529,12 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
             tt::tile_size(fp32_dest_intermediate_dataformat(fp32_dest_acc_en)) +
         Sq_chunk_t * vDHt * tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype())) +
         (mask_tiles + 3 * Sq_chunk_t + 8) * fp32_tile_bytes;
+    const char* chunked_slots_env = chunked_kv_chains ? sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS_SLOTS") : nullptr;
     const uint32_t kv_slots =
-        kv_chain_slots(kv_chain_mode, Sk_chunk_t, kv_chunk_bytes, other_cb_bytes_bound, l1_budget_bytes);
+        chunked_slots_env != nullptr && std::string_view(chunked_slots_env) == "3" && kv_chain_mode >= 2 &&
+                other_cb_bytes_bound + 3 * kv_chunk_bytes <= l1_budget_bytes
+            ? 3u
+            : kv_chain_slots(kv_chain_mode, Sk_chunk_t, kv_chunk_bytes, other_cb_bytes_bound, l1_budget_bytes);
     // These tile capacity counts for CBs need to match the number of tiles expected by the kernel (softmax.cpp)
     uint32_t q_tiles = Sq_chunk_t * DHt * q_buffer_factor;
     uint32_t k_tiles = Sk_chunk_t * DHt * kv_slots;
