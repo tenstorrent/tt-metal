@@ -134,24 +134,17 @@ def test_unpack_tilize_comprehensive(
             "cannot read row-major BFP8_b shared exponent data"
         )
 
-    # Blackhole BFP8_b output fails for num_faces=1,2 due to hardcoded tilize packer values
+    # Blackhole BFP8_b output fails for num_faces=2 due to hardcoded tilize packer values
     # Root cause: llk_pack.h has hardcoded MOP_OUTER_LOOP=2, PACK_INTF_SEL for 4-face tiles
-    # The packer tries to process 2+ faces even when only 1-2 faces exist, corrupting BFP8_b output
+    # The packer tries to process 2+ faces even when only 2 faces exist, corrupting BFP8_b output
     if (
         arch == ChipArchitecture.BLACKHOLE
         and formats.output_format == DataFormat.Bfp8_b
-        and num_faces in [1, 2]
+        and num_faces == 2
     ):
         pytest.skip(
-            "Blackhole BFP8_b output fails for num_faces=1,2: tilize packer has hardcoded "
+            "Blackhole BFP8_b output fails for num_faces=2: tilize packer has hardcoded "
             "MOP_OUTER_LOOP=2 and PACK_INTF_SEL values that don't adapt to tiny tiles"
-        )
-
-    # BH unpack_tilize does not support num_faces=1 (LLK asserts num_faces in {2, 4}).
-    # WH supports num_faces=1. Tracked in https://github.com/tenstorrent/tt-metal/issues/50707.
-    if arch == ChipArchitecture.BLACKHOLE and num_faces == 1:
-        pytest.skip(
-            "BH unpack_tilize does not support num_faces=1; see https://github.com/tenstorrent/tt-metal/issues/50707"
         )
 
     is_narrow = narrow_tile == NarrowTile.Yes
