@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // LM head worker compute: rinv = rsqrt(mean(x^2) + eps) of the final hidden rows (every worker holds all of x),
 // then per owned vocab column tile: logits = (x @ W'[:, tile]) * rinv (final-norm gamma folded into W'),
-// softcapped: 30 * tanh(logits / 30), packed fp32; and each tile's per-row max (FPU reduce, tf32 precision) into
+// softcapped: 30 * tanh(logits / 30), packed fp32; and each tile's per-row max (FPU reduce, bf16 precision) into
 // cb_mx for the writer's top-64 filter.
 // Compile-time args: cb_x, cb_w, cb_sq, cb_ones, cb_rinv, cb_lg, BT, KTX, INV_H_BITS, EPS_BITS, INV_CAP_BITS, CAP_BITS,
 //                    cb_part, cb_lgi (compute-internal copy of the logits tile), cb_mx
@@ -141,6 +141,7 @@ void kernel_main() {
         // per-row max (column 0 of the output tile) for the writer: it then reads one value per user per tile and
         // scans a row's 32 logits only when they can enter that user's top-64
         cb_wait_front(cb_lgi, 1);
+        reconfig_data_format(cb_lgi, cb_ones);  // srcA fp32 logits, srcB bf16 ones (reduce_init does not)
         reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_lgi, cb_ones, cb_mx);
         tile_regs_acquire();
         reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_lgi, cb_ones, 0, 0, 0);

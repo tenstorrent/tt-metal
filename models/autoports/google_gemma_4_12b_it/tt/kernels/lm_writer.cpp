@@ -97,11 +97,12 @@ void kernel_main() {
             uint32_t* id = hid + b * K;
             uint32_t thr = key[0];
             if (thr & 0x80000000u) {
-                // positive threshold (fp32 bits tf). mx is this row's max at tf32 precision (within 1 << 13 of the
-                // true max's bits): a negative mx, or mx + 2 tf32 ulps <= tf, means no value of the row exceeds thr
+                // positive threshold (fp32 bits tf). mx is this row's max from the FPU reduce, at bf16 precision
+                // (measured; within 1 << 16 of the true max's bits): a negative mx, or mx + 2 bf16 ulps <= tf,
+                // means no value of the row exceeds thr
                 const uint32_t tf = thr & 0x7fffffffu;
                 const uint32_t m = mx[b * 16];
-                if ((m & 0x80000000u) || m + (1u << 14) <= tf) {
+                if ((m & 0x80000000u) || m + (1u << 17) <= tf) {
                     continue;
                 }
             }
