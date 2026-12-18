@@ -126,9 +126,33 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
     }
 #endif
 #endif
+#ifdef INK_FRESH_ATTN
+    const bool aligned = t.rows == 32 && (p.start + t.offset) % 128 <= 96;
+#ifdef INK_BIAS_TILES
+    constexpr bool retile = true;
+    if (aligned) {
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+        bias_tiles(p, t, context, reinterpret_cast<const float*>(vectors));
+#endif
+        finish_vectors();
+    }
+#else
+    constexpr bool retile = false;
+#endif
+#endif
     for (unsigned step = 0; step <= t.last - t.first; ++step) {
         unsigned page = t.last - step;
 #ifdef INK_RESIDENT_ATTN
+#ifdef INK_FRESH_ATTN
+        if (aligned && (retile || step >= 9) && step < 32) {
+            q.wait_front(vector_tiles);
+            resident_probability(step, storage.get_write_ptr() << 4, true);
+            meter.lap(6);
+            stripe_pv(step, storage.get_write_ptr() << 4);
+            meter.lap(7);
+            continue;
+        }
+#endif
         // Even the oldest row has already initialized this stripe.
         const bool resident = p.full && (p.start + t.offset) / 128 >= page + 32;
         if (resident) {

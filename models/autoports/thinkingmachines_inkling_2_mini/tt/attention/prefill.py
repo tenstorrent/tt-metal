@@ -52,6 +52,8 @@ def run(
     wide_block_k=False,
     packed=False,
     split_pages=False,
+    fresh=False,
+    bias_tiles=False,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -103,6 +105,10 @@ def run(
         raise ValueError("Resident scores require SFPU accumulation, shifting and casting")
     if shared_pages and not (wide and fixed and dynamic and not paired and not grouped):
         raise ValueError("Shared pages require the dynamic, unpaired fixed wide schedule")
+    if fresh and not (row_softmax and resident):
+        raise ValueError("Fresh stripes require resident row softmax")
+    if bias_tiles and not fresh:
+        raise ValueError("Retiled bias requires fresh stripes")
     if split_pages and not shared_pages:
         raise ValueError("Split K and V transfers require shared pages")
     if sfpu_accum and not sfpu_shift:
@@ -178,6 +184,8 @@ def run(
             wide_block_k,
             packed=packed,
             split_pages=split_pages,
+            fresh=fresh,
+            bias_tiles=bias_tiles,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]

@@ -72,6 +72,8 @@ def check(
     wide_four=False,
     wide_block_k=False,
     split_pages=False,
+    fresh=False,
+    bias_tiles=False,
     last_position=False,
     tail=False,
     physical_kv=False,
@@ -180,6 +182,8 @@ def check(
             wide_four=wide_four,
             wide_block_k=wide_block_k,
             split_pages=split_pages,
+            fresh=fresh,
+            bias_tiles=bias_tiles,
             full=full,
             wide=wide,
             audit=audit,
@@ -356,6 +360,8 @@ def main():
     parser.add_argument("--twin-pv", action="store_true")
     parser.add_argument("--wide-four", action="store_true")
     parser.add_argument("--wide-block-k", action="store_true")
+    parser.add_argument("--fresh", action="store_true")
+    parser.add_argument("--bias-tiles", action="store_true")
     parser.add_argument("--split-pages", action="store_true")
     parser.add_argument("--orders", action="store_true")
     parser.add_argument("--edge", action="store_true")
@@ -441,6 +447,8 @@ def main():
                     wide_four=args.wide_four,
                     wide_block_k=args.wide_block_k,
                     split_pages=args.split_pages,
+                    fresh=args.fresh,
+                    bias_tiles=args.bias_tiles,
                     **opts,
                 )
                 if (

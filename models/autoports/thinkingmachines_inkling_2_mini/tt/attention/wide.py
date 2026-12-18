@@ -49,6 +49,8 @@ def launch(
     wide_block_k=False,
     packed=False,
     split_pages=False,
+    fresh=False,
+    bias_tiles=False,
 ):
     if packed and not (dynamic and fixed and start == 0 and valid <= 2048):
         raise ValueError("Packed prompts require dynamic fixed-order attention")
@@ -110,6 +112,10 @@ def launch(
             flags.append(("INK_WIDE_FOUR", "1"))
         if wide_block_k:
             flags.append(("INK_WIDE_BLOCK_K", "1"))
+        if fresh:
+            flags.append(("INK_FRESH_ATTN", "1"))
+        if bias_tiles:
+            flags.append(("INK_BIAS_TILES", "1"))
         if resident:
             flags.append(("INK_RESIDENT_ATTN", "1"))
         if shared_pages:

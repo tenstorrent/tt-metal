@@ -5,6 +5,9 @@
 #include "prologue_dm.hpp"
 #include "sdpa.hpp"
 #include "burst.hpp"
+#ifdef INK_TAGGED_KV
+#include "tagged_kv.hpp"
+#endif
 #if defined(INK_PREFETCH_LOCAL) && defined(INKLING_FAST_DECODE) && !defined(INK_PAIRED_ATTN)
 #include "local_page.hpp"
 #endif
@@ -232,6 +235,12 @@ inline void sdpa_values(const Grid& grid, unsigned batch, bool full, const KV& k
     }
     auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address + 64);
     for (unsigned i = 0; i < plan.count; ++i) {
+#ifdef INK_TAGGED_KV
+        if (i == 1 && full && batch == 1) {
+            older_pages<22>(kv, plan, worker, ids);
+            break;
+        }
+#endif
         unsigned page = plan.page(i);
         read_page_values(kv, worker, worker / 32, pos, page, ids[page], full);
     }
@@ -318,6 +327,12 @@ inline void sdpa_read(
     auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address + 64);
     DataflowBuffer keys(21), rel(23);
     for (unsigned i = 0; i < plan.count; ++i) {
+#ifdef INK_TAGGED_KV
+        if (i == 1 && full && batch == 1) {
+            older_pages<21>(kv, plan, worker, ids);
+            break;
+        }
+#endif
         unsigned absolute_page = plan.page(i);
         unsigned p = ids[absolute_page];
         for (unsigned term = 0; term < kv_terms; ++term) {

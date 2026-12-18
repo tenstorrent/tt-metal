@@ -472,7 +472,7 @@ def latency(mesh, checkpoint, directory):
         print("identical local schedules", pos, flush=True)
 
 
-def long_latency(mesh, checkpoint, directory, *, stream=False, physical_kv=False):
+def long_latency(mesh, checkpoint, directory, *, stream=False, tagged=False, physical_kv=False):
     """Compare global B1 timing at 32K separately allocated tokens and a repeated prefix at 1M-128."""
     shared = ("INK_NEW_PARTIAL", "INK_COMBINE_FOUR", "INK_CONTEXT_RNE", "INK_EARLY_PAD")
     dense = ("INK_HALF_RNE", "INK_DENSE_DECODE")
@@ -497,6 +497,14 @@ def long_latency(mesh, checkpoint, directory, *, stream=False, physical_kv=False
                 ("INK_STREAM_QK",),
                 ("INK_STREAM_QK", "INK_BURST_KV"),
                 ("INK_STREAM_QK", "INK_ROTATE_KV", "INK_BURST_KV"),
+            )
+        if tagged:
+            prefix = ("INK_STREAM_QK",) if stream else ()
+            modes = (
+                (),
+                prefix + ("INK_TAGGED_KV",),
+                prefix + ("INK_TAGGED_KV", "INK_BURST_KV"),
+                prefix + ("INK_TAGGED_KV", "INK_ROTATE_KV", "INK_BURST_KV"),
             )
         for mode in modes:
             print("global schedule", pos, aliased, mode, flush=True)
@@ -611,6 +619,7 @@ def main():
     p.add_argument("--latency", action="store_true")
     p.add_argument("--long-latency", action="store_true")
     p.add_argument("--stream-latency", action="store_true")
+    p.add_argument("--tagged-latency", action="store_true")
     p.add_argument("--physical-kv", action="store_true")
     p.add_argument("--burst-kv", action="store_true")
     p.add_argument("--fixed", action="store_true")
@@ -631,10 +640,12 @@ def main():
     p.add_argument("--chunk", action="store_true")
     p.add_argument("--coverage", action="store_true")
     args = p.parse_args()
-    if args.physical_kv and not (args.stream_latency or args.long_latency):
-        p.error("--physical-kv requires --stream-latency or --long-latency")
-    if args.stream_latency and (args.burst_kv or args.paired or args.latency or args.long_latency or args.determinism):
-        p.error("--stream-latency runs its own unpaired transfer and matmul comparisons")
+    if args.physical_kv and not (args.stream_latency or args.long_latency or args.tagged_latency):
+        p.error("--physical-kv requires --stream-latency, --long-latency or --tagged-latency")
+    if (args.stream_latency or args.tagged_latency) and (
+        args.burst_kv or args.paired or args.latency or args.long_latency or args.determinism
+    ):
+        p.error("--stream-latency and --tagged-latency run their own unpaired transfer and matmul comparisons")
     if args.burst_kv and (args.paired or args.latency or args.long_latency or args.determinism):
         p.error("--burst-kv requires an unpaired coverage, timing, chunk or single-step probe")
     extra = ("INK_BURST_KV",) if args.burst_kv else ()
@@ -648,8 +659,15 @@ def main():
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
     )
     try:
-        if args.long_latency or args.stream_latency:
-            long_latency(mesh, checkpoint, directory, stream=args.stream_latency, physical_kv=args.physical_kv)
+        if args.long_latency or args.stream_latency or args.tagged_latency:
+            long_latency(
+                mesh,
+                checkpoint,
+                directory,
+                stream=args.stream_latency,
+                tagged=args.tagged_latency,
+                physical_kv=args.physical_kv,
+            )
             return
         if args.latency:
             latency(mesh, checkpoint, directory)

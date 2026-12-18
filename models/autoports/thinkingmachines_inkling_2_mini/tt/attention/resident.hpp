@@ -12,7 +12,7 @@ namespace ckernel::sfpu {
 // columns. Fold the eight faces and their two parities into one vector,
 // then rotate inside each independent eight-element subvector. The
 // maximum is now replicated at every column, including columns 0 and 1.
-template <unsigned Bands>
+template <unsigned Bands, bool Fresh = false>
 inline void ink_row_peak() {
     using namespace sfpi;
 #ifdef INK_ROW_SOFTMAX
@@ -40,9 +40,13 @@ inline void ink_row_peak() {
             peak = max(peak, r);
         }
 #ifdef INK_FUSED_EXP
-        peak = peak * (0.08838834764831845f / (1u << 18));
+        if constexpr (!Fresh) {
+            peak = peak * (0.08838834764831845f / (1u << 18));
+        }
 #endif
-        peak = max(peak, vFloat(dst_reg[160]));
+        if constexpr (!Fresh) {
+            peak = max(peak, vFloat(dst_reg[160]));
+        }
         // Tile 4's left face will hold the sums. Carry the new maxima
         // back to pack in its otherwise-unused adjacent face.
         dst_reg[136] = peak;
@@ -50,7 +54,7 @@ inline void ink_row_peak() {
 #ifdef INK_ROW_SOFTMAX
         // Hoist three constants into LRegs in the native conversion
         // path. Explicit RNE needs one of them for its low bit.
-        auto scale = sfpi::abs(vFloat(-0.08838834764831845f / (1u << 18)));
+        auto scale = sfpi::abs(vFloat(Fresh ? -1.f : -0.08838834764831845f / (1u << 18)));
         auto c2 = sfpi::abs(vFloat(-0.16666505f));
 #ifdef INK_NATIVE_PACK
         auto c3 = sfpi::abs(vFloat(-0.49998869f));
@@ -88,17 +92,60 @@ inline void ink_row_peak() {
 #endif
 
 namespace ckernel {
+template <bool Fresh = false>
 inline void ink_row_peak_tile() {
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, ink_row_peak, (4), 0, VectorMode::C));
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, ink_row_peak, (4, Fresh), 0, VectorMode::C));
 }
 }  // namespace ckernel
 
 namespace ink::attn::wide {
-// All 32 rows share a stripe, with at least one prior update. Keep the
-// four QK tiles in destination registers until probabilities are encoded.
-// Unpack broadcasts 32 prior peaks. Pack returns 32x16 subtotals plus
-// one peak per row. RVV retains its original horizontal reduction order.
-inline void resident_probability(unsigned stripe, [[maybe_unused]] unsigned state_address) {
+#ifdef INK_BIAS_TILES
+// Stripe outputs 22..31 are still unused for the relative pages 0..8.
+// Retile the reverse profile with one shift per query row. A 128-key
+// guard on both sides implements the causal and sliding-window masks.
+// At the left guard of a global visit the relative bias simply vanishes.
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+__attribute__((noinline)) inline void bias_tiles(
+    const Parameters& p, const QueryTask& t, Ordered& state, const float* projected) {
+    float* scratch = state.y[22];
+    auto row = scratch + 128;
+    for (unsigned j = 0; j < 128; j += lanes) {
+        save(scratch + j, splat(p.full ? 0.f : -1.e30f));
+        save(row + 1024 + j, splat(-1.e30f));
+    }
+    unsigned stop = t.last - t.first;
+    if (stop > 8) {
+        stop = 8;
+    }
+    unsigned offset0 = (p.start + t.offset) % 128;
+    for (unsigned i = 0; i < 32; ++i) {
+        unsigned delta = 1023 - (offset0 + i);
+        unsigned first = delta < stop * 128 ? 0 : (delta - stop * 128) & ~15u;
+        for (unsigned j = first; j < 1024; j += lanes) {
+            save(row + j, read(projected + offset(i, j)));
+        }
+        for (unsigned s = 0; s <= stop; ++s) {
+            auto source = row + delta - 128 * s;
+            auto target = state.y[23 + s] + tile_offset(i, 0);
+#pragma GCC unroll 8
+            for (unsigned j = 0; j < 8; ++j) {
+                save(target + face(j), read(source + j * lanes));
+            }
+        }
+    }
+}
+#endif
+#endif
+
+// All 32 rows share a stripe. Keep four QK tiles in destination registers
+// through the probability encoding. For later pages unpack broadcasts 32
+// previous peaks. Pack returns 32x16 subtotals and one peak per row.
+// RVV retains the original horizontal reduction order.
+inline void resident_probability(
+    unsigned stripe, [[maybe_unused]] unsigned state_address, [[maybe_unused]] bool fresh = false) {
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    auto& state = *reinterpret_cast<Ordered*>(state_address);
+#endif
     DataflowBuffer k(keys), peaks(max_a), pr(masks), totals(acc_b);
 #ifdef INK_WIDE_BLOCK_K
     matmul_block_init<true>(query, keys, true, 4, 1, 4);
@@ -116,49 +163,75 @@ inline void resident_probability(unsigned stripe, [[maybe_unused]] unsigned stat
     }
 #endif
     k.pop_front(16);
-    peaks.reserve_back(1);
+#ifdef INK_FRESH_ATTN
+    if (fresh) {
+#ifdef INK_BIAS_TILES
+        if (stripe < 9) {
+            for (unsigned j = 0; j < 4; ++j) {
+                sdpa_load_fp32(24, (23 + stripe) * 4 + j, j + 4);
+            }
+        }
+#endif
+        binop_with_scalar_tile_init();
+        for (unsigned j = 0; j < 4; ++j) {
+            mul_unary_tile(j, __builtin_bit_cast(uint32_t, 0.08838834764831845f / (1u << 18)));
+        }
+#ifdef INK_BIAS_TILES
+        if (stripe < 9) {
+            add_binary_tile_init();
+            for (unsigned j = 0; j < 4; ++j) {
+                add_binary_tile(j, j + 4, j);
+            }
+        }
+#endif
+        ink_scaled_exp_init();
+        ink_row_peak_tile<true>();
+    } else
+#endif
+    {
+        peaks.reserve_back(1);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-    auto& state = *reinterpret_cast<Ordered*>(state_address);
-    auto column = reinterpret_cast<uint32_t*>(peaks.get_write_ptr() << 4);
-    for (unsigned i = 0; i < 32; ++i) {
-        auto prev = state.peak[i][stripe];
-        state.prev[i] = prev;
-        state.old_mass[i] = state.mass[i][stripe];
-        column[tile_offset(i, 0)] = prev;
-        column[tile_offset(i, 1)] = prev;
-    }
+        auto column = reinterpret_cast<uint32_t*>(peaks.get_write_ptr() << 4);
+        for (unsigned i = 0; i < 32; ++i) {
+            auto prev = state.peak[i][stripe];
+            state.prev[i] = prev;
+            state.old_mass[i] = state.mass[i][stripe];
+            column[tile_offset(i, 0)] = prev;
+            column[tile_offset(i, 1)] = prev;
+        }
 #endif
-    peaks.push_back(1);
-    peaks.wait_front(1);
-    sdpa_load_fp32<BroadcastType::COL>(max_a, 0, 5);
-    peaks.pop_front(1);
+        peaks.push_back(1);
+        peaks.wait_front(1);
+        sdpa_load_fp32<BroadcastType::COL>(max_a, 0, 5);
+        peaks.pop_front(1);
 #ifdef INK_ROW_SOFTMAX
-    ink_scaled_exp_init();
-    ink_row_peak_tile();
+        ink_scaled_exp_init();
+        ink_row_peak_tile();
 #else
-    binop_with_scalar_tile_init();
+        binop_with_scalar_tile_init();
 #ifdef INK_FUSED_EXP
-    ink_row_peak_tile();
-    ink_scaled_exp_block();
+        ink_row_peak_tile();
+        ink_scaled_exp_block();
 #else
-    for (unsigned j = 0; j < 4; ++j) {
-        mul_unary_tile(j, __builtin_bit_cast(uint32_t, 0.08838834764831845f / (1u << 18)));
-    }
-    ink_row_peak_tile();
-    sub_binary_tile_init();
-    for (unsigned j = 0; j < 4; ++j) {
-        sub_binary_tile(j, 5, j);
-    }
-    binop_with_scalar_tile_init();
-    for (unsigned j = 0; j < 4; ++j) {
-        ink_exp5_tile(j);
-    }
+        for (unsigned j = 0; j < 4; ++j) {
+            mul_unary_tile(j, __builtin_bit_cast(uint32_t, 0.08838834764831845f / (1u << 18)));
+        }
+        ink_row_peak_tile();
+        sub_binary_tile_init();
+        for (unsigned j = 0; j < 4; ++j) {
+            sub_binary_tile(j, 5, j);
+        }
+        binop_with_scalar_tile_init();
+        for (unsigned j = 0; j < 4; ++j) {
+            ink_exp5_tile(j);
+        }
 #endif
-    ink_accumulate_probability_tile<0>();
-    ink_accumulate_probability_tile<1>();
-    ink_accumulate_probability_tile<2>();
-    ink_accumulate_probability_tile<3>();
+        ink_accumulate_probability_tile<0>();
+        ink_accumulate_probability_tile<1>();
+        ink_accumulate_probability_tile<2>();
+        ink_accumulate_probability_tile<3>();
 #endif
+    }
     tile_regs_commit();
     pr.reserve_back(4);
     totals.reserve_back(1);
@@ -182,7 +255,16 @@ inline void resident_probability(unsigned stripe, [[maybe_unused]] unsigned stat
         state.peak[i][stripe] = peak;
         state.new_mass[i] = scalar_bits(query_sum(read(reinterpret_cast<const float*>(x + tile_offset(i, 0)))));
     }
-    rescale_dense(state, stripe);
+#ifdef INK_FRESH_ATTN
+    if (fresh) {
+        for (unsigned i = 0; i < 32; ++i) {
+            state.mass[i][stripe] = state.new_mass[i];
+        }
+    } else
+#endif
+    {
+        rescale_dense(state, stripe);
+    }
 #endif
     totals.pop_front(1);
 }

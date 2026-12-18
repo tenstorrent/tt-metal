@@ -331,3 +331,14 @@ The wide `--split-pages` diagnostic requires `--shared-pages`. Separate owners r
 | Separate K and V owners | .08 | .04 | DMA builds passed. A CPU simulation covered 273 asynchronous states across six epochs. |
 | Stream B1 scores through SFPU | .15 | .07 | Offline unpack, math and pack builds passed for both DRAM layouts. |
 | Allocate unique addresses for the full cache | .10 | .04 | DMA build passed. A CPU check matched 32 physical page permutations to the aliased fixture. |
+
+### Initial stripes and read overlap
+
+The `--fresh` switch extends resident row softmax to initial pages that need no prior peak, mass or accumulated value. It works on complete 32-row blocks contained in one 128-token page. Add `--bias-tiles` to include the most recent nine pages and local visits. Before the first page the pack RISC retile operation shifts each row of the profile by its absolute query offset. A guard of 128 values on each side supplies the causal mask and the local window. Global pages use zero bias left of the learned range. Output stripes 22 through 31 are available for staging until step 22. The final bias read occurs on step 8. No extra L1 allocation is needed.
+
+The `probe --tagged-latency --physical-kv` diagnostic compares the normal B1 decode schedule against three read orders with overlapping DMA. On each NoC the first page keeps its original masking and relative handling. After that, reserve room for two 32 KiB slots, issue the next set of requests with a second transaction ID and wait on the first ID before publishing the current page. Alternate IDs until the final drain. Add `--stream-latency` for the combined SFPU and DMA experiment.
+
+| Attempt | Estimated h | Actual h | Result |
+|---|---:|---:|---|
+| Two outstanding DMA pages | .10 | .04 | Eight offline DMA builds passed. A CPU simulation checked ordinary and burst tile orders, both rotation choices, 64 workers, either starting slot and every length from 2 to 256 pages per worker. |
+| Initial and relative stripes | .15 | .08 | CPU simulation of the C++ retile matched 71,516,160 mask and bias positions. Offline unpack, math and RVV pack builds passed, including packed prompts and FP32 history. |
