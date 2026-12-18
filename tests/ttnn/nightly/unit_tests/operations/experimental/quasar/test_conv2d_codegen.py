@@ -1247,6 +1247,230 @@ def test_native_output_memory_config_is_the_native_ops(device, name):
     assert stated == native, (stated, native)
 
 
+# Calls on an input in tile layout that keeps the image's shape, [N, H, W, C], height-sharded in L1: such a tensor pads
+# every image row to whole tiles, so that with a W that is not whole tiles its tile-rows are not the call's rows back to
+# back. (N, H, W, C_in, C_out, kernel, stride, the input's cores, their rows of the padded tensor, the design that takes
+# the call.) The base design's reader steps by the padded row.
+IMAGE_ROWS_CASES = {
+    "1x1_w14": (16, 14, 14, 64, 64, 1, 1, 32, 224, "Plan"),
+    "1x1_w14_8_shards": (16, 14, 14, 64, 64, 1, 1, 8, 896, "Plan"),
+    "1x1_w14_2_shards": (1, 4, 14, 64, 64, 1, 1, 2, 64, "Plan"),
+    "1x1s2_w14": (16, 14, 14, 64, 128, 1, 2, 32, 224, "Plan"),
+    "3x3_w14": (16, 14, 14, 64, 64, 3, 1, 32, 224, "Plan"),
+    "3x3s2_w14": (16, 14, 14, 64, 64, 3, 2, 32, 224, "Plan"),
+    "1x1_w32": (4, 8, 32, 64, 64, 1, 1, 8, 128, "Plan"),
+    "1x1s2_w32": (4, 8, 32, 64, 128, 1, 2, 8, 128, "Plan"),
+}
+
+
+def _image_rows_arguments(device, x, weight, bias, kernel, stride, cores, shard_rows):
+    """A call on `x`, [N, H, W, C], as a tensor in tile layout that keeps that shape, height-sharded in L1."""
+    n, h, w, c_in = x.shape
+    tensor = ttnn.from_torch(
+        x,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=_height_shards(cores, shard_rows, c_in, device),
+    )
+    return call_arguments(
+        device,
+        tensor,
+        weight,
+        bias,
+        n,
+        h,
+        w,
+        (stride, stride),
+        (kernel // 2, kernel // 2),
+        conv_config=ttnn.Conv2dConfig(
+            weights_dtype=ttnn.bfloat16,
+            shard_layout=HEIGHT,
+            reshard_if_not_optimal=False,
+            deallocate_activation=True,
+        ),
+        compute_config=device_config(device, compute_config(False, ttnn.MathFidelity.LoFi, True)),
+        dtype=ttnn.bfloat16,
+    )
+
+
+@quasar_only
+@pytest.mark.parametrize("name", list(IMAGE_ROWS_CASES))
+def test_call_on_a_tiled_image_with_padded_rows(device, name):
+    """A call on a tiled input that keeps the image's shape runs on the design that reads such a tensor, and gives
+    what the native op gives for the same call: the convolution, in the same memory config."""
+    if on_grid_device():
+        pytest.skip("runs on the full device")
+    n, h, w, c_in, c_out, kernel, stride, cores, shard_rows, design = IMAGE_ROWS_CASES[name]
+    x, weight, bias = random_values(n, h, w, c_in, c_out, (kernel, kernel), nhwc=True)
+
+    def arguments_of():
+        return _image_rows_arguments(device, x, weight, bias, kernel, stride, cores, shard_rows)
+
+    arguments = arguments_of()
+    route = codegen_route(**query_arguments(arguments))
+    free_input(arguments)
+    assert route["routes"] and route["design"] == design, route
+    expected = expected_of(arguments, x, weight, bias)
+    configs = []
+    for call in (ttnn.experimental.quasar.conv2d, force_native):
+        arguments = arguments_of()
+        output = call(**arguments)[0]
+        free_input(arguments)
+        configs.append(output.memory_config())
+        got = ttnn.to_torch(output).double().reshape(expected.shape)
+        ttnn.deallocate(output)
+        assert pcc(got, expected) >= MIN_PCC and relative_rms(got, expected) <= MAX_RELATIVE_RMS, call
+    routed, native = configs
+    assert routed == native, configs
+
+
+@quasar_only
+@pytest.mark.parametrize("shards", [31, 32])
+def test_matrix_product_on_an_input_padded_past_its_rows(device, shards):
+    """A flat input may hold more padded rows than its rows need, as a conv2d output whose padded shape is its whole
+    shards does. The native op's matrix product puts its output on the cores those padded rows need, and so does a
+    routed call: layer 2's 392 tile-rows in shards of 13, padded to 31 shards (the cores the rows need) and to 32
+    (one more)."""
+    if on_grid_device():
+        pytest.skip("runs on the full device")
+    n, h, w, c_in, c_out, shard_rows = 16, 28, 28, 128, 512, 13 * TILE
+    x, weight, bias = random_values(n, h, w, c_in, c_out, (1, 1))
+    rows, padded_rows = x.shape[2], shards * shard_rows
+    whole = torch.cat([x, torch.zeros(1, 1, padded_rows - rows, c_in, dtype=x.dtype)], dim=2)
+
+    def arguments_of():
+        tensor = ttnn.from_torch(
+            whole,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=_height_shards(shards, shard_rows, c_in, device),
+        )
+        tensor = ttnn.experimental.quasar.reshape(
+            tensor, ttnn.Shape([1, 1, rows, c_in]), ttnn.Shape([1, 1, padded_rows, c_in])
+        )
+        assert list(tensor.padded_shape) == [1, 1, padded_rows, c_in], tensor.padded_shape
+        return call_arguments(
+            device,
+            tensor,
+            weight,
+            bias,
+            n,
+            h,
+            w,
+            conv_config=ttnn.Conv2dConfig(
+                weights_dtype=ttnn.bfloat16,
+                shard_layout=HEIGHT,
+                reshard_if_not_optimal=False,
+                deallocate_activation=True,
+                reallocate_halo_output=True,
+            ),
+            compute_config=device_config(device, compute_config(False, ttnn.MathFidelity.LoFi, True)),
+            dtype=ttnn.bfloat16,
+        )
+
+    arguments = arguments_of()
+    route = codegen_route(**query_arguments(arguments))
+    free_input(arguments)
+    assert route["routes"], route
+    expected = expected_of(arguments, x, weight, bias)
+    configs = []
+    for call in (ttnn.experimental.quasar.conv2d, force_native):
+        arguments = arguments_of()
+        output = call(**arguments)[0]
+        free_input(arguments)
+        configs.append(output.memory_config())
+        got = ttnn.to_torch(output).double().reshape(expected.shape)
+        ttnn.deallocate(output)
+        assert pcc(got, expected) >= MIN_PCC and relative_rms(got, expected) <= MAX_RELATIVE_RMS, call
+    routed, native = configs
+    assert native.shard_spec.grid.num_cores() == shards, native
+    assert route["native_output_memory_config"] == native, (route["native_output_memory_config"], native)
+    assert routed == native, configs
+
+
+def _shards_off_the_row_walk(order, cores, shard_rows, width):
+    """Height shards in L1 on the grid's first `cores` cores taken in an order that is not the row walk from the
+    origin: "reversed", or "shifted" (the walk one grid row down)."""
+    walk = [(i % 8, i // 8) for i in range(cores)]
+    places = list(reversed(walk)) if order == "reversed" else [(x, y + 1) for x, y in walk]
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in places])
+    spec = ttnn.ShardSpec(grid, [shard_rows, width], ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
+
+
+def _call_off_the_row_walk(device, order, kernel, stride, c_out=64):
+    n, h, w, c_in = 4, 8, 32, 64
+    x, weight, bias = random_values(n, h, w, c_in, c_out, (kernel, kernel))
+    tensor = ttnn.from_torch(
+        x,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=_shards_off_the_row_walk(order, 8, n * h * w // 8, c_in),
+    )
+    arguments = call_arguments(
+        device,
+        tensor,
+        weight,
+        bias,
+        n,
+        h,
+        w,
+        (stride, stride),
+        (kernel // 2, kernel // 2),
+        conv_config=ttnn.Conv2dConfig(
+            weights_dtype=ttnn.bfloat16, shard_layout=HEIGHT, reshard_if_not_optimal=False, deallocate_activation=True
+        ),
+        compute_config=device_config(device, compute_config(False, ttnn.MathFidelity.LoFi, True)),
+        dtype=ttnn.bfloat16,
+    )
+    return arguments, x, weight, bias
+
+
+@quasar_only
+@pytest.mark.parametrize("order", ["reversed", "shifted"])
+@pytest.mark.parametrize("kernel, stride", [(3, 1), (1, 2), (3, 2)])
+def test_route_leaves_a_window_call_off_the_row_walk_to_the_native_op(device, expect_error, order, kernel, stride):
+    """A call that is not a matrix product goes through the native op's halo, which addresses the input's shards by
+    the row walk from the origin and refuses any other grid. The route leaves such a call to the native op, and the
+    call raises what the native op raises."""
+    if on_grid_device():
+        pytest.skip("runs on the full device")
+    arguments, *_ = _call_off_the_row_walk(device, order, kernel, stride)
+    try:
+        route = codegen_route(**query_arguments(arguments))
+        assert not route["routes"], route
+        assert route["scope_refusal"] == "sharding: a window call on shards that are not the row walk from the origin"
+        with expect_error(RuntimeError, "origin-anchored"):
+            ttnn.experimental.quasar.conv2d(**arguments)
+    finally:
+        free_input(arguments)
+
+
+@quasar_only
+@pytest.mark.parametrize("order", ["reversed", "shifted"])
+def test_matrix_product_off_the_row_walk_gives_the_convolution(device, order):
+    """A matrix product has no halo: the route takes it on any grid, gives the convolution, and returns it in the
+    memory config it states for the native op (the row walk of the grid's bounding box)."""
+    if on_grid_device():
+        pytest.skip("runs on the full device")
+    arguments, x, weight, bias = _call_off_the_row_walk(device, order, 1, 1)
+    route = codegen_route(**query_arguments(arguments))
+    try:
+        assert route["routes"], route
+        output = ttnn.experimental.quasar.conv2d(**arguments)[0]
+    finally:
+        free_input(arguments)
+    expected = expected_of(arguments, x, weight, bias)
+    got = ttnn.to_torch(output).double().reshape(expected.shape)
+    config = output.memory_config()
+    ttnn.deallocate(output)
+    assert pcc(got, expected) >= MIN_PCC and relative_rms(got, expected) <= MAX_RELATIVE_RMS
+    assert config == route["native_output_memory_config"], (config, route["native_output_memory_config"])
+
+
 @quasar_only
 def test_a_block_height_the_native_op_refuses(device):
     """The codegen path does not read act_block_h_override: a call with one the native op refuses (not whole tiles)

@@ -517,6 +517,52 @@ bool supported_execution_controls(const Conv2dCall& call) {
     return true;
 }
 
+namespace {
+
+// Whether the native op refuses the call for its input's grid. A call that is not a matrix product goes through the
+// native op's halo, which addresses shard i of a height-sharded input by the row walk from the origin and refuses any
+// other grid (validate_sliding_window_shard_grid). The grid is the one the native op gives the call: the input's own
+// where it keeps the input's shards, its own (a row walk) where it reshards.
+bool native_refuses_input_grid(const Conv2dCall& c) {
+    namespace conv = ttnn::operations::conv;
+    if (on_host(c.input) || c.input.memory_config().memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED ||
+        !c.input.memory_config().shard_spec().has_value() || (c.kernel == c.stride && c.stride[0] > 1)) {
+        return false;
+    }
+    const ttnn::prim::Conv2dConfig config = c.conv_config.value_or(ttnn::prim::Conv2dConfig{});
+    // (a block height that is not whole tiles: the native op refuses the call for that, and its helper below with it;
+    // the codegen path does not read the field)
+    if (config.act_block_h_override % kTile != 0 ||
+        conv::use_matmul_for_1x1_conv(c.kernel, c.stride, c.padding, c.dilation, c.groups, config)) {
+        return false;
+    }
+    const auto [h_out, w_out] = output_hw(c);
+    const tt::tt_metal::MemoryConfig memory = std::get<1>(conv::get_conv_padded_input_shape_and_mem_config(
+        call_device(c),
+        c.input,
+        config,
+        c.batch_size,
+        static_cast<std::uint32_t>(h_out),
+        static_cast<std::uint32_t>(w_out),
+        c.in_channels,
+        c.out_channels,
+        false));
+    if (memory.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED || !memory.shard_spec().has_value()) {
+        return false;
+    }
+    const auto cores = shard_cores(*memory.shard_spec());
+    const std::uint32_t width =
+        ttnn::operations::sliding_window::sliding_window_shard_row_width(memory.shard_spec()->grid, false);
+    for (std::uint32_t i = 0; i < cores.size(); ++i) {
+        if (cores[i] != tt::tt_metal::CoreCoord(i % width, i / width)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 std::string scope_refusal(const Conv2dCall& c) {
     // The malformed calls: the native op reports them.
     for (std::uint32_t v : {c.in_channels, c.out_channels, c.batch_size, c.input_height, c.input_width, c.groups}) {
@@ -564,6 +610,9 @@ std::string scope_refusal(const Conv2dCall& c) {
         if (layout == TensorMemoryLayout::HEIGHT_SHARDED &&
             (config.buffer_type() != BufferType::L1 || !config.shard_spec().has_value())) {
             return "sharding: a height-sharded input outside L1";
+        }
+        if (native_refuses_input_grid(c)) {
+            return "sharding: a window call on shards that are not the row walk from the origin";
         }
     }
     // The window.
