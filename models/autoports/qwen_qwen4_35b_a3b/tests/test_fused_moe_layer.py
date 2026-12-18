@@ -127,6 +127,21 @@ def main():
             f"match fp32 top-8 of device x {int(same_set.sum())}/{B} (near-tie rows {int(tie.sum())}, "
             f"mismatches on non-tie rows {n_bad}) | vs golden x ids {sum(set(ids[0,b].tolist()) == set(ids_ref[b].tolist()) for b in range(B))}/{B}"
         )
+        if py_same < 0.999:  # diagnostics: per output tile, shared vs routed parts
+            pf = f"layers.{li}.mlp."
+            sg = L.raw(pf + "shared_expert.gate_proj.weight").float()
+            su = L.raw(pf + "shared_expert.up_proj.weight").float()
+            sd = L.raw(pf + "shared_expert.down_proj.weight").float()
+            sgt = torch.sigmoid(xd @ L.raw(pf + "shared_expert_gate.weight").float().T)
+            ysh = (F.silu(xd @ sg.T) * (xd @ su.T)) @ sd.T * sgt
+            print(
+                f"  diag: pcc(dev, shared only) {pcc(ysum, ysh):.4f} pcc(dev, routed only) {pcc(ysum, y_same - ysh):.4f}"
+            )
+            err = (ysum - y_same).view(B, 64, 32).abs().amax(dim=(0, 2))
+            print("  diag: max err per output tile j:", [round(v, 3) for v in err.tolist()])
+            for c in range(2):
+                _, _, _, parts = torch_moe(L, li, xd, ids=ids[0])
+                print(f"  diag chip{c}: partial pcc {pcc(dy[c, :B], parts[c]):.4f}")
         ok &= py_same > 0.999 and n_bad == 0 and bool((ids[0] == ids[1]).all())
         same = (ho[0, :B] - ho[1, :B]).abs().max().item()
         print(f"chips identical hyper out: maxabs diff {same}")
