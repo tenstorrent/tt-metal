@@ -583,6 +583,19 @@ void kernel_main() {
         ar::fabric_send_packed(B, 0, raddr(NCT("off_gg")), A_HCT, CA(A_RB), CA(A_GSEM), 8);
         stamp<cb_ts>(2);
     }
+    if constexpr (Role::red) {  // HC-mix down reducer n = idx - RED0: 64 fp32 partials from the HC cores (before the
+        // GDN constant reads: those queue behind the GO-time DRAM traffic until ~70 us)
+        if (idx - RED0 == hc::NT_H) {
+            cb_reserve_back(cb_rcs, 12);
+            read_pages(CA(A_CST), cb_rcs, 0, 0, 12, 1);
+            noc_async_read_barrier();
+            cb_push_back(cb_rcs, 12);
+        }
+        wait_sem(get_semaphore(SEM_DP), 64);
+        cb_reserve_back(cb_rdp, 64);
+        cb_push_back(cb_rdp, 64);
+        stamp<cb_ts>(12);
+    }
     if constexpr (Role::gdn) {
         const uint32_t h = idx - GDN0;
         wait_sem(get_semaphore(SEM_GO), 1);
@@ -597,18 +610,6 @@ void kernel_main() {
         cb_push_back(cb_adt, 2);
         cb_push_back(cb_gnw, 4);
         stamp<cb_ts>(1);
-        if constexpr (Role::red) {  // HC-mix down reducer n = idx - RED0: 64 fp32 partials from the HC cores
-            if (idx - RED0 == hc::NT_H) {
-                cb_reserve_back(cb_rcs, 12);
-                read_pages(CA(A_CST), cb_rcs, 0, 0, 12, 1);
-                noc_async_read_barrier();
-                cb_push_back(cb_rcs, 12);
-            }
-            wait_sem(get_semaphore(SEM_DP), 64);
-            cb_reserve_back(cb_rdp, 64);
-            cb_push_back(cb_rdp, 64);
-            stamp<cb_ts>(12);
-        }
         for (uint32_t b = 0; b < B; b++) {
             cb_reserve_back(cb_S, 16);
             const uint32_t s_l1 = get_write_ptr(cb_S);
