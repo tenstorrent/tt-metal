@@ -377,11 +377,58 @@ ALWI void mask_innovations() {
     cb_push_back(innovations, count);
 }
 
+#if NEMO_READOUT_MODE & 4
+// Three DST tiles start with the same truncated R. Unpack both sources
+// normally for each product so every source bank observes the usual
+// release protocol. For products two and three, replace rows 0..3 of
+// the two upper faces with the previous iterate. Only those rows can
+// contribute because the correction matrix is strictly lower triangular.
+template <uint32_t prior>
+ALWI void feedback(uint32_t j) {
+    UNPACK((llk_unpack_AB_matmul(squares, delta, 0, j)));
+#ifdef TRISC_MATH
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(prior);
+    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCA_VLD);
+    TTI_MOVD2A(0, 0, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 0);
+    TTI_MOVD2A(0, 16, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16);
+    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH);
+    llk_math_matmul<MATH_FIDELITY, MM_THROTTLE>(prior + 1);
+#endif
+}
+
+ALWI void feedback_solve() {
+    static_assert(active_steps == 2 && NEMO_READOUT_MODE == 7);
+    cb_reserve_back(gated, 2);
+    for (uint32_t j = 0; j < 2; ++j) {
+        tile_regs_acquire();
+        reconfig_data_format_srca(delta);
+        copy_init(delta);
+        for (uint32_t i = 0; i < 3; ++i) {
+            copy_tile(delta, j, i);
+        }
+        reconfig_data_format<SrcOrder::Reverse>(squares, delta);
+        matmul_init(squares, delta);
+#ifdef TRISC_MATH
+        addr_mod_t{}.set(ADDR_MOD_7);
+#endif
+        matmul_tiles(squares, delta, 0, j, 0);
+        feedback<0>(j);
+        feedback<1>(j);
+        emit(gated, 1, 2);
+    }
+    cb_push_back(gated, 2);
+    cb_wait_front(gated, 2);
+}
+#endif
+
 // U = R + C(R + C(R + C R)). Rows 0..2 are the three ordered innovations.
 // Row 3 is the negative readout; it is masked out of the state update.
 ALWI void solve() {
     cb_wait_front(delta, 2);
     cb_wait_front(squares, 1);
+#if NEMO_READOUT_MODE & 4
+    feedback_solve();
+#else
     for (uint32_t step = 0; step < 3; ++step) {
         uint32_t src = step ? gated : delta;
         cb_reserve_back(gated, 2);
@@ -404,6 +451,7 @@ ALWI void solve() {
         cb_push_back(gated, 2);
         cb_wait_front(gated, 2);
     }
+#endif
     cb_pop_front(delta, 2);
     cb_pop_front(squares, 1);
 

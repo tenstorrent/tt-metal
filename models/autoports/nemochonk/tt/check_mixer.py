@@ -44,6 +44,7 @@ def main():
     parser.add_argument("--wide-retain", type=int, choices=(0, 1, 2, 4, 6, 7), default=0)
     parser.add_argument("--defer-w2", action="store_true")
     parser.add_argument("--gdp-readout", type=int, choices=range(4), default=0)
+    parser.add_argument("--register-solve", action="store_true", help="Run each HiFi4 solve with DST feedback")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--early-gate", action="store_true")
     parser.add_argument("--pipelined", action="store_true")
@@ -70,6 +71,8 @@ def main():
         if args.split_values:
             parser.error("--value-depth is incompatible with --split-values")
         args.bank_profile = True
+    if args.register_solve and (args.gdp_readout != 3 or not args.control or GDP.round_compact):
+        parser.error("--register-solve requires --gdp-readout 3 --control and standard sources")
     args.rebalance |= args.defer_w2
     GDP.rebalance = args.rebalance
     dtype = ttnn.float32 if args.wide_fp32 else ttnn.bfloat16
@@ -131,7 +134,7 @@ def main():
                     layer.stage.pipelined = args.pipelined
                 layer.wide.retain_mode = args.wide_retain
                 layer.stage.defer_w2 = args.defer_w2
-                layer.stage.readout_mode = args.gdp_readout
+                layer.stage.readout_mode = args.gdp_readout | (4 if args.register_solve else 0)
                 op, x, update = layer.bind(b, 0, res, out)
                 op()
                 good &= bool(check("normalized", x, gold["attention_input"][pos]))

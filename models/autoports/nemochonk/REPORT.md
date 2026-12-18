@@ -2078,3 +2078,5 @@ Batched TTFT uses a relaxed FPU bound for mean completion, single-prompt work ti
 Preemptions 0, recomputed prompt tokens 0.
 
 20:22 UTC. HTTP report 0.006 h, 0/2353 host-sampled timed steps. The larger shared W1 precision trial will use its own route replay. 1797625300 B16 attention histogram 1 vs 0 saved 3.001 µs at 32768 and 2.305 at 4096. Maximum gain across 8 blocks 24.0 µs, about 0.1%. B1 GDP tail design estimate 0.22 h. With split experts and BFP8 W1 protections 1797624368 B1 C32768 GDP 2.2499 ms vs a 1.3560 DRAM floor, exposing 0.894 ms of the 2.308 ms step gap. Focus on the ~26 µs after W1 reaches 43 µs in L70 of 1797619380.
+
+20:25 UTC. GDP trial 0.041 h through host simulation. Removing two intermediate pack–unpack barriers could save 0.2–0.8 µs of the 12.444 µs serial readout. Keep matmul source lifetimes and validate full-state byte agreement on device. See tt/gdp/notes.md.
