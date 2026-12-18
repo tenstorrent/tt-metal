@@ -1008,7 +1008,7 @@ i64 Plan::out_shard_rows() const {
         case PlanKind::NeoChannels:
         case PlanKind::Ksplit: return rounds_per_group * m_b * kTile;
         case PlanKind::Pad: {
-            const i64 holders = grid_cores ? grid_cores : g_m;
+            const i64 holders = out_cores() ? out_cores() : grid_cores ? grid_cores : g_m;
             return ceil_div(geo.m_t(), holders) * kTile;
         }
         default: return (group_rows_dealt ? group_rows_dealt : rounds_per_group * C() * m_b) * kTile;
@@ -1170,7 +1170,10 @@ i64 Plan::ring_bytes() const {
             return (band_in_place() ? 0 : band_bytes()) + geo.tile_bytes * (weight_entries() + bias);
         case PlanKind::Ksplit: return geo.tile_bytes * (weight_entries() + bias + send_entries() + send_entries() + 1);
         case PlanKind::Planes: return geo.tile_bytes * (weight_entries() + weight_hi_entries() + bias + out_entries());
-        case PlanKind::Pad: return band_bytes() + geo.tile_bytes * (weight_entries() + bias + out_entries());
+        case PlanKind::Pad:
+            // With the row pass: the ready block behind the band too.
+            return band_bytes() + geo.tile_bytes * (weight_entries() + bias + out_entries() +
+                                                    (geo.in_untilize ? kRowPassReadyEntries : 0));
     }
     return 0;
 }
@@ -1959,6 +1962,19 @@ std::map<std::pair<i64, i64>, i64> Plan::band_sources(i64 m) const {
 }
 
 i64 Plan::out_shards() const { return ceil_div(geo.m_t() * kTile, out_shard_rows()); }
+
+i64 Plan::out_cores() const {
+    if (kind != PlanKind::Pad || !geo.in_untilize || geo.in_shard_cores.empty() || grid_x <= 0) {
+        return 0;
+    }
+    for (std::size_t i = 0; i < geo.in_shard_cores.size(); ++i) {
+        const i64 at = static_cast<i64>(i);
+        if (geo.in_shard_cores[i] != std::make_pair(at % grid_x, at / grid_x)) {
+            return 0;
+        }
+    }
+    return static_cast<i64>(geo.in_shard_cores.size());
+}
 
 std::vector<i64> Plan::head_rows() const {
     if (kind == PlanKind::Planes) {
@@ -2955,6 +2971,38 @@ std::optional<Plan> padgrid_choice(
     return std::nullopt;
 }
 
+// PADGRID's row pass: a tiled input in L1 height shards of whole tile-rows, which the call gives up, is the same
+// sticks row-major once every cluster has untilized its own shard in place (Geometry::in_untilize). The plan is
+// PADGRID's of that row-major input, taken against `theirs` as PADGRID is, and only where
+// - a tile-row of the input fits one section of the pass (kRowPassSectionTiles tiles),
+// - every cluster of the grid runs the plan's compute kernel, so that every shard has its NEOs, and
+// - a band's sticks come from kRowPassMaxSources shards at most (the reader's landing slots).
+// Anything else falls through to the call's other plans.
+std::optional<Plan> row_pass_choice(
+    const Geometry& geo, const std::optional<Plan>& theirs, i64 num_clusters, const PlanInputs& inputs) {
+    if (!geo.tiled || geo.source != Source::Shard || geo.host_upload != HostUpload::None || !inputs.input_freed) {
+        return std::nullopt;
+    }
+    if (geo.in_shard_rows % kTile || geo.c_in % kTile || geo.c_in_t() > kRowPassSectionTiles ||
+        geo.in_w_stride != geo.w || geo.elem_bytes != 2 || geo.tile_bytes != kTile * kTile * geo.elem_bytes) {
+        return std::nullopt;
+    }
+    Geometry rows = geo;
+    rows.tiled = false;
+    rows.in_untilize = true;
+    rows.in_pitch = rows.stick_bytes();
+    auto plan = padgrid_choice(rows, theirs, num_clusters, inputs.l1_budget, inputs.grid_x);
+    if (!plan || plan->clusters() != num_clusters) {
+        return std::nullopt;
+    }
+    for (i64 m = 0; m < plan->g_m; ++m) {
+        if (static_cast<i64>(plan->band_sources(m).size()) > kRowPassMaxSources) {
+            return std::nullopt;
+        }
+    }
+    return plan;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -3040,6 +3088,10 @@ PlanChoice plan_of(const PlanInputs& inputs) {
         auto pad = padgrid_choice(geos.front(), theirs, num_clusters, inputs.l1_budget, inputs.grid_x);
         if (pad) {
             return {pad, ""};
+        }
+        auto row_pass = row_pass_choice(geos.front(), theirs, num_clusters, inputs);
+        if (row_pass) {
+            return {row_pass, ""};
         }
     }
     if (!theirs) {

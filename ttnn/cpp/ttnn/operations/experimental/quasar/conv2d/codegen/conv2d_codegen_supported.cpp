@@ -537,6 +537,8 @@ PlanChoice plan_of_call(const Conv2dCall& c) {
     inputs.weight_bf16 = weight_dtype_of(c) == DataType::BFLOAT16;
     inputs.l1_alignment =
         static_cast<i64>(tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment());
+    // What PADGRID's row pass asks: the call gives its input up.
+    inputs.input_freed = c.conv_config && c.conv_config->deallocate_activation && input_in_l1(c);
     return plan_of(inputs);
 }
 

@@ -6,10 +6,11 @@
 
 // The plan rule of the codegen conv2d (plan_of and the plan rules it calls). It decides which design a call gets and
 // every field of its plan: the base design (regimes WS2D, BAND, UNBAND, TAPS and its spans: PlanKind::Base), PADGRID
-// (PlanKind::Pad, with STAIR), PLANES (PlanKind::Planes, with its wave), NEO_CHANNELS (PlanKind::NeoChannels, with its
-// head-first wave) and KSPLIT (PlanKind::Ksplit: its K groups, the K slice's geometry and the call's own). Each
-// design's program is built by its factory (conv2d_codegen_program_factory.cpp, conv2d_codegen_padgrid.cpp,
-// conv2d_codegen_planes.cpp, conv2d_codegen_neo_channels.cpp, conv2d_codegen_ksplit.cpp).
+// (PlanKind::Pad, with STAIR, and its row pass for a tiled input), PLANES (PlanKind::Planes, with its wave),
+// NEO_CHANNELS (PlanKind::NeoChannels, with its head-first wave) and KSPLIT (PlanKind::Ksplit: its K groups, the K
+// slice's geometry and the call's own). Each design's program is built by its factory
+// (conv2d_codegen_program_factory.cpp, conv2d_codegen_padgrid.cpp, conv2d_codegen_planes.cpp,
+// conv2d_codegen_neo_channels.cpp, conv2d_codegen_ksplit.cpp).
 //
 // Every quantity is a function of the call's static parameters (shapes, dtypes, layouts, placements, the device's
 // grid and its static L1 sizes). The arithmetic is in double precision, term by term in a fixed order, each operation
@@ -89,6 +90,17 @@ inline constexpr i64 kPadgridStairMaxPasses = 8;
 inline constexpr i64 kPadgridStairRowPieces = 10;
 inline constexpr i64 kMinWindowDepthBlocks = 1;
 inline constexpr i64 kWmcSelfMax = 1;
+// PADGRID's row pass (Geometry::in_untilize). A cluster's ready block is one more entry of its band's ring, behind
+// the band (the one buffer whose place in L1 both a NEO and the band reader know): the cluster's word, then a word a
+// NEO, which the NEO sets to the launch's nonce once it has converted its tile-rows of the cluster's shard (the
+// cluster's word follows when all have), then a landing slot of kRowPassReadyWords words for each shard a band reader
+// asks about: a band takes its sticks from kRowPassMaxSources shards at most.
+inline constexpr i64 kRowPassReadyWords = kCompute;
+inline constexpr i64 kRowPassMaxSources = 15;
+inline constexpr i64 kRowPassReadyEntries = 1;
+// The most tiles of a Dest section the pass fills: a half of a 16-bit Dest, so that the next section is unpacked while
+// this one is packed. A tile-row of the input must fit one section.
+inline constexpr i64 kRowPassSectionTiles = 8;
 
 enum class Source { Shard, L1, Dram };
 // Where the op puts an input that comes from the host: None for an input on the device.
@@ -110,8 +122,14 @@ struct Geometry {
     bool tiled = false;
     i64 in_w_stride = 0;
     HostUpload host_upload = HostUpload::None;
+    // PADGRID's row pass: the input came in tile layout, in L1 height shards of whole tile-rows that the call gives up.
+    // Every cluster's NEOs untilize their own shard in place before anything reads it, and the plan is the one of the
+    // same sticks row-major (tiled is false, in_pitch a stick's bytes): the band readers take their sticks from the
+    // converted shards once the shards' clusters say they are ready.
+    bool in_untilize = false;
     // The cores (x, y) of a height-sharded input's shards, in shard order.
     std::vector<std::pair<i64, i64>> in_shard_cores;
+    i64 native_out_rows = 0, native_out_cores = 0;
     bool in_shards_by_plan = false;
     bool taps_regime = false;
     // TAPS with spans (conv2d_taps_spans.hpp): a unit whose tile-rows each lie in one output row reads the spans of
@@ -258,6 +276,10 @@ struct Plan {
     bool out_in_place() const;
     bool out_shadow() const;
     i64 out_shard_rows() const;
+    // PADGRID with the row pass: the cores of the output's shards where the output follows the input as the native
+    // op's does (the input's shard cores are the grid's first ones row by row: the output goes on the same cores in
+    // shards of ceil(tile-rows / cores) tile-rows, and a trailing core may hold none). 0: the plan's own shards.
+    i64 out_cores() const;
     std::pair<i64, i64> group_rounds(i64 m) const;
     std::pair<i64, i64> band_of(i64 m) const;
     i64 band_sticks() const;
@@ -444,6 +466,8 @@ struct PlanInputs {
     // A matrix product's output is height-sharded in L1 for Height, block-sharded in L1 (KSPLIT) for Block.
     OutputRequest request = OutputRequest::None;
     i64 l1_alignment = 16;
+    // The call gives up its input (conv_config.deallocate_activation on an input in L1): a plan may overwrite it.
+    bool input_freed = false;
 };
 
 // The design and plan the rule gives a call, or the reason no plan fits.

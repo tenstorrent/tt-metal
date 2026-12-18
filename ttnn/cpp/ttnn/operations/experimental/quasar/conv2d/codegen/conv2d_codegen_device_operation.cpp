@@ -52,6 +52,7 @@ void append_geometry(std::vector<std::int64_t>& key, const cg::Geometry& g) {
         g.in_shards_by_plan,
         g.taps_regime,
         g.spans_regime,
+        g.in_untilize,
         static_cast<std::int64_t>(g.in_shard_cores.size())};
     key.insert(key.end(), fields.begin(), fields.end());
     for (const auto& [x, y] : g.in_shard_cores) {
@@ -93,6 +94,9 @@ std::vector<std::int64_t> plan_key(const cg::Plan& plan) {
 Conv2dCodegenDeviceOperation::program_factory_t Conv2dCodegenDeviceOperation::select_program_factory(
     const operation_attributes_t& params, const tensor_args_t&) {
     if (params.plan.kind == cg::PlanKind::Pad) {
+        if (params.plan.geo.in_untilize) {
+            return Conv2dCodegenPadgridRowPassProgramFactory{};
+        }
         return Conv2dCodegenPadgridProgramFactory{};
     }
     if (params.plan.kind == cg::PlanKind::Planes) {

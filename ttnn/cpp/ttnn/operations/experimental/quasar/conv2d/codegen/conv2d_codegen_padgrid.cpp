@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <limits>
 #include <set>
@@ -262,8 +263,10 @@ std::vector<CoreCoord> padgrid_slots(const Plan& plan, const CoreCoord& grid) {
 std::vector<CoreCoord> padgrid_cores(const Plan& plan, const CoreCoord& grid) {
     std::vector<CoreCoord> slots = padgrid_slots(plan, grid);
     // Only where the output's shards follow the clusters: with the shards row-major, a cluster moved for its band
-    // moves away from the shards it stores into.
-    if (!holders_of(plan, slots)) {
+    // moves away from the shards it stores into. A plan with the row pass is placed for its bands all the same: its
+    // bands come from the native op's shards, where two clusters of a band and the bands next to it read one core.
+    const bool native_shards = plan.geo.in_untilize || plan.geo.native_out_rows != 0;
+    if (!native_shards && !holders_of(plan, slots)) {
         return slots;
     }
     std::vector<PadXY> at;
@@ -281,6 +284,11 @@ std::vector<CoreCoord> padgrid_cores(const Plan& plan, const CoreCoord& grid) {
 }
 
 std::optional<std::vector<CoreCoord>> holders_of(const Plan& plan, const std::vector<CoreCoord>& cores) {
+    // With the row pass the output keeps the native op's shards (the grid's first cores, row-major), which whatever
+    // reads it next takes for granted.
+    if (plan.geo.in_untilize || plan.geo.native_out_rows != 0) {
+        return std::nullopt;
+    }
     std::vector<std::pair<i64, i64>> rows;
     rows.reserve(static_cast<std::size_t>(plan.g_m));
     for (i64 m = 0; m < plan.g_m; ++m) {
@@ -337,6 +345,17 @@ tt::tt_metal::MemoryConfig padgrid_output_memory_config(const Plan& plan, const 
         return tt::tt_metal::MemoryConfig{
             tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED, tt::tt_metal::BufferType::L1, shard};
     }
+    if (plan.geo.in_untilize) {
+        // The native op's memory config itself, not only its shards: the input's cores where the output follows
+        // them (a trailing core may hold no shard), as one core range set.
+        const i64 cores = plan.out_cores() ? plan.out_cores() : plan.out_shards();
+        const tt::tt_metal::ShardSpec shard(
+            tt::tt_metal::num_cores_to_corerangeset(static_cast<uint32_t>(cores), grid, true),
+            shape,
+            tt::tt_metal::ShardOrientation::ROW_MAJOR);
+        return tt::tt_metal::MemoryConfig{
+            tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED, tt::tt_metal::BufferType::L1, shard};
+    }
     const auto shard_set = tt::tt_metal::num_cores_to_corerangeset(plan.out_shards(), grid, true);
     auto cores = tt::tt_metal::corerange_to_cores(shard_set, std::nullopt, true);
     cores.resize(std::min<std::size_t>(cores.size(), static_cast<std::size_t>(plan.out_shards())));
@@ -371,6 +390,36 @@ using tt::tt_metal::SemaphoreSpecName;
 using tt::tt_metal::TensorParamName;
 
 constexpr const char* kPadgridKernelDir = "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/";
+
+// The row pass: the launch's nonce (a common runtime argument of the band reader and the compute kernels) and a
+// compute kernel's tile-rows of its cluster's shard.
+constexpr const char* kRowPassNonce = "row_pass_nonce";
+constexpr const char* kRowPassTileRows = "row_pass_tile_rows";
+
+// Every launch of a program with the row pass has a nonce of its own, never zero: a cluster's ready words carry it, so
+// what an earlier launch of the cached program left in the ready block is not taken for this one's. The launches'
+// count is spread over the word's bits (an odd multiplier: one nonce a count), so that what other data left in a
+// landing slot is no likely nonce either.
+std::uint32_t row_pass_next_nonce() {
+    static std::atomic<std::uint32_t> launches{0};
+    std::uint32_t count = ++launches;
+    if (count == 0) {
+        count = ++launches;
+    }
+    return count * 0x9E3779B1u;
+}
+
+// The kernels that take the nonce: the band reader and each work unit's compute kernel.
+std::vector<std::string> row_pass_nonce_kernels() { return {"band_reader", "compute_a", "compute_b"}; }
+
+void pad_tensor_args(ProgramRunArgs& run_args, const Conv2dCodegenInputs& inputs, const Tensor& output) {
+    run_args.tensor_args.insert({TensorParamName{"input"}, inputs.input.mesh_tensor()});
+    run_args.tensor_args.insert({TensorParamName{"weight"}, inputs.weight.mesh_tensor()});
+    if (inputs.bias.has_value()) {
+        run_args.tensor_args.insert({TensorParamName{"bias"}, inputs.bias->mesh_tensor()});
+    }
+    run_args.tensor_args.insert({TensorParamName{"output"}, output.mesh_tensor()});
+}
 
 // The op's wave semaphores and arguments (as kWmc* in conv2d_codegen_program_factory.cpp).
 const std::vector<std::string> kPadWmcSemaphores = {
@@ -442,9 +491,7 @@ void pad_bind_semaphores(KernelSpec& kernel, const std::vector<std::string>& nam
     }
 }
 
-}  // namespace
-
-ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::create_program_artifacts(
+ttnn::device_operation::ProgramArtifacts padgrid_artifacts(
     const Conv2dCodegenParams& params, const Conv2dCodegenInputs& inputs, Tensor& output) {
     const cg::Plan& plan = params.plan;
     const cg::Geometry& geo = plan.geo;
@@ -513,8 +560,10 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
         plan.row_pieces(),
         cg::kPadgridStairRowPieces);
 
+    // With the row pass the band's ring has one entry more, behind the band: the cluster's ready block.
     tt::tt_metal::Group<DataflowBufferSpec> dfbs;
-    dfbs.push_back(pad_ring("cb_band", plan.band_entries(), in_dtype));
+    dfbs.push_back(
+        pad_ring("cb_band", plan.band_entries() + (geo.in_untilize ? cg::kRowPassReadyEntries : 0), in_dtype));
     dfbs.push_back(pad_ring("cb_weight", plan.weight_entries(), weight.dtype()));
     if (has_bias) {
         dfbs.push_back(pad_ring("cb_bias", plan.bias_entries(), inputs.bias->dtype()));
@@ -540,7 +589,44 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
     const std::vector<std::pair<std::string, i64>> grid_ct = {
         {"row_pitch", plan.wp}, {"img_out", plan.img_out()}, {"m_pad_tiles", plan.m_pad_t()}};
     const std::vector<std::pair<std::string, i64>> image_ct = {{"group_tile_rows", plan.group_tile_rows()}};
-    const i64 page_pitch = static_cast<i64>(input.mesh_buffer().aligned_page_size());
+    // The row pass: the input is in tile layout until its clusters have untilized it, then a stick's bytes a stick.
+    const bool row_pass = geo.in_untilize;
+    const i64 in_shard_tile_rows = geo.in_shard_rows / cg::kTile;
+    if (row_pass) {
+        TT_FATAL(
+            input.layout() == tt::tt_metal::Layout::TILE, "conv2d codegen: the row pass takes an input in tile layout");
+        TT_FATAL(
+            geo.in_shard_rows % cg::kTile == 0,
+            "conv2d codegen: the row pass takes shards of whole tile-rows, and the input's shards have {} rows",
+            geo.in_shard_rows);
+        TT_FATAL(
+            geo.c_in_t() <= cg::kRowPassSectionTiles,
+            "conv2d codegen: the row pass takes a tile-row of {} tiles at most, and the input's has {}",
+            cg::kRowPassSectionTiles,
+            geo.c_in_t());
+        TT_FATAL(
+            !geo.in_shard_cores.empty(), "conv2d codegen: the row pass takes an input in shards, and none is stated");
+        for (const auto& [x, y] : geo.in_shard_cores) {
+            TT_FATAL(
+                std::find(slots.begin(), slots.end(), CoreCoord(x, y)) != slots.end(),
+                "conv2d codegen: the input's shard on core ({}, {}) has no cluster of the plan to convert it",
+                x,
+                y);
+        }
+    }
+    const i64 page_pitch = row_pass ? geo.stick_bytes() : static_cast<i64>(input.mesh_buffer().aligned_page_size());
+    KernelSpec::CompilerOptions::Defines row_pass_defines;
+    if (row_pass) {
+        // (the cluster's word, its NEOs' words, and kRowPassMaxSources + 1 landing slots of 16 bytes each)
+        const i64 ready_bytes = (3 + cg::kRowPassMaxSources) * cg::kRowPassReadyWords * 4;
+        const i64 ready_block_bytes = cg::kRowPassReadyEntries * pad_tile_bytes(in_dtype);
+        TT_FATAL(
+            ready_bytes <= ready_block_bytes,
+            "conv2d codegen: the row pass's ready words and landing slots take {} B, and the ready block has {} B",
+            ready_bytes,
+            ready_block_bytes);
+        row_pass_defines["CONV2D_PADGRID_ROW_PASS"] = "1";
+    }
     // STAIR's define of the compute kernel and the writer
     KernelSpec::CompilerOptions::Defines regime_defines;
     if (stair) {
@@ -573,6 +659,13 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
          {"band_entries", plan.band_entries()}});
     band_reader.runtime_arg_schema.runtime_arg_names = {
         "band_lo", "band_count", "band_turn", "band_head_rows", "band_head_entries"};
+    if (row_pass) {
+        band_reader.compiler_options.defines = row_pass_defines;
+        pad_set_args(
+            band_reader.compile_time_args,
+            {{"row_pass_words", cg::kRowPassReadyWords}, {"row_pass_max_sources", cg::kRowPassMaxSources}});
+        band_reader.runtime_arg_schema.common_runtime_arg_names = {kRowPassNonce};
+    }
 
     // The weight reader: the op's kernel and its arguments, as the op builds them.
     cg::CoreValues wmc_values;
@@ -713,6 +806,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
         for (const auto& [name, value] : regime_defines) {
             defines[name] = value;
         }
+        for (const auto& [name, value] : row_pass_defines) {
+            defines[name] = value;
+        }
         compute.compiler_options.defines = defines;
         compute.dfb_bindings.push_back(tt::tt_metal::AllConsumerOf(DFBSpecName{"cb_band"}, "cb_band"));
         compute.dfb_bindings.push_back(tt::tt_metal::AllConsumerOf(DFBSpecName{"cb_weight"}, "cb_weight"));
@@ -745,6 +841,14 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
         compute.runtime_arg_schema.runtime_arg_names = {"num_rounds", "row_start", "band_lo"};
         if (!head) {
             compute.runtime_arg_schema.runtime_arg_names.push_back("wmc_shares");
+        }
+        if (row_pass) {
+            // The NEOs reach their cluster's shard of the input by its address in L1.
+            compute.tensor_bindings.push_back(
+                {.tensor_parameter_name = TensorParamName{"input"}, .accessor_name = "input"});
+            pad_set_args(compute.compile_time_args, {{"row_pass_section_tiles", cg::kRowPassSectionTiles}});
+            compute.runtime_arg_schema.runtime_arg_names.push_back(kRowPassTileRows);
+            compute.runtime_arg_schema.common_runtime_arg_names = {kRowPassNonce};
         }
         return compute;
     };
@@ -861,14 +965,37 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
         }
     }
 
+    // The row pass: a core's tile-rows of the input (its shard's, less what the last shard lacks; none on a core
+    // without a shard), and this launch's nonce.
+    const std::uint32_t nonce = row_pass ? row_pass_next_nonce() : 0;
+    auto shard_tile_rows_of = [&](const CoreCoord& core) -> i64 {
+        const i64 total = (geo.source_sticks() + cg::kTile - 1) / cg::kTile;
+        for (std::size_t k = 0; k < geo.in_shard_cores.size(); ++k) {
+            if (CoreCoord(geo.in_shard_cores[k].first, geo.in_shard_cores[k].second) == core) {
+                const i64 before = static_cast<i64>(k) * in_shard_tile_rows;
+                return std::max<i64>(0, std::min(in_shard_tile_rows, total - before));
+            }
+        }
+        return 0;
+    };
+    if (row_pass) {
+        band_args.common_runtime_arg_values[kRowPassNonce] = nonce;
+    }
+
     ProgramRunArgs run_args;
     run_args.kernel_run_args.push_back(std::move(band_args));
     run_args.kernel_run_args.push_back(std::move(weight_run));
     for (const auto& [u, nodes] : units) {
         KernelRunArgs compute_run{.kernel = KernelSpecName{"compute_" + u}};
         KernelRunArgs writer_run{.kernel = KernelSpecName{"writer_" + u}};
+        if (row_pass) {
+            compute_run.common_runtime_arg_values[kRowPassNonce] = nonce;
+        }
         for (const auto& core : nodes) {
             const PadCoreArgs& a = per_core.at(core);
+            if (row_pass) {
+                compute_run.runtime_arg_values[kRowPassTileRows][core] = pad_u32(shard_tile_rows_of(core));
+            }
             compute_run.runtime_arg_values["num_rounds"][core] = pad_u32(a.num_rounds);
             compute_run.runtime_arg_values["row_start"][core] = pad_u32(a.row_start);
             compute_run.runtime_arg_values["band_lo"][core] = pad_u32(a.band_lo);
@@ -884,13 +1011,38 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
         run_args.kernel_run_args.push_back(std::move(compute_run));
         run_args.kernel_run_args.push_back(std::move(writer_run));
     }
-    run_args.tensor_args.insert({TensorParamName{"input"}, input.mesh_tensor()});
-    run_args.tensor_args.insert({TensorParamName{"weight"}, weight.mesh_tensor()});
-    if (has_bias) {
-        run_args.tensor_args.insert({TensorParamName{"bias"}, inputs.bias->mesh_tensor()});
-    }
-    run_args.tensor_args.insert({TensorParamName{"output"}, output.mesh_tensor()});
+    pad_tensor_args(run_args, inputs, output);
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
+}
+
+}  // namespace
+
+ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::create_program_artifacts(
+    const Conv2dCodegenParams& params, const Conv2dCodegenInputs& inputs, Tensor& output) {
+    return padgrid_artifacts(params, inputs, output);
+}
+
+ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridRowPassProgramFactory::create_program_artifacts(
+    const Conv2dCodegenParams& params, const Conv2dCodegenInputs& inputs, Tensor& output) {
+    TT_FATAL(params.plan.geo.in_untilize, "conv2d codegen: the row pass's program takes a plan with the row pass");
+    return padgrid_artifacts(params, inputs, output);
+}
+
+ProgramRunArgs Conv2dCodegenPadgridRowPassProgramFactory::override_runtime_arguments(
+    const Conv2dCodegenParams& /*params*/,
+    const Conv2dCodegenInputs& inputs,
+    Tensor& output,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
+    // A cache hit: this call's tensors (the NEOs reach the input's shard through its binding), and its own nonce.
+    const std::uint32_t nonce = row_pass_next_nonce();
+    ProgramRunArgs run_args;
+    for (const auto& id : row_pass_nonce_kernels()) {
+        ProgramRunArgs::KernelRunArgs run{.kernel = KernelSpecName{id}};
+        run.common_runtime_arg_values[kRowPassNonce] = nonce;
+        run_args.kernel_run_args.push_back(std::move(run));
+    }
+    pad_tensor_args(run_args, inputs, output);
+    return run_args;
 }
 
 }  // namespace ttnn::prim
