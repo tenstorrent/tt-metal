@@ -458,6 +458,7 @@ def main():
             nw=dev(nwv, md),
             dbgs=dev(torch.zeros(32, nbmax), md, ttnn.float32, layout=RM),
             dbgt=dev(torch.zeros(32, 16, dtype=torch.int32), md, ttnn.int32, layout=RM),
+            dbgm=dev(torch.zeros(32, nbmax, dtype=torch.int32), md, ttnn.int32, layout=RM),
             dbgsw=nbmax * 4,
         )
         if DBG:
@@ -553,6 +554,7 @@ def main():
         # selection
         dbgs = back(t["dbgs"], md).view(2, 32, nbmax).view(torch.int32)
         dbgt = back(t["dbgt"], md).view(2, 32, 16)
+        dbgm = back(t["dbgm"], md).view(2, 32, nbmax)
         nmis = nties = 0
         dsel_all = {}
         for u in gold["sel"]:
@@ -560,10 +562,14 @@ def main():
             nb = (p + 1) // 4
             for c in range(2):
                 kraw = dbgs[c, u, :nb]
-                kval = kraw != -1  # INVALID_KEY: past nb, or a tie past the TOPK cap (QSA_TIECAP)
                 keys = kraw.to(torch.int64) & 0x7FFFFFFF
                 T = int(dbgt[c, u, 0]) & 0xFFFFFFFF
-                dsel = set(torch.nonzero((keys >= T) & kval).flatten().tolist())
+                if int(dbgt[c, u, 2]) == 1:  # QSA_STREAM: raw scores in dbgs, the selection in the dbgm mask
+                    kval = torch.ones_like(kraw, dtype=torch.bool)
+                    dsel = set(torch.nonzero(dbgm[c, u, :nb] != 0).flatten().tolist())
+                else:
+                    kval = kraw != -1  # INVALID_KEY: past nb, or a tie past the TOPK cap (QSA_TIECAP)
+                    dsel = set(torch.nonzero((keys >= T) & kval).flatten().tolist())
                 dsel_all[(c, u)] = dsel
                 rsel = set(gold["sel"][u].tolist())
                 diff = dsel ^ rsel
@@ -580,7 +586,11 @@ def main():
                     )
                 nmis += len(diff) - len(ties)
                 nties += len(ties)
-            same_sel = torch.equal(dbgs[0, u, :nb], dbgs[1, u, :nb]) and int(dbgt[0, u, 0]) == int(dbgt[1, u, 0])
+            same_sel = (
+                torch.equal(dbgs[0, u, :nb], dbgs[1, u, :nb])
+                and int(dbgt[0, u, 0]) == int(dbgt[1, u, 0])
+                and torch.equal(dbgm[0, u, :nb], dbgm[1, u, :nb])
+            )
             ok &= same_sel
         if dsel_all:  # K/V read-cost bound for the chip (chip 0 selections): 3 ns per request + 4.3 us per MB
             RQ, BY = 3.0e-3, 4.3e-6  # us per request, us per byte

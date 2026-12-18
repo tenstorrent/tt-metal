@@ -27,6 +27,7 @@ HUB = 109
 NPROJ = 56
 PROJ = list(range(NPROJ))
 ATT0, NATT = 66, 43
+STREAM = os.environ.get("QSA_STREAM", "1") == "1"  # QSA_STREAM (kernel define and the DM scratch layout)
 ATT = list(range(ATT0, ATT0 + NATT))
 HCR = list(range(66))  # rectangle (0,0)-(10,5)
 XFR = list(range(66))  # rectangle (0,0)-(10,5)
@@ -187,8 +188,10 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0, res=(0, 0, 0)):
         ("vk", 1536),
         ("rawrow", 1024),
         ("hist", 8192),
-        ("keys", keys_tiles * 4096),
-        ("cand", keys_tiles * 4096),  # radix candidates (keys matching the current prefix)
+        # QSA_STREAM: candidate buffer (SCAP = 1024 keys + indices) and the radix candidates / selected list (1024
+        # words), independent of the page-table width; else whole key arrays (keys_tiles x 4 KB each)
+        ("keys", 8192 if STREAM else keys_tiles * 4096),
+        ("cand", 4096 if STREAM else keys_tiles * 4096),  # radix candidates (keys matching the current prefix)
         ("smb", 8 * 1088),  # radix sub-leader mailboxes (RS = 8 members)
         ("pt", ptw),
         ("rmw", 8 * 2048),
@@ -342,6 +345,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0, res=(0, 0, 0)):
     common.append(t["act"].buffer_address() if t.get("act") is not None else 0)
     assert len(common) == 161
     common += list(res)  # A_RES: own tag, successor tag, successor blob address (gdn_layer.res_args)
+    common.append(dbga("dbgm"))  # A_DBGM (QSA_STREAM debug selection mask)
     rt = []
     for i in allc:
         lead = noc((i // 8) * 8) if i < 64 else noc(0)
@@ -457,6 +461,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0, res=(0, 0, 0)):
                     ("QSA_XNOCOMP", os.environ.get("QSA_XNOCOMP", "0")),
                     ("QSA_XREAD640", os.environ.get("QSA_XREAD640", "0")),
                     ("QSA_PLIST", os.environ.get("QSA_PLIST", "1")),  # chunk plans walk the selected list
+                    ("QSA_STREAM", "1" if STREAM else "0"),  # fixed-size candidate buffer (L1 independent of MB)
                     ("QSA_XREAD2K", os.environ.get("QSA_XREAD2K", "0")),  # bound experiment only
                 ],  # opt_level is not in the JIT hash
                 runtime_args=k.runtime_args,
@@ -592,6 +597,7 @@ IO_KEYS = (
     "nw",
     "dbgs",
     "dbgt",
+    "dbgm",
     "dbga",
     "act",
 )

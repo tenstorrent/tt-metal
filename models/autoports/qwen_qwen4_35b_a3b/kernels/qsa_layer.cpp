@@ -113,7 +113,8 @@ enum : uint32_t {
     A_ADV = 159,   // 1: hub advances pos[u] (u < B) after all attention cores have read it (last QSA layer)
     A_ACT = 160,   // active-slot mask ([1, 32] int32 ROW_MAJOR, one 128 B page; 0 = no mask, all slots active)
     A_RES = 161,   // resident HC blob (gdn_layer.res_args): own tag, successor tag (0: none), successor blob address
-    A_END = 164,
+    A_DBGM = 164,  // debug: selected-block mask per (user, block) (int32, row stride A_DBGSW; 0 = off; QSA_STREAM)
+    A_END = 165,
 };
 #define CA(i) get_common_arg_val<uint32_t>(i)
 #if defined(DM)
@@ -478,6 +479,18 @@ enum : uint32_t { F_T = 0, F_ALL = 1, F_ROUNDS = 2, F_NL = 3 };
 #ifndef QSA_PLIST
 #define QSA_PLIST 1
 #endif
+// QSA_STREAM: scores stream into a fixed per-core candidate buffer (SCAP keys + their indices) instead of an
+// nown * 16 key array (the attention cores' L1 grew with the page-table width: B=32 failed check_l1 at 262144).
+// Whenever the buffer fills, it is compacted to the core's exact top TOPK (keys > the TOPK-th largest, then the
+// earliest keys equal to it, in index order): a superset of every key the group selection keeps from this core
+// (it keeps at most TOPK, ties by core / block order), so T, the tie quotas and the selected set are unchanged.
+#ifndef QSA_STREAM
+#define QSA_STREAM 1
+#endif
+constexpr uint32_t SCAP = 1024;
+static_assert(
+    !QSA_STREAM || (QSA_TIECAP && QSA_LDM),
+    "QSA_STREAM keeps exactly TOPK per core (tie cap) and compacts in local memory");
 FORCE_INLINE void flag_set(uint32_t id) {
     noc_semaphore_inc(get_noc_addr(get_semaphore(id)), 1);
     noc_async_atomic_barrier();
@@ -497,6 +510,7 @@ struct Plan {
     const Att& c;
     uint32_t all, T, keys, pt;
     uint32_t list = 0, nl = 0;
+    bool lm = false;  // list mode (QSA_STREAM): the list is the selection even when empty
     FORCE_INLINE bool sel(uint32_t k, uint32_t i, uint32_t b) const {
         if (b >= c.nb) {
             return false;
@@ -521,7 +535,8 @@ struct Plan {
     FORCE_INLINE uint32_t run(FF emit_full, FB emit_blk, FE end_part) const {
         uint32_t nch = 0;
         uint32_t slot = 0;
-        if (nl) {
+        const bool use_list = nl || lm;
+        if (use_list) {
             const uint32_t* const L = reinterpret_cast<const uint32_t*>(list);
             for (uint32_t e = 0; e < nl;) {  // groups of one tile row (k, tr) = index >> 3
                 const uint32_t g = L[e] >> 3;
@@ -555,7 +570,7 @@ struct Plan {
                 e = f;
             }
         }
-        for (uint32_t k = 0; k < (nl ? 0u : c.nown); k++) {
+        for (uint32_t k = 0; k < (use_list ? 0u : c.nown); k++) {
             const uint32_t p = c.j + k * c.G;
             for (uint32_t tr = 0; tr < 2; tr++) {
                 if (full(k, p, tr)) {
@@ -564,7 +579,7 @@ struct Plan {
                 }
             }
         }
-        for (uint32_t k = 0; k < (nl ? 0u : c.nown); k++) {
+        for (uint32_t k = 0; k < (use_list ? 0u : c.nown); k++) {
             const uint32_t p = c.j + k * c.G;
             for (uint32_t tr = 0; tr < 2; tr++) {
                 if (full(k, p, tr)) {
@@ -1064,7 +1079,7 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
     flag_wait(SEM_FSEL);
     stamp<cb_ts>(25);
     volatile tt_l1_ptr uint32_t* fl = p32(DMA("flag"));
-    Plan pl{c, fl[F_ALL], fl[F_T], DMA("keys"), pt, DMA("cand"), fl[F_NL]};
+    Plan pl{c, fl[F_ALL], fl[F_T], DMA("keys"), pt, DMA("cand"), fl[F_NL], QSA_STREAM && !fl[F_ALL]};
     // count chunks (dry run)
     const uint32_t nch =
         pl.run([](uint32_t, uint32_t) {}, [](uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}, [](uint32_t) {});
@@ -1131,6 +1146,14 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
 #endif
 
 #if defined(COMPILE_FOR_BRISC)
+// BRISC local memory: kernel data and stack share 0x12a0 bytes past the firmware's (the linker guarantees only 256 B
+// of stack). lbuf of 1024 + 128 words (QSA_LDMSEL bins) left 80 B over that, and the attention BRISC's stack ran into
+// lbuf: r64/r65 hung (group members never saw the gather-select result). QSA_LDMSEL is off until its bins fit in
+// 1024 words.
+FORCE_INLINE uint32_t* lbuf_ptr() {
+    static uint32_t lbuf[QSA_LDM ? 1024 + (QSA_LDMSEL ? 128 : 0) : 1];  // + 128: qsa_select_ldm bins
+    return lbuf;
+}
 // attention core, BRISC: scores -> keys, radix select (core side + leader side), V chunks, max exchange, partials,
 // leader output rows to the hub
 // debug: attention-core CB contents after the step (4 KB slot per tile; order must match DUMP in the test)
@@ -1192,6 +1215,39 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
     uint32_t plist_n = 0;                 // QSA_PLIST entries (0: the plans scan the keys)
     uint32_t ld_radix = 0, cr_radix = 0;  // radix-select increments of s_ld (leader) / s_cr (all) this step
     if (c.sparse) {
+        // QSA_STREAM candidate buffer: keys at ck, indices (k * 16 + i) at ci, nk entries; after the first
+        // compaction only keys > tau enter
+        uint32_t* const ck = reinterpret_cast<uint32_t*>(keys);
+        uint32_t* const ci = reinterpret_cast<uint32_t*>(keys + SCAP * 4);
+        uint32_t nk = 0, tau = 0;
+        bool strict = false;
+        // in-order compaction of the buffer to its top TOPK (needs nk > TOPK); q: quickselect array (local memory)
+        auto compact = [&](uint32_t* qa) {
+            for (uint32_t e = 0; e < nk; e++) {
+                qa[e] = ck[e];
+            }
+            tau = qsa_kth_largest(qa, nk, TOPK);
+            uint32_t gt = 0;
+            for (uint32_t e = 0; e < nk; e++) {
+                gt += ck[e] > tau ? 1 : 0;
+            }
+            uint32_t quota = TOPK - gt, m = 0;
+            for (uint32_t e = 0; e < nk; e++) {
+                const uint32_t v = ck[e];
+                bool keep = v > tau;
+                if (v == tau && quota) {
+                    quota--;
+                    keep = true;
+                }
+                if (keep) {
+                    ck[m] = v;
+                    ci[m] = ci[e];
+                    m++;
+                }
+            }
+            nk = m;
+            strict = true;
+        };
         // scores -> keys (fp32 bits, >= 0 -> order-preserving as uint32); blocks >= nb invalid
         for (uint32_t q = 0; q < c.npairs; q++) {
             cb_wait_front(cb_sc, 1);
@@ -1203,16 +1259,42 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                     continue;
                 }
                 const uint32_t p = c.j + k * c.G;
-                for (uint32_t i = 0; i < 16; i++) {
-                    const uint32_t b = p * 16 + i;
-                    const uint32_t bits = p32(st + h * 1024 + i * 4)[0];
-                    p32(keys)[k * 16 + i] = b < c.nb ? (bits & 0x7FFFFFFFu) : INVALID_KEY;
+                if constexpr (QSA_STREAM) {
+                    for (uint32_t i = 0; i < 16; i++) {
+                        const uint32_t b = p * 16 + i;
+                        const uint32_t key = p32(st + h * 1024 + i * 4)[0] & 0x7FFFFFFFu;
+                        if (b < c.nb && (!strict || key > tau)) {
+                            if (nk == SCAP) {
+                                compact(lbuf_ptr());
+                                if (key <= tau) {
+                                    continue;
+                                }
+                            }
+                            ck[nk] = key;
+                            ci[nk] = k * 16 + i;
+                            nk++;
+                        }
+                    }
+                    if (CA(A_DBGS)) {  // debug: raw scores per (user, block), straight from the score tile row
+                        const InterleavedAddrGen<true> gd{.bank_base_address = CA(A_DBGS), .page_size = CA(A_DBGSW)};
+                        noc_async_write(st + h * 1024, gd.get_noc_addr(c.u) + p * 64, 64);
+                        noc_async_write_barrier();
+                    }
+                } else {
+                    for (uint32_t i = 0; i < 16; i++) {
+                        const uint32_t b = p * 16 + i;
+                        const uint32_t bits = p32(st + h * 1024 + i * 4)[0];
+                        p32(keys)[k * 16 + i] = b < c.nb ? (bits & 0x7FFFFFFFu) : INVALID_KEY;
+                    }
                 }
             }
             cb_pop_front(cb_sc, 1);
         }
         stamp<cb_ts>(20);
-        if (CA(A_DBGS)) {  // debug: scores per (user, block)
+        // candidate keys for the selection paths below: the buffer (QSA_STREAM) or the whole key array
+        uint32_t* const KP = QSA_STREAM ? ck : reinterpret_cast<uint32_t*>(keys);
+        const uint32_t NK = QSA_STREAM ? nk : c.nown * 16;
+        if (!QSA_STREAM && CA(A_DBGS)) {  // debug: scores per (user, block)
             const InterleavedAddrGen<true> gd{.bank_base_address = CA(A_DBGS), .page_size = CA(A_DBGSW)};
             for (uint32_t k = 0; k < c.nown; k++) {
                 const uint32_t p = c.j + k * c.G;
@@ -1231,14 +1313,14 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         // 256 B of stack). lbuf of 1024 + 128 words (QSA_LDMSEL bins) left 80 B over that, and the attention BRISC's
         // stack ran into lbuf: r64/r65 hung (group members never saw the gather-select result). QSA_LDMSEL is off
         // until its bins fit in 1024 words.
-        static uint32_t lbuf[QSA_LDM ? 1024 + (QSA_LDMSEL ? 128 : 0) : 1];  // + 128: qsa_select_ldm bins
+        uint32_t* const lbuf = lbuf_ptr();
         const uint32_t hist = DMA("hist"), msg = hist + 2048, rmsg = hist + 4096, msg2 = hist + 5120;
         uint32_t* const lb = QSA_LDM ? lbuf : reinterpret_cast<uint32_t*>(hist);  // hist area: 8 KB, same layout
         const uint32_t acc = reinterpret_cast<uint32_t>(lb + 256);
         const uint32_t mb = raddr(XOOFF("mb")), res = DMA("res");
         const uint32_t smb_l = DMA("smb"), smb_r = raddr(NCT("off_dm") + NCT("doff_smb"));
         const uint32_t s_sub = get_semaphore(SEM_SUB);
-        uint32_t* const cand = (QSA_LDM && c.nown * 16 <= 512) ? lb + 512 : reinterpret_cast<uint32_t*>(DMA("cand"));
+        uint32_t* const cand = (QSA_LDM && NK <= 512) ? lb + 512 : reinterpret_cast<uint32_t*>(DMA("cand"));
         uint32_t* const hp = lb;
         const bool two = c.G > RS;
         const uint32_t nsub = (c.G + RS - 1) / RS, q = c.j / RS, sl_j = q * RS;
@@ -1286,9 +1368,9 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         // nb = 2048 +41 us (quickselect on BRISC). Used where it gains: nb <= 1024 and two-level radix groups.
         const bool gsel = QSA_GSEL && c.G > RS && c.nb <= 1024 && c.nown * 16 <= 271;
         if (gsel) {
-            const uint32_t* const kp = reinterpret_cast<const uint32_t*>(keys);
+            const uint32_t* const kp = KP;
             uint32_t n = 0;
-            for (uint32_t i = 0; i < c.nown * 16; i++) {
+            for (uint32_t i = 0; i < NK; i++) {
                 if (kp[i] != INVALID_KEY) {
                     p32(msg)[1 + n++] = kp[i];
                 }
@@ -1404,20 +1486,29 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         // B4 8K 288 -> 292): used past nb 4096
         const bool sgsel = QSA_SGSEL && QSA_LDM && c.G > RS && !gsel && c.nb > 4096 && c.nown * 16 <= 271;
         if (sgsel) {
-            const uint32_t* const kp = reinterpret_cast<const uint32_t*>(keys);
-            const uint32_t nkeys = c.nown * 16;
+            const uint32_t* const kp = KP;
+            const uint32_t nkeys = NK;
             uint32_t lst = 0;
             while (((c.nb - 1) >> lst) >= SG_CAP) {  // ceil(nb / 2^lst) <= SG_CAP samples
                 lst++;
             }
             const uint32_t smask = (1u << lst) - 1;
             uint32_t n = 0;
-            for (uint32_t k = 0; k < c.nown; k++) {
-                const uint32_t b0 = (c.j + k * c.G) * 16;
-                for (uint32_t i = 0; i < 16; i++) {
-                    const uint32_t b = b0 + i;
-                    if (b < c.nb && (b & smask) == 0) {
-                        p32(msg)[1 + n++] = kp[k * 16 + i];
+            if constexpr (QSA_STREAM) {  // candidates in index order (no compaction: nown * 16 <= 271 < SCAP)
+                for (uint32_t e = 0; e < nk; e++) {
+                    const uint32_t x = ci[e], b = (c.j + (x >> 4) * c.G) * 16 + (x & 15);
+                    if ((b & smask) == 0) {
+                        p32(msg)[1 + n++] = ck[e];
+                    }
+                }
+            } else {
+                for (uint32_t k = 0; k < c.nown; k++) {
+                    const uint32_t b0 = (c.j + k * c.G) * 16;
+                    for (uint32_t i = 0; i < 16; i++) {
+                        const uint32_t b = b0 + i;
+                        if (b < c.nb && (b & smask) == 0) {
+                            p32(msg)[1 + n++] = kp[k * 16 + i];
+                        }
                     }
                 }
             }
@@ -1567,7 +1658,19 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         // 209 us for 8192 keys (dependent L1 read-modify-writes), the radix 407 us.
         // r51 (bit-identical to the radix): B=32 32K 1704 -> 1439 us (select 414 -> 160 us incl. the test's debug
         // score dump), B=24 16K 1228 -> 1133; at nb <= 2048 (B=32 4K) no gain over the radix, which stays there.
-        const bool lsel = QSA_LSEL && c.G == 1 && !gsel && c.nown * 16 > 2048;
+        const bool lsel = QSA_LSEL && !QSA_STREAM && c.G == 1 && !gsel && c.nown * 16 > 2048;
+        // QSA_STREAM, G == 1: the buffer compacted to the top TOPK is the selection (in index order)
+        const bool ssel = QSA_STREAM && c.G == 1;
+        if (ssel) {
+            if (nk > TOPK) {
+                compact(lbuf);
+                T = tau;
+            } else {
+                T = 0;  // at most TOPK valid keys: all selected
+            }
+            rounds = 1;
+            stamp<cb_ts>(31);
+        }
         if (lsel) {
             const uint32_t* const kp = reinterpret_cast<const uint32_t*>(keys);
             const uint32_t nkeys = c.nown * 16;
@@ -1652,14 +1755,14 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
             rounds = 1;
             stamp<cb_ts>(31);
         }
-        for (uint32_t r = 0; r < ((gsel || lsel || sgsel) ? 0u : 4u); r++) {
+        for (uint32_t r = 0; r < ((gsel || lsel || sgsel || ssel) ? 0u : 4u); r++) {
             const uint32_t sh = SH[r], w = W[r], hi = sh + w, mask = (1u << w) - 1;
             for (uint32_t i = 0; i <= mask; i++) {
                 hp[i] = 0;
             }
             if (r == 0) {
-                const uint32_t* const kp = reinterpret_cast<const uint32_t*>(keys);
-                const uint32_t nkeys = c.nown * 16;
+                const uint32_t* const kp = KP;
+                const uint32_t nkeys = NK;
                 for (uint32_t i = 0; i < nkeys; i++) {
                     const uint32_t key = kp[i];
                     if (key != INVALID_KEY) {
@@ -1762,8 +1865,8 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
             cr_radix = rounds;
         }
         if (tie) {  // keep exactly TOPK: every key > T, the first `quota` keys == T in (core j, block) order
-            uint32_t* const kp = reinterpret_cast<uint32_t*>(keys);
-            const uint32_t nkeys = c.nown * 16;
+            uint32_t* const kp = KP;
+            const uint32_t nkeys = NK;
             uint32_t quota = allowed;
             if (c.G > 1) {  // tie counts -> leader, quotas in core order -> group
                 uint32_t eq = 0;
@@ -1814,7 +1917,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                     }
                 }
             }
-            if (CA(A_DBGS)) {  // debug: the scores the plan uses
+            if (!QSA_STREAM && CA(A_DBGS)) {  // debug: the scores the plan uses
                 const InterleavedAddrGen<true> gd{.bank_base_address = CA(A_DBGS), .page_size = CA(A_DBGSW)};
                 for (uint32_t k = 0; k < c.nown; k++) {
                     noc_async_write(keys + k * 64, gd.get_noc_addr(c.u) + (c.j + k * c.G) * 64, 64);
@@ -1825,7 +1928,30 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         // QSA_PLIST: the selected key indices for the chunk plans (into the cand area: its keys are no longer needed).
         // The local select's candidate indices (hist area) hold every key >= T, in order; after the tie cap
         // demotion the selected set is {key >= T, != INVALID_KEY} among them.
-        if (QSA_PLIST && lsel && nidx) {
+        if (QSA_STREAM) {  // the selected candidates, in index order
+            uint32_t* const sl = reinterpret_cast<uint32_t*>(DMA("cand"));
+            uint32_t n = 0;
+            for (uint32_t e = 0; e < nk; e++) {
+                const uint32_t key = ck[e];
+                if (key != INVALID_KEY && key >= T) {
+                    sl[n++] = ci[e];
+                }
+            }
+            plist_n = n;
+            if (CA(A_DBGM)) {  // debug: selected-block mask rows of the owned pages
+                const InterleavedAddrGen<true> gd{.bank_base_address = CA(A_DBGM), .page_size = CA(A_DBGSW)};
+                uint32_t e = 0;
+                for (uint32_t k = 0; k < c.nown; k++) {
+                    for (uint32_t i = 0; i < 16; i++) {
+                        const bool on = e < n && sl[e] == k * 16 + i;
+                        p32(msg)[i] = on ? 1 : 0;
+                        e += on ? 1 : 0;
+                    }
+                    noc_async_write(msg, gd.get_noc_addr(c.u) + (c.j + k * c.G) * 64, 64);
+                    noc_async_write_barrier();
+                }
+            }
+        } else if (QSA_PLIST && lsel && nidx) {
             const uint32_t* const ix = reinterpret_cast<const uint32_t*>(hist);
             const uint32_t* const kp = reinterpret_cast<const uint32_t*>(keys);
             uint32_t* const sl = reinterpret_cast<uint32_t*>(DMA("cand"));
@@ -1843,6 +1969,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         if (c.leader && CA(A_DBGT)) {
             p32(msg)[0] = T;
             p32(msg)[1] = rounds;
+            p32(msg)[2] = QSA_STREAM;  // the test reads the selection from the A_DBGM mask
             const InterleavedAddrGen<true> gd{.bank_base_address = CA(A_DBGT), .page_size = 64};
             noc_async_write(msg, gd.get_noc_addr(c.u), 64);
             noc_async_write_barrier();
@@ -1855,7 +1982,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
     flag_set(SEM_FSEL);
     stamp<cb_ts>(21);
     // V chunks (same plan as NCRISC's K chunks)
-    Plan pl{c, all, T, keys, pt, DMA("cand"), plist_n};
+    Plan pl{c, all, T, keys, pt, DMA("cand"), plist_n, QSA_STREAM && !all};
     const uint32_t vc = CA(A_VC);
     const uint32_t tail_tr = (c.pos % 64) / 32;
     bool open = false;
