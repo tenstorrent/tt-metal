@@ -380,8 +380,9 @@ void kernel_main() {
     // The last K chunk runs only over its tiles that hold positions <= cur_pos (reader and writer agree).
     constexpr bool shorten_tail =
         shorten_k_tail(Sq_chunk_t, num_heads_per_core, sliding_window_size, is_causal, use_attention_mask);
-    const uint32_t Sk_tail_t =
-        shorten_tail ? get_tail_Sk_chunk_t<Sk_chunk_t>(cur_pos, Sk_chunk_t_dynamic) : Sk_chunk_t_dynamic;
+    const uint32_t Sk_tail_t = shorten_tail
+                                   ? get_tail_Sk_chunk_t<Sk_chunk_t, has_block_padding>(cur_pos, Sk_chunk_t_dynamic)
+                                   : Sk_chunk_t_dynamic;
 
     // We set up Ping Pong intermediate buffers between loops.
     // max is a two-buffer ping-pong: cur and prev are distinct DFBs whose pointers swap each chunk.

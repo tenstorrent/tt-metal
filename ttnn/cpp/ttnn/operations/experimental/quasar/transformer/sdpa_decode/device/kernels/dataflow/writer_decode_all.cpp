@@ -280,7 +280,7 @@ void kernel_main() {
             k_num_chunks,
             Sk_chunk_t_dynamic,
             cur_pos,
-            shorten_tail ? get_tail_Sk_chunk_t<Sk_chunk_t>(cur_pos, Sk_chunk_t_dynamic) : 0);
+            shorten_tail ? get_tail_Sk_chunk_t<Sk_chunk_t, has_block_padding>(cur_pos, Sk_chunk_t_dynamic) : 0);
     }
 #endif
 
