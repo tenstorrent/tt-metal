@@ -1,0 +1,68 @@
+{
+  "target": {
+    "name": "qb2",
+    "chips": 4,
+    "mesh": [
+      1,
+      4
+    ],
+    "mesh_device": "P300x2"
+  },
+  "budget_hours": 60,
+  "batch_sizes": [
+    1,
+    16
+  ],
+  "decode_contexts": [
+    4096,
+    32768,
+    1048576
+  ],
+  "prefill_lengths": [
+    128,
+    4096,
+    32768,
+    1048576
+  ],
+  "accuracy_long": 32768,
+  "dram_util_target": {
+    "util": 0.50,
+    "batch": 1,
+    "context": 32768
+  },
+  "short_evals": [
+    "gpqa10",
+    "swe-short"
+  ],
+  "long_evals": [
+    "gpqa198",
+    "swe100"
+  ],
+  "reference_scores": {
+    "gpqa198": "card",
+    "swe100": "card"
+  },
+  "hf_model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+  "hf_revision": "734979ee6f2e51b194a223139ce58b00f7a6dde2",
+  "ttft_targets_s": {
+    "users": 1,
+    "cached_prefix": false,
+    "128": 0.17,
+    "4096": 0.60,
+    "32768": 4.60
+  },
+  "batch_policy": "Measure batch 1 and the largest batch that fits at each context, up to 16 users.",
+  "started_at": "2026-12-18T01:11:47Z",
+  "stack": {
+    "name": "agentic-models",
+    "source": "tenstorrent/agentic-models@d1ec68c6b15cb2d3775f3e7facd8c3b7533bbc8e",
+    "tt_metal": "37178622051a06321789c9962d1c4b9b753a8131",
+    "tt_metal_patches": 21,
+    "vllm_tt_plugin": "f6fe76b63366053b648a7152e087daa3a507d033",
+    "vllm_tt_plugin_patches": 11,
+    "vllm": "0.32.0",
+    "tt_metal_base": "3f6678421d2afb0db40f61eef5eaaaa2932b7a7a",
+    "vllm_tt_plugin_checkout": "/home/ttuser/bringup-nemochonk-astra/vllm-tt-plugin",
+    "vllm_tt_plugin_base": "d542ea0a356dfc5d1f778dc11d6c998c4a167443"
+  }
+}
