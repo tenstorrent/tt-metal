@@ -617,7 +617,12 @@ SDPAOperation::program_factory_t SDPAOperation::select_program_factory(
 
 ttsl::hash::hash_t SDPAOperation::compute_program_hash(const SDPAParams& attrs, const SDPAInputs& tensors) {
     const auto factory = select_program_factory(attrs, tensors);
-    if (attrs.runtime_seq_len) {
+    // The hash runs before validate, and the Q buffer factor divides by the chunk sizes. A config
+    // with a chunk size of 0 (an unset k_chunk_size is stored as 0) takes the default hash, so
+    // validate rejects it.
+    const bool chunk_sizes_set = !attrs.program_config.has_value() ||
+                                 (attrs.program_config->q_chunk_size > 0 && attrs.program_config->k_chunk_size > 0);
+    if (attrs.runtime_seq_len && chunk_sizes_set) {
         using ttnn::operations::common::hash_spec_without_rows;
         return tt::tt_metal::operation::hash_operation<SDPAOperation>(
             attrs,
