@@ -95,6 +95,86 @@ inline void read_combination(const Grid& grid, unsigned batch) {
     cb.push_back(7);
 }
 
+template <typename KV>
+inline void read_page_values(
+    const KV& kv, unsigned worker, unsigned group, unsigned pos, unsigned absolute_page, unsigned p) {
+    DataflowBuffer values(22);
+    values.reserve_back(16);
+    unsigned v = values.get_write_ptr();
+    unsigned first_tile = kv_tile(p, group + 2, 0);
+    unsigned valid = absolute_page == pos / 128 ? (pos % 128) + 1 : 128;
+    unsigned whole_tiles = (valid / 32) * 4;
+    for (unsigned idx = 0; idx < whole_tiles; ++idx) {
+#ifdef INKLING_DUAL_KV
+        unsigned j = whole_tiles == 16 ? (idx + worker + 4) % 16 : idx;
+#else
+        unsigned j = idx;
+#endif
+        noc_async_read(kv.get_noc_addr(first_tile + j), v + j * 2048, 2048);
+    }
+    if (valid < 128) {
+        // Future values in a partially allocated page may contain NaNs. Even a masked
+        // probability of zero cannot suppress those in the following matrix multiply.
+        const Noc noc;
+        if (valid % 32) {
+            for (unsigned j = whole_tiles; j < whole_tiles + 4; ++j) {
+                for (unsigned half = 0; half < 2; ++half) {
+                    const unsigned rows = valid % 32;
+                    unsigned n = rows <= 16 * half ? 0 : rows >= 16 * (half + 1) ? 16 : rows - 16 * half;
+                    for (unsigned f = 0; f < 2; ++f) {
+                        unsigned offset = 1024 * half + 512 * f;
+                        unsigned dst = v + j * 2048 + offset;
+                        if (n) {
+                            noc_async_read(kv.get_noc_addr(first_tile + j, offset), dst, n * 32);
+                        }
+                        if (n < 16) {
+                            noc.async_write_zeros(CoreLocalMem<uint32_t>(dst + n * 32), (16 - n) * 32);
+                        }
+                    }
+                }
+            }
+            whole_tiles += 4;
+        }
+        if (whole_tiles < 16) {
+            noc.async_write_zeros(CoreLocalMem<uint32_t>(v + whole_tiles * 2048), (16 - whole_tiles) * 2048);
+        }
+        noc.write_zeros_l1_barrier();
+    }
+    noc_async_read_barrier();
+    values.push_back(16);
+}
+
+#ifdef INKLING_DUAL_KV
+// Writer owns the V stream on the other NoC. Both writer and unpack observe
+// the reader's metadata, but only unpack pops it, after consuming V.
+template <typename KV>
+inline void sdpa_values(const Grid& grid, unsigned batch, bool full, const KV& kv) {
+    unsigned worker = grid.worker;
+    if (worker >= 64) {
+        return;
+    }
+    DataflowBuffer meta(20);
+    meta.wait_front(9);
+    unsigned user = (worker % 32) / physical_splits(batch);
+    auto address = meta.get_read_ptr();
+    auto positions = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address);
+    unsigned pos = user < batch ? positions[user] : UINT32_MAX;
+    Schedule plan(pos, worker, batch, full);
+    if (!plan.count) {
+        // Issue one empty slot even on inactive workers. This orders
+        // unpack's metadata release after the writer's observation.
+        DataflowBuffer empty(22);
+        empty.reserve_back(16);
+        empty.push_back(16);
+        return;
+    }
+    auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address + 64);
+    for (unsigned i = 0; i < plan.count; ++i) {
+        unsigned page = plan.page(i);
+        read_page_values(kv, worker, worker / 32, pos, page, ids[page]);
+    }
+}
+#endif
 template <typename Index, typename Pages, typename KV, typename Profile>
 inline void sdpa_read(
     const Grid& grid,
@@ -153,13 +233,18 @@ inline void sdpa_read(
     }
     read_query(grid, user, group);
     auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address + 64);
-    DataflowBuffer keys(21), values(22), rel(23);
+    DataflowBuffer keys(21), rel(23);
     for (unsigned i = 0; i < plan.count; ++i) {
         unsigned absolute_page = plan.page(i);
         unsigned p = ids[absolute_page];
         keys.reserve_back(16);
         unsigned k = keys.get_write_ptr();
-        for (unsigned j = 0; j < 16; ++j) {
+        for (unsigned idx = 0; idx < 16; ++idx) {
+#ifdef INKLING_DUAL_KV
+            unsigned j = (idx + worker) % 16;
+#else
+            unsigned j = idx;
+#endif
             noc_async_read(kv.get_noc_addr(kv_tile(p, group, 0) + j), k + (j % 4 * 4 + j / 4) * 2048, 2048);
         }
         if (plan.relative(i)) {
@@ -175,44 +260,9 @@ inline void sdpa_read(
         if (plan.relative(i)) {
             rel.push_back(4);
         }
-        values.reserve_back(16);
-        unsigned v = values.get_write_ptr();
-        unsigned first_tile = kv_tile(p, group + 2, 0);
-        unsigned valid = absolute_page == pos / 128 ? (pos % 128) + 1 : 128;
-        unsigned whole_tiles = (valid / 32) * 4;
-        for (unsigned j = 0; j < whole_tiles; ++j) {
-            noc_async_read(kv.get_noc_addr(first_tile + j), v + j * 2048, 2048);
-        }
-        if (valid < 128) {
-            // Future values in a partially allocated page may contain NaNs. Even a masked
-            // probability of zero cannot suppress those in the following matrix multiply.
-            const Noc noc;
-            if (valid % 32) {
-                for (unsigned j = whole_tiles; j < whole_tiles + 4; ++j) {
-                    for (unsigned half = 0; half < 2; ++half) {
-                        const unsigned rows = valid % 32;
-                        unsigned n = rows <= 16 * half ? 0 : rows >= 16 * (half + 1) ? 16 : rows - 16 * half;
-                        for (unsigned f = 0; f < 2; ++f) {
-                            unsigned offset = 1024 * half + 512 * f;
-                            unsigned dst = v + j * 2048 + offset;
-                            if (n) {
-                                noc_async_read(kv.get_noc_addr(first_tile + j, offset), dst, n * 32);
-                            }
-                            if (n < 16) {
-                                noc.async_write_zeros(CoreLocalMem<uint32_t>(dst + n * 32), (16 - n) * 32);
-                            }
-                        }
-                    }
-                }
-                whole_tiles += 4;
-            }
-            if (whole_tiles < 16) {
-                noc.async_write_zeros(CoreLocalMem<uint32_t>(v + whole_tiles * 2048), (16 - whole_tiles) * 2048);
-            }
-            noc.write_zeros_l1_barrier();
-        }
-        noc_async_read_barrier();
-        values.push_back(16);
+#ifndef INKLING_DUAL_KV
+        read_page_values(kv, worker, group, pos, absolute_page, p);
+#endif
     }
 #ifdef INKLING_TEAM_REDUCE
     read_slices(grid, batch, full);

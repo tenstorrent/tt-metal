@@ -39,6 +39,7 @@ def build(
     poly_exp=False,
     teams=False,
     pipeline=False,
+    dual=False,
 ):
     coords, cores = workers(72)
     physical = [mesh.worker_core_from_logical_core(c) for c in coords]
@@ -68,7 +69,8 @@ def build(
             + ([("INKLING_FAST_DECODE", "1")] if fast else [])
             + ([("INKLING_POLY_EXP", "1")] if poly_exp else [])
             + ([("INKLING_TEAM_REDUCE", "1")] if teams and fixed else [])
-            + ([("INKLING_PIPELINED_QK", "1")] if pipeline and fixed else []),
+            + ([("INKLING_PIPELINED_QK", "1")] if pipeline and fixed else [])
+            + ([("INKLING_DUAL_KV", "1")] if dual and fixed else []),
         )
 
     return ttnn.ProgramDescriptor(
@@ -120,6 +122,7 @@ def check(
     poly_exp=False,
     teams=False,
     pipeline=False,
+    dual=False,
 ):
     g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, map_location="cpu")
     w = checkpoint.layer(g["layer"], experts=None)
@@ -184,6 +187,7 @@ def check(
         poly_exp=poly_exp,
         teams=teams,
         pipeline=pipeline,
+        dual=dual,
     )
     ttnn.generic_op(tensors, desc)
     ttnn.synchronize_device(mesh)
@@ -253,6 +257,7 @@ def check(
             poly_exp=poly_exp,
             teams=teams,
             pipeline=pipeline,
+            dual=dual,
         )
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, timed), repeats=16)
         floor = batch * (tokens[0] if full else min(tokens[0], 1023)) * 1024 / 512000
@@ -267,7 +272,7 @@ def check(
         return vectors.clone(), result.clone()
 
 
-def deterministic(mesh, checkpoint, directory, fast, poly_exp, teams, pipeline):
+def deterministic(mesh, checkpoint, directory, fast, poly_exp, teams, pipeline, dual):
     differences = 0
     for visit in (0, 5):
         for pos in (127, 128, 255, 256, 257, 384, 578, 1024, 4096, 32768):
@@ -287,6 +292,7 @@ def deterministic(mesh, checkpoint, directory, fast, poly_exp, teams, pipeline):
                     poly_exp=poly_exp,
                     teams=teams,
                     pipeline=pipeline,
+                    dual=dual,
                 )
 
             base, solo = test(1, False)
@@ -313,6 +319,7 @@ def main():
     p.add_argument("--poly-exp", action="store_true")
     p.add_argument("--teams", action="store_true")
     p.add_argument("--pipeline", action="store_true")
+    p.add_argument("--dual", action="store_true")
     p.add_argument("--timing", action="store_true")
     p.add_argument("--chunk", action="store_true")
     p.add_argument("--coverage", action="store_true")
@@ -328,7 +335,7 @@ def main():
     )
     try:
         if args.determinism:
-            deterministic(mesh, checkpoint, directory, args.fast, args.poly_exp, args.teams, args.pipeline)
+            deterministic(mesh, checkpoint, directory, args.fast, args.poly_exp, args.teams, args.pipeline, args.dual)
             return
         if args.coverage:
             boundaries = [127, 128, 129, 255, 256, 257, 383, 384, 385, 511, 512, 513, 0, 1, 2, 578]
@@ -346,6 +353,7 @@ def main():
                         poly_exp=args.poly_exp,
                         teams=args.teams,
                         pipeline=args.pipeline,
+                        dual=args.dual,
                     )
                 for mask in ([1, 7, 15], [0, 2, 8, 14], [0], []):
                     tokens = [p if i in mask else -1 for i, p in enumerate(boundaries)]
@@ -361,6 +369,7 @@ def main():
                         poly_exp=args.poly_exp,
                         teams=args.teams,
                         pipeline=args.pipeline,
+                        dual=args.dual,
                     )
             return
         if args.chunk:
@@ -379,6 +388,7 @@ def main():
                         poly_exp=args.poly_exp,
                         teams=args.teams,
                         pipeline=args.pipeline,
+                        dual=args.dual,
                     )
             return
         if args.timing:
@@ -397,6 +407,7 @@ def main():
                         poly_exp=args.poly_exp,
                         teams=args.teams,
                         pipeline=args.pipeline,
+                        dual=args.dual,
                     )
             return
         for visit in (0, 5, 18, 23, 47):
@@ -412,6 +423,7 @@ def main():
                 poly_exp=args.poly_exp,
                 teams=args.teams,
                 pipeline=args.pipeline,
+                dual=args.dual,
             )
             check(
                 mesh,
@@ -425,6 +437,7 @@ def main():
                 poly_exp=args.poly_exp,
                 teams=args.teams,
                 pipeline=args.pipeline,
+                dual=args.dual,
             )
     finally:
         ttnn.close_mesh_device(mesh)

@@ -220,6 +220,13 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
 #endif
         query.pop_front(5);
     }
+#ifdef INKLING_DUAL_KV
+    else {
+        DataflowBuffer empty(22);
+        empty.wait_front(16);
+        empty.pop_front(16);
+    }
+#endif
     partial.push_back(partial_pages);
     meta.pop_front(9);
 #ifdef INKLING_TEAM_REDUCE

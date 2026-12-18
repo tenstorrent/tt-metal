@@ -31,6 +31,9 @@ void kernel_main() {
     }
 #endif
 #ifdef INKLING_SDPA
+#ifdef INKLING_DUAL_KV
+    ink::attn::sdpa_values(grid, batch, get_arg_val<uint32_t>(2), kv);
+#endif
 #ifdef INKLING_TEAM_REDUCE
     ink::attn::sdpa_write(grid, batch);
 #else
