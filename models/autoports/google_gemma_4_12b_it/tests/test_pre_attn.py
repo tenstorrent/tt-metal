@@ -11,6 +11,7 @@ import torch
 import ttnn
 from models.autoports.google_gemma_4_12b_it.tt import weights
 from models.autoports.google_gemma_4_12b_it.tt.fused import pre_attn as p1
+from models.autoports.google_gemma_4_12b_it.tt.fused.smm import TILE_BYTES
 from models.autoports.google_gemma_4_12b_it.tt.model_config import Gemma4Config
 
 MAX_POS = 40960
@@ -89,7 +90,7 @@ def run_layer(mesh, cfg, layer, batches, ropes, iters=50):
             reps.append((time.perf_counter() - t1) / iters)
         ttnn.release_trace(mesh, tid)
         dt = sorted(reps)[2]
-        nbytes = sum(2 * KT * len(p[0]) for p, KT in zip(W.plan, [p1.KTX] * p1.NW)) * p1.TILE_BYTES[W.wdtype]
+        nbytes = sum(2 * KT * len(p[0]) for p, KT in zip(W.plan, [p1.KTX] * p1.NW)) * TILE_BYTES[W.wdtype]
         print(
             f"  B={B} th={th}: {dt*1e6:.1f} us/iter, {nbytes/1e6:.1f} MB/chip -> {nbytes/dt/1e9:.1f} GB/s "
             f"(floor@512: {nbytes/512e9*1e6:.1f} us)",
