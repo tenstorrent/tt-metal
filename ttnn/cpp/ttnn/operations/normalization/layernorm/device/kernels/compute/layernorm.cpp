@@ -329,6 +329,9 @@ void kernel_main() {
                 tile_regs_wait();
                 pack_obj.reserve_back(1);
                 pack_reconfig_data_format(pack_id);
+#ifdef ARCH_QUASAR
+                pack_init(pack_id);  // Quasar: format reconfig does not retarget the packer (the chain left it on x^2)
+#endif
                 pack_tile(dst0, pack_id);
                 tile_regs_release();
                 pack_obj.push_back(1);

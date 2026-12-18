@@ -73,9 +73,16 @@ void kernel_main() {
     // Sequence tiles outer, heads inner (the writer walks the same order): a sequence tile's cos / sin rows come
     // from DRAM once, for the first head; every later head copies them from the previous row's CB slot (still
     // intact: only this reader writes the CB, and it writes that slot again two rows later at the earliest).
-    const UnicastEndpoint self_ep;
-    const uint32_t my_noc_x = my_x[noc.get_noc_id()];
-    const uint32_t my_noc_y = my_y[noc.get_noc_id()];
+    // The copies address this core implicitly (no coordinate frame to match), from the cached L1 view: on Quasar DM
+    // the DFB pointers are the uncached alias, which NoC addresses do not take.
+    const auto self_noc_addr = [&](uint32_t l1_addr) -> uint64_t {
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+        if (l1_addr >= MEM_L1_UNCACHED_BASE) {
+            l1_addr -= MEM_L1_UNCACHED_BASE;
+        }
+#endif
+        return get_noc_addr(l1_addr, noc.get_noc_id());
+    };
     for (uint32_t batch_id = batch_start; batch_id < batch_end; ++batch_id) {
         for (uint32_t seq_tile = seq_t_start; seq_tile < rotary_seq_t_end; ++seq_tile) {
             uint32_t prev_sin_addr = 0;
@@ -123,16 +130,16 @@ void kernel_main() {
                     }
                 } else {
                     noc.async_read(
-                        self_ep,
+                        PrecomposedUnicastEndpoint{},
                         CoreLocalMem<uint32_t>(sin_l1_write_addr),
                         Wt * sin_tile_bytes,
-                        {.noc_x = my_noc_x, .noc_y = my_noc_y, .addr = prev_sin_addr},
+                        {.noc_addr = self_noc_addr(prev_sin_addr)},
                         {});
                     noc.async_read(
-                        self_ep,
+                        PrecomposedUnicastEndpoint{},
                         CoreLocalMem<uint32_t>(cos_l1_write_addr),
                         Wt * cos_tile_bytes,
-                        {.noc_x = my_noc_x, .noc_y = my_noc_y, .addr = prev_cos_addr},
+                        {.noc_addr = self_noc_addr(prev_cos_addr)},
                         {});
                 }
                 noc.async_read_barrier();
