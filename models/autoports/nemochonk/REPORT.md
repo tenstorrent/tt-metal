@@ -1,4 +1,4 @@
-Current item: Bound the exposed B1 GDP tail and plan its next overlap experiment | Started 2026-12-18T20:22:58Z | Next: Check long BF16 prefill and batched attention timeline | B1 32768 decode DRAM utilization: 66.448% forward, 66.261% sampled (1797624368, split, protected W1)
+Current item: Compare prompt expert overlap across all 28 layers on the release weight layout | Started 2026-12-18T20:26:40Z | Next: Profile and fit the BF16 million-token context curve | B1 32768 decode DRAM utilization: 66.448% forward, 66.261% sampled (1797624368, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2080,3 +2080,7 @@ Preemptions 0, recomputed prompt tokens 0.
 20:22 UTC. HTTP report 0.006 h, 0/2353 host-sampled timed steps. The larger shared W1 precision trial will use its own route replay. 1797625300 B16 attention histogram 1 vs 0 saved 3.001 µs at 32768 and 2.305 at 4096. Maximum gain across 8 blocks 24.0 µs, about 0.1%. B1 GDP tail design estimate 0.22 h. With split experts and BFP8 W1 protections 1797624368 B1 C32768 GDP 2.2499 ms vs a 1.3560 DRAM floor, exposing 0.894 ms of the 2.308 ms step gap. Focus on the ~26 µs after W1 reaches 43 µs in L70 of 1797619380.
 
 20:25 UTC. GDP trial 0.041 h through host simulation. Removing two intermediate pack–unpack barriers could save 0.2–0.8 µs of the 12.444 µs serial readout. Keep matmul source lifetimes and validate full-state byte agreement on device. See tt/gdp/notes.md.
+
+20:26 UTC. 1797617933 T4096 split experts took 274.08 ms vs an FPU floor of 42.71 ms with real routing. L5/27 in 1797617535 gained 198/166 µs with 256 slot reuse and W2 prefetch. At 28 layers and eight 4096-row windows the projection is 41 ms at 32K, plus at most ~80 µs/layer from publish and planner changes. Estimate 0.12 h to replay the same inputs and allocations on all 28 layers of a full launch with exact four-rank comparison, 0.06 h device. Measure a control before and after to expose drift. Retain only with integrated speed.
+
+20:27 UTC. T4096 isolated comparison took 0.015 h to prepare through three host tests. Each of 28 E layers keeps both of its live input residuals unchanged, repeats each candidate three times after warmup and checks every output bit on all ranks. Reverse candidate order when layer index modulo four is 2 or 3. The check catches a signed-zero difference and a missing rank, and releases the temporary trace on failure. Final logits must match uninterrupted replay.

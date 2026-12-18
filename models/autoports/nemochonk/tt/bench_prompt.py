@@ -84,7 +84,7 @@ class PairedPrefill(Prefill):
         self.rt.sync()
 
 
-def parts(model, tokens, table, length, progress, suffix=(), repeats=3, *, alternate=False):
+def parts(model, tokens, table, length, progress, suffix=(), repeats=3, *, alternate=False, experts=False):
     """Execute one more prompt, with synchronization between individual sublayer traces.
 
     Synchronizations are charged only in the breakdown. A separate uninterrupted
@@ -97,6 +97,7 @@ def parts(model, tokens, table, length, progress, suffix=(), repeats=3, *, alter
     rt = g.runtime
     traces = []
     times = defaultdict(float)
+    trials = []
     try:
         ops = p.alternate if alternate else p.bindings[rows].programs
         for op in (*ops, p.head):
@@ -125,6 +126,10 @@ def parts(model, tokens, table, length, progress, suffix=(), repeats=3, *, alter
                 rt.sync()
                 elapsed = time.perf_counter() - begin
                 times[kind] += elapsed
+                if experts and kind == "E":
+                    from .compare_prompt import check
+
+                    trials.append(check(p, m, idx - 1, trace, repeats))
                 if isinstance(p, PairedPrefill) and kind == "E":
                     mode = p.paired_mode if alternate else p.gdp_mode
                     if p.vc_readback:
@@ -151,6 +156,11 @@ def parts(model, tokens, table, length, progress, suffix=(), repeats=3, *, alter
         logits = rt.to_host(h, tokens=False, count=1).float().flatten().clone()
         if suffix and extend_here == length:
             extend(model, table, tokens, length, suffix, repeats)
+        if experts:
+            assert len(trials) == 28
+            totals = {k: sum(row[k] for row in trials) for k in trials[0]}
+            print("expert totals", json.dumps(totals), flush=True)
+            Path("experts.json").write_text(json.dumps(dict(seconds=totals, layers=trials), indent=2) + "\n")
         return dict(times), logits
     finally:
         for trace in traces:
@@ -203,7 +213,9 @@ def run(model, args, data):
             assert args.chunk >= max(Prefill.buckets) and args.chunk % max(Prefill.buckets) == 0
             assert length in Prefill.buckets or length % max(Prefill.buckets) == 0
             suffix = args.suffix if length in args.suffix_at else ()
-            row["synchronized_s"], profiled = parts(model, data, table, length, args.progress, suffix, args.trials)
+            row["synchronized_s"], profiled = parts(
+                model, data, table, length, args.progress, suffix, args.trials, experts=args.compare_experts
+            )
             assert torch.equal(profiled, ref), (length, (profiled - ref).abs().max().item())
         if args.paired_mode is not None:
             row["alternate_s"], other = parts(
@@ -244,10 +256,22 @@ def main():
     p.add_argument("--trials", type=int, default=3)
     p.add_argument("--progress", type=int, default=4096)
     p.add_argument("--parts", action="store_true")
+    p.add_argument("--compare-experts", action="store_true", help="Compare exact T4096 split expert programs in place")
     p.add_argument("--suffix", type=int, nargs="+", default=[])
     p.add_argument("--suffix-at", type=int, nargs="+", default=[4096, 32768, 1048576])
     ring_option(p)
     a = p.parse_args()
+    if a.compare_experts and not (
+        a.parts
+        and not a.suffix
+        and a.paired_mode is None
+        and a.lengths == [4096]
+        and max(a.sizes) == 4096
+        and a.trials >= 2
+    ):
+        p.error(
+            "--compare-experts requires --parts --lengths 4096, a 4096-row bucket and at least two trials, without suffix or paired GDP"
+        )
     if a.suffix and (
         not a.parts or not set(a.suffix).issubset(a.sizes) or not set(a.suffix_at).intersection(a.lengths)
     ):
