@@ -498,6 +498,15 @@ static Mm2dProgram build_sparse_program(
         if (out_tb != out_raw) {  // SPM2: block-float tiny output tiles: whole 64 B-aligned pages
             k.defines.emplace_back("AMM_OUT_TB", std::to_string(out_tb));
         }
+        if (sp.vc && w.l1_banks == 0 && w.bpb == 0) {
+            // SPM4: a DRAM-interleaved weight's reads (page t in bank t % 8) on static request VC bank & 3, as the strips
+            // (mode1d strip_vcmap): requests queued for one door no longer hold the other doors' requests on one VC
+            uint32_t vcmap = 0;
+            for (uint32_t b = 0; b < 8; ++b) {
+                vcmap += (b & 3) << (2 * b);
+            }
+            k.defines.emplace_back("AMM_SP_VCMAP", std::to_string(vcmap));
+        }
         k.named_compile_time_args = {{"Kt", Kt},          {"NF", NF},           {"Mt", Mt},
                                      {"ibw", ibw},        {"pcn", pcn},         {"sh", sh},
                                      {"sw", sw},          {"in1_nslot", dbuf1},  {"w_experts", w.batch},

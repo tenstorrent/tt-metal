@@ -6105,11 +6105,12 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
     // block) and the next item of the same row replays the slots (no read). A core's items span at most
     // min(q, in0_rows) rows.
     const int res_max = sp.in0_rows ? 1 : 0;
-    // SPM2: debug hook SP_FORCE = "pcn:G:ibw:res:mc:s1" ("*" any): only the matching candidates (a device sweep's A / B;
-    // the minimax-regret rule then picks among them)
+    // SPM2: debug hook SP_FORCE = "pcn:G:ibw:res:mc:s1:vc" ("*" any): only the matching candidates (a device sweep's A /
+    // B; the minimax-regret rule then picks among them); SPM4: vc 1 the weight reads on static VC bank & 3
     struct SpForce {
         int64_t v[5] = {-1, -1, -1, -1, -1};
         int64_t s1 = 0;
+        int64_t vc = -1;
         bool ok(int64_t pcn, int64_t G, int64_t ibw, int res, int mc) const {
             const int64_t c[5] = {pcn, G, ibw, res, mc};
             for (int i = 0; i < 5; ++i) {
@@ -6122,11 +6123,11 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
     } spf;
     if (const auto f = debug::get("SP_FORCE"); f && !f->empty()) {
         size_t p = 0;
-        for (int i = 0; i < 6 && p <= f->size(); ++i) {
+        for (int i = 0; i < 7 && p <= f->size(); ++i) {
             const size_t e = std::min(f->find(':', p), f->size());
             const std::string t = f->substr(p, e - p);
             if (!t.empty() && t != "*") {
-                (i < 5 ? spf.v[i] : spf.s1) = std::stoll(t);
+                (i < 5 ? spf.v[i] : i == 5 ? spf.s1 : spf.vc) = std::stoll(t);
             }
             p = e + 1;
         }
@@ -6295,6 +6296,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         ch.cfg.sp_res = res != 0;
                         ch.cfg.sp_s1 = uint32_t(s1);
                         ch.cfg.sp_mc = mc != 0;
+                        ch.cfg.sp_vc = spf.vc > 0 && !kw.l1b && !kw.bpb;  // SPM4: forced only (a DRAM-interleaved weight)
                         ch.Mt = Mt;
                         ch.Nt = Nt;
                         ch.t_us = t;

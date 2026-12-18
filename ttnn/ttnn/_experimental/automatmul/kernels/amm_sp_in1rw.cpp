@@ -188,7 +188,12 @@ void kernel_main() {
         for (uint32_t h = 0; h < ibw; ++h) {
             uint32_t t = tid;
             for (uint32_t w = 0; w < pcn; ++w) {
+#ifdef AMM_SP_VCMAP
+                // SPM4: page t of the interleaved weight is in bank t % 8: its static request VC from the host's map
+                noc_async_read(s1.get_noc_addr(t), l1, tb1, noc_index, (AMM_SP_VCMAP >> (2 * (t % NUM_DRAM_BANKS))) & 3);
+#else
                 noc_async_read(s1.get_noc_addr(t), l1, tb1);
+#endif
                 l1 += tb1;
                 ++t;
             }
