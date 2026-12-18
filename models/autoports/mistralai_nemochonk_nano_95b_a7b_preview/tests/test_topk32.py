@@ -1,0 +1,137 @@
+"""Device job: tt/sampler_fast.LocalTopK (per-chip top-32 as one program) against torch, then traced timings of it, of
+the stock ttnn.topk, and of the full sampler step with each combination of the fast pieces.
+
+  python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.test_topk32
+Per chip and row: the 32 values equal torch.topk's (sorted), every index points at its value, indices distinct.
+Cases: randn; a few dominant tokens; the whole top-32 inside one tile row-group cluster; heavy ties (values on a coarse
+grid); grammar-masked rows (-inf except 1 / 40 tokens); constant rows; all-negative rows. Exit 1 on any failure.
+"""
+from __future__ import annotations
+
+import sys
+import time
+
+import torch
+
+import ttnn
+
+from ..tt.common import close_mesh, open_mesh
+from ..tt.sampler_fast import CandidateStage, LocalTopK
+from .test_sampler_card import ROWS, V, Harness, pack
+
+W, K, N = V // 4, 32, 200
+FAIL = []
+
+
+def check(cond, msg):
+    print(("ok   " if cond else "FAIL ") + msg, flush=True)
+    if not cond:
+        FAIL.append(msg)
+
+
+def timed(mesh, fn, n=N):
+    fn()
+    ttnn.synchronize_device(mesh)
+    tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+    fn()
+    ttnn.end_trace_capture(mesh, tid, cq_id=0)
+    ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+    t0 = time.perf_counter()
+    for _ in range(n):
+        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+    ttnn.synchronize_device(mesh)
+    us = (time.perf_counter() - t0) / n * 1e6
+    ttnn.release_trace(mesh, tid)
+    return us
+
+
+def cases():
+    g = torch.Generator().manual_seed(17)
+    out = {"randn": torch.randn(ROWS, V, generator=g) * 2.0}
+    x = torch.randn(ROWS, V, generator=g)
+    x[:, torch.randint(0, V, (200,), generator=g)] += 12.0
+    out["peaked"] = x
+    x = torch.randn(ROWS, V, generator=g)
+    x[:, 1000:1100] += 10.0  # the top-32 within 4 tiles of chip 0
+    x[:, W + 64:W + 96] += 10.0  # and within one tile of chip 1
+    out["clustered"] = x
+    out["ties"] = torch.randint(-4, 5, (ROWS, V), generator=g).float()  # 9 distinct values
+    x = torch.full((ROWS, V), float("-inf"))
+    for r in range(ROWS):
+        n = 1 if r % 2 == 0 else 40
+        idx = torch.randperm(V, generator=g)[:n]
+        x[r, idx] = torch.randn(n, generator=g)
+    out["masked"] = x
+    x = torch.full((ROWS, V), 0.5)
+    x[ROWS // 2:] = -3.0
+    out["constant"] = x
+    out["negative"] = -torch.rand(ROWS, V, generator=g) * 50 - 1
+    return out
+
+
+def main():
+    mesh = open_mesh()
+    try:
+        x = ttnn.empty((1, 1, ROWS, W), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                       memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        comp = ttnn.ConcatMeshToTensor(mesh, dim=3)
+        topk = LocalTopK(mesh)
+        for name, host in cases().items():
+            hb = host.to(torch.bfloat16)
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(hb.reshape(1, 1, ROWS, V), dtype=ttnn.bfloat16,
+                                                            layout=ttnn.TILE_LAYOUT,
+                                                            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=3)), x)
+            shards = hb.float().reshape(ROWS, 4, W)
+            want = torch.topk(shards, K, dim=-1).values
+            v, i = topk(x)
+            vv = ttnn.to_torch(v, mesh_composer=comp).reshape(ROWS, 4, K).float()
+            ii = ttnn.to_torch(i, mesh_composer=comp).reshape(ROWS, 4, K).to(torch.int64) & 0xFFFF
+            ttnn.deallocate(v)
+            ttnn.deallocate(i)
+            vals = torch.equal(vv, want)
+            ptr = torch.equal(torch.gather(shards, -1, ii), vv)
+            distinct = all(len(set(ii[r, c].tolist())) == K for r in range(ROWS) for c in range(4))
+            check(vals and ptr and distinct, f"{name}: values == torch.topk (sorted) {vals}, indices point at them "
+                  f"{ptr}, distinct {distinct}")
+            if not vals:
+                bad = (vv != want).nonzero().tolist()[:4]
+                print("   first mismatches (row, chip, rank):", bad,
+                      [(vv[b[0], b[1], b[2]].item(), want[b[0], b[1], b[2]].item()) for b in bad])
+        stock = lambda: ttnn.topk(x, k=K, dim=-1, stable=False)  # noqa: E731
+
+        def run(fn):
+            def f():
+                a, b = fn()
+                ttnn.deallocate(a)
+                ttnn.deallocate(b)
+            return f
+
+        print(f"TIME top-32 per chip: stock {timed(mesh, run(stock)):8.1f} us  fused {timed(mesh, run(topk)):8.1f} us",
+              flush=True)
+
+        h = Harness(mesh, cand=32)
+        s = h.s
+        g = torch.Generator().manual_seed(3)
+        h.set_logits(torch.randn(ROWS, V, generator=g) * 2.0)
+        allowed = torch.ones(ROWS, V, dtype=torch.bool)
+        allowed[:16, torch.randperm(V, generator=g)[:2000]] = False
+        s.update_grammar_bitmask(pack(allowed))
+        h.set_params([32] * ROWS, [1.0] * ROWS, [1.0] * ROWS, [0.005] * ROWS, list(range(ROWS)), watch=[1.0] * ROWS)
+        full = lambda: s(h.logits, tt_out_tok=h.tok, apply_grammar=True)  # noqa: E731
+        cand = CandidateStage(mesh, s)
+        res = {}
+        for label, lt, cs in (("mask", None, None), ("mask+cand", None, cand), ("mask+topk", topk, None),
+                              ("mask+topk+cand", topk, cand)):
+            s.local_topk, s.candidate_stage = lt, cs
+            res[label] = timed(mesh, full)
+        s.local_topk, s.candidate_stage = None, None
+        res["no grammar, stock"] = timed(mesh, lambda: s(h.logits, tt_out_tok=h.tok, apply_grammar=False))
+        print("TIME step " + "  ".join(f"{k} {v:.1f} us" for k, v in res.items()), flush=True)
+    finally:
+        close_mesh(mesh)
+    print(f"RESULT {'PASS' if not FAIL else 'FAIL'} ({len(FAIL)} failures)")
+    sys.exit(1 if FAIL else 0)
+
+
+if __name__ == "__main__":
+    main()

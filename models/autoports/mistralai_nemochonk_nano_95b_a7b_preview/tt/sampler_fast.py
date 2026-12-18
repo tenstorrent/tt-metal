@@ -136,6 +136,81 @@ class CandidateStage:
         return out_v, out_i
 
 
+class LocalTopK:
+    """Per-chip top-32 of the logits rows (TTSampling.local_topk contract: (x bf16 [1,1,32,W] TILE DRAM, k=32) ->
+    (values bf16 TILE [1,1,32,32], indices uint16 TILE [1,1,32,32] within the shard), sorted descending; ties pick
+    arbitrary indices as the stock unstable ttnn.topk). One program on G cores (sampler_kernels/topk_*.cpp): the FPU's
+    row maxima of every tile ("groups"), the 32 best groups per row on a merge core, then the exact top-32 of those
+    groups' 1024 values (topk_writer.cpp states why that is exact)."""
+
+    def __init__(self, mesh, cores=(8, 8)):
+        self.mesh = mesh
+        self.cx, self.cy = cores
+        self.G = self.cx * self.cy
+        assert self.G >= ROWS
+        self._pd = {}
+
+    def _program(self, tiles):
+        G = self.G
+        n = tiles // G
+        assert tiles % G == 0 and n % 8 == 0, (tiles, G)
+        cores = [ttnn.CoreCoord(x, y) for y in range(self.cy) for x in range(self.cx)]
+        rs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.cx - 1, self.cy - 1))])
+        noc = [self.mesh.worker_core_from_logical_core(c) for c in cores[:ROWS]]
+
+        def cb(i, pages):
+            return ttnn.CBDescriptor(total_size=pages * TILE, core_ranges=rs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=TILE)])
+
+        stage = -(-ROWS * n * 2 // TILE)
+        land = -(-G * n * 2 // TILE)
+        cbs = [cb(0, 16), cb(1, 1), cb(2, n), cb(3, stage), cb(4, land), cb(5, 3)]
+        sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=rs, initial_value=0)]
+        merge = []
+        for v in noc:
+            merge += [v.x, v.y]
+        dm = ttnn.DataMovementConfigDescriptor
+
+        def kd(name, rt, ncommon, config):
+            return ttnn.KernelDescriptor(
+                kernel_source=str(KDIR / name), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=rs, compile_time_args=[], named_compile_time_args=[], defines=[], runtime_args=rt,
+                common_runtime_args=[0] * ncommon, config=config)
+
+        rd = kd("topk_reader.cpp", [(c, [i * n]) for i, c in enumerate(cores)], 2,
+                dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0))
+        wr = kd("topk_writer.cpp", [(c, [i] + merge) for i, c in enumerate(cores)], 5,
+                dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1))
+        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False,
+                                          math_approx_mode=False)
+        cp = kd("topk_compute.cpp", [(c, []) for c in cores], 1, cc)
+        return [rd, wr, cp], cbs, sems, n
+
+    def __call__(self, x, k=32):
+        assert k == 32, k
+        W = x.padded_shape[-1]
+        assert x.padded_shape[-2] == ROWS and x.dtype == ttnn.bfloat16 and x.layout == ttnn.TILE_LAYOUT
+        mc = x.memory_config()
+        assert mc.buffer_type == ttnn.BufferType.DRAM and mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+        assert W <= 65536
+        tiles = W // 32
+        if tiles not in self._pd:
+            self._pd[tiles] = self._program(tiles)
+        (rd, wr, cp), cbs, sems, n = self._pd[tiles]
+        shape = ttnn.Shape([1, 1, ROWS, 32])
+        out_v = ttnn.allocate_tensor_on_device(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        out_i = ttnn.allocate_tensor_on_device(shape, ttnn.uint16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        rd.common_runtime_args = [x.buffer_address(), n]
+        wr.common_runtime_args = [n, self.G, x.buffer_address(), out_v.buffer_address(), out_i.buffer_address()]
+        cp.common_runtime_args = [n]
+        ttnn.generic_op([x, out_v, out_i], ttnn.ProgramDescriptor(kernels=[rd, wr, cp], semaphores=sems, cbs=cbs))
+        return out_v, out_i
+
+
+def topk_enabled() -> bool:
+    return os.environ.get("NEMOCHONK_SAMPLER_TOPK", "ttnn") == "fused"
+
+
 def enabled() -> bool:
     # default since job gmask (d6acaf703a2): bit-exact vs the ttnn path and the host on 5 masks, test_sampler_card PASS
     return os.environ.get("NEMOCHONK_SAMPLER_GMASK", "fused") == "fused"

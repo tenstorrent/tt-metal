@@ -56,6 +56,15 @@ SAMPLER_CANDIDATES = int(os.environ.get("NEMOCHONK_SAMPLER_CANDIDATES", "32"))
 class QB2Sampling(TTSampling):
     """Common top-k/top-p sampler over the four-chip ring (as models/demos/llama31_8b_qb2)."""
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # NEMOCHONK_SAMPLER_TOPK=fused: the per-chip top-32 as one program (sampler_fast.LocalTopK, through
+        # TTSampling.local_topk); opt-in until its device check passes; 32 candidates only
+        from . import sampler_fast
+
+        if sampler_fast.topk_enabled() and self.max_top_k == 32:
+            self.local_topk = sampler_fast.LocalTopK(self.mesh_device)
+
     def enable_device_grammar(self):
         super().enable_device_grammar()
         # the grammar mask as one sparse in-place program (sampler_fast.GrammarMask), default since job gmask;
