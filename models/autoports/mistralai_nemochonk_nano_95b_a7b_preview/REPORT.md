@@ -143,6 +143,14 @@ KL 5.06e-4 vs the 1-token prefill reference, top-1 match, greedy 4/4; 6.216 ms/s
 0.631 (floor 3.925 ms). Interim MQA at the same context: 7.98 ms, KL 3.7e-4. Fused becomes the default wherever the
 decode layout places it (B=1); B=16 falls back to the interim mixer (no placement with 2 experts/bank + MQA rows).
 
+## Served speed with fused MQA (16:40Z, job served_probe1 at 5ce3f695519; B=1 server, fused traced decode, fused MQA)
+128 in / 128 out, 1 user (5 repeats): TTFT 100.1 ms (max 106.5), 6.57 ms/token = **152.2 tok/s/user** (137.0 total).
+Tier: 152.2 / 160 = 95% of the decode ceiling, TTFT 1.18x its 84.8 ms ceiling: COMPLETE. Floors: decode 3.76
+ms/step (share 0.57), TTFT 52.8 ms (share 0.53).
+Cold TTFT (one request each after a same-length warm-up): 2048 tokens 0.401 s, 8192 0.837 s, 32768 3.856 s; decode
+after them 6.79 / 6.84 / 6.95 ms/token. Every new prompt length compiled programs at request time (2-30 s; job
+prefill_len): fix in progress (prefill shape buckets, GDP runtime history, MQA key-length buckets), see Log.
+
 ## Served speed (15:01Z, job served_fused3; B=1 server, fused traced decode with the interim MQA mixer, device sampling)
 128 in / 128 out, 1 user, warm (5 repeats): TTFT 101.0 ms (max 105.0), 8.62 ms/token = 116.0 tok/s/user.
 - Floors: TTFT floor 52.8 ms (128-token prefill = one read of the weights a 128-token chunk touches, 49 ms, plus one
@@ -183,6 +191,12 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 16:25Z: served-speed defect found (job prefill_len): each new prompt length compiled ~85 programs at request time
+  (2048 first 31.5 s, repeat 0.27 s; 2049 13.8 s; 2047 2.3 s). Fixes, all opt-in until checked: prefill rows
+  padded to 17 shape buckets compiled at warm-up (model.PREFILL_BUCKETS, NEMOCHONK_PREFILL_BUCKETS; job prefill_len2);
+  GDP prefill per-n_valid / per-slot slices replaced by runtime-indexed copies (NEMO_GDP_RT_HIST; job gdp_rt); MQA
+  dense prefill key length bucketed so prefix-hit continuations at any start reuse programs (sparse-prefill agent);
+  prefix snapshots through the runtime copy (NEMOCHONK_SNAP_RTCOPY).
 - 15:10Z: device-sampling defect fixed (53733f9ce0c): with top_p = 1.0 the k-th candidate was never drawn (bf16
   cumulative probabilities pass 1.0 early); every device row with top_p 1.0 (incl. the card recipe) was affected.
   top_p >= 1 now means no nucleus cut, as in vLLM (rank 32 drawn 25 times / 24.7 expected; chi2 25.3 on 31 dof).
