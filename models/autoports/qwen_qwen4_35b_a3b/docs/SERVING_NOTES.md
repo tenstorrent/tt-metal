@@ -908,7 +908,12 @@ Setup: root 8aff7cec027, `QWEN4_DECODE_BUCKETS=1,32`, concurrency 2. Run dir: ev
 - Adapter: restores 32 (restores_xblock 28), recompute 0, prefill 81K tokens in 55 s. In 7.8 it was 2.35M tokens in 1231 s.
 
 **The hang:**
-- Request: anko call 14, chatcmpl-bca2a3f3a697c352. It was re-sent after the max_tokens clamp (79,968, so the prompt was 42,912 tokens) and added at 23:19:14Z. Generation dropped to 0 from the 23:19:27Z stats line on. Batch size 1: kombu was in tool time, and the 2 -> 1 switch had happened 36 s earlier with 4.9K tokens decoded fine since.
+- Trigger: a mid-flight 32 -> 1 bucket switch. This corrects a first reading that blamed anko call 14's prefill.
+  - At 23:19:07Z two requests decode on B=32: anko call 13 and kombu call 22, at about 43K.
+  - The last adapter stats line is at 23:19:13.5Z, at step 22800 with buckets {1: 488, 32: 22312}.
+  - At 23:19:14Z anko call 13 ends. kombu continues alone on B=1 after the slot remap plus reload and write_positions.
+  - The next stats line (due 200 steps later) never prints.
+  - anko call 14 (re-sent after the max_tokens clamp: 79,968, so 42,912 prompt tokens) was added at 23:19:14Z but never prefilled.
 - Host (py-spy, /tmp/claude-1000/s/356090432678/scratchpad/ds2_enginecore_stack.txt): EngineCore waits in `Qwen4Decoder.read_tokens` for the device sampler.
 - Device (logs/served_ds2.log.triage, taken by the devjob watchdog while hung): op 155289 (trace id 1, B=1) is RUNNING on both chips; all stuck workers are in `qsa_layer`.
   - ncrisc: `flag_wait` (qsa_layer.cpp:499) / `q4::wait_sem` (common.hpp:111), via att_ncrisc:1079.
