@@ -428,3 +428,12 @@
   Hard case kept (32K tech-report text, out-of-template; rerun on the same root): decode KL 1.67, p95 8.4, top-1
   71.3 % (was 1.78 / 67 % before d7f8ddb0e24); prefill last position KL 7e-5. bf16 HF vs fp32 ref differs as much
   there (see 18:10), so it measures the text, not the port.
+- 21:50 long-context accuracy on the served path **within bounds** (harness agent; clean agentic text = served
+  kombu trajectory, 38,245 tokens, re-encoded = served prompt_tokens; tool output unscored): decode at 32768 (300
+  steps) KL 0.0031 / p95 0.013 / top-1 97.3 %; prefill samples (assistant) KL 0.0090 / p95 0.030 / top-1 97.5 %;
+  short reference 0.0082 / 97.2 %. Tool-output samples (unscored): fp32 itself hits only 35 % → KL 0.44. Tech-report
+  hard case after the chip-1 fix: decode top-1 67 → 71.3 %, KL 1.78 → 1.67 (measures the text; bf16 HF differs as much).
+- 21:50 deepswe-short wall accounted (3695 s): decode 64 % (B=32 trace at 43.8 ms for 2 users → 22.8 tok/s/user;
+  MoE does not honour the active mask, so inactive rows pull ~100 experts into the union → being fixed), prefill
+  33 % of which ~94 % redundant (62 of 79 rows recomputed from 0: adapter's GDN snapshot lookup misses → being fixed),
+  tool/harness < 2 %, host gap 2 %.
