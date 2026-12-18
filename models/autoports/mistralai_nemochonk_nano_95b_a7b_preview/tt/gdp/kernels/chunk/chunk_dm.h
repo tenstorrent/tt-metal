@@ -46,8 +46,8 @@ FORCE_INLINE void read_rows_t(const A& acc, uint32_t tiles_row, uint32_t per, ui
     cb_reserve_back(cb, 3 * per);
     const uint32_t out = get_write_ptr(cb);
     noc_async_read_barrier();
-    for (uint32_t r = 0; r < 96; ++r) {
-        const uint32_t t = r / 3, j = r - 3 * t, ri = r & 31;
+    for (uint32_t r = 0, t = 0, j = 0; r < 96; ++r) {
+        const uint32_t ri = r & 31;
         for (uint32_t ct = 0; ct < per; ++ct) {
             const uint32_t src = scratch + (j * per + ct) * BF, dst = out + ((r >> 5) * per + ct) * BF;
             for (uint32_t half = 0; half < 2; ++half) {
@@ -55,10 +55,15 @@ FORCE_INLINE void read_rows_t(const A& acc, uint32_t tiles_row, uint32_t per, ui
                     src + (((t >> 4) * 2 + half) * 256 + (t & 15) * 16) * 2);
                 volatile tt_l1_ptr uint32_t* dp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
                     dst + (((ri >> 4) * 2 + half) * 256 + (ri & 15) * 16) * 2);
+#pragma GCC unroll 8
                 for (uint32_t w = 0; w < 8; ++w) {
                     dp[w] = sp[w];
                 }
             }
+        }
+        if (++j == 3) {
+            j = 0;
+            ++t;
         }
     }
     cb_push_back(cb, 3 * per);
@@ -92,44 +97,79 @@ FORCE_INLINE void cum_decay(uint32_t g_l1, uint32_t h, uint32_t* G) {
         G[t] = as_u(static_cast<float>(acc));
     }
 }
-// tile with element (r, c) = f(r, c)
-template <typename F>
-FORCE_INLINE void fill_tile(uint32_t l1, F f) {
+// tile with every element of row r = rv[r] (column broadcast)
+FORCE_INLINE void fill_rows(uint32_t l1, const uint32_t* rv) {
     volatile tt_l1_ptr uint32_t* o = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1);
     for (uint32_t r = 0; r < 32; ++r) {
-        for (uint32_t c = 0; c < 32; ++c) {
-            o[tix(r, c)] = f(r, c);
+        const uint32_t u = rv[r];
+        volatile tt_l1_ptr uint32_t* p0 = o + (r >> 4) * 512 + (r & 15) * 16;  // faces (r/16)*2 + 0, 1
+        for (uint32_t c = 0; c < 16; ++c) {
+            p0[c] = u;
+            p0[256 + c] = u;
+        }
+    }
+}
+// tile with every row = cv (row broadcast)
+FORCE_INLINE void fill_cols(uint32_t l1, const uint32_t* cv) {
+    volatile tt_l1_ptr uint32_t* o = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1);
+    for (uint32_t r = 0; r < 32; ++r) {
+        volatile tt_l1_ptr uint32_t* p0 = o + (r >> 4) * 512 + (r & 15) * 16;
+        for (uint32_t c = 0; c < 16; ++c) {
+            p0[c] = cv[c];
+            p0[256 + c] = cv[16 + c];
         }
     }
 }
 // p1 (chunk_cbs.h GX_*): GC_i[x, *] = G of row 32 i + x (token (32 i + x) / 3), GR_s[*, c] = G of row 32 s + c, GL
 FORCE_INLINE void gate_tiles_p1(uint32_t g_l1, uint32_t h, uint32_t out) {
-    uint32_t G[32];
+    uint32_t G[32], v[32];
     cum_decay(g_l1, h, G);
     for (uint32_t i = 0; i < 3; ++i) {
-        fill_tile(out + (gcb::GX_GC + i) * FP, [&](uint32_t r, uint32_t) { return G[(32 * i + r) / 3]; });
-        fill_tile(out + (gcb::GX_GR + i) * FP, [&](uint32_t, uint32_t c) { return G[(32 * i + c) / 3]; });
+        for (uint32_t x = 0, r = 32 * i, t = r / 3, j = r - 3 * t; x < 32; ++x) {
+            v[x] = G[t];
+            if (++j == 3) {
+                j = 0;
+                ++t;
+            }
+        }
+        fill_rows(out + (gcb::GX_GC + i) * FP, v);
+        fill_cols(out + (gcb::GX_GR + i) * FP, v);
     }
-    fill_tile(out + gcb::GX_GL * FP, [&](uint32_t, uint32_t) { return G[31]; });
+    for (uint32_t x = 0; x < 32; ++x) {
+        v[x] = G[31];
+    }
+    fill_rows(out + gcb::GX_GL * FP, v);
 }
 // p3: GCt[t, *] = G_t, GR_s[*, c] = G of row 32 s + c
 FORCE_INLINE void gate_tiles_p3(uint32_t g_l1, uint32_t h, uint32_t out) {
-    uint32_t G[32];
+    uint32_t G[32], v[32];
     cum_decay(g_l1, h, G);
-    fill_tile(out + gcb::GX3_GC * FP, [&](uint32_t r, uint32_t) { return G[r]; });
+    fill_rows(out + gcb::GX3_GC * FP, G);
     for (uint32_t s = 0; s < 3; ++s) {
-        fill_tile(out + (gcb::GX3_GR + s) * FP, [&](uint32_t, uint32_t c) { return G[(32 * s + c) / 3]; });
+        for (uint32_t x = 0, r = 32 * s, t = r / 3, j = r - 3 * t; x < 32; ++x) {
+            v[x] = G[t];
+            if (++j == 3) {
+                j = 0;
+                ++t;
+            }
+        }
+        fill_cols(out + (gcb::GX3_GR + s) * FP, v);
     }
 }
 // beta tile (fp32, L1) -> 3 tiles B_i[x, *] = beta of row r = 32 i + x (token r / 3, sub-step r % 3: column
 // 8 + 6 j + h), rounded to the nearest tf32 (srcA / srcB operands: exact after the unpacker's truncation)
 FORCE_INLINE void beta_tiles(uint32_t b_l1, uint32_t h, uint32_t out) {
     volatile tt_l1_ptr uint32_t* b = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(b_l1);
+    uint32_t v[32];
     for (uint32_t i = 0; i < 3; ++i) {
-        fill_tile(out + i * FP, [&](uint32_t x, uint32_t) {
-            const uint32_t r = 32 * i + x, t = r / 3, j = r - 3 * t;
-            return (b[tix(t, 8 + 6 * j + h)] + 0x1000u) & 0xFFFFE000u;
-        });
+        for (uint32_t x = 0, r = 32 * i, t = r / 3, j = r - 3 * t; x < 32; ++x) {
+            v[x] = (b[tix(t, 8 + 6 * j + h)] + 0x1000u) & 0xFFFFE000u;
+            if (++j == 3) {
+                j = 0;
+                ++t;
+            }
+        }
+        fill_rows(out + i * FP, v);
     }
 }
 }  // namespace gcd
