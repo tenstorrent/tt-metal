@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Optional idle admission hint shared by one local API server and engine."""
+
+import mmap
+import os
+
+
+def counter(writable=False):
+    access = mmap.ACCESS_WRITE if writable else mmap.ACCESS_READ
+    with open(os.environ["NEMO_BURST_HINT"], "r+b" if writable else "rb") as fp:
+        return mmap.mmap(fp.fileno(), 1, access=access)
+
+
+class PendingReplies:
+    """Publish one byte counting concurrent POSTs before their first output.
+
+    This is a hint only. No request data or IDs pass between processes.
+    A stale count can at most trigger a bounded extra admission window.
+    """
+
+    def __init__(self, app):
+        self.app = app
+        self.hint = counter(writable=True)
+        self.pending = 0
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope["type"] != "http"
+            or scope["method"] != "POST"
+            or scope["path"] not in ("/v1/completions", "/v1/chat/completions")
+        ):
+            return await self.app(scope, receive, send)
+
+        self.pending += 1
+        self.hint[0] = min(self.pending, 255)
+        pending = True
+
+        def release():
+            nonlocal pending
+            if pending:
+                pending = False
+                self.pending -= 1
+                self.hint[0] = min(self.pending, 255)
+
+        async def forward(message):
+            if message["type"] == "http.response.body":
+                release()
+            await send(message)
+
+        try:
+            await self.app(scope, receive, forward)
+        finally:
+            release()
+
+
+class BurstWindow:
+    """A single deadline per burst, independent of further arrivals."""
+
+    def __init__(self, width, milliseconds):
+        self.width = width
+        self.limit_ns = milliseconds * 1_000_000
+        self.deadline = None
+
+    def hold(self, now, waiting, concurrent):
+        n = len(waiting)
+        if (
+            0 < n < self.width
+            and max(n, concurrent) >= 2
+            and all(
+                4 < req.num_prompt_tokens <= 128
+                and not req.num_computed_tokens
+                and not req.num_preemptions
+                and req.status.name == "WAITING"
+                for req in waiting
+            )
+        ):
+            if self.deadline is None:
+                self.deadline = now + self.limit_ns
+            if now < self.deadline:
+                return True
+        self.deadline = None
+        return False

@@ -23,6 +23,13 @@ TARGET = f"models.autoports.nemochonk.serving.adapter:{ARCH}"
 
 
 def interleave_options(parser):
+    parser.add_argument(
+        "--coalesce-ms",
+        type=int,
+        default=0,
+        help="At idle, allow up to this many ms to fill a short packed batch when concurrent arrivals are visible.",
+    )
+
     def steps(raw):
         value = int(raw)
         if value < 1:
@@ -105,6 +112,10 @@ def options(argv=None):
         parser.error(
             f"Packed prefill needs at least {args.pack_prefill} users with prefix caching and the stand-in disabled"
         )
+    if not 0 <= args.coalesce_ms <= 20:
+        parser.error("--coalesce-ms must be in [0,20]")
+    if args.coalesce_ms and (not args.pack_prefill or args.chunk < args.pack_prefill * 128):
+        parser.error("--coalesce-ms needs short prompt packing and room for a complete packed batch")
     if args.chunk < args.users:
         parser.error("chunk must cover at least one token per user")
     if args.kv_tokens < args.context:
@@ -257,6 +268,16 @@ def command(args, directory):
         "--additional-config",
         json.dumps({"tt": tt}),
     ]
+    if args.coalesce_ms:
+        hint = view / ".pending"
+        hint.write_bytes(bytes(1))
+        env.update(NEMO_BURST_HINT=str(hint), NEMO_COALESCE_MS=str(args.coalesce_ms))
+        argv += [
+            "--scheduler-cls",
+            "models.autoports.nemochonk.serving.burst_scheduler.BurstScheduler",
+            "--middleware",
+            "models.autoports.nemochonk.serving.burst.PendingReplies",
+        ]
     if args.log_replies:
         env["NEMO_REPLY_DIR"] = str((Path.cwd() / "replies").resolve())
         argv += [

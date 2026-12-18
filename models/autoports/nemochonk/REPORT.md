@@ -1,4 +1,4 @@
-Current item: Measure T4096 expert bandwidth exposure and stalls with 4096-row fp32 trajectories | Started 2026-12-18T15:38:48Z | Next: Prepare long-window rollout and evaluate two-phase decoder | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
+Current item: Test idle burst admission for concurrent short prompts | Started 2026-12-18T15:40:11Z | Next: Benchmark two-phase expert traces and FP32 agreement | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1329,3 +1329,5 @@ At P32768, 1797607711 T4096 suffix ~908 ms vs ~636 ms for the last cold chunk. S
 15:39 UTC. 1797608194 6402bee29b compact T2048 P195773/196608/261923/262144/811008/1046528 exact, 15.462/15.662/18.433/18.683/29.952/34.558 µs/token. At 811008 this synthetic repeated-cache test was 1.7% slower than 1797606493 (29.448). Use real captures at all decision points. 1797608273 6402bee29b B16 split source-only, four/two/three phases L5 613.568/574.171/571.664, L27 609.397/567.686/567.481, L61 602.111/556.714/558.565 µs. All bitwise, but marginal compared with BFP8_B.
 
 T4096 exposure, 0.08 h. Use standalone timing-only suppression on actual 4096-row expert IDs, three layers and full fused checks with no suppression and per-role stall counters. Keep the compile-time prohibition on suppression in integrated layers. Distinguish the standalone estimate from overlap in the full program. Expected weight ceiling ~1 ms standalone at 4096 using prior T2048 extrapolation. At most ~70 µs of this recoverable by sorting one panel at a time, before planner cost.
+
+15:40 UTC. B16 short prompt admission, estimate 0.15 h. Prior 1+15 arrivals cost ~62 ms for the solo and 445–451 ms packed. Permit up to 8 ms coalescing on idle short work only with evidence of concurrent admission. Seek 31 ms mean TTFT reduction, no solo delay, check whole tokens. [Policy details](serving/notes.md). 1797608302 fa4c92be63 early streaming plus blended screening gave 36.081 µs/token at 811008, still slower than 35.318. 1797608352 same commit, 64 senders and four-row publish T384 exact but 2090.262 µs at 32384. Reject both. 1M fp32 at L48 around 15:39 UTC.

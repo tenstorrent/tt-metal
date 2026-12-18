@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise bounded admission without importing the live scheduler."""
+
+import asyncio
+import io
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr
+from enum import Enum, auto
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from . import launch
+from .burst import BurstWindow, PendingReplies, counter
+
+
+def request(length=128, computed=0, preemptions=0, state="WAITING"):
+    return SimpleNamespace(
+        num_prompt_tokens=length,
+        num_computed_tokens=computed,
+        num_preemptions=preemptions,
+        status=SimpleNamespace(name=state),
+    )
+
+
+class Mode(Enum):
+    DEFAULT = auto()
+    DECODE_ONLY = auto()
+    PREFILL_ONLY = auto()
+
+
+class Base:
+    def __init__(self):
+        self.running = []
+        self.kv_holding_waiting = []
+        self.finished_req_ids = set()
+        self._forced_mode = Mode.DEFAULT
+        self._deferred_prefill = None
+        self._unreleased_step = None
+        self.waiting = [request()]
+
+    def set_forced_mode(self, mode):
+        self._forced_mode = mode
+
+    def schedule(self, throttle):
+        return self._forced_mode, throttle
+
+
+class BurstTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.hint = self.root / "hint"
+        self.hint.write_bytes(bytes(1))
+        env = patch.dict(os.environ, NEMO_PACK_PREFILL="16", NEMO_BURST_HINT=str(self.hint), NEMO_COALESCE_MS="5")
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_window(self):
+        burst = BurstWindow(16, 5)
+        for count in (0, 1):
+            self.assertFalse(burst.hold(0, [request()], count))
+        self.assertTrue(burst.hold(1, [request()], 2))
+        self.assertTrue(burst.hold(5000000, [request(5)] * 15, 15))
+        self.assertFalse(burst.hold(5000001, [request()] * 15, 19))
+        self.assertTrue(burst.hold(6000000, [request()] * 2, 0))
+        self.assertFalse(burst.hold(6001000, [request()] * 16, 16))
+        self.assertIsNone(burst.deadline)
+        for req in (request(4), request(129), request(computed=1), request(preemptions=1), request(state="PREEMPTED")):
+            self.assertFalse(burst.hold(7000000, [request(), req], 2))
+
+    def test_counter(self):
+        async def simulate():
+            with counter() as hint:
+
+                async def send(message):
+                    self.assertEqual(hint[0], 2 if message["type"] == "http.response.start" else 1)
+
+                async def app(scope, receive, forward):
+                    if scope.get("path") == "/health":
+                        self.assertEqual(hint[0], 1)
+                    elif receive is None:
+                        self.assertEqual(hint[0], 1)
+                        with self.assertRaises(asyncio.CancelledError):
+                            await handler(scope, "abort", send)
+                        self.assertEqual(hint[0], 1)
+                        await handler(dict(scope, path="/health"), None, send)
+                        await handler(dict(scope, path="/v1/chat/completions"), "reply", send)
+                        self.assertEqual(hint[0], 1)
+                    elif receive == "abort":
+                        self.assertEqual(hint[0], 2)
+                        raise asyncio.CancelledError
+                    else:
+                        await forward(dict(type="http.response.start"))
+                        await forward(dict(type="http.response.body"))
+                        await forward(dict(type="http.response.body"))
+
+                handler = PendingReplies(app)
+                with handler.hint:
+                    await handler(dict(type="http", method="POST", path="/v1/completions"), None, send)
+                    self.assertEqual(hint[0], 0)
+
+        asyncio.run(simulate())
+
+    def test_scheduler(self):
+        fake = SimpleNamespace(TTScheduler=Base, TTSchedulingMode=Mode)
+        spec = spec_from_file_location(__package__ + "._probe", Path(__file__).with_name("burst_scheduler.py"))
+        module = module_from_spec(spec)
+        with patch.dict(sys.modules, {"vllm_tt_plugin.scheduler": fake}):
+            spec.loader.exec_module(module)
+        scheduler = module.BurstScheduler()
+        with scheduler.hint, counter(writable=True) as hint:
+            hint[0] = 1
+            self.assertEqual(scheduler.schedule(), (Mode.DEFAULT, False))
+            hint[0] = 2
+            self.assertEqual(scheduler.schedule(True), (Mode.DECODE_ONLY, True))
+            self.assertEqual(scheduler._forced_mode, Mode.DEFAULT)
+            for field in ("running", "kv_holding_waiting", "finished_req_ids", "_unreleased_step", "_deferred_prefill"):
+                with patch.object(scheduler, field, [request()]):
+                    self.assertEqual(scheduler.schedule(), (Mode.DEFAULT, False))
+            with patch.object(scheduler, "_forced_mode", Mode.PREFILL_ONLY):
+                self.assertEqual(scheduler.schedule(), (Mode.PREFILL_ONLY, False))
+            with patch.object(Base, "schedule", side_effect=ValueError), self.assertRaises(ValueError):
+                scheduler.schedule()
+            self.assertEqual(scheduler._forced_mode, Mode.DEFAULT)
+
+    def test_launch(self):
+        for name in ("params.json", "tekken.json"):
+            (self.root / name).touch()
+        base = ["--path", str(self.root), "--users", "16", "--chunk", "4096", "--pack-prefill", "16", "--log-replies"]
+        for ms in (0, 8):
+            directory = self.root / str(ms)
+            directory.mkdir()
+            extra = ["--coalesce-ms", str(ms)] if ms else []
+            env, argv = launch.command(launch.options(base + extra), directory)
+            self.assertEqual("--scheduler-cls" in argv, bool(ms))
+            self.assertEqual(argv.count("--middleware"), 1 + bool(ms))
+            self.assertEqual("NEMO_BURST_HINT" in env, bool(ms))
+            if ms:
+                self.assertEqual(Path(env["NEMO_BURST_HINT"]).read_bytes(), bytes(1))
+                self.assertEqual(env["NEMO_COALESCE_MS"], str(ms))
+        for extra in (
+            ["--coalesce-ms", "21"],
+            ["--coalesce-ms", "1", "--pack-prefill", "0"],
+            ["--coalesce-ms", "1", "--chunk", "1024", "--no-prefill-4096"],
+        ):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                launch.options(base + extra)

@@ -46,6 +46,8 @@ def flags(args):
         result.append("--prefill-1024")
     if getattr(args, "prefill_4096", None) is not None:
         result.append("--prefill-4096" if args.prefill_4096 else "--no-prefill-4096")
+    if getattr(args, "coalesce_ms", 0):
+        result.extend(["--coalesce-ms", str(args.coalesce_ms)])
     if getattr(args, "interleave", None) is not None:
         result.extend(["--interleave", *map(str, args.interleave)])
     if getattr(args, "device_prefill", None) is not None:
@@ -261,6 +263,8 @@ def run(base, args, stats, ids):
                 **mean,
                 **step_counts(stats, offset),
             )
+            if getattr(args, "coalesce_ms", 0):
+                info["coalesce_ms"] = args.coalesce_ms
             if getattr(args, "prefill_1024", False):
                 info["prefill_1024"] = True
             if getattr(args, "prefill_4096", False):

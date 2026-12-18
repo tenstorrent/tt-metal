@@ -1115,3 +1115,51 @@ one page disables automatic snapshots. Select `--prefix-slots 0` for a
 cold control. Explicit incompatible options still fail launch checks.
 The tests resolve each task's recorded flags through the server CLI
 without starting a server, including old profiles and the 64 MB control.
+
+### Idle short prompt admission window
+
+Estimated 0.15 agent-hours, actual 0.14 including timing analysis and CPU checks.
+The B16-capable 1797605836 server ran one active user. Client / engine TTFT,
+queue, engine prefill and first-to-last generator spans in milliseconds were
+
+| Tokens | Client | Engine | Queue | Engine prefill | Generator |
+| --- | --- | --- | --- | --- | --- |
+| 128 | 66.86 | 64.32 | 0.035 | 62.49 | 60.28 |
+| 4096 | 559.06 | 556.31 | 0.033 | 553.42 | 551.28 |
+| 32768 | 4777.46 | 4770.58 | 0.053 | 4764.22 | 4759.91 |
+
+Seven asynchronous 4096-token submissions overlap 5.90 ms of scheduler gaps.
+Only 17.55 ms lies outside the generator at 32K, compared with 12.56 ms
+in 1797599793. Startup took 21.51 s including 21.33 s of compilation.
+Trace use including prefill at B1 was 146,808,832 B, then 149,766,144 /
+153,051,136 / 157,122,560 / 162,373,632 B after B2 / B4 / B8 / B16.
+29,646,848 B of trace and 1,136,953,344 B of ordinary DRAM remained.
+1797605713 without packing captured 74,948,608 B with a different KV pool.
+
+For 16 cold simultaneous 32K / 128 requests an eight-chunk projection
+uses the measured 4759.91 ms/user, chunk weights from 1797607711, 103 ms
+initial admission and 12.2 ms/switch inferred from 1797585963, and decode
+buckets 7.85 / 11 / 12.5 / 16.2 / 22 ms. Estimated wall / mean TTFT /
+maximum decode interruption in seconds are 80.57 / 41.38 / 1.26 for
+the current 2p1d, 79.81 / 40.97 / 2.47 for 4p1d, 80.20 / 41.20 / 2.47
+for 4p2d and 82.08 / 42.20 / 0.66 for 1p1d. The small projected wall
+gain from four consecutive prefills would nearly double decode pauses.
+
+Short B16 waves in 1797600512, 1797602098 and 1797604014 split six times
+as 1 + 15 and once as 2 + 14. One-row prefill took 59–65 ms, 15 packed
+rows 445–451 ms. A full group could save roughly 55–60 ms of wall time
+and 31 ms of mean TTFT if arrivals overlap at the API before scheduling.
+The first user trades its ~60 ms prefill for the full group duration.
+
+Use `serving.check_packed --pack-prefill 16 --chunk 4096 --prefill-4096
+--coalesce-ms 8` to compare greedy and seeded IDs with cold serial requests
+and time B1/B16. Default zero retains the plugin's scheduler. With packing
+and sufficient token budget a model-local scheduler can defer a fresh
+short wave until width or a single deadline, polled by the engine loop.
+A byte in the private launcher directory counts concurrent completion POSTs
+before first response body. Singletons have no intentional delay. If the
+next POST arrives too late to be visible there is no gain. Active work,
+cleanup, forced modes, preempted and partial requests bypass the window.
+The hint never controls queue ordering, token counts or KV ownership.
+CPU tests cover prompt boundaries, cancellation, deadline, forced mode
+restoration and CLI gating. Device replay and timing are still required.
