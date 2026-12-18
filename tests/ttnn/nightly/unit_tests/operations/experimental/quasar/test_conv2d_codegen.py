@@ -636,6 +636,28 @@ CASES = {
         _resnet(28, 28, 128, 512, (1, 1), activation=None, **_model_input(416, cores=32, act_block_h_override=0)),
         "Lanes",
     ),
+    # The 1x1 at stride 2 beside the first block of layers 2 and 3 (the downsample) as the model's graph makes it: on
+    # the block's residual in tile layout, in the shards the layer before leaves it in (layer 1's 32 shards of 49
+    # tile-rows; layer 2's 31 shards of 13, the last of them holding two), which the call frees; layer 3's with the
+    # resharding its Conv2dConfig asks for. Their output is in other shards than their input, so a LanesPlan takes
+    # them at stride 2: it gathers each core's sticks from the cores that hold them.
+    "resnet50_layer2_m1_downsample_b16_model": (
+        _resnet(56, 56, 256, 512, (1, 1), (2, 2), activation=None, **_model_input(1568)),
+        "Lanes",
+    ),
+    "resnet50_layer3_m1_downsample_b16_model": (
+        _resnet(
+            28,
+            28,
+            512,
+            1024,
+            (1, 1),
+            (2, 2),
+            activation=None,
+            **{**_model_input(416), "reshard_if_not_optimal": True},
+        ),
+        "Lanes",
+    ),
     "yolov8l_3x3_256_256_80": (_yolo(80, 256, 256, 3), "Planes"),
     "yolov8l_3x3_256_64_80": (_yolo(80, 256, 64, 3), "Planes"),
     "yolov8l_3x3_256_256_40": (_yolo(40, 256, 256, 3), "Planes"),
@@ -879,6 +901,15 @@ SHAPE_CASES = {
             weight_scale=N_GROUPS_WEIGHT_SCALE,
             **_model_input(896, act_block_h_override=0),
             **KEPT_RESIDUAL,
+        ),
+        "Lanes",
+    ),
+    # LANES at stride 2 on an input cut that is not related to the output's: 16 shards of 26 tile-rows, where the
+    # plan's cores are the native op's shards of the output (25 of 4 tile-rows) and its store is more than half a
+    # core's L1.
+    "lanes_s2_1x1_512_1024_28_b16_16x26": (
+        _resnet(
+            28, 28, 512, 1024, (1, 1), (2, 2), activation=None, **{**_model_input(832), "reshard_if_not_optimal": True}
         ),
         "Lanes",
     ),
@@ -1212,6 +1243,8 @@ CACHE_CASES = [
     "resnet50_layer4_m1_conv1_b16_model",  # the spread with two spread groups of 32 K tiles
     "lanes_1x1_256_256_14_b16_tiled",  # LANES with one stream
     "resnet50_layer1_conv1_b16_model_native",  # LANES with parts of both banks' tiles
+    # LANES at stride 2: the second call's sources and holders take their own nonce in their READY and PROGRESS words
+    "resnet50_layer3_m1_downsample_b16_model",
 ]
 
 
@@ -1292,6 +1325,9 @@ REPEATED_CASES = [
     # PADGRID with the row pass: the ready words of the call before lie where this call's do, with its nonce
     "resnet50_layer3_conv2_b16_model",
     "resnet50_layer2_conv2_b16_model_31x13",
+    # LANES at stride 2: the READY and PROGRESS words, the export rows and the band of the call before lie where
+    # this call's do
+    "resnet50_layer3_m1_downsample_b16_model",
 ]
 
 
@@ -1427,7 +1463,50 @@ def test_output_shards_are_the_native_ops(device, name):
     assert tensor == native_tensor, (tensor, native_tensor)
 
 
+# The LANES cases at stride 2: the plan's cores are the native op's shards of the output, whatever the input's are.
+LANES_STRIDED = (
+    "resnet50_layer2_m1_downsample_b16_model",
+    "resnet50_layer3_m1_downsample_b16_model",
+    "lanes_s2_1x1_512_1024_28_b16_16x26",
+)
 LANES_CASES = [name for name in ROUTED_CASES if ALL_CASES[name][1] == "Lanes"]
+
+
+@quasar_only
+@pytest.mark.parametrize("name", LANES_CASES)
+def test_lanes_packs_into_the_native_ops_shards(device, name):
+    """A LanesPlan packs the output on its input's shards, which are the shards the native op returns the output in
+    (the route gives a call on other shards no LanesPlan): the call runs one program, the plan's, and returns what its
+    clusters packed. At stride 2 (LANES_STRIDED) the plan packs on the native op's shards of the output, which the
+    route states."""
+    skip_unless_device_of(name)
+    arguments, *_ = build(name, device)
+    route = codegen_route(**query_arguments(arguments))
+    input_shards = arguments["input_tensor"].memory_config().shard_spec
+    shard_rows = input_shards.shape[0]
+    # (the input's shards with rows: a core of its grid past them holds none)
+    cores = min(input_shards.grid.num_cores(), -(-arguments["input_tensor"].shape[2] // shard_rows))
+    # (the count is of this call's programs alone, whatever ran on the device before; and nothing of the call stays
+    # allocated behind the test, whatever it finds)
+    device.clear_program_cache()
+    made = []
+    try:
+        assert route["design"] == "LanesPlan", route
+        assert name not in LANES_STRIDED or route["strided"], route
+        output, _, prepared = ttnn.experimental.quasar.conv2d(**arguments)
+        made = [output, *prepared]
+        programs = device.num_program_cache_entries()
+        config = output.memory_config()
+    finally:
+        free_input(arguments)
+        for t in made:
+            ttnn.deallocate(t)
+    assert programs == 1, programs
+    if name in LANES_STRIDED:
+        assert config == route["native_output_memory_config"], (config, route["native_output_memory_config"])
+    else:
+        packed = (config.shard_spec.grid.num_cores(), config.shard_spec.shape[0])
+        assert packed == (cores, shard_rows), (packed, cores, shard_rows)
 
 
 # The base design's and NEO_CHANNELS' calls whose clusters pack other shards than the native op returns the output in:
@@ -1505,6 +1584,7 @@ NATIVE_GRID_CASES = {
     "strided_3x3_resharded": _resnet(
         28, 28, 256, 256, (3, 3), (2, 2), (1, 1), **{**_model_input(416, cores=32), "reshard_if_not_optimal": True}
     ),
+    "strided_1x1": CASES["resnet50_layer2_m1_downsample_b16_model"][0],
     "strided_1x1_resharded": _resnet(
         28,
         28,
@@ -1535,11 +1615,12 @@ def test_native_output_memory_config_is_the_native_ops(device, name):
     assert stated == native, (stated, native)
 
 
-# Calls on an input in tile layout that keeps the image's shape, [N, H, W, C], height-sharded in L1: such a tensor pads
-# every image row to whole tiles, so that with a W that is not whole tiles its tile-rows are not the call's rows back to
-# back. (N, H, W, C_in, C_out, kernel, stride, the input's cores, their rows of the padded tensor, the design that takes
-# the call.) The base design's reader steps by the padded row; a matrix product is the LanesPlan's only where the rows
-# are not padded.
+# Calls on an input in tile layout that keeps the image's shape, [N, H, W, C], height-sharded in L1: such a tensor
+# pads every image row to whole tiles, so that with a W that is not whole tiles its tile-rows are not the call's rows
+# back to back. (N, H, W, C_in, C_out, kernel, stride, the input's cores, their rows of the padded tensor, the design
+# that takes the call.) The base design's reader steps by the padded row; a matrix product and a 1x1 at stride 2 are
+# the LanesPlan's only where the rows are not padded, and no plan at stride 2 takes a call on padded rows (it takes a
+# tile-row for 32 sticks).
 IMAGE_ROWS_CASES = {
     "1x1_w14": (16, 14, 14, 64, 64, 1, 1, 32, 224, "Plan"),
     "1x1_w14_8_shards": (16, 14, 14, 64, 64, 1, 1, 8, 896, "Plan"),
@@ -1548,7 +1629,7 @@ IMAGE_ROWS_CASES = {
     "3x3_w14": (16, 14, 14, 64, 64, 3, 1, 32, 224, "Plan"),
     "3x3s2_w14": (16, 14, 14, 64, 64, 3, 2, 32, 224, "Plan"),
     "1x1_w32": (4, 8, 32, 64, 64, 1, 1, 8, 128, "LanesPlan"),
-    "1x1s2_w32": (4, 8, 32, 64, 128, 1, 2, 8, 128, "Plan"),
+    "1x1s2_w32": (4, 8, 32, 64, 128, 1, 2, 8, 128, "LanesPlan"),
 }
 
 
@@ -2066,6 +2147,7 @@ UNDER_L1_CASES = [
     ("neo_channels_one_pass_5_rows", False),
     ("resnet50_layer3_conv1_b16_model", False),  # LANES with two lanes
     ("lanes_1x1_256_256_14_b16_tiled", False),  # LANES with one stream
+    ("resnet50_layer3_m1_downsample_b16_model", False),  # LANES at stride 2
 ]
 
 
@@ -2186,6 +2268,7 @@ def test_lanes_reads_a_row_major_input_in_shards_of_whole_tile_rows(device, name
     "name",
     [
         "resnet50_layer4_conv3_b16_model",  # the largest store of the cases: most of a core's L1
+        "lanes_s2_1x1_512_1024_28_b16_16x26",  # LANES at stride 2: the store with its export rows and band
     ],
 )
 def test_lanes_call_without_room_for_its_store(device, name):
@@ -2310,8 +2393,8 @@ def test_call_with_a_kept_weight_under_a_tensor_in_l1(device, expect_error, name
 # a channel's ones, exactly where the inputs are whole numbers above zero and the sum is 255 at most.
 
 # Every case of the LanesPlan (LANES_CASES: one stream and two lanes from one sender, with the spread and without, a
-# tiled input and a row-major one), and of every other design one case at least in each of the forms its plan tells
-# apart (EXPECTED_PLANS), the smaller calls of a form where it has several.
+# tiled input and a row-major one, at stride 1 and at stride 2 with a 1x1 window), and of every other design one case at
+# least in each of the forms its plan tells apart (EXPECTED_PLANS), the smaller calls of a form where it has several.
 EXACT_CASES = LANES_CASES + [
     # PADGRID with the row pass (a tiled input): one pass a NEO (STAIR), and in blocks two, two on a grid whose last
     # core is empty, and four; on the merge gate's device.
@@ -2575,6 +2658,42 @@ def test_routed_call_gives_the_inputs_its_weight_selects(device, name):
     assert_every_value(
         got, expected, lambda position, channel: term_at_fault(arguments, x, weight, got, expected, position, channel)
     )
+
+
+# A 1x1 window at stride 2 whose input's channel tiles are no whole units of the pass that the plans at stride 2 start
+# with: the engines of a core that holds a shard copy them in units of eight (half of DEST), and ten or twelve channel
+# tiles are neither one unit nor whole units. The calls are layer 4's downsample with such an input: asked for height
+# shards the LanesPlan's rule at stride 2 meets them. (C_in, C_out, the call asks for height shards.)
+PASS_UNIT_CASES = {
+    "320_height": (320, 512, True),
+    "384_height": (384, 512, True),
+    "320": (320, 512, False),
+    "384": (384, 2048, False),
+}
+
+
+@quasar_only
+@pytest.mark.parametrize("name", list(PASS_UNIT_CASES))
+def test_stride_2_plans_leave_channel_tiles_that_are_no_whole_pass_units(device, name):
+    """Neither plan at stride 2 has a kernel for an input whose channel tiles are no whole units of its pass (the
+    kernel does not build). The route gives such a call to another design or to the native op, and the call gives the
+    convolution."""
+    if on_grid_device():
+        pytest.skip("runs on the full device")
+    c_in, c_out, height = PASS_UNIT_CASES[name]
+    asked = dict(reshard_if_not_optimal=True) if height else dict(shard_layout=None)
+    builder = _resnet(14, 14, c_in, c_out, (1, 1), (2, 2), activation=None, **{**_model_input(128), **asked})
+    arguments, x, weight, bias = builder(device)
+    arguments["compute_config"] = device_config(device, arguments["compute_config"])
+    route = dict(codegen_route(**query_arguments(arguments)))
+    assert route["design"] not in ("LanesPlan", "ColumnsPlan"), route
+    output, _, prepared = ttnn.experimental.quasar.conv2d(**arguments)
+    expected = expected_of(arguments, x, weight, bias)
+    got = ttnn.to_torch(output).double().reshape(expected.shape)
+    free_input(arguments)
+    for t in (output, *prepared):
+        ttnn.deallocate(t)
+    assert pcc(got, expected) >= MIN_PCC and relative_rms(got, expected) <= MAX_RELATIVE_RMS, route
 
 
 # --- The plan the codegen route decides for each case (the models' calls, the merge gate's and SHAPE_CASES): its
@@ -3009,6 +3128,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 1568,
+        "rows": 49,
         "mode": "one_stream",
         "groups": 1,
         "part_tiles": 4,
@@ -3096,6 +3216,72 @@ EXPECTED_PLANS = {
         "block_late_round": 2,
         "head_wave": True,
         "row_pass": True,
+    },
+    "resnet50_layer2_m1_downsample_b16_model": {
+        "design": "LanesPlan",
+        "g_m": 31,
+        "g_n": 1,
+        "rounds_per_group": 13,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 1568,
+        "rows": 13,
+        "strided": True,
+        "export_rows": 800,
+        "mode": "one_stream",
+        "groups": 2,
+        "part_tiles": 4,
+        "part_banks": 1,
+        "store_tiles": 491,
+        "read_window": 5,
+        "send_window": 4,
+    },
+    "resnet50_layer3_m1_downsample_b16_model": {
+        "design": "LanesPlan",
+        "g_m": 25,
+        "g_n": 1,
+        "rounds_per_group": 4,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 416,
+        "rows": 4,
+        "strided": True,
+        "export_rows": 224,
+        "mode": "one_sender",
+        "groups": 4,
+        "part_tiles": 4,
+        "part_banks": 1,
+        "store_tiles": 868,
+        "read_window": 6,
+        "send_window": 4,
+    },
+    "lanes_s2_1x1_512_1024_28_b16_16x26": {
+        "design": "LanesPlan",
+        "g_m": 25,
+        "g_n": 1,
+        "rounds_per_group": 4,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 832,
+        "rows": 4,
+        "strided": True,
+        "export_rows": 416,
+        "mode": "one_sender",
+        "groups": 4,
+        "part_tiles": 4,
+        "part_banks": 1,
+        "store_tiles": 964,
+        "read_window": 6,
+        "send_window": 4,
     },
     "resnet50_layer3_conv2_b16_model": {
         "design": "PadPlan",
@@ -3201,6 +3387,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 128,
+        "rows": 4,
         "mode": "one_sender",
         "groups": 1,
         "part_tiles": 4,
@@ -3222,6 +3409,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 128,
+        "rows": 4,
         "mode": "one_sender",
         "groups": 4,
         "part_tiles": 4,
@@ -3244,6 +3432,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 1568,
+        "rows": 49,
         "mode": "one_stream",
         "groups": 1,
         "part_tiles": 2,
@@ -3265,6 +3454,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 1568,
+        "rows": 49,
         "mode": "one_stream",
         "groups": 1,
         "part_tiles": 4,
@@ -3286,6 +3476,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 416,
+        "rows": 13,
         "mode": "one_stream",
         "groups": 2,
         "part_tiles": 4,
@@ -4161,6 +4352,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 224,
+        "rows": 7,
         "mode": "one_stream",
         "groups": 4,
         "part_tiles": 4,
@@ -4182,6 +4374,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 128,
+        "rows": 4,
         "mode": "one_sender",
         "groups": 1,
         "part_tiles": 4,
@@ -4705,6 +4898,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 32,
+        "rows": 1,
         "mode": "one_stream",
         "groups": 1,
         "part_tiles": 4,
@@ -4726,6 +4920,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 192,
+        "rows": 6,
         "mode": "one_stream",
         "groups": 1,
         "part_tiles": 4,
@@ -4751,6 +4946,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 896,
+        "rows": 28,
         "mode": "one_stream",
         "groups": 1,
         "part_tiles": 4,
@@ -4772,6 +4968,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 128,
+        "rows": 4,
         "mode": "one_sender",
         "groups": 2,
         "part_tiles": 4,
@@ -4794,6 +4991,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 32,
+        "rows": 1,
         "mode": "one_sender",
         "groups": 2,
         "part_tiles": 4,
@@ -4816,6 +5014,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 32,
+        "rows": 1,
         "mode": "one_sender",
         "groups": 8,
         "part_tiles": 4,
@@ -4838,6 +5037,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 1568,
+        "rows": 49,
         "mode": "one_stream",
         "groups": 1,
         "part_tiles": 2,
@@ -4859,6 +5059,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 1568,
+        "rows": 49,
         "mode": "one_stream",
         "groups": 1,
         "part_tiles": 4,
@@ -4880,6 +5081,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 1568,
+        "rows": 49,
         "mode": "one_stream",
         "groups": 1,
         "part_tiles": 4,
@@ -4901,6 +5103,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 416,
+        "rows": 13,
         "mode": "one_stream",
         "groups": 1,
         "part_tiles": 4,
@@ -4922,6 +5125,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 416,
+        "rows": 13,
         "mode": "one_stream",
         "groups": 2,
         "part_tiles": 4,
@@ -4943,6 +5147,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 416,
+        "rows": 13,
         "mode": "one_stream",
         "groups": 1,
         "part_tiles": 4,

@@ -777,6 +777,15 @@ PlanInputs plan_inputs_of(const Conv2dCall& c) {
     inputs.input_freed = c.conv_config && c.conv_config->deallocate_activation && input_in_l1(c);
     const std::optional<tt::tt_metal::MemoryConfig> native = native_output_memory_config_of(c);
     const bool native_shards = native.has_value() && native->shard_spec().has_value();
+    // The LanesPlan at stride 2 packs the output into the native op's shards: their cores and tile-rows (no tile-rows
+    // where the shards are not whole ones).
+    if (!inputs.host && input_in_l1(c) && native_shards) {
+        for (const auto& core : shard_cores(*native->shard_spec())) {
+            inputs.native_out_cores.emplace_back(static_cast<i64>(core.x), static_cast<i64>(core.y));
+        }
+        const i64 shard_rows = static_cast<i64>(native->shard_spec()->shape[0]);
+        inputs.native_out_rows = shard_rows % kTile == 0 ? shard_rows / kTile : 0;
+    }
     // The native op's shards as every geometry of the call states them (Geometry::native_out_rows): height shards of
     // whole tile-rows in L1 on the grid's first cores, row by row.
     if (native_shards && native->memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&

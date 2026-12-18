@@ -113,10 +113,23 @@ struct Conv2dCodegenLanesProgramFactory {
         const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
 };
 
-// What the factories of the plans that keep a store share (conv2d_codegen_lanes.cpp): a value as a kernel's 32-bit
-// argument, a kernel's named compile-time arguments, its tensor bindings and the tensors of a launch. Defined here
-// once: the files are sources of one library built in unity batches, where a name that two of them defined would be
-// defined twice in a batch that holds both.
+// The Metal 2.0 program of a LanesPlan call at stride 2 (the engines copy the kept sticks of a tiled
+// input into planes, the cores that compute gather their rows of them, then the lanes' loop): its kernels, arguments
+// and cores (conv2d_codegen_lanes_s2.cpp). The nonce is renewed on every launch, as the LanesPlan's.
+struct Conv2dCodegenLanesS2ProgramFactory {
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+        const Conv2dCodegenParams& params, const Conv2dCodegenInputs& inputs, Tensor& output);
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+        const Conv2dCodegenParams& params,
+        const Conv2dCodegenInputs& inputs,
+        Tensor& output,
+        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
+};
+
+// What the factories of the plans that keep a store share (conv2d_codegen_lanes.cpp, conv2d_codegen_lanes_s2.cpp): a
+// value as a kernel's 32-bit argument, a kernel's named compile-time arguments, its tensor bindings and the tensors of
+// a launch. Defined here once: the files are sources of one library built in unity batches, where a name that two of
+// them defined would be defined twice in a batch that holds both.
 namespace conv2d_codegen_kernel_args {
 
 inline std::uint32_t u32_arg(std::int64_t value) {
@@ -168,5 +181,15 @@ inline tt::tt_metal::ProgramRunArgs cache_hit_run_args(
 }
 
 }  // namespace conv2d_codegen_kernel_args
+
+// What the factories at stride 2 share beside (conv2d_codegen_lanes_s2.cpp): where their kernels' sources lie and the
+// id of their compute kernel.
+namespace conv2d_codegen_s2 {
+
+inline constexpr const char* kS2KernelDir =
+    "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/";
+inline constexpr const char* kS2Compute = "compute";
+
+}  // namespace conv2d_codegen_s2
 
 }  // namespace ttnn::prim

@@ -359,5 +359,10 @@ inline void read_more(uint32_t more, [[maybe_unused]] uint32_t bytes, SrcOf&& sr
 #endif
 }
 
+// The NoC coordinates a kernel gets as one argument: x << 16 | y.
+inline uint64_t noc_address(uint32_t xy, uint32_t l1_addr) {
+    return get_noc_addr(xy >> 16, xy & 0xffff, l1_addr, noc_index);
+}
+
 }  // namespace lanes
 #endif

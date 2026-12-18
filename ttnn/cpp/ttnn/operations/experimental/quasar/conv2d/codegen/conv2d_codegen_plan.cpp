@@ -1423,6 +1423,10 @@ LimitTerms Plan::limit_terms() const {
             return terms;
         }
         case PlanKind::Lanes: {
+            // A LanesPlan is not ranked against the other plans (lanes_choice takes its one form): its engines' term
+            // and its lanes' parts only.
+            terms.engine =
+                static_cast<double>(lanes_holder_rows() * g.n_t() * g.k_t()) / static_cast<double>(C()) * kWMmSnake;
             terms.part = static_cast<double>(g.k_t() * g.n_t()) * kWDramPart;
             return terms;
         }
@@ -3489,14 +3493,113 @@ std::optional<Plan> lanes_choice(const Geometry& geo, const PlanInputs& inputs) 
     return plan;
 }
 
+// Whether the pass of the plans at stride 2 takes the input's channel tiles: the engines of a core that holds a shard
+// copy them in units of half of DEST (device/kernels_codegen/conv2d_s2_pass.hpp, which the LanesPlan's compute kernels
+// at stride 2 run), so a tile-row of the input is one unit or whole units.
+bool pass_units_are_whole(const Geometry& geo) {
+    return geo.c_in_t() <= kColumnsPassUnitTiles || geo.c_in_t() % kColumnsPassUnitTiles == 0;
+}
+
+}  // namespace
+
+namespace {
+
+// What keeps a call from the LanesPlan at stride 2: a 1x1 window without padding or a 3x3 window with a
+// padding of 1, at stride 2 on even image sides, with a bias and bfloat16 operands on whole channel tiles; its input on
+// the device in tile layout in L1, height-sharded in shards of whole tile-rows on the grid's first cores in row-major
+// order; its output asked height-sharded, and returned by the native op in shards of whole tile-rows on the grid's
+// first cores in row-major order: the plan packs into exactly those. The output's channel tiles as the LanesPlan takes
+// them; the input's in whole units of the pass; the lanes' grid.
+bool lanes_s2_reason(const Geometry& geo, const PlanInputs& inputs) {
+    if (inputs.host || inputs.request != OutputRequest::Height || inputs.out_dram) {
+        return true;
+    }
+    const bool point = geo.kh == 1 && geo.kw == 1 && !geo.pt && !geo.pb && !geo.pl && !geo.pr;
+    const bool window = geo.kh == 3 && geo.kw == 3 && geo.pt == 1 && geo.pb == 1 && geo.pl == 1 && geo.pr == 1;
+    if ((!point && !window) || geo.sh != 2 || geo.sw != 2 || geo.h % 2 || geo.w % 2) {
+        return true;
+    }
+    // (a tiled tensor that keeps the image's [N, H, W, C] shape pads every image row to whole tiles, and its
+    // tile-rows are then not the call's sticks back to back, which the pass and the gather take them for)
+    if (!geo.tiled || geo.source != Source::Shard || geo.c_in % kTile || geo.in_w_stride != geo.w) {
+        return true;
+    }
+    if (!geo.has_bias || geo.fp32_dest_acc_en || !inputs.weight_bf16 || geo.elem_bytes != 2) {
+        return true;
+    }
+    if (geo.n_t() % (kLanes * kLanesPartTiles) && geo.n_t() != kLanesPartTiles && geo.n_t() != kLanesNeoChannelTiles) {
+        return true;
+    }
+    if (!pass_units_are_whole(geo)) {
+        return true;
+    }
+    if (geo.in_shard_rows % kTile || geo.in_shard_rows < kTile || geo.in_shard_cores.empty()) {
+        return true;
+    }
+    if (inputs.grid_x != kLanesGridX || inputs.grid_y != kLanesGridY) {
+        return true;
+    }
+    const auto row_walk = [](const std::vector<std::pair<i64, i64>>& cores) {
+        for (std::size_t m = 0; m < cores.size(); ++m) {
+            const i64 at = static_cast<i64>(m);
+            if (cores[m] != std::pair<i64, i64>{at % kLanesGridX, at / kLanesGridX}) {
+                return false;
+            }
+        }
+        return !cores.empty() && cores.size() <= static_cast<std::size_t>(kLanesGridX * kLanesGridY);
+    };
+    if (!row_walk(geo.in_shard_cores) || !row_walk(inputs.native_out_cores) || inputs.native_out_rows < 1) {
+        return true;
+    }
+    // every stick lies in a shard, every tile-row of the output in a shard
+    if (static_cast<i64>(geo.in_shard_cores.size()) * geo.in_shard_rows < geo.n * geo.h * geo.w ||
+        static_cast<i64>(inputs.native_out_cores.size()) * inputs.native_out_rows < geo.m_t()) {
+        return true;
+    }
+    return false;
+}
+
+std::optional<Plan> lanes_s2_choice(const Geometry& geo, const PlanInputs& inputs) {
+    if (lanes_s2_reason(geo, inputs) || geo.kh != 1) {
+        return std::nullopt;
+    }
+    Plan plan;
+    plan.kind = PlanKind::Lanes;
+    plan.geo = geo;
+    plan.lanes_strided = true;
+    plan.lanes_out_rows = inputs.native_out_rows;
+    plan.lanes_out_cores = inputs.native_out_cores;
+    plan.g_m = ceil_div(geo.m_t(), plan.lanes_out_rows);  // the cores that compute: those with tile-rows
+    plan.g_n = 1;
+    plan.rounds_per_group = plan.lanes_out_rows;
+    plan.m_b = 1;
+    plan.weight_mcast = true;
+    plan.grid_x = inputs.grid_x;
+    // The mode as lanes_choice takes it, on the tile-rows of a core that computes.
+    const bool seats = plan.g_m <= (kLanesGridY - 1) * kLanesGridX + 1;
+    const bool one_stream = plan.lanes_out_rows > kLanesMostRows || !seats || plan.lanes_part_banks() != 1;
+    plan.lanes_mode = one_stream ? LanesMode::OneStream : LanesMode::OneSender;
+    plan.lanes_read_window = plan.lanes_mode == LanesMode::OneSender ? kLanesOneSenderReadWindow : kLanesReadWindow;
+    plan.lanes_send_window = kLanesLoneSendWindow;
+    if (plan.lanes_slots() >= 0xFF) {
+        return std::nullopt;
+    }
+    if (plan.footprint_bytes() > inputs.l1_budget) {
+        return std::nullopt;
+    }
+    return plan;
+}
+
 }  // namespace
 
 // The store of a LanesPlan's core, in tiles: a signal page, then each stream's slots, a slot being a tile of room for
 // its mark and a part's tiles (conv2d_lanes.hpp).
 i64 Plan::lanes_stream_store_tiles() const { return 1 + lanes_streams() * lanes_slots() * (lanes_part_tiles() + 1); }
 
-// The store of a LanesPlan's core, in tiles: the streams' part, then the input and the output of the foreign tile-rows
-// a core has room for (conv2d_lanes.hpp).
+// The store of a LanesPlan's core, in tiles: the streams' part, then the input and the output of the foreign
+// tile-rows a core has room for (conv2d_lanes.hpp). At stride 2: behind the streams' part the store holds a page of
+// words (the engines' READY words, the gather's PROGRESS word), the export rows and the band rows, each a row-major
+// run of the input's width (conv2d_lanes_s2.hpp): 32 of its rows are a row of K_t tiles.
 i64 Plan::lanes_store_tiles() const {
     if (!lanes_strided) {
         return lanes_stream_store_tiles() + lanes_foreign_rows() * (geo.c_in_t() + geo.n_t());
@@ -3504,6 +3607,8 @@ i64 Plan::lanes_store_tiles() const {
     return lanes_stream_store_tiles() + 1 + geo.c_in_t() * (lanes_export_rows() + lanes_band_rows()) / kTile;
 }
 
+// The LanesPlan at stride 2: the rows of a computing core's band (conv2d_lanes_s2.hpp), a row a position of its
+// tile-rows.
 i64 Plan::lanes_band_rows() const { return lanes_out_rows * kTile; }
 
 std::vector<LanesWork> Plan::lanes_work() const {
@@ -3517,6 +3622,22 @@ std::vector<LanesWork> Plan::lanes_work() const {
     return std::move(*work);
 }
 
+// The LanesPlan at stride 2: the positions the window keeps of the input's shard `shard` (the sticks [shard,
+// shard + 1) x in_shard_rows): position p reads stick n H W + 2 oh W + 2 ow, so the positions below a stick are the
+// even rows above its own and, in an even row, the even columns before it.
+std::pair<i64, i64> Plan::lanes_kept(i64 shard) const {
+    const i64 sticks = geo.n * geo.h * geo.w;
+    auto below = [&](i64 stick) {
+        const i64 image = stick / (geo.h * geo.w), rest = stick % (geo.h * geo.w);
+        const i64 row = rest / geo.w, column = rest % geo.w;
+        return image * geo.h_out * geo.w_out + ceil_div(row, 2) * geo.w_out + (row % 2 == 0 ? ceil_div(column, 2) : 0);
+    };
+    return {
+        below(std::min(shard * geo.in_shard_rows, sticks)), below(std::min((shard + 1) * geo.in_shard_rows, sticks))};
+}
+
+// The LanesPlan at stride 2: an export row for every stick of one parity of a shard of the input, in whole pairs of
+// tile-rows (a pair's sticks of one parity are one tile's rows).
 i64 Plan::lanes_export_rows() const { return ceil_div(geo.in_shard_rows / kTile, 2) * kTile; }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -3559,12 +3680,15 @@ PlanChoice plan_of(const PlanInputs& inputs) {
         auto ksplit = ksplit_choice(geos.front(), inputs);
         return {ksplit, ksplit ? "" : "no plan with a block-sharded output"};
     }
-    // The forms the LanesPlan takes; every other call goes on to the plans below. Its rules read a tiled input's
-    // tile-rows as the call's rows back to back. A tensor in tile layout that keeps the image's [N, H, W, C] shape pads
-    // every image row to whole tiles (Geometry::in_w_stride), and no rule of them nor their kernels account for that
-    // pitch: such a call is not theirs.
+    // The forms the LanesPlan takes, at stride 1 and at stride 2; every other call goes on to the plans
+    // below. Its rules read a tiled input's tile-rows as the call's rows back to back. A tensor in tile layout that
+    // keeps the image's [N, H, W, C] shape pads every image row to whole tiles (Geometry::in_w_stride), and no
+    // rule of them nor their kernels account for that pitch: such a call is not theirs.
     if (geos.front().in_w_stride == geos.front().w) {
         if (auto lanes = lanes_choice(geos.front(), inputs)) {
+            return {lanes, ""};
+        }
+        if (auto lanes = lanes_s2_choice(geos.front(), inputs)) {
             return {lanes, ""};
         }
     }
