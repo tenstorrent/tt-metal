@@ -170,6 +170,17 @@ class Harness:
             self.reset_slot(0)
         self.handoff({0: p0})
         ttnn.synchronize_device(self.md)
+        if os.environ.get("ACC_POISON") == "1":  # read-before-write check: NaN-fill the CB region of L1 on all cores
+            from l1_poison import NAN2, run_poison
+
+            sh = d.sh
+            # below every L1 buffer / global semaphore: the largest free block starts at the allocator base
+            mv = ttnn.get_memory_view(self.md, ttnn.BufferType.L1)
+            lim = (
+                ttnn.get_allocator_base_address(self.md, ttnn.BufferType.L1) + mv.largest_contiguous_bytes_free_per_bank
+            )
+            lim = min([lim, sh.rb.buffer_address()] + list(sh.gsem_addr))
+            run_poison(self.md, [sh.cst, sh.ts], lim, NAN2)
         t_pf = time.time() - t0
         last = T - 1 if steps is None else min(T - 1, p0 + steps)
         out = {}
@@ -182,9 +193,22 @@ class Harness:
             if forced:
                 for li in d.moe:
                     d.set_forced(li, routes[li][p : p + 1])
-            d.run_a()
-            self.ttnn_write_emb(d, {0: int(toks[p])})
-            d.run_b()
+            if os.environ.get("ACC_POISON") == "1" and p < p0 + 2:  # first steps program by program: NaN check
+                cur = 1
+                for k, (name, f) in enumerate(d.prog_a + d.prog_b):
+                    if k == len(d.prog_a):
+                        self.ttnn_write_emb(d, {0: int(toks[p])})
+                    f()
+                    h = ttnn.to_torch(d.hx[cur], mesh_composer=ttnn.ConcatMeshToTensor(self.md, dim=0)).float()
+                    cur ^= 1
+                    nan = torch.isnan(h[[0, 32]]).any(-1).tolist()
+                    if any(nan):
+                        print(f"    pos {p} {name}: NaN in row 0 (chip0, chip1) {nan}", flush=True)
+                        break
+            else:
+                d.run_a()
+                self.ttnn_write_emb(d, {0: int(toks[p])})
+                d.run_b()
             if self.lm is not None:
                 self.lm.run(0)
                 tr = time.time()
