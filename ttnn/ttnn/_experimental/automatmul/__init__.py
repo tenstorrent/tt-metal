@@ -762,8 +762,11 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
        weight (shape and dtype; its data arrives through global_cb from ttnn.dram_prefetcher), a is L1 width-sharded on
        the ring (global_cb's receivers, shard i = K block i), memory_config L1 width-sharded on the ring (tt-metal's
        gather_in0 contract); program_config's blocking is ignored as everywhere. automatmul's program reads the global
-       CB in place and hands each page back to the prefetcher as soon as it is consumed. prefetcher_pipes: refused (no
-       model passes them); an empty prefetcher_pipes (ttnn's default) is accepted.
+       CB in place and hands each page back to the prefetcher as soon as it is consumed.
+    prefetcher_pipes (PIPE, DESIGN.md 2.74): tt-metal's PrefetcherPipe transport, served natively with the
+       MatmulMultiCoreReuseMultiCast1DProgramConfig tt-metal requires (gather_in0 or mcast_in0): w is the weight the
+       pipes' producer reads (shape and dtype), the weight's K blocks arrive over the pipes, each entry handed back as
+       soon as compute has drained it. An empty prefetcher_pipes (ttnn's default) is accepted.
     in0_column_offset (USE; NAT5): a's K columns start at this tile-aligned column of a wider interleaved TILE a
        (ttnn.linear's argument): read in place (the in0 readers' row stride is a's width), no copy.
     fallback (USE, DESIGN.md §2.40): True runs a call automatmul refuses (ValueError / TypeError / NotImplementedError,
@@ -787,10 +790,7 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
         if kwargs:
             raise TypeError(f"automatmul: unknown argument(s) {sorted(kwargs)} (pass fallback=True to run such a call "
                             "as ttnn.linear / ttnn.matmul)")
-        if prefetcher_pipes:
-            raise ValueError("automatmul: prefetcher_pipes (the DRAM prefetcher) is not supported; automatmul reads "
-                             "the weight from DRAM itself: drop the prefetcher for this call, or pass fallback=True")
-        return _matmul(a, w, plan=plan, **{k: v for k, v in kw.items() if k not in ("prefetcher_pipes", "extra")})
+        return _matmul(a, w, plan=plan, linear_call=linear_call, **{k: v for k, v in kw.items() if k != "extra"})
     except (ValueError, TypeError, NotImplementedError) as e:
         if not _fallback_on(fallback) or "trace capture" in str(e):
             raise
@@ -828,13 +828,15 @@ def _check_config_grid(a, program_config, sub_device_id):
 
 def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fidelity, dtype, bias, transpose_a,
             transpose_b, program_config, compute_kernel_config, core_grid, output_tile, optional_output_tensor,
-            global_cb, sub_device_id, in0_column_offset):
+            global_cb, sub_device_id, in0_column_offset, prefetcher_pipes=None, linear_call=False):
     if core_grid is not None:  # USE (user decision, 2026-12-16): not ignored silently
         raise ValueError("automatmul: core_grid is not supported: automatmul plans its own grid over the whole device. "
                          "To keep it on a rectangle of cores, pass a rectangular sub_device_id (planned and run on that "
                          "sub-device's workers); to run on exactly this grid, use ttnn.matmul / ttnn.linear (or "
                          "fallback=True)")
-    if global_cb is None:  # GCB: the ring is the activation's shard grid (tt-metal's gather_in0), not the config's
+    if prefetcher_pipes and global_cb is not None:  # (as tt-metal: alternative weight transports)
+        raise ValueError("automatmul: global_cb and prefetcher_pipes are alternative weight transports; pass one")
+    if global_cb is None and not prefetcher_pipes:  # GCB / PIPE: the pipes' receivers fix the cores, not the planner
         _check_config_grid(a, program_config, sub_device_id)
     if optional_output_tensor is not None:
         if output_tensor is not None and output_tensor is not optional_output_tensor:
@@ -857,6 +859,12 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         # CLK task 2: math_approx_mode=False -> tt-metal's fp32-accurate activation forms (form H otherwise); only a
         # call with a fused activation gets its own layout copy (without one the programs are the same)
         act_exact = activation is not None and not bool(getattr(compute_kernel_config, "math_approx_mode", True))
+    if prefetcher_pipes:  # PIPE (GCB3, DESIGN.md 2.74): the weight arrives over tt-metal PrefetcherPipes
+        return _pipe_matmul(a, w, list(prefetcher_pipes), program_config, activation=activation, trail=trail,
+                            fidelity=fidelity, dst_fp32=dst_fp32, act_exact=act_exact, dtype=dtype, bias=bias,
+                            transpose_a=transpose_a, transpose_b=transpose_b, memory_config=memory_config,
+                            output_tensor=output_tensor, sub_device_id=sub_device_id,
+                            in0_column_offset=in0_column_offset, output_tile=output_tile, linear_call=linear_call)
     if global_cb is not None:  # GCB (DESIGN.md 2.64): the weight arrives through tt-metal's prefetcher
         return _gcb_matmul(a, w, global_cb, activation=activation, trail=trail, fidelity=fidelity, dst_fp32=dst_fp32,
                            act_exact=act_exact, dtype=dtype, bias=bias, transpose_a=transpose_a,
@@ -981,6 +989,80 @@ def _gcb_matmul(a, w, global_cb, *, activation, trail, fidelity, dst_fp32, act_e
     info["io"] = io
     _note_raw(w, info)
     if output_tensor is not None and trail is None and not untilize_out:
+        return output_tensor
+    return y
+
+
+def _unary_key(u):
+    """GCB4 (DESIGN.md 2.74 "Native epilogue"): a ttnn.UnaryWithParam automatmul's own epilogue does not implement ->
+    the C++ key KEY:UNARY:p0:p1:p2 (p0 = UnaryOpType | parameter count << 16, p1 / p2 = the parameters' fp32 bits): the
+    pipe programs run tt-metal's SFPU op for it on the final Dst tiles."""
+    params = [float(x) for x in (getattr(u, "params", ()) or ())]
+    if len(params) > 2:
+        raise ValueError(f"automatmul: activation {u} has more than two parameters")
+    bits = [_f32_bits(x) for x in params] + [0, 0]
+    op = u.op_type
+    op = int(op.value) if hasattr(op, "value") else int(op)  # (a nanobind enum: .value, not int())
+    return "KEY:UNARY:%d:%d:%d" % (op | (len(params) << 16), bits[0], bits[1])
+
+
+def _pipe_matmul(a, w, pipes, program_config, *, activation, trail, fidelity, dst_fp32, act_exact, dtype, bias,
+                 transpose_a, transpose_b, memory_config, output_tensor, sub_device_id, in0_column_offset,
+                 output_tile, linear_call=False):
+    """PIPE (GCB3, DESIGN.md 2.74): tt-metal's matmul / linear with prefetcher_pipes. As tt-metal, the call needs a
+    MatmulMultiCoreReuseMultiCast1DProgramConfig with gather_in0 or mcast_in0: the pipe transport fixes its form,
+    stream_in1, in0_block_w (mcast_in0: one pipe entry's K depth), per_core_M / per_core_N and the grid (mcast_in0's
+    workers); its other fields (subblocks, hop_cores, ...) are tuning and ignored. w is the weight tensor the pipes'
+    producer reads (its shape and dtype; the data arrives over the pipes)."""
+    pc = program_config
+    gather = bool(getattr(pc, "gather_in0", False)) if pc is not None else False
+    mcast = bool(getattr(pc, "mcast_in0", False)) if pc is not None else False
+    if pc is None or not hasattr(pc, "per_core_N") or not (gather or mcast):
+        raise ValueError("automatmul: prefetcher_pipes needs a MatmulMultiCoreReuseMultiCast1DProgramConfig with "
+                         "gather_in0=True or mcast_in0=True (as tt-metal's matmul: pass that program config)")
+    if isinstance(w, AutoMatmulWeight):
+        raise ValueError("automatmul: prefetcher_pipes takes the weight tensor the pipes' producer reads (its data "
+                         "arrives over the pipes), not a prepared AutoMatmulWeight")
+    if not isinstance(w, ttnn.Tensor):
+        raise TypeError("w must be a ttnn weight tensor with prefetcher_pipes")
+    if transpose_b or in0_column_offset is not None:
+        # (QB2 292977: tt-metal refuses in0_column_offset without its 2D config; transpose_b: the pipes deliver the
+        # weight's K blocks. transpose_a is taken: mcast_in0 with an interleaved [K, M] activation, GCB4)
+        raise ValueError("automatmul: prefetcher_pipes with transpose_b or in0_column_offset is not supported "
+                         "(tt-metal refuses them over pipes too)")
+    if bias is not None and gather:
+        raise ValueError("automatmul: prefetcher_pipes: gather_in0 takes no bias (tt-metal's gather_in0 refuses one too)")
+    if output_tile is not None and list(output_tile.tile_shape) != [32, 32]:
+        raise ValueError(f"automatmul: prefetcher_pipes: output_tile {list(output_tile.tile_shape)} unsupported "
+                         "(32x32 tiles)")
+    if mcast and not getattr(pc, "fuse_batch", True):
+        lead = 1
+        for d in list(a.shape)[:-2]:
+            lead *= int(d)
+        if lead > 1:
+            raise ValueError("automatmul: prefetcher_pipes, mcast_in0 with fuse_batch=False and a batched activation "
+                             "is not supported (GCB3 open item PIPE-2)")
+    act = _act_arg(activation)
+    if _is_swiglu(act):
+        raise ValueError('automatmul: prefetcher_pipes: activation="swiglu" needs automatmul\'s paired weight')
+    if trail is not None:  # GCB4: fused natively (tt-metal's SFPU op on the final Dst tiles), not a unary_chain after
+        act = _unary_key(trail)
+        trail = None
+    g = _grid_xy(getattr(pc, "compute_with_storage_grid_size", None)) or (1, 1)
+    out_mm = output_tensor
+    y, info = _op().automatmul_pipe_matmul(
+        a, w, pipes, gather=gather, stream_in1=bool(getattr(pc, "stream_in1", False)),
+        in0_block_w=int(getattr(pc, "in0_block_w", 1)), per_core_M=int(getattr(pc, "per_core_M", 1)),
+        per_core_N=int(pc.per_core_N), grid_x=int(g[0]), grid_y=int(g[1]), activation=act, dtype=dtype,
+        memory_config=memory_config, output_tensor=out_mm, bias=bias,
+        fidelity=_fid_name(fidelity) if fidelity is not None else "HiFi2", dst_fp32=bool(dst_fp32),
+        act_exact=bool(act_exact), kernel_dir=KDIR, sub_device_id=sub_device_id,
+        untilize_out=bool(getattr(pc, "untilize_out", False)) and not linear_call, transpose_a=bool(transpose_a))
+    # GCB4: the activation (any ttnn unary op) and untilize_out run inside the program: no op before or after it
+    info = dict(info)
+    info["io"] = []
+    _note_raw(w, info)
+    if output_tensor is not None:
         return output_tensor
     return y
 
@@ -1452,7 +1534,7 @@ def _ccl_weight(w, kind, *, math_fidelity=None, cluster_axis=None, kbw=None, swi
 
 def all_gather_matmul(x, w, *, activation=None, path=None, dtype=None, memory_config=None, bias=None,
                       output_tensor=None, gather_buffer=None, cluster_axis=None, math_fidelity=None, swiglu=False,
-                      chunks=1):
+                      chunks=1, addcmul_input_tensor1=None, addcmul_input_tensor2=None, scalar=None):
     """y_r = act(gather(x) @ W_r + bias_r) on every die of the weight's groups: x [..., S, K / n] per die (sharded on its
     last dim; leading dims fold into M), bf16 / bf8_b / bf4_b (gathered as they are) or float32 (gathered by
     ttnn.all_gather, the split path).
@@ -1462,10 +1544,16 @@ def all_gather_matmul(x, w, *, activation=None, path=None, dtype=None, memory_co
     dtype: output dtype (default: x's, as tt-metal). memory_config: DRAM / L1 interleaved native, sharded converted.
     bias: per die [..., 1, N'] (fused). output_tensor: written in place. gather_buffer: the gathered x [.., >= M, K] in
     x's dtype, DRAM interleaved (tt-metal's persistent_output_buffer; default: the op's own).
+    addcmul_input_tensor1 / 2, scalar (GCL5, C9): tt-metal's fused addcmul, y = a + scalar * (gather(x) @ W_r + bias_r)
+    * b per die: a [..., S, N'] (the output's shape), b that or one row [..., 1, N']; no activation with it (as
+    tt-metal). The 2D programs (the fused path, the split path's 2D plan) apply it in their kernels; with it the split
+    path's planner offers 2D plans only (never a ttnn.addcmul after).
     path: None (priced), "fused" or "split".
     chunks > 1 (GCL4, C8): the output as that many equal column chunks, each its own tensor (a list, as tt-metal's
     chunks): written by the split path's 2D program; a fused-path call or one without a 2D plan is sliced (last_info
     io)."""
+    if (addcmul_input_tensor1 is None) != (addcmul_input_tensor2 is None):
+        raise ValueError("automatmul: addcmul_input_tensor1 and addcmul_input_tensor2 go together")
     cw, wt = _ccl_weight(w, "ag", math_fidelity=math_fidelity, cluster_axis=cluster_axis, swiglu=swiglu)
     if int(chunks or 1) > 1:
         if output_tensor is not None:
@@ -1473,11 +1561,14 @@ def all_gather_matmul(x, w, *, activation=None, path=None, dtype=None, memory_co
         return list(_op().automatmul_all_gather_matmul_chunks(
             x, cw, int(chunks), activation=_act_arg(activation),
             path=path if path is not None else _debug.get("AG_PATH"), kernel_dir=KDIR, dtype=dtype,
-            memory_config=memory_config, bias=bias, gather_buffer=gather_buffer, w_tensor=wt))
+            memory_config=memory_config, bias=bias, gather_buffer=gather_buffer, w_tensor=wt,
+            addcmul_a=addcmul_input_tensor1, addcmul_b=addcmul_input_tensor2,
+            scalar=None if scalar is None else float(scalar)))
     return _op().automatmul_all_gather_matmul(
         x, cw, activation=_act_arg(activation), path=path if path is not None else _debug.get("AG_PATH"),
         kernel_dir=KDIR, dtype=dtype, memory_config=memory_config, bias=bias, output_tensor=output_tensor,
-        gather_buffer=gather_buffer, w_tensor=wt)
+        gather_buffer=gather_buffer, w_tensor=wt, addcmul_a=addcmul_input_tensor1, addcmul_b=addcmul_input_tensor2,
+        scalar=None if scalar is None else float(scalar))
 
 
 def matmul_reduce_scatter(x, w, *, path=None, dtype=None, memory_config=None, bias=None, output_tensor=None,
@@ -1531,17 +1622,6 @@ def _chunked(y, chunks, chunk_sizes, memory_config):
     return out
 
 
-def _addcmul(y, scalar, t1, t2):
-    """tt-metal's fused ternary: out = t1 + scalar * mm * t2 (converted: one ttnn.addcmul after the matmul)."""
-    if t1 is None and t2 is None:
-        return y
-    if t1 is None or t2 is None:
-        raise ValueError("automatmul: addcmul_input_tensor1 and addcmul_input_tensor2 go together")
-    z = ttnn.addcmul(t1, y, t2, value=1.0 if scalar is None else float(scalar), memory_config=y.memory_config())
-    ttnn.deallocate(y)
-    return z
-
-
 def all_gather_minimal_matmul_async(input_tensor, weight_tensor, *, bias_tensor=None, scalar=None,
                                     addcmul_input_tensor1=None, addcmul_input_tensor2=None, fused_activation=None,
                                     config=None, multi_device_global_semaphore=None, topology=None, memory_config=None,
@@ -1553,25 +1633,30 @@ def all_gather_minimal_matmul_async(input_tensor, weight_tensor, *, bias_tensor=
                                     chunk_sizes=None, transpose_core_grid=None, use_mcast=False):
     """ttnn.experimental.all_gather_minimal_matmul_async's signature -> [output] (or the N chunks). Served: bias_tensor,
     fused_activation, fuse_swiglu, dtype, memory_config, compute_kernel_config (math_fidelity), persistent_output_buffer
-    (the gathered x), cluster_axis, chunks / chunk_sizes and the addcmul ternary (converted after the matmul)."""
+    (the gathered x), cluster_axis, chunks / chunk_sizes and the addcmul ternary (GCL5: fused into the 2D programs,
+    the split path's planner offers only those with it)."""
     _no_fsdp(fsdp_cluster_axis, fsdp_multi_device_global_semaphore, persistent_weight_buffer, fsdp_topology)
     if dim not in (-1, 3):
         raise ValueError(f"automatmul: dim={dim}: the gather runs on the last dim (as tt-metal's -1)")
     if fuse_swiglu and fused_activation is not None:
         raise ValueError("automatmul: fuse_swiglu and fused_activation exclude each other (as tt-metal)")
-    # GCL4 (C8): equal chunks (chunks, or chunk_sizes all equal) written as separate tensors by automatmul's program;
-    # unequal chunk_sizes, or chunks with the addcmul ternary: sliced after (_chunked)
+    tern = addcmul_input_tensor1 is not None or addcmul_input_tensor2 is not None
+    if tern and (fuse_swiglu or fused_activation is not None):
+        raise ValueError("automatmul: fused_activation / fuse_swiglu and the addcmul ternary exclude each other (as "
+                         "tt-metal)")
+    # GCL4 (C8): equal chunks (chunks, or chunk_sizes all equal) as separate tensors by automatmul's op (GCL5: the
+    # addcmul applied in the same program); unequal chunk_sizes: sliced after (_chunked)
     sizes = [int(v) for v in (chunk_sizes or [])]
     nch = len(sizes) if sizes and len(set(sizes)) == 1 else (int(chunks or 1) if not sizes else 1)
-    native_chunks = nch > 1 and addcmul_input_tensor1 is None and addcmul_input_tensor2 is None
+    native_chunks = nch > 1
     y = all_gather_matmul(input_tensor, weight_tensor, activation="swiglu" if fuse_swiglu else fused_activation,
                           dtype=dtype, memory_config=memory_config, bias=bias_tensor,
                           gather_buffer=persistent_output_buffer, cluster_axis=cluster_axis,
                           math_fidelity=_ckc_fid(compute_kernel_config), swiglu=bool(fuse_swiglu),
-                          chunks=nch if native_chunks else 1)
+                          addcmul_input_tensor1=addcmul_input_tensor1, addcmul_input_tensor2=addcmul_input_tensor2,
+                          scalar=scalar, chunks=nch if native_chunks else 1)
     if native_chunks:
         return y
-    y = _addcmul(y, scalar, addcmul_input_tensor1, addcmul_input_tensor2)
     return _chunked(y, chunks, chunk_sizes, memory_config)
 
 
@@ -1611,7 +1696,7 @@ def all_gather_matmul_async(input_tensor, weight_tensor, persistent_output_buffe
 
 
 def _rs_common(input_tensor, weight_tensor, dim, cluster_axis, bias, dtype, mm_mc, rs_mc, compute_kernel_config,
-               rs_out, intermediate=None, fused_activation=None):
+               rs_out, intermediate=None, fused_activation=None, tern=None):
     if dim not in (3, -1):
         raise ValueError(f"automatmul: dim={dim}: the reduce-scatter runs on the last dim (3)")
     if isinstance(input_tensor, (list, tuple)):
@@ -1624,7 +1709,12 @@ def _rs_common(input_tensor, weight_tensor, dim, cluster_axis, bias, dtype, mm_m
     mm = matmul(input_tensor, wt if wt is not None else _rs_as_matmul_weight(cw), bias=bias, dtype=dtype,
                 memory_config=mm_mc, output_tensor=intermediate, compute_kernel_config=compute_kernel_config,
                 activation=fused_activation)
-    y = _op().automatmul_ccl_tt_rs(mm, cw, memory_config=rs_mc, output_tensor=rs_out)
+    # GCL5 (C9): the addcmul on the RS output, in the RS's last step (tt-metal's MMRS place for it)
+    ta, tb, ts = tern if tern is not None else (None, None, None)
+    if (ta is None) != (tb is None):
+        raise ValueError("automatmul: addcmul_input_tensor1 and addcmul_input_tensor2 go together")
+    y = _op().automatmul_ccl_tt_rs(mm, cw, memory_config=rs_mc, output_tensor=rs_out, addcmul_a=ta, addcmul_b=tb,
+                                   scalar=None if ts is None else float(ts))
     return [mm, y]
 
 
@@ -1646,13 +1736,14 @@ def minimal_matmul_strided_reduce_scatter_async(input_tensor, weight_tensor, dim
                                                 mm_window_blocks=None, mm_credit_counters=None):
     """ttnn.experimental.minimal_matmul_strided_reduce_scatter_async's signature -> [mm_out, rs_out]: automatmul's
     matmul (bias, dtype, memory_config_mm), then the reduce-scatter (rs_output_mem_config, optional_rs_output_tensor);
-    the addcmul ternary on the RS output (converted)."""
+    the addcmul ternary on the RS output (GCL5: in the reduce-scatter's last step on a ring, DESIGN 2.76)."""
     if sub_device_id is not None:
         raise ValueError("automatmul: sub_device_id is not served by the fused reduce-scatter")
     mm, y = _rs_common(input_tensor, weight_tensor, dim, cluster_axis, bias, dtype, memory_config_mm,
                        rs_output_mem_config, compute_kernel_config, optional_rs_output_tensor,
-                       fused_activation=fused_activation)
-    return [mm, _addcmul(y, fused_ternary_scalar, addcmul_input_tensor1, addcmul_input_tensor2)]
+                       fused_activation=fused_activation,
+                       tern=(addcmul_input_tensor1, addcmul_input_tensor2, fused_ternary_scalar))
+    return [mm, y]
 
 
 def matmul_reduce_scatter_async(input_tensor, weight_tensor, persistent_intermediate_buffer=None,

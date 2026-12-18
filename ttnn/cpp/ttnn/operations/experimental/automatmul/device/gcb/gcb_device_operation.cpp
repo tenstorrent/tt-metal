@@ -244,6 +244,13 @@ Tensor gcb_matmul(
     s.o_tb = hw::dt_tile_bytes(s.epi.odt, 32);
     s.gcb_pages = global_cb.size() / (KB * W * s.w_tb);
     s.rpb = rpb;
+    {  // GCB5: the ring's rectangles (the program merges its cores into them)
+        std::vector<CoreRange> rr;
+        for (const auto& c : ring) {
+            rr.emplace_back(c, c);
+        }
+        s.n_rects = uint32_t(std::max<size_t>(1, CoreRangeSet(rr).merge_ranges().ranges().size()));
+    }
     s.fid = fid_of(fidelity);
     s.dst32 = dst_fp32;
     const auto key = hw::act_key(activation);
@@ -281,7 +288,7 @@ Tensor gcb_matmul(
     attrs.kernel_dir = kernel_dir;
     uint64_t h = 0x6CB0ULL;
     for (uint64_t v : {uint64_t(s.R), uint64_t(s.MR), uint64_t(s.KB), uint64_t(s.KV), uint64_t(s.W), uint64_t(s.a_tb),
-                       uint64_t(s.w_tb), uint64_t(s.o_tb), uint64_t(s.gcb_pages), uint64_t(s.rpb), uint64_t(s.fid),
+                       uint64_t(s.w_tb), uint64_t(s.o_tb), uint64_t(s.gcb_pages), uint64_t(s.rpb), uint64_t(s.n_rects), uint64_t(s.fid),
                        uint64_t(s.dst32), uint64_t(s.epi.odt), uint64_t(s.epi.idt), uint64_t(s.w_fmt),
                        uint64_t(plan.spill), uint64_t(plan.sbh), uint64_t(plan.sbw), uint64_t(plan.kcb),
                        uint64_t(plan.ahead), uint64_t(global_cb.buffer_address()), uint64_t(global_cb.config_address()),
