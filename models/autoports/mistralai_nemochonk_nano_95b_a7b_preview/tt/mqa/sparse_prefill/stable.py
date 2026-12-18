@@ -52,10 +52,12 @@ def pt_entries(n: int) -> int:
 
 
 def page_table(mesh, page_table_row, n_blocks: int):
-    """Replicated int32 RM [1, E] (E = pt_entries(max(len, n_blocks))), padded with the first page."""
-    pt = torch.as_tensor(page_table_row, dtype=torch.int32).reshape(1, -1)
+    """Replicated int32 RM [1, E], E = pt_entries(n_blocks): the first n_blocks entries of the row (the only blocks
+    the call touches), padded with the first page. E depends on n_blocks only, never on the caller's row width (the
+    paged_rows programs' pt CB size is part of their program key)."""
+    pt = torch.as_tensor(page_table_row, dtype=torch.int32).reshape(1, -1)[:, :n_blocks]
     n = pt.shape[1]
-    E = pt_entries(max(n, n_blocks))
+    E = pt_entries(n_blocks)
     if E != n:
         pt = torch.cat([pt, pt[:, :1].expand(1, E - n)], 1)
     return ttnn.from_torch(pt.contiguous(), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
@@ -144,3 +146,14 @@ def shift(mesh, src, shape, dtype, layout, page_bytes: int, dlo: int, slo: int, 
     count = shape[-2] if layout == ttnn.ROW_MAJOR_LAYOUT else (shape[-2] // 32) * (shape[-1] // 32)
     _run(mesh, 2, src, dst, None, page_bytes=page_bytes, S=1, nd=1, ppos=0, count=count, x0=dlo, x1=slo, x2=n)
     return dst
+
+
+def key_buckets(max_len: int) -> list:
+    """Every key_bucket value up to (and covering) max_len."""
+    out, L = [], 2048
+    while True:
+        b = key_bucket(L)
+        out.append(b)
+        if b >= max_len:
+            return out
+        L = b + 1

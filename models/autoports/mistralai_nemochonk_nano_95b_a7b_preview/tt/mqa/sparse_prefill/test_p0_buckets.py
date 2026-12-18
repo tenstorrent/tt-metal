@@ -72,8 +72,7 @@ def family(p0, n, nd):
     T0 = t0_bucket(n)
     a = p0 % 32
     T = T0 if (a == 0 or a + n <= T0) else T0 + 32
-    R = min(1024, max(32, (T // nd + 31) // 32 * 32))
-    Tp = (T + nd * R - 1) // (nd * R) * (nd * R)
+    _, Tp = P.stable_rows(T, nd)
     return (T0, a > 0, T, stable.key_bucket(p0 - a + Tp))
 
 
@@ -87,7 +86,54 @@ def warm_start(p0, n, nd):
     return None
 
 
+def warm_check(max_len, n_random=40):
+    """Mode "warm MAX_LEN": prefill.warm_p0_shapes over the model's chunk buckets up to MAX_LEN keys (time, programs
+    added), then n_random continuations at random (p0, n, alignment) with p0 + chunk <= MAX_LEN: 0 new programs."""
+    import random
+
+    blk = [b for b in ckpt.blocks() if b.mixer == "mqa"][0]
+    mesh = CM.open_mesh()
+    l1_guard = reserve_decode_l1(mesh)  # noqa: F841
+    os.environ[FLAG] = "1"
+    fails = []
+    try:
+        w = P.prepare_mqa_weights(mesh, blk)
+        e0 = entries(mesh)
+        st = P.warm_p0_shapes(w, mesh, [b for b in PREFILL_BUCKETS if b <= 8192], max_len,
+                              log=lambda m: print(m, flush=True))
+        e1 = entries(mesh)
+        print(f"RES warm up to {max_len} keys: {st['calls']} calls, {st['seconds']} s, {e1 - e0} programs", flush=True)
+        cache = C.allocate(mesh, 2)
+        rng = random.Random(7)
+        new_total, t_sum = 0, 0.0
+        for i in range(n_random):
+            n = rng.randint(1, 8192) if i % 2 else rng.randint(1, 2048)
+            T0 = t0_bucket(n)
+            start = rng.randint(1, max_len - T0 - 1100)
+            h = ttnn.from_torch(torch.zeros(1, 1, T0, 3072), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+            a0 = entries(mesh)
+            t = time.perf_counter()
+            ttnn.deallocate(P.mqa_prefill(w, h, cache, [0], start, n))
+            ttnn.synchronize_device(mesh)
+            t_sum += time.perf_counter() - t
+            d = entries(mesh) - a0
+            new_total += d
+            if d:
+                fails.append(f"random {start}+{n} (T0 {T0}, a {start % 32}): {d} new programs")
+            ttnn.deallocate(h)
+        print(f"RES random continuations: {n_random}, new programs {new_total}, mean {t_sum / n_random * 1e3:.1f} ms "
+              f"per layer", flush=True)
+    finally:
+        os.environ[FLAG] = "0"
+        CM.close_mesh(mesh)
+    print("FAILS", fails, flush=True)
+    return 0
+
+
 def main():
+    if sys.argv[1:2] == ["warm"]:
+        return warm_check(int(sys.argv[2]) if len(sys.argv) > 2 else 65536)
     cases = sys.argv[1:] or ["1024+128", "2048+128", "3072+300", "5120+640", "6144+2000", "9000+700", "3037+263",
                              "32768+1000", "49152+2000"]
     pads = [(int(c.split(":")[1]), [int(x) for x in c.split(":")[2].split(",")]) for c in cases if c.startswith("pad:")]

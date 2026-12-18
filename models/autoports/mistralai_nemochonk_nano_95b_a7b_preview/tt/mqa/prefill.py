@@ -441,6 +441,14 @@ def _st_keys(w, h, caches, pt, p0, a, nv, lin=None):
     return kv, kI8
 
 
+def stable_rows(T: int, nd: int, max_rows_per_chip: int = 1024):
+    """Query rows per chip R and padded rows Tp of the shape-stable path: passes = ceil(T / (nd * max)), R = T / passes
+    / nd rounded up to 32 (T0 + 32 rows of an unaligned 8192 chunk: Tp 8448, not 12288)."""
+    passes = -(-T // (nd * max_rows_per_chip))
+    R = max(32, -(-T // (passes * nd * 32)) * 32)
+    return R, passes * nd * R
+
+
 def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *, reduced=False,
                         max_rows_per_chip=1024):
     """The dense path (mqa_prefill) with shapes that depend on the start only through key_bucket(p0 + Tp): keys over
@@ -460,9 +468,8 @@ def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *
     T = int(h.shape[2])
     nv = a + n_valid
     nd = mesh.shape[1]
-    R = min(max_rows_per_chip, max(32, (T // nd + 31) // 32 * 32))
+    R, Tp = stable_rows(T, nd, max_rows_per_chip)
     S4 = nd * R
-    Tp = (T + S4 - 1) // S4 * S4
     hp = h if Tp == T else ttnn.pad(h, [(0, 0), (0, 0), (0, Tp - T), (0, 0)], 0.0)
     B = caches.block_size
     Lb = (stable.key_bucket(p0 + Tp) + B - 1) // B * B
@@ -523,3 +530,44 @@ def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *
     elif Tp != T0:
         y = ttnn.slice(y, [0, 0, 0, 0], [1, 1, T0, 3072])
     return y
+
+
+def warm_p0_shapes(w: dict, mesh, chunk_lens, max_len: int, max_rows_per_chip: int = 1024, log=None) -> dict:
+    """Compile the shape-stable prefill's start-dependent programs (NEMOCHONK_PREFILL_P0_BUCKETS=1) for every
+    chunk length in `chunk_lens` (the model's padded chunk buckets) and every key bucket up to max_len: per (T0, Lb)
+    an aligned call, an unaligned call that fits T0 rows and one that needs T0 + 32 rows (the three families). One MQA
+    layer on a 2-block scratch cache (programs are shared by all MQA layers; every write lands in block 0, the reads
+    of [0, Lb) are padded entries of the same block). Inputs are zeros. -> {"calls", "seconds"}."""
+    import time
+
+    from .sparse_prefill import stable
+
+    assert stable.enabled() and not sparse_enabled()
+    nd = mesh.shape[1]
+    cache = C.allocate(mesh, 2)
+    B = cache.block_size
+    t0, calls = time.perf_counter(), 0
+
+    def tp(T):
+        return stable_rows(T, nd, max_rows_per_chip)[1]
+
+    for T0 in chunk_lens:
+        h = ttnn.from_torch(torch.zeros(1, 1, T0, 3072), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        fams = [(0, T0, tp(T0))] + ([(1, T0 - 1, tp(T0)), (1, T0, tp(T0 + 32))] if T0 > 32 else [(1, T0, tp(T0 + 32))])
+        for a, n, Tp in fams:
+            for Lb in stable.key_buckets(max_len):
+                Lb = (Lb + B - 1) // B * B
+                p0 = Lb - Tp
+                if p0 < 0 or (p0 == 0 and a):
+                    continue
+                y = mqa_prefill(w, h, cache, [0], p0 + a, n, max_rows_per_chip=max_rows_per_chip)
+                ttnn.deallocate(y)
+                calls += 1
+        ttnn.synchronize_device(mesh)
+        ttnn.deallocate(h)
+        if log is not None:
+            log(f"warm_p0_shapes: T0 {T0} done, {calls} calls, {time.perf_counter() - t0:.1f} s")
+    ttnn.deallocate(cache.kv)
+    ttnn.deallocate(cache.idx)
+    return {"calls": calls, "seconds": round(time.perf_counter() - t0, 1)}
