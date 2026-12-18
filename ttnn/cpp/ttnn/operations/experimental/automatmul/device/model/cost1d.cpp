@@ -580,9 +580,38 @@ In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb
 // plus each request's req_occ, times the door factor of door_kresp (N14: K_RESP = 2 responses per door, coupled doors
 // share links; not in the lower bound), plus the activation's DRAM pages on the same channel (act_b); the busiest bank
 // binds. Bounded below by the busiest physical NoC0 link at LINK_B. DESIGN §2.5 "Superseded (N14)", §2.18 N14 / N15
+std::array<bool, 8> straddled_banks(int64_t Nt, int64_t pcn, const Segs& segs) {
+    std::array<bool, 8> any{}, pure{};
+    for (int64_t n0 = 0; n0 < Nt; n0 += pcn) {
+        const int64_t n1 = std::min(Nt, n0 + pcn);
+        std::array<bool, 8> mine{};
+        int nb = 0;
+        for (const auto& [c0, w, bank] : segs) {
+            if (std::max(n0, c0) < std::min(n1, c0 + w) && !mine[size_t(bank)]) {
+                mine[size_t(bank)] = true;
+                ++nb;
+            }
+        }
+        for (size_t b = 0; b < 8; ++b) {
+            if (mine[b]) {
+                any[b] = true;
+                pure[b] = pure[b] || nb == 1;
+            }
+        }
+    }
+    std::array<bool, 8> out{};
+    for (size_t b = 0; b < 8; ++b) {
+        out[b] = any[b] && !pure[b];
+    }
+    return out;
+}
+
 double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, double req_bytes, double occ, double f,
-                  double act_b, bool lb) {
+                  double act_b, bool lb, double* strad) {
     const double fk = f * 1e3;
+    if (strad) {
+        *strad = 0.0;
+    }
     if (cfg.subdev && cfg.w_interleaved && cfg.geo && req_bytes > 0.0 && debug::get_or("1D_SDDOOR", "") == "1") {
         // FIT-3 (DESIGN.md 2.48): a sub-device's interleaved read through the door model (as the 2D strip's
         // in1_door_us): the busiest bank's reads at noc::door_read_cycles (the channel behind the column FIFO's
@@ -629,6 +658,7 @@ double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, d
     };
     bool any = false;
     double ch = 0.0;
+    const std::array<bool, 8> sb = strad ? straddled_banks(cfg.Nt, cfg.pcn, segs) : std::array<bool, 8>{};
     for (int b = 0; b < 8; ++b) {
         const int64_t rb = lay.row_bytes[b], rq = lay.row_reqs[b];
         if (!rb) {
@@ -642,6 +672,9 @@ double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, d
                   : factor(slow_dn, b) * double(ibw) *
                         (double(rb) / chb + double(rq) * req_occ(double(rb) / double(rq), chb));
         const double v = door + act_b / chb + act_b / cfg.atbv() * req_occ(cfg.atbv(), chb);
+        if (strad && sb[size_t(b)]) {
+            *strad = std::max(*strad, v / fk);
+        }
         if (!any || v > ch) {
             ch = v;
             any = true;
@@ -779,7 +812,10 @@ double land_end(double t0, double work, double slow, const std::vector<std::pair
 // and the busiest response link). The caller maxes core (+ L_RD_IN1) and ch: both bound the same block
 std::tuple<double, double, int64_t> in1_block_us(
     const Cfg& cfg, int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, double f,
-    double act_b, std::optional<double> req_us, bool lb) {
+    double act_b, std::optional<double> req_us, bool lb, double* strad) {
+    if (strad) {
+        *strad = 0.0;
+    }
     const double fk = f * 1e3;
     const auto s = in1_shape(pcn, n, Nt, ibw, w_tb, segs, cfg.w_interleaved, &cfg);
     if (cfg.l1b) {  // NAT-4: an L1 weight: no DRAM channel for it (the activation's DRAM pages still are), L1 banks
@@ -792,7 +828,7 @@ std::tuple<double, double, int64_t> in1_block_us(
     const double per = double(s.link) / (C::RD1_GBPS * 1e3);
     const double req = req_us.has_value() ? *req_us : C::C_REQ_IN1 / fk;
     const double core = std::max({double(s.link) / (C::LINK_B_CLK * fk), double(s.nreq_max) * req, per});
-    const double ch = ch_time_us(cfg, ibw, w_tb, segs, s.rsz, s.occ, f, act_b, lb);
+    const double ch = ch_time_us(cfg, ibw, w_tb, segs, s.rsz, s.occ, f, act_b, lb, strad);
     // (NAT-4: on a sub-device the doors' responses converge on its rectangle: their busiest link bounds the block)
     return {core, resp_link_priced(cfg) ? std::max(ch, l1_resp_link_us(cfg, Nt, ibw, w_tb, f)) : ch, s.nreq_max};
 }
@@ -2598,6 +2634,10 @@ namespace {
 // P8 debug hook 1D_SIM=1: the 1D strip estimate by the block loop instead of the closed form (A / B only; read once per
 // debug::set generation, per thread)
 // Debug hook 1D_SIM (_debug.py): "1" selects the block loop; default the closed form (DESIGN §2.39 step a2)
+// PLN3 (DESIGN.md 2.58): the straddled banks' block boundary in the strip read's period. Debug hook 1D_STRAD=0: off
+// (A / B only)
+bool strad_enabled() { return debug::get_or("1D_STRAD", "1") != "0"; }
+
 bool sim_1d() {
     thread_local uint64_t gen = ~uint64_t(0);
     thread_local bool on = false;
@@ -2683,7 +2723,9 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             fk;
         req1 = c2::in1_req_us(f, din ? std::min(r0, double(B0) / (tb_ * 1e3)) : 0.0, double(atb));
     }
-    auto [rd1c, rd1ch, nreq1] = in1_block_us(cfg, pcn, n, Nt, ibw, w_tb, segs, f, act_b, req1, false);
+    double rd1x = 0.0;  // PLN3 (DESIGN.md 2.58): the busiest straddled bank's door time (us), 0 if none
+    auto [rd1c, rd1ch, nreq1] = in1_block_us(cfg, pcn, n, Nt, ibw, w_tb, segs, f, act_b, req1, false,
+                                             strad_enabled() ? &rd1x : nullptr);
     if (has_geo) {  // request head-of-line wait on the slowest reader's path
         rd1c += strip_hol_cyc(*cfg.geo, Nt, pcn, w_tb, segs, cfg.place, cfg.corner, ibw) / fk;
     }
@@ -3081,7 +3123,15 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const double lk0 = (!ilq && fit3_enabled()) ? l1_resp_link_us(cfg, Nt, ibw, w_tb, f) : 0.0;
         const double lk = (lk0 > 0.0 && lk0 >= rd1ch * (1.0 - 1e-12)) ? lk0 : 0.0;
         const double reiss = lk > 0.0 ? (IL_ISS0 + noc::lat_oneway(double(noc::FENCE_RT_HOPS) / 2.0)) / fk : 0.0;
-        const double W1 = ilq ? 0.0 : std::max({L1 + rd1c, rd1ch, iss1, lk + reiss});  // a core's strip block, back to back
+        // PLN3 (DESIGN.md 2.58): a straddled bank's door cannot overlap its block boundaries. Each of its readers also
+        // reads another bank's segment, lands its block at the later of its two doors and issues the next block only
+        // then (the strip read without read-ahead: issue k + 1 after k's barrier), so no reader of that door re-issues
+        // while the door still serves block k: between its blocks the door waits one strip read's latency from the
+        // block's start (L_RD_IN1, L1 here: the next block's issue up to its first request, the request's trip, and the
+        // first response's trip and barrier). A bank with one reader of its own keeps its door busy (that reader
+        // re-issues as soon as its own block lands), as before
+        const double strad = (!ilq && rd1x > 0.0) ? rd1x + L1 : 0.0;
+        const double W1 = ilq ? 0.0 : std::max({L1 + rd1c, rd1ch, iss1, lk + reiss, strad});  // a core's strip block, back to back
         const double Wwin = ilq ? 0.0 : std::max(L1 + rd1c, rd1ch);        // the block's strip window on the doors
         const double ns0 = double(nslot0), ns1 = double(nslot1);
         // the in0 read and multicast at a trial period
