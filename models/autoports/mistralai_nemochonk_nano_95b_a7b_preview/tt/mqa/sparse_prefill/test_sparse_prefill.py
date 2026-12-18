@@ -42,6 +42,12 @@ def rep(mesh, t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
                            memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
 
 
+def okey(v):
+    b = v.float().contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    h = b >> 16
+    return torch.where(v < 0, 0xFFFF - h, h | 0x8000)
+
+
 def records(rec, cnt, nd, B, nqt):
     """-> per query row of the chunk: sorted global positions (list of tensors)."""
     sel = [[] for _ in range(32 * nqt)]
@@ -99,6 +105,33 @@ def run_case(mesh, W, name, L, start, seed):
     dt = time.time() - t0
     o = sum(ttnn.to_torch(x).float() for x in ttnn.get_device_tensors(y)).reshape(Tp, 16, 256)
     sel = records(keep["rec"], keep["cnt"], nd, B, Tp // 32)
+    for c in range(nd):  # debug: finiteness of the chip partials
+        fo, fm, fl = (bool(torch.isfinite(ttnn.to_torch(ttnn.get_device_tensors(keep[k])[c]).float()).all())
+                      for k in ("o", "m", "l"))
+        print(f"DBG {name} chip {c}: finite O {fo} m {fm} l {fl}", flush=True)
+    # debug: device histograms of the passes vs host histograms (fp32 scores from device keys) for a few rows
+    chip_of = (torch.arange(L) % B) // 32
+    hs = [ttnn.to_torch(ttnn.get_device_tensors(hh)[0]).float() for hh in keep["hists"]]  # [1, nd, Tp, 32]
+    for r in [a + nv - 1, a + nv // 2] if p0 + a + nv > 2048 else []:
+        pos = p0 + r
+        sc = G.index_scores(qI[r].reshape(1, 4, 128), wI[r, :4].reshape(1, 4), kid[: pos + 1])[0]
+        u = okey(sc)
+        need, pref = 2048, 0
+        for pi, hh in enumerate(hs):
+            SH = 12 - 4 * pi
+            msk = (u >> (SH + 4)) == pref
+            host = torch.stack([torch.bincount(((u[msk & (chip_of[: pos + 1] == c)]) >> SH) & 15, minlength=16)
+                                for c in range(nd)])
+            dev = hh[0, :, r, :16].to(torch.int64)
+            print(f"DBG {name} row {r} pass {pi + 1} pref {pref:#x}: dev {dev.tolist()} host {host.tolist()}",
+                  flush=True)
+            tot = dev.sum(0)
+            cum, b = 0, 15
+            while b > 0 and cum + int(tot[b]) < need:
+                cum += int(tot[b])
+                b -= 1
+            need -= cum
+            pref = pref * 16 + b
     # ---- selection
     bad, worst, nzero = [], -1.0, 0
     vrows = list(range(a, a + nv))
@@ -143,7 +176,7 @@ def run_case(mesh, W, name, L, start, seed):
           flush=True)
     if not (p_ >= 0.9995 and abs(g_ - 1) < 1e-3 and abs(gy - 1) < 1e-3 and fin):
         fails.append(f"{name} attention pcc {p_:.6f} gain {g_:.5f} {gy:.5f}")
-    for t in (keep["rec"], keep["cnt"], keep["o"], keep["m"], keep["l"], cache.kv, cache.idx):
+    for t in [keep["rec"], keep["cnt"], keep["o"], keep["m"], keep["l"], cache.kv, cache.idx] + keep["hists"]:
         ttnn.deallocate(t)
     return fails
 

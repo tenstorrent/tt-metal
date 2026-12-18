@@ -223,14 +223,15 @@ def combine(o, m, lt, nd):
             M = s if M is None else ttnn.maximum(M, s)
         L = None
         for c in range(nd):
-            s = ttnn.multiply(ttnn.exp(ttnn.subtract(ttnn.slice(mg, [0, c, 0, 0], [1, c + 1, R, 1]), M)),
+            s = ttnn.multiply(ttnn.exp(ttnn.maximum(ttnn.subtract(ttnn.slice(mg, [0, c, 0, 0], [1, c + 1, R, 1]), M),
+                                                    -80.0)),
                               ttnn.slice(lg, [0, c, 0, 0], [1, c + 1, R, 1]))
             L = s if L is None else ttnn.add(L, s)
         ttnn.deallocate(mg)
         ttnn.deallocate(lg)
     else:
         M, L = m0, l0
-    alpha = ttnn.exp(ttnn.subtract(m0, M))
+    alpha = ttnn.exp(ttnn.maximum(ttnn.subtract(m0, M), -80.0))  # (empty chips: m = -1e30)
     scale = ttnn.divide(alpha, ttnn.maximum(L, 1e-30))
     return ttnn.multiply(o, scale)
 
@@ -242,13 +243,13 @@ def sparse_attention(mesh, cache, pt, q, qI, wI, p0: int, a: int, n_valid: int, 
     nd = mesh.shape[1]
     Tp = int(q.shape[2])
     idx = Indexer(mesh, cache, pt, p0, a, n_valid, Tp)
-    rec, cnt, _ = idx.run(qI, wI)
+    rec, cnt, hists = idx.run(qI, wI, keep_hists=keep is not None)
     q16 = ttnn.reshape(ttnn.multiply(q, 1.0 / 16.0), [1, 1, 16 * Tp, 256])
     att = Attention(mesh, cache, pt, Tp)
     o, m, lt = att.run(q16, rec, cnt)
     ttnn.deallocate(q16)
     if keep is not None:
-        keep.update(rec=rec, cnt=cnt, o=o, m=m, l=lt)
+        keep.update(rec=rec, cnt=cnt, o=o, m=m, l=lt, hists=hists)
     else:
         ttnn.deallocate(rec)
         ttnn.deallocate(cnt)
