@@ -628,3 +628,6 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   (radix) inside. Verification queued: unit cases through the window, a 3500-step walk across it, and the old root
   expected to hang at 44100. Not seen before because B=32 (one core per user) never takes that path and earlier
   served runs did not sit at B=1 inside the window.
+- 00:15Z QSA stateful K/V reads (QSA_KVSTATE, bit-identical) measured in the whole model: B=32 32K (ROUTES=text,
+  aliased) 49.10 → **48.25 ms** (DRAM util 0.532); per QSA program B=24 16K −153 µs, B=16 32K −64, B=8 −15, B=2 −3,
+  B=1 +1.5 (so on for B ≥ 2). B=32 4K at default settings 44.52 ms (util 0.551).
