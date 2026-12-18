@@ -270,7 +270,26 @@ def build(md, L, li, t, B):
             noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC,
         )
         kr = ukd.get_kernel_descriptors()
-        sem_d = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in sems.values()]
+        nohub = [i for i in allc if i != HUB]
+        sem_cores = dict(
+            sem_ss=LEAD + [HUB],
+            sem_dp=LEAD + [HUB],
+            sem_r=HCR,
+            sem_h=HCR,
+            sem_xf=XFR,
+            sem_gx=GDN,
+            sem_cs=GDN,
+            sem_of=HCR,
+            sem_g=[HUB],
+            sem_xg=[HUB],
+            sem_wr=[HUB],
+            sem_go=nohub,
+            sem_og=[HUB],
+        )
+        sem_d = [
+            ttnn.SemaphoreDescriptor(id=i, core_ranges=crs([core(c) for c in sem_cores[k]]), initial_value=0)
+            for k, i in sems.items()
+        ]
         prog = ttnn.ProgramDescriptor(kernels=kr.kernels, cbs=la.descs, semaphores=sem_d)
         g = kr.get_group_by_arg("is_hub", 1)
         src, dst = md.get_fabric_node_id(coord), md.get_fabric_node_id(other)
