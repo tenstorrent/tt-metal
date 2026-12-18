@@ -74,8 +74,9 @@ def build_program(
     k_new=None,
     v_new=None,
 ):
-    """k_new / v_new: the step's new K / V rows (P1's k, v user-core shards, rows = kv heads). Given, the program also
-    writes them into the cache (AT_KV_UPDATE, replaces paged_update_cache): needs V on the writer."""
+    """k_new / v_new: the step's new K / V rows as P1's bfp8 copies (pre_attn.kv8_tensors: [16, 32] tiles, page
+    head * DHt + d, row = user). Given, the program also writes them into the cache (AT_KV_UPDATE, replaces
+    paged_update_cache): needs V on the writer."""
     glob = kind == "global"
     hd = cfg.g_head_dim if glob else cfg.s_head_dim
     DHt = hd // 32
@@ -134,8 +135,9 @@ def build_program(
     cb("ctrl", 2, ttnn.uint32, page=64)
     upd = k_new is not None
     assert not upd or (v_new is not None and v_on_writer)
-    cb("scr", 1, ttnn.uint32, page=MAXE * 4 + 64 * DHt)  # reader: pos + page-table window (+ new K row)
-    cb("wscr", 1, ttnn.uint32, page=MAXE * 4 + 64 * DHt)  # writer: pos + page-table window (+ new V row)
+    assert not upd or TH == 16, "the fused cache update reads P1's [16, 32] bfp8 k / v tiles"
+    cb("scr", 1, ttnn.uint32, page=MAXE * 4 + 576 * DHt)  # reader: pos + page-table window (+ new K tiles)
+    cb("wscr", 1, ttnn.uint32, page=MAXE * 4 + 576 * DHt)  # writer: pos + page-table window (+ new V tiles)
     cb("qk", CK)
     cb("oim", DHt)
     cb("acc", DHt)
@@ -167,9 +169,9 @@ def build_program(
     nrd = W * (2 if v_on_writer else 1)  # reading RISCs
     RB = max(1, (512 // nrd) * 1152 // ktb) if rb is None else rb  # the stock SDPA reader's in-flight bound
     rd_ct = [ids[n] for n in ("q", "k", "v", "ctrl", "scr")] + common + [ktb, MAXE, RB]
-    rd_ct += ta(k_cache) + ta(v_cache) + ta(page_table) + ta(pos)
+    rd_ct += ta(k_cache) + ta(v_cache) + ta(page_table) + ta(pos) + (ta(k_new) if upd else [])
     wr_ct = [ids[n] for n in ("scale", "mask", "wscr", "io", "im", "il", "so", "sm", "sl", "fin", "v")] + common
-    wr_ct += [ktb, MAXE, RB] + ta(pos) + ta(v_cache) + ta(page_table)
+    wr_ct += [ktb, MAXE, RB] + ta(pos) + ta(v_cache) + ta(page_table) + (ta(v_new) if upd else [])
     cp_names = ["q", "k", "v", "mask", "scale", "ctrl", "qk", "oim", "acc", "cmax", "pmax", "csum", "psum"]
     cp_names += ["ed1", "ed2", "io", "im", "il", "so", "sm", "sl", "fin"]
     lev = []

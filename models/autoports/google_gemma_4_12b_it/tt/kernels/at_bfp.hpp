@@ -55,3 +55,24 @@ inline void bfp8_put_row(uint32_t tile, uint32_t row, uint32_t r) {
         }
     }
 }
+
+// Copies row b of a [16, 32] bfp8_b tile (src: 32 exponent bytes, face f row b at f*16 + b, then face f row b's 16
+// sign|mantissa bytes at 32 + f*256 + b*16) into row r of a [32, 32] bfp8_b tile. The source is the packer's encoding
+// of the same bf16 values the stock update packs, so the cache row comes out bit-identical to paged_update_cache.
+inline void bfp8_copy_row(uint32_t tile, uint32_t src, uint32_t b, uint32_t r) {
+    volatile tt_l1_ptr uint8_t* s8 = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(src);
+    volatile tt_l1_ptr uint32_t* s32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
+    volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile);
+    const uint32_t f0 = (r >> 4) * 2, rr = r & 15;
+    for (uint32_t h = 0; h < 2; ++h) {
+        const uint32_t f = f0 + h;
+        const uint32_t se = s8[h * 16 + b];
+        const uint32_t eb = f * 16 + rr;
+        const uint32_t sh = (eb & 3) * 8;
+        t[eb >> 2] = (t[eb >> 2] & ~(0xFFu << sh)) | (se << sh);
+        const uint32_t sw = (32 + h * 256 + b * 16) >> 2, dw = (64 + f * 256 + rr * 16) >> 2;
+        for (uint32_t i = 0; i < 4; ++i) {
+            t[dw + i] = s32[sw + i];
+        }
+    }
+}

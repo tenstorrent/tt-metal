@@ -6,9 +6,10 @@
 // height-sharded tensors that the stock paged cache update and SDPA decode ops read.
 //
 // Compile-time args: cb_x, cb_ones, cb_gam, cb_cos, cb_sin, cb_psum, cb_rinv, cb_out, cb_slot, cb_pos,
-//                    TH, B, NH, HD, sem_in, sem_rp, sem_rinv, KTX, then TensorAccessor args: gam, rope, pos
+//                    TH, B, NH, HD, sem_in, sem_rp, sem_rinv, KTX, cb_q8, KVQ8, Q8B, then TensorAccessor args:
+//                    gam, rope, pos, k8, v8
 // Runtime args: U, gam_addr, rope_addr (rope tiles, pre_attn.rope_tiles_tensor), pos_addr, q_addr, k_addr,
-// v_addr, NHT, NSL, 2 x (np, MAXP x (x, y, slot)) peers per touched head,
+// v_addr, k8_addr, v8_addr (kv8 path, else 0), NHT, NSL, 2 x (np, MAXP x (x, y, slot)) peers per touched head,
 //               per unit (kind, head, pair), then B user cores (x, y)
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -33,7 +34,10 @@ constexpr uint32_t sem_in_id = get_compile_time_arg_val(14);
 constexpr uint32_t sem_rp_id = get_compile_time_arg_val(15);
 constexpr uint32_t sem_rinv_id = get_compile_time_arg_val(16);
 constexpr uint32_t KTX = get_compile_time_arg_val(17);
-constexpr uint32_t TA0 = 18;
+constexpr uint32_t cb_q8 = get_compile_time_arg_val(18);
+constexpr bool KVQ8 = get_compile_time_arg_val(19) != 0;  // also write the bfp8 new K/V rows (P2's cache update)
+constexpr uint32_t Q8B = get_compile_time_arg_val(20);    // bytes of a [TH, 32] bfp8_b tile
+constexpr uint32_t TA0 = 21;
 
 constexpr uint32_t T16 = TH * 64, T32 = TH * 128;
 constexpr uint32_t HALF = HD / 64;  // rope pair stride in column tiles
@@ -50,6 +54,8 @@ void kernel_main() {
     out_addr[0] = get_arg_val<uint32_t>(a++);  // q
     out_addr[1] = get_arg_val<uint32_t>(a++);  // k
     out_addr[2] = get_arg_val<uint32_t>(a++);  // v
+    const uint32_t k8_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t v8_addr = get_arg_val<uint32_t>(a++);
     const uint32_t NHT = get_arg_val<uint32_t>(a++);
     const uint32_t NSL = get_arg_val<uint32_t>(a++);  // partial sums this worker receives (its heads x their workers)
     // per touched head (2 entries, padded): number of workers touching it, then MAXP x (x, y, slot at that worker)
@@ -76,6 +82,10 @@ void kernel_main() {
     const auto gam = TensorAccessor(gam_args, gam_addr, T16);
     const auto rope = TensorAccessor(rope_args, rope_addr, T32);  // rope tiles
     const auto pos_t = TensorAccessor(pos_args, pos_addr, B * 4);
+    constexpr auto k8_args = TensorAccessorArgs<pos_args.next_compile_time_args_offset()>();
+    constexpr auto v8_args = TensorAccessorArgs<k8_args.next_compile_time_args_offset()>();
+    const auto k8 = TensorAccessor(k8_args, k8_addr, Q8B);
+    const auto v8 = TensorAccessor(v8_args, v8_addr, Q8B);
 
     // ones tile ([32, 32] bf16) for the row sums
     cb_reserve_back(cb_ones, 1);
@@ -166,8 +176,24 @@ void kernel_main() {
                     noc_async_write(src + TH * 32 + b * 32, get_noc_addr(ux, uy, dst0 + 512), 32);
                 }
             }
+            if constexpr (KVQ8) {
+                // the pair's bfp8 copies (compute packs them right after the bf16 tiles): pages head * HD/32 + j
+                if (tsel != 0) {
+                    cb_wait_front(cb_q8, 2);
+                    const uint32_t q0 = get_read_ptr(cb_q8);
+                    for (uint32_t o = 0; o < 2; ++o) {
+                        const uint32_t page = head[u] * (HD / 32) + pair[u] + (o ? HALF : 0);
+                        noc_async_write(q0 + o * Q8B, tsel == 1 ? k8.get_noc_addr(page) : v8.get_noc_addr(page), Q8B);
+                    }
+                }
+            }
             noc_async_write_barrier();
             cb_pop_front(cb_out, 2);
+            if constexpr (KVQ8) {
+                if (tsel != 0) {
+                    cb_pop_front(cb_q8, 2);
+                }
+            }
         }
     }
     cb_pop_front(cb_pos, 1);

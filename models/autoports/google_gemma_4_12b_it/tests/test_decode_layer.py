@@ -3,7 +3,8 @@
 For each user b the KV cache holds the golden K/V of positions < p_b of a golden text; the layer runs one decode
 step at p_b with the golden layer input and is compared with the golden layer output (and K/V at p_b).
 Usage: python tests/test_decode_layer.py [layers...]   env: DL_B (batch, default 4), DL_TEXT (default gpqa),
-       DL_TH (tile height, default 16)
+       DL_TH (tile height, default 16), DL_UPD_CHECK=1 (also run the step with the other KV-update path, the stock
+       paged_update_cache or P2's fused one, on a copy of the cache, and require identical caches)
 """
 import os
 import sys
@@ -117,8 +118,31 @@ def main():
                     dst,
                 )
             print(f"layer {layer}: setup {time.time()-t0:.0f}s", flush=True)
+            upd_check = os.environ.get("DL_UPD_CHECK") == "1"
+            if upd_check:
+                kc2, vc2 = ttnn.clone(kc), ttnn.clone(vc)
             L.forward(bk, ready, 0, kc, vc, pt)
             ttnn.synchronize_device(mesh)
+            if upd_check:
+                mode = dm.P2_KVUPD
+                dm.P2_KVUPD = not mode
+                L.progs.clear()
+                L.p2.clear()
+                L.forward(bk, ready, 0, kc2, vc2, pt)
+                ttnn.synchronize_device(mesh)
+                dm.P2_KVUPD = mode
+                L.progs.clear()
+                L.p2.clear()
+                for nm, a_, b_ in (("K", kc, kc2), ("V", vc, vc2)):
+                    for c, (ta_, tb_) in enumerate(zip(ttnn.get_device_tensors(a_), ttnn.get_device_tensors(b_))):
+                        x1, x2 = ttnn.to_torch(ta_).float(), ttnn.to_torch(tb_).float()
+                        nd = (x1 != x2).sum().item()
+                        print(
+                            f"    upd check {nm} chip {c}: {nd} values differ (fused={mode} vs {not mode})", flush=True
+                        )
+                        assert nd == 0, "fused KV-cache update differs from paged_update_cache"
+                for t in (kc2, vc2):
+                    ttnn.deallocate(t)
             outs = [ttnn.to_torch(t).float().reshape(th, 3840)[:B] for t in ttnn.get_device_tensors(bk.xf[1])]
             same = (outs[0] - outs[1]).abs().max().item()
             o = outs[0]

@@ -94,6 +94,10 @@ void kernel_main() {
     constexpr auto pt_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
     const auto vc = TensorAccessor(v_args, v_addr, ktb);
     const auto pt = TensorAccessor(pt_args, pt_addr, pt_page);
+#ifdef AT_KV_UPDATE
+    constexpr auto v8_args = TensorAccessorArgs<pt_args.next_compile_time_args_offset()>();
+    const auto v8 = TensorAccessor(v8_args, vnew_addr, 544);
+#endif
 
     const uint32_t item0 = w * ipw;
     const uint32_t u = item0 / (G * S);
@@ -125,13 +129,9 @@ void kernel_main() {
     noc_async_read(pos_t.get_noc_addr(0), scr, 64);
 #ifdef AT_KV_UPDATE
     {
-        const uint32_t ux = get_arg_val<uint32_t>(uc0 + 2 * u);
-        const uint32_t uy = get_arg_val<uint32_t>(uc0 + 2 * u + 1);
         const uint32_t gg = (item0 / S) % G;
         for (uint32_t d = 0; d < DHt; ++d) {
-            const uint64_t src = get_noc_addr(ux, uy, vnew_addr + d * 2048 + gg * 32);
-            noc_async_read(src, scr + MAXE * 4 + d * 64, 32);
-            noc_async_read(src + 512, scr + MAXE * 4 + d * 64 + 32, 32);
+            noc_async_read(v8.get_noc_addr(gg * DHt + d), scr + MAXE * 4 + d * 576, 544);
         }
     }
 #endif
@@ -198,7 +198,7 @@ void kernel_main() {
                 const uint32_t id0 = ((phys * NKV + g0) * BT + th % BT) * DHt;
                 for (uint32_t d = 0; d < DHt; ++d) {
                     const uint32_t slot = vw + (t * DHt + d) * ktb;
-                    bfp8_put_row(slot, scr + MAXE * 4 + d * 64, gm.p & 31);
+                    bfp8_copy_row(slot, scr + MAXE * 4 + d * 576, u, gm.p & 31);
                     noc_async_write(slot, vc.get_noc_addr(id0 + d), ktb);
                 }
             }

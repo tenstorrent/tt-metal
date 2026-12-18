@@ -49,6 +49,7 @@ class Bucket:
     attn: dict  # "sliding"/"global" -> concat-heads output [1, 1, B, 8*hd] (fixed buffer read by P4)
     pos: ttnn.Tensor  # int32 [B]
     rope: dict  # "sliding"/"global" -> this step's rope tiles at pos (pre_attn.rope_tiles_tensor), read by P1
+    kv8: dict = None  # "sliding"/"global" -> (k8, v8) bfp8 new K/V rows written by P1 for P2's cache update
 
 
 BUCKET_START = {
@@ -83,14 +84,17 @@ def make_bucket(mesh, cfg: Gemma4Config, B, th):
         "sliding": p1.rope_tiles_tensor(mesh, cfg.s_head_dim, th),
         "global": p1.rope_tiles_tensor(mesh, cfg.g_head_dim, th),
     }
-    return Bucket(B, th, xf, xb, qkv, attn, pos, rope)
+    kv8 = {
+        "sliding": p1.kv8_tensors(mesh, cfg.s_kv_heads // cfg.tp, cfg.s_head_dim, th),
+        "global": p1.kv8_tensors(mesh, 1, cfg.g_head_dim, th),
+    }
+    return Bucket(B, th, xf, xb, qkv, attn, pos, rope, kv8)
 
 
 FUSED_ATTN = os.environ.get("GEMMA4_FUSED_ATTN", "1") == "1"  # P2 (fused/attn.py); 0: stock SDPA + concat ops
-# P2 also writes the step's new K/V rows into the paged cache (replaces the two paged_update_cache ops)
-# Off: experimental. With the enlarged kernel-config ring the two paged_update_cache programs cost ~0.02-0.07 ms/step
-# at b1 and the fused write made b16 0.25-0.5 ms slower; its cache rows also differ from paged_update_cache's
-# (tests/test_attn.py AT_UPD=1 fails, decode KL 0.0325 vs 0.0206). Kept for the record, see REPORT.md attempts.
+# P2 also writes the step's new K/V rows into the paged cache (replaces the two paged_update_cache programs): P1 packs
+# its bf16 k/v outputs to bfp8 (kv8 tensors, same packer quantization as the stock op), P2 copies user u's row bytes
+# into the cache tile it holds for attention and writes the tile back.
 P2_KVUPD = os.environ.get("GEMMA4_P2_KVUPD", "0") == "1"
 # P4 weight ring depth in blocks per worker (at most 12: one NoC transaction id each): deep enough to keep DRAM streaming through the all-reduce /
 # all-gather waits between its matmul stages
@@ -155,8 +159,10 @@ class DecodeLayer:
             return self.progs[key]
         q, k, v = bk.qkv[self.kind]
         rope = bk.rope[self.kind]
-        pr1 = p1.build_program(self.mesh, self.pre, bk.xb[parity], rope, bk.pos, q, k, v, bk.B, bk.th)
-        io1 = [bk.xb[parity], rope, bk.pos, q, k, v, self.pre.w, self.pre.gam(bk.th)]
+        kv8 = bk.kv8[self.kind] if (FUSED_ATTN and P2_KVUPD) else None
+        assert kv8 is None or bk.th == 16, "the fused KV-cache update uses [16, 32] k / v tiles"
+        pr1 = p1.build_program(self.mesh, self.pre, bk.xb[parity], rope, bk.pos, q, k, v, bk.B, bk.th, kv8=kv8)
+        io1 = [bk.xb[parity], rope, bk.pos, q, k, v, self.pre.w, self.pre.gam(bk.th)] + (list(kv8) if kv8 else [])
         attn = bk.attn[self.kind]
         xres, xo, xob = bk.xf[parity], bk.xf[1 - parity], bk.xb[1 - parity]
         pr4 = p4.build_program(
@@ -187,7 +193,7 @@ class DecodeLayer:
             g = self.mesh.compute_with_storage_grid_size()
             assert tensor_cores(out)[:8] == [(n % g.x, n // g.x) for n in range(8)], "P2 writes head n to core n"
             upd = P2_KVUPD
-            assert not upd or tensor_cores(kn) == tensor_cores(q) == tensor_cores(vn)
+            k8, v8 = bk.kv8[self.kind]
             prog = p2.build_program(
                 self.mesh,
                 self.kind,
@@ -200,10 +206,10 @@ class DecodeLayer:
                 bk.pos,
                 out,
                 tensor_cores(q),
-                k_new=kn if upd else None,
-                v_new=vn if upd else None,
+                k_new=k8 if upd else None,
+                v_new=v8 if upd else None,
             )
-            hit = (prog, [q, k_cache, v_cache, page_table, bk.pos, out] + ([kn, vn] if upd else []))
+            hit = (prog, [q, k_cache, v_cache, page_table, bk.pos, out] + ([k8, v8] if upd else []))
             self.p2[key] = hit
         return hit
 

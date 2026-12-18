@@ -23,6 +23,7 @@ KDIR = "models/autoports/google_gemma_4_12b_it/tt/kernels"
 KTX = 120
 MAXU = 4
 (CB_X, CB_W, CB_Y, CB_SQ, CB_ONES, CB_PSUM, CB_RINV, CB_GAM, CB_COS, CB_SIN, CB_Z, CB_OUT, CB_SLOT, CB_POS) = range(14)
+CB_KB, CB_Q8 = 14, 15  # k/v outputs: bf16 scratch, and their packer-made bfp8 copies (kv8 path)
 SEM_IN, SEM_RP, SEM_RINV = range(3)
 KIND_Q, KIND_K, KIND_V, KIND_KV = range(4)
 
@@ -192,6 +193,25 @@ def rope_table(mesh, cos, sin):
 ROPE_CORES = [(x, y) for y in range(6, 9) for x in range(8)]  # disjoint from lm_head.EMBED_CORES (rows 0-5)
 
 
+def kv8_tensors(mesh, nkv, hd, th):
+    """The step's new K and V rows in the cache's format: bfp8_b [nkv * th, hd] DRAM tensors of [th, 32] tiles, tile
+    (head h, column tile d) = page h * hd/32 + d, row b = user b. P1 packs them from its bf16 k / v outputs (the values
+    paged_update_cache quantizes, through the same packer), P2 copies user b's row bytes into the cache tile."""
+    z = torch.zeros(nkv * th, hd)
+    return tuple(
+        ttnn.from_torch(
+            z,
+            dtype=ttnn.bfloat8_b,
+            layout=ttnn.TILE_LAYOUT,
+            tile=ttnn.Tile([th, 32]),
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+        for _ in range(2)
+    )
+
+
 def rope_tiles_tensor(mesh, hd, th):
     """Per-step rope tiles of one layer kind: hd/64 cos tiles then hd/64 sin tiles, each a [th, 32] fp32 tile in face
     layout (row b = user b) stored as one row of a ROW_MAJOR DRAM tensor (page = one tile)."""
@@ -307,7 +327,9 @@ def build_program(
     block_tiles=20,
     num_bufs=12,
     fidelity=ttnn.MathFidelity.HiFi2,
+    kv8=None,
 ):
+    """kv8: (k8, v8) from kv8_tensors: also write the bfp8 new K/V rows for P2's fused cache update."""
     assert th in (1, 2, 4, 8, 16, 32) and 1 <= batch <= min(th, 16)
     ws, banks = workers()
     hd = W.hd
@@ -353,6 +375,9 @@ def build_program(
         cbd(CB_SLOT, f32, t32, W.nsl, wcrs),
         cbd(CB_POS, ttnn.uint32, 64, 1, wcrs, tiny=False),
     ]
+    q8b = ttnn.Tile([th, 32]).get_tile_size(ttnn.bfloat8_b)
+    if kv8 is not None:
+        cbs += [cbd(CB_KB, bf, t16, 4, wcrs), cbd(CB_Q8, ttnn.bfloat8_b, q8b, 4, wcrs)]
     sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rect.merge(fcrs), initial_value=0) for i in range(3)]
     ta = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
 
@@ -367,7 +392,9 @@ def build_program(
         rd_rt[c[0]][c[1]] = [banks[i], (banks[i] + i) & 3, 1, W.w.buffer_address() + W.offs[i] * tb, ntiles // bt]
         nsl, heads = W.peers[i]
         wr = [len(us), gam.buffer_address(), rope.buffer_address(), pos.buffer_address()]
-        wr += [q.buffer_address(), k.buffer_address(), v.buffer_address(), len(touched), nsl]
+        wr += [q.buffer_address(), k.buffer_address(), v.buffer_address()]
+        wr += [kv8[0].buffer_address(), kv8[1].buffer_address()] if kv8 is not None else [0, 0]
+        wr += [len(touched), nsl]
         for t in range(2):
             dst = heads[t][2] if t < len(heads) else []
             wr.append(len(dst))
@@ -389,9 +416,10 @@ def build_program(
         cp_rt[c[0]][c[1]] = cp
 
     wr_ct = [CB_X, CB_ONES, CB_GAM, CB_COS, CB_SIN, CB_PSUM, CB_RINV, CB_OUT, CB_SLOT, CB_POS]
-    wr_ct += [th, batch, W.nh, hd, SEM_IN, SEM_RP, SEM_RINV, KTX] + ta(gam) + ta(rope) + ta(pos)
+    wr_ct += [th, batch, W.nh, hd, SEM_IN, SEM_RP, SEM_RINV, KTX, CB_Q8, int(kv8 is not None), q8b]
+    wr_ct += ta(gam) + ta(rope) + ta(pos) + (ta(kv8[0]) + ta(kv8[1]) if kv8 is not None else ta(gam) + ta(gam))
     cp_ct = [CB_X, CB_W, CB_Y, CB_SQ, CB_ONES, CB_PSUM, CB_RINV, CB_GAM, CB_COS, CB_SIN, CB_Z, CB_OUT, bt, W.nh, KTX]
-    cp_ct += [CB_SLOT, f32_bits(1.0 / hd), f32_bits(1e-6)]
+    cp_ct += [CB_SLOT, f32_bits(1.0 / hd), f32_bits(1e-6), CB_KB, CB_Q8, int(kv8 is not None)]
     hub_ct = [CB_X, KTX, SEM_IN, th] + ta(x)
     hub_rt = ttnn.RuntimeArgs()
     hub_rt[F_CORE[0]][F_CORE[1]] = [x.buffer_address(), m0.x, m0.y, m1.x, m1.y, n_rect]

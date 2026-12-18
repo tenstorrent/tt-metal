@@ -46,6 +46,9 @@ constexpr uint32_t KTX = get_compile_time_arg_val(14);
 constexpr uint32_t cb_slot = get_compile_time_arg_val(15);
 constexpr uint32_t INV_HD_BITS = get_compile_time_arg_val(16);
 constexpr uint32_t EPS_BITS = get_compile_time_arg_val(17);
+constexpr uint32_t cb_kb = get_compile_time_arg_val(18);
+constexpr uint32_t cb_q8 = get_compile_time_arg_val(19);
+constexpr bool KVQ8 = get_compile_time_arg_val(20) != 0;
 constexpr uint32_t MAXU = 4;
 
 static uint32_t ri = 0;
@@ -193,14 +196,16 @@ void kernel_main() {
         mul_tiles(cb_y, cb_rinv, ib, h, 1);
         const bool v_out = kind[u] >= 2;
         const bool k_out = kind[u] != 2;
+        // k/v tiles go through cb_kb (same bf16 bytes as cb_out) when their bfp8 copies are needed, see below
+        const uint32_t ocb = (KVQ8 && kind[u] != 0) ? cb_kb : cb_out;
         if (k_out) {
             if (v_out) {
                 // keep the unweighted copy for V before applying gamma
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_reconfig_data_format(cb_out);
-                pack_one(0, cb_out);
-                pack_one(1, cb_out);
+                pack_one(0, ocb);
+                pack_one(1, ocb);
                 tile_regs_release();
                 tile_regs_acquire();
                 mul_tiles(cb_y, cb_rinv, ia, h, 0);
@@ -229,7 +234,7 @@ void kernel_main() {
             sub_binary_tile(0, 1, 0);
             tile_regs_commit();
             tile_regs_wait();
-            pack_one(0, cb_out);
+            pack_one(0, ocb);
             tile_regs_release();
             // out_b = z_b*cos + z_a*sin
             tile_regs_acquire();
@@ -240,16 +245,40 @@ void kernel_main() {
             add_binary_tile(0, 1, 0);
             tile_regs_commit();
             tile_regs_wait();
-            pack_one(0, cb_out);
+            pack_one(0, ocb);
             tile_regs_release();
             cb_pop_front(cb_z, 2);
         } else {
             tile_regs_commit();
             tile_regs_wait();
             pack_reconfig_data_format(cb_out);
-            pack_one(0, cb_out);
-            pack_one(1, cb_out);
+            pack_one(0, ocb);
+            pack_one(1, ocb);
             tile_regs_release();
+        }
+        if constexpr (KVQ8) {
+            // copy each bf16 k/v tile back into DEST and pack it twice: the bf16 output (identical bytes) and its
+            // bfp8_b copy. Quantizing the bf16-rounded values, as paged_update_cache's packer does, keeps the cache
+            // rows bit-identical to the stock update.
+            if (kind[u] != 0) {
+                const uint32_t n = kind[u] == 3 ? 4 : 2;
+                cb_wait_front(cb_kb, n);
+                reconfig_data_format_srca(cb_kb);
+                copy_init(cb_kb);
+                for (uint32_t t = 0; t < n; ++t) {
+                    tile_regs_acquire();
+                    copy_tile(cb_kb, t, 0);
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    pack_reconfig_data_format(cb_out);
+                    pack_one(0, cb_out);
+                    pack_reconfig_data_format(cb_q8);
+                    pack_one(0, cb_q8);
+                    tile_regs_release();
+                }
+                cb_pop_front(cb_kb, n);
+                pack_reconfig_data_format(cb_out);
+            }
         }
     }
     cb_pop_front(cb_y, NT);

@@ -61,6 +61,10 @@ void kernel_main() {
     const auto vc = TensorAccessor(v_args, v_addr, ktb);
     const auto pt = TensorAccessor(pt_args, pt_addr, pt_page);
     const auto pos_t = TensorAccessor(pos_args, pos_addr, B * 4);
+#ifdef AT_KV_UPDATE
+    constexpr auto k8_args = TensorAccessorArgs<pos_args.next_compile_time_args_offset()>();
+    const auto k8 = TensorAccessor(k8_args, knew_addr, 544);
+#endif
 
     const uint32_t item0 = w * ipw;
     const uint32_t u = item0 / (G * S);
@@ -82,11 +86,9 @@ void kernel_main() {
             noc_async_read(src + 512, qw + d * TH * 64 + TH * 32, TH * 32);
         }
 #ifdef AT_KV_UPDATE
-        // new K row g (kv head) of each [32, 32] tile of the user's k shard: 16 values in face 0, 16 in face 1
+        // the step's new K tiles of kv head g (P1's bfp8 copies, row u = this user), 576 B apart
         for (uint32_t d = 0; d < DHt; ++d) {
-            const uint64_t src = get_noc_addr(ux, uy, knew_addr + d * 2048 + g * 32);
-            noc_async_read(src, scr + MAXE * 4 + d * 64, 32);
-            noc_async_read(src + 512, scr + MAXE * 4 + d * 64 + 32, 32);
+            noc_async_read(k8.get_noc_addr(g * DHt + d), scr + MAXE * 4 + d * 576, 544);
         }
 #endif
     }
@@ -155,7 +157,7 @@ void kernel_main() {
                 const uint32_t id0 = ((phys * NKV + g) * BT + th % BT) * DHt;
                 for (uint32_t d = 0; d < DHt; ++d) {
                     const uint32_t slot = kw + (d * CK + t) * ktb;
-                    bfp8_put_row(slot, scr + MAXE * 4 + d * 64, gm.p & 31);
+                    bfp8_copy_row(slot, scr + MAXE * 4 + d * 576, u, gm.p & 31);
                     noc_async_write(slot, kc.get_noc_addr(id0 + d), ktb);
                 }
             }
