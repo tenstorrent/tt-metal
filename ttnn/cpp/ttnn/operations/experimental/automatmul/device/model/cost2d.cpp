@@ -287,9 +287,18 @@ double c_blk(int64_t tiles_per_sub, int64_t nb, bool power = false) {
 // busy cycle rises with FPU duty (DUTY_K, MEAS_cp s9 / s12; DESIGN §1.8, §2.0 Clock, §2.10). Note: c_blk is called with
 // power = false here, so FASTBLK's cycles enter at nb > 2. CAL2 (DESIGN §2.72): x clk::in0_k of the activation's format
 // (atb: its bytes per 32-row page).
+bool blkmax_enabled();
+double unpack_pair_cycles(int64_t sh, int64_t sw, uint32_t w_tb, bool mmb);
 double kernel_busy(const std::string& dtype, const std::string& fid, int64_t sh, int64_t sw, int64_t pcm, int64_t pcn,
                    int64_t Kt, int64_t nb, double cyc, double rl_cyc, int64_t cores, double atb) {
-    const double cyc_blk = c_blk(sh * sw, nb) + C::C_NOCW;
+    double cyc_blk = c_blk(sh * sw, nb) + C::C_NOCW;
+    if (blkmax_enabled() && nb > 0) {
+        // FIT4 (2D_BLKMAX): the busy cycles follow the block's corrected cycles: the fixed work hidden in the unpack
+        // thread's slack adds none (CAL2's blk probe, 2026-12-18: block cycles draw as busy FPU cycles, flat in nb)
+        const double pb = double(pcm * pcn) * double(Kt / nb);
+        cyc_blk = std::max(0.0, pb * unpack_pair_cycles(sh, sw, dtype == "bf16" ? 2048u : 1088u, false) + cyc_blk -
+                                    pb * cyc);
+    }
     const double per_core = double(pcm * pcn * Kt) * cyc + double(nb) * cyc_blk + rl_cyc;
     const double d = double(16 * phases(fid) * pcm * pcn * Kt) / per_core;
     return double(cores) * per_core * clk::duty_k(dtype, fid, d) * clk::in0_k(atb / 1024.0);
