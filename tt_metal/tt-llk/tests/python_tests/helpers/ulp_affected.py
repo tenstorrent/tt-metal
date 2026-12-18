@@ -23,6 +23,7 @@ import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .chip_architecture import get_chip_architecture
 from .llk_params import MathOperation
 from .ulp_table import (
     BudgetKey,
@@ -106,7 +107,7 @@ def build_digest(root: Path, build: str) -> str | None:
     own = sorted((root / build / "elf").glob("*.elf"))
     if not own:
         return None
-    shared = sorted((root / "shared" / "elf").glob("*.elf"))
+    shared = sorted((root / f"shared-{get_chip_architecture()}" / "elf").glob("*.elf"))
     parts = "".join(f"{elf.name}:{loaded_digest(elf)}\n" for elf in own + shared)
     return hashlib.sha256(parts.encode()).hexdigest()
 

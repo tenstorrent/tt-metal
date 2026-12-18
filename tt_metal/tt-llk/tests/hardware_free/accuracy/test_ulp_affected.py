@@ -8,6 +8,7 @@ import struct
 
 import pytest
 from helpers import ulp_affected
+from helpers.chip_architecture import get_chip_architecture
 from helpers.format_config import DataFormat
 from helpers.llk_params import ApproximationMode, DestAccumulation, MathOperation
 from helpers.ulp_affected import (
@@ -75,7 +76,7 @@ def _build(root, shared=None, **elf):
     """*root* as one build of CELL, and the shared ELF every cell loads."""
     for path, fields in (
         (root / CELL.build / "elf" / "math.elf", elf),
-        (root / "shared/elf/brisc.elf", shared or {}),
+        (root / f"shared-{get_chip_architecture()}/elf/brisc.elf", shared or {}),
     ):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(_elf(**fields))
