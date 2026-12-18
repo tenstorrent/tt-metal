@@ -807,6 +807,15 @@ void kernel_main() {
     const uint32_t ready = get_semaphore(0);
     const bool received = wait_min(ready, 1);
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready), 0);
+#if PIPELINE
+    // Cache the request lists across both waves. No sender handles more than
+    // 16 destinations on this mesh, including the single-link configuration.
+    for (uint32_t m = 0; m < n_mine; ++m) {
+        const uint32_t d = get_arg_val<uint32_t>(mine + m) & 63u;
+        noc_async_read(IB.get_noc_addr(d * REGION), meta + m * 4 * 704, 4 * 704);
+    }
+    noc_async_read_barrier();
+#endif
     for (uint32_t wave = 0; wave < (EARLY ? 2u : 1u); ++wave) {
         // Second half. Read exactly the requested rows. Their final positions
         // follow the request order, so no return-side index parsing is needed.
@@ -815,16 +824,15 @@ void kernel_main() {
 #if PIPELINE
             // Keep one group of table reads outstanding while emitting the previous group.
             // The two buffers each hold a full 160-row group, including the all-equal prompt.
-            noc_async_read(IB.get_noc_addr(cur * REGION), meta, 4 * 704);
-            noc_async_read_barrier();
+            const auto request = mv + m * 4 * 176;
             uint32_t previous = 0;
             for (uint32_t g = 0; g <= 4; ++g) {
-                const uint32_t total = received && g < 4 && mv[g * 176] <= 160 ? mv[g * 176] : 0;
-                const uint32_t prefix = EARLY && total ? mv[g * 176 + 161] : total;
+                const uint32_t total = received && g < 4 && request[g * 176] <= 160 ? request[g * 176] : 0;
+                const uint32_t prefix = EARLY && total ? request[g * 176 + 161] : total;
                 const uint32_t count = wave ? total - prefix : prefix;
                 const uint32_t dst = buf + (g & 1) * 160 * STAGE_BYTES;
                 for (uint32_t j = 0; j < count; ++j) {
-                    const uint32_t lr = mv[g * 176 + 1 + j + (wave ? prefix : 0)];
+                    const uint32_t lr = request[g * 176 + 1 + j + (wave ? prefix : 0)];
                     const uint32_t off = ((lr % ROWS_PER_PAGE) * ROW_BYTES) & ~63u;
                     const uint64_t src = g >= 2 ? T1.get_noc_addr(lr / ROWS_PER_PAGE, off)
                                                 : T0.get_noc_addr(lr / ROWS_PER_PAGE, off);
@@ -1508,6 +1516,7 @@ class EngramLookup:
                     if r2 != r:
                         d = r2 * C + c
                         peers[dirs[dest_sender[d]]].append(d)
+                max_peers = max(dest_sender.count(k) for k in range(len(dirs)))
                 prog = ttnn.ProgramDescriptor()
                 used = [hub] + hash_cores + conv_cores + send_cores[: len(dirs)]
                 all_crs = _crs(used)
@@ -1543,7 +1552,7 @@ class EngramLookup:
                         2 * (self.Q if self.pipeline else self.rpp) * STAGE
                         + 256 * 8
                         + 16 * 160
-                        + (1 + L * self.Q * self.slots) * 4
+                        + (max_peers * 4 * 704 if self.pipeline else (1 + L * self.Q * self.slots) * 4)
                         + 128,
                         send_cores[: len(dirs)],
                     ),
