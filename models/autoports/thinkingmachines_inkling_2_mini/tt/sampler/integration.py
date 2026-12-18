@@ -109,6 +109,11 @@ class AsyncDecode:
             if slot not in self.sampling:
                 raise ValueError("Device decode before initial sampling reload")
             values = self.sampling[slot]
+            # input_batch.py encodes top_k=1 with a zero nucleus sentinel.
+            # Our sampler has an explicit k=1 argmax path. Pass the full
+            # nucleus for that path so public probability validation stays strict.
+            if values["top_k"] == 1 and values["top_p"] == 0.0:
+                values["top_p"] = 1.0
             if reset:
                 self.seeds[slot] = secrets.randbits(64)
             for field, value in values.items():

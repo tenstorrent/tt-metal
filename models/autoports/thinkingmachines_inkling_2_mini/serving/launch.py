@@ -98,6 +98,7 @@ def main():
     )
     if not args.standin:
         tt["sample_on_device_mode"] = "decode_only"
+        os.environ["INKLING_FILTER_PARALLEL"] = "1"
     cmd = [
         sys.executable,
         "-m",

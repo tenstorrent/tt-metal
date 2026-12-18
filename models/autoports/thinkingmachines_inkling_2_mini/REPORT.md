@@ -1,4 +1,4 @@
-Current item: distribute residual softmax rows among channel workers | started 2026-12-18 17:03:14 UTC | next: validate controller latency and precision | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
+Current item: handle the plugin greedy sentinel and repeat all 22 API cases | started 2026-12-18 17:05:34 UTC | next: dynamic prompt verification | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
 
 # Inkling 2 Mini on QB2
 
@@ -273,3 +273,13 @@ Dynamic wide comparison estimate 0.15 h. Test the 579 short positions in 111, 12
 ### Parallel residual reduction
 
 Estimate 0.15 h. At B16 each stripe loads 24×16×64 bytes and evaluates 16 or 32 softmaxes. Send each 64-byte partial to a single token owner for normalization, then return one 64-byte coefficient line. Vectorize the final RMS over tokens. Estimated savings of 15–35 µs per 16-row branch and 2–4 ms per B16 step. Keep scalar token work for B1. A separate opt-in degree 4/4 rational approximation in squared gate input on [0,8.5] replaces exp, float sample max absolute error 3.23e-7, targeting a 25% reduction in gate evaluation.
+
+### API regression and greedy sentinel
+
+**c80afc8a636**, TTI 024254b3abed6b4e428c56d08ef9e5f17a483182. 11/22 passed in 17.41 s, output directory 1797613311726203632. Elapsed job 0.038 h. Computed 1140 prefill tokens and 256 decode steps including 18 host (7.03%). No speed results, since the engine terminated.
+
+- Determinism top_k=1 was an adapter defect. The pinned plugin input_batch.py lines 530–539 forces top_p=0 when k=1. At 17:04:07 the adapter forwarded t=1, k=1, p=0 to pack(), which correctly requires a probability in (0,1]. Model execution terminated. The adapter must map the sentinel to an unrestricted nucleus for the explicit k=1 argmax branch.
+- Determinism top_p=0.01 and the nine penalty cases (presence 1.2, frequency 1.2 and repetition 1.5, each with repeat_trap, natural_repetition and semantic_repetition) failed due to that same service defect. All ten received engine-dead or connection errors. Their parameter effects could not be measured on this revision. No waivers.
+- The stop, verbatim echo and seed tests passed with direct text enabled. All 22 tests are required again after correcting the sentinel.
+
+Estimated 0.04 h to implement and 0.23 h to repeat. Standalone distributed filtering at 8695013240e passed reference draws, ties, signed seeds and mask checks. Filtered B1/16 4.71/5.22 ms versus serial 60.76/67.73 ms. Expect ~56 ms improvement per filtered decode, with no change to greedy or unrestricted sampling.
