@@ -132,20 +132,11 @@ def test_clamp_int_bounds(device, min_val, max_val):
     assert_equal(golden, result)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#51498: int32 clamp with one int bound defaults the other to ±16775716 instead of the int32 limit",
-)
 @pytest.mark.parametrize("min_val, max_val", [(5, None), (None, 5)], ids=["min_only", "max_only"])
 def test_clamp_one_int_bound(device, min_val, max_val):
     """clamp(x, min=5) and clamp(x, max=5) on int32.
 
-    | Input range         | Check | Reason                                     |
-    |---------------------|-------|--------------------------------------------|
-    | all                 | exact | the missing bound must not clamp           |
-    | |x| > 16775716      | fails | the device clamps to ±16775716, the        |
-    |                     |       | default composite clamp uses for the       |
-    |                     |       | missing int bound                          |
+    The missing bound means the int32 limit, so it must not clamp.
     """
     input_tensor = generate_int32_values()
 
