@@ -26,11 +26,22 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 17:06 | Earlier scratch clear | 0.10 | 0.33 | aa6341459e passed 30 cases. Median B1/B3/B16 time with 3 writer rows was 87.75/210.89/485.16 µs versus 88.26/222.82/500.52 µs without early clearing. |
 | 17:08 | Scaled cache and wiring | 0.16 | 0.10 | 045c652d02e and b6414b7c88b prepare and load 46 GiB across all 24 physical layers separately. Verified a saved expert per layer bitwise against FP32 reconstruction on all ranks. |
 | 17:14 | Wide scaled prefill | 0.40 | 0.44 | 83141bfadea passed S. 52fa920d47e matched decoder on all four ranks for all 75 cases across S, X and XA. See details below. |
-| 17:27 | Share high and low inputs | 0.20 | active | c505c273449 broadcasts each expert input to all nine workers in its row. |
-| 17:30 | Long corpus and timing | 0.25 | active | cf298274388 generates 2048 normal prompt rows using reference layers 0–5 on the CPU. Visit 0 and 5 goldens include FP32 MoE inputs and outputs and the eight selected IDs. |
-| 17:31 | Reuse repeated weights | 0.25 | active | fde0a1e9238 shares gate/up along runs of adjacent rows with the same expert and retains down weights across the same run. |
-| 17:34 | Profile and separate readers | 0.25 | active | f60579606c5 adds stage timing. 2d4e1e59680 separates gate/up and down onto opposite NoCs. |
-| 17:39 | Distribute router selection | 0.18 | active | 9e3f2af4917 shares projected scores across 64 workers for short prompts. |
+| 17:27 | Share high and low inputs | 0.20 | 0.55 | c505c273449 broadcasts each expert input to all nine workers in its row. |
+| 17:30 | Long corpus and timing | 0.25 | 0.24 | cf298274388 generates 2048 normal prompt rows using reference layers 0–5 on the CPU. Visit 0 and 5 goldens include FP32 MoE inputs and outputs and the eight selected IDs. |
+| 17:31 | Reuse repeated weights | 0.25 | 0.33 | fde0a1e9238 shares gate/up along runs of adjacent rows with the same expert and retains down weights across the same run. |
+| 17:34 | Profile and separate readers | 0.25 | 0.34 | f60579606c5 adds stage timing. 2d4e1e59680 separates gate/up and down onto opposite NoCs. |
+| 17:39 | Distribute router selection | 0.18 | 0.26 | 9e3f2af4917 shares projected scores across 64 workers for short prompts. |
+| 17:50 | Correct gate/up multicast address | 0.20 | 0.17 | f60579606c5 and 9e3f2af4917 failed on the 86 tokens in noninitial expert blocks. ffe2cf50acc uses the newly reserved producer address and passed all 16 test cases. |
+| 17:51 | Short reads and column relays | 0.20 | 0.16 | e96d974349d passed eight comparisons. Column relays reduce activation gathering from 35–42 to 9 µs per wave. |
+| 17:55 | Parallel assignment table | 0.18 | 0.16 | a4c0e5bba30 passed six tests. Prefix counts and independent worker writes reduce 2048-token dispatch setup from 1.08 to 0.51 ms. |
+| 18:01 | Direct fast launcher | 0.18 | 0.10 | 93034de1063 passed all 42 comparisons against narrow decode. S uses dual reads, distributed top-eight, weight reuse and column relays. X and XA share input and reuse weights. |
+| 18:03 | Share single-term input stripes | 0.12 | 0.16 | c72e0815158 trades persistent X stripes for more gate/up staging. Also measure XA and X with column relays. |
+| 18:06 | Overlap next-wave broadcasts | 0.15 | 0.13 | 58a807007ef gives even and odd waves different semaphore pairs. Passed all eight cases but regressed 128-token S to 1.32–1.44 ms. |
+| 18:09 | Two 32-token groups | 0.20 | 0.14 | 9e1cfefca6b halved repeated gate/up loads but blocked on the second input tile. Exact in all cases, slower at 2048 with 6.48–6.59 ms. |
+| 18:12 | Second direct launcher | 0.15 | 0.14 | f101f252744 passed all 42 cases. The original fast=True choice remains available. |
+| 18:14 | Dual streams with low input | 0.16 | active | 68397bf4ca6 overlaps down weights with gate and up loads and distributes router choices for groups of 16 tokens. |
+| 18:17 | Full high and low tiles | 0.18 | active | 18bf2a02791 computes 32 input rows at a time, merging and splitting residuals in adjacent destination tiles. |
+| 18:19 | Stage low terms concurrently | 0.18 | active | e5b796d5f44 reclaims schedule storage on prompts up to 1024 tokens for an independent second input buffer. |
 
 ### Device results on 8f3296e606b
 
@@ -103,3 +114,27 @@ The scaled probe at 52fa920d47e compared grouped prefill with 16-token decoder l
 | XA | 3 | 0.000757–0.000917 | 0.015193 |
 
 The first 2048 distinct positions in the long teacher-forced corpus yielded 579 S assignment blocks and 1086 XA assignment blocks on average at visits 0 and 5. Counting one weight load for contiguous runs of one expert within an eight-slot wave gives 181.5 loads for S and 241 for XA. The traffic floor for S falls from 4.67 to 1.54 ms and for XA from 8.94 to 2.35 ms assuming the inputs are shared within each row for XA. At 128 tokens the same comparison gives 0.97 to 0.91 ms for S and 1.12 to 0.95 ms for XA. Separating the two DRAM readers and parallelizing the top-eight selection aim to shorten the 128-token case.
+
+
+### Timings on distinct long-prompt positions
+
+The exact baseline cf298274388 and direct launcher 93034de1063 both match every narrow decoder FP32 rank output on the two saved visits. The fast launch comparisons used the public call without debug records, for 32, 64, 128, 256, 512, 1024 and 2048 positions. All unused rows remained zero. The following traced durations in milliseconds use the median of the last three synchronized batches of eight launches.
+
+| Rows | S baseline | S fast | X fast | XA baseline | XA fast |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 2.114–2.241 | 1.185–1.311 | 2.212–2.360 | 2.545–2.690 | 2.226–2.381 |
+| 2048 | 10.665–10.673 | 6.707–6.856 | 12.740–12.750 | 20.195–20.402 | 13.506–13.629 |
+
+At 128 rows, the FP32 reference selected 110 and 121 distinct experts, implying a useful floor of 856.5 and 942.0 µs including one router matrix at 512 GB/s. The S fast times reach 72.3% and 71.9% on that basis. At 2048 rows, 119 and 126 distinct experts give 926.5 and 980.9 µs, for 13.5% and 14.6%. This measure excludes repeated reads of any expert. At 2048 rows S differed in selected sets from the CPU reference on 7 and 11 rows. XA differed on 1 and 3.
+
+On visit 0 at 128 rows, routing was 204 µs until 9e3f2af4917 distributed the top-eight search over 64 writers. That reduced routing to 50 µs. The run shared by S and XA at ffe2cf50acc verified the corrected repeated-expert multicast address. At 2048 tokens sharing only the XA inputs reduced trace time from 20.28 to 18.29 ms. Sharing the expert weights too reduced it to 13.62 ms. For S, multicasting each activation down its worker column into retired router storage then reading nine contiguous columns reduced the trace time from 8.83 to 6.87 ms. Prefix counts at a4c0e5bba30 reduced it further to 6.24 ms.
+
+
+The second setting fast=2 uses shared input and parallel assignment writes on longer S prompts. X and XA also use column relays and parallel assignment writes. In f101f252744, direct timings in milliseconds were as follows. All 42 comparisons at the same seven widths again preserved all live FP32 elements on all four ranks and zero padding.
+
+| Rows | S fast=2 | X fast=2 | XA fast=2 |
+|---:|---:|---:|---:|
+| 128 | 1.197–1.283 | 1.671–1.805 | 1.703–1.818 |
+| 2048 | 4.961–4.990 | 8.756–8.816 | 9.631–9.698 |
+
+The 2048-row S time at visit 0 dropped from 6.86 to 4.99 ms. Using the same CPU selected-set denominator as above, this is 18.6% of peak useful DRAM throughput. Visit 5 reaches 19.8%. The remaining gap includes repeating blocks for busy experts, row-local input broadcasts, activation exchanges and ordered FP32 accumulator gathering.
