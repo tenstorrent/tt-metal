@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 
@@ -26,17 +27,20 @@ from ....utils.device_constants import (
 from ....utils.mochi import get_rot_transformation_mat
 from ....utils.substate import pop_substate, rename_substate
 from ....utils.tensor import bf16_tensor
-from .agmm_config import AgmmMode, agmm_kwargs, agmm_pins
+from .agmm_config import AgmmMode, agmm_kwargs, agmm_pins, use_fused_agmm
 from .length_classes import LENGTH_CLASSES, length_class
 from .vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 
 # Ring SDPA chunk pair of the dynamic-length path per device compute grid and length class, one program each.
 # Blackhole 4x8, measured per block: (320, 384) is 5 % faster at 4736 rows/device, (256, 512) 5 % faster at 13664.
 # Wormhole 4x8: (256, 512) in both classes, one program; the fastest pair at 13664 rows/device and within 0.4 % of
-# it at 4736. Blackhole P150 (QuietBox 2, 2x2): the Galaxy Blackhole pairs, not yet measured on this grid.
+# it at 4736. Blackhole P150 (QuietBox 2, 2x2, 28 heads per device on a 10x10 SDPA grid): long class measured at 18880
+# rows/device, wall per call at 125 W: (384, 256) 73.9 ms, (320, 384) 74.4, (416, 256) 76.5, (352, 256) 78.8,
+# (256, 256) 79.6, (256, 512) 82.3; (384, 384), (320, 512), (512, 256) and larger overflow L1. 384 rows split 28 x 50
+# Q chunks into exactly 14 rounds over 100 cores. Short class: the Galaxy pair, not measured here.
 DYNAMIC_RING_SDPA_CHUNKS: dict[tuple[int, int], dict[str, tuple[int, int]]] = {
     BLACKHOLE_COMPUTE_GRID: {"short": (320, 384), "long": (256, 512)},
-    BLACKHOLE_P150_COMPUTE_GRID: {"short": (320, 384), "long": (256, 512)},
+    BLACKHOLE_P150_COMPUTE_GRID: {"short": (320, 384), "long": (384, 256)},
     WORMHOLE_COMPUTE_GRID: {"short": (256, 512), "long": (256, 512)},
 }
 
@@ -238,9 +242,11 @@ class MiniMaxH3Attention(Module):
                 ccl_manager=ccl_manager,
             )
 
-        # all_gather_minimal_matmul_async folds the TP all-gather into the matmul. Ring only: on a
-        # line topology WanAttention measured the unfused path faster, so match that condition.
-        self.use_fused_agmm = ccl_manager.topology == ttnn.Topology.Ring and tp_factor > 1
+        # all_gather_minimal_matmul_async folds the TP all-gather into the matmul. On a Ring, and on a Linear TP axis
+        # of two devices when opted in (`use_fused_agmm`): on longer lines WanAttention measured the unfused path faster.
+        self.use_fused_agmm = use_fused_agmm(ccl_manager.topology, tp_factor)
+        for linear in (self.to_qkv, self.to_out):
+            linear.fused_agmm_on_linear = self.use_fused_agmm
 
         # Ring SDPA reuses the joint-attention entry point with empty joint inputs, as WanAttention does.
         self.dummy_joint_input = bf16_tensor(torch.zeros((1, self.n_local_heads, 0, head_dim)), device=mesh_device)
@@ -273,6 +279,11 @@ class MiniMaxH3Attention(Module):
             if grid not in DYNAMIC_RING_SDPA_CHUNKS:
                 raise ValueError(f"dynamic_length has no ring SDPA chunk sizes for the {grid} compute grid")
             chunks = DYNAMIC_RING_SDPA_CHUNKS[grid]
+            # For sweeps: MINIMAX_H3_RING_SDPA_CHUNKS="Q,K" serves every length class with that chunk pair.
+            override = os.environ.get("MINIMAX_H3_RING_SDPA_CHUNKS")
+            if override:
+                pair = tuple(int(v) for v in override.split(","))
+                chunks = {cls.name: pair for cls in LENGTH_CLASSES}
             self._ring_sdpa_configs = {
                 cls.name: ttnn.SDPAProgramConfig(
                     compute_with_storage_grid_size=ttnn.CoreCoord(*self.sdpa_worker_grid),

@@ -28,7 +28,12 @@ from typing import NamedTuple
 
 import ttnn
 
-from ....utils.device_constants import BLACKHOLE_COMPUTE_GRID, WORMHOLE_COMPUTE_GRID, compute_grid_key
+from ....utils.device_constants import (
+    BLACKHOLE_COMPUTE_GRID,
+    BLACKHOLE_P150_COMPUTE_GRID,
+    WORMHOLE_COMPUTE_GRID,
+    compute_grid_key,
+)
 from ....utils.matmul import agmm_worker_grid
 from .length_classes import LENGTH_CLASSES, length_class
 
@@ -107,6 +112,16 @@ def resolve_agmm_mode(mode: AgmmMode | str | None = None) -> AgmmMode:
     return AgmmMode(mode)
 
 
+def use_fused_agmm(topology: ttnn.Topology, tp_factor: int) -> bool:
+    """Whether the TP all-gather folds into the matmul (all_gather_minimal_matmul_async): on a Ring, and on a Linear
+    TP axis of two devices when MINIMAX_H3_LINE_AGMM=1."""
+    if tp_factor <= 1:
+        return False
+    if topology == ttnn.Topology.Ring:
+        return True
+    return tp_factor == 2 and os.environ.get("MINIMAX_H3_LINE_AGMM", "0") == "1"
+
+
 class AgmmLayerPin(NamedTuple):
     """One layer's pinned program: the (M, K, N) blocking per length class, the worker-grid orientation, the
     subblock (one for every class, or per class) and whether Dst accumulates in fp32."""
@@ -129,6 +144,15 @@ AGMM_PINS: dict[tuple[int, int], dict[AgmmMode, dict[tuple[int, int], AgmmLayerP
                 subblock={"short": (3, 1), "long": (2, 2)},
             ),
             (7168, 1344): AgmmLayerPin({"short": (6, 8, 6), "long": (6, 8, 6)}, transpose_core_grid=True),
+        },
+    },
+    # QuietBox 2 (P150 grid, TP=2 on a 2-device Linear axis): to_qkv (5376, 10752), to_out (7168, 2688), ff1 (5376,
+    # 14336). K_block divides K_tiles_per_device: 84 for K=5376, 112 for K=7168.
+    BLACKHOLE_P150_COMPUTE_GRID: {
+        AgmmMode.ACCURATE: {
+            (5376, 10752): AgmmLayerPin({"short": (4, 6, 16), "long": (4, 6, 16)}, transpose_core_grid=False),
+            (7168, 2688): AgmmLayerPin({"short": (6, 8, 6), "long": (6, 8, 6)}, transpose_core_grid=True),
+            (5376, 14336): AgmmLayerPin({"short": (4, 6, 16), "long": (4, 6, 16)}, transpose_core_grid=False),
         },
     },
     WORMHOLE_COMPUTE_GRID: {
