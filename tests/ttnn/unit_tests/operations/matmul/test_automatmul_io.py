@@ -744,6 +744,21 @@ def test_io_bfp_tiny_tiles_refused(device, dt):
         amm.matmul(a, w)
 
 
+@pytest.mark.parametrize("odt", [ttnn.bfloat8_b, ttnn.bfloat4_b])
+@pytest.mark.parametrize("M", [8, 32])
+def test_io_tiny_typecast_out_refused(device, odt, M):
+    """NAT11: a block-float output from 8x32-tile input would be converted from bf16 by ttnn::typecast, which writes one
+    32x32 page per input tile into its ceil(M / 32)-row output buffer (4x for 8x32): refused before the matmul runs, and
+    the next buffer (a sentinel) is unchanged"""
+    w_t, w = weight(device, K0, N0)
+    a, _ = act(device, (1, 1, M, K0), tile=(8, 32))
+    s_t = torch.full((1, 1, 32, 32 * 256), 7.0)
+    s = ttnn.from_torch(s_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    with pytest.raises(ValueError, match="writes past its output buffer"):
+        amm.matmul(a, w, dtype=odt)
+    assert torch.equal(ttnn.to_torch(s).float(), s_t)
+
+
 @pytest.mark.parametrize("dt", ["bf8", "bf4"])
 @pytest.mark.parametrize("M", [16, 32, 64, 256])
 @pytest.mark.parametrize("mc", ["dram_i", "l1_i"])

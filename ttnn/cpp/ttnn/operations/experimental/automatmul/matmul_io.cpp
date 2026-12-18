@@ -494,6 +494,17 @@ Tensor io_impl(
     // block-float outputs stay bf16 + typecast)
     const DataType core_dt = (bfp_out && (th == 8 || (bias.has_value() && !bias_try))) ? DataType::BFLOAT16 : out_dt;
     const bool dt_native = out_dt == core_dt;
+    // NAT11 (DESIGN 2.59, SUPPORT_MATRIX tt-metal defects): a dtype conversion of a tiny-tile result (ttnn::typecast,
+    // or the dtype change inside to_memory_config / copy) is never run: ttnn's typecast of th x 32 tiles allocates its
+    // output in 32x32 tiles (ceil(M / 32) row tiles) but writes one 32x32 page per input tile, 32 / th times the
+    // buffer, overwriting the next DRAM buffer (QB2 292896: a later call's input changed, 32 / 448 / 192 pages).
+    // Refused before the matmul runs
+    if (!dt_native && th != 32) {
+        refuse(std::string("a ") + dt_name(out_dt) + " output from a " + std::to_string(th) +
+               "x32-tile input is not supported: it would be converted from bfloat16 by ttnn::typecast, which writes "
+               "past its output buffer for " + std::to_string(th) + "x32 tiles on Blackhole (DRAM corruption); pass "
+               "dtype=ttnn.bfloat16 or ttnn.float32, 16x32 / 32x32 tiles, or fallback=True");
+    }
     // (with a bias the matmul writes interleaved: the add then runs on interleaved operands, and a sharded result is
     // made by one to_memory_config after it)
     const bool mc_native = (layout->batch > 1 ? (!sharded(want_mc) || want_mc.buffer_type() == BufferType::L1)
