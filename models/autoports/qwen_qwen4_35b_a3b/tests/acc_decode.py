@@ -73,7 +73,7 @@ def check_bounds(stats, routing):
 
 
 class Harness:
-    def __init__(self, md, forced, nl=None, B=1):
+    def __init__(self, md, forced, nl=None, B=1, pt="scrambled"):
         from qwen4_ref import Qwen4Ref
         from tt.fused.decoder import Qwen4Decoder
         from tt.fused.lmhead import LmHead
@@ -95,7 +95,8 @@ class Harness:
         self.B = B
         self.st = Qwen4State(md, W.cfg, num_blocks=nb * B, max_blocks_per_user=nb)
         for s in range(B):  # slot s: blocks in a slot-specific scrambled order
-            self.st.page_table[s] = s * nb + (np.arange(nb) if s == 0 else np.random.default_rng(s).permutation(nb))
+            ident = s == 0 or pt == "identity"
+            self.st.page_table[s] = s * nb + (np.arange(nb) if ident else np.random.default_rng(s).permutation(nb))
         self.P = Qwen4Prefill(md, W, self.st, ref=self.ref, max_chunk=4096)
         t1 = time.time()
         # one decoder per process (each owns its shared L1 receive slots); the decoder's own LM head is replaced by
@@ -232,15 +233,19 @@ class Harness:
         print(f"  [{routing}:B{B}] prefill {t_pf:.0f} s; {nsteps} steps {dt:.0f} s ({dt / nsteps * 1e3:.0f} ms/step)")
         return kl, agree, scored
 
-    def diag_rows(self, toks, p0, nsteps=2):
+    def diag_rows(self, toks, p0, nsteps=3):
         """B slots with identical inputs (all prefilled to p0, same tokens): after every program of the step, rows
         that differ from row 0 (both chips) in the program's output hyper state. Identical inputs on identical math
         must give bit-identical rows; the first program with a differing row localizes a per-user defect."""
         ttnn, d, B = self.ttnn, self.dec, self.B
         for s in range(B):
-            self.P.prefill(toks[:p0], s, 0)
+            if p0 > 0:
+                self.P.prefill(toks[:p0], s, 0)
+            else:
+                self.reset_slot(s)
             self.P.decode_handoff(s, p0)
         progs = d.prog_a + d.prog_b
+        last = None
         for i in range(nsteps):
             p = p0 + i
             tk = torch.zeros(32, dtype=torch.long)
@@ -260,6 +265,9 @@ class Harness:
                 diff1 = (h[32 : 32 + B] - ref).abs().amax(-1)
                 bad = [s for s in range(B) if diff[s] > 0 or diff1[s] > 0]
                 rel = float(max(diff.max(), diff1.max()) / ref.abs().max().clamp(min=1e-30))
+                if bad == last and not torch.isnan(h).any():
+                    continue  # print only where the set of differing rows changes
+                last = bad
                 print(
                     f"  step {i} {name:10s}: rows != row0: {bad if len(bad) < 32 else 'all'} max rel {rel:.2e}"
                     + (f" (nan {bool(torch.isnan(h).any())})" if torch.isnan(h).any() else ""),
@@ -281,6 +289,7 @@ def main():
     ap.add_argument("--tag", default="")
     ap.add_argument("--B", type=int, default=1, help="B > 1: one lockstep run, slot s prefilled to P + s * stride")
     ap.add_argument("--stride", type=int, default=16)
+    ap.add_argument("--pt", default="scrambled", help="page tables of slots > 0: scrambled | identity")
     ap.add_argument("--diag", action="store_true", help="B slots, identical inputs: rows != row 0 after each program")
     a = ap.parse_args()
     from host_acc_study import all_stats
@@ -300,7 +309,7 @@ def main():
     dev_lg = {}
     try:
         assert len({r for r, _ in runs}) == 1, "one routing per process (one decoder)"
-        H = Harness(md, runs[0][0] == "forced", nl, B=a.B)
+        H = Harness(md, runs[0][0] == "forced", nl, B=a.B, pt=a.pt)
         if a.diag:
             H.diag_rows(toks, runs[0][1])
             runs = []
