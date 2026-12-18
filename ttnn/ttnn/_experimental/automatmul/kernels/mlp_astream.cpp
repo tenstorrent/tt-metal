@@ -65,7 +65,9 @@ AMM_PHASE_ARGS
 #undef get_compile_time_arg_val
 #define get_compile_time_arg_val(arg_idx) get_ct_arg<arg_idx>()
 
+#include "amm_icpf.h"  // ICACHE: the kernel-scoped I$ prefetcher experiment (off unless AMM_IC_PREFETCH)
 void kernel_main() {
+    AMM_IC_PREFETCH_SCOPE;
     pa::run();
     const uint32_t sem_h = get_semaphore(AMM_MLP_SEMH);
     if (get_arg_val<uint32_t>(0) != 0) {  // a phase-A member: its hidden tiles are written

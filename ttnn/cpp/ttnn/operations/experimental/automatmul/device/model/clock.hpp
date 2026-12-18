@@ -10,7 +10,7 @@
 // load's power, and power is counted in busy core-cycles per second G. The callers form
 //   busy = compute cycles x duty_k(precision, FPU duty) x in0_k(activation format) + k_dram_b() per DRAM byte +
 //   k_noc_b() per NoC-only byte
-// (CAL2, DESIGN §2.60: the role probes' terms, below; the cost models cost1d / cost2d / cost_bands / cost_rows form it), divide by the period T to
+// (CAL2, DESIGN §2.69: the role probes' terms, below; the cost models cost1d / cost2d / cost_bands / cost_rows form it), divide by the period T to
 // get G = busy / (T us x 1e3), and read f = clock(dtype, fid, G) off the die's contour: piecewise linear in G per
 // precision, F_MAX below the measured range, never below F_MIN (the firmware floor). The period itself depends on f
 // (cycles / f), so f is a fixed point f = clock(busy / T(f)); g(f) = clock(...) - f falls with f, so the root is
@@ -147,14 +147,14 @@ double clock(const std::string& dtype, const std::string& fid, double gcyc, bool
 // cycles / kernel cycles; piecewise linear in d, extrapolated with the end segments, floored at 0.5 (clock.cpp: the
 // tables and their sources). DESIGN §1.8 "Power per busy cycle", §2.10 CLK, §2.28 ACT, §2.30 NTP.
 double duty_k(const std::string& dtype, const std::string& fid, double d, bool il = false);
-// CAL2 (DESIGN §2.60): the activation format's FPU power. The contour kernel (calibrate.cpp's probe) multiplies a bf16
+// CAL2 (DESIGN §2.69): the activation format's FPU power. The contour kernel (calibrate.cpp's probe) multiplies a bf16
 // activation; the multiplier's switching power per busy cycle depends on the operands' live mantissa bits, so a plan's
 // compute busy cycles count at in0_k of its activation's format: 1 at bf16, below 1 at bf8 / bf4, above 1 at fp32.
 // act_bpd: the activation's bytes per datum in its tiles (hw::dt_tile_bytes / (th x 32): fp32 4, bf16 2, bf8 34 / 32,
 // bf4 18 / 32). Measured (class M): CAL-1's role probe "in0:<fmt>" against its bf16 twin, same die and session, QB2 and
 // Galaxy (clock.cpp: the points).
 double in0_k(double act_bpd);
-// CAL2 (DESIGN §2.60): busy core-cycle equivalents per DRAM byte (read or written) and per NoC-only byte (an L1-to-L1
+// CAL2 (DESIGN §2.69): busy core-cycle equivalents per DRAM byte (read or written) and per NoC-only byte (an L1-to-L1
 // transfer or a multicast, counted once), relative to the contour kernel's busy FPU cycle. Measured (class M): the role
 // probes "dram_tile:<b>" / "dram_strip:<b>" (DRAM) and "noc_far:<b>" (an L1 read ~11 hops away, a multicast row's
 // path) against the contour kernel on the same die and session (clock.cpp: the points). Every cost model's TDP
@@ -164,7 +164,7 @@ double in0_k(double act_bpd);
 // 0.0036. Galaxy (291533, a09u08 chips 0 / 20, 32 cores): 0.0124 / 0.0117 / 0.0014, read on a 32-to-55-core chord of a
 // contour that bends sharply above 32 cores (the chord's slope 42 against >= 53 locally): a lower bound, consistent
 // with QB2's within that bias. One constant for both platforms (the same silicon; ratios die-independent, §2.10): QB2's,
-// whose contour points 22 cores apart read the local slope. DESIGN §2.60.
+// whose contour points 22 cores apart read the local slope. DESIGN §2.69.
 inline constexpr double K_DRAM_B = 0.0178;
 inline constexpr double K_NOC_B = 0.0147;
 // the form before CAL2 (MEAS_cp s3: AICLK -1.2 % per 100 GB/s of paced DRAM reads on the bf8 LoFi contour), for the

@@ -211,6 +211,9 @@ inline constexpr double C_COPY_ACC = 16.0 + C_COPY + C_PACK_ACC;
 inline constexpr double C_BIAS_UNPACK = 16.0;
 inline constexpr uint32_t DEPTH = 8;  // weight blocks in flight per reader; Spec: wstream arg, DESIGN §2.3
 inline constexpr uint32_t ACT_AHEAD = 2;  // chunks read ahead (ACT_RA); Spec: astream_out, DESIGN §2.18 R1
+// R2D4 (DESIGN.md 2.63): GATHER's sender keeps up to 4 of its chunks in flight (l1s_astream.cpp `in_flight < 4`), all
+// issued before its first barrier. Spec: l1s_astream.cpp
+inline constexpr uint32_t GATHER_AHEAD = 4;
 // Off (1.0): S senders into one rectangle measured 1.2-2.9x the serial sum (MEAS_dm s10.2), not applied because
 // astream_out runs its senders in lockstep and the forced L1 decode variants fit without it (s10.4).
 inline constexpr double MC_SAME_RECT_K = 1.0;
@@ -222,7 +225,7 @@ inline constexpr double C_WDIST_RD_L1 = 47.0;  // ROWS wdist per request, L1 inp
 inline constexpr bool ROWS_L1_AGG = false;  // QKV: L1 read cap (s10.13) off; 238958 read >= 650 GB/s. DESIGN §2.6
 }  // namespace C
 
-// CAL2 (DESIGN §2.60): clk::in0_k of the call's activation format (bytes per datum of its 32-row tiles)
+// CAL2 (DESIGN §2.69): clk::in0_k of the call's activation format (bytes per datum of its 32-row tiles)
 inline double in0_k_of(const CostEpi& epi) { return clk::in0_k(double(hw::dt_tile_bytes(epi.idt, 32)) / 1024.0); }
 
 }  // namespace ttnn::experimental::prim::automatmul::cost

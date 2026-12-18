@@ -15,7 +15,7 @@
 // §2.18 L1). Output: each core's write issue, or the DRAM output at 8 x CH_GBPS after the first core (the read channel
 // rate; an assumption, CONSTANTS_REGISTER), + the write barrier; T = ROWS_FIXED_US + end (the old fitted fixed term,
 // cost_bands_internal.hpp). The clock: clk::solve_clock on the activity (busy cycles x in0_k + k_dram_b / DRAM byte +
-// k_noc_b / NoC byte; CAL2, DESIGN §2.60) / T, tolerance 1e-3 GHz (DESIGN §1.8). Closed form: maxima and sums over cores and rectangles.
+// k_noc_b / NoC byte; CAL2, DESIGN §2.69) / T, tolerance 1e-3 GHz (DESIGN §1.8). Closed form: maxima and sums over cores and rectangles.
 
 #include "cost_bands.hpp"
 #include "cost_bands_internal.hpp"
@@ -379,7 +379,7 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
                                       : noc::at_clock_us(C::L_WR_US, noc::G_DOOR_NS, f));
         const double T = noc::at_clock_us(C::ROWS_FIXED_US, 0.0, f) + end;  // PIN-1 (DESIGN.md 2.48)
         RowsDetail d;
-        d.busy_cyc = busy * in0_k_of(epi);  // CAL2 (DESIGN §2.60): the activation format's FPU power
+        d.busy_cyc = busy * in0_k_of(epi);  // CAL2 (DESIGN §2.69): the activation format's FPU power
         const double bias_b = fbias ? double(Nt * bias_tb * int64_t(rects.size())) : 0.0;  // NAT5
         d.dram_bytes = double(in_l1 ? 0 : tot_act) + double(wb) + (out_l1 ? 0.0 : tot_out) + bias_b;
         d.noc_bytes = double(wb * int64_t(rects.size()) + (in_l1 ? tot_act : 0)) + bias_b;

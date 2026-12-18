@@ -17,7 +17,7 @@
 // - Units: per-block terms and the span are in us at a given AICLK f (GHz); cycle constants are AICLK cycles and are
 //   turned into us by / (f 1e3). The price is in us.
 // - The clock: f solves f = clk::clock(dtype, fid, busy / (T(f) 1e3)) (clock.hpp, DESIGN §1.8, §2.10), busy = the
-//   kernel's busy core-cycles x DUTY_K x in0_k + k_dram_b x DRAM bytes + k_noc_b x NoC-only bytes (§2.60).
+//   kernel's busy core-cycles x DUTY_K x in0_k + k_dram_b x DRAM bytes + k_noc_b x NoC-only bytes (§2.69).
 // - lower_bound() / the grid bounds feed choose()'s branch and bound (DESIGN §2.0, §2.38): every bound term is
 //   a + b / f with a, b >= 0, so a bound at F_MAX holds at any clock.
 
@@ -67,6 +67,8 @@ struct Cfg {
     bool mmb = false;   // NWT R2: transposed-tile storage: matmul_block priced (no row loop)
     uint32_t bl1 = 0;         // NWT-3: the batched mode's L1 variant flags (mm2d_program.hpp BL1_*)
     bool sp_res = false;      // SPM: sparse_matmul's resident activation (AutomatmulSparse::res)
+    uint32_t sp_s1 = 0;       // SPM2: sparse_matmul's weight read-ahead slots (AutomatmulSparse::in1_slots)
+    bool sp_mc = false;       // SPM2: sparse_matmul's activation multicast (AutomatmulSparse::mc)
     // R2D (DESIGN 2.49): an in-place interleaved weight read in natural column order (il read, out_perm 0); planned
     // only behind 2D_NATW for an L1-sharded output (Planner::plan2d_kw), carried to Automatmul2DChunk::natw
     bool natw = false;
@@ -179,7 +181,7 @@ std::pair<double, Terms> estimate(
 // TRC: (config destination rectangles, kernel-group rectangles) of program_2d and its dispatch terms at AICLK f
 std::pair<int64_t, int64_t> dispatch_rects_2d(uint32_t Mt, uint32_t Nt, const Cfg& cfg);
 dispatch::Terms dispatch_terms_2d(uint32_t Mt, uint32_t Nt, const Cfg& cfg, double f, int64_t calls = 10);
-// busy core-cycle equivalents per DRAM / NoC-only byte (clk::k_dram_b / k_noc_b, DESIGN §2.60): the TDP activity
+// busy core-cycle equivalents per DRAM / NoC-only byte (clk::k_dram_b / k_noc_b, DESIGN §2.69): the TDP activity
 // of data movement. Measured: MEAS_cp s3 (-1.2 % AICLK per 100 GB/s of DRAM reads), DESIGN §1.8.
 double dram_cyc_per_b();
 double noc_cyc_per_b();

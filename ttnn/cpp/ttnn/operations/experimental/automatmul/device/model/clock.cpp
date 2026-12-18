@@ -514,7 +514,7 @@ bool cal2_roles() {
 double k_dram_b() { return cal2_roles() ? K_DRAM_B : K_DRAM_B_CPS3; }
 double k_noc_b() { return cal2_roles() ? K_NOC_B : K_NOC_B_CPS3; }
 
-// CAL2 (DESIGN §2.60): in0_k by the activation's format: the role probe "in0:<fmt>" (CAL-1's fp32probe / calibrate
+// CAL2 (DESIGN §2.69): in0_k by the activation's format: the role probe "in0:<fmt>" (CAL-1's fp32probe / calibrate
 // role) against its bf16 twin, r = 1 + E / G_fpu on the session's own contour, each over its twin's r (the twin program
 // reads 1.000-1.015 against calibrate.cpp's): QB2 291532 dies 0 / 2 (55 / 88 cores): bf4 0.811 0.812, bf8 0.933 0.931,
 // fp32 1.056-1.077 (6 points); Galaxy 291533 chip 0 (55 cores): bf4 0.782 0.799, bf8 0.914 0.916, fp32 1.008-1.058
