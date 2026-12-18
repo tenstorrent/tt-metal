@@ -36,6 +36,7 @@ class Attention:
     probability = 0
     pull_exchange = None
     key_vc = None
+    key_network = 0
     log_key_vc = False
 
     def use_pull(self, mode):
@@ -151,6 +152,7 @@ class Attention:
             probability=(3 if self.use_pull(mode) else self.probability) if batch == 1 else 0,
             timing=self.index_timing,
             key_vc=self.key_vc,
+            key_network=self.key_network,
             log_key_vc=self.log_key_vc,
             norm=lanes,
             chronological=self.chronological or long_table,

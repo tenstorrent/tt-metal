@@ -78,6 +78,9 @@ def run(mesh, args):
     pages = max(args.positions) // 32 + 1
     slots = 32 * pages
     perm = torch.randperm(pages)
+    if args.linear_pages:
+        # Keep identical RNG consumption and start at physical page one.
+        perm = torch.arange(pages).roll(-1)
     all_pages = perm[None] + pages * torch.arange(args.batch)[:, None]
     table = upload(mesh, F.pad(all_pages, (0, -pages % 16)).int())
     inv = perm.argsort()
@@ -124,7 +127,7 @@ def run(mesh, args):
                 expected_rows = [cache_rows(poisoned[0]), poisoned[1]]
             else:
                 expected_rows = poisoned
-        for mode, tiled, schedule, projection, queue, histogram, probability in product(
+        for mode, tiled, schedule, projection, queue, histogram, probability, network in product(
             args.modes,
             indices,
             args.schedules,
@@ -132,7 +135,10 @@ def run(mesh, args):
             args.weight_queues,
             args.histogram,
             args.probability,
+            args.key_networks,
         ):
+            layer.stage.key_network = network
+            print("key network", network, "linear pages", args.linear_pages, flush=True)
             layer.stage.probability = probability
             print("probability", probability, flush=True)
             layer.stage.histogram = histogram
@@ -300,6 +306,8 @@ def main():
     )
     parser.add_argument("--histogram", nargs="+", type=int, choices=range(4), default=[Attention.histogram])
     parser.add_argument("--probability", type=int, nargs="+", choices=range(4), default=[Attention.probability])
+    parser.add_argument("--key-networks", type=int, nargs="+", choices=range(8), default=[0])
+    parser.add_argument("--linear-pages", action="store_true")
     parser.add_argument("--inactive", type=int, default=0)
     cache_checks = parser.add_mutually_exclusive_group()
     cache_checks.add_argument("--check-cache", action="store_true")

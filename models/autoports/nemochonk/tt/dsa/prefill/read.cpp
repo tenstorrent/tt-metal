@@ -311,6 +311,14 @@ void kernel_main() {
                 const auto before = stamp();
 #endif
                 cb_wait_front(SECOND_LOGITS, 1);
+#ifdef CONSUME_MULTICAST
+                // The second score page proves both input pages have left
+                // TRISC. The two-page lookahead leaves three slots in flight.
+                if (release_pair(k, begin_shared, end_shared)) {
+                    const auto slot = ((k - begin_shared) / 64) % PAIRS;
+                    credit(credit_base(other_stream(id)) + slot);
+                }
+#endif
 #ifdef SCAN_PROFILE
                 const auto ready = stamp();
                 stall += ready - before;
@@ -604,13 +612,29 @@ void kernel_main() {
 #ifdef SCAN_PROFILE
                 const auto begin = stamp();
 #endif
+#ifdef CONSUME_MULTICAST
+                const bool shared = begin_shared <= k && k < end_shared;
+                cb_reserve_back(shared ? SOURCE_RM : IK_RM, pages);
+#else
                 cb_reserve_back(IK_RM, pages);
+#endif
 #ifdef SCAN_PROFILE
                 const auto reserved = stamp();
                 reserve += reserved - begin;
 #endif
                 const auto dst = get_write_ptr(IK_RM);
 #ifdef MULTICAST_INDEX
+#ifdef CONSUME_MULTICAST
+                if (shared) {
+                    const auto delta = k - begin_shared;
+                    if (!(delta & 32u)) {
+                        noc_semaphore_wait_min(words(get_semaphore(ARRIVED)), delta / 64 + 1);
+                    }
+                    // No pending NoC copy. Publish before consuming the
+                    // previous score, allowing the next tilization to start.
+                    cb_push_back(SOURCE_RM, pages);
+                } else
+#else
 #ifdef DETACH_AT
                 const bool shared = !detached && begin_shared <= k && k < end_shared;
 #else
@@ -628,6 +652,7 @@ void kernel_main() {
                     const auto addr = get_read_ptr(SUMS) + pair_offset(slot) + (odd ? 8192 : 0);
                     noc_async_read(get_noc_addr(addr), dst, 8192);
                 } else
+#endif
 #endif
                 {
                     fetch_page(k, dst);
@@ -661,9 +686,16 @@ void kernel_main() {
 #ifdef SCAN_PROFILE
                 const auto wait_begin = stamp();
 #endif
+#ifdef CONSUME_MULTICAST
+                if (!shared) {
+                    noc_async_read_barrier();
+                    cb_push_back(IK_RM, pages);
+                }
+#else
                 noc_async_read_barrier();
                 cb_push_back(IK_RM, pages);
-#ifdef MULTICAST_INDEX
+#endif
+#if defined(MULTICAST_INDEX) && !defined(CONSUME_MULTICAST)
                 // The source can only wrap after every reader released
                 // both pages. No acknowledgement for the final send.
                 if (shared && odd && k + 64 * PAIRS < end_shared) {

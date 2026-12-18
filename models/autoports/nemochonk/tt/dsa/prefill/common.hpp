@@ -199,6 +199,12 @@ constexpr uint32_t ARRIVED = 11, REGISTER = 12, CREDIT = ARRIVED - PAIRS;
 // The reader cores keep using their own 0–7 for the original stages.
 constexpr uint32_t METADATA_READY = 5;
 constexpr uint32_t PAIR_BYTES = 16384;
+#ifdef CONSUME_MULTICAST
+static_assert(PAIRS == 4 && SHARDS == 6 && SPLIT_INDEX_ROWS);
+constexpr bool release_pair(uint32_t k, uint32_t lo, uint32_t hi) {
+    return k >= lo && k + 64 * PAIRS < hi && ((k - lo) & 32u);
+}
+#endif
 constexpr uint32_t pair_offset(uint32_t slot) { return (4 - PAIRS + slot) * PAIR_BYTES; }
 static_assert(pair_offset(PAIRS) == 65536);
 #ifdef MULTICAST_QUARTERS

@@ -139,6 +139,7 @@ def bind(
     adaptive_final=False,
     multicast_halves=False,
     four_slots=False,
+    consume_multicast=False,
     overlap_loader=False,
     multicast_tiles=False,
     multicast_after=0,
@@ -341,6 +342,12 @@ def bind(
         # for the multicast ring. Q remains aliased after the scan.
         assert reuse[3] == 20
         del reuse[3]
+    if consume_multicast:
+        assert four_slots and not detach_at and not (cache.TILED_INDEX or fast_tiles)
+        assert align_cutoff and global_cutoff and sample_threshold and prefetch_index and lookahead
+        assert split_index and not (burst or tagged_index or peer_index)
+        # A 32-tile input alias spanning the four 16 KiB multicast slots.
+        aliases.setdefault(20, []).append(39)
     for earlier, later in reuse.items():
         aliases.setdefault(later, []).extend([earlier, *aliases.pop(earlier, ())])
 
@@ -467,6 +474,8 @@ def bind(
         cache_options.append(("MULTICAST_HALVES", "1"))
     if four_slots:
         cache_options.append(("FOUR_SLOTS", "1"))
+    if consume_multicast:
+        cache_options.append(("CONSUME_MULTICAST", "1"))
     if overlap_loader:
         assert multicast_index and not multicast_tiles
         cache_options.append(("OVERLAP_LOADER", "1"))

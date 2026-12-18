@@ -50,6 +50,7 @@ def bind(
     histogram=0,
     probability=0,
     key_vc=None,
+    key_network=0,
     log_key_vc=False,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
@@ -288,8 +289,28 @@ def bind(
         semaphores.append(ttnn.SemaphoreDescriptor(15, ttnn.CoreType.WORKER, join_grid, 0))
         cache_options.append(("DSA_BATCH_NORM", "1"))
 
+    if key_network:
+        assert key_network in range(1, 8) and batch == groups == 1 and dual and tp_digits
+
     def group(core):
-        return int(dual and (core.x + core.y) % 3 != 0)
+        # Keep the two dedicated data movers on complementary networks.
+        # No worker changes projection, peer order or stripe boundaries.
+        x, y = core.x, core.y
+        if key_network == 1:
+            return 0
+        if key_network == 2:
+            return (x + y) & 1
+        if key_network == 3:
+            return int((x + y) % 3 == 0)
+        if key_network == 4:
+            return x & 1
+        if key_network == 5:
+            return y & 1
+        if key_network == 6:
+            return int(x < 5)
+        if key_network == 7:
+            return int(x >= 5)
+        return int(dual and (x + y) % 3 != 0)
 
     read_rt = (ttnn.RuntimeArgs(), ttnn.RuntimeArgs())
     write_rt = (ttnn.RuntimeArgs(), ttnn.RuntimeArgs())

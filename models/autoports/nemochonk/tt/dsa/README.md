@@ -2242,3 +2242,37 @@ assembly to the original blend with this feature disabled. Clang for
 RV32IM Zba/Zbb reduced the inner 16-key group from 208 instructions
 to 144 before loop maintenance. For device comparison, add
 `--sfpu-keys` to 1797612290 with `--check-transport`.
+
+#### Consume multicast K directly on the score processors
+
+Estimate 0.13 h, actual ~0.05 h to host results. At P811008 in
+1797610569, issuing and waiting for shared traffic took 5.05 µs/query
+on the critical worker, plus 0.89 in barrier and credit, within 13.82
+µs/query for the shared interval. Copying 3200 shared 8192-byte pages
+through a 43.2 GB/s NoC port costs at least 1.19 µs/query before
+overlap. The HiFi4 floor on those pages is also 1.19 µs/query, and
+the 1199-cycle raw score microbenchmark gives 5.55 µs/query.
+
+The four-slot mode already reserves the full 65536-byte SUMS allocation.
+`--consume-multicast` adds a BF16 view with 32 tile slots. NCRISC
+publishes the two pages of each pair there, immediately after arrival.
+The compute kernel consumes the pilot and the two private intervals
+from IK_RM, and the central interval from this view, with the same
+tilization on every page. No extra storage is allocated. A credit
+follows the second page's score, proving the tilizer is done before
+reuse. One pair of lookahead leaves three effective slots. Detachment
+is excluded so all processors can derive the exact queue schedule
+from the same launch metadata. The partial-window fallback never
+publishes to the new queue.
+
+Modeling three effective slots, no detachment and a decrease from
+590 to 140 cycles of transfer overhead per pair gave a 0.45–0.81
+µs/query reduction for 16 readers or 0.96–1.35 µs/query for eight,
+depending on the issue and credit delays. The host schedule test
+ran 49172 rank/offset combinations at each of 16 readers, eight
+readers, and 16 with an earlier stream. It checked all prefix lengths
+through 1M. A second simulation checked 303677121 score pages and
+81025518 credits, including partial windows and every shared-range
+transition. Descriptor mocks checked the common CB base and unchanged
+753728 B high water. Test with the P811008 replay of 1797610569,
+replacing `--detach-at 3456` with `--four-slots --consume-multicast`.

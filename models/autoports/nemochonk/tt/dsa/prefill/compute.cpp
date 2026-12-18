@@ -330,6 +330,13 @@ ALWI void rank_scores(
         } else {
             tilize_rows<IK_RM, IK, 4>();
         }
+#elif defined(CONSUME_MULTICAST)
+        constexpr uint32_t source = IK;
+        if (shared_lo <= k && k < shared_hi) {
+            tilize_rows<SOURCE_RM, IK, 4>();
+        } else {
+            tilize_rows<IK_RM, IK, 4>();
+        }
 #elif defined(TILED_INDEX_CACHE)
         constexpr uint32_t source = IK_RM;
         cb_wait_front(source, 4);
@@ -604,7 +611,16 @@ void kernel_main() {
             rank_scores(s.hi - s.lo, SPLIT_INDEX_ROWS || split_direct(end, s.count), lo - s.lo, hi - s.lo);
 #else
 #ifdef SAMPLE_THRESHOLD
+#ifdef CONSUME_MULTICAST
+            // Pilot pages come from IK_RM before the first true shard page.
+            const auto pilot = sample_keys(end, s.count);
+            const auto lo = shared_begin(start, id % SHARDS);
+            const auto hi = shared_end(start, live, id % SHARDS);
+            const auto first = lo < hi ? pilot + lo - s.lo : 0;
+            rank_scores(s.hi - s.lo + pilot, true, first, first + hi - lo);
+#else
             rank_scores(s.hi - s.lo + sample_keys(end, s.count), true);
+#endif
 #else
             rank_scores(s.hi - s.lo, split_scores(end, s.count));
 #endif

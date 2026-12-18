@@ -77,6 +77,7 @@ def main():
         "adaptive_final",
         "multicast_halves",
         "four_slots",
+        "consume_multicast",
         "overlap_loader",
         "multicast_tiles",
         "screen_rows",
