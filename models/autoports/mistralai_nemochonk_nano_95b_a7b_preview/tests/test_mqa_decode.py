@@ -345,7 +345,12 @@ def main_time():
                                       mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
             cache = C.MQACache(kv=kv, idx=idx, block_size=BS, num_blocks=nb, nd=nd)
             ncores = os.environ.get("MQA_NCORES", "64")  # cores for the whole batch (G = ncores / batch), or "rows"
-            ncores = ncores if ncores == "rows" else int(ncores)
+            if ncores.startswith("{"):  # explicit placement, JSON {"rects": [...], "ccl": [x, y]}
+                import json
+
+                ncores = json.loads(ncores)
+            else:
+                ncores = ncores if ncores == "rows" else int(ncores)
             land = bool(os.environ.get("MQA_LAND"))  # the role form (landings, LayerNorms in the stage)
             ptm = torch.arange(nb - 4, dtype=torch.int32).reshape(batch, per)
             if land:
