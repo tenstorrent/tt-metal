@@ -148,147 +148,20 @@ void apply_softmax_statistics_on_dst(const uint32_t scores_reg, const uint32_t c
 // Since O = P @ V, we have dP = dO @ V^T, and u = sum(dO * O) row-wise.
 // The reduction is done via matmul with a column of ones (cb_mat_mul_reduction).
 // Computes u_scalar = rowsum(dO * O). cb_u_scalar_row is always used as scratch for the reduction.
-// PackLocal: leave the result in cb_u_scalar_row for the caller's dS (the caller pops it).
+// PackLocal: leave the result in cb_u_local for the caller's dS (the caller pops it).
 // PackOutput: also pack a copy to cb_u_scaler_output (for DRAM flush to the KV kernel).
 // Both packs happen directly from DST at full FP32 precision, avoiding a separate copy-pack cycle.
-// SDPA_HIGH_PRECISION: the row sum is formed exactly (hi + lo) and u goes to cb_u_exact in every column, for
-// compute_grad_scores; finalize_grad_query_row sends the corrected u to cb_u_scaler_output at the end of the row, so
-// the K/V loop must run (PackLocal).
 template <bool PackLocal, bool PackOutput>
 void compute_u_scalar_row(
     const uint32_t cb_grad_output,
     const uint32_t cb_attn_output,
-    /*output result*/ const uint32_t cb_u_scalar_row,
+    /*scratch*/ const uint32_t cb_u_scalar_row,
     /*mutmul reduction*/ const uint32_t cb_mat_mul_reduction,
     const uint32_t tiles_per_row,
     const uint32_t scaler_bits,
     const uint32_t cb_u_scaler_output,
-    /* FP32 copy of the partial sums, UnpackToDestFp32 */ const uint32_t cb_u_exact,
-    /* their TF32 remainder */ const uint32_t cb_u_lo) {
+    /*output result*/ const uint32_t cb_u_local) {
     static_assert(PackLocal || PackOutput, "compute_u_scalar_row: the result must be packed somewhere");
-#ifdef SDPA_HIGH_PRECISION
-    static_assert(PackLocal, "compute_u_scalar_row: high_precision corrects u in the K/V loop");
-    const uint32_t accum_register = 0;
-    const uint32_t hi_register = 1U;
-    // 1. Per-column partial sums of dO * O over the feature tiles, in FP32 DST.
-#ifdef ATTN_OUTPUT_FP32
-    // O is FP32 (the forward ran with high_precision) and cb_attn_output UnpackToDestFp32: form the products on the
-    // SFPU from exact copies of dO (bf16) and O. With bf16 O, u = rowsum(dO * O) is off by O's rounding, and where the
-    // softmax is peaked and the scores large, dS = P (dP - u) no longer sums to zero per row; through the scores that
-    // skews the gradient along the attention temperature (the context norm's direction) by several percent.
-    const uint32_t do_register = 1U;
-    const uint32_t o_register = 2U;
-    tile_regs_acquire();
-    for (uint32_t tile_idx = 0; tile_idx < tiles_per_row; ++tile_idx) {
-        const uint32_t prod_register = tile_idx == 0U ? accum_register : do_register;
-        reconfig_data_format_srca(cb_grad_output);
-        copy_init(cb_grad_output);
-        copy_tile(cb_grad_output, tile_idx, prod_register);
-        reconfig_data_format_srca(cb_grad_output, cb_attn_output);
-        copy_init(cb_attn_output);
-        copy_tile(cb_attn_output, tile_idx, o_register);
-        mul_binary_tile_init();
-        mul_binary_tile(prod_register, o_register, prod_register);
-        if (tile_idx > 0U) {
-            add_binary_tile_init();
-            add_binary_tile(accum_register, do_register, accum_register);
-        }
-    }
-    tile_regs_commit();
-#else
-    // using binary_tiles_init function instead of specific mul_init() because specific one doesn't support
-    // accumulation to dest regs
-    reconfig_data_format(cb_grad_output, cb_attn_output);
-    binary_tiles_init<true, EltwiseBinaryType::ELWMUL>(cb_grad_output, cb_attn_output, /*acc_to_dest*/ true);
-    tile_regs_acquire();
-    for (uint32_t tile_idx = 0; tile_idx < tiles_per_row; ++tile_idx) {
-        mul_tiles(
-            cb_grad_output,
-            cb_attn_output,
-            /* tile_idx */ tile_idx,
-            /* tile_idx */ tile_idx,
-            /* dst_reg_idx*/ accum_register);
-    }
-    tile_regs_commit();
-#endif
-
-    cb_reserve_back(cb_u_scalar_row, onetile);
-    cb_reserve_back(cb_u_exact, onetile);
-    tile_regs_wait();
-    pack_reconfig_data_format(cb_u_scalar_row);
-    pack_tile(accum_register, cb_u_scalar_row);
-    pack_reconfig_data_format(cb_u_scalar_row, cb_u_exact);
-    pack_tile(accum_register, cb_u_exact);
-    tile_regs_release();
-    cb_push_back(cb_u_scalar_row, onetile);
-    cb_push_back(cb_u_exact, onetile);
-
-    // 2. The row sum runs as an FPU matmul against the reduction tile, which reads its operand at TF32: summing the
-    // 32 partials that way truncates each one, unlike dP, and in rows where dS = P (dP - u) nearly cancels (peaked
-    // softmax, large keys) that inconsistency dominates dQ. So split each partial into hi = its TF32 value (what the
-    // unpacker reads: copy_tile through SrcA) and lo = partial - hi (exact, on the SFPU), and sum both: u = rowsum(hi)
-    // + rowsum(lo), with hi read exactly and lo small enough that its TF32 rounding is negligible.
-    cb_wait_front(cb_u_scalar_row, onetile);
-    cb_wait_front(cb_u_exact, onetile);
-    cb_reserve_back(cb_u_lo, onetile);
-    tile_regs_acquire();
-    reconfig_data_format_srca(cb_u_exact);
-    copy_init(cb_u_exact);
-    copy_tile(cb_u_exact, /* tile_idx */ 0, accum_register);  // FP32 partials
-    reconfig_data_format_srca(cb_u_exact, cb_u_scalar_row);
-    copy_init(cb_u_scalar_row);
-    copy_tile(cb_u_scalar_row, /* tile_idx */ 0, hi_register);  // through SrcA: their TF32 values
-    sub_binary_tile_init();
-    sub_binary_tile(accum_register, hi_register, accum_register);
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_reconfig_data_format(cb_u_exact, cb_u_lo);
-    pack_tile(accum_register, cb_u_lo);
-    tile_regs_release();
-    cb_push_back(cb_u_lo, onetile);
-    cb_pop_front(cb_u_exact, onetile);
-
-    // 3. u = rowsum(hi) + rowsum(lo), both matmuls accumulating into one DST register.
-    cb_wait_front(cb_u_lo, onetile);
-    tile_regs_acquire();
-    reconfig_data_format(cb_u_scalar_row, cb_mat_mul_reduction);
-
-    // This call is required to set up the matmul correctly
-    matmul_init(cb_u_scalar_row, cb_mat_mul_reduction, /* transpose */ 0);
-    matmul_tiles(
-        cb_u_scalar_row,
-        cb_mat_mul_reduction,
-        /* tile_idx */ 0,
-        /* tile_idx */ 0,
-        /* dst_reg_idx*/ accum_register);
-    reconfig_data_format_srca(cb_u_scalar_row, cb_u_lo);
-    matmul_tiles(
-        cb_u_lo,
-        cb_mat_mul_reduction,
-        /* tile_idx */ 0,
-        /* tile_idx */ 0,
-        /* dst_reg_idx*/ accum_register);
-    tile_regs_commit();
-
-    tile_regs_wait();
-    cb_pop_front(cb_u_scalar_row, onetile);
-    cb_pop_front(cb_u_lo, onetile);
-    cb_reserve_back(cb_u_scalar_row, onetile);
-    pack_reconfig_data_format(cb_u_scalar_row);
-    pack_tile(accum_register, cb_u_scalar_row);
-
-    // u (in every column: the reduction tile is all ones) for compute_grad_scores, read back at full FP32. The u the
-    // KV kernel uses goes out at the end of the row, corrected (finalize_grad_query_row).
-    cb_reserve_back(cb_u_exact, onetile);
-    pack_reconfig_data_format(cb_u_scalar_row, cb_u_exact);
-    pack_tile(accum_register, cb_u_exact);
-    cb_push_back(cb_u_exact, onetile);
-
-    tile_regs_release();
-    cb_push_back(cb_u_scalar_row, onetile);
-#else
-    (void)cb_u_exact;  // high-precision mode only
-    (void)cb_u_lo;
     const uint32_t accum_register = 0;
     // using binary_tiles_init function instead of specific mul_init() because specific one doesn't support
     // accumulation to dest regs
@@ -329,14 +202,15 @@ void compute_u_scalar_row(
     tile_regs_wait();
     cb_pop_front(cb_u_scalar_row, onetile);
     if constexpr (PackLocal) {
-        cb_reserve_back(cb_u_scalar_row, onetile);
-        pack_reconfig_data_format(cb_u_scalar_row);
-        pack_tile(accum_register, cb_u_scalar_row);
+        cb_reserve_back(cb_u_local, onetile);
+        pack_reconfig_data_format(cb_u_local);
+        pack_tile(accum_register, cb_u_local);
     }
 
     if constexpr (PackOutput) {
         cb_reserve_back(cb_u_scaler_output, onetile);
-        // The last configured PACK target is cb_u_scalar_row either way (the scratch pack above).
+        // The last configured PACK target is cb_u_scalar_row either way (the scratch pack above; the high-precision
+        // caller, whose cb_u_local differs, sends u out of the K/V loop instead).
         pack_reconfig_data_format(cb_u_scalar_row, cb_u_scaler_output);
         pack_tile(accum_register, cb_u_scaler_output);
         cb_push_back(cb_u_scaler_output, onetile);
@@ -344,9 +218,8 @@ void compute_u_scalar_row(
 
     tile_regs_release();
     if constexpr (PackLocal) {
-        cb_push_back(cb_u_scalar_row, onetile);
+        cb_push_back(cb_u_local, onetile);
     }
-#endif
 }
 
 // Gated-attention backward epilogue inputs (forward: Y = O * sigmoid(G), where O = P @ V).

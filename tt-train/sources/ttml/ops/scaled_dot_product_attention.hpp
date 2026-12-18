@@ -17,9 +17,8 @@ namespace ttml::ops {
 // twice over a retained graph (it throws).
 // high_precision: a mode for very large attention scores (raw scores ~1e4 in a peaked softmax, where the default
 // kernels' TF32 operand reads and fast exp skew the gradients). The forward forms score - max in FP32 with the accurate
-// exp, and without a gate writes the output in FP32 for the backward; the backward
-// reads lse, u and dP - u at full FP32 and corrects each row of dS to sum to zero. Costs step time, L1 and, without a
-// gate, an FP32 copy of the output.
+// exp; the backward reads lse, u and dP - u at full FP32 and corrects each row of dS to sum to zero. Costs step time
+// and L1.
 autograd::TensorPtr scaled_dot_product_attention(
     const autograd::TensorPtr& query,
     const autograd::TensorPtr& key,

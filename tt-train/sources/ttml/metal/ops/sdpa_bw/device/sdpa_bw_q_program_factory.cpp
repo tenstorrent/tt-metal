@@ -70,9 +70,8 @@ constexpr auto kGateCbIndex = tt::CBIndex::c_15;                  // Input: gate
 constexpr auto kGradGateCbIndex = tt::CBIndex::c_16;              // Output: grad_gate = dY * Y * (1 - sigmoid(G))
 constexpr auto kGatedGradOutputCbIndex = tt::CBIndex::c_17;       // Output: gated dO to DRAM for KV kernel
 constexpr auto kGatedGradOutputLocalCbIndex = tt::CBIndex::c_18;  // Compute-local gated dO for dP matmul
-// High-precision mode only (c_19 .. c_23):
+// High-precision mode only (c_19, c_21 .. c_23):
 constexpr auto kUExactCbIndex = tt::CBIndex::c_19;  // u in every column (UnpackToDestFp32)
-constexpr auto kULoCbIndex = tt::CBIndex::c_20;     // TF32 remainder of u's partial sums (compute_u_scalar_row)
 // finalize_grad_query_row's row-sum correction of dS:
 constexpr auto kPMmCbIndex = tt::CBIndex::c_21;      // P, default unpack mode, for P @ K
 constexpr auto kPKAccumCbIndex = tt::CBIndex::c_22;  // sum_j P_j K_j
@@ -299,10 +298,8 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
         make_cb_descriptor(all_cores, kGradOutputCbIndex, data_format, bfloat16_single_tile_size_bytes, 2 * vWt));
 
     if (read_attn_output) {
-        // O in its own dtype: FP32 when the forward ran with high_precision, for an FP32 u.
-        const auto attn_output_data_format = datatype_to_dataformat_converter(tensor_args.attn_output.dtype());
-        desc.cbs.push_back(make_cb_descriptor(
-            all_cores, kAttnOutputCbIndex, attn_output_data_format, tt::tile_size(attn_output_data_format), 2 * vWt));
+        desc.cbs.push_back(
+            make_cb_descriptor(all_cores, kAttnOutputCbIndex, data_format, bfloat16_single_tile_size_bytes, 2 * vWt));
     }
 
     // Inputs and intermediates of the K/V loop.
@@ -356,8 +353,6 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
                 all_cores, kRCbIndex, precise_data_format, float32_single_tile_size_bytes, kSingleTileBuffer));
             desc.cbs.push_back(make_cb_descriptor(
                 all_cores, kUExactCbIndex, precise_data_format, float32_single_tile_size_bytes, kSingleTileBuffer));
-            desc.cbs.push_back(make_cb_descriptor(
-                all_cores, kULoCbIndex, precise_data_format, float32_single_tile_size_bytes, kSingleTileBuffer));
         }
 
         desc.cbs.push_back(make_cb_descriptor(
@@ -435,17 +430,11 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
     std::map<std::string, std::string> compute_defines;
 
     // Common defines for all kernels
-    // High-precision mode (validated: FP32 O only there, and only without a gate). With FP32 O, compute_u_scalar_row
-    // forms dO * O on the SFPU from an exact FP32 copy of O.
     const bool high_precision = args.high_precision;
-    const bool attn_output_fp32 = tensor_args.attn_output.dtype() == tt::tt_metal::DataType::FLOAT32;
     if (high_precision) {
         compute_defines[kHighPrecisionDefKey] = "1";
         writer_defines[kHighPrecisionDefKey] = "1";
         compute_defines["INV_SCALER_BITS"] = std::to_string(std::bit_cast<uint32_t>(std::sqrt(per_head_dim)));
-        if (attn_output_fp32) {
-            compute_defines["ATTN_OUTPUT_FP32"] = "1";
-        }
     }
     compute_defines["REDUCE_OP"] = "PoolType::SUM";
     compute_defines["REDUCE_DIM"] = "ReduceDim::REDUCE_ROW";
@@ -556,7 +545,7 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
 
     // Set UnpackToDestFp32 for buffers that must preserve full FP32 in DST registers.
     // These buffers use unpack-to-dest + SFPU path, never FPU (which truncates to TF32).
-    auto create_unpack_to_dest_mode = [high_precision, attn_output_fp32]() {
+    auto create_unpack_to_dest_mode = [high_precision]() {
         std::vector<tt::tt_metal::UnpackToDestMode> mode(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
         mode[tt::CBIndex::c_8] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;  // kGradQueryAccumCbIndex
         mode[tt::CBIndex::c_9] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;  // kAttentionWeightsCbIndex
@@ -566,9 +555,6 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
         mode[kUExactCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         mode[kPKAccumCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         mode[kRCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-        if (attn_output_fp32) {
-            mode[kAttnOutputCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;  // O, read only for u
-        }
         // dP, read only by compute_grad_scores (load_dp_minus_u_fp32).
         mode[tt::CBIndex::c_10] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;  // kGradAttentionCbIndex
         // The forward lse (in every column): apply_softmax_statistics_on_dst copies it at full FP32.

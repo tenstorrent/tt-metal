@@ -1300,9 +1300,9 @@ TEST_F(SDPABackwardTest, Validation_RejectsFP32Inputs) {
         metal::AttentionMaskType::None))
         << "sdpa_bw should reject FP32 query (input CBs are sized for BFLOAT16 tiles)";
 
-    // An FP32 attn_output is only accepted in high-precision mode without a gate.
-    const auto rejects_fp32_attn_output = ::testing::ThrowsMessage<std::runtime_error>(
-        ::testing::HasSubstr("an FP32 attn_output is supported only in high-precision mode without a gate"));
+    // attn_output is bf16 in both modes.
+    const auto rejects_fp32_attn_output =
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("attn_output has unsupported dtype"));
     EXPECT_THAT(
         [&] {
             metal::sdpa_bw(
@@ -1328,13 +1328,13 @@ TEST_F(SDPABackwardTest, Validation_RejectsFP32Inputs) {
                 metal::AttentionMaskType::None,
                 /*attn_mask=*/std::nullopt,
                 /*dropout_probability=*/0.0F,
-                /*gate=*/in.attn_output,
+                /*gate=*/std::nullopt,
                 /*preallocated_grad_gate=*/std::nullopt,
                 /*grads=*/{},
                 /*high_precision=*/true);
         },
         rejects_fp32_attn_output)
-        << "sdpa_bw should reject a gated FP32 attn_output in high-precision mode";
+        << "sdpa_bw should reject FP32 attn_output in high-precision mode";
 }
 
 TEST_F(SDPABackwardTest, Validation_RejectsMalformedGate) {
@@ -2266,7 +2266,7 @@ double relative_l2_error(const xt::xarray<float>& got, const xt::xarray<float>& 
 
 }  // namespace
 
-TEST_F(SDPABackwardTest, HighPrecision_HighScoreMagnitudeAndFp32Output) {
+TEST_F(SDPABackwardTest, HighPrecision_HighScoreMagnitude) {
     using namespace ttml;
     auto* device = &autograd::ctx().get_device();
 
@@ -2285,7 +2285,7 @@ TEST_F(SDPABackwardTest, HighPrecision_HighScoreMagnitudeAndFp32Output) {
     const auto dout_data =
         ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{B, qH, S, D}, -1.0F, 1.0F, 104U);
 
-    // 1. Direct metal::sdpa_fw with high_precision=true returns FLOAT32 output.
+    // 1. Direct metal::sdpa_fw with high_precision=true keeps the query's dtype for the output.
     {
         auto q_tt = core::from_xtensor(q_data, device);
         auto k_tt = core::from_xtensor(k_data, device);
@@ -2302,7 +2302,7 @@ TEST_F(SDPABackwardTest, HighPrecision_HighScoreMagnitudeAndFp32Output) {
             /*program_config=*/{},
             /*high_precision=*/true);
         ASSERT_TRUE(fw[0].has_value());
-        EXPECT_EQ(fw[0]->dtype(), tt::tt_metal::DataType::FLOAT32);
+        EXPECT_EQ(fw[0]->dtype(), tt::tt_metal::DataType::BFLOAT16);
     }
 
     // 2. Fused scaled_dot_product_attention forward + backward against the causal composite, at normal magnitudes:
@@ -2342,8 +2342,8 @@ TEST_F(SDPABackwardTest, HighPrecision_HighScoreMagnitudeAndFp32Output) {
     EXPECT_TRUE(xt::allclose(fused[3], ref[3], 8e-2F, 8e-2F));
 
     // 3. Large constant score offset (raw QK^T ~ 16,000, scaled scores ~ 2,000) against an FP64 reference, by
-    // relative L2 error. On Blackhole high_precision measures 0.6% (out), 2.9% (dQ), 2.8% (dK) and 0.5% (dV); the
-    // default mode measures 9%, 126x, 7.8x and 4.8x at this shape.
+    // relative L2 error. On Blackhole high_precision measures 0.6% (out), 2.4% (dQ), 2.8% (dK) and 0.55% (dV); the
+    // default mode measures 9%, 126x, 7.8x and 4.8x at this shape. The bounds are about 2x the measured errors.
     {
         const auto in = make_large_score_inputs(1U, 2U, 2U, 64U, 64U, /*offset=*/16.0F, /*seed=*/201U);
         const auto ref = fp64_causal_sdpa(in, /*gated=*/false);
@@ -2364,17 +2364,17 @@ TEST_F(SDPABackwardTest, HighPrecision_HighScoreMagnitudeAndFp32Output) {
         EXPECT_FALSE(xt::allclose(xt::zeros<float>(ref.dv.shape()), ref.dv, 1e-1F, 1e-1F));
         EXPECT_FALSE(xt::allclose(xt::zeros<float>(ref.dq.shape()), ref.dq, 2e-1F, 1e-1F));
         EXPECT_FALSE(xt::allclose(xt::zeros<float>(ref.dk.shape()), ref.dk, 2e-1F, 1e-1F));
-        EXPECT_LT(relative_l2_error(got_out, ref.out), 2e-2);
-        EXPECT_LT(relative_l2_error(got_dq, ref.dq), 6e-2);
+        EXPECT_LT(relative_l2_error(got_out, ref.out), 1.2e-2);
+        EXPECT_LT(relative_l2_error(got_dq, ref.dq), 5e-2);
         EXPECT_LT(relative_l2_error(got_dk, ref.dk), 6e-2);
-        EXPECT_LT(relative_l2_error(got_dv, ref.dv), 2e-2);
+        EXPECT_LT(relative_l2_error(got_dv, ref.dv), 1.2e-2);
     }
 }
 
 TEST_F(SDPABackwardTest, HighPrecision_LargeScoresMatchFp64Reference) {
     // The large-score case at a training-like shape: D=128, grouped heads (8 query heads on 4 K/V heads), 128-row q
     // and k chunks pinned in program_config (forward items of 4 tile rows with 8 K/V steps each), and more backward
-    // rows than cores; without a gate (FP32 output) and with one (output in bf16). Raw scores are about 32,000 and
+    // rows than cores; without a gate and with one. Raw scores are about 32,000 and
     // the scaled scores about 2,900.
     using namespace ttml;
     auto* device = &autograd::ctx().get_device();
@@ -2405,7 +2405,7 @@ TEST_F(SDPABackwardTest, HighPrecision_LargeScoresMatchFp64Reference) {
             program_config,
             /*high_precision=*/true);
         ASSERT_TRUE(fw[0].has_value() && fw[1].has_value());
-        EXPECT_EQ(fw[0]->dtype(), gated ? tt::tt_metal::DataType::BFLOAT16 : tt::tt_metal::DataType::FLOAT32);
+        EXPECT_EQ(fw[0]->dtype(), tt::tt_metal::DataType::BFLOAT16);
         const auto got_out = core::to_xtensor(fw[0].value());
         const auto [dq, dk, dv, dgate] = metal::sdpa_bw(
             dout,
@@ -2433,13 +2433,14 @@ TEST_F(SDPABackwardTest, HighPrecision_LargeScoresMatchFp64Reference) {
             ASSERT_TRUE(dgate.has_value());
             const double err_dgate = relative_l2_error(core::to_xtensor(dgate.value()), ref.dgate);
             std::cout << " dgate " << err_dgate;
-            EXPECT_LT(err_dgate, 2e-2);
+            EXPECT_LT(err_dgate, 3.5e-2);
         }
         std::cout << std::endl;
-        EXPECT_LT(err_out, 2e-2);
-        EXPECT_LT(err_dq, 6e-2);
+        // About 2x the errors measured on Blackhole: out, dV and dGate 1.8%, dQ 2.5%, dK 2.8% (3.0% gated).
+        EXPECT_LT(err_out, 3.5e-2);
+        EXPECT_LT(err_dq, 5e-2);
         EXPECT_LT(err_dk, 6e-2);
-        EXPECT_LT(err_dv, 2e-2);
+        EXPECT_LT(err_dv, 3.5e-2);
     }
 }
 
@@ -2469,9 +2470,9 @@ TEST_F(SDPABackwardTest, HighPrecision_IsPartOfTheProgramHash) {
 
     const auto after_off = step(/*high_precision=*/false);
     const auto after_on = step(/*high_precision=*/true);
-    // One new entry each for the forward, the typecast of its FP32 output for the graph, the Q backward (whose FP32
-    // attn_output would also miss on its own) and the K/V backward (whose inputs are the same in both modes).
-    EXPECT_EQ(after_on - after_off, 4U) << "high_precision=true reused some of the default mode's programs";
+    // One new entry each for the forward, the Q backward and the K/V backward: their inputs are the same in both
+    // modes, so only the flag tells the programs apart.
+    EXPECT_EQ(after_on - after_off, 3U) << "high_precision=true reused some of the default mode's programs";
     EXPECT_EQ(step(/*high_precision=*/false), after_on) << "the default mode missed its own cache entries";
     EXPECT_EQ(step(/*high_precision=*/true), after_on) << "high_precision missed its own cache entries";
 }

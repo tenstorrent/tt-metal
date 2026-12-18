@@ -287,15 +287,10 @@ autograd::TensorPtr scaled_dot_product_attention(
         /*program_config=*/{},
         high_precision);
 
-    // In high-precision mode without a gate the forward writes O in FP32: the backward computes u = rowsum(dO * O) from
-    // it (bf16 O skews the gradient where the softmax is peaked and the scores large), and the graph continues on a
-    // copy in the query's dtype. With a gate the backward reuses O's buffer for grad_gate, so O stays in that dtype.
     auto attn_output = fw_result[0].value();    // (B, H, S, D), gated when a gate is given
     auto intermediates = fw_result[1].value();  // (B, H, S, 32) FP32 logsumexp per row for softmax
 
-    auto out = ttml::autograd::create_tensor(
-        attn_output.dtype() == query->get_value().dtype() ? attn_output
-                                                          : ttnn::typecast(attn_output, query->get_value().dtype()));
+    auto out = ttml::autograd::create_tensor(attn_output);
 
     // ========== Register Backward Function using sdpa_bw kernel ==========
     // When the gate requires grad, sdpa_bw writes grad_gate into Y (attn_output): the Q reader reads each row of Y

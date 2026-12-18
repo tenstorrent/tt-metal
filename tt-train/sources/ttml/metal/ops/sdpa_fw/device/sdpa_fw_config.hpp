@@ -43,12 +43,6 @@ SDPAForwardShape shape_of(
     bool return_intermediates,
     bool high_precision = false);
 
-// High-precision mode writes the output in FP32 for the backward's u = rowsum(dO * O), except with a gate: the gated
-// backward reuses the output's buffer for grad_gate, so it stays in the query's dtype.
-inline bool fp32_output(bool high_precision, bool has_gate) {
-    return high_precision && !has_gate;
-}
-
 // Reader runtime args: the buffer addresses first, then the work list.
 constexpr uint32_t kReaderArgQuery = 0U;
 constexpr uint32_t kReaderArgKey = 1U;
@@ -112,7 +106,6 @@ struct SDPAForwardCbTiles {
     uint32_t matmul_reduce;
     uint32_t sum_reduce;
     uint32_t exact_scores;  // high-precision mode only
-    bool fp32_output;       // the output CB's format: FP32 in high-precision mode without a gate, bf16 otherwise
 };
 
 SDPAForwardCbTiles cb_tiles(const SDPAForwardShape& shape, const SDPAForwardChunks& chunks);

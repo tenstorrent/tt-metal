@@ -137,18 +137,21 @@ constexpr uint32_t cb_grad_scores = tt::CBIndex::c_11;        // Gradient w.r.t.
 constexpr uint32_t cb_u_scalar_row = tt::CBIndex::c_12;       // u_scalar per row
 constexpr uint32_t cb_grad_query = tt::CBIndex::c_13;         // Output: grad_Q
 constexpr uint32_t cb_u_scaler_output = tt::CBIndex::c_14;    // Output: u_scaler to DRAM for KV kernel
-// SDPA_HIGH_PRECISION only (c_19 .. c_23):
+// SDPA_HIGH_PRECISION only (c_19, c_21 .. c_23):
 constexpr uint32_t cb_u_exact = tt::CBIndex::c_19;   // u in every column (UnpackToDestFp32)
-constexpr uint32_t cb_u_lo = tt::CBIndex::c_20;      // TF32 remainder of u's partial sums
 constexpr uint32_t cb_p_mm = tt::CBIndex::c_21;      // P, default unpack mode, for P @ K
 constexpr uint32_t cb_pk_accum = tt::CBIndex::c_22;  // sum_j P_j K_j (UnpackToDestFp32)
 constexpr uint32_t cb_r = tt::CBIndex::c_23;         // dS row sums in every column (UnpackToDestFp32)
 #ifdef SDPA_HIGH_PRECISION
 constexpr uint32_t inv_scaler_bits = INV_SCALER_BITS;  // 1 / scaler
-// The u that dS = P (dP - u) reads: in every column at full FP32 in high-precision mode.
+// The u that dS = P (dP - u) reads: in every column at full FP32 in high-precision mode. There u goes to the KV
+// kernel from finalize_grad_query_row, corrected, rather than from compute_u_scalar_row.
 constexpr uint32_t cb_u_ds = cb_u_exact;
+constexpr bool pack_u_with_row_sum = false;
+static_assert(run_kv_loop || !compute_u_scaler, "high_precision sends u to the KV kernel from the K/V loop");
 #else
 constexpr uint32_t cb_u_ds = cb_u_scalar_row;
+constexpr bool pack_u_with_row_sum = true;
 #endif
 #ifdef HAS_GATE
 constexpr uint32_t cb_gate = tt::CBIndex::c_15;                     // Input: gate G
@@ -171,7 +174,7 @@ const uint32_t num_of_interm_tiles = 1U;  // single FP32 logsumexp tile per Q ro
  * - Compute dP = dO @ V^T
  * - Compute dS = P * (dP - u) * scale (softmax backward)
  * - Accumulate dQ += dS @ K, then pack dQ
- * Expects u_scalar in cb_u_scalar_row and, with a gate, the gated dO in cb_gated_grad_output_local; pops both.
+ * Expects u_scalar in cb_u_ds and, with a gate, the gated dO in cb_gated_grad_output_local; pops both.
  *
  * @param global_row_idx The global row index (across all batches/heads/sequences)
  */
@@ -297,10 +300,7 @@ FORCE_INLINE void process_kv_loop(uint32_t global_row_idx) {
 #ifdef HAS_GATE
     cb_pop_front(cb_gated_grad_output_local, v_tiles);
 #endif
-    cb_pop_front(cb_u_scalar_row, onetile);
-#ifdef SDPA_HIGH_PRECISION
-    cb_pop_front(cb_u_exact, onetile);
-#endif
+    cb_pop_front(cb_u_ds, onetile);
     cb_pop_front(cb_intermediates, num_of_interm_tiles);
     cb_pop_front(cb_query, qk_tiles);
 }
@@ -318,7 +318,7 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
     cb_wait_front(cb_grad_output, v_tiles);
 
 #ifdef COMPUTE_U
-    compute_u_scalar_row</* PackLocal */ run_kv_loop, /* PackOutput */ compute_u_scaler>(
+    compute_u_scalar_row</* PackLocal */ run_kv_loop, /* PackOutput */ compute_u_scaler && pack_u_with_row_sum>(
         cb_grad_output,
         cb_attn_output,
         cb_u_scalar_row,
@@ -326,8 +326,7 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
         v_tiles,
         scaler_bits,
         cb_u_scaler_output,
-        cb_u_exact,
-        cb_u_lo);
+        cb_u_ds);
 #endif
 
 #ifdef READ_GATE

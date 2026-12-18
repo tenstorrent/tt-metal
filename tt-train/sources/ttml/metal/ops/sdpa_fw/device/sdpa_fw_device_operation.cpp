@@ -165,8 +165,7 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
             preallocated_output.value(),
             "Preallocated Output",
             tt::tt_metal::Layout::TILE,
-            fp32_output(args.high_precision, args.has_gate) ? tt::tt_metal::DataType::FLOAT32
-                                                            : tt::tt_metal::DataType::BFLOAT16);
+            tt::tt_metal::DataType::BFLOAT16);
 
         const auto output_shape = preallocated_output->padded_shape();
         // Output shape (B, H, S, vE) - heads NOT fused, inner dim matches V
@@ -237,10 +236,7 @@ spec_return_value_t SDPAForwardDeviceOperation::compute_output_specs(
         output_specs.emplace_back(
             shape,
             tt::tt_metal::TensorLayout(
-                fp32_output(args.high_precision, args.has_gate) ? tt::tt_metal::DataType::FLOAT32
-                                                                : tensor_args.query.dtype(),
-                tt::tt_metal::Layout::TILE,
-                tensor_args.query.memory_config()));
+                tensor_args.query.dtype(), tt::tt_metal::Layout::TILE, tensor_args.query.memory_config()));
     }
 
     if (args.return_intermediates) {

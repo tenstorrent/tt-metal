@@ -23,8 +23,7 @@ std::vector<std::optional<ttnn::Tensor>> sdpa_fw(
     const std::optional<ttnn::Tensor>& gate = std::nullopt,
     const SDPAForwardProgramConfig& program_config = {},
     // High-precision mode for very large attention scores (raw scores ~1e4, as in a peaked softmax): score - max in
-    // FP32 on the SFPU and the accurate exp, and, without a gate, the output in FP32 for the backward's
-    // u = rowsum(dO * O). Costs step time, L1 and, without a gate, an FP32 output.
+    // FP32 on the SFPU and the accurate exp. Costs step time and L1.
     const bool high_precision = false);
 
 }  // namespace ttml::metal
