@@ -252,12 +252,7 @@ void kernel_main() {
             read_pages(CA(A_WP), cb_wp, i * 64, idx + NPROJ * i, 64, NPT);
         }
     }
-    if constexpr (Role::leader || Role::hub) {
-        wait_sem(get_semaphore(SEM_SS), 8);
-        cb_reserve_back(cb_ssr, 8);
-        cb_push_back(cb_ssr, 8);
-        stamp<cb_ts>(10);
-    }
+    // hub: go first (leaders wait for it before forwarding their sums of squares)
     if constexpr (Role::hub) {
         wait_sem(get_semaphore(SEM_WR), 64);
         noc_semaphore_inc_multicast(
@@ -266,6 +261,12 @@ void kernel_main() {
             CA(A_ALLR + 4) - 1);
         noc_async_atomic_barrier();
         stamp<cb_ts>(14);
+    }
+    if constexpr (Role::leader || Role::hub) {
+        wait_sem(get_semaphore(SEM_SS), 8);
+        cb_reserve_back(cb_ssr, 8);
+        cb_push_back(cb_ssr, 8);
+        stamp<cb_ts>(10);
     }
     if constexpr (Role::hc) {
         wait_sem(get_semaphore(SEM_R), 1);
