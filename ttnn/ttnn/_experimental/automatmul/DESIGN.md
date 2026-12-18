@@ -12874,7 +12874,9 @@ NAT6 row). (Section number: the next free one at merge time.)
   post-op); R12a automatmul now one op. Tests: test_automatmul_nat6.py 121 pass (Galaxy; also under the fabric bit on
   a 1 x 2 submesh), io 624, nat5 106, l1s 81, use 15, epi 118 (Galaxy; QB2 the same less the two test fixes since).
   tt-metal's linear with activation= on tiny-tile input fails in its trailing unary_chain ("Unary supports only 32x32
-  tiles"): automatmul fuses the activation there (beyond tt).
+  tiles"): automatmul fuses the activation there (beyond tt). Race (p_race.py, QB2 292039): the tiny-tile fused bias
+  (BANDS, 16x32 M 64 and 8x32 M 32, K = N = 1024), 100 k producer calls each, both consumer NoCs: 0 mismatches,
+  planted check 1.
 - **Offline gates (scratchpad/nat6/gates, INT's harness, base = c05d9eb8307):** 332 + 498 picks: 0 changed, both
   runs identical (determinism), planning max 0.070 s; 551 accuracy identical (stamped -0.010 / 0.065, solved
   +0.004 / 0.055); krn audit 0 / 830 exposed, fabric off and FABRIC_BIT=1, no diff vs base.
