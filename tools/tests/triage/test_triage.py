@@ -9,6 +9,7 @@
 from collections import Counter, deque
 from dataclasses import fields
 from datetime import timedelta
+import json
 import os
 import re
 import signal
@@ -31,7 +32,7 @@ sys.path.insert(0, triage_home)
 
 
 import triage
-from triage import CheckType, run_script, ScriptArguments
+from triage import CheckType, risc_display_name, run_script, ScriptArguments
 from triage_session import get_triage_session
 from triage_hw_utils import device_has_firmware
 from serializers import strip_rich_markup
@@ -856,8 +857,32 @@ class TestTriage:
     def test_dump_watcher_ringbuffer(self):
         self.run_triage_script("dump_watcher_ringbuffer.py")
 
-    def test_dump_risc_debug_signals(self):
-        self.run_triage_script("dump_risc_debug_signals.py")
+    def test_dump_risc_debug_signals(self, tmp_path, monkeypatch):
+        # The script reads the debug bus only of blocks with a broken core, and nothing breaks one in these hangs, so
+        # report the first RISC at (0,0) as broken, for this test only
+        location = OnChipCoordinate.create("0,0", self.exalens_context.devices[0])
+        risc_location = location.noc_block.all_riscs[0].risc_location
+        monkeypatch.setattr(
+            get_triage_session(),
+            "get_location_broken_cores",
+            lambda block: {risc_location} if block == location else set(),
+        )
+        path = tmp_path / "debug_bus_signal_groups.json"
+        self.run_triage_script("dump_risc_debug_signals.py", argv=[f"--path={path}"])
+
+        if location.noc_block.debug_bus is None:
+            # Checked rather than assumed: a tile without a debug bus of its own must be skipped, not dumped
+            warnings = [check.message for check in triage.CHECKS if check.type is CheckType.WARNING]
+            assert not path.exists() and any("debug bus" in warning for warning in warnings), warnings
+            pytest.skip("dump_risc_debug_signals reads a tile's debug bus, and a Quasar tile has one per NEO")
+
+        block = json.loads(path.read_text())[f"Device {location.device.id}"]["block_types"]["tensix"]
+        dump = block[f"location: {location.to_user_str()}"]
+        assert dump["failed_riscs"] == [risc_display_name(risc_location)], dump["failed_riscs"]
+        groups = dump["debug_bus_signal_groups"]
+        assert sorted(groups) == sorted(location.noc_block.debug_bus.group_names), sorted(groups)
+        for name, value in groups.items():
+            assert re.fullmatch(r"0x[0-9a-f]{32}", value), f"{name}: {value!r} is not a 128-bit sample"
 
     def test_dump_aggregated_callstacks(self):
         os.environ["TT_TRIAGE_ENABLE_AGGREGATED_CALLSTACKS"] = "1"
