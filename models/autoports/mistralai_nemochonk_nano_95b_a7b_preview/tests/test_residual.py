@@ -104,6 +104,35 @@ def main():
         N = {k: Norm(mesh, n) for k, n in (("mix", m + "attention_norm.weight"), ("sc", m + "shortcut_moe_pre_norm.weight"),
                                             ("ffn", m + "ffn_norm.weight"), ("nmix", nxt + "attention_norm.weight"),
                                             ("nsc", nxt + "shortcut_moe_pre_norm.weight"))}
+        if "--tune" in sys.argv:  # T=8192 time per (cores per bank, chunk, buffers) for wr2 / read1
+            from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.residual import ResidualKernels
+
+            T = 8192
+            gen = torch.Generator().manual_seed(2)
+            xs = [replicate(mesh, (torch.randn(T, D, generator=gen) * 0.5).reshape(1, 1, T, D), dtype=ttnn.float32)
+                  for _ in range(3)]
+            ut = replicate(mesh, torch.randn(1, 1, T, D, generator=gen), dtype=ttnn.bfloat16)
+            rd2 = [(f_nmix, N["nmix"]), (f_nsc, N["nsc"])]
+            for cfg in [c.split("/") for c in os.environ.get("NEMO_TUNE", "13/4/3,8/4/3,6/4/3,4/4/3,13/2/3,13/6/2,13/4/4").split(",")]:
+                pb, ch, nbuf = (int(v) for v in cfg)
+                kk = ResidualKernels(mesh, per_bank=pb, chunk=ch, nbuf=nbuf)
+                line = []
+                for name, call, nr, wr in (("wr2", lambda: kk(xs, u=ut, w=wmix, reads=rd2), 2, True),
+                                           ("read1", lambda: kk(xs, reads=rd2[:1]), 1, False)):
+                    for o in call():
+                        ttnn.deallocate(o)
+                    ttnn.synchronize_device(mesh)
+                    t0 = time.time()
+                    keep = [call() for _ in range(10)]
+                    ttnn.synchronize_device(mesh)
+                    dt = (time.time() - t0) / 10
+                    for ks in keep:
+                        for o in ks:
+                            ttnn.deallocate(o)
+                    fl = floor_bytes(T, nr, wr) / BW
+                    line.append(f"{name} {dt * 1e3:.3f} ms ({fl / dt:.2f} of floor)")
+                print(f"TUNE per_bank {pb} chunk {ch} nbuf {nbuf} ({len(kk.cores)} cores): " + "; ".join(line), flush=True)
+            return
         K = kernels(mesh)
         print(f"kernels: {len(K.cores)} cores, {K.NG} groups x {K.G} banks, {K.ncol} column tiles per core, "
               f"chunk {K.B} x {K.nbuf}", flush=True)
