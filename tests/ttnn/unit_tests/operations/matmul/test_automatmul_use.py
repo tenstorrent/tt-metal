@@ -200,7 +200,7 @@ def test_use_fallback(device, monkeypatch):
 def test_use_linear_arguments(device):
     """ttnn.linear's in0_column_offset (NAT5: read in place, nothing converted) and prefetcher_pipes (empty:
     accepted) are no TypeError;
-    a non-empty prefetcher_pipes is refused like global_cb"""
+    a non-empty prefetcher_pipes without tt-metal's 1D config is refused (as by tt-metal; GCB3 serves it with one)"""
     w_t, w = weight(device, seed=6)
     torch.manual_seed(7)
     wide_t = torch.randn(1, 1, 64, K0 + 128) * 0.5
