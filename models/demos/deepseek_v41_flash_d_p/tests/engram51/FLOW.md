@@ -1,5 +1,7 @@
 # Splitting Engram reads and sends on a Blackhole Galaxy
 
+[Follow-up bottleneck experiments](STALLS.md)
+
 **233.19 → 186.48 µs per traced device lookup** (1.25×, 20.0% lower latency). Ordinary dispatch measured 305.79 → 254.25 µs. This leaves 6.48 µs to the 180 µs target.
 
 One 8 × 4 Galaxy runs Flash 1017 prefill with 5,120 agentic_cc tokens at position zero. SP32 × TP1 assigns each chip 160 complete tokens. Each chip holds a row shard of each layer's table. One lookup prepares 24 vectors of 256 elements per token for each of layers 1 and 14. A trace records the sequence of device commands for replay. The control is the [two-wave pipeline](PIPELINE.md). The split version keeps those same waves and table placement.
