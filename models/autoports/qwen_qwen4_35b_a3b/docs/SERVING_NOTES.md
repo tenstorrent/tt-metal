@@ -847,3 +847,55 @@ Setup: card sampling, thinking (reasoning_effort high, preserve_thinking), mode 
   - CTX_BUCKETS reach 2^20.
   - The prefill rope is computed on the host per position.
 - Warm-up: warmup_shapes at ctx 65536 takes 20.3 s with a warm JIT and 415 s cold (2037 programs). Above 65536 it adds 2 QSA context buckets per Tp at 122880 / 262144.
+
+### 7.10 max-model-len 122880 served; decode buckets (21:57Z–23:05Z)
+Interim length: 122880. 262144 needs the QSA key buffers out of L1 (7.9); 131072 is 2.6 KB over. The served root is **8aff7cec027**. It has the prefill warm-up page row (ca1b49bf2ca), the sliced sparse mask (8c6aa00cc90), the MoE active mask (51d63e626e0) and the GDN inactive skip.
+
+**Decode buckets** (`QWEN4_DECODE_BUCKETS`; adapter 19f6f499195 / 8aff7cec027):
+- A step runs the smallest bucket >= its batch.
+- The plugin pads decode to the smallest declared bucket >= num_reqs, and `_decode_state_slot_remap` puts a batch's requests in rows and slots 0..n-1, so every bucket >= n covers them.
+- A bucket change without `reload_inputs` raises. Steps per bucket are in the adapter stats.
+
+time_decoder HOST=300 (val11 root 19f6f499195; val12 root bdd88953531, same decoder code) is clean at every bucket, no NaN. Traced / HOST ms per step at full occupancy, CTX 4096:
+
+| B | traced (ms) | HOST (ms/step) |
+|---|---|---|
+| 1 | 11.70 | 12.06 |
+| 2 | 12.99 | 13.36 |
+| 4 | 15.63 | 15.48 |
+| 8 | 19.94 | 19.16 |
+| 16 | 28.88 | 26.12 |
+| 32 | 43.29 | 37.96 |
+
+**L1 limit on the number of buckets:**
+- Each decoder instance after the first takes 0x3200 (12.8 KB) of L1: the per-layer global semaphores and receive slots. The lowest L1 buffer goes 0x17ef80, 0x17bd80, ...
+- Prefill warm-up then leaves another ~12 KB of persistent L1. The prefill agent is moving its persistent L1 to construction time, so check_l1 sees it.
+- The B=32 QSA CBs grow with the page-table width: they end at 0x177fc0 at MB 1920. For B <= 8 they end at 0x16ef80, and the GDN CBs at 0x1727c0.
+- The failures, in order:
+  - The 5th instance overlaps the GDN CBs by 64 B (val11, val12).
+  - At 122880, 4 instances (1,2,8,32) fail check_l1 at build (val12b).
+  - At 122880, 3 instances (1,2,32) build, but the first decode run then fails: `Statically allocated circular buffers ... clash with L1 buffers ... L1 buffer allocated at 1530624 and static circular buffer region ends at 1540032` (val12c, after prefill warm-up).
+- Result:
+  - Default 1,2,8,32, which is good for 65536.
+  - At 122880 without QSA_STREAM: `QWEN4_DECODE_BUCKETS=1,32`, with about 3 KB margin.
+  - With QSA_STREAM the B=32 QSA CBs end at 0x16ef80 at any length, so 1,2,8,32 fit. That is the plan for the 262144 server.
+
+**val12d** (root 8aff7cec027, max-model-len 122880, buckets 1,32, pool 395,264 tokens; 23:02–23:05Z, logs/val12d.log): PASS. The tracker was clean (0 "still alive").
+- **Memory and warm-up:** DRAM/chip 25.75 / 31.58 GiB with 3 decoders (val12c); 2 decoders is lower. Prefill warm-up at ctx 122880: 2272 programs, 435.9 s cold (val12c), 23.2 s warm.
+- **128/128:** TTFT 0.175 / 0.169 / 0.171 s; 11.84 / 11.82 / 11.84 ms per token = 84.5 tok/s. Cold TTFT 2048: 0.84 s; 8192: 3.41 s. Host load 3.0.
+- **Tokenization parity:** 0 server mismatches.
+- **Churn check, 2 -> 5 -> 1 users** (buckets 32 -> 32 -> 1 here):
+  - All 5 texts are coherent (read).
+  - 1/5 is identical to solo; the others diverge at tokens 27–63. That is the batch-composition numerics class (7.2.2).
+  - Steps per bucket: {1: 2342, 32: 378}.
+- **Long-context check:**
+
+| Run | Prompt (tokens) | Cached | TTFT | Decode | Result |
+|---|---|---|---|---|---|
+| ~100K fresh | 99,758 | 0 | 67.3 s | 29.9 tok/s | answer "MARIGOLD-417", correct |
+| Resume, new question | 99,751 | 99,712 | 0.55 s | 30.1 tok/s | 200 forced decode steps at positions 99.7K-99.9K |
+| ~118K fresh | 117,763 | 99,712 | 18.5 s | 30.3 tok/s | "MARIGOLD-417", correct |
+
+  - The resume answer is a coherent per-document topic list that names the right files.
+  - The ~118K request was a cached prefix plus 18K new tokens: the prefill resumed at 99,712 and ran into context bucket 131072.
+  - All logprobs were finite.
