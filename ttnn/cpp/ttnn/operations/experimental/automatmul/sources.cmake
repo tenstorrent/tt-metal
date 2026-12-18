@@ -7,6 +7,7 @@ set(TTNN_OP_EXPERIMENTAL_AUTOMATMUL_API_HEADERS
     weight_prep.hpp
     ccl_ops.hpp
     die_contour.hpp
+    calibrate.hpp
     automatmul_ops.hpp
     device/automatmul_device_operation.hpp
     device/automatmul_device_operation_types.hpp
@@ -72,10 +73,12 @@ set(TTNN_OP_EXPERIMENTAL_AUTOMATMUL_SRCS
     device/ccl/ccl_program.cpp
     automatmul.cpp
     native_matmul.cpp
+    sparse_matmul.cpp
     matmul_io.cpp
     weight_prep.cpp
     ccl_ops.cpp
     die_contour.cpp
+    calibrate.cpp
     automatmul_ops.cpp
 )
 

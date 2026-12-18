@@ -38,6 +38,9 @@ enum class WeightDtype : uint8_t { BF16, BF8, BF4, FP32 };  // NAT-4: FP32 (4096
 enum class Fidelity : uint8_t { LoFi, HiFi2, HiFi4 };
 
 struct CallCache;  // native_matmul.cpp
+namespace clk {
+class ModelSlot;  // device/model/clock.hpp
+}  // namespace clk
 
 struct WeightLayout {
     uint32_t K = 0, N = 0, Kt = 0, Nt = 0;
@@ -127,6 +130,9 @@ struct WeightLayout {
     mutable uint64_t cached_hash_ = 0;
     // the C++ call path's per-weight state (planned call signatures, the last call): native_matmul.cpp; not content
     mutable std::shared_ptr<CallCache> call_cache;
+    // CAL (DESIGN §2.57): the clock model of the device the weight is on (die_contour.cpp model_slot, set with the
+    // geometry: probe_geometry); its plans are priced under it. Null: an offline layout (the default model). Not content
+    std::shared_ptr<clk::ModelSlot> clock;
 };
 
 // NWT R2: hw::mm_pair_cycles' `fast` argument for this weight: transposed in1 tiles run matmul_block (no row loop),
@@ -156,6 +162,9 @@ struct Epilogue {
     // NAT-4: transpose_a: the activation tensor is [K, M]; the 1D / 2D in0 reads swap the tile strides and compute
     // transposes each in0 tile (tt-metal's transpose_tile_block) before the matmul
     bool tra = false;
+    // NAT5: in0_column_offset (ttnn.linear's wider-input read): the activation is [.., M, ktf tiles] and its K columns
+    // start at tile koff (the 1D / 2D tt in0 sender's row stride ktf, start tile + koff); ktf 0: a is [.., M, K]
+    uint32_t koff = 0, ktf = 0;
     bool fp32_out() const { return odt == Dt::FP32; }
 };
 
@@ -170,6 +179,8 @@ struct CallIo {
     std::vector<uint32_t> a_accessor_ct, out_accessor_ct;  // TensorAccessorArgs(...).get_compile_time_args()
     uint32_t bias_addr = 0;                                 // NAT: the fused bias (io index 3)
     std::vector<uint32_t> bias_accessor_ct;
+    uint32_t sp_addr = 0;                                   // NWT R1: the sparsity mask / index row (io index 4)
+    std::vector<uint32_t> sp_accessor_ct;
     std::optional<uint32_t> cb_room;                       // L1 left for CBs (None: the full budgets)
     tt::tt_metal::Buffer* w_buffer = nullptr;              // NWT-3: the weight's buffer (an in-place in1 CB)
     std::string kernel_dir;                                // where automatmul's kernels live

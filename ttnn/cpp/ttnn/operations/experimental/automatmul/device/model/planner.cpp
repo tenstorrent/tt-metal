@@ -131,50 +131,86 @@ std::optional<PlanC> Planner::plan2d_sharded(uint32_t M, bool out_l1, uint32_t i
     return it->second;
 }
 
+// _mm2d._cand_kw() + AutoMatmulWeight.epi_kw: the 2D families' candidate filters and output pricing for this weight and
+// epilogue (plan2d_kw and NWT R1's plan_sparse)
+cost2d::CandKw Planner::cand_kw(bool tt_only) const {
+    cost2d::CandKw kw;  // _mm2d._cand_kw(): both orientations, up to 2 output blocks per core
+    // KRN RD1_SPLIT (study): the transposed program reads its weight on NoC1: not offered. FAB (DESIGN.md 2.41 item 4):
+    // under the fabric bit it is offered with its weight reads split to <= 1 KiB (priced in cost2d In1Pre)
+    kw.tr = !rd1_split() || rd1_tr_reorient() || fabric_bit();
+    kw.nob = 1;  // _mm2d.NOB_MAX / NOBW_MAX (1: off since exabox 237696; DESIGN §2.4 PF "Off by default")
+    kw.nobw = 1;
+    {  // ISR-7: the DRAM output's write routes need the die's columns and the output column permutation
+        const auto g = cost::geometry(w_);
+        kw.out_px.assign(g.phys_x.begin(), g.phys_x.begin() + std::min<size_t>(g.phys_x.size(), w_.gx));
+        kw.out_perm = w_.out_perm;
+        kw.dst16 = !hw::dst_fp32(w_.dst_fp32, epi_.fp32_out());
+    }
+    const double osc = hw::out_scale(epi_.act, epi_.odt);  // AutoMatmulWeight.epi_kw
+    if (hw::is_pair(epi_.act) || osc != 1.0) {
+        kw.pair = hw::is_pair(epi_.act);
+        kw.oscale = osc;
+        kw.ocb = uint32_t(2048 * osc);
+    }
+    kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
+    kw.tt_only = tt_only;
+    kw.bias = epi_.bias && !hw::is_pair(epi_.act);  // NAT: 2D fuses a bias
+    kw.bias_tb = hw::dt_tile_bytes(epi_.bdt, 32);
+    kw.il = w_.il;    // NAT: the weight read tile by tile (tt-metal's in1 read)
+    kw.trb = w_.trb;  // NAT: [N, K]: transposed tiles (matmul_block, no row loop)
+    kw.mmb = w_.ttr && w_.tr_tiles();  // NWT R2: transposed-tile storage: matmul_block, whole subblocks
+    kw.bpb = w_.bpb;  // NAT-14
+    kw.l1b = w_.l1_banks;  // NAT-4: an L1 weight (its banks' serving)
+    kw.l1bps = w_.l1_shard_cores.empty() ? 0 : w_.l1_bps;  // NWT-3: the in-place batched weight
+    kw.l1_bank_core = &w_.l1_bank_core;  // NWT-3: the L1 streams' link loads
+    kw.phys_x = &w_.phys_x;
+    kw.gx = w_.gx;
+    kw.l1_cores = &w_.l1_shard_cores;  // PV: the INPLACE cores' positions
+    kw.l1wil = w_.l1_il;
+    kw.l1shr = w_.l1_shr;
+    kw.l1shc = w_.l1_shc;
+    kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)
+    return kw;
+}
+
+// NWT R1 (DESIGN.md 2.43 R1): sparse_matmul's plan on the batched mode's program shape (cost2d::plan_sparse). The weight
+// is [E, K, N] (w_.batch = E). nullopt where no configuration fits.
+std::optional<PlanC> Planner::plan_sparse(uint32_t M, const cost2d::SparseShape& sp, bool in_l1, bool out_l1) {
+    const uint32_t th = sp.th ? sp.th : 32;  // SPM2: tt-metal's tiny tiles (the activation's tile height)
+    const uint32_t Mt = (M + th - 1) / th;
+    cost2d::CandKw kw = cand_kw(false);
+    kw.dst16 = false;  // SPM: build_sparse_program's compute always accumulates in an fp32 Dst
+    if (th != 32) {    // SPM2: th-row activation and output pages (64 B-aligned CB slots, build_sparse_program)
+        kw.atb = (hw::dt_tile_bytes(epi_.idt, th) + 63) / 64 * 64;
+        kw.ocb = (hw::out_tile_bytes(th, epi_.odt) + 63) / 64 * 64;
+    }
+    const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
+    const auto b = cost2d::plan_sparse(Mt, w_.Kt, w_.Nt, sp, dtype_name(w_), fid_name(w_.fidelity),
+                                       cost2d::Io{!in_l1, !out_l1, 0, 0}, {w_.gx, w_.gy}, budget, w_.tb,
+                                       hw::act_cycles(epi_.act, 0), kw);
+    if (!b) {
+        return std::nullopt;
+    }
+    PlanC q;
+    q.mode = "2D";
+    q.t_us = b->first;
+    q.tile_h = th;
+    q.Mt = Mt;
+    q.blocks = 1;
+    q.P = 0;
+    q.chunks = {b->second};
+    return q;
+}
+
 std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool tt_only,
                                         uint32_t in_mh, uint32_t in_kw) {
     {
         const uint32_t Mt = (M + 31) / 32;
-        cost2d::CandKw kw;  // _mm2d._cand_kw(): both orientations, up to 2 output blocks per core
-        // KRN RD1_SPLIT (study): the transposed program reads its weight on NoC1: not offered. FAB (DESIGN.md 2.41 item 4):
-        // under the fabric bit it is offered with its weight reads split to <= 1 KiB (priced in cost2d In1Pre)
-        kw.tr = !rd1_split() || rd1_tr_reorient() || fabric_bit();
-        kw.nob = 1;  // _mm2d.NOB_MAX / NOBW_MAX (1: off since exabox 237696; DESIGN §2.4 PF "Off by default")
-        kw.nobw = 1;
-        {  // ISR-7: the DRAM output's write routes need the die's columns and the output column permutation
-            const auto g = cost::geometry(w_);
-            kw.out_px.assign(g.phys_x.begin(), g.phys_x.begin() + std::min<size_t>(g.phys_x.size(), w_.gx));
-            kw.out_perm = w_.out_perm;
-            kw.dst16 = !hw::dst_fp32(w_.dst_fp32, epi_.fp32_out());
-        }
-        const double osc = hw::out_scale(epi_.act, epi_.odt);  // AutoMatmulWeight.epi_kw
-        if (hw::is_pair(epi_.act) || osc != 1.0) {
-            kw.pair = hw::is_pair(epi_.act);
-            kw.oscale = osc;
-            kw.ocb = uint32_t(2048 * osc);
-        }
-        kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
-        kw.tt_only = tt_only;
-        kw.bias = epi_.bias && !hw::is_pair(epi_.act);  // NAT: 2D fuses a bias
-        kw.bias_tb = hw::dt_tile_bytes(epi_.bdt, 32);
-        kw.il = w_.il;    // NAT: the weight read tile by tile (tt-metal's in1 read)
-        kw.trb = w_.trb;  // NAT: [N, K]: transposed tiles (matmul_block, no row loop)
-        kw.mmb = w_.ttr && w_.tr_tiles();  // NWT R2: transposed-tile storage: matmul_block, whole subblocks
-        kw.bpb = w_.bpb;  // NAT-14
-        kw.l1b = w_.l1_banks;  // NAT-4: an L1 weight (its banks' serving)
-        kw.l1bps = w_.l1_shard_cores.empty() ? 0 : w_.l1_bps;  // NWT-3: the in-place batched weight
-        kw.l1_bank_core = &w_.l1_bank_core;  // NWT-3: the L1 streams' link loads
-        kw.phys_x = &w_.phys_x;
-        kw.gx = w_.gx;
-        kw.l1_cores = &w_.l1_shard_cores;  // PV: the INPLACE cores' positions
-        kw.l1wil = w_.l1_il;
-        kw.l1shr = w_.l1_shr;
-        kw.l1shc = w_.l1_shc;
-        kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)
+        cost2d::CandKw kw = cand_kw(tt_only);
         const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
         const std::string dt = dtype_name(w_), fid = fid_name(w_.fidelity);
         if (w_.batch > 1) {  // NAT round 3: a batched weight [B, K, N]: the batched mode (every core its own sender)
-            const auto b = cost2d::plan_batched(Mt, w_.Kt, w_.Nt, w_.batch, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg},
+            const auto b = cost2d::plan_batched(Mt, w_.Kt, w_.Nt, w_.batch, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg},
                                                 {w_.gx, w_.gy}, budget, w_.tb, hw::act_cycles(epi_.act, 0), kw);
             if (!b) {
                 return std::nullopt;
@@ -190,7 +226,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
             add_terms(q.terms, b->second.terms);  // USE2
             return q;
         }
-        auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg},
+        auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg},
                               {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cycles(epi_.act, 0), 1, kw);
         // R2D (DESIGN 2.49): debug hook 2D_NATW=1: an in-place interleaved weight (out_perm) with an L1-sharded output
         // is also planned read in natural column order (the il read: one request per tile over the 8 banks, no
@@ -201,7 +237,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
             kn.il = true;
             kn.out_perm = 0;
             auto rn = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid,
-                                   cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg}, {w_.gx, w_.gy}, budget, w_.tb,
+                                   cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg}, {w_.gx, w_.gy}, budget, w_.tb,
                                    bound, hw::act_cycles(epi_.act, 0), 1, kn);
             if (rn && (!r || rn->first < r->first * (1.0 - TIE))) {
                 for (auto& ch : rn->second) {
@@ -312,18 +348,19 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
             out.push_back(*p1);
         }
     }
-    if ((!th || *th == 32) && !(w_.il || epi_.tra || w_.subdev)) {  // (NAT-4: not with transpose_a / a sub-device)
+    // (NAT-4: not with transpose_a / a sub-device; NAT5: in0_column_offset only on a natural-K-order weight)
+    if ((!th || *th == 32) && !(w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev)) {
         auto pr = rows(M, in_l1, out_l1);
         if (pr) {
             out.push_back(*pr);
         }
     }
     // bias_add_us: the separate add priced as a conversion of the output's bytes; assumed [A] (DESIGN §2.24 NAT).
-    if (epi_.bias) {  // NAT: ROWS adds a bias after the call (BANDS / GATHER / 2D / 1D fuse it; not with SwiGLU)
+    if (epi_.bias) {  // NAT: every family fuses a row bias (NAT5: ROWS too) except with SwiGLU, where it is added after
         const uint32_t out_N = hw::is_pair(epi_.act) ? w_.n_half : w_.N;
         const bool fuses = !hw::is_pair(epi_.act);
         for (auto& p : out) {
-            if (!((p.mode == "2D" || p.mode == "1D") && fuses)) {
+            if (!((p.mode == "2D" || p.mode == "1D" || p.mode == "ROWS") && fuses)) {
                 p.t_us += bias_add_us(M, out_N, epi_.odt);
             }
         }
@@ -338,10 +375,12 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     const bool fnone = std::holds_alternative<std::monostate>(force);
     // NAT: a weight read tile by tile (w.il: interleaved with ceil(N / 32) % 8 != 0, or [N, K]) has no strips: 1D / 2D.
     // NAT-4: so do transpose_a (the tt in0 sender's swapped strides) and a sub-device (no bank-anchored placement)
-    const bool tiles_only = w_.il || epi_.tra || w_.subdev;
+    // (NAT5: in0_column_offset: BANDS / ROWS read the window through astream_out's Kt_in / AMM_IN_KOFF on a natural-K-order
+    // weight; a bank-major one (kt8) keeps 1D / 2D)
+    const bool tiles_only = w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev;
     if (tiles_only && (fP || (fs && *fs != "1D" && *fs != "2D"))) {
         throw std::invalid_argument(w_.il ? "this weight is read tile by tile in place (1D / 2D plans only)"
-                                          : "transpose_a / a sub-device: 1D / 2D plans only");
+                                          : "transpose_a / in0_column_offset / a sub-device: 1D / 2D plans only");
     }
     if (tiles_only && th && *th != 32) {
         throw std::invalid_argument("a weight read tile by tile needs 32-row activation tiles");

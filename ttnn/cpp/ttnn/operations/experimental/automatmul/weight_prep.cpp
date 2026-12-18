@@ -248,6 +248,7 @@ static std::vector<int> probe_phys_x(
 }
 
 void probe_geometry(distributed::MeshDevice* device, prim::WeightLayout& w) {
+    w.clock = model_slot(device);  // CAL (DESIGN §2.57): the device's clock model (its plans are priced under it)
     const auto g = device->compute_with_storage_grid_size();
     w.gx = g.x;
     w.gy = g.y;
@@ -320,7 +321,7 @@ std::pair<Tensor, LayoutPtr> prepare_swiglu_weight(
     return {W, w};
 }
 
-LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
+LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed, bool sparse) {
     auto w = std::make_shared<prim::WeightLayout>();
     const auto mc = t.memory_config();
     auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul: " + m); };
@@ -350,7 +351,7 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
     // run natively (PV lifted the batch-sharded refusal: the NoCs swapped, P V 0.97x tt-metal's reuse program)
     if (batch > 1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
         mc.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED &&
-        !(in_l1 && mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED)) {
+        !(in_l1 && (sparse || mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED))) {
         refuse("a batched weight [..., B, K, N] is read in place when interleaved (DRAM or L1), DRAM HEIGHT_SHARDED by "
                "batch, or L1 HEIGHT / BLOCK_SHARDED with whole batches per shard");
     }
@@ -431,6 +432,16 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
             if (mc.memory_layout() == TensorMemoryLayout::INTERLEAVED) {
                 w->l1_banks = t.device()->allocator()->get_num_banks(BufferType::L1);
                 w->l1_il = true;
+            } else if (sparse) {
+                // SPM2: sparse_matmul's experts L1-sharded in any layout: read tile by tile through the accessor (the
+                // in1 reader-writer, as tt-metal's); its shard cores serve the tiles (plan_sparse: the busiest one)
+                if (transposed || !mc.shard_spec().has_value()) {
+                    refuse("sparse_matmul's L1-sharded experts need a shard spec (and no transpose_b)");
+                }
+                const auto& ss = *mc.shard_spec();
+                w->l1_banks = ss.grid.num_cores();
+                w->l1_shr = (ss.shape[0] + 31) / 32;
+                w->l1_shc = (ss.shape[1] + 31) / 32;
             } else {
                 const auto& ss = *mc.shard_spec();
                 if (transposed || ss.shape[1] < Np || ss.shape[0] % K) {

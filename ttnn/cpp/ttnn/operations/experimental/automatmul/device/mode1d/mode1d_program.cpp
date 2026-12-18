@@ -258,6 +258,10 @@ Mode1DProgram build_1d_program(
     const uint32_t pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sub_h, sw = cfg.sub_w;
     const uint32_t nslot0 = cfg.nslot0, nslot1 = cfg.nslot1;
     TT_FATAL(!io.in_sharded && !io.out_sharded, "automatmul 1D: interleaved io only (its readers / writers walk banks)");
+    // FIT2-5 (DESIGN.md 2.48 / §4): a rows layout on a sub-device hung the device (exabox 290810); the planner never
+    // offers one, and an explicit or forced plan is refused here, before any program is built
+    TT_FATAL(!(w.subdev && cfg.place == Placement1D::Rows),
+             "automatmul 1D: the rows placement is not supported on a sub-device (sub_device_id); use blind or near");
     TT_FATAL(Kt % ibw == 0 && Mt % sh == 0 && pcn % sw == 0, "automatmul 1D: inconsistent blocking");
     const uint32_t otb = hw::out_tile_bytes(32, epi.odt);
     const bool pair = hw::is_pair(epi.act);
@@ -329,6 +333,16 @@ Mode1DProgram build_1d_program(
         in0_s_ct[1] = 1;
         in0_s_ct[2] = ibw * Mt;
         in0_s_ct[3] = Mt;
+    }
+    // NAT5 in0_column_offset: a is [.., M, ktf tiles]: tile (m, k) is page m ktf + koff + k (every in0 sender's /
+    // reader's row stride, compile arg 1: tt_mm2d_in0_sender, mm2d_in0_sender, in0d_rd; the tt sender's next row block /
+    // batch stride; start tile koff)
+    const uint32_t koff = epi.ktf ? epi.koff : 0;
+    TT_FATAL(!epi.ktf || (!tra && koff + Kt <= epi.ktf), "automatmul 1D: in0_column_offset outside the input");
+    if (epi.ktf) {
+        in0_s_ct[1] = epi.ktf;
+        in0_s_ct[3] = Mt * epi.ktf;
+        in0_s_ct[19] = Mt * epi.ktf;
     }
     const std::vector<uint32_t> in0_r_ct{ibw * Mt, nb, 1, 1, SEM_IN0_S, SEM_IN0_R, 1, 0};
     std::vector<uint32_t> in1_ct{1,      NF,      ibw * NF, pcn,      pcn,       ibw, pcn * ibw, nb,       1,  1,
@@ -483,7 +497,7 @@ Mode1DProgram build_1d_program(
     std::map<Core, std::vector<uint32_t>> rt_s, rt_r, rt_1;
     const auto st = noc0({gx - 1, gy - 1}), en = noc0({0, 0});
     const Core msnd = ded ? dsnd : snd;  // the multicasting core
-    rt_s[msnd] = {ded ? 0u : io.a_addr, 0, st[0], st[1], en[0], en[1], Mt, 0};
+    rt_s[msnd] = {ded ? 0u : io.a_addr, koff, st[0], st[1], en[0], en[1], Mt, 0};
     if (!ded) {
         out.io_slots.push_back({0, snd, 0, 0, 0});
     }
@@ -526,7 +540,7 @@ Mode1DProgram build_1d_program(
                                            wpad[5],     wpad[6],  wpad[7], wpad[8]};
             if (!ded && c == snd) {
                 auto& r = rt_s[c];
-                r = {io.a_addr, 0, st[0], st[1], en[0], en[1], Mt, 0};
+                r = {io.a_addr, koff, st[0], st[1], en[0], en[1], Mt, 0};
                 r.insert(r.end(), wa.begin(), wa.end());
                 out.io_slots.push_back({0, c, 8, 2, 0});
             } else {
@@ -703,7 +717,7 @@ Mode1DProgram build_1d_program(
         k.compile_time_args = in0_s_ct;
         k.compile_time_args.push_back(1);  // IN0_DRAM (ct 28)
         std::map<Core, std::vector<uint32_t>> rt_d;
-        rt_d[dsnd] = {io.a_addr, 0, st[0], st[1], en[0], en[1], Mt, 0};
+        rt_d[dsnd] = {io.a_addr, koff, st[0], st[1], en[0], en[1], Mt, 0};
         k.runtime_args = to_rt(rt_d);
         k.defines = {{"IN0_NSLOT", std::to_string(nslot0)}, {"AMM_DED_SEM", std::to_string(ded_sem)}};
         k.named_compile_time_args = {{"cb_in0", 0}};
