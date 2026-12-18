@@ -13542,6 +13542,13 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 | Merging kernel-group rectangles (fewer kernel ranges) to cut the replay boundary | ~2.0 k cycles per rectangle per replay: 0.15 us per call in the 10-call contract, nothing in a model's trace unless the dispatcher is the bottleneck; 1D rows' in-replay dispatch (8.2 us) is below every rows plan's period | §2.18 TRC | Not built |
 
 ## 4. Open questions and known gaps
+- **TINY2-b: P1c2k1 vs P1c3k1 at M 9, K 3072, N 11008 bf4 8x32 (open, recorded; TINY ABBA 291906 / 291686).** The pick
+  c2 measured 46.12 / 46.22 us (QB2 / Galaxy) against c3's 46.00 / 45.43 (+0.3 % / +1.8 %). The prices are 46.53 / 47.84
+  for c2 and 57.51 / 61.42 for c3: c2 is priced within 1-4 %, c3 25-35 % over. Both read the same 19.5 MB and run
+  DRAM-bound; c3's bank term alone is 54.9 / 58.7 us against c2's 38.0 (offline, tree 31925541d93), so the miss is the
+  cs = 3 reader layout's per-bank channel rate (channel_rates over the c3 strip set), not the tiny-tile pair. The
+  right plan is a tie within 2 %; the pricing fix waits for a c3 bank-rate measurement (it did not fall out of the
+  K-split work, TINY2-a, §2.70).
 - **NAT7-1: tiny-tile classes still without a native 1D / 2D plan (open; §2.69).** Block-float 16x32 activations or
   outputs whose call has no BANDS plan (a weight read tile by tile): the 1D / 2D tiny-tile programs need 64 B-aligned CB
   slots for 544 / 272 B pages (BANDS's AMM_IN_DSTRIDE / AMM_OUT_DSTRIDE pattern); 8x32 activations with a block-float

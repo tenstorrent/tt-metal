@@ -192,3 +192,37 @@ def test_tiny8_above_caps_bfp_weight_refused(device):
                         tile=ttnn.Tile((8, 32)))
     with pytest.raises(ValueError, match="no plan reads 8x32"):
         amm.matmul(a, w, dtype=ttnn.bfloat16)
+
+
+# TINY2 (DESIGN.md 2.70, R10 / R12d): a bf8 / bf4 output of an 8x32-tile input is packed by the kernel in 8x32 tiles
+# (64 B-aligned CB slots, page by page), no typecast (ttnn's typecast of th x 32 tiles writes 32x32 pages: NAT11 diag10)
+@pytest.mark.parametrize("odt", ["bf8", "bf4"])
+@pytest.mark.parametrize("M, plan", [(8, None), (32, None), (64, None), (128, None), (32, "P1c1k2"), (32, "P1c2k1")])
+def test_tiny8_bfp_output_native(device, odt, M, plan):
+    K, N = 4096, 2048
+    torch.manual_seed(M)
+    w = ttnn.from_torch(torch.randn(K, N) / math.sqrt(K), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    a = ttnn.from_torch(torch.randn(1, 1, M, K) * 0.5, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                        tile=ttnn.Tile((8, 32)))
+    ref = ttnn.to_torch(a).float().reshape(M, K) @ ttnn.to_torch(w).float()
+    y = amm.matmul(a, w, plan=plan, dtype=DT[odt], math_fidelity="HiFi2")
+    info = dict(amm.last_info(w) or {})
+    assert y.dtype == DT[odt] and list(y.tile.tile_shape) == [8, 32], (y.dtype, y.tile.tile_shape)
+    assert not [s for s in (info.get("io") or []) if "typecast" in str(s)], info.get("io")
+    p = pcc(ttnn.to_torch(y).float().reshape(M, N), ref)
+    assert p >= PCC[odt], f"PCC {p:.5f} ({info})"
+
+
+@pytest.mark.parametrize("odt", ["bf8", "bf4"])
+def test_tiny8_bfp_output_tensor(device, odt):
+    M, K, N = 32, 2048, 1024
+    w = ttnn.from_torch(torch.randn(K, N) / math.sqrt(K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    a = ttnn.from_torch(torch.randn(1, 1, M, K) * 0.5, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                        tile=ttnn.Tile((8, 32)))
+    o = ttnn.allocate_tensor_on_device(ttnn.TensorSpec(ttnn.Shape([1, 1, M, N]), DT[odt], ttnn.TILE_LAYOUT,
+                                                       buffer_type=ttnn.BufferType.DRAM, tile=ttnn.Tile((8, 32))), device)
+    ref = ttnn.to_torch(a).float().reshape(M, K) @ ttnn.to_torch(w).float()
+    y = amm.matmul(a, w, dtype=DT[odt], optional_output_tensor=o, math_fidelity="HiFi4")
+    info = dict(amm.last_info(w) or {})
+    assert not [s for s in (info.get("io") or []) if "typecast" in str(s) or "copy" in str(s)], info.get("io")
+    assert pcc(ttnn.to_torch(o).float().reshape(M, N), ref) >= PCC[odt]

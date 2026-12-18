@@ -503,9 +503,10 @@ Tensor io_impl(
                    "same way); pass the bias in 32x32 tiles or row-major");
         }
     }
-    // (NAT-4: a block-float output in 16-row tiles is packed by the tiny-tile plans in 64 B-aligned CB slots; 8-row
-    // block-float outputs stay bf16 + typecast)
-    const DataType core_dt = (bfp_out && (th == 8 || (bias.has_value() && !bias_try))) ? DataType::BFLOAT16 : out_dt;
+    // (NAT-4: a block-float output in 16-row tiles is packed by the tiny-tile plans in 64 B-aligned CB slots; TINY2 R10
+    // (DESIGN.md 2.70): 8-row tiles the same way (272 / 144 B tiles in 320 / 192 B slots), no typecast: ttnn::typecast
+    // of th x 32 tiles writes 32x32 pages past its buffer (NAT11 diag10))
+    const DataType core_dt = (bfp_out && bias.has_value() && !bias_try) ? DataType::BFLOAT16 : out_dt;
     const bool dt_native = out_dt == core_dt;
     // (with a bias the matmul writes interleaved: the add then runs on interleaved operands, and a sharded result is
     // made by one to_memory_config after it)
