@@ -232,3 +232,8 @@
 - MoE (agent): HC weights over both NOCs (HC weights-in 20.4 → 15.4 µs; B=1 MoE end ~100.6 µs), top-k over 4
   router cores (B=32 routing list 97.7 → 80.3 µs; B=32 MoE 676–682 µs). Routed stream stays ~49 GB/s/bank (no gain
   from gate/up split, deeper pipes, read chains, 4 experts/bank) — DRAM microbenchmark next.
+- B=32 DRAM floor with a measured expert union: 32 random positions of acc_text touch 116.3 experts per layer on
+  average (fp32 routes; min 93, max 137 over layers; uniform routing would give 163) → B=32 floor 23.47 ms at 4K,
+  24.62 ms at 32K (roofline.py --experts 116.3). Against it: served loop 42.2 ms/step → util 0.56; back-to-back
+  traced step 47.2 ms → 0.50 (random-token timing touches fewer experts, ~57/layer, so these timings are optimistic;
+  the eval-time union is what counts). The uniform-163 floor (29.6 ms) is no longer used.
