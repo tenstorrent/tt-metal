@@ -1,4 +1,4 @@
-Current item: Check mixed GDP bandwidth with protected value channels and precision of native W1 in compact KV | Started 2026-12-18T15:42:35Z | Next: Rebalance the three split expert prompt pipelines | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
+Current item: Qualify paired B16 solves and ordered K with protected GDP at 4096 rows | Started 2026-12-18T15:42:57Z | Next: Accelerate probability exchange in the B1 sparse decoder | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1339,3 +1339,5 @@ T4096 exposure, 0.08 h. Use standalone timing-only suppression on actual 4096-ro
 1797598093 met bounds using BF16 V stripes with other GDP input weights BFP8_B from layer 1 but required split K and T2048. Measure the achievable B1/B16 timing with current retention before designing an ordered T4096 path. Estimate 0.12 h, up to 0.515 ms read saving, expect 0.43 ms B1 and 0.16–0.40 ms B16 if mixed state overlap works.
 
 1797608368 7ef08605e1 custom passes 0 and 2 plus source-only reconfiguration exact. L5/27 T4096 down to 9943/10052 µs. W2 finished 9288/8336/8489 and 9445/8396/8599 on lanes 0/1/2. Assign lane 0 only 6–11% extra groups vs 20% or use equal groups. Slope bound 500–600 µs per layer, expected exposed benefit 100–300 µs per layer or 22–67 ms at 32K. Estimate 0.08 h.
+
+15:43 UTC. 1797608529 690556a00e schedule 97 vs 33 paired solve exact B16 L0 135.468→128.914 and L70 134.540→128.290 µs. Expect 0.20 ms savings. Estimate 0.05 h full trace check and compare all IDs with 1797608019. For mixed GDP, mode 212987 ordered against 128-row pieces (27). Estimate 0.03 h to bound the uncached cost. A directed homogeneous-worker schedule would add three BF16 shadows per bank, 146.28 MB across mixing layers relative to protected decode, still 196.56 MB saved vs all BF16. Estimated 0.5–0.8 h implementation, 0.3 h qualification.

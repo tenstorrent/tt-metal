@@ -348,7 +348,7 @@ def main():
         "--no-both-gates", action="store_true", help="Only precompute gates for the first B16 user per worker"
     )
     p.add_argument("--batch-rebalance", action="store_true", help="Read GDP replica columns once at B2–16")
-    p.add_argument("--gdp-schedule", type=int, choices=(1, 17, 33, 49), help="B16 GDP readout and state handoff")
+    p.add_argument("--gdp-schedule", type=int, choices=(1, 17, 33, 49, 97), help="B16 GDP readout and state handoff")
     p.add_argument("--gdp-gather", type=int, choices=(*range(8), 13, 21, 29), help="Batched GDP gather mode")
     p.add_argument("--tiled-readout", action="store_true", help="Send B16 GDP readout directly to W2 workers")
     p.add_argument("--compare-routes", type=Path, help="Require identical expert IDs to a recorded batch run")
