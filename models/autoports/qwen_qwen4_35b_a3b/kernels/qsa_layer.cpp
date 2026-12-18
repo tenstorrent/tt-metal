@@ -591,8 +591,9 @@ FORCE_INLINE void gather_blk(
         // QSA_KV_SPLIT: odd dim tiles on the other NOC (row reads are latency x outstanding-bound per NOC)
         const uint8_t nc = (QSA_KV_SPLIT && (d & 1)) ? 1 - noc_index : noc_index;
         const uint64_t s = g.get_noc_addr(pg * 16 + tr * 8 + d, 0, nc);
-#if QSA_XREAD2K  // bound experiment (wrong results): one 2 KB read per block (a token-contiguous layout's read)
-        if (d == 0) {
+#if QSA_XREAD2K  // bound experiment (wrong results): one 2 KB read per block (a token-contiguous layout's read),
+        // from tile (i + pg) % 8 of the block's tile row so that the blocks spread over the banks as such a layout's
+        if (d == (i + pg) % 8) {
             noc_async_read(s, dst + dofs, 2048, nc);
         }
         continue;
@@ -629,6 +630,9 @@ struct RunGather {
             return;
         }
         on = false;
+#if QSA_XNOREAD
+        return;  // bound experiment (wrong results), as gather_blk
+#endif
         const InterleavedAddrGenFast<true> g{
             .bank_base_address = cache, .page_size = 2048, .data_format = DataFormat::Float16_b};
         const uint32_t so = qsa::row_off16(4 * i0), dofs = qsa::row_off16(4 * s0), nb = n * 128;
@@ -1354,7 +1358,9 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         // local memory: up to SG_CAP keys at lbuf, the 128 histogram bins at lbuf + SG_CAP (lbuf stays 1024 words:
         // the BRISC stack margin, see lbuf)
         constexpr uint32_t SG_CAP = 896;
-        const bool sgsel = QSA_SGSEL && QSA_LDM && c.G > RS && !gsel && c.nb > 1024 && c.nown * 16 <= 271;
+        // r69 (bit-identical): B1 32K 269.4 -> 260.6 us, B2 16K 286.5 -> 276.6; slower at nb 2048 (B1 8K 234 -> 251,
+        // B4 8K 288 -> 292): used past nb 4096
+        const bool sgsel = QSA_SGSEL && QSA_LDM && c.G > RS && !gsel && c.nb > 4096 && c.nown * 16 <= 271;
         if (sgsel) {
             const uint32_t* const kp = reinterpret_cast<const uint32_t*>(keys);
             const uint32_t nkeys = c.nown * 16;
