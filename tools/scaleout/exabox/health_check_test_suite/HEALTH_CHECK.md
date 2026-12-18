@@ -166,7 +166,7 @@ recorded as FAIL with the `passed` / `failed` / `skipped` counts.
 [`tests/didt/didt_runner.py`](../../../../tests/didt/README.md) with that tier's config from
 `tests/didt/runner_configs/`. `daily` is the minimal matmul screen (1000 iterations on the full galaxy mesh,
 determinism checked every 50); `weekly` is every DIDT ND/hang screen, then the NOC data integrity screens
-(`nd:noc-integrity-*`: the Ethernet-source ones in C++, `tests/didt/noc_eth`, the others in
+(`nd:noc-from-*`: the Ethernet-source ones in C++, `tests/didt/noc_eth`, the others in
 `tests/didt/test_noc_integrity.py`). A failing screen gets its fallbacks: a rerun
 at `TT_MM_THROTTLE_PERF=5`, and a rerun of each failing chip alone (or, for the per-chip multicast screens, a
 throttled rerun after a hang; for the NOC screens only the VF sweep, which sweeps their non-determinism, while
