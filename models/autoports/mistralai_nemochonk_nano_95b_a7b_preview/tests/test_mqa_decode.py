@@ -294,7 +294,9 @@ def main_correct():
                  (1, [7000], 32), (1, [9000], "rows"), (16, [i * 411 + 7 for i in range(16)], "rows"),
                  (1, [9000], "rows", "land"), (4, [-1, 3000, 40, 9001], "rows", "land"),
                  (16, [i * 523 + 11 for i in range(16)], "rows", "land"),
-                 (4, [100, 3000, 70, 9001], 64), (16, [i * 613 + 5 for i in range(16)], 64)]
+                 (4, [100, 3000, 70, 9001], 64), (16, [i * 613 + 5 for i in range(16)], 64),
+                 # B = 8 in the fused rows (G = 4, as the b16 grid case whose t = 5 user is 0.3% low)
+                 (8, [i * 977 + 5 for i in range(8)], "rows"), (8, [i * 977 + 5 for i in range(8)], "rows", "land")]
         if len(sys.argv) > 2:  # quick: the first n cases
             cases = cases[: int(sys.argv[2])]
         if len(sys.argv) > 1 and sys.argv[1] == "land":  # landing-mode cases only
