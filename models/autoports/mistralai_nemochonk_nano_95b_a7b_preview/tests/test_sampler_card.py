@@ -191,7 +191,7 @@ def scenario(h, traced, label):
     check(got3 <= b3, f"{label} mask + min_p: {sorted(got3)} within {sorted(b3)}")
 
 
-def single_allowed(h, label, min_p=True):
+def single_allowed(h, label, min_p=True, traced=False):
     """The grammar allows one token (7) whose logit is far below the others: every row must draw it, whatever its
     logit (+20 .. -90), k, temperature and min_p."""
     x = torch.randn(ROWS, V, generator=torch.Generator().manual_seed(9)) * 1.5 + 5.0
@@ -208,7 +208,7 @@ def single_allowed(h, label, min_p=True):
                  [31 + r for r in range(ROWS)])
     bad = {}
     for _ in range(4):
-        t = h.sample(grammar=True)
+        t = h.sample(grammar=True, traced=traced)
         for r in range(ROWS):
             if int(t[r]) != 7:
                 bad.setdefault((lv[r // 4], cfg[r]), set()).add(int(t[r]))
@@ -243,6 +243,8 @@ def bound_watch(h, traced, label):
     h.s.update_grammar_bitmask(pack(allowed))
     h.set_params([32] * ROWS, [1.0] * ROWS, [c[0] for c in cfg], [c[1] for c in cfg],
                  [17 + r for r in range(ROWS)], watch=[c[2] for c in cfg])
+    if traced and h.trace is None:
+        h.sample(grammar=True, traced=True)  # compile + capture (the compile step is a real, counted draw)
     s0, b0 = per_row(h.s.min_p_watch_steps), per_row(h.s.min_p_bound_hits)
     t0 = h.s.min_p_bound_counts()
     n = 6
@@ -270,16 +272,24 @@ def main():
         h.s.update_grammar_bitmask(pack(only7))
         t = h.sample(grammar=True, traced=True)
         check(bool((t == 7).all()), f"traced replay with a new mask (only token 7): {sorted(set(t.tolist()))}")
-        if h.trace is not None:
-            ttnn.release_trace(mesh, h.trace)
-            h.trace = None
         bound_watch(h, traced=False, label="eager")
-        bound_watch(h, traced=True, label="traced")  # captures a new trace (bound-watch logits)
+        bound_watch(h, traced=True, label="traced")  # replays the trace captured in scenario()
+        # the same replay with the bound-watch logits and parameters (rows of 4: kinds of bound_watch)
+        h.s.update_grammar_bitmask(pack(only7))
+        t = h.sample(grammar=True, traced=True)
+        wrong = {r: int(t[r]) for r in range(ROWS) if int(t[r]) != 7}
+        check(not wrong, f"traced replay, only token 7, after the bound-watch parameters: wrong rows {wrong}")
+        e = h.sample(grammar=True, traced=False)
+        wrong = {r: int(e[r]) for r in range(ROWS) if int(e[r]) != 7}
+        check(not wrong, f"eager, only token 7, bound-watch parameters: wrong rows {wrong}")
+        ttnn.release_trace(mesh, h.trace)
+        h.trace = None
         single_allowed(h, "eager (min_p enabled)")
+        single_allowed(h, "traced (min_p enabled)", traced=True)
+        ttnn.release_trace(mesh, h.trace)
+        h.trace = None
         h2 = Harness(h, min_p=False)
         single_allowed(h2, "eager (sampler without min_p)", min_p=False)
-        if h.trace is not None:
-            ttnn.release_trace(mesh, h.trace)
     finally:
         close_mesh(mesh)
     print("RESULT", "FAIL" if FAIL else "PASS", f"({len(FAIL)} failures)")

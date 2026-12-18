@@ -177,7 +177,10 @@ class NemoGenerator:
         p = torch.where(temp == 0, 0.0, p)
         temp = torch.where(temp == 0, 1.0, temp)
         mp = rows(min_p, torch.float32, 0.0)
-        watch = None if min_p_watch is None else rows(min_p_watch, torch.float32, 0.0)
+        watch = None
+        if min_p_watch is not None:  # rows past the batch are padding: never watched (rows() would repeat row 0)
+            w = torch.as_tensor(min_p_watch, dtype=torch.float32).flatten()[:SAMPLE_ROWS]
+            watch = torch.nn.functional.pad(w, (0, SAMPLE_ROWS - w.numel()), value=0.0)
         self.sampler.reset_params(k=k, p=p, temp=temp.reciprocal(), min_p=mp, min_p_watch=watch)
         if seed is not None:
             modulus = (1 << 31) - self.max_seq_len - 1
