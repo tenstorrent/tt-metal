@@ -24,6 +24,7 @@ class NemoChonkForCausalLM:
         "prefix_cache_recurrent_state_in_model": True,
         "supports_sample_on_device": True,
         "supports_device_penalties": os.getenv("NEMO_DEVICE_PENALTIES") == "1",
+        "supports_logprob_token_ids": True,
         "host_resume_sampling_history": True,
         "device_sampler_full_vocab": True,
         "device_seeded_companions": os.getenv("NEMO_DEVICE_SEEDED_COMPANIONS") == "1",

@@ -1,4 +1,4 @@
-Current item: Overlap 32 or 64 row residual processing with expansion | Started 2026-12-18T11:43:41Z | Next: Qualify explicit ID logprobs and KV staging | B1 32768 decode DRAM utilization: 67.246% forward, 67.092% with sampling (seeded KV)
+Current item: Verify explicit ID scores on opted-in host path and SWE score audit | Started 2026-12-18T11:45:59Z | Next: Check new physical 4096 and staged DSA windows | B1 32768 decode DRAM utilization: 67.246% forward, 67.092% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -41,6 +41,7 @@ The source chain in [run_spec.json](run_spec.json) starts from tt-metal 37178622
 | ed420ec | Separates committed outputs from the original prompt on resumed host sampling for penalties and bad words. |
 | e57671b | Sends per-row min-p thresholds to the device on prefill. |
 | 9042cc6 | Experimental seeded companions path for compatible host-routed mixed batches. Retains on-device sampling for qualifying seeded rows when the model enables the option. |
+| 6b5d58c | Explicit token score requests opt into packed host sampling on one data-parallel rank. Preserves per-request selected IDs and ordinary top-k companions. |
 
 At 08:38:16–20 I ran the CPU reuse calculation via a module whose package initializer imported ttnn outside the job lock. The concurrent job 1797583095 exited cleanly. I excluded it, moved the calculation to report_reuse.py and reran the checks as 1797583541. The combined model regression command now blocks device imports.
 
@@ -575,3 +576,7 @@ $995.6679 API-equivalent · 1,842,710,485 tokens
 11:43 UTC. 1797594172 T384 at 8192/16384/32384 median gather 460/467/485→237/239/324 µs, attention 565/576/623→326/342/427. Integrated KV staging probe to include up to 12.6 MB local fetch (24.6 µs floor).
 
 Bound the final residual gap. L27 1797593973 expansion ~65 µs, combine ~51 per panel in series, 128 outputs at 6144 bytes each. Release at 32 or 64 rows within the existing 128, overlapping up to 38 or 25 µs of combining per panel. All 16 expansion workers acknowledge each slice before a helper consumes it. Earlier panes can stall on W2, expect 40–100 µs net at T2048 including the final panel. Estimate 0.12 h.
+
+11:46 UTC. 1797594189 wide forced resume passed versus cold. Two greedy and two seeded runs at 16 users, five preemptions each, 390/390/392/395 generated tokens replayed. 1797594162 GDP scatter 142.26/143.64 vs 143.32/143.49 µs on two layers. Keep collectors.
+
+Explicit token ID diagnosis. Completion protocol clears the ordinary logprob count when IDs are set. Old input_batch consumed only that count, lost the list, and vLLM indexed the empty scores. 6b5d58c passes 63 focused tests including mixed rows and slot reuse, 377 broader tests pass, six sample_time_grammar fixture failures reproduced unchanged at 9042cc6. Original 1797593854 HTTP experiment scheduled again. See [SWE audit](eval/SWE100.md) for frozen image hashes and separate strict accounting.
