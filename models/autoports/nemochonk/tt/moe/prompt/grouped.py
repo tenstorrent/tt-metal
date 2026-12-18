@@ -12,6 +12,10 @@ from .. import ranges
 HERE = Path(__file__).resolve().parent
 
 
+class Pipeline:
+    ahead = 0
+
+
 def placement(mesh):
     grid = mesh.compute_with_storage_grid_size()
     free = {(x, y) for x in range(grid.x) for y in range(grid.y)} - {(0, 1), (0, 2)}
@@ -39,7 +43,8 @@ def raw(cores, index, size):
 def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
     return ttnn.KernelDescriptor(
         kernel_source=str((HERE / name).resolve()),
-        defines=([("MOE_PAYLOAD", "1")] if moe else []) + ([("MOE_GROUP", str(group_rows))] if group_rows else []),
+        defines=([("MOE_PAYLOAD", "1")] if moe else [])
+        + ([("MOE_GROUP", str(group_rows)), ("MOE_AHEAD", str(Pipeline.ahead))] if group_rows else []),
         core_ranges=grid,
         compile_time_args=ct,
         runtime_args=rt,

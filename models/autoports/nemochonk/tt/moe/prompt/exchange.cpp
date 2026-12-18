@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Each down core stores one column of tiled latent inputs. Up cores each
-// produce one column of activations. In streaming mode, down cannot publish
-// burst n+1 before all up producers publish n. Up cannot publish n+1 until
-// all down consumers finish n. Two bursts suffice to protect remote reads.
+// produce one column of activations. With lead B, down can publish
+// n+B only after reading all up columns in burst n. No up worker can issue
+// n+B until all down workers publish it. Keep both rings longer than B.
 #include "api/dataflow/dataflow_api.h"
 #include "events.hpp"
 #include "ckernel.h"
@@ -15,6 +15,8 @@ constexpr uint32_t bytes = MOE_GROUP * 64;
 constexpr uint32_t right = MOE_GROUP == 8 ? 256 : 512;
 constexpr bool rolling = MOE_GROUP > 8;
 constexpr uint32_t column_tiles = 196608 / bytes;
+constexpr uint32_t ahead = rolling ? MOE_AHEAD : 0;
+static_assert((ahead + 1) * burst <= column_tiles);
 constexpr uint32_t tile_offset(uint32_t g) { return (rolling ? g % column_tiles : g) * bytes; }
 constexpr uint32_t row_offset(uint32_t r) { return r / 16 * 1024 + (r % 16) * 32; }
 auto counter(uint32_t c) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + 16 * c); }
@@ -101,6 +103,10 @@ void kernel_main() {
         noc_async_read_barrier();
         if constexpr (!rolling) {
             reorder(0, groups);
+        } else {
+            for (uint32_t start = 0; start < ahead * burst && start < groups; start += burst) {
+                reorder(start, groups - start < burst ? groups - start : burst);
+            }
         }
     } else if constexpr (!rolling) {
         noc_semaphore_wait(ready, 24);
@@ -114,7 +120,7 @@ void kernel_main() {
             events::stamp(6);
         }
         const uint32_t count = groups - start < burst ? groups - start : burst;
-        if constexpr (rolling && k == 32) {
+        if constexpr (rolling && k == 32 && ahead == 0) {
             reorder(start, count);
         }
         if constexpr (rolling || k == 32) {
@@ -154,6 +160,12 @@ void kernel_main() {
                 cb_pop_front(16, count);
             }
         } else {
+            if constexpr (ahead > 0) {
+                const uint32_t next = start + ahead * burst;
+                if (next < groups) {
+                    reorder(next, groups - next < burst ? groups - next : burst);
+                }
+            }
             for (uint32_t i = 0; i < count; ++i) {
                 cb_wait_front(17, 1);
                 auto entry = records + stride * (1 + start + i);
