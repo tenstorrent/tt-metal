@@ -37,14 +37,16 @@ from ....models.transformers.minimax_h3.length_classes import length_class
 from ....parallel.manager import CCLManager
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Residency, _resolve_denoise_path, resolve_mesh_preset
 from ....utils.device_constants import compute_grid_key
-from .common import GALAXY_MESHES, REAL_BLOCK_CONFIG, fabric_topology
+from .common import GALAXY_MESHES, MESH_2X2_LINE, REAL_BLOCK_CONFIG, fabric_topology
 
 HEADS = REAL_BLOCK_CONFIG["num_attention_heads"]
 HEAD_DIM = REAL_BLOCK_CONFIG["attention_head_dim"]
 
 
 @pytest.mark.timeout(3600)
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params"), [*GALAXY_MESHES, MESH_2X2_LINE], indirect=["mesh_device", "device_params"]
+)
 def test_h3_ring_sdpa_bench(mesh_device):
     rows = int(os.environ.get("H3_SDPA_ROWS", 13664))
     repeats = int(os.environ.get("H3_SDPA_REPEATS", 5))
@@ -77,13 +79,20 @@ def test_h3_ring_sdpa_bench(mesh_device):
         q_chunk, k_chunk = MiniMaxH3Attention.measured_sdpa_chunk_sizes.get(rows, (256, 512))
     q_chunk = int(os.environ.get("H3_SDPA_Q", q_chunk))
     k_chunk = int(os.environ.get("H3_SDPA_K", k_chunk))
-    program_config = ttnn.SDPAProgramConfig(
-        compute_with_storage_grid_size=ttnn.CoreCoord(*worker_grid),
-        q_chunk_size=q_chunk,
-        k_chunk_size=k_chunk,
-        exp_approx_mode=False,
-        min_blocked_pack_tiles=2,
-    )
+    # H3_SDPA_SWEEP="256x512,320x384": time each (q_chunk, k_chunk) pair in one process; the accuracy check runs on
+    # the last pair.
+    sweep = [tuple(int(v) for v in pair.split("x")) for pair in os.environ.get("H3_SDPA_SWEEP", "").split(",") if pair]
+    pairs = sweep or [(q_chunk, k_chunk)]
+
+    def sdpa_config(q_chunk: int, k_chunk: int) -> ttnn.SDPAProgramConfig:
+        return ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(*worker_grid),
+            q_chunk_size=q_chunk,
+            k_chunk_size=k_chunk,
+            exp_approx_mode=False,
+            min_blocked_pack_tiles=2,
+        )
+
     compute_kernel_config = ttnn.init_device_compute_kernel_config(
         mesh_device.arch(),
         math_fidelity=ttnn.MathFidelity.HiFi2,
@@ -138,7 +147,7 @@ def test_h3_ring_sdpa_bench(mesh_device):
 
     local_shape = tt_k.shape
 
-    def run():
+    def run(program_config):
         out, _prompt, _lse = ttnn.transformer.ring_joint_scaled_dot_product_attention(
             tt_q,
             tt_k,
@@ -165,27 +174,29 @@ def test_h3_ring_sdpa_bench(mesh_device):
         )
         return out
 
-    out = run()
-    ttnn.synchronize_device(mesh_device)
-    times = []
-    for _ in range(repeats):
-        t0 = time.perf_counter()
-        out = run()
+    for q_chunk, k_chunk in pairs:
+        program_config = sdpa_config(q_chunk, k_chunk)
+        out = run(program_config)
         ttnn.synchronize_device(mesh_device)
-        times.append((time.perf_counter() - t0) * 1e3)
-    times.sort()
-    # Per-core steps: each core runs ceil(q chunks x heads / cores) q chunks, each against every k chunk
-    # of the gathered sequence; the median call over that is the inner-loop step period.
-    cores = worker_grid[0] * worker_grid[1]
-    rounds = math.ceil(math.ceil(rows / q_chunk) * local_heads / cores)
-    steps = rounds * math.ceil(seq / k_chunk)
-    median = times[len(times) // 2]
-    logger.info(
-        f"H3_SDPA rows/dev {rows} seq {seq} logical {logical} heads/dev {local_heads} q{q_chunk} k{k_chunk} "
-        f"dynamic_local_n {dynamic} links {ccl.num_links} {topology} "
-        f"grid {worker_grid}: median {median:.2f} ms, min {times[0]:.2f}, max {times[-1]:.2f}; "
-        f"{rounds} rounds x {steps // rounds} k chunks = {median * 1e3 / steps:.2f} us/step"
-    )
+        times = []
+        for _ in range(repeats):
+            t0 = time.perf_counter()
+            out = run(program_config)
+            ttnn.synchronize_device(mesh_device)
+            times.append((time.perf_counter() - t0) * 1e3)
+        times.sort()
+        # Per-core steps: each core runs ceil(q chunks x heads / cores) q chunks, each against every k chunk
+        # of the gathered sequence; the median call over that is the inner-loop step period.
+        cores = worker_grid[0] * worker_grid[1]
+        rounds = math.ceil(math.ceil(rows / q_chunk) * local_heads / cores)
+        steps = rounds * math.ceil(seq / k_chunk)
+        median = times[len(times) // 2]
+        logger.info(
+            f"H3_SDPA rows/dev {rows} seq {seq} logical {logical} heads/dev {local_heads} q{q_chunk} k{k_chunk} "
+            f"dynamic_local_n {dynamic} links {ccl.num_links} {topology} "
+            f"grid {worker_grid}: median {median:.2f} ms, min {times[0]:.2f}, max {times[-1]:.2f}; "
+            f"{rounds} rounds x {steps // rounds} k chunks = {median * 1e3 / steps:.2f} us/step"
+        )
 
     if check:
         got = ttnn.to_torch(
