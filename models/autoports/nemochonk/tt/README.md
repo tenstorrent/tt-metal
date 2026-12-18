@@ -81,11 +81,13 @@ a logical slot invalidates its continuation. Reuse starts from position zero.
 A request can continue a partial prefill using earlier KV and its existing
 physical recurrent lane. Replaying all preceding tokens is unnecessary.
 
-Keep cross-request prefix caching disabled until every reused KV prefix can
-also restore the exact recurrent state and convolution history at its boundary.
-KV pages alone do not encode these values. Preemption with a released lane
-therefore resumes through a fresh history prefill. A nonzero start without
-matching lane state is an error.
+Cross-request reuse defaults to disabled. With `--prefix-slots N`, the
+scheduler can reuse vLLM KV pages only up to a matching model snapshot
+of recurrent state and convolution history. An exact hit restores into
+the new physical lane before processing the suffix. A scheduler miss or
+eviction falls back to a shorter match or a fresh prefill. A nonzero
+start without matching lane state or a pinned snapshot is an error.
+See [snapshot sizing and tests](prefix/notes.md).
 
 ## Checks
 

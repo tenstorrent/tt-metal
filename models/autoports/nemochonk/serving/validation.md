@@ -123,3 +123,97 @@ graded PASS_TO_PASS tests passed, and the lone FAIL_TO_PASS test stayed
 unresolved as expected. Twenty-one ungraded historical tests produced a
 strict keyword error. No environment changes were made to suppress them.
 No agent score is implied.
+
+The second smoke image was
+sweb.eval.x86_64.pydata__xarray-3993:nemochonk-swebench-4.1.0. Its stock
+environment solver took about 24 minutes. With the same unrelated patch,
+verification completed in 126.97 s. 2,394 of 2,398 PASS_TO_PASS tests passed.
+Four integration tests failed along with both FAIL_TO_PASS targets. Both
+images completed verification without harness errors or leftover containers.
+These smoke outputs are isolated from agent outputs.
+
+The pinned 100-task set spans 45 repository/version pairs and 26 environment
+hashes. The short pair and long set contain 101 distinct tasks. The first ten
+long tasks need six environment hashes. Preparation uses two concurrent
+builders with ten tasks per group, checks for existing tags, skips cached
+instances, and pauses on pressure. Limits are 512 GiB free disk, 64 GiB
+available RAM and one-minute load below 15 on the 16-CPU host. Use the
+stock bridge network and per-instance cleanup. Keep images needed by the
+verifier. No daemon changes or global pruning. Only image preparation runs
+during other evals. Agent execution and verification remain separate phases.
+
+At the initial B4 rate of 23.38 ms/token, 16,384 tokens need 383 s before
+prompt ingestion or tool overhead. This exceeds the previous 300 s request
+timeout. The pinned recipe now uses 1,800 s for a model call, two attempts,
+250 agent steps and two hours per container. A CPU replay of the native
+bash reply at a64c5c42ad through mini-SWE-agent, LiteLLM and the pinned
+Max-effort text tokenizer preserved all preceding prompt tokens over four
+requests. Synthetic observations represented a working directory. The
+successive prompt lengths were 230, 276, 322 and 368. Their first three
+complete page prefixes permit reuse of 224, 256 and 320 tokens. This
+checks message serialization only.
+
+## Decode overlap and accounting
+
+The 83fc3e5821 warm 128/128 server averaged 14.5452 ms per B1 token and
+107.783 ms TTFT. At 68.75 tokens/s this reached 36.55% of the serving
+ceiling, with TTFT 1.268 times its ideal, meeting FUNCTIONAL and missing
+COMPLETE by 25.30 tokens/s. The 5.625 ms decode DRAM floor covers 38.67%
+of the measured step. The plugin selected device sampling but suppressed
+overlap on min-p. Commit d39826882d0080d6c3047aca30a39b5bdfdbd461 adds
+the capability opt-in to that overlap decision. All 158 targeted host
+tests passed. The eight-client job at 7c82de9349 recorded the 64th overlap
+in the updated async_decode.py. A short B1 diagnostic averaged 12.334 ms
+over 16 steady intervals. Re-run the full warm sweep before using this as
+a tier measurement.
+
+The plugin already compacts finished requests and selects the smallest
+advertised bucket. With buckets 1, 4, 8, 16 the first GPQA-10 spent about
+247 s with two requests in flight using B4. The B2 layer and endpoint
+sum at short positions is 13.88 ms before gaps. A 3–5 ms gain over
+approximately 11,700 two-user steps would save 35–58 s on that tail.
+The adapter now advertises B2 for all capacities of at least two. Record
+the trace arena allocation after each bucket and measure before treating
+this projection as an improvement.
+
+Run from the checkout, with the job directory containing steps.jsonl.
+The optional benchmark argument accepts tt.bench output.log or a CSV
+with columns mode,batch,context,step_ms. Repeat it for distinct points.
+Use matching kernel versions, sampling and cache layouts.
+
+```sh
+python -B -m models.autoports.nemochonk.serving.analyze "$job" --bench "$benchmark/output.log"
+```
+
+- The sidecar clock records each reply once at close. Unioning these
+  intervals estimates time with any HTTP request in flight. Wall time
+  outside this union includes startup, tool commands and client overhead.
+  Worker seconds outside recorded calls also include unused capacity and
+  retries. For older logs, filenames give start times and unmodified file
+  timestamps approximate completion. The analysis excludes the probe.
+- Only adjacent decode submissions with a stable bucket and sampling path
+  contribute to the steady rate, after omitting the first two intervals.
+  Bucket changes, prefill boundaries and possible agent idle gaps stay
+  separate. Compare the measured interval with the nearest supplied
+  context at equal physical batch and mode, using feedback for device
+  sampling and forward for host sampling. A gap includes routing, padding
+  and workload differences. It can be negative. Missing matches stay null.
+  The trace call duration measures host submission time.
+- Context bins use the maximum active position. Old logs reconstruct
+  approximate positions from completed prompt lengths, reply lifetimes
+  and decode counts. Occupancy zero denotes unknown. Direct active-row
+  telemetry gives actual padding on newer logs. Useful row fraction uses
+  completion tokens after the first over physical slots. Discarded
+  speculative rows and padding both reduce it.
+- Prefill call time includes submission and waiting on the final logits.
+  Non-final calls can return early. The prefill wall fraction therefore
+  approximates device time. Excess prefill compares submitted rows with
+  prompt usage less reported cached tokens. The Prometheus latency
+  histograms give disjoint counts indexed by upper bounds in seconds.
+  GPQA also has per-request client TTFT and per-user decode rates. The
+  non-streaming SWE client only reports whole-request wall time.
+- The streaming counters retain bounded step statistics even on long
+  jobs. Treat incomplete runs as provisional until summary metrics exist.
+
+Estimated 0.24 agent h for analysis and 0.08 h for B2 capture and
+telemetry. Actual about 0.10 and 0.03 h through the 24 CPU tests.

@@ -23,6 +23,7 @@ def run(mesh, args):
     i = args.layer
     ckpt = Checkpoint(snapshot_path())
     layer = Mixer(mesh, ckpt, i, Attention, readers=3)
+    layer.stage.chronological = any(mode.startswith("tp") for mode in args.modes)
     boundary = Exchange(mesh)
     gold = torch.load(args.goldens / f"layer_{i:02d}.pt", map_location="cpu", weights_only=True, mmap=True)
 
@@ -75,19 +76,11 @@ def run(mesh, args):
                 [ring.tile_rows_to_flat(ttnn.to_torch(t), 3 * 3072).float() for t in ttnn.get_device_tensors(out)]
             )
             assert values.isfinite().all() and torch.equal(values, values[:1].expand_as(values))
+            current = ring.tile_rows_to_flat(ttnn.to_torch(ttnn.get_device_tensors(update)[0]), 3072).float()
             if reference is None:
-                reference = values
-                baseline_mode = mode
-                baseline_update = ring.tile_rows_to_flat(
-                    ttnn.to_torch(ttnn.get_device_tensors(update)[0]), 3072
-                ).float()
-            elif p >= 65535 and (mode.startswith("tp") != baseline_mode.startswith("tp")):
-                # The distributed selection can permute the same IDs within
-                # each 32-way softmax partial, changing BF16 rounding.
-                assert check("vs baseline update", update, baseline_update)
-                assert check("vs baseline output", out, reference[0])
+                reference = values, current
             else:
-                torch.testing.assert_close(values, reference, atol=0, rtol=0)
+                torch.testing.assert_close((values, current), reference, atol=0, rtol=0)
 
 
 def main():

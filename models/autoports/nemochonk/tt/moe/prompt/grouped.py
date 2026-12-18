@@ -62,7 +62,23 @@ def expert_parts(layer, rows, ids, latent, out, full=None):
     common = stream._BankStreamOp.__new__(stream._BankStreamOp)
     common.cores = workers
     cbs.append(raw(workers, 24, 32 * 16))
-    cbs.append(common._cb(16, BF16, 512, groups, tiny=True, rows=8))
+    if full:
+        # Routing must finish before any worker may fill CB16. Reuse the
+        # projection tilizer storage, rounded to a full 96-tile panel.
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=((groups + 383) // 384) * 384 * 512,
+                core_ranges=workers,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(
+                        buffer_index=16, data_format=BF16, page_size=512, tile=ttnn.TileDescriptor(ttnn.Tile([8, 32]))
+                    ),
+                    ttnn.CBFormatDescriptor(buffer_index=27, data_format=BF16, page_size=2048),
+                ],
+            )
+        )
+    else:
+        cbs.append(common._cb(16, BF16, 512, groups, tiny=True, rows=8))
     kernels = [
         kernel(
             "plan.cpp",
@@ -78,7 +94,8 @@ def expert_parts(layer, rows, ids, latent, out, full=None):
         wr, rd, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         common.cores = cores = ranges(group)
         cb = common._cb
-        cbs.extend([cb(0, BF16, 512, k * 4, tiny=True, rows=8), cb(1, ttnn.bfloat8_b, 1088, k * 4)])
+        depth = 2 if full else 4
+        cbs.extend([cb(0, BF16, 512, k * depth, tiny=True, rows=8), cb(1, ttnn.bfloat8_b, 1088, k * depth)])
         if k == 32:
             cbs.append(raw(cores, 23, rows * 64))
             cbs.append(cb(17, BF16, 512, 4, tiny=True, rows=8))

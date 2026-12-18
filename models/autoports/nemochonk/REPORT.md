@@ -1,4 +1,4 @@
-Current item: warm validation cache and two-user serving | Started 2026-12-18T03:25:50Z | Next: API checks, prioritize profile gaps | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
+Current item: 256-token fused prompt expert pipeline | Started 2026-12-18T03:29:27Z | Next: evaluate timing variants and prefix correctness | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -189,3 +189,7 @@ CPU rounding diagnosis, 0.009 h. Exact sets match 14,336/14,336 without rounding
 Estimate 0.10 h. The 128/128 server sweep compiled 390 of 540 kernels and spent 62 s in engine warmup. Include directories participate in the hash in Kernel::compute_hash. A stable job-specific path used by only one process group at a time should eliminate most of the repeated compile time, up to 62 s per short job. The runner still exports HEAD immediately after taking the lock. No persistent source tree, no reused or overwritten temp directories. Log the plugin revision. No steady-state speed gain expected.
 
 Measured two active GPQA rows occupy the four-lane trace and sustain about 47.1 tok/s each at 27K. Use the existing two-lane trace, which the adapter previously omitted. Estimate 3–5 ms saved per two-user step, subject to capture capacity and live tests. A single active row used its dedicated bucket and sustained 79.5 tok/s at 32K under asynchronous min-p scheduling.
+
+## Larger prompt tiles
+
+Plan 0.3 h. T256 observed 558 expert tiles vs 2 × 386 on T128, so a 214 × 1.671 MB / 512 GB/s = 699 µs potential saving per layer on similar routing (bound from layer 5). Projectors read 96 tiles for the gate and latent per 32 rows, and 264 shared plus expansion tiles per 64 rows. Read these once per pass, saving 7 × 7.86 MB + 3 × 17.30 MB at T256, another 209 µs DRAM. Reuse the tilization CB storage for the routed product column after all routing is complete. Cap routing prefetch at two weights per worker to fit the measured L1 allowance. Target 3.8 ms per MoE layer at 256 vs 5 ms for two 128 calls. Require accuracy on real activations and improved integrated service.

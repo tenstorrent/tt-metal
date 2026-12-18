@@ -18,6 +18,7 @@ void run() {
         const uint32_t stripes = pass == 0 ? 3 : 1;
         const uint32_t cols = pass == 0 ? 1 : 3;
         const uint32_t kt = pass == 0 ? 96 : (pass == 1 ? 32 : 24);
+        cb_wait_front(weights, 96);
         for (uint32_t row = 0; row < batch; row += 32 * blocks) {
             pack_reconfig_data_format(tilized);
             tilize_init<true>(input, 32, tilized);
@@ -35,13 +36,11 @@ void run() {
             for (uint32_t c = 0; c < cols; ++c) {
                 tile_regs_acquire();
                 for (uint32_t off = 0; off < kt; off += 8) {
-                    cb_wait_front(weights, 8);
                     for (uint32_t n = 0; n < 8; ++n) {
                         for (uint32_t i = 0; i < blocks; ++i) {
-                            matmul_tiles(tilized, weights, i * 32 * stripes + off + n, n, i);
+                            matmul_tiles(tilized, weights, i * 32 * stripes + off + n, c * kt + off + n, i);
                         }
                     }
-                    cb_pop_front(weights, 8);
                 }
                 if constexpr (kind == 24) {
                     sigmoid_tile_init();
@@ -74,6 +73,7 @@ void run() {
             }
             cb_pop_front(tilized, 32 * stripes * blocks);
         }
+        cb_pop_front(weights, 96);
     }
 }
 }  // namespace projection

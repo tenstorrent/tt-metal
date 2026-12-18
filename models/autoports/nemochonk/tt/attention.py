@@ -29,6 +29,7 @@ class Attention:
     done = 8
     index_mode = None
     index_groups = 4
+    chronological = False
 
     def __init__(self, mesh, w):
         self.mesh = mesh
@@ -89,6 +90,7 @@ class Attention:
             block,
             input_stride=self.in_width,
             index_mode=self.index_mode,
+            chronological=self.chronological,
             groups=self.index_groups if batch >= 4 and table.shape[-1] * block <= 262144 else 1,
             batch=batch,
         )

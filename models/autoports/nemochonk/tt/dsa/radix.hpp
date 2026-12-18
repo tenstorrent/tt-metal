@@ -87,10 +87,57 @@ inline void clear_histogram(uint32_t buf) {
     }
 }
 
+// Workers own contiguous stripes of token positions, and receive their
+// rank's retained stripes in that same order. Sorting only within each
+// stripe therefore gives one deterministic global order at both stages.
+// The second word in the TP packet is the position, the first its score.
+template <uint32_t stride>
+inline void chronological(uint32_t addr, uint32_t n) {
+    auto data = words(addr);
+    auto token = [&](uint32_t j) { return data[stride * j + stride - 1]; };
+    auto pass = [&](uint32_t gap) {
+        for (uint32_t i = gap; i < n; ++i) {
+            const auto pos = token(i);
+            if (token(i - gap) < pos) {
+                continue;
+            }
+            const auto score = stride == 2 ? data[2 * i] : 0;
+            auto j = i;
+            do {
+                if constexpr (stride == 2) {
+                    data[2 * j] = data[2 * (j - gap)];
+                }
+                data[stride * j + stride - 1] = token(j - gap);
+                j -= gap;
+            } while (j >= gap && token(j - gap) > pos);
+            if constexpr (stride == 2) {
+                data[2 * j] = score;
+            }
+            data[stride * j + stride - 1] = pos;
+        }
+    };
+    // A balanced query yields about 32 entries. Use extra Shellsort
+    // passes if the winners concentrate on a small subset of workers.
+    if (n > 48) {
+        for (uint32_t gap = 364; gap >= 4; gap /= 3) {
+            pass(gap);
+        }
+    }
+    pass(1);
+}
+
 // Compact the strictly winning positions and a stable prefix of exact ties
 // directly into destination workers' 32-index gather vectors.
 inline void distribute(
-    uint32_t id, uint32_t buf, Epoch& epoch, uint32_t wins, uint32_t tied, uint32_t take, uint32_t count, bool share) {
+    uint32_t id,
+    uint32_t buf,
+    Epoch& epoch,
+    uint32_t wins,
+    uint32_t tied,
+    uint32_t take,
+    uint32_t count,
+    bool share,
+    bool ordered_output) {
     words(buf)[0] = wins;
     words(buf)[1] = tied;
     const uint32_t counts = buf + 1024;
@@ -127,6 +174,7 @@ inline void distribute(
             words(staging)[2 * i] = key;
             words(staging)[2 * i + 1] = winner(i);
         }
+        chronological<2>(staging, n);
         for (uint32_t i = 0; i < n;) {
             const auto j = offset + i;
             const uint32_t chunk = n - i < 32 - j % 32 ? n - i : 32 - j % 32;
@@ -162,6 +210,11 @@ inline void distribute(
                 words(src)[cursor[owner(token)]++] = token;
             }
         }
+#ifdef CHRONOLOGICAL
+        if (ordered_output) {
+            chronological<1>(src, n);
+        }
+#endif
         cb_reserve_back(SELECTED, 1);
         for (uint32_t i = 0; i < n;) {
             const auto j = offset + i;
@@ -182,7 +235,7 @@ inline void distribute(
     }
 }
 
-inline void refine(uint32_t id, uint32_t count, Epoch& epoch, uint32_t active, bool share) {
+inline void refine(uint32_t id, uint32_t count, Epoch& epoch, uint32_t active, bool share, bool ordered_output) {
     const auto buf = get_write_ptr(RADIX);
     auto hist = words(buf);
     auto pairs = words(buf + 24576);
@@ -229,7 +282,7 @@ inline void refine(uint32_t id, uint32_t count, Epoch& epoch, uint32_t active, b
             }
         }
         if (done) {
-            distribute(id, buf, epoch, wins, keep, take, count, share);
+            distribute(id, buf, epoch, wins, keep, take, count, share, ordered_output);
             break;
         }
         active = keep;
@@ -277,7 +330,7 @@ inline void topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user, uint3
         cb_pop_front(RANK_SCORE, 1);
     }
 
-    refine(id, count, epoch, active, share);
+    refine(id, count, epoch, active, share, count >= TP_MINIMUM);
 }
 
 #ifdef TP_INDEX
@@ -294,7 +347,7 @@ inline void merge_ranks(uint32_t id, Epoch& epoch) {
         pairs[2 * i] = key;
         pairs[2 * i + 1] = packet[2 * i + 1];
     }
-    refine(id, 4 * TOPK, epoch, 128, false);
+    refine(id, 4 * TOPK, epoch, 128, false, true);
 }
 #endif
 }  // namespace dsa

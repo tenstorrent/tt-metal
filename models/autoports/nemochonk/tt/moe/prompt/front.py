@@ -16,7 +16,8 @@ from .grouped import expert_parts, kernel, placement
 def buffers(grid, k):
     return [
         cb(grid, [i], n, ttnn.float32 if i == 28 and k == 24 else BF16)
-        for i, n in ((25, 32), (26, 16), (27, 192 if k == 0 else 96), (28, 4 if k == 0 else 2))
+        for i, n in ((25, 32), (26, 96), (27, 192), (28, 4 if k == 0 else 2))
+        if not k or i != 27
     ]
 
 

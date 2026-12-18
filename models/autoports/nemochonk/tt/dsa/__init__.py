@@ -43,6 +43,7 @@ def bind(
     score_trace=None,
     index_mode=None,
     groups=1,
+    chronological=False,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
@@ -137,6 +138,8 @@ def bind(
         cbs.append(cb(49, 16, grid=combined))
         semaphores.extend(ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, combined, 0) for i in (12, 13, 14))
         cache_options.append(("TP_INDEX", "1"))
+    if chronological or exchange is not None:
+        cache_options.append(("CHRONOLOGICAL", "1"))
     if groups > 1:
         cache_options.append(("PARALLEL_USERS", "1"))
     if index_mode != "base":
