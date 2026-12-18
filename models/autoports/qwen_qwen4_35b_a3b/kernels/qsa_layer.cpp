@@ -653,7 +653,10 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
     cb_reserve_back(cb_gq, 28);
     const uint32_t gq = get_write_ptr(cb_gq);
     const uint32_t g_iq = gq + 8 * 4096, g_k = gq + 12 * 4096, g_t = gq + (c.tail ? 20 : 12) * 4096;
-    qsa::zero_l1(g_iq, 4 * 4096);
+    // q / k / gate tiles get one row per head (rows 0..7) pulled; rows 8..31 must be zero, not stale L1: the
+    // running max reduces the whole m tile row, whose columns 8..31 carry the (transposed) score rows 8..31, so stale
+    // q rows leaked into m of the real heads (a large stale value -> exp underflow -> wrong output; core-dependent)
+    qsa::zero_l1(gq, (c.tail ? 20 : 12) * 4096 + (c.leader ? 8 * 4096 : 0));
     qsa::zero_l1(get_write_ptr(cb_raw4), 4 * 2048);
     qsa::zero_l1(get_write_ptr(cb_b), 3 * 2048);
     if (c.leader) {  // fold slots of absent group members
