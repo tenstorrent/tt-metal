@@ -610,7 +610,7 @@ host-sampled steps after each prefill, identical prefill shapes). Rows are logit
   - All are near-ties, below 0.5.
 
 **Where the batch dependence enters** (`tests/test_batch_dep.py`, logs/batch_dep2.log): one B=32 step, run program by program, comparing slot 5's rows of both hyper buffers.
-- Alone, repeated (A vs A2): identical through all 80 programs, and the MoE expert ids are identical.
+- Alone, repeated (A vs A2): identical after every one of the 81 programs compared (program 0 excluded), and the MoE expert ids are identical.
 - With slot 2 active (B vs A):
   - identical through `L8.attn`;
   - first difference after **`L8.moe`, 1.5e-8** (fp32 last-bit size);
@@ -625,3 +625,31 @@ host-sampled steps after each prefill, identical prefill shapes). Rows are logit
 - Session warm vs cold is the same effect. The warm run starts from the restored snapshot, prefilled with a different chunking.
 - I did not log the served first-divergence margins: logprobs would put the steps on the host sampler, a different path. The offline margins above are all below 0.5.
 - **Class: numerics, not a defect.** To make served output reproducible, the MoE would need batch-invariant accumulation.
+
+### 7.3 TTFT at 128/128: the adapter path is ~20 ms; the served prefill is slower than offline (GIL), 17:30-18:00Z
+**Split of one 128-token request** (logs/ttft_split2.log, `QWEN4_LOG_PREFILL=1`). The adapter logs wall-clock stamps that pair with the client's send time.
+
+| piece | time |
+|---|---|
+| client send to `prefill_forward` entry (HTTP, tokenize, scheduler) | 2.7 ms |
+| `P.prefill` (inside prefill_forward) | 285–660 ms, typically ~500 |
+| `save_snapshot` at e=128 (host copy of the slot's GDN/PLE state) | 15 ms |
+| `after_prefill` (idx_rawbuf reload; 0 rows to copy at e=128) | 0.6 ms |
+| `prefill_forward` exit to first token at the client (host sampling of the first token, plugin, detokenize, stream) | 1.6 ms |
+
+- **Adapter and plugin overhead total ~20 ms.** The snapshot is the only part worth cutting: `QWEN4_SNAPSHOT_MIN` (default 1024) takes no snapshot, and no row split, below 1024 tokens.
+- Sampling the first token on device would save ~1 ms: not worth it.
+- **TTFT ≈ P.prefill, and the served P.prefill is 1.8–2.4× the offline one.**
+
+Measurements:
+- logs/ttft_split1.log, two servers on the same code:
+  - mean TTFT 0.765 s (0.796 / 0.795 / 0.702);
+  - mean TTFT 0.295 s.
+- logs/ttft_split2.log:
+  - `SNAPSHOT_MIN=0`: 0.50 / 0.51 / 0.50 s;
+  - `SNAPSHOT_MIN=1024`: 0.68 / 0.58 / 0.29 s.
+- Offline through the same adapter path (tests/test_ttft_offline.py, logs/ttft_offline1.log, decode trace captured): 128-token `prefill_forward` takes **0.264–0.289 s** quiet.
+  - With a polling thread that sleeps 0.5 ms per loop: 0.271–0.275 s.
+  - **With one GIL-busy Python thread: 77–79 s**, 285× slower.
+- So the prefill dispatch is GIL-bound: it gives up and retakes the GIL per op, and waits up to the 5 ms switch interval whenever another thread runs Python.
+- In the server, other threads in the engine-core process run Python during the prefill: the vLLM busy loop or scheduler, the I/O threads, and the plugin's sampling pool. The variance between servers and runs (0.29–0.80 s) fits contention, plus host load from other jobs on the 16 cores.
