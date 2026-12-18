@@ -15,6 +15,7 @@ from ..fabric import Fabric
 from ..platform_probe import traced_us
 from ..roofline import VISITS
 from .program import descriptor
+from .variants import paired_visits
 from .weights import load, put
 
 
@@ -44,7 +45,7 @@ def check(fabric, weights, golden, visit, variant=()):
     pages = put(mesh, torch.zeros(1, 16, dtype=torch.int32))
     cache = [
         allocate(mesh, [12, 128], ttnn.bfloat16),
-        allocate(mesh, [4, 128, 128], ttnn.bfloat16, True),
+        allocate(mesh, [8 if visit < paired_visits(variant) else 4, 128, 128], ttnn.bfloat16, True),
         allocate(mesh, [3, 2304]),
         allocate(mesh, [3, 2304]),
     ]
@@ -119,7 +120,9 @@ if __name__ == "__main__":
         fabrics = [Fabric(mesh, rows) for rows in args.batches]
         for visit in args.visits:
             print("loading", visit)
-            weights = load(mesh, ckpt, VISITS[visit], scaled="INK_MOE_OUTER" in args.variant)
+            weights = load(
+                mesh, ckpt, VISITS[visit], scaled="INK_MOE_OUTER" in args.variant, paired="INK_LOW_REL" in args.variant
+            )
             ttnn.synchronize_device(mesh)
             print("loaded", visit)
             samples = [check(fabric, weights, golden, visit, args.variant) for fabric in fabrics]

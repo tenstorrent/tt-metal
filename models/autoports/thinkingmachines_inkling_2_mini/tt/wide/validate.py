@@ -160,8 +160,12 @@ if __name__ == "__main__":
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=384 << 20
     )
     try:
-        model = Backbone(mesh, Checkpoint(CHECKPOINT), scaled=args.scaled, direct=True)
-        kv = [cache_pages(mesh, (max(args.rows) + 127) // 128) for _ in VISITS]
+        model = Backbone(
+            mesh, Checkpoint(CHECKPOINT), scaled=args.scaled, direct=True, paired="INK_LOW_REL" in args.variant
+        )
+        kv = [
+            cache_pages(mesh, (max(args.rows) + 127) // 128, variant=args.variant, visit=v) for v in range(len(VISITS))
+        ]
         for rows in args.rows:
             point(model, kv, rows, args)
     finally:
