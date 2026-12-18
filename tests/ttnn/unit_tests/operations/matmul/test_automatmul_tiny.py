@@ -72,7 +72,7 @@ def test_tiny8_wide_native(device, M, K, N, wdt, fid):
 
 
 @pytest.mark.parametrize("odt", ["fp32", "bf16"])
-@pytest.mark.parametrize("plan", [None, "P1c1k2", "P1c1k4"])
+@pytest.mark.parametrize("plan", [None, "P1c1k2", "P1c1k1"])
 def test_tiny8_spill_out_dtypes(device, odt, plan):
     run(device, 32, 4096, 4096, 8, plan=plan, odt=odt)
 
@@ -101,9 +101,10 @@ def test_tiny8_debug_hook_repro(device):
     assert pcc(ttnn.to_torch(y).float().reshape(M, K), ref) >= 0.999
 
 
-@pytest.mark.parametrize("M, th", [(8, 8), (24, 8), (32, 8), (16, 16)])
+@pytest.mark.parametrize("M, th", [(1, 8), (8, 8), (24, 8), (32, 8), (16, 16), (32, 16), (12, 16)])
 def test_tiny_mlp(device, M, th):
-    """the fused MLP (plan="fused") and the split pair on tiny tiles, wide enough that phase A spills"""
+    """the fused MLP (plan="fused") and the split pair on tiny tiles, wide enough that phase A spills; the output in the
+    input's tile shape (the fused path built a 32-row output spec: 8-row outputs garbled, Galaxy 291686)"""
     K, n = 2048, 2816
     torch.manual_seed(0)
     Wg, Wu, Wd = torch.randn(K, n) / math.sqrt(K), torch.randn(K, n) / math.sqrt(K), torch.randn(n, K) / math.sqrt(n)
@@ -114,6 +115,7 @@ def test_tiny_mlp(device, M, th):
     ref = (F.silu(xq @ Wg.double()) * (xq @ Wu.double())) @ Wd.double()
     for plan in ("fused", "split"):
         y = amm.mlp(x, wm, plan=plan)
+        assert list(y.tile.tile_shape) == [th, 32], (plan, y.tile.tile_shape)
         p = pcc(ttnn.to_torch(y).float().reshape(M, K), ref)
         assert p >= 0.99, (plan, p, wm.last_info)
         ttnn.deallocate(y)
