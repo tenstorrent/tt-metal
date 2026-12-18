@@ -456,6 +456,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0, res=(0, 0, 0)):
                     ("QSA_XNOREAD", os.environ.get("QSA_XNOREAD", "0")),  # bound experiments only (wrong results)
                     ("QSA_XNOCOMP", os.environ.get("QSA_XNOCOMP", "0")),
                     ("QSA_XREAD640", os.environ.get("QSA_XREAD640", "0")),
+                    ("QSA_PLIST", os.environ.get("QSA_PLIST", "1")),  # chunk plans walk the selected list
                     ("QSA_XREAD2K", os.environ.get("QSA_XREAD2K", "0")),  # bound experiment only
                 ],  # opt_level is not in the JIT hash
                 runtime_args=k.runtime_args,

@@ -474,7 +474,10 @@ FORCE_INLINE void pull_row(uint32_t n, uint32_t u, uint32_t dst, uint32_t r) {
 constexpr uint32_t SEM_FPT = NCT("sem_fpt"), SEM_FTAIL = NCT("sem_ftail"), SEM_FSEL = NCT("sem_fsel");
 constexpr uint32_t SEM_SUB = NCT("sem_sub");
 constexpr uint32_t RS = 8;  // radix two-level merge: sub-group size
-enum : uint32_t { F_T = 0, F_ALL = 1, F_ROUNDS = 2 };
+enum : uint32_t { F_T = 0, F_ALL = 1, F_ROUNDS = 2, F_NL = 3 };
+#ifndef QSA_PLIST
+#define QSA_PLIST 1
+#endif
 FORCE_INLINE void flag_set(uint32_t id) {
     noc_semaphore_inc(get_noc_addr(get_semaphore(id)), 1);
     noc_async_atomic_barrier();
@@ -487,9 +490,13 @@ FORCE_INLINE void flag_wait(uint32_t id) {
 // chunk plan: full tile-rows (8 complete selected blocks) first, then the remaining selected blocks 8 per chunk
 // (the tail block of the current group last). emit_full(page, tr), emit_blk(page, tr, i, slot, nvalid),
 // end_part(nslots) after each partial chunk.
+// QSA_PLIST: with a list of the selected key indices (k * 16 + i, ascending; nl entries at `list`, from the local
+// select's candidates), the plan walks the list instead of testing all nown * 16 keys (B=32 32K: 8192 keys per pass,
+// the dry run alone 167 us, r69). Same chunks in the same order.
 struct Plan {
     const Att& c;
     uint32_t all, T, keys, pt;
+    uint32_t list = 0, nl = 0;
     FORCE_INLINE bool sel(uint32_t k, uint32_t i, uint32_t b) const {
         if (b >= c.nb) {
             return false;
@@ -513,7 +520,42 @@ struct Plan {
     template <typename FF, typename FB, typename FE>
     FORCE_INLINE uint32_t run(FF emit_full, FB emit_blk, FE end_part) const {
         uint32_t nch = 0;
-        for (uint32_t k = 0; k < c.nown; k++) {
+        uint32_t slot = 0;
+        if (nl) {
+            const uint32_t* const L = reinterpret_cast<const uint32_t*>(list);
+            for (uint32_t e = 0; e < nl;) {  // groups of one tile row (k, tr) = index >> 3
+                const uint32_t g = L[e] >> 3;
+                uint32_t f = e + 1;
+                while (f < nl && (L[f] >> 3) == g) {
+                    f++;
+                }
+                if (f - e == 8) {
+                    emit_full(c.j + (g >> 1) * c.G, g & 1);
+                    nch++;
+                }
+                e = f;
+            }
+            for (uint32_t e = 0; e < nl;) {
+                const uint32_t g = L[e] >> 3;
+                uint32_t f = e + 1;
+                while (f < nl && (L[f] >> 3) == g) {
+                    f++;
+                }
+                if (f - e != 8) {
+                    const uint32_t p = c.j + (g >> 1) * c.G;
+                    for (uint32_t q = e; q < f; q++) {
+                        emit_blk(p, g & 1, L[q] & 7, slot, 4);
+                        if (++slot == 8) {
+                            end_part(8);
+                            nch++;
+                            slot = 0;
+                        }
+                    }
+                }
+                e = f;
+            }
+        }
+        for (uint32_t k = 0; k < (nl ? 0u : c.nown); k++) {
             const uint32_t p = c.j + k * c.G;
             for (uint32_t tr = 0; tr < 2; tr++) {
                 if (full(k, p, tr)) {
@@ -522,8 +564,7 @@ struct Plan {
                 }
             }
         }
-        uint32_t slot = 0;
-        for (uint32_t k = 0; k < c.nown; k++) {
+        for (uint32_t k = 0; k < (nl ? 0u : c.nown); k++) {
             const uint32_t p = c.j + k * c.G;
             for (uint32_t tr = 0; tr < 2; tr++) {
                 if (full(k, p, tr)) {
@@ -1023,7 +1064,7 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
     flag_wait(SEM_FSEL);
     stamp<cb_ts>(25);
     volatile tt_l1_ptr uint32_t* fl = p32(DMA("flag"));
-    Plan pl{c, fl[F_ALL], fl[F_T], DMA("keys"), pt};
+    Plan pl{c, fl[F_ALL], fl[F_T], DMA("keys"), pt, DMA("cand"), fl[F_NL]};
     // count chunks (dry run)
     const uint32_t nch =
         pl.run([](uint32_t, uint32_t) {}, [](uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}, [](uint32_t) {});
@@ -1148,6 +1189,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
     const uint32_t pt = DMA("pt");
     uint32_t rounds = 0;
     uint32_t all = 1, T = 0;
+    uint32_t plist_n = 0;                 // QSA_PLIST entries (0: the plans scan the keys)
     uint32_t ld_radix = 0, cr_radix = 0;  // radix-select increments of s_ld (leader) / s_cr (all) this step
     if (c.sparse) {
         // scores -> keys (fp32 bits, >= 0 -> order-preserving as uint32); blocks >= nb invalid
@@ -1780,6 +1822,23 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 noc_async_write_barrier();
             }
         }
+        // QSA_PLIST: the selected key indices for the chunk plans (into the cand area: its keys are no longer needed).
+        // The local select's candidate indices (hist area) hold every key >= T, in order; after the tie cap
+        // demotion the selected set is {key >= T, != INVALID_KEY} among them.
+        if (QSA_PLIST && lsel && nidx) {
+            const uint32_t* const ix = reinterpret_cast<const uint32_t*>(hist);
+            const uint32_t* const kp = reinterpret_cast<const uint32_t*>(keys);
+            uint32_t* const sl = reinterpret_cast<uint32_t*>(DMA("cand"));
+            uint32_t n = 0;
+            for (uint32_t e = 0; e < nidx; e++) {
+                const uint32_t i = ix[e];
+                const uint32_t key = kp[i];
+                if (key != INVALID_KEY && key >= T) {
+                    sl[n++] = i;
+                }
+            }
+            plist_n = n;
+        }
         all = 0;
         if (c.leader && CA(A_DBGT)) {
             p32(msg)[0] = T;
@@ -1792,10 +1851,11 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
     fl[F_T] = T;
     fl[F_ALL] = all;
     fl[F_ROUNDS] = rounds;
+    fl[F_NL] = plist_n;
     flag_set(SEM_FSEL);
     stamp<cb_ts>(21);
     // V chunks (same plan as NCRISC's K chunks)
-    Plan pl{c, all, T, keys, pt};
+    Plan pl{c, all, T, keys, pt, DMA("cand"), plist_n};
     const uint32_t vc = CA(A_VC);
     const uint32_t tail_tr = (c.pos % 64) / 32;
     bool open = false;
