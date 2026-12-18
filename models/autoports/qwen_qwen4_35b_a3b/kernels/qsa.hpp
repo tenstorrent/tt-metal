@@ -46,12 +46,16 @@ __attribute__((noinline)) void rnorm(
     uint32_t mean_bits,
     uint32_t eps_bits,
     uint32_t post_bits) {
+    // squares on the SFPU: cb_in is unpacked to DEST as fp32 (an unpack-to-dest CB cannot feed the FPU)
     cb_reserve_back(cb_sq, nt);
-    cfg_bin(cb_in, cb_in, cb_sq);
-    mul_init(cb_in, cb_in);
+    cfg_un(cb_in, cb_sq);
+    copy_init(cb_in);
     for (uint32_t t = 0; t < nt; t++) {
         tile_regs_acquire();
-        mul_tiles(cb_in, cb_in, t, t, 0);
+        copy_tile(cb_in, t, 0);
+        copy_tile(cb_in, t, 1);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 1, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_to(0, cb_sq, t);

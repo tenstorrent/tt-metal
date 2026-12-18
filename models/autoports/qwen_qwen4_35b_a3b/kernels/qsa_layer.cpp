@@ -1033,7 +1033,7 @@ ALWI void att_trisc(uint32_t eps_bits) {
     copy1(cb_m, 0, cb_mloc);
     rescale(cb_m, cb_l, cb_o, cb_M, cb_al, cb_ob);
     if (leader) {
-        fold(cb_xo, cb_gq, 0, cb_qc, cb_w2, cb_w1, cb_out, nt);
+        fold(cb_xo, cb_gq, 0, cb_qc, cb_al, cb_w1, cb_out, nt);  // cb_al free after rescale (cb_w2 is unpack-to-dest)
     }
 }
 #endif
