@@ -194,7 +194,7 @@ def main_time():
                 idx = ttnn.from_torch(torch.randn(nb, 1, BS, 128, generator=g), dtype=ttnn.bfloat8_b,
                                       layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                       mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
-            cache = C.MQACache(kv=kv, idx=idx, block_size=BS, num_blocks=nb)
+            cache = C.MQACache(kv=kv, idx=idx, block_size=BS, num_blocks=nb, nd=1)  # v1 kernel: replicated layout
             dec = D.MQADecode(mesh, cache, batch, ctx + 1, trace=True)
             ptm = torch.arange(nb - 4, dtype=torch.int32).reshape(batch, per)
             dec.write_inputs(q=torch.randn(batch, 4096) * 0.5, qi=torch.randn(batch, 512), wi=torch.randn(batch, 4) * 0.01,
