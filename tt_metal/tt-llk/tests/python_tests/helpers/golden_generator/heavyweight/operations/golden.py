@@ -110,6 +110,25 @@ def check_source_layout(
         )
 
 
+def _as_slots(slots: Union[Slot, Sequence[Slot]]) -> Tuple[Slot, ...]:
+    """One slot or several, as a tuple."""
+    return tuple(slots) if isinstance(slots, (list, tuple)) else (slots,)
+
+
+def _joined(regs: Registers, sources: Tuple[Slot, ...]) -> bytes:
+    """The L1 buffers in `sources`, end to end."""
+    if len(sources) == 1:
+        return regs[sources[0]]
+    return b"".join(bytes(regs[slot]) for slot in sources)
+
+
+def _slot_names(slots: Tuple[Slot, ...]) -> str:
+    """A step label: the slot, or the first and last of several."""
+    if len(slots) == 1:
+        return str(slots[0])
+    return f"{slots[0]}..{slots[-1]}"
+
+
 def is_l1_image(operand) -> bool:
     """Whether `operand` is already an L1 image, as opposed to a tensor to pack."""
     return isinstance(operand, (bytes, bytearray, memoryview))
@@ -229,12 +248,17 @@ class Golden:
         self,
         cfg: OpConfig,
         register: Reg,
-        source: Slot,
+        source: Union[Slot, Sequence[Slot]],
         into: Slot,
         index: int,
         src_format: Optional[DataFormat],
     ) -> Step:
-        """One unpack step, L1 -> `register`."""
+        """One unpack step, L1 -> `register`.
+
+        Several `source` slots are read as one buffer, in order, as a tilize
+        reads whole rows that span tiles.
+        """
+        sources = _as_slots(source)
         l1_format = cfg.in_formats[index]
         fmt = src_format or self._default_src_format(cfg, index)
         # Attribute references, not string names, so a rename fails at lint time.
@@ -244,9 +268,16 @@ class Golden:
         }[register]
 
         def run(regs: Registers) -> None:
-            regs[into] = unpack(regs[source], l1_format, fmt, geometry=cfg.geometry)
+            regs[into] = unpack(
+                _joined(regs, sources), l1_format, fmt, geometry=cfg.geometry
+            )
 
-        return Step(f"l1_to_{register}({source})", run, reads=(source,), writes=(into,))
+        return Step(
+            f"l1_to_{register}({_slot_names(sources)})",
+            run,
+            reads=sources,
+            writes=(into,),
+        )
 
     def _dest_to_register(
         self,
@@ -319,25 +350,34 @@ class Golden:
     def l1_to_dest(
         self,
         cfg: OpConfig,
-        source: Slot = In(0),
-        into: Slot = Dest(),
+        source: Union[Slot, Sequence[Slot]] = In(0),
+        into: Union[Slot, Sequence[Slot]] = Dest(),
         index: int = 0,
     ) -> Step:
-        """Seed Dest straight from an L1 buffer, bypassing the src registers."""
+        """Seed Dest straight from an L1 buffer, bypassing the src registers.
+
+        Several `source` slots are read as one buffer, and several `into`
+        slots each take an equal share of it, one tile each.
+        """
+        sources, intos = _as_slots(source), _as_slots(into)
         l1_format = cfg.in_formats[index]
         # From the Dest format, or a 32-bit Dest is refused as a widening.
         dest_acc = cfg.dest_format in DEST_32_BIT_FORMATS
 
         def run(regs: Registers) -> None:
-            regs[into] = self.blocks.l1_to_dest(
-                regs[source],
+            values = self.blocks.l1_to_dest(
+                _joined(regs, sources),
                 l1_format,
                 cfg.dest_format,
                 dest_acc=dest_acc,
                 geometry=cfg.geometry,
             )
+            for slot, tile in zip(intos, values.reshape(len(intos), -1)):
+                regs[slot] = tile
 
-        return Step(f"l1_to_dest({source})", run, reads=(source,), writes=(into,))
+        return Step(
+            f"l1_to_dest({_slot_names(sources)})", run, reads=sources, writes=intos
+        )
 
     def dest_to_srcA(
         self,

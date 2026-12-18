@@ -94,6 +94,11 @@ per fidelity phase, which only Quasar models here.
 | `l1_to_srcB(...)` | Delegates to the same place as `l1_to_srcA`, because SrcA and SrcB share the datum layout. |
 | `l1_to_srcS(l1_bytes, l1_format, src_format=None, *, dest_acc=False, geometry=Geometry())` | Not a delegate, because SrcS has its own format rules (`srcs_format`). Float32 keeps full fp32 here, where SrcA truncates it to Tf32, and with `dest_acc` every float except Float16 and Float16_b widens to Float32. `use_srcs=True` is defaulted into the geometry, because SrcS uses a per-slice L1 layout and the buffer must have been *packed* that way. |
 | `l1_to_dest(l1_bytes, l1_format, dest_format, *, dest_acc=False, geometry=Geometry())` | Straight into Dest, bypassing the src registers, so the value keeps **more** mantissa than the same buffer read through `l1_to_srcA`. This is how a feedback loop starts. |
+
+With `Geometry(tilize_ct_dim=N)`, `l1_to_srcA`, `l1_to_srcB` and `l1_to_dest` read
+an L1 that holds whole rows of `N` tiles and return the datums in tile order, as a
+tilizing unpack does. Each datum is decoded from its stored position before the
+reorder, so an MX datum keeps its own row's block scale.
 | `src_to_dest(values, dest_format, current=None, *, mov=False)` | Where a math result lands. |
 | `dest_to_srcA(dest_values, dest_format, src_format)` | The feedback path. Lossy, and the table below says by how much. |
 | `dest_to_srcB(...)` | The same conversion. |
