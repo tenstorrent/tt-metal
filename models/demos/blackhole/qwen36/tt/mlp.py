@@ -158,7 +158,8 @@ def load_mlp_weights(
             cache_file_name=(tensor_cache_path / f"mlp.{name}.weight") if tensor_cache_path else None,
         )
 
-    # gate/up: bfloat4_b by default (bandwidth); down: bfloat8_b (accuracy).
+    # gate/up: gateup_dtype (BFP4 when the caller passes none; the model config defaults to BFP8); down: bfloat8_b
+    # (accuracy).
     return MLPWeights(
         w1=load("gate_proj", gateup_dtype),
         w2=load("down_proj", ttnn.bfloat8_b),
@@ -196,7 +197,8 @@ class Qwen36MLP:
 
         self._fuse_gateup_agmm = tpc.mlp_gateup_agmm_enabled(self.num_devices) and use_gateup_agmm
         # Dense MLP (use_gateup_agmm; the MoE shared expert passes False and keeps BFP4 + LoFi): the model config's
-        # precision, args.mlp_gateup_dtype / args.mlp_math_fidelity (None = BFP4 gate/up, LoFi).
+        # precision, args.mlp_gateup_dtype / args.mlp_math_fidelity (default BFP8 + HiFi2 when QWEN36_MLP_GATEUP_DTYPE is
+        # unset; None = BFP4 gate/up, LoFi).
         dense = use_gateup_agmm and args is not None
         gateup_dtype = (getattr(args, "mlp_gateup_dtype", None) if dense else None) or ttnn.bfloat4_b
         fid = (getattr(args, "mlp_math_fidelity", None) if dense else None) or ttnn.MathFidelity.LoFi

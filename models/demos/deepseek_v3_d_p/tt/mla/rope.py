@@ -11,7 +11,6 @@ from models.demos.deepseek_v3.reference.modeling_deepseek import DeepseekV3YarnR
 from models.demos.deepseek_v3_d_p.tt.mla.utils import (
     block_cyclic_reorder,
     create_balanced_chunk_order,
-    llama4_scale_host,
     reorder_tensor_chunks,
     rotated_chip_positions,
 )
@@ -151,13 +150,10 @@ class ChunkMetadata(NamedTuple):
     """Per-chunk device state a captured trace reads at fixed addresses.
 
     Fields 0-2 are the original contract and must stay in position: the chunked ops index them, so a
-    plain 3-tuple is still a valid metadata argument and every non-Mistral variant keeps passing one.
+    plain 3-tuple is still a valid metadata argument and models without SSMax keep passing one.
 
-    ``llama4_scale`` is the model's per-position query-scale buffer, here because it shares that lifetime --
-    read by a replay at a captured address. It holds Mistral Small 4's
-    query temperature, or for an SSMax model (Mistral Large 4) the position terms ``[ln(pos + 1), 1]`` that each
-    layer combines with its own per-head scale and bias (the field keeps its first user's name). The traced
-    runtime gathers SSMax terms inside the forward. For externally populated buffers, advance all fields
+    ``ssmax_terms`` holds the position terms ``[ln(pos + 1), 1]`` at a fixed address for trace replay.
+    The runtime gathers SSMax terms inside the forward. For externally populated buffers, advance all fields
     with write_chunk_metadata. Field 3 then persists while 0-2 are per-chunk, so iterating or
     deallocating the whole tuple frees a buffer every later chunk still reads: reach for
     ``.scalars`` whenever you mean "the per-chunk state".
@@ -166,7 +162,7 @@ class ChunkMetadata(NamedTuple):
     slot_id: ttnn.Tensor
     actual_start: ttnn.Tensor
     actual_end: ttnn.Tensor
-    llama4_scale: Optional[ttnn.Tensor] = None
+    ssmax_terms: Optional[ttnn.Tensor] = None
 
     @property
     def scalars(self) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
@@ -178,19 +174,11 @@ def write_chunk_metadata(
     metadata: tuple,
     values: tuple,
     *,
-    hf_config: PretrainedConfig,
     mesh_device: ttnn.MeshDevice,
     chunk_size_global: int,
     sp_axis: int = 0,
 ) -> None:
-    """Advance one chunk's metadata scalars and llama4 scale buffer together.
-
-    One function because both are per-chunk state a captured trace reads from fixed addresses, and the
-    scale is silent when stale: the buffer is initialised to ones, so a missed refresh applies no
-    temperature rather than failing, and the traced reference gate cannot see the difference: measured,
-    it moves that gate's asserted layers from 0.989719 to 0.981986, still clear of its 0.96 bar. That is
-    the llama4 scale; a stale SSMax buffer is not a no-op (ones are the terms of position e - 1 for every
-    row, or of the previous chunk), so SSMax depends on this refresh before every read.
+    """Advance the captured metadata scalars and refresh SSMax position terms together.
     ``values`` is (slot_id, actual_start, actual_end).
     """
     assert len(values) == 3, f"expected 3 values, got {len(values)}"
@@ -205,15 +193,14 @@ def write_chunk_metadata(
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
         )
         ttnn.copy_host_to_device_tensor(host, dst)
-    refresh_llama4_scale(
-        getattr(metadata, "llama4_scale", None), hf_config, mesh_device, values[1], chunk_size_global, sp_axis=sp_axis
+    refresh_ssmax_terms(
+        getattr(metadata, "ssmax_terms", None), mesh_device, values[1], chunk_size_global, sp_axis=sp_axis
     )
 
 
 def has_ssmax(hf_config) -> bool:
     """True for a model whose queries are scaled per head by ``scale * ln(pos + 1) + bias`` (HF
-    MistralLarge4TextSoftmaxScaling). Not Mistral Small 4's ``llama_4_scaling_beta``, which is one multiplier per
-    position for every head and layer."""
+    MistralLarge4TextSoftmaxScaling)."""
     return bool(getattr(hf_config, "ssmax_scaling", False))
 
 
@@ -221,7 +208,7 @@ def ssmax_position_terms_host(kv_actual_isl: int, sp: int, chunk_local: int) -> 
     """SSMax's position terms for one chunk: bf16 [1, 1, sp * chunk_local, 2], each row ``[ln(pos + 1), 1]``.
 
     ``pos`` is the row's GLOBAL token position: the chunk's offset plus the row's place in the SP-sharded slab
-    (``rotated_chip_positions``, chip-major to match an SP shard over dim 2), as for the llama4 scale. The terms
+    (``rotated_chip_positions``, chip-major to match an SP shard over dim 2). The terms
     are the same for every layer and head; a layer's ``[scale; bias]`` weight turns them into its multiplier with
     one matmul (ttMLA._ssmax_scale). ln is taken in float32 and rounded to bf16, where HF rounds it (it casts
     ``log_pos`` to the query dtype).
@@ -298,81 +285,50 @@ def ssmax_weight_host(scale: torch.Tensor, bias: torch.Tensor, head_dim: int) ->
     return torch.stack((scale, bias)).repeat_interleave(head_dim, dim=-1).reshape(1, 1, 2, -1)
 
 
-def _llama4_scale_geometry(hf_config: PretrainedConfig, mesh_device: ttnn.MeshDevice, sp_axis: int):
-    """(heads, width, shard_dims) for the query-scale buffer.
+def _ssmax_terms_geometry(sp_axis: int):
+    """(heads, width, shard_dims) for the SSMax position terms buffer.
 
     The allocator and the per-chunk writer below must agree exactly -- a mismatch surfaces only as a
     copy_host_to_device_tensor failure at runtime -- so the shape contract is stated once.
 
-    Mistral Small 4: [1, 1, S, q_lora_rank]. ttMLA applies the scale to the q_a latent after its norm,
-    not to Q (see ttMLA._q_stem), so it has one head and the latent's width, which is TP-replicated.
-    SSMax: [1, 1, S, 2], the position terms (ssmax_position_terms_host), also TP-replicated.
+    SSMax: [1, 1, S, 2], the position terms (ssmax_position_terms_host), TP-replicated.
     """
-    del mesh_device  # both contents are TP-replicated, so no dimension depends on the TP split
     heads_local = 1
-    width = 2 if has_ssmax(hf_config) else hf_config.q_lora_rank
+    width = 2
     shard_dims = [None, None]
     shard_dims[sp_axis] = 2
     return heads_local, width, shard_dims
 
 
-def _llama4_scale_host_for(
-    hf_config: PretrainedConfig,
+def _ssmax_terms_host_for(
     mesh_device: ttnn.MeshDevice,
     kv_actual_isl: int,
     chunk_size_global: int,
     sp_axis: int,
 ) -> torch.Tensor:
-    """The host query-scale tensor for one chunk offset, in the allocator's shape.
-
-    Shared by the per-chunk writer below and RotarySetup.make_llama4_scale_buffer's populated mode --
-    the seven-argument llama4_scale_host call has to agree in both, and a mismatch surfaces only as a
-    copy_host_to_device_tensor failure at runtime.
-
-    Cast to bf16 BEFORE materializing: llama4_scale_host returns an fp32 stride-0 expand of a [S]
-    vector, so .contiguous() alone would write the whole tensor in fp32 and leave from_torch to
-    convert it -- twice the peak for a value both callers land on device as bf16 anyway. The fp32
-    computation itself is still fp32, which is what its docstring asks for.
-    """
-    rope_scaling = hf_config.rope_scaling
+    """Build the SSMax position terms for one chunk."""
     sp = mesh_device.shape[sp_axis]
-    heads_local, width, _ = _llama4_scale_geometry(hf_config, mesh_device, sp_axis)
     assert chunk_size_global % sp == 0, f"sp ({sp}) must divide chunk_size_global ({chunk_size_global})"
-    if has_ssmax(hf_config):
-        return ssmax_position_terms_host(kv_actual_isl, sp, chunk_size_global // sp)
-    return (
-        llama4_scale_host(
-            kv_actual_isl,
-            sp,
-            chunk_size_global // sp,
-            heads_local,
-            width,
-            rope_scaling["llama_4_scaling_beta"],
-            rope_scaling["original_max_position_embeddings"],
-        )
-        .to(torch.bfloat16)
-        .contiguous()
-    )
+    return ssmax_position_terms_host(kv_actual_isl, sp, chunk_size_global // sp)
 
 
-def refresh_llama4_scale(
+def refresh_ssmax_terms(
     buf: Optional[ttnn.Tensor],
-    hf_config: PretrainedConfig,
     mesh_device: ttnn.MeshDevice,
     kv_actual_isl: int,
     chunk_size_global: int,
     *,
     sp_axis: int = 0,
 ) -> None:
-    """Rewrite the persistent query-scale buffer for one chunk. No-op when ``buf`` is None.
+    """Refresh the persistent SSMax position terms for one chunk. No-op when ``buf`` is None.
 
     Must use the same actual_start written to metadata[1]; write_chunk_metadata does both.
     """
     if buf is None:
         return
-    _, _, shard_dims = _llama4_scale_geometry(hf_config, mesh_device, sp_axis)
+    _, _, shard_dims = _ssmax_terms_geometry(sp_axis)
     host = ttnn.from_torch(
-        _llama4_scale_host_for(hf_config, mesh_device, kv_actual_isl, chunk_size_global, sp_axis),
+        _ssmax_terms_host_for(mesh_device, kv_actual_isl, chunk_size_global, sp_axis),
         dtype=ttnn.bfloat16,
         layout=ttnn.TILE_LAYOUT,
         mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, dims=shard_dims, mesh_shape=mesh_device.shape),
@@ -432,32 +388,12 @@ class RotarySetup:
         self.sp_factor = mesh_device.shape[sp_axis]
         self.use_nope = bool(getattr(hf_config, "mla_use_nope", False))  # Kimi-K3 path: no rope
 
-    def make_llama4_scale_buffer(
-        self, chunk_size_global: int, kv_actual_isl: Optional[int] = None
-    ) -> Optional[ttnn.Tensor]:
-        """Allocate the persistent query-scale buffer of a model that has one (Mistral Small 4's llama4 scale,
-        or an SSMax model's position terms), or None for other variants.
-
-        Here because it is the same kind of object as cos/sin -- position-derived, SP-sharded on the
-        same axis -- but NOT returned in the rope_tensors dict: everything in there is build-once
-        static and this is rewritten every chunk. It belongs to ChunkMetadata. Ones-initialised, which makes
-        an unrefreshed buffer a no-op for the llama4 scale only: SSMax terms of [1, 1] give every position the
-        factor scale_h + bias_h, so an SSMax buffer must be refreshed before every read.
-
-        ``kv_actual_isl`` returns the buffer already carrying that offset's scale, in one host build
-        rather than ones-then-refresh. Used for the per-offset set the traced path pre-builds (#55126).
-        """
-        rope_scaling = getattr(self.hf_config, "rope_scaling", None) or {}
-        if rope_scaling.get("llama_4_scaling_beta") is None and not has_ssmax(self.hf_config):
+    def make_ssmax_terms_buffer(self, chunk_size_global: int) -> Optional[ttnn.Tensor]:
+        """Allocate SSMax position terms. Refresh the buffer before each read."""
+        if not has_ssmax(self.hf_config):
             return None
-        heads_local, width, shard_dims = _llama4_scale_geometry(self.hf_config, self.mesh_device, self.sp_axis)
-        host = (
-            torch.ones(1, heads_local, chunk_size_global, width, dtype=torch.bfloat16)
-            if kv_actual_isl is None
-            else _llama4_scale_host_for(
-                self.hf_config, self.mesh_device, kv_actual_isl, chunk_size_global, self.sp_axis
-            )
-        )
+        heads_local, width, shard_dims = _ssmax_terms_geometry(self.sp_axis)
+        host = torch.ones(1, heads_local, chunk_size_global, width, dtype=torch.bfloat16)
         return ttnn.from_torch(
             host,
             device=self.mesh_device,

@@ -9,7 +9,7 @@ on:
       # selection, so ids must stay snake_case (hyphenated ids like enable-lto are
       # ignored) and must be valid matrix tokens. Nothing ticked runs everything,
       # which is what the nightly schedule does.
-      # workflow_dispatch allows at most 25 inputs; 22 are used.
+      # workflow_dispatch allows at most 25 inputs; 23 are used.
       tests:
         type: string
         required: false
@@ -59,10 +59,6 @@ on:
         type: boolean
         default: false
         description: "MiniMax-M3: every MiniMax leg"
-      mistral4:
-        type: boolean
-        default: false
-        description: "Mistral4: every Mistral4 leg (also pulls kv_cache_table)"
       mistral_large_4:
         type: boolean
         default: false
@@ -87,6 +83,10 @@ on:
         type: boolean
         default: false
         description: "Cross-model: moe_gate"
+      dflash:
+        type: boolean
+        default: false
+        description: "Tag: DFlash / DFlash2 drafter accuracy (SC1) + K3.1 DFlash2 runner (SC4)"
       platform:
         required: false
         type: choice
@@ -278,6 +278,10 @@ jobs:
             ref: sc4_rr
           - model: kimi_k3_1_packed
             title: "(Kimi-K3.1) packed disaggregated prefill SC4 [RING,RING] perf"
+            sc4_only: true
+            ref: sc4_rr
+          - model: kimi_k3_1_dflash
+            title: "(Kimi-K3.1) DFlash2 disaggregated prefill SC4 [RING,RING] perf"
             sc4_only: true
             ref: sc4_rr
           # sc4 alone: GLM-5.4 runs only its four-stage production placement.
