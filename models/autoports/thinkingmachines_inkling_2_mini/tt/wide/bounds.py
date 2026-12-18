@@ -8,7 +8,17 @@ from ..roofline import GBPS, HEAD_VOCAB, VISITS, H, K, Q, fpu_s, prefill_macs, w
 
 
 def stage_bounds(
-    length, start=0, unions=None, *, scaled=True, mhz=1350, paired_visits=0, float_ring=False, low_wo=False, low_x=False
+    length,
+    start=0,
+    unions=None,
+    *,
+    scaled=True,
+    mhz=1350,
+    paired_visits=0,
+    float_ring=False,
+    low_wo=False,
+    low_x=False,
+    fused_output=False,
 ):
     """Return milliseconds by stage. If unions are absent, give the all-expert weight scenario."""
     if paired_visits not in range(len(VISITS) + 1):
@@ -57,4 +67,8 @@ def stage_bounds(
         for name, base in (("attn_tp_conv", not save), ("mlp_tp_conv", True)):
             read[name] += x * (1 + base) + 4 * H * (4 + min(3, start))
         blocks += save
+    if fused_output:
+        # Direct WO→reducer delivery eliminates the tiled FP32 partial read.
+        work["project_tp_conv"] = work.pop("project")
+        read["project_tp_conv"] = read.pop("project") + read.pop("attn_tp_conv") - x * len(VISITS)
     return {k: dict(fpu=fpu_s(work[k], mhz, 4) * 1000, dram=n / (GBPS * 1e6)) for k, n in read.items()}

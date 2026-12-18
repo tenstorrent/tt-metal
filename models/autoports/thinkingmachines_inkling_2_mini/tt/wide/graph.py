@@ -36,7 +36,14 @@ class Workspace:
             raise ValueError(rows)
         self.rows = rows
         self.mesh = mesh
-        self.reduce = WideReduce(mesh)
+        groups = [n for name, n in (("INK_SUM_FOUR", 4), ("INK_SUM_EIGHT", 8)) if name in variant]
+        if len(groups) > 1:
+            raise ValueError("Choose one TP reduction width")
+        if "INK_WO_SUM" in variant and (not groups or "INKLING_LOW_WO" not in variant):
+            raise ValueError("Overlapped projection needs grouped reduction and two input planes")
+        if "INK_ROW_PLAIN" in variant and ("INK_DISTRIBUTE_ROWS" not in variant or "INK_ROW_CAST" in variant):
+            raise ValueError("Plain three-input projection needs the unicast row exchange")
+        self.reduce = WideReduce(mesh, group=groups[0] if groups else 0, coalesce="INK_SUM_ACK" in variant)
         self.exchange = (
             RowExchange(mesh, multicast="INK_ROW_CAST" in variant)
             if rows >= 128 and "INK_DISTRIBUTE_ROWS" in variant
@@ -103,11 +110,21 @@ class Workspace:
         def project_inputs(inputs, out, *, mlp, low_x=None):
             # On a controlled visit, three distinct QKV inputs are computed.
             # A single MLP produces fewer independent tasks per tile.
+            plain = (
+                not prior
+                and not mlp
+                and self.rows >= 1024
+                and index % 6 == 5
+                and "INK_ROW_PLAIN" in self.variant
+                and "qkv_planes" not in w
+            )
             share = self.exchange is not None and (
-                (bool(prior) and not mlp) or (mlp and self.rows >= 512 and len(inputs) >= 3)
+                plain or (bool(prior) and not mlp) or (mlp and self.rows >= 512 and len(inputs) >= 3)
             )
             if share:
                 variant = self.variant if "INK_WIDE_PIPE" in self.variant else (*self.variant, "INK_WIDE_PIPE")
+                if plain and "INK_ROW_PULL" not in variant:
+                    variant = (*variant, "INK_ROW_PULL")
                 return self.exchange.front(visit, w, inputs, prior, out, mlp=mlp, low_x=low_x, variant=variant)
             return front(mesh, visit, w, inputs, prior, out, mlp=mlp, low_x=low_x, variant=self.variant)
 
@@ -146,9 +163,13 @@ class Workspace:
             poly_exp="INKLING_POLY_EXP" in self.variant,
             **({"paired": True} if paired else {}),
         )
-        timed("project", project, mesh, self.gated, w["o"], self.partial, low=self.low_wo)
+        projection = None
+        if "INK_WO_SUM" in self.variant and self.rows % 128 == 0:
+            projection = (w["o"], self.gated, self.low_wo)
+        else:
+            timed("project", project, mesh, self.gated, w["o"], self.partial, low=self.low_wo)
         timed(
-            "attn_tp_conv",
+            "project_tp_conv" if projection else "attn_tp_conv",
             self.reduce.run,
             self.partial,
             self.residual,
@@ -160,6 +181,7 @@ class Workspace:
             valid_rows=valid,
             dynamic=dynamic,
             add_base=not save,
+            projection=projection,
         )
         blocks = states if save else states[:-1]
         timed(
@@ -186,13 +208,17 @@ class Workspace:
             fast=(
                 5
                 if "INK_WIDE_TEAM" in self.variant
-                else 4
-                if "INK_WIDE_RESIDENT" in self.variant
-                else 3
-                if "INK_WIDE_OVERLAP" in self.variant
-                else 2
-                if "INK_WIDE_PARALLEL" in self.variant
-                else "INK_WIDE_FAST" in self.variant
+                else (
+                    4
+                    if "INK_WIDE_RESIDENT" in self.variant
+                    else (
+                        3
+                        if "INK_WIDE_OVERLAP" in self.variant
+                        else 2
+                        if "INK_WIDE_PARALLEL" in self.variant
+                        else "INK_WIDE_FAST" in self.variant
+                    )
+                )
             ),
             exact=exact,
         )

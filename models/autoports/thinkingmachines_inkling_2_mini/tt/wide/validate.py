@@ -63,7 +63,7 @@ def point(net, cache, rows, opts):
 
     raw = load("ids")
     ids = raw[torch.arange(rows) % len(raw)]
-    plan = Prompt(net, cache, rows, 65536, variant=opts.variant)
+    plan = Prompt(net, cache, rows, 65536, variant=opts.variant, dynamic=opts.dynamic)
     table = torch.arange((rows + 127) // 128, dtype=torch.int32).flip(0)
     plan.update(ids, 0, table)
     if rows == 32 and opts.isolate:
@@ -117,17 +117,27 @@ def point(net, cache, rows, opts):
             float_ring=float_history(opts.variant),
             low_wo="INKLING_LOW_WO" in opts.variant,
             low_x="INK_MOE_LOW_X" in opts.variant,
+            fused_output="project_tp_conv" in t,
         )
         print("bounds", rows, bounds, flush=True)
     if opts.trace or opts.parts:
+
+        def capture(**kwargs):
+            plan.capture(grouped=opts.grouped, exact=opts.exact, project_last=not opts.dynamic, **kwargs)
+
+        def replay():
+            plan.replay()
+            if opts.dynamic:
+                net.tail.project(plan.final, 1, out=plan.logits, last_indices=[rows - 1])
+            ttnn.synchronize_device(mesh)
+
         try:
             print("capturing", rows, flush=True)
-            plan.capture(grouped=opts.grouped, exact=opts.exact)
+            capture()
             times = []
             for _ in range(5):
                 t0 = perf_counter()
-                plan.replay()
-                ttnn.synchronize_device(mesh)
+                replay()
                 times.append(perf_counter() - t0)
             torch.testing.assert_close(last, net.tail.to_host(plan.logits), atol=0, rtol=0)
             print("traced", rows, "seconds", median(times), "FPU", floor / median(times), "trials", times)
@@ -138,12 +148,11 @@ def point(net, cache, rows, opts):
             parts = {}
             for stage in t:
                 try:
-                    plan.capture(grouped=opts.grouped, exact=opts.exact, profile=stage)
+                    capture(profile=stage)
                     samples = []
                     for _ in range(3):
                         start = perf_counter()
-                        plan.replay()
-                        ttnn.synchronize_device(mesh)
+                        replay()
                         samples.append(perf_counter() - start)
                     torch.testing.assert_close(last, net.tail.to_host(plan.logits), atol=0, rtol=0)
                     parts[stage] = median(samples) - base
@@ -162,6 +171,7 @@ if __name__ == "__main__":
     mode.add_argument("--grouped", action="store_true")
     mode.add_argument("--exact", action="store_true")
     p.add_argument("--trace", action="store_true")
+    p.add_argument("--dynamic", action="store_true")
     p.add_argument("--parts", action="store_true")
     p.add_argument("--scaled", action="store_true")
     p.add_argument(
