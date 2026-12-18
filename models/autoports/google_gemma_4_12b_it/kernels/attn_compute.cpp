@@ -131,39 +131,45 @@ void h_phase(uint32_t kind) {
         cb_pop_front(CB_RS, 1);
         return;
     }
-    // xw = x * w ; xn = xw * rs
+    // xn = (x * rs) * w in one pass; tiles that RoPE rotates go to XN, the others straight to the output
+    const uint32_t out = kind == HK_Q ? CB_QT : CB_KOUT;
     cb_wait_front(CB_NW, HDT);
-    reconfig_data_format(CB_HX, CB_NW);
-    pack_reconfig_data_format(CB_SQ);
-    mul_init(CB_HX, CB_NW, false);
-    cb_reserve_back(CB_SQ, HDT);
-    for (uint32_t dt = 0; dt < HDT; ++dt) {
-        acq();
-        mul_tiles(CB_HX, CB_NW, dt, dt, 0);
-        rel_pack(1, CB_SQ);
-    }
-    cb_push_back(CB_SQ, HDT);
-    cb_wait_front(CB_SQ, HDT);
-    reconfig_data_format(CB_SQ, CB_RS);
-    pack_reconfig_data_format(CB_XN);
-    mul_bcast_cols_init(CB_SQ, CB_RS);
     cb_reserve_back(CB_XN, HDT);
-    for (uint32_t dt = 0; dt < HDT; ++dt) {
+    cb_reserve_back(out, HDT);
+    constexpr uint32_t G2 = 2;  // tiles per acquire (fp32 dest holds 4: 2 data + 2 weight)
+    for (uint32_t d0 = 0; d0 < HDT; d0 += G2) {
+        const bool rot = (d0 % HALF) < NRT;  // NRT and HALF are even: a pair is all rotated or all not
         acq();
-        mul_tiles_bcast_cols(CB_SQ, CB_RS, dt, 0, 0);
-        rel_pack(1, CB_XN);
+        reconfig_data_format(CB_HX, CB_RS);
+        mul_bcast_cols_init(CB_HX, CB_RS);
+        for (uint32_t d = 0; d < G2; ++d) {
+            mul_tiles_bcast_cols(CB_HX, CB_RS, d0 + d, 0, d);
+        }
+        reconfig_data_format_srca(CB_NW);
+        copy_init(CB_NW);
+        for (uint32_t d = 0; d < G2; ++d) {
+            copy_tile(CB_NW, d0 + d, G2 + d);
+        }
+        mul_binary_tile_init();
+        for (uint32_t d = 0; d < G2; ++d) {
+            mul_binary_tile(d, G2 + d, d);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(rot ? CB_XN : out);
+        for (uint32_t d = 0; d < G2; ++d) {
+            pack_tile<true>(d, rot ? CB_XN : out, d0 + d);
+        }
+        tile_regs_release();
     }
     cb_push_back(CB_XN, HDT);
-    cb_pop_front(CB_SQ, HDT);
     cb_pop_front(CB_HX, HDT);
     cb_pop_front(CB_RS, 1);
     cb_pop_front(CB_NW, HDT);
 
     // RoPE: out[t] = a*cos - b*sin ; out[t+HALF] = b*cos + a*sin  (a = xn[t], b = xn[t+HALF]), t < NRT
-    const uint32_t out = kind == HK_Q ? CB_QT : CB_KOUT;
     cb_wait_front(CB_XN, HDT);
     cb_wait_front(CB_COS, 2 * NRT);
-    cb_reserve_back(out, HDT);
     pack_reconfig_data_format(out);
     for (uint32_t t = 0; t < NRT; ++t) {
         acq();
@@ -182,21 +188,6 @@ void h_phase(uint32_t kind) {
         pack_tile<true>(0, out, t);
         pack_tile<true>(2, out, t + HALF);
         tile_regs_release();
-    }
-    if constexpr (NRT < HALF) {
-        reconfig_data_format_srca(CB_XN);
-        copy_init(CB_XN);
-        for (uint32_t t = 0; t < HDT; ++t) {
-            if ((t % HALF) < NRT) {
-                continue;
-            }
-            acq();
-            copy_tile(CB_XN, t, 0);
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile<true>(0, out, t);
-            tile_regs_release();
-        }
     }
     cb_push_back(out, HDT);
     cb_pop_front(CB_XN, HDT);
@@ -222,6 +213,19 @@ void chunk_phase(uint32_t np) {
         for (uint32_t c = 0; c < nch; ++c) {
             const bool first = c == 0;
             const bool masked = (first && mfirst) || (c == nch - 1 && mlast);
+#ifdef ATTN_ABLATE_MATH
+            if (!first) {  // ablation (timing only): consume the chunk without computing it
+                cb_wait_front(CB_K, CT);
+                cb_pop_front(CB_K, CT);
+                cb_wait_front(CB_V, CT);
+                cb_pop_front(CB_V, CT);
+                if (masked) {
+                    cb_wait_front(CB_MASK, KB);
+                    cb_pop_front(CB_MASK, KB);
+                }
+                continue;
+            }
+#endif
             // S = Q K^T (+ mask)
             cb_wait_front(CB_K, CT);
             cb_reserve_back(CB_S, KB);

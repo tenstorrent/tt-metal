@@ -396,6 +396,8 @@ class AttnStage:
             defines = [("ATTN_ROLE_" + r, "1")] if r != "C" else []
             if approx and r != "H":
                 defines.append(("ATTN_EXP_APPROX", "1"))
+            if os.environ.get("ATTN_ABLATE_MATH") == "1":
+                defines.append(("ATTN_ABLATE_MATH", "1"))
             common = dict(
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=rcrs,
