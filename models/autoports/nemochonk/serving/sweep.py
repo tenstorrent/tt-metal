@@ -29,6 +29,9 @@ def settings(parser, *, users=1, context=None):
     parser.add_argument("--chunk", type=int, default=128)
     ring_option(parser)
     sampling_options(parser)
+    parser.add_argument(
+        "--no-parser-cache", action="store_true", help="Rebuild Mistral special-token regexes per parser"
+    )
     interleave_options(parser)
     service_options(parser)
     parser.add_argument("--ready-timeout", type=int, default=1800)
@@ -36,6 +39,8 @@ def settings(parser, *, users=1, context=None):
 
 def flags(args):
     result = []
+    if getattr(args, "no_parser_cache", False):
+        result.append("--no-parser-cache")
     if getattr(args, "prefill_4096", False):
         result.append("--prefill-4096")
     if getattr(args, "interleave", None) is not None:

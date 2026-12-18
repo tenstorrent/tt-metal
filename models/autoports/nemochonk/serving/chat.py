@@ -51,10 +51,40 @@ def unconstrained(request):
     )
 
 
-def install():
+def cache_drop_info(engine, mistral_config, tokenizer_type):
+    """Reuse only the fixed token map and immutable lexer shape of the pinned Mistral parser."""
+    build = engine._build_drop_info
+    if getattr(build, "_nemochonk", False):
+        return
+    cached = None
+
+    @wraps(build)
+    def lookup(config, tokenizer):
+        nonlocal cached
+        if config is not mistral_config or not isinstance(tokenizer, tokenizer_type):
+            return build(config, tokenizer)
+        # The pinned tokenizer has fixed special strings and IDs. Replacing the
+        # tokenizer must cause a miss even when its underlying model is the same.
+        entry = cached
+        if entry is None or entry[0] is not tokenizer:
+            entry = tokenizer, build(config, tokenizer)
+            cached = entry
+        return entry[1]
+
+    lookup._nemochonk = True
+    engine._build_drop_info = lookup
+
+
+def install(*, parser_cache=True):
     # Only this launcher process changes. No on-disk package edits.
     from mistral_common.guidance.grammar_factory import GrammarFactory
     from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
     from vllm.parser.mistral import MistralParser
 
     patch_parser(MistralParser, ChatCompletionRequest, GrammarFactory)
+    if parser_cache:
+        from vllm.parser.engine import streaming_parser_engine
+        from vllm.parser.mistral import mistral_config
+        from vllm.tokenizers.mistral import MistralTokenizer
+
+        cache_drop_info(streaming_parser_engine, mistral_config(reasoning_encoding="special_token"), MistralTokenizer)

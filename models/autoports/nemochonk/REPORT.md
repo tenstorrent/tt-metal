@@ -1,4 +1,4 @@
-Current item: Reduce fused MoE decision broadcast latency | Started 2026-12-18T11:37:22Z | Next: Check preemption, prompt feed and server throughput | B1 32768 decode DRAM utilization: 67.246% forward, 67.092% with sampling (seeded KV)
+Current item: Fix explicit token logprobs and repeated parser construction | Started 2026-12-18T11:39:34Z | Next: Profile prompt expert overlap and DRAM stalls | B1 32768 decode DRAM utilization: 67.246% forward, 67.092% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -561,3 +561,7 @@ $995.6679 API-equivalent · 1,842,710,485 tokens
 11:37 UTC. 1797593596 half-index and half-attention exact on captured probes. At 8192/16384/32384 keys score medians 170/322/620 µs vs 169/322/620 control, attention 571/568/621 vs 565/576/623. No gain. 1797593639 B16 credits exact 27/27. Keep W1/W2 3/3 at 577.775 µs vs 3/2 579, 3/4 581, 3/6 592, 3/8 599, 3/10 611, 2/3 582, 2/6 594, 4/4 584.
 
 1797593620 B1 critical path L5/L27/L61 at 17, schedule 7 → 3211271 125.10 → 119.30 µs. Rank-max averages after router start in µs. Shortcut ready 22.2, all gates 35.7, selection 50.5, activation pairs 71.2/77.2/84.1/87.1/89.4. W2 notified 51.8, read IDs 53.1, weights 91.2. W1 notified 55.2, read IDs 58.1, weights 87.5. W2 output ready 93.7, normalized 99.5, expanded 102.8 then residual and program boundary. Estimate 0.15 h to reduce up to 4.7 µs of broadcast delay by sharing semaphores and delegating notification, expected 2.5 µs/layer or 70 µs B1.
+
+11:39 UTC. CPU suite passed 104 + 7. GDP prompt 1797593671 T2048 2322.56 µs and 1797593706 T4096 4377.80 µs, all identical including partial and empty continuations. 1797593833 isolated L0 million-token carry final state relative L2 0.002904, history 0.002098, worst head 0.005155. 1797593781 at 524288/1048064 raising multicast threshold from 32768 to 131072 reduced long DSA body time 38.93/71.81 → 32.71/49.94 µs per token on synthetic regional probes. Qualify with real traces.
+
+1797593854 explicit ID logprobs probe returns HTTP 500 list index out of range. Estimate 0.35 h to identify and fix. Separate GPQA admission profile found 98% CPU cost in repeated drop regex compilation during parser construction. Per launch cache by config and tokenizer identity. One exact ten-request CPU replay fell from 1023 ms to 40 ms cold and 3.5 ms hot, with stream parity checks. Expected mean TTFT reduction ~0.49 s on ten concurrent chat requests pending live rerun.

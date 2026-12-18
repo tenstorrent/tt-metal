@@ -8,6 +8,55 @@ import tempfile
 from .launch import BASE, DEFAULT_PATH
 
 
+def check_parser_cache(tokenizer):
+    from copy import copy
+
+    from vllm.parser.engine import streaming_parser_engine as engine
+    from vllm.parser.mistral import MistralParser, mistral_config
+
+    from .chat import install
+
+    build = engine._build_drop_info
+    config = mistral_config(reasoning_encoding="special_token")
+    install(parser_cache=False)
+    assert engine._build_drop_info is build
+
+    def feed(parser, chunks):
+        return [parser._engine.feed(text, ids) for text, ids in chunks] + [parser._engine.finish()]
+
+    # Use both token IDs and split literal tokens. Mix plain and reasoning
+    # streams through fresh parser objects, with a partial token in one lexer.
+    baseline = MistralParser(tokenizer)
+    drops = build(config, tokenizer)
+    vocab = tokenizer.get_vocab()
+    special = next(text for text in tokenizer.all_special_tokens if vocab.get(text) in drops.extra_token_ids)
+    parts = [
+        ("[THINK]", [vocab["[THINK]"]]),
+        ("reasoning", []),
+        ("[/THINK]", [vocab["[/THINK]"]]),
+        (special, [vocab[special]]),
+        ("response", []),
+    ]
+    plain = [("text", []), (special[:2], []), (special[2:], []), (" end", [])]
+    reference = feed(baseline, parts)
+    other = feed(MistralParser(tokenizer), plain)
+    assert any(e.value == "reasoning" for events in reference for e in events)
+    install()
+    lookup = engine._build_drop_info
+    install()
+    assert lookup is engine._build_drop_info and lookup is not build
+    first, second = MistralParser(tokenizer), MistralParser(tokenizer)
+    assert first._engine._lexer is not second._engine._lexer
+    assert first._engine._lexer._shape is second._engine._lexer._shape
+    observed = [second._engine.feed(*part) for part in plain[:2]]
+    assert feed(first, parts) == reference
+    assert observed + feed(second, plain[2:]) == other
+    assert lookup(config, tokenizer) is lookup(config, tokenizer)
+    assert lookup(config, copy(tokenizer)) is not lookup(config, tokenizer)
+    alternate = mistral_config(reasoning_encoding="text")
+    assert lookup(alternate, tokenizer) is not lookup(alternate, tokenizer)
+
+
 def check():
     # No plugin entry points or device API imports for this host-side compatibility probe.
     os.environ.update(VLLM_PLUGINS="", PYTHONDONTWRITEBYTECODE="1", VLLM_NO_USAGE_STATS="1")
@@ -15,8 +64,6 @@ def check():
     from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
     from vllm.parser.mistral import MistralParser
     from vllm.tokenizers.mistral import MistralTokenizer
-
-    from .chat import install
 
     tokenizer = MistralTokenizer.from_pretrained(str(DEFAULT_PATH))
     parser = MistralParser(tokenizer)
@@ -30,8 +77,7 @@ def check():
     strict = [dict(type="function", function=dict(**function, strict=True))]
     text = tokenizer.apply_chat_template(messages, reasoning_effort="max")
     tool = tokenizer.apply_chat_template(messages, tools=auto, reasoning_effort="max")
-    install()
-    install()
+    check_parser_cache(tokenizer)
     assert text == tokenizer.apply_chat_template(messages, reasoning_effort="max")
     assert tool == tokenizer.apply_chat_template(messages, tools=auto, reasoning_effort="max")
     assert text != tool

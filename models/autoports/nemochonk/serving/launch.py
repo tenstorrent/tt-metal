@@ -72,6 +72,9 @@ def options(argv=None):
     parser.add_argument("--chunk", type=int, default=2048)
     ring_option(parser)
     sampling_options(parser)
+    parser.add_argument(
+        "--no-parser-cache", action="store_true", help="Rebuild Mistral special-token regexes per parser"
+    )
     interleave_options(parser)
     prefix_features(parser, served=True)
     parser.add_argument("--no-prefix-prompt-only", action="store_true", help=argparse.SUPPRESS)
@@ -272,7 +275,7 @@ if __name__ == "__main__":
 
             from .chat import install
 
-            install()
+            install(parser_cache=not opt.no_parser_cache)
             if opt.log_token_ids or opt.log_replies:
                 from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
 

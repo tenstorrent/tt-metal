@@ -61,6 +61,12 @@ class TestDispatch(unittest.TestCase):
                         budget,
                     )
 
+    def test_parser_cache_switch(self):
+        parser = argparse.ArgumentParser()
+        settings(parser, users=4, context=8192)
+        for switches in ([], ["--no-parser-cache"]):
+            self.assertEqual(options(flags(parser.parse_args(switches))).no_parser_cache, bool(switches))
+
     def test_prefill_sampling_policy(self):
         for switch, active in (([], True), (["--device-prefill"], True), (["--no-device-prefill"], False)):
             for policy in ("host", "auto"):
