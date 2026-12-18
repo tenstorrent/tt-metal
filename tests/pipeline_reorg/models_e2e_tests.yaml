@@ -1678,7 +1678,7 @@
 - name: TT-DiT Wan2.2-T2V-A14B multihost quad e2e tests
   cmd: |
     export HF_HUB_OFFLINE=1
-    export NO_PROMPT=1 TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0 TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=120000 TT_DIT_CACHE_DIR="$HOME/.cache/tt-dit"
+    export NO_PROMPT=1 TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0 TT_DIT_CACHE_DIR="$HOME/.cache/tt-dit"
     export VBENCH_CACHE_DIR=/mnt/weka/model-weights/video/vbench TORCH_HOME=/mnt/weka/model-weights/video/vbench/torch_hub
     export HF_HOME=/mnt/weka/model-weights/video/huggingface
     export TT_DIT_LOCAL_WEIGHTS_ROOT=/mnt/weka/model-weights/video
@@ -1718,7 +1718,7 @@
 - name: TT-DiT Wan2.2-T2V-A14B multihost quad perf tests
   cmd: |
     export HF_HUB_OFFLINE=1
-    export NO_PROMPT=1 TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0 TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=120000 TT_DIT_CACHE_DIR="$HOME/.cache/tt-dit"
+    export NO_PROMPT=1 TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0 TT_DIT_CACHE_DIR="$HOME/.cache/tt-dit"
     export VBENCH_CACHE_DIR=/mnt/weka/model-weights/video/vbench TORCH_HOME=/mnt/weka/model-weights/video/vbench/torch_hub
     export HF_HOME=/mnt/weka/model-weights/video/huggingface
     export TT_DIT_LOCAL_WEIGHTS_ROOT=/mnt/weka/model-weights/video
@@ -1759,7 +1759,7 @@
 - name: TT-DiT Wan2.2-I2V-A14B multihost quad e2e tests
   cmd: |
     export HF_HUB_OFFLINE=1
-    export NO_PROMPT=1 TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0 TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=120000 TT_DIT_CACHE_DIR="$HOME/.cache/tt-dit"
+    export NO_PROMPT=1 TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0 TT_DIT_CACHE_DIR="$HOME/.cache/tt-dit"
     export VBENCH_CACHE_DIR=/mnt/weka/model-weights/video/vbench TORCH_HOME=/mnt/weka/model-weights/video/vbench/torch_hub
     export HF_HOME=/mnt/weka/model-weights/video/huggingface
     export TT_DIT_LOCAL_WEIGHTS_ROOT=/mnt/weka/model-weights/video
@@ -1799,7 +1799,7 @@
 - name: TT-DiT Wan2.2-I2V-A14B multihost quad perf tests
   cmd: |
     export HF_HUB_OFFLINE=1
-    export NO_PROMPT=1 TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0 TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=120000 TT_DIT_CACHE_DIR="$HOME/.cache/tt-dit"
+    export NO_PROMPT=1 TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0 TT_DIT_CACHE_DIR="$HOME/.cache/tt-dit"
     export VBENCH_CACHE_DIR=/mnt/weka/model-weights/video/vbench TORCH_HOME=/mnt/weka/model-weights/video/vbench/torch_hub
     export HF_HOME=/mnt/weka/model-weights/video/huggingface
     export TT_DIT_LOCAL_WEIGHTS_ROOT=/mnt/weka/model-weights/video

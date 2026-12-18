@@ -2073,7 +2073,7 @@
     export TT_METAL_WATCHER=30 TT_METAL_WATCHER_APPEND=1
     export TT_METAL_WATCHER_NOINLINE=1 TT_METAL_WATCHER_DISABLE_ETH=1
     export HF_HUB_OFFLINE=1
-    export NO_PROMPT=1 TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0 TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=120000
+    export NO_PROMPT=1 TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0
     export HF_HOME=/mnt/weka/model-weights/video/huggingface
     export TT_DIT_LOCAL_WEIGHTS_ROOT=/mnt/weka/model-weights/video
     MGD="${TT_METAL_HOME}/tt_metal/fabric/mesh_graph_descriptors/32x4_quad_bh_galaxy_torus_xy_graph_descriptor.textproto"

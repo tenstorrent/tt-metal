@@ -1391,6 +1391,7 @@ class TtPrefillRuntime:
         controller = self._controller
         assert controller is not None, "capture_trace(): compile() must run first (prepares the trace)"
         n = self.config.forward_chunks
+        self._warm_in_capture_l1(kv_caches)
         if self._trace_d2h_service is not None:
             warm = self._forward_traced(kv_caches)
             if warm is not None and warm is not self._send_warmup_activation:
@@ -1799,6 +1800,23 @@ class TtPrefillRuntime:
             ttnn.synchronize_device(self.mesh_device)
         finally:
             self._set_full_layers_dispatch(False)
+
+    def _warm_in_capture_l1(self, kv_caches: MlaKvCaches) -> None:
+        """Repeats compile()'s packed warm passes in the L1 the captures run in. The sockets the driver builds after
+        compile() hold worker-core L1 (a first rank's H2D metadata grows with ``media_max_refs``), and sparse_sdpa's
+        program depends on the free L1, so a forward warmed only in compile() can miss the program cache in its
+        capture. Without the D2H service, as in compile(): these passes send no ack record."""
+        d2h_service, self._trace_d2h_service = self._trace_d2h_service, None
+        try:
+            self._warm_dispatching(kv_caches)
+            for real in self._real_counts_with_empty_tail():
+                self._forward_traced_with_empty_tail(kv_caches, real, capture=False)
+            warm = self._forward_traced(kv_caches)
+            if warm is not None and warm is not self._send_warmup_activation:
+                ttnn.deallocate(warm)
+            ttnn.synchronize_device(self.mesh_device)
+        finally:
+            self._trace_d2h_service = d2h_service
 
     def _capture_into(self, controller: SubDeviceTraceController, forward):
         """Captures `forward()` into `controller`, made the model's; returns what it returns."""
