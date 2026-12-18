@@ -256,3 +256,9 @@
   continuations) compile 0 programs (was 25–137 each). Warm-up ctx 4096: 2426 programs, 244 s cold. test_prefill on
   the new default: KL mean 0.063 / p95 0.290 / top-1 0.948 (base 0.074 / 0.306 / 0.929), same-Tp bit-exact.
   Cost: T=128 0.268 → 0.290 s, T=4096 2.460 → 2.478 s. Unaligned starts (p0 % 64) take the old path, counted.
+- 15:45 decode accuracy on HEAD (full acc_text; harness): all bounds met. B=1 free:128 KL 0.043 / p95 0.106 /
+  top-1 95.4 % (assistant 0.0082 / 97.2 %), free:1024 0.0128 / 97.4 %, free:0 0.064 / 0.244 / 93.8 %, forced:0
+  0.0025 / 98.6 %. B=32 (stride 16, 32 slots): forced pooled 0.0029 / 98.5 %, free 0.028 / 96.1 %, every slot in
+  bounds. Traced decode (ACC_TRACE=1) = untraced to all printed digits. **Long context defect:** 32K prefill (chunks
+  of 4096, as served; last-position logits match fp32, KL 5e-5) then decode: KL 1.78, top-1 67 %, flat from the first
+  step → decode/handoff above 2048 broken; being localized (fp32 reference at 32K took 0.41 h CPU).
