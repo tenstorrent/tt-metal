@@ -39,7 +39,8 @@ inline void cache(const Parameters& p) {
         in.pop_front(6);
     }
 }
-inline void attention(const Parameters& p, const QueryTask& t, Meter& meter) {
+// Keep query computation out of the outer loop to avoid GCC vector stack spills.
+__attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t, Meter& meter) {
     DataflowBuffer data(q_input), q(query), r(rel_query), projected(bias), mask(masks), tmp(staging), result(gated);
     data.wait_front(11);
     q.reserve_back(4);
