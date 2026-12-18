@@ -39,6 +39,7 @@ class Prompt:
     planner = None
     feed = 0
     packed_shared = None
+    shared_ahead = 0
     w1_pieces = None
     split_shared = False
     stage_shared = None
@@ -157,6 +158,8 @@ class Prompt:
             self.packed_shared = pieces
         if self.w1_pieces is None:
             self.w1_pieces = 4 if pieces else 0
+        if self.shared_ahead:
+            assert self.shared_ahead in (1, 2, 3) and self.packed_shared and self.stage_shared and not self.split_shared
         if self.packed_shared:
             assert self.l1 and self.paired_shared and not self.share_tiles and not Pipeline.shared_network
         if self.split_shared == 2:
@@ -271,6 +274,9 @@ class Prompt:
             assert Pipeline.prompt_activation and self.paired_shared == 2
             for k in ks:
                 k.defines = [*k.defines, ("NEMO_W1_PIECES", str(self.w1_pieces))]
+        if self.shared_ahead:
+            writer = ks[1]
+            writer.defines = [*writer.defines, ("NEMO_SHARED_AHEAD", str(self.shared_ahead))]
         if self.packed_shared:
             for k in ks:
                 k.defines = [*k.defines, ("NEMO_PACK_SHARED", "1")]

@@ -1,4 +1,4 @@
-Current item: Check protected B16 GDP with paired solves and low-reader pacing | Started 2026-12-18T15:44:40Z | Next: Bound earlier release of the final T4096 sum panels | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
+Current item: Overlap shared W2 and expansion reads with the preceding write | Started 2026-12-18T15:47:03Z | Next: Isolate prompt-dependent MoE timing by replay and workspace offsets | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1347,3 +1347,7 @@ T4096 exposure, 0.08 h. Use standalone timing-only suppression on actual 4096-ro
 1797608546 690556a00e BFP8_B input-aligned two-phase T4096 saved 46/71 µs for L5/27 vs the same layout in four phases. Predicted only ~13 ms across a 32K prefill. Leave that branch experimental while timing split weights.
 
 15:45 UTC. 1797608608 f11cd49c04 reverse-NoC reads at queues 4/6/8 exact but 157.617/156.299/152.366 µs. Keep same NoC. Protected B16 estimate 0.13 h. Schedule 32/33 retains paired delayed-state publication with optional W2 pacing and 96/97 adds paired solve. Recover the 6–7 µs observed for each of the independent delayed publication and solve changes before selecting a protected GDP path. Original BFP8_B stripe layout unaffected.
+
+15:47 UTC. 1797608622 f11cd49c04 second directed T4096 trial confirmed the regression. T32768 4.91665 s. GDP 1.02954 vs 1.10010 s, MoE 2.77032 vs 2.59706 s. All 11 last logits and suffix tensors bit-identical to 1797607711. Both directed runs used 147456 more DRAM bytes per chip, including 18432 bytes/bank of contiguous space, than either control. Test the same operators with shared workspace and fixed allocation. 1797608730 c3083cee13 B1 projection depth/credit test all exact, C32768 4/0 136.262 µs, 6/4 134.228, 8/0 135.022. Max ~16 µs across eight layers before interacting with the rest of the step.
+
+Shared projection preread estimate 0.13 h. 1797608368 L5 shared W2 took 1836 µs vs 1165 FPU, expansion ~250 µs per 256 tokens vs ~73 FPU. Hide 197–340 µs W2 and 146–255 µs expansion read delay by fetching into CB25 before draining stores. Most of the gain could be hidden until lane 0 gets fewer expert groups. CPU check covered 24 schedules, no storage growth. Probe paired.

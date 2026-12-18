@@ -172,3 +172,72 @@ stream caches for this control. Lower-pass partition checks on this
 layout now use the same 0,2 stride as split operands. The CPU mock
 checked ordinary contiguous projection access and 513 expert groups
 per role. Estimated 0.04 agent h, actual 0.03 through CPU checks.
+
+## Paired controls and occupancy
+
+1797607845 compared complete reinitialization against source-only
+switches at four phases. All 10 L5/27 snapshots matched. At 4096 rows
+the two layers took 12327.7→12316.8 and 12480.5→12575.1 µs respectively.
+1797608368 compared both source schedules at four and two phases on
+128, 2048 and 4096 rows, again with every snapshot equal. With two phases
+the source-only switch gave 9970.0→9943.0 and 10086.9→10052.2 µs at 4096,
+roughly 7 ms projected at 32K. Keep full initialization as control.
+
+1797608546 used the original input groups with a single BFP8_B stream.
+All eight two-phase checks matched four-phase snapshots exactly.
+
+| Rows | L5 four → two, µs | L27 four → two, µs |
+| --- | --- | --- |
+| 128 | 2046.9 → 2016.9 | 1266.9 → 1259.4 |
+| 512 | 2976.0 → 2966.7 | 2519.3 → 2476.4 |
+| 2048 | 5821.6 → 5790.3 | 5823.8 → 5761.4 |
+| 4096 | 10197.0 → 10151.3 | 10289.8 → 10218.8 |
+
+At 4096 the 24 W1 workers process ~1542 groups over three independent
+lanes, one worker per bank on each lane. W2 mirrors that distribution.
+HiFi4 gives a 2.63 ms FPU floor on the heaviest of the three streams,
+also 2.63 ms for two phases of each split operand. Physical DRAM floors
+for both matrices together are 5.03 ms for BFP8_B or 4.14 ms split.
+1797605650 on BFP8_B measured 14.35 µs/group on primary W1 including
+3.12 µs gathering, 10.04 µs waiting for the result, 1.16 µs sending.
+Primary W2 overlapped 6.73 µs of input reordering with math but also
+needed 4.36 µs gathering and 2.08 µs sending. Removing arithmetic alone
+has little impact while the other path sets the group interval.
+
+In 1797607945 BFP8_B, W2 lanes finished at 9574 / 9570 / 9723 µs on L5
+with six groups on lane zero per five on each other lane. The same
+distribution for two-phase split operands in 1797608368 finished at
+9288 / 8336 / 8489 µs on L5 and 9445 / 8396 / 8599 µs on L27. Accounting
+for planner release around 1790 µs, equal-duration lanes would need only
+6–7% extra work on lane zero. Test balance 9, 16 and 0 against 5.
+Independent lane slopes predict 500–600 µs of removable skew. Later
+readout work and additional bank contention reduce the expected gain
+to 100–300 µs/layer or 22–67 ms per 32K. This estimate excludes loading.
+Paired timing review and lane analysis estimated 0.06 agent h, actual 0.06.
+
+## Shared projection lookahead
+
+1797608368 L5 with split operands and two phases finished shared W1,
+W2 and expansion at 3440, 5371 and 9687 µs. The 1835.7 µs from W2
+entry to exit exceeds its 1165 µs FPU floor. Each of 16 workers loads
+32×2048 bytes per stripe, at least 1.52 µs on the 43.2 GB/s worker port
+or 2.05 µs per stripe on the 512 GB/s DRAM bus at simultaneous demand.
+There are 127 W2 stripe transitions and 96 expansion transitions within
+128-row panels. Up to ~260 and ~197 µs of peak-bandwidth transfers
+respectively can overlap the preceding stripe's math or output.
+Additional contention and final expert stalls limit the net saving,
+estimated 50–150 µs/layer if the lanes are sufficiently balanced.
+
+The optional `--shared-ahead 0 1 2 3` control in tt.moe.prompt.check
+compares the original schedule against W2 only, expansion only and
+both, respectively, using 2048 or 4096 rows, staged W1 and packed
+shared outputs. CB25 can be reused after tilize pops its 32 tiles.
+CB30 can hold both packed triplets while the next read is pending.
+W2 only starts after all W1 inputs are ready. Expansion never crosses
+a normalization panel before that panel's semaphore. The CPU check
+compiled the transfer loop against mock NoC and CB functions for
+24 size, schedule and window combinations, checking every row was
+read exactly once in order, within the release boundary and at most
+one stripe ahead. No additional CB storage. Estimated 0.13 agent h,
+actual 0.06 through CPU validation and publication. Hardware replay
+and timing remain prerequisites to enabling this path.

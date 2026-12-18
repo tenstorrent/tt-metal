@@ -293,6 +293,14 @@ def main():
     )
     p.add_argument("--sum-ahead", type=int, nargs="+", choices=range(4), default=[Prompt.sum_ahead])
     p.add_argument("--w1-pieces", type=int, nargs="+", choices=(0, 1, 2, 4), default=[Prompt.w1_pieces])
+    p.add_argument(
+        "--shared-ahead",
+        type=int,
+        nargs="+",
+        choices=range(4),
+        default=[Prompt.shared_ahead],
+        help="Prefetch packed shared W2 (1), expansion (2), or both (3), with 0 as the comparison",
+    )
     p.add_argument("--packed-shared", type=int, nargs="+", choices=(0, 1), default=[Prompt.packed_shared])
     p.add_argument("--split-shared", type=int, nargs="+", choices=(0, 1, 2), default=[int(Prompt.split_shared)])
     p.add_argument("--pipeline-input", type=int, nargs="+", choices=(0, 1), default=[Prompt.pipeline_input])
@@ -335,6 +343,8 @@ def main():
     p.add_argument("--l1-projection", action="store_true", default=Prompt.l1_projection)
     p.add_argument("--window", type=int, choices=(64, 128, 256), default=Prompt.window)
     a = p.parse_args()
+    if any(a.shared_ahead) and (a.shared_ahead[0] or set(a.rows) - {2048, 4096} or a.compare_prompt):
+        p.error("Use --shared-ahead 0 1 2 3 with packed shared projections at 2048 or 4096 rows")
     reduced = min(a.phases) < 4
     if a.phases[0] != 4 or (reduced and not (a.dual or a.input_groups)):
         p.error("Use --input-groups or --dual with --phases 4 3 2 for paired checks against HiFi4")
@@ -392,6 +402,7 @@ def main():
                     sum_ahead,
                     w1_pieces,
                     packed_shared,
+                    shared_ahead,
                     split_shared,
                     stage_shared,
                     pipeline_input,
@@ -428,6 +439,7 @@ def main():
                     a.sum_ahead,
                     a.w1_pieces,
                     a.packed_shared,
+                    a.shared_ahead,
                     a.split_shared,
                     a.stage_shared,
                     a.pipeline_input,
@@ -486,6 +498,8 @@ def main():
                     print("W1 pieces", w1_pieces, flush=True)
                     Prompt.packed_shared = None if packed_shared is None else bool(packed_shared)
                     print("packed shared", packed_shared, flush=True)
+                    Prompt.shared_ahead = shared_ahead
+                    print("shared ahead", shared_ahead, flush=True)
                     Prompt.split_shared = split_shared
                     print("split shared", split_shared, flush=True)
                     Prompt.pipeline_input = pipeline_input

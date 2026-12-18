@@ -345,18 +345,37 @@ void run() {
                 collect(start, index);
 #endif
 #else
-                for (uint32_t b = 0; b < blocks; ++b) {
-                    for (uint32_t s = 0; s < stripes; ++s) {
-                        cb_reserve_back(25, 32);
-                        uint32_t tile = get_write_ptr(25);
-                        for (uint32_t r = 0; r < 32 && start + b * 32 + r < batch; ++r) {
-                            auto src = x.get_noc_addr(start + b * 32 + r) + s * 2048;
-                            noc_async_read_one_packet(src, tile + r * 2048, 2048);
+                auto load_stripe = [&](uint32_t source) {
+                    for (uint32_t b = 0; b < blocks; ++b) {
+                        for (uint32_t s = 0; s < stripes; ++s) {
+                            cb_reserve_back(25, 32);
+                            uint32_t tile = get_write_ptr(25);
+                            for (uint32_t r = 0; r < 32 && source + b * 32 + r < batch; ++r) {
+                                auto src = x.get_noc_addr(source + b * 32 + r) + s * 2048;
+                                noc_async_read_one_packet(src, tile + r * 2048, 2048);
+                            }
+                            noc_async_read_barrier();
+                            cb_push_back(25, 32);
                         }
-                        noc_async_read_barrier();
-                        cb_push_back(25, 32);
                     }
+                };
+#ifdef NEMO_SHARED_AHEAD
+                static_assert(role == 0 && blocks == 1 && shared_pairs == 2);
+                // CB25 is free once tilize has consumed this stripe. CB30
+                // can hold all six W2 or expansion outputs while the next
+                // read runs. Never prefetch across a normalization fence.
+                const uint32_t panel_rows = pass == 1 ? batch : NEMO_MOE_WINDOW;
+                const bool ahead = (pass & NEMO_SHARED_AHEAD) != 0;
+                if (!ahead || start % panel_rows == 0) {
+                    load_stripe(start);
                 }
+                const auto next = start + 32;
+                if (ahead && next < batch && next % panel_rows) {
+                    load_stripe(next);
+                }
+#else
+                load_stripe(start);
+#endif
 #endif
             }
 #ifdef NEMO_DIAGONALS
