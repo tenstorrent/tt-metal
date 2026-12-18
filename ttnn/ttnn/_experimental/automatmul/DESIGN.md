@@ -14008,6 +14008,29 @@ cases, nat15_cmp.py forced-config ABBA and stamp mode, nat15_zsum.py zone summar
   fix merged the exclusion is removed: these calls run GATHER natively again.
 - A / B hooks (wrong data, measurement only): AMM_DEBUG OW_A64=0, TR_TDIM=0.
 
+### 2.76 32x16 weights: priced by their dtype, the reload by its bytes, the one-tile subblock (NAT16, 2026-12-18)
+
+- **The weight's dtype name (bug).** cost::dtype_name named the format by its tile bytes (576 B = bf4). A 32x16 bf8
+  tile is 576 B and a 32x16 bf4 tile 288 B, so every dtype-keyed table read the other format for 32x16 weights: the
+  clock contour, DUTY_K / DUTY_K_IL, the 1x1 table. 32x16 weights are now named by WeightLayout::wdtype; 32x32 tiles
+  map as before (bit-identical).
+- **The partials reload by its bytes.** The last K block reloads the fp32 partials through UnpackToDest; ISR-7 measured
+  a 2 KB bf16 partials tile RELOAD_D16_SAVE (113) cycles faster than a 4 KB fp32 one, the per-byte part of the
+  reload points. A 32x16 partials tile (fp32 2 KB, bf16 1 KB) saves that rate on its missing bytes:
+  reload_cycles(tiles, dst16, tw) = fp32 points - 113 x (4096 - its bytes) / 2048 per tile (2D, 1D, the bounds).
+  M 4096 K 4096 N 2048 bf8 HiFi2 13 x 12 1 x 4 (156 tiles) was priced 638.9 us with the 4 KB reload, measured 627.1
+  (QB2 294088); priced 627.7 now.
+- **The one-tile subblock on the 32x16 matmul_block.** matmul_block on a 1 x 1 subblock runs one pair per call
+  (both tiles re-unpacked, one MOP per pair), as the row loop's 1 x 1 whose measured excess over its pair formula is
+  the 1x1 table (MEAS_cp s2 MB-1a). That excess now applies to tw 16 matmul_block 1 x 1 (max with the formula). Device:
+  QB2 1D M 512 K = N 4096 bf8 HiFi2 forced subblocks (293403 / 293725 / 294088): 1 x 1 208.1-210.0 us vs 1 x 3
+  192.7-194.7, +3.05 cycles per pair; priced +0.33 before, +4.2 now (over by about 1 per pair: a bound, not fitted).
+  32x32 matmul_block (transposed in1) keeps its price (follow-up: the same excess likely applies).
+- **Effect.** QB2 M 4096 picks the single chunk 13 x 12 1 x 4 (627.7 priced; 627.1 measured, tt 640.5) instead of
+  two chunks (second 8 x 13 ibw 16 1 x 1 transposed: 634.0 priced, 646.3 measured). M 512 2D 188.1 (measured
+  188.8-189.4), bf4 + silu 39.3 (39.6), M 1024 LoFi 142.0 (145.8; the bf8 LoFi contour now, 155.2 under the bf4 name).
+  QB2 decode moves to pcn 5 (52 cores, ibw 4; unmeasured, priced 58.2 vs pcn 3 58.3). 32x32: 0 / 332, 0 / 498.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
