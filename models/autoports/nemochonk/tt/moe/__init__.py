@@ -325,8 +325,9 @@ class MoE:
 
     single_readers = 31
     weight_vc = 0
-    # W1 prefetch, 8-tile requests and one corrected reciprocal per gate.
-    schedule = 103882759 if BFP8_W1 else 7 | (1 << 16) | (1 << 20) | (1 << 21) | (6 << 22) | (3 << 25)
+    # Two RISCs each rank 256 expert scores for the standard W1.
+    # The native W1 experiment uses a separately timed gate schedule.
+    schedule = 103882759 if BFP8_W1 else 129040391 | (1 << 31)
     batch_routing = 0
     profile_workers = False
     precise = True
