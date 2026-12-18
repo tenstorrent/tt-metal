@@ -1,4 +1,4 @@
-Current item: combine local QKV masks with four independent accumulators | started 2026-12-18 22:57:14 UTC | next: verify staged TP and diagnose remaining route drift | latest B1 32768 DRAM utilization: 50.92% real text at a92f48f87c6
+Current item: time the corrected graph at measured cache capacity | started 2026-12-18 22:58:58 UTC | next: isolate wide and narrow precision differences | latest B1 32768 DRAM utilization: 51.03% repeated pages at e4d7090b4e7 with early release, 50.92% real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -29,31 +29,31 @@ All kernel experiments in the work log are diagnostic until selected in the gene
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 22:49:06 UTC
+## Run cost at 2026-12-18 22:59:51 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$657.4286 API-equivalent · 1,226,177,529 tokens
+$673.2452 API-equivalent · 1,255,190,871 tokens
 
-7.4430 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+7.6222 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1217470546 | 1207772430 | 0 | 2386810 | 1219857356 | 656.1663 | 35.7137 |
+| gpt-6.3-astra | 1246416655 | 1236514754 | 0 | 2454043 | 1248870698 | 671.9828 | 36.6643 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 1223754412 | 1213913723 | 0 | 2423117 | 1226177529 | 657.4286 | 7.4430 |
+| Total (elapsed) | 1252700521 | 1242656047 | 0 | 2490350 | 1255190871 | 673.2452 | 7.6222 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 496261453 | 492153142 | 0 | 895084 | 497156537 | 265.5311 | 7.4430 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 268919851 | 266802129 | 0 | 537493 | 269457344 | 145.1623 | 7.4085 |
+| main | 507392086 | 503205031 | 0 | 917642 | 508309728 | 271.4841 | 7.6222 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 274440338 | 272303037 | 0 | 545879 | 274986217 | 147.8548 | 7.5941 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 246262751 | 244429861 | 0 | 538951 | 246801702 | 133.9931 | 7.2478 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 254025971 | 252138251 | 0 | 557291 | 254583262 | 138.2487 | 7.4263 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 92182626 | 91390089 | 0 | 223826 | 92406452 | 51.8494 | 3.2751 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.3704 |
-| Total (elapsed) | 1223754412 | 1213913723 | 0 | 2423117 | 1226177529 | 657.4286 | 7.4430 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 96714395 | 95871226 | 0 | 241775 | 96956170 | 54.7648 | 3.4541 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.5987 |
+| Total (elapsed) | 1252700521 | 1242656047 | 0 | 2490350 | 1255190871 | 673.2452 | 7.6222 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -248,10 +248,14 @@ $657.4286 API-equivalent · 1,226,177,529 tokens
 | measure a byte per residual for the paired cache | 3162369 | 3153776 | 0 | 5422 | 3167791 | 1.5471 | 0.0165 |
 | test local partial retention with staged peer release | 7049898 | 6892097 | 0 | 16416 | 7066314 | 4.6759 | 0.0621 |
 | compare complete precision controls across packed and single-row schedules | 1736424 | 1716553 | 0 | 5726 | 1742150 | 1.0746 | 0.0236 |
-| verify high precision on prompt and independent decode branches | 2590350 | 2543318 | 0 | 7353 | 2597703 | 1.6877 | 0.0311 |
+| verify high precision on prompt and independent decode branches | 3736961 | 3682364 | 0 | 9104 | 3746065 | 2.2739 | 0.0448 |
 | bound local QKV masks and compare the merged real history trace | 118747 | 116847 | 0 | 565 | 119312 | 0.0845 | 0.0015 |
-| plan local QKV masking in the fused schedules | 55668 | 55429 | 0 | 64 | 55732 | 0.0266 | 0.0001 |
-| Total (elapsed) | 1223754412 | 1213913723 | 0 | 2423117 | 1226177529 | 657.4286 | 7.4430 |
+| plan local QKV masking in the fused schedules | 4190676 | 4142987 | 0 | 9310 | 4199986 | 2.4111 | 0.0295 |
+| reduce long QKV accumulation error with four FP32 sums | 10847672 | 10770415 | 0 | 29935 | 10877607 | 6.1236 | 0.0618 |
+| limit truncation before expert selection on narrow and wide paths | 6864762 | 6824436 | 0 | 12906 | 6877668 | 3.5686 | 0.0392 |
+| combine local QKV masks with four independent accumulators | 5169293 | 5142993 | 0 | 12726 | 5182019 | 2.7766 | 0.0304 |
+| time the corrected graph at measured cache capacity | 782763 | 777876 | 0 | 669 | 783432 | 0.3770 | 0.0047 |
+| Total (elapsed) | 1252700521 | 1242656047 | 0 | 2490350 | 1255190871 | 673.2452 | 7.6222 |
 
 <!-- /measured-costs -->
 
@@ -2383,3 +2387,16 @@ e41aad9ecf3 (0.0304 h) passed cold and mixed, randomly leased pages poisoned bef
 7a51c055251 passed the eight-plane input, output and controller validation on visits 0, 18, 23 and 47. a4228656915 (.0076 h) failed the separate unmasked half GEMM limit. All masked attention tests in the same job passed serial vs wide, B1 vs B16 and cached history. Mean gated result error vs FP32 was 2.77–3.03 × 10⁻⁶ at 128 and 512 rows with the higher precision path. The two-term WO input conversion alone is about 2.44 × 10⁻⁶. Keep the aligned mask checks. The single accumulation of 576 tiles earlier raised the output error above the local test threshold. Use four FP32 partials for the fused local version as well. Process 18 K tiles per partial, with both input terms co-resident. Allocate eight destinations using full synchronization in wide programs. During decode use the lower half of each tile for the second input term. This keeps the reduction order identical. Six offline compute builds passed. Time against the streamed diagnostic on the same fixtures and require exact cross-schedule equality before considering this for serving.
 
 a693c35a228, third WO run, 0.0044 h, 32 identical comparisons. With sharing added to the blocked strategy the 2048 projections on visits 0 and 5 took 1073.95 and 1104.29 µs vs 1049.02 and 1100.61 µs without either. Both switches stay off.
+
+### Real history at higher precision
+
+The new arithmetic controls reserve additional weight banks and an extra half-word per KV element. Their short checks alone cannot establish either working capacity or trace costs. For 524288 tokens, 5136 pages in each of eight banks include one rolling local pool and space for independent branches. A 1024-page plus 16-page reserve matches the 1M pool policy. This reduces KV and history allocation by 4096 pages vs 9232 or about 9.87 GiB per chip with two planes and the FP32 ring. Check actual free and largest contiguous DRAM after capture. Use the same unforked texts and shared prefix checks including the last row. Estimate .05 h integration, .07 h short measurement, .20 h for 32K with full products. Pause deployment changes until exact prompt and decode agreement is established.
+
+e4d7090b4e7, .0215 h device. Two-phase release trials with fixed batches and repeated history. Every full-logit comparison passed. At B1 the early release saved .0544 ms and at B16 .0377 ms at the target context, below the .281 ms isolated B16 ceiling. At 128 the savings were .0481 and .0445 ms. Forward priority alone saved only .0027 and .0286 ms at 32768, exclude it. Verify the joint version before adoption.
+
+| B | History | Baseline ms | Early release ms | Forward priority ms |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 9.9076 | 9.8595 | 9.8869 |
+| 1 | 32768 | 11.0322 | 10.9778 | 11.0295 |
+| 16 | 128 | 33.6401 | 33.5956 | 33.6349 |
+| 16 | 32768 | 47.6104 | 47.5727 | 47.5818 |

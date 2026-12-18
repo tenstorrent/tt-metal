@@ -32,13 +32,13 @@ POOL = 9232
 CHUNK = 2048
 
 
-def measure(profile, plan, tokens, pos, table):
+def measure(profile, plan, tokens, pos, table, pool=POOL):
     """Only replay the first position of a private page, preserving convolution history."""
     batch = len(tokens)
     if pos % BLOCK:
         raise ValueError("Replaying a rotating convolution state requires a fresh page")
     positions = torch.full((batch,), pos, dtype=torch.int32)
-    check_pages(table, positions, POOL)
+    check_pages(table, positions, pool)
     for item in (plan, profile):
         item.update(tokens, positions, table)
         item.execute()
@@ -74,18 +74,18 @@ def measure(profile, plan, tokens, pos, table):
     return expected
 
 
-def copy_pages(store, source, private):
+def copy_pages(store, source, private, pool=POOL):
     """Clone the last page for each independently writable continuation."""
     ids = torch.cat([source[None], private])
     assert ids.shape == (17, GROUPS) and ids.unique().numel() == ids.numel()
-    assert 0 < ids.min() and ids.max() < POOL
+    assert 0 < ids.min() and ids.max() < pool
     coords, cores = workers(GROUPS)
     for physical in store:
         raw, kv, ah, mh = physical
         stride = 512 if raw.dtype == ttnn.float32 else 256
-        tiles = kv.shape[0] // POOL * 16
-        assert tiles in (64, 128) and raw.shape[0] == 12 * POOL
-        assert ah.shape[0] == mh.shape[0] == 3 * POOL
+        tiles = kv.shape[0] // pool * 16
+        assert tiles in (64, 128) and raw.shape[0] == 12 * pool
+        assert ah.shape[0] == mh.shape[0] == 3 * pool
         addrs = [t.buffer_address() for t in physical]
         args = [(coord, [*addrs, *col.tolist(), stride, tiles]) for coord, col in zip(coords, ids.T)]
         descriptor = ttnn.ProgramDescriptor(
@@ -96,11 +96,11 @@ def copy_pages(store, source, private):
         ttnn.generic_op(list(physical), descriptor)
 
 
-def terminal(profile, plan, tokens, pos, table, restore):
+def terminal(profile, plan, tokens, pos, table, restore, pool=POOL):
     """Restore all rotating state outside each individual timed step."""
     batch = len(tokens)
     positions = torch.full((batch,), pos, dtype=torch.int32)
-    check_pages(table, positions, POOL)
+    check_pages(table, positions, pool)
     tail = plan.backbone.tail
     for item in (plan, profile):
         item.update(tokens, positions, table)
@@ -170,6 +170,11 @@ def suffix(plan, start, elapsed, result, decoder, records):
 
 
 def run(mesh, options):
+    context = options.capacity
+    pool = POOL - (CONTEXT - context) // BLOCK
+    if options.length > context:
+        raise ValueError("History length exceeds configured capacity")
+    print("capacity", context, "blocks", pool, flush=True)
     root = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts"
     text = torch.load(root / "long" / "ids.pt", weights_only=True, map_location="cpu").int()
     net = Backbone(
@@ -179,14 +184,27 @@ def run(mesh, options):
         direct=True,
         paired="INK_LOW_REL" in options.variant,
     )
-    history = History(CONTEXT, CHUNK, hybrid=True)
+    if options.qkv_planes > 1:
+        from ..tt.decoder.planes import split_qkv
+
+        split_qkv(net, Checkpoint(CHECKPOINT), options.qkv_planes, full_depth=True)
+    if options.route_planes > 1:
+        from ..tt.moe.planes import configure
+
+        configure(net, Checkpoint(CHECKPOINT), options.route_planes)
+    if options.dense_planes > 1:
+        from ..tt.controller.planes import configure as configure_dense
+
+        configure_dense(net, Checkpoint(CHECKPOINT), options.dense_planes)
+    history = History(context, CHUNK, hybrid=True)
     # Every global page is unique. Five independently leased window
     # groups rotate on the same interval as in the adapter checks.
-    order = torch.randperm(POOL - 1, generator=torch.Generator().manual_seed(4017)).int() + 1
+    order = torch.randperm(pool - 1, generator=torch.Generator().manual_seed(4017)).int() + 1
+    assert history.count + 16 * GROUPS <= pool
     private = order[history.count - 1 : history.count - 1 + 16 * GROUPS].reshape(16, GROUPS)
     history.pages = order[history.pages - 1]
     assert not torch.isin(private, history.pages).any()
-    store = [cache_pages(mesh, POOL, variant=options.variant, visit=i * GROUPS) for i in range(BUFFER_COUNT)]
+    store = [cache_pages(mesh, pool, variant=options.variant, visit=i * GROUPS) for i in range(BUFFER_COUNT)]
     cache = [store[v // GROUPS] for v in range(len(VISITS))]
 
     def pages(lo, hi):
@@ -202,10 +220,10 @@ def run(mesh, options):
         return schedule(options.variant, rows)
 
     plans = {
-        b: [Plan(net, cache, b, CONTEXT, profile=profile, variant=variant(b), hybrid=True) for profile in (False, True)]
+        b: [Plan(net, cache, b, context, profile=profile, variant=variant(b), hybrid=True) for profile in (False, True)]
         for b in (1, 16)
     }
-    seq = Sequence(net, cache, CONTEXT, variant(16), hybrid=True, widths=(128, 2048))
+    seq = Sequence(net, cache, context, variant(16), hybrid=True, widths=(128, 2048))
     out = net.tail.allocate(1, LOCAL)
     records = allocate_records(mesh, CHUNK)
     observers = {n: ChunkTrace(p, plans[1][0]) for n, p in seq.prompts.items()} if options.chunk_trace else {}
@@ -222,7 +240,7 @@ def run(mesh, options):
         print("prefix", start, start + n, elapsed, flush=True)
         if n in observers:
             observers[n].check(result, elapsed)
-        if start in (4096, 32768, CONTEXT - CHUNK):
+        if start in (4096, 32768, context - CHUNK):
             suffix(seq.prompts[n], start, elapsed, result, plans[1][0], records)
         return elapsed
 
@@ -234,12 +252,12 @@ def run(mesh, options):
         # The final page at maximum length was filled by the prefill.
         # Fork immediately before it so none of that page is visible to
         # the queries. All earlier sliding-window inputs remain resident.
-        pos = min(n, CONTEXT - BLOCK)
+        pos = min(n, context - BLOCK)
         tokens = text[(torch.arange(16) + pos) % len(text)]
         table = fork(pos)
         results = []
         for b, (normal, profile) in plans.items():
-            results.append(measure(profile, normal, tokens[:b], pos, table[:b]))
+            results.append(measure(profile, normal, tokens[:b], pos, table[:b], pool))
         torch.testing.assert_close(results[0], results[1][:1], rtol=0, atol=0)
         print("shared row exact", pos, flush=True)
         if not options.last_row:
@@ -252,14 +270,15 @@ def run(mesh, options):
         assert torch.isfinite(partial).all()
 
         def restore():
-            copy_pages(store, table[:, start // BLOCK], private)
+            copy_pages(store, table[:, start // BLOCK], private, pool)
             ttnn.synchronize_device(mesh)
 
         pos = n - 1
         tokens = text[(torch.arange(16) + pos) % len(text)]
         branches = fork(pos)
         results = [
-            terminal(profile, normal, tokens[:b], pos, branches[:b], restore) for b, (normal, profile) in plans.items()
+            terminal(profile, normal, tokens[:b], pos, branches[:b], restore, pool)
+            for b, (normal, profile) in plans.items()
         ]
         torch.testing.assert_close(results[0], results[1][:1], rtol=0, atol=0)
         torch.testing.assert_close(last, results[0], rtol=0, atol=0)
@@ -272,11 +291,11 @@ def run(mesh, options):
             for p in pair:
                 p.update(text[:b], torch.zeros(b, dtype=torch.int32), fork(0)[:b])
                 p.eager()
-        seq.warm(POOL)
+        seq.warm(pool)
         for observer in observers.values():
             observer.run()
         if options.last_row:
-            copy_pages(store, pages(0, 1)[0, :, 0], private)
+            copy_pages(store, pages(0, 1)[0, :, 0], private, pool)
         # Recording routes adds a separate MoE program-cache entry.
         # Materialize that allocation before capturing any replay.
         seq.prompts[CHUNK].run(exact=True, records=records)
@@ -288,13 +307,22 @@ def run(mesh, options):
         seq.capture()
         for observer in observers.values():
             observer.capture()
+        ttnn.synchronize_device(mesh)
+        view = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
+        print(
+            "capacity after capture free",
+            view.num_banks * view.total_bytes_free_per_bank,
+            "largest",
+            view.num_banks * view.largest_contiguous_bytes_free_per_bank,
+            flush=True,
+        )
         point(128, prompt(0, 128))
         elapsed = 0
         for start in range(0, options.length, CHUNK):
             elapsed += prompt(start, CHUNK)
-            if start + CHUNK in (4096, 32768, CONTEXT):
+            if start + CHUNK in (4096, 32768, options.length, context):
                 point(start + CHUNK, elapsed)
-        if options.length < CONTEXT:
+        if options.length < context:
             prompt(options.length, CHUNK)
     finally:
         for observer in observers.values():
@@ -309,7 +337,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--last-row", action="store_true")
     parser.add_argument("--chunk-trace", action="store_true")
-    parser.add_argument("--length", type=int, choices=(4096, 32768, CONTEXT), default=32768)
+    limits = (65536, 131072, 262144, 524288, 786432, CONTEXT)
+    parser.add_argument("--length", type=int, choices=(4096, 32768, *limits), default=32768)
+    parser.add_argument("--capacity", type=int, choices=limits, default=CONTEXT)
+    for name in ("qkv", "route", "dense"):
+        parser.add_argument(f"--{name}-planes", type=int, choices=(1, 2, 4, 8), default=1)
     parser.add_argument("--variant", nargs="+", choices=(*VARIANTS, "INK_WIDE_FAST"), required=True)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
