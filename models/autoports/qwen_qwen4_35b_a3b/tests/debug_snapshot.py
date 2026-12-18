@@ -29,7 +29,7 @@ def main():
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2))
     try:
         ad = G.Qwen4ForCausalLM.initialize_vllm_model(Cfg(), mesh, 32, max_seq_len=8192)
-        ad.allocate_kv_cache((512, 1, 64, 256), None, 40)
+        ad.allocate_kv_cache((600, 1, 64, 256), None, 40)
         S = ad.state
         A = base[:256]
         pt = torch.arange(1, 129, dtype=torch.int32).reshape(1, 128)
@@ -54,6 +54,33 @@ def main():
             c = h(S.ple_conv[li])
             print(f"ple L{li}: |s9| {c[:, :, 9].abs().max():.4f} |s7-s9| {(c[:, :, 7]-c[:, :, 9]).abs().max():.3e}")
         print("ple_ctx", S.ple_ctx.get(9), S.ple_ctx.get(7))
+        # caches: A in slot 3 as chunks 0..200 | 200..300 (blocks 260..), A[:256] one-shot in slot 15 (blocks 1700..)
+        W = 128
+
+        def ptr(f):
+            return torch.arange(f, f + W, dtype=torch.int32).reshape(1, W)
+
+        A3 = base[:300]
+        ad.prefill_forward(torch.tensor([A3]), np.array([0]), np.array([200]), ptr(260), None, empty_slots=[3])
+        ad.prefill_forward(torch.tensor([A3]), np.array([200]), np.array([300]), ptr(260), None, empty_slots=[3])
+        ad.prefill_forward(torch.tensor([A3[:256]]), np.array([0]), np.array([256]), ptr(400), None, empty_slots=[15])
+        ad.prefill_forward(torch.tensor([A3[:200]]), np.array([0]), np.array([200]), ptr(140), None, empty_slots=[16])
+        for li in list(S.k)[:2]:
+            for name, cache in (
+                ("k", S.k[li]),
+                ("v", S.v[li]),
+                ("idx_raw", S.idx_raw[li]),
+                ("idx_comp", S.idx_comp[li]),
+            ):
+                c = h(cache)
+                for b in range(4):
+                    x, y, z = c[260 + b], c[400 + b], c[140 + b]
+                    rows = (x - y).abs().amax(-1).reshape(-1)
+                    bad = torch.nonzero(rows > 0.05 * (y.abs().max() + 1e-6)).reshape(-1).tolist()
+                    print(
+                        f"L{li} {name} block {b}: |chunked-oneshot256| {(x-y).abs().max():.3e} "
+                        f"|oneshot200-oneshot256| {(z-y).abs().max():.3e} scale {y.abs().max():.3f} bad rows {bad[:12]}"
+                    )
     finally:
         ttnn.close_mesh_device(mesh)
 
