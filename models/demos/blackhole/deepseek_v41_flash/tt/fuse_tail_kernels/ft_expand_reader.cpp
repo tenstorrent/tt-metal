@@ -134,13 +134,32 @@ void kernel_main() {
             const uint32_t tb_p = TG * (g0 + NGRP * p);
             const uint32_t nv_p = group_nv(p);
             const uint32_t bt = (gi * P + p) * TILE;
+#ifdef KFT_XPACK
+            // DSV41_KF_TAIL_XPACK (kf_attn/P1B_LAYOUT.md): x is the packed stream, tile (p, j) row 4 (t % 8) + i =
+            // token 8 p + t % 8, stream i. An aligned group of 4 tokens is half (t / 4) % 2 of tile t / 8: two
+            // contiguous 1 KiB runs, the same bytes the per-token reads below place at the same L1 offsets
+            if (TG == 4 && nv_p == 4 && (tb_p & 3) == 0) {
+                const uint32_t pg = (tb_p >> 3) * NT + j, src = ((tb_p >> 2) & 1) * 2048;
+                noc.async_read(x_acc, cbb, 1024, {.page_id = pg, .offset_bytes = src}, {.offset_bytes = bt});
+                noc.async_read(
+                    x_acc, cbb, 1024, {.page_id = pg, .offset_bytes = src + 1024}, {.offset_bytes = bt + 1024});
+                continue;
+            }
+#endif
             for (uint32_t tl = 0; tl < nv_p; ++tl) {
                 const uint32_t t = tb_p + tl;
                 // token tl owns rows 4 tl .. 4 tl + 3 of the B tile: faces 0 / 1 for tl < 4, faces 2 / 3 above
                 const uint32_t o0 = bt + (tl >> 2) * 2048 + (tl & 3) * 256;
+#ifdef KFT_XPACK
+                const uint32_t pg = (t >> 3) * NT + j, s0 = ((t & 7) >> 2) * 2048 + (t & 3) * 256;
+                noc.async_read(x_acc, cbb, 256, {.page_id = pg, .offset_bytes = s0}, {.offset_bytes = o0});
+                noc.async_read(
+                    x_acc, cbb, 256, {.page_id = pg, .offset_bytes = s0 + 1024}, {.offset_bytes = o0 + 1024});
+#else
                 noc.async_read(x_acc, cbb, 256, {.page_id = t * NT + j, .offset_bytes = 0}, {.offset_bytes = o0});
                 noc.async_read(
                     x_acc, cbb, 256, {.page_id = t * NT + j, .offset_bytes = 1024}, {.offset_bytes = o0 + 1024});
+#endif
             }
         }
     }

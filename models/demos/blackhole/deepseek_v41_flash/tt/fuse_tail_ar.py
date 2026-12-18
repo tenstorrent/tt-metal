@@ -501,15 +501,24 @@ class FuseTailAR:
             f"{MHC_KDIR}/mhc_expand4_compute.cpp",
         )
         r_ct = [CB_B, CB_S, T, nt, GC, gpc, sem_partner, TG, V["TILEB"], V["NP"] // NPL, P] + acc(x)
-        r_cm = [_rebase(x, px.get("base", 0), nt), gsem_addr, land_addr]
+        xpack = bool(px.get("xpack"))  # DSV41_KF_TAIL_XPACK: x / out are the packed stream (kf_attn/P1B_LAYOUT.md)
+        xb = (
+            (px.get("base", 0) // 8, nt) if xpack else (px.get("base", 0), nt)
+        )  # (packed: 8 tokens per tile row of 160 pages)
+        r_cm = [_rebase(x, *xb), gsem_addr, land_addr]
         w_ct = [CB_O, CB_A, CB_SA, T, nt, gpc, 0, TG, GC, P] + acc(out) + acc(comb) + acc(post)
         w_cm = [
-            _rebase(out, px.get("base", 0), nt),
+            _rebase(out, *xb),
             _rebase(comb, px.get("base", 0), 1),
             _rebase(post, px.get("base", 0), 1),
         ]
         c_ct = [CB_A, CB_B, CB_O, T, P, gpc]
         r_def = [("FT_ER_FAST", "1")] if os.environ.get("DSV41_FT_ER_FAST", "0") == "1" else []
+        w_def = []
+        if xpack:
+            assert tail is None, "DSV41_KF_TAIL_XPACK: not with the TAR writer"
+            r_def += [("KFT_XPACK", "1")]
+            w_def += [("KFT_XPACK", "1")]
         extra = []
         if pf:
             from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
@@ -580,6 +589,7 @@ class FuseTailAR:
             compile_time_args=w_ct,
             runtime_args=rt_wr,
             common_runtime_args=w_cm,
+            defines=w_def,
             config=ttnn.WriterConfigDescriptor(),
         )
         compute = ttnn.KernelDescriptor(
@@ -598,11 +608,13 @@ class FuseTailAR:
         ttnn.generic_op([part, self.recv, self.out], self._build(part, T=T))
         return self.out
 
-    def call_post(self, part, x, comb, post, out, tail=None, pf=None):
+    def call_post(self, part, x, comb, post, out, tail=None, pf=None, T=None):
         """All-reduce + mHC post: out = post * allreduce(part) + comb^T x (the mhc_expand3 result, valid rows), x / comb / post / out as for mhc_expand3 (fp32 TILE, T in 5..16; T in 17..24 (24: k=5 at B=16) as two programs:
         tokens 0..15 (16-row compact tile) and tokens 16..T-1 (the 8-row variant reading the tile rows 16..23 = faces 2 / 3 of the partial: base address + 1024 B; x / out / comb / post
         base addresses moved by 16 tokens, see _rebase))."""
-        T = int(x.shape[0])
+        xpack = xpack_stream(x)
+        assert not xpack or T is not None, "a packed stream needs T"
+        T = int(T) if T is not None else int(x.shape[0])
         parts = [(0, T, 0)] if T <= 16 else [(0, 16, 0), (16, T - 16, 1024)]
         assert T <= 24, T
         # (T > 16: two programs, no prefetch; a job with a core that holds a reducer / comm kernel is dropped, e.g. the router at
@@ -617,18 +629,22 @@ class FuseTailAR:
             # DSV41_KF_TAIL_TAILAR: ``part`` is written by the MoE tail inside this program (tail = the moe_tail inputs, see FusedTail)
             assert len(parts) == 1, T
             t = dict(tail, part=part)
-            mpd = self._build(part, dict(x=x, comb=comb, post=post, out=out, T=T, base=0, part_off=0, tail=t, pf=pf))
+            mpd = self._build(
+                part, dict(x=x, comb=comb, post=post, out=out, T=T, base=0, part_off=0, tail=t, pf=pf, xpack=xpack)
+            )
             io = [t[k] for k in ("combine", "scores", "indices", "mapping", "col", "fold")]
             ttnn.generic_op([part, x, comb, post, out, self.recv, self.out] + io + fio, mpd)
             self._armed(pf)
             return out
         if pf:
-            mpd = self._build(part, dict(x=x, comb=comb, post=post, out=out, T=T, base=0, part_off=0, pf=pf))
+            mpd = self._build(
+                part, dict(x=x, comb=comb, post=post, out=out, T=T, base=0, part_off=0, pf=pf, xpack=xpack)
+            )
             ttnn.generic_op([part, x, comb, post, out, self.recv, self.out] + fio, mpd)
             self._armed(pf)
             return out
         for base, n, off in parts:
-            mpd = self._build(part, dict(x=x, comb=comb, post=post, out=out, T=n, base=base, part_off=off))
+            mpd = self._build(part, dict(x=x, comb=comb, post=post, out=out, T=n, base=base, part_off=off, xpack=xpack))
             ttnn.generic_op([part, x, comb, post, out, self.recv, self.out], mpd)
         return out
 
@@ -696,6 +712,11 @@ class FusedTail(FusedPartial):
     def __init__(self, part, tail):
         self.part = part
         self.tail = tail
+
+
+def xpack_stream(x):
+    """DSV41_KF_TAIL_XPACK (call time): ``x`` is the packed mHC stream [1, 1, 32 ceil(T / 8), D] of kf_attn's pool (kf_attn/P1B_LAYOUT.md)"""
+    return os.environ.get("DSV41_KF_TAIL_XPACK", "0") == "1" and int(x.shape[0]) == 1 and int(x.shape[2]) % 32 == 0
 
 
 def tar_enabled():

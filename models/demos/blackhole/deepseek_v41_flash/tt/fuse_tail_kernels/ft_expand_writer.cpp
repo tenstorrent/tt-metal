@@ -106,13 +106,32 @@ void kernel_main() {
             for (uint32_t p = 0; p < G; ++p) {
                 const uint32_t tb_p = group_tb(p);
                 const uint32_t nv_p = group_nv(p);
+#ifdef KFT_XPACK
+                // DSV41_KF_TAIL_XPACK (kf_attn/P1B_LAYOUT.md): the packed stream; an aligned group of 4 tokens is one
+                // half of packed tile tb_p / 8, two contiguous 1 KiB runs (the same bytes as the per-token pieces
+                // below)
+                if (TG == 4 && nv_p == 4 && (tb_p & 3) == 0) {
+                    const uint32_t ob = (q * G + p) * TILE, pg = (tb_p >> 3) * NT + j, dst = ((tb_p >> 2) & 1) * 2048;
+                    noc.async_write(out, o_acc, 1024, {.offset_bytes = ob}, {.page_id = pg, .offset_bytes = dst});
+                    noc.async_write(
+                        out, o_acc, 1024, {.offset_bytes = ob + 1024}, {.page_id = pg, .offset_bytes = dst + 1024});
+                    continue;
+                }
+#endif
                 for (uint32_t tl = 0; tl < nv_p; ++tl) {
                     const uint32_t t = tb_p + tl;
                     // token tl: rows 4 tl .. 4 tl + 3 of the out tile (faces 0 / 1 for tl < 4, faces 2 / 3 above)
                     const uint32_t ob = (q * G + p) * TILE + (tl >> 2) * 2048 + (tl & 3) * 256;
+#ifdef KFT_XPACK
+                    const uint32_t pg = (t >> 3) * NT + j, d0 = ((t & 7) >> 2) * 2048 + (t & 3) * 256;
+                    noc.async_write(out, o_acc, 256, {.offset_bytes = ob}, {.page_id = pg, .offset_bytes = d0});
+                    noc.async_write(
+                        out, o_acc, 256, {.offset_bytes = ob + 1024}, {.page_id = pg, .offset_bytes = d0 + 1024});
+#else
                     noc.async_write(out, o_acc, 256, {.offset_bytes = ob}, {.page_id = t * NT + j, .offset_bytes = 0});
                     noc.async_write(
                         out, o_acc, 256, {.offset_bytes = ob + 1024}, {.page_id = t * NT + j, .offset_bytes = 1024});
+#endif
                 }
             }
         }
