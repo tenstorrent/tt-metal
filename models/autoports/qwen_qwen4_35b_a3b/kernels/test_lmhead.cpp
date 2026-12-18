@@ -42,7 +42,7 @@ constexpr uint32_t cb_w = NCT("cb_w"), cb_lg = NCT("cb_lg"), cb_cand = NCT("cb_c
 
 constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("sem_r"), SEM_H = NCT("sem_h"),
                    SEM_HS = NCT("sem_hs"), SEM_HS2 = NCT("sem_hs2"), SEM_MRG = NCT("sem_mrg"), SEM_XG = NCT("sem_xg"),
-                   SEM_XR = NCT("sem_xr"), SEM_TOK = NCT("sem_tok");
+                   SEM_XR = NCT("sem_xr"), SEM_TOK = NCT("sem_tok"), SEM_LD = NCT("sem_ld"), SEM_GO = NCT("sem_go");
 
 constexpr uint32_t KT = 64;               // K tiles (2048 / 32)
 constexpr uint32_t W = NCT("wblk");       // columns per weight block
@@ -51,6 +51,7 @@ constexpr uint32_t NBANK = NCT("nbank");  // DRAM banks
 constexpr uint32_t CPB = NCT("cpb");      // column tiles per bank (3880 / 8)
 constexpr uint32_t RNOC = NCT("rnoc");    // NOC for weight reads
 constexpr uint32_t DBG_LOGITS = NCT("dbg_logits");
+constexpr uint32_t GATE = NCT("gate");  // LM stream waits until every mixer core has its inputs
 constexpr uint32_t WT_BYTES = 1088;  // bfp8 tile
 
 // common args
@@ -142,13 +143,29 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(cb_wd, 36);
         cb_push_back(cb_wu, 32);
+        if constexpr (GATE) {
+            noc_semaphore_inc(get_noc_addr(ca(A_HUBX), ca(A_HUBY), get_semaphore(SEM_LD)), 1);
+        }
     } else if constexpr (Role::hub) {
         noc_async_read_barrier();
         cb_push_back(cb_cst, 12);
+        if constexpr (GATE) {
+            // every mixer core has its inputs: release the LM-head weight streams
+            wait_sem(get_semaphore(SEM_LD), 64);
+            for (uint32_t q = 0; q < 2; q++) {
+                const uint32_t o = q ? A_RB : A_RA;
+                noc_semaphore_inc_multicast(
+                    mc_addr(ca(o), ca(o + 1), ca(o + 2), ca(o + 3), get_semaphore(SEM_GO)), 1, ca(o + 4));
+            }
+            noc_async_atomic_barrier();
+        }
     }
     stamp<cb_ts>(1);
     // ------------------------------------------------------------------ LM head weight stream
     if constexpr (Role::lm) {
+        if constexpr (GATE) {
+            wait_sem(get_semaphore(SEM_GO), 1);
+        }
         const uint32_t bank = pa(P_BANK), c0 = pa(P_C0), ncol = pa(P_NCOL);
         const uint32_t base = (uint32_t)get_noc_addr_from_bank_id<true>(bank, ca(A_LM), RNOC);
         const uint64_t base64 = get_noc_addr_from_bank_id<true>(bank, ca(A_LM), RNOC);

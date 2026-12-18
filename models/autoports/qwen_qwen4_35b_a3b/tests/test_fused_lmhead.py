@@ -192,7 +192,7 @@ def bank_readers(md, R, noc):
 
 class Plan:
     def __init__(self, md, R, W, NBUF, rnoc):
-        self.R, self.W, self.NBUF = R, W, NBUF
+        self.R, self.W, self.NBUF, self.rnoc = R, W, NBUF, rnoc
         nbank = md.dram_grid_size().x
         assert NT % nbank == 0
         self.nbank, self.cpb = nbank, NT // nbank
@@ -284,7 +284,20 @@ def build(md, plan, B, ts, tens, dbg_logits, gsems, nlink_sel=0):
         f"L1 (CBs) per LM core: shared {shared/1024:.0f} KB + mixer {mix_hc/1024:.0f} KB (addr hole on every LM core)"
         f" + LM {lm_own/1024:.0f} KB = {(shared+mix_hc+lm_own)/1024:.0f} KB"
     )
-    sems = ["sem_ss", "sem_dp", "sem_r", "sem_h", "sem_hs", "sem_hs2", "sem_mrg", "sem_xg", "sem_xr", "sem_tok"]
+    sems = [
+        "sem_ss",
+        "sem_dp",
+        "sem_r",
+        "sem_h",
+        "sem_hs",
+        "sem_hs2",
+        "sem_mrg",
+        "sem_xg",
+        "sem_xr",
+        "sem_tok",
+        "sem_ld",
+        "sem_go",
+    ]
     named = (
         cb.named_args()
         + [(s, i) for i, s in enumerate(sems)]
@@ -293,8 +306,9 @@ def build(md, plan, B, ts, tens, dbg_logits, gsems, nlink_sel=0):
             ("nbuf", plan.NBUF),
             ("nbank", plan.nbank),
             ("cpb", plan.cpb),
-            ("rnoc", int(os.environ.get("RNOC", "0"))),
+            ("rnoc", plan.rnoc),
             ("dbg_logits", int(dbg_logits)),
+            ("gate", int(os.environ.get("GATE", "1"))),
         ]
     )
     noc = lambda c: md.worker_core_from_logical_core(cc(c))  # noqa: E731
@@ -642,15 +656,23 @@ def main():
                 print("   expected", np.round(exp_[:8]).tolist(), " observed", obs[m][:8].tolist())
                 if cs.pvalue < 1e-3 or outside:
                     fails.append(f"dist T={T}: chi2 p {cs.pvalue}, outside {outside}")
-        else:  # perf
+        else:  # perf: CONFIGS="R:W:NBUF:RNOC,..." swept in one process
             par = make_params(B, temperature=1.0, top_k=20, top_p=0.95, seeds=[r for r in range(32)])
-            run(par)
-            ttnn.synchronize_device(md)
-            t0 = time.time()
-            for _ in range(nrep):
-                run()
-            ttnn.synchronize_device(md)
-            print(f"avg wall per launch (untraced, incl. dispatch): {(time.time()-t0)/nrep*1e6:.1f} us")
+            cfgs = os.environ.get("CONFIGS", f"{R}:{W}:{NBUF}:{rnoc}").split(",")
+            for cfg in cfgs:
+                r_, w_, nb_, rn_ = (int(v) for v in cfg.split(":"))
+                plan = Plan(md, r_, w_, nb_, rn_)
+                print(f"=== config R={r_} W={w_} NBUF={nb_} RNOC={rn_} B={B} ({plan.L} LM cores)")
+                mpds[:] = build(md, plan, B, ts, tens, dbg_logits, gsems)
+                run(par)
+                ttnn.synchronize_device(md)
+                t0 = time.time()
+                for _ in range(nrep):
+                    run()
+                ttnn.synchronize_device(md)
+                print(f"avg wall per launch (untraced, incl. dispatch): {(time.time()-t0)/nrep*1e6:.1f} us")
+                report_ts(ts_read(ts, md), plan, B)
+            return
         # ---- timestamps (last launch)
         st = ts_read(ts, md)
         report_ts(st, plan, B)
@@ -695,6 +717,11 @@ def report_ts(st, plan, B):
         for x, y, b, c0, n in plan.lm:
             by_bank.setdefault(b, []).append(rel(nc[ci[(x, y)], 3]))
         print("  stream done per bank (max):", {b: round(max(v), 1) for b, v in sorted(by_bank.items())})
+        if os.environ.get("PERCORE"):
+            for b, v in sorted(by_bank.items()):
+                print(
+                    f"    bank {b}:", [(x, y, round(rel(nc[ci[(x, y)], 3]), 1)) for x, y, bb, *_ in plan.lm if bb == b]
+                )
         floor = lm_bytes / 512e9 * 1e6
         print(
             f"  TOTAL {rel(t_end):.1f} us; LM-head DRAM floor {floor:.1f} us @512 GB/s ({lm_bytes/480e9*1e6:.1f} @480) -> {rel(t_end)/floor:.3f}x floor"
