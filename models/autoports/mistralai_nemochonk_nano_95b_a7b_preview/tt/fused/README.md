@@ -60,6 +60,14 @@ Kernels read them through `ncf::ArgCursor{index, common}`. Fabric connections: `
   padding CB of the same size with an id >= 32 (Blackhole has 64), so a multicast over any rectangle of kernel
   cores lands in bounds. `NCF_LANDINGS=resident` restores the grid-wide resident tensors (A/B checks).
   Only same-chip writers, or cross-chip writers under the entry handshake below: a peer may run one program ahead.
+* **One-core landings** (`prog.local_landing(name, core, nbytes)` -> handle, `prog.landing_addr(handle)` -> address):
+  a static CB on ONE core, placed after the program-wide landings (address = base + all program-wide landings + the
+  earlier one-core landings of that core; ids counted down from 63 below the padding ids). For buffers only one core
+  receives: the CCL staging (CCL core, `LineAllGather.buf_base`, lazy) and the GDP gather (relay core). The first
+  `landing_addr` freezes the program-wide set (a later `landing` raises). B=16 GDP program: program-wide landings
+  464 -> ~120 KB, which the StepTrace + resident-MoE diagnostics build needs (decode_b16tl2: CB clash at 1138624 >
+  1111552). **Opt-in: `NCF_LOCAL_LANDINGS=1`** (default off until locland2 and decode_loc pass, then the default
+  flips in a commit naming them); off = program-wide landings on every kernel core, as before eecefcf.
 * `ncf::Dest` (11 words): `kind` (0 unicast, 1 multicast), x0 y0 x1 y1 (virtual NoC coords, NOC0 orientation;
   swapped for NOC1 in the kernel), addr, sem, `ndest | loopback << 16`, first, count, row_stride. A producer writes
   output tiles `[first, first+count)` of its slice to `addr + (t - first) * tile + rt * row_stride`, then raises
@@ -220,6 +228,9 @@ B=16 map at 398140f: 1032 KB (landings 276, unused GdpDecode.out 64, a stale scr
 staging 156 + CCL staging + GDP gather, hub 186, MoE 102, GDP 62.5). Landings, GDP landing/gather, CCL staging,
 GdpDecode.out, GDP constants (shadow) and MQA staging (program landing + entry handshake, e6731abf2a3) leave hub 186 +
 MoE 102 + small; the MoE entry handshake takes it to ~190 KB.
+Measured (decode_b16land3, 03a7b34, interim MQA, B=16): residents 188.0 KB of 320; largest program landings MoE FFN
+526 KB (below the residents, inside the CB region). With NEMO_STEP_TRACE and the resident MoE of the routes dump:
+221 KB (B=1 fused MQA, decode_mqaf32k2).
 
 ## Entry handshake (cross-chip writes into a program landing)
 
