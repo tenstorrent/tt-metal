@@ -507,13 +507,14 @@ def as_bf16(t: ttnn.Tensor) -> ttnn.Tensor:
     return t if t.dtype == ttnn.bfloat16 else ttnn.typecast(t, dtype=ttnn.bfloat16)
 
 
-def float_to_unit_range(t: ttnn.Tensor) -> ttnn.Tensor:
-    """On-device denormalization: map from [-1.0, 1.0] to [0.0, 1.0]."""
-    t = ttnn.to_layout(t, ttnn.TILE_LAYOUT)
+def float_to_unit_range(t: ttnn.Tensor, *, runtime_shape: bool = False) -> ttnn.Tensor:
+    """On-device denormalization: map from [-1.0, 1.0] to [0.0, 1.0].
+    `runtime_shape` is passed to its layout conversions."""
+    t = ttnn.to_layout(t, ttnn.TILE_LAYOUT, runtime_rows=runtime_shape)
     t = ttnn.add(t, 1.0)
     t = ttnn.multiply(t, 0.5)
     t = ttnn.clamp(t, min=0.0, max=1.0)
-    t = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
+    t = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT, runtime_rows=runtime_shape)
     return t
 
 
