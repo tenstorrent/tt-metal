@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pre-attention worker dataflow (BRISC): constants and per-step inputs (gamma, this step's rope tiles),
-// the x multicast handshake, the per-head sum-of-squares exchange with R, and the head-transposed output writes:
+// the x multicast handshake, the per-head sum-of-squares exchange with the workers sharing a head, and the
+// head-transposed output writes:
 // output tile (head h, column tile j) row b goes to user b's [32, head_dim] shard (row h) of the q / k / v
 // height-sharded tensors that the stock paged cache update and SDPA decode ops read.
 //
 // Compile-time args: cb_x, cb_ones, cb_gam, cb_cos, cb_sin, cb_psum, cb_rinv, cb_out, cb_slot, cb_pos,
 //                    TH, B, NH, HD, sem_in, sem_rp, sem_rinv, KTX, then TensorAccessor args: gam, rope, pos
-// Runtime args: U, r_x, r_y, gam_addr, rope_addr (rope tiles, pre_attn.rope_tiles_tensor), pos_addr, q_addr, k_addr,
-// v_addr, NHT, NHT slot ids,
+// Runtime args: U, gam_addr, rope_addr (rope tiles, pre_attn.rope_tiles_tensor), pos_addr, q_addr, k_addr,
+// v_addr, NHT, NSL, 2 x (np, MAXP x (x, y, slot)) peers per touched head,
 //               per unit (kind, head, pair), then B user cores (x, y)
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -37,12 +38,11 @@ constexpr uint32_t TA0 = 18;
 constexpr uint32_t T16 = TH * 64, T32 = TH * 128;
 constexpr uint32_t HALF = HD / 64;  // rope pair stride in column tiles
 constexpr uint32_t MAXU = 4;
+constexpr uint32_t MAXP = 4;
 
 void kernel_main() {
     uint32_t a = 0;
     const uint32_t U = get_arg_val<uint32_t>(a++);
-    const uint32_t rx = get_arg_val<uint32_t>(a++);
-    const uint32_t ry = get_arg_val<uint32_t>(a++);
     const uint32_t gam_addr = get_arg_val<uint32_t>(a++);
     const uint32_t rope_addr = get_arg_val<uint32_t>(a++);
     const uint32_t pos_addr = get_arg_val<uint32_t>(a++);
@@ -51,9 +51,16 @@ void kernel_main() {
     out_addr[1] = get_arg_val<uint32_t>(a++);  // k
     out_addr[2] = get_arg_val<uint32_t>(a++);  // v
     const uint32_t NHT = get_arg_val<uint32_t>(a++);
-    uint32_t slot[2];
-    for (uint32_t i = 0; i < NHT; ++i) {
-        slot[i] = get_arg_val<uint32_t>(a++);
+    const uint32_t NSL = get_arg_val<uint32_t>(a++);  // partial sums this worker receives (its heads x their workers)
+    // per touched head (2 entries, padded): number of workers touching it, then MAXP x (x, y, slot at that worker)
+    uint32_t np[2], px[2][MAXP], py[2][MAXP], ps[2][MAXP];
+    for (uint32_t t = 0; t < 2; ++t) {
+        np[t] = get_arg_val<uint32_t>(a++);
+        for (uint32_t j = 0; j < MAXP; ++j) {
+            px[t][j] = get_arg_val<uint32_t>(a++);
+            py[t][j] = get_arg_val<uint32_t>(a++);
+            ps[t][j] = get_arg_val<uint32_t>(a++);
+        }
     }
     uint32_t kind[MAXU], head[MAXU], pair[MAXU];
     for (uint32_t u = 0; u < U; ++u) {
@@ -109,6 +116,7 @@ void kernel_main() {
     cb_push_back(cb_cos, U);
     cb_push_back(cb_sin, U);
     cb_push_back(cb_pos, 1);
+    cb_reserve_back(cb_slot, NSL);  // filled by the peers' NoC writes, pushed once all have arrived
     // ---- x arrives by multicast from the hub
     cb_reserve_back(cb_x, KTX);
     {
@@ -116,21 +124,27 @@ void kernel_main() {
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_in_id)), 1);
     }
     cb_push_back(cb_x, KTX);
-    // ---- per-head partial sums of squares -> R's slots
+    // ---- per-head partial sums of squares -> the slots of every worker touching that head (this one included);
+    // each worker reduces its own heads (no reducer core: one NoC hop instead of two plus a serial reduction)
     {
-        const uint32_t slots = get_write_ptr(cb_slot);
+        const uint32_t slots = get_write_ptr(cb_slot);  // same L1 address on every worker
         cb_wait_front(cb_psum, NHT);
         const uint32_t src = get_read_ptr(cb_psum);
-        for (uint32_t i = 0; i < NHT; ++i) {
-            noc_async_write(src + i * T32, get_noc_addr(rx, ry, slots + slot[i] * T32), T32);
+        for (uint32_t t = 0; t < NHT; ++t) {
+            for (uint32_t j = 0; j < np[t]; ++j) {
+                noc_async_write(src + t * T32, get_noc_addr(px[t][j], py[t][j], slots + ps[t][j] * T32), T32);
+            }
         }
         noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(rx, ry, get_semaphore(sem_rp_id)), NHT);
+        for (uint32_t t = 0; t < NHT; ++t) {
+            for (uint32_t j = 0; j < np[t]; ++j) {
+                noc_semaphore_inc(get_noc_addr(px[t][j], py[t][j], get_semaphore(sem_rp_id)), 1);
+            }
+        }
         cb_pop_front(cb_psum, NHT);
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_rp_id)), NSL);
+        cb_push_back(cb_slot, NSL);
     }
-    cb_reserve_back(cb_rinv, NH);
-    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_rinv_id)), 1);
-    cb_push_back(cb_rinv, NH);
 
     // ---- outputs, head-transposed into the users' shards
     DeviceZoneScopedN("P1W-OUT");

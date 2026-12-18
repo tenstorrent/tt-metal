@@ -3,15 +3,17 @@
 // (a = tile j, b = tile j + head_dim/64) of one head of the per-chip QKV projection.
 //   y      = x[TH, 120 tiles] x Wqkv[:, a], [:, b]                (input RMSNorm gamma folded into W; its 1/rms
 //                                                                   cancels in the per-head norms below)
-//   psum   = per touched head: sum over our tiles of rowsum(y^2)   -> R (fp32), R returns rinv per head
+//   psum   = per touched head: sum over our tiles of rowsum(y^2)   -> every worker touching that head (fp32);
+//   rinv   = per own head: rsqrt(sum of its workers' psums / hd + eps), added in worker order
 //   zn     = y * rinv[head]
 //   v kind : out = zn                                               (V: RMSNorm without weight)
 //   q/k    : z = zn * gamma ; out_a = z_a*cos - z_b*sin ; out_b = z_b*cos + z_a*sin   (HF rotate_half rope)
 //   kv     : (global layers, K = V projection) out = zn (as V), then the q/k path (as K)
 // rinv tiles hold the row value in every column (sums come from a matmul with a ones tile): no broadcasts.
 // Compile-time args: cb_x, cb_w, cb_y, cb_sq, cb_ones, cb_psum, cb_rinv, cb_gam, cb_cos, cb_sin, cb_z, cb_out,
-//                    BT (ring block tiles), NH (rinv tiles), KTX
-// Runtime args: U, NHT (touched heads), then per unit: kind (0 q, 1 k, 2 v, 3 kv), rinv index, touched index
+//                    BT (ring block tiles), NH (heads of the layer kind), KTX, cb_slot, INV_HD_BITS, EPS_BITS
+// Runtime args: U, NHT (touched heads), per unit: kind (0 q, 1 k, 2 v, 3 kv), head index, touched index; then NSL,
+//               2 x (first slot, slots) per touched head
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/matmul.h"
@@ -22,6 +24,8 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/debug/kernel_profiler.hpp"
 
 constexpr uint32_t cb_x = get_compile_time_arg_val(0);
@@ -39,6 +43,9 @@ constexpr uint32_t cb_out = get_compile_time_arg_val(11);
 constexpr uint32_t BT = get_compile_time_arg_val(12);
 constexpr uint32_t NH = get_compile_time_arg_val(13);
 constexpr uint32_t KTX = get_compile_time_arg_val(14);
+constexpr uint32_t cb_slot = get_compile_time_arg_val(15);
+constexpr uint32_t INV_HD_BITS = get_compile_time_arg_val(16);
+constexpr uint32_t EPS_BITS = get_compile_time_arg_val(17);
 constexpr uint32_t MAXU = 4;
 
 static uint32_t ri = 0;
@@ -71,6 +78,12 @@ void kernel_main() {
         kind[u] = get_arg_val<uint32_t>(a++);
         hidx[u] = get_arg_val<uint32_t>(a++);
         tidx[u] = get_arg_val<uint32_t>(a++);
+    }
+    const uint32_t NSL = get_arg_val<uint32_t>(a++);
+    uint32_t s0[2], sn[2];  // per touched head: first slot, number of partial sums
+    for (uint32_t t = 0; t < 2; ++t) {
+        s0[t] = get_arg_val<uint32_t>(a++);
+        sn[t] = get_arg_val<uint32_t>(a++);
     }
     const uint32_t NT = 2 * U;
 
@@ -139,15 +152,40 @@ void kernel_main() {
 
     // ---- normalize, gamma, rope
     {
+        // this worker's heads: rinv = rsqrt(sum of the partial sums / head_dim + eps), slots added in worker order
         DeviceZoneScopedN("P1-WRINV");
-        cb_wait_front(cb_rinv, NH);
+        cb_wait_front(cb_slot, NSL);
+        reconfig_data_format(cb_slot, cb_slot);  // copy (srcA) and add_reuse_dest (srcB) read the fp32 slots
+        pack_reconfig_data_format(cb_rinv);
+        for (uint32_t t = 0; t < NHT; ++t) {
+            tile_regs_acquire();
+            copy_init(cb_slot);
+            copy_tile(cb_slot, s0[t], 0);
+            if (sn[t] > 1) {
+                add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_slot);
+                for (uint32_t i = 1; i < sn[t]; ++i) {
+                    add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_slot, s0[t] + i, 0);
+                }
+            }
+            binop_with_scalar_tile_init();
+            mul_unary_tile(0, INV_HD_BITS);
+            add_unary_tile(0, EPS_BITS);
+            rsqrt_tile_init();
+            rsqrt_tile(0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_one(0, cb_rinv);
+            tile_regs_release();
+        }
+        cb_pop_front(cb_slot, NSL);
+        cb_wait_front(cb_rinv, NHT);
     }
     DeviceZoneScopedN("P1-ROPE");
     cb_wait_front(cb_gam, NT);
     cb_wait_front(cb_cos, U);
     cb_wait_front(cb_sin, U);
     for (uint32_t u = 0; u < U; ++u) {
-        const uint32_t ia = 2 * u, ib = 2 * u + 1, h = hidx[u];
+        const uint32_t ia = 2 * u, ib = 2 * u + 1, h = tidx[u];  // rinv tile of the unit's head
         tile_regs_acquire();
         reconfig_data_format(cb_y, cb_rinv);
         mul_init(cb_y, cb_rinv);
@@ -215,7 +253,7 @@ void kernel_main() {
         }
     }
     cb_pop_front(cb_y, NT);
-    cb_pop_front(cb_rinv, NH);
+    cb_pop_front(cb_rinv, NHT);
     cb_pop_front(cb_gam, NT);
     cb_pop_front(cb_cos, U);
     cb_pop_front(cb_sin, U);

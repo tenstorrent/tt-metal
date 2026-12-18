@@ -7,7 +7,8 @@ SDPA decode ops expect.
 
 Work split: the per-chip projection's output column tiles are grouped in rope pairs (tile j, j + hd/64 of one
 head) = units; units are dealt to 24 workers (3 per DRAM bank, same cores as P4), each streaming its weight
-columns from its own bank. Per-head sums of squares are reduced on R (fp32) and multicast back as rinv tiles.
+columns from its own bank. Per-head sums of squares go to every worker sharing the head, which reduces its own
+heads (fp32).
 """
 import struct
 
@@ -15,7 +16,7 @@ import torch
 
 import ttnn
 
-from .post_attn import F_CORE, NW, R_CORE, RECT, bank_stack, ring_geometry, upload_bank_stacked, workers
+from .post_attn import F_CORE, NW, RECT, bank_stack, ring_geometry, upload_bank_stacked, workers
 from .smm import crs
 
 KDIR = "models/autoports/google_gemma_4_12b_it/tt/kernels"
@@ -84,6 +85,40 @@ def plan(glob, hd, nq=8, nkv=4):
     return out, red, len(heads), len(slots)
 
 
+MAXP = 4  # most workers sharing one head
+
+
+def peer_plan(plan_out):
+    """Head-norm exchange without a reducer: every worker sends its partial sum of squares of each touched head to
+    every worker touching that head (itself included) and reduces its own heads. Per worker: NSL local slots and,
+    per touched head t, (first local slot, peers) with peers = [(worker, slot index at that worker)] in ascending
+    worker order (the order R summed them in, so the sums are the same)."""
+    nw = len(plan_out)
+    touching = {}
+    for w, (_, touched, _) in enumerate(plan_out):
+        for ri in touched:
+            touching.setdefault(ri, []).append(w)
+    base, nsl = [], []
+    for w, (_, touched, _) in enumerate(plan_out):
+        b, o = [], 0
+        for ri in touched:
+            b.append(o)
+            o += len(touching[ri])
+        base.append(b)
+        nsl.append(o)
+    out = []
+    for w, (_, touched, _) in enumerate(plan_out):
+        heads = []
+        for t, ri in enumerate(touched):
+            ps = touching[ri]
+            assert len(ps) <= MAXP
+            # my partial goes to slot base[p][t_p] + index of me among the head's workers, at each peer p
+            dst = [(p, base[p][plan_out[p][1].index(ri)] + ps.index(w)) for p in ps]
+            heads.append((base[w][t], len(ps), dst))
+        out.append((nsl[w], heads))
+    return out
+
+
 def column_index(kind, h, j, glob, hd, nq=8, nkv=4):
     tph = hd // 32
     if kind == KIND_Q:
@@ -101,6 +136,8 @@ class PreAttnWeights:
         self.hd = cfg.head_dim(layer)
         self.wdtype = wdtype
         self.plan, self.red, self.nh, self.nslot = plan(self.glob, self.hd)
+        self.peers = peer_plan(self.plan)
+        self.nsl = max(n for n, _ in self.peers)
         half = self.hd // 64
         _, banks = workers()
         stacks = []
@@ -282,10 +319,9 @@ def build_program(
     rect = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(rx0, ry0), ttnn.CoreCoord(rx1, ry1))})
     n_rect = (rx1 - rx0 + 1) * (ry1 - ry0 + 1)
     wcrs = crs(ws)
-    fcrs, rcrs = crs([F_CORE]), crs([R_CORE])
+    fcrs = crs([F_CORE])
     v_ = lambda c: mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c))
     m0, m1 = v_((rx0, ry0)), v_((rx1, ry1))
-    rv = v_(R_CORE)
     ucores = tensor_cores(q)
     assert len(ucores) == batch
     uv = [v_(c) for c in ucores]
@@ -308,16 +344,16 @@ def build_program(
         cbd(CB_SQ, f32, t32, nt, wcrs),
         cbd(CB_ONES, bf, 2048, 1, wcrs, tiny=False),
         cbd(CB_PSUM, f32, t32, 2, wcrs),
-        cbd(CB_RINV, f32, t32, W.nh, rect.merge(rcrs)),
+        cbd(CB_RINV, f32, t32, 2, wcrs),
         cbd(CB_GAM, bf, t16, nt, wcrs),
         cbd(CB_COS, f32, t32, MAXU, wcrs),
         cbd(CB_SIN, f32, t32, MAXU, wcrs),
         cbd(CB_Z, f32, t32, 2, wcrs),
         cbd(CB_OUT, bf, t16, 4, wcrs),
-        cbd(CB_SLOT, f32, t32, W.nslot, rect.merge(rcrs)),
+        cbd(CB_SLOT, f32, t32, W.nsl, wcrs),
         cbd(CB_POS, ttnn.uint32, 64, 1, wcrs, tiny=False),
     ]
-    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rect.merge(fcrs).merge(rcrs), initial_value=0) for i in range(3)]
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rect.merge(fcrs), initial_value=0) for i in range(3)]
     ta = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
 
     rd_rt, wr_rt, cp_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -329,28 +365,36 @@ def build_program(
         ntiles = 2 * KTX * len(us)
         assert ntiles % bt == 0
         rd_rt[c[0]][c[1]] = [banks[i], (banks[i] + i) & 3, 1, W.w.buffer_address() + W.offs[i] * tb, ntiles // bt]
-        wr = [len(us), rv.x, rv.y, gam.buffer_address(), rope.buffer_address(), pos.buffer_address()]
-        wr += [q.buffer_address(), k.buffer_address(), v.buffer_address(), len(touched)] + sl
+        nsl, heads = W.peers[i]
+        wr = [len(us), gam.buffer_address(), rope.buffer_address(), pos.buffer_address()]
+        wr += [q.buffer_address(), k.buffer_address(), v.buffer_address(), len(touched), nsl]
+        for t in range(2):
+            dst = heads[t][2] if t < len(heads) else []
+            wr.append(len(dst))
+            for j in range(MAXP):
+                if j < len(dst):
+                    pc = v_(ws[dst[j][0]])
+                    wr += [pc.x, pc.y, dst[j][1]]
+                else:
+                    wr += [0, 0, 0]
         for kind, h, p, _ in us:
             wr += [kind, h, p]
         wr_rt[c[0]][c[1]] = wr + ucoords
         cp = [len(us), len(touched)]
         for kind, h, p, ri in us:
             cp += [kind, ri, touched.index(ri)]
+        cp.append(nsl)
+        for t in range(2):
+            cp += [heads[t][0], heads[t][1]] if t < len(heads) else [0, 0]
         cp_rt[c[0]][c[1]] = cp
 
     wr_ct = [CB_X, CB_ONES, CB_GAM, CB_COS, CB_SIN, CB_PSUM, CB_RINV, CB_OUT, CB_SLOT, CB_POS]
     wr_ct += [th, batch, W.nh, hd, SEM_IN, SEM_RP, SEM_RINV, KTX] + ta(gam) + ta(rope) + ta(pos)
     cp_ct = [CB_X, CB_W, CB_Y, CB_SQ, CB_ONES, CB_PSUM, CB_RINV, CB_GAM, CB_COS, CB_SIN, CB_Z, CB_OUT, bt, W.nh, KTX]
+    cp_ct += [CB_SLOT, f32_bits(1.0 / hd), f32_bits(1e-6)]
     hub_ct = [CB_X, KTX, SEM_IN, th] + ta(x)
     hub_rt = ttnn.RuntimeArgs()
     hub_rt[F_CORE[0]][F_CORE[1]] = [x.buffer_address(), m0.x, m0.y, m1.x, m1.y, n_rect]
-    red_ct = [CB_SLOT, CB_RINV, SEM_RP, SEM_RINV, W.nslot, W.nh, th]
-    red_rt = ttnn.RuntimeArgs()
-    red_rt[R_CORE[0]][R_CORE[1]] = [m0.x, m0.y, m1.x, m1.y, n_rect]
-    redc_ct = [CB_SLOT, CB_RINV, W.nslot, W.nh, f32_bits(1.0 / hd), f32_bits(1e-6)]
-    redc_rt = ttnn.RuntimeArgs()
-    redc_rt[R_CORE[0]][R_CORE[1]] = [x for pr in W.red for x in pr]
 
     DM = ttnn.DataMovementConfigDescriptor
     P0, P1 = ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1
@@ -389,22 +433,6 @@ def build_program(
             compile_time_args=hub_ct,
             runtime_args=hub_rt,
             config=DM(processor=P0, noc=N1),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KDIR}/p1_red_dm.cpp",
-            source_type=FILE,
-            core_ranges=rcrs,
-            compile_time_args=red_ct,
-            runtime_args=red_rt,
-            config=DM(processor=P0, noc=N1),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KDIR}/p1_red_compute.cpp",
-            source_type=FILE,
-            core_ranges=rcrs,
-            compile_time_args=redc_ct,
-            runtime_args=redc_rt,
-            config=cfg_c,
         ),
     ]
     return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
