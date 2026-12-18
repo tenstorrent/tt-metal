@@ -212,6 +212,7 @@ class GdpMixer:
                 for c in cores:
                     land_counts[(c.x, c.y)] = land_counts.get((c.x, c.y), 0) + 1
         gather_stages = []
+        nc_stages = []  # odd heads go out from NCRISC (the other NOC) at the same time
         if gather:
             for rt in range(RT):
                 for hh in range(gd.H_LOCAL):
@@ -219,12 +220,13 @@ class GdpMixer:
                     for _, cores in ds:
                         for c in cores:
                             land_counts[(c.x, c.y)] = land_counts.get((c.x, c.y), 0) + 1
-                    first = not gather_stages
-                    gather_stages += ([s_relay, gathered] if first else [NO_SEM, 0]) + [g_addr(rt, hh, 0), 1, HB,
-                                                                                         len(ds)]
+                    lst = nc_stages if hh % 2 else gather_stages
+                    first = not lst
+                    lst += ([s_relay, gathered] if first else [NO_SEM, 0]) + [g_addr(rt, hh, 0), 1, HB, len(ds)]
                     for d, _ in ds:
-                        gather_stages += d.words()
-        self.n_gather = RT * gd.H_LOCAL if gather else 0
+                        lst += d.words()
+        self.n_gather = RT * ((gd.H_LOCAL + 1) // 2) if gather else 0
+        n_nc = RT * (gd.H_LOCAL // 2) if gather else 0
         st = self.streamers = Streamers(prog, "gdp", placement, rows=R, row_tiles=RT, block_tiles=block_tiles,
                                         ring_blocks=ring_blocks, max_inflight=max_inflight, wdtype=wdtype)
         st.add_job(Job("proj", w_proj, act, s_act, 1, out_p, epi=EPI_NONE, ct=1,
@@ -293,8 +295,10 @@ class GdpMixer:
                       + act_dest.words() + gather_stages
                       + [s_relay, gd.H_LOCAL * B + (gathered if gather else 0), L_wo.buffer_address(), RT, row_bytes,
                          1] + relay_dest.words())
+        nc_args = [n_nc] + nc_stages
         prog.add_role(Role("relay", f"{KERNEL_DIR}/feeder_role.cpp", {}, [Variant([relay_core])],
-                           per_core={"brisc": lambda chip, c: relay_args, "ncrisc": lambda chip, c: [0]}))
+                           defines=["NC_SEND"] if n_nc else [],
+                           per_core={"brisc": lambda chip, c: relay_args, "ncrisc": lambda chip, c: nc_args}))
         self.zcount_out = [local_entries[h] + (TP - 1) * cc.packets_per_hub() for h in range(p.H)]
         if head is None:
             hub.zcount = self.zcount_out
