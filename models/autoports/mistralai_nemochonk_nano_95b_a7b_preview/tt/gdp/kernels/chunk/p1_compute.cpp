@@ -211,6 +211,7 @@ void kernel_main() {
                 cb_pop_front(cb_xb, 3);
                 cb_pop_front(cb_inv, 3);
             }
+            GC_ZONE("c1-inv-off");
             cb_wait_front(cb_inv, 3);
             // off-diagonal: T10 = -T11 (N10 T00), T21 = -T22 (N21 T11), T20 = -T22 (N20 T00 + N21 T10)
             acq();
@@ -257,6 +258,8 @@ void kernel_main() {
             GC_ZONE("c1-wu");
             // W = T diag(b Gamma) Kn, U0 = T diag(b) V (T lower: row tile i sums s <= i)
             cb_wait_front(cb_g, 7);
+            {
+            GC_ZONE("c1-wu-e");
             emul_n(cb_br, 3, cb_g, 0, 1, cb_tmp2);  // b * rk * Gamma per row tile
             cb_wait_front(cb_tmp2, 3);
             emul_n(cb_k, 12, cb_tmp2, 0, 4, cb_kb);
@@ -264,6 +267,7 @@ void kernel_main() {
             cb_wait_front(cb_v, 6);
             emul_n(cb_v, 6, cb_b, 0, 2, cb_vb);
             cb_pop_front(cb_v, 6);
+            }
             cb_wait_front(cb_kb, 12);
             cb_wait_front(cb_vb, 6);
             for (uint32_t i = 0; i < 3; ++i) {
@@ -303,6 +307,8 @@ void kernel_main() {
         {
             GC_ZONE("c1-ab");
             // K~neg_i = K_i * (rk ratn)_i, transposed; A = GLI (diagonal tiles) + K~neg^T W; B = -(K~neg^T U0)
+            {
+            GC_ZONE("c1-ab-t");
             emul_n(cb_rs, 3, cb_g, 3, 1, cb_tmp2);
             cb_wait_front(cb_tmp2, 3);
             emul_n(cb_k, 12, cb_tmp2, 0, 4, cb_kb);
@@ -312,6 +318,7 @@ void kernel_main() {
             cb_wait_front(cb_kb, 12);
             transpose_n(cb_kb, 12, cb_kt);  // tile i*4+m = (K~neg_{i,m})^T
             cb_pop_front(cb_kb, 12);
+            }
             cb_wait_front(cb_kt, 12);
             cb_wait_front(cb_w, 12);
             cb_wait_front(cb_u, 6);
