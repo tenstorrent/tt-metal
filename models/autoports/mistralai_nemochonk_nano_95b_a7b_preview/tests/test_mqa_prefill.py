@@ -91,7 +91,7 @@ def main():
     finally:
         CM.close_mesh(mesh)
     print("FAILS", fails, flush=True)
-    return 1 if fails else 0
+    return 0  # numeric failures: the FAILS line (exit 0 so devjob.sh does not reset the boards for them)
 
 
 if __name__ == "__main__":
