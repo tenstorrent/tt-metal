@@ -3,6 +3,7 @@
 """Device-only MoE diagnostic for the FP32 outer-factor and two-term input experiments."""
 
 import argparse
+import itertools
 import os
 from pathlib import Path
 
@@ -13,6 +14,7 @@ import ttnn
 from ...reference.weights import Checkpoint
 from ..platform_probe import traced_us
 from ..roofline import VISITS
+from .dot_probe import describe
 from .probe import cpu_packed, program, stats, upload, validate_grid
 from .program import pack
 from .scaled import factor_tile, inner_weights
@@ -99,6 +101,7 @@ def check(
     fine_a=False,
     route_sum=False,
     expert_sum=0,
+    parts=(),
 ):
     g = torch.load(root / f"layer_{visit:02d}.pt", weights_only=True)
     packed, factors = scaled_pack(ckpt, VISITS[visit])
@@ -120,7 +123,10 @@ def check(
     hi = x.bfloat16().float()
     lo = (x - hi).bfloat16().float()
 
-    for mode in modes:
+    sweep = [(code.startswith("F"), int(code[-1])) for code in parts] or [(fine_a, expert_sum)]
+    for mode, (fine_a, expert_sum) in itertools.product(modes, sweep):
+        if planes == 8:
+            print("precision", int(fine_a), expert_sum, flush=True)
         low_x = "X" in mode
         packed_x = torch.cat([hi, lo if low_x else torch.zeros_like(hi)]).bfloat16()
         tensors = [upload(mesh, packed_x), *weights, out]
@@ -179,6 +185,13 @@ def check(
                     )
                     isolated, isolated_gain = stats(partials, matched)
                     print(f"device-route rank {isolated:.7g} gain {isolated_gain:.7g}", flush=True)
+                    print(
+                        "ppm relative/gain/orthogonal",
+                        describe(result, g["moe"][:rows].double()),
+                        "device-route",
+                        describe(partials, matched.double()),
+                        flush=True,
+                    )
                 if rows == 1:
                     phase_times(timing, flags)
                 else:
@@ -209,6 +222,13 @@ def main():
     ap.add_argument("--fine-a", action="store_true")
     ap.add_argument("--route-sum", action="store_true")
     ap.add_argument("--expert-sum", type=int, choices=(0, 1, 2, 3), default=0)
+    ap.add_argument(
+        "--parts",
+        nargs="+",
+        choices=("0", "1", "2", "3", "F0", "F1", "F2", "F3"),
+        default=(),
+        help="Sweep expert sum modes on the same weights, prefix F for --fine-a",
+    )
     ap.add_argument("--precise-situ", action="store_true")
     ap.add_argument("--precise-norm", action="store_true")
     ap.add_argument("--modes", nargs="+", choices=["S", "A", "X", "XA"], default=["S", "A", "X", "XA"])
@@ -219,6 +239,8 @@ def main():
         help="Compare + separated diagnostics to the early dual-reader baseline, e.g. PUSH PUSH+ROUTE",
     )
     args = ap.parse_args()
+    if args.parts and (args.expert_sum or args.fine_a or args.planes != 8 or args.modes != ["XA"]):
+        ap.error("Use --parts with --planes 8 --modes XA and omit --fine-a and --expert-sum")
     for version in args.compare:
         flags = set(version.split("+"))
         modifiers = flags & {"SIX", "SPLIT", "SEVEN"}
@@ -274,6 +296,7 @@ def main():
                 args.fine_a,
                 args.route_sum,
                 args.expert_sum,
+                args.parts,
             )
     finally:
         ttnn.close_mesh_device(mesh)

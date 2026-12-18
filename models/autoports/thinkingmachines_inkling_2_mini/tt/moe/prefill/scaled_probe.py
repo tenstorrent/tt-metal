@@ -14,6 +14,7 @@ import ttnn
 from ....reference.weights import Checkpoint
 from ...platform_probe import traced_us
 from ...roofline import VISITS
+from ..dot_probe import describe
 from ..precision_probe import scaled_pack
 from ..probe import program as decoder_program
 from ..probe import stats, upload, validate_grid
@@ -363,6 +364,12 @@ def check(
                 torch.testing.assert_close(data, expected[:, select], rtol=0, atol=0)
                 assert torch.equal(data.view(torch.int32), expected[:, select].view(torch.int32))
                 assert aligned < 0.015
+                if planes == 8:
+                    print(
+                        "same-route ppm relative/gain/orthogonal",
+                        describe(result[~changes], g["moe"][select][~changes].double()),
+                        flush=True,
+                    )
 
 
 def main():
