@@ -96,19 +96,19 @@ void kernel_main() {
         }
     }
     // ------------------------------------------------------------------ xm arrival
+    // xrect = [readers in my column, my first tile, my ntiles, column rect (5, incl. me), above (5), below (5)]
+    if (xrect[2]) {
+        const uint32_t a = get_write_ptr(C::cb_xm) + xrect[1] * 2048;
+        read_pages(a_xm, C::cb_xm, xrect[1], xrect[1], xrect[2], 1);
+        noc_async_read_barrier();
+        noc_async_write_multicast_loopback_src(
+            a, mc_addr(xrect[3], xrect[4], xrect[5], xrect[6], a), xrect[2] * 2048, xrect[7]);
+        noc_async_write_barrier();
+        moe::mcast_sem_rects(xrect + 8, 2, s_xm);
+        moe::sem_inc_self(s_xm);
+        noc_async_atomic_barrier();
+    }
     if constexpr (Role::router || Role::exp) {
-        // xrect = [readers in my column, my first tile, my ntiles, column rect (5, incl. me), above (5), below (5)]
-        if (xrect[2]) {
-            const uint32_t a = get_write_ptr(C::cb_xm) + xrect[1] * 2048;
-            read_pages(a_xm, C::cb_xm, xrect[1], xrect[1], xrect[2], 1);
-            noc_async_read_barrier();
-            noc_async_write_multicast_loopback_src(
-                a, mc_addr(xrect[3], xrect[4], xrect[5], xrect[6], a), xrect[2] * 2048, xrect[7]);
-            noc_async_write_barrier();
-            moe::mcast_sem_rects(xrect + 8, 2, s_xm);
-            moe::sem_inc_self(s_xm);
-            noc_async_atomic_barrier();
-        }
         wait_sem(s_xm, xrect[0]);
         cb_reserve_back(C::cb_xm, moe::KT);
         cb_push_back(C::cb_xm, moe::KT);
