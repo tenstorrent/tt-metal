@@ -78,11 +78,14 @@ class QB2Sampling(TTSampling):
     def enable_min_p(self):
         super().enable_min_p()
         # global indices + min_p + bound watch + greedy tie-break as one program (sampler_fast.CandidateStage, through
-        # TTSampling.candidate_stage), default since job cand; NEMOCHONK_SAMPLER_CAND=ttnn keeps the ttnn ops
+        # TTSampling.candidate_stage), default since job cand; NEMOCHONK_SAMPLER_CAND=ttnn keeps the ttnn ops.
+        # NEMOCHONK_SAMPLER_DRAW=fused (opt-in until its device check passes): the token is drawn in the same program
+        # (no manual_seed + ttnn.sampling)
         from . import sampler_fast
 
         if sampler_fast.cand_enabled() and self.candidate_stage is None:
-            self.candidate_stage = sampler_fast.CandidateStage(self.mesh_device, self)
+            self.candidate_stage = sampler_fast.CandidateStage(self.mesh_device, self,
+                                                               draws=sampler_fast.draw_enabled())
 
     def _perform_all_gather(self, tensor, dim, cluster_axis, memory_config, num_links, buffer_key=None):
         return ttnn.experimental.all_gather_async(

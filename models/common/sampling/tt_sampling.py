@@ -495,6 +495,8 @@ class TTSampling(LightweightModule):
         # below): candidate_stage(gathered values bf16 [1,1,B,C] TILE, gathered per-shard indices [1,1,B,C] TILE) ->
         # (sampling values bf16 TILE, global indices uint32 ROW_MAJOR). It must do what the global-index ops,
         # _apply_min_p (with the bound watch) and _adjust_values_for_tiebreak do. Used only without logprobs.
+        # A stage with a true `draws` attribute also draws: candidate_stage.draw(values, indices, tt_out_tok) ->
+        # tt_out_tok, in place of manual_seed + ttnn.sampling (it reads k_tensor, p_tensor, temp_tensor, seeds_tt_tensor).
         self.candidate_stage = None
         # Optional model-provided per-shard top-k on the multi-device path (None = ttnn.topk): local_topk(x bf16
         # [1,1,B,W] TILE, k) -> (values bf16 [1,1,B,k] TILE, indices uint16/uint32 [1,1,B,k] TILE, within the shard).
@@ -1577,6 +1579,14 @@ class TTSampling(LightweightModule):
         # Convert indices to appropriate data types
 
         if self.candidate_stage is not None and not route_full_row and not self.log_probs_calculator.enable_log_probs:
+            if getattr(self.candidate_stage, "draws", False):
+                # the stage also draws the token (k_tensor, p_tensor, temp_tensor, seeds_tt_tensor) into tt_out_tok
+                tt_out_tok = self.candidate_stage.draw(topk_values_gathered_bf16_interleaved, topk_indices_gathered,
+                                                       tt_out_tok)
+                ttnn.deallocate(topk_indices_gathered)
+                ttnn.deallocate(topk_values_gathered_bf16_interleaved)
+                self.tt_log_probs = None
+                return tt_out_tok, None
             sampling_values, topk_global_indices_interleaved_untilised = self.candidate_stage(
                 topk_values_gathered_bf16_interleaved, topk_indices_gathered
             )

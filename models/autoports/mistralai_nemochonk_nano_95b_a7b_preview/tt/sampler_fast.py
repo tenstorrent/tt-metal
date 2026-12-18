@@ -15,10 +15,13 @@ check passes.
 """
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 
 import ttnn
+
+from .sampler_draw_ref import draw_reference, draw_uniform  # noqa: F401  (host emulation of the draw)
 
 KDIR = Path(__file__).resolve().parent / "sampler_kernels"
 ROWS = 32
@@ -86,17 +89,20 @@ class CandidateStage:
     TTSampling.candidate_stage: (gathered values bf16 [1,1,32,C] TILE, gathered per-shard indices uint16/uint32
     [1,1,32,C] TILE) -> (sampling values bf16 TILE, global indices uint32 ROW_MAJOR), both [1,1,32,C]."""
 
-    def __init__(self, mesh, sampler, cores=(8, 2)):
+    def __init__(self, mesh, sampler, cores=(8, 2), draws=False):
         self.mesh = mesh
         self.s = sampler
         self.cx, self.cy = cores
         assert self.cx * self.cy * 2 == ROWS
         self._pd = {}
+        # draws=True: TTSampling calls self.draw (the token is drawn in this program; no manual_seed + ttnn.sampling)
+        self.draws = draws
 
-    def _program(self, CT, ib):
+    def _program(self, CT, ib, draw=False):
         cores = [ttnn.CoreCoord(x, y) for y in range(self.cy) for x in range(self.cx)]
         rs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.cx - 1, self.cy - 1))])
-        scratch = 4096 * -(-(CT * 2 * 64 * 2 + 5 * 64 + CT * 2 * 32 + CT * 32 * 4) // 4096)
+        # [vals][idx][5 column chunks][out vals][out idx, 64 B rounded][4 param chunks + token chunk (draw)]
+        scratch = 4096 * -(-(CT * 2 * 64 * 2 + 5 * 64 + CT * 2 * 32 + -(-CT * 32 * 4 // 64) * 64 + 5 * 64) // 4096)
         cb = ttnn.CBDescriptor(total_size=2 * scratch, core_ranges=rs, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.bfloat16, page_size=TILE)])
         kernels = []
@@ -105,11 +111,13 @@ class CandidateStage:
             rt = [(c, [2 * i + risc, risc * scratch]) for i, c in enumerate(cores)]
             kernels.append(ttnn.KernelDescriptor(
                 kernel_source=str(KDIR / "cand.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=rs, compile_time_args=[], named_compile_time_args=[], defines=[], runtime_args=rt,
-                common_runtime_args=[0] * 13, config=ttnn.DataMovementConfigDescriptor(processor=proc, noc=noc)))
+                core_ranges=rs, compile_time_args=[], named_compile_time_args=[],
+                defines=[("CAND_DRAW", "1")] if draw else [], runtime_args=rt,
+                common_runtime_args=[0] * (18 if draw else 13),
+                config=ttnn.DataMovementConfigDescriptor(processor=proc, noc=noc)))
         return kernels, [cb]
 
-    def __call__(self, values, indices):
+    def _run(self, values, indices, out_v, out_i, draw_args):
         s = self.s
         C = values.padded_shape[-1]
         assert values.padded_shape[-2] == ROWS and C % 32 == 0 and tuple(indices.padded_shape) == tuple(values.padded_shape)
@@ -119,22 +127,47 @@ class CandidateStage:
         ib = 2 if indices.dtype == ttnn.uint16 else 4
         CT = C // 32
         nshards = C // s.max_top_k
-        key = (CT, ib)
+        key = (CT, ib, draw_args is not None)
         if key not in self._pd:
-            self._pd[key] = self._program(CT, ib)
+            self._pd[key] = self._program(CT, ib, draw=draw_args is not None)
         kernels, cbs = self._pd[key]
+        cols = (s.min_p_offset_tensor, s.min_p_watch, s.min_p_watch_steps, s.min_p_bound_hits, s._greedy_col)
+        outs = [t for t in (out_v, out_i) if t is not None]
+        common = [values.buffer_address(), indices.buffer_address(), ib, CT] + [t.buffer_address() for t in cols] + [
+            out_v.buffer_address() if out_v is not None else 0, out_i.buffer_address() if out_i is not None else 0,
+            s.padded_vocab_size // nshards, s.max_top_k]
+        if draw_args is not None:  # CAND_DRAW build: k, p, 1/T, seeds, tokens
+            common += [t.buffer_address() for t in draw_args]
+            outs.append(draw_args[-1])
+        assert len(common) == (18 if draw_args is not None else 13)
+        for k in kernels:
+            k.common_runtime_args = common
+        ttnn.generic_op([values, indices, *cols, *outs], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+
+    def __call__(self, values, indices):
         out_v = ttnn.allocate_tensor_on_device(values.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh,
                                                ttnn.DRAM_MEMORY_CONFIG)
         out_i = ttnn.allocate_tensor_on_device(values.shape, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh,
                                                ttnn.DRAM_MEMORY_CONFIG)
-        cols = (s.min_p_offset_tensor, s.min_p_watch, s.min_p_watch_steps, s.min_p_bound_hits, s._greedy_col)
-        common = [values.buffer_address(), indices.buffer_address(), ib, CT] + [t.buffer_address() for t in cols] + [
-            out_v.buffer_address(), out_i.buffer_address(), s.padded_vocab_size // nshards, s.max_top_k]
-        for k in kernels:
-            k.common_runtime_args = common
-        ttnn.generic_op([values, indices, *cols, out_v, out_i],
-                        ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+        self._run(values, indices, out_v, out_i, None)
         return out_v, out_i
+
+    def draw(self, values, indices, out_tok=None):
+        """Candidate stage + the draw in one program (cand.cpp draw mode): the token of every row -> out_tok (uint32
+        ROW_MAJOR [1,1,1,32], DRAM interleaved; allocated if None) from k_tensor, p_tensor, temp_tensor (1/T) and
+        seeds_tt_tensor. Replaces manual_seed + ttnn.sampling; draw_reference is its host emulation."""
+        s = self.s
+        if out_tok is None:
+            out_tok = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, ROWS]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT,
+                                                     self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        params = (s.k_tensor, s.p_tensor, s.temp_tensor, s.seeds_tt_tensor, out_tok)
+        for t, dt in zip(params, (ttnn.uint32, ttnn.bfloat16, ttnn.bfloat16, ttnn.uint32, ttnn.uint32)):
+            mc = t.memory_config()
+            assert t.dtype == dt and t.layout == ttnn.ROW_MAJOR_LAYOUT and t.padded_shape[-1] == ROWS, (t.dtype, t.shape)
+            assert mc.buffer_type == ttnn.BufferType.DRAM and mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+            assert math.prod(t.padded_shape) == ROWS, t.padded_shape  # one page (k/seeds/tokens 128 B, p/temp 64 B)
+        self._run(values, indices, None, None, params)
+        return out_tok
 
 
 class LocalTopK:
@@ -215,6 +248,11 @@ def topk_enabled() -> bool:
 def enabled() -> bool:
     # default since job gmask (d6acaf703a2): bit-exact vs the ttnn path and the host on 5 masks, test_sampler_card PASS
     return os.environ.get("NEMOCHONK_SAMPLER_GMASK", "fused") == "fused"
+
+
+def draw_enabled() -> bool:
+    # opt-in until its device check passes: the draw inside the candidate stage (no manual_seed + ttnn.sampling)
+    return os.environ.get("NEMOCHONK_SAMPLER_DRAW", "ttnn") == "fused"
 
 
 def cand_enabled() -> bool:
