@@ -280,6 +280,9 @@ struct Signal {
     // a doubleword of one field a NEO (packed_at, packed_field), which the NEO's pack thread stores, a row at a
     // time, once the packer is idle.
     static constexpr uint32_t packed = 6 * line;
+    // The tile chain (conv2d_lanes_compute.cpp): a row that a NEO's packer writes between the packs of two passes,
+    // only to learn that the pack before it has ended. Nothing reads it.
+    static constexpr uint32_t pack_end = 7 * line;
 };
 
 // The spread: a NEO's count of the foreign rows it has packed, of the call `nonce`, as its field of the doubleword at
