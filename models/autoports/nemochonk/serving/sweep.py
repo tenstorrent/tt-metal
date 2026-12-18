@@ -17,7 +17,7 @@ import torch
 from ..eval.common import collect_metrics, counter_delta
 from ..tt.dispatch import HEAD_PRECISION, ring_option, service_options
 from .check_server import server
-from .launch import NAME, sampling_options
+from .launch import NAME, interleave_options, sampling_options
 
 
 def settings(parser, *, users=1, context=None):
@@ -28,12 +28,15 @@ def settings(parser, *, users=1, context=None):
     parser.add_argument("--chunk", type=int, default=128)
     ring_option(parser)
     sampling_options(parser)
+    interleave_options(parser)
     service_options(parser)
     parser.add_argument("--ready-timeout", type=int, default=1800)
 
 
 def flags(args):
     result = []
+    if getattr(args, "interleave", None) is not None:
+        result.extend(["--interleave", *map(str, args.interleave)])
     if getattr(args, "device_prefill", None) is not None:
         result.append("--device-prefill" if args.device_prefill else "--no-device-prefill")
     if getattr(args, "seeded_sampling_policy", "auto") != "auto":
@@ -227,6 +230,8 @@ def run(base, args, stats, ids):
                 **mean,
                 **step_counts(stats, offset),
             )
+            if getattr(args, "interleave", None) is not None:
+                info["interleave"] = args.interleave
             info["recomputed_prompt_tokens"] = info["computed_prompt_tokens"] - users * length * args.repeats
             print(json.dumps(info), flush=True)
             with Path("sweep.jsonl").open("a") as log:

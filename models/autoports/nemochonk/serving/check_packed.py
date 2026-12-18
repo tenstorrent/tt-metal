@@ -12,7 +12,7 @@ import torch
 from ..tt.dispatch import ring_option
 from .check_model import GREEDY, complete
 from .check_server import server
-from .launch import sampling_options
+from .launch import interleave_options, sampling_options
 from .spec_sweep import intervals, memory, plan
 from .sweep import flags, make_prompt, run, step_counts
 
@@ -75,6 +75,7 @@ def main():
     p.add_argument("--dry-run", action="store_true")
     ring_option(p)
     sampling_options(p)
+    interleave_options(p)
     args = p.parse_args()
     profile = plan("standard")
     profile["points"] = [point for point in profile["points"] if point["length"] == 128]

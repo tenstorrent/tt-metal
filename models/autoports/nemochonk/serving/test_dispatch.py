@@ -71,6 +71,28 @@ class TestDispatch(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     options(["--device-prefill", *flags_in])
 
+    def test_interleave_config(self):
+        p = argparse.ArgumentParser()
+        settings(p, users=16, context=32896)
+        for pair in (None, [1, 4], [2, 4], [2, 1]):
+            extra = ["--interleave", *map(str, pair)] if pair else []
+            args = options(flags(p.parse_args(extra)))
+            self.assertEqual(args.interleave, pair)
+            with TemporaryDirectory() as temp:
+                _, cmd = command(args, temp)
+            tt = json.loads(cmd[cmd.index("--additional-config") + 1])["tt"]
+            if pair:
+                self.assertEqual(tt["decode_interleave_prefill_steps"], pair[0])
+                self.assertEqual(tt["decode_interleave_decode_steps"], pair[1])
+            else:
+                self.assertNotIn("decode_interleave_prefill_steps", tt)
+                self.assertNotIn("decode_interleave_decode_steps", tt)
+            self.assertNotIn("decode_interleave_enabled", tt)
+        with patch("sys.stderr"):
+            for invalid in (["0", "4"], ["2", "-1"], ["1"], ["x", "1"]):
+                with self.assertRaises(SystemExit):
+                    options(["--interleave", *invalid])
+
     def test_automatic_trace_selection(self):
         p = argparse.ArgumentParser()
         settings(p, users=16, context=32896)
@@ -120,6 +142,7 @@ class TestDispatch(unittest.TestCase):
                     args = resolve(module, *argv, "--users", "16", "--context", "73728")
                     self.assertEqual((args.kv_tokens, args.pack_prefill, args.trace_bytes), (524288, 4, 96000000))
                     self.assertEqual(args.device_prefill, module is not check_penalty_server)
+                    self.assertEqual(resolve(module, *argv, "--interleave", "1", "4").interleave, [1, 4])
                     self.assertFalse(resolve(module, *argv, "--no-device-prefill").device_prefill)
                     if module is not check_penalty_server:
                         self.assertTrue(resolve(module, *argv, "--device-prefill").device_prefill)
@@ -138,6 +161,7 @@ class TestDispatch(unittest.TestCase):
                     args = resolve(module, *argv, "--users", "16", "--context", "73728")
                     self.assertEqual((args.kv_tokens, args.pack_prefill, args.trace_bytes), (524288, 0, 64000000))
                     self.assertTrue(args.device_prefill)
+                    self.assertEqual(resolve(module, *argv, "--interleave", "2", "4").interleave, [2, 4])
                     self.assertTrue(resolve(module, *argv, "--device-prefill").device_prefill)
                     self.assertFalse(resolve(module, *argv, "--no-device-prefill").device_prefill)
                     self.assertEqual(args.prefix_slots, slots)
@@ -152,7 +176,17 @@ class TestDispatch(unittest.TestCase):
                     self.subTest(module=module.__name__, args=extra),
                     patch(
                         "sys.argv",
-                        [module.__name__, "goldens", "--dry-run", *extra, "--seeded-sampling-policy", "host"],
+                        [
+                            module.__name__,
+                            "goldens",
+                            "--dry-run",
+                            *extra,
+                            "--seeded-sampling-policy",
+                            "host",
+                            "--interleave",
+                            "1",
+                            "4",
+                        ],
                     ),
                     patch("builtins.print") as output,
                 ):
@@ -161,6 +195,7 @@ class TestDispatch(unittest.TestCase):
                     launch = options(profile["flags"])
                     self.assertEqual(launch.device_prefill, device)
                     self.assertEqual(launch.seeded_sampling_policy, "host")
+                    self.assertEqual(launch.interleave, [1, 4])
 
     def test_model_direct_budget(self):
         from . import check_model

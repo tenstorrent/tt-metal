@@ -379,3 +379,65 @@ the stand-in, page audit and resident penalty experiments. Explicitly
 requesting device prefill for any of these still raises an error.
 Prefix caching alone is compatible. The API and evaluation wrappers
 pass both overrides through the same launcher.
+
+### Decode interleaving with long cold prompts
+
+The launcher and HTTP wrappers accept `--interleave PREFILL DECODE`.
+For example, add `--interleave 1 4` or `--interleave 2 4` to
+`serving.spec_sweep` to compare the standard traffic on the same build.
+The arguments count scheduler iterations. With both queues ready, the
+plugin inserts DECODE steps after PREFILL steps. Omitting the option
+leaves the plugin defaults intact (two prefill, one decode). A step
+contains only one phase. A single long request without concurrent
+decode work gets uninterrupted prefill under every setting.
+
+At 16 users and 32,768 input tokens in 1797585963, all 524,288 input
+tokens were computed once across 256 steps, with no host decode or
+preemption. The 247 decode steps used buckets 1, 2, 4, 8 and 16 for
+16, 16, 32, 64 and 119 steps respectively. Only seven steps had all
+16 users active. The earliest and latest admitted requests spent
+90.92 and 2.51 seconds respectively between first and final token.
+The measured 2.70 tokens/s per user includes prefill interference.
+End-to-end throughput was 20.66 output tokens/s.
+
+An illustrative replay starts all requests at time zero. Charge 103 ms
+for initial admission, then 5.800 s per prompt from the first observed
+prefill. Assign the 16 chunks equal duration, and charge the median
+start-to-start interval between consecutive same-active decode steps
+for each bucket (8.8, 11.7, 13.5, 17.0 and 24.5 ms). Give each new
+request 127 decode steps. For the existing policy the replay matches
+every bucket count. The prefill estimate is 92.81 s, decode 4.76 s.
+Attribute the remaining 1.47 s to 120 decode-to-prefill transitions
+at 12.2 ms each for projections. This residual includes timing noise
+and prompt variation. It does not isolate scheduler work.
+
+| Policy | Wall s | Mean TTFT s | Mean completion s | Tokens/s/user |
+| --- | ---: | ---: | ---: | ---: |
+| 2 and 1 measured | 99.14 | 51.10 | 98.14 | 2.70 |
+| 2 and 1 replay | 99.14 | 51.12 | 98.16 | 2.70 |
+| 2 and 4 projected | 102.16 | 53.19 | 74.23 | 6.04 |
+| 1 and 4 projected | 108.15 | 56.30 | 68.30 | 10.58 |
+| 2 and 8 projected | 106.68 | 55.56 | 67.07 | 11.04 |
+
+The computation assumes normal immediate first-token delivery, including
+all queueing in TTFT. With four admissions at a time and the current
+scheduler, draining each cohort before starting the next projects
+101.82 s wall and 63.55 s mean completion. Such a limit would also
+reduce concurrency for decode-heavy tasks. A 10% reduction in prompt
+work under the current policy saves an estimated 9.28 s. A 20%
+reduction in decode duration saves about 0.95 s.
+
+All nine GPQA10 prefill calls in 1797563443 finished their prompts in
+one step. With 16 simultaneous admissions and 25 ms decode steps, a
+2 and 4 policy can add 21 decode steps before the last admission
+(525 ms), and 1 and 4 can add 53 steps (1.33 s). With no prefill
+backlog the setting has no effect. The two single-agent SWE runs
+1797567445 and 1797570113 had 40 turns spanning 74 prefill steps and
+no competing decodes. If other agents continuously decode and these
+turns arrive separately, 2 and 4 adds 21 steps across all turns and
+1 and 4 adds 129, or about 9 and 55 ms per turn at B8. Such steps
+advance other users and therefore do not add directly to eval wall.
+
+At 10:22 UTC, admission analysis was estimated at 0.10 agent h and
+took 0.05. The opt-in controls and checks were estimated at 0.08 agent h
+and took 0.04. All 35 CPU checks passed with device imports blocked.

@@ -22,6 +22,22 @@ ARCH = "NemoChonkForCausalLM"
 TARGET = f"models.autoports.nemochonk.serving.adapter:{ARCH}"
 
 
+def interleave_options(parser):
+    def steps(raw):
+        value = int(raw)
+        if value < 1:
+            raise argparse.ArgumentTypeError("Interleave step counts must be positive")
+        return value
+
+    parser.add_argument(
+        "--interleave",
+        nargs=2,
+        type=steps,
+        metavar=("PREFILL", "DECODE"),
+        help="While both queues are ready, insert DECODE iterations after PREFILL iterations (plugin default 2 1)",
+    )
+
+
 def sampling_options(parser):
     parser.add_argument(
         "--device-prefill",
@@ -51,6 +67,7 @@ def options(argv=None):
     parser.add_argument("--chunk", type=int, default=2048)
     ring_option(parser)
     sampling_options(parser)
+    interleave_options(parser)
     prefix_features(parser, served=True)
     parser.add_argument("--no-prefix-prompt-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--audit-prefix-pages", type=Path, help="Write diagnostic KV ownership and final logit hashes")
@@ -155,6 +172,8 @@ def command(args, directory):
         "l1_small_size": 24576,
         "worker_l1_size": worker_l1_size(args.ring_kib),
     }
+    if args.interleave is not None:
+        tt["decode_interleave_prefill_steps"], tt["decode_interleave_decode_steps"] = args.interleave
     # Keep the original snapshot for the tokenizer and weights. The separate
     # config exposes only the text model dimensions needed by the scheduler.
     argv = [

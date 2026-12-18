@@ -17,7 +17,7 @@ import torch
 
 from ..tt.dispatch import DEFAULT_TRACE_BYTES, ring_option, service_options
 from .check_server import server
-from .launch import NAME, sampling_options
+from .launch import NAME, interleave_options, sampling_options
 from .sweep import flags
 
 GREEDY = dict(temperature=0.0, min_p=0.0)
@@ -141,6 +141,7 @@ def options(argv=None):
     p.add_argument("--cache", type=Path)
     ring_option(p)
     sampling_options(p)
+    interleave_options(p)
     service_options(p)
     p.add_argument("--lengths", type=int, nargs="+", default=[31, 32, 33, 65, 129])
     p.add_argument("--generate", type=int, default=12)
