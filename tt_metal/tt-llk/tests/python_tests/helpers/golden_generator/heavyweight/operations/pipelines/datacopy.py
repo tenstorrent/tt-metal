@@ -15,7 +15,6 @@ from ...data_transfer_blocks.data_transfer_blocks import DEST_32_BIT_FORMATS
 from ...data_transfer_blocks.l1_codec import datums_per_tile
 from ..chain import Chain, Dest, In, Out, Reg
 from ..golden import FoldLayout, Golden, OpConfig
-from ..sfpu import Typecast
 
 if TYPE_CHECKING:
     from ..arch import Arch
@@ -43,7 +42,6 @@ class DataCopyGolden(Golden):
         unpack_to_dest: Optional[bool] = None,
         broadcast: BroadcastType = BroadcastType.None_,
         acc_to_dest: Optional[bool] = None,
-        sfpu: Optional[Typecast] = None,
     ):
         """`data_copy_type` names the src register. None goes straight to Dest
         wherever the harness unpacks to Dest, and through SrcA elsewhere.
@@ -61,9 +59,6 @@ class DataCopyGolden(Golden):
         Dest. `acc_to_dest` takes two operands: the first is copied into Dest,
         and the second then overwrites it, or with True adds onto it. None
         copies one operand.
-
-        `sfpu` runs that SFPU op on each tile in Dest, after the copy and
-        before the pack. None runs none.
         """
         super().__init__(arch, blocks)
         self.data_copy_type = data_copy_type
@@ -74,7 +69,6 @@ class DataCopyGolden(Golden):
         self.transpose_dest_faces = transpose_dest_faces
         self.broadcast_type = broadcast
         self.acc_to_dest = acc_to_dest
-        self.sfpu = sfpu
 
     def output_tile_count(
         self, layout: FoldLayout, operand_tiles: Sequence[int]
@@ -121,12 +115,6 @@ class DataCopyGolden(Golden):
         copies = () if direct else range(1 if self.acc_to_dest is None else 2)
         broadcast = self.broadcast_type != BroadcastType.None_
         tilize = self.tilize_ct_dim is not None
-        # What the packer reads, once the SFPU op has run.
-        pack_cfg = cfg
-        if self.sfpu is not None:
-            pack_cfg = replace(
-                cfg, dest_format=self.sfpu.dest_format_after(cfg.dest_format)
-            )
         chain = Chain()
         if tilize:
             # A tilize reads whole rows, which span tiles, so the unpack takes
@@ -187,16 +175,14 @@ class DataCopyGolden(Golden):
                 )
             if self.transpose_dest_faces is not None:
                 self._transpose_dest(chain, cfg, tile)
-            if self.sfpu is not None and self.sfpu.runs_on_sfpu:
-                chain.then(self.sfpu_on_dest(cfg, self.sfpu, Dest(tile)))
             if self.untilize_ct_dim is None:
-                chain.then(self.dest_to_l1(pack_cfg, into=Out(tile), source=Dest(tile)))
+                chain.then(self.dest_to_l1(cfg, into=Out(tile), source=Dest(tile)))
         if self.untilize_ct_dim is not None:
             # An untilize writes whole rows, which span tiles, so the pack
             # takes every tile in one step.
             chain.then(
                 self.dest_to_l1(
-                    self._rows_of(pack_cfg, self.untilize_ct_dim),
+                    self._rows_of(cfg, self.untilize_ct_dim),
                     into=[Out(tile) for tile in tiles],
                     source=[Dest(tile) for tile in tiles],
                 )
