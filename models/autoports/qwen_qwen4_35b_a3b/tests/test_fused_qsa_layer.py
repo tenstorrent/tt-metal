@@ -94,6 +94,7 @@ POISON_PATS = [
     int(x, 16)
     for x in os.environ.get("POISON_PATS", "7FC07FC0,00000000,3F803F80,DEADBEEF,7F807F80,00010001").split(",")
 ]
+DBGDETAIL = os.environ.get("DBGDETAIL", "gq,q,iq,cs,anw,m,mloc,M,ob,out").split(",")
 POISONKV = int(os.environ.get("POISONKV", str(POISON)))  # NaN in cache rows / raw slots past the decoded position
 DETREP = int(os.environ.get("DETREP", "0"))  # determinism: rerun the step N times from restored inputs, compare
 TIE_REL = 5e-3  # bf16 comp keys and iq: per-score relative error ~1e-3
@@ -614,6 +615,19 @@ def main():
                                         if not torch.equal(x0[k].view(torch.int32), x1[k].view(torch.int32))
                                     ]
                                     dd.append(f"c{c} a{a} {name} tiles {nt[:4]}")
+                                    if c == 0 and a == B * G - 1 and name in DBGDETAIL:  # element detail
+                                        f32 = dict((nm, f) for nm, _, f in DUMP)[name]
+                                        for k in nt[:4]:
+                                            u0, u1 = untile(x0[k], f32), untile(x1[k], f32)
+                                            dif = (u0 != u1) & ~(torch.isnan(u0) & torch.isnan(u1))
+                                            rc = dif.nonzero().tolist()
+                                            print(
+                                                f"     c0 a{a} {name} tile {k}: {len(rc)} elems differ, rows "
+                                                f"{sorted(set(r for r, _ in rc))[:12]}, e.g. "
+                                                + ", ".join(
+                                                    f"({r},{cc}) {u0[r, cc]:.5g}->{u1[r, cc]:.5g}" for r, cc in rc[:4]
+                                                )
+                                            )
                                 k0 += n
                     print(f"   dump differences ({len(dd)}): {dd[:24]}")
             print(f"determinism: {nd}/{DETREP} reruns differ from run 0")
