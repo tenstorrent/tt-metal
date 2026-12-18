@@ -191,6 +191,9 @@ class Mixer(stream._BankStreamOp):
             )
 
         program = b.sending_program(build, partial, site, self.cores)
+        exchange = self.stage.exchange if indexer else None
+        if exchange is not None:
+            program = exchange.program(existing=program)
         tensors = [
             res,
             *self.projection_weights,
@@ -204,4 +207,5 @@ class Mixer(stream._BankStreamOp):
             update,
             out,
         ]
-        return lambda: ttnn.generic_op(tensors, program), x, update
+        # The entry semaphore must live as long as its captured descriptor.
+        return lambda keepalive=exchange: ttnn.generic_op(tensors, program), x, update

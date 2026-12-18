@@ -75,10 +75,19 @@ def run(mesh, args):
                 [ring.tile_rows_to_flat(ttnn.to_torch(t), 3 * 3072).float() for t in ttnn.get_device_tensors(out)]
             )
             assert values.isfinite().all() and torch.equal(values, values[:1].expand_as(values))
-            if reference is not None:
-                torch.testing.assert_close(values, reference, atol=0, rtol=0)
-            else:
+            if reference is None:
                 reference = values
+                baseline_mode = mode
+                baseline_update = ring.tile_rows_to_flat(
+                    ttnn.to_torch(ttnn.get_device_tensors(update)[0]), 3072
+                ).float()
+            elif p >= 65535 and ((mode == "tp") != (baseline_mode == "tp")):
+                # The distributed selection can permute the same IDs within
+                # each 32-way softmax partial, changing BF16 rounding.
+                assert check("vs baseline update", update, baseline_update)
+                assert check("vs baseline output", out, reference[0])
+            else:
+                torch.testing.assert_close(values, reference, atol=0, rtol=0)
 
 
 def main():
@@ -86,7 +95,9 @@ def main():
     parser.add_argument("goldens", type=Path)
     parser.add_argument("--layer", type=int, default=5)
     parser.add_argument("--positions", nargs="+", type=int, default=[511, 4096, 32768])
-    parser.add_argument("--modes", nargs="+", choices=("base", "packed", "window", "dual"), default=["window", "dual"])
+    parser.add_argument(
+        "--modes", nargs="+", choices=("base", "packed", "window", "dual", "tp"), default=["window", "dual"]
+    )
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(4)

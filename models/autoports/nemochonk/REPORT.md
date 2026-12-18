@@ -1,4 +1,4 @@
-Current item: B16 MoE pipelining during GPQA-10 | Started 2026-12-18T03:16:49Z | Next: validate timing changes and prefix correctness | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
+Current item: configuration buffer and sparse TP4 checks during GPQA-10 | Started 2026-12-18T03:20:03Z | Next: profile full step and prefix reuse, API | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -171,3 +171,9 @@ Plan 0.2 h. Prioritize gate weight fetches over the 17.301 MB of shared and expa
 ## B16 MoE pipeline
 
 Estimate 0.22 h. Position 16 layer test reads 160 experts, 522.24 µs of expert traffic without reuse. The 114 unique weights on the example 16-row prompt would take 372.1 µs. Shared, router and latent weights add 49.15 µs. Compared with 947.7 µs measured, batching the per-row traffic barriers and increasing weight depth could save up to 376 µs for a 160-read implementation. A four-expert weight FIFO runs dry whenever W2 stalls for ten W1 activations. Try 12 to allow >1 row of lookahead. Separately remove the 32-producer stop after each row. Stream signals independently with eight semaphore words carrying two exact row counts each. Expect 50–120 µs combined before weight reuse or changing numerics. Confirm exact tensors against the baseline on all four ranks.
+
+## Dispatch and index sharing probes
+
+Estimated 0.15 h for the configuration buffer probe. Blackhole HAL reserves 69 KiB on Tensix, and worker_l1_size directly selects how much of the 1.5 MiB is usable for kernels and tensors. Derive the bound from the rest of the forward step above the 10.5 ms sum at short contexts, up to roughly 1.5 ms. Test 101 KiB to increase overlap during sublayer transitions. This spends 32 KiB of space for circular buffers, so require successful full B16 binding too.
+
+e40d734ce7 queues optional TP4 indexing tests. Replicating the index scan costs at least 524.288 µs per DSA layer at 1M. Dividing among four ranks could save 393.216 µs in the DRAM floor per layer if the exchange of 2048 candidates and global selection are cheap enough. Separately evaluate GDP input-only BFP8, BF16 output. Projected savings up to 0.834 ms B1 DRAM floor. See [CPU sensitivity study](reference/notes.md).

@@ -207,10 +207,15 @@ def main():
     p.add_argument("--profile", type=int, default=0, help="Number of untimed boundary timing samples")
     p.add_argument("--compact", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--contexts", type=int, nargs="+", default=[4096, 32768])
+    p.add_argument("--ring-kib", type=int, default=69, help="Blackhole kernel config reservation")
     a = p.parse_args()
     torch.set_num_threads(6)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=128000000, l1_small_size=24576)
+    worker = ttnn.get_max_worker_l1_unreserved_size() - 1024 * a.ring_kib
+    print("worker L1", worker, "config KiB", a.ring_kib, flush=True)
+    mesh = ttnn.open_mesh_device(
+        ttnn.MeshShape(1, 4), trace_region_size=128000000, l1_small_size=24576, worker_l1_size=worker
+    )
     try:
         run(mesh, a)
     finally:

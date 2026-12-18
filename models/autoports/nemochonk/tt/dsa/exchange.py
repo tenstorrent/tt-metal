@@ -43,9 +43,13 @@ class Exchange:
         self._add_sender(coord, program, sender, link=1)
         return program
 
-    def program(self, build):
+    def program(self, build=None, *, existing=None):
+        # setup_fabric_connection picks the first free semaphore on the
+        # sender. Attach after the residual's reserved semaphore zero.
+        # MeshProgramDescriptor.__setitem__ appends instead of replacing.
         result = ttnn.MeshProgramDescriptor()
         for rank in range(self.ring):
             coord = ttnn.MeshCoordinate(0, rank)
-            result[ttnn.MeshCoordinateRange(coord, coord)] = self.attach(coord, build())
+            key = ttnn.MeshCoordinateRange(coord, coord)
+            result[key] = self.attach(coord, existing[key] if existing is not None else build())
         return result

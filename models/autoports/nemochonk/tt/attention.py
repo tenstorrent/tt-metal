@@ -92,6 +92,7 @@ class Attention:
             groups=self.index_groups if batch >= 4 and table.shape[-1] * block <= 262144 else 1,
             batch=batch,
         )
+        self.exchange = part.exchange
         self.ready = part.leaders
         self.done = 8 * len(self.ready)
         xy = self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(0, 1))
