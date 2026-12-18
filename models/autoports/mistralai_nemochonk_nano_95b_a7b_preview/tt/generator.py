@@ -203,6 +203,28 @@ class NemoGenerator:
             self.model.prefill_row(ids, 0, self.model.dummy_slot, pt, want_hidden=False)
             ttnn.synchronize_device(self.mesh)
             done[b] = round(time.perf_counter() - t, 2)
+        # continuations (start > 0: prefix-cache hits, chunked prompts) take other GDP/MoE/MQA program shapes: one per
+        # bucket at start = one block, same dummy slot and blocks
+        bs = self.block_size
+        for b in PREFILL_BUCKETS:
+            if b > max_tokens or bs + b > num_kv_blocks * bs:
+                break
+            t = time.perf_counter()
+            ids = torch.full((bs + b,), 1000, dtype=torch.int64)
+            pt = torch.arange(0, math.ceil((bs + b) / bs), dtype=torch.int32)
+            self.model.prefill_row(ids, bs, self.model.dummy_slot, pt, want_hidden=False)
+            ttnn.synchronize_device(self.mesh)
+            done[f"{bs}+{b}"] = round(time.perf_counter() - t, 2)
+        if os.environ.get("NEMOCHONK_PREFILL_P0_BUCKETS", "0") != "0":
+            # the MQA shape-stable path's start-dependent programs (every chunk bucket x key bucket x alignment),
+            # shared by all MQA layers; warmed on one layer with a scratch cache
+            from .mqa.prefill import warm_p0_shapes
+
+            i = next(i for i, b in enumerate(self.model.blocks) if b.mixer == "mqa")
+            lens = [b for b in PREFILL_BUCKETS if b <= max_tokens]
+            cap = min(self.max_seq_len, int(os.environ.get("NEMOCHONK_WARM_P0_MAX", "65536")))  # beyond: compiled lazily
+            r = warm_p0_shapes(self.model.mixer_w[i], self.mesh, lens, cap)
+            done["p0_shapes"] = r
         self.stats["prefill_warm_buckets"] = len(done)
         return done
 
