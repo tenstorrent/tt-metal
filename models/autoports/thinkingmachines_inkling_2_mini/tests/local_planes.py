@@ -19,14 +19,21 @@ from ..tt.roofline import VISITS
 from .projection import upload
 
 
-def program(x, w, out, local, quarters, stationary=False, triple=False):
+def program(x, w, out, local, quarters, stationary=False, triple=False, *, eighths=False, half=False, two_phase=False):
     coords, cores = workers(70)
     compute = ttnn.ComputeConfigDescriptor(
-        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+        math_fidelity=ttnn.MathFidelity.HiFi2 if two_phase else ttnn.MathFidelity.HiFi4,
+        fp32_dest_acc_en=True,
+        math_approx_mode=False,
     )
     compute.enable_trisc2_rvv = True
     file = "../../tests/local_planes.cpp"
     flags = [("INK_LOCAL_PLANES", "1")] if local else []
+    if eighths:
+        compute.dst_full_sync_en = True
+        flags.append(("INK_SUM_EIGHTHS", "1"))
+    if half:
+        flags.append(("INK_LOCAL_HALF", "1"))
     if quarters:
         flags.append(("INK_SUM_QUARTERS", "1"))
     if stationary:

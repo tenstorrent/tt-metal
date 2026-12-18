@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #ifdef COMPILE_FOR_TRISC
 #include "../tt/kernels/gemm.hpp"
+#ifdef INK_LOCAL_HALF
+#include "../tt/attention/half.hpp"
+#endif
 #ifdef INK_STATIONARY
 #include "../tt/decoder/stationary.hpp"
 #endif
@@ -39,6 +42,9 @@ void kernel_main() {
 #else
     matmul_block_init(0, 2);
 #endif
+#ifdef INK_LOCAL_HALF
+    ink::attn::half_inputs();
+#endif
 #ifdef INK_THREE_SLOTS
     constexpr unsigned step = 24;
     constexpr unsigned slots = 3;
@@ -65,7 +71,9 @@ void kernel_main() {
             split.push_back(8);
 #endif
             split.wait_front(8);
-#ifdef INK_SUM_QUARTERS
+#ifdef INK_SUM_EIGHTHS
+            const unsigned dest = (k + j) / 9;
+#elif defined(INK_SUM_QUARTERS)
             const unsigned dest = (k + j) / 18;
 #else
             const unsigned dest = 0;
@@ -83,11 +91,17 @@ void kernel_main() {
         w.pop_front(step);
 #endif
     }
-#ifdef INK_SUM_QUARTERS
+#if defined(INK_SUM_QUARTERS) || defined(INK_SUM_EIGHTHS)
     add_binary_tile_init();
     add_binary_tile(0, 1, 0);
     add_binary_tile(2, 3, 2);
     add_binary_tile(0, 2, 0);
+#ifdef INK_SUM_EIGHTHS
+    add_binary_tile(4, 5, 4);
+    add_binary_tile(6, 7, 6);
+    add_binary_tile(4, 6, 4);
+    add_binary_tile(0, 4, 0);
+#endif
 #endif
     tile_regs_commit();
     x.pop_front(72);
