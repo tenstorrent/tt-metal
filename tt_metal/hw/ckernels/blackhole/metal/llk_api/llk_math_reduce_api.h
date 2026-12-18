@@ -75,8 +75,9 @@ inline void llk_math_reduce_init_impl(const ckernel::TensorShape& tensor_shape) 
     _llk_math_reduce_init_<type, dim, is_fp32_dest_acc_en, math_fidelity>(tensor_shape);
 }
 
-template <PoolType type, ReduceDim dim, bool is_fp32_dest_acc_en, MathFidelity math_fidelity>
+template <PoolType type, ReduceDim dim, bool is_fp32_dest_acc_en, MathFidelity math_fidelity, bool dense_tiles = false>
 inline void llk_math_reduce_init(const std::uint32_t operandA, const std::uint32_t operandB) {
+    static_assert(!dense_tiles, "dense_tiles is supported only on Quasar");
     const std::uint32_t operand_id = get_operand_id(operandA);
     const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(operand_id);
     llk_math_reduce_init_impl<type, dim, is_fp32_dest_acc_en, math_fidelity>(tensor_shape);

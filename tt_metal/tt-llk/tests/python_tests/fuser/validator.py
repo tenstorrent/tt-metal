@@ -168,6 +168,10 @@ DENSE_TILES_CHECKS = [
         and get_chip_architecture() != ChipArchitecture.QUASAR,
         "dense_tiles is supported only on Quasar",
     ),
+    reject(
+        lambda s, a, b: s.dense_tiles and s.operation != "Reduce",
+        "dense_tiles is supported only for Reduce",
+    ),
 ]
 
 

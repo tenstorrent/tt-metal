@@ -48,6 +48,9 @@ namespace ckernel {
  *   - `REDUCE_SCALAR`: the scalar result is at face-0 `[0, 0]`; every other datum in the tile is zero.
  *   - `REDUCE_ROW`:    each row's reduced value is at column 0 of that row; every other datum in the tile is zero.
  *   - `REDUCE_COL`:    each column's reduced value is at row 0 of that column; every other datum in the tile is zero.
+ * Exception: on Quasar with `dense_tiles`, a `REDUCE_ROW` max on tiles shorter than 8 rows leaves -inf instead of zero in the unused rows.
+ * NOTE: On Quasar with `dense_tiles`, pack reads Dest according to `ocb`, so `ocb` must use the dense output tile shape.
+ * That is 1x32 for `REDUCE_COL` (16x16 for one face column inputs), 32x16 for `REDUCE_ROW` (16x16 under 32 rows) and 16x16 for `REDUCE_SCALAR`.
  * A reset to the default packer mask happens via `reduce_uninit` (or by the next non-reduce init); until then this
  * contract holds for every pack into `ocb`.
  *
@@ -79,13 +82,8 @@ ALWI void reduce_init(
         state_configure(icb, icb_scaler, ocb, call_line);
     }
     UNPACK((llk_unpack_AB_reduce_init<reduce_type, reduce_dim>(icb, icb_scaler)));
-#ifdef ARCH_QUASAR
     MATH((llk_math_reduce_init<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY, dense_tiles>(
         icb, icb_scaler)));
-#else
-    static_assert(!dense_tiles, "dense_tiles is supported only on Quasar");
-    MATH((llk_math_reduce_init<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(icb, icb_scaler)));
-#endif
     PACK((llk_pack_reduce_mask_config<reduce_dim, PackMode::Default>(ocb)));
 }
 

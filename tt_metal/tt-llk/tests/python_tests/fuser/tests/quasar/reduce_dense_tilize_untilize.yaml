@@ -1,6 +1,4 @@
-# Column reduce (always dense on Quasar) for every tile shape: the tilize unpack reads in0 (UnpackReduceTilize), the reduce writes
-# its 1-row result in the compact Dest layout of the tiny output tile (1x32, or 16x16 for one face column), and PackUntilize
-# packs that tile row-major. The sweep pairs every input tile shape with every output tile shape; the validator keeps the valid ones.
+# Column reduce with dense_tiles enabled, between tilize unpack and pack untilize, for every tile shape.
 
 operands:
   - name: "input_A"

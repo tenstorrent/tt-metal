@@ -139,13 +139,26 @@ class DenseReduceStimuliConfig(StimuliConfig):
         super().__init__(*args, **kwargs)
         self.res_tile_dimensions = res_tile_dimensions
 
-    def collect_results(self, location="0,0"):
+    def _res_config(self):
         res_shape = construct_tile_shape(self.res_tile_dimensions)
         res_config = copy.copy(self)
         res_config.tile_dimensions = self.res_tile_dimensions
         res_config.num_faces = res_shape.total_num_faces()
         res_config.face_r_dim = res_shape.face_r_dim
-        return StimuliConfig.collect_results(res_config, location)
+        return res_config
+
+    def collect_results(self, location="0,0"):
+        return StimuliConfig.collect_results(self._res_config(), location)
+
+    @property
+    def result_buffer_num_bytes(self):
+        return StimuliConfig.result_buffer_num_bytes.fget(self._res_config())
+
+    def collect_raw_result_bytes(self, location="0,0"):
+        return StimuliConfig.collect_raw_result_bytes(self._res_config(), location)
+
+    def clear_result_buffer(self, location="0,0", fill_byte=0xA5):
+        StimuliConfig.clear_result_buffer(self._res_config(), location, fill_byte)
 
 
 def reduce_input_dimensions():
@@ -281,31 +294,28 @@ def test_reduce_quasar(
                 )
 
         if dense_tiles:
-            compacted = []
-            for golden_or_ones in (golden_tensor, torch.ones_like(golden_tensor)):
-                tiles = golden_or_ones.view(
-                    -1,
-                    tile_shape.total_num_faces(),
-                    tile_shape.face_r_dim,
-                    tile_shape.face_c_dim,
-                )
-                dense = torch.zeros(
-                    tiles.shape[0],
-                    out_tile_shape.total_num_faces(),
-                    out_tile_shape.face_r_dim,
-                    tile_shape.face_c_dim,
-                    dtype=tiles.dtype,
-                )
-                if reduce_dim == ReduceDimension.Column:
-                    dense[:, :, 0, :] = tiles[:, : tile_shape.num_faces_c_dim, 0, :]
-                elif reduce_dim == ReduceDimension.Row:
-                    dense[:, :, : tile_shape.face_r_dim, 0] = tiles[
-                        :, :: tile_shape.num_faces_c_dim, :, 0
-                    ]
-                else:
-                    dense[:, 0, 0, 0] = tiles[:, 0, 0, 0]
-                compacted.append(dense.flatten())
-            golden_tensor, result_mask = compacted
+            tiles = golden_tensor.view(
+                -1,
+                tile_shape.total_num_faces(),
+                tile_shape.face_r_dim,
+                tile_shape.face_c_dim,
+            )
+            dense = torch.zeros(
+                tiles.shape[0],
+                out_tile_shape.total_num_faces(),
+                out_tile_shape.face_r_dim,
+                tile_shape.face_c_dim,
+                dtype=tiles.dtype,
+            )
+            if reduce_dim == ReduceDimension.Column:
+                dense[:, :, 0, :] = tiles[:, : tile_shape.num_faces_c_dim, 0, :]
+            elif reduce_dim == ReduceDimension.Row:
+                dense[:, :, : tile_shape.face_r_dim, 0] = tiles[
+                    :, :: tile_shape.num_faces_c_dim, :, 0
+                ]
+            else:
+                dense[:, 0, 0, 0] = tiles[:, 0, 0, 0]
+            golden_tensor = dense.flatten()
 
     mathop = mathop_mapping[reduce_dim]
 
@@ -369,11 +379,22 @@ def test_reduce_quasar(
     res_from_L1 = configuration.run().result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
-    if dense_tiles and reduce_dim == ReduceDimension.Row:
-        # Rows of the 16x16 output tile past face_r_dim are padding the reduce does not define (-inf for Max, unwritten past row 8).
-        res_tensor = torch.where(
-            result_mask.bool(), res_tensor, torch.zeros_like(res_tensor)
+    if (
+        dense_tiles
+        and reduce_dim == ReduceDimension.Row
+        and pool_type == ReducePool.Max
+        and tile_shape.face_r_dim < 8
+    ):
+        # Max on tiles under 8 rows leaves -inf in column 0 of the rows past face_r_dim (see reduce.h).
+        # Every other datum, including columns 1 to 15, is still compared against the zero golden.
+        res_tensor = res_tensor.clone().view(
+            -1,
+            out_tile_shape.total_num_faces(),
+            out_tile_shape.face_r_dim,
+            out_tile_shape.face_c_dim,
         )
+        res_tensor[:, :, tile_shape.face_r_dim :, 0] = 0
+        res_tensor = res_tensor.flatten()
 
     assert passed_test(
         golden_tensor,
