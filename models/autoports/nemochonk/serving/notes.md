@@ -598,3 +598,48 @@ Estimated 0.10–0.20 agent h for investigation and a scoped cache, about 0.08 h
 A guarded CPU replay through the pinned tokenizer, chat request type and two MistralParser objects per prompt reproduced all ten prompt lengths. An uncached run took 969 ms, with 98% of profiled time in vLLM 0.32.0 streaming_parser_engine._build_drop_info. This function compiles roughly a thousand special-token regexes for each new parser. In a paired rerun, uncached total was 1,023 ms and the prototype cache took 40 ms cold, 3.3–3.5 ms warm. These numbers measure CPU setup only. HTTP gains need a fresh run.
 
 The launcher caches one drop-token mapping and immutable LexerShape in its API process for the pinned Mistral tokenizer and canonical special-token parser configuration. The key uses tokenizer identity and the framework's memoized config object. Parser, lexer, scanner, buffering, tool calls and grammar selection remain per request. Use --no-parser-cache on launch, evaluate or check_api to repeat the control. The CPU check_chat passes interleaved lexer streams against the original parser, including split special-token literals, explicit token IDs, reasoning, different tokenizer objects, alternate config, ordinary text, auto tools and forced grammar cases. All eleven dispatch tests passed. This targets the pinned vLLM implementation and should be rechecked on a vLLM version change.
+
+### Request replay and explicit score IDs
+
+The paired B2 replay test 1797594026 passed both runs in all three modes.
+Each trial processed [352,383), [384,399) and [352,513) around a single
+preemption, rebuilding 130 generated tokens. The 224 IDs per user matched
+the cold controls. The mixed penalty and logprob path used the host sampler
+in 223 of 318 decode steps. In 1797594189 B16 repeated greedy and seeded
+pressure passed all 128 ID comparisons per request, with five preemptions
+per trial, 390–395 generated tokens rebuilt and three or four packed groups.
+The active decode bucket reached 16 and the tail reached 1.
+
+The explicit token-score extension produced HTTP 500 in 1797593854.
+Upstream CompletionRequest clears the ordinary score width when specific
+IDs are present. The plugin previously used only the cleared width, so
+vLLM's response formatter indexed an empty score list. The opted-in host
+path now keeps request-owned ID lists and copies them into submitted row
+order. Zero ordinary score width still forces a host score gather. For
+mixed requests, vLLM prioritizes specific IDs over top-k across the batch,
+so companion rows receive their ordinary raw top-k IDs in that same map.
+The original sampler processes the whole batch in its original order.
+No logits, request fields or RNG streams are replaced by the score map.
+
+Estimated 0.15–0.25 agent h for diagnosis, patch and tests. Actual effort
+about 0.11 h. Guarded CPU plugin tests passed 63 focused cases. The larger
+suite passed 377 with the same six failures in test_sample_time_grammar as
+the unchanged 9042cc6 copy. Those fixtures omit requests and the device
+grammar error handler. The separate CPU formatter check passed seven
+cases, tracing mixed rows through the installed vLLM completion API,
+logprob processor and formatter. The standard 20-score cap rejects an
+ordinary logprobs=-1 request for this vocabulary. With an unlimited cap,
+InputBatch converts -1 to the positive vocabulary width. Full-vocabulary
+companions also matched the unmodified top-k path on small CPU fixtures.
+
+The 1797594753 no-cap collision control preempted A at 545 and B at 641.
+A reused another prompt through 448 and first diverged from cold at ID
+index 180. The single-resume assertion correctly failed on B's extra
+resume. The revised probe exercises both cases twice with an explicit
+16-decode head start for A. B's 191-output trial ends at position 640
+and forces exactly one eviction. The 224-output trial retains the earlier
+pressure and requires both individual resumes on the no-cap path. Capping
+the hit prevents A from rejoining B early so both capped workloads should
+have one resume. All cold ID checks remain in force. Budget 0.06 agent h,
+actual 0.04 h. Ten CPU tests passed, including the original four-span
+log replayed against the per-resume assertions.

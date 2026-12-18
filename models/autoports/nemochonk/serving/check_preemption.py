@@ -108,7 +108,7 @@ def explicit(base, prompt):
     print("Explicit score IDs matched", ids, flush=True)
 
 
-def await_decode(stats, start, future):
+def await_decode(stats, start, future, *, minimum=1):
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if future.done():
@@ -120,7 +120,9 @@ def await_decode(stats, start, future):
                 if not line.endswith(b"\n"):
                     break
                 if json.loads(line)["step"] == "decode":
-                    return
+                    minimum -= 1
+                    if minimum == 0:
+                        return
                 start += len(line)
         time.sleep(0.005)
     raise TimeoutError("No decode before second request")

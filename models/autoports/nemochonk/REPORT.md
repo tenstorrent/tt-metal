@@ -1,4 +1,4 @@
-Current item: Fit 4096 fused prompts under the persistent L1 allocation | Started 2026-12-18T11:55:36Z | Next: Compare contiguous 4096 and masked decode replay | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
+Current item: Measure real prompt occupancy and savings from weight reuse | Started 2026-12-18T11:57:12Z | Next: Verify fused T4096 high water and replay | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -603,3 +603,7 @@ Simulating B16 via report_reuse.reads with 3 outstanding stripes and horizon 96 
 11:55 UTC. 1797594753 disabled resume cap. Two preemptions rather than the one assumed, A at 545 and B at 641. After the 448 shared hit A deviated from cold at generated ID 180. Keep negative control, add focused single-eviction case. 1797594850 schedule 28377095 at 589b63e6aa, B1/32K 8.0254 and 8.0482 ms (67.512/67.321%), 4K 7.7839 and 7.7926 ms (68.133/68.057%). Sampled gains 27.4 and 42.3 µs, all 44800 selected IDs preserved. Enable insertion unrolling.
 
 T4096 initial L1 W2 scratch estimate 776512 bytes vs ~735104 available at 149 KiB config ring in the B16 model (based on 1797573092). Estimate 0.10 h. Alias the latent projection's input configuration and result with the upper 2048 rows of immutable latent columns, written only after the projection. Reuse the route scratch as the sole W2 operand once all routing is done. The single-stage W2 drains its last output before advancing so 3 tiles suffice. Predicted footprint 729280 bytes including the contiguous 120896 byte plan. Check numeric replay, CB overlap and real integrated trace.
+
+11:57 UTC. Contiguous 4K completed in 574.86 s (0.160 h CPU). Reproduce with reference/prompt_trace.py --generate. At 28 routed layers the mean number of distinct experts is 447.86, range 365–510. T4096 vs 2×T2048 vs 8×T512 vs 32×T128 takes 1534.96 vs 1795.39 vs 3254.86 vs 7322.29 groups of up to 32 rows. Each group reads 1,671,168 bytes per chip for both projections, so 14.5% fewer groups reduces this traffic by 0.850 ms of DRAM time per layer, 23.8 ms for 4K. Extrapolating ~5 µs/group gives 36.5 ms.
+
+1797594913 fast tail matched exactly at T512 plus 262144/524288/1048064 regional context but 23.38/38.43/71.50 vs 23.35/38.93/71.81 µs per row is marginal. 1797594980 T128/512/2048 prompt routing 0/1/9/13 exact, 0 vs 9 at 2048 6280/6269 L5 and 6019/6015 L27. <0.2% on this part. Keep the default. Reproduce prefix collision on the original two-eviction control and a separate one-eviction diagnostic measuring per-request forced spans. Preserve checks against every cold ID on both workloads.

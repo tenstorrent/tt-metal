@@ -79,3 +79,54 @@ class TestResume(unittest.TestCase):
             ):
                 probe.main()
                 self.assertEqual(options(server.call_args.args[0]).no_resume_hit_cap, control)
+
+    def test_page_geometry(self):
+        self.assertEqual(probe.B_SINGLE + probe.SHARED + 1, 640)
+        self.assertEqual(probe.OUTPUT + probe.SHARED + 1, 673)
+
+        def pages(n):
+            return (n + 31) // 32
+
+        for delay in range(probe.ADMIT_AFTER, probe.ADMIT_AFTER + 8):
+            # Same difference between absolute positions at concurrent decode.
+            gap = probe.SHARED + 1 - (probe.PROMPT + delay)
+
+            def evict(shared, first):
+                return next((a, a + gap) for a in range(first, 704) if pages(a) + pages(a + gap) - shared > 25)
+
+            self.assertEqual(evict(11, 448)[0], 545)
+            self.assertEqual(evict(14, 545)[1], 641)
+            self.assertLess(evict(14, 545)[0], probe.PROMPT + probe.OUTPUT)
+
+    def test_individual_resumes(self):
+        for control in (False, True):
+            for long in (False, True):
+                spans = [(352, 383), (448, 449), (448 if control else 352, 545)]
+                counts = [0, 0, 97 if control else 162]
+                if control and long:
+                    spans.append((448, 641))
+                    counts.append(192)
+                case = dict(
+                    steps=dict(decode_buckets={2: 123}), replay=sum(counts), preemptions=len(spans) - 2, spans=spans
+                )
+                log = [
+                    dict(starts=[s], ends=[e], final=[True], reused=s, replayed_generated=k)
+                    for (s, e), k in zip(spans, counts, strict=True)
+                ]
+                probe.check_resumes(case, log, control, long)
+                for i in range(len(log)):
+                    for field, value in [
+                        ("starts", [0]),
+                        ("ends", [0]),
+                        ("final", [False]),
+                        ("reused", 0),
+                        ("replayed_generated", -1),
+                    ]:
+                        bad = log.copy()
+                        bad[i] = {**log[i], field: value}
+                        with self.assertRaises(AssertionError):
+                            probe.check_resumes(case, bad, control, long)
+                with self.assertRaises(AssertionError):
+                    probe.check_resumes(dict(case, preemptions=0), log, control, long)
+                with self.assertRaises(AssertionError):
+                    probe.check_resumes(case, log[:-1], control, long)
