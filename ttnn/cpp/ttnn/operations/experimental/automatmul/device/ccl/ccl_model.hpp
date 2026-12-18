@@ -172,7 +172,7 @@ struct LoopCosts {  // choose_workers' snd_us / rd_us / ret_us (defaults: the de
     static LoopCosts ag(uint32_t tpp, uint32_t tb);
     int pkt_flits = noc::ETH_PKT_FLITS;  // GCL3: a packet's flits on the sender's NoC route (eth_stream_times)
 };
-// GCL6 (DESIGN.md 2.77): the fused gather's loops for its placement (choose_workers): LoopCosts::ag; debug hook
+// GCL6 (DESIGN.md 2.80): the fused gather's loops for its placement (choose_workers): LoopCosts::ag; debug hook
 // CCL_PLRD=1 (A / B) also ranks the 2-tile reader by its counted cost on its NoC (the NoC1 split under the fabric bit,
 // gather_rd_us), the cost fused_of charges the chosen placement
 LoopCosts fused_ag_loops(uint32_t tpp, uint32_t tb);
@@ -211,7 +211,7 @@ struct Plan2DArgs {
     uint32_t m_mult = 1;
     bool out_l1 = false;  // GCL2: an L1 interleaved output (the 2D writers' L1 pages)
     bool one_chunk = false;  // GCL3: the one-chunk plan only (CandKw::one_chunk)
-    // GCL6 (DESIGN.md 2.77): transposed candidates too (CandKw::tr; FusedAG only: build_fused_ag puts the in0 senders
+    // GCL6 (DESIGN.md 2.80): transposed candidates too (CandKw::tr; FusedAG only: build_fused_ag puts the in0 senders
     // and the gather's gate cores in row 0 of a transposed grid)
     bool tr = false;
     bool tr_only = false;  // GCL6: transposed candidates only (CandKw::tr_only; none where tr is refused)

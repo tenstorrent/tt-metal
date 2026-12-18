@@ -10931,6 +10931,18 @@ axes x ring / line) clean. Galaxy 290786 (a09u02, 75 W): 65 points, geomean 0.76
 - Offline (5e93171228b): audit with FABRIC_BIT=1, 134 cases / 1583 programs (24 with XAG_ROW4): doors clean, 0 lock
   exposures with the EDM writes, fence clean; 830 diff 0 changes. QB2 292069: io 77 / 2 / 0, ccl 49 / 49, 100 k race
   (row-form fused / split, bf8 fused, fp32 fused) clean, bench 50 / 50 <= tt (geomean 0.682).
+- **Galaxy 292068 (a09u14, tree f1bedf9d438):** 100 k consumer race on the row-form reader (bf8 K 6144 fused and split),
+  ring and line, both axes: 8 records clean; word-compare smoke clean. Bench: 65 points, geomean 0.763, both bf8
+  q_gdn_out cells under tt (2048 265.7 vs 297.8 = 0.892, 4096 543.7 vs 555.3 = 0.979), one over: bf8 q_attn_qkv S 1024
+  ran the split (293.6 vs tt 260.6). Forced arms on the cells the price moved (fused / split, us): qkv bf8 1024 250.2 /
+  288.0, gdn_in bf8 1024 250.0 / 273.3, l70_ff2 bf8 512 / 1024 / 2048 / 4096 71.0 / 121.1 / 230.7 / 407.8 vs 70.2 /
+  127.1 / 250.5 / 500.6, l70_ff2 bf16 512 / 1024 84.5 / 157.8 vs 84.0 / 154.1, gdn_out bf8 2048 / 4096 262.1 / 542.0 vs
+  334.7 / 668.2. **Fix (the split's 1- / 4-tile gather):** its packet time is the counted reader at the stamp's cycles
+  per instruction (gather_rd_us, NoC1 readers, the row form where it applies), as the fused path's; the 2-tile loop
+  keeps XAG_RD_US, which was stamped on that very standalone gather (X7). Priced split vs measured: gdn_out bf8 2048 /
+  4096 336.7 / 646.7 vs 334.7 / 668.2; qkv bf8 1024 268 vs 288 (was 243). Picks moved (all to the faster measured
+  path): qkv / gdn_in bf8 1024 -> fused (250.2 / 250.0 vs tt 260.6 / 259.8), l70_ff2 bf8 2048 -> fused (230.7 vs 256.9).
+  With them every one of the 65 Galaxy points is at or below tt on the measured programs.
 - **REL2's 291630 hang (a08u20) is the node's.** The exact sequence replayed on a09u14 (292054: amm bf16 gdn_in / qkv
   S 128-4096 under a 15 min kill timeout) completed, and the 100 k consumer race of the call that hung (qkv bf16 S 1024
   fused, ring, both axes) was clean; a pure tt-metal arm hung on a08u20 too, which also has /scratch I/O errors. The
@@ -13797,14 +13809,20 @@ the split path's 2D program writes the chunk tensors itself:
   factory (and the collective launches) set each chunk slot's value to its chunk's address first; QB2 293172: the split
   path's chunks 16 / 16, race 4 x 100k clean. Native chunks stay off by default (CCL_OCHUNK=1 for the split path,
   CCL_OCHUNK_FUSED=1 for the fused program's, unchecked) until the chunked bench's process kill (291947 / 293572, the
-  first S 2048 arm after native chunk calls) is explained; chunked calls slice.
+  first S 2048 arm after native chunk calls) is explained; chunked calls slice. (294213: that kill is a host OOM, ~220 GB
+  python RSS at the first S 2048 call after the S 512 arms, with no hook too: being bisected.) With GCL5's fused addcmul
+  (C9) neither hook applies (chunks + addcmul unchecked: the call slices; matmul() refuses chunks with an addcmul), and the
+  chunk slots' address fix-up before the argument tables covers io kIoChunk1 .. kIoAfterChunks - 1 only.
 
 **F21, (a) / L1 weight, (b) / C3 (GCL4, after the landing; tt-metal acceptance from GCL4's probes, Galaxy 291832).**
 - F21: tt-metal's MMRS signatures' `fused_activation` runs as the split path's matmul activation (bias included),
   before the reduction, as tt-metal applies it (probe rs_relu, PCC 1.0 against the per-partial activation).
-- An all-gather weight in L1 (tt-metal's fused AG takes it, probe ag_w_l1): HELD, still refused. Served by the split
-  path it ran 1.12 / 1.07 x tt's fused AG (QB2 293572, q4_gdn_out S 512 / 2048); it is served when the fused AG reads
-  it (open).
+- An all-gather weight in L1 (tt-metal's fused AG takes it, probe ag_w_l1): served by the split path it ran 1.12 / 1.07
+  x tt's fused AG (QB2 293572, q4_gdn_out S 512 / 2048), so it was held. Now the fused AG reads an L1-interleaved weight
+  in place: wrap_ag_weight accepts it (l1_banks; the 2D in1 sender reads it tile by tile through its accessor, as the
+  2D matmul does, and plan_2d prices the L1 bank serving, kw.l1b), and the path is priced as for a DRAM weight (no
+  forced split). Offline: q4_gdn_out (K 6144, N' 1280) fused 68 / 218 us against split 137 / 458 at S 512 / 2048; its
+  programs pass the door / RVL / fence audit fabric off and on. An L1-sharded AG weight stays refused.
 - C3: an L1 output with a 2D shard spec is written by the fused AG program's 2D writers through its TensorAccessor
   (io.out_sharded), not converted after; priced as an L1 output (the writes' routes to the shard cores are not priced
   apart: open). DRAM-sharded outputs, folded x and chunked calls keep the conversion.
@@ -13814,9 +13832,14 @@ the gate / up fold (Galaxy 293045 probe: PCC 1.0 against that order). automatmul
 the row bias of the paired width before the fold (mm2d_compute: the bias pass, then `epi_pack<2>`), so matmul_io plans
 a SwiGLU + bias call on the 2D program (forced; any other plan or bias shape is refused before anything runs, and a
 TT_FATAL guards the unfused case, whose bias after the fold would be wrong). all_gather_matmul serves it on the split
-path (the fused AG keeps refusing it: a forced fused path raises). HELD (not on the head): the 100k race returned NaN on the transposed 2D grid (QB2 293572, S 1024, N' 4352,
-tr 1; S 512 tr 0 clean): a bias with SwiGLU stays refused until the transposed program's bias pass is fixed. The
-compute change (the bias pass's `epi_pack<2>`) stays in mm2d_compute; no host path builds it.
+path (the fused AG keeps refusing it: a forced fused path raises). It was held after the 100k race returned NaN at
+S 1024, N' 4352 (QB2 293572). Not the transposed grid (QB2 294213: NaN with 2D_TR=0 too): wrap_ag_weight read the
+fuse_swiglu weight, DRAM interleaved with Nt % 8 == 0, as bank-major strips (computed column b Wb + j = weight column
+b + 8 j, the output permuted back), so the pair fold took two gates or two ups, with or without a bias (the tests had
+N' 2176 only, Nt % 8 != 0, read tile by tile). Fix (e1510366536): wrap_weight(natural=true) reads a SwiGLU weight in
+place tile by tile in natural column order; matmul() refuses a SwiGLU on permuted columns (TT_FATAL). F22 then serves
+the bias on that weight (a prepared paired weight keeps refusing a bias: its strip order gives the bias no visible
+pair order). Debug hook SWIGLU_BIAS=0: refused (A / B).
 
 **C4 (the RS split path is two ops: automatmul's matmul, then tt-metal's RS): does not count against the bar.** The
 bar's condition is "tt-metal's fused op is one program and faster"; it is one program but slower on every benched RS
@@ -14430,7 +14453,7 @@ cases, nat15_cmp.py forced-config ABBA and stamp mode, nat15_zsum.py zone summar
   (tcheda/automatmul-nat15h): l1s_astream under AMM_OUT_DSTRIDE (tiles read from their 64 B slots, DRAM pages written
   as whole slots, as BANDS).
 - A / B hooks (wrong data, measurement only): AMM_DEBUG OW_A64=0, TR_TDIM=0.
-### 2.77 The fused all-gather on a transposed 2D plan; the orientation priced fused (GCL6, 2026-12-18)
+### 2.80 The fused all-gather on a transposed 2D plan; the orientation priced fused (GCL6, 2026-12-18)
 
 Branch `tcheda/automatmul-gcl6` (head 8a033cb02d5 + GCL3 f1bedf9d438). Release blocker (coordinator, 2026-12-18): the
 plain fused AG lost to tt_dit's own get_agmm_config at large S on QB2 (GCL5 294245): flux_o bf16 1.035 / 1.063 at S
@@ -14454,8 +14477,8 @@ PRICES / PLAN2D / PLANMS, cases_dit / cases_tr / cases_race / cases_q4; scripts:
   and, where either chunks, the one-chunk plan, each through fused_of (gate stalls, gather, the fused clock), and keeps
   the cheapest fused price (untransposed on a tie). The matmul-cheapest orientation is not always the fused-cheapest:
   Galaxy q_gdn_out bf8 2048 / 4096's transposed plan is matmul-cheaper and fused-dearer (+0.3 / +1.4 %, more gate stall
-  per row block); it stays untransposed. Not for SwiGLU or output chunks (no device check of a transposed collective
-  with them, GCL4; plan_2d), nor with GCL5's addcmul until its own check (the second to land adds `&& !epi.tern`).
+  per row block); it stays untransposed. Not for SwiGLU, output chunks, GCL5's fused addcmul (§2.76) or GCL4's L1
+  weight read in place: no device check of a transposed collective with them yet (plan_2d's kw.tr).
   Debug hook CCL_TR=0: untransposed only (A / B).
 - **Planning.** ccl_ops priced every AG call twice (choose_ag's price_ag, then plan_fused_ag's own): plan_fused_ag now
   takes the choice's AgPrice. Per call (krn_audit PLANMS, M1 Mac): S <= 4096 max 102 ms (was 2 x 84), S 8192 180 ms
@@ -16148,7 +16171,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   FABRIC_1D_RING falls back per topology_mapper and the op runs whatever `_ccl.topology` reports (a line runs the line
   schedules, validated here under FABRIC_1D).
 
-- **GCL6-1 (§2.77): the gather's NoC1 senders' shared-link cost is unpriced, so the placement ranks 2-tile readers
+- **GCL6-1 (§2.80): the gather's NoC1 senders' shared-link cost is unpriced, so the placement ranks 2-tile readers
   without their NoC1 split (debug hook CCL_PLRD=1 ranks with it).** QB2 294874: CCL_PLRD 1-2.5 % faster on q4_gdn_out /
   q4_mlp_gu bf16 (priced 5-13 %); Galaxy 292054 the opposite at q_gdn_out bf16 4096. Pricing the shared NoC1 links
   (X9 M1, ~0.28 us per packet) would let the placement and the price agree; until then the default stays.
@@ -16780,6 +16803,30 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   trb_m1024, ttt8_qkv_p2k; QB2 (every die) dt_dn_bf16_bf16 / bf16_bf4 / bf8_bf8 / fp32_bf16 m1024, dt_up_bf16_bf4 m1024,
   il_q27_inproj_m128 prep, l70_wo_p1k, q27_down_p4k, q27_o_p512, q27_qkvg_p2k prep, sub84_m1024, t5120_m128 prep,
   tra_m128_k4096 prep, ws_p512. Each needs its ABBA (both platforms) at the joint landing.
+  **Joint ABBA (2026-12-18): BLKMAX fails the bar; held.** 2D_BLKMAX on vs off, in place with 2D_I1VC (the planner's picks,
+  FIT4 probe E: QB2 293690 d0 / Galaxy 293691 die 10, tree dcd75cd2ca6; R2D6's forced arms in 292220 / 293569; new / old
+  sustained, ABBA means). Faster: Galaxy dt_dn_bf16_bf8 0.960 / 0.967 and dt_dn_bf8_bf8 prep 0.969 (ibw 16 -> 8),
+  dt_up_bf16_bf4 0.993 / 0.997; QB2 dt_dn_bf16_bf8 0.995 / 0.991, dt_dn_bf16_bf4 prep 0.993, q27_o in place 0.985.
+  Slower: QB2 q27_down_p4k in place 1.100 (chunk 0 tt -> amm sender), l70_wo in place 1.047, dt_dn_fp32_bf16 in place
+  1.025, q27_qkvg prep 1.011; Galaxy bs_cm prep / in place 1.124 / 1.054 (-> 4/6/8 tt), trb_m1024 1.089 (ibw 16 -> 8),
+  notra_m128_k4096 1.058 (BANDS -> 2D), notra_m1024 1.048, bias in place 1.021, q27_o prep 1.019, q27_qkvg prep 1.018.
+  The compute's block period is the pairs alone (piece 2's evidence stands), but the removed per-block constants stood in
+  for per-block costs on the sender chains at smaller ibw (the tt in0 sender's read-then-multicast, the per-block
+  multicast and credit round trips) and in 2D vs BANDS. Next: zones of trb_m1024 in place Galaxy ibw 16 vs 8 (4/4 1 x 4
+  tt) to price the per-block sender terms; BLKMAX is re-tested with them.
+  **The trb zones (FIT4 probe F, exabox 294970, Galaxy a09u02 chip 6, tree dcd75cd2ca6; fit2_zones.py + fit4z5.py: tt-metal's
+  in0 sender stamped per block).** trb_m1024 in place 2D pcm 4 pcn 4 1 x 4 tt: the in0 sender's chain binds, not compute.
+  Per block (median over the 8 senders): ibw 16 issue 2.8 k (44 cycles a page), landing wait after the issue 3.25 k,
+  credits 0.05 k, multicast 2.66 k, period 9.26 k (compute waits C_WAIT0 0.3-0.9 k a block); ibw 8 1.27 / 2.33 / 0.06 /
+  1.49 k, period 5.26 k (10.5 k per 16 K tiles: +13 %); span 145.3 k vs 160.6-162.8 k (the timed 1.089). The head's
+  chain is 6.4 k / 3.5 k (compute binds at 8.4 k / 4.3 k): its in0 page rate is the duty-averaged one (tp 48 / 41 cycles
+  at the solved read duty), but without the prefetch the senders are released by the same compute slot and read
+  together every block: at the all-rows rate (tpg_first, 100) the chain is 9.5 k / 5.2 k, as measured. Trial (debug
+  hook 2D_I0SYNC=1 in scratchpad/fit4/var/e_sync.py, not in the tree: tp = tpg_first without the prefetch): trb prices
+  189.7 / 207.5 us (measured 178.1 / 193.9: the ibw ratio 1.094 vs 1.089), 8 + 6 picks move (the tt senders to amm),
+  551 stamped -0.0112 / 0.0658 -> -0.0095 / 0.0679: ttt8_qkv_p2k and dt_dn_fp32_bf16 (tt, pcm 7 / tr 3 / 7) go from +0.03
+  to +0.15. So the tt senders are partly, not fully, in step; the concurrency of slot-released readers is the next
+  mechanism (with it, BLKMAX's ibw-8 moves).
 - **FIT2-5 (2026-12-17, §2.48 FIT2 pieces 11-12): a rows layout on a sub-device hangs (290810). CLOSED (HANG1, §2.58):
   two banks' slices on the same cores after the row clamp; fixed, K18 at launch, FIT2's guard removed.** What is known:
   - Shape and plan: sub86o_m32 prep (M 32, K 2048, N 2048, bf16 activation in DRAM, prepared bf8 strips, HiFi2, fp32

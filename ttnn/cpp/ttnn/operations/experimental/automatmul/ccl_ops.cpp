@@ -404,7 +404,7 @@ Launch convert(MeshDevice* mesh, ccl::CclLaunch ln, const std::vector<uint32_t>&
     // GCL4 (C8): the output chunks' slots hold their chunk's address before the conversion (it derives each fixup's
     // offset from the arg's value; mm2d wrote the output's address there: native_create does the same)
     for (const auto& s : ln.slots) {
-        if (s.io < prim::kIoChunk1) {
+        if (s.io < prim::kIoChunk1 || s.io >= prim::kIoAfterChunks) {  // (the chunk slots only, as native_create)
             continue;
         }
         TT_FATAL(s.io < addrs.size(), "automatmul CCL: io slot {} without an address", s.io);
@@ -999,8 +999,12 @@ CollectiveWeightPtr wrap_ag_weight(const Tensor& t, prim::Fidelity fid, uint32_t
     if (base->tw != 32) {  // NAT8 (DESIGN §2.73): the fused collectives' programs take 32x32 weight tiles
         throw std::invalid_argument("automatmul: a fused collective's weight must be in 32x32 tiles (32x16: DESIGN 2.73)");
     }
-    if (base->batch > 1 || base->l1_banks || base->trb) {
-        throw std::invalid_argument("automatmul: an all-gather weight is a DRAM [K, N'] matrix per die");
+    // GCL4 (L1 weight, (b)): an L1-interleaved weight is read in place by the fused AG's 2D in1 sender (tile by tile
+    // through its accessor, as the 2D matmul reads one; tt-metal's fused AG takes it, Galaxy 291832 probe ag_w_l1);
+    // an L1-sharded one stays refused
+    if (base->batch > 1 || (base->l1_banks && t.memory_config().memory_layout() != TensorMemoryLayout::INTERLEAVED) ||
+        base->trb) {
+        throw std::invalid_argument("automatmul: an all-gather weight is a [K, N'] matrix per die, DRAM or L1 interleaved");
     }
     auto lay = std::make_shared<prim::WeightLayout>(*base);
     lay->cached_hash_ = 0;
@@ -1095,9 +1099,10 @@ Tensor all_gather_matmul(
     }
     // GCL4 (F22): a bias with SwiGLU (tt-metal's fused AG takes it: Galaxy 293045 probe, PCC 1.0, the bias added before
     // the gate / up fold) runs the split path, whose 2D program fuses the bias before the fold (matmul_io)
-    const bool pair_bias = false;  // (GCL4 F22 held: the 2D program's bias before the fold is not landed)
+    // (debug hook SWIGLU_BIAS=0: refused, A / B)
+    const bool pair_bias = pair && o.bias.has_value() && prim::debug::get_or("SWIGLU_BIAS", "") != "0";
     if (o.bias) {
-        if (pair) {
+        if (pair && !pair_bias) {
             throw std::invalid_argument("automatmul: a bias with the SwiGLU epilogue is not served (the 2D program "
                                         "fuses a bias before a plain activation only)");
         }
@@ -1130,11 +1135,8 @@ Tensor all_gather_matmul(
                                     " is gathered by ttnn.all_gather in natural K order: pass the weight as a ttnn "
                                     "tensor (read in place), not prepare_ag_weight's K-permuted copy");
     }
-    const bool l1w = L.l1_banks != 0;  // GCL4: an L1 weight: the split path
-    if ((l1w || pair_bias) && path && *path == "fused") {
-        throw std::invalid_argument(std::string("automatmul: ") +
-                                    (l1w ? "an all-gather weight in L1" : "a bias with SwiGLU") +
-                                    " runs the split path only");
+    if (pair_bias && path && *path == "fused") {
+        throw std::invalid_argument("automatmul: a bias with SwiGLU runs the split path only");
     }
     if (x32 && path && *path == "fused") {
         throw std::invalid_argument("automatmul: a 2D fabric config runs the split path only");
@@ -1165,8 +1167,9 @@ Tensor all_gather_matmul(
     // path's native chunks below share the hook): the plans (fused and split prices) under the chunk constraint. Not
     // with SwiGLU, an L1-sharded output, a permuted in-place weight (its output columns scatter over every chunk)
     // (the fused program's chunk writes: their own hook CCL_OCHUNK_FUSED=1, checked apart from the split path's)
+    // (not with GCL5's fused addcmul: the combination is unchecked; such a call slices the one output)
     const bool fused_och = nch > 1 && prim::debug::get("CCL_OCHUNK_FUSED") == std::optional<std::string>("1") && !pair &&
-                           !sh_out && !L.out_perm && !o.output;
+                           !sh_out && !L.out_perm && !o.output && !tern;
     if (fused_och) {
         epi.ochunk = (outN / 32) / nch;
     }
@@ -1198,7 +1201,7 @@ Tensor all_gather_matmul(
         ent = std::make_shared<CclCall>();
         std::string kind = path.value_or("");
         std::optional<ccl::AgPrice> priced;  // GCL6: the choice's price, reused by plan_fused_ag (priced once)
-        if (x32 || l1w || pair_bias) {
+        if (x32 || pair_bias) {  // (GCL4: an L1 weight is priced as any other: the fused AG reads it in place)
             kind = "split";
         } else if (kind.empty()) {
             const auto geo = cost::geometry(L);
@@ -1362,7 +1365,8 @@ Tensor all_gather_matmul(
     // GCL4 hotfix (2026-12-18): the 2D program's chunk writes returned wrong data on QB2 (291947: chunk 0 PCC 0.28-0.76,
     // its bench process killed twice): off until fixed; chunked calls slice the one output (as before C8). Debug hook
     // CCL_OCHUNK=1 runs the native chunk writes (diagnosis only)
-    if (nch > 1 && !place.convert_to && !pair && prim::debug::get("CCL_OCHUNK") == std::optional<std::string>("1")) {
+    if (nch > 1 && !place.convert_to && !pair && !tern && prim::debug::get("CCL_OCHUNK") == std::optional<std::string>("1")) {
+        // (not with GCL5's fused addcmul: chunks + addcmul unchecked; the matmul_io route below slices)
         // GCL4 (C8): the chunks written by the 2D program itself (each core's block into its chunk tensors)
         OutChunks oc;
         oc.n = nch;
@@ -1746,7 +1750,7 @@ std::string ccl_choose(CollectiveWeight& w, uint32_t S, const std::optional<std:
     const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const auto& L = *w.layout;
     auto& ring = ring_of(w.mesh, w.axis, w.force_line);
-    if (ring.geo.L == 0 || (w.kind == "ag" && L.l1_banks)) {  // GCL2: a 2D fabric config; GCL4: an L1 AG weight
+    if (ring.geo.L == 0) {  // GCL2: a 2D fabric config
         return "split";
     }
     const ccl::CclRoomScope room_scope(ccl_room(w.mesh));

@@ -268,7 +268,7 @@ def test_ag_options(mesh_device, device_params, axis, path, opt):
 @pytest.mark.timeout(TIMEOUT)
 @pytest.mark.parametrize("opt", ["inplace", "prep", "bias", "odt_bf8", "x_bf8", "l1", "untransposed"])
 def test_ag_transposed(mesh_device, device_params, axis, opt):
-    """GCL6 (DESIGN.md 2.77): the fused path on a transposed 2D plan (the in0 senders and the gather's gate cores in row
+    """GCL6 (DESIGN.md 2.80): the fused path on a transposed 2D plan (the in0 senders and the gather's gate cores in row
     0, M across the columns): a flux_o-shaped call (K 3072, N' 768, S 2048) whose fused plan is transposed on QB2 and on
     either Galaxy axis (asserted through the price's "tr"), with a ttnn weight read in place or a prepared one, a fused
     bias, a bf8_b output, a bf8_b x, an L1 output; "untransposed" (CCL_TR=0) runs the same call on the column-0 plan"""
@@ -383,9 +383,9 @@ def test_all_gather_minimal_matmul_async_refusals(mesh_device, device_params, ax
     x, _ = group_x(mesh_device, axis, 128, K // n)
     with pytest.raises(ValueError):  # FSDP
         amm().all_gather_minimal_matmul_async(x, wt, cluster_axis=axis, fsdp_cluster_axis=1 - axis)
-    with pytest.raises(ValueError):  # bias with SwiGLU (GCL4 F22 held)
+    with pytest.raises(ValueError):  # bias with SwiGLU on the fused path (GCL4 F22: the split path's 2D program only)
         b = mesh_per_die(mesh_device, [torch.zeros(1, Nn)] * (R * C), ttnn.bfloat16)
-        amm().all_gather_matmul(x, wt, cluster_axis=axis, activation="swiglu", swiglu=True, bias=b)
+        amm().all_gather_matmul(x, wt, cluster_axis=axis, activation="swiglu", swiglu=True, bias=b, path="fused")
     with pytest.raises(ValueError):  # a gather buffer of the wrong width
         gb = ttnn.from_torch(torch.zeros(1, 1, 128, K // 2), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                              device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))

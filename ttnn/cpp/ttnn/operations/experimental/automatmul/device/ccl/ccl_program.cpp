@@ -325,7 +325,7 @@ Prog2D program_2d(
     k.read_ahead = c.read_ahead;
     k.cb_budget = budget.value_or(c.budget);
     k.in0_amm = true;
-    // GCL6 (DESIGN.md 2.77): the plan's orientation (only FusedAG's plans are transposed: Plan2DArgs::tr); transposed,
+    // GCL6 (DESIGN.md 2.80): the plan's orientation (only FusedAG's plans are transposed: Plan2DArgs::tr); transposed,
     // the in0 senders are row 0 (block (x, y) on core (y, x)), the in1 senders column 0, on swapped NoCs (mm2d)
     k.tr = c.tr;
     k.nob = 1;
@@ -737,7 +737,7 @@ std::vector<CclLaunch> build_fused_ag(
                          {"XAG_ILV", std::to_string(ilv)},
                          {"XAG_KBW", std::to_string(kbw)}});
         // the in0 senders, one per M block: column 0 (core (0, y)), or row 0 of a transposed plan (core (y, 0); GCL6,
-        // DESIGN.md 2.77). Each is a gate core of the gather (its gate semaphores; the workers' increments by NoC xy)
+        // DESIGN.md 2.80). Each is a gate core of the gather (its gate semaphores; the workers' increments by NoC xy)
         const uint32_t nby = pp.p.nby;
         const bool tr = c.cfg.tr;
         auto snd = [&](uint32_t y) { return tr ? Core{y, 0} : Core{0, y}; };

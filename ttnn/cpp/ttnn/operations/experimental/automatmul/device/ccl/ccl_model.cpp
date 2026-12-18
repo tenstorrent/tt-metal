@@ -357,9 +357,9 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
     kw.rem = a.rem;
     kw.amm_only = true;
     kw.one_chunk = a.one_chunk;  // GCL3
-    // GCL6: transposed candidates (FusedAG), not for a pair activation (SwiGLU), output chunks or the fused addcmul:
-    // none has a device check on a transposed collective program yet (GCL4, GCL5, 2026-12-18)
-    kw.tr = a.tr && !hw::is_pair(epi.act) && !epi.ochunk && !epi.tern;
+    // GCL6: transposed candidates (FusedAG), not for a pair activation (SwiGLU), output chunks, the fused addcmul or an
+    // L1 weight read in place: none has a device check on a transposed collective program yet (GCL4, GCL5, 2026-12-18)
+    kw.tr = a.tr && !hw::is_pair(epi.act) && !epi.ochunk && !epi.tern && !w.l1_banks;
     if (a.tr_only && !kw.tr) {
         return std::nullopt;
     }
@@ -728,7 +728,7 @@ AgPrice price_ag(
     a.ibws = ibws;
     a.grid = mm_grid(ring);
     a.out_l1 = out_l1;  // GCL2: an L1 interleaved output
-    // GCL6 (DESIGN.md 2.77): the fused AG's 2D plan in either orientation (build_fused_ag places the in0 senders / gate
+    // GCL6 (DESIGN.md 2.80): the fused AG's 2D plan in either orientation (build_fused_ag places the in0 senders / gate
     // cores in column 0 or row 0); debug hook CCL_TR=0: untransposed only (A / B)
     // Each orientation's matmul-cheapest plan is priced fused: the orientation moves the gate cores and the matmul's
     // rows per in0 sender, so the matmul-cheaper one is not always the fused-cheaper (Galaxy q_gdn_out bf8: the
@@ -773,7 +773,13 @@ AgPrice price_ag(
     // fused gather's too): its 4-stream cap T_PKT_US (X3), or the loops at tpp tiles per packet, the slower
     auto pkt_t = [&](uint32_t tpp) {
         const LoopCosts a = LoopCosts::ag(tpp, tb);
-        return pmax(pmax(T_PKT_US, a.rd_us + a.ret_us[1]), a.snd_us);
+        // the 2-tile loop is the stamped one (XAG_RD_US was stamped on this standalone gather, X7); a 1- / 4-tile reader
+        // has no stamp of its own: its counted path at the stamp's cycles per instruction (gather_rd_us, the NoC1 split
+        // included); GCL3 292068: bf8 q_attn_qkv S 1024 split measured 288 us, priced 243 with the 2-tile ratio form
+        if (tpp == 2) {
+            return pmax(pmax(T_PKT_US, a.rd_us + a.ret_us[1]), a.snd_us);
+        }
+        return pmax(pmax(T_PKT_US, gather_rd_us(tpp, tb, 1, gather_row4(tpp, kbw))), a.snd_us);
     };
     uint32_t npk = gather_stream_packets(Mt, Ktl, 2, tpp_s);
     if (gn) {  // the longest worker sequence over the group's dies (store-and-forward)
