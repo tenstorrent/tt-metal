@@ -417,7 +417,7 @@ double power_ratio(const std::string& dtype, const std::string& fid, int64_t sh,
     }
     return 1.0;
 }
-// busy core-cycles of n cores at per_core cycles each with d16 MVMUL cycles per core (16 per pair per phase); CAL2
+// busy core-cycles of n cores at per_core cycles each with d16 MVMUL cycles per core (c2::mv_pair_cycles per pair: 16 x phases, 8 x phases at th 8 / 16); CAL2
 // (DESIGN §2.72): x clk::in0_k of the activation's format (atb: its bytes per 32-row page)
 double busy_1d(const std::string& dtype, const std::string& fid, bool il, int64_t sh, int64_t sw, int64_t n, double per_core,
                double d16, double atb) {
@@ -3578,7 +3578,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     double busy;
     {  // NTP: power per busy cycle by FPU duty, with ACT's points below the 2D range (_mode1d); FIT2c: every 1D plan
         const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc;
-        busy = busy_1d(dtype, fid, ilq, sh, sw, n, per_core, double(16 * c2::phases(fid) * Mt * pcn * Kt), double(atb));
+        busy = busy_1d(dtype, fid, ilq, sh, sw, n, per_core, double(c2::mv_pair_cycles(fid, cfg.th) * Mt * pcn * Kt), double(atb));
     }
     const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * osc;
@@ -3885,7 +3885,7 @@ bool lb_above(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, cons
     const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc;
     double busy;
     const int64_t atb = cfg.atbv();
-    busy = busy_1d(dt, fid, il_applies(cfg), sh, sw, n, per_core, double(16 * c2::phases(fid) * Mt * pcn * Kt),
+    busy = busy_1d(dt, fid, il_applies(cfg), sh, sw, n, per_core, double(c2::mv_pair_cycles(fid, cfg.th) * Mt * pcn * Kt),
                    double(atb));
     const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * cfg.osc();

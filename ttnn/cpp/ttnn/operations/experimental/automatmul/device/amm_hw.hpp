@@ -76,6 +76,10 @@ double mm_pair_cycles(
     uint32_t th, uint32_t sh, uint32_t sw, Fidelity fid, uint32_t w_tile_bytes, uint32_t kdepth = 16,
     std::optional<bool> fast = std::nullopt);
 uint32_t mvmul_phases(Fidelity fid);
+// NAT14 (DESIGN.md 2.75): the FPU's MVMUL cycles of one tile pair, the TDP duty's numerator: 16 per fidelity phase on a
+// 32-row in0 tile (4 face pairs x 4 cycles, 8-row groups); 8 per phase on an in0 tile of <= 16 rows, both th 8 and th 16
+// (Spec: llk_math_matmul.h's 16x32 in0 class; TINY2's one-core probe QB2 292943: 11.05 / 12.05 cycles per pair per phase)
+inline uint32_t mvmul_pair_cycles(uint32_t th, Fidelity fid) { return (th < 32 ? 8u : 16u) * mvmul_phases(fid); }
 // Pack-thread cycles per output tile of the epilogue (_hw.act_cycles); half: act_half's rows (0: whole tiles)
 // (SFPU cycles are not counted as TDP activity: SFPU power is far below FPU power. DESIGN §1.7.)
 double act_cycles(const std::optional<ActKey>& key, uint32_t half);
