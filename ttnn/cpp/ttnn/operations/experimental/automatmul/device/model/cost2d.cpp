@@ -6259,6 +6259,9 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
         Chunk ch;
         std::vector<double> p;
         double burst = 0.0;  // SPM4 (SP_DOOR's tie rule): a reader's reads in flight to its busiest door, (s1 - 1) x tiles
+        std::vector<double> bound;  // SPM4: the DRAM bound per active count
+        bool dram_bound = false;    // SPM4: the DRAM bound binds at every active count
+        double tpb = 0.0;           // SPM4: the busiest bank's tiles a reader asks for per K block
     };
     std::vector<Cand> cands;
     for (int64_t pcn = 1; pcn <= int64_t(Nt); ++pcn) {
@@ -6383,6 +6386,8 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     // KRN (DESIGN.md 2.41): a posted DRAM output closes with the writer's fence, once per core, one
                     // read per bank written
                     // the price at Av active items (the rest zero-filled when the output is expanded)
+                    double bound_dram = 0.0;
+                    bool dram_binds = false;
                     auto price = [&](int64_t Av) {
                         const int64_t Zv = sp.zero_fill ? T - Av : 0;
                         const int64_t qv = (Av + G - 1) / G, zqv = (Zv + G - 1) / G;
@@ -6420,12 +6425,18 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                             : l1sh  ? std::max(double(Av) * double(KtNt) / double(kw.l1b),
                                                double(std::min<int64_t>(Av, sh_exp) * sh_tiles)) * svc
                                     : double(Av) * double(KtNt) / double(kw.l1b) * svc;
+                        // (SPM4: the DRAM bound alone and whether it binds, for the plateau rule below)
+                        bound_dram = dram_us;
+                        dram_binds = !kw.l1b && dram_us + lat0 + tail >= core && dram_us >= serve_w_us;
                         return period(std::max({core, dram_us + lat0 + tail, serve_w_us + lat0 + tail}),
                                       uint32_t(cores), fk / 1e3);
                     };
-                    std::vector<double> pv;
+                    std::vector<double> pv, pb;
+                    bool all_dram = true;
                     for (const int64_t Av : Avs) {
                         pv.push_back(price(Av));
+                        pb.push_back(bound_dram);
+                        all_dram = all_dram && dram_binds;
                     }
                     const double t = pv.back();  // the price at A (every item when nnz is unknown)
                     {
@@ -6452,7 +6463,11 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         ch.Mt = Mt;
                         ch.Nt = Nt;
                         ch.t_us = t;
-                        cands.push_back(Cand{ch, std::move(pv), door_burst});
+                        // SPM4: the reader's busiest-bank tiles per K block (a DRAM-interleaved weight; the plateau rule)
+                        const double tpb = (!kw.l1b && !kw.bpb)
+                                               ? sp_door_pattern(int64_t(Kt), int64_t(Nt), pcn, ibw, false).blk
+                                               : 0.0;
+                        cands.push_back(Cand{ch, std::move(pv), door_burst, std::move(pb), all_dram, tpb});
                     }
                 }
                 }  // res
@@ -6487,6 +6502,44 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
             best_r = r;
             best_burst = c.burst;
             best = std::make_pair(c.p.back(), c.ch);
+        }
+    }
+    // SPM4 (DESIGN 2.43 R1 SPM4, a decision rule like the 1D il tie rule, DESIGN 2.33): when the pick is DRAM-bound at
+    // every active count, every candidate DRAM-bound at the same bound (within TIE at each count) ties on the bound: the
+    // prices then differ only by the last block's tail (< 0.3 %), while the measured times differ by up to 18 % through
+    // the door-side cost of a reader's per-block burst to one bank, which is not priced yet (agent GDDR's per-(source,
+    // door) law). Among them: the smallest busiest-bank tiles per K block (the measured order in every sparse sweep:
+    // Galaxy 291826 / QB2 291827), then more readers, then generation order. Not under SP_FORCE / SP_DOOR.
+    if (best && !door_term && !debug::get("SP_FORCE")) {
+        const Cand* b = nullptr;
+        for (const auto& c : cands) {
+            if (c.p.back() == best->first && c.ch.cfg.pcn == best->second.cfg.pcn && c.ch.cfg.bg == best->second.cfg.bg &&
+                c.ch.cfg.ibw == best->second.cfg.ibw && c.ch.cfg.sp_res == best->second.cfg.sp_res &&
+                c.ch.cfg.sp_mc == best->second.cfg.sp_mc && c.ch.cfg.sh == best->second.cfg.sh) {
+                b = &c;
+                break;
+            }
+        }
+        if (b && b->dram_bound && b->tpb > 0.0) {
+            const Cand* w = b;
+            for (const auto& c : cands) {
+                // (the same tiles per K block as the pick: the reader's priced loop per block is then the same, so the
+                // candidates differ in how that block spreads over the banks and in the readers, not in loop work the
+                // price may misjudge)
+                if (!c.dram_bound || c.tpb <= 0.0 || c.ch.cfg.pcn * c.ch.cfg.ibw != b->ch.cfg.pcn * b->ch.cfg.ibw) {
+                    continue;
+                }
+                bool tie = true;
+                for (size_t i = 0; i < Avs.size() && tie; ++i) {
+                    tie = std::abs(c.bound[i] - b->bound[i]) <= TIE * b->bound[i];
+                }
+                if (tie && (c.tpb < w->tpb || (c.tpb == w->tpb && c.ch.cfg.cores > w->ch.cfg.cores))) {
+                    w = &c;
+                }
+            }
+            if (w != b) {
+                best = std::make_pair(w->p.back(), w->ch);
+            }
         }
     }
     return best;
