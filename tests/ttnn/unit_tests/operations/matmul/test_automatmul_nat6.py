@@ -249,3 +249,79 @@ def test_nat6_dram_sharded_weight(device, wl, M, wdt):
     io = info(w).get("io", [])
     assert not [s for s in io if not s.startswith("in0: batch")], io
     check(f"dram_sharded:{wl}:{M}:{wdt}", y, a_q @ w_q, floor=0.998 if wdt == "bf16" else 0.997)
+
+
+# ----------------------------------------------------------------- R9b / R9d: tiny-tile input + bias; refusals
+def tiny_act(device, M, K, th, seed=1):
+    torch.manual_seed(seed)
+    a = ttnn.from_torch(torch.randn(1, 1, M, K) * 0.5, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                        tile=ttnn.Tile((th, 32)))
+    return a, ttnn.to_torch(a).float()
+
+
+@pytest.mark.parametrize("th, M", [(16, 16), (16, 64), (16, 256), (8, 8), (8, 32)])
+@pytest.mark.parametrize("activation", [None, "silu"])
+def test_nat6_tiny_tile_bias(device, th, M, activation):
+    """R9b: a [1, N] bias in the input's th x 32 tiles (as tt-metal fuses it) is fused by the tiny-tile plans (or goes
+    to 32x32 tiles with the input where no tiny-tile plan exists); never added after"""
+    K, N = 1024, 1024
+    w_q, w = raw(device, K, N)
+    a, a_q = tiny_act(device, M, K, th)
+    torch.manual_seed(5)
+    b = ttnn.from_torch(torch.randn(1, N) * 0.5, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                        tile=ttnn.Tile((th, 32)))
+    b_q = ttnn.to_torch(b).float().reshape(1, N)
+    y = amm.linear(a, w, bias=b, activation=activation)
+    io = info(w).get("io", [])
+    assert not any(s.startswith("bias: added") for s in io), io
+    ref = ACT[activation](a_q @ w_q + b_q)
+    check(f"tiny_bias:{th}:{M}:{activation}", y, ref)
+    yt = ttnn.linear(a, w, bias=b, activation=activation)  # (tt-metal's fused tiny-tile bias, for the record)
+    check(f"tiny_bias_tt:{th}:{M}:{activation}", yt, ref)
+
+
+def test_nat6_tiny_input_bias32(device):
+    """a 32x32-tile bias with 16x32-tile input (tt-metal's linear fails: binary_ng takes 32x32 tiles): the call runs on
+    32x32 tiles (the 16x32 retile is exact) with the bias fused"""
+    K, N, M = 1024, 1024, 64
+    w_q, w = raw(device, K, N)
+    a, a_q = tiny_act(device, M, K, 16)
+    b, b_q = bias(device, (1, N))
+    y = amm.linear(a, w, bias=b, activation="silu")
+    check("tiny_input_bias32", y, ACT["silu"](a_q @ w_q + b_q))
+
+
+@pytest.mark.parametrize("kind", ["int32", "bias16_on_32", "bias32_on_8"])
+def test_nat6_bias_refusals(device, kind):
+    """bias configurations ttnn's add cannot take (tt-metal's linear fails on them, or adds an integer bias wrongly):
+    ValueError before the matmul runs"""
+    K, N = 1024, 1024
+    w_q, w = raw(device, K, N)
+    if kind == "bias32_on_8":
+        a, _ = tiny_act(device, 32, K, 8)
+    else:
+        a, _ = act(device, (1, 1, 64, K))
+    if kind == "int32":
+        b = ttnn.from_torch(torch.randint(-3, 4, (1, N)).to(torch.int32), dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT,
+                            device=device)
+    else:
+        b = ttnn.from_torch(torch.randn(1, N), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                            tile=ttnn.Tile((16, 32)) if kind == "bias16_on_32" else ttnn.Tile((32, 32)))
+    with pytest.raises(ValueError):
+        amm.linear(a, w, bias=b)
+
+
+# ------------------------------------------------------------------ F13: a trailing activation with a bf4 output
+@pytest.mark.parametrize("name, f, floor", [("square", torch.square, 0.95), ("mish", torch.nn.functional.mish, 0.94)])
+def test_nat6_trailing_activation_bf4(device, name, f, floor):
+    """as tt-metal's linear: the matmul writes bfloat4_b, ttnn.unary_chain runs on it (its accuracy is bf4's)"""
+    K, N, M = 1024, 1024, 64
+    w_q, w = raw(device, K, N)
+    a, a_q = act(device, (1, 1, M, K))
+    y = amm.linear(a, w, activation=name, dtype=ttnn.bfloat4_b)
+    assert y.dtype == ttnn.bfloat4_b
+    yt = ttnn.linear(a, w, activation=name, dtype=ttnn.bfloat4_b)
+    ref = f(a_q @ w_q)
+    p_amm = check(f"trail_bf4:{name}", y, ref, floor=floor)
+    p_tt = pcc(ttnn.to_torch(yt).float().reshape(ref.shape), ref)
+    assert p_amm >= p_tt - 0.01, (p_amm, p_tt)

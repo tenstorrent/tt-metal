@@ -857,9 +857,11 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         if _is_swiglu(act) and not w.pairs:
             raise ValueError('activation="swiglu" needs a paired weight: prepare_weight(device, (W_gate, W_up), '
                              'swiglu=True)')
-        if trail is not None and (_is_swiglu(act) or dtype == ttnn.bfloat4_b):
+        # (NAT6, F13: a bfloat4_b output is taken, as tt-metal's linear: the matmul writes bf4, unary_chain runs on it;
+        # exabox 291640: tt-metal accepts it, its accuracy that of bf4 rounding before the activation)
+        if trail is not None and _is_swiglu(act):
             raise ValueError(f"activation {trail} is not fused by automatmul and runs after the call (ttnn.unary_chain), "
-                             "which takes no SwiGLU pair and no bfloat4_b output")
+                             "which takes no SwiGLU pair")
         if output_tile is not None:
             th = a.tile.tile_shape[0] if a.layout == ttnn.TILE_LAYOUT else 32
             if list(output_tile.tile_shape) != [th, 32]:
