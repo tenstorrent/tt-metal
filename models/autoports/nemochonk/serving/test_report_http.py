@@ -43,6 +43,11 @@ class TestServedRoutes(unittest.TestCase):
         self.assertEqual(contribution(dict(point, bfp8_w1=True), 16, step, routes), (hits, cost))
         control = floors.decode(routes[None], 32768, index_shards=4, kv_shards=4, bfp8_vocab=65536)
         self.assertAlmostEqual(cost, 1000 * sum(control.values()) / floors.BANDWIDTH)
+        native = dict(point, bfp8_w1=True, batch_bfp8_w1=True)
+        native_hits, reduced = contribution(native, 16, step, routes)
+        self.assertEqual(native_hits, hits)
+        saving = floors.MOE * 3072 * 4096 // 4 * (2 - 17 / 16)
+        self.assertAlmostEqual(cost - reduced, 1000 * saving / floors.BANDWIDTH)
 
     def test_ignore_inactive_warmup_and_flush(self):
         with tempfile.TemporaryDirectory() as name:

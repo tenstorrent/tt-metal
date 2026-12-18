@@ -9,7 +9,7 @@ import torch.nn.functional as F
 import ttnn
 
 from ..dense import BF16, Exchange, Wide, args, coords, flat, ring, stream
-from ..dispatch import BFP8_W1
+from ..dispatch import BATCH_BFP8_W1, BFP8_W1
 from ..terminal.head import compute
 from . import layout
 from .reader_rows import reserve
@@ -265,6 +265,7 @@ class MoE:
     emulate_shared = None
     test_w1 = False
     bfp8_w1 = BFP8_W1
+    batch_native_w1 = BATCH_BFP8_W1
 
     def __init__(self, mesh, ckpt, index, cache=None):
         self.mesh = mesh

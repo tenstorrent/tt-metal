@@ -11,7 +11,13 @@ from .cache_size import CacheSize, default_tokens
 UNRESERVED = 1_530_976
 DEFAULT_RING_KIB = 149
 HEAD_PRECISION = "bfp8"
-BFP8_W1 = os.environ.get("NEMO_BFP8_W1", "0") == "1"
+# 1 selects the single-row kernel only. 2 also reads native columns
+# in the batched decoder. Both use the same rounded BF16 prompt copy.
+W1_MODE = os.environ.get("NEMO_BFP8_W1", "0")
+if W1_MODE not in ("0", "1", "2"):
+    raise ValueError("NEMO_BFP8_W1 must be 0, 1, or 2")
+BFP8_W1 = W1_MODE != "0"
+BATCH_BFP8_W1 = W1_MODE == "2"
 DEFAULT_TRACE_BYTES = 64_000_000
 PACKED_TRACE_BYTES = 96_000_000
 WIDE_TRACE_BYTES = 160_000_000

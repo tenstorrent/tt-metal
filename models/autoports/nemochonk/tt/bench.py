@@ -67,6 +67,14 @@ def run(mesh, args):
                 layer.stage.both_gates = False
             if args.batch_rebalance:
                 layer.stage.batch_rebalance = True
+            if args.gdp_depth is not None:
+                layer.stage.depth = args.gdp_depth
+            if args.gdp_state_vc is not None:
+                layer.stage.state_vc = args.gdp_state_vc
+            if args.gdp_reset_vc is not None:
+                layer.stage.reset_vc = args.gdp_reset_vc
+            if args.gdp_release is not None:
+                layer.stage.direct_release = args.gdp_release
             if args.gdp_schedule is not None:
                 assert batch == 16
                 layer.stage.batch_schedule = args.gdp_schedule
@@ -347,7 +355,7 @@ def main():
         ),
         help="Override DSA query ownership",
     )
-    p.add_argument("--wide-retain", type=int, choices=(0, 1, 2), help="B1 residual update schedule")
+    p.add_argument("--wide-retain", type=int, choices=(0, 1, 2, 4), help="B1 residual update schedule")
     p.add_argument("--defer-w2", action="store_true", help="Delay B1 GDP W2 reads until W1 completes per bank")
     p.add_argument("--gdp-readout", type=int, choices=range(4), help="B1 compact readout mode")
     p.add_argument("--batch-readout", type=int, choices=range(4), help="Batched compact readout mode")
@@ -356,6 +364,24 @@ def main():
         "--no-both-gates", action="store_true", help="Only precompute gates for the first B16 user per worker"
     )
     p.add_argument("--batch-rebalance", action="store_true", help="Read GDP replica columns once at B2–16")
+    p.add_argument("--gdp-depth", type=int, choices=range(3, 16), help="B16 GDP weight buffer depth")
+    p.add_argument(
+        "--gdp-state-vc",
+        type=int,
+        choices=range(-1, 6),
+        help="B16 state VC, -1 inherited, 0–3 fixed, 4 by worker, 5 by row pair and head",
+    )
+    p.add_argument(
+        "--gdp-reset-vc",
+        action=argparse.BooleanOptionalAction,
+        help="Restore VC 1 on B16 GDP state and projection readers at exit",
+    )
+    p.add_argument(
+        "--gdp-release",
+        type=int,
+        choices=range(3),
+        help="B16 W2 release, 0 baseline, 1 direct, 2 also retain all waves",
+    )
     p.add_argument("--gdp-schedule", type=int, choices=(1, 17, 33, 49, 97), help="B16 GDP readout and state handoff")
     p.add_argument("--gdp-gather", type=int, choices=(*range(8), 13, 21, 29), help="Batched GDP gather mode")
     p.add_argument("--tiled-readout", action="store_true", help="Send B16 GDP readout directly to W2 workers")
@@ -368,6 +394,8 @@ def main():
     p.add_argument("--contexts", type=int, nargs="+", default=[4096, 32768])
     ring_option(p)
     a = p.parse_args()
+    if a.batch != 16 and any(v is not None for v in (a.gdp_depth, a.gdp_state_vc, a.gdp_reset_vc, a.gdp_release)):
+        p.error("The GDP depth, VC and release controls require --batch 16")
     torch.set_num_threads(6)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     assert ttnn.get_max_worker_l1_unreserved_size() == UNRESERVED
