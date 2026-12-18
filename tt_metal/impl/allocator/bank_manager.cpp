@@ -162,6 +162,7 @@ BankManager::BankManager(
     buffer_type_(buffer_type),
 
     alignment_bytes_(alignment_bytes),
+    dram_alignment_bytes_(dram_alignment_bytes),
     allocator_dependencies_(dependencies) {
     unsigned int bank_id = 0;
     for (const auto bank_offset : bank_offsets) {
@@ -190,8 +191,16 @@ BankManager::BankManager(
     bank_id_to_bank_offset_(bank_id_to_bank_offset),
     interleaved_address_limit_(interleaved_address_limit),
     alignment_bytes_(alignment_bytes),
+    dram_alignment_bytes_(dram_alignment_bytes),
     allocator_dependencies_(dependencies) {
     validate_num_banks(bank_id_to_bank_offset_.size(), buffer_type_, disable_interleaved);
+    // Bottom-up allocations can start at the address limit, and each buffer must start at a multiple of the DRAM
+    // alignment.
+    TT_FATAL(
+        interleaved_address_limit_ % dram_alignment_bytes_ == 0,
+        "Address limit {} is not aligned to the DRAM alignment {} B",
+        interleaved_address_limit_,
+        dram_alignment_bytes_);
 
     // Initialize all allocators; sets up allocator-dependent members
     // Pass in the DRAM alignment to ensure L1<->DRAM or DRAM<->DRAM data transfers are aligned
@@ -448,11 +457,12 @@ uint64_t BankManager::allocate_buffer(
             largest_placeable,
             l1_small_hint(buffer_type_, bank_size()));
     }
+    // DRAM <-> L1 transfers need each buffer to start at a multiple of the DRAM alignment.
     TT_FATAL(
-        chosen.value() % alignment_bytes_ == 0,
-        "Chosen address {} is not aligned to {} B",
+        chosen.value() % dram_alignment_bytes_ == 0,
+        "Chosen address {} is not aligned to the DRAM alignment {} B",
         chosen.value(),
-        alignment_bytes_);
+        dram_alignment_bytes_);
 
     auto address = alloc->allocate_at_address(chosen.value(), size_per_bank);
     TT_FATAL(address.has_value(), "Allocator failed to place at chosen address {}", chosen.value());
@@ -521,6 +531,7 @@ BankManager& BankManager::operator=(BankManager&& that) noexcept {
     allocators_ = std::move(that.allocators_);
     interleaved_address_limit_ = that.interleaved_address_limit_;
     alignment_bytes_ = that.alignment_bytes_;
+    dram_alignment_bytes_ = that.dram_alignment_bytes_;
     allocator_dependencies_ = std::move(that.allocator_dependencies_);
     allocated_ranges_cache_ = std::move(that.allocated_ranges_cache_);
     return *this;
