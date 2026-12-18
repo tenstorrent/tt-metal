@@ -201,6 +201,8 @@ class Router:
 
 
 class MoE:
+    input_groups = False
+
     def __init__(self, mesh, ckpt, index, cache=None):
         self.mesh = mesh
         assert ckpt.config["hybrid_layer_pattern"][index + 1] == "E"
@@ -227,7 +229,8 @@ class MoE:
             layout.dense(mesh, 2, [raw("gate.weight")] * 4),
             layout.dense(mesh, 3, [raw("routed_expert_down_proj.weight")] * 4),
         ]
-        self.up, self.down = layout.experts(mesh, index, raw, cache)
+        self.input_groups = type(self).input_groups
+        self.up, self.down = layout.experts(mesh, index, raw, cache, input_groups=self.input_groups)
 
     schedule = 7
     profile_workers = False
@@ -304,6 +307,8 @@ class MoE:
             for kernel in kernels:
                 if Path(kernel.kernel_source).parent == HERE and Path(kernel.kernel_source).name != "worker.cpp":
                     kernel.defines = defines
+                if self.input_groups and Path(kernel.kernel_source).name == "worker.cpp":
+                    kernel.defines = [*kernel.defines, ("NEMO_INPUT_GROUPS", "1")]
                 if self.row_activation and Path(kernel.kernel_source).name == "worker.cpp":
                     kernel.defines = [*kernel.defines, ("NEMO_ROW_ACTIVATION", "1")]
                 if self.correction and Path(kernel.kernel_source).name in {

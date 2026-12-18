@@ -103,6 +103,7 @@ class Group:
                 core_ranges=self.cores,
                 compile_time_args=[role, rows, n] + (ct if name == "traffic" else []),
                 defines=([("NEMO_REUSE", str(reuse))] if reuse and role != SHARED else [])
+                + ([("NEMO_INPUT_GROUPS", "1")] if name == "compute" and layer.input_groups else [])
                 + ([("NEMO_MOE_STRIPE", "1")] if striped else [])
                 + (
                     [("NEMO_ROW_ACTIVATION", "1")]

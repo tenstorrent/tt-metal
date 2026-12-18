@@ -21,6 +21,10 @@
 #include "activation.hpp"
 #include "partition_probe.hpp"
 #include "assignment.hpp"
+#ifndef NEMO_INPUT_GROUPS
+#define NEMO_INPUT_GROUPS 0
+#endif
+
 void kernel_main() {
 #ifdef MOE_PAYLOAD
     projection::run();
@@ -47,9 +51,9 @@ void kernel_main() {
     constexpr bool blocked = (MOE_BLOCK & (k == 24 ? 1 : 2)) && MOE_GROUP == 32 && !(NEMO_TIMING_MASK & 4);
     auto init = [](uint32_t activation) {
         if constexpr (blocked) {
-            matmul_block_init<true>(activation, 1, 0, 1, 1, k);
+            matmul_block_init<true>(activation, 1, NEMO_INPUT_GROUPS, 1, 1, k);
         } else {
-            matmul_init(activation, 1);
+            matmul_init(activation, 1, NEMO_INPUT_GROUPS);
         }
     };
     init(0);
@@ -80,7 +84,7 @@ void kernel_main() {
         for (uint32_t j = 0; j < cols; ++j) {
             if constexpr (blocked) {
                 for (uint32_t i = 0; i < k; i += 8) {
-                    matmul_block_k<true>(x, 1, i, j * k + i, j, 0, 1, 1, k, 8, 1);
+                    matmul_block_k<true>(x, 1, i, j * k + i, j, NEMO_INPUT_GROUPS, 1, 1, k, 8, 1);
                 }
             } else {
                 for (uint32_t i = 0; i < ((NEMO_TIMING_MASK & 4) ? 1 : k); ++i) {

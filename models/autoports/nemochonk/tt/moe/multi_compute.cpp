@@ -78,6 +78,10 @@ void reused() {
     cb_pop_front(w, kt);
 }
 
+#ifndef NEMO_INPUT_GROUPS
+#define NEMO_INPUT_GROUPS 0
+#endif
+
 void kernel_main() {
 #ifdef NEMO_PARALLEL_SHORTCUT
     static_assert(role == expert);
@@ -155,7 +159,7 @@ void kernel_main() {
             for (uint32_t u = 0; u < batch; ++u) {
                 cb_wait_front(2, 24);
                 for (uint32_t e = 0; e < 10; ++e) {
-                    matmul_init(2, 3);
+                    matmul_init(2, 3, NEMO_INPUT_GROUPS);
                     tile_regs_acquire();
                     dot<2, 3, 24>();
                     activate_expert();
@@ -164,7 +168,7 @@ void kernel_main() {
                 cb_pop_front(2, 24);
             }
         } else {
-            matmul_init(2, 3);
+            matmul_init(2, 3, NEMO_INPUT_GROUPS);
             for (uint32_t u = 0; u < batch; ++u) {
                 tile_regs_acquire();
                 for (uint32_t e = 0; e < 10; ++e) {

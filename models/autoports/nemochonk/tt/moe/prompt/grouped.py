@@ -113,6 +113,15 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
 
 
 def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
+    result = _expert_parts(layer, rows, ids, latent, out, full, group_rows)
+    if layer.input_groups:
+        for op in result[0]:
+            if Path(op.kernel_source).name in {"partition_compute.cpp", "experts.cpp"}:
+                op.defines = [*op.defines, ("NEMO_INPUT_GROUPS", "1")]
+    return result
+
+
+def _expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
     assert 1 <= rows <= 2048
     m = group_rows or (8 if rows <= 256 else 16 if rows <= 512 else Pipeline.group_rows)
     if full and full.partitioned and rows <= 512:

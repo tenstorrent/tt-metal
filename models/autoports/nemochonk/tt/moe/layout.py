@@ -49,11 +49,22 @@ def native():
     return fp32.native_helpers()
 
 
-def experts(mesh, index, raw, cache):
+def pack_input_groups(w, readers):
+    # Keep individual hardware tiles [out, in]. An E2M1 block of 32
+    # input channels splits into two 16-value BFP8_B face rows without
+    # introducing values from a different E8M0 group into either one.
+    cols = w.shape[-1] // 32
+    rows = w.reshape(len(w), 8, readers, -1, 32, cols, 32)
+    return rows.transpose(-3, -2).reshape(len(w), 8, readers, -1, 32)
+
+
+def experts(mesh, index, raw, cache, *, input_groups=False):
+    pack = pack_input_groups if input_groups else pack_group
+    version = "v2" if input_groups else "v1"
     results = [[], []]
     for wi, readers in enumerate((4, 3)):
         for start in range(0, 512, GROUP):
-            path = None if cache is None else str(cache / f"moe_v1_{index}_{wi}_{start}")
+            path = None if cache is None else str(cache / f"moe_{version}_{index}_{wi}_{start}")
             layouts = None
             if not stream.stream_cache_exists(path, BFP):
                 key = lambda i: f"experts.{i}.w{wi+1}.weight"
@@ -62,7 +73,7 @@ def experts(mesh, index, raw, cache):
                 weights = fp32.unpack(packed, scales, native()).view(GROUP, -1, 4096 if wi else 768)
                 layouts = []
                 for shard in weights.chunk(4, dim=2 if wi else 1):
-                    wt = pack_group(shard, readers)
+                    wt = pack(shard, readers)
                     layouts.append(wt.permute(0, 2, 3, 1, 4).reshape(-1, 256))
             results[wi].append(stream.as_stream_tensor(mesh, layouts, GROUP * 96 * 32, BFP, path))
         print("loaded layer", index, "expert matrix", wi + 1, flush=True)

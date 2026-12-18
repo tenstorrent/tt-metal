@@ -43,12 +43,16 @@ void emit() {
     cb_push_back(out, 1);
 }
 
+#ifndef NEMO_INPUT_GROUPS
+#define NEMO_INPUT_GROUPS 0
+#endif
+
 void kernel_main() {
     if constexpr (role == expert) {
         compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
         cb_wait_front(0, 24);
         for (uint32_t e = 0; e < 10; ++e) {
-            matmul_init(0, 1);
+            matmul_init(0, 1, NEMO_INPUT_GROUPS);
             tile_regs_acquire();
             dot<0, 1, 24>();
             activate_expert();
@@ -94,7 +98,7 @@ void kernel_main() {
         }
         if constexpr (role == latent) {
             reconfig_data_format<SrcOrder::Reverse>(2, 3);
-            matmul_init(2, 3);
+            matmul_init(2, 3, NEMO_INPUT_GROUPS);
             tile_regs_acquire();
             for (uint32_t e = 0; e < 10; ++e) {
                 cb_wait_front(2, 32);

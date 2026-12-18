@@ -13,11 +13,32 @@ from ...reference.fp32 import Checkpoint, rms, snapshot_path
 from ..check_dense import check
 from ..dense import flat, ring
 from ..probe import traced_us
-from . import MoE, MoeExchange
+from . import MoE, MoeExchange, layout
 
 
 def unpack(tensor):
     return ring.tile_rows_to_flat(ttnn.to_torch(ttnn.get_device_tensors(tensor)[0]), 1024)
+
+
+def verify_expert_storage(layer, ckpt, index):
+    """Reassemble selected checkpoint matrices from the actual per-bank device contents."""
+    assert layer.input_groups
+    for matrix, chunks in enumerate((layer.up, layer.down), 1):
+        width = 24 if matrix == 1 else 32
+        # Inspect the first and last groups, with the first and last ID
+        # inside each. The TP shards cover complementary axes in W1/W2.
+        for chunk in (0, len(chunks) - 1):
+            actual = []
+            for rank in ttnn.get_device_tensors(chunks[chunk]):
+                tiles = ttnn.to_torch(rank).reshape(layout.GROUP, 96, 32, 8, 32)
+                rows = tiles[[0, -1]].permute(0, 3, 1, 2, 4)
+                w = rows.reshape(2, -1, width, 32, 32).transpose(2, 3).reshape(2, -1, width * 32)
+                actual.append(w.float())
+            joined = torch.cat(actual, dim=matrix)
+            for n, expert in enumerate((chunk * layout.GROUP, (chunk + 1) * layout.GROUP - 1)):
+                ref = ckpt(f"layers.{index}.experts.{expert}.w{matrix}.weight")
+                assert torch.equal(joined[n], ref), (index, expert, matrix, (joined[n] - ref).abs().max().item())
+                print("exact weight", index, expert, matrix, ref.numel(), flush=True)
 
 
 def validate(view, gold, pos, ckpt, index):
@@ -83,6 +104,7 @@ def validate(view, gold, pos, ckpt, index):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("goldens", type=Path)
+    p.add_argument("--verify-expert-storage", action="store_true")
     p.add_argument("--cache", type=Path)
     p.add_argument("--layers", nargs="+", type=int, default=[5])
     p.add_argument("--positions", nargs="+", type=int, default=[0, 17, 235, 511])
@@ -112,6 +134,8 @@ def main():
             gold = torch.load(a.goldens / f"layer_{index:02d}.pt", weights_only=True, map_location="cpu", mmap=True)
             print("loading", index)
             layer = MoE(mesh, ckpt, index, a.cache)
+            if a.verify_expert_storage:
+                verify_expert_storage(layer, ckpt, index)
             baseline = {}
             for schedule, activation in product(a.schedules, a.row_activation):
                 layer.row_activation = bool(activation)

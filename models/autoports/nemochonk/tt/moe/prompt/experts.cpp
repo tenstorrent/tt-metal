@@ -11,6 +11,10 @@
 #ifdef MOE_PAYLOAD
 #include "projection.hpp"
 #endif
+#ifndef NEMO_INPUT_GROUPS
+#define NEMO_INPUT_GROUPS 0
+#endif
+
 void kernel_main() {
 #ifdef MOE_PAYLOAD
     projection::run();
@@ -25,7 +29,7 @@ void kernel_main() {
     UNPACK(groups = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     MATH(groups = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     PACK(groups = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
-    matmul_init(0, 1);
+    matmul_init(0, 1, NEMO_INPUT_GROUPS);
     for (uint32_t g = 0; g < groups; ++g) {
         cb_wait_front(0, k);
         cb_wait_front(1, k);
@@ -63,7 +67,7 @@ void kernel_main() {
         tile_regs_release();
         cb_push_back(y, 1);
         if constexpr (k == 24) {
-            matmul_init(0, 1);
+            matmul_init(0, 1, NEMO_INPUT_GROUPS);
         }
     }
 }
