@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -148,6 +149,9 @@ class NemoChonkForCausalLM:
         self._bound = (0, 0)
         self._watch_seen = False  # a watched row was loaded since the last bound read
         self.prefix = None  # PrefixCache, built with the caches
+        sc = getattr(vllm_config, "scheduler_config", None)
+        self._warm_tokens = int(getattr(sc, "max_num_batched_tokens", None) or 8192)  # largest prefill chunk
+        self._num_kv_blocks = 0
 
     # ------------------------------------------------------------------ KV
     def allocate_kv_cache(self, shape, dtype, num_layers):
@@ -156,6 +160,7 @@ class NemoChonkForCausalLM:
             raise ValueError(f"unexpected KV spec {shape} layers={num_layers}")
         _log(f"allocate caches: {num_blocks} blocks x {block_size} tokens")
         self.kv_cache = self.gen.allocate_caches(num_blocks)
+        self._num_kv_blocks = num_blocks
         if PREFIX:
             import vllm_tt_plugin
 
@@ -388,7 +393,13 @@ class NemoChonkForCausalLM:
 
     # ------------------------------------------------------------------ warmup / lifecycle
     def warmup_model_prefill(self, kv_cache=None, can_sample_on_device=None, enable_trace=False, **kwargs):
-        _log("warmup prefill: compiled on first use (eager ttnn ops, program cache)")
+        # every prefill shape bucket up to the served chunk size (model.PREFILL_BUCKETS), so no request compiles
+        if os.environ.get("NEMOCHONK_WARM_PREFILL", "1") == "0" or self.gen.step is None:
+            _log("warmup prefill: skipped (compiled on first use)")
+            return
+        t = time.perf_counter()
+        done = self.gen.warm_prefill(self._warm_tokens, self._num_kv_blocks)
+        _log(f"warmup prefill: {len(done)} buckets in {time.perf_counter() - t:.1f} s {done}")
 
     def warmup_model_decode(self, kv_cache=None, max_batch_size=None, num_blocks=None, can_sample_on_device=None,
                             enable_trace=True, **kwargs):

@@ -175,6 +175,25 @@ class NemoGenerator:
             self.step = DecodeStep(self.mesh, self.model, caches, self.B, page_table_width=self.W)
         return caches
 
+    def warm_prefill(self, max_tokens: int, num_kv_blocks: int):
+        """Compile every prefill bucket up to max_tokens (model.PREFILL_BUCKETS) at start 0, into the dummy GDP slot
+        and the first KV blocks (no request holds them yet). Returns {bucket: seconds}."""
+        from .model import PREFILL_BUCKETS
+
+        self._eager_since_capture = True
+        done = {}
+        for b in PREFILL_BUCKETS:
+            if b > max_tokens or b > num_kv_blocks * self.block_size:
+                break
+            t = time.perf_counter()
+            ids = torch.full((b,), 1000, dtype=torch.int64)
+            pt = torch.arange(0, math.ceil(b / self.block_size), dtype=torch.int32)
+            self.model.prefill_row(ids, 0, self.model.dummy_slot, pt, want_hidden=False)
+            ttnn.synchronize_device(self.mesh)
+            done[b] = round(time.perf_counter() - t, 2)
+        self.stats["prefill_warm_buckets"] = len(done)
+        return done
+
     # ------------------------------------------------------------------ inputs
     def refresh_page_table(self, table):
         table = torch.as_tensor(table, dtype=torch.int32)

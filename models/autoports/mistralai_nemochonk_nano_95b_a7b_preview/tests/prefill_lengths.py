@@ -3,6 +3,7 @@ warm-up while 8192 took 0.84 s (served_fused3). Generator as served (caches, dec
 prefill + 2 decode steps per case, timing TTFT and the program-cache entries each case adds (a compile shows as
 new entries). Cases "a+b" are a prefill of a tokens then a continuation of b tokens (the prefix-cache split).
 python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.prefill_lengths [cases...]"""
+import os
 import sys
 import time
 
@@ -20,13 +21,18 @@ def entries(mesh):
 
 
 def main():
-    cases = sys.argv[1:] or ["2048", "2048", "1920+128", "4096", "8192", "2048", "2047", "2049", "128", "2048"]
+    cases = sys.argv[1:] or ["2048", "2047", "2049", "1500", "3000", "100", "8192", "1024+128", "2048+128",
+                             "3072+300", "5120+640", "6144+2000"]
     mesh = open_mesh()
     try:
         with heartbeat("prefill_lengths"):
             g = NemoGenerator(mesh, max_batch=1, max_seq_len=65536)
             g.allocate_caches(320)
             g.prepare_traces()
+            if os.environ.get("NEMOCHONK_WARM_PREFILL", "1") != "0":
+                t = time.perf_counter()
+                done = g.warm_prefill(8192, 320)
+                print(f"RES warm_prefill {time.perf_counter() - t:.1f} s {done}", flush=True)
         pt = torch.arange(0, 320, dtype=torch.int32).reshape(1, -1)
         gen = torch.Generator().manual_seed(0)
         g.set_sampling(top_k=1, top_p=0.0, temperature=0.0, seed=0)

@@ -23,6 +23,23 @@ from .glue import DenseFFN, Embedding, LMHead, Streams, norm_weight, read_factor
 
 PKG = __name__.rsplit(".", 1)[0]
 
+# Prefill chunk lengths are padded to a fixed set of shapes. ttnn programs (and their kernels' compile-time args) are
+# keyed by shape, so every new padded length compiled ~85 programs: a served 2048-token prompt took 2-30 s of compile
+# while a repeat of the same length took 0.27 s (tests/prefill_lengths.py, job prefill_len). Buckets grow by <= 1.5x
+# below 1024 (weight-read bound there, padding is nearly free) and by <= 1.25x above; past 8192 (the served chunk
+# limit) multiples of 2048. Padding rows are masked out of the GDP state, and MQA writes only the real rows to its
+# caches; every per-token op ignores them. NEMOCHONK_PREFILL_BUCKETS=0: the old 32-row padding.
+PREFILL_BUCKETS = (32, 64, 128, 256, 384, 512, 768, 1024, 1280, 1536, 2048, 2560, 3072, 4096, 5120, 6144, 8192)
+
+
+def prefill_pad(T: int) -> int:
+    if os.environ.get("NEMOCHONK_PREFILL_BUCKETS", "1") == "0":
+        return max(32, math.ceil(T / 32) * 32)
+    for b in PREFILL_BUCKETS:
+        if T <= b:
+            return b
+    return math.ceil(T / 2048) * 2048
+
 
 def _stage(name):
     return importlib.import_module(f"{PKG}.{name}")
@@ -90,7 +107,7 @@ class NemoChonk:
         """Compute ids[start:] at absolute positions start..len-1 for one sequence (state in `slot`, KV through
         page_table_row). Returns the last position's normed final hidden [1,1,1,D] bf16 (replicated) if want_hidden."""
         T = ids.shape[-1] - start
-        Tp = max(32, math.ceil(T / 32) * 32)
+        Tp = prefill_pad(T)
         chunk = torch.zeros(1, Tp, dtype=torch.int32)
         chunk[0, :T] = ids[start:].int()
         idt = ttnn.from_torch(chunk, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
