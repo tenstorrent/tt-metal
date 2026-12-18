@@ -1,4 +1,4 @@
-STATUS: current item: decode KV-cache row write fused into P2 (packer-made bfp8 rows from P1; replaces the two stock update programs) | started at: 2026-12-18T20:48Z | next item: long evals (tau2 all domains + swe-short) on the final build after ~07:31Z | latest decode DRAM util @ b1/32K: 0.707 (70.7% of the DRAM floor; target 40%)
+STATUS: current item: served validation of 9064e748ec4 (fused KV update for B<=4, compact P4 all-reduces) | started at: 2026-12-18T21:51Z | next item: P4 split-K helper cores (b16 compute-bound gate/up) | latest decode DRAM util @ b1/32K: 0.752 (75.2% of the DRAM floor; target 40%)
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -12,22 +12,26 @@ through `tt/generator_vllm.py` (`serving/serve.sh MODEL=gemma4`).
 Floor = bytes each chip reads per step / 512 GB/s (`scripts/roofline.py`: bfp8 weights 5.80 GB + bfp8 LM head 0.535 GB
 per chip + bfp8 KV at the context; sliding layers read the 1024 window).
 
-Commit 5743e9847c0 (P4's x1/h multicasts split over both NoCs; P1 head norms reduced by the workers themselves, no
-reducer core; LM top-64 split between the writer and the compute's pack thread; rope tiles built once per step).
-Earlier columns: 0c011a21318 (rope tiles, LM row-max filter), 0de775d7a00 (fused attention P2, batch-invariant;
-kernel-config ring +32 KB), P2 alone (fcb423e4a87) and before P2 (stock SDPA decode + reshard + concat, not
-batch-invariant). 262144 rows: page tables as vLLM keeps them (sliding groups hold only the window's blocks), measured
-with `DM_TEXT= DM_TIME=1:262144,4:262144` (`logs/v22_262k.log`).
+Commit 9064e748ec4: buckets B <= 4 write the step's new K/V rows inside P2 (P1 packs bfp8 copies of its bf16 k/v
+outputs through the packer, P2 copies each user's row bytes into the cache tile it holds and writes it back; cache
+bit-identical to paged_update_cache), and P4's two all-reduces carry only the rows < B (7.7 KB instead of 123 KB at
+B=1). Columns: 5743e9847c0 (P4's x1/h multicasts split over both NoCs; P1 head norms reduced by the workers
+themselves; LM top-64 split between the writer and the compute's pack thread; rope tiles built once per step),
+0c011a21318 (rope tiles, LM row-max filter), 0de775d7a00 (fused attention P2, batch-invariant; kernel-config ring
++32 KB), P2 alone (fcb423e4a87) and before P2 (stock SDPA decode + reshard + concat, not batch-invariant). 262144
+rows: page tables as vLLM keeps them (sliding groups hold only the window's blocks), measured with
+`DM_TEXT= DM_TIME=1:262144,4:262144` (`logs/v22_262k.log`, 5743e9847c0).
 
-| batch | context | ms/step | floor ms | DRAM util | tok/s total | 0c011a21318 | 0de775d7a00 | P2 alone | before P2 |
-|---|---|---|---|---|---|---|---|---|---|
-| 1 | 4096 | 17.97 | 12.61 | 0.702 | 55.7 | 18.88 | 18.85 | 19.48 | 19.39 |
-| 1 | 32768 | 18.52 | 13.10 | 0.707 | 54.0 | 19.44 | 19.40 | 20.04 | 20.19 |
-| 1 | 262144 | 22.88 | 17.00 | 0.743 | 43.7 | | | | |
-| 4 | 32768 | 20.73 | 15.30 | 0.738 | 193.0 | 21.55 | 22.06 | 22.69 | 23.71 |
-| 4 | 262144 (largest power-of-two batch that fits; 16 needs 38 GB KV per chip) | 37.71 | 30.89 | 0.819 | 106.1 | | | | |
-| 16 | 4096 | 22.46 | 16.27 | 0.724 | 712.5 | 24.28 | 26.87 | 27.63 | 28.15 |
-| 16 | 32768 | 30.86 | 24.07 | 0.780 | 518.4 | 32.74 | 35.33 | 35.95 | 38.68 |
+| batch | context | ms/step | floor ms | DRAM util | tok/s total | 5743e9847c0 | 0c011a21318 | 0de775d7a00 | P2 alone | before P2 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 4096 | 16.87 | 12.61 | 0.747 | 59.3 | 17.97 | 18.88 | 18.85 | 19.48 | 19.39 |
+| 1 | 32768 | 17.41 | 13.10 | 0.752 | 57.5 | 18.52 | 19.44 | 19.40 | 20.04 | 20.19 |
+| 1 | 262144 | (22.88 at 5743e9847c0, not rerun yet) | 17.00 | (0.743) | | 22.88 | | | | |
+| 4 | 32768 | 19.82 | 15.30 | 0.772 | 201.8 | 20.73 | 21.55 | 22.06 | 22.69 | 23.71 |
+| 4 | 262144 (largest power-of-two batch that fits; 16 needs 38 GB KV per chip) | (37.71 at 5743e9847c0) | 30.89 | (0.819) | | 37.71 | | | | |
+| 16 | 4096 | 22.47 | 16.27 | 0.724 | 712.1 | 22.46 | 24.28 | 26.87 | 27.63 | 28.15 |
+| 16 | 32768 | 30.91 | 24.07 | 0.779 | 517.6 | 30.86 | 32.74 | 35.33 | 35.95 | 38.68 |
+| 16 | 262144 | does not fit: 38 GB KV per chip (16 x 262144 tokens) > 33.9 GB DRAM | 86.46 | | | | | | | |
 
 Kernel-config ring: dispatch writes a program's binaries and runtime args into a ring in each core's L1 (default
 69 KB); when the ring is full the next program waits for the running one to finish before its setup starts. A traced
@@ -42,16 +46,21 @@ h all-to-all wait 14, down 65, all-reduce 2 15-27, rinv 4: the three matmul stag
 streaming, but a deeper ring (block 40 tiles) gained nothing: one core unpacks a bfp8 weight tile in ~64-70 cycles
 (~21 GB/s), so 24 workers consume weights only as fast as DRAM delivers them and cannot catch up after a wait. P1:
 projection 34 µs (its DRAM floor) after waiting 10 µs for x, then ~15-20 µs of norm round trip and rope.
-| 16 | 262144 | does not fit: 38 GB KV per chip (16 x 262144 tokens) > 33.9 GB DRAM | 86.46 | | |
+
+P4 at B=1 (9064e748ec4, `tests/test_post_attn.py` with P4_TH=16 as the model runs it): 232.3 µs (was 249.6 with
+full-tile all-reduces); in the model each all-reduce's 123 KB took ~4.5 µs of link time to send plus ~4-7 µs to land,
+and the chip that sent later made the other wait ~20 µs at every layer. Earlier B=1 P4 numbers from the standalone
+test (221 µs) were at tile height 1, which the model does not use and which gives wrong output (pcc 0.10; 8-row tiles
+pcc 0.02: the compute helpers' 8-row faces, the reason P2 also stays at 16 rows).
 
 Part by part (b=4, per layer, measured with the per-stage test; per step x48):
 | part | measured µs | own floor µs | gap |
 |---|---|---|---|
 | P1: qkv projection + head norms + rope (fused, 1 program) | 60-76 | 33-37 | ~30-40 µs |
-| stock paged_update_cache x2 | 2 x 6 | ~0 | ~12 µs |
+| stock paged_update_cache x2 (B > 4; B <= 4: inside P2) | 2 x 6 | ~0 | ~12 µs |
 | P2: fused paged attention (SDPA + merge + head concat into P4's input layout, 1 program) b=1, 4K: sliding / global | 29 / 63 kernel; ~51 avg in the step (ablation) | 4.3 / 8.7 | see below |
 | P2 at 32K, b=1 / b=16, global layer | 135 / 1241 | 70 / 1100 | 0.52 / 0.89 of DRAM floor |
-| P4: Wo + all-reduce + post-attn norm + residual + gate/up + GELU + down + all-reduce + norms (fused, 1 program) | 255-258 | 200-216 | ~45 µs |
+| P4: Wo + all-reduce + post-attn norm + residual + gate/up + GELU + down + all-reduce + norms (fused, 1 program) | 232 (B=1) / 249.5 (B=16), sliding | 200-216 | ~32 / ~50 µs |
 | LM head (fused: final norm + 262144-wide bfp8 matmul + softcap + per-core top-64) | 1123-1176 | ~1040 | ~100 µs |
 | embedding (fused) + sampler (topk merge of 2x1024 candidates, ttnn.sampling) | ~30 + 171 | ~0 | ~200 µs |
 
@@ -333,3 +342,7 @@ tt-inference-server test suite 560d03fc50f8.
 | prefill all-reduce link count (`tests/probe_ar.py`) | 0.2 | 0.2 | default already uses both Ethernet links (41 GB/s at 4096 rows; 1 link 28.6; a third does not exist); no gain |
 | b1 traced-step profile (`logs/prof_b1t`): P2 at b1 sliding 29 µs (leaf compute until 14-19 µs, 2 merge rounds ~10 µs), global 64 µs (leaf 22, 4 merge rounds of ~4.6 µs compute each on full 32-row tiles of which 8 rows are real, output writes 6) | 0.3 | 0.3 | a tiny-tile P2 (16-row q/O tiles) is the lever: est. -0.35 to -0.6 ms at b1, -0.1 to -0.2 at b16, 3-4 h with the stock SDPA helpers on tiny tiles; not started |
 | long evals started before half budget (20:36Z, snapshot `scripts/snapshot.sh`) | | | stopped at 20:47Z after the API suite (21/22 at e82e04903ad: the deterministic repetition_penalty case again, same numbers as 0c011a21318, as expected with the prefill blocking restored): the device is needed to test the remaining decode work, and evals on the final build both represent it and finish sooner; tau2 + swe-short run after ~07:31Z |
+| decode KV-cache row write inside P2 with packer-made rows: P1 packs a bfp8 copy of each bf16 k/v output tile (copy to DEST, pack twice), writes them as [16, 32] bfp8 tiles; the P2 worker of the split holding the position copies the user's 2 exponent bytes + 32 mantissa bytes into its L1 copy of the cache tile and writes it back (expected -0.52 / -0.37 ms at b1 / b16 from the ablation bound) | 1.5 | 1.3 | kept for B <= 4 (GEMMA4_P2_KVUPD_MAXB=4): caches bit-identical to paged_update_cache at B=16 on a sliding and a global layer (`tests/test_decode_layer.py` DL_UPD_CHECK=1), decode KL identical; b1/4K 17.97 -> 17.53, b1/32K 18.52 -> 18.06, b2/32K 19.22 -> 18.91, b4/32K 20.73 -> 20.41; B >= 8 0.07-0.12 ms slower (b8/4K 20.03 vs 19.95, b16/4K 22.56 vs 22.46), so those buckets keep the stock programs. A first version fetched the new tiles on every P2 worker (+0.25 ms at b1); only the updating worker fetches them now |
+| why P4 in the model (249 µs at B=1) was slower than standalone (221): ablations (P4 only in the step 13.38 ms; alternating program objects, layers and x buffers, kernel-config ring, all_gather between iterations: all 221 standalone) and P4 stamps inside the model (GEMMA4_P4_PROF_LAYER) | 0.5 | 1.5 | cause: the standalone B=1 numbers used tile height 1; at the model's 16-row tiles each all-reduce moved 123 KB (send 4.5 µs + landing), so the chips waited ~20 µs per all-reduce; aligning the chips' P4 starts on the peer's ready (GEMMA4_P4_ALIGN) did not change it (kept off) |
+| P4 all-reduces carry rows < B only (workers stage / read 2 x B x 32 bytes per tile; landing rows >= B of cb_rem zeroed once) (expected -0.5 to -1 ms at b1 from the stamps) | 0.5 | 0.4 | kept: P4 B=1 249.6 -> 232.3 µs, B=4 236.1, B=16 unchanged (outputs identical); step b1/4K 17.53 -> 16.87, b1/32K 18.06 -> 17.41, b4/32K 20.41 -> 19.82; decode KL identical |
+| P2 sliding splits per (user, kv head) 2 / 4 / 8 (`tests/test_attn.py` AT_SPLITS) | 0.3 | 0.3 | kept 4: S=8 B=1 31.7 vs 33.5 µs but B=4 43.6 vs 36.1; S=2 B=16 81.8 vs 83.4 but B=1 43.1. The split count cannot depend on B (batch invariance), so no net gain |
