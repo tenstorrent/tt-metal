@@ -525,8 +525,9 @@ void kernel_main() {
             noc_async_atomic_barrier();
             if (g == 0) {
                 noc_semaphore_wait_min(L1W(get_semaphore(s_merged)), G * (rnd + 1));
-                volatile tt_l1_ptr uint32_t* mine = L1W(merged);
-                volatile tt_l1_ptr uint32_t* tot = X + X_STG;
+                cbarrier();
+                const uint32_t* mine = reinterpret_cast<const uint32_t*>(merged);
+                uint32_t* tot = reinterpret_cast<uint32_t*>(xb + 4 * X_STG);
                 for (uint32_t b = 0; b < NBINS; ++b) tot[b] = mine[b];
                 uint32_t lower = 0;  // ties of the chips before this one (round 2), from the bin found below
                 if (ND > 1) {
@@ -539,9 +540,10 @@ void kernel_main() {
                     noc_semaphore_wait_min(gs, ND - 1);
                     tr.mark(0x24 + rnd);
                     noc_semaphore_set(gs, 0);
+                    cbarrier();
                     for (uint32_t c = 0; c < ND; ++c) {
                         if (c == rank) continue;
-                        volatile tt_l1_ptr uint32_t* hc = L1W(dm(o_lh) + (rnd * ND + c) * 1024);
+                        const uint32_t* hc = reinterpret_cast<const uint32_t*>(dm(o_lh) + (rnd * ND + c) * 1024);
                         for (uint32_t b = 0; b < NBINS; ++b) tot[b] += hc[b];
                     }
                 }
@@ -556,7 +558,7 @@ void kernel_main() {
                 if (rnd) {
                     const uint32_t ties = TOPK - above;
                     for (uint32_t c = 0; c < rank; ++c) {
-                        lower += L1W(dm(o_lh) + (rnd * ND + c) * 1024)[bt];
+                        lower += reinterpret_cast<const uint32_t*>(dm(o_lh) + (rnd * ND + c) * 1024)[bt];
                     }
                     const uint32_t left = ties > lower ? ties - lower : 0;
                     res[2] = ties;
@@ -669,13 +671,18 @@ void kernel_main() {
     const uint32_t base_in = dense ? G : 3 * G;  // leader inbound count after the maxima
     if (g == 0) {
         noc_semaphore_wait_min(L1W(get_semaphore(s_merged)), base_in);
-        for (uint32_t h = 0; h < NH; ++h) {
-            uint32_t best = 0;
-            for (uint32_t s = 0; s < G; ++s) {
-                const uint32_t k = X[X_MX + NH * s + h];
-                best = k > best ? k : best;
+        cbarrier();
+        {
+            const uint32_t* mxw = reinterpret_cast<const uint32_t*>(xb + 4 * X_MX);
+            uint32_t best[NH];
+            for (uint32_t h = 0; h < NH; ++h) best[h] = mxw[h];
+            for (uint32_t s = 1; s < G; ++s) {
+                for (uint32_t h = 0; h < NH; ++h) {
+                    const uint32_t k = mxw[NH * s + h];
+                    best[h] = k > best[h] ? k : best[h];
+                }
             }
-            X[X_MAXR + h] = okey_inv(best);
+            for (uint32_t h = 0; h < NH; ++h) X[X_MAXR + h] = okey_inv(best[h]);
         }
         group_put(xb + 4 * X_MAXR, xb + 4 * X_MAXR, 4 * NH, s_glob);
     }

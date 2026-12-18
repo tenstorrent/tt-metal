@@ -101,16 +101,28 @@ class MQADecode:
     (attributes q, qi, wi, kvnew, kinew, pos, pt, out); write them (ttnn.copy / copy_host_to_device) and call run()."""
 
     def __init__(self, mesh, cache: C.MQACache, batch: int, max_ctx: int, *, ncores: int = 64, debug: bool = False,
-                 trace: bool = False, io=None, ccl_core=(8, 0)):
+                 trace: bool = False, io=None, ccl_core=(8, 0), rects=None):
+        """rects: optional core map, one rectangle (x0, y0, x1, y1) of logical cores per user, all of G cores
+        (G a power of two, 2..64); core g of a user is (x0 + g % w, y0 + g // w), core 0 its leader. Default: the
+        8x8 area at (0, 0) split by group_shape(batch, ncores)."""
         self.mesh, self.cache, self.batch = mesh, cache, batch
         nd = int(mesh.shape[1])
         assert cache.nd == nd and cache.block_size == 32 * nd, "caches must be sharded by sequence over the mesh line"
         self.nd = nd
         BLK = cache.block_size
-        G, GX = group_shape(batch, ncores)
-        GY = G // GX
-        self.G, self.GX = G, GX
-        ngx = 8 // GX
+        if rects is None:
+            G, GX = group_shape(batch, ncores)
+            GY = G // GX
+            ngx = 8 // GX
+            rects = [((u % ngx) * GX, (u // ngx) * GY, (u % ngx) * GX + GX - 1, (u // ngx) * GY + GY - 1)
+                     for u in range(batch)]
+        assert len(rects) == batch
+        sizes = {(x1 - x0 + 1) * (y1 - y0 + 1) for x0, y0, x1, y1 in rects}
+        assert len(sizes) == 1, "every user group needs the same core count"
+        G = sizes.pop()
+        assert G & (G - 1) == 0 and 2 <= G <= 64 or G == 1, f"G={G} must be a power of two"
+        GX = rects[0][2] - rects[0][0] + 1
+        self.G, self.GX, self.rects = G, GX, rects
         npt = -(-max_ctx // BLK)
         npt = -(-npt // 16) * 16
         self.npt = npt
@@ -144,14 +156,15 @@ class MQADecode:
 
         # ---- cores: user u -> rectangle of the 8x8 area; one CCL core
         cores, where = [], {}
-        for u in range(batch):
-            x0, y0 = (u % ngx) * GX, (u // ngx) * GY
+        for u, (x0, y0, x1, y1) in enumerate(rects):
+            w = x1 - x0 + 1
             for g in range(G):
-                c = ttnn.CoreCoord(x0 + g % GX, y0 + g // GX)
+                c = ttnn.CoreCoord(x0 + g % w, y0 + g // w)
+                assert (c.x, c.y) not in where, f"core {c} in two groups"
                 cores.append(c)
-                where[(c.x, c.y)] = (u, g, x0, y0)
+                where[(c.x, c.y)] = (u, g)
         self.cores = cores
-        leaders = [ttnn.CoreCoord((u % ngx) * GX, (u // ngx) * GY) for u in range(batch)]
+        leaders = [ttnn.CoreCoord(r[0], r[1]) for r in rects]
         cc = ttnn.CoreCoord(*ccl_core)
         assert (cc.x, cc.y) not in where
         self.ccl_core = cc
@@ -215,11 +228,12 @@ class MQADecode:
                     chip[1], vcc.x | (vcc.y << 16), stg + q_off, stg + h_off, stg + p_off, GQ, GH0, GH1, GP]
 
         def per_core(chip, c):
-            u, g, x0, y0 = where[(c.x, c.y)]
-            a, b = virt(x0, y0), virt(x0 + GX - 1, y0 + GY - 1)
+            u, g = where[(c.x, c.y)]
+            x0, y0, x1, y1 = rects[u]
+            a, b = virt(x0, y0), virt(x1, y1)
             peers = []
             for s in range(G):
-                v = virt(x0 + s % GX, y0 + s // GX)
+                v = virt(x0 + s % (x1 - x0 + 1), y0 + s // (x1 - x0 + 1))
                 peers.append(v.x | (v.y << 16))
             return [u, g, a.x, a.y, b.x, b.y] + peers
 
