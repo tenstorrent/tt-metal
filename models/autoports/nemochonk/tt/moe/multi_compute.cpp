@@ -36,6 +36,17 @@ void dot() {
     for (uint32_t k = 0; k < tiles; ++k) {
         matmul_tiles(x, w, k, offset + k, 0);
     }
+#ifdef NEMO_SPLIT_EXPERT
+    reconfig_data_format<SrcOrder::Reverse>(x, 14);
+    matmul_init(x, 14, 1);
+    for (uint32_t k = 0; k < tiles; ++k) {
+        matmul_tiles(x, 14, k, offset + k, 0);
+    }
+    reconfig_data_format<SrcOrder::Reverse>(x, w);
+    if constexpr (!routed) {
+        matmul_init(x, w, 1);
+    }
+#endif
     cb_pop_front(8, 1);
 #else
     cb_wait_front(w, kt);

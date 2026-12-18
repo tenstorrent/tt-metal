@@ -50,6 +50,7 @@ class GDP:
     defer_w2 = True
     readout_mode = 0
     batch_rebalance = True
+    batch_schedule = 1
     batch_gather = None
     tiled_readout = True
     bfp8_from = None

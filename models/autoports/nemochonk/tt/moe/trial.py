@@ -136,7 +136,7 @@ def main():
             p.error("Weight emulation is reserved for accuracy runs")
         MoE.emulate_shared = a.emulate_shared
         print("BFP8_B shared-weight emulation in BF16 buffers", a.emulate_shared, flush=True)
-    if a.dual and a.check != "tt.moe.check":
+    if a.dual and a.check not in ("tt.moe.check", "tt.moe.check_multi"):
         p.error("Split expert operands need matching kernels throughout the pipeline")
     MoE.dual = a.dual
     MoE.input_groups = a.input_groups

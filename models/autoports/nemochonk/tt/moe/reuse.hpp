@@ -16,6 +16,12 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
     constexpr uint32_t slots = NEMO_CACHE_DEPTH - ahead;
 #endif
     static_assert(slots > 0 && slots < 256);
+#ifdef NEMO_SPLIT_EXPERT
+    static_assert(NEMO_BANK_MODE < 2);
+    const uint32_t low = get_write_ptr(14);
+    constexpr uint32_t step = 4 * (1 + NEMO_BANK_MODE);
+    static_assert(kt % step == 0);
+#else
     constexpr uint32_t bytes = kt * 1088;
     // Modes 0/1 use dynamic VCs. Higher pairs set the relative W2 VC.
     constexpr uint32_t packet = 4352 * (1 + (NEMO_BANK_MODE & 1));
@@ -23,6 +29,7 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
 #if NEMO_BANK_MODE >= 2
     const uint32_t vc = (bank + r + (routed ? 0 : NEMO_BANK_MODE / 2 - 1)) % 4;
     noc_async_read_one_packet_set_state<true>(get_noc_addr_from_bank_id<true>(bank, 0), packet, vc);
+#endif
 #endif
     const uint32_t base = get_write_ptr(3);
     // Low 8 bits of the directory hold the current slot plus one. Use
@@ -131,23 +138,38 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
                 }
 #endif
                 uint64_t src = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(5 + batch + id / 64));
+#ifdef NEMO_SPLIT_EXPERT
+                src += 96 * (id % 64) * 896;
+#else
                 src += (n * (id % 64) + r) * bytes;
+#endif
 #ifdef NEMO_HOT_STRIPE_PROBE
                 if (i == 0) {
                     index = 0;
 #endif
-                    uint32_t dst = base + index * bytes;
+
 #ifdef NEMO_TAGGED_EXPERT
                     transfer = 1 + (i & 1);
                     noc_async_read_set_trid(transfer);
 #endif
-                    for (uint32_t j = 0; j < bytes; j += packet) {
-#if NEMO_BANK_MODE >= 2
-                        noc_async_read_one_packet_with_state<true, true>(static_cast<uint32_t>(src) + j, dst + j, vc);
-#else
-                        noc_async_read_one_packet(src + j, dst + j, packet);
-#endif
+#ifdef NEMO_SPLIT_EXPERT
+                    for (uint32_t j = 0; j < kt; j += step) {
+                        noc_async_read_one_packet(src + (r * kt + j) * 576, base + (index * kt + j) * 576, step * 576);
                     }
+                    for (uint32_t j = 0; j < kt; j += step) {
+                        noc_async_read_one_packet(
+                            src + 96 * 576 + (r * kt + j) * 320, low + (index * kt + j) * 320, step * 320);
+                    }
+#else
+                uint32_t dst = base + index * bytes;
+                for (uint32_t j = 0; j < bytes; j += packet) {
+#if NEMO_BANK_MODE >= 2
+                    noc_async_read_one_packet_with_state<true, true>(static_cast<uint32_t>(src) + j, dst + j, vc);
+#else
+                    noc_async_read_one_packet(src + j, dst + j, packet);
+#endif
+                }
+#endif
 #ifndef NEMO_TAGGED_EXPERT
                     noc_async_read_barrier();
 #endif

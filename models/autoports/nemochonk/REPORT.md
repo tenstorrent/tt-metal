@@ -1,4 +1,4 @@
-Current item: Compare split exact expert operands against the production B1 layer | Started 2026-12-18T14:33:08Z | Next: Measure the full B16 pipeline with activation reuse | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
+Current item: Test split operands and weight cache reuse at batch 16 | Started 2026-12-18T14:36:23Z | Next: Bound compact precision losses on real trajectories | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1149,3 +1149,7 @@ Correction to the 14:18 bound. HiFi4 has 64 peak cycles/tile, 256 for all four m
 14:33 UTC. 1797604347 4c69bf3067 B1 early reduction complete. C4096/C32768 feedback 7.6478/7.8398 ms, DRAM 69.346/69.110%, saved 41.8/50.2 µs vs 60.9 µs predicted. Forward 7.6175/7.8057 ms (69.621/69.412%). All 44800 expert IDs matched 03f0c61f7a. Retain for HTTP testing.
 
 14:35 UTC. CPU split layout 48.90 s for L5/27/61, 3 of every 64 experts compared across matrices and all ranks, exact. Layer checks to include additional stored weight readback from first and last chunks. GDP 1797603944 T2048 directed reads 2151.20 vs 2279.35 µs, W1 interval 116.4→106.82. Test T4096 alone and combined with rolling scan (~0.08 h, at most 2 × 128 µs × 256 = 66 ms extrapolated at 32K). 1797604274 rolling alone 4313.90 vs 4381.61 µs. Experimental early compact expansion in spare TEMP L1 (0.18 h) amortizes 128×8 per-query tile conversions for the first ~10K keys, upper estimate 25–60 ms at 32K. CPU mapping and lookup checks cover 39847936 and 57808128 cases.
+
+14:36 UTC. 1797604442 7faf51c75c. New T4096 shared W1 staging, packed W2 and two-link embedding, standard pool. Cold T128/4096/32768 0.060110/0.556197/4.822136 s, FPU 4.04/14.21/13.31%. Saved 102.76 ms at 32K with 89.06 ms from MoE and 14.73 ms from embedding (estimated ~97 + 14 ms). 1797604400 B1 worker timeline average latest scores/decision 36.1/49.8 µs from entry, W1/W2 transfer ends 83.9/90.6 µs, last activation 92.6 µs, expansion done 101.6 µs.
+
+14:36 UTC. Split operand cache at B16, estimate 0.18 h. At 120.84 unique experts the theoretical reduction in required read time is 1.95 ms. Two transposed multiplies and reconfigurations per expert, 17.65% fewer bytes per cache miss. Reuse the high stream for initial projection weights and low stream for initial activations so cache lifetimes match. Measured projection schedule 1 ahead of schedule 0 twice, 1797604308 schedule 1/5/9/13 139.416/140.758/140.917/139.310 µs at depth 4, 164–168 µs at depth 8. Prefer 1 at B16 with BF16 state and rebalancing.

@@ -121,6 +121,9 @@ class Group:
         alias = rows == 16 and cache_level >= 3 and role in (GATE, LATENT)
         if alias:
             assert striped and reuse
+        dual = layer.dual and role != SHARED
+        if dual:
+            assert reuse and not layer.half_row and layer.bank_mode in (None, 0, 1)
         if reuse and role != SHARED:
             assert 2 <= credits <= 12
             depth = 17 if up else 13
@@ -158,7 +161,8 @@ class Group:
                     else []
                 )
                 + ([("NEMO_INPUT_GROUPS", "1")] if name == "compute" and layer.input_groups else [])
-                + ([("NEMO_MOE_ALIAS_INPUT", "1")] if alias else [])
+                + ([("NEMO_SPLIT_EXPERT", "1")] if dual else [])
+                + ([("NEMO_MOE_ALIAS_INPUT", "1")] if alias and not dual else [])
                 + ([("NEMO_MOE_STRIPE", "1")] if striped else [])
                 + (
                     [("NEMO_ROW_ACTIVATION", "1")]
@@ -221,7 +225,40 @@ class Group:
             if reuse:
                 cbs.extend([cb(8, ttnn.uint32, 32, credits), cb(9, ttnn.uint32, 32, 84)])
             columns_size = depth * (24 if up else 32)
-            if reuse and role in (GATE, LATENT):
+            if dual:
+                from ...encoding.descriptor import bridge
+
+                # The helper cores run their projection before the router
+                # releases the first cache load. High and low queues alias
+                # the weights and activations independently.
+                high = 576 * ((columns_size + 31) // 32 * 32)
+                low = 320 * columns_size
+                initial = []
+                if role != EXPERT:
+                    assert high >= 96 * 2048 and high % 2048 == 0
+                    initial.append(ttnn.CBFormatDescriptor(buffer_index=1, data_format=BF16, page_size=2048))
+                if alias:
+                    # B16 gate activations may be larger than the low stream.
+                    low = (max(low, activation.total_size) + 2559) // 2560 * 2560
+                    assert low % 320 == 0 and low % (64 * m) == 0
+                cbs.extend(
+                    [
+                        ttnn.CBDescriptor(
+                            total_size=high,
+                            core_ranges=self.cores,
+                            format_descriptors=[
+                                ttnn.CBFormatDescriptor(buffer_index=3, data_format=ttnn.bfloat4_b, page_size=576),
+                                *initial,
+                            ],
+                        ),
+                        ttnn.CBDescriptor(
+                            total_size=low,
+                            core_ranges=self.cores,
+                            format_descriptors=[bridge().bfp2(14), *(activation.format_descriptors if alias else [])],
+                        ),
+                    ]
+                )
+            elif reuse and role in (GATE, LATENT):
                 # Semaphore 3 from every router implies both projections have
                 # consumed their initial weight tiles. CB3 then reuses CB1's
                 # space for a direct-indexed, credit-managed expert cache.

@@ -78,6 +78,7 @@ def stage(
     cache_weights=False,
     overlap_prepare=False,
     reuse_tail=False,
+    batch_masks=False,
     grouped_state=False,
     column_norm=False,
     pipeline_scan=False,
@@ -89,6 +90,8 @@ def stage(
     the single-row decode layout. Use one invocation per contiguous sequence.
     """
     assert rows > 0 and groups >= 1 and lane >= 0 and start >= 0
+    if batch_masks:
+        assert direct and cache_weights and reuse_tail
     blocks = (rows + 7) // 8
     shape = mesh.compute_with_storage_grid_size()
     slots = [ttnn.CoreCoord(x, y) for y in range(shape.y) for x in range(shape.x)]
@@ -128,14 +131,14 @@ def stage(
         cb(pg, [31], 1),
         cb(pg, [32], 1),
         cb(pg, [33], 4),
-        cb(pg, [34], 2),
+        cb(pg, [34], 1 if batch_masks else 2),
         cb(pg, [40], 1),
         cb(pg, [35], 2),
         # In the two-tile variant, CB57 lets the writer read the same
         # values as CB36. It returns the two expanded final rows in CB58.
         cb(pg, [36, 57], 2) if reuse_tail else cb(pg, [36], 4),
         cb(pg, [37], 1 if reuse_tail else 2),
-        cb(pg, [38], 1),
+        cb(pg, [38], 5 if batch_masks else 1),
         cb(pg, [39], 1),
         cb(sg, [22, 23], 8),
         cb(sg, [24, 25], 16),
@@ -243,6 +246,8 @@ def stage(
             flags.append(("NEMO_REUSE_TAIL", "1"))
         if overlap_prepare and name in ("prepare", "prepare_read"):
             flags.append(("NEMO_OVERLAP_PREPARE", "1"))
+        if batch_masks and name == "prepare":
+            flags.append(("NEMO_BATCH_MASKS", "1"))
         if round_sources and name == "prepare":
             flags.append(("NEMO_ROUND_SOURCES", "1"))
         if grouped_state and name == "scan":

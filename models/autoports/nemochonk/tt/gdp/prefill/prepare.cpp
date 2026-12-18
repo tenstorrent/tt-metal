@@ -165,7 +165,28 @@ ALWI void solve() {
     // block triangular inverse. Each update is T22 * (-Gram21 * T11).
     // This avoids forming large powers of Gram on correlated keys.
     cb_wait_front(power, 1);
+#ifdef NEMO_BATCH_MASKS
+    // Gram and the five masks are independent of the evolving inverse.
+    // Keep all five coefficients resident, packed in the original order.
+    cb_reserve_back(coeff, 5);
+    reconfig_data_format(power, masks);
+    mul_init(power, masks);
+    tile_regs_acquire();
+    for (uint32_t i = 0; i < 4; ++i) {
+        mul_tiles(power, masks, 0, 5 + i, i);
+    }
+    emit(coeff, 4);
+    tile_regs_acquire();
+    mul_tiles(power, masks, 0, 9, 0);
+    emit(coeff, 1);
+    cb_push_back(coeff, 5);
+    cb_wait_front(coeff, 5);
+#endif
     for (uint32_t i = 0; i < 5; ++i) {
+#ifdef NEMO_BATCH_MASKS
+        const uint32_t slot = i;
+#else
+        constexpr uint32_t slot = 0;
         cb_reserve_back(coeff, 1);
         tile_regs_acquire();
         reconfig_data_format(power, masks);
@@ -174,16 +195,19 @@ ALWI void solve() {
         emit(coeff, 1);
         cb_push_back(coeff, 1);
         cb_wait_front(coeff, 1);
+#endif
         cb_wait_front(inverse, 1);
         cb_reserve_back(secondary, 1);
         tile_regs_acquire();
         reconfig_data_format<SrcOrder::Reverse>(coeff, inverse);
         matmul_init(coeff, inverse);
-        matmul_tiles(coeff, inverse, 0, 0, 0);
+        matmul_tiles(coeff, inverse, slot, 0, 0);
         round_source(0);
         emit(secondary, 1);
         cb_push_back(secondary, 1);
+#ifndef NEMO_BATCH_MASKS
         cb_pop_front(coeff, 1);
+#endif
 
         cb_wait_front(secondary, 1);
         cb_reserve_back(inverse, 1);
@@ -200,6 +224,9 @@ ALWI void solve() {
         cb_pop_front(inverse, 1);
         cb_push_back(inverse, 1);
     }
+#ifdef NEMO_BATCH_MASKS
+    cb_pop_front(coeff, 5);
+#endif
     cb_pop_front(power, 1);
     cb_wait_front(inverse, 1);
 }
@@ -246,8 +273,14 @@ ALWI void pack_affine() {
         mul_binary_tile(1, 2, 1);
         emit(payload, 2);
     }
+#ifdef NEMO_BATCH_MASKS
+    // The single Gram slot is free once solve() has consumed its masks.
+    constexpr uint32_t weighted = power;
+#else
+    constexpr uint32_t weighted = coeff;
+#endif
     cb_pop_front(unit, 4);
-    cb_reserve_back(coeff, 1);
+    cb_reserve_back(weighted, 1);
     tile_regs_acquire();
     reconfig_data_format_srca(inverse);
     copy_init(inverse);
@@ -258,21 +291,21 @@ ALWI void pack_affine() {
     mul_binary_tile_init();
     mul_binary_tile(0, 1, 0);
     round_source(0);
-    emit(coeff, 1);
-    cb_push_back(coeff, 1);
+    emit(weighted, 1);
+    cb_push_back(weighted, 1);
     cb_pop_front(inverse, 1);
-    cb_wait_front(coeff, 1);
+    cb_wait_front(weighted, 1);
     tile_regs_acquire();
-    reconfig_data_format<SrcOrder::Reverse>(coeff, vectors);
-    matmul_init(coeff, vectors);
-    matmul_tiles(coeff, vectors, 0, 4, 0);
-    matmul_tiles(coeff, vectors, 0, 5, 1);
+    reconfig_data_format<SrcOrder::Reverse>(weighted, vectors);
+    matmul_init(weighted, vectors);
+    matmul_tiles(weighted, vectors, 0, 4, 0);
+    matmul_tiles(weighted, vectors, 0, 5, 1);
     reconfig_data_format_srca(vectors);
     copy_init(vectors);
     copy_tile(vectors, 6, 2);
     copy_tile(vectors, 7, 3);
     emit(payload, 4);
-    cb_pop_front(coeff, 1);
+    cb_pop_front(weighted, 1);
     cb_pop_front(vectors, 8);
     tile_regs_acquire();
     reconfig_data_format_srca(tails);

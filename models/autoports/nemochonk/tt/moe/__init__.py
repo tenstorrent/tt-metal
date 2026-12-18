@@ -320,7 +320,7 @@ class MoE:
 
     def reuse_window(self, batch):
         if batch < 8:
-            return 0
+            return 64 if self.dual else 0
         return self.reuse if self.reuse is not None else (96 if batch == 16 else 64)
 
     def bind(self, b, site, old, res, out, profile=False):
