@@ -166,3 +166,12 @@
 - commit.sh: pre-commit diffs the whole working tree around its hooks, so another agent's concurrent edit reads as
   "files were modified by this hook"; one device job (the timing rerun) ran before its commit landed because of it.
   commit.sh now accepts only when every failure is of that kind and our files' hashes are unchanged by the hooks.
+- 12:30 vLLM adapter (subagent): serves end to end on a temporary scaffold decode (decode via the prefill path at
+  T=1, host-sampled; ~210 ms/token — scaffolding, not the model's decode): /v1/models, stream, reasoning split, tool
+  call, prefix hit with GDN snapshot restore, 4 concurrent users == solo, 0 preemptions. Launch:
+  tools/serving/qwen4_serve.sh (block 64, KV pool 262144 tokens, max-model-len 65536, worker_l1_size 1386560).
+  **Defect found: prefill is length dependent** — K/V of positions 64–191 differ 14–100 % in QSA layers 11–39
+  between a 200- and a 256-token run of the same prefix; split prefill [192|306] vs unsplit KL 10.7; unsplit prefill
+  EOS p 0.81 vs fp32 0.372 on the same prompt. Assigned to the prefill agent ahead of speed work.
+- Decoder serving interface added (write_positions with inactive rows, write_page_table, remap_slots,
+  load_prefill_slot, read_logits + logits-variant trace); GDN/QSA active-mask support queued with their owners.
