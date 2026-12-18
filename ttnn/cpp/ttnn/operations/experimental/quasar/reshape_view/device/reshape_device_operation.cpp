@@ -34,6 +34,12 @@ void ReshapeViewDeviceOperation::validate_on_program_cache_miss(
 
     TT_FATAL(input.storage_type() == StorageType::DEVICE, "Operands to reshape need to be on device!");
     TT_FATAL(input.is_allocated(), "Operands need to be allocated in buffers on device!");
+    // The kernels are Quasar-native (six DM threads per cluster, byte-granular NoC addressing): say so here, so a
+    // caller on another architecture gets this message and not a kernel build failure.
+    TT_FATAL(
+        input.device()->arch() == tt::ARCH::QUASAR,
+        "ttnn.experimental.quasar.reshape runs Quasar-native kernels only, the device is {}",
+        input.device()->arch());
     // The kernels move elements as opaque bytes, so any fixed-width element works; block-float tiles
     // (shared exponents per 16 elements) cannot be re-tiled bytewise, and Quasar has no BFLOAT8_B at all.
     const DataType dtype = input.dtype();

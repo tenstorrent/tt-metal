@@ -319,3 +319,13 @@ def test_quasar_reshape_bfloat8_is_rejected(device, expect_error):
     assert device.num_program_cache_entries() == entries
     assert tuple(view.shape) == (1, 2, 32, 96)
     assert torch.equal(ttnn.to_torch(view), ttnn.to_torch(tx).reshape(1, 2, 32, 96))
+
+
+# The kernels are Quasar-native. Other quasar ops call this one internally, so off Quasar it has to fail with
+# a message that says so, not with a kernel build error.
+def test_quasar_reshape_is_rejected_off_quasar(device, expect_error):
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        pytest.skip("checks the error raised on other architectures")
+    x = ttnn.from_torch(torch.zeros((1, 1, 32, 64), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "runs Quasar-native kernels only"):
+        ttnn.experimental.quasar.reshape(x, (1, 1, 64, 32))

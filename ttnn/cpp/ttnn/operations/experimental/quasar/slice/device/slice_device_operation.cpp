@@ -68,6 +68,12 @@ void SliceDeviceOperation::validate_on_program_cache_miss(
     using namespace tt::constants;
     TT_FATAL(tensor_args.input.storage_type() == StorageType::DEVICE, "Operands to unpad need to be on device!");
     TT_FATAL(tensor_args.input.is_allocated(), "Operands to unpad need to be allocated in buffers on device!");
+    // The kernels are Quasar-native (six DM threads per cluster, byte-granular NoC addressing): say so here, so a
+    // caller on another architecture gets this message and not a kernel build failure.
+    TT_FATAL(
+        tensor_args.input.device()->arch() == tt::ARCH::QUASAR,
+        "ttnn.experimental.quasar.slice runs Quasar-native kernels only, the device is {}",
+        tensor_args.input.device()->arch());
     TT_FATAL(
         tensor_args.input.layout() == Layout::TILE || tensor_args.input.layout() == Layout::ROW_MAJOR,
         "Input tensor layout must be TILE or ROW_MAJOR but got {}",

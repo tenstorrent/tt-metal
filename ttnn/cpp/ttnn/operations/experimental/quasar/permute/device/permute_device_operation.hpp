@@ -17,7 +17,9 @@ namespace ttnn::prim::qsr {
 
 // Quasar leaves six DM harts of a cluster to kernels (DM0 serves the DFB ISR, DM1 the remapper).
 constexpr uint32_t kPermuteMaxThreads = 6;
-// Cap of one L1 window (read or write) of one DM thread; a thread owns one of each.
+// Largest L1 window (read or write) of one DM thread; a thread owns one of each. 128 KiB is 32 fp32 tiles: the
+// run a TILE permute gathers when a tile axis leaves the tile, so that case moves a whole tile row or column
+// per block. The factory takes smaller windows when a cluster's free L1 does not hold all the threads' windows.
 constexpr uint32_t kPermuteMaxWindowBytes = 128 * 1024;
 
 struct PermuteParams {
@@ -32,7 +34,11 @@ struct PermuteInputs {
 };
 
 // The block plan of one permute: how the tensor is cut into blocks and how a DM thread moves one block.
-permute_plan::BlockPlan permute_block_plan(const PermuteParams& params, const Tensor& input, uint32_t target_blocks);
+permute_plan::BlockPlan permute_block_plan(
+    const PermuteParams& params,
+    const Tensor& input,
+    uint32_t target_blocks,
+    uint32_t max_window_bytes = kPermuteMaxWindowBytes);
 
 struct PermuteProgramFactory {
     static ttnn::device_operation::ProgramArtifacts create_program_artifacts(

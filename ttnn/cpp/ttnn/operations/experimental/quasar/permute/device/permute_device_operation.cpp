@@ -85,7 +85,8 @@ bool is_minimally_padded(const Tensor& input) {
 
 }  // namespace
 
-permute_plan::BlockPlan permute_block_plan(const PermuteParams& params, const Tensor& input, uint32_t target_blocks) {
+permute_plan::BlockPlan permute_block_plan(
+    const PermuteParams& params, const Tensor& input, uint32_t target_blocks, uint32_t max_window_bytes) {
     const bool tile = input.layout() == Layout::TILE;
     return permute_plan::build_block_plan(permute_plan::PlanRequest{
         .shape = plan_shape(input),
@@ -95,7 +96,7 @@ permute_plan::BlockPlan permute_block_plan(const PermuteParams& params, const Te
         .elem_size = tile && !is_plain_element_dtype(input.dtype()) ? 0 : input.element_size(),
         .tile_page_bytes = tile ? static_cast<uint32_t>(input.tensor_spec().compute_page_size_bytes()) : 0,
         .pad_word = pad_word_of(input.dtype(), params.pad_value),
-        .max_window_bytes = kPermuteMaxWindowBytes,
+        .max_window_bytes = max_window_bytes,
         .target_blocks = target_blocks,
     });
 }
@@ -114,6 +115,12 @@ void PermuteDeviceOperation::validate_on_program_cache_miss(
 
     TT_FATAL(input.storage_type() == StorageType::DEVICE, "Quasar permute: the input must be on device");
     TT_FATAL(input.buffer() != nullptr, "Quasar permute: the input must be allocated in a device buffer");
+    // The kernels are Quasar-native (six DM threads per cluster, byte-granular NoC addressing): say so here, so a
+    // caller on another architecture gets this message and not a kernel build failure.
+    TT_FATAL(
+        input.device()->arch() == tt::ARCH::QUASAR,
+        "ttnn.experimental.quasar.permute runs Quasar-native kernels only, the device is {}",
+        input.device()->arch());
     TT_FATAL(
         rank >= 1 && rank <= permute_plan::kMaxRank,
         "Quasar permute supports rank 1 to {}, got rank {}",

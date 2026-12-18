@@ -31,7 +31,34 @@ ttnn::device_operation::ProgramArtifacts PermuteProgramFactory::create_program_a
     const auto grid = input.device()->compute_with_storage_grid_size();
     // Enough blocks for every thread of every cluster to hold two.
     const uint32_t target_blocks = static_cast<uint32_t>(grid.x * grid.y) * threads * 2;
-    const permute_plan::BlockPlan plan = permute_block_plan(operation_attributes, input, target_blocks);
+    // Every thread owns a read window and a write window of the scratchpad. They start at the cap and are
+    // halved until all of a cluster's fit in its free L1, less a margin for what the program itself allocates.
+    constexpr uint64_t l1_margin_bytes = 64 * 1024;
+    auto* device = input.device();
+    const uint64_t l1_ceiling = device->lowest_occupied_compute_l1_address().value_or(device->l1_size_per_core());
+    const uint64_t l1_base = device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+    const uint64_t l1_budget = l1_ceiling > l1_base + l1_margin_bytes ? l1_ceiling - l1_base - l1_margin_bytes : 0;
+    auto scratch_bytes = [threads](const permute_plan::BlockPlan& p) {
+        return static_cast<uint64_t>(threads) * (p.in_window_bytes + p.out_window_bytes);
+    };
+    uint32_t max_window_bytes = kPermuteMaxWindowBytes;
+    permute_plan::BlockPlan plan = permute_block_plan(operation_attributes, input, target_blocks, max_window_bytes);
+    while (scratch_bytes(plan) > l1_budget && max_window_bytes > 1) {
+        max_window_bytes /= 2;
+        const permute_plan::BlockPlan smaller =
+            permute_block_plan(operation_attributes, input, target_blocks, max_window_bytes);
+        if (scratch_bytes(smaller) >= scratch_bytes(plan)) {
+            break;  // the smallest block of this permutation: a lower cap changes nothing
+        }
+        plan = smaller;
+    }
+    TT_FATAL(
+        scratch_bytes(plan) <= l1_budget,
+        "Quasar permute: the smallest block of this permutation needs {} bytes of L1 per cluster for its {} DM "
+        "threads' windows, and {} bytes are free",
+        scratch_bytes(plan),
+        threads,
+        l1_budget);
 
     const auto [num_cores, all_cores, core_group_1, core_group_2, blocks_per_core_1, blocks_per_core_2] =
         split_work_to_cores(grid, plan.num_blocks);

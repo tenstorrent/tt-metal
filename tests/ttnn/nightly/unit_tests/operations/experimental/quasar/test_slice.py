@@ -444,3 +444,13 @@ def test_slice_width_and_block_sharded_output(device, layout, mem_layout, grid_h
         device, (1, 1, 64, 256), (0, 0, 32, 64), (1, 1, 64, 192), (1, 1, 1, 1), layout, in_mc=DRAM, out_mc=out_mc
     )
     assert out.memory_config().memory_layout == mem_layout
+
+
+# The kernels are Quasar-native. Other quasar ops call this one internally, so off Quasar it has to fail with
+# a message that says so, not with a kernel build error.
+def test_quasar_slice_is_rejected_off_quasar(device, expect_error):
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        pytest.skip("checks the error raised on other architectures")
+    x = ttnn.from_torch(torch.zeros((1, 1, 32, 64), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "runs Quasar-native kernels only"):
+        ttnn.experimental.quasar.slice(x, [0, 0, 0, 0], [1, 1, 32, 32])

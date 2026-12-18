@@ -165,6 +165,42 @@ def test_quasar_permute_l1_tensors(device, layout):
     assert torch.equal(ttnn.to_torch(out), torch.permute(x, (0, 2, 3, 1)))
 
 
+# Little free L1: the factory must shrink the threads' windows instead of asking for the full 128 KiB each
+# (1.5 MB a cluster with six threads). The fillers leave about 1.1 MB free per cluster, above the 0.8 MB the
+# smallest block of this permutation needs; the tensors themselves are in DRAM, so the windows are all the op
+# needs from L1.
+def test_quasar_permute_little_free_l1(device):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    grid = device.compute_with_storage_grid_size()
+    filler_shape = (1, 1, grid.x * grid.y * 64, 2048)  # bf16 row-major: about 256 KB per L1 bank
+    fillers = []
+    try:
+        while True:
+            try:
+                fillers.append(
+                    ttnn.from_torch(
+                        torch.zeros(filler_shape, dtype=torch.bfloat16),
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                        device=device,
+                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                    )
+                )
+            except RuntimeError:
+                break
+        assert len(fillers) > 4, "could not fill L1"
+        for _ in range(4):
+            ttnn.deallocate(fillers.pop())
+        # fp32 TILE with a tile axis leaving the tile: the permutation that takes the largest windows.
+        x = _random((1, 64, 64, 64), ttnn.float32)
+        tx = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        out = ttnn.experimental.quasar.permute(tx, (0, 2, 3, 1), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        assert torch.equal(ttnn.to_torch(out), torch.permute(x, (0, 2, 3, 1)))
+    finally:
+        for t in fillers:
+            ttnn.deallocate(t)
+
+
 # A TILE output whose tiles are rebuilt element by element carries pad_value in its tile padding.
 @pytest.mark.parametrize(
     "dims", [(0, 1, 3, 2), (0, 2, 3, 1), (2, 3, 0, 1)], ids=["last_two_swapped", "one_leaves", "both_leave"]
@@ -253,3 +289,13 @@ def test_quasar_permute_rejects_sharded(device, expect_error):
     )
     with expect_error(RuntimeError, "supports interleaved tensors only"):
         ttnn.experimental.quasar.permute(x, (0, 1, 3, 2), memory_config=sharded)
+
+
+# The kernels are Quasar-native. Other quasar ops call this one internally, so off Quasar it has to fail with
+# a message that says so, not with a kernel build error.
+def test_quasar_permute_is_rejected_off_quasar(device, expect_error):
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        pytest.skip("checks the error raised on other architectures")
+    x = ttnn.from_torch(torch.zeros((1, 1, 32, 64), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "runs Quasar-native kernels only"):
+        ttnn.experimental.quasar.permute(x, (0, 1, 3, 2))
