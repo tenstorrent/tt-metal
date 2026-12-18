@@ -85,8 +85,10 @@ def main():
             xb,
         )
         logits = lm.logits_tensor(mesh, cfg)
-        pl = lm.build_lm_program(mesh, LW, xb, logits, th, cfg)
-        ttnn.generic_op([xb, LW.w, logits], pl)
+        cand = lm.candidate_tensors(mesh, B)
+        pl = lm.build_lm_program(mesh, LW, xb, logits, cand, th, cfg)
+        io = [xb, LW.w, logits, cand[0], cand[1]]
+        ttnn.generic_op(io, pl)
         lg = ttnn.to_torch(logits, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=3)).float().reshape(32, -1)[:B]
         ref = f.get_tensor("logits")[pos].float()
         for b in range(B):
@@ -101,11 +103,18 @@ def main():
                 f"{int(top_ref[0])}/{int(top_dev[0])} top64 overlap {ov} KL {kl:.2e}",
                 flush=True,
             )
-        print(f"  lm head time {timed(mesh, lambda: ttnn.generic_op([xb, LW.w, logits], pl))*1e6:.1f} us", flush=True)
+        print(f"  lm head time {timed(mesh, lambda: ttnn.generic_op(io, pl))*1e6:.1f} us", flush=True)
+        cvals = ttnn.to_torch(ttnn.get_device_tensors(cand[0])[0]).float().reshape(32, 2048)
+        clab = ttnn.to_torch(ttnn.get_device_tensors(cand[1])[0]).reshape(32, 2048).long()
+        for b in range(B):
+            exp = set(lg[b, : cfg.vocab // 2].topk(64).indices.tolist())
+            got = set(clab[b][cvals[b].topk(64).indices].tolist())
+            okv = torch.allclose(cvals[b][cvals[b] > -1e30], lg[b, clab[b][cvals[b] > -1e30]])
+            print(f"  cand row {b}: chip0 top64 exact {exp == got} values match {okv}", flush=True)
         # ---- sampler
         S = lm.Sampler(mesh, cfg)
         S.set_params(torch.ones(32), torch.zeros(32), torch.zeros(32), None)
-        tok = S(logits)
+        tok = S(cand)
         tk = ttnn.to_torch(ttnn.get_device_tensors(tok)[0]).reshape(-1)[:B]
         print(
             f"greedy: dev {tk.tolist()} ref argmax {ref.argmax(-1).tolist()} dev-logits argmax "
@@ -115,12 +124,15 @@ def main():
         S.set_params(torch.full((32,), 64), torch.ones(32), torch.ones(32), torch.arange(32) + 7)
         draws = []
         for _ in range(8):
-            tok = S(logits)
+            tok = S(cand)
             draws.append(ttnn.to_torch(ttnn.get_device_tensors(tok)[0]).reshape(-1)[:B].clone())
         d = torch.stack(draws)
         ok = all(int(d[i, b]) in set(ref[b].topk(64).indices.tolist()) for i in range(8) for b in range(B))
         print(f"sampled (k=64,T=1) rows: {d.T.tolist()} all in ref top64 {ok}", flush=True)
-        print(f"  sampler time {timed(mesh, lambda: S(logits))*1e6:.1f} us", flush=True)
+        S.set_params(torch.full((32,), 64), torch.ones(32), torch.full((32,), 3.0), torch.arange(32) + 11)
+        d = torch.stack([ttnn.to_torch(ttnn.get_device_tensors(S(cand))[0]).reshape(-1)[:B].clone() for _ in range(8)])
+        print(f"sampled (k=64,T=3) rows: {d.T.tolist()}", flush=True)
+        print(f"  sampler time {timed(mesh, lambda: S(cand))*1e6:.1f} us", flush=True)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

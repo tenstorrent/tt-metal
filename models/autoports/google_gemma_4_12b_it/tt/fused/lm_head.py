@@ -151,7 +151,10 @@ def logits_tensor(mesh, cfg: Gemma4Config = None):
     )
 
 
-def build_lm_program(mesh, LW: LMHeadWeights, x, logits, th, cfg: Gemma4Config = None, block_tiles=20, num_bufs=6):
+def build_lm_program(
+    mesh, LW: LMHeadWeights, x, logits, cand, th, cfg: Gemma4Config = None, block_tiles=20, num_bufs=6
+):
+    """cand: (values, labels, B) candidate tensors from candidate_tensors()."""
     cfg = cfg or Gemma4Config()
     ws, banks = workers()
     tb = TILE_BYTES[LW.wdtype]
@@ -168,7 +171,8 @@ def build_lm_program(mesh, LW: LMHeadWeights, x, logits, th, cfg: Gemma4Config =
     m0, m1 = v((rx0, ry0)), v((rx1, ry1))
     T16, T32 = th * 64, th * 128
     tt = ttnn.TileDescriptor(th, 32, False)
-    CB_X, CB_W, CB_SQ, CB_ONES, CB_RINV, CB_LG, CB_PART = range(7)
+    CB_X, CB_W, CB_SQ, CB_ONES, CB_RINV, CB_LG, CB_PART, CB_HEAP = range(8)
+    B = cand[2]
     CH = 8
     cbs = [
         _cbd(CB_X, ttnn.bfloat16, T16, KTX, rect_f, tt),
@@ -176,7 +180,8 @@ def build_lm_program(mesh, LW: LMHeadWeights, x, logits, th, cfg: Gemma4Config =
         _cbd(CB_SQ, ttnn.float32, T32, CH, wk, tt),
         _cbd(CB_ONES, ttnn.bfloat16, 2048, 1, wk),
         _cbd(CB_RINV, ttnn.float32, T32, 1, wk, tt),
-        _cbd(CB_LG, ttnn.float32, T32, 2, wk, tt),
+        _cbd(CB_LG, ttnn.float32, T32, 8, wk, tt),
+        _cbd(CB_HEAP, ttnn.float32, B * 64 * 8 + 2 * 4096, 1, wk),
         _cbd(CB_PART, ttnn.float32, T32, KTX // CH, wk, tt),
     ]
     SEM_IN = 0
@@ -186,7 +191,7 @@ def build_lm_program(mesh, LW: LMHeadWeights, x, logits, th, cfg: Gemma4Config =
     for i, c in enumerate(ws):
         nblocks = LW.ncols[i] * KTX // block_tiles
         rd_rt[c[0]][c[1]] = [banks[i], w_addr + LW.offs[i] * tb, nblocks, (banks[i] + i) & 3, block_bytes]
-        wr_rt[c[0]][c[1]] = [LW.ncols[i], LW.col0[i], lg_addr]
+        wr_rt[c[0]][c[1]] = [LW.ncols[i], LW.col0[i], lg_addr, cand[0].buffer_address(), cand[1].buffer_address(), i]
         cp_rt[c[0]][c[1]] = [LW.ncols[i]]
     hub_rt = ttnn.RuntimeArgs()
     hub_rt[F_CORE[0]][F_CORE[1]] = [x.buffer_address(), m0.x, m0.y, m1.x, m1.y, n_rect]
@@ -205,7 +210,10 @@ def build_lm_program(mesh, LW: LMHeadWeights, x, logits, th, cfg: Gemma4Config =
             kernel_source=f"{KDIR}/lm_writer.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=wk,
-            compile_time_args=[CB_X, CB_ONES, CB_LG, th, KTX, SEM_IN] + _ta(logits),
+            compile_time_args=[CB_X, CB_ONES, CB_LG, th, KTX, SEM_IN, B, CB_HEAP]
+            + _ta(logits)
+            + _ta(cand[0])
+            + _ta(cand[1]),
             runtime_args=wr_rt,
             config=ttnn.DataMovementConfigDescriptor(
                 processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_1_default
@@ -245,6 +253,28 @@ def build_lm_program(mesh, LW: LMHeadWeights, x, logits, th, cfg: Gemma4Config =
         ),
     ]
     return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
+
+
+def candidate_tensors(mesh, B):
+    """Per chip [1, 1, 32, 2048] fp32 values (-inf where unused) and uint32 chip-local labels; worker w owns columns
+    [64w, 64w + 64)."""
+    v = ttnn.from_torch(
+        torch.full((1, 1, 32, 2048), float("-inf")),
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+    i = ttnn.from_torch(
+        torch.zeros(1, 1, 32, 2048, dtype=torch.int32),
+        dtype=ttnn.uint32,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+    return v, i, B
 
 
 # ---------------------------------------------------------------------------------------------- sampler
@@ -287,19 +317,21 @@ class Sampler:
         self.seeds = mk(seeds.to(torch.int32), ttnn.uint32)
         self.uids = mk(torch.arange(32, dtype=torch.int32), ttnn.uint32)
 
-    def candidates(self, logits):
-        """-> (values fp32 [1,1,32,128] gathered, indices int32 [1,1,32,128] global), on both chips."""
-        vals, idx = ttnn.topk(logits, k=self.K, dim=-1, largest=True, sorted=True)
+    def candidates(self, cand):
+        """cand: (values, labels, B) written by the LM head -> (values fp32 [1,1,32,128], global ids int32), gathered
+        on both chips."""
+        vals, idx = ttnn.topk(cand[0], k=self.K, dim=-1, largest=True, sorted=True, indices_tensor=cand[1])
         idx = ttnn.typecast(idx, ttnn.int32) if idx.dtype != ttnn.int32 else idx
-        idx = ttnn.add(idx, self.off)
-        gv = ttnn.all_gather(vals, dim=3, cluster_axis=1, topology=ttnn.Topology.Linear)
-        gi = ttnn.all_gather(idx, dim=3, cluster_axis=1, topology=ttnn.Topology.Linear)
-        ttnn.deallocate(vals)
+        idx2 = ttnn.add(idx, self.off)
         ttnn.deallocate(idx)
+        gv = ttnn.all_gather(vals, dim=3, cluster_axis=1, topology=ttnn.Topology.Linear)
+        gi = ttnn.all_gather(idx2, dim=3, cluster_axis=1, topology=ttnn.Topology.Linear)
+        ttnn.deallocate(vals)
+        ttnn.deallocate(idx2)
         return gv, gi
 
-    def __call__(self, logits, out=None):
-        gv, gi = self.candidates(logits)
+    def __call__(self, cand, out=None):
+        gv, gi = self.candidates(cand)
         mx = ttnn.max(gv, dim=-1, keepdim=True)
         rel = ttnn.subtract(gv, mx)
         relb = ttnn.typecast(rel, ttnn.bfloat16)
