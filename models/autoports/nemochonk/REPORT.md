@@ -1,4 +1,4 @@
-Current item: Use all 32 idle workers for the shortcut then the shared prompt projection | Started 2026-12-18T09:37:26Z | Next: Check cold and cached teacher forcing before a GPQA checkpoint | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
+Current item: Measure cutoff alignment in four-reader groups and audit terminal sampling | Started 2026-12-18T09:38:23Z | Next: Validate adopted defaults through FP32, prefix reuse and GPQA10 | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1143,3 +1143,5 @@ Prompt expert column streams, estimate 0.14 h. Waiting for all 96 BF8 tiles befo
 At C1048064 in 1797586221 ~7.03 µs/token spent on cutoff. Align the final update among readers while consuming the same score pages, reserving up to 14 raw pages, targeting 2–4 µs/token. CPU replay over 18041344 words and 81568 schedules passed, estimate 0.1 h.
 
 09:37 UTC. 1797586508, 9aa3746191 dual sampling with regional maxima compared to 1797585318. B16 4096/32768 25.353/26.267 ms vs 25.451/26.412, saving 98/145 µs. 716800 route IDs identical. Test using 32 cores to compute the pre-mixer residual first, then all 32 for post-mixer. Previously 16 for each, ~960 µs latency for both. Bound ~480 µs earlier first pass completion. Expect less because projections consume panels incrementally and readout competes for DRAM. Estimate 0.15 h, compare including a partial panel at T513.
+
+09:38 UTC. 1797586590 four-reader multicast with local refinement, exact 21.466/34.64 µs per token at 524288/1048064. Fast at the intermediate length, 0.71 µs slower at the longer one than delayed sixteen-way multicast. Slowest worker 6947 µs vs median 4641 µs, of which cutoff 3348 vs 1250. Probe aligned cutoffs for this fanout. Expected gain below 7.64 µs/token. Estimate 0.05 h.
