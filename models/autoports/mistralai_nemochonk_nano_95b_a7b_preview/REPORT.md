@@ -238,6 +238,12 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 22:0xZ MQA prefill gain defect cause: HiFi2 operand truncation (half projections, half SDPA). vs fp32 at block 3,
+  1100 fresh: hifi2/hifi2 gain 0.9847 (today), hifi4/hifi4 1.0003 (in bound), PCC 0.99993 -> 0.99998; cost at 8K
+  +10 % per MQA layer (23.66 -> 26.01 ms). Going default (accuracy fix). Residual past 2048 keys (gain 0.994 at
+  5120+640): dense-path selection on bf16 scores vs fp32 top-2048; being attributed (mqa_fid2); exact fix = sparse path.
+  p0_warm: MQA P0 warm-up to 64K keys 3569 programs, 20.6 s per server start with the kernel cache warm (1068 s cold).
+  GDP ILV default (2aba704): B=16 GDP 105.9 -> 103.6 us/program (-75 us/step), bit-identical.
 - 21:4xZ moe_stepab (b404fa1, whole step): SFPU_ROWS + TAIL_AG default (314a60d, ad4a3a8). B=1 ctx 21: 5.469 -> 5.309
   ms/step (188.3 tok/s/user), KL mean 8.2e-4, top-1 16/16; B=16: no change (20.92 vs 20.94 ms), KL mean 1.1e-3,
   top-1 248/256; inactive cases pass.
