@@ -217,8 +217,10 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
 ## Log of notable events
 - 16:53Z (found 19:10Z): served B=16 (job served_b16 at 2460bb7d6cd, MAX_NUM_SEQS=16) hangs in the decode warm-up,
   which runs one step with every row inactive: tt-triage shows the step's 2nd program running on all chips after
-  15 min. B=1's same warm-up works; test_decode_step had only run with all rows active. Assigned to the framework
-  agent with inactive-row cases (all / half rows inactive) added to the whole-step test. Blocks B=16 serving.
+  15 min. Cause (framework agent, from the triage): the two-wave GDP role deadlocks at 2 items per core (B=16) —
+  every gdp_role core waits for the wave-1 x pop; the snapshot had two waves on unconditionally (2079c1f) and not
+  the fix (8a1caf6) or the opt-in (5fa96694296). Not the inactive rows; B=1 is unaffected. B=16 serving waits for
+  a verified whole step at HEAD (decode_w12, now with inactive-row cases: B=16 all / half rows inactive, B=1).
 - 17:37-18:53Z: session lost (the user systemd manager exited): every subagent and every queued or running device
   job died (decode_mqaf_b16g2 mid-load: unclean, boards reset 18:55Z with tt-smi -r). No commits lost. Agents
   relaunched 19:00Z from their READMEs with doc/AGENT_RULES.md (the lead's standing rules). ~1.3 h wall lost.
