@@ -1539,7 +1539,11 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         // up to 4). Same selected set {key >= T} as the radix select.
         // measured (r46, outputs bit-identical to the radix): B=1 4K -7 us, B=2 4K -6, B=4 4K -10, B=8 4K (G=5) +10,
         // nb = 2048 +41 us (quickselect on BRISC). Used where it gains: nb <= 1024 and two-level radix groups.
-        const bool gsel = QSA_GSEL && c.G > RS && c.nb <= 1024 && c.nown * 16 <= 271;
+        // the path choice must be the same on every core of the group: the largest per-core page count (core j = 0;
+        // per-core nown differs by 1). Per-core nown here hung served B=1 at 44032..46784 tokens (pages 689..731,
+        // G = 43): cores j < npg % G owned 17 pages (272 keys > 271) and took the radix while the rest took sgsel.
+        const uint32_t nown_grp = (c.npg + c.G - 1) / c.G;
+        const bool gsel = QSA_GSEL && c.G > RS && c.nb <= 1024 && nown_grp * 16 <= 271;
         if (gsel) {
             const uint32_t* const kp = KP;
             uint32_t n = 0;
@@ -1658,7 +1662,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         constexpr uint32_t SG_CAP = 896;
         // r69 (bit-identical): B1 32K 269.4 -> 260.6 us, B2 16K 286.5 -> 276.6; slower at nb 2048 (B1 8K 234 -> 251,
         // B4 8K 288 -> 292): used past nb 4096
-        const bool sgsel = QSA_SGSEL && QSA_LDM && c.G > RS && !gsel && c.nb > 4096 && c.nown * 16 <= 271;
+        const bool sgsel = QSA_SGSEL && QSA_LDM && c.G > RS && !gsel && c.nb > 4096 && nown_grp * 16 <= 271;
         if (sgsel) {
             const uint32_t* const kp = KP;
             const uint32_t nkeys = NK;
