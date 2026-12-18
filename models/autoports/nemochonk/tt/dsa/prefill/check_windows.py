@@ -73,6 +73,7 @@ def check(mesh, ckpt, args):
             pair.stage.fast_scatter = False
             pair.stage.pull_rows = 1
             pair.stage.paired_up = False
+            pair.stage.overlap_projections = False
             pair.stage.shared_strips = False
             pair.stage.down128 = False
             pair.stage.prefetch_panels = False
@@ -126,8 +127,11 @@ def check(mesh, ckpt, args):
         cache = kv_buffer, allocate(mesh, arena, 128), 32
         rt.put(src, input_rows[: 3 * n])
         with patch.object(kv_format, "TILED_INDEX", kv_format.TILED_INDEX and not control):
-            run, _, update = pair.bind_wide(exchange, src, dst, n, metadata=meta, cache=cache, table=table)
-        return src, dst, cache, run, update
+            run, normalized, update = pair.bind_wide(exchange, src, dst, n, metadata=meta, cache=cache, table=table)
+        if stage.overlap_projections:
+            assert run.overlaps > 0
+            print("adjacent projection pairs", run.overlaps, flush=True)
+        return src, dst, cache, run, (update, normalized)
 
     variants = [setup(piece, True), setup(rows, False)]
     for index, x in enumerate((kv, ik)):
@@ -147,9 +151,9 @@ def check(mesh, ckpt, args):
         rt.put(meta, value)
 
     def outputs(i, count):
-        _, dst, _, _, update = variants[i]
+        _, dst, _, _, (update, normalized) = variants[i]
         out = []
-        for tensor, n in ((dst, 3 * count), (update, count)):
+        for tensor, n in ((dst, 3 * count), (update, count), (normalized, count)):
             values = [ttnn.to_torch(t)[:n].clone() for t in ttnn.get_device_tensors(tensor)]
             assert torch.isfinite(values[0]).all()
             assert all(torch.equal(values[0], v) for v in values[1:])
@@ -175,7 +179,7 @@ def check(mesh, ckpt, args):
                     rt.put(variants[0][0], input_rows[3 * offset : 3 * (offset + piece)])
                     rt.replay(traces[0])
                     rt.sync()
-                    for full, small, scale in zip(whole, outputs(0, count), (3, 1)):
+                    for full, small, scale in zip(whole, outputs(0, count), (3, 1, 1), strict=True):
                         expected = full[scale * offset : scale * (offset + count)]
                         assert torch.equal(expected, small), (
                             prefix,
@@ -184,7 +188,7 @@ def check(mesh, ckpt, args):
                             scale,
                             (expected - small).abs().max(),
                         )
-                print("identical update and residual", rows, prefix, valid, flush=True)
+                print("identical update and residual and normalized input", rows, prefix, valid, flush=True)
             for index in range(2):
                 control, full = (ttnn.get_device_tensors(v[2][index]) for v in variants)
                 for a, b in zip(full, control, strict=True):

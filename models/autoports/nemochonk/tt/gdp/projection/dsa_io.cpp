@@ -29,6 +29,11 @@ void kernel_main() {
     const uint32_t initial = get_arg_val<uint32_t>(4) * panel;
     const uint32_t workers = get_arg_val<uint32_t>(5);
 #else
+#ifdef DSA_NORM24
+    // The 24 LayerNorm producers use a different row stride from
+    // the 32 wide entry helpers. Both reside in local CB52 rings.
+    const uint32_t workers = get_arg_val<uint32_t>(6) == 24 ? 24 : 32;
+#endif
     constexpr uint32_t initial = 0, stride = panel;
 #endif
 #ifdef DSA_SHARED_STRIPS
@@ -70,7 +75,7 @@ void kernel_main() {
                 uint64_t address;
 #ifdef NEMO_L1_X
                 if (local) {
-#ifdef DSA_PAIRED_UP
+#if defined(DSA_PAIRED_UP) || defined(DSA_NORM24)
                     const uint32_t xy = get_arg_val<uint32_t>(7 + row % workers);
                     const uint32_t index = row / workers;
 #else

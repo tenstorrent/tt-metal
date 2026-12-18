@@ -104,6 +104,7 @@ class Boundary:
         self.pull_rows = 1
         self.publish_rows = 1
         self.dsa_exit64 = False
+        self.next_entry = False
         self.extra_lag = 0
         self.entry_ahead = False
         assert self.entry or self.exit
@@ -146,6 +147,13 @@ class Boundary:
         # Residuals carry three pages per token, gamma is shared, x and
         # update are single-page streams. Partial is always window-local.
         io = [t.buffer_address() + n * delta if t is not None else 0 for t, n in zip(self.io, (3, 0, 1, 1, 3))]
+        if self.next_entry:
+            assert self.entry and self.exit and self.panels and self.rowwise and not self.streaming
+            assert self.local_x is not None and rows in (384, 512) and n == 32
+            assert self.depth == rows // n and self.pull_rows <= 8 and not self.pair_entry
+            # x belongs to the next window. update and out retain the
+            # current window's offset and partial is window-local.
+            io[2] += row_offset_bytes(rows)
         for i, c in enumerate(self.helpers):
             rt[c.x][c.y] = [
                 *io,
@@ -201,6 +209,7 @@ class Boundary:
                 + ([("NEMO_ROW_READY", "1")] if self.rowwise else [])
                 + ([("NEMO_GDP_K_BLOCK", "1")] if self.blocks else [])
                 + ([("NEMO_PAIR_ENTRY", "1")] if self.pair_entry else [])
+                + ([("DSA_NEXT_ENTRY", "1")] if self.next_entry else [])
                 + ([("NEMO_STATEFUL_X", "1")] if self.stateful_x else [])
                 + ([("NEMO_ROTATE_HELPER", "1")] if self.rotate_entry else [])
                 + ([("NEMO_ROLLING_ENTRY", "1")] if self.rotate_entry and rows > 2048 else [])
@@ -269,7 +278,10 @@ class Boundary:
             tensors.insert(0, self.partial)
         if self.local_x is not None:
             # Allocate before any per-role buffers to give both roles the same address.
-            cbs.insert(0, cb(self.reserved.merge(self.local_x), [52], 3 * self.depth, BF16))
+            # Adjacent DSA projections need a 32-row tilization buffer
+            # on W1 even though CB4 only holds 12 or 16 rows per helper.
+            depth = 32 if self.next_entry else self.depth
+            cbs.insert(0, cb(self.reserved.merge(self.local_x), [52], 3 * depth, BF16))
         if self.tiled is not None:
             tensors.insert(0, self.tiled)
         if self.profile is not None:

@@ -1,4 +1,4 @@
-Current item: Trace delayed state writes across B16 and isolate split-weight bottlenecks | Started 2026-12-18T15:21:30Z | Next: Test overlapped DSA prompt projections | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
+Current item: Overlap adjacent prompt output and input projections | Started 2026-12-18T15:24:16Z | Next: Check 1M index replay and split expert phase probes | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1264,3 +1264,5 @@ Index precision screening estimate 0.08 h. At C1048576, 256→136 B per key woul
 1797607161 85af7e5660 failed the L5 T4096 bitwise scores check. Scores relative error 0.000160325→0.000160328 with the same routing mismatch indices. Input normalization finished 1408.42→1052.61 µs but routing ended 1783.00→1996.31 µs and layer rose 10194.069→10369.724 µs. Keep fused arithmetic off. Likely contraction of products before addition. Use SFPU sign copy to make every rounded product independently observable, then apply to either the first mix (router and latent) or second (shared) in isolation. Aim to recover half the input gain without moving shared reads over the router tail. Estimate 0.07 h.
 
 15:21 UTC. B16 full trace paired convolution + delayed state writes estimate 0.055 h. Test every real layer's trajectory against 1797598699 after L0 exact profiling. Split expert X/Y isolation estimate 0.07 h. In 1797607135 B16 L5 routing published 81.30 µs, W1 exited 421.83, W2 540.45. The final 70 µs of the W2 tail alone is sufficient to erase most of the 17.65% weight benefit. Use standalone masks, one K or hot weights, checking IDs in every run. No masked outputs used for accuracy or speed tables. Tied positions 1048576/1049599 1797607197 passed 2048/2048 for the padded bitmap.
+
+15:24 UTC. Pair adjacent DSA output and next input projection inside one program. Estimate 0.40 agent-hours. At T4096 there are nine eligible pairs, reducing 33 dispatches to 24. Each pair has a ~335 µs read floor and 164 and 73 µs compute floors. Against ~760 µs serial expect 550–630 µs per pair after sharing lanes, 75–120 ms saved at 32K. Check normalized inputs, scores, KV and outputs against independent launches.

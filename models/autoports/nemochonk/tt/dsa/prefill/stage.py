@@ -68,6 +68,7 @@ class DSA:
     pull_rows = 1
     publish_rows = 1
     exit_workers = 32
+    overlap_projections = False
     paired_up = False
     shared_strips = False
     down128 = False
@@ -155,10 +156,16 @@ class DSA:
         if len(ops) == 1:
             return ops[0]
 
+        if self.overlap_projections:
+            from .adjacent import sequence
+
+            ops = sequence(sizes, ops)
+
         def run():
             for op in ops:
                 op()
 
+        run.overlaps = 3 * len(sizes) - len(ops) if self.overlap_projections else 0
         return run
 
     def bind(self, projected, mixed, rows, metadata=None, row_offset=0):

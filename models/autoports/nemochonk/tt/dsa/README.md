@@ -1901,3 +1901,36 @@ ring wrap, local address, notification order and heartbeat spacing.
 GDP and MoE use the same sender but have separate stream credit and
 L1 reuse conditions. The DSA option intentionally excludes those
 windows. Keep the existing one-row sender for the diagnostic control.
+
+#### Adjacent projection experiment
+
+For a 384-row window, 1797605626 spent about 380 µs on each projection
+including normalization and communication. The FPU floors on 24 workers
+per projection are 164 µs (W1) and 73 µs (W2). A 16/32 split would leave
+at least five W1 columns on one worker per bank and a 273 µs lower bound,
+or 328 µs preserving the three-column weight layout, to bring W2 to 55 µs.
+The 24/24 split keeps the weights and K order unchanged. Six passes over
+W1/W2 and transfers of mixed, partial, projected and residual rows cost
+about 174 MB or 340 µs per combined call at peak DRAM bandwidth.
+A 550–630 µs combined time could save 75–120 ms in 8 layers × 8 chunks
+of 4096 × 9 adjacent pairs. Estimated 0.40 h, about 0.24 h to host checks.
+
+The optional `--overlap-projections` pairs equal 384- or 512-row windows.
+The current attention finishes before W1 may reuse projected rows. W2
+reads mixed rows and publishes its partials for the current residual while
+W1 consumes the next residual via 32 shared helpers and 24 LayerNorm
+workers. Each 64-row panel uses existing producer counters on disjoint
+sets. CB52 has 32 rows per worker. Helpers register the full current rank
+bundle in CB4 with private CB53 arrival counters before computing entry.
+They consume it only after the final entry panel. The last projection
+and irregular boundaries retain the serial schedule. Cache updates stay
+in original order. All scheduling happens before capture.
+
+Host descriptor checks covered both window sizes at offsets zero, 256 and
+the last pair ending at 4096. The 106 roles have disjoint mover cores,
+five semaphore slots and at most 700416 bytes of circular buffers per
+core. All CB52 producer and consumer base addresses match, as do CB4/53
+across receivers and senders. For 4096 rows the short schedule takes 24
+calls instead of 33 and the long schedule 17 instead of 24. The window
+test checks exact normalized inputs, residuals, updates and both caches
+during replay at full and partial counts.

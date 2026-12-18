@@ -121,6 +121,10 @@ void kernel_main() {
                     read_res(i + workers);
                 }
             }
+#elif defined(DSA_NEXT_ENTRY)
+            // W1 of window n+1 is independent of the TP output of
+            // window n. Exit still reads its original row below.
+            read_res(i + rows);
 #else
             read_res(i);
 #endif

@@ -60,6 +60,7 @@ def main():
         "half_index",
         "half_attention",
         "paired_up",
+        "overlap_projections",
         "shared_strips",
         "down128",
         "prefetch_panels",

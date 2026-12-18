@@ -353,7 +353,12 @@ class ProjectionPair:
                 # LayerNorm has its own row-local ring with 32 workers.
                 deps[0] = int(src is x)
                 if src is not x and norm_xy:
-                    deps = [1, *norm_xy]
+                    if len(norm_xy) == 24:
+                        # Keep the panel handshake at offset 39, just as
+                        # for the 32 sources of ordinary normalized X.
+                        deps = [24, *norm_xy, *([0] * 8)]
+                    else:
+                        deps = [1, *norm_xy]
             if strips:
                 deps = strips.peers[index].copy()
             deps.extend(gate_xy)
@@ -404,6 +409,7 @@ class ProjectionPair:
                 + ([("NEMO_GDP_PANELS", "1")] if sync.peers and name in ("io", "dsa_io") else [])
                 + ([("NEMO_GDP_STREAM", "1")] if sync.streaming and name == "io" else [])
                 + ([("DSA_SHARED_STRIPS", "1")] if strips else [])
+                + ([("DSA_NORM24", "1")] if name == "dsa_io" and len(norm_xy) == 24 else [])
                 + ([("DSA_PREFETCH", "1")] if name == "dsa_io" and self.stage.prefetch_panels and not strips else [])
                 + ([("NEMO_GDP_EDGES", "1")] if "entry" in sync.peers and name in ("io", "dsa_io") else [])
                 + ([("NEMO_L1_GATE", "1")] if local_gate else [])
@@ -684,6 +690,10 @@ class ProjectionPair:
                 down()
 
             run.parts = (up, body, down)
+            if fast_dsa and stage.overlap_projections and rows in (384, 512) and attention_offset is None:
+                from ..dsa.prefill.adjacent import bind
+
+                run.overlap = lambda: bind(self, args, wide, row_offset)
         else:
             tiled = None
             helpers = None
