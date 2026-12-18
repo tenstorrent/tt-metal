@@ -831,6 +831,11 @@ Setup: card sampling, thinking (reasoning_effort high, preserve_thinking), mode 
   - With `QWEN4_SNAPSHOT_MIN=0` (logs/adtest_min0.log), 3d restores the chunked run's snapshot and gives the same top-1 1242 vs 248044 that check 3b gave at 14:33, before this change (KL 7.35; the known hard prompt of failure 1).
   - The strict-KL FAILs in the default run ("chunked A" 0.051, "control" 0.065, "remapped row 1" 0.032) come from QWEN4_SNAPSHOT_MIN=1024. It stops splitting the test's ~300-token prompts, so the one-shot references run other shapes. All three pass with MIN=0.
   - The test's thresholds assume split rows; they are not an adapter regression.
+  - **What "top-1 1242 vs 248044" means:** after the restore, the next-token argmax is token 1242 (`"rc"`), where the one-shot gives 248044 (`<|endoftext|>`).
+    - Prompt A2 is an artificial splice (A[:256] + base[1000:1050]), and its last position is a near-tie with EOS. On a prompt of this kind, failure 1 measured the fp32 reference itself moving EOS p from 0.372 to 0.194 under 1e-3 noise.
+    - The same 3b failure (KL 7.35, the same 1242) is in logs/serve_qwen4_fused2.log at 14:33, which predates XBLOCK and SNAPSHOT_MIN.
+    - Restores on real traffic agree with cold prefill: the resume-vs-cold check above, and session reuse in 7.2.
+    - Status: a known limit (split-shape sensitivity on a near-tie prompt), not a cache defect.
 
 **max-model-len 262144 does not build** (logs/served_long1.log, root 2bb5d16cddd).
 - Error: `qsa_layer: CBs end at 0x1be7c0 (base 0x2d7c0 + 1604.0 KB) past the lowest L1 buffer at 0x17bd80`.
