@@ -98,6 +98,18 @@ class _TailDecode(TTMoEDecode):
             ttnn.deallocate(x_t)
         if d_s:
             ttnn.deallocate(s_t)
+        if os.environ.get("DSV41_KF_TAIL_L1PROBE"):  # diagnostics: the L1 left for moe_compute's output shard, per arm
+            from models.demos.blackhole.deepseek_v41_flash.tt import kft_l1probe
+
+            kft_l1probe.mark(
+                "moe_compute",
+                self._mesh,
+                "|"
+                + ",".join(
+                    f"{k}={os.environ.get(k, '')}"
+                    for k in ("DSV41_KF_TAIL_FPF", "DSV41_KF_TAIL_RPF", "DSV41_ROUTER_LAYOUT")
+                ),
+            )
         _, _, _, l1_out, _, combine = ttnn.experimental.moe_compute(
             sparse,
             o_idx,
@@ -118,6 +130,34 @@ class _TailDecode(TTMoEDecode):
             and self.fold.dtype == ttnn.bfloat16
             and self.fold.layout == ttnn.TILE_LAYOUT
         )
+        if self.ft_defer and fold_in_tail:
+            from models.demos.blackhole.deepseek_v41_flash.tt import fuse_tail_ar as _FT
+
+            T = int(combine.shape[-2])
+            if _FT.tar_applies(self._mesh, T):
+                # DSV41_KF_TAIL_TAILAR: the tail runs inside the MoE call_post program (tt/fuse_tail_ar.py FusedTail); its partial goes to
+                # this unwritten buffer there
+                self.ft_defer = False
+                part = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([1, 1, T, int(combine.shape[-1])]),
+                    ttnn.bfloat16,
+                    ttnn.TILE_LAYOUT,
+                    self._mesh,
+                    ttnn.DRAM_MEMORY_CONFIG,
+                )
+                if d_i:
+                    ttnn.deallocate(i_t)
+                return _FT.FusedTail(
+                    part,
+                    dict(
+                        combine=combine,
+                        scores=tt_scores,
+                        indices=tt_indices,
+                        mapping=self.expert_state.tt_expert_mapping,
+                        col=self._col,
+                        fold=self.fold,
+                    ),
+                )
         red = moe_tail(
             combine,
             tt_scores,

@@ -32,12 +32,28 @@ from models.demos.blackhole.deepseek_v41_flash.tt.shared_expert_v2 import (
     DSV41SharedExpertV2 as DSV41SharedExpert,  # 155 -> 112 us/layer (tuned 1D mcast configs)
 )
 
+if os.environ.get("DSV41_KF_TAIL_L1PROBE"):  # diagnostics: per-program L1 budget (tt/kft_l1probe.py)
+    from models.demos.blackhole.deepseek_v41_flash.tt import kft_l1probe  # noqa: F401
+
 _STREAM_BF16 = os.environ.get("DSV41_STREAM_BF16") == "1"
 _TLOG = os.environ.get("DSV41_MHC_TLOG") == "1"
 _TLOG_SEEN = set()
 _X2LITE = (
     os.environ.get("DSV41_MHC_X2LITE", "0") == "1"
 )  # default OFF: the attention-side expand writes only rows 0..3 of x2 (see mhc_expand2 lite)
+
+
+def _kft_front_job(mhc, x):
+    """DSV41_KF_TAIL_FPF: the prefetch job of the mHC front that follows this call_post, or None"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
+
+    return kft_fpf.front_job(mhc, int(x.shape[0])) if kft_fpf.enabled() else None
+
+
+def _kft_release(md, kind):
+    from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
+
+    kft_fpf.release(md, kind)
 
 
 def _rnd_bf16(t):
@@ -171,6 +187,22 @@ class DSV41Layer:
             mv = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.L1)
             print(f"L1BUILD {tag:42s} allocated/bank {mv.total_bytes_allocated_per_bank:8d}", flush=True)
 
+    def _kft_router_job(self, T, forced_routing):
+        """DSV41_KF_TAIL_RPF: the prefetch job of this layer's router (router + shared expert as one program, see the MoE part of
+        ``forward``), or None when that program will not run"""
+        from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
+
+        if not kft_fpf.rpf_enabled() or forced_routing is not None:
+            return None
+        tp = getattr(self, "shared_tp", None)
+        if tp is None or getattr(self, "skin_sh", None) is None or not getattr(self.moe, "can_fold", lambda: False)():
+            return None
+        if os.environ.get("DSV41_SKINNY_SHARED") != "1" or os.environ.get("DSV41_SKINNY_HC") == "1":
+            return None
+        if T > (16 if os.environ.get("DSV41_SKINNY_SHARED_T16", "0") == "1" else 8):
+            return None
+        return kft_fpf.router_job(getattr(self.moe, "gate", None), T)
+
     def _norm(self, h32, w):
         """RMSNorm over the last dim, composed from small ops. The fused ``ttnn.rms_norm`` kernel statically
         reserves ~1 MB of L1 per core for a 5120-wide row; a persistent L1 buffer left in the middle of L1 by the
@@ -231,6 +263,9 @@ class DSV41Layer:
         """
         T = self.T
         t0 = [time.perf_counter()]
+        _ffn_outs = (
+            None  # DSV41_KF_TAIL_FPF / _RPF: the FFN front's outputs, allocated before the call_post's prefetch buffers
+        )
 
         def mark(name):
             if profile is not None:
@@ -292,6 +327,7 @@ class DSV41Layer:
                 xp, prep, self.attn_norm_w, self.eps, defer=_CD.enabled(int(xp.shape[0]))
             )
             mark("mhc_attn_mixes+collapse+norm")
+            _kft_release(self.mesh_device, "front")
         else:
             attn_pre, attn_post, attn_comb = self.mhc_attn.mixes(xp)
             mark("mhc_attn_mixes")
@@ -323,7 +359,14 @@ class DSV41Layer:
         ):  # DSV41_FUSE_TAIL: all-reduce + attention-side mHC post in ONE program (tt/fuse_tail_ar.py)
             self.attention._ft_defer = False
             _buf = mhc_stream_pool.get(self.mesh_device, T, int(xp.shape[3]), self.mhc_pool_tag, "attn")
-            x2 = _FT.shared(self.mesh_device).call_post(a.part, xp, attn_comb, attn_post, _buf)
+            _pf = [_kft_front_job(self.mhc_ffn if fuse_pre else None, xp), self._kft_router_job(T, forced_routing)]
+            if fuse_pre and any(j is not None for j in _pf):
+                # DSV41_KF_TAIL_FPF / _RPF: the FFN front's L1 outputs first, above the transient prefetch buffers the call_post allocates;
+                # allocated under them they would push the moe_compute output shard down by the buffers' size (mhc_pre.front_l1_outputs)
+                from models.demos.blackhole.deepseek_v41_flash.tt.mhc_pre import front_l1_outputs
+
+                _ffn_outs = front_l1_outputs(self.mesh_device, int(xp.shape[0]), int(xp.shape[3]), True)
+            x2 = _FT.shared(self.mesh_device).call_post(a.part, xp, attn_comb, attn_post, _buf, pf=_pf)
             ttnn.deallocate(a.part)
             fused = None
             if not fuse_pre:
@@ -359,14 +402,22 @@ class DSV41Layer:
             (ffn_pre, ffn_post, ffn_comb), h, h_tok = fused[1], fused[2], fused[3]
         elif fuse_pre:
             (ffn_pre, ffn_post, ffn_comb), h, h_tok = self.mhc_ffn.mixes_collapse(
-                x2, attn_pre, self.ffn_norm_w, self.eps, emit_rm=True, defer=_CD.enabled(int(x2.shape[0]))
+                x2,
+                attn_pre,
+                self.ffn_norm_w,
+                self.eps,
+                emit_rm=True,
+                defer=_CD.enabled(int(x2.shape[0])),
+                outs=_ffn_outs,
             )
+            _ffn_outs = None
         else:
             h, h_tok = self.mhc_ffn.collapse_norm_rm(
                 x2, attn_pre, self.ffn_norm_w, self.eps
             )  # h [1,1,Tp,D] bf16, h_tok [Tp,1,1,D] bf16 row-major
             h, h_tok = S2(h), S0(h_tok)
         mark("mhc_ffn_collapse+norm")
+        _kft_release(self.mesh_device, "front")
         _MC.WANT = False
         tp = getattr(self, "shared_tp", None)
         use_tp = tp is not None and getattr(self.moe, "can_fold", lambda: False)() and h.shape[2] < 32
@@ -406,12 +457,17 @@ class DSV41Layer:
                 and (_flag("DSV41_MHC_EXPAND_VALID") or _flag("DSV41_MHC_LANEPAR"))
                 and _flag("DSV41_MHC_EXPAND_V2", "1")
             )
+            _kft_release(self.mesh_device, "router")  # (not taken: freed before moe_compute allocates its output shard)
             m = self.moe.forward(h, h_tok, forced_routing, fold=part, **({"ft_defer": True} if _ft_moe else {}))
-            ttnn.deallocate(part)
+            if getattr(m, "tail", None) is None:
+                ttnn.deallocate(
+                    part
+                )  # (DSV41_KF_TAIL_TAILAR: the fold is read by the call_post program, freed after it)
         else:
             m = self.moe.forward(h, h_tok, forced_routing)  # [1,1,T,D/cols] per device
         # ffn_comb complete (a no-op when SkinnyShared / the router took the deferred Sinkhorn)
         _CD.flush(self.mesh_device)
+        _kft_release(self.mesh_device, "router")
         mark("moe")
         if isinstance(m, _FT.FusedPartial):
             pass
@@ -440,8 +496,18 @@ class DSV41Layer:
             m, _FT.FusedPartial
         ):  # DSV41_FUSE_TAIL: reduce_scatter + all_gather + FFN-side mHC post in ONE program
             _buf = mhc_stream_pool.get(self.mesh_device, T, int(x2.shape[3]), self.mhc_pool_tag, "ffn")
-            x3 = _FT.shared(self.mesh_device).call_post(m.part, x2, ffn_comb, ffn_post, _buf)
+            x3 = _FT.shared(self.mesh_device).call_post(
+                m.part,
+                x2,
+                ffn_comb,
+                ffn_post,
+                _buf,
+                tail=m.tail,
+                pf=[_kft_front_job(getattr(self, "_kft_next_mhc", None) if fuse_pre else None, x2)],
+            )
             ttnn.deallocate(m.part)
+            if m.tail is not None:
+                ttnn.deallocate(m.tail["fold"])
         else:
             x3 = S0o(
                 self.mhc_ffn.expand(

@@ -40,6 +40,16 @@ void kernel_main() {
         CB_RECV, NR * Q);  // the persistent receive tensor: one slot per REMOTE chip (slot = c' if c' < c else c' - 1)
     cb_reserve_back(CB_OWN, Q);  // a plain circular buffer of this program for the own chunk
     const uint32_t base = get_write_ptr(CB_OWN);
+#ifdef KFT_TAR_N
+    {
+        // DSV41_KF_TAIL_TAILAR: the partial is written by the MoE tail inside this program (the expand cores'
+        // prologue): read it once all KFT_TAR_N producers have signalled
+        DeviceZoneScopedN("R_TARW");
+        volatile tt_l1_ptr uint32_t* ks = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(KFT_TAR_SEM));
+        noc_semaphore_wait_min(ks, KFT_TAR_N);
+        noc_semaphore_set(ks, 0);
+    }
+#endif
     for (uint32_t i = 0; i < Q; ++i) {
         if constexpr (TILEB == 512) {
             noc_async_read(src_addr(p * Q + i, 0), base + i * TILEB, PIECE);

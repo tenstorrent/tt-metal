@@ -75,6 +75,30 @@ def mhc_front_wbf16():
     return ff and os.environ.get("DSV41_MHC_WBF16", "0") == "1"
 
 
+def front_l1_outputs(mesh, T, D, emit_rm):
+    """(h [1,1,T,D] bf16, rm [T,1,1,D] bf16 RM or None): the front's outputs, in L1 under DSV41_MHC_H_L1. A caller may allocate them before
+    the front (``outs`` of mhc_mixes_cn): DSV41_KF_TAIL_FPF / _RPF allocate their transient prefetch buffers in the call_post before the front,
+    and h / rm must sit above those buffers, not below them, or the moe_compute output shard that follows lands that much lower in L1 than
+    without the prefetch (the buffers are gone by then; the tensors allocated under them are not)."""
+    hl1 = os.environ.get("DSV41_MHC_H_L1", "")
+    L1 = ttnn.L1_MEMORY_CONFIG
+    h = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, T, D]), bf16, ttnn.TILE_LAYOUT, mesh, L1 if hl1 in ("h", "both") else ttnn.DRAM_MEMORY_CONFIG
+    )
+    rm = (
+        ttnn.allocate_tensor_on_device(
+            ttnn.Shape([T, 1, 1, D]),
+            bf16,
+            ttnn.ROW_MAJOR_LAYOUT,
+            mesh,
+            L1 if hl1 in ("rm", "both") else ttnn.DRAM_MEMORY_CONFIG,
+        )
+        if emit_rm
+        else None
+    )
+    return h, rm
+
+
 def mhc_mixes_cn(
     x,
     pre_in,
@@ -92,8 +116,12 @@ def mhc_mixes_cn(
     defer=False,
     wbank=False,
     wbf16=False,
+    resident=None,
+    outs=None,
 ):
     """-> (pre [T,1,1,4], post [T,1,4,1], comb [T,1,4,4], h bf16 [1,1,T,D] (norm applied), rm bf16 [T,1,1,D] or None)
+    ``resident``: DSV41_KF_TAIL_FPF, the L1 buffer on the projection cores that already holds this program's weight blocks (tt/kft_fpf.py).
+    ``outs``: (h, rm) allocated earlier by the caller with front_l1_outputs (see there).
     ``defer``: comb is written by a later program (tt/comb_defer.py: the caller flushes before reading it).  ``wbank`` / ``wbf16``: ``wt``
     is the bank-paged (DSV41_MHC_WBANK) / bf16 (DSV41_MHC_WBF16) copy of the projection weights."""
     T, _, n, D = (int(v) for v in x.shape)
@@ -155,12 +183,7 @@ def mhc_mixes_cn(
     pre, post, comb = mk([T, 1, 1, 4]), mk([T, 1, 4, 1]), mk([T, 1, 4, 4])
     skin = mk([len(post_cores), 1, 32, 32]) if defer else None  # permuted comb logits, one page per post core
     cw = skin if defer else comb
-    h = mk([1, 1, T, D], bf16, mc=L1 if hl1 in ("h", "both") else ttnn.DRAM_MEMORY_CONFIG)
-    rm = (
-        mk([T, 1, 1, D], bf16, ttnn.ROW_MAJOR_LAYOUT, L1 if hl1 in ("rm", "both") else ttnn.DRAM_MEMORY_CONFIG)
-        if emit_rm
-        else None
-    )
+    h, rm = outs if outs is not None else front_l1_outputs(mesh, T, D, emit_rm)
     rm_t = rm if emit_rm else h
     _cx = (
         compact_extra(mesh, T, h) if ff else ([0, 160, 14] + _acc(h), [h.buffer_address()])
@@ -219,10 +242,16 @@ def mhc_mixes_cn(
         rrt,
         None,
         ttnn.ReaderConfigDescriptor(),
-        common=[x.buffer_address(), wt.buffer_address()],
+        common=[x.buffer_address(), wt.buffer_address()]
+        + ([resident.buffer_address()] if resident is not None else []),
     )
     rdef = ([("MHC_XFIRST", "1")] + ([("MHC_WBANK", "1")] if wbank else [])) if xf else []
     rdef += [("MHC_WBF16", "1")] if wbf16 else []
+    if resident is not None:
+        assert (
+            ff and not wbank and not wbf16
+        ), "DSV41_KF_TAIL_FPF: the FRONT_FAST reader with interleaved fp32 weights only"
+        rdef += [("KFT_FPF", "1")]
     if rdef:
         proj_reader.defines = rdef
     proj_compute = _kernel(
@@ -398,8 +427,15 @@ def mhc_mixes_cn(
         int(xf),
         int(wbank),
         int(wbf16),
+        resident.buffer_address() if resident is not None else -1,
     )
-    ttnn.generic_op([x, pre_in, w4, wt, consts, pre, post, comb, h] + ([skin] if defer else []) + [rm_t], prog)
+    ttnn.generic_op(
+        [x, pre_in, w4, wt, consts, pre, post, comb, h]
+        + ([skin] if defer else [])
+        + [rm_t]
+        + ([resident] if resident is not None else []),
+        prog,
+    )
     if defer:
         groups = (
             [(g, g * TG, max(0, min(TG, plan.tv - g * TG))) for g in range(len(post_cores))] if par else [(0, 0, T)]

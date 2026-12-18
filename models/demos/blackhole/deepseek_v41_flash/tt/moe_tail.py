@@ -61,6 +61,14 @@ def moe_tail(combine, scores, indices, mapping, col, n_cores=80, fold=None):
     assert T <= 32 and H % 32 == 0
     nt = H // 32
     n_cores = int(os.environ.get("DSV41_TAIL_CORES", n_cores))  # call-time arm: columns tiles per core = 160 / cores
+    # DSV41_KF_TAIL_TAIL_CORES_T="T0:n0,T1:n1,..." (call time): n_i cores from T_i rows up (the largest T_i <= T). Fewer cores read fewer, larger
+    # row segments: one chip, 20 cores vs 40 at T16 -1.4 us, T24 -4.5 us [M kf_tail m46a]; same per-tile maths, bit-identical
+    _spec = os.environ.get("DSV41_KF_TAIL_TAIL_CORES_T", "").replace(
+        "/", ","
+    )  # ('/' also separates: round A/B set lists use ',')
+    for _t, _n in sorted((int(a), int(b)) for a, b in (kv.split(":") for kv in _spec.split(",") if kv)):
+        if T >= _t:
+            n_cores = _n
     while nt % n_cores:
         n_cores -= 1
     tpc = nt // n_cores

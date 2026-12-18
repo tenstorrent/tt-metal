@@ -43,8 +43,15 @@ def run(gate, sk, h, T):
     if not hasattr(gate, "fused2_program"):
         return None
     rc = router_cores(gate.fused2_s())
-    got = gate.fused2_program(h, rc)
+    from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
+
+    # DSV41_KF_TAIL_RPF: the attention-side call_post left the router weights in L1 (tt/kft_fpf.py)
+    rpf = kft_fpf.take(sk.md, "router", gate._mm_consts(gate.fused2_s())[0]) if kft_fpf.rpf_enabled() else None
+    _kw = {"rpf": rpf} if rpf is not None else {}  # (switch off: the stock call)
+    got = gate.fused2_program(h, rc, **_kw)
     if got is None:
+        if rpf is not None:
+            ttnn.deallocate(rpf)
         return None
     rprog, rio, routs = got
     taken = {(c.x, c.y) for c in rc}
@@ -57,13 +64,22 @@ def run(gate, sk, h, T):
     # DSV41_ROUTER_SHARED_SEQ=1 (call time): SkinnyShared's bank readers wait until all router cores' weight reads have landed, so the
     # router streams alone and its serial tail (partial reduce, score, top-k) runs under the SkinnyShared stream
     seq = os.environ.get("DSV41_ROUTER_SHARED_SEQ", "0") == "1"
+    # DSV41_KF_TAIL_RS_PAR_T=<T0> (call time): from T0 rows up the two streams run together (SEQ off): one chip, h in L1, T12 / T16 34.7 vs
+    # 38.9 us [M kf_tail m46a]; at T <= 8 SEQ stays faster. Timing only, bit-identical
+    _pt = int(os.environ.get("DSV41_KF_TAIL_RS_PAR_T", "0") or 0)
+    if _pt and T >= _pt:
+        seq = False
+    # DSV41_KF_TAIL_RS_WAIT=<n> (call time, with SEQ): the bank readers start once n of the router cores' reads have landed instead of all of
+    # them, so the shared-expert stream overlaps the router's last weight blocks. Timing only: the same reads and arithmetic, bit-identical.
+    nwait = int(os.environ.get("DSV41_KF_TAIL_RS_WAIT", "0") or 0)
+    nwait = len(rc) if nwait <= 0 else min(nwait, len(rc))
 
     def build(cores):
         assert not taken & {(c.x, c.y) for c in cores}, "router cores overlap the bank cores"
         if seq:
             phys = [md.worker_core_from_logical_core(ttnn.CoreCoord(c.x, c.y)) for c in cores]
-            rp = gate.fused2_program(h, rc, signal=(phys, SEQ_SEM), outs=routs)[0]
-            sprog = sk._program(cores, h, MT, out, wait=(SEQ_SEM, len(rc)))
+            rp = gate.fused2_program(h, rc, signal=(phys, SEQ_SEM), outs=routs, **_kw)[0]
+            sprog = sk._program(cores, h, MT, out, wait=(SEQ_SEM, nwait))
         else:
             rp, sprog = rprog, sk._program(cores, h, MT, out)
         prog = ttnn.merge_program_descriptors([rp, sprog])
@@ -71,4 +87,6 @@ def run(gate, sk, h, T):
         return prog
 
     BP.generic_op(md, *CD.host(md, rio + [sk.w01, sk.w2, out], build))  # + a deferred mHC comb Sinkhorn
+    if rpf is not None:
+        ttnn.deallocate(rpf)  # (enqueued: the router reads it before any later program can reuse the space)
     return out, routs

@@ -147,6 +147,7 @@ def router_program(
     outs=None,
     chain=None,
     rbank=False,
+    rpf=None,
 ):
     """router_fused's program without running it -> (ProgramDescriptor, io tensors, outputs).  ``cores``: 12 * S logical cores, core
     (n, s) = cores[n * S + s], instead of the gx-wide rectangle at ``base`` (to share a program with kernels on other cores).
@@ -233,7 +234,8 @@ def router_program(
         None,
         rcfg,
         common=[x.buffer_address(), wk.buffer_address()]
-        + [v for p in (signal[0] if signal else []) for v in (p.x, p.y)],
+        + [v for p in (signal[0] if signal else []) for v in (p.x, p.y)]
+        + ([rpf.buffer_address()] if rpf is not None else []),
     )
     stream = os.environ.get("DSV41_ROUTER_STREAM", "0") == "1"  # call time: every weight read of the slice in flight
     reader.defines = (
@@ -243,7 +245,10 @@ def router_program(
         + ([("CHAIN", "1")] if chain else [])
         + ([("RBANK", "1")] if rbank else [])
         + ([("RWBFP8", "1")] if wb8 else [])
+        # DSV41_KF_TAIL_RPF: this core's KS weight tiles are already in the L1 buffer rpf (tt/kft_fpf.py), read locally
+        + ([("KFT_RPF", "1")] if rpf is not None else [])
     )
+    assert rpf is None or not (stream or rbank or wb8), "DSV41_KF_TAIL_RPF: the stock reader path only"
     writer = _kernel(
         "router_fused_writer.cpp",
         core_set,
@@ -328,6 +333,7 @@ def router_program(
         chain,
         bool(rbank),
         bool(wb8),
+        rpf.buffer_address() if rpf is not None else -1,
         swap,
         tuple((p.x, p.y) for p in signal[0]) if signal else (),
         signal[1] if signal else -1,
@@ -343,4 +349,6 @@ def router_program(
         tuple(_acc(score)),
     )
     io = [x, wk, bias, rank, score, w_out, i_out] if dump else [x, wk, bias, w_out, i_out]
+    if rpf is not None:
+        io.append(rpf)
     return prog, io, ((w_out, i_out, rank, score) if dump else (w_out, i_out))
