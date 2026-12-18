@@ -4,7 +4,7 @@ whatever the batch); traced timing of both.
 
 Usage: python tests/test_attn.py   env: AT_B ("1,4,16"), AT_KIND ("sliding,global"), AT_MAXPOS (per kind, default
        "5000,40000"), AT_TIME (traced iterations, 0 = skip), AT_SPLITS / AT_CHUNK (override the kind's defaults), AT_KSCALE (key std, default 0.3),
-       AT_NW (max workers), AT_VW (0: V read by the reader too), AT_PROF=1 (2 eager calls per case, read by the device profiler: run under python -m tracy)
+       AT_NW (max workers), AT_VW (0: V read by the reader too), AT_RB (reads per barrier), AT_PROF=1 (2 eager calls per case, read by the device profiler: run under python -m tracy)
 """
 import os
 import time
@@ -116,6 +116,7 @@ def run_kind(mesh, cfg, kind, batches, maxpos, iters):
             chunk=chunk,
             nw=int(os.environ.get("AT_NW", p2.NW)),
             v_on_writer=os.environ.get("AT_VW", "1") == "1",
+            rb=int(os.environ["AT_RB"]) if os.environ.get("AT_RB") else None,
         )
         io = [q_d, k_d, v_d, pt_d, pos_d, out]
         t0 = time.time()

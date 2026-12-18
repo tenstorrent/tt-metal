@@ -7,7 +7,7 @@
 // With AT_V_WRITER it also reads the V chunks (on its NoC, beside the reader's K reads).
 //
 // Compile-time args: cb_scale, cb_mask, cb_wscr, cb_io, cb_im, cb_il, cb_so, cb_sm, cb_sl, cb_fin, cb_v,
-//                    B, G, S, DHt, BT, NKV, WIN, CK, ipw, R, rounds, nlev, HPG, ktb, MAXE,
+//                    B, G, S, DHt, BT, NKV, WIN, CK, ipw, R, rounds, nlev, HPG, ktb, MAXE, RB,
 //                    then TensorAccessor args: pos, v, page_table
 // Runtime args: w, pos_addr, out_addr, v_addr, pt_addr, pt_page_bytes, 8 output cores (x, y), W worker cores (x, y)
 #include <stdint.h>
@@ -40,7 +40,8 @@ constexpr uint32_t ipw = get_compile_time_arg_val(19);
 constexpr uint32_t rounds = get_compile_time_arg_val(21);
 constexpr uint32_t HPG = get_compile_time_arg_val(23);
 constexpr uint32_t ktb = get_compile_time_arg_val(24);
-constexpr uint32_t TA0 = 26;
+constexpr uint32_t RB = get_compile_time_arg_val(26);
+constexpr uint32_t TA0 = 27;
 constexpr uint32_t TILE = 2048;  // bf16 tile bytes
 constexpr uint32_t NEG_INF = 0xFF80u;
 
@@ -109,6 +110,7 @@ void kernel_main() {
 
     // masks (and with AT_V_WRITER the V chunks), in the order compute consumes them
     volatile tt_l1_ptr int32_t* ent = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr);
+    uint32_t nrd = 0;
     for (uint32_t i = 0; i < ipw; ++i) {
         const uint32_t j = j0 + i;
         if (j >= gm.nne) {
@@ -147,6 +149,10 @@ void kernel_main() {
                 const uint32_t id0 = ((phys * NKV + g0) * BT + tile % BT) * DHt;
                 for (uint32_t d = 0; d < DHt; ++d) {
                     noc_async_read(vc.get_noc_addr(id0 + d), vw + (t * DHt + d) * ktb, ktb);
+                    if (++nrd == RB) {
+                        noc_async_read_barrier();
+                        nrd = 0;
+                    }
                 }
             }
             noc_async_read_barrier();

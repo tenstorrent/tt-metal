@@ -5,7 +5,7 @@
 // writer reads V (on the other NoC) and this kernel only K.
 //
 // Compile-time args: cb_q, cb_k, cb_v, cb_ctrl, cb_scr, B, G, S, DHt, BT, NKV, WIN, CK, ipw, R, rounds, nlev, HPG,
-//                    ktb, MAXE, then TensorAccessor args: k, v, page_table, pos
+//                    ktb, MAXE, RB, then TensorAccessor args: k, v, page_table, pos
 // Runtime args: w, q_addr, k_addr, v_addr, pt_addr, pos_addr, pt_page_bytes, then B user cores (x, y)
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -30,7 +30,8 @@ constexpr uint32_t CK = get_compile_time_arg_val(12);
 constexpr uint32_t ipw = get_compile_time_arg_val(13);
 constexpr uint32_t ktb = get_compile_time_arg_val(18);
 constexpr uint32_t MAXE = get_compile_time_arg_val(19);
-constexpr uint32_t TA0 = 20;
+constexpr uint32_t RB = get_compile_time_arg_val(20);  // reads between barriers (chip-wide reads in flight bounded)
+constexpr uint32_t TA0 = 21;
 
 void kernel_main() {
     uint32_t a = 0;
@@ -57,25 +58,23 @@ void kernel_main() {
     const uint32_t g = (item0 / S) % G;
     const uint32_t j0 = item0 % S;
 
-    // position -> control word for compute
+    // position (-> control word for compute) and q (the user's [32, hd] shard, rows = this chip's q heads)
     const uint32_t scr = get_write_ptr(cb_scr);
+    cb_reserve_back(cb_q, DHt);
     noc_async_read(pos_t.get_noc_addr(0), scr, 64);
+    {
+        const uint32_t ux = get_arg_val<uint32_t>(uc0 + 2 * u);
+        const uint32_t uy = get_arg_val<uint32_t>(uc0 + 2 * u + 1);
+        noc_async_read(get_noc_addr(ux, uy, q_addr), get_write_ptr(cb_q), DHt * 2048);
+    }
     noc_async_read_barrier();
     const int32_t pos = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr)[u];
     cb_reserve_back(cb_ctrl, 1);
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctrl))[0] = (uint32_t)pos;
     cb_push_back(cb_ctrl, 1);
-    const AtGeom gm = at_geom(pos, WIN, S, CK);
-
-    // q: the user's [32, hd] shard (rows = this chip's q heads)
-    cb_reserve_back(cb_q, DHt);
-    {
-        const uint32_t ux = get_arg_val<uint32_t>(uc0 + 2 * u);
-        const uint32_t uy = get_arg_val<uint32_t>(uc0 + 2 * u + 1);
-        noc_async_read(get_noc_addr(ux, uy, q_addr), get_write_ptr(cb_q), DHt * 2048);
-        noc_async_read_barrier();
-    }
     cb_push_back(cb_q, DHt);
+    const AtGeom gm = at_geom(pos, WIN, S, CK);
+    uint32_t nrd = 0;
 
     volatile tt_l1_ptr int32_t* ent = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr);
     for (uint32_t i = 0; i < ipw; ++i) {
@@ -112,6 +111,10 @@ void kernel_main() {
                 const uint32_t id0 = ((phys * NKV + g) * BT + tile % BT) * DHt;
                 for (uint32_t d = 0; d < DHt; ++d) {
                     noc_async_read(kc.get_noc_addr(id0 + d), kw + (d * CK + t) * ktb, ktb);
+                    if (++nrd == RB) {
+                        noc_async_read_barrier();
+                        nrd = 0;
+                    }
 #ifndef AT_V_WRITER
                     noc_async_read(vc.get_noc_addr(id0 + d), vw + (t * DHt + d) * ktb, ktb);
 #endif

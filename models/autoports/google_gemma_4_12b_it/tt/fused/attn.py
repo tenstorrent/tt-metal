@@ -25,7 +25,10 @@ KDIR = "models/autoports/google_gemma_4_12b_it/tt/kernels"
 TB = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088}
 
 SPLITS = {"sliding": 8, "global": 32}  # splits per (user, kv head): fixed, so the reduction tree is too
-CHUNK = {"sliding": 4, "global": 4}  # key tiles per flash chunk (QK subblock <= 4 fp32 DEST tiles)
+CHUNK = {
+    "sliding": 8,
+    "global": 4,
+}  # sliding: one chunk per split (no rescale)  # key tiles per flash chunk (QK subblock <= 4 fp32 DEST tiles)
 NW = 64  # max worker cores
 MAXLEV = 5  # binary-counter levels (ipw <= 16)
 MAXROUNDS = 6  # cross-worker rounds (R <= 64)
@@ -70,6 +73,7 @@ def build_program(
     splits=None,
     chunk=None,
     v_on_writer=True,
+    rb=None,
 ):
     glob = kind == "global"
     hd = cfg.g_head_dim if glob else cfg.s_head_dim
@@ -82,6 +86,8 @@ def build_program(
     BT = k_cache.shape[2] // 32  # key tiles per cache block
     NKV = k_cache.shape[1]
     WIN = 0 if glob else cfg.window
+    gx = mesh.compute_with_storage_grid_size()
+    nw = min(nw, gx.x * gx.y)
     items, ipw, W, R, rounds, nlev = plan(B, G, S, nw)
     assert rounds <= MAXROUNDS and nlev <= MAXLEV and ipw <= S, (items, ipw, S)
     workers = worker_cores(mesh, W)
@@ -144,10 +150,12 @@ def build_program(
     ta = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
     common = [B, G, S, DHt, BT, NKV, WIN, CK, ipw, R, rounds, nlev, HPG]
 
-    rd_ct = [ids[n] for n in ("q", "k", "v", "ctrl", "scr")] + common + [ktb, MAXE]
+    nrd = W * (2 if v_on_writer else 1)  # reading RISCs
+    RB = max(1, (512 // nrd) * 1152 // ktb) if rb is None else rb  # the stock SDPA reader's in-flight bound
+    rd_ct = [ids[n] for n in ("q", "k", "v", "ctrl", "scr")] + common + [ktb, MAXE, RB]
     rd_ct += ta(k_cache) + ta(v_cache) + ta(page_table) + ta(pos)
     wr_ct = [ids[n] for n in ("scale", "mask", "wscr", "io", "im", "il", "so", "sm", "sl", "fin", "v")] + common
-    wr_ct += [ktb, MAXE] + ta(pos) + ta(v_cache) + ta(page_table)
+    wr_ct += [ktb, MAXE, RB] + ta(pos) + ta(v_cache) + ta(page_table)
     cp_names = ["q", "k", "v", "mask", "scale", "ctrl", "qk", "oim", "acc", "cmax", "pmax", "csum", "psum"]
     cp_names += ["ed1", "ed2", "io", "im", "il", "so", "sm", "sl", "fin"]
     lev = []

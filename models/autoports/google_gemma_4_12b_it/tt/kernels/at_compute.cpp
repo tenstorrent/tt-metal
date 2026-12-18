@@ -23,6 +23,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/matmul.h"
 #include "api/compute/reduce.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
 #include "api/debug/kernel_profiler.hpp"
 #include "at_geom.hpp"
@@ -59,8 +60,9 @@ constexpr uint32_t CK = get_compile_time_arg_val(C0 + 7);
 constexpr uint32_t ipw = get_compile_time_arg_val(C0 + 8);
 constexpr uint32_t rounds = get_compile_time_arg_val(C0 + 10);
 constexpr uint32_t SCALE = get_compile_time_arg_val(C0 + 13);
-constexpr uint32_t SBW = 4;  // PV output subblock width (DEST holds 4 fp32 tiles)
-static_assert(DHt % SBW == 0 && CK <= 4, "subblock shapes");
+constexpr uint32_t SBW = 4;                // PV output subblock width (DEST holds 4 fp32 tiles)
+constexpr uint32_t QSW = CK < 4 ? CK : 4;  // QK output subblock width
+static_assert(DHt % SBW == 0 && CK % QSW == 0, "subblock shapes");
 
 inline uint32_t lev_o(uint32_t L) {
     constexpr uint32_t t[MAXLEV] = {
@@ -90,11 +92,50 @@ inline uint32_t lev_l(uint32_t L) {
     return t[L];
 }
 
+// acc = acc * bcast_cols(e_acc) + other [* bcast_cols(e_other) if scale_other], one pass with an fp32 add in DEST;
+// acc in place, other and the factors popped. The sum is symmetric, so merge(left, right) gives the same bits
+// whichever side is acc.
+template <bool scale_other>
+void scale_add(uint32_t other, uint32_t e_acc, uint32_t e_other) {
+    cb_wait_front(cb_acc, DHt);
+    cb_wait_front(other, DHt);
+    cb_wait_front(e_acc, 1);
+    cb_wait_front(e_other, 1);
+    reconfig_data_format(cb_acc, e_acc);
+    pack_reconfig_data_format(cb_acc);
+    for (uint32_t i = 0; i < DHt; ++i) {
+        tile_regs_acquire();
+        mul_bcast_cols_init(cb_acc, e_acc);
+        mul_tiles_bcast_cols(cb_acc, e_acc, 0, 0, 0);
+        if constexpr (scale_other) {
+            mul_bcast_cols_init(other, e_other);
+            mul_tiles_bcast_cols(other, e_other, i, 0, 1);
+        } else {
+            copy_init(other);
+            copy_tile(other, i, 1);
+        }
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+        tile_regs_commit();
+        cb_pop_front(cb_acc, 1);
+        cb_reserve_back(cb_acc, 1);
+        tile_regs_wait();
+        pack_tile(0, cb_acc);
+        tile_regs_release();
+        cb_push_back(cb_acc, 1);
+    }
+    cb_pop_front(other, DHt);
+    cb_pop_front(e_acc, 1);
+    if (e_other != e_acc) {
+        cb_pop_front(e_other, 1);
+    }
+}
+
 // one split: flash loop over its chunks; leaves (acc, pmax, psum)
 void flash_split(const AtGeom& gm, uint32_t j) {
     const uint32_t nch = at_split_chunks(gm, j, CK);
     for (uint32_t k = 0; k < nch; ++k) {
-        matmul_blocks(cb_q, cb_k, cb_qk, 1, CK, DHt, 1, 1, DHt, 1, CK, true, false, cb_mask, cb_mask);
+        matmul_blocks(cb_q, cb_k, cb_qk, 1, CK, DHt, 1, CK / QSW, DHt, 1, QSW, true, false, cb_mask, cb_mask);
         if (at_masked(gm, j, k, nch)) {
             reconfig_data_format(cb_qk, cb_mask);
             add_block_inplace<true>(cb_qk, cb_mask, CK);
@@ -121,15 +162,10 @@ void flash_split(const AtGeom& gm, uint32_t j) {
             sub_exp_block<SCALE>(cb_pmax, cb_cmax, cb_ed1, 1);
             cb_pop_front(cb_pmax, 1);
             mul_block_inplace(cb_psum, cb_ed1, 1);
-            reconfig_data_format(cb_acc, cb_ed1);
-            pack_reconfig_data_format(cb_acc);
-            mul_block_bcast_cols<1, DHt, true, false>(cb_acc, cb_ed1, cb_acc);
             reconfig_data_format(cb_csum, cb_psum);
             pack_reconfig_data_format(cb_csum);
             add_block_inplace<true>(cb_csum, cb_psum, 1);
-            reconfig_data_format(cb_acc, cb_oim);
-            pack_reconfig_data_format(cb_acc);
-            add_block_inplace<true>(cb_acc, cb_oim, DHt);
+            scale_add<false>(cb_oim, cb_ed1, cb_ed1);
         }
         reconfig_data_format(cb_cmax, cb_cmax);
         pack_reconfig_data_format(cb_pmax);
@@ -139,21 +175,17 @@ void flash_split(const AtGeom& gm, uint32_t j) {
 }
 
 // merge(left = (lo, lm, ll), right = (ro, rm, rl)) -> (acc, pmax, psum); acc is lo or ro, (pmax, psum) is (lm, ll)
-// or (rm, rl). Both sides must be compute-owned buffers (the inbox O is moved to oim first).
+// or (rm, rl); the other side is only read and popped.
 void merge(uint32_t lo, uint32_t lm, uint32_t ll, uint32_t ro, uint32_t rm, uint32_t rl) {
     reconfig_data_format(rm, lm);
     pack_reconfig_data_format(cb_cmax);
     correction_block<SCALE, VectorMode::RC>(rm, rl, cb_cmax, lm, cb_csum, ll, cb_ed1, cb_ed2, 1);
     cb_pop_front(lm, 1);
     cb_pop_front(rm, 1);
-    reconfig_data_format(lo, cb_ed1);
-    pack_reconfig_data_format(lo);
-    mul_block_bcast_cols_inplace<1, DHt>(lo, cb_ed1);
-    mul_block_bcast_cols_inplace<1, DHt>(ro, cb_ed2);
     if (lo == cb_acc) {
-        add_block_inplace<true>(cb_acc, ro, DHt);
+        scale_add<true>(ro, cb_ed1, cb_ed2);
     } else {
-        add_block_inplace<true>(cb_acc, lo, DHt);
+        scale_add<true>(lo, cb_ed2, cb_ed1);
     }
     reconfig_data_format(cb_cmax, cb_cmax);
     pack_reconfig_data_format(cb_pmax);
@@ -226,11 +258,7 @@ void kernel_main() {
             break;
         }
         if ((b + (1u << l)) * ipw < gm.nne) {
-            // inbox O moves to oim first: the inbox is the writer's to produce into
-            reconfig_data_format(cb_io, cb_io);
-            pack_reconfig_data_format(cb_oim);
-            move_block<true>(cb_io, cb_oim, DHt);
-            merge(cb_acc, cb_pmax, cb_psum, cb_oim, cb_im, cb_il);
+            merge(cb_acc, cb_pmax, cb_psum, cb_io, cb_im, cb_il);  // the inbox is only read and popped
         }
     }
 
