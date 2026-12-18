@@ -143,8 +143,10 @@ class DecodeLayer:
                 exp_approx_mode=False,
             ),
             compute_kernel_config=sdpa_ck(),
-            memory_config=q.memory_config(),
+            memory_config=ttnn.L1_MEMORY_CONFIG,  # GQA decode SDPA has no sharded output
         )
-        ttnn.experimental.nlp_concat_heads_decode(y, num_heads=8, output_tensor=bk.attn[self.kind])
+        ys = ttnn.to_memory_config(y, q.memory_config())
         ttnn.deallocate(y)
+        ttnn.experimental.nlp_concat_heads_decode(ys, num_heads=8, output_tensor=bk.attn[self.kind])
+        ttnn.deallocate(ys)
         ttnn.generic_op(io4, pr4)
