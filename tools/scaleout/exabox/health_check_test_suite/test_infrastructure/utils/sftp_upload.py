@@ -115,6 +115,28 @@ def _load_sftp_pkey(log_dir: str, launch_mode: str = "slurm"):
     return _sftp_pkey_slurm(log_dir)
 
 
+def upload_files_sftp(paths, sftp_user: str, sftp_host: str, key_path: str, known_hosts: str) -> None:
+    """Upload paths under their own names, raising on any failure so the caller can retry.
+
+    Trusts the server's host key the first time and saves it to known_hosts; a changed
+    key fails. Used by ship_manual_runs.py, which must know whether a run was sent.
+    """
+    client = paramiko.SSHClient()
+    if os.path.exists(known_hosts):
+        client.load_host_keys(known_hosts)
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    try:
+        client.connect(
+            sftp_host, username=sftp_user, key_filename=key_path, look_for_keys=False, allow_agent=False, timeout=30
+        )
+        client.save_host_keys(known_hosts)
+        with client.open_sftp() as sftp:
+            for path in paths:
+                sftp.put(str(path), Path(path).name)
+    finally:
+        client.close()
+
+
 def upload_csv_sftp(
     csv_dir: str,
     sftp_user: str,

@@ -10,12 +10,24 @@
 #include "counters.h"
 #include "llk_defs.h"
 #include "params.h"
+#include "perf.h"
 #include "profiler.h"
+
+// REINIT_PER_ROW moves each thread's fast-tilize init and uninit from the INIT zone and the kernel
+// tail into TILE_LOOP, around every row of tiles: the init -> row -> uninit cycle that pool2d and
+// modulated_deform_conv2d run per tile row. hw_configure stays in INIT.
 
 // Globals
 std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
+
+// SrcA/SrcB dvalid handshakes per row of tiles: one per unit_dim 2 unit and two per unit_dim 3 unit,
+// so the row decomposition below always totals ceil(BLOCK_CT_DIM / 2); unit_dim 1 (BLOCK_CT_DIM == 1) uses SrcA only
+inline std::uint32_t fast_tilize_src_handshakes_per_row(const std::uint32_t block_ct_dim)
+{
+    return (block_ct_dim + 1) / 2;
+}
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -61,11 +73,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
     const int num_faces              = params.num_faces;
-    const int LOOP_FACTOR            = params.LOOP_FACTOR;
     const std::uint32_t BLOCK_CT_DIM = params.BLOCK_CT_DIM;
     const std::uint32_t BLOCK_RT_DIM = params.BLOCK_RT_DIM;
     const Operand& buffer_A          = params.buffer_A;
 #endif
+    // Only a thread that runs the real loop in this run type re-inits per row; a mocked
+    // or idle thread keeps its init in INIT and its uninit at the end.
+    constexpr bool per_row_init = REINIT_PER_ROW && PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE && PERF_RUN_TYPE != PerfRunType::MATH_ISOLATE;
+    const std::uint32_t unit_dim = BLOCK_CT_DIM == 1 ? 1 : 2;
+    const auto fast_tilize_init  = [&]() { _llk_unpack_fast_tilize_init_(formats.unpack_A_dst, BLOCK_CT_DIM); };
 
     {
         START_PERF_MEASURE("INIT")
@@ -78,64 +94,93 @@ void run_kernel(RUNTIME_PARAMETERS params)
             FACE_R_DIM,
             num_faces,
             num_faces /* num_faces */);
-        _llk_unpack_fast_tilize_init_(formats.unpack_A_dst, BLOCK_CT_DIM);
+        if constexpr (!per_row_init)
+        {
+            fast_tilize_init();
+        }
         PROFILER_SYNC();
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
-        for (std::uint32_t loop = 0; loop < static_cast<std::uint32_t>(LOOP_FACTOR); loop++)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
-            for (std::uint32_t i = 0; i < BLOCK_RT_DIM; i++)
+        }
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
+        {
+            const std::uint32_t handshakes = fast_tilize_src_handshakes_per_row(BLOCK_CT_DIM) * BLOCK_RT_DIM * LOOP_FACTOR;
+            if (BLOCK_CT_DIM == 1)
             {
-                std::uint32_t read_offset = i * BLOCK_CT_DIM * TILE_R_DIM;
-
-                std::uint32_t packed_tiles    = 0;
-                std::uint32_t remaining_tiles = BLOCK_CT_DIM;
-                std::uint32_t bank_density    = num_faces == 2 ? 2 : 1; // 16x32 tiny tiles can fit twice as many tiles in a single dest bank
-                std::uint32_t dest_size       = is_fp32_dest_acc_en ? 4 * bank_density : 8 * bank_density;
-                std::uint32_t unit_dim        = BLOCK_CT_DIM == 1 ? 1 : 2;
-                std::uint32_t num_units       = dest_size / unit_dim;
-
-                while (packed_tiles < BLOCK_CT_DIM)
+                _perf_unpack_stream_set_valid<true, false, PERF_RUN_TYPE>(handshakes);
+            }
+            else
+            {
+                _perf_unpack_stream_set_valid<true, true, PERF_RUN_TYPE>(handshakes);
+            }
+        }
+        else
+        {
+            for (std::uint32_t loop = 0; loop < static_cast<std::uint32_t>(LOOP_FACTOR); loop++)
+            {
+                for (std::uint32_t i = 0; i < BLOCK_RT_DIM; i++)
                 {
-                    const std::uint32_t tile_index = read_offset + packed_tiles;
-                    if (remaining_tiles > 2 * dest_size)
+                    if constexpr (per_row_init)
                     {
-                        _llk_unpack_fast_tilize_block_(L1_ADDRESS(buffer_A[0]), tile_index, formats.unpack_A_src, unit_dim, num_units, BLOCK_CT_DIM, num_faces);
-                        packed_tiles += dest_size;
-                        remaining_tiles -= dest_size;
+                        fast_tilize_init();
                     }
-                    else if (remaining_tiles > dest_size)
+                    std::uint32_t read_offset = i * BLOCK_CT_DIM * TILE_R_DIM;
+
+                    std::uint32_t packed_tiles    = 0;
+                    std::uint32_t remaining_tiles = BLOCK_CT_DIM;
+                    std::uint32_t bank_density    = num_faces == 2 ? 2 : 1; // 16x32 tiny tiles can fit twice as many tiles in a single dest bank
+                    std::uint32_t dest_size       = is_fp32_dest_acc_en ? 4 * bank_density : 8 * bank_density;
+                    std::uint32_t num_units       = dest_size / unit_dim;
+
+                    while (packed_tiles < BLOCK_CT_DIM)
                     {
-                        const std::uint32_t even_remainder = remaining_tiles / 2 + ((remaining_tiles / 2) % 2);
-                        num_units                          = even_remainder / unit_dim;
-                        _llk_unpack_fast_tilize_block_(L1_ADDRESS(buffer_A[0]), tile_index, formats.unpack_A_src, unit_dim, num_units, BLOCK_CT_DIM, num_faces);
-                        packed_tiles += even_remainder;
-                        remaining_tiles -= even_remainder;
-                    }
-                    else
-                    {
-                        if (remaining_tiles % 2 == 0 || unit_dim == 1)
+                        const std::uint32_t tile_index = read_offset + packed_tiles;
+                        if (remaining_tiles > 2 * dest_size)
                         {
-                            num_units = remaining_tiles / unit_dim;
                             _llk_unpack_fast_tilize_block_(
                                 L1_ADDRESS(buffer_A[0]), tile_index, formats.unpack_A_src, unit_dim, num_units, BLOCK_CT_DIM, num_faces);
+                            packed_tiles += dest_size;
+                            remaining_tiles -= dest_size;
                         }
-                        else if (remaining_tiles == 3)
+                        else if (remaining_tiles > dest_size)
                         {
-                            _llk_unpack_fast_tilize_block_(L1_ADDRESS(buffer_A[0]), tile_index, formats.unpack_A_src, 3, 1, BLOCK_CT_DIM, num_faces);
+                            const std::uint32_t even_remainder = remaining_tiles / 2 + ((remaining_tiles / 2) % 2);
+                            num_units                          = even_remainder / unit_dim;
+                            _llk_unpack_fast_tilize_block_(
+                                L1_ADDRESS(buffer_A[0]), tile_index, formats.unpack_A_src, unit_dim, num_units, BLOCK_CT_DIM, num_faces);
+                            packed_tiles += even_remainder;
+                            remaining_tiles -= even_remainder;
                         }
                         else
                         {
-                            num_units = (remaining_tiles - 3) / unit_dim;
-                            _llk_unpack_fast_tilize_block_(
-                                L1_ADDRESS(buffer_A[0]), tile_index, formats.unpack_A_src, unit_dim, num_units, BLOCK_CT_DIM, num_faces);
-                            _llk_unpack_fast_tilize_block_(
-
-                                L1_ADDRESS(buffer_A[0]), tile_index + remaining_tiles - 3, formats.unpack_A_src, 3, 1, BLOCK_CT_DIM, num_faces);
+                            if (remaining_tiles % 2 == 0 || unit_dim == 1)
+                            {
+                                num_units = remaining_tiles / unit_dim;
+                                _llk_unpack_fast_tilize_block_(
+                                    L1_ADDRESS(buffer_A[0]), tile_index, formats.unpack_A_src, unit_dim, num_units, BLOCK_CT_DIM, num_faces);
+                            }
+                            else if (remaining_tiles == 3)
+                            {
+                                _llk_unpack_fast_tilize_block_(L1_ADDRESS(buffer_A[0]), tile_index, formats.unpack_A_src, 3, 1, BLOCK_CT_DIM, num_faces);
+                            }
+                            else
+                            {
+                                num_units = (remaining_tiles - 3) / unit_dim;
+                                _llk_unpack_fast_tilize_block_(
+                                    L1_ADDRESS(buffer_A[0]), tile_index, formats.unpack_A_src, unit_dim, num_units, BLOCK_CT_DIM, num_faces);
+                                _llk_unpack_fast_tilize_block_(
+                                    L1_ADDRESS(buffer_A[0]), tile_index + remaining_tiles - 3, formats.unpack_A_src, 3, 1, BLOCK_CT_DIM, num_faces);
+                            }
+                            packed_tiles += remaining_tiles;
+                            remaining_tiles = 0;
                         }
-                        packed_tiles += remaining_tiles;
-                        remaining_tiles = 0;
+                    }
+                    if constexpr (per_row_init)
+                    {
+                        _llk_unpack_fast_tilize_uninit_<is_fp32_dest_acc_en>();
                     }
                 }
             }
@@ -143,7 +188,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
 
-    _llk_unpack_fast_tilize_uninit_<is_fp32_dest_acc_en>();
+    if constexpr (!per_row_init)
+    {
+        _llk_unpack_fast_tilize_uninit_<is_fp32_dest_acc_en>();
+    }
 }
 
 #endif
@@ -158,81 +206,122 @@ void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
     const int num_faces              = params.num_faces;
-    const int LOOP_FACTOR            = params.LOOP_FACTOR;
     const std::uint32_t BLOCK_CT_DIM = params.BLOCK_CT_DIM;
     const std::uint32_t BLOCK_RT_DIM = params.BLOCK_RT_DIM;
 #endif
+    // Only a thread that runs the real loop in this run type re-inits per row; a mocked
+    // or idle thread keeps its init in INIT and its uninit at the end.
+    constexpr bool per_row_init = REINIT_PER_ROW && PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE && PERF_RUN_TYPE != PerfRunType::UNPACK_ISOLATE;
+    const std::uint32_t unit_dim = BLOCK_CT_DIM == 1 ? 1 : 2;
+    const auto fast_tilize_init  = [&]() { _llk_math_fast_tilize_init_(formats.math, unit_dim); };
 
     {
         START_PERF_MEASURE("INIT")
         _llk_math_pack_sync_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
-        _llk_math_fast_tilize_init_(formats.math, BLOCK_CT_DIM == 1 ? 1 : 2);
+        if constexpr (!per_row_init)
+        {
+            fast_tilize_init();
+        }
         PROFILER_SYNC();
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
-        for (std::uint32_t loop = 0; loop < static_cast<std::uint32_t>(LOOP_FACTOR); loop++)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
-            for (std::uint32_t i = 0; i < BLOCK_RT_DIM; i++)
+        }
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
+        {
+            const std::uint32_t handshakes = fast_tilize_src_handshakes_per_row(BLOCK_CT_DIM) * BLOCK_RT_DIM * LOOP_FACTOR;
+            if (BLOCK_CT_DIM == 1)
             {
-                std::uint32_t packed_tiles    = 0;
-                std::uint32_t remaining_tiles = BLOCK_CT_DIM;
-                std::uint32_t bank_density    = num_faces == 2 ? 2 : 1; // 16x32 tiny tiles can fit twice as many tiles in a single dest bank
-                std::uint32_t dest_size       = is_fp32_dest_acc_en ? 4 * bank_density : 8 * bank_density;
-                std::uint32_t unit_dim        = BLOCK_CT_DIM == 1 ? 1 : 2;
-                std::uint32_t num_units       = dest_size / unit_dim;
-
-                while (packed_tiles < BLOCK_CT_DIM)
+                _perf_math_stream_clear_valid<true, false, PERF_RUN_TYPE>(handshakes);
+            }
+            else
+            {
+                _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(handshakes);
+            }
+        }
+        else
+        {
+            for (std::uint32_t loop = 0; loop < static_cast<std::uint32_t>(LOOP_FACTOR); loop++)
+            {
+                for (std::uint32_t i = 0; i < BLOCK_RT_DIM; i++)
                 {
-                    _llk_math_wait_for_dest_available_<DstSync::SyncHalf>();
+                    if constexpr (per_row_init)
+                    {
+                        fast_tilize_init();
+                    }
+                    std::uint32_t packed_tiles    = 0;
+                    std::uint32_t remaining_tiles = BLOCK_CT_DIM;
+                    std::uint32_t bank_density    = num_faces == 2 ? 2 : 1; // 16x32 tiny tiles can fit twice as many tiles in a single dest bank
+                    std::uint32_t dest_size       = is_fp32_dest_acc_en ? 4 * bank_density : 8 * bank_density;
+                    std::uint32_t num_units       = dest_size / unit_dim;
 
-                    if (remaining_tiles > 2 * dest_size)
+                    while (packed_tiles < BLOCK_CT_DIM)
                     {
-                        _llk_math_fast_tilize_block_(0, formats.math, unit_dim, num_units, num_faces);
-                        packed_tiles += dest_size;
-                        remaining_tiles -= dest_size;
-                    }
-                    else if (remaining_tiles > dest_size)
-                    {
-                        const std::uint32_t even_remainder = remaining_tiles / 2 + ((remaining_tiles / 2) % 2);
-                        num_units                          = even_remainder / unit_dim;
-                        _llk_math_fast_tilize_block_(0, formats.math, unit_dim, num_units, num_faces);
-                        packed_tiles += even_remainder;
-                        remaining_tiles -= even_remainder;
-                    }
-                    else
-                    {
-                        if (remaining_tiles % 2 == 0 || unit_dim == 1)
+                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                         {
-                            num_units = remaining_tiles / unit_dim;
-                            _llk_math_fast_tilize_block_(0, formats.math, unit_dim, num_units, num_faces);
+                            _llk_math_wait_for_dest_available_<DstSync::SyncHalf>();
                         }
-                        else if (remaining_tiles == 3)
+
+                        if (remaining_tiles > 2 * dest_size)
                         {
-                            _llk_math_fast_tilize_block_(0, formats.math, 3, 1, num_faces);
+                            _llk_math_fast_tilize_block_(0, formats.math, unit_dim, num_units, num_faces);
+                            packed_tiles += dest_size;
+                            remaining_tiles -= dest_size;
+                        }
+                        else if (remaining_tiles > dest_size)
+                        {
+                            const std::uint32_t even_remainder = remaining_tiles / 2 + ((remaining_tiles / 2) % 2);
+                            num_units                          = even_remainder / unit_dim;
+                            _llk_math_fast_tilize_block_(0, formats.math, unit_dim, num_units, num_faces);
+                            packed_tiles += even_remainder;
+                            remaining_tiles -= even_remainder;
                         }
                         else
                         {
-                            num_units = (remaining_tiles - 3) / unit_dim;
-                            _llk_math_fast_tilize_block_(0, formats.math, unit_dim, num_units, num_faces);
-                            LLK_ASSERT(
-                                (remaining_tiles - 3 < get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
-                                "remaining_tiles - 3 exceeds max dest tiles");
-                            _llk_math_fast_tilize_block_(remaining_tiles - 3, formats.math, 3, 1, num_faces);
+                            if (remaining_tiles % 2 == 0 || unit_dim == 1)
+                            {
+                                num_units = remaining_tiles / unit_dim;
+                                _llk_math_fast_tilize_block_(0, formats.math, unit_dim, num_units, num_faces);
+                            }
+                            else if (remaining_tiles == 3)
+                            {
+                                _llk_math_fast_tilize_block_(0, formats.math, 3, 1, num_faces);
+                            }
+                            else
+                            {
+                                num_units = (remaining_tiles - 3) / unit_dim;
+                                _llk_math_fast_tilize_block_(0, formats.math, unit_dim, num_units, num_faces);
+                                LLK_ASSERT(
+                                    (remaining_tiles - 3 < get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+                                    "remaining_tiles - 3 exceeds max dest tiles");
+                                _llk_math_fast_tilize_block_(remaining_tiles - 3, formats.math, 3, 1, num_faces);
+                            }
+                            packed_tiles += remaining_tiles;
+                            remaining_tiles = 0;
                         }
-                        packed_tiles += remaining_tiles;
-                        remaining_tiles = 0;
-                    }
 
-                    _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                        {
+                            _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                        }
+                    }
+                    if constexpr (per_row_init)
+                    {
+                        _llk_math_fast_tilize_uninit_<is_fp32_dest_acc_en>(formats.math);
+                    }
                 }
             }
         }
         PROFILER_SYNC();
     }
 
-    _llk_math_fast_tilize_uninit_<is_fp32_dest_acc_en>(formats.math);
+    if constexpr (!per_row_init)
+    {
+        _llk_math_fast_tilize_uninit_<is_fp32_dest_acc_en>(formats.math);
+    }
 }
 
 #endif
@@ -247,87 +336,123 @@ void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
     const int num_faces              = params.num_faces;
-    const int LOOP_FACTOR            = params.LOOP_FACTOR;
     const std::uint32_t BLOCK_CT_DIM = params.BLOCK_CT_DIM;
     const std::uint32_t BLOCK_RT_DIM = params.BLOCK_RT_DIM;
     const Operand& buffer_Res        = params.buffer_Res;
 #endif
+    // Only a thread that runs the real loop in this run type re-inits per row; a mocked
+    // or idle thread keeps its init in INIT and its uninit at the end.
+    constexpr bool per_row_init = REINIT_PER_ROW && PERF_RUN_TYPE != PerfRunType::UNPACK_ISOLATE && PERF_RUN_TYPE != PerfRunType::MATH_ISOLATE;
 
     std::uint32_t use_32bit_dest = formats.unpack_A_dst == ckernel::to_underlying(DataFormat::Tf32);
+    const std::uint32_t unit_dim = BLOCK_CT_DIM == 1 ? 1 : 2;
+    const auto fast_tilize_init  = [&]() { _llk_pack_fast_tilize_init_<DstSync::SyncHalf>(use_32bit_dest, formats.pack_dst, unit_dim, num_faces); };
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_dest_init_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>();
         _llk_pack_hw_configure_<is_fp32_dest_acc_en, ckernel::PackMode::Default>(
             formats.pack_src, formats.pack_dst, SCALE_DATUM_SIZE(formats.pack_dst, TILE_C_DIM * TILE_R_DIM));
-        _llk_pack_fast_tilize_init_<DstSync::SyncHalf>(use_32bit_dest, formats.pack_dst, BLOCK_CT_DIM == 1 ? 1 : 2, num_faces);
+        if constexpr (!per_row_init)
+        {
+            fast_tilize_init();
+        }
         PROFILER_SYNC();
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
-        for (std::uint32_t loop = 0; loop < static_cast<std::uint32_t>(LOOP_FACTOR); loop++)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            for (std::uint32_t i = 0; i < BLOCK_RT_DIM; i++)
+        }
+        else
+        {
+            constexpr bool sync_with_math = PERF_RUN_TYPE == PerfRunType::L1_TO_L1;
+            for (std::uint32_t loop = 0; loop < static_cast<std::uint32_t>(LOOP_FACTOR); loop++)
             {
-                std::uint32_t write_offset = i * BLOCK_CT_DIM;
-
-                std::uint32_t packed_tiles    = 0;
-                std::uint32_t remaining_tiles = BLOCK_CT_DIM;
-                std::uint32_t bank_density    = num_faces == 2 ? 2 : 1; // 16x32 tiny tiles can fit twice as many tiles in a single dest bank
-                std::uint32_t dest_size       = is_fp32_dest_acc_en ? 4 * bank_density : 8 * bank_density;
-                std::uint32_t unit_dim        = BLOCK_CT_DIM == 1 ? 1 : 2;
-                std::uint32_t num_units       = dest_size / unit_dim;
-
-                while (packed_tiles < BLOCK_CT_DIM)
+                for (std::uint32_t i = 0; i < BLOCK_RT_DIM; i++)
                 {
-                    _llk_packer_wait_for_math_done_();
+                    if constexpr (per_row_init)
+                    {
+                        fast_tilize_init();
+                    }
+                    std::uint32_t write_offset = i * BLOCK_CT_DIM;
 
-                    const std::uint32_t tile_index = write_offset + packed_tiles / bank_density;
-                    if (remaining_tiles > 2 * dest_size)
+                    std::uint32_t packed_tiles    = 0;
+                    std::uint32_t remaining_tiles = BLOCK_CT_DIM;
+                    std::uint32_t bank_density    = num_faces == 2 ? 2 : 1; // 16x32 tiny tiles can fit twice as many tiles in a single dest bank
+                    std::uint32_t dest_size       = is_fp32_dest_acc_en ? 4 * bank_density : 8 * bank_density;
+                    std::uint32_t num_units       = dest_size / unit_dim;
+
+                    while (packed_tiles < BLOCK_CT_DIM)
                     {
-                        _llk_pack_fast_tilize_block_(0, L1_ADDRESS(buffer_Res[tile_index]), unit_dim, num_units, num_faces);
-                        packed_tiles += dest_size;
-                        remaining_tiles -= dest_size;
-                    }
-                    else if (remaining_tiles > dest_size)
-                    {
-                        const std::uint32_t even_remainder = remaining_tiles / 2 + ((remaining_tiles / 2) % 2);
-                        num_units                          = even_remainder / unit_dim;
-                        _llk_pack_fast_tilize_block_(0, L1_ADDRESS(buffer_Res[tile_index]), unit_dim, num_units, num_faces);
-                        packed_tiles += even_remainder;
-                        remaining_tiles -= even_remainder;
-                    }
-                    else
-                    {
-                        if (remaining_tiles % 2 == 0 || unit_dim == 1)
+                        if constexpr (sync_with_math)
                         {
-                            num_units = remaining_tiles / unit_dim;
-                            _llk_pack_fast_tilize_block_(0, L1_ADDRESS(buffer_Res[tile_index]), unit_dim, num_units, num_faces);
+                            _llk_packer_wait_for_math_done_();
                         }
-                        else if (remaining_tiles == 3)
+
+                        const std::uint32_t tile_index = write_offset + packed_tiles / bank_density;
+                        if (remaining_tiles > 2 * dest_size)
                         {
-                            _llk_pack_fast_tilize_block_(0, L1_ADDRESS(buffer_Res[tile_index]), 3, 1, num_faces);
+                            _llk_pack_fast_tilize_block_(0, L1_ADDRESS(buffer_Res[tile_index]), unit_dim, num_units, num_faces);
+                            packed_tiles += dest_size;
+                            remaining_tiles -= dest_size;
+                        }
+                        else if (remaining_tiles > dest_size)
+                        {
+                            const std::uint32_t even_remainder = remaining_tiles / 2 + ((remaining_tiles / 2) % 2);
+                            num_units                          = even_remainder / unit_dim;
+                            _llk_pack_fast_tilize_block_(0, L1_ADDRESS(buffer_Res[tile_index]), unit_dim, num_units, num_faces);
+                            packed_tiles += even_remainder;
+                            remaining_tiles -= even_remainder;
                         }
                         else
                         {
-                            num_units = (remaining_tiles - 3) / unit_dim;
-                            _llk_pack_fast_tilize_block_(0, L1_ADDRESS(buffer_Res[tile_index]), unit_dim, num_units, num_faces);
-                            LLK_ASSERT(
-                                (remaining_tiles - 3 < get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
-                                "remaining_tiles - 3 exceeds max dest tiles");
-                            _llk_pack_fast_tilize_block_(remaining_tiles - 3, L1_ADDRESS(buffer_Res[tile_index + remaining_tiles - 3]), 3, 1, num_faces);
+                            if (remaining_tiles % 2 == 0 || unit_dim == 1)
+                            {
+                                num_units = remaining_tiles / unit_dim;
+                                _llk_pack_fast_tilize_block_(0, L1_ADDRESS(buffer_Res[tile_index]), unit_dim, num_units, num_faces);
+                            }
+                            else if (remaining_tiles == 3)
+                            {
+                                _llk_pack_fast_tilize_block_(0, L1_ADDRESS(buffer_Res[tile_index]), 3, 1, num_faces);
+                            }
+                            else
+                            {
+                                num_units = (remaining_tiles - 3) / unit_dim;
+                                _llk_pack_fast_tilize_block_(0, L1_ADDRESS(buffer_Res[tile_index]), unit_dim, num_units, num_faces);
+                                LLK_ASSERT(
+                                    (remaining_tiles - 3 < get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+                                    "remaining_tiles - 3 exceeds max dest tiles");
+                                _llk_pack_fast_tilize_block_(remaining_tiles - 3, L1_ADDRESS(buffer_Res[tile_index + remaining_tiles - 3]), 3, 1, num_faces);
+                            }
+                            packed_tiles += remaining_tiles;
+                            remaining_tiles = 0;
                         }
-                        packed_tiles += remaining_tiles;
-                        remaining_tiles = 0;
-                    }
 
-                    _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                        // PACK_ISOLATE also releases every section, as tile_regs_release does in production.
+                        if constexpr (sync_with_math || PERF_PACK_SECTION_RELEASE)
+                        {
+                            _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                        }
+                    }
+                    if constexpr (per_row_init)
+                    {
+                        // The Wormhole pack uninit starts with its own STALLWAIT(STALL_CFG, PACK).
+                        _llk_pack_fast_tilize_uninit_<DstSync::SyncHalf, is_fp32_dest_acc_en>(formats.pack_dst, FACE_R_DIM, num_faces);
+                    }
                 }
             }
         }
         PROFILER_SYNC();
     }
 
-    _llk_pack_fast_tilize_uninit_<DstSync::SyncHalf, is_fp32_dest_acc_en>(formats.pack_dst, FACE_R_DIM, num_faces);
+    if constexpr (!per_row_init)
+    {
+        if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
+        {
+            TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
+        }
+        _llk_pack_fast_tilize_uninit_<DstSync::SyncHalf, is_fp32_dest_acc_en>(formats.pack_dst, FACE_R_DIM, num_faces);
+    }
 }
 
 #endif
