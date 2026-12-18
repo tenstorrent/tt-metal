@@ -14452,6 +14452,80 @@ cases, nat15_cmp.py forced-config ABBA and stamp mode, nat15_zsum.py zone summar
   (tcheda/automatmul-nat15h): l1s_astream under AMM_OUT_DSTRIDE (tiles read from their 64 B slots, DRAM pages written
   as whole slots, as BANDS).
 - A / B hooks (wrong data, measurement only): AMM_DEBUG OW_A64=0, TR_TDIM=0.
+### 2.88 prefetcher_pipes: the activation multicast, the stream gated by block 0, the over-tt cells (GCB6, 2026-12-18)
+
+Requirement (GCB5-R, §4): every prefetcher_pipes pick <= tt-metal's best on the same I/O. Open at the start: wk_mcast_r2
+Galaxy 1.013 (activation block 0's start latency), Galaxy tg_ff2 1.013 (unattributed), QB2 ring32_stream 1.004-1.009
+and ff1_r64_stream ~1.002 (outside the kernels). Branch `tcheda/automatmul-gcb6` (on GCB5 (b) 659ebfe9619); scratch
+`scratchpad/gcb6/`.
+
+**Decisions.**
+- **MCAST: the mcast_in0 interleaved activation read once and multicast (pipe_in0.cpp ct 13 = 2; GCB5-4, simplified).**
+  When the workers are one rectangle (n_rects 1, R >= 2), one worker, the sender, reads every activation block from the
+  banks (K order, 8 blocks in flight, AMM_RD1-split under the fabric bit as every NoC1 DRAM read) into its own in0 DFB,
+  and multicasts it to the rectangle at the same in0 offset (non-linked, path-reserving: tt-metal's default; R - 1
+  destinations, itself excluded; K7). After the data has left its L1 (writes flushed) it multicasts the landed count
+  b + 1 (a 4 B multicast write from its own semaphore word, same NoC, VC and tree as the data, so it lands after the
+  block: in0d_mc.cpp's order) into the others' semaphore 0. The others read nothing and push the K-order prefix as
+  their count rises. Block 0 is multicast alone (the first ack waits for it); then G landed blocks per write, G = the
+  blocks one packet holds (PKT_MAX / block bytes, 1..8): the path reservation (PR_FIX + PR_HOP H) and the count are paid
+  once per group.
+  - **One sender, not an owner per block** (DESIGN §4 GCB5-4's first sketch). R owners multicasting into one rectangle
+    are R broadcast chains whose trees share links on one NoC: K6 (§1.2) refuses that pairing. Their landed increments
+    would be atomic multicasts whose initiator sits inside the rectangle, which the NoC API does not allow. A per-owner
+    count also cannot say which block landed. One sender keeps one chain. Its count is a monotone set, with no atomics.
+    Its NIU takes the activation in at a flit per cycle while it sends (two directions); for the model cells that is
+    far ahead of the weight stream.
+  - **The sender's corner**: a NoC0 tree leaves the rectangle's min corner towards +x / +y, a NoC1 tree its max corner
+    towards -x / -y. So the sender is the worker at the corner the kernel's NoC leaves from: the tree reaches every worker
+    without wrapping the torus. The rectangle goes to the kernel with the sender's corner first, as tt-metal's in0
+    senders pass NoC1 rectangles swapped. Hops H = the corners' distance in NoC coordinates (PipeShape mc_hops).
+  - **No slot-ready handshake.** The count is a program semaphore: the dispatcher writes its initial value (0) with the
+    launch, before the go. The next launch's go waits for every worker of this one, so no block or count of another call
+    can reach a worker mid-call. The peer path's bits (MODE 1 phase 2) already rely on the same invariant.
+  - Kernel rules: RISCV_1 on NoC1 (the pipe consumer RISCV_0 on NoC0: K1); DRAM reads only by the sender, through the
+    NoC1 door (bank-id addresses for its NoC), static VCs, <= 1 KiB per command under the fabric bit (amm_read); no DRAM
+    writes; no linked run, so no read inside one (K2); the multicast VC is tt-metal's static NOC_MULTICAST_WRITE_VC. The
+    DRAM audit's table is unchanged: pipe_in0.cpp MODE 1 + IN0_DRAM reads the activation tiles by bank id. In MCAST only
+    the sender issues them.
+  - Race hook PIPE_MCPLANT=1: the sender multicasts the count NB first, waits 8000 cycles, then sends the blocks. With
+    activations alternating per call (pipe_race.py RACE_ALT_A=1) the planted early count must fail the check.
+- **The stream is gated by activation block 0** (plan_pipe stream_from). The pipe's first ack waits for compute's first
+  block, which needs both its weight entry (one turn after the layer starts) and activation block 0 (a0). So the stream
+  starts at max(turn, a0), then NB - 1 periods, the last block's compute and the pack. a0 per path:
+  - DIRECT: the block's MR KB pages issued, the bank's R copies of its pages of block 0 back to back (R x ceil(MR KB /
+    8) pages at the channel's rate: every worker reads the same pages), the loaded page latency;
+  - MCAST: the page latency, block 0's reads and bytes into the sender, one multicast and count (mc_unlinked +
+    mc_packet), the trip to the far corner;
+  - peers: phase 1's barrier (it includes block 0, read directly).
+  The path (peers / DIRECT / MCAST) is the cheapest by max(resident, stream from a0); GCB5's peers-vs-DIRECT rule is
+  kept, and MCAST is taken when its total and its a0 are both no later. Info: in0_direct (2 = MCAST), in0_mcg, mc_hops,
+  t_a0_us. Hook PIPE_IN0MODE=peer|direct|mcast forces the path (the A/B).
+- Hooks for attribution, debug only: PIPE_GKORD=1 makes gather_in0's K-order gather read shard 0 first (every ring core
+  in K order) instead of its neighbour first. PIPE_NOBLKZ=1 builds compute without its per-block profiler zones (C_W0 /
+  C_W1), so a profiled run's kernel spans compare with tt-metal's.
+
+**Attribution (zone stamps; GCB5's profiles re-read; scratchpad/gcb6/tools zk.py / zwb.py / zcore2.py).**
+- Calls are aligned per core by their BRISC-FW zones. A traced call's FW zone opens on the preloaded launch, before the
+  go, so "FW start -> KERNEL start" includes the wait for the previous call's last core. The launch turn (the last core's
+  FW end -> the next call's first KERNEL start) is no longer for automatmul than for tt-metal: ring32_stream QB2 104 vs
+  307, Galaxy 518 vs 512 cycles; wk_mcast_r2 QB2 472 vs 849. The profiled period difference is in the kernels' span,
+  and automatmul's per-block zones (64 per call per TRISC) are in that span. Hence PIPE_NOBLKZ for the next profiles.
+- **tg_ff2 (Galaxy 293450, profiled):** the calls alternate between two kinds. In a fast call the whole layer is already
+  in the ring (weight block 0 at ~1.5 k cycles on every core), and activation block 0 lands at 21.5 k on the last core
+  (median 9 k): the K-order gather's ring core i reads shard 0 last but i. Compute and every ack wait for it. In a slow
+  call the weight entries arrive at up to ~4 k cycles per block on the slowest core. Two consecutive calls take ~151 k
+  cycles for automatmul and ~154 k for tt-metal: the layer pair is bound by the dram_prefetcher, whose next layer refills
+  slot j only after slot j's ack. Automatmul's first acks wait for the gather's shard 0, and a sender serves its three
+  receivers in order. PIPE_GKORD (shard 0 first everywhere) is the A/B of that mechanism.
+
+**Validation** (to fill: Galaxy / QB2 round 1, tree 8f36838eb42).
+- Offline (base 659ebfe9619 vs 8f36838eb42): 0 / 332, 0 / 498 pick moves, deterministic, planning max 74 ms warm, 551
+  accuracy unchanged. krn audit 0 / 830 exposed with fabric off and with FABRIC_BIT=1, krn diff 0. Mock JIT (mock P150)
+  46 / 46 forms with fabric off and with FABRIC_BIT=1 (check_program_all_tables on every pipe program). The 12 new ones: MCAST DRAM / L1 interleaved,
+  fabric bit, PIPE_SWAP, the plant, bias + untilize, transpose_a, M 512 (G 1), by price / forced DIRECT, the gather
+  GKORD, NOBLKZ.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
