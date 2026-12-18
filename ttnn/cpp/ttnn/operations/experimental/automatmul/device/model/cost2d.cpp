@@ -6257,7 +6257,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
     struct Cand {
         Chunk ch;
         std::vector<double> p;
-        double burst = 0.0;  // SPM4 (SP_DOOR's tie rule): a reader's busiest-bank tiles per K block
+        double burst = 0.0;  // SPM4 (SP_DOOR's tie rule): a reader's reads in flight to its busiest door, (s1 - 1) x tiles
     };
     std::vector<Cand> cands;
     for (int64_t pcn = 1; pcn <= int64_t(Nt); ++pcn) {
@@ -6362,7 +6362,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     double door_item_us = 0.0, door_req_cyc = 0.0, door_burst = 0.0;
                     if (door_term) {
                         const auto pat = sp_door_pattern(int64_t(Kt), int64_t(Nt), pcn, ibw, kw.bpb > 0);
-                        door_burst = pat.blk;
+                        door_burst = double(std::max<int64_t>(1, s1 - 1)) * pat.blk;  // the per-(core, door) depth n
                         const double inflight = double(std::min<int64_t>(15, std::max<int64_t>(1, s1 - 1))) * pat.blk;
                         door_item_us = pat.item * sp_rt_cyc(double(w_tb)) / inflight / fk;
                         door_req_cyc = noc::door_read_cycles(double(w_tb), fk / 1e3, 4);
@@ -6468,8 +6468,9 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
             r = std::max(r, c.p[i] / lo[i]);
         }
         bool take = !best || r < best_r * (1 - TIE) || (r <= best_r * (1 + TIE) && c.p.back() < best->first * (1 - TIE));
-        // SPM4 (SP_DOOR): within the tie band on both, the mechanism's own order (as the 1D il tie rule, DESIGN 2.33):
-        // the smaller per-reader burst to one door per K block (the request head-of-line it feeds), then more readers
+        // SPM4 (SP_DOOR): within the tie band on both, a decision rule pending agent GDDR's loaded-door factor (the
+        // 1D il tie rule's form, DESIGN 2.33): the smaller per-(core, door) depth (the request head-of-line it feeds;
+        // deep same-door queues measured slower in every sparse sweep), then more readers
         if (!take && door_term && best && r <= best_r * (1 + TIE) && c.p.back() <= best->first * (1 + TIE)) {
             take = c.burst < best_burst || (c.burst == best_burst && c.ch.cfg.cores > best->second.cfg.cores);
         }
