@@ -41,6 +41,8 @@ uint32_t tile_bytes(WeightDtype d) {
     return 0;
 }
 
+uint32_t tile_bytes(WeightDtype d, uint32_t tw) { return (tile_bytes(d) * tw / 32 + 63) / 64 * 64; }
+
 std::vector<uint32_t> divisors(uint32_t x) {
     std::vector<uint32_t> d;
     for (uint32_t i = 1; i <= x; ++i) {
@@ -472,6 +474,16 @@ double act_cycles(const std::optional<ActKey>& key, uint32_t half) {
     const auto it = act_ab().find(name);
     const auto [a, b] = it != act_ab().end() ? it->second : ACT_AB_DEFAULT;
     return a + b * r;
+}
+
+uint32_t act_half_t16(const std::optional<ActKey>& key) {
+    if (!key.has_value()) {
+        return 0;
+    }
+    if (const uint32_t h = act_half(key, 16, 16); h != 0) {
+        return h;
+    }
+    return key->op == "SILU" && act_fast(*key) == 0 ? 16 : 0;  // (priced at act_ab's measured 16-row SILU stamp)
 }
 
 double act_tail_cycles(const std::optional<ActKey>& key, uint32_t tiles, uint32_t M, uint32_t th) {

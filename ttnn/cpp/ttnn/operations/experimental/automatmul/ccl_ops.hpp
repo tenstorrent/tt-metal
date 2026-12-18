@@ -82,6 +82,10 @@ struct CclOpts {
     std::optional<Tensor> output;  // persistent output: written in place (its dtype, TILE, interleaved)
     std::optional<Tensor> gather_buffer;  // AG: the gathered x (tt-metal's persistent_output_buffer)
     std::optional<Tensor> w_tensor;       // a natural weight's tensor for this call (wrap_*_weight)
+    // GCL4 (C8): AG: the output as `chunks` equal column chunks (tt-metal's chunks), returned in *chunk_outs (the
+    // result is chunk 0): written natively by the split path's 2D program, else sliced (recorded in last_info io)
+    uint32_t chunks = 1;
+    std::vector<Tensor>* chunk_outs = nullptr;
 };
 
 // path: nullopt (priced), "fused" | "split" (AG); "decoupled" | "fused" | "split" (RS)

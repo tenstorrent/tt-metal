@@ -10,6 +10,8 @@
 
 #include "clock.hpp"
 
+#include "../amm_debug.hpp"
+
 #pragma STDC FP_CONTRACT OFF
 
 #include <algorithm>
@@ -498,6 +500,40 @@ double duty_k(const std::string& dtype, const std::string& fid, double d, bool i
     // linear in d inside the table, the end segments extended outside it; floored at k = 0.5: PROVENANCE UNKNOWN (the
     // Python reference's floor; DUTY_K_IL's measured points down to d 0.44 stay above it, k >= 0.573)
     return std::max(0.5, a.second + (b.second - a.second) * (d - a.first) / (b.first - a.first));
+}
+
+bool cal2_roles() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = true;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        gen = g;
+        on = debug::get_or("CAL2", "0") == "1";
+    }
+    return on;
+}
+double k_dram_b() { return cal2_roles() ? K_DRAM_B : K_DRAM_B_CPS3; }
+double k_noc_b() { return cal2_roles() ? K_NOC_B : K_NOC_B_CPS3; }
+
+// CAL2 (DESIGN §2.72): in0_k by the activation's format: the role probe "in0:<fmt>" (CAL-1's fp32probe / calibrate
+// role) against its bf16 twin, r = 1 + E / G_fpu on the session's own contour, each over its twin's r (the twin program
+// reads 1.000-1.015 against calibrate.cpp's): QB2 291532 dies 0 / 2 (55 / 88 cores): bf4 0.811 0.812, bf8 0.933 0.931,
+// fp32 1.056-1.077 (6 points); Galaxy 291533 chip 0 (55 cores): bf4 0.782 0.799, bf8 0.914 0.916, fp32 1.008-1.058
+// (3 points). Means of the 4 / 4 / 9 points: 0.80, 0.924, 1.055; no dependence on the weight's fidelity (LoFi / HiFi2)
+// or the platform beyond the spread.
+double in0_k(double act_bpd) {
+    if (!cal2_roles()) {
+        return 1.0;
+    }
+    if (act_bpd >= 3.0) {
+        return 1.055;  // fp32
+    }
+    if (act_bpd >= 1.5) {
+        return 1.0;  // bf16: the contour kernel's
+    }
+    if (act_bpd >= 0.8) {
+        return 0.924;  // bf8
+    }
+    return 0.80;  // bf4
 }
 
 namespace {

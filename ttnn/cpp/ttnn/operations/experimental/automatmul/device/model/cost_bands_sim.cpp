@@ -2430,7 +2430,7 @@ std::tuple<double, double, Detail> Sim::run() {
     det.t_w = t_w;
     det.end = end;
     det.wr_delay = wr_delay;
-    det.busy_cyc = busy;
+    det.busy_cyc = busy * in0_k_of(epi);  // CAL2 (DESIGN §2.72): the activation format's FPU power
     det.cores = pl.bbox.size();
     // TDP activity bytes: weight + activation DRAM reads, DRAM output writes; NoC bytes: the multicasts
     det.dram_bytes = sbe + (pl.out_l1 ? 0.0 : tot_out);
@@ -2438,10 +2438,10 @@ std::tuple<double, double, Detail> Sim::run() {
     return {end, busy, det};
 }
 
-// busy core-cycles per second / 1e9 (the contour's G): (compute + 0.022 / DRAM byte + 0.011 / NoC byte) / T (DESIGN
-// §1.8)
+// busy core-cycles per second / 1e9 (the contour's G): (compute x in0_k + k_dram_b / DRAM byte + k_noc_b / NoC byte) / T
+// (DESIGN §1.8, §2.72; busy_cyc carries in0_k)
 double activity(const Detail& det, double T) {
-    return (det.busy_cyc + C::DRAM_CYC_PER_B * det.dram_bytes + C::NOC_CYC_PER_B * det.noc_bytes) / (T * 1e3);
+    return (det.busy_cyc + clk::k_dram_b() * det.dram_bytes + clk::k_noc_b() * det.noc_bytes) / (T * 1e3);
 }
 
 }  // namespace
@@ -2589,7 +2589,8 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
     for (const auto& g : pl.agroups) {
         noc_b += double(int64_t(g.rects.size()) * NB * m_r * kb * pl.act_tb);
     }
-    const double act = busy + C::DRAM_CYC_PER_B * dram_b + C::NOC_CYC_PER_B * noc_b;
+    const double busy_k = busy * in0_k_of(epi);  // (its own statement: no contraction with the sum below)
+    const double act = busy_k + clk::k_dram_b() * dram_b + clk::k_noc_b() * noc_b;
     const bool d16 = !hw::dst_fp32(w.dst_fp32, epi.fp32_out());  // ISR-7: a bf16 Dst's own contour
     const std::string wdt = dtype_name(w), fid = fid_name(w.fidelity);
     // PSF step 4 (DESIGN.md 2.36): the clock's fixed point in closed form (the bound is a max of a + b / f terms)

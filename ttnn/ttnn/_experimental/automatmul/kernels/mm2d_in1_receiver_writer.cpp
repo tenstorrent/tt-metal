@@ -34,25 +34,28 @@
 #ifdef AMM_OUT_POSTED
 // KRN (DESIGN.md 2.41): a DRAM output's pages go posted through amm_fence (amm_ow_fence.h), finished at the kernel end
 #include "amm_ow_fence.h"
-#define AMM_2D_OWRITE(pid)                                                                                              \
+#define AMM_2D_OWRITE_ACC(acc, pid)                                                                                              \
     do {                                                                                                                \
         const uint32_t p_ = (pid);                                                                                      \
-        amm_fence.write(dfb_out.get_read_ptr() + out_read_offset, s.get_noc_addr(p_), output_single_tile_size_bytes,    \
+        amm_fence.write(dfb_out.get_read_ptr() + out_read_offset, (acc).get_noc_addr(p_), output_single_tile_size_bytes,\
                         p_ % NUM_DRAM_BANKS, AMM_OWVC(p_));                                                             \
     } while (0)
 #elif defined(AMM_OUT_WVC)
-#define AMM_2D_OWRITE(pid)                                                                                              \
+#define AMM_2D_OWRITE_ACC(acc, pid)                                                                                              \
     do {                                                                                                                \
         const uint32_t p_ = (pid);                                                                                      \
-        noc_async_write(dfb_out.get_read_ptr() + out_read_offset, s.get_noc_addr(p_), output_single_tile_size_bytes,    \
+        noc_async_write(dfb_out.get_read_ptr() + out_read_offset, (acc).get_noc_addr(p_), output_single_tile_size_bytes,\
                         noc_index, (noc_index == 1 && (p_ % NUM_DRAM_BANKS) >= 4) ? 3 : NOC_UNICAST_WRITE_VC);          \
     } while (0)
 #else
-#define AMM_2D_OWRITE(pid) \
-    noc.async_write(dfb_out, s, output_single_tile_size_bytes, {.offset_bytes = out_read_offset}, {.page_id = (pid)})
+#define AMM_2D_OWRITE_ACC(acc, pid) \
+    noc.async_write(dfb_out, (acc), output_single_tile_size_bytes, {.offset_bytes = out_read_offset}, {.page_id = (pid)})
 #endif
 
 #include "amm_icpf.h"  // ICACHE: the kernel-scoped I$ prefetcher experiment (off unless AMM_IC_PREFETCH)
+#define AMM_2D_OWRITE(pid) AMM_2D_OWRITE_ACC(s, pid)
+#include "amm_och.h"  // GCL4 (C8): output chunks
+
 void kernel_main() {
     AMM_IC_PREFETCH_SCOPE;
     // READER
@@ -151,6 +154,7 @@ void kernel_main() {
 
     // WRITER
     const auto s = TensorAccessor(out_args, out_tensor_addr);
+    AMM_OCH_SETUP(out_tensor_start_tile_id, out_tensor_stride_h)
     // `s` is only consumed inside the `#ifndef OUT_SHARDED` write path below; mark it used so
     // sharded builds don't warn (-Wunused-but-set-variable).
     (void)s;
@@ -233,7 +237,7 @@ void kernel_main() {
                             uint32_t out_tensor_tile_id = out_tensor_sb_row_start_tile_id;
                             for (uint32_t w = 0; w < out_subblock_w_; ++w) {
                                 if (bh < num_blocks_h_dim_ && bw < num_blocks_w_dim_) {
-                                    AMM_2D_OWRITE(AMM_OPAGE(out_tensor_tile_id, out_tensor_stride_h));
+                                    AMM_OCH_WRITE(AMM_OPAGE(out_tensor_tile_id, out_tensor_stride_h), out_tensor_stride_h);
                                 }
 
                                 out_read_offset += output_single_tile_size_bytes;

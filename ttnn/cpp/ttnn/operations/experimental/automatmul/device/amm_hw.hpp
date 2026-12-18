@@ -35,6 +35,9 @@ inline constexpr uint32_t STRIPS_PER_BANK = 4;  // the prepared weight's strips 
 // TB: bytes of one 32x32 weight tile (bf8 / bf4: mantissas + 64 B of shared exponents). Spec: tile formats; CAT L1-9.
 // DESIGN §1.6.
 uint32_t tile_bytes(WeightDtype d);  // TB
+// NAT8: bytes of one 32 x tw weight tile (tw 16: half the datums and exponents), DRAM-aligned (64 B) as tt-metal's
+// interleaved in1 CB pages (matmul_multicore_reuse_mcast_2d_program_factory.cpp in1_aligned_tile_size)
+uint32_t tile_bytes(WeightDtype d, uint32_t tw);
 std::vector<uint32_t> divisors(uint32_t x);
 // 32 strip widths [bank][j], each q or q+1 tiles, bank sums balanced within one column
 std::vector<std::vector<uint32_t>> strip_widths(uint32_t Nt);
@@ -50,6 +53,9 @@ uint32_t act_fast(const ActKey& key);
 bool act_fastable(const ActKey& key);
 // act_half: 0, or the rows every output tile's epilogue covers
 uint32_t act_half(const std::optional<ActKey>& key, uint32_t M, uint32_t th);
+// NAT15 (DESIGN.md 2.75): the rows of a [32, 16] output tile's epilogue (16: faces 0-1): act_half(key, 16, 16) for the
+// bf16-grade forms, and 16 for tt-metal's exact silu too (amm_act.h runs its calculate_silu with VectorMode::R there)
+uint32_t act_half_t16(const std::optional<ActKey>& key);
 using Defines = std::vector<std::pair<std::string, std::string>>;
 Defines act_defines(const std::optional<ActKey>& key, uint32_t half);
 Defines fast_mm_defines(uint32_t th);
@@ -82,6 +88,8 @@ double act_cycles(const std::optional<ActKey>& key, uint32_t half);
 // extra cycles on a core that packs `tiles` final output tiles (_hw.act_tail_cycles)
 double act_tail_cycles(const std::optional<ActKey>& key, uint32_t tiles, uint32_t M, uint32_t th);
 uint32_t out_tile_bytes(uint32_t th, Dt odt);
+// NAT8: an output tile th x tw (tw 16: tt-metal's [th, 16] output tile of a 32x16-tile weight)
+inline uint32_t out_tile_bytes(uint32_t th, Dt odt, uint32_t tw) { return out_tile_bytes(th, odt) * tw / 32; }
 // ISR-7: fp32 Dst unless the weight's layout asks for a bf16 one (WeightLayout::dst_fp32 false, the caller's
 // compute_kernel_config) and the output is bf16 (an fp32 output keeps the fp32 accumulator); the partials CBs follow
 inline bool dst_fp32(bool w_dst_fp32, bool fp32_out) { return w_dst_fp32 || fp32_out; }

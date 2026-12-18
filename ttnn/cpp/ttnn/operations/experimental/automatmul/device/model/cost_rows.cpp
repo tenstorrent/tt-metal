@@ -14,8 +14,8 @@
 // tiles) also waits for its first KCB window behind the start-up burst (processor sharing at the aggregate rate, DESIGN
 // §2.18 L1). Output: each core's write issue, or the DRAM output at 8 x CH_GBPS after the first core (the read channel
 // rate; an assumption, CONSTANTS_REGISTER), + the write barrier; T = ROWS_FIXED_US + end (the old fitted fixed term,
-// cost_bands_internal.hpp). The clock: clk::solve_clock on the activity (busy cycles + 0.022 / DRAM byte + 0.011 / NoC
-// byte) / T, tolerance 1e-3 GHz (DESIGN §1.8). Closed form: maxima and sums over cores and rectangles.
+// cost_bands_internal.hpp). The clock: clk::solve_clock on the activity (busy cycles x in0_k + k_dram_b / DRAM byte +
+// k_noc_b / NoC byte; CAL2, DESIGN §2.72) / T, tolerance 1e-3 GHz (DESIGN §1.8). Closed form: maxima and sums over cores and rectangles.
 
 #include "cost_bands.hpp"
 #include "cost_bands_internal.hpp"
@@ -379,7 +379,7 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
                                       : noc::at_clock_us(C::L_WR_US, noc::G_DOOR_NS, f));
         const double T = noc::at_clock_us(C::ROWS_FIXED_US, 0.0, f) + end;  // PIN-1 (DESIGN.md 2.48)
         RowsDetail d;
-        d.busy_cyc = busy;
+        d.busy_cyc = busy * in0_k_of(epi);  // CAL2 (DESIGN §2.72): the activation format's FPU power
         const double bias_b = fbias ? double(Nt * bias_tb * int64_t(rects.size())) : 0.0;  // NAT5
         d.dram_bytes = double(in_l1 ? 0 : tot_act) + double(wb) + (out_l1 ? 0.0 : tot_out) + bias_b;
         d.noc_bytes = double(wb * int64_t(rects.size()) + (in_l1 ? tot_act : 0)) + bias_b;
@@ -401,7 +401,7 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
     const bool d16 = !hw::dst_fp32(w.dst_fp32, epi.fp32_out());  // ISR-7: a bf16 Dst's own contour
     auto act = [&](double T, const RowsDetail& d, double) {
         return clk::clock(wdt, fid,
-                          (d.busy_cyc + C::DRAM_CYC_PER_B * d.dram_bytes + C::NOC_CYC_PER_B * d.noc_bytes) / (T * 1e3),
+                          (d.busy_cyc + clk::k_dram_b() * d.dram_bytes + clk::k_noc_b() * d.noc_bytes) / (T * 1e3),
                           d16);
     };
     // TDP clock fixed point (DESIGN §2.0 Clock); each run is one closed-form pass

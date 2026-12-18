@@ -304,7 +304,8 @@ struct Prog2D {
 Prog2D program_2d(
     const WeightLayout& w, const Epilogue& epi, const CclEnv& env, uint32_t a_addr, uint32_t w_addr, uint32_t out_addr,
     const cost2d::Chunk& ch, std::optional<uint32_t> budget, std::optional<uint32_t> nt0, const mm2d::Mm2dExtra& extra,
-    std::optional<uint32_t> a_io, std::optional<uint32_t> o_io, uint32_t bias_addr = 0, bool out_l1 = false) {
+    std::optional<uint32_t> a_io, std::optional<uint32_t> o_io, uint32_t bias_addr = 0, bool out_l1 = false,
+    bool out_sharded = false) {
     Automatmul2DChunk k;
     const auto& c = ch.cfg;
     k.Mt = ch.Mt;
@@ -337,6 +338,7 @@ Prog2D program_2d(
     io.bias_addr = bias_addr;
     io.bias_accessor_ct = env.bias_accessor_ct;
     io.out_l1 = out_l1;
+    io.out_sharded = out_sharded;  // GCL4 (C3)
     mm2d::Mm2dExtra ex = extra;
     // KRN (DESIGN.md 2.41, the collectives fix): the DRAM output written posted, each writer fencing its own; under
     // XRS_SIG the writer fences each phase before its signal (mm2d_in1_sender_writer.cpp, xrs_in1_receiver_writer.cpp),
@@ -373,6 +375,8 @@ Prog2D program_2d(
             out.slots.push_back(IoSlot{s.kernel, s.core, s.index, *a_io, s.offset});
         } else if (s.io == 2 && o_io) {
             out.slots.push_back(IoSlot{s.kernel, s.core, s.index, *o_io, s.offset});
+        } else if (s.io >= kIoChunk1 && o_io) {  // GCL4 (C8): the output chunks' slots, as they are
+            out.slots.push_back(IoSlot{s.kernel, s.core, s.index, s.io, s.offset});
         }
     }
     return out;
@@ -690,7 +694,7 @@ std::vector<CclLaunch> build_fused_ag(
     for (size_t i = 0; i < plan.chunks.size(); ++i) {
         const auto& c = plan.chunks[i];
         auto pp = program_2d(w, epi, env, io.g, io.w, io.out, c, std::nullopt, std::nullopt, {}, std::nullopt, 2,
-                             io.bias, io.out_l1);
+                             io.bias, io.out_l1, io.out_sharded);
         auto& prog = pp.p.program;
         auto ks = prog.kernels;
         auto& k0 = ks[0];  // the in0 sender (program_2d's first kernel)

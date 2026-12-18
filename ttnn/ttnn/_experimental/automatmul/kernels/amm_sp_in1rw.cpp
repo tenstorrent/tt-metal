@@ -185,10 +185,50 @@ void kernel_main() {
     auto read_blk = [&](uint32_t j, uint32_t kb, uint32_t l1, uint32_t gb) {
         noc_async_read_set_trid((gb % 15) + 1);
         uint32_t tid = w_base(j) + kb * ibw * NF;
+#ifdef AMM_SP_FASTRD
+        // SPM4: a DRAM-interleaved weight (page t in bank t % 8 at w_addr + (t / 8) x AMM_SP_FASTRD, the aligned page;
+        // the same bank-id address and NoC0 door as the accessor's get_noc_addr): the block's tiles grouped by bank.
+        // Tile (h, w) sits in bank (tid + h NF + w) % 8, so rows h0, h0 + P, h0 + 2P, ... (P = 8 / gcd(NF % 8, 8))
+        // share a bank per column: one stateful set (the bank's coordinates) per (h0, w), then one register-light
+        // issue per tile; the transaction id stays set (set_state leaves the packet tag)
+        {
+            constexpr uint32_t PG = AMM_SP_FASTRD;
+            constexpr uint32_t C8 = NF % 8;
+            constexpr uint32_t P = C8 == 0 ? 1 : (C8 % 2 ? 8 : (C8 % 4 ? 4 : 2));
+            constexpr uint32_t HP = P < ibw ? P : ibw;
+            constexpr uint32_t STEP_T = P * NF;  // tiles between rows h and h + P (a multiple of 8)
+            for (uint32_t h0 = 0; h0 < HP; ++h0) {
+                for (uint32_t w = 0; w < pcn; ++w) {
+                    const uint32_t t = tid + h0 * NF + w;
+                    const uint64_t a0 = get_noc_addr_from_bank_id<true>(t % NUM_DRAM_BANKS, w_addr + (t / NUM_DRAM_BANKS) * PG);
+#ifdef AMM_SP_VCMAP
+                    noc_async_read_one_packet_set_state<true>(a0, tb1, (AMM_SP_VCMAP >> (2 * (t % NUM_DRAM_BANKS))) & 3);
+#else
+                    noc_async_read_one_packet_set_state(a0, tb1);
+#endif
+                    noc_async_read_set_trid((gb % 15) + 1);
+                    uint32_t src = uint32_t(a0);
+                    uint32_t dst = l1 + (h0 * pcn + w) * tb1;
+                    for (uint32_t h = h0; h < ibw; h += P) {
+                        noc_async_read_one_packet_with_state(src, dst);
+                        src += (STEP_T / NUM_DRAM_BANKS) * PG;
+                        dst += P * pcn * tb1;
+                    }
+                }
+            }
+            noc_async_read_set_trid(0);
+            return;
+        }
+#endif
         for (uint32_t h = 0; h < ibw; ++h) {
             uint32_t t = tid;
             for (uint32_t w = 0; w < pcn; ++w) {
+#ifdef AMM_SP_VCMAP
+                // SPM4: page t of the interleaved weight is in bank t % 8: its static request VC from the host's map
+                noc_async_read(s1.get_noc_addr(t), l1, tb1, noc_index, (AMM_SP_VCMAP >> (2 * (t % NUM_DRAM_BANKS))) & 3);
+#else
                 noc_async_read(s1.get_noc_addr(t), l1, tb1);
+#endif
                 l1 += tb1;
                 ++t;
             }

@@ -195,10 +195,8 @@ Tensor sparse_matmul(
         sp_refuse("a's K (" + std::to_string(sa[-1]) + ") does not match b's (" + std::to_string(w.K) + ")");
     }
     const uint32_t M = sa[-2];
-    if (bias.has_value() && th != 32) {
-        sp_refuse("the per-group bias with input tiles of " + std::to_string(th) +
-               " rows: not native yet (32x32 tiles; fallback=True runs ttnn.sparse_matmul)");
-    }
+    // (SPM4, F18: the per-group bias with input tiles below 32 rows is native: the bias pass adds row 0 of the 32-row
+    // bias tile onto the th-row partials, build_sparse_program's scratch CB 9 in th x 32 fp32 tiles)
     const uint64_t Ab = sp_vol(sa, 0, -2);
     // tt-metal's batch_length: b-sparse A's batches x E, a-sparse A's batches, both E
     const uint64_t blen = (is_input_a_sparse && is_input_b_sparse) ? E : (is_input_a_sparse ? Ab : Ab * E);
@@ -383,6 +381,8 @@ Tensor sparse_matmul(
     sp.res = c.cfg.sp_res;
     sp.in1_slots = c.cfg.sp_s1;  // SPM2
     sp.mc = c.cfg.sp_mc;
+    sp.vc = c.cfg.sp_vc;  // SPM4
+    sp.frd = c.cfg.sp_frd;
     ch.sparse = sp;
     prim::NativeLaunch L;
     L.weight = layout;

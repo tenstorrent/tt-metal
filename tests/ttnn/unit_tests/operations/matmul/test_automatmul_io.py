@@ -227,12 +227,15 @@ def test_io_row_major_input(device, M, mc, idt):
 
 @pytest.mark.parametrize("tile, M, status", [((32, 32), 32, "native"), ((16, 32), 16, "native"), ((8, 32), 8, "native"),
                                              ((16, 32), 32, "native"), ((16, 32), 64, "native"),
-                                             ((16, 32), 128, "native"), ((16, 32), 512, "converted"),
-                                             ((8, 32), 128, "refused"),
+                                             ((16, 32), 128, "native"), ((16, 32), 512, "refused"),
+                                             ((8, 32), 64, "native"), ((8, 32), 128, "native"),
+                                             ((8, 32), 256, "refused"),
                                              ((32, 16), 32, "refused")])
 def test_io_tiles(device, tile, M, status):
-    """8-row tiles are native at M <= 32, 16-row tiles up to 256 rows (NAT-4) (BANDS tiny-tile plans, one band). 16x32
-    tiles above are converted to 32x32 through row-major (to_layout x 2). 8x32 above M = 32 and tile widths other than 32 are refused: ttnn's device untilize
+    """8-row tiles are native up to 128 rows (TINY, DESIGN 2.71), 16-row tiles up to 256 rows (NAT-4) (BANDS tiny-tile
+    plans, one band). 16x32 tiles above are refused (NAT11 hotfix 2: their retile to 32x32 through row-major, to_layout x 2, returned
+    wrong data, SUPPORT_MATRIX defect T-3). 8x32 above 128 rows
+    and tile widths other than 32 are refused: ttnn's device untilize
     returns wrong data for those tiles (measured: to_layout(ROW_MAJOR) of an 8x32 / 32x16-tile tensor differs from
     its contents; fp_model/io/dbg_tiles.py)."""
     w_t, w = weight(device, K0, N0)
@@ -742,6 +745,21 @@ def test_io_bfp_tiny_tiles_refused(device, dt):
     a, _ = act(device, (1, 1, 8, K0), dtype=dt, tile=(8, 32))
     with pytest.raises(ValueError, match="8x32 tiles is not supported"):
         amm.matmul(a, w)
+
+
+@pytest.mark.parametrize("odt", [ttnn.bfloat8_b, ttnn.bfloat4_b])
+@pytest.mark.parametrize("M", [8, 32])
+def test_io_tiny_typecast_out_refused(device, odt, M):
+    """NAT11: a block-float output from 8x32-tile input would be converted from bf16 by ttnn::typecast, which writes one
+    32x32 page per input tile into its ceil(M / 32)-row output buffer (4x for 8x32): refused before the matmul runs, and
+    the next buffer (a sentinel) is unchanged"""
+    w_t, w = weight(device, K0, N0)
+    a, _ = act(device, (1, 1, M, K0), tile=(8, 32))
+    s_t = torch.full((1, 1, 32, 32 * 256), 7.0)
+    s = ttnn.from_torch(s_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    with pytest.raises(ValueError, match="writes past its output buffer"):
+        amm.matmul(a, w, dtype=odt)
+    assert torch.equal(ttnn.to_torch(s).float(), s_t)
 
 
 @pytest.mark.parametrize("dt", ["bf8", "bf4"])
