@@ -135,7 +135,7 @@ added to the tier lists in `run_diag.sh`, `run_diag_docker.sh` and
 `TIERS`.
 
 Every reset is `tt-smi -glx_reset`; `tt-smi -r` is not used on Galaxy units. After
-each one the chips' PCIe root ports are rescanned (that needs root; a failed
+each one the chips' PCIe root ports are rescanned (as root, or through `sudo -n tee` when sudo allows it; a failed
 rescan is noted on the reset check) and the chips are recounted by BDF. A reset
 that leaves a chip missing FAILs, names it by tray and ASIC and ends the reset loop.
 
@@ -463,7 +463,7 @@ the run before any stage (`diag/stage_config.py`):
 - `start_clear_faults`: `true` to send CLEAR_FAULTS once per HSC (none when any reads OFF) with the run-start record, before
   the first stage; the before and after state is in the report.
 - `hang_guard`: on by default; `false` turns it off (`--no-hang-guard`). A chip that hangs off PCIe has its config space
-  and its upstream port's saved to `captures/hung_<bdf>.txt`, then it is taken off PCIe (as root), so nothing reads the
+  and its upstream port's saved to `captures/hung_<bdf>.txt`, then it is taken off PCIe (as root or through `sudo -n tee`), so nothing reads the
   hung chip's BAR and stalls the CPU. It acts only on a chip already hung. Not in hold mode (`HOLD_ACTIVE=1`): the chip
   stays reachable. Where it lacks the access (no root, or sysfs refuses the write) it skips with a WARN line naming the
   chip by BDF and tray, once a run, never a FAIL.

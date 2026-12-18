@@ -1113,15 +1113,15 @@ class TestOnceAndFlags(unittest.TestCase):
             [b for b in ("02:00.0", "03:00.0", "04:00.0") if f"hang guard: 0000:{b}" in said], ["03:00.0", "04:00.0"]
         )
 
-    def guard(self, f, root: bool, **kw) -> str:
-        """The guard's log on a chip that reads all ones, with or without --no-hang-guard and root; its WARN lines in
-        self.warned."""
+    def guard(self, f, root: bool, rules=(), **kw) -> str:
+        """The guard's log on a chip that reads all ones, with or without --no-hang-guard and root (or the sudo *rules*);
+        its WARN lines in self.warned."""
         f.chip("0000:03:00.0")
         (f.pci / "0000:03:00.0" / "config").write_bytes(b"\xff" * 8)
         (f.d / "hung.tsv").unlink(missing_ok=True)
         with mock.patch.object(captures, "PCI", f.pci), mock.patch.object(captures, "log") as log, mock.patch.object(
             captures.os, "geteuid", lambda: 0 if root else 1000
-        ), mock.patch.object(captures, "HANG_CONFIRM_S", 0):
+        ), mock.patch.object(captures, "HANG_CONFIRM_S", 0), mock.patch.object(common, "sudo_rules", lambda: rules):
             self.warned = captures._guard({"stage": {"chips": ["0000:03:00.0"]}}, f.d, "mix", _args(**kw))
         return " ".join(c.args[0] for c in log.call_args_list)
 
@@ -1171,6 +1171,14 @@ class TestOnceAndFlags(unittest.TestCase):
         self.assertFalse(ap.parse_args(["--no-hang-guard"]).hang_guard)
         self.assertTrue(ap.parse_args(["--hang-guard"]).hang_guard)
 
+    def test_without_root_the_hang_guard_removes_through_sudo_tee(self):
+        f = Fake(self)
+        with mock.patch.object(captures, "run_with_timeout", return_value=(0, "1", "", False)) as tee:
+            self.guard(f, False, rules=((True, "", ()),))
+        self.assertEqual(tee.call_args.args[0], ["sudo", "-n", "tee", str(f.pci / "0000:03:00.0" / "remove")])
+        self.assertEqual(self.warned, [])
+        self.assertEqual((f.d / "removed.txt").read_text(), "0000:03:00.0\n")
+
     def test_the_hang_guard_opt_out_stops_nothing_and_is_no_warning(self):
         f = Fake(self)
         said = self.guard(f, True, hang_guard=False)
@@ -1212,7 +1220,9 @@ class TestOnceAndFlags(unittest.TestCase):
         f.chip("0000:03:00.0")
         (f.pci / "0000:03:00.0" / "config").write_bytes(b"\xff" * 8)
         f.run("stage-start")
-        with mock.patch.object(captures.os, "geteuid", lambda: 1000), mock.patch.object(captures, "log"):
+        with mock.patch.object(captures.os, "geteuid", lambda: 1000), mock.patch.object(
+            captures, "log"
+        ), mock.patch.object(common, "sudo_rules", lambda: ()):
             lines = f.run("after", "mix", "pass")
         self.assertEqual(len([ln for ln in lines if ln.startswith("WARN hang guard skipped for 0000:03:00.0")]), 1)
 
