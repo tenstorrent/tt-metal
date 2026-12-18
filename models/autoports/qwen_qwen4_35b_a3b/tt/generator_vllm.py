@@ -173,6 +173,9 @@ class SnapshotStore:
 
 
 _STORE = SnapshotStore(SNAPSHOTS)
+# QWEN4_SNAP_DEBUG=1: log the K/V blocks of every snapshot saved and of every block-mismatched lookup (diagnostic)
+SNAP_DEBUG = os.environ.get("QWEN4_SNAP_DEBUG", "0") == "1"
+_SNAP_BLOCKS = {}
 
 
 def _prefix_hit_clip(token_ids, n):
@@ -826,6 +829,10 @@ class Qwen4ForCausalLM:
         if _STORE.has(skey) or m < self.snapshot_min:
             return
         t0 = time.perf_counter()
+        if SNAP_DEBUG:
+            blk = [int(x) for x in self.state.page_table[slot, : m // BLOCK]]
+            _SNAP_BLOCKS.setdefault(tokkey, []).append(blk)
+            log.info("snapdbg save slot %d m %d blocks %s..%s", slot, m, blk[:6], blk[-3:])
         _STORE.put(skey, m, tokkey, self.slots.snapshot(slot), self.slots.free)
         self.tt["snapshot"] += time.perf_counter() - t0
 
@@ -902,6 +909,20 @@ class Qwen4ForCausalLM:
                 snap = _STORE.get(snap_key(tokkey, self.state.page_table[slot, : s // BLOCK]))
                 if snap is None and _STORE.has_prefix(tokkey):
                     self.stats["block_mismatch"] += 1  # snapshots of this prefix exist, but for other K/V blocks
+                    if SNAP_DEBUG:
+                        blk = [int(x) for x in self.state.page_table[slot, : s // BLOCK]]
+                        old = _SNAP_BLOCKS.get(tokkey, [])
+                        diff = [[j for j in range(len(blk)) if j < len(o) and o[j] != blk[j]][:8] for o in old]
+                        log.info(
+                            "snapdbg mismatch slot %d s %d req blocks %s..%s row %s; saved %s; differing idx %s",
+                            slot,
+                            s,
+                            blk[:6],
+                            blk[-3:],
+                            [int(x) for x in np.asarray(page_table[i])[: s // BLOCK + 2][-4:]],
+                            [(o[:6], o[-3:]) for o in old],
+                            diff,
+                        )
                 if snap is not None:
                     self.slots.restore(slot, snap[2])
                     self.hist[slot] = toks[:s]
