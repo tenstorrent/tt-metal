@@ -978,6 +978,12 @@ void jit_build_genfiles_triscs_src(
     } else if (math_re && std::regex_search(kernel_name, std::regex(math_re)) && !skipped) {
         gen_defines_file << "#define LLK_NULL_MATH_ONLY 1\n";
         std::cerr << "TT_LLK_NULL_MATH: " << kernel_name << std::endl;
+    } else if (
+        const char* slow_re = std::getenv("TT_LLK_SLOW");
+        slow_re && std::regex_search(kernel_name, std::regex(slow_re)) && !skipped) {
+        const char* cycles = std::getenv("TT_LLK_SLOW_CYCLES");
+        gen_defines_file << "#define LLK_SLOW_MATH " << (cycles ? cycles : "100") << "\n";
+        std::cerr << "TT_LLK_SLOW: " << kernel_name << std::endl;
     }
     settings.process_defines([&gen_defines_file](const string& define, const string& value) {
         gen_defines_file << "#define " << define << " " << value << endl;

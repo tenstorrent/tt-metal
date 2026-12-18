@@ -23,6 +23,17 @@
 #define LLK_WORK_MATH(...) { if (false) { __VA_ARGS__; } }
 #define LLK_WORK_PACK(...) { if (false) { __VA_ARGS__; } }
 #define LLK_WORK_UNPACK(...) { if (false) { __VA_ARGS__; } }
+#elif defined(LLK_SLOW_MATH)
+// Trial only: LLK_SLOW_MATH=<cycles> (TT_LLK_SLOW, TT_LLK_SLOW_CYCLES) keeps all the work and makes the math
+// thread wait that many cycles after each math call: a known slow-down, to measure how much op time moves.
+#define LLK_WORK_MATH(...)                                                                     \
+    {                                                                                          \
+        __VA_ARGS__;                                                                           \
+        const std::uint64_t llk_slow_t0 = ckernel::read_wall_clock();                          \
+        while (ckernel::read_wall_clock() - llk_slow_t0 < (std::uint64_t)(LLK_SLOW_MATH)) { } \
+    }
+#define LLK_WORK_PACK(...) __VA_ARGS__
+#define LLK_WORK_UNPACK(...) __VA_ARGS__
 #else
 #define LLK_WORK_MATH(...) __VA_ARGS__
 #define LLK_WORK_PACK(...) __VA_ARGS__

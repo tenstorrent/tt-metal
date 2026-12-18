@@ -1,49 +1,63 @@
-# Trial: check that TT_LLK_NULL (drop the LLK work of compute kernels, keep the CB and dest syncs) builds,
-# does not hang and makes compute-bound ops faster. Base and null runs use separate kernel caches.
+# Trial: two sweeps for the Blackhole decode matmul target.
+# 1. Block sweep (one P150): the Llama 3.3-70B decode MLP matmuls alone, in0_block_w and reader settings
+#    swept, each in four arms: base, LLK work removed (null), and the math thread slowed by 200 and 800
+#    cycles per math call (slow). Shows if the op settings close the gap to the LLK floor, and how much op
+#    time one cycle of LLK time costs.
+# 2. Slow-down in the model (one QB2): Llama 3.3-70B decode with the DRAM-sharded matmul math slowed by 200
+#    and 800 cycles per call. Shows if the isolated result holds inside the model.
+# Each arm has its own kernel cache (the cache hash ignores the environment).
 
-- name: chunk_gdn_prep in isolation
+- name: LLK matmul block sweep
   cmd: |
-    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
-    out=$PWD/generated/test_reports/gdn_prep_isolation
-    # The op on its own, on one card: minutes instead of hours, real host inputs, and a hang cannot
-    # poison anything else. base first, then the null arm.
-    # Round 4, and the last attempt on this kernel. The full null hangs the device outright
-    # ("unrecoverable", run 50183318344), so try the math-only null: unpack and pack still move their
-    # tiles and every counter and hand-off stays intact, and only the FPU and SFPU work goes. If this
-    # also hangs, the kernel gets a bound rather than a measurement and the project moves on.
-    for arm in base math; do
-      unset TT_LLK_NULL TT_LLK_NULL_MATH GDN_SKIP_CLOSE
-      if [ $arm = math ]; then export TT_LLK_NULL_MATH=chunk_gdn_prep GDN_SKIP_CLOSE=1; fi
+    out=$PWD/generated/test_reports/mm_block_sweep
+    K=bmm_dram_sharded_multicore
+    for arm in base null slow200 slow800; do
+      unset TT_LLK_NULL TT_LLK_SLOW TT_LLK_SLOW_CYCLES
+      case $arm in
+        null) export TT_LLK_NULL=$K ;;
+        slow200) export TT_LLK_SLOW=$K TT_LLK_SLOW_CYCLES=200 ;;
+        slow800) export TT_LLK_SLOW=$K TT_LLK_SLOW_CYCLES=800 ;;
+      esac
       mkdir -p $out/$arm; tt-smi -r > /dev/null 2>&1 || true; sleep 5
-      # Name the profiler directory. Without it the logs go to $TT_METAL_HOME/generated/profiler,
-      # which in CI is inside the venv, not the checkout (profiler_paths.hpp:20-34). Run 50180098999
-      # lost its base arm to exactly that.
-      export TT_METAL_PROFILER_DIR=$out/$arm/prof
-      # No tracy: the device profiler CSV is all we need, and the raw span per run-host-ID reproduces
-      # DEVICE KERNEL DURATION exactly (checked on the base arm of run 50176453450: 60 calls, 0.00 % error).
-      TT_METAL_DEVICE_PROFILER=1 TT_METAL_CACHE=/tmp/cache_iso4_$arm timeout -k 30 600 python gdn_prep_isolation.py > $out/$arm/run.log 2>&1 || echo "ARM $arm DID NOT FINISH" >> $out/$arm/run.log
-      find $out/$arm/prof -name "profile_log_device.csv" -exec cp {} $out/$arm/ \; 2>/dev/null || true
+      TT_METAL_CACHE=/tmp/cache_mm_$arm timeout -k 30 900 python -m tracy -r -p -v -o $out/$arm/prof mm_block_sweep.py > $out/$arm/run.log 2>&1 || echo "ARM $arm DID NOT FINISH" >> $out/$arm/run.log
+      find $out/$arm/prof -name "ops_perf_results_*.csv" -exec cp {} $out/$arm/ \; 2>/dev/null || true
       rm -rf $out/$arm/prof
-      echo "=== arm $arm: nulled $(grep -c TT_LLK_NULL $out/$arm/run.log || true), device rows $(wc -l < $out/$arm/profile_log_device.csv 2>/dev/null || echo 0)"
-      grep -E "SHAPE|DONE bh|ISOLATION|DID NOT FINISH|Timeout" $out/$arm/run.log | head -20
+      echo "=== arm $arm: changed kernels $(grep -cE 'TT_LLK_(NULL|SLOW):' $out/$arm/run.log || true)"
+      grep -E "^CASE|SWEEP OK|DID NOT FINISH" $out/$arm/run.log || tail -20 $out/$arm/run.log
     done
-    # Job 2 input: the math ELF of the SFPU-heavy kernels, from the base cache. No device time.
-    OBJ=/opt/tenstorrent/sfpi/compiler/bin/riscv-tt-elf-objdump
-    dis=$out/elf; mkdir -p $dis
-    for k in chunk_gdn_prep; do
-      i=0
-      for e in $(find /tmp/cache_iso4_base -path "*/$k/*" -name "*trisc1*.elf" 2>/dev/null | head -2); do
-        i=$((i+1)); $OBJ -d "$e" > "$dis/${k}_$i.dis" 2>/dev/null || true
-      done
-      echo "elf $k: $i listing"
-    done
-    tar -czf $out/elf.tgz -C $out elf || true; rm -rf $dis
     ls -R $out
-  model: llk-null-smoke
+  model: llk-sweep-block
   skus:
     bh_p150:
-      timeout: 60
-  owner_id: U08BGTAMU1W
+      timeout: 75
+  owner_id: U08GELBB1AP
   team: models
   budget_type: device_perf
 
+- name: Llama 3.3-70B LLK slow-down
+  cmd: |
+    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
+    export HF_MODEL=meta-llama/Llama-3.3-70B-Instruct
+    export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.3-70B-Instruct
+    out=$PWD/generated/test_reports/slow_llama3_70b
+    k="decode-llama3_70b-2-131072-2-10-1-1-False"
+    for arm in base slow200 slow800; do
+      unset TT_LLK_SLOW TT_LLK_SLOW_CYCLES
+      case $arm in
+        slow200) export TT_LLK_SLOW=bmm_dram_sharded_multicore TT_LLK_SLOW_CYCLES=200 ;;
+        slow800) export TT_LLK_SLOW=bmm_dram_sharded_multicore TT_LLK_SLOW_CYCLES=800 ;;
+      esac
+      mkdir -p $out/$arm; tt-smi -r > /dev/null 2>&1 || true
+      TT_METAL_CACHE=/tmp/cache_slow_$arm timeout -k 30 1200 pytest --timeout 1100 models/ttt_compat/tests/test_device_perf.py -k "$k" > $out/$arm/run.log 2>&1 || true
+      cp generated/profiler/ttt-device-perf-decode/reports/*/ops_perf_results_*.csv $out/$arm/ || true
+      rm -rf generated/profiler/ttt-device-perf-decode
+      echo "=== arm $arm: slowed kernels $(grep -c 'TT_LLK_SLOW:' $out/$arm/run.log || true)"; tail -3 $out/$arm/run.log
+    done
+    ls -R $out
+  model: llk-sweep-slow
+  skus:
+    bh_quietbox_2:
+      timeout: 60
+  owner_id: U08GELBB1AP
+  team: models
+  budget_type: device_perf
