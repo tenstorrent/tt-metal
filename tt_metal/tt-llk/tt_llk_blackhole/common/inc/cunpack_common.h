@@ -293,7 +293,7 @@ inline constexpr std::uint32_t canonical_unpA_tile_x_dim_cntx(const std::uint32_
  * inferred formats and to avoid mixed-precision ambiguity.
  *
  * This is one half of the full unpacker conversion support check.  It rejects the pairs that hang or
- * corrupt SrcA (non-identity Lf8/Fp8/Bfp*/Int8 configs) and applies the is_fp32_dest_acc_en gate to
+ * corrupt SrcA (non-identity Lf8, Fp8, Bfp* and Int8 configs) and applies the is_fp32_dest_acc_en gate to
  * TF32.  It does not look at unpack_to_dest.  For a complete check, also call
  * is_unpacker_format_conversion_supported_dest().
  *
