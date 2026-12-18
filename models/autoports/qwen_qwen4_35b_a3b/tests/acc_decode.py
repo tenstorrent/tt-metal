@@ -629,6 +629,16 @@ def long_main(a, open_q4_mesh):
             ),
             prefill_last=pf,
         )
+        if "role" in d:  # agentic text: step i predicts token P + i + 1; tool output (role 2) is not scored
+            trole = torch.tensor(d["role"])[P + 1 : P + steps + 1]
+            for nm, sel in (("scored", trole != 2), ("assistant", trole == 1)):
+                if int(sel.sum()):
+                    res[f"decode_{nm}"] = dict(
+                        n=int(sel.sum()),
+                        kl_mean=float(kls[sel].mean()),
+                        kl_p95=float(kls[sel].quantile(0.95)),
+                        top1=float(ags[sel].mean()),
+                    )
         print(f"[long {name} P={P}] {json.dumps(res)}", flush=True)
         # device vs device: the decode logits vs the prefill's own logits of the same positions (prefill [0, P) again,
         # then [P, P + steps) as one chunk with all logits), at P and at --long-dd shorter starts; and at P the
