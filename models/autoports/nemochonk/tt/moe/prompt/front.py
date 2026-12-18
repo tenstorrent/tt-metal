@@ -52,6 +52,7 @@ class Prompt:
     paired_shared = None
     overlap_sum = True
     sum_ahead = 0
+    sum_triplets = False
     subpanels = False
     slot_reuse = 0
     row_gather = 0
@@ -644,6 +645,8 @@ class Prompt:
             partials = 2 if self.sum_ahead & 2 else 1
             cbs.extend([cb(tilers, [i], size, BF16) for i, size in ((18, products), (19, partials), (21, 1))])
             for k in ks:
+                if self.sum_triplets and role(k) == "experts.cpp":
+                    k.defines = [*k.defines, ("NEMO_SUM_TRIPLETS", "1")]
                 if self.sum_ahead and role(k) == "exchange.cpp":
                     k.defines = [*k.defines, ("NEMO_SUM_AHEAD", str(self.sum_ahead))]
                 if role(k) in {"exchange.cpp", "experts.cpp", "wide_io.cpp", "wide.cpp", "pull.cpp"}:

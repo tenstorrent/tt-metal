@@ -310,6 +310,7 @@ def main():
     p.add_argument(
         "--projection-ahead", type=int, nargs="+", choices=(0, 1, 2, 4, 6, 8), default=[int(Prompt.projection_ahead)]
     )
+    p.add_argument("--sum-triplets", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.sum_triplets)])
     p.add_argument("--sum-ahead", type=int, nargs="+", choices=range(4), default=[Prompt.sum_ahead])
     p.add_argument("--w1-pieces", type=int, nargs="+", choices=(0, 1, 2, 4), default=[Prompt.w1_pieces])
     p.add_argument(
@@ -423,6 +424,7 @@ def main():
                     notify,
                     route_rows,
                     sum_ahead,
+                    triplets,
                     w1_pieces,
                     packed_shared,
                     shared_ahead,
@@ -463,6 +465,7 @@ def main():
                     a.async_notify,
                     a.route_rows,
                     a.sum_ahead,
+                    a.sum_triplets,
                     a.w1_pieces,
                     a.packed_shared,
                     a.shared_ahead,
@@ -531,6 +534,8 @@ def main():
                     print("packet tiles", packet_tiles, flush=True)
                     Prompt.projection_ahead = ahead
                     Prompt.route_rows = route_rows
+                    Prompt.sum_triplets = bool(triplets)
+                    print("sum triplets", triplets, flush=True)
                     Prompt.sum_ahead = sum_ahead
                     print("sum ahead", sum_ahead, flush=True)
                     Prompt.w1_pieces = w1_pieces

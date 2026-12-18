@@ -1,4 +1,4 @@
-Current item: Bound long-context score screening and expert sum throughput | Started 2026-12-18T18:04:50Z | Next: Specialize ordered FP32 expert accumulation | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Strip redundant SFPU setup from ordered expert reduction | Started 2026-12-18T18:05:44Z | Next: Audit 4096-row critical paths | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1657,3 +1657,5 @@ Job 1797616451 measured 429.88 µs for XOR cache page order at 1048575 vs 516.31
 18:04 UTC. 1797616973 0d7790cadf current HTTP B1 T128/4096/32768 128 out means 76.04/508.92/4327.20 ms TTFT, 137.55/134.46/130.64 tokens/s, 0 host samples and 0 preemptions. Model 60.11/501.93/4315.2 ms, eliminating all overhead buys 0.28% at 32K. No adapter change for the 32K target. 1797616951 T384 repeated-key shortcut exact all six, 2.74→2.89, 2.81→4.21, 4.44→4.18 µs/token at 2K/16K/32K. Keep disabled. 1797616852 protected W1+GDP V short/128/32K/agent mean KL 0.002518/0.001396/0.002616/0.002228, p95 0.007518/0.005256/0.006464/0.009703. Concurrent and timing pending. W2 first-stripe prototype ~0.02 h.
 
 Long attention threshold masks, see tt/dsa/prefill/MULTICAST.md for exactness construction, bound and host tests. In 1797616034 26.49 µs/token at 811008. Remove comparisons on at most 811008−2048 rejected scores per query, no change to the screening threshold. Replay with the same carry and confirm exact positions and BF16 outputs.
+
+18:05 UTC. Ordered expert reduction estimate 0.13 h. L27 1797616177 last group W2 8672 µs, final sum 9087. Last panel contains 16 rows per worker. Between 2978 and 9087 µs each 256-row panel takes about 383 µs (12 µs/row), including waits for W2. A sum row incurs 10 copy initializations, 10 scale and 9 add calls operating on full tiles. Fuse three scale+add pairs at a time, explicitly rounding each product and reading coefficients in the original order. At 400 cycles removed per pair expect 2.67 µs per row, ~43 µs at the tail, up to 415 µs if earlier sums crowd the queue. This is only expected to help end-to-end at T4096 once the shared side has slack.
