@@ -53,6 +53,7 @@ def main():
         choices=("w1", "shared", "all"),
         help="Round weights before BF16 upload in this accuracy study only",
     )
+    p.add_argument("--bfp8-w1", action="store_true", help="Native W1 at B1 and rounded weights for other shapes")
     p.add_argument("--test-w1", action="store_true", help="Layer-only BFP8_B shared W1 reader")
     p.add_argument("--dual", action=argparse.BooleanOptionalAction, default=MoE.dual)
     p.add_argument("--input-groups", action=argparse.BooleanOptionalAction, default=MoE.input_groups)
@@ -151,6 +152,10 @@ def main():
             p.error("Split expert prefill needs 32-row partition groups, four phases and four projection panels")
     if a.test_w1 and a.check != "tt.moe.check":
         p.error("Shadow W1 weights are only available for the single-token layer test")
+    if a.bfp8_w1:
+        if a.check not in ("tt.moe.check", "tt.bench", "serving.accuracy") or a.emulate_shared or a.test_w1:
+            p.error("Native W1 study requires direct benchmark, layer check or accuracy run without other W1 options")
+    MoE.bfp8_w1 = a.bfp8_w1
     MoE.test_w1 = a.test_w1
     MoE.dual = a.dual
     MoE.input_groups = a.input_groups

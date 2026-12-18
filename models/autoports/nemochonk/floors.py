@@ -63,6 +63,7 @@ def decode(
     kv_shards=1,
     bfp8_gdp_columns=0,
     bfp8_vocab=0,
+    bfp8_shared_layers=0,
 ):
     steps, layers, batch, k = routes.shape
     assert steps > 0 and layers == MOE and k == 10
@@ -74,6 +75,8 @@ def decode(
     assert 0 <= bfp8_vocab * H <= PROJECTIONS["LM head"]
     parts["GDP input"] -= bfp8_gdp_columns * H * (2 - 17 / 16)
     parts["LM head"] -= bfp8_vocab * H * (2 - 17 / 16)
+    assert 0 <= bfp8_shared_layers <= MOE
+    parts["shared FFN"] -= bfp8_shared_layers * H * 4096 // TP * (2 - 17 / 16)
     parts["routed FFN"] = hits.sum(1).double().mean().item() * EXPERT * expert_bytes
     parts["GDP state"] = GDP * batch * 6 * (128 * 64 * 4 + 3 * 704 * 2)
     parts["GDP conv and norm"] = GDP * 6 * (704 * 4 + 64 + 2) * 2

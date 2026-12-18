@@ -20,6 +20,19 @@ def unpack(tensor):
     return ring.tile_rows_to_flat(ttnn.to_torch(ttnn.get_device_tensors(tensor)[0]), 1024)
 
 
+def verify_shared_w1(layer, ckpt, index):
+    from ...reference.bfp import rounded
+
+    expected = rounded(ckpt(f"layers.{index}.shared_experts.w1.weight"))
+    assert layer.short_w1 is not None
+    for rank, device in enumerate(ttnn.get_device_tensors(layer.short_w1)):
+        actual = ttnn.to_torch(device).float().reshape(4, 3072, 8, 32)
+        actual = actual.permute(2, 0, 3, 1).reshape(1024, 3072)
+        target = expected.chunk(4)[rank]
+        assert torch.equal(actual, target), (rank, index, (actual - target).abs().max().item())
+        print("native W1 exact", index, rank, target.numel(), flush=True)
+
+
 def verify_expert_storage(layer, ckpt, index):
     """Reassemble selected checkpoint matrices from the actual per-bank device contents."""
     assert layer.input_groups
@@ -144,6 +157,8 @@ def main():
             gold = torch.load(a.goldens / f"layer_{index:02d}.pt", weights_only=True, map_location="cpu", mmap=True)
             print("loading", index)
             layer = MoE(mesh, ckpt, index, a.cache)
+            if layer.bfp8_w1:
+                verify_shared_w1(layer, ckpt, index)
             if a.verify_expert_storage:
                 verify_expert_storage(layer, ckpt, index)
             baseline = {}

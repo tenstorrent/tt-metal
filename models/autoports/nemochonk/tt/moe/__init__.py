@@ -262,6 +262,7 @@ class MoE:
     fast_dual = False
     emulate_shared = None
     test_w1 = False
+    bfp8_w1 = False
 
     def __init__(self, mesh, ckpt, index, cache=None):
         self.mesh = mesh
@@ -270,6 +271,10 @@ class MoE:
 
         def w(k):
             return ckpt(prefix + k)
+
+        if self.bfp8_w1:
+            assert not self.emulate_shared and not self.test_w1
+            self.emulate_shared = "w1"
 
         def raw(k):
             weight = ckpt.raw(prefix + k)
@@ -301,7 +306,7 @@ class MoE:
             layout.dense(mesh, 3, [raw("routed_expert_down_proj.weight")] * 4),
         ]
         self.short_w1 = None
-        if self.test_w1:
+        if self.test_w1 or self.bfp8_w1:
             self.short_w1 = layout.dense(mesh, 4, raw("shared_experts.w1.weight").chunk(4, 0), dtype=layout.BFP)
         self.dual = type(self).dual
         self.input_groups = type(self).input_groups or self.dual
