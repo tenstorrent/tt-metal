@@ -3,6 +3,7 @@
 # LANE env: all (default: the whole QB2, both cards), a (card A = chips 0,1), b (card B = chips 2,3), card (whichever
 # card is free first). Lanes a/b/card export TT_VISIBLE_DEVICES and NEMOCHONK_MESH=1x2 so a test opens only that card
 # (tt/common.open_mesh honours NEMOCHONK_MESH); two card jobs run at once, an "all" job waits for both cards.
+# Note: replace this file only atomically (write a copy, then mv): running instances read the script lazily.
 # Runs one device job at a time on the QB2 (global flock), with a timeout and a hang watchdog
 # (no new output for STALL_S seconds -> tt-triage dump, kill). After an unclean exit
 # (signal, timeout, stall, or TT_THROW/TT_FATAL in the log) resets the boards (tt-smi -r) and waits 60 s.
@@ -11,6 +12,7 @@
 set -u
 NAME=$1; TMO=$2; STALL=$3; shift 3; [ "${1:-}" = "--" ] && shift
 RUNDIR=/home/ttuser/bringup-nemochonk-claude/runs/nemochonk-claude
+LOCK=$RUNDIR/devjob.lock          # whole-QB2 lock: exclusive for LANE=all, shared for card lanes
 LOCKA=$RUNDIR/devjob.cardA.lock
 LOCKB=$RUNDIR/devjob.cardB.lock
 LANE=${LANE:-all}
@@ -20,13 +22,13 @@ mkdir -p "$LOGDIR"
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 LOG=$LOGDIR/$NAME.$TS.log
 COMMIT=$(git -C /home/ttuser/bringup-nemochonk-claude/tt-metal rev-parse --short HEAD 2>/dev/null)
-exec 8>"$LOCKA"; exec 9>"$LOCKB"
+exec 7>"$LOCK"; exec 8>"$LOCKA"; exec 9>"$LOCKB"
 echo "[devjob] waiting for device lock ($NAME, lane $LANE)" >&2
 case $LANE in
-  all) flock 8; flock 9; DEVS="0 1 2 3";;
-  a) flock 8; DEVS="0 1";;
-  b) flock 9; DEVS="2 3";;
-  card) while :; do
+  all) flock 7; flock 8; flock 9; DEVS="0 1 2 3";;
+  a) flock -s 7; flock 8; DEVS="0 1";;
+  b) flock -s 7; flock 9; DEVS="2 3";;
+  card) flock -s 7; while :; do
           if flock -n 8; then LANE=a; DEVS="0 1"; break; fi
           if flock -n 9; then LANE=b; DEVS="2 3"; break; fi
           sleep 5
