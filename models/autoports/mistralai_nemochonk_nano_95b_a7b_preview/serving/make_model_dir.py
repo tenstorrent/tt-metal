@@ -11,9 +11,9 @@ holds an HF-format config.json produced here (use `--config-format hf`), plus sy
 config.json carries:
   - architectures ["NemoChonkForCausalLM"] (the plugin prefixes TT -> TTNemoChonkForCausalLM; selected through
     TT_MODEL_CLASS_OVERRIDES in serve.sh),
-  - the fields vLLM/the plugin read for sizing: hidden_size, num_hidden_layers (= decoder BLOCKS, 40), heads, kv heads,
+  - the fields vLLM/the plugin read for sizing: hidden_size, num_hidden_layers (= number of full-attention blocks, 8: the layers that hold KV), heads, kv heads,
     head_dim, vocab_size, max_position_embeddings (1,048,576), eos/bos ids,
-  - `layer_types` (full_attention / linear_attention per block) and `layers_block_type`,
+  - nemochonk_num_blocks (40), nemochonk_layer_types / nemochonk_ffn_layer_types (per block),
   - `nemochonk_params` = the whole params.json (the real adapter reads its architecture from it, not from vLLM's fields).
 Text only: `vision_encoder` and `mtp` are carried but unused.
 
@@ -53,7 +53,11 @@ def config_from_params(p):
         "architectures": ["NemoChonkForCausalLM"],
         "model_type": "mistral",  # a model_type transformers already knows; the extra keys below ride along
         "hidden_size": p["dim"],
-        "num_hidden_layers": n_blocks,
+        # vLLM/plugin size the KV cache from num_hidden_layers (every layer is treated as attention, the arch is not
+        # "hybrid" to vLLM): only the full-attention blocks hold KV, so this is their count (8). The GDP blocks keep
+        # recurrent state inside the model; the real depth (40 blocks / 72 sublayers) is in nemochonk_* below.
+        "num_hidden_layers": sum(1 for m in mixers if m == "full_attention"),
+        "nemochonk_num_blocks": n_blocks,
         "num_attention_heads": p["n_heads"],
         "num_key_value_heads": p["n_kv_heads"],
         "head_dim": p["head_dim"],
@@ -69,9 +73,8 @@ def config_from_params(p):
         "pad_token_id": 11,
         "torch_dtype": "bfloat16",
         "sliding_window": None,
-        "layer_types": mixers,
-        "ffn_layer_types": ffns,
-        "layers_block_type": ["attention" if m == "full_attention" else "linear_attention" for m in mixers],
+        "nemochonk_layer_types": mixers,
+        "nemochonk_ffn_layer_types": ffns,
         "nemochonk_params": p,
     }
     return cfg

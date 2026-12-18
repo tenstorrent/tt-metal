@@ -9,6 +9,7 @@ source python_env/bin/activate
 python $M/serving/make_model_dir.py >/dev/null
 export HF_HOME=$ROOT/hf HF_HUB_OFFLINE=1 MESH_DEVICE=P300x2
 export PYTHONPATH=$M/serving/fake_ttnn:$M/serving/compat:$ROOT/tt-metal:$M/serving
+export VLLM_SERVER_DEV_MODE=1
 export SERVING_COMPAT_MISTRAL=${SERVING_COMPAT_MISTRAL:-1}
 export TT_MODEL_CLASS_OVERRIDES="NemoChonkForCausalLM=stub_adapter:NemoChonkStubForCausalLM"
 export STUB_STATS_PATH=${STUB_STATS_PATH:-/tmp/nemochonk_stub_stats.json}

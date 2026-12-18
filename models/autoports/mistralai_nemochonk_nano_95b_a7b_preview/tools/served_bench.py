@@ -2,7 +2,7 @@
 """Served speed benchmark against a running vLLM server (OpenAI /v1/completions, streaming).
 
 Prompts are exact-length token-id lists (no tokenizer needed, no accidental prefix-cache hits: every request
-gets its own random ids unless --shared-prefix is given). Decode is greedy with ignore_eos so every request
+gets its own random ids unless --shared-prefix is given). Decode is greedy with ignore_eos (NOT min_tokens: it is a host-only logits processor and would move every step to the host sampler) so every request
 produces exactly --out tokens.
 
   # the 128-in/128-out, 1-user point (warm, mean over --repeats)
@@ -37,7 +37,6 @@ async def one_request(session, url, model, prompt_ids, out_tokens, extra=None):
         "model": model,
         "prompt": prompt_ids,
         "max_tokens": out_tokens,
-        "min_tokens": out_tokens,
         "temperature": 0,
         "ignore_eos": True,
         "stream": True,

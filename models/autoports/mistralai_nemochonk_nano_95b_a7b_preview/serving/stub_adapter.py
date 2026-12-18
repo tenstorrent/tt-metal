@@ -15,7 +15,7 @@ Distribution: the scripted token has logit STUB_GAP above 31 pseudo-random distr
 near-deterministic stream at temperature 1; the default 7 gives ~93% on the script so sampling tests vary).
 Sampling on device is emulated on the CPU (top-k <= 32, top-p, temperature, per-request seed + position); anything
 else (penalties, top_k > 32 or unset with temperature > 0, min_p ...) arrives as host sampling and the stub returns
-logits. Counters of host-sampled vs device-sampled decode steps are logged every 200 steps and written to
+logits. Counters of host-sampled vs device-sampled decode steps are logged every 20 steps and written to
 $STUB_STATS_PATH (json) so the "share of decode steps sampled on the host" can be reported.
 Env: NEMOCHONK_SNAPSHOT (tekken.json location), STUB_GAP, STUB_STATS_PATH, STUB_MAX_TOKENS, STUB_STEP_MS (fake
 per-step latency), STUB_PREFIX_CACHING=1 (declare prefix caching).
@@ -31,6 +31,16 @@ from pathlib import Path
 import torch
 
 logger = logging.getLogger("nemochonk_stub")
+
+
+class _Log:
+    """vLLM engine processes do not configure our logger; print so lines reach the server log."""
+
+    def info(self, msg, *a):
+        print("[stub] " + (msg % a if a else msg), flush=True)
+
+
+logger = _Log()
 
 SNAPSHOT = os.environ.get(
     "NEMOCHONK_SNAPSHOT",
@@ -267,7 +277,7 @@ class NemoChonkStubForCausalLM:
             HOST_STEPS += 1
             out = torch.stack(rows).reshape(B, 1, VOCAB)
         n = self.n_dev_steps + self.n_host_steps
-        if n % 200 == 0 or n == 1:
+        if n % 20 == 0 or n == 1:
             self._report()
         return self.process_decode_output_host(out, is_tokens=sampling_params is not None) if read_from_device else out
 
