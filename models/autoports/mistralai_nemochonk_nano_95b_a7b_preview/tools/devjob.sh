@@ -25,7 +25,7 @@ if lsof /dev/tenstorrent/* >/dev/null 2>&1; then
   echo "[devjob] boards busy:" >&2; lsof /dev/tenstorrent/* >&2
   echo "$NAME $COMMIT $START $(date -u +%FT%TZ) rc=BUSY $LOG" >> "$JOBLOG"; exit 75
 fi
-setsid bash -c "$(printf '%q ' "$@")" > "$LOG" 2>&1 &
+PYTHONUNBUFFERED=1 setsid bash -c "$(printf '%q ' "$@")" > "$LOG" 2>&1 &
 PID=$!
 tail -n +1 -f "$LOG" --pid=$PID &
 TAILPID=$!
