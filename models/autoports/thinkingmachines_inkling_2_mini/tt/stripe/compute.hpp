@@ -237,6 +237,26 @@ static __attribute__((noinline)) void normalize(
         }
     }
 }
+#if defined(INK_STRIPE_WIDE_SUM) && defined(INK_WIDE_PAIR)
+#define INK_PAIRED_SUM
+// Two rows of a single face are contiguous. The four contributing
+// tiles still use (0+1)+(2+3) separately for each high and low half.
+inline vfloat32m8_t sum_rows(const float* base) {
+    auto a = __riscv_vfadd_vv_f32m8(__riscv_vle32_v_f32m8(base, 32), __riscv_vle32_v_f32m8(base + 2048, 32), 32);
+    auto b = __riscv_vfadd_vv_f32m8(__riscv_vle32_v_f32m8(base + 4096, 32), __riscv_vle32_v_f32m8(base + 6144, 32), 32);
+    return __riscv_vfadd_vv_f32m8(a, b, 32);
+}
+static __attribute__((noinline)) void reduce_two_rows(uint32_t input, uint32_t output) {
+    auto src = reinterpret_cast<const float*>(input);
+    auto dst = reinterpret_cast<uint16_t*>(output);
+#pragma GCC unroll 1
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned k = (j / 2) * 1024 + (j % 2) * 256;
+        auto value = __riscv_vfadd_vv_f32m8(sum_rows(src + k), sum_rows(src + k + 512), 32);
+        save_wide_pair<false>(dst + k, value);
+    }
+}
+#endif
 static __attribute__((noinline)) void reduce_low(uint32_t input, uint32_t output) {
     auto src = reinterpret_cast<const float*>(input);
     auto dst = reinterpret_cast<uint16_t*>(output);
@@ -531,8 +551,16 @@ inline void compute(
         pack_mark(7);
         low.reserve_back(2);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-        for (unsigned r = 0; r < count; ++r) {
-            reduce_low(parts + r * 64, (low.get_write_ptr() << 4) + r * 32);
+        {
+            unsigned r = 0;
+#ifdef INK_PAIRED_SUM
+            for (; r + 1 < count; r += 2) {
+                reduce_two_rows(parts + r * 64, (low.get_write_ptr() << 4) + r * 32);
+            }
+#endif
+            for (; r < count; ++r) {
+                reduce_low(parts + r * 64, (low.get_write_ptr() << 4) + r * 32);
+            }
         }
 #endif
         pack_mark(8);

@@ -97,6 +97,32 @@ static __attribute__((noinline)) void weighted(
     }
 }
 
+#if (defined(INK_STRIPE_WIDE_RNE) || defined(INK_STRIPE_WIDE_SUM)) && defined(INK_NARROW_COMPUTE) && \
+    defined(INK_RNE_PACK) && defined(INK_CORRECT_CTRL) && !defined(INK_TINY_DOWN)
+#define INK_WIDE_PAIR
+// A pair of faces from one row or two rows from one face. Both use
+// exactly the same rounding steps, with different store addresses.
+template <bool Split>
+inline void save_wide_pair(uint16_t* dst, vfloat32m8_t value) {
+    auto high = __riscv_vnclipu_wx_u16m4(__riscv_vreinterpret_v_f32m8_u32m8(value), 16, __RISCV_VXRM_RNE, 32);
+    const auto rounded =
+        __riscv_vreinterpret_v_u32m8_f32m8(__riscv_vsll_vx_u32m8(__riscv_vzext_vf2_u32m8(high, 32), 16, 32));
+    const auto residual = __riscv_vfsub_vv_f32m8(value, rounded, 32);
+    auto low = __riscv_vnclipu_wx_u16m4(__riscv_vreinterpret_v_f32m8_u32m8(residual), 16, __RISCV_VXRM_RNE, 32);
+    if constexpr (Split) {
+        // Finish both roundings before switching to 16-lane stores.
+        asm volatile("" : "+vr"(high), "+vr"(low));
+        __riscv_vse16_v_u16m2(dst, __riscv_vget_v_u16m4_u16m2(high, 0), 16);
+        __riscv_vse16_v_u16m2(dst + 256, __riscv_vget_v_u16m4_u16m2(high, 1), 16);
+        __riscv_vse16_v_u16m2(dst + 512, __riscv_vget_v_u16m4_u16m2(low, 0), 16);
+        __riscv_vse16_v_u16m2(dst + 768, __riscv_vget_v_u16m4_u16m2(low, 1), 16);
+    } else {
+        __riscv_vse16_v_u16m4(dst, high, 32);
+        __riscv_vse16_v_u16m4(dst + 512, low, 32);
+    }
+}
+#endif
+
 static __attribute__((noinline)) void finish_rows(
     uint32_t input,
     uint32_t rows,
@@ -112,6 +138,29 @@ static __attribute__((noinline)) void finish_rows(
         for (unsigned r = 0; r < count; ++r) {
             auto src = reinterpret_cast<const float*>(input + 3840 * r);
             auto out = reinterpret_cast<uint16_t*>(result + r * (tile ? 32 : stripe_bytes(low, stride)));
+#if defined(INK_WIDE_PAIR) && defined(INK_STRIPE_WIDE_RNE) && defined(INK_SHARED_COEFF)
+            if (tile && (controlled || low)) {
+                auto one = __riscv_vslidedown_vx_f32m4(inv, r, lanes);
+                auto bits = __riscv_vmv_x_s_u32m4_u32(__riscv_vreinterpret_v_f32m4_u32m4(one));
+#pragma GCC unroll 1
+                for (unsigned j = 0; j < width; j += 32) {
+                    // With the extra normalization weight, keeping the scale
+                    // across tiles spills an LMUL8 vector to the stack.
+                    if (!controlled) {
+                        asm volatile("" : "+r"(bits));
+                    }
+                    auto scale32 = __riscv_vreinterpret_v_u32m8_f32m8(__riscv_vmv_v_x_u32m8(bits, 32));
+                    auto x = __riscv_vle32_v_f32m8(src + (first ? 0 : 7 + z) * width + j, 32);
+                    auto y = __riscv_vfmul_vv_f32m8(x, scale32, 32);
+                    if (!controlled) {
+                        auto w = __riscv_vle32_v_f32m8(reinterpret_cast<const float*>(input) + 9 * width + j, 32);
+                        y = __riscv_vfmul_vv_f32m8(y, w, 32);
+                    }
+                    save_wide_pair<true>(out + z * 3072 + j / 32 * 1024, y);
+                }
+                continue;
+            }
+#endif
             auto scale = lane(inv, r);
             for (unsigned j = 0; j < width; j += lanes) {
                 auto y = mul(read(src + (first ? 0 : 7 + z) * width + j), scale);

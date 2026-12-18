@@ -333,3 +333,34 @@ coefficient broadcast, weighted sums, mixed norm exchange, normalization, down
 and partial delivery, partial reduction, first and second up halves, gate
 application, output norm exchange and final normalization. The ordinary replay
 and timed builds have no additional marks.
+
+3ba19a99988 passed the native reader, writer and PACK builds with no
+whole-vector PACK spills, including direct and staged query transport.
+CPU ownership checks passed for the 8+8 state exchange, one through five
+blocks, paired rows and odd tails. Active preparation time about 0.11 h.
+Awaiting device measurement with the unchanged strict replay checks.
+
+## Wider vector operations for corrected B16 stripes
+
+Estimate 0.09 agent h and 0.006 device h added to the next B16 comparison.
+At e384a88e3e5 the controlled front spent 16.82 µs on the pair of normalized
+inputs, 9.53 µs on the final activation and 23.25 µs on reduction, projection
+and gates together. INK_STRIPE_WIDE_RNE keeps both 16-channel faces of a row
+together in 32-lane RVV registers until the four 16-value stores. For these
+three high/low outputs, this reduces the number of vector narrowing operations
+per worker from 576 to 288. INK_STRIPE_WIDE_SUM processes two adjacent rows
+of the same face at a time. Keep the four-way reduction order for each of
+the two terms and handle the last row separately at odd counts. The 512
+partial vector loads become 256. The lane work and payload bytes stay fixed,
+so savings depend on issue and latency. Target 2–4 µs per controlled front
+and 1–2 µs per controlled MLP.
+
+Both naive widening of the scale vector and leaving it live through the
+final activation loop produced register spills. Extracting the scalar bits
+and rebuilding the scale in that loop removed them. A compiler barrier
+defers the split stores until both rounds are complete. PACK builds with and
+without the row, query and profile options have no whole-vector spills.
+The CPU check compared exact BF16 high and low encodings, including halfway
+values, plus physical face and tile offsets for 2/3/4/5/6/8/16 active rows
+and odd reduction tails. Agent time 0.078 h through CPU validation. No device
+claims for these options yet.
