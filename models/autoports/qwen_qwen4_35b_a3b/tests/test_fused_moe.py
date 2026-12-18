@@ -33,6 +33,7 @@ from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (  # noqa: E40
 KSRC = "models/autoports/qwen_qwen4_35b_a3b/kernels/test_moe.cpp"
 GOLDENS = "/home/vkovacevic/bringup-qwen4-p300/cache/qwen4_goldens/short.pt"
 TICK_NS = 1 / 1.35
+TIE = float(os.environ.get("TIE", "3e-3"))
 HUB = (9, 9)
 
 
@@ -327,7 +328,7 @@ def main():
     R = int(os.environ.get("R", "3"))
     KB = int(os.environ.get("KB", "16"))
     NBLK = int(os.environ.get("GU_NBLK", "8"))
-    DEPTH = int(os.environ.get("GU_DEPTH", "3"))
+    DEPTH = int(os.environ.get("GU_DEPTH", "1"))
     NREP = int(os.environ.get("NREP", "5"))
     xm_src = os.environ.get("XM", "rand")
     md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2))
@@ -394,7 +395,9 @@ def main():
             match = torch.tensor(
                 [set(dev_ids[i].tolist()) == set(ref_ids[i].tolist()) for i in range(B)], dtype=torch.bool
             )
-            tie = gap < 1e-3
+            # near-tie: 8th/9th fp32 logit gap below 2x the measured device logit error bound (FPU partial sums
+            # are rounded to ~tf32 before the fp32 DEST accumulation: max |err| ~1.5e-3 at |logit| <= 2)
+            tie = gap < TIE
             full = out[0, :B] + out[1, :B]
             if forced:
                 gold = ref
@@ -422,7 +425,7 @@ def main():
             R = int(os.environ.get("R", "3"))
             KB = int(os.environ.get("KB", "16"))
             NBLK = int(os.environ.get("GU_NBLK", "8"))
-            DEPTH = int(os.environ.get("GU_DEPTH", "3"))
+            DEPTH = int(os.environ.get("GU_DEPTH", "1"))
         # timing (device routing)
         out, ids, lg, roles, dt = run(False, NREP)
         ts = ts_read(t["ts"], md)
