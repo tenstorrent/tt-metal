@@ -269,20 +269,15 @@ def test_sort_uint16_pad_value_ties_index_correctness(descending, pad_value, dev
     assert_equal(input.reshape(-1)[indices], values)
 
 
-# Same padding ties on the SingleCore factory: n=1000 pads to 1024 on any grid. fp32 now pads with a
-# max-magnitude NaN that no real ±inf can tie, so only uint16 (0 / 65535 sentinels) still leaks.
-_singlecore_uint16_xfail = pytest.mark.xfail(
-    strict=True, reason="uint16 0 / 65535 sentinel ties leak on the SingleCore factory (#60262)"
-)
-
-
+# Same padding ties on the SingleCore factory: n=1000 pads to 1024 on any grid. The index-aware
+# comparator (stable || sort_dim_padded) keeps returned indices in range for every sentinel dtype.
 @pytest.mark.parametrize(
     "ttnn_dtype, descending, pad_value",
     [
         (ttnn.float32, True, float("-inf")),
         (ttnn.float32, False, float("inf")),
-        pytest.param(ttnn.uint16, True, 0, marks=_singlecore_uint16_xfail),
-        pytest.param(ttnn.uint16, False, 65535, marks=_singlecore_uint16_xfail),
+        (ttnn.uint16, True, 0),
+        (ttnn.uint16, False, 65535),
     ],
     ids=["fp32_desc_neg_inf", "fp32_asc_pos_inf", "uint16_desc_pad_0", "uint16_asc_pad_65535"],
 )
@@ -326,9 +321,8 @@ def _assert_indices_in_range(indices, n, factory):
     )
 
 
-# #53326 asks for indices in [0, n) whatever the input holds. Masked logits (a few finite values in a
-# row of the padding value) pass on CrossCore (n=3000) and on MultiCore DRAM (n=300000), but every
-# SingleCore width (padded width <= 2048: n=100, n=2000) still leaks padding indices, bfloat16 included.
+# Indices must stay in [0, n) whatever the input holds. Masked logits (a few finite values in a row of
+# the padding value) pass on every factory, including SingleCore widths (padded width <= 2048).
 @pytest.mark.parametrize(
     "descending, fill", [(True, float("-inf")), (False, float("inf"))], ids=["desc_neg_inf", "asc_pos_inf"]
 )
@@ -336,8 +330,6 @@ def _assert_indices_in_range(indices, n, factory):
 @pytest.mark.parametrize("n", [100, 2000, 3000, 300000])
 def test_sort_pad_value_ties_index_range_every_factory(n, ttnn_dtype, descending, fill, device):
     factory = _sort_factory_name(device, n, ttnn_dtype)
-    if factory == "SingleCore":
-        pytest.xfail("Padding indices leak on the SingleCore factory #60262")
     torch.manual_seed(0)
     torch_dtype = torch.bfloat16 if ttnn_dtype == ttnn.bfloat16 else torch.float32
     num_finite = n // 4
