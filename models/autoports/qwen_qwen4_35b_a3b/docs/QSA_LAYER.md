@@ -17,6 +17,7 @@ compute the same selection; checked bit-identical in the test).
 | HC leader | 0, 8, .., 56 | HC sum-of-squares / dot-product reductions (as GDN) |
 | PROJ | 0..55 (overlap HC) | projection: x (bf16, 64 tiles, multicast) @ W (bfp8). N tile n on core n % 56: 164 N tiles = q head h: h*16+0..7, gate h*16+8..15, k 128..135, v 136..143, iq 144+4h+d, raw ik 160..163. 3 tiles on cores 0..51, 2 on 52..55 |
 | ATT | 66..108 (43 cores) | attention; user u gets G = 43 // B cores (G = 43 at B=1, 1 at B=32): a = 66 + u*G + j. Leader = last core of the group |
+| RED | 99..107 (ATT cores) | HC-mix down reducers (docs/HC_MIX.md v2): reducer n sums tile n of the 64 HC cores' down partials (rows < B), n = 8 also computes the inject tiles; results to the hub. Idle in the mix, so free for this |
 | HUB | 109 | HC norm/mix hub (as GDN), projection-done fan-in, attention-ready multicast, attention-output gather + multicast, fabric all-reduce, optional position advance |
 
 The ATT cores sit away from the HC/PROJ cores: their L1 (about 1 MB of CBs at B=1) does not collide with the HC
@@ -24,7 +25,10 @@ leaders' 288 KB reduction buffers.
 
 ## Data flow of one step
 
-1. HC mix as in the GDN layer (x fp32 [32, 8192] per chip -> mixed x bf16 [32, 2048], inj). Hub multicasts x to the
+1. HC mix v2 as in the GDN layer (docs/HC_MIX.md): const tiles multicast by the hub, GO / SS polled together, rows-
+   limited fp32 sends, down partials to the 9 reducers (cores 99..107), h / inj back via the hub's multicast, HC
+   NCRISC polls the mix between 8-tile weight-read chunks (rd_cap 8 in flight, 1 of 2 chunks on the other NOC),
+   dp on BRISC's NOC (x fp32 [32, 8192] per chip -> mixed x bf16 [32, 2048], inj). Hub multicasts x to the
    projection cores (XF rect 0..65).
 2. PROJ cores: x @ Wqkvi columns -> fp32 tiles in `po` (rows = users). Each increments `sem_pj` on the hub; the hub
    multicasts `sem_pr` to the ATT rect when all 56 are done.
@@ -55,10 +59,14 @@ leaders' 288 KB reduction buffers.
 9. Leader TRISC fold: L = sum over cores (F matmul folds rows 8k+i -> row i), out_d = (sum F @ xo_d) / L *
    sigmoid(gate_d), bf16 rows [head, 32 cols] -> hub `of` buffer, row u of tile h*8+d.
 10. Hub: after B leaders: one multicast of `of` (64 tiles, [32 users, 2048]) to the HC rect; HC cores run o_proj
-    column j (bfp8, 64 tiles) -> partial y; 2-chip all-reduce over fabric (as GDN); combine
+    column j (bfp8, 64 tiles) -> partial y; 2-chip all-reduce over fabric (packed at B <= 16: rows-limited pieces,
+    32 / rows8 tiles per 2 KB packet to a carrier core that forwards to its neighbours; allreduce.hpp copy); combine
     hn = x + (y_own + y_remote) * inj in exact fp32 (x unpacked to DEST as fp32, SFPU add); hout fp32.
-11. With advance=1 (last QSA layer of the step) the hub increments pos[u] for u < B after all leaders are done (all
-    ATT cores of valid users have read pos by then).
+11. With advance=1 (last QSA layer of the step) the hub increments pos[u] for active u < B after all leaders are done
+    (all ATT cores of valid users have read pos by then).
+12. Active-slot mask (`active=`, [1, 32] int32 RM from `tt.fused.common.active_tensor`): every ATT core reads it with
+    pos; a slot u < B with 0 is handled like an absent user (no K / V / raw-key / compressed-key writes, no attention,
+    no pos advance; its hout rows are don't-care), except that its leader core still increments the hub's sem_of2.
 
 ## CBs per role (L1)
 
@@ -82,14 +90,15 @@ does not include the opt level.
 Program semaphores (ids reused on disjoint core sets): sem_ss, sem_dp, sem_r, sem_h, sem_xf, sem_of, sem_g, sem_xg,
 sem_wr, sem_go (as GDN); sem_pj (hub: proj done, 56), sem_of2 (hub: leaders done, B), sem_pr (ATT: projection ready),
 sem_ld (leader: cumulative G per radix round, +G max, +G partials), sem_cr (ATT: radix results / M), and on ATT cores
-only sem_fpt, sem_ftail, sem_fsel (local NCRISC <-> BRISC flags, ids 0..2). Global semaphores for the all-reduce (2
+only sem_fpt, sem_ftail, sem_fsel (local NCRISC <-> BRISC flags, ids 0..2) and sem_sub (radix sub-leader, id 3).
+sem_dp (HC partials on the reducers, reducer results on the hub) uses id 15, free on the ATT cores. Global semaphores for the all-reduce (2
 parities) as GDN.
 
 ## Integration API
 
 ```python
 from tt.fused.qsa_layer import QsaAttnLayer
-layer = QsaAttnLayer(shared, L, li, B, hin, hout, state, advance=(li == last_qsa_layer))
+layer = QsaAttnLayer(shared, L, li, B, hin, hout, state, advance=(li == last_qsa_layer), active=active_tensor)
 layer.run(par=0)
 ```
 
@@ -108,6 +117,9 @@ layer.run(par=0)
   - `state.idx_rawbuf[li]` [32, 512] bf16 ROW_MAJOR: raw indexer keys of the current incomplete 4-token group,
     slot s = token % 4 at bytes s*256 of row u. Decode writes slot pos % 4 every step and reads all 4 when
     pos % 4 == 3.
+- `active`: optional active-slot mask (see data flow step 12); None = all slots active.
+- `state.qsa_pt` and `state.qsa_pos` are read on device every step; the program bakes in only their addresses and
+  the page-table width, so in-place host writes (`write_page_table`, `write_positions`) take effect between traces.
 - Weights: packed from the checkpoint (`L.raw`), disk cache `PACK_CACHE/L{li}.qsa_attn1.*`.
 
 **Change needed in prefill (for the lead; not edited here):** prefill writes the full raw-key cache `idx_raw[li]`
@@ -143,6 +155,40 @@ row written per user per step):
 | B=32, 4K | 867 us | 200 us | 4.3x |
 | B=32, 32K | 1665 us | 322 us | 5.2x |
 | B=1, 1M | not run | 187 us | |
+
+After the HC mix v2 + packed all-reduce port (r28-r29), the K/V update batching (r29) and the group multicast of
+the radix / max results (r35):
+
+| case | r27 | now | run |
+|---|---|---|---|
+| B=1, 4K | 288 us | 269 us | r35 |
+| B=1, 32K | 341 us | 301 us | r35 |
+| B=4, 32K | 439 us | 402 us | r28 |
+| B=16, 4K | | 543 us | r34 |
+| B=32, 4K | 867 us | 863 us | r29 |
+| B=32, 32K | 1665 us | not rerun | |
+
+In the whole model (tests/time_decoder.py, B=1 CTX=4096, PROG=1): QSA attention 278 -> 260 us per layer after the
+mix port (td_r32); see td_r36 for the group multicast.
+
+B=32 4K chunk phase (selected -> K chunks, chip 0), bound experiments (r31, r33, r34; switches in qsa_layer.py):
+
+| variant | chunk phase |
+|---|---|
+| as is | 581 us |
+| no K/V row reads (QSA_XNOREAD) | 284 us (TRISC flash-decode: about 18 us per 32-token chunk) |
+| no attention math (QSA_XNOCOMP) | 577 us |
+| neither | 110 us (chunk plan, bias, zero fill, CB handshakes) |
+| no math, one 640 B read per tile instead of two 128 B row reads | 486 us |
+| K/V row reads split over both NOCs (QSA_KV_SPLIT) | 1192 us total (+330 us: worse) |
+| matmul fidelity HiFi2 for q.K, P.V, fold (QSA_ATTN_FID / QSA_FOLD_FID) | no change (B=1 fails the device-selection rule: kept HiFi4) |
+| B=16 (G=2, half the rows per chip, a quarter per core), no math | 291 us |
+
+So the chunk phase is bound by the chip-wide rate of small DRAM reads, not by the core or by compute: halving the
+rows per chip halves it even with a quarter of the rows per core, and splitting the reads over 2 NOCs makes it worse.
+A fit of the two read sizes gives about 3.0 ns per request plus 4.3 us per MB (231 GB/s) per chip: 128 B row reads
+run at about 36 GB/s. More attention cores per user at B=32 would therefore not shorten the reads; fewer, larger
+requests would (adjacent selected 4-token blocks in one read, whole tiles for tile rows with several selected blocks).
 
 (run r27, mesh opened with `open_q4_mesh`: CBs start at 0x2d7c0 and end at 0x1540c0, 172 KB below the lowest L1
 buffer; the hub / HC cores set the peak, the ATT cores use 808-1054 KB.)
@@ -251,7 +297,16 @@ over the 47.6 us B=1 floor. I would keep bfp8 unless the logits-level check says
   (they depend only on pos / page table); fold the radix select into fewer rounds (an 11/11/10-bit or sampled
   first round) and let the leader pre-sum histograms with a NoC multicast instead of G unicasts; compute the gate
   and the fold on a core that is idle earlier.
-- **B=32 (G = 1 core per user)**: each user's whole selected KV (about 2051 tokens = 65 chunks) runs on one core.
+- **B=32 chunk loop (measured above)**: the K/V row reads are DRAM-request-rate bound chip-wide (about 36 GB/s at
+  128 B). Next: coalesce adjacent selected blocks of one tile into one read (the chunk slot layout has to keep the
+  face rows contiguous), read whole tiles where a tile row has several selected blocks (11.8 ns per tile vs 7.1 ns
+  per block), then 64-token chunks for the TRISC loop (284 us of math, hidden today behind the reads), and cut the
+  110 us of DM overhead (chunk plan run three times, bias / zero fill per slot).
+- **Radix at B=1 (r35)**: the leader returns each round's result (and the group max) by one multicast to the full
+  grid rows of the group + unicast to its own row (B=1: 33 + 10 cores) instead of 43 unicasts: 4K 278 -> 269 us,
+  32K 321 -> 301 us. What remains per round: about 10 us from result to the next list on the leader (member
+  histogram + sub-leader merge) and the leader merge (round 1: 8.5 us at 4K, 22 us at 32K).
+- **B=32 (G = 1 core per user), earlier note**: each user's whole selected KV (about 2051 tokens = 65 chunks) runs on one core.
   The per-chunk TRISC loop (8 S matmuls, reduce, exp, 8 x (mul + matmul) for O, all on 32-token chunks) is the
   limit: about 560 us at 4K. At 32K the scalar radix histogram over 8192 keys per core takes about 600 us.
   Next steps: 64-token chunks (2 S tiles per pass), the 11 idle ATT cores and the HC/PROJ cores after the
