@@ -49,3 +49,13 @@ At B1 and C=P=1,048,576 the admission floor dominates and gives 8,399 blocks. Fo
 - Check actual memory and traced warmup at 1M context. Exercise the final absolute page with synthetic sparse fixtures, then measure real prompt lengths as required by the accuracy suite. Synthetic indexing checks establish address coverage only. Repeat the live comparisons in tests/SERVED.md, TTI, eval scans and accepted trajectory replay with async scheduling and prefix caching enabled.
 
 The standalone investigation and CPU probe took about 0.06 h. Estimate 0.35 h for the first adapter and graph experiment plus 0.20 h for device and serving checks, excluding queue time and true long-prefill runtime.
+
+## Optional adapter
+
+The standalone target is `models.autoports.thinkingmachines_inkling_2_mini.tt.hybrid:Inkling2ForCausalLM`. It inherits the serving adapter and its warmup, counters, sampler and readback contract. It is inactive unless explicitly registered. Keep the existing target for uniform and stand-in runs. The adapter requires the following graph APIs.
+
+- Generator.allocate_cache(count, 128, hybrid=True) aliases eight cache sets across logical visits and binds six tables per plan. At runtime all incoming tables at the generator boundary are CPU INT32 [batch,6,columns]. Prompt receives one [6,columns] slice. Select column group visit % 6 in every attention and convolution descriptor.
+- Generator._check_pages delegates rank-three tables to tt.hybrid_layout.check_pages(table, positions, num_blocks, starts=None). Supply the prefill starts and inclusive ends−1 when processing prompt slices. The check ignores inactive decode positions.
+- Plan.update_pages(table) copies just the tables, using the same padding as Plan.update. The hybrid subclass of AsyncDecode invokes it only after reordering active rows and validating their advanced positions. Resident steps avoid assembling the tables.
+
+The adapter and CPU checks took 0.035 h of the first experiment estimate. All eight `tests.test_hybrid` cases passed, including a page-only refresh with reversed slots, stale IDs, null live pages, unaligned long prefill and the final absolute page. The fixture uses mock device calls. The CPU planner check now calls the adapter's spec and allocation functions directly. Hardware validation remains outstanding.

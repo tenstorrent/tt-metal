@@ -10,7 +10,8 @@ from types import SimpleNamespace
 
 import torch
 
-from ..tt.roofline import VISITS
+from ..tt.hybrid import Inkling2ForCausalLM
+from ..tt.hybrid_layout import allocation
 
 
 def inspect(context, pool, batch, chunk):
@@ -22,7 +23,6 @@ def inspect(context, pool, batch, chunk):
         get_kv_cache_config_from_groups,
         get_kv_cache_groups,
     )
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     if not (1 <= batch <= 16 and 1 <= chunk <= context <= 1048576 and pool >= context):
@@ -30,23 +30,20 @@ def inspect(context, pool, batch, chunk):
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
-        model_config=SimpleNamespace(max_model_len=context),
+        model_config=SimpleNamespace(
+            max_model_len=context, hf_text_config=SimpleNamespace(num_hidden_layers=48), get_sliding_window=lambda: 1024
+        ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         speculative_config=None,
         max_in_flight_tokens=2 * chunk,
         cache_config=SimpleNamespace(
+            block_size=128,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
             num_gpu_blocks_override=None,
             prefix_cache_retention_interval=None,
         ),
     )
-    common = dict(block_size=128, num_kv_heads=8, head_size=128, dtype=torch.bfloat16)
-    spec = {
-        f"model.layers.{i}.self_attn": (
-            FullAttentionSpec(**common) if index % 6 == 5 else SlidingWindowSpec(sliding_window=1024, **common)
-        )
-        for i, index in enumerate(VISITS)
-    }
+    spec = Inkling2ForCausalLM.get_kv_cache_spec(config)
     groups = get_kv_cache_groups(config, spec)
     memory = _max_memory_usage_bytes_from_groups(config, groups)
     unit = _pool_bytes_per_block(config, groups)
@@ -66,6 +63,8 @@ def inspect(context, pool, batch, chunk):
     visits = [[int(layer.split(".")[2]) for layer in group.layer_names] for group in groups]
     if by_visit != {i: i // 6 for i in range(48)} or sorted(visits) != [list(range(g, 48, 6)) for g in range(6)]:
         raise AssertionError((by_visit, visits))
+    if allocation([((blocks, 2, 128, 128), torch.bfloat16, by_visit[i]) for i in range(48)]) != blocks:
+        raise AssertionError("Invalid physical page count")
     # TP4 BF16 KV, raw tap ring and two replicated FP32 convolution histories.
     page = 2 * 2 * 128 * 128 * 2 + 12 * 128 * 2 + 2 * 3 * 2304 * 4
     return dict(
