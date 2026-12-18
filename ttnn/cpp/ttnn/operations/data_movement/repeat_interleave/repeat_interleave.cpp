@@ -124,12 +124,11 @@ Tensor repeat_interleave_native(
     uint32_t input_rank = input_a_shape.rank();
     uint32_t normalized_dim = input_a_shape.get_normalized_index(dim);
 
+    const bool typecast = is_block_float(input_a.dtype()) || input_a.dtype() == DataType::UINT8;
     if (input_a_shape[normalized_dim] == 1) {
         ttsl::SmallVector<uint32_t> repetition_vector(input_rank, 1);
         repetition_vector[normalized_dim] = repeat;
-        const bool cast_singleton =
-            input_a.layout() == Layout::TILE && (is_block_float(input_a.dtype()) || input_a.dtype() == DataType::UINT8);
-        if (cast_singleton) {
+        if (typecast) {
             auto casted = ttnn::typecast(input_a, DataType::BFLOAT16, mem_config);
             auto repeated = ttnn::repeat(casted, repetition_vector, mem_config);
             return ttnn::typecast(repeated, input_a.dtype(), mem_config);
@@ -137,7 +136,6 @@ Tensor repeat_interleave_native(
         return ttnn::repeat(input_a, repetition_vector, mem_config);
     }
 
-    const bool typecast = is_block_float(input_a.dtype()) || input_a.dtype() == DataType::UINT8;
     if (normalized_dim == input_rank - 1) {
         ttnn::Tensor transpose_input = input_a;
         if (typecast) {
