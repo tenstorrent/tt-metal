@@ -384,6 +384,25 @@ inline void _perf_mock_srcb_reuse_(const std::uint32_t a_count, const std::uint3
 #endif
 }
 
+#if defined(ARCH_BLACKHOLE)
+// Blackhole gives a source with UNPACR_NOP, which waits like an UNPACR for the bank the unpacker writes next, zeroes it
+// and sets it valid, as the rest of the Blackhole LLK does. SETDVALID after an unpack to Dest moves the SrcA bank math
+// reads without moving the one unpacks write (TEN-3868), and gives the bank the format of the last UNPACR rather than
+// the unpacker's configured one.
+inline void _perf_unpack_zero_set_valid_(const bool set_a, const bool set_b)
+{
+    using nop = ckernel::p_unpacr_nop;
+    if (set_a)
+    {
+        TTI_UNPACR_NOP(ckernel::p_srcs::SrcA, 0, 0, nop::SET_DVALID, 0, nop::WAIT_LIKE_UNPACR, 0, 0, nop::UNP_ZEROSRC);
+    }
+    if (set_b)
+    {
+        TTI_UNPACR_NOP(ckernel::p_srcs::SrcB, 0, 0, nop::SET_DVALID, 0, nop::WAIT_LIKE_UNPACR, 0, 0, nop::UNP_ZEROSRC);
+    }
+}
+#endif
+
 inline void _perf_unpack_set_valid(std::uint32_t source)
 {
     std::uint32_t set_a = source == ckernel::p_srcs::SrcA ? 1 : 0;
@@ -406,6 +425,11 @@ inline void _perf_unpack_set_valid(std::uint32_t source)
     {
         TT_UNPACR_NOP(ckernel::p_unpacr::UNP_B, 1 /*Set_Dvalid*/, ckernel::p_unpacr::UNP_STALL_UNP_WR, 0, 0, ckernel::p_unpacr::UNP_SET_DVALID);
     }
+
+#elif defined(ARCH_BLACKHOLE)
+    (void)wait_clear_a;
+    (void)wait_clear_b;
+    _perf_unpack_zero_set_valid_(set_a, set_b);
 
 #else
     TT_STALLWAIT(ckernel::p_stall::STALL_TDMA, wait_clear_a | wait_clear_b);
@@ -455,6 +479,10 @@ inline void _perf_unpack_loop_set_valid(std::uint32_t iterations)
         {
             TTI_UNPACR_NOP(ckernel::p_unpacr::UNP_B, 1 /*Set_Dvalid*/, ckernel::p_unpacr::UNP_STALL_UNP_WR, 0, 0, ckernel::p_unpacr::UNP_SET_DVALID);
         }
+#elif defined(ARCH_BLACKHOLE)
+        (void)cond_clear_a;
+        (void)cond_clear_b;
+        _perf_unpack_zero_set_valid_(set_a, set_b);
 #else
         TTI_STALLWAIT(ckernel::p_stall::STALL_TDMA, cond_clear_a | cond_clear_b);
         TTI_SETDVALID((set_b << 1) | set_a);
