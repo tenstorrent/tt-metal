@@ -56,6 +56,8 @@ def main():
     try:
         dummy = ttnn.allocate_tensor_on_device(ttnn.Shape([32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh,
                                                ttnn.DRAM_MEMORY_CONFIG)
+        dummy2 = ttnn.allocate_tensor_on_device(ttnn.Shape([32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh,
+                                                ttnn.DRAM_MEMORY_CONFIG)
         core = ttnn.CoreCoord(0, 0)
         for name, Mt, Nt, Kt, split in CASES:
             ts = {}
@@ -63,11 +65,11 @@ def main():
                 mpd = ttnn.MeshProgramDescriptor()
                 mpd[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(0, 0))] = program(
                     core, Mt, Nt, Kt, split, iters)
-                ttnn.generic_op([dummy], mpd)
+                ttnn.generic_op([dummy, dummy2], mpd)
                 ttnn.synchronize_device(mesh)
                 t0 = time.time()
                 for _ in range(3):
-                    ttnn.generic_op([dummy], mpd)
+                    ttnn.generic_op([dummy, dummy2], mpd)
                 ttnn.synchronize_device(mesh)
                 ts[iters] = (time.time() - t0) / 3
             per = (ts[1088] - ts[64]) / 1024 * 1e6
