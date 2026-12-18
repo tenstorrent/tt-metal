@@ -1,4 +1,4 @@
-Current item: Check attention projection overlap and real shared activation staging | Started 2026-12-18T12:35:46Z | Next: Size prefill traces and check served SWE short | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Overlap residual reads with normalization at full prompt size | Started 2026-12-18T12:36:42Z | Next: Select a shared projection schedule and review packed prefill | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -735,3 +735,5 @@ For opt-in 4096 admission the launcher now budgets 96, 128 or 192 MB without pac
 12:35 UTC. 1797597191 L5/27 real T4096, sum-ahead 3 cost 10/13 µs, no sustained gain. T513 gained 14/9 µs, T2048 gained 5/5. Leave off. 1797597278 repeat T128 body to 2048 with shared activation staging saved 172/169 µs, 512 saved 29/22 µs. Allow 0.05 h to confirm real prompts.
 
 B1 projection reader trials. Check original vs two reader schedules with identical 1212 packets, profiling at 2047 through 65535. Estimate 0.13 h.
+
+12:36 UTC. 1797597309 stage mix 4→6 L5/27 T513 saved 47/37 µs, T2048 199/203 µs. Shared panels alone slower by 70 µs at T2048. Repurpose the existing two-row CB3 during input mixing in the 4096-row layout too, keeping the output and panel configuration fixed. Estimate 0.08 h. Project 0.25–0.40 ms savings per MoE at 4096 (0.010–0.017 s per prompt). Cross with shared staging to detect contention.

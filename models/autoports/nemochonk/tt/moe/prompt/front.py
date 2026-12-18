@@ -29,6 +29,7 @@ class Prompt:
     side_shortcut = False
     projection_ahead = 4
     stage_mix = 4  # overlap expanded and residual transfers at readout
+    pipeline_input = False
     profile_stalls = False
     pair_tail = False
     expand_rows = None
@@ -486,7 +487,12 @@ class Prompt:
             for k in ks:
                 if role(k) == "wide_io.cpp":
                     k.defines = [*k.defines, ("NEMO_COMBINE_PIPELINE", "1")]
-        if self.stage_mix & 2:
+        if self.pipeline_input:
+            # CB3 uses the same two rows already needed during output
+            # combination. Only prefetch when that allocation is present.
+            assert self.stage_mix == 4 and self.l1 and not self.side
+            assert 512 <= self.rows <= 4096 and self.paired_shared == 2
+        if self.stage_mix & 2 or self.pipeline_input:
             for k in ks:
                 if role(k) == "wide_io.cpp":
                     k.defines = [*k.defines, ("NEMO_MIX_PIPELINE", "1")]
