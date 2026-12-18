@@ -20,7 +20,8 @@ LLK_FILES=(
 )
 
 METAL_BUILD_FILES=(
-    ".github/scripts/llk-build-docker-images.sh"
+    ".github/scripts/llk-prepare-docker-images.sh"
+    ".github/actions/build-llk-images/action.yml"
     ".github/scripts/llk-get-docker-tag.sh"
 )
 
