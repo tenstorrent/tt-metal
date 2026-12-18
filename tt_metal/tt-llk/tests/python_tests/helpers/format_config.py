@@ -57,11 +57,14 @@ class DataFormat(Enum):
     Float16_b = DataFormatInfo("Float16_b", 2)
     Bfp8 = DataFormatInfo("Bfp8", 1)  # WH/BH specific
     Bfp8_b = DataFormatInfo("Bfp8_b", 1)  # WH/BH specific
+    Bfp4 = DataFormatInfo("Bfp4", 1)  # BH, A exponent
+    Bfp2 = DataFormatInfo("Bfp2", 1)  # BH, A exponent
+    Lf8 = DataFormatInfo("Lf8", 1)  # BH, FP8 e5m2
     Bfp4_b = DataFormatInfo("Bfp4_b", 1)  # WH/BH specific
     Bfp2_b = DataFormatInfo("Bfp2_b", 1)  # WH/BH specific
     Float32 = DataFormatInfo("Float32", 4)
     Int32 = DataFormatInfo("Int32", 4)
-    Tf32 = DataFormatInfo("Tf32", 3)
+    Tf32 = DataFormatInfo("Tf32", 4)  # 32-bit container in L1
     UInt32 = DataFormatInfo("UInt32", 4)  # WH/BH specific
     Int16 = DataFormatInfo("Int16", 2)  # QSR specific
     UInt16 = DataFormatInfo("UInt16", 2)  # WH/BH specific
@@ -143,6 +146,9 @@ class DataFormat(Enum):
         return self in {
             DataFormat.Float16,
             DataFormat.Bfp8,
+            DataFormat.Bfp4,
+            DataFormat.Bfp2,
+            DataFormat.Lf8,
             DataFormat.MxFp4_2x_A,
         }
 
@@ -163,10 +169,10 @@ class DataFormat(Enum):
         num_exponents = 0
         if self in {DataFormat.Bfp8, DataFormat.Bfp8_b}:
             num_exponents = num_datums // 16
-        elif self in {DataFormat.Bfp4_b}:
+        elif self in {DataFormat.Bfp4_b, DataFormat.Bfp4}:
             num_exponents = num_datums // 16
             return (num_datums // 2) + num_exponents
-        elif self in {DataFormat.Bfp2_b}:
+        elif self in {DataFormat.Bfp2_b, DataFormat.Bfp2}:
             num_exponents = num_datums // 16
             return (num_datums // 4) + num_exponents
         elif self.is_mx_format():
@@ -222,7 +228,9 @@ class DataFormat(Enum):
         return self in {
             DataFormat.Bfp8,
             DataFormat.Bfp8_b,
+            DataFormat.Bfp4,
             DataFormat.Bfp4_b,
+            DataFormat.Bfp2,
             DataFormat.Bfp2_b,
         }
 
@@ -725,6 +733,9 @@ BLACKHOLE_DATA_FORMAT_ENUM_VALUES = {
     DataFormat.Int32: 8,
     DataFormat.UInt16: 9,
     DataFormat.Int8: 14,
+    DataFormat.Bfp4: 3,
+    DataFormat.Bfp2: 11,
+    DataFormat.Lf8: 10,
     DataFormat.UInt32: 24,
     DataFormat.Fp8_e4m3: 26,
     DataFormat.UInt8: 30,
