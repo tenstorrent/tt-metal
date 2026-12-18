@@ -141,12 +141,14 @@ void run() {
         index = index / 4 * 2 + index % 4;
     }
     for (uint32_t pass = 0; pass < (role == 0 ? 3 : 1); ++pass) {
-        const uint32_t stripes = pass == 0 ? 3 : 1;
         const uint32_t cols = (role == 0 ? shared_pairs : 1) * (pass == 0 ? 1 : 3);
         const uint32_t offset = pass == 2 ? 39 : 36 + pass;
         const uint32_t page = role == 24 ? 2048 : (role == 32 ? 1536 : (pass == 0 ? 2048 : (pass == 1 ? 8192 : 6144)));
         constexpr uint32_t half = role == 24 ? 64 : 32;
+#if defined(NEMO_SHARED_TILES) || !defined(NEMO_L1_PROJECTION)
+        const uint32_t stripes = pass == 0 ? 3 : 1;
         auto x = TensorAccessor(accessor, get_arg_val<uint32_t>(offset), stripes * 2048);
+#endif
         auto y = TensorAccessor(accessor, get_arg_val<uint32_t>(offset + 1), page);
         const uint32_t sem = pass == 0 ? 0 : (pass == 1 ? 4 : 6);
 #ifndef NEMO_SHORTCUT_PANELS

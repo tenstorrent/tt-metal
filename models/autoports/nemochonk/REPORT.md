@@ -1,4 +1,4 @@
-Current item: Test earlier shared score thresholds with the same recordings | Started 2026-12-18T10:40:38Z | Next: Qualify GPQA-10 geometry, assess asynchronous and multicast handoffs | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
+Current item: Check launch documentation against current defaults and remove unused DRAM accessor | Started 2026-12-18T10:42:05Z | Next: Qualify B1 prefix selection and timing | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1363,3 +1363,5 @@ Router quotient bound. B1 previously about 17 µs for selecting ten of 512 and c
 10:40 UTC. CPU test invocation from the checkout root initially included the separate SWE script as a module, which could not resolve swe_images. Reran 87/87 CPU adapter/serving/dispatch/generator tests with device imports blocked in python_env, and 7/7 eval/test_swe_images.py with the isolated SWE interpreter. The watchdog triggered at 10:40:22 on 1797590239 after 160 s of inactivity. This was the experimental posted mode.
 
 Earlier global histogram checkpoints, estimate 0.10 h. Move updates at 8192/32768/131072 to 6144/18432/61440 keys per shard. With synthetic page repetition to 524288, overflowing local lists drop 187→83, full sorts 26→13. About 30 µs/token exposed by fourth-checkpoint skew at 1M. Keep original K=2048, scoring tolerance, repair and TP topology. Compare bytes and profile under both schedules. See tt/dsa/README.md for host stress counts.
+
+10:42 UTC. 1797590239 exit -9, reset initiated at 10:40:32. Updated the README to match the 149 KiB configuration ring and selected vocabulary format. On the L1-only prompt projection, the unused input DRAM accessor produced 6 compiler warnings in 1797590112. Construct it only on the two branches using it. Estimate 0.03 h, no intended timing change. Run subsequent compiled prefill checks with the same thresholds.

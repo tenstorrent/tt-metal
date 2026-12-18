@@ -107,6 +107,11 @@ across both prefill and decode.
 
 ## Memory and request state
 
+The model stores the routed experts and vocabulary projection in
+BFP8_B. The output head accumulates in FP32. Paged KV and the recurrent
+state use independent storage. Request slots share physical KV pages
+only when the server can reuse a prefix with the matching recurrent state.
+
 | Option | Default | Meaning |
 | --- | ---: | --- |
 | `--users` | 16 | Concurrent slots, from 1 to 16 |
@@ -115,7 +120,7 @@ across both prefill and decode.
 | `--chunk` | 2,048 | Scheduler token budget per iteration |
 | `--trace-bytes` | automatic | 96,000,000 bytes per chip with packing, otherwise 64,000,000 |
 | `--pack-prefill` | automatic | Select four lanes or use 0 to force serial prefill |
-| `--ring-kib` | 133 | Kernel configuration ring size |
+| `--ring-kib` | 149 | Kernel configuration ring size |
 | `--prefix-slots` | 0 | Optional recurrent-state snapshots, up to 32 |
 
 With four or more users and prefix caching off, the server can share
