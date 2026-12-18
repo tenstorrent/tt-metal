@@ -50,8 +50,10 @@ class PrefixCache:
         self.free = list(range(store.capacity))
         self.slots = OrderedDict()
         self.latest = {}
-        # Pin a scheduled hit even while waiting for KV capacity, until its
-        # vLLM Request dies. Cancelled requests disappear automatically.
+        self.anchors = {}
+        self.secondary = set()
+        # Keep all scheduled hits pinned, even while waiting for KV
+        # capacity. Cancelled requests disappear automatically.
         self.pins = weakref.WeakKeyDictionary()
         self.restores = self.reused = self.saved = self.skipped = 0
 
@@ -81,7 +83,18 @@ class PrefixCache:
         if not key or key not in self.slots:
             # Rewriting vLLM's shared KV pages is never a safe recovery.
             raise RuntimeError("Cannot restore recurrent state for this cached token prefix")
-        self.store.copy(lane, self.slots[key], save=False)
+        slot = self.slots[key]
+        self.store.copy(lane, slot, save=False)
+        if self.generated:
+            # UniProc submits the restore synchronously on CQ0 before
+            # another request can be scheduled. A single owner is the
+            # unique reader. With multiple pins the runner cannot identify
+            # which request owns this lane, so retain them all.
+            readers = [ids for ids, pinned in self.pins.items() if pinned == slot]
+            if len(readers) == 1:
+                del self.pins[readers[0]]
+                self.secondary.discard(key)
+                self.latest[lane] = key
         self.slots.move_to_end(key)
         self.restores += 1
         self.reused += len(prefix)
@@ -92,27 +105,40 @@ class PrefixCache:
     def _reserve(self, lane):
         """A reserved slot is invisible to hits until the copy has an exact key."""
         pinned = set(self.pins.values())
-        owner = self.latest.pop(lane, None)
+        owner = self.latest.get(lane)
         if owner in self.slots and self.slots[owner] not in pinned:
-            return self.slots.pop(owner)
-        if self.free:
+            victim = owner
+        elif self.free:
             return self.free.pop()
-        oldest = next((k for k, v in self.slots.items() if v not in pinned), None)
-        if oldest is None:
-            self.skipped += 1
-            return None
-        # Remove a stale lane's ownership as well. A later insertion of
-        # the same key must never be evicted by its original writer.
-        for other in list(self.latest):
-            if self.latest[other] == oldest:
-                del self.latest[other]
-        return self.slots.pop(oldest)
+        else:
+            # First reclaim prompt anchors superseded by a generated
+            # state. When there is only one slot per user, trade our own
+            # prompt for the new page before evicting other users.
+            available = [key for key, slot in self.slots.items() if slot not in pinned]
+            if not available:
+                self.skipped += 1
+                return None
+            anchor = self.anchors.get(lane)
+            victim = next((key for key in available if key in self.secondary), None)
+            if victim is None:
+                victim = anchor if anchor in available else available[0]
+        # Purge stale ownership even when another user restored or
+        # republished an identical key.
+        self.secondary.discard(victim)
+        for owners in (self.latest, self.anchors):
+            for other in list(owners):
+                if owners[other] == victim:
+                    del owners[other]
+        return self.slots.pop(victim)
 
     def _publish(self, lane, slot, key):
         if key in self.slots:
             self.slots.move_to_end(key)
             self.free.append(slot)
             return False
+        anchor = self.anchors.pop(lane, None)
+        if anchor is not None:
+            self.secondary.add(anchor)
         self.slots[key] = slot
         self.latest[lane] = key
         self.saved += 1
@@ -132,7 +158,10 @@ class PrefixCache:
     def begin(self, lane, prompt):
         # A prompt anchor and one rolling generated page per live user
         # can coexist. At capacity, ordinary unpinned LRU entries yield.
+        anchor = self.latest.get(lane)
         self.release(lane)
+        if anchor is not None:
+            self.anchors[lane] = anchor
         self.histories[lane] = History(prompt)
 
     def _settle(self, lane, history):
@@ -173,3 +202,4 @@ class PrefixCache:
                 self.free.append(history.pending[0])
                 self.deferred_dropped += 1
         self.latest.pop(lane, None)
+        self.anchors.pop(lane, None)

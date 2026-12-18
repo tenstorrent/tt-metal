@@ -21,7 +21,7 @@ void kernel_main() {
     noc_async_read(w + get_arg_val<uint32_t>(4), get_write_ptr(19), 36 * 2048);
     noc_async_read_barrier();
     cb_push_back(19, 36);
-#else
+#elif defined(NEMO_L1_GATE)
     constexpr uint32_t input = 3;
 #endif
     uint32_t sync = 6;
@@ -39,13 +39,16 @@ void kernel_main() {
 #else
         constexpr uint32_t m = nominal;
 #endif
+#ifndef NEMO_GDP_K_BLOCK
+        // The blocked projections fetch both activation streams directly from L1.
         const uint32_t kgroups = pass ? groups : 1;
-        const uint32_t ngroups = pass ? 1 : groups;
         const uint32_t ktiles = pass ? k_down : 96;
-        const uint32_t cols = pass ? down : up;
         const uint32_t src_page = ktiles * 64 / kgroups;
-        const uint32_t dst_page = pass ? 6144 : proj_width * 2 / ngroups;
         const auto src = TensorAccessor(args, get_arg_val<uint32_t>(2 + pass * 2), src_page);
+#endif
+        const uint32_t ngroups = pass ? 1 : groups;
+        const uint32_t cols = pass ? down : up;
+        const uint32_t dst_page = pass ? 6144 : proj_width * 2 / ngroups;
         const auto dest = TensorAccessor(args, get_arg_val<uint32_t>(3 + pass * 2), dst_page);
         const uint32_t event = 1 + pass * 6;
 #ifdef NEMO_GDP_PANELS

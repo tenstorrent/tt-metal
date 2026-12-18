@@ -92,6 +92,7 @@ class Boundary:
         self.blocks = False
         self.rowwise = False
         self.helper_down = False
+        self.lagged_output = False
         assert self.entry or self.exit
         assert 0 < rows <= 1024
         self.senders = b.senders[:rows]
@@ -164,7 +165,8 @@ class Boundary:
                 core_ranges=grid,
                 compile_time_args=ct,
                 runtime_args=wts,
-                defines=[("NEMO_HELPER_DOWN", "1"), ("NEMO_PACK_STRIPES", "1")] if self.helper_down else [],
+                defines=([("NEMO_HELPER_DOWN", "1"), ("NEMO_PACK_STRIPES", "1")] if self.helper_down else [])
+                + ([("NEMO_LAGGED_OUTPUT", "1")] if self.lagged_output else []),
                 config=config,
             ),
         ]

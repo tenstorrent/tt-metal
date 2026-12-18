@@ -103,7 +103,7 @@ def run(mesh, layer, gold, w, rows, raw, group_rows):
     groups = ((counts + group_rows - 1) // group_rows).sum().item()
     floor = distinct * 2 * 768 * 1024 * 17 / 16 / 512000
     print(
-        f"{rows} rows, M{group_rows}, lead {Pipeline.ahead}, rotate {Pipeline.rotate}, issue {Pipeline.issue}, {distinct} experts, {groups} blocks, {floor:.3f} us weight floor, {elapsed:.3f} us traced",
+        f"{rows} rows, M{group_rows}, lead {Pipeline.ahead}, rotate {Pipeline.rotate}, issue {Pipeline.issue}, multicast {Pipeline.multicast}, {distinct} experts, {groups} blocks, {floor:.3f} us weight floor, {elapsed:.3f} us traced",
         flush=True,
     )
 
@@ -120,6 +120,7 @@ def main():
     p.add_argument("--ahead", nargs="+", type=int, default=[Pipeline.ahead])
     p.add_argument("--rotate", nargs="+", type=int, default=[Pipeline.rotate])
     p.add_argument("--issue", nargs="+", type=int, choices=(1, 2, 4), default=[Pipeline.issue])
+    p.add_argument("--multicast", nargs="+", type=int, choices=(0, 1), default=[0])
     a = p.parse_args()
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
@@ -134,7 +135,8 @@ def main():
         layer = MoE(mesh, ckpt, a.layer, a.cache)
         for rows in a.rows:
             prior = None
-            for group, lead, rotation, issue in product(a.groups, a.ahead, a.rotate, a.issue):
+            for group, lead, rotation, issue, multicast in product(a.groups, a.ahead, a.rotate, a.issue, a.multicast):
+                Pipeline.multicast = bool(multicast)
                 Pipeline.ahead, Pipeline.rotate, Pipeline.issue = lead, rotation, issue
                 actual = run(mesh, layer, gold, w, rows, lambda name: ckpt.raw(f"layers.{a.layer}." + name), group)
                 if prior is not None:

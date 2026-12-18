@@ -404,6 +404,7 @@ class ProjectionPair:
                 if helper_down:
                     helper_outputs = edge.helpers
                     edge.helper_down = True
+                    edge.lagged_output = bool(self.mode & 8192)
                     sync.link("down", helper_outputs, "publish", edge.senders, 2)
                 edge.row_offset = row_offset
                 edge.profile = self.profile

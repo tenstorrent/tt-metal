@@ -3,7 +3,7 @@
 
 // Both placements consume the same 64-row BF16 panels from the six scans.
 template <uint32_t input, uint32_t down, uint32_t chunk>
-ALWI void project_down(uint32_t rows) {
+ALWI void project_down(uint32_t rows, bool last = true) {
     constexpr uint32_t n = 2;
     reconfig_data_format<SrcOrder::Reverse>(input, 19);
 #ifdef NEMO_PACK_STRIPES
@@ -47,5 +47,7 @@ ALWI void project_down(uint32_t rows) {
 #ifdef NEMO_PACK_STRIPES
     pack_untilize_uninit(17);
 #endif
-    cb_pop_front(19, down * chunk);
+    if (last) {
+        cb_pop_front(19, down * chunk);
+    }
 }

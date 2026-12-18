@@ -14,7 +14,7 @@ constexpr uint32_t stride = (MOE_GROUP + 17) / 16 * 16;
 constexpr uint32_t bytes = MOE_GROUP * 64;
 constexpr uint32_t right = MOE_GROUP == 8 ? 256 : 512;
 constexpr bool rolling = MOE_GROUP > 8;
-constexpr uint32_t column_tiles = 196608 / bytes;
+constexpr uint32_t column_tiles = MOE_MCAST ? 16 : 196608 / bytes;
 constexpr uint32_t ahead = rolling ? MOE_AHEAD : 0;
 static_assert((ahead + 1) * burst <= column_tiles);
 constexpr uint32_t tile_offset(uint32_t g) { return (rolling ? g % column_tiles : g) * bytes; }
@@ -73,6 +73,12 @@ void kernel_main() {
 #else
     const uint32_t column = k == 32 ? get_write_ptr(23) : 0;
 #endif
+#if MOE_MCAST
+    // CB0 has a common static base, but the producer and consumers
+    // advance independent FIFO pointers after the initial load.
+    const uint32_t inputs = get_write_ptr(0);
+    static_assert(ahead == 2 && MOE_GROUP == 16 && MOE_ISSUE == 1);
+#endif
     auto reorder = [&](uint32_t start, uint32_t count) {
         for (uint32_t g = start; g < start + count; ++g) {
             auto entry = records + stride * (g + 1);
@@ -88,6 +94,20 @@ void kernel_main() {
             }
         }
         noc_async_read_barrier();
+#if MOE_MCAST
+        // start >= 8 is issued after all 32 up workers completed
+        // the W1 burst starting at start-8. All destinations are free.
+        const uint32_t lo = get_arg_val<uint32_t>(4);
+        const uint32_t hi = get_arg_val<uint32_t>(35);
+        const uint32_t a = noc_index == 0 ? lo : hi;
+        const uint32_t b = noc_index == 0 ? hi : lo;
+        for (uint32_t g = start; g < start + count; ++g) {
+            const uint32_t target = inputs + ((g % 8) * 24 + slot) * bytes;
+            auto packet = get_noc_multicast_addr(a >> 16, a & 65535, b >> 16, b & 65535, target);
+            noc_async_write_multicast(tiles + tile_offset(g), packet, bytes, 32);
+        }
+        noc_async_write_barrier();
+#endif
         publish();
     };
     if constexpr (k == 32) {
@@ -136,6 +156,12 @@ void kernel_main() {
             // The tail has no following writer and publishes only valid pages.
             cb_reserve_back(0, issue * k);
             const uint32_t chunk = count - i < issue ? count - i : issue;
+#if MOE_MCAST
+            if constexpr (k == 24) {
+                cb_push_back(0, k);
+                continue;
+            }
+#endif
             for (uint32_t j = 0; j < chunk; ++j) {
                 uint32_t dst = get_write_ptr(0) + j * k * bytes;
                 uint32_t offset = tiles + tile_offset(start + i + j);

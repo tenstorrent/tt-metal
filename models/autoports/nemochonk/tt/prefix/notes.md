@@ -106,8 +106,11 @@ The generated key never includes an unconsumed final token. Matching
 still requires vLLM's full KV hit, including its page checks.
 
 A lane normally retains the original prompt and a rolling generated state.
-A replacement reuses its unpinned prior slot. If necessary other unpinned
-entries are evicted in LRU order. When every slot is pinned or waiting on
+A replacement reuses its unpinned prior slot. After CQ0 has enqueued a
+restore, a single scheduled reader can drop its pin under the synchronous
+UniProc executor. Shared readers retain their pins independently. When
+generated snapshots are enabled, eviction first considers superseded
+prompt anchors, then the lane's own prompt, then unpinned LRU entries. When every slot is pinned or waiting on
 an ID, saving is skipped. No default flags changed. The CPU coverage
 includes delayed completion after preemption, host-forced overrides, lane
 remapping, full pin pressure, rolling eviction, aligned tails, last-page
@@ -139,12 +142,16 @@ simulation, independent of the device memory and timing measurements.
 | 1 | 16 | 108.375 | 430,944 | 447,872 | 0 |
 | 4 | 16 | 108.375 | 430,944 | 447,872 | 0 |
 | 8 | 16 | 108.375 | 430,944 | 447,872 | 0 |
-| 12 | 16 | 108.375 | 154,400 | 161,835 | 4,272 |
-| 16 | 16 | 108.375 | 16,128 | 18,816 | 12,240 |
+| 12 | 16 | 108.375 | 154,400 | 447,872 | 0 |
+| 16 | 16 | 108.375 | 16,128 | 447,872 | 0 |
 | 16 | 32 | 216.750 | 430,944 | 447,872 | 0 |
 
-Use at least two slots per simultaneous agent for this pattern, allowing
-one old pin while the next state is saved. The 5 GiB KV pressure gate
+Before retiring unique readers and adapting anchor eviction, 16 slots
+restored only 161,835 tokens per user at B12 and 18,816 at B16 in the
+generated case. After this change, one slot per user suffices for this
+trace, saving 108.375 MiB per chip at B16 over the prior 32-slot layout.
+The CPU suite also covers reversed arrivals, duplicate pins and anchor
+eviction. Estimated 0.1 agent hours, actual 0.06. The 5 GiB KV pressure gate
 still applies independently. A 16-user server at 819,200 compact slots
 offers a 51,200-token mean live history before preemptions. A 4-user
 server at 524,288 BF16 slots offers 131,072 tokens per user. Check the

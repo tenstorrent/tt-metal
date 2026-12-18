@@ -122,3 +122,63 @@ class TestGenerated(unittest.TestCase):
         self.assertEqual(cache.clip(history, 96), 32)
         self.assertEqual(cache.generated_saved, 3)
         self.assertEqual(cache.skipped, 0)
+
+    def test_independent_waiting_request_and_rolling_page_in_one_slot_per_user(self):
+        model, gen, cache, backend = setup(users=2, capacity=2, context=128)
+        ids = torch.arange(2 * 95).reshape(2, 95)
+        table = torch.arange(1, 9).reshape(2, 4)
+        prefill(model, ids[:, :50], table)
+        model.release_request(0)
+        model.release_request(1)
+        owners = [Tokens(row) for row in ids]
+        self.assertEqual([cache.clip(owner, 32) for owner in owners], [32, 32])
+        # The second request restores first. Keep the first pin while
+        # waiting for pages, even as the second user writes two snapshots.
+        token = prefill(model, ids[1:], table[1:], starts=[32]).argmax(-1)
+        self.assertIn(owners[0], cache.pins)
+        self.assertNotIn(owners[1], cache.pins)
+        expected = decode(model, token, [95], table[1:], blocking=True)
+        model.release_request(0)
+        continuation = torch.cat((ids[1], token.flatten(), expected.flatten()))
+        self.assertEqual(cache.clip(Tokens(continuation), 96), 96)
+        prefill(model, ids[:1], table[:1], starts=[32])
+        self.assertEqual(cache.clip(Tokens(continuation), 96), 96)
+        self.assertEqual(cache.clip(owners[0], 64), 64)
+        self.assertEqual(cache.skipped, 0)
+
+    def test_shared_slot_keeps_all_readers(self):
+        model, gen, cache, backend = setup(capacity=1)
+        ids = torch.arange(76)
+        table = torch.tensor([[1, 3, 2]])
+        prefill(model, ids[None, :50], table)
+        model.release_request(0)
+        first = Tokens(ids)
+        second = Tokens(ids)
+        self.assertEqual(cache.clip(first, 32), 32)
+        self.assertEqual(cache.clip(second, 32), 32)
+        expected = prefill(model, ids[None], table, starts=[32])
+        model.release_request(0)
+        self.assertEqual(len(cache.pins), 2)
+        self.assertEqual(cache.skipped, 1)
+        del first
+        result = prefill(model, ids[None], table, starts=[32])
+        self.assertTrue(torch.equal(expected, result))
+        self.assertEqual(len(cache.pins), 0)
+        self.assertEqual(cache.clip(second, 64), 64)
+        self.assertEqual(cache.skipped, 1)
+
+    def test_superseded_anchor_is_cheapest_victim(self):
+        _, _, cache, _ = setup(users=2, capacity=3, context=128)
+        ids = torch.arange(2 * 100).reshape(2, 100)
+        for lane in (0, 1):
+            cache.save(lane, ids[lane, :32])
+            cache.begin(lane, ids[lane, :63])
+        cache.consume(0, 63, int(ids[0, 63]), False)
+        # Touch the older anchor so ordinary LRU would evict user 1.
+        self.assertEqual(cache.clip(Tokens(ids[0]), 32), 32)
+        cache.consume(1, 63, int(ids[1, 63]), False)
+        for lane in (0, 1):
+            self.assertEqual(cache.clip(Tokens(ids[lane]), 64), 64)
+        self.assertEqual(cache.clip(Tokens(ids[0]), 32), 0)
+        self.assertEqual(cache.clip(Tokens(ids[1]), 32), 32)
+        self.assertEqual(cache.skipped, 0)

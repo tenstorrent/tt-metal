@@ -14,6 +14,7 @@ HERE = Path(__file__).resolve().parent
 
 class Pipeline:
     group_rows = 32
+    multicast = False
     ahead = 0
     rotate = 0
     issue = 1
@@ -25,6 +26,14 @@ def placement(mesh):
     groups = []
     banks = stream.bank_workers(mesh)
     for n in [4, 3, 4]:
+        if not groups and Pipeline.multicast:
+            # One rectangle for the 32 W1 workers. Order its endpoints as
+            # multicast corners. Neither fabric sender is a destination.
+            rect = [(x, y) for y in range(1, 9) for x in range(3, 7)]
+            assert set(rect) <= free
+            free.difference_update(rect)
+            groups.append([ttnn.CoreCoord(*xy) for xy in rect])
+            continue
         group = []
         for bank in banks:
             for _ in range(n):
@@ -53,6 +62,7 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
                 ("MOE_AHEAD", str(Pipeline.ahead)),
                 ("MOE_ROTATE", str(Pipeline.rotate)),
                 ("MOE_ISSUE", str(Pipeline.issue)),
+                ("MOE_MCAST", str(int(Pipeline.multicast))),
             ]
             if group_rows
             else []
@@ -68,6 +78,8 @@ def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
     assert 1 <= rows <= 2048
     m = group_rows or (8 if rows <= 256 else 16 if rows <= 512 else Pipeline.group_rows)
     assert m in (8, 16, 32)
+    if Pipeline.multicast:
+        assert m == 16 and Pipeline.ahead == 2 and Pipeline.issue == 1
     page = m * 64
     record = 32 * ((m + 17) // 16)
     streaming = m != 8
@@ -85,6 +97,10 @@ def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
     common = stream._BankStreamOp.__new__(stream._BankStreamOp)
     common.cores = workers
     cbs.append(raw(workers, 24, 32 * 16))
+    if Pipeline.multicast:
+        # Two bursts of four K24 input groups share the old tilizer.
+        # The raw W1 and reordered latent rings use separate, smaller CB16.
+        cbs.append(common._cb(16, BF16, page, 16, tiny=True, rows=m))
     if full:
         # Offload top-k onto otherwise idle expert weight readers.
         if full.parallel:
@@ -97,14 +113,21 @@ def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
                 core_ranges=workers,
                 format_descriptors=[
                     ttnn.CBFormatDescriptor(
-                        buffer_index=16, data_format=BF16, page_size=page, tile=ttnn.TileDescriptor(ttnn.Tile([m, 32]))
+                        buffer_index=0 if Pipeline.multicast else 16,
+                        data_format=BF16,
+                        page_size=page,
+                        tile=ttnn.TileDescriptor(ttnn.Tile([m, 32])),
                     ),
                     ttnn.CBFormatDescriptor(buffer_index=27, data_format=BF16, page_size=2048),
                 ],
             )
         )
     else:
-        cbs.append(common._cb(16, BF16, page, 196608 // page if streaming else groups, tiny=True, rows=m))
+        cbs.append(
+            common._cb(
+                0 if Pipeline.multicast else 16, BF16, page, 196608 // page if streaming else groups, tiny=True, rows=m
+            )
+        )
     kernels = [
         kernel(
             "plan.cpp",
@@ -127,7 +150,9 @@ def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
         cb = common._cb
         depth = 2 if full else 4
         assert depth % Pipeline.issue == 0
-        cbs.extend([cb(0, BF16, page, k * depth, tiny=True, rows=m), cb(1, ttnn.bfloat8_b, 1088, k * depth)])
+        if not Pipeline.multicast:
+            cbs.append(cb(0, BF16, page, k * depth, tiny=True, rows=m))
+        cbs.append(cb(1, ttnn.bfloat8_b, 1088, k * depth))
         if k == 32:
             if not full:
                 cbs.append(raw(cores, 23, rows * 64))
