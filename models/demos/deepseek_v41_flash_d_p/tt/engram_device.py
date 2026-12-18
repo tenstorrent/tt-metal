@@ -1686,7 +1686,11 @@ class EngramLookup:
                     if r2 != r:
                         d = r2 * C + c
                         peers[dirs[dest_sender[d]]].append(d)
-                max_peers = max(dest_sender.count(k) for k in range(len(dirs)))
+                assigned = [[d for d in range(n) if dest_sender[d] == k] for k in range(len(dirs))]
+                if self.split_sender:
+                    for destinations in assigned:
+                        destinations.sort(key=lambda d: ((d // C - r) % R, (d % C - c) % C))
+                max_peers = max(map(len, assigned))
                 prog = ttnn.ProgramDescriptor()
                 used = [hub] + hash_cores + conv_cores + send_cores[: len(dirs)]
                 all_crs = _crs(used)
@@ -1915,7 +1919,7 @@ class EngramLookup:
                 if self.split_sender:
                     rt = ttnn.RuntimeArgs()
                     for k, cc in enumerate(send_cores[: len(dirs)]):
-                        peers_for_reader = [d for d in range(n) if dest_sender[d] == k]
+                        peers_for_reader = assigned[k]
                         rt[cc.x][cc.y] = [
                             int(tabs[0].buffer_address()),
                             int(tabs[1].buffer_address()),
@@ -1952,7 +1956,7 @@ class EngramLookup:
                         1,
                         len(hash_xy),
                     ]
-                    mine = [d for d in range(n) if dest_sender[d] == k]
+                    mine = assigned[k]
                     if self.direct:
                         args.append(int(ttnn.get_global_semaphore_address(self.req_sem)))
                         if self.pipeline:
