@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // LM head worker dataflow (BRISC): ones tile, x multicast handshake, logits tiles out to DRAM, and an exact
-// per-row top-64 of this worker's columns (min-heap on order-preserving integer keys of the fp32 logits) written
+// per-row top-64 of this worker's columns (order-preserving integer keys of the fp32 logits: keys above the
+// running threshold are appended to a 128-entry buffer, which a quickselect cuts back to the 64 largest when full,
+// raising the threshold; a row of a tile is scanned only if the compute's row max can exceed it) written
 // as candidates: values [32, 2048] fp32 and labels (chip-local vocab ids) [32, 2048] uint32 per chip, this worker
 // owning columns [64*w, 64*w + 64). The logits tensor has 32x32 fp32 tiles; a [TH, 32] tile (faces 0, 1) is its
 // first TH*128 bytes for TH = 16 or 32.
@@ -27,24 +29,55 @@ constexpr uint32_t K = 64;
 static inline uint32_t key_of(uint32_t f) { return (f & 0x80000000u) ? ~f : (f | 0x80000000u); }
 static inline uint32_t f_of(uint32_t k) { return (k & 0x80000000u) ? (k & 0x7fffffffu) : ~k; }
 
-static inline void heap_replace_root(uint32_t* key, uint32_t* id, uint32_t k, uint32_t v) {
-    uint32_t i = 0;
-    while (true) {
-        uint32_t l = 2 * i + 1;
-        if (l >= K) {
-            break;
+constexpr uint32_t CAP = 2 * K;  // per-user candidate buffer
+
+// Reorder k/v[0, n) so that [0, m) holds the m largest keys (3-way quickselect, median-of-3 pivot).
+static void select_top(uint32_t* k, uint32_t* v, uint32_t n, uint32_t m) {
+    uint32_t lo = 0, hi = n;
+    while (hi - lo > 1) {
+        const uint32_t a = k[lo], b = k[lo + (hi - lo) / 2], c = k[hi - 1];
+        const uint32_t mn = a < b ? a : b, mxab = a < b ? b : a;
+        const uint32_t p = mxab < c ? mxab : (mn > c ? mn : c);  // median of a, b, c
+        uint32_t lt = lo, i = lo, gt = hi;                       // [lo, lt) > p, [lt, i) == p, [gt, hi) < p
+        while (i < gt) {
+            const uint32_t x = k[i];
+            if (x > p) {
+                const uint32_t t = v[i];
+                k[i] = k[lt];
+                v[i] = v[lt];
+                k[lt] = x;
+                v[lt] = t;
+                ++lt;
+                ++i;
+            } else if (x < p) {
+                --gt;
+                const uint32_t t = v[i];
+                k[i] = k[gt];
+                v[i] = v[gt];
+                k[gt] = x;
+                v[gt] = t;
+            } else {
+                ++i;
+            }
         }
-        uint32_t r = l + 1;
-        uint32_t m = (r < K && key[r] < key[l]) ? r : l;
-        if (key[m] >= k) {
-            break;
+        if (m < lt) {
+            hi = lt;
+        } else if (m <= gt) {
+            return;
+        } else {
+            lo = gt;
         }
-        key[i] = key[m];
-        id[i] = id[m];
-        i = m;
     }
-    key[i] = k;
-    id[i] = v;
+}
+
+// Keep the K largest of a full buffer; returns the new threshold (the K-th largest key).
+static uint32_t compact(uint32_t* k, uint32_t* v, uint32_t n) {
+    select_top(k, v, n, K);
+    uint32_t t = k[0];
+    for (uint32_t i = 1; i < K; ++i) {
+        t = k[i] < t ? k[i] : t;
+    }
+    return t;
 }
 
 void kernel_main() {
@@ -70,14 +103,15 @@ void kernel_main() {
     }
     cb_push_back(cb_ones, 1);
 
-    // heaps: B x K keys, B x K ids; then 4 output tiles (2 values, 2 labels)
+    // candidate buffers: B x CAP keys, B x CAP ids; then 2 output tiles (values, labels)
     cb_reserve_back(cb_heap, 1);
     uint32_t* const hkey = reinterpret_cast<uint32_t*>(get_write_ptr(cb_heap));
-    uint32_t* const hid = hkey + B * K;
-    uint32_t* const otile = hid + B * K;  // 16 B aligned: B*K*8 bytes before it
-    for (uint32_t i = 0; i < B * K; ++i) {
-        hkey[i] = 0;  // below every real key
-        hid[i] = 0;
+    uint32_t* const hid = hkey + B * CAP;
+    uint32_t* const otile = hid + B * CAP;  // 16 B aligned: B*CAP*8 bytes before it
+    uint32_t thr[B], cnt[B];
+    for (uint32_t b = 0; b < B; ++b) {
+        thr[b] = 0;  // key 0 is below every real key: everything enters until the first cut
+        cnt[b] = 0;
     }
 
     cb_reserve_back(cb_x, KTX);
@@ -90,36 +124,44 @@ void kernel_main() {
         const uint32_t* mx = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_mx));  // row b's max at [b * 16]
         noc_async_write(src, lg.get_noc_addr(tile0 + n), T32);
         invalidate_l1_cache();
-        const uint32_t* t = reinterpret_cast<const uint32_t*>(src);
+        const uint32_t* t32p = reinterpret_cast<const uint32_t*>(src);
         const uint32_t vbase = (tile0 + n) * 32;
         for (uint32_t b = 0; b < B; ++b) {
-            uint32_t* key = hkey + b * K;
-            uint32_t* id = hid + b * K;
-            uint32_t thr = key[0];
-            if (thr & 0x80000000u) {
-                // positive threshold (fp32 bits tf). mx is this row's max from the FPU reduce, at bf16 precision
-                // (measured; within 1 << 16 of the true max's bits): a negative mx, or mx + 2 bf16 ulps <= tf,
-                // means no value of the row exceeds thr
-                const uint32_t tf = thr & 0x7fffffffu;
-                const uint32_t m = mx[b * 16];
-                if ((m & 0x80000000u) || m + (1u << 17) <= tf) {
-                    continue;
-                }
+            // mx: the row's max from the FPU reduce at bf16 precision (measured; within 1 << 16 of the true max's
+            // bits, so within 1 << 16 in key space): skip the row when its key + 2 bf16 ulps <= thr
+            const uint32_t km = key_of(mx[b * 16]);
+            uint32_t t = thr[b];
+            if (km <= 0xffffffffu - (1u << 17) && km + (1u << 17) <= t) {
+                continue;
             }
+            uint32_t* key = hkey + b * CAP;
+            uint32_t* id = hid + b * CAP;
+            uint32_t c = cnt[b];
             for (uint32_t face = 0; face < 2; ++face) {
-                const uint32_t* row = t + face * TH * 16 + b * 16;
-                for (uint32_t c = 0; c < 16; ++c) {
-                    const uint32_t k = key_of(row[c]);
-                    if (k > thr) {
-                        heap_replace_root(key, id, k, vbase + face * 16 + c);
-                        thr = key[0];
+                const uint32_t* row = t32p + face * TH * 16 + b * 16;
+                for (uint32_t j = 0; j < 16; ++j) {
+                    const uint32_t k = key_of(row[j]);
+                    if (k > t) {
+                        key[c] = k;
+                        id[c] = vbase + face * 16 + j;
+                        if (++c == CAP) {
+                            t = compact(key, id, CAP);
+                            c = K;
+                        }
                     }
                 }
             }
+            thr[b] = t;
+            cnt[b] = c;
         }
         noc_async_writes_flushed();
         cb_pop_front(cb_lg, 1);
         cb_pop_front(cb_mx, 1);
+    }
+    for (uint32_t b = 0; b < B; ++b) {
+        if (cnt[b] > K) {
+            compact(hkey + b * CAP, hid + b * CAP, cnt[b]);
+        }
     }
     // candidates: two 32x32 tiles per tensor; element (row b, col j) of a tile at face (b/16)*2 + j/16
     for (uint32_t q = 0; q < 2; ++q) {
@@ -133,8 +175,8 @@ void kernel_main() {
             for (uint32_t j = 0; j < 32; ++j) {
                 const uint32_t s = q * 32 + j;
                 const uint32_t e = ((b >> 4) * 2 + (j >> 4)) * 256 + (b & 15) * 16 + (j & 15);
-                tv[e] = f_of(hkey[b * K + s]);
-                tl[e] = hid[b * K + s];
+                tv[e] = f_of(hkey[b * CAP + s]);
+                tl[e] = hid[b * CAP + s];
             }
         }
         noc_async_write(reinterpret_cast<uint32_t>(tv), cv.get_noc_addr(wslot * 2 + q), 4096);

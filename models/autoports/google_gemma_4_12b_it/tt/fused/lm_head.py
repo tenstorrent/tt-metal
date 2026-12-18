@@ -195,7 +195,7 @@ def build_lm_program(
         _cbd(CB_ONES, ttnn.bfloat16, 2048, 1, wk),
         _cbd(CB_RINV, ttnn.float32, T32, 1, wk, tt),
         _cbd(CB_LG, ttnn.float32, T32, 8, wk, tt),
-        _cbd(CB_HEAP, ttnn.float32, B * 64 * 8 + 2 * 4096, 1, wk),
+        _cbd(CB_HEAP, ttnn.float32, B * 128 * 8 + 2 * 4096, 1, wk),
         _cbd(CB_PART, ttnn.float32, T32, KTX // CH, wk, tt),
         _cbd(CB_LGI, ttnn.float32, T32, 1, wk, tt),
         _cbd(CB_MX, ttnn.float32, T32, 8, wk, tt),
