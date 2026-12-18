@@ -17,7 +17,7 @@ from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import ckpt
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused import mesh as fmesh
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.hub import D, HubPlan, ResidualState
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.moe_ffn import rect_of
-from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.mqa_block import MqaMixer, mqa_const
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.mqa_block import MQA_ROWS, MqaMixer, MqaMixerFused, mqa_const
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.resident import Landings
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.streamer import (
     GAIN_TOL, dram_bank_cores, gain, round_srcb)
@@ -40,6 +40,7 @@ def main():
     ap.add_argument("--block", type=int, default=3)
     ap.add_argument("--t", type=int, default=300, help="cached positions of user 0 (user u: t + 37 u); < 2047")
     ap.add_argument("--inactive", type=int, default=1, help="inactive row (pos -1) when B > it; -1 none")
+    ap.add_argument("--fused", type=int, default=0, help="1: MqaMixerFused (one program, MQA role)")
     a = ap.parse_args()
     B = a.batch
     blk = ckpt.blocks()[a.block]
@@ -89,6 +90,8 @@ def main():
         grid = mesh.compute_with_storage_grid_size()
         placement = dram_bank_cores(mesh, 4)
         taken = {(c.x, c.y) for _, c in placement}
+        if a.fused:  # the MQA role's rows
+            taken |= {(x, y) for y in MQA_ROWS for x in range(grid.x)}
         free = {(x, y) for y in range(grid.y) for x in range(grid.x)} - taken
         H = 3 if B <= 8 else 12
         hub = [ttnn.CoreCoord(x, y) for x, y in rect_of(free, H, grid)]
@@ -112,7 +115,9 @@ def main():
                   pos=rm((1, 32), ttnn.int32, data=pos32), pt=rm((B, npt), ttnn.int32, data=ptm),
                   out=rm((B, 1024 * TP), ttnn.bfloat16, True), const=mqa_const(mesh))
         t0 = time.time()
-        mx = MqaMixer(mesh, state, land, cache, W, pw, io, max_ctx=npt * BS, gamma=gamma, read_logits=rl.tolist(),
+        Mx = MqaMixerFused if a.fused else MqaMixer
+        args_ = (W, io) if a.fused else (W, pw, io)
+        mx = Mx(mesh, state, land, cache, *args_, max_ctx=npt * BS, gamma=gamma, read_logits=rl.tolist(),
                       placement=placement, ccl_core=ccl, relay_core=relay, parity=0, head="first")
         print(f"RES build {time.time() - t0:.1f}s; streamed MB/chip {mx.floor_bytes / 1e6:.2f}", flush=True)
         kv_before = [ttnn.to_torch(x).clone() for x in ttnn.get_device_tensors(cache.kv)]
@@ -132,7 +137,8 @@ def main():
         ok_all = changed == sum(active)
         def dev_rows(t):  # [B, n] per chip -> list
             return [ttnn.to_torch(x).double() for x in ttnn.get_device_tensors(t)]
-        hd, qd, kvd, od = dev_rows(mx.h_rm), dev_rows(io["q"]), dev_rows(io["kvnew"]), dev_rows(io["out"])
+        if not a.fused:
+            hd, qd, kvd, od = dev_rows(mx.h_rm), dev_rows(io["q"]), dev_rows(io["kvnew"]), dev_rows(io["out"])
         o_model = {}
         y_q = torch.zeros(B, D, dtype=torch.float64)
         y_f = torch.zeros(B, D, dtype=torch.float64)
@@ -155,7 +161,7 @@ def main():
                     o = round_srcb(bf(o).float()).double()
                 y[u] = o @ Wo_[:, :nh * 256].T
         for u in range(B):
-            if not active[u]:
+            if not active[u] or a.fused:
                 continue
             Q, Kn, Vn, o = o_model[u]
             for chip in range(TP):
@@ -169,7 +175,7 @@ def main():
         # P3 alone: wo applied to the device's attention output (1+6-rounded as the relay does)
         y_do = torch.zeros(B, D, dtype=torch.float64)
         for u in range(B):
-            if active[u]:
+            if active[u] and not a.fused:
                 od_all = torch.cat([od[c][u] for c in range(TP)])
                 y_do[u] = round_srcb(od_all.float()).double() @ Wo[:, :nh * 256].T
                 hg = [gain(od_all[256 * k:256 * k + 256][None], o_model[u][3][256 * k:256 * k + 256][None])
@@ -178,8 +184,9 @@ def main():
         for chip in range(TP):
             zd = read_z(state, 0, chip).double()
             act_ = torch.tensor(active)
-            print(f"DIAG chip{chip} P3 alone: y vs wo(device o) pcc {pcc(zd[act_], y_do[act_]):.6f} "
-                  f"gain {gain(zd[act_], y_do[act_]):.5f}", flush=True)
+            if not a.fused:
+                print(f"DIAG chip{chip} P3 alone: y vs wo(device o) pcc {pcc(zd[act_], y_do[act_]):.6f} "
+                      f"gain {gain(zd[act_], y_do[act_]):.5f}", flush=True)
             act = torch.tensor(active)
             g_q, g_f = gain(zd[act], y_q[act]), gain(zd[act], y_f[act])
             ok = pcc(zd[act], y_q[act]) > 0.999 and abs(g_q - 1) <= GAIN_TOL
@@ -188,7 +195,7 @@ def main():
                   f"rel err {float((zd[act] - y_q[act]).norm() / y_q[act].norm()):.3e} gain(dev) {g_q:.5f} "
                   f"gain(fp32) {g_f:.5f} {'PASS' if ok else 'FAIL'}", flush=True)
         print(f"RES mqa_block {'PASS' if ok_all else 'FAIL'}", flush=True)
-        summarize_trace(mx.p1, None)
+        summarize_trace(mx.prog if a.fused else mx.p1, None)
         # timing (the pieces back to back, synced)
         for _ in range(2):
             mx.run()

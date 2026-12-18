@@ -263,3 +263,194 @@ class MqaMixer:
         self._glue()
         self.stage.run()
         self.p3.run(descriptor=self._d3)
+
+
+MQA_ROWS = (2, 5, 8)  # core rows the MQA role takes in the decode layout (free of streamers on this grid)
+
+
+def mqa_role_cores(mesh):
+    """The MQA role's 32 worker cores (rows 2, 5, 8; MQA agent's line_rects order) and its CCL core."""
+    g = mesh.compute_with_storage_grid_size()
+    cores = [(x, y) for y in MQA_ROWS for x in range(g.x)]
+    return cores[:32], cores[32]
+
+
+def _rect_dests(mesh, rects, addr, sem):
+    """One multicast Dest per logical rectangle (x0, y0, x1, y1)."""
+    out = []
+    for x0, y0, x1, y1 in rects:
+        a = noc_xy(mesh, ttnn.CoreCoord(x0, y0))
+        b = noc_xy(mesh, ttnn.CoreCoord(x1, y1))
+        lo, hi = (min(a[0], b[0]), min(a[1], b[1])), (max(a[0], b[0]), max(a[1], b[1]))
+        n = (x1 - x0 + 1) * (y1 - y0 + 1)
+        out.append(Dest(1 if n > 1 else 0, *lo, *hi, addr, sem, n, 0, 0, 0, 0))
+    return out
+
+
+class MqaMixerFused:
+    """The MQA mixer sublayer as ONE program: hub [head write] + read -> relay -> grid (h) -> streamers: job idx
+    (qi_raw | ki_raw | wi, fp32) then job qkv (q of this chip's 4 heads | K | V, bf16), each core's tiles unicast into
+    the relay's copy of the landing; the relay multicasts mqa_idx, then mqa_qkv, to the MQA role's 3 core rows; the
+    MQA role (tt/mqa/decode.py, landing mode) writes the attention rows into the relay's mqa_o landing (B increments);
+    the relay multicasts mqa_o -> streamers job wo -> z[parity] + CCL (the next program's head writes it)."""
+
+    def __init__(self, mesh, state: ResidualState, landings, cache, w, io, *, max_ctx, gamma, read_logits, placement,
+                 ccl_core, relay_core, parity=0, head="first", block_tiles=8, ring_blocks=16, weight_tensor=None,
+                 cache_name=None, ring_tensor=None, trace=True):
+        from ..mqa import decode as MD
+        from .resident import grid_cores
+        from .streamer import EPI_RNE16
+
+        self.mesh, self.state = mesh, state
+        p = self.plan = state.plan
+        B, R, RT, H = p.B, p.R, p.RT, p.H
+        TP = int(mesh.shape[1])
+        scores = [c for _, c in placement]
+        S = len(scores)
+        tb = tile_bytes(ttnn.bfloat16, R)
+        tb32 = tile_bytes(ttnn.float32, R)
+        grid = grid_cores(mesh)
+        gx0, gy0 = noc_xy(mesh, grid[0])
+        gx1, gy1 = noc_xy(mesh, grid[-1])
+        self.prog = prog = FusedProgram(mesh, f"mqa_mixer.p{parity}")
+        if head == "first":
+            hub = Hub(prog, state, gamma=gamma, read_logits=read_logits, parity=parity, head_write=False,
+                      tail_write=False)
+            hub.zcount = [0] * H
+        else:
+            hub = Hub(prog, state, gamma=gamma, read_logits=read_logits, write_logits=list(head[0]),
+                      retention_logits=list(head[1]), parity=parity, head_write=True, tail_write=False)
+            hub.zcount = list(head[2]) if head[2] is not None else [0] * H
+        self.hub = hub
+        mcores, mccl = mqa_role_cores(mesh)
+        mq = [ttnn.CoreCoord(x, y) for x, y in mcores]
+        taken = {(c.x, c.y) for c in scores + list(p.cores) + [relay_core, ccl_core]}
+        assert not taken & (set(mcores) | {mccl}), "MQA role rows overlap the streamers / hub / relay / CCL"
+        rects_u = MD.line_rects(B, mcores, 32)
+        rows = sorted({y for x, y in mcores})
+        row_rects = [(min(x for x, y in mcores if y == r), r, max(x for x, y in mcores if y == r), r) for r in rows]
+
+        L_act = landings.get("act", D // 32)
+        L_idx = landings.get("mqa_idx", 21, ttnn.float32)
+        L_qkv = landings.get("mqa_qkv", 48)
+        L_o = landings.get("mqa_o", 32)
+        a_act, a_idx, a_qkv, a_o = (t.buffer_address() for t in (L_act, L_idx, L_qkv, L_o))
+        s_act = prog.sem("act", grid)  # h on every core (streamers, MQA role)
+        s_o = prog.sem("o", grid)  # the attention rows on the streamers
+        s_relay_act = prog.sem("relay_act", [relay_core])
+        s_relay = prog.sem("relay", [relay_core])  # cumulative: idx entries, then qkv entries
+        s_out = prog.sem("mqa_out", [relay_core])  # B increments from the MQA role
+        s_lidx = prog.sem("lidx", mq)
+        s_lqkv = prog.sem("lqkv", mq)
+        rx, ry = noc_xy(mesh, relay_core)
+
+        # ---- streamers: idx job then qkv job (same activation), then wo
+        act = prog.cb("act", scores, ttnn.bfloat16, RT * (D // 32), tile=(R, 32), tensor=L_act)
+        o_in = prog.cb("o_in", scores, ttnn.bfloat16, RT * 32, tile=(R, 32), tensor=L_o)
+        out32 = prog.cb("out32", scores, ttnn.float32, 2 * RT * 2, tile=(R, 32))
+        out16 = prog.cb("out16", scores, ttnn.bfloat16, 2 * RT * 2, tile=(R, 32))
+        wqi, self.wqi_dep = qi_weight(w)
+        wwp = torch.zeros(32, D)
+        wwp[:I_H] = w["i_ww"] * W_SCALE
+        w_idx = torch.cat([wqi, w["i_wk"].float(), wwp])  # [672, 3072]: 21 tiles
+        w_qkv = [torch.cat([w["wq"][c * 1024:(c + 1) * 1024], w["wk"], w["wv"]]).float() for c in range(TP)]  # 48
+        st = self.streamers = Streamers(prog, "mqa", placement, rows=R, row_tiles=RT, block_tiles=block_tiles,
+                                        ring_blocks=ring_blocks, ring_tensor=ring_tensor)
+        entries = []
+        nxt = 0
+        for k, (name, wt, nt, ldaddr, ntl, ttb, out_cb, epi) in enumerate(
+                [("idx", w_idx, 21, a_idx, 21, tb32, out32, 0), ("qkv", w_qkv, 48, a_qkv, 48, tb, out16, EPI_RNE16)]):
+            split = [0] * S
+            for t in range(nt):
+                split[(nxt + t) % S] += 1
+            nxt += nt
+            n0 = [sum(split[:i]) for i in range(S)]
+            entries.append(sum(1 for v in split if v))
+
+            def dests(chip, ci, core, split=split, n0=n0, ldaddr=ldaddr, ntl=ntl, ttb=ttb):
+                if not split[ci]:
+                    return []
+                return [Dest(0, rx, ry, rx, ry, ldaddr + n0[ci] * ttb, s_relay, 1, 0, 0, split[ci], ntl * ttb)]
+
+            st.add_job(Job(name, wt, act, s_act if k == 0 else NO_SEM, 1 if k == 0 else 0, out_cb, epi=epi,
+                           dests=dests, split=split, pop_act=(k == 1)))
+        n_idx, n_qkv = entries
+
+        # wo: [3072, 1024] per chip -> z[parity] slots + CCL
+        cc = self.ccl = LineAllGather(prog, ccl_core, hub)
+        wo_c = [w["wo"][:, c * 1024:(c + 1) * 1024].contiguous() for c in range(TP)]
+        nz = D // 32
+        base, extra = divmod(nz, S)
+        split_z = [base + (1 if i < extra else 0) for i in range(S)]
+        n0z = [sum(split_z[:i]) for i in range(S)]
+        PH = p.rtiles_per_hub
+        hx = [noc_xy(mesh, c) for c in p.cores]
+        cx = noc_xy(mesh, ccl_core)
+
+        def zsplit(ci):
+            lo0, hi0 = n0z[ci], n0z[ci] + split_z[ci]
+            for h in range(H):
+                lo, hi = max(lo0, h * PH), min(hi0, (h + 1) * PH)
+                if lo < hi:
+                    yield h, lo, hi, lo0
+
+        local_entries = [0] * H
+        ccl_entries = 0
+        for ci in range(S):
+            for h, *_ in zsplit(ci):
+                local_entries[h] += 1
+                ccl_entries += 1
+
+        def d_z(chip, ci, core):
+            out = []
+            for h, lo, hi, lo0 in zsplit(ci):
+                m = lo - h * PH
+                out.append(Dest(0, *hx[h], *hx[h], hub.z_slot_addr(chip[1]) + m * tb32, hub.zsem, 1, 0, lo - lo0,
+                                hi - lo, p.F * 4096))
+                out.append(Dest(0, *cx, *cx, cc.buf_addr(h) + m * tb32, cc.sem, 1, 0, lo - lo0, hi - lo, p.F * 4096))
+            return out
+
+        st.add_job(Job("wo", wo_c, o_in, s_o, 1, out32, dests=d_z, split=split_z))
+
+        # ---- relay: h -> grid; idx -> MQA rows; qkv -> MQA rows; attention rows -> grid
+        wait_act = hub.act_via_relay(relay_core, lambda off: a_act + off, s_relay_act)
+        g_dest = lambda addr, sem: Dest(1, gx0, gy0, gx1, gy1, addr, sem, len(grid), 1, 0, 0, 0)  # noqa: E731
+        d_idx = _rect_dests(mesh, row_rects, a_idx, s_lidx)
+        d_qkv = _rect_dests(mesh, row_rects, a_qkv, s_lqkv)
+        relay_args = [4]
+        relay_args += wait_act + [a_act, 1, RT * (D // 32) * tb, 1] + g_dest(a_act, s_act).words()
+        relay_args += [s_relay, n_idx, a_idx, 1, RT * 21 * tb32, len(d_idx)] + [x for d in d_idx for x in d.words()]
+        relay_args += ([s_relay, n_idx + n_qkv, a_qkv, 1, RT * 48 * tb, len(d_qkv)]
+                       + [x for d in d_qkv for x in d.words()])
+        relay_args += [s_out, B, a_o, 1, RT * 32 * tb, 1] + g_dest(a_o, s_o).words()
+        prog.add_role(Role("relay", f"{KERNEL_DIR}/feeder_role.cpp", {}, [Variant([relay_core])],
+                           per_core={"brisc": lambda chip, c: relay_args, "ncrisc": lambda chip, c: [0]}))
+
+        # ---- the MQA role
+        self.stage = MD.MQADecode(
+            mesh, cache, B, max_ctx, rects=rects_u, ccl_core=ttnn.CoreCoord(*mccl), prog=prog,
+            land=dict(act=(a_act, s_act, 1), idx=(a_idx, s_lidx, 1), qkv=(a_qkv, s_lqkv, 1),
+                      out=(a_o, s_out, (relay_core.x, relay_core.y))),
+            ln=MD.ln_consts(w, wqi=self.wqi_dep), io=io)
+        self.extra = list(self.stage.extra) + [L_act, L_idx, L_qkv, L_o]
+
+        if weight_tensor is not None:
+            st.weight_tensor, st.core_offset = weight_tensor
+            prog.io_tensors.append(st.weight_tensor)
+        else:
+            st.build_weights(cache_name)
+        self.weights = (st.weight_tensor, st.core_offset)
+        st.role()
+        hub.role()
+        cc.ready_count = ccl_entries
+        cc.role()
+        if trace:
+            prog.enable_trace()
+        self.zcount_out = [local_entries[h] + (TP - 1) * cc.packets_per_hub() for h in range(H)]
+        self.floor_bytes = st.weight_bytes_per_chip()
+        self._d = None
+
+    def run(self, **kw):
+        if self._d is None:
+            self._d = self.prog.descriptor()
+        return self.prog.run(self.extra, descriptor=self._d)
