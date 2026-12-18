@@ -13572,6 +13572,10 @@ ABBA off / on with "2"; `r2d6/vcchg.py` lists the 830 cells each value changes: 
   bf8 P in place) and q27_down_p4k prep 1.20 (500.4 -> 600.3 us, both arms): more reasons for the transposed in-place
   scope. Race (p_race_r2d6.py, 100k producer calls, both consumer NoCs, comparator check 1): clean on Galaxy (the hooked
   transposed R) and on QB2 (the hooked P pick).
+  QB2 race of the transposed in-place program under the default "4" (exabox 295204, p03t06, tree c8806ee04af: dt_dn
+  in place R 3/7/16, AMM_IN1_VCMAP 21760, and its prepared twin): 100k producer calls each, 0 bad words on both consumer
+  NoCs, comparator check 1 (294968 before it failed at ttnn.open_device, the fabric topology mapper on that node: not
+  the op).
 
 
 **A forced gather plan that cannot be built is refused at planning.** `plan="gather:P=2"` keeps the planner's cs, so on
@@ -16626,9 +16630,25 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   whether a NoC0 crossing-free map can help untransposed readers (dt_up bf16 untransposed measured 1.009 with "3").
 - **R2D6-2 (§2.67): OWL1's in-place writes.** Price the L1-sharded output writes with l1_wormhole over writer groups
   released at their own rows' last-block start (the R2D-1 per-row lag), not from one c_last; then re-run OWL1's moves.
+  R2D6 device (OWL1 + I0RT + GPROG vs the default): QB2 292220 every move <= old (bs_cm_m1024 prep 0.963-0.969,
+  bs_rm_m1024 in place 0.962-0.966 / prep 0.992-0.996 on d0-d3, ws_p512 0.865 / 0.985); Galaxy 292363 ws_p512 in place
+  0.967, bs_cm_m256 prep ibw 8 -> 16 1.001 (a repeat decides tie vs the clock-solve move). Held: without BANDS_GPROG,
+  OWL1 moves bs_cm_m256 prep to GATHER P 2 (11 % slower), and GPROG fails (Galaxy 16, QB2 11 cells: P 2's own miss,
+  R2D5-2). OWL1 lands after P 2 is priced and GPROG passes.
 - **R2D5-2 (§2.66): GATHER P = 2 priced 6-14 % light.** On every measured cell (291749 GSND ABBA, 1.35 GHz), weight /
   compute bound in the model. It holds BANDS_GPROG (which prices P 1 right and so moves picks to P 2) and BANDS_GSND. Next:
   zones of a P 2 plan (2880 x 4096 M 128 bs in place) against its P 1 cs 2 twin.
+  R2D6 (zones, QB2 292220 p03t06, 2880 x 4096 M 128 bs in place, gather:P=2,cs=1 vs P=1,cs=2; `r2d6/zp2.py`, the
+  WDBG print of the weight chains in a debug copy): P 1 cs 2 is activation-bound (compute's C_W0 waits 23.8 k cycles of
+  45.5 k, as priced: act_end 34.6 us); P 2 is weight-bound on every core (C_W1 waits median 15.8 k of a 37.5 k compute
+  span), kernel end 49.1 k vs 43.5 k priced. The model prices P 2's forwarding (resident rings, slots = NB: no credit
+  coupling; 32 readers forwarding to one partner each, rounds of Gw = 3 blocks): the reader classes' last forward ends
+  31.0-36.8 k and the partners' availability 31.1-37.6 k, against measured readers' W_READ end median 39.1 k (max 47.8 k)
+  and partners' W_PART median 40.2 k (max 49.0 k). So the miss is (i) the forward rounds ~7 % light on the median and
+  (ii) one outlier pair: readers (11, 3) / (11, 4) (the column east of the DRAM column; requests to the west doors wrap
+  through column 0 on NoC0) with partners (11, 8) / (11, 9), +12 k. Compute per block is as priced (627 vs 608 cycles);
+  the output writes end with compute. Next: the forward round's per-round RISC / ack terms against measured round
+  times (a per-round zone), and the x 11 readers' request routes (door crossings under the program's door_vcs).
 - **PIN-1 (2026-12-17, §2.47): microsecond latencies with an AICLK mechanism.** L_L1_US, L_PAGE_DRAM(_US), L_PAGE_L1,
   L_RD_IN1, L_WR_US, L_NOC_US, ROWS_FIXED_US, the launch floors (DISP_E / DISP_CB, FLOOR_A / B, OVH_A / B),
   XRD_LOOP_US, CONV_FIXED_US were measured at ~1.35 GHz and are priced as fixed times; NoC hops, L1 access, the
