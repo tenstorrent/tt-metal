@@ -24,7 +24,12 @@ h all-gather ring depth) can be set before including it; it still defaults to 4.
    fabric link 0 and BRISC sends 32..63 over link 1, into the other chip's HC core j receive slot rb + 2048*par, with a
    fused atomic increment of global semaphore par. The receiver waits for at least 1, then **decrements** it (no
    reset), and copies rb into cb_rr. Parity defaults to 1 (attention uses 0); the test alternates parities.
-6. **Combine**: hout_s = x_s + (yp + rr) * inj_s, written by HC core j to hout pages s*64+j.
+6. **Combine (exact fp32, SFPU)**: the hyper state hin/hout is fp32 TILE [64, 8192] sharded (per chip [32, 8192]).
+   HC core j reads its 4 x tiles as fp32 into cb_x, which feeds the mix (FPU, tf32 inputs). NCRISC also copies them
+   (local L1 read) into cb_xc, an fp32 CB in UnpackToDestFp32 mode. A separate CB is used because cb_x also feeds FPU
+   binary ops. Per stream s, in DEST: yp + rr (bf16, exact), times inj_s with column broadcast (sfpu_mul_bcast_col),
+   plus x_s (unpacked to DEST in fp32), all add_binary_tile on the SFPU, then packed as fp32 to hout pages s*64+j.
+   No FPU srcA/srcB step, so nothing passes through tf32.
 
 ## Cores
 HC 0..63; leaders 2,10,..,58; mix hub 109 (10,9); MoE hub 108 (9,9); routers x=2..5, y=0..8 (36); experts
@@ -35,11 +40,11 @@ HC 0..63; leaders 2,10,..,58; mix hub 109 (10,9); MoE hub 108 (9,9); routers x=2
 - TRISC: HC mix, router or expert compute, partial sum, combine.
 
 ## L1 (CBs, LayoutAlloc, KB)
-HC 1114 (also the HC+expert cores, the maximum), router/leader 968, mix hub 1120, MoE hub 582. CB placement is
+HC 1126 (also the HC+expert cores, the maximum), router/leader 980, mix hub 1132, MoE hub 594. CB placement is
 checked on device (OK). The largest pieces on expert cores are gu ring 278, dn ring 209, xm 128, hx 32 (D_HX=2), acc 64.
 
-## CB ids (52 of 64)
-ts, xm, r, h, inj, hcst, cst, W, rt, pin, x, nw, wd, wu, sq, ss, xn, dp, g, bin, tmp, yp, rr, ys, yi, hn, hx, gu, dn,
+## CB ids (51 of 64)
+ts, xm, r, h, inj, hcst, cst, W, rt, pin, x (fp32), xc (fp32, unpack-to-dest), nw, wd, wu, sq, ss, xn, dp, g, bin, tmp, yp, rr, hn (fp32), hx, gu, dn,
 eh, acc, po, lg, tk, rq, wr, rpo, tks, ssr, dpr, ssl, dl, hs, gg, sel, ws, p, s, fid, tok, tok2, ido (named CT args
 cb_<name>, off_<name>).
 
@@ -63,35 +68,41 @@ Ids 2-4 and 9-13 are not declared on the mix hub, which leaves room for `setup_f
 16 per core is the hardware limit, which is why D_HX = 2 (it was 4 in the stage test).
 
 ## Floor and measured (chip0 stamps, from program start; 1.35 GHz ticks)
-Floor = MoE bytes (router 1.18 MB + (1+U) x 1.67 MB) + mlp_hc bytes (64 x (68 bfp8 + 8 bf16 tiles) + const tiles,
-7.4 MB) at 512 GB/s.
+Floor = MoE bytes (router 1.18 MB + (1+U) x 1.67 MB) + mlp_hc bytes (per HC core: 68 bfp8 blob tiles, fp32 x in,
+bf16 nw, fp32 hout out; plus const tiles = 8.9 MB) at 512 GB/s.
 
 | B | U | floor | measured | ratio |
 |---|---|---|---|---|
-| 1 | 8 | 46.0 us | 132-140 us | 2.86-3.0x |
-| 32 | 146 | 496.5 us | 716-730 us | 1.45x |
+| 1 | 8 | 49.1 us | 137-146 us | 2.8-3.0x |
+| 32 | 146 | 499.6 us | 732 us | 1.47x |
 
 B=1 breakdown (us):
-- HC weights in 22.7, GO 23.9.
-- Mix: h at HC 61.0, bin sent 69.8, xm multicast 75.1.
-- Routing: logits 77.7, top-k 80.9, ids 82.3, W 86.9.
-- Experts: gate/up done 93-118, partials at HC 127.5.
-- All-reduce: yp sent 128.5, fabric done 135, hout 130-141.
+- HC weights in 24.4, GO 25.9.
+- Mix: h at HC 63.0, bin sent 71.8, xm multicast 77.1.
+- Routing: logits 79.7, top-k 82.9, ids 84.3, W 89.2.
+- Experts: gate/up done 95-118, partials at HC 127.6.
+- All-reduce: yp sent 128.6, rr in 129.0, hout written 134.6, fabric done 137.5.
+
+The exact fp32 combine takes ~5.6 us from rr to hout written, against ~2 us for the old bf16 FPU combine. Most of
+that is per-tile re-copying of yp and rr and the unpacker reconfigs. Hoisting ys out of the stream loop would win
+back ~2-3 us.
 
 **Where the B=1 time goes:** the HC mix takes ~50 us from weights-in to xm (hc_mix.hpp chain: hub_down ~25 us,
 leaders, two multicasts). That matches the attention half's mix (gdn_layer: bin sent ~75 us) and is the largest
-gap. The MoE part after xm takes 53 us against ~33 us of its own bytes. The all-reduce plus combine takes ~7 us.
+gap. The MoE part after xm takes ~50 us against ~33 us of its own bytes. The all-reduce plus combine takes ~7-10 us.
 
-## Accuracy (layer 0, random h, test_fused_moe_layer.py; PASS at B=1, B=32, and B=1 with forced routing)
-| B | mixed x PCC | MoE out PCC (device x, device routing) | vs full fp32 golden | ids vs fp32 (device x) | hyper delta PCC (same routing) / bf16 bound |
+## Accuracy (layer 0, random fp32 h; test_fused_moe_layer.py PASS at B=1 and B=32)
+The pass rule is fp32 golden (fp32 h, fp32 mix, fp32 MoE, combine): hyper delta PCC > 0.999 and mixed x PCC
+> 0.9999. Following the stage spec ("same routing, forced when near-tie flips"), golden rows whose own 8th/9th logit
+gap is below 3e-3 take the device's ids, and any routing difference on a non-tie golden row fails the test.
+
+| B | mixed x PCC | hyper delta PCC vs fp32 golden | max delta err / max delta | MoE out PCC (same routing) | routing |
 |---|---|---|---|---|---|
-| 1 | 0.999927 | 0.999932 | 0.999845 | 1/1 | 0.9786 / 0.9800 |
-| 32 | 0.999926 | 0.999939 | 0.992362 | 32/32 (5 near-tie rows) | 0.9852 / 0.9862 |
-Chips are bit-identical (hout, routing). hout is bf16: with |h| up to ~8 the rounding step (~0.03) is as large as
-the MoE delta, so even a perfect bf16 output only reaches the printed bound. The test requires the device to come
-within 0.002 of that bound and full-hout PCC > 0.99999. The reference uses the device's mixed x and device routing.
-Against the full fp32 golden, 3 of 32 rows route differently at B=32 because the bf16 mixed x moves near-tie logits.
-That is why MoE out PCC vs the golden is 0.992 there.
+| 1 | 0.999924 | 0.999829 | 1.2e-3 / 0.066 | 0.999830 | 1/1, 0 non-tie mismatches |
+| 32 | 0.999927 | 0.999835 | 1.0e-2 / 0.213 | 0.999835 | 30/32 equal; the 2 others are golden near-ties; 0 non-tie mismatches |
+
+Both chips' hout are bit-identical. The remaining error is the MoE itself (bf16 xm, bfp8 weights, HiFi2 experts,
+bf16 partials before the all-reduce), not the hyper-state path.
 
 ## Next steps
 1. HC mix chain (~50 us at B=1): shared with the attention half (hc_mix.hpp, owned elsewhere). Overlapping
