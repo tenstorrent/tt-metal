@@ -54,7 +54,9 @@ def main():
     steps = os.environ.get("DM_STEPS", "")
     timing = os.environ.get("DM_TIME", "1:4096,1:32768,16:4096")
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=256 << 20)
+    ring_kb = int(os.environ.get("DM_RING_EXTRA_KB", "0"))  # enlarge the kernel-config ring by shrinking worker L1
+    kw = {"worker_l1_size": ttnn.get_max_worker_l1_unreserved_size() - (ring_kb << 10)} if ring_kb else {}
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=256 << 20, **kw)
     try:
         t0 = time.time()
         wdt = {"bfp8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16}[os.environ.get("DM_WDTYPE", "bfp8")]

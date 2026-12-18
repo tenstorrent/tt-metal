@@ -83,6 +83,9 @@ def make_bucket(mesh, cfg: Gemma4Config, B, th):
 ABLATE = set(filter(None, os.environ.get("DM_ABLATE", "").split(",")))  # timing ablations (test_decode_model)
 
 
+KCHUNK = {True: int(os.environ.get("GEMMA4_SDPA_KC_G", "256")), False: int(os.environ.get("GEMMA4_SDPA_KC_S", "128"))}
+
+
 def sdpa_cores_per_head(glob):
     """Cores per (user, kv head) cap of stock SDPA decode. Its split of a user's keys (and so its reduction order)
     follows min(grid, cap * B * kv_heads) / B: with the default cap 16 it changes with the bucket size B, so a user's
@@ -90,7 +93,7 @@ def sdpa_cores_per_head(glob):
     (sliding 4 kv heads/chip: 1 core; global 1 kv head: 6 cores of 100) for every bucket."""
     if os.environ.get("GEMMA4_BATCH_INVARIANT", "0") == "1":
         return 6 if glob else 1
-    return 16
+    return int(os.environ.get("GEMMA4_SDPA_CAP_G" if glob else "GEMMA4_SDPA_CAP_S", "16"))
 
 
 def concat_out_tensor(mesh, B, nh, hd, start=0):
@@ -148,7 +151,7 @@ class DecodeLayer:
         if "upd" not in ABLATE:
             ttnn.experimental.paged_update_cache(k_cache, k, update_idxs_tensor=bk.pos, page_table=page_table)
             ttnn.experimental.paged_update_cache(v_cache, v, update_idxs_tensor=bk.pos, page_table=page_table)
-        if "sdpa" in ABLATE:  # timing ablation only (wrong results)
+        if "sdpa" in ABLATE or ("sdpa_g" if self.glob else "sdpa_s") in ABLATE:  # timing ablation only (wrong results)
             if "concat" not in ABLATE:
                 g = self.mesh.compute_with_storage_grid_size()
                 full = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})
@@ -169,7 +172,7 @@ class DecodeLayer:
             program_config=ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=(grid.x, grid.y),
                 q_chunk_size=32,
-                k_chunk_size=256 if self.glob else 128,
+                k_chunk_size=KCHUNK[self.glob],
                 exp_approx_mode=False,
                 max_cores_per_head_batch=sdpa_cores_per_head(self.glob),
             ),
