@@ -2,8 +2,8 @@
 // Prefill routed experts v2, compute. Per chunk (ctl {mt}, mt row tiles of one expert):
 //   X  = tilize(x rows)                                    cb_xrm (row-major) -> cb_x (mt x 24 tiles)
 //   H  = relu(16 tanh(X W1^T / 16))^2                      cb_w1 units h=0..31 -> cb_h (mt x 32 tiles)
-//   Y  = (H W2^T) * w_row, n-blocks of 4 latent tiles      cb_w2 [h][4] -> DEST -> x weight tile -> pack_untilize
-//                                                          -> cb_yrm (32 rows x 128 bf16 per (nb, m))
+//   Y  = (H W2^T) * w_row, n-blocks of W2W latent tiles      cb_w2 [h][4] -> DEST -> x weight tile -> pack_untilize
+//                                                          -> cb_yrm (32 rows x 32*W2W bf16 per (nb, m))
 // Weights are [N, K] tiles (in1 transpose). fp32 DEST (4 tiles per half).
 #include <cstdint>
 #include "api/compute/cb_api.h"
@@ -16,6 +16,9 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/eltwise_unary/softcap.h"
+#ifndef PF_W2W
+#define PF_W2W 2  // latent tiles per W2 n-block (2: 64-tile blocks, L1 contract; 4: 128-tile blocks)
+#endif
 #ifndef PF_ROUND
 #define PF_ROUND 0  // 1: H rounded to 1+6 mantissa bits (LoFi experts; x comes rounded from latent_x)
 #endif
@@ -65,6 +68,7 @@ void kernel_main() {
     constexpr uint32_t cb_tk = get_compile_time_arg_val(9);  // 1 page: end-of-work handshake with the writer
     constexpr uint32_t XCAP = MT_MAX * 24, HCAP = MT_MAX * 32;  // whole-CB pushes keep the pointers aligned
     constexpr uint32_t DB = 4;
+    constexpr uint32_t W2W = PF_W2W;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_w1, cb_h);
     while (true) {
@@ -132,40 +136,40 @@ void kernel_main() {
         cb_wait_front(cb_h, HCAP);
         cb_wait_front(cb_wt, MT_MAX);
         pack_reconfig_data_format(cb_yrm);
-        pack_untilize_dest_init<4, 4>(cb_yrm);
-        for (uint32_t nb = 0; nb < 6; ++nb) {
-            cb_wait_front(cb_w2, 128);
+        pack_untilize_dest_init<W2W, W2W>(cb_yrm);
+        for (uint32_t nb = 0; nb < 24 / W2W; ++nb) {
+            cb_wait_front(cb_w2, 32 * W2W);
             for (uint32_t m = 0; m < mt; ++m) {
                 reconfig_data_format(cb_w2, cb_h);
 #if PF_BLOCK
-                // rt = 1 x ct = 4 latent tiles, 32 k steps (in1 row-major [h][4])
-                matmul_block_init(cb_h, cb_w2, 1, 4, 1, 32);
+                // rt = 1 x ct = W2W latent tiles, 32 k steps (in1 row-major [h][W2W])
+                matmul_block_init(cb_h, cb_w2, 1, W2W, 1, 32);
                 tile_regs_acquire();
 #if !PF_ABL_NOMATH
-                matmul_block_k(cb_h, cb_w2, m * 32, 0, 0, 1, 4, 1, 32, 32, 4);
+                matmul_block_k(cb_h, cb_w2, m * 32, 0, 0, 1, W2W, 1, 32, 32, W2W);
 #endif
 #else
                 matmul_init(cb_h, cb_w2, 1);
                 tile_regs_acquire();
-                for (uint32_t nl = 0; nl < 4; ++nl) {
+                for (uint32_t nl = 0; nl < W2W; ++nl) {
                     for (uint32_t h = 0; h < 32; ++h) {
-                        matmul_tiles(cb_h, cb_w2, m * 32 + h, h * 4 + nl, nl);
+                        matmul_tiles(cb_h, cb_w2, m * 32 + h, h * W2W + nl, nl);
                     }
                 }
 #endif
                 reconfig_data_format_srcb(cb_h, cb_wt);
                 mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_wt);
-                for (uint32_t nl = 0; nl < 4; ++nl) {
+                for (uint32_t nl = 0; nl < W2W; ++nl) {
                     mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_wt, m, nl);
                 }
                 tile_regs_commit();
                 cb_reserve_back(cb_yrm, 1);
                 tile_regs_wait();
-                pack_untilize_dest<4, 4>(cb_yrm, 1, 0);
+                pack_untilize_dest<W2W, W2W>(cb_yrm, 1, 0);
                 tile_regs_release();
                 cb_push_back(cb_yrm, 1);
             }
-            cb_pop_front(cb_w2, 128);
+            cb_pop_front(cb_w2, 32 * W2W);
         }
         pack_untilize_uninit(cb_yrm);
         cb_pop_front(cb_wt, MT_MAX);

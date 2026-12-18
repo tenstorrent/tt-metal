@@ -75,6 +75,7 @@ def main():
     ap.add_argument("--time", action="store_true")
     ap.add_argument("--fidelity", default="hifi2")
     ap.add_argument("--impl", default="v2", choices=["v1", "v2"])
+    ap.add_argument("--no-reserve", action="store_true", help="skip the decode-resident L1 reservation")
     ap.add_argument("--ug", default="", help="dir of whole-model dumps (prefill.py NEMO_MOE_DUMP): real u, g of the "
                     "block at T (ug_b{block}_T{T}.pt) instead of random")
     a = ap.parse_args()
@@ -85,6 +86,10 @@ def main():
         G = Golden(blk)
     mesh = open_mesh()
     try:
+        # L1 contract: the decode residents' top 320 KB per core are occupied, as in serving (ttnn ops included)
+        from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.gdp.chunked import reserve_decode_l1
+
+        resident = reserve_decode_l1(mesh) if not a.no_reserve else None
         w = P.prepare_moe_weights(mesh, blk, fidelity=a.fidelity)
         rep = ttnn.ReplicateTensorToMesh(mesh)
         ts = [int(t) for t in a.T.split(",")]
@@ -109,6 +114,8 @@ def main():
             zs = sum(ttnn.to_torch(t).float().reshape(T, -1) for t in ttnn.get_device_tensors(z))
             routed_dev = sum(ttnn.to_torch(t).float().reshape(T, -1) for t in ttnn.get_device_tensors(dbg["routed"]))
             rn_dev = ttnn.to_torch(ttnn.get_device_tensors(dbg["rn"])[0]).float().reshape(T, -1)
+            print(f"RES T={T} static CB bytes per core (used, L1-contract budget): {P.CB_BYTES}; decode L1 reserved: "
+                  f"{resident is not None}", flush=True)
             print(f"RES T={T} {a.impl} experts touched {int(torch.unique(dbg['ids']).numel())}"
                   + (f" plan: npad {dbg['plan'].npad} entries {len(dbg['plan'].entries)}" if dbg.get("plan") else ""),
                   flush=True)

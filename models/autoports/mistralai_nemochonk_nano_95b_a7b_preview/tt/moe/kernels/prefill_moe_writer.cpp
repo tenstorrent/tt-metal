@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-// Prefill routed experts v2, writer (BRISC): weighted expert outputs, row-major bf16 pieces of 32 rows x 128 latent
-// (one n-block) from cb_yrm, to ys row s*T + t (row-major bf16 [10*T, 768]) at byte offset nb*256.
+// Prefill routed experts v2, writer (BRISC): weighted expert outputs, row-major bf16 pieces of 32 rows x 32*W2W latent
+// (one n-block) from cb_yrm, to ys row s*T + t (row-major bf16 [10*T, 768]) at byte offset nb*W2W*64.
 // CT: cb_list, cb_yrm, MT_MAX, TensorAccessorArgs(ys). RT: ys_addr, T, (unused). Runs chunk list pages until {0}.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#ifndef PF_W2W
+#define PF_W2W 2  // latent tiles per n-block (prefill_moe_compute.cpp)
+#endif
 
 void kernel_main() {
     constexpr uint32_t cb_list = get_compile_time_arg_val(0);
     constexpr uint32_t cb_yrm = get_compile_time_arg_val(1);
     constexpr uint32_t MT_MAX = get_compile_time_arg_val(2);
+    constexpr uint32_t PIECE = PF_W2W * 64;  // bytes of one row of an n-block (32 * W2W bf16)
     constexpr auto ya = TensorAccessorArgs<3>();
     const auto ys = TensorAccessor(ya, get_arg_val<uint32_t>(0));
     const uint32_t T = get_arg_val<uint32_t>(1);
@@ -26,7 +30,7 @@ void kernel_main() {
         }
         auto* ent = list + 16;
         const uint32_t mt = (rows + 31) / 32;
-        for (uint32_t nb = 0; nb < 6; ++nb) {
+        for (uint32_t nb = 0; nb < 24 / PF_W2W; ++nb) {
             for (uint32_t m = 0; m < mt; ++m) {
                 cb_wait_front(cb_yrm, 1);
                 const uint32_t src = get_read_ptr(cb_yrm);
@@ -34,7 +38,7 @@ void kernel_main() {
                     const uint32_t j = m * 32 + r;
                     if (j < rows) {
                         const uint32_t ts = ent[2 * j];
-                        noc_async_write(src + r * 256, ys.get_noc_addr((ts & 15) * T + (ts >> 4), nb * 256), 256);
+                        noc_async_write(src + r * PIECE, ys.get_noc_addr((ts & 15) * T + (ts >> 4), nb * PIECE), PIECE);
                     }
                 }
                 noc_async_writes_flushed();

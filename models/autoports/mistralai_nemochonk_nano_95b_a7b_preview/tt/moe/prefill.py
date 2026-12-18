@@ -300,7 +300,22 @@ def moe_prefill_v1(w: MoEWeights, g, u, return_debug=False):
 
 # ===================================================================================== v2: routing on device, no plan
 MT2 = int(os.environ.get("NEMO_MOE_MT", "6"))  # row tiles per chunk (192 rows at 6)
-PLAN_MAXI = 30  # work items per core at most (prefill_moe_reader.cpp plan)
+W2W = int(os.environ.get("NEMO_MOE_W2W", "2"))  # latent tiles per W2 n-block (2: 64-tile blocks fit the L1 contract)
+
+# L1 contract (doc/DESIGN.md): the decode step's resident buffers own the top 320 KB of every core's L1, so every
+# prefill program's static CBs must fit in tt/gdp/chunked.py l1_cb_budget(mesh) bytes on every core.
+CB_BYTES = {}  # program name -> static CB bytes per core of the last build (tests print them)
+_BUDGET = {}
+
+
+def check_cbs(mesh, name, cbs):
+    from ..gdp.chunked import l1_cb_budget
+
+    if "b" not in _BUDGET:  # one mesh per process
+        _BUDGET["b"] = l1_cb_budget(mesh)
+    used = sum((c.total_size + 31) // 32 * 32 for c in cbs)
+    assert used <= _BUDGET["b"], f"{name}: static CBs {used} B > L1 contract budget {_BUDGET['b']} B"
+    CB_BYTES[name] = (used, _BUDGET["b"])
 PLAN_A = int(os.environ.get("NEMO_MOE_PLAN_A", "6"))  # item cost = max(A, row tiles) + 1: the weight read in row tiles
 
 
@@ -347,6 +362,7 @@ def router_program(logits, bias_t, route_t, bcnt, blist, T, cores, G, dbg_addr=0
     cbs = [_cbd(crs, CB_L, ttnn.float32, 4096, 16, [32, 32]), _cbd(crs, CB_B, ttnn.float32, 4096, 16, [32, 32]),
            _cbd(crs, CB_P, ttnn.float32, 4096, 16, [32, 32]), _cbd(crs, CB_K, ttnn.float32, 4096, 16, [32, 32]),
            _cbd(crs, CB_O, ttnn.uint32, out_bytes, 1)]
+    check_cbs(logits.device(), "router", cbs)
     rr, cr, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for rc, c in enumerate(use):
         r0, r1 = rc * capr, min(T, (rc + 1) * capr)
@@ -387,22 +403,24 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
     capr = router_layout(T, G)[0]
     # load-balanced plan (prefill_moe_reader.cpp PF_PLAN): [G][16] totals | [G][TE] table | items scratch
     max_items = L.E + math.ceil((L.TOPK * T / 32 + L.E) / MT2) + 1
-    TE = 1 + 2 * PLAN_MAXI
+    plan_maxi = max(12, math.ceil(max_items / G) + 2)  # per-core table capacity; G * plan_maxi > every item count
+    TE = 1 + 2 * plan_maxi
     plan_bytes = G * 64 + G * TE * 4 + max_items * 8
     cbs = [
         _cbd(crs, CB_LIST, ttnn.uint32, 64 + MT2 * 32 * 8, 2),  # one page per chunk
         _cbd(crs, CB_CTL, ttnn.uint32, 16, 2),
         _cbd(crs, CB_XRM, ttnn.bfloat16, 32 * 768 * 2, 2, [32, 32]),
-        _cbd(crs, CB_WT, ttnn.float32, 4096, 2 * MT2, [32, 32]),  # double-buffered: next chunk's gather overlaps
+        _cbd(crs, CB_WT, ttnn.float32, 4096, MT2, [32, 32]),
         _cbd(crs, CB_W1, wdt, tb, 3 * L.K_TILES, [32, 32]),  # 3 units: 2 reads in flight + 1 in compute
-        _cbd(crs, CB_W2, wdt, tb, 256, [32, 32]),  # 2 n-blocks: reads overlap the compute
-        _cbd(crs, CB_CNT, ttnn.uint32, n_rc * 64 + 32 * capr * 8 + list_cap * 8, 1),  # counts, 32 landing slots, window
+        _cbd(crs, CB_W2, wdt, tb, 2 * 32 * W2W, [32, 32]),  # 2 n-blocks: reads overlap the compute
+        _cbd(crs, CB_CNT, ttnn.uint32, n_rc * 64 + 16 * capr * 8 + list_cap * 8, 1),  # counts, 16 landing slots, window
         _cbd(crs, CB_X2, ttnn.bfloat16, 2048, MT2 * L.K_TILES, [32, 32]),
         _cbd(crs, CB_H2, ttnn.bfloat16, 2048, MT2 * L.H_TILES, [32, 32]),
-        _cbd(crs, CB_YRM, ttnn.bfloat16, 32 * 128 * 2, 2, [32, 32]),
+        _cbd(crs, CB_YRM, ttnn.bfloat16, 32 * 32 * W2W * 2, 2, [32, 32]),
         _cbd(crs, CB_PLAN, ttnn.uint32, (plan_bytes + 31) // 32 * 32, 1),
-        _cbd(crs, CB_TK, ttnn.uint32, 64, 1),  # compute phase ticks -> writer -> dbg
+        _cbd(crs, CB_TK, ttnn.uint32, 64, 1),  # compute end-of-work page -> writer
     ]
+    check_cbs(w.mesh, "experts", cbs)
     SEM_IN, SEM_PLAN = 0, 1
     xy = [w.mesh.worker_core_from_logical_core(c) for c in cores]
     packed = [p.x | (p.y << 16) for p in xy]
@@ -420,16 +438,18 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_moe_reader.cpp"), core_ranges=crs,
                               compile_time_args=[CB_LIST, CB_CTL, CB_XRM, CB_WT, CB_W1, CB_W2, tb, MT2, list_cap, G,
                                                  CB_CNT, capr, CB_PLAN, TE] + _tacc(bcnt) + _tacc(blist) + _tacc(x_rm),
-                              defines=_abl("noread") + _abl("nox"), runtime_args=rr,
+                              defines=[("PF_W2W", str(W2W))] + _abl("noread") + _abl("nox"), runtime_args=rr,
                               config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1,
                                                                        noc=ttnn.NOC.NOC_1)),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_moe_writer.cpp"), core_ranges=crs,
-                              compile_time_args=[CB_LIST, CB_YRM, MT2] + _tacc(ys) + [CB_TK], runtime_args=wr,
+                              compile_time_args=[CB_LIST, CB_YRM, MT2] + _tacc(ys) + [CB_TK],
+                              defines=[("PF_W2W", str(W2W))], runtime_args=wr,
                               config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
                                                                        noc=ttnn.NOC.NOC_0)),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_moe_compute.cpp"), core_ranges=crs,
                               compile_time_args=[CB_CTL, CB_XRM, CB_X2, CB_WT, CB_W1, CB_W2, CB_H2, CB_YRM, MT2, CB_TK],
-                              defines=([("PF_ROUND", "1")] if _round_acts(w) else []) + _abl("nomath"), runtime_args=cr,
+                              defines=[("PF_W2W", str(W2W))] + ([("PF_ROUND", "1")] if _round_acts(w) else [])
+                              + _abl("nomath"), runtime_args=cr,
                               config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, fp32_dest_acc_en=True)),
     ]
     sems = [ttnn.SemaphoreDescriptor(id=SEM_IN, core_ranges=crs, initial_value=0),
@@ -535,6 +555,7 @@ def slotsum_program(ys, acc, T, cores):
     cbs = [_cbd(crs, CB_RM, ttnn.bfloat16, 32 * 768 * 2, 2, [32, 32]),
            _cbd(crs, CB_T, ttnn.bfloat16, 2048, L.TOPK * 24, [32, 32]),
            _cbd(crs, CB_O, ttnn.float32, 4096, 8, [32, 32])]
+    check_cbs(ys.device(), "slot_sum", cbs)
     rr, cr, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for i, c in enumerate(use):
         tr0 = i * rpc
@@ -592,6 +613,7 @@ def round_program(xin, xout, cores):
     crs = merged_crs(use)
     CB_I, CB_O = 0, 1
     cbs = [_cbd(crs, CB_I, ttnn.float32, 4096, 8, [32, 32]), _cbd(crs, CB_O, ttnn.bfloat16, 2048, 8, [32, 32])]
+    check_cbs(xin.device(), "round", cbs)
     rr, cr, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for i, c in enumerate(use):
         t0 = i * per

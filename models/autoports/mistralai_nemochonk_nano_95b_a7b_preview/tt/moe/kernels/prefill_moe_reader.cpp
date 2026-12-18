@@ -31,6 +31,9 @@ void kernel_main() {
     constexpr uint32_t G = get_compile_time_arg_val(9);
     constexpr uint32_t cb_cnt = get_compile_time_arg_val(10);
     constexpr uint32_t CAPR = get_compile_time_arg_val(11);  // max entries of one router bucket page
+#ifndef PF_W2W
+#define PF_W2W 2  // latent tiles per W2 n-block (prefill_moe_compute.cpp)
+#endif
 #ifndef PF_ABL_NOREAD
 #define PF_ABL_NOREAD 0  // timing ablation only (wrong results): no expert weight reads
 #endif
@@ -52,7 +55,7 @@ void kernel_main() {
     constexpr uint32_t unit_bytes = 48 * tb;
     constexpr uint32_t XROW = 768 * 2;
     constexpr uint32_t E = 512;
-    constexpr uint32_t LB = 32;         // bucket reads per barrier (prefill.py: cb_cnt landing of LB x CAPR entries)
+    constexpr uint32_t LB = 16;         // bucket reads per barrier (prefill.py: cb_cnt landing of LB x CAPR entries)
     constexpr uint32_t W1_SLOTS = 3;    // cb_w1 = 3 units; 2 unit reads in flight (trids 1, 2)
     constexpr uint32_t PKT = 12 * tb;   // NoC packet: half a 24-tile unit
     const auto bcnt = TensorAccessor(ca, get_arg_val<uint32_t>(0));
@@ -446,15 +449,15 @@ void kernel_main() {
             noc_async_read_barrier_with_trid(2);  // unit 31
             cb_push_back(cb_w1, 24);
             t1 = wall();
-            for (uint32_t nb = 0; nb < 6; ++nb) {
-                cb_reserve_back(cb_w2, 128);
+            for (uint32_t nb = 0; nb < 24 / PF_W2W; ++nb) {
+                cb_reserve_back(cb_w2, 32 * PF_W2W);
                 const uint32_t t2 = wall();
                 tk[5] += t2 - t1;
                 uint32_t d = get_write_ptr(cb_w2);
-                for (uint32_t h = 0; h < 32; ++h, d += 4 * tb) {
+                for (uint32_t h = 0; h < 32; ++h, d += PF_W2W * tb) {
 #if !PF_ABL_NOREAD
                     noc_async_read(get_noc_addr_from_bank_id<true>(
-                                       h >> 2, ebase + (h & 3) * unit_bytes + (24 + 4 * nb) * tb), d, 4 * tb);
+                                       h >> 2, ebase + (h & 3) * unit_bytes + (24 + PF_W2W * nb) * tb), d, PF_W2W * tb);
 #endif
                 }
                 if (r0 + MT_MAX * 32 >= c_hi && more) {
@@ -467,7 +470,7 @@ void kernel_main() {
                     }
                 }
                 noc_async_read_barrier();
-                cb_push_back(cb_w2, 128);
+                cb_push_back(cb_w2, 32 * PF_W2W);
                 t1 = wall();
                 tk[6] += t1 - t2;
             }
