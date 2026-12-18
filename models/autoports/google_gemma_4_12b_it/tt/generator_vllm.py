@@ -148,6 +148,7 @@ class Gemma4P150ForCausalLM:
         obj.max_batch = max_batch_size
         obj.max_seq_len = max_seq_len
         t0 = time.perf_counter()
+        log.info("Gemma4P150 model code from %s", os.path.dirname(os.path.abspath(__file__)))
         core_cls = _core_class()
         obj.core = core_cls(mesh_device, max_seq_len=max_seq_len)
         obj.generator = Gemma4Generator(obj.core, mesh_device, max_batch=max_batch_size, max_seq_len=max_seq_len)

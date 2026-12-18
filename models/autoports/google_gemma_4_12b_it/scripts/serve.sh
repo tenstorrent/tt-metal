@@ -20,7 +20,7 @@ TT_METAL=$(cd "$MODEL_DIR/../../.." && pwd)
 WORK=/home/ttuser/bringup-gemma4-12b-p150/work
 PY=$TT_METAL/python_env/bin/python
 CMD=${1:-}; shift || true
-NAME=main; STANDIN=0; MAX_SEQS=16; MAX_LEN=262144; TIMEOUT=14400; THINK=default; PTRACE=0
+NAME=main; STANDIN=0; MAX_SEQS=16; MAX_LEN=262144; TIMEOUT=14400; THINK=default; PTRACE=0; SNAP=
 while [ $# -gt 0 ]; do
   case $1 in
     --standin) STANDIN=1 ;;
@@ -30,6 +30,7 @@ while [ $# -gt 0 ]; do
     --timeout) TIMEOUT=$2; shift ;;
     --no-thinking) THINK=off ;;
     --prefill-trace) PTRACE=1 ;;
+    --snapshot) SNAP=$2; shift ;;  # commit: serve the model folder exported at it (frozen against tree edits)
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -81,6 +82,18 @@ VPORT=$(free_port); PPORT=$(free_port)
 while [ "$PPORT" = "$VPORT" ]; do PPORT=$(free_port); done
 
 CORE=fused; [ $STANDIN = 1 ] && CORE=standin
+# --snapshot COMMIT: export the model folder at COMMIT and put it first on PYTHONPATH (`models` is a namespace
+# package, so models.autoports.google_gemma_4_12b_it resolves to the copy; kernels are found next to its files).
+PYPATH_PRE=
+if [ -n "$SNAP" ]; then
+  SNAP=$(git -C "$TT_METAL" rev-parse --short=11 "$SNAP") || exit 2
+  SNAPDIR=$WORK/snap/$SNAP
+  if [ ! -d "$SNAPDIR/models/autoports/google_gemma_4_12b_it" ]; then
+    mkdir -p "$SNAPDIR"
+    git -C "$TT_METAL" archive "$SNAP" models/autoports/google_gemma_4_12b_it | tar -x -C "$SNAPDIR" || exit 2
+  fi
+  PYPATH_PRE="$SNAPDIR:"
+fi
 ARCH=Gemma4P150ForCausalLM
 TRACE_REGION=100000000; [ $PTRACE = 1 ] && TRACE_REGION=356000000
 TT_CFG='{"tt": {"sample_on_device_mode": "all", "trace_mode": "all", "trace_region_size": '$TRACE_REGION', "enable_model_warmup": true}}'
@@ -100,7 +113,7 @@ ARGS=(
 )
 cat > "$LOGDIR/flags.json" <<EOF
 {"argv": $("$PY" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${ARGS[@]}"),
- "core": "$CORE", "commit": "$(git -C "$TT_METAL" rev-parse HEAD)",
+ "core": "$CORE", "commit": "$(git -C "$TT_METAL" rev-parse HEAD)", "snapshot": "$SNAP",
  "plugin_commit": "$(git -C /home/ttuser/bringup-gemma4-12b-p150/vllm-tt-plugin rev-parse HEAD)",
  "max_num_seqs": $MAX_SEQS, "max_model_len": $MAX_LEN, "thinking": "$THINK", "prefill_trace": $PTRACE}
 EOF
@@ -116,7 +129,7 @@ STALL_S=$TIMEOUT setsid "$HERE/devjob.sh" "$TIMEOUT" "$LOGDIR/server.log" -- env
   GEMMA4_PREFILL_TRACE=$PTRACE GEMMA4_TRACE_REGION=$TRACE_REGION \
   GEMMA4_STATS_FILE="$LOGDIR/stats.json" \
   TT_MODEL_CLASS_OVERRIDES="$ARCH=models.autoports.google_gemma_4_12b_it.tt.generator_vllm:$ARCH" \
-  PYTHONPATH="$TT_METAL${PYTHONPATH:+:$PYTHONPATH}" \
+  PYTHONPATH="$PYPATH_PRE$TT_METAL${PYTHONPATH:+:$PYTHONPATH}" \
   "$TT_METAL/python_env/bin/vllm" "${ARGS[@]}" > /dev/null 2>&1 &
 DEVJOB_PID=$!
 "$PY" "$HERE/reply_log_proxy.py" --listen-port "$PPORT" --upstream "http://127.0.0.1:$VPORT" \
@@ -146,4 +159,7 @@ while :; do
   sleep 10
 done
 grep -m1 "Applied TT_MODEL_CLASS_OVERRIDES" "$LOGDIR/server.log" || { echo "override not applied" >&2; stop; exit 1; }
+if [ -n "$SNAP" ]; then
+  grep -m1 "model code from $SNAPDIR/" "$LOGDIR/server.log" || { echo "snapshot not loaded" >&2; stop; exit 1; }
+fi
 echo "serving $SERVED_NAME at http://127.0.0.1:$PPORT (vLLM $VPORT); env $RUN_DIR/server.env"
