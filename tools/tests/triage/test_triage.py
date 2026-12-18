@@ -855,7 +855,83 @@ class TestTriage:
         assert rows == {("program", 0, 2, 0), ("global", None, 6, 5)}, f"Unexpected semaphores on (0,0): {rows}"
 
     def test_dump_watcher_ringbuffer(self):
-        self.run_triage_script("dump_watcher_ringbuffer.py")
+        # Watcher is off in these runs, so nothing was pushed: WATCHER_RING_BUFFER_PUSH compiles to nothing without it.
+        # Plant on (0,0) a ring buffer in this architecture's layout whose head has gone round it, newest entry in slot 2
+        # and oldest in slot 3, and check the script lists it newest first, each entry with its pusher where the
+        # architecture records one. On Blackhole and Quasar most slots are left as never written, which the firmware
+        # would have filled by then, since the script must leave such slots out.
+        device = self.exalens_context.devices[0]
+        location = OnChipCoordinate.create("0,0", device)
+        dispatcher_data = self.run_triage_script("dispatcher_data.py", assert_failure_checks=False)
+        watcher = dispatcher_data.get_cached_core_data(location.noc_block.all_riscs[0].risc_location).mailboxes.watcher
+        ring_address, ring_size = watcher.debug_ring_buf.get_address(), watcher.debug_ring_buf.get_size()
+        enable_address = watcher.enable.get_address()
+        l1 = dispatcher_data.l1_memory_access(location)
+        # Quasar Tensix cores keep the head in NEO cluster semaphore 31 (tensix_neo_reg.h); a write here sets it.
+        quasar_head_semaphore = 0x018407C0
+
+        if device.is_wormhole():
+            # int16 current_ptr, uint16 wrapped, then a word per slot. Nothing records who pushed.
+            values = [0x5A5A0000 | slot for slot in range(32)]
+            planted = struct.pack("<hH32I", 2, 1, *values)
+            expected = [(values[(2 - i) % 32], None) for i in range(32)]
+        else:
+            # uint32 head, then a (data, write_id) pair per slot. write_id is the pusher's hardware thread index + 1,
+            # and 0 in a slot never written. Newest first, as (slot, write_id, pusher):
+            if device.is_blackhole():
+                capacity = 32
+                pushes = [
+                    (2, 1, "brisc"),
+                    (1, 2, "ncrisc"),
+                    (0, 3, "trisc0"),
+                    (31, 4, "trisc1"),
+                    (30, 5, "trisc2"),
+                    (3, 1, "brisc"),
+                ]
+            else:
+                capacity = 128
+                pushes = [
+                    (2, 3, "rocket2"),
+                    (1, 8, "rocket7"),
+                    (0, 9, "trisc0 (NEO 0)"),
+                    (127, 20, "trisc3 (NEO 2)"),
+                    (126, 22, "trisc1 (NEO 3)"),
+                    (3, 1, "rocket0"),
+                ]
+            head = 3 * capacity + 3
+            slots = [(0, 0)] * capacity
+            for slot, write_id, _ in pushes:
+                slots[slot] = (0xA5A50000 | slot, write_id)
+            # Quasar leaves the mailbox's head at 0, which would list the entries in another order.
+            planted = struct.pack("<I", head if device.is_blackhole() else 0)
+            planted += b"".join(struct.pack("<II", *slot) for slot in slots)
+            expected = [(0xA5A50000 | slot, pusher) for slot, _, pusher in pushes]
+        assert len(planted) == ring_size, f"The firmware's ring buffer is {ring_size} bytes, not {len(planted)}"
+
+        original_ring = bytearray(ring_size)
+        original_enable = bytearray(4)
+        l1.read(ring_address, original_ring)
+        l1.read(enable_address, original_enable)
+        try:
+            l1.write(ring_address, planted)
+            if device.is_quasar():
+                # The script reads the semaphore only where the mailbox says watcher is on (WatcherEnabled), as only
+                # then has the firmware initialized it.
+                l1.write(enable_address, struct.pack("<I", 3))
+                location.noc_write32(quasar_head_semaphore, head, safe_mode=False)
+            result = self.run_triage_script("dump_watcher_ringbuffer.py", argv=["--skip-watcher-enabled-check"])
+        finally:
+            l1.write(ring_address, original_ring)
+            l1.write(enable_address, original_enable)
+            if device.is_quasar():
+                # Nothing uses the semaphore with watcher off, and it cannot go back to uninitialized.
+                location.noc_write32(quasar_head_semaphore, 0, safe_mode=False)
+
+        warnings = [check.formatted_message for check in triage.CHECKS if check.type is CheckType.WARNING]
+        rows = [row.result.debug_ring_buffer for row in result or [] if row.location == location]
+        assert len(rows) == 1, f"Expected a ring buffer row for (0,0), got {len(rows)}. Warnings: {warnings}"
+        found = [(entry.value, entry.processor) for entry in rows[0]]
+        assert found == expected, f"Unexpected ring buffer on (0,0): {found}. Warnings: {warnings}"
 
     def test_dump_risc_debug_signals(self, tmp_path, monkeypatch):
         # The script reads the debug bus only of blocks with a broken core, and nothing breaks one in these hangs, so

@@ -304,6 +304,10 @@ class DispatcherData:
         # Casting to bool to avoid using ternary operator
         return bool(self._drisc_enabled_flag)
 
+    def is_2_erisc_mode(self) -> bool:
+        """Whether this build runs a second ERISC on each active eth core, which only Blackhole can."""
+        return False
+
     def risc_enabled(self, risc_name: str) -> bool:
         if risc_name == "drisc":
             return self.drisc_enabled()
@@ -650,6 +654,9 @@ class DispatcherData1xx(DispatcherData):
     _eth_enables_bit_letters: str
     # Whether this build runs a second ERISC on each active eth core.
     _is_2_erisc_mode: bool
+
+    def is_2_erisc_mode(self) -> bool:
+        return self._is_2_erisc_mode
 
     def _load_firmware_elfs(self, build_env: BuildEnvData, elfs_cache: ElfsCache, device) -> None:
         # The ELFs both Gen1 architectures have. Each one loads the rest on top of these.
