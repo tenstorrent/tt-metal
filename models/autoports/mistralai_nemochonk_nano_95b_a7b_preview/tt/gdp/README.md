@@ -175,6 +175,11 @@ than it (5 us at B=1; 13-30 us at B=16 with 48 cores sharing DRAM). Since then t
 (cb_cb, cb_cf: 36 KB per core) are resident L1 tensors (`GdpResident`), not read per program: -1.7 MB of DRAM reads
 per GDP layer at B=16 (-0.34 MB at B=1).
 
+**In the fused GDP mixer on 4 chips** (tt/fused/gdp_block.py, framework agent; `tt/fused/tests/test_gdp_block.py`
+on LANE=all, TP=4, commit 781d9ba, 4 steps): PASS on all 4 chips, update PCC 0.999998+ vs the device model,
+0.99999+ vs fp32, gain 1.0000 +- 2e-4. B=1: 74.2 us per program (2.3x its DRAM floor); B=16 (2 users per core):
+203.8 us (6.4x). The B=16 gap is the GDP role's serial work after a slow projection delivery (README of tt/fused).
+
 **Prefill expansion rework** (attempt 11, `tests/bench_gdp_expand.py`): q expansion by `repeat_interleave` (only rows
 3t+2 matter) and k through ROW_MAJOR from T = 4096. Layer time 3.07 -> 2.97 ms at 2048, 12.45 -> 11.28 ms at 8192
 (kv-expand 1.12 -> 0.68, q-expand 1.47 -> 0.44 ms). Accuracy unchanged (y 6.0e-3, chunks vs one-shot 2.9e-3).
