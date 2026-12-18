@@ -1,4 +1,4 @@
-Current item: Reduce per-tile overhead in the three-way prompt expert kernel | Started 2026-12-18T07:05:54Z | Next: Measure each projection and try pipelined pairs | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Verify task-scoped SWE image evidence and inventory | Started 2026-12-18T07:07:01Z | Next: Inspect compact KV divergence, then profile expert overlap | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -8,7 +8,7 @@ Validation is in progress on all four chips. These checkpoints span different co
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 4096/32768 took 8.916/9.242 ms (63.62/62.61%) at fbcd334795. Earlier 1048576 took 13.587 ms (49.23%). B16 4096/32768 took 31.451/32.805 ms (51.71/50.78%) at 2e438dd497. | Retime at 1M and close residual gaps. |
+| Sampled decode on seeded KV | B1 4096/32768 took 8.916/9.242 ms (63.62/62.61%) at fbcd334795. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 31.451/32.805 ms (51.71/50.78%) at 2e438dd497. | Close residual gaps, particularly long attention. |
 | Cold prompt through adapter | 3f87d27be9 T32768 6.481 s (~9.9% FPU). 1M arena fits with 199 MB free after traces in earlier capacity check. | Close the 4K and 32K TTFT gaps and measure 1M. |
 | Served | 22288b161d, 128 in and 128 out at one user, 119.84 tokens/s and TTFT 92.25 ms. At 16 users 32.05 tokens/s/user and 412.56 aggregate. Zero host samples across both. 4096 and 32768 TTFT 0.754 and 6.468 s. | Complete sweep and API qualification. |
 | FP32 comparison | 3f87d27be9 short and 32K mean KL 0.00223 and 0.00183, top-1 agreement 99.17% and 98.55%. Agent after 33811 tokens KL 0.00197, top-1 99.22%. | Check all buckets on release configuration and finish the 1M CPU reference. |
@@ -714,3 +714,7 @@ At full concurrency the scheduler dispatched B16 steps at 29.94, 30.11 and 26.94
 1797577408 weighted lane assignment K=0/6/7/8 exact, 7608/7603/7604/7598 µs L5, 7584/7598/7624/7592 L27. Latest W2 arrival improved by 110 µs but end-to-end was flat. Keep equal assignment. Effort ~0.10 h. The next attention trial uses two outstanding reads in index scoring during concurrent logits production. Expect at most 0.12 s at T32768 and ~40 s at T1048576 from halving key stalls (0.20 h).
 
 07:05 UTC. 1797577446 78a7ef7c41 original, paired SRAM copies, paired unpacker. T513 2499/3893/3698 µs, T2048 4811/7423/6969 µs. The two corrected modes are exact (0.00204528 relative to fp32 at T2048) and both slower than the three-lane schedule. Activation tilization saved 454 µs versus 494 expected. ~0.21 h elapsed including queue and correction. Test Blackhole row MOP on W1/W2. 1797577066 puts upper bound for dot overhead at ~290 µs in isolation. Expect 100–150 µs, estimate 0.07 h. Preserve K order and exact outputs.
+
+07:06 UTC. 1797577472 78a7ef7c41 B1 cache 1048576 seeded from real 512-token data with noisy extensions, compressed, 5×8 steps. 6.6889 ms DRAM floor. Forward 12.1201 ms 55.188%. Feedback 12.1852 vs 13.587 ms, 54.893%. Offline-only guard extends 40 steps past the full context. Live HTTP is capped at prompt plus output of 1048576. Sampled M 3.049 ms, DSA 4.221 ms (3.657 in attention after QKV), dense 0.372 ms, experts 3.583 ms. The full cache holds one user.
+
+SWE build support, 0.15 h budget plus unattended local builds. 41/100 instances qualified so far. Add a separate local image tag to isolate task-specific dependency solver fixes. Require pinned dataset revision, base commit, exact scripts, image ancestry, build and import evidence. Preserve stock runs and grading. Qualified image details in [eval notes](eval/notes.md).

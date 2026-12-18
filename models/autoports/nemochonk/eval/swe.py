@@ -23,10 +23,10 @@ from common import (
     snapshot,
     token_counts,
 )
+from swe_images import QUALIFIED, STOCK, check_local, check_run, verify_evidence
 
 MINI_VERSION = "2.4.6"
 VERIFIER_VERSION = "4.1.0"
-IMAGE_TAG = f"nemochonk-swebench-{VERIFIER_VERSION}"
 STEPS = 250
 GENERATION_CAP = 16384
 API_TIMEOUT = 1800
@@ -63,6 +63,15 @@ def prepare(args):
         if row["difficulty"].strip() != entry["difficulty"]:
             raise ValueError(f"Unexpected difficulty for {entry['id']}: {row['difficulty']!r}")
         chosen.append(row)
+    parquet_sha = hashlib.sha256(args.parquet.read_bytes()).hexdigest()
+    evidence = None
+    image_tag = STOCK
+    if args.image_manifest is not None:
+        evidence = verify_evidence(
+            json.loads(args.image_manifest.read_text()), chosen, TASKS["swe"]["revision"], parquet_sha, make_test_spec
+        )
+        check_local(evidence)
+        image_tag = QUALIFIED
     output = args.out.resolve()
     server_config = args.server_config.read_text() if args.server_config else None
     output.mkdir(parents=True, exist_ok=False)
@@ -72,7 +81,7 @@ def prepare(args):
         {
             "instance_id": row["instance_id"],
             "problem_statement": row["problem_statement"],
-            "image_name": make_test_spec(row, instance_image_tag=IMAGE_TAG, env_image_tag=IMAGE_TAG).instance_image_key,
+            "image_name": make_test_spec(row, instance_image_tag=image_tag, env_image_tag=image_tag).instance_image_key,
         }
         for row in chosen
     ]
@@ -110,9 +119,9 @@ def prepare(args):
         "--dataset_name",
         str(truth),
         "--tag",
-        IMAGE_TAG,
+        image_tag,
         "--env_image_tag",
-        IMAGE_TAG,
+        image_tag,
         "--max_workers",
         str(args.workers),
     ]
@@ -146,9 +155,9 @@ def prepare(args):
         "--namespace",
         "none",
         "--instance_image_tag",
-        IMAGE_TAG,
+        image_tag,
         "--env_image_tag",
-        IMAGE_TAG,
+        image_tag,
         "--cache_level",
         "instance",
         "--timeout",
@@ -160,13 +169,13 @@ def prepare(args):
     ]
     manifest = {
         "dataset_revision": TASKS["swe"]["revision"],
-        "parquet_sha256": hashlib.sha256(args.parquet.read_bytes()).hexdigest(),
+        "parquet_sha256": parquet_sha,
         "task_set": args.task_set,
         "tasks": task_ids(args.task_set),
         "card_reference": None,
         "versions": expected_versions,
         "workers": args.workers,
-        "image_tag": IMAGE_TAG,
+        "image_tag": image_tag,
         "model": model,
         "server_config": server_config,
         "image_command": image_cmd,
@@ -176,6 +185,8 @@ def prepare(args):
         "agent_config": config,
         "model_attempts": API_ATTEMPTS,
     }
+    if evidence is not None:
+        manifest["image_evidence"] = evidence
     dump(output / "manifest.json", manifest)
     return manifest
 
@@ -265,6 +276,7 @@ def main():
         type=Path,
         default=snapshot("swe", "princeton-nlp/SWE-bench_Verified", "data/test-00000-of-00001.parquet"),
     )
+    prep.add_argument("--image-manifest", type=Path, help="Use the qualified local image set instead of stock tags")
     prep.add_argument("--out", type=Path, required=True)
     prep.add_argument("--api-base", default="http://127.0.0.1:8000/v1")
     prep.add_argument("--model", default="mistralai/NemoChonk-Nano-95B-A7B-Preview")
@@ -285,6 +297,7 @@ def main():
         prepare(args)
     elif args.mode == "execute":
         manifest = json.loads((output / "manifest.json").read_text())
+        check_run(output, manifest)
         run_env = os.environ.copy()
         run_env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(HERE), run_env.get("PYTHONPATH"))))
         run_env["NEMOCHONK_SWE_REPLY_LOG"] = str(output / "model_replies.jsonl")

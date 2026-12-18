@@ -155,6 +155,8 @@ def harness(args, base):
     else:
         # Build the pinned images once before acquiring the serving slot.
         # Verification and fetched-fix auditing are separate CPU stages.
+        if args.swe_images:
+            opts.extend(["--image-manifest", str(args.swe_images.resolve())])
         command = [str(args.swe_python), str(EVAL / "swe.py")]
         subprocess.run([*command, "prepare", args.task, *opts], check=True)
         env = dict(
@@ -175,8 +177,11 @@ def main():
     )
     prefix_features(p)
     p.add_argument("--prefix-slots", type=int, choices=range(33), default=0, help="Opt into model-owned GDP snapshots")
+    p.add_argument("--swe-images", type=Path, help="Use the qualified SWE image manifest, with digest checks")
     p.add_argument("--swe-python", type=Path, help="Python executable in the dedicated SWE environment")
     args = p.parse_args()
+    if args.swe_images and not args.task.startswith("swe"):
+        p.error("--swe-images applies only to SWE tasks")
     if args.task.startswith("swe") and not args.swe_python:
         p.error("Select the dedicated SWE interpreter with --swe-python")
     if args.task.startswith("gpqa") and args.context <= 65536:
