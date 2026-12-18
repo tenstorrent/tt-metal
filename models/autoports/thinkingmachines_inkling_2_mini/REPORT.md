@@ -1,4 +1,4 @@
-Current item: measure SiTU and relative precision through the full graph | started 2026-12-18 19:02:36 UTC | next: finish long HTTP checks and inspect trajectory drift | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
+Current item: run SWE short with frozen 4b7a2a12817 and instrument early precision | started 2026-12-18 19:05:23 UTC | next: audit the two SWE outcomes and test the next fused layer variants | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
 
 # Inkling 2 Mini on QB2
 
@@ -1152,3 +1152,33 @@ The seven-stage timings above place the controlled front and MLP mix at up to 74
 At 3919bfa49f7 the offline SiTU comparison isolates a significant remaining approximation. The standard softcap uses the Sollya tanh polynomial even in the FP32 destination mode. On activations from the 48 visits the relative errors were 0.000615–0.001000 for stock and 1.51e-7–1.83e-7 for the rational replacement. With the same router and first projection on visits 0, 5, 18, 23 and 47, the errors after down projection using the two-term activation were 0.000453–0.000856 and 1.75e-6–2.03e-6. Allow 0.04 h for graph integration, 0.08 h device. Match the wide and narrow implementations, check isolated goldens and the long tail separately and together with the two-term relative query. Check a B1-only specialization using active faces against the entire tile. Expose the previously built expert overlap options to the diagnostic probes. Keep the public generator unchanged pending checks.
 
 The 32,768-token repeat with continuation captures completed at 19:02:47 UTC. All 48 layer snapshots were written. Hidden states and logits reproduced exactly against the initial FP32 goldens. Actual 1,929.51 s (0.536 h), peak RSS 15.87 GiB. Input and sample filters unchanged.
+
+### Separating KV storage error from propagation
+
+The f1f159c9948 continuation used the six corrected paths. For every visit, recomputing the FP32 context at every eighth query agreed to within 1e-5 relative L2. The next comparison replaces just the prior history, retaining every query, relative input, sink and key/value in the suffix at FP32. The first two error columns compare stored K and V to the FP32 history. The next two compare attention using actual device history or rounded ideal history to attention using full FP32 history. Prefix mass includes the sink in the normalization. The route and output columns use all 461 suffix rows and the original device graph. The table lists the first visit and all eight global visits.
+
+| Visit | K | V | Context with TT history | With rounded FP32 history | Prefix mass | Changed expert sets | Output |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 0.000547 | 0.000471 | 0.0000653 | 0.0000560 | 14.4% | 0.22% | 0.003250 |
+| 5 | 0.003508 | 0.005612 | 0.0010307 | 0.0002753 | 45.8% | 1.30% | 0.003729 |
+| 11 | 0.057046 | 0.088547 | 0.0164119 | 0.0001964 | 38.8% | 8.68% | 0.034099 |
+| 17 | 0.105157 | 0.163263 | 0.0442118 | 0.0002044 | 51.5% | 6.51% | 0.029742 |
+| 23 | 0.191804 | 0.273670 | 0.0541925 | 0.0001870 | 43.6% | 28.20% | 0.107566 |
+| 29 | 0.193208 | 0.288488 | 0.0754447 | 0.0002151 | 50.5% | 18.44% | 0.071272 |
+| 35 | 0.272538 | 0.372213 | 0.0818332 | 0.0001606 | 51.0% | 39.48% | 0.162994 |
+| 41 | 0.255938 | 0.350088 | 0.0750916 | 0.0001802 | 53.6% | 36.23% | 0.156576 |
+| 47 | 0.240355 | 0.299555 | 0.0316569 | 0.0002788 | 37.5% | 31.02% | 0.153220 |
+
+Across visits, 5,019 of 22,128 expert sets differed. The gap between the two context columns measures accumulated upstream divergence. Earlier rounding can induce new expert choices, so an ideal-history cast alone also underestimates the effect of changing precision throughout the graph. At the final visit the context error with actual history is 113.5 times the isolated packing error. The CPU-only short activation experiment at c0531fbfd6f estimates KL mean/p95 and top-1 of 0.009587/0.027526, 96.93% for the existing casts, 0.006956/0.020669, 98.19% with paired relative queries, then 0.002065/0.007806, 99.10% retaining FP32 normalized KV as well. It omits hardware reduction errors. The initial 128 positions remain sensitive. The first-bucket p95 increased from 0.0779 to 0.0939 for paired relative queries alone. These are sensitivity measurements only.
+
+At 19:04:11 UTC the supplemental 524,288-position reference started. Using eight CPU threads, one 256-query global block took 1.766 / 3.431 / 5.201 / 7.206 s at 131K / 262K / 393K / 524K. The integrated estimate is 15.93 h for global attention plus ~5.5 h for other layers, 25–29 h allowing for contention. At 1,048,576 the quadratic term alone projects to 63.7 h, beyond the 48 h budget.
+
+### Staggered HTTP generation at 4b7a2a12817
+
+The full profile passed. The greedy and seeded HTTP control requests and their repeats matched the generator. Ten staggered streams reached nine simultaneously generating requests. The two longest responses completed at 10,047 and 10,241 tokens. Six shorter streams reproduced token IDs in solo runs. The 30,000-token parent and 17-token follow-up after generation used 29,952 cached tokens. The follow-up and independent cold prefill produced the same 97 IDs. Zero host samples in 11,318 decode steps, 62,935 uncached prefill tokens. Elapsed ~0.088 h. These are first-run recordings, with the earlier independent generator controls. Time for the full HTTP sweep before these controls was ~0.017 h.
+
+The SWE short evaluation started at 19:05 UTC on the same unmodified process. Use its own preflight and counters. This is an early checkpoint. Scoring and solution review are pending.
+
+### Optional extra precision in the first visits
+
+Estimate 0.8–1.2 agent h for kernels, 0.2 h for graph integration plus tests. Correcting the first six visits requires one buffer set with an additional 128 KiB per page on each chip. At 9232 physical pages this is 1.127 GiB. Twelve visits cost 2.254 GiB. Use two terms each for Q, K, V and the numerator weights, accumulating high by high and both cross terms in FP32. The additional cache read for B1 32K over the first twelve visits is 74 MiB per chip, 0.152 ms at peak bandwidth. Release decisions depend on the short and long measurements, including the paired query and SiTU gains already in testing.
