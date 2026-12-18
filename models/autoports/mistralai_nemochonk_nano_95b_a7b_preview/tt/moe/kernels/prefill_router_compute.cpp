@@ -7,7 +7,6 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/eltwise_binary_sfpu.h"
-#include "api/compute/eltwise_unary/sigmoid.h"
 #include "api/compute/pack.h"
 
 void kernel_main() {

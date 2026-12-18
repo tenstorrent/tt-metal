@@ -361,6 +361,7 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores):
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
     (CB_LIST, CB_CTL, CB_XRM, CB_WT, CB_W1, CB_W2, CB_CNT, CB_X2, CB_H2, CB_YRM) = range(10)
     list_cap = T
+    capr = router_layout(T, G)[0] * 32
     cbs = [
         _cbd(crs, CB_LIST, ttnn.uint32, 64 + list_cap * 8, 2),
         _cbd(crs, CB_CTL, ttnn.uint32, 16, 2),
@@ -368,7 +369,7 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores):
         _cbd(crs, CB_WT, ttnn.float32, 4096, MT2, [32, 32]),
         _cbd(crs, CB_W1, wdt, tb, 2 * L.K_TILES, [32, 32]),
         _cbd(crs, CB_W2, wdt, tb, 128, [32, 32]),
-        _cbd(crs, CB_CNT, ttnn.uint32, max(64, n_rc * 64), 1),
+        _cbd(crs, CB_CNT, ttnn.uint32, n_rc * 64 + capr * 8, 1),
         _cbd(crs, CB_X2, ttnn.bfloat16, 2048, MT2 * L.K_TILES, [32, 32]),
         _cbd(crs, CB_H2, ttnn.bfloat16, 2048, MT2 * L.H_TILES, [32, 32]),
         _cbd(crs, CB_YRM, ttnn.bfloat16, 32 * 128 * 2, 2, [32, 32]),
@@ -385,7 +386,7 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores):
     kernels = [
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_moe_reader.cpp"), core_ranges=crs,
                               compile_time_args=[CB_LIST, CB_CTL, CB_XRM, CB_WT, CB_W1, CB_W2, tb, MT2, list_cap, G,
-                                                 CB_CNT] + _tacc(bcnt) + _tacc(blist) + _tacc(x_rm),
+                                                 CB_CNT, capr] + _tacc(bcnt) + _tacc(blist) + _tacc(x_rm),
                               runtime_args=rr,
                               config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1,
                                                                        noc=ttnn.NOC.NOC_1)),

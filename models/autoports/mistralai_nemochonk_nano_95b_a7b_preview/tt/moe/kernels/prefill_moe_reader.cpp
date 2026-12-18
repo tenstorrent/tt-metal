@@ -9,7 +9,7 @@
 //   tiles 24+4nb.. of unit h -> cb_w2 (128 tiles, [h][n] order).
 // Ends with ctl {0}.
 // CT: cb_list, cb_ctl, cb_xrm, cb_wt, cb_w1, cb_w2, tile_bytes, MT_MAX, LIST_CAP, G, cb_cnt,
-//     TensorAccessorArgs(counts, lists, x)
+//     CAPR, TensorAccessorArgs(counts, lists, x)
 // RT: counts_addr, lists_addr, x_addr, w_addr, expert_stride, n_rc, g, e_lo, e_hi
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -26,7 +26,8 @@ void kernel_main() {
     constexpr uint32_t LIST_CAP = get_compile_time_arg_val(8);
     constexpr uint32_t G = get_compile_time_arg_val(9);
     constexpr uint32_t cb_cnt = get_compile_time_arg_val(10);
-    constexpr auto ca = TensorAccessorArgs<11>();
+    constexpr uint32_t CAPR = get_compile_time_arg_val(11);  // max entries of one router bucket page
+    constexpr auto ca = TensorAccessorArgs<12>();
     constexpr auto la = TensorAccessorArgs<ca.next_compile_time_args_offset()>();
     constexpr auto xa = TensorAccessorArgs<la.next_compile_time_args_offset()>();
     constexpr uint32_t unit_bytes = 48 * tb;
@@ -66,15 +67,20 @@ void kernel_main() {
         auto* list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lp);
         const uint32_t n = tot[k] < LIST_CAP ? tot[k] : LIST_CAP;  // host sizes LIST_CAP >= T
         list[0] = n;
+        // bucket pages land in an aligned scratch (NoC src/dst alignment), then are appended word by word
         uint32_t at = 0;
+        auto* scr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_l1 + n_rc * 64);
         for (uint32_t rc = 0; rc < n_rc && at < n; ++rc) {
             const uint32_t c = cnt[rc * 16 + k];
             if (c) {
-                noc_async_read(blist.get_noc_addr(rc * E + e), lp + 64 + at * 8, c * 8);
+                noc_async_read(blist.get_noc_addr(rc * E + e), cnt_l1 + n_rc * 64, c * 8);
+                noc_async_read_barrier();
+                for (uint32_t i = 0; i < 2 * c; ++i) {
+                    list[16 + 2 * at + i] = scr[i];
+                }
                 at += c;
             }
         }
-        noc_async_read_barrier();
         auto* ent = list + 16;
         cb_push_back(cb_list, 1);
         const uint32_t ebase = w_addr + e * expert_stride;
