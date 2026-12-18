@@ -151,6 +151,9 @@ constexpr bool EXP_KSPLIT = NAMED("EXP_KSPLIT") != 0;
 // the first pass; both histograms go out in one exchange; when round 1 lands on that bucket the threshold comes out of
 // it (no rescan, no second exchange), else the normal round 2 runs
 constexpr bool EXP_SPEC = NAMED("EXP_SPEC") != 0;
+// small-write runs (combiner head rows, the leader's output rows) as stateful one-packet NoC writes, grouped by
+// destination core (each plain noc_async_write reprograms the command buffer: ~60 ticks a 32 B write)
+constexpr bool EXP_OUTW = NAMED("EXP_OUTW") != 0;
 constexpr uint32_t s_entry = NAMED("s_entry");    // CCL core: leaders entered the program (NB; entry handshake)
 
 // common runtime args (per chip)
@@ -1232,6 +1235,32 @@ void kernel_main() {
         cb_wait_front(cb_cout, my_ndt);
         const uint32_t cb0 = get_read_ptr(cb_cout);
         const uint32_t land0 = base_of(cb_land);
+        if constexpr (EXP_OUTW) {  // this chip's rows to the leader, then the other chips' to the CCL core
+            noc_async_write_one_packet_set_state(peer_addr(0, land0), 32);
+            for (uint32_t kk = 0; kk < my_ndt; ++kk) {
+                const uint32_t k = g + kk * G;
+                for (uint32_t hh = 0; hh < 4; ++hh) {
+                    const uint32_t s0 = cb0 + kk * 2048 + tofs(4 * rank + hh, 0, 2);
+                    const uint32_t dst = land0 + (4 * rank + hh) * LROW + 64 * k;
+                    noc_async_write_one_packet_with_state(s0, dst);
+                    noc_async_write_one_packet_with_state(s0 + 512, dst + 32);
+                }
+            }
+            if (ND > 1) {
+                noc_async_write_one_packet_set_state(ccl_addr(carg(A_CP)), 32);
+                for (uint32_t kk = 0; kk < my_ndt; ++kk) {
+                    const uint32_t k = g + kk * G;
+                    for (uint32_t h = 0; h < 4 * ND; ++h) {
+                        const uint32_t d = h / 4, hh = h % 4;
+                        if (d == rank) continue;
+                        const uint32_t s0 = cb0 + kk * 2048 + tofs(h, 0, 2);
+                        const uint32_t dst = carg(A_CP) + ((u * (ND - 1) + d - (d > rank)) * 4 + hh) * LROW + 64 * k;
+                        noc_async_write_one_packet_with_state(s0, dst);
+                        noc_async_write_one_packet_with_state(s0 + 512, dst + 32);
+                    }
+                }
+            }
+        } else {
         for (uint32_t kk = 0; kk < my_ndt; ++kk) {
             const uint32_t k = g + kk * G;
             for (uint32_t h = 0; h < 4 * ND; ++h) {  // head h = 4d + hh: its two 32 B face rows straight from the tile
@@ -1242,6 +1271,7 @@ void kernel_main() {
                 noc_async_write(s0, dst, 32);
                 noc_async_write(s0 + 512, dst + 32, 32);
             }
+        }
         }
         noc_async_write_barrier();
         noc_semaphore_inc(peer_addr(0, get_semaphore(s_merged)), my_ndt);
@@ -1321,6 +1351,16 @@ void kernel_main() {
         if constexpr (IN_LAND) {  // face rows straight into the relay's landing: head h, d tile k -> tile 8h + k, row u % RR
             const uint32_t oxy = carg(A_OUTXY);
             const uint32_t lo = carg(A_LOUT) + (u / RR) * LOUT_RT + (u % RR) * 32;
+            if constexpr (EXP_OUTW) {
+                noc_async_write_one_packet_set_state(get_noc_addr(oxy & 0xFFFF, oxy >> 16, lo), 32);
+                for (uint32_t k = 0; k < 8; ++k) {
+                    for (uint32_t h = 0; h < 4; ++h) {
+                        const uint32_t d = lo + (8 * h + k) * RR * 64;
+                        noc_async_write_one_packet_with_state(cb0 + k * 2048 + tofs(h, 0, 2), d);
+                        noc_async_write_one_packet_with_state(cb0 + k * 2048 + tofs(h, 16, 2), d + RR * 32);
+                    }
+                }
+            } else
             for (uint32_t k = 0; k < 8; ++k) {
                 for (uint32_t h = 0; h < 4; ++h) {
                     const uint32_t d = lo + (8 * h + k) * RR * 64;
