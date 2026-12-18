@@ -3,12 +3,14 @@
 
 """Datacopy."""
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Optional, Sequence
 
 from helpers.data_format_inference import unpacks_to_dest
 from helpers.llk_params import DataCopyType
 
 from ...data_transfer_blocks.data_transfer_blocks import DEST_32_BIT_FORMATS
+from ...data_transfer_blocks.l1_codec import datums_per_tile
 from ..chain import Chain, Dest, In, Out, Reg
 from ..golden import FoldLayout, Golden, OpConfig
 
@@ -30,11 +32,18 @@ class DataCopyGolden(Golden):
         data_copy_type: Optional[DataCopyType] = None,
         arch: Optional["Arch"] = None,
         blocks=None,
+        *,
+        tilize_ct_dim: Optional[int] = None,
     ):
         """`data_copy_type` names the src register. None goes straight to Dest
-        wherever the harness unpacks to Dest, and through SrcA elsewhere."""
+        wherever the harness unpacks to Dest, and through SrcA elsewhere.
+
+        `tilize_ct_dim` says the input holds whole rows of that many tiles,
+        which the unpacker tilizes.
+        """
         super().__init__(arch, blocks)
         self.data_copy_type = data_copy_type
+        self.tilize_ct_dim = tilize_ct_dim
 
     def output_tile_count(
         self, layout: FoldLayout, operand_tiles: Sequence[int]
@@ -58,6 +67,8 @@ class DataCopyGolden(Golden):
             register, unpack = Reg.SRC_B, self.l1_to_srcB
         else:
             register, unpack = Reg.SRC_A, self.l1_to_srcA
+        if self.tilize_ct_dim is not None:
+            return self._tilize_chain(cfg, direct, register, unpack)
         chain = Chain()
         for tile in range(cfg.output_tiles):
             if direct:
@@ -76,5 +87,41 @@ class DataCopyGolden(Golden):
                         mov=True,
                     ),
                 )
+            chain.then(self.dest_to_l1(cfg, into=Out(tile), source=Dest(tile)))
+        return chain
+
+    def _tilize_chain(self, cfg: OpConfig, direct: bool, register, unpack) -> Chain:
+        """The copy for an input of whole rows, which the unpacker tilizes.
+
+        A tilize reads rows that span tiles, so the unpack takes the operand in
+        one step. The src register holding every tile at once is a modelling
+        shortcut, the MOVs still go a tile at a time.
+        """
+        tiles = range(cfg.output_tiles)
+        read = replace(cfg, geometry=cfg.geometry.but(tilize_ct_dim=self.tilize_ct_dim))
+        sources = [In(0, tile) for tile in tiles]
+        chain = Chain()
+        if direct:
+            chain.then(
+                self.l1_to_dest(
+                    read, source=sources, into=[Dest(tile) for tile in tiles]
+                )
+            )
+        else:
+            chain.then(unpack(read, source=sources, into=register, index=0))
+            per_tile = datums_per_tile(cfg.geometry.num_faces, cfg.geometry.face_r_dim)
+            for tile in tiles:
+                chain.then(
+                    self.src_to_dest(
+                        cfg,
+                        lambda regs, lo=tile * per_tile: regs[register][
+                            lo : lo + per_tile
+                        ],
+                        reads=(register,),
+                        into=Dest(tile),
+                        mov=True,
+                    )
+                )
+        for tile in tiles:
             chain.then(self.dest_to_l1(cfg, into=Out(tile), source=Dest(tile)))
         return chain
