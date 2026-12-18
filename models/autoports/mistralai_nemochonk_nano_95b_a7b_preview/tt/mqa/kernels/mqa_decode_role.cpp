@@ -123,7 +123,7 @@ constexpr uint32_t o_stage = NAMED("o_stage");
 constexpr uint32_t o_lq = NAMED("o_lq");  // [ND][2 KB] q heads of every chip (leader lands them, multicasts to the group)
 constexpr uint32_t o_lh = NAMED("o_lh");  // leader: [2 rounds][ND][HWORDS] chip histograms (bins | slice totals)
 // program semaphores (ids; the CCL core's ones are incremented by the group cores)
-constexpr uint32_t s_const = NAMED("s_const");    // group: constants landed (1), gathered q landed (2)
+constexpr uint32_t s_const = NAMED("s_const");    // group: + 1 per constant tile from another core, + 1 gathered q
 constexpr uint32_t s_in = NAMED("s_in");          // slice inbox: G per round
 constexpr uint32_t s_merged = NAMED("s_merged");  // leader inbound: merged slices (G per round), maxima (G),
                                                   // local combiners' rows (8)
@@ -295,37 +295,12 @@ void kernel_main() {
     const uint32_t u = parg(P_U), g = parg(P_G);
     const uint32_t rank = carg(A_RANK);
     tr.mark(1);
-    // ---- constants: group leader reads them and multicasts to the group rectangle
+    // ---- constants: every core of the group reads its share (tiles i = g mod G) from DRAM and multicasts them to
+    //      the group (DRAM reads and multicasts in parallel instead of one core's 56 KB); position and page table
+    //      reads go out with them
     cb_reserve_back(cb_const, N_CONST);
     const uint32_t cbase = get_write_ptr(cb_const);
-    if (g == 0) {
-        const InterleavedAddrGen<true> cg{.bank_base_address = carg(A_CONST), .page_size = 2048};
-        for (uint32_t i = 0; i < N_CONST; ++i) {
-            noc_async_read(cg.get_noc_addr(i), cbase + i * 2048, 2048);
-        }
-        noc_async_read_barrier();
-        if (G > 1) {
-            for (uint32_t r = 0, nr = parg(P_NR); r < nr; ++r) {
-                if (const uint32_t n = rect_others(r)) {
-                    noc_async_write_multicast(cbase, rect_mcast(r, cbase), N_CONST * 2048, n);
-                }
-            }
-            noc_async_write_barrier();
-            for (uint32_t r = 0, nr = parg(P_NR); r < nr; ++r) {
-                if (const uint32_t n = rect_others(r)) {
-                    noc_semaphore_inc_multicast(rect_mcast(r, get_semaphore(s_const)), 1, n);
-                }
-            }
-            noc_async_atomic_barrier();
-        }
-    } else {
-        noc_semaphore_wait_min(L1W(get_semaphore(s_const)), 1);
-    }
-    cb_push_back(cb_const, N_CONST);
-    tr.mark(0x10);
-    const uint32_t zero_tile = cbase + K_ZERO * 2048;
-
-    // ---- position, page table, local key groups
+    const uint32_t const_mine = (N_CONST > g) ? (N_CONST - 1 - g) / G + 1 : 0;
     const uint32_t stage = dm(o_stage);
     {
         const InterleavedAddrGen<true> pg{.bank_base_address = carg(A_POS), .page_size = 128};
@@ -333,7 +308,29 @@ void kernel_main() {
         const uint32_t ptb = carg(A_PTB);
         const InterleavedAddrGen<true> ptg{.bank_base_address = carg(A_PT), .page_size = ptb};
         noc_async_read(ptg.get_noc_addr(u), dm(o_pt), ptb);
+        const InterleavedAddrGen<true> cg{.bank_base_address = carg(A_CONST), .page_size = 2048};
+        for (uint32_t i = g; i < N_CONST; i += G) {
+            noc_async_read(cg.get_noc_addr(i), cbase + i * 2048, 2048);
+        }
         noc_async_read_barrier();
+    }
+    if (G > 1) {
+        if (const_mine) {
+            for (uint32_t i = g; i < N_CONST; i += G) {
+                for (uint32_t r = 0, nr = parg(P_NR); r < nr; ++r) {
+                    if (const uint32_t n = rect_others(r)) {
+                        noc_async_write_multicast(cbase + i * 2048, rect_mcast(r, cbase + i * 2048), 2048, n);
+                    }
+                }
+            }
+            noc_async_write_barrier();
+            for (uint32_t r = 0, nr = parg(P_NR); r < nr; ++r) {
+                if (const uint32_t n = rect_others(r)) {
+                    noc_semaphore_inc_multicast(rect_mcast(r, get_semaphore(s_const)), const_mine, n);
+                }
+            }
+            noc_async_atomic_barrier();
+        }
     }
     volatile tt_l1_ptr uint32_t* pt = L1W(dm(o_pt));
     // pos < 0: inactive row: no keys anywhere (every core empty: the output row is 0), no append, no page-table use
@@ -362,6 +359,10 @@ void kernel_main() {
         *L1W(get_semaphore(s_meta)) = 1;  // BRISC may read the meta copy
     }
     tr.mark(0x11);
+    noc_semaphore_wait_min(L1W(get_semaphore(s_const)), N_CONST - const_mine);  // the other cores' constant tiles
+    cb_push_back(cb_const, N_CONST);
+    tr.mark(0x10);
+    const uint32_t zero_tile = cbase + K_ZERO * 2048;
     if constexpr (IN_LAND) {
         const uint32_t rt = u / RR, r = u % RR;
         // ---- h statistics for the q-LayerNorm: core g takes the 32x32 views g, g + G, .. of its user's act row tile
@@ -551,9 +552,9 @@ void kernel_main() {
             noc_semaphore_set(gs, 0);
             tr.mark(0x30);
         }
-        group_put(dm(o_lq), dm(o_lq), ND * 2048, s_const);  // s_const: 2nd increment
+        group_put(dm(o_lq), dm(o_lq), ND * 2048, s_const);  // s_const: + 1 after the constant tiles
     } else {
-        noc_semaphore_wait_min(L1W(get_semaphore(s_const)), 2);
+        noc_semaphore_wait_min(L1W(get_semaphore(s_const)), N_CONST - const_mine + 1);
     }
     cb_reserve_back(cb_qrm, N_QA);  // rows 4r+h = head 4r+h (chip r's slot is its 4 rows), rows >= 4 ND zero
     {
@@ -920,7 +921,10 @@ void kernel_main() {
     }
     *L1W(get_semaphore(s_sel)) = 1;
     tr.mark(5);
-    const uint32_t zero_tile = base_of(cb_const) + K_ZERO * 2048;  // landed before NCRISC wrote the meta
+    const uint32_t zero_tile = base_of(cb_const) + K_ZERO * 2048;
+    if (G > 1) {  // the constant tiles of the other cores have landed (dense users get here without TRISC's scores)
+        noc_semaphore_wait_min(L1W(get_semaphore(s_const)), N_CONST - ((N_CONST > g) ? (N_CONST - 1 - g) / G + 1 : 0));
+    }
     if (g == 0 && ND < 8) {  // zero the landing rows no chip writes (rows >= 4 ND), off the critical path
         for (uint32_t off = 4 * ND * LROW; off < 32 * LROW; off += 2048) {
             const uint32_t n = 32 * LROW - off < 2048 ? 32 * LROW - off : 2048;
