@@ -140,7 +140,12 @@ def point(net, cache, ids, batch, contexts, variant):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--variant", nargs="+", choices=("INK_STRIPE", "INK_MULTICAST"), default=())
+    ap.add_argument(
+        "--variant",
+        nargs="+",
+        choices=("INK_STRIPE", "INK_MULTICAST", "INK_DIRECT", "INKLING_FIXED_SPLITS"),
+        default=(),
+    )
     ap.add_argument("--contexts", nargs="+", type=int, default=[32768, 4096, 128, 1048448])
     ap.add_argument("--batches", nargs="+", type=int, default=[1, 16])
     args = ap.parse_args()

@@ -15,7 +15,7 @@ from ..rectangles import front_routes
 from ..roofline import VISITS
 
 
-def buffers(cores, stripe=False):
+def buffers(cores, stripe=False, fixed=False):
     if stripe:
         from ..stripe.program import buffers as front_buffers
     else:
@@ -37,7 +37,7 @@ def buffers(cores, stripe=False):
         *front_buffers(cores),
         buffer(cores, 16, ttnn.float32, 1),
         buffer(cores, 17, ttnn.float32, 1),
-        *attention_buffers(cores),
+        *attention_buffers(cores, fixed=fixed),
         *[buffer(cores, i, ttnn.float32, n) for i, n in ((32, 3), (33, 1), (34, 1), (35, 1))],
         *experts[:5],
         *experts[6:],
@@ -138,5 +138,10 @@ def descriptor(
         ]
 
     sem = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(3)]
-    program = fabric.program(kernels, buffers(cores, "INK_STRIPE" in variant), sem, extra_semaphores=semaphores(cores))
+    program = fabric.program(
+        kernels,
+        buffers(cores, "INK_STRIPE" in variant, "INKLING_FIXED_SPLITS" in variant),
+        sem,
+        extra_semaphores=semaphores(cores),
+    )
     return [*r, *wr, output], program

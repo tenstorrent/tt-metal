@@ -93,7 +93,12 @@ def main(mesh, ckpt, opts):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--variant", nargs="+", choices=("INK_STRIPE", "INK_MULTICAST"), default=())
+    ap.add_argument(
+        "--variant",
+        nargs="+",
+        choices=("INK_STRIPE", "INK_MULTICAST", "INK_DIRECT", "INKLING_FIXED_SPLITS"),
+        default=(),
+    )
     ap.add_argument("--dataset", choices=("micro_fp32", "short"), default="micro_fp32")
     ap.add_argument("--modes", choices=("one", "batch", "chunk"), nargs="+", default=["one", "batch", "chunk"])
     ap.add_argument("--isolate", action="store_true")

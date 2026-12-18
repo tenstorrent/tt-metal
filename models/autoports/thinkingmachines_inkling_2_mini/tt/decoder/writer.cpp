@@ -42,15 +42,38 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     const unsigned local = p.worker % 24;
     const unsigned branch = p.worker / 24;
     Group grid(routes);
+#ifdef INK_DIRECT
+    DataflowBuffer landing(p.rows == 16 ? 0 : 2), result(7);
+#else
     DataflowBuffer landing(2), result(7);
+#endif
     landing.reserve_back(72);
     if (branch < groups) {
         stripe::writer<true>(
             local, n, p.control, mlp && p.control ? 3u : branch, {peers + p.worker - local}, states, params, p.rows);
         result.wait_front(3);
+#ifdef INK_DIRECT
+        const unsigned begin = groups == 1 || !branch ? 0 : branch == 1 ? 52 : 61;
+        const unsigned end = groups == 1 || branch == 2 ? 72 : branch == 1 ? 61 : 52;
+        control::Group all{peers};
+        unsigned peer = begin + local % (end - begin);
+        for (unsigned i = begin; i < end; ++i) {
+            if (p.rows == 1) {
+                all.send(result, 0, peer, landing.get_write_ptr() + local * 192, 192);
+            } else {
+                for (unsigned t = 0; t < 3; ++t) {
+                    all.send(result, t * 2048, peer, landing.get_write_ptr() + (local * 3 + t) * 2048, 1024);
+                }
+            }
+            if (++peer == end) {
+                peer = begin;
+            }
+        }
+#else
         for (unsigned r = 0; r < p.rows; ++r) {
             grid.send(result.get_read_ptr() + r * 192, r, groups == 1 ? 0 : branch + 1, local * 192, 192);
         }
+#endif
     }
     grid.finish(p.worker, branch < groups, groups * 24);
     if (branch < groups) {

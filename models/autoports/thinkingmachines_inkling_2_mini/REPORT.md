@@ -1,4 +1,4 @@
-Current item: pinpoint prefill vs decode divergence | started 2026-12-18 16:42:55 UTC | next: validate fused striped visits | latest B1 32768 DRAM utilization: 23.08% at 6d25cf86a51
+Current item: direct distribution of normalized activations | started 2026-12-18 16:45:51 UTC | next: verify fixed-order attention | latest B1 32768 DRAM utilization: 27.34% at 8b8e978196a
 
 # Inkling 2 Mini on QB2
 
@@ -199,3 +199,9 @@ At B1 with 32,768 cached tokens the message visits account for 9.75 ms in the tw
 At 6d25cf86a51 on 553 scored positions, mean KL 0.01808, p95 0.04317 and top-1 96.02%. The first 128 positions had mean 0.05236, p95 0.21132, top-1 92.19%. Final cold and resumed chunk-prefill logits were bit identical. Final chunk vs single-step logits differed by up to 4.46588 on position 578. This is a defect. The initial short check took 0.0204 h on device. Budget 0.2 h to localize. Test adjacent shape transitions on a common prefix and report the first layer that diverges. The attention reduction splits each sequence among 32 cores in B1 and two in B16. Once the third page is present this can change BF16 rounding.
 
 Standalone B1 (790c6958674) and B1/B16 (bf42b9d305d) align all 18 branch cases across batch sizes with bit-exact first rows. Isolated controlled B1 takes 28.6–32.7 µs against the 30–60 µs target. Largest relative error 0.00301 on the single row at visit 41. Integrated speed and final logits remain separate checks.
+
+### Activation distribution
+
+The 8b8e978196a probe passed visits 0, 5, 18, 23 and 47 and first-row batch equality. At B1 32K, 20.4734 ms or 27.34%, a 3.78 ms gain vs an expected 6–8 ms. B16 regressed to 113.039 ms (22.45%). Front + MLP fell to 8.25 ms on B1 but rose to 53.99 ms for B16. The isolated stripe probes account for about 2 ms of the B1 total, leaving roughly 6 ms for distribution and synchronization. The 24 concurrent multicasts contend on overlapping routes. Test staggered unicast and direct 16-row half-tile placement. Target 4–6 ms more reduction at B1 and >25 ms at B16. Estimate 0.12 h. Fit the fixed-order attention experiment by reclaiming 33 KiB of unused space in the striped input.
+
+Output projection (f11be068b10) passed repeated rows and TP4 checks. Visit 5 took 146 µs at 128 and 1682 µs at 2048, above even the 486 µs private-copy bandwidth bound. Wide front (e403f518757) passed all 20 cases. At 128 rows QKV/MLP times were 899/171 µs on visit 0, 2640/167 on visit 5 and 3505/506 on visit 18. Apply the same direct transfers if the improvement is confirmed. First wide output implementation took 0.044 h.

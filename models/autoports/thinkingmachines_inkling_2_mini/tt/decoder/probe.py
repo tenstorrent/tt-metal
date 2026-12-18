@@ -90,7 +90,12 @@ def check(fabric, weights, golden, visit, variant=()):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--variant", nargs="+", choices=("INK_STRIPE", "INK_MULTICAST"), default=())
+    ap.add_argument(
+        "--variant",
+        nargs="+",
+        choices=("INK_STRIPE", "INK_MULTICAST", "INK_DIRECT", "INKLING_FIXED_SPLITS"),
+        default=(),
+    )
     ap.add_argument("--visits", nargs="+", type=int, default=[0, 5, 18, 23, 47])
     ap.add_argument("--batches", nargs="+", type=int, default=[1, 16])
     args = ap.parse_args()

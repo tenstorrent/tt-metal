@@ -64,7 +64,7 @@ static __attribute__((noinline)) void mix(
     }
 }
 static __attribute__((noinline)) void normalize(
-    uint32_t input, uint32_t rows, uint32_t result, bool controlled, bool first, unsigned count) {
+    uint32_t input, uint32_t rows, uint32_t result, bool controlled, bool first, unsigned count, bool tile = false) {
     auto src = reinterpret_cast<const float*>(input);
     auto dst = reinterpret_cast<uint16_t*>(result);
     auto inv = rms_inv(combine(rows, count));
@@ -75,7 +75,7 @@ static __attribute__((noinline)) void normalize(
             if (!controlled) {
                 y = mul(y, read(src + 9 * width + j));
             }
-            bf16_store(dst + z * width + j, y);
+            bf16_store(dst + (tile ? j / 32 * 1024 + (j % 32) / 16 * 256 : z * width + j), y);
         }
     }
 }
@@ -111,7 +111,7 @@ static __attribute__((noinline)) void apply(uint32_t input, uint32_t up, uint32_
 }
 #endif
 
-inline void compute(unsigned local, unsigned blocks, bool controlled, unsigned count) {
+inline void compute(unsigned local, unsigned blocks, bool controlled, unsigned count, bool tile = false) {
     DataflowBuffer in(6), result(7), scratch(8), x(9), gather(10), up(11), norms(12), tiled(13), low(14), weights(15);
     in.wait_front(11);
     auto input = in.get_tile_address(0);
@@ -207,7 +207,14 @@ inline void compute(unsigned local, unsigned blocks, bool controlled, unsigned c
     result.reserve_back(3);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
     for (unsigned r = 0; r < count; ++r) {
-        normalize(input + r * 3840, rows + r * 64, (result.get_write_ptr() << 4) + r * 192, false, blocks == 1, count);
+        normalize(
+            input + r * 3840,
+            rows + r * 64,
+            (result.get_write_ptr() << 4) + r * (tile ? 32 : 192),
+            false,
+            blocks == 1,
+            count,
+            tile);
     }
 #endif
     result.push_back(3);

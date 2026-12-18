@@ -15,10 +15,17 @@ namespace ink::decoder {
 static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     unsigned n = p.blocks + (mlp && p.save);
 #ifdef INK_STRIPE
+#ifdef INK_DIRECT
+    const bool tile = p.rows == 16;
+#else
+    constexpr bool tile = false;
+#endif
     if (p.worker < 24 * (mlp ? 1 : p.groups())) {
-        stripe::compute(p.worker % 24, n, p.control, p.rows);
+        stripe::compute(p.worker % 24, n, p.control, p.rows, tile);
     }
-    channel_input(p.worker, p.rows, n, 0);
+    if (!tile) {
+        channel_input(p.worker, p.rows, n, 0);
+    }
 #else
     if (p.control && (!mlp || p.worker < 24)) {
         control::compute<true>(p.worker % 24, p.rows, n);

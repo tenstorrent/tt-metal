@@ -10,6 +10,12 @@ from ..layer import buffer, kernel, workers
 
 def buffers(cores):
     cbs = ctrl_buffers(cores)
+    # Ten FP32 strips per row, 16 rows. Leave CB28 space for fixed-order attention.
+    cbs[0] = ttnn.CBDescriptor(
+        total_size=11 * 6144,
+        core_ranges=cores,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=6, data_format=ttnn.float32, page_size=6144)],
+    )
     cbs[6] = buffer(cores, 12, ttnn.float32, 6)
     return cbs
 
