@@ -1557,3 +1557,32 @@ a full 1,048,576-way tie, all 14 rounds, interleaved partial word
 delivery, and lengths 65535, 65536 and 65537. Every rank matched
 the original ordered IDs byte for byte and agreed with stable CPU
 top-k. Select tp_digits via --index-mode or --modes for a device A/B.
+
+### Two-level exact quantile for long prompt cutoffs
+
+Cold 1M in 1797600720 took 395.859 s. In 1797596872 the 1048064
+layer-48 regional stress profile had 29.37 µs/token score time of
+which 11.92 was spent in global cutoffs including barriers. In
+1797599603 at 262144 the eight real layers spent 2.63–8.72 µs/token
+in those cutoffs. Barrier delays include score imbalance, so the
+achievable saving is much smaller. The 2048-column histogram takes
+up to 2048 × 6 clipped sums and at most 48 KiB transferred per
+checkpoint, 1.14 µs per worker at 32 bytes/cycle. Negative cutoffs
+are common on layers 48 and 64 and scan over 1024 columns.
+
+Estimate 0.20 h to pack a 4096-entry list into 2048 halfword counts,
+reduce adjacent counts in groups of 64, and scan the coarse then
+fine histogram with full per-shard caps in both passes. A packed
+32-bit sum cannot carry because a complete row has at most 4096
+items. Cut data transfers to 6 × (128 + 128) bytes and the clipped
+sum loop to at most 96 columns, retaining the original threshold
+on every checkpoint. At 45 issue cycles per skipped column and four
+checkpoints, a 1500-column scan can save at most 0.37 µs/token,
+plus reductions in clearing, key lookup, and compaction costs.
+Use a threaded host reference and compare all exact device outputs.
+
+Actual 0.055 h including host checks. Twelve concurrent processors
+ran four consecutive rounds on 28282168 keys. Every one of the 8192
+quantiles matched a stable host sort after clipping each input shard
+at 2048 keys, with ordered candidate lists. Use --compare-fast-cutoff
+with --global-cutoff for device comparisons to the full selection.

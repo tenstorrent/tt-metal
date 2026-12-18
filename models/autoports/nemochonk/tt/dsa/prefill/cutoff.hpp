@@ -20,6 +20,100 @@ inline uint32_t cutoff_edge(uint32_t bin) {
 }
 #endif
 #ifdef GLOBAL_CUTOFF
+#ifdef FAST_CUTOFF
+// Each 8 KiB row holds a fine histogram with 16-bit counts and
+// 32 coarse totals. The last 32 KiB of the scratch is the inbox.
+constexpr uint32_t FINE_BYTES = 4096;
+constexpr uint32_t SUMMARY_BYTES = 128;
+static_assert(CHUNK + TOP == 8192);
+inline auto narrow_counts(uint32_t addr) { return reinterpret_cast<volatile tt_l1_ptr uint16_t*>(words(addr)); }
+inline void packed_histogram(uint32_t row, uint32_t input, uint32_t n) {
+    const auto keys = words(input);
+    auto counts = narrow_counts(row);
+    for (uint32_t j = 0; j < FINE_BYTES / 4; j += 16) {
+#pragma GCC unroll 16
+        for (uint32_t i = 0; i < 16; ++i) {
+            words(row)[j + i] = 0;
+        }
+    }
+    // The tails saturate in their original buckets. Consecutive
+    // keys can collide, so keep every increment ordered.
+    auto add_key = [&](uint32_t key) {
+        const auto sign = key >> 31;
+        const auto value = (key >> 18) - cutoff_anchor(sign);
+        const auto bin = (sign << 10) + (__builtin_expect(value < 1024, 1) ? value : (value >> 31 ? 0 : 1023));
+        counts[bin] = counts[bin] + 1;
+    };
+    uint32_t j = 0;
+    for (; j + 3 < n; j += 4) {
+        const auto a = keys[j], b = keys[j + 1], c = keys[j + 2], d = keys[j + 3];
+        add_key(a);
+        add_key(b);
+        add_key(c);
+        add_key(d);
+    }
+    for (; j < n; ++j) {
+        add_key(keys[j]);
+    }
+    for (uint32_t group = 0; group < 32; ++group) {
+        uint32_t a = 0, b = 0;
+        // Neither halfword can overflow with at most 4096 keys in
+        // the entire source list. Fold adjacent columns in pairs.
+#pragma GCC unroll 16
+        for (uint32_t i = 0; i < 32; i += 2) {
+            a += words(row)[group * 32 + i];
+            b += words(row)[group * 32 + i + 1];
+        }
+        const auto sum = a + b;
+        words(row + FINE_BYTES)[group] = (sum & 65535) + (sum >> 16);
+    }
+}
+
+template <typename Peer>
+inline uint32_t packed_quantile(uint32_t hist, uint32_t shard, Peer peer) {
+    constexpr uint32_t width = SUMMARY_BYTES;
+    const auto inbox = hist + 32768;
+    auto fetch = [&](uint32_t offset) {
+        for (uint32_t j = 0; j < SHARDS; ++j) {
+            noc_async_read(peer(j, hist + shard * 8192 + offset), inbox + width * j, width);
+        }
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+    };
+    fetch(FINE_BYTES);
+    uint32_t seen[SHARDS] = {};
+    auto crosses = [&](uint32_t column, bool fine) {
+        uint32_t next[SHARDS];
+        uint32_t total = 0;
+#pragma GCC unroll 6
+        for (uint32_t j = 0; j < SHARDS; ++j) {
+            const auto local = inbox + j * width;
+            const auto count = fine ? narrow_counts(local)[column] : words(local)[column];
+            const auto n = seen[j] + count;
+            next[j] = n < TOP ? n : TOP;
+            total += next[j];
+        }
+        if (total >= TOP + 96) {
+            return true;
+        }
+#pragma GCC unroll 6
+        for (uint32_t j = 0; j < SHARDS; ++j) {
+            seen[j] = next[j];
+        }
+        return false;
+    };
+    uint32_t group = 31;
+    while (group && !crosses(group, false)) {
+        --group;
+    }
+    fetch(group * width);
+    uint32_t digit = 63;
+    while (digit && !crosses(digit, true)) {
+        --digit;
+    }
+    return group * 64 + digit;
+}
+#endif
 // Four 8 KiB histograms and six 4 KiB half-histograms fit in each
 // processor's 64 KiB CUTOFF scratch. During this exchange the keys and
 // their position lists remain live elsewhere, unchanged and in order.
@@ -51,18 +145,25 @@ inline void global_cutoff(
         invalidate_l1_cache();
     };
     for (uint32_t r = 0; r < 4; ++r) {
-        const auto keys = words(base + r * 32768);
         const auto row = hist + r * 8192;
+#ifdef FAST_CUTOFF
+        packed_histogram(row, base + 32768 * r, sizes[r]);
+#else
+        const auto keys = words(base + r * 32768);
         clear(row);
         auto counts = words(row);
         for (uint32_t i = 0; i < sizes[r]; ++i) {
             const auto bin = cutoff_bin(keys[i]);
             counts[bin] = counts[bin] + 1;
         }
+#endif
     }
     const auto inc = 1u << (bits - 6 * round);
     barrier(inc * 8);
     if (shard < 4) {
+#ifdef FAST_CUTOFF
+        const auto bucket = packed_quantile(hist, shard, peer);
+#else
         const auto incoming = hist + 32768;
         auto fetch = [&](uint32_t offset) {
             for (uint32_t j = 0; j < SHARDS; ++j) {
@@ -93,6 +194,7 @@ inline void global_cutoff(
                 break;
             }
         }
+#endif
         const auto packet = inbox_addr + 32 * shard;
         words(packet)[0] = cutoff_edge(bucket);
         for (uint32_t j = 0; j < SHARDS; ++j) {
@@ -209,7 +311,23 @@ inline void share_cutoff(
         auto keys = words(base + r * 32768);
         auto ids = keys + 4096;
         uint32_t kept = 0;
-        for (uint32_t i = 0; i < sizes[r]; ++i) {
+        uint32_t i = 0;
+#ifdef FAST_CUTOFF
+        auto keep = [&](uint32_t at, uint32_t key) {
+            if (key > threshold[r]) {
+                keys[kept] = key;
+                ids[kept++] = ids[at];
+            }
+        };
+        for (; i + 3 < sizes[r]; i += 4) {
+            const auto a = keys[i], b = keys[i + 1], c = keys[i + 2], d = keys[i + 3];
+            keep(i, a);
+            keep(i + 1, b);
+            keep(i + 2, c);
+            keep(i + 3, d);
+        }
+#endif
+        for (; i < sizes[r]; ++i) {
             const auto v = keys[i];
             if (v > threshold[r]) {
                 keys[kept] = v;

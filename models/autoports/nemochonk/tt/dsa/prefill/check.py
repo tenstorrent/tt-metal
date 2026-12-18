@@ -73,6 +73,7 @@ def run(
     multicast_quarters,
     align_cutoff,
     global_cutoff,
+    fast_cutoff,
     fifth_cutoff,
     spaced_cutoff,
     adaptive_compact,
@@ -246,6 +247,7 @@ def run(
         multicast_quarters=multicast_quarters,
         align_cutoff=align_cutoff,
         global_cutoff=global_cutoff,
+        fast_cutoff=fast_cutoff,
         fifth_cutoff=fifth_cutoff,
         spaced_cutoff=spaced_cutoff,
         adaptive_compact=adaptive_compact,
@@ -580,9 +582,14 @@ def check_case(mesh, args, ckpt, path):
     tests = [
         (*v, use_fast) for v in variants for use_fast in ((False, True) if a.compare_fast_tiles else (a.fast_tiles,))
     ]
+    if a.compare_fast_cutoff:
+        assert a.global_cutoff
+        a.check_transport = True
+    configurations = (False, True) if a.compare_fast_cutoff else (a.fast_cutoff,)
+    cases = [(*test, active) for test in tests for active in configurations]
     for p in a.prefix:
         state = torch.get_rng_state()
-        for global_cutoff, spaced_cutoff, adaptive_compact, fast_tiles in tests:
+        for global_cutoff, spaced_cutoff, adaptive_compact, fast_tiles, fast_cutoff in cases:
             torch.set_rng_state(state)
             print(
                 "layer",
@@ -591,6 +598,8 @@ def check_case(mesh, args, ckpt, path):
                 p,
                 "global cutoff",
                 global_cutoff,
+                "fast cutoff",
+                fast_cutoff,
                 "spaced",
                 spaced_cutoff,
                 "adaptive",
@@ -654,6 +663,7 @@ def check_case(mesh, args, ckpt, path):
                 a.multicast_quarters,
                 a.align_cutoff,
                 global_cutoff,
+                fast_cutoff and global_cutoff,
                 a.fifth_cutoff and global_cutoff,
                 spaced_cutoff,
                 adaptive_compact,
@@ -697,6 +707,7 @@ def main():
     parser.add_argument("--multicast-quarters", action="store_true")
     parser.add_argument("--align-cutoff", action="store_true")
     parser.add_argument("--global-cutoff", action="store_true")
+    parser.add_argument("--fast-cutoff", action="store_true")
     parser.add_argument("--fifth-cutoff", action="store_true")
     parser.add_argument("--spaced-cutoff", action="store_true")
     parser.add_argument("--adaptive-compact", action="store_true")
@@ -719,6 +730,7 @@ def main():
     compare_modes.add_argument(
         "--compare-cutoffs", action="store_true", help="Run original then global cutoff with identical inputs"
     )
+    compare_modes.add_argument("--compare-fast-cutoff", action="store_true", help="Compare exact quantile methods")
     compare_modes.add_argument("--compare-fast-tiles", action="store_true", help="Compare BF16 tilizers on one input")
     parser.add_argument("--parallel-select", action="store_true")
     parser.add_argument("--dual-sender", action="store_true")

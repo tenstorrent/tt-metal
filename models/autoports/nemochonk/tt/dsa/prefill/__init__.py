@@ -101,6 +101,7 @@ def bind(
     multicast_quarters=False,
     align_cutoff=False,
     global_cutoff=False,
+    fast_cutoff=False,
     fifth_cutoff=False,
     spaced_cutoff=False,
     adaptive_compact=False,
@@ -446,6 +447,9 @@ def bind(
     if global_cutoff:
         assert screen_rows and fine_cutoff and shards == 6
         cache_options.append(("GLOBAL_CUTOFF", "1"))
+    if fast_cutoff:
+        assert global_cutoff and fine_cutoff
+        cache_options.append(("FAST_CUTOFF", "1"))
     if fifth_cutoff:
         assert global_cutoff and align_cutoff and not spaced_cutoff
         cache_options.append(("FIFTH_CUTOFF", "1"))

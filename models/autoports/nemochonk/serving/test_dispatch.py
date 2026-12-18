@@ -158,6 +158,35 @@ class TestDispatch(unittest.TestCase):
                 for key, value in (("--chunk", chunk), ("--pack-prefill", width), ("--trace-bytes", mb * 1000000)):
                     self.assertEqual(argv[argv.index(key) + 1], str(value))
 
+    def test_million_physical_override(self):
+        from . import spec_sweep
+
+        for extra, chunk, physical, mb in (
+            ([], 2048, False, 64),
+            (["--chunk", "4096"], 4096, False, 64),
+            (["--prefill-4096"], 4096, True, 96),
+            (["--prefill-4096", "--chunk", "4096", "--trace-bytes", "96000000"], 4096, True, 96),
+        ):
+            with (
+                self.subTest(flags=extra),
+                patch("sys.argv", ["spec_sweep", "goldens", "--dry-run", "--profile", "million", *extra]),
+                patch("builtins.print") as out,
+                TemporaryDirectory() as temp,
+            ):
+                spec_sweep.main()
+                record = json.loads(out.call_args.args[0])
+                self.assertEqual(record["physical_slots"], 1048608)
+                self.assertEqual(record["kv_bytes_per_chip"], 6711091200)
+                self.assertEqual(record["points"][0]["length"], 1048448)
+                low = options(record["flags"])
+                self.assertEqual((low.users, low.context, low.kv_tokens), (1, 1048576, 1048576))
+                self.assertEqual((low.chunk, low.prefill_4096, low.pack_prefill), (chunk, physical, 0))
+                self.assertEqual(low.trace_bytes, mb * 1000000)
+                self.assertTrue(low.device_prefill)
+                env, cmd = command(low, temp)
+                self.assertEqual(env.get("NEMO_PREFILL_CHUNK"), "4096" if physical else None)
+                self.assertEqual(cmd[cmd.index("--max-num-batched-tokens") + 1], str(chunk))
+
     def test_parser_cache_switch(self):
         parser = argparse.ArgumentParser()
         settings(parser, users=4, context=8192)
