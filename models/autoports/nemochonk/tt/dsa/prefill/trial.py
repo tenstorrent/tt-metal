@@ -83,6 +83,7 @@ def main():
         "overlap_loader",
         "striped_tail",
         "shared_tiles",
+        "key_masks",
         "pipeline_ready",
         "multicast_tiles",
         "screen_rows",

@@ -337,17 +337,23 @@ void kernel_main() {
 #endif
                 invalidate_l1_cache();
                 const auto hist = get_read_ptr(CUTOFF) + 65536;
+#ifdef KEY_MASKS
+                const bool by_key = key_filter::enabled(end, nr) && k + 32 < hi && k + 32 <= start + i + 5;
+#else
+                constexpr bool by_key = false;
+#endif
 #ifdef SCREEN_ROWS
                 const auto wanted =
 #ifdef ALIGN_CUTOFF
                     defer_tile<1>(k - lo, lag, get_read_ptr(SECOND_LOGITS)) ? 0u :
 #endif
-                    k + 32 < hi && k + 32 <= start + i + 5 ? screen<4>(get_read_ptr(SECOND_LOGITS), threshold)
-                                                           : ~0u;
+                    !by_key && k + 32 < hi && k + 32 <= start + i + 5
+                        ? screen<4>(get_read_ptr(SECOND_LOGITS), threshold)
+                        : ~0u;
 #endif
                 for (uint32_t j = 0; j + 4 < nr; ++j) {
 #ifdef SCREEN_ROWS
-                    const auto bands = screened_bands(wanted, j);
+                    const auto bands = candidates<4, SECOND_LOGITS>(wanted, j, by_key);
                     if (!bands) {
                         continue;
                     }
@@ -369,7 +375,8 @@ void kernel_main() {
                         sizes[j],
                         threshold[j],
                         counters,
-                        bands);
+                        bands,
+                        by_key);
                 }
                 cb_pop_front(SECOND_LOGITS, 1);
 #ifdef SCAN_PROFILE

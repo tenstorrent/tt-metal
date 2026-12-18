@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "io.hpp"
+#ifdef KEY_MASKS
+#include "key_mask_io.hpp"
+#endif
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #ifdef PAIRED_COUNTS
@@ -645,6 +648,17 @@ constexpr uint32_t screened_bands(uint32_t mask, uint32_t row) {
     return (mask >> row) & 1u;
 #endif
 }
+template <uint32_t First, uint32_t Input>
+inline uint32_t candidates(uint32_t mask, uint32_t row, [[maybe_unused]] bool by_key) {
+#ifdef KEY_MASKS
+    if (by_key) {
+        // Deferred pages have no live summary. Their exact scores will
+        // be replayed after the aligned cutoff.
+        return mask ? key_filter::mask(get_read_ptr(Input), First + row) : 0u;
+    }
+#endif
+    return screened_bands(mask, row);
+}
 #endif
 inline void consume(
     uint32_t r,
@@ -659,7 +673,8 @@ inline void consume(
     uint32_t& used,
     uint32_t& threshold,
     Counters& perf,
-    [[maybe_unused]] uint32_t bands = ~0u) {
+    [[maybe_unused]] uint32_t bands = ~0u,
+    [[maybe_unused]] bool by_key = false) {
     const auto scores = words(input);
     constexpr uint32_t capacity = (CHUNK + TOP) / 2;
     static_assert(capacity > TOP && capacity % 32 == 0);
@@ -723,7 +738,21 @@ inline void consume(
 #else
     constexpr bool initial = false;
 #endif
-    if (!initial && PACKED_KEYS && n == 32) {
+#ifdef KEY_MASKS
+    if (by_key) {
+        // Enumerate in chronological order and apply the exact scalar
+        // threshold. Compaction runs at the same 32-key boundaries.
+        while (bands) {
+            const auto j = __builtin_ctz(bands);
+            append(j, scores[score_offset(r, j)], false);
+            bands &= bands - 1;
+        }
+    }
+    const bool plain = !by_key && !initial;
+#else
+    const bool plain = !initial;
+#endif
+    if (plain && PACKED_KEYS && n == 32) {
         auto scan = [&](bool positive) {
 #if defined(TILED_SCAN) && defined(SCREEN_BANDS)
             // Tiled columns follow token order. The two maxima therefore
@@ -776,7 +805,7 @@ inline void consume(
         {
             scan(false);
         }
-    } else if (!initial) {
+    } else if (plain) {
         for (uint32_t j = 0; j < n; ++j) {
             const auto c = score_column(j, PACKED_KEYS && k + 32 <= end);
             append(j, scores[(c / 16) * 256 + r * 16 + c % 16], false);

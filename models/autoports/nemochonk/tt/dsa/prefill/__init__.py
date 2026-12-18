@@ -146,6 +146,7 @@ def bind(
     overlap_loader=False,
     striped_tail=False,
     shared_tiles=False,
+    key_masks=False,
     pipeline_ready=False,
     multicast_tiles=False,
     multicast_after=0,
@@ -206,6 +207,10 @@ def bind(
         assert overlap_loader and align_cutoff and global_cutoff and sample_threshold
         assert not (multicast_quarters or multicast_halves or multicast_tiles or consume_multicast)
         assert not (cache.TILED_INDEX or paired or four_slots or split_loaders or detach_at)
+    if key_masks:
+        assert sample_threshold == 4 and pilot_carry and pilot_tail and blend_and_screen and screen_bands
+        assert align_cutoff and global_cutoff and split_index and prefetch_index and lookahead
+        assert not (row_max or screen_octets or half_index or four_slots or paired or cache.TILED_INDEX)
     if pipeline_ready:
         assert overlap_loader and queries == 8 and shards == 6 and not multicast_quarters
     if split_loaders:
@@ -329,6 +334,8 @@ def bind(
     # scores through softmax, then reuses the allocation for value tiles.
     # All three stages finish before BRISC consumes the last output.
     aliases = {16: [33, 13], 18: [8]}
+    if key_masks:
+        aliases[41] = [42]
     if params is not None:
         for norm, base in enumerate((4, 2, 23, 5, 7, 17, 19, 20, 6), start=24):
             aliases[base] = [norm]
@@ -532,6 +539,9 @@ def bind(
         cache_options.append(("OVERLAP_LOADER", "1"))
     if striped_tail:
         cache_options.append(("STRIPED_TAIL", "1"))
+    if key_masks:
+        cache_options.append(("KEY_MASKS", "1"))
+        cbs.append(cb(41, 2))
     if shared_tiles:
         cache_options.append(("SHARED_TILES", "1"))
     if striped_tail or shared_tiles:

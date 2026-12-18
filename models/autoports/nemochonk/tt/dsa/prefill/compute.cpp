@@ -11,6 +11,9 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/tilize.h"
 #include "common.hpp"
+#ifdef KEY_MASKS
+#include "key_masks.hpp"
+#endif
 #include "../cache_compute.hpp"
 #include "norm.hpp"
 
@@ -200,6 +203,41 @@ inline sfpi::vFloat mixed_register() {
     return sfpi::max(sfpi::vFloat(sfpi::dst_reg[Face + 20]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + Face + 20]) + v;
 }
 
+#ifdef KEY_MASKS
+template <uint32_t Distance>
+inline sfpi::vFloat add_shift(sfpi::vFloat a) {
+    auto b = a;
+#pragma GCC unroll 4
+    for (uint32_t s = 0; s < Distance; ++s) {
+        b = sfpi::subvec_shflror1(b);
+    }
+    return a + b;
+}
+
+inline void blend_and_mask() {
+    static_assert(QUERIES == 8);
+#pragma GCC unroll 4
+    for (uint32_t r = 0; r < 4; ++r) {
+        auto a = mixed_register<32, 0>();
+        auto b = mixed_register<32, 8>();
+        sfpi::dst_reg[0] = a;
+        sfpi::dst_reg[8] = b;
+        const sfpi::vFloat lower = sfpi::dst_reg[64];
+        sfpi::vFloat x = sfpi::dst_reg[72];
+        sfpi::vFloat y = sfpi::dst_reg[80];
+        v_if(a < lower) { x = 0.0f; }
+        v_endif;
+        v_if(b < lower) { y = 0.0f; }
+        v_endif;
+        // The eight disjoint bit pairs sum exactly. Adding 2^23 moves
+        // the integer into the low 16 mantissa bits of a normal FP32.
+        auto m = add_shift<1>(x + y);
+        m = add_shift<2>(m);
+        sfpi::dst_reg[4] = add_shift<4>(m) + 8388608.0f;
+        sfpi::dst_reg++;
+    }
+}
+#endif
 template <uint32_t W>
 inline void blend_and_screen() {
     static_assert(QUERIES == 8);
@@ -273,7 +311,12 @@ struct LeftOperand {
 };
 
 ALWI void rank_scores(
-    uint32_t count, bool both, [[maybe_unused]] uint32_t shared_lo = 0, [[maybe_unused]] uint32_t shared_hi = 0) {
+    uint32_t count,
+    bool both,
+    [[maybe_unused]] uint32_t shared_lo = 0,
+    [[maybe_unused]] uint32_t shared_hi = 0,
+    [[maybe_unused]] uint32_t mask_total = 0,
+    [[maybe_unused]] uint32_t pilot = 0) {
     tilize_rows<IQ_RM, IQ, 4>();
     cb_wait_front(WEIGHTS, 1);
     uint32_t k = 0;
@@ -323,6 +366,17 @@ ALWI void rank_scores(
     }
 #endif
     for (; k < count; k += 32) {
+#ifdef KEY_MASKS
+        const bool masked = mask_total && k >= pilot;
+        if (masked && (k == pilot || key_filter::update(mask_total, k - pilot))) {
+            if (k != pilot) {
+                cb_pop_front(key_filter::FIRST, 1);
+                cb_pop_front(key_filter::SECOND, 1);
+            }
+            cb_wait_front(key_filter::FIRST, 1);
+            cb_wait_front(key_filter::SECOND, 1);
+        }
+#endif
 #if defined(MULTICAST_TILES) || defined(STRIPED_TAIL) || defined(SHARED_TILES)
         const auto source = shared_lo <= k && k < shared_hi ? IK_RM : IK;
         if (source == IK_RM) {
@@ -363,9 +417,21 @@ ALWI void rank_scores(
         Left::restore();
         copy_init(WEIGHTS);
         copy_tile(WEIGHTS, 0, 1);
+#ifdef KEY_MASKS
+        if (masked) {
+            copy_tile(key_filter::FIRST, 0, 2);
+        }
+#endif
         binop_with_scalar_tile_init();
 #ifdef BLEND_AND_SCREEN
-        MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_screen<32>, 0, VectorMode::RC_custom)));
+#ifdef KEY_MASKS
+        if (masked) {
+            MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask, 0, VectorMode::RC_custom)));
+        } else
+#endif
+        {
+            MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_screen<32>, 0, VectorMode::RC_custom)));
+        }
 #else
         MATH((_llk_math_eltwise_unary_sfpu_params_(blend<32>, 0, VectorMode::R)));
 #ifdef MAX_SCORES
@@ -379,6 +445,12 @@ ALWI void rank_scores(
         }
         cb_pop_front(source, 4);
     }
+#ifdef KEY_MASKS
+    if (mask_total) {
+        cb_pop_front(key_filter::FIRST, 1);
+        cb_pop_front(key_filter::SECOND, 1);
+    }
+#endif
     cb_pop_front(WEIGHTS, 1);
     cb_pop_front(IQ, 4);
 }
@@ -629,7 +701,7 @@ void kernel_main() {
             rank_scores(s.hi - s.lo, SPLIT_INDEX_ROWS || split_direct(end, s.count), lo - s.lo, hi - s.lo);
 #else
 #ifdef SAMPLE_THRESHOLD
-#if defined(CONSUME_MULTICAST) || defined(STRIPED_TAIL) || defined(SHARED_TILES)
+#if defined(CONSUME_MULTICAST) || defined(STRIPED_TAIL) || defined(SHARED_TILES) || defined(KEY_MASKS)
             // Pilot pages come from IK_RM before the first true shard page.
             const auto pilot = sample_keys(end, s.count);
             const auto lo = shared_begin(start, id % SHARDS);
@@ -640,7 +712,12 @@ void kernel_main() {
 #else
             const auto span = hi - lo;
 #endif
+#ifdef KEY_MASKS
+            const auto mask_total = key_filter::enabled(end, s.count) ? end : 0;
+            rank_scores(s.hi - s.lo + pilot, true, first, first + span, mask_total, pilot);
+#else
             rank_scores(s.hi - s.lo + pilot, true, first, first + span);
+#endif
 #else
             rank_scores(s.hi - s.lo + sample_keys(end, s.count), true);
 #endif

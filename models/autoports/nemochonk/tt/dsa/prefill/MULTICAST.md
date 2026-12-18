@@ -167,3 +167,58 @@ with a mock tilizer, randomized scheduling, three-slot credits and
 462806 shared pairs and 7404896 deliveries. Checks on 800 paired
 descriptors verified the original packet routes, disjoint ownership
 and unchanged 745536-byte high water at 32768 pages.
+
+## Per-key masks for the long scan
+
+In the 1797616034 replay, the last index result at prefix 811008
+arrived after 22.06 µs/query on average. On 1024 captured-query
+proxies, holding the initial bound for the entire scan would leave
+7598–38022 candidates per query, depending on the layer. Updating
+the bound at the normal checkpoints reduced the range to 3850–5930.
+Rounding the lower bound down to BF16 increased those counts by
+about 1–4%. With 80–240 extra cycles per page, 35–75 scalar cycles
+per candidate, shared tilization and the seven striped sources, the
+model estimated 3.88–5.95 µs/query of savings over the original scan.
+The estimate for the mask work was 0.35 h and actual host work took
+0.11 h.
+
+`--key-masks` applies to full eight-query groups ending at or beyond
+262144 positions. The pilot, the checkpoints at 8192 and 32768, and
+the last checkpoint when enough keys remain each publish a conservative
+BF16 lower bound. Two aliases of the same double-buffered tile queue
+let each data mover write its own four rows. The compute kernel waits
+for both publications. For the first tile it waits just after the
+pilot. For subsequent updates it waits 512 keys past the checkpoint.
+Alignment can defer publication by up to 448 keys, and the 64-key
+lookahead means the last input required before publication is at most
+448 + 64 − 32 = 480 keys past the checkpoint. The queue holds the
+active tile and one future tile. A consumer never needs a future
+score tile to release the current threshold.
+
+Each ordered threshold is converted back to a lower FP32 bound and
+rounded down to BF16. Positive subnormal bounds become zero. Negative
+subnormal bounds become the smallest normal negative magnitude.
+The local threshold can only increase. The coarse compactor, for
+example, lowers its boundary to one below the crossing bin only when
+at least 1024 previously admitted keys lie strictly below that bin.
+Thus a stale bound remains conservative.
+
+The score kernel retains the original FP32 blend. Two 16-key masks
+occupy retired head slots, using disjoint powers of two and exact
+FP32 sums. Each mask is at most 65535. Adding 2^23 places it in the
+low 16 mantissa bits. The scalar selector combines the masks, visits
+set bits in chronological order and applies the original exact
+threshold. Deferred, partial and final pages always use the saved
+raw scores, preserving compaction boundaries and tie rules.
+
+The host tested 5568000 score positions over 300 rows with matching
+candidate keys and IDs after compaction, including repeated keys,
+negative scores, signed zeros, subnormals and extreme values. The
+test passed again with address and undefined-behavior sanitizers.
+All 4724742 active total-length and shard combinations and 8658952
+inactive cases matched the update schedule with and without early
+streaming. The SFPU helper compiled with the Blackhole compiler.
+The 800 paired descriptors had a predicted 749632-byte high water
+at 32768 pages. Add `--key-masks` to the 1797616034 replay, optionally
+with `--shared-tiles` and `--striped-tail`. Omit `--detach-at` whenever
+`--shared-tiles` is used.

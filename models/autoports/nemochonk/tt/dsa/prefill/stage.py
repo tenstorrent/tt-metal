@@ -93,6 +93,7 @@ class DSA:
     overlap_loader = False
     striped_tail = False
     shared_tiles = False
+    key_masks = False
     pipeline_ready = False
     multicast_tiles = False
     multicast_after = 0
@@ -254,6 +255,7 @@ class DSA:
                     overlap_loader=self.overlap_loader,
                     striped_tail=self.striped_tail,
                     shared_tiles=self.shared_tiles,
+                    key_masks=self.key_masks,
                     pipeline_ready=self.pipeline_ready,
                     multicast_tiles=self.multicast_tiles,
                     multicast_after=self.multicast_after,

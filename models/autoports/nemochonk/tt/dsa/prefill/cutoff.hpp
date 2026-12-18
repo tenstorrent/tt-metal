@@ -429,6 +429,9 @@ inline void share_cutoff(
         }
         sizes[r] = kept;
     }
+#ifdef KEY_MASKS
+    key_filter::send<Half>(total, rows, processed, threshold);
+#endif
 }
 #ifdef ALIGN_CUTOFF
 // Only the first 2048 bytes of the two final ID slots are live. Store

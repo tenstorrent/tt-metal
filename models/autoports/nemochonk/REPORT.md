@@ -1,4 +1,4 @@
-Current item: Release the first W2 stripe after the first few experts | Started 2026-12-18T18:02:17Z | Next: Measure split startup and per-worker tail | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Bound long-context score screening and expert sum throughput | Started 2026-12-18T18:04:50Z | Next: Specialize ordered FP32 expert accumulation | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1653,3 +1653,7 @@ Job 1797616451 measured 429.88 µs for XOR cache page order at 1048575 vs 516.31
 18:01 UTC. L5 1797616424 starts the weight queues at 83 µs, first 20 W1 projections about 130, first 20 W2 at 195. W2 can only read ahead three of ten stripes before ALL first-row activations are scattered. Reuse slots 19 leave 16 possible additional outstanding. At 28672 bytes per worker and 24 workers, increasing credits 3→12 at full bandwidth can hide 12.1 µs of the first W2 reads at a potential eviction cost. Rank the controls at fixed plane assignment first. Estimate 0.03 h. 1797616652 split + protected GDP V + native W1 agent p95 0.011825 exceeds 0.01, leave that combination off.
 
 18:02 UTC. On B16 L5 1797616424 W1 time from selected IDs to the first 20 stripes is ~47 µs. Moving W2 readiness from ten experts to one or three could hide up to ~21 µs of W1 with only one extra 24-way notification and two reads instead of one at the start. Earlier 1797582482 half-row splitting every lane saved 5–8 µs on L5/27 at a cost of doubling synchronization. Test an independent one-time signal with both padded and real lanes, never changing summation order. Estimate 0.08 h.
+
+18:04 UTC. 1797616973 0d7790cadf current HTTP B1 T128/4096/32768 128 out means 76.04/508.92/4327.20 ms TTFT, 137.55/134.46/130.64 tokens/s, 0 host samples and 0 preemptions. Model 60.11/501.93/4315.2 ms, eliminating all overhead buys 0.28% at 32K. No adapter change for the 32K target. 1797616951 T384 repeated-key shortcut exact all six, 2.74→2.89, 2.81→4.21, 4.44→4.18 µs/token at 2K/16K/32K. Keep disabled. 1797616852 protected W1+GDP V short/128/32K/agent mean KL 0.002518/0.001396/0.002616/0.002228, p95 0.007518/0.005256/0.006464/0.009703. Concurrent and timing pending. W2 first-stripe prototype ~0.02 h.
+
+Long attention threshold masks, see tt/dsa/prefill/MULTICAST.md for exactness construction, bound and host tests. In 1797616034 26.49 µs/token at 811008. Remove comparisons on at most 811008−2048 rejected scores per query, no change to the screening threshold. Replay with the same carry and confirm exact positions and BF16 outputs.

@@ -324,17 +324,22 @@ inline void index(
             wait += stamp() - before;
 #endif
             invalidate_l1_cache();
+#ifdef KEY_MASKS
+            const bool by_key = key_filter::enabled(origin + first + nr, nr) && k + 32 < end && k + 32 <= first + 1;
+#else
+            constexpr bool by_key = false;
+#endif
 #ifdef SCREEN_ROWS
             const auto wanted =
 #ifdef ALIGN_CUTOFF
                 defer_tile<0>(k, lag, get_read_ptr(LOGITS)) ? 0u :
 #endif
-                k + 32 < end && k + 32 <= first + 1 ? screen<0>(get_read_ptr(LOGITS), threshold)
-                                                    : ~0u;
+                !by_key && k + 32 < end && k + 32 <= first + 1 ? screen<0>(get_read_ptr(LOGITS), threshold)
+                                                               : ~0u;
 #endif
             for (uint32_t r = 0; r < local_rows; ++r) {
 #ifdef SCREEN_ROWS
-                const auto bands = screened_bands(wanted, r);
+                const auto bands = candidates<0, LOGITS>(wanted, r, by_key);
                 if (!bands) {
                     continue;
                 }
@@ -354,7 +359,8 @@ inline void index(
                     sizes[r],
                     threshold[r],
                     perf,
-                    bands);
+                    bands,
+                    by_key);
             }
 #ifdef PROBE_INDEX
             probe(origin, k, dump_row);

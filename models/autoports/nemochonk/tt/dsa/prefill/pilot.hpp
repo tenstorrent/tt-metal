@@ -82,5 +82,8 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
         const auto bound = words(inbox + 32 * r)[0];
         threshold[r] = bound > 8193 ? bound - 8193 : 0;
     }
+#ifdef KEY_MASKS
+    key_filter::send<Half>(total, nr, 0, threshold);
+#endif
 }
 }  // namespace pf
