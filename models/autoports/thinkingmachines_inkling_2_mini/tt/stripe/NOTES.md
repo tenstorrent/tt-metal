@@ -840,3 +840,53 @@ CBs and 24 KiB of small L1 with fixed unpaired resident inputs. The
 ring for this probe, leaving 17 KiB of worker headroom. No change
 to serving or the default probe. Estimate 0.02 agent h and 0.05
 device h for the corrected retest. About 0.015 agent h to the fix.
+
+## Integrated mask results and distributed prefill proposal
+
+The d37fc57c93-1797637139 run began 23:38 UTC, 0.0156 device h. With
+FP32 history, full paired attention, eight router planes, local QKV,
+WO and controller masks and expert planes/cache/ahead, the fused visit
+fit at 1328 KiB. All four visits passed the rank and trace checks at
+B1 and B16, and their first rows agreed exactly. The 16-row standalone
+WO mask geometry agreed exactly with the first 16 of 128 wide outputs
+on every rank. Each of the two corrected MLP terms agreed exactly
+across the two ring sizes at visits 18 and 23. About 0.16 agent h for
+integration including checks and review.
+
+| Visit | WO µs | Worst WO relative | QKV front µs | MLP µs | B1 visit µs | B16 visit µs |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 18 | 168.49 | 2.64e-6 | 1314.62 | 309.27 | 877.92 | 3435.26 |
+| 23 | 170.62 | 3.67e-6 | 1351.93 | 309.97 | 879.17 | 2893.72 |
+| 0 | 169.13 | 2.51e-6 | 397.36 | 74.76 | 741.78 | 3580.99 |
+| 47 | 245.51 | 4.57e-6 | 814.13 | 127.07 | 752.52 | 2835.36 |
+
+At three of four visits wide WO saved 47–64 µs against 7a51c055251.
+Visit 47 was 26 µs slower. The QKV, attention and expert diagnostics
+also changed between the runs, so no full visit comparison follows
+from these times.
+
+Start 23:40 UTC. Estimate 0.10 agent h and 0.03 device h. The 32K
+precision diagnostic at 546afce8913 spent 10.12 s on the front and
+2.17 s on MLP mixing. INK_ROW_LOCAL opts into the existing four-way
+row partition with the original eight-way masked dot operations.
+Keep the consumer order on each projected column. Interleaved pulls
+read 2K and 2K+1 where the replicated storage reads K and K+72.
+Apply four FP32 partial sums independently to both. Reuse the same
+16-page CB60 for controller and QKV masks. The standard worker
+allocation with split pulls, profile and 24 KiB of small L1 is
+1312 KiB. Half-format QKV keeps its replicated front.
+
+A 128-row MLP mix near 310 µs projects to 4.96 ms over 2048 rows.
+At three front groups per MLP group, a quarter of the original work
+would save up to 14.9 ms per controlled visit. The 2048-row front
+and MLP activations are 56.62 and 18.87 MB respectively per chip.
+Sending half on the busiest direction at 50 GB/s takes at least
+0.57 and 0.19 ms. Allowing for gathering, synchronization and
+non-scaling overhead, target 8–12 ms per controlled 2048-row visit,
+or 3.1–4.6 seconds over 24 such visits at 32K.
+
+Host checks covered every 1024-byte half-tile address, planar and
+interleaved, and every slot allocation for 1 to 32 tile launches.
+The five RISC builds passed for split pulls, planar reads, owner
+layout, MLP, replicated QKV and the narrow decoder, without PACK
+whole-vector spills. About 0.055 agent h through these checks.

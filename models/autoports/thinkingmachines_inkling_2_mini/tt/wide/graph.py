@@ -136,8 +136,12 @@ class Workspace:
                 or (bool(prior) and not mlp and "qkv_planes" not in w)
                 or (mlp and self.rows >= 512 and len(inputs) >= 3)
             )
-            private_ctrl = prior and ("ctrl_planes" in w or "INK_LOCAL_CTRL" in self.variant)
-            if share and not private_ctrl and (mlp or "INK_LOCAL_QKV" not in self.variant):
+            local_rows = "INK_ROW_LOCAL" in self.variant and "INK_HALF_QKV" not in self.variant
+            private_ctrl = prior and ("ctrl_planes" in w or ("INK_LOCAL_CTRL" in self.variant and not local_rows))
+            private_qkv = not mlp and (
+                "INK_HALF_QKV" in self.variant or ("INK_LOCAL_QKV" in self.variant and not local_rows)
+            )
+            if share and not private_ctrl and not private_qkv:
                 variant = self.variant if "INK_WIDE_PIPE" in self.variant else (*self.variant, "INK_WIDE_PIPE")
                 if plain and "INK_ROW_PULL" not in variant:
                     variant = (*variant, "INK_ROW_PULL")

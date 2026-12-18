@@ -3,6 +3,9 @@
 #include "../stripe/compute.hpp"
 #include "../wide/planes.hpp"
 #include "shape.hpp"
+#ifdef INK_LOCAL_QKV
+#include "../decoder/local.hpp"
+#endif
 
 void kernel_main() {
     const ink::distributed::Job p;
@@ -25,7 +28,13 @@ void kernel_main() {
     w.wait_front(tiles);
     reconfig_data_format<SrcOrder::Reverse>(0, 1);
     pack_reconfig_data_format(18);
-#ifdef INK_ROW_BLOCK
+#ifdef INK_LOCAL_QKV
+    // CB60 belongs to controller masks until every local task retires.
+    // Both streams consume full two-slot rings.
+    reconfig_data_format<SrcOrder::Reverse>(0, 60);
+    matmul_block_init(0, 60);
+    bool init_masks = true;
+#elif defined(INK_ROW_BLOCK)
 #ifdef INK_ROW_PULL
     matmul_block_init<true>(0, 1, 0, 1, 2, 1);
 #else
@@ -49,7 +58,14 @@ void kernel_main() {
 #endif
             out.reserve_back(1);
             tile_regs_acquire();
-#ifdef INK_ROW_BLOCK
+#ifdef INK_LOCAL_QKV
+#ifdef INK_ROW_PULL
+            ink::local::resident<true>(k, init_masks);
+#else
+            ink::local::resident(k, init_masks);
+#endif
+            init_masks = false;
+#elif defined(INK_ROW_BLOCK)
 #ifdef INK_ROW_PULL
             for (unsigned j = 0; j < 72; ++j) {
                 matmul_block<true>(0, 1, 2 * j, 72 * k + j, 0, 0, 1, 2, 1);

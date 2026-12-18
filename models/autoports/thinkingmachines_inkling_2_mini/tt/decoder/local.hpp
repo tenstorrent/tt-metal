@@ -38,7 +38,7 @@ __attribute__((noinline)) void scatter(const uint32_t* __restrict__ src, uint32_
 // UNPACK passes the address of one contiguous region to PACK. The
 // address stays valid until UNPACK retires every derivative tile.
 // Two resident wide slots, three when sharing CB3 in the decoder.
-template <bool Wide>
+template <bool Wide, bool Interleaved = false>
 inline void product(uint32_t src, uint32_t k, bool init) {
     DataflowBuffer split(60);
     split.reserve_back(8);
@@ -48,9 +48,12 @@ inline void product(uint32_t src, uint32_t k, bool init) {
     split.push_back(8);
     split.wait_front(8);
     for (unsigned lane = 0; lane < 8; ++lane) {
-        matmul_block(0, 60, k, lane, k / 18, 0, 1, 1, 1);
+        // The distributed pull reads high and low faces in adjacent
+        // tiles. The replicated path uses two contiguous 72-tile banks.
+        const unsigned high = Interleaved ? 2 * k : k;
+        matmul_block(0, 60, high, lane, k / 18, 0, 1, 1, 1);
         if constexpr (Wide) {
-            matmul_block(0, 60, k + 72, lane, 4 + k / 18, 0, 1, 1, 1);
+            matmul_block(0, 60, high + (Interleaved ? 1 : 72), lane, 4 + k / 18, 0, 1, 1, 1);
         }
     }
     split.pop_front(8);
@@ -84,10 +87,11 @@ inline void streamed() {
     x.pop_front(72);
 }
 
+template <bool Interleaved = false>
 inline void resident(unsigned slot, bool init) {
     const auto address = DataflowBuffer(1).get_tile_address(slot * 72);
     for (unsigned k = 0; k < 72; ++k) {
-        product<true>(address + k * 2048, k, init && k < 2);
+        product<true, Interleaved>(address + k * 2048, k, init && k < 2);
     }
     finish(0, 0);
     finish(4, 1);

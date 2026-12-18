@@ -113,6 +113,25 @@ class RowExchange:
         sources = [*states, *prior, *([states[-1]] * (7 - len(states) - len(prior))), params]
         qkv, ctrl = w["qkv"], w["controllers"]
         flags = [(v, "1") for v in variant if v != "INK_LOW_QKV" or not mlp]
+        local_qkv = "INK_LOCAL_QKV" in variant and not mlp
+        local_ctrl = "INK_LOCAL_CTRL" in variant and controlled
+        if "INK_HALF_QKV" in variant and not mlp:
+            raise ValueError("The distributed projection requires BF16 input terms")
+        if local_qkv or local_ctrl:
+            if "INK_ROW_LOCAL" not in variant:
+                raise ValueError("Select INK_ROW_LOCAL to exchange locally masked projections")
+            if not mlp and {"INK_ROW_TEAM", "INK_ROW_PREFETCH"}.intersection(variant):
+                raise ValueError("Mask slots require the single-buffer projection grid")
+        if local_qkv and ("qkv_planes" in w or tuple(qkv.shape) != (70, 2304, 32) or qkv.dtype != ttnn.bfloat16):
+            raise ValueError("Local QKV masks need the original dense BF16 columns")
+        if local_ctrl:
+            from ..controller.planes import validate_local_controller
+
+            validate_local_controller(w, variant)
+        else:
+            flags = [f for f in flags if f[0] != "INK_LOCAL_CTRL"]
+        if mlp:
+            flags = [f for f in flags if f[0] not in ("INK_LOCAL_QKV", "INK_HALF_QKV")]
         tensors = [qkv, ctrl, *sources, out]
         if mlp:
             tensors.append(low_x)
@@ -124,6 +143,8 @@ class RowExchange:
             math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
         )
         compute.enable_trisc2_rvv = True
+        if local_qkv:
+            compute.dst_full_sync_en = True
         f = self.fabric
         if groups == 3 and rows % 128 == 0 and "INK_ROW_TEAM" in variant:
             from .team import project
@@ -153,6 +174,8 @@ class RowExchange:
             flags = [f for f in flags if f[0] != "INK_ROW_SPLIT"]
         chunk = 512 if prefetch else 1024
         cbs = _banks(self.cores, self.participants, owner, prefetch)
+        if local_qkv or local_ctrl:
+            cbs.append(buffer(self.cores, 60, ttnn.bfloat16, 16))
         if split:
             cbs.extend(buffer(self.cores, i, ttnn.bfloat16, 1) for i in (23, 24))
         if clock:
