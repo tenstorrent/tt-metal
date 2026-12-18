@@ -17,7 +17,9 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
 
+#include "amm_icpf.h"  // ICACHE: the kernel-scoped I$ prefetcher experiment (off unless AMM_IC_PREFETCH)
 void kernel_main() {
+    AMM_IC_PREFETCH_SCOPE;
     constexpr uint32_t Kt = get_compile_time_arg_val(1);
     constexpr uint32_t ibw = get_compile_time_arg_val(4);
     constexpr uint32_t bh = get_compile_time_arg_val(5);
