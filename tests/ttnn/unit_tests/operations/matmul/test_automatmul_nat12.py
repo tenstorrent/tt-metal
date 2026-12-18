@@ -136,7 +136,9 @@ def run(device, name, plan_case, odt="bf16", mc=ttnn.DRAM_MEMORY_CONFIG, bias=Fa
     y = amm.linear(a, w, activation=act, dtype=DT[odt], memory_config=mc, plan=plan, **kw)
     info = dict(amm.last_info(w) or {})
     io = [s for s in info.get("io", []) or []]
-    assert not any("unary_chain" in s for s in io), io  # NAT12: nothing after the call
+    # NAT12: nothing after the call, unless the planner priced the op after the call cheaper (NAT13: an expensive op on
+    # few output tiles per core; the head's route)
+    assert not any("unary_chain" in s and "priced cheaper" not in s for s in io), io
     if mode is not None and plan is not None:
         assert info.get("mode") == mode, f"ran {info.get('mode')}, expected {mode}"
     got = ttnn.to_torch(y).float().reshape(1, 1, M, N)
@@ -244,6 +246,31 @@ def test_act_program_config_fused(device):
     y = amm.linear(a, w, program_config=pc)
     p = pcc(ttnn.to_torch(y).float(), torch.exp(a_t.float() @ w_t.float()))
     assert p >= 0.998, p
+
+
+@pytest.mark.parametrize("name", ["mish", "erf", "exp"])
+def test_act_after_route(device, name):
+    """NAT13: a UNARY op's two priced routes (fused, or the plan without it + ttnn.unary_chain over the grid): an
+    expensive op on few output tiles per core (M 128, N 4096) may run after the call; either route is correct, the io
+    record names the second; a forced plan always fuses"""
+    act, golden, _ = act_of(name)
+    M, K, N = 128, 4096, 4096
+    torch.manual_seed(9)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    w = ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    ref = golden(a_t.float() @ ttnn.to_torch(w).float())
+    for plan in (None, "1D"):
+        y = amm.linear(a, w, activation=act, plan=plan, compute_kernel_config=CKC(device))
+        info = amm.last_info(w) or {}
+        io = info.get("io") or []
+        print(f"ACT_ROUTE {name} plan={plan} mode {info.get('mode')} io {io}")
+        if plan is not None:
+            assert not any("unary_chain" in s for s in io), io
+        p = pcc(ttnn.to_torch(y).float().reshape(ref.shape), ref)
+        assert p >= 0.998, (name, plan, p)
+        ttnn.deallocate(y)
 
 
 def test_act_planned_price(device):

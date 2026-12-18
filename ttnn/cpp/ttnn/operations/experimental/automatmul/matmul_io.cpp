@@ -39,6 +39,7 @@
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
+#include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/experimental/reshape/view.hpp"
 
 namespace ttnn::experimental::automatmul {
@@ -586,6 +587,7 @@ Tensor io_impl(
     bool rm_native = rm;  // NAT13: matmul() reports whether its priced route wrote the row-major output
     try {
         const BiasAfterScope bias_after_scope;  // GCL4: an unfused bias is added below (bias_after), with the activation
+        const ActAfterScope act_after_scope;    // NAT13: a UNARY activation priced cheaper after the call (below)
         yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force, kernel_dir, arg_tables,
                     bias_try ? bias : std::nullopt, tra_native, coff, nullptr, rm, &rm_native);
     } catch (const std::invalid_argument&) {
@@ -603,6 +605,13 @@ Tensor io_impl(
         refuse_retile16(M);
     }
     Tensor y = *yc;
+    // NAT13 (DESIGN.md "Native epilogue: two routes"): the plan priced cheaper with its UNARY activation run after the
+    // call by one ttnn.unary_chain over the grid (an expensive op on few output tiles per core): applied here, in place
+    if (core_act.has_value() && last_act_after(*layout)) {
+        const auto u = unary_of(*core_act);
+        ttnn::unary_chain(y, {u}, y.memory_config(), y);
+        io.push_back("activation " + *core_act + " after the call by ttnn.unary_chain (priced cheaper than fused)");
+    }
     // NAT: the bias still to add (none when the kernels fused it)
     const bool bias_after = bias.has_value() && !(bias_try && last_bias_fused(*layout));
     TT_FATAL(!rm_native || !bias_after, "automatmul: a row-major output's plan did not fuse its bias");

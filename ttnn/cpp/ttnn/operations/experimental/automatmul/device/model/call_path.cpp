@@ -40,6 +40,7 @@
 
 #include "../amm_hw.hpp"
 #include "../bands/bands_geometry.hpp"
+#include "cost_bands_internal.hpp"
 
 namespace ttnn::experimental::prim::automatmul::cost {
 
@@ -103,6 +104,41 @@ CallPlan plan_call(
         tiled->rm_tiled = true;
         return *tiled;
     }
+    if (epi.act && epi.act->op == "UNARY" && !epi.rm && th == 32 && std::holds_alternative<std::monostate>(force)) {  // (ttnn's
+        // unary takes 32x32 tiles)
+        // NAT13: the fused plan against the plan without the op plus ttnn.unary_chain after it (the head's route for
+        // these ops); the cheaper runs, a tie keeps the fused one (no op after the call)
+        CostEpi eu = epi;
+        eu.act.reset();
+        const CallPlan fused = plan_call_one(w, epi, cb_room, M, th, force, in_l1, out_l1);
+        std::optional<CallPlan> unf;
+        try {
+            unf = plan_call_one(w, eu, cb_room, M, th, force, in_l1, out_l1);
+        } catch (const std::invalid_argument&) {
+        }
+        const uint32_t out_N = w.N;
+        if (unf && unf->plan.t_us + unary_after_us(*epi.act, M, out_N, epi.odt, w.gx * w.gy) < fused.plan.t_us) {
+            unf->act_after = true;
+            return *unf;
+        }
+        return fused;
+    }
+    return plan_call_one(w, epi, cb_room, M, th, force, in_l1, out_l1);
+}
+
+double unary_after_us(const ActKey& key, uint32_t M, uint32_t out_N, Dt odt, uint32_t cores) {
+    const auto c = hw::unary_cycles(key);
+    const double tiles = std::ceil(double(M) / 32.0) * std::ceil(double(out_N) / 32.0);
+    const double per_core = std::ceil(tiles / double(std::max<uint32_t>(1, cores)));
+    const double comp_us = (per_core * (c.tile + C::C_COPY + C::C_PACK_BF16) + c.call) / (C::F_MAX * 1e3);
+    const double ob = double(hw::dt_tile_bytes(odt, 32)) / 1024.0;
+    const double bytes_us = 2.0 * double(M) * double(out_N) * ob / (CONV_GBPS * 1e3);
+    return CONV_FIXED_US + std::max(comp_us, bytes_us);
+}
+
+CallPlan plan_call_one(
+    const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th,
+    const Force& force, bool in_l1, bool out_l1) {
     CostEpi e = epi;
     e.half32 = false;
     Planner pl(w, e, cb_room);
