@@ -48,7 +48,7 @@ Tensor automatmul_launch(
     const Tensor& w,
     const Tensor& output,
     const ttnn::experimental::prim::automatmul::LaunchSpec& spec,
-    const std::optional<Tensor>& tern_a = std::nullopt,   // GCL5 (C9): the fused addcmul's a / b (io 5 / 6)
+    const std::optional<Tensor>& tern_a = std::nullopt,   // GCL5 (C9): the fused addcmul's a / b (io kIoTern / + 1)
     const std::optional<Tensor>& tern_b = std::nullopt);
 // Per-die planned programs (one per mesh coordinate range) into a preallocated output.
 Tensor automatmul_mesh_launch(
@@ -56,7 +56,7 @@ Tensor automatmul_mesh_launch(
     const Tensor& w,
     const Tensor& output,
     const ttnn::experimental::prim::automatmul::MeshLaunchSpec& spec,
-    const std::optional<Tensor>& tern_a = std::nullopt,   // GCL5 (C9): the fused addcmul's a / b (io 5 / 6)
+    const std::optional<Tensor>& tern_a = std::nullopt,   // GCL5 (C9): the fused addcmul's a / b (io kIoTern / + 1)
     const std::optional<Tensor>& tern_b = std::nullopt);
 // One program built by a C++ factory (BANDS or a 2D chunk) into a preallocated output.
 Tensor automatmul_native_launch(
@@ -68,6 +68,6 @@ Tensor automatmul_native_launch(
     const std::optional<Tensor>& hidden = std::nullopt,
     const std::optional<Tensor>& bias = std::nullopt,
     const std::optional<Tensor>& sparsity = std::nullopt,  // NWT R1: sparse_matmul's mask / index row
-    const std::optional<Tensor>& tern_a = std::nullopt,    // GCL5 (C9): the fused addcmul's a / b (io 5 / 6)
+    const std::optional<Tensor>& tern_a = std::nullopt,    // GCL5 (C9): the fused addcmul's a / b (io kIoTern / + 1)
     const std::optional<Tensor>& tern_b = std::nullopt);
 }  // namespace ttnn::prim

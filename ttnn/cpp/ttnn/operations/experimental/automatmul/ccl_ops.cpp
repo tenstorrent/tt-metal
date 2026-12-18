@@ -435,7 +435,7 @@ Launch convert(MeshDevice* mesh, ccl::CclLaunch ln, const std::vector<uint32_t>&
 void run(const Launch& L, const Tensor& a, const Tensor& w, const Tensor& out,
          const std::optional<Tensor>& ta = std::nullopt, const std::optional<Tensor>& tb = std::nullopt) {
     if (L.spmd) {
-        ttnn::prim::automatmul_launch(a, w, out, *L.spmd, ta, tb);  // (GCL5: the addcmul operands at io 5 / 6)
+        ttnn::prim::automatmul_launch(a, w, out, *L.spmd, ta, tb);  // (GCL5: the addcmul operands at io kIoTern / + 1)
     } else {
         ttnn::prim::automatmul_mesh_launch(a, w, out, *L.mesh, ta, tb);
     }
@@ -1157,8 +1157,10 @@ Tensor all_gather_matmul(
         const Tensor G = o.gather_buffer ? *o.gather_buffer : buf(mesh, "G", {1, 1, S, gw}, x.dtype());
         Tensor out = user_out ? *user_out : ttnn::create_device_tensor(ent->out_spec, mesh);
         std::vector<uint32_t> addrs{addr_of(xd), addr_of(W), addr_of(out)};
-        if (tern) {  // GCL5 (C9): the operands at io 5 / 6 (io_addresses' order)
-            addrs.insert(addrs.end(), {0u, 0u, addr_of(tern->a), addr_of(tern->b)});
+        if (tern) {  // GCL5 (C9): the operands at io kIoTern / + 1 (io_addresses' order)
+            addrs.resize(prim::kIoTern, 0u);
+            addrs.push_back(addr_of(tern->a));
+            addrs.push_back(addr_of(tern->b));
         }
         if (ent->launches.empty()) {
             prim::Epilogue e;

@@ -12591,10 +12591,9 @@ reach the C++ op (`all_gather_matmul(addcmul_input_tensor1 / 2, scalar)`, `CclOp
   when the split's plan is 2D. Any other split plan (ROWS, BANDS, 1D, an L1S route) runs `ttnn.addcmul` after its
   matmul inside `matmul_io` (`tern_after`; recorded in `last_info()["io"]`), on a bf16 core result for a block-float
   output (rounded once, as the bias route).
-- io: a / b are io 5 / 6 (`kIoTern`; after the bias 3 and the sparsity 4), patched per call (arg tables / core slots),
-  so a new a / b address never rebuilds a program; their specs, the form, the dtypes and s are in the program key /
-  the collective's call key. Merge note: GCL4's C8 output chunks also start at io 5; merged, the operands go after the
-  chunks (`CallIo::ta_io` carries the index; `io_addresses` appends them).
+- io: a / b are io 12 / 13 (`kIoTern` = GCL4's `kIoAfterChunks`: after the bias 3, the sparsity 4 and C8's output
+  chunks 5..11), patched per call (arg tables / core slots), so a new a / b address never rebuilds a program; their
+  specs, the form, the dtypes and s are in the program key / the collective's call key.
 
 **Pricing (first principles; cost2d, Planner, ccl plan_2d).** cost2d Cfg::tern: (1) the operands' CBs in every CB fit
 (the nslot0 rule, the candidates' budget, the lower bound's slots: `Cfg::tern_cb`, the same bytes the builder
@@ -12607,10 +12606,17 @@ output, a and b at the conversion rate [A, as bias_add_us]) in the planner's can
 too), so the planner weighs a native 2D against another family plus the route. Planning: <= 57 ms cold on the 24 native
 cases (offline, krn PLANTIME).
 
-**RS: kept converted.** The addcmul is applied to the reduce-scatter's output; automatmul's RS split path is its
-matmul then tt-metal's `reduce_scatter_minimal_async`, which has no addcmul, and tt's strided RS exposes it only inside
-its fused MMRS program. Native would need automatmul's own reduce with the epilogue (the X-series RS programs serve plain
-calls only). Open (the RS rows of the ABBA: scratchpad gcl5).
+**RS: in the reduce-scatter's last step (where tt-metal applies it).** `minimal_matmul_strided_reduce_scatter_async`'s
+addcmul acts on the RS output. automatmul's tt-signature RS is its matmul (the returned mm output) then the
+reduce-scatter; with the ternary the reduce-scatter is `device/ccl/rs_tern`: tt-metal's ring strided reduce-scatter
+program (`build_ring_strided_reduce_scatter_async_program_artifacts` with `fused_ternary_scalar` / `addcmul_input_tensor1
+/ 2`: FUSE_RS_ADDCMUL in its reduction kernel, a / b read by its reader), the program tt-metal's fused MMRS runs, as a
+standalone device operation on automatmul's p (tt's standalone `strided_reduce_scatter_async` passes no ternary). Its
+unit block (the strided order; MMRS passes its matmul's blocks) is up to 8 x 8 tiles, N a divisor of the slice. Served
+natively on a closed ring (tt-metal's MMRS is Ring only), an interleaved output, a / b in p's dtype (the RS's CBs are
+p's format, as in tt's); otherwise the RS as before then one ttnn.addcmul (in the RS weight's `last_info()["io"]`). The
+RS split path is not priced against anything (the tt signatures always run it), and its programs are tt-metal's
+(outside automatmul's DRAM audit table, as `reduce_scatter_minimal_async` is).
 
 **Evidence.** Offline (INT gates.sh g5base vs g5, 2026-12-18): 332 + 498 picks unchanged, determinism 0 changed, 551
 accuracy identical, krn audit 857 programs OK fabric off and on and identical to the base; max warm plan 78 ms. Device:

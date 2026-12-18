@@ -33,7 +33,7 @@ namespace ttnn::experimental::prim::automatmul {
 
 // The io tensors of an automatmul program, in order: activation, weight, output; the fused MLP: activation, gate / up
 // weight, down weight, hidden, output (_mlp's [x, W_gu, W_down, hidden, y]). The output is always the last.
-// GCL5 (C9): + the fused addcmul's a / b at io 5 / 6 (kIoTern, automatmul_weight_layout.hpp)
+// GCL5 (C9): + the fused addcmul's a / b at io kIoTern / + 1 (12 / 13, automatmul_weight_layout.hpp)
 inline constexpr uint32_t kNumIo = kIoTern + 2;  // the most io tensors a program has (slot indices are checked against it)
 
 // A common runtime arg of kernel `kernel` that holds io tensor `io`'s address (+ offset). The arg-table kernels

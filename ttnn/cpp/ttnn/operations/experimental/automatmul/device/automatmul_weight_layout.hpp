@@ -173,9 +173,10 @@ struct Epilogue {
     bool fp32_out() const { return odt == Dt::FP32; }
 };
 
-// GCL5 (C9): the io index of the fused addcmul's a (b: + 1), after the bias (3) and the sparsity (4). GCL4's C8 output
-// chunks also start at 5: merged, the operands go after the chunks (CallIo::ta_io carries the index)
-inline constexpr uint32_t kIoTern = 5;
+// GCL5 (C9): the io index of the fused addcmul's a (b: + 1): after the bias (3), the sparsity (4) and GCL4's C8 output
+// chunks 1..7 (io 5..11): GCL4's kIoAfterChunks (kIoChunk1 5 + kMaxOutChunks 8 - 1 = 12; at the merge this becomes
+// kIoTern = kIoAfterChunks). CallIo::ta_io carries it to the builders
+inline constexpr uint32_t kIoTern = 12;
 
 // The io of one call as the factory sees it.
 struct CallIo {

@@ -42,10 +42,14 @@ namespace {
 // [a, w, output], or the fused MLP's [a, w_gu, w_down, hidden, output]
 std::vector<uint32_t> io_addresses(const AutomatmulInputs& t, const Tensor& output) {
     auto ad = [](const Tensor& x) { return static_cast<uint32_t>(x.mesh_buffer().address()); };
-    if (t.tern_a.has_value()) {  // GCL5 (C9): a / b at io 5 / 6
+    if (t.tern_a.has_value()) {  // GCL5 (C9): a / b at io kIoTern / + 1 (after the bias, sparsity and chunk slots)
         TT_FATAL(t.tern_b.has_value() && !t.w2.has_value(), "automatmul: a fused addcmul needs a and b, no MLP");
-        return {ad(t.a), ad(t.w), ad(output), t.bias.has_value() ? ad(*t.bias) : 0u,
-                t.sparsity.has_value() ? ad(*t.sparsity) : 0u, ad(*t.tern_a), ad(*t.tern_b)};
+        std::vector<uint32_t> v{ad(t.a), ad(t.w), ad(output), t.bias.has_value() ? ad(*t.bias) : 0u,
+                                t.sparsity.has_value() ? ad(*t.sparsity) : 0u};
+        v.resize(kIoTern, 0u);
+        v.push_back(ad(*t.tern_a));
+        v.push_back(ad(*t.tern_b));
+        return v;
     }
     if (t.w2.has_value()) {
         TT_FATAL(t.hidden.has_value(), "automatmul: a fused MLP launch needs its hidden tensor");
