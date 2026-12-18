@@ -63,7 +63,7 @@ class Prompt:
         self.l1 = self.l1_projection and self.panels
         self.side = self.side_shortcut and self.l1
         if self.side:
-            assert self.precise_read and not self.share_tiles
+            assert self.precise_read and not self.share_tiles and Pipeline.shared_network < 2
         self.tilers = [c for i, c in enumerate(self.up) if i % 4 >= 2]
         names = (
             "x",
@@ -133,11 +133,13 @@ class Prompt:
                 *buffers(grid, 0),
                 *[cb(grid, [i], n, ttnn.float32 if i in (7, 8, 9, 11) else BF16) for i, n in sizes],
             ]
-        if self.share_tiles and self.panels:
+        if (self.share_tiles or Pipeline.shared_network >= 2) and self.panels:
             assert self.l1 or self.fast_projection
             for k in ks:
                 if Path(k.kernel_source).name in {"shared_io.cpp", "shared_compute.cpp"}:
                     k.defines = [*k.defines, ("NEMO_SHARED_TILES", "1")]
+                    if Pipeline.shared_network == 3:
+                        k.defines = [*k.defines, ("NEMO_SHARED_CAST", "1")]
             return ks, [*buffers(grid, 0, l1=True), cb(grid, [30], 12, BF16)]
         return ks, buffers(grid, 0)
 

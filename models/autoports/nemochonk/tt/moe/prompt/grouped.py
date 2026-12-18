@@ -32,6 +32,7 @@ class Pipeline:
     small_groups = 32
     group_rows = 32
     multicast = False
+    shared_network = 0
     ahead = 8
     rotate = 0
     issue = 1
@@ -44,7 +45,15 @@ def placement(mesh):
     free = {(x, y) for x in range(grid.x) for y in range(grid.y)} - {(0, 1), (0, 2)}
     groups = []
     banks = stream.bank_workers(mesh)
-    for n in [4, 3, 4]:
+    if Pipeline.shared_network:
+        assert not Pipeline.multicast
+        rect = [(x, y) for y in range(1, 9) for x in range(3, 7)]
+        assert set(rect) <= free
+        free.difference_update(rect)
+        shared = [ttnn.CoreCoord(*xy) for xy in rect]
+        xy = coords(mesh, shared)
+        assert xy == [xy[0] + (x << 16) + y for y in range(8) for x in range(4)]
+    for n in [4, 3] if Pipeline.shared_network else [4, 3, 4]:
         if not groups and Pipeline.multicast:
             # One rectangle for the 32 W1 workers. Order its endpoints as
             # multicast corners. Neither fabric sender is a destination.
@@ -60,6 +69,8 @@ def placement(mesh):
                 free.remove(xy)
                 group.append(ttnn.CoreCoord(*xy))
         groups.append(group)
+    if Pipeline.shared_network:
+        groups.append(shared)
     return (*groups, [ttnn.CoreCoord(*c) for c in sorted(free)])
 
 

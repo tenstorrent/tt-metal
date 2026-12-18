@@ -205,6 +205,22 @@ void run() {
             const uint32_t epoch = pass * ((batch + 63) / 64) + start / 64 + 1;
             noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), epoch * 32);
             cb_reserve_back(27, 32 * width);
+#ifdef NEMO_SHARED_CAST
+            // This slot belongs to the current window on all workers.
+            // Each producer has completed the previous compute step
+            // before pushing its tilized slice and signalling semaphore 1.
+            // CB27 has identical offsets and page order on the rectangle.
+            const auto lo = get_arg_val<uint32_t>(shared);
+            const auto hi = get_arg_val<uint32_t>(shared + 31);
+            const auto a = noc_index == 0 ? lo : hi;
+            const auto b = noc_index == 0 ? hi : lo;
+            const auto target = get_noc_multicast_addr(
+                a >> 16, a & 65535, b >> 16, b & 65535, get_write_ptr(27) + index * width * 2048);
+            noc_async_write_multicast_loopback_src(get_read_ptr(30), target, width * 2048, 32);
+            noc_async_write_barrier();
+            signal(shared, 32, 2);
+            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), epoch * 32);
+#else
             for (uint32_t j = 0; j < 32; ++j) {
                 const uint32_t lane = (j + index) % 32;
                 const uint32_t xy = get_arg_val<uint32_t>(shared + lane);
@@ -212,6 +228,7 @@ void run() {
                 noc_async_read_one_packet(src, get_write_ptr(27) + lane * width * 2048, width * 2048);
             }
             noc_async_read_barrier();
+#endif
             cb_pop_front(30, 6);
             cb_push_back(27, 32 * width);
 #elif defined(NEMO_L1_PROJECTION)
