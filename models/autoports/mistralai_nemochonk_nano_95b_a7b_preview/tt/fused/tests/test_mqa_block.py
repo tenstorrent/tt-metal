@@ -166,8 +166,20 @@ def main():
                       f"gain {gain(kvd[chip][u][None], torch.cat([Kn, Vn])[None]):.5f} | "
                       f"o pcc {pcc(od[chip][u], oc):.6f} gain {gain(od[chip][u][None], oc[None]):.5f} "
                       f"rel {float((od[chip][u] - oc).norm() / oc.norm()):.2e}", flush=True)
+        # P3 alone: wo applied to the device's attention output (1+6-rounded as the relay does)
+        y_do = torch.zeros(B, D, dtype=torch.float64)
+        for u in range(B):
+            if active[u]:
+                od_all = torch.cat([od[c][u] for c in range(TP)])
+                y_do[u] = round_srcb(od_all.float()).double() @ Wo[:, :nh * 256].T
+                hg = [gain(od_all[256 * k:256 * k + 256][None], o_model[u][3][256 * k:256 * k + 256][None])
+                      for k in range(nh)]
+                print(f"DIAG u{u} o gain per head " + " ".join(f"{g:.4f}" for g in hg), flush=True)
         for chip in range(TP):
             zd = read_z(state, 0, chip).double()
+            act_ = torch.tensor(active)
+            print(f"DIAG chip{chip} P3 alone: y vs wo(device o) pcc {pcc(zd[act_], y_do[act_]):.6f} "
+                  f"gain {gain(zd[act_], y_do[act_]):.5f}", flush=True)
             act = torch.tensor(active)
             g_q, g_f = gain(zd[act], y_q[act]), gain(zd[act], y_f[act])
             ok = pcc(zd[act], y_q[act]) > 0.999 and abs(g_q - 1) <= GAIN_TOL
