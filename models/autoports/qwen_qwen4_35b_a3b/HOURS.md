@@ -17,3 +17,10 @@
 | subagent: GDN HC mix v2 port + packed all-reduce + bank map | 10:50 | 11:50 | 1.5 | 2.3 | GDN −16 µs, AR −4 µs per half |
 | subagent: LM head bound board + PLE mask + WLATE | 10:30 | 12:00 | 2.0 | 1.7+1.2 | LM head B=32 1.7 → 0.76 ms |
 | subagent: QSA races/poisoning, quant study, radix | 11:20 | 12:20 | 2.0 | ~2 | 2 races fixed; outliers = near-ties |
+| decoder serving interface, served-loop repro (HOST=n), card outage recovery + devjob post-reset check, exit barriers PLE/LM, ROUTES/ALIAS timing, measured-union floor, coordination | 12:20 | 16:40 | 2.5 | 4.3 | hang repro first misled by cache pollution |
+| subagent: GDN speed (NOC split, scalar decay) + mask + token clamp | 12:20 | 13:00 | 2.0 | 2.0 | B=1 150 → 129 µs, B=32 730 → 561 µs |
+| subagent: MoE speed + hang root cause (exit ack) + DRAM bench + GDN B=32 pass 2 | 13:00 | 16:25 | 4.0 | 3.4 | NOC balance: MoE B=32 −64 µs; hang fixed |
+| subagent: decode accuracy harness, bisect, long-context localization | 11:00 | 16:40 | 4.0 | 5.7 (ongoing) | bisect slowed by cache pollution (own) |
+| subagent: QSA defects (stale rows), mask, HC v2, coalescing, gather select | 12:20 | 16:30 | 3.0 | 4.2 | both decode defects one root cause |
+| subagent: prefill analysis, fast paths, shape-stable prefill | 12:20 | 16:40 | 5.0 | 4.3 (ongoing) | 0 compiles after warm-up |
+| subagent: vLLM adapter on fused decoder (offline), blockers | 12:30 | 14:00 | 2.0 | 1.5 | then resumed 15:30 for serving |
