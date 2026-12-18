@@ -23,13 +23,19 @@ from dataclasses import dataclass
 
 import ttnn
 
+from .. import common
 from ..fused.hub import rows_for
 from ..fused.program import CB, Role, Variant, crs
 from . import decode as gd
 
 KERNEL = gd._rel("gdp_role.cpp")
-# TRISCs built at Os (bit 0 unpack, 1 math, 2 pack; gdp_role.cpp): kernel-config ring size vs speed
-OS_MASK = int(os.environ.get("NEMO_GDP_OS", "7"))
+# TRISCs built at Os (bit 0 unpack, 1 math, 2 pack; gdp_role.cpp): kernel-config ring size vs speed. Measured B=1
+# GDP program (card, back-to-back): O3 46.7 KB of objects per role core: 56.7 us with the ring enlarged by 64 KB,
+# 71.2 us with the stock 69 KB ring (15.5 us dispatch gap: the next program's binaries wait); all Os 34 KB: fits the
+# stock ring twice (gap 0.4 us) but the compute is 1.6x slower: 66.2 us (unpack+pack Os 60.5, math Os 63.5). So O3
+# when the model opens the mesh with the enlarged ring (common.KCFG_EXTRA_KB, NEMOCHONK_KCFG_EXTRA_KB), else Os.
+_RING_EXTRA_KB = int(os.environ.get("NEMOCHONK_KCFG_EXTRA_KB", common.KCFG_EXTRA_KB))
+OS_MASK = int(os.environ.get("NEMO_GDP_OS", "0" if _RING_EXTRA_KB > 0 else "7"))
 LAND_SLOTS, LAND_Z, LAND_GATE = 25, 22, 24
 ROW_TILE_TILES = gd.H_LOCAL * gd.V // 32  # 12 tiles of the wo activation per row tile
 
