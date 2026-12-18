@@ -1061,8 +1061,8 @@ Tensor all_gather_matmul(
     }
     // GCL4 (F22): a bias with SwiGLU (tt-metal's fused AG takes it: Galaxy 293045 probe, PCC 1.0, the bias added before
     // the gate / up fold) runs the split path, whose 2D program fuses the bias before the fold (matmul_io)
-    // (GCL4 F22 held: a bias with SwiGLU under the debug hook SWIGLU_BIAS=1, on the split path)
-    const bool pair_bias = pair && o.bias.has_value() && prim::debug::get("SWIGLU_BIAS") == std::optional<std::string>("1");
+    // (debug hook SWIGLU_BIAS=0: refused, A / B)
+    const bool pair_bias = pair && o.bias.has_value() && prim::debug::get_or("SWIGLU_BIAS", "") != "0";
     if (o.bias) {
         if (pair && !pair_bias) {
             throw std::invalid_argument("automatmul: a bias with the SwiGLU epilogue is not served (the 2D program "

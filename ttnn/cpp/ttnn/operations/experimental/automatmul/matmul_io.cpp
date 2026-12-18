@@ -255,11 +255,15 @@ Tensor io_impl(
         refuse(std::string("input dtype must be bfloat16, bfloat8_b, bfloat4_b or float32, got ") + dt_name(a_in.dtype()));
     }
     const bool pair = activation.has_value() && prim::hw::is_pair(prim::hw::act_key(activation));
-    // GCL4 F22 (held; debug hook SWIGLU_BIAS=1 for its device A / B): a row bias of the paired width fused by the 2D
-    // program before the gate / up fold (wrong on the transposed grid, QB2 293572)
-    const bool f22 = bias.has_value() && pair && prim::debug::get("SWIGLU_BIAS") == std::optional<std::string>("1");
+    // GCL4 F22: a row bias of the paired width [g0, u0, g1, u1, ...] (tt-metal's fuse_swiglu order) fused by the 2D
+    // program before the gate / up fold, on a paired weight read in place in natural order (wrap_ag_weight swiglu: the
+    // bias's columns are the weight's; a prepared paired weight's strip order has no user-visible bias order). Debug
+    // hook SWIGLU_BIAS=0: refused (A / B). (The NaN at N' 4352 was the pairs read as permuted strips: e1510366536.)
+    const bool f22 = bias.has_value() && pair && layout->pairs && layout->il && !layout->trb &&
+                     prim::debug::get_or("SWIGLU_BIAS", "") != "0";
     if (bias.has_value() && pair && !f22) {
-        refuse("a bias with activation='swiglu' is not supported (the bias would have to precede the pair's fold)");
+        refuse("a bias with activation='swiglu' is served on tt-metal's fuse_swiglu weight read in place by the "
+               "collectives (all_gather_matmul swiglu=True) only (the bias precedes the pair's fold)");
     }
     // NAT6 (F7): the activation a bias added after the call carries (act(x W + b)), resolved before any device work, so
     // a call is refused before its matmul runs, never after (it leaked the result before)

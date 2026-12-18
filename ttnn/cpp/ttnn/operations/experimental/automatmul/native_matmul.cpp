@@ -404,8 +404,9 @@ std::vector<prim::Automatmul2DChunk> chunks_of(const cost::PlanC& p) {
 // interleaved family does); that call records whether it did (l1s_route below)
 bool bias_fusable(const Entry& e, const std::optional<std::string>& activation) {
     if (prim::hw::is_pair(prim::hw::act_key(activation))) {
-        // SwiGLU: no fused bias (matmul_io refuses it; GCL4 F22 held: the 2D bias before the fold under SWIGLU_BIAS=1)
-        return prim::debug::get("SWIGLU_BIAS") == std::optional<std::string>("1") && !e.l1s && e.call.plan.mode == "2D";
+        // SwiGLU (GCL4 F22): the 2D program's bias before the fold (matmul_io serves it on a natural-order paired weight;
+        // debug hook SWIGLU_BIAS=0: never)
+        return prim::debug::get_or("SWIGLU_BIAS", "") != "0" && !e.l1s && e.call.plan.mode == "2D";
     }
     // Debug hook BIAS_NOFUSE (_debug.py): "1" runs every plan without its bias (and activation), matmul_io adds both
     // after: exercises the unfused paths (NAT6: the in-place add into an output_tensor) on plans that fuse

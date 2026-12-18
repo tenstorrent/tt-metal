@@ -23,6 +23,9 @@ ones this package applies (the ops' arguments):
   CCL_OCHUNK=1        C++ (GCL4): all_gather_matmul chunks written natively by the 2D program (off: wrong data on QB2
                       291947, diagnosis only); chunked calls slice the one output otherwise
   CCL_OCHUNK_FUSED=1  C++ (GCL4): the fused AG program writes all_gather_matmul chunks natively (unchecked: diagnosis only)
+  SWIGLU_BIAS=0       C++ (GCL4 F22): a bias with SwiGLU refused (default: the 2D program adds it before the pair fold
+                      on tt-metal's fuse_swiglu weight read in place; A / B only)
+  2D_TR=0             C++ (GCL4): no transposed 2D grid (A / B only)
   CCL_MM_PLAN=ROWS|2D|BANDS|1D  C++ (GCL4): the collectives' split-path matmul forced to that plan (through matmul_io,
                       as amm.matmul's plan=; the bias / activation check of every plan kind; A / B only)
   FABRIC_BIT=1        C++: plan and build every call under the fabric bit (DESIGN.md 2.41 item 4: NoC1 DRAM reads

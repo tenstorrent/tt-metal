@@ -13620,9 +13620,14 @@ the gate / up fold (Galaxy 293045 probe: PCC 1.0 against that order). automatmul
 the row bias of the paired width before the fold (mm2d_compute: the bias pass, then `epi_pack<2>`), so matmul_io plans
 a SwiGLU + bias call on the 2D program (forced; any other plan or bias shape is refused before anything runs, and a
 TT_FATAL guards the unfused case, whose bias after the fold would be wrong). all_gather_matmul serves it on the split
-path (the fused AG keeps refusing it: a forced fused path raises). HELD (not on the head): the 100k race returned NaN on the transposed 2D grid (QB2 293572, S 1024, N' 4352,
-tr 1; S 512 tr 0 clean): a bias with SwiGLU stays refused until the transposed program's bias pass is fixed. The
-compute change (the bias pass's `epi_pack<2>`) stays in mm2d_compute; no host path builds it.
+path (the fused AG keeps refusing it: a forced fused path raises). It was held after the 100k race returned NaN at
+S 1024, N' 4352 (QB2 293572). Not the transposed grid (QB2 294213: NaN with 2D_TR=0 too): wrap_ag_weight read the
+fuse_swiglu weight, DRAM interleaved with Nt % 8 == 0, as bank-major strips (computed column b Wb + j = weight column
+b + 8 j, the output permuted back), so the pair fold took two gates or two ups, with or without a bias (the tests had
+N' 2176 only, Nt % 8 != 0, read tile by tile). Fix (e1510366536): wrap_weight(natural=true) reads a SwiGLU weight in
+place tile by tile in natural column order; matmul() refuses a SwiGLU on permuted columns (TT_FATAL). F22 then serves
+the bias on that weight (a prepared paired weight keeps refusing a bias: its strip order gives the bias no visible
+pair order). Debug hook SWIGLU_BIAS=0: refused (A / B).
 
 **C4 (the RS split path is two ops: automatmul's matmul, then tt-metal's RS): does not count against the bar.** The
 bar's condition is "tt-metal's fused op is one program and faster"; it is one program but slower on every benched RS

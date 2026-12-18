@@ -286,14 +286,28 @@ def test_ag_weight_in_l1_refused(mesh_device, device_params, axis):
 @FABRICS
 @AXES
 @pytest.mark.timeout(TIMEOUT)
-def test_ag_swiglu_bias_refused(mesh_device, device_params, axis):
-    """F22 held (the 2D program's bias before the SwiGLU fold is wrong on the transposed grid, QB2 293572): refused"""
+@pytest.mark.parametrize("S, h", [(256, 1088), (1024, 2176), (2048, 1088)])
+def test_ag_swiglu_bias(mesh_device, device_params, axis, S, h):
+    """F22: a bias with SwiGLU on tt-metal's fuse_swiglu weight (per die [g0, u0, g1, u1, ...]): the bias of the paired
+    width added before the gate / up fold (as tt-metal's fused AG, Galaxy 293045 probe), the split path's 2D program;
+    h 2176 (N' 4352, Nt % 8 == 0: the weight read in natural order, the NaN of QB2 294213). The fused path refuses."""
     n = ngroups(axis)[1]
-    S, K, h = 256, 5120, 1088
+    K = 5120
     torch.manual_seed(0)
     Wp = [torch.randn(K, 2 * h) / math.sqrt(K) for _ in range(n)]
     wt = ttnn_weight(mesh_device, axis, Wp, "bf8")
-    x, _ = group_x(mesh_device, axis, S, K // n)
-    b, _ = _bias(mesh_device, axis, n, 2 * h)
+    Wd = {rank_of(axis, e): t.reshape(K, 2 * h) for e, t in enumerate(device_rounded(wt))}
+    x, xs = group_x(mesh_device, axis, S, K // n)
+    b, bias_r = _bias(mesh_device, axis, n, 2 * h)
+    y = amm().all_gather_matmul(x, wt, cluster_axis=axis, activation="swiglu", swiglu=True, bias=b)
+    assert list(y.shape) == [1, 1, S, h]
+    mode, _ = _split_mode(wt, "ag", axis)
+    assert mode == "2D", mode
+
+    def ref(d):
+        z = ag_ref(axis, xs, Wd, d, bias=bias_r).reshape(S, h // 32, 2, 32)
+        return (torch.nn.functional.silu(z[:, :, 0]) * z[:, :, 1]).reshape(S, h)
+
+    check(y, ref, 0.995, f"swiglu+bias S {S} h {h}")
     with pytest.raises(ValueError):
-        amm().all_gather_matmul(x, wt, cluster_axis=axis, activation="swiglu", swiglu=True, bias=b)
+        amm().all_gather_matmul(x, wt, cluster_axis=axis, activation="swiglu", swiglu=True, bias=b, path="fused")

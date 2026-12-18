@@ -158,7 +158,7 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     }
     kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
     kw.tt_only = tt_only;
-    kw.bias = epi_.bias && (!hw::is_pair(epi_.act) || debug::get("SWIGLU_BIAS") == std::optional<std::string>("1"));
+    kw.bias = epi_.bias && (!hw::is_pair(epi_.act) || debug::get_or("SWIGLU_BIAS", "") != "0");
     // (GCL4 debug hook 2D_TR=0: no transposed grid, the F22 A / B)
     if (debug::get("2D_TR") == std::optional<std::string>("0")) {
         kw.tr = false;

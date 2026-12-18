@@ -668,8 +668,8 @@ Mm2dProgram build_mm2d_program(
     TT_FATAL(tr ? (nby <= w.gx && nbx <= w.gy) : (nbx <= w.gx && nby <= w.gy), "automatmul 2D: grid {}x{} does not fit",
              nbx, nby);
     const uint32_t num_blocks = Kt / ibw;
-    // (GCL4 F22, held: a bias with SwiGLU under the debug hook SWIGLU_BIAS=1)
-    TT_FATAL(!bias || (nobt == 1 && (!pair || debug::get("SWIGLU_BIAS") == std::optional<std::string>("1"))),
+    // (GCL4 F22: a bias with SwiGLU, added before the fold; debug hook SWIGLU_BIAS=0: refused)
+    TT_FATAL(!bias || (nobt == 1 && (!pair || debug::get_or("SWIGLU_BIAS", "") != "0")),
              "automatmul 2D: a fused bias needs one output block per core and no SwiGLU");
     const bool l1acc_en = c.l1acc && num_blocks > 2;
     TT_FATAL(nobt == 1 || (c.in0_amm && num_blocks >= 3 && (nby >= 2 || nob == 1) && l1acc_en),
