@@ -392,6 +392,12 @@ class AttnStage:
         )
         return kernels, cbs, sems, self.qkv_table(full), units
 
+    def claim_xy(self):
+        """xy of the core holding the DYN claim counter (SEM_FREE): the first output core (default) or the hub."""
+        if os.environ.get("ATTN_CLAIM_AT", "out") == "hub":
+            return self.xy[self.N - 1]
+        return _xy(self.dev, self.out_cores[0])
+
     def plan_weights(self, nplan, plan_of):
         """Cumulative plan-core weights (N + 1 words, last 65536) for the K/V split, or zeros (even split).
 
@@ -587,7 +593,7 @@ class AttnStage:
                 compile_time_args=ct,
                 defines=defines,
                 runtime_args=args,
-                common_runtime_args=list(self.xy) + self.plan_weights(nplan, plan_of),
+                common_runtime_args=list(self.xy) + self.plan_weights(nplan, plan_of) + [self.claim_xy()],
             )
             kernels += [
                 ttnn.KernelDescriptor(
@@ -736,10 +742,9 @@ class AttnStage:
             _cb(CB_PIECE, crs, 4, page=int(os.environ.get("ATTN_PIECE_PAGE", "64"))),
             _cb(CB_WPC, crs, 4, page=int(os.environ.get("ATTN_PIECE_PAGE", "64"))),
         ] + kvcbs
-        sems = [
-            ttnn.SemaphoreDescriptor(id=i, core_ranges=crs, initial_value=0)
-            for i in (SEM_QKV, SEM_H, SEM_HUB, SEM_FREE)
-        ]
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=crs, initial_value=0) for i in (SEM_QKV, SEM_H, SEM_HUB)]
+        # DYN claim counter: on an output core (quiet until the outputs arrive) unless ATTN_CLAIM_AT=hub
+        sems.append(ttnn.SemaphoreDescriptor(id=SEM_FREE, core_ranges=crs.merge(self.out_crs), initial_value=0))
         sems.append(ttnn.SemaphoreDescriptor(id=SEM_OUT, core_ranges=self.out_crs, initial_value=0))
         return kernels, cbs, sems, N_QH
 

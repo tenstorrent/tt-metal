@@ -114,8 +114,8 @@ void kernel_main() {
     uint32_t nclaimed = 0;
     bool claims_done = false;
     const uint32_t ret = scr + 192;                              // fetch-add return word
-    const uint32_t hubxy = get_common_arg_val<uint32_t>(N - 1);  // common args 0..N-1: chunk core xy
-    const uint64_t claim_addr = get_noc_addr(xy_x(hubxy), xy_y(hubxy), get_semaphore(SEM_FREE));
+    const uint32_t cxy = get_common_arg_val<uint32_t>(N_XY + N + 1);  // core of the claim counter
+    const uint64_t claim_addr = get_noc_addr(xy_x(cxy), xy_y(cxy), get_semaphore(SEM_FREE));
     auto have_piece = [&](uint32_t i) -> bool {  // piece i of this core exists (claims it if needed)
         if constexpr (!DYN) {
             return i < np;

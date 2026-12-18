@@ -77,7 +77,8 @@ constexpr uint32_t RA_ISHUB = 51;
 constexpr uint32_t RA_QALL = 52;
 constexpr uint32_t RA_CNT = 53;  // reducers: per-user piece arrival counters (16 words, L1)
 constexpr uint32_t RA_COUNT = 54;
-// common runtime args: [0, N_XY) xy of the chunk cores, then N + 1 cumulative plan-core weights (sum 65536)
+// common runtime args: [0, N_XY) xy of the chunk cores, then N + 1 cumulative plan-core weights (sum 65536), then
+// the xy of the core holding the DYN claim counter (SEM_FREE)
 constexpr uint32_t N_XY = 90;
 
 constexpr uint32_t NONE = 0xFFFFFFFFu;
