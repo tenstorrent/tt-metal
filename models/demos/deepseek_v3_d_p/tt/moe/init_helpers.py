@@ -272,6 +272,14 @@ class ExpertMapping:
     """
 
     @staticmethod
+    def local_expert_count(num_routed_experts: int, num_devices: int) -> int:
+        """Number of routed experts per chip when the mesh holds one copy of each expert."""
+        count, remainder = divmod(num_routed_experts, num_devices)
+        if remainder:
+            raise ValueError(f"{num_routed_experts} routed experts do not divide over {num_devices} chips")
+        return count
+
+    @staticmethod
     def get_global_expert_idx(
         group: int,
         chip: int,
@@ -704,7 +712,7 @@ def compute_constants(
         ), f"experts_per_chip_override must be positive, got {experts_per_chip_override}"
         experts_per_chip = experts_per_chip_override
     else:
-        experts_per_chip = num_routed_experts // num_devices
+        experts_per_chip = ExpertMapping.local_expert_count(num_routed_experts, num_devices)
     metadata_len = 3  # chip, token, topk_idx
     if fp8_scaled_input:
         # Each token appends its emb_dim/128 fp32 scales (bit-cast int32) after the 3 routing fields.
@@ -934,7 +942,7 @@ def load_captured_routing(
     Worked example: captured column k = 2
     -------------------------------------
     Symbols: E = experts_per_col = num_routed_experts // 4; G = dispatch_group_size = 8
-    (chips per column); experts_per_chip = E // G (8 for dsv3, 12 for kimi26);
+    (chips per column); experts_per_chip = E // G (8 for dsv3);
     sentinel = num_routed_experts - 1. Column k owns global IDs [k*E, (k+1)*E); the remap
     shifts an in-col pick v to v - k*E and sends everything else to the sentinel. Its chip
     is then (v - k*E) // experts_per_chip.
@@ -945,10 +953,6 @@ def load_captured_routing(
         in-col:  [ ✓,   ✓,   ✗,   ✗,   ✓,   ✗,   ✗,   ✓ ]    (col 2 range = [128, 192))
         remap :  [ 10,  19, 255, 255,  22, 255, 255,  26]    (out-of-col → sentinel 255)
         route :  [ch1, ch2, skip, skip, ch2, skip, skip, ch3]   (chip_id = remap_value // 8)
-
-    kimi26 (num_routed_experts=384 → E=96, experts_per_chip=12, sentinel=383) is the same
-    mechanic with a wider column: col 2 range = [192, 288); in-col pick 200 → 200-192 = 8
-    → 8 // 12 = chip 0; out-of-col pick 138 → sentinel 383 → skip.
 
     Verification — Galaxy would have routed the dsv3 picks the same way via its own col-2 row::
 
@@ -961,7 +965,7 @@ def load_captured_routing(
     ---------------------------------------------
         layer:                  int, MoE layer index (e.g. 27)
         col:                    int, Galaxy column [0, 4) to simulate
-        model:                  str, model name ("dsv3", "kimi26", "glm53"); selects the per-model
+        model:                  str, model name ("dsv3", "glm53"); selects the per-model
                                 capture file when captured_indices_path is unset
         captured_indices_path:  path to the capture safetensors; if falsy, falls back to
                                 CODE_DEBUG_5K_CHUNKED / "expert_routing_MODELNAME.safetensors"
@@ -996,9 +1000,8 @@ def load_captured_routing(
         # Lazy import: transformer_helpers imports from this module in places.
         from models.demos.deepseek_v3_d_p.utils.transformer_helpers import CODE_DEBUG_5K_CHUNKED
 
-        # "kimi26" not "kimi27": https://github.com/tenstorrent/tt-metal/issues/54972
-        if model not in {"dsv3", "kimi26", "glm53"}:
-            raise ValueError(f"Unknown model {model!r}; expected one of dsv3, kimi26, glm53")
+        if model not in {"dsv3", "glm53"}:
+            raise ValueError(f"Unknown model {model!r}; expected one of dsv3, glm53")
 
         # Keep naming in this convention in order for other models to be consistent.
         path = CODE_DEBUG_5K_CHUNKED / f"expert_routing_{model}.safetensors"

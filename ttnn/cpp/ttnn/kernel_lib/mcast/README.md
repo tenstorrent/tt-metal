@@ -17,7 +17,9 @@ selects hardware multicast or chain unicast without requiring separate kernel im
 
 The host and device entry-point headers contain usage examples. Both device entry points produce the same channel
 interface: kernels obtain a sender with `sender(noc)` and a receiver with `receiver(noc)`. Role-polymorphic kernels can
-use `optional_sender(noc)`, `optional_receiver(noc)`, `can_send()`, and `can_receive()`.
+use `optional_sender(noc)`, `optional_receiver(noc)`, `can_send()`, and `can_receive()`. A kernel that only waits for the signal
+of a fixed-sender hardware-multicast Flag channel without a handshake, such as a second kernel on a receiving core, is
+attached through the `observers` argument of the `ProgramDescriptor` `attach()` and calls `observe_signal()`.
 
 For example, a Metal 2.0 host attachment and device declaration share the `channel` prefix:
 
