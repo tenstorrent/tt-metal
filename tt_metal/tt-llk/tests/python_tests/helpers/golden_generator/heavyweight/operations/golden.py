@@ -27,6 +27,7 @@ import torch
 from helpers.data_format_inference import effective_dest_acc
 from helpers.format_config import DataFormat
 from helpers.llk_params import (
+    BroadcastType,
     DestAccumulation,
     PackerReluType,
     StochasticRounding,
@@ -453,6 +454,25 @@ class Golden:
             f"dest_to_l1({_slot_names(intos)})", run, reads=sources, writes=intos
         )
 
+    def broadcast(
+        self, cfg: OpConfig, slot: Slot, broadcast_type: BroadcastType
+    ) -> Step:
+        """Replicate `slot` in place, as the FPU reads it broadcast.
+
+        This stands for MOVB2D or an ELW* reading SrcB with its broadcast on,
+        and for the MOVD2B and MOVB2D pair that broadcasts a tile already in
+        Dest. All of them move values without rounding, so the step changes
+        only which datum lands where.
+        """
+
+        def run(regs: Registers) -> None:
+            regs[slot] = self.blocks.fpu_broadcast(
+                regs[slot], broadcast_type, cfg.geometry
+            )
+
+        name = f"bcast_{broadcast_type.value.lower()}({slot})"
+        return Step(name, run, reads=(slot,), writes=(slot,))
+
     def src_to_dest(
         self,
         cfg: OpConfig,
@@ -642,6 +662,7 @@ class Golden:
         dest_format: Optional[DataFormat] = None,
         num_faces: int = MAX_NUM_FACES,
         face_r_dim: int = MAX_FACE_R_DIM,
+        num_faces_r_dim: Optional[int] = None,
         dense_layout: bool = False,
         trace: Optional[List[StageRecord]] = None,
         dest_out: Optional[List[torch.Tensor]] = None,
@@ -652,12 +673,17 @@ class Golden:
 
         Operands are tensors or :meth:`pack_stimuli` images. `layout` is an
         instance of :attr:`LAYOUT` and `pack` the packer's effects. `dest_out`
-        collects each output tile's Dest before the pack.
+        collects each output tile's Dest before the pack. `num_faces_r_dim` is
+        the kernel's ``NUM_FACES_R_DIM``, which only a broadcast reads.
         """
         if isinstance(stimuli, torch.Tensor) or is_l1_image(stimuli):
             stimuli = [stimuli]
         layout = self._resolve_layout(layout)
-        geometry = Geometry(num_faces=num_faces, face_r_dim=face_r_dim)
+        geometry = Geometry(
+            num_faces=num_faces,
+            face_r_dim=face_r_dim,
+            num_faces_r_dim=num_faces_r_dim,
+        )
         formats = self._expand_formats(in_formats, len(stimuli))
         operand_tiles = [
             self._operand_tiles(i, values, fmt, geometry)
