@@ -64,7 +64,8 @@ ALWI void mm_setup(uint32_t in0, uint32_t out, uint32_t ct) {
 
 // Plain segment: out[c] for own cols, blocks of ct; each block's tiles packed to `out` (reserve/push per block).
 // post: 0 = plain pack, 1 = softcap (LM head)
-static void mm_segment(RingC& ring, const Seg& s, uint32_t in0, uint32_t map, uint32_t out, uint32_t post) {
+static void mm_segment(
+    RingC& ring, const Seg& s, uint32_t in0, uint32_t map, uint32_t out, uint32_t post, uint32_t pad_to = 0) {
     const uint32_t nblocks = (s.ncols + s.ct - 1) / s.ct;
     for (uint32_t blk = 0; blk < nblocks; ++blk) {
         const uint32_t c0 = blk * s.ct;
@@ -94,6 +95,10 @@ static void mm_segment(RingC& ring, const Seg& s, uint32_t in0, uint32_t map, ui
         }
         tile_regs_release();
         cb_push_back(out, w);
+    }
+    if (pad_to > s.ncols) {  // keep every push cycle of a slice CB equal to its capacity
+        cb_reserve_back(out, pad_to - s.ncols);
+        cb_push_back(out, pad_to - s.ncols);
     }
 }
 
@@ -141,7 +146,7 @@ static void partial_sumsq(uint32_t cb, uint32_t n) {
     reconfig_full_operand(cb, cb);
     pack_reconfig_data_format<true>(CB_SQ);
     mul_init(cb, cb);
-    cb_reserve_back(CB_SQ, n);
+    cb_reserve_back(CB_SQ, NSL);
     tile_regs_acquire();
     for (uint32_t t = 0; t < n; ++t) {
         mul_tiles(cb, cb, t, t, t);
@@ -168,7 +173,7 @@ static void partial_sumsq(uint32_t cb, uint32_t n) {
     pack_tile(0, CB_PART);
     tile_regs_release();
     cb_push_back(CB_PART, 1);
-    cb_pop_front(CB_SQ, n);
+    cb_pop_front(CB_SQ, NSL);
 }
 
 // CB_S <- rsqrt(sum_i parts[i] / 3840 + eps)
@@ -222,7 +227,7 @@ static void scale_rows(uint32_t a, uint32_t out, uint32_t n) {
 // out gets a full NSL-tile slice.
 static void residual(uint32_t v, uint32_t res, uint32_t wv_off, uint32_t out, uint32_t n, uint32_t scalar_bits) {
     cb_wait_front(CB_S, 1);
-    cb_wait_front(v, n);
+    cb_wait_front(v, NSL);
     cb_wait_front(res, NSL);
     reconfig_full_operand(v, CB_S);
     pack_reconfig_data_format<true>(out);
@@ -248,7 +253,7 @@ static void residual(uint32_t v, uint32_t res, uint32_t wv_off, uint32_t out, ui
         }
     }
     tile_regs_commit();
-    cb_pop_front(v, n);
+    cb_pop_front(v, NSL);
     cb_pop_front(res, NSL);
     cb_pop_front(CB_S, 1);
     cb_reserve_back(out, NSL);
@@ -308,11 +313,11 @@ void kernel_main() {
 
     // O projection
     cb_wait_front(CB_ATTN, n_attn);
-    mm_segment(ring, segs[si++], CB_ATTN, MAP_LOGICAL, CB_SL, 0);
+    mm_segment(ring, segs[si++], CB_ATTN, MAP_LOGICAL, CB_SL, 0, NSL);
     cb_pop_front(CB_ATTN, n_attn);
 
     // h = x + norm(o) * w_post_attn ; hn = h * rsqrt(mean(h^2)+eps)
-    cb_wait_front(CB_SL, nreal);
+    cb_wait_front(CB_SL, NSL);
     partial_sumsq(CB_SL, nreal);
     row_scale(CB_PB);
     residual(CB_SL, CB_XIN, 0, CB_H, nreal, 0x3F800000u);
@@ -328,11 +333,11 @@ void kernel_main() {
 
     // down
     cb_wait_front(CB_ACT, N_OWNERS * ACT_SL);
-    mm_segment(ring, segs[si++], CB_ACT, MAP_ACT, CB_SL, 0);
+    mm_segment(ring, segs[si++], CB_ACT, MAP_ACT, CB_SL, 0, NSL);
     cb_pop_front(CB_ACT, N_OWNERS * ACT_SL);
 
     // x_next = (h + norm(y) * w_post_ff) * layer_scalar ; xn_next = x_next * rsqrt(mean(x_next^2)+eps)
-    cb_wait_front(CB_SL, nreal);
+    cb_wait_front(CB_SL, NSL);
     partial_sumsq(CB_SL, nreal);
     row_scale(CB_PB);
     residual(CB_SL, CB_H, NSL, CB_X, nreal, scalar_bits);

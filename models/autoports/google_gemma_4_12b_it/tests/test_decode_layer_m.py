@@ -65,7 +65,7 @@ def main():
             x_d, attn_d = tt(x), tt(attn)
             wv = eng.wv_tensor(L["post_attn"], L["post_ff"])
             qkv_cols = (8192 + 512) if full else (4096 + 2048 + 2048)
-            dbg = tt(torch.zeros(TH, qkv_cols + 128 * 32))
+            dbg = tt(torch.zeros(TH, qkv_cols + (384 + 480) * 32))
             kern, cbs, sems = eng.build(
                 L,
                 li,
@@ -105,6 +105,9 @@ def main():
             if v is not None:
                 res["v"] = pcc(d[:, q.shape[1] + k.shape[1] : qkv_cols], v)
             xd = d[:, qkv_cols : qkv_cols + 3840]
+            res["h"] = pcc(d[:, qkv_cols + 128 * 32 : qkv_cols + 128 * 32 + 3840], h)
+            res["y"] = pcc(d[:, qkv_cols + 256 * 32 : qkv_cols + 256 * 32 + 3840], y)
+            res["act"] = pcc(d[:, qkv_cols + 384 * 32 : qkv_cols + 384 * 32 + 15360], act)
             res["x_next"] = pcc(xd, xnext)
             xb = ttnn.to_torch(bufs.xn).float()[:TH]
             xnd = unpermute_hidden(xb)

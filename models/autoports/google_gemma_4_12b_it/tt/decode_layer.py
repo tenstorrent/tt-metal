@@ -204,7 +204,7 @@ class DecodeLayerM:
                 tbl = []
             n_out = len(tbl) // 2
             if x_dbg:
-                tbl = tbl + [qkv_cols // 32 + bank + 8 * (half * NSL)]
+                tbl = tbl + [qkv_cols // 32, bank, half]
             wr[c.x][c.y] = (
                 [o]
                 + self.xy

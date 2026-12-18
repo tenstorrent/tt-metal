@@ -136,11 +136,22 @@ void kernel_main() {
     gather_slice(CB_XS, NSL, in_base, SEM_XN2);
 
     if constexpr (X_DBG) {
-        // own residual slice (x_next) -> DRAM debug tensor, logical pages bank + 8*(half*NSL + i)
+        // debug dumps to the DRAM debug tensor (logical tile pages, region base from the table):
+        // x_next (CB_X memory), h (CB_H base), y (CB_SL base; last slice written there), own act slice (big buffer)
         const InterleavedAddrGen<true> gen = {.bank_base_address = dbg_addr, .page_size = ATB};
-        const uint32_t first = get_arg_val<uint32_t>(tbl + 2 * n_out);
+        const uint32_t xb = get_arg_val<uint32_t>(tbl + 2 * n_out);  // region base page (x), h +128, y +256, act +384
+        const uint32_t bank = get_arg_val<uint32_t>(tbl + 2 * n_out + 1);
+        const uint32_t half = get_arg_val<uint32_t>(tbl + 2 * n_out + 2);
+        const uint32_t h_l1 = get_read_ptr(CB_H), y_l1 = get_read_ptr(CB_SL);
         for (uint32_t i = 0; i < NSL; ++i) {
-            noc_async_write(x_base + i * ATB, get_noc_addr(first + 8 * i, gen), ATB);
+            const uint32_t pg = bank + 8 * (half * NSL + i);
+            noc_async_write(x_base + i * ATB, get_noc_addr(xb + pg, gen), ATB);
+            noc_async_write(h_l1 + i * ATB, get_noc_addr(xb + 128 + pg, gen), ATB);
+            noc_async_write(y_l1 + i * ATB, get_noc_addr(xb + 256 + pg, gen), ATB);
+        }
+        for (uint32_t i = 0; i < ACT_SL; ++i) {
+            const uint32_t pg = bank + 8 * (half * ACT_SL + i);
+            noc_async_write(act_base + (own * ACT_SL + i) * ATB, get_noc_addr(xb + 384 + pg, gen), ATB);
         }
         noc_async_write_barrier();
     }
