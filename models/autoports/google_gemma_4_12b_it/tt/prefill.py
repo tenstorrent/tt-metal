@@ -48,6 +48,10 @@ PREFILL_PQ = os.environ.get("GEMMA4_PREFILL_PQ", "1") == "1"
 # of at least GEGLU_MIN_M rows (shorter chunks keep the 1D gate and up matmuls, faster there)
 PREFILL_GEGLU = os.environ.get("GEMMA4_PREFILL_GEGLU", "1") == "1"
 GEGLU_MIN_M = int(os.environ.get("GEMMA4_PREFILL_GEGLU_MIN_M", "512"))
+# 1D matmuls (chunks <= MM1D_MAX_M rows) write their outputs to L1 (interleaved) instead of DRAM, and the down
+# projection (K = 7680) streams in0 in 24-tile blocks: probe_mm256 at 256 rows, µs DRAM-out -> L1-out: gate 122.6 -> 106,
+# qkv 89.7 -> 82, o 54.5 -> 47.4, down 161 -> 156 (bw24: 147.7)
+MM1D_L1 = os.environ.get("GEMMA4_PREFILL_MM_L1", "1") == "1"
 
 
 def geglu_interleave(wg, wu):
@@ -332,7 +336,7 @@ class PrefillModel:
                 program_config=self._cfg_1d(M, K, N, act),
                 compute_kernel_config=self.mm_ck,
                 dtype=ttnn.bfloat16,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=ttnn.L1_MEMORY_CONFIG if MM1D_L1 else ttnn.DRAM_MEMORY_CONFIG,
             )
         return ttnn.experimental.minimal_matmul(
             x, w, fused_activation=act, compute_kernel_config=self.mm_ck, dtype=ttnn.bfloat16
@@ -350,6 +354,8 @@ class PrefillModel:
         sw = max(w for w in range(1, 5) if pn % w == 0)
         sh = max(h for h in range(1, 5) if Mt % h == 0 and h * sw <= 4)
         bw = max(b for b in (8, 4, 2, 1) if Kt % b == 0)
+        if MM1D_L1 and Kt >= 240 and Kt % 24 == 0:
+            bw = 24  # down projection (probe_mm256: 161 -> 147.7 µs)
         return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
             compute_with_storage_grid_size=(grid.x, grid.y),
             in0_block_w=bw,
