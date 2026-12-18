@@ -1,4 +1,4 @@
-Current item: Run shared W1 precision with real server and matching floors | Started 2026-12-18T16:03:04Z | Next: Measure GDP reader channels with unchanged expert arithmetic | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
+Current item: Check paired attention transfer and depth at short and million-token positions | Started 2026-12-18T16:04:38Z | Next: Read paired GDP and MoE interference results | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1393,3 +1393,5 @@ B16 expert scheduling bound, estimate 0.08 h. In 1797608019 120.84 unique expert
 16:03 UTC. B1 VC probe 6f331d76d4f prepared 0.02 h. 1797609602 67e7ed1144 W1 compact short / after 128 / 32768 / agent means .002859/.002548/.002220/.002393, p95 .005089/.007325/.007980/.008532, top-1 97.30/99.44/98.76/99.02%. All within aggregate limits, smallest margin short top-1 0.30 points. Do not adopt before served validation and further accuracy work. 1797609726 probability schedule 3 exact C65535/32768/4096 174.287→171.242, 136.000→132.865, 110.740→106.429 µs. 1797609586 B16 BF16 projection depths 4/5/6/7 134.060/139.557/154.254/159.363 µs, keep 4.
 
 Server shared W1 precision experiment estimate 0.13 h. 28×3072×1024×15/16 bytes saved for B1 only (0.16128 ms ideal), predicts 130→134 t/s at C4096 based on the sampled replay. No read reduction in prompt or B>1. Charge the BF16 prompt shadow explicitly in TTFT.
+
+16:04 UTC. Shared W1 HTTP readiness 32a5f8dd1bc, 0.02 h through 16 CPU tests and job submission. 1797609752 protected GDP L70 batch 16 schedule 32/33/96/97 129.285/128.672/123.319/120.156 µs. 1797609772 shared-ahead variants all exact but 4096 improvement ≤19.2 µs on L27 vs <2 µs L5, some 2048 regressions, keep original. Combine 6-deep weight buffers with four credits (−2 µs standalone) with probability 3 (−3 µs standalone). Expect up to 40 µs B1, check both compact and standard tables with poisoned KV and exact comparison, estimate 0.05 h.
