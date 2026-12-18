@@ -11,15 +11,23 @@ sweep  after a link or CCL failure or a hang (in the pair test or a bus-bar step
        run (no tt-smi) the sweep runs on the chips as they are; a refused reset gate or a chip still missing after the
        reset ends it
 
-The QSFP-DD cables of ports 9, 10, 13, 14 are judged only against cable layouts the caller passes in as data (stage
-config cable_layouts); with none, they are not judged.
+What fails and what only warns follows the port a link is wired to (galaxy.UBB_ETH_PORTS):
+  built-in link (board trace, linking board)  a failure under load is a FAIL; a lane that trained on some trays and not on
+                                              others is a FAIL; one that trained on no tray is a layout note
+  QSFP-DD link  a failure under load is a FAIL only when the cabling descriptor the caller passes in (an FSD, the
+                --qsfp-descriptor file) cables that link; with none, or one that does not list it, it is a WARN saying so
+The layout found (trays, built-in links, ports with no partner on any tray) is logged and kept in the check's data. The
+QSFP-DD cables of ports 9, 10, 13, 14 are also judged against cable layouts the caller passes in as data (stage config
+cable_layouts); with none, they are not judged.
 
 Ethernet bandwidth is judged once, by the tests' eth_bandwidth: the pair test judges data and hangs only.
 """
 from __future__ import annotations
 
 import json
+import importlib.util
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -30,7 +38,7 @@ from .busbar import GALAXY_DIR, SETUP_ERR, STOP_GRACE_S, hardware_error
 from .common import emit_result, emit_running, kill_process_group, log
 from .galaxy import UBB_ETH_PORT_OF, UBB_ETH_PORTS, format_bdf, parse_bdf_physical
 from .model import FAIL, PASS, SETUP_ERROR, SKIP, WARN, Check, Phase
-from .naming import chip, link_end
+from .naming import chip, link_end, port_name
 
 LINKS_PAIR, LINKS_SWEEP = "links_pair", "links_sweep"
 SETUP_S = 60
@@ -51,6 +59,81 @@ def discover(tt_metal: Path) -> dict:
         "bdfs": {int(k): v for k, v in d["bdfs"].items()},
         "links": {int(c): {int(ch): v for ch, v in m.items()} for c, m in d["links"].items()},
     }
+
+
+NO_DESCRIPTOR = "no cabling descriptor given"
+
+
+def load_cabling(path: Path | None, hostname: str | None = None) -> tuple[frozenset | None, str]:
+    """The in-host links an FSD (factory_system_descriptor.textproto) cables for this host, as (cabled, note): *cabled* is a
+    set of frozenset({(tray, asic, channel), (tray, asic, channel)}), None when there is no usable descriptor, and *note*
+    says why not. Host ids are the hosts' positions in the descriptor; this host is the one whose hostname (or its first
+    label) is *hostname* (default: this machine's). tray_id is the tray 1-4, asic_location 1-8, chan_id the channel."""
+    if path is None:
+        return None, NO_DESCRIPTOR
+    name = (hostname or socket.gethostname()).split(".")[0]
+    try:
+        spec = importlib.util.spec_from_file_location("_hc_ring_order", Path(__file__).resolve().parents[2] / "resolve_host_ring_order.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fsd = mod.parse_textproto(Path(path).read_text())
+        as_list = lambda v: v if isinstance(v, list) else [v] if v else []  # noqa: E731
+        mine = {i for i, h in enumerate(as_list(fsd.get("hosts"))) if str(h.get("hostname", "")).split(".")[0] == name}
+        cabled = set()
+        for c in as_list(fsd.get("eth_connections", {}).get("connection")):
+            ends = [c.get("endpoint_a", {}), c.get("endpoint_b", {})]
+            if all(int(e.get("host_id", 0)) in mine for e in ends):
+                cabled.add(frozenset((int(e.get("tray_id", 0)), int(e.get("asic_location", 0)), int(e.get("chan_id", 0))) for e in ends))
+    except Exception as e:  # a descriptor that cannot be read is as good as none: the stage must not die on it
+        return None, f"cabling descriptor {Path(path).name} unreadable ({type(e).__name__}): treated as none given"
+    if not mine:
+        return None, f"cabling descriptor {Path(path).name} has no host {name}: treated as none given"
+    return frozenset(cabled), f"cabling descriptor {Path(path).name}"
+
+
+def _builtin(port: str | None) -> bool:
+    """A link end that is not on a QSFP-DD cage: a board trace, a linking board or a channel the map does not name."""
+    return "QSFP" not in (port or "")
+
+
+def _lane(end: dict) -> tuple[int, int, int]:
+    return end["tray"], end["asic"], end["channel"]
+
+
+def layout(disc: dict) -> dict:
+    """The layout UMD found, from the trained links alone: {"trays", "builtin" (links up), "qsfp" (QSFP-DD ports with a lane
+    up), "unused" (ports with no lane up on any tray: not cabled in this layout), "absent" (built-in lanes up on some
+    trays and not on others: [{port, asic, channel, trays}])}."""
+    where = {c: chip(b) for c, b in disc["bdfs"].items()}
+    present: dict[int, set[int]] = {}  # asic -> trays with that chip
+    up: dict[tuple[int, int], set[int]] = {}  # (asic, channel) -> trays with that lane up
+    builtin = set()
+    for c, w in where.items():
+        if w["tray"]:
+            present.setdefault(w["asic"], set()).add(w["tray"])
+            for ch, remote in disc["links"].get(c, {}).items():
+                up.setdefault((w["asic"], ch), set()).add(w["tray"])
+                if _builtin(link_end(disc["bdfs"][c], ch)["port"]):
+                    builtin.add(frozenset(((c, ch), tuple(remote))))
+    qsfp, unused, absent = [], [], []
+    for (ptype, pid), lanes in sorted(UBB_ETH_PORTS.items()):
+        name = port_name(ptype, pid)
+        if not any(up.get(lane) for lane in lanes):
+            unused.append(name)
+        elif ptype == "QSFP_DD":
+            qsfp.append(pid)
+        else:
+            for asic, ch in lanes:
+                if up.get((asic, ch)) and (gone := sorted(present[asic] - up[(asic, ch)])):
+                    absent.append({"port": name, "asic": asic, "channel": ch, "trays": gone})
+    return {"trays": sorted({t for ts in present.values() for t in ts}), "builtin": len(builtin), "qsfp": qsfp,
+            "unused": unused, "absent": absent}  # fmt: skip
+
+
+def layout_line(lay: dict) -> str:
+    qs = ", ".join(map(str, lay["qsfp"])) or "none"
+    line = f"layout: trays {','.join(map(str, lay['trays'])) or 'none'}, {lay['builtin']} built-in links, QSFP-DD ports with a lane up: {qs}"
+    return line + (f"; not cabled in this layout (no partner on any tray): {', '.join(lay['unused'])}" if lay["unused"] else "")
 
 
 class SweepSkipped(Exception):
@@ -261,11 +344,14 @@ def pair_test(
     sys_root: Path = Path("/sys"),
     cap_s: float | None = None,
     max_rounds: int | None = None,
+    cabling: tuple[frozenset | None, str] = (None, NO_DESCRIPTOR),
 ) -> bool:
     """One 2-chip all-gather per linked pair, *seconds* each, a round at a time; with *cap_s*, no round starts after
     cap_s s and its pairs are reported not reached; with *max_rounds* (smoke), only the first rounds are the test, so
-    the later pairs are no pairs of it and are not reported. Adds the check *name* (FAIL on a failed or hung pair, else
-    SKIP when a pair was not reached or UMD found no pair at all, else PASS); True when a pair failed or hung."""
+    the later pairs are no pairs of it and are not reported. *cabling* is load_cabling's (cabled links, note). Adds the
+    check *name*: FAIL on a built-in pair or one the descriptor cables that failed or hung, or a built-in lane up on some
+    trays and not others; else WARN on a QSFP-DD pair that failed and is not known to be cabled; else SKIP when a pair
+    was not reached or UMD found no pair at all, else PASS. True when any pair failed or hung."""
     rounds, failed, missed = pairs(disc["links"])[:max_rounds], [], []
     n = sum(len(r) for r in rounds)
     if dry_run:
@@ -286,21 +372,59 @@ def pair_test(
         else:
             failed += _round(d, r, disc, seconds, tt_metal, sys_root)
 
-    # B4: a per-link fix line: each failed pair says whether its ends are QSFP-DD ports (a cable
-    # to reseat or replace) or trace ports (that tray's board), with the port pair and channels.
-    def fix(f: dict) -> str:
-        qsfp = [1 for e in f["ends"] for end in e.values() if "QSFP" in (end["port"] or "")]
-        how = "reseat, then replace, the QSFP-DD cable" if qsfp else "the trace ports point at the tray board"
-        return f"{f['pair']} (channels {','.join(map(str, f['channels']))}): {f['why']}; fix: {how}"
+    cabled, source = cabling
+    lay = layout(disc)
+    log(f"{name}: {layout_line(lay)}")
 
+    def hard(f: dict) -> bool:
+        """A failed pair that is a FAIL: a built-in link, or a QSFP-DD link the descriptor cables."""
+        return any(
+            _builtin(e["a"]["port"]) or _builtin(e["b"]["port"]) or (cabled is not None and frozenset((_lane(e["a"]), _lane(e["b"]))) in cabled)
+            for e in f["ends"]
+        )  # fmt: skip
+
+    # The same pair failing on every tray that has it is one cause, not four faulty boards: a layout or setup note.
+    def alike(f: dict) -> bool:
+        key = lambda x: (x["ends"][0]["a"]["asic"], x["ends"][0]["b"]["asic"], tuple(x["channels"]))  # noqa: E731
+        trays = {x["ends"][0]["a"]["tray"] for x in pair_list if key(x) == key(f)}
+        return len(trays) > 1 and trays == {x["ends"][0]["a"]["tray"] for x in failed if key(x) == key(f)}
+
+    def fix(f: dict) -> str:
+        ends = f["ends"][0]
+        kind = "FAIL" if hard(f) else "WARN"
+        ports = f"{ends['a']['port']} - {ends['b']['port']}, tray {ends['a']['tray']}"
+        if not hard(f):
+            how = f"QSFP-DD cable {ports}: {cabled_note}; reseat, then replace, the cable if it is cabled"
+        elif _builtin(ends["a"]["port"]) and alike(f):
+            how = f"on-board link {ports} fails alike on every tray: a layout or test-setup cause, not one tray's board"
+        elif _builtin(ends["a"]["port"]):
+            how = f"on-board link {ports}: that tray's board (reseat the linking board where there is one)"
+        else:
+            how = f"reseat, then replace, the QSFP-DD cable {ports}"
+        return f"{kind} {f['pair']} (channels {','.join(map(str, f['channels']))}): {f['why']}; fix: {how}"
+
+    cabled_note = source if cabled is None else f"not cabled in {source}"
+    pair_list = [{"ends": link_ends(disc, a, b, ch), "channels": ch} for r in rounds for a, b, ch in r]
     setup = sorted({f["setup"] for f in failed if "setup" in f})
     failed = [f for f in failed if "setup" not in f]
-    what = "; ".join(fix(f) for f in failed)
+    lost: dict[tuple, list[int]] = {}
+    for m in lay["absent"]:
+        lost.setdefault((m["port"], m["asic"], tuple(m["trays"])), []).append(m["channel"])
+    gone = [
+        f"{port} U{asic} ch{','.join(map(str, chs))} up on the other trays, not on tray {','.join(map(str, trays))}"
+        for (port, asic, trays), chs in lost.items()
+    ]
+    what = "; ".join([fix(f) for f in failed] + [f"FAIL built-in link {g}: that tray's board" for g in gone])
     if setup:
         what = "; ".join(filter(None, (what, f"setup error: {setup[0]}: the pairs could not run")))
     if missed:
         what = "; ".join(filter(None, (what, f"{len(missed)} of {n} pairs not reached in the {cap_s:g} s cap")))
-    status = FAIL if failed else SKIP if missed or setup or not n else PASS
+    status = (
+        FAIL if any(hard(f) for f in failed) or gone
+        else WARN if failed
+        else SKIP if missed or setup or not n
+        else PASS
+    )  # fmt: skip
     parts = sorted({format_bdf(b) for f in failed for b in f["chips"]})
     emit_result(name, status, suffix=f"({time.monotonic() - start:.1f}s, {n} pairs)")
     phase.add(
@@ -309,7 +433,11 @@ def pair_test(
             status=status,
             ip="eth",
             details=what[:400]
-            or (f"{n} linked pairs, {len(rounds)} rounds" if n else "UMD found no linked chip pair: no link tested"),
+            or (
+                f"{n} linked pairs, {len(rounds)} rounds; {layout_line(lay)}"
+                if n
+                else "UMD found no linked chip pair: no link tested"
+            ),
             data={
                 **({SETUP_ERROR: setup[0]} if setup else {}),
                 "pairs": n,
@@ -317,12 +445,15 @@ def pair_test(
                 "failed": failed,
                 "not_reached": missed,
                 "link_ends": [e for f in failed for e in f["ends"]],
+                "layout": lay,
+                "layout_line": layout_line(lay),
+                "cabling": source,
                 "dir": str(d),
             },
             parts=parts,
         )
     )
-    return bool(failed)
+    return bool(failed or gone)
 
 
 def _discover(phase: Phase, name: str, tt_metal: Path, dry_run: bool, find: Callable[[Path], dict]) -> dict | None:
@@ -347,18 +478,23 @@ def run_links(
     find: Callable[[Path], dict] = discover,
     max_rounds: int | None = None,
     cable_layouts: list[dict] | None = None,
+    descriptor: Path | None = None,
 ) -> None:
     """With *cable_layouts*, the cable check, then the pair test, then, when it failed or *link_fault* (a bus-bar step's link or CCL failure or hang) and *sweep_s* is
     set, the sweep. *max_rounds* limits both tests to their first rounds (smoke). *reset* runs tt-smi -glx_reset with
     its rescan and recount: the chips still missing, or None where no reset can run (the sweep then runs without one);
-    it raises SweepSkipped when the reset gate refused it. A *link_fault* sweeps even when the first discovery failed (a
+    it raises SweepSkipped when the reset gate refused it. *descriptor* is the cabling descriptor (an FSD): only a QSFP-DD
+    link it cables can FAIL. A *link_fault* sweeps even when the first discovery failed (a
     hang can leave the chips unreadable until that reset).
     """
+    cabling = load_cabling(descriptor)
+    if descriptor is not None:
+        log(f"links: {cabling[1]}")
     disc = _discover(phase, LINKS_PAIR, tt_metal, dry_run, find)
     if disc is not None and cable_layouts and not dry_run:
         phase.add(cable_check(disc, cable_layouts))
     failed = disc is not None and pair_test(
-        phase, out, LINKS_PAIR, pair_s, disc, tt_metal, dry_run, sys_root, max_rounds=max_rounds
+        phase, out, LINKS_PAIR, pair_s, disc, tt_metal, dry_run, sys_root, max_rounds=max_rounds, cabling=cabling
     )
     if not (sweep_s and (failed or link_fault)):
         return
@@ -379,5 +515,6 @@ def run_links(
     disc = _discover(phase, LINKS_SWEEP, tt_metal, dry_run, find)  # the reset may bring back what the first read lacked
     if disc is not None:
         pair_test(
-            phase, out, LINKS_SWEEP, pair_s, disc, tt_metal, dry_run, sys_root, cap_s=sweep_s, max_rounds=max_rounds
+            phase, out, LINKS_SWEEP, pair_s, disc, tt_metal, dry_run, sys_root, cap_s=sweep_s, max_rounds=max_rounds,
+            cabling=cabling,
         )
