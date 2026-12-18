@@ -660,3 +660,35 @@ def test_sparse_t16_refused(device, case):
     y = amm.sparse_matmul(a_t, b_t, fallback=True, **kw)
     assert amm.last_info(b_t)["mode"] == "ttnn.sparse_matmul"
     assert torch.equal(ttnn.to_torch(y), ttnn.to_torch(yr))
+
+
+@pytest.mark.parametrize("odt", ["bf8", "bf4"])
+@pytest.mark.parametrize("mode", ["b", "a"])
+def test_sparse_t16_bfp_out_probe(device, mode, odt):
+    """the probe of the bf8 / bf4-output refusal with 32x16 experts (debug hook SP_T16_BFPO=1): the sparse writer moves
+    whole 64 B-aligned [32, 16] pages (576 / 320 B slots, AMM_OUT_TB); 8 calls must agree and match torch (NAT8-2's
+    failure was intermittent and die-dependent)"""
+    from ttnn._experimental.automatmul import _debug as dbg
+
+    torch.manual_seed(0)
+    E, K, N = 8, 512, 512
+    a_shape = (1, 2, 32, K) if mode == "b" else (1, E, 32, K)
+    a_t = to_dev(device, torch.randn(*a_shape), ttnn.bfloat16)
+    b_t = to_dev(device, torch.randn(1, E, K, N) / math.sqrt(K), ttnn.bfloat8_b, tile=ttnn.Tile([32, 16]))
+    mask = mask_of((1, 2, 1, E) if mode == "b" else (1, 1, 1, E), "topk", 3)
+    m_t = to_dev(device, mask, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    kw = dict(sparsity=m_t, program_config=tt_cfg(device, 1, K // 32, N // 16), dtype=DT[odt],
+              is_input_a_sparse=mode == "a", is_input_b_sparse=mode == "b")
+    with pytest.raises(ValueError):
+        amm.sparse_matmul(a_t, b_t, **kw)
+    a_q, b_q = ttnn.to_torch(a_t).float(), ttnn.to_torch(b_t).float()
+    ref, act = expected(a_q, b_q, mask, None, mode == "a", mode == "b")
+    ref, act = ref.reshape(-1, 32, N), act.reshape(-1)
+    with dbg.force(SP_T16_BFPO=1):
+        ys = [ttnn.to_torch(amm.sparse_matmul(a_t, b_t, **kw)).float().reshape(-1, 32, N) for _ in range(8)]
+    for y in ys[1:]:
+        assert torch.equal(y, ys[0]), "calls differ"
+    y = ys[0]
+    assert torch.all(y[~act] == 0)
+    floor = 0.995 if odt == "bf8" else 0.97
+    assert pcc(y[act], ref[act]) >= floor, pcc(y[act], ref[act])
