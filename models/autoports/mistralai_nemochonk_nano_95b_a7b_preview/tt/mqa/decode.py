@@ -101,17 +101,19 @@ class MQADecode:
         npt = -(-npt // 16) * 16
         self.npt = npt
         ptb = npt * 4
+        nd = mesh.shape[1]  # chips: chip c holds heads 4c..4c+3 (4 chips = all 16 heads)
+        self.nd = nd
         # ---- io tensors (shared between layers when `io` is given)
         if io is None:
             io = dict(
-                q=_rm(mesh, (batch, 4 * 1024), ttnn.bfloat16, shard_dim=1),
+                q=_rm(mesh, (batch, nd * 1024), ttnn.bfloat16, shard_dim=1),
                 qi=_rm(mesh, (batch, 512), ttnn.bfloat16),
                 wi=_rm(mesh, (batch, 32), ttnn.bfloat16),
                 kvnew=_rm(mesh, (batch, 512), ttnn.bfloat16),
                 kinew=_rm(mesh, (batch, 128), ttnn.bfloat16),
                 pos=_rm(mesh, (1, 32), ttnn.int32),
                 pt=_rm(mesh, (batch, npt), ttnn.int32),
-                out=_rm(mesh, (batch, 4 * 1024), ttnn.bfloat16, shard_dim=1),
+                out=_rm(mesh, (batch, nd * 1024), ttnn.bfloat16, shard_dim=1),
                 const=ttnn.from_torch(const_tiles(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                                       memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                       mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)),
@@ -196,7 +198,7 @@ class MQADecode:
 
     # ------------------------------------------------------------------ host helpers (tests)
     def write_inputs(self, *, q, qi, wi, kvnew, kinew, pos, pt):
-        """Host tensors: q [B, 4096] (all 16 heads), qi [B, 512], wi [B, 4], kvnew [B, 512], kinew [B, 128],
+        """Host tensors: q [B, 4096] (all 16 heads; chips take 1024 each), qi [B, 512], wi [B, 4], kvnew [B, 512], kinew [B, 128],
         pos [B] ints, pt [B, n] ints."""
         B = self.batch
         wpad = torch.zeros(B, 32)
@@ -205,6 +207,7 @@ class MQADecode:
         p[0, :B] = torch.as_tensor(pos, dtype=torch.int32)
         ptp = torch.zeros(B, self.npt, dtype=torch.int32)
         ptp[:, : pt.shape[1]] = torch.as_tensor(pt, dtype=torch.int32)
+        q = q[:, : 1024 * self.nd]
         for name, val, dt, sd in (("q", q, ttnn.bfloat16, 1), ("qi", qi, ttnn.bfloat16, None),
                                   ("wi", wpad, ttnn.bfloat16, None), ("kvnew", kvnew, ttnn.bfloat16, None),
                                   ("kinew", kinew, ttnn.bfloat16, None), ("pos", p, ttnn.int32, None),
@@ -217,7 +220,7 @@ class MQADecode:
             ttnn.copy_host_to_device_tensor(host, self.io[name])
 
     def read_out(self):
-        """[B, 4096] fp32 (chip c holds heads 4c..4c+3)."""
+        """[B, 1024 * chips] fp32 (chip c holds heads 4c..4c+3)."""
         return ttnn.to_torch(self.out, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=1)).float()
 
     def read_dbg(self, chip=0):

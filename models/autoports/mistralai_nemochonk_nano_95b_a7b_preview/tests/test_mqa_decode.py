@@ -124,9 +124,10 @@ def run_case(mesh, W, batch, ts, seed=0):
             hi = int(k16[~m].max()) if (~m).any() else 0
             valid = (n_dev == D.TOPK) and hi <= lo
         Qb = bf(P["Q"][t])
-        o_dev = out[u].reshape(16, 256)
-        o_set = attend_set(Qb, Kq, Vq, sel_dev.long()) if n_dev else torch.zeros(16, 256)
-        o_ref = attend_set(P["Q"][t], P["K"][: t + 1], P["V"][: t + 1], sel_ref)
+        nh = out.shape[1] // 256  # heads covered by the mesh (4 per chip)
+        o_dev = out[u].reshape(nh, 256)
+        o_set = (attend_set(Qb, Kq, Vq, sel_dev.long()) if n_dev else torch.zeros(16, 256))[:nh]
+        o_ref = attend_set(P["Q"][t], P["K"][: t + 1], P["V"][: t + 1], sel_ref)[:nh]
         p1, r1, p2, r2 = pcc(o_dev, o_set), rel(o_dev, o_set), pcc(o_dev, o_ref), rel(o_dev, o_ref)
         print(f"RES b{batch} u{u} t={t}: append kv maxdiff={app_kv:.3g} kI rel={app_ki:.4f} | sel n={n_dev} "
               f"overlap={ov:.4f} valid16={valid} | out vs devset pcc={p1:.5f} rel={r1:.4f} | vs fp32 pcc={p2:.5f} "
@@ -155,7 +156,7 @@ def main_correct():
             print(f"case b{batch} t={ts}", flush=True)
             fails += run_case(mesh, W, batch, ts)
     finally:
-        ttnn.close_mesh_device(mesh)
+        CM.close_mesh(mesh)
     print("FAILS", fails, flush=True)
     sys.exit(1 if fails else 0)
 
@@ -217,7 +218,7 @@ def main_time():
             ttnn.deallocate(kv)
             ttnn.deallocate(idx)
     finally:
-        ttnn.close_mesh_device(mesh)
+        CM.close_mesh(mesh)
     for r in rows:
         print("SUMMARY b=%d ctx=%d step=%.1fus floor=%.1fus util=%.2f" % (r[0], r[1], r[2], r[3], r[3] / r[2]))
 

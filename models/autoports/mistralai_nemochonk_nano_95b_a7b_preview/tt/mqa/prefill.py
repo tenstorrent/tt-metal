@@ -75,10 +75,11 @@ _ROWMASK = {}
 
 
 def _rowmask(mesh, R):
-    """Per-chip [1, 1, 4R, 1] mask: 1 on the chip's own quarter of a 4R-row sub-chunk."""
+    """Per-chip [1, 1, nd*R, 32] mask: 1 on the chip's own rows of an nd*R-row sub-chunk (nd = chips)."""
+    nd = mesh.shape[1]
     if R not in _ROWMASK:
-        m = torch.zeros(4, 1, 4 * R, 32)
-        for c in range(4):
+        m = torch.zeros(nd, 1, nd * R, 32)
+        for c in range(nd):
             m[c, :, c * R:(c + 1) * R] = 1.0
         _ROWMASK[R] = ttnn.from_torch(m, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                                       memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -112,8 +113,9 @@ def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, 
     pt = C.page_table_tensor(mesh, page_table_row)
     ck = _hifi("hifi2")
     # query sub-chunks of 4R rows, chip c takes rows [c*R, (c+1)*R) of each
-    R = min(max_rows_per_chip, max(32, (T // 4 + 31) // 32 * 32))
-    S4 = 4 * R
+    nd = mesh.shape[1]
+    R = min(max_rows_per_chip, max(32, (T // nd + 31) // 32 * 32))
+    S4 = nd * R
     Tp = (T + S4 - 1) // S4 * S4
     hp = h if Tp == T else ttnn.pad(h, [(0, 0), (0, 0), (0, Tp - T), (0, 0)], 0.0)
     L = start_pos + Tp  # keys of positions 0 .. L-1 (rows past n_valid are causal-invisible padding)
@@ -181,7 +183,7 @@ def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, 
         if reduced:
             y = ttnn.all_gather(y, dim=2, cluster_axis=1, topology=ttnn.Topology.Linear)
         else:
-            y = ttnn.multiply(ttnn.concat([y, y, y, y], dim=2), _rowmask(mesh, R))
+            y = ttnn.multiply(ttnn.concat([y] * nd, dim=2), _rowmask(mesh, R))
         outs.append(y)
     y = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
     if Tp != T:
