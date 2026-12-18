@@ -31,6 +31,8 @@ struct BandsVariant {
     std::string act = "onerect";
     bool compact = false;
     std::optional<uint32_t> l1b;  // KB: the 900 KB twin
+    // R2D5 (DESIGN.md 2.66): GATHER's activation senders per band, forced (plan="gather:S=n"); 0: the program's rule
+    uint32_t snd = 0;
     bool operator==(const BandsVariant&) const = default;
     auto operator<=>(const BandsVariant&) const = default;
 };
@@ -65,6 +67,17 @@ public:
     // (M <= 32 or a forced BANDS plan): -> (pick index, candidates in the planner's order)
     std::pair<int, std::vector<BandsCand>> plan_bands(
         uint32_t M, std::optional<uint32_t> th, std::optional<uint32_t> force_P, bool in_l1, bool out_l1);
+    // R2D3 (DESIGN.md 2.62): the call's input is L1-sharded, so a BANDS plan over it is the GATHER program
+    // (BuildArgs::gather_in); clears the variant cache when it changes
+    // R2D5: ikw, the input's shard width in tiles (GATHER's read runs)
+    void set_gather_in(bool on, uint32_t ikw = 0) {
+        if (on != gather_in_ || ikw != gather_ikw_) {
+            variants_cache_.clear();
+        }
+        gather_in_ = on;
+        gather_ikw_ = ikw;
+    }
+    bool gather_in() const { return gather_in_; }
 
 private:
     std::optional<Plan> build5(
@@ -73,12 +86,14 @@ private:
     const WeightLayout& w_;
     CostEpi epi_;
     std::optional<uint32_t> cb_room_;
+    bool gather_in_ = false;
+    uint32_t gather_ikw_ = 0;
     using VKey = std::tuple<uint32_t, uint32_t, std::optional<uint32_t>, uint32_t, uint32_t, bool, bool,
                             std::optional<BandsVariant>>;
     std::map<VKey, std::optional<BandsCand>> variants_cache_;
 };
 
-std::tuple<int, bool, bool, bool> vpref(const BandsVariant& v, bool small_first);
+std::tuple<int, bool, bool, bool, bool> vpref(const BandsVariant& v, bool small_first);
 bool wr_tie(const Detail& det_a, const BandsVariant& v_a, const Detail& det_b, const BandsVariant& v_b);
 
 }  // namespace ttnn::experimental::prim::automatmul::cost

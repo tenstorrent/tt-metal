@@ -76,6 +76,12 @@ ones this package applies (the ops' arguments):
                       AICLK part scaled, a DRAM access's GDDR part fixed; DESIGN.md 2.48 PIN-1; held off)
   1D_SDDOOR=1         C++: a sub-device's interleaved 1D weight read priced through the door model (door_read_cycles)
                       instead of CH_MED (DESIGN.md 2.48 FIT-3; held off until its pick moves are measured)
+  1D_TRAOV=1          C++: the 1D price with transpose_a's pass before the in1 wait (FIT4, DESIGN 2.48 piece 1; held,
+                      A / B only)
+  2D_TRAOV=0          C++: the 2D price without it (a block from the later of in0 and in1; A / B only)
+  2D_BLKMAX=1         C++: a 2D K block = max(math chain, unpack chain + the per-block fixed work) where the math binds
+                      (FIT4, DESIGN 2.48 piece 2; held until its exposed misses land, section 4 FIT4-1)
+  1D_BLKMAX=1         C++: the same for the 1D price (held)
   1D_FIT3=0           C++: the 1D price without FIT-3's mechanisms (the reader's preamble, the last-served reader on a
                       binding response link, the serial writer tail; DESIGN.md 2.48 FIT-3; A / B only)
   OUT_POSTED=0        C++ (offline audit only): the acked DRAM output writes of the tree before the KRN hang fix; the
@@ -108,20 +114,31 @@ ones this package applies (the ops' arguments):
                       those have no plan)
   TINY12D=1           C++ (NAT7): bf16 / fp32 16x32 inputs at any row count passed to the planner as they are (no
                       retile / typecast in matmul_io), for device checks of the 1D / 2D tiny-tile programs
-  2D_NATW=1           C++: an in-place interleaved weight with an L1-sharded output also planned read in natural
-                      column order (the il read, no output permutation: a writer's columns on one or two shard cores);
-                      the cheaper plan wins (DESIGN.md 2.49 R2D; with 2D_OWL1, held off until its move is measured)
+  2D_NATW=0           C++: an in-place interleaved weight with an L1-sharded output planned with its strips only, as
+                      before R2D3 (default on: also planned read in natural column order, the il read with no output
+                      permutation, the cheaper plan wins; it moves no pick without 2D_OWL1; DESIGN.md 2.49, 2.60; A / B)
   2D_RXLAW=1          C++: MC_RX_S / MC_COL_RX (fitted) replaced by FIT2's receiver-port law (a multicast at 1 + 0.5 f
                       of its data time, f the other flow's duty at the receivers; DESIGN.md 2.49 R2D; held off until
                       its pick moves are measured)
-  2D_I0RT=1           C++: the 2D tt in0 senders' reads of an L1-sharded input priced on their routes (the busiest link
-                      or port of every sender's shard pages of a K block bounds the block's read; DESIGN.md 2.56 R2D2;
-                      held off: alone it moves QB2 bs_rm_m1024 to the transposed 3/8/8, not yet measured)
+  2D_I0RT=1           C++: the 2D tt in0 senders' reads of an L1-sharded input priced on their routes (the busiest
+                      link or port of every sender's shard pages of a K block bounds the block's read; default off:
+                      the shard core's port alone; its QB2 move measured slower prepared; DESIGN.md 2.56 R2D2, 2.60
+                      R2D3, 2.62 R2D4; A / B only)
+  2D_I1VC=1|2         C++ program: the 2D strip readers' requests on per-door static VCs (AMM_IN1_VCMAP from
+                      cost::door_vcs over the program's request routes: no request queues behind another door's
+                      unaccepted requests on a shared VC); 1 transposed programs, 2 every strip program; default off
+                      until its device A / B (DESIGN.md 2.67 R2D6)
   CMO=0               C++: the compute priced as before CMO (math only per subblock, no 1D partials handshake;
                       DESIGN.md 2.32): the old pick on any die (A / B only)
   2D_SIM=1            C++: the 2D estimate by the block simulation (simulate, its rho loop and clock solve) instead of
                       the closed form (DESIGN.md 2.37; A / B only: the simulation is an offline analysis tool)
   BANDS_SIM=1         C++: the BANDS estimate by the block simulation instead of the closed form (DESIGN.md 2.38; A / B only)
+  BANDS_GSND=1        C++: a BANDS plan over an L1-sharded input (GATHER) priced with the GATHER program's own senders
+                      (one per band at P <= 2, 32-row tiles) and that sender's chunk landing serial with its multicast
+                      (DESIGN.md 2.62 R2D3; held off: it moves GATHER variants on L1-sharded decode calls, unmeasured)
+  BANDS_GPROG=1       C++: a GATHER plan priced as program_gather runs it: the band's own rectangles multicast in turn (no
+                      onerect / aside regrouping), one read per shard-row run, and the single-sender variant at P >= 3
+                      (s_force 1; DESIGN.md 2.66 R2D5; held off: it exposes P = 2's own under-price)
   IN0_PFWAIT=0        C++: the 2D in0 sender checks its own slot for the next block's prefetch at one instant (the earlier
                       kernel) instead of polling it through block k's read barrier and the receivers' wait (the default
                       since INT4; DESIGN.md 2.37; A / B only)
@@ -130,6 +147,10 @@ ones this package applies (the ops' arguments):
   SKIPMM=1            C++: the 1D compute without the matmul (data movement and packing only; an experiment)
   TOUT=raw|reconf     C++: BANDS output slots unaligned / the packer reconfigured before the final pack (the
                       block-float tiny-output probe)
+  GCB_SWAP=1          C++ (GCB, DESIGN.md 2.64): the global_cb program's RISCs swapped (activation gather on NoC0, the
+                      global CB consumer on NoC1): the race test's second arm
+  GCB_PLANT=1         C++ (GCB): the planted race: every global CB page acked to the prefetcher before compute has read
+                      it (the race test must fail with it; never for use)
 (The hooks only the removed Python planner read, MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA,
 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP, MLP_*, XRD_ACCT / _*_DELAY / _DEPTH / _NSP / _DBG*, XRS_*, are refused as
 unknown since DESIGN.md §2.34.)
@@ -148,10 +169,10 @@ KNOWN = frozenset({"SP_FORCE", "ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "A
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
-                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY",
+                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "2D_I1VC", "BANDS_GSND", "BANDS_GPROG", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_TRAOV", "2D_TRAOV", "2D_BLKMAX", "1D_BLKMAX", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
-                   "TINY2D", "TINY12D"})
+                   "GCB_PLANT", "GCB_SWAP", "TINY2D", "TINY12D"})
 
 
 def _check(names, where):
