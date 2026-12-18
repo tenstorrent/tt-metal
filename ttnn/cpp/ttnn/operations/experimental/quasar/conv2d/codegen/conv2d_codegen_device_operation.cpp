@@ -84,7 +84,12 @@ std::vector<std::int64_t> plan_key(const cg::Plan& plan) {
         plan.blocks,
         plan.head_first,
         plan.g_k,
-        plan.full.has_value()};
+        plan.full.has_value(),
+        static_cast<std::int64_t>(plan.lanes_mode),
+        plan.lanes_read_window,
+        plan.lanes_send_window,
+        plan.lanes_spread,
+        plan.lanes_spread_groups};
     append_geometry(key, plan.geo);
     if (plan.full) {
         append_geometry(key, *plan.full);
@@ -111,6 +116,9 @@ Conv2dCodegenDeviceOperation::program_factory_t Conv2dCodegenDeviceOperation::se
     if (params.plan.kind == cg::PlanKind::Ksplit) {
         return Conv2dCodegenKsplitProgramFactory{};
     }
+    if (params.plan.kind == cg::PlanKind::Lanes) {
+        return Conv2dCodegenLanesProgramFactory{};
+    }
     return Conv2dCodegenProgramFactory{};
 }
 
@@ -119,11 +127,21 @@ void Conv2dCodegenDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         params.plan.kind == cg::PlanKind::Base || params.plan.kind == cg::PlanKind::Pad ||
             params.plan.kind == cg::PlanKind::Planes || params.plan.kind == cg::PlanKind::NeoChannels ||
-            params.plan.kind == cg::PlanKind::Ksplit,
-        "conv2d codegen: only the base plan, the PadPlan, the PlanesPlan, the NeoChannelsPlan and the KsplitPlan have "
-        "a "
-        "program "
-        "factory");
+            params.plan.kind == cg::PlanKind::Ksplit || params.plan.kind == cg::PlanKind::Lanes,
+        "conv2d codegen: only the base plan, the PadPlan, the PlanesPlan, the NeoChannelsPlan, the KsplitPlan and the "
+        "LanesPlan have a program factory");
+    const bool store_plan = params.plan.kind == cg::PlanKind::Lanes;
+    TT_FATAL(
+        store_plan == inputs.store.has_value(),
+        "conv2d codegen: a LanesPlan, and no other plan, has a store: this plan is {} of them, and the call has {} "
+        "store",
+        store_plan ? "one" : "none",
+        inputs.store.has_value() ? "a" : "no");
+    TT_FATAL(
+        !inputs.store.has_value() || inputs.store->is_allocated(), "conv2d codegen: the plan's store is not allocated");
+    TT_FATAL(
+        !inputs.store.has_value() || inputs.store->device() == inputs.input.device(),
+        "conv2d codegen: the plan's store is not on the input's device");
     TT_FATAL(inputs.input.is_allocated() && inputs.weight.is_allocated(), "conv2d codegen: operands not on device");
     TT_FATAL(inputs.output.is_allocated(), "conv2d codegen: the output is not allocated");
     TT_FATAL(
@@ -148,6 +166,7 @@ ttsl::hash::hash_t Conv2dCodegenDeviceOperation::compute_program_hash(
     const operation_attributes_t& params, const tensor_args_t& inputs) {
     const std::optional<tt::tt_metal::TensorSpec> bias_spec =
         inputs.bias.has_value() ? std::optional(inputs.bias->tensor_spec()) : std::nullopt;
+    // (a plan's store follows from the plan)
     return tt::tt_metal::operation::hash_operation<Conv2dCodegenDeviceOperation>(
         plan_key(params.plan),
         static_cast<std::uint32_t>(params.activation),

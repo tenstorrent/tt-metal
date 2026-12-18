@@ -5,10 +5,19 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/compute_modes.hpp>
+#include <tt-metalium/workload/specification/kernel_spec.hpp>
+#include <tt-metalium/workload/specification/tensor_parameter.hpp>
+#include <tt_stl/assert.hpp>
 
+#include "ttnn/distributed/types.hpp"
 #include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_plan.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -33,6 +42,8 @@ struct Conv2dCodegenInputs {
     Tensor weight;
     std::optional<Tensor> bias;
     Tensor output;
+    // A LanesPlan's store: room in the L1 of every core of its program, which the route allocates for the call.
+    std::optional<Tensor> store = std::nullopt;
 };
 
 // The Metal 2.0 program of a base-plan call: the kernels in device/kernels_codegen, with the plan's compile-time
@@ -87,5 +98,75 @@ struct Conv2dCodegenKsplitProgramFactory {
     static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const Conv2dCodegenParams& params, const Conv2dCodegenInputs& inputs, Tensor& output);
 };
+
+// The Metal 2.0 program of a LanesPlan call (regime LANES: a tiled input computed where its shards lie
+// and, with the spread, a tile-row of a shard on another core; the weights as two lanes the engines follow): its
+// kernels, arguments and cores (conv2d_codegen_lanes.cpp). The call's nonce is a runtime argument that every launch
+// renews, on a cache hit too.
+struct Conv2dCodegenLanesProgramFactory {
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+        const Conv2dCodegenParams& params, const Conv2dCodegenInputs& inputs, Tensor& output);
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+        const Conv2dCodegenParams& params,
+        const Conv2dCodegenInputs& inputs,
+        Tensor& output,
+        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
+};
+
+// What the factories of the plans that keep a store share (conv2d_codegen_lanes.cpp): a value as a kernel's 32-bit
+// argument, a kernel's named compile-time arguments, its tensor bindings and the tensors of a launch. Defined here
+// once: the files are sources of one library built in unity batches, where a name that two of them defined would be
+// defined twice in a batch that holds both.
+namespace conv2d_codegen_kernel_args {
+
+inline std::uint32_t u32_arg(std::int64_t value) {
+    TT_FATAL(
+        value >= 0 && value <= static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max()),
+        "conv2d codegen: {} does not fit a 32-bit argument",
+        value);
+    return static_cast<std::uint32_t>(value);
+}
+
+inline void set_named_args(
+    tt::tt_metal::KernelSpec::CompileTimeArgs& args, const std::vector<std::pair<std::string, std::int64_t>>& values) {
+    for (const auto& [name, value] : values) {
+        args[name] = u32_arg(value);
+    }
+}
+
+inline void bind_named_tensors(tt::tt_metal::KernelSpec& kernel, const std::vector<std::string>& names) {
+    for (const auto& name : names) {
+        kernel.tensor_bindings.push_back(
+            {.tensor_parameter_name = tt::tt_metal::TensorParamName{name}, .accessor_name = name});
+    }
+}
+
+// The tensors of a launch, by parameter.
+inline void launch_tensor_args(
+    tt::tt_metal::ProgramRunArgs& run_args, const Conv2dCodegenInputs& inputs, const Tensor& output) {
+    TT_FATAL(
+        inputs.bias.has_value() && inputs.store.has_value(),
+        "conv2d codegen: a launch of a plan on a store has a bias and the plan's store");
+    run_args.tensor_args.insert({tt::tt_metal::TensorParamName{"input"}, inputs.input.mesh_tensor()});
+    run_args.tensor_args.insert({tt::tt_metal::TensorParamName{"weight"}, inputs.weight.mesh_tensor()});
+    run_args.tensor_args.insert({tt::tt_metal::TensorParamName{"bias"}, inputs.bias->mesh_tensor()});
+    run_args.tensor_args.insert({tt::tt_metal::TensorParamName{"output"}, output.mesh_tensor()});
+    run_args.tensor_args.insert({tt::tt_metal::TensorParamName{"store"}, inputs.store->mesh_tensor()});
+}
+
+// A cache hit's arguments: the tensors of this call, and the launch's nonce for every kernel of `ids`.
+inline tt::tt_metal::ProgramRunArgs cache_hit_run_args(
+    const std::vector<std::string>& ids, std::uint32_t nonce, const Conv2dCodegenInputs& inputs, const Tensor& output) {
+    tt::tt_metal::ProgramRunArgs run_args;
+    for (const std::string& id : ids) {
+        tt::tt_metal::ProgramRunArgs::KernelRunArgs run{.kernel = tt::tt_metal::KernelSpecName{id}};
+        run.common_runtime_arg_values["nonce"] = nonce;
+        run_args.kernel_run_args.push_back(std::move(run));
+    }
+    launch_tensor_args(run_args, inputs, output);
+    return run_args;
+}
+
+}  // namespace conv2d_codegen_kernel_args
 
 }  // namespace ttnn::prim

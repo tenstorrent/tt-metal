@@ -190,6 +190,7 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_SRCS
     conv2d/device/conv2d_op_width_sharded_program_factory.cpp
     conv2d/codegen/conv2d_codegen_device_operation.cpp
     conv2d/codegen/conv2d_codegen_ksplit.cpp
+    conv2d/codegen/conv2d_codegen_lanes.cpp
     conv2d/codegen/conv2d_codegen_neo_channels.cpp
     conv2d/codegen/conv2d_codegen_padgrid.cpp
     conv2d/codegen/conv2d_codegen_placement.cpp

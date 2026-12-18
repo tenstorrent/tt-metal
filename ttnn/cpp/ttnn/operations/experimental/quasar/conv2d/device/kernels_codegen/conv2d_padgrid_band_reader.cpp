@@ -106,6 +106,9 @@ void kernel_main() {
     // host's rule), so shard k's slot is k % slots.
     constexpr uint32_t slots = max_sources + 1;
     constexpr uint32_t tile_bytes = 32 * 32 * sizeof(uint16_t);  // an entry of the band's ring
+    static_assert(
+        slots < 32 && (slots & (slots - 1)) == 0,
+        "the shards asked are bits of one word, which the loops over them shift by a slot's index");
     static_assert((2 + slots) * ready_bytes <= tile_bytes, "the ready block is one entry");
     // The band's first byte in L1 (the ring's write pointer is there now), and behind the band the cluster's ready
     // block, at the same address on every core: the cluster's word (the first of 16 bytes, which an ask reads), its

@@ -7,15 +7,16 @@
 // The plan rule of the codegen conv2d (plan_of and the plan rules it calls). It decides which design a call gets and
 // every field of its plan: the base design (regimes WS2D, BAND, UNBAND, TAPS and its spans: PlanKind::Base), PADGRID
 // (PlanKind::Pad, with STAIR and BLOCKS, and its row pass for a tiled input), PLANES (PlanKind::Planes, with its wave),
-// NEO_CHANNELS (PlanKind::NeoChannels, with its head-first wave) and KSPLIT (PlanKind::Ksplit: its K groups, the K
-// slice's geometry and the call's own). Each design's program is built by its factory
-// (conv2d_codegen_program_factory.cpp, conv2d_codegen_padgrid.cpp, conv2d_codegen_planes.cpp,
-// conv2d_codegen_neo_channels.cpp, conv2d_codegen_ksplit.cpp).
+// NEO_CHANNELS (PlanKind::NeoChannels, with its head-first wave), KSPLIT (PlanKind::Ksplit: its K groups, the K slice's
+// geometry and the call's own) and LANES (PlanKind::Lanes: the weights as two lanes the engines follow). Each design's
+// program is built by its factory (conv2d_codegen_program_factory.cpp, conv2d_codegen_padgrid.cpp,
+// conv2d_codegen_planes.cpp, conv2d_codegen_neo_channels.cpp, conv2d_codegen_ksplit.cpp, conv2d_codegen_lanes.cpp).
 //
 // Every quantity is a function of the call's static parameters (shapes, dtypes, layouts, placements, the device's
 // grid and its static L1 sizes). The arithmetic is in double precision, term by term in a fixed order, each operation
 // rounded on its own (no fused multiply-adds: conv2d_codegen_plan.cpp), so that ties between plans fall one way.
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -107,6 +108,50 @@ inline constexpr i64 kRowPassReadyEntries = 1;
 // The most tiles of a Dest section the pass fills: a half of a 16-bit Dest, so that the next section is unpacked while
 // this one is packed. A tile-row of the input must fit one section.
 inline constexpr i64 kRowPassSectionTiles = 8;
+// LANES: the weights' parts travel as streams, a lane a DRAM bank or one stream of both banks.
+inline constexpr i64 kLanes = 2;
+// The channel tiles an engine takes a pass, over a row group of its cluster's shard.
+inline constexpr i64 kLanesNeoChannelTiles = 2;
+// A part: the tiles of one K tile for a pass or two of every engine of a cluster (a group of a bank's channel tiles,
+// or both banks' tiles where the call has fewer).
+inline constexpr i64 kLanesPartTiles = kCompute / kLanes * kLanesNeoChannelTiles;
+// The most tile-rows of a row group: with an engine's two channel tiles of 16-bit accumulators, half of DEST.
+inline constexpr i64 kLanesMostRows = 4;
+// The grid the lanes' map is made for.
+inline constexpr i64 kLanesGridX = 8;
+inline constexpr i64 kLanesGridY = 4;
+// The slots whose reads a reader keeps in flight: a plan's default, which the reader of one stream keeps at stride 2;
+// the readers of the one sender and of its feeder; and the reader of one stream at stride 1.
+inline constexpr i64 kLanesReadWindow = 5;
+inline constexpr i64 kLanesOneSenderReadWindow = 6;
+inline constexpr i64 kLanesOneStreamReadWindow = 8;
+// The packets a sender hart keeps unacknowledged.
+inline constexpr i64 kLanesLoneSendWindow = 4;
+// LANES, the spread (Plan::lanes_spread). The most tile-rows of other clusters' shards a cluster computes: a cluster
+// without a shard takes one of each grid row above it, six accumulators a NEO.
+inline constexpr i64 kLanesForeignRows = 3;
+// The K tiles of such a row that its mover hart reads at a time and counts as one turn.
+inline constexpr i64 kLanesTurnTiles = 4;
+// The packets of results a mover keeps unacknowledged on their way home: of the rows of a lane's last group, which
+// travel when the lanes have ended, and of the rows of every group before it, which travel while the lanes still
+// stream.
+inline constexpr i64 kLanesMoveWindow = 4;
+inline constexpr i64 kLanesMoveStreamWindow = 2;
+// The most foreign rows a NEO counts as packed over a call (the kernels' count has four bits: conv2d_lanes.hpp).
+inline constexpr i64 kLanesMostPackedRows = 15;
+// LANES: how the weights' parts reach the clusters.
+//   OneStream   the parts of both banks as one stream, read by one core and multicast by one of its harts into the
+//               whole grid; a cluster's engines share the stream's groups over the row groups of its shard.
+// The other is two streams, a lane a bank, an engine pair of a cluster a lane:
+//   OneSender   one core sends both lanes to every core, a multicast channel and a hart a lane; it reads one bank
+//               itself and gets the other lane from the core beside it, the feeder, which reads that bank.
+enum class LanesMode { OneStream, OneSender };
+const char* lanes_mode_name(LanesMode mode);
+// LANES, OneSender: the cores (x, y) of the one sender and of its feeder on a grid: side by side in the middle of its
+// last row.
+constexpr std::array<std::pair<i64, i64>, 2> lanes_one_sender_seats(i64 grid_x, i64 grid_y) {
+    return {{{grid_x / 2, grid_y - 1}, {grid_x / 2 - 1, grid_y - 1}}};
+}
 
 enum class Source { Shard, L1, Dram };
 // Where the op puts an input that comes from the host: None for an input on the device.
@@ -187,7 +232,13 @@ struct Geometry {
 // of them leaves the busiest cluster less work than whole row-pairs do. With g_n N groups the clusters (m, 0) ..
 // (m, g_n - 1) take the same tile-rows, cluster (m, n) on N group n's n_b() channel tiles: each takes in that part of
 // the weight slice only, N group 0's clusters hold the output's shards, and the others send their tiles there.
-enum class PlanKind { Base, NeoChannels, Ksplit, Planes, Pad };
+// Lanes (a matrix product on an input in L1, tiled or row-major in shards of whole tile-rows, whose height shards are
+// the output's): every cluster that holds a shard computes its own tile-rows where they lie, in passes of two channel
+// tiles over up to four tile-rows, each one sweep along K; the weights reach it as two lanes (the DRAM's two banks,
+// each read by one injector core) or as one stream of both banks, multicast part by part in the order the engines'
+// passes take them (conv2d_codegen_lanes.hpp). With the spread a holder's last tile-row is computed by another cluster,
+// or half of it, and written to its place (LanesWork), for the first groups of a lane's channel tiles.
+enum class PlanKind { Base, NeoChannels, Ksplit, Planes, Pad, Lanes };
 
 const char* plan_kind_name(PlanKind kind);
 
@@ -196,6 +247,20 @@ struct LimitTerms {
     double engine = 0, gather = 0, weight = 0, stage = 0, part = 0;
     std::optional<double> deliver, land, compact;
     double max() const;
+};
+
+// LANES: what a cluster computes (Plan::lanes_work). `rows` whole tile-rows: the first `own_rows` of them of its own
+// shard, where they lie, the others FOREIGN: tile-rows of other clusters' shards, which its mover hart reads into its
+// store and whose output it writes to their homes. `half`: one more tile-row of which each of its NEOs has one
+// channel tile: 1, the next row of its own shard (the row's home; the holder beside it computes the other channel
+// tiles); 2, a foreign row (that holder). `foreign`: the foreign tile-rows as tile-rows of the call: the whole ones,
+// or the one half row.
+struct LanesWork {
+    std::pair<i64, i64> core;  // (x, y)
+    i64 rows = 0;
+    i64 own_rows = 0;
+    i64 half = 0;
+    std::vector<i64> foreign;
 };
 
 // A plan of any design: the base plan's fields, with the fields of the other designs where `kind` says. Each method
@@ -231,6 +296,23 @@ struct Plan {
     // KSPLIT: the K groups and the call's own geometry (geo is the K slice's)
     i64 g_k = 2;
     std::optional<Geometry> full;
+    // LANES: its parameters. lanes_mode: how the weights' parts travel (LanesMode). lanes_read_window: the DRAM
+    // reads a reader keeps in flight. lanes_send_window: the packets a sender hart keeps unacknowledged.
+    // lanes_spread: the tile-rows are spread (lanes_work): a holder of a full shard computes all its tile-rows but the
+    // last in place, and the last ones are computed by the clusters without a shard, by a holder of fewer rows, or
+    // half by their home and half by the holder beside it. lanes_spread_groups: the groups of a lane's channel tiles
+    // for which they are spread so: every group of it (none without the spread).
+    LanesMode lanes_mode = LanesMode::OneSender;
+    i64 lanes_read_window = kLanesReadWindow;
+    i64 lanes_send_window = kLanesLoneSendWindow;
+    // lanes_bias_rows: only a lane's first group has a bias slot; a later group's bias rows ride in the slot before
+    // its first K tile (with two lanes that every core gets by multicast).
+    bool lanes_bias_rows = false;
+    bool lanes_strided = false;
+    i64 lanes_out_rows = 0;
+    std::vector<std::pair<i64, i64>> lanes_out_cores;
+    bool lanes_spread = false;
+    i64 lanes_spread_groups = 0;
 
     i64 C() const { return kCompute; }
     i64 n_b() const;
@@ -317,8 +399,9 @@ struct Plan {
     bool band_chunked() const;
     i64 ring_bytes() const;
     i64 footprint_bytes() const;
-    // The L1 the plan's program takes in a cluster from the start of the unreserved region up, below every tensor: its
-    // rings that are not a tensor's own shard, the band's scratchpad and the word that names the band's ring.
+    // The L1 the plan's program takes in a cluster from the start of the unreserved region up, below every tensor:
+    // its rings that are not a tensor's own shard, the band's scratchpad and the word that names the band's ring.
+    // None for a LanesPlan: its program has no ring, and its store is a tensor.
     i64 static_bytes() const;
     bool rounds_rotated() const;
     i64 round_rot(i64 n, i64 rounds) const;
@@ -483,6 +566,28 @@ struct Plan {
     std::vector<std::pair<i64, i64>> real_runs_of(i64 m) const;
     std::map<std::pair<i64, i64>, i64> band_sources(i64 m) const;
     i64 out_shards() const;
+    // LANES: the tile-rows of a cluster's shard; the banks a part's tiles come from (one, or both where the call has
+    // fewer channel tiles than two groups), a part's tiles and a bank's groups; the streams, a stream's groups and
+    // its slots (each group's bias tiles and tiles of every K tile, and the end mark's); the foreign tile-rows the
+    // store of a core has room for (the spread's); the tiles of the store every core of the program holds (the
+    // kernels' layout: conv2d_lanes.hpp); the clusters that compute and what each computes: every holder its shard,
+    // or with the spread the deal of the rows (the cores of the shards first, in shard order)
+    i64 lanes_rows() const { return geo.in_shard_rows / kTile; }
+    i64 lanes_part_banks() const { return geo.n_t() < kLanes * kLanesPartTiles ? kLanes : 1; }
+    i64 lanes_part_tiles() const { return std::min(geo.n_t(), kLanesPartTiles); }
+    i64 lanes_groups() const { return lanes_part_banks() == 1 ? geo.n_t() / (kLanes * kLanesPartTiles) : 1; }
+    i64 lanes_streams() const { return lanes_mode == LanesMode::OneStream ? 1 : kLanes; }
+    i64 lanes_stream_groups() const { return lanes_part_banks() == 1 ? lanes_groups() * kLanes / lanes_streams() : 1; }
+    i64 lanes_slots() const {
+        return lanes_bias_rows ? 1 + lanes_stream_groups() * geo.k_t() + 1
+                               : lanes_stream_groups() * (geo.k_t() + 1) + 1;
+    }
+    i64 lanes_foreign_rows() const { return lanes_spread ? kLanesForeignRows : 0; }
+    i64 lanes_store_tiles() const;
+    i64 lanes_stream_store_tiles() const;
+    i64 lanes_export_rows() const;
+    i64 lanes_band_rows() const;
+    std::vector<LanesWork> lanes_work() const;
     // The head-first wave: its shares in K tile-rows (PLANES: its own cut of the slice), their count, its DRAM readers
     // a group, and whether the plan's wave is the head-first one for N groups of `rects` rectangles each
     std::vector<i64> head_rows() const;

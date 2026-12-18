@@ -12,8 +12,9 @@
 
 namespace ttnn::prim {
 
-// One base-plan, PadPlan, PlanesPlan, NeoChannelsPlan or KsplitPlan call of the codegen conv2d. The route allocates the
-// output (and puts a host input on the device) before the launch, so the output is one of the tensor arguments.
+// One call of the codegen conv2d on its plan, whichever design the plan is of (cg::PlanKind). The route allocates the
+// output (and a LanesPlan's store, and puts a host input on the device) before the launch, so the output is one of the
+// tensor arguments.
 struct Conv2dCodegenDeviceOperation {
     using operation_attributes_t = Conv2dCodegenParams;
     using tensor_args_t = Conv2dCodegenInputs;
@@ -25,7 +26,8 @@ struct Conv2dCodegenDeviceOperation {
         Conv2dCodegenPadgridRowPassProgramFactory,
         Conv2dCodegenPlanesProgramFactory,
         Conv2dCodegenNeoChannelsProgramFactory,
-        Conv2dCodegenKsplitProgramFactory>;
+        Conv2dCodegenKsplitProgramFactory,
+        Conv2dCodegenLanesProgramFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);

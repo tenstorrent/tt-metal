@@ -1,0 +1,230 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// conv2d, regime LANES: an engine's products of a pass (conv2d_lanes_compute.cpp).
+//
+// An engine holds rows x 2 accumulators in DEST for a pass: (tile-row i of the pass, the engine's channel tile d); with
+// the spread it can hold ONE accumulator of one more tile-row beside those of three. For K tile k it adds
+// In[i, k] . W[k, d] to each: the input tile into SrcB (a tiled tile, where it lies: in the cluster's shard, or for a
+// tile-row of another cluster's shard where the cluster's mover has read it), the weight tile from the engine's lane
+// into SrcA.
+//
+// A SWEEP (sweep_loads, sweep_products) is a pass's products along K: conv2d_sweep.hpp has the loop, for every engine
+// that takes it. The accumulators lie in DEST in the order the products take them (dest_tile), tile-row after
+// tile-row; a tile-row's input tile serves its two products and is unpacked once, and so are the two weight tiles of
+// a K tile, which lie in SrcA's two banks. Here are the sweep's loads for an engine of LANES, whose weight tiles of a
+// K tile lie side by side in the store, and its lead channel tile.
+//
+// Both threads run the same loop: the unpack thread issues the loads, the math thread the products.
+
+#pragma once
+
+#include <cstdint>
+
+#include "api/compute/common.h"
+#include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_sweep.hpp"
+#ifdef TRISC_MATH
+#include "experimental/llk_math_matmul_reuse.h"
+#endif
+#ifdef TRISC_UNPACK
+#include "experimental/llk_unpack_matmul_tilize_in0.h"
+#endif
+
+namespace lanes_walk {
+
+constexpr uint32_t kCols = 2;      // an engine's channel tiles
+constexpr uint32_t kMostRows = 4;  // rows x kCols accumulators are half of DEST at most
+
+// SrcB <- the tile `tile` of the buffer on unpacker 1's descriptor `bfd` (a buffer in tile layout).
+// LLK direct: no compute-API call loads a TILED in0 tile at a tile index for a product that releases one register
+// (mm_tilize_in0_unpack_in0 tilizes a row-major one).
+ALWI void load_input([[maybe_unused]] uint32_t bfd, [[maybe_unused]] uint32_t tile) {
+#ifdef TRISC_UNPACK
+    TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, 0 /*Value*/);
+    TT_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, tile);
+    // A product that reads this tile takes no wait on SrcB's valid bit: see llk_math_matmul_reuse.h.
+    TT_UNPACR1_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, 0 /*Src_Tile_Idx_Inc*/, bfd, 1 /*SetDatValid*/);
+#endif
+}
+
+// Where the input tiles of one K tile lie, by the engine's accumulator row.
+// In the cluster's shard, on unpacker 1's first descriptor: row i's at tile in0 + i * in_pitch.
+struct ShardInput {
+    uint32_t in0, in_pitch;
+    ALWI void load([[maybe_unused]] uint32_t row) const {
+#ifdef TRISC_UNPACK
+        load_input(ckernel::trisc::BFD_ID_UNP1, in0 + row * in_pitch);
+#endif
+    }
+};
+// In the cluster's shard where the input is ROW-MAJOR (a stick's channels back to back, stick after stick), on
+// unpacker 1's first descriptor: the tile of tile-row i and K tile k is the 32 sticks from stick 32 i on, 32 channels
+// wide from channel 32 k; its place is `in0 + i * in_pitch` tile widths from the shard's start, and the load tilizes
+// it (the kernel's init gives the unpacker the sticks' pitch).
+// LLK direct: mm_tilize_in0_unpack_in0 names a dataflow buffer; the shard is a tensor's, with no buffer.
+struct RowMajorInput {
+    uint32_t in0, in_pitch;
+    ALWI void load([[maybe_unused]] uint32_t row) const {
+#ifdef TRISC_UNPACK
+        _llk_unpack_matmul_tilize_in0_load_in0_(
+            ckernel::DEFAULT_TENSOR_SHAPE, ckernel::trisc::BFD_ID_UNP1, in0 + row * in_pitch);
+#endif
+    }
+};
+// Row by row: K tile k of row i is tile tile0[i] + k of the buffer on unpacker 1's descriptor bfd[i] (the cluster's
+// shard, or the place a tile-row of another shard was read into).
+struct Inputs {
+    uint32_t bfd[kMostRows];
+    uint32_t tile0[kMostRows];
+};
+struct RowInput {
+    const Inputs& rows;
+    uint32_t k;
+    ALWI void load(uint32_t row) const { load_input(rows.bfd[row], rows.tile0[row] + k); }
+};
+
+// SrcA <- the tile `tile` of the buffer on unpacker 0's descriptor (the store).
+// LLK direct: mm_tilize_in0_unpack_in1 names a dataflow buffer; the store is a region of L1 with no buffer.
+ALWI void load_weight(uint32_t tile) {
+#ifdef TRISC_UNPACK
+    _llk_unpack_matmul_tilize_in0_load_in1_(ckernel::trisc::BFD_ID_UNP0, tile);
+#endif
+}
+
+// --- A sweep: a pass's products along K (conv2d_sweep.hpp), for an engine whose weight tiles of a K tile lie side by
+// side in a store: the tile of W[k, channel tile 0] on unpacker 0's descriptor, channel tile 1's behind it ---
+
+static_assert(kCols == conv2d_sweep::kCols && kMostRows == conv2d_sweep::kMostRows, "the sweep's accumulators");
+
+// The tile-rows of an engine that also holds ONE accumulator of the tile-row after them.
+constexpr uint32_t kHalfRows = conv2d_sweep::kHalfRows;
+
+// The channel tile of a sweep's first product: the products go down the tile-rows first, second, second, first, ...,
+// so an engine with one accumulator of the tile-row after its kHalfRows, of its channel tile `one_col`, leads with the
+// other channel tile: that last product then takes the weight tile the one before it took.
+constexpr uint32_t lead_of(bool one, uint32_t one_col) { return one ? one_col ^ 1 : 0; }
+
+// The Dest tile of the accumulator (tile-row i of the pass, channel tile d) in a sweep that leads with channel tile
+// `lead`: the place of its product among a K tile's. (The sweep's own channel tile 0 is the lead one.)
+constexpr uint32_t dest_tile(uint32_t i, uint32_t d, uint32_t lead) { return conv2d_sweep::dest_tile(i, d ^ lead); }
+static_assert(
+    dest_tile(0, 0, 0) == 0 && dest_tile(0, 1, 0) == 1 && dest_tile(1, 1, 0) == 2 && dest_tile(1, 0, 0) == 3 &&
+        dest_tile(kHalfRows, 1, lead_of(true, 1)) == kHalfRows * kCols &&
+        dest_tile(kHalfRows, 0, lead_of(true, 0)) == kHalfRows * kCols,
+    "the accumulators lie in the order of a K tile's products, the one of a half row last");
+
+// What a pass leaves out of a sweep's loads (sweep_loads' released and next).
+using NoRelease = conv2d_sweep::NoRelease;
+using NoNext = conv2d_sweep::NoNext;
+
+#ifdef TRISC_UNPACK
+// The loads of a sweep of `rows` tile-rows (and with `one` the one accumulator of the tile-row after them) over
+// k_tiles K tiles, the lead channel tile `lead` (conv2d_sweep::loads_of has the stream). What the pass gives:
+//   await_weights(k)   holds the thread until K tile k's weight tiles are whole in the store;
+//   weights(k)         the store's tile of W[k, channel tile 0] on unpacker 0's descriptor (channel tile 1 follows);
+//   await_inputs(k)    holds the thread until K tile k's input tiles are where load takes them from;
+//   load(k, i)         SrcB <- the input tile of tile-row i (rows: the tile-row of the one accumulator) and K tile k;
+// and what it may add: released(k, q), head, next() (conv2d_sweep::loads_of). The store keeps a K tile's weight tiles
+// for the call, so a hand-back can unpack a tile's first row again.
+template <
+    uint32_t rows,
+    bool one,
+    typename AwaitWeights,
+    typename Weights,
+    typename AwaitInputs,
+    typename Load,
+    typename Released = NoRelease,
+    typename Next = NoNext>
+ALWI void sweep_loads_of(
+    uint32_t k_tiles,
+    uint32_t lead,
+    const AwaitWeights& await_weights,
+    const Weights& weights,
+    const AwaitInputs& await_inputs,
+    const Load& load,
+    const Released& released = Released{},
+    bool head = true,
+    const Next& next = Next{}) {
+    // (the sweep's channel tile d is the store's tile lead ^ d of the K tile's two, from its first tile w0 on)
+    const auto load_weight_of = [lead](uint32_t w0, uint32_t d)
+                                    __attribute__((always_inline)) { load_weight(w0 + (lead ^ d)); };
+    // LLK direct: no compute-API call hands a source register back without unpacking a whole tile into it.
+    const auto keep_weight_of = [lead](uint32_t w0, uint32_t d) __attribute__((always_inline)) {
+        _llk_unpack_matmul_tilize_in0_rewrite_in1_(ckernel::trisc::BFD_ID_UNP0, w0 + (lead ^ d));
+    };
+    conv2d_sweep::loads_of<rows, one>(
+        k_tiles, await_weights, weights, load_weight_of, keep_weight_of, await_inputs, load, released, head, next);
+}
+
+template <
+    typename AwaitWeights,
+    typename Weights,
+    typename AwaitInputs,
+    typename Load,
+    typename Released = NoRelease,
+    typename Next = NoNext>
+ALWI void sweep_loads(
+    uint32_t rows,
+    bool one,
+    uint32_t k_tiles,
+    uint32_t lead,
+    const AwaitWeights& await_weights,
+    const Weights& weights,
+    const AwaitInputs& await_inputs,
+    const Load& load,
+    const Released& released = Released{},
+    bool head = true,
+    const Next& next = Next{}) {
+    if (head) {
+        conv2d_sweep::loads_start();
+    }
+    if (one) {
+        sweep_loads_of<kHalfRows, true>(
+            k_tiles, lead, await_weights, weights, await_inputs, load, released, head, next);
+        return;
+    }
+    switch (rows) {
+        case 1:
+            sweep_loads_of<1, false>(k_tiles, lead, await_weights, weights, await_inputs, load, released, head, next);
+            break;
+        case 2:
+            sweep_loads_of<2, false>(k_tiles, lead, await_weights, weights, await_inputs, load, released, head, next);
+            break;
+        case 3:
+            sweep_loads_of<3, false>(k_tiles, lead, await_weights, weights, await_inputs, load, released, head, next);
+            break;
+        default:
+            sweep_loads_of<4, false>(k_tiles, lead, await_weights, weights, await_inputs, load, released, head, next);
+            break;
+    }
+}
+#endif
+
+#ifdef TRISC_MATH
+// The start of a sweep's accumulators and its products (conv2d_sweep::pass_of): the bias rows of the pass's two
+// channel tiles lie in SrcB, the lead one's in row 0.
+template <uint32_t products>
+ALWI void sweep_products_of(uint32_t k_tiles, DataFormat format) {
+    conv2d_sweep::pass_of<products>(k_tiles, format);
+}
+static_assert(
+    dest_tile(0, 1, 1) == 0 && dest_tile(1, 0, 1) == 2,
+    "Dest tile q holds the lead channel tile where q ^ (q >> 1) is even");
+
+// The bias rows and the products of a sweep of `rows` tile-rows (and with `one` the one accumulator of the tile-row
+// after them), into the Dest section's tiles from the first on.
+ALWI void sweep_products(uint32_t rows, bool one, uint32_t k_tiles, DataFormat format) {
+    if (one) {
+        sweep_products_of<kHalfRows * kCols + 1>(k_tiles, format);
+        return;
+    }
+    switch (rows) {
+        case 1: sweep_products_of<1 * kCols>(k_tiles, format); break;
+        case 2: sweep_products_of<2 * kCols>(k_tiles, format); break;
+        case 3: sweep_products_of<3 * kCols>(k_tiles, format); break;
+        default: sweep_products_of<4 * kCols>(k_tiles, format); break;
+    }
+}
+#endif
+
+}  // namespace lanes_walk
