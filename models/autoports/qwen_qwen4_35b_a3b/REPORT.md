@@ -82,3 +82,30 @@
   (1.15×), B=32 704 µs (1.34×). Top-k ≤ 32 on device, top-p/min-p in fixed point, counter-based RNG
   (splitmix64), seeds up to 2^64; sampling matches a host model bit for bit; chi-square OK. No penalties yet
   (presence_penalty 0 in the evals).
+- 09:10–09:56 integration prep:
+  - Device embedding folded into layer 0's attention program (HC core j gathers its 64 B row segments of the 32
+    tokens the sampler wrote; 1 GB bf16 table per chip, ROW_MAJOR). Layer-0 test with real embeddings: PASS at B=1.
+  - Precision defect found with real embeddings at B=32 (state PCC 0.99990 for some users vs bound 0.99999). Root
+    cause, by elimination: not the kernel (device == golden with the device's weight formats, worst user 0.999995)
+    but bfp8 **W_a** (the decay input): a host study per weight (tools/gdn_quant_study.py) showed bfp8 W_a alone
+    gives worst-user state PCC 0.99992 and hyper delta 0.999905, all other GDN projection weights ≥ 0.99999.
+    Fix: the b|a projection tile keeps bf16 weights (+64 KB/layer/chip DRAM, on proj-only core 92). Also kept:
+    fp32 ba tile and fp32 current conv tap (no measurable effect, kept since free).
+  - Second precision defect (reported by the MoE-layer agent): the decode hyper state was bf16; its rounding step at
+    |h|≈8 is as large as one layer's update. Now fp32 everywhere ([64, 8192] fp32 per mesh, sharded), with the
+    combine x + y·inj done exactly on the SFPU (x unpacked to DEST as fp32). Cost ≈1 MB extra DRAM traffic per
+    program (~2 µs); a later step can keep the hyper state resident in L1 on the HC cores (no DRAM traffic).
+  - Commit tooling defect: the repo's pre-commit hook stashes *all* unstaged changes while hooks run; with several
+    agents editing one checkout, edits were silently rolled back (cost: ~1 h of lost or re-done work across agents,
+    one silently wrong MoE run). tools/commit.sh now runs the same hooks with `pre-commit run --files` (no stash)
+    and commits only the named paths, serialized with flock.
+  - CB overflow: adding a 128 KB CB on top of the layout (peak 1350 KB) hung the device silently; LayoutAlloc now
+    has check_l1() (CB end vs the lowest L1 buffer / global semaphore) called at build.
+- MoE layer half (subagent, docs/MOE_LAYER.md): one program (HC mix → xm multicast → router/experts/shared →
+  all-reduce → combine); B=1 132–140 µs (floor 46 µs, 2.9×), B=32 716–730 µs (floor 497 µs, 1.45×). Largest gap at
+  B=1: the HC mix chain (~50 µs from weights loaded to mixed x), same in the attention half.
+- PLE decode program (subagent, docs/PLE_STAGE.md): PASS (PCC 0.999998 vs fp32 golden, 3 steps, B=1/32);
+  127–138 µs vs 65 µs floor. Host n-gram ids 0.3 ms; table gather 0.6–0.8 ms for 32 users with the 41 GB layer-1
+  table preloaded in RAM (~28 s at start); from mmap cold ~70 ms/step, so serving preloads.
+- LM head module tt/fused/lmhead.py (LmHead class); decoder tt/fused/decoder.py chains all programs (two traces per
+  step around the PLE upload).
