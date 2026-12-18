@@ -30,6 +30,7 @@
 #endif
 
 #include "device/amm_debug.hpp"
+#include "ttnn/operations/matmul/device/matmul_device_operation.hpp"
 #include "device/amm_hw.hpp"
 #include "device/l1s/l1s_geometry.hpp"
 #include "ttnn/operations/core/core.hpp"
@@ -101,6 +102,39 @@ bool shards_ok(const MemoryConfig& mc, uint32_t rows_t, uint32_t cols_t, uint32_
     } catch (const std::exception&) {
         return false;
     }
+}
+
+// NAT7 (F14 / R11b, DESIGN.md 2.76): the output memory config tt-metal's own ttnn.matmul would produce for this call:
+// its program-config choice and compute_output_specs (a sharded config without a spec, or with one its program does not
+// take, comes back with tt-metal's own shard spec; nullopt where tt-metal refuses the call). Only for a plain ttnn
+// weight (its [K, N] / [N, K] shape, as tt-metal sees it); probe QB2 291951: tt-metal derives an L1 BLOCK_SHARDED spec
+// from its 2D config (M 1024, or a block-sharded input) and refuses HEIGHT / DRAM-sharded configs without a spec, ND specs
+std::optional<MemoryConfig> tt_output_mc(const Tensor& a, const Tensor& w, const prim::WeightLayout& layout,
+                                         const MemoryConfig& want, DataType out_dt, bool transpose_a) {
+    const auto& ws = w.logical_shape();
+    if (w.storage_type() != StorageType::DEVICE || ws.rank() < 2 || layout.batch != 1) {
+        return std::nullopt;
+    }
+    const uint32_t k_dim = layout.trb ? ws[-1] : ws[-2], n_dim = layout.trb ? ws[-2] : ws[-1];
+    if ((k_dim + 31) / 32 * 32 != layout.K || n_dim != layout.N) {
+        return std::nullopt;  // a prepared (strip) weight: no tt-metal layout to ask about
+    }
+    try {
+        ttnn::prim::MatmulParams p;
+        p.output_mem_config = want;
+        p.output_dtype = out_dt;
+        p.transpose_a = transpose_a;
+        p.transpose_b = layout.trb;
+        const auto attrs = ttnn::prim::create_matmul_attributes(a, w, p, {std::nullopt});
+        const auto specs = ttnn::prim::MatmulDeviceOperation::compute_output_specs(
+            attrs, ttnn::prim::MatmulInputs{{a, w}, {}, {std::nullopt}});
+        const auto mc = specs.at(0).memory_config();
+        if (mc.buffer_type() == BufferType::L1 && mc.shard_spec().has_value()) {
+            return mc;
+        }
+    } catch (const std::exception&) {  // tt-metal refuses the call (a TT_FATAL in its spec computation)
+    }
+    return std::nullopt;
 }
 
 // an L1 sharded output config matmul() writes as it is: an explicit spec its writers address, or WIDTH_SHARDED without
@@ -501,9 +535,14 @@ Tensor io_impl(
     MemoryConfig want_mc = output.has_value() ? output->memory_config() : memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
     if (sharded(want_mc) && !want_mc.shard_spec().has_value() && !want_mc.nd_shard_spec().has_value() &&
         !(want_mc.buffer_type() == BufferType::L1 && want_mc.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED)) {
-        refuse("a " + mc_name(want_mc) +
-               " output memory_config needs a shard spec (only L1 WIDTH_SHARDED is derived: tt-metal's DRAM-sharded "
-               "matmul output layout)");
+        // NAT7 (F14): the spec tt-metal's matmul derives for it (L1 BLOCK_SHARDED from its 2D config), written in place
+        if (const auto tmc = tt_output_mc(a_in, w, *layout, want_mc, out_dt, transpose_a)) {
+            want_mc = *tmc;
+        } else {
+            refuse("a " + mc_name(want_mc) +
+                   " output memory_config needs a shard spec here (tt-metal's matmul derives none for this call either: "
+                   "only L1 WIDTH_SHARDED is always derived, tt-metal's DRAM-sharded matmul output layout)");
+        }
     }
     if (want_mc.buffer_type() == BufferType::DRAM && want_mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED) {
         refuse("a DRAM BLOCK_SHARDED output is not supported by ttnn (use WIDTH / HEIGHT_SHARDED or ND sharding)");
@@ -578,6 +617,15 @@ Tensor io_impl(
     }
     // (with a bias the matmul writes interleaved: the add then runs on interleaved operands, and a sharded result is
     // made by one to_memory_config after it)
+    // NAT7 (R11b): an L1 shard spec the writers do not take, which tt-metal's matmul replaces with its own (its 2D /
+    // 1D programs write their own spec): the same spec, written in place (an ND-only spec tt-metal refuses: converted)
+    if (!output.has_value() && layout->batch == 1 && sharded(want_mc) && want_mc.buffer_type() == BufferType::L1 &&
+        !out_native(want_mc, Mt, out_Nt, th)) {
+        if (const auto tmc = tt_output_mc(a_in, w, *layout, want_mc, out_dt, transpose_a);
+            tmc && out_native(*tmc, Mt, out_Nt, th)) {
+            want_mc = *tmc;  // (no op: the output is created with tt-metal's spec and written in place)
+        }
+    }
     const bool mc_native = (layout->batch > 1 ? (!sharded(want_mc) || want_mc.buffer_type() == BufferType::L1)
                                                : out_native(want_mc, Mt, out_Nt, th)) &&
                            !(bias.has_value() && !bias_try && sharded(want_mc));

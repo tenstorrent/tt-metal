@@ -241,3 +241,41 @@ def test_nat7_tiny16_above_256_rows(device, dt, M):
     assert w.last_info["mode"] in ("2D", "1D") and w.last_info["tile_h"] == 16, w.last_info
     assert y.tile.tile_shape[0] == 16
     assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= 0.998
+
+
+# ---------------------------------------------------------------- F14 / R11b: the output spec tt-metal derives
+def _raw_case(device, M, K=2048, N=2048):
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    return w_t, w, a_t, a
+
+
+@pytest.mark.parametrize("case", ["bs_nospec_m1024", "ws_short_m64", "bs_small_grid_m512"])
+def test_nat7_tt_derived_output_spec(device, case):
+    """F14 / R11b (probe QB2 291951): tt-metal's matmul derives an L1 shard spec for a BLOCK_SHARDED config without one
+    (M 1024) and replaces a spec its programs do not take (width shards shorter than M, a block grid smaller than its
+    shards); automatmul writes that same spec in place and returns the memory config ttnn.matmul returns"""
+    M = {"bs_nospec_m1024": 1024, "ws_short_m64": 64, "bs_small_grid_m512": 512}[case]
+    w_t, w, a_t, a = _raw_case(device, M)
+    mc = {"bs_nospec_m1024": ttnn.MemoryConfig(TM.BLOCK_SHARDED, BT.L1),
+          "ws_short_m64": smc(TM.WIDTH_SHARDED, crs(0, 0, 7, 3), (32, 256)),
+          "bs_small_grid_m512": smc(TM.BLOCK_SHARDED, crs(0, 0, 1, 1), (32, 256))}[case]
+    y_tt = ttnn.matmul(a, w, memory_config=mc)
+    y = amm.matmul(a, w, memory_config=mc)
+    assert y.memory_config() == y_tt.memory_config(), (y.memory_config(), y_tt.memory_config())
+    wl = amm._raw_weight(w, None, False)
+    assert not wl.last_info["io"], wl.last_info["io"]
+    assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= 0.998
+
+
+@pytest.mark.parametrize("lay", ["l1_hs", "dram_ws"])
+def test_nat7_nospec_refused_as_tt(device, lay):
+    """F14: HEIGHT_SHARDED L1 / DRAM-sharded output configs without a spec: tt-metal refuses them (shard grid fit /
+    bank errors, probe 291951), automatmul refuses them with a ValueError"""
+    w_t, w, a_t, a = _raw_case(device, 256)
+    mc = {"l1_hs": ttnn.MemoryConfig(TM.HEIGHT_SHARDED, BT.L1), "dram_ws": ttnn.MemoryConfig(TM.WIDTH_SHARDED, BT.DRAM)}[lay]
+    with pytest.raises(ValueError, match="needs a shard spec"):
+        amm.matmul(a, w, memory_config=mc)
