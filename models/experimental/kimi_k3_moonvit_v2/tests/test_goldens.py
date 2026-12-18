@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """CPU: what `goldens.py` uses to generate the saved full-size outputs matches the reference on small
-inputs: `encoder_steps` is the reference encoder with every block's output kept, and
-`chunked_attention` (the fp32 outputs' attention) is upstream `eager_attention`."""
+inputs: `encoder_steps` is the reference encoder with every block's output kept,
+`chunked_attention` (the fp32 outputs' attention) is upstream `eager_attention`, and `NORM_EPS` is
+the eps upstream's encoder norms use."""
 
 from __future__ import annotations
 
@@ -52,13 +53,23 @@ def test_encoder_steps_match_encoder(config, reference):
 
 @SYNTHETIC
 def test_to_fp32_keeps_explicit_norm_eps(config, reference):
-    """`to_fp32` gives the encoder norms (`eps=None`) the bf16 eps and leaves the projector's
+    """`to_fp32` gives the encoder norms (`eps=None`) `NORM_EPS` and leaves the projector's
     `post_norm` eps (set explicitly) alone."""
-    assert NORM_EPS == torch.finfo(torch.bfloat16).eps  # what upstream's eps=None gives bf16 input
     reference = to_fp32(copy.deepcopy(reference))
     assert reference.vision_tower.encoder.final_layernorm.eps == NORM_EPS
     assert reference.vision_tower.encoder.blocks[0].norm0.eps == NORM_EPS
     assert reference.mm_projector.post_norm.eps == config.projector_norm_eps
+
+
+def test_norm_eps_is_upstream_default_on_bf16():
+    """`NORM_EPS` (`MoonViTConfig.norm_eps`) is the eps of upstream's `nn.RMSNorm(eps=None)` on bf16 input:
+    PyTorch computes the norm in float32 and takes float32's epsilon, not bf16's. Small activations show it."""
+    x = (random_tensor(8, 256, dtype=torch.float32, seed=0) * 0.01).to(torch.bfloat16)
+    upstream = torch.nn.RMSNorm(256, dtype=torch.bfloat16)
+    with torch.no_grad():
+        expected = upstream(x)
+        actual = torch.nn.functional.rms_norm(x, (256,), upstream.weight, eps=NORM_EPS)
+    assert torch.equal(actual, expected)
 
 
 @pytest.mark.parametrize("length", [64, 300])
@@ -73,7 +84,7 @@ def test_chunked_attention_matches_eager(length):
 
 @SYNTHETIC
 def test_fp32_chunked_encoder_matches_eager(config, reference):
-    """The fp32 golden path (fp32 model, bf16 norm eps, chunked attention) against the same fp32 model
+    """The fp32 golden path (fp32 model, `NORM_EPS`, chunked attention) against the same fp32 model
     with upstream eager attention, on an image of several chunks."""
     reference = to_fp32(copy.deepcopy(reference))
     tower = reference.vision_tower
