@@ -645,7 +645,7 @@ inline std::vector<Op> program_ops(const tt::tt_metal::ProgramDescriptor& pd) {
         } else if (b == "xrd_fin.cpp") {
             k_xrd_out(c, "xrd_fin.cpp:34");
         } else if (b == "pipe_in0.cpp") {
-            // GCB3 (DESIGN.md 2.73): MODE (ct 5) 1 with IN0_DRAM (ct 8): phase 1's activation tiles of ct 4 bytes by
+            // GCB3 (DESIGN.md 2.73): MODE (ct 5) 1 with IN0_DRAM (ct 8): phase 1's activation tiles (its own blocks and block 0, GCB5) of ct 4 bytes by
             // bank id built for its NoC (amm_read under AMM_RD1); MODE 0 and phase 2 read L1 only
             if (ct_at(k, 5) == 1 && ct_at(k, 8) == 1) {
                 c.read(rd1_if(k, *noc, ct_at(k, 4)), ALL_BANKS, "activation tiles (pipe_in0.cpp phase 1)");

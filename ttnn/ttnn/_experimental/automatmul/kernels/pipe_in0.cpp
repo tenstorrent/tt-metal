@@ -10,8 +10,8 @@
 //   reads in K order from block 0 (GCB4: the prefix compute needs first; GCB3 started worker i at block i NB / R); up to
 //   WIN blocks in flight, a transaction id
 //   per block; blocks are pushed to compute in K order as the prefix lands (compute and the weight go in K order).
-// MODE 1 (an interleaved activation, DRAM or L1): two phases. Phase 1: worker i reads its own blocks (b % R == i), tile
-//   by tile through the bank-id addresses built for this kernel's NoC (DRAM: the door rule's NoC1 door; AMM_RD1 splits
+// MODE 1 (an interleaved activation, DRAM or L1): two phases. Phase 1: worker i reads its own blocks (b % R == i) and
+//   block 0 (GCB5: compute's first block straight from the banks, not through owner 0), tile by tile through the bank-id addresses built for this kernel's NoC (DRAM: the door rule's NoC1 door; AMM_RD1 splits
 //   them to 1 KiB under the fabric bit), into the same offsets every worker's in0 DFB uses (the DFB sits at one address
 //   on all of them); after its read barrier it sets its bit (1 << (i % 32)) in semaphore i / 32 of every other worker
 //   (an atomic increment). Phase 2: for owners w = 0, 1, ... (not i; K order,
@@ -169,7 +169,10 @@ void kernel_main() {
             DeviceZoneScopedN("P_IN0_OWN");
             const uint32_t page0 = get_arg_val<uint32_t>(3 + 2 * R);
             const uint32_t pg = IN0_DRAM ? NUM_DRAM_BANKS : NUM_L1_BANKS;
-            for (uint32_t b = me; b < NB; b += R) {
+            // GCB5 (DESIGN.md 2.73 "Block 0 direct"): block 0 too, when another worker owns it: compute's first block
+            // then lands one bank read after the start instead of after its owner's read, bit and the peers' reads
+            // through one owner's NIU (QB2 292977 / 292978: ~3.3 k cycles, every pipe entry stalled behind it)
+            for (uint32_t b = 0; b < NB; b = (b == 0 && me != 0) ? me : b + R) {
                 for (uint32_t t = 0; t < MR; ++t) {
                     for (uint32_t kk = 0; kk < KB; ++kk) {
                         const uint32_t page = page_of(page0, t, b * KB + kk);
@@ -185,6 +188,7 @@ void kernel_main() {
                 }
             }
             noc_async_read_barrier();
+            landed[0] = true;
             for (uint32_t b = me; b < NB; b += R) {
                 landed[b] = true;
             }
@@ -204,13 +208,17 @@ void kernel_main() {
         constexpr uint32_t WIN = IN0_WIN < (NO > 0 ? NO : 1) ? IN0_WIN : (NO > 0 ? NO : 1);
         auto issue = [&](uint32_t j) {
             const uint32_t w = j < me ? j : j + 1;
+            const uint32_t b0 = w == 0 ? R : w;  // owner 0's block 0 was read directly (phase 1)
+            if (b0 >= NB) {
+                return;  // nothing of w's left to read: no wait for its bit
+            }
             Semaphore<> theirs(SEM0 + w / 32);
             while ((theirs.value() & (1u << (w % 32))) == 0) {
                 invalidate_l1_cache();
             }
             const uint32_t x = get_arg_val<uint32_t>(3 + 2 * w), y = get_arg_val<uint32_t>(4 + 2 * w);
             noc_async_read_set_trid((j % WIN) + 1);
-            for (uint32_t b = w; b < NB; b += R) {
+            for (uint32_t b = b0; b < NB; b += R) {
                 noc_async_read(get_noc_addr(x, y, base + b * ablk_b), base + b * ablk_b, ablk_b);
             }
         };
@@ -219,7 +227,7 @@ void kernel_main() {
         }
         for (uint32_t j = 0; j < NO; ++j) {
             noc_async_read_barrier_with_trid((j % WIN) + 1);
-            for (uint32_t b = (j < me ? j : j + 1); b < NB; b += R) {
+            for (uint32_t w = (j < me ? j : j + 1), b = (w == 0 ? R : w); b < NB; b += R) {
                 landed[b] = true;
             }
             if (j + WIN < NO) {

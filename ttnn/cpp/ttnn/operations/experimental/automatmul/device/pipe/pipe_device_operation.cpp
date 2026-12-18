@@ -825,8 +825,23 @@ Tensor pipe_matmul(
     s.o_tb = hw::dt_tile_bytes(s.epi.odt, 32);
     const uint32_t entry = s.KB * s.W * s.w_tb;
     s.ring_blocks = pipes.front()->ring_size() / entry;
-    for (const auto& p : pipes) {  // GCB5: the producer's per-block writes go to every receiver of its pipe
-        s.rpb = std::max<uint32_t>(s.rpb, uint32_t(p->receiver_cores().num_cores()));
+    {  // GCB5 (DESIGN.md 2.73 "Window"): the receivers one sender's bank feeds per block: a worker sender core's
+       // pipes' receivers (writer_pipe_metal2: one bank per sender core); a DRAM sender's lane is its bank, which
+       // streams every receiver whose shards it holds (the tensor prefetcher: one sender endpoint per bank)
+        std::map<uint64_t, uint32_t> per;
+        if (s.dram_sender) {
+            for (const auto& d : metal_exp::GetTensorPrefetcherReceiverShards(ttnn::prefetcher_pipe_refs(pipes))) {
+                ++per[d.bank];
+            }
+        } else {
+            for (const auto& p : pipes) {
+                per[(uint64_t(p->sender_core().x) << 32) | p->sender_core().y] +=
+                    uint32_t(p->receiver_cores().num_cores());
+            }
+        }
+        for (const auto& [k, n] : per) {
+            s.rpb = std::max(s.rpb, n);
+        }
     }
     if (call.gather && !call.stream_in1 && s.ring_blocks < s.R) {
         refuse("gather_in0 with stream_in1=False delivers the whole layer in K order: the pipe ring must hold " +

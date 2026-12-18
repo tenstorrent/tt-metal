@@ -132,18 +132,22 @@ PipePlan plan_pipe(const PipeShape& s) {
         // phase 1: this worker's NB / R blocks, tile by tile from the banks (DRAM: the channel's rate shared by every
         // worker's reads of the whole activation over the 8 banks; one door round trip first); its bits to the others
         // (R - 1 atomics); phase 2: the other blocks out of the owners' L1 (one read per owner block)
+        // (GCB5: and block 0, which every worker reads from the banks itself: R - 1 more copies of it on the channels)
         const double own_blocks = std::ceil(double(s.NB) / s.R);
-        const double own_tiles = own_blocks * s.MR * s.KB;
+        const double blk0_tiles = s.NB > 1 ? double(s.MR) * s.KB : 0.0;
+        const double own_tiles = own_blocks * s.MR * s.KB + blk0_tiles;
         const double own_b = own_tiles * s.a_tb;
         double ph1 = std::max(own_tiles * noc::C_ISS_FLOOR, own_b / noc::LINK_B + own_tiles);
         if (s.in0_dram) {
-            ph1 = std::max(ph1, a_bytes / (8.0 * noc::CH_GBPS / f)) + noc::DOOR_LAT_CYC;
+            const double ch_b = a_bytes + double(s.R - 1) * blk0_tiles * s.a_tb;
+            ph1 = std::max(ph1, ch_b / (8.0 * noc::CH_GBPS / f)) + noc::DOOR_LAT_CYC;
         } else {
             ph1 += rt;
         }
         const double sig = (s.R - 1) * noc::C_ATOM_ISS + rt;
-        const double other_reads = double(s.NB) - own_blocks;
-        const double ph2 = std::max(other_reads * noc::C_ISS_FLOOR, (a_bytes - own_b) / noc::LINK_B + other_reads) + rt;
+        const double other_reads = std::max(0.0, double(s.NB) - own_blocks - (blk0_tiles > 0 ? 1.0 : 0.0));
+        const double ph2 =
+            std::max(other_reads * noc::C_ISS_FLOOR, std::max(0.0, a_bytes - own_b) / noc::LINK_B + other_reads) + rt;
         in0_cyc = ph1 + sig + ph2;
         res_cyc = std::max(in0_cyc + c_block, ph1 + comp) + pack;
     }

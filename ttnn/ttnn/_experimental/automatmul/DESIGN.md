@@ -13943,7 +13943,16 @@ one in1 K block of one receiver's columns. The matmul takes them only with a `Ma
   set (TT_THROW): automatmul's fused unary ops are beyond tt; PIPE-2 (mcast_in0, fuse_batch=False, batched): refused by
   tt-metal (matmul_device_operation.cpp:2298, fuse_batch or batch 1): beyond tt, refusal kept; PIPE-4 DRAM
   width-sharded activation: refused by tt-metal (a Metal 2.0 DFB needs an L1 tensor): beyond tt; height / block-sharded
-  and large M: the first probe's configs broke tt-metal's out_block_h = per_core_M rule, round 2 re-runs them.
+  and large M: the first probe's configs broke tt-metal's out_block_h = per_core_M rule, round 2 re-ran them.
+- **Round 2 (QB2 292978, tree e256b1d19e7; out_block_h = per_core_M).** PIPE-4 height / block-sharded activation:
+  refused by tt-metal (matmul_device_operation.cpp:2484, mcast_in0 over pipes needs a WIDTH_SHARDED in0): beyond tt,
+  refusal kept. Large M, interleaved: tt-metal runs M 512 and 2048 (PCC 0.999996, automatmul the same, natively) and
+  refuses M 4096 / 8192 (its DFBs do not fit L1, dataflow_buffer.cpp:3142); automatmul refuses those too (two streamed
+  activation blocks do not fit). Large M, L1 width-sharded M 2048: both consumers run the first call (PCC 0.999996) and
+  both throw tt-metal's DFB L1 check on the second (dataflow_buffer.cpp:3151: the first output still holds that L1);
+  4096: both refuse. ttnn.matmul's untilize_out over pipes: tt-metal returns wrong data with an interleaved output
+  (PCC 0.033) and with gather_in0 (0.503); automatmul's is right (0.999996): beyond tt. transpose_a (matmul / linear,
+  DRAM or L1 activation): both 0.999996. Nothing tt-metal runs correctly is left unserved.
 
 **Window: the stream's credit loop (GCB5, 2026-12-18).**
 - **Attribution of the over-tt cells** (QB2 292977 zones, 20 traced calls, scratchpad/gcb5 zrun.py / zblk.py: per call,
