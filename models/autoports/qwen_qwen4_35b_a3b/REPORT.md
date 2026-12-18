@@ -437,3 +437,7 @@
   MoE does not honour the active mask, so inactive rows pull ~100 experts into the union → being fixed), prefill
   33 % of which ~94 % redundant (62 of 79 rows recomputed from 0: adapter's GDN snapshot lookup misses → being fixed),
   tool/harness < 2 %, host gap 2 %.
+- 22:10 max-model-len 262144 does not build: the QSA attention cores' L1 scratch (per-user key list, candidates,
+  page table) scales with the page-table width, and at B=32 (one user per core) it passes the L1 limit above about
+  126K tokens. Interim serving cap **122880**; QSA streaming of those lists (target 262144) assigned. Served warm-up
+  at ctx 65536: 20 s warm JIT, 415 s cold.
