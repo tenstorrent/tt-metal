@@ -43,6 +43,7 @@ constexpr uint32_t BLK = U * nemo_moe::UNIT_TILES;                          // 9
 constexpr uint32_t K = nemo_moe::K_TILES;                                    // 24
 constexpr uint32_t TB32 = R * 32 * 4;                                        // fp32 [R,32] tile
 constexpr uint32_t E_MAX = 512;
+constexpr uint32_t WT_SLOTS = 4;  // cb_wt ring depth in experts (role.py: WT_SLOTS * RT pages)
 constexpr bool HIFI = get_named_compile_time_arg_val("moe_hifi") != 0;  // HiFi2 (phase-major custom_mm_hifi2.h)
 constexpr uint32_t CT2 = 4;  // HiFi W2: output tiles per DEST group (Default layout, half-sync fp32)
 }  // namespace
@@ -161,12 +162,13 @@ void kernel_main() {
     cb_reserve_back(cb_x, RT * K);
     cb_push_back(cb_x, RT * K);
     tr.mark(0x201);
-    // weight tiles: the cb_wt ring (2 RT pages) is zeroed once; per expert only the 3 row positions of each token
-    // are written (w or 0). Token records sorted by id once, so each expert needs one compare per token.
+    // weight tiles: the cb_wt ring (WT_SLOTS experts of RT pages) is zeroed once; per expert only the 3 row positions of
+    // its routed tokens are written, and the rows a slot held from its previous expert are cleared (per-slot token
+    // mask). Token records sorted by id once, so each expert needs one compare per token.
     {
         volatile tt_l1_ptr uint32_t* wt0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_wt));
-        cb_reserve_back(cb_wt, 2 * RT);
-        for (uint32_t i = 0; i < 2 * RT * 1024; ++i) {
+        cb_reserve_back(cb_wt, WT_SLOTS * RT);
+        for (uint32_t i = 0; i < WT_SLOTS * RT * 1024; ++i) {
             wt0[i] = 0;
         }
     }
@@ -189,12 +191,17 @@ void kernel_main() {
         ids[n] = 0xFFFFFFFFu;
         cur[t] = 0;
     }
+    uint32_t held[WT_SLOTS];
+    for (uint32_t q = 0; q < WT_SLOTS; ++q) {
+        held[q] = 0;
+    }
     for (uint32_t k = 0; k < nu; ++k) {
         const uint32_t e = list[k];
+        const uint32_t slot = k % WT_SLOTS;
         cb_reserve_back(cb_wt, RT);
         cb_reserve_back(cb_ctl, 1);
         volatile tt_l1_ptr uint32_t* wt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_wt));
-        uint32_t mask = 0;
+        uint32_t mask = 0, now = 0;
         for (uint32_t t = 0; t < B; ++t) {
             volatile tt_l1_ptr uint32_t* ids = sid + t * 32;
             uint32_t w = 0;
@@ -202,6 +209,9 @@ void kernel_main() {
                 w = ids[16 + cur[t]];
                 ++cur[t];
                 mask |= 1u << (t / R);
+                now |= 1u << t;
+            } else if (!((held[slot] >> t) & 1)) {
+                continue;  // row already zero
             }
             // 32x32 fp32 tile: faces of 16x16, face f at f*256. The [R,32] data in DEST is either face-aligned
             // (face1 at rows 16..) or compact (face1 at rows R..): fill both (face0 rows r and R + r, face1 row r).
@@ -213,6 +223,7 @@ void kernel_main() {
                 tl[256 + r * 16 + c] = w;
             }
         }
+        held[slot] = now;
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctl))[0] = mask;
         cb_push_back(cb_ctl, 1);
         cb_push_back(cb_wt, RT);

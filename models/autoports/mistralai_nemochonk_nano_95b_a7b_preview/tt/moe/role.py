@@ -250,10 +250,10 @@ class MoEDecode:
         cb_part = prog.cb(f"{n}.part", ex + cc, f32, NWc * RT * CT, tile=T)
         cb_x = prog.cb(f"{n}.x", ex, bf16, RT * 24, tile=T, tensor=res.t["x"])
         cb_w = prog.cb(f"{n}.w", ex, ttnn.bfloat8_b, W_RING)
-        cb_wt = prog.cb(f"{n}.wt", ex, f32, 2 * RT)
+        cb_wt = prog.cb(f"{n}.wt", ex, f32, 4 * RT)  # WT_SLOTS (moe_expert_role.cpp) experts
         cb_a = prog.cb(f"{n}.a", ex, bf16, 2 * 2 * RT, tile=T)
         cb_y = prog.cb(f"{n}.y", ex, f32, RT * 24, tile=T)
-        cb_ctl = prog.cb(f"{n}.ctl", ex, u32, 4, page=128)
+        cb_ctl = prog.cb(f"{n}.ctl", ex, u32, 8, page=128)
         cb_escr = prog.cb(f"{n}.escr", ex, u32, 1, page=8192)
         cb_out = prog.cb(f"{n}.cout", cc, f32, RT * CT, tile=T)
         cb_accout = prog.cb(f"{n}.accout", [red] + cc, f32, TP * RT * S, tile=T)

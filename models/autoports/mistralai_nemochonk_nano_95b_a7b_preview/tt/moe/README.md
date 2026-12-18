@@ -121,6 +121,65 @@ prints the prefill time of both variants (measured: see Results).
 - The router (~6.4 us on one DM core per chip: local top-10 of 128 + finalize) should run while the shared expert
   and the other dense MoE weights stream; it then costs nothing on the DRAM timeline.
 
+## Decode role for the fused block (`tt/moe/role.py`, kernels `moe_{router,expert,combine,red}_role.cpp`)
+
+Written against `tt/fused/program.py` (like `tt/gdp/role.py`); the framework (tt/fused/moe_ffn.py) wires it.
+Inputs come from the framework's streamers, the output leaves as the chip's normed latent slice.
+
+Data flow per chip (B tokens, [R,32] tiles, R/RT from `hub.rows_for(B)`):
+1. J_gate (framework streamer) -> fp32 logits landing on the B ROUTER cores (`res.logits_off(n, rt)`, + `moe.sem_logits`).
+   J_down -> bf16 x (1+6 rounded) on the RED core (`res.x_off(rank, n, rt)`, + `moe.sem_x`).
+2. ROUTER t: sigmoid + bias (one SFPU pass for 4 tiles), local top-10 of the chip's EPC keys -> 192 B candidate record ->
+   red core; red line-all-gathers the TP records over the fabric and multicasts the [TP][B] table to the routers (one
+   multicast); each router k-way merges its token's TP records -> route record {ids, n, weights * 3.16 / sum} -> the
+   lead combine core, which multicasts all B records to the experts (ONE multicast over the experts' bounding box).
+   Inactive tokens (pos < 0, optional pos tensor) get n = 0 and a zero output row.
+3. Red relays x (all-gathered over the fabric) to the experts: one multicast.
+4. EXPERT workers (2 or 4 per DRAM bank, `dram_bank_cores`): union U of the routes; NCRISC streams each expert's
+   units (2 x 48 or 1 x 48 bfp8 tiles) with two reads in flight; TRISC: h = x W1^T (custom_mm), a = round_srcb(relu(16
+   tanh(h/16))^2 * w) in one SFPU pass, y += a W2^T (custom_mm, packer L1 accumulation, fp32); BRISC prepares the
+   per-expert weight tiles (ring zeroed once, 3 rows per token written) and finally sends y's column slices to the
+   combine cores.
+5. COMBINE (NC = 8 / 12 / 24 cores, 24/NC latent tiles each): sums the NW fp32 partials (one SFPU pass per 8 DEST
+   tiles) -> the red core's acc slot (own chip slice) or send buffer (other chips' slices).
+6. RED: reduce-scatter of the latent over the fabric (each chip keeps its S = 24/TP tiles), s = sum, round(s^2) row
+   sums by a LoFi ones-matmul (exact), stats all-gather, rs = rsqrt(mean + eps), rn = round_srcb(s * rs * gamma) ->
+   `up_act_dest(chip)` (the framework's relay into the W_up job), bf16.
+
+Constants (router bias, gamma) are one per-chip DRAM page per block, pre-expanded to [R,32] tiles on the host
+(`MoEDecodeWeights.consts(R)`). Precision: the experts are mxfp4 in the checkpoint, so bfp8 weights carry at most 1+4
+mantissa bits and LoFi is exact for them: HiFi2 (`hifi=True`, phase-major custom_mm_hifi2.h) gave bit-identical
+results and cost +12 us at B=16, so LoFi is the default. Activations into every matmul are rounded to 1+6 bits.
+
+Standalone test `tests/test_moe_role.py` (real block-3 weights, real u captured from the fp32 reference, logits and x
+written to the landings, a sink Dest for rn; checks routes, pre-norm acc and rn against fp64, inactive rows):
+
+| run | B | routes | acc rel / gain | rn rel / gain | span chip 0 (us) | expert phase (us) | expert DRAM floor (us) |
+|---|---|---|---|---|---|---|---|
+| TP=2 first version (moe_role1) | 1 | exact | - | 3.79e-3 / 0.9996 | 108 | 30 -> 71 | 32.6 |
+| TP=2 first version | 16 | 15/15 exact | - | 3.84e-3 / 0.99995 | 956 | 104 -> 896 | 391.7 |
+| TP=2, NC=24 (moe_role4) | 1 | exact | 3.30e-3 / 0.9967 | 3.79e-3 / 0.9996 | 72.9 | 18.5 -> 55.2 | 32.6 |
+| TP=2, NC=24 | 16 | 15/15 exact | 3.17e-3 / 1.0018 | 3.84e-3 / 0.99995 | 515.5 | 22.3 -> 481.7 | 391.7 |
+| TP=4, NC=24 (moe_role4tp4) | 1 | exact | 3.30e-3 / 0.9967 | 3.45e-3 / 0.99994 | 73.1 | 13.5 -> 51.5 | 32.6 |
+| TP=4, NC=24 | 16 | 15/15 exact | 2.97e-3 / 1.0015 | 3.79e-3 / 0.99995 | 549.9 | 16.3 -> 481.9 | 391.7 |
+
+What changed between the first and current version: route records relayed by one core (one multicast instead of B),
+one bbox multicast for x, SFPU work fused into single passes (full-sync DEST), host-expanded constants (the router
+NCRISC spent ~12 us expanding the bias), the expert BRISC weight-tile fill (it zeroed 4 KB per expert and searched all
+B x 10 route slots: at B=16 it, not DRAM, paced the workers: expert phase 780 -> 460 us), 24 combine cores.
+
+Where the time goes (TP=4, current):
+- B=1: head (routes at the experts) 13.5 us, overlappable with the mixer (the routed path depends only on u);
+  experts 38 us vs a 32.6 us DRAM floor; tail (combine, reduce-scatter, norm) 21.6 us, which includes the
+  cross-chip waits of a standalone launch (chip launch skew: the red core waits 8 us for the other chips' partials).
+- B=16: experts 466 us vs 392 us: the expert TRISC is the bound (the reader waits for ring room 420 us): with R=8,
+  RT=2 every weight tile is unpacked twice (custom_mm takes at most 8 activation rows), ~1.9 us per expert per row
+  tile per worker. 4 workers per bank halve each worker's tiles (see the pb=4 result in the open items).
+  The tail at B=16 includes ~40 us of launch skew between the chips in the standalone test.
+
+Open items: the tail's red-core norm (~8-10 us at B=16) could run on the combine cores (each owns its tiles) with
+only the row-sum stats through the red core; the 1-µs-scale semaphore hops between roles remain.
+
 ## Prefill API (`tt/moe/prefill.py`, v2: everything on device, no host round trip)
 
 ```python
@@ -156,6 +215,7 @@ The routed-latent all-reduce happens inside `moe_prefill`. Steps (stage names as
 Offline kernel compile check (no device, seconds; a device-side compile error is a TT_THROW that makes devjob.sh reset
 the boards): `python $M/tt/moe/kcheck.py {compute|ncrisc|brisc} KERNEL.cpp --ct CT,ARGS [--define NAME=VAL]`
 (an interleaved-DRAM TensorAccessorArgs is the two words `2,PAGE_BYTES`; compute checks all 3 TRISCs).
+Named compile-time args (fused-program kernels): `--named moe_R=8,moe_RT=2,...,trace_addr=0`.
 
 ## Results
 
