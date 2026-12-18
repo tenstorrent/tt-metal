@@ -14170,7 +14170,10 @@ one in1 K block of one receiver's columns. The matmul takes them only with a `Ma
   (merge_ranges), the x / y list is one set of common runtime args (AMM_IN0_COMMON in gcb_in0.cpp / pipe_in0.cpp), and
   the price takes the launch's dispatch (one kernel group per rectangle, one more config destination) as its floor
   (t_disp_us). PIPE_IN0W (the gather's reads in flight 8 -> 2 / 1) moved nothing (ring32 1.004-1.009), ruling out
-  the gather's NoC load. GCB's program (gcb_program.cpp) builds its ranges the same way: open (GCB5-3).
+  the gather's NoC load. GCB's program (gcb_program.cpp) built its ranges the same way: merged too (5729bcee1df), its
+  price takes the same floor; GCB ABBA (QB2 294141, 12 Llama cells, one-slice GCB) 0.889-0.937 of tt-metal, as before
+  (290141: 0.892-0.937). The merged ranges did not move ring32_stream / ff1_r64_stream (1.0088 / 1.0020): the
+  dispatch was hidden behind the previous call (§4 GCB5-R).
 - **Price of the stream** (t_stream): the first block one turn after the layer starts (the sender's ring is empty then),
   NB - 1 periods, the last block's compute and the pack. Not priced (DESIGN-open GCB5-1): the row links several senders'
   writes share (the per-sender spread above), the end-of-layer barrier's last ack, the producer's DRAM reader.
@@ -14195,10 +14198,28 @@ one in1 K block of one receiver's columns. The matmul takes them only with a `Ma
   ABBA (one round): mcast_pcn2 0.871 (was 1.010), ring32_stream 1.005, wk_mcast_r2 1.061 (open, below). Race 100k 0 bad:
   wk_mcast, wk_mcast swap, tp_mcast. Profiler zones (20 traced calls, both consumers) of the three cells kept in
   out_292977/zones_*.csv.gz.
-- Open: wk_mcast_r2 (1.06 QB2): zones show tt's 16 workers all ending at ~29.2 k cycles, automatmul's ending from 19 k
-  to 31.5 k, each worker's pipe_in1 still running ~7-10 k cycles after its compute ended (before its output writes);
-  not yet attributed. ring32_stream 1.005-1.010 not attributed. GCB-1 (probe data from QB2 part B 292978). Part B /
-  Galaxy 292979 results.
+- GCB5 (2026-12-18), the rounds after part A (exabox QB2 p01t01 / Galaxy a09u08; tree in each line):
+  - Part B, QB2 292978 / Galaxy 292979 (e256b1d19e7: head 513879fecb5 merged, WIN by price): test_pipe 69 / 69 both,
+    test_gcb 27 / 27, test_use 1 / 1, io 631 passed / 1 skipped both; race 100k 0 bad on wk_gather (+ swap), wk_mcast
+    (+ swap), tp_stream, tp_mcast, both platforms; the plants went undetected (fixed below). tt-acceptance round 2
+    (above). sin vs tt-metal's separate ttnn.sin: |x| <= 4 PCC 0.999997 vs 0.999996 (max err 0.0065 vs 0.0121),
+    |x| <= 127 0.998541 vs 0.997178 (0.197 vs 0.359): parity or better; restored as test_pipe_sin_vs_tt.
+  - Round C, QB2 293438 (93b2ae34291: block 0 direct, rpb per bank, plant wait): plants caught (tp_stream 10 / 5000,
+    wk_mcast 20 / 5000 bad, PCC 0.06); races 100k 0 bad; wk_mcast_r2 1.048 -> 1.014, ring32_stream 1.009 (WIN 2).
+  - Round D, QB2 293806 (658a0ad0bff): GCB-1 probe (§2.64); plants caught; races 0 bad; PIPE_IN0W A/B.
+  - Round E, QB2 294141 (5729bcee1df: DIRECT by price, merged ranges, common in0 args, GCB ranges merged): test_pipe
+    69 / 69, test_gcb 27 / 27, races 100k 0 bad (4 forms), plants caught; ABBA: o_proj 0.967, qkv 0.997, ff1 0.994,
+    ff1_r64_stream 1.002, ring32_stream 1.009, mcast_pcn2 0.675, wk_qb 0.930 / 0.925, wk_mcast_r2 1.006 (DIRECT);
+    GCB 12 / 12 0.889-0.937.
+  - Galaxy part B 292979 ABBA (e256b1d19e7, before rounds C-E): o_proj 0.972, qkv 0.998, ff1 0.995, mcast_pcn2 0.677,
+    tg_qkv 0.981, tg_ff1 0.999, tg_ff2 1.015, ring32_stream 1.023 (WIN 1, since fixed), wk_mcast_r2 1.048 (before
+    block 0 / DIRECT). Galaxy 293450 (the landing tree's kernels) pending at the time of writing.
+  - Merge-ready fa3dcbe104c (head bd8d8f8159e merged): gated -Werror build OK, 0 warnings. Offline gates
+    (scratchpad/gcb5 gates.sh, INT's harness copied; head bd8d8f8159e vs fa3dcbe104c): 0 / 332, 0 / 498 pick moves,
+    deterministic (0 / 332, 0 / 498 run to run), planning max 80 ms warm (the head's side 94 ms in the same run), 551
+    accuracy identical (stamped -0.009 / 0.064), krn audit 0 / 830 exposed with fabric off and with FABRIC_BIT=1, krn
+    diff 0. The krn harness's stub CoreRangeSet needs merge_ranges() (the GCB program calls it): added to
+    scratchpad/gcb5/krn/stub (returns the same ranges; the audit does not depend on the rectangle split).
 
 
 ## 3. Rejected or removed: do not retry
