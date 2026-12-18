@@ -3,7 +3,9 @@ from common import *
 d = ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE
 delta = int(os.environ.get("WL1_DELTA", "0"))
 print("DEFAULT_WORKER_L1_SIZE", d, "using", d + delta, flush=True)
-mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), worker_l1_size=d + delta)
+kw = {} if (d + delta) == 0 and "WL1_ABS" not in os.environ else {"worker_l1_size": int(os.environ.get("WL1_ABS", d + delta))}
+print("open kw", kw, flush=True)
+mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), **kw)
 try:
     grid = mesh.compute_with_storage_grid_size()
     cr = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
