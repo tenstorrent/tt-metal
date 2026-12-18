@@ -202,6 +202,11 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
         la.named_args()
         + list(sems.items())
         + [("gu_kb", KB), ("gu_nblk", NBLK), ("gu_depth", DEPTH), ("dp_noc", DP_NOC)]
+        # weight streams over both NOCs (dynamic NOC mode): gate/up blocks alternate, HC blob chunks alternate
+        + [
+            ("gu_split", int(os.environ.get("MOE_GU_SPLIT", "1"))),
+            ("hc_split", int(os.environ.get("MOE_HC_SPLIT", "1"))),
+        ]
     )
     allc = list(range(110))
     cores = crs([core(i) for i in allc])

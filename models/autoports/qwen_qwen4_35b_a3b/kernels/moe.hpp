@@ -317,8 +317,11 @@ FORCE_INLINE void scatter_weights(uint32_t B, uint32_t a_ws_l1, uint32_t a_ido_l
 }
 
 // Pipelined reads of fixed-size blocks into a ring CB (transaction ids 1..depth; up to `depth` blocks in flight).
+// gu_split (dynamic NOC mode): odd blocks go over the other NOC (the down stream is on NCRISC's NOC1, gate/up on
+// BRISC's NOC0; hardware.md: ~2:1 NOC1:NOC0 streams faster), the NOC of each block in flight kept per slot.
 struct ReadPipe {
     uint32_t cb, bt, bytes, base, end, wr, pending, issued, retired, depth;
+    uint8_t nc[32];
 };
 FORCE_INLINE void rp_init(ReadPipe& p, uint32_t cb, uint32_t bt, uint32_t ring_blocks, uint32_t depth) {
     p.cb = cb;
@@ -331,7 +334,7 @@ FORCE_INLINE void rp_init(ReadPipe& p, uint32_t cb, uint32_t bt, uint32_t ring_b
     p.depth = depth;
 }
 FORCE_INLINE void rp_retire(ReadPipe& p) {
-    noc_async_read_barrier_with_trid((p.retired % p.depth) + 1);
+    noc_async_read_barrier_with_trid((p.retired % p.depth) + 1, p.nc[p.retired % p.depth]);
     cb_push_back(p.cb, p.bt);
     p.pending--;
     p.retired++;
@@ -343,11 +346,13 @@ FORCE_INLINE void rp_issue(ReadPipe& p, uint32_t bank, uint32_t addr) {
     }
     cb_reserve_back(p.cb, (p.pending + 1) * p.bt);
     const uint32_t trid = (p.issued % p.depth) + 1;
-    const uint64_t src = get_noc_addr_from_bank_id<true>(bank, addr);
-    noc_async_read_set_trid(trid);
-    noc_async_read_one_packet_set_state(src, PKT);
+    const uint8_t nc = (NCT("gu_split") && (p.issued & 1)) ? uint8_t(1 - noc_index) : uint8_t(noc_index);
+    p.nc[p.issued % p.depth] = nc;
+    const uint64_t src = get_noc_addr_from_bank_id<true>(bank, addr, nc);
+    noc_async_read_set_trid(trid, nc);
+    noc_async_read_one_packet_set_state(src, PKT, 0, nc);
     for (uint32_t o = 0; o < p.bytes; o += PKT) {
-        noc_async_read_one_packet_with_state_with_trid((uint32_t)src, o, p.wr + o, trid);
+        noc_async_read_one_packet_with_state_with_trid((uint32_t)src, o, p.wr + o, trid, nc);
     }
     p.wr += p.bytes;
     if (p.wr >= p.end) {
@@ -360,7 +365,8 @@ FORCE_INLINE void rp_flush(ReadPipe& p) {
     while (p.pending) {
         rp_retire(p);
     }
-    noc_async_read_set_trid(0);
+    noc_async_read_set_trid(0, 0);
+    noc_async_read_set_trid(0, 1);
 }
 #endif
 

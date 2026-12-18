@@ -277,14 +277,30 @@ void kernel_main() {
         const InterleavedAddrGenFast<true> g{
             .bank_base_address = CA(A_HW), .page_size = get_tile_size(cb_wd), .data_format = get_dataformat(cb_wd)};
         cb_reserve_back(cb_wd, 36);
-        noc_async_read(g.get_noc_addr(p0), get_write_ptr(cb_wd), 36 * get_tile_size(cb_wd));
         cb_reserve_back(cb_wu, 32);
-        noc_async_read(g.get_noc_addr(p0 + 36 * 8), get_write_ptr(cb_wu), 32 * get_tile_size(cb_wu));
+        if constexpr (NCT("hc_split")) {  // 8-tile chunks alternating over both NOCs (as gdn_layer: 111k -> 89k)
+            const uint32_t tsz = get_tile_size(cb_wd);
+            for (uint32_t i = 0, k = 0; i < 68; i += 8, k++) {
+                const uint8_t nc = (k & 1) ? uint8_t(1 - noc_index) : uint8_t(noc_index);
+                const uint32_t m = 68 - i < 8 ? 68 - i : 8;
+                // wd then wu: contiguous in the blob (pages p0 + 8t) and in L1 only per CB, so split at tile 36
+                for (uint32_t t = i; t < i + m;) {
+                    const uint32_t e = t < 36 ? (i + m < 36 ? i + m : 36) : i + m;
+                    const uint32_t l1 = t < 36 ? get_write_ptr(cb_wd) + t * tsz : get_write_ptr(cb_wu) + (t - 36) * tsz;
+                    noc_async_read(g.get_noc_addr(p0 + t * 8, 0, nc), l1, (e - t) * tsz, nc);
+                    t = e;
+                }
+            }
+        } else {
+            noc_async_read(g.get_noc_addr(p0), get_write_ptr(cb_wd), 36 * get_tile_size(cb_wd));
+            noc_async_read(g.get_noc_addr(p0 + 36 * 8), get_write_ptr(cb_wu), 32 * get_tile_size(cb_wu));
+        }
         // const tiles: multicast by the mix hub (one DRAM read instead of 64 on the same pages); sem_r count 1
         wait_sem(get_semaphore(SEM_R), 1);
         cb_reserve_back(cb_hcst, 12);
         cb_push_back(cb_hcst, 12);
-        noc_async_read_barrier();
+        noc_async_read_barrier(0);
+        noc_async_read_barrier(1);
         cb_push_back(cb_wd, 36);
         cb_push_back(cb_wu, 32);
         cb_push_back(cb_xc, 4);
@@ -554,7 +570,8 @@ void kernel_main() {
     }
     // ------------------------------------------------------------------ shared expert gate/up prefetch (r == 0)
     if constexpr (Role::exp) {
-        reset_noc_trid_barrier_counter();
+        reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, 0);
+        reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, 1);
         const uint32_t depth = r == 0 ? moe::GU_TILES / BT : GU_DEPTH;  // shared: all blocks in flight at once
         moe::rp_init(gp, C::cb_gu, BT, GU_NBLK, depth > GU_DEPTH ? depth : GU_DEPTH);
         if (r == 0) {
