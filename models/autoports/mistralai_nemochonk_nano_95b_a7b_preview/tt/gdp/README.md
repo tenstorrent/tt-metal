@@ -292,3 +292,13 @@ iterations). Updates bit-identical. B=1 two-wave trace: dense 3.0 -> 2.1 us, v c
 37.54 us; per program 50.40 -> 49.20 us (B=1), 112.09 -> 106.15 us (B=16 upc2). What is left after the wave-2 landing at
 B=1 (33.4 us): v conv + U4 1.3, output (gate, RMSNorm, o_norm) 2.6, p write 0.2; the state update ends at 42.1 us,
 ~2 us before the program ends (wo + CCL).
+
+**Runtime slot / n_valid prefill** (NEMO_GDP_RT_HIST, default since 4c0bef9, job gdp_rt4 on f166930): EntryCopy conv /
+rec state <-> pool bit-exact (others untouched); ConvTail n_valid 1..128 bit-exact vs host; RT vs legacy bit-exact from
+zero and over continuations [0,37)[37,38)[38,40)[40,140)[140,173) and [0,128)[128,129)[129,300); bucket-padded T=320
+vs 32-padded: state 5.3e-4 (tol 5e-3); new n_valid / start / slot compile 0 programs (legacy: 7).
+
+**B=16 upc2 decode breakdown** (gdp_convrows2 trace, 106.15 us/program; floor 45.5 us = weights 32.0 + state 13.6):
+hub to activation ready 27.9; wave-1 projection + gather to the GDP landing 46.8; GDP compute 46.8 -> 72.1 (2 items, 12.6
+us each: gate 1.0-1.8, dense 2.0, recurrence 5.1, v conv + U4 1.5, output 2.5; no input waits); p -> wo landing 12;
+wo 3.3; CCL tail. State prefetch done at 29.8 (max 42.9), writes after p: off the critical path.
