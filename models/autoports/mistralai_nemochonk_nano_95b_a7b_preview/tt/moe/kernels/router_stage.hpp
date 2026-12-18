@@ -60,7 +60,31 @@ struct TopK {
     uint32_t cnt = 0, thr = 0;
     // n consecutive elements, ids id0.. (keys/p plain L1 pointers, read after the producing CB was waited on)
     FORCE_INLINE void scan(const uint32_t* keys, const uint32_t* p, uint32_t n, uint32_t id0) {
-        for (uint32_t i = 0; i < n; ++i) {
+        uint32_t i = 0;
+        // 8 loads issued back to back, one branch per 8 when nothing beats the threshold (the common case)
+        for (; i + 8 <= n; i += 8) {
+            uint32_t o[8];
+#pragma GCC unroll 8
+            for (uint32_t j = 0; j < 8; ++j) {
+                o[j] = keys[i + j];
+            }
+            uint32_t m = 0;
+#pragma GCC unroll 8
+            for (uint32_t j = 0; j < 8; ++j) {
+                o[j] = f32_order(o[j]);
+                m = o[j] > m ? o[j] : m;
+            }
+            if (m <= thr) {
+                continue;
+            }
+            for (uint32_t j = 0; j < 8; ++j) {
+                if (o[j] > thr) {
+                    cnt = topk_insert(ord, id, pb, cnt, TOPK, o[j], id0 + i + j, p[i + j]);
+                    thr = cnt == TOPK ? ord[TOPK - 1] : 0;
+                }
+            }
+        }
+        for (; i < n; ++i) {
             const uint32_t o = f32_order(keys[i]);
             if (o > thr) {
                 cnt = topk_insert(ord, id, pb, cnt, TOPK, o, id0 + i, p[i]);

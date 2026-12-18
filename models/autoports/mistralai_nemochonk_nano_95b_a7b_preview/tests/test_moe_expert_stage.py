@@ -71,7 +71,7 @@ def main():
                                   memory_config=ttnn.DRAM_MEMORY_CONFIG)
         x_t = ttnn.from_torch(x.reshape(1, 768), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
                               mesh_mapper=rep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        out_t = ttnn.from_torch(torch.zeros(32, 768), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+        out_t = ttnn.from_torch(torch.zeros(64, 768), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
                                 mesh_mapper=rep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         results = {}
         x_r = round_mant(x.float(), 6).bfloat16()  # srcB-exact latent for the rounding variant
@@ -80,6 +80,7 @@ def main():
         variants = [  # (noc, workers per bank, pattern B, rounding, ne)
             (ttnn.NOC.NOC_0, 4, 0, 0, 10), (ttnn.NOC.NOC_0, 4, 0, 1, 10), (ttnn.NOC.NOC_0, 4, 0, 0, 5),
             (ttnn.NOC.NOC_0, 4, 0, 0, 1), (ttnn.NOC.NOC_0, 2, 0, 0, 10), (ttnn.NOC.NOC_0, 2, 0, 0, 5),
+            (ttnn.NOC.NOC_1, 2, 0, 0, 10), (ttnn.NOC.NOC_0, 1, 0, 0, 10),
         ]
         if a.full_sweep:
             variants += [(ttnn.NOC.NOC_1, 4, 0, 0, 10), (ttnn.NOC.NOC_0, 1, 0, 0, 10), (ttnn.NOC.NOC_0, 4, 1, 0, 10)]
@@ -115,6 +116,18 @@ def main():
                 nbytes = ne * L.BANKS * L.expert_stride(a.fmt)
                 print(f"RES time {a.fmt} {key}: {us:.2f} us/op, {nbytes / 1e6:.2f} MB/chip -> {nbytes / us / 1e3:.1f} GB/s "
                       f"(floor {nbytes / 512e3:.1f} us)", flush=True)
+                # device wall clock of the last run (AICLK ticks, 1.35 GHz): t0 start, t1 prologue, t2 reads done,
+                # t3 compute done, t4 written
+                nw = L.BANKS * per_bank
+                for chip, tt_ in enumerate(ttnn.get_device_tensors(out_t)):
+                    tk = ttnn.to_torch(tt_).float()[32 : 32 + nw, :5].contiguous().view(torch.int32).long()
+                    tk = tk - tk[:, 0].min()
+                    f = lambda v: f"{float(v) / 1350:.2f}"
+                    print(f"RES ticks {key} chip {chip}: span {f(tk[:, 4].max())} us | start skew {f(tk[:, 0].max())} | "
+                          f"prologue max {f((tk[:, 1] - tk[:, 0]).max())} | reads done med/max {f(tk[:, 2].median())}/"
+                          f"{f(tk[:, 2].max())} | compute done max {f(tk[:, 3].max())} | read stream med "
+                          f"{f((tk[:, 2] - tk[:, 1]).median())} us -> {nbytes / 1e3 / max(1.0, float((tk[:, 2].max() - tk[:, 1].min())) / 1350):.0f} GB/s",
+                          flush=True)
     finally:
         n_chips = mesh.get_num_devices()
         ttnn.close_mesh_device(mesh)
@@ -129,7 +142,7 @@ def main():
         nw = L.BANKS * per_bank
         for chip in range(n_chips):
             g = gold[chip].reshape(nw, -1, L.LATENT).sum(1)  # hidden tiles -> workers
-            t = outs[chip][:nw]
+            t = outs[chip][:nw]  # rows 32.. hold ticks
             tot_g, tot_t = tot_g + g.sum(0), tot_t + t.sum(0)
             print(f"RES {noc} chip {chip}: per-core PCC {pcc(t, g):.6f} rel {((t - g).norm() / g.norm()).item():.4e}")
         rel = ((tot_t - tot_g).norm() / tot_g.norm()).item()

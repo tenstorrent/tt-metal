@@ -10,7 +10,10 @@ from pathlib import Path
 import torch
 
 import ttnn
+import ttnn._ttnn as _T
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import ckpt
+
+OPT = getattr(_T.program_spec.KernelBuildOptLevel, os.environ.get("NEMO_OPT", "O3"))  # router DM kernel
 
 KDIR = Path(__file__).resolve().parents[1] / "tt" / "moe" / "kernels"
 CB_LOGIT, CB_BIAS, CB_P, CB_KEY, CB_SCR = 0, 1, 2, 3, 4
@@ -45,7 +48,7 @@ def program(logit_t, bias_t, out_t):
                               config=ttnn.ReaderConfigDescriptor()),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "test_router_writer.cpp"), core_ranges=crs,
                               compile_time_args=[CB_P, CB_KEY, CB_SCR, NT], runtime_args=wa,
-                              config=ttnn.WriterConfigDescriptor()),
+                              config=ttnn.WriterConfigDescriptor(), opt_level=OPT),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "test_router_compute.cpp"), core_ranges=crs,
                               compile_time_args=[CB_LOGIT, CB_BIAS, CB_P, CB_KEY, NT], runtime_args=ca, config=cc),
     ]

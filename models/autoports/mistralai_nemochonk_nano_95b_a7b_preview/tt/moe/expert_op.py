@@ -12,7 +12,7 @@ import ttnn
 from . import layout as L
 
 KDIR = Path(__file__).resolve().parent / "kernels"
-CB_X, CB_W, CB_ROUTE, CB_A, CB_Y = 0, 1, 2, 3, 4
+CB_X, CB_W, CB_ROUTE, CB_A, CB_Y, CB_TS = 0, 1, 2, 3, 4, 5
 
 
 def worker_cores(mesh, noc=ttnn.NOC.NOC_0, per_bank=4):
@@ -39,7 +39,7 @@ def worker_cores(mesh, noc=ttnn.NOC.NOC_0, per_bank=4):
 def build_program(w, route, x, out, cores, fmt="bfp8", ne=10, noc=ttnn.NOC.NOC_0, nbuf=3, pattern_b=False, act_round=False):
     """cores[b] lists the bank's workers; with W workers per bank each owns U = 4 / W consecutive hidden tiles."""
     """w: weight tensor (uint32 rows, layout.py), route: uint32 [1, 32] DRAM, x: bf16 [1, 768] ROW_MAJOR DRAM,
-    out: fp32 [32, 768] ROW_MAJOR DRAM. cores: worker_cores() output."""
+    out: fp32 [64, 768] ROW_MAJOR DRAM (rows 32.. = per-worker wall-clock ticks). cores: worker_cores() output."""
     tb = L.tile_bytes(fmt)
     wdt = ttnn.bfloat8_b if fmt == "bfp8" else ttnn.bfloat4_b
     U = L.UNITS_PER_BANK // len(cores[0])
@@ -63,10 +63,12 @@ def build_program(w, route, x, out, cores, fmt="bfp8", ne=10, noc=ttnn.NOC.NOC_0
             ttnn.CBFormatDescriptor(buffer_index=CB_ROUTE, data_format=ttnn.uint32, page_size=128)]),
         cb(CB_A, ttnn.bfloat16, 64, 2 * U, t1x32),
         cb(CB_Y, ttnn.float32, 128, L.K_TILES, t1x32),
+        ttnn.CBDescriptor(total_size=64, core_ranges=crs, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=CB_TS, data_format=ttnn.uint32, page_size=64)]),
     ]
     pkt_tiles = 12 if fmt == "bfp8" else 24
-    reader_ct = [CB_X, CB_W, CB_ROUTE, tb, pkt_tiles, cb_w_tiles, ne, U]
-    writer_ct = [CB_Y]
+    reader_ct = [CB_X, CB_W, CB_ROUTE, tb, pkt_tiles, cb_w_tiles, ne, U, CB_TS]
+    writer_ct = [CB_Y, CB_TS]
     compute_ct = [CB_X, CB_W, CB_ROUTE, CB_A, CB_Y, ne, U]
     rr, wr, cr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for i, (b, j, c) in enumerate(flat):
