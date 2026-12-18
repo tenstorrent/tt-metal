@@ -228,3 +228,55 @@ Redesign bounds:
    MoE xm at ~31 instead of 42.
 2. dp independent of r (dp = r * (x.nw).wd per row), and ss sent together with dp: one cross-chip hop instead of 2.
    MoE xm at ~25 us.
+
+## x-first read and resident HC blob (job 10)
+
+**x-first (`GDN_X_FIRST` / `MOE_X_FIRST`, default 0).**
+- What it does: the HC cores read x, tell the hub, and the hub releases the 4.7 MB weight reads once all 64 x are in.
+- Outputs are bit-identical, but it makes nothing faster. GO waits for the HC weights, and those now start one hub round trip later:
+  - MoE B=1: GO 16.4 -> 18.1 us, xm 41.5 -> 43.0 us.
+  - GDN B=1: bin sent 63.0k -> 65.9k ticks.
+- Why: x was never on the critical path. In an isolated MoE program the last x lands at 11.2 us and the weights at 15.2 us.
+- Kept off; with the resident blob it does not matter anyway.
+
+**Resident HC blob (`QWEN4_HC_RES`, default 1; gdn_layer.py `res_place`, `link_resident`, `link_decoder`).**
+- No persistent L1 tensor is used. The L1 allocator is lockstep, so a 74 KB tensor would cost 74 KB on every core, and GDN cores have 18 KB free.
+- Instead every HC-mix program places its wd/wu CBs at one fixed CB-region offset on the HC cores:
+  - wd at `RES_OFF = 0x12F6C0` (36 bfp8 tiles), wu right after it (32 tiles). They end 32 KB under the lowest L1 buffer; check_l1 asserts this per program.
+  - A pad CB fills the space below; its last 64 B hold a tag.
+  - GDN places `act` first, so that no PROJ+GDN CB lands on the HC cores above the HC stack.
+- Refill and consume protocol (HC NCRISC):
+  1. TRISC pops wd/wu after use. That pop is what frees the region.
+  2. A linked program then reserves wd/wu again and reads the successor's blob (same p0 pages) into the region:
+     - GDN: after its projection and out-proj weights are in (~62 us at B=1).
+     - MoE: after its mix (`MOE_RES_AT=0`).
+  3. Before exiting, it waits on a read barrier on both NOCs and writes the successor's tag.
+  4. The successor uses the region only if the tag equals its own. It clears the tag either way.
+- Why this is correct without special cases:
+  - Layer 0, the first program after host work, and a program whose predecessor did not run all miss and read DRAM.
+  - The tag is cleared on every read, so a tag left from an earlier run cannot match. Tags are also salted per process.
+- One rule: link only programs that run back to back with nothing else on the HC cores between them.
+  - `link_decoder` links adjacent programs within each trace and cuts at PLE, LM head and any program without support. QSA is not linked until it adopts the protocol.
+  - `tests/run_res.py` runs a decoder script with the links in place; tt/fused/decoder.py does not call link_decoder yet.
+
+**Unit results (layer self-linked, RES_SELF=1).** 64/64 hits on both chips. Outputs (hout, S, conv state) are bit-identical to RES=0 for MoE B=1/32 and GDN B=1/17/32, EMB=1 and MASK=1.
+
+| | RES=0 | RES=1 |
+|---|---|---|
+| MoE B=1: HC weights in | 15.4 us | 5.8 us |
+| MoE B=1: GO | 16.5 us | 6.9 us |
+| MoE B=1: r mcast | 18.8 us | 11.6-15.3 us |
+| MoE B=1: h | 31.2 us | 23.6-27.2 us |
+| MoE B=1: xm mcast | 41.8 us | 34.0-39.3 us |
+| MoE B=1: end (refill after mix) | 96.8 us | 93.6 us |
+| MoE B=1: end (`MOE_RES_AT=1`, refill after the partials) | | 102.7 us (the refill lands on the tail) |
+| MoE B=32: end | 627.7 us | 618.5 us |
+| GDN B=1: HC weights | 26.4k ticks | 7.8k ticks |
+| GDN B=1: bin sent | 63.0k ticks | 59.1k ticks |
+| GDN B=1: xf | 89.0k ticks | 84.5k ticks |
+| GDN B=1: end | 168.0k ticks | 159.8k ticks (-6 us) |
+
+**Why the gain is smaller than the step A bound.**
+- The chain after GO did not move up by the 10 us GO gained. The hub's r computation is done at 10.0 us, but its 4-tile r multicast to the 66 HC-rect cores now takes 1.6-5.3 us instead of 1.6 us, because it overlaps the bulk expert-weight stream that GO started.
+- The later legs, dp -> reducers -> h -> bin -> xm, are unchanged at ~23 us.
+- In GDN, xf is still bound by the projection weight stream: 17.9 MB from GO to ~62 us is ~320 GB/s, not the 500 GB/s floor.
