@@ -170,6 +170,7 @@ def _fresh_device_mesh(
     *,
     what: str,
     require_mgd: bool = False,
+    num_command_queues: int = 1,
 ) -> Iterator["ttml.Mesh"]:
     """Open a ``shape`` mesh on a new ``MetalEnv``, which is released on exit along with the MGD path.
 
@@ -199,7 +200,10 @@ def _fresh_device_mesh(
             # A MetalEnv reads TT_MESH_GRAPH_DESC_PATH only when it is created, and the
             # host-size check above has already created one.
             _release_metal_env()
-            ttml.open_device_mesh(ttml.Mesh(tuple(shape), tuple(axis_names)) if axis_names else tuple(shape))
+            ttml.open_device_mesh(
+                ttml.Mesh(tuple(shape), tuple(axis_names)) if axis_names else tuple(shape),
+                num_command_queues=num_command_queues,
+            )
             yield ttml.mesh()
         except BaseException:
             _release_metal_env_quietly()

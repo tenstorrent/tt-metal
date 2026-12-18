@@ -8,6 +8,9 @@ Metal runs programs on different sub-devices at the same time and doesn't order 
 same as if they ran in order. Before each program, it makes the queue wait for another sub-device's work only if the
 two could conflict: one writes memory the other reads or writes, or both use the fabric. Everything else overlaps.
 
+The sub-devices share one command queue unless the split is loaded with one for each (see
+[A queue per sub-device](#a-queue-per-sub-device)).
+
 ## Loading a split
 
 ```python
@@ -50,12 +53,12 @@ with ttml.core.sub_device(1):
 }
 ```
 
-`ttml.core.sub_device` takes a number or the `ttnn.SubDeviceId` that `current_sub_device` returns. Scopes nest, the
-innermost one wins, and they close innermost first. Closing one while a scope opened after it is still open raises,
-unless an exception is already leaving the scope, and the split then refuses work and new scopes until it is unloaded.
-A scope affects only work issued while it is open, so a backward pass runs entirely on the sub-device that is current
-when `backward()` is called, even if its forward pass used several. To run it where the forward pass ran, open the same
-scope around `backward()`.
+`ttml.core.sub_device` takes a number or the `ttnn.SubDeviceId` that `current_sub_device` returns. With a queue per
+sub-device, a scope also selects its sub-device's command queue. Scopes nest, the innermost one wins, and they close
+innermost first. Closing one while a scope opened after it is still open raises, unless an exception is already leaving
+the scope, and the split then refuses work and new scopes until it is unloaded. A scope affects only work issued while
+it is open, so a backward pass runs entirely on the sub-device that is current when `backward()` is called, even if its
+forward pass used several. To run it where the forward pass ran, open the same scope around `backward()`.
 
 ## Telling ops where to run
 
@@ -128,16 +131,68 @@ These keep overlap down:
   gets it waits for that work. To avoid the wait, keep such tensors alive until the queue waits for that sub-device
   anyway. The split forgets what a sub-device's work touched only when the queue waits for it, or at
   `SubDeviceSplit::synchronize` in C++, which waits for the whole device.
-- **A program's first run** waits for every sub-device, because Metal uploads its binaries with a host transfer.
-  Loading clears the program cache, so run a step once before timing one.
+- **A program's first run** waits for every sub-device on a shared queue, because Metal uploads its binaries with a
+  host transfer. Loading clears the program cache, so run a step once before timing one.
 - **Tensors in interleaved L1** span every core, so ops that use them wait for the other sub-devices.
 - **Collectives take turns,** since they would share the fabric.
 
-Work that depends both ways gets almost no overlap on one queue: for example, FSDP gathering the next block's
-weights into memory the block before last read. A later version gives each sub-device its own command queue for
-that, so it will need the device opened with `num_command_queues=2`.
-
 The checks add host time: on Blackhole, about 8 µs per add and 17 µs per matmul on 10x10 cores.
+
+## A queue per sub-device
+
+A queue dispatches in order, and a sub-device runs one program at a time, so on one queue a program for a busy
+sub-device holds back every command behind it. Work on two sub-devices then overlaps only when it is issued
+interleaved, like the example above. A burst of gathers followed by a burst of matmuls runs one after the other, and so
+does most of FSDP's pattern of gathering the next block's weights before computing the current block.
+
+Load the split with a command queue for each sub-device to overlap such stretches:
+
+```python
+ttml.open_device_mesh((1, 2), num_command_queues=2)
+...
+ctx.load_sub_devices(cores, queues=ttml.core.SubDeviceQueues.ONE_PER_SUB_DEVICE)
+```
+
+In C++, pass `ttml::core::SubDeviceQueues::OnePerSubDevice` to `load_sub_devices`. Sub-device i then runs on command
+queue i, so the device needs a queue for each sub-device, and Metal has at most two. A scope selects its sub-device's
+queue for the thread, so TTNN ops and host transfers that name no queue use it. Work outside scopes runs on sub-device 0
+and queue 0, so the split loads only from queue 0.
+
+The split orders the queues with events. When the thread switches away from a sub-device, the split records an event
+on that sub-device's queue, marking where the work issued to it so far ends. A program that conflicts with that work
+makes its own queue wait for the event, and so for nothing the other sub-device was given later. On a shared queue, a
+wait covers all the work issued to the other sub-device so far, which is why prefetching doesn't overlap there.
+
+A host transfer on one queue doesn't wait for another queue's work, so the split orders TTNN's host transfers as it
+orders programs: a read of what the other sub-device wrote waits for it, and so does a write to memory the other
+sub-device still uses, including the binaries Metal uploads for a program's first run. A transfer counts as work of the
+sub-device whose queue it runs on, so `ttnn.from_torch(..., cq_id=1)` is ordered as sub-device 1's work.
+
+The split recognizes host transfers by the TTNN functions that make them: `to_device` and `cpu` (behind
+`ttnn.from_torch`, `ttnn.to_torch` and `Tensor.to`), `copy_to_device` and `copy_to_host` (behind
+`ttnn.copy_host_to_device_tensor` and `ttnn.copy_device_to_host_tensor`). A transfer made any other way, such as a
+write straight through Metal's command queue or an experimental TTNN write, isn't ordered.
+
+The same work as above, with `x`, `a` and `b` as there, on a Blackhole 1x2 mesh:
+
+| | One queue | A queue per sub-device | No split |
+| --- | --- | --- | --- |
+| 8 gathers beside 16 matmuls, interleaved | 1.42 ms | 1.55 ms | 2.10 ms |
+| 16 matmuls in a chain, each output gathered | 1.89 ms | 1.78 ms | 2.18 ms |
+| 8 gathers, then 16 matmuls | 2.02 ms | 1.68 ms | 2.11 ms |
+| 8 blocks, each block's gather issued a block ahead | 2.11 ms | 1.98 ms | 2.42 ms |
+
+A queue per sub-device costs some of what it gains:
+
+- **The device's second queue** makes all work 1 to 4 % slower, with or without a split. The one-queue column was
+  measured on a device opened with one queue.
+- **Each switch of sub-device** records an event on the queue left behind. Metal stops that queue's prefetcher until
+  its work so far is done, so the queue's next program isn't fetched while the current one runs: about 5 µs per
+  switch. Interleaved work pays this without gaining anything.
+- **Memory bandwidth** is shared: in the burst above, the gathers alone take 1.05 ms and the matmuls 1.16 ms, but
+  together 1.68 ms.
+
+So use one queue for work that is interleaved anyway, and a queue each for longer stretches.
 
 ## What a split refuses
 
@@ -154,18 +209,21 @@ the other manager's.
 
 With more than one sub-device, the split also refuses work that would escape its waits:
 
-- programs on a command queue other than the one the split was loaded on, since the waits hold back only that queue;
+- programs on a command queue other than their sub-device's: on a shared queue, the one the split was loaded on, since
+  the waits hold back only that queue, and with a queue per sub-device, queue i for sub-device i;
 - programs captured into a trace or a command list, since a replay runs its programs without the split seeing them;
-- programs issued while the stall group leaves out a sub-device. Host transfers wait for a sub-device's work only
-  through the stall group, and the split sees only programs, so it can't catch a transfer issued in between: keep the
-  default stall group while a split is loaded. `reset_sub_device_stall_group` restores it.
+- programs and host transfers issued while the stall group leaves out a sub-device. A host transfer waits for its own
+  queue's work only through the stall group, and on a shared queue the split orders only programs, so it can't catch
+  a transfer issued in between: keep the default stall group while a split is loaded. `reset_sub_device_stall_group`
+  restores it.
 
 ## Threads
 
 The split belongs to the thread that loaded it: only that thread can open and close scopes or ask where its work runs.
-Closing a scope on another thread fails the split, as closing one out of order does. Work from other threads or outside
-TTNN ops (such as socket services and command-list replays) isn't checked or ordered, and can race the loading thread's
-work.
+Closing a scope on another thread fails the split, as closing one out of order does. With a queue per sub-device, the
+scope's queue then stays selected on the loading thread until that thread unloads the split. Work from other threads
+or outside TTNN ops (such as socket services and command-list replays) isn't checked or ordered, and can race the
+loading thread's work.
 
 Another thread may unload the split or close the device, but only while the loading thread makes no ttml or TTNN
 calls.

@@ -6,9 +6,12 @@
 
 #include <atomic>
 #include <cstddef>
+#include <deque>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <tt-metalium/execution/mesh_event.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <ttnn/common/queue_id.hpp>
@@ -38,30 +41,48 @@ namespace detail {
 class LaunchGuard;
 }  // namespace detail
 
+// The command queues a split's sub-devices run on.
+enum class SubDeviceQueues {
+    // All on the queue of the thread that loads the split. A queue dispatches in order and a sub-device runs one
+    // program at a time, so a program for a busy sub-device holds back every command behind it: work on different
+    // sub-devices overlaps when it is issued interleaved, such as adjacent ops.
+    Shared,
+    // Sub-device i on command queue i. A busy sub-device holds back only its own queue, so a stretch of work on one
+    // overlaps a stretch on another. Needs a device with a command queue for each sub-device.
+    OnePerSubDevice,
+};
+
 // Splits ttml's device into Metal sub-devices, each a set of Tensix cores, so that work on one can overlap work on
 // another. AutoContext owns the split: load_sub_devices makes it, and unload_sub_devices or close_device ends it.
 //
 // The thread that loads the split issues each op to one sub-device: the one its innermost SubDeviceScope names, or
-// sub-device 0. Ops learn where to run from current_cores(), current_sub_device() and current_grid_size().
+// sub-device 0. Ops learn where to run from current_cores(), current_sub_device() and current_grid_size(). With a
+// queue per sub-device, a scope also selects its sub-device's queue for the thread.
 //
 // Just before each TTNN program from that thread is enqueued, the split checks it:
 //  - Its kernels must run on the current sub-device's Tensix cores. Otherwise it is refused.
 //  - A program on another device that shares the split's chips, such as a submesh, is refused: Metal hands the chips'
 //    command queues between the two only when they quiesce, which it refuses while sub-devices are loaded.
-//  - Metal doesn't order programs on different sub-devices, so the split makes the queue wait for another sub-device's
-//    work when the program conflicts with it: one writes memory the other reads or writes, or both use the fabric.
-//    See DeviceFootprint.
+//  - Metal doesn't order work on different sub-devices, so the split makes the program wait for another sub-device's
+//    work when the two conflict: one writes memory the other reads or writes, or both use the fabric. See
+//    DeviceFootprint. On a shared queue, the queue waits until that sub-device's work so far is done. With a queue per
+//    sub-device, an event recorded on the other queue marks where the work the program needs ends, and the program's
+//    queue waits for it.
 //
 // The split knows what the programs of a few TTNN ops touch. Any other op waits for all work on the other sub-devices,
-// and their later work waits for it.
+// and their later work waits for it. With a queue per sub-device, host transfers through TTNN are ordered the same
+// way, since a transfer on one queue doesn't wait for another queue's work: a transfer counts as work of the
+// sub-device whose queue it runs on.
 //
 // With more than one sub-device, the split refuses work that would escape its waits:
-//  - programs on a command queue other than the one it was loaded on, since the waits hold back only that queue;
+//  - programs on a command queue other than their sub-device's: the loading thread's queue when the queue is shared;
 //  - captures into a trace or command list, since a replay runs its programs without the split seeing them;
-//  - programs issued while the stall group leaves out a sub-device, since host transfers wait for a sub-device's work
-//    only through the stall group. The split sees only programs, so it can't catch a transfer issued in between.
+//  - programs issued while the stall group leaves out a sub-device, since a host transfer waits for its own queue's
+//    work only through the stall group.
 //
-// Work from other threads or outside TTNN ops (such as command-list replays) isn't checked or ordered.
+// Work from other threads or outside TTNN (such as command-list replays) isn't checked or ordered, and neither, with a
+// queue per sub-device, are host transfers made through other functions than to_device, cpu, copy_to_device and
+// copy_to_host.
 // tt-train/docs/SUB_DEVICES.md shows how to use a split.
 class SubDeviceSplit {
 public:
@@ -81,7 +102,10 @@ public:
     [[nodiscard]] std::size_t open_scopes() const;
     // The device's Tensix grid, which interleaved L1 buffers span.
     [[nodiscard]] const tt::tt_metal::CoreRangeSet& grid() const;
-    // How many times the split has made the queue wait for other sub-devices.
+    [[nodiscard]] SubDeviceQueues queues() const;
+    // The command queue the work on `sub_device` runs on.
+    [[nodiscard]] ttnn::QueueId queue(tt::tt_metal::SubDeviceId sub_device) const;
+    // How many times the split has made work wait for other sub-devices.
     [[nodiscard]] std::size_t waits() const;
 
     // Whether the calling thread loaded the split, and the split is still loaded.
@@ -100,8 +124,12 @@ private:
     // Waits for the device to finish, then loads one sub-device per core set. With more than one, the sets must cover
     // every Tensix core. Only one split can be loaded at a time, only over the default sub-device manager, and only
     // while the device holds no traces or command lists: loading clears the program cache, which frees the kernels a
-    // trace replays, and Metal counts command lists with traces.
-    SubDeviceSplit(tt::tt_metal::distributed::MeshDevice& device, std::vector<tt::tt_metal::CoreRangeSet> cores);
+    // trace replays, and Metal counts command lists with traces. With a queue per sub-device, the loading thread must
+    // be on queue 0, sub-device 0's.
+    SubDeviceSplit(
+        tt::tt_metal::distributed::MeshDevice& device,
+        std::vector<tt::tt_metal::CoreRangeSet> cores,
+        SubDeviceQueues queues);
 
     // Waits for the device to finish, then gives it back its whole grid. Does nothing once the split is unloaded.
     // Throws only if the split stays loaded, as when Metal refuses to change sub-device managers.
@@ -118,6 +146,32 @@ private:
     // Called just before a program of `operation` is enqueued on `device`, another device than the split's. Throws if
     // the two share chips.
     void admit_elsewhere(const tt::tt_metal::IDevice& device, std::string_view operation) const;
+    // Called when `operation`, a host transfer, starts, where the split orders transfers. `queue` is the queue it
+    // names, if any: otherwise it runs on the thread's. Returns the sub-device whose queue that is. Throws if the
+    // transfer would escape the split's waits.
+    [[nodiscard]] tt::tt_metal::SubDeviceId check_transfer(
+        std::string_view operation, std::optional<ttnn::QueueId> queue);
+    // Called just before a host transfer on `sub_device`'s queue is enqueued: makes it wait for the work it conflicts
+    // with.
+    void order_transfer(tt::tt_metal::SubDeviceId sub_device, const DeviceFootprint& footprint);
+    // Whether the split orders host transfers: with a queue per sub-device and more than one sub-device.
+    [[nodiscard]] bool orders_transfers() const {
+        return m_queue_mode == SubDeviceQueues::OnePerSubDevice && m_cores.size() > 1U;
+    }
+
+    // Throws unless the work on `sub_device` may be issued to `queue`.
+    void check_queue(std::string_view operation, ttnn::QueueId queue, tt::tt_metal::SubDeviceId sub_device) const;
+    // Throws if the stall group leaves out one of the split's sub-devices.
+    void check_stall_group() const;
+    // Makes work on `current` that touches `footprint` wait for the conflicting work on the other sub-devices, and
+    // counts it as `current`'s.
+    void order(tt::tt_metal::SubDeviceId current, const DeviceFootprint& footprint);
+    // Makes the work on `consumer` wait for `producer`'s work up to the end of the segment `segment` numbers.
+    void wait_for(tt::tt_metal::SubDeviceId consumer, tt::tt_metal::SubDeviceId producer, std::size_t segment);
+    // With a queue per sub-device, ends `sub_device`'s open segment, if it has work, with an event on its queue.
+    void end_segment(tt::tt_metal::SubDeviceId sub_device);
+    // The sub-device the innermost scope names, or sub-device 0, without current_sub_device's checks.
+    [[nodiscard]] tt::tt_metal::SubDeviceId innermost_sub_device() const;
 
     // Throws unless the split is loaded, the calling thread loaded it, and Metal still has its sub-devices loaded.
     void check_thread() const;
@@ -128,10 +182,10 @@ private:
     // Closes `scope`. If a scope opened after it is still open, fails the split and returns why.
     [[nodiscard]] std::optional<std::string> close_scope(const SubDeviceScope& scope);
     // Called when a thread that didn't load the split closes a scope of the split `manager` names. That thread can't
-    // touch the split's scopes, so the scope stays open, and the split fails. Returns why, or nothing if that split is
-    // no longer loaded.
+    // touch the split's scopes, so the scope stays open, and the split fails. `selected_queue` says whether the scope
+    // selected a queue on the loading thread. Returns why, or nothing if that split is no longer loaded.
     [[nodiscard]] static std::optional<std::string> fail_scope_closed_elsewhere(
-        tt::tt_metal::SubDeviceManagerId manager);
+        tt::tt_metal::SubDeviceManagerId manager, bool selected_queue);
     // Takes the split out of the registry that ttml's hooks read, if it is there. Needs g_load_mutex held.
     void unpublish();
 
@@ -142,10 +196,31 @@ private:
     // The chips of the split's device, sorted.
     std::vector<int> m_chips;
     tt::tt_metal::SubDeviceManagerId m_manager{0};
-    ttnn::QueueId m_queue{0};
-    // What the work issued on each sub-device has touched since the queue last waited for it. Freed memory stays in,
-    // since the allocator may hand it out while that work still uses it.
-    std::vector<DeviceFootprint> m_pending;
+    SubDeviceQueues m_queue_mode = SubDeviceQueues::Shared;
+    // Each sub-device's command queue.
+    std::vector<ttnn::QueueId> m_queues;
+
+    // A stretch of one sub-device's work, in its queue's order, and what it touched. Freed memory stays in, since the
+    // allocator may hand it out while that work still uses it.
+    struct Segment {
+        DeviceFootprint footprint;
+        // With a queue per sub-device, an event recorded on the sub-device's queue after the segment's work. Without
+        // one, the segment is open: work issued on the sub-device joins it.
+        std::optional<tt::tt_metal::distributed::MeshEvent> end;
+    };
+    // The work on one sub-device that some other sub-device's work isn't yet ordered after.
+    struct Stream {
+        std::deque<Segment> segments;
+        // The number of the first segment. Segments are numbered from the load on.
+        std::size_t first = 0;
+        [[nodiscard]] std::size_t end() const {
+            return first + segments.size();
+        }
+    };
+    std::vector<Stream> m_streams;
+    // m_ordered_after[consumer][producer]: how many of the producer's segments the consumer's later work is ordered
+    // after.
+    std::vector<std::vector<std::size_t>> m_ordered_after;
     std::size_t m_waits = 0;
     // Open scopes and their sub-devices, innermost last. Only the loading thread opens them.
     std::vector<std::pair<const SubDeviceScope*, tt::tt_metal::SubDeviceId>> m_scopes;
@@ -154,6 +229,9 @@ private:
     // Whether another thread closed one of the split's scopes, which fails the split too. Atomic, since that thread
     // sets it while the loading thread may read it.
     std::atomic<bool> m_scope_closed_elsewhere = false;
+    // How many scopes closed on other threads left their queue selected on the loading thread. Unloading on the
+    // loading thread deselects them.
+    std::atomic<std::size_t> m_queues_left_selected = 0;
     // Whether the split is loaded: from a successful load until unload takes Metal off its sub-devices. Atomic, since
     // any thread may call serves_calling_thread while another unloads.
     std::atomic<bool> m_loaded = false;
@@ -184,6 +262,9 @@ private:
 
     tt::tt_metal::SubDeviceManagerId m_split{0};
     tt::tt_metal::SubDeviceId m_sub_device{0};
+    // The thread that opened the scope, and whether the scope selected a queue for it.
+    std::thread::id m_thread;
+    bool m_selected_queue = false;
     bool m_open = true;
 };
 

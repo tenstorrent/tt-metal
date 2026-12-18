@@ -101,6 +101,16 @@ void py_module_types(nb::module_& m) {
     // TTProfiler binding
     nb::class_<ttml::core::TTProfiler>(m, "TTProfiler");
 
+    // A type, not a function: AutoContext.load_sub_devices, bound before py_module runs, takes it as a default.
+    nb::enum_<ttml::core::SubDeviceQueues>(
+        m,
+        "SubDeviceQueues",
+        "The command queues a split's sub-devices run on: SHARED, the loading thread's queue, where work on different "
+        "sub-devices overlaps when issued interleaved, or ONE_PER_SUB_DEVICE, sub-device i on queue i, where a stretch "
+        "of work on one overlaps a stretch on another.")
+        .value("SHARED", ttml::core::SubDeviceQueues::Shared)
+        .value("ONE_PER_SUB_DEVICE", ttml::core::SubDeviceQueues::OnePerSubDevice);
+
     nb::class_<SubDeviceScopeContext>(m, "SubDeviceScope")
         .def(
             "__enter__",
@@ -231,7 +241,8 @@ void py_module(nb::module_& m) {
         [](tt::tt_metal::SubDeviceId sub_device) { return SubDeviceScopeContext(sub_device); },
         nb::arg("sub_device"),
         "A context manager that runs this thread's work on a sub-device of the loaded split, given as a "
-        "ttnn.SubDeviceId (as current_sub_device returns it) or a number. Scopes nest, the innermost one wins, and "
+        "ttnn.SubDeviceId (as current_sub_device returns it) or a number, and with a queue per sub-device on its "
+        "command queue. Scopes nest, the innermost one wins, and "
         "they close innermost first, on the loading thread: closing one while a scope opened after it is still open, "
         "or on another thread, raises and fails the split, which then refuses work until it is unloaded.");
     m.def(

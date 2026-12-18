@@ -22,7 +22,8 @@ LAST_COLUMNS = 2
 
 @pytest.fixture(scope="module")
 def device(fresh_device_mesh):
-    with fresh_device_mesh((1, 1), what="a single device"):
+    # Two command queues, for a split with a queue per sub-device.
+    with fresh_device_mesh((1, 1), what="a single device", num_command_queues=2):
         yield ttml.autograd.AutoContext.get_instance().get_device()
 
 
@@ -34,9 +35,9 @@ def _split_off_last_columns(device):
 
 
 @contextlib.contextmanager
-def _split(device):
+def _split(device, queues=ttml.core.SubDeviceQueues.SHARED):
     ctx = ttml.autograd.AutoContext.get_instance()
-    ctx.load_sub_devices(_split_off_last_columns(device))
+    ctx.load_sub_devices(_split_off_last_columns(device), queues=queues)
     try:
         yield
     finally:
@@ -132,3 +133,21 @@ def test_ttnn_ops_from_python_need_the_cores(device, expect_error):
             ttnn.typecast(x, ttnn.DataType.FLOAT32)
         y = ttnn.typecast(x, ttnn.DataType.FLOAT32, sub_core_grids=ttml.core.current_cores(device))
     assert y.dtype == ttnn.DataType.FLOAT32
+
+
+def test_a_queue_per_sub_device(device):
+    # Small whole numbers stay exact in bfloat16.
+    steps = 100
+    ones = ttml.autograd.Tensor.from_numpy(
+        np.ones((1, 1, 1024, 1024), dtype=np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16
+    ).get_value()
+    with _split(device, ttml.core.SubDeviceQueues.ONE_PER_SUB_DEVICE):
+        assert int(ttnn.get_current_command_queue_id_for_thread()) == 0
+        with ttml.core.sub_device(1):
+            assert int(ttnn.get_current_command_queue_id_for_thread()) == 1
+            total = ones
+            for _ in range(steps):
+                total = ttnn.add(total, ones, sub_core_grids=ttml.core.current_cores(device))
+        assert int(ttnn.get_current_command_queue_id_for_thread()) == 0
+        # A read on queue 0 of what sub-device 1 wrote on queue 1 waits for it.
+        assert np.all(ttnn.to_torch(total).float().numpy() == steps + 1)

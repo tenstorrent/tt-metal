@@ -18,11 +18,15 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <ostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/kernel_cores.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/observability/capture_hooks.hpp>
 #include <type_traits>
@@ -187,6 +191,54 @@ std::vector<float> chained(const std::vector<float>& values, int steps) {
     }
     return result;
 }
+
+// A device tensor that `spec` describes, allocated from the top of DRAM, where Metal allocates programs' binaries,
+// instead of from the bottom, where tensors go.
+ttnn::Tensor allocate_at_the_top_of_dram(const tt::tt_metal::TensorSpec& spec, ttnn::distributed::MeshDevice* device) {
+    const tt::tt_metal::distributed::DeviceLocalBufferConfig local{
+        .page_size = spec.compute_page_size_bytes(),
+        .buffer_type = tt::tt_metal::BufferType::DRAM,
+        .bottom_up = false,
+    };
+    const tt::tt_metal::distributed::ReplicatedBufferConfig replicated{.size = spec.compute_packed_buffer_size_bytes()};
+    auto buffer = tt::tt_metal::distributed::MeshBuffer::create(replicated, local, device);
+    return ttnn::Tensor(tt::tt_metal::MeshTensor::from_buffer(std::move(*buffer), spec));
+}
+
+// Records the DRAM bytes, [begin, end) in each bank, of each buffer allocated.
+class DramAllocationRecorder {
+public:
+    DramAllocationRecorder() {
+        tt::tt_metal::GraphTracker::instance().push_processor(m_processor);
+    }
+    ~DramAllocationRecorder() {
+        tt::tt_metal::GraphTracker::instance().pop_processor();
+    }
+    DramAllocationRecorder(const DramAllocationRecorder&) = delete;
+    DramAllocationRecorder& operator=(const DramAllocationRecorder&) = delete;
+    DramAllocationRecorder(DramAllocationRecorder&&) = delete;
+    DramAllocationRecorder& operator=(DramAllocationRecorder&&) = delete;
+
+    [[nodiscard]] bool allocated_within(uint64_t begin, uint64_t end) const {
+        return std::any_of(m_processor->ranges.begin(), m_processor->ranges.end(), [&](const auto& range) {
+            return range.first < end && begin < range.second;
+        });
+    }
+
+private:
+    struct Processor final : tt::tt_metal::IGraphProcessor {
+        bool is_capture_processor() const override {
+            return false;
+        }
+        void track_allocate(const tt::tt_metal::Buffer* buffer) override {
+            if (buffer != nullptr && buffer->buffer_type() == tt::tt_metal::BufferType::DRAM) {
+                ranges.emplace_back(buffer->address(), buffer->address() + buffer->aligned_size_per_bank());
+            }
+        }
+        std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    };
+    std::shared_ptr<Processor> m_processor = std::make_shared<Processor>();
+};
 
 // Records each device operation's name and its tensors' addresses, in the order TTNN lists them.
 class OperationTensorsRecorder {
@@ -483,14 +535,28 @@ TEST_F(SubDeviceSplitTest, OperationsListTheirTensorsInputsFirst) {
 }
 
 // Counts the split's waits for a few patterns of work. Each test starts with nothing pending.
-class SubDeviceOrderTest : public SubDeviceSplitTest {
+namespace ttml::core {
+// For gtest's messages.
+void PrintTo(SubDeviceQueues queues, std::ostream* out) {
+    *out << (queues == SubDeviceQueues::Shared ? "SubDeviceQueues::Shared" : "SubDeviceQueues::OnePerSubDevice");
+}
+}  // namespace ttml::core
+
+std::string queues_name(const ::testing::TestParamInfo<core::SubDeviceQueues>& info) {
+    return info.param == core::SubDeviceQueues::Shared ? "SharedQueue" : "QueuePerSubDevice";
+}
+
+// How a split orders work, with its sub-devices sharing a queue and with a queue for each. The device has two command
+// queues either way.
+class SubDeviceOrderTest : public SharedDeviceTest<2>, public ::testing::WithParamInterface<core::SubDeviceQueues> {
 protected:
     void SetUp() override {
-        SubDeviceSplitTest::SetUp();
+        SharedDeviceTest::SetUp();
+        autograd::ctx().load_sub_devices(m_cores, GetParam());
         m_x = placed_from_vector(counting(m_shape.volume()), m_shape, m_device);
         m_y = placed_from_vector(scaled(counting(m_shape.volume()), 2.0F), m_shape, m_device);
-        // Warm the program cache. A program's first launch uploads its binary with a host transfer, which waits for
-        // every sub-device.
+        // Warm the program cache. A program's first launch uploads its binary with a host transfer, which on a shared
+        // queue waits for every sub-device.
         (void)placed_add(m_x, m_y);
         {
             core::SubDeviceScope scope(SubDeviceId{1});
@@ -511,7 +577,7 @@ protected:
     std::size_t m_waits = 0;
 };
 
-TEST_F(SubDeviceOrderTest, IndependentWorkDoesntWait) {
+TEST_P(SubDeviceOrderTest, IndependentWorkDoesntWait) {
     std::vector<ttnn::Tensor> outputs;
     for (int step = 0; step < 3; ++step) {
         {
@@ -523,7 +589,7 @@ TEST_F(SubDeviceOrderTest, IndependentWorkDoesntWait) {
     EXPECT_EQ(waits(), 0U);
 }
 
-TEST_F(SubDeviceOrderTest, BothSubDevicesMayReadATensorAtOnce) {
+TEST_P(SubDeviceOrderTest, BothSubDevicesMayReadATensorAtOnce) {
     ttnn::Tensor on_last_columns;
     {
         core::SubDeviceScope scope(SubDeviceId{1});
@@ -533,7 +599,7 @@ TEST_F(SubDeviceOrderTest, BothSubDevicesMayReadATensorAtOnce) {
     EXPECT_EQ(waits(), 0U);
 }
 
-TEST_F(SubDeviceOrderTest, AReadOfWhatTheOtherSubDeviceWritesWaits) {
+TEST_P(SubDeviceOrderTest, AReadOfWhatTheOtherSubDeviceWritesWaits) {
     ttnn::Tensor written;
     {
         core::SubDeviceScope scope(SubDeviceId{1});
@@ -544,7 +610,7 @@ TEST_F(SubDeviceOrderTest, AReadOfWhatTheOtherSubDeviceWritesWaits) {
     EXPECT_EQ(core::to_vector(read), scaled(counting(m_shape.volume()), 5.0F));
 }
 
-TEST_F(SubDeviceOrderTest, AWriteToWhatTheOtherSubDeviceReadsWaits) {
+TEST_P(SubDeviceOrderTest, AWriteToWhatTheOtherSubDeviceReadsWaits) {
     const auto target = placed_add(m_x, m_y);
     autograd::ctx().get_sub_device_split()->synchronize();
     const auto base = split_waits();
@@ -559,7 +625,7 @@ TEST_F(SubDeviceOrderTest, AWriteToWhatTheOtherSubDeviceReadsWaits) {
     EXPECT_EQ(core::to_vector(target), scaled(counting(m_shape.volume()), 2.0F));
 }
 
-TEST_F(SubDeviceOrderTest, AWriteToWhatTheOtherSubDeviceWritesWaits) {
+TEST_P(SubDeviceOrderTest, AWriteToWhatTheOtherSubDeviceWritesWaits) {
     const auto target = placed_add(m_x, m_y);
     autograd::ctx().get_sub_device_split()->synchronize();
     const auto base = split_waits();
@@ -572,7 +638,7 @@ TEST_F(SubDeviceOrderTest, AWriteToWhatTheOtherSubDeviceWritesWaits) {
     EXPECT_EQ(core::to_vector(target), scaled(counting(m_shape.volume()), 2.0F));
 }
 
-TEST_F(SubDeviceOrderTest, MemoryFreedWhileTheOtherSubDeviceReadsItWaits) {
+TEST_P(SubDeviceOrderTest, MemoryFreedWhileTheOtherSubDeviceReadsItWaits) {
     auto read = placed_add(m_x, m_y);
     autograd::ctx().get_sub_device_split()->synchronize();
     const auto base = split_waits();
@@ -589,7 +655,7 @@ TEST_F(SubDeviceOrderTest, MemoryFreedWhileTheOtherSubDeviceReadsItWaits) {
     EXPECT_EQ(split_waits() - base, 1U);
 }
 
-TEST_F(SubDeviceOrderTest, AnOpWithoutAKnownFootprintWaitsBothWays) {
+TEST_P(SubDeviceOrderTest, AnOpWithoutAKnownFootprintWaitsBothWays) {
     ttnn::Tensor on_last_columns;
     {
         core::SubDeviceScope scope(SubDeviceId{1});
@@ -605,7 +671,7 @@ TEST_F(SubDeviceOrderTest, AnOpWithoutAKnownFootprintWaitsBothWays) {
     EXPECT_EQ(waits(), 2U);
 }
 
-TEST_F(SubDeviceOrderTest, AnL1TensorReachesEverySubDevice) {
+TEST_P(SubDeviceOrderTest, AnL1TensorReachesEverySubDevice) {
     // Interleaved L1 spans every core, the other sub-device's included.
     ttnn::Tensor on_last_columns;
     {
@@ -616,7 +682,7 @@ TEST_F(SubDeviceOrderTest, AnL1TensorReachesEverySubDevice) {
     EXPECT_EQ(waits(), 1U);
 }
 
-TEST_F(SubDeviceOrderTest, ARefusedOpLeavesTheOrderAlone) {
+TEST_P(SubDeviceOrderTest, ARefusedOpLeavesTheOrderAlone) {
     ttnn::Tensor on_last_columns;
     {
         core::SubDeviceScope scope(SubDeviceId{1});
@@ -629,7 +695,7 @@ TEST_F(SubDeviceOrderTest, ARefusedOpLeavesTheOrderAlone) {
     EXPECT_EQ(waits(), 0U);
 }
 
-TEST_F(SubDeviceOrderTest, WhereWithAScalarReadsBothTensors) {
+TEST_P(SubDeviceOrderTest, WhereWithAScalarReadsBothTensors) {
     // Unlike other binary ops given a scalar, `where` reads two tensors.
     ttnn::Tensor on_last_columns;
     {
@@ -645,7 +711,7 @@ TEST_F(SubDeviceOrderTest, WhereWithAScalarReadsBothTensors) {
 // Read after write: an op on one sub-device reads the result of a chain of adds on the other, enqueued while the chain
 // still runs. Only the split's wait makes it see the final values. The first attempt doesn't count: first launches
 // wait for every sub-device anyway.
-TEST_F(SubDeviceSplitTest, AnOpReadsWhatTheOtherSubDeviceWrote) {
+TEST_P(SubDeviceOrderTest, AnOpReadsWhatTheOtherSubDeviceWrote) {
     const ttnn::Shape shape({1, 1, 2048, 2048});
     const auto values = counting(shape.volume());
     const auto x = placed_from_vector(values, shape, m_device);
@@ -674,7 +740,7 @@ TEST_F(SubDeviceSplitTest, AnOpReadsWhatTheOtherSubDeviceWrote) {
 // Write after read: a chain on the last columns reads `b`, which is freed as soon as the chain is enqueued. The
 // allocator hands b's memory to the next output, so the op writing it must wait for the chain. As above, the first
 // attempt doesn't count.
-TEST_F(SubDeviceSplitTest, MemoryIsReusedOnlyAfterTheOtherSubDeviceReadIt) {
+TEST_P(SubDeviceOrderTest, MemoryIsReusedOnlyAfterTheOtherSubDeviceReadIt) {
     const ttnn::Shape shape({1, 1, 2048, 2048});
     const auto values = counting(shape.volume());
     constexpr int kSteps = 6;
@@ -702,7 +768,7 @@ TEST_F(SubDeviceSplitTest, MemoryIsReusedOnlyAfterTheOtherSubDeviceReadIt) {
     }
 }
 
-TEST_F(SubDeviceSplitTest, AStallGroupNarrowedToOneSubDeviceIsRefused) {
+TEST_P(SubDeviceOrderTest, AStallGroupNarrowedToOneSubDeviceIsRefused) {
     // Host transfers would no longer wait for the other sub-device.
     const ttnn::Shape shape({1, 1, 64, 64});
     const auto values = counting(shape.volume());
@@ -718,7 +784,7 @@ TEST_F(SubDeviceSplitTest, AStallGroupNarrowedToOneSubDeviceIsRefused) {
 
 // With the stall group narrowed, a plain Synchronize would skip the last columns, and the split would forget their
 // chain while it still reads b.
-TEST_F(SubDeviceSplitTest, SynchronizeWaitsForEverySubDevice) {
+TEST_P(SubDeviceOrderTest, SynchronizeWaitsForEverySubDevice) {
     const ttnn::Shape shape({1, 1, 2048, 2048});
     const auto values = counting(shape.volume());
     constexpr int kSteps = 6;
@@ -739,6 +805,12 @@ TEST_F(SubDeviceSplitTest, SynchronizeWaitsForEverySubDevice) {
         ASSERT_EQ(core::to_vector(c), scaled(values, kSteps + 1.0F)) << "attempt " << attempt;
     }
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    Queues,
+    SubDeviceOrderTest,
+    ::testing::Values(core::SubDeviceQueues::Shared, core::SubDeviceQueues::OnePerSubDevice),
+    queues_name);
 
 TEST_F(SubDeviceSplitTest, LosingTheGraphProcessorIsReported) {
     // GraphTracker::clear removes the split's processor, which is at the bottom, along with the rest. The next split
@@ -944,6 +1016,15 @@ TEST_F(SubDeviceSplitTest, AFailedLoadLeavesNoSplit) {
 }
 
 // A split replaces the device's sub-device manager, so it loads only over the default one.
+TEST_F(SubDeviceSplitTest, AQueuePerSubDeviceNeedsAQueueForEach) {
+    autograd::ctx().unload_sub_devices();
+    EXPECT_THAT(
+        thrown_message([&] { autograd::ctx().load_sub_devices(m_cores, core::SubDeviceQueues::OnePerSubDevice); }),
+        HasSubstr("needs a command queue for each of its 2 sub-devices, but the device has 1"));
+    EXPECT_EQ(autograd::ctx().get_sub_device_split(), nullptr);
+    EXPECT_EQ(m_device->get_active_sub_device_manager_id(), m_device->get_default_sub_device_manager_id());
+}
+
 TEST_F(SubDeviceSplitTest, ASplitLoadsOnlyOverTheDefaultManager) {
     autograd::ctx().unload_sub_devices();
     const auto own = m_device->create_sub_device_manager({tt::tt_metal::SubDevice(std::array{m_cores[0]})}, 0);
@@ -1159,6 +1240,282 @@ TEST_F(SubDeviceSplitTwoQueuesTest, ASplitOrdersTheQueueItWasLoadedOn) {
     }
 }
 
+TEST_F(SubDeviceSplitTwoQueuesTest, AQueuePerSubDeviceLoadsFromQueueZero) {
+    // Work outside scopes runs on sub-device 0, and so on queue 0.
+    const auto queue = ttnn::with_command_queue_id(ttnn::QueueId(1));
+    EXPECT_THAT(
+        thrown_message([&] { autograd::ctx().load_sub_devices(m_cores, core::SubDeviceQueues::OnePerSubDevice); }),
+        HasSubstr("Load the split from queue 0."));
+    EXPECT_EQ(autograd::ctx().get_sub_device_split(), nullptr);
+}
+
+// A split with a queue per sub-device: sub-device i runs on command queue i.
+class SubDeviceQueuePerSubDeviceTest : public SharedDeviceTest<2> {
+protected:
+    void SetUp() override {
+        SharedDeviceTest::SetUp();
+        autograd::ctx().load_sub_devices(m_cores, core::SubDeviceQueues::OnePerSubDevice);
+        m_split = autograd::ctx().get_sub_device_split();
+    }
+
+    // The waits the split adds while `work` runs.
+    [[nodiscard]] std::size_t waits_during(const std::function<void()>& work) const {
+        const std::size_t before = m_split->waits();
+        work();
+        return m_split->waits() - before;
+    }
+
+    core::SubDeviceSplit* m_split = nullptr;
+};
+
+namespace {
+
+// A host transfer reaches its data some 10 to 100 ms after it is issued, so a chain that a transfer races is long, and
+// runs on two columns of its sub-device either way. Adding one to small whole numbers 240 times keeps them exact in
+// bfloat16.
+constexpr int kTransferSteps = 240;
+
+std::vector<float> plus(const std::vector<float>& values, float addend) {
+    std::vector<float> result(values.size());
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        result[i] = values[i] + addend;
+    }
+    return result;
+}
+
+// The first two columns of the calling thread's sub-device.
+CoreRangeSet first_two_columns(const ttnn::distributed::MeshDevice& device) {
+    const tt::tt_metal::CoreRange box = core::current_cores(device)->bounding_box();
+    return CoreRangeSet(
+        tt::tt_metal::CoreRange(box.start_coord, CoreCoord(box.start_coord.x + kLastColumns - 1U, box.end_coord.y)));
+}
+
+// x + kTransferSteps * b, added up on the first two columns of the calling thread's sub-device.
+ttnn::Tensor long_chain(const ttnn::Tensor& x, const ttnn::Tensor& b) {
+    const CoreRangeSet columns = first_two_columns(*x.device());
+    ttnn::Tensor sum = x;
+    for (int step = 0; step < kTransferSteps; ++step) {
+        sum = ttnn::add(sum, b, std::nullopt, std::nullopt, std::nullopt, {}, {}, {}, std::nullopt, columns);
+    }
+    return sum;
+}
+
+// Keeps the first two columns of the calling thread's sub-device busy as long as long_chain does, writing only
+// `output`, so it frees no memory.
+void keep_busy(const ttnn::Tensor& x, const ttnn::Tensor& output) {
+    const CoreRangeSet columns = first_two_columns(*x.device());
+    for (int step = 0; step < kTransferSteps; ++step) {
+        (void)ttnn::add(x, x, std::nullopt, std::nullopt, output, {}, {}, {}, std::nullopt, columns);
+    }
+}
+
+ttnn::QueueId current_queue() {
+    return ttnn::get_current_command_queue_id_for_thread();
+}
+
+}  // namespace
+
+TEST_F(SubDeviceQueuePerSubDeviceTest, ScopesSelectTheirSubDevicesQueue) {
+    EXPECT_EQ(m_split->queues(), core::SubDeviceQueues::OnePerSubDevice);
+    EXPECT_EQ(m_split->queue(SubDeviceId{0}), ttnn::QueueId(0));
+    EXPECT_EQ(m_split->queue(SubDeviceId{1}), ttnn::QueueId(1));
+    EXPECT_EQ(current_queue(), ttnn::QueueId(0));
+    {
+        core::SubDeviceScope last_columns(SubDeviceId{1});
+        EXPECT_EQ(current_queue(), ttnn::QueueId(1));
+        {
+            core::SubDeviceScope first_columns(SubDeviceId{0});
+            EXPECT_EQ(current_queue(), ttnn::QueueId(0));
+        }
+        EXPECT_EQ(current_queue(), ttnn::QueueId(1));
+    }
+    EXPECT_EQ(current_queue(), ttnn::QueueId(0));
+}
+
+TEST_F(SubDeviceQueuePerSubDeviceTest, AProgramOnAnotherSubDevicesQueueIsRefused) {
+    const ttnn::Shape shape({1, 1, 64, 64});
+    const auto values = counting(shape.volume());
+    const auto a = placed_from_vector(values, shape, m_device);
+    {
+        core::SubDeviceScope scope(SubDeviceId{1});
+        const auto queue = ttnn::with_command_queue_id(ttnn::QueueId(0));
+        EXPECT_THAT(
+            thrown_message([&] { (void)placed_add(a, a); }),
+            HasSubstr("runs on command queue 0, but sub-device 1 runs on queue 1"));
+    }
+    {
+        const auto queue = ttnn::with_command_queue_id(ttnn::QueueId(1));
+        EXPECT_THAT(
+            thrown_message([&] { (void)placed_add(a, a); }),
+            HasSubstr("runs on command queue 1, but sub-device 0 runs on queue 0"));
+    }
+    EXPECT_EQ(core::to_vector(placed_add(a, a)), scaled(values, 2.0F));
+}
+
+// A host transfer waits only for its own queue's work. Here a read on queue 0 of what a chain on the last columns, on
+// queue 1, writes: only the split's wait makes it see the final values.
+TEST_F(SubDeviceQueuePerSubDeviceTest, AHostReadWaitsForTheOtherQueuesWrites) {
+    const ttnn::Shape shape({1, 1, 2048, 2048});
+    const auto values = counting(shape.volume());
+    const auto x = placed_from_vector(values, shape, m_device);
+    const auto one = placed_from_vector(std::vector<float>(shape.volume(), 1.0F), shape, m_device);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        ttnn::Tensor y;
+        {
+            core::SubDeviceScope scope(SubDeviceId{1});
+            y = long_chain(x, one);
+        }
+        std::vector<float> read;
+        EXPECT_EQ(waits_during([&] { read = core::to_vector(y); }), 1U);
+        ASSERT_EQ(read, plus(values, kTransferSteps)) << "attempt " << attempt;
+    }
+}
+
+// A host write on queue 0 over a tensor that a chain on the last columns, on queue 1, still reads.
+TEST_F(SubDeviceQueuePerSubDeviceTest, AHostWriteWaitsForTheOtherQueuesReads) {
+    const ttnn::Shape shape({1, 1, 2048, 2048});
+    const auto values = counting(shape.volume());
+    const std::vector<float> ones(shape.volume(), 1.0F);
+    const std::vector<float> zeros(shape.volume(), 0.0F);
+    const auto x = placed_from_vector(values, shape, m_device);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        auto one = placed_from_vector(ones, shape, m_device);
+        ttnn::Tensor y;
+        {
+            core::SubDeviceScope scope(SubDeviceId{1});
+            y = long_chain(x, one);
+        }
+        const auto host_zeros = ttnn::Tensor::from_vector(zeros, one.tensor_spec());
+        EXPECT_EQ(waits_during([&] { ttnn::copy_to_device(host_zeros, one); }), 1U);
+        ASSERT_EQ(core::to_vector(y), plus(values, kTransferSteps)) << "attempt " << attempt;
+        ASSERT_EQ(core::to_vector(one), zeros) << "attempt " << attempt;
+    }
+}
+
+// An upload on queue 0 into memory freed while a chain on the last columns, on queue 1, still reads it.
+TEST_F(SubDeviceQueuePerSubDeviceTest, AnUploadIntoMemoryTheOtherQueueReadsWaits) {
+    const ttnn::Shape shape({1, 1, 2048, 2048});
+    const auto values = counting(shape.volume());
+    const std::vector<float> ones(shape.volume(), 1.0F);
+    const auto x = placed_from_vector(values, shape, m_device);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        auto one = placed_from_vector(ones, shape, m_device);
+        // As in MemoryIsReusedOnlyAfterTheOtherSubDeviceReadIt: one's memory becomes the first free block once one is
+        // freed.
+        const auto plug = core::from_vector(ones, shape, m_device, ttnn::Layout::ROW_MAJOR);
+        ttnn::Tensor y;
+        {
+            core::SubDeviceScope scope(SubDeviceId{1});
+            y = long_chain(x, one);
+        }
+        const auto freed = address(one);
+        one.deallocate();
+        ttnn::Tensor uploaded;
+        EXPECT_EQ(
+            waits_during([&] { uploaded = core::from_vector(values, shape, m_device, ttnn::Layout::ROW_MAJOR); }), 1U);
+        ASSERT_EQ(address(uploaded), freed) << "The allocator didn't hand the freed memory out again.";
+        ASSERT_EQ(core::to_vector(y), plus(values, kTransferSteps)) << "attempt " << attempt;
+        ASSERT_EQ(core::to_vector(uploaded), values) << "attempt " << attempt;
+    }
+}
+
+// A transfer that names the other queue is that queue's work: reading what its sub-device wrote needs no wait, and
+// work on the first sub-device that conflicts with the transfer waits for it, or it for that work.
+TEST_F(SubDeviceQueuePerSubDeviceTest, ATransferOnTheOtherQueueIsOrderedThere) {
+    const ttnn::Shape shape({1, 1, 2048, 2048});
+    const auto values = counting(shape.volume());
+    const std::vector<float> ones(shape.volume(), 1.0F);
+    const std::vector<float> zeros(shape.volume(), 0.0F);
+    const auto x = placed_from_vector(values, shape, m_device);
+    auto one = placed_from_vector(ones, shape, m_device);
+    ttnn::Tensor y;
+    {
+        core::SubDeviceScope scope(SubDeviceId{1});
+        y = long_chain(x, one);
+    }
+    ttnn::Tensor read;
+    EXPECT_EQ(waits_during([&] { read = y.cpu(/* blocking */ true, ttnn::QueueId(1)); }), 0U);
+    EXPECT_EQ(core::to_vector(read), plus(values, kTransferSteps));
+
+    // Queue 1 writes over what a chain on the first columns reads.
+    const auto z = long_chain(x, one);
+    const auto host_zeros = ttnn::Tensor::from_vector(zeros, one.tensor_spec());
+    EXPECT_EQ(waits_during([&] { ttnn::copy_to_device(host_zeros, one, ttnn::QueueId(1)); }), 1U);
+    EXPECT_EQ(core::to_vector(z), plus(values, kTransferSteps));
+    EXPECT_EQ(core::to_vector(one), zeros);
+
+    // The first columns read a small upload that queue 1 makes behind other work. The upload doesn't wait for room in
+    // the queue, so the host issues it long before it lands.
+    const ttnn::Shape small({1, 1, 64, 64});
+    const auto small_values = plus(counting(small.volume()), 1.0F);
+    // Not small_values: the upload may get this tensor's memory. Adding it builds the add that reads the upload, which
+    // would otherwise take longer than queue 1 needs.
+    const auto stale = placed_from_vector(counting(small.volume()), small, m_device);
+    (void)placed_add(stale, stale);
+    const auto spec = stale.tensor_spec();
+    {
+        core::SubDeviceScope scope(SubDeviceId{1});
+        keep_busy(x, placed_add(x, x));
+    }
+    const auto uploaded =
+        ttnn::Tensor::from_vector(small_values, spec).to_device(m_device, spec.memory_config(), ttnn::QueueId(1));
+    EXPECT_EQ(core::to_vector(placed_add(uploaded, uploaded)), scaled(small_values, 2.0F));
+}
+
+// Metal allocates a program's binaries from the top of DRAM when the program first launches, and writes them from the
+// host on the program's queue. Once DRAM fills up, that may be memory freed while the other queue's work still reads
+// it. Building the program takes longer than the chain runs, so only the wait shows the order.
+TEST_F(SubDeviceQueuePerSubDeviceTest, AProgramsBinariesWaitForTheOtherQueuesReads) {
+    const ttnn::Shape shape({1, 1, 2048, 2048});
+    const auto values = counting(shape.volume());
+    const auto x = placed_from_vector(values, shape, m_device);
+    const auto output = placed_from_vector(values, shape, m_device);
+    constexpr int kSteps = 6;
+    // The chain's binaries go to the top of DRAM before b does.
+    {
+        core::SubDeviceScope scope(SubDeviceId{1});
+        (void)placed_add(x, x);
+    }
+    // Ops the split knows, so only their binaries can make them wait, and which haven't launched since the split
+    // loaded, so each uploads its binaries.
+    const auto cores = core::current_cores(*m_device);
+    const std::array<std::function<void()>, 3> first_launches{
+        [&] { (void)ttnn::subtract(x, x, std::nullopt, std::nullopt, output, {}, {}, {}, std::nullopt, cores); },
+        [&] { (void)ttnn::multiply(x, x, std::nullopt, std::nullopt, output, {}, {}, {}, std::nullopt, cores); },
+        [&] { (void)ttnn::squared_difference(x, x, std::nullopt, std::nullopt, output, {}, {}, {}, cores); },
+    };
+    for (const auto& first_launch : first_launches) {
+        auto b = allocate_at_the_top_of_dram(x.tensor_spec(), m_device);
+        ttnn::copy_to_device(ttnn::Tensor::from_vector(values, x.tensor_spec()), b);
+        ttnn::Tensor c = x;
+        {
+            core::SubDeviceScope scope(SubDeviceId{1});
+            for (int step = 0; step < kSteps; ++step) {
+                c = placed_add(c, b);
+            }
+        }
+        const uint64_t b_begin = address(b);
+        const uint64_t b_end = b_begin + b.buffer()->aligned_size_per_bank();
+        b.deallocate();
+        DramAllocationRecorder allocations;
+        EXPECT_EQ(waits_during(first_launch), 1U);
+        ASSERT_TRUE(allocations.allocated_within(b_begin, b_end)) << "The binaries didn't go to b's memory.";
+        ASSERT_EQ(core::to_vector(c), scaled(values, kSteps + 1.0F));
+    }
+}
+
+TEST_F(SubDeviceQueuePerSubDeviceTest, AScopeClosedOnAnotherThreadLeavesItsQueueSelectedUntilTheUnload) {
+    auto scope = std::make_unique<core::SubDeviceScope>(SubDeviceId{1});
+    EXPECT_EQ(current_queue(), ttnn::QueueId(1));
+    // The scope's destructor logs the failure instead of throwing.
+    std::thread([&] { scope.reset(); }).join();
+    // That thread can't deselect the queue on this one. The failed split refuses work until it is unloaded, which
+    // deselects it.
+    EXPECT_EQ(current_queue(), ttnn::QueueId(1));
+    autograd::ctx().unload_sub_devices();
+    EXPECT_EQ(current_queue(), ttnn::QueueId(0));
+}
+
 // Unoptimized and sanitized builds can't keep the device busy enough for the overlap timings. Sanitized builds define
 // NDEBUG, so they're checked separately.
 #ifndef __has_feature
@@ -1172,14 +1529,29 @@ constexpr bool kTimingsHold = true;
 #endif
 
 // Collectives beside compute on a 1x2 mesh: on each chip, the last two columns gather across the fabric while the rest
-// multiply matrices. The suite keeps one mesh open, and each test loads its own split.
-class Mesh1x2SubDeviceOverlapTest : public test_utils::Mesh1x2SuiteFixture {
+// multiply matrices. The suite keeps one mesh with two command queues open, and each test loads its own split, with
+// its sub-devices sharing a queue or with a queue for each.
+class SubDeviceOverlapTest : public ::testing::TestWithParam<core::SubDeviceQueues> {
 protected:
-    void SetUp() override {
-        Mesh1x2SuiteFixture::SetUp();
-        if (IsSkipped()) {
-            return;
+    static tt::tt_metal::distributed::MeshShape mesh_shape() {
+        return tt::tt_metal::distributed::MeshShape(1, 2);
+    }
+
+    static void SetUpTestSuite() {
+        if (test_utils::system_supports_mesh(mesh_shape())) {
+            ttnn_fixed::distributed::enable_fabric(static_cast<uint32_t>(mesh_shape().mesh_size()));
+            autograd::ctx().open_device(mesh_shape(), {}, /* num_command_queues */ 2);
         }
+    }
+
+    static void TearDownTestSuite() {
+        if (test_utils::system_supports_mesh(mesh_shape())) {
+            autograd::ctx().close_device();
+        }
+    }
+
+    void SetUp() override {
+        SKIP_UNLESS_MESH_SUPPORTED(mesh_shape());
         m_device = &autograd::ctx().get_device();
         // Made before the split is loaded, so the device may tilize them on its whole grid.
         const auto replicate = ttnn::distributed::replicate_tensor_to_mesh_mapper(*m_device);
@@ -1195,7 +1567,7 @@ protected:
     }
 
     void load() {
-        autograd::ctx().load_sub_devices(split_off_last_columns(*m_device));
+        autograd::ctx().load_sub_devices(split_off_last_columns(*m_device), GetParam());
         m_split = autograd::ctx().get_sub_device_split();
     }
 
@@ -1218,10 +1590,23 @@ protected:
         }
     }
 
-    // Makes the queue wait for all the work issued so far on `sub_device`, as a split that knows no footprints would
-    // at every switch of sub-device.
+    // Makes later work on the other sub-device wait for all the work issued so far on `sub_device`, as a split that
+    // knows no footprints would at every switch of sub-device.
     void wait_for(SubDeviceId sub_device) {
-        (void)ttnn::events::record_mesh_event(m_device, ttnn::QueueId(0), {sub_device});
+        if (GetParam() == core::SubDeviceQueues::Shared) {
+            (void)ttnn::events::record_mesh_event(m_device, ttnn::QueueId(0), {sub_device});
+            return;
+        }
+        const auto event = ttnn::events::record_mesh_event(m_device, ttnn::QueueId(*sub_device), {sub_device});
+        ttnn::events::wait_for_mesh_event(ttnn::QueueId(1U - *sub_device), event);
+    }
+
+    [[nodiscard]] static bool queue_per_sub_device() {
+        return GetParam() == core::SubDeviceQueues::OnePerSubDevice;
+    }
+
+    [[nodiscard]] static std::string_view queues_label() {
+        return queue_per_sub_device() ? "a queue per sub-device" : "a shared queue";
     }
 
     // Median wall time of `work` until the device finishes it, after a warm-up run.
@@ -1287,7 +1672,7 @@ protected:
 
 // The gathers touch nothing the matmuls do, so the queue never waits. With a wait at each switch, the results are the
 // same but slower.
-TEST_F(Mesh1x2SubDeviceOverlapTest, GathersOverlapMatmuls) {
+TEST_P(SubDeviceOverlapTest, GathersOverlapMatmuls) {
     constexpr int kGathers = 8;
     constexpr int kMatmulsPerGather = 2;
     const auto work = [&](bool wait_at_each_switch) {
@@ -1325,8 +1710,9 @@ TEST_F(Mesh1x2SubDeviceOverlapTest, GathersOverlapMatmuls) {
     const double serialized_ms = median_milliseconds([&] { return work(true); });
     const double whole_grid_ms = whole_grid_milliseconds([&] { return work(false); });
     fmt::println(
-        "Gathers beside matmuls: {:.2f} ms overlapped, {:.2f} ms with a wait at each switch, {:.2f} ms without a "
-        "split.",
+        "Gathers beside matmuls ({}): {:.2f} ms overlapped, {:.2f} ms with a wait at each switch, {:.2f} ms without "
+        "a split.",
+        queues_label(),
         overlapped_ms,
         serialized_ms,
         whole_grid_ms);
@@ -1335,7 +1721,7 @@ TEST_F(Mesh1x2SubDeviceOverlapTest, GathersOverlapMatmuls) {
 
 // A chain of matmuls whose outputs are gathered as they appear. Each gather reads what the matmul before it wrote, so
 // the queue waits for that matmul, but the next matmul runs while the gather does.
-TEST_F(Mesh1x2SubDeviceOverlapTest, AChainOverlapsTheGathersOfItsOutputs) {
+TEST_P(SubDeviceOverlapTest, AChainOverlapsTheGathersOfItsOutputs) {
     constexpr int kSteps = 16;
     const auto work = [&](bool wait_at_each_switch) {
         std::vector<ttnn::Tensor> outputs;
@@ -1373,16 +1759,123 @@ TEST_F(Mesh1x2SubDeviceOverlapTest, AChainOverlapsTheGathersOfItsOutputs) {
     const double serialized_ms = median_milliseconds([&] { return work(true); });
     const double whole_grid_ms = whole_grid_milliseconds([&] { return work(false); });
     fmt::println(
-        "A chain with its outputs gathered: {:.2f} ms overlapped, {:.2f} ms with a wait at each switch, {:.2f} ms "
-        "without a split.",
+        "A chain with its outputs gathered ({}): {:.2f} ms overlapped, {:.2f} ms with a wait at each switch, {:.2f} "
+        "ms without a split.",
+        queues_label(),
         overlapped_ms,
         serialized_ms,
         whole_grid_ms);
     expect_faster(overlapped_ms, 0.9 * serialized_ms);
 }
 
+// All the gathers, then all the matmuls. On a shared queue, a matmul can't start while the queue waits to launch a
+// gather behind a busy one, so the two overlap only at the edge. With a queue per sub-device, they overlap throughout.
+TEST_P(SubDeviceOverlapTest, ABurstOfGathersOverlapsABurstOfMatmuls) {
+    constexpr int kGathers = 8;
+    constexpr int kMatmuls = 16;
+    const auto work = [&](bool wait_at_each_switch) {
+        std::vector<ttnn::Tensor> outputs;
+        {
+            const auto scope = on_last_columns();
+            for (int gather = 0; gather < kGathers; ++gather) {
+                outputs.push_back(placed_gather(m_x));
+            }
+        }
+        if (wait_at_each_switch) {
+            wait_for(SubDeviceId{1});
+        }
+        for (int matmul = 0; matmul < kMatmuls; ++matmul) {
+            outputs.push_back(placed_matmul(m_a, m_b));
+        }
+        return outputs;
+    };
+    const auto [overlapped, waits] = results([&] { return work(false); });
+    EXPECT_EQ(waits, 0U);
+    const auto [serialized, serialized_waits] = results([&] { return work(true); });
+    ASSERT_EQ(overlapped.size(), serialized.size());
+    for (std::size_t i = 0; i < overlapped.size(); ++i) {
+        EXPECT_TRUE(overlapped[i] == serialized[i]) << "output " << i;
+    }
+
+    const double overlapped_ms = median_milliseconds([&] { return work(false); });
+    const double serialized_ms = median_milliseconds([&] { return work(true); });
+    const double whole_grid_ms = whole_grid_milliseconds([&] { return work(false); });
+    fmt::println(
+        "A burst of gathers, then of matmuls ({}): {:.2f} ms overlapped, {:.2f} ms with a wait at the switch, {:.2f} "
+        "ms without a split.",
+        queues_label(),
+        overlapped_ms,
+        serialized_ms,
+        whole_grid_ms);
+    // The gathers and the matmuls both lean on DRAM, so even with a queue each they take longer together than the
+    // longer of the two alone.
+    if (queue_per_sub_device()) {
+        expect_faster(overlapped_ms, 0.9 * serialized_ms);
+    }
+}
+
+// As FSDP prefetches weights: block i + 1's gather is issued before block i computes, and block i reads what its own
+// gather wrote. Its matmul must wait for that gather but not for the next one. A shared queue can only wait for all the
+// gathers issued so far, which serializes them with the blocks. With a queue per sub-device, each gather's work ends
+// with an event when the thread switches away, and block i waits for gather i's.
+TEST_P(SubDeviceOverlapTest, PrefetchedGathersOverlapTheBlocksBeforeThem) {
+    constexpr int kBlocks = 8;
+    const auto work = [&](bool wait_at_each_switch) {
+        std::vector<ttnn::Tensor> gathered(kBlocks);
+        const auto gather = [&](int block) {
+            const auto scope = on_last_columns();
+            gathered[block] = placed_gather(m_x);
+        };
+        std::vector<ttnn::Tensor> outputs;
+        gather(0);
+        for (int block = 0; block < kBlocks; ++block) {
+            if (block + 1 < kBlocks) {
+                gather(block + 1);
+            }
+            if (wait_at_each_switch) {
+                wait_for(SubDeviceId{1});
+            }
+            outputs.push_back(placed_matmul(m_a, gathered[block]));
+            outputs.push_back(placed_matmul(m_a, m_b));
+            if (wait_at_each_switch) {
+                wait_for(SubDeviceId{0});
+            }
+        }
+        outputs.insert(outputs.end(), gathered.begin(), gathered.end());
+        return outputs;
+    };
+    const auto [overlapped, waits] = results([&] { return work(false); });
+    // On a shared queue, block i's wait covers gather i + 1 too, so block i + 1 doesn't wait.
+    EXPECT_EQ(waits, static_cast<std::size_t>(queue_per_sub_device() ? kBlocks : kBlocks / 2));
+    const auto [serialized, serialized_waits] = results([&] { return work(true); });
+    ASSERT_EQ(overlapped.size(), serialized.size());
+    for (std::size_t i = 0; i < overlapped.size(); ++i) {
+        EXPECT_TRUE(overlapped[i] == serialized[i]) << "output " << i;
+    }
+    const auto expected = x_gathered();
+    for (std::size_t block = 0; block < static_cast<std::size_t>(kBlocks); ++block) {
+        for (const auto& piece : overlapped[2 * kBlocks + block]) {
+            EXPECT_TRUE(piece == expected) << "block " << block;
+        }
+    }
+
+    const double overlapped_ms = median_milliseconds([&] { return work(false); });
+    const double serialized_ms = median_milliseconds([&] { return work(true); });
+    const double whole_grid_ms = whole_grid_milliseconds([&] { return work(false); });
+    fmt::println(
+        "Gathers prefetched a block ahead ({}): {:.2f} ms overlapped, {:.2f} ms with a wait at each switch, {:.2f} ms "
+        "without a split.",
+        queues_label(),
+        overlapped_ms,
+        serialized_ms,
+        whole_grid_ms);
+    if (queue_per_sub_device()) {
+        expect_faster(overlapped_ms, 0.85 * serialized_ms);
+    }
+}
+
 // As OperationsListTheirTensorsInputsFirst, for all_gather.
-TEST_F(Mesh1x2SubDeviceOverlapTest, GathersListTheirTensorsInputsFirst) {
+TEST_P(SubDeviceOverlapTest, GathersListTheirTensorsInputsFirst) {
     core::SubDeviceScope scope(SubDeviceId{1});
     const auto output = placed_gather(m_x);
     OperationTensorsRecorder recorder;
@@ -1404,7 +1897,7 @@ TEST_F(Mesh1x2SubDeviceOverlapTest, GathersListTheirTensorsInputsFirst) {
 }
 
 // Collectives on different sub-devices would share the fabric, so the second waits for the first.
-TEST_F(Mesh1x2SubDeviceOverlapTest, CollectivesTakeTurns) {
+TEST_P(SubDeviceOverlapTest, CollectivesTakeTurns) {
     ttnn::Tensor on_last_columns;
     {
         core::SubDeviceScope scope(SubDeviceId{1});
@@ -1420,3 +1913,10 @@ TEST_F(Mesh1x2SubDeviceOverlapTest, CollectivesTakeTurns) {
         }
     }
 }
+
+// The 1x2 mesh jobs select suites named Mesh1x2*.
+INSTANTIATE_TEST_SUITE_P(
+    Mesh1x2,
+    SubDeviceOverlapTest,
+    ::testing::Values(core::SubDeviceQueues::Shared, core::SubDeviceQueues::OnePerSubDevice),
+    queues_name);

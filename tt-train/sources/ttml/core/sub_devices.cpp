@@ -96,6 +96,12 @@ struct Frame {
     // For error messages.
     std::string name;
     bool device_operation = false;
+    // For a host transfer on the split's device: the sub-device whose queue it runs on.
+    std::optional<SubDeviceId> transfer;
+    // Where the split orders host transfers: the sub-device whose queue writes the buffers the function allocates from
+    // the host. Tensor::to_device writes what it allocates, and so does Metal for a program's binaries once the split
+    // admits the program.
+    std::optional<SubDeviceId> writes_allocations_on;
     // Set for ops known_op recognizes: their tensors, the fabric if they use it, and the buffers allocated while they
     // launch.
     std::optional<DeviceFootprint> footprint;
@@ -208,6 +214,97 @@ DeviceFootprint tensors_footprint(const Tensors& all, const KnownOp& op, const S
     return footprint;
 }
 
+// A host transfer through TTNN, which all go through the functions host_transfer knows: what it touches on the device,
+// and the queue it names, if any. Without one, it runs on the thread's queue.
+struct HostTransfer {
+    DeviceFootprint footprint;
+    std::optional<ttnn::QueueId> queue;
+    // Tensor::to_device writes the buffers it allocates, which aren't known until it allocates them.
+    bool writes_allocations = false;
+};
+
+const ttnn::Tensor* tensor_argument(const tt::tt_metal::TrackedArgument& argument) {
+    if (const auto* tensor = std::any_cast<std::reference_wrapper<const ttnn::Tensor>>(&argument.value)) {
+        return &tensor->get();
+    }
+    if (const auto* tensor = std::any_cast<std::reference_wrapper<ttnn::Tensor>>(&argument.value)) {
+        return &tensor->get();
+    }
+    return nullptr;
+}
+
+// Reads a queue argument, a command queue or an optional queue id, into `queue`. False if it is neither.
+bool read_queue(const tt::tt_metal::TrackedArgument& argument, std::optional<ttnn::QueueId>& queue) {
+    using tt::tt_metal::distributed::MeshCommandQueue;
+    if (const auto* cq = std::any_cast<std::reference_wrapper<MeshCommandQueue>>(&argument.value)) {
+        queue = ttnn::QueueId(static_cast<uint8_t>(cq->get().id()));
+        return true;
+    }
+    if (const auto* id = std::any_cast<std::reference_wrapper<std::optional<ttnn::QueueId>>>(&argument.value)) {
+        queue = id->get();
+        return true;
+    }
+    if (const auto* id = std::any_cast<std::reference_wrapper<const std::optional<ttnn::QueueId>>>(&argument.value)) {
+        queue = id->get();
+        return true;
+    }
+    return false;
+}
+
+// The transfer `function` makes, or nothing if it isn't one of TTNN's host transfers or moves another device's
+// tensor. Arguments of a shape it doesn't expect, as when TTNN changes a function, make it touch everything.
+std::optional<HostTransfer> host_transfer(
+    std::string_view function, std::span<tt::tt_metal::TrackedArgument> arguments, const SubDeviceSplit& split) {
+    // Where the transferred tensor and the queue are among the arguments, and whether the device side is written.
+    struct Access {
+        std::size_t tensor = 0;
+        std::optional<std::size_t> queue;
+        bool writes = false;
+    };
+    Access access;
+    if (function == "Tensor::to_device") {
+        // (host tensor, device, memory config, cq_id).
+        using Device = tt::tt_metal::distributed::MeshDevice*;
+        const auto* device =
+            arguments.size() > 1U ? std::any_cast<std::reference_wrapper<Device>>(&arguments[1].value) : nullptr;
+        if (device != nullptr && device->get() != &split.device()) {
+            return std::nullopt;
+        }
+        HostTransfer transfer{.writes_allocations = true};
+        if (arguments.size() != 4U || !read_queue(arguments[3], transfer.queue)) {
+            transfer.footprint = DeviceFootprint::everything();
+        }
+        return transfer;
+    }
+    if (function == "Tensor::cpu") {
+        // (device tensor, blocking, cq_id).
+        access = Access{.tensor = 0, .queue = 2};
+    } else if (function == "tt::tt_metal::copy_to_device") {
+        // (host tensor, device tensor, cq_id) or (queue, source, device tensor, region).
+        access = arguments.size() == 3U ? Access{.tensor = 1, .queue = 2, .writes = true}
+                                        : Access{.tensor = 2, .queue = 0, .writes = true};
+    } else if (function == "tt::tt_metal::copy_to_host") {
+        // (device tensor, host tensor, blocking, cq_id) or (queue, device tensor, destination, region, blocking).
+        access = arguments.size() == 4U ? Access{.tensor = 0, .queue = 3} : Access{.tensor = 1, .queue = 0};
+    } else {
+        return std::nullopt;
+    }
+    HostTransfer transfer;
+    const ttnn::Tensor* tensor = access.tensor < arguments.size() ? tensor_argument(arguments[access.tensor]) : nullptr;
+    const bool queue_known = !access.queue.has_value() ||
+                             (*access.queue < arguments.size() && read_queue(arguments[*access.queue], transfer.queue));
+    if (tensor != nullptr && tensor->device() != nullptr && tensor->device() != &split.device()) {
+        return std::nullopt;
+    }
+    if (tensor == nullptr || !queue_known || tensor->device() == nullptr) {
+        transfer.footprint = DeviceFootprint::everything();
+        return transfer;
+    }
+    DeviceResources& touched = access.writes ? transfer.footprint.writes : transfer.footprint.reads;
+    touched.add_buffer(*tensor->buffer(), split.grid());
+    return transfer;
+}
+
 }  // namespace
 
 namespace detail {
@@ -222,12 +319,31 @@ public:
 
     void track_function_start(
         std::string_view function_name, std::span<tt::tt_metal::TrackedArgument> arguments) override {
+        auto* split = split_serving_this_thread();
+        std::optional<HostTransfer> transfer;
+        std::optional<SubDeviceId> transfer_on;
+        if (split != nullptr && split->orders_transfers() &&
+            !ttnn::device_operation::detail::graph_capture_blocks_dispatch()) {
+            transfer = host_transfer(function_name, arguments, *split);
+            if (transfer.has_value()) {
+                // The guard is the first processor, so a refusal here leaves no processor with a start and no end.
+                transfer_on = split->check_transfer(function_name, transfer->queue);
+                // A write to buffers it allocates is ordered once they are.
+                split->order_transfer(*transfer_on, transfer->footprint);
+            }
+        }
         Frame& frame = t_frames.emplace_back();
-        const auto* split = split_serving_this_thread();
         if (split == nullptr) {
             return;
         }
         frame.name = function_name;
+        if (transfer.has_value()) {
+            frame.transfer = transfer_on;
+            if (transfer->writes_allocations) {
+                frame.writes_allocations_on = transfer_on;
+            }
+            return;
+        }
         const Tensors* tensors = device_operation_tensors(arguments);
         frame.device_operation = tensors != nullptr;
         if (const auto op = tensors == nullptr ? std::nullopt : known_op(function_name, arguments[0].value)) {
@@ -242,15 +358,29 @@ public:
         }
     }
 
-    // A buffer allocated while a device operation launches, such as its output, belongs to the innermost one.
+    // A buffer allocated while a device operation launches, such as its output, belongs to the innermost one. One
+    // allocated by Tensor::to_device, or by Metal for a program's binaries once the split admitted the program, is
+    // written from the host just after: with a queue per sub-device, that write must wait for the other queues' work
+    // that still uses the memory.
     void track_allocate(const tt::tt_metal::Buffer* buffer) override {
-        const auto operation =
-            std::find_if(t_frames.rbegin(), t_frames.rend(), [](const Frame& frame) { return frame.device_operation; });
-        if (buffer == nullptr || operation == t_frames.rend() || !operation->footprint.has_value()) {
+        const auto owner = std::find_if(t_frames.rbegin(), t_frames.rend(), [](const Frame& frame) {
+            return frame.device_operation || frame.transfer.has_value();
+        });
+        auto* split = split_serving_this_thread();
+        if (buffer == nullptr || owner == t_frames.rend() || split == nullptr) {
             return;
         }
-        if (const auto* split = split_serving_this_thread()) {
-            operation->footprint->writes.add_buffer(*buffer, split->grid());
+        if (owner->writes_allocations_on.has_value()) {
+            DeviceFootprint written;
+            written.writes.add_buffer(*buffer, split->grid());
+            // The allocator must not see an exception, so a failure to order the write fails the split instead.
+            try {
+                split->order_transfer(*owner->writes_allocations_on, written);
+            } catch (const std::exception& error) {
+                split->m_failure = fmt::format("ordering {}'s write failed: {}", owner->name, error.what());
+            }
+        } else if (owner->footprint.has_value()) {
+            owner->footprint->writes.add_buffer(*buffer, split->grid());
         }
     }
 
@@ -290,6 +420,9 @@ public:
             operation,
             frame != nullptr && frame->footprint.has_value() ? *frame->footprint : DeviceFootprint::everything(),
             dispatched);
+        if (!t_frames.empty() && dispatched && split->orders_transfers()) {
+            t_frames.back().writes_allocations_on = split->current_sub_device();
+        }
     }
 };
 
@@ -329,6 +462,9 @@ void install_launch_guard() {
     }
 }
 
+// The most segments a sub-device's work keeps. See SubDeviceSplit::order.
+constexpr std::size_t kMaxSegments = 64;
+
 constexpr std::string_view kScopeClosedElsewhere =
     "a scope was closed on a thread other than the one that loaded the split, which can't close it there, so it stays "
     "open. Scopes close on the loading thread.";
@@ -346,8 +482,9 @@ CoreCoord origin_grid(const CoreRangeSet& cores) {
 
 }  // namespace
 
-SubDeviceSplit::SubDeviceSplit(tt::tt_metal::distributed::MeshDevice& device, std::vector<CoreRangeSet> cores) :
-    m_device(&device), m_cores(std::move(cores)), m_queue(ttnn::get_current_command_queue_id_for_thread()) {
+SubDeviceSplit::SubDeviceSplit(
+    tt::tt_metal::distributed::MeshDevice& device, std::vector<CoreRangeSet> cores, SubDeviceQueues queues) :
+    m_device(&device), m_cores(std::move(cores)), m_queue_mode(queues) {
     const std::lock_guard lock(g_load_mutex);
     TT_FATAL(g_split.load() == nullptr, "A sub-device split is already loaded.");
     TT_FATAL(
@@ -365,8 +502,30 @@ SubDeviceSplit::SubDeviceSplit(tt::tt_metal::distributed::MeshDevice& device, st
     for (std::size_t i = 0; i < m_cores.size(); ++i) {
         TT_FATAL(!m_cores[i].empty(), "Sub-device {} of the split has no cores.", i);
     }
+    const ttnn::QueueId loading_queue = ttnn::get_current_command_queue_id_for_thread();
     TT_FATAL(
-        *m_queue < device.num_hw_cqs(), "This thread uses command queue {}, which the device doesn't have.", *m_queue);
+        *loading_queue < device.num_hw_cqs(),
+        "This thread uses command queue {}, which the device doesn't have.",
+        *loading_queue);
+    if (queues == SubDeviceQueues::OnePerSubDevice) {
+        TT_FATAL(
+            m_cores.size() <= device.num_hw_cqs(),
+            "A split with a queue per sub-device needs a command queue for each of its {} sub-devices, but the device "
+            "has {}. Open it with num_command_queues={}.",
+            m_cores.size(),
+            device.num_hw_cqs(),
+            m_cores.size());
+        TT_FATAL(
+            *loading_queue == 0,
+            "With a queue per sub-device, work outside scopes runs on sub-device 0 and its queue, queue 0, but this "
+            "thread uses queue {}. Load the split from queue 0.",
+            *loading_queue);
+        for (std::size_t i = 0; i < m_cores.size(); ++i) {
+            m_queues.emplace_back(static_cast<uint8_t>(i));
+        }
+    } else {
+        m_queues.assign(m_cores.size(), loading_queue);
+    }
     std::vector<tt::tt_metal::SubDevice> sub_devices;
     sub_devices.reserve(m_cores.size());
     for (const auto& tensix_cores : m_cores) {
@@ -385,7 +544,8 @@ SubDeviceSplit::SubDeviceSplit(tt::tt_metal::distributed::MeshDevice& device, st
             "can't order programs that keep circular buffers or semaphores there.",
             m_grid.subtract(covered).str());
     }
-    m_pending.assign(m_cores.size(), DeviceFootprint());
+    m_streams.assign(m_cores.size(), Stream());
+    m_ordered_after.assign(m_cores.size(), std::vector<std::size_t>(m_cores.size(), 0U));
     for (std::size_t i = 0; i < m_cores.size(); ++i) {
         m_sub_devices.emplace_back(static_cast<uint8_t>(i));
     }
@@ -432,6 +592,12 @@ void SubDeviceSplit::unload() {
     if (!m_loaded) {
         return;
     }
+    // Scopes closed on other threads couldn't deselect their queues on this one.
+    if (serves_calling_thread()) {
+        for (auto left = m_queues_left_selected.exchange(0); left > 0; --left) {
+            (void)ttnn::core::pop_current_command_queue_id_for_thread();
+        }
+    }
     // Another manager loaded over the split's isn't the split's to clear.
     if (m_device->get_active_sub_device_manager_id() == m_manager) {
         // Synchronize waits only for the stall group unless told which sub-devices to wait for.
@@ -467,9 +633,16 @@ void SubDeviceSplit::check_unloadable() const {
 
 void SubDeviceSplit::synchronize() {
     check_thread();
+    // Every queue, each for every sub-device.
     tt::tt_metal::distributed::Synchronize(*m_device, std::nullopt, m_sub_devices);
-    for (auto& pending : m_pending) {
-        pending = DeviceFootprint();
+    for (auto& stream : m_streams) {
+        stream.first = stream.end();
+        stream.segments.clear();
+    }
+    for (auto& consumer : m_ordered_after) {
+        for (std::size_t producer = 0; producer < consumer.size(); ++producer) {
+            consumer[producer] = m_streams[producer].first;
+        }
     }
 }
 
@@ -492,6 +665,15 @@ std::size_t SubDeviceSplit::open_scopes() const {
 
 const CoreRangeSet& SubDeviceSplit::grid() const {
     return m_grid;
+}
+
+SubDeviceQueues SubDeviceSplit::queues() const {
+    return m_queue_mode;
+}
+
+ttnn::QueueId SubDeviceSplit::queue(SubDeviceId sub_device) const {
+    (void)cores(sub_device);  // Throws if there is no such sub-device.
+    return m_queues[*sub_device];
 }
 
 std::size_t SubDeviceSplit::waits() const {
@@ -552,7 +734,8 @@ std::optional<std::string> SubDeviceSplit::close_scope(const SubDeviceScope& sco
     return failure;
 }
 
-std::optional<std::string> SubDeviceSplit::fail_scope_closed_elsewhere(SubDeviceManagerId manager) {
+std::optional<std::string> SubDeviceSplit::fail_scope_closed_elsewhere(
+    SubDeviceManagerId manager, bool selected_queue) {
     // Holding the lock keeps the split from being destroyed meanwhile: its destructor unpublishes it under the lock.
     const std::lock_guard lock(g_load_mutex);
     auto* split = g_split.load();
@@ -561,11 +744,18 @@ std::optional<std::string> SubDeviceSplit::fail_scope_closed_elsewhere(SubDevice
     }
     // Only the loading thread may read m_failure, so this thread names its own reason.
     split->m_scope_closed_elsewhere.store(true);
+    if (selected_queue) {
+        ++split->m_queues_left_selected;
+    }
     return std::string(kScopeClosedElsewhere);
 }
 
 SubDeviceId SubDeviceSplit::current_sub_device() const {
     check_thread();
+    return innermost_sub_device();
+}
+
+SubDeviceId SubDeviceSplit::innermost_sub_device() const {
     return m_scopes.empty() ? SubDeviceId{0} : m_scopes.back().second;
 }
 
@@ -593,18 +783,45 @@ void SubDeviceSplit::admit(
         return;
     }
     const ttnn::QueueId queue = ttnn::get_current_command_queue_id_for_thread();
-    TT_FATAL(
-        queue == m_queue,
-        "{} runs on command queue {}, but the sub-device split orders only queue {}, where it was loaded.",
-        operation,
-        *queue,
-        *m_queue);
+    check_queue(operation, queue, current);
     TT_FATAL(
         !ttnn::device_operation::detail::is_recording_command_list() &&
             !ttnn::core::current_mesh_command_queue(*m_device, queue).trace_id().has_value(),
         "{} is being captured into a trace or command list. The sub-device split can't order replays, so captures "
         "need a split with one sub-device, or none.",
         operation);
+    check_stall_group();
+    // A program refused above changes nothing, though earlier programs of its workload may have added waits. If Metal
+    // refuses it after this point (e.g. for a circular buffer on another sub-device), its footprint stays with its
+    // sub-device's work. That costs extra waits, never order.
+
+    // Every program writes the L1 of its own sub-device: circular buffers, semaphores and kernel configs.
+    footprint.writes.add_l1(allowed);
+    order(current, footprint);
+}
+
+void SubDeviceSplit::check_queue(std::string_view operation, ttnn::QueueId queue, SubDeviceId sub_device) const {
+    const ttnn::QueueId expected = m_queues[*sub_device];
+    if (queue == expected) {
+        return;
+    }
+    if (m_queue_mode == SubDeviceQueues::Shared) {
+        TT_THROW(
+            "{} runs on command queue {}, but the sub-device split orders only queue {}, where it was loaded.",
+            operation,
+            *queue,
+            *expected);
+    }
+    TT_THROW(
+        "{} runs on command queue {}, but sub-device {} runs on queue {}. A scope selects its sub-device's queue, so "
+        "don't select another one inside it.",
+        operation,
+        *queue,
+        *sub_device,
+        *expected);
+}
+
+void SubDeviceSplit::check_stall_group() const {
     const auto& stall_group = m_device->get_sub_device_stall_group();
     TT_FATAL(
         std::all_of(
@@ -613,28 +830,123 @@ void SubDeviceSplit::admit(
             [&](SubDeviceId id) { return std::find(stall_group.begin(), stall_group.end(), id) != stall_group.end(); }),
         "The device's stall group leaves out some of the split's sub-devices, so host transfers wouldn't wait for "
         "work on them. Restore the default with reset_sub_device_stall_group.");
-    // A program refused above changes nothing, though earlier programs of its workload may have added waits. If Metal
-    // refuses it after this point (e.g. for a circular buffer on another sub-device), its footprint stays pending. That
-    // costs extra waits, never order.
+}
 
-    // Every program writes the L1 of its own sub-device: circular buffers, semaphores and kernel configs.
-    footprint.writes.add_l1(allowed);
-    std::vector<SubDeviceId> conflicting;
-    for (std::size_t i = 0; i < m_pending.size(); ++i) {
-        if (i != *current && footprint.conflicts_with(m_pending[i])) {
-            conflicting.emplace_back(static_cast<uint8_t>(i));
+SubDeviceId SubDeviceSplit::check_transfer(std::string_view operation, std::optional<ttnn::QueueId> queue) {
+    check_thread();
+    check_not_failed();
+    check_stall_group();
+    const ttnn::QueueId used = queue.value_or(ttnn::get_current_command_queue_id_for_thread());
+    const auto served = std::find(m_queues.begin(), m_queues.end(), used);
+    TT_FATAL(
+        served != m_queues.end(),
+        "{} runs on command queue {}, which none of the sub-device split's sub-devices runs on, so the split can't "
+        "order it.",
+        operation,
+        *used);
+    return SubDeviceId{static_cast<uint8_t>(served - m_queues.begin())};
+}
+
+void SubDeviceSplit::order_transfer(SubDeviceId sub_device, const DeviceFootprint& footprint) {
+    if (footprint.reads.empty() && footprint.writes.empty()) {
+        return;
+    }
+    order(sub_device, footprint);
+    // A transfer on another sub-device's queue than the current one ends its own segment, so work that needs it later
+    // waits only for it.
+    if (sub_device != innermost_sub_device()) {
+        end_segment(sub_device);
+    }
+}
+
+void SubDeviceSplit::order(SubDeviceId current, const DeviceFootprint& footprint) {
+    // For each other sub-device, the last of its segments this work conflicts with: waiting for it covers the
+    // earlier ones, since a queue runs its work in order.
+    std::vector<std::pair<SubDeviceId, std::size_t>> needed;
+    for (std::size_t producer = 0; producer < m_streams.size(); ++producer) {
+        if (producer == *current) {
+            continue;
+        }
+        const Stream& stream = m_streams[producer];
+        std::optional<std::size_t> last;
+        for (std::size_t segment = std::max(stream.first, m_ordered_after[*current][producer]); segment < stream.end();
+             ++segment) {
+            if (footprint.conflicts_with(stream.segments[segment - stream.first].footprint)) {
+                last = segment;
+            }
+        }
+        if (last.has_value()) {
+            needed.emplace_back(static_cast<uint8_t>(producer), *last);
         }
     }
-    if (!conflicting.empty()) {
-        // An event on these sub-devices holds every later command until their work so far is done. The host doesn't
-        // wait.
-        (void)ttnn::core::current_mesh_command_queue(*m_device, queue).enqueue_record_event(conflicting);
-        for (const auto id : conflicting) {
-            m_pending[*id] = DeviceFootprint();
+    if (!needed.empty() && m_queue_mode == SubDeviceQueues::Shared) {
+        // An event on these sub-devices holds every later command on the queue until their work so far is done, so
+        // the work of every sub-device after it is ordered after theirs. The host doesn't wait.
+        std::vector<SubDeviceId> producers;
+        for (const auto& [producer, segment] : needed) {
+            producers.push_back(producer);
+        }
+        (void)m_device->mesh_command_queue(*m_queues[*current]).enqueue_record_event(producers);
+        for (const auto producer : producers) {
+            Stream& stream = m_streams[*producer];
+            stream.first = stream.end();
+            stream.segments.clear();
+            for (auto& consumer : m_ordered_after) {
+                consumer[*producer] = stream.first;
+            }
         }
         ++m_waits;
+    } else {
+        for (const auto& [producer, segment] : needed) {
+            wait_for(current, producer, segment);
+        }
     }
-    m_pending[*current].add(footprint);
+    Stream& own = m_streams[*current];
+    if (own.segments.empty() || own.segments.back().end.has_value()) {
+        own.segments.emplace_back();
+        // Work no other sub-device has waited for yet piles up. Merging the two oldest segments bounds it: work that
+        // conflicts with either then waits for both, which costs overlap, never order.
+        if (own.segments.size() > kMaxSegments) {
+            own.segments[1].footprint.add(own.segments[0].footprint);
+            own.segments.pop_front();
+            ++own.first;
+        }
+    }
+    own.segments.back().footprint.add(footprint);
+}
+
+void SubDeviceSplit::wait_for(SubDeviceId consumer, SubDeviceId producer, std::size_t segment) {
+    Stream& stream = m_streams[*producer];
+    Segment& waited = stream.segments[segment - stream.first];
+    if (!waited.end.has_value()) {
+        // The segment ends here: the producer's later work starts a new one.
+        waited.end = m_device->mesh_command_queue(*m_queues[*producer]).enqueue_record_event(std::array{producer});
+    }
+    m_device->mesh_command_queue(*m_queues[*consumer]).enqueue_wait_for_event(*waited.end);
+    m_ordered_after[*consumer][*producer] = segment + 1;
+    ++m_waits;
+    // Segments every other sub-device's work is ordered after are no longer needed.
+    std::size_t needed_from = stream.end();
+    for (std::size_t other = 0; other < m_ordered_after.size(); ++other) {
+        if (other != *producer) {
+            needed_from = std::min(needed_from, m_ordered_after[other][*producer]);
+        }
+    }
+    while (stream.first < needed_from) {
+        stream.segments.pop_front();
+        ++stream.first;
+    }
+}
+
+void SubDeviceSplit::end_segment(SubDeviceId sub_device) {
+    if (m_queue_mode != SubDeviceQueues::OnePerSubDevice || m_cores.size() == 1U) {
+        return;
+    }
+    Stream& stream = m_streams[*sub_device];
+    if (!stream.segments.empty() && !stream.segments.back().end.has_value()) {
+        stream.segments.back().end =
+            m_device->mesh_command_queue(*m_queues[*sub_device]).enqueue_record_event(std::array{sub_device});
+    }
 }
 
 void SubDeviceSplit::admit_elsewhere(const tt::tt_metal::IDevice& device, std::string_view operation) const {
@@ -650,7 +962,8 @@ void SubDeviceSplit::admit_elsewhere(const tt::tt_metal::IDevice& device, std::s
         operation);
 }
 
-SubDeviceScope::SubDeviceScope(SubDeviceId sub_device) : m_sub_device(sub_device) {
+SubDeviceScope::SubDeviceScope(SubDeviceId sub_device) :
+    m_sub_device(sub_device), m_thread(std::this_thread::get_id()) {
     auto* split = checked_split_serving_this_thread();
     TT_FATAL(
         split != nullptr || g_split_device.load() == nullptr,
@@ -659,7 +972,15 @@ SubDeviceScope::SubDeviceScope(SubDeviceId sub_device) : m_sub_device(sub_device
     split->check_thread();
     split->check_not_failed();
     (void)split->cores(sub_device);  // Throws if there is no such sub-device.
+    const SubDeviceId previous = split->current_sub_device();
+    if (previous != sub_device) {
+        split->end_segment(previous);
+    }
     m_split = split->m_manager;
+    if (split->m_queue_mode == SubDeviceQueues::OnePerSubDevice) {
+        ttnn::core::push_current_command_queue_id_for_thread(split->m_queues[*sub_device]);
+        m_selected_queue = true;
+    }
     split->m_scopes.emplace_back(this, sub_device);
 }
 
@@ -675,14 +996,23 @@ void SubDeviceScope::close() {
     if (!std::exchange(m_open, false)) {
         return;
     }
+    // The queue is selected for the opening thread only, so only that thread can deselect it.
+    const bool on_opening_thread = std::this_thread::get_id() == m_thread;
+    if (m_selected_queue && on_opening_thread) {
+        (void)ttnn::core::pop_current_command_queue_id_for_thread();
+    }
     auto* split = split_serving_this_thread();
     std::optional<std::string> failure;
     if (split != nullptr && split->m_manager == m_split) {
+        const SubDeviceId previous = split->innermost_sub_device();
         failure = split->close_scope(*this);
+        if (!failure.has_value() && split->innermost_sub_device() != previous) {
+            split->end_segment(previous);
+        }
     } else {
         // Another thread is closing the scope, which fails its split, or the scope outlived its split (the device
         // closed while it was open), which leaves nothing to close.
-        failure = SubDeviceSplit::fail_scope_closed_elsewhere(m_split);
+        failure = SubDeviceSplit::fail_scope_closed_elsewhere(m_split, m_selected_queue && !on_opening_thread);
     }
     if (failure.has_value()) {
         TT_THROW("The sub-device split failed, so unload it: {}", *failure);
