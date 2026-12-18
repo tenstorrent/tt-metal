@@ -32,6 +32,7 @@ __attribute__((noinline)) void llk_pack_init(const std::uint32_t num_tiles = 1, 
     static_assert(
         ckernel::experimental::llk_pack_format<DESC.format, is_fp32_dest_acc_en>(),
         "pack (Quasar): unsupported output format (Float16_b, or Float32 at a 32-bit Dest).");
+    ckernel::experimental::llk_detail::pack_mode_reset();
     ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
         DESC.shape, l1_base, static_cast<std::uint32_t>(DESC.format));
     constexpr std::uint8_t bfd = ckernel::trisc::BFD_ID_PACK0;
