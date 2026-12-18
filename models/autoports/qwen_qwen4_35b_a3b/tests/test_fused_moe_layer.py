@@ -88,11 +88,22 @@ def main():
         }
         print(f"CB ids {len(la.ids)}, L1 for CBs per role (KB):", {k: round(v / 1024, 1) for k, v in tops.items()})
         t = lay.t
+        res_self = os.environ.get("RES_SELF", "0") == "1"
+        if res_self:  # resident HC blob linked to itself: the checked run reads the blob the warm-up run left in L1
+            from tt.fused.gdn_layer import link_resident
+
+            print("resident blob self-links:", link_resident([lay, lay]))
+            lay.run(par)
+            ttnn.synchronize_device(md)
         t0 = time.time()
         lay.run(par)
         ttnn.synchronize_device(md)
         print(f"first run (incl. compile) {time.time()-t0:.1f} s")
         ts = ts_read(t["ts"], md)
+        for c in range(2):
+            hit = int((ts[c, :64, 0, 40] > ts[c, :64, 0, 0]).sum())
+            fill = int((ts[c, :64, 0, 42] > ts[c, :64, 0, 0]).sum())
+            print(f"chip{c}: resident blob hits {hit}/64, refills {fill}/64")
         bad = la.check(ts[0, :, 0, 192:256])
         print("CB placement:", "OK" if not bad else f"{len(bad)} mismatches, e.g. {bad[:5]}")
 

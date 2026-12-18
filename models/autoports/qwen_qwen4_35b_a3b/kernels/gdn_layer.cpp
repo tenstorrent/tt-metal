@@ -113,6 +113,7 @@ enum : uint32_t {
     A_WBA = 198,   // b|a projection weights [2048, 32] bf16 tiles (64 pages, K-major), per chip
     A_RED = 199,   // 9 x (x, y) of the HC-mix down reducers
     A_ACT = 217,   // active-slot mask [1, 32] int32 RM (tt.fused.common.active_tensor); 0: every slot active
+    A_RES = 218,   // resident HC blob (gdn_layer.res_args): own tag, successor tag (0: none), successor blob address
 };
 constexpr bool EMB = NCT("emb") != 0;  // layer 0: hyper state = 4 copies of embed(token), built in L1
 #define CA(i) get_common_arg_val<uint32_t>(i)
@@ -584,11 +585,23 @@ void kernel_main() {
             noc_async_atomic_barrier();
             wait_sem(get_semaphore(NCT("sem_xw")), 1);
         }
-        // packed blob per HC core: wd (36 tiles) then wu (32 tiles)
+        // packed blob per HC core: wd (36 tiles) then wu (32 tiles). With the resident blob (gdn_layer.RES) the
+        // previous program may have left it in L1: its tag, below cb_wd, says whose it is (used once).
         cb_reserve_back(cb_wd, 36);
-        read_blob(CA(A_HWD), cb_wd, 0, get_arg_val<uint32_t>(5), 36);
         cb_reserve_back(cb_wu, 32);
-        read_blob(CA(A_HWD), cb_wu, 0, get_arg_val<uint32_t>(5) + 36 * 8, 32);
+        bool hit = false;
+        if constexpr (NCT("res")) {
+            volatile tt_l1_ptr uint32_t* tag =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_wd) - 64);
+            hit = CA(A_RES) != 0 && tag[0] == CA(A_RES);
+            tag[0] = 0;
+        }
+        if (!hit) {
+            read_blob(CA(A_HWD), cb_wd, 0, get_arg_val<uint32_t>(5), 36);
+            read_blob(CA(A_HWD), cb_wu, 0, get_arg_val<uint32_t>(5) + 36 * 8, 32);
+        } else {
+            stamp<cb_ts>(40);
+        }
         // const tiles: multicast by the hub (one DRAM read instead of 64 on the same pages); SEM_R count 1
         wait_sem(get_semaphore(SEM_R), 1);
         cb_reserve_back(cb_hcst, 12);
@@ -681,10 +694,23 @@ void kernel_main() {
             }
         }
     }
+    bool res_filling = false;
     if constexpr (Role::proj || Role::hc) {
         read_barrier_both();
         if constexpr (Role::hc) {
             cb_push_back(cb_wo, 64);
+            // resident blob refill: the successor's blob into this program's wd/wu region (consumed: TRISC popped
+            // it), in the DRAM-idle window after the projection weights; tag written at the end (reads complete)
+            if constexpr (NCT("res")) {
+                if (CA(A_RES + 1) != 0) {
+                    cb_reserve_back(cb_wd, 36);
+                    cb_reserve_back(cb_wu, 32);
+                    read_blob(CA(A_RES + 2), cb_wd, 0, get_arg_val<uint32_t>(5), 36);
+                    read_blob(CA(A_RES + 2), cb_wu, 0, get_arg_val<uint32_t>(5) + 36 * 8, 32);
+                    res_filling = true;
+                    stamp<cb_ts>(41);
+                }
+            }
         }
         if constexpr (Role::proj) {
             cb_push_back(cb_wp, proj_nw(idx) * 64);
@@ -780,6 +806,11 @@ void kernel_main() {
             cb_push_back(cb_sv, 16);
         }
         noc_async_atomic_barrier();
+    }
+    if (res_filling) {
+        read_barrier_both();
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_wd) - 64) = CA(A_RES + 1);
+        stamp<cb_ts>(42);
     }
     q4_exit_barrier();
     ts_flush<cb_ts>(CA(A_TS), idx);
@@ -1012,6 +1043,9 @@ void kernel_main() {
     if constexpr (Role::hc) {
         hc::hc_normalize<cb_x, cb_r, cb_nw, cb_tmp, cb_xn>();
         hc::hc_down_partial<cb_xn, cb_wd, cb_dp>();
+        if constexpr (NCT("res")) {
+            cb_pop_front(cb_wd, 36);  // frees the region for the resident-blob refill
+        }
     }
     if constexpr (Role::red) {
         hc::red_down<cb_rdp, cb_rcs, cb_rt1, cb_rh>(idx - RED0, 64);
@@ -1019,6 +1053,9 @@ void kernel_main() {
     }
     if constexpr (Role::hc) {
         hc::hc_up_gate_b<cb_h, cb_wu, cb_g, cb_xn, cb_bin>(B);
+        if constexpr (NCT("res")) {
+            cb_pop_front(cb_wu, 32);
+        }
     }
     if constexpr (Role::proj) {
         const uint32_t nt = proj_nt(idx);

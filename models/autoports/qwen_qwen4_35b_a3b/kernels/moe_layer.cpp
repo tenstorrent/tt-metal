@@ -107,6 +107,7 @@ enum : uint32_t {
     A_ALLR = 45,  // whole grid rect
     A_HCT = 50,   // 64 x (x, y) of HC cores
     A_RED = 178,  // 9 x (x, y) of the down-proj reducers
+    A_RES = 196,  // resident HC blob (gdn_layer.res_args): own tag, successor tag (0: none), successor blob address
 };
 #define CA(i) get_common_arg_val<uint32_t>(i)
 // per-core args (DM): idx, lead x y, hw blob p0, ridx, b, r, peer[16], hct[16]; fabric args (mix hub) after NPA
@@ -275,6 +276,51 @@ void kernel_main() {
             p[192 + i] = get_write_ptr(i);
         }
     }
+    // HC blob (wd 36 + wu 32 tiles, contiguous pages p0 + 8t of one bank) into cb_wd/cb_wu at their write pointers
+    auto read_hc_blob = [&](uint32_t base) {
+        const uint32_t p0 = get_arg_val<uint32_t>(3);
+        const InterleavedAddrGenFast<true> g{
+            .bank_base_address = base, .page_size = get_tile_size(cb_wd), .data_format = get_dataformat(cb_wd)};
+        if constexpr (NCT("hc_split")) {  // 8-tile chunks alternating over both NOCs (as gdn_layer: 111k -> 89k)
+            const uint32_t tsz = get_tile_size(cb_wd);
+            for (uint32_t i = 0, k = 0; i < 68; i += 8, k++) {
+                const uint8_t nc = (k & 1) ? uint8_t(1 - noc_index) : uint8_t(noc_index);
+                const uint32_t m = 68 - i < 8 ? 68 - i : 8;
+                // wd then wu: contiguous in the blob (pages p0 + 8t) and in L1 only per CB, so split at tile 36
+                for (uint32_t t = i; t < i + m;) {
+                    const uint32_t e = t < 36 ? (i + m < 36 ? i + m : 36) : i + m;
+                    const uint32_t l1 = t < 36 ? get_write_ptr(cb_wd) + t * tsz : get_write_ptr(cb_wu) + (t - 36) * tsz;
+                    noc_async_read(g.get_noc_addr(p0 + t * 8, 0, nc), l1, (e - t) * tsz, nc);
+                    t = e;
+                }
+            }
+        } else {
+            noc_async_read(g.get_noc_addr(p0), get_write_ptr(cb_wd), 36 * get_tile_size(cb_wd));
+            noc_async_read(g.get_noc_addr(p0 + 36 * 8), get_write_ptr(cb_wu), 32 * get_tile_size(cb_wu));
+        }
+    };
+    // resident blob refill: the successor's blob into this program's (consumed) wd/wu region; the tag is written at
+    // the end, after the reads are complete (res_done)
+    bool res_filling = false;
+    auto res_fill = [&]() {
+        if constexpr (NCT("res")) {
+            if (CA(A_RES + 1) != 0) {
+                cb_reserve_back(cb_wd, 36);  // TRISC has popped this program's blob
+                cb_reserve_back(cb_wu, 32);
+                read_hc_blob(CA(A_RES + 2));
+                res_filling = true;
+                stamp<cb_ts>(41);
+            }
+        }
+    };
+    auto res_done = [&]() {
+        if (res_filling) {
+            noc_async_read_barrier(0);
+            noc_async_read_barrier(1);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_wd) - 64) = CA(A_RES + 1);
+            stamp<cb_ts>(42);
+        }
+    };
     // ------------------------------------------------------------------ HC mix inputs (first on DRAM)
     if constexpr (Role::hc) {
         const uint32_t j = idx;
@@ -297,28 +343,21 @@ void kernel_main() {
             noc_async_atomic_barrier();
             wait_sem(get_semaphore(NCT("sem_xw")), 1);
         }
-        // packed blob per HC core: wd (36 tiles) then wu (32 tiles), one bank (moe_layer.hc_banks)
-        const uint32_t p0 = get_arg_val<uint32_t>(3);
-        const InterleavedAddrGenFast<true> g{
-            .bank_base_address = CA(A_HW), .page_size = get_tile_size(cb_wd), .data_format = get_dataformat(cb_wd)};
+        // packed blob per HC core: wd (36 tiles) then wu (32 tiles), one bank (moe_layer.hc_banks). With the resident
+        // blob (gdn_layer.RES), the previous program may have left it in L1: its tag, below cb_wd, says whose it is.
         cb_reserve_back(cb_wd, 36);
         cb_reserve_back(cb_wu, 32);
-        if constexpr (NCT("hc_split")) {  // 8-tile chunks alternating over both NOCs (as gdn_layer: 111k -> 89k)
-            const uint32_t tsz = get_tile_size(cb_wd);
-            for (uint32_t i = 0, k = 0; i < 68; i += 8, k++) {
-                const uint8_t nc = (k & 1) ? uint8_t(1 - noc_index) : uint8_t(noc_index);
-                const uint32_t m = 68 - i < 8 ? 68 - i : 8;
-                // wd then wu: contiguous in the blob (pages p0 + 8t) and in L1 only per CB, so split at tile 36
-                for (uint32_t t = i; t < i + m;) {
-                    const uint32_t e = t < 36 ? (i + m < 36 ? i + m : 36) : i + m;
-                    const uint32_t l1 = t < 36 ? get_write_ptr(cb_wd) + t * tsz : get_write_ptr(cb_wu) + (t - 36) * tsz;
-                    noc_async_read(g.get_noc_addr(p0 + t * 8, 0, nc), l1, (e - t) * tsz, nc);
-                    t = e;
-                }
-            }
+        bool hit = false;
+        if constexpr (NCT("res")) {
+            volatile tt_l1_ptr uint32_t* tag =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_wd) - 64);
+            hit = CA(A_RES) != 0 && tag[0] == CA(A_RES);
+            tag[0] = 0;  // used once
+        }
+        if (!hit) {
+            read_hc_blob(CA(A_HW));
         } else {
-            noc_async_read(g.get_noc_addr(p0), get_write_ptr(cb_wd), 36 * get_tile_size(cb_wd));
-            noc_async_read(g.get_noc_addr(p0 + 36 * 8), get_write_ptr(cb_wu), 32 * get_tile_size(cb_wu));
+            stamp<cb_ts>(40);
         }
         // const tiles: multicast by the mix hub (one DRAM read instead of 64 on the same pages); sem_r count 1
         wait_sem(get_semaphore(SEM_R), 1);
@@ -585,10 +624,16 @@ void kernel_main() {
     }
     // ------------------------------------------------------------------ HC: partials in, all-reduce receive
     if constexpr (Role::hc) {
+        if constexpr (NCT("res_at") == 0) {
+            res_fill();
+        }
         wait_sem(s_po, R);
         cb_reserve_back(C::cb_pin, R);
         cb_push_back(C::cb_pin, R);
         stamp<cb_ts>(24);
+        if constexpr (NCT("res_at") == 1) {
+            res_fill();
+        }
         // remote partial lands in rb (persistent L1, parity slot); allreduce.hpp, packed at B <= 16
         cb_reserve_back(cb_rr, 1);
         ar::hc_recv_packed(get_write_ptr(cb_rr), B, idx, A_HCT, CA(A_RB), CA(A_GSEM));
@@ -601,6 +646,7 @@ void kernel_main() {
         ar::fabric_send_packed(B, 0, raddr(NCT("off_gg")), A_HCT, CA(A_RB), CA(A_GSEM), NPA);
         stamp<cb_ts>(31);
     }
+    res_done();
     stamp<cb_ts>(190);
     q4_exit_barrier();
     ts_flush<cb_ts>(CA(A_TS), idx);
@@ -930,6 +976,9 @@ void kernel_main() {
         Q4_TS(2);
         hc::hc_down_partial<cb_xn, cb_wd, cb_dp>();
         Q4_TS(3);
+        if constexpr (NCT("res")) {
+            cb_pop_front(cb_wd, 36);  // frees the region for the resident-blob refill (NCRISC res_fill)
+        }
     }
     if constexpr (Role::red) {
         hc::red_down<cb_rdp, cb_hcst, cb_rt1, cb_rh>(idx - RED0, 64);
@@ -938,6 +987,9 @@ void kernel_main() {
     if constexpr (Role::hc) {
         hc::hc_up_gate_b<cb_h, cb_wu, cb_g, cb_xn, cb_bin>(B);
         Q4_TS(4);
+        if constexpr (NCT("res")) {
+            cb_pop_front(cb_wu, 32);
+        }
     }
     // MoE
     if constexpr (Role::router) {

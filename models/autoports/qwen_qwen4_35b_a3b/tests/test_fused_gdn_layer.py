@@ -153,11 +153,38 @@ def main():
         mpd, la = lay.progs[0]
         mpd1 = lay.progs[1][0]
         io = lay.io
+        if os.environ.get("RES_SELF", "0") == "1":
+            # resident HC blob linked to itself: a warm-up run leaves the blob in L1, the state is restored, and the
+            # checked run reads the blob from L1
+            from tt.fused.gdn_layer import link_resident
+
+            print("resident blob self-links:", link_resident([lay, lay]))
+            mpd, la = lay.progs[0]
+            mpd1 = lay.progs[1][0]
+            ttnn.generic_op(io, mpd)
+            ttnn.synchronize_device(md)
+            sm = ttnn.ShardTensorToMesh(md, dim=0)
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(
+                    rec.reshape(2 * 32 * 16 * 128, 128), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=sm
+                ),
+                S,
+            )
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(
+                    conv_state.reshape(2 * 96, 4096), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=sm
+                ),
+                cs,
+            )
         t0 = time.time()
         ttnn.generic_op(io, mpd)
         ttnn.synchronize_device(md)
         print(f"first run (incl. compile) {time.time()-t0:.1f} s")
         ts = ts_read(t["ts"], md)
+        for c in range(2):
+            hit = int((ts[c, :64, 0, 40] > ts[c, :64, 0, 0]).sum())
+            fill = int((ts[c, :64, 0, 42] > ts[c, :64, 0, 0]).sum())
+            print(f"chip{c}: resident blob hits {hit}/64, refills {fill}/64")
         bad = la.check(ts[0, :, 0, 192:256])
         print("CB placement:", "OK" if not bad else f"{len(bad)} mismatches, e.g. {bad[:5]}")
 

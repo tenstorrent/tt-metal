@@ -10,7 +10,7 @@ import os
 
 import torch
 from tt.fused.common import LayoutAlloc, core, crs, f32_bits
-from tt.fused.gdn_layer import dev
+from tt.fused.gdn_layer import RES, dev, res_args, res_new_tag, res_place
 from tt.fused.pack import balanced_banks, near_banks, pack_blobs, tiles_of
 from tt.fused.pack_key import pack_dir
 
@@ -176,11 +176,15 @@ def layout(EXP, RT, EXPR, R, KB, NBLK):
         ("tok2", "bf16", 1, [RHUB]),
         ("ido", "bf16", 1, [RHUB]),
     ]:
+        if RES and name in ("wd", "wu"):
+            continue
         la.add(name, fmt, n, cores)
+    if RES:
+        res_place(la, HC)
     return la
 
 
-def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
+def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1, res=(0, 0, 0)):
     DEPTH = int(os.environ.get("MOE_GU_DEPTH", DEPTH))  # gate/up blocks in flight per expert core (A/B knob)
     exp, router = roles(md, R)
     EXP = sorted(lin(*v) for v in exp.values())
@@ -233,7 +237,10 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
             ("hc_split", int(os.environ.get("MOE_HC_SPLIT", "1"))),
             ("gu_chain", int(os.environ.get("MOE_GU_CHAIN", "0"))),
             ("tk_split", int(os.environ.get("MOE_TK_SPLIT", "1"))),
-            ("x_first", int(os.environ.get("MOE_X_FIRST", "1"))),
+            ("x_first", int(os.environ.get("MOE_X_FIRST", "0"))),
+            ("res", int(RES)),
+            # resident blob refill point: 0 after this program's HC mix, 1 after the expert partials are in
+            ("res_at", int(os.environ.get("MOE_RES_AT", "0"))),
         ]
     )
     allc = list(range(110))
@@ -284,6 +291,8 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
     assert len(common) == 50 + 128
     for i in RED:
         common += [noc(i).x, noc(i).y]
+    assert len(common) == 196
+    common += list(res)  # A_RES: own tag, successor tag, successor blob address (gdn_layer.res_args)
     inv_exp = {lin(*v): k for k, v in exp.items()}
     inv_rt = {lin(*v): k for k, v in router.items()}
     rt_args, tr_args = [], []
@@ -418,8 +427,10 @@ class MoeLayer:
             gsem_addr=shared.gsem_addr,
         )
         self.t = t
-        self.progs = [build(md, t, B, p0, par, forced_ids is not None, R, KB, NBLK, DEPTH) for par in range(2)]
-        self.la, self.roles = self.progs[0][1], self.progs[0][2]
+        self.res_tag, self.res_blob, self.res_p0 = res_new_tag(), hw, [p0[j] for j in HC]
+        self._bargs = (md, t, B, p0)
+        self._bkw = (forced_ids is not None, R, KB, NBLK, DEPTH)
+        self.rebuild()
         self.io = [
             t[k]
             for k in (
@@ -442,6 +453,10 @@ class MoeLayer:
                 "rb",
             )
         ]
+
+    def rebuild(self):
+        self.progs = [build(*self._bargs, par, *self._bkw, res=res_args(self)) for par in range(2)]
+        self.la, self.roles = self.progs[0][1], self.progs[0][2]
 
     def run(self, par=1):
         ttnn.generic_op(self.io, self.progs[par][0])

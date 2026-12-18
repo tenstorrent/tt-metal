@@ -34,6 +34,70 @@ BA_BF16 = os.environ.get("QWEN4_BA_BF16", "1") == "1"  # b|a projection tile wit
 NBF8 = 192 if BA_BF16 else 193
 PACK_CACHE = os.environ.get("QWEN4_PACK_CACHE", "/home/vkovacevic/bringup-qwen4-p300/cache/qwen4_tt/packed_v1")
 
+# ---- resident HC blob (docs/HC_MIX.md, "Resident HC blob"). Every HC-mix program (GDN, MoE, QSA) keeps its wd/wu
+# CBs (36 + 32 bfp8 tiles) on the HC cores at the same CB-region offset RES_OFF, with a 64 B tag below it (last bytes
+# of a pad CB). A program linked to its successor (link_resident) reads the successor's blob from DRAM into that
+# region after its own HC mix has consumed it, waits for the reads, then writes the successor's tag. The successor
+# reads its blob from DRAM only if the tag is not its own, and clears the tag either way, so a blob is used at most
+# once and only right after the program that wrote it. Link only programs that run back to back in every execution
+# (same trace, nothing between them on the HC cores): a foreign program between them could reuse the region.
+RES = os.environ.get("QWEN4_HC_RES", "1") == "1"
+RES_TILES = (36, 32)  # wd, wu (bfp8)
+RES_OFF = 0x12F6C0  # CB-region offset of wd (CB base + RES_OFF); wd + wu end 72.3 KB higher, 32 KB under the lowest
+# L1 buffer of the decode mesh (check_l1 asserts it per program)
+_res_tags = [int.from_bytes(os.urandom(2), "little") << 16]  # salted counter: a stale tag of another process never
+# matches
+
+
+def res_new_tag():
+    _res_tags[0] += 1
+    return _res_tags[0]
+
+
+def res_place(la, cores, fmt="bfp8"):
+    """Place a pad CB, then wd and wu (RES_TILES) so that wd starts at RES_OFF on every core of `cores`.
+    Call after all other CBs of those cores are placed. The tag is the last 64 B of the pad."""
+    top = (max(la.top[c] for c in cores) + la.ALIGN - 1) // la.ALIGN * la.ALIGN
+    assert top + 64 <= RES_OFF, f"HC-core CBs end at {top:#x}, past the resident blob at {RES_OFF:#x} - 64"
+    idx = len(la.ids)
+    assert idx < 64, "out of CB ids"
+    la.ids["rpad"], la.offs["rpad"], la.where["rpad"] = idx, top, sorted(cores)
+    f = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=64)
+    la.descs.append(
+        ttnn.CBDescriptor(total_size=RES_OFF - top, core_ranges=crs([core(c) for c in cores]), format_descriptors=[f])
+    )
+    for c in cores:
+        la.top[c] = RES_OFF
+    la.add("wd", fmt, RES_TILES[0], cores)
+    la.add("wu", fmt, RES_TILES[1], cores)
+    assert la.offs["wd"] == RES_OFF
+
+
+def res_args(layer):
+    """Common DM args of the resident blob: own tag, successor's tag (0: none), successor's blob DRAM address."""
+    nxt = getattr(layer, "res_next", None)
+    if nxt is None:
+        return [layer.res_tag, 0, 0]
+    return [layer.res_tag, nxt.res_tag, nxt.res_blob.buffer_address()]
+
+
+def link_resident(progs):
+    """progs: the HC-mix layer objects of one trace in execution order, None for any other program in between (the
+    link is cut there). Each object has res_tag, res_blob, res_p0 (first page per HC core) and rebuild()."""
+    if not RES:
+        return 0
+    n = 0
+    for a, b in zip(progs, progs[1:]):
+        if a is None or b is None or not hasattr(a, "res_tag") or not hasattr(b, "res_tag"):
+            continue
+        assert list(a.res_p0) == list(b.res_p0), "resident blob: successor packs its HC blob on other pages"
+        a.res_next = b
+        n += 1
+    for a in progs:
+        if a is not None and getattr(a, "res_next", None) is not None:
+            a.rebuild()
+    return n
+
 
 def dev(t, md, fmt=ttnn.bfloat16, shard=False, layout=ttnn.TILE_LAYOUT):
     mapper = ttnn.ShardTensorToMesh(md, dim=0) if shard else ttnn.ReplicateTensorToMesh(md)
@@ -139,10 +203,12 @@ def read_chains(md, p0, k=None):
     return out
 
 
-def build(md, L, li, t, B, p0, par=0):
-    """Program for both chips. t: dict of device tensors."""
+def build(md, L, li, t, B, p0, par=0, res=(0, 0, 0)):
+    """Program for both chips. t: dict of device tensors. res: res_args() (own tag, successor tag, successor blob)."""
     la = LayoutAlloc()
     hcp = HC + [HUB]
+    if RES:  # act first (it spans the HC cores and would otherwise sit at the GDN-core peak, over the blob region)
+        la.add("act", "bf16", 1, PROJ + GDN)
     for name, fmt, n, cores in [
         ("xf", "bf16", 64, XFR + [HUB]),
         ("of", "bf16", 64, HCR + [HUB]),
@@ -208,7 +274,11 @@ def build(md, L, li, t, B, p0, par=0):
         ("rcs", "bf16", 12, [RED[-1]]),
         ("act", "bf16", 1, PROJ + GDN),  # active-slot mask page (128 B used)
     ]:
+        if RES and name in ("wd", "wu", "act"):
+            continue
         la.add(name, fmt, n, cores)
+    if RES:
+        res_place(la, HC)
     print(f"CB ids {len(la.ids)}, peak L1 for CBs {la.peak_kb():.1f} KB")
     la.check_l1(md, [t["rb"].buffer_address()] + list(t["gsem_addr"]), "gdn_layer")
     sems = dict(
@@ -231,7 +301,8 @@ def build(md, L, li, t, B, p0, par=0):
     )
     named = la.named_args() + list(sems.items()) + [("emb", 1 if t.get("emb_table") is not None else 0)]
     named += [("ba_core", 92 if BA_BF16 else 255)]
-    named += [("x_first", int(os.environ.get("GDN_X_FIRST", "1")))]
+    named += [("x_first", int(os.environ.get("GDN_X_FIRST", "0")))]
+    named += [("res", int(RES))]
     # NOC of the HC dp partial sends: 1 = the other NOC (NCRISC's: DRAM weight reads run there), 0 = BRISC's own
     named += [
         ("dp_noc", int(os.environ.get("GDN_DP_NOC", "0")))
@@ -294,6 +365,8 @@ def build(md, L, li, t, B, p0, par=0):
         common += [c.x, c.y]
     assert len(common) == 217
     common += [t["active"].buffer_address() if t.get("active") is not None else 0]  # A_ACT
+    assert len(common) == 218
+    common += list(res)  # A_RES: own tag, successor tag, successor blob address
     chains = read_chains(md, p0)
     rt = []
     for i in allc:
@@ -501,8 +574,9 @@ class GdnAttnLayer:
             active=active,
         )
         self.t = t
-        self.progs = [build(md, L, li, t, B, p0, par) for par in range(2)]
-        self.la = self.progs[0][1]
+        self.res_tag, self.res_blob, self.res_p0 = res_new_tag(), pw["hw"], [p0["hw"][j] for j in HC]
+        self._bargs = (md, L, li, t, B, p0)
+        self.rebuild()
         self.io = [
             t[k]
             for k in (
@@ -527,6 +601,10 @@ class GdnAttnLayer:
         ]
         if active is not None:
             self.io.append(active)
+
+    def rebuild(self):
+        self.progs = [build(*self._bargs, par, res=res_args(self)) for par in range(2)]
+        self.la = self.progs[0][1]
 
     def run(self, par=0):
         ttnn.generic_op(self.io, self.progs[par][0])
