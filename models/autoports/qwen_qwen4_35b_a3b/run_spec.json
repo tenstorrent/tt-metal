@@ -1,0 +1,76 @@
+{
+  "target": {
+    "name": "p300",
+    "chips": 2,
+    "mesh": [
+      1,
+      2
+    ],
+    "mesh_device": "P300",
+    "devices": [
+      0,
+      1
+    ],
+    "visible": "0,1",
+    "card_devices": [
+      0,
+      1
+    ],
+    "card_visible": "0,1"
+  },
+  "budget_hours": 48.0,
+  "batch_sizes": [
+    1,
+    32
+  ],
+  "decode_contexts": [
+    4096,
+    32768,
+    1048576
+  ],
+  "prefill_lengths": [
+    128,
+    4096,
+    32768,
+    1048576
+  ],
+  "accuracy_long": 32768,
+  "dram_util_target": {
+    "util": 0.4,
+    "batch": 1,
+    "context": 32768
+  },
+  "short_evals": [
+    "gpqa10",
+    "deepswe-short"
+  ],
+  "long_evals": [
+    "gpqa198",
+    "deepswe113"
+  ],
+  "reference_scores": {
+    "gpqa198": {
+      "score": 86.9,
+      "source": "Qwen/Qwen4-35B-A3B model card at c93e56b8, Benchmark Results chart (https://qianwen-res.oss-cn-beijing.aliyuncs.com/qwen4-35ba3b/score.png)",
+      "setup": "card label: GPQA (Diamond assumed: the 198-question set); thinking mode, default reasoning_effort high; card-recommended sampling temperature 1.0, top_p 0.95, top_k 20, min_p 0, presence_penalty 0; harness and attempts per question not stated"
+    },
+    "deepswe113": {
+      "score": 61.8,
+      "source": "Qwen/Qwen4-35B-A3B model card at c93e56b8, Benchmark Results chart (https://qianwen-res.oss-cn-beijing.aliyuncs.com/qwen4-35ba3b/score.png)",
+      "setup": "DeepSWE v1.1 (datacurve/deep-swe, 113 tasks), thinking mode, card-recommended sampling as above; agent harness, turn limit and network not stated on the card"
+    }
+  },
+  "started_at": "2026-12-18T04:46:45Z",
+  "stack": {
+    "name": "agentic-models",
+    "source": "tenstorrent/agentic-models@d1ec68c6b15cb2d3775f3e7facd8c3b7533bbc8e",
+    "tt_metal": "37178622051a06321789c9962d1c4b9b753a8131",
+    "tt_metal_patches": 21,
+    "vllm_tt_plugin": "f6fe76b63366053b648a7152e087daa3a507d033",
+    "vllm_tt_plugin_patches": 11,
+    "vllm": "0.32.0",
+    "tt_metal_base": "4a6063972276ae512cb99dad6d0fe0d7d33a8572",
+    "vllm_tt_plugin_checkout": "/home/vkovacevic/bringup-qwen4-p300/vllm-tt-plugin",
+    "vllm_tt_plugin_base": "bad51ec35017a8075e03c2b2e69c34d18899359f"
+  }
+}
