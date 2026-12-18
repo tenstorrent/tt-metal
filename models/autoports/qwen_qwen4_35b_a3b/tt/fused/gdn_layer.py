@@ -144,6 +144,7 @@ def build(md, L, li, t, B, p0, par=0):
         ("ssl", "fp32", 1, LEAD),
         ("dl", "fp32", 9, LEAD),
         ("hs", "fp32", 16, [HUB]),
+        ("wba", "bf16", 64, [92]),  # core 92 is proj-only: low in its own L1, below the HC-core stack
         ("gg", "bf16", 64, [HUB]),
         ("wp", "bfp8", 192, PROJ),
         ("po", "bf16", 3, PROJ),
@@ -151,7 +152,6 @@ def build(md, L, li, t, B, p0, par=0):
         ("pcw", "bf16", 12, PROJ),
         ("py", "fp32", 3, PROJ),
         ("pf", "fp32", 3, PROJ),
-        ("wba", "bf16", 64, [92]),
         ("gx", "bf16", 17, GDN),
         ("cst", "bf16", 108, GDN),
         ("adt", "fp32", 2, GDN),
