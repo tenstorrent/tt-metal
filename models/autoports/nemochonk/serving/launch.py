@@ -90,6 +90,11 @@ def interleave_options(parser):
         help="Use four expert streams after the first three groups on the T128 trace",
     )
     parser.add_argument(
+        "--four-scatter",
+        action=argparse.BooleanOptionalAction,
+        help="Scatter index winners on four data movers in standard 384-row attention windows",
+    )
+    parser.add_argument(
         "--short-projection",
         action=argparse.BooleanOptionalAction,
         help="Use 38 GDP readers and eight W1 tiles per ring on the 128-row prompt trace",
@@ -253,6 +258,10 @@ def options(argv=None):
         parser.error("--expert-read requires --local-plans")
     if args.short_fourth and not args.dual:
         parser.error("--short-fourth requires split expert storage")
+    if args.four_scatter and not (
+        args.dual and args.shadow_v and 32768 <= args.context < 262144 and not args.bf16_million
+    ):
+        parser.error("--four-scatter needs --dual --shadow-v and a standard 32K to <256K context")
     if args.short_projection and not (args.dual and args.shadow_v):
         parser.error("--short-projection needs --dual --shadow-v")
     if args.batch_route and not (
@@ -357,6 +366,7 @@ def weight_environment(args):
         NEMO_EXPERT_READ=getattr(args, "expert_read", None) or "",
         NEMO_LOCAL_PLANS=str(int(bool(args.local_plans))),
         NEMO_SHORT_FOURTH=str(int(bool(getattr(args, "short_fourth", False)))),
+        NEMO_FOUR_SCATTER=str(int(bool(getattr(args, "four_scatter", False)))),
         NEMO_SHORT_PROJECTION=str(int(bool(getattr(args, "short_projection", False)))),
         NEMO_BATCH_ROUTE=getattr(args, "batch_route", None) or "",
         NEMO_BATCH_UNPACK=str(int(bool(args.batch_unpack))),

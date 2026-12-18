@@ -52,7 +52,7 @@ class Profile:
             "--early-experts",
         ]
         if self.users == 16:
-            args += ["--batch-route", "both14", "--deep-experts"]
+            args += ["--batch-route", "both14", "--deep-experts", "--four-scatter"]
         if self.name == "million":
             args += ["--bf16-million", "--page-order", "xor", "--million-scan", "ring", "--protect-gdp", "half"]
         elif self.snapshots:

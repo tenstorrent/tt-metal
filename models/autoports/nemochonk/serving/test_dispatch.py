@@ -136,6 +136,20 @@ class TestDispatch(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options(["--dual", "--no-local-plans", "--expert-read", name])
 
+    def test_scatter(self):
+        from . import sweep
+
+        flags = "--dual --shadow-v --four-scatter".split()
+        for c in (73728, 131072):
+            config = options([*flags, "--context", str(c)])
+            self.assertTrue(options(sweep.flags(config)).four_scatter)
+            with TemporaryDirectory() as tmp:
+                env, _ = command(config, tmp)
+            self.assertEqual(env["NEMO_FOUR_SCATTER"], "1")
+        for c in (16384, 262144):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options([*flags, "--context", str(c)])
+
     def test_candidate_routes(self):
         from . import shadow, sweep
 

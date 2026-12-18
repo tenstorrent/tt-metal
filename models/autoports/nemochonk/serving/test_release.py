@@ -46,6 +46,7 @@ class Release(unittest.TestCase):
             self.assertEqual(opt.shared_w1, 0)
             self.assertTrue(opt.row_decode and opt.early_experts and opt.short_projection and opt.rolling_gdp)
             self.assertEqual(opt.expert_read, "all_late2")
+            self.assertEqual(bool(opt.four_scatter), opt.users == 16)
             self.assertEqual(opt.batch_route, "both14" if profile.users == 16 else None)
             self.assertEqual(bool(opt.deep_experts), profile.users == 16)
             self.assertEqual(opt.protect_gdp, "half" if profile == MILLION else None)

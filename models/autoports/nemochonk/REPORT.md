@@ -1,17 +1,17 @@
-Current item: Qualify the 4096-row expert pipeline and million-token relay | Started 2026-12-18T23:47:52Z | Next: Check HTTP accuracy and four-way scatter | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
+Current item: Enable four-way index scatter on standard 384-row windows | Started 2026-12-18T23:48:32Z | Next: Measure candidate expert schedules and mixed GDP readers | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 23:20 UTC, 18 December
+## Checkpoint at 23:48 UTC, 18 December
 
 Validation is in progress on four Blackhole chips. These checkpoints span different commits. Each decoder block is one program. Prompt attention overlaps adjacent projections where specified. The standard and million-token profiles have different KV budgets. Final checks must use the selected defaults for each profile.
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 at 32768 took 6.9792 ms (66.916%) on 1797634904 with split experts, full BF16 shared W1. B16 at 32768 took 21.8919 ms with compact bins and down unpack on 1797631999. Earlier one-million-position BF16 KV took 8.3678 ms (65.13%) with mixed shared W1 on 1797627213. | Verify marker-free timings, choose the faster equivalent B16 schedule and repeat on selected weights. |
+| Sampled decode on seeded KV | B1 at 32768 took 6.4643 ms (72.246%) on 1797637038 with split experts and full BF16 shared W1. B16 at 32768 took 21.4258 ms (61.713%) on 1797636818. Earlier one-million-position BF16 KV took 8.3678 ms (65.13%) with mixed shared W1 on 1797627213. | Verify marker-free timings, choose the faster equivalent B16 schedule and repeat on selected weights. |
 | Cold prompt through adapter | 1797631472 B16 capacity and BF16 shared W1. T128/4096/32768 took 0.05689/0.48010/4.15605 s (4.27/16.46/15.44% FPU). 1797633366 B1 T1048576 took 260.153 s. 1797635264 on the new ring took 236.742 s to prefill 1048064 rows. | Historical FPU floors omit GDP recurrence. Recheck with release profiles. |
 | Served | HTTP 1797635533 at e863e66ac6, 128 tokens out. Single-user T128/4096/32768 151.64/147.77/143.48 tokens/s and TTFT 0.05947/0.48044/4.13158 s. All three TTFT targets met. COMPLETE at 128/128. B16 50.08/21.84/16.09 tokens/s/user including prompt interleaving, 801.05/184.89/27.70 total decode tokens/s. No host sampling across 3358 timed steps. | Reconstruct short prompt expert floors and repeat at the selected cadence. |
-| FP32 comparison | 1797633960 standard and 1797634674 conversation pass. Agent p95 .008884 and .009080, five restored turns exactly equal to cold. At 1M, 1797635264 mean .001912, p95 .006748, top1 99.17%. | The million profile still fails the agent check at 33811, p95 .010211 on 1797635158. Testing more BF16 GDP projections. |
+| FP32 comparison | 1797633960 standard and 1797634674 conversation pass. Agent p95 .008884 and .009080, five restored turns exactly equal to cold. At 1M, 1797635264 mean .001912, p95 .006748, top1 99.17%. | The million profile now passes the agent check at 33811 with five more BF16 GDP layers, p95 .007732 on 1797636658 vs .010211 on 1797635158. Repeat after changing relay transport. |
 | Served evaluations | GPQA 10/10 in 457 s (95% Wilson 72.25–100%), SWE Verified 1/2 (9.45–90.55%) in 341.80 s plus 191.38 s verification, both submitted. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
 
 The [board ledger](#time-and-api-equivalent-cost) links job IDs below to model commits, command lines, exit status and measured device hours. See the experiments [through 11:29 UTC](EXPERIMENTS_01.md) and [11:30–20:27 UTC](EXPERIMENTS_02.md) for plans, comparisons, failures and remaining risks. The item ledger below includes overlapping work.
@@ -1593,3 +1593,5 @@ Batched lead prototype 0.053 h. CPU checks on 55 simulated placements with 10–
 23:47 UTC. 1797637439 f16bff50c4 (77 s) P811008 tagged prefetch 14.207 µs/query vs 14.151 handoff alone, 8.339 vs 8.187 in scan. Drop prefetch. Extend handoff validation to 35 cases from 32768 through 1044480. Host configuration and tests .03 h estimate. 1797637516 f16bff50c4 (65 s) T4096 L5/27 all 14 pipeline snapshots exact. Control 9076/9048 µs, split+tilize 8777/8808, plus lane reuse 8854/8704, plus packing 8840/8814. Potential saving 7–9 ms at 4096. Compare all 28 layers with alternating order and exact rank checks before selecting. Estimate .04 h implementation + .04 h device.
 
 1797637581 f16bff50c4 (54 s) paired four-mover DSA 50 exact synthetic checks. At prefixes 0/4096/8192/12288/16384/20480/24576/28672 saves 52/179/208/285/240/277/298/364 µs per DSA vs two movers. Sum times the attention depth gives the 32K upper bound on TTFT improvement. No gain at 32768 where the native schedule switches. Qualify in the standard layout, estimate .03 h.
+
+23:48 UTC. Standard 1797637636 (58 s, 689b167f32) passed all 1920 rows. Agent p95 .008884. Enable four scatter on standard and session 384-row windows only, expected 15.2 ms saving across 8 attention layers at 32768. Configuration plus unit tests .012 h, pipeline and handoff .021 h. Independent CPU HiFi4 projection model reproduced all 8192 captured FP32 values exactly. The discrepancy vs fp32 is alignment within groups of eight products. Correction analysis estimate .14 h.

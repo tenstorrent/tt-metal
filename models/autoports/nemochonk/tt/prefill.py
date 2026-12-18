@@ -49,6 +49,7 @@ class Prefill:
     dense_pipeline = 1
     long_layout = True
     standard_dsa = True
+    four_scatter = False
     later_gdp_mode = None
     ordered_layers = 0
     rolling_gdp = False
@@ -93,6 +94,7 @@ class Prefill:
                     if self.standard_dsa and pair.stage.local_kv:
                         # BF16 keys fit in the local gather layout. Keep projection
                         # and index workers busy across the 512-row windows.
+                        pair.stage.four_scatter = self.four_scatter
                         pair.stage.overlap_projections = True
                         pair.stage.interleave_rows = True
                         pair.stage.local_index = 4
