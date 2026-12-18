@@ -25,28 +25,30 @@ FP, BF = ttnn.float32, ttnn.bfloat16
 TB = {FP: 4096, BF: 2048}
 WY_TILES, SC_TILES = 42, 8
 
-# (id, dtype, pages, unpack-to-dest fp32)
-P1_CBS = [(0, BF, 24), (1, BF, 12), (2, FP, 2), (4, FP, 5), (6, FP, 4), (7, FP, 6),
-          (8, FP, 1), (9, FP, 12), (10, FP, 12), (11, FP, 9), (12, FP, 9), (13, FP, 9), (14, FP, 9), (15, FP, 12),
-          (16, FP, 6), (17, FP, 12), (18, FP, 6), (19, FP, 16), (20, FP, 8), (21, FP, 4), (22, FP, 4),
-          (24, FP, 12), (25, FP, 6), (26, FP, 1), (29, FP, 6)]
+# (id, dtype, pages) per phase (kernels/chunk/chunk_cbs.h)
+P1_CBS = [(0, BF, 24), (1, BF, 12), (2, FP, 2), (4, FP, 12), (6, FP, 7), (7, FP, 6), (8, FP, 6), (9, FP, 12),
+          (10, FP, 12), (11, FP, 6), (12, FP, 6), (13, FP, 3), (14, FP, 3), (15, FP, 12), (16, FP, 6), (17, FP, 12),
+          (18, FP, 6), (19, FP, 16), (20, FP, 8), (21, FP, 4), (22, FP, 4), (23, FP, 3), (24, FP, 12), (25, FP, 6),
+          (26, FP, 1), (29, FP, 14), (30, BF, 12)]
 P1_FP32 = (29,)
 P2_CBS = [(0, FP, 4), (1, FP, 32), (2, FP, 8), (3, FP, 4), (4, FP, 4), (5, FP, 4), (6, FP, 4)]
 P2_FP32 = (0, 2, 6)
-P3_CBS = [(0, BF, 24), (2, FP, 1), (4, FP, 5), (6, FP, 1), (8, FP, 1), (9, FP, 12),
-          (10, FP, 12), (11, FP, 8), (12, FP, 8), (13, FP, 6), (15, FP, 3), (16, FP, 2), (17, FP, 12), (18, FP, 6),
-          (21, FP, 4), (22, FP, 4), (26, FP, 1), (27, BF, 8), (28, FP, 8), (29, FP, 6)]
+P3_CBS = [(0, BF, 24), (2, FP, 1), (4, FP, 12), (6, FP, 1), (8, FP, 3), (9, FP, 12), (10, FP, 12), (11, FP, 8),
+          (12, FP, 8), (13, FP, 6), (15, FP, 3), (16, FP, 2), (17, FP, 12), (18, FP, 6), (21, FP, 4), (22, FP, 4),
+          (26, FP, 1), (27, BF, 8), (28, FP, 8), (29, FP, 8), (30, BF, 12)]
 P3_FP32 = (28, 29)
 
 
 def const_tiles() -> torch.Tensor:
-    t = torch.zeros(5, 32, 32)
-    t[0] = 1.0
-    t[1] = torch.tril(torch.ones(32, 32))
-    t[2] = torch.tril(torch.ones(32, 32), -1)
-    t[3] = torch.eye(32)
-    t[4, :, 31] = 1.0
-    return t.reshape(5 * 32, 32)
+    """kernels/chunk/chunk_compute.h C_*: ones, c <= r, c < r, I, M_1 .. M_16 (recursive inverse), Q_0 .. Q_2."""
+    from .chunked_ref import masks_k
+
+    r = torch.arange(32)
+    t = [torch.ones(32, 32), torch.tril(torch.ones(32, 32)), torch.tril(torch.ones(32, 32), -1), torch.eye(32)]
+    t += masks_k(32)
+    t += [((32 * s + r[None, :]) <= (3 * r[:, None] + 2)).float() for s in range(3)]
+    assert len(t) == 12
+    return torch.cat(t)
 
 
 def _cbs(table, cores):

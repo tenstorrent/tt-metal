@@ -1,5 +1,7 @@
 // Chunked GDP prefill, phase 1 (parallel over (head, chunk) items): the chunk's WY factors W, U0 and its transfer
-// pair A = Gamma_L I - K~^T W, B = K~^T U0 (tt/gdp/chunked_ref.py, rows in j-major blocks r = j*32 + t).
+// pair A = Gamma_L I - K~^T W, B = K~^T U0 (tt/gdp/chunked_ref.py chunked_t). Rows are t-major (r = 3t + j), so
+// the sub-step order is the row order and T = (I + N)^-1 is block lower triangular in 32-row tiles: the diagonal
+// tiles are inverted by recursive halving (stable), the others by block forward substitution.
 // Runtime arg 0: items on this core.
 #include "chunk_compute.h"
 #include "chunk_cbs.h"
@@ -7,28 +9,11 @@
 using namespace gc;
 using namespace gcb;
 
-// out[r, c] (3x3 tiles) = (init ? cb_init[r, c] : 0) + sum_s a[r, s] @ b[s, c]  ->  cb_out (9 tiles, row major)
-ALWI void mm33(uint32_t a, uint32_t b, uint32_t cb_init, uint32_t cb_out) {
-    for (uint32_t i0 = 0; i0 < 9; i0 += 3) {
-        acq();
-        if (cb_init != 0xFF) {
-            cp_init(cb_init);
-            for (uint32_t i = 0; i < 3; ++i) {
-                copy_tile(cb_init, i0 + i, i);
-            }
-        }
-        mm_init(a, b);
-        for (uint32_t i = 0; i < 3; ++i) {
-            const uint32_t r = (i0 + i) / 3, c = (i0 + i) % 3;
-            for (uint32_t s = 0; s < 3; ++s) {
-                matmul_tiles(a, b, r * 3 + s, s * 3 + c, i);
-            }
-        }
-        commit(3);
-        packn(cb_out, 0, 3);
-        rel();
-    }
-}
+// lower tile (i, s) -> index in cb_d / cb_n (chunk_cbs.h)
+constexpr uint32_t lt(uint32_t i, uint32_t s) { return i == s ? i : (i == 1 ? 3 : (s == 0 ? 4 : 5)); }
+// T tile (i, s), s <= i: (cb, index)
+ALWI uint32_t t_cb(uint32_t i, uint32_t s) { return i == s ? cb_inv : cb_toff; }
+ALWI uint32_t t_ix(uint32_t i, uint32_t s) { return i == s ? i : (i == 1 ? 0 : (s == 1 ? 1 : 2)); }
 
 void kernel_main() {
     const uint32_t items = get_arg_val<uint32_t>(0);
@@ -36,200 +21,271 @@ void kernel_main() {
     cb_wait_front(cb_c, N_CONST);
     for (uint32_t it = 0; it < items; ++it) {
         {
-        DeviceZoneScopedN("c1-gate");
-        // ---- gates (reader: exact G tiles, beta broadcast): G, Gamma = exp(G), ratn = -exp(G_L - G),
-        // GLI = exp(G_L) I -> cb_g; Dt -> cb_d
-        cb_wait_front(cb_gx, 3);
-        acq();
-        cp_init(cb_gx);
-        copy_tile(cb_gx, 0, 0);  // G
-        copy_tile(cb_gx, 0, 1);
-        copy_tile(cb_gx, 2, 2);  // G_L
-        copy_tile(cb_gx, 2, 3);
-        sexp(1);                 // Gamma
-        sub_binary_tile_init();
-        sub_binary_tile(2, 0, 2);  // G_L - G
-        sexp(2);
-        smul(2, F_MINUS1);       // ratn
-        sexp(3);
-        rmul(cb_c, C_I, 3);      // GLI
-        commit(4);
-        packn(cb_g, 0, 4);
-        rel();
-        decay_matrix(cb_gx, cb_c, cb_d);
-        cb_pop_front(cb_gx, 3);
-        }
-        {
-        DeviceZoneScopedN("c1-norm");
-        // ---- K rows normalized, transposed
-        cb_wait_front(cb_k, 12);
-        l2norm_rows(cb_k, 3, cb_c, cb_tmp, cb_rs, cb_kn, 0);
-        cb_wait_front(cb_kn, 12);
-        transpose_n(cb_kn, 12, cb_kt);
-        cb_wait_front(cb_kt, 12);
-        cb_wait_front(cb_d, 1);
-        cb_wait_front(cb_b, 3);
-        cb_wait_front(cb_g, 4);
-
-        }
-        {
-        DeviceZoneScopedN("c1-gram");
-        // ---- P = -N, N[j, j'] = B_j * (Kn_j Kn_j'^T) * Dt * mask(j, j')
-        for (uint32_t i0 = 0; i0 < 9; i0 += 3) {
+            DeviceZoneScopedN("c1-gate");
+            // Gamma_i = exp(G), ratn_i = -exp(G_L - G), GLI = exp(G_L) I -> cb_g (7); F per lower tile -> cb_d (6)
+            cb_wait_front(cb_gx, GX_P1);
+            cb_wait_front(cb_b, 3);
             acq();
-            mm_init(cb_kn, cb_kt);
+            cp_init(cb_gx);
             for (uint32_t i = 0; i < 3; ++i) {
-                const uint32_t j = (i0 + i) / 3, jp = (i0 + i) % 3;
+                copy_tile(cb_gx, GX_GC + i, i);
+            }
+            for (uint32_t i = 0; i < 3; ++i) {
+                sexp(i);
+            }
+            commit(3);
+            packn(cb_g, 0, 3);
+            rel();
+            acq();
+            cp_init(cb_gx);
+            copy_tile(cb_gx, GX_GL, 3);
+            for (uint32_t i = 0; i < 3; ++i) {
+                copy_tile(cb_gx, GX_GC + i, i);
+            }
+            sub_binary_tile_init();
+            for (uint32_t i = 0; i < 3; ++i) {
+                sub_binary_tile(3, i, i);  // G_L - G
+            }
+            for (uint32_t i = 0; i < 3; ++i) {
+                sexp(i);
+                smul(i, F_MINUS1);
+            }
+            commit(3);
+            packn(cb_g, 0, 3);
+            rel();
+            acq();
+            cp_init(cb_gx);
+            copy_tile(cb_gx, GX_GL, 0);
+            sexp(0);
+            rmul(cb_c, C_I, 0);
+            commit(1);
+            packn(cb_g, 0, 1);
+            rel();
+            // F_is = b_r * exp(G_r - G_r') * (r' < r): diagonal tiles strictly lower, the others all below
+            for (uint32_t i = 0; i < 3; ++i) {
+                decay_tile(cb_gx, GX_GC + i, GX_GR + i, cb_c, C_TRIS, cb_b, i, cb_d);
+            }
+            decay_tile(cb_gx, GX_GC + 1, GX_GR + 0, cb_c, 0xFF, cb_b, 1, cb_d);  // (1,0)
+            decay_tile(cb_gx, GX_GC + 2, GX_GR + 0, cb_c, 0xFF, cb_b, 2, cb_d);  // (2,0)
+            decay_tile(cb_gx, GX_GC + 2, GX_GR + 1, cb_c, 0xFF, cb_b, 2, cb_d);  // (2,1)
+            cb_pop_front(cb_gx, GX_P1);
+        }
+        {
+            DeviceZoneScopedN("c1-norm");
+            cb_wait_front(cb_k, 12);
+            l2norm_rows(cb_k, 3, cb_c, cb_tmp, cb_rs, cb_kn, 0);
+            cb_pop_front(cb_k, 12);
+            cb_wait_front(cb_kn, 12);
+            transpose_n(cb_kn, 12, cb_kt);
+        }
+        {
+            DeviceZoneScopedN("c1-gram");
+            // N_is = (Kn_i Kn_s^T) * F_is for the 6 lower tiles
+            cb_wait_front(cb_kt, 12);
+            cb_wait_front(cb_d, 6);
+            for (uint32_t g0 = 0; g0 < 6; g0 += 3) {
+                acq();
+                mm_init(cb_kn, cb_kt);
+                for (uint32_t x = 0; x < 3; ++x) {
+                    const uint32_t n = g0 + x;  // lower tile index
+                    const uint32_t i = n < 3 ? n : (n == 3 ? 1 : 2), s = n < 3 ? n : (n == 5 ? 1 : 0);
+                    for (uint32_t kt = 0; kt < 4; ++kt) {
+                        matmul_tiles(cb_kn, cb_kt, i * 4 + kt, s * 4 + kt, x);
+                    }
+                }
+                for (uint32_t x = 0; x < 3; ++x) {
+                    rmul(cb_d, g0 + x, x);
+                }
+                commit(3);
+                packn(cb_n, 0, 3);
+                rel();
+            }
+            cb_pop_front(cb_kt, 12);
+            cb_pop_front(cb_d, 6);
+        }
+        {
+            DeviceZoneScopedN("c1-inv");
+            cb_wait_front(cb_n, 6);
+            // diagonal tiles: Inv_2 = I - N * M_1; Inv_2k = Inv_k - Inv_k (N * M_k) Inv_k for k = 2 .. 16
+            acq();
+            emul_init(cb_n, cb_c);
+            for (uint32_t i = 0; i < 3; ++i) {
+                mul_tiles(cb_n, cb_c, i, C_M1, i);
+            }
+            for (uint32_t i = 0; i < 3; ++i) {
+                rsub(cb_c, C_I, i);
+            }
+            commit(3);
+            packn(cb_inv, 0, 3);
+            rel();
+            for (uint32_t l = 1; l < 5; ++l) {
+                cb_wait_front(cb_inv, 3);
+                acq();
+                emul_init(cb_n, cb_c);
+                for (uint32_t i = 0; i < 3; ++i) {
+                    mul_tiles(cb_n, cb_c, i, C_M1 + l, i);
+                }
+                commit(3);
+                packn(cb_ob, 0, 3);
+                rel();
+                cb_wait_front(cb_ob, 3);
+                acq();
+                mm_init(cb_inv, cb_ob);
+                for (uint32_t i = 0; i < 3; ++i) {
+                    matmul_tiles(cb_inv, cb_ob, i, i, i);
+                }
+                commit(3);
+                packn(cb_xb, 0, 3);
+                rel();
+                cb_pop_front(cb_ob, 3);
+                cb_wait_front(cb_xb, 3);
+                acq();
+                mm_init(cb_xb, cb_inv);
+                for (uint32_t i = 0; i < 3; ++i) {
+                    matmul_tiles(cb_xb, cb_inv, i, i, i);
+                }
+                for (uint32_t i = 0; i < 3; ++i) {
+                    rsub(cb_inv, i, i);
+                }
+                commit(3);
+                packn(cb_inv, 0, 3);
+                rel();
+                cb_pop_front(cb_xb, 3);
+                cb_pop_front(cb_inv, 3);
+            }
+            cb_wait_front(cb_inv, 3);
+            // off-diagonal: T10 = -T11 (N10 T00), T21 = -T22 (N21 T11), T20 = -T22 (N20 T00 + N21 T10)
+            acq();
+            mm_init(cb_n, cb_inv);
+            matmul_tiles(cb_n, cb_inv, lt(1, 0), 0, 0);
+            matmul_tiles(cb_n, cb_inv, lt(2, 1), 1, 1);
+            matmul_tiles(cb_n, cb_inv, lt(2, 0), 0, 2);
+            commit(3);
+            packn(cb_xb, 0, 3);
+            rel();
+            cb_wait_front(cb_xb, 3);
+            acq();
+            mm_init(cb_inv, cb_xb);
+            matmul_tiles(cb_inv, cb_xb, 1, 0, 0);
+            matmul_tiles(cb_inv, cb_xb, 2, 1, 1);
+            smul(0, F_MINUS1);
+            smul(1, F_MINUS1);
+            commit(2);
+            packn(cb_toff, 0, 2);  // T10, T21
+            rel();
+            cb_wait_front(cb_toff, 2);
+            acq();
+            cp_init(cb_xb);
+            copy_tile(cb_xb, 2, 0);  // N20 T00 (tf32-exact)
+            mm_init(cb_n, cb_toff);
+            matmul_tiles(cb_n, cb_toff, lt(2, 1), 0, 0);
+            commit(1);
+            packn(cb_ob, 0, 1);  // Z
+            rel();
+            cb_pop_front(cb_xb, 3);
+            cb_wait_front(cb_ob, 1);
+            acq();
+            mm_init(cb_inv, cb_ob);
+            matmul_tiles(cb_inv, cb_ob, 2, 0, 0);
+            smul(0, F_MINUS1);
+            commit(1);
+            packn(cb_toff, 0, 1);  // T20
+            rel();
+            cb_pop_front(cb_ob, 1);
+            cb_wait_front(cb_toff, 3);
+            cb_pop_front(cb_n, 6);
+        }
+        {
+            DeviceZoneScopedN("c1-wu");
+            // W = T diag(b Gamma) Kn, U0 = T diag(b) V (T lower: row tile i sums s <= i)
+            cb_wait_front(cb_g, 7);
+            emul_n(cb_b, 3, cb_g, 0, 1, cb_tmp2);  // b * Gamma per row tile
+            cb_wait_front(cb_tmp2, 3);
+            emul_n(cb_kn, 12, cb_tmp2, 0, 4, cb_kb);
+            cb_pop_front(cb_tmp2, 3);
+            cb_wait_front(cb_v, 6);
+            emul_n(cb_v, 6, cb_b, 0, 2, cb_vb);
+            cb_pop_front(cb_v, 6);
+            cb_wait_front(cb_kb, 12);
+            cb_wait_front(cb_vb, 6);
+            for (uint32_t i = 0; i < 3; ++i) {
+                acq();
+                mm_init(cb_inv, cb_kb);
                 for (uint32_t kt = 0; kt < 4; ++kt) {
-                    matmul_tiles(cb_kn, cb_kt, j * 4 + kt, jp * 4 + kt, i);
+                    for (uint32_t s = 0; s <= i; ++s) {
+                        matmul_tiles(t_cb(i, s), cb_kb, t_ix(i, s), s * 4 + kt, kt);
+                    }
                 }
+                commit(4);
+                packn(cb_w, 0, 4);
+                packn(cb_wo, 0, 4);
+                rel();
             }
-            for (uint32_t i = 0; i < 3; ++i) {
-                const uint32_t j = (i0 + i) / 3, jp = (i0 + i) % 3;
-                rmul(cb_d, 0, i);
-                rmul(cb_b, j, i);
-                rmul(cb_c, jp < j ? C_TRIL : C_TRIS, i);
-                smul(i, F_MINUS1);
-            }
-            commit(3);
-            packn(cb_pa, 0, 3);
-            rel();
-        }
-        cb_pop_front(cb_kt, 12);
-        // T = I + P
-        cb_wait_front(cb_pa, 9);
-        for (uint32_t i0 = 0; i0 < 9; i0 += 3) {
-            acq();
-            cp_init(cb_pa);
-            for (uint32_t i = 0; i < 3; ++i) {
-                copy_tile(cb_pa, i0 + i, i);
-            }
-            for (uint32_t i = 0; i < 3; ++i) {
-                if ((i0 + i) % 4 == 0) {
-                    radd(cb_c, C_I, i);
+            for (uint32_t i0 = 0; i0 < 6; i0 += 2) {
+                const uint32_t i = i0 / 2;
+                acq();
+                mm_init(cb_inv, cb_vb);
+                for (uint32_t vt = 0; vt < 2; ++vt) {
+                    for (uint32_t s = 0; s <= i; ++s) {
+                        matmul_tiles(t_cb(i, s), cb_vb, t_ix(i, s), s * 2 + vt, vt);
+                    }
                 }
+                commit(2);
+                packn(cb_u, 0, 2);
+                packn(cb_uo, 0, 2);
+                rel();
             }
-            commit(3);
-            packn(cb_ta, 0, 3);
-            rel();
-        }
-        }
-        // doubling: P <- P^2, T <- T + T P   (T = (I - P0)^-1 after 6 rounds: 2^7 > 96)
-        uint32_t p = cb_pa, pn = cb_pb, t = cb_ta, tn = cb_tb;
-        {
-        DeviceZoneScopedN("c1-dbl");
-        for (uint32_t r = 0; r < 6; ++r) {
-            cb_wait_front(p, 9);
-            mm33(p, p, 0xFF, pn);
-            cb_pop_front(p, 9);
-            cb_wait_front(pn, 9);
-            cb_wait_front(t, 9);
-            mm33(t, pn, t, tn);
-            cb_pop_front(t, 9);
-            uint32_t x = p;
-            p = pn;
-            pn = x;
-            x = t;
-            t = tn;
-            tn = x;
-        }
-        cb_pop_front(p, 9);
-        cb_wait_front(t, 9);
-
+            cb_pop_front(cb_inv, 3);
+            cb_pop_front(cb_toff, 3);
+            cb_pop_front(cb_kb, 12);
+            cb_pop_front(cb_vb, 6);
+            cb_pop_front(cb_b, 3);
         }
         {
-        DeviceZoneScopedN("c1-wu");
-        // ---- W = T diag(b Gamma) K, U0 = T diag(b) V
-        emul_n(cb_b, 3, cb_g, 1, 3, cb_tmp2);  // b_j * Gamma
-        cb_wait_front(cb_tmp2, 3);
-        emul_n(cb_kn, 12, cb_tmp2, 0, 4, cb_kb);
-        cb_pop_front(cb_tmp2, 3);
-        cb_wait_front(cb_v, 6);
-        emul_n(cb_v, 6, cb_b, 0, 2, cb_vb);
-        cb_wait_front(cb_kb, 12);
-        cb_wait_front(cb_vb, 6);
-        for (uint32_t i0 = 0; i0 < 12; i0 += 4) {
-            acq();
-            mm_init(t, cb_kb);
-            for (uint32_t i = 0; i < 4; ++i) {
-                const uint32_t r = (i0 + i) / 4, kt = (i0 + i) % 4;
-                for (uint32_t j = 0; j < 3; ++j) {
-                    matmul_tiles(t, cb_kb, r * 3 + j, j * 4 + kt, i);
+            DeviceZoneScopedN("c1-ab");
+            // K~neg_i = Kn_i * ratn_i, transposed; A = GLI (diagonal tiles) + K~neg^T W; B = -(K~neg^T U0)
+            emul_n(cb_kn, 12, cb_g, 3, 4, cb_kb);
+            cb_pop_front(cb_kn, 12);
+            cb_wait_front(cb_kb, 12);
+            transpose_n(cb_kb, 12, cb_kt);  // tile i*4+m = (K~neg_{i,m})^T
+            cb_pop_front(cb_kb, 12);
+            cb_wait_front(cb_kt, 12);
+            cb_wait_front(cb_w, 12);
+            cb_wait_front(cb_u, 6);
+            for (uint32_t m = 0; m < 4; ++m) {
+                acq();
+                cp_init(cb_g);
+                copy_tile(cb_g, 6, m);  // GLI on the diagonal tile (m, m)
+                mm_init(cb_kt, cb_w);
+                for (uint32_t k = 0; k < 4; ++k) {
+                    for (uint32_t i = 0; i < 3; ++i) {
+                        matmul_tiles(cb_kt, cb_w, i * 4 + m, i * 4 + k, k);
+                    }
                 }
+                commit(4);
+                packn(cb_a, 0, 4);
+                rel();
             }
-            commit(4);
-            packn(cb_w, 0, 4);
-            packn(cb_wo, 0, 4);
-            rel();
-        }
-        for (uint32_t i0 = 0; i0 < 6; i0 += 3) {
-            acq();
-            mm_init(t, cb_vb);
-            for (uint32_t i = 0; i < 3; ++i) {
-                const uint32_t r = (i0 + i) / 2, vt = (i0 + i) % 2;
-                for (uint32_t j = 0; j < 3; ++j) {
-                    matmul_tiles(t, cb_vb, r * 3 + j, j * 2 + vt, i);
+            for (uint32_t m0 = 0; m0 < 4; m0 += 2) {
+                acq();
+                mm_init(cb_kt, cb_u);
+                for (uint32_t x = 0; x < 4; ++x) {
+                    const uint32_t m = m0 + x / 2, vt = x % 2;
+                    for (uint32_t i = 0; i < 3; ++i) {
+                        matmul_tiles(cb_kt, cb_u, i * 4 + m, i * 2 + vt, x);
+                    }
                 }
-            }
-            commit(3);
-            packn(cb_u, 0, 3);
-            packn(cb_uo, 0, 3);
-            rel();
-        }
-        cb_pop_front(t, 9);
-        cb_pop_front(cb_kb, 12);
-        cb_pop_front(cb_vb, 6);
-        cb_pop_front(cb_v, 6);
-        cb_pop_front(cb_k, 12);
-
-        }
-        {
-        DeviceZoneScopedN("c1-ab");
-        // ---- K~neg = Kn * ratn, transposed; A = GLI (diag tiles) + K~neg^T W; B = -(K~neg^T U0)
-        emul_n(cb_kn, 12, cb_g, 2, 12, cb_kb);  // reuse cb_kb for K~neg
-        cb_pop_front(cb_kn, 12);
-        cb_wait_front(cb_kb, 12);
-        transpose_n(cb_kb, 12, cb_kt);  // tile j*4+m = (K~neg_{j,m})^T
-        cb_pop_front(cb_kb, 12);
-        cb_wait_front(cb_kt, 12);
-        cb_wait_front(cb_w, 12);
-        cb_wait_front(cb_u, 6);
-        for (uint32_t m = 0; m < 4; ++m) {
-            acq();
-            cp_init(cb_g);
-            copy_tile(cb_g, 3, m);  // GLI on the diagonal tile (m, m)
-            mm_init(cb_kt, cb_w);
-            for (uint32_t k = 0; k < 4; ++k) {
-                for (uint32_t j = 0; j < 3; ++j) {
-                    matmul_tiles(cb_kt, cb_w, j * 4 + m, j * 4 + k, k);
+                for (uint32_t x = 0; x < 4; ++x) {
+                    smul(x, F_MINUS1);
                 }
+                commit();
+                packn(cb_bo, 0, 4);
+                rel();
             }
-            commit(4);
-            packn(cb_a, 0, 4);
-            rel();
-        }
-        for (uint32_t m0 = 0; m0 < 4; m0 += 2) {
-            acq();
-            mm_init(cb_kt, cb_u);
-            for (uint32_t i = 0; i < 4; ++i) {
-                const uint32_t m = m0 + i / 2, vt = i % 2;
-                for (uint32_t j = 0; j < 3; ++j) {
-                    matmul_tiles(cb_kt, cb_u, j * 4 + m, j * 2 + vt, i);
-                }
-            }
-            for (uint32_t i = 0; i < 4; ++i) {
-                smul(i, F_MINUS1);
-            }
-            commit();
-            packn(cb_bo, 0, 4);
-            rel();
-        }
-        cb_pop_front(cb_kt, 12);
-        cb_pop_front(cb_w, 12);
-        cb_pop_front(cb_u, 6);
-        cb_pop_front(cb_g, 4);
-        cb_pop_front(cb_b, 3);
-        cb_pop_front(cb_d, 1);
+            cb_pop_front(cb_kt, 12);
+            cb_pop_front(cb_w, 12);
+            cb_pop_front(cb_u, 6);
+            cb_pop_front(cb_g, 7);
         }
     }
 }

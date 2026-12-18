@@ -54,8 +54,10 @@ namespace gc {
 constexpr uint32_t F_EPS_L2 = 0x358637BD;  // 1e-6
 constexpr uint32_t F_MINUS1 = 0xBF800000;  // -1
 constexpr uint32_t F_QSCALE = 0x3DB504F3;  // 128^-0.5
-// constant tiles (cb_c): ones, t' <= t, t' < t, identity, column 31 of every row
-constexpr uint32_t C_J = 0, C_TRIL = 1, C_TRIS = 2, C_I = 3, C_R31 = 4, N_CONST = 5;
+// constant tiles (cb_c, chunked.py const_tiles): ones, c <= r, c < r, identity; the recursive-inverse masks M_k
+// (k = 1, 2, 4, 8, 16: r, c in one 2k-block, r in its lower k-block, c in its upper); the output masks Q_s
+// (row t sees rows 32 s + c <= 3 t + 2 of block s)
+constexpr uint32_t C_J = 0, C_TRIL = 1, C_TRIS = 2, C_I = 3, C_M1 = 4, C_Q0 = 9, N_CONST = 12;
 
 ALWI void acq() { tile_regs_acquire(); }
 // DST tile d rounded to the nearest tf32 (see gc_round_tf32)
@@ -139,24 +141,36 @@ ALWI void trunc_tf32(uint32_t d) {
     MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::gc_trunc_tf32<8>, d, VectorMode::RC)));
 }
 
-// Dt[t, t'] = exp(G_t - G_t') for t' <= t, else 0 -> cb_d (1, tf32-rounded), from the reader's exact gate tiles
-// (cb_gx, UnpackToDestFp32, waited: G by row, G by column); every step on the SFPU in fp32.
-ALWI void decay_matrix(uint32_t cb_gx, uint32_t cb_c, uint32_t cb_d) {
+// exp(GC - GR) on the SFPU in fp32 from the reader's exact gate tiles (cb_gx, UnpackToDestFp32, waited: tile gc
+// G by row, tile gr G by column); mask (cb_c tile, 0xFF = none) applied before the exp (no overflow on the
+// unused side) and after; times cb_b tile bi (0xFF = none) -> pushed to cb_out (tf32-rounded).
+ALWI void decay_tile(uint32_t cb_gx, uint32_t gc, uint32_t gr, uint32_t cb_c, uint32_t mask, uint32_t cb_b,
+                     uint32_t bi, uint32_t cb_out) {
     acq();
     cp_init(cb_gx);
-    copy_tile(cb_gx, 0, 0);
-    copy_tile(cb_gx, 1, 1);
+    copy_tile(cb_gx, gc, 0);
+    copy_tile(cb_gx, gr, 1);
     sub_binary_tile_init();
     sub_binary_tile(0, 1, 0);
-    cp_init(cb_c);
-    copy_tile(cb_c, C_TRIL, 1);
-    mul_binary_tile_init();
-    mul_binary_tile(0, 1, 0);  // upper triangle -> 0 before the exp (no overflow)
+    if (mask != 0xFF) {
+        cp_init(cb_c);
+        copy_tile(cb_c, mask, 1);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 1, 0);
+    }
     sexp(0);
-    mul_binary_tile_init();
-    mul_binary_tile(0, 1, 0);
+    if (mask != 0xFF) {
+        mul_binary_tile_init();
+        mul_binary_tile(0, 1, 0);
+    }
+    if (bi != 0xFF) {
+        cp_init(cb_b);
+        copy_tile(cb_b, bi, 2);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 2, 0);
+    }
     commit(1);
-    packn(cb_d, 0, 1);
+    packn(cb_out, 0, 1);
     rel();
 }
 

@@ -1,27 +1,32 @@
 // Chunked GDP prefill, phase 3 (parallel over (head, chunk) items): with the chunk-start state S^T_c,
-// U = U0 - W S^T_c, O = Gamma * (Qn S^T_c) + ((Qn Kn^T) * Dt) U  (the outputs at each token's last sub-step).
+// U = U0 - W S^T_c, O = Gamma * (Qn S^T_c) + ((Qn Kn^T) * E) U  (the outputs at each token's last sub-step; rows
+// of K, W, U0 t-major as in phase 1).
 // Runtime arg 0: items on this core.
 #include "chunk_compute.h"
 #include "chunk_cbs.h"
 using namespace gc;
 using namespace gcb;
-constexpr uint32_t cb_hi8 = cb_pa, cb_lo8 = cb_pb, cb_un = cb_ta, cb_qk = cb_kb, cb_o = cb_vb, cb_qn = cb_tmp2;
+constexpr uint32_t cb_hi8 = cb_n, cb_lo8 = cb_inv, cb_un = cb_toff, cb_qk = cb_kb, cb_o = cb_vb, cb_qn = cb_tmp2;
 
 void kernel_main() {
     const uint32_t items = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup(cb_k, cb_c, cb_kn);
     cb_wait_front(cb_c, N_CONST);
     for (uint32_t it = 0; it < items; ++it) {
-        cb_wait_front(cb_gx, 3);
+        // Gamma_t = exp(G_t); E_s[t, c] = exp(G_t - G of row 32 s + c) where that row is at or before t's last
+        // sub-step (mask Q_s)
+        cb_wait_front(cb_gx, GX_P3);
         acq();
         cp_init(cb_gx);
-        copy_tile(cb_gx, 0, 0);
+        copy_tile(cb_gx, GX3_GC, 0);
         sexp(0);
         commit(1);
         packn(cb_g, 0, 1);
         rel();
-        decay_matrix(cb_gx, cb_c, cb_d);
-        cb_pop_front(cb_gx, 3);
+        for (uint32_t s = 0; s < 3; ++s) {
+            decay_tile(cb_gx, GX3_GC, GX3_GR + s, cb_c, C_Q0 + s, cb_c, 0xFF, cb_d);
+        }
+        cb_pop_front(cb_gx, GX_P3);
 
         cb_wait_front(cb_k, 12);
         l2norm_rows(cb_k, 3, cb_c, cb_tmp, cb_rs, cb_kn, 0);
@@ -70,7 +75,7 @@ void kernel_main() {
         // QK_j = (Qn Kn_j^T) * Dt
         cb_wait_front(cb_qn, 4);
         cb_wait_front(cb_kt, 12);
-        cb_wait_front(cb_d, 1);
+        cb_wait_front(cb_d, 3);
         acq();
         mm_init(cb_qn, cb_kt);
         for (uint32_t j = 0; j < 3; ++j) {
@@ -79,13 +84,13 @@ void kernel_main() {
             }
         }
         for (uint32_t j = 0; j < 3; ++j) {
-            rmul(cb_d, 0, j);
+            rmul(cb_d, j, j);
         }
         commit(3);
         packn(cb_qk, 0, 3);
         rel();
         cb_pop_front(cb_kt, 12);
-        cb_pop_front(cb_d, 1);
+        cb_pop_front(cb_d, 3);
 
         // O_vt = Gamma * (Qn S) + sum_j QK_j U_{j, vt}
         cb_wait_front(cb_qk, 3);

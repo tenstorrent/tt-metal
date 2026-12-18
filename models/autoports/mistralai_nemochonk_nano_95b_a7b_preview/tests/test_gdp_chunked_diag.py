@@ -49,13 +49,13 @@ def main():
               f"gain W {gain(got['W'], ref['W']):.5f} U0 {gain(got['U0'], ref['U0']):.5f} | "
               f"o {rel(od[:, h * 64:(h + 1) * 64], o_r):.2e} gain {gain(od[:, h * 64:(h + 1) * 64], o_r):.5f}",
               flush=True)
-    # per-sub-step-block errors of W for head 0 (rows j*32 + t)
+    # per-row-tile errors of W for head 0 (t-major rows)
     ref = cr.chunk_parts(q[:, 0].double(), k[:, :, 0].double(), v[:, :, 0].double(), glog[:, 0].double(),
                          beta[:, :, 0].double())
     Wd = tiles(wy, 24, 3, 4)
     for j in range(3):
         r = slice(j * 32, (j + 1) * 32)
-        print(f"[diag] head 0 W block j={j}: {rel(Wd[r], ref['W'][r]):.2e}; U0 {rel(tiles(wy, 36, 3, 2)[r], ref['U0'][r]):.2e}",
+        print(f"[diag] head 0 W row tile {j}: {rel(Wd[r], ref['W'][r]):.2e}; U0 {rel(tiles(wy, 36, 3, 2)[r], ref['U0'][r]):.2e}",
               flush=True)
     print("[diag] done", flush=True)
 
