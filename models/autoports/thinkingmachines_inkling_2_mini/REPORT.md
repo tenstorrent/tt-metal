@@ -1,4 +1,4 @@
-Current item: pipeline TP4 sums and causal convolution during HTTP replay | started 2026-12-18 19:58:44 UTC | next: check baseline API results and reversal sensitivity | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
+Current item: test two-term matrix formats and route sensitivity during API checks | started 2026-12-18 20:01:59 UTC | next: verify transport groups on real residuals after replay | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
 
 # Inkling 2 Mini on QB2
 
@@ -1419,3 +1419,7 @@ At 6801132df88 (0.028 device h) against 2643dc0ba64, both TP phases with burst t
 Prior dynamic wide-reduce timings at bfbd6e8c18b were 111.14/1573.37 µs for 128/2048 rows. The two-link per-direction payload minimum is 11.80/188.74 µs. The 2048-row stand-alone sum without convolution took 1033 µs. The last channel stripe waits for 64 FP32 tiles before receiving either pair and executing its convolution. Partition each stripe into bursts of 8, 16 or 32 tiles and exchange the same burst from all stripes before advancing. That allows earlier convolution and overlaps the final worker tail with communication. With unchanged transport throughput the removable tail is at most about 540 µs. Target 250–400 µs per reduction, 24–38 ms per 2048 chunk. Estimate 0.15 h implementation plus 0.04 h for the device comparison. Guarded experimental path only.
 
 The first HTTP replay test at 32a3c87bc37 stopped before API collection (0.044 h). Its output directory under the checkout caused pytest to load the enclosing tt-metal conftest in the separate TTI interpreter, which lacks numpy. This is a harness error. Repeating the same pinned suite and commit with output under the TTI workspace, as in the successful production run. No package, assertion or test changed.
+
+### Mixed format sensitivity
+
+The precision screen takes 0.07 h implementation and about 0.006 device h. At 0a0129c2f2b the eight-term sum error survived BF16 source correction at 0.000194 relative on visit zero. Probe FP16-A after exact binary scaling with the same FP32 destination, and split the K groups by local magnitudes. If FP16-A preserves more partial-product bits, a two-term FP16-A input can fit the same storage and use the same FLOP count as two-term BF16 on early dense and router projections. Also measure changed top-eight sets with identical expert-normalization inputs. Eight full input passes would be four times as much math and are a diagnostic bound. Pipelined residual kernel 42d30a1583f passed independent RVV PACK, MATH, UNPACK, BRISC and NCRISC compilation. Dummy compile-time arguments were corrected from sharded to interleaved DRAM.
