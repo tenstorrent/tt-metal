@@ -101,6 +101,11 @@ VARIANTS = {
     "gelu_approx": dict(gelu_approx=True),
     "qkv16": dict(qkv_fp32=False),
     "res16": dict(residual_fp32=False),
+    "sdpaacc": dict(sdpa_fp32_acc=True),
+    "sl128": dict(env={"GEMMA4_PREFILL_SL_CHUNKS": "128x128"}),
+    "mmauto": dict(env={"GEMMA4_PREFILL_MM_AUTO": "1"}),
+    "sl128acc": dict(sdpa_fp32_acc=True, env={"GEMMA4_PREFILL_SL_CHUNKS": "128x128"}),
+    "expapprox": dict(env={"GEMMA4_PREFILL_EXP_APPROX": "1"}),
 }
 
 
@@ -127,6 +132,20 @@ class PartialWeights:
         self.embed = self.lm_head = None
 
 
+def make_pre(dev, w, cfg, var, **kw):
+    """Gemma4Prefill for a variant; a variant's env settings stay applied until the next make_pre call."""
+    v = dict(VARIANTS[var])
+    env = v.pop("env", {})
+    for k in list(os.environ):
+        if k.startswith("GEMMA4_PREFILL_") and k not in _BASE_ENV:
+            del os.environ[k]
+    os.environ.update(env)
+    return Gemma4Prefill(dev, w, cfg, **v, **kw)
+
+
+_BASE_ENV = {k for k in os.environ if k.startswith("GEMMA4_PREFILL_")}
+
+
 def run_layers(args):
     dev = open_dev()
     cfg = Gemma4Config.from_snapshot()
@@ -150,7 +169,7 @@ def run_layers(args):
     allres = {}
     golds = {i: load_gold(text, f"layer_{i:02d}.pt") for i in layers}
     for var in args.variants.split(","):
-        pre = Gemma4Prefill(dev, w, cfg, **VARIANTS[var])
+        pre = make_pre(dev, w, cfg, var)
         res = {}
         for i in layers:
             g = golds[i]
@@ -224,7 +243,7 @@ def run_model(args):
     log(f"weights loaded {time.time() - t0:.1f}s")
     summary = {}
     for var, text in [(v, t) for v in args.variants.split(",") for t in args.texts.split(",")]:
-        pre = Gemma4Prefill(dev, w, cfg, **VARIANTS[var])
+        pre = make_pre(dev, w, cfg, var)
         ids = load_gold(text, "ids.pt")
         n = ids.shape[0]
         P = -(-n // 128) * 128
@@ -234,7 +253,7 @@ def run_model(args):
             layout2, tables2, kv2, bufs2 = make_kv(
                 dev, cfg, cfg.n_layers, max(P, 2048), ring=cfg.window + args.chunk + 256
             )
-            pre_c = Gemma4Prefill(dev, w, cfg, chunk=args.chunk, **VARIANTS[var])
+            pre_c = make_pre(dev, w, cfg, var, chunk=args.chunk)
             lgc = ttnn.to_torch(pre_c.forward(tokens, [0], [n], tables2, kv2, layout2)).float()[0, 0, 0]
             del kv2
             for b in bufs2.values():
