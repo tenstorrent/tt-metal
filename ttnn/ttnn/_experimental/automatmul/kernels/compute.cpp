@@ -32,20 +32,20 @@
 // first min(KB, max(0, AMM_KV - b KB)) K tiles (the global CB's padded K rows hold whatever the prefetcher read past the
 // weight's shard, as tt-metal's gathered program skips them by its unpadded in0 shard widths); a block with none is
 // still waited for and popped. Without it every block is KB deep (the other programs: unchanged).
-// AMM_KROT (host define, GCB3 2026-12-18, DESIGN.md 2.73): the blocks arrive rotated by this core's ring index
+// AMM_KROT (host define, GCB3 2026-12-18, DESIGN.md 2.74): the blocks arrive rotated by this core's ring index
 // (runtime arg 4): stream block b is K block (b + ring) % NB (tt-metal's stream_in1 ring order), so AMM_KV's real
 // depth is taken at that K block.
-// AMM_PIPE (host define, GCB3, DESIGN.md 2.73): a Metal 2.0 program whose weight arrives over a PrefetcherPipe: in1 is
+// AMM_PIPE (host define, GCB3, DESIGN.md 2.74): a Metal 2.0 program whose weight arrives over a PrefetcherPipe: in1 is
 // the pipe's relay DFB (accessor "in1"), whose TRISC-side pointers must be aligned to the pipe's durable cursor by
 // constructing it once before use (DataflowBuffer(dfb::in1)); every DFB id equals its CB index ct arg (checked).
 // AMM_PIPE_PLANT (race-test hook, pipe programs only, SPILL 0): the planted race: each weight block is popped (its
 // pipe entry handed back to the sender) before the unpacker reads it, which then reads the slot behind the moved
 // read pointer; the race test must catch it.
-// AMM_MATH_ACT (host define, GCB4, DESIGN.md 2.73 "Native epilogue"; pipe programs): any other ttnn unary op, by
+// AMM_MATH_ACT (host define, GCB4, DESIGN.md 2.74 "Native epilogue"; pipe programs): any other ttnn unary op, by
 // tt-metal's own SFPU defines (unary_op_utils get_defines, id ACTIVATION, idst i_): SFPU_OP_INIT_ACTIVATION once after
 // the hw startup, SFPU_OP_FUNC_ACTIVATION on the math thread over the final Dst tiles before their commit (after the
 // fused bias), as minimal_matmul's fused activation. Never with AMM_SFPU_ACT / AMM_SWIGLU / AMM_PACK_RELU.
-// AMM_UNTILIZE (host define = the row-major output CB's index, GCB4, DESIGN.md 2.73 "Native epilogue"; pipe programs):
+// AMM_UNTILIZE (host define = the row-major output CB's index, GCB4, DESIGN.md 2.74 "Native epilogue"; pipe programs):
 // tt-metal's untilize_out. The body packs its tilized [MR][W] result (epilogue applied) into cb_out (ct arg 2, then an
 // L1 staging CB) as always; a last pass copies each tile row's W tiles back into Dst, AMM_UNT_B at a time
 // (AMM_UNT_B divides W, <= 4), and pack_untilize_dest<AMM_UNT_B, W> writes them as 32 rows of W x 32 datums into the

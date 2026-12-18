@@ -22,6 +22,7 @@ ones this package applies (the ops' arguments):
   CCL_MC=1            C++ (GCL): FusedAG on a Galaxy group gathers by fabric multicast instead of store-and-forward
   CCL_OCHUNK=1        C++ (GCL4): all_gather_matmul chunks written natively by the 2D program (off: wrong data on QB2
                       291947, diagnosis only); chunked calls slice the one output otherwise
+  CCL_OCHUNK_FUSED=1  C++ (GCL4): the fused AG program writes all_gather_matmul chunks natively (unchecked: diagnosis only)
   CCL_MM_PLAN=ROWS|2D|BANDS|1D  C++ (GCL4): the collectives' split-path matmul forced to that plan (through matmul_io,
                       as amm.matmul's plan=; the bias / activation check of every plan kind; A / B only)
   FABRIC_BIT=1        C++: plan and build every call under the fabric bit (DESIGN.md 2.41 item 4: NoC1 DRAM reads
@@ -67,9 +68,9 @@ ones this package applies (the ops' arguments):
                       instead of BLK's K strips (8 reads of ibw / 8 tiles per column and block; DESIGN.md 2.46)
   1D_ILSTV=0          C++: an in-place [N, K] weight's (trb) 1D read priced with DBK-1's barrier tail instead of
                       BLK-1b's share starvation (il_starve; DESIGN.md 2.46; A / B only)
-  1D_KGRID=1          C++: a 1D strip read's door factor between door_kresp's 0.1 GHz grid points from the grid point
-                      below, capped by the door time of the grid point above (non-increasing in cycles at every
-                      clock; held: DESIGN.md 2.54; A / B only)
+  1D_KGRID=0          C++: a 1D strip read's door factor between door_kresp's 0.1 GHz grid points from the nearest grid
+                      point (the saw of up to +7 % in cycles at each half step) instead of the grid point below's,
+                      capped by the door time of the grid point above (DESIGN.md 2.54, 2.61; A / B only)
   1D_STRAD=0          C++: a 1D strip read whose busiest straddled bank (every reader also reads another bank's segment)
                       priced without its block boundary (L_RD_IN1 per block; DESIGN.md 2.61 PLN3; A / B only)
   1D_HMARGIN=0|5|7    C++: a sub-device 1D candidate priced on the column model only (0), or with one west-count variant
@@ -167,13 +168,13 @@ ones this package applies (the ops' arguments):
                       it (the race test must fail with it; never for use)
   GCB_KCB2=1          C++ (GCBFIX, DESIGN.md 2.64 "KCB"): the old spill pair pick (two GCB pages per partials pass),
                       which reads past the ring when a pair starts on its last page (the A/B test; never for use)
-  PIPE_SWAP=1         C++ (GCB3, DESIGN.md 2.73): the prefetcher_pipes program's RISCs swapped (activation reads on NoC0,
+  PIPE_SWAP=1         C++ (GCB3, DESIGN.md 2.74): the prefetcher_pipes program's RISCs swapped (activation reads on NoC0,
                       the pipe consumer and output writer on NoC1): the race test's second arm
   PIPE_PLANT=1        C++ (GCB3): the planted race: compute pops each weight block (its pipe entry handed back) before
                       the unpacker reads it (unspilled blocks only; the race test must fail with it; never for use)
   PIPE_STREAM=1       C++ (GCB4): mcast_in0 over pipes streams the activation (a two-block ring, every worker reads
                       every block) at any size, as it does when M x K does not fit L1 (the test of that path)
-  PIPE_IN0W=n         C++ (GCB5, DESIGN.md 2.73): the pipe programs' activation reads in flight (gcb_in0 / pipe_in0
+  PIPE_IN0W=n         C++ (GCB5, DESIGN.md 2.74): the pipe programs' activation reads in flight (gcb_in0 / pipe_in0
                       IN0_WIN, 1..15; default 8): the A/B of the activation gather's NoC load against the stream
 (The hooks only the removed Python planner read, MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA,
 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP, MLP_*, XRD_ACCT / _*_DELAY / _DEPTH / _NSP / _DBG*, XRS_*, are refused as
@@ -190,7 +191,7 @@ and call reset_caches() after changing one in a running process (a newly prepare
 import os
 
 KNOWN = frozenset({"SP_FORCE", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
-                   "CCL_SWAP", "CCL_LINE", "CCL_MC", "CCL_MM_PLAN", "CCL_OCHUNK", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
+                   "CCL_SWAP", "CCL_LINE", "CCL_MC", "CCL_MM_PLAN", "CCL_OCHUNK", "CCL_OCHUNK_FUSED", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
                    "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "2D_I1VC", "BANDS_GSND", "BANDS_GPROG", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_TRAOV", "2D_TRAOV", "2D_BLKMAX", "1D_BLKMAX", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY", "1D_SDOY", "CAL2",

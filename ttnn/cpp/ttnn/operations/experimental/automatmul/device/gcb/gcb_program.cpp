@@ -163,7 +163,7 @@ ProgramDescriptor build_gcb_program(const GcbShape& s, const GcbPlan& p, const G
     for (const auto& c : io.ring) {
         rr.emplace_back(c, c);
     }
-    // GCB5 (DESIGN.md 2.73 "Dispatch"): merged into rectangles; one range per core made R kernel groups and config
+    // GCB5 (DESIGN.md 2.74 "Dispatch"): merged into rectangles; one range per core made R kernel groups and config
     // destinations per launch
     const CoreRangeSet ring = CoreRangeSet(rr).merge_ranges();
     ProgramDescriptor pd;

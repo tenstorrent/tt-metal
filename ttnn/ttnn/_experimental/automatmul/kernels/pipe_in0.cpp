@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
-// automatmul PIPE (GCB3, DESIGN.md 2.73), mcast_in0 form: every worker computes all of M for its own columns, so every
+// automatmul PIPE (GCB3, DESIGN.md 2.74), mcast_in0 form: every worker computes all of M for its own columns, so every
 // worker needs the whole activation, [MR][Kt] tiles, resident in its in0 DFB as NB blocks of [MR][KB] tiles (block b =
 // K tiles b KB .. b KB + KB - 1, rows row-major inside the block: compute.cpp's A_RES layout). tt-metal multicasts it
 // from sender cores; here every worker reads it directly, so no core waits on another's credit.
@@ -42,7 +42,7 @@
 #include "amm_rd1.h"
 #endif
 
-// GCB5 (DESIGN.md 2.73 "Dispatch"): the NoC x / y list (shard owners or workers) is the same on every worker: common
+// GCB5 (DESIGN.md 2.74 "Dispatch"): the NoC x / y list (shard owners or workers) is the same on every worker: common
 // runtime varargs (AMM_IN0_COMMON, set by every pipe program), each worker's own args 0 .. 3 (3: MODE 1's page 0)
 #ifdef AMM_IN0_COMMON
 #define IN0_X(k) get_common_vararg(2 * (k))
@@ -220,7 +220,7 @@ void kernel_main() {
             DeviceZoneScopedN("P_IN0_OWN");
             const uint32_t page0 = IN0_PAGE0();
             const uint32_t pg = IN0_DRAM ? NUM_DRAM_BANKS : NUM_L1_BANKS;
-            // GCB5 (DESIGN.md 2.73 "Block 0 direct"): block 0 too, when another worker owns it: compute's first block
+            // GCB5 (DESIGN.md 2.74 "Block 0 direct"): block 0 too, when another worker owns it: compute's first block
             // then lands one bank read after the start instead of after its owner's read, bit and the peers' reads
             // through one owner's NIU (QB2 292977 / 292978: ~3.3 k cycles, every pipe entry stalled behind it)
             for (uint32_t b = 0; b < NB; b = (b == 0 && me != 0) ? me : b + R) {

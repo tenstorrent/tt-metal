@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
-// automatmul PIPE (GCB3, DESIGN.md 2.73): the weight side of a matmul whose weight arrives over tt-metal PrefetcherPipes
+// automatmul PIPE (GCB3, DESIGN.md 2.74): the weight side of a matmul whose weight arrives over tt-metal PrefetcherPipes
 // (ttnn.dram_prefetcher(prefetcher_pipes=...) or the tensor prefetcher, worker or DRAM senders). Metal 2.0 kernel: the
 // pipe is bound as accessor "in1" (one accessor over every pipe; the one whose receiver this core is), and in1 is the
 // host-declared relay DFB over the pipe's ring (one entry = one K block of this core's columns, [KB][W] tiles, which
@@ -9,7 +9,7 @@
 // producer's: K order, or tt-metal's stream_in1 ring order; compute walks the same order).
 // Per block b: reserve the relay slot, wait until the entry has landed, publish it to compute; once WIN blocks are
 // published and unacked, hand the oldest back to the sender (pop_front: waits until compute has popped that block's
-// tiles, i.e. the unpacker has read it, then the credit atomic). WIN (GCB5, DESIGN.md 2.73 "Window"; the host picks
+// tiles, i.e. the unpacker has read it, then the credit atomic). WIN (GCB5, DESIGN.md 2.74 "Window"; the host picks
 // it by price): 2 = tt-metal's (block b goes back once b + 1 has landed, so compute never waits on this kernel);
 // 1 = block b goes back as soon as compute drained it, before b + 1 lands: the sender refills a slot one credit loop
 // earlier (on a short ring the stream's period nearly halves), while compute waits for each hand-off. tt-metal's gathered K-order consumer keeps the whole

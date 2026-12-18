@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// automatmul PIPE device operation, program and host entry (pipe_device_operation.hpp; DESIGN.md 2.73).
+// automatmul PIPE device operation, program and host entry (pipe_device_operation.hpp; DESIGN.md 2.74).
 //
 // The program is first written as a ProgramDescriptor (the form the DRAM audit, guard::dram, reads: kernels, NoCs,
 // compile-time and runtime args, defines, CBs), checked like every native program, and then lowered one to one into a
@@ -98,7 +98,7 @@ CoreRangeSet cores_of(const std::vector<CoreCoord>& v) {
     for (const auto& c : v) {
         rr.emplace_back(c, c);
     }
-    // GCB5 (DESIGN.md 2.73 "Dispatch"): merged into rectangles: each range is a kernel group (a launch command and a
+    // GCB5 (DESIGN.md 2.74 "Dispatch"): merged into rectangles: each range is a kernel group (a launch command and a
     // config destination per launch); one range per core cost R of them (ring32: 32, ff1_r64_stream: 64)
     return CoreRangeSet(rr).merge_ranges();
 }
@@ -120,7 +120,7 @@ uint32_t relay_tiles(const PipeParams& a) {
     return (ring - ring % entry) / a.shape.w_tb;
 }
 
-// the activation kernel's runtime args of worker i (the activation's address is the call's). GCB5 (DESIGN.md 2.73
+// the activation kernel's runtime args of worker i (the activation's address is the call's). GCB5 (DESIGN.md 2.74
 // "Dispatch"): the NoC x / y list every worker reads is the same on all of them: common runtime args (in0_crt, one
 // multicast per launch) instead of R copies in every worker's own args (AMM_IN0_COMMON in gcb_in0.cpp / pipe_in0.cpp)
 std::vector<uint32_t> in0_rt(const PipeParams& a, ttnn::MeshDevice* /*dev*/, uint32_t i, uint32_t a_addr) {
@@ -343,7 +343,7 @@ ProgramDescriptor build_descriptor(
         ck.defines.emplace_back("AMM_PIPE_PLANT", "1");
     }
     if (hw::is_unary_key(s.epi.act)) {
-        // GCB4 (DESIGN.md 2.73 "Native epilogue"): any other ttnn unary op (tt-metal runs it as a separate
+        // GCB4 (DESIGN.md 2.74 "Native epilogue"): any other ttnn unary op (tt-metal runs it as a separate
         // ttnn.unary_chain after its matmul): tt-metal's own SFPU defines, applied on the math thread to the final Dst
         // tiles before they are packed (compute.cpp AMM_MATH_ACT, as minimal_matmul's fused activation)
         hw::Defines ud;
@@ -837,7 +837,7 @@ Tensor pipe_matmul(
     s.o_tb = hw::dt_tile_bytes(s.epi.odt, 32);
     const uint32_t entry = s.KB * s.W * s.w_tb;
     s.ring_blocks = pipes.front()->ring_size() / entry;
-    {  // GCB5 (DESIGN.md 2.73 "Window"): the receivers one sender's bank feeds per block: a worker sender core's
+    {  // GCB5 (DESIGN.md 2.74 "Window"): the receivers one sender's bank feeds per block: a worker sender core's
        // pipes' receivers (writer_pipe_metal2: one bank per sender core); a DRAM sender's lane is its bank, which
        // streams every receiver whose shards it holds (the tensor prefetcher: one sender endpoint per bank)
         std::map<uint64_t, uint32_t> per;

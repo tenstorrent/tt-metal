@@ -321,6 +321,7 @@ void bind_automatmul(nb::module_& mod) {
         .def_ro("batch", &prim::WeightLayout::batch)
         .def_ro("bpb", &prim::WeightLayout::bpb)
         .def_ro("dsh", &prim::WeightLayout::dsh)  // NAT6
+        .def_ro("tw", &prim::WeightLayout::tw)  // NAT8: the weight's tile width (32, or 16 for 32x16 tiles)
         .def_ro("l1_banks", &prim::WeightLayout::l1_banks)  // NWT R3: an L1 weight's banks (0: DRAM)
         .def_ro("l1_bps", &prim::WeightLayout::l1_bps)  // NWT-3: batches per shard of an in-place batched weight
         .def_ro("l1_shard_cores", &prim::WeightLayout::l1_shard_cores)  // NWT-3: its shard cores (logical)
@@ -1196,7 +1197,7 @@ void bind_automatmul(nb::module_& mod) {
         R"doc(y = act(a @ W) for tt-metal's gather_in0 + global_cb call: the activation L1 width-sharded on the ring
         cores (the global CB's receivers), the weight delivered into the global CB by ttnn.dram_prefetcher, the output L1
         width-sharded on the ring. -> (y, info): the plan and its price (DESIGN.md 2.64).)doc");
-    // PIPE (GCB3, DESIGN.md 2.73): tt-metal's matmul with prefetcher_pipes (gather_in0 or mcast_in0), automatmul's program
+    // PIPE (GCB3, DESIGN.md 2.74): tt-metal's matmul with prefetcher_pipes (gather_in0 or mcast_in0), automatmul's program
     mod.def(
         "automatmul_pipe_matmul",
         [](const Tensor& a, const Tensor& w, const ttnn::PrefetcherPipeList& prefetcher_pipes, bool gather,
@@ -1266,7 +1267,7 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("kernel_dir") = "", nb::arg("sub_device_id") = nb::none(), nb::arg("untilize_out") = false, nb::arg("transpose_a") = false,
         R"doc(y = act(a @ W + bias) for tt-metal's matmul / linear with prefetcher_pipes: the weight's K blocks delivered over the pipes
         (gather_in0: the activation's ring; mcast_in0: the config grid's first workers), automatmul's Metal 2.0 program.
-        -> (y, info): the plan and its price (DESIGN.md 2.73).)doc");
+        -> (y, info): the plan and its price (DESIGN.md 2.74).)doc");
     mod.def("automatmul_ccl_bufs", &amm::ccl_bufs, R"doc([(mesh, name, shape, tensor)]: the collectives' buffers.)doc");
     mod.def("automatmul_ccl_drop_buf", &amm::ccl_drop_buf, nb::arg("mesh"), nb::arg("name"), nb::arg("shape"));
 }

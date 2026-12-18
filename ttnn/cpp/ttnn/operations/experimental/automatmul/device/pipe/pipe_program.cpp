@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// automatmul PIPE: plan and price (pipe_program.hpp; DESIGN.md 2.73).
+// automatmul PIPE: plan and price (pipe_program.hpp; DESIGN.md 2.74).
 
 #include "pipe_program.hpp"
 
@@ -64,7 +64,7 @@ PipePlan plan_pipe(const PipeShape& s) {
     }
     // pipe_in1's window (the blocks it holds unacked) is chosen below, with the price of the stream
 
-    // ---- price (DESIGN.md 2.73 "Price"), cycles at the price clock (the pinned clock, else F_MAX) ----
+    // ---- price (DESIGN.md 2.74 "Price"), cycles at the price clock (the pinned clock, else F_MAX) ----
     const double f = clk::price_clock();
     p.f_ghz = f;
     // one NoC round trip (a request and its reply cover each torus ring once; the target's service; injection /
@@ -161,7 +161,7 @@ PipePlan plan_pipe(const PipeShape& s) {
             rt;
         in0_cyc = ph1 + sig + ph2;
         res_cyc = std::max(in0_cyc + c_block, ph1 + comp) + pack;
-        // GCB5 (DESIGN.md 2.73 "Activation direct"): every worker reads every block from the banks itself, K order, up to
+        // GCB5 (DESIGN.md 2.74 "Activation direct"): every worker reads every block from the banks itself, K order, up to
         // IN0_WIN (8) blocks in flight: no bits, no owners; R x the activation on the channels (DRAM), or the reader's
         // NIU / L1 banks (L1). Taken when its last block lands before the peer path's.
         const double tiles = double(s.NB) * s.MR * s.KB;
@@ -180,7 +180,7 @@ PipePlan plan_pipe(const PipeShape& s) {
             res_cyc = std::max(dir + c_block, dir0 + comp) + pack;
         }
     }
-    // the stream (GCB5, DESIGN.md 2.73 "Window"). The producer (tt-metal's sender: one per pipe, writing each block to
+    // the stream (GCB5, DESIGN.md 2.74 "Window"). The producer (tt-metal's sender: one per pipe, writing each block to
     // its rpb receivers) refills a ring slot only once that slot's receiver acked it, so per block it runs a credit
     // loop: the ack atomic reaches the sender's L1 (C_CRED_RET1, a lone credit's issue to completion), the sender sees
     // it (C_CRED_SEEN), writes the block to its rpb receivers through its NIU (a flit per cycle, a header flit per
@@ -224,7 +224,7 @@ PipePlan plan_pipe(const PipeShape& s) {
     p.t_resident_us = res_cyc / (f * 1e3);
     p.t_stream_us = stream_cyc / (f * 1e3);
     p.t_out_us = out_cyc / (f * 1e3);
-    // the launch (GCB5, DESIGN.md 2.73 "Dispatch"; dispatch.hpp): one kernel group per worker rectangle (the three
+    // the launch (GCB5, DESIGN.md 2.74 "Dispatch"; dispatch.hpp): one kernel group per worker rectangle (the three
     // kernels share the workers), a config destination per rectangle and one more (the common runtime args); its
     // cost is a floor of the period, overlapping the previous program
     const int64_t n_kg = std::max<int64_t>(1, s.n_rects);
