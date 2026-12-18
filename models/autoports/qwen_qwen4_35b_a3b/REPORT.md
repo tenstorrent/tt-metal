@@ -349,3 +349,12 @@
   kernels). Fix: seq_shard_axes=[0]; verification and a sparse-length causal check queued. Prefill T=128 device path:
   279 → 166 ms untraced (MoE kernel, combine kernel, device routing, fused HC combine, fused RoPE; all bit-identical
   or gated), 150 ms traced; traced fresh prefill per Tp bucket (128/256/512) implemented, verification queued.
+- 19:10 **short eval gpqa10: 10/10** (95 % Wilson 72–100 %; card settings: thinking, reasoning_effort high, temp
+  1.0, top_p 0.95, top_k 20, min_p 0; served fused decoder pinned at 9ed65ee9e1a). Eval wall 553 s, aggregate 98.2
+  tok/s, 0 preemptions, 0 % cached prompt tokens, 0 answers at the max_tokens cap (longest reply 25,088 tokens, so
+  max-model-len 65536 does not limit GPQA). A first run (gpqa10_fused1, 0/10) was an eval-harness failure: vLLM 0.32's
+  new max_tokens error wording was not matched by the clamp → fixed in evals/common.py.
+  Tokenization parity (served-check): vLLM 0.32's chat path renders the reference encoder (encoding_qwen4) to text and
+  re-tokenizes it, so control-token strings inside content became control tokens and tool-result newlines merged;
+  `--enable-prompt-embeds` routes chat through the encoder's token ids (0 mismatches on 4 cases, TTFT unchanged) —
+  now the server default. gpqa10 above ran before this change (plain Q&A text, unaffected in practice).
