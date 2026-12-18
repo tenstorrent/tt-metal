@@ -14,6 +14,10 @@ from .streamer import Dest, noc_xy
 from .kernels_layout import PACKET_WORDS
 from .resident import LANDING_MODE, LOCAL_LANDINGS
 
+import os
+
+# packet headers per CCL sender used in turn (kernels/ccl.hpp NHDR): 1 flushes before every packet (one in flight)
+CCL_HDRS = int(os.environ.get("NCF_CCL_HDRS", "1"))
 
 
 _STAGING = {}
@@ -72,7 +76,8 @@ class LineAllGather:
         self.sem = prog.sem("ccl.ready", [core])
         self.ready_count = None  # set by the block builder: producer signals expected
         self.tile = 4096
-        self.per_packet = max(1, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // self.tile)
+        self.max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
+        self.per_packet = max(1, self.max_payload // self.tile)
 
     @property
     def buf_base(self):
@@ -131,7 +136,7 @@ class LineAllGather:
         role = Role(
             name="ccl",
             source=f"{KERNEL_DIR}/ccl_role.cpp",
-            named={},
+            named={"ccl_hdrs": CCL_HDRS},
             variants=[Variant(cores=[self.core])],
             per_core={"brisc": lambda chip, c: args(chip, c, "fwd"), "ncrisc": lambda chip, c: args(chip, c, "bwd")},
             fabric=fabric,

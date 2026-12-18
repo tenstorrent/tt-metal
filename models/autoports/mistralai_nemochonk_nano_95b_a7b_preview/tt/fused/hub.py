@@ -15,6 +15,8 @@ from .streamer import Dest, noc_xy
 D = 3072
 # reducer exchange of the RMSNorm statistics (kernels/hub.hpp Cfg::reducer), opt-in
 REDUCER = os.environ.get("NCF_HUB_REDUCER", "0") == "1"
+# gamma read as F pages (identical for every row tile), waited after the statistics (kernels/hub.hpp), opt-in
+GAMMA_LATE = os.environ.get("NCF_HUB_GAMMA_LATE", "0") == "1"
 
 
 def hub_count(B):
@@ -157,13 +159,14 @@ class ResidualState:
         return self.x_from_layout(t)
 
 
-def gamma_tensor(mesh, plan: HubPlan, gamma):
-    """Norm weight [D] -> DRAM interleaved fp32 pages (4096 B = one flat tile) in [h][rt][f] order."""
+def gamma_tensor(mesh, plan: HubPlan, gamma, per_rt=True):
+    """Norm weight [D] -> DRAM interleaved fp32 pages (4096 B = one flat tile) in [h][rt][f] order (per_rt=False:
+    [h][f], the row tiles' copies being identical)."""
     p = plan
     g = to_rtiles(gamma.float().reshape(1, D).expand(p.R, D).contiguous(), p.R, 1).reshape(p.flat, 1024)
     pages = []
     for h in range(p.H):
-        for rt in range(p.RT):
+        for rt in range(p.RT if per_rt else 1):
             pages.append(g[h * p.F:(h + 1) * p.F])
     t = torch.cat(pages).float()
     return ttnn.from_torch(t, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
@@ -210,7 +213,9 @@ class Hub:
         self.cb_x = c("hub.x", hc, ttnn.float32, 3 * p.RT * p.F, tensor=state.x)
         self.cb_xo = c("hub.xo", hc, ttnn.float32, 3 * p.RT * p.F, tensor=state.x)
         self.cb_z = c("hub.z", hc, ttnn.float32, 4 * p.RT * p.F, tensor=state.z[self.zin])
-        self.cb_gamma = c("hub.gamma", hc, ttnn.float32, nr * p.RT * p.F)
+        self.gamma_late = GAMMA_LATE
+        self.ng = p.F if self.gamma_late else p.RT * p.F  # gamma pages per read
+        self.cb_gamma = c("hub.gamma", hc, ttnn.float32, nr * self.ng)
         self.cb_a = c("hub.a", hc, ttnn.float32, p.RT * p.F)
         # dump (tests): the statistics CBs sit on L1 tensors that the host reads after the run (self.dumps)
         self.dumps = {}
@@ -234,15 +239,15 @@ class Hub:
             self.dumps["j"], self.dumps["p"] = (state.consts["j"], 1), (state.consts["p"], 1)
         self.cb_rs = dc("rs", p.RT)
         # reducer exchange (NCF_HUB_REDUCER=1, opt-in): parts to hub core 0 only, rs multicast back (kernels/hub.hpp)
-        self.reducer = REDUCER and self.do_read
+        self.reducer = REDUCER and self.do_read and p.H >= p.RT
         self.cb_rsl = c("hub.rsl", hc, ttnn.float32, nr * p.RT) if self.reducer else self.cb_rs
         self.s_rs = prog.sem("hub.rs", hc) if self.reducer else 0
         self.cb_act = c("hub.act", hc, ttnn.bfloat16, p.RT * p.F)
         self.s_parts = prog.sem("hub.parts", hc)
-        self.gamma_t = gamma_tensor(mesh, p, gamma) if self.do_read else None
+        self.gamma_t = gamma_tensor(mesh, p, gamma, not self.gamma_late) if self.do_read else None
         if self.gamma_t is not None:
             prog.io_tensors.append(self.gamma_t)
-        self.pre_gamma_t = gamma_tensor(mesh, p, pre_gamma) if self.pre_read else None
+        self.pre_gamma_t = gamma_tensor(mesh, p, pre_gamma, not self.gamma_late) if self.pre_read else None
         if self.pre_read:
             prog.io_tensors.append(self.pre_gamma_t)
         rc = read_coeffs(read_logits) if read_logits is not None else [0.0] * 3
@@ -276,7 +281,7 @@ class Hub:
         return [relay_sem, p.H]
 
     def _rs_dests(self, addr):
-        """Reducer (hub core 0) -> the rsl landing of every hub core, itself included: one loopback multicast if the
+        """A reducer -> the rsl landing of every hub core, itself included: one loopback multicast if the
         hub cores fill their bounding rectangle, else one unicast each."""
         p = self.plan
         mesh = self.prog.mesh
@@ -303,7 +308,8 @@ class Hub:
                      hub_cb_j=self.cb_j, hub_cb_p=self.cb_p, hub_cb_rs=self.cb_rs, hub_cb_act=self.cb_act,
                      hub_rt=p.RT, hub_f=p.F, hub_h=p.H, hub_r=p.R, hub_head_write=int(self.head_write),
                      hub_tail_write=int(self.tail_write), hub_read=int(self.do_read), hub_debug=self.debug,
-                     hub_pre_read=int(self.pre_read), hub_reducer=int(self.reducer), hub_cb_rsl=self.cb_rsl)
+                     hub_pre_read=int(self.pre_read), hub_reducer=int(self.reducer), hub_cb_rsl=self.cb_rsl,
+                     hub_gamma_late=int(self.gamma_late))
         nbanks = mesh.dram_grid_size().x
         cidx = {(c.x, c.y): i for i, c in enumerate(p.cores)}
 
@@ -312,7 +318,7 @@ class Hub:
             zc = self.zcount[h] if self.zcount is not None else 0
             gaddr = self.gamma_t.buffer_address() if self.gamma_t is not None else 0
             gsc = self.pre_gamma_t.buffer_address() if self.pre_read else 0
-            return [self.state.zsem[self.zin], zc, self.s_parts, gaddr, nbanks, h * p.RT * p.F, gsc, self.s_rs]
+            return [self.state.zsem[self.zin], zc, self.s_parts, gaddr, nbanks, h * self.ng, gsc, self.s_rs]
 
         def brisc(chip, core):
             h = cidx[(core.x, core.y)]
@@ -321,12 +327,14 @@ class Hub:
             words = []
             rounds = [self.pre_act_dests, self.act_dests] if self.pre_read else [self.act_dests]
             for rnd, dests in enumerate(rounds):
-                slot = (rnd * p.H + h) * p.RT * 4096
-                to = [0] if self.reducer else range(p.H)
+                # reducer mode: part tile r to the reducer of row tile r (hub core r), slot rnd * H + h of its parts
+                slot = (rnd * p.H + h) * (4096 if self.reducer else p.RT * 4096)
+                to = range(p.RT) if self.reducer else range(p.H)
                 words.append(len(to))
                 for k in to:
                     words += Dest(0, *hx[k], *hx[k], cb_addr(self.cb_parts, slot), self.s_parts).words()
-                rds = (self._rs_dests(cb_addr(self.cb_rsl, rnd * p.RT * 4096)) if self.reducer and h == 0 else [])
+                rds = (self._rs_dests(cb_addr(self.cb_rsl, (rnd * p.RT + h) * 4096))
+                       if self.reducer and h < p.RT else [])
                 words.append(len(rds))
                 for d in rds:
                     words += d.words()
@@ -336,12 +344,12 @@ class Hub:
                     words += d.words()
             return words
 
-        if self.reducer:
-            variants = [Variant(cores=p.cores[:1], named={"hub_is_red": 1})]
-            if p.H > 1:
-                variants.append(Variant(cores=p.cores[1:], named={"hub_is_red": 0}))
+        if self.reducer:  # hub core r < RT reduces row tile r
+            variants = [Variant(cores=[p.cores[r]], named={"hub_red_rt": r}) for r in range(p.RT)]
+            if p.H > p.RT:
+                variants.append(Variant(cores=p.cores[p.RT:], named={"hub_red_rt": p.RT}))
         else:
-            variants = [Variant(cores=p.cores, named={"hub_is_red": 0})]
+            variants = [Variant(cores=p.cores, named={"hub_red_rt": p.RT})]
         role = Role(
             name="hub",
             source=f"{KERNEL_DIR}/hub_role.cpp",

@@ -26,6 +26,8 @@ namespace ncf::ccl {
 #if NC_DM
 constexpr uint32_t PACKET_WORDS = 6;
 
+// NHDR packet headers used in turn (ccl_role.cpp: NCF_CCL_HDRS; other users keep 1: a flush before every packet)
+template <uint32_t NHDR = 1>
 FORCE_INLINE void line_send(ArgCursor pc, Tracer& tr) {
     using namespace tt::tt_fabric::linear::experimental;
     const uint32_t range = pc.next();
@@ -40,17 +42,24 @@ FORCE_INLINE void line_send(ArgCursor pc, Tracer& tr) {
         tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(conn_arg);
     connection.open();
     PacketHeaderPool::reset();
-    volatile PACKET_HEADER_TYPE* header = PacketHeaderPool::allocate_header();
+    // the NoC writes into the fabric sender are flushed only before a header is reused: up to NHDR packets in flight
+    volatile PACKET_HEADER_TYPE* headers[NHDR];
+    for (uint32_t i = 0; i < NHDR; ++i) {
+        headers[i] = PacketHeaderPool::allocate_header();
+    }
     noc_semaphore_wait_min(sem_ptr(resolve_sem(wsem)), wcount);
     tr.mark(0x50);
     for (uint32_t k = 0; k < npk; ++k) {
+        volatile PACKET_HEADER_TYPE* header = headers[k % NHDR];
         const uint32_t src = resolve_addr(pc.next());
         const uint32_t bytes = pc.next();
         const uint32_t x = pc.next();
         const uint32_t y = pc.next();
         const uint32_t dst = pc.next();
         const uint32_t sem = pc.next();
-        noc_async_writes_flushed();
+        if (k % NHDR == 0) {
+            noc_async_writes_flushed();
+        }
         fabric_multicast_noc_fused_unicast_with_atomic_inc(
             &connection,
             header,
