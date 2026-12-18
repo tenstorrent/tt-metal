@@ -20,7 +20,9 @@ def buffers(cores):
     return cbs
 
 
-def probe_descriptor(mesh, states, params, weight, out, groups, blocks, mlp, controlled, rows, *, counters=None):
+def probe_descriptor(
+    mesh, states, params, weight, out, groups, blocks, mlp, controlled, rows, *, counters=None, variant=()
+):
     assert groups in (1, 3) and 1 <= blocks <= 5
     coords, cores = workers(24 * groups)
     xy = [mesh.worker_core_from_logical_core(c) for c in coords]
@@ -51,6 +53,7 @@ def probe_descriptor(mesh, states, params, weight, out, groups, blocks, mlp, con
                 ],
             )
         )
+    flags = [(k, "1") for k in variant]
     cargs = [(c, [i, blocks, int(controlled), rows]) for i, c in enumerate(coords)]
     return ttnn.ProgramDescriptor(
         kernels=[
@@ -61,9 +64,9 @@ def probe_descriptor(mesh, states, params, weight, out, groups, blocks, mlp, con
                 [states, out, *([] if counters is None else [counters])],
                 ttnn.WriterConfigDescriptor(),
                 wargs,
-                [] if counters is None else [("INK_STRIPE_COUNTERS", "1")],
+                flags + ([] if counters is None else [("INK_STRIPE_COUNTERS", "1")]),
             ),
-            kernel("../stripe/probe_compute.cpp", cores, [], cfg, cargs),
+            kernel("../stripe/probe_compute.cpp", cores, [], cfg, cargs, flags),
         ],
         cbs=[
             *buffers(cores),

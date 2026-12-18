@@ -1,0 +1,83 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+// Included by compute.hpp inside ink::stripe. A single owner computes
+// the softmax for each row. Two disjoint parts of CB10 hold the input
+// reduction and the coefficient broadcast.
+#ifdef INK_STRIPE_VECTOR
+static __attribute__((noinline)) void owner(uint32_t partial, uint32_t dst, unsigned blocks, bool controlled) {
+    auto v = combine(partial, 1);
+    auto dot = __riscv_vslidedown_vx_f32m4(v, 8, lanes);
+    auto weight = coefficients(v, dot, blocks);
+    __riscv_vse32_v_f32m4(reinterpret_cast<float*>(dst), weight, blocks);
+    if (controlled) {
+        // Reload after exp to avoid spilling a vector on the RISC stack.
+        asm volatile("" ::: "memory");
+        v = combine(partial, 1);
+        auto prior =
+            coefficients(__riscv_vslidedown_vx_f32m4(v, 5, lanes), __riscv_vslidedown_vx_f32m4(v, 13, lanes), 2);
+        __riscv_vse32_v_f32m4(reinterpret_cast<float*>(dst) + 8, prior, 2);
+    }
+}
+
+static __attribute__((noinline)) void weighted(
+    uint32_t input, uint32_t rows, uint32_t temp, unsigned blocks, bool controlled, unsigned count) {
+    auto dst = reinterpret_cast<float*>(temp);
+    for (unsigned z = 0; z < (controlled ? 2u : 1u); ++z) {
+        auto n = z ? 2 : blocks;
+        for (unsigned r = 0; r < count; ++r) {
+            auto src = reinterpret_cast<float*>(input + 3840 * r);
+            auto weight = read(reinterpret_cast<const float*>(rows + 2048 + 64 * r));
+            auto sq = splat(0);
+            for (unsigned j = 0; j < width; j += lanes) {
+                auto y = splat(0);
+                for (unsigned b = 0; b < n; ++b) {
+                    auto v = read(src + ((z ? 5 : 0) + b) * width + j);
+                    y = madd(v, lane(weight, (z ? 8 : 0) + b), y);
+                }
+                save(src + (7 + z) * width + j, y);
+                sq = madd(y, y, sq);
+            }
+            __riscv_vse32_v_f32m4(dst + z * lanes + r, sum(sq), 1);
+        }
+    }
+}
+
+static __attribute__((noinline)) void finish_rows(
+    uint32_t input, uint32_t rows, uint32_t result, bool controlled, unsigned count, bool tile) {
+    auto stride = controlled ? 2u : 1u;
+    for (unsigned z = 0; z < stride; ++z) {
+        auto inv = rms_inv(combine(rows + 64 * z, stride));
+        for (unsigned r = 0; r < count; ++r) {
+            auto src = reinterpret_cast<const float*>(input + 3840 * r);
+            auto out = reinterpret_cast<uint16_t*>(result + r * (tile ? 32 : stride * 192));
+            auto scale = lane(inv, r);
+            for (unsigned j = 0; j < width; j += lanes) {
+                auto y = mul(read(src + (7 + z) * width + j), scale);
+                if (!controlled) {
+                    y = mul(y, read(src + 9 * width + j));
+                }
+                bf16_store(out + (tile ? j / 32 * 1024 + (j % 32) / 16 * 256 : z * width + j), y);
+            }
+        }
+    }
+}
+#endif
+
+#ifdef INK_STRIPE_RATIONAL
+inline Vec gate_tanh(Vec x) {
+    auto u = __riscv_vfmin_vv_f32m4(__riscv_vfabs_v_f32m4(x, lanes), splat(8.5f), lanes);
+    auto t = mul(u, u);
+    auto p = madd(t, splat(1.4097247624454587e-08f), splat(2.1120236577313374e-05f));
+    p = madd(t, p, splat(0.0035257419973683236f));
+    p = madd(t, p, splat(0.13406141983129874f));
+    p = madd(t, p, splat(0.9999999455052736f));
+    auto q = madd(t, splat(8.072834938007485e-07f), splat(0.0003335561452293039f));
+    q = madd(t, q, splat(0.025990844821325593f));
+    q = madd(t, q, splat(0.46739453362641f));
+    q = madd(t, q, splat(1.0f));
+    auto y = mul(mul(u, p), reciprocal(q));
+    return __riscv_vfsgnj_vv_f32m4(y, x, lanes);
+}
+#endif

@@ -66,7 +66,18 @@ def check(mesh, ckpt, golden, visit, rows, mlp):
         else None
     )
     desc = probe_descriptor(
-        mesh, states, params, weight, out, groups, len(current), mlp, controlled, rows, counters=counters
+        mesh,
+        states,
+        params,
+        weight,
+        out,
+        groups,
+        len(current),
+        mlp,
+        controlled,
+        rows,
+        counters=counters,
+        variant=os.environ.get("INK_STRIPE_FLAGS", "").split(),
     )
     print("stripe", visit, rows, mlp)
     tensors = [states, params, weight, out]

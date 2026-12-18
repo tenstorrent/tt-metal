@@ -1,4 +1,4 @@
-Current item: check traced variable prompt lengths on independent physical pages | started 2026-12-18 17:01:30 UTC | next: reduce controller and normalization cycles | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
+Current item: distribute residual softmax rows among channel workers | started 2026-12-18 17:03:14 UTC | next: validate controller latency and precision | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
 
 # Inkling 2 Mini on QB2
 
@@ -269,3 +269,7 @@ Estimate 0.07 h to capture and 0.15 h to check ordered computation against narro
 Estimate 0.05 h. At 32K B1, 2.579 ms in residual mixing and distribution exceeds the 0.226 ms DRAM bound by 2.353 ms. Isolate the normalization, residual exchange, controller low-rank products and final normalization with 14 timestamps on each writer. The 16-row reduction currently repeats the same 24×16 all-gather calculation on 24 workers. Splitting the 16 rows among 16 workers for the softmax could remove up to 15 of 16 serial softmax calls per group.
 
 Dynamic wide comparison estimate 0.15 h. Test the 579 short positions in 111, 128, 97, 121 and 122-token chunks on a 128-row trace, keeping absolute positions and valid counts in an extra 16 words after the page table. Compare the first 16 residuals and outputs at every visit and all 579 logit vectors with a contiguous 16-row trace. The warmup includes a dummy projection before capturing either shape.
+
+### Parallel residual reduction
+
+Estimate 0.15 h. At B16 each stripe loads 24×16×64 bytes and evaluates 16 or 32 softmaxes. Send each 64-byte partial to a single token owner for normalization, then return one 64-byte coefficient line. Vectorize the final RMS over tokens. Estimated savings of 15–35 µs per 16-row branch and 2–4 ms per B16 step. Keep scalar token work for B1. A separate opt-in degree 4/4 rational approximation in squared gate input on [0,8.5] replaces exp, float sample max absolute error 3.23e-7, targeting a 25% reduction in gate evaluation.

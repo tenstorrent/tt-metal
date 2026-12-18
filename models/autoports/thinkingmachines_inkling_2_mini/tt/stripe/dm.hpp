@@ -31,6 +31,37 @@ inline void exchange(
     dest.push_back(size);
     stamp(phase + 1);
 }
+#ifdef INK_STRIPE_VECTOR
+inline void distribute(control::Group group, unsigned local, unsigned count, DataflowBuffer& gather) {
+    const Noc noc;
+    DataflowBuffer scratch(8);
+    gather.reserve_back(8);
+    scratch.wait_front(1);
+    stamp(2);
+    for (unsigned p = 0; p < count; ++p) {
+        group.send(scratch, p * 64, p, gather.get_write_ptr() + local * 64, 64);
+    }
+    group.notify(count, 5);
+    scratch.pop_front(1);
+    if (local < count) {
+        group.await(5, 24);
+    }
+    gather.push_back(8);
+    stamp(3);
+
+    gather.reserve_back(8);
+    if (local < count) {
+        scratch.wait_front(1);
+        for (unsigned p = 0; p < 24; ++p) {
+            group.send(scratch, 0, p, gather.get_write_ptr() + 2048 + local * 64, 64);
+        }
+        group.notify(24, 7);
+        scratch.pop_front(1);
+    }
+    group.await(7, count);
+    gather.push_back(8);
+}
+#endif
 template <bool Separate = false, typename States, typename Params>
 inline void writer(
     unsigned local,
@@ -65,9 +96,17 @@ inline void writer(
     noc.async_read_barrier();
     in.push_back(11);
     stamp(1);
-    exchange(group, local, 5, gather, 8, count, 2);
-    if (blocks > 1) {
-        exchange(group, local, 6, norms, 6, count, 4);
+#ifdef INK_STRIPE_VECTOR
+    if (blocks > 1 && count > 1) {
+        distribute(group, local, count, gather);
+        exchange(group, local, 6, norms, 6, controlled ? 2 : 1, 4);
+    } else
+#endif
+    {
+        exchange(group, local, 5, gather, 8, count, 2);
+        if (blocks > 1) {
+            exchange(group, local, 6, norms, 6, count, 4);
+        }
     }
     if (!controlled) {
         return;
@@ -108,6 +147,10 @@ inline void writer(
     group.await(7, 8);
     gather.push_back(8);
     stamp(9);
+#ifdef INK_STRIPE_VECTOR
+    exchange(group, local, 5, norms, 6, 1, 10);
+#else
     exchange(group, local, 5, norms, 6, count, 10);
+#endif
 }
 }  // namespace ink::stripe

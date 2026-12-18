@@ -39,6 +39,7 @@ static inline Vec combine(uint32_t addr, unsigned count) {
     }
     return add(a, b);
 }
+#include "rows.hpp"
 static __attribute__((noinline)) void mix(
     uint32_t input, uint32_t rows, uint32_t temp, unsigned blocks, bool controlled, unsigned count) {
     auto src = reinterpret_cast<float*>(input);
@@ -94,7 +95,11 @@ static __attribute__((noinline)) void apply(uint32_t input, uint32_t up, uint32_
     auto gates = reinterpret_cast<const float*>(up);
     for (unsigned j = 0; j < 12; ++j) {
         unsigned pos = j % 6 * lanes;
+#ifdef INK_STRIPE_RATIONAL
+        auto v = gate_tanh(read(gates + (j / 2) * 1024 + (j % 2) * 256));
+#else
         auto v = control::soft_sign(read(gates + (j / 2) * 1024 + (j % 2) * 256));
+#endif
         auto y = src + 7 * width + pos;
         if (j < 6) {
             save(y, mul(sub(splat(1), v), read(y)));
@@ -107,7 +112,11 @@ static __attribute__((noinline)) void apply(uint32_t input, uint32_t up, uint32_
         auto y = read(src + 7 * width + j);
         ss = madd(y, y, ss);
     }
+#ifdef INK_STRIPE_VECTOR
+    __riscv_vse32_v_f32m4(reinterpret_cast<float*>(target), sum(ss), 1);
+#else
     save(reinterpret_cast<float*>(target), sum(ss));
+#endif
 }
 #endif
 
@@ -125,11 +134,35 @@ inline void compute(unsigned local, unsigned blocks, bool controlled, unsigned c
     gather.wait_front(8);
     auto rows = gather.get_tile_address(0);
     if (blocks > 1) {
+#ifdef INK_STRIPE_VECTOR
+        if (count > 1) {
+            if (local < count) {
+                scratch.reserve_back(1);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+                owner(rows, scratch.get_write_ptr() << 4, blocks, controlled);
+#endif
+                scratch.push_back(1);
+            }
+            gather.pop_front(8);
+            gather.wait_front(8);
+            rows = gather.get_tile_address(0);
+        }
+#endif
         scratch.reserve_back(1);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-        for (unsigned r = 0; r < count; ++r) {
-            mix(input + r * 3840, rows + r * 64, (scratch.get_write_ptr() << 4) + r * 64, blocks, controlled, count);
-        }
+#ifdef INK_STRIPE_VECTOR
+        if (count > 1) {
+            weighted(input, rows, scratch.get_write_ptr() << 4, blocks, controlled, count);
+        } else
+#endif
+            for (unsigned r = 0; r < count; ++r) {
+                mix(input + r * 3840,
+                    rows + r * 64,
+                    (scratch.get_write_ptr() << 4) + r * 64,
+                    blocks,
+                    controlled,
+                    count);
+            }
 #endif
         scratch.push_back(1);
         gather.pop_front(8);
@@ -139,9 +172,15 @@ inline void compute(unsigned local, unsigned blocks, bool controlled, unsigned c
     if (controlled) {
         scratch.reserve_back(1);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-        for (unsigned r = 0; r < count; ++r) {
-            normalize(input + r * 3840, rows + r * 64, (scratch.get_write_ptr() << 4) + r * 384, true, false, count);
-        }
+#ifdef INK_STRIPE_VECTOR
+        if (count > 1) {
+            finish_rows(input, rows, scratch.get_write_ptr() << 4, true, count, false);
+        } else
+#endif
+            for (unsigned r = 0; r < count; ++r) {
+                normalize(
+                    input + r * 3840, rows + r * 64, (scratch.get_write_ptr() << 4) + r * 384, true, false, count);
+            }
 #endif
         scratch.push_back(1);
         norms.pop_front(6);
@@ -196,7 +235,11 @@ inline void compute(unsigned local, unsigned blocks, bool controlled, unsigned c
         auto gates = up.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
         for (unsigned r = 0; r < count; ++r) {
+#ifdef INK_STRIPE_VECTOR
+            apply(input + r * 3840, gates + r * 64, (scratch.get_write_ptr() << 4) + r * 4);
+#else
             apply(input + r * 3840, gates + r * 64, (scratch.get_write_ptr() << 4) + r * 64);
+#endif
         }
 #endif
         scratch.push_back(1);
@@ -206,16 +249,21 @@ inline void compute(unsigned local, unsigned blocks, bool controlled, unsigned c
     }
     result.reserve_back(3);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-    for (unsigned r = 0; r < count; ++r) {
-        normalize(
-            input + r * 3840,
-            rows + r * 64,
-            (result.get_write_ptr() << 4) + r * (tile ? 32 : 192),
-            false,
-            blocks == 1,
-            count,
-            tile);
-    }
+#ifdef INK_STRIPE_VECTOR
+    if (count > 1 && blocks > 1) {
+        finish_rows(input, rows, result.get_write_ptr() << 4, false, count, tile);
+    } else
+#endif
+        for (unsigned r = 0; r < count; ++r) {
+            normalize(
+                input + r * 3840,
+                rows + r * 64,
+                (result.get_write_ptr() << 4) + r * (tile ? 32 : 192),
+                false,
+                blocks == 1,
+                count,
+                tile);
+        }
 #endif
     result.push_back(3);
     if (blocks > 1) {
