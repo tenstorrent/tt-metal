@@ -247,9 +247,11 @@ class Qwen4Decoder:
             )
             ttnn.copy_host_to_device_tensor(host, t)
 
-    def load_prefill_slot(self, slot, pos):
+    def load_prefill_slot(self, slot, pos, pagecopy=None):
         """After a prefill of slot up to position pos (exclusive): copy the raw indexer keys of the incomplete 4-token
-        group (positions 4*(pos//4) .. pos-1) from the paged idx_raw cache into idx_rawbuf[li][slot] (slot p % 4)."""
+        group (positions 4*(pos//4) .. pos-1) from the paged idx_raw cache into idx_rawbuf[li][slot] (slot p % 4).
+        pagecopy: the prefill's page-copy program (Qwen4Prefill.pc; runtime page offset, one compiled program). Without
+        it ttnn.slice is used, which compiles one program per block id (not allowed after a decode trace capture)."""
         st = self.state
         g0 = (pos // 4) * 4
         from tt.prefill import BLOCK
@@ -257,10 +259,15 @@ class Qwen4Decoder:
         for li, t in getattr(st, "idx_rawbuf", {}).items():
             x = ttnn.to_torch(ttnn.get_device_tensors(t)[0]).reshape(32, 4, -1)
             x[slot] = 0
+            D = x.shape[-1]
             for p in range(g0, pos):
                 blk = int(st.page_table[slot, p // BLOCK])
-                page = ttnn.slice(st.idx_raw[li], [blk, 0, 0, 0], [blk + 1, 1, BLOCK, x.shape[-1]])
+                if pagecopy is not None:
+                    page = pagecopy.copy(st.idx_raw[li], blk * (BLOCK * D // 1024), [1, 1, BLOCK, D])
+                else:
+                    page = ttnn.slice(st.idx_raw[li], [blk, 0, 0, 0], [blk + 1, 1, BLOCK, D])
                 row = ttnn.to_torch(ttnn.get_device_tensors(page)[0]).reshape(BLOCK, -1)[p % BLOCK]
+                del page
                 x[slot, p % 4] = row.to(x.dtype)
             host = ttnn.from_torch(
                 x.reshape(32, -1).contiguous(),
