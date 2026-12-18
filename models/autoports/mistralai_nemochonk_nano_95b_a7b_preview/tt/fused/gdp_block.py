@@ -148,7 +148,7 @@ class GdpMixer:
         import inspect
         import os
 
-        two = (os.environ.get("NEMO_GDP_WAVES", "1") == "2"  # default 1 until gdp_waves passes on device
+        two = (os.environ.get("NEMO_GDP_WAVES", "2") == "2"  # default 2 after gdp_waves4, decode_combo (1: one wave)
                and "land_count2" in inspect.signature(gr.GdpRole.__init__).parameters)
         # wave 1 has 97 tiles: on S = 32 streamers one core would stream 4 (+1 tile time, ~6.5 us at B=1, on its
         # head's GDP core). A 33rd reader (a free core next to a bank) takes the gate tile: that bank reads 13 tiles

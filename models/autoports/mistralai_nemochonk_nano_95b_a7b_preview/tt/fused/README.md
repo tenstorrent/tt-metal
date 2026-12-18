@@ -66,8 +66,8 @@ Kernels read them through `ncf::ArgCursor{index, common}`. Fabric connections: `
   receives: the CCL staging (CCL core, `LineAllGather.buf_base`, lazy) and the GDP gather (relay core). The first
   `landing_addr` freezes the program-wide set (a later `landing` raises). B=16 GDP program: program-wide landings
   464 -> ~120 KB, which the StepTrace + resident-MoE diagnostics build needs (decode_b16tl2: CB clash at 1138624 >
-  1111552). **Opt-in: `NCF_LOCAL_LANDINGS=1`** (default off until locland2 and decode_loc pass, then the default
-  flips in a commit naming them); off = program-wide landings on every kernel core, as before eecefcf.
+  1111552). **Default on** since decode_combo (after locland2, decode_loc); `NCF_LOCAL_LANDINGS=0` = program-wide
+  landings on every kernel core, as before eecefcf.
 * `ncf::Dest` (11 words): `kind` (0 unicast, 1 multicast), x0 y0 x1 y1 (virtual NoC coords, NOC0 orientation;
   swapped for NOC1 in the kernel), addr, sem, `ndest | loopback << 16`, first, count, row_stride. A producer writes
   output tiles `[first, first+count)` of its slice to `addr + (t - first) * tile + rt * row_stride`, then raises
