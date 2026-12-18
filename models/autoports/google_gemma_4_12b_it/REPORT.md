@@ -88,7 +88,7 @@ Short texts at 16e3c7af8af / 46b3a96db42 (bf16 KV, ATTN_M_EXACT on; 4 texts deco
 | config | agentic (n 362) | code (563) | reasoning (601) | window1536 (1532) | decode b1 floor |
 |---|---|---|---|---|---|
 | **default: bfp8 weights** | 0.0191 / 0.085 / 96.4% (out: p95, top-1) | 0.0081 / 0.0095 / 98.6% ok | 0.0464 / 0.035 / 97.0% (out: mean) | 0.0628 / 0.150 / 93.6% (out) | 24.7 ms |
-| all-bf16 weights (GEMMA4_BF16_LAYERS=0-47): the most precise config that fits | 0.0267 / 0.032 / 97.2% (mean ok? no: one spike) | 0.0064 / 0.0032 / 98.9% ok | 0.0075 / 0.012 / 98.3% ok | 0.0240 / 0.054 / 96.2% (out: p95, top-1) | 46.5 ms |
+| all-bf16 weights (GEMMA4_BF16_LAYERS=0-47): the most precise config that fits | 0.0267 / 0.032 / 97.2% ok (one spike, pos 99: 4.55) | 0.0064 / 0.0032 / 98.9% ok | 0.0075 / 0.012 / 98.3% ok | 0.0240 / 0.054 / 96.2% (out: p95, top-1) | 46.5 ms |
 | CPU bit-exact sim, bfp8 weights, bf16 KV/act/residual | 0.0155 / 0.067 / 95.4% | 0.0069 / 0.0081 / 98.4% | 0.0254 / 0.042 / 97.5% | 0.0515 / 0.127 / 94.0% | |
 | CPU sim, bf16 weights, bf16 KV/act/residual | 0.0044 / 0.018 / 98.3% | 0.0008 / 0.0014 / 99.7% | 0.0018 / 0.0066 / 98.4% | 0.0181 / 0.027 / 96.6% | |
 
