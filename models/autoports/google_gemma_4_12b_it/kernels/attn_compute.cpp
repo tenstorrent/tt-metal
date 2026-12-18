@@ -598,4 +598,5 @@ void kernel_main() {
     if (ROLE_R && nblk > 0) {
         red_end(nblk);
     }
+    cstamp(28);  // compute end
 }

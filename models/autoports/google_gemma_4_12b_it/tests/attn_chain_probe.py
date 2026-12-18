@@ -17,6 +17,7 @@ import torch
 PHASES = dict(
     start=0, hin=1, hout=2, hmc=7, q=3, qrd=13, c_q=18, c_qk=19, c_exp=20, c_pv=21, c_fin=22, part=4, rin=5,
     c_rtil=23, c_rend=24, rfirst=11, rsent=12, rout=6, rstart=8, kv=9, r_patch=25, r_flush=26, rend=10,
+    wend=27, cend=28,
 )  # fmt: skip
 
 
@@ -34,6 +35,9 @@ def show(apath):
             prog = int(T[i, :16, 31].min())
             rows.setdefault("prog_start", []).append(rel(prog, ref))
             rows.setdefault("SEM_ATTN", []).append(rel(int(T[i, :16, 33].max()), ref))
+            rows.setdefault("M_end", []).append(rel(int(T[i, :16, 47].max()), ref))
+            if i + 1 < 48:
+                rows.setdefault("next_start", []).append(rel(int(T[i + 1, :16, 31].min()), ref))
             for k, w in PHASES.items():
                 v = A[i, :, w]
                 m = v != 0
