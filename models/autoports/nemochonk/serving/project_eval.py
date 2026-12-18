@@ -3,7 +3,8 @@
 
 No network or model calls. Estimates exclude startup and verification, default to
 2048-token scheduler slices without simultaneous prompt/decode work, and
-report KV pressure instead of simulating page eviction or preemption.
+ignore physical page loss by default. --swe-pressure models page retention
+between turns and reports overcommit, without simulating preemption.
 """
 
 import argparse
@@ -11,13 +12,13 @@ import array
 import json
 import math
 import random
-from collections import Counter
+from collections import Counter, OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 
-from ..tt.cache_size import BLOCK, SNAPSHOT_BYTES
+from ..tt.cache_size import BLOCK, SNAPSHOT_BYTES, CacheSize
 from ..tt.prefix.cache import PrefixCache
 from .analyze import lines, read, stats, windows
 from .scan import scan
@@ -235,13 +236,85 @@ def delays(groups, budget):
     )
 
 
+class RetainedPages:
+    """Simplified physical page pool for trajectories with distinct prefixes.
+
+    Reserve the complete generation and a guard page when a turn starts.
+    A released trajectory leaves its pages at the back of the free queue.
+    vLLM releases the tail first, so reclaimed pages reduce the number of
+    reusable prompt pages only after exhausting its private suffix.
+    """
+
+    def __init__(self, users, tokens=524288):
+        self.slots = CacheSize(tokens, users).slots // BLOCK - 1
+        self.live = {}
+        self.free = OrderedDict()
+        self.used = self.retained = self.peak = self.over = 0
+
+    def available(self, job, turn):
+        return self.free.get((job, turn - 1), (0, 0))[1] * BLOCK
+
+    def reserve(self, job, turn, prompt, output, hit):
+        assert job not in self.live and hit % BLOCK == 0
+        previous = job, turn - 1
+        pages, shareable = self.free.get(previous, (0, 0))
+        assert hit <= shareable * BLOCK
+        touched = hit // BLOCK
+        if pages > touched:
+            # Only the latest prompt for this trajectory remains eligible.
+            # Leave older untouched pages at their current eviction order.
+            self.free[previous] = (pages - touched, 0)
+        elif pages:
+            del self.free[previous]
+        self.retained -= touched
+        n = math.ceil((prompt + output - 1) / BLOCK) + 1
+        self.live[job] = (turn, n, prompt // BLOCK)
+        self.used += n
+        self.peak = max(self.peak, self.used)
+        self.over += self.used > self.slots
+        self._evict()
+
+    def release(self, job):
+        turn, n, shareable = self.live.pop(job)
+        self.used -= n
+        self.free[job, turn] = (n, shareable)
+        self.retained += n
+        self._evict()
+
+    def _evict(self):
+        # Above capacity, charge all remaining live pages and record
+        # pressure. A real scheduler would defer or preempt a request.
+        while self.free and self.used + self.retained > self.slots:
+            key = next(iter(self.free))
+            n, shareable = self.free[key]
+            victims = min(n, self.used + self.retained - self.slots)
+            self.retained -= victims
+            if victims == n:
+                del self.free[key]
+            else:
+                self.free[key] = (n - victims, min(shareable, n - victims))
+
+
+def scaled_prompts(tasks, scale):
+    """Stress prompt growth without changing shared-prefix structure or output counts."""
+    if scale == 1:
+        return tasks
+    interval = {1.25: 4, 1.5: 2}[scale]
+
+    def expand(prompt):
+        return array.array("i", (token for i, token in enumerate(prompt, 1) for _ in range(1 + (i % interval == 0))))
+
+    return [[(delay, expand(prompt), output) for delay, prompt, output in task] for task in tasks]
+
+
 class Agents:
-    def __init__(self, tasks, users, slots, seed=0, count=100, *, chunk=2048, costs=SUFFIX_MS):
+    def __init__(self, tasks, users, slots, seed=0, count=100, *, chunk=2048, costs=SUFFIX_MS, pressure=False):
         self.chunk, self.costs = chunk, costs
         self.groups, self.slices = [], []
         self.active = Counter()
         self.tasks, self.users = tasks, users
         self.limits = [[overlap(t[i - 1][1], p) if i else 0 for i, (_, p, o) in enumerate(t)] for t in tasks]
+        self.pool = RetainedPages(users) if pressure else None
         self.cache = PrefixCache(SimpleNamespace(capacity=slots, copy=lambda *a, **k: None))
         self.queue = list(range(count))
         self.rng = random.Random(seed)
@@ -260,6 +333,8 @@ class Agents:
         self.owners.pop(lane, None)
         if lane in self.pending:
             job, index = self.pending[lane]
+            if self.pool is not None:
+                self.pool.release(job)
             index += 1
             if index == len(self.task(job)):
                 del self.pending[lane]
@@ -285,7 +360,14 @@ class Agents:
         self.owners[lane] = owner = IDs(prompt, job)
         tokens = torch.frombuffer(owner.data, dtype=torch.int32)
         limit = self.limits[job % len(self.tasks)][index]
-        position = self.cache.clip(owner, limit)
+        available = limit
+        if self.pool is not None:
+            available = min(available, self.pool.available(job, index))
+            self.stats["missing_physical_tokens"] += limit - available
+            self.stats["missing_physical_turns"] += available < limit
+        position = self.cache.clip(owner, available)
+        if self.pool is not None:
+            self.pool.reserve(job, index, len(prompt), output, position)
         if position:
             self.cache.restore(lane, tokens[:position])
         self.stats["prompt"] += len(prompt)
@@ -335,6 +417,11 @@ class Agents:
                 else:
                     self.live[lane] = (p + n, o - n)
         assert not self.cache.pins
+        if self.pool is not None:
+            assert not self.pool.live and not self.pool.used
+            assert self.pool.retained == sum(n for n, _ in self.pool.free.values())
+            self.stats["peak_reserved_tokens"] = self.pool.peak * BLOCK
+            self.stats["overcommitted_turns"] = self.pool.over
         slots = self.cache.store.capacity
         assert len(self.cache.slots) + len(self.cache.free) == slots
         return dict(
@@ -358,12 +445,25 @@ def main():
     p.add_argument("--swe", type=Path, nargs="+", help="Serial SWE jobs or a simultaneous swe-short job")
     p.add_argument("--users", type=int, nargs="+", choices=range(1, 17))
     p.add_argument("--slots", type=int, nargs="+", default=[16, 24, 32], choices=range(1, 33))
+    p.add_argument(
+        "--swe-pressure", action="store_true", help="Model physical prompt page loss in the 524288-token pool"
+    )
+    p.add_argument(
+        "--swe-prompt-scale",
+        type=float,
+        nargs="+",
+        choices=(1, 1.25, 1.5),
+        default=[1],
+        help="Stress prompt lengths while preserving shared prefixes",
+    )
     p.add_argument("--swe-1024", action="store_true", help="Use the measured 1024-row physical trace")
     p.add_argument("--swe-chunk", type=int, choices=(2048, 4096), default=2048)
     p.add_argument("--swe-profile", type=Path, help="tt.bench_prompt job directory with 4K and 32K suffix trials")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--samples", type=int, default=120)
     args = p.parse_args()
+    if (args.swe_pressure or args.swe_prompt_scale != [1]) and not args.swe:
+        p.error("Physical pressure and prompt scaling require a SWE run")
     if (args.swe_chunk == 4096 or args.swe_1024) and not args.swe_profile:
         p.error("Select --swe-profile with the requested suffix trials")
     if args.samples < 1 or not (args.gpqa or args.swe):
@@ -383,10 +483,14 @@ def main():
                         dict(source=str(root), **interruptions(lines(root / "steps.jsonl", account["step_offset"])))
                     )
                 )
-        for users in args.users or [8]:
-            for slots in args.slots:
-                result = Agents(tasks, users, slots, args.seed, chunk=args.swe_chunk, costs=costs).run()
-                print(json.dumps(dict(suffix_ms=costs, **result)), flush=True)
+        for scale in args.swe_prompt_scale:
+            measured = scaled_prompts(tasks, scale)
+            for users in args.users or [8]:
+                for slots in args.slots:
+                    result = Agents(
+                        measured, users, slots, args.seed, chunk=args.swe_chunk, costs=costs, pressure=args.swe_pressure
+                    ).run()
+                    print(json.dumps(dict(suffix_ms=costs, prompt_scale=scale, **result)), flush=True)
 
 
 if __name__ == "__main__":

@@ -915,3 +915,72 @@ verified the selected last trace for every length 1–4096 after
 65,536 tokens with both T2048 and T4096 physical maxima, with and
 without the intermediate trace. This checks dispatch only. Validate
 served cold vs repeated SWE turns and physical timing separately.
+
+## Physical KV pressure
+
+Estimate 0.12 agent h to test the retention model, review launch
+options and check long-eval capacity against the selected tasks.
+
+At 13:56 UTC implementation and review took 0.10 agent h. Use
+`serving.project_eval --swe "$short" --users 6 8 10 12 16 --slots 32
+--swe-pressure --swe-prompt-scale 1 1.25 1.5` with job 1797597639.
+The CPU model reserves a full reply and guard page on each admission.
+It recycles free pages in age order and suffix before prefix, as in
+vLLM's single-type KV manager. Inactive requests can lose prefix KV
+even when a GDP snapshot survives. Only the previous turn of the same
+task is considered. A fresh agent always has a distinct first token in
+this simulation. No live request is evicted. Overcommitted scenarios
+therefore quantify pressure and do not predict real preemption time.
+
+| Prompt multiplier | Users | Peak active tokens | Overcommitted admissions | Turns losing physical KV | Restored | Agent h |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 6 | 296019 | 0 | 0 | 90.89% | 2.316 |
+| 1 | 8 | 378003 | 0 | 0 | 90.31% | 1.919 |
+| 1 | 10 | 498191 | 0 | 0 | 88.44% | 1.980 |
+| 1 | 12 | 578186 | 52 | 83 | 79.34% | 2.068 |
+| 1 | 16 | 709606 | 753 | 870 | 34.20% | 3.188 |
+| 1.25 | 8 | 463493 | 0 | 0 | 90.27% | 2.002 |
+| 1.50 | 8 | 557103 | 50 | 68 | 86.87% | 2.267 |
+
+The stress cases duplicate every fourth or second prompt ID, including
+in later turns, to preserve shared histories. They leave output counts
+and tool pauses alone. Peak active tokens include one guard per live
+request. Overcommit uses page-rounded reservations for the whole reply.
+The actual workload could vary substantially with agent behavior.
+
+### First prompts, caps and accounting
+
+Use only the 100 prepared `agent_dataset/test.json` records matched by
+instance ID to `swe100-astra-r1.json`. Take the first system and user
+messages from both SWE-short 1797597639 trajectories and replace the
+problem statement in the user message. Both templates were identical.
+The pinned Tekken tokenizer and native chat request with mini-SWE-agent
+2.4.6's BASH_TOOL, parallel tool calls and max reasoning reproduced
+all 1167 and 1335 first-prompt IDs in those two raw logs. Applying
+the same template to the selected 100 tasks gave 153983 input tokens,
+minimum 1113, lower median 1444, p90 2138, p95 2248 and maximum 3203.
+89 fit a single 2048-token scheduler slice. The other 11 need two.
+The estimated first-prompt time totals 41.24 s including 97
+post-snapshot tails, versus 39.62 s when repeating the short tasks.
+These measurements exclude follow-up tool output and generated text.
+
+The planned SWE launch uses 8 workers, context 131072, 524288 BF16
+KV tokens, 32 snapshots and 2048-token chunks. Evaluation passes the
+user count to the fresh agent manifest. The preparation-only manifest
+used four workers. The harness permits 250 agent calls per task,
+16384 output tokens per call, 1800 s per request, two model attempts
+and 2 h per task container. vLLM caps output at the remaining context
+so prompts beyond 114688 tokens have less than 16384 available.
+The GPQA launch at 73728 context leaves room for all 65536 requested
+tokens, even at the measured 2831-token maximum prompt. Its 120 s
+timeout applies to stream inactivity.
+
+The scan always keeps `output_cap` on a length finish. It adds
+`context_limited` only if prompt plus output consumes the configured
+context and the saved request asked for more. Neither changes scoring.
+76 CPU tests passed. Re-reading the evaluation step log after the
+probe offset reproduced every server counter for 1797597639 and
+1797592235. The SWE run logged 37 replies, 1126765 prompt tokens,
+1024672 restored and 39169 generated. GPQA logged 10 replies, 1916
+prompt and 118873 generated. Both matched client counts, with zero
+excess prompt computation, host-sampled rows or preemptions.

@@ -66,6 +66,31 @@ class TestScan(unittest.TestCase):
             self.assertEqual(review["flags"], ["possible_retrieval"])
             self.assertEqual(review["review_tool_indices"], [0])
 
+    def test_context_limit(self):
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            folder = root / "gpqa10"
+            folder.mkdir()
+            save(folder / "manifest.json", {})
+            save(root / "server.json", dict(flags=["--users", "1", "--context", "128"]))
+            replies = root / "replies"
+            replies.mkdir()
+            usage = dict(prompt_tokens=100, completion_tokens=28)
+            save(folder / "tasks.jsonl", dict(id="task", prompt="question", id_response="chat", usage=usage))
+            for requested, finish, expected in (
+                (dict(max_tokens=128), "length", {"output_cap": 1, "context_limited": 1}),
+                (dict(max_completion_tokens=128), "length", {"output_cap": 1, "context_limited": 1}),
+                (dict(max_completion_tokens=28, max_tokens=128), "length", {"output_cap": 1}),
+                (dict(max_tokens=28), "length", {"output_cap": 1}),
+                ({}, "length", {"output_cap": 1}),
+                (dict(max_tokens=128), "stop", {}),
+            ):
+                with self.subTest(requested=requested, finish=finish):
+                    save(replies / "a.request", requested)
+                    event = dict(id="chat", choices=[dict(finish_reason=finish, delta=dict(content="A"))], usage=usage)
+                    (replies / "a.body").write_text("data: " + json.dumps(event) + "\n\ndata: [DONE]\n\n")
+                    self.assertEqual(scan(root)["flag_counts"], expected)
+
     def test_stream(self):
         with TemporaryDirectory() as d:
             root = Path(d)

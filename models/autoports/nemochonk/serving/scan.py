@@ -150,12 +150,30 @@ def from_prompt(path, problems):
     return candidates[0] if len(candidates) == 1 else None
 
 
+def context_limited(path, usage, context):
+    """Require evidence that remaining context shortened an explicit generation cap."""
+    prompt = usage.get("prompt_tokens")
+    output = usage.get("completion_tokens")
+    if context is None or not isinstance(prompt, int) or not isinstance(output, int) or prompt + output != context:
+        return False
+    try:
+        body = read(path.with_suffix(".request"))
+    except ValueError:
+        return False
+    cap = body.get("max_completion_tokens")
+    if cap is None:
+        cap = body.get("max_tokens")
+    return isinstance(cap, int) and cap > output
+
+
 def scan(root):
     folders = [x.parent for x in root.glob("*/manifest.json") if x.parent.name.startswith(("gpqa", "swe"))]
     if len(folders) != 1:
         raise ValueError("Select a job containing one evaluation folder")
     folder = folders[0]
     by_id, problems, clients = catalog(folder)
+    launch = read(root / "server.json").get("flags", [])
+    context = int(launch[launch.index("--context") + 1]) if "--context" in launch else None
     probe = read(root / "probe.json")
     skip = {Path(p).name for p in probe.get("files", [])}
     rows = []
@@ -167,6 +185,8 @@ def scan(root):
             rid, finish, usage, message, flags = content(path)
         except (ValueError, UnicodeDecodeError):
             rid, finish, usage, message, flags = None, None, {}, {}, {"malformed_reply"}
+        if finish == "length" and context_limited(path, usage, context):
+            flags.add("context_limited")
         if rid and rid == probe.get("id"):
             continue
         if rid:

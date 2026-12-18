@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from .check_turns import plan, verify
-from .project_eval import Agents, delays, gpqa, interruptions, prefill, profile, step
+from .project_eval import Agents, RetainedPages, delays, gpqa, interruptions, prefill, profile, scaled_prompts, step
 
 
 class TestReplay(unittest.TestCase):
@@ -35,6 +35,52 @@ class TestReplay(unittest.TestCase):
             verify(waves, warm, cold)
         with self.assertRaises(ValueError):
             plan([turns[0], dict(prompt=[1] * 119)], 8, 256, 24)
+
+    def test_release_order_and_hits(self):
+        # 8 physical pages. First job uses 4 shared and 2 private,
+        # then 4 allocations evict just the two private tail pages.
+        pool = RetainedPages(1, 256)
+        pool.reserve(1, 0, 128, 33, 0)
+        self.assertEqual(pool.available(1, 1), 0)
+        pool.release(1)
+        self.assertEqual(pool.available(1, 1), 128)
+        pool.reserve(2, 0, 96, 1, 0)
+        self.assertEqual(pool.available(1, 1), 128)
+        pool.release(2)
+        pool.reserve(3, 0, 32, 1, 0)
+        self.assertEqual(pool.available(1, 1), 64)
+        pool.release(3)
+        pool.reserve(1, 1, 128, 2, 32)
+        self.assertEqual(pool.available(1, 1), 0)
+        pool.release(1)
+        self.assertEqual(pool.available(1, 2), 128)
+        self.assertEqual((pool.retained, pool.used, pool.over), (8, 0, 0))
+
+    def test_live_pressure(self):
+        pool = RetainedPages(2, 128)
+        pool.reserve(0, 0, 96, 1, 0)
+        pool.reserve(1, 0, 96, 1, 0)
+        self.assertEqual((pool.slots, pool.peak, pool.over), (5, 8, 1))
+        pool.release(1)
+        self.assertEqual(pool.available(1, 1), 32)
+        pool.release(0)
+        self.assertEqual(pool.available(0, 1), 96)
+        self.assertEqual(pool.retained, 5)
+
+    def test_pressure_and_scaling(self):
+        tasks = [[(0.01, array.array("i", range(n)), 10) for n in (62, 131, 202, 259)]]
+        self.assertIs(scaled_prompts(tasks, 1), tasks)
+        for factor in (1, 1.25, 1.5):
+            sample = scaled_prompts(tasks, factor)
+            self.assertEqual([len(p) for _, p, _ in sample[0]], [int(n * factor) for n in (62, 131, 202, 259)])
+            baseline = Agents(sample, 4, 8, count=4).run()
+            result = Agents(sample, 4, 8, count=4, pressure=True).run()
+            self.assertEqual(result["restored"], baseline["restored"])
+            self.assertEqual(result["hours"], baseline["hours"])
+            self.assertEqual(result["missing_physical_tokens"], 0)
+            self.assertEqual(result["missing_physical_turns"], 0)
+            self.assertGreaterEqual(result["peak_reserved_tokens"], result["peak_tokens"])
+            self.assertEqual(result["overcommitted_turns"], 0)
 
     def test_finite_slots(self):
         tasks = [[(0.01, array.array("i", range(n)), 10) for n in (62, 131, 202, 259)]]

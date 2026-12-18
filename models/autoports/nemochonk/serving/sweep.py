@@ -25,6 +25,7 @@ def settings(parser, *, users=1, context=None):
     parser.add_argument("--context", type=int, default=context)
     parser.add_argument("--users", type=int, default=users)
     parser.add_argument("--cache", type=Path)
+    parser.add_argument("--verify-ids", action="store_true", help="Include token IDs for separate correctness runs")
     parser.add_argument("--kv-tokens", type=int)
     parser.add_argument("--chunk", type=int, default=128)
     ring_option(parser)
@@ -114,7 +115,7 @@ def step_counts(path, offset=0):
     )
 
 
-def stream(base, prompt, count, seed, barrier, timeout):
+def stream(base, prompt, count, seed, barrier, timeout, *, verify_ids=False):
     payload = {
         "model": NAME,
         "prompt": prompt,
@@ -129,6 +130,9 @@ def stream(base, prompt, count, seed, barrier, timeout):
         # token. Returning token IDs would echo the entire prompt on event 1.
         "stream_options": {"include_usage": True, "continuous_usage_stats": True},
     }
+    tokens = []
+    if verify_ids:
+        payload["return_token_ids"] = True
     req = Request(base + "/v1/completions", json.dumps(payload).encode(), {"Content-Type": "application/json"})
     barrier.wait()
     started = time.monotonic()
@@ -155,6 +159,8 @@ def stream(base, prompt, count, seed, barrier, timeout):
                     if n and (not events or n > events[-1][0]):
                         events.append((n, when))
                 for choice in value["choices"]:
+                    if verify_ids:
+                        tokens.extend(choice.get("token_ids") or [])
                     finish = choice.get("finish_reason") or finish
     except HTTPError as exc:
         raise RuntimeError(exc.read().decode(errors="replace")) from exc
@@ -166,6 +172,8 @@ def stream(base, prompt, count, seed, barrier, timeout):
     cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
     if cached:
         raise RuntimeError(f"Expected a cold prompt, got {cached} cached tokens")
+    if verify_ids and len(tokens) != count:
+        raise RuntimeError(("incomplete token stream", len(tokens), count))
     return dict(
         id=ident,
         seed=seed,
@@ -175,6 +183,7 @@ def stream(base, prompt, count, seed, barrier, timeout):
         end_s=ended,
         usage=usage,
         events=events,
+        **({"tokens": tokens} if verify_ids else {}),
     )
 
 
@@ -209,7 +218,15 @@ def run(base, args, stats, ids):
 
         def worker(i):
             prompt = make_prompt(ids, length, repeat, i)
-            return stream(base, prompt, output, 1700 + 31 * repeat + i, barrier, args.timeout)
+            return stream(
+                base,
+                prompt,
+                output,
+                1700 + 31 * repeat + i,
+                barrier,
+                args.timeout,
+                verify_ids=getattr(args, "verify_ids", False),
+            )
 
         with ThreadPoolExecutor(n) as pool:
             return list(pool.map(worker, range(n)))
