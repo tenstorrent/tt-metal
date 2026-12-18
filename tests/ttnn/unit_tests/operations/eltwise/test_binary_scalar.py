@@ -457,7 +457,8 @@ def test_scalar_tensor_div_float_rounding(device, rounding_mode, ttnn_dtype, tor
 
     scalar = 3.14
     quotient = ttnn.to_torch(ttnn.div(scalar, input_tensor))
-    assert_with_ulp(expected_result=scalar / torch_input, actual_result=quotient, ulp_threshold=1)
+    # torch evaluates scalar / tensor as tensor.reciprocal() * scalar, which rounds twice.
+    assert_with_ulp(expected_result=torch.div(scalar, torch_input), actual_result=quotient, ulp_threshold=1)
 
     rounded = ttnn.to_torch(ttnn.div(scalar, input_tensor, rounding_mode=rounding_mode))
     packed_scalar = torch.full_like(torch_input, scalar).float()
