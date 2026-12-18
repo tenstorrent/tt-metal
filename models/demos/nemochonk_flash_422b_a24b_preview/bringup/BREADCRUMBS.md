@@ -208,3 +208,21 @@
   deterministic (A,B,A x5 in 3.4 s).
 - Not done: padding_config (actual_end) for dispatch. The full chunk is assumed.
 - Re-run: `bfw job check --task C.dsa_moe.experts --gate-only`.
+
+## C.dsa_moe.latent_up (2026-12-18)
+
+- `tt/latent.py:TtLatentUp`: `ttnn.rms_norm` over the full latent row [640, 1536] (routed_expert_norm replicated,
+  TILE gamma, eps rms_norm_eps, HiFi4 + fp32 acc, bf16 out), then one `ttnn.linear` with up_proj^T split by output
+  column: chip column c holds up_proj rows [1408 c, 1408 (c + 1)) as [1536, 1408] (HiFi4, fp32 acc, bf16 out). Out:
+  the column split [1, 1, 640, 1408] bf16, which is the residual's own slice, with no collective.
+- In: the experts' full latent row. The experts output fp32, so the module typecasts to bf16 first (the reference
+  rounds acc to bf16 before its norm). The component boundary feeds bf16 already, so the gate ran 2 ops and did not
+  exercise the typecast; the swap / assemble path will.
+- Boundary: `bringup/hooks.py:_RowBoundary` (full row in, `layout.col_split_to_host` out). Weight keys are
+  `layers.<attn sublayer>.routed_expert_norm.weight` and `.routed_expert_up_proj.weight`. linear_moe latent_up uses
+  the same module.
+- Settings: it reuses `LATENT_FIDELITY`, `LATENT_FP32_ACC` and `LATENT_WEIGHT_DTYPE` (default bfloat8_b; the gate runs
+  MAX_PRECISION bfloat16, as for latent_down).
+- Gate (bf16 weight): pcc 0.9999949. vs CPU rel 0.00249 (limit 0.0069), vs golden 0.00328 (limit 0.0092). layer4 /
+  mixed / small / big rel 0.0025. auto_margin_min 2.77, 2 ttnn ops, host FLOPs 0, deterministic.
+- Re-run: `bfw job check --task C.dsa_moe.latent_up --gate-only`.

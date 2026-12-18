@@ -335,6 +335,16 @@ def device_component(mesh, spec, layer, step):
         p = _sublayer_prefix(ck.config, layer, "attn")
         mod = TtLatentDown(mesh, ck[p + "routed_expert_down_proj.weight"])
         return _FullRowBoundary(mesh, mod)
+    if step == "latent_up":
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt.latent import TtLatentUp
+
+        ck = _checkpoint(spec)
+        assert ck.config["ffn_layer_types"][layer] == "moe", f"layer {layer}: no latent MoE"
+        p = _sublayer_prefix(ck.config, layer, "attn")
+        mod = TtLatentUp(
+            mesh, ck[p + "routed_expert_norm.weight"], ck[p + "routed_expert_up_proj.weight"], ck.config["rms_norm_eps"]
+        )
+        return _RowBoundary(mesh, mod)
     if step == "experts":
         from models.demos.nemochonk_flash_422b_a24b_preview.tt.experts import TtRoutedExperts
 
