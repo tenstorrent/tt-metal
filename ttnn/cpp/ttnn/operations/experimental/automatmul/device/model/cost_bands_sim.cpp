@@ -1318,7 +1318,7 @@ void Sim::closed() {
             blk_c[wd] =
                 double(int64_t(kb) * m_r * wd) * hw::mm_pair_cycles(th, sbh, sbw, w.fidelity, w.tb, kb, mm_fast_of(w)) +
                 C::C_BLK_NOC;
-            pack_c[wd] = spill ? double(int64_t(m_r) * wd) * C::C_PACK_ACC : 0.0;
+            pack_c[wd] = spill ? double(int64_t(m_r) * wd) * C::pack_acc_cycles(th) : 0.0;
         }
     }
     // ---- weight chains, one per reader class
@@ -2138,7 +2138,7 @@ std::tuple<double, double, Detail> Sim::run() {
     for (const auto& [m, wd] : pl.member_w) {
         if (!blk_cyc.contains(wd)) {
             blk_cyc[wd] = double(int64_t(kb) * m_r * wd) * pair_cyc(wd) + C::C_BLK_NOC;
-            pack[wd] = spill ? double(int64_t(m_r) * wd) * C::C_PACK_ACC : 0.0;
+            pack[wd] = spill ? double(int64_t(m_r) * wd) * C::pack_acc_cycles(th) : 0.0;
         }
     }
     for (uint32_t b0 = 0; b0 < NB; b0 += step) {
@@ -2504,7 +2504,7 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
         double cyc = double(int64_t(NB) * kb * m_r * wd) *
                          hw::mm_pair_cycles(pl.th, sbh, sbw, w.fidelity, w.tb, kb, mm_fast_of(w)) +
                      NB * C::C_BLK_NOC;
-        cyc += double(nwin * m_r * wd) * C::C_PACK_ACC;
+        cyc += double(nwin * m_r * wd) * C::pack_acc_cycles(pl.th);
         comp_max = std::max(comp_max, cyc);
         busy += tiny_busy(w, pl.th, cyc, double(int64_t(NB) * kb * m_r * wd));  // (NAT14: as the estimate's)
         const auto bi = pl.member_of.at(m).second;
