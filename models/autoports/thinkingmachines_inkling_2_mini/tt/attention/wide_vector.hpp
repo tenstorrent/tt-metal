@@ -33,7 +33,11 @@ inline void normalize(QueryData& a, uint16_t* q, uint16_t* rel, const QueryTask&
             save(addr, x);
         }
         auto norm = mul(sum(squares), splat(1.f / 512));
+#ifdef INKLING_FIXED_SPLITS
+        auto gain = mul(tau, rinv(__riscv_vfmax_vv_f32m4(norm, splat(1), lanes)));
+#else
         auto gain = mul(mul(tau, splat(0.08838834764831845f)), rinv(__riscv_vfmax_vv_f32m4(norm, splat(1), lanes)));
+#endif
         for (unsigned j = 0; j < 8; ++j) {
             auto idx = tile_offset(i, j % 2);
             bf16_store(q + (j / 2) * 1024 + idx, mul(read(a.q[j / 2] + idx), gain));

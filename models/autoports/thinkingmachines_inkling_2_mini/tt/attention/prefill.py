@@ -26,6 +26,7 @@ def run(
     audit=False,
     grouped=False,
     profile=False,
+    fixed=False,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -44,7 +45,9 @@ def run(
     if wide:
         from .wide import launch
 
-        return launch(mesh, x, coeff, raw, pages, kv, profiles, out, start, valid_rows, full, audit, grouped, profile)
+        return launch(
+            mesh, x, coeff, raw, pages, kv, profiles, out, start, valid_rows, full, audit, grouped, profile, fixed
+        )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
     cfg = ttnn.ComputeConfigDescriptor(
@@ -61,7 +64,14 @@ def run(
                 args.append(len(routes))
                 args.extend(int.from_bytes(bytes(r), "little") for r in routes)
         runtime = [(c, [i, start, valid_rows, int(full), *args]) for i, c in enumerate(coords)]
-        return kernel(f"../attention/prefill_{name}.cpp", cores, tensors, config, runtime)
+        return kernel(
+            f"../attention/prefill_{name}.cpp",
+            cores,
+            tensors,
+            config,
+            runtime,
+            defines=[("INKLING_FIXED_SPLITS", "1")] if fixed else [],
+        )
 
     desc = ttnn.ProgramDescriptor(
         kernels=[
@@ -69,7 +79,7 @@ def run(
             stage("writer", ttnn.WriterConfigDescriptor(), [raw, kv, out]),
             stage("compute", cfg, []),
         ],
-        cbs=[buffer(cores, 16, ttnn.float32, 1), *attention_buffers(cores)],
+        cbs=[buffer(cores, 16, ttnn.float32, 1), *attention_buffers(cores, fixed=fixed)],
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in (0, 1)],
     )
     ttnn.generic_op([x, coeff, raw, pages, kv, profiles, out], desc)

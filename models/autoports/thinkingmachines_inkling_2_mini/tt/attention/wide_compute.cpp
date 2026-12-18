@@ -7,6 +7,9 @@
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
 #include "wide_vector.hpp"
 #include "meter.hpp"
+#ifdef INKLING_FIXED_SPLITS
+#include "wide_exact.hpp"
+#endif
 
 namespace ink::attn::wide {
 // The pack RISC reads the received inputs directly in L1. Do not release
@@ -60,6 +63,56 @@ inline void attention(const Parameters& p, const QueryTask& t, Meter& meter) {
     projected.wait_front(32);
     auto vectors = projected.get_tile_address(0);
     meter.lap(3);
+#ifdef INKLING_FIXED_SPLITS
+    DataflowBuffer storage(24), score(scores), pr(masks), current(acc_a);
+    storage.reserve_back(ordered_pages);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    auto& context = *reinterpret_cast<Ordered*>(storage.get_write_ptr() << 4);
+#endif
+    for (unsigned step = 0; step <= t.last - t.first; ++step) {
+        unsigned page = t.last - step;
+        pack_reconfig_data_format(scores);
+        matmul_blocks(query, keys, scores, 1, 4, 4, 1, 1, 4, 1, 4, true);
+        score.wait_front(4);
+        auto scores_address = score.get_tile_address(0);
+        meter.lap(5);
+        pr.reserve_back(4);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+        probabilities_ordered(
+            p,
+            t,
+            page,
+            context,
+            reinterpret_cast<const float*>(vectors),
+            reinterpret_cast<float*>(scores_address),
+            reinterpret_cast<uint16_t*>(pr.get_write_ptr() << 4));
+#endif
+        pr.push_back(4);
+        meter.lap(6);
+        score.pop_front(4);
+        pack_reconfig_data_format(acc_a);
+        matmul_blocks(masks, values, acc_a, 1, 4, 4, 1, 1, 4, 1, 4, false);
+        pr.pop_front(4);
+        current.wait_front(4);
+        auto pv_address = current.get_tile_address(0);
+        meter.lap(7);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+        accumulate_ordered(p, t, page, context, reinterpret_cast<const float*>(pv_address));
+#endif
+        current.pop_front(4);
+        meter.lap(8);
+    }
+    result.reserve_back(4);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    combine_ordered(p, t, context, src, reinterpret_cast<uint16_t*>(result.get_write_ptr() << 4));
+#endif
+    result.push_back(4);
+    storage.push_back(ordered_pages);
+    storage.wait_front(ordered_pages);
+    storage.pop_front(ordered_pages);
+    projected.pop_front(32);
+    q.pop_front(4);
+#else
     mask.reserve_back(40);
     tmp.reserve_back(1);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
@@ -158,6 +211,7 @@ inline void attention(const Parameters& p, const QueryTask& t, Meter& meter) {
     acc.pop_front(4);
     sm.pop_front(1);
     peak.pop_front(1);
+#endif
     data.pop_front(11);
     meter.lap(9);
 }

@@ -9,7 +9,21 @@ from ..rectangles import cover
 
 
 def launch(
-    mesh, x, coeff, raw, pages, kv, profiles, out, start, valid, full, audit=False, grouped=False, profile=False
+    mesh,
+    x,
+    coeff,
+    raw,
+    pages,
+    kv,
+    profiles,
+    out,
+    start,
+    valid,
+    full,
+    audit=False,
+    grouped=False,
+    profile=False,
+    fixed=False,
 ):
     coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(coords[0], coords[87]), ttnn.CoreRange(coords[88], coords[95])])
@@ -21,7 +35,7 @@ def launch(
     )
     cfg.enable_trisc2_rvv = True
     modes = [ttnn.UnpackToDestMode.Default] * 64
-    for cb in range(16, 21):
+    for cb in () if fixed else range(16, 21):
         modes[cb] = ttnn.UnpackToDestMode.UnpackToDestFp32
     vector = getattr(ttnn, "VectorUnpackToDestMode", None) or getattr(
         ttnn._ttnn.program_descriptor, "VectorUnpackToDestMode", None
@@ -43,6 +57,8 @@ def launch(
                 peers = [x | (y << 8) for x, y in xy[first : first + 3]]
             runtime.append((c, [i, start, valid, int(full), *args, *peers]))
         flags = [("INKLING_ROW_STATS", "1")] if audit else []
+        if fixed:
+            flags.append(("INKLING_FIXED_SPLITS", "1"))
         if profile:
             flags.append(("INKLING_PROFILE", "1"))
         if grouped and name == "reader":
@@ -82,17 +98,28 @@ def launch(
         (f32, 1),
         (b16, 4),
     ]
+    if fixed:
+        if audit:
+            raise ValueError("Row diagnostics use running softmax statistics from the streaming path")
+        buffers[8] = (b16, 4)
     if audit or profile:
         buffers.append((b16, 2))
     if profile:
         buffers.append((b16, 1))
+    cbs = [
+        buffer(cores, i, dtype, n)
+        for i, (dtype, n) in enumerate(buffers)
+        if not fixed or i not in (14, 15, 16, 17, 19, 20)
+    ]
+    if fixed:
+        cbs.append(buffer(cores, 24, f32, 131))
     desc = ttnn.ProgramDescriptor(
         kernels=[
             stage("reader", ttnn.ReaderConfigDescriptor(), [x, coeff, raw, pages, kv, profiles]),
             stage("writer", ttnn.WriterConfigDescriptor(), [raw, kv, out]),
             stage("compute", cfg, []),
         ],
-        cbs=[buffer(cores, i, dtype, n) for i, (dtype, n) in enumerate(buffers)],
+        cbs=cbs,
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(3 if grouped else 2)],
     )
     ttnn.generic_op([x, coeff, raw, pages, kv, profiles, out], desc)

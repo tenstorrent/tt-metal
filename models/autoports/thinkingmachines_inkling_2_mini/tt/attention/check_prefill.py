@@ -33,7 +33,20 @@ def host(t):
     return torch.stack([ttnn.to_torch(a).float() for a in ttnn.get_device_tensors(t)])
 
 
-def check(mesh, checkpoint, g, visit, start, valid, wide=False, audit=False, grouped=False, profile=False, repeats=8):
+def check(
+    mesh,
+    checkpoint,
+    g,
+    visit,
+    start,
+    valid,
+    wide=False,
+    audit=False,
+    grouped=False,
+    profile=False,
+    repeats=8,
+    fixed=False,
+):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
     full = visit % 6 == 5
     w = checkpoint.layer(visit, experts=None)
@@ -82,6 +95,7 @@ def check(mesh, checkpoint, g, visit, start, valid, wide=False, audit=False, gro
             audit=audit,
             grouped=grouped,
             profile=profile,
+            fixed=fixed,
         )
 
     launch()
@@ -172,6 +186,7 @@ def main():
     parser.add_argument("--grouped", action="store_true")
     parser.add_argument("--compare", action="store_true")
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--fixed", action="store_true")
     parser.add_argument("--orders", action="store_true")
     parser.add_argument("--repeats", type=int, choices=(8, 16, 32, 64, 128), default=8)
     args = parser.parse_args()
@@ -193,15 +208,26 @@ def main():
         for visit in (0, 5):
             g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True)
             for start, valid in cases:
-                opts = dict(wide=args.wide, audit=args.audit, profile=args.profile, repeats=args.repeats)
+                opts = dict(
+                    wide=args.wide, audit=args.audit, profile=args.profile, repeats=args.repeats, fixed=args.fixed
+                )
                 result = check(mesh, ckpt, g, visit, start, valid, grouped=args.grouped and not args.compare, **opts)
                 if args.compare:
                     grouped = check(mesh, ckpt, g, visit, start, valid, grouped=True, **opts)
                     torch.testing.assert_close(grouped, result, atol=0, rtol=0)
                 if args.orders:
-                    serial = check(mesh, ckpt, g, visit, start, valid)
+                    serial = check(mesh, ckpt, g, visit, start, valid, fixed=args.fixed)
                     delta = (serial[:valid] - result[:valid]).norm(dim=-1) / serial[:valid].norm(dim=-1)
-                    print("16-row vs 32-row mean/max", float(delta.mean()), float(delta.max()), flush=True)
+                    print(
+                        "16-row vs 32-row mean/max",
+                        float(delta.mean()),
+                        float(delta.max()),
+                        "differences",
+                        int((serial != result).sum()),
+                        flush=True,
+                    )
+                    if args.fixed:
+                        torch.testing.assert_close(result, serial, atol=0, rtol=0)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

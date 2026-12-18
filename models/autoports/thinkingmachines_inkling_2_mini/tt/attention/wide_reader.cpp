@@ -121,7 +121,12 @@ void kernel_main() {
         noc_async_read_barrier();
         bank.push_back(32);
         DataflowBuffer k(keys), v(values);
-        for (unsigned page = t.first; page <= t.last; ++page) {
+        for (unsigned step = 0; step <= t.last - t.first; ++step) {
+#ifdef INKLING_FIXED_SPLITS
+            unsigned page = t.last - step;
+#else
+            unsigned page = t.first + step;
+#endif
             unsigned physical = state->pages[page];
             unsigned head = t.head / 3;
             k.reserve_back(16);
