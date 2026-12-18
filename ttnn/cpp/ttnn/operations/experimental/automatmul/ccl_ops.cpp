@@ -958,7 +958,10 @@ CollectiveWeightPtr wrap_ag_weight(const Tensor& t, prim::Fidelity fid, uint32_t
             }
         }
     }
-    auto base = wrap_weight(t, fid, false);
+    // GCL4 (F22): a SwiGLU weight read in place keeps its gate / up tile pairs adjacent: natural column order (an
+    // interleaved weight at Nt % 8 == 0 was read as bank-major strips, computed column b Wb + j = weight column
+    // b + 8 j, so the pair fold took two gates or two ups: wrong output, NaN at N' 4352, 294213)
+    auto base = wrap_weight(t, fid, false, false, swiglu);
     if (base->tw != 32) {  // NAT8 (DESIGN §2.73): the fused collectives' programs take 32x32 weight tiles
         throw std::invalid_argument("automatmul: a fused collective's weight must be in 32x32 tiles (32x16: DESIGN 2.73)");
     }
