@@ -676,8 +676,11 @@ void kernel_main() {
     } else {
         for (uint32_t h = 0; h < NH; ++h) mym[h] = M_EMPTY;
     }
-    for (uint32_t c = 0; c < (G < 8 ? G : 8); ++c) {  // covered by the s_comb increments below
-        noc_async_write(xb + 4 * X_MYMX, peer_addr(c, xb + 4 * (X_MX + NH * g)), 4 * NH);
+    // straight into the combiners' A tile (cb_M page 0, fp32, flat p = 16 g + h: row g / 2, 16 columns of one
+    // face row); covered by the s_comb increments below
+    const uint32_t a_dst = base_of(cb_M) + tofs(g >> 1, (g & 1) * 16, 4);
+    for (uint32_t c = 0; c < (G < 8 ? G : 8); ++c) {
+        noc_async_write(xb + 4 * X_MYMX, peer_addr(c, a_dst), 4 * NH);
     }
     const uint32_t base_in = dense ? 0 : 2 * G;  // leader inbound count after the selection
     tr.mark(6);
@@ -726,23 +729,25 @@ void kernel_main() {
         }
         noc_semaphore_wait_min(L1W(get_semaphore(s_comb)), G * my_ndt);
         cbarrier();
-        {  // group max per head; A = m, B = M (fp32, flat p = 16 g + h) -> TRISC: W = exp(A - B)
-            const uint32_t* mx = reinterpret_cast<const uint32_t*>(xb + 4 * X_MX);
+        {  // reference R_h = group max per head (tf32-exact: the FPU sees it exactly; the row maxima are tf32
+           // values already, from the FPU max reduce); B row 0 = R[c % 16] -> TRISC: W = exp(A - bcast_rows(B))
+            const uint32_t ab = base_of(cb_M);
             uint32_t best[NH];
-            for (uint32_t h = 0; h < NH; ++h) best[h] = okey(mx[h]);
-            for (uint32_t s = 1; s < G; ++s) {
+            for (uint32_t h = 0; h < NH; ++h) best[h] = 0;
+            for (uint32_t s = 0; s < G; ++s) {
+                const uint32_t* a = reinterpret_cast<const uint32_t*>(ab + tofs(s >> 1, (s & 1) * 16, 4));
                 for (uint32_t h = 0; h < NH; ++h) {
-                    const uint32_t k = okey(mx[NH * s + h]);
+                    const uint32_t k = okey(a[h]);
                     best[h] = k > best[h] ? k : best[h];
                 }
             }
-            for (uint32_t h = 0; h < NH; ++h) best[h] = okey_inv(best[h]);
-            for (uint32_t h = 0; h < NH; ++h) X[X_MAXR + h] = best[h];
             cb_reserve_back(cb_M, 2);
-            const uint32_t ab = get_write_ptr(cb_M);
-            for (uint32_t p = 0; p < NH * G; ++p) {
-                reinterpret_cast<uint32_t*>(ab + tofs(p >> 5, p & 31, 4))[0] = mx[p];
-                reinterpret_cast<uint32_t*>(ab + 4096 + tofs(p >> 5, p & 31, 4))[0] = best[p & 15];
+            uint32_t* bw = reinterpret_cast<uint32_t*>(ab + 4096);
+            for (uint32_t h = 0; h < NH; ++h) {
+                const uint32_t r = okey_inv(best[h]) & 0xFFFFE000u;
+                X[X_MAXR + h] = r;
+                bw[h] = r;        // face 0, row 0
+                bw[256 + h] = r;  // face 1, row 0
             }
             cbarrier();
             cb_push_back(cb_M, 2);
@@ -752,12 +757,17 @@ void kernel_main() {
             cb_wait_front(cb_mx, 1);
             noc_async_read_barrier();  // the zero fills
             cbarrier();
-            const uint32_t wb = get_read_ptr(cb_mx);
-            for (uint32_t p = 0; p < NH * G; ++p) {
-                const uint32_t w = reinterpret_cast<const uint32_t*>(wb + tofs(p >> 5, p & 31, 4))[0];
-                const uint32_t j = p & 31;
-                reinterpret_cast<uint16_t*>(wsb + (p >> 5) * 2048 + tofs(j & 15, j, 2))[0] =
-                    (uint16_t)((w + 0x7FFFu + ((w >> 16) & 1)) >> 16);
+            const uint32_t* wb = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_mx));
+            // tile rt <- row rt of W: W[rt, j] to (j % 16, j), i.e. face j / 16, offset 17 (j % 16)
+            for (uint32_t rt = 0; rt < (G + 1) / 2; ++rt) {
+                const uint32_t* src = wb + (rt >> 4) * 512 + (rt & 15) * 16;
+                uint16_t* dst = reinterpret_cast<uint16_t*>(wsb + rt * 2048);
+                for (uint32_t f = 0; f < (G > 1 ? 2u : 1u); ++f) {
+                    for (uint32_t k = 0; k < 16; ++k) {
+                        const uint32_t w = src[f * 256 + k];
+                        dst[f * 256 + k * 17] = (uint16_t)((w + 0x7FFFu + ((w >> 16) & 1)) >> 16);
+                    }
+                }
             }
             cbarrier();
             cb_push_back(cb_wsc, RT);
@@ -1251,10 +1261,10 @@ void kernel_main() {
             cb_wait_front(cb_M, 2);
             reconfig_data_format(cb_M, cb_M);
             pack_reconfig_data_format(cb_mx);
-            sub_init(cb_M, cb_M);
+            sub_bcast_rows_init(cb_M, cb_M);
             cb_reserve_back(cb_mx, 1);
             tile_regs_acquire();
-            sub_tiles(cb_M, cb_M, 0, 1, 0);
+            sub_tiles_bcast_rows(cb_M, cb_M, 0, 1, 0);
             exp_tile_init();
             exp_tile(0);
             tile_regs_commit();

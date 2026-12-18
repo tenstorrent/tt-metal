@@ -48,8 +48,7 @@ constexpr uint32_t X_META = X_MYMX + NH;                // copy of meta for BRIS
 constexpr uint32_t X_ML = X_META + 16;                  // leader: M, l staging [16 heads][4 words]
 constexpr uint32_t X_STG = X_ML + 64;                   // staging [256]
 constexpr uint32_t X_SEND = X_STG + 256;                // partial staging: [8 d tiles][16 rows x 32 words]
-constexpr uint32_t X_MX = X_SEND + 8 * 512;             // combiner: row maxima of the cores [64][16] (fp32 bits)
-constexpr uint32_t X_WORDS = X_MX + 64 * NH;
+constexpr uint32_t X_WORDS = X_SEND + 8 * 512;
 
 // leader landing of the chips' partials (cb_land): rows r = 4c + h (chip c, head h of this chip), LROW bytes each:
 // 256 bf16 of o_c (normalized partial), then fp32 M_c (chip max), fp32 l_c (chip sum), zero padding to 288 cols
