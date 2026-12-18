@@ -260,11 +260,32 @@ class DecodeModel:
             self._released.append((slot, t.shape, t.dtype, t.layout, t.memory_config(), t.buffer_address(), t))
             ttnn.deallocate(t)
 
+    def _spacer(self, nbytes):
+        """An L1 buffer of nbytes per bank (fills a gap so the next allocation lands below it)."""
+        mem = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(
+                ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
+                [1, nbytes // 2],
+                ttnn.ShardOrientation.ROW_MAJOR,
+            ),
+        )
+        return ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, nbytes // 2]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, mem
+        )
+
     def restore_l1(self):
         rel, self._released = self._released, None
         swap = {}
+        self._spacers = getattr(self, "_spacers", [])
         for slot, shape, dtype, layout, mem, addr, old in rel:
             t = ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), dtype, layout, self.mesh, mem)
+            if t.buffer_address() > addr:  # something above was freed meanwhile: fill the gap, then retry
+                gap = t.buffer_address() - addr
+                ttnn.deallocate(t)
+                self._spacers.append(self._spacer(gap))
+                t = ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), dtype, layout, self.mesh, mem)
             if t.buffer_address() != addr:
                 try:
                     bufs = [
@@ -275,10 +296,7 @@ class DecodeModel:
                     print("live L1 buffers (address, bytes per bank):", sorted(bufs, reverse=True)[:40], flush=True)
                 except Exception as e:  # noqa: BLE001
                     print("buffer report unavailable", e)
-                raise RuntimeError(
-                    f"decode L1 buffer {slot} came back at {t.buffer_address()} != {addr}: "
-                    "something kept L1 allocated across prefill"
-                )
+                raise RuntimeError(f"decode L1 buffer {slot} came back at {t.buffer_address()} != {addr}")
             self._set(slot, t)
             swap[id(old)] = t
         for L in self.layers:  # cached program io lists name the tensors
