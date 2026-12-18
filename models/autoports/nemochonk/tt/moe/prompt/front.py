@@ -35,7 +35,7 @@ class Prompt:
     gate_panels = True
     planner = None
     feed = 0
-    gate_readers = 0
+    gate_readers = None
     routing = 0
     diagonals = 0
     route_rows = None
@@ -54,6 +54,8 @@ class Prompt:
 
     def __init__(self, layer, b, old, res, out, rows):
         assert 1 <= rows <= 4096
+        if self.gate_readers is None:
+            self.gate_readers = 2 if 512 <= rows <= 2048 and Pipeline.partition and not Pipeline.assemble_up else 0
         if self.planner is None:
             self.planner = 2 if rows >= 512 else 0
         self.mesh = layer.mesh

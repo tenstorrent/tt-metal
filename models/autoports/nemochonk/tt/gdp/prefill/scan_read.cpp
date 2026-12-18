@@ -63,22 +63,43 @@ void kernel_main() {
     cb_push_back(23, 8);
     cb_push_back(27, 2);
     cb_push_back(30, 1);
+#ifdef NEMO_PIPELINE_SCAN
+    // Prime the first slot. Each iteration adds the next credit before
+    // waiting on its own completion, leaving a third slot for compute.
+    cb_reserve_back(20, 13);
+    cb_reserve_back(21, 13);
+    const uint32_t first = get_arg_val<uint32_t>(6);
+    noc_semaphore_inc(get_noc_addr(first >> 16, first & 65535, get_semaphore(3)), 1);
+#else
     auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4));
+#endif
 #ifdef NEMO_SCAN_DETAIL
     Markers stamps;
     uint32_t free_wait = 0, payload_wait = 0, longest = 0;
 #endif
     for (uint32_t n = 0; n < chunks; ++n) {
-        uint32_t xy = get_arg_val<uint32_t>(6 + n % groups);
+#ifdef NEMO_PIPELINE_SCAN
+        auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(scan_signal(n)));
+        const uint32_t issue = n + 1;
+        constexpr uint32_t reserve = 26;
+#else
+        const uint32_t issue = n;
+        constexpr uint32_t reserve = 13;
+#endif
 #ifdef NEMO_SCAN_DETAIL
         stamps.mark(80);
 #endif
-        cb_reserve_back(20, 13);
-        cb_reserve_back(21, 13);
+        if (issue < chunks) {
+            cb_reserve_back(20, reserve);
+            cb_reserve_back(21, reserve);
+        }
 #ifdef NEMO_SCAN_DETAIL
         stamps.mark(81);
 #endif
-        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(3)), 1);
+        if (issue < chunks) {
+            const uint32_t xy = get_arg_val<uint32_t>(6 + issue % groups);
+            noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(3)), 1);
+        }
         noc_async_atomic_barrier();
         noc_semaphore_wait(ready, 1);
         noc_semaphore_set(ready, 0);

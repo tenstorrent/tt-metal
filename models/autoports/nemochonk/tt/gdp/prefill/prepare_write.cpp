@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "api/dataflow/dataflow_api.h"
+#include "prompt.hpp"
 #include "../markers.hpp"
 
-// The scan pulls prepared chunks in sequence, alternating two 13-tile slots.
+// The scan credits each 13-tile destination before the producer can write to it.
 void kernel_main() {
     constexpr uint32_t groups = get_compile_time_arg_val(0);
     uint32_t first = get_arg_val<uint32_t>(1), blocks = get_arg_val<uint32_t>(2);
@@ -41,11 +41,23 @@ void kernel_main() {
         }
         noc_semaphore_wait(ready, 1);
         noc_semaphore_set(ready, 0);
-        auto remote = get_noc_addr(x, y, get_write_ptr(20) + (i % 2) * 13 * 4096);
+#ifdef NEMO_DIRECT_CACHE
+        // On the scanner, CB20 follows the local-gate ring (CB52).
+        // CB56 is the first allocation here, sharing CB52's base.
+        const uint32_t target = get_write_ptr(56) + 48 * 2048;
+#else
+        const uint32_t target = get_write_ptr(20);
+#endif
+#ifdef NEMO_PIPELINE_SCAN
+        const uint32_t slot = i % 3, signal = scan_signal(i);
+#else
+        const uint32_t slot = i % 2, signal = 4;
+#endif
+        auto remote = get_noc_addr(x, y, target + slot * 13 * 4096);
         noc_async_write(get_read_ptr(22), remote, 13 * 4096);
         noc_async_write_barrier();
         cb_pop_front(22, 13);
-        noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(4)), 1);
+        noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(signal)), 1);
         noc_async_atomic_barrier();
     }
 #ifdef NEMO_PROFILE

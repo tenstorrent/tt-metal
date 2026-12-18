@@ -2,6 +2,12 @@
 #pragma once
 #include "api/dataflow/dataflow_api.h"
 
+#ifdef NEMO_PIPELINE_SCAN
+// Each slot has its own completion counter. Slot 6 is already used
+// for the scan writers' panel barrier.
+inline uint32_t scan_signal(uint32_t chunk) { return chunk % 3 == 2 ? 7 : 4 + chunk % 3; }
+#endif
+
 struct Prompt {
     uint32_t slot;
     uint32_t count;

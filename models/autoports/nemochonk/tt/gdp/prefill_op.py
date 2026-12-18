@@ -80,6 +80,7 @@ def stage(
     reuse_tail=False,
     grouped_state=False,
     column_norm=False,
+    pipeline_scan=False,
 ):
     """Return kernels, CBs and semaphores. Optional sync connects upstream and downstream GEMMs.
 
@@ -107,9 +108,14 @@ def stage(
     pg = core_set(preparers)
     sg = core_set(scans)
     combined = core_set(scans + preparers)
-    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=combined, initial_value=0) for i in (3, 4)]
+    if pipeline_scan:
+        assert groups >= 3 and sync is not None and panels
+    signals = (3, 4, 5, 7) if pipeline_scan else (3, 4)
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=combined, initial_value=0) for i in signals]
     cbs = [
-        cb(combined, [20, 21], 26),  # two incoming chunks, common address on every worker
+        # With both caches the prep workers calculate
+        # the remote slot from the scan worker's initial 48-tile CB52.
+        cb(sg if direct and cache_weights else combined, [20, 21], 39 if pipeline_scan else 26),
         cb(pg, [22], 13),
         cb(pg, [23], 3, BF16),
         cb(pg, [24], 4, BF16),
@@ -148,20 +154,23 @@ def stage(
     if reuse_tail:
         cbs.append(cb(pg, [58], 2))
     if direct:
-        assert not cache_weights and sync is not None and panels and local_gate is not None and groups >= 5
+        assert sync is not None and panels and local_gate is not None and groups >= 5
         assert len(workers) in (32, 38)
         # One local ring per head and producer group. Its base coincides
-        # with the W1 workers' first CB (52). Reserve ten 64-row panels
-        # to cover the eight in-flight panels plus the convolution halo.
+        # with the W1 workers' first CB (52). Eight 64-row panels plus
+        # the convolution halo require at least 65 chunks of eight rows.
         sync.direct_groups = groups
-        size = ((80 + groups - 1) // groups) * 8 * 1568
-        cbs.insert(0, cb(pg, [56], (size + 2047) // 2048, BF16))
+        chunks = 70 if cache_weights else 80
+        size = ((chunks + groups - 1) // groups) * 8 * 1568
+        retained = 144 if cache_weights else 0
+        cbs.insert(0, cb(pg, [56], retained + (size + 2047) // 2048, BF16))
     if cache_weights:
         assert sync is not None and local_gate is not None and len(workers) in (32, 38, 40)
         assert len(preparers) >= (32 if len(workers) == 32 else 24)
         # CB56 is first on this grid, at the same address as the W1
         # workers' CB52. Only the matching W1 reader accesses its range.
-        cbs.insert(0, cb(pg, [56], 144, BF16))
+        if not direct:
+            cbs.insert(0, cb(pg, [56], 144, BF16))
         available = preparers.copy()
         for i, worker in enumerate(workers):
             # When five workers read a bank, only its last three readers
@@ -214,10 +223,14 @@ def stage(
             flags.append(("NEMO_GDP_PANELS", "1"))
         if direct and name == "prepare_read":
             flags.append(("NEMO_DIRECT_W1", str(groups)))
+        if direct and cache_weights and name in ("prepare_read", "prepare_write"):
+            flags.append(("NEMO_DIRECT_CACHE", "1"))
         if local_gate is not None and name == "scan_write":
             flags.append(("NEMO_L1_GATE", "1"))
         if prepare_detail and name in ("prepare_read", "prepare_write"):
             flags.append(("NEMO_PROFILE", str(profile.buffer_address())))
+        if pipeline_scan and name in ("prepare_write", "scan_read"):
+            flags.append(("NEMO_PIPELINE_SCAN", "1"))
         if reuse_tail and is_prep:
             flags.append(("NEMO_REUSE_TAIL", "1"))
         if overlap_prepare and name in ("prepare", "prepare_read"):

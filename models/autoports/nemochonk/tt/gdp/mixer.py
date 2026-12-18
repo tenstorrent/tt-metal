@@ -392,6 +392,7 @@ class ProjectionPair:
                     if name == "io" and cached and sync.direct_groups
                     else []
                 )
+                + ([("NEMO_DIRECT_CACHE", "1")] if name == "io" and cache_xy and sync.direct_groups else [])
                 + ([("NEMO_W1_PREFETCH", "1")] if cached and self.mode & 8388608 and name == "block_read" else [])
                 + ([("NEMO_ALTERNATE_X", "1")] if cached and self.mode & 524288 else [])
                 + (
@@ -672,6 +673,7 @@ class ProjectionPair:
                 reuse_tail=bool(self.mode & (1 << 33)),
                 grouped_state=bool(self.mode & (1 << 40)),
                 column_norm=bool(self.mode & (1 << 41)),
+                pipeline_scan=streaming and bool(self.mode & (1 << 44)),
                 lane=lane,
                 start=start,
                 metadata=metadata,
