@@ -21,13 +21,17 @@ def bind_mixer(layer, b, site, res, out, batch):
     sparse = isinstance(stage, Attention)
     excluded = stage.excluded_batch if sparse else ()
     striped = not sparse and stage.striped
-    overlap = striped and getattr(stage, "batch_overlap", False)
-    flush = [("NEMO_FLUSH_COLS", "1")] if overlap or striped and getattr(stage, "flush_cols", False) else []
+    waves = striped and batch == 16 and layer.head_waves and getattr(stage, "batch_waves", True)
+    overlap = striped and not waves and getattr(stage, "batch_overlap", False)
+    flush = [("NEMO_FLUSH_COLS", "1")] if waves or overlap or striped and getattr(stage, "flush_cols", False) else []
     early = None
     depth = 4 if sparse else stage.depth
     assert 3 <= depth <= 15
     workers = stream._BankStreamOp(mesh, layer.readers, exclude=(*b.exclude, *excluded))
-    peers = coords(mesh, [item[0] for item in workers.assignments])
+    order = workers.assignments
+    if layer.head_waves:
+        order = sorted(order, key=lambda item: layer.logical_stripe(item[1] * layer.readers + item[2]))
+    peers = coords(mesh, [item[0] for item in order])
     involved = workers.cores.merge(b.cores)
     projected = b.projection
     assert stage.in_width * batch <= 5120 * b.capacity
@@ -47,6 +51,17 @@ def bind_mixer(layer, b, site, res, out, batch):
         )
         ready = coords(mesh, [ttnn.CoreCoord(*xy) for xy in gdp.worker_coords(mesh, batch, involved)])
         done = len(ready)
+        if waves:
+            assert len(ready) == 48
+            for kernel in fragment:
+                kernel.defines = [*kernel.defines, ("NEMO_HEAD_WAVES", "1")]
+            recurring = ttnn.CoreRangeSet(
+                [
+                    ttnn.CoreRange(ttnn.CoreCoord(*xy), ttnn.CoreCoord(*xy))
+                    for xy in gdp.worker_coords(mesh, batch, involved)
+                ]
+            )
+            signals.append(ttnn.SemaphoreDescriptor(5, ttnn.CoreType.WORKER, recurring.merge(workers.cores), 0))
         if overlap:
             early = {}
             for h in range(6):
@@ -69,9 +84,9 @@ def bind_mixer(layer, b, site, res, out, batch):
     chunk = math.gcd(dk, 96)
     wt = ttnn.RuntimeArgs()
     for c, bank, r, vc in workers.assignments:
-        idx = bank * layer.readers + r
+        idx = layer.logical_stripe(bank * layer.readers + r)
         src = normalized if sparse and 16 <= idx < 22 else b.x
-        gates = []
+        gates = ready if waves else []
         if overlap:
             column, recipients = early.get(idx, (0, ()))
             gates = [column, len(recipients), *recipients]
@@ -91,7 +106,7 @@ def bind_mixer(layer, b, site, res, out, batch):
         def activation(index, count):
             return workers._cb(index, BF16, 64 * rows, count * groups, tiny=True, rows=rows)
 
-        reader, wcbs = layer.weight_reader(workers, depth, early=early)
+        reader, wcbs = layer.weight_reader(workers, depth, early=early, waves=waves)
         cbs = [
             activation(0, 96),
             *wcbs,
@@ -106,7 +121,13 @@ def bind_mixer(layer, b, site, res, out, batch):
             core_ranges=workers.cores,
             compile_time_args=[up, down, dk, rows, batch, stage.in_width],
             runtime_args=wt,
-            defines=[("INDEXER", "1")] if sparse else flush + ([("NEMO_EARLY_GATE", "1")] if overlap else []),
+            defines=(
+                [("INDEXER", "1")]
+                if sparse
+                else flush
+                + ([("NEMO_EARLY_GATE", "1")] if overlap else [])
+                + ([("NEMO_HEAD_WAVES", "1")] if waves else [])
+            ),
             config=ttnn.WriterConfigDescriptor(),
         )
         project = ttnn.KernelDescriptor(

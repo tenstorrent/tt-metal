@@ -356,7 +356,9 @@ ALWI void finish() {
 
 void kernel_main() {
     compute_kernel_hw_startup(data, taps, activated);
+#ifndef NEMO_HEAD_WAVES
     cb_wait_front(taps, 4);
+#endif
     cb_wait_front(scaler, 1);
     for (uint32_t u = 0; u < get_arg_val<uint32_t>(2); ++u) {
 #ifdef NEMO_EARLY_GATE
@@ -365,9 +367,15 @@ void kernel_main() {
 #else
         constexpr bool early = false;
 #endif
+#ifdef NEMO_HEAD_WAVES
+        cb_wait_front(taps, 4);
+#endif
         if (!early) {
             conv();
         }
+#ifdef NEMO_HEAD_WAVES
+        cb_pop_front(taps, 4);
+#endif
         gates();
         cb_wait_front(factors, 2);
         decay_state();
@@ -391,6 +399,8 @@ void kernel_main() {
         cb_pop_front(factors, 2);
         cb_pop_front(logits, 6);
     }
+#ifndef NEMO_HEAD_WAVES
     cb_pop_front(taps, 4);
+#endif
     cb_pop_front(scaler, 1);
 }

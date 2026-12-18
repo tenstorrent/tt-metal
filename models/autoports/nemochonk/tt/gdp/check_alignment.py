@@ -13,7 +13,7 @@ from ..batch.mixer import bind_mixer
 from ..batch.wide import Boundary
 from ..dense import Exchange as Single
 from ..dense import flat, ring
-from ..mixer import Mixer
+from ..mixer import GDP, Mixer
 from .cases import fixtures, state_tiles
 from .check_columns import RecordingExchange
 from .check_connection import upload as upload_rows
@@ -164,9 +164,11 @@ def main():
     p.add_argument("--positions", nargs="+", type=int, default=[0, 17, 235, 511])
     p.add_argument("--mode", nargs="+", type=int, default=[2043, 212987])
     p.add_argument("--rows", type=int, choices=(128, 512, 2048), default=512)
+    p.add_argument("--head-waves", action="store_true")
     p.add_argument("--overlap", action="store_true")
     p.add_argument("--exact", action="store_true", help="Require exact normalized input, projected values and history")
     args = p.parse_args()
+    GDP.head_waves = args.head_waves
     assert 1 <= len(args.positions) <= 16 and min(args.positions) >= 0
     torch.set_num_threads(2)
     ckpt = Checkpoint(snapshot_path())

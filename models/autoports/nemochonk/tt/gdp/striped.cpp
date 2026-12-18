@@ -69,16 +69,38 @@ void kernel_main() {
 #else
             const uint32_t column = c;
 #endif
-            if (!pass && (slot * cols + column) * 32 >= width) {
+            uint32_t target = slot * cols + column;
+#ifdef NEMO_HEAD_WAVES
+            static_assert(users == 16 && up == 5 && peers == 32);
+            if (!pass) {
+                if (slot >= 16 && c < 2) {
+                    target = (slot - 16) * up + c + 3;
+                } else if (slot < 16 && c >= 3) {
+                    target = (slot + 16) * up + c - 3;
+                }
+            }
+#endif
+            if (!pass && target * 32 >= width) {
                 continue;
             }
             for (uint32_t u = 0; u < users; ++u) {
                 const uint32_t tile = get_read_ptr(y) + c * users * 64 + (u / rows) * rows * 64 + (u % rows) * 32;
-                const uint32_t off = dst + (slot * cols + column) * 64;
+                const uint32_t off = dst + target * 64;
                 const uint64_t base = pass ? remote(7 + u, off) : remote(7, off + 2 * u * width);
                 noc_async_write(tile, base, 32);
                 noc_async_write(tile + 32 * rows, base + 32, 32);
             }
+#ifdef NEMO_HEAD_WAVES
+            if (!pass && c == (slot < 16 ? 2 : 1)) {
+                // The first three heads occupy columns 0..73 of each row.
+                // Publish these before the other half of W1 has arrived.
+                noc_async_write_barrier();
+                for (uint32_t i = 0; i < 48; ++i) {
+                    noc_semaphore_inc(remote(first + peers + (i + slot) % 48, get_semaphore(5)), 1);
+                }
+                noc_async_atomic_barrier();
+            }
+#endif
 #ifdef NEMO_EARLY_GATE
             if (!pass && c == 0 && get_arg_val<uint32_t>(args + 1)) {
                 // One completion per local head group after the scalar

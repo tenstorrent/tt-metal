@@ -29,3 +29,13 @@ Lane lane_for(uint32_t row, uint32_t head) {
     return {6 * row + head, 1};
 #endif
 }
+
+// A worker owns either consecutive rows of one head or, for paired
+// projections at B16, two heads of one row in different waves.
+inline uint32_t head_item(uint32_t first, uint32_t index, uint32_t wave) {
+#ifdef NEMO_HEAD_WAVES
+    return 6 * (first + index / 3) + index % 3 + 3 * wave;
+#else
+    return 6 * (first + wave) + index;
+#endif
+}

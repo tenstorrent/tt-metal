@@ -223,7 +223,7 @@ class ProjectionPair:
         helper_xy = coords(self.mesh, helpers) if helpers else []
         gate_xy = coords(self.mesh, local_gate) if local_gate else []
         for c, b, r, vc in self.layout.assignments:
-            index = b * pair.readers + r
+            index = pair.logical_stripe(b * pair.readers + r)
             if helper_outputs:
                 c = helper_outputs[index]
             src = x if tiled is None else tiled

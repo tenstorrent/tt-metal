@@ -83,7 +83,22 @@ void stream() {
                 }
             }
 #endif
-            uint32_t src = (slot * stride + position) * tile_bytes;
+#ifdef NEMO_HEAD_WAVES
+            // Two adjacent stripe readers share a bank. Fetch the first
+            // stripe as 3+2 columns, then the second as 2+3 columns.
+            static_assert(up_tiles == 5 * 96 && down_tiles == 3 * 12);
+            uint32_t owner = slot;
+            if (slot % 2 && tile < 2 * 96) {
+                --owner;
+                position += 3 * 96;
+            } else if (!(slot % 2) && tile >= 3 * 96 && tile < up_tiles) {
+                ++owner;
+                position -= 3 * 96;
+            }
+#else
+            const uint32_t owner = slot;
+#endif
+            uint32_t src = (owner * stride + position) * tile_bytes;
             for (uint32_t off = 0; off < bytes; off += packet) {
                 noc_async_read_one_packet_with_state_with_trid(up, src + off, base + (next - 1) * bytes + off, next);
             }

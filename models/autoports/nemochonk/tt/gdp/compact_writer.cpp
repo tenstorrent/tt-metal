@@ -11,8 +11,8 @@ void kernel_main() {
     auto result = get_noc_addr(x, y, get_arg_val<uint32_t>(2));
     load_lanes<41, 7>();
     for (uint32_t u = 0; u < rows; ++u) {
-        uint32_t item = 6 * (u + get_arg_val<uint32_t>(5)) + head;
-        const auto lane = lane_for<41>(item / 6, head);
+        uint32_t item = head_item(get_arg_val<uint32_t>(5), head, u);
+        const auto lane = lane_for<41>(item / 6, item % 6);
         cb_wait_front(38, 2);
         for (uint32_t i = 0; i < 4; ++i) {
             noc_async_write(

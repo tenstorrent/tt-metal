@@ -73,10 +73,12 @@ def run(b, ckpt, index, folder, batches, depth, striped, flush_cols, overlap, co
         if not sparse:
             if control:
                 layer.stage.reset(history.flip(0), state.flip(0))
+                layer.stage.batch_waves = False
                 layer.stage.batch_overlap = False
                 baseline, x, update = bind_mixer(layer, b, 0, res, out, batch)
                 baseline()
                 expected = readback(x, update, batch)
+            layer.stage.batch_waves = True
             layer.stage.batch_overlap = overlap
             layer.stage.reset(history.flip(0), state.flip(0))
         op, x, update = bind_mixer(layer, b, 0, res, out, batch)
@@ -112,9 +114,13 @@ def main():
     p.add_argument("--depth", type=int, nargs="+", default=[4])
     p.add_argument("--striped", action="store_true")
     p.add_argument("--flush-cols", action="store_true")
+    p.add_argument("--head-waves", action="store_true")
     p.add_argument("--overlap", action="store_true")
     p.add_argument("--control", action="store_true")
     a = p.parse_args()
+    GDP.head_waves = a.head_waves
+    if a.head_waves:
+        a.striped = True
     if a.overlap:
         a.striped = a.flush_cols = True
     torch.set_num_threads(4)

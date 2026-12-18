@@ -26,7 +26,7 @@ void kernel_main() {
     uint32_t taps = get_write_ptr(21);
     cb_reserve_back(36, 1);
     uint32_t scale = get_write_ptr(36);
-    noc_async_read(params.get_noc_addr(head), base, 5984);
+    noc_async_read(params.get_noc_addr(head_item(0, head, 0) % 6), base, 5984);
     clear_tiles(taps, 8192);
     clear_tiles(scale, 2048);
     noc_async_read_barrier();
@@ -51,8 +51,22 @@ void kernel_main() {
     auto w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
     load_lanes<40, 9>();
     for (uint32_t u = 0; u < rows; ++u) {
-        uint32_t item = 6 * (u + get_arg_val<uint32_t>(7)) + head;
-        const auto lane = lane_for<40>(item / 6, head);
+        uint32_t item = head_item(get_arg_val<uint32_t>(7), head, u);
+        const auto lane = lane_for<40>(item / 6, item % 6);
+#ifdef NEMO_HEAD_WAVES
+        if (u) {
+            // The first convolution has released its taps. The second
+            // head uses the same gate mask and the same padding.
+            cb_reserve_back(21, 4);
+            noc_async_read(params.get_noc_addr(item % 6), base, 5984);
+            noc_async_read_barrier();
+            for (uint32_t t = 0; t < 4; ++t) {
+                noc_async_read(get_noc_addr(base + 1408 * t), taps + 2048 * t, 1408);
+            }
+            noc_async_read_barrier();
+            cb_push_back(21, 4);
+        }
+#endif
         cb_reserve_back(22, 4);
 #ifdef NEMO_PIPELINED
         // A second user can reuse the history and state slots as soon as
@@ -75,10 +89,8 @@ void kernel_main() {
             clear_tiles(scalar, 6 * 2048);
             clear_tiles(vec, 10 * 4096);
             noc_async_read_barrier();
-            // All views have single-slot CBs. Gamma, static factors and masks
-            // are read-only after this point and reused by each lane.
-            sc[2048] = w[2880];
-            sc[3072] = w[2881];
+            // All views have single-slot CBs. Reuse these masks across lanes.
+
             for (uint32_t r = 0; r < 4; ++r) {
                 for (uint32_t c = 0; c < r; ++c) {
                     sc[4 * 1024 + r * 16 + c] = 0xbf80;
@@ -90,6 +102,13 @@ void kernel_main() {
                     sc[5 * 1024 + 256 + r * 16 + c] = 0x3f80;
                 }
             }
+        }
+#ifndef NEMO_HEAD_WAVES
+        if (!u)
+#endif
+        {
+            sc[2048] = w[2880];
+            sc[3072] = w[2881];
             // Gamma and gate occupy only the output row, the fourth row of each tile.
             for (uint32_t i = 0; i < 64; ++i) {
                 uint32_t off = (6 + i / 32) * 4096 + 3 * 64 + (i / 16 % 2) * 1024 + (i % 16) * 4;
@@ -146,7 +165,14 @@ void kernel_main() {
             cb_push_back(22, 3);
         }
 #endif
+#ifdef NEMO_HEAD_WAVES
         if (!u) {
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 32);
+        } else
+#else
+        if (!u)
+#endif
+        {
             noc_semaphore_wait(ready, 1);
             noc_semaphore_set(ready, 0);
         }

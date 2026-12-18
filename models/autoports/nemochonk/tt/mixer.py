@@ -42,6 +42,7 @@ def input_columns(bank, slot, split, rebalance):
 
 
 class GDP:
+    head_waves = False
     rebalance = False
     bfp8_from = None
     protect_v = False
@@ -113,6 +114,14 @@ class Mixer(stream._BankStreamOp):
             return stream.as_stream_tensor(mesh, weights, len(weights[0]), dtype, None)
 
         self.bfp8 = stage is GDP and GDP.bfp8_from is not None and index >= GDP.bfp8_from
+        self.head_waves = stage is GDP and GDP.head_waves and not self.bfp8
+        if self.head_waves:
+            assert not self.rebalance and readers == 4 and self.cols == 5
+            # Pair stripes from opposite halves on the same DRAM bank.
+            # Preserve the contents and order within each five-column stripe.
+            order = [self.logical_stripe(j) for j in range(32)]
+            up = up.view(4, 32, 160, 3072)[:, order].reshape_as(up)
+            down = [w.reshape(32, 96, 384)[order].reshape_as(w) for w in down]
         self.protect_v = self.bfp8 and GDP.protect_v
         if self.protect_v:
             assert readers == 4 and self.cols == 5
@@ -129,6 +138,9 @@ class Mixer(stream._BankStreamOp):
             self.weights = upload(up, down, BF16)
             self.projection_weights = [self.weights]
         self.peers = coords(mesh, [a[0] for a in self.assignments])
+
+    def logical_stripe(self, physical):
+        return physical // 2 + 16 * (physical % 2) if self.head_waves else physical
 
     def up_weight(self, bank, slot):
         """Physical buffer, local slot and use of the dedicated BF16 input stream."""
@@ -154,7 +166,9 @@ class Mixer(stream._BankStreamOp):
             args[c.x][c.y] = [int(high), *extra]
         return args
 
-    def weight_reader(self, workers, depth, panels=1, early=None, split=False, pace=False, rebalance=False):
+    def weight_reader(
+        self, workers, depth, panels=1, early=None, split=False, pace=False, rebalance=False, waves=False
+    ):
         """Share decode weights and bank-local reads across both decode and prefill."""
         up_tiles = 96 * self.cols
         down_tiles = self.stage.out_k * (12 // self.readers)
@@ -171,7 +185,7 @@ class Mixer(stream._BankStreamOp):
             source = stream.KERNEL_DIR / "stream_linear_reader.cpp"
             args = [1, chunk, (up_tiles + down_tiles) // chunk, 2048, stream._page_bytes(chunk, 2048), depth]
             cbs = [workers._cb(1, BF16, 2048, chunk * depth)]
-        if early is not None:
+        if early is not None or waves:
             assert panels == 1
             source = gdp.HERE / "projection" / "mixed_read.cpp"
             args = [up_tiles, down_tiles, chunk, depth, panels]
@@ -191,10 +205,13 @@ class Mixer(stream._BankStreamOp):
                 tail = [index, self.projection_weights[1].buffer_address(), r, high]
             else:
                 tail = [r * (up_tiles + down_tiles) * 2048]
+            if waves:
+                assert self.head_waves and early is None
+                tail = [r]
             if early is not None:
                 if not self.bfp8:
                     tail = [r, base, r, 0]
-                column = early.get(bank * self.readers + slot, (0, 0))[0]
+                column = early.get(self.logical_stripe(bank * self.readers + slot), (0, 0))[0]
                 tail.append(96 * ((column + 3) % self.cols if aux else column))
                 if rebalance:
                     tail.append(96 * input_columns(bank, r, split, rebalance))
@@ -217,7 +234,8 @@ class Mixer(stream._BankStreamOp):
                     if early is not None and self.stage.inflight > 2
                     else []
                 )
-                + ([("NEMO_SHARED_WEIGHT_CB", "1")] if early is not None and not self.bfp8 else []),
+                + ([("NEMO_HEAD_WAVES", "1")] if waves else [])
+                + ([("NEMO_SHARED_WEIGHT_CB", "1")] if (early is not None or waves) and not self.bfp8 else []),
                 config=ttnn.ReaderConfigDescriptor(),
             ),
             cbs,
@@ -271,7 +289,7 @@ class Mixer(stream._BankStreamOp):
         for core, bank, r, vc in layout.assignments:
             aux = split and r == self.readers
             slot = VALUE_SLOTS[bank] if aux else r
-            idx = bank * self.readers + slot
+            idx = self.logical_stripe(bank * self.readers + slot)
             gate = []
             if early is not None:
                 column, peer = early.get(idx, (0, 0))
