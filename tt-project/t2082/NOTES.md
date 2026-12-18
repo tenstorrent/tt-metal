@@ -21,3 +21,46 @@ State at 16:38 PST 12-17 (run 8494).
    then `ttp note "FIRST: ..."`.
 3. Job 3: Flash ref2va_bf16 dense with the restoring swap (seeds 42-44) + unchanged control seed 42 (frames sha 3531904d5342147f).
 4. ROWS note, obligation o1133 progress + receipt (milestone voice-factor-rows), result.json (message key = chat text, no_push).
+
+## State 16:45 PST 12-17 (after the low-files read; job 1 still not on the device)
+
+Job 1 (`job-s1.spec`, 15 clips) is in the detached chain `chain2082-s1` (rc file
+`tt-project/state/runs/8494/chain2082-s1.rc`, log `/home/smarton/fasth3/data/t2082/kit/chain2082.log`).
+The users-first check refuses the submit while another owner's job waits in blx04's queue (tries 1-6,
+16:35-16:43 PST); the chain retries every 90 s, 60 tries. Never bypass it.
+
+### low-files cell (CPU only; tools `scratch/low2082.sh`, `scratch/low2082.py`, task 2080's phase17.py, task 2075's crops2075.py)
+
+Rows: rail | reel, each: peaks on 17k of 14, lag-17, 2nd difference at 17k / elsewhere.
+- Task 1785's served HyperFlow 8 files (voice kept, likeness 0.76 / 0.68 / 0.70),
+  `/home/smarton/fasth3/data/ref-cells-base/media/hf-va-ref/clips/va-s4{2,3,4}.mp4`
+  (x264 core 165, ultrafast-like, crf 20, Constrained Baseline, 5.15 Mbit/s, 243 frames):
+  s42 12, 0.865, 1.493 / 0.497 | 12, 0.852, 2.445 / 0.863
+  s43 11, 0.883, 1.554 / 0.500 | 13, 0.843, 2.444 / 0.902
+  s44 12, 0.842, 1.554 / 0.483 | 0, 0.217, 2.502 / 1.596 (the reel moves more in s44)
+  => NOT low: the 17-frame step is in these files, close to job 478's export-default rows
+  (13, 0.878, 1.576 / 0.478 | 11, 0.812, 2.452 / 0.897).
+- The low row "rail 0.158 / 0.137, reel 0.814 / 0.470" is task 2075's tag `hf8-serving`: serving's HyperFlow
+  clip of this scene, first + last, NO voice, made by serving through its public door
+  (`/home/smarton/chat-run/master-1217/hyperflow/hedgehog/s42.mp4`, manifest: "ltx_cases ex4, fl2v 10 s";
+  x264 core 163, High, cabac, deblock 1:0:0, crf 17, 4.13 Mbit/s, 244 frames). Read here:
+  3, 0.227, 0.175 / 0.135 | 1, 0.316, 0.611 / 0.480. It is not task 1785's file.
+- Console `/home/smarton/chat-run/master-1217/console/hh/s42.mp4` (x264 core 163, High, veryfast-like,
+  deblock 1:-1:-1, 3 B-frames, crf 23, 1.52 Mbit/s): 0, 0.011, 0.457 / 0.300 | 2, 0.019, 0.929 / 0.411
+  (= task 2075's `console-lx-t2058-s42` row; the 0.319 / 0.095 row is its other Console file `console-lx-ttc-s42`).
+- Job 478 raw frames: 14, 0.941, 2.246 / 0.972 | 13, 0.872, 3.369 / 1.465 (reproduces the record).
+- Looked at the context pictures (`/home/smarton/fasth3/private/t2082-low/<tag>-ctx-{rail,reel}.png`): in task
+  1785's file and in the Console file the rail box sits on the bar under the price sign (with its hook) and
+  the reel box on the top edge of the reel's dark grip; both are still at frames 16, 120 and 241 (static camera;
+  only the ear, the hand move outside the boxes). Edge strength 20.9-21.8 in all files: no blur difference.
+- Explains: task 1785's files are not low at all (wrong attribution). For serving's clip and Console: sharp and
+  still, but no step in the frames; a like encode keeps the reel step in our clips (9-12 peaks at crf 17-20), so
+  the encode alone does not explain it. Why their frames carry no step stays NOT KNOWN without raw frames
+  (no second request to Console).
+
+### Next step
+1. Check the chain (`tail -2 /home/smarton/fasth3/data/t2082/kit/chain2082.log | cut -c1-200`). When job 1 has
+   run: `/home/smarton/fasth3/data/t2082/out/s1/rows.jsonl`; sound rows with task 2073's reader on yyz2-c31u02
+   (as `../t2080/scratch/sound2080.sh`), 17-frame rows with `../t2080/scratch/phase17.py --brief` per arm,
+   then the `FIRST:` note.
+2. Job 3 (Flash) kit: add the restoring-swap arm to a copy of `../t2080/drive2080.py` / `job2080.sh` phase b.
