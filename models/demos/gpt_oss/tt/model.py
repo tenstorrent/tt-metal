@@ -599,7 +599,9 @@ class Model:
             if batch_size > 1:
                 assert get_last_token == -1, "a batched sequence-parallel prefill selects rows via a per-user list"
                 rows = hidden_states
-                hidden_states = gather_users(rows, batch_size, sp_axis)
+                # (all_gather_async on the persistent CCL semaphores: a ttnn.all_gather program per (B, S) keeps
+                # L1_SMALL semaphores for good)
+                hidden_states = gather_users(rows, batch_size, sp_axis, self.ccl_manager)
                 rows.deallocate(True)
             elif trace_sel is not None:
                 # Traced: the last token's tile by the persistent selection (device d takes its S / N columns of it;

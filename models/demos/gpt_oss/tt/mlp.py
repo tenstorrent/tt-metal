@@ -295,7 +295,8 @@ class MLP:
 
         def gather_rows(t):
             t4 = ttnn.reshape(t, (1, 1, n, k))
-            full = gather_users(t4, batch_size, cluster_axis)
+            # (all_gather_async: a ttnn.all_gather program per [B*S, k] shape keeps L1_SMALL semaphores for good)
+            full = gather_users(t4, batch_size, cluster_axis, self.routed_prefill.ccl_manager)
             t.deallocate(True)
             return ttnn.reshape(full, (full.shape[-2], k))
 
