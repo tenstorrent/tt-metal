@@ -131,6 +131,9 @@ def check(mesh, ckpt, args):
     try:
         for _, _, _, op, _ in variants:
             traces.append(rt.capture(op))
+        if args.parts:
+            for op in variants[1][3].parts:
+                traces.append(rt.capture(op))
         for prefix in args.prefix:
             for valid in sorted({0, 1, min(rows, 513), rows - 7, rows}):
                 set_input(prefix, valid)
@@ -162,9 +165,12 @@ def check(mesh, ckpt, args):
                     assert torch.equal(got.view(torch.uint8), ttnn.to_torch(b).view(torch.uint8))
             print("identical caches", rows, prefix, flush=True)
 
-            for i, n in enumerate((piece, rows)):
+            tests = [("control", piece), ("candidate", rows)]
+            if args.parts:
+                tests.extend((name, rows) for name in ("input projection", "attention", "output projection"))
+            for i, (name, n) in enumerate(tests):
                 set_input(prefix, n)
-                rt.put(variants[i][0], input_rows[: 3 * n])
+                rt.put(variants[min(i, 1)][0], input_rows[: 3 * n])
                 rt.sync()
                 times = []
                 for _ in range(4):
@@ -174,7 +180,6 @@ def check(mesh, ckpt, args):
                     rt.sync()
                     times.append((time.perf_counter() - begin) * 1e6 / 3)
                 duration = statistics.median(times[1:])
-                name = "candidate" if i else "control"
                 print(f"{name} DSA {n} rows prefix {prefix} {duration:.3f} us, {duration/n:.3f} us/token", flush=True)
     finally:
         for trace in traces:
@@ -190,7 +195,10 @@ def main():
     p.add_argument("--rows", type=int, default=2048)
     p.add_argument("--layer", type=int, default=5)
     p.add_argument("--prefix", type=int, nargs="+", default=[2027, 30720])
+    p.add_argument("--parts", action="store_true", help="time individual programs on one 384-row window")
     args = p.parse_args()
+    if args.parts and (args.rows != 384 or args.piece != 128 or not DSA.windows384 or DSA.long_shards):
+        p.error("--parts needs the standard --rows 384 --piece 128 layout")
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)

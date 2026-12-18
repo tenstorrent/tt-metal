@@ -176,6 +176,8 @@ class ProjectionPair:
             assert m == 2 and not pair.bfp8 and first + 1 == stop
             tagged = True
             chunk = 8 if first else 12
+            if first and self.stage.down128 and rows % 128 == 0:
+                m = 4
         tiles = 96 * pair.cols + down * k
         layout = up_layout or self.layout
         up_cols = 20 // layout.readers if up_layout else pair.cols
@@ -347,6 +349,7 @@ class ProjectionPair:
                 )
                 + ([("NEMO_GDP_PANELS", "1")] if sync.peers and name in ("io", "dsa_io") else [])
                 + ([("NEMO_GDP_STREAM", "1")] if sync.streaming and name == "io" else [])
+                + ([("DSA_PREFETCH", "1")] if name == "dsa_io" and self.stage.prefetch_panels else [])
                 + ([("NEMO_GDP_EDGES", "1")] if "entry" in sync.peers and name in ("io", "dsa_io") else [])
                 + ([("NEMO_L1_GATE", "1")] if local_gate else [])
                 + ([("NEMO_L1_X", "1")] if helpers else [])
@@ -552,6 +555,7 @@ class ProjectionPair:
                 body()
                 down()
 
+            run.parts = (up, body, down)
         else:
             tiled = None
             helpers = None

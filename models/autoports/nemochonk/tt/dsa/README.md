@@ -764,3 +764,25 @@ selected set was also checked against a stable sort, covering ascending,
 descending, random, heavy ties and identical columns through 32768 keys.
 The opt-in variant uses one additional local semaphore on the Q4/S4
 layout. A partial four-query group keeps the original direct path.
+
+### Prompt projection overlap and isolated timings
+
+Estimate 0.25 h. The input and output programs together account for
+about 2.0 µs per token of the standard prompt. At 24 FPU workers and
+512 MACs per cycle, the 3072×2304 and 1024×3072 projections take at
+least 0.427 and 0.190 µs per token. Weights are loaded once per 64
+rows, corresponding to 0.432 and 0.192 µs at 512 GB/s. With one
+32-row activation buffer each, reading the next 32 rows of the input
+projection from L1 costs at least 4.55 µs per worker at 32 B/cycle.
+For the output projection the corresponding DRAM read of all workers'
+slices costs at least 3.07 µs. Overlap one such read per panel with
+current math. Also test grouping the output projection into 128 rows,
+halving the second weight traffic while retaining every K step and
+the existing per-64-row boundary releases. Target 0.15–0.3 µs per
+token. Time each program separately under trace replay at T384.
+
+Host control checks took 0.025 h with implementation. The reference
+and candidate visited the same 910,304 activation and output strips
+with identical completion counts across capacities 64 through 512.
+The larger 128-row output panel requires 425984 bytes of projection
+scratch and does not increase the input program's 700416-byte peak.

@@ -35,6 +35,8 @@ def main():
         "multicast_quarters",
         "align_cutoff",
         "parallel_select",
+        "down128",
+        "prefetch_panels",
         "row_max",
         "multicast_halves",
         "multicast_tiles",

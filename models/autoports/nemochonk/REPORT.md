@@ -1,4 +1,4 @@
-Current item: Combine single-user GDP readout and residual reuse and bound expert prompt work | Started 2026-12-18T09:50:40Z | Next: Integrate selected long attention and measure 1M | B1 32768 decode DRAM utilization: 65.811% forward, 65.614% with sampling (seeded KV)
+Current item: Time both prompt attention projections and overlap the next input | Started 2026-12-18T09:50:59Z | Next: Qualify single-stream defaults, measure 1M | B1 32768 decode DRAM utilization: 65.811% forward, 65.614% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1229,3 +1229,5 @@ Earlier CPU projections on reference hidden states estimated 0.000073 KL for the
 09:51 UTC. 1797587358 at 64b933eec9 combined 31 single-token readers, depth 12, W2 deferral and 149 KiB dispatch. Feedback 8.4980/8.8193 ms at 4096/32768, improving ~0.31 ms over 1797586867. At 4K the expert programs took 3.356 ms vs 3.590 in 1797585869 with the same routes. 1797587282 retaining wide residual mode 1 and 1797587293 GDP readout 3 separately had TP tail −1.07 and recurrence −3.24 µs. Bound further improvement on 32 blocks ~138 µs. Check combined, estimate 0.05 h.
 
 T2048 MoE took ~6.8 ms, active expert work ~4.5 ms with ~2.78 ms physical weight floor on the repeated short positions. Estimate 0.12 h to remeasure the ceilings by suppressing one part at a time. Invalid outputs for probe timings only.
+
+09:51 UTC. 1797587408 at 64b933eec9 matched standard-window cache bytes and results. 4096-row attention at prefixes 0/2048/12288/28672 measured 3.404/4.330/5.403/6.895 µs/token. Estimate 0.25 h to overlap activation reads and double the output panel, target 0.15–0.30 µs/token saved of ~2.0 (0.62 floor), details in tt/dsa/README.md.

@@ -47,6 +47,8 @@ class DSA:
     multicast_quarters = False
     align_cutoff = False
     parallel_select = False
+    down128 = False
+    prefetch_panels = False
     row_max = False
     multicast_halves = False
     multicast_tiles = False
@@ -115,6 +117,9 @@ class DSA:
         for size in sizes:
             ops.append(piece(offset, size))
             offset += size
+
+        if len(ops) == 1:
+            return ops[0]
 
         def run():
             for op in ops:
