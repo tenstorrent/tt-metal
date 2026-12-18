@@ -1,4 +1,4 @@
-STATUS: current item: tau2 long eval + prefill sliding-window SDPA narrowing | started at: 2026-12-18T10:30Z | next item: fused decode attention (profile stock ops first), swe-short | latest decode DRAM util @ b1/32K: 0.648
+STATUS: current item: served check of P2 (API tests + determinism probe) | started at: 2026-12-18T12:55Z | next item: P2 in-model gap (launch/KV update), then tau2 + swe-short on the faster build | latest decode DRAM util @ b1/32K: 0.654
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -12,21 +12,26 @@ through `tt/generator_vllm.py` (`serving/serve.sh MODEL=gemma4`).
 Floor = bytes each chip reads per step / 512 GB/s (`scripts/roofline.py`: bfp8 weights 5.80 GB + bfp8 LM head 0.535 GB
 per chip + bfp8 KV at the context; sliding layers read the 1024 window).
 
-| batch | context | ms/step | floor ms | DRAM util | tok/s total |
-|---|---|---|---|---|---|
-| 1 | 4096 | 19.40 | 12.61 | 0.650 | 51.6 |
-| 1 | 32768 | 20.21 | 13.10 | 0.648 | 49.5 |
-| 1 | 262144 | not run yet (needs the window-only sliding tables in the timing test) | 17.00 | | |
-| 4 | 32768 | 23.70 | 15.30 | 0.645 | 168.8 |
-| 16 | 4096 | 28.14 | 16.27 | 0.578 | 568.5 |
-| 16 | 32768 | 38.68 | 24.07 | 0.622 | 413.6 |
+Commit fcb423e4a87 (fused attention P2 on, the default; batch-invariant). Before P2 (stock SDPA decode + reshard +
+concat, not batch-invariant) in the last column.
+
+| batch | context | ms/step | floor ms | DRAM util | tok/s total | before P2 ms/step |
+|---|---|---|---|---|---|---|
+| 1 | 4096 | 19.48 | 12.61 | 0.647 | 51.3 | 19.39 |
+| 1 | 32768 | 20.04 | 13.10 | 0.654 | 49.9 | 20.19 |
+| 1 | 262144 | not run yet (needs the window-only sliding tables in the timing test) | 17.00 | | | |
+| 4 | 32768 | 25.26 (commit 639756af668, before the full-grid launch fix; to rerun) | 15.30 | 0.606 | 158.3 | 23.71 |
+| 16 | 4096 | 27.63 | 16.27 | 0.589 | 579.0 | 28.15 |
+| 16 | 32768 | 35.95 | 24.07 | 0.670 | 445.0 | 38.68 |
 | 16 | 262144 | does not fit: 38 GB KV per chip (16 x 262144 tokens) > 33.9 GB DRAM | 86.46 | | |
 
 Part by part (b=4, per layer, measured with the per-stage test; per step x48):
 | part | measured µs | own floor µs | gap |
 |---|---|---|---|
 | P1: qkv projection + head norms + rope (fused, 1 program) | 60-76 | 33-37 | ~30-40 µs |
-| stock ops: paged_update_cache x2, SDPA decode, reshard, nlp_concat_heads_decode | ~75 | ~5 (KV read at 4K) | ~70 µs (launch + small ops) |
+| stock paged_update_cache x2 | 2 x 6 | ~0 | ~12 µs |
+| P2: fused paged attention (SDPA + merge + head concat into P4's input layout, 1 program) b=1, 4K: sliding / global | 29 / 63 kernel; ~51 avg in the step (ablation) | 4.3 / 8.7 | see below |
+| P2 at 32K, b=1 / b=16, global layer | 135 / 1241 | 70 / 1100 | 0.52 / 0.89 of DRAM floor |
 | P4: Wo + all-reduce + post-attn norm + residual + gate/up + GELU + down + all-reduce + norms (fused, 1 program) | 255-258 | 200-216 | ~45 µs |
 | LM head (fused: final norm + 262144-wide bfp8 matmul + softcap + per-core top-64) | 1123-1176 | ~1040 | ~100 µs |
 | embedding (fused) + sampler (topk merge of 2x1024 candidates, ttnn.sampling) | ~30 + 171 | ~0 | ~200 µs |
@@ -119,6 +124,28 @@ the setup (prompt and choice order, 32768-token cap: counting all 6 capped repli
 sample per question; Google's harness is not published). Served speed during the eval: ~590 tok/s total at 16 running requests (server log), i.e. ~37 tok/s per user
 at contexts of ~5-20K.
 
+P2 (tt/fused/attn.py, kernels tt/kernels/at_*): items (user, kv head, split), a fixed number of splits per layer kind
+(sliding 4, global 32) whose bounds depend only on the user's position, a flash partial per split (q rows as [16,32]
+tiles: the 8 q heads of a kv group; K read on NCRISC, V on BRISC), then a fixed binary merge tree (inside a worker,
+then across workers by semaphore-signalled L1 writes) and the root writes O/l straight into P4's width-sharded input.
+The merge order never depends on the batch, so a user's output is bit-identical at every batch size (tested at
+B=1/4/16, both kinds; `tests/test_attn.py`). Accuracy vs fp32 on the dequantized cache: pcc and max error equal to or
+better than stock SDPA decode in every case tested. Standalone traced timing (µs, uniform positions; stock = SDPA +
+to_memory_config + concat):
+
+| kind | B=1 | B=4 | B=16 |
+|---|---|---|---|
+| sliding (4K) fused / stock | 28.7 / 31.9 | 41.9 / 58.0 | 105.0 / 124.9 |
+| global (32K) fused / stock | 135.3 / 150.8 | 355.4 / 423.8 | 1241 / 1560 |
+
+Decode accuracy with P2 (gpqa golden, teacher-forced traced decode, 869 tokens): KL mean 0.0206, p95 0.0452, top-1
+0.9804 (stock: 0.0215 / 0.0452 / 0.9770); model-written tokens KL 0.0006, top-1 0.9986.
+In the step at b1/4K, ablating attention (DM_ABLATE=sdpa,concat) gives 17.02 ms: P2 costs ~2.46 ms, ~51 µs per layer
+for a kernel time of ~35 µs average (device profile): ~16 µs per layer is between programs (next item).
+Expected vs measured gain: b1/4K expected -0.85 ms, measured +0.09 (first version without the full-grid range:
++0.71; per-core program ranges made dispatch unicast binaries to each spread worker); b16/32K expected -2.5 ms,
+measured -2.73 ms.
+
 ## Served checks per commit
 | commit | API parameter tests (tt-inference-server 560d03fc) | determinism probe | notes |
 |---|---|---|---|
@@ -131,7 +158,7 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
 (greedy, no min_tokens) 0; during GPQA-198 0 of 171857. The adapter prints `host_sampled_steps` / `total_steps` every 60 s and at exit.
 
 ## Choices and why
-- Decode: each layer is two fused programs (P1, P4) plus stock ops for KV update, SDPA decode and concat-heads; the LM
+- Decode (before P2; P2 now replaces SDPA decode + reshard + concat, see Outcome 1): each layer is two fused programs (P1, P4) plus stock ops for KV update, SDPA decode and concat-heads; the LM
   head, embedding and top-64 candidate selection are fused programs; the final 64-of-2048 merge + sampling are stock.
   Stock ops kept (reason): paged_update_cache, paged SDPA decode, nlp_concat_heads_decode (paged KV + sliding window
   + GQA attention in a custom kernel not yet built; ~70 µs/layer of the gap), topk/sampling merge (171 µs; fusing into
@@ -154,10 +181,12 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
   bucket runs at a time); re-owning them between captures is done in `corruptible_allocation_scope` and checked to
   land at the same addresses. Why: L1 allocation is lockstep over cores and prefill's static circular buffers need
   ~1.1 MB of the 1.5 MB, so five sets of persistent decode L1 would not leave prefill room.
-- Batch invariance: off by default (GEMMA4_BATCH_INVARIANT=0). Stock SDPA decode gives a user min(100, 16·B·kv)/B
-  cores, so its key split changes with the bucket size; fixing it (sliding 1, global 6 cores per user-head) makes
-  served output independent of the batch (probe all PASS) and costs 6% at b1/4K (19.40 -> 20.65 ms), 13% at b1/32K
-  (20.21 -> 22.77 ms), 0 at b16. Open decision for a person; a fused attention kernel would give both.
+- Batch invariance of decode: on by default since P2 (fcb423e4a87), at no cost (the fused attention's split and merge
+  order depend only on each user's position). Before P2 it was an open decision: stock SDPA decode gives a user
+  min(100, 16·B·kv)/B cores, so its key split changed with the bucket size, and fixing it cost 6-13% at b1.
+  GEMMA4_FUSED_ATTN=0 returns to the stock ops (GEMMA4_BATCH_INVARIANT=1 then still fixes their split). Prefill: the
+  1D-matmul path for chunks of <= 256 rows differs from minimal_matmul by ~1 bf16 ulp, so a short row's prefill
+  result can depend on its chunk; GEMMA4_BATCH_INVARIANT=1 turns that path off.
 - vLLM KV groups: vLLM 0.32 splits the 40 sliding layers into 5 groups by stride (group i = layers[i::5]); the
   adapter's `kv_cache.vllm_layer_groups` follows it (caught by the plugin's tensor_idx check).
 - KV pool: GEMMA4_KV_GB=12 per chip -> 3590 blocks of 64 (sliding 4 kv heads x 256 / global 1 x 512 per chip, bfp8);
@@ -177,8 +206,13 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
   tau2 (~5-10 h device).
 
 ## Changes outside the model folder
-None (`git diff 705a5d04518 HEAD -- . ':!models/autoports/google_gemma_4_12b_it'` is empty; 705a5d04518 is the run
-setup's own commit).
+`git diff 705a5d04518 HEAD -- . ':!models/autoports/google_gemma_4_12b_it'` (705a5d04518 is the run setup's own commit):
+one commit, 0f86015aa91 "sdpa: causal sliding window narrows the K loop on the non-streaming (fp32 dest) kernel too"
+(ttnn sdpa kernels compute_common.hpp, dataflow_common.hpp, reader_interleaved.cpp; +21/-2). The stock prefill SDPA
+skipped K chunks outside the sliding window only on its streaming path; our prefill uses the fp32-dest path, which
+read and computed every K chunk up to the diagonal. Output bit-identical; prefill 4096 0.575 -> 0.569 s, 32768
+6.008 -> 5.553 s (FPU util 0.240 -> 0.260). The fused decode kernels include the sdpa compute helpers
+(compute_common.hpp) unchanged.
 
 ## Versions
 tt-metal bringup-base 4a2feaa9efa + this branch; vllm-tt-plugin de09c17; vLLM 0.32.0; board firmware 19.8.1.0;
@@ -194,3 +228,6 @@ tt-inference-server test suite 560d03fc50f8.
 | LM head + exact top-64 in the writer | 2 | ~0.7 | kept (36 ms topk -> 171 µs merge) |
 | prefill/decode L1 coexistence (release/restore, then shared bucket L1) | 0.5 | ~0.8 | shared-L1 kept |
 | trace-safe prefill + two-phase warmup | 0.5 | ~0.6 | kept (tracker on, served) |
+| prefill: sliding window narrows SDPA K loop (fp32-dest kernel) | 0.5 | ~0.5 | kept (32K -7.6%) |
+| decode profile + capG probe (cap stock SDPA cores for global layers) | 0.3 | ~0.4 | dropped: expected -2.8 ms at b16, measured -0.2 |
+| fused paged decode attention P2 (first correct, then tiles/merge/geometry sweeps, integration) | 8-10 | ~4.5 | kept: batch-invariant, b16/32K -2.7 ms, b1 equal |

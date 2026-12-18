@@ -1,7 +1,7 @@
 """Full decode model: teacher-forced decode over a golden text from position 0 (B=1), logits vs the fp32 golden
 logits (KL, top-1 per position bucket), then traced step timing at given contexts and batch sizes.
 env: DM_TEXT (gpqa), DM_STEPS (all), DM_TIME ("1:4096,1:32768,16:4096" batch:context pairs; empty = skip),
-DM_PROF (batch:context pairs run eagerly for the device profiler)
+DM_PROF (batch:context pairs run eagerly for the device profiler), DM_PROFT (one traced step, profiled)
 """
 import json
 import os
@@ -132,6 +132,30 @@ def main():
                 ttnn.synchronize_device(mesh)
                 ttnn.ReadDeviceProfiler(mesh)
             print(f"PROF B={B} ctx={ctx}: 3 eager steps", flush=True)
+            cache.deallocate()
+            for t in tabs.values():
+                ttnn.deallocate(t)
+        # DM_PROFT="B:ctx[,...]": one traced step replayed under the device profiler (timeline of the real step; cores
+        # keep ~125 zones per RISC, so later layers' zones may be dropped: read the first layers)
+        for spec in [s for s in os.environ.get("DM_PROFT", "").split(",") if s]:
+            B, ctx = (int(v) for v in spec.split(":"))
+            nb, tabs = tables_for(mesh, B, ctx + 256, cfg, share=True)
+            cache = kvc.allocate(mesh, nb, cfg)
+            bk = M.bucket(B)
+            M.set_inputs(bk, [1] * B, [ctx - 2] * B)
+            M.step(bk, cache, tabs)
+            M.set_inputs(bk, [1] * B, [ctx - 1] * B)
+            tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+            M.step(bk, cache, tabs)
+            ttnn.end_trace_capture(mesh, tid, cq_id=0)
+            ttnn.synchronize_device(mesh)
+            ttnn.ReadDeviceProfiler(mesh)
+            M.set_inputs(bk, [1] * B, [ctx - 1] * B)
+            ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+            ttnn.synchronize_device(mesh)
+            ttnn.ReadDeviceProfiler(mesh)
+            ttnn.release_trace(mesh, tid)
+            print(f"PROFT B={B} ctx={ctx}: 1 traced step", flush=True)
             cache.deallocate()
             for t in tabs.values():
                 ttnn.deallocate(t)
