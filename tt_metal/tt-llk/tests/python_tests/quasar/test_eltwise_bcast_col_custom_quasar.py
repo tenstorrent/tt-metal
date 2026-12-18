@@ -23,10 +23,10 @@ import logging
 import pytest
 from helpers.constraints import get_valid_dest_accumulation_modes
 from helpers.format_config import DataFormat
-from helpers.golden_generators import (
-    BroadcastGolden,
-    EltwiseBinaryGolden,
-    get_golden_generator,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    EltwiseBinarySpec,
+    get_golden,
 )
 from helpers.llk_params import (
     BroadcastType,
@@ -47,7 +47,11 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
-from helpers.test_config import BootMode
+from helpers.test_config import (
+    BootMode,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     BCAST_COL_REINIT_PER_BLOCK,
     BROADCAST_TYPE,
@@ -64,7 +68,7 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
 )
 from helpers.tile_constants import FACE_C_DIM, MAX_NUM_FACES, get_tile_params
-from helpers.tilize_untilize import tilize_block, untilize_block
+from helpers.tilize_untilize import tilize_block
 from helpers.utils import passed_test, result_tensor
 
 logger = logging.getLogger(__name__)
@@ -266,41 +270,45 @@ def test_eltwise_bcast_col_custom_quasar(
         face_r_dim=face_r_dim,
     ).flatten()
 
-    # Column broadcast replicates column 0 of each face-row across the tile. Compute it in
-    # tiled space (that is what the HW sees), then untilize to build the row-major golden.
-    broadcast_golden = get_golden_generator(BroadcastGolden)
-    src_B_broadcasted_tilized = broadcast_golden(
-        BroadcastType.Column,
-        src_B_tilized,
-        formats.input_format,
-        num_faces=num_faces_total,
-        tile_cnt=tile_cnt_B,
-        face_r_dim=face_r_dim,
-    )
-    src_B_golden = untilize_block(
-        src_B_broadcasted_tilized,
-        formats.input_format,
-        input_dimensions_B,
-        num_faces=num_faces_total,
-        tile_dimensions=tile_dimensions,
-        face_r_dim=face_r_dim,
-    ).flatten()
-
-    # Row r's srcB tile is subtracted from every srcA column tile of tile row r.
-    src_B_golden_expanded = (
-        src_B_golden.view(input_dimensions_B[0], input_dimensions_B[1])
-        .repeat(1, full_ct_dim)
-        .flatten()
-    )
-
-    generate_golden = get_golden_generator(EltwiseBinaryGolden)
-    golden_tensor = generate_golden(
-        MathOperation.Elwsub,
-        src_A,
-        src_B_golden_expanded,
-        formats.output_format,
-        MathFidelity.LoFi,
-    )
+    # What the StimuliConfig below writes to L1: the tensors, unless the golden
+    # has already packed them.
+    stimuli_A, stimuli_B = src_A_tilized, src_B_tilized
+    # Bound either way, so a run mode that reaches the comparison without a
+    # golden fails on the assert instead of a NameError.
+    golden_tensor = None
+    if not is_perf:
+        skip_if_direct_golden_unsupported("the heavyweight eltwise golden")
+    if not is_perf and should_compute_direct_golden():
+        golden = get_golden(
+            EltwiseBinarySpec(
+                MathOperation.Elwsub,
+                MathFidelity.LoFi,
+                broadcast=BroadcastType.Column,
+            ),
+            QUASAR,
+        )
+        stimuli_A, stimuli_B = golden.pack_stimuli(
+            [src_A_tilized, src_B_tilized],
+            formats.input_format,
+            num_faces=num_faces_total,
+            face_r_dim=face_r_dim,
+        )
+        # The kernel holds tile row r's B tile in SrcB across that row's
+        # full_ct_dim A tiles, so the golden reads it once per A tile.
+        tile_bytes = len(stimuli_B) // tile_cnt_B
+        b_per_a_tile = b"".join(
+            stimuli_B[row * tile_bytes : (row + 1) * tile_bytes] * full_ct_dim
+            for row in range(tile_cnt_B)
+        )
+        golden_tensor = golden.run(
+            [stimuli_A, b_per_a_tile],
+            formats.input_format,
+            formats.output_format,
+            dest_acc=(dest_acc == DestAccumulation.Yes),
+            num_faces=num_faces_total,
+            face_r_dim=face_r_dim,
+            num_faces_r_dim=num_faces_r,
+        )
 
     test_config_kwargs = {
         "test_name": "sources/quasar/eltwise_sub_bcast_col_custom_quasar_test.cpp",
@@ -337,9 +345,9 @@ def test_eltwise_bcast_col_custom_quasar(
             TILE_COUNT(tile_cnt_A),
         ],
         "variant_stimuli": StimuliConfig(
-            src_A_tilized,
+            stimuli_A,
             formats.input_format,
-            src_B_tilized,
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt_A,
@@ -365,15 +373,6 @@ def test_eltwise_bcast_col_custom_quasar(
         return
 
     res_from_L1 = configuration.run().result
-
-    res_from_L1 = untilize_block(
-        res_from_L1,
-        formats.output_format,
-        input_dimensions_A,
-        num_faces=num_faces_total,
-        tile_dimensions=tile_dimensions,
-        face_r_dim=face_r_dim,
-    ).flatten()
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 

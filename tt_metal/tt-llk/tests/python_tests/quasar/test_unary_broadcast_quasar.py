@@ -4,12 +4,14 @@
 import pytest
 import torch
 from helpers.format_config import DataFormat
-from helpers.golden_generators import (
-    BroadcastGolden,
-    get_golden_generator,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    DataCopySpec,
+    get_golden,
 )
 from helpers.llk_params import (
     BroadcastType,
+    DataCopyType,
     DestAccumulation,
     PerfRunType,
     UnpackerEngine,
@@ -32,7 +34,11 @@ from helpers.stimuli_generator import (
     generate_stimuli,
     signed_cancelling_operands,
 )
-from helpers.test_config import BootMode
+from helpers.test_config import (
+    BootMode,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     ACC_TO_DEST,
     BROADCAST_TYPE,
@@ -225,29 +231,47 @@ def test_unary_broadcast_quasar(
     if acc_to_dest is not None:
         src_A, src_B = signed_cancelling_operands(src_A, src_B)
 
+    # What the StimuliConfig below writes to L1: the tensors, unless the golden
+    # has already packed them.
+    stimuli_A, stimuli_B = src_A, src_B
+    # Bound either way, so a run mode that reaches the comparison without a
+    # golden fails on the assert instead of a NameError.
+    golden_tensor = None
     if not is_perf:
-        generate_broadcast_golden = get_golden_generator(BroadcastGolden)
-
-        def broadcast_golden(src):
-            return generate_broadcast_golden(
-                broadcast_type,
-                src,
-                formats.output_format,
-                num_faces=num_faces,
-                tile_cnt=tile_cnt,
-                face_r_dim=face_r_dim,
-                num_faces_r_dim=num_faces_r_dim,
-                num_faces_c_dim=num_faces_c_dim,
-            )
-
-        golden_tensor = broadcast_golden(src_B)
-        if acc_to_dest:
-            golden_tensor = (
-                broadcast_golden(src_A).float() + golden_tensor.float()
-            ).to(format_dict[formats.output_format])
+        skip_if_direct_golden_unsupported("the heavyweight datacopy golden")
+    if not is_perf and should_compute_direct_golden():
+        # The kernel reads B through SrcB, or with acc_to_dest seeds Dest
+        # from A first.
+        golden = get_golden(
+            DataCopySpec(
+                DataCopyType.B2D,
+                unpack_to_dest=unpack_to_dest,
+                broadcast=broadcast_type,
+                acc_to_dest=acc_to_dest,
+            ),
+            QUASAR,
+        )
+        stimuli_A, stimuli_B = golden.pack_stimuli(
+            [src_A, src_B],
+            formats.input_format,
+            num_faces=num_faces,
+            face_r_dim=face_r_dim,
+        )
+        # The golden derives Dest from the input format. That matches the
+        # harness, which only labels a UInt16 Dest Int16 because Quasar has no
+        # UInt16 encoding.
+        golden_tensor = golden.run(
+            [stimuli_B] if acc_to_dest is None else [stimuli_A, stimuli_B],
+            formats.input_format,
+            formats.output_format,
+            dest_acc=(dest_acc == DestAccumulation.Yes),
+            num_faces=num_faces,
+            face_r_dim=face_r_dim,
+            num_faces_r_dim=num_faces_r_dim,
+        )
 
     if acc_to_dest is None:
-        src_A = src_B
+        stimuli_A = stimuli_B
 
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -292,9 +316,9 @@ def test_unary_broadcast_quasar(
             NUM_FACES_C_DIM(num_faces_c_dim),
         ],
         "variant_stimuli": StimuliConfig(
-            src_A,
+            stimuli_A,
             formats.input_format,
-            src_B,
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt,

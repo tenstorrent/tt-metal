@@ -49,6 +49,21 @@ class Geometry:
     #: unpacker tilizes such an L1 and the packer untilizes into it. None for
     #: tiles as stored.
     row_major_ct_dim: Optional[int] = None
+    #: Rows of faces in a tile. None for the usual grid, which is two rows of
+    #: four faces and one row otherwise. A 32x16 tile sets 2, since its two
+    #: faces sit in one column. Only a broadcast reads the grid.
+    num_faces_r_dim: Optional[int] = None
+
+    @property
+    def face_grid(self) -> Tuple[int, int]:
+        """Faces per tile as (rows, columns)."""
+        rows = self.num_faces_r_dim
+        if rows is None:
+            rows = 2 if self.num_faces == MAX_NUM_FACES else 1
+        columns, remainder = divmod(self.num_faces, rows)
+        if remainder:
+            raise ValueError(f"{self.num_faces} faces do not fill {rows} rows of faces")
+        return rows, columns
 
     def __post_init__(self) -> None:
         # The codec tests dest_acc with a plain ``if`` and DestAccumulation has

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 from helpers.format_config import DataFormat
-from helpers.llk_params import MathFidelity, MathOperation
+from helpers.llk_params import BroadcastType, MathFidelity, MathOperation
 
 from ..chain import Chain, Dest, Out, Reg, Registers
 from ..golden import Golden, OpConfig
@@ -31,10 +31,15 @@ class EltwiseBinaryGolden(Golden):
         math_fidelity: MathFidelity = MathFidelity.HiFi4,
         arch: Optional["Arch"] = None,
         blocks=None,
+        *,
+        broadcast: BroadcastType = BroadcastType.None_,
     ):
+        """`broadcast` is the kernel's ``BROADCAST_TYPE``: the FPU reads SrcB
+        with part of each tile replicated."""
         super().__init__(arch, blocks)
         self.operation = operation
         self.math_fidelity = math_fidelity
+        self.broadcast_type = broadcast
         self.op_name = f"eltwise:{operation.name.lower()}"
 
     # ------------------------------------------------------------------
@@ -75,6 +80,8 @@ class EltwiseBinaryGolden(Golden):
                     self.l1_to_srcA(cfg, source=self.source(0, index)),
                     self.l1_to_srcB(cfg, source=self.source(1, index)),
                 )
+                if self.broadcast_type != BroadcastType.None_:
+                    chain.then(self.broadcast(cfg, Reg.SRC_B, self.broadcast_type))
                 self._math_steps(chain, cfg, accumulate=tile > 0, dest=Dest(out))
             chain.then(self.dest_to_l1(cfg, into=Out(out), source=Dest(out)))
         return chain
