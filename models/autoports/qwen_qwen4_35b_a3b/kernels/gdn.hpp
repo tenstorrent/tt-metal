@@ -630,18 +630,24 @@ ALWI void user_step2(uint32_t b, bool first) {
     // it to math/pack through the mailbox; scaling by an SFPU immediate replaces a tile copy + broadcast per batch
     cb_wait_front(cb_sv, 16);
     cb_reserve_back(cb_vr, 4);
-    for (uint32_t n = 0; n < 4; n++) {
+    {  // all 4 tiles in one DST batch: one matmul init, then the SFPU scale on each
         tile_regs_acquire();
         cfg_mm(cb_qkv0, cb_sv, cb_vr);
-        matmul_init(cb_qkv0, cb_sv);  // per n: the SFPU init below changes math address modes
-        for (uint32_t k = 0; k < 4; k++) {
-            matmul_tiles(cb_qkv0, cb_sv, k, k * 4 + n, 0);
+        matmul_init(cb_qkv0, cb_sv);
+        for (uint32_t n = 0; n < 4; n++) {
+            for (uint32_t k = 0; k < 4; k++) {
+                matmul_tiles(cb_qkv0, cb_sv, k, k * 4 + n, n);
+            }
         }
         binop_with_scalar_tile_init();
-        mul_unary_tile(0, dec_bits);
+        for (uint32_t n = 0; n < 4; n++) {
+            mul_unary_tile(n, dec_bits);
+        }
         tile_regs_commit();
         tile_regs_wait();
-        pack_to(0, cb_vr, n);
+        for (uint32_t n = 0; n < 4; n++) {
+            pack_to(n, cb_vr, n);
+        }
         tile_regs_release();
     }
     cb_push_back(cb_vr, 4);
@@ -650,21 +656,24 @@ ALWI void user_step2(uint32_t b, bool first) {
     if (b == 0) {
         Q4_TS(25);
     }
-    // 5. U_n = (V_n - M_n) * beta_col
+    // 5. U_n = (V_n - M_n) * beta_col: 2 tiles + the beta tile per DST batch (fewer reconfigs)
     cb_reserve_back(cb_u, 4);
-    for (uint32_t n = 0; n < 4; n++) {
+    for (uint32_t n = 0; n < 4; n += 2) {
         tile_regs_acquire();
         cfg_bin(cb_qkv0, cb_vr, cb_u);
         sub_init(cb_qkv0, cb_vr);
         sub_tiles(cb_qkv0, cb_vr, 4 + n, n, 0);
+        sub_tiles(cb_qkv0, cb_vr, 5 + n, n + 1, 1);
         cfg_un(cb_sc, cb_u);
         copy_init(cb_sc);
-        copy_tile(cb_sc, 1, 1);
+        copy_tile(cb_sc, 1, 2);
         sfpu_mul_bcast_col_init();
-        sfpu_mul_bcast_col(0, 1);
+        sfpu_mul_bcast_col(0, 2);
+        sfpu_mul_bcast_col(1, 2);
         tile_regs_commit();
         tile_regs_wait();
         pack_to(0, cb_u, n);
+        pack_to(1, cb_u, n + 1);
         tile_regs_release();
     }
     cb_push_back(cb_u, 4);
@@ -677,22 +686,30 @@ ALWI void user_step2(uint32_t b, bool first) {
         cb_wait_front(cb_O, 4);
     }
     cb_reserve_back(cb_O, 4);
-    for (uint32_t n = 0; n < 4; n++) {
+    {  // all 4 output tiles in one DST batch: 3 inits instead of 3 per tile
         tile_regs_acquire();
         if (!first) {
             cfg_un(cb_O, cb_O);
             copy_init(cb_O);
-            copy_tile(cb_O, n, 0);
+            for (uint32_t n = 0; n < 4; n++) {
+                copy_tile(cb_O, n, n);
+            }
         }
         cfg_mm(cb_cst, cb_vr, cb_O);
         matmul_init(cb_cst, cb_vr);
-        matmul_tiles(cb_cst, cb_vr, C_P32 + b, n, 0);
+        for (uint32_t n = 0; n < 4; n++) {
+            matmul_tiles(cb_cst, cb_vr, C_P32 + b, n, n);
+        }
         cfg_mm(cb_gr, cb_u, cb_O);
         matmul_init(cb_gr, cb_u);
-        matmul_tiles(cb_gr, cb_u, 1, n, 0);
+        for (uint32_t n = 0; n < 4; n++) {
+            matmul_tiles(cb_gr, cb_u, 1, n, n);
+        }
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, cb_O);
+        for (uint32_t n = 0; n < 4; n++) {
+            pack_tile(n, cb_O);
+        }
         tile_regs_release();
     }
     cb_push_back(cb_O, 4);
