@@ -173,19 +173,19 @@ G4_CELLS = [
     pytest.param((1, 1, 100, 256), 32, (2, 2), "COL", dict(affine=BF16), id="G4-6"),
     pytest.param((1, 1, 100, 256), 32, (2, 2), "COL", dict(affine=BF16, use_welford=True), id="G4-7"),
     pytest.param((1, 1, 100, 256), 32, (2, 2), "COL", dict(affine=BF16, output_layout=RM), id="G4-8"),
-    pytest.param((1, 1, 100, 256), 32, (1, 2), "COL", dict(affine=None, pad=7.0), id="G4-9"),
-    pytest.param((1, 1, 100, 256), 32, (2, 2), "COL", dict(affine=None, pad=7.0), id="G4-10"),
-    pytest.param((1, 1, 100, 256), 32, (4, 2), "COL", dict(affine=None, pad=7.0), id="G4-11"),
-    pytest.param((1, 1, 100, 256), 32, (2, 4), "COL", dict(affine=None, pad=7.0), id="G4-12"),
-    pytest.param((1, 1, 100, 1024), 32, (1, 8), "COL", dict(affine=None, pad=7.0), id="G4-13"),
-    pytest.param((1, 1, 100, 1024), 32, (2, 8), "COL", dict(affine=None, pad=7.0), id="G4-14"),
-    pytest.param((1, 1, 100, 1024), 32, (4, 8), "COL", dict(affine=None, pad=7.0), id="G4-15"),
-    pytest.param((1, 1, 100, 1024), 16, (1, 8), "COL", dict(affine=None, pad=7.0), id="G4-16"),
-    pytest.param((1, 1, 100, 1024), 16, (2, 8), "COL", dict(affine=None, pad=7.0), id="G4-17"),
-    pytest.param((1, 1, 100, 1024), 16, (4, 8), "COL", dict(affine=None, pad=7.0), id="G4-18"),
-    pytest.param((1, 1, 100, 1024), 64, (1, 8), "COL", dict(affine=None, pad=7.0), id="G4-19"),
-    pytest.param((1, 1, 100, 1024), 64, (2, 8), "COL", dict(affine=None, pad=7.0), id="G4-20"),
-    pytest.param((1, 1, 100, 1024), 64, (4, 8), "COL", dict(affine=None, pad=7.0), id="G4-21"),
+    pytest.param((1, 1, 100, 256), 32, (1, 2), "COL", dict(affine=None, pad=7.0, mean=3.0), id="G4-9"),
+    pytest.param((1, 1, 100, 256), 32, (2, 2), "COL", dict(affine=None, pad=7.0, mean=3.0), id="G4-10"),
+    pytest.param((1, 1, 100, 256), 32, (4, 2), "COL", dict(affine=None, pad=7.0, mean=3.0), id="G4-11"),
+    pytest.param((1, 1, 100, 256), 32, (2, 4), "COL", dict(affine=None, pad=7.0, mean=3.0), id="G4-12"),
+    pytest.param((1, 1, 100, 1024), 32, (1, 8), "COL", dict(affine=None, pad=7.0, mean=3.0), id="G4-13"),
+    pytest.param((1, 1, 100, 1024), 32, (2, 8), "COL", dict(affine=None, pad=7.0, mean=3.0), id="G4-14"),
+    pytest.param((1, 1, 100, 1024), 32, (4, 8), "COL", dict(affine=None, pad=7.0, mean=3.0), id="G4-15"),
+    pytest.param((1, 1, 100, 1024), 16, (1, 8), "COL", dict(affine=None, pad=7.0, mean=3.0), id="G4-16"),
+    pytest.param((1, 1, 100, 1024), 16, (2, 8), "COL", dict(affine=None, pad=7.0, mean=3.0), id="G4-17"),
+    pytest.param((1, 1, 100, 1024), 16, (4, 8), "COL", dict(affine=None, pad=7.0, mean=3.0), id="G4-18"),
+    pytest.param((1, 1, 100, 1024), 64, (1, 8), "COL", dict(affine=None, pad=7.0, mean=3.0), id="G4-19"),
+    pytest.param((1, 1, 100, 1024), 64, (2, 8), "COL", dict(affine=None, pad=7.0, mean=3.0), id="G4-20"),
+    pytest.param((1, 1, 100, 1024), 64, (4, 8), "COL", dict(affine=None, pad=7.0, mean=3.0), id="G4-21"),
     # One image over 7 cores of 32 rows: only the last core holds the image's pad rows.
     pytest.param((1, 1, 200, 128), 32, (7, 1), "HS", dict(affine=BF16), id="G4-22"),
 ]
@@ -287,7 +287,7 @@ def test_pad_invariance(device, shape, G, grid, kind, dtype):
     rows' own output is unspecified and not compared)."""
     N, _, HW, C = shape
     torch.manual_seed(0)
-    x = torch.randn(shape, dtype=torch.float32).to(_TORCH[dtype])
+    x = (3 * torch.randn(shape, dtype=torch.float32) + 5).to(_TORCH[dtype])
     cfg = _shard_cfg(shape, grid, kind, dtype, device)
     outs = []
     for pad in PAD_VALUES:
@@ -324,7 +324,7 @@ def test_program_cache_keeps_hw_apart(device):
     for HW in (100, 128):
         shape = (1, 1, HW, 64)
         torch.manual_seed(HW)
-        x = torch.randn(shape, dtype=torch.float32).to(torch.bfloat16)
+        x = (3 * torch.randn(shape, dtype=torch.float32) + 5).to(torch.bfloat16)
         cfg = _shard_cfg(shape, (1, 1), "HS", BF16, device)
         tensors.append((x, _padded_input(x, 7.0, BF16, cfg, device)))
     device.clear_program_cache()
