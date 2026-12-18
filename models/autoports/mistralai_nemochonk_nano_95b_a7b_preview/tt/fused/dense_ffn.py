@@ -1,4 +1,4 @@
-"""The dense-FFN sublayer as one fused program per chip (TP=4):
+"""The dense-FFN sublayer as one fused program per chip (TP = mesh columns: 4 on the QB2, 2 on one card for tests):
 
     hub read+norm -> act1 (all streamers) -> w1 (column slice 3072/chip) + clamped squared ReLU -> act2 (all
     streamers) -> w2 (row slice) -> partial (fp32) -> local hub slot + CCL core -> fabric -> peers' hub slots ->
@@ -16,7 +16,6 @@ from .hub import D, Hub, HubPlan, ResidualState
 from .program import KERNEL_DIR, FusedProgram, NO_SEM, Role, Variant, cb_addr, tile_bytes
 from .streamer import EPI_CLAMPED_SQ_RELU, Dest, Job, Streamers, dram_bank_cores, noc_xy
 
-TP = 4
 FF = 12288
 
 
@@ -58,6 +57,7 @@ class DenseFFN:
         bx0, by0 = noc_xy(mesh, ttnn.CoreCoord(min(xs), min(ys)))
         bx1, by1 = noc_xy(mesh, ttnn.CoreCoord(max(xs), max(ys)))
         nbox = len(box)
+        TP = int(mesh.shape[1])
         kt1, kt2 = D // 32, (FF // TP) // 32
         tb_act = tile_bytes(ttnn.bfloat16, R)
         tb_out2 = tile_bytes(ttnn.float32, R)

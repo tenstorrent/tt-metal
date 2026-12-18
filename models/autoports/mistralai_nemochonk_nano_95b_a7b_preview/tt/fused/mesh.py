@@ -45,8 +45,9 @@ class Line:
 
     def __init__(self, mesh):
         shape = tuple(int(v) for v in mesh.shape)
-        if shape != MESH_SHAPE:
-            raise ValueError(f"the line needs the {MESH_SHAPE} mesh, got {shape}")
+        if shape[0] != 1 or shape[1] < 2:
+            raise ValueError(f"the line needs a 1xN mesh (N >= 2), got {shape}")
+        TP = shape[1]  # 4 on the QB2; 2 on one card (tests)
         self.coords = [ttnn.MeshCoordinate(0, r) for r in range(TP)]
         self.nodes = [mesh.get_fabric_node_id(c) for c in self.coords]
         fwd = [ttnn.get_eth_forwarding_direction(mesh, self.nodes[r], self.nodes[r + 1]) for r in range(TP - 1)]

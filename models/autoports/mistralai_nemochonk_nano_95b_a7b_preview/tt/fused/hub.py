@@ -92,6 +92,11 @@ class ResidualState:
 
         self.x = l1(NSTREAM * p.RT * p.F)
         self.z = [l1(NCHIP * p.RT * p.F) for _ in range(2)]  # per parity
+        # with fewer than 4 chips (one-card tests) the unused slots must read as zero (the hub sums all 4)
+        zeros = ttnn.from_torch(torch.zeros(NCHIP * p.RT * p.F * p.H, 1024), dtype=ttnn.float32,
+                                layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        for z in self.z:
+            ttnn.copy_host_to_device_tensor(zeros, z)
         grid = mesh.compute_with_storage_grid_size()
         allc = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
         self.zsem_handles = [ttnn.create_global_semaphore(mesh, allc, 0) for _ in range(2)]
