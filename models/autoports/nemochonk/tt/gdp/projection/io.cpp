@@ -2,6 +2,9 @@
 #include "sync.hpp"
 #include "cache.hpp"
 #include "../markers.hpp"
+#ifdef NEMO_LOCAL_W2
+#include "../connection/local_w2.hpp"
+#endif
 
 // Grouping describes DRAM pages only. One GDP row spans six 784-element
 // groups, so the two halves of a tile can land on different pages.
@@ -26,6 +29,9 @@ void kernel_main() {
 #ifdef NEMO_HELPER_DOWN
     constexpr uint32_t input = 15;
     static_assert(first == 1 && stop == 2 && down == 3 && k_down == 12);
+#ifdef NEMO_LOCAL_W2
+    const uint32_t local_base = local_w2_base();
+#endif
     cb_reserve_back(19, 36);
     auto w = get_noc_addr_from_bank_id<true>(get_arg_val<uint32_t>(3), get_arg_val<uint32_t>(2));
     noc_async_read(w + get_arg_val<uint32_t>(4), get_write_ptr(19), 36 * 2048);
@@ -110,8 +116,10 @@ void kernel_main() {
 #endif
         const uint32_t ngroups = pass ? 1 : groups;
         const uint32_t cols = pass ? down : up;
-        const uint32_t dst_page = pass ? 6144 : proj_width * 2 / ngroups;
-#ifndef NEMO_DIRECT_W1
+        [[maybe_unused]] const uint32_t dst_page = pass ? 6144 : proj_width * 2 / ngroups;
+#ifdef NEMO_LOCAL_W2
+        (void)args;
+#elif !defined(NEMO_DIRECT_W1)
         const auto dest = TensorAccessor(args, get_arg_val<uint32_t>(3 + pass * 2), dst_page);
 #else
         static_assert(first == 0 && stop == 1 && groups == 6 && proj_width == 6 * 784);
@@ -515,16 +523,18 @@ void kernel_main() {
             // page. Split only the stripes that straddle a head boundary.
             const uint32_t stripe = pass ? 17 : 16;
             const uint32_t bytes = cols * 64;
+#ifndef NEMO_LOCAL_W2
             const uint32_t page = index * bytes / dst_page;
             const uint32_t off = index * bytes % dst_page;
             const uint32_t span = dst_page - off < bytes ? dst_page - off : bytes;
+#endif
 #ifdef NEMO_PAIR_PUBLISH
             static_assert(first == 0 && stop == 1 && NEMO_GDP_K_BLOCK == 4);
             cb_wait_front(stripe, m * cols);
             const uint32_t line_stride = 32 * bytes;
 #else
             // Pop each tile row separately, so the read pointer advances.
-            constexpr uint32_t line_stride = 0;
+            [[maybe_unused]] constexpr uint32_t line_stride = 0;
 #endif
             for (uint32_t i = 0; i < m; ++i) {
 #ifndef NEMO_PAIR_PUBLISH
@@ -538,7 +548,16 @@ void kernel_main() {
                 if (!start && !i) {
                     stamps.mark(event + 2);
                 }
-#ifdef NEMO_DIRECT_W1
+#ifdef NEMO_LOCAL_W2
+                // No worker can produce wave n+8 until it has combined
+                // n+6, which requires every helper to have retired n.
+                // Rotate writes so simultaneous stripes use distinct ports.
+                for (uint32_t t = 0; t < 32; ++t) {
+                    const uint32_t j = (index + t) % 32;
+                    const auto row = local_w2_row(local_base, start + 32 * i + j);
+                    noc_async_write_one_packet(get_read_ptr(stripe) + j * bytes, row + index * bytes, bytes);
+                }
+#elif defined(NEMO_DIRECT_W1)
                 for (uint32_t j = 0; j < 32 && start + i * 32 + j < rows && page < ngroups; j += 8) {
                     const uint32_t row = start + i * 32 + j;
                     const uint32_t slot = row / 8;
@@ -643,7 +662,7 @@ void kernel_main() {
 #else
             stamps.accumulate(15, [&]() {
 #ifdef NEMO_ROTATE_HELPER
-                // W2 writes to disjoint DRAM rows and has semaphore 7.
+                // W2 uses semaphore 7 on the helper cores.
                 publish_rotating<7>(sync, index, start / 64, 1, start + 64 < rows);
 #else
                 publish_panel(sync, 1 + start / 64, pass * ((rows + 63) / 64));

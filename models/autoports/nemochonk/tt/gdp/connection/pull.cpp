@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../projection/sync.hpp"
+#ifdef NEMO_LOCAL_W2
+#include "local_w2.hpp"
+#endif
+#include "../markers.hpp"
 #ifdef MOE_PAYLOAD
 #include "../../moe/prompt/sum_panels.hpp"
 #endif
@@ -11,10 +15,18 @@ void kernel_main() {
     constexpr uint32_t payload_pages = 3;
 #endif
     constexpr uint32_t payload_bytes = payload_pages * 2048;
-    constexpr auto a = TensorAccessorArgs<0>();
+    [[maybe_unused]] constexpr auto a = TensorAccessorArgs<0>();
+#ifdef NEMO_LOCAL_W2
+    static_assert(payload_bytes == 6144);
+    const uint32_t base = local_w2_base();
+#else
     const auto partial = TensorAccessor(a, get_arg_val<uint32_t>(0), payload_bytes);
+#endif
     uint32_t rows = get_arg_val<uint32_t>(1);
     uint32_t link = get_arg_val<uint32_t>(2), links = get_arg_val<uint32_t>(3);
+    Markers stamps;
+    stamps.clear_totals(0);
+    stamps.mark(0);
 #if !defined(NEMO_GDP_PANELS) && !defined(NEMO_STREAM_SHARED)
     await_input(4);
 #endif
@@ -36,7 +48,7 @@ void kernel_main() {
 #endif
 #ifdef NEMO_GDP_PANELS
         if (i % 64 < links) {
-            await_panel(4, 1 + i / 64);
+            stamps.accumulate(2, [&]() { await_panel(4, 1 + i / 64); });
         }
 #endif
 #if defined(NEMO_HALF_SUM) || defined(NEMO_MOE_LARGE)
@@ -61,12 +73,21 @@ void kernel_main() {
         // the final batch can be shorter, so a batch never wraps in L1.
         const uint32_t pending = (rows - i + links - 1) / links;
         const uint32_t count = burst == 1 || pending >= burst ? burst : pending;
-        cb_reserve_back(15, payload_pages * count);
+        stamps.accumulate(3, [&]() { cb_reserve_back(15, payload_pages * count); });
         const uint32_t dst = get_write_ptr(15);
         for (uint32_t j = 0; j < count; ++j) {
-            noc_async_read(partial.get_noc_addr(i + links * j), dst + payload_bytes * j, payload_bytes);
+#ifdef NEMO_LOCAL_W2
+            const auto src = local_w2_row(base, i + links * j);
+#else
+            const auto src = partial.get_noc_addr(i + links * j);
+#endif
+            noc_async_read(src, dst + payload_bytes * j, payload_bytes);
         }
         noc_async_read_barrier();
         cb_push_back(15, payload_pages * count);
     }
+#ifdef NEMO_PROFILE
+    stamps.mark(1);
+    stamps.write(a, 82 + link);
+#endif
 }

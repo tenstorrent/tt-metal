@@ -104,6 +104,8 @@ class Boundary:
         self.wave128 = False
         self.pull_rows = 1
         self.publish_rows = 1
+        self.local_w2 = False
+        self.tp_profile = False
         self.dsa_exit64 = False
         self.next_entry = False
         self.extra_lag = 0
@@ -195,6 +197,11 @@ class Boundary:
             stream_flags.append(("NEMO_WAVE128", "1"))
         if self.dsa_exit64:
             assert n == 64 and self.exit and not self.entry and not self.streaming and self.panels
+        if self.local_w2 or self.tp_profile or (self.streaming and self.publish_rows != 1):
+            assert self.streaming and self.helper_down and self.panels and self.blocks and self.rowwise
+            assert n == 32 and len(self.senders) == 2 and self.depth == 16 and rows % 128 == 0
+            assert self.lagged_output and not self.wave128 and not self.extra_lag and not self.entry_ahead
+            assert not self.tp_profile or (self.profile is not None and rows in (2048, 4096))
         panel_flags = [("NEMO_GDP_PANELS", "1")] if self.panels else []
         kernels = [
             ttnn.KernelDescriptor(
@@ -264,7 +271,14 @@ class Boundary:
                     core_ranges=self.sender_grid,
                     compile_time_args=ttnn.TensorAccessorArgs(self.partial).get_compile_time_args(),
                     runtime_args=ts,
-                    defines=panel_flags + ([("NEMO_PULL_ROWS", str(self.pull_rows))] if self.pull_rows > 1 else []),
+                    defines=panel_flags
+                    + ([("NEMO_PULL_ROWS", str(self.pull_rows))] if self.pull_rows > 1 else [])
+                    + ([("NEMO_LOCAL_W2", "1")] if self.local_w2 else [])
+                    + (
+                        [("NEMO_PROFILE", str(self.profile.buffer_address())), ("NEMO_TIMED_READER", "1")]
+                        if self.tp_profile
+                        else []
+                    ),
                     config=ttnn.ReaderConfigDescriptor(),
                 )
             )
@@ -272,10 +286,12 @@ class Boundary:
             # 64-row panel boundary, including when two links split a panel.
             assert self.pull_rows in (1, 4, 8, 16)
             if self.publish_rows != 1:
-                assert not self.entry and not self.streaming and self.rowwise and self.panels
+                assert (self.streaming or not self.entry) and self.rowwise and self.panels
                 assert self.publish_rows in (2, 4, 8) and rows % 64 == 0 and len(self.senders) == 2
                 assert self.pull_rows % self.publish_rows == 0
             cbs.append(cb(self.sender_grid, [15], max(12, 6 * self.pull_rows), BF16))
+            if self.tp_profile:
+                cbs.extend(cb(self.sender_grid, [i], 1, BF16) for i in (51, 55))
             sems.append(ttnn.SemaphoreDescriptor(id=5, core_ranges=self.reserved, initial_value=0))
             tensors.insert(0, self.partial)
         if self.local_x is not None:
@@ -311,9 +327,23 @@ class Boundary:
             stream_flags = [("NEMO_GDP_STREAM", "1")] if self.streaming else []
             program = ttnn.MeshProgramDescriptor()
             destinations = coords(self.mesh, self.helpers)
+            if self.local_w2:
+                stream_flags.append(("NEMO_LOCAL_W2", "1"))
+                # W2 writers and both pullers use the same rank-ordered
+                # receive slot as the fabric sender. Bind after the copy.
+                local = [i for i, k in enumerate(kernels) if ("NEMO_LOCAL_W2", "1") in k.defines]
+                assert len(local) == 2
+            profile_args = []
+            if self.tp_profile:
+                stream_flags.append(("NEMO_PROFILE", str(self.profile.buffer_address())))
+                profile_args = ttnn.TensorAccessorArgs(self.profile).get_compile_time_args()
+            batch_flag = "NEMO_GDP_PUBLISH" if self.streaming else "NEMO_DSA_PUBLISH"
             for rank in range(4):
                 pos = ttnn.MeshCoordinate(0, rank)
                 descriptor = build()
+                if self.local_w2:
+                    for i in local:
+                        descriptor.kernels[i].common_runtime_args = [rank, *destinations]
                 for link, core in enumerate(self.senders):
                     sx = self.mesh.worker_core_from_logical_core(core)
                     args = ttnn.RuntimeArgs()
@@ -328,11 +358,11 @@ class Boundary:
                     kernel = ttnn.KernelDescriptor(
                         kernel_source=str(HERE / "connection" / "publish.cpp"),
                         core_ranges=core_set([core]),
-                        compile_time_args=[len(destinations), b.chunk, link, len(self.senders)],
+                        compile_time_args=[len(destinations), b.chunk, link, len(self.senders), *profile_args],
                         runtime_args=args,
                         defines=stream_flags
                         + ([("NEMO_ROW_READY", "1")] if self.rowwise else [])
-                        + ([("NEMO_DSA_PUBLISH", str(self.publish_rows))] if self.publish_rows > 1 else []),
+                        + ([(batch_flag, str(self.publish_rows))] if self.publish_rows > 1 else []),
                         config=ttnn.WriterConfigDescriptor(),
                     )
                     Port(self.mesh, core)._add_sender(pos, descriptor, kernel, link)

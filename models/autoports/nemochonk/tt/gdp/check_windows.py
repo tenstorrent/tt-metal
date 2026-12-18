@@ -22,7 +22,7 @@ from .mixer import WINDOW, ProjectionPair, allocate
 from .prefill_op import PROFILE_ROWS, STALL_ROWS
 
 
-def report(tape, workers, detail, rows):
+def report(tape, workers, detail, rows, tp_profile=False):
     """Time the last worker at each quarter and the critical path of each 128-row panel."""
     panels = rows // 128
     panel_ids = torch.arange(panels)
@@ -31,6 +31,26 @@ def report(tape, workers, detail, rows):
         raw = ttnn.to_torch(t).long()
         us = ((raw - raw[0, 0] + 2**31) % 2**32 - 2**31).double() / 1350
         us -= us[48:80, 0].min()
+        if tp_profile:
+            # Pages 80–83 contain both timestamps and accumulated cycles.
+            # Pull and publication run concurrently on each sender.
+            for link in range(2):
+                writer, reader = us[80 + link], us[82 + link]
+                w = raw[80 + link, 4:7].double() / 1350
+                r = raw[82 + link, 2:4].double() / 1350
+                issue = writer[2] - writer[1] - w.sum()
+                read = reader[1] - reader[0] - r.sum()
+                quarters = torch.cat((writer[8:12], writer[2:3])).diff() / (panels / 4)
+                print(
+                    f"rank {rank} link {link} us per 128 rows pull [W2 wait,CB15 wait,read+other]",
+                    (torch.cat((r, read[None])) * (100 / panels)).round().div(100).tolist(),
+                    "publish [heartbeat+credit,CB15 wait,barrier,send+other]",
+                    (torch.cat((w, issue[None])) * (100 / panels)).round().div(100).tolist(),
+                    "publish by quarter",
+                    quarters.mul(100).round().div(100).tolist(),
+                    "open+register/close us",
+                    (writer.diff()[[0, 2]] * 100).round().div(100).tolist(),
+                )
         phases = [
             us[48:80, 4:8],  # normalized
             us[:workers, 7:11],  # projection into the recurrence
@@ -135,7 +155,7 @@ def verify_shadows(layer, index):
 
 
 @torch.inference_mode()
-def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=False, stalls=False):
+def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=False, stalls=False, tp=None):
     folder = Path(os.environ["TT_METAL_HOME"]) / "models/autoports/nemochonk/reference/_local/short"
     gold = torch.load(folder / f"layer_{layer_id:02d}.pt", weights_only=True, mmap=True)
     assert rows >= WINDOW
@@ -172,6 +192,11 @@ def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=Fals
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
     pair = ProjectionPair(layer, mode=mode, profile=tape)
+    if tp is not None:
+        assert rows in (2048, 4096, 8192) and mode & 65536 and mode & 8184 == 8184 and not mode & 4
+        pair.tp_plan = tp
+        pair.tp_profile = profile
+        print("GDP TP plan", tp, flush=True)
     rt = Runtime(mesh, sampler=False)
     meta = rt.zeros(1, 32)
 
@@ -231,7 +256,7 @@ def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=Fals
     us = traced_us(mesh, run, group=2)
     print(f"GDP {rows} rows {us:.3f} us, {us/rows:.3f} us/token", flush=True)
     if profile:
-        report(tape, len((pair.up_layout or pair.layout).assignments), bool(mode & 32), rows)
+        report(tape, len((pair.up_layout or pair.layout).assignments), bool(mode & 32), rows, pair.tp_profile)
 
 
 def main():
@@ -243,6 +268,12 @@ def main():
     parser.add_argument("--mode", type=int, nargs="+", default=[251])
     parser.add_argument("--piece-mode", type=int, help="Control mode used for separate smaller replays")
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument(
+        "--tp",
+        nargs="+",
+        choices=ProjectionPair.tp_plans,
+        help="sweep streamed TP plans and time senders with --profile",
+    )
     parser.add_argument(
         "--stalls", action="store_true", help="Profile additional paired W1 operand waits on T2048 or T4096"
     )
@@ -269,7 +300,10 @@ def main():
                     verify_shadows(Mixer(mesh, ckpt, i), i)
             return
         for mode in args.mode:
-            check(mesh, ckpt, args.layer, args.rows, mode, args.piece, args.piece_mode, args.profile, args.stalls)
+            for tp in args.tp or [None]:
+                check(
+                    mesh, ckpt, args.layer, args.rows, mode, args.piece, args.piece_mode, args.profile, args.stalls, tp
+                )
     finally:
         ttnn.close_mesh_device(mesh)
 

@@ -6,8 +6,12 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
+#include "../markers.hpp"
 
 void kernel_main() {
+    Markers stamps;
+    stamps.clear_totals(0);
+    stamps.mark(0);
 #ifdef MOE_PAYLOAD
     constexpr uint32_t payload_pages = 4;
 #else
@@ -27,15 +31,20 @@ void kernel_main() {
     fabric.open_finish();
     auto registered = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5));
     noc_semaphore_wait(registered, workers);
+    stamps.mark(1);
     auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sync);
     constexpr uint32_t link = get_compile_time_arg_val(2), links = get_compile_time_arg_val(3);
     const uint32_t base = get_write_ptr(4) + rank * payload_bytes;
-#if defined(NEMO_DSA_PUBLISH) || defined(NEMO_MOE_PUBLISH)
+#if defined(NEMO_DSA_PUBLISH) || defined(NEMO_MOE_PUBLISH) || defined(NEMO_GDP_PUBLISH)
+#define NEMO_BATCH_PUBLISH
     // Consecutive rows on one link occupy contiguous slots in CB15.
     // No batch crosses a 64-row panel, a heartbeat or the CB ring end.
 #ifdef NEMO_MOE_PUBLISH
     constexpr uint32_t batch = NEMO_MOE_PUBLISH;
     static_assert(links == 2 && 32 % batch == 0 && payload_pages == 4 && NEMO_MOE_WINDOW == 128);
+#elif defined(NEMO_GDP_PUBLISH)
+    constexpr uint32_t batch = NEMO_GDP_PUBLISH;
+    static_assert(links == 2 && 32 % batch == 0 && payload_pages == 3 && workers == 32);
 #else
     constexpr uint32_t batch = NEMO_DSA_PUBLISH;
     static_assert(links == 2 && 32 % batch == 0 && payload_pages == 3);
@@ -48,6 +57,13 @@ void kernel_main() {
         // bursts to 32 local rows. Reset only after all epochs arrived.
         constexpr uint32_t burst = 32;
         if ((i / links) % burst == 0) {
+#ifdef NEMO_PROFILE
+            // First and last quarters include startup and drain.
+            if (i % (rows / 4) < links) {
+                stamps.mark(8 + i / (rows / 4));
+            }
+            const uint32_t begin = stamps.cycles();
+#endif
 #ifdef NEMO_GDP_STREAM
             // Only enter the heartbeat for the next 128-row stripe after
             // every local receiver has consumed its previous generation.
@@ -102,6 +118,9 @@ void kernel_main() {
             if (epoch * burst * links + link >= rows) {
                 noc_semaphore_set(ready, 0);
             }
+#ifdef NEMO_PROFILE
+            stamps.data[4] = stamps.data[4] + (stamps.cycles() - begin);
+#endif
         }
         uint32_t xy = get_arg_val<uint32_t>(5 + i % workers), x = xy >> 16, y = xy & 65535;
         uint32_t index = i / workers;
@@ -116,18 +135,20 @@ void kernel_main() {
 #else
         uint32_t arrival = get_semaphore(5);
 #endif
-#if defined(NEMO_DSA_PUBLISH) || defined(NEMO_MOE_PUBLISH)
+#ifdef NEMO_BATCH_PUBLISH
         const uint32_t row = (i / links) % batch;
         if (!row) {
-            cb_wait_front(15, batch * payload_pages);
+            stamps.accumulate(5, [&]() { cb_wait_front(15, batch * payload_pages); });
         }
         local[row] = get_noc_addr(x, y, arrival);
         const uint32_t src = get_read_ptr(15) + row * payload_bytes;
 #else
-        cb_wait_front(15, payload_pages);
+        stamps.accumulate(5, [&]() { cb_wait_front(15, payload_pages); });
         const uint32_t src = get_read_ptr(15);
 #endif
+#ifndef NEMO_LOCAL_W2
         noc_async_write(src, get_noc_addr(x, y, slot), payload_bytes);
+#endif
         for (uint32_t offset = 0; offset < payload_bytes; offset += chunk) {
             uint32_t bytes = payload_bytes - offset < chunk ? payload_bytes - offset : chunk;
             const uint64_t dst = safe_get_noc_addr(x, y, slot + offset, 0);
@@ -147,20 +168,27 @@ void kernel_main() {
             bwd.send_payload_without_header_non_blocking_from_address(src + offset, bytes);
             bwd.send_payload_flush_non_blocking_from_address((uint32_t)hdr[1], sizeof(PACKET_HEADER_TYPE));
         }
-#if defined(NEMO_DSA_PUBLISH) || defined(NEMO_MOE_PUBLISH)
+#ifdef NEMO_BATCH_PUBLISH
         if (row + 1 == batch) {
-            noc_async_write_barrier();
+            // Even with W2 already in the receive slot, the fabric
+            // payloads must drain before CB15 can be reused.
+            stamps.accumulate(6, [&]() { noc_async_write_barrier(); });
             for (uint32_t j = 0; j < batch; ++j) {
                 noc_semaphore_inc(local[j], 1);
             }
             cb_pop_front(15, batch * payload_pages);
         }
 #else
-        noc_async_write_barrier();
+        stamps.accumulate(6, [&]() { noc_async_write_barrier(); });
         noc_semaphore_inc(get_noc_addr(x, y, arrival), 1);
         cb_pop_front(15, payload_pages);
 #endif
     }
     noc_async_atomic_barrier();
+    stamps.mark(2);
     fabric.close();
+#ifdef NEMO_PROFILE
+    stamps.mark(3);
+    stamps.write(TensorAccessorArgs<4>(), 80 + link);
+#endif
 }

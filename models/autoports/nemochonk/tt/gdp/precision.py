@@ -22,6 +22,9 @@ def main():
     )
     parser.add_argument("--head", choices=PRECISIONS, default=Model.head_precision)
     parser.add_argument(
+        "--tp-plan", choices=ProjectionPair.tp_plans, default=ProjectionPair.tp_plan, help="streamed GDP TP transfer"
+    )
+    parser.add_argument(
         "--short-w1-depth",
         type=int,
         choices=ProjectionPair.short_w1_choices,
@@ -58,6 +61,9 @@ def main():
     if args.pace_output and not (args.protect_v or args.shadow_v):
         parser.error("--pace-output requires --protect-v or --shadow-v")
     ProjectionPair.short_w1_depth = args.short_w1_depth
+    ProjectionPair.tp_plan = args.tp_plan
+    if args.tp_plan != "control":
+        print("Streamed GDP TP plan", args.tp_plan, flush=True)
     if args.short_w1_depth:
         print("GDP 128-row W1 ring depth", args.short_w1_depth, flush=True)
     GDP.short_compact = args.short_compact

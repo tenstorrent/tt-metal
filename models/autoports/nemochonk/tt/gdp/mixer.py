@@ -151,6 +151,19 @@ class ProjectionPair:
     dsa_mode = 3
     short_w1_depth = 0
     short_w1_choices = (0, 4, 8, 12)
+    tp_plan = "control"
+    tp_profile = False
+    # Rows per pull, rows per publication barrier, W2 destination in CB4.
+    tp_plans = {
+        "control": (None, 1, False),
+        "pull4": (4, 1, False),
+        "pull8": (8, 1, False),
+        "batch4": (4, 4, False),
+        "batch8": (8, 8, False),
+        "direct": (1, 1, True),
+        "direct4": (4, 4, True),
+        "direct8": (8, 8, True),
+    }
 
     def __init__(self, decode, stage=None, groups=8, mode=0, profile=None):
         self.profile = profile
@@ -222,6 +235,7 @@ class ProjectionPair:
         strips=None,
         up_layout=None,
         short_depth=0,
+        local_w2=False,
     ):
         pair = self.decode
         m = 4 if tiled is not None else 1 if rows <= 32 else 2
@@ -521,6 +535,7 @@ class ProjectionPair:
                 )
                 + ([("NEMO_GDP_K_BLOCK", str(block_m))] if blocked else [])
                 + ([("NEMO_HELPER_DOWN", "1")] if helper_outputs else [])
+                + ([("NEMO_LOCAL_W2", "1")] if local_w2 else [])
                 + (
                     [("NEMO_ROTATE_HELPER", "1")] + ([("NEMO_ROLLING_DOWN", "1")] if rows > 2048 else [])
                     if name == "io"
@@ -822,6 +837,10 @@ class ProjectionPair:
                         edge.pull_rows = (1, 8, 16, 4)[self.mode >> 45 & 3]
                         edge.extra_lag = (self.mode >> 47) & 3
                         edge.entry_ahead = bool(self.mode & (1 << 49))
+                        if rows in (2048, 4096, 8192) and (self.tp_plan != "control" or self.tp_profile):
+                            pull, edge.publish_rows, edge.local_w2 = self.tp_plans[self.tp_plan]
+                            edge.pull_rows = pull or edge.pull_rows
+                            edge.tp_profile = self.tp_profile
                     edge.lagged_output = bool(self.mode & 8192)
                     sync.link("down", helper_outputs, "publish", edge.senders, 2)
                 edge.row_offset = row_offset
@@ -901,7 +920,11 @@ class ProjectionPair:
                 ),
             ]
             if helper_outputs:
-                parts.append(self.fragment(*args, 1, 2, sync, local_gate=local_gate, helper_outputs=helper_outputs))
+                parts.append(
+                    self.fragment(
+                        *args, 1, 2, sync, local_gate=local_gate, helper_outputs=helper_outputs, local_w2=edge.local_w2
+                    )
+                )
             run = (
                 edge.bind(parts, [projected, mixed])
                 if wide is not None
