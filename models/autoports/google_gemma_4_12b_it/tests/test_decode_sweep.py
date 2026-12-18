@@ -56,7 +56,8 @@ def main():
     extra = int(os.environ.get("GEMMA4_CFG_RING_EXTRA", "0"))
     kw = (
         dict(  # this binding takes worker_l1_size only with every other keyword given
-            worker_l1_size=int(ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE) - extra,
+            # DEFAULT_WORKER_L1_SIZE is 0 ("hardware default"); the p150 default is 1460288 B (L1 view, 22:30Z)
+            worker_l1_size=int(os.environ.get("GEMMA4_WORKER_L1_DEFAULT", "1460288")) - extra,
             l1_small_size=int(ttnn._ttnn.device.DEFAULT_L1_SMALL_SIZE),
             dispatch_core_config=ttnn.device.DispatchCoreConfig(),
         )
