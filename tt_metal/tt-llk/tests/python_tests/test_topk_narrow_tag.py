@@ -124,7 +124,10 @@ def test_topk_narrow_rank_tag(
     as_written_bits = _model_write_path_bits(row_bits)
 
     for row in range(num_rows):
-        exp_bits, exp_idx = _canon_stable_golden(as_written_bits[row], K, descending)
+        # A narrow tag means fp32-key stamping, which folds only +-0: bf16 subnormals stay distinct values.
+        exp_bits, exp_idx = _canon_stable_golden(
+            as_written_bits[row], K, descending, fold_subnormals=False
+        )
         if torch.equal(res_indices[row], exp_idx) and torch.equal(
             res_value_bits[row], exp_bits
         ):

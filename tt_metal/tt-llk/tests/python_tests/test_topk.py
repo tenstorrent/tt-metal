@@ -503,6 +503,7 @@ ADVERSARIAL_STIMULI_CLASSES = [
     "signed_zero",
     "infinities",
     "nan_payloads",
+    "nan_and_infinities",
     "tie_straddle_k",
 ]
 
@@ -528,14 +529,18 @@ def _is_nan_bits(bits_i32):
     )
 
 
-def _canon_bits(bits_u16):
+def _canon_bits(bits_u16, fold_subnormals=True):
     """Model of the engines' pre-sort canonicalization (measured on Blackhole
     silicon at the LLK level):
     exp==0 patterns (+-0 and all bf16 denormals) -> +0.0 (0x0000); NaN ->
     same-sign infinity bits (tying genuinely with real same-sign inf); normals
-    and +-inf unchanged."""
+    and +-inf unchanged. With fold_subnormals=False only +-0 fold, as for
+    narrow-tag (fp32-key) rank stamping."""
     b = bits_u16.to(torch.int32)
-    b = torch.where((b & _BF16_EXP_MASK) == 0, torch.zeros_like(b), b)
+    zero_class = (
+        (b & _BF16_EXP_MASK) == 0 if fold_subnormals else (b & ~_BF16_SIGN_MASK) == 0
+    )
+    b = torch.where(zero_class, torch.zeros_like(b), b)
     b = torch.where(_is_nan_bits(b), (b & _BF16_SIGN_MASK) | _BF16_POS_INF, b)
     return b.to(torch.uint16)
 
@@ -548,16 +553,18 @@ def _model_write_path_bits(bits_u16):
     return b.to(torch.uint16)
 
 
-def _canon_stable_golden(row_bits_u16, K, descending):
+def _canon_stable_golden(row_bits_u16, K, descending, fold_subnormals=True):
     """(expected_value_bits, expected_indices) under the canonicalizing-engine
     hypothesis: stable torch argsort (index-ascending ties) over the
     canonicalized values. Canonicalized outputs are normals / +0 / +-inf, all
     preserved bit-exactly by the readback path, so the expected value bits
-    need no further transport modeling."""
-    canon = _canon_bits(row_bits_u16)
+    need no further transport modeling. With fold_subnormals=False the
+    subnormals rank as their own values, and read back as +0 (the bf16 pack
+    flushes them)."""
+    canon = _canon_bits(row_bits_u16, fold_subnormals)
     values = canon.view(torch.bfloat16).to(torch.float32)
     order = torch.argsort(values, descending=descending, stable=True)[:K]
-    return _gather_u16(canon, order), order
+    return _gather_u16(_canon_bits(row_bits_u16), order), order
 
 
 def _adversarial_value_bits(stimuli_class, num_rows, w_values):
@@ -609,6 +616,16 @@ def _adversarial_value_bits(stimuli_class, num_rows, w_values):
         specials = [_BF16_QNAN] * 2 + [_BF16_SNAN_PAYLOAD] * 2 + [_BF16_NEG_QNAN] * 2
         # 58 distinct finite fillers straddling zero without producing 0.0.
         fillers = [(i - 29) * 0.25 + 0.125 for i in range(58)]
+        base = torch.cat(
+            [
+                torch.tensor(specials, dtype=torch.uint16),
+                _bf16_bits_from_floats(fillers),
+            ]
+        )
+    elif stimuli_class == "nan_and_infinities":
+        # NaNs next to infinities of both signs: a NaN ties with the infinity of its sign, broken by index.
+        specials = [_BF16_POS_INF, _BF16_QNAN] * 3 + [_BF16_NEG_QNAN, _BF16_NEG_INF] * 3
+        fillers = [(i - 26) * 0.25 + 0.125 for i in range(52)]
         base = torch.cat(
             [
                 torch.tensor(specials, dtype=torch.uint16),
@@ -692,6 +709,10 @@ def test_topk_sfpu_adversarial(
     fused_stable = sort_mode == "fused"
     rank_stamped = sort_mode == "rank_stamped"
     descending = sort_direction == TopKSortDirection.Descending
+    if stable_sort and stimuli_class == "nan_and_infinities":
+        pytest.xfail(
+            "the comparator-stable engine orders a NaN above the infinity of its sign (as on main), #56626"
+        )
 
     # Per-test seed for anything drawing from the global RNG (e.g. src_B);
     # the value halves use dedicated per-class+row generators.
