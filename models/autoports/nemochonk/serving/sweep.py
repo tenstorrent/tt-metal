@@ -17,7 +17,7 @@ import torch
 from ..eval.common import collect_metrics, counter_delta
 from ..tt.dispatch import ring_option, service_options
 from .check_server import server
-from .launch import NAME
+from .launch import NAME, sampling_options
 
 
 def settings(parser, *, users=1, context=None):
@@ -27,12 +27,17 @@ def settings(parser, *, users=1, context=None):
     parser.add_argument("--kv-tokens", type=int)
     parser.add_argument("--chunk", type=int, default=128)
     ring_option(parser)
+    sampling_options(parser)
     service_options(parser)
     parser.add_argument("--ready-timeout", type=int, default=1800)
 
 
 def flags(args):
     result = []
+    if getattr(args, "device_prefill", False):
+        result.append("--device-prefill")
+    if getattr(args, "seeded_sampling_policy", "auto") != "auto":
+        result.extend(["--seeded-sampling-policy", args.seeded_sampling_policy])
     for key in ("context", "users", "cache", "kv_tokens", "chunk", "trace_bytes", "ring_kib"):
         value = getattr(args, key)
         if value is not None:

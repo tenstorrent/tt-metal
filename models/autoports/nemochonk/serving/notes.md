@@ -286,3 +286,77 @@ including ties and negative zeros, and on finite rows it matched the
 filtered selection for seven cutoffs. Two-thread simulation across
 three region sizes also preserved both scan rounds, history updates
 and token position inputs on 140 comparisons.
+
+### Device scan measurements
+
+Dual processors passed greedy, card, mixed and unbounded sampling at
+B1/2/3/4/8/16 on 1797585494. The B16 card path fell from 283.54 to
+161.07 µs and greedy from 136.11 to 84.83 µs. Job 1797585714 matched
+all four penalty steps and complete FP32 logits at every bucket. The
+128-column region variant 1797585951 passed all four policies at
+B1/4/8/16. Card latency was 19.59/34.49/60.05/106.11 µs, greedy
+18.07/30.28/49.64/88.96 µs. The single-processor optimized sampler on
+the resident B16 trajectory at 1797585318 measured 345.26 µs compared
+with 571.18 µs in 1797582713. Comparisons of standalone sweeps and
+residency use different logits.
+
+### Time to first token
+
+The 1797576757 uncached sweep sends pre-tokenized IDs. Mean client
+minus engine prefill latency includes HTTP, parsing and queue time.
+For B1 the duration from first adapter prefill entry through final
+adapter prefill return includes asynchronous submissions and the final
+blocking logit read. Subtract that duration from the Prometheus
+request_prefill_time_seconds_sum delta per request to bound any
+recoverable engine-side overhead including host sampling. This interval
+can include engine accounting outside the sampler. All times are ms.
+
+| B1 input | Client | Engine prefill | Adapter span | Engine outside adapter |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 92.249 | 86.328 | 73.517 | 12.811 |
+| 2048 | 366.152 | 360.771 | 351.664 | 9.107 |
+| 4096 | 753.521 | 742.260 | 732.243 | 10.017 |
+| 8192 | 1521.234 | 1512.094 | 1501.592 | 10.502 |
+| 32768 | 6468.186 | 6457.289 | 6441.452 | 15.837 |
+
+At 32K the first 15 calls queued in 15.28 ms. The last call blocked for
+6,426.17 ms, so the gaps between submissions overlap device compute.
+The user-visible time outside engine prefill was 10.90 ms including
+0.035 ms queue time. At B16 the mean 56.532 s TTFT included 49.752 s
+queue time, 6.676 s engine prefill time and 104 ms outside them.
+The 32K B16 queue includes earlier prompts and interleaved decode. The
+plugin's default inserts at most one decode after two successive prefill
+steps to serve already-started requests. Turning that off can stall a
+client for almost the duration of 15 further prompts. Leave it on.
+The audit took 0.09 agent h, estimated 0.12.
+
+### First-token sampling trial
+
+The optional `--device-prefill` needs the paired plugin capability
+`device_prefill_min_p`. The launcher keeps the CPU first-token path
+by default. The plugin snapshots per-row min-p in the same scheduled
+order as temperature and seed. Device sampling runs only for final
+prefill rows, with a draw indexed by absolute position end − 1.
+Each sampled row uses the B1 sampler, a separate resident policy,
+token and position buffer totaling 512 logical bytes, and shared CQ0
+scratch. The decode policy stays intact. The new path reads 128 bytes
+from one chip in place of 1 MiB of TP4 logits per row.
+
+Both GPQA and SWE set temperature 1, top-p 1 and min-p 0.005.
+Earlier runs on d398268 already apply min-p to the first token in
+vLLM's host MinPLogitsProcessor and pass it to device decode via
+async_decode.py. The stock plugin did not forward a first-token
+device min-p threshold, and therefore retained prefill on the host.
+At an estimated 8–12 ms saving per prompt, GPQA198 could save about
+1.6–2.4 seconds before overlap. The primary motivation is short TTFT.
+
+The launcher disallows combining the new mode with the stand-in,
+page-logit audit or device penalty history. Unsupported policies still
+select host sampling. A user seed selects position-indexed device RNG
+on eligible batches in auto mode. Host-only companions can still cause
+a switch to CPU RNG. For controlled CPU seed ownership use
+`--seeded-sampling-policy host` on every seeded batch, including decode.
+The 0.25 agent h estimate covers the paired trial. Staging, CPU control
+and implementation took 0.11 agent h. The plugin host-stub suite passed
+56 focused tests. Model checks passed 57 tests with device and vLLM
+imports blocked. Hardware qualification remains separate.

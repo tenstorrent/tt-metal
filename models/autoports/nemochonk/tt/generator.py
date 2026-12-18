@@ -36,6 +36,34 @@ def _vector(values, fill=0):
     return result
 
 
+class _FirstToken:
+    """One private policy and result buffer. Share the existing serialized sampler."""
+
+    def __init__(self, runtime):
+        self.runtime = runtime
+        self.tokens = runtime.zeros(1, 32, unsigned=True)
+        self.view = runtime.token_view(self.tokens)
+        self.positions = runtime.zeros(1, 32)
+        self.policy = runtime.zeros(1, 64, unsigned=True)
+        self.bindings = {}
+
+    def sample(self, logits, params, row, end):
+        # Only a final row requests a draw. The next decode samples at end.
+        single = SimpleNamespace(
+            **{name: [getattr(params, name)[row]] for name in ("seed", "temperature", "top_k", "top_p", "min_p")}
+        )
+        packed = pack(single)
+        self.runtime.put(self.policy, torch.from_numpy(packed.view("int32")).reshape(1, 64))
+        self.runtime.put(self.positions, _vector([end - 1], -1))
+        # Each prompt head (ordinary or packed) reuses its own logits tensor.
+        if id(logits) not in self.bindings:
+            self.bindings[id(logits)] = self.runtime.bind_sample(
+                logits, self.tokens, self.positions, 1, policy=self.policy
+            )
+        self.bindings[id(logits)]()
+        return self.view
+
+
 class Generator:
     """One engine with a fixed KV arena and recurrent lanes shared across buckets."""
 
@@ -90,6 +118,7 @@ class Generator:
         self.resident = None
         self.active = ()
         self.prefill_ready = False
+        self.first_token = None
         self.bindings = {}
 
     def allocate_kv_cache(self, pages, block_size):
@@ -170,6 +199,10 @@ class Generator:
             self.release_persistent_capture()
             raise
 
+    def enable_prefill_sampling(self):
+        if self.first_token is None:
+            self.first_token = _FirstToken(self.runtime)
+
     def _table(self, page_table, count, batch):
         if page_table.ndim != 2 or page_table.shape[0] < count:
             raise ValueError("Expected one page-table row per request")
@@ -178,9 +211,12 @@ class Generator:
         padded[:count, :width] = page_table[:count, :width]
         return padded
 
-    def prefill(self, chunks, starts, page_table, slots, kv_cache, final, *, history=None):
+    def prefill(self, chunks, starts, page_table, slots, kv_cache, final, *, history=None, sampling=None):
         self._check(kv_cache)
         count = len(chunks)
+        device = sampling is not None
+        if device and (self.first_token is None or sampling.min_p is None or len(sampling.min_p) != count):
+            raise ValueError("Device prefill needs per-row min_p and initialized first-token buffers")
         lanes = [self.lanes[i] for i in slots]
         table = self._table(page_table, count, count)
         ends = [s + len(c) for c, s in zip(chunks, starts)]
@@ -244,12 +280,19 @@ class Generator:
                     raise RuntimeError("A final prefill row requires last-token logits")
                 # Earlier copies overlap later prompts on CQ0. The final read
                 # fences the queue before any host tensor is inspected.
-                handles, events = self.read_decode_output(_Output(output, 1, False), async_read=any(final[i + 1 :]))
+                if device:
+                    output = self.first_token.sample(output, sampling, i, end)
+                handles, events = self.read_decode_output(_Output(output, 1, device), async_read=any(final[i + 1 :]))
                 results.append((i, handles, events))
         if not results:
             return None
         if count == 1:
-            return self.process_decode_output_host(results[0][1], False)
+            return self.process_decode_output_host(results[0][1], device)
+        if device:
+            ids = torch.zeros(count, 1, dtype=torch.long)
+            for i, handles, _ in results:
+                ids[i : i + 1] = self.process_decode_output_host(handles, True)
+            return ids
         logits = torch.zeros(count, 1, VOCAB, dtype=torch.float32)
         for i, handles, _ in results:
             logits[i : i + 1] = self.process_decode_output_host(handles, False)

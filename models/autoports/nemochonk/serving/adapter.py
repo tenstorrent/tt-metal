@@ -24,6 +24,7 @@ class NemoChonkForCausalLM:
         "supports_device_penalties": os.getenv("NEMO_DEVICE_PENALTIES") == "1",
         "host_resume_sampling_history": True,
         "device_sampler_full_vocab": True,
+        "device_prefill_min_p": os.getenv("NEMO_DEVICE_PREFILL") == "1",
     }
 
     # ModelRegistry probes the upstream text-generation protocol before the
@@ -138,8 +139,10 @@ class NemoChonkForCausalLM:
 
     def warmup_model_prefill(self, kv_cache, can_sample_on_device, enable_trace):
         self._check(kv_cache)
-        if enable_trace or can_sample_on_device:
-            raise ValueError("Use trace_mode and sample_on_device_mode decode_only")
+        if enable_trace or can_sample_on_device != self.model_capabilities["device_prefill_min_p"]:
+            raise ValueError("Prefill warmup must match the configured sampler and use decode-only traces")
+        if can_sample_on_device:
+            self.generator.enable_prefill_sampling()
         self.generator.warmup_prefill(kv_cache)
 
     def warmup_model_decode(self, kv_cache, max_batch_size, num_blocks, can_sample_on_device, enable_trace):
@@ -160,6 +163,7 @@ class NemoChonkForCausalLM:
         enable_trace,
         prefill_sampling_mask,
         empty_slots=None,
+        sampling_params=None,
     ):
         start = time.time_ns()
         self._check(kv_cache)
@@ -181,13 +185,19 @@ class NemoChonkForCausalLM:
         before = (prefix.reused, prefix.saved, prefix.skipped) if prefix else (0, 0, 0)
         retired = getattr(prefix, "retired", 0)
         extra = {"history": tokens} if prefix else {}
+        device = sampling_params is not None
+        if device:
+            if not self.model_capabilities["device_prefill_min_p"] or self.page_audit:
+                raise ValueError("First-token device sampling is disabled")
+            extra["sampling"] = sampling_params
         groups = getattr(self.generator, "packed_groups", 0)
         rows = getattr(self.generator, "packed_rows", 0)
         logits = self.generator.prefill(chunks, starts, page_table, slots, kv_cache, final, **extra)
+        expected = (batch, 1) if device else (batch, 1, self.vocab_size)
         if not any(final) and logits is None:
-            logits = torch.zeros((batch, 1, self.vocab_size))
-        if logits.shape != (batch, 1, self.vocab_size):
-            raise ValueError("Expected one row of last-token logits per request")
+            logits = torch.zeros(expected, dtype=torch.long if device else torch.float32)
+        if logits.shape != expected:
+            raise ValueError("Expected a last-token output per request")
         if self.page_audit:
             for i, valid in enumerate(final):
                 if valid:
@@ -199,6 +209,8 @@ class NemoChonkForCausalLM:
             )
             if getattr(prefix, "retired", 0) > retired:
                 counts["retired_pins"] = prefix.retired - retired
+        if any(final):
+            counts["device_first_tokens"] = sum(final) if device else 0
         packed_groups = getattr(self.generator, "packed_groups", 0) - groups
         if packed_groups:
             counts["packed_groups"] = packed_groups

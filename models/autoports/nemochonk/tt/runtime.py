@@ -35,8 +35,8 @@ class Runtime:
     def set_policy(self, packed):
         self.put(self.sampler.params, torch.from_numpy(packed.view("int32")).reshape(1, 64))
 
-    def bind_sample(self, logits, tokens, positions, batch):
-        return self.sampler.bind(logits, tokens, positions, batch)
+    def bind_sample(self, logits, tokens, positions, batch, *, policy=None):
+        return self.sampler.bind(logits, tokens, positions, batch, policy=policy)
 
     def capture(self, op):
         self.mesh.set_program_cache_misses_allowed(False)

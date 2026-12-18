@@ -22,6 +22,16 @@ ARCH = "NemoChonkForCausalLM"
 TARGET = f"models.autoports.nemochonk.serving.adapter:{ARCH}"
 
 
+def sampling_options(parser):
+    parser.add_argument("--device-prefill", action="store_true", help="Sample eligible first tokens on device")
+    parser.add_argument(
+        "--seeded-sampling-policy",
+        choices=("auto", "host"),
+        default="auto",
+        help="Force host RNG for every batch containing a seeded request",
+    )
+
+
 def options(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--path", type=Path, default=os.environ.get("NEMO_MODEL_PATH", DEFAULT_PATH))
@@ -35,6 +45,7 @@ def options(argv=None):
     parser.add_argument("--kv-tokens", type=int, help="shared token budget before plugin output reservation")
     parser.add_argument("--chunk", type=int, default=2048)
     ring_option(parser)
+    sampling_options(parser)
     prefix_features(parser, served=True)
     parser.add_argument("--no-prefix-prompt-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--audit-prefix-pages", type=Path, help="Write diagnostic KV ownership and final logit hashes")
@@ -77,6 +88,8 @@ def options(argv=None):
     args.prefix_prompt_only = bool(args.prefix_slots and not args.prefix_generated and not args.no_prefix_prompt_only)
     if args.prefix_retire and (args.users < 12 or not args.prefix_prompt_only):
         parser.error("Single-reader retirement requires 12 to 16 users and prompt-only snapshot caching")
+    if args.device_prefill and (args.standin or args.device_penalties or args.audit_prefix_pages):
+        parser.error("Device prefill requires the full model, host penalties and disabled logit auditing")
     if args.device_penalties and args.standin:
         parser.error("Device penalties require the full model")
     if args.prefix_slots and args.standin:
@@ -113,6 +126,7 @@ def command(args, directory):
         "NEMO_KV_TOKENS": str(args.kv_tokens),
         "NEMO_PACK_PREFILL": str(args.pack_prefill),
         "NEMO_PREFIX_SLOTS": str(args.prefix_slots),
+        "NEMO_DEVICE_PREFILL": str(int(args.device_prefill)),
         "NEMO_PREFIX_RETIRE": str(int(args.prefix_retire)),
         "NEMO_PREFIX_TAIL": str(int(args.prefix_tail)),
         "NEMO_PREFIX_PROMPT_ONLY": str(int(args.prefix_prompt_only)),
@@ -124,7 +138,8 @@ def command(args, directory):
     tt = {
         "trace_mode": "decode_only",
         "trace_region_size": args.trace_bytes,
-        "sample_on_device_mode": "decode_only",
+        "sample_on_device_mode": "all" if args.device_prefill else "decode_only",
+        "seeded_sampling_policy": args.seeded_sampling_policy,
         "enable_model_warmup": True,
         # Absolute prefill offsets can resume at any token, including inside a KV page.
         "prefill_chunk_alignment": 32 if args.prefix_slots else 0,

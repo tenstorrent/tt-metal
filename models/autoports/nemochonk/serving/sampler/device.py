@@ -114,7 +114,8 @@ class Sampler:
         ttnn.copy_host_to_device_tensor(host, self.params)
         self.host_params = policy
 
-    def bind(self, logits, tokens, positions, batch, *, dump=False):
+    def bind(self, logits, tokens, positions, batch, *, dump=False, policy=None):
+        params = self.params if policy is None else policy
         if not 1 <= batch <= 16 or any(x.layout != ttnn.ROW_MAJOR_LAYOUT for x in (logits, tokens, positions)):
             raise ValueError("Expected row-major buffers for 1 to 16 users")
         if (
@@ -150,7 +151,7 @@ class Sampler:
                 access.extend(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
                 extra_addrs.append(tensor.buffer_address())
         merge_ct = [batch]
-        for t in (tokens, positions, self.params):
+        for t in (tokens, positions, params):
             merge_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         work = self.scratch.buffer_address()
         size = 4096 * batch + 128 + 320 + (4096 * batch + 384 * (1 + dual) if enabled else 0)
@@ -181,7 +182,7 @@ class Sampler:
                         [
                             tokens.buffer_address(),
                             positions.buffer_address(),
-                            self.params.buffer_address(),
+                            params.buffer_address(),
                             work,
                             *sems,
                             *self.peers,
@@ -221,9 +222,7 @@ class Sampler:
             mesh_program[ttnn.MeshCoordinateRange(coord, coord)] = program
 
         def run():
-            ttnn.generic_op(
-                [logits, self.params, self.table, self.scratch, positions, tokens, *extra_buffers], mesh_program
-            )
+            ttnn.generic_op([logits, params, self.table, self.scratch, positions, tokens, *extra_buffers], mesh_program)
             return tokens
 
         return run

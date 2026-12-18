@@ -48,6 +48,29 @@ class TestDispatch(unittest.TestCase):
                         budget,
                     )
 
+    def test_prefill_sampling_policy(self):
+        for active in (False, True):
+            for policy in ("host", "auto"):
+                p = argparse.ArgumentParser()
+                settings(p, users=4, context=4096)
+                args = options(
+                    flags(p.parse_args(["--seeded-sampling-policy", policy] + (["--device-prefill"] if active else [])))
+                )
+                with TemporaryDirectory() as temp:
+                    env, argv = command(args, temp)
+                self.assertEqual(env["NEMO_DEVICE_PREFILL"], str(int(active)))
+                tt = json.loads(argv[argv.index("--additional-config") + 1])["tt"]
+                self.assertEqual(tt["sample_on_device_mode"], "all" if active else "decode_only")
+                self.assertEqual(tt["seeded_sampling_policy"], policy)
+        with patch("sys.stderr"):
+            for flags_in in (
+                ["--standin"],
+                ["--device-penalties"],
+                ["--dev-mode", "--audit-prefix-pages", "dummy", "--prefix-slots", "2"],
+            ):
+                with self.assertRaises(SystemExit):
+                    options(["--device-prefill", *flags_in])
+
     def test_automatic_trace_selection(self):
         p = argparse.ArgumentParser()
         settings(p, users=16, context=32896)

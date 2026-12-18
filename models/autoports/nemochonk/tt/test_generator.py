@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import torch
 
 from ..serving.adapter import NemoChonkForCausalLM
-from ..serving.sampler.reference import VOCAB
+from ..serving.sampler.reference import VOCAB, pick
 from ..serving.test_adapter import decode, prefill
 from .generator import Generator
 
@@ -16,6 +16,7 @@ class _Runtime:
     def __init__(self):
         self.writes = []
         self.logit_reads = []
+        self.first_draws = []
         self.traces = set()
 
     def zeros(self, rows, width, *, unsigned=False):
@@ -32,8 +33,15 @@ class _Runtime:
     def token_view(self, tokens):
         return tokens
 
-    def bind_sample(self, logits, tokens, positions, batch):
+    def bind_sample(self, logits, tokens, positions, batch, *, policy=None):
         def sample():
+            if policy is not None:
+                assert batch == 1
+                words = policy.numpy().view("uint32").reshape(16, 4).copy()
+                self.first_draws.append((words, int(positions[0, 0])))
+                tokens[0, :1] = pick(logits[:, 0], words, positions[0, :1])[:1]
+                positions[0, 0] += 1
+                return
             active = positions[0, :batch] >= 0
             tokens[0, :batch][active] = logits[active, 0, :32].argmax(-1).int()
             positions[0, :batch][active] += 1
@@ -121,7 +129,7 @@ class _Model:
         return run, logits
 
 
-def engine(n, context=96):
+def engine(n, context=96, *, first=False):
     runtime = _Runtime()
     backend = _Model(n)
     gen = Generator(
@@ -131,7 +139,8 @@ def engine(n, context=96):
     pages = (context + 31) // 32
     model = NemoChonkForCausalLM(gen, n, VOCAB)
     cache = model.allocate_kv_cache((pages * n + 1, 1, 32, 256), torch.bfloat16, 72)
-    model.warmup_model_prefill(cache, False, False)
+    model.model_capabilities = dict(model.model_capabilities, device_prefill_min_p=first)
+    model.warmup_model_prefill(cache, first, False)
     for capture in (False, True):
         model.warmup_model_decode(cache, n, pages, True, capture)
     runtime.writes.clear()
@@ -149,6 +158,74 @@ class GeneratorTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         torch.set_num_threads(cls.threads)
+
+    def test_first_tokens_are_final_only_and_invariant(self):
+        from unittest.mock import patch
+
+        prompt = torch.arange(24).reshape(3, 8)
+        user_seeds = [2**60 + 1, 123, 456]
+
+        def run(order, final):
+            model, gen, runtime, _ = engine(4, first=True)
+            policy_before = gen.policy.copy()
+            params = SimpleNamespace(
+                seed=[user_seeds[i] if f else None for i, f in zip(order, final)],
+                min_p=[[0.005, 0.2, 0.5][i] for i in order],
+                temperature=[1.0] * len(order),
+                top_k=[int(VOCAB)] * len(order),
+                top_p=[1.0] * len(order),
+            )
+
+            def request(starts, ends, mask, sampling):
+                n = len(order)
+                return model.prefill_forward(
+                    tokens=prompt[order],
+                    start_pos=[starts] * n,
+                    prompt_lens=[ends] * n,
+                    prefill_sampling_mask=mask,
+                    page_table=torch.tensor([[i + 1] for i in order]),
+                    kv_cache=model.cache,
+                    empty_slots=list(reversed(range(n))),
+                    sampling_params=sampling,
+                    enable_trace=False,
+                )
+
+            with patch("secrets.randbits", side_effect=AssertionError("unneeded RNG draw")):
+                seen = request(0, 3, [False] * len(order), params)
+                self.assertEqual(seen.tolist(), [[0]] * len(order))
+                self.assertEqual(runtime.first_draws, [])
+                out = request(3, 8, final, params)
+            self.assertEqual(runtime.logit_reads, [])
+            self.assertTrue((gen.policy == policy_before).all())
+            self.assertEqual(out.shape, (len(order), 1))
+            self.assertEqual([pos for _, pos in runtime.first_draws], [7] * sum(final))
+            self.assertEqual(
+                [int(words[0, 0]) for words, _ in runtime.first_draws],
+                [user_seeds[i] & 0xFFFFFFFF for i, f in zip(order, final) if f],
+            )
+            return out.flatten().tolist()
+
+        batched = run([0, 1, 2], [True, False, True])
+        self.assertEqual(batched[1], 0)
+        self.assertEqual([batched[2], batched[0]], run([2, 0], [True, True]))
+        self.assertEqual([batched[0]], run([0], [True]))
+
+    def test_first_token_host_fallback(self):
+        model, gen, runtime, _ = engine(2, first=True)
+        output = prefill(model, torch.arange(8)[None], torch.tensor([[1]]))
+        self.assertEqual(output.shape, (1, 1, VOCAB))
+        self.assertEqual(runtime.first_draws, [])
+        self.assertEqual(runtime.logit_reads, [False])
+        with self.assertRaisesRegex(ValueError, "per-row min_p"):
+            gen.prefill(
+                [torch.arange(8)],
+                [0],
+                torch.tensor([[1]]),
+                [0],
+                model.cache,
+                [True],
+                sampling=SimpleNamespace(min_p=None),
+            )
 
     def test_trace_ownership_and_page_only(self):
         model, gen, runtime, backend = engine(4)
