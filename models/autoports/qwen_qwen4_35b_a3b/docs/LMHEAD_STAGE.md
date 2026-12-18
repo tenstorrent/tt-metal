@@ -102,21 +102,23 @@ The sampler, heaps and merges use RISC-local stack arrays, not L1 CBs.
 - LM head per chip: 2048 × 124160 bfp8 = 64 × 3880 tiles × 1088 B = 270.2 MB.
 - At 512 GB/s that is **527.7 µs** (562.9 µs at a practical 480 GB/s). The mixer adds 4.7 MB (~9 µs).
 
-## Measured (p300, both chips, 1.35 GHz ticks, `ts_tensor` per-core stamps; perf log `logs/lmhead/final.log`)
+## Measured (p300, both chips, 1.35 GHz ticks, `ts_tensor` per-core stamps; `MODE=api`, `logs/lmhead/bound5.log`)
 
 | B | chip | mixer `hs` at LM cores | weight stream done (min / med / max) | eff. BW | last scan | merge done | remote recv | **token in DRAM** | vs 527.7 µs floor |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 | 0 | 85.5 | 253.8 / 549.0 / 577.4 | 468 GB/s | 593.2 | 601.1 | 602.7 | **606.8 µs** | **1.150x** (1.078x of 563) |
-| 1 | 1 | 98.5 | 267.9 / 566.5 / 582.4 | 464 GB/s | 592.2 | 601.4 | 605.3 | **609.6 µs** | 1.155x |
-| 32 | 0 | 91.0 | 738.3 / 1108.9 / 1200.5 | 225 GB/s | 1483.9 | | | **1690.4 µs** | 3.20x |
-| 32 | 1 | 97.6 | 1044.4 / 1150.9 / 1236.5 | 219 GB/s | 1667.0 | | | **1712.4 µs** | 3.25x |
+| 1 | 0 | 90.9 | 259.4 / 551.3 / 578.3 | 467 GB/s | 591.0 | 598.7 | 602.9 | **604.9 µs** | **1.146x** |
+| 1 | 1 | 100.7 | 270.3 / 567.8 / 583.8 | 463 GB/s | 593.5 | 602.6 | 604.2 | **606.5 µs** | 1.149x |
+| 16 | 0 | 87.0 | 365.1 / 555.0 / 576.3 | 469 GB/s | 595.3 | 628.1 | 629.9 | **632.5 µs** | 1.199x |
+| 32 | 0 | 96.3 | 484.6 / 609.4 / 653.8 | 413 GB/s | 724.0 | 757.0 | 759.2 | **762.3 µs** | 1.445x |
+| 32 | 1 | 101.3 | 492.6 / 640.7 / 657.2 | 411 GB/s | 679.2 | 709.7 | 748.3 | **751.7 µs** | 1.425x |
 
-The B=32 rows are from `logs/ple/faces.log` (`MODE=perf B=32`, 32 real hyper-state rows, fp32 hin). **Correction:**
-the earlier B=32 figure (704 µs, `logs/lmhead/final.log`) was measured in a process started with `B=1`, so rows
-1..31 of h were zero; zero rows make the top-32 scan nearly free. With 32 real rows the scan is the bottleneck and
-gates the stream (GATE=1). `MODE=api B=32` gives the same 1.72 ms (wall 1.75 ms); `MODE=api B=1` 609.0 / 607.0 µs.
+All with 32 (B) real hyper-state rows and fp32 hin. B=32 was **~1.70 ms** before the top-32 pruning below
+(`logs/ple/faces.log`); the earlier 704 µs B=32 figure (`logs/lmhead/final.log`) was measured in a process started
+with `B=1`, so rows 1..31 of h were zero, which makes the scan nearly free. Pruning steps at B=32 (chip 0):
+1.69 ms → 1.01 ms (bound board, `bound1.log`) → 0.80 ms (+ SFPU row maxima, `bound2.log`) → 0.76 ms (board on two
+RISCs, `bound3.log`). B=1 is unchanged (604.9 / 606.5 µs; it was 606.8 / 609.6).
 
-Untraced wall time per launch, including dispatch: 631 µs (B=1) and ~1.74 ms (B=32).
+Untraced wall time per launch, including dispatch: ~720 µs (B=1) and ~875 µs (B=32).
 
 **B=1 breakdown (chip 0).**
 - 0–24 µs: mixer input reads, then the gate. The mixer runs to 85 µs, hidden under the weight stream, which buffers
@@ -128,9 +130,22 @@ Untraced wall time per launch, including dispatch: 631 µs (B=1) and ~1.74 ms (B
 - +4 µs: sample and token write.
 - Summary: stream ≈ 553 µs, mixer/gate ≈ 24 µs, tail ≈ 30 µs.
 
-**B=32.** The BRISC scan of 32 rows × 1024 values per tile runs at ~2.5x the stream time, so the stream waits on
-free blocks; the last scan ends ~1.48–1.67 ms, then the 64-list merge (~30 µs) and the exchange (chip 0 waits for
-chip 1).
+**B=32 top-32 pruning** (exact: the final top-32 lists are bit-identical to the unpruned program; `MODE=api` checks
+this at B=32, 16 and 1 by running both programs on the same input).
+- **Bound board** (core (0,8), the NCRISC serves rows 0..15 and the BRISC rows 16..31 after their mixer work). Each
+  LM core posts, per row, the best key it has inserted so far (128 B NOC write after any scan that raised one) into
+  its slot of a 64 × 32 board. Any 32 slots are 32 distinct vocab entries, so the **32nd largest posted key** of row r
+  is a lower bound on row r's final 32nd-best key. The board recomputes it (quickselect over 64) and multicasts the
+  32 bounds to the LM rows when one grows (~13 multicasts per RISC per launch). The scan skips values `< bound`
+  (ties are kept, so the id tie-break is unchanged), and the merger starts its threshold at the bound. Posts only
+  grow; a lost or late post only weakens the bound; both sides clear their buffers before use.
+- **Row maxima on the TRISC** (B > 8): the logits tile is also packed to a private CB, unpacked straight to DEST
+  (`UnpackToDestFp32`), reduced with `sfpu_reduce<MAX, Float32, REDUCE_ROW>` (exact fp32), and packed to `cb_rm`.
+  The BRISC skips a row with one load when its max is ≤ the threshold. Off for B ≤ 8 (it cost B=1 ~6 µs of TRISC
+  time; the small-B scan is cheap anyway).
+- What is left at B=32 (chip 0): the stream ends at 610 / 654 µs (median / max; it is still held back on some cores,
+  mostly during the first ~100 µs before the first bound arrives: the heaps fill with early values), the slowest scan
+  ends at 724 µs, the merge of 64 unsorted lists takes ~30 µs, and chip 0 then waits for chip 1 (or the reverse).
 
 **History** (B=1): 979 µs (first version) → 896 (gate) → 712 (bank rows) → 696 (chunked reads) → 669 (stack merge,
 bank 0/4 rows) → 607 (bank 0 on NOC1).
@@ -163,14 +178,12 @@ the fp32 softmax of the device top-32:
 
 ## Limits / known gaps
 
-- **B=32 scan: ~1.1 ms over B=1 (main gap at B=32).**
-  - The BRISC scan of 32 rows × 1024 values per tile does not keep up with the stream (scalar compares, one RISC).
-  - Most promising fix: a per-row threshold filter on the TRISC/SFPU (compare the logits tile against each row's
-    current 32nd value, pack a 1-bit/row "any above" mask or the per-row tile max) so the BRISC only scans the few
-    rows that can change the list; also split the remaining scan over NCRISC + BRISC.
-  - The merge of 64 unsorted lists takes 45 µs.
-  - Fixes that were not done: split the scan across NCRISC/BRISC (the NCRISC is free once its reads are issued), or
-    sort lists for B ≤ 32 on otherwise idle cores; merge in two levels (8 lists per bank first).
+- **B=32: ~155 µs over B=1** (762 vs 605 µs).
+  - Early insertions before the first bound arrives (~100–150 µs into the stream). A faster first bound (post after
+    the first tile, board on more cores, or a host/previous-step seed is not valid: it must come from this step's
+    values) would cut most of the remaining scan lag.
+  - The merge of 64 unsorted 32-entry lists takes ~30 µs. Sorting the lists on the scan cores was tried and is much
+    slower (the heaps are full: ~300 µs). A two-level merge (8 lists per bank first) is the next step.
 - **Mixer cost before full-rate streaming.** ~24 µs of the B=1 time is the mixer input read plus the gate. Lifting it
   would need the mixer weights already in L1 or the LM reads to run at a lower NOC priority.
 - **Bank imbalance is placement-sensitive.** Bank 0 uses NOC1 by measurement (`RNB`), not by a model. A different

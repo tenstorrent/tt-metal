@@ -115,6 +115,20 @@ hub 88 µs; exchange done 90 µs; scalars multicast 99 µs (hub math ~9 µs, was
 1. **DRAM efficiency.** The weight stream ends at ~66 µs median / ~81 µs max for 13.4 MB + 4.7 MB state read
    (~250 GB/s); banks 0, 1 and 5 are the slow ones. The state shift is 9.4 MB of the 25 MB; a device-side ring index
    would remove the copy but changes the state format shared with prefill (kept as is, as asked).
+   Read-NOC / order sweep (`logs/ple/sweep.log`, B=32, chip 0 / chip 1 done; per-bank max of "weights done"):
+
+   | PLE_SE | RNB (banks read on NOC1) | weights done med / max | banks 0, 1, 5 vs rest | done |
+   |---|---|---|---|---|
+   | 1 (default) | 0 | 66 / 79 µs | 78, 79, 76 vs 66–72 | 113.2 / 111.9 µs |
+   | 0 | 0 | 46 / 65 µs | 65, 63, 58 vs 49–54 | 113.3 / 109.3 µs |
+   | 0 | 0, 1, 5 | 45 / 79 µs | 66, 79, 77 vs 48–54 | 116.2 / 114.8 µs |
+   | 1 | 0, 1, 5 | 67 / 92 µs | 88, 86, 92 vs 64–73 | 128.5 / 127.1 µs |
+
+   With the state read after the weights (`PLE_SE=0`) the weights alone stream at ~450 GB/s (median done 46 µs),
+   but the state read then ends at ~79 µs, so the program ends at the same time: the total of 25 MB moves at
+   ~310 GB/s either way, and banks 0, 1, 5 stay 10–15 µs behind. Moving banks 1 and 5 to NOC1 makes them slower. The
+   defaults stay (SE=1, bank 0 on NOC1). The next things to try are other reader rows for banks 0/1/5 (as for the LM
+   head's `BANKROWS`) and moving the state-shift writes (4.7 MB, overlapping the reads now) into the DRAM-idle tail.
 2. **Serial tail after the last weight tile (~35 µs).** Partial matmuls (~5 µs), leader hop, exchange (~2 µs), hub
    math (~9 µs), scalar multicast, worker tail (~14 µs of full-tile FPU/SFPU ops: these are element-wise over all
    1024 values, so faces-only does not apply there).
