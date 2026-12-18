@@ -118,6 +118,12 @@ class Harness:
         """pos {slot: length prefilled}: the decoder's serving interface (page table, positions with -1 for slots not
         in the step, incomplete-group raw indexer keys)."""
         d = self.dec
+        if os.environ.get("ACC_HANDOFF") == "all_active":  # debug: every slot active (no mask), positions per slot
+            d.write_page_table(self.st.page_table.copy())
+            d.write_positions([pos.get(s, 0) for s in range(32)])
+            for s, p in pos.items():
+                d.load_prefill_slot(s, p)
+            return
         d.write_page_table(self.st.page_table.copy())
         d.write_positions([pos.get(s, -1) for s in range(32)])
         for s, p in pos.items():
