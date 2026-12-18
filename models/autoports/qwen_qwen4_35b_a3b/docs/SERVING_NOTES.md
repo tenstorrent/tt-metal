@@ -7,7 +7,72 @@ Plugin file references below are `src/vllm_tt_plugin/<file>:<line>` in that chec
 
 ## 1. Stand-in serving on the P300 mesh
 
-STANDIN_RESULTS_PLACEHOLDER
+Stand-in: **Qwen/Qwen3-0.6B** (ungated) through the in-tree tt_transformers-compatible adapter
+`models/ttt_compat/tt/generator_vllm.py:QwenForCausalLM` (the QB2 adapters in `models/demos/*_qb2` hard-require a 1x4
+mesh, e.g. `llama31_8b_qb2/tt/decoder.py:34-44`; `models/tt_transformers` is empty in this tree and the plugin's built-in
+Qwen3 entry points there, so the class is selected with `TT_MODEL_CLASS_OVERRIDES`). Qwen3-8B (named for P300 in
+`ttt_compat/tt/model_config.py:3837`) was not used: its download ran at ~4 MB/s. The gated Llama checkpoints
+(vocab 128K, which would also exercise the device sampler) were not fetched: using the stored HF token was denied.
+
+Script: `tools/serving/standin_serve_and_bench.sh <model> <port> <users>` (server + client + clean stop in one
+`devjob.sh` job). Clients: `tools/serving/client_bench.py` (chat, stream, 128/128 timing, concurrency),
+`tools/serving/client_checks.py` (reasoning split, one tool call, prefix-cache reuse). Logs:
+`logs/serving_standin_qwen3_0.6b{,_host,_checks,_noreasoning}.log`.
+
+### Launch that worked (2026-12-18, plugin bad51ec, vLLM 0.32.0)
+```bash
+cd /home/vkovacevic/bringup-qwen4-p300/tt-metal && source python_env/bin/activate
+# inherited, never changed: TT_VISIBLE_DEVICES=0,1
+#   TT_MESH_GRAPH_DESC_PATH=$PWD/tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto
+export PYTHONPATH=$PWD HF_HOME=/home/vkovacevic/bringup-qwen4-p300/hf HF_HUB_OFFLINE=1
+export HF_MODEL=Qwen/Qwen3-0.6B                                    # ttt_compat reads weights from here
+export TT_CACHE_PATH=/home/vkovacevic/bringup-qwen4-p300/tt_cache_standin
+export MESH_DEVICE=P300                                            # plugin + ttt_compat -> (1,2) mesh
+export TT_METAL_TRACE_ALLOC_TRACKING=1
+export TT_MODEL_CLASS_OVERRIDES="TTQwen3ForCausalLM=models.ttt_compat.tt.generator_vllm:QwenForCausalLM"
+python -m vllm.entrypoints.openai.api_server --model Qwen/Qwen3-0.6B --host 127.0.0.1 --port 8712 \
+  --max-model-len 8192 --max-num-seqs 32 --block-size 64 --async-scheduling --enable-prefix-caching \
+  --additional-config '{"tt": {}}' \
+  --reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser hermes --enable-prompt-tokens-details
+```
+Log confirms: `Applied TT_MODEL_CLASS_OVERRIDES` (API server and EngineCore), `Automatic prefix caching is enabled`,
+`Chunked prefill enabled ... max_num_batched_tokens=2048`, fabric `FABRIC_1D` on 2 devices,
+`max_tokens_all_users=131072` -> 2080 blocks of 64 (133,120 tokens), `trace_mode=all`. Healthy 25 s after launch with
+warm caches (first launch: ~75 s incl. weight conversion). `sample_on_device_mode` must stay unset for this stand-in (6.1),
+so every step is host-sampled (full-logit readback).
+
+### Measured (1 user = warm, 3 reps; 128 prompt tokens, 128 output tokens, ignore_eos)
+| Check | Result |
+|---|---|
+| chat completion | OK; with `--reasoning-parser qwen3` reasoning and content are split (`finish_reason stop`) |
+| streamed completion | OK, 32 chunks for 32 tokens |
+| tool call (`hermes`, `tool_choice auto`) | OK: `get_weather({"city": "Paris"})`, `finish_reason tool_calls` |
+| prefix cache | 1207-token prompt repeated: `cached_tokens` 0 then 1152 (18 blocks of 64), identical greedy text |
+| 1 user, greedy | TTFT 14.4 ms; 100.2 tok/s/user (9.98 ms/token) |
+| 1 user, temperature 0.6, top_k 20 (host sampler) | TTFT 23.5 ms; 56.6 tok/s/user (17.7 ms/token): host top-k/top-p costs ~7.7 ms per step |
+| 4 users, greedy | 93.0 tok/s/user, 364 tok/s total, TTFT mean 42 ms |
+| 8 users, greedy | 87.9-91.8 tok/s/user, 672-699 tok/s total, TTFT mean 77-80 ms |
+| 32 users, greedy | 41.0 tok/s/user, 1218 tok/s total, TTFT mean 251 ms / max 340 ms |
+| plugin `tests/tt` (with reasoning parser) | 53 passed, 10 failed, 4 skipped: 1 test-config failure (`test_bad_words` needs `--tt-reasoning-token-budget` for a reasoning model) + an EngineCore crash (6.2) that failed the remaining 9 by connection error |
+| `test_structured_output_dp1`, `test_tt_penalties`, `test_host_only_params` without reasoning parser | 14 passed |
+| preemptions | 0 |
+
+These are stand-in numbers (0.6B, host sampling) and say nothing about Qwen4 speed; they show the stack, the
+P300 mesh, async scheduling, chunked prefill and prefix caching work end to end.
+
+### Proposed Qwen4 launch (not yet run: needs the adapter)
+```bash
+SNAP=/home/vkovacevic/bringup-qwen4-p300/hf/hub/models--Qwen--Qwen4-35B-A3B/snapshots/c93e56b88723044caa5fb44d752795e41f7a0cc8
+CFG=<model folder>/serve_config     # python tools/serving/make_served_config.py $SNAP $CFG (config.json + generation_config.json)
+export MESH_DEVICE=P300 TT_METAL_TRACE_ALLOC_TRACKING=1 \
+  TT_MODEL_CLASS_OVERRIDES="TTQwen4MoeForConditionalGeneration=models.autoports.qwen_qwen4_35b_a3b.tt.generator_vllm:<Class>"
+python -m vllm.entrypoints.openai.api_server --model $SNAP --hf-config-path $CFG --served-model-name Qwen/Qwen4-35B-A3B \
+  --tokenizer $SNAP --trust-remote-code --chat-template $SNAP/tokenizer-compat/chat_template.jinja \
+  --max-model-len <fits> --max-num-seqs 32 --block-size <model's> --max-num-batched-tokens 8192 \
+  --async-scheduling --enable-prefix-caching --enable-prompt-tokens-details \
+  --reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_coder \
+  --additional-config '{"tt": {"sample_on_device_mode": "all"}}'
+```
 
 ## 2. Interface checklist for the Qwen4 adapter (`tt/generator_vllm.py`)
 
@@ -70,10 +135,10 @@ Authority: plugin `docs/MODEL_INTERFACE.md`, `MODEL_SETUP.md`, `MODEL_EXECUTION.
 
 ### Methods (signatures as the plugin calls them)
 - `@classmethod initialize_vllm_model(hf_config, mesh_device, max_batch_size, max_seq_len=..., tt_data_parallel=1, optimizations=None) -> adapter`
-  (`loader.py`). `hf_config` is the `Qwen4ExpConfig` from `--hf-config-path`; weights must be read from
-  `hf_config._name_or_path`... note: with `--hf-config-path`, `_name_or_path` is the config dir, so read the checkpoint
-  path from an env var or from `vllm_config.model_config.model` (the adapter gets only `hf_config`; keep a model-folder
-  env var such as `QWEN4_CKPT_DIR`, defaulting to the HF snapshot).
+  (`loader.py`). `hf_config` is the `Qwen4ExpConfig` loaded from `--hf-config-path`, so `hf_config._name_or_path` is
+  the config dir, not the checkpoint (`get_config(self.hf_config_path or self.model, ...)`, `vllm/config/model.py:669`).
+  The factory receives no `vllm_config`: take the checkpoint dir from a model-folder env var (e.g. `QWEN4_CKPT_DIR`,
+  default the HF snapshot) and check it against `hf_config` (vocab 248320, 40 layers).
 - `@classmethod get_max_tokens_all_users(model_name, num_devices, tt_data_parallel, max_model_len, max_num_seqs) -> int`:
   the shared KV pool in tokens; default 131072 if absent. TT does not profile memory: size it from DRAM measured free
   after weights (README "max_model_len And KV Cache Capacity").
@@ -207,4 +272,42 @@ Probe: `tools/serving/probe_qwen4_vllm_config.py` (log `logs/serving_probe_qwen4
 - `reasoning_effort`: pass via `chat_template_kwargs` (`xhigh|high|low|off`, default high).
 
 ## 6. Known plugin defects / traps hit
-DEFECTS_PLACEHOLDER
+### 6.1 Stand-in adapter declares device sampling it cannot do on 1x2 (ttt_compat, model side)
+`QwenForCausalLM.model_capabilities["supports_sample_on_device"]=True` (class level), but on a (1,2) mesh the model
+creates no sampler when `padded_vocab/num_devices > TOPK_MAX_WIDTH` (64K; `ttt_compat/tt/model.py:276-289`,
+`models/common/sampling/tt_sampling.py:46`). With `sample_on_device_mode: all` the decode warmup fails:
+`AssertionError: ttnn_decode_forward got on_device_logits=True but no on-device sampling module exists`
+(`logs/serving_standin_qwen3_0.6b.log`). Workaround for the stand-in: leave `sample_on_device_mode` unset.
+**Consequence for Qwen4:** vocab 248320 is 124,160 per chip at TP2, also above the 64K `ttnn.topk` width, so the
+common multi-device sampler path does not apply; the Qwen4 sampler needs per-chip chunked top-k (two <=64K chunks
+per chip, then a 32-candidate merge) or a custom fused top-k. Keep class and instance capabilities consistent.
+
+### 6.2 Plugin: structured output + reasoning parser kills the engine
+With `--reasoning-parser qwen3`, `tests/tt/test_structured_output_dp1.py::test_dp1_full_capacity_mixes_structured_and_plain_requests`
+made the EngineCore die: `RuntimeError: sample-time grammar output is absent for TT batch request IDs: ['chatcmpl-...']`
+(`model_runner.py:3403-3409`, raised from `_finish_front_packed_sync_impl` `model_runner.py:3986`). The runner counts
+every scheduled request with structured-output params as needing a bitmask row (`model_runner.py:2724-2742`;
+decode: `structured_output.py:56-69`, `async_decode.py:1644-1650`), but vLLM sends no grammar row for a request whose
+reasoning has not ended. Without a reasoning parser the same tests pass (14/14). Qwen4 always reasons, so any request
+with `response_format` json/regex/choice or a `tool_choice` of `required`/named function (both are structured output)
+will crash the served engine. Fix candidates: in the plugin, leave rows without a grammar row unconstrained (only
+those in reasoning), with a regression test (plugin change: list it in REPORT.md); or keep eval harnesses on
+`tool_choice: auto`. Not fixed here.
+
+### 6.3 vLLM reads `generation_config.json` from `--hf-config-path`
+`ModelConfig.try_get_generation_config` uses `hf_config_path or model` (`vllm/config/model.py:1823-1831`). A config dir
+without `generation_config.json` silently drops the card defaults (temperature 1.0, top_p 0.95, top_k 20); unset top_k
+then means "all tokens" and every step goes to the host sampler. `make_served_config.py` copies the file.
+
+### 6.4 Other observations
+- Shutdown: on SIGINT the API server force-kills the EngineCore (`Process manager: force killing remaining processes`).
+  The device opened cleanly in the next jobs without a reset; `lsof /dev/tenstorrent/{0,1}` was empty afterwards.
+- `tests/conftest.py` imports vLLM (-> TT platform -> ttnn). To run `tests/tt` from a second process while the
+  server holds the chips, pass `--confcutdir=tests/tt` and skip `test_config.py`/`test_tile_size.py` (as the script does).
+- `test_bad_words` needs `--tt-reasoning-token-budget` for reasoning models (README "Testing"), otherwise content is
+  empty after 100 reasoning tokens.
+- HF downloads through xet stalled on this host ("connection struggling", concurrency 1); `HF_HUB_DISABLE_XET=1` worked
+  (~4 MB/s).
+- Plugin defects named in the vllm-serving skill (reverse-order replacement blocks on preemption resume; prefix caching
+  disabled for sliding-window configs or block table trimmed) were not hit: no preemption occurred, and Qwen4 has no
+  sliding window. Re-check after the first preemption with the real model.

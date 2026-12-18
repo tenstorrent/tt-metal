@@ -89,11 +89,11 @@ void kernel_main() {
                    s_h = get_semaphore(SEM_H);
     if constexpr (Role::hc) {
         cb_wait_front(cb_ss, 1);
-        send_tiles(cb_ss, 0, 1, lx, ly, j % 8, s_ss);
+        send_tiles(cb_ss, 0, 1, lx, ly, cb_ssr, j % 8, s_ss);
     }
     if constexpr (Role::leader) {
         cb_wait_front(cb_ssl, 1);
-        send_tiles(cb_ssl, 0, 1, hub_x, hub_y, j / 8, s_ss);
+        send_tiles(cb_ssl, 0, 1, hub_x, hub_y, cb_ssr, j / 8, s_ss);
     }
     if constexpr (Role::hub) {
         cb_wait_front(cb_r, 4);
@@ -101,11 +101,11 @@ void kernel_main() {
     }
     if constexpr (Role::hc) {
         cb_wait_front(cb_dp, 9);
-        send_tiles(cb_dp, 0, 9, lx, ly, (j % 8) * 9, s_dp);
+        send_tiles(cb_dp, 0, 9, lx, ly, cb_dpr, (j % 8) * 9, s_dp);
     }
     if constexpr (Role::leader) {
         cb_wait_front(cb_dl, 9);
-        send_tiles(cb_dl, 0, 9, hub_x, hub_y, (j / 8) * 9, s_dp);
+        send_tiles(cb_dl, 0, 9, hub_x, hub_y, cb_dpr, (j / 8) * 9, s_dp);
     }
     if constexpr (Role::hub) {
         cb_wait_front(cb_h, 8);

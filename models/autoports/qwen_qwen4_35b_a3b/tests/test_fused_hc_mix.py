@@ -153,13 +153,24 @@ def main():
         ttnn.generic_op(io, prog)
         ttnn.synchronize_device(md)
         t0 = time.time()
-        for _ in range(20):
+        for _ in range(int(os.environ.get("NREP", "20"))):
             ttnn.generic_op(io, prog)
         ttnn.synchronize_device(md)
         print(f"avg wall per program (untraced, incl. dispatch): {(time.time()-t0)/20*1e6:.1f} us")
         out = ttnn.to_torch(t_out, mesh_composer=ttnn.ConcatMeshToTensor(md, dim=0))
         inj = ttnn.to_torch(t_inj, mesh_composer=ttnn.ConcatMeshToTensor(md, dim=0))
-        dbg = ttnn.to_torch(t_dbg, mesh_composer=ttnn.ConcatMeshToTensor(md, dim=0))[:32].float()
+        dbg = ttnn.to_torch(t_dbg, mesh_composer=ttnn.ConcatMeshToTensor(md, dim=0)).float()
+        print(
+            "dbg shape",
+            dbg.shape,
+            "abs sum per dev",
+            dbg[:32].abs().sum(),
+            dbg[32:].abs().sum(),
+            "addr",
+            t_dbg.buffer_address(),
+            t_out.buffer_address(),
+        )
+        dbg = dbg[:32]
         T = 32
         xs = x.view(T, 4, 2048)
         rr = torch.rsqrt(xs.pow(2).mean(-1) + 1e-6)

@@ -1,0 +1,6 @@
+DeepSWE deepswe-short | model - | mode -
+resolved (infra failures counted as fail): 100.0% (3/3), 95% Wilson interval 43.9-100.0%  [finished 3/3]
+by language: python: 2/2; typescript: 1/1
+exit statuses: {'oracle-reference': 3}
+task wall seconds: median 11.9, max 36.2; model calls per task: [0, 0, 0]
+wall (this invocation): 36s

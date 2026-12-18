@@ -1,0 +1,14 @@
+{
+ "task_id": "psd-tools-blend-range-api",
+ "language": "python",
+ "started": "2026-12-18T05:18:14.247821+00:00",
+ "status": "pass",
+ "exit_status": "oracle-reference",
+ "container": "qwen4p300-psd-tools-blend-range-api-1d5886",
+ "agent_seconds": 0.8,
+ "reward": 1,
+ "exit_code": 0,
+ "timed_out": false,
+ "verifier_seconds": 11.0,
+ "wall_seconds": 11.9
+}

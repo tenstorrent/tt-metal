@@ -65,13 +65,22 @@ FORCE_INLINE void write_pages(uint32_t base, uint32_t cb, uint32_t slot0, uint32
     }
 }
 
-// Copy tiles [slot0, slot0+n) of cb on this core into the same cb on core (x,y) at tile slot dst_slot0, then
-// increment semaphore `sem` there by 1.
+// Copy tiles [slot0, slot0+n) of cb on this core into cb `dst_cb` on core (x,y) at tile slot dst_slot0, then
+// increment semaphore `sem` there by 1. CBs are one-shot and allocated at the same L1 address on every core, so
+// the local write pointer of dst_cb is its address on the destination core.
 FORCE_INLINE void send_tiles(
-    uint32_t cb, uint32_t slot0, uint32_t n, uint32_t x, uint32_t y, uint32_t dst_slot0, uint32_t sem_addr) {
+    uint32_t cb,
+    uint32_t slot0,
+    uint32_t n,
+    uint32_t x,
+    uint32_t y,
+    uint32_t dst_cb,
+    uint32_t dst_slot0,
+    uint32_t sem_addr) {
     const uint32_t tsz = get_tile_size(cb);
-    const uint32_t base = get_read_ptr(cb);
-    noc_async_write(base + slot0 * tsz, get_noc_addr(x, y, base + dst_slot0 * tsz), n * tsz);
+    const uint32_t src = get_read_ptr(cb) + slot0 * tsz;
+    const uint32_t dst = get_write_ptr(dst_cb) + dst_slot0 * tsz;
+    noc_async_write(src, get_noc_addr(x, y, dst), n * tsz);
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(x, y, sem_addr), 1);
 }

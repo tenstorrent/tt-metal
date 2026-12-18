@@ -1,0 +1,33 @@
+{
+ "cmd": "run",
+ "eval": "deepswe-short",
+ "tasks": null,
+ "base_url": "http://127.0.0.1:18106/v1",
+ "model": "Qwen/Qwen4-35B-A3B",
+ "out": "runs/validate_ds_short",
+ "mode": "tools",
+ "concurrency": 2,
+ "step_limit": 1000,
+ "agent_timeout": 0,
+ "command_timeout": 600,
+ "request_timeout": 3600,
+ "max_format_errors": 5,
+ "max_tokens": 262144,
+ "temperature": 1.0,
+ "top_p": 0.95,
+ "presence_penalty": 0.0,
+ "top_k": 20,
+ "min_p": 0.0,
+ "repetition_penalty": 1.0,
+ "reasoning_effort": "high",
+ "no_preserve_thinking": false,
+ "extra_body": null,
+ "retry_infra": false,
+ "keep_containers": false,
+ "oracle": null,
+ "started_utc": "2026-12-18T05:19:00.825884+00:00",
+ "task_ids": [
+  "anko-default-function-arguments",
+  "kombu-single-active-consumer-priority"
+ ]
+}

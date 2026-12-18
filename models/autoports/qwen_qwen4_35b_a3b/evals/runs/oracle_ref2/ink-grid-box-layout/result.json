@@ -1,0 +1,14 @@
+{
+ "task_id": "ink-grid-box-layout",
+ "language": "typescript",
+ "started": "2026-12-18T05:18:14.247636+00:00",
+ "status": "pass",
+ "exit_status": "oracle-reference",
+ "container": "qwen4p300-ink-grid-box-layout-fdf3a8",
+ "agent_seconds": 0.8,
+ "reward": 1,
+ "exit_code": 0,
+ "timed_out": false,
+ "verifier_seconds": 6.6,
+ "wall_seconds": 7.5
+}

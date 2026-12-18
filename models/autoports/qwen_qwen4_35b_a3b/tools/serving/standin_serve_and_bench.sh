@@ -45,6 +45,14 @@ if [ $ok == 1 ]; then
   curl -s "http://127.0.0.1:$PORT/v1/models"; echo
   python "$HERE/client_bench.py" --url "http://127.0.0.1:$PORT" --model "$MODEL" --users "$USERS" | sed 's/^/[bench] /'
   RC=${PIPESTATUS[0]}
+  if [ -n "${RUN_CHECKS:-}" ]; then
+    python "$HERE/client_checks.py" --url "http://127.0.0.1:$PORT" --model "$MODEL" | sed 's/^/[checks] /'
+    # plugin live-server smoke tests; --confcutdir keeps tests/conftest.py (imports vllm -> ttnn) out of this process
+    (cd /home/vkovacevic/bringup-qwen4-p300/vllm-tt-plugin && timeout 900 python -m pytest ${PYTEST_SELECT:-tests/tt} -q -p no:cacheprovider \
+       --confcutdir=tests/tt --deselect tests/tt/test_config.py --deselect tests/tt/test_tile_size.py \
+       --ignore=tests/tt/test_config.py --ignore=tests/tt/test_tile_size.py --ignore=tests/tt/spec \
+       --tt-server-url="http://127.0.0.1:$PORT" --tt-model-name="$MODEL" ${PYTEST_EXTRA:-} 2>&1 | tail -40 | sed 's/^/[pytest] /')
+  fi
   curl -s "http://127.0.0.1:$PORT/metrics" | grep -E "^vllm:(num_preemptions_total|prompt_tokens_total|generation_tokens_total|prefix_cache_(queries|hits)_total)" | sed 's/^/[metrics] /'
 fi
 echo "[standin] $(date -u +%FT%TZ) stopping server"

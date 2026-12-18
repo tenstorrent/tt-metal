@@ -1,0 +1,20 @@
+{
+ "cmd": "oracle",
+ "eval": "deepswe-short",
+ "tasks": "kombu-single-active-consumer-priority,ink-grid-box-layout,psd-tools-blend-range-api",
+ "out": "runs/oracle_ref2",
+ "which": "reference",
+ "concurrency": 3,
+ "keep_containers": false,
+ "retry_infra": false,
+ "oracle": "reference",
+ "agent_timeout": 0,
+ "model": "-",
+ "mode": "-",
+ "started_utc": "2026-12-18T05:18:14.246575+00:00",
+ "task_ids": [
+  "kombu-single-active-consumer-priority",
+  "ink-grid-box-layout",
+  "psd-tools-blend-range-api"
+ ]
+}

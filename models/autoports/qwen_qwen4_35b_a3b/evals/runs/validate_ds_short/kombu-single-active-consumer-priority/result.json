@@ -1,0 +1,15 @@
+{
+ "task_id": "kombu-single-active-consumer-priority",
+ "language": "python",
+ "started": "2026-12-18T05:19:00.826821+00:00",
+ "status": "pass",
+ "exit_status": "Submitted",
+ "container": "qwen4p300-kombu-single-active-consumer-priority-82fe7d",
+ "n_calls": 4,
+ "agent_seconds": 2.3,
+ "reward": 1,
+ "exit_code": 0,
+ "timed_out": false,
+ "verifier_seconds": 35.5,
+ "wall_seconds": 38.0
+}
