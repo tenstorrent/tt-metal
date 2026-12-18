@@ -664,16 +664,19 @@ void kernel_main() {
                 const uint32_t total = received && list[0] <= 160 ? list[0] : 0;
                 const uint32_t prefix = total ? list[161] : 0;
                 const uint32_t count = wave ? total - prefix : prefix;
-                cb_reserve_back(2, 1);
-                const uint32_t head = (get_write_ptr(2) + 63) & ~63u;
+                // Two groups per read fence. Each pair starts on an even slot, so it cannot wrap.
+                if (!(g & 1)) cb_reserve_back(2, 2);
+                const uint32_t head = ((get_write_ptr(2) + 63) & ~63u) + (g & 1) * (96 * STAGE_BYTES + 128);
                 *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(head) = count;
                 for (uint32_t j = 0; j < count; ++j) {
                     const uint32_t address = list[1 + j + (wave ? prefix : 0)];
                     const uint64_t src = bases[g / 2][address & 63u] + (address & ~63u);
                     noc_async_read<STAGE_BYTES>(src, head + 64 + j * STAGE_BYTES, STAGE_BYTES);
                 }
-                noc_async_read_barrier();
-                cb_push_back(2, 1);
+                if (g & 1) {
+                    noc_async_read_barrier();
+                    cb_push_back(2, 2);
+                }
             }
         }
     }
@@ -1744,9 +1747,9 @@ class EngramLookup:
                         )
                     )
                 if self.split_sender:
-                    # Two group slots, each aligned with room for count, payload and alignment.
+                    # Two pairs of group slots, each aligned with room for count, payload and alignment.
                     sender_set = _crs(send_cores[: len(dirs)])
-                    for index, size, depth in ((2, 96 * STAGE + 128, 2), (3, max_peers * 4 * 704 + 64, 1)):
+                    for index, size, depth in ((2, 96 * STAGE + 128, 4), (3, max_peers * 4 * 704 + 64, 1)):
                         cbs.append(
                             ttnn.CBDescriptor(
                                 total_size=size * depth,
