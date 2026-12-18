@@ -485,6 +485,16 @@ double act_cycles(const std::optional<ActKey>& key, uint32_t half) {
     return a + b * r;
 }
 
+uint32_t act_half_t16(const std::optional<ActKey>& key) {
+    if (!key.has_value()) {
+        return 0;
+    }
+    if (const uint32_t h = act_half(key, 16, 16); h != 0) {
+        return h;
+    }
+    return key->op == "SILU" && act_fast(*key) == 0 ? 16 : 0;  // (priced at act_ab's measured 16-row SILU stamp)
+}
+
 double act_tail_cycles(const std::optional<ActKey>& key, uint32_t tiles, uint32_t M, uint32_t th) {
     return tiles * act_cycles(key, act_half(key, M, th));
 }

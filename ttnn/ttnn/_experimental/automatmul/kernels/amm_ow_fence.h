@@ -46,6 +46,18 @@
 // same VC, so it has left this NIU before the read leaves, and the read's response arrives later still. The caller
 // guarantees that nothing writes those source bytes, or sends from them, until close() returns (1D: the out CB holds
 // the core's whole block and is never refilled in a run; BANDS / ROWS: the out CB is popped after close()).
+// NAT15 (DESIGN.md 2.75, §4 NAT8-2): AMM_OW_A64 (host: output pages whose bytes are not a multiple of 64, the [32, 16]
+// bf8 / bf4 tiles of 544 / 288 B). A Blackhole NoC read from DRAM needs its L1 address equal to its DRAM address modulo
+// 64 (NOC_DRAM_READ_ALIGNMENT_BYTES 64; the watcher's DebugSanitizeNocAlignment check). The DRAM pages are 64 B-aligned
+// (576 / 320 B stride) but the out CB's slots step by 544 / 288 B from a 64 B-aligned base, so `dst + bytes - 64` is 32
+// mod 64 while the slot's `src + bytes - 64` is 32 or 0 mod 64 by slot parity: on the odd slots the 64 B response
+// lands 32 B off, over the next slot's first 32 B, the bf8 / bf4 tile's shared exponents (Galaxy 292436: PCC 0.004,
+// die- and timing-dependent; QB2 292611 float32-in / bf4-out). With AMM_OW_A64 the read takes the last 64 B-aligned
+// 64 B of DRAM holding written bytes (dst + ((bytes - 1) & ~63): the write's tail and the page's padding, same bank,
+// door and VC, so the ordering argument above is unchanged) and lands on the last 64 B-aligned 64 B inside the source
+// slot (fence-early), or on finish()'s scratch rounded up to 64 B (inside the free CB space: every caller's scratch is
+// a slot boundary with at least one page, >= 128 B, before the CB's end). 32x32 tiles (multiples of 64 B) compile as
+// before.
 struct AmmOwFence {
     uint64_t last[8];  // per bank: the NoC address of the last 64 B of this core's last write to it
 #ifdef AMM_FENCE_EARLY
@@ -60,9 +72,16 @@ struct AmmOwFence {
     // a posted write of `bytes` (>= 64) from L1 `src` to `dst` (bank `bank`, built for noc_index) on static VC `v`
     FORCE_INLINE void write(uint32_t src, uint64_t dst, uint32_t bytes, uint32_t bank, uint32_t v) {
         noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(src, dst, bytes, noc_index, v);
+#ifdef AMM_OW_A64
+        last[bank] = dst + ((bytes - 1u) & ~63u);
+#ifdef AMM_FENCE_EARLY
+        land[bank] = ((src + bytes) & ~63u) - 64u;
+#endif
+#else
         last[bank] = dst + bytes - 64;
 #ifdef AMM_FENCE_EARLY
         land[bank] = src + bytes - 64;
+#endif
 #endif
         vc[bank] = static_cast<uint8_t>(v);
         mask |= 1u << bank;
@@ -71,7 +90,11 @@ struct AmmOwFence {
     // write() to it on the same VC (the caller writes the page's data to that bank first)
     FORCE_INLINE void write_keep_land(uint32_t src, uint64_t dst, uint32_t bytes, uint32_t bank, uint32_t v) {
         noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(src, dst, bytes, noc_index, v);
+#ifdef AMM_OW_A64
+        last[bank] = dst + ((bytes - 1u) & ~63u);
+#else
         last[bank] = dst + bytes - 64;
+#endif
         vc[bank] = static_cast<uint8_t>(v);
         mask |= 1u << bank;
     }
@@ -121,6 +144,9 @@ struct AmmOwFence {
 #endif
     // the completion: `scratch` is 64 B of free L1 (aligned to 64 B); the fence reads land there
     FORCE_INLINE void finish(uint32_t scratch) {
+#ifdef AMM_OW_A64
+        scratch = (scratch + 63u) & ~63u;  // NAT15: the landing 64 B-aligned, as the DRAM side
+#endif
         {
             AMM_OWZ("F_FLUSH");
             noc_async_posted_writes_flushed();

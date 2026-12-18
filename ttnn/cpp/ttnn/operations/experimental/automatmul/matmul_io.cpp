@@ -279,17 +279,8 @@ Tensor io_impl(
     // around it (ttnn's untilize of 32x16 tiles is wrong on Blackhole, NAT round 3)
     if (layout->tw != 32) {
         const auto t = a_in.tensor_spec().tile();
-        // exabox 292611 (QB2): transpose_a (its in0 transpose pass) and a float32 activation with a bfloat4_b output came
-        // out wrong with 32x16 weight tiles (PCC -0.005 / 0.009; every other combination right): refused (DESIGN 2.73)
-        if (transpose_a) {
-            refuse("transpose_a with a weight in 32x16 tiles is not supported (DESIGN 2.73)");
-        }
-        // exabox 292436 (Galaxy): bfloat8_b / bfloat4_b outputs in [32, 16] tiles (544 / 288 B pages) came out wrong
-        // or different from die to die on some calls (right on others, and on QB2): refused (DESIGN 2.73, §4 NAT8-2)
-        if (out_dt == DataType::BFLOAT8_B || out_dt == DataType::BFLOAT4_B) {
-            refuse("a bfloat8_b / bfloat4_b output with a weight in 32x16 tiles is not supported (DESIGN 2.73); use "
-                   "bfloat16 / float32");
-        }
+        // NAT15 (DESIGN.md 2.75): transpose_a (the in0 transpose pass's packer MOP, AMM_TR_TDIM) and bfloat8_b /
+        // bfloat4_b outputs in [32, 16] tiles (the fence's 64 B-aligned reads, AMM_OW_A64) are served (refused in 2.73)
         const MemoryConfig wmc =
             output.has_value() ? output->memory_config() : memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
         if (bias.has_value()) {

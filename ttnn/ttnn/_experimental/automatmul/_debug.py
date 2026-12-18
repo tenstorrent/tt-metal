@@ -49,6 +49,10 @@ ones this package applies (the ops' arguments):
   FENCE_EARLY=0|all   C++: 0: the 1D writer's flush-first fence of 22c9168b6ff (kernels and prices) instead of fence-early
                       (the default fences early in the 1D writer only); all: fence-early in the BANDS / ROWS writer too
                       (092b064748b; measured slower, exabox 287787) (DESIGN.md 2.41 "The fence's cost"; A / B only)
+  OW_A64=0            C++: [32, 16] bf8 / bf4 outputs without the fence's 64 B-aligned reads (AMM_OW_A64; NAT15, DESIGN.md
+                      2.75: the cause of section 4 NAT8-2; A / B only, wrong data)
+  TR_TDIM=0           C++: transpose_a with 32x16 weight tiles without the packer's tile-dimension reconfig (AMM_TR_TDIM;
+                      NAT15, DESIGN.md 2.75: the cause of section 4 NAT8-3; A / B only, wrong data)
   1D_ILTAIL=0         C++: the 1D il price without round 19's barrier tail (the laggards' share of each block past the
                       chain the next block pays; DESIGN.md 2.33 round 19; A / B only)
   1D_ILCF=0           C++: the 1D il price by the fluid il read and the request-level refine (1D_ILR) instead of ILCF2's
@@ -143,10 +147,11 @@ ones this package applies (the ops' arguments):
                       link or port of every sender's shard pages of a K block bounds the block's read; default off:
                       the shard core's port alone; its QB2 move measured slower prepared; DESIGN.md 2.56 R2D2, 2.60
                       R2D3, 2.62 R2D4; A / B only)
-  2D_I1VC=1|2         C++ program: the 2D strip readers' requests on per-door static VCs (AMM_IN1_VCMAP from
+  2D_I1VC=0|1|2|3|4   C++ program: the 2D strip readers' requests on per-door static VCs (AMM_IN1_VCMAP from
                       cost::door_vcs over the program's request routes: no request queues behind another door's
-                      unaccepted requests on a shared VC); 1 transposed programs, 2 every strip program; default off
-                      until its device A / B (DESIGN.md 2.67 R2D6)
+                      unaccepted requests on a shared VC). Default 4: transposed programs with an in-place weight;
+                      0 off, 1 every transposed program, 2 every strip program, 3 every in-place weight (A / B;
+                      DESIGN.md 2.67 R2D6)
   CMO=0               C++: the compute priced as before CMO (math only per subblock, no 1D partials handshake;
                       DESIGN.md 2.32): the old pick on any die (A / B only)
   2D_SIM=1            C++: the 2D estimate by the block simulation (simulate, its rho loop and clock solve) instead of
@@ -183,6 +188,14 @@ ones this package applies (the ops' arguments):
                       it (the race test must fail with it; never for use)
   GCB_KCB2=1          C++ (GCBFIX, DESIGN.md 2.64 "KCB"): the old spill pair pick (two GCB pages per partials pass),
                       which reads past the ring when a pair starts on its last page (the A/B test; never for use)
+  PIPE_SWAP=1         C++ (GCB3, DESIGN.md 2.74): the prefetcher_pipes program's RISCs swapped (activation reads on NoC0,
+                      the pipe consumer and output writer on NoC1): the race test's second arm
+  PIPE_PLANT=1        C++ (GCB3): the planted race: compute pops each weight block (its pipe entry handed back) before
+                      the unpacker reads it (unspilled blocks only; the race test must fail with it; never for use)
+  PIPE_STREAM=1       C++ (GCB4): mcast_in0 over pipes streams the activation (a two-block ring, every worker reads
+                      every block) at any size, as it does when M x K does not fit L1 (the test of that path)
+  PIPE_IN0W=n         C++ (GCB5, DESIGN.md 2.74): the pipe programs' activation reads in flight (gcb_in0 / pipe_in0
+                      IN0_WIN, 1..15; default 8): the A/B of the activation gather's NoC load against the stream
 (The hooks only the removed Python planner read, MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA,
 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP, MLP_*, XRD_ACCT / _*_DELAY / _DEPTH / _NSP / _DBG*, XRS_*, are refused as
 unknown since DESIGN.md §2.34.)
@@ -204,7 +217,9 @@ KNOWN = frozenset({"SP_FORCE", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "A
                    "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "2D_I1VC", "BANDS_GSND", "BANDS_GPROG", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_TRAOV", "2D_TRAOV", "2D_BLKMAX", "1D_BLKMAX", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY", "1D_SDOY", "CAL2",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
-                   "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "TINY2D", "TINY12D", "TINY_P", "TINY8_BFPW", "2D_DUTY", "BANDS_SWAP", "TINY_K"})
+                   "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
+                   "PIPE_STREAM", "PIPE_IN0W", "OW_A64", "TR_TDIM", "TINY2D", "TINY12D", "TINY_P", "TINY8_BFPW", "2D_DUTY",
+                   "BANDS_SWAP", "TINY_K"})
 
 
 def _check(names, where):
