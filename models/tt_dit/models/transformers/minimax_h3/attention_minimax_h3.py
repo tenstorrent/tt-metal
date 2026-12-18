@@ -136,10 +136,12 @@ class MiniMaxH3Attention(Module):
         norm_row_capacity: int | None = None,
         agmm_mode: AgmmMode | str | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
+        weight_dtype: ttnn.DataType = ttnn.bfloat16,
     ) -> None:
         """`dynamic_length` freezes every length-keyed choice at construction (one program per op for every
         length); `norm_row_capacity` (per-device rows) sizes the fused QK norms' program on that path, and
-        `agmm_mode` picks its all-gather matmul pins (`resolve_agmm_mode`)."""
+        `agmm_mode` picks its all-gather matmul pins (`resolve_agmm_mode`). `weight_dtype` is the dtype of the
+        to_qkv / to_out weights (e.g. `ttnn.bfloat8_b`, lossy)."""
         super().__init__()
 
         self.kv_gather_capacity = kv_gather_capacity
@@ -185,6 +187,7 @@ class MiniMaxH3Attention(Module):
             3 * self.inner_dim,
             chunks=3,
             bias=False,
+            dtype=weight_dtype,
             mesh_device=mesh_device,
             mesh_axis=self.tp_mesh_axis,
             fsdp_mesh_axis=fsdp_mesh_axis,
@@ -194,6 +197,7 @@ class MiniMaxH3Attention(Module):
             self.inner_dim,
             hidden_size,
             bias=False,
+            dtype=weight_dtype,
             mesh_device=mesh_device,
             mesh_axis=self.tp_mesh_axis,
             fsdp_mesh_axis=fsdp_mesh_axis,

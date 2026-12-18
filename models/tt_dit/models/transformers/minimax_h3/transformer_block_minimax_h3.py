@@ -88,11 +88,14 @@ class MiniMaxH3TransformerBlock(Module):
         agmm_mode: AgmmMode | str | None = None,
         ff1_output_dtype: ttnn.DataType | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
+        linear_weight_dtype: ttnn.DataType | None = None,
     ) -> None:
         """`dynamic_length` freezes the ff1 / ff2 blockings and the one-hot gathers' blocking at construction, so
         no per-block program depends on the length; `norm_row_capacity` (per-device rows) sizes the fused norms, and
         `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`). `ff1_output_dtype` is the dtype of the
-        feed-forward's ff1 -> ff2 intermediate (None: bfloat16)."""
+        feed-forward's ff1 -> ff2 intermediate (None: bfloat16). `linear_weight_dtype` (e.g. `ttnn.bfloat8_b`,
+        lossy) is the dtype of the to_qkv / to_out / ff1 / ff2 weights (None: bfloat16); the norms and the adaLN
+        projection keep theirs."""
         super().__init__()
 
         self.use_persistent_ccl_buffers = use_persistent_ccl_buffers
@@ -145,6 +148,7 @@ class MiniMaxH3TransformerBlock(Module):
             norm_row_capacity=norm_row_capacity,
             agmm_mode=agmm_mode,
             vsa_config=vsa_config,
+            weight_dtype=linear_weight_dtype or ttnn.bfloat16,
         )
         self.norm2 = DistributedRMSNorm(
             embedding_dim=hidden_size,
@@ -197,6 +201,8 @@ class MiniMaxH3TransformerBlock(Module):
             ff1_compute_kernel_config=ff1_compute_kernel_config,
             ff2_compute_kernel_config=self.mm_compute_kernel_config,
             ff1_output_dtype=ff1_output_dtype,
+            ff1_dtype=linear_weight_dtype or ttnn.bfloat16,
+            ff2_dtype=linear_weight_dtype or ttnn.bfloat16,
         )
         self.adaln_proj = ColParallelLinear(
             time_embed_dim,

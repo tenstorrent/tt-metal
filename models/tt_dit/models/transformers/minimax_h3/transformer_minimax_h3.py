@@ -232,11 +232,13 @@ class MiniMaxH3Transformer3DModel(Module):
         ff1_output_dtype: ttnn.DataType | None = None,
         # VSA: when set, bind a geometry's pre-pass with `set_vsa_prepass` and feed the sequence in its tile order.
         vsa_config: MiniMaxH3VSAConfig | None = None,
+        linear_weight_dtype: ttnn.DataType | None = None,
     ) -> None:
         """`dynamic_length`: every length-keyed program choice is frozen at construction and the fused norms
         are sized for `kv_gather_capacity / sp` rows per device. Defaults to the legacy, length-keyed behaviour.
         `agmm_mode` picks that path's all-gather matmul pins (`resolve_agmm_mode`). `ff1_output_dtype` is the
-        blocks' feed-forward intermediate dtype (None: bfloat16)."""
+        blocks' feed-forward intermediate dtype (None: bfloat16). `linear_weight_dtype` is the blocks' to_qkv /
+        to_out / ff1 / ff2 weight dtype (None: bfloat16); every other weight keeps its own."""
         super().__init__()
 
         self.hidden_size = hidden_size
@@ -346,6 +348,7 @@ class MiniMaxH3Transformer3DModel(Module):
                     agmm_mode=agmm_mode,
                     ff1_output_dtype=ff1_output_dtype,
                     vsa_config=vsa_config,
+                    linear_weight_dtype=linear_weight_dtype,
                 )
                 for _ in range(num_layers)
             ]

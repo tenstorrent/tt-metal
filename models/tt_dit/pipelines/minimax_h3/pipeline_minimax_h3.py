@@ -305,6 +305,26 @@ def _resolve_dit_fsdp(preset: Mapping, *, dit_fsdp: bool | None, task: str, dyna
     return False, "default"
 
 
+_DIT_WEIGHT_DTYPE_ENV = "MINIMAX_H3_DIT_WEIGHT_DTYPE"
+_FF1_OUTPUT_DTYPE_ENV = "MINIMAX_H3_FF1_OUTPUT_DTYPE"
+# Cache-key spelling of each DiT linear weight dtype (`cache.model_cache_dir`'s `dtype`).
+_CACHE_DTYPE_KEYS = {ttnn.bfloat16: "bf16", ttnn.bfloat8_b: "bf8", ttnn.bfloat4_b: "bf4"}
+
+
+def _resolve_dtype_knob(value: ttnn.DataType | None, env: str) -> tuple[ttnn.DataType | None, str]:
+    """kwarg > `env` (a ttnn dtype name, e.g. `bfloat8_b`) > None. Returns (dtype, source) for the construction
+    log. The low-precision knobs are lossy, so both default off."""
+    if value is not None:
+        return value, "kwarg"
+    raw = os.environ.get(env)
+    if not raw:
+        return None, "default"
+    dtype = getattr(ttnn, raw, None)
+    if not isinstance(dtype, ttnn.DataType):
+        raise ValueError(f"{env} must be a ttnn dtype name such as 'bfloat8_b', got {raw!r}")
+    return dtype, f"from {env}"
+
+
 def _resolve_encoder_dynamic_length(
     requested: bool | None, preset: Mapping, *, dynamic_length: bool, task: str
 ) -> bool:
@@ -914,6 +934,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         precompute_adaln_modulation: bool = True,
         ff1_output_dtype: ttnn.DataType | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
+        dit_weight_dtype: ttnn.DataType | None = None,
     ) -> None:
         """`dynamic_length` serves every packed length up to `max_sequence_length` with one program set per
         length class (eager only). It is the 4x8 presets' default on both architectures; `_resolve_denoise_path` has
@@ -921,7 +942,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         `agmm_mode` (`accurate` / `balanced`; kwarg > MINIMAX_H3_AGMM_MODE > `balanced`) picks that path's
         all-gather matmul pins. `precompute_adaln_modulation` projects every step's adaLN tables once at the start of a
         denoise instead of once a step; `trace_denoise` configs always project once a step. `ff1_output_dtype`
-        (e.g. `ttnn.bfloat8_b`, lossy) is the DiT feed-forward's ff1 -> ff2 intermediate dtype (None: bfloat16).
+        (e.g. `ttnn.bfloat8_b`, lossy; kwarg > MINIMAX_H3_FF1_OUTPUT_DTYPE > None) is the DiT feed-forward's
+        ff1 -> ff2 intermediate dtype (None: bfloat16). `dit_weight_dtype` (e.g. `ttnn.bfloat8_b`, lossy; kwarg >
+        MINIMAX_H3_DIT_WEIGHT_DTYPE > None) is the dtype of the DiT blocks' to_qkv / to_out / ff1 / ff2 weights
+        (None: bfloat16); it caches apart from the bf16 weights.
 
         `encoder_dynamic_length` does the same for the prompt encoder; None turns it on with `dynamic_length` where
         the mesh preset enables it (the Blackhole 4x8 and 4x32), for t2va/fl2va only.
@@ -970,13 +994,21 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             )
         self.agmm_mode = resolve_agmm_mode(agmm_mode)
         self.precompute_adaln_modulation = precompute_adaln_modulation
-        self.ff1_output_dtype = ff1_output_dtype
+        self.ff1_output_dtype, ff1_source = _resolve_dtype_knob(ff1_output_dtype, _FF1_OUTPUT_DTYPE_ENV)
+        self.dit_weight_dtype, weight_source = _resolve_dtype_knob(dit_weight_dtype, _DIT_WEIGHT_DTYPE_ENV)
+        if self.dit_weight_dtype not in (None, *_CACHE_DTYPE_KEYS):
+            raise ValueError(f"dit_weight_dtype must be one of {list(_CACHE_DTYPE_KEYS)}, got {self.dit_weight_dtype}")
         self.dit_fsdp, fsdp_source = _resolve_dit_fsdp(
             preset, dit_fsdp=dit_fsdp, task=task, dynamic_length=self.dynamic_length
         )
         source = f" (from {_DYNAMIC_LENGTH_ENV})" if path.dynamic_from_env else ""
         fsdp = "on" if self.dit_fsdp else "off"
         self._host_log(f"denoise path: {path.name}{source}; dit_fsdp: {fsdp} ({fsdp_source})")
+        if self.dit_weight_dtype is not None or self.ff1_output_dtype is not None:
+            self._host_log(
+                f"low precision: DiT linear weights {self.dit_weight_dtype} ({weight_source}), "
+                f"ff1 output {self.ff1_output_dtype} ({ff1_source})"
+            )
         vae_mode = residency_preset.vae_residency_mode if vae_residency_mode is None else vae_residency_mode
         _check_vae_residency_mode(vae_mode)
         self.vae_residency_mode = vae_mode if coresident else "keep"
@@ -1245,6 +1277,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         agmm_mode: AgmmMode | str | None = None,
         precompute_adaln_modulation: bool = True,
         ff1_output_dtype: ttnn.DataType | None = None,
+        dit_weight_dtype: ttnn.DataType | None = None,
         **subclass_kwargs,
     ) -> "MiniMaxH3Pipeline":
         """`task="t2va"` serves both t2va and fl2va; `task="ref2va"` loads `transformer_ref/`.
@@ -1260,8 +1293,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         (MINIMAX_H3_DIT_FSDP=0|1 > kwarg > preset) is on by default for dynamic-length ref2va, see `_resolve_dit_fsdp`.
         `agmm_mode` (`accurate` / `balanced`; kwarg > MINIMAX_H3_AGMM_MODE > `balanced`) picks the dynamic-length
         path's all-gather matmul pins. `precompute_adaln_modulation` (default on) projects the adaLN tables once a
-        denoise instead of once a step; `trace_denoise` configs always project once a step. `ff1_output_dtype`: see
-        `__init__`.
+        denoise instead of once a step; `trace_denoise` configs always project once a step. `ff1_output_dtype` and
+        `dit_weight_dtype` (the lossy low-precision knobs, off by default): see `__init__`.
         """
         weights_dir = resolve_weights_dir(*cls._base_partitions(task), weights_dir=weights_dir)
         return cls(
@@ -1294,6 +1327,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             agmm_mode=agmm_mode,
             precompute_adaln_modulation=precompute_adaln_modulation,
             ff1_output_dtype=ff1_output_dtype,
+            dit_weight_dtype=dit_weight_dtype,
             **subclass_kwargs,
         )
 
@@ -1773,6 +1807,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             agmm_mode=self.agmm_mode,
             ff1_output_dtype=self.ff1_output_dtype,
             vsa_config=self.vsa_config,
+            linear_weight_dtype=self.dit_weight_dtype,
         )
 
     @property
@@ -2027,6 +2062,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             "parallel_config": self.dit_parallel_config,
             "mesh_shape": tuple(self.mesh_device.shape),
             "mesh_device": self.mesh_device,
+            # The linear weights' dtype keys the cache, so a low-precision DiT never loads the bf16 entry.
+            "dtype": _CACHE_DTYPE_KEYS[self.dit_weight_dtype or ttnn.bfloat16],
             "get_torch_state_dict": lambda: self._read_safetensors(self.transformer_subfolder),
         }
 
