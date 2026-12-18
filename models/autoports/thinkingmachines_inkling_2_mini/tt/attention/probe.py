@@ -158,7 +158,12 @@ def check(
     last_position=False,
     final_page_start=False,
     physical_kv=False,
+    float_attn=False,
 ):
+    if float_attn:
+        if not all((fixed, paired, fp16_kv, precise_history, float_ring, low_rel, low_gate, low_wo, poly_exp)):
+            raise ValueError("Precision control requires paired scaled half inputs, full history and all low terms")
+        extra = (*extra, "INK_FLOAT_ATTN")
     g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, map_location="cpu")
     w = checkpoint.layer(g["layer"], experts=None)
     full = "attn.k_sconv.static_w" in w
@@ -233,7 +238,10 @@ def check(
         logical, total = edge.physical_table(pages, n_pages)
         print("physical KV pages", logical.unique().numel(), flush=True)
     table = upload(logical, ttnn.int32)
-    kv = upload([paged_kv(g, r, prefix, pages, n_pages, fp16_kv, paired) for r in range(4)], layout=ttnn.TILE_LAYOUT)
+    kv = upload(
+        [paged_kv(g, r, prefix, pages, n_pages, fp16_kv, paired, float_attn=float_attn) for r in range(4)],
+        layout=ttnn.TILE_LAYOUT,
+    )
     compact = kv
     if physical_kv:
         kv = spread.expand(mesh, compact, n_pages, total, int(pages[0, 0]))
@@ -290,7 +298,7 @@ def check(
         if not active:
             continue
         result = values[:, start : start + count, rows, :width].permute(2, 0, 1, 3).reshape(active, -1)
-        if fp16_kv and not paired and name in ("q", "k", "v"):
+        if fp16_kv and (not paired or float_attn) and name in ("q", "k", "v"):
             result = decode_half(result)
         expected = g[name][tokens].reshape(active, -1)
         relative = ((result - expected).norm() / expected.norm()).item()
@@ -311,12 +319,17 @@ def check(
         torch.testing.assert_close(cached[:, physical, :4, p % 128], values[:, 12:16, u], atol=0, rtol=0)
         if paired:
             high, low = cached[:, physical, :, p % 128].split(4, dim=1)
+            if float_attn:
+                high, low = decode_half(high), decode_half(low)
             assert (low.abs() <= high.abs() * 2.0**-8).all()
             assert torch.count_nonzero(low) > 0
             for h, kind in ((0, "k"), (2, "v")):
                 both = (high + low)[:, h : h + 2].reshape(-1)
                 target = g[kind][p].flatten()
-                assert (both - target).norm() / target.norm() < 0.015
+                pair_err = (both - target).norm() / target.norm()
+                if float_attn:
+                    print("paired half", kind, p, float(pair_err), flush=True)
+                assert pair_err < 0.015
         if contiguous and u + 3 < active and tokens[u + 3] // 128 == p // 128:
             # Validate each resident slot using its final writer.
             continue
@@ -633,6 +646,7 @@ def main():
     p.add_argument("--low-gate", action="store_true")
     p.add_argument("--fp16-kv", action="store_true")
     p.add_argument("--low-rel", action="store_true")
+    p.add_argument("--float-attn", action="store_true")
     p.add_argument("--paired", action="store_true")
     p.add_argument("--precise-history", action="store_true")
     p.add_argument("--float-ring", action="store_true")
@@ -640,6 +654,10 @@ def main():
     p.add_argument("--chunk", action="store_true")
     p.add_argument("--coverage", action="store_true")
     args = p.parse_args()
+    if args.float_attn and (
+        args.determinism or args.latency or args.stream_latency or args.tagged_latency or args.long_latency
+    ):
+        p.error("--float-attn requires coverage, timing, chunk or a single step")
     if args.physical_kv and not (args.stream_latency or args.long_latency or args.tagged_latency):
         p.error("--physical-kv requires --stream-latency, --long-latency or --tagged-latency")
     if (args.stream_latency or args.tagged_latency) and (
@@ -715,6 +733,7 @@ def main():
                         fp16_kv=args.fp16_kv,
                         low_rel=args.low_rel,
                         paired=args.paired,
+                        float_attn=args.float_attn,
                         precise_history=args.precise_history,
                         float_ring=args.float_ring,
                         extra=extra,
@@ -740,6 +759,7 @@ def main():
                         fp16_kv=args.fp16_kv,
                         low_rel=args.low_rel,
                         paired=args.paired,
+                        float_attn=args.float_attn,
                         precise_history=args.precise_history,
                         float_ring=args.float_ring,
                         extra=extra,
@@ -768,6 +788,7 @@ def main():
                         fp16_kv=args.fp16_kv,
                         low_rel=args.low_rel,
                         paired=args.paired,
+                        float_attn=args.float_attn,
                         precise_history=args.precise_history,
                         float_ring=args.float_ring,
                         extra=extra,
@@ -796,6 +817,7 @@ def main():
                         fp16_kv=args.fp16_kv,
                         low_rel=args.low_rel,
                         paired=args.paired,
+                        float_attn=args.float_attn,
                         precise_history=args.precise_history,
                         float_ring=args.float_ring,
                         extra=extra,
@@ -821,6 +843,7 @@ def main():
                 fp16_kv=args.fp16_kv,
                 low_rel=args.low_rel,
                 paired=args.paired,
+                float_attn=args.float_attn,
                 precise_history=args.precise_history,
                 float_ring=args.float_ring,
                 extra=extra,
@@ -844,6 +867,7 @@ def main():
                 fp16_kv=args.fp16_kv,
                 low_rel=args.low_rel,
                 paired=args.paired,
+                float_attn=args.float_attn,
                 precise_history=args.precise_history,
                 float_ring=args.float_ring,
                 extra=extra,

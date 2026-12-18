@@ -59,5 +59,24 @@ inline void half_store(uint16_t* dst, Vec v) {
     }
     __riscv_vse16_v_u16m2(dst, half, lanes);
 }
+#ifdef INK_FLOAT_ATTN
+// Encode a signed residual at the same power-of-two scale. Rounding
+// before the split gives E5M10 + E5M10 on the left and E5M9 + E5M9
+// on the right. A masked probability stays zero in both halves.
+template <bool Right, bool Probability = false>
+inline void store_half_pair(uint16_t* high, uint16_t* low, Vec x) {
+    if constexpr (Probability) {
+        x = mul(x, splat(1u << (prob_shift - qkv_shift)));
+    }
+    half_store<Right>(high, x);
+    auto words = __riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(high, lanes), lanes);
+    auto mag = __riscv_vand_vx_u32m4(words, 0x7fff, lanes);
+    auto bits = __riscv_vadd_vx_u32m4(__riscv_vsll_vx_u32m4(mag, 13, lanes), (127 - 15 - qkv_shift) << 23, lanes);
+    bits = __riscv_vmerge_vxm_u32m4(bits, 0, __riscv_vmseq_vx_u32m4_b8(mag, 0, lanes), lanes);
+    auto sign = __riscv_vsll_vx_u32m4(__riscv_vand_vx_u32m4(words, 0x8000, lanes), 16, lanes);
+    auto rounded = __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vor_vv_u32m4(bits, sign, lanes));
+    half_store<Right>(low, sub(x, rounded));
+}
+#endif
 }  // namespace ink::attn
 #endif

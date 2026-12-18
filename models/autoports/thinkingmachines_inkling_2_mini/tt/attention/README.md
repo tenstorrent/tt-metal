@@ -342,3 +342,20 @@ The `probe --tagged-latency --physical-kv` diagnostic compares the normal B1 dec
 |---|---:|---:|---|
 | Two outstanding DMA pages | .10 | .04 | Eight offline DMA builds passed. A CPU simulation checked ordinary and burst tile orders, both rotation choices, 64 workers, either starting slot and every length from 2 to 256 pages per worker. |
 | Initial and relative stripes | .15 | .08 | CPU simulation of the C++ retile matched 71,516,160 mask and bias positions. Offline unpack, math and RVV pack builds passed, including packed prompts and FP32 history. |
+
+### Paired half precision control
+
+Only use `INK_FLOAT_ATTN` or `float_attn=True` on paired visits. Narrow and wide calls sharing a cache must use the same encoding. The control requires the following settings in standalone probes and keeps SFPU exponentiation off.
+
+```
+--fixed --fp16-kv --paired --float-attn --precise-history --float-ring --low-rel --low-gate --low-wo --poly-exp
+```
+
+This uses the original paired allocation. Encode high and signed residuals using E5M10 on Q and probabilities, E5M9 on K and V. The four products accumulate in a single FP32 destination before release. Input scaling and subnormal cutoffs are the same as in the one-term scaled half format. Carry the complete FP32 gate through the two existing 16-bit transfers. RVV computes the softmax with a degree-eight exponential and corrects the low part of ln(2) in the residual. Both gate and convolution normalization remain FP32. The paired relative query and final two BF16 WO terms keep their existing format.
+
+The independent `half_probe --rounded-rhs --blocks` diagnostic compares products with K equal to 8 and 32 against FP32 on exactly the uploaded values. It reports ordinary and transposed products for each of the four operand pairs. Original identity and subnormal checks still run.
+
+| Attempt | Estimated h | Actual h | Result |
+|---|---:|---:|---|
+| Precision control and per-eight probe | .25 | .08 | Offline compute and DMA builds passed including RVV spill checks. CPU paired cache reconstruction had 1.56e-7 to 1.63e-7 relative error on short visits 0, 5 and 22. Dual BF16 output rounding alone contributed 2.44e-6 to 2.46e-6. Hardware measurements pending. |
+| BF16 context narrowing, cf0381d4da4 | .01 | .003 | Every high and low word matched CPU BF16 on all four chips across 73,728 signed values each for the explicit conversion and `INK_CONTEXT_RNE`. |

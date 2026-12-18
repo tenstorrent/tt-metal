@@ -54,6 +54,7 @@ def run(
     split_pages=False,
     fresh=False,
     bias_tiles=False,
+    float_attn=False,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -85,6 +86,13 @@ def run(
         raise ValueError((x.shape, out.shape, rows))
     if pages.shape[-1] % 8 or pages.shape[-1] * 128 < start + valid_rows:
         raise ValueError(pages.shape)
+    if float_attn:
+        if sfpu_exp or not all(
+            (fixed, paired, fp16_kv, precise_history, float_ring, low_rel, low_gate, low_wo is not None, poly_exp)
+        ):
+            raise ValueError(
+                "Precision control requires paired scaled half inputs, FP32 history, all low terms and RVV exp"
+            )
     if paired and (not fixed or not fp16_kv or sfpu_cast or sfpu_shift or sfpu_masked):
         raise ValueError("Paired QK/PV requires fixed FP16-KV mode without SFPU shifting, casting or masked pages")
     if fused_exp and not resident:
@@ -186,6 +194,7 @@ def run(
             split_pages=split_pages,
             fresh=fresh,
             bias_tiles=bias_tiles,
+            float_attn=float_attn,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
@@ -216,6 +225,7 @@ def run(
             + ([("INKLING_LOW_WO", "1")] if low_wo is not None else [])
             + ([("INKLING_LOW_GATE", "1")] if low_gate else [])
             + ([("INK_LOW_REL", "1")] if low_rel else [])
+            + ([("INK_FLOAT_ATTN", "1")] if float_attn else [])
             + ([("INK_PAIRED_ATTN", "1")] if paired else [])
             + ([("INKLING_FP16_KV", "1")] if fp16_kv else [])
             + ([("INK_PRECISE_HISTORY", "1")] if precise_history else [])

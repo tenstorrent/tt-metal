@@ -107,7 +107,7 @@ def decode_half(storage):
     return storage.bfloat16().view(torch.float16).float() / 512
 
 
-def paged_kv(golden, rank, positions, pages, n_pages, fp16_kv=False, paired=False):
+def paged_kv(golden, rank, positions, pages, n_pages, fp16_kv=False, paired=False, *, float_attn=False):
     # Poison unallocated rows to detect leakage past the causal boundary.
     kv = torch.full((n_pages, 8 if paired else 4, 128, 128), torch.nan, dtype=torch.bfloat16)
     for i, pos in enumerate(positions):
@@ -116,7 +116,13 @@ def paged_kv(golden, rank, positions, pages, n_pages, fp16_kv=False, paired=Fals
             end = min(pos, start + 128)
             for group, name in ((0, "k"), (2, "v")):
                 x = golden[name][start:end, rank * 2 : rank * 2 + 2].transpose(0, 1)
-                if paired:
+                if float_attn:
+                    assert paired and fp16_kv
+                    high = half_rhs(x)
+                    low = half_rhs(x - high.float() / 512)
+                    kv[physical, group : group + 2, : end - start] = high.view(torch.bfloat16)
+                    kv[physical, group + 4 : group + 6, : end - start] = low.view(torch.bfloat16)
+                elif paired:
                     high = x.bfloat16()
                     kv[physical, group : group + 2, : end - start] = high
                     kv[physical, group + 4 : group + 6, : end - start] = x - high.float()

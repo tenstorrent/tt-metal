@@ -51,6 +51,7 @@ def launch(
     split_pages=False,
     fresh=False,
     bias_tiles=False,
+    float_attn=False,
 ):
     if packed and not (dynamic and fixed and start == 0 and valid <= 2048):
         raise ValueError("Packed prompts require dynamic fixed-order attention")
@@ -132,6 +133,8 @@ def launch(
             flags.append(("INKLING_SFPU_SHIFT", "1"))
         if low_rel:
             flags.append(("INK_LOW_REL", "1"))
+        if float_attn:
+            flags.append(("INK_FLOAT_ATTN", "1"))
         if paired:
             flags.append(("INK_PAIRED_ATTN", "1"))
         if sfpu_exp:

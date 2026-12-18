@@ -3,6 +3,15 @@
 #pragma once
 #include <cstdint>
 
+#ifdef INK_FLOAT_ATTN
+#if !defined(INK_PAIRED_ATTN) || !defined(INKLING_FP16_KV) || !defined(INK_FLOAT_RING) ||   \
+    !defined(INK_PRECISE_HISTORY) || !defined(INK_LOW_REL) || !defined(INKLING_LOW_GATE) || \
+    !defined(INKLING_LOW_WO) || !defined(INKLING_FIXED_SPLITS) || !defined(INKLING_POLY_EXP)
+#error \
+    "The precision control needs paired operands, full history, the gate and projection remainders and fixed polynomial softmax"
+#endif
+#endif
+
 namespace ink::attn {
 constexpr uint32_t workers = 72;
 constexpr uint32_t max_users = 16;

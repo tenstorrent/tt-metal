@@ -27,8 +27,27 @@ def samples():
             yield tuple(torch.randn(32, 32, generator=g) * scale for _ in range(2))
 
 
-def run(mesh, rounded_rhs):
+def blocks():
+    # Isolate a single group of eight products from the accumulation
+    # across groups. Test both normal and signed residual operands.
+    gen = torch.Generator().manual_seed(73)
+    for k in (8, 32):
+        for _ in range(4):
+            a, b = torch.randn(2, 32, 32, generator=gen) * 512
+            a[:, k:] = 0
+            ah = a.half().float()
+            bh = half_rhs(b / 512).float()
+            al = (a - ah).masked_fill((a - ah).abs() < 2**-14, 0).half().float()
+            bl = half_rhs((b - bh) / 512).float()
+            yield (ah, bh), (al, bh), (ah, bl), (al, bl)
+
+
+def run(mesh, rounded_rhs, per_block=False):
     cases = list(samples())
+    offset = len(cases)
+    if per_block:
+        for terms in blocks():
+            cases.extend(terms)
     coords, cores = workers(len(cases))
     x = torch.stack([torch.stack(pair) for pair in cases]).half()
     if rounded_rhs:
@@ -86,6 +105,24 @@ def run(mesh, rounded_rhs):
             bf_relative.item(),
             flush=True,
         )
+        if per_block:
+            for index, k in enumerate((8, 32)):
+                group = slice(offset + 16 * index, offset + 16 * index + 16)
+                ref = expected[group].reshape(4, 4, 2, 32, 32)
+                y = got[group].reshape_as(ref)
+                dims = (0, 3, 4)
+                scale = torch.linalg.vector_norm(ref, dim=dims)
+                diff = torch.linalg.vector_norm(y - ref, dim=dims) / scale
+                gain = ((y - ref) * ref).sum(dim=dims) / scale.square()
+                print(
+                    "group",
+                    k,
+                    "relative QK and PV by operand pair",
+                    diff.tolist(),
+                    "gain minus one",
+                    gain.tolist(),
+                    flush=True,
+                )
         assert torch.isfinite(got).all()
         assert got[:4][~normal].count_nonzero() == 0
         assert error[:4][normal].max() == 0
@@ -95,11 +132,14 @@ def run(mesh, rounded_rhs):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounded-rhs", action="store_true")
+    parser.add_argument("--blocks", action="store_true")
     args = parser.parse_args()
+    if args.blocks and not args.rounded_rhs:
+        parser.error("--blocks requires --rounded-rhs")
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024)
     try:
-        run(mesh, args.rounded_rhs)
+        run(mesh, args.rounded_rhs, args.blocks)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

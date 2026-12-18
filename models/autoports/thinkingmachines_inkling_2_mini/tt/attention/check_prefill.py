@@ -77,6 +77,7 @@ def check(
     last_position=False,
     tail=False,
     physical_kv=False,
+    float_attn=False,
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
     full = visit % 6 == 5
@@ -130,7 +131,9 @@ def check(
         controls[0, -2:] = torch.tensor([measured_start, valid])
     table = upload(mesh, controls, ttnn.int32)
     kv = upload(
-        mesh, [paged_kv(g, r, [start], page_ids, n_pages, fp16_kv, paired) for r in range(4)], layout=ttnn.TILE_LAYOUT
+        mesh,
+        [paged_kv(g, r, [start], page_ids, n_pages, fp16_kv, paired, float_attn=float_attn) for r in range(4)],
+        layout=ttnn.TILE_LAYOUT,
     )
     compact = kv
     if physical_kv:
@@ -165,6 +168,7 @@ def check(
             fp16_kv=fp16_kv,
             low_rel=low_rel,
             paired=paired,
+            float_attn=float_attn,
             precise_history=precise_history,
             dense=dense,
             sfpu_exp=sfpu_exp,
@@ -268,6 +272,8 @@ def check(
             v = cached[:, physical, first : first + 2, pos % 128].reshape(-1)
             if paired:
                 kv_low = cached[:, physical, first + 4 : first + 6, pos % 128].reshape(-1)
+                if float_attn:
+                    v, kv_low = decode_half(v), decode_half(kv_low)
                 assert (kv_low.abs() <= v.abs() * 2.0**-8).all()
                 assert torch.count_nonzero(kv_low) > 0
                 v = v + kv_low
@@ -342,6 +348,7 @@ def main():
     parser.add_argument("--low-gate", action="store_true")
     parser.add_argument("--fp16-kv", action="store_true")
     parser.add_argument("--low-rel", action="store_true")
+    parser.add_argument("--float-attn", action="store_true")
     parser.add_argument("--paired", action="store_true")
     parser.add_argument("--precise-history", action="store_true")
     parser.add_argument("--float-ring", action="store_true")
@@ -420,6 +427,7 @@ def main():
                     fp16_kv=args.fp16_kv,
                     low_rel=args.low_rel,
                     paired=args.paired,
+                    float_attn=args.float_attn,
                     precise_history=args.precise_history,
                     float_ring=args.float_ring,
                 )
@@ -486,6 +494,7 @@ def main():
                             fp16_kv=args.fp16_kv,
                             low_rel=args.low_rel,
                             paired=args.paired,
+                            float_attn=args.float_attn,
                             precise_history=args.precise_history,
                             float_ring=args.float_ring,
                             last_position=True,
@@ -510,6 +519,7 @@ def main():
                         fp16_kv=args.fp16_kv,
                         low_rel=args.low_rel,
                         paired=args.paired,
+                        float_attn=args.float_attn,
                         precise_history=args.precise_history,
                         float_ring=args.float_ring,
                     )

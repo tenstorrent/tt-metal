@@ -147,6 +147,13 @@ inline void accumulate(PartialSet& state, const float* current, unsigned first_h
 
 // For decode the lower two faces are free. The wide path instead uses
 // another four output tiles because it already fills all 32 rows.
+#ifdef INK_FLOAT_ATTN
+inline Vec reconstruct_gate(Vec high, const uint16_t* low) {
+    auto bottom = __riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(low, lanes), lanes);
+    auto bits = __riscv_vor_vv_u32m4(__riscv_vreinterpret_v_f32m4_u32m4(high), bottom, lanes);
+    return __riscv_vreinterpret_v_u32m4_f32m4(bits);
+}
+#endif
 inline void store_context(uint16_t* dst, Vec y, unsigned low_offset) {
 #ifdef INK_CONTEXT_RNE
     auto high = __riscv_vnclipu_wx_u16m2(__riscv_vreinterpret_v_f32m4_u32m4(y), 16, __RISCV_VXRM_RNE, lanes);
@@ -258,7 +265,9 @@ inline void combine(
             }
             auto finish = [&](Vec value, unsigned k) {
                 auto g = bf16_load(input.gates[u] + k);
-#ifdef INKLING_LOW_GATE
+#ifdef INK_FLOAT_ATTN
+                g = reconstruct_gate(g, input.low_gate[u % gate_slots] + k);
+#elif defined(INKLING_LOW_GATE)
                 g = add(g, bf16_load(input.low_gate[u % gate_slots] + k));
 #endif
                 store_context(out + offset(u, k), mul(mul(value, inv), g), 512);
@@ -276,7 +285,9 @@ inline void combine(
                 acc = madd(read(rows[i].y + j), read(rows[i].maximum), acc);
             }
             auto g = bf16_load(input.gates[u] + j);
-#ifdef INKLING_LOW_GATE
+#ifdef INK_FLOAT_ATTN
+            g = reconstruct_gate(g, input.low_gate[u % gate_slots] + j);
+#elif defined(INKLING_LOW_GATE)
             g = add(g, bf16_load(input.low_gate[u % gate_slots] + j));
 #endif
             store_context(out + offset(u, j), mul(mul(acc, inv), g), 512);

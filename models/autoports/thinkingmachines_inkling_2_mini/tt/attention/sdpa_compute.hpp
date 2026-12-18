@@ -19,7 +19,7 @@ template <unsigned A, unsigned B, unsigned Out, unsigned K, bool Transpose>
 inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles = false) {
     DataflowBuffer b(B), out(Out);
     matmul_block_init(A, B, Transpose, 4, 1, K);
-#if defined(INKLING_FP16_KV) && !defined(INK_PAIRED_ATTN)
+#if defined(INKLING_FP16_KV) && (!defined(INK_PAIRED_ATTN) || defined(INK_FLOAT_ATTN))
     if constexpr (K == 4) {
         half_inputs();
     } else
@@ -47,9 +47,10 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
     }
 #ifdef INK_PAIRED_ATTN
     if constexpr (K == 4) {
-        // BF16 A and B each have a second tile group. Keep the same FP32
+        // A and B each have a second tile group. Keep the same FP32
         // destination across high×high, low×high, high×low. Release each
         // 16-tile group individually for the 48-page resident alias.
+        // The half control also includes low×low before releasing DST.
         for (unsigned k = 0; k < 4; ++k) {
             matmul_block(A, B, 4 + k, k * 4, 0, Transpose, 4, 1, 4);
         }
@@ -58,6 +59,11 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
         for (unsigned k = 0; k < 4; ++k) {
             matmul_block(A, B, k, k * 4, 0, Transpose, 4, 1, 4);
         }
+#ifdef INK_FLOAT_ATTN
+        for (unsigned k = 0; k < 4; ++k) {
+            matmul_block(A, B, 4 + k, k * 4, 0, Transpose, 4, 1, 4);
+        }
+#endif
     }
 #endif
     tile_regs_commit();

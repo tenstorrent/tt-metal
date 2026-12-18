@@ -411,11 +411,15 @@ inline void combine_ordered(
             }
 #endif
             auto g = gate(read(input.gate[j / 32] + tile_offset(i, (j % 32) / 16)));
+#ifndef INK_FLOAT_ATTN
             bf16_store(state.gates + j, g);
             auto hi = bf16_load(state.gates + j);
 #ifdef INKLING_LOW_GATE
             bf16_store(state.low_gate + j, sub(g, hi));
             hi = add(hi, bf16_load(state.low_gate + j));
+#endif
+#else
+            auto hi = g;
 #endif
             store_context(out + offset(i, j), mul(mul(acc, inv), hi), 4096);
         }

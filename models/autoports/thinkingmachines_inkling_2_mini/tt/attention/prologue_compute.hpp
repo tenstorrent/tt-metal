@@ -3,14 +3,14 @@
 #pragma once
 #include "../kernels/residual.hpp"
 #include "shape.hpp"
-#if defined(INKLING_FP16_KV) && !defined(INK_PAIRED_ATTN)
+#if defined(INKLING_FP16_KV) && (!defined(INK_PAIRED_ATTN) || defined(INK_FLOAT_ATTN))
 #include "half.hpp"
 #endif
 
 namespace ink::attn {
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 using namespace ink::rv;
-#if !defined(INKLING_FP16_KV) || defined(INK_PAIRED_ATTN)
+#if !defined(INKLING_FP16_KV) || (defined(INK_PAIRED_ATTN) && !defined(INK_FLOAT_ATTN))
 constexpr float qk_scale = 0.08838834764831845f;
 #endif
 // The ring carries only three raw projected rows. It never enters
@@ -51,7 +51,7 @@ inline Vec load_history(const HistoryElement* src) {
 }
 inline Vec context_inverse(Vec den) {
     auto inv = reciprocal(den);
-#if defined(INKLING_FP16_KV) && !defined(INK_PAIRED_ATTN)
+#if defined(INKLING_FP16_KV) && (!defined(INK_PAIRED_ATTN) || defined(INK_FLOAT_ATTN))
     inv = mul(inv, splat(pv_scale));
 #endif
     return inv;
@@ -63,7 +63,9 @@ inline void store_pair(uint16_t* high, uint16_t* low, Vec x) {
 }
 #endif
 inline void store_probability(uint16_t* dst, Vec p) {
-#ifdef INK_PAIRED_ATTN
+#ifdef INK_FLOAT_ATTN
+    store_half_pair<false, true>(dst, dst + 4096, p);
+#elif defined(INK_PAIRED_ATTN)
     store_pair(dst, dst + 4096, p);
 #elif defined(INKLING_FP16_KV)
     half_store<false, true>(dst, p);
@@ -89,7 +91,9 @@ inline void store_page_probability(
     store_probability(dst, p);
 }
 inline void store_query(uint16_t* dst, Vec q) {
-#ifdef INK_PAIRED_ATTN
+#ifdef INK_FLOAT_ATTN
+    store_half_pair<false>(dst, dst + 4096, q);
+#elif defined(INK_PAIRED_ATTN)
     store_pair(dst, dst + 4096, q);
 #elif defined(INKLING_FP16_KV)
     half_store<false>(dst, q);
@@ -107,11 +111,23 @@ inline Vec attention_exp(Vec x) {
     auto rounded = madd(x, splat(1.44269504089f), shift);
     auto r = madd(sub(rounded, shift), splat(-0.69314718056f), x);
     auto exponent = __riscv_vsll_vx_u32m4(__riscv_vreinterpret_v_f32m4_u32m4(rounded), 23, lanes);
+#ifdef INK_FLOAT_ATTN
+    // Correct the difference between ln(2) and its FP32 rounding.
+    // The Taylor remainder on [-ln(2)/2,ln(2)/2] is below 3e-10.
+    r = madd(sub(rounded, shift), splat(1.904654299957768e-9f), r);
+    auto p = madd(r, splat(1.f / 40320), splat(1.f / 5040));
+    p = madd(p, r, splat(1.f / 720));
+    p = madd(p, r, splat(1.f / 120));
+    p = madd(p, r, splat(1.f / 24));
+    p = madd(p, r, splat(1.f / 6));
+    p = madd(p, r, splat(0.5f));
+#else
     // Degree-five Chebyshev interpolant on [-ln(2)/2,ln(2)/2], with
     // constant and linear terms fixed to one to make exp(0) exact.
     Vec p = madd(r, splat(0.00836915f), splat(0.04191751f));
     p = madd(p, r, splat(0.16666505f));
     p = madd(p, r, splat(0.49998869f));
+#endif
     p = madd(p, r, splat(1.f));
     p = madd(p, r, splat(1.f));
     return __riscv_vreinterpret_v_u32m4_f32m4(
@@ -136,10 +152,17 @@ inline void transform(Inputs& a, Output& result, unsigned i, unsigned worker, bo
     if (worker >= 16) {
         for (unsigned j = 0; j < width; j += lanes) {
             auto g = gate(read(a.x[i] + j));
+#ifdef INK_FLOAT_ATTN
+            // Carry the full gate bits over the two existing NoC reads.
+            auto bits = __riscv_vreinterpret_v_f32m4_u32m4(g);
+            __riscv_vse16_v_u16m2(result.y[i] + j, __riscv_vnsrl_wx_u16m2(bits, 16, lanes), lanes);
+            __riscv_vse16_v_u16m2(result.gate_low[i] + j, __riscv_vnsrl_wx_u16m2(bits, 0, lanes), lanes);
+#else
             bf16_store(result.y[i] + j, g);
 #ifdef INKLING_LOW_GATE
             // Gate owners have no convolution history. Reuse that row for the low term.
             bf16_store(result.gate_low[i] + j, sub(g, bf16_load(result.y[i] + j)));
+#endif
 #endif
         }
         return;
@@ -192,7 +215,15 @@ inline void transform(Inputs& a, Output& result, unsigned i, unsigned worker, bo
         auto y = mul(read(a.x[i] + j), gain);
 #ifdef INK_PAIRED_ATTN
         if (!relative) {
+#ifdef INK_FLOAT_ATTN
+            if (worker >= 12) {
+                store_half_pair<true>(result.y[i] + j, result.low[i] + j, y);
+            } else {
+                store_half_pair<false>(result.y[i] + j, result.low[i] + j, y);
+            }
+#else
             store_pair(result.y[i] + j, result.low[i] + j, y);
+#endif
             continue;
         }
 #elif defined(INKLING_FP16_KV)
