@@ -10,6 +10,7 @@
 #include <memory>
 #include <map>
 #include "tt_metal/fabric/fabric_host_utils.hpp"
+#include "tt_metal/fabric/inter_domain_mesh.hpp"
 #include "tt_metal/fabric/fabric_tensix_builder.hpp"
 #include "tt_metal/fabric/packet_header_types.hpp"
 
@@ -26,6 +27,7 @@ namespace tt::tt_fabric {
 // Forward declarations
 class ControlPlane;
 class FabricBuilderContext;
+struct PacketHeaderConfig;
 
 /**
  * FabricContext
@@ -115,11 +117,21 @@ public:
         TT_FATAL(is_2D_routing_enabled(), "Cannot query 2D route buffer size in 1D routing mode");
         return routing_2d_buffer_size_;
     }
+    // What picks the run's packet header type (visit_packet_header_type).
+    PacketHeaderConfig get_packet_header_config() const;
 
     // Configuration-wide kernel defines. Exact 2D mesh shape is runtime routing metadata; express
     // capacity is enabled for all local kernels when any locally bound mesh uses express routing.
     // Returns empty map if routing mode is undefined.
     std::map<std::string, std::string> get_fabric_kernel_defines(const ControlPlane& control_plane) const;
+
+    // inter-domain only
+    const InterDomainMesh& get_inter_domain_mesh() const {
+        TT_FATAL(inter_domain_mesh_.has_value(), "no inter-domain mesh: inter-domain is off");
+        return *inter_domain_mesh_;
+    }
+    // Once the control plane's routing plane count is set: VC2-only links beyond it carry nothing
+    void keep_vc2_links_on_planes();
 
     // ============ Builder Context Access ============
     // For build-time operations (config selection, per-device state, router addresses)
@@ -185,6 +197,8 @@ private:
     uint32_t routing_2d_buffer_size_ = 0;      // Valid only in 2D mode
 
     uint16_t routing_mode_ = 0;  // ROUTING_MODE_UNDEFINED by default
+
+    std::optional<InterDomainMesh> inter_domain_mesh_;
 
     // Builder context (lazy init on first access)
     mutable std::once_flag builder_context_init_flag_;

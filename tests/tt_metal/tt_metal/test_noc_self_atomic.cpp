@@ -36,7 +36,7 @@ protected:
     static constexpr uint32_t iterations{100};
     const std::string kernel_path_noc = "tests/tt_metal/tt_metal/test_kernels/dataflow/noc_self_atomic.cpp";
     const std::string kernel_path_amo32 = "tests/tt_metal/tt_metal/test_kernels/dataflow/dm_amo32.cpp";
-    const std::string kernel_path_cas32 = "tests/tt_metal/tt_metal/test_kernels/dataflow/dm_cas32.cpp";
+    const std::string kernel_path_amo_lock32 = "tests/tt_metal/tt_metal/test_kernels/dataflow/dm_amo_lock32.cpp";
     const std::string kernel_path_cacheline = "tests/tt_metal/tt_metal/test_kernels/dataflow/dm_cacheline_probe.cpp";
     const std::string kernel_path_cas_drain = "tests/tt_metal/tt_metal/test_kernels/dataflow/noc_self_cas_drain.cpp";
     uint32_t l1_unreserved_base{0};
@@ -367,37 +367,32 @@ TEST_F(NocSelfAtomicFixture, TestDmCachedAmo32) {
     log_info(
         LogTest, "32-bit cached AMO count: {} (expected {} = {} DMs x {})", observed, expected, num_dms_, iterations);
     EXPECT_EQ(observed, expected)
-        << "32-bit RISC-V AMO (amoadd.w) on the cached L1 alias lost updates: the DM_LOCAL_CACHED fast "
-           "path needs a 32-bit CAS loop or a 64-bit word instead.";
+        << "32-bit RISC-V AMO (amoadd.w) on the cached L1 alias lost updates.";
 }
 
-// All user DM cores conditionally decrement one shared cached word using
-// down() (DM_LOCAL_CACHED). Draining exactly to 0 proves no decrement was
-// lost and no credit was consumed twice.
-TEST_F(NocSelfAtomicFixture, TestDmCachedCas32) {
+// All user DM cores conditionally decrement one shared cached word using an
+// AMOSWAP lock and a guarded AMO decrement.
+TEST_F(NocSelfAtomicFixture, TestDmCachedAmoLock32) {
     if (arch_ == tt::ARCH::WORMHOLE_B0) {
-        GTEST_SKIP() << "Wormhole lacks RISC-V AMOs (lr.w/sc.w)";
+        GTEST_SKIP() << "Wormhole lacks RISC-V AMOs (amoswap.w)";
     }
     if (!is_quasar) {
-        GTEST_SKIP() << "lr.w/sc.w needs Zalrsc; Blackhole DM cores are Zaamo-only";
+        GTEST_SKIP() << "cached semaphore AMO lock is Quasar-only";
     }
     const uint32_t start = num_dms_ * iterations;
     set_counter(core, l1_unreserved_base, start);
 
-    run_single_node(kernel_path_cas32, l1_unreserved_base);
+    run_single_node(kernel_path_amo_lock32, l1_unreserved_base);
 
     const uint32_t observed = read_counter(core, l1_unreserved_base);
     log_info(
         LogTest,
-        "32-bit cached CAS drain: {} (expected 0; started at {} = {} DMs x {})",
+        "32-bit cached AMO-lock drain: {} (expected 0; started at {} = {} DMs x {})",
         observed,
         start,
         num_dms_,
         iterations);
-    EXPECT_EQ(observed, 0u) << "lr.w/sc.w conditional decrement LOST updates on the cached L1 alias, the "
-                               "DM_LOCAL_CACHED multi-consumer down() keystone failed. (An over-committed decrement "
-                               "cannot show here: the guarded CAS never takes the word below 0, so that presents as "
-                               "a HANG with surplus threads spinning.)";
+    EXPECT_EQ(observed, 0u) << "AMOSWAP lock or guarded AMO decrement lost updates on the cached L1 alias.";
 }
 
 // Measures the DM write-back cache line width: the smallest separation at which a

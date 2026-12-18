@@ -25,14 +25,9 @@ from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params
 from models.demos.deepseek_v3_d_p.tests.kda.chronology_oracle import chronological_topology
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
-    decode_tail,
-    encode_tail,
-    make_actual_start,
-)
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import decode_tail, encode_tail, make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import kda_device_params
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 from models.demos.deepseek_v3_d_p.tt.kda.kda import _HistoryExchange
 from models.demos.deepseek_v3_d_p.tt.kda.state_contract import KDA_CONVOLUTION_PAGE_CHANNELS
 
@@ -90,14 +85,14 @@ _LOUDBOX = _mesh((2, 4), 0, kda_device_params((2, 4)), "mesh-2x4", "loudbox-SP2x
 # Each system's ids start with it, so its CI job selects them with -k.
 _MESHES = [
     _LOUDBOX,
-    # QuietBox: an SP4 ring on TorusX and SP2 on an unwrapped 2D fabric.
-    _mesh((1, 4), 1, kda_device_params((1, 4)), "ring", "quietbox-SP4-axis1-ring", _COVERAGE),
+    # QuietBox: an SP4 ring on TorusY and SP2 on an unwrapped 2D fabric.
+    _mesh((4, 1), 0, kda_device_params((4, 1)), "ring", "quietbox-SP4xTP1-ring", _COVERAGE),
     _mesh((2, 2), 0, kda_device_params((2, 2)), "mesh-2x2", "quietbox-SP2xTP2-fabric-2d", _COVERAGE),
-    # One 4x4 prefill stage (a Galaxy tray half): the SP4 ring is mesh axis 1, a straight X wrap.
-    _mesh((4, 4), 1, kda_device_params((4, 4)), "mesh-4x4", "galaxy4x4-SP4xTP4-torus-x", _GALAXY_4X4_SP4XTP4),
+    # One 4x4 prefill stage (a Galaxy tray half): SP4 on the mesh axis-0 line (the X wrap rings TP).
+    _mesh((4, 4), 0, kda_device_params((4, 4)), "mesh-4x4", "galaxy4x4-SP4xTP4-torus-x", _GALAXY_4X4_SP4XTP4),
     _mesh(
         (4, 4),
-        1,
+        0,
         kda_device_params((4, 4), wrap_both_axes=True),
         "mesh-4x4",
         "galaxy4x4-SP4xTP4-torus-xy",
@@ -267,8 +262,8 @@ class _Exchange:
             for sp_rank in range(self.sp_size):
                 row, column = _coordinate(sp_rank, other_rank, self.sp_axis)
                 output, carry = host[row * columns + column]
-                assert_bit_identical(
-                    expected_carry, carry, name=f"{interval} carry on rank {sp_rank} of ring {other_rank}"
+                assert_equal(
+                    expected_carry, carry, name=f"{interval} carry on rank {sp_rank} of ring {other_rank}", bitwise=True
                 )
                 for index, (rank, local_row) in enumerate(order):
                     if rank == sp_rank:
@@ -314,10 +309,12 @@ def test_qkv_convolution_exchange_matches_single_sequence(
 
             def assert_repeats(host: list[list[torch.Tensor]], label: str) -> None:
                 for device, (reference, candidate) in enumerate(zip(first, host, strict=True)):
-                    assert_bit_identical(
-                        reference[0], candidate[0], name=f"{interval} {label} Q, K, V, device {device}"
+                    assert_equal(
+                        reference[0], candidate[0], name=f"{interval} {label} Q, K, V, device {device}", bitwise=True
                     )
-                    assert_bit_identical(reference[1], candidate[1], name=f"{interval} {label} carry, device {device}")
+                    assert_equal(
+                        reference[1], candidate[1], name=f"{interval} {label} carry, device {device}", bitwise=True
+                    )
 
             # Back to back, without a host round trip between the calls.
             repeated = [exchange.run(actual_start, actual_end) for _ in range(3)]
@@ -429,7 +426,7 @@ _SLAB_SLOTS = 2
 _SLAB_POSITION = 1
 
 _SHARDED_MESHES = [
-    _mesh((4, 4), 1, kda_device_params((4, 4)), "mesh-4x4", "galaxy4x4-SP4xTP4-torus-x", _GALAXY_4X4_SP4XTP4),
+    _mesh((4, 4), 0, kda_device_params((4, 4)), "mesh-4x4", "galaxy4x4-SP4xTP4-torus-x", _GALAXY_4X4_SP4XTP4),
     _mesh(
         (8, 4),
         0,
@@ -587,12 +584,15 @@ def test_qkv_convolution_sharded_slab_matches_replicated(
         q, k, v = (ttnn.get_device_tensors(output) for output in outputs[:3])
         for device, parts in enumerate(zip(q, k, v, strict=True)):
             actual = torch.cat([ttnn.to_torch(part) for part in parts], dim=-1)[0]
-            assert_bit_identical(reference[device][0], actual, name=f"{label} Q, K, V, device {device}")
+            assert_equal(reference[device][0], actual, name=f"{label} Q, K, V, device {device}", bitwise=True)
 
     def check_slab(label: str) -> None:
         for device, stored in enumerate(slab.device_entries()):
-            assert_bit_identical(
-                slab.expected_entries(slab.sp_rank_of(device)), stored, name=f"{label} slab, device {device}"
+            assert_equal(
+                slab.expected_entries(slab.sp_rank_of(device)),
+                stored,
+                name=f"{label} slab, device {device}",
+                bitwise=True,
             )
 
     try:
