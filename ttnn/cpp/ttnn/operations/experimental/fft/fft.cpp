@@ -446,7 +446,7 @@ bool three_pass_eligible(const ttnn::Tensor& t) {
 // per row to leave headroom for the complex_mul and FFT state).
 // That allows N up to ~128 K (fp32) or ~256 K (bf16) when N is not a
 // multiple of 1024; larger aligned N keeps working unchanged.
-static constexpr uint64_t kBluesteinNonAlignedRowCapBytes = 512ull * 1024ull;
+constexpr uint64_t kBluesteinNonAlignedRowCapBytes = 512ull * 1024ull;
 static void ensure_bluestein_row_fits(const ttnn::Tensor& real, const char* op_name) {
     const uint32_t N = static_cast<uint32_t>(real.padded_shape()[-1]);
     if ((N % 1024u) == 0u) {
@@ -1270,7 +1270,7 @@ static std::tuple<ttnn::Tensor, ttnn::Tensor> fft_route(
 // Normalize → route → denormalize. Shared by all three public entries.
 static std::tuple<ttnn::Tensor, ttnn::Tensor> fft_dispatch(
     const ttnn::Tensor& input_real,
-    std::optional<ttnn::Tensor> input_imag,
+    const std::optional<ttnn::Tensor>& input_imag,
     FFTPrecision precision,
     bool inverse,
     const char* op_name) {
@@ -1322,7 +1322,7 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> fft(const ttnn::Tensor& input_real, FFTPr
     // Non-pow-2 batch and TILE layout are handled by normalize_batch_to_pow2
     // and normalize_layout_to_row_major inside fft_dispatch, so the user
     // never has to pad or convert layout manually.
-    return fft_dispatch(input_real, /*imag=*/std::nullopt, precision, /*inverse=*/false, "ttnn::experimental::fft");
+    return fft_dispatch(input_real, /*input_imag=*/std::nullopt, precision, /*inverse=*/false, "ttnn::experimental::fft");
 }
 
 std::tuple<ttnn::Tensor, ttnn::Tensor> fft(
