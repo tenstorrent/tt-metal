@@ -36,6 +36,9 @@ def main():
                 done = g.warm_prefill(8192, 320)
                 print(f"RES warm_prefill {time.perf_counter() - t:.1f} s {done}", flush=True)
             g.prepare_traces()
+            print("RES decode traces built after the prefill warm-up: PASS", flush=True)
+            if os.environ.get("NEMOCHONK_PL_WARM_ONLY", "0") != "0":
+                return
         pt = torch.arange(0, 320, dtype=torch.int32).reshape(1, -1)
         gen = torch.Generator().manual_seed(0)
         g.set_sampling(top_k=1, top_p=0.0, temperature=0.0, seed=0)
