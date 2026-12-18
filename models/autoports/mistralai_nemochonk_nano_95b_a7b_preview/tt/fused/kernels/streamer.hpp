@@ -38,11 +38,12 @@ enum : uint32_t {
                     // NO_SEM = same activation as the previous job (already handed over)
     J_ACT_COUNT = 6,  // semaphore value meaning "activation complete"
     J_OUT_CB = 7,     // output CB ([R,32] tiles; data format = output dtype)
-    J_EPI = 8,        // epilogue: 0 none, 1 clamped squared ReLU relu(16 tanh(x/16))^2
+    J_EPI = 8,        // epilogue bits: 1 clamped squared ReLU relu(16 tanh(x/16))^2, 2 round for LoFi (sfpu_round.h)
     J_FLAGS = 9,      // bit0: last job using this activation (compute pops it)
 };
 constexpr uint32_t EPI_NONE = 0;
-constexpr uint32_t EPI_CLAMPED_SQ_RELU = 1;
+constexpr uint32_t EPI_CLAMPED_SQ_RELU = 1;  // bit 0
+constexpr uint32_t EPI_ROUND = 2;            // bit 1: round to the 1+6 mantissa bits LoFi multiplies (sfpu_round.h)
 constexpr uint32_t FLAG_POP_ACT = 1;
 
 struct Job {
@@ -197,8 +198,10 @@ FORCE_INLINE void compute(ArgCursor jobs, Tracer& tr) {
             pack_reconfig_data_format(job.out_cb);
             custom_mm_block_init_short<transpose_w, MM_LAYOUT>(job.act_cb, w_cb, job.out_cb, job.ct);
         }
-        if (job.epi == EPI_CLAMPED_SQ_RELU) {
+        if (job.epi & EPI_CLAMPED_SQ_RELU) {
             MATH((ncf_sfpu::clamped_sq_relu_init()));
+        } else if (job.epi & EPI_ROUND) {
+            MATH((ncf_sfpu::round_srcb_init()));
         }
         pack_block_contiguous_init(job.out_cb);
         if (job.act_sem != 0xFFFFFFFF) {
@@ -226,9 +229,17 @@ FORCE_INLINE void compute(ArgCursor jobs, Tracer& tr) {
                 }
                 cb_pop_front(w_cb, block_tiles);
             }
-            if (job.epi == EPI_CLAMPED_SQ_RELU) {
+            if (job.epi == (EPI_CLAMPED_SQ_RELU | EPI_ROUND)) {
                 for (uint32_t t = 0; t < group_tiles; ++t) {
-                    MATH((ncf_sfpu::clamped_sq_relu_tile(t)));
+                    MATH((ncf_sfpu::clamped_sq_relu_tile<true>(t)));
+                }
+            } else if (job.epi == EPI_CLAMPED_SQ_RELU) {
+                for (uint32_t t = 0; t < group_tiles; ++t) {
+                    MATH((ncf_sfpu::clamped_sq_relu_tile<false>(t)));
+                }
+            } else if (job.epi == EPI_ROUND) {
+                for (uint32_t t = 0; t < group_tiles; ++t) {
+                    MATH((ncf_sfpu::round_srcb_tile(t)));
                 }
             }
             tile_regs_commit();

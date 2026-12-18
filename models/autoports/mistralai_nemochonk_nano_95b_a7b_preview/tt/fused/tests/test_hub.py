@@ -14,7 +14,7 @@ from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.hub impo
     D, NCHIP, Hub, HubPlan, ResidualState, from_rtiles, to_rtiles)
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.program import (
     KERNEL_DIR, FusedProgram, Role, Variant, tile_bytes)
-from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.streamer import Dest, noc_xy
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.streamer import Dest, noc_xy, round_srcb
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.tests.test_streamer import (
     l1_tensor, pcc, summarize_trace)
 
@@ -66,7 +66,7 @@ def main():
         ttnn.synchronize_device(mesh)
         a = torch.einsum("s,tsd->td", torch.sigmoid(ql), X)
         ss = a.pow(2).sum(-1, keepdim=True)
-        g = a * torch.rsqrt(a.pow(2).mean(-1, keepdim=True) + 1e-5) * gamma
+        g = round_srcb(a * torch.rsqrt(a.pow(2).mean(-1, keepdim=True) + 1e-5) * gamma)
         g = {0: g, 1: a, 2: torch.rsqrt(ss / D + 1e-5).expand(B, D), 3: gamma.expand(B, D), 4: ss.expand(B, D)}.get(dbg, torch.zeros(B, D))
         if dbg >= 5:
             hh = dbg - 5

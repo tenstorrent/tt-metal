@@ -17,7 +17,25 @@ import ttnn
 from .kernels_layout import DEST_WORDS, JOB_WORDS, SEG_WORDS
 from .program import NO_SEM, Role, Variant, KERNEL_DIR, tile_bytes
 
-EPI_NONE, EPI_CLAMPED_SQ_RELU = 0, 1
+EPI_NONE, EPI_CLAMPED_SQ_RELU, EPI_ROUND = 0, 1, 2  # bits; EPI_ROUND for every output that feeds a matvec
+
+GAIN_TOL = 1e-3  # least-squares output scale vs the fp64 golden must be within this of 1 (no bias into the residual)
+
+
+def round_srcb(t):
+    """Host model of kernels/sfpu_round.h: fp32 -> nearest value with 6 explicit mantissa bits (what LoFi multiplies
+    exactly; ties away from zero)."""
+    import torch
+
+    u = t.float().contiguous().view(torch.int32)
+    u = (u + 0x10000) & -0x20000
+    return u.view(torch.float32)
+
+
+def gain(dev, ref):
+    """Least-squares scale of dev against ref, in fp64."""
+    dev, ref = dev.double().flatten(), ref.double().flatten()
+    return float((dev * ref).sum() / (ref * ref).sum())
 FLAG_POP_ACT = 1
 
 

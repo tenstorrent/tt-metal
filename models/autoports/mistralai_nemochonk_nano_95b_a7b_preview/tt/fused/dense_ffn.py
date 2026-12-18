@@ -14,7 +14,7 @@ import ttnn
 from .ccl import LineAllGather
 from .hub import D, Hub, HubPlan, ResidualState
 from .program import KERNEL_DIR, FusedProgram, NO_SEM, Role, Variant, cb_addr, tile_bytes
-from .streamer import EPI_CLAMPED_SQ_RELU, Dest, Job, Streamers, dram_bank_cores, noc_xy
+from .streamer import EPI_CLAMPED_SQ_RELU, EPI_ROUND, Dest, Job, Streamers, dram_bank_cores, noc_xy
 
 FF = 12288
 
@@ -119,7 +119,7 @@ class DenseFFN:
                                 p.F * 4096))
             return out
 
-        st.add_job(Job("w1", w1c, act1, s_act1, p.H, out1, epi=EPI_CLAMPED_SQ_RELU, ct=ct1, dests=d1))
+        st.add_job(Job("w1", w1c, act1, s_act1, p.H, out1, epi=EPI_CLAMPED_SQ_RELU | EPI_ROUND, ct=ct1, dests=d1))
         st.add_job(Job("w2", w2c, act2, s_act2, 1, out2, ct=ct2, dests=d2))
         relay_dest = Dest(1, bx0, by0, bx1, by1, cb_addr(act2), s_act2, nbox, 1, 0, 0, kt2 * tb_act)
         relay_args = [1, s_relay, S, cb_addr(act2), RT, kt2 * tb_act, 1] + relay_dest.words()

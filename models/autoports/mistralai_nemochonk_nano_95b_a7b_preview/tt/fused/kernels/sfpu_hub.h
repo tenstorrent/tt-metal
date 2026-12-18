@@ -5,7 +5,7 @@
 //     u = sum_c z_c;  X_s <- alpha_s X_s + beta_s u  (DEST 4..6);  a = sum_s c_s X_s (DEST 7);  a^2 (DEST 0)
 // write:      DEST 0..3 = z_c, 4..6 = X_s -> X_s <- alpha_s X_s + beta_s sum_c z_c (DEST 4..6)
 // read:       DEST 0..2 = X_s -> a = sum_s c_s X_s (DEST 3); a^2 (DEST 4)
-// scale2:     DEST 0 = a, 1 = rs (row-sum based rsqrt), 2 = gamma -> DEST 0 = a * rs * gamma
+// scale2:     DEST 0 = a, 1 = rs (row-sum based rsqrt), 2 = gamma -> DEST 0 = a * rs * gamma, rounded for LoFi
 // rms:        DEST 0 = sum of squares -> rsqrt(sum * inv_n + eps)
 #pragma once
 
@@ -13,6 +13,7 @@
 #include "sfpu/ckernel_sfpu_converter.h"
 #include "llk_math_eltwise_unary_sfpu_init.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
+#include "sfpu_round.h"
 
 namespace ncf_sfpu {
 
@@ -78,7 +79,7 @@ inline void scale2_face() {
         sfpi::vFloat a = sfpi::dst_reg[0];
         sfpi::vFloat r = sfpi::dst_reg[1 * T];
         sfpi::vFloat g = sfpi::dst_reg[2 * T];
-        sfpi::dst_reg[0] = a * r * g;
+        sfpi::dst_reg[0] = round_srcb(a * r * g);  // feeds matvecs at LoFi (sfpu_round.h)
         sfpi::dst_reg++;
     }
 }

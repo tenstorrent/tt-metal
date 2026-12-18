@@ -14,7 +14,8 @@ from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused import m
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.program import (
     FusedProgram, Role, Variant, KERNEL_DIR, NO_SEM, crs, tile_bytes, cb_addr)
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.streamer import (
-    Streamers, Job, Dest, dram_bank_cores, noc_xy, EPI_CLAMPED_SQ_RELU, EPI_NONE)
+    Streamers, Job, Dest, dram_bank_cores, noc_xy, EPI_CLAMPED_SQ_RELU, EPI_NONE, EPI_ROUND, GAIN_TOL, gain,
+    round_srcb)
 
 K1, N1 = 3072, 3072  # per chip: w1 slice [3072 -> 3072], w2 slice [3072 -> 3072]
 
@@ -113,7 +114,7 @@ def build(mesh, B, per_bank, w1, w2, x, trace=True, experts=None, e_sel=0):
                      96 * tb_out)]
 
     if experts is None:
-        st.add_job(Job("w1", w1, act1, s_act1, 1, out1, EPI_CLAMPED_SQ_RELU, True, ct, dests1))
+        st.add_job(Job("w1", w1, act1, s_act1, 1, out1, EPI_CLAMPED_SQ_RELU | EPI_ROUND, True, ct, dests1))
     else:
         # routed-expert path: the reader takes the expert number from an L1 word on each streamer core
         idx = torch.full((S, 8), e_sel, dtype=torch.int32)
@@ -123,7 +124,7 @@ def build(mesh, B, per_bank, w1, w2, x, trace=True, experts=None, e_sel=0):
                                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
         prog.io_tensors.append(idx_t)
         s_idx = prog.sem("idx", scores, initial=1)
-        st.add_job(Job("w1", experts[0], act1, s_act1, 1, out1, EPI_CLAMPED_SQ_RELU, True, ct, dests1,
+        st.add_job(Job("w1", experts[0], act1, s_act1, 1, out1, EPI_CLAMPED_SQ_RELU | EPI_ROUND, True, ct, dests1,
                        experts=len(experts), expert_weight=lambda chip, e: experts[e], index_sem=s_idx,
                        index_addr=idx_t.buffer_address()))
     st.add_job(Job("w2", w2, act2, s_act2, 1, out2, EPI_NONE, True, ct, dests2))
@@ -215,14 +216,17 @@ def summarize_trace(prog, st):
 def main():
     B = int(sys.argv[1]) if len(sys.argv) > 1 else 1
     per_bank = int(sys.argv[2]) if len(sys.argv) > 2 else 3
+    from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.tests.test_dense_ffn import fp8_like
+
     torch.manual_seed(0)
-    w1 = torch.randn(N1, K1) * K1 ** -0.5 * 4
-    w2 = torch.randn(3072, N1) * N1 ** -0.5 * 0.05
-    x = torch.randn(B, K1)
+    # deployed-like weights (fp8 e4m3 values) and an activation as its producer rounds it (sfpu_round.h)
+    w1 = fp8_like(torch.randn(N1, K1) * K1 ** -0.5 * 4)
+    w2 = fp8_like(torch.randn(3072, N1) * N1 ** -0.5 * 0.05)
+    x = round_srcb(torch.randn(B, K1))
     E = int(sys.argv[3]) if len(sys.argv) > 3 else 0
     experts, e_sel = None, 0
     if E:
-        experts = [torch.randn(N1, K1) * K1 ** -0.5 * 4 for _ in range(E)]
+        experts = [fp8_like(torch.randn(N1, K1) * K1 ** -0.5 * 4) for _ in range(E)]
         e_sel = E - 2 if E > 1 else 0
         w1 = experts[e_sel]
     mesh = fmesh.open_mesh()
@@ -237,16 +241,20 @@ def main():
         ttnn.synchronize_device(mesh)
         out = ttnn.to_torch(ttnn.get_device_tensors(sink_t)[0]).float().reshape(-1)
         y = from_rtiles(out, R, RT, 3072, B)
-        xb = x.to(torch.bfloat16).float()
         w1q, w2q = bfp8_roundtrip(w1), bfp8_roundtrip(w2)
-        h = csr(xb @ w1q.T).to(torch.bfloat16).float()
-        yq = h @ w2q.T
-        yf = csr(x @ w1.T) @ w2.T
+        for nm, a, b in (("w1", w1q, w1), ("w2", w2q, w2)):
+            print(f"RES {nm} bfp8 exact share {float((a == b).float().mean()):.4f}", flush=True)
+        xd, w1d, w2d = x.double(), w1q.double(), w2q.double()
+        h = round_srcb(csr(xd @ w1d.T).float()).double()
+        yq = h @ w2d.T  # fp64 golden of the device's arithmetic (inputs as the device holds them)
+        yf = csr(x.double() @ w1.double().T) @ w2.double().T
         print(f"RES B={B} pcc_vs_bfp8golden={pcc(y, yq):.6f} maxerr={float((y-yq).abs().max()):.4g} "
               f"pcc_vs_fp32={pcc(y, yf):.6f} maxerr={float((y-yf).abs().max()):.4g} |y|max={float(yf.abs().max()):.3g}",
               flush=True)
-        g = float((y * yq).sum() / (yq * yq).sum())
-        print(f"RES gain(ls)={g:.5f}", flush=True)
+        g, gf = gain(y, yq), gain(y, yf)
+        ok = abs(g - 1) <= GAIN_TOL and abs(gf - 1) <= GAIN_TOL
+        print(f"RES gain(ls) vs fp64 golden={g:.5f} vs fp64 model={gf:.5f} tol {GAIN_TOL} -> {'PASS' if ok else 'FAIL'}",
+              flush=True)
         summarize_trace(prog, st)
         us = time_program(mesh, prog)
         sp = span_cycles(prog)

@@ -14,6 +14,7 @@ import ttnn
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused import mesh as fmesh
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.dense_ffn import DenseFFN, default_cores, FF
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.hub import D, HubPlan, ResidualState
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.streamer import GAIN_TOL, gain, round_srcb
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.tests.test_streamer import (
     bfp8_roundtrip, pcc, span_cycles, summarize_trace)
 
@@ -31,11 +32,11 @@ def rmsnorm(x, w, eps=1e-5):
 def sublayer(X, W, bf16_act):
     a = torch.einsum("s,tsd->td", torch.sigmoid(W["read"]), X)
     g = rmsnorm(a, W["gamma"])
-    if bf16_act:
-        g = g.bfloat16().float()
+    if bf16_act:  # the device's activations: rounded by their producers to what LoFi multiplies (sfpu_round.h)
+        g = round_srcb(g)
     h = csr(g @ W["w1"].T)
     if bf16_act:
-        h = h.bfloat16().float()
+        h = round_srcb(h)
     u = h @ W["w2"].T
     wr = 2.0 * torch.sigmoid(W["write"])
     ret = 1.0 - MAX_FORGET * torch.sigmoid(-W["ret"])
@@ -124,13 +125,15 @@ def run_config(mesh, B, W, Wq, X0, per_bank, H, tune, check=True, trace_summary=
             continue
         gq = sublayer(Xin, Wq, True)  # device model: bfp8 weights, bf16 activations, fp32 elsewhere
         gf = sublayer(Xin, W, False)  # fp32
-        for chip in range(4):
+        for chip in range(mesh.shape[1]):
             Y = state.read_x(chip)
             ud, uq, uf = Y - Xin, gq - Xin, gf - Xin
-            gain = float((ud * uq).sum() / (uq * uq).sum())
+            g_q, g_f = gain(ud, uq), gain(ud, uf)
+            ok = abs(g_q - 1) <= GAIN_TOL and abs(g_f - 1) <= GAIN_TOL
             print(f"RES step{step} chip{chip} update pcc(dev model)={pcc(ud, uq):.6f} pcc(fp32)={pcc(ud, uf):.6f}"
                   f" max|err| {float((ud - uq).abs().max()):.3g} / max|u| {float(uq.abs().max()):.3g}"
-                  f" gain {gain:.5f} | x pcc(fp32) {pcc(Y, gf):.7f}", flush=True)
+                  f" gain(dev model) {g_q:.5f} gain(fp32) {g_f:.5f} {'PASS' if ok else 'FAIL'}"
+                  f" | x pcc(fp32) {pcc(Y, gf):.7f}", flush=True)
         Xin = state.read_x(0)
     if trace_summary:
         summarize_trace(f1.prog, None)
