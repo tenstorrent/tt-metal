@@ -113,6 +113,24 @@ function bubble(role, text) {
   main.scrollTop = main.scrollHeight;
   return el;
 }
+// Treat all generated text as data. Only create fixed tags for emphasis and inline code.
+function showReply(el, text) {
+  if (text.includes("```")) {
+    el.textContent = text;
+    return;
+  }
+  el.replaceChildren();
+  let start = 0;
+  for (const match of text.matchAll(/\*\*([^*\n]+)\*\*|`([^`\n]+)`/g)) {
+    el.append(text.slice(start, match.index));
+    const tag = document.createElement(match[1] ? "strong" : "code");
+    tag.textContent = match[1] || match[2];
+    el.append(tag);
+    start = match.index + match[0].length;
+  }
+  el.append(text.slice(start));
+}
+
 function emptyState() {
   $("history").hidden = !messages.length;
   $("intro").hidden = !!messages.length;
@@ -214,7 +232,7 @@ $("composer").onsubmit = async (e) => {
         if (!choice) continue;
         const nearEnd = main.scrollHeight - main.scrollTop - main.clientHeight < 100;
         result += choice.delta.content || "";
-        reply.textContent = result;
+        if (choice.delta.content) showReply(reply, result);
         if (choice.finish_reason) finish = choice.finish_reason;
         if (nearEnd) main.scrollTop = main.scrollHeight;
       }
