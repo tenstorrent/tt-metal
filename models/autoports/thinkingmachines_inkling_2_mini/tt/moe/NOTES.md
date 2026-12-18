@@ -95,6 +95,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 23:15 | Separate the lifetime of partial dots from the sums | 0.14 | 0.05 | Native builds with temporary CB4 and ordered W2 retention passed. Awaiting board confirmation. |
 | 23:25 | FP64 dot comparison | 0.025 | 0.004 | 546afce891 passed 80 cases. W2 by expert reduced mean arithmetic error from 2.82 to 0.61 ppm. |
 | 23:27 | Mask the BF16 residual term | 0.10 | 0.045 | Narrow and team builds compiled without vector spills. Host checked 5000 ring slots including packed W2 tails. |
+| 23:38 | Reworked partial sum comparison | 0.05 | 0.008 | ef449ab750 matched the full baseline and failed mode 1 at 59.95 gain. |
+| 23:39 | B1 projection snapshots | 0.12 | 0.045 | Offline build succeeded. Added diagnostics to capture post-gate state and each transition of the down sum. |
 
 ### Device results on 8f3296e606b
 
@@ -596,3 +598,7 @@ Directional error dominates. Separating W2 by expert gives the largest improveme
 ### Additional low-term mask control
 
 INK_MOE_MASK_LOW is available under INK_MOE_PLANES=8. Use --mask-low with the dot, narrow or team diagnostic and mask_low=True for the wide launcher. In each lower BF16 face, lane k goes into pass k mod 8. For FINE_A, put the last tiny term in the pass four places away. This keeps the same number of matrix products and permits only one middle and one tiny contribution per contraction group. The minimum mask write service on paired prefill rises from 2.29 to 4.08 ms for 10746 masks per worker. The corresponding full decode wave rises from 1.99 MB to 3.54 MB of writes per worker before reconstructing FINE_A.
+
+### Isolating the remaining SUM failure
+
+The replacement for SUM=1 still failed on the first B1 input. Keep all grouped modes disabled outside diagnostics pending verification. Use tt.moe.state_probe to capture each worker's weighted activation, up projection and route tile in the same PACK lifetime as the ordinary activation. For ordered W2 the probe also captures the accumulator and the most recent dot at each of seven transitions. No production program enables these CBs. The largest diagnostic uses an additional 72 KiB per worker and 5.31 MB of writes per rank, at least 10.4 µs of DRAM service.

@@ -24,4 +24,19 @@ void kernel_main() {
     noc.async_write(DataflowBuffer(42), out, 4096, {}, {.page_id = 72 + worker});
     noc.async_write_barrier();
     result.pop_front(1);
+#ifdef INK_MOE_CAPTURE
+    auto send = [&](unsigned cb, unsigned pages, unsigned base) {
+        DataflowBuffer snapshot(cb);
+        snapshot.wait_front(pages);
+        for (unsigned i = 0; i < pages; ++i) {
+            noc.async_write(snapshot, out, 4096, {.offset_bytes = i * 4096}, {.page_id = (base + i) * 72 + worker});
+        }
+        noc.async_write_barrier();
+        snapshot.pop_front(pages);
+    };
+    send(61, 4, 2);
+#if defined(INK_MOE_SUM) && INK_MOE_SUM != 3
+    send(62, 14, 6);
+#endif
+#endif
 }

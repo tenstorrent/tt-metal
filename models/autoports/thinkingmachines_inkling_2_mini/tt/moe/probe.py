@@ -70,6 +70,7 @@ def program(
     route_sum=False,
     expert_sum=0,
     mask_low=False,
+    capture=False,
 ):
     import ttnn
 
@@ -100,6 +101,18 @@ def program(
     flags.extend(("INK_MOE_" + name, "1") for name in diagnostic)
     extra = [addresses[2]] if writer_rows else []
     scratch = [buffer(cores, 51, ttnn.bfloat16, 16)] if writer_rows else []
+    if capture:
+        if (
+            planes != 8
+            or rows != 1
+            or "PUSH" in diagnostic
+            or tuple(out.shape) != (1440 if expert_sum in (1, 2) else 432, 32, 32)
+        ):
+            raise ValueError(
+                "Projection snapshots need B1, eight planes, sorted workers and 6 or 20 output tiles per core"
+            )
+        flags.append(("INK_MOE_CAPTURE", "1"))
+        scratch.extend((buffer(cores, 61, ttnn.float32, 4), buffer(cores, 62, ttnn.float32, 14)))
     if route_sum:
         if tuple(weights[0].shape) != (32, 2304, 32):
             raise ValueError("Router sums require eight route planes")

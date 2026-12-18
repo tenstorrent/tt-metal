@@ -159,6 +159,17 @@ inline void keep_sum() {
     tile_regs_commit();
     scratch.reserve_back(Tiles);
     tile_regs_wait();
+#ifdef INK_MOE_CAPTURE
+    if constexpr (Id == 49) {
+        // Capture both the running W2 sum and the current expert dot.
+        DataflowBuffer snapshot(62);
+        snapshot.reserve_back(2);
+        pack_reconfig_data_format(62);
+        pack_tile(0, 62);
+        pack_tile(2, 62);
+        snapshot.push_back(2);
+    }
+#endif
     pack_reconfig_data_format(Id);
     for (uint32_t i = 0; i < Tiles; ++i) {
         pack_tile(i, Id);

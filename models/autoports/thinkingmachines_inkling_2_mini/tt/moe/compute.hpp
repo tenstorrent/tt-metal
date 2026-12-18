@@ -96,6 +96,19 @@ inline void store_tiles() {
     tile_regs_commit();
     out.reserve_back(Count);
     tile_regs_wait();
+#ifdef INK_MOE_CAPTURE
+    if constexpr (Id == 46) {
+        // Capture the two activation terms, scaled up projection and
+        // route weight before the normal BF16 pack releases DEST.
+        DataflowBuffer snapshot(61);
+        snapshot.reserve_back(4);
+        pack_reconfig_data_format(61);
+        for (unsigned i = 0; i < 4; ++i) {
+            pack_tile(i, 61);
+        }
+        snapshot.push_back(4);
+    }
+#endif
     pack_reconfig_data_format(Id);
     for (uint32_t i = 0; i < Count; ++i) {
         pack_tile(i, Id);
