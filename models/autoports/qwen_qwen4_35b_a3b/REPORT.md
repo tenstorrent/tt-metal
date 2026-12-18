@@ -358,3 +358,7 @@
   re-tokenizes it, so control-token strings inside content became control tokens and tool-result newlines merged;
   `--enable-prompt-embeds` routes chat through the encoder's token ids (0 mismatches on 4 cases, TTFT unchanged) —
   now the server default. gpqa10 above ran before this change (plain Q&A text, unaffected in practice).
+- 19:40 chip-1 mask fix verified: sparse-position PCC test_prefill long L3 0.99756 → 0.99990, L23 0.99389 → 0.99935
+  (bucketed now = fine = chunked); new sparse causal check (2300 vs 2304, 4000 vs 4096: prefix max |diff| 0.0; on the
+  pre-fix code 83.5 → the check catches it). acc_prefill unchanged within noise (acc_text is mostly dense
+  positions): one-shot KL 0.0637 [0.0488, 0.0811], p95 0.254, top-1 0.9385; resumed vs one-shot 0.0075.
