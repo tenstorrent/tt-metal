@@ -12325,6 +12325,44 @@ either NoC, PCC 0.99996, 20-52 us per producer + consumer pair, no hang. K18 on 
 test_automatmul_1d 82, _guard 5, _io 624 (1 skipped, mesh deselected), test_automatmul 177 (2 skipped), _epi 118, _mlp 17,
 _l1s 81 (2 skipped), all passed.
 
+### 2.61 A sub-device view's 1D routes and near hops on its die rows (HANG1-1, 2026-12-18)
+
+**The gap (§4 HANG1-1).** A sub-device view's local row y is die row y + oy. cost1d layout_impl's `phys` / `phys_pl` (the
+response-link paths bank endpoint -> slice core behind link_max and shared; the near placement's hop costs) and mode1d
+place_slices' `phys` (the near placement the program builds) used die row y + 2; Geo::phys and l1_resp_link already used
+y + 2 + oy. Planner and program agreed with each other, so nothing was unsafe, but on a view with oy > 0 the near
+placement chose the nearest cores for the wrong rows and the link terms routed to the wrong rows.
+
+**Change.** Both use y + 2 + oy (geometry only: no constant). Debug hook `1D_SDOY=0` restores y + 2 (A / B only); the
+layout memo keys on the row offset it used. Full die (oy 0): unchanged.
+
+**Offline (against b39bd915057).** 0 of 830 pick signatures move; `1D_SDOY=0` reproduces b39bd915057 exactly. Prices move
+only on sub86o_m32 prep (the 2/8 tt near picks on [2,2]-[9,7]): QB2 d0 13.361 -> 13.300 us, d1 12.647 -> 12.943, d2
+12.679 -> 12.742, d3 12.679 -> 12.943, Galaxy 12.823 -> 13.156. The near placement moves 30 of the 32 slices to other
+cores, so those programs change. krn audit 892 cases fabric off / on identical to b39bd915057; a forced-1D sweep of
+130800 configs (rows / near / blind, 1089 rectangles, QB2 and Galaxy column models) builds with no K18 refusal;
+determinism 830 x 2 bit-identical; planning max 80 ms.
+
+**Device ABBA (sub86o_m32 prep, the planner's pick, order new old tt tt old new, sustained us, reset first and last):**
+
+| die | new | old (1D_SDOY=0) | tt-metal best | new / old | new / tt |
+|---|---|---|---|---|---|
+| QB2 qb2-120-p01t01 d0 (291943) | 12.928 | 13.253 | 14.760 | 0.975 | 0.876 |
+| QB2 d1 | 12.925 | 13.291 | 14.613 | 0.972 | 0.884 |
+| QB2 d2 | 12.942 | 13.098 | 14.888 | 0.988 | 0.869 |
+| QB2 d3 | 12.954 | 13.305 | 14.675 | 0.974 | 0.883 |
+| Galaxy bh-glx-110-a09u20 chip 1, 0x3ffb, 6-west (291944) | 12.883 | 13.078 | 14.387 | 0.985 | 0.895 |
+| Galaxy chip 2, 0x3ff7, 7-west | 12.941 | 13.311 | 14.629 | 0.972 | 0.885 |
+
+A / B repeat within 0.01 us on every die; PCC 0.999965 every arm. tt-metal's best is its 1D in0-multicast family
+(g8x4-6 ibw 8 pcn 2; its model and default calls refuse the sub-device's start offset). The landing rule holds on every
+die: new <= old (1.2-2.8 % faster) and new <= tt (0.87-0.90). Default on.
+
+**Pricing against it.** The new prices are 12.74-13.30 on QB2 (measured 12.93-12.95) and 13.16 on the Galaxy (measured
+12.88-12.94): QB2 d1 / d3 within 0.1 %, d0 +2.9 %, d2 -1.5 %, Galaxy +2.0 %. The old prices (12.65-13.36) missed the
+measured old runs (13.10-13.31) by up to -4.8 %. The per-die spread of the new prices for one placement comes from the
+cases' per-die inputs, not examined here; the residuals belong with FIT-3's sub-device read terms.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -12446,7 +12484,8 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 | Merging kernel-group rectangles (fewer kernel ranges) to cut the replay boundary | ~2.0 k cycles per rectangle per replay: 0.15 us per call in the 10-call contract, nothing in a model's trace unless the dispatcher is the bottleneck; 1D rows' in-replay dispatch (8.2 us) is below every rows plan's period | §2.18 TRC | Not built |
 
 ## 4. Open questions and known gaps
-- **HANG1-1 (2026-12-17, §2.60): the 1D placement's routes ignore a sub-device view's origin row.** cost1d layout_impl's
+- **HANG1-1 (2026-12-17, §2.60): the 1D placement's routes ignore a sub-device view's origin row. CLOSED (§2.61, 2026-12-18:
+  y + 2 + oy; device ABBA new <= old and <= tt on 4 QB2 dies and 2 Galaxy chips).** cost1d layout_impl's
   `phys` (the response-link paths: link_max, shared) and the near placement's hops (layout_impl and place_slices
   alike) use die row y + 2 for view row y; Geo::phys and l1_resp_link use y + 2 + oy. Placement and price agree with
   each other (no hang, no mismatch), but on a sub-device with oy > 0 the near choice and the link terms are computed
