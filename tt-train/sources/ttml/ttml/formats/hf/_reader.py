@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import json
+import operator
 import os
 import types
 import zlib
@@ -383,6 +384,11 @@ def _callable_sig(fn: Any, _seen: frozenset[int] = frozenset()) -> Any:
             getattr(fn.__func__, "__qualname__", None) or getattr(fn.__func__, "__name__", None),
             _arg_sig(fn.__self__, _seen),
         )
+    if isinstance(fn, (operator.itemgetter, operator.attrgetter, operator.methodcaller)):
+        obj_id = id(fn)
+        if obj_id in _seen:
+            return ("cycle", type(fn).__qualname__)
+        return ("operator", type(fn).__qualname__, _arg_sig(fn.__reduce__(), _seen | {obj_id}))
     return (
         getattr(fn, "__module__", None),
         getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None),
