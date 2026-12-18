@@ -118,7 +118,7 @@ prints the prefill time of both variants (measured: see Results).
 - The route record (128 B) and x (1.5 KB bf16) reach the expert workers best as ONE multicast from the router core
   (it already holds both after finalize); many small multicasts from many producers serialise at ~1.5 us each.
 - Expert workers: 2 per bank on NOC0 (U=2), see Results.
-- The router (~7.5 us on one DM core per chip: local top-10 of 128 + finalize) should run while the shared expert
+- The router (~6.4 us on one DM core per chip: local top-10 of 128 + finalize) should run while the shared expert
   and the other dense MoE weights stream; it then costs nothing on the DRAM timeline.
 
 ## Prefill API (`tt/moe/prefill.py`)
@@ -195,8 +195,9 @@ to 6 mantissa bits (NEMO_MOE_ACT_RND) gives rel 6.3e-3 at gain 1.0055, i.e. the 
 ### Router stage
 16 random seeds against fp32 torch: selected ids exact and equal to fp32 top-10 in all seeds (smallest 10th/11th
 margin 2e-4), p rel err 2e-7, weights rel err <= 2.6e-7. DM wall clock (AICLK ticks): local top-10 over 4 x 128
-keys 23-26K (one chip's 128: ~4.3 us), finalize over 40 candidates 4.0-5.0K (~3.2 us), one-level 512 + finalize
-13.5-16.3K. -O3 and -Os give the same time. The scan is bound by L1 loads (~20 cycles per rejected key) and by
+keys 22-26K (one chip's 128: ~4.3 us), finalize over 40 candidates 2.9K (~2.1 us; k-way merge of the sorted
+records, was 4.0-5.0K with insertion; most of the rest is the softfloat weight normalisation), one-level 512 +
+finalize 13.4-16K. -O3 and -Os give the same time. The scan is bound by L1 loads (~20 cycles per rejected key) and by
 insertions; in the fused layer the router runs while the shared expert streams (~13 us of DRAM time), so it is
 hidden as long as it stays under that.
 
