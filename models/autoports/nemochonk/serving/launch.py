@@ -344,8 +344,7 @@ def command(args, directory):
     return env, argv
 
 
-if __name__ == "__main__":
-    opt = options()
+def serve(opt):
     with tempfile.TemporaryDirectory(prefix="nemochonk-") as directory:
         environment, arguments = command(opt, directory)
         print(shlex.join(["env", *(f"{key}={value}" for key, value in environment.items()), *arguments]), flush=True)
@@ -369,3 +368,7 @@ if __name__ == "__main__":
                     timings=Path("request-metrics.jsonl") if opt.log_replies else None,
                 )
             main()
+
+
+if __name__ == "__main__":
+    serve(options())

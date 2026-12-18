@@ -1,4 +1,4 @@
-Current item: Batch two or four index pages per read barrier at 1M | Started 2026-12-18T18:37:23Z | Next: Cross-check clock skew on both NoCs, XOR pages and tail offsets | B1 32768 decode DRAM utilization: 67.781% forward, 67.595% sampled (GDP shadow V + native W1, off for KL)
+Current item: Group shared neurons by scale to reduce rounding loss | Started 2026-12-18T18:41:41Z | Next: Compare activation error and whole-model drift on fixed short inputs | B1 32768 decode DRAM utilization: 67.781% forward, 67.595% sampled (GDP shadow V + native W1, off for KL)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -157,6 +157,35 @@ The first run used BF16 KV at 16 slots with a 73728 context limit. The second us
 | agent_33811 | 34048–34175 | 128 | 0.0017790 | 0.0063502 | 100.00% |  |
 | agent_33811 | 34176–34303 | 128 | 0.0019895 | 0.0099102 | 99.22% |  |
 | agent_33811 | 34304–34431 | 19 | 0.0015426 | 0.0052412 | 100.00% |  |
+
+### Protected shared W1 and GDP comparison
+
+Keep four sensitive shared projections in BF16. In the other 24 shared experts use native BFP8_B on decode and its rounded BF16 copy on prefill. GDP preserves one BF16 value stripe per bank. At 16 active teacher slots, all 1920 rows match the single-user logit tensors. The four full windows pass the same limits. The highest p95, 0.009703 on agent-written text, leaves little margin. The first 128 positions have 95.31% agreement, and some 128-token groups exceed 0.01 p95 as also seen in the control. The HTTP comparison uses the same settings.
+
+### 1797618990-eeae7a4a5d
+
+| Corpus | Position bucket | Scored | KL mean | KL p95 | Top 1 | Gate |
+|---|---|---:|---:|---:|---:|---|
+| short | all from 0 | 482 | 0.0025178 | 0.0075184 | 98.55% | pass |
+| short | 0–127 | 128 | 0.0059734 | 0.0098673 | 95.31% |  |
+| short | 128–255 | 105 | 0.0022662 | 0.0126963 | 100.00% |  |
+| short | 256–383 | 121 | 0.0009966 | 0.0038109 | 99.17% |  |
+| short | 384–511 | 128 | 0.0007067 | 0.0018579 | 100.00% |  |
+| short | all from 128 | 354 | 0.0013957 | 0.0052560 | 98.59% | pass |
+| short | 128–255 | 105 | 0.0024658 | 0.0121973 | 100.00% |  |
+| short | 256–383 | 121 | 0.0014198 | 0.0054506 | 97.52% |  |
+| short | 384–511 | 128 | 0.0004950 | 0.0028039 | 98.44% |  |
+| long_32768 | all from 32768 | 482 | 0.0026156 | 0.0064644 | 98.13% | pass |
+| long_32768 | 32768–32895 | 128 | 0.0069842 | 0.0130213 | 97.66% |  |
+| long_32768 | 32896–33023 | 98 | 0.0015717 | 0.0074855 | 97.96% |  |
+| long_32768 | 33024–33151 | 128 | 0.0007695 | 0.0032613 | 98.44% |  |
+| long_32768 | 33152–33279 | 128 | 0.0008922 | 0.0040937 | 98.44% |  |
+| agent_33811 | all from 33811 | 512 | 0.0022285 | 0.0097030 | 99.22% | pass |
+| agent_33811 | 33792–33919 | 109 | 0.0019672 | 0.0087982 | 100.00% |  |
+| agent_33811 | 33920–34047 | 128 | 0.0031530 | 0.0121133 | 100.00% |  |
+| agent_33811 | 34048–34175 | 128 | 0.0022751 | 0.0072892 | 99.22% |  |
+| agent_33811 | 34176–34303 | 128 | 0.0017298 | 0.0083591 | 97.66% |  |
+| agent_33811 | 34304–34431 | 19 | 0.0005447 | 0.0028097 | 100.00% |  |
 
 ## API checkpoint
 
@@ -1746,3 +1775,13 @@ Guard GPQA198 against preemption stalls with a 1800 s read timeout. No change to
 1797618928 prefix restore rejected by the standard 5 GiB snapshot limit. No 1M prefix caching. Distinguish from cold 1M served-generator validation. 1797618931 B16 expert credits 3/3 best mean 555.09 µs L5/27 vs 558.18 at 3/6, leave unchanged. 1797618980 combined --profile and --padded failed check_multi.py:273, diagnostics share scratch with padded rows. Run the checks separately.
 
 18:38 UTC. Page issue implementation 0.018 h, host proof 0.012 h. tt.test_key_waves checks page order and point of wraparound for 1–4128 valid rows and enumerates every producer/consumer occupancy through 129 pages with a full or partial final page. 1797618990 on eeae7a4a5d protected W1 + GDP 16 active teacher lanes, comparison against 1797616852 matched all four windows bitwise. 615229440 bytes DRAM and 117137408 bytes of trace left per chip. Top-1 short/after 128/32K/agent 98.55/98.59/98.13/99.22%. Qualify full HTTP interaction.
+
+18:40 UTC. 94111b1eaa0 two/four-page read groups ready. Recomputed 1797618990 bounds from the logits. HTTP comparison estimate 0.16 h including 16-way 32768+128. Protected W1 saves up to 24/28 of the 219 µs seen in 1797612308. Shadow GDP adds an expected 498 µs. At T128 ideal 1000/(7.270 - 0.188 - 0.498) = 152 tokens/s/user. Dry run selected the intended 24 layers, BF16 KV, 526336 slots before guards, 192 MB trace and 4096 chunk.
+
+1797619104 16 exact checks, early readiness 28.56→29.00 µs/query at P811008. Leave off.
+
+### W1 grouping and prefix reuse
+
+18:41 UTC. W1 BFP8_B shares one exponent per 16 adjacent neurons. Sorting each TP shard by W1 scale may avoid saturating small neurons beside outliers. Apply the same permutation to the columns of W2, preserving which chip contributes each output and the original nonlinearity. No extra operations at runtime. With GDP shadow V and unprotected W1 the p95 KL of 0.011289 was too high on agent text. Restoring all four protected layers to BFP8_B could save ~31 µs B1 based on 1797612308. Estimate 0.15 h CPU study. Measure residuals on unmodified short references, and use only weight statistics to choose permutations.
+
+The interval for 1797597639 includes 65/67 continued prompts. A 100-task projection with B8 and 32 snapshots yielded 37–62 misses over three simulations without retirement vs 0 with it. Estimate saving 61–93 s. Measure with a separate, fixed-geometry diagnostic adapter, preserving ordinary launcher restrictions. See serving/validation.md. Estimate 0.20 h preparation and 0.2 h for served checks. An overlapping file publication after staging interrupted a commit hook (0 API errors). Include the coordinated changes together.

@@ -627,3 +627,83 @@ SWE-short pressure model in notes.md projected B8 at 1.92 h with
 at 2.07 h with 578186 peak and 52 excess admissions. Increasing
 prompt lengths by half at B8 produced 50 excess admissions. Check live
 cache hits, preemptions and tool pauses when interpreting longer runs.
+
+## B8 retirement qualification
+
+Estimated 0.20 agent h, actual 0.18 through CPU checks. The recorded
+GPQA10 wave in 1797592235 had ten single-request prefills, 131–263
+tokens each, for 1.136 s of adapter time in 457.16 s. The first 16
+GPQA198 prompts span 131–447 tokens. None fit 128-token cold packing.
+In 1797597639 the SWE-short pair had 67 single admissions including
+65 continuations and two first prompts of 1167 and 1335 tokens.
+Concurrent cold packing cannot accelerate either recorded workload.
+
+### Projection from SWE-short
+
+The CPU simulation replays both recorded tasks 50 times each with
+distinct histories, preserving agent delays with 5% jitter. It models
+reclamation of physical 32-token KV pages and GDP snapshot turnover.
+The eight workers share a 524288-token budget plus eight guards and
+32 snapshot slots. Costs use the physical 128/512/1024/2048 suffix
+timings of 1797603646. The run excludes startup and verification.
+These are projections from two tasks. Across seeds 0, 1 and 2 there
+were no overcommitted turns.
+
+| Seed | Ordinary snapshot misses | Ordinary prefill s | Ordinary wall s | Single-reader retirement wall s |
+|---:|---:|---:|---:|---:|
+| 0 | 59 | 1462.25 | 6794.46 | 6724.72 |
+| 1 | 62 | 1493.03 | 6715.91 | 6622.71 |
+| 2 | 37 | 1461.94 | 6847.71 | 6786.89 |
+
+With retirement, the model projected zero misses and 1396.57 s of
+prefill in each case. The estimated 61–93 s saving is about 1%.
+Reproduce on CPU from the repository root. Change the seed for each row.
+
+```bash
+M="$PWD/models/autoports/nemochonk"
+short="$M/.work/1797597639-429cfca01f"
+suffix="$M/.work/1797603646-69b914a33a"
+opts=(--swe "$short" --swe-profile "$suffix" --swe-1024 --swe-pressure --slots 32 --users 8 --seed 0)
+python -m models.autoports.nemochonk.serving.project_eval "${opts[@]}"
+python -m models.autoports.nemochonk.serving.project_eval "${opts[@]}" --swe-retire
+```
+
+### Isolated HTTP checks
+
+Keep retirement off for B8 release and evaluation. The ordinary launcher
+retains its B12 minimum for `--prefix-retire`. Only `serving.check_retire`
+selects the separate diagnostic adapter. It requires local development
+mode, eight users, 32 snapshots, context 131072, KV 524288, chunk
+2048, T1024, prompt-only publication, the resume cap, generated-token
+replay and no packing. Use the normal serialized device job procedure.
+After the revision is committed, use the same shell variables as above
+and run each probe with and without `--control` under identical settings.
+
+```bash
+probe=(--load-log "$short" --task-id psf__requests-1142 --cache "$M/.work/cache")
+python "$M/job.py" --timeout 1800 --stall 600 serving.check_retire turns "${probe[@]}" --control
+python "$M/job.py" --timeout 1800 --stall 600 serving.check_retire turns "${probe[@]}"
+python "$M/job.py" --timeout 1800 --stall 600 serving.check_retire pages "${probe[@]}" --control
+python "$M/job.py" --timeout 1800 --stall 600 serving.check_retire pages "${probe[@]}"
+```
+
+The control keeps ordinary pins in the same diagnostic process.
+The turns check uses five staggered waves with eight distinct first
+pages. Require all 40 warm generations to match cold IDs, exact reuse
+counts, zero host draws, more than 32 saves and exactly 32 retired pins
+in the experiment. The pages check separately audits feedback with
+generated actions and full-vocabulary cold logit hashes. It also closes
+a live stream after the first output, confirms the exact aborted ID at
+KV release or deferred release, and compares eight concurrent branches
+to cold output. A branch with a changed first page must get zero hits.
+
+Retirement depends on the pinned UniProc runner. A scheduler hit must
+already have matching physical pages. GDP may shorten that hit only
+to an exact full-page token prefix. Restore queues the copy on CQ0
+before recycling the snapshot. A contested slot stays pinned even if
+one reader cancels. If another reader arrives after eviction, it must
+use a shorter valid hit or compute cold. Generated pages remain private.
+140 CPU tests passed, including contested ownership, aborted admissions,
+changed first pages and teardown of the diagnostic observers. Both
+SWE-short task IDs passed dry runs. Board results are still required
+before considering this release option.

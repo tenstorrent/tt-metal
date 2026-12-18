@@ -309,14 +309,20 @@ def scaled_prompts(tasks, scale):
 
 
 class Agents:
-    def __init__(self, tasks, users, slots, seed=0, count=100, *, chunk=2048, costs=SUFFIX_MS, pressure=False):
+    def __init__(
+        self, tasks, users, slots, seed=0, count=100, *, chunk=2048, costs=SUFFIX_MS, pressure=False, retire=False
+    ):
+        if retire and not (
+            pressure and users == 8 and slots == 32 and chunk == 2048 and tuple(costs) == (128, 512, 1024, 2048)
+        ):
+            raise ValueError("The B8 retirement replay needs pressure, 32 slots and 128,512,1024,2048 physical traces")
         self.chunk, self.costs = chunk, costs
         self.groups, self.slices = [], []
         self.active = Counter()
         self.tasks, self.users = tasks, users
         self.limits = [[overlap(t[i - 1][1], p) if i else 0 for i, (_, p, o) in enumerate(t)] for t in tasks]
         self.pool = RetainedPages(users) if pressure else None
-        self.cache = PrefixCache(SimpleNamespace(capacity=slots, copy=lambda *a, **k: None))
+        self.cache = PrefixCache(SimpleNamespace(capacity=slots, copy=lambda *a, **k: None), retire=retire)
         self.queue = list(range(count))
         self.rng = random.Random(seed)
         self.rng.shuffle(self.queue)
@@ -430,6 +436,7 @@ class Agents:
             slots=slots,
             snapshot_mib=slots * SNAPSHOT_BYTES / 2**20,
             restored=self.cache.reused,
+            retired_pins=self.cache.retired,
             skipped=self.cache.skipped,
             peak_tokens=self.peak,
             hours=self.time / 3600,
@@ -457,6 +464,7 @@ def main():
         default=[1],
         help="Stress prompt lengths while preserving shared prefixes",
     )
+    p.add_argument("--swe-retire", action="store_true", help="Model the B8/32-slot single-reader retirement experiment")
     p.add_argument("--swe-256", action="store_true", help="Use the measured 256-row physical trace")
     p.add_argument("--swe-1024", action="store_true", help="Use the measured 1024-row physical trace")
     p.add_argument("--swe-chunk", type=int, choices=(2048, 4096), default=2048)
@@ -464,6 +472,17 @@ def main():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--samples", type=int, default=120)
     args = p.parse_args()
+    if args.swe_retire and not (
+        args.swe_pressure
+        and (args.users or [8]) == [8]
+        and args.slots == [32]
+        and args.swe_1024
+        and not args.swe_256
+        and args.swe_chunk == 2048
+    ):
+        p.error(
+            "--swe-retire requires --swe-pressure --users 8 --slots 32 --swe-1024 with 2048-token chunks and no 256-row trace"
+        )
     if (args.swe_pressure or args.swe_prompt_scale != [1]) and not args.swe:
         p.error("Physical pressure and prompt scaling require a SWE run")
     if (args.swe_chunk == 4096 or args.swe_256 or args.swe_1024) and not args.swe_profile:
@@ -494,7 +513,14 @@ def main():
             for users in args.users or [8]:
                 for slots in args.slots:
                     result = Agents(
-                        measured, users, slots, args.seed, chunk=args.swe_chunk, costs=costs, pressure=args.swe_pressure
+                        measured,
+                        users,
+                        slots,
+                        args.seed,
+                        chunk=args.swe_chunk,
+                        costs=costs,
+                        pressure=args.swe_pressure,
+                        retire=args.swe_retire,
                     ).run()
                     print(json.dumps(dict(suffix_ms=costs, prompt_scale=scale, **result)), flush=True)
 

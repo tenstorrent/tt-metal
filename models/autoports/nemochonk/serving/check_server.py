@@ -14,7 +14,7 @@ from .probe_standin import probe
 
 
 @contextmanager
-def server(flags, *, ready_timeout, stats):
+def server(flags, *, ready_timeout, stats, launcher="launch"):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -23,7 +23,7 @@ def server(flags, *, ready_timeout, stats):
         [
             sys.executable,
             "-m",
-            __package__ + ".launch",
+            __package__ + "." + launcher,
             *flags,
             "--port",
             str(port),
