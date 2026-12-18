@@ -1614,14 +1614,16 @@ def _rs_common(input_tensor, weight_tensor, dim, cluster_axis, bias, dtype, mm_m
                rs_out, intermediate=None, fused_activation=None):
     if dim not in (3, -1):
         raise ValueError(f"automatmul: dim={dim}: the reduce-scatter runs on the last dim (3)")
-    if fused_activation is not None:
-        raise ValueError("automatmul: a fused activation before the reduction is not served")
     if isinstance(input_tensor, (list, tuple)):
         raise ValueError("automatmul: a two-tensor input (concatenated over K) is not served")
     cw, wt = _ccl_weight(weight_tensor, "rs", math_fidelity=_ckc_fid(compute_kernel_config), cluster_axis=cluster_axis)
     # the matmul's output (tt-metal returns it): materialized by the split path (automatmul's matmul, then the RS)
+    # GCL4 (F21): tt-metal's fused_activation applies to the matmul's output (bias included) before the reduction, as
+    # its returned mm_out shows (Galaxy 291832 probe rs_relu: PCC 1.0 against the per-partial activation): the matmul's
+    # own activation (fused in its epilogue where the plan fuses it, as amm.matmul)
     mm = matmul(input_tensor, wt if wt is not None else _rs_as_matmul_weight(cw), bias=bias, dtype=dtype,
-                memory_config=mm_mc, output_tensor=intermediate, compute_kernel_config=compute_kernel_config)
+                memory_config=mm_mc, output_tensor=intermediate, compute_kernel_config=compute_kernel_config,
+                activation=fused_activation)
     y = _op().automatmul_ccl_tt_rs(mm, cw, memory_config=rs_mc, output_tensor=rs_out)
     return [mm, y]
 

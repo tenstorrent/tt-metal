@@ -323,11 +323,14 @@ Tensor automatmul_launch(
     const Tensor& a,
     const Tensor& w,
     const Tensor& output,
-    const ttnn::experimental::prim::automatmul::LaunchSpec& spec) {
+    const ttnn::experimental::prim::automatmul::LaunchSpec& spec,
+    const std::vector<Tensor>& outs) {
     using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
+    Op::tensor_args_t args{a, w, output};
+    args.outs = outs;
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{.spec = &spec, .mesh_spec = nullptr, .native = std::nullopt, .hash = spec.hash},
-        Op::tensor_args_t{a, w, output});
+        args);
 }
 
 Tensor automatmul_native_launch(
@@ -354,11 +357,14 @@ Tensor automatmul_mesh_launch(
     const Tensor& a,
     const Tensor& w,
     const Tensor& output,
-    const ttnn::experimental::prim::automatmul::MeshLaunchSpec& spec) {
+    const ttnn::experimental::prim::automatmul::MeshLaunchSpec& spec,
+    const std::vector<Tensor>& outs) {
     using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
+    Op::tensor_args_t args{a, w, output};
+    args.outs = outs;
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{.spec = nullptr, .mesh_spec = &spec, .native = std::nullopt, .hash = spec.hash},
-        Op::tensor_args_t{a, w, output});
+        args);
 }
 
 }  // namespace ttnn::prim
