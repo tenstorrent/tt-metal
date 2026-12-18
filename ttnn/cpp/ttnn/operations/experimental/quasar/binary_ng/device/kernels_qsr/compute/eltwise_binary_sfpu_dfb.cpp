@@ -172,6 +172,10 @@ FORCE_INLINE void process_sfpu_tiles(
         copy_tile(dfb_post_rhs_id, b_one_entry ? 0u : i, i * 2 + 1);
         tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
 #endif
+    }
+    // SFPU operations can overwrite the broadcast's address modifiers and replay program. Finish all
+    // operand transfers before running them, as for the LHS above.
+    for (uint32_t i = 0; i < n; ++i) {
 #if HAS_ACTIVATIONS(POST)
         // Each tile's post activation runs its own SFPU init, which can overwrite what the binary op set up (a
         // TANH init rewrites the constant that divide's reciprocal reads), so the binary init runs before every tile.
@@ -275,21 +279,29 @@ void kernel_main() {
     auto& dfb_bin_rhs = dfb_post_rhs;
 #endif
 
-    // A VALUE operand is one entry for the whole op: wait for it once, and pop it at the end. Its activation chain runs
-    // once, into its post ring. Every compute thread takes its entry, also with no tiles.
-#if A_VALUE
-    PREPROCESS(LHS, dfb_pre_lhs, dfb_post_lhs, dfb_out_id, 1);
-    dfb_post_lhs.wait_front(1);
-#endif
-#if B_VALUE
-    PREPROCESS(RHS, dfb_pre_rhs, dfb_post_rhs, dfb_out_id, 1);
-    dfb_post_rhs.wait_front(1);
-#endif
-
     // Thread c of C consumes its own share, as in the native FPU kernel: the DFB hands consumer thread c the
     // sub-stream {c, c+C, ...}, whose length is floor(n/C) + (c < n mod C).
     const uint32_t num_threads = get_num_threads();
     const uint32_t my_tiles = num_tiles / num_threads + (get_my_thread_id() < num_tiles % num_threads ? 1u : 0u);
+
+    // A VALUE operand is one entry for the whole op: wait for it once, and pop it at the end. Its activation chain runs
+    // once, into its post ring. Every compute thread takes its entry, also with no tiles.
+#if A_VALUE
+    PREPROCESS(LHS, dfb_pre_lhs, dfb_post_lhs, dfb_out_id, 1);
+    if (my_tiles != 0) {
+        dfb_post_lhs.wait_front(1);
+    } else {
+        wait_input_credits(dfb_post_lhs_id, 1);
+    }
+#endif
+#if B_VALUE
+    PREPROCESS(RHS, dfb_pre_rhs, dfb_post_rhs, dfb_out_id, 1);
+    if (my_tiles != 0) {
+        dfb_post_rhs.wait_front(1);
+    } else {
+        wait_input_credits(dfb_post_rhs_id, 1);
+    }
+#endif
 
 #if A_HELD || B_HELD
     // As in the native FPU kernel: a cursor follows this thread's tiles, and a batch ends at the next multiple of the

@@ -967,6 +967,7 @@ device = ttnn.open_device(device_id=0)
 try:
     for i, entry in enumerate(SHARDS):
         name, strategy, shard_shape, rng, shape = entry[:5]
+        print(f"RUN {name}", flush=True)
         opts = entry[5] if len(entry) > 5 else {}
         torch.manual_seed(i)
         mem = memory_config(strategy, shard_shape, rng)
@@ -2740,7 +2741,7 @@ def test_native_held_broadcast_matches_the_oracle(name, knobs):
     the binary op another row or slab, and fails the exact comparison. A pad slot beside a held operand would hide a
     change; the uneven shard must take the NoC path and stay exact.
     """
-    p = _run_shard_arm(_HELD, timeout=1800, knobs=knobs)
+    p = _run_shard_arm(_HELD, timeout=1800, knobs={**knobs, "TT_METAL_LLK_ASSERTS": "1"})
     _check_arm(p, f"held broadcast, {name}")
 
 
@@ -3135,7 +3136,7 @@ def test_native_filled_broadcast_matches_the_oracle(name, knobs):
     A missed broadcast leaves one row, column or element of the tile and fails the exact comparison.
     Cases cover both operand slots, full batches, partial tiles and held-page changes.
     """
-    p = _run_shard_arm(_FILLED, timeout=1800, knobs=knobs)
+    p = _run_shard_arm(_FILLED, timeout=1800, knobs={**knobs, "TT_METAL_LLK_ASSERTS": "1"})
     _check_arm(p, f"float32 broadcast, {name}")
 
 
@@ -4058,7 +4059,7 @@ def test_native_mixed_dtypes_on_the_tail_rings_match_the_oracle(name, knobs):
 def test_native_mixed_dtype_broadcast_matches_the_oracle(name, knobs):
     """A ROW, COL, SCALAR or one-element (VALUE) float32 operand beside a bfloat16 one, on a and on b, and an outer-dim
     broadcast of the bfloat16 operand, must run native and match the oracle."""
-    p = _run_shard_arm(_MIXED_DTYPE_BCAST, timeout=1800, knobs=knobs)
+    p = _run_shard_arm(_MIXED_DTYPE_BCAST, timeout=1800, knobs={**knobs, "TT_METAL_LLK_ASSERTS": "1"})
     _check_arm(p, f"float32 and bfloat16 broadcast, {name}")
 
 
