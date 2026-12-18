@@ -14,7 +14,7 @@ import torch
 from helpers.format_config import DataFormat
 from helpers.llk_params import PackerReluType, StochasticRounding
 
-from ..l1_support import Geometry, L1Support, tiles_to_rows
+from ..l1_support import Geometry, L1Buffer, L1Support, rows_to_tiles, tiles_to_rows
 from ..storage import (
     DEST_32_BIT_FORMATS,
     INT_FORMAT_RANGE,
@@ -168,12 +168,15 @@ class Pack:
         edge_mask: Optional[PackEdgeMask] = None,
         stoch_rnd: StochasticRounding = StochasticRounding.No,
         geometry: Geometry = Geometry(),
+        l1_acc_onto: Optional[L1Buffer] = None,
     ) -> bytearray:
         """Pack Dest into L1, the T2 half that mirrors the unpacker.
 
         The stages are early conversion, ReLU, edge mask, then late conversion.
         `dest_format` cannot be inferred from `l1_format` because Dest follows
         the *unpacker's* output. Any `stoch_rnd` other than ``No`` warns.
+        `l1_acc_onto` is what L1 already holds, which L1 accumulation adds
+        the packed datums onto.
         """
         self.l1.check_dest_format(dest_format)
         self.check_pack_pair(dest_format, l1_format)
@@ -246,4 +249,30 @@ class Pack:
             # cast would wrap: an Int32 Dest of 1000 lands as 255 in UInt8.
             values = saturate_to_integer(values, values.dtype, l1_format)
         # Last, since the effects above work on tile positions.
-        return self.l1.write(tiles_to_rows(values, geometry), l1_format, geometry)
+        packed = self.l1.write(tiles_to_rows(values, geometry), l1_format, geometry)
+        if l1_acc_onto is None:
+            return packed
+        return self._accumulate_onto(packed, l1_acc_onto, l1_format, geometry)
+
+    def _accumulate_onto(
+        self,
+        packed: bytearray,
+        held: L1Buffer,
+        l1_format: DataFormat,
+        geometry: Geometry,
+    ) -> bytearray:
+        """L1 accumulation: each packed datum added to the one L1 holds.
+
+        Both are already in the L1 format, the sum is exact, and it lands in
+        L1 rounded to that format. An integer sum saturates.
+        """
+        new, old = (
+            rows_to_tiles(self.l1.read(buffer, l1_format, geometry), geometry)
+            for buffer in (packed, held)
+        )
+        if new.is_floating_point():
+            total = old.to(torch.float64) + new.to(torch.float64)
+        else:
+            total = old.to(torch.int64) + new.to(torch.int64)
+            total = saturate_to_integer(total, total.dtype, l1_format)
+        return self.l1.write(tiles_to_rows(total, geometry), l1_format, geometry)
