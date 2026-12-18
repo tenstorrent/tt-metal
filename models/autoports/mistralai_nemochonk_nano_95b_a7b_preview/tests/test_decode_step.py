@@ -10,7 +10,8 @@ python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.test_d
 - Inactive rows (NEMO_INACTIVE=1, default): a step with every row at -1 (the generator's warm-up), a step with the
   odd rows at -1 (B > 1), then every row active again, each active row vs its reference (RES inactive PASS/FAIL).
 - Speed: trace of DecodeStep (+ position advance), replay N times: ms/step; DRAM free after build.
-NEMO_CTX=<tokens> pads row 0's prompt with filler text to that context first (speed at a context).
+NEMO_NPROMPTS=n: rows cycle the first n prompts (default all 16; before 39eaaa1 rows cycled 4, so B=16 rows had 4
+distinct MoE route sets). NEMO_CTX=<tokens> pads row 0's prompt with filler text to that context first (speed at a context).
 """
 import os
 import sys
@@ -78,8 +79,9 @@ def main():
         W = per
         tables = [torch.arange(r * per, (r + 1) * per, dtype=torch.int32) for r in range(nslots)]
         seqs = []
+        npr = int(os.environ.get("NEMO_NPROMPTS", str(len(PROMPTS))))  # distinct prompts (rows cycle them)
         for r in range(B):
-            ids = t.encode(PROMPTS[r % len(PROMPTS)], bos=True, eos=False)
+            ids = t.encode(PROMPTS[r % npr], bos=True, eos=False)
             if r == 0 and ctx > len(ids):
                 filler = t.encode(" The quick brown fox jumps over the lazy dog." * (ctx // 8), bos=False, eos=False)
                 ids = [ids[0]] + filler[: ctx - len(ids)] + ids[1:]
