@@ -1526,10 +1526,8 @@ void ControlPlane::order_ethernet_channels() {
             }
             const auto& soc_desc = this->cluster_.get().get_soc_desc(phys_chip_id);
             // Both ends must pick the same side to sort by its own channels, so the tiebreak is the
-            // address, which every rank and descriptor agrees on.
-            if (neighbor_asic_id.has_value() &&
-                physical_system_descriptor_->get_physical_node_id(src_asic_id) >
-                    physical_system_descriptor_->get_physical_node_id(neighbor_asic_id.value())) {
+            // ASIC id, which every rank and descriptor agrees on.
+            if (neighbor_asic_id.has_value() && src_asic_id > neighbor_asic_id.value()) {
                 std::sort(eth_chans.begin(), eth_chans.end(), [&soc_desc](const auto& a, const auto& b) {
                     auto translated_coords_a = soc_desc.get_eth_core_for_channel(a, CoordSystem::TRANSLATED);
                     auto translated_coords_b = soc_desc.get_eth_core_for_channel(b, CoordSystem::TRANSLATED);
