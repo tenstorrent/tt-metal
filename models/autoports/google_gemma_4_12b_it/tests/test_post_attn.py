@@ -190,6 +190,13 @@ def run_layer(mesh, cfg, layer, batches, full, ready, iters=int(os.environ.get("
                 [attn_d, xi, xo2, xob2, W2.w["o"], W2.w["gu"], W2.w["d"], W2.gam(th)] + ([prof_d] if prof_d else [])
             )
             ttnn.generic_op(ios[1], progs[1])
+        # P4_NPROG=n: n program objects built alike (same weights), run in turn
+        for _ in range(int(os.environ.get("P4_NPROG", "1")) - 1):
+            progs.append(
+                pa.build_program(mesh, W, attn_d, xres_d, xo_d, xob_d, B, ready, full=full, prof=prof_d, th=th)
+            )
+            ios.append(io)
+            ttnn.generic_op(io, progs[-1])
         # P4_AG=k: a small ttnn.all_gather (as the decode sampler runs once per step) before every k-th iteration
         ag = int(os.environ.get("P4_AG", "0"))
         agt = None
