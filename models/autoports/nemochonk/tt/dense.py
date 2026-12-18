@@ -74,7 +74,7 @@ class Wide:
         cb = b._cb
         cbs = [
             cb(3, 9 * 2048, tensor=res),
-            cb(4, 12 * 2048),
+            cb(4, 12 * 2048, tensor=recv),
             cb(5, 3 * 2048),
             cb(6, 2048),
             cb(7, 3 * 2048),
@@ -93,7 +93,7 @@ class Wide:
                 b.core,
                 [self.gamma.buffer_address(), recv.buffer_address(), ttnn.get_global_semaphore_address(sem), *peers],
             ),
-            config=ttnn.ReaderConfigDescriptor(),
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
         )
         compute = ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / "wide_compute.cpp"),

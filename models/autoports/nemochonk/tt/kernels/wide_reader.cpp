@@ -4,7 +4,6 @@
 void kernel_main() {
     constexpr uint32_t workers = get_compile_time_arg_val(0);
     const uint32_t gamma = get_arg_val<uint32_t>(0);
-    const uint32_t recv = get_arg_val<uint32_t>(1);
     const uint32_t sem = get_arg_val<uint32_t>(2);
     constexpr auto args = TensorAccessorArgs<1>();
     const auto src = TensorAccessor(args, gamma, 6144);
@@ -30,8 +29,6 @@ void kernel_main() {
     noc_semaphore_wait_min(ready, 4);
     noc_semaphore_set(ready, 0);
     cb_reserve_back(4, 12);
-    noc_async_read(get_noc_addr(recv), get_write_ptr(4), 24576);
-    noc_async_read_barrier();
     cb_push_back(4, 12);
     cb_pop_front(10, 3);
 }
