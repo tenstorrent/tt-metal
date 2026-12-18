@@ -26,15 +26,7 @@ uint32_t unary_nparams_of(const ActKey& key);
 // and their include switches, plus AMM_MATH_ACT; odt: the output dtype (the op's input dtype after the matmul).
 // Throws std::invalid_argument for an op tt-metal has no SFPU form of.
 Defines unary_act_defines(const ActKey& key, Dt odt);
-// NAT12 (DESIGN.md "Native epilogue: price"): a UNARY key's ttnn UnaryOpType name ("EXP", ...; "" if unknown)
+// NAT12: a UNARY key's ttnn UnaryOpType name ("" if the enum has none)
 std::string unary_op_name(const ActKey& key);
-// NAT12: the math thread's cycles of one AMM_MATH_EPI(n) application, per tile (tile) and per application (call: the
-// op's init + mm2d_compute's matmul re-init after it), from the per-op table (amm_unary.cpp), or the table's bound for
-// an op it does not list
-struct UnaryCycles {
-    double tile = 0.0, call = 0.0;
-    bool listed = false;
-};
-UnaryCycles unary_cycles(const ActKey& key);
 
 }  // namespace ttnn::experimental::prim::automatmul::hw

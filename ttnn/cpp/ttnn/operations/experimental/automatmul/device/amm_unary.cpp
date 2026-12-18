@@ -56,35 +56,22 @@ Defines unary_act_defines(const ActKey& key, Dt odt) {
 }
 
 std::string unary_op_name(const ActKey& key) {
-    const auto op = static_cast<ttnn::operations::unary::UnaryOpType>(key.p0 & 0xFFFFu);
-    return std::string(enchantum::to_string(op));
+    return std::string(enchantum::to_string(static_cast<ttnn::operations::unary::UnaryOpType>(key.p0 & 0xFFFFu)));
 }
 
 namespace {
-// Math-thread AICLK cycles of tt-metal's SFPU op (get_defines' SFPU_OP_INIT / FUNC_ACTIVATION, fp32 Dst, math_approx_mode
-// false as every automatmul program and tt-metal's unary program) per 32x32 tile and per application (the op's init,
-// then mm2d_compute's matmul_block_init + row_mop_init). Source: act_probe.cpp's AMM_MATH_ACT mode (one core, 8 / 2
-// tiles per application, R = 8 / 264 passes differenced: per tile = (c8 - c2) / 6, per call = c2 - 2 tile); see
-// DESIGN.md "Native epilogue: price" for the job and the per-op values. Empty until that job: every op is priced at
-// UNARY_BOUND.
-const std::map<std::string, UnaryCycles>& unary_table() {
-    static const std::map<std::string, UnaryCycles> m{};
-    return m;
-}
-// An op the table does not list: the dearest stock fp32 SFPU epilogue measured (accurate erf GELU, 2830.98 cycles per
-// tile, amm_hw.cpp act_ab) per tile and 200 cycles per application: an upper bound [B], not a fit
-constexpr UnaryCycles UNARY_BOUND{2830.98, 200.0, false};
-}  // namespace
-
-UnaryCycles unary_cycles(const ActKey& key) {
-    const auto& t = unary_table();
-    const auto it = t.find(unary_op_name(key));
-    if (it == t.end()) {
-        return UNARY_BOUND;
+// NAT12: hw::act_defines' UNARY builder: the price check (hw::unary_cycles throws for an op without a measured price,
+// before any program is built; the table's op name must be this ttnn's), then tt-metal's defines
+Defines priced_unary_defines(const ActKey& key, Dt odt) {
+    const auto c = unary_cycles(key);
+    const std::string name = unary_op_name(key);
+    if (*c.name && name != c.name) {  // (an empty name: the UNARY_BOUND hook's bound price)
+        throw std::invalid_argument("automatmul: UnaryOpType " + std::to_string(key.p0 & 0xFFFFu) + " is " + name +
+                                    " in this ttnn but " + c.name + " in hw::unary_table: re-measure the table");
     }
-    UnaryCycles c = it->second;
-    c.listed = true;
-    return c;
+    return unary_act_defines(key, odt);
 }
+[[maybe_unused]] const bool nat12_unary_defines_registered = (unary_defines_fn() = &priced_unary_defines, true);
+}  // namespace
 
 }  // namespace ttnn::experimental::prim::automatmul::hw

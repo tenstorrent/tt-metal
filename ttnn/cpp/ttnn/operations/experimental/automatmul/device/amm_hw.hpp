@@ -10,6 +10,8 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
+#include <tuple>
 #include <optional>
 #include <string>
 #include <utility>
@@ -53,6 +55,10 @@ uint32_t act_half(const std::optional<ActKey>& key, uint32_t M, uint32_t th);
 using Defines = std::vector<std::pair<std::string, std::string>>;
 // odt (NAT12): the output dtype, for a UNARY key's tt-metal defines (get_defines' input dtype)
 Defines act_defines(const std::optional<ActKey>& key, uint32_t half, Dt odt = Dt::BF16);
+// NAT12: a UNARY key's defines builder (tt-metal's get_defines; amm_unary.cpp registers it at load, so the planner and
+// program builders compile without ttnn's unary headers)
+using UnaryDefinesFn = Defines (*)(const ActKey&, Dt);
+UnaryDefinesFn& unary_defines_fn();
 Defines fast_mm_defines(uint32_t th);
 double out_scale(const std::optional<ActKey>& key, Dt odt);
 // bytes of one th x 32 tile in dtype d (bf8: th 32 datums + th 2 exponents; bf4: th 16 + th 2)
@@ -85,6 +91,14 @@ double act_cycles(const std::optional<ActKey>& key, uint32_t half);
 // tt-metal's SFPU op before each final subblock's commit, amm_epi.h AMM_MATH_EPI): the models add act_math_part to the
 // math thread's share of each final subblock and act_pack_part to the pack side's
 double act_cyc_arg(const std::optional<ActKey>& key);
+// NAT12: a UNARY key's math-thread cycles per tile and per application, and the op's name as measured (amm_hw.cpp
+// unary_table; throws std::invalid_argument for an op the table does not hold)
+struct UnaryCycles {
+    const char* name = "";
+    double tile = 0.0, call = 0.0;
+};
+const std::map<std::tuple<uint32_t, uint32_t, uint32_t>, UnaryCycles>& unary_table();
+UnaryCycles unary_cycles(const ActKey& key);
 inline double act_pack_part(double act_cyc) { return act_cyc > 0.0 ? act_cyc : 0.0; }
 inline double act_math_part(double act_cyc) { return act_cyc < 0.0 ? -act_cyc : 0.0; }
 // extra cycles on a core that packs `tiles` final output tiles (_hw.act_tail_cycles)

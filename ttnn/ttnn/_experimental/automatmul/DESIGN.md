@@ -13278,6 +13278,51 @@ die: new <= old (1.2-2.8 % faster) and new <= tt (0.87-0.90). Default on.
 measured old runs (13.10-13.31) by up to -4.8 %. The per-die spread of the new prices for one placement comes from the
 cases' per-die inputs, not examined here; the residuals belong with FIT-3's sub-device read terms.
 
+### 2.70 Every ttnn unary activation in the compute epilogue (NAT12, 2026-12-18)
+
+**The gap.** An activation outside the pack-thread epilogue's list (relu + the ten KernelActivations of §2.13 / round
+3: ttnn.linear's strings exp, sqrt, rsqrt, recip, log, log1p, log2, log10, sin, cos, sinh, cosh, abs, sign, square,
+xielu, hardmish, mish, mish_approx, and any other ttnn.UnaryOpType / UnaryWithParam) ran after the call as one
+`ttnn.unary_chain` (USE §2.40; py `_matmul` and `_gcb_matmul`): one more op, the output read and written once more.
+tt-metal does the same for `linear(activation=...)` without core_grid (matmul.cpp:399-405 trailing_activation, :499
+unary_chain: for *every* activation, fused list included) and TT_THROWs on any other op in
+`program_config.fused_activation` (matmul_utilities.hpp get_activation_type). Inventory of every op around our
+programs: scratchpad/nat12/inventory.md.
+
+**Change.** Such an op is the key KEY:UNARY:p0:p1:p2 (p0 = UnaryOpType | parameter count << 16, p1 / p2 the parameters'
+fp32 bits; py `_unary_key`) and runs in the program: tt-metal's own SFPU code for it (unary_op_utils `get_defines`,
+id ACTIVATION, idst i_: the defines its unary program and its bmm / minimal_matmul kernels use) on the math thread over
+each final subblock's Dst tiles, after the fused bias, right before the commit (`amm_epi.h` AMM_MATH_EPI, shared with
+GCB4's pipes, §2.69 "Native epilogue"). Kernels: compute.cpp (BANDS, GATHER, ROWS, GCB) as GCB4 wrote it, and
+mm2d_compute.cpp (1D, 2D, batched; the collectives' 2D programs, which GCL wires): AMM_MATH_EPI(n) runs the op's init
+then the op (BH LLK: reciprocal's, typecast's, unary max / min's, signbit's and the compare-with-zero ops' SFPU init
+reprograms ADDR_MOD_6, which mm_fast.h's row MOP also uses), and mm2d_compute re-inits the matmul (matmul_block_init +
+row_mop_init) after it for the next subblock, as its bias pass does. math_approx_mode: tt-metal's unary program runs
+every op with math_approx_mode false (unary_program_factory.cpp:545), and so does every automatmul program, so the
+numerics are tt-metal's op on the fp32 Dst value (tt-metal's chain applies it to the rounded output: ours is at least
+as accurate, notably for a bf8 / bf4 output); the op's own fast / approximate parameter (exp's, mish_approx's, ...) is
+passed as given. Host: `hw::act_defines` builds them through a builder amm_unary.cpp registers (the planner and the
+program builders compile without ttnn's unary headers: the offline harnesses link). After an unfused bias (R9a / R9c)
+the op rides in the bias add's post-activations (binary_ng runs the same SFPU code), as before for the fused list.
+
+**Beyond tt.** `program_config.fused_activation` with any unary op now runs (fused) where tt-metal's matmul TT_THROWs;
+`activation=` with any op is one program where ttnn.linear runs two.
+
+**Price (first principles, measured per op).** The op holds the math thread: each final subblock's math share grows by
+`tiles x tile + call` (cost2d / cost1d tails: `hw::act_cyc_arg` < 0 marks a math-thread epilogue, `act_math_part` goes
+into per_sub, `act_pack_part` into the pack side's pass; the serial tails (BANDS, ROWS, GCB and the closed forms that sum
+the epilogue) take its magnitude). `tile` and `call` (the op's init + the matmul re-init) are one measured hardware
+constant per op and parameter set (`hw::unary_table`): kernels/act_probe.cpp's AMM_MATH_ACT mode times AMM_MATH_EPI on
+8 and 2 fp32 Dst tiles (R = 8 / 264 passes differenced, the RISC wall clock in AICLK cycles), test_unary_cycles, every
+UnaryOpType tt-metal's get_defines takes. A parameter set not in the table takes the dearest measured set of the same op;
+an op not in the table is refused at planning (no price without a measurement; debug hook UNARY_BOUND=1 prices it at an
+upper bound, for the measuring job only). The per-application `call` is spread over 8 tiles (ACT_MATH_TILES_PER_CALL,
+the same subblock-size assumption as ACT_LM_TILES_PER_CALL). Table source: NAT12_TABLE_JOB.
+
+**Offline.** NAT12_OFFLINE.
+
+**Device.** NAT12_DEVICE.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.

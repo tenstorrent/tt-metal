@@ -8,7 +8,6 @@
 // register with classes is qwen38-mm-bw/fp_model/CONSTANTS_REGISTER.md §1. DESIGN §1.6, §1.7, §2.8, §2.15.
 
 #include "amm_hw.hpp"
-#include "amm_unary.hpp"
 #include "amm_debug.hpp"
 
 // the cycle-model hooks round as the Python reference: no FMA contraction
@@ -21,6 +20,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
@@ -199,6 +199,11 @@ uint32_t act_half(const std::optional<ActKey>& key, uint32_t M, uint32_t th) {
     return 16;
 }
 
+UnaryDefinesFn& unary_defines_fn() {
+    static UnaryDefinesFn f = nullptr;
+    return f;
+}
+
 Defines act_defines(const std::optional<ActKey>& key, uint32_t half, Dt odt) {
     if (!key.has_value()) {
         return {};
@@ -206,8 +211,11 @@ Defines act_defines(const std::optional<ActKey>& key, uint32_t half, Dt odt) {
     if (key->op == "RELU") {
         return {{"AMM_PACK_RELU", "1"}};
     }
-    if (key->op == "UNARY") {  // NAT12: tt-metal's SFPU defines on the math thread (amm_epi.h AMM_MATH_ACT)
-        return unary_act_defines(*key, odt);
+    if (key->op == "UNARY") {  // NAT12: tt-metal's SFPU defines (amm_unary.cpp registers the builder: it needs ttnn)
+        if (unary_defines_fn() == nullptr) {
+            throw std::invalid_argument("automatmul: no UNARY activation defines in this build (amm_unary.cpp)");
+        }
+        return unary_defines_fn()(*key, odt);
     }
     Defines impl;
     if (act_fast(*key)) {
@@ -489,7 +497,50 @@ double act_cycles(const std::optional<ActKey>& key, uint32_t half) {
 
 double act_cyc_arg(const std::optional<ActKey>& key) {
     const double c = act_cycles(key, 0);
-    return is_unary_key(key) ? -c : c;
+    return (key.has_value() && key->op == "UNARY") ? -c : c;
+}
+
+// NAT12 (DESIGN.md "Native epilogue: price"): math-thread AICLK cycles of tt-metal's SFPU op for a UNARY key (the
+// get_defines SFPU_OP_INIT / FUNC_ACTIVATION pair, fp32 Dst, math_approx_mode false as every automatmul program and
+// tt-metal's unary program) per 32x32 tile and per application (the op's init + mm2d_compute's matmul_block_init +
+// row_mop_init after it), keyed by the key's (p0, p1, p2) = (UnaryOpType value | parameter count << 16, the parameters'
+// fp32 bits) in this tree (the op's name is checked against ttnn's enum where the program's defines are built:
+// amm_unary.cpp priced_unary_defines). Source: act_probe.cpp's AMM_MATH_ACT mode (one core, 8 and 2 tiles per application,
+// R = 8 / 264 passes differenced: tile = (c8 - c2) / 6, call = c2 - 2 tile): one measured hardware constant per op and
+// parameter set, DESIGN.md "Native epilogue: price" (job, node, values). Parameters the table does not hold for a
+// measured op: the dearest of that op's measured parameter sets (its code for other parameter values is one of them).
+const std::map<std::tuple<uint32_t, uint32_t, uint32_t>, UnaryCycles>& unary_table() {
+    static const std::map<std::tuple<uint32_t, uint32_t, uint32_t>, UnaryCycles> m{
+        // UNARY_TABLE_BEGIN (gen_unary_table.py from the probe's UNARY_CYC lines: {p0, p1, p2}, {name, tile, call})
+        // UNARY_TABLE_END
+    };
+    return m;
+}
+
+UnaryCycles unary_cycles(const ActKey& key) {
+    const auto& t = unary_table();
+    const auto it = t.find({key.p0, key.p1, key.p2});
+    if (it != t.end()) {
+        return it->second;
+    }
+    std::optional<UnaryCycles> worst;
+    for (const auto& [k, c] : t) {
+        if ((std::get<0>(k) & 0xFFFFu) == (key.p0 & 0xFFFFu) &&
+            (!worst || c.tile + c.call / 8.0 > worst->tile + worst->call / 8.0)) {
+            worst = c;
+        }
+    }
+    if (worst) {
+        return *worst;
+    }
+    // Debug hook UNARY_BOUND (_debug.py): an unmeasured op priced at an upper bound (the dearest stock fp32 SFPU
+    // epilogue, accurate erf GELU: 2830.98 per tile, act_ab; 200 per application) for the job that measures the
+    // table; off, such an op is refused (no price without its measurement)
+    if (debug::get_or("UNARY_BOUND", "") == "1") {
+        return UnaryCycles{"", 2830.98, 200.0};
+    }
+    throw std::invalid_argument("automatmul: activation UnaryOpType " + std::to_string(key.p0 & 0xFFFFu) +
+                                " has no measured epilogue cycles (hw::unary_table); it cannot be priced");
 }
 
 double act_tail_cycles(const std::optional<ActKey>& key, uint32_t tiles, uint32_t M, uint32_t th) {

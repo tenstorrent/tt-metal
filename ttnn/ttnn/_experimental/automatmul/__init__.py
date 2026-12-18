@@ -163,6 +163,8 @@ def _act_arg(activation):
     if activation is None:
         return None
     if isinstance(activation, str):
+        if activation.startswith("KEY:"):  # NAT12: a C++ key as given (KEY:UNARY:... from _unary_key)
+            return activation
         if activation.lower() not in ACT_STRINGS:
             raise ValueError(f"activation {activation!r} not supported; one of {sorted(ACT_STRINGS)}")
         return activation.lower()
@@ -837,7 +839,7 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
             activation = fused
         elif not _same_act(activation, fused):
             raise ValueError(f"activation={activation!r} and program_config.fused_activation={fused!r} differ")
-    activation, trail = _split_act(activation)  # USE: an activation automatmul does not fuse runs after the call
+    activation, trail = _split_act(activation)  # trail: an op the pack-thread epilogue lacks (NAT12: KEY:UNARY, fused)
     ckc_fid = _ckc_fidelity(compute_kernel_config)
     if math_fidelity is not None and ckc_fid is not None and _fid_name(math_fidelity) != ckc_fid:
         raise ValueError(f"math_fidelity={math_fidelity} and compute_kernel_config.math_fidelity={ckc_fid} differ")
@@ -874,8 +876,8 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         if _is_swiglu(act) and not w.pairs:
             raise ValueError('activation="swiglu" needs a paired weight: prepare_weight(device, (W_gate, W_up), '
                              'swiglu=True)')
-        # (NAT6, F13: a bfloat4_b output is taken, as tt-metal's linear: the matmul writes bf4, unary_chain runs on it;
-        # exabox 291640: tt-metal accepts it, its accuracy that of bf4 rounding before the activation)
+        # (NAT6, F13: a bfloat4_b output is taken; tt-metal's linear writes bf4 and runs unary_chain on it, exabox
+        # 291640; NAT12 applies the op to the fp32 result before the bf4 pack)
         if trail is not None:  # NAT12: fused natively (tt-metal's SFPU op on the final Dst tiles), no unary_chain
             act = _unary_key(trail)
             trail = None
