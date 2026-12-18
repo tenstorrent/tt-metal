@@ -41,8 +41,8 @@ void bind_unary_backward_two_float(
         Args:
             grad_tensor (ttnn.Tensor): the input gradient tensor.
             input_tensor (ttnn.Tensor): the input tensor.
-            min (float): the input threshold value.
-            max (float): the input value.
+            min (float): the threshold the input is compared against (`threshold` in torch).
+            max (float): the value used where the input is at or below the threshold (`value` in torch).
 
         Keyword args:
             memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
@@ -1083,7 +1083,7 @@ void py_module(nb::module_& mod) {
     bind_unary_backward_two_float<"threshold_bw">(
         mod,
         &ttnn::threshold_bw,
-        R"doc(Performs backward operations for threshold on :attr:`input_tensor`, :attr:`threshold`, :attr:`value` with given :attr:`grad_tensor`.)doc");
+        R"doc(Performs backward operations for threshold on :attr:`input_tensor`, :attr:`min`, :attr:`max` with given :attr:`grad_tensor`.)doc");
 
     bind_unary_backward_two_float_with_default<"softplus_bw">(
         mod,
