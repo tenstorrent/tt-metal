@@ -77,7 +77,7 @@ def unique_experts(routes, length):
     return sum(layer.unique().numel() for layer in routes.unbind(1))
 
 
-def roofline(length, hits=None, *, context=None, compact=False, head_precision="bf16"):
+def roofline(length, hits=None, *, context=None, compact=False, head_precision="bf16", bfp8_w1=False):
     # B1 uses exactly ten experts per layer, independent of their IDs.
     ids = torch.arange(10).view(1, 1, 1, 10).expand(1, floors.MOE, 1, 10)
     # The device page table rounds up to 1024 tokens. Match tt.bench
@@ -89,7 +89,10 @@ def roofline(length, hits=None, *, context=None, compact=False, head_precision="
     parts = floors.decode(
         ids, length, bfp8_vocab=vocab, cache_bytes=17 / 16 if compact else 2, index_shards=decode_shards
     )
-    step = sum(parts.values()) / floors.BANDWIDTH
+    # The prompt reader consumes the BF16 shadow. Only B1 decode
+    # transfers native BFP8_B W1. Keep the full fixed prompt cost below.
+    saving = floors.MOE * floors.H * 4096 // floors.TP * (2 - 17 / 16) if bfp8_w1 else 0
+    step = (sum(parts.values()) - saving) / floors.BANDWIDTH
     fpu = sum(floors.prefill(length, index_shards=prefill_shards).values())
     # Account for one read of the projection and norm weights per prompt.
     fixed = sum(
@@ -135,7 +138,12 @@ def report(row, limits, hits=None):
         return result
     compact = bool(row.get("kv_tokens")) and CacheSize(row["kv_tokens"], row.get("capacity", 1)).compact
     roof = roofline(
-        length, hits, context=row.get("context"), compact=compact, head_precision=row.get("head_precision", "bf16")
+        length,
+        hits,
+        context=row.get("context"),
+        compact=compact,
+        head_precision=row.get("head_precision", "bf16"),
+        bfp8_w1=row.get("bfp8_w1", False),
     )
     result.update(floor=roof, decode_share=roof["decode_ms"] / row["mean_step_ms"])
     for key in ("ttft_s", "ttft_lower_s", "ttft_max_union_s"):

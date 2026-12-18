@@ -9,6 +9,7 @@ import torch.nn.functional as F
 import ttnn
 
 from ..dense import BF16, Exchange, Wide, args, coords, flat, ring, stream
+from ..dispatch import BFP8_W1
 from ..terminal.head import compute
 from . import layout
 from .reader_rows import reserve
@@ -263,7 +264,7 @@ class MoE:
     dual_phases = 4
     emulate_shared = None
     test_w1 = False
-    bfp8_w1 = False
+    bfp8_w1 = BFP8_W1
 
     def __init__(self, mesh, ckpt, index, cache=None):
         self.mesh = mesh
@@ -324,7 +325,7 @@ class MoE:
     single_readers = 31
     weight_vc = 0
     # W1 prefetch, 8-tile requests and one corrected reciprocal per gate.
-    schedule = 7 | (1 << 16) | (1 << 20) | (1 << 21) | (6 << 22) | (3 << 25)
+    schedule = 103882759 if BFP8_W1 else 7 | (1 << 16) | (1 << 20) | (1 << 21) | (6 << 22) | (3 << 25)
     batch_routing = 0
     profile_workers = False
     precise = True

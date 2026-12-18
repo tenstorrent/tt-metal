@@ -2,6 +2,7 @@
 """QB2 Tensix kernel configuration ring and worker L1 budget, shared with vLLM."""
 
 import argparse
+import os
 
 from .cache_size import CacheSize, default_tokens
 
@@ -10,6 +11,7 @@ from .cache_size import CacheSize, default_tokens
 UNRESERVED = 1_530_976
 DEFAULT_RING_KIB = 149
 HEAD_PRECISION = "bfp8"
+BFP8_W1 = os.environ.get("NEMO_BFP8_W1", "0") == "1"
 DEFAULT_TRACE_BYTES = 64_000_000
 PACKED_TRACE_BYTES = 96_000_000
 WIDE_TRACE_BYTES = 160_000_000

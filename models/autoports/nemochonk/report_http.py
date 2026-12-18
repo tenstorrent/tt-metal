@@ -64,7 +64,8 @@ def contribution(point, batch, step, route):
     owners = grouped and compact and batch == 16
     full_head = {"bf16": 0, "bfp8": 65536, "mixed": 216 * 32 * 8}[point["head_precision"]]
     kv_bytes = 17 / 16 if compact else 2
-    parts = floors.decode(route[None], 0, bfp8_vocab=full_head)
+    shared = floors.MOE if batch == 1 and point.get("bfp8_w1", False) else 0
+    parts = floors.decode(route[None], 0, bfp8_vocab=full_head, bfp8_shared_layers=shared)
     for c in context:
         shards = 4 if heads or owners or (batch == 1 and length >= 262144 and c >= 65535) else 1
         parts["DSA KV"] += floors.DSA * min(c, 2047) * 512 * kv_bytes / (4 if heads else 1)

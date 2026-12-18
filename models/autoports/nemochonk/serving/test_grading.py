@@ -52,6 +52,11 @@ class TestGrading(unittest.TestCase):
         self.assertAlmostEqual(control["ttft_lower_s"] - smaller["ttft_lower_s"], 2 * saved_ms / 1000)
         self.assertEqual(control["fpu_s"], smaller["fpu_s"])
 
+    def test_native_w1_only_on_decode(self):
+        control, native = roofline(128), roofline(128, bfp8_w1=True)
+        self.assertAlmostEqual(control["decode_ms"] - native["decode_ms"], 0.16128)
+        self.assertAlmostEqual(control["ttft_lower_s"] - native["ttft_lower_s"], 0.00016128)
+
     def test_prompt_routes(self):
         ids = torch.arange(10).view(1, 1, 10).expand(128, 28, 10).clone()
         self.assertEqual(unique_experts(ids, 128), 280)

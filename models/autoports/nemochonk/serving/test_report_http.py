@@ -40,6 +40,7 @@ class TestServedRoutes(unittest.TestCase):
         step = dict(active=16, context_min=32768, context_max=32768, contexts=[32768] * 16)
         hits, cost = contribution(point, 16, step, routes)
         self.assertEqual(hits, 160)
+        self.assertEqual(contribution(dict(point, bfp8_w1=True), 16, step, routes), (hits, cost))
         control = floors.decode(routes[None], 32768, index_shards=4, kv_shards=4, bfp8_vocab=65536)
         self.assertAlmostEqual(cost, 1000 * sum(control.values()) / floors.BANDWIDTH)
 

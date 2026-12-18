@@ -16,7 +16,7 @@ from urllib.request import Request, urlopen
 import torch
 
 from ..eval.common import collect_metrics, counter_delta
-from ..tt.dispatch import HEAD_PRECISION, ring_option, service_options
+from ..tt.dispatch import BFP8_W1, HEAD_PRECISION, ring_option, service_options
 from .check_server import server
 from .launch import NAME, interleave_options, options, sampling_options
 
@@ -253,6 +253,7 @@ def run(base, args, stats, ids):
                 users=users,
                 context=args.context,
                 head_precision=HEAD_PRECISION,
+                bfp8_w1=BFP8_W1,
                 stats_offset=offset,
                 kv_tokens=args.kv_tokens,
                 capacity=args.users,
