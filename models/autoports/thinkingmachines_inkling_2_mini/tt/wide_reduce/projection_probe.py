@@ -98,6 +98,8 @@ def check(mesh, groups, rows, index, weights, tensors):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--coalesce", action="store_true")
+    parser.add_argument("--block", action="store_true")
+    parser.add_argument("--share", action="store_true")
     parser.add_argument("--group", type=int, choices=(4, 8), default=4)
     options = parser.parse_args()
     torch.set_num_threads(3)
@@ -108,8 +110,8 @@ if __name__ == "__main__":
     )
     try:
         groups = (
-            WideReduce(mesh, group=options.group),
             WideReduce(mesh, group=options.group, coalesce=options.coalesce),
+            WideReduce(mesh, group=options.group, coalesce=options.coalesce, block=options.block, share=options.share),
         )
         for i in (0, 5):
             data = ckpt.layer(i, experts=None)

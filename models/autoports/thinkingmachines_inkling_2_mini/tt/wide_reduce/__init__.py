@@ -21,10 +21,11 @@ from .projected import all_cores, producers
 class WideReduce:
     """Keep the object alive across trace capture and replays, including the associated fabric semaphores."""
 
-    def __init__(self, mesh, *, group=0, coalesce=False):
+    def __init__(self, mesh, *, group=0, coalesce=False, block=False, share=False):
         if group not in (0, 4, 8, 16, 32):
             raise ValueError("Use 4, 8, 16 or 32 tiles per group, or 0 for whole stripes")
         self.group = group
+        self.block, self.share = block, share
         self.flags = [("INK_SUM_GROUP", str(group))] if group else []
         if coalesce:
             if not group:
@@ -154,12 +155,16 @@ class WideReduce:
             if self.group not in (4, 8):
                 raise ValueError("Projection requires four- or eight-tile reduction groups")
             extra = [("INK_SUM_PROJECT", "1")]
-            producer_kernels, banks = producers(self.fabric.workers, blocks, *projection)
+            producer_kernels, banks = producers(
+                self.fabric.mesh, self.fabric.workers, blocks, *projection, block=self.block, share=self.share
+            )
             # CB0 spans the full grid. The writer's local base is the remote
             # address of CB0 on each of the two target reduction workers.
             cbs[0] = fp32_cb(0, blocks, all_cores())
             cbs.extend(banks)
             sems.append(ttnn.SemaphoreDescriptor(2, ttnn.CoreType.WORKER, all_cores(), 0))
+            if self.share:
+                sems.extend(ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores(), 0) for i in (3, 4))
         program = ttnn.MeshProgramDescriptor()
         f = self.fabric
         for rank, coord in enumerate(f.coords):

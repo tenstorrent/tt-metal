@@ -1,4 +1,4 @@
-Current item: profile both reductions inside the full decoder including read, compute and store overlap | started 2026-12-18 21:02:55 UTC | next: isolate the next largest critical path and verify real chat drift | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: reduce repeated WO activation reads and group four projected rows per FPU instruction sequence | started 2026-12-18 21:04:31 UTC | next: verify independent projection and transport gains on dynamic inputs | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1702,7 +1702,7 @@ ed3931ed4ec passed the four bound pairs. Dynamic head, unshared precision mappin
 
 ### Balance projection tiles over all workers
 
-At a 1024-row controlled visit each group of 24 workers projects 52 Q/gate columns, 9 K columns and 9 V columns per 32 rows. Four workers each own three active columns in branch zero. The others each receive a different mix. After distribution all 96 workers can read any of the four groups. Partition the 2240 column-major output tiles into 96 intervals, each spanning one or two weight columns. The most loaded worker performs 24 projections, vs up to 32 previously. For 144 HiFi4 tile products at 256 cycles each and 1350 MHz, this can save 218 µs per 1024 rows on compute alone. A second version double-buffers inputs, with two 288 KiB activation banks, shortening each launch to 512 rows to cap the row store at 144 KiB. A full 288 KiB gather per projection takes at least 5.9 µs at 50 GB/s local NoC bandwidth. Expect up to 142 µs additional per 1024 rows if hidden. Weigh against extra launch and fabric initialization. Estimate 0.09 h plus 0.05 device h. Require no changes in rank-local values and verify against FP32 inputs.
+At a 1024-row controlled visit each group of 24 workers projects 52 Q/gate columns, 9 K columns and 9 V columns per 32 rows. Four workers each own three active columns in branch zero. The others each receive a different mix. After distribution all 96 workers can read any of the four groups. Partition the 2240 column-major output tiles into 96 intervals, each spanning one or two weight columns. The most loaded worker performs 24 projections, vs up to 32 previously. For 144 HiFi4 tile products at 64 cycles each and 1350 MHz, this can save 54.6 µs per 1024 rows on compute alone. A second version double-buffers inputs, with two 288 KiB activation banks, shortening each launch to 512 rows to cap the row store at 144 KiB. A full 288 KiB gather per projection takes at least 5.9 µs at 50 GB/s local NoC bandwidth. Expect up to 142 µs additional per 1024 rows if hidden. Weigh against extra launch and fabric initialization. Estimate 0.09 h plus 0.05 device h. Require no changes in rank-local values and verify against FP32 inputs.
 
 ### HTTP teacher run at 8a98e57bd17
 
@@ -1715,3 +1715,9 @@ The 100 SWE recipe tags are checked in order. Pull missing images singly, loggin
 ### Timing both in-layer TP exchanges
 
 The B1 32K clock at 17e95aa29d1 indicates 0.560 ms for attention reduction after publishing and 0.402 ms for the expert sum including publication. At B16 these cost 1.614 and 2.295 ms. Capture per-worker clocks for the source, release from peers, on-chip gather, concurrent history/parameter reads, combination, and writeback. This bounds the gain from overlapping any given transfer and records how much of the history cost is actually exposed. Require valid monotone marks on both timelines at all 48 visits. A phase can finish receiving before its local writer observes the final atomic completion, in which case durations relative to that observation can be slightly negative. Estimate 0.045 h setup and 0.04 device h.
+
+### Projection delivery and read sharing
+
+Corrected the 58a49a49c88 projection balancing estimate from 218 to 54.6 µs per 1024 rows. The throughput denominator is 64 cycles per HiFi4 tile product. No measured time or scripted FPU floor changed. The in-layer clocks at 2c8aaec2bcf took 0.026 h including hooks. A full-model timing comparison is queued.
+
+For WO over 2048 rows in the direct-to-reducer program, each of 36 producers originally reads the same 6.29 MB from DRAM. Three groups of 12 reduce aggregate reads by 207.6 MB, corresponding to 405.5 µs at peak. Each producer shares 16 of 192 contiguous tiles in every 128-row wave with 11 peers. Transmitting the 5.77 MB on chip at 50 GB/s takes at least 115 µs. Require all peers to reserve a bank before sending into it, with a second event after all writes are visible. Independently test a 4-row matrix block with 24 K iterations and the same product order. 6144 tile products per producer now use 64 API calls instead of 6144. The floor is 291 µs on 36 cores. At 20 cycles removed per product the issue bound is 90 µs. Compare against the separate projection with the same coalescing and group size. Estimate 0.065 h implementation and 0.05 device h.
