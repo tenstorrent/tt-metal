@@ -200,11 +200,15 @@ void kernel_main() {
         if constexpr (k == 24) {
             for (uint32_t i = 0; i < n; ++i) {
                 const uint64_t src = latent.get_noc_addr(entry[2 + i] / 10);
+#if MOE_PAIRS == 2
+                noc_async_read_one_packet(src, dst + 1536 * i, 1536);
+#else
                 for (uint32_t c = 0; c < 24; ++c) {
                     const uint32_t row = dst + c * 2048 + row_offset(i);
                     noc_async_read_one_packet(src + 64 * c, row, 32);
                     noc_async_read_one_packet(src + 64 * c + 32, row + 512, 32);
                 }
+#endif
             }
             noc_async_read_barrier();
             cb_push_back(0, k);

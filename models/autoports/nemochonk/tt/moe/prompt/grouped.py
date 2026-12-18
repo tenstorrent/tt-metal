@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 
 class Pipeline:
     partition = True
-    pairs = False
+    pairs = 0
     stages = 0
     pack_rows = None  # use packed writes on the 32-row partition only
 

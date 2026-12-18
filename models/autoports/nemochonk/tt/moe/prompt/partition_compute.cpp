@@ -8,6 +8,8 @@
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/pack_untilize.h"
+#include "api/compute/tilize.h"
+#include "api/compute/reconfig_data_format.h"
 
 #ifdef MOE_PAYLOAD
 #include "projection.hpp"
@@ -48,16 +50,30 @@ void kernel_main() {
     }
     constexpr uint32_t banks = MOE_PAIRS ? 8 : 1;
     for (uint32_t g = 0; g < count * banks; ++g) {
-        cb_wait_front(0, k);
+        constexpr uint32_t x = MOE_PAIRS == 2 && k == 24 ? 17 : 0;
+        if constexpr (x == 17) {
+            if (g % banks == 0) {
+                cb_wait_front(0, k);
+                cb_reserve_back(x, k);
+                fast_tilize_init_with_dt<true>(0, k, x);
+                fast_tilize_block<true>(0, k, x);
+                fast_tilize_uninit<true>(0, x, k);
+                cb_pop_front(0, k);
+                cb_push_back(x, k);
+                reconfig_data_format<SrcOrder::Reverse>(x, 1);
+                matmul_init(x, 1);
+            }
+        }
+        cb_wait_front(x, k);
         cb_wait_front(1, 96);
         tile_regs_acquire();
         for (uint32_t j = 0; j < cols; ++j) {
             for (uint32_t i = 0; i < ((NEMO_TIMING_MASK & 4) ? 1 : k); ++i) {
-                matmul_tiles(0, 1, i, j * k + i, j);
+                matmul_tiles(x, 1, i, j * k + i, j);
             }
         }
         if (g % banks == banks - 1) {
-            cb_pop_front(0, k);
+            cb_pop_front(x, k);
         }
         cb_pop_front(1, 96);
         if constexpr (k == 24 && !(NEMO_TIMING_MASK & 256)) {
@@ -95,7 +111,7 @@ void kernel_main() {
         tile_regs_release();
         cb_push_back(y, cols);
         if constexpr (k == 24 && !(NEMO_TIMING_MASK & 256)) {
-            matmul_init(0, 1);
+            matmul_init(x, 1);
         }
     }
     if constexpr (pack_rows) {

@@ -1,4 +1,4 @@
-Current item: Test one producer and consumer per expert group instead of eight | Started 2026-12-18T06:52:09Z | Next: Time the exact fused layer on three route distributions | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Feed full latent rows into the paired expert kernels | Started 2026-12-18T06:57:26Z | Next: Check fused expert output and long prompt traces | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -670,3 +670,22 @@ Estimate 0.35 h. Instead of 3 lanes each spanning 8 W1 and 8 W2 cores, run 24 in
 1797576725 paired tail passed all equivalence tests, 8171→8292 µs T2048, 3575→3605 T513. Arrival skew stalls the earlier window. Decline this option (0.10 h). 1797576520 and 1797576745 direct short DSA exact through 32768, T128 13.972 µs/token at 30720 vs 24.856 control, T256 9.551. 1797576551 exact burst Q4 scan unchanged. 1797576707 paired GDP publication 2803/2974 µs T2048, vs 2833 on 2047995. Next probe adjacent activation fetch (0.12 h, 80–200 µs ceiling).
 
 06:55 UTC. Current live 22288b161d TTFT 4K 0.75352 s and 32K 6.46819 s, respectively ~0.154 s and 1.868 s above target. Estimate ~0.25 h for 384-row DSA trial, target 0.2–0.3 s T32768 by distributing 384 rows to 96 score workers instead of 512 rows to 64, then a 512 tail. Preserve the T128 control and compare every residual and cache entry. 16-user T4096 gives 13.44 tokens/s/user across whole interleaved interval, TTFT 6.53 s.
+
+## Standard HTTP sweep, 1797576757 on 22288b161d
+
+One warmed pinned vLLM server, 16 lanes, 526336 pool tokens BF16, 32896 max length, 2048 chunk, cold requests, 128 new tokens each. Elapsed device job 243.06 s incl. launch. No preemptions or recomputed prompt tokens. 63 CPU regression tests passed. Per-user rates include every interval from first to last token, including scheduling delays while other requests are in prefill. Aggregate decode spans the first through last response token across users. Wall rate includes all prompt work.
+
+| Users | Input | Repeats | Mean TTFT s | Decode tok/s/user | Decode tok/s total | Wall tok/s total | Host steps |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 3 | 0.09225 | 119.84 | 119.84 | 111.10 | 0/381 |
+| 1 | 2048 | 3 | 0.36615 | 116.89 | 116.89 | 88.11 | 0/381 |
+| 1 | 4096 | 3 | 0.75352 | 116.59 | 116.59 | 69.45 | 0/381 |
+| 1 | 8192 | 3 | 1.52123 | 116.15 | 116.15 | 48.95 | 0/381 |
+| 1 | 32768 | 1 | 6.46819 | 111.90 | 111.90 | 16.83 | 0/127 |
+| 16 | 128 | 3 | 1.14486 | 32.05 | 412.56 | 400.85 | 0/381 |
+| 16 | 4096 | 1 | 6.52722 | 13.44 | 132.21 | 126.94 | 0/142 |
+| 16 | 32768 | 1 | 56.53195 | 2.42 | 19.61 | 18.59 | 0/247 |
+
+At full concurrency the scheduler dispatched B16 steps at 29.94, 30.11 and 26.94 ms mean intervals for T128, T4096 and T32768. Only 6 full-concurrency intervals at T32768. Later requests are still being admitted while earlier users decode. At 1×128 the step fell 9.248→8.344 ms with TTFT 103.36→92.25 ms. Exact expert union and tier checks queued.
+
+06:57 UTC. Additional 0.13 h estimate. Paired W1 presently issues 48 short reads per latent row, ~983040 NoC packets at T2048. Issue just one 1536-byte read per row and tilize locally, reusing the second half of CB0. At 20 cycles per request on each of 24 W1 workers, potential saving up to 594 µs, less ~100 µs for tilizing 36 groups per core.
