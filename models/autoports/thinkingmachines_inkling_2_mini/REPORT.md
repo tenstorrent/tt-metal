@@ -1,4 +1,4 @@
-Current item: profile seven wide stages on traced real activations | started 2026-12-18 17:17:25 UTC | next: cut wide residual and controller cost | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
+Current item: compare shared and uniform KV pages with eviction and prefix reuse | started 2026-12-18 17:19:15 UTC | next: optimize host checkpoint staging and activation traffic | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
 
 # Inkling 2 Mini on QB2
 
@@ -10,6 +10,75 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 - At entry, 224 GiB available RAM and 1.2 TiB local free disk. All four device nodes idle. Idle AICLK 800 MHz.
 - Codex 0.179.0 gpt-6.3-astra, bringup plugin 0.2.0. See the spec for stack sources and bases. Checkout after preparation 2973d14fe89e41806072a554b0c42d2a721720f7 and vLLM TT plugin 0.1.0 at 4349966094f9327d60762a6810b9216bb406ef3d. vLLM 0.32.0+empty, installed version file has no commit. TTNN 0.75.0rc10.dev4821+g047ade5eb65, torch 2.11.0+cpu, Transformers 5.16.1.
 - No changes outside this model directory.
+
+<!-- measured-costs -->
+
+## Run cost at 2026-12-18 17:20:03 UTC
+
+[Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
+
+$203.1035 API-equivalent · 385,302,108 tokens
+
+1.9590 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+
+| Model | input | cached | writes | output | total | USD | hours |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| gpt-6.3-astra | 379936960 | 377109818 | 0 | 717113 | 380654073 | 202.1456 | 9.5624 |
+| gpt-6.2-sol | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
+| Total (elapsed) | 384557115 | 381615717 | 0 | 744993 | 385302108 | 203.1035 | 1.9590 |
+
+| Agent | input | cached | writes | output | total | USD | hours |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| main | 128907041 | 127910154 | 0 | 234071 | 129141112 | 68.5020 | 1.9590 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 92162588 | 91513902 | 0 | 201012 | 92363600 | 49.8355 | 1.9514 |
+| 01a289bf-de20-7943-88d3-07c960d5a0b2 | 81480599 | 80847268 | 0 | 148501 | 81629100 | 43.3456 | 1.9492 |
+| 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 77386732 | 76838494 | 0 | 133529 | 77520261 | 40.4625 | 1.7591 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 1.9438 |
+| Total (elapsed) | 384557115 | 381615717 | 0 | 744993 | 385302108 | 203.1035 | 1.9590 |
+
+| Work item | input | cached | writes | output | total | USD | hours |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| (before first status) | 46380 | 40093 | 0 | 249 | 46629 | 0.0763 | 0.0049 |
+| architecture and platform survey | 4488967 | 4210387 | 0 | 17597 | 4506564 | 3.7300 | 0.0431 |
+| platform probe and runner | 6482140 | 6404674 | 0 | 31146 | 6513286 | 3.8771 | 0.0540 |
+| layer graph and floor model | 5865874 | 5801794 | 0 | 16667 | 5882541 | 2.9917 | 0.0341 |
+| fused projection stage | 15517081 | 15351553 | 0 | 33347 | 15550428 | 7.8703 | 0.0721 |
+| residual attention and controller primitive | 45340158 | 45083156 | 0 | 77414 | 45417572 | 23.1858 | 0.1723 |
+| integrate residual path with projections | 32823606 | 32673085 | 0 | 34163 | 32857769 | 15.6399 | 0.1091 |
+| low rank message controllers | 14659277 | 14540570 | 0 | 30048 | 14689325 | 7.9678 | 0.0688 |
+| residual convolutions | 6289023 | 6210566 | 0 | 21488 | 6310511 | 3.9714 | 0.0485 |
+| integrated 72-worker decoder | 33756818 | 33490089 | 0 | 57850 | 33814668 | 17.8439 | 0.1774 |
+| all visits and traced graph | 10602369 | 10539636 | 0 | 31946 | 10634315 | 5.9956 | 0.0611 |
+| traced decoder sweep and profiling | 15960949 | 15834827 | 0 | 35488 | 15996437 | 8.7624 | 0.0861 |
+| first real vLLM and all 22 TTI cases | 24903373 | 24761015 | 0 | 36954 | 24940327 | 12.5214 | 0.1485 |
+| B1 distributed block attention and cross-pass gates | 9621020 | 9516341 | 0 | 27640 | 9648660 | 5.7496 | 0.1000 |
+| wide prompt residual and projection fusion | 4773653 | 4739748 | 0 | 15699 | 4789352 | 2.7951 | 0.0452 |
+| wide attention output projection | 5548447 | 5519235 | 0 | 7933 | 5556380 | 2.7587 | 0.0450 |
+| API failure classification and visible text mode | 1724098 | 1716045 | 0 | 2504 | 1726602 | 0.8510 | 0.0152 |
+| trace sweep and stage attribution | 9180740 | 9138378 | 0 | 11401 | 9192141 | 4.4503 | 0.0469 |
+| adapter accuracy and cache resume | 5067977 | 5031665 | 0 | 7707 | 5075684 | 2.6114 | 0.0210 |
+| pinpoint prefill vs decode divergence | 8824008 | 8769533 | 0 | 21124 | 8845132 | 4.7886 | 0.0363 |
+| direct distribution of normalized activations | 6194784 | 6165156 | 0 | 10674 | 6205458 | 3.1300 | 0.0257 |
+| direct transfers in wide prompt projections | 4574940 | 4557169 | 0 | 8394 | 4583334 | 2.3008 | 0.0204 |
+| full wide prompt and per-visit checks | 11367820 | 11323610 | 0 | 15177 | 11382997 | 5.4902 | 0.0389 |
+| measure activation and expert precision sensitivity | 17985684 | 17897600 | 0 | 23319 | 18009003 | 8.7965 | 0.0817 |
+| integrate async device sampling, fixed splits and the direct answer template | 4207059 | 4168910 | 0 | 8457 | 4215516 | 2.3110 | 0.0237 |
+| rerun all 22 TTI cases and three speed points on async vLLM | 4612685 | 4558225 | 0 | 7344 | 4620029 | 2.5527 | 0.0243 |
+| trace wide prefill with ordered attention and expert accumulation | 5689394 | 5642193 | 0 | 11542 | 5700936 | 3.0962 | 0.0270 |
+| measure residual and gate phase times | 4344957 | 4304275 | 0 | 8796 | 4353753 | 2.3990 | 0.0222 |
+| check traced variable prompt lengths on independent physical pages | 9077753 | 8993887 | 0 | 17566 | 9095319 | 4.9711 | 0.0369 |
+| distribute residual softmax rows among channel workers | 4982065 | 4932910 | 0 | 18255 | 5000320 | 3.0966 | 0.0415 |
+| handle the plugin greedy sentinel and repeat all 22 API cases | 8878275 | 8818452 | 0 | 16806 | 8895081 | 4.6782 | 0.0382 |
+| overlap controller work and QKV weight reads | 4078015 | 4033080 | 0 | 7351 | 4085366 | 2.2668 | 0.0183 |
+| allocate comparison logits before capture and repeat dynamic replays | 16261170 | 16169202 | 0 | 29703 | 16290873 | 8.3915 | 0.0677 |
+| retain the BF16 activation remainder for expert input | 603033 | 600460 | 0 | 330 | 603363 | 0.2740 | 0.0031 |
+| compare scaled experts with two-term activations in the fused layer | 7898091 | 7809590 | 0 | 22032 | 7920123 | 4.7131 | 0.0436 |
+| compare two-term decode and chunked prefill, then run the same weights through timing sweeps | 10228117 | 10177590 | 0 | 19046 | 10247163 | 5.2371 | 0.0483 |
+| profile seven wide stages on traced real activations | 2097315 | 2091018 | 0 | 1836 | 2099151 | 0.9602 | 0.0080 |
+| Total (elapsed) | 384557115 | 381615717 | 0 | 744993 | 385302108 | 203.1035 | 1.9590 |
+
+<!-- /measured-costs -->
 
 ## Work log
 
@@ -315,3 +384,9 @@ Accounting correction for subsequent runs. The older floor columns counted all 2
 ### Prompt stage timings
 
 Estimate 0.08 h development, 0.06 h device. In a sequence starting at zero, run each stage twice on all 48 visits and subtract the original replay time. Verify logits match exactly on every such trace. This captures routing, traffic and real synchronization with the other stages. The prefill test includes scaled expert weights and the row-distributed striped front. Based on 50 µs saved per 16-token branch in controlled layers, four branch groups and 24 such layers, forecast ~154 ms saved at length 2048. Limited additional gains are possible by tracing host launch overhead at that length.
+
+### Sliding window page reuse
+
+Hybrid plan and tests [here](tt/HYBRID.md). Estimate 0.17 h for device-side page selection and comparisons after CPU planning. The uniform pool would require 69.5 GiB per chip for 1,048,576 total tokens. Eight physical buffers and six independent page tables use 13.03 GiB for the same pool at B16, with no weight or cache compression. Each consecutive group of six visits shares a backing store, one page ID per independent group. Absolute table columns remain fixed after eviction. The experimental path activates only from the hybrid allocation interface. The server remains on the uniform interface for its current 22-case test.
+
+On CPU, rounding router inputs alone caused 4,965 changed expert sets, 0.01306 KL mean, 0.04775 p95 and 96.75% top-1. The same rows in the integrated experiment include the residual term in the router as well as the expert matmuls.

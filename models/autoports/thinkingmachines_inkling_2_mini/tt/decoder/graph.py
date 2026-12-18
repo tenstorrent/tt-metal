@@ -10,6 +10,7 @@ import torch
 import ttnn
 
 from ..fabric import Fabric
+from ..hybrid_layout import GROUPS
 from ..roofline import VISITS
 from ..tail import LOCAL, Tail
 from .program import descriptor
@@ -46,7 +47,7 @@ def cache_pages(mesh, count):
 
 
 class Plan:
-    def __init__(self, backbone, cache, rows, context, *, chunk=False, profile=False, variant=()):
+    def __init__(self, backbone, cache, rows, context, *, chunk=False, profile=False, variant=(), hybrid=False):
         if rows not in (1, 16) or (chunk and rows != 16) or not 0 < context <= 1048576 or len(cache) != 48:
             raise ValueError((rows, context, chunk, len(cache)))
         if "INK_MOE_LOW_X" in variant and not {"INK_STRIPE", "INK_DIRECT", "INK_MOE_OUTER"}.issubset(variant):
@@ -62,7 +63,12 @@ class Plan:
         self.ids = tail.replicate(torch.zeros(1, 32, dtype=torch.int32), ttnn.int32)
         self.pos = tail.replicate(torch.full((1, 16), -1, dtype=torch.int32), ttnn.int32)
         self.table_shape = (1 if chunk else rows, 16 * ((context + 2047) // 2048))
-        self.pages = tail.replicate(torch.zeros(self.table_shape, dtype=torch.int32), ttnn.int32)
+        self.hybrid = hybrid
+        self.tables = [
+            tail.replicate(torch.zeros(self.table_shape, dtype=torch.int32), ttnn.int32)
+            for _ in range(GROUPS if hybrid else 1)
+        ]
+        self.pages = self.tables[0]
         self.embedding = tail.allocate(rows)
         self.logits = tail.allocate(rows, LOCAL)
         self.stats = []
@@ -96,7 +102,7 @@ class Plan:
                     (*blocks, x),
                     prior,
                     self.pos,
-                    self.pages,
+                    self.tables[visit % len(self.tables)],
                     cache[visit],
                     residual,
                     out,
@@ -128,14 +134,14 @@ class Plan:
         if (
             not 1 <= n <= self.rows
             or n != len(positions)
-            or pages.ndim != 2
+            or pages.ndim != (3 if self.hybrid else 2)
             or pages.shape[0] != (1 if self.chunk else n)
         ):
             raise ValueError((ids.shape, positions.shape, pages.shape))
         if (
             int(positions.min()) < -1
             or int(positions.max()) >= self.context
-            or int(positions.max()) >= 128 * pages.shape[1]
+            or int(positions.max()) >= 128 * pages.shape[-1]
         ):
             raise ValueError((positions, self.context, pages.shape))
         if self.chunk and (positions[0] < 0 or not torch.equal(positions, positions[0] + torch.arange(n))):
@@ -144,12 +150,21 @@ class Plan:
         tokens[0, :n] = torch.where(positions >= 0, ids, 0)
         pos = torch.full((1, 16), -1, dtype=torch.int32)
         pos[0, :n] = positions
-        table = torch.zeros(self.table_shape, dtype=torch.int32)
-        width = min(table.shape[1], pages.shape[1])
-        table[: len(pages), :width] = pages[:, :width]
         self._copy(tokens, self.ids)
         self._copy(pos, self.pos)
-        self._copy(table, self.pages)
+        self.update_pages(pages)
+
+    def update_pages(self, pages):
+        if not 1 <= len(pages) <= self.table_shape[0] or pages.ndim != (3 if self.hybrid else 2):
+            raise ValueError((pages.shape, self.table_shape))
+        if self.hybrid and pages.shape[1] != GROUPS:
+            raise ValueError(pages.shape)
+        width = min(self.table_shape[1], pages.shape[-1])
+        for g, dest in enumerate(self.tables):
+            table = torch.zeros(self.table_shape, dtype=torch.int32)
+            src = pages[:, g] if self.hybrid else pages
+            table[: len(pages), :width] = src[:, :width]
+            self._copy(table, dest)
 
     def eager(self, *, project=True):
         tail = self.backbone.tail

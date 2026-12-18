@@ -9,6 +9,7 @@ import torch
 import ttnn
 
 from ..attention.prefill import run as attention
+from ..hybrid_layout import GROUPS
 from ..moe.prefill.program import launch as experts
 from ..roofline import VISITS
 from ..tail import LOCAL
@@ -153,7 +154,7 @@ class Workspace:
 
 
 class Prompt:
-    def __init__(self, backbone, cache, rows, context, *, dynamic=False, variant=()):
+    def __init__(self, backbone, cache, rows, context, *, dynamic=False, variant=(), hybrid=False):
         self.dynamic = dynamic
         self.trace = None
         self.net = backbone
@@ -162,9 +163,14 @@ class Prompt:
         self.workspace = Workspace(backbone.mesh, rows, variant)
         self.states = [self.workspace.allocate() for _ in range(10)]
         self.tokens = backbone.tail.replicate(torch.zeros(1, rows, dtype=torch.int32), ttnn.int32)
-        self.pages = backbone.tail.replicate(
-            torch.zeros(1, 16 * ((context + 2047) // 2048 + int(dynamic)), dtype=torch.int32), ttnn.int32
-        )
+        self.hybrid = hybrid
+        self.tables = [
+            backbone.tail.replicate(
+                torch.zeros(1, 16 * ((context + 2047) // 2048 + int(dynamic)), dtype=torch.int32), ttnn.int32
+            )
+            for _ in range(GROUPS if hybrid else 1)
+        ]
+        self.pages = self.tables[0]
         self.logits = backbone.tail.allocate(1, LOCAL)
 
     def update(self, ids, start, table):
@@ -173,16 +179,19 @@ class Prompt:
         if (
             not rows - 32 < valid <= rows
             or not 0 <= start < start + valid <= self.context
-            or 128 * table.numel() < start + valid
+            or table.ndim != (2 if self.hybrid else 1)
+            or (self.hybrid and len(table) != GROUPS)
+            or 128 * table.shape[-1] < start + valid
         ):
             raise ValueError((rows, valid, start, self.context, table.shape))
         self.start = start
         self.valid = valid
-        for data, dest in ((ids, self.tokens), (table, self.pages)):
+        sources = table.unbind() if self.hybrid else (table,)
+        for data, dest in ((ids, self.tokens), *zip(sources, self.tables)):
             values = torch.zeros(1, dest.shape[1], dtype=torch.int32)
             n = min(data.numel(), dest.shape[1])
             values[0, :n] = data.flatten()[:n]
-            if self.dynamic and dest is self.pages:
+            if self.dynamic and dest is not self.tokens:
                 values[0, -2] = start
                 values[0, -1] = valid
             host = ttnn.from_torch(
@@ -222,7 +231,7 @@ class Prompt:
                 (*blocks, x),
                 prior,
                 self.cache[visit],
-                self.pages,
+                self.tables[visit % len(self.tables)],
                 self.start,
                 self.valid,
                 out,

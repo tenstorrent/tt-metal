@@ -11,6 +11,7 @@ import ttnn
 
 from ..reference.weights import Checkpoint
 from .decoder.graph import Backbone, Plan, cache_pages
+from .hybrid_layout import BUFFER_COUNT, GROUPS, check_pages
 from .roofline import VISITS
 from .tail import LOCAL, VOCAB
 
@@ -19,10 +20,12 @@ VARIANT = ("INK_STRIPE", "INK_MULTICAST", "INK_DIRECT", "INKLING_FIXED_SPLITS")
 
 
 class Generator:
-    def __init__(self, mesh_device, checkpoint: Path, max_batch_size: int, max_seq_len: int):
+    def __init__(self, mesh_device, checkpoint: Path, max_batch_size: int, max_seq_len: int, *, model=None):
         if tuple(mesh_device.shape) != (1, 4) or not 1 <= max_batch_size <= 16 or not 1 <= max_seq_len <= 1048576:
             raise ValueError("Inkling requires TP4, batch 1..16, context up to 1048576")
-        self.model = Backbone(mesh_device, Checkpoint(checkpoint))
+        self.model = Backbone(mesh_device, Checkpoint(checkpoint)) if model is None else model
+        if self.model.mesh is not mesh_device:
+            raise ValueError("Backbone belongs to another mesh")
         self.mesh = mesh_device
         self.max_batch_size = max_batch_size
         self.context = max_seq_len
@@ -31,19 +34,37 @@ class Generator:
         self.prefill_plan = None
         self.buckets = {}
 
-    def allocate_cache(self, num_blocks: int, block_size: int):
+    def allocate_cache(self, num_blocks: int, block_size: int, *, hybrid=False):
         if self.cache is not None or block_size != 128 or num_blocks * block_size < self.context:
             raise ValueError((num_blocks, block_size, self.context))
         self.num_blocks = num_blocks
-        self.cache = [cache_pages(self.mesh, num_blocks) for _ in VISITS]
-        self.prefill_plan = Plan(self.model, self.cache, 16, self.context, chunk=True, variant=VARIANT)
+        self.hybrid = hybrid
+        if hybrid:
+            if num_blocks <= GROUPS:
+                raise ValueError("Need separate warmup pages and one null block")
+            # Six consecutive visits lease disjoint physical ids from
+            # the same allocator. One backing store for each such set.
+            physical = [cache_pages(self.mesh, num_blocks) for _ in range(BUFFER_COUNT)]
+            self.cache = [physical[i // GROUPS] for i in range(len(VISITS))]
+        else:
+            self.cache = [cache_pages(self.mesh, num_blocks) for _ in VISITS]
+        self.prefill_plan = Plan(self.model, self.cache, 16, self.context, chunk=True, variant=VARIANT, hybrid=hybrid)
         self.prefill_out = self.model.tail.allocate(1, LOCAL)
         for batch in (1,) if self.max_batch_size == 1 else (1, 16):
-            self.decode_plans[batch] = Plan(self.model, self.cache, batch, self.context, variant=VARIANT)
+            self.decode_plans[batch] = Plan(self.model, self.cache, batch, self.context, variant=VARIANT, hybrid=hybrid)
         logger.info("Inkling initialized %d KV pages per visit on TP4", num_blocks)
         return self.cache
 
-    def _check_pages(self, table, positions):
+    def _warm_pages(self):
+        if self.hybrid:
+            return torch.arange(1, GROUPS + 1, dtype=torch.int32).reshape(1, GROUPS, 1)
+        return torch.zeros(1, 1, dtype=torch.int32)
+
+    def _check_pages(self, table, positions, starts=None):
+        if self.hybrid:
+            if len(table) > self.max_batch_size:
+                raise ValueError(table.shape)
+            return check_pages(table, positions, self.num_blocks, starts=starts)
         if table.ndim != 2 or len(table) != len(positions) or not 1 <= len(table) <= self.max_batch_size:
             raise ValueError((table.shape, positions.shape))
         width = int(positions.max()) // 128 + 1
@@ -60,7 +81,7 @@ class Generator:
         if plan.trace is not None:
             return
         n = min(self.context, 16)
-        plan.update(torch.zeros(n, dtype=torch.int32), torch.arange(n), torch.zeros(1, 1, dtype=torch.int32))
+        plan.update(torch.zeros(n, dtype=torch.int32), torch.arange(n), self._warm_pages())
         plan.eager(project=False)
         self.model.tail.project(plan.final, 1, out=self.prefill_out, last_indices=[n - 1])
         ttnn.synchronize_device(self.mesh)
@@ -75,7 +96,7 @@ class Generator:
             plan.update(
                 torch.zeros(1, dtype=torch.int32),
                 torch.zeros(1, dtype=torch.int32),
-                torch.zeros(1, 1, dtype=torch.int32),
+                self._warm_pages(),
             )
             if trace:
                 plan.capture()
@@ -89,7 +110,7 @@ class Generator:
             raise ValueError((tokens.shape, starts.shape, ends.shape))
         if (starts < 0).any() or (ends <= starts).any() or int(ends.max()) > min(self.context, tokens.shape[1]):
             raise ValueError((starts, ends, tokens.shape))
-        self._check_pages(page_table, ends - 1)
+        self._check_pages(page_table, ends - 1, starts=starts)
         plan = self.prefill_plan
         output = []
         for i, (start, end) in enumerate(zip(starts.tolist(), ends.tolist())):
