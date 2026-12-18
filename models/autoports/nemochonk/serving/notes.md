@@ -441,3 +441,126 @@ advance other users and therefore do not add directly to eval wall.
 At 10:22 UTC, admission analysis was estimated at 0.10 agent h and
 took 0.05. The opt-in controls and checks were estimated at 0.08 agent h
 and took 0.04. All 35 CPU checks passed with device imports blocked.
+
+### Sampling ownership when requests share a batch
+
+On 18 December at 10:42 UTC the design and review estimate was 0.08
+agent h. Source review and log accounting took 0.07. The following
+options are design estimates. Only the current `auto` and `host`
+policies ship. No raw-logprob extension is enabled.
+
+The plugin selects one sampler per forward. Its documented `auto`
+policy preserves device sampling when all relevant rows and features
+are eligible. A change in companions can move the entire batch to
+host sampling or back. The two RNGs have different algorithms. Moving
+between them changes individual draws even when model logits, seed
+and requested distribution are identical. A device draw uses both
+32-bit seed halves, the vocabulary ID and the absolute position.
+A host generator advances on host draws. Seed -1 denotes an unseeded
+request in vLLM. Large signed seeds must survive routing unchanged.
+Multiple completions (`n`) create multiple rows and do not themselves
+require host sampling. Request-order packing, preemption and lane
+reuse must preserve the correct RNG for each request.
+
+The device supports greedy and unrestricted stochastic sampling with
+temperature and min_p. A stochastic row with bounded top_k or top_p,
+structured output requiring a grammar, bad words, allowed-token lists,
+a logit bias, a still-active minimum-token restriction, or a custom
+logits processor requires host sampling here. Repetition, presence
+and frequency penalties require the host by default. The experimental
+device penalty mode covers decode only and keeps prefill on the host.
+A logprobs request, even with zero alternatives, currently uses host
+sampling on TP4. Prompt logprobs are rejected by the TT platform.
+A separate vLLM extension selects explicit vocabulary IDs with
+`logprob_token_ids`. The current plugin reads `SamplingParams.logprobs`
+and the chat frontend can leave it unset in this case. Ordinary top-N
+gathering cannot supply those requested IDs. Check this extension
+separately before claiming support. None of the 151 requests captured
+in 1797566697 exercised it.
+
+The API suite in 1797566697 had 14,817 decode steps. Of the 9,327
+host steps, 9,148 involved penalties, 87 logprobs and 92 stochastic
+top-k or top-p. That historical workload has only 87 steps potentially
+helped by an isolated raw score extension. GPQA, SWE and the throughput
+sweep have no logprob requests. Changing score readback alone has no
+expected effect on their accuracy or speed. In 1797573293 a seeded,
+penalized sequence repeated by itself. A logprobs companion moved
+12 of 33 steps to CPU and changed the third token. This evidence
+concerns a change in batch composition. Repeatability of a single
+request still requires a direct test.
+
+#### Options and expected cost
+
+1. Select `--seeded-sampling-policy host` when consistent host RNG
+   ownership matters more than throughput. This is supported today
+   in both phases. It applies even to a seeded greedy row and brings
+   its unseeded companions along. The historical B8 interval was
+   48.47 ms on host versus 22.00 ms on device. Recheck this on the
+   current build. A shared RNG policy does not guarantee invariant
+   model logits or token IDs across every scheduling change.
+2. Pair raw score readback with device selection in both phases
+   (estimate 0.3–0.5 agent h plus hardware qualification). The earlier
+   isolated decode prototype returns a device-selected token and the
+   unmodified FP32 logits. For first tokens, enqueue both reads before
+   reusing a row's head output, preserving scheduled order and final
+   masks for packed and resumed prompts. Intermediate chunks neither
+   return scores nor advance RNG. Fence both copies before gathering
+   vLLM raw logprobs, sampled ID, vocabulary rank and top-N on CPU.
+   Penalties and filters must leave raw logits intact. Keep non-raw
+   score modes, unsupported processors and grammars on the host.
+   The proposed decode read costs 1 MiB per padded row, at most
+   16 MiB per step, plus CPU log-softmax and ranking. Current overlap
+   guards exclude logprobs. The original diagnostic selects device
+   penalties and therefore host prefill. It cannot qualify a mixed
+   device-prefill deployment. This option covers logprobs companions
+   only. It still changes draws with other unsupported companions.
+3. Separate row ownership for the lifetime of a request (estimate
+   0.7–1.2 agent h plus extensive plugin and hardware checks). Decide
+   eligibility from all requested features on admission, retaining CPU
+   ownership for requests whose processors may change. When a submit
+   mixes policies, preserve the device selection on eligible rows and
+   also return untouched logits for host rows. Select host samples
+   using their original request generators, penalties, history, masks
+   and processor indices. Merge by request ID and restore the complete
+   token vector before the next decode. Drain pending readers before
+   lane changes or preemption, and rebuild recurrent state, penalty
+   history and ownership on resume. This needs a new opt-in plugin
+   contract. A model alone cannot safely partition the current batch.
+   Budget a full vocabulary readback, host sampler work, forced input
+   reload and reduced overlap on each mixed step. The pure-device path
+   should retain its current traces. Separate admission queues are an
+   alternative, with extra forwards and fairness constraints.
+
+For any prototype, compare seeded solo, seeded with its own logprobs,
+and seeded with different companions entering and leaving during both
+phases. Include greedy, stochastic top-k/p, penalties, grammar, packed
+tails, APC restore, preemption, large seeds, multiple completions and
+unseeded diversity. Compare raw metadata to vLLM, including selected
+tokens outside top-N and tied ranks. Keep the original API suite and
+classifications. First compare logits at a shared fixed token history
+to distinguish model drift from RNG ownership. Score-only changes
+should preserve those logits exactly. A routing change can alter the
+sampled trajectory and hence an individual evaluation result. No
+systematic accuracy improvement is predicted.
+
+### Preemption and explicit-ID probes
+
+Estimate 0.12 agent h for a forced KV-pressure HTTP test, a separate
+score-ID check and CPU tests. Implementation and 20 CPU checks took
+0.06 agent h. Use `serving.check_preemption` with the short goldens
+directory and weight cache. It primes two independent ragged prompts
+before staggered admission. The requests reach 1,230 total tokens
+against 1,088 physical slots including guards. A pass requires restored
+prefixes, concurrent decode, a positive preemption counter delta and
+a final replay containing generated history. Compare all 224 IDs per
+row with cold solo controls and a second pressure trial. The default
+runs greedy, large signed-range seeds and mixed penalty/score requests.
+A divergence after replay can also reflect numerical differences
+between decode and prefill. Retain pressure.json and steps.jsonl.
+
+Use `--mode selected-ids` in its own job. It first obtains ordinary
+greedy top scores, then requests one near-top and one excluded
+vocabulary ID. The explicit response must include both requested IDs
+and the sampled ID, preserving greedy output and any overlapping
+scores. A rejection, missing scores or changed token is a failure
+of this extension. The original parameter suite remains independent.

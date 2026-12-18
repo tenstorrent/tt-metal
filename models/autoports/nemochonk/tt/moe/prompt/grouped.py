@@ -136,7 +136,7 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
         )
         + ([("MOE_PACKET_TILES", str(Pipeline.packet_tiles))] if name == "partition_weights.cpp" else [])
         + (
-            [("NEMO_PROMPT_ACTIVATION", "1")]
+            [("NEMO_PROMPT_ACTIVATION", str(int(Pipeline.prompt_activation)))]
             if Pipeline.prompt_activation and name in {"shared_compute.cpp", "partition_compute.cpp"}
             else []
         )

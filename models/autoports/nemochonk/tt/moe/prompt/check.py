@@ -248,7 +248,7 @@ def main():
     p.add_argument("--small-groups", type=int, nargs="+", choices=(0, 16, 32), default=[Pipeline.small_groups])
     p.add_argument("--stage-mix", type=int, nargs="+", choices=range(8), default=[Prompt.stage_mix])
     p.add_argument(
-        "--prompt-activation", type=int, nargs="+", choices=(0, 1), default=[int(Pipeline.prompt_activation)]
+        "--prompt-activation", type=int, nargs="+", choices=(0, 1, 2), default=[int(Pipeline.prompt_activation)]
     )
     p.add_argument("--lane-pairing", nargs="+", type=int, choices=range(11), default=[Pipeline.lane_pairing])
     p.add_argument("--lane-networks", nargs="+", type=int, choices=range(8), default=[Pipeline.lane_networks])
@@ -369,7 +369,7 @@ def main():
                     print("projection ahead", ahead, flush=True)
                     print("compare", i, n, small, stage, activation, flush=True)
                     Prompt.stage_mix = stage
-                    Pipeline.prompt_activation = bool(activation)
+                    Pipeline.prompt_activation = activation
                     print("activation", activation, flush=True)
                     Pipeline.networks = networks
                     Pipeline.lane_networks = lane_networks
