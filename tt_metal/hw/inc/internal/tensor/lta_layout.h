@@ -30,8 +30,12 @@ struct LtaLayout {
 };
 
 // Returns whether page `local_page` of this node's L1 region holds tensor data.
-// A page holds no tensor data when it is padding of a partial shard, or when its shard is past the last shard.
+// A page holds no tensor data when it is padding of a partial shard, when its shard is past the last shard, or, for an
+// interleaved tensor, when it is past the bank's last page.
 constexpr bool is_local_page_valid(const LtaLayout& layout, uint32_t local_page) {
+    if (layout.is_interleaved) {
+        return local_page < layout.num_valid_pages;
+    }
     if (layout.bank_index >= layout.num_banks) {
         return false;
     }

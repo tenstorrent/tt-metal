@@ -599,6 +599,7 @@ TEST_F(AnyDispatchMeshDeviceSingleCardFixture, BufRwCoversEveryTransferPathAndEn
     const NodeCoord node{0, 0};
 
     // DRAM interleaved unless the path needs otherwise: LocalTensorAccessor needs L1, ShardView a sharded tensor.
+    // "local" is sharded on the node, so that the page the kernel reads holds data on the node in LLK debug mode.
     const std::vector<std::string> dram_names = {
         "view",
         "iter",
@@ -619,8 +620,7 @@ TEST_F(AnyDispatchMeshDeviceSingleCardFixture, BufRwCoversEveryTransferPathAndEn
     for (size_t i = 0; i < dram_names.size(); ++i) {
         tensors.push_back(alloc(*md, BufferType::DRAM));
     }
-    tensors.push_back(alloc(*md, BufferType::L1));
-    for (int i = 0; i < 4; ++i) {  // "shard", "shard_iter", "shard_once_r", "shard_once_w"
+    for (int i = 0; i < 5; ++i) {  // "local", "shard", "shard_iter", "shard_once_r", "shard_once_w"
         ShardSpec shard_spec(CoreRangeSet(CoreRange(CoreCoord{0, 0})), {1, 32}, ShardOrientation::ROW_MAJOR);
         MemoryConfig memory_config{TensorMemoryLayout::HEIGHT_SHARDED, BufferType::L1, shard_spec};
         TensorLayout layout(DataType::BFLOAT16, PageConfig(Layout::ROW_MAJOR), memory_config);

@@ -1089,6 +1089,15 @@ void CommandListBuilderImpl::resolve_parameters(
                         !handle.is_per_node,
                         "TensorParameter '{}' is per-node allocated, which command lists cannot patch",
                         info.param_name);
+                    // In LLK debug mode, an interleaved binding's per-node page check word follows the tensor's
+                    // page count, which a patch can change under dynamic_tensor_shape.
+                    TT_FATAL(
+                        !handle.page_check_rta_offset.has_value() || expected_spec->memory_config().is_sharded() ||
+                            !relaxations.dynamic_tensor_shape,
+                        "TensorParameter '{}' is an interleaved tensor with dynamic_tensor_shape, bound by kernel '{}' "
+                        "in LLK debug mode, which command lists cannot patch",
+                        info.param_name,
+                        kernel_name);
                     bound = true;
                     auto binding = std::make_shared<const TensorPatchBinding>(TensorPatchBinding{
                         .binding = handle, .expected_spec = *expected_spec, .relaxations = relaxations});
