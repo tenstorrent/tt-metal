@@ -13,7 +13,7 @@ import torch
 import ttnn
 
 from . import ckpt
-from .common import TP, all_reduce, compute_cfg, replicate, shard
+from .common import TP, all_reduce, cached, compute_cfg, replicate, shard
 
 D = ckpt.D
 
@@ -94,10 +94,10 @@ class DenseFFN:
 
     def __init__(self, mesh, block: ckpt.Block, dtype=ttnn.bfloat8_b):
         p = f"layers.{block.ffn_sub}.ffn.ffn."
-        w1 = ckpt.linear(p + "w1")  # [12288, 3072]
-        w2 = ckpt.linear(p + "w2")  # [3072, 12288]
-        self.w1 = shard(mesh, w1.t().contiguous().unsqueeze(0).unsqueeze(0), dim=3, dtype=dtype)  # [1,1,3072,12288]
-        self.w2 = shard(mesh, w2.t().contiguous().unsqueeze(0).unsqueeze(0), dim=2, dtype=dtype)  # [1,1,12288,3072]
+        sm = lambda d: ttnn.ShardTensorToMesh(mesh, dim=d)
+        # [1,1,3072,12288] column-split and [1,1,12288,3072] row-split
+        self.w1 = cached(mesh, f"glue/ffn{block.idx}_w1", lambda: ckpt.linear(p + "w1").t()[None, None].contiguous(), sm(3), dtype)
+        self.w2 = cached(mesh, f"glue/ffn{block.idx}_w2", lambda: ckpt.linear(p + "w2").t()[None, None].contiguous(), sm(2), dtype)
         self.cc = compute_cfg("hifi2")
 
     def __call__(self, g):
@@ -111,8 +111,8 @@ class DenseFFN:
 
 class Embedding:
     def __init__(self, mesh):
-        w = ckpt.raw("tok_embeddings.weight")  # bf16 [V, D]
-        self.w = replicate(mesh, w.unsqueeze(0).unsqueeze(0), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+        self.w = cached(mesh, "glue/embed", lambda: ckpt.raw("tok_embeddings.weight")[None, None],
+                        ttnn.ReplicateTensorToMesh(mesh), ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
 
     def __call__(self, ids):
         """ids: ttnn uint32 [1, T] row-major, replicated -> [1,1,T,D] bf16 tile."""
@@ -126,8 +126,9 @@ class LMHead:
     def __init__(self, mesh, dtype=ttnn.bfloat8_b):
         self.f = read_factors("wide_residual_readout.read_logit")
         self.norm = norm_weight(mesh, "norm.weight")
-        w = ckpt.raw("output.weight").float()  # [V, D]
-        self.w = shard(mesh, w.t().contiguous().unsqueeze(0).unsqueeze(0), dim=3, dtype=dtype)  # [1,1,D,V]
+        self.w = cached(mesh, f"glue/lm_head_{dtype}".replace(".", "_"),
+                        lambda: ckpt.raw("output.weight").float().t()[None, None].contiguous(),
+                        ttnn.ShardTensorToMesh(mesh, dim=3), dtype)  # [1,1,D,V], vocab-split
         self.cc = compute_cfg("hifi4")
 
     def __call__(self, streams: Streams, last_row_only=True):

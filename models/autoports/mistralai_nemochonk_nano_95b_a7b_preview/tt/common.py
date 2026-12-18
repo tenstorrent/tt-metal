@@ -68,3 +68,53 @@ def compute_cfg(fidelity="hifi2", fp32_acc=True, packer_l1_acc=False):
     return ttnn.WormholeComputeKernelConfig(
         math_fidelity=f, math_approx_mode=False, fp32_dest_acc_en=fp32_acc, packer_l1_acc=packer_l1_acc
     )
+
+
+class heartbeat:
+    """Print a line every `every` s while host-side work (weight conversion) runs, so the job runner's stall
+    watchdog does not kill legitimate long host phases. Use only around host work, not device execution."""
+
+    def __init__(self, what, every=60):
+        self.what, self.every = what, every
+
+    def __enter__(self):
+        import threading
+        import time
+
+        self._stop = threading.Event()
+        t0 = time.time()
+
+        def run():
+            while not self._stop.wait(self.every):
+                print(f"[heartbeat] {self.what}: {time.time() - t0:.0f}s", flush=True)
+
+        self._t = threading.Thread(target=run, daemon=True)
+        self._t.start()
+        return self
+
+    def __exit__(self, *a):
+        self._stop.set()
+
+
+def cached(mesh, name, make_torch, mapper, dtype, layout=ttnn.TILE_LAYOUT, mem=ttnn.DRAM_MEMORY_CONFIG):
+    """ttnn.as_tensor with an on-disk cache under ckpt.CACHE/ttnn/<name>; `make_torch` is called only on a miss."""
+    from . import ckpt
+
+    path = os.path.join(ckpt.CACHE, "ttnn", name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with heartbeat(f"load {name}"):
+        return ttnn.as_tensor(
+            make_torch() if not _cache_hit(path) else torch.zeros(1),
+            dtype=dtype,
+            layout=layout,
+            device=mesh,
+            memory_config=mem,
+            mesh_mapper=mapper,
+            cache_file_name=path,
+        )
+
+
+def _cache_hit(path):
+    import glob
+
+    return bool(glob.glob(path + "*.tensorbin"))
