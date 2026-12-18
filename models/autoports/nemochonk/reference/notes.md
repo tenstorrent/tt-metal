@@ -137,3 +137,17 @@ The 1M isolated probes finished at 11:04 UTC. One additional CPU thread took 195
 In isolated job 1797590837 at 3e53171bcc, layer 23 measured state relative L2 of .003067, .003059, .002976, .002818, .002860 and .003272 at the six lengths above. Its worst individual head relative error across all points was .004153. At the final position, history and update errors were .002017 and .006124. These isolated measurements show no sustained growth with position on this layer.
 
 Job 1797593833 at 9cf239b1e1 gave layer 0 state relative errors of .003212, .002822, .002867, .002954, .003070 and .002904, respectively. The highest per-head error was .007292 at 1048064 tokens. At the final position, history and update relative errors were .002098 and .003878. As with layer 23, the final error was within the range observed at shorter contexts.
+
+### 20:20 UTC, independent 32K stream validation
+
+Before using the 1M logits, compare the same streaming implementation at 32768 + 512 tokens with the unchunked FP32 reference. One SCHED_IDLE thread ran the 16384-row chunks from 18:17 to 20:19 UTC, 7337.28 s (2.04 h vs estimated 1.0–1.4 h). Equivalent commands with a fresh destination are
+
+```bash
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+chrt -i 0 ionice -c3 nice -n 19 python stream.py --threads 1 --chunk-size 16384 --prefix-length 32768 --output _local/check_stream
+python score.py _local/long_32768 _local/check_stream/logits.pt
+```
+
+The original eight-thread reference and one-thread replay differed by KL mean 0.000017974 and p95 0.000053492 over 482 masked positions. Top-1 matched on 480/482. Positions 32928 and 33133 swapped their two leading tokens, whose original logit margins were .000437 and .046122. Over all 512 positions the mean was .000017349 and p95 .000052170. This comparison changes both thread count and chunk boundaries.
+
+Across the 512 suffix rows, residual relative L2 rose from 2.25e-7 at layer 5 to .000121 at layer 30 and .006378 at layer 48. The 1M run uses the same chunk length with eight threads. At layer 48 its first 16384 positions and the one-thread replay differed by .014407 residual relative L2. Retain that 576 MiB prefix in isolated scratch for a same-thread check once the 1M run finishes.
