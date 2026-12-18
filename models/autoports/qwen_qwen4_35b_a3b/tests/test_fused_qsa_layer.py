@@ -402,7 +402,8 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0):
         ("h", "bf16", 8, HCR + [HUB]),
         ("inj", "bf16", 4, HCR + [HUB]),
         ("hcst", "bf16", 12, hcp),
-        ("x", "bf16", 4, HC),
+        ("x", "fp32", 4, HC),
+        ("xe", "fp32", 4, HC),
         ("nw", "bf16", 4, HC),
         ("wd", "bfp8", 36, HC),
         ("wu", "bfp8", 32, HC),
@@ -417,8 +418,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0):
         ("yp", "bf16", 1, HC),
         ("rr", "bf16", 1, HC),
         ("ys", "fp32", 1, HC),
-        ("yi", "fp32", 4, HC),
-        ("hn", "bf16", 4, HC),
+        ("hn", "fp32", 4, HC),
         ("ssr", "fp32", 8, LEAD + [HUB]),
         ("dpr", "fp32", 72, LEAD + [HUB]),
         ("ssl", "fp32", 1, LEAD),
@@ -532,6 +532,9 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0):
     cfg = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
     )
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    modes[la.ids["xe"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cfg.unpack_to_dest_mode = modes
     roles = [
         UnifiedCompileTimeCoreDescriptor("is_hc", crs([core(i) for i in HC]), 1, 0),
         UnifiedCompileTimeCoreDescriptor("is_leader", crs([core(i) for i in LEAD]), 1, 0),
@@ -622,7 +625,6 @@ def main():
     torch.manual_seed(0)
     h = torch.zeros(32, 8192)
     h[:B] = torch.randn(B, 8192) * torch.linspace(0.2, 3.0, 8192)
-    h = h.bfloat16().float()
     # positions: user u decodes token pos[u] (context = tokens 0..pos-1); spread over pos % 4 and pages
     pos = torch.zeros(32, dtype=torch.int32)
     for u in range(B):
@@ -675,10 +677,10 @@ def main():
         hcw = load_hc(L, f"layers.{li}.attn_hyper_connection.", f"L{li}.attn_hc")
         RM = ttnn.ROW_MAJOR_LAYOUT
         t = dict(
-            hin=dev(h, md),
+            hin=dev(torch.cat([h, h]), md, ttnn.float32, shard=True),
             cst=dev(const_tiles(), md),
             hnw=hcw.nw,
-            hout=dev(torch.zeros(64, 8192), md, shard=True),
+            hout=dev(torch.zeros(64, 8192), md, ttnn.float32, shard=True),
             dbgx=dev(torch.zeros(64, 2048), md, shard=True),
             dbgo=dev(torch.zeros(64, 2048), md, shard=True),
             ts=ts_tensor(md),

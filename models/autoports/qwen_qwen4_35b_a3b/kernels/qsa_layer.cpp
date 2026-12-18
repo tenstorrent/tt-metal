@@ -36,7 +36,7 @@ constexpr uint32_t cb_x = NCT("cb_x"), cb_hcst = NCT("cb_hcst"), cb_nw = NCT("cb
                    cb_g = NCT("cb_g"), cb_bin = NCT("cb_bin"), cb_hs = NCT("cb_hs"), cb_tmp = NCT("cb_tmp");
 // out-proj, all-reduce, combine
 constexpr uint32_t cb_wo = NCT("cb_wo"), cb_yp = NCT("cb_yp"), cb_rr = NCT("cb_rr"), cb_ys = NCT("cb_ys"),
-                   cb_yi = NCT("cb_yi"), cb_hn = NCT("cb_hn"), cb_gg = NCT("cb_gg");
+                   cb_xe = NCT("cb_xe"), cb_hn = NCT("cb_hn"), cb_gg = NCT("cb_gg");
 // projection
 constexpr uint32_t cb_wp = NCT("cb_wp"), cb_po = NCT("cb_po");
 // attention
@@ -961,6 +961,8 @@ ALWI void mm_cols(uint32_t nt) {
     }
 }
 
+// ys = yp + rr (bf16 partials -> fp32); hn_s = x_s + ys * inj_s[col 0], with x exact (unpacked to DEST as fp32)
+// and the add on the SFPU: the hyper state stays fp32 end to end (same as gdn_layer.cpp).
 ALWI void combine() {
     cb_wait_front(cb_yp, 1);
     cb_wait_front(cb_rr, 1);
@@ -977,26 +979,18 @@ ALWI void combine() {
 
     cb_wait_front(cb_ys, 1);
     cb_wait_front(cb_inj, 4);
-    cb_reserve_back(cb_yi, 4);
-    cfg_bin(cb_ys, cb_inj, cb_yi);
-    mul_bcast_cols_init(cb_ys, cb_inj);
-    for (uint32_t s = 0; s < 4; s++) {
-        tile_regs_acquire();
-        mul_tiles_bcast_cols(cb_ys, cb_inj, 0, s, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_to(0, cb_yi, s);
-        tile_regs_release();
-    }
-    cb_push_back(cb_yi, 4);
-
-    cb_wait_front(cb_yi, 4);
+    cb_wait_front(cb_xe, 4);
     cb_reserve_back(cb_hn, 4);
-    cfg_bin(cb_x, cb_yi, cb_hn);
-    add_init(cb_x, cb_yi);
     for (uint32_t s = 0; s < 4; s++) {
         tile_regs_acquire();
-        add_tiles(cb_x, cb_yi, s, s, 0);
+        cfg_un(cb_xe, cb_hn);
+        copy_init(cb_xe);
+        copy_tile(cb_xe, s, 0);
+        cfg_bin(cb_ys, cb_inj, cb_hn);
+        mul_bcast_cols_init(cb_ys, cb_inj);
+        mul_tiles_bcast_cols(cb_ys, cb_inj, 0, s, 1);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_to(0, cb_hn, s);
@@ -1032,7 +1026,7 @@ ALWI void att_trisc(uint32_t eps_bits) {
     }
     cb_wait_front(cb_ctl, 2);
     const uint32_t nch = read_tile_value(cb_ctl, 1, 0);
-    attn(cb_q, cb_k, cb_b, cb_v, cb_qc, cb_w1, cb_p, cb_al, cb_m, cb_l, cb_o, nch);
+    attn(cb_q, cb_k, cb_b, cb_v, cb_qc, cb_w1, cb_p, cb_al, cb_m, cb_l, cb_o, cb_mloc, nch);
     copy1(cb_m, 0, cb_mloc);
     rescale(cb_m, cb_l, cb_o, cb_M, cb_al, cb_ob);
     if (leader) {
@@ -1067,6 +1061,10 @@ void kernel_main() {
         cb_push_back(cb_hcst, 12);
         cb_push_back(cb_x, 4);
         cb_push_back(cb_nw, 4);
+        cb_reserve_back(cb_xe, 4);  // exact fp32 copy of x for the combine
+        noc_async_read(get_noc_addr(get_read_ptr(cb_x)), get_write_ptr(cb_xe), 4 * 4096);
+        noc_async_read_barrier();
+        cb_push_back(cb_xe, 4);
         cb_reserve_back(cb_wd, 36);
         read_blob(CA(A_HWD), cb_wd, 0, get_arg_val<uint32_t>(3), 36);
         cb_reserve_back(cb_wu, 32);

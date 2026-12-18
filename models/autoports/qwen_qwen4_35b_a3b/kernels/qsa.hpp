@@ -232,7 +232,10 @@ __attribute__((noinline)) void attn(
     uint32_t cb_m,
     uint32_t cb_l,
     uint32_t cb_o,
+    uint32_t cb_mn,
     uint32_t nch) {
+    // cb_mn: 1-tile staging of the new running max (tile indices do not wrap around a CB ring, so the new m is
+    // never read at front + 1 of cb_m)
     cb_wait_front(cb_q, 8);
     for (uint32_t c = 0; c < nch; c++) {
         const bool first = c == 0;
@@ -257,13 +260,12 @@ __attribute__((noinline)) void attn(
         cb_pop_front(cb_k, 8);
         cb_pop_front(cb_b, 1);
         cb_wait_front(cb_s, 1);
-        // m_new = max(m_old, rowmax(S))
-        const uint32_t mo = first ? 0 : 1;  // index of the new value once pushed
-        cb_reserve_back(cb_m, 1);
+        // m_new = max(m_old, rowmax(S)) -> cb_mn
+        cb_reserve_back(cb_mn, 1);
         tile_regs_acquire();
         reconfig_data_format(cb_s, cb_qc);
-        pack_reconfig_data_format(cb_m);
-        reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_s, cb_qc, cb_m);
+        pack_reconfig_data_format(cb_mn);
+        reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_s, cb_qc, cb_mn);
         reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_s, cb_qc, 0, QC_ONE, 0);
         if (!first) {  // running max (old max in column 0, zeros elsewhere: m >= 0, only a stabilizer)
             reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_m, cb_qc, 0, QC_ONE, 0);
@@ -271,16 +273,16 @@ __attribute__((noinline)) void attn(
         reduce_uninit();
         tile_regs_commit();
         tile_regs_wait();
-        pack_to(0, cb_m, 0);
+        pack_to(0, cb_mn, 0);
         tile_regs_release();
-        cb_push_back(cb_m, 1);
-        cb_wait_front(cb_m, mo + 1);
+        cb_push_back(cb_mn, 1);
+        cb_wait_front(cb_mn, 1);
         // P = exp(S - m_new)
         cb_reserve_back(cb_p, 1);
         tile_regs_acquire();
-        cfg_bin(cb_s, cb_m, cb_p);
-        sub_bcast_cols_init(cb_s, cb_m);
-        sub_tiles_bcast_cols(cb_s, cb_m, 0, mo, 0);
+        cfg_bin(cb_s, cb_mn, cb_p);
+        sub_bcast_cols_init(cb_s, cb_mn);
+        sub_tiles_bcast_cols(cb_s, cb_mn, 0, 0, 0);
         exp_tile_init();
         exp_tile(0);
         tile_regs_commit();
@@ -292,9 +294,9 @@ __attribute__((noinline)) void attn(
         if (!first) {  // alpha = exp(m_old - m_new)
             cb_reserve_back(cb_al, 1);
             tile_regs_acquire();
-            cfg_bin(cb_m, cb_m, cb_al);
-            sub_init(cb_m, cb_m);
-            sub_tiles(cb_m, cb_m, 0, 1, 0);
+            cfg_bin(cb_m, cb_mn, cb_al);
+            sub_init(cb_m, cb_mn);
+            sub_tiles(cb_m, cb_mn, 0, 0, 0);
             exp_tile_init();
             exp_tile(0);
             tile_regs_commit();
@@ -303,7 +305,20 @@ __attribute__((noinline)) void attn(
             tile_regs_release();
             cb_push_back(cb_al, 1);
             cb_wait_front(cb_al, 1);
+            cb_pop_front(cb_m, 1);
         }
+        // m <- m_new
+        cb_reserve_back(cb_m, 1);
+        tile_regs_acquire();
+        cfg_un(cb_mn, cb_m);
+        copy_init(cb_mn);
+        copy_tile(cb_mn, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, cb_m, 0);
+        tile_regs_release();
+        cb_push_back(cb_m, 1);
+        cb_pop_front(cb_mn, 1);
         cb_wait_front(cb_p, 1);
         // l_new = alpha * l_old + P @ E0
         cb_reserve_back(cb_l, 1);
@@ -344,7 +359,6 @@ __attribute__((noinline)) void attn(
         cb_pop_front(cb_p, 1);
         if (!first) {
             cb_pop_front(cb_al, 1);
-            cb_pop_front(cb_m, 1);
             cb_pop_front(cb_l, 1);
             cb_pop_front(cb_o, 8);
         }
