@@ -97,6 +97,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "cmath_common.h"
 #include "llk_math_common.h"
 #include "llk_math_eltwise_unary_datacopy.h"
+#include "llk_sfpu_common.h"
 #include "params.h"
 #include "sfpu_operations_quasar.h"
 
@@ -115,6 +116,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     const DataFormat src_format = static_cast<DataFormat>(formats.math);
     _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format);
+    _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
 
     // The dvalid chain must match UNPACK exactly. On the FPU path T1 is both the datacopy producer and the
     // SFPU producer.

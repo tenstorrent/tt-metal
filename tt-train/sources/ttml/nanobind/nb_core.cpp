@@ -13,6 +13,7 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
+#include <cstdint>
 #include <iomanip>
 #include <sstream>
 #include <ttnn/distributed/distributed_tensor.hpp>
@@ -20,6 +21,7 @@
 #include "nanobind/nb_export_enum.hpp"
 #include "nanobind/nb_util.hpp"
 #include "serialization/serializable.hpp"
+#include "tt-metalium/experimental/distributed_context.hpp"
 #include "tt-metalium/mesh/multihost/distributed_context.hpp"
 #include "ttnn/distributed/create_socket.hpp"
 #include "ttnn/distributed/types.hpp"
@@ -67,8 +69,16 @@ void py_module_types(nb::module_& m) {
     nb::class_<ttml::core::distributed::SocketManager>(py_distributed, "SocketManager");
     // Expose SocketType enum (not exposed by ttnn)
     ttml::nanobind::util::export_enum<ttnn::distributed::SocketType>(py_distributed);
-    // Expose multihost DistributedContext under core.distributed as a non-owning type (not exposed by ttnn)
-    nb::class_<tt::tt_metal::distributed::multihost::DistributedContext>(py_distributed, "DistributedContext");
+    // Expose multihost DistributedContext under core.distributed (ttnn binds free functions only, not the class)
+    nb::class_<tt::tt_metal::distributed::multihost::DistributedContext>(
+        py_distributed,
+        "DistributedContext",
+        "A communicator: the ranks of an MPI job or of a sub-context of it (one rank outside MPI). barrier, "
+        "all_gather_int, create_sub_context, duplicate and recv block until the ranks they involve join (send until "
+        "its message is on its way, at once for a small one), and they release the GIL while they wait, so other "
+        "Python threads of this process keep running. A context is still not safe to share between threads: two "
+        "threads must not run collectives on one context at the same time, making sub-contexts or duplicates of it "
+        "included (a second thread needs a duplicate() of its own, made beforehand).");
 
     // TTProfiler binding
     nb::class_<ttml::core::TTProfiler>(m, "TTProfiler");
@@ -141,7 +151,9 @@ void py_module(nb::module_& m) {
         nb::arg("max_norm"),
         nb::arg("p_norm_type") = 2.0f,
         nb::arg("error_if_nonfinite") = false,
-        "Clip gradients of parameters to a maximum norm. Returns the total norm after clipping.");
+        "Clip gradients of parameters to a maximum norm in place. Returns the total norm before clipping. On a mesh, "
+        "each gradient is reduced over the mesh axes its parameter is sharded on, so replicated gradients, which must "
+        "be identical on every device (all-reduce partial-sum grads first), are counted once.");
 
     // Parameter precision (training_config.precision.master_dtype)
     m.def(
@@ -196,6 +208,29 @@ void py_module(nb::module_& m) {
             "Destroy the process-global MetalContext and the MetalEnv it owns, so the next "
             "device access rebuilds both from the current environment. Raises if any device "
             "is still open.");
+        py_distributed.def(
+            "shard_sequence",
+            [](nb::object array,
+               uint32_t seq_dim,
+               tt::tt_metal::Layout layout,
+               std::optional<tt::tt_metal::DataType> new_type) {
+                auto& context = ttml::autograd::ctx();
+                const auto& pctx = context.get_parallelism_context();
+                const auto shape = nb::cast<nb::tuple>(array.attr("shape"));
+                TT_FATAL(seq_dim < shape.size(), "seq_dim {} is out of range for a {}-d array", seq_dim, shape.size());
+                const auto seq_len = nb::cast<uint32_t>(shape[seq_dim]);
+                const auto reordered = nb::cast<nb::ndarray<nb::numpy, nb::ro>>(
+                    array.attr("take")(nb::cast(pctx.cp_token_order(seq_len)), nb::arg("axis") = seq_dim));
+                const auto mapper = pctx.sequence_mapper(context.get_device(), seq_dim);
+                return ttml::autograd::create_tensor(
+                    ttml::nanobind::util::make_metal_tensor(reordered, layout, new_type, mapper.get()));
+            },
+            nb::arg("array"),
+            nb::arg("seq_dim"),
+            nb::arg("layout"),
+            nb::arg("new_type") = nb::none(),
+            "A natural-order numpy batch (uint32, int32 or float32) as a mesh tensor in the parallelism context's "
+            "layout: seq_dim reordered into cp_token_order and sharded over the CP axis.");
 
         // Returns std::unique_ptr<TensorToMesh>
         py_distributed.def(
@@ -358,15 +393,66 @@ void py_module(nb::module_& m) {
         using DistRank = tt::tt_metal::distributed::multihost::Rank;
         using DistTag = tt::tt_metal::distributed::multihost::Tag;
         auto py_dist_ctx = static_cast<nb::class_<DistributedContext>>(py_distributed.attr("DistributedContext"));
+        py_dist_ctx.def_static(
+            "get_current_world",
+            // AutoContext's getter refuses a process that never initialized the distributed context, which
+            // get_current_world() would otherwise create (starting MPI under an MPI launcher).
+            []() { return ttml::autograd::ctx().get_distributed_context(); },
+            "This process's current world: the whole MPI job, or its own sub-context when tt-run split the job. "
+            "Raises when the distributed context is not initialized.");
         py_dist_ctx.def("size", [](DistributedContext& self) { return *self.size(); });
         py_dist_ctx.def("rank", [](DistributedContext& self) { return *self.rank(); });
-        py_dist_ctx.def("barrier", [](DistributedContext& self) { self.barrier(); });
+        // The collectives below release the GIL while they wait, like send and recv; the class docstring states what
+        // that does and does not allow.
+        py_dist_ctx.def("barrier", [](DistributedContext& self) {
+            nb::gil_scoped_release release;
+            self.barrier();
+        });
+        py_dist_ctx.def(
+            "all_gather_int",
+            [](DistributedContext& self, std::int64_t value) -> std::vector<std::int64_t> {
+                std::vector<std::int64_t> values(static_cast<std::size_t>(*self.size()));
+                {
+                    nb::gil_scoped_release release;
+                    self.all_gather(
+                        ttsl::Span<std::int64_t>(&value, 1), ttsl::Span<std::int64_t>(values.data(), values.size()));
+                }
+                return values;
+            },
+            nb::arg("value"),
+            "Collective: every rank's `value`, a signed 64-bit integer, in rank order. A value outside that range "
+            "raises TypeError on its own rank only, before the gather, and leaves the other ranks waiting in it.");
         py_dist_ctx.def(
             "create_sub_context",
-            [](DistributedContext& self, const std::vector<int>& ranks) {
-                return self.create_sub_context(ttsl::Span<int>(const_cast<int*>(ranks.data()), ranks.size()));
+            [](DistributedContext& self,
+               const std::vector<int>& ranks,
+               const std::optional<std::string>& tag) -> std::shared_ptr<DistributedContext> {
+                // tt-metal refuses a bad list or tag (std::invalid_argument, so ValueError) before any message.
+                const ttsl::Span<int> members(const_cast<int*>(ranks.data()), ranks.size());
+                nb::gil_scoped_release release;
+                if (tag.has_value()) {
+                    return tt::tt_metal::experimental::DistributedContext::create_sub_context(self, members, *tag);
+                }
+                return self.create_sub_context(members);
             },
-            nb::arg("ranks"));
+            nb::arg("ranks"),
+            nb::arg("tag") = nb::none(),
+            "Collective over the listed ranks only: a new context of `ranks` (distinct ranks of this context, this "
+            "one included), numbered in list order. Every listed rank must pass the same list and tag, or they wait "
+            "for each other forever; a bad list raises ValueError.\n\n"
+            "Without `tag`, the group is made under MPI tag 0, so no tag-0 send or recv may be outstanding between the "
+            "listed ranks. With `tag` (1 to 255 bytes of UTF-8), the launcher's runtime matches the members instead; "
+            "a list of several ranks then needs supports_tagged_sub_context(), two threads making tagged contexts at "
+            "the same time need distinct tags, and the call takes milliseconds, so make such a context once and keep "
+            "it.");
+        py_dist_ctx.def(
+            "supports_tagged_sub_context",
+            [](DistributedContext& self) {
+                return tt::tt_metal::experimental::DistributedContext::supports_tagged_sub_context(self);
+            },
+            "Whether create_sub_context(ranks, tag=...) can make a context of several ranks here: under MPI, a job "
+            "launched by mpirun, prterun or tt-run (srun --mpi=pmix is not enough), with an MPI library that has "
+            "MPI_Comm_create_from_group. True for a single-host context without MPI, whose only list is this rank.");
         // Byte-level point-to-point primitives — pure host-MPI, no device or
         // mesh-socket dependency. These are the operations the C++ training
         // stack uses underneath SocketManager (e.g. for the multi-host socket

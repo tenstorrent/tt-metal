@@ -14,13 +14,14 @@ usage() {
 	cat << EOF
 Usage: $0 [--output <logdir>] [--iterations <n>] [--skip-reset] [--continue-on-failure] [--no-eth-links] [--mgd <path>]
 
-Run the deployment test suite (Ethernet, DRAM, DRAM ACT, PCIe read/write, NOC, DIDT).
+Run the deployment test suite (Ethernet, DRAM, DRAM ACT, PCIe read/write on every chip, NOC, DIDT).
 Must be run from the repository root with the tests already built.
 Everything printed to the console is also written to a single log file per run.
 
 An iteration is a board reset followed by one run of the Ethernet, DRAM, DRAM ACT and PCIe tests.
 The DRAM ACT test takes about 10.3 minutes per iteration.
-After all iterations, the NOC tests run once, then the boards are reset and DIDT runs once.
+After all iterations, the NOC tests run once, then the boards are reset and DIDT runs once:
+tests/didt/didt_runner.py with its install config, results under <logdir>/didt.
 
 Optional:
     --output <logdir>                       Directory where the log file is written
@@ -293,10 +294,11 @@ run_tests() {
 		$PYTHON -m pytest tests/dram/test_dram_retention.py::test_gddr_retention -s &&
 		last_retention_ok=1 || last_retention_ok=0
 
-	run_test 'PCIe read test' run_benchmark ./build/tools/mem_bench --benchmark_filter='Device Reading Host/size:1073741824/page_size:32768/readers:1/writers:0/host_copy:0/iterations:5/manual_time' --device-id=0 &&
+	# Every MMIO chip reads/writes the host at once; fails if any chip moves no data.
+	run_test 'PCIe read test' run_benchmark ./build/tools/mem_bench --full --benchmark_filter='All MMIO Devices Reading Host/size:1073741824/page_size:32768/readers:1/writers:0/iterations:5/manual_time' &&
 		last_pcie_read_ok=1 || last_pcie_read_ok=0
 
-	run_test 'PCIe write test' run_benchmark ./build/tools/mem_bench --benchmark_filter='Device Writing Host/size:1073741824/page_size:32768/readers:0/writers:1/host_copy:0/iterations:5/manual_time' --device-id=0 &&
+	run_test 'PCIe write test' run_benchmark ./build/tools/mem_bench --full --benchmark_filter='All MMIO Devices Writing Host/size:1073741824/page_size:32768/readers:0/writers:1/iterations:5/manual_time' &&
 		last_pcie_write_ok=1 || last_pcie_write_ok=0
 
 	emit_section 'Test results'
@@ -394,7 +396,8 @@ else
 	fi
 fi
 
-# DIDT runs once, after NOC, regardless of whether anything above failed.
+# DIDT runs once, after NOC, regardless of whether anything above failed. The runner resets before each of its own
+# attempts and exits non-zero on any FAIL, HANG, skipped or uncollected test; its status.json names the failing chips.
 emit_banner "DIDT (single run after all iterations)"
 didt_reset_ok=1
 if [ "$SKIP_RESET" -eq 0 ]
@@ -410,7 +413,8 @@ then
 	didt_ok=0
 else
 	sleep 5
-	run_test 'DIDT tests' sh tests/tt_metal/tt_metal/deployment/didt/test_runner.sh --output "$LOGDIR/didt" --mgd "$MGD" &&
+	# --mgd: the descriptor this run uses for its other tests reaches the DIDT steps that open the mesh with one.
+	run_test 'DIDT tests' $PYTHON tests/didt/didt_runner.py --config install --out "$LOGDIR/didt" ${MGD:+--mgd "$MGD"} &&
 		didt_ok=1 || didt_ok=0
 fi
 

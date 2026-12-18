@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-from tests.ttnn.nightly.unit_tests.operations.moreh.test_moreh_bmm import run_moreh_bmm_backward
+from tests.ttnn.nightly.unit_tests.operations.moreh.test_moreh_bmm_backward import run_moreh_bmm_backward
 
 pytestmark = pytest.mark.use_module_device
 

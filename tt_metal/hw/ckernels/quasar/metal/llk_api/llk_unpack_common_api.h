@@ -95,8 +95,13 @@ inline void llk_unpack_reconfig_data_format_srca(const std::uint32_t srca_new_op
         dim_stride_target == p_dim_stride_target::IGNORE,
         "Quasar unpack reconfig does not support stride/tile-dimension changes");
     const std::uint32_t srca_operand_id = get_operand_id(srca_new_operand);
+    // UnpackToDestEn is kernel-wide. Only an operand unpacked to Dest has a Float32 gasket format (one read through
+    // SrcA gets TF32 or narrower), so Float32 marks this operand as a to-Dest one. Int32 keeps an Int32 gasket format
+    // on either path, so it cannot tell us; Int32 to-Dest reconfigs are tracked in #67820.
     _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, EN_32BIT_DEST>(
-        unpack_src_format[srca_operand_id], unpack_dst_format[srca_operand_id]);
+        unpack_src_format[srca_operand_id],
+        unpack_dst_format[srca_operand_id],
+        UnpackToDestEn && operand_fits_unpack_to_dest(srca_operand_id));
 }
 
 template <bool EN_32BIT_DEST, p_dim_stride_target dim_stride_target, bool skip_int8 /*maybe_unused*/ = false>
@@ -161,7 +166,26 @@ inline void llk_unpack_reconfig_data_format(
 }
 
 /**
- * @brief Issues a dummy SrcB dvalid so the math thread can satisfy its SRCB_VLD
- * stall in transpose-dest. Used by the transpose_dest compute API.
+ * @brief In a kernel that unpacks to a 32-bit Dest, set unpacker 1 to the format of the operand it reads.
+ *
+ * In such a kernel, a SrcA-route init sets unpacker 1 to its own operand's format (its datacopy retags SrcB through
+ * unpacker 1). SrcB reconfig tracking does not see that write, so each init that unpacks an operand into SrcB sets
+ * unpacker 1 back to that operand's format. A 32-bit table format is not written, because SrcB does not take it.
+ *
+ * @param operand_id: Operand id (not the DFB id) of the operand that unpacker 1 reads
+ */
+inline void llk_unpack_set_unp1_format(const std::uint32_t operand_id) {
+    if constexpr (DST_ACCUM_MODE && UnpackToDestEn) {
+        const auto fmt = static_cast<DataFormat>(unpack_dst_format[operand_id]);
+        if (fmt != DataFormat::Float32 && fmt != DataFormat::Int32) {
+            _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, DST_ACCUM_MODE>(
+                unpack_src_format[operand_id], unpack_dst_format[operand_id]);
+        }
+    }
+}
+
+/**
+ * @brief Issues a dummy SrcB dvalid so the math thread can satisfy its SRCB_VLD stall in transpose-dest and in
+ * broadcast from DEST. Issued in program order, inside the Dest loan when called between borrow and return.
  */
 inline void llk_unpack_set_srcb_dummy_valid() { _llk_unpack_set_srcB_dummy_valid_(); }

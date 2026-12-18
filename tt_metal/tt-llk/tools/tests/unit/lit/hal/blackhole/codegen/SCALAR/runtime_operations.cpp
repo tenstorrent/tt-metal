@@ -75,3 +75,23 @@ extern "C" __attribute__((noinline, used)) void reference_compare_runtime_destin
 {
     TT_CMPDMAREG(1 /*OpBisConst*/, 2 /*OpSel*/, index, 3 /*OpBRegIndex*/, 2 /*OpARegIndex*/);
 }
+
+extern "C" __attribute__((noinline, used)) void store_stream_runtime_address(const std::uint32_t address)
+{
+    scalar::store_stream(hal::gpr<4>(), address);
+}
+
+extern "C" __attribute__((noinline, used)) void reference_store_stream_runtime_address(const std::uint32_t address)
+{
+    TT_STOREREG(4 /*TdmaDataRegIndex*/, (address >> 2) & 0x3ffffu);
+}
+
+extern "C" __attribute__((noinline, used)) void store_stream_runtime_gpr(const std::uint32_t index)
+{
+    scalar::store_stream<0xFFB40100u>(hal::gpr(index));
+}
+
+extern "C" __attribute__((noinline, used)) void reference_store_stream_runtime_gpr(const std::uint32_t index)
+{
+    TT_STOREREG(index, 65600 /*RegAddr*/);
+}

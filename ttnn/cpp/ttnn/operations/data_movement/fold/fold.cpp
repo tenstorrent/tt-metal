@@ -15,7 +15,7 @@
 #include "ttnn/operations/sliding_window/halo/halo.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operations/data_movement/sharded/reshard/reshard.hpp"
 #include "ttnn/device.hpp"
@@ -397,11 +397,11 @@ MemoryConfig derive_effective_override_memory_config(
     const uint32_t cols = shape[3];
     const auto layout = override_memory_config.memory_layout();
 
-    // Matching-layout override → rescale the input's own spec (patch_size = stride_h*stride_w). Preserves grid +
-    // orientation even when the composite staged input through L1 interleaved (sub-align W/B RM), so fold_output
-    // has no spec of its own. Mirrors compute_output_specs' rescale.
+    // Matching-layout, same-buffer-type override → rescale the input's own spec (patch_size =
+    // stride_h*stride_w), preserving grid + orientation. A buffer-type change synthesizes fresh below.
     if (input_tensor.is_sharded() && input_tensor.shard_spec().has_value() &&
-        input_tensor.memory_config().memory_layout() == layout) {
+        input_tensor.memory_config().memory_layout() == layout &&
+        input_tensor.memory_config().buffer_type() == override_memory_config.buffer_type()) {
         auto s = input_tensor.shard_spec().value();
         const uint32_t patch_size = stride_h * stride_w;
         s.shape[0] = s.shape[0] / patch_size;
@@ -413,7 +413,7 @@ MemoryConfig derive_effective_override_memory_config(
     return MemoryConfig(
         layout,
         override_memory_config.buffer_type(),
-        synthesize_fold_output_shard_spec(input_tensor, layout, rows, cols));
+        synthesize_fold_output_shard_spec(input_tensor, layout, rows, cols, override_memory_config.buffer_type()));
 }
 
 }  // namespace ttnn::operations::data_movement
@@ -473,6 +473,9 @@ Tensor fold(
                    input_tensor, output_shape, stride_h, stride_w, pad_c, pad_h, pad_w)
             .at(0);
     }
+    // Every path below ends in prim::fold, and the staging decisions on the way read the alignment and L1 budget from
+    // the input's device.
+    TT_FATAL(input_tensor.device() != nullptr, "fold requires an allocated device tensor");
     // Shared with select_program_factory; TILE branch is untilized below before prim dispatch.
     const bool fast_path_input =
         operations::data_movement::is_fast_path_input(input_tensor) ||
@@ -562,9 +565,7 @@ Tensor fold(
             const uint32_t shard_row_bytes = spec.shape[1] * processed_tensor.element_size();
             // Match the alignment the TensorAccessor / noc_async_read_sharded pair will actually enforce for this
             // buffer type.
-            const bool is_dram = processed_tensor.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM;
-            const uint32_t alignment =
-                is_dram ? tt::tt_metal::hal::get_dram_alignment() : tt::tt_metal::hal::get_l1_alignment();
+            const uint32_t alignment = processed_tensor.mesh_buffer().alignment();
             return shard_row_bytes % alignment != 0;
         }();
         if (sub_alignment_wb_sharded_rm) {
