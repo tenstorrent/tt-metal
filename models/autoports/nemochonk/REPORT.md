@@ -341,27 +341,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 07:56:29 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 526 completed attempts, including 82 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 08:19:50 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 545 completed attempts, including 83 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$661.7290 API-equivalent · 1,214,889,405 tokens
+$691.3451 API-equivalent · 1,271,986,971 tokens
 
-6.7452 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+7.1344 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1209749059 | 1199292046 | 0 | 2444007 | 1212193066 | 661.1332 | 33.5197 |
+| gpt-6.3-astra | 1266755243 | 1255882668 | 0 | 2535389 | 1269290632 | 690.7492 | 35.4243 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 1212426618 | 1201895778 | 0 | 2462787 | 1214889405 | 661.7290 | 6.7452 |
+| Total (elapsed) | 1269432802 | 1258486400 | 0 | 2554169 | 1271986971 | 691.3451 | 7.1344 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 400896041 | 397623866 | 0 | 644460 | 401540501 | 211.0053 | 6.7452 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 265252349 | 262832143 | 0 | 621044 | 265873393 | 149.3363 | 6.7238 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 281385287 | 278812162 | 0 | 614771 | 282000058 | 156.7007 | 6.7325 |
+| main | 426784235 | 423328616 | 0 | 681306 | 427465541 | 224.2286 | 7.1344 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 273553791 | 271109789 | 0 | 631624 | 274185415 | 153.2609 | 7.1009 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 291848597 | 289222939 | 0 | 632347 | 292480944 | 161.9883 | 7.1157 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 262215382 | 260023875 | 0 | 563732 | 262779114 | 144.0909 | 6.5952 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 6.7232 |
-| Total (elapsed) | 1212426618 | 1201895778 | 0 | 2462787 | 1214889405 | 661.7290 | 6.7452 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 274568620 | 272221324 | 0 | 590112 | 275158732 | 151.2714 | 6.9845 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.0888 |
+| Total (elapsed) | 1269432802 | 1258486400 | 0 | 2554169 | 1271986971 | 691.3451 | 7.1344 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -493,8 +493,16 @@ $661.7290 API-equivalent · 1,214,889,405 tokens
 | Validate tiled index-cache storage and inactive lanes in cold prompt groups | 7200895 | 7005441 | 0 | 11795 | 7212690 | 4.8376 | 0.0260 |
 | Fix the 128-token layer 61 routing error with the original fp32 check | 30881680 | 30580932 | 0 | 54996 | 30936676 | 16.8382 | 0.1702 |
 | Validate the expert input precision fix and measure W1/W2 read latency | 8760988 | 8704353 | 0 | 13625 | 8774613 | 4.4798 | 0.0477 |
-| Reduce expert gather stalls and check precise reads across profiles | 3681821 | 3660476 | 0 | 5031 | 3686852 | 1.8362 | 0.0228 |
-| Total (elapsed) | 1212426618 | 1201895778 | 0 | 2462787 | 1214889405 | 661.7290 | 6.7452 |
+| Reduce expert gather stalls and check precise reads across profiles | 6645280 | 6604544 | 0 | 8946 | 6654226 | 3.3255 | 0.0457 |
+| Overlap shortcut normalization on the idle shared expert workers | 9355894 | 9313087 | 0 | 11521 | 9367415 | 4.5285 | 0.0631 |
+| Test lossless MXFP4 expansion into BFP8_B expert tiles | 18898902 | 18797390 | 0 | 28150 | 18927052 | 9.4571 | 0.0963 |
+| Adopt packed prefill after exact HTTP comparisons and profile the 384-row attention window | 3048882 | 3025302 | 0 | 5619 | 3054501 | 1.6235 | 0.0177 |
+| Measure multicast and shared expert DRAM contention | 6148450 | 6116641 | 0 | 10775 | 6159225 | 3.1321 | 0.0338 |
+| Validate decode and prompt floor accounting against saved traces | 6229874 | 6185873 | 0 | 8651 | 6238525 | 3.1724 | 0.0345 |
+| Release precise expert reads and align validation and service memory budgets | 3079222 | 3065848 | 0 | 3865 | 3083087 | 1.4879 | 0.0141 |
+| Replay every measured B16 token for profiling and time sampling separately | 4349777 | 4291875 | 0 | 4251 | 4354028 | 2.3500 | 0.0418 |
+| Fix the compressed-cache agent p95 KL miss with independent normalization buffers | 2931724 | 2850538 | 0 | 14635 | 2946359 | 2.3751 | 0.0649 |
+| Total (elapsed) | 1269432802 | 1258486400 | 0 | 2554169 | 1271986971 | 691.3451 | 7.1344 |
 <!-- cost-end -->
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
@@ -864,3 +872,9 @@ Estimate 0.16 h to overlap shared FFN using a rectangular multicast. Previous al
 08:15 UTC. Open defect 1797581577 at 3734f961ba (opt-in precise read, 1M cache). Short 0.002787/0.004817/98.76%, after 128 tokens 0.001406/0.004443/99.15%, long at 32K 0.002245/0.007600/99.17% (6.458 s prefill), agent 0.002372/0.010199/99.02%. The p95 threshold is 0.010000. Fix before release. Estimate 0.12 h to separate the squared-input buffer used for DST reduction from that used for latent reduction via SrcA. The shortcut and shared RMS will no longer narrow the stored sum of squares before reduction. Cost is one additional FP32 tile per helper. Probe expert tests and the two adapter profiles.
 
 1797581676 at 20968ea2e4 verified exact outputs with 32 shared workers doing the shortcut. T2048 L5 7509→7574 µs and L27 7488→7321. T513 3469→3410 and 3025→2967. The shared path started ~0.9 ms earlier, at the cost of ~0.2 ms on the planner from contention. Mixed T2048 results, leave off. Elapsed active work ~0.15 h. When pass 0 runs on the shared workers its wide timestamp slot has no producer. Exclude that slot.
+
+08:19 UTC. Added [report_accuracy.py](report_accuracy.py) to independently recompute teacher and restored-session scores from saved logits, require a full window, compare printed values, enforce whole-window limits and tabulate 128-position subgroups. Estimate 0.04 h, actual 0.031 h. Reproduced all eight 1797580600/1577 results and specifically failed the agent cohort in 1577. Job 1797581757 was a partial 64-position prefix smoke test. It restored all 32768 positions and matched cold logits exactly, but the fp32 comparison on those first 64 tokens was 0.01115/0.04588/98.44%. Run full 512 on final profile.
+
+1797581823, 0.0095 h device. Prompt expert packets of 4/2/6/8/12 tiles at L5 T2048 took 7498/7579/7503/7510/7548 µs and L27 took 7481/7436/7488/7513/7545 µs. Keep four. 1797581533 and 1797581717 DSA prefill T512 with 1M synthetic prefix and index readback, max-score and tiled index experiments 39.216/39.387 µs/token vs 38.637 baseline. 1797581857 tiled window test at 39.436. No benefit in this regime.
+
+1797581899 e19b3d1c6f used the input-group layout on both expert projections at L5 and L61. Exact agreement after reading back 50,331,648 weights, experts 0, 63, 448 and 511, plus B1 golden checks. 0.0178 h board. Estimate 0.14 h board for remaining weights and 0.06 h to assess the effect on both serving profiles if the remaining layer checks pass. Flops and bytes unchanged, trial needed to check transpose overhead and accuracy.
