@@ -607,9 +607,11 @@ class Gemma4Prefill:
             ttnn.deallocate(c)
             ttnn.deallocate(s_)
         for tb in tab_cache.values():
-            for k in ("fill", "head", "sdpa"):
+            for k in ("fill", "head"):
                 if tb[k] is not None:
                     ttnn.deallocate(tb[k])
+            for part in tb["sdpa_parts"]:
+                ttnn.deallocate(part[2])
         return x
 
     def select_rows(self, x, picks, rows_out):
