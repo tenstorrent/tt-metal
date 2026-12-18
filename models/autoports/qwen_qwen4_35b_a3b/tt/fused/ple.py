@@ -132,6 +132,7 @@ class Plan:
         self.kc = int(os.environ.get("PLE_KC", "8"))
         self.dfl = int(os.environ.get("PLE_DFL", "4"))
         self.se = int(os.environ.get("PLE_SE", "1"))
+        self.wlate = int(os.environ.get("PLE_WLATE", "0"))
 
 
 def build(md, plan, t, ts, par, rx, gsem):
@@ -191,7 +192,9 @@ def build(md, plan, t, ts, par, rx, gsem):
     ]
     sems = ["sem_emb", "sem_pr", "sem_g", "sem_lp"]
     named = (
-        cb.named_args() + [(s, i) for i, s in enumerate(sems)] + [("kc", plan.kc), ("dfl", plan.dfl), ("se", plan.se)]
+        cb.named_args()
+        + [(s, i) for i, s in enumerate(sems)]
+        + [("kc", plan.kc), ("dfl", plan.dfl), ("se", plan.se), ("wlate", plan.wlate)]
     )
     noc = lambda c: md.worker_core_from_logical_core(cc(c))  # noqa: E731
     hub_n = noc(HUB)

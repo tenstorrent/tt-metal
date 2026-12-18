@@ -217,7 +217,9 @@ def main():
             print(f"   out max abs err / max |golden| = {rel:.2e}; |golden| max {g.abs().max():.2f}")
             if p_ < 0.99999 or pcin < 0.999 or not shift or not chips or nan or not frozen:
                 fails.append(f"step {step}")
-        # ---- perf
+        # ---- perf (MASK=1: with a random mask, so the masked state writes are timed)
+        if use_mask:
+            write_active(t_act, rng.random(32) < 0.6, md)
         ttnn.synchronize_device(md)
         t0 = time.time()
         for i in range(nrep):

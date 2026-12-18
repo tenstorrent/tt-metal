@@ -43,7 +43,9 @@ constexpr uint32_t cb_cst = NCT("cb_cst"), cb_w = NCT("cb_w"), cb_h = NCT("cb_h"
                    cb_hs2 = NCT("cb_hs2"), cb_act = NCT("cb_act");
 
 constexpr uint32_t SEM_EMB = NCT("sem_emb"), SEM_PR = NCT("sem_pr"), SEM_G = NCT("sem_g"), SEM_LP = NCT("sem_lp");
-constexpr uint32_t SE = NCT("se");  // conv state read before (1) or after (0) the weight stream
+constexpr uint32_t SE = NCT("se");
+constexpr uint32_t WLATE = NCT("wlate");  // conv-state shift writes after the partial send (1) or at state arrival (0)
+                                          // // conv state read before (1) or after (0) the weight stream
 
 constexpr uint32_t KT = 64;           // K tiles of emb (2048 / 32)
 constexpr uint32_t NQ = 3;            // weight columns per worker: key streams 2c, 2c+1 (chip c) + val
@@ -339,10 +341,16 @@ void kernel_main() {
         cb_reserve_back(cb_emb, KT);
         cb_push_back(cb_emb, KT);
         stamp<cb_ts>(4);
-        // conv state shift, part 1: rows 0..7 <- old rows 1..8 (independent of the compute)
-        cb_wait_front(cb_st, 36);
-        for (uint32_t r = 0; r < 8; r++) {
-            write_pages_masked(ca(A_ST), cb_st, (r + 1) * 4, r * 256 + j, 4, 64, act);
+        // conv state shift, part 1: rows 0..7 <- old rows 1..8 (independent of the compute). WLATE: after the partial
+        // is sent, in the window where DRAM idles (hub math), instead of during the weight stream
+        auto shift_rows = [&]() {
+            cb_wait_front(cb_st, 36);
+            for (uint32_t r = 0; r < 8; r++) {
+                write_pages_masked(ca(A_ST), cb_st, (r + 1) * 4, r * 256 + j, 4, 64, act);
+            }
+        };
+        if constexpr (!WLATE) {
+            shift_rows();
         }
         // partial -> group leader (slot j % 8) -> hub (slot j / 8)
         if constexpr (Role::lead) {
@@ -362,6 +370,9 @@ void kernel_main() {
             noc_async_write(get_read_ptr(cb_part), get_noc_addr(lx, ly, get_write_ptr(cb_lp) + (j % 8) * 4096), 4096);
             noc_async_write_barrier();
             noc_semaphore_inc(get_noc_addr(lx, ly, get_semaphore(SEM_LP)), 1);
+        }
+        if constexpr (WLATE) {
+            shift_rows();
         }
         wait_sem(get_semaphore(SEM_G), 1);
         cb_reserve_back(cb_g, 8);
