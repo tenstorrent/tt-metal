@@ -283,7 +283,9 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
             per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
                 ncrisc_args=rt_args, brisc_args=rt_args, trisc_args=tr_args
             ),
-            noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC,
+            noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC
+            if os.environ.get("MOE_DYN_NOC", "0") == "1"
+            else ttnn.NOC_MODE.DM_DEDICATED_NOC,
         )
         kr = ukd.get_kernel_descriptors()
         # the mix hub uses ids 0, 1, 5..8 only: the others stay free there for the 2 fabric connections (2 each)

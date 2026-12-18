@@ -133,24 +133,19 @@ __attribute__((noinline)) void norm_rope(
     cb_push_back(cb_tmp, nt);
     cb_pop_front(cb_tmp, nt);
     cb_wait_front(cb_tmp, nt);
-    // rope: o0 = n0 cos - n1 sin; o1 = n1 cos + n0 sin
+    // rope as a matmul with the per-position rotation tiles cs[c0 + 2k + j] (out_j = sum_k n_k @ R_kj):
+    // R00 = R11 = diag(cos), R01 = diag(sin), R10 = -diag(sin)
     cb_reserve_back(cb_out, nt);
-    for (uint32_t i = 0; i < 2; i++) {
+    cfg_mm(cb_tmp, cb_cs, cb_out);
+    matmul_init(cb_tmp, cb_cs);
+    for (uint32_t j = 0; j < 2; j++) {
         tile_regs_acquire();
-        cfg_bin(cb_tmp, cb_cs, cb_out);
-        mul_bcast_rows_init(cb_tmp, cb_cs);
-        mul_tiles_bcast_rows(cb_tmp, cb_cs, i, c0, 0);
-        mul_tiles_bcast_rows(cb_tmp, cb_cs, 1 - i, c0 + 1, 1);
-        if (i == 0) {
-            sub_binary_tile_init();
-            sub_binary_tile(0, 1, 0);
-        } else {
-            add_binary_tile_init();
-            add_binary_tile(0, 1, 0);
+        for (uint32_t k = 0; k < 2; k++) {
+            matmul_tiles(cb_tmp, cb_cs, k, c0 + 2 * k + j, 0);
         }
         tile_regs_commit();
         tile_regs_wait();
-        pack_to(0, cb_out, i);
+        pack_to(0, cb_out, j);
         tile_regs_release();
     }
     cfg_un(cb_tmp, cb_out);
@@ -269,14 +264,10 @@ __attribute__((noinline)) void attn(
         pack_reconfig_data_format(cb_m);
         reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_s, cb_qc, cb_m);
         reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_s, cb_qc, 0, QC_ONE, 0);
-        reduce_uninit();
-        if (!first) {
-            cfg_un(cb_m, cb_m);
-            copy_init(cb_m);
-            copy_tile(cb_m, 0, 1);
-            binary_max_tile_init();
-            binary_max_tile(0, 1, 0);
+        if (!first) {  // running max (old max in column 0, zeros elsewhere: m >= 0, only a stabilizer)
+            reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_m, cb_qc, 0, QC_ONE, 0);
         }
+        reduce_uninit();
         tile_regs_commit();
         tile_regs_wait();
         pack_to(0, cb_m, 0);

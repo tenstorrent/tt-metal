@@ -242,6 +242,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0):
     doff, o = {}, 0
     for name, n in [
         ("pos", 256),
+        ("rope", 512),
         ("res", 64),
         ("flag", 64),
         ("vk", 1536),
@@ -295,7 +296,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0):
         ("dm", "bf16", dm_tiles, ATT),
         ("qc", "bf16", 5, ATT),
         ("anw", "bf16", 24, ATT),
-        ("cs", "fp32", 4, ATT),
+        ("cs", "fp32", 8, ATT),
         ("ctl", "bf16", 2, ATT),
         ("gq", "fp32", 28, ATT),
         ("raw4", "bf16", 4, ATT),
