@@ -243,6 +243,15 @@ void kernel_main() {
                 matmul_tiles(cb_x, cb_w, k, wtile(), 1);
             }
             tile_regs_commit();
+#ifdef P4_ABL_GUMM  // timing ablation only: h = g straight from DEST (no cb_gu round trip, no eltwise)
+            pack_reconfig_data_format(cb_h);
+            cb_reserve_back(cb_h, 1);
+            tile_regs_wait();
+            pack_tile(0, cb_h);
+            tile_regs_release();
+            cb_push_back(cb_h, 1);
+            continue;
+#endif
             cb_reserve_back(cb_gu, 2);
             tile_regs_wait();
             pack_tile(0, cb_gu);
@@ -277,6 +286,9 @@ void kernel_main() {
             cb_pop_front(cb_gu, 2);
         }
         ring_flush();
+#ifdef P4_ABL_GUMM
+        cb_wait_front(cb_rinv, 1);
+#endif
         cb_pop_front(cb_rinv, 1);
         cb_pop_front(cb_x, KTX);
     }
