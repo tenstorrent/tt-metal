@@ -463,3 +463,7 @@
   prefill. Decode buckets 1, 2, 4, 8, 16, 32 implemented in the adapter (smallest bucket ≥ active requests; QSA's
   per-user core split is fixed per program, so 1–2 users on the B=32 program run one core each: at 1 active B=1
   11.7 ms, B=4 13.1, B=8 14.9, B=32 28.9 ms); validation at 65536 running.
+- 23:40 QSA compact selected-block list (bit-identical) whole-model: B=32 32K (aliased) traced 48.26 → **44.52 ms**
+  (DRAM util vs the 25.69 ms real-route floor 0.577; was 52.18 / 0.492 at 16:00), B=1 32K **12.12 ms** (util 0.341);
+  served loops (HOST=300) clean at both. (The agent's 0.691 uses a different byte count; this report uses
+  tools/roofline.py with the measured 124.5-expert union.)
