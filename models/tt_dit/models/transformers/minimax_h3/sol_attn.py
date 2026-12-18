@@ -8,8 +8,8 @@ The routing pre-pass (`sol_prepass.SolPrepass`) picks, per 64-token Q block, the
 enter the softmax through their pooled (block-mean) K / V. `ttnn.transformer.sparse_ring_sdpa` consumes its outputs.
 The transformer owns one pre-pass, shared by its attention layers, and prepares it for each request.
 
-Sol-Attn runs only on the eager bucketed denoise path: the pre-pass uploads per-request host constants (the packed
-length and the prefix length), which a captured trace would replay stale.
+Sol-Attn runs only on the eager denoise paths, bucketed or dynamic-length: the pre-pass uploads per-request host
+constants (the packed length and the prefix length), which a captured trace would replay stale.
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ class MiniMaxH3SolConfig:
     # like the video rows.
     keep_video_reference_dense: bool = True
     # The sparse op reads the packed length from the dense ring op's device tensor, so one program serves a whole rung.
+    # Always on with dynamic_length, where one program serves every request.
     length_tensor: bool = False
     # Diagnostics: read every routed mask back to the host for its kept fraction (`SolPrepass.last_density`).
     report_density: bool = False

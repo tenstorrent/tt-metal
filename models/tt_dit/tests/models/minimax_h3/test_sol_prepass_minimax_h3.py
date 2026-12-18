@@ -123,7 +123,10 @@ def _check(
     route_unit="auto",
     q_dtype=ttnn.bfloat16,
     kv_dtype=ttnn.bfloat16,
+    pre=None,
 ):
+    """`pre`: a pre-pass to reuse (a fresh one per call otherwise). Returns the mask agreement with the mirror and the
+    programs the prepare and the full pre-pass call added to the program cache."""
     S = geo.shards
     q, k, v = _quantize(q, q_dtype), _quantize(k, kv_dtype), _quantize(v, kv_dtype)
     scale = D**-0.5
@@ -134,18 +137,22 @@ def _check(
 
     tq = _upload(mesh_device, sp_axis, q, q_dtype)
     tk, tv = (_upload(mesh_device, sp_axis, x, kv_dtype) for x in (k, v))
-    pre = SolPrepass(
-        mesh_device=mesh_device,
-        ccl_manager=ccl_manager,
-        sp_axis=sp_axis,
-        tau=tau,
-        route_unit=route_unit,
-    )
+    if pre is None:
+        pre = SolPrepass(
+            mesh_device=mesh_device,
+            ccl_manager=ccl_manager,
+            sp_axis=sp_axis,
+            tau=tau,
+            route_unit=route_unit,
+        )
+    ttnn.synchronize_device(mesh_device)
+    programs_before = mesh_device.num_program_cache_entries()
     pre.prepare(geo, sink_tokens, scale)
 
     # ---- full pre-pass (both programs are built and launched before any check, so a compile problem shows first)
     out = pre(tq, tk, tv, scale=scale, report_density=True)
     ttnn.synchronize_device(mesh_device)
+    programs_added = mesh_device.num_program_cache_entries() - programs_before
     # ---- the pool program alone (fresh outputs): block means of the local shards
     pooled = dict(zip(("q_bar", "kc_local", "vc_local"), pre._run_pool(tq, tk, tv, persistent=False)))
     ttnn.synchronize_device(mesh_device)
@@ -154,6 +161,9 @@ def _check(
     kcl = _to_host(mesh_device, sp_axis, tp_axis, pooled["kc_local"])[:, :H].float()
     kc_ref = ref["pooled_k"].view(H, S, geo.nb_pad, D).permute(1, 0, 2, 3)
     torch.testing.assert_close(kcl, kc_ref.bfloat16().float(), atol=3e-2, rtol=3e-2)
+    # Blocks past the request's (tile padding, and on the dynamic-length path everything up to the capacity) must pool
+    # to exactly zero: the route moments sum every block.
+    assert not qb[:, :, geo.nb :].any() and not kcl[:, :, geo.nb :].any()
     for t in pooled.values():
         ttnn.deallocate(t)
     logger.info("pool OK")
@@ -198,7 +208,7 @@ def _check(
     for t in out.values():
         if t is not None:
             ttnn.deallocate(t)
-    return {"agree_all": agree_all, "agree_real": agree_real}
+    return {"agree_all": agree_all, "agree_real": agree_real, "programs_added": programs_added}
 
 
 @GALAXY_RING
@@ -235,6 +245,71 @@ def test_sol_prepass(
     )
     # bf16 scores flip blocks near the threshold: the bar is 98.5 % agreement with the fp32 mirror on the real cells.
     assert r["agree_real"] >= 0.985, r
+
+
+@GALAXY_RING
+@pytest.mark.parametrize(
+    ("rows", "capacity_rows", "logical_n"),
+    [(1184, 4736, 9000), (4736, 15040, 37800)],
+    ids=["1184_at_4736", "4736_at_15040"],
+)
+@pytest.mark.parametrize("route_unit", ["head_shard", "head_q_tile"])
+def test_sol_prepass_capacity(
+    mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, rows, capacity_rows, logical_n, route_unit, reset_seeds
+):
+    """The dynamic-length geometry: programs, pooled outputs and mask sized at `capacity_rows`, the request's rows at
+    run time. The mirror follows SolGeometry, so it pads to the capacity too."""
+    S = tuple(mesh_device.shape)[sp_axis]
+    grid = mesh_device.compute_with_storage_grid_size()
+    if route_unit == "head_shard" and (S > 8 or H * S > grid.x * grid.y):
+        pytest.skip("(head, shard) route units need at most 8 shards and a core per (head, shard)")
+    geo = SolGeometry(shards=S, rows=rows, logical_n=logical_n, capacity_rows=capacity_rows)
+    q, k, v = _structured_qkv(S, rows)
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+    r = _check(
+        mesh_device,
+        sp_axis,
+        tp_axis,
+        ccl_manager,
+        geo=geo,
+        tau=1.0,
+        sink_tokens=300,
+        q=q,
+        k=k,
+        v=v,
+        route_unit=route_unit,
+    )
+    assert r["agree_real"] >= 0.985, r
+
+
+@GALAXY_RING
+def test_sol_prepass_capacity_two_requests(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, reset_seeds):
+    """One pre-pass at a capacity serves two requests of different rows and packed lengths: the second prepare and
+    call add no programs, and both match the mirror."""
+    S = tuple(mesh_device.shape)[sp_axis]
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+    pre = SolPrepass(mesh_device=mesh_device, ccl_manager=ccl_manager, sp_axis=sp_axis, tau=1.0)
+    added = []
+    for rows, logical_n in ((2368, 17000), (1184, 9000)):
+        geo = SolGeometry(shards=S, rows=rows, logical_n=logical_n, capacity_rows=4736)
+        q, k, v = _structured_qkv(S, rows)
+        r = _check(
+            mesh_device,
+            sp_axis,
+            tp_axis,
+            ccl_manager,
+            geo=geo,
+            tau=1.0,
+            sink_tokens=300,
+            q=q,
+            k=k,
+            v=v,
+            pre=pre,
+        )
+        assert r["agree_real"] >= 0.985, (rows, r)
+        added.append(r["programs_added"])
+    logger.info(f"programs added per request: {added}")
+    assert added[1] == 0, added
 
 
 @GALAXY_RING

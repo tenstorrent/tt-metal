@@ -629,7 +629,7 @@ def _allgather_host_int(value: int) -> int:
 def sol_kwargs_from_env() -> dict:
     """`create_pipeline` kwargs for the Sol-Attn the environment asks for (`MINIMAX_H3_SOL_ATTN=1`), else none.
 
-    Sol-Attn runs on the eager bucketed denoise path only.
+    They select the eager bucketed denoise path, which the distilled students' Sol-Attn measurements used.
     """
     sol_config = MiniMaxH3SolConfig.from_env()
     if sol_config is None:

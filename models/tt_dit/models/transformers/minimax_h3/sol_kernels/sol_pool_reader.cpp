@@ -19,7 +19,9 @@
 //
 // Compile-time args: 0 NUM_HEADS, 1 SHARD_ROW_TILES (tile rows per shard), 2 HEAD_DIM_TILES, 3 SHARD_BLOCK_TILES
 // (output tile rows per head), 4 SHARD_ROWS, 5 GRID_X, 6 GRID_Y, 7 NUM_UNITS, 8 Q_OWN_CB, then TensorAccessorArgs of
-// q_in, k_in, v_in, geo. Common runtime args: 0..2 the Q, K, V input addresses, 3 geo address.
+// q_in, k_in, v_in, geo. The shard counts are the program's capacity. Common runtime args: 0..2 the Q, K, V input
+// addresses, 3 geo address, 4 ROW_TILES (this request's tile rows per shard, at most SHARD_ROW_TILES; the same bound
+// as the compute kernel's). Units whose rows start at or past ROW_TILES read nothing.
 
 #include <cstdint>
 
@@ -98,6 +100,7 @@ void kernel_main() {
     const auto k_in = TensorAccessor(k_in_args, get_common_arg_val<uint32_t>(1));
     const auto v_in = TensorAccessor(v_in_args, get_common_arg_val<uint32_t>(2));
     const auto geo = TensorAccessor(geo_args, get_common_arg_val<uint32_t>(3));
+    const uint32_t ROW_TILES = get_common_arg_val<uint32_t>(4);
 
     Noc noc;
     CircularBuffer data_cb(cb_data), q_data_cb(cb_q_data), pool_tiles_cb(cb_pool_tiles), zero_cb(cb_zero),
@@ -165,7 +168,7 @@ void kernel_main() {
     for (uint32_t unit = unit_start; unit < unit_start + unit_count; ++unit) {
         const sol_pool::Unit coords = Layout::decode(unit);
         const uint32_t first_row = coords.group * TILE_ROWS_PER_GROUP;
-        const uint32_t end_row = min_u(first_row + TILE_ROWS_PER_GROUP, SHARD_ROW_TILES);
+        const uint32_t end_row = min_u(first_row + TILE_ROWS_PER_GROUP, ROW_TILES);
         const uint32_t ring = (Q_OWN_CB && coords.tensor == 0) ? 1 : 0;  // always 0 when Q_OWN_CB = 0
         CircularBuffer& unit_data_cb = ring ? q_data_cb : data_cb;
         const uint32_t DATA_TILE_BYTES = data_tile_bytes[ring];
@@ -239,7 +242,7 @@ void kernel_main() {
                     for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
                         if (32 * tile_row < valid_end) {
                             read_page(
-                                (coords.head * SHARD_ROW_TILES + tile_row) * HEAD_DIM_TILES + dim_tile,
+                                (coords.head * ROW_TILES + tile_row) * HEAD_DIM_TILES + dim_tile,
                                 data_slot + offset,
                                 trid);
                         } else {

@@ -14,7 +14,7 @@
 // when the formats match, so all-bf16 runs do no extra work.
 //
 // Compile-time args: 0 NUM_HEADS, 1 SHARD_ROW_TILES, 2 HEAD_DIM_TILES, 3 SHARD_BLOCK_TILES, 4 SHARD_ROWS, 5 GRID_X,
-// 6 GRID_Y, 7 NUM_UNITS, 8 Q_OWN_CB.
+// 6 GRID_Y, 7 NUM_UNITS, 8 Q_OWN_CB. Common runtime args: 0 ROW_TILES, the reader's row bound.
 
 #include <cstdint>
 
@@ -54,6 +54,7 @@ void kernel_main() {
     if (unit_count == 0) {
         return;
     }
+    const uint32_t ROW_TILES = get_common_arg_val<uint32_t>(0);
     CircularBuffer pool_tiles_cb(cb_pool_tiles), zero_cb(cb_zero), out_cb(cb_out);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_pool_tiles, cb_data, cb_out);  // srcB pooling, srcA data
@@ -66,7 +67,7 @@ void kernel_main() {
         const uint32_t cb_unit_data = (Q_OWN_CB && coords.tensor == 0) ? cb_q_data : cb_data;
         CircularBuffer data_cb(cb_unit_data);
         const uint32_t first_row = group * TILE_ROWS_PER_GROUP;
-        const uint32_t end_row = min_u(first_row + TILE_ROWS_PER_GROUP, SHARD_ROW_TILES);
+        const uint32_t end_row = min_u(first_row + TILE_ROWS_PER_GROUP, ROW_TILES);
 
         const uint32_t cb_next_srca = end_row <= first_row ? cb_zero : cb_unit_data;
         if (cb_next_srca != cb_srca) {

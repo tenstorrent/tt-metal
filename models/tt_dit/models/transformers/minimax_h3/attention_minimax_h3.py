@@ -224,16 +224,18 @@ class MiniMaxH3Attention(Module):
             )
 
         # Sol-Attn: every forward runs the block-sparse ring attention over `sol_prepass`'s mask. The transformer's
-        # layers share the pre-pass, which bakes the request length into host constants, so the length is bucketed.
+        # layers share the pre-pass, which the transformer prepares per request. On the dynamic-length path its
+        # programs and the sparse op's are sized at the norms' row capacity.
         if (sol_config is None) != (sol_prepass is None):
             raise ValueError("Sol-Attn needs both sol_config and sol_prepass")
         self.sol_config = sol_config
         self.sol_prepass = sol_prepass
+        self.sol_row_capacity = norm_row_capacity if dynamic_length else None
         if sol_config is not None:
             if not self.use_ring:
                 raise ValueError("Sol-Attn is a ring attention: it needs a sequence-parallel attention")
-            if dynamic_length:
-                raise ValueError("Sol-Attn needs the bucketed path: dynamic_length must be off")
+            if dynamic_length and norm_row_capacity is None:
+                raise ValueError("Sol-Attn on the dynamic-length path needs norm_row_capacity")
             if vsa_config is not None:
                 raise ValueError("Sol-Attn and VSA are exclusive attention backends")
 
@@ -782,7 +784,14 @@ class MiniMaxH3Attention(Module):
             raise RuntimeError("the transformer's set_sol_request must run before a Sol-Attn forward")
         if geo.rows != rows:
             raise RuntimeError(f"Sol-Attn was prepared for {geo.rows} rows/device, the forward has {rows}")
-        length_tensor = self.sol_config.length_tensor
+        if geo.capacity_rows != self.sol_row_capacity:
+            raise RuntimeError(
+                f"Sol-Attn was prepared for capacity {geo.capacity_rows} rows/device, the attention has "
+                f"{self.sol_row_capacity}"
+            )
+        # The sparse op's program is keyed on these rows: the capacity on the dynamic-length path, else the rung.
+        program_rows = geo.program_rows
+        length_tensor = self.dynamic_length or self.sol_config.length_tensor
         routed = prepass(
             q_BHNE, k_BHNE, v_BHNE, scale=self.head_dim**-0.5, report_density=self.sol_config.report_density
         )
@@ -799,12 +808,12 @@ class MiniMaxH3Attention(Module):
             persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(
                 v_BHNE.shape, 2, self.sp_mesh_axis, dtype=v_BHNE.dtype, capacity=self.kv_gather_capacity
             ),
-            # With the length tensor the host length is a placeholder: the padded length keeps it out of the program hash.
-            logical_n=rows * self.parallel_config.sequence_parallel.factor if length_tensor else geo.logical_n,
+            # With the length tensor the host length is a placeholder: the program rows keep it out of the program hash.
+            logical_n=program_rows * self.parallel_config.sequence_parallel.factor if length_tensor else geo.logical_n,
             program_config=ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=ttnn.CoreCoord(*self.sdpa_worker_grid),
                 q_chunk_size=SOL_BLOCK,
-                k_chunk_size=self.sol_config.k_chunk_for(rows),
+                k_chunk_size=self.sol_config.k_chunk_for(program_rows),
                 exp_approx_mode=False,
             ),
             compute_kernel_config=self.sdpa_compute_kernel_config,

@@ -27,12 +27,15 @@
 //    1 NUM_SHARDS              sequence shards in the ring
 //    2 SHARD_BLOCK_TILES       blocks per shard, padded, / 32
 //    3 HEAD_DIM_TILES          head dim / 32
-//    4 TAU                     selection threshold in standard deviations (fp32 bits)
+//    4 unused
 //    5 VARIANCE_EPSILON        added to the variance term before the sqrt (fp32 bits)
-//    6 INV_NUM_VALID_BLOCKS    1 / number of non-padding K blocks (fp32 bits)
+//    6 unused
 //    7 GRID_X, 8 GRID_Y        core grid
 //    9 NUM_UNITS               total units of work
 //   10 UNITS_PER_SHARD         unit kind, see above
+// Common runtime args (set per call, so a new request or threshold needs no new program):
+//    0 INV_NUM_VALID_BLOCKS    1 / number of non-padding K blocks (fp32 bits)
+//    1 TAU                     selection threshold in standard deviations (fp32 bits)
 
 #include <cstdint>
 
@@ -72,9 +75,9 @@ void kernel_main() {
     constexpr uint32_t NUM_SHARDS = get_compile_time_arg_val(1);
     constexpr uint32_t SHARD_BLOCK_TILES = get_compile_time_arg_val(2);
     constexpr uint32_t HEAD_DIM_TILES = get_compile_time_arg_val(3);
-    constexpr uint32_t TAU = get_compile_time_arg_val(4);
     constexpr uint32_t VARIANCE_EPSILON = get_compile_time_arg_val(5);
-    constexpr uint32_t INV_NUM_VALID_BLOCKS = get_compile_time_arg_val(6);
+    const uint32_t INV_NUM_VALID_BLOCKS = get_common_arg_val<uint32_t>(0);
+    const uint32_t TAU = get_common_arg_val<uint32_t>(1);
     constexpr uint32_t GRID_X = get_compile_time_arg_val(7);
     constexpr uint32_t GRID_Y = get_compile_time_arg_val(8);
     constexpr uint32_t NUM_UNITS = get_compile_time_arg_val(9);

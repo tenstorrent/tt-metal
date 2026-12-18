@@ -923,7 +923,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # VSA (video sparse attention): None leaves the dense path untouched; a config runs the
         # whole packed sequence in VSA tile order, each ref2va reference video a region of its own.
         self.vsa_config = vsa_config
-        # Sol-Attn: every DiT attention runs block-sparse; eager bucketed denoise path only.
+        # Sol-Attn: every DiT attention runs block-sparse; eager denoise paths only (bucketed or dynamic-length).
         self.sol_config = sol_config
         self.weights_dir = Path(weights_dir)
         self.video_shift = VIDEO_SHIFT if video_shift is None else float(video_shift)
@@ -960,10 +960,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 "VSA with trace_denoise needs the bucketed path; dynamic_length re-captures per length "
                 "and would replay a stale routing plan (see tracked follow-up)"
             )
-        if sol_config is not None and (self.dynamic_length or self.trace_denoise):
+        if sol_config is not None and self.trace_denoise:
             raise ValueError(
-                f"Sol-Attn needs the eager bucketed denoise path, got {path.name}: its routing pre-pass uploads the "
-                f"request's length as host constants. Set {_DYNAMIC_LENGTH_ENV}=0 and trace_denoise=False"
+                f"Sol-Attn needs an eager denoise path, got {path.name}: its routing pre-pass uploads the request's "
+                "length as host constants. Set trace_denoise=False"
             )
         self.agmm_mode = resolve_agmm_mode(agmm_mode)
         self.precompute_adaln_modulation = precompute_adaln_modulation

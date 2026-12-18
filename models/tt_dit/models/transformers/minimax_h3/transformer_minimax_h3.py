@@ -334,6 +334,7 @@ class MiniMaxH3Transformer3DModel(Module):
         self.sol_config = sol_config
         self.sol_prepass = None
         self._sol_scale = attention_head_dim**-0.5
+        self._sol_capacity_rows = norm_row_capacity
         if sol_config is not None:
             if self.sp_factor <= 1:
                 raise ValueError("Sol-Attn needs sequence parallelism: the sparse op is a ring op")
@@ -744,7 +745,12 @@ class MiniMaxH3Transformer3DModel(Module):
         prefix length (rows before the video rows). Without `sol_config.keep_video_reference_dense` the exact sink is
         `sink_ranges` (the text and audio rows) when given. A no-op while all of them are unchanged."""
         assert self.sol_prepass is not None, "set_sol_request needs a transformer built with sol_config"
-        geo = SolGeometry(shards=self.sp_factor, rows=padded_length // self.sp_factor, logical_n=logical_n)
+        geo = SolGeometry(
+            shards=self.sp_factor,
+            rows=padded_length // self.sp_factor,
+            logical_n=logical_n,
+            capacity_rows=self._sol_capacity_rows,
+        )
         use_ranges = not self.sol_config.keep_video_reference_dense and sink_ranges is not None
         self.sol_prepass.prepare(geo, sink_ranges if use_ranges else sink_tokens, self._sol_scale)
 

@@ -12,6 +12,7 @@ depends on the data, so read the timings against it, not against the threshold.
 
     pytest models/tt_dit/tests/models/minimax_h3/test_sol_attn_minimax_h3.py -k "vs_dense" -s --tb=short
     pytest models/tt_dit/tests/models/minimax_h3/test_sol_attn_minimax_h3.py -k "bench" -s --tb=short
+    pytest models/tt_dit/tests/models/minimax_h3/test_sol_attn_minimax_h3.py -k "dynamic_length" -s --tb=short
 """
 
 import os
@@ -47,6 +48,8 @@ BENCH_SWEEP = ((KEEP_EVERYTHING_TAU, 256), (0.5, 256), (1.0, 256), (1.0, 384), (
 BENCH_REPEATS = int(os.environ.get("H3_SOL_REPEATS", 5))
 # "fused" marks the prefix query rows dense inside the sparse op's mask; "off" gives them the ordinary treatment.
 BENCH_DENSE_PREFIX = os.environ.get("H3_SOL_BENCH_PREFIX", "off") == "fused"
+# Sequence capacity of the 4x8 dynamic-length path (15040 rows per device at SP 8).
+DYNAMIC_CAPACITY = 120320
 
 
 def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -145,7 +148,8 @@ def _fixture(mesh_device, sp_axis, tp_axis, num_links, is_fsdp, topology, seq_le
     def release(config: MiniMaxH3SolConfig) -> SolPrepass:
         """The config's pre-pass, its device constants freed."""
         prepass = prepasses.pop(config)
-        prepass._release_state()
+        prepass._release_request()
+        prepass._release_programs()
         return prepass
 
     concat_dims = [None, None]
@@ -199,7 +203,7 @@ def test_sol_attn_vs_dense(
         kept = fx.prepasses[config].last_density
         pcc = _pcc(dense, first)
         logger.info(f"tau 1.0, dense_prefix={dense_prefix}: kept {kept:.3f}, PCC vs dense {pcc:.6f}")
-        assert pcc > 0.95
+        assert pcc > 0.99
         assert torch.equal(first, run(config)), "the sparse path is not deterministic call to call"
         fx.release(config)
 
@@ -247,3 +251,119 @@ def test_sol_attn_bench(
         table.append(row)
         fx.release(config)
     logger.info("\n" + "\n".join(table))
+
+
+@GALAXY_RING
+def test_sol_attn_dynamic_length(
+    mesh_device: ttnn.MeshDevice,
+    sp_axis: int,
+    tp_axis: int,
+    num_links: int,
+    is_fsdp: bool,
+    topology: ttnn.Topology,
+    reset_seeds,
+) -> None:
+    """dynamic_length Sol-Attn: one module sized at the 4x8 dynamic path's capacity serves requests below it, in the
+    short and the long length class. Keep-everything must reproduce the dense ring attention, tau 1.0 the bucketed
+    Sol-Attn module at the request's rows (the same mask), and every request after the first must compile no program."""
+    skip_if_unsupported_num_links(mesh_device, num_links)
+    sp_factor = tuple(mesh_device.shape)[sp_axis]
+    tp_factor = tuple(mesh_device.shape)[tp_axis]
+    capacity_rows = -(-DYNAMIC_CAPACITY // sp_factor // 32) * 32
+    sink_tokens = 256
+
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+    parallel_config = DiTParallelConfig(
+        tensor_parallel=ParallelFactor(mesh_axis=tp_axis, factor=tp_factor),
+        sequence_parallel=ParallelFactor(mesh_axis=sp_axis, factor=sp_factor),
+        cfg_parallel=None,
+    )
+    keep_all = MiniMaxH3SolConfig(tau=KEEP_EVERYTHING_TAU)
+    tau_one = MiniMaxH3SolConfig(tau=1.0)
+    prepasses = {
+        (capacity, config): config.make_prepass(mesh_device=mesh_device, ccl_manager=ccl_manager, sp_axis=sp_axis)
+        for capacity in (None, capacity_rows)
+        for config in (keep_all, tau_one)
+    }
+    state = _random_state()
+
+    def build(sol_config: MiniMaxH3SolConfig | None, capacity: int | None) -> MiniMaxH3Attention:
+        dynamic = (
+            dict(kv_gather_capacity=capacity * sp_factor, dynamic_length=True, norm_row_capacity=capacity)
+            if capacity is not None
+            else {}
+        )
+        model = MiniMaxH3Attention(
+            hidden_size=HIDDEN,
+            num_heads=NUM_HEADS,
+            head_dim=HEAD_DIM,
+            rotary_dim=ROTARY_DIM,
+            qk_norm_eps=QK_NORM_EPS,
+            mesh_device=mesh_device,
+            ccl_manager=ccl_manager,
+            parallel_config=parallel_config,
+            is_fsdp=is_fsdp,
+            sol_config=sol_config,
+            sol_prepass=None if sol_config is None else prepasses[(capacity, sol_config)],
+            **dynamic,
+        )
+        model.load_torch_state_dict(dict(state))
+        return model
+
+    dense, bucketed, dynamic = build(None, None), build(tau_one, None), build(tau_one, capacity_rows)
+    concat_dims = [None, None]
+    concat_dims[sp_axis] = 2
+    concat_dims[tp_axis] = 3
+    composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=concat_dims, mesh_shape=tuple(mesh_device.shape))
+
+    compiled = []
+    # All requests take several M blocks per core in the projections, whose all-gather matmul keys its program on
+    # whether a core has one (a 1024-row request at SP 8 compiles a new one there, outside Sol-Attn). tau 1.0 keeps
+    # fewer blocks as the sequence grows, so the long request's floor against dense is lower; the bucketed module at
+    # the same rows is the equivalence gate.
+    for seq_len, trim, min_pcc_tau in ((37888, 0, 0.99), (109312, 1952, 0.95), (24576, 192, 0.99)):
+        logical_n = seq_len - trim
+        rows = seq_len // sp_factor
+        spatial = _coherent_tokens(seq_len)
+        spatial[:, :, logical_n:] = 0
+        tt_spatial = bf16_tensor_2dshard(spatial, device=mesh_device, shard_mapping={sp_axis: 2, tp_axis: 3})
+        tt_cos, tt_sin = upload_rope(*_rope_tables(seq_len), mesh_device=mesh_device, sp_axis=sp_axis)
+        tt_logical_n = from_torch(
+            torch.tensor([logical_n], dtype=torch.int64).reshape(1, 1, 1, 1),
+            device=mesh_device,
+            dtype=ttnn.uint32,
+            layout=ttnn.Layout.ROW_MAJOR,
+            mesh_axes=[..., None, None],
+        )
+
+        def run(model: MiniMaxH3Attention, config: MiniMaxH3SolConfig | None = None) -> torch.Tensor:
+            if config is not None:
+                capacity = model.sol_row_capacity
+                model.sol_config, model.sol_prepass = config, prepasses[(capacity, config)]
+                geo = SolGeometry(shards=sp_factor, rows=rows, logical_n=logical_n, capacity_rows=capacity)
+                model.sol_prepass.prepare(geo, sink_tokens, HEAD_DIM**-0.5)
+            out = model(tt_spatial, logical_n=tt_logical_n, rope_cos=tt_cos, rope_sin=tt_sin)
+            host = ttnn.to_torch(out, mesh_composer=composer)[:, :, :logical_n, :].float()
+            ttnn.deallocate(out)
+            return host
+
+        ttnn.synchronize_device(mesh_device)
+        before = mesh_device.num_program_cache_entries()
+        dynamic_keep_all = run(dynamic, keep_all)
+        dynamic_tau_one = run(dynamic, tau_one)
+        ttnn.synchronize_device(mesh_device)
+        compiled.append(mesh_device.num_program_cache_entries() - before)
+
+        reference = run(dense)
+        pcc_keep = _pcc(reference, dynamic_keep_all)
+        pcc_tau = _pcc(reference, dynamic_tau_one)
+        pcc_bucketed = _pcc(run(bucketed, tau_one), dynamic_tau_one)
+        logger.info(
+            f"seq {seq_len} (logical {logical_n}, {rows} rows/device at capacity {capacity_rows}): keep-everything vs "
+            f"dense PCC {pcc_keep:.6f}, tau 1.0 vs dense {pcc_tau:.6f}, vs bucketed Sol-Attn {pcc_bucketed:.6f}; "
+            f"{compiled[-1]} programs compiled"
+        )
+        assert pcc_keep > 0.999, "a keep-everything threshold must reproduce the dense ring attention"
+        assert pcc_tau > min_pcc_tau
+        assert pcc_bucketed > 0.999, "the dynamic-length mask and pooled blocks must match the bucketed path's"
+    assert not any(compiled[1:]), f"compiled {compiled}: a later request must reuse every program"

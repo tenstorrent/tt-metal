@@ -148,7 +148,7 @@ def test_turbo_end_to_end(mesh_device, reset_seeds, duration_s):
         ladder = {}
     sol_config = MiniMaxH3SolConfig.from_env()
     if sol_config is not None:
-        # Sol-Attn's pre-pass bakes the request length into host constants: eager bucketed path only.
+        # Sol-Attn runs eager; this test keeps it on the bucketed path, where its measurements were taken.
         ladder.update(dynamic_length=False, trace_denoise=False)
     if os.environ.get("MINIMAX_H3_TURBO_BUCKET_LADDER"):
         ladder["bucket_ladder"] = tuple(int(r) for r in os.environ["MINIMAX_H3_TURBO_BUCKET_LADDER"].split(","))

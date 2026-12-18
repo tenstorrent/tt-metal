@@ -31,8 +31,11 @@ geometry.
 Geometry: blocks are 64 tokens inside each SP shard (the last block of a shard may be 32 tokens); global padded block
 index = shard * nb_pad + local index. Every tensor dimension is padded to a tile multiple.
 
-Geometry constants are built on host once per geometry (cached per mesh) together with the program descriptors;
-per call only the buffer addresses are patched (generic_op re-applies runtime args on a program-cache hit).
+The request's constants are built on host and uploaded once per request (geometry, sink, scale). The program
+descriptors are built once per program geometry (`SolGeometry.program_rows`): the request's rows, its valid-block
+normaliser and tau are runtime args, so on the dynamic-length path, where the programs are sized at the capacity,
+every request shares them. Per call only the buffer addresses and those args are patched (generic_op re-applies
+runtime args on a program-cache hit).
 The fp32 torch mirror of this arithmetic lives next to the unit test (test_sol_prepass_minimax_h3.py).
 """
 
@@ -88,6 +91,16 @@ class SolGeometry:
     rows: int  # rows per shard (padded sequence / shards)
     logical_n: int
     block: int = BLOCK
+    # Rows per shard the device programs and the pooled / mask tensors are sized for (the dynamic-length path's
+    # capacity); None sizes them at `rows`. Blocks past `nb` are padding either way.
+    capacity_rows: int | None = None
+
+    def __post_init__(self):
+        assert self.capacity_rows is None or self.rows <= self.capacity_rows, (self.rows, self.capacity_rows)
+
+    @property
+    def program_rows(self) -> int:
+        return self.rows if self.capacity_rows is None else self.capacity_rows
 
     @property
     def nb(self) -> int:  # blocks per shard
@@ -95,7 +108,7 @@ class SolGeometry:
 
     @property
     def nb_pad(self) -> int:
-        return _pad32(self.nb)
+        return _pad32(-(-self.program_rows // self.block))
 
     @property
     def n_blocks_pad(self) -> int:  # gathered pooled length (keeps per-shard padding)
@@ -123,9 +136,11 @@ def build_constants(
     force_first_block: bool,
     scale: float,
     dense_prefix_queries: bool = True,
+    pool_matrix: bool = True,
 ) -> dict:
     """Host-built constant matrices (torch fp32) of the routing rule; all tile-padded. Shared by the torch
-    reference and by the route program's constants (build_route_constants).
+    reference and by the route program's constants (build_route_constants). `pool_matrix=False` leaves out
+    `pool_t`, which only the torch reference reads ([S, 1, rows, nb_pad] fp32, 123 MB at 15040 rows).
 
     The bias is in pre-scale logit units: the SDPA compute kernel evaluates exp((QK + bias - max) * scale),
     so a column bias of ln(len)/scale weights the pooled column by exactly `len`.
@@ -134,8 +149,8 @@ def build_constants(
     sink = sink_ranges(sink_tokens)
     lengths = geo.block_lengths()  # [S, nbp]
     # Pooling matrix transposed, per shard: [S, 1, rows, nb_pad], entry 1/len for a block's valid rows.
-    pool_t = torch.zeros(S, 1, geo.rows, nbp)
-    for s in range(S):
+    pool_t = torch.zeros(S, 1, geo.rows, nbp) if pool_matrix else None
+    for s in range(S if pool_matrix else 0):
         for b in range(nb):
             length = int(lengths[s, b])
             if length:
@@ -218,6 +233,7 @@ def build_route_constants(
         force_first_block=force_first_block,
         scale=scale,
         dense_prefix_queries=dense_prefix_queries,
+        pool_matrix=False,
     )
     S = geo.shards
     const_or = ((c["band"] + c["sink_row"] + c["force_row"]) > 0.5).float() * c["full_row"]  # [S,1,nbp,nbg]
@@ -252,9 +268,8 @@ def build_route_constants(
 class SolPrepass(Module):
     """Device-side routing pre-pass: pool program, two pooled all-gathers, route program.
 
-    No weights. The constants of a geometry are built on host and uploaded by `prepare()`; the attention module
-    creates one instance per layer and per request (the logical sequence length is set per request), so that is
-    one upload per layer and request.
+    No weights. The constants of a request are built on host and uploaded by `prepare()`; the transformer shares one
+    instance across its layers and prepares it once per request.
     """
 
     def __init__(
@@ -305,8 +320,10 @@ class SolPrepass(Module):
         self._held_mask: ttnn.Tensor | None = None  # the last routed mask, while mask_reuse > 1
         self._reuse_left = 0  # calls the held route may still serve
         self.last_mask_reused = False  # whether the last call reused the held mask (diagnostics)
-        self._state: dict | None = None
+        self._request: dict | None = None  # per-request constants (prepare)
         self._key = None
+        self._programs: dict | None = None  # program descriptors and persistent pool outputs, kept across requests
+        self._programs_key = None
         # Kept fraction of the real (Q block, K block) cells (report_density=True; host readback, off in production).
         self.last_density: float | None = None
 
@@ -323,12 +340,25 @@ class SolPrepass(Module):
         return ttnn.from_torch(t, dtype=dtype, layout=layout, device=self.mesh_device, mesh_mapper=mapper)
 
     def prepare(self, geo: SolGeometry, sink_tokens: int | Sequence[tuple[int, int]], scale: float) -> None:
-        """Build and upload the constants of a geometry; a no-op while geometry, sink and scale are unchanged."""
+        """Build and upload the request's constants; a no-op while geometry, sink and scale are unchanged. The device
+        programs and the persistent pool outputs are kept while the shard count, `geo.program_rows` and the scale are
+        unchanged, so requests that share them add no programs."""
         sink = sink_ranges(sink_tokens)
         key = (geo, sink, scale)
         if key == self._key:
             return
-        self._release_state()
+        programs_key = (geo.shards, geo.program_rows, scale)
+        if programs_key != self._programs_key:
+            self._release_programs()
+            self._programs = {
+                "pool_prog": None,
+                "pool_dtypes": None,
+                "pool_outs": None,
+                "route_prog": None,
+                "route_core_xy": None,
+            }
+            self._programs_key = programs_key
+        self._release_request()
         c = build_route_constants(
             geo,
             band=self.band,
@@ -337,7 +367,7 @@ class SolPrepass(Module):
             scale=scale,
             dense_prefix_queries=self.dense_prefix_queries,
         )
-        self._state = {
+        self._request = {
             "scale": scale,
             "n_valid_blocks": c["n_valid_blocks"],
             "const_or": self._upload(c["const_or"], shard=True),
@@ -353,28 +383,32 @@ class SolPrepass(Module):
                 dtype=ttnn.uint32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
             ),
-            "pool_prog": None,
-            "route_prog": None,
-            "pool_outs": None,
             "moment_rows": None,
         }
         self.geo = geo
         self._key = key
-        self.reset_mask_reuse()  # a held mask belongs to the previous geometry
+        self.reset_mask_reuse()  # a held mask belongs to the previous request
 
-    def _release_state(self) -> None:
-        """Free the uploaded constants and the persistent pool outputs of the current geometry."""
-        st = self._state
+    def _release_request(self) -> None:
+        """Free the uploaded constants of the current request."""
+        st = self._request
         if st is None:
             return
         for name in ("const_or", "valid_blocks", "ones", "shsel", "geo"):
             ttnn.deallocate(st[name])
-        if st.get("moment_rows") is not None:
+        if st["moment_rows"] is not None:
             ttnn.deallocate(st["moment_rows"])
-        for t in st["pool_outs"] or []:
-            ttnn.deallocate(t)
-        self._state = None
+        self._request = None
         self._key = None
+
+    def _release_programs(self) -> None:
+        """Drop the program descriptors and free the persistent pool outputs."""
+        if self._programs is None:
+            return
+        for t in self._programs["pool_outs"] or []:
+            ttnn.deallocate(t)
+        self._programs = None
+        self._programs_key = None
 
     def reset_mask_reuse(self) -> None:
         """Drop the held mask: the next call routes afresh (call at the start of every generation)."""
@@ -421,8 +455,9 @@ class SolPrepass(Module):
         self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, geo_t: ttnn.Tensor, outs: list[ttnn.Tensor]
     ) -> ttnn.ProgramDescriptor:
         geo = self.geo
-        _, num_heads, shard_rows, head_dim = q.shape
-        assert shard_rows == geo.rows and shard_rows % TILE == 0 and head_dim % TILE == 0
+        _, num_heads, _, head_dim = q.shape
+        shard_rows = geo.program_rows  # the request's rows are a runtime arg (ROW_TILES)
+        assert shard_rows % TILE == 0 and head_dim % TILE == 0
         for x in (q, k, v):
             assert x.dtype in DATA_TILE_BYTES, f"the pool program reads bf16 or bf8 inputs, got {x.dtype}"
         assert k.dtype == v.dtype, ("K and V must share a dtype", k.dtype, v.dtype)
@@ -450,20 +485,21 @@ class SolPrepass(Module):
         ]
         if q_own_cb:
             cbs.append(self._cb(1, data_pages, cores, page_size=DATA_TILE_BYTES[q.dtype], dtype=q.dtype))
-        reader = self._kernel("sol_pool_reader.cpp", cores, ct + acc_in, [0, 0, 0, 0], ttnn.ReaderConfigDescriptor())
+        reader = self._kernel("sol_pool_reader.cpp", cores, ct + acc_in, [0] * 5, ttnn.ReaderConfigDescriptor())
         writer = self._kernel("sol_pool_writer.cpp", cores, ct + acc_out, [0, 0, 0], ttnn.WriterConfigDescriptor())
-        compute = self._kernel("sol_pool_compute.cpp", cores, ct, [], self._compute_config(full_sync=False))
+        compute = self._kernel("sol_pool_compute.cpp", cores, ct, [0], self._compute_config(full_sync=False))
         return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
 
     def _run_pool(self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, persistent: bool = True) -> list[ttnn.Tensor]:
         """Block means of the local shards: [q_bar, kc_local, vc_local], each [1, H, nb_pad, D].
 
-        persistent (the forward path): the three outputs are allocated once per geometry and reused; on the in-order
-        command queue the next call's pool program runs only after the previous call's gathers and route have
-        consumed them. Saves three mesh allocations and three deallocations of host time per call.
+        persistent (the forward path): the three outputs are allocated once per program geometry and reused; on the
+        in-order command queue the next call's pool program runs only after the previous call's gathers and route
+        have consumed them. Saves three mesh allocations and three deallocations of host time per call.
         """
-        st = self._state
-        _, H, _, D = q.shape
+        st, req = self._programs, self._request
+        _, H, rows, D = q.shape
+        assert rows == self.geo.rows, (rows, self.geo.rows)
         if persistent and st["pool_outs"] is not None:
             outs = st["pool_outs"]
         else:
@@ -480,30 +516,34 @@ class SolPrepass(Module):
             if persistent:
                 st["pool_outs"] = outs
         dtypes = (q.dtype, k.dtype, v.dtype)
-        if st["pool_prog"] is None or st.get("pool_dtypes") != dtypes:  # the CB formats follow the input dtypes
-            st["pool_prog"] = self._pool_program(q, k, v, st["geo"], outs)
+        if st["pool_prog"] is None or st["pool_dtypes"] != dtypes:  # the CB formats follow the input dtypes
+            st["pool_prog"] = self._pool_program(q, k, v, req["geo"], outs)
             st["pool_dtypes"] = dtypes
         prog = st["pool_prog"]
+        # The reader and compute must bound their rows by the same ROW_TILES: a mismatch hangs the program.
+        row_tiles = rows // TILE
         prog.kernels[0].common_runtime_args = [
             q.buffer_address(),
             k.buffer_address(),
             v.buffer_address(),
-            st["geo"].buffer_address(),
+            req["geo"].buffer_address(),
+            row_tiles,
         ]
         prog.kernels[1].common_runtime_args = [o.buffer_address() for o in outs]
-        ttnn.generic_op([q, k, v, st["geo"], *outs], prog)
+        prog.kernels[2].common_runtime_args = [row_tiles]
+        ttnn.generic_op([q, k, v, req["geo"], *outs], prog)
         return outs
 
     # ------------------------------------------------------------------ route program
 
     def _route_program(self, q_bar, kc, moments, mask) -> ttnn.ProgramDescriptor:
-        st, geo = self._state, self.geo
+        st, req, geo = self._programs, self._request, self.geo
         _, num_heads, _, head_dim = q_bar.shape
         # Names match the compile-time args of sol_route_compute.cpp.
         num_shards, head_dim_tiles = geo.shards, head_dim // TILE
         shard_block_tiles = geo.nb_pad // TILE  # blocks per shard, padded, / 32
         assert shard_block_tiles * head_dim_tiles <= 8 * 32 and head_dim_tiles <= 4, (shard_block_tiles, head_dim_tiles)
-        log2_scale = st["scale"] * LOG2E
+        log2_scale = req["scale"] * LOG2E
         grid_x, grid_y, cores = self._cores()
         units_per_shard = self._units_per_shard(num_heads)
         num_units = num_heads * num_shards if units_per_shard else num_heads * shard_block_tiles
@@ -513,15 +553,15 @@ class SolPrepass(Module):
             num_shards,  # 1 NUM_SHARDS
             shard_block_tiles,  # 2 SHARD_BLOCK_TILES
             head_dim_tiles,  # 3 HEAD_DIM_TILES
-            _f32_bits(self.tau),  # 4 TAU
+            0,  # 4 unused (TAU is compute common runtime arg 1)
             _f32_bits(VAR_EPS / (log2_scale * log2_scale)),  # 5 VARIANCE_EPSILON
-            _f32_bits(1.0 / st["n_valid_blocks"]),  # 6 INV_NUM_VALID_BLOCKS
+            0,  # 6 unused (INV_NUM_VALID_BLOCKS is compute common runtime arg 0)
             grid_x,  # 7 GRID_X
             grid_y,  # 8 GRID_Y
             num_units,  # 9 NUM_UNITS
             units_per_shard,  # 10 UNITS_PER_SHARD; kernels derive their unit range per core
         ]
-        ins = [q_bar, kc, st["const_or"], st["valid_blocks"], st["ones"]]
+        ins = [q_bar, kc, req["const_or"], req["valid_blocks"], req["ones"]]
         acc_in = [a for t in ins for a in ttnn.TensorAccessorArgs(t).get_compile_time_args()]
         acc_out = list(ttnn.TensorAccessorArgs(mask).get_compile_time_args())
         # (head, shard) units read only their shard's pooled K and exchange partial moments between the num_shards
@@ -570,7 +610,7 @@ class SolPrepass(Module):
         if total > L1_CB_BUDGET:
             raise ValueError(f"sol_route circular buffers need {total} B of L1 (> {L1_CB_BUDGET}); geometry too large")
         # (head, shard) units read the shard selectors, (head, Q-block tile) units the precomputed moments.
-        acc_extra = [a for t in (st["shsel"], moments) for a in ttnn.TensorAccessorArgs(t).get_compile_time_args()]
+        acc_extra = [a for t in (req["shsel"], moments) for a in ttnn.TensorAccessorArgs(t).get_compile_time_args()]
         reader = self._kernel(
             "sol_route_reader.cpp",
             cores,
@@ -579,7 +619,7 @@ class SolPrepass(Module):
             ttnn.ReaderConfigDescriptor(),
         )
         writer = self._kernel("sol_route_writer.cpp", cores, ct + acc_out, [0], ttnn.WriterConfigDescriptor())
-        compute = self._kernel("sol_route_compute.cpp", cores, ct, [], self._compute_config(full_sync=True))
+        compute = self._kernel("sol_route_compute.cpp", cores, ct, [0, 0], self._compute_config(full_sync=True))
         sems = (
             [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in (0, 1)]
             if units_per_shard
@@ -614,7 +654,7 @@ class SolPrepass(Module):
         layout of the route kernel's moment tiles. One matmul: [K | K^2] summed over the blocks by a row of
         1 / num_valid_blocks (fp32 in0, fp32 accumulation). Padding blocks of the pooled K are zero, so summing every
         block and dividing by the valid count matches the kernel's own phases A..C."""
-        st = self._state
+        st = self._request
         _, H, n_blocks, _ = kc.shape
         if st["moment_rows"] is None:
             rows = torch.zeros(1, H, TILE, n_blocks)
@@ -641,11 +681,11 @@ class SolPrepass(Module):
         return moments
 
     def _run_route(self, q_bar: ttnn.Tensor, kc: ttnn.Tensor) -> ttnn.Tensor:
-        st, geo = self._state, self.geo
+        st, req, geo = self._programs, self._request, self.geo
         _, H, _, _ = q_bar.shape
         # (head, shard) units build the moments in the route program; the reader's moments accessor then points at
         # the shard selectors and is not read.
-        moments = st["shsel"] if self._units_per_shard(H) else self._k_moments(kc)
+        moments = req["shsel"] if self._units_per_shard(H) else self._k_moments(kc)
         mask = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, H, geo.nb_pad, geo.n_blocks_pad]),
             ttnn.uint32,
@@ -656,11 +696,12 @@ class SolPrepass(Module):
         if st["route_prog"] is None:
             st["route_prog"] = self._route_program(q_bar, kc, moments, mask)
         prog = st["route_prog"]
-        ins = [q_bar, kc, st["const_or"], st["valid_blocks"], st["ones"], st["shsel"], moments]
+        ins = [q_bar, kc, req["const_or"], req["valid_blocks"], req["ones"], req["shsel"], moments]
         prog.kernels[0].common_runtime_args = [t.buffer_address() for t in ins] + st["route_core_xy"]
         prog.kernels[1].common_runtime_args = [mask.buffer_address()]
-        ttnn.generic_op([*ins[:-1], *([] if moments is st["shsel"] else [moments]), mask], prog)
-        if moments is not st["shsel"]:
+        prog.kernels[2].common_runtime_args = [_f32_bits(1.0 / req["n_valid_blocks"]), _f32_bits(self.tau)]
+        ttnn.generic_op([*ins[:-1], *([] if moments is req["shsel"] else [moments]), mask], prog)
+        if moments is not req["shsel"]:
             ttnn.deallocate(moments)
         return mask
 
@@ -694,7 +735,7 @@ class SolPrepass(Module):
     def forward(
         self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, *, scale: float, report_density: bool = False
     ) -> dict:
-        assert abs(scale - self._state["scale"]) < 1e-12, "scale is baked into the prepared constants"
+        assert abs(scale - self._request["scale"]) < 1e-12, "scale is baked into the prepared constants"
         geo = self.geo
         q_bar, kc_local, vc_local = self._run_pool(q, k, v)
         out_dtype = k.dtype if self.pooled_dtype is None else self.pooled_dtype
