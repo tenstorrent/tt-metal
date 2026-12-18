@@ -159,8 +159,8 @@ struct DomainProtocol {
             operation,
             Tag{202});
         check_identity(outgoing.session, incoming.session, operation);
-        const auto name_end = std::ranges::find(incoming.name, '\0');
-        const std::string_view peer_name(incoming.name.data(), name_end - incoming.name.begin());
+        const std::string_view received_name{incoming.name.data(), incoming.name.size()};
+        const auto peer_name = received_name.substr(0, received_name.find('\0'));
         TT_FATAL(
             incoming.ordinal == outgoing.ordinal && incoming.name == outgoing.name,
             "Domain {} sequence {} expected {}, received step {} ({})",
