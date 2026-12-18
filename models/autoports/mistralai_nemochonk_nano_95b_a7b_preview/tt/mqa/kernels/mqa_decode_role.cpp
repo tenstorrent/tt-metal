@@ -38,6 +38,8 @@
 #include "api/compute/binary_max_min.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/pack.h"
+#include "api/compute/pack_untilize.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/reconfig_data_format.h"
 #endif
 
@@ -56,6 +58,7 @@ constexpr uint32_t cb_const = NAMED("cb_const");
 constexpr uint32_t cb_in = NAMED("cb_in");
 constexpr uint32_t cb_meta = NAMED("cb_meta");
 constexpr uint32_t cb_qa = NAMED("cb_qa");
+constexpr uint32_t cb_qrm = NAMED("cb_qrm");  // NCRISC -> TRISC: q of all heads, RM [32 rows x 256] (TRISC tilizes)
 constexpr uint32_t cb_qsel = NAMED("cb_qsel");
 constexpr uint32_t cb_wsel = NAMED("cb_wsel");
 constexpr uint32_t cb_tmp = NAMED("cb_tmp");
@@ -77,7 +80,7 @@ constexpr uint32_t cb_rs = NAMED("cb_rs");
 constexpr uint32_t cb_o = NAMED("cb_o");
 constexpr uint32_t cb_mx = NAMED("cb_mx");  // TRISC -> BRISC fp32: row maxima; leader: then chip l (col 0)
 constexpr uint32_t cb_M = NAMED("cb_M");    // BRISC -> TRISC fp32: chip max; leader: then M_c, M, l_c rows
-constexpr uint32_t cb_ofin = NAMED("cb_ofin");
+constexpr uint32_t cb_ofin = NAMED("cb_ofin");  // TRISC -> BRISC: per d tile k, RM [32 x 64] = O_k | l (stack rows)
 constexpr uint32_t cb_stackrm = NAMED("cb_stackrm");
 constexpr uint32_t cb_stack = NAMED("cb_stack");
 constexpr uint32_t cb_cout = NAMED("cb_cout");
@@ -343,20 +346,16 @@ void kernel_main() {
     } else {
         noc_semaphore_wait_min(L1W(get_semaphore(s_const)), 2);
     }
-    cb_reserve_back(cb_qa, N_QA);
-    const uint32_t qb = get_write_ptr(cb_qa);
-    for (uint32_t i = 0; i < N_QA; ++i) {
-        l1copy(qb + i * 2048, zero_tile, 2048);
-    }
-    noc_async_read_barrier();
-    for (uint32_t h = 0; h < 4 * ND; ++h) {  // chip r's slot holds heads 4r .. 4r+3 = rows h
-        for (uint32_t k = 0; k < 8; ++k) {  // scaled by 1/16 (head_dim^-0.5)
-            const uint32_t src = dm(o_lq) + (h * 256 + k * 32) * 2;
-            put16(qb + k * 2048 + tofs(h, 0, 2), src, 4);
-            put16(qb + k * 2048 + tofs(h, 16, 2), src + 32, 4);
+    cb_reserve_back(cb_qrm, N_QA);  // rows 4r+h = head 4r+h (chip r's slot is its 4 rows), rows >= 4 ND zero
+    {
+        const uint32_t qb = get_write_ptr(cb_qrm);
+        l1copy(qb, dm(o_lq), ND * 2048);
+        for (uint32_t r = 4 * ND; r < 32; r += 4) {
+            l1copy(qb + r * 512, zero_tile, 2048);
         }
+        noc_async_read_barrier();
     }
-    cb_push_back(cb_qa, N_QA);
+    cb_push_back(cb_qrm, N_QA);
     tr.mark(5);
 
     // ---- gather K|V rows of the selected keys (local position codes j*32 + r), 32 rows (32 KB) per chunk
@@ -494,7 +493,10 @@ void kernel_main() {
                 noc_async_write(xb + 4 * (X_HIST + s * SS), peer_addr(s, inbox + 4 * g * SS), 4 * SS);
             }
             noc_async_write_barrier();
-            group_inc(s_in);
+            for (uint32_t s = 0; s < G; ++s) {  // unicast: many producers multicasting into one box serialize
+                noc_semaphore_inc(peer_addr(s, get_semaphore(s_in)), 1);
+            }
+            noc_async_atomic_barrier();
             noc_semaphore_wait_min(L1W(get_semaphore(s_in)), G * (rnd + 1));
             tr.mark(0x20 + rnd);
             volatile tt_l1_ptr uint32_t* in = L1W(inbox);
@@ -664,42 +666,27 @@ void kernel_main() {
 
     // ---- send partials: per combiner (d tile k) rows 16g..16g+15 of its [SROWS x 64] bf16 stack:
     //      cols 0..31 = O[h, 32k..32k+31] (rescaled to the chip max), col 32 = l[h], rest 0
-    {
-        uint32_t ob = 0;
+    //      (TRISC untilizes them as [32 x 64] blocks; a core without keys sends zeros and l = 1e-30)
+    for (uint32_t k = 0; k < 8; ++k) {
+        const uint32_t dst = get_write_ptr(cb_stackrm) + (k / G) * SROWS * 128 + NH * g * 128;
         if (nchunk) {
-            cb_wait_front(cb_ofin, 9);
-            ob = get_read_ptr(cb_ofin);
-        }
-        for (uint32_t k = 0; k < 8; ++k) {
+            cb_wait_front(cb_ofin, 2);
+            noc_async_write(get_read_ptr(cb_ofin), peer_addr(k % G, dst), NH * 128);
+            noc_async_writes_flushed();
+            cb_pop_front(cb_ofin, 2);
+        } else {
             const uint32_t sb = xb + 4 * (X_SEND + k * 512);
             volatile tt_l1_ptr uint32_t* sw = L1W(sb);
-            for (uint32_t i = 0; i < 512; ++i) sw[i] = 0;
-            for (uint32_t h = 0; h < NH; ++h) {
-                if (nchunk) {
-                    volatile tt_l1_ptr uint32_t* src0 = L1W(ob + k * 2048 + tofs(h, 0, 2));
-                    volatile tt_l1_ptr uint32_t* src1 = L1W(ob + k * 2048 + tofs(h, 16, 2));
-                    for (uint32_t i = 0; i < 8; ++i) {
-                        sw[h * 32 + i] = src0[i];
-                        sw[h * 32 + 8 + i] = src1[i];
-                    }
-                    sw[h * 32 + 16] = L1H(ob + 8 * 2048 + tofs(h, 0, 2))[0];  // l (low half = col 32)
-                } else {
-                    sw[h * 32 + 16] = L_EMPTY;
-                }
-            }
-            const uint32_t slot = k / G;
-            const uint32_t dst = get_write_ptr(cb_stackrm) + slot * SROWS * 128 + NH * g * 128;
+            for (uint32_t i = 0; i < NH * 32; ++i) sw[i] = 0;
+            for (uint32_t h = 0; h < NH; ++h) sw[h * 32 + 16] = L_EMPTY;
             noc_async_write(sb, peer_addr(k % G, dst), NH * 128);
         }
-        noc_async_write_barrier();
-        for (uint32_t k = 0; k < 8; ++k) {
-            noc_semaphore_inc(peer_addr(k % G, get_semaphore(s_comb)), 1);
-        }
-        noc_async_atomic_barrier();
-        if (nchunk) {
-            cb_pop_front(cb_ofin, 9);
-        }
     }
+    noc_async_write_barrier();
+    for (uint32_t k = 0; k < 8; ++k) {
+        noc_semaphore_inc(peer_addr(k % G, get_semaphore(s_comb)), 1);
+    }
+    noc_async_atomic_barrier();
     tr.mark(7);
 
     // ---- combiner: chip partial o_c (normalized) of d tile k; rows of chip d's heads to chip d's leader
@@ -963,7 +950,16 @@ void kernel_main() {
     const uint32_t nchunk = read_tile_value(cb_amask, 0, M2_NCHUNK);
     const uint32_t lastvalid = read_tile_value(cb_amask, 0, M2_LASTVALID);
     cb_pop_front(cb_amask, 1);
-    if (nchunk) {
+    if (nchunk) {  // q rows -> tiles (the 1/16 scale is applied to the scores)
+        cb_wait_front(cb_qrm, N_QA);
+        reconfig_data_format_srca(cb_qrm);
+        pack_reconfig_data_format(cb_qa);
+        tilize_init(cb_qrm, N_QA, cb_qa);
+        cb_reserve_back(cb_qa, N_QA);
+        tilize_block(cb_qrm, N_QA, cb_qa);
+        cb_push_back(cb_qa, N_QA);
+        tilize_uninit(cb_qrm, cb_qa);
+        cb_pop_front(cb_qrm, N_QA);
         cb_wait_front(cb_qa, N_QA);
     }
     for (uint32_t c = 0; c < nchunk; ++c) {
@@ -994,6 +990,8 @@ void kernel_main() {
             add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_amask);
             add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_amask, 0, 0);
         }
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, 0x3D800000u);  // x 1/16 = head_dim^-0.5 (exact)
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_s, 0);
@@ -1176,27 +1174,24 @@ void kernel_main() {
         cb_wait_front(cb_corr, 1);
         cb_pop_front(cb_M, 1);
         cb_pop_front(cb_m, 1);
+        // per d tile k: [O_k * alpha | l * alpha] untilized to RM [32 x 64] (BRISC sends rows 0..15 as stack rows)
         reconfig_data_format(cb_o, cb_corr);
         pack_reconfig_data_format(cb_ofin);
-        mul_bcast_cols_init(cb_o, cb_corr);
-        cb_reserve_back(cb_ofin, 9);
+        pack_untilize_dest_init<2>(cb_ofin);
         for (uint32_t d = 0; d < 8; ++d) {
+            cb_reserve_back(cb_ofin, 2);
             tile_regs_acquire();
+            mul_bcast_cols_init(cb_o, cb_corr);
             mul_tiles_bcast_cols(cb_o, cb_corr, d, 0, 0);
+            mul_bcast_cols_init(cb_l, cb_corr);
+            mul_tiles_bcast_cols(cb_l, cb_corr, 0, 0, 1);
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile(0, cb_ofin, d);
+            pack_untilize_dest<2>(cb_ofin, 1, 0);
             tile_regs_release();
+            cb_push_back(cb_ofin, 2);
         }
-        reconfig_data_format(cb_l, cb_corr);
-        mul_bcast_cols_init(cb_l, cb_corr);
-        tile_regs_acquire();
-        mul_tiles_bcast_cols(cb_l, cb_corr, 0, 0, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, cb_ofin, 8);
-        tile_regs_release();
-        cb_push_back(cb_ofin, 9);
+        pack_untilize_uninit(cb_ofin);
         cb_pop_front(cb_o, 8);
         cb_pop_front(cb_l, 1);
         cb_pop_front(cb_corr, 1);
