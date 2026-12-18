@@ -1,0 +1,238 @@
+"""The sparse-MQA mixer sublayer for decode, INTERIM form (until the MQA stage is a role of one fused program):
+
+    P1 mqa_pre (fused): hub [head write] + read h -> relay -> streamers: q (this chip's 4 heads), K|V, indexer k raw
+       (fp32), indexer head weights -> DRAM tiles; the relay's NCRISC writes the h rows to DRAM.
+    ttnn ops: q-LayerNorm of h (affine folded into i_wq, prefill weights) -> qI; k-LayerNorm -> kI; all inputs to the
+       stage's ROW_MAJOR io tensors.
+    P2 the MQA stage program (tt/mqa/decode.py MQADecode; KV / indexer-key append, selection, attention).
+    P3 mqa_wo (fused): relay reads the attention rows (DRAM), rounds them to 1+6 bits, lays them out as [R,32] tiles,
+       multicasts -> wo streamers (row slice) -> partial -> hub z[parity] + CCL. No hub role: the next program's hub
+       writes the update at its head.
+
+Why separate programs: the MQA stage is its own fused program today; its role form (inputs from a landing, output to
+the relay) is the MQA stage's next step (tt/mqa/README.md); P1 and P3 then merge into one program with it.
+"""
+from __future__ import annotations
+
+import torch
+
+import ttnn
+
+from .ccl import LineAllGather
+from .hub import D, Hub, ResidualState
+from .program import KERNEL_DIR, NO_SEM, FusedProgram, Role, Variant, tile_bytes
+from .streamer import Dest, Job, Streamers, dram_tiles_dest, noc_xy
+
+A_D, I_H, I_D = 256, 4, 128
+W_SCALE = I_D ** -0.5 * I_H ** -0.5
+I_EPS = 1e-6
+
+
+def _box(mesh, cores):
+    xs, ys = [c.x for c in cores], [c.y for c in cores]
+    box = [ttnn.CoreCoord(x, y) for y in range(min(ys), max(ys) + 1) for x in range(min(xs), max(xs) + 1)]
+    a = noc_xy(mesh, ttnn.CoreCoord(min(xs), min(ys)))
+    b = noc_xy(mesh, ttnn.CoreCoord(max(xs), max(ys)))
+    return box, a, b
+
+
+def _tiles(mesh, n, dtype, sharded):
+    """DRAM [32, n] TILE tensor per chip (sharded: [32, n * TP] split by chip)."""
+    TP = int(mesh.shape[1])
+    if sharded:
+        return ttnn.from_torch(torch.zeros(32, n * TP), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh,
+                               memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=1))
+    return ttnn.from_torch(torch.zeros(32, n), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh,
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+
+
+def _rows_role(prog, core, cb_stage, R, RT, ncrisc_args, brisc_args, name):
+    return prog.add_role(Role(name, f"{KERNEL_DIR}/rows_role.cpp", dict(rows_cb_stage=cb_stage, rows_R=R, rows_RT=RT),
+                              [Variant([core])], per_core={"ncrisc": lambda chip, c: ncrisc_args,
+                                                           "brisc": lambda chip, c: brisc_args}))
+
+
+class MqaMixer:
+    def __init__(self, mesh, state: ResidualState, landings, cache, w, pw, io, *, max_ctx, gamma, read_logits,
+                 placement, ccl_core, relay_core, parity=0, head="first", block_tiles=8, ring_blocks=16,
+                 weight_tensors=None):
+        """w: tt/mqa/golden.py load_weights(block) (host fp32, deployed); pw: the block's prefill weights
+        (tt/mqa/prefill.py: i_wq folded, i_wq_b, i_kn_w / i_kn_b); io: the MQA stage's persistent io tensors (shared
+        by the MQA blocks: q, qi, wi, kvnew, kinew, pos, pt, out); head: as in GdpMixer."""
+        from ..mqa.decode import MQADecode
+
+        self.mesh, self.state = mesh, state
+        p = self.plan = state.plan
+        B, R, RT, H = p.B, p.R, p.RT, p.H
+        TP = int(mesh.shape[1])
+        self.io, self.pw = io, pw
+        scores = [c for _, c in placement]
+        S = len(scores)
+        tb = tile_bytes(ttnn.bfloat16, R)
+        tb32 = tile_bytes(ttnn.float32, R)
+
+        # ---------------- P1: hub + projections
+        self.p1 = p1 = FusedProgram(mesh, f"mqa_pre.p{parity}")
+        if head == "first":
+            hub = Hub(p1, state, gamma=gamma, read_logits=read_logits, parity=parity, head_write=False,
+                      tail_write=False)
+            hub.zcount = [0] * H
+        else:
+            hub = Hub(p1, state, gamma=gamma, read_logits=read_logits, write_logits=list(head[0]),
+                      retention_logits=list(head[1]), parity=parity, head_write=True, tail_write=False)
+            hub.zcount = list(head[2]) if head[2] is not None else [0] * H
+        self.hub = hub
+        L_h = landings.get("act", D // 32)
+        a_h = L_h.buffer_address()
+        cb_h = p1.cb("mqa.h", scores, ttnn.bfloat16, RT * (D // 32), tile=(R, 32), tensor=L_h)
+        box, (bx0, by0), (bx1, by1) = _box(mesh, scores + [relay_core])
+        s_act = p1.sem("mqa.act", box)
+        s_relay = p1.sem("mqa.relay", [relay_core])
+        hub.act_via_relay(relay_core, lambda off: a_h + off, s_relay)
+        self.h_rm = ttnn.from_torch(torch.zeros(B, D), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                                    memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        self.q_t = _tiles(mesh, 1024, ttnn.bfloat16, True)
+        self.kv_t = _tiles(mesh, 2 * A_D, ttnn.bfloat16, False)
+        self.ki_t = _tiles(mesh, I_D, ttnn.float32, False)
+        self.wi_t = _tiles(mesh, 32, ttnn.bfloat16, False)
+        p1.io_tensors += [self.h_rm, self.q_t, self.kv_t, self.ki_t, self.wi_t]
+        wq_c = [w["wq"][c * 1024:(c + 1) * 1024] for c in range(TP)]
+        wkv = torch.cat([w["wk"], w["wv"]])
+        wwp = torch.zeros(32, D)
+        wwp[:I_H] = w["i_ww"] * W_SCALE
+        # tiles round-robin over the cores, each job continuing where the previous ended
+        jobs = [("q", wq_c, 32, self.q_t), ("kv", wkv, 16, self.kv_t), ("ki", w["i_wk"], 4, self.ki_t),
+                ("wi", wwp, 1, self.wi_t)]
+        st = self.st1 = Streamers(p1, "mqa", placement, rows=R, row_tiles=RT, block_tiles=block_tiles,
+                                  ring_blocks=ring_blocks)
+        outs = {ttnn.bfloat16: p1.cb("mqa.o16", scores, ttnn.bfloat16, 2 * RT, tile=(R, 32)),
+                ttnn.float32: p1.cb("mqa.o32", scores, ttnn.float32, 2 * RT, tile=(R, 32))}
+        nxt = 0
+        for k, (name, wt, nt, tens) in enumerate(jobs):
+            split = [0] * S
+            for t in range(nt):
+                split[(nxt + t) % S] += 1
+            nxt += nt
+            n0 = [sum(split[:i]) for i in range(S)]
+
+            def dests(chip, ci, core, split=split, n0=n0, tens=tens):
+                return [dram_tiles_dest(tens, n0[ci], 0, split[ci], mesh)] if split[ci] else []
+
+            st.add_job(Job(name, wt, cb_h, s_act if k == 0 else NO_SEM, 1 if k == 0 else 0, outs[tens.dtype],
+                           dests=dests, split=split, pop_act=(k == len(jobs) - 1)))
+        mc = Dest(1, bx0, by0, bx1, by1, a_h, s_act, len(box), 1, 0, 0, 0)
+        cb_stage = p1.cb("mqa.stage", [relay_core], ttnn.uint32, 1, page=D * 2)
+        _rows_role(p1, relay_core, cb_stage, R, RT,
+                   [0, s_relay, H, a_h, D, B, self.h_rm.buffer_address(), 0, NO_SEM],
+                   [1, s_relay, H, a_h, 1, RT * (D // 32) * tb, 1] + mc.words(), "mqa.relay")
+        if weight_tensors is not None:
+            st.weight_tensor, st.core_offset = weight_tensors[0]
+            p1.io_tensors.append(st.weight_tensor)
+        else:
+            st.build_weights()
+        st.role()
+        hub.role()
+        p1.enable_trace()
+
+        # ---------------- P2: the MQA stage
+        self.stage = MQADecode(mesh, cache, B, max_ctx, ncores=32, io=io, trace=True)
+
+        # ---------------- P3: wo
+        self.p3 = p3 = FusedProgram(mesh, f"mqa_wo.p{parity}")
+        hub3 = Hub(p3, state, parity=parity, head_write=False, tail_write=False)  # addresses only (no role)
+        L_o = landings.get("mqa_o", 1024 // 32)
+        a_o = L_o.buffer_address()
+        cb_o = p3.cb("mqa.o", scores, ttnn.bfloat16, RT * 32, tile=(R, 32), tensor=L_o)
+        box3, (cx0, cy0), (cx1, cy1) = _box(mesh, scores + [relay_core])
+        s_act3 = p3.sem("mqa.act3", box3)
+        s_done = p3.sem("mqa.done", [relay_core])
+        out_z = p3.cb("mqa.z", scores, ttnn.float32, 2 * RT * 2, tile=(R, 32))
+        cc = self.ccl = LineAllGather(p3, ccl_core, hub3)
+        st3 = self.st3 = Streamers(p3, "mqa_wo", placement, rows=R, row_tiles=RT, block_tiles=block_tiles,
+                                   ring_blocks=ring_blocks)
+        wo_c = [w["wo"][:, c * 1024:(c + 1) * 1024].contiguous() for c in range(TP)]
+        nz = D // 32
+        base, extra = divmod(nz, S)
+        split_z = [base + (1 if i < extra else 0) for i in range(S)]
+        n0z = [sum(split_z[:i]) for i in range(S)]
+        PH = p.rtiles_per_hub
+        hx = [noc_xy(mesh, c) for c in p.cores]
+        cx = noc_xy(mesh, ccl_core)
+
+        def zsplit(ci):
+            lo0, hi0 = n0z[ci], n0z[ci] + split_z[ci]
+            for h in range(H):
+                lo, hi = max(lo0, h * PH), min(hi0, (h + 1) * PH)
+                if lo < hi:
+                    yield h, lo, hi, lo0
+
+        local_entries = [0] * H
+        ccl_entries = 0
+        for ci in range(S):
+            for h, *_ in zsplit(ci):
+                local_entries[h] += 1
+                ccl_entries += 1
+
+        def d_z(chip, ci, core):
+            out = []
+            for h, lo, hi, lo0 in zsplit(ci):
+                m = lo - h * PH
+                out.append(Dest(0, *hx[h], *hx[h], hub3.z_slot_addr(chip[1]) + m * tb32, hub3.zsem, 1, 0, lo - lo0,
+                                hi - lo, p.F * 4096))
+                out.append(Dest(0, *cx, *cx, cc.buf_addr(h) + m * tb32, cc.sem, 1, 0, lo - lo0, hi - lo, p.F * 4096))
+            return out
+
+        st3.add_job(Job("wo", wo_c, cb_o, s_act3, 1, out_z, dests=d_z, split=split_z))
+        mc3 = Dest(1, cx0, cy0, cx1, cy1, a_o, s_act3, len(box3), 1, 0, 0, 0)
+        cb_stage3 = p3.cb("mqa.stage3", [relay_core], ttnn.uint32, 1, page=2048)
+        _rows_role(p3, relay_core, cb_stage3, R, RT,
+                   [1, NO_SEM, 0, a_o, 1024, B, io["out"].buffer_address(), 1, s_done],
+                   [1, s_done, 1, a_o, 1, RT * 32 * tb, 1] + mc3.words(), "mqa.relay3")
+        p3.io_tensors += [io["out"], L_o]
+        if weight_tensors is not None:
+            st3.weight_tensor, st3.core_offset = weight_tensors[1]
+            p3.io_tensors.append(st3.weight_tensor)
+        else:
+            st3.build_weights()
+        st3.role()
+        cc.ready_count = ccl_entries
+        cc.role()
+        p3.enable_trace()
+        self.zcount_out = [local_entries[h] + (TP - 1) * cc.packets_per_hub() for h in range(H)]
+        self.weights = ((st.weight_tensor, st.core_offset), (st3.weight_tensor, st3.core_offset))
+        self.floor_bytes = st.weight_bytes_per_chip() + st3.weight_bytes_per_chip()
+        self._ck = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                                    fp32_dest_acc_en=True, packer_l1_acc=False)
+        self._d1 = self._d3 = None
+
+    # ---------------- ttnn glue: LayerNorms and the stage inputs
+    def _glue(self):
+        io, pw, B = self.io, self.pw, self.plan.B
+        h = ttnn.to_layout(ttnn.reshape(self.h_rm, [1, 1, B, D]), ttnn.TILE_LAYOUT)
+        mu = ttnn.mean(h, dim=-1, keepdim=True)
+        hc = ttnn.subtract(h, mu)
+        var = ttnn.mean(ttnn.multiply(hc, hc), dim=-1, keepdim=True)
+        hn = ttnn.multiply(hc, ttnn.rsqrt(ttnn.add(var, I_EPS)))
+        qi = ttnn.linear(hn, pw["i_wq"], bias=pw["i_wq_b"], compute_kernel_config=self._ck, dtype=ttnn.bfloat16)
+        ki = ttnn.reshape(self.ki_t, [1, 1, 32, I_D])
+        ki = ttnn.layer_norm(ki, epsilon=I_EPS, weight=pw["i_kn_w"], bias=pw["i_kn_b"], compute_kernel_config=self._ck)
+
+        def put(t, name, n):
+            t = ttnn.reshape(t, [1, 1, t.shape[-2], n]) if len(t.shape) == 2 else t
+            r = ttnn.to_layout(ttnn.slice(ttnn.typecast(t, ttnn.bfloat16) if t.dtype != ttnn.bfloat16 else t,
+                                          [0, 0, 0, 0], [1, 1, B, n]), ttnn.ROW_MAJOR_LAYOUT)
+            ttnn.copy(ttnn.reshape(r, [B, n]), io[name])
+
+        put(self.q_t, "q", 1024)
+        put(qi, "qi", 512)
+        put(self.wi_t, "wi", 32)
+        put(self.kv_t, "kvnew", 2 * A_D)
+        put(ki, "kinew", I_D)
+
+    def run(self):
+        if self._d1 is None:
+            self._d1, self._d3 = self.p1.descriptor(), self.p3.descriptor()
+        self.p1.run(descriptor=self._d1)
+        self._glue()
+        self.stage.run()
+        self.p3.run(descriptor=self._d3)

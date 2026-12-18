@@ -21,6 +21,7 @@ from .fused.gdp_block import GdpMixer, gdp_placement
 from .fused.hub import HubPlan, ResidualState, rows_for
 from .fused.lm_head import LMHead
 from .fused.moe_ffn import MoEFFN, MoEWeights, moe_layout
+from .fused.mqa_block import MqaMixer
 from .fused.program import FusedProgram
 from .fused.resident import Landings
 from .fused.streamer import dram_bank_cores
@@ -96,9 +97,10 @@ class DecodeStep:
         # embedding + the step's GDP slot table (inactive rows -> the dummy slot): one small program
         dummy = self.model.dummy_slot
         slot_tab = gd.slot_table(mesh, [dummy] * 32)
+        mqa_io = self._mqa_io(pos, page_table) if any(b.mixer == "mqa" for b in self.model.blocks) else None
         ep = FusedProgram(mesh, "embed")
         Embed(ep, st, self.model.embed.w, tok).role()
-        SlotTable(ep, lay["relay"], pos, slot_tab, B, dummy).role()
+        SlotTable(ep, lay["relay"], pos, slot_tab, B, dummy, pos32=mqa_io["pos"] if mqa_io else None).role()
         ep.enable_trace()
         progs.append(ep)
         gres = None
@@ -122,7 +124,14 @@ class DecodeStep:
                                 head=head)
                 self._keep.append(consts)
             else:
-                raise NotImplementedError("MQA mixer program: not wired yet")
+                from .mqa import golden as mg
+
+                prog = MqaMixer(mesh, st, self.land, self.caches["mqa"][b.idx], mg.load_weights(b),
+                                self.model.mixer_w[i], mqa_io, max_ctx=self.W * 128,
+                                gamma=ckpt.vec(mp + "attention_norm.weight"),
+                                read_logits=ckpt.vec(mp + "attention_connection.reader.read_logit").tolist(),
+                                placement=lay["stream"], ccl_core=lay["ccl"], relay_core=lay["relay"], parity=parity,
+                                head=head)
             progs.append(prog)
             wl, rl = _conn(mp, "attention")
             head = (wl, rl, prog.zcount_out)
@@ -157,8 +166,34 @@ class DecodeStep:
                     logits=logits, trace=True, head=head, parity=parity)
         progs.append(lm)
         self.programs = progs
-        self.descs = [(p.prog if hasattr(p, "prog") else p) for p in progs]
-        self.descs = [(q, q.descriptor()) for q in self.descs]
+        self.steps = []
+        for q in progs:
+            if isinstance(q, MqaMixer):
+                self.steps.append(q.run)
+            else:
+                fp = q.prog if hasattr(q, "prog") else q
+                d = fp.descriptor()
+                self.steps.append(lambda fp=fp, d=d: fp.run(descriptor=d))
+
+    def _mqa_io(self, pos, page_table):
+        """The MQA stage's persistent io tensors (shared by the 8 MQA blocks): pos as [1, 32] (the slot role pads
+        it each step), the page table as given (its width must be a multiple of 16)."""
+        import torch
+
+        mesh, B = self.mesh, self.B
+        assert self.W % 16 == 0, "page table width: a multiple of 16 (MQA stage)"
+
+        def rm(shape, dtype, shard=False):
+            z = torch.zeros(shape, dtype=torch.int32 if dtype == ttnn.int32 else torch.bfloat16)
+            return ttnn.from_torch(z, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                                   memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                   mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=1) if shard
+                                   else ttnn.ReplicateTensorToMesh(mesh))
+        TP = self.TP
+        return dict(q=rm((B, 1024 * TP), ttnn.bfloat16, True), qi=rm((B, 512), ttnn.bfloat16),
+                    wi=rm((B, 32), ttnn.bfloat16), kvnew=rm((B, 512), ttnn.bfloat16),
+                    kinew=rm((B, 128), ttnn.bfloat16), pos=rm((1, 32), ttnn.int32), pt=page_table,
+                    out=rm((B, 1024 * TP), ttnn.bfloat16, True))
 
     # ------------------------------------------------------------------ run
     def __call__(self, tok, pos, page_table, logits):
@@ -168,6 +203,6 @@ class DecodeStep:
             self._built_for = key
         elif key != self._built_for:
             raise RuntimeError("DecodeStep inputs moved: the programs hold their addresses")
-        for q, d in self.descs:
-            q.run(descriptor=d)
+        for f in self.steps:
+            f()
         return logits
