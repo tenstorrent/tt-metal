@@ -26,7 +26,7 @@ def logits_tensor(mesh, vocab_per_chip, dtype=ttnn.bfloat16):
 class LMHead:
     def __init__(self, mesh, state: ResidualState, weight_slices, *, gamma, readout_logits, placement, logits,
                  wdtype=ttnn.bfloat8_b, block_tiles=8, ring_blocks=36, max_inflight=2,
-                 trace=False, head=None, parity=0):
+                 trace=False, head=None, parity=0, cache_name=None):
         """weight_slices: per chip, output.weight rows of its vocab slice [V/TP, D] (torch).
         head: None, or (prev_write_logits, prev_retention_logits, zcount_prev): write the last sublayer's update
         (z[1 - parity]) at the head, then the readout."""
@@ -81,7 +81,7 @@ class LMHead:
         from ..common import heartbeat
 
         with heartbeat("lm_head weights", every=20):
-            st.build_weights()
+            st.build_weights(cache_name)
         st.role()
         hub.role()
         prog.io_tensors.append(logits)

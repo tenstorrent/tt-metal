@@ -169,3 +169,17 @@ need it: the shortcut u reads the block-start X, which is X before the mixer's w
 u (pre-read), then writes the mixer's update, then reads g. The first program after the embedding writes nothing
 (head="first"); the LM head writes the last sublayer's update. Safety: a chip can run at most one program ahead of a
 peer (each head waits for every chip's previous partials), so a partial never lands in a z slot still being read.
+
+## Floors at TP=4 (the QB2 target; bfp8 weights, 1.0625 B per element; 512 GB/s per chip)
+
+| program | streamed MB/chip | floor us | notes |
+|---|---|---|---|
+| GDP mixer | 16.4 | 32.0 | 6 heads per chip at TP=2 and 4 alike (card numbers are TP=4 numbers) |
+| dense FFN | 20.05 | 39.2 | (40.1 MB / 78.3 us on the TP=2 card) |
+| MoE FFN, streamed part | 8.77 | 17.1 | gate 128 + down 192 + shared w1 1024 (+64 zero rows) + [W2s, 0, W_up] 3072 x 1280 |
+| MoE routed experts | 1.67 per expert | 3.26 per expert | B=1: 10 experts 32.6 us; B=16: ~123 distinct ~400 us (card runs read the same per chip) |
+| MQA mixer (interim), weights | 10.5 | 20.6 | q/kv/k_I/w_I 5.5 MB + wq_b (ttnn) 1.7 MB + wo 3.3 MB; plus the selected KV rows |
+| LM head | 213.9 | 417.8 | 65536 x 3072 |
+
+Per step at B=1: 32 x 32.0 + 4 x 39.2 + 28 x (17.1 + 32.6) + 8 x ~21 + 418 = ~3.16 ms (DRAM floor; context adds the
+MQA KV reads).

@@ -121,7 +121,7 @@ class DecodeStep:
                                 read_logits=ckpt.vec(mp + "attention_connection.reader.read_logit").tolist(),
                                 write_logits=None, retention_logits=None, placement=lay["stream"],
                                 ccl_core=lay["ccl"], relay_core=lay["relay"], users_per_core=self.upc, parity=parity,
-                                head=head)
+                                head=head, cache_name=f"b{b.idx}_gdp")
                 self._keep.append(consts)
             else:
                 from .mqa import golden as mg
@@ -131,7 +131,7 @@ class DecodeStep:
                                 gamma=ckpt.vec(mp + "attention_norm.weight"),
                                 read_logits=ckpt.vec(mp + "attention_connection.reader.read_logit").tolist(),
                                 placement=lay["stream"], ccl_core=lay["ccl"], relay_core=lay["relay"], parity=parity,
-                                head=head)
+                                head=head, cache_name=f"b{b.idx}_mqa")
             progs.append(prog)
             wl, rl = _conn(mp, "attention")
             head = (wl, rl, prog.zcount_out)
@@ -144,11 +144,13 @@ class DecodeStep:
                 prog = DenseFFN(mesh, st, w1, w2, gamma=ckpt.vec(fp + "ffn_norm.weight"),
                                 read_logits=ckpt.vec(fp + "ffn_connection.reader.read_logit").tolist(),
                                 write_logits=None, retention_logits=None, placement=lay["stream"],
-                                ccl_core=lay["ccl"], relay_core=lay["relay"], parity=parity, head=head)
+                                ccl_core=lay["ccl"], relay_core=lay["relay"], parity=parity, head=head,
+                                cache_name=f"b{b.idx}_dense")
             elif b.ffn == "moe":
                 mw = MR.MoEDecodeWeights(mesh, b, experts=self.model.ffn_w[i].experts)
                 prog = MoEFFN(mesh, st, self.land, mres, mw, MoEWeights(b), lay["moe"], prev_write_logits=head[0],
-                              prev_retention_logits=head[1], zcount_prev=head[2], parity=parity, pos_addr=pos.buffer_address())
+                              prev_retention_logits=head[1], zcount_prev=head[2], parity=parity, pos_addr=pos.buffer_address(),
+                              cache_name=f"b{b.idx}_moe")
             else:
                 continue
             progs.append(prog)
@@ -163,7 +165,7 @@ class DecodeStep:
         slices = [out_w[c * V:(c + 1) * V].float() for c in range(TP)]
         lm = LMHead(mesh, st, slices, gamma=ckpt.vec("norm.weight"),
                     readout_logits=ckpt.vec("wide_residual_readout.read_logit").tolist(), placement=lay["stream"],
-                    logits=logits, trace=True, head=head, parity=parity)
+                    logits=logits, trace=True, head=head, parity=parity, cache_name="lm_head")
         progs.append(lm)
         self.programs = progs
         self.steps = []

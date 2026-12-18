@@ -44,7 +44,7 @@ def default_cores(mesh, per_bank, hubs):
 class DenseFFN:
     def __init__(self, mesh, state: ResidualState, w1, w2, *, gamma, read_logits, write_logits, retention_logits,
                  placement, ccl_core, relay_core, parity=0, block_tiles=8, ring_blocks=24, max_inflight=2, noc1_share=0.0,
-                 trace=True, weight_tensor=None, head=None):
+                 trace=True, weight_tensor=None, head=None, cache_name=None):
         """
         head: None = this program writes its own update at its tail (tail_write). Or (prev_write_logits,
         prev_retention_logits, zcount_prev): the hub writes the previous sublayer's update at its head and this
@@ -162,7 +162,7 @@ class DenseFFN:
             from ..common import heartbeat
 
             with heartbeat("dense_ffn weights", every=20):
-                st.build_weights()
+                st.build_weights(cache_name)
         self.weights = (st.weight_tensor, st.core_offset)
         st.role()
         hub.role()

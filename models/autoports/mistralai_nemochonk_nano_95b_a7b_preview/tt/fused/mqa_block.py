@@ -55,7 +55,7 @@ def _rows_role(prog, core, cb_stage, R, RT, ncrisc_args, brisc_args, name):
 class MqaMixer:
     def __init__(self, mesh, state: ResidualState, landings, cache, w, pw, io, *, max_ctx, gamma, read_logits,
                  placement, ccl_core, relay_core, parity=0, head="first", block_tiles=8, ring_blocks=16,
-                 weight_tensors=None):
+                 weight_tensors=None, cache_name=None):
         """w: tt/mqa/golden.py load_weights(block) (host fp32, deployed); pw: the block's prefill weights
         (tt/mqa/prefill.py: i_wq folded, i_wq_b, i_kn_w / i_kn_b); io: the MQA stage's persistent io tensors (shared
         by the MQA blocks: q, qi, wi, kvnew, kinew, pos, pt, out); head: as in GdpMixer."""
@@ -129,7 +129,7 @@ class MqaMixer:
             st.weight_tensor, st.core_offset = weight_tensors[0]
             p1.io_tensors.append(st.weight_tensor)
         else:
-            st.build_weights()
+            st.build_weights(cache_name and cache_name + "_pre")
         st.role()
         hub.role()
         p1.enable_trace()
@@ -193,7 +193,7 @@ class MqaMixer:
             st3.weight_tensor, st3.core_offset = weight_tensors[1]
             p3.io_tensors.append(st3.weight_tensor)
         else:
-            st3.build_weights()
+            st3.build_weights(cache_name and cache_name + "_wo")
         st3.role()
         cc.ready_count = ccl_entries
         cc.role()

@@ -234,8 +234,9 @@ class Streamers:
             t = t.transpose(-1, -2)
         return t.reshape(-1, 32)
 
-    def build_weights(self):
-        """One DRAM HEIGHT_SHARDED tensor holding every job's weights for every streamer core (per chip)."""
+    def build_weights(self, cache_name=None):
+        """One DRAM HEIGHT_SHARDED tensor holding every job's weights for every streamer core (per chip).
+        cache_name: on-disk cache (tt/common.py cached) under a key of the name and the stream layout."""
         nbanks = self.mesh.dram_grid_size().x
         chips = len(self.prog.chips)
         self.core_offset = {}  # core index -> tile offset in its bank
@@ -245,6 +246,34 @@ class Streamers:
             bank_tiles[b] += sum(self._job_tiles(j, ci) for j in self.jobs)
         T = max(bank_tiles)
         self.bank_tiles = T
+        dram = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nbanks - 1, 0))])
+        mc = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.DRAM,
+            ttnn.ShardSpec(dram, [T * 32, 32], ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        if cache_name is not None:
+            import hashlib
+
+            from ..common import cached
+
+            sig = repr((chips, nbanks, T, self.block_tiles, self.transposed, str(self.wdtype),
+                        [(b, c.x, c.y) for b, c in self.placement],
+                        [(j.name, self._chip_weight(j, 0).shape, j.ct, self.nts(j), j.experts) for j in self.jobs]))
+            key = hashlib.sha1(sig.encode()).hexdigest()[:12]
+            self.weight_tensor = cached(self.mesh, f"fused/{cache_name}_{key}", lambda: self._full(chips, nbanks, T),
+                                        ttnn.ShardTensorToMesh(self.mesh, dim=0), self.wdtype, mem=mc)
+            self.prog.io_tensors.append(self.weight_tensor)
+            return self.weight_tensor
+        full = self._full(chips, nbanks, T)
+        host = ttnn.from_torch(
+            full, dtype=self.wdtype, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0)
+        )
+        self.weight_tensor = ttnn.to_device(host, self.mesh, memory_config=mc)
+        self.prog.io_tensors.append(self.weight_tensor)
+        return self.weight_tensor
+
+    def _full(self, chips, nbanks, T):
         full = torch.zeros(chips, nbanks, T * 32, 32, dtype=torch.float32)
         for chip in range(chips):
             for ci, (b, c) in enumerate(self.placement):
@@ -253,19 +282,7 @@ class Streamers:
                     st = self._core_stream(j, chip, ci)
                     full[chip, b, off * 32:off * 32 + st.shape[0]] = st
                     off += st.shape[0] // 32
-        full = full.reshape(-1, 32)  # [chips * nbanks * T * 32, 32]
-        dram = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nbanks - 1, 0))])
-        mc = ttnn.MemoryConfig(
-            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-            ttnn.BufferType.DRAM,
-            ttnn.ShardSpec(dram, [T * 32, 32], ttnn.ShardOrientation.ROW_MAJOR),
-        )
-        host = ttnn.from_torch(
-            full, dtype=self.wdtype, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0)
-        )
-        self.weight_tensor = ttnn.to_device(host, self.mesh, memory_config=mc)
-        self.prog.io_tensors.append(self.weight_tensor)
-        return self.weight_tensor
+        return full.reshape(-1, 32)  # [chips * nbanks * T * 32, 32]
 
     def tile_map(self, job_name):
         """Where each weight tile of a static job lives, for readers outside the streamers (prefill re-layout):

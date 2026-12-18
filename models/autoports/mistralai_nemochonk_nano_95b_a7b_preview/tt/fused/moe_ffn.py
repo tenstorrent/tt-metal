@@ -92,7 +92,7 @@ class MoEFFN:
     def __init__(self, mesh, state: ResidualState, landings, res: MR.MoEResident, mw: MR.MoEDecodeWeights,
                  w: MoEWeights, layout, *, prev_write_logits, prev_retention_logits, parity=0, zcount_prev=None,
                  block_tiles=8, ring_blocks=24, max_inflight=2, pos_addr=0, moe_link=None, trace=True,
-                 weight_tensor=None):
+                 weight_tensor=None, cache_name=None):
         """layout: moe_layout(); prev_*: the write of the previous sublayer (the mixer), applied at the head;
         zcount_prev: per hub core, the partial-entry count of that sublayer's program (None: 0, host-written)."""
         self.mesh, self.state = mesh, state
@@ -263,7 +263,7 @@ class MoEFFN:
             from ..common import heartbeat
 
             with heartbeat("moe_ffn weights", every=20):
-                st.build_weights()
+                st.build_weights(cache_name)
         self.weights = (st.weight_tensor, st.core_offset)
         st.role()
         hub.role()

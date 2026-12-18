@@ -118,7 +118,7 @@ class GdpMixer:
     def __init__(self, mesh, state: ResidualState, landings: Landings, gdp_resident, consts, slot_tab, weights, *,
                  gamma, read_logits, write_logits, retention_logits, placement, ccl_core, relay_core,
                  users_per_core=1, parity=0, block_tiles=12, ring_blocks=16, max_inflight=2, trace=True,
-                 weight_tensor=None, wdtype=ttnn.bfloat8_b, head=None):
+                 weight_tensor=None, wdtype=ttnn.bfloat8_b, head=None, cache_name=None):
         """weights: tt/gdp/decode.py GdpWeights of the block (host fp32); consts: its GdpDecode (head constants +
         the layer's GdpState); gdp_resident: tt/gdp/role.py GdpResident (placement map, landing, constants);
         slot_tab: the [1, 32] uint32 slot table (row -> state slot).
@@ -267,7 +267,7 @@ class GdpMixer:
             from ..common import heartbeat
 
             with heartbeat("gdp_mixer weights", every=20):
-                st.build_weights()
+                st.build_weights(cache_name)
         self.weights = (st.weight_tensor, st.core_offset)
         st.role()
         hub.role()
