@@ -534,6 +534,11 @@ void kernel_main() {
     if constexpr (Role::xc) {
         wait_sem(get_semaphore(SEM_TOK), B);
         stamp<cb_ts>(4);
+        // rows >= B carry no token: write 0 (layer 0 of the next step gathers embedding rows for all 32 ids)
+        volatile tt_l1_ptr uint32_t* tk = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_tok));
+        for (uint32_t r = B; r < 32; r++) {
+            tk[r] = 0;
+        }
         const InterleavedAddrGen<true> go{.bank_base_address = ca(A_OUT), .page_size = 128};
         noc_async_write(get_write_ptr(cb_tok), go.get_noc_addr(0), 128);
         noc_async_write_barrier();

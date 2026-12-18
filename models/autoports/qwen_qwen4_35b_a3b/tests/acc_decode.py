@@ -232,6 +232,42 @@ class Harness:
         print(f"  [{routing}:B{B}] prefill {t_pf:.0f} s; {nsteps} steps {dt:.0f} s ({dt / nsteps * 1e3:.0f} ms/step)")
         return kl, agree, scored
 
+    def diag_rows(self, toks, p0, nsteps=2):
+        """B slots with identical inputs (all prefilled to p0, same tokens): after every program of the step, rows
+        that differ from row 0 (both chips) in the program's output hyper state. Identical inputs on identical math
+        must give bit-identical rows; the first program with a differing row localizes a per-user defect."""
+        ttnn, d, B = self.ttnn, self.dec, self.B
+        for s in range(B):
+            self.P.prefill(toks[:p0], s, 0)
+            self.P.decode_handoff(s, p0)
+        progs = d.prog_a + d.prog_b
+        for i in range(nsteps):
+            p = p0 + i
+            tk = torch.zeros(32, dtype=torch.long)
+            tk[:B] = int(toks[p])
+            d.write_tokens(tk)
+            cur = 1  # program k writes hx[(k + 1) % 2] (the decoder alternates its two hyper buffers)
+            for k, (name, f) in enumerate(progs):
+                if k == len(d.prog_a):
+                    self.ttnn_write_emb(d, {s: int(toks[p]) for s in range(B)})
+                f()
+                if name == "lmhead":
+                    continue
+                h = ttnn.to_torch(d.hx[cur], mesh_composer=ttnn.ConcatMeshToTensor(self.md, dim=0)).float()
+                cur ^= 1
+                ref = h[0]
+                diff = (h[:B] - ref).abs().amax(-1)
+                diff1 = (h[32 : 32 + B] - ref).abs().amax(-1)
+                bad = [s for s in range(B) if diff[s] > 0 or diff1[s] > 0]
+                rel = float(max(diff.max(), diff1.max()) / ref.abs().max().clamp(min=1e-30))
+                print(
+                    f"  step {i} {name:10s}: rows != row0: {bad if len(bad) < 32 else 'all'} max rel {rel:.2e}"
+                    + (f" (nan {bool(torch.isnan(h).any())})" if torch.isnan(h).any() else ""),
+                    flush=True,
+                )
+            if self.lm is not None:
+                self.lm.run(0)
+
     def ttnn_write_emb(self, d, tokens):
         from tt.fused.ple import write_emb
 
@@ -245,6 +281,7 @@ def main():
     ap.add_argument("--tag", default="")
     ap.add_argument("--B", type=int, default=1, help="B > 1: one lockstep run, slot s prefilled to P + s * stride")
     ap.add_argument("--stride", type=int, default=16)
+    ap.add_argument("--diag", action="store_true", help="B slots, identical inputs: rows != row 0 after each program")
     a = ap.parse_args()
     from host_acc_study import all_stats
     from tt.fused.common import open_q4_mesh
@@ -264,7 +301,10 @@ def main():
     try:
         assert len({r for r, _ in runs}) == 1, "one routing per process (one decoder)"
         H = Harness(md, runs[0][0] == "forced", nl, B=a.B)
-        if a.B > 1:
+        if a.diag:
+            H.diag_rows(toks, runs[0][1])
+            runs = []
+        elif a.B > 1:
             routing, p0 = runs[0]
             p0s = [p0 + s * a.stride for s in range(a.B)]
             kl, agree, scored = H.run_batch(toks, routing, p0s, gl, routes, a.steps)

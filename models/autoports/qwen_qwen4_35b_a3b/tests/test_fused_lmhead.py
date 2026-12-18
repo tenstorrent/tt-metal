@@ -111,7 +111,7 @@ def main():
             return ttnn.to_device(x, md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
         t_par = rm_i32(torch.zeros(32, 16, dtype=torch.int32))
-        t_out = rm_i32(torch.zeros(1, 32, dtype=torch.int32))
+        t_out = rm_i32(torch.full((1, 32), 7777, dtype=torch.int32))  # rows >= B must come back 0
         t_dbg = rm_i32(torch.zeros(32, 64, dtype=torch.int32))
         dbg_logits = mode == "acc"
         t_lg = tile_row_tensor(torch.zeros(32, VL if dbg_logits else 32), "fp32", md)
@@ -229,6 +229,10 @@ def main():
             print("tokens chip0", tok[0].tolist())
             if not (tok[0] == tok[1]).all():
                 fails.append("greedy tokens differ between chips")
+            rest = read_i32(t_out)[:, 0, B:32]
+            print(f"token rows >= B all zero: {bool((rest == 0).all())}")
+            if not (rest == 0).all():
+                fails.append("token rows >= B not zero")
             if not (dbg[0] == dbg[1]).all():
                 fails.append("debug top-32 differ between chips")
             dv = torch.from_numpy(dbg[0, :, :32].astype(np.uint32).view(np.float32).copy())
