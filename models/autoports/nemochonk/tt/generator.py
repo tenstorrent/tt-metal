@@ -279,6 +279,8 @@ class Generator:
             raise ValueError("Decode transition requires an input reload")
         if reload_inputs:
             self.active = self._inputs(tokens, positions, lanes, count)
+        elif any(self.ends[lane] >= self.max_seq_len for lane in self.active):
+            raise ValueError("Resident decode exceeds the configured context")
         if reload_inputs or reload_page_table:
             self.runtime.put(binding.table, self._table(page_table, count, batch))
         if reload_sampling_params or reset_sampling_state:
@@ -318,7 +320,11 @@ class Generator:
             self.prefix.release(lane)
         self.ends[lane] = 0
         self.policy[lane] = 0
-        self.resident = None
+        # Async completion may report a release after compaction already
+        # removed this lane from the resident decode. Only invalidate a
+        # chain that still consumes the released lane.
+        if lane in self.active:
+            self.resident = None
 
     def release_persistent_capture(self):
         for binding in self.bindings.values():

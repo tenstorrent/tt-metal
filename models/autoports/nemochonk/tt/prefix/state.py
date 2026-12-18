@@ -37,6 +37,9 @@ class StateStore:
         self.cbs = [cb(self.cores, [0], 19)]
         self.compile_args = ttnn.TensorAccessorArgs(self.history).get_compile_time_args()
         self.bases = [(history.buffer_address(), state.buffer_address()) for history, state in self.live]
+        # Materialize the generic-op cache entry before any trace starts.
+        # Lane and direction are runtime arguments. No key is published.
+        self.copy(0, 0, save=True)
 
     def copy(self, lane, slot, *, save):
         assert 0 <= slot < self.capacity

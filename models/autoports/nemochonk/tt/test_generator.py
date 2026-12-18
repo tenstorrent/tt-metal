@@ -95,7 +95,7 @@ class _Model:
 
     def prefill(self, cache, chunks, starts, page_table, slots, final):
         self.prefills.append((slots, starts, list(map(len, chunks))))
-        assert page_table.shape == (len(slots), 32)
+        assert page_table.shape == (len(slots), self.width)
         assert len(slots) == len(chunks) == len(starts) == len(final) == 1
         logits = self.logits.zero_()
         for i, (slot, chunk, start) in enumerate(zip(slots, chunks, starts)):
@@ -121,15 +121,19 @@ class _Model:
         return run, logits
 
 
-def engine(n):
+def engine(n, context=96):
     runtime = _Runtime()
     backend = _Model(n)
-    gen = Generator(mesh_device=None, model_path=None, max_batch_size=n, max_seq_len=96, model=backend, runtime=runtime)
+    gen = Generator(
+        mesh_device=None, model_path=None, max_batch_size=n, max_seq_len=context, model=backend, runtime=runtime
+    )
+    backend.width = gen.width
+    pages = (context + 31) // 32
     model = NemoChonkForCausalLM(gen, n, VOCAB)
-    cache = model.allocate_kv_cache((3 * n + 1, 1, 32, 256), torch.bfloat16, 72)
+    cache = model.allocate_kv_cache((pages * n + 1, 1, 32, 256), torch.bfloat16, 72)
     model.warmup_model_prefill(cache, False, False)
     for capture in (False, True):
-        model.warmup_model_decode(cache, n, 3, True, capture)
+        model.warmup_model_decode(cache, n, pages, True, capture)
     runtime.writes.clear()
     assert backend.prefill_captured
     assert not any(backend.state) and (cache == -1).all()
@@ -194,6 +198,47 @@ class GeneratorTest(unittest.TestCase):
             self.assertEqual(gen.ends, [0] * (n - 1) + [7])
             model.release_persistent_capture()
             self.assertFalse(runtime.traces)
+
+    def test_late_release_after_compaction(self):
+        model, gen, runtime, backend = engine(16)
+        table = torch.arange(1, 49).view(16, 3)
+        first = prefill(model, torch.arange(16).view(16, 1), table).argmax(-1)
+        second = decode(model, first, [1] * 16, table, blocking=True)
+        order = [15, *range(1, 15), 0]
+        third = decode(model, second[order], [2] * 15 + [-1], table[order], remap=order, blocking=True)
+        self.assertEqual(gen.active, tuple(order[:-1]))
+        # Scheduler reports the finished request one step after the gather.
+        model.release_request(15)
+        runtime.writes.clear()
+        decode(model, third, [-1] * 16, None, reload=False, blocking=True)
+        self.assertFalse(runtime.writes)
+        self.assertEqual(gen.ends, [0] + [4] * 15)
+        self.assertTrue(torch.equal(model.cache[table[order[:-1], 0], 3], third[:-1, 0]))
+        model.release_request(1)
+        with self.assertRaisesRegex(ValueError, "input reload"):
+            decode(model, third, [-1] * 16, None, reload=False, blocking=True)
+
+    def test_last_page_at_full_context(self):
+        limit = 1048576
+        model, gen, runtime, backend = engine(1, limit)
+        self.assertEqual(gen.width, 32768)
+        table = torch.arange(1, 32769).reshape(1, -1)
+        # Resume on the last page without running a million Python updates.
+        gen.ends[0] = limit - 5
+        prompt = torch.ones((1, limit - 2), dtype=torch.int32)
+        first = prefill(model, prompt, table, starts=[limit - 5]).argmax(-1)
+        second = decode(model, first, [limit - 2], table, temperature=1.0, seed=2**60 + 7, blocking=True)
+        decode(model, second, [-1], None, reload=False, blocking=True)
+        self.assertEqual(gen.ends, [limit])
+        self.assertEqual(gen.positions[0, 0].item(), limit)
+        self.assertEqual(runtime.policy[0, :2].tolist(), [7, 2**28])
+        self.assertEqual(model.cache[-1, -1].item(), second.item())
+        calls = backend.calls
+        with self.assertRaisesRegex(ValueError, "configured context"):
+            decode(model, second, [-1], None, reload=False, blocking=True)
+        with self.assertRaisesRegex(ValueError, "Decode at"):
+            decode(model, second, [limit], table, blocking=True)
+        self.assertEqual(backend.calls, calls)
 
     def test_partial_capacity_and_lanes(self):
         model, gen, runtime, backend = engine(3)
