@@ -84,9 +84,8 @@ def test_nat7_sharded_no_route(device, M, inp, out):
 @pytest.mark.parametrize("plan", ["1D", "ROWS"])
 def test_nat7_forced_interleaved_plan_routed(device, plan):
     """R8 (iv): the interleaved-only programs forced on sharded io run through the conversion route (recorded); ROWS
-    on its narrow-N shape (ROWS has no 2048-column config)"""
-    K, M = 2048, 512
-    N = 256 if plan == "ROWS" else 2048
+    on a shape it has a config for (large M, narrow N: M 4096, K 512, N 256; none at M <= 2048 on QB2 or Galaxy)"""
+    K, M, N = (512, 4096, 256) if plan == "ROWS" else (2048, 512, 2048)
     torch.manual_seed(0)
     w_t = torch.randn(K, N) / math.sqrt(K)
     w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
