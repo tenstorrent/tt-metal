@@ -10,7 +10,7 @@ from ..dense import coords
 TT = Path(__file__).resolve().parents[1]
 
 
-def configure(layer, reader, writer, compute, cbs, sems):
+def configure(layer, reader, writer, compute, cbs, sems, fragment):
     stage = layer.stage
     profile = stage.index_timing
     if profile is not None and profile.shape[-2] == 88:
@@ -28,7 +28,18 @@ def configure(layer, reader, writer, compute, cbs, sems):
     # 18 columns, and the index head weights are padded to two columns.
     active = ttnn.RuntimeArgs()
     stream = ttnn.RuntimeArgs()
-    defer = schedule == 2
+    defer = schedule in (2, 3)
+    if (
+        schedule == 3
+        and stage.active_index_mode in ("dual_group", "group_tags", "group_digits", "all_digits")
+        and stage.cache[2].shape[-1] == 512
+        and stage.cache[1].shape[-1] * stage.cache[-1] <= 131072
+    ):
+        assert len(stage.ready) == 1
+        flag = ("NEMO_EARLY_INDEX", str(stage.ready[0]))
+        writer.defines = [*writer.defines, flag]
+        for kernel in fragment:
+            kernel.defines = [*kernel.defines, flag]
     depth = reader.compile_time_args[5]
     for core, bank, slot, vc in layer.assignments:
         idx = bank * 3 + slot

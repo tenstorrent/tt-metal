@@ -137,6 +137,12 @@ void kernel_main() {
         const auto absolute = words(scratch)[b];
         const bool active = static_cast<int32_t>(absolute) >= 0;
         const uint32_t count = active ? absolute + 1 : 0;
+#ifdef NEMO_EARLY_INDEX
+        static_assert(batch == 1 && QUERY_GROUP == 8);
+        const bool overlap = count > TOPK;
+#else
+        constexpr bool overlap = false;
+#endif
         const auto pt = scratch + 2048;
         const auto needed = ((absolute / block + 1) * 4 + 63) & ~63u;
         const auto bytes = needed < table_bytes ? needed : table_bytes;
@@ -198,10 +204,26 @@ void kernel_main() {
                 signal(get_arg_val<uint32_t>(78), TP_READY);
                 noc_async_atomic_barrier();
             }
+#elif defined(NEMO_EARLY_INDEX)
+            // The six index-query stripes and the index LayerNorm
+            // each contribute two units. The original release adds
+            // the low bit and is still required before reading QKV.
+            wait_for(3, overlap ? 14 : 15);
+            if (overlap) {
+                const auto tmp = scratch + 256;
+                noc_async_read(at(bx, get_arg_val<uint32_t>(71)), tmp, 256);
+                noc_async_read_barrier();
+#ifdef TILED_INDEX_CACHE
+                index_cache::store(keys, physical(absolute), tmp, tmp + 256);
+#else
+                noc_async_write(tmp, keys.get_noc_addr(physical(absolute)), 256);
+#endif
+                noc_async_write_barrier();
+            }
 #else
             wait_for(3, 1 + 8 * t);
 #endif
-            if (active) {
+            if (active && !overlap) {
                 publish_cache(b, physical(absolute));
             }
 #ifdef BFP8_CACHE
@@ -239,10 +261,12 @@ void kernel_main() {
         // Leaders and readers use identical CB addresses. There is exactly
         // one round and no reuse of these three buffers after consumption.
         const auto source = id == leader ? bx : peer(leader);
-        if (active) {
-            noc_async_read(at(source, id == leader ? get_arg_val<uint32_t>(67) : query), query, 2048);
-        } else {
-            zero(query, 2048);
+        if (!overlap) {
+            if (active) {
+                noc_async_read(at(source, id == leader ? get_arg_val<uint32_t>(67) : query), query, 2048);
+            } else {
+                zero(query, 2048);
+            }
         }
         if (count > TOPK) {
             const auto iq = get_write_ptr(IQ_RM);
@@ -361,6 +385,34 @@ void kernel_main() {
 #ifdef TAGGED_INDEX
             if (previous) {
                 publish();
+            }
+#endif
+#ifdef NEMO_EARLY_INDEX
+            // Selection runs on BRISC. While it handles the last
+            // score tiles, fetch Q and publish the current cache row.
+            if (!id) {
+                wait_for(3, 15);
+                const auto tmp = scratch + 256;
+                noc_async_read(at(bx, get_arg_val<uint32_t>(68)), tmp, 512);
+                noc_async_read(at(bx, get_arg_val<uint32_t>(69)), tmp + 512, 512);
+                noc_async_read(at(bx, get_arg_val<uint32_t>(67)), query, 2048);
+                noc_async_read_barrier();
+                noc_async_write(tmp, cache.get_noc_addr(physical(absolute)), 1024);
+                noc_async_write_barrier();
+                for (uint32_t worker = QUERY_GROUP; worker < N; worker += QUERY_GROUP) {
+                    signal(peer(worker), 4);
+                }
+                noc_async_atomic_barrier();
+            } else {
+                wait_for(4, 2);
+                noc_async_read(at(source, id == leader ? get_arg_val<uint32_t>(67) : query), query, 2048);
+                noc_async_read_barrier();
+            }
+            if (id == leader) {
+                for (uint32_t i = 1; i < QUERY_GROUP; ++i) {
+                    signal(peer(id + i), 4);
+                }
+                noc_async_atomic_barrier();
             }
 #endif
             cb_wait_front(SELECTED, 1);

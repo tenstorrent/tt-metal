@@ -1,4 +1,4 @@
-Current item: Test overlapping activation fetches and two-link prompt embedding | Started 2026-12-18T13:23:16Z | Next: Review watchdog evidence and reconstruct HTTP latency floors | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Overlap index scoring with completion of the attention projection | Started 2026-12-18T13:24:41Z | Next: Qualify early shared release and packed prompt memory use | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -315,27 +315,27 @@ FPU floors use useful matmul work. Synchronized stage timings include host waits
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 13:16:40 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 826 completed attempts, including 103 nonzero exits. See entries [1–800](device_jobs.csv), 801–826 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 13:24:41 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 833 completed attempts, including 104 nonzero exits. See entries [1–800](device_jobs.csv), 801–833 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$1,139.1819 API-equivalent · 2,112,284,648 tokens
+$1,158.6082 API-equivalent · 2,149,286,373 tokens
 
-12.0816 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+12.2151 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2105567206 | 2087736273 | 0 | 4021103 | 2109588309 | 1138.5861 | 60.1871 |
+| gpt-6.3-astra | 2142508330 | 2124384528 | 0 | 4081704 | 2146590034 | 1158.0124 | 60.8805 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 2108244765 | 2090340005 | 0 | 4039883 | 2112284648 | 1139.1819 | 12.0816 |
+| Total (elapsed) | 2145185889 | 2126988260 | 0 | 4100484 | 2149286373 | 1158.6082 | 12.2151 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 775684388 | 769514578 | 0 | 1193023 | 776877411 | 404.8852 | 12.0816 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 383364515 | 379931811 | 0 | 825638 | 384190153 | 212.4599 | 12.0632 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 484169378 | 480065610 | 0 | 988967 | 485158345 | 264.4151 | 12.0686 |
+| main | 790016615 | 783786245 | 0 | 1206281 | 791222896 | 411.6087 | 12.2151 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 389677818 | 386135903 | 0 | 839698 | 390517516 | 216.3776 | 12.2049 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 492795517 | 488641971 | 0 | 1005000 | 493800517 | 268.8852 | 12.2026 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 462348925 | 458224274 | 0 | 1013475 | 463362400 | 256.8259 | 11.9269 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 12.0469 |
-| Total (elapsed) | 2108244765 | 2090340005 | 0 | 4039883 | 2112284648 | 1139.1819 | 12.0816 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 470018380 | 465820409 | 0 | 1030725 | 471049105 | 261.1409 | 12.0643 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 12.1935 |
+| Total (elapsed) | 2145185889 | 2126988260 | 0 | 4100484 | 2149286373 | 1158.6082 | 12.2151 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -647,8 +647,14 @@ $1,139.1819 API-equivalent · 2,112,284,648 tokens
 | Verify 4096-row traces with 16 simultaneous prompts and farthest-use eviction | 6175252 | 6081467 | 0 | 12235 | 6187487 | 3.6723 | 0.0399 |
 | Enable inactive slot masking and compare relocated prompt readers | 5402734 | 5362220 | 0 | 6063 | 5408797 | 2.7115 | 0.0197 |
 | Promote validated long-context attention and batched vocabulary projection | 2964723 | 2928894 | 0 | 5358 | 2970081 | 1.6725 | 0.0128 |
-| Measure omitted inactive expert products with matched HTTP launches | 6125972 | 6086462 | 0 | 7316 | 6133288 | 3.0433 | 0.0207 |
-| Total (elapsed) | 2108244765 | 2090340005 | 0 | 4039883 | 2112284648 | 1139.1819 | 12.0816 |
+| Measure omitted inactive expert products with matched HTTP launches | 12952425 | 12872975 | 0 | 20415 | 12972840 | 6.6014 | 0.0460 |
+| Overlap retained residuals with single-token expert routing | 8803423 | 8751283 | 0 | 12416 | 8815839 | 4.4143 | 0.0283 |
+| Reduce shared expert in DST while waiting for routed expansion | 5411802 | 5369834 | 0 | 7466 | 5419268 | 2.7823 | 0.0208 |
+| Release routed expansions every 64 rows at T4096 and test paired attention readers | 5652805 | 5582353 | 0 | 12852 | 5665657 | 3.3106 | 0.0265 |
+| Separate BRISC and unpack ownership of shared tiler credits | 2551818 | 2522378 | 0 | 3991 | 2555809 | 1.4041 | 0.0089 |
+| Test overlapping activation fetches and two-link prompt embedding | 3787358 | 3752162 | 0 | 6298 | 3793656 | 2.0344 | 0.0124 |
+| Verify HTTP floors and inspect shared-tiler watchdog | 3907465 | 3883732 | 0 | 4479 | 3911944 | 1.9225 | 0.0113 |
+| Total (elapsed) | 2145185889 | 2126988260 | 0 | 4100484 | 2149286373 | 1158.6082 | 12.2151 |
 <!-- cost-end -->
 
 ## Experiments from 11:30 UTC
@@ -898,3 +904,9 @@ Estimate 0.12 h for a B1 MoE tail alternative. Instead of a second fabric public
 13:23 UTC. 1797600079 on 5c4f90d87e got through control 512 and stopped progressing after the first stream-shared launch. CB audit high water 747648 bytes. Code inspection found one buffer with two consumer RISCs. In phase 1 BRISC retires 96 CB27 pages at T512. In phase 2 unpack still has its own zero tiles_acked counter, so it can read unwritten tiles and send stale credits to pack. Blackhole llk_io_unpack.h uses get_local_cb_interface(input).tiles_acked both in wait and in pop. Give the tiler its own CB24 on the same L1 address, protected by W1 write completion before W2. No extra L1. Estimate 0.08 h for repair and validation. Schedule remains opt-in. 1797600033 exact T4096 GDP control/38/direct variant 4385/4338/4367 µs. Gain 47 µs implies ~12 ms over 32K.
 
 13:23 UTC. GDP peer and helper fetches serialized in the 38-worker mode expose 9.58 µs per 128 rows. Try both orderings and a parity split, expected 3–5 µs saved per panel (0.13 h estimated). Split the 30.9 ms embedding stage between two links at 32K, upper bound 15.45 ms, target 13 ms and no extra model buffers (0.12 h). Verify against serial across all valid rows and all padding.
+
+13:24 UTC. CPU grading on 1797599793 with BFP8_B vocabulary and BF16 KV. B1 at T128/4096/32768 DRAM times 5.25631/5.30340/5.41809 ms, decode shares 69.14/67.90/67.31%. COMPLETE at 128/128, 69.93% of 188.095 tokens/s and 0.804× the BF16 time ceiling. Neither bar missed. TTFT minima at 4096 and 32768 incl. one decode 0.08433 and 0.64726 s, shares 15.17/13.58%. 128 prompt uses 6676/6467 expert unions for these two timed inputs at 1797587742. Validate those counts again on release captures. Estimate 0.05 h to reproduce accounting.
+
+13:24 UTC. 1797600079 watchdog at 13:24:09 after 160 s, triage and exit −9 at 13:24:18, automatic reset from 13:24:19. All 64 staging cores reported 128 CB27 pages pushed, 32 popped, occupancy 96, confirming the predicted loss of 96 credits when ownership changed. The 64 original W1 workers had 1536 pushed and popped. 49e40fbb70 assigns the stage to CB24. Exclude this attempt from validation.
+
+128 TTFT minima for the two timed prompts estimated from earlier union counts, 31.033 ms mean, 45.4% of observed. New indexer schedule trial estimated 0.18 h. QKV stragglers finish ~12 µs after index-key and query outputs in B1 DSA. Publish the index rows early and overlap scoring while the other projection workers finish, aiming for 5–10 µs per layer where scoring is active, ~60 µs per C32768 step. Check all updated cache rows, attention and layer outputs for exact agreement.

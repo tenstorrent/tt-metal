@@ -1454,3 +1454,27 @@ A second mock ran paired activation reads and writes for 128, 256,
 with and without prefetching. The 24-way LayerNorm ring occupies at
 most 22 of its 32 allocated rows. Both W1 workers keep their original
 700416-byte L1 footprint. Use --paired-up in the prefill trial.
+
+### Start the B1 index scan independently of Q, K and V
+
+Estimate 0.13 h. In 1797599942 all_digits + projection 2 was exact
+at C2047, C2048, C32768, C65535 and took 94.08, 107.07, 135.88 and
+175.29 µs. At C32768 all index query workers finished within ~33 µs
+but the slowest raw QKV worker needed ~45 µs. Input weights alone
+need 27.65 µs at 512 GB/s. The 8 MiB of index keys needs another
+16.38 µs. Test early launch once all six index query stripes and
+the normalized index key are ready. This can overlap up to ~12 µs
+of waiting, provided enough banks are available and W2 can still
+prefetch before the end of sparse attention. Keep the other barrier
+for the current row's K,V and Q. Target 5–10 µs per DSA at C32768.
+
+Implementation and CPU checks took 0.04 h. A host mock of the
+64 readers ran 4352 worker cases across masked positions and every
+sensitive boundary from 0 through 131071. It checked every Q, IQ
+and multiplier byte against the projected row, the exact K, V and
+IK writes through a permuted page table, and the notification counts.
+The original QKV release contributes 1 to semaphore 3. The seven
+extra producers add 2 each, so no early release can mask a missing
+index stripe at 14, or a missing QKV completion at 15. Projection
+schedule 3 enables this split only for grouped B1 queries with BF16
+cache through 131072. All other paths keep schedule 2.

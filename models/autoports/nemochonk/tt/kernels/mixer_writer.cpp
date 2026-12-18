@@ -48,6 +48,12 @@ void kernel_main() {
         cb_pop_front(output, cols);
         stamps.mark(5 + 5 * pass);
 #ifdef INDEXER
+#ifdef NEMO_EARLY_INDEX
+        if (!pass && idx >= 16 && idx < 22) {
+            constexpr uint32_t leader = NEMO_EARLY_INDEX;
+            noc_semaphore_inc(get_noc_addr(leader >> 16, leader & 65535, get_semaphore(3)), 2);
+        }
+#endif
         if (pass == 0 && idx >= 22) {
             const uint32_t xy = get_arg_val<uint32_t>(8);
             noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(2)), 1);

@@ -246,7 +246,7 @@ def main():
     )
     parser.add_argument("--batch", type=int, choices=(1, 2, 4, 8, 16), default=1)
     parser.add_argument("--schedules", nargs="+", type=int, choices=(0, 1, 2), default=[Attention.batch_mode])
-    parser.add_argument("--dsa-projection", nargs="+", type=int, choices=(0, 1, 2))
+    parser.add_argument("--dsa-projection", nargs="+", type=int, choices=(0, 1, 2, 3))
     parser.add_argument("--inactive", type=int, default=0)
     parser.add_argument("--check-cache", action="store_true")
     parser.add_argument("--profile", action="store_true")

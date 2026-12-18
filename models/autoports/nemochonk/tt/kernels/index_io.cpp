@@ -43,6 +43,10 @@ void kernel_main() {
         cb_pop_front(48, 3);
     }
     if (key) {
+#ifdef NEMO_EARLY_INDEX
+        constexpr uint32_t leader = NEMO_EARLY_INDEX;
+        noc_semaphore_inc(get_noc_addr(leader >> 16, leader & 65535, get_semaphore(3)), 2);
+#endif
         noc_semaphore_inc(get_noc_addr(bx, by, get_semaphore(2)), 2);
     } else {
         for (uint32_t i = 0; i < 6; ++i) {
