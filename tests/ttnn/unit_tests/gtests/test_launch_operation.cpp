@@ -895,46 +895,52 @@ Tensor make_prod_all_input(MeshDevice* mesh_device) {
         *mesh_device);
 }
 
-// device_operation::compile shares the workload of a live CompiledProgram of the same key and device, and never uses
-// the program cache.
-TEST_F(LaunchOperationMeshTest, CompileSharesTheWorkloadOfALiveCompiledProgram) {
+// device_operation::compile caches and reuses its workload across calls of the same key and device (including after
+// earlier CompiledPrograms are destroyed), without touching ProgramCache.
+TEST_F(LaunchOperationMeshTest, CompileReusesCompiledWorkloadAcrossCalls) {
     using Op = ttnn::prim::ProdAllDeviceOperation;
     auto& program_cache = mesh_device_->get_program_cache();
     program_cache.clear();
+    struct ClearCompiledWorkloads {
+        int device_id;
+        ~ClearCompiledWorkloads() { device_operation::detail::clear_compiled_workloads(device_id); }
+    } cleanup{mesh_device_->id()};
 
     auto input = make_prod_all_input(mesh_device_.get());
     const Op::operation_attributes_t attrs{.output_mem_config = MemoryConfig{}};
     const Op::tensor_args_t tensor_args{.input = input};
 
     std::optional<tt::tt_metal::program_cache::detail::ProgramCacheKey> key;
+    const tt::tt_metal::program_cache::detail::CachedProgramFactory* first_workload = nullptr;
     {
         auto compiled = device_operation::compile<Op>(attrs, tensor_args);
         key = compiled.key();
+        first_workload = &compiled.cached_program_factory();
         auto again = device_operation::compile<Op>(attrs, tensor_args);
-        EXPECT_EQ(&again.cached_program_factory(), &compiled.cached_program_factory());
-        EXPECT_EQ(
-            device_operation::detail::find_compiled_workload(mesh_device_->id(), *key).get(),
-            &compiled.cached_program_factory());
+        EXPECT_EQ(&again.cached_program_factory(), first_workload);
+        EXPECT_EQ(device_operation::detail::find_compiled_workload(mesh_device_->id(), *key).get(), first_workload);
         EXPECT_EQ(program_cache.num_entries(), 0);
 
         // launch builds its own workload, in the program cache.
         ttnn::prim::prod_all(input, MemoryConfig{});
         ASSERT_EQ(program_cache.num_entries(), 1);
-        EXPECT_NE(&program_cache.get(*key), &compiled.cached_program_factory());
+        EXPECT_NE(&program_cache.get(*key), first_workload);
 
         // Clearing the program cache leaves compiled workloads alone.
         program_cache.clear();
-        EXPECT_EQ(
-            device_operation::detail::find_compiled_workload(mesh_device_->id(), *key).get(),
-            &compiled.cached_program_factory());
+        EXPECT_EQ(device_operation::detail::find_compiled_workload(mesh_device_->id(), *key).get(), first_workload);
     }
-    // Freed with the last CompiledProgram that held it.
+
+    // Sequential compile after earlier CompiledPrograms are destroyed still reuses the cached workload.
+    auto sequential = device_operation::compile<Op>(attrs, tensor_args);
+    EXPECT_EQ(&sequential.cached_program_factory(), first_workload);
+
+    // Clearing compiled workloads for the device drops the cache entry, while live CompiledPrograms stay valid.
+    device_operation::detail::clear_compiled_workloads(mesh_device_->id());
     EXPECT_EQ(device_operation::detail::find_compiled_workload(mesh_device_->id(), *key), nullptr);
 
-    // Compiling again after the previous workload was freed builds a new workload and shares it.
     auto rebuilt = device_operation::compile<Op>(attrs, tensor_args);
-    auto rebuilt_again = device_operation::compile<Op>(attrs, tensor_args);
-    EXPECT_EQ(&rebuilt_again.cached_program_factory(), &rebuilt.cached_program_factory());
+    EXPECT_NE(&rebuilt.cached_program_factory(), first_workload);
     EXPECT_EQ(
         device_operation::detail::find_compiled_workload(mesh_device_->id(), *key).get(),
         &rebuilt.cached_program_factory());

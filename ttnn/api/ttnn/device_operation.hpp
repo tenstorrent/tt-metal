@@ -872,11 +872,11 @@ void prepare(
  * Compile an operation into a CompiledProgram, without dispatching it or touching the program cache.
  *
  * Validates the operation as `launch` does, builds its mesh workload with its program factory, and compiles and lays
- * it out as its launch will (tt::tt_metal::experimental::program_preparation::compile). If a live CompiledProgram was
- * compiled for the same program cache key on the same MeshDevice, its workload is shared instead of built again. In
- * slow dispatch the kernel-configuration blocks are not checked against the KERNEL_CONFIG window here: `run` checks
- * them against the window, and the kernel binaries against the kernel config buffer when it runs from one. Throws for
- * an operation that skips launch with these arguments.
+ * it out as its launch will (tt::tt_metal::experimental::program_preparation::compile). If a workload was already
+ * compiled for the same program cache key on the same MeshDevice, it is reused instead of built again. In slow dispatch
+ * the kernel-configuration blocks are not checked against the KERNEL_CONFIG window here: `run` checks them against the
+ * window, and the kernel binaries against the kernel config buffer when it runs from one. Throws for an operation that
+ * skips launch with these arguments.
  */
 template <DeviceOperationConcept device_operation_t>
 CompiledProgram compile(
