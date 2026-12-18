@@ -1,5 +1,5 @@
 {
-  "note": "Low-precision configuration of bh-qb-2x2 (lossy, opt-in): the DiT blocks' to_qkv / to_out / ff1 / ff2 weights in bfloat8_b with LoFi matmuls; the bf8 weights fit unsharded, so FSDP is off. Same request as bh-qb-2x2; its output stays within 1 CLIP point of the lossless one. Time bounds are report-only.",
+  "note": "Low-precision configuration of bh-qb-2x2 (lossy, opt-in): the DiT blocks' to_qkv / to_out / ff1 / ff2 weights in bfloat8_b with LoFi matmuls (FSDP as in bh-qb-2x2: unsharded bf8 weights run out of DRAM in the pipeline). Same request as bh-qb-2x2; its output stays within 1 CLIP point of the lossless one. Time bounds are report-only.",
   "model_name": "minimax-h3",
   "model_component": {
     "name": "pipeline"
@@ -7,8 +7,7 @@
   "accuracy_mode": {
     "name": "lowp",
     "dit_weight_dtype": "bfloat8_b",
-    "dit_math_fidelity": "LoFi",
-    "dit_fsdp": false
+    "dit_math_fidelity": "LoFi"
   },
   "machine_spec": "bh-qb-2x2",
   "input_spec": {

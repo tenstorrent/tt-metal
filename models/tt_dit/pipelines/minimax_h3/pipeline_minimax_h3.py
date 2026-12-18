@@ -362,10 +362,11 @@ _LOW_PRECISION_ENV = "MINIMAX_H3_LOW_PRECISION"
 # The low-precision configuration (`low_precision=True` / MINIMAX_H3_LOW_PRECISION=1): lossy, opt-in. Each entry
 # was kept only while the t2va gate passed and the output stayed within 1 CLIP point of the lossless one (fox
 # prompt, seed 0, QuietBox 2). bf8 ff1 -> ff2 intermediates were measured and left out (no gain past these).
+# FSDP stays the preset's: unsharded bf8 DiT weights beside the QuietBox 2's resident encoders leave no room for
+# the warm-up's capacity-sized ff2 reduce-scatter buffer (DRAM OOM), though one block alone fits.
 LOW_PRECISION = {
     "dit_weight_dtype": ttnn.bfloat8_b,
     "dit_math_fidelity": ttnn.MathFidelity.LoFi,
-    "dit_fsdp": False,
 }
 
 
@@ -1009,9 +1010,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         `ttnn.MathFidelity.LoFi`, lossy; kwarg > MINIMAX_H3_DIT_MATH_FIDELITY > None) is those four matmuls'
         fidelity (None: HiFi2). `dit_sdpa_fidelity` (lossy; kwarg > MINIMAX_H3_DIT_SDPA_FIDELITY > None: HiFi2) and
         `dit_sdpa_exp_approx` (lossy; kwarg > MINIMAX_H3_DIT_SDPA_EXP_APPROX=0|1 > off) are the blocks' ring SDPA
-        QK^T / softmax @ V fidelity and approximate exp. `low_precision` (kwarg > MINIMAX_H3_LOW_PRECISION=0|1 > off) selects the
-        low-precision configuration `LOW_PRECISION`, filling whichever of those knobs (and t2va's `dit_fsdp`) are
-        left unset; off, the pipeline is the lossless default.
+        QK^T / softmax @ V fidelity and approximate exp. `low_precision` (kwarg > MINIMAX_H3_LOW_PRECISION=0|1 > off)
+        selects the low-precision configuration `LOW_PRECISION`, filling whichever of those knobs are left unset;
+        off, the pipeline is the lossless default.
 
         `encoder_dynamic_length` does the same for the prompt encoder; None turns it on with `dynamic_length` where
         the mesh preset enables it (the Blackhole 4x8 and 4x32), for t2va/fl2va only.
@@ -1076,10 +1077,6 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 self.dit_sdpa_fidelity, sdpa_fidelity_source = LOW_PRECISION["dit_sdpa_fidelity"], lowp_source
             if self.dit_sdpa_exp_approx is None and "dit_sdpa_exp_approx" in LOW_PRECISION:
                 self.dit_sdpa_exp_approx, sdpa_exp_source = LOW_PRECISION["dit_sdpa_exp_approx"], lowp_source
-            # bf8 linear weights fit unsharded where t2va's bf16 ones need FSDP (the QuietBox 2), so the per-layer
-            # weight gathers go; ref2va keeps its own rule (its cap-sized K/V gather pair).
-            if dit_fsdp is None and task == "t2va":
-                dit_fsdp = LOW_PRECISION["dit_fsdp"]
         self.dit_sdpa_exp_approx = bool(self.dit_sdpa_exp_approx)
         if self.dit_weight_dtype not in (None, *_CACHE_DTYPE_KEYS):
             raise ValueError(f"dit_weight_dtype must be one of {list(_CACHE_DTYPE_KEYS)}, got {self.dit_weight_dtype}")
