@@ -41,3 +41,14 @@ The title is too wide: Flash holds the voice on the man scene in job 432's exact
   `ttp note "scale: ..."` -> `ttp detach chain2086-a1 --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t2086/kit/chain2086.sh a1`
   -> hand off waiting on /home/smarton/fasth3/data/t2086/kit/chain2086-a1.done -> read sound (copy of t2082/scratch/sound2082.sh),
   frames, ROWS note, receipt for milestone flash-voice-route-rows (due 20:30 PST), result.json with `message` for chat say-8f053ed8.
+
+## 18:22 PST: job 497 done (the one job)
+- blx04 job 497 (a1): submitted 18:09:25, ended 18:14:27 PST, exit 0, 8 of 8 clips, 17.5-18.5 s a clip; box hours booked by the chain (302 s).
+- Control J: frames_same_as_job432 True (sha 3531904d...), noise same. Anchored arms M, HM, MK share job 432's start noise; plain arms do not (one picture noise draw instead of two; expected).
+- Output: /home/smarton/fasth3/data/t2086/out/a1/{rows.jsonl,frames/,sound/flash-scene-<arm>-s42-raw.wav}; contact sheet /home/smarton/fasth3/data/t2086/look/flash-scene-sheet-0.png.
+- Frames looked at (0, 17, 120, 242): J and PHK = the hedgehog shop scene; M and PM = a man in the studio; HM starts and ends on the hedgehog pictures
+  but the middle shows the man (prompt wins); MK starts and ends on the man, middle is a cartoon hedgehog + rabbit garden stall; PHM = a man throughout
+  (plain hedgehog picture not shown); PMK = cartoon stall throughout (plain man picture not shown). So in the plain form the prompt decides the scene.
+- Sound read: detached `sound2086-a1` (run 8505; rc file tt-project/state/runs/8505/sound2086-a1.rc); rows -> /home/smarton/fasth3/data/t2086/sound/a1/ROWS.txt;
+  host folder yyz2-c31u02:/mnt/raid/smarton/fasth3-t1735/t2086 (change ledger #11691, expires 2026-12-24).
+- Next: read ROWS.txt -> ROWS note -> `ttp obligation receipt o1133 "<evidence>" --milestone flash-voice-route-rows` -> result.json (message for chat say-8f053ed8).
