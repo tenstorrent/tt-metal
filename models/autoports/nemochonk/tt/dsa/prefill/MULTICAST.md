@@ -980,3 +980,16 @@ and uninstrumented wall time before changing any default.
 Estimated 0.21 h for analysis, 0.40 h engineering and 0.08 h for
 device checks. Actual CPU work was about 0.18 h for analysis and
 0.10 h for implementation and checks. Device replay is pending.
+
+In 1797633941, the first expanded replay matched the recorded heads
+and failed the nonnegative timing check. The relay publisher initialized
+six words. The table restoration step copied eight, overwriting the
+reader's zeroes in event slots 30 and 31 with stale loader data.
+Initializing all eight sender words, as on the other rings, preserves
+the existing checks. A CPU reproducer filled the sender record with
+0xffffffff before every invocation and failed on the original version.
+With the fix, all 19888 table restores in 3066 schedules preserved
+zeroes in both reserved words. The mock used undefined behavior
+sanitization and the three block sizes above. Estimated 0.03 h,
+actual 0.015 h for investigation and testing. Repeat the same
+expanded replay before considering performance.

@@ -72,7 +72,11 @@ inline void publish(uint32_t total, uint32_t peer_arg, Send send) {
             debug[2] = credits;
             debug[3] = payload;
             debug[4] = signals;
+            // ring::restore reads all eight words. It fills the table
+            // restore time in word 5 and leaves both reserved words.
             debug[5] = 0;
+            debug[6] = 0;
+            debug[7] = 0;
         }
 #endif
         notify(block + 1);

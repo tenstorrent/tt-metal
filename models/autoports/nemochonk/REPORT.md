@@ -1,17 +1,17 @@
-Current item: Prepare versioned speed and precision runs for the release profiles | Started 2026-12-18T22:41:47Z | Next: Validate million-token carry against CPU fp32 | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Check masked timing counters and compare long attention schedules | Started 2026-12-18T22:47:34Z | Next: Measure shared and routed work under lane balancing | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 20:31 UTC, 18 December
+## Checkpoint at 22:46 UTC, 18 December
 
 Validation is in progress on four Blackhole chips. These checkpoints span different commits. Each decoder block is one program. Prompt attention overlaps adjacent projections where specified. The standard and million-token profiles have different KV budgets. Final checks must use the selected defaults for each profile.
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 4096/32768 took 6.6339/6.8396 ms (66.59/66.26%) with split experts at 7588dda86d. B1 at 1048576 took 9.2961 ms (67.99%) with XOR page order at 983d1b067a. B16 4096/32768 took 22.6430/23.5525 ms (56.94/57.62%) at 7588dda86d. | Test the same weight layout at all points. |
-| Cold prompt through adapter | e531c02ea8 split experts and BF16 KV with 4096 rows, T128/4096/32768 in 0.05749/0.48902/4.22613 s (4.22/16.16/15.19% FPU). aceda326b5 BF16 KV with 4096 rows completed a provisional cold T1048576 in 259.859 s (4035.17 tokens/s, 10.67% FPU). | Repeat after the suffix replay safety check stopped the profiling pass. |
+| Sampled decode on seeded KV | B1 4096/32768 took 6.6339/6.8396 ms (66.59/66.26%) with split experts at 7588dda86d. At 1048576, B1 with BF16 KV and split experts, XOR page order and pull exchange took 8.3678 ms (65.13%) at 3087a90a3c. B16 4096/32768 took 22.6430/23.5525 ms (56.94/57.62%) at 7588dda86d. | Test the same weight layout at all points. |
+| Cold prompt through adapter | 1797631472 B16 capacity and BF16 shared W1. T128/4096/32768 took 0.05689/0.48010/4.15605 s (4.27/16.46/15.44% FPU). 1797633366 B1 BF16 KV with 4096 rows completed T1048576 in 260.153 s (4030.62 tokens/s, 10.66% FPU). | Historical floors omit GDP recurrence. Recheck with release profiles. |
 | Served | HTTP 1797622135 at 12c1e392b8, 128 tokens out at B1 after 128/4096/32768, 150.43/146.88/142.13 tokens/s and TTFT 0.06624/0.50599/4.30831 s. All three TTFT targets met. COMPLETE at 128/128. B16 44.73/19.17/3.58 tokens/s/user including prompt interleaving. No host decode across 2353 timed steps. | Repeat with packed GDP, check interleaving and 1M. |
-| FP32 comparison | 24 W1 projections in BFP8_B, 4 in BF16, shadow V. Jobs 1797616852 and 1797618990 matched exactly across 1920 teacher rows at B1 and B16. Mean KL 0.002518 short, 0.001396 after a 128-token prefix, 0.002616 at 32K and 0.002228 on agent text. Agent p95 passed at 0.009703. | Unsorted BFP8_B on all 28 W1 projections failed agent p95 at 0.011289 (limit 0.01). Sorting by norm gave 0.009227 in single-plane format, but 0.011365 with split experts. Keep the fully sorted split configuration off. Check session equivalence and 1M. CPU 1M reference in progress. |
+| FP32 comparison | 1797631059 BF16 shared W1, split experts, shadow V. All four tests pass. Short, short with 128-token prefix, 32K and agent KL means 0.001664 / 0.001409 / 0.001941 / 0.002442. Agent p95 0.008884. 1M fp32 reference complete. | Keep the previous mixed shared W1 configuration off. It failed agent p95 at 0.011472 on split experts. Check session equivalence and the full 1M suffix. |
 | Served evaluations | GPQA 10/10 in 457 s (95% Wilson 72.25–100%), SWE Verified 1/2 (9.45–90.55%) in 341.80 s plus 191.38 s verification, both submitted. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
 
 The [board ledger](#time-and-api-equivalent-cost) links job IDs below to model commits, command lines, exit status and measured device hours. See the experiments [through 11:29 UTC](EXPERIMENTS_01.md) and [11:30–20:27 UTC](EXPERIMENTS_02.md) for plans, comparisons, failures and remaining risks. The item ledger below includes overlapping work.
@@ -248,7 +248,7 @@ The fixed-seed stop replay agrees byte for byte up to the first requested stop i
 
 ## Stage timing checkpoint
 
-The two 1M batch targets coincide at B1 under the capacity substitution in the speed skill. At 1,048,576 tokens, 8 replicated DSA layers × (544 bytes of K/V plus 256 bytes of index keys) require 6.25 GiB per chip per sequence before guard pages. Job 1797600720 had 343,058,432 bytes left at B1. Two independent users need an additional 6.25 GiB. Neither B16 nor B2 fits this pool. The 1M decode benchmark uses additional guard rows to loop the final position without overwriting existing KV. The head in 1797618726 uses BFP8_B. XOR page order keeps each position associated with the same values. The cold prompt at 3a7444a89e used a BFP8_B head. Its uninterrupted final logits match the synchronized replay exactly. The latter adds 6.327 s in aggregate. The slowest layer type is DSA at 261.400 s against the 8.952 s FPU floor. Shorter points below use BF16 KV.
+The two 1M batch targets coincide at B1 under the capacity substitution in the speed skill. At 1,048,576 tokens, 8 replicated DSA layers × (544 bytes of K/V plus 256 bytes of index keys) require 6.25 GiB per chip per sequence before guard pages. Job 1797600720 had 343,058,432 bytes left at B1. Two independent users need an additional 6.25 GiB. Neither B16 nor B2 fits this pool. The 1M decode benchmark uses additional guard rows to loop the final position without overwriting existing KV. The head in 1797618726 uses BFP8_B. XOR page order keeps each position associated with the same values. The newer cold prompt used BF16 KV (10 GiB per sequence before guard rows), 896-byte expert tiles, 24 BFP8_B shared input projections and four BF16, mixed GDP with shadow V, XOR allocation and a striped scan. Uninterrupted final logits match synchronized replay exactly. The latter adds 3.564 s in aggregate. DSA took 155.371 s against an 8.952 s FPU floor. The additional seven matmuls per GDP token, counted from e2c5a7fc869, add 0.152 s to the 1M FPU floor. Historical tables below retain their original convention. Shorter prompt points use BF16 KV.
 
 The samples here use independent checkpoints. B1 and B16 decode at 4096 and 32768 use 24 shared W1 matrices in BFP8_B and 4 in BF16, mixed GDP with protected V and 896-byte split routed tiles. Only B1 uses retained wide and expert residuals. B16 uses GDP schedule 97 with six buffers and state VC5. Utilization is lower than at 1088 bytes despite shorter steps because compulsory reads fell more than wall time. The 1M decode checkpoint uses compact KV, XOR allocation, key network 4 and 1088-byte routed tiles. Prompt job 1797617933 uses 896-byte split tiles with two fidelity passes per plane, even lanes and BF16 KV. Stage tables include signed residuals from the separate probes.
 
@@ -457,7 +457,7 @@ The two DRAM times assume maximum and minimum overlap among previously cached KV
 | 32768 | 2048 | 12027 | 40.628 | 36.857 | 37.349 | 375.970 | 10.81% |
 | 32768 | 4096 | 12615 | 81.310 | 38.462 | 38.954 | 699.187 | 11.63% |
 
-## 1797600720-3a7444a89e
+## 1797633366-981fae0e81
 
 FPU floors use useful matmul work. Synchronized stage timings include host waits absent from uninterrupted prompt measurements.
 
@@ -465,14 +465,14 @@ FPU floors use useful matmul work. Synchronized stage timings include host waits
 
 | Stage | Floor (s) | Measured (s) | Gap (s) | Utilization |
 |---|---:|---:|---:|---:|
-| Embedding | 0.000000 | 0.993677 | +0.993677 | — |
-| GDP | 6.800365 | 38.467708 | +31.667343 | 17.68% |
-| DSA | 8.952347 | 261.400204 | +252.447857 | 3.42% |
-| Dense | 1.041204 | 4.464389 | +3.423185 | 23.32% |
-| MoE | 10.932644 | 96.859760 | +85.927116 | 11.29% |
-| Head | 0.000003 | 0.000580 | +0.000577 | 0.46% |
-| Unassigned difference | 0.000000 | -6.326858 | -6.326858 | — |
-| Uninterrupted | 27.726562 | 395.859460 | +368.132898 | 7.00% |
+| Embedding | 0.000000 | 0.529335 | +0.529335 | — |
+| GDP | 6.800365 | 32.784177 | +25.983812 | 20.74% |
+| DSA | 8.952347 | 155.370745 | +146.418398 | 5.76% |
+| Dense | 1.041204 | 4.165629 | +3.124425 | 25.00% |
+| MoE | 10.932644 | 70.865791 | +59.933147 | 15.43% |
+| Head | 0.000003 | 0.000576 | +0.000574 | 0.46% |
+| Unassigned difference | 0.000000 | -3.563506 | -3.563506 | — |
+| Uninterrupted | 27.726562 | 260.152749 | +232.426186 | 10.66% |
 
 ### Extension from a cached prefix
 
@@ -480,9 +480,27 @@ The two DRAM times assume maximum and minimum overlap among previously cached KV
 
 | Prefix | New | Expert reads | FPU | DRAM min | DRAM disjoint | Measured | Utilization |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 1046528 | 128 | 5195 | 4.288 | 25.502 | 27.713 | 207.022 | 12.32% |
-| 1046528 | 512 | 9200 | 17.144 | 38.579 | 47.457 | 292.023 | 13.21% |
-| 1046528 | 2048 | 12151 | 68.590 | 48.229 | 57.107 | 978.758 | 7.01% |
+| 1044480 | 128 | 6515 | 4.284 | 25.478 | 29.640 | 207.274 | 12.29% |
+| 1044480 | 512 | 8779 | 17.130 | 31.695 | 48.374 | 190.909 | 16.60% |
+| 1044480 | 2048 | 11141 | 68.533 | 38.062 | 54.741 | 622.402 | 11.01% |
+| 1044480 | 4096 | 12558 | 137.121 | 41.896 | 58.575 | 1212.197 | 11.31% |
+### Million-token prompt 1797633366-981fae0e81 versus 1797600720-3a7444a89e
+
+Each row is an independent difference between cumulative timestamps. Wall and DSA are from separate passes. Durations in seconds.
+
+| End position | Previous wall | Wall | Previous DSA | DSA | DSA FPU floor | DSA utilization | MoE | GDP |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 131072 | 29.019 | 23.353 | 12.183 | 10.311 | 0.309 | 2.99% | 8.847 | 4.093 |
+| 262144 | 37.487 | 29.050 | 20.711 | 15.987 | 0.541 | 3.38% | 8.850 | 4.091 |
+| 393216 | 43.116 | 30.379 | 26.317 | 17.294 | 0.772 | 4.46% | 8.855 | 4.095 |
+| 524288 | 50.220 | 32.057 | 33.440 | 18.961 | 1.003 | 5.29% | 8.852 | 4.094 |
+| 655360 | 56.360 | 34.780 | 39.561 | 21.671 | 1.235 | 5.70% | 8.861 | 4.107 |
+| 786432 | 59.256 | 35.805 | 42.431 | 22.678 | 1.466 | 6.47% | 8.870 | 4.105 |
+| 917504 | 59.211 | 36.377 | 42.380 | 23.255 | 1.698 | 7.30% | 8.861 | 4.095 |
+| 1048576 | 61.190 | 38.351 | 44.376 | 25.215 | 1.929 | 7.65% | 8.869 | 4.104 |
+
+Previous DSA fit after 32768 with x = midpoint / 1048576 gives 14.665 + 33.541x µs/token/layer, R² 0.8790. Fitted growth accounts for 140.54 s. Reducing the slope 10% would save 14.05 s.
+Current DSA fit after 32768 with x = midpoint / 1048576 gives 12.276 + 12.976x µs/token/layer, R² 0.8357. Fitted growth accounts for 54.37 s. Reducing the slope 10% would save 5.44 s.
 
 <!-- cost-start -->
 ## Time and API-equivalent cost
@@ -1392,3 +1410,11 @@ serving.release combines all prescribed measurements and evaluations with three 
 22:40 UTC. Corrected prefill accounting and compatibility checks took 0.011 h. 239+7 CPU tests passed. report_speed reproduced all four historical floor totals at 1797617933 and 1797600720 including the original suffix traffic checks. New prompt records identify their recurrence work explicitly. The independent per-chip count is 336 HiFi4 tile equivalents/token.
 
 22:43 UTC. Serving schedule integration, estimated 0.07 h actual 0.025 h. Keep control profiles stable through paired tests. Candidate switches --batch-route down/both, with suffix 14 for exchanged expert networks, apply lookup and compact bins only at B16. The existing B16 compact trial predicts ~1.45 ms savings per step. --short-projection selects 38 readers on the T128 trace and accounts for the additional 22444 protected per-layer columns summed across the model. --million-scan flow combines handoff and paired streaming, with an expected 3.1 µs/token gain at 811008 over ring per attention layer. Flags and metadata pass through the HTTP sweep and standalone worker. 240+7 CPU tests passed.
+
+22:46 UTC. T4096 resource analysis 0.044 h, estimate 0.08 h. At 1797633317 L5 control there are 1515 groups at fp32 routing. Two split projections read 1515 × 2 × 768 × 896 B in at least 4072 µs. The activation workers on the first lane finish at 8011 µs. All lanes finish by 8716 µs. The last two TP readiness events for sum are 8589 and 8796 µs, last receive at 8903 µs, local combination 9008 µs. The 16 shared workers need ≥1165 µs for each of W1, W2 and expansion at peak. Observed W1 2100 µs, W2 1350 µs before expansion. A first sum at 3752 vs last W2 at 4963 leaves ≥1.2 ms of early sums unused, but the last sums reach the fabric just in time. Accelerating shared W1 in isolation can at best recover the last 107 µs between sum and receive. Combine lane balancing with earlier shared release before more work on either.
+
+1797633366 at 981fae0e81 passed all timing and replay checks including the corrected suffix replay, 575 s board. Cold time 260.153 s vs 395.859 before the revised expert representation and streaming DSA. Historical 10.66% becomes 10.72% with recurrence. CPU reference completed in 76357.09 s at 22:46, all 512 rows and 262144 logits finite. Last position 1048575 top ID 22296 matched, KL 0.00001961. This is a single-row diagnostic on an older precision profile. Check all scored positions from the last 512 using the BF16 shared projections. Estimate 0.12 h board, 0.03 h for validation.
+
+1797633941 at 95bfbf9bd2 relay failed the nonnegative counter assertion in report_scan. No measurements accepted. The relay sender left two reserved words unwritten. Keep all counter checks and test complete initialization.
+
+22:47 UTC. Release standard worker at 95bfbf9bd2, 1797633960, 63 s on board plus 0.006 h CPU of 0.03 h estimated. All 1920 logits rows exactly equal to 1797631059 with the same fp32 scores, including 512 agent tokens. Local routing plans preserve accuracy in this configuration. Relay counter diagnosis and poison test took 0.016 h. All 19,888 simulated restores wrote the eight-word record completely.
