@@ -483,6 +483,16 @@ class TestDidtRunnerGrading(unittest.TestCase):
             self.assertIn("--skip-reset", check.details)
             self.assertFalse((tt_metal / "logs" / "didt_runner_daily.log").exists())
 
+    def test_the_runner_runs_inside_a_reset_window(self):
+        events = []
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with mock.patch("diag.device_tests.capture", lambda *a: events.append(a)), mock.patch(
+                "diag.device_tests.run_didt_runner", lambda *a: events.append("runner")
+            ):
+                run_tests(Path(tmp), ["didt_runner_daily"], Phase(name="tests"), False, Path(tmp) / "logs")
+        reset = ("reset", "didt_runner_daily")
+        self.assertEqual(events, [(*reset, "-"), "runner", (*reset, "done")])  # the hang guard waits it out
+
     def test_only_known_configs_start(self):
         for name, spec in DIDT_RUNNERS.items():
             with self.subTest(name):

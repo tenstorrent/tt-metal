@@ -745,8 +745,7 @@ def _topology_checks(
     builtin_off: list[str] = []
     builtin_findings: list[str] = []
     half: list[str] = []
-    half_findings: list[str] = []
-    half_cabled = False
+    half_findings: list[dict] = []
     qsfp_lanes: dict[int, dict[int, int]] = {}
     bi_have = bi_total = 0
     for (ptype, pid), lanes in sorted(UBB_ETH_PORTS.items()):
@@ -757,11 +756,15 @@ def _topology_checks(
             if ptype == "QSFP_DD":
                 qsfp_lanes.setdefault(pid, {})[tray] = len(lanes) - len(off)
                 if 0 < len(off) < len(lanes):
-                    half_cabled |= any(_cabled(cabled, tray, asic, ch) for asic, ch in off)
+                    hard = any(_cabled(cabled, tray, asic, ch) for asic, ch in off)
                     have = f"{len(lanes) - len(off)} of {len(lanes)} lanes"
                     half.append(f"{port}: {have} ({lanes_txt} not)")
                     half_findings.append(
-                        f"{port}: only {have} linked ({lanes_txt} not), the cable is there and part of it is dead"
+                        {
+                            "status": FAIL if hard else WARN,
+                            "text": f"{port}: only {have} linked ({lanes_txt} not), the cable is there and part of it "
+                            "is dead",
+                        }
                     )
             else:
                 bi_total += len(lanes)
@@ -798,6 +801,7 @@ def _topology_checks(
     if unnamed:
         counts += f" + {len(unnamed)} on channels with no port name ({_listing(unnamed, 4)})"
 
+    half_cabled = any(f["status"] == FAIL for f in half_findings)
     return [
         Check(
             name=f"{ETH_STATUS}builtin_links",
@@ -828,7 +832,7 @@ def _topology_checks(
             ),
             data={
                 "partial": half,
-                "findings": _findings(FAIL if half_cabled else WARN, half_findings),
+                "findings": half_findings,
             },
             ip="eth",
         ),

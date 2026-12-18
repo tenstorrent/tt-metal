@@ -22,6 +22,7 @@ from typing import Sequence
 
 from .common import emit_result, emit_running, log
 from .galaxy import format_link_end, name_chips
+from .hooks import capture
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase, setup_error
 
 # tt-metal deployment test binary candidate paths relative to repo root.
@@ -618,7 +619,13 @@ def run_tests(
                 details = "--skip-reset: the DIDT runner resets the galaxy before every attempt"
                 phase.add(Check(name=name, status=SKIP, details=details, ip="other"))
                 continue
-            run_didt_runner(name, DIDT_RUNNERS[test], tt_metal, env, phase, dry_run, logs_dir)
+            # The runner resets the galaxy before each attempt, and a chip mid-reset reads all ones: the reset marker
+            # keeps the hang guard from taking those chips off PCIe while it runs.
+            capture("reset", name, "-")
+            try:
+                run_didt_runner(name, DIDT_RUNNERS[test], tt_metal, env, phase, dry_run, logs_dir)
+            finally:
+                capture("reset", name, "done")
             continue
         if test in BENCHES:
             run_bench(test, name, bench, tt_metal, env, phase, dry_run, logs_dir)

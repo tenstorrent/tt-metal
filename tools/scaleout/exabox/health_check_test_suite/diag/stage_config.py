@@ -36,8 +36,8 @@ STAGE_CONFIG_KEYS = (
 
 def _cable_layouts_ok(v) -> bool:
     """cable_layouts: a list of {"name": str, "cables": {port: [[tray, tray], ...]}, optional "ring": [port, ...], optional
-    "confirmed": bool, optional "family": {port: [[tray, tray], ...]} of ports 1-6}."""
-    pair = lambda p: isinstance(p, list) and len(p) == 2 and all(t in (1, 2, 3, 4) for t in p)  # noqa: E731
+    "confirmed": bool, optional "family": {port: [[tray, tray], ...]} of ports 1-6}; each pair lower tray first."""
+    pair = lambda p: p in [[a, b] for a in range(1, 5) for b in range(a + 1, 5)]  # noqa: E731
     cabled = lambda c, ports: isinstance(c, dict) and all(  # noqa: E731
         isinstance(p, str) and p.isdigit() and int(p) in ports and isinstance(ps, list) and all(map(pair, ps))
         for p, ps in c.items()

@@ -362,6 +362,11 @@ class TestFoldPostResetSnapshots(unittest.TestCase):
         self.assertEqual((stable["status"], stable["details"]), (PASS, "3/3 post-reset snapshots matched initial"))
         self.assertNotIn("Fault", "".join(verdict_lines(report)))
 
+    def test_a_link_down_before_and_after_the_resets_is_no_change(self):
+        before = Check(name="eth_links_up", status=WARN, data={"after_reset": FAIL})
+        report = self.fold([before], [Check(name="eth_links_up", status=FAIL)])
+        self.assertEqual(report["phases"]["snapshot"]["checks"][-1]["status"], PASS)
+
     def test_a_chip_lost_on_reset_still_gives_f06(self):
         report = self.fold([Check(name="pcie_enum_count", status=PASS)], [Check(name="pcie_enum_count", status=FAIL)])
         self.assertEqual(report["phases"]["snapshot"]["checks"][-1]["status"], WARN)

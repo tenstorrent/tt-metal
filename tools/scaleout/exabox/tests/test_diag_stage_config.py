@@ -170,6 +170,7 @@ class TestStageConfig(unittest.TestCase):
             '{"busbar_steps": []}',
             '{"end_delay_s": "60"}',
             '{"i2c_lock": 3}',
+            '{"cable_layouts": [{"name": "a", "cables": {"9": [[2, 1]]}}]}',
             '{"busbar_steps": [{"name": "a", "quiet_s": "5", "load": "didt", "load_s": 1}]}',
             '{"busbar_steps": [{"name": "a", "quiet_s": 0, "load": "didt", "load_s": true}]}',
             '{"busbar_steps": [{"name": "a", "quiet_s": 0, "load": ["didt"], "load_s": 1}]}',

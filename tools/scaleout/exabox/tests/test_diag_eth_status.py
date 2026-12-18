@@ -304,6 +304,10 @@ class TestTopology(unittest.TestCase):
         self.assertIn("UBB3 QSFP-DD port 4: 1 of 2 lanes", checks["eth_status_cable_lanes"].details)
         self.assertEqual(checks["eth_status_cable_trays_alike"].status, PASS)
         self.assertIn("not linked alike on every UBB", checks["eth_status_cabling"].details)
+        both = galaxy_rows(drop={(3, 2, 1), (1, 5, 2)})  # QSFP-DD port 4 on UBB3, cabled; port 1 on UBB1, not
+        findings = judge(both, both, cabled=cabled)["eth_status_cable_lanes"].data["findings"]
+        self.assertEqual([(f["status"], f["text"][:22]) for f in findings],
+                         [(WARN, "UBB1 QSFP-DD port 1: o"), (FAIL, "UBB3 QSFP-DD port 4: o")])  # fmt: skip
 
     def test_port_linked_on_some_ubbs_warns(self):
         rows = galaxy_rows(only_on={7: (1, 2, 3)})

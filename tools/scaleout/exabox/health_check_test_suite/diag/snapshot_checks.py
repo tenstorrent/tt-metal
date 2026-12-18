@@ -870,7 +870,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
                     f"down_ports={first['down_ports']}"
                     + ("; read before any reset, judged after one" if before_reset else "")
                 ),
-                data={"failures": eth_link_failures},
+                data={"failures": eth_link_failures, **({"after_reset": FAIL} if before_reset else {})},
                 ip="eth",
                 parts=_parts(f["bdf"] for f in eth_link_failures),
             )

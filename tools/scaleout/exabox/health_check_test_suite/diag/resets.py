@@ -288,7 +288,14 @@ def fold_post_reset_snapshots(report: dict, post_reset_phases: list[tuple[str, P
         # between snapshots without being a status concern. Status
         # changes are the signal — a chip dropping out, GDDR un-training,
         # FW versions going inconsistent — those all flip a check's status.
-        return tuple(sorted((c.get("name", ""), c.get("status", "")) for c in checks if c.get("name", "") in names))
+        # A check softened on the read before any reset (data["after_reset"]) compares as what it is after one.
+        return tuple(
+            sorted(
+                (c.get("name", ""), (c.get("data") or {}).get("after_reset", c.get("status", "")))
+                for c in checks
+                if c.get("name", "") in names
+            )
+        )
 
     # Only checks both snapshots ran are compared: a check the initial
     # snapshot alone ran (e.g. a SKIP for lack of sudo) is not a change; a

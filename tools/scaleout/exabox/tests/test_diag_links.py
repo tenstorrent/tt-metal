@@ -355,9 +355,10 @@ class TestLoadCabling(unittest.TestCase):
         d.write_text(text)
         return d
 
-    def test_the_in_host_connections_of_this_host_are_the_cabled_links(self):
+    def test_the_connections_of_this_host_are_the_cabled_links(self):
         cabled, note = load_cabling(self.fsd(), "box1")
-        self.assertEqual(cabled, frozenset({frozenset({(1, 3, 8), (3, 3, 8)})}))  # the one to another host is off-box
+        # The one to another host is cabled at this host's end only: the ETH stage judges that end, no pair matches it.
+        self.assertEqual(cabled, frozenset({frozenset({(1, 3, 8), (3, 3, 8)}), frozenset({(1, 3, 9)})}))
         self.assertEqual(note, "cabling descriptor fsd.textproto")
 
     def test_no_descriptor_a_host_it_lacks_or_junk_is_none_given_with_a_note(self):

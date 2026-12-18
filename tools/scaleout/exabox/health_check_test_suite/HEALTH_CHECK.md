@@ -453,8 +453,8 @@ the run before any stage (`diag/stage_config.py`):
 - `pair_s`, `sweep_s`: the links stage's seconds per pair test (default 10) and its sweep's cap (default 300, 0 turns
   the sweep off).
 - `cable_layouts`: a list of the QSFP-DD cable layouts a box may have, each `{"name", "cables": {"<port>": [[tray, tray],
-  ...]}, "ring": [<port>, ...], "confirmed": <bool>, "family": {"<port>": [[tray, tray], ...]}}` (ports 9, 10, 13, 14
-  carry the cables the ETH channel checks do not judge; `ring` lists the ports whose cable closes a ring; `family`, optional,
+  ...]}, "ring": [<port>, ...], "confirmed": <bool>, "family": {"<port>": [[tray, tray], ...]}}`, each pair lower tray first
+  (ports 9, 10, 13, 14 carry the cables the ETH channel checks do not judge; `ring` lists the ports whose cable closes a ring; `family`, optional,
   is the ports 1-6 lanes that identify the box family). With it the links stage adds `links_cables`: the layout closest to
   the lanes UMD found, one WARN per absent cable naming both ends by tray, port, ASIC and BDF, FAIL when that port is in
   `ring` (a WARN, not judged, on a layout with `"confirmed": false`: `ring` counts only on a confirmed layout), and

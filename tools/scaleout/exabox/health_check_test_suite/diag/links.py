@@ -65,8 +65,9 @@ NO_DESCRIPTOR = "no cabling descriptor given"
 
 
 def load_cabling(path: Path | None, hostname: str | None = None) -> tuple[frozenset | None, str]:
-    """The in-host links an FSD (factory_system_descriptor.textproto) cables for this host, as (cabled, note): *cabled* is a
-    set of frozenset({(tray, asic, channel), (tray, asic, channel)}), None when there is no usable descriptor, and *note*
+    """The links an FSD (factory_system_descriptor.textproto) cables for this host, as (cabled, note): *cabled* is a set
+    of frozenset({(tray, asic, channel), (tray, asic, channel)}) for an in-host link and of frozenset({(tray, asic,
+    channel)}) for this host's end of a link to another host, None when there is no usable descriptor, and *note*
     says why not. Host ids are the hosts' positions in the descriptor; this host is the one whose hostname (or its first
     label) is *hostname* (default: this machine's). tray_id is the tray 1-4, asic_location 1-8, chan_id the channel."""
     if path is None:
@@ -84,11 +85,12 @@ def load_cabling(path: Path | None, hostname: str | None = None) -> tuple[frozen
         cabled = set()
         for c in as_list(fsd.get("eth_connections", {}).get("connection")):
             ends = [c.get("endpoint_a", {}), c.get("endpoint_b", {})]
-            if all(int(e.get("host_id", 0)) in mine for e in ends):
+            here = [e for e in ends if int(e.get("host_id", 0)) in mine]
+            if here:
                 cabled.add(
                     frozenset(
                         (int(e.get("tray_id", 0)), int(e.get("asic_location", 0)), int(e.get("chan_id", 0)))
-                        for e in ends
+                        for e in here
                     )
                 )
     except Exception as e:  # a descriptor that cannot be read is as good as none: the stage must not die on it
