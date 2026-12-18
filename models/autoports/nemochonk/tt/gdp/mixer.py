@@ -377,6 +377,11 @@ class ProjectionPair:
                     else []
                 )
                 + ([("NEMO_PAIR_X", "1")] if paired else [])
+                + (
+                    [("NEMO_W1_STALLS", "1")]
+                    if paired and share == 2 and self.profile is not None and self.profile.shape[0] == 456
+                    else []
+                )
                 + ([("NEMO_W1_REMOTE", "1")] if cache_xy and name == "block_read" else [])
                 + ([("NEMO_NEIGHBOR_X", str(share))] if share and name == "io" else [])
                 + ([("NEMO_ROTATE_W1", "1")] if rotate and name == "io" else [])

@@ -33,7 +33,20 @@ def report(tape, workers, detail):
             us[96:128, 1:5],  # projection out of the recurrence
             us[48:80, 8:12],  # TP receive plus residual
         ]
-        if len(us) == 416:
+        if len(us) == 456:
+            # Microseconds per physical 128-row panel. UNPACK and BRISC
+            # operate concurrently. Their counter totals are independent.
+            load = raw[416 : 416 + workers, :10].double() / (16 * 1350)
+            for label, sample in (("mean", load.mean(0)), ("max", load.amax(0))):
+                print(
+                    f"rank {rank} W1 stalls {label} first weight/later weight/helper/partner, IO reserve/helper/ready/partner/notify, first X us",
+                    (sample * 100).round().div(100).tolist(),
+                )
+            print(
+                f"rank {rank} W1 per-worker later weight/helper/partner us",
+                (load[:, 1:4] * 10).round().div(10).tolist(),
+            )
+        if len(us) >= 416:
             stamps = us[128 : 128 + 6 * workers].reshape(workers, 6, 16)
             # Report the worker whose last output write landed latest
             # on each panel. The barrier re-synchronizes them afterwards.
@@ -97,7 +110,7 @@ def report(tape, workers, detail):
 
 
 @torch.inference_mode()
-def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=False):
+def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=False, stalls=False):
     folder = Path(os.environ["TT_METAL_HOME"]) / "models/autoports/nemochonk/reference/_local/short"
     gold = torch.load(folder / f"layer_{layer_id:02d}.pt", weights_only=True, mmap=True)
     assert rows >= WINDOW
@@ -116,10 +129,13 @@ def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=Fals
     cache = layer.stage.history, layer.stage.state
     exchange = Exchange(mesh, links=2).reserve(rows)
     tape = None
+    if stalls:
+        assert (mode >> 27) & 3 == 2 and mode & 1048576 and not mode & (1 << 42) and not layer.bfp8
+        profile = True
     if profile:
         assert mode & 65536 and rows == 2048
         tape = ttnn.empty(
-            [416 if mode & 262144 and not layer.bfp8 else 128, 16],
+            [456 if stalls else 416 if mode & 262144 and not layer.bfp8 else 128, 16],
             device=mesh,
             dtype=ttnn.int32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
@@ -193,6 +209,7 @@ def main():
     parser.add_argument("--mode", type=int, nargs="+", default=[251])
     parser.add_argument("--piece-mode", type=int, help="Control mode used for separate smaller replays")
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--stalls", action="store_true", help="Profile additional paired W1 operand waits on T2048")
     parser.add_argument(
         "--precise", action="store_true", help="Enable decode precision for prompt normalization and TP sums"
     )
@@ -210,7 +227,7 @@ def main():
     )
     try:
         for mode in args.mode:
-            check(mesh, ckpt, args.layer, args.rows, mode, args.piece, args.piece_mode, args.profile)
+            check(mesh, ckpt, args.layer, args.rows, mode, args.piece, args.piece_mode, args.profile, args.stalls)
     finally:
         ttnn.close_mesh_device(mesh)
 

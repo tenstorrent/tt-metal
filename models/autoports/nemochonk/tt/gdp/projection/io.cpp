@@ -9,6 +9,14 @@ void kernel_main() {
     Markers stamps;
     stamps.mark(0);
     stamps.clear_totals(13);
+#ifdef NEMO_W1_STALLS
+    for (uint32_t i = 116; i < 121; ++i) {
+        stamps.data[i] = 0;
+    }
+#define W1_TIMER(slot, op) stamps.accumulate(116 + slot, [&]() { op; })
+#else
+#define W1_TIMER(slot, op) op
+#endif
     constexpr uint32_t nominal = get_compile_time_arg_val(0), k_down = get_compile_time_arg_val(1);
     constexpr uint32_t up = get_compile_time_arg_val(2), down = get_compile_time_arg_val(3);
     constexpr uint32_t first = get_compile_time_arg_val(4), stop = get_compile_time_arg_val(5);
@@ -195,23 +203,28 @@ void kernel_main() {
                             // early loads count towards the prior peer barrier.
                             prefetched = false;
                             cb_push_back(cb, 3 * slices);
-                            noc_semaphore_inc(notify, 1);
-                            noc_async_atomic_barrier();
+                            W1_TIMER(4, {
+                                noc_semaphore_inc(notify, 1);
+                                noc_async_atomic_barrier();
+                            });
                             continue;
                         }
 #endif
-                        cb_reserve_back(cb, 3 * slices);
+                        W1_TIMER(0, cb_reserve_back(cb, 3 * slices));
                         const auto dst = get_write_ptr(cb);
 #ifdef NEMO_NEIGHBOR_X
                         const bool from_peer = col || NEMO_NEIGHBOR_X == 2 || (NEMO_NEIGHBOR_X == 3 && block);
                         if (cb == 2 && from_peer) {
                             if (!col) {
-                                noc_semaphore_wait_min(peer_ready, start / 128 * notifications + block / 2 + 1);
+                                W1_TIMER(
+                                    2, noc_semaphore_wait_min(peer_ready, start / 128 * notifications + block / 2 + 1));
                             }
                             constexpr uint32_t bytes = slices * 6144;
                             uint32_t offset = block < 2 ? cache_base : cache_tail + (block / 2 - 1) * bytes;
-                            noc_async_read(get_noc_addr(peer >> 16, peer & 65535, offset), dst, bytes);
-                            noc_async_read_barrier();
+                            W1_TIMER(3, {
+                                noc_async_read(get_noc_addr(peer >> 16, peer & 65535, offset), dst, bytes);
+                                noc_async_read_barrier();
+                            });
                             cb_push_back(cb, 3 * slices);
 #ifdef NEMO_AHEAD_X
                             if (block < 2 && col + columns_per_slice >= up) {
@@ -247,12 +260,14 @@ void kernel_main() {
                             continue;
                         }
 #endif
-                        fetch_x(start, block, dst);
+                        W1_TIMER(1, fetch_x(start, block, dst));
                         cb_push_back(cb, 3 * slices);
 #ifdef NEMO_NEIGHBOR_X
                         if (cb != 2 && (block >= 6 || NEMO_NEIGHBOR_X >= 2)) {
-                            noc_semaphore_inc(notify, 1);
-                            noc_async_atomic_barrier();
+                            W1_TIMER(4, {
+                                noc_semaphore_inc(notify, 1);
+                                noc_async_atomic_barrier();
+                            });
                         }
 #endif
                     }
@@ -282,8 +297,8 @@ void kernel_main() {
                 if (next < rows && *entry_ready >= required && *peer_ready >= next / 128 * notifications) {
                     // The peer has finished all reads of the first slot. Its
                     // owner pops it directly after the final local multiply.
-                    cb_reserve_back(52, 3 * slices);
-                    fetch_x(next, index % 2, cache_base);
+                    W1_TIMER(0, cb_reserve_back(52, 3 * slices));
+                    W1_TIMER(1, fetch_x(next, index % 2, cache_base));
                     prefetched = true;
                 }
 #endif
@@ -525,6 +540,9 @@ void kernel_main() {
     stamps.write(args, index);
 #ifdef NEMO_PANEL_DETAIL
     stamps.write(args, 128 + index * 6, 1, 6);
+#ifdef NEMO_W1_STALLS
+    stamps.write(args, 416 + index, 7, 1);
+#endif
 #endif
 #endif
 }

@@ -190,7 +190,7 @@ def stage(
         cbs.extend((cb(combined, [41], 1, BF16), cb(sg, [42], 1, BF16)))
         lane = metadata.buffer_address()
 
-    scan_detail = profile is not None and profile.shape[0] == 416 and rows == 2048 and panels
+    scan_detail = profile is not None and profile.shape[0] >= 416 and rows == 2048 and panels
     prepare_detail = scan_detail and len(workers) == 32 and groups == 6
     if prepare_detail:
         cbs.append(cb(pg, [51], 1, BF16))
