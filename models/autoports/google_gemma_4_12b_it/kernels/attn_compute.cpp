@@ -213,8 +213,10 @@ void chunk_phase(uint32_t np) {
             cstamp(18);
         }
         uint32_t m_cur = CB_MA, m_prev = CB_MB, l_cur = CB_LA, l_prev = CB_LB, o_cur = CB_OA, o_prev = CB_OB;
+        bool fin_done = false;
         for (uint32_t c = 0; c < nch; ++c) {
             const bool first = c == 0;
+            const bool last = c == nch - 1;
             const bool masked = (first && mfirst) || (c == nch - 1 && mlast);
 #ifdef ATTN_ABLATE_MATH
             if (!first) {  // ablation (timing only): consume the chunk without computing it
@@ -330,10 +332,16 @@ void chunk_phase(uint32_t np) {
             }
             rel_pack(1, l_cur);
             cb_push_back(l_cur, 1);
-            // O_cur = P V + O_prev * corr
+            // O_cur = P V + O_prev * corr; the last chunk packs O straight into the partial rows (FIN)
             cb_wait_front(CB_V, CT);
-            cb_reserve_back(o_cur, HDT);
-            pack_reconfig_data_format(o_cur);
+            static_assert(HDTR % DG == 0, "FIN direct pack: a dest group within one reducer part");
+            if (last) {
+                cb_reserve_back(CB_FIN, HDT + 2 * RPH);
+                pack_reconfig_data_format(CB_FIN);
+            } else {
+                cb_reserve_back(o_cur, HDT);
+                pack_reconfig_data_format(o_cur);
+            }
             for (uint32_t d0 = 0; d0 < HDT; d0 += DG) {
                 acq();
                 if (!first) {
@@ -350,7 +358,40 @@ void chunk_phase(uint32_t np) {
                         matmul_tiles(CB_P, CB_V, j, j * HDT + d0 + d, d);
                     }
                 }
-                rel_pack(DG, o_cur);
+                if (last) {
+                    rel_pack(DG, CB_FIN, (d0 / HDTR) * (HDTR + 2) + d0 % HDTR, true);
+                } else {
+                    rel_pack(DG, o_cur);
+                }
+            }
+            if (last) {
+                // l, m of this piece after each O part
+                cb_wait_front(l_cur, 1);
+                reconfig_data_format_srca(l_cur);
+                copy_init(l_cur);
+                acq();
+                copy_tile(l_cur, 0, 0);
+                copy_tile(m_cur, 0, 1);
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t part = 0; part < RPH; ++part) {
+                    pack_tile<true>(0, CB_FIN, part * (HDTR + 2) + HDTR);
+                    pack_tile<true>(1, CB_FIN, part * (HDTR + 2) + HDTR + 1);
+                }
+                tile_regs_release();
+                cb_push_back(CB_FIN, HDT + 2 * RPH);
+                cb_pop_front(CB_V, CT);
+                cb_pop_front(CB_P, KB);
+                cb_pop_front(l_cur, 1);
+                cb_pop_front(m_cur, 1);
+                if (!first) {
+                    cb_pop_front(o_prev, HDT);
+                    cb_pop_front(m_prev, 1);
+                    cb_pop_front(l_prev, 1);
+                    cb_pop_front(CB_CORR, 1);
+                }
+                fin_done = true;
+                break;
             }
             cb_push_back(o_cur, HDT);
             if (pi == 0 && c == 0) {
@@ -379,6 +420,12 @@ void chunk_phase(uint32_t np) {
             cb_wait_front(l_prev, 1);
         }
         // partial -> row-major rows [O part 0 | l | m | O part 1 | l | m | ...] (one row segment per reducer)
+        if (fin_done) {
+            cb_pop_front(CB_Q, HDT);
+            compute_kernel_lib::untilize<HDT + 2 * RPH, CB_FIN, CB_ORM>(1);
+            cstamp(22);
+            continue;
+        }
         cb_reserve_back(CB_FIN, HDT + 2 * RPH);
         pack_reconfig_data_format(CB_FIN);
         for (uint32_t part = 0; part < RPH; ++part) {

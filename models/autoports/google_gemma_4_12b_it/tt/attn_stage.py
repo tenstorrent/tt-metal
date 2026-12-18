@@ -70,7 +70,21 @@ CB_OSTG = 43
 CB_NEG = 44
 RA_COUNT = 53
 N_XY = 90  # common runtime args: xy of the chunk cores, then the plan weights
-READ_WEIGHTS = {}  # "x,y" -> relative K/V read rate (empty: even split)
+# per-core K/V read weights (rows y = 0..9, columns x = 1..6, 8..10): calibrated on full-layer B=16 32K with the
+# NOC1 reader on rows 0-2 (tests/test_attn_stage.py ATTN_GRID=1 + rate = chunks / reader time, 3 undamped passes)
+_RW = [
+    [1.569, 1.555, 1.552, 1.522, 1.292, 0.787, 0.774, 0.516, 0.519],
+    [1.568, 1.565, 1.554, 1.530, 1.301, 0.796, 0.761, 0.518, 0.516],
+    [1.568, 1.570, 1.552, 1.519, 1.288, 0.789, 0.780, 0.519, 0.516],
+    [0.313, 0.296, 0.307, 0.339, 0.369, 0.433, 0.467, 0.603, 0.776],
+    [0.294, 0.294, 0.303, 0.317, 0.341, 0.367, 0.392, 0.502, 0.708],
+    [0.319, 0.309, 0.322, 0.368, 0.435, 0.499, 0.561, 0.799, 1.120],
+    [0.375, 0.361, 0.400, 0.489, 0.640, 0.794, 0.918, 1.419, 1.512],
+    [1.359, 1.016, 1.074, 1.362, 1.534, 1.534, 1.564, 1.562, 1.547],
+    [1.576, 1.567, 1.558, 1.558, 1.558, 1.562, 1.556, 1.561, 1.548],
+    [1.576, 1.566, 1.564, 1.561, 1.559, 1.564, 1.562, 1.559, 1.537],
+]
+READ_WEIGHTS = {f"{x},{y}": _RW[y][i] for y in range(10) for i, x in enumerate((1, 2, 3, 4, 5, 6, 8, 9, 10))}
 HK_NONE, HK_Q, HK_K, HK_V, HK_KV = range(5)
 NONE = 0xFFFFFFFF
 SEM_QKV, SEM_H, SEM_HUB, SEM_PART, SEM_OUT = 8, 9, 10, 11, 12
@@ -116,6 +130,35 @@ def _l1_rm(dev, cores, shard_hw, dtype=ttnn.bfloat16):
     tdt = {ttnn.float32: torch.float32, ttnn.uint32: torch.int32}.get(dtype, torch.bfloat16)
     t = torch.zeros(h * len(cores), w, dtype=tdt)
     return ttnn.from_torch(t, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=mc)
+
+
+def rect_crs(cores):
+    """CoreRangeSet of the given cores as few rectangles: the dispatcher sends kernel binaries, CB configs and
+    semaphores once per range, so one range per core made every program switch (sliding <-> full) re-send them
+    ~90 times."""
+    pts = {(c.x, c.y) for c in cores}
+    runs = {}  # x -> list of (y0, y1) runs
+    for x in sorted({x for x, _ in pts}):
+        ys = sorted(y for xx, y in pts if xx == x)
+        r = []
+        for y in ys:
+            if r and y == r[-1][1] + 1:
+                r[-1][1] = y
+            else:
+                r.append([y, y])
+        runs[x] = [tuple(v) for v in r]
+    rects = []  # merge equal runs of adjacent columns
+    for x in sorted(runs):
+        for y0, y1 in runs[x]:
+            for rc in rects:
+                if rc[2] == x - 1 and rc[1] == y0 and rc[3] == y1:
+                    rc[2] = x
+                    break
+            else:
+                rects.append([x, y0, x, y1])
+    return ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1)) for x0, y0, x1, y1 in rects]
+    )
 
 
 def full_q_only_skip(full):
@@ -181,7 +224,7 @@ class AttnStage:
         swap = os.environ.get("ATTN_NOC_SWAP") == "1"
         self.rd_noc = ttnn.NOC.NOC_1 if swap else ttnn.NOC.NOC_0
         self.wr_noc = ttnn.NOC.NOC_0 if swap else ttnn.NOC.NOC_1
-        self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in self.cores])
+        self.crs = rect_crs(self.cores)
         self.rects = _rects(dev, self.cores)
         assert len(self.rects) <= 4
         self.col_cores = [ttnn.CoreCoord(x, y) for x in mcols for y in range(g.y)]
@@ -194,7 +237,7 @@ class AttnStage:
         for f in frees:
             self.out_cores += f[: self.out_per_col]
         assert len(self.out_cores) <= 8
-        self.out_crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in self.out_cores])
+        self.out_crs = rect_crs(self.out_cores)
         AttnStage.last = self  # profiling hook (tests/attn_chain_probe.py)
         self.out_dbg = None  # test-only stamps on the output cores (allocated by build_stage(dbg=True))
         self.xy = [_xy(dev, c) for c in self.cores]
@@ -461,7 +504,8 @@ class AttnStage:
         fid = fidelity or getattr(ttnn.MathFidelity, os.environ.get("ATTN_FIDELITY", "HiFi4"))
         approx = os.environ.get("ATTN_APPROX") == "1"
         # cores whose reader uses the other NOC (and writer the reader's): rows listed in ATTN_NOC1_ROWS
-        swap_rows = {int(v) for v in os.environ.get("ATTN_NOC1_ROWS", "").split(",") if v != ""}
+        # (default rows 0-2: measured B=16 32K full 1918 -> 1430 us, with the read weights 1285 us)
+        swap_rows = {int(v) for v in os.environ.get("ATTN_NOC1_ROWS", "0,1,2").split(",") if v != ""}
         swap = [self.cores[i].y in swap_rows for i in range(self.N)]
         other = {ttnn.NOC.NOC_0: ttnn.NOC.NOC_1, ttnn.NOC.NOC_1: ttnn.NOC.NOC_0}
         kernels = []
@@ -469,7 +513,7 @@ class AttnStage:
             idx = [i for i in range(self.N) if role[i] == r and swap[i] == sw]
             if not idx:
                 continue
-            rcrs = ttnn.CoreRangeSet([ttnn.CoreRange(self.cores[i], self.cores[i]) for i in idx])
+            rcrs = rect_crs([self.cores[i] for i in idx])
             args = ttnn.RuntimeArgs()
             for i in idx:
                 args[self.cores[i].x][self.cores[i].y] = per_core[i]
@@ -546,7 +590,7 @@ class AttnStage:
                 ttnn.KernelDescriptor(
                     kernel_source=src("attn_out.cpp"),
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                    core_ranges=ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in sel]),
+                    core_ranges=rect_crs(sel),
                     runtime_args=oargs,
                     config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=noc),
                 )
@@ -555,12 +599,8 @@ class AttnStage:
         KVD = int(os.environ.get("ATTN_KVDEPTH", "3"))
         assert KVD <= KVD_MAX and KB * HDT * KV_TILE <= KV_CHUNK
         # CBs used only by one role sit on that role's cores (cores of different roles reuse the same L1)
-        hcrs = ttnn.CoreRangeSet(
-            [ttnn.CoreRange(self.cores[i], self.cores[i]) for i in range(self.N) if role[i] == "H"]
-        )
-        rcrs = ttnn.CoreRangeSet(
-            [ttnn.CoreRange(self.cores[i], self.cores[i]) for i in range(self.N) if role[i] == "R"]
-        )
+        hcrs = rect_crs([self.cores[i] for i in range(self.N) if role[i] == "H"])
+        rcrs = rect_crs([self.cores[i] for i in range(self.N) if role[i] == "R"])
         CT = KB * HDT
         W = HDTR + 2  # reducer stack tiles per 32-slot block
         WF = HDT + 2 * RPH  # finalized partial (all reducer segments)
