@@ -51,7 +51,10 @@ std::pair<Tensor, LayoutPtr> prepare_weight_dies(
 // an existing DRAM WIDTH_SHARDED (tt-metal's DRAM-sharded) or DRAM-interleaved (Nt % 8 == 0) weight, read in place
 // sparse (SPM2): sparse_matmul's experts [1, E, K, N]: also L1-sharded in any layout (read tile by tile through the
 // TensorAccessor, as tt-metal's sparse in1 reader; not the NWT-3 in-place batched layout matmul refuses)
+// natural (GCL4 F22): a DRAM-interleaved weight is read tile by tile in natural column order even at Nt % 8 == 0 (no
+// strips, no output permutation): tt-metal's fuse_swiglu gate / up tile pairs stay adjacent columns
 LayoutPtr wrap_weight(
-    const Tensor& t, ttnn::experimental::prim::automatmul::Fidelity fid, bool transposed = false, bool sparse = false);
+    const Tensor& t, ttnn::experimental::prim::automatmul::Fidelity fid, bool transposed = false, bool sparse = false,
+    bool natural = false);
 
 }  // namespace ttnn::experimental::automatmul
