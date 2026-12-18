@@ -102,7 +102,8 @@ enum : uint32_t {
     A_ALLR = 44,   // whole grid rect
     A_CT = 49,     // 109 x (x | y << 16): noc coordinates of cores 0..108
     A_DBGA = 158,  // debug: L1 dump of attention-core CBs (0 = off)
-    A_END = 159,
+    A_ADV = 159,   // 1: hub advances pos[u] (u < B) after all attention cores have read it (last QSA layer)
+    A_END = 160,
 };
 #define CA(i) get_common_arg_val<uint32_t>(i)
 #if defined(DM)
@@ -1231,6 +1232,19 @@ void kernel_main() {
             for (uint32_t t = 0; t < 64; t++) {
                 noc_async_write(a + t * 2048, g.get_noc_addr(t), 2048);
             }
+        }
+        if (CA(A_ADV)) {
+            // every attention core of a valid user has read pos (its leader finished after all its partials);
+            // scratch: hub cb_ssr (HC mix reduction buffer, idle by now)
+            const InterleavedAddrGen<true> gp{.bank_base_address = CA(A_POS), .page_size = 128};
+            const uint32_t pb = get_write_ptr(cb_ssr);
+            noc_async_read(gp.get_noc_addr(0), pb, 128);
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+            for (uint32_t u = 0; u < B; u++) {
+                p32(pb)[u] = p32(pb)[u] + 1;
+            }
+            noc_async_write(pb, gp.get_noc_addr(0), 128);
         }
         stamp<cb_ts>(4);
         wait_sem(s_g, 64);

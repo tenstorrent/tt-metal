@@ -1,0 +1,513 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Fused QSA decode layer, attention half (kernels/qsa_layer.cpp): roles, bank-packed weights, program builder.
+
+QsaAttnLayer(shared, L, li, B, hin, hout, state) builds the two parity programs of QSA layer li; run(par) launches
+one. Design, data flow and the per-step device tensors: docs/QSA_LAYER.md.
+"""
+import os
+
+import torch
+from tt.fused.common import LayoutAlloc, core, crs, f32_bits
+from tt.fused.gdn_layer import PACK_CACHE
+from tt.fused.pack import balanced_banks, pack_blobs, tiles_of
+from ttnn._ttnn.program_spec import KernelBuildOptLevel as OptLevel
+
+import ttnn
+from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (
+    PerCoreRuntimeArgsDescriptor,
+    UnifiedCompileTimeCoreDescriptor,
+    UnifiedKernelDescriptor,
+)
+
+KSRC = "models/autoports/qwen_qwen4_35b_a3b/kernels/qsa_layer.cpp"
+EPS = 1e-6
+HC = list(range(64))
+LEAD = list(range(0, 64, 8))
+HUB = 109
+NPROJ = 56
+PROJ = list(range(NPROJ))
+ATT0, NATT = 66, 43
+ATT = list(range(ATT0, ATT0 + NATT))
+HCR = list(range(66))  # rectangle (0,0)-(10,5)
+XFR = list(range(66))  # rectangle (0,0)-(10,5)
+ATR = list(range(66, 110))  # rectangle (0,6)-(10,9), includes the hub
+BLOCK = 64
+TOPK = 512
+ROPE_THETA = 1e7
+DUMP_N = 208  # tiles per attention core in the debug dump (kernel att_dump)
+
+
+def dev(t, md, fmt=ttnn.bfloat16, shard=False, layout=ttnn.TILE_LAYOUT):
+    mapper = ttnn.ShardTensorToMesh(md, dim=0) if shard else ttnn.ReplicateTensorToMesh(md)
+    x = ttnn.from_torch(t, dtype=fmt, layout=layout, mesh_mapper=mapper)
+    return ttnn.to_device(x, md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+
+def qsa_consts():
+    """[32, 160] bf16 constant tiles: E0 (ones col 0), fold F, all ones, SUM4 (row 0 cols 0..3), MEAN4."""
+    t = torch.zeros(5, 32, 32)
+    t[0, :, 0] = 1
+    for i in range(8):
+        for k in range(4):
+            t[1, i, 8 * k + i] = 1
+    t[2] = 1
+    t[3, 0, :4] = 1
+    t[4, 0, :4] = 0.25
+    return torch.cat(list(t), 1)
+
+
+def rope_table(maxpos):
+    """[maxpos, 64] fp32: cos (32) | sin (32) of the 64 rotated dims (NeoX halves), theta 1e7, from float64."""
+    inv = 1.0 / (ROPE_THETA ** (torch.arange(0, 64, 2, dtype=torch.float64) / 64))
+    f = torch.arange(maxpos, dtype=torch.float64)[:, None] * inv[None]
+    return torch.cat([f.cos(), f.sin()], 1).float()
+
+
+def norm_weights(L, li):
+    """[32, 768] bf16 row 0: 1 + w of q_norm (256) | k_norm (256) | indexer q_layernorm (128) | k_layernorm (128)."""
+    pf = f"layers.{li}.self_attn."
+    r = lambda n: L.raw(pf + n).float()  # noqa: E731
+    w = torch.zeros(32, 768)
+    w[0] = torch.cat(
+        [
+            1 + r("q_norm.weight"),
+            1 + r("k_norm.weight"),
+            1 + r("indexer.q_layernorm.weight"),
+            1 + r("indexer.k_layernorm.weight"),
+        ]
+    )
+    return w
+
+
+def _packed_host(L, li, md):
+    """HC blob (wd | wu per HC core, replicated), projection blob (core p: N tiles p, p + 56, p + 112), out-proj
+    blob (column tile j of o_proj^T per HC core), per chip. Returns host tensors and first pages per core."""
+    pa = f"layers.{li}.attn_hyper_connection."
+    wdT = torch.zeros(8192, 288)
+    wdT[:, :256] = L.raw(pa + "input_mix_weight_down.weight").float().T
+    wdT[:, 256:260] = L.raw(pa + "block_inject_weight.weight").float().T
+    td = tiles_of(wdT)
+    tu = tiles_of(L.raw(pa + "input_mix_weight_up.weight").float().T.contiguous())
+    hb = []
+    for j in HC:
+        a = [td[s * 64 + j, n] for s in range(4) for n in range(9)]
+        b = [tu[k, s * 64 + j] for s in range(4) for k in range(8)]
+        hb.append(torch.stack(a + b))
+    hw, p_hw = pack_blobs(hb, balanced_banks([x.shape[0] for x in hb]))
+    pf = f"layers.{li}.self_attn."
+    wq, wk, wv = (L.raw(pf + n + "_proj.weight").float() for n in ("q", "k", "v"))
+    wi = L.raw(pf + "indexer.index_qk_proj.weight").float()
+    wout = L.raw(pf + "o_proj.weight").float()
+    wps, wos = [], []
+    for ch in range(2):
+        wch = torch.cat(
+            [wq[4096 * ch : 4096 * ch + 4096], wk[256 * ch : 256 * ch + 256], wv[256 * ch : 256 * ch + 256], wi], 0
+        )
+        tp = tiles_of(wch.T.contiguous())  # [64, 164]
+        pb = [torch.cat([tp[:, n] for n in range(p, 164, NPROJ)]) for p in PROJ]
+        if ch == 0:
+            bk_p = balanced_banks([x.shape[0] for x in pb])
+        wp, p_wp = pack_blobs(pb, bk_p)
+        to = tiles_of(wout[:, 2048 * ch : 2048 * ch + 2048].T.contiguous())  # [64, 64]
+        ob = [to[:, j] for j in HC]
+        if ch == 0:
+            bk_o = balanced_banks([x.shape[0] for x in ob])
+        wo, p_wo = pack_blobs(ob, bk_o)
+        wps.append(wp)
+        wos.append(wo)
+    f8, TL = ttnn.bfloat8_b, ttnn.TILE_LAYOUT
+    t = dict(
+        hw=ttnn.from_torch(hw, dtype=f8, layout=TL, mesh_mapper=ttnn.ReplicateTensorToMesh(md)),
+        wp=ttnn.from_torch(torch.cat(wps), dtype=f8, layout=TL, mesh_mapper=ttnn.ShardTensorToMesh(md, dim=0)),
+        wo=ttnn.from_torch(torch.cat(wos), dtype=f8, layout=TL, mesh_mapper=ttnn.ShardTensorToMesh(md, dim=0)),
+    )
+    return t, dict(hw=p_hw, wp=p_wp, wo=p_wo)
+
+
+_PACKED_MEMO = {}
+
+
+def packed_weights(L, li, md):
+    """Device tensors {hw, wp, wo} and first pages per core (disk cache under PACK_CACHE)."""
+    k = (id(md), li)
+    if k in _PACKED_MEMO:
+        return _PACKED_MEMO[k]
+    keys = {n: os.path.join(PACK_CACHE, f"L{li}.qsa_attn1.{n}.tensorbin") for n in ("hw", "wp", "wo")}
+    pm = os.path.join(PACK_CACHE, f"L{li}.qsa_attn1.meta.pt")
+    if all(os.path.exists(p) for p in keys.values()) and os.path.exists(pm):
+        hosts, meta = {n: ttnn.load_tensor(p) for n, p in keys.items()}, torch.load(pm)
+    else:
+        hosts, meta = _packed_host(L, li, md)
+        os.makedirs(PACK_CACHE, exist_ok=True)
+        for n, p in keys.items():
+            ttnn.dump_tensor(p + ".tmp.tensorbin", hosts[n])
+            os.replace(p + ".tmp.tensorbin", p)
+        torch.save(meta, pm)
+    out = {n: ttnn.to_device(h, md, memory_config=ttnn.DRAM_MEMORY_CONFIG) for n, h in hosts.items()}
+    _PACKED_MEMO[k] = (out, meta)
+    return out, meta
+
+
+def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
+    """One parity program (par selects the all-reduce slot/semaphore). Returns (MeshProgramDescriptor, LayoutAlloc,
+    leader cores)."""
+    la = LayoutAlloc()
+    hcp = HC + [HUB]
+    leaders = [ATT0 + u * G + G - 1 for u in range(B)]
+    NT = (G + 3) // 4
+    # DM scratch of attention cores (bytes, 64-aligned sub-buffers)
+    doff, o = {}, 0
+    for name, n in [
+        ("pos", 256),
+        ("rope", 512),
+        ("res", 64),
+        ("flag", 64),
+        ("vk", 1536),
+        ("rawrow", 1024),
+        ("hist", 8192),
+        ("keys", keys_tiles * 4096),
+        ("pt", ptw),
+        ("rmw", 8 * 2048),
+    ]:
+        doff[name] = o
+        o += (n + 63) // 64 * 64
+    dm_tiles = (o + 2047) // 2048
+    xoff, o = {}, NT * 9 * 2048
+    for name, n in [("mb", G * 1088), ("mg", G * 512)]:
+        xoff[name] = o
+        o += (n + 63) // 64 * 64
+    xo_tiles = (o + 2047) // 2048
+    for name, fmt, n, cores in [
+        ("xf", "bf16", 64, XFR + [HUB]),
+        ("of", "bf16", 64, HCR + [HUB]),
+        ("r", "bf16", 4, HCR + [HUB]),
+        ("h", "bf16", 8, HCR + [HUB]),
+        ("inj", "bf16", 4, HCR + [HUB]),
+        ("hcst", "bf16", 12, hcp),
+        ("x", "fp32", 4, HC),
+        ("xe", "fp32", 4, HC),
+        ("nw", "bf16", 4, HC),
+        ("wd", "bfp8", 36, HC),
+        ("wu", "bfp8", 32, HC),
+        ("sq", "fp32", 4, HC),
+        ("ss", "fp32", 1, HC),
+        ("xn", "bf16", 4, HC),
+        ("dp", "fp32", 9, HC),
+        ("g", "bf16", 4, HC),
+        ("bin", "bf16", 1, HC),
+        ("tmp", "bf16", 4, HC),
+        ("wo", "bfp8", 64, HC),
+        ("yp", "bf16", 1, HC),
+        ("rr", "bf16", 1, HC),
+        ("ys", "fp32", 1, HC),
+        ("hn", "fp32", 4, HC),
+        ("ssr", "fp32", 8, LEAD + [HUB]),
+        ("dpr", "fp32", 72, LEAD + [HUB]),
+        ("ssl", "fp32", 1, LEAD),
+        ("dl", "fp32", 9, LEAD),
+        ("hs", "fp32", 16, [HUB]),
+        ("gg", "bf16", 64, [HUB]),
+        ("wp", "bfp8", 192, PROJ),
+        ("po", "fp32", 3, PROJ),
+        # attention
+        ("dm", "bf16", dm_tiles, ATT),
+        ("qc", "bf16", 5, ATT),
+        ("anw", "bf16", 24, ATT),
+        ("cs", "fp32", 8, ATT),
+        ("ctl", "bf16", 2, ATT),
+        ("gq", "fp32", 28, ATT),
+        ("raw4", "bf16", 4, ATT),
+        ("kn", "bf16", 8, ATT),
+        ("ct", "fp32", 4, ATT),
+        ("cn", "bf16", 4, ATT),
+        ("asq", "fp32", 12, ATT),
+        ("w2", "fp32", 1, ATT),
+        ("atmp", "fp32", 16, ATT),
+        ("q", "fp32", 8, ATT),
+        ("iq", "fp32", 4, ATT),
+        ("c", "bf16", 32, ATT),
+        ("w1", "fp32", 1, ATT),
+        ("sc", "fp32", 4, ATT),
+        ("k", "bf16", 24, ATT),
+        ("b", "bf16", 3, ATT),
+        ("v", "bf16", 24, ATT),
+        ("p", "fp32", 1, ATT),
+        ("al", "fp32", 1, ATT),
+        ("m", "fp32", 2, ATT),
+        ("l", "fp32", 2, ATT),
+        ("o", "fp32", 16, ATT),
+        ("mloc", "fp32", 1, ATT),
+        ("M", "fp32", 1, ATT),
+        ("ob", "bf16", 9, ATT),
+        ("xo", "bf16", xo_tiles, leaders),
+        ("out", "bf16", 8, ATT),
+    ]:
+        la.add(name, fmt, n, cores)
+    print(f"CB ids {len(la.ids)}, peak L1 for CBs {la.peak_kb():.1f} KB (att core {la.top[ATT0]/1024:.1f} KB)")
+    la.check_l1(md, [t["rb"].buffer_address()] + list(t["gsem_addr"]), "qsa_layer")
+    sems = dict(
+        sem_ss=0,
+        sem_dp=1,
+        sem_r=2,
+        sem_h=3,
+        sem_xf=4,
+        sem_of=5,
+        sem_g=6,
+        sem_xg=7,
+        sem_wr=8,
+        sem_go=9,
+        sem_pj=10,
+        sem_of2=11,
+        sem_pr=12,
+        sem_ld=13,
+        sem_cr=14,
+        sem_fpt=0,  # attention cores only (ids reused on disjoint cores)
+        sem_ftail=1,
+        sem_fsel=2,
+    )
+    named = (
+        la.named_args()
+        + list(sems.items())
+        + [(f"doff_{k}", v) for k, v in doff.items()]
+        + [(f"xoff_{k}", v) for k, v in xoff.items()]
+    )
+    allc = list(range(110))
+    cores = crs([core(i) for i in allc])
+
+    def noc(i):
+        return md.worker_core_from_logical_core(core(i))
+
+    r0, r1 = noc(0), noc(65)
+    x0, x1 = noc(0), noc(65)
+    a0, a1 = noc(66), noc(109)
+    g0, g1 = noc(0), noc(109)
+    hub = noc(HUB)
+    common = [t[k].buffer_address() for k in ("hin", "cst", "hnw", "hwd", "wp", "wo", "hout", "dbgx", "dbgo", "ts")]
+    common += [B, t["rb"].buffer_address() + 2048 * par, t["gsem_addr"][par]]
+    common += [t[k].buffer_address() for k in ("pos", "pt", "kc", "vc", "cc", "raw", "rope", "qc", "nw")]
+    dbga = lambda k: t[k].buffer_address() if t.get(k) is not None else 0  # noqa: E731
+    common += [G, ptw, dbga("dbgs"), dbga("dbgt"), t.get("dbgsw", 0)]
+    assert len(common) == 27
+    common += [r0.x, r0.y, r1.x, r1.y, len(HCR), x0.x, x0.y, x1.x, x1.y, len(XFR), hub.x, hub.y]
+    common += [a0.x, a0.y, a1.x, a1.y, len(ATR), g0.x, g0.y, g1.x, g1.y, 110]
+    assert len(common) == 49
+    for i in range(109):
+        c = noc(i)
+        common.append(c.x | (c.y << 16))
+    assert len(common) == 158
+    common.append(t["dbga"].buffer_address() if t.get("dbga") is not None else 0)
+    common.append(adv)
+    assert len(common) == 160
+    rt = []
+    for i in allc:
+        lead = noc((i // 8) * 8) if i < 64 else noc(0)
+        rt.append(
+            (
+                core(i),
+                [
+                    i,
+                    lead.x,
+                    lead.y,
+                    p0["hw"][i] if i in HC else 0,
+                    p0["wp"][i] if i in PROJ else 0,
+                    p0["wo"][i] if i in HC else 0,
+                ],
+            )
+        )
+    trt = [(core(i), [i]) for i in allc]
+    cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+    )
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    modes[la.ids["xe"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cfg.unpack_to_dest_mode = modes
+    roles = [
+        UnifiedCompileTimeCoreDescriptor("is_hc", crs([core(i) for i in HC]), 1, 0),
+        UnifiedCompileTimeCoreDescriptor("is_leader", crs([core(i) for i in LEAD]), 1, 0),
+        UnifiedCompileTimeCoreDescriptor("is_hub", crs([core(HUB)]), 1, 0),
+        UnifiedCompileTimeCoreDescriptor("is_proj", crs([core(i) for i in PROJ]), 1, 0),
+        UnifiedCompileTimeCoreDescriptor("is_att", crs([core(i) for i in ATT]), 1, 0),
+    ]
+    mpd = ttnn.MeshProgramDescriptor()
+    for col in range(2):
+        coord, other = ttnn.MeshCoordinate(0, col), ttnn.MeshCoordinate(0, 1 - col)
+        ukd = UnifiedKernelDescriptor(
+            kernel_source=KSRC,
+            core_ranges=cores,
+            ncrisc_named_compile_time_args=named,
+            brisc_named_compile_time_args=named,
+            trisc_named_compile_time_args=named,
+            ncrisc_common_runtime_args=common,
+            brisc_common_runtime_args=common,
+            trisc_common_runtime_args=[f32_bits(EPS), B],
+            trisc_compute_config=cfg,
+            unified_compile_time_core_descriptors=roles,
+            per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
+                ncrisc_args=rt, brisc_args=rt, trisc_args=trt
+            ),
+            noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC,
+        )
+        kr = ukd.get_kernel_descriptors()
+        nohub = [i for i in allc if i != HUB]
+        sem_cores = dict(
+            sem_ss=LEAD + [HUB],
+            sem_dp=LEAD + [HUB],
+            sem_r=HCR,
+            sem_h=HCR,
+            sem_xf=XFR,
+            sem_of=HCR,
+            sem_g=[HUB],
+            sem_xg=[HUB],
+            sem_wr=[HUB],
+            sem_go=nohub,
+            sem_pj=[HUB],
+            sem_of2=[HUB],
+            sem_pr=ATT,
+            sem_ld=ATT,
+            sem_cr=ATT,
+            sem_fpt=ATT,
+            sem_ftail=ATT,
+            sem_fsel=ATT,
+        )
+        sem_d = [
+            ttnn.SemaphoreDescriptor(id=i, core_ranges=crs([core(c) for c in sem_cores[k]]), initial_value=0)
+            for k, i in sems.items()
+        ]
+        # attention cores' code (5 RISCs) exceeds the 70 KB kernel config buffer at the defaults (DM O2, compute O3):
+        # DM kernels at Os, compute at O2 (LLK does not build at Os: immediates must be compile-time constants)
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=k.kernel_source,
+                source_type=k.source_type,
+                core_ranges=k.core_ranges,
+                compile_time_args=k.compile_time_args,
+                named_compile_time_args=k.named_compile_time_args,
+                defines=list(k.defines) + [("QSA_OPT", "2")],  # opt_level is not in the JIT hash
+                runtime_args=k.runtime_args,
+                common_runtime_args=k.common_runtime_args,
+                opt_level=OptLevel.O2 if isinstance(k.config, ttnn.ComputeConfigDescriptor) else OptLevel.Os,
+                config=k.config,
+            )
+            for k in kr.kernels
+        ]
+        prog = ttnn.ProgramDescriptor(kernels=kernels, cbs=la.descs, semaphores=sem_d)
+        g = kr.get_group_by_arg("is_hub", 1)
+        src, dst = md.get_fabric_node_id(coord), md.get_fabric_node_id(other)
+        hc_ = core(HUB)
+        for kidx, link in ((g.ncrisc_kernel_index, 0), (g.brisc_kernel_index, 1)):
+            args = prog.kernels[kidx].runtime_args[hc_.x][hc_.y]
+            args.extend([int(dst.mesh_id), int(dst.chip_id)])
+            args.extend(ttnn.setup_fabric_connection(md, src, dst, link, prog, hc_))
+        mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+    return mpd, la, leaders
+
+
+def qsa_step_tensors(state, md, B):
+    """Per-step device tensors shared by all QSA layers (created once, attached to the Qwen4State):
+    state.qsa_pos      [1, 32] int32 ROW_MAJOR: position of the token each user decodes this step (advanced on device
+                       by the last QSA layer of the step when advance=True)
+    state.qsa_pt       [32, MB] int32 ROW_MAJOR: device copy of state.page_table (MB = max_blocks rounded up to 16)
+    state.qsa_rope     [MB * 64, 64] fp32 ROW_MAJOR rope table
+    state.qsa_qc       [32, 160] bf16 TILE constant tiles
+    state.idx_rawbuf[li] [32, 512] bf16 ROW_MAJOR: raw indexer keys of the incomplete 4-token group (slot pos % 4)"""
+    if getattr(state, "qsa_pos", None) is not None:
+        return
+    import numpy as np
+
+    pt = np.asarray(state.page_table, dtype=np.int32)
+    MB = (pt.shape[1] + 15) // 16 * 16
+    ptp = torch.zeros(32, MB, dtype=torch.int32)
+    ptp[:, : pt.shape[1]] = torch.from_numpy(pt)
+    RM = ttnn.ROW_MAJOR_LAYOUT
+    state.qsa_MB = MB
+    state.qsa_pos = dev(torch.zeros(1, 32, dtype=torch.int32), md, ttnn.int32, layout=RM)
+    state.qsa_pt = dev(ptp, md, ttnn.int32, layout=RM)
+    state.qsa_rope = dev(rope_table(MB * BLOCK), md, ttnn.float32, layout=RM)
+    state.qsa_qc = dev(qsa_consts(), md)
+    if not hasattr(state, "idx_rawbuf"):
+        state.idx_rawbuf = {}
+
+
+class QsaAttnLayer:
+    """Attention half of QSA layer li. hin/hout: [32, 8192] fp32 per chip (sharded [64, 8192]). Caches from the
+    Qwen4State: k[li], v[li] [num_blocks, 1, 64, 256] bf16 (per chip: local kv head), idx_comp[li]
+    [num_blocks, 1, 16, 128] bf16 (replicated); idx_rawbuf[li] [32, 512] bf16 ROW_MAJOR (created here if absent).
+    advance=True on the last QSA layer of a step: the program increments qsa_pos[u] (u < B) after use."""
+
+    def __init__(self, shared, L, li, B, hin, hout, state, advance=False, debug=None):
+        md = shared.md
+        self.md, self.B, self.li = md, B, li
+        from tt.weights import load_hc
+
+        qsa_step_tensors(state, md, B)
+        if li not in state.idx_rawbuf:
+            state.idx_rawbuf[li] = dev(torch.zeros(32, 512), md, layout=ttnn.ROW_MAJOR_LAYOUT)
+        hcw = load_hc(L, f"layers.{li}.attn_hyper_connection.", f"L{li}.attn_hc")
+        pw, p0 = packed_weights(L, li, md)
+        G = NATT // B
+        MB = state.qsa_MB
+        max_own = (MB + G - 1) // G
+        keys_tiles = max(1, (max_own * 64 + 4095) // 4096)
+        t = dict(
+            hin=hin,
+            cst=shared.cst,
+            hnw=hcw.nw,
+            hwd=pw["hw"],
+            wp=pw["wp"],
+            wo=pw["wo"],
+            hout=hout,
+            dbgx=shared.dbgx,
+            dbgo=shared.dbgo,
+            ts=shared.ts,
+            rb=shared.rb,
+            gsem_addr=shared.gsem_addr,
+            pos=state.qsa_pos,
+            pt=state.qsa_pt,
+            kc=state.k[li],
+            vc=state.v[li],
+            cc=state.idx_comp[li],
+            raw=state.idx_rawbuf[li],
+            rope=state.qsa_rope,
+            qc=state.qsa_qc,
+            nw=dev(norm_weights(L, li), md),
+        )
+        if debug:
+            t.update(debug)
+        self.t = t
+        self.progs = [build(md, t, B, G, p0, MB * 4, keys_tiles, par, int(advance)) for par in range(2)]
+        self.la = self.progs[0][1]
+        self.io = io_tensors(t)
+
+    def run(self, par=0):
+        ttnn.generic_op(self.io, self.progs[par][0])
+
+
+IO_KEYS = (
+    "hin",
+    "cst",
+    "hnw",
+    "hwd",
+    "wp",
+    "wo",
+    "hout",
+    "dbgx",
+    "dbgo",
+    "ts",
+    "rb",
+    "pos",
+    "pt",
+    "kc",
+    "vc",
+    "cc",
+    "raw",
+    "rope",
+    "qc",
+    "nw",
+    "dbgs",
+    "dbgt",
+    "dbga",
+)
+
+
+def io_tensors(t):
+    return [t[k] for k in IO_KEYS if t.get(k) is not None]

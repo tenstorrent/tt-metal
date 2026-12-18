@@ -16,7 +16,6 @@ import time
 
 import torch
 import torch.nn.functional as F
-from ttnn._ttnn.program_spec import KernelBuildOptLevel as OptLevel
 
 import ttnn
 
@@ -25,30 +24,24 @@ MODEL = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(MODEL, "reference"))
 sys.path.insert(0, MODEL)
 from qwen4_ref import apply_rope, rmsnorm_1p, rope_cos_sin  # noqa: E402
-from tt.fused.common import LayoutAlloc, const_tiles, core, crs, f32_bits, ts_read, ts_tensor  # noqa: E402
-from tt.fused.pack import balanced_banks, pack_blobs, tiles_of  # noqa: E402
+from tt.fused.common import const_tiles, core, crs, ts_read, ts_tensor  # noqa: E402
+from tt.fused.qsa_layer import (  # noqa: E402
+    ATT,
+    ATT0,
+    BLOCK,
+    HC,
+    HUB,
+    NATT,
+    PROJ,
+    TOPK,
+    build,
+    io_tensors,
+    packed_weights,
+    qsa_consts,
+)
 from tt.weights import WeightLoader, load_hc  # noqa: E402
 
-from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (  # noqa: E402
-    PerCoreRuntimeArgsDescriptor,
-    UnifiedCompileTimeCoreDescriptor,
-    UnifiedKernelDescriptor,
-)
-
-KSRC = "models/autoports/qwen_qwen4_35b_a3b/kernels/qsa_layer.cpp"
 EPS = 1e-6
-HC = list(range(64))
-LEAD = list(range(0, 64, 8))
-HUB = 109
-NPROJ = 56
-PROJ = list(range(NPROJ))
-ATT0, NATT = 66, 43
-ATT = list(range(ATT0, ATT0 + NATT))
-HCR = list(range(66))  # rectangle (0,0)-(10,5)
-XFR = list(range(66))  # rectangle (0,0)-(10,5)
-ATR = list(range(66, 110))  # rectangle (0,6)-(10,9), includes the hub
-BLOCK = 64
-TOPK = 512
 
 
 def pcc(a, b):
@@ -86,6 +79,7 @@ class QW:
 
 
 DBG = int(os.environ.get("DBG", "0"))
+GQ = int(os.environ.get("GQ", "0"))  # golden in the device weight formats (bfp8 weights, bf16 x)
 TIE_REL = 5e-3  # bf16 comp keys and iq: per-score relative error ~1e-3
 # attention-core dump layout (kernel att_dump): (name, tiles, fp32?)
 DUMP = [
@@ -262,7 +256,7 @@ def golden(L, li, W, h, B, pos, ctx):
     sel, scores, kn_new, comp_new, inter = {}, {}, {}, {}, {}
     for u in range(B):
         p = int(pos[u])
-        x = xa[u : u + 1]
+        x = xa[u : u + 1].bfloat16().float() if GQ else xa[u : u + 1]
         cos, sin = rope_cos_sin(torch.tensor([p]), 64, 1e7)
         iqk = x @ W.wi.T
         iq = apply_rope(rmsnorm_1p(iqk[:, :512].view(1, 4, 128), W.iqn, EPS), cos, sin)[0]  # [4,128]
@@ -312,310 +306,6 @@ def golden(L, li, W, h, B, pos, ctx):
     return dict(xa=xa, inj=inj, o=o_ch, y=y, hn=hn, sel=sel, scores=scores, kv=kn_new, comp=comp_new, inter=inter)
 
 
-def packed_weights(L, li, W, md):
-    pa = f"layers.{li}.attn_hyper_connection."
-    wdT = torch.zeros(8192, 288)
-    wdT[:, :256] = L.raw(pa + "input_mix_weight_down.weight").float().T
-    wdT[:, 256:260] = L.raw(pa + "block_inject_weight.weight").float().T
-    td = tiles_of(wdT)
-    tu = tiles_of(L.raw(pa + "input_mix_weight_up.weight").float().T.contiguous())
-    hb = []
-    for j in HC:
-        a = [td[s * 64 + j, n] for s in range(4) for n in range(9)]
-        b = [tu[k, s * 64 + j] for s in range(4) for k in range(8)]
-        hb.append(torch.stack(a + b))
-    hw, p_hw = pack_blobs(hb, balanced_banks([x.shape[0] for x in hb]))
-    wps, wos = [], []
-    for ch in range(2):
-        wch = torch.cat(
-            [
-                W.wq[4096 * ch : 4096 * ch + 4096],
-                W.wk[256 * ch : 256 * ch + 256],
-                W.wv[256 * ch : 256 * ch + 256],
-                W.wi,
-            ],
-            0,
-        )  # [5248, 2048]
-        tp = tiles_of(wch.T.contiguous())  # [64, 164]
-        pb = [torch.cat([tp[:, n] for n in range(p, 164, NPROJ)]) for p in PROJ]
-        if ch == 0:
-            bk_p = balanced_banks([x.shape[0] for x in pb])
-        wp, p_wp = pack_blobs(pb, bk_p)
-        to = tiles_of(W.wo[:, 2048 * ch : 2048 * ch + 2048].T.contiguous())  # [64, 64]
-        ob = [to[:, j] for j in HC]
-        if ch == 0:
-            bk_o = balanced_banks([x.shape[0] for x in ob])
-        wo, p_wo = pack_blobs(ob, bk_o)
-        wps.append(wp)
-        wos.append(wo)
-    t = dict(
-        hw=dev(hw, md, ttnn.bfloat8_b),
-        wp=dev(torch.cat(wps), md, ttnn.bfloat8_b, shard=True),
-        wo=dev(torch.cat(wos), md, ttnn.bfloat8_b, shard=True),
-    )
-    return t, dict(hw=p_hw, wp=p_wp, wo=p_wo)
-
-
-def qsa_consts():
-    t = torch.zeros(5, 32, 32)
-    t[0, :, 0] = 1  # E0
-    for i in range(8):
-        for k in range(4):
-            t[1, i, 8 * k + i] = 1  # fold
-    t[2] = 1  # ones
-    t[3, 0, :4] = 1  # SUM4
-    t[4, 0, :4] = 0.25  # MEAN4
-    return torch.cat(list(t), 1)  # [32, 160]
-
-
-def build(md, t, B, G, p0, ptw, keys_tiles, par=0):
-    la = LayoutAlloc()
-    hcp = HC + [HUB]
-    leaders = [ATT0 + u * G + G - 1 for u in range(B)]
-    NT = (G + 3) // 4
-    # DM scratch of attention cores (bytes, 64-aligned sub-buffers)
-    doff, o = {}, 0
-    for name, n in [
-        ("pos", 256),
-        ("rope", 512),
-        ("res", 64),
-        ("flag", 64),
-        ("vk", 1536),
-        ("rawrow", 1024),
-        ("hist", 8192),
-        ("keys", keys_tiles * 4096),
-        ("pt", ptw),
-        ("rmw", 8 * 2048),
-    ]:
-        doff[name] = o
-        o += (n + 63) // 64 * 64
-    dm_tiles = (o + 2047) // 2048
-    xoff, o = {}, NT * 9 * 2048
-    for name, n in [("mb", G * 1088), ("mg", G * 512)]:
-        xoff[name] = o
-        o += (n + 63) // 64 * 64
-    xo_tiles = (o + 2047) // 2048
-    for name, fmt, n, cores in [
-        ("xf", "bf16", 64, XFR + [HUB]),
-        ("of", "bf16", 64, HCR + [HUB]),
-        ("r", "bf16", 4, HCR + [HUB]),
-        ("h", "bf16", 8, HCR + [HUB]),
-        ("inj", "bf16", 4, HCR + [HUB]),
-        ("hcst", "bf16", 12, hcp),
-        ("x", "fp32", 4, HC),
-        ("xe", "fp32", 4, HC),
-        ("nw", "bf16", 4, HC),
-        ("wd", "bfp8", 36, HC),
-        ("wu", "bfp8", 32, HC),
-        ("sq", "fp32", 4, HC),
-        ("ss", "fp32", 1, HC),
-        ("xn", "bf16", 4, HC),
-        ("dp", "fp32", 9, HC),
-        ("g", "bf16", 4, HC),
-        ("bin", "bf16", 1, HC),
-        ("tmp", "bf16", 4, HC),
-        ("wo", "bfp8", 64, HC),
-        ("yp", "bf16", 1, HC),
-        ("rr", "bf16", 1, HC),
-        ("ys", "fp32", 1, HC),
-        ("hn", "fp32", 4, HC),
-        ("ssr", "fp32", 8, LEAD + [HUB]),
-        ("dpr", "fp32", 72, LEAD + [HUB]),
-        ("ssl", "fp32", 1, LEAD),
-        ("dl", "fp32", 9, LEAD),
-        ("hs", "fp32", 16, [HUB]),
-        ("gg", "bf16", 64, [HUB]),
-        ("wp", "bfp8", 192, PROJ),
-        ("po", "fp32", 3, PROJ),
-        # attention
-        ("dm", "bf16", dm_tiles, ATT),
-        ("qc", "bf16", 5, ATT),
-        ("anw", "bf16", 24, ATT),
-        ("cs", "fp32", 8, ATT),
-        ("ctl", "bf16", 2, ATT),
-        ("gq", "fp32", 28, ATT),
-        ("raw4", "bf16", 4, ATT),
-        ("kn", "bf16", 8, ATT),
-        ("ct", "fp32", 4, ATT),
-        ("cn", "bf16", 4, ATT),
-        ("asq", "fp32", 12, ATT),
-        ("w2", "fp32", 1, ATT),
-        ("atmp", "fp32", 16, ATT),
-        ("q", "fp32", 8, ATT),
-        ("iq", "fp32", 4, ATT),
-        ("c", "bf16", 32, ATT),
-        ("w1", "fp32", 1, ATT),
-        ("sc", "fp32", 4, ATT),
-        ("k", "bf16", 24, ATT),
-        ("b", "bf16", 3, ATT),
-        ("v", "bf16", 24, ATT),
-        ("p", "fp32", 1, ATT),
-        ("al", "fp32", 1, ATT),
-        ("m", "fp32", 2, ATT),
-        ("l", "fp32", 2, ATT),
-        ("o", "fp32", 16, ATT),
-        ("mloc", "fp32", 1, ATT),
-        ("M", "fp32", 1, ATT),
-        ("ob", "bf16", 9, ATT),
-        ("xo", "bf16", xo_tiles, leaders),
-        ("out", "bf16", 8, ATT),
-    ]:
-        la.add(name, fmt, n, cores)
-    print(f"CB ids {len(la.ids)}, peak L1 for CBs {la.peak_kb():.1f} KB (att core {la.top[ATT0]/1024:.1f} KB)")
-    sems = dict(
-        sem_ss=0,
-        sem_dp=1,
-        sem_r=2,
-        sem_h=3,
-        sem_xf=4,
-        sem_of=5,
-        sem_g=6,
-        sem_xg=7,
-        sem_wr=8,
-        sem_go=9,
-        sem_pj=10,
-        sem_of2=11,
-        sem_pr=12,
-        sem_ld=13,
-        sem_cr=14,
-        sem_fpt=0,  # attention cores only (ids reused on disjoint cores)
-        sem_ftail=1,
-        sem_fsel=2,
-    )
-    named = (
-        la.named_args()
-        + list(sems.items())
-        + [(f"doff_{k}", v) for k, v in doff.items()]
-        + [(f"xoff_{k}", v) for k, v in xoff.items()]
-    )
-    allc = list(range(110))
-    cores = crs([core(i) for i in allc])
-
-    def noc(i):
-        return md.worker_core_from_logical_core(core(i))
-
-    r0, r1 = noc(0), noc(65)
-    x0, x1 = noc(0), noc(65)
-    a0, a1 = noc(66), noc(109)
-    g0, g1 = noc(0), noc(109)
-    hub = noc(HUB)
-    common = [t[k].buffer_address() for k in ("hin", "cst", "hnw", "hwd", "wp", "wo", "hout", "dbgx", "dbgo", "ts")]
-    common += [B, t["rb"].buffer_address() + 2048 * par, t["gsem_addr"][par]]
-    common += [t[k].buffer_address() for k in ("pos", "pt", "kc", "vc", "cc", "raw", "rope", "qc", "nw")]
-    common += [G, ptw, t["dbgs"].buffer_address(), t["dbgt"].buffer_address(), t["dbgsw"]]
-    assert len(common) == 27
-    common += [r0.x, r0.y, r1.x, r1.y, len(HCR), x0.x, x0.y, x1.x, x1.y, len(XFR), hub.x, hub.y]
-    common += [a0.x, a0.y, a1.x, a1.y, len(ATR), g0.x, g0.y, g1.x, g1.y, 110]
-    assert len(common) == 49
-    for i in range(109):
-        c = noc(i)
-        common.append(c.x | (c.y << 16))
-    assert len(common) == 158
-    common.append(t["dbga"].buffer_address() if "dbga" in t else 0)
-    rt = []
-    for i in allc:
-        lead = noc((i // 8) * 8) if i < 64 else noc(0)
-        rt.append(
-            (
-                core(i),
-                [
-                    i,
-                    lead.x,
-                    lead.y,
-                    p0["hw"][i] if i in HC else 0,
-                    p0["wp"][i] if i in PROJ else 0,
-                    p0["wo"][i] if i in HC else 0,
-                ],
-            )
-        )
-    trt = [(core(i), [i]) for i in allc]
-    cfg = ttnn.ComputeConfigDescriptor(
-        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
-    )
-    modes = [ttnn.UnpackToDestMode.Default] * 64
-    modes[la.ids["xe"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
-    cfg.unpack_to_dest_mode = modes
-    roles = [
-        UnifiedCompileTimeCoreDescriptor("is_hc", crs([core(i) for i in HC]), 1, 0),
-        UnifiedCompileTimeCoreDescriptor("is_leader", crs([core(i) for i in LEAD]), 1, 0),
-        UnifiedCompileTimeCoreDescriptor("is_hub", crs([core(HUB)]), 1, 0),
-        UnifiedCompileTimeCoreDescriptor("is_proj", crs([core(i) for i in PROJ]), 1, 0),
-        UnifiedCompileTimeCoreDescriptor("is_att", crs([core(i) for i in ATT]), 1, 0),
-    ]
-    mpd = ttnn.MeshProgramDescriptor()
-    for col in range(2):
-        coord, other = ttnn.MeshCoordinate(0, col), ttnn.MeshCoordinate(0, 1 - col)
-        ukd = UnifiedKernelDescriptor(
-            kernel_source=KSRC,
-            core_ranges=cores,
-            ncrisc_named_compile_time_args=named,
-            brisc_named_compile_time_args=named,
-            trisc_named_compile_time_args=named,
-            ncrisc_common_runtime_args=common,
-            brisc_common_runtime_args=common,
-            trisc_common_runtime_args=[f32_bits(EPS), B],
-            trisc_compute_config=cfg,
-            unified_compile_time_core_descriptors=roles,
-            per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
-                ncrisc_args=rt, brisc_args=rt, trisc_args=trt
-            ),
-            noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC,
-        )
-        kr = ukd.get_kernel_descriptors()
-        nohub = [i for i in allc if i != HUB]
-        sem_cores = dict(
-            sem_ss=LEAD + [HUB],
-            sem_dp=LEAD + [HUB],
-            sem_r=HCR,
-            sem_h=HCR,
-            sem_xf=XFR,
-            sem_of=HCR,
-            sem_g=[HUB],
-            sem_xg=[HUB],
-            sem_wr=[HUB],
-            sem_go=nohub,
-            sem_pj=[HUB],
-            sem_of2=[HUB],
-            sem_pr=ATT,
-            sem_ld=ATT,
-            sem_cr=ATT,
-            sem_fpt=ATT,
-            sem_ftail=ATT,
-            sem_fsel=ATT,
-        )
-        sem_d = [
-            ttnn.SemaphoreDescriptor(id=i, core_ranges=crs([core(c) for c in sem_cores[k]]), initial_value=0)
-            for k, i in sems.items()
-        ]
-        # attention cores' code (5 RISCs) exceeds the 70 KB kernel config buffer at the defaults (DM O2, compute O3):
-        # DM kernels at Os, compute at O2 (LLK does not build at Os: immediates must be compile-time constants)
-        kernels = [
-            ttnn.KernelDescriptor(
-                kernel_source=k.kernel_source,
-                source_type=k.source_type,
-                core_ranges=k.core_ranges,
-                compile_time_args=k.compile_time_args,
-                named_compile_time_args=k.named_compile_time_args,
-                defines=list(k.defines) + [("QSA_OPT", "2")],  # opt_level is not in the JIT hash
-                runtime_args=k.runtime_args,
-                common_runtime_args=k.common_runtime_args,
-                opt_level=OptLevel.O2 if isinstance(k.config, ttnn.ComputeConfigDescriptor) else OptLevel.Os,
-                config=k.config,
-            )
-            for k in kr.kernels
-        ]
-        prog = ttnn.ProgramDescriptor(kernels=kernels, cbs=la.descs, semaphores=sem_d)
-        g = kr.get_group_by_arg("is_hub", 1)
-        src, dst = md.get_fabric_node_id(coord), md.get_fabric_node_id(other)
-        hc_ = core(HUB)
-        for kidx, link in ((g.ncrisc_kernel_index, 0), (g.brisc_kernel_index, 1)):
-            args = prog.kernels[kidx].runtime_args[hc_.x][hc_.y]
-            args.extend([int(dst.mesh_id), int(dst.chip_id)])
-            args.extend(ttnn.setup_fabric_connection(md, src, dst, link, prog, hc_))
-        mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
-    return mpd, la, leaders
-
-
 def main():
     B = int(os.environ.get("B", "1"))
     li = int(os.environ.get("LI", "3"))
@@ -641,6 +331,13 @@ def main():
         ctx = make_context(W, Lc)
         K, V, R, C = ctx
         print(f"context {Lc} tokens built in {time.time()-t0:.1f} s")
+        if GQ:  # emulate the device formats in the golden: bfp8 projection / out-proj weights ([K, N] tiles), bf16 x
+
+            def q8(w):
+                x = ttnn.from_torch(w.T.contiguous(), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)
+                return ttnn.to_torch(x).float().T.contiguous()
+
+            W.wq, W.wk, W.wv, W.wi, W.wo = (q8(w) for w in (W.wq, W.wk, W.wv, W.wi, W.wo))
         gold = golden(L, li, W, h, B, pos, ctx)
 
         # ---- caches (paged): shared pages 0..NPS-1, private tail page NPS + u per user
@@ -714,38 +411,12 @@ def main():
         )
         gsems = [ttnn.create_global_semaphore(md, crs([core(j) for j in HC]), 0) for _ in range(2)]
         t["gsem_addr"] = [ttnn.get_global_semaphore_address(g) for g in gsems]
-        pw, p0 = packed_weights(L, li, W, md)
+        pw, p0 = packed_weights(L, li, md)
         t.update(hwd=pw["hw"], wp=pw["wp"], wo=pw["wo"])
         ptw = MB * 4
         mpd, la, leaders = build(md, t, B, G, p0, ptw, keys_tiles, 0)
         mpd1, _, _ = build(md, t, B, G, p0, ptw, keys_tiles, 1)
-        io = [
-            t[k]
-            for k in (
-                "hin",
-                "cst",
-                "hnw",
-                "hwd",
-                "wp",
-                "wo",
-                "hout",
-                "dbgx",
-                "dbgo",
-                "ts",
-                "rb",
-                "pos",
-                "pt",
-                "kc",
-                "vc",
-                "cc",
-                "raw",
-                "rope",
-                "qc",
-                "nw",
-                "dbgs",
-                "dbgt",
-            )
-        ]
+        io = io_tensors(t)
         t0 = time.time()
         ttnn.generic_op(io, mpd)
         ttnn.synchronize_device(md)
@@ -853,6 +524,16 @@ def main():
                     f"hub of mcast {r(st[HUB,1,4])}, yp sent {r(st[HC,1,3].max())}, rr {r(st[HC,0,5].max())}, "
                     f"hn written {r(st[HC,1,4].max())}"
                 )
+        if int(os.environ.get("ADVCHK", "1")):
+            mpa, _, _ = build(md, t, B, G, p0, ptw, keys_tiles, 0, adv=1)
+            ttnn.generic_op(io, mpa)
+            ttnn.synchronize_device(md)
+            pn = back(t["pos"], md).view(2, 32)
+            want = pos.clone()
+            want[:B] += 1
+            print(
+                f"position advance on device: {'OK' if torch.equal(pn[0], want) and torch.equal(pn[1], want) else 'WRONG'}"
+            )
     finally:
         ttnn.close_mesh_device(md)
 
