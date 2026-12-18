@@ -4,12 +4,13 @@
 #include "../controller/dm.hpp"
 
 namespace ink::stripe {
-inline void exchange(control::Group group, unsigned local, unsigned sem, DataflowBuffer& dest, unsigned size) {
+inline void exchange(
+    control::Group group, unsigned local, unsigned sem, DataflowBuffer& dest, unsigned size, unsigned count) {
     DataflowBuffer scratch(8);
     dest.reserve_back(size);
     scratch.wait_front(1);
     for (unsigned p = 0; p < 24; ++p) {
-        group.send(scratch, 0, p, dest.get_write_ptr() + local * 64, 64);
+        group.send(scratch, 0, p, dest.get_write_ptr() + local * 64 * count, 64 * count);
     }
     group.notify(24, sem);
     scratch.pop_front(1);
@@ -24,30 +25,33 @@ inline void writer(
     unsigned branch,
     control::Group group,
     const States& states,
-    const Params& params) {
+    const Params& params,
+    unsigned count) {
     const Noc noc;
     DataflowBuffer in(6), scratch(8), x(9), gather(10), norms(12), down(16);
     in.reserve_back(11);
-    for (unsigned b = 0; b < blocks + (controlled ? 2u : 0u); ++b) {
-        auto dst = in.get_write_ptr() + (b < blocks ? b : 5 + b - blocks) * 384;
-        if constexpr (Separate) {
-            states.read(b, 0, dst, local * 384, 384);
-        } else {
-            noc_async_read(states.get_noc_addr(b, local * 384), dst, 384);
+    for (unsigned r = 0; r < count; ++r) {
+        for (unsigned b = 0; b < blocks + (controlled ? 2u : 0u); ++b) {
+            auto dst = in.get_write_ptr() + r * 3840 + (b < blocks ? b : 5 + b - blocks) * 384;
+            if constexpr (Separate) {
+                states.read(b, r, dst, local * 384, 384);
+            } else {
+                noc_async_read(states.get_noc_addr(b * count + r, local * 384), dst, 384);
+            }
         }
-    }
-    for (unsigned k = 0; k < 3; ++k) {
-        if (!controlled && k == 1) {
-            continue;
+        for (unsigned k = 0; k < 3; ++k) {
+            if (!controlled && k == 1) {
+                continue;
+            }
+            auto page = controlled ? branch * 3 + k : branch * 2 + k / 2;
+            noc_async_read(params.get_noc_addr(page, local * 384), in.get_write_ptr() + r * 3840 + (7 + k) * 384, 384);
         }
-        auto page = controlled ? branch * 3 + k : branch * 2 + k / 2;
-        noc_async_read(params.get_noc_addr(page, local * 384), in.get_write_ptr() + (7 + k) * 384, 384);
     }
     noc.async_read_barrier();
     in.push_back(11);
-    exchange(group, local, 5, gather, 8);
+    exchange(group, local, 5, gather, 8, count);
     if (blocks > 1) {
-        exchange(group, local, 6, norms, 5);
+        exchange(group, local, 6, norms, 6, count);
     }
     if (!controlled) {
         return;
@@ -58,7 +62,9 @@ inline void writer(
     scratch.wait_front(1);
     for (unsigned k = 0; k < 4; ++k) {
         auto peer = (k / 2) * 4 + (local / 12) * 2 + k % 2;
-        group.send(scratch, (k / 2) * 192, peer, x.get_write_ptr() + local % 12 * 192, 192);
+        for (unsigned r = 0; r < count; ++r) {
+            group.send(scratch, r * 384 + (k / 2) * 192, peer, x.get_write_ptr() + r * 2304 + local % 12 * 192, 192);
+        }
     }
     noc.async_write_barrier();
     for (unsigned k = 0; k < 4; ++k) {
@@ -74,7 +80,7 @@ inline void writer(
         down.wait_front(1);
         for (unsigned p = 0; p < 24; ++p) {
             for (unsigned off : {0u, 1024u}) {
-                group.send(down, off, p, gather.get_write_ptr() + local * 4096 + off, 64);
+                group.send(down, off, p, gather.get_write_ptr() + local * 4096 + off, count * 64);
             }
         }
         group.notify(24, 7);
@@ -82,6 +88,6 @@ inline void writer(
     }
     group.await(7, 8);
     gather.push_back(8);
-    exchange(group, local, 5, norms, 5);
+    exchange(group, local, 5, norms, 6, count);
 }
 }  // namespace ink::stripe

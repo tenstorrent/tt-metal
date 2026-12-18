@@ -4,11 +4,17 @@
 
 import ttnn
 
-from ..controller.program import buffers
+from ..controller.program import buffers as ctrl_buffers
 from ..layer import buffer, kernel, workers
 
 
-def probe_descriptor(mesh, states, params, weight, out, groups, blocks, mlp, controlled):
+def buffers(cores):
+    cbs = ctrl_buffers(cores)
+    cbs[6] = buffer(cores, 12, ttnn.float32, 6)
+    return cbs
+
+
+def probe_descriptor(mesh, states, params, weight, out, groups, blocks, mlp, controlled, rows):
     assert groups in (1, 3) and 1 <= blocks <= 5
     coords, cores = workers(24 * groups)
     xy = [mesh.worker_core_from_logical_core(c) for c in coords]
@@ -33,11 +39,12 @@ def probe_descriptor(mesh, states, params, weight, out, groups, blocks, mlp, con
                     states.buffer_address(),
                     params.buffer_address(),
                     out.buffer_address(),
+                    rows,
                     *codes[i // 24 * 24 : i // 24 * 24 + 24],
                 ],
             )
         )
-    cargs = [(c, [i, blocks, int(controlled)]) for i, c in enumerate(coords)]
+    cargs = [(c, [i, blocks, int(controlled), rows]) for i, c in enumerate(coords)]
     return ttnn.ProgramDescriptor(
         kernels=[
             kernel("../stripe/probe_reader.cpp", cores, [weight], ttnn.ReaderConfigDescriptor(), rargs),

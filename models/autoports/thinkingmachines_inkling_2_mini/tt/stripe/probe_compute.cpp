@@ -3,5 +3,6 @@
 #include "compute.hpp"
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(13, 15, 16);
-    ink::stripe::compute(get_arg_val<uint32_t>(0) % 24, get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2));
+    ink::stripe::compute(
+        get_arg_val<uint32_t>(0) % 24, get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2), get_arg_val<uint32_t>(3));
 }

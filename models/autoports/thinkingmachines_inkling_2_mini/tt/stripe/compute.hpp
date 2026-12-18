@@ -29,23 +29,23 @@ static __attribute__((noinline)) void products(uint32_t addr, uint32_t temp, uns
     __riscv_vse32_v_f32m4(row, ss, 8);
     __riscv_vse32_v_f32m4(row + 8, dots, 8);
 }
-static inline Vec combine(uint32_t addr) {
+static inline Vec combine(uint32_t addr, unsigned count) {
     auto src = reinterpret_cast<const float*>(addr);
     auto a = splat(0), b = splat(0);
 #pragma GCC unroll 1
     for (unsigned j = 0; j < 24; j += 2) {
-        a = add(a, read(src + j * lanes));
-        b = add(b, read(src + (j + 1) * lanes));
+        a = add(a, read(src + j * count * lanes));
+        b = add(b, read(src + (j + 1) * count * lanes));
     }
     return add(a, b);
 }
 static __attribute__((noinline)) void mix(
-    uint32_t input, uint32_t rows, uint32_t temp, unsigned blocks, bool controlled) {
+    uint32_t input, uint32_t rows, uint32_t temp, unsigned blocks, bool controlled, unsigned count) {
     auto src = reinterpret_cast<float*>(input);
 
     for (unsigned z = 0; z < (controlled ? 2u : 1u); ++z) {
         asm volatile("" ::: "memory");
-        auto total = combine(rows);
+        auto total = combine(rows, count);
         auto base = z ? 5u : 0u;
         unsigned n = z ? 2 : blocks;
         auto ss = __riscv_vslidedown_vx_f32m4(total, base, lanes);
@@ -64,10 +64,10 @@ static __attribute__((noinline)) void mix(
     }
 }
 static __attribute__((noinline)) void normalize(
-    uint32_t input, uint32_t rows, uint32_t result, bool controlled, bool first) {
+    uint32_t input, uint32_t rows, uint32_t result, bool controlled, bool first, unsigned count) {
     auto src = reinterpret_cast<const float*>(input);
     auto dst = reinterpret_cast<uint16_t*>(result);
-    auto inv = rms_inv(combine(rows));
+    auto inv = rms_inv(combine(rows, count));
     for (unsigned z = 0; z < (controlled ? 2u : 1u); ++z) {
         auto scale = lane(inv, z);
         for (unsigned j = 0; j < width; j += lanes) {
@@ -111,13 +111,15 @@ static __attribute__((noinline)) void apply(uint32_t input, uint32_t up, uint32_
 }
 #endif
 
-inline void compute(unsigned local, unsigned blocks, bool controlled) {
+inline void compute(unsigned local, unsigned blocks, bool controlled, unsigned count) {
     DataflowBuffer in(6), result(7), scratch(8), x(9), gather(10), up(11), norms(12), tiled(13), low(14), weights(15);
     in.wait_front(11);
     auto input = in.get_tile_address(0);
     scratch.reserve_back(1);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-    products(input, scratch.get_write_ptr() << 4, blocks, controlled);
+    for (unsigned r = 0; r < count; ++r) {
+        products(input + r * 3840, (scratch.get_write_ptr() << 4) + r * 64, blocks, controlled);
+    }
 #endif
     scratch.push_back(1);
     gather.wait_front(8);
@@ -125,26 +127,30 @@ inline void compute(unsigned local, unsigned blocks, bool controlled) {
     if (blocks > 1) {
         scratch.reserve_back(1);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-        mix(input, rows, scratch.get_write_ptr() << 4, blocks, controlled);
+        for (unsigned r = 0; r < count; ++r) {
+            mix(input + r * 3840, rows + r * 64, (scratch.get_write_ptr() << 4) + r * 64, blocks, controlled, count);
+        }
 #endif
         scratch.push_back(1);
         gather.pop_front(8);
-        norms.wait_front(5);
+        norms.wait_front(6);
         rows = norms.get_tile_address(0);
     }
     if (controlled) {
         scratch.reserve_back(1);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-        normalize(input, rows, scratch.get_write_ptr() << 4, true, false);
+        for (unsigned r = 0; r < count; ++r) {
+            normalize(input + r * 3840, rows + r * 64, (scratch.get_write_ptr() << 4) + r * 384, true, false, count);
+        }
 #endif
         scratch.push_back(1);
-        norms.pop_front(5);
+        norms.pop_front(6);
         if (local < 8) {
             x.wait_front(36);
             tiled.reserve_back(36);
             auto src = x.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-            control::stripe(src, tiled.get_write_ptr() << 4, 1);
+            control::stripe(src, tiled.get_write_ptr() << 4, count);
 #endif
             tiled.push_back(36);
             x.pop_front(36);
@@ -156,7 +162,9 @@ inline void compute(unsigned local, unsigned blocks, bool controlled) {
         auto parts = gather.get_tile_address(0);
         low.reserve_back(2);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-        reduce_low(parts, low.get_write_ptr() << 4);
+        for (unsigned r = 0; r < count; ++r) {
+            reduce_low(parts + r * 64, (low.get_write_ptr() << 4) + r * 32);
+        }
 #endif
         low.push_back(2);
         gather.pop_front(8);
@@ -187,20 +195,24 @@ inline void compute(unsigned local, unsigned blocks, bool controlled) {
         scratch.reserve_back(1);
         auto gates = up.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-        apply(input, gates, scratch.get_write_ptr() << 4);
+        for (unsigned r = 0; r < count; ++r) {
+            apply(input + r * 3840, gates + r * 64, (scratch.get_write_ptr() << 4) + r * 64);
+        }
 #endif
         scratch.push_back(1);
         up.pop_front(6);
-        norms.wait_front(5);
+        norms.wait_front(6);
         rows = norms.get_tile_address(0);
     }
     result.reserve_back(3);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-    normalize(input, rows, result.get_write_ptr() << 4, false, blocks == 1);
+    for (unsigned r = 0; r < count; ++r) {
+        normalize(input + r * 3840, rows + r * 64, (result.get_write_ptr() << 4) + r * 192, false, blocks == 1, count);
+    }
 #endif
     result.push_back(3);
     if (blocks > 1) {
-        norms.pop_front(5);
+        norms.pop_front(6);
     } else {
         gather.pop_front(8);
     }

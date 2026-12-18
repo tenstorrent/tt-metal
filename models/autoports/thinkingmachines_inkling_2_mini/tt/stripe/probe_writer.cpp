@@ -8,11 +8,21 @@ void kernel_main() {
     const auto params = TensorAccessor(args, get_arg_val<uint32_t>(5));
     const auto dst = TensorAccessor(b, get_arg_val<uint32_t>(6));
     const uint32_t i = get_arg_val<uint32_t>(0);
+    const unsigned rows = get_arg_val<uint32_t>(7);
     ink::stripe::writer(
-        i % 24, get_arg_val<uint32_t>(2), get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(3), {7}, states, params);
+        i % 24,
+        get_arg_val<uint32_t>(2),
+        get_arg_val<uint32_t>(1),
+        get_arg_val<uint32_t>(3),
+        {8},
+        states,
+        params,
+        rows);
     DataflowBuffer result(7);
     result.wait_front(3);
-    noc_async_write(result.get_read_ptr(), dst.get_noc_addr(i / 24, i % 24 * 192), 192);
+    for (unsigned r = 0; r < rows; ++r) {
+        noc_async_write(result.get_read_ptr() + r * 192, dst.get_noc_addr(i / 24 * rows + r, i % 24 * 192), 192);
+    }
     noc_async_write_barrier();
     result.pop_front(3);
 }

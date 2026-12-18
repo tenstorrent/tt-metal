@@ -57,15 +57,19 @@ def check(mesh, ckpt, golden, visit, rows, mlp):
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([rows * len(ref), 2304]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
-    desc = probe_descriptor(mesh, states, params, weight, out, groups, len(current), mlp, controlled)
+    desc = probe_descriptor(mesh, states, params, weight, out, groups, len(current), mlp, controlled, rows)
     print("stripe", visit, rows, mlp)
     us = traced_us(mesh, lambda: ttnn.generic_op([states, params, weight, out], desc))
+    first = []
     for rank, dev in enumerate(ttnn.get_device_tensors(out)):
         actual = ttnn.to_torch(dev).float().view_as(ref)
+        first.append(actual[:, 0])
         err = (actual - ref).flatten(1).norm(dim=1) / ref.flatten(1).norm(dim=1)
         gain = (actual * ref).sum((1, 2)) / ref.square().sum((1, 2))
         print("us", us, "rank", rank, "relative", err.tolist(), "gain", gain.tolist())
         assert err.max() < 0.01 and (gain - 1).abs().max() < 0.005
+
+    return torch.stack(first)
 
 
 if __name__ == "__main__":
@@ -83,7 +87,9 @@ if __name__ == "__main__":
     try:
         for visit in (0, 5, 17, 18, 23, 29, 30, 41, 47):
             for mlp in (False, True):
-                check(mesh, ckpt, golden, visit, 1, mlp)
+                a = check(mesh, ckpt, golden, visit, 1, mlp)
+                b = check(mesh, ckpt, golden, visit, 16, mlp)
+                torch.testing.assert_close(a, b, atol=0, rtol=0)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
