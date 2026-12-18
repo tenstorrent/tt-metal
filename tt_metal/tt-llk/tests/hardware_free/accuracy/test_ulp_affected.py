@@ -102,9 +102,9 @@ def test_missing_shared_elf_is_an_error(tmp_path):
     """No shared ELF means the shared directory name drifted; it must not drop out of the digest."""
     _build(tmp_path, debug=b"/head")
     (tmp_path / f"shared-{get_chip_architecture()}/elf/brisc.elf").unlink()
-    with pytest.raises(
+    with pytest.raises(  # allow-pytest.raises: host-only test
         ValueError, match="shared ELF"
-    ):  # allow-pytest.raises: host-only test
+    ):
         ulp_affected.build_digest(tmp_path, CELL.build)
 
 
