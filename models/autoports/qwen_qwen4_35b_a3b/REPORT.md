@@ -237,3 +237,12 @@
   24.62 ms at 32K (roofline.py --experts 116.3). Against it: served loop 42.2 ms/step → util 0.56; back-to-back
   traced step 47.2 ms → 0.50 (random-token timing touches fewer experts, ~57/layer, so these timings are optimistic;
   the eval-time union is what counts). The uniform-163 floor (29.6 ms) is no longer used.
+- 15:00 decode defects (a) and (b) fixed — one root cause (QSA agent, f98b12d158a; bisect by the harness agent to
+  203857e817e). The q/k/gate gather tiles of QSA attention cores filled only rows 0..7; rows 8..31 kept stale L1
+  from earlier programs, and the flash-decode running max reduces the whole m-tile row, so stale scores entered the
+  real heads' max (exp underflow when large). 203857e817e only shifted CB addresses onto harmful leftovers. NaN/0/inf
+  poisoning cannot reveal it (max unchanged); a 1.0 pattern does. Fix: zero the gather tiles (+27 µs at B=32 4K;
+  q-only zeroing being measured). Verified: 6 poison patterns bit-identical at B=1/4/32, 4K/32K; harness HEAD
+  forced:0 0.0054, forced:128 0.0169 (pre-regression level). QSA speed: B=1 4K 278 → 269 µs (HC mix v2, packed
+  all-reduce, radix-round multicast), B=1 32K 341 → 301 µs; B=32 selected-chunk loop is bound by small (128 B) DRAM
+  reads (~3 ns/request + 4.3 µs/MB ≈ 36 GB/s) → read coalescing next. QSA active-slot mask in (MASKCHK).
