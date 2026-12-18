@@ -16,6 +16,17 @@ void kernel_main() {
         uint32_t dst = get_arg_val<uint32_t>(3 + 2 * pass);
         cb_reserve_back(input, k_tiles);
         noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), pass + 1);
+#ifdef INDEXER
+        const uint32_t idx = get_arg_val<uint32_t>(6);
+        if (pass == 0 && idx == 0) {
+            const uint32_t xy = get_arg_val<uint32_t>(7);
+            noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(2)), 1);
+            noc_async_atomic_barrier();
+        }
+        if (pass == 0 && idx >= 16 && idx < 22) {
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 1);
+        }
+#endif
         noc_async_read(get_noc_addr(bx, by, src), get_write_ptr(input), 64 * k_tiles);
         noc_async_read_barrier();
         cb_push_back(input, k_tiles);
@@ -23,7 +34,15 @@ void kernel_main() {
         noc_async_write(get_read_ptr(output), get_noc_addr(bx, by, dst), 64 * cols);
         noc_async_write_barrier();
         cb_pop_front(output, cols);
-        noc_semaphore_inc(get_noc_addr(bx, by, get_semaphore(pass ? 0 : 2)), 1);
+#ifdef INDEXER
+        if (pass == 0 && idx >= 22) {
+            const uint32_t xy = get_arg_val<uint32_t>(8);
+            noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(2)), 1);
+        } else
+#endif
+        {
+            noc_semaphore_inc(get_noc_addr(bx, by, get_semaphore(pass ? 0 : 2)), 1);
+        }
         noc_async_atomic_barrier();
     }
 }

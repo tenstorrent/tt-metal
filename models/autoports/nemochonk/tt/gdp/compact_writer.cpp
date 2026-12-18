@@ -2,7 +2,7 @@
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
-    constexpr uint32_t rows = get_arg_val<uint32_t>(6);
+    const uint32_t rows = get_arg_val<uint32_t>(6);
     constexpr auto args = TensorAccessorArgs<1>();
     const auto states = TensorAccessor(args, get_arg_val<uint32_t>(1), 4096);
     uint32_t head = get_arg_val<uint32_t>(0);

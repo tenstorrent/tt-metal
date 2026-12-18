@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Replicate MQA keys, values and indexer. Each rank owns four query heads."""
+
+import torch
+import torch.nn.functional as F
+
+import ttnn
+
+from . import dsa
+from .dense import BF16, coords, flat
+from .probe import KERNELS
+
+
+def upload(mesh, host):
+    return ttnn.from_torch(
+        host.contiguous(),
+        dtype=ttnn.int32 if host.dtype == torch.int32 else BF16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+
+
+class Attention:
+    excluded = ((3, 3), (3, 4))
+    out_k = 32
+    in_width = 2304
+    done = 8
+
+    def __init__(self, mesh, w):
+        self.mesh = mesh
+        self.helpers = [ttnn.CoreCoord(*c) for c in self.excluded]
+        self.xy = coords(mesh, self.helpers)
+        self.grid = ttnn.CoreRangeSet([ttnn.CoreRange(*self.helpers)])
+        self.normalized = flat(mesh, 3)
+        self.params = upload(
+            mesh,
+            torch.stack(
+                [
+                    w(f"indexer.{key}.{part}").repeat(n)
+                    for key, n in (("q_input_norm", 1), ("k_norm", 24))
+                    for part in ("weight", "bias")
+                ]
+            ),
+        )
+        self.cache = None
+
+    def weights(self, w):
+        # Six 96-wide workers read the LayerNorm input for the four indexer queries.
+        # Two workers project indexer K and the four score multipliers.
+        shared = torch.cat(
+            (
+                w("wk.weight"),
+                w("wv.weight"),
+                F.pad(w("indexer.wq_b.weight"), (0, 0, 0, 64)),
+                w("indexer.wk.weight"),
+                F.pad(w("indexer.weights_proj.weight"), (0, 0, 0, 60)),
+            )
+        )
+        return torch.stack([torch.cat((q, shared)) for q in w("wq.weight").chunk(4)]), w("wo.weight").chunk(4, 1)
+
+    def fragment(self, excluded, projected, mixed, x, peers):
+        assert len(peers) == 24
+        assert self.cache is not None
+        pos, table, kv, ik, block = self.cache
+        # The DSA reader consumes sizes from the six buffer base addresses.
+        addresses = [projected.buffer_address() + 2 * i for i in (0, 1024, 1280, 1536, 2112, 2240)]
+        part = dsa.bind(
+            self.mesh,
+            excluded.merge(self.grid),
+            *addresses,
+            mixed.buffer_address(),
+            pos,
+            table,
+            kv,
+            ik,
+            block,
+            input_stride=self.in_width,
+        )
+        self.ready = [part.leader]
+        xy = self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(0, 1))
+        rt = ttnn.RuntimeArgs()
+        for key, core in enumerate(self.helpers):
+            src = addresses[4] if key else x.buffer_address()
+            dst = addresses[4] if key else self.normalized.buffer_address()
+            rt[core.x][core.y] = [key, xy.x, xy.y, src, dst, self.params.buffer_address(), *peers[16:22]]
+        read = ttnn.KernelDescriptor(
+            kernel_source=str(KERNELS / "index_io.cpp"),
+            core_ranges=self.grid,
+            runtime_args=rt,
+            compile_time_args=ttnn.TensorAccessorArgs(self.params).get_compile_time_args(),
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        compute = ttnn.KernelDescriptor(
+            kernel_source=str(KERNELS / "index_norm.cpp"),
+            core_ranges=self.grid,
+            runtime_args=[],
+            compile_time_args=[],
+            config=ttnn.ComputeConfigDescriptor(
+                math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+            ),
+        )
+        for i, n in enumerate((1, 3, 3, 3, 1, 3, 3, 1, 3), start=40):
+            dtype = ttnn.float32 if 44 <= i <= 47 else BF16
+            size = 4096 if dtype == ttnn.float32 else 2048
+            part.cbs.append(
+                ttnn.CBDescriptor(
+                    total_size=n * size,
+                    core_ranges=self.grid,
+                    format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size)],
+                )
+            )
+        return (
+            [*part.kernels, read, compute],
+            part.cbs,
+            part.semaphores,
+            [pos, table, kv, ik, self.params, self.normalized],
+        )

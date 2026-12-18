@@ -10,7 +10,7 @@ void clear_tiles(uint32_t base, uint32_t size) {
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t rows = get_arg_val<uint32_t>(8);
+    const uint32_t rows = get_arg_val<uint32_t>(8);
     constexpr auto params_args = TensorAccessorArgs<1>();
     constexpr auto hist_args = TensorAccessorArgs<params_args.next_compile_time_args_offset()>();
     constexpr auto state_args = TensorAccessorArgs<hist_args.next_compile_time_args_offset()>();

@@ -7,6 +7,7 @@ import torch
 
 import ttnn
 
+from .attention import Attention
 from .dense import BF16, Wide, coords, flat, ring, stream
 from .gdp import op as gdp
 from .gdp.cases import parameters, state_tiles
@@ -81,17 +82,25 @@ class Mixer(stream._BankStreamOp):
         tiles = 96 * self.cols + down_k * down_cols
         rt = ttnn.RuntimeArgs()
         wt = ttnn.RuntimeArgs()
+        indexer = isinstance(self.stage, Attention)
+        if indexer:
+            assert self.readers == 3
         for core, bank, r, vc in self.assignments:
             idx = bank * self.readers + r
             rt[core.x][core.y] = [self.weights.buffer_address(), bank, vc, r * tiles * 2048]
             wt[core.x][core.y] = [
                 *b.noc_xy,
-                x.buffer_address(),
+                self.stage.normalized.buffer_address() if indexer and 16 <= idx < 22 else x.buffer_address(),
                 projected.buffer_address() + 64 * self.cols * idx,
                 mixed.buffer_address(),
                 partial.buffer_address() + 64 * down_cols * idx,
+                *([idx, *self.stage.xy] if indexer else []),
             ]
-        fragment, mem, signals, state = self.stage.fragment(self.cores.merge(b.cores), projected, mixed)
+        peers = self.cores.merge(b.cores)
+        extra_args = (x, self.peers) if indexer else ()
+        fragment, mem, signals, state = self.stage.fragment(peers, projected, mixed, *extra_args)
+        if indexer:
+            peers = peers.merge(self.stage.grid)
 
         def build():
             cb = self._cb
@@ -114,6 +123,7 @@ class Mixer(stream._BankStreamOp):
                 core_ranges=self.cores,
                 compile_time_args=[self.cols, down_cols, down_k],
                 runtime_args=wt,
+                defines=[("INDEXER", "1")] if indexer else [],
                 config=ttnn.WriterConfigDescriptor(),
             )
             compute = ttnn.KernelDescriptor(
@@ -128,7 +138,7 @@ class Mixer(stream._BankStreamOp):
             extra, kernels = self.wide.program(
                 b, site, self.peers, res, x, out, update, self.stage.ready, self.stage.done
             )
-            sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.cores.merge(b.cores), 0) for i in (1, 2)]
+            sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, peers, 0) for i in (1, 2)]
             return ttnn.ProgramDescriptor(
                 kernels=[reader, writer, compute, *kernels, *fragment], semaphores=sems + signals, cbs=cbs + extra + mem
             )
