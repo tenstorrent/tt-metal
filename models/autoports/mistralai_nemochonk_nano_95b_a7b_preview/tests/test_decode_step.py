@@ -139,15 +139,18 @@ def main():
             tl = step.timeline()
             kinds = {}
             for i, (name, a0, a1) in enumerate(tl):
+                if a0 is None:
+                    print(f"RES tl {i} {name} (no marks)", flush=True)
+                    continue
                 nxt = tl[i + 1][1] if i + 1 < len(tl) else None
-                span = (a1 - a0) if a0 is not None else 0.0
+                span = a1 - a0
                 share = (nxt - a0) if (nxt is not None and a0 is not None) else span
                 print(f"RES tl {i} {name} start {a0:.1f} span {span:.1f} until next {share:.1f} us", flush=True)
                 kinds.setdefault(name.split(".")[0], []).append(share)
             for k, v in kinds.items():
                 print(f"RES kind {k}: n={len(v)} total {sum(v) / 1000:.3f} ms mean {sum(v) / len(v):.1f} us",
                       flush=True)
-            print(f"RES timeline last mark {tl[-1][2]:.1f} us", flush=True)
+            print(f"RES timeline last mark {tl[-1][2]:.1f} us (from the first sublayer's first mark)", flush=True)
     finally:
         close_mesh(mesh)
 

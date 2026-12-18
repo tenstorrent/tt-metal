@@ -239,9 +239,15 @@ class DecodeStep:
             tr = fp.read_trace()[chip]
             ts = [t for core in tr.values() for ev in core.values() for _, t in ev if t]
             rows.append((fp.name, min(ts) if ts else None, max(ts) if ts else None))
-        t0 = min(r[1] for r in rows if r[1] is not None)
-        wrap = lambda t: ((t - t0) & 0xFFFFFFFF) / 1350.0  # noqa: E731
-        return [(n, wrap(a) if a is not None else None, wrap(b) if b is not None else None) for n, a, b in rows]
+        # t0: the first sublayer program's first mark (a role without Tracer.init leaves stale words in its slot:
+        # any program whose marks lie outside [t0, t0 + 1 s) is reported without times)
+        t0 = rows[1][1] if len(rows) > 1 and rows[1][1] is not None else rows[0][1]
+        rel = lambda t: ((t - t0) & 0xFFFFFFFF) / 1350.0  # noqa: E731
+        out = []
+        for n, a, b in rows:
+            ok = a is not None and rel(a) < 1e6 and rel(b) < 1e6
+            out.append((n, rel(a) if ok else None, rel(b) if ok else None))
+        return out
 
     def _check_l1(self, progs):
         """L1 contract (doc/DESIGN.md): every decode resident (hub state, landings, shared staging, prefetch rings,
