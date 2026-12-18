@@ -101,7 +101,9 @@ def _compute_cfg(fp32_cbs=(), full_sync=False):
 
 
 # fidelity of the matmuls with the lo (tf32 remainder) parts of the state: chunk_compute.h GC_LO_FID
-LO_FIDELITY = int(os.environ.get("NEMO_GDP_LO_FID", "4"))
+# HiFi2: o / state relerr identical to HiFi4 at T=4096 (2.008e-3 / 1.422e-3), P2 1.21 -> 1.10, P3 0.94 -> 0.90 ms at
+# 8192; LoFi: o 2.012e-3, no faster
+LO_FIDELITY = int(os.environ.get("NEMO_GDP_LO_FID", "2"))
 
 
 def _kd(name, cores, rt, config, defines=()):
