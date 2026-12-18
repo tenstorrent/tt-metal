@@ -1,4 +1,4 @@
-STATUS: current item: fused traced decode served (B=1) + decode speed sweep | started 2026-12-18T11:49Z | next: B=16 decode, served speed 128/128, short evals | decode DRAM util (b1, 32K): not measured yet
+STATUS: current item: fused traced decode served (B=1) + decode speed sweep | started 2026-12-18T11:49Z | next: B=16 decode, served speed 128/128, short evals | decode DRAM util (b1, 32K): 0.506 (7.750 ms/step, generator benchmark; served path not yet)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -108,6 +108,8 @@ next position vs a 1-token prefill of the same position: same top-1, KL 6.5e-4; 
 (' back to the earth as rain or snow'). Decode L1 residents 156 KB of the 320 KB contract; DRAM free/chip after the
 build 4.70 GiB (test caches). Traced step (job decode_step6 at 6833127436b, B=1, context 21): 7.424 ms/step
 (134.7 tok/s/user) vs DRAM floor 3.762 ms -> utilization 0.507 (interim MQA mixer ~0.5 ms x 8 still in it).
+At context 32768 (job decode_ctx32k2 at 6d03308687c): same top-1 as the prefill path, KL 2.0e-4, greedy 8/8;
+7.750 ms/step (129.0 tok/s/user) vs floor 3.925 ms -> DRAM utilization 0.506 (target 0.4 reached).
 B=16 build: L1 OOM on one core (8 MQA blocks each allocate their own CCL staging) — being shared.
 
 ## Prefix caching, served (07:55Z, job prefix1; serving/prefix_check.py, interim decode vehicle)
