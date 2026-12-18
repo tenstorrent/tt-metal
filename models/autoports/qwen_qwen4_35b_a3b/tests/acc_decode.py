@@ -617,6 +617,19 @@ def long_probe(a, H, toks, P, steps, ref, rs):
         )
         res.setdefault("caches", []).append(e)
         print(f"[probe cache] {json.dumps(e)}", flush=True)
+        if os.environ.get("ACC_DUMP_CACHE") and li == 3:  # logical-order cache rows of layer 3 (chip 0) for a CPU diff
+            raw = chip0(st.idx_raw[li])
+            torch.save(
+                dict(
+                    idx_comp=rows.bfloat16(),
+                    k=torch.stack([kc[int(pt[q // 64]), 0, q % 64] for q in range(P)]).bfloat16(),
+                    idx_raw=torch.stack([raw[int(pt[q // 64]), 0, q % 64] for q in range(P)]).bfloat16(),
+                ),
+                os.environ["ACC_DUMP_CACHE"],
+            )
+            print(f"[probe cache] layer 3 dumped to {os.environ['ACC_DUMP_CACHE']}", flush=True)
+    if os.environ.get("ACC_DUMP_CACHE"):
+        return
     H.P.prefill(toks[: P - 64], 0, 0)
     pl = H.P.prefill(toks[P - 64 : P + 64], 0, P - 64, all_logits=True).float().reshape(128, -1)
     pp = rs["prefill_positions"].tolist()
