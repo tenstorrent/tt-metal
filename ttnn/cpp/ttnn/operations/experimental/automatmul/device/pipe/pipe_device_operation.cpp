@@ -85,8 +85,8 @@ CBFormatDescriptor cbfmt(uint32_t index, tt::DataFormat f, uint32_t page) {
 }
 
 // CB / DFB indices (declaration order) and names
-inline constexpr uint32_t kIn0 = 0, kIn1 = 1, kOut = 2, kPart = 3;
-const char* const kDfbName[4] = {"in0", "in1", "out", "part"};
+inline constexpr uint32_t kIn0 = 0, kIn1 = 1, kOut = 2, kPart = 3, kBias = 4;
+const char* const kDfbName[5] = {"in0", "in1", "out", "part", "bias"};
 inline constexpr uint32_t kKin0 = 0, kKin1 = 1, kKcomp = 2;  // kernel order
 const char* const kKName[3] = {"in0", "in1", "compute"};
 
@@ -137,14 +137,11 @@ std::vector<uint32_t> in0_rt(const PipeParams& a, ttnn::MeshDevice* dev, uint32_
     return v;
 }
 
-std::vector<uint32_t> in1_rt(const PipeParams& a, uint32_t i, uint32_t o_addr) {
+std::vector<uint32_t> in1_rt(const PipeParams& a, uint32_t i, uint32_t o_addr, uint32_t b_addr) {
     const auto& s = a.shape;
-    if (s.out_sharded) {
-        return {1u};
-    }
     const uint32_t col0 = i * s.W;
     const uint32_t wreal = s.Nt > col0 ? std::min(s.W, s.Nt - col0) : 0u;
-    return {1u, col0, wreal, o_addr, a.page0};
+    return {1u, col0, wreal, s.out_sharded ? 0u : o_addr, a.page0, s.bias ? b_addr : 0u};
 }
 
 uint32_t nsem(const PipeParams& a) {
@@ -153,7 +150,8 @@ uint32_t nsem(const PipeParams& a) {
 
 // The program as a descriptor (the audit's form; the spec is lowered from it). Buffers are not attached (the output
 // DFB is borrowed from the tensor parameter in the spec).
-ProgramDescriptor build_descriptor(const PipeParams& attrs, ttnn::MeshDevice* dev, uint32_t a_addr, uint32_t o_addr) {
+ProgramDescriptor build_descriptor(
+    const PipeParams& attrs, ttnn::MeshDevice* dev, uint32_t a_addr, uint32_t o_addr, uint32_t b_addr) {
     const auto& s = attrs.shape;
     const auto& p = attrs.plan;
     const CoreRangeSet wk = cores_of(attrs.workers);
@@ -185,12 +183,19 @@ ProgramDescriptor build_descriptor(const PipeParams& attrs, ttnn::MeshDevice* de
         pd.cbs.push_back(std::move(d));
     }
     const bool d32 = hw::dst_fp32(s.dst32, s.epi.fp32_out());
-    if (p.spill) {
+    if (p.spill || s.bias) {  // (the bias path packs the fp32 result into the partials first, as BANDS)
         CBDescriptor d;
         const uint32_t ptb = hw::part_tile_bytes(32, d32);
         d.total_size = s.MR * s.W * ptb;
         d.core_ranges = wk;
         d.format_descriptors.push_back(cbfmt(kPart, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, ptb));
+        pd.cbs.push_back(std::move(d));
+    }
+    if (s.bias) {  // this core's bias tiles (W)
+        CBDescriptor d;
+        d.total_size = s.W * s.b_tb;
+        d.core_ranges = wk;
+        d.format_descriptors.push_back(cbfmt(kBias, s.b_fmt, s.b_tb));
         pd.cbs.push_back(std::move(d));
     }
     // race / A-B hooks: PIPE_SWAP=1 puts the activation reads on NoC0 and the pipe consumer on NoC1 (each RISC on its
@@ -232,16 +237,19 @@ ProgramDescriptor build_descriptor(const PipeParams& attrs, ttnn::MeshDevice* de
     k1.kernel_source = attrs.kernel_dir + "/pipe_in1.cpp";
     k1.source_type = KernelDescriptor::SourceType::FILE_PATH;
     k1.core_ranges = wk;
-    k1.compile_time_args = {s.NB, s.KB * s.W, p.win, s.MR * s.W, kIn1, kOut};
+    k1.compile_time_args = {s.NB,       s.KB * s.W, p.win,    s.MR * s.W,           kIn1,      kOut, uint32_t(s.out_dram),
+                            s.Nt,       s.o_tb,     s.W,      s.bias ? kBias : 0u, uint32_t(s.bias_dram), s.b_tb};
+    if (s.bias) {
+        k1.defines.emplace_back("AMM_PIPE_BIAS", "1");
+    }
     if (!s.out_sharded) {
-        k1.compile_time_args.insert(k1.compile_time_args.end(), {uint32_t(s.out_dram), s.Nt, s.o_tb, s.W});
         k1.defines.emplace_back("AMM_PIPE_OUT_IL", "1");
         if (s.out_dram) {
             k1.defines.emplace_back("AMM_OUT_POSTED", "1");  // (the audit's record: its DRAM writes are posted + fenced)
         }
     }
     for (uint32_t i = 0; i < s.R; ++i) {
-        k1.runtime_args.emplace_back(attrs.workers[i], in1_rt(attrs, i, o_addr));
+        k1.runtime_args.emplace_back(attrs.workers[i], in1_rt(attrs, i, o_addr, b_addr));
     }
     k1.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0,
                                              .noc = swap ? NOC::NOC_1 : NOC::NOC_0};
@@ -258,6 +266,9 @@ ProgramDescriptor build_descriptor(const PipeParams& attrs, ttnn::MeshDevice* de
     }
     ck.defines = hw::fast_mm_defines(32);
     ck.defines.emplace_back("AMM_PIPE", "1");
+    if (s.bias) {
+        ck.defines.emplace_back("AMM_BIAS", std::to_string(kBias));
+    }
     if (s.KV < s.NB * s.KB) {
         ck.defines.emplace_back("AMM_KV", std::to_string(s.KV));
         if (s.ring_order) {
@@ -365,7 +376,7 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
         spec.semaphores.push_back(SemaphoreSpec{.unique_id = SemaphoreSpecName{fmt::format("in0_ready{}", g)},
                                                 .target_nodes = wk});
     }
-    const bool spill = attrs.plan.spill != 0;
+    const bool spill = attrs.plan.spill != 0 || s.bias;
     for (uint32_t ki = 0; ki < 3; ++ki) {
         const auto& k = pd.kernels[ki];
         KernelSpec ks;
@@ -394,6 +405,10 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
                                DFBBinding{.dfb_spec_name = DFBSpecName{"out"}, .accessor_name = "out",
                                           .endpoint_type = DFBEndpointType::CONSUMER}};
             ks.advanced_options.prefetcher_pipe_bindings = {{.pipe_parameter_names = names, .accessor_name = "in1"}};
+            if (s.bias) {
+                ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"bias"}, .accessor_name = "bias",
+                                                     .endpoint_type = DFBEndpointType::PRODUCER});
+            }
         } else {
             const auto& cc = std::get<ComputeConfigDescriptor>(k.config);
             ComputeHardwareConfig hwc;
@@ -420,6 +435,10 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
                                           .endpoint_type = DFBEndpointType::CONSUMER},
                                DFBBinding{.dfb_spec_name = DFBSpecName{"out"}, .accessor_name = "out",
                                           .endpoint_type = DFBEndpointType::PRODUCER}};
+            if (s.bias) {
+                ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"bias"}, .accessor_name = "bias",
+                                                     .endpoint_type = DFBEndpointType::CONSUMER});
+            }
             if (spill) {
                 ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"part"}, .accessor_name = "part",
                                                      .endpoint_type = DFBEndpointType::PRODUCER});
@@ -438,6 +457,9 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
 
 uint32_t a_address(const Tensor& a) { return static_cast<uint32_t>(a.mesh_buffer().address()); }
 uint32_t o_address(const Tensor& o) { return static_cast<uint32_t>(o.mesh_buffer().address()); }
+uint32_t b_address(const std::optional<Tensor>& b) {
+    return b.has_value() ? static_cast<uint32_t>(b->mesh_buffer().address()) : 0u;
+}
 
 // tt-metal's DRAM-sender delivery check (matmul_multicore_reuse_mcast_1d_program_factory.cpp
 // validate_prefetcher_pipes_deliver_each_worker_its_shard): worker i computes output block i, so the pipes must deliver
@@ -486,7 +508,7 @@ void PipeDeviceOperation::validate_on_program_cache_miss(const operation_attribu
 ttnn::device_operation::ProgramArtifacts PipeProgramFactory::create_program_artifacts(
     const PipeParams& attrs, const PipeInputs& t, Tensor& output) {
     argtab::refuse_in_capture(t.a.device(), "a new program");  // USE (DESIGN §2.40)
-    auto pd = build_descriptor(attrs, t.a.device(), a_address(t.a), o_address(output));
+    auto pd = build_descriptor(attrs, t.a.device(), a_address(t.a), o_address(output), b_address(t.bias));
     // KRN (DESIGN.md 2.41): the launch check of every built program (its DRAM traffic: the interleaved activation's
     // reads on NoC1, AMM_RD1-split under the fabric bit; the interleaved output's posted + fenced writes on NoC0)
     guard::dram::check_program_all_tables(pd, "prefetcher_pipes program", attrs.fabric);
@@ -499,7 +521,7 @@ ttnn::device_operation::ProgramArtifacts PipeProgramFactory::create_program_arti
 ProgramRunArgs PipeProgramFactory::override_runtime_arguments(
     const PipeParams& attrs, const PipeInputs& t, Tensor& output, const std::optional<ttnn::MeshCoordinate>&) {
     // only the activation's and the output's addresses and the output binding move (the rest is in the key)
-    const auto pd = build_descriptor(attrs, t.a.device(), a_address(t.a), o_address(output));
+    const auto pd = build_descriptor(attrs, t.a.device(), a_address(t.a), o_address(output), b_address(t.bias));
     return run_args_of(attrs, pd, output, false);
 }
 
@@ -512,6 +534,7 @@ Tensor pipe_matmul(
     const std::optional<DataType>& dtype,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output_tensor,
+    const std::optional<Tensor>& bias,
     const std::string& fidelity_name,
     bool dst_fp32,
     bool act_exact,
@@ -683,6 +706,21 @@ Tensor pipe_matmul(
     if (s.dram_sender) {
         check_dram_sender_delivery(pipes, w, workers);
     }
+    if (bias.has_value()) {  // tt-metal fuses a bias in mcast_in0 over pipes (its gather_in0 refuses one)
+        const auto& b = *bias;
+        if (call.gather) {
+            refuse("gather_in0 takes no bias (tt-metal's gather_in0 refuses one too)");
+        }
+        if (b.device() != dev || !is_tile32(b) || b.memory_config().memory_layout() != TensorMemoryLayout::INTERLEAVED ||
+            b.padded_shape()[-1] / 32 < Nt || b.padded_shape().volume() / b.padded_shape()[-1] != 32) {
+            refuse("the bias must be an interleaved [1, N] row (one row of 32x32 tiles) on the activation's device");
+        }
+        s.bias = true;
+        s.bias_dram = b.memory_config().buffer_type() == BufferType::DRAM;
+        const auto bdt = amm::dt_of(b.dtype());
+        s.b_fmt = hw::dt_format(bdt);
+        s.b_tb = hw::dt_tile_bytes(bdt, 32);
+    }
     s.epi.idt = amm::dt_of(a.dtype());
     s.epi.odt = dtype.has_value() ? amm::dt_of(*dtype) : amm::dt_of(a.dtype());
     if (output_tensor.has_value()) {
@@ -737,7 +775,8 @@ Tensor pipe_matmul(
                        uint64_t(s.ring_blocks), uint64_t(s.ring_order), uint64_t(s.dram_sender), uint64_t(s.in0),
                        uint64_t(s.in0_dram), uint64_t(s.in0_shards), uint64_t(s.in0_sw), uint64_t(s.out_sharded),
                        uint64_t(s.out_dram), uint64_t(s.Nt), uint64_t(s.fid), uint64_t(s.dst32), uint64_t(s.epi.odt),
-                       uint64_t(s.epi.idt), uint64_t(attrs.plan.spill), uint64_t(attrs.plan.sbh),
+                       uint64_t(s.epi.idt), uint64_t(s.bias), uint64_t(s.bias_dram), uint64_t(s.b_tb),
+                       uint64_t(s.b_fmt), uint64_t(attrs.plan.spill), uint64_t(attrs.plan.sbh),
                        uint64_t(attrs.plan.sbw), uint64_t(attrs.plan.win), uint64_t(attrs.fabric)}) {
         combine(h, v);
     }
@@ -770,7 +809,7 @@ Tensor pipe_matmul(
     combine(h, ttsl::hash::hash_objects_with_default_seed(a.logical_shape(), a.dtype(), a.memory_config(),
                                                          out.memory_config(), out.dtype()));
     attrs.hash = h;
-    return ttnn::device_operation::launch<PipeDeviceOperation>(attrs, PipeInputs{a, out});
+    return ttnn::device_operation::launch<PipeDeviceOperation>(attrs, PipeInputs{a, out, bias});
 }
 
 }  // namespace ttnn::experimental::prim::automatmul::pipe

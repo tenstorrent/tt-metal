@@ -42,6 +42,7 @@ struct PipeParams {
 struct PipeInputs {
     const Tensor& a;
     const Tensor& output;
+    std::optional<Tensor> bias;
 };
 
 struct PipeProgramFactory {
@@ -106,6 +107,7 @@ Tensor pipe_matmul(
     const std::optional<tt::tt_metal::DataType>& dtype,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& output_tensor,
+    const std::optional<Tensor>& bias,
     const std::string& fidelity,
     bool dst_fp32,
     bool act_exact,

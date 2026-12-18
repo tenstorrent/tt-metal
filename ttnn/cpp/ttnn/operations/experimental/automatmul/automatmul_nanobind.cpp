@@ -1185,8 +1185,8 @@ void bind_automatmul(nb::module_& mod) {
            bool stream_in1, uint32_t in0_block_w, uint32_t per_core_M, uint32_t per_core_N, uint32_t grid_x,
            uint32_t grid_y, const std::optional<std::string>& activation, const std::optional<tt::tt_metal::DataType>& dtype,
            const std::optional<tt::tt_metal::MemoryConfig>& memory_config, const std::optional<Tensor>& output_tensor,
-           const std::string& fidelity, bool dst_fp32, bool act_exact, const std::string& kernel_dir,
-           std::optional<tt::tt_metal::SubDeviceId> sub_device_id) {
+           const std::optional<Tensor>& bias, const std::string& fidelity, bool dst_fp32, bool act_exact,
+           const std::string& kernel_dir, std::optional<tt::tt_metal::SubDeviceId> sub_device_id) {
             namespace pp = ttnn::experimental::prim::automatmul::pipe;
             pp::PipeCall call{.gather = gather,
                               .stream_in1 = stream_in1,
@@ -1197,7 +1197,7 @@ void bind_automatmul(nb::module_& mod) {
                               .grid_y = grid_y};
             pp::PipeInfo info;
             Tensor y = pp::pipe_matmul(a, w, prefetcher_pipes, call, activation, dtype, memory_config, output_tensor,
-                                       fidelity, dst_fp32, act_exact, kernel_dir, sub_device_id, &info);
+                                       bias, fidelity, dst_fp32, act_exact, kernel_dir, sub_device_id, &info);
             nb::dict d;
             d["mode"] = "PIPE";
             d["form"] = info.shape.form == pp::PipeForm::Gather ? "gather_in0" : "mcast_in0";
@@ -1214,6 +1214,7 @@ void bind_automatmul(nb::module_& mod) {
                        : info.shape.in0 == pp::In0Src::Shards  ? "L1 width shards"
                        : info.shape.in0_dram                    ? "DRAM interleaved"
                                                                 : "L1 interleaved";
+            d["bias"] = info.shape.bias;
             d["out"] = info.shape.out_sharded ? "L1 width shards" : (info.shape.out_dram ? "DRAM interleaved" : "L1 interleaved");
             d["spill"] = info.plan.spill;
             d["sbh"] = info.plan.sbh;
@@ -1231,10 +1232,10 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("a"), nb::arg("w"), nb::arg("prefetcher_pipes"), nb::arg("gather"), nb::arg("stream_in1") = false,
         nb::arg("in0_block_w") = 1, nb::arg("per_core_M") = 1, nb::arg("per_core_N") = 1, nb::arg("grid_x") = 1,
         nb::arg("grid_y") = 1, nb::arg("activation") = nb::none(), nb::arg("dtype") = nb::none(),
-        nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(), nb::arg("fidelity") = "HiFi2",
-        nb::arg("dst_fp32") = true, nb::arg("act_exact") = false, nb::arg("kernel_dir") = "",
-        nb::arg("sub_device_id") = nb::none(),
-        R"doc(y = act(a @ W) for tt-metal's matmul with prefetcher_pipes: the weight's K blocks delivered over the pipes
+        nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(), nb::arg("bias") = nb::none(),
+        nb::arg("fidelity") = "HiFi2", nb::arg("dst_fp32") = true, nb::arg("act_exact") = false,
+        nb::arg("kernel_dir") = "", nb::arg("sub_device_id") = nb::none(),
+        R"doc(y = act(a @ W + bias) for tt-metal's matmul / linear with prefetcher_pipes: the weight's K blocks delivered over the pipes
         (gather_in0: the activation's ring; mcast_in0: the config grid's first workers), automatmul's Metal 2.0 program.
         -> (y, info): the plan and its price (DESIGN.md 2.65).)doc");
     mod.def("automatmul_ccl_bufs", &amm::ccl_bufs, R"doc([(mesh, name, shape, tensor)]: the collectives' buffers.)doc");

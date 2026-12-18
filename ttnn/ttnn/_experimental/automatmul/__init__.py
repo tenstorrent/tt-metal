@@ -984,9 +984,8 @@ def _pipe_matmul(a, w, pipes, program_config, *, activation, trail, fidelity, ds
     if transpose_a or transpose_b or in0_column_offset is not None:
         raise ValueError("automatmul: prefetcher_pipes with transpose_a, transpose_b or in0_column_offset is not "
                          "supported (tt-metal refuses transpose_b over pipes: the pipes deliver the weight's K blocks)")
-    if bias is not None:
-        raise ValueError("automatmul: prefetcher_pipes with a bias is not supported yet (GCB3 open item PIPE-1); "
-                         "pass fallback=True to run it as ttnn.linear")
+    if bias is not None and gather:
+        raise ValueError("automatmul: prefetcher_pipes: gather_in0 takes no bias (tt-metal's gather_in0 refuses one too)")
     if output_tile is not None and list(output_tile.tile_shape) != [32, 32]:
         raise ValueError(f"automatmul: prefetcher_pipes: output_tile {list(output_tile.tile_shape)} unsupported "
                          "(32x32 tiles)")
@@ -1006,7 +1005,7 @@ def _pipe_matmul(a, w, pipes, program_config, *, activation, trail, fidelity, ds
         a, w, pipes, gather=gather, stream_in1=bool(getattr(pc, "stream_in1", False)),
         in0_block_w=int(getattr(pc, "in0_block_w", 1)), per_core_M=int(getattr(pc, "per_core_M", 1)),
         per_core_N=int(pc.per_core_N), grid_x=int(g[0]), grid_y=int(g[1]), activation=act, dtype=dtype,
-        memory_config=memory_config, output_tensor=out_mm,
+        memory_config=memory_config, output_tensor=out_mm, bias=bias,
         fidelity=_fid_name(fidelity) if fidelity is not None else "HiFi2", dst_fp32=bool(dst_fp32),
         act_exact=bool(act_exact), kernel_dir=KDIR, sub_device_id=sub_device_id)
     io = []

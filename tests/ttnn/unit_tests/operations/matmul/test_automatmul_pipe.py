@@ -173,6 +173,8 @@ def test_pipe_worker_gather_inside_ring(device, stream_order):
 
 def _tp_runs(device, setup, pipes, pc, consumers, thr, label, **kw):
     expected = setup["pt_act"].float() @ setup["pt_weight"].float()
+    if kw.get("bias") is not None:
+        expected = expected + ttnn.to_torch(kw["bias"]).float().reshape(-1)[: expected.shape[-1]]
     if kw.get("activation") == "silu":
         expected = torch.nn.functional.silu(expected)
     first = None
@@ -267,10 +269,12 @@ def test_pipe_tp_mcast(device, weight_layout, ring_half_blocks, per_core_N):
              f"tp mcast {weight_layout} hb={ring_half_blocks} pcn={per_core_N}")
 
 
+@pytest.mark.parametrize("bias", [False, True], ids=["nobias", "bias"])
 @pytest.mark.parametrize("io", ["dram_il", "l1_il"])
-def test_pipe_tp_mcast_interleaved(device, io):
+def test_pipe_tp_mcast_interleaved(device, io, bias):
     """mcast_in0 over DRAM-sender pipes with an interleaved activation and output (DRAM or L1): the activation's
-    two-phase read (own blocks from the banks, the rest from the other workers' L1) and the posted, fenced output"""
+    two-phase read (own blocks from the banks, the rest from the other workers' L1) and the posted, fenced output;
+    with a fused bias (ttnn.linear's, as tt-metal fuses it over pipes)"""
     require_tensor_prefetcher(device)
     setup = _mcast_in0_pipe_setup(device, "recv_contig_contiguous", per_core_N=2, dtype=ttnn.bfloat16)
     mc = ttnn.DRAM_MEMORY_CONFIG if io == "dram_il" else ttnn.L1_MEMORY_CONFIG
@@ -279,7 +283,12 @@ def test_pipe_tp_mcast_interleaved(device, io):
     setup["output_mem_config"] = mc
     _space, pipes = make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], setup["entry_size"] * 3,
                                                  single_sender=setup["single_sender"])
-    _tp_runs(device, setup, pipes, setup["program_config"], [True, True], 0.999, f"tp mcast {io}")
+    kw = {}
+    if bias:
+        n = setup["pt_weight"].shape[-1]
+        kw["bias"] = ttnn.from_torch(torch.randn(1, n), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                                     memory_config=mc)
+    _tp_runs(device, setup, pipes, setup["program_config"], [True, True], 0.999, f"tp mcast {io} bias={bias}", **kw)
 
 
 def test_pipe_tp_mix(device):
@@ -295,14 +304,15 @@ def test_pipe_tp_mix(device):
 
 
 def test_pipe_refusals(device):
-    """no tt-metal 1D config, a bias: clear ValueErrors before anything reaches the device"""
+    """no tt-metal 1D config, a bias with gather_in0 (tt-metal refuses it too): clear ValueErrors before anything
+    reaches the device"""
     a = ttnn.from_torch(torch.randn(1, 1, 32, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     w = ttnn.from_torch(torch.randn(1, 1, 64, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     with pytest.raises(ValueError, match="MatmulMultiCoreReuseMultiCast1DProgramConfig"):
         amm.matmul(a, w, prefetcher_pipes=[object()])
     pc = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
         compute_with_storage_grid_size=(2, 1), in0_block_w=1, out_subblock_h=1, out_subblock_w=1, per_core_M=1,
-        per_core_N=1, fuse_batch=True, fused_activation=None, mcast_in0=True)
+        per_core_N=1, fuse_batch=True, fused_activation=None, mcast_in0=False, gather_in0=True)
     b = ttnn.from_torch(torch.randn(1, 1, 1, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     with pytest.raises(ValueError, match="bias"):
         amm.linear(a, w, bias=b, program_config=pc, prefetcher_pipes=[object()])

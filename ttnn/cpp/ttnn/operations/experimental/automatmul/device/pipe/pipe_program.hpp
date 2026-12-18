@@ -53,6 +53,10 @@ struct PipeShape {
     bool out_sharded = true;    // the output in place (L1 width-sharded on the workers); else interleaved pages
     bool out_dram = false;
     uint32_t Nt = 0;            // the output's columns in tiles (interleaved writer: row pitch, real columns)
+    bool bias = false;          // mcast_in0's fused bias (row tile 0 of an interleaved [.., N] bias)
+    bool bias_dram = false;
+    uint32_t b_tb = 2048;
+    tt::DataFormat b_fmt = tt::DataFormat::Float16_b;
     Fidelity fid = Fidelity::HiFi2;
     bool dst32 = true;
     Epilogue epi;

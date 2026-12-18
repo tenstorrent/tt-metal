@@ -21,11 +21,16 @@
 // has packed them: DRAM pages posted through the bank-id addresses built for NoC0 (the door rule's MRISC door) and
 // completed by amm_ow_fence.h's fence (no acked DRAM write: the response-VC lock's rule (b)); L1 pages as plain writes
 // and a write barrier.
+// AMM_PIPE_BIAS (host define; mcast_in0 with a bias, as tt-metal's): before the stream, this core's bias tiles (row
+// tile 0 of the bias, its real columns) are read into the bias DFB (W tiles, compute.cpp AMM_BIAS adds them after all
+// of K): bank-id reads built for this kernel's NoC (NoC0: the MRISC door), whole tiles.
 // Compile-time varargs: 0 NB (blocks), 1 tiles per block (KB x W), 2 WIN (>= 2: published unacked blocks), 3 output
-// tiles of this core (the out DFB's wait), 4 the in1 relay's DFB id, 5 the out DFB's id; AMM_PIPE_OUT_IL: 6 OUT_DRAM,
-// 7 the output's row pitch in tiles (Nt), 8 output tile bytes, 9 W (the block's row width in tiles).
-// Runtime varargs: 0 1 = a receiver of the pipes (0: a core outside them, which returns at once); AMM_PIPE_OUT_IL: 1 the
-// first output column tile of this core, 2 its real columns (<= W), 3 the output's address, 4 the first page of row 0.
+// tiles of this core (the out DFB's wait), 4 the in1 relay's DFB id, 5 the out DFB's id, 6 OUT_DRAM, 7 the output's
+// row pitch in tiles (Nt), 8 output tile bytes, 9 W (the block's row width in tiles), 10 the bias DFB's id, 11 BIAS_DRAM,
+// 12 bias tile bytes (6-12 used under AMM_PIPE_OUT_IL / AMM_PIPE_BIAS only).
+// Runtime varargs: 0 1 = a receiver of the pipes (0: a core outside them, which returns at once), 1 the first output
+// column tile of this core, 2 its real columns (<= W), 3 the output's address, 4 the first page of row 0, 5 the bias's
+// address.
 #include <stdint.h>
 
 #include "api/dataflow/noc.h"
@@ -48,6 +53,27 @@ void kernel_main() {
         return;
     }
     DeviceZoneScopedN("P_IN1");
+#ifdef AMM_PIPE_BIAS
+    {
+        constexpr uint32_t cb_bias = get_compile_time_arg_val(10);
+        constexpr uint32_t BIAS_DRAM = get_compile_time_arg_val(11);
+        constexpr uint32_t btb = get_compile_time_arg_val(12);
+        constexpr uint32_t Wb = get_compile_time_arg_val(9);
+        constexpr uint32_t NBB = BIAS_DRAM ? NUM_DRAM_BANKS : NUM_L1_BANKS;
+        const uint32_t col0 = get_arg_val<uint32_t>(1);
+        const uint32_t wreal = get_arg_val<uint32_t>(2);
+        const uint32_t b_addr = get_arg_val<uint32_t>(5);
+        cb_reserve_back(cb_bias, Wb);
+        const uint32_t dst = get_write_ptr(cb_bias);
+        for (uint32_t c = 0; c < wreal; ++c) {
+            const uint32_t page = col0 + c;
+            noc_async_read(get_noc_addr_from_bank_id<BIAS_DRAM == 1>(page % NBB, b_addr + (page / NBB) * btb),
+                           dst + c * btb, btb);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_bias, Wb);
+    }
+#endif
     const Noc noc;
     experimental::PrefetcherPipe pipe(pipe::in1);
     auto relay = pipe.bind_relay();

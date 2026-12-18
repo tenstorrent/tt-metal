@@ -656,6 +656,10 @@ inline std::vector<Op> program_ops(const tt::tt_metal::ProgramDescriptor& pd) {
             if (has_def(k, "AMM_PIPE_OUT_IL") && ct_at(k, 6) == 1) {
                 c.write(ct_at(k, 8), ALL_BANKS, has_def(k, "AMM_OUT_POSTED"), "output tiles (pipe_in1.cpp P_OUT)");
             }
+            // AMM_PIPE_BIAS with BIAS_DRAM (ct 11): the bias tiles (ct 12 bytes each) by bank id, before the stream
+            if (has_def(k, "AMM_PIPE_BIAS") && ct_at(k, 11) == 1) {
+                c.read(rd1_if(k, *noc, ct_at(k, 12)), ALL_BANKS, "bias tiles (pipe_in1.cpp AMM_PIPE_BIAS)");
+            }
         } else if (!no_dram().contains(b)) {
             throw std::runtime_error("automatmul DRAM audit: kernel " + b +
                                      " is not in the audit's table (amm_dram_audit.hpp program_ops)");
