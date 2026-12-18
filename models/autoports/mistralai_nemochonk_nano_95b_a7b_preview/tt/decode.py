@@ -21,7 +21,7 @@ from .fused.gdp_block import GdpMixer, gdp_placement
 from .fused.hub import HubPlan, ResidualState, rows_for
 from .fused.lm_head import LMHead
 from .fused.moe_ffn import MoEFFN, MoEWeights, moe_layout
-from .fused.mqa_block import MqaMixer, mqa_const
+from .fused.mqa_block import MQA_ROWS, MqaMixer, MqaMixerFused, mqa_const
 from .fused.program import FusedProgram
 from .fused.resident import Landings
 from .fused.streamer import dram_bank_cores
@@ -36,13 +36,13 @@ def _rects(grid, n):
                 yield [(x, y) for y in range(y0, y0 + h) for x in range(x0, x0 + w)]
 
 
-def decode_layout(mesh, B, *, upc, per_bank=4, moe_per_bank=3, hubs=None):
+def decode_layout(mesh, B, *, upc, per_bank=4, moe_per_bank=3, hubs=None, mqa_rows=()):
     """Hub cores and every program's layout: {"hub", "stream" (dense/GDP/LM head streamers), "ccl", "relay",
-    "gdp_map", "moe"}."""
+    "gdp_map", "moe"}. mqa_rows: core rows the MQA role takes (fused MQA mixer): hub, CCL and relay avoid them."""
     grid = mesh.compute_with_storage_grid_size()
     H = hubs or (3 if B <= 8 else 12)
     stream = dram_bank_cores(mesh, per_bank)
-    st_taken = {(c.x, c.y) for _, c in stream}
+    st_taken = {(c.x, c.y) for _, c in stream} | {(x, y) for y in mqa_rows for x in range(grid.x)}
     moe_taken = {(c.x, c.y) for _, c in dram_bank_cores(mesh, 2 + moe_per_bank)}
     cc = lambda p: ttnn.CoreCoord(*p)  # noqa: E731
     for run in _rects(grid, H):
@@ -70,16 +70,20 @@ def _conn(prefix, which):
 
 
 class DecodeStep:
-    def __init__(self, mesh, model, caches, batch, *, page_table_width=None, upc=None):
+    def __init__(self, mesh, model, caches, batch, *, page_table_width=None, upc=None, mqa="interim", prefetch=0):
         """model: tt/model.py NemoChonk (blocks, prefill weights: the routed experts are shared); caches: its
         allocate_caches() result (GDP states, MQA caches). Programs are built at the first call, against the
-        persistent input / output tensors it receives."""
+        persistent input / output tensors it receives.
+        mqa: "fused" (one program per MQA mixer, the MQA role inside) or "interim" (3 programs + ttnn LayerNorms).
+        prefetch: blocks per streamer core a program loads of the next program's weights (0 = off)."""
         self.mesh, self.model, self.caches, self.B = mesh, model, caches, batch
         self.W = page_table_width
         self.TP = int(mesh.shape[1])
         R, RT = rows_for(batch)
         self.upc = upc or (1 if batch <= 8 else 2)
-        self.lay = decode_layout(mesh, batch, upc=self.upc)
+        self.mqa = mqa
+        self.prefetch = prefetch
+        self.lay = decode_layout(mesh, batch, upc=self.upc, mqa_rows=MQA_ROWS if mqa == "fused" else ())
         self.state = ResidualState(HubPlan(mesh, batch, self.lay["hub"]))
         self.land = Landings(mesh, batch)
         self._built_for = None
@@ -124,6 +128,15 @@ class DecodeStep:
                                 ccl_core=lay["ccl"], relay_core=lay["relay"], users_per_core=self.upc, parity=parity,
                                 head=head, cache_name=f"b{b.idx}_gdp", trace=False)
                 self._keep.append(consts)
+            elif self.mqa == "fused":
+                from .mqa import golden as mg
+
+                prog = MqaMixerFused(mesh, st, self.land, self.caches["mqa"][b.idx], mg.load_weights(b), mqa_io,
+                                     max_ctx=(self.W + 15) // 16 * 16 * self.caches["mqa"][b.idx].block_size,
+                                     gamma=ckpt.vec(mp + "attention_norm.weight"),
+                                     read_logits=ckpt.vec(mp + "attention_connection.reader.read_logit").tolist(),
+                                     placement=lay["stream"], ccl_core=lay["ccl"], relay_core=lay["relay"],
+                                     parity=parity, head=head, cache_name=f"b{b.idx}_mqaf", trace=False)
             else:
                 from .mqa import golden as mg
 
@@ -172,7 +185,7 @@ class DecodeStep:
         self.programs = progs
         self.steps = []
         for q in progs:
-            if isinstance(q, MqaMixer):
+            if isinstance(q, (MqaMixer, MqaMixerFused)):
                 self.steps.append(q.run)
             else:
                 fp = q.prog if hasattr(q, "prog") else q
