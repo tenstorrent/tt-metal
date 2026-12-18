@@ -83,21 +83,27 @@ void kernel_main() {
             cb_wait_front(cb_sh, 1);
             cb_reserve_back(cb_o, 1);
             tile_regs_acquire();
-            cfg_un(cb_sh, cb_o);
-            copy_init(cb_sh);
-            copy_tile(cb_sh, 0, 0);
+            // same order as the ttnn loop it replaces: ((w0 g0 + w1 g1) + ...) + w7 g7, then + sh
             for (uint32_t k = 0; k < K; k++) {
+                const uint32_t d = k == 0 ? 0 : 1;
                 cfg_un(cb_g, cb_o);
                 copy_init(cb_g);
-                copy_tile(cb_g, k, 1);
+                copy_tile(cb_g, k, d);
                 cfg_un(cb_w, cb_o);
                 copy_init(cb_w);
                 copy_tile(cb_w, k, 2);
                 mul_binary_tile_init();
-                mul_binary_tile(1, 2, 1);
-                add_binary_tile_init();
-                add_binary_tile(0, 1, 0);
+                mul_binary_tile(d, 2, d);
+                if (k) {
+                    add_binary_tile_init();
+                    add_binary_tile(0, 1, 0);
+                }
             }
+            cfg_un(cb_sh, cb_o);
+            copy_init(cb_sh);
+            copy_tile(cb_sh, 0, 1);
+            add_binary_tile_init();
+            add_binary_tile(0, 1, 0);
             tile_regs_commit();
             tile_regs_wait();
             pack_to(0, cb_o, 0);
