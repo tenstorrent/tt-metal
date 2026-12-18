@@ -1,4 +1,4 @@
-Current item: time one-row remote activation reads and parallel prompt experts on real text | started 2026-12-18 18:35:14 UTC | next: validate greedy and seeded generation through the hybrid adapter | latest B1 32768 DRAM utilization: 43.40% at b808f171748 QOGXA
+Current item: separate error in cached keys and values from downstream routing errors | started 2026-12-18 18:37:15 UTC | next: validate the hybrid adapter for server rollout | latest B1 32768 DRAM utilization: 42.84% at 313ec892ff8 QOGXAC
 
 # Inkling 2 Mini on QB2
 
@@ -973,3 +973,7 @@ The separate fused probe at 78a9c8d9c17 passed all ten exact checks at B1 and B1
 Estimate 0.05 h plus 0.04 device h to verify the combined schedule on shared text. Median single-visit gains project to 0.70 ms per step at B1, including both activation transfers. Mode 3 projects to 20 ms saved on 128 inputs. Use one selector to keep the transfers identical between measurements and release.
 
 Also select the mask-free interior page special case for exact FP16 wide attention. At 827b8f57a9b it matched both comparison outputs and reduced a global 2048-token layer from 87.12 to 74.25 ms after 32K. That saves up to 0.103 s per subsequent 2048-token chunk over eight global visits.
+
+### Isolating prior-context drift
+
+Estimate 0.07 h for the CPU diagnostic and 0.04 h to run it. Evaluate attention on the same new queries using the complete original FP32 history, the original history rounded to the cache format, and actual device history. Preserve the relative bias, sink, sliding mask and all current-interval keys and values. Isolate history sensitivity even when the earlier visits have already diverged on the suffix. A preliminary check over the first local and global visit reproduced FP32 context within relative L2 8.7e-8 and 3.3e-8. The mean mass on the prefix was 17.8% and 51.5% respectively for every 40th query.
