@@ -321,6 +321,9 @@ FORCE_INLINE Att att_ctx(uint32_t idx, uint32_t pl) {
 #ifndef QSA_TAILLATE
 #define QSA_TAILLATE 1
 #endif
+#ifndef QSA_LDMSEL
+#define QSA_LDMSEL 1
+#endif
 #ifndef QSA_GSEL_HIST
 #define QSA_GSEL_HIST 0
 #endif
@@ -372,6 +375,54 @@ FORCE_INLINE uint32_t qsa_kth_largest(uint32_t* a, uint32_t n, uint32_t k) {
         }
     }
     return a[t];
+}
+
+// k-th largest (1-based, 1 <= k <= n) of a[0..n-1] for arrays in local data memory (reorders a): MSD radix passes of
+// 256 bins over the min-normalised key range (h: 256 words), compacting the deciding bin in place, quickselect for
+// the last <= 64 keys. gt / eq: keys of a greater than / equal to the result.
+FORCE_INLINE uint32_t qsa_select_ldm(uint32_t* a, uint32_t n, uint32_t k, uint32_t* h, uint32_t& gt, uint32_t& eq) {
+    uint32_t lo = 0xFFFFFFFFu, hi = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        lo = a[i] < lo ? a[i] : lo;
+        hi = a[i] > hi ? a[i] : hi;
+    }
+    gt = 0;
+    eq = 0;
+    while (n > 64 && hi > lo) {
+        uint32_t sh = 0;
+        while (((hi - lo) >> sh) >= 256) {
+            sh++;
+        }
+        for (uint32_t b = 0; b < 256; b++) {
+            h[b] = 0;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            h[(a[i] - lo) >> sh]++;
+        }
+        uint32_t cum = 0, b = 255;
+        while (cum + h[b] < k) {  // the bins sum to n >= k
+            cum += h[b];
+            b--;
+        }
+        k -= cum;
+        gt += cum;
+        uint32_t m = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            if (((a[i] - lo) >> sh) == b) {
+                a[m++] = a[i];
+            }
+        }
+        n = m;
+        const uint32_t nlo = lo + (b << sh), top = nlo + ((1u << sh) - 1);
+        hi = top < hi ? top : hi;
+        lo = nlo;
+    }
+    const uint32_t T = hi == lo ? lo : qsa_kth_largest(a, n, k);
+    for (uint32_t i = 0; i < n; i++) {
+        gt += a[i] > T ? 1 : 0;
+        eq += a[i] == T ? 1 : 0;
+    }
+    return T;
 }
 
 // leader -> all cores of its group (attention indices a0 .. a0 + n - 1, the leader last): `bytes` from local `src`
@@ -1116,7 +1167,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         // more than max(RS, G / RS) sparse lists per round.
         // QSA_LDM: the selection's random-access arrays (radix histograms, small candidate lists, the gather-select
         // and local-select quickselect arrays) live in BRISC local data memory (4 KB of .bss), not in L1
-        static uint32_t lbuf[QSA_LDM ? 1024 : 1];
+        static uint32_t lbuf[QSA_LDM ? 1024 + 256 : 1];  // + 256: qsa_select_ldm bins
         const uint32_t hist = DMA("hist"), msg = hist + 2048, rmsg = hist + 4096, msg2 = hist + 5120;
         uint32_t* const lb = QSA_LDM ? lbuf : reinterpret_cast<uint32_t*>(hist);  // hist area: 8 KB, same layout
         const uint32_t acc = reinterpret_cast<uint32_t>(lb + 256);
@@ -1248,10 +1299,14 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                             a[tot++] = lp[1 + e];
                         }
                     }
-                    Tq = tot >= TOPK ? qsa_kth_largest(a, tot, TOPK) : 0;
-                    for (uint32_t e = 0; e < tot; e++) {
-                        gt += a[e] > Tq ? 1 : 0;
-                        eq += a[e] == Tq ? 1 : 0;
+                    if (QSA_LDMSEL && QSA_LDM && tot >= TOPK) {
+                        Tq = qsa_select_ldm(a, tot, TOPK, lbuf + 1024, gt, eq);
+                    } else {
+                        Tq = tot >= TOPK ? qsa_kth_largest(a, tot, TOPK) : 0;
+                        for (uint32_t e = 0; e < tot; e++) {
+                            gt += a[e] > Tq ? 1 : 0;
+                            eq += a[e] == Tq ? 1 : 0;
+                        }
                     }
                 }
                 stamp<cb_ts>(30);
@@ -1294,7 +1349,12 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 }
                 const uint32_t rk = (TOPK * 3 / 2) / st + 1;
                 if (ns > rk) {
-                    T0 = qsa_kth_largest(sp, ns, rk);
+                    if (QSA_LDMSEL && QSA_LDM) {
+                        uint32_t g0 = 0, e0 = 0;
+                        T0 = qsa_select_ldm(sp, ns, rk, lbuf + 1024, g0, e0);
+                    } else {
+                        T0 = qsa_kth_largest(sp, ns, rk);
+                    }
                 }
             }
             stamp<cb_ts>(28);
@@ -1337,15 +1397,22 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 qa = lb;
             }
             stamp<cb_ts>(29);
-            T = ncand >= need ? qsa_kth_largest(qa, ncand, need) : 0;
-            if (QSA_TIECAP && ncand >= need) {
+            if (QSA_LDMSEL && QSA_LDM && qa == lb && ncand >= need) {
                 uint32_t gt = 0, eq = 0;
-                for (uint32_t e = 0; e < ncand; e++) {
-                    gt += qa[e] > T ? 1 : 0;
-                    eq += qa[e] == T ? 1 : 0;
-                }
-                tie = gt + eq > TOPK;
+                T = qsa_select_ldm(qa, ncand, need, lbuf + 1024, gt, eq);
+                tie = QSA_TIECAP && gt + eq > TOPK;
                 allowed = TOPK - gt;
+            } else {
+                T = ncand >= need ? qsa_kth_largest(qa, ncand, need) : 0;
+                if (QSA_TIECAP && ncand >= need) {
+                    uint32_t gt = 0, eq = 0;
+                    for (uint32_t e = 0; e < ncand; e++) {
+                        gt += qa[e] > T ? 1 : 0;
+                        eq += qa[e] == T ? 1 : 0;
+                    }
+                    tie = gt + eq > TOPK;
+                    allowed = TOPK - gt;
+                }
             }
             rounds = 1;
             stamp<cb_ts>(31);
