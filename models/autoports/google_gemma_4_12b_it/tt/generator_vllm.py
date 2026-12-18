@@ -78,8 +78,8 @@ class Gemma4ForCausalLM:
         obj.tt_supported_decode_batch_sizes = obj.buckets
         t0 = time.time()
         obj.dec = DecodeModel(mesh_device, obj.cfg, max_pos=max_seq_len + 1024)
-        for B in obj.buckets:  # persistent decode L1 first: top of L1, below nothing that prefill may free
-            obj.dec.bucket(B)
+        obj.dec.bucket(obj.buckets[0])  # shared bucket L1 at the top of L1 (see DecodeModel.l1_tensors)
+        obj.l1_addrs = obj.dec.l1_addrs(obj.buckets[0])
         t1 = time.time()
         obj.pre = PrefillModel(mesh_device, obj.cfg, max_pos=max_seq_len + 8192, load_embedding=obj.dec.table)
         _log(
@@ -90,6 +90,7 @@ class Gemma4ForCausalLM:
         obj.tables = {}  # bucket -> {group: device table [B, W]}
         obj.W = None
         obj.traces = {}
+        obj._order = []
         obj.base_seed = [None] * max(BUCKETS)
         obj.steps = 0
         obj.host_steps = 0
@@ -216,7 +217,13 @@ class Gemma4ForCausalLM:
     def _trace(self, B):
         if B in self.traces:
             return self.traces[B]
+        if self.traces:  # free the previous bucket's L1: this bucket's buffers take the same addresses
+            prev = max(self.traces, key=lambda b: self._order.index(b))
+            self.dec.free_bucket_l1(prev)
+        self._order.append(B)
         bk = self.dec.bucket(B)
+        if self.dec.l1_addrs(B) != self.l1_addrs:
+            raise RuntimeError(f"bucket {B} L1 at {self.dec.l1_addrs(B)} != shared {self.l1_addrs}")
         tabs = self._tables_dev(B)
         self.dec.set_inputs(bk, [0] * B, [-1] * B)
         self.dec.step(bk, self.cache, tabs)  # compile
@@ -269,15 +276,11 @@ class Gemma4ForCausalLM:
         slots = list(range(B)) if empty_slots is None else [int(s) for s in empty_slots]
         tabs = page_tables_per_layer if page_tables_per_layer is not None else [page_table] * self.cfg.n_layers
         Bb = self._bucket_of(B)
-        self.dec.bucket(Bb)  # create before releasing decode L1 (bucket buffers are part of the released set)
-        self.dec.release_l1()
-        try:
-            h = self.pre.prefill_forward(tokens, starts, ends, tabs, self.cache)  # [Bpad, 3840] bf16, replicated
-            hh = ttnn.to_torch(ttnn.get_device_tensors(h)[0]).float().reshape(-1, self.cfg.hidden)[:B]
-            ttnn.deallocate(h)
-        finally:
-            ttnn.synchronize_device(self.mesh)
-            self.dec.restore_l1()
+        if Bb not in self.traces:
+            raise RuntimeError("prefill before decode warmup")
+        h = self.pre.prefill_forward(tokens, starts, ends, tabs, self.cache)  # [Bpad, 3840] bf16, replicated
+        hh = ttnn.to_torch(ttnn.get_device_tensors(h)[0]).float().reshape(-1, self.cfg.hidden)[:B]
+        ttnn.deallocate(h)
         self.prefill_rows += B
         bk = self.dec.bucket(Bb)
         par = len(self.dec.layer_ids) % 2
@@ -337,8 +340,10 @@ class Gemma4ForCausalLM:
             raise ValueError("reload_inputs and reload_page_table are exclusive")
         n = int(tokens.shape[0])
         B = self._bucket_of(n)
+        if B not in self.traces:
+            raise RuntimeError(f"decode bucket {B} was not captured in warmup")
         bk = self.dec.bucket(B)
-        tid = self._trace(B)
+        tid = self.traces[B]
         if slot_remap is not None:
             remap = [int(r) for r in torch.as_tensor(slot_remap).flatten().tolist()]
             old = list(self.base_seed)

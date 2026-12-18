@@ -178,14 +178,9 @@ def qkv_out_tensors(mesh, batch, nq, nkv, hd, start=0):
         (32, hd), shard_grid, ttnn.ShardStrategy.HEIGHT, use_height_and_width_as_shard_shape=True
     )
 
-    def mk(nh):
-        return ttnn.from_torch(
-            torch.zeros(1, batch, nh, hd),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            memory_config=mem,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    def mk(nh):  # no staging copy: the allocation pattern is the same for every batch size
+        return ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, batch, nh, hd]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, mem
         )
 
     return mk(nq), mk(nkv), mk(nkv)

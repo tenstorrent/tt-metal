@@ -84,14 +84,7 @@ def concat_out_tensor(mesh, B, nh, hd, start=0):
         ttnn.BufferType.L1,
         ttnn.ShardSpec(grid, [32, hd], ttnn.ShardOrientation.ROW_MAJOR),
     )
-    return ttnn.from_torch(
-        torch.zeros(1, 1, 32, nh * hd),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=mesh,
-        memory_config=mem,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-    )
+    return ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, nh * hd]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, mem)
 
 
 def sdpa_ck():
@@ -221,88 +214,22 @@ class DecodeModel:
             self.buckets[B] = bk
         return self.buckets[B]
 
-    # ---------------------------------------------------------------- persistent L1 around prefill
-    def _l1_slots(self):
-        """(bucket, kind, index) of every persistent L1 tensor, in creation order (index None = attn)."""
-        out = []
-        for B in sorted(self.buckets, key=lambda b: self.buckets[b].order):
-            for kind in ("sliding", "global"):
-                for j in range(3):
-                    out.append((B, kind, j))
-            for kind in ("sliding", "global"):
-                out.append((B, kind, None))
-        return out
-
-    def _get(self, slot):
-        B, kind, j = slot
+    # ---------------------------------------------------------------- shared persistent L1 of the buckets
+    # Every bucket's q/k/v and concat-heads buffers have the same per-bank size whatever B is, and only one bucket
+    # runs at a time, so all buckets share one set of L1 addresses: build and capture a bucket, free its L1 buffers,
+    # and the next bucket's land at the same addresses (checked). Only one set stays allocated (~192 KB per core;
+    # L1 allocation is lockstep over cores, and prefill's static circular buffers need ~1.1 MB of the 1.5 MB).
+    def l1_tensors(self, B):
         bk = self.buckets[B]
-        return bk.attn[kind] if j is None else bk.qkv[kind][j]
+        return [*bk.qkv["sliding"], *bk.qkv["global"], bk.attn["sliding"], bk.attn["global"]]
 
-    def _set(self, slot, t):
-        B, kind, j = slot
-        bk = self.buckets[B]
-        if j is None:
-            bk.attn[kind] = t
-        else:
-            q = list(bk.qkv[kind])
-            q[j] = t
-            bk.qkv[kind] = tuple(q)
+    def l1_addrs(self, B):
+        return [t.buffer_address() for t in self.l1_tensors(B)]
 
-    def release_l1(self):
-        """Free the decode buckets' persistent L1 buffers (q/k/v and concat-heads outputs) so prefill programs get
-        the whole L1 (L1 allocation is lockstep over all cores: every sharded buffer reserves its shard on every
-        core, and prefill's static circular buffers need ~1.1 MB). restore_l1() puts them back at the same
-        addresses, which traces and programs have baked in."""
-        assert not getattr(self, "_released", None)
-        self._released = []
-        for slot in self._l1_slots():
-            t = self._get(slot)
-            self._released.append((slot, t.shape, t.dtype, t.layout, t.memory_config(), t.buffer_address(), t))
+    def free_bucket_l1(self, B):
+        for t in self.l1_tensors(B):
             ttnn.deallocate(t)
-
-    def _spacer(self, nbytes):
-        """An L1 buffer of nbytes per bank (fills a gap so the next allocation lands below it)."""
-        mem = ttnn.MemoryConfig(
-            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-            ttnn.BufferType.L1,
-            ttnn.ShardSpec(
-                ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
-                [1, nbytes // 2],
-                ttnn.ShardOrientation.ROW_MAJOR,
-            ),
-        )
-        return ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, nbytes // 2]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, mem
-        )
-
-    def restore_l1(self):
-        rel, self._released = self._released, None
-        swap = {}
-        self._spacers = getattr(self, "_spacers", [])
-        # top-down allocator: re-create highest original address first, filling any freed gap with a spacer
-        for slot, shape, dtype, layout, mem, addr, old in sorted(rel, key=lambda r: -r[5]):
-            t = ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), dtype, layout, self.mesh, mem)
-            if t.buffer_address() > addr:  # something above was freed meanwhile: fill the gap, then retry
-                gap = t.buffer_address() - addr
-                ttnn.deallocate(t)
-                self._spacers.append(self._spacer(gap))
-                t = ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), dtype, layout, self.mesh, mem)
-            if t.buffer_address() != addr:
-                try:
-                    bufs = [
-                        (b.address, b.max_size_per_bank)
-                        for b in ttnn._ttnn.reports.get_buffers(self.mesh)
-                        if "L1" in str(b.buffer_type)
-                    ]
-                    print("live L1 buffers (address, bytes per bank):", sorted(bufs, reverse=True)[:40], flush=True)
-                except Exception as e:  # noqa: BLE001
-                    print("buffer report unavailable", e)
-                raise RuntimeError(f"decode L1 buffer {slot} came back at {t.buffer_address()} != {addr}")
-            self._set(slot, t)
-            swap[id(old)] = t
-        for L in self.layers:  # cached program io lists name the tensors
-            for key, (pr1, io1, pr4, io4) in L.progs.items():
-                L.progs[key] = (pr1, [swap.get(id(x), x) for x in io1], pr4, [swap.get(id(x), x) for x in io4])
+        self.buckets[B].l1_freed = True
 
     def set_inputs(self, bk, tok, pos):
         """Host -> device: tok [B] ints, pos [B] ints (-1 = inactive slot)."""
