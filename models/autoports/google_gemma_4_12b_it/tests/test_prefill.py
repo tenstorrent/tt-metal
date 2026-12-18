@@ -266,43 +266,60 @@ def aiclk():
 
 
 def run_timing(args):
+    import threading
+
     sys.path.insert(0, os.path.join(MODEL, "scripts"))
     import roofline
 
     lens = [int(x) for x in args.lens.split(",")]
+    step = args.step
     mesh = open_mesh()
     try:
         pm = P.PrefillModel(mesh, chunk=args.chunk, mm_fidelity=FID[args.fid])
         from vllm_tables import VllmBlockSim
 
-        nb = max(lens) // 64 + 2 * (max(lens) // 256) + 64
+        L = max(lens)
+        nb = L // 256 + 5 * ((1024 + step) // 64 + 2) + 64
         cache = allocate(mesh, nb)
-        print(f"cache blocks {nb} = {cache.bytes_per_device()/2**30:.2f} GiB/device", flush=True)
+        print(f"cache blocks {nb} = {cache.bytes_per_device()/2**30:.2f} GiB/device, scheduler step {step}", flush=True)
+
+        def one(L, ids, timer_on):
+            sim = VllmBlockSim(nb)
+            pm.timer = P.Timer(mesh, timer_on)
+            clk = {}
+            th = threading.Thread(target=lambda: (time.sleep(min(2.0, 0.3 + L / 1e5)), clk.setdefault("c", aiclk())))
+            ttnn.synchronize_device(mesh)
+            t = time.perf_counter()
+            th.start()
+            for s in range(0, L, step):
+                e = min(L, s + step)
+                rows = sim.step("r", s, e - s)
+                tabs = tables_for(rows, width=max(4096, L // 64 + 1))
+                o = pm.prefill_forward(ids[None], [s], [e], tabs, cache)
+                ttnn.deallocate(o)
+            ttnn.synchronize_device(mesh)
+            dt = time.perf_counter() - t
+            th.join()
+            return dt, clk.get("c")
+
         for L in lens:
             ids = torch.randint(100, 200000, (L,))
-            for rep in range(2 if L <= 32768 else 1):
-                sim = VllmBlockSim(nb)
-                rows = sim.step("r", 0, L)
-                tabs = tables_for(rows, width=max(4096, L // 64 + 1))
-                pm.timer = P.Timer(mesh, args.parts and rep == 1 or (args.parts and L > 32768))
-                ttnn.synchronize_device(mesh)
-                t = time.perf_counter()
-                o = pm.prefill_forward(ids[None], [0], [L], tabs, cache)
-                ttnn.synchronize_device(mesh)
-                dt = time.perf_counter() - t
-                ttnn.deallocate(o)
-                clk = aiclk() if rep == 0 else ""
+            reps = ["warm", "run"] if L <= 32768 else ["run"]
+            if args.parts and L <= args.parts_max:
+                reps.append("parts")
+            for rep in reps:
+                dt, clk = one(L, ids, rep == "parts")
                 fl16 = roofline.fpu_floor_s(L, 16)
                 fl32 = roofline.fpu_floor_s(L, 32)
                 print(
-                    f"L={L} rep{rep}: {dt:.3f}s {L/dt:.0f} tok/s | FPU floor HiFi2 {fl32:.3f}s (util {fl32/dt:.3f}) "
+                    f"L={L} {rep}: {dt:.3f}s {L/dt:.0f} tok/s | FPU floor HiFi2 {fl32:.3f}s (util {fl32/dt:.3f}) "
                     f"LoFi {fl16:.3f}s (util {fl16/dt:.3f}) aiclk {clk}",
                     flush=True,
                 )
-                if pm.timer.on:
+                if rep == "parts":
                     tot = sum(pm.timer.t.values())
                     for k2, v in sorted(pm.timer.t.items(), key=lambda kv: -kv[1]):
-                        print(f"   {k2:22s} {v:8.3f}s {100*v/tot:5.1f}%  n={pm.timer.n[k2]}")
+                        print(f"   {k2:22s} {v:8.3f}s {100*v/tot:5.1f}%  n={pm.timer.n[k2]}", flush=True)
     finally:
         ttnn.close_mesh_device(mesh)
 
@@ -331,6 +348,8 @@ if __name__ == "__main__":
     ap.add_argument("--len", type=int, default=3000)
     ap.add_argument("--lens", default="128,4096,32768")
     ap.add_argument("--parts", action="store_true")
+    ap.add_argument("--parts-max", type=int, default=32768)
+    ap.add_argument("--step", type=int, default=8192)
     ap.add_argument("--embed", action="store_true")
     a = ap.parse_args()
     {"layers": run_layers, "logits": run_logits, "chunked": run_chunked, "timing": run_timing, "build": run_build}[
