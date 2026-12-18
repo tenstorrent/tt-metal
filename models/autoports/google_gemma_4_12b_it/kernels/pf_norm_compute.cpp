@@ -17,6 +17,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/bcast.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
@@ -52,7 +53,7 @@ static void part_sums(uint32_t cb) {
         cb_reserve_back(CB_SQ, T);
         if constexpr (FPU) {
             reconfig_full_operand(cb, cb);
-            mul_tiles_init(cb, cb);
+            mul_init(cb, cb);
             for (uint32_t c0 = 0; c0 < T; c0 += 8) {
                 const uint32_t m = T - c0 < 8 ? T - c0 : 8;
                 tile_regs_acquire();
