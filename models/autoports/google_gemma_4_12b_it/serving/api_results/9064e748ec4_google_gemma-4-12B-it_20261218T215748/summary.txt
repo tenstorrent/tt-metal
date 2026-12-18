@@ -1,0 +1,5 @@
+tt-metal commit: 9064e748ec4  suite commit: 560d03fc50f80b6ddbe7870872edc37c89c18bbf  model: google/gemma-4-12B-it  port: 8011  pytest rc: 1
+            f"Test failed: {penalty_param}={penalty_val} on {prompt_name}: {failure}"
+E       AssertionError: Test failed: repetition_penalty=1.5 on natural_repetition: repetition_penalty did not increase diversity: mean unique ratio 0.7527 -> 0.7487 (seed 1234: unique ratio 0.7568 -> 0.7363, top-word share 0.0541 -> 0.0549; seed 1: unique ratio 0.7260 -> 0.7363, top-word share 0.0685 -> 0.0549; seed 2: unique ratio 0.7671 -> 0.7792, top-word share 0.0548 -> 0.0519; seed 3: unique ratio 0.7568 -> 0.7556, top-word share 0.0541 -> 0.0444; seed 4: unique ratio 0.7568 -> 0.7363, top-word share 0.0541 -> 0.0549)
+FAILED llm_module/test_vllm_chat_completions.py::test_penalties[repetition_penalty-1.5-natural_repetition-messages1]
+1 failed, 21 passed in 459.22s (0:07:39)

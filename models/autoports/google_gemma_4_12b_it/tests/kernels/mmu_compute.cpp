@@ -18,7 +18,7 @@ constexpr uint32_t REPS = get_compile_time_arg_val(6);
 constexpr uint32_t MODE = get_compile_time_arg_val(7);
 
 void kernel_main() {
-    mm_init(cb_in0, cb_in1, cb_out);
+    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_in0, cb_in1, cb_out);
     cb_wait_front(cb_in0, KT);
     cb_wait_front(cb_in1, NG * CT * KT);
     if constexpr (MODE == 0) {
