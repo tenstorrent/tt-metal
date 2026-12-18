@@ -143,7 +143,9 @@ def main():
             print(
                 f"layer {li} ({'full' if full else 'sliding'}): "
                 + " ".join(f"{k}={v:.5f}" for k, v in res.items())
-                + f" x_next max-rel={rel:.4f}",
+                + f" x_next max-rel={rel:.4f}"
+                + f" gain xn_next={(xnd * xn_next).sum() / (xn_next * xn_next).sum():.5f}"
+                + f" y={(d[:, qkv_cols + 256 * 32 : qkv_cols + 256 * 32 + 3840] * y).sum() / (y * y).sum():.5f}",
                 flush=True,
             )
             torch.save(

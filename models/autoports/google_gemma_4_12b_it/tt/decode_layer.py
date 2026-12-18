@@ -93,6 +93,16 @@ def cbd(idx, cores_crs, ntiles, dtype=ttnn.bfloat16, tile=ACT_TILE, tensor=None,
     return ttnn.CBDescriptor(total_size=ntiles * page, core_ranges=cores_crs, format_descriptors=[fmt])
 
 
+def decode_fidelity():
+    f = os.environ.get("GEMMA4_DECODE_FIDELITY", "hifi2").lower()
+    return {
+        "lofi": ttnn.MathFidelity.LoFi,
+        "hifi2": ttnn.MathFidelity.HiFi2,
+        "hifi3": ttnn.MathFidelity.HiFi3,
+        "hifi4": ttnn.MathFidelity.HiFi4,
+    }[f]
+
+
 class _RA(dict):
     """rt[x][y] = args, converted to ttnn.RuntimeArgs per kernel core set."""
 
@@ -201,7 +211,7 @@ class DecodeLayerM:
         dbg_parts=None,
         tokens=None,
         ts=None,
-        fidelity=ttnn.MathFidelity.HiFi2,
+        fidelity=None,
     ):
         """Returns (kernels, cbs, semaphores) for the M cores of one layer."""
         full = self.cfg.is_full(layer_idx)
@@ -265,9 +275,9 @@ class DecodeLayerM:
                 ]
                 + tbl
             )
-        return self._program(named, rd, wr, cp, n_attn, wdt, fidelity)
+        return self._program(named, rd, wr, cp, n_attn, wdt, fidelity or decode_fidelity())
 
-    def build_lmhead(self, lm_head, logits, fidelity=ttnn.MathFidelity.HiFi2):
+    def build_lmhead(self, lm_head, logits, fidelity=None):
         named = [
             ("ring_tiles", self.ring_tiles),
             ("w_tile_bytes", WTILE_BYTES[lm_head.dtype]),
@@ -299,7 +309,7 @@ class DecodeLayerM:
                 + [self.bufs.xn.buffer_address(), 0, 0, 0, 0, logits.buffer_address(), 0, per]
                 + pages
             )
-        return self._program(named, rd, wr, cp, 0, lm_head.dtype, fidelity, lmhead=True)
+        return self._program(named, rd, wr, cp, 0, lm_head.dtype, fidelity or decode_fidelity(), lmhead=True)
 
     def mc_for(self, o):
         """Multicast rectangles in the order of owner o's writer NOC (NOC1 for half 0: start = larger y)."""
