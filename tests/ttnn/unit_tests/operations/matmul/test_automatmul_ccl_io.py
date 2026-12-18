@@ -267,10 +267,11 @@ def test_ag_options(mesh_device, device_params, axis, path, opt):
 @AXES
 @pytest.mark.timeout(TIMEOUT)
 @pytest.mark.parametrize("path", ["fused", "split"])
-@pytest.mark.parametrize("h", [1088, 2176])
+@pytest.mark.parametrize("h", [1088, 2176, 4352])
 def test_ag_swiglu_tt_weight(mesh_device, device_params, axis, path, h):
     """tt-metal's fuse_swiglu weight (per die [g0, u0, g1, u1, ...] tile pairs), read in place. GCL4 (F22): h 2176 (N'
-    4352, Nt % 8 == 0) was read as bank-major strips (the pair fold took two gates or two ups); natural order now"""
+    4352) and 4352 (N' 8704), Nt % 8 == 0, were read as bank-major strips (the pair fold took two gates or two ups);
+    natural order now"""
     n = ngroups(axis)[1]
     S, K = 256, 5120
     torch.manual_seed(0)
