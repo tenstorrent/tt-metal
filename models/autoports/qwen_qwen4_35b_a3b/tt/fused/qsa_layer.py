@@ -27,7 +27,21 @@ HUB = 109
 NPROJ = 56
 PROJ = list(range(NPROJ))
 ATT0, NATT = 66, 43
-STREAM = os.environ.get("QSA_STREAM", "0") == "1"  # QSA_STREAM (kernel define and the DM scratch layout)
+# QSA_STREAM (kernel define and the DM scratch layout): fixed-size key window instead of page-table-sized key arrays.
+# "1" / "0" force it; "auto" (default): only when the page-table width exceeds STREAM_AUTO_TOKENS, where the per-core key
+# arrays stop fitting L1 at B=32 (r77: +2 ms per step at B=32 32K when forced on, so servers up to 122880 tokens and a
+# little page-table slack keep it off).
+STREAM_MODE = os.environ.get("QSA_STREAM", "auto")
+STREAM_AUTO_TOKENS = 131072
+
+
+def use_stream(MB):
+    """QSA_STREAM for a page table of MB blocks per user."""
+    if STREAM_MODE in ("0", "1"):
+        return STREAM_MODE == "1"
+    return MB * 64 > STREAM_AUTO_TOKENS
+
+
 ATT = list(range(ATT0, ATT0 + NATT))
 HCR = list(range(66))  # rectangle (0,0)-(10,5)
 XFR = list(range(66))  # rectangle (0,0)-(10,5)
@@ -175,6 +189,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0, res=(0, 0, 0)):
     """One parity program (par selects the all-reduce slot/semaphore). Returns (MeshProgramDescriptor, LayoutAlloc,
     leader cores)."""
     la = LayoutAlloc()
+    STREAM = use_stream(ptw // 4)
     hcp = HC + [HUB]
     leaders = [ATT0 + u * G + G - 1 for u in range(B)]
     NT = (G + 3) // 4
@@ -531,7 +546,9 @@ class QsaAttnLayer:
         G = NATT // B
         MB = state.qsa_MB
         max_own = (MB + G - 1) // G
-        assert not STREAM or max_own * 16 <= 65536, f"QSA_STREAM: uint16 key indices, {max_own * 16} keys per core"
+        assert (
+            not use_stream(MB) or max_own * 16 <= 65536
+        ), f"QSA_STREAM: uint16 key indices, {max_own * 16} keys per core"
         keys_tiles = max(1, (max_own * 64 + 4095) // 4096)
         t = dict(
             hin=hin,
