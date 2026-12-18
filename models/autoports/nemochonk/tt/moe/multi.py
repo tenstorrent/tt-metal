@@ -330,6 +330,10 @@ def bind_moe(layer, b, site, old, res, out, batch, *, depth=4, pipeline=False, p
         )
         for group in groups:
             add(group.fragment(layer, b, batch, router.peers, storage, depth, pipeline, reuse, striped))
+        if layer.batch_routing:
+            for desc in kernels:
+                if desc.kernel_source in (str(HERE / "multi_route.cpp"), str(HERE / "multi_traffic.cpp")):
+                    desc.defines = [*desc.defines, ("NEMO_MOE_SCHEDULE", str(layer.batch_routing << 21))]
         if profile or pipeline:
             defines = [("NEMO_MOE_PIPELINE", str(int(pipeline)))]
             if pipeline and parallel and layer.half_row:

@@ -51,6 +51,7 @@ def main():
     p.add_argument("--cache", type=Path)
     p.add_argument("--layers", nargs="+", type=int, default=[5])
     p.add_argument("--batches", nargs="+", type=int, default=[2, 4, 8, 16])
+    p.add_argument("--routing", nargs="+", type=int, choices=range(16), default=[MoE.batch_routing])
     p.add_argument("--profile", action="store_true")
     p.add_argument("--depth", nargs="+", type=int, default=[4])
     p.add_argument("--pipeline", nargs="+", type=int, choices=[0, 1], default=[0])
@@ -110,6 +111,7 @@ def main():
                         readers,
                         level,
                         credits,
+                        routing,
                     ) in product(
                         a.pipeline,
                         a.reuse,
@@ -123,7 +125,10 @@ def main():
                         a.reader_mode,
                         a.cache_level,
                         a.credits,
+                        a.routing,
                     ):
+                        MoE.batch_routing = routing
+                        print("routing", routing, flush=True)
                         MoE.reader_mode = readers
                         MoE.cache_level = level
                         c1, c2 = map(int, credits.split(","))

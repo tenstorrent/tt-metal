@@ -35,6 +35,7 @@ class Prompt:
     gate_panels = True
     planner = None
     gate_readers = 0
+    routing = 0
     diagonals = 0
     route_rows = None
     share_tiles = False
@@ -366,6 +367,12 @@ class Prompt:
             for k in ks:
                 if role(k) == "exchange.cpp":
                     k.defines = [*k.defines, ("NEMO_PROJECTION_AHEAD", "1")]
+        if self.routing:
+            # The same Q25 probabilities are used in both the parallel
+            # projection workers and the short prompt row helper.
+            for k in ks:
+                if role(k) in {"weights.cpp", "exchange.cpp", "wide_io.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_MOE_SCHEDULE", str(self.routing << 21))]
         if self.diagonals:
             assert self.l1 and self.partitioned and self.projection_ahead == 4 and self.gate_panels
             for k in ks:

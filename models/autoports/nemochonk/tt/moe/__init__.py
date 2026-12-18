@@ -263,6 +263,7 @@ class MoE:
 
     single_readers = 31
     schedule = 7
+    batch_routing = 0
     profile_workers = False
     precise = True
     correction = True
