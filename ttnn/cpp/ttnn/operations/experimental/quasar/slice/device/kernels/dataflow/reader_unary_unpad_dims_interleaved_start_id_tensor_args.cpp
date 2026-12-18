@@ -52,6 +52,11 @@ void kernel_main() {
     const auto start_tensor_accessor = TensorAccessor(tensor::start);
     const auto end_tensor_accessor = TensorAccessor(tensor::end);
 
+    // Each index tensor holds num_dims values at the start of its page 0: read only those (rounded up to the 16 B NoC
+    // alignment), not a whole input tile, which runs past the end of a small index buffer (and of L1 when the buffer
+    // sits at the top of an L1 bank).
+    constexpr uint32_t index_bytes = (num_dims * sizeof(uint32_t) + 15) & ~15u;
+
     // Read start and end indices from tensors using TensorAccessor
     uint32_t start_indices[num_dims];
     uint32_t end_indices[num_dims];
@@ -61,7 +66,7 @@ void kernel_main() {
     // loads can return lines cached by an earlier read (e.g. the previous call's start indices). No-op on WH/BH.
 
     // Read start tensor data using separate circular buffer
-    noc.async_read(start_tensor_accessor, cb_tensor, tile_size, {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read(start_tensor_accessor, cb_tensor, index_bytes, {.page_id = 0}, {.offset_bytes = 0});
     noc.async_read_barrier();
     {
         const auto cb_tensor_lock = cb_tensor.scoped_lock(0, num_dims);
@@ -71,7 +76,7 @@ void kernel_main() {
     }
 
     // Read end tensor data using separate circular buffer
-    noc.async_read(end_tensor_accessor, cb_tensor, tile_size, {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read(end_tensor_accessor, cb_tensor, index_bytes, {.page_id = 0}, {.offset_bytes = 0});
     noc.async_read_barrier();
     {
         const auto cb_tensor_lock = cb_tensor.scoped_lock(0, num_dims);
