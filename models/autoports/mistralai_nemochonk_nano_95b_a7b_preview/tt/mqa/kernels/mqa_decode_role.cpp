@@ -135,7 +135,6 @@ constexpr uint32_t s_patch = NAMED("s_patch");    // BRISC -> NCRISC: patched ke
 constexpr uint32_t s_sel = NAMED("s_sel");        // BRISC -> NCRISC: selected list ready
 constexpr uint32_t s_stat = NAMED("s_stat");      // leader: h-statistics partials landed (NW)
 constexpr uint32_t s_kln = NAMED("s_kln");        // owner: the new indexer key landed in I_KLN (kI split)
-constexpr uint32_t cb_kln = NAMED("cb_kln");      // kI split, TRISC -> NCRISC: the normalized new indexer key
 constexpr uint32_t s_qln = NAMED("s_qln");        // group: normalized indexer q / key tiles landed (1)
 constexpr uint32_t s_cq = NAMED("s_cq");          // CCL core: q heads staged (NB)
 constexpr uint32_t s_ch0 = NAMED("s_ch0");        // CCL core: round-1 chip histograms staged (NB)
@@ -146,7 +145,8 @@ constexpr bool EXP_LSCALE = NAMED("EXP_LSCALE") != 0;  // core partials: O scale
 constexpr bool EXP_MASK = NAMED("EXP_MASK") != 0;      // attention mask by doubling NoC copies
 // kI split: the leader multicasts qI alone (right after it); the new indexer key is normalized by the core holding
 // position t (core 1 when that is the leader), off the leader's chain, and written to the owner's I_KLN tile
-constexpr bool EXP_KSPLIT = NAMED("EXP_KSPLIT") != 0;
+// (cores of one group only: with G = 1 the leader would be both consumers of cb_cout)
+constexpr bool EXP_KSPLIT = NAMED("EXP_KSPLIT") != 0 && G > 1;
 // speculative round 2: the previous step's round-1 bucket (per user, DRAM page A_SPEC) gets its low-byte histogram in
 // the first pass; both histograms go out in one exchange; when round 1 lands on that bucket the threshold comes out of
 // it (no rescan, no second exchange), else the normal round 2 runs
@@ -477,15 +477,15 @@ void kernel_main() {
             }
         }
         if (EXP_KSPLIT && kc) {  // the new key (rows 0..3 of faces 0, 1) -> the owner's I_KLN tile
-            cb_wait_front(cb_kln, 1);
-            const uint32_t kb = get_read_ptr(cb_kln);
+            cb_wait_front(cb_cout, COUT_PAGES);  // tile 0 (whole-CB step: the combiner phases start at its base)
+            const uint32_t kb = get_read_ptr(cb_cout);
             const uint32_t dst = ib + I_KLN * 2048;
             noc_async_write(kb, peer_addr(g_own, dst), 128);
             noc_async_write(kb + 512, peer_addr(g_own, dst + 512), 128);
             noc_async_write_barrier();
             noc_semaphore_inc(peer_addr(g_own, get_semaphore(s_kln)), 1);
             noc_async_atomic_barrier();
-            cb_pop_front(cb_kln, 1);
+            cb_pop_front(cb_cout, COUT_PAGES);
         }
         noc_semaphore_wait_min(L1W(get_semaphore(s_qln)), 1);  // the leader's normalized tiles landed
         tr.mark(0x13);
@@ -1688,10 +1688,10 @@ void kernel_main() {
             NL_round_bf16(2);
             NL_tile_regs_commit();
             NL_tile_regs_wait();
-            if constexpr (EXP_KSPLIT) {
-                NL_cb_reserve_back(cb_kln, 1);
-                NL_pack_reconfig_data_format(cb_kln);
-                NL_pack_tile(2, cb_kln, 0);
+            if constexpr (EXP_KSPLIT) {  // kc is never the leader here (G > 1): its cb_cout is free until the combine
+                NL_cb_reserve_back(cb_cout, COUT_PAGES);
+                NL_pack_reconfig_data_format(cb_cout);
+                NL_pack_tile(2, cb_cout, 0);
             } else {
                 NL_pack_reconfig_data_format(cb_cout);  // the packer was last set for cb_p (fp32): kI went out as fp32
                 NL_pack_tile(2, cb_cout, 4);
@@ -1699,7 +1699,7 @@ void kernel_main() {
             NL_tile_regs_release();
             NL_cb_pop_front(cb_p, 2);
             if constexpr (EXP_KSPLIT) {
-                NL_cb_push_back(cb_kln, 1);
+                NL_cb_push_back(cb_cout, COUT_PAGES);
             }
         }
         if (g == 0 || kc) {

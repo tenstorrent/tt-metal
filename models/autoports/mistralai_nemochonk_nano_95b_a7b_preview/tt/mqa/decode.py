@@ -316,7 +316,7 @@ class MQADecode:
             ("x", f32, 2), ("o", f32, 16), ("mx", f32, 2), ("M", f32, 5), ("ofin", bf, 16), ("qrm", bf, N_QA),
             # stackrm: the combiners' (O | l) stack tiles, written by the cores as tile faces; stack: the leader's landing
             ("stackrm", bf, ndt_max * RT * 2), ("stack", bf, LPAGES),
-            ("cout", bf, ndt_max + 8), ("kln", bf, 1),
+            ("cout", bf, ndt_max + 8),
         ):
             cb["cb_" + name] = P.cb(pfx + name, cores, dt, pages)
         # the CCL core holds dm and land too, so it resolves their (common) addresses for its packets
