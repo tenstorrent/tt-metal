@@ -811,7 +811,12 @@ class Qwen4Prefill:
         sblk = ttnn.to_layout(sblk, TILE)  # [1,1,Sq,NB] bf16, -inf past each query's complete groups
         k_top = c.idx_budget // R
         vals, _ = ttnn.topk(sblk, k_top, dim=-1, largest=True, sorted=True)
-        thr = ttnn.to_layout(self.cols(ttnn.to_layout(vals, RM), k_top - 1, k_top), TILE)  # [1,1,Sq,1]
+        if (
+            os.environ.get("QWEN4_PF_THR_OLD", "0") == "1"
+        ):  # A/B only: the 1-column RM slice gave other values on chip 1
+            thr = ttnn.to_layout(self.cols(ttnn.to_layout(vals, RM), k_top - 1, k_top), TILE)  # [1,1,Sq,1]
+        else:  # the k-th largest score = the minimum of the sorted top-k (exact)
+            thr = ttnn.min(vals, dim=-1, keepdim=True)  # [1,1,Sq,1]
         mask2 = os.environ.get("QWEN4_PF_MASK2", "1") == "1"  # bit-identical to token-level scores (MASK_CHECK)
         if mask2 or os.environ.get("QWEN4_PF_MASK_CHECK", "0") == "1":
             # block-level selection expanded to tokens (each complete group's 4 tokens share its score); groups

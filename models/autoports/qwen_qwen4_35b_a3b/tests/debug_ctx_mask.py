@@ -64,6 +64,12 @@ def main():
             thr = ttnn.to_layout(
                 P.cols(ttnn.to_layout(vals, ttnn.ROW_MAJOR_LAYOUT), k_top - 1, k_top), ttnn.TILE_LAYOUT
             )
+            thr_min = ttnn.min(vals, dim=-1, keepdim=True)
+            href = vv[:, :T_, k_top - 1]
+            for nm_, t_ in (("thr_rmslice", thr), ("thr_min", thr_min)):
+                b_ = both(t_)[:, 0, 0, :T_, 0]
+                bad = ~((b_ == href) | (torch.isinf(b_) & torch.isinf(href)))
+                print(f"  [Lv={Lv}] {nm_} vs host vals[:, k-1]: wrong rows per chip {bad.sum(1).tolist()}", flush=True)
             ge = ttnn.ge(sblk, thr)
             sel2 = ttnn.repeat_interleave(ge, R, dim=3)
             tail = ttnn.ge(
