@@ -152,6 +152,14 @@ class Group:
                 depth = (22 if role == EXPERT and cache_level >= 2 else 18) if up else 16
                 if alias:
                     depth = (22 if up else 18) if cache_level == 3 else (24 if up else 19)
+                if cache_level >= 5:
+                    assert dual and striped == (role != EXPERT)
+                    # Split stripes occupy 896 B per tile. Keep the extra
+                    # slots inside the BFP8 layout's static high water.
+                    if up:
+                        depth = 28 if cache_level == 6 and role == GATE else 26
+                    else:
+                        depth = 22 if cache_level == 6 else 21
 
         def kernel(name, config, values):
             return ttnn.KernelDescriptor(

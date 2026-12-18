@@ -1,4 +1,4 @@
-Current item: Screen B16 attention choices against the unpack improvement and check precision candidates | Started 2026-12-18T20:34:59Z | Next: Measure exposed compute in the prompt scatter and plan next experiment | B1 32768 decode DRAM utilization: 66.448% forward, 66.261% sampled (1797624368, split, protected W1)
+Current item: Reduce batched expert traffic on split weights and measure the remaining DRAM gap | Started 2026-12-18T20:35:59Z | Next: Validate packed attention on variable lengths and resume the long replay | B1 32768 decode DRAM utilization: 69.301% forward, 69.054% sampled (1797626213, protected W1, overlap)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1078,3 +1078,9 @@ Estimate 0.14 h to support using native BF16 cache data for replay. Existing 179
 1797625958 L5 B16 C4096/32768 digit modes 0,1,2 times 214.59/211.52/217.70 and 311.43/305.45/311.16 µs. Mode 1 upper bound ~48 µs per step. 1797625996 two-phase stripe unpack both matrices saved 5.3/6.4/21.0 µs on L27 B2/4/8 with exact IDs, scores, activations and outputs checked against the controls.
 
 20:35 UTC. Estimate 0.02 h to add three variants to the pending B16 in-process run. 1797625958 L5 digit 1 and 1797625300 histogram 1 are the isolated winners. Their additive bound is 8 × (5.985 + 3.001) = 71.9 µs out of 23552.5 at 32768. Keep the original paired controls for the nonadditive case. 1797625996 L5 B8 also saved 17.1 µs for both-stripe unpack compared to control.
+
+20:35 UTC. 3cf5fdb78f6 attention comparison staging 0.008 h. B16 expert traffic analysis estimate 0.15 h, prototype if warranted. At 1797624473 C32768 MoE 16.10 ms vs 10.33 ms DRAM. Replaying 120.79 unique selections instead of 160 accesses on 28 layers with 896-byte tiles bounds a saving of 2.95 ms per step before cache and overlap. Check traffic under the latest batched unpack before changing scheduling.
+
+20:38 UTC. 1797626012 a6a527b677 packed DSA, GDP and head. Width 16 full 128×16 median 284.59 ms vs 284.22 without packing the head, so leave head packing off for now. One 193 with fifteen 128 at width 16 took 380.22 vs 1017.14 ms serial, highly mixed 8–255 took 993.99 vs 1190.42 ms. No differences across 98 packed groups. 1797626213 3cf5fdb78f overlap B1 C4096/32768 feedback 6.5800/6.7965 vs 6.6688/6.8826 in 1797621945. Exact 44800 route IDs. Improvement 88.8/86.1 µs. Validate combined with split decode.
+
+1797624473 C32768 sampled B16. At three credits farthest-use eviction over the 1120 layer-steps leaves 123.505/121.874/121.272 reads in the 19/22/24-slot W2 and two W1 caches, 0.132 ms wasted. At 21/26/26 and 22/28/26 the residual is 0.064/0.045 ms. Analysis 0.047 h. Estimate 0.045 h to implement and 0.015 h device. Try enlarging the split streams alone by at most 86 KiB above 628992 bytes in 1797623581, still below 721152 observed in 1797595960. Expected 2–3 µs per layer, with potential extra gains when unblocking W2.

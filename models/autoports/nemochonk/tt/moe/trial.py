@@ -31,7 +31,7 @@ def main():
     p.add_argument("--wide-fp32", action=argparse.BooleanOptionalAction, default=Model.wide_fp32)
     p.add_argument("--reuse", type=int, default=MoE.reuse)
     p.add_argument("--evict", action=argparse.BooleanOptionalAction, default=MoE.evict)
-    p.add_argument("--cache-level", type=int, choices=range(5), default=MoE.cache_level)
+    p.add_argument("--cache-level", type=int, choices=range(7), default=MoE.cache_level)
     p.add_argument("--pipeline", action=argparse.BooleanOptionalAction, default=MoE.pipeline)
     p.add_argument("--overlap-gdp", action=argparse.BooleanOptionalAction, default=Model.overlap_gdp)
     p.add_argument("--padded-route", action=argparse.BooleanOptionalAction, default=MoE.padded_route)
