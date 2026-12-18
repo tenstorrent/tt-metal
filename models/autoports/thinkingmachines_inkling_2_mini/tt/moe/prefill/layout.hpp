@@ -5,17 +5,28 @@
 #include <cstdint>
 
 namespace ink::moe::prefill {
-// At most 2048*8 assignments. Rounding each of 128 expert lists to 32
-// tokens adds <128 blocks. Round the final group to eight slots.
+// At most 2048*8 assignments. Rounding each of 128 expert lists to a multiple of
+// group_size adds <128 blocks. Round the final group to eight slots.
+#if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A)
+constexpr uint32_t group_size = 16;
+#else
+constexpr uint32_t group_size = 32;
+#endif
+#ifdef INK_MOE_LOW_A
+constexpr uint32_t terms = 2;
+#else
+constexpr uint32_t terms = 1;
+#endif
+constexpr uint32_t capacity = 2048 * 8 / group_size + 128;
 struct Entry {
     uint32_t token;
     uint32_t weight;
 };
 struct Plan {
     uint32_t waves;
-    uint32_t expert[640];
-    uint32_t length[640];
-    Entry items[640][32];
+    uint32_t expert[capacity];
+    uint32_t length[capacity];
+    Entry items[capacity][group_size];
 };
 constexpr uint32_t plan_pages = 42;
 static_assert(sizeof(Plan) <= plan_pages * 4096);

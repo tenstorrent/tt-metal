@@ -28,16 +28,20 @@ inline void tilize_rows() {
 #ifdef TRISC_PACK
 #ifdef INK_MOE_EXACT
 template <bool Restore>
-inline void copy_partial(const volatile Plan* plan, uint32_t block, float* tile, float* dense) {
+inline void copy_partial(const volatile Plan* plan, uint32_t block, float* tile, float* dense, uint32_t tiles) {
     const uint32_t length = plan->length[block];
     for (uint32_t i = 0; i < length; ++i) {
         const uint32_t pos = plan->items[block][i].token;
         auto* slot = tile + (i / 16) * 512 + (i % 16) * 16;
         auto* row = dense + (pos / 16) * 512 + (pos % 16) * 16;
-        for (uint32_t f = 0; f < 2; ++f) {
-            auto* src = (Restore ? row : slot) + f * 256;
-            auto* dst = (Restore ? slot : row) + f * 256;
-            __riscv_vse32_v_f32m4(dst, __riscv_vle32_v_f32m4(src, 16), 16);
+        for (uint32_t term = 0; term < terms; ++term) {
+            for (uint32_t f = 0; f < 2; ++f) {
+                auto* src = (Restore ? row : slot) + f * 256;
+                auto* dst = (Restore ? slot : row) + f * 256;
+                __riscv_vse32_v_f32m4(dst, __riscv_vle32_v_f32m4(src, 16), 16);
+            }
+            slot += 512;
+            row += tiles * 1024;
         }
     }
 }
@@ -71,13 +75,20 @@ void kernel_main() {
     const uint32_t rows = get_arg_val<uint32_t>(1);
     DataflowBuffer x(0), meta(50), activation(47), weights(48), partial(49), result(16);
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
-    if (worker * 32 < rows) {
+    for (uint32_t part = 0; part < 32 && worker * 32 + part < rows; part += group_size) {
+#if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A)
+        tilize_rows<7>();
+#else
         tilize_rows<6>();
+#endif
         for (uint32_t col = 0; col < 4; ++col) {
             reconfig_data_format<SrcOrder::Reverse>(0, 1);
             matmul_block_init(0, 1);
             tile_regs_acquire();
             project_into<0, 1, 8>(0);
+#ifdef INK_MOE_LOW_X
+            ink_residual_tile<false>(0);
+#endif
             sigmoid_tile_init();
             sigmoid_tile(0);
             load_scalar_tile<43>(1);
@@ -95,7 +106,7 @@ void kernel_main() {
     DataflowBuffer factors(52);
     factors.wait_front(1);
 #endif
-    result.reserve_back(tiles);
+    result.reserve_back(terms * tiles);
     for (uint32_t wave = 0; wave < waves; ++wave) {
         tilize_rows<7>();
         reconfig_data_format<SrcOrder::Reverse>(0, 1);
@@ -103,6 +114,10 @@ void kernel_main() {
         tile_regs_acquire();
         project_into<0, 1, 8>(0);
         project_into<0, 1, 8>(1);
+#ifdef INK_MOE_LOW_X
+        ink_residual_tile<false>(0);
+        ink_residual_tile<false>(1);
+#endif
 #ifdef INK_MOE_OUTER
         const auto gate_factor = factors.read_tile_value<uint32_t>(0, 2 * wave);
         binop_with_scalar_tile_init();
@@ -118,6 +133,9 @@ void kernel_main() {
         const auto down_factor = factors.read_tile_value<uint32_t>(0, 2 * wave + 1);
         binop_with_scalar_tile_init();
         mul_unary_tile(0, down_factor);
+#endif
+#ifdef INK_MOE_LOW_A
+        ink_residual_tile<true>(0);
 #endif
         store_tiles<46>();
         x.pop_front(72);
@@ -136,7 +154,8 @@ void kernel_main() {
 #ifdef TRISC_PACK
             auto* dense = reinterpret_cast<float*>(result.get_write_ptr() << 4);
             auto* plan = reinterpret_cast<const volatile Plan*>(plan_addr);
-            copy_partial<true>(plan, wave * 8 + slot, reinterpret_cast<float*>(prior.get_write_ptr() << 4), dense);
+            copy_partial<true>(
+                plan, wave * 8 + slot, reinterpret_cast<float*>(prior.get_write_ptr() << 4), dense, tiles);
 #endif
             prior.push_back(1);
 #endif
@@ -156,7 +175,7 @@ void kernel_main() {
             partial.wait_front(1);
             [[maybe_unused]] const auto ptr = partial.get_tile_address(0);
 #ifdef TRISC_PACK
-            copy_partial<false>(plan, wave * 8 + slot, reinterpret_cast<float*>(ptr), dense);
+            copy_partial<false>(plan, wave * 8 + slot, reinterpret_cast<float*>(ptr), dense, tiles);
 #endif
             partial.pop_front(1);
 #endif
@@ -181,5 +200,14 @@ void kernel_main() {
     factors.pop_front(1);
 #endif
     meta.pop_front(plan_pages);
-    result.push_back(tiles);
+#if defined(TRISC_PACK) && defined(INK_MOE_LOW_A)
+    auto* high = reinterpret_cast<float*>(result.get_write_ptr() << 4);
+    auto* low = high + tiles * 1024;
+    for (uint32_t i = 0; i < tiles * 1024; i += 16) {
+        auto hi = __riscv_vle32_v_f32m4(high + i, 16);
+        auto lo = __riscv_vle32_v_f32m4(low + i, 16);
+        __riscv_vse32_v_f32m4(high + i, __riscv_vfadd_vv_f32m4(hi, lo, 16), 16);
+    }
+#endif
+    result.push_back(terms * tiles);
 }

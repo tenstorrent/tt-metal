@@ -82,8 +82,10 @@ def check(mesh, root, visit, sizes, modes):
             records = ttnn.allocate_tensor_on_device(
                 ttnn.Shape([padded // 32, 32, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
             )
-            desc = program(inputs, weights, out, rows, records=records, exact=True)
-            tensors = [inputs, *weights, records, out]
+            residual = input_rows(lo) if "X" in mode else None
+            extra = [] if residual is None else [residual]
+            desc = program(inputs, weights, out, rows, records=records, exact=True, low_x=residual, low_a="A" in mode)
+            tensors = [inputs, *weights, *extra, records, out]
             us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=4)
             partials = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
             routes = torch.stack([ttnn.to_torch(t).view(torch.int32) for t in ttnn.get_device_tensors(records)])
@@ -113,7 +115,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--visits", nargs="+", type=int, default=[0, 5, 18, 23, 47])
     ap.add_argument("--rows", nargs="+", type=int, default=[17, 128, 512, 579, 2048])
-    ap.add_argument("--modes", nargs="+", choices=["S"], default=["S"])
+    ap.add_argument("--modes", nargs="+", choices=["S", "X", "A", "XA"], default=["S"])
     args = ap.parse_args()
     torch.set_num_threads(4)
     root = Path(os.environ["TT_METAL_HOME"])

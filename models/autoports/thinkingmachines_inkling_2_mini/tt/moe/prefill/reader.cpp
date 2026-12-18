@@ -16,7 +16,8 @@ void kernel_main() {
     const uint32_t worker = get_arg_val<uint32_t>(4);
     const uint32_t rows = get_arg_val<uint32_t>(5);
     const Noc noc;
-    if (worker * 32 < rows) {
+    using ink::moe::prefill::group_size;
+    for (uint32_t part = 0; part < 32 && worker * 32 + part < rows; part += group_size) {
         DataflowBuffer bias_tile(43);
         for (uint32_t col = 0; col < 4; ++col) {
             bias_tile.reserve_back(1);
