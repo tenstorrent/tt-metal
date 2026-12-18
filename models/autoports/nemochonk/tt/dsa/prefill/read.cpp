@@ -181,6 +181,9 @@ void kernel_main() {
             static_assert(QUERIES == 8 && CHUNK == 6144 && TOKENS <= EPOCH);
             uint32_t sizes[4] = {}, threshold[4] = {};
             Counters counters;
+#ifdef ALIGN_CUTOFF
+            const auto lag = cutoff_lag(id, rank, end, nr);
+#endif
 #ifdef SCAN_PROFILE
             // INFO beyond the page/position metadata and shortlist lengths
             // remains live until the end of the single owned-query epoch.
@@ -202,7 +205,11 @@ void kernel_main() {
                 const auto hist = get_read_ptr(CUTOFF) + 65536;
 #ifdef SCREEN_ROWS
                 const auto wanted =
-                    k + 32 < hi && k + 32 <= start + i + 5 ? screen<4>(get_read_ptr(SECOND_LOGITS), threshold) : 15u;
+#ifdef ALIGN_CUTOFF
+                    defer_tile<1>(k - lo, lag, get_read_ptr(SECOND_LOGITS)) ? 0u :
+#endif
+                    k + 32 < hi && k + 32 <= start + i + 5 ? screen<4>(get_read_ptr(SECOND_LOGITS), threshold)
+                                                           : 15u;
 #endif
                 for (uint32_t j = 0; j + 4 < nr; ++j) {
 #ifdef SCREEN_ROWS
@@ -231,7 +238,9 @@ void kernel_main() {
                 const auto after = stamp();
                 consume_time += after - ready;
 #endif
-#ifdef SHARED_CUTOFF
+#ifdef ALIGN_CUTOFF
+                aligned_cutoff<1>(id, k - lo + 32, end, nr, sizes, threshold, lag, counters);
+#elif defined(SHARED_CUTOFF)
                 share_cutoff<1>(id, k - lo + 32, end, nr, sizes, threshold);
 #endif
 #ifdef SCAN_PROFILE

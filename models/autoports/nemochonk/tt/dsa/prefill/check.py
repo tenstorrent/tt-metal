@@ -70,6 +70,7 @@ def run(
     scan_profile,
     multicast_index,
     multicast_quarters,
+    align_cutoff,
     multicast_after,
     check_transport,
     screen_rows,
@@ -179,6 +180,7 @@ def run(
         local_refine=local_refine,
         multicast_index=multicast_index,
         multicast_quarters=multicast_quarters,
+        align_cutoff=align_cutoff,
         multicast_after=multicast_after,
         screen_rows=screen_rows,
         **options,
@@ -374,6 +376,7 @@ def main():
     parser.add_argument("--scan-profile", action="store_true")
     parser.add_argument("--multicast-index", action="store_true")
     parser.add_argument("--multicast-quarters", action="store_true")
+    parser.add_argument("--align-cutoff", action="store_true")
     parser.add_argument("--multicast-after", type=int, default=0)
     parser.add_argument("--screen-rows", action="store_true")
     parser.add_argument("--check-transport", action="store_true")
@@ -489,6 +492,7 @@ def main():
                 a.scan_profile,
                 a.multicast_index,
                 a.multicast_quarters,
+                a.align_cutoff,
                 a.multicast_after,
                 a.check_transport,
                 a.screen_rows,

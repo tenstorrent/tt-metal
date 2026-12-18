@@ -45,6 +45,7 @@ class DSA:
     local_refine = False
     multicast_index = False
     multicast_quarters = False
+    align_cutoff = False
     multicast_after = 0
     screen_rows = False
     paired = False
@@ -158,6 +159,7 @@ class DSA:
                     screen_rows=self.screen_rows,
                     multicast_index=self.multicast_index,
                     multicast_quarters=self.multicast_quarters,
+                    align_cutoff=self.align_cutoff,
                     multicast_after=self.multicast_after,
                     four_head_refine=self.four_head_refine,
                     local_refine=self.local_refine,

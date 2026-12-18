@@ -1,4 +1,4 @@
-Current item: Prioritize gate workers and serve their shortcut from two independent L1 copies | Started 2026-12-18T09:35:08Z | Next: Measure activation and expert timing on the improved B1 layout | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
+Current item: Align sparse attention cutoffs for groups sharing index data | Started 2026-12-18T09:36:01Z | Next: Validate sampling changes and start a complete million-token timing pass | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1137,3 +1137,7 @@ Prompt expert column streams, estimate 0.14 h. Waiting for all 96 BF8 tiles befo
 09:34 UTC. 1797586289 cb9017e98c at 149 KiB kernel ring removed the GDP dispatch stalls. At 32768 sampled GDP 154.16→144.01 µs, 26.5975→26.2688 ms full sampled step (62.893%, same routes). 4096 sampled 25.3819 ms (62.524%). Net gain 143/69 µs vs 1797585318 with original gather. 716800 IDs match. Loading took 94.34 s during a CPU reference state update. Check the larger reservation with full standard prompt geometry, including static CB layout and exact final logits between prompt and synchronized substeps. Estimate 0.055 h.
 
 09:35 UTC. The projection core sends a 12288-byte shortcut to the TP boundary and previously released 24 latent readers (147456 bytes in total) before the 16 gate readers (196608 bytes, including correction). Earliest avoided gate delay from serving latent bytes first ~3.41 µs at 43.2 GB/s. The existing router CB10 can serve 8 or 16 of the consumers directly while live. Test gate-first, then separate or split sources. Estimate 0.12 h, target 2–4 µs per layer.
+
+09:36 UTC. 1797586436 b1aedd6285 dual sampler 128 regions passed penalty verification. 1797586452, 9aa3746191 W2 permutations all exact on both layers. L5 baseline 6789, best 6771, L27 baseline 6514, best alternate 6516. Retain original. W1 #2 waits 10.48 µs for computation vs W2 #2 waiting 6.17 µs on issue including peer readiness, 5.43 for row assembly and 0.85 for its computation.
+
+At C1048064 in 1797586221 ~7.03 µs/token spent on cutoff. Align the final update among readers while consuming the same score pages, reserving up to 14 raw pages, targeting 2–4 µs/token. CPU replay over 18041344 words and 81568 schedules passed, estimate 0.1 h.

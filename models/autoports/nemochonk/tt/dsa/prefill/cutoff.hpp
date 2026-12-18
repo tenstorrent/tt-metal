@@ -112,4 +112,71 @@ inline void share_cutoff(
         sizes[r] = kept;
     }
 }
+#ifdef ALIGN_CUTOFF
+// Only the first 2048 bytes of the two final ID slots are live. Store
+// the 14 pages after the cutoff in the remaining 14 KiB. Both processors
+// can write at once. Two pages, each split into four-row halves, share a
+// 2 KiB region. Keep the two faces 1024 bytes apart as in a score tile.
+static_assert(ID_SLOTS == 2 && SHARDS == 6 && CHUNK == 6144);
+inline uint32_t saved_tile(uint32_t delta) {
+    return get_read_ptr(IDS) + 2048 + (delta / 64) * 2048 + ((delta / 32) & 1) * 512;
+}
+template <uint32_t Half>
+inline bool defer_tile(uint32_t k, uint32_t lag, uint32_t input) {
+    const auto delta = k - FINAL_CUTOFF;
+    if (delta >= lag) {
+        return false;
+    }
+    const auto saved = saved_tile(delta);
+    for (uint32_t face = 0; face < 2; ++face) {
+        const auto offset = Half * 256 + face * 1024;
+        auto dst = words(saved + offset);
+        auto src = words(input + offset);
+#pragma GCC unroll 8
+        for (uint32_t j = 0; j < 64; ++j) {
+            dst[j] = src[j];
+        }
+    }
+    return true;
+}
+template <uint32_t Half>
+inline void aligned_cutoff(
+    uint32_t id,
+    uint32_t processed,
+    uint32_t total,
+    uint32_t nr,
+    uint32_t* sizes,
+    uint32_t* threshold,
+    uint32_t lag,
+    Counters& perf) {
+    if (processed != FINAL_CUTOFF + lag) {
+        if (processed != FINAL_CUTOFF) {
+            share_cutoff<Half>(id, processed, total, nr, sizes, threshold);
+        }
+        return;
+    }
+    share_cutoff<Half>(id, FINAL_CUTOFF, total, nr, sizes, threshold);
+    // Selection on every deferred page uses all 32 keys, with no
+    // causal or final masks this far inside the shard.
+    const auto hist = get_read_ptr(CUTOFF) + Half * 65536;
+    const auto base = Half ? get_read_ptr(CUTOFF) + 131072 : get_read_ptr(SORT);
+    for (uint32_t delta = 0; delta < lag; delta += 32) {
+        for (uint32_t j = 0; j < 4; ++j) {
+            consume(
+                4 * Half + j,
+                FINAL_CUTOFF + delta,
+                total,
+                total,
+                base + j * 32768,
+                hist + (j + 1) * 8192,
+                hist,
+                hist + 40960,
+                saved_tile(delta),
+                sizes[j],
+                threshold[j],
+                perf);
+        }
+    }
+}
+#endif
 }  // namespace pf

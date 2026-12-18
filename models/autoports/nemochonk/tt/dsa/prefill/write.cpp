@@ -199,13 +199,22 @@ inline void index(
         // is reduced, the smallest retained key bounds all future cutoffs.
         // Equal later keys also lose because the order is chronological.
         uint32_t threshold[QUERIES] = {};
+#ifdef ALIGN_CUTOFF
+        const auto id = get_arg_val<uint32_t>(0);
+        const auto lag = cutoff_lag(id, get_arg_val<uint32_t>(RANK_ARG), origin + first + nr, nr);
+#endif
         const auto begin = stamp();
         const auto previous = perf.selection;
         for (uint32_t k = 0; k < end; k += 32) {
             cb_wait_front(LOGITS, 1);
             invalidate_l1_cache();
 #ifdef SCREEN_ROWS
-            const auto wanted = k + 32 < end && k + 32 <= first + 1 ? screen<0>(get_read_ptr(LOGITS), threshold) : 15u;
+            const auto wanted =
+#ifdef ALIGN_CUTOFF
+                defer_tile<0>(k, lag, get_read_ptr(LOGITS)) ? 0u :
+#endif
+                k + 32 < end && k + 32 <= first + 1 ? screen<0>(get_read_ptr(LOGITS), threshold)
+                                                    : 15u;
 #endif
             for (uint32_t r = 0; r < nr && (!SPLIT_INDEX_ROWS || r < 4); ++r) {
 #ifdef SCREEN_ROWS
@@ -231,7 +240,9 @@ inline void index(
             probe(origin, k, dump_row);
 #endif
             cb_pop_front(LOGITS, 1);
-#ifdef SHARED_CUTOFF
+#ifdef ALIGN_CUTOFF
+            aligned_cutoff<0>(id, k + 32, origin + first + nr, nr, sizes, threshold, lag, perf);
+#elif defined(SHARED_CUTOFF)
             share_cutoff<0>(get_arg_val<uint32_t>(0), k + 32, origin + first + nr, nr, sizes, threshold);
 #endif
         }

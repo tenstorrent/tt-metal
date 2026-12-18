@@ -150,6 +150,19 @@ constexpr Scan scan(uint32_t id, uint32_t first, uint32_t start, uint32_t live) 
 #endif
     return {first, n, boundary(end, id % SHARDS), boundary(end, id % SHARDS + 1), false};
 }
+#ifdef ALIGN_CUTOFF
+constexpr uint32_t FINAL_CUTOFF = 131072;
+// Count from each worker's first key to a fixed shared page on the
+// shard. The extra distance is at most ceil(16 * 5 / 6) = 14 pages.
+constexpr uint32_t cutoff_lag(uint32_t id, uint32_t rank, uint32_t total, uint32_t nr) {
+    const auto start = total - group_start(0, id) - rank * QUERIES - nr;
+    const auto shard = id % SHARDS;
+    if (nr != QUERIES || start <= SHARDS * (FINAL_CUTOFF + TOKENS + 32)) {
+        return 0;
+    }
+    return boundary(start + TOKENS, shard) - boundary(total, shard);
+}
+#endif
 constexpr uint32_t RANK_ARG = 10 + WORKERS;
 constexpr uint32_t SENDER_ARG = 11 + WORKERS;
 constexpr uint32_t READY = 2, DELIVERED = 3;

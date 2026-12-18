@@ -33,6 +33,7 @@ def main():
         "local_refine",
         "multicast_index",
         "multicast_quarters",
+        "align_cutoff",
         "screen_rows",
         "paired",
         "burst",

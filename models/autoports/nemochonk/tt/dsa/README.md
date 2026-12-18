@@ -672,3 +672,27 @@ worker layouts, the physical packet coverage, source channel and credit
 destination matched for every reader. Three progression runs with
 direct spans 0 and 32768, including the original 16-reader mode, passed
 98,340 rank/offset schedules and all key starts through 1M.
+
+### Aligning the final shared cutoff
+
+With screening, a direct span of 32768 and four-head rescoring plus
+stable shortlist repair, job 1797586221 matched every output and ID at
+262144/524288/1048064 and took 17.36/23.41/33.93 µs per input token.
+At 1048064 the 4th cutoff raises median shared-cutoff time from 2.09
+to 7.03 µs. The same delta for direct reads is 2.02 µs.
+
+Estimate 0.18 h to separate scores from their final cutoff exchange by
+0–14 pages per worker. The six shards can pause for cutoff exchange
+at a different page for every one of the 16 multicast consumers. Align
+all those pauses for each source at the same physical page. Stage the
+extra scores until the exchange, then process them in original order.
+The exact same set of 131072 keys defines the last histogram on each
+shard. The two data movers each copy at most 1792 words from L1,
+at most 0.026 µs per token at 10 cycles per word. Reserve 14336 bytes
+in unused ID slots until selection finishes. Target 1.5–2.9 µs at 1M.
+
+Implementation and host verification took 0.03 h. All 18,041,344
+staged FP32 words appeared once in their original order, without
+touching a cutoff packet or inbound query slot. A progression check
+passed 81,568 schedules over both four-way and sixteen-way groups and
+every start position through 1M.
