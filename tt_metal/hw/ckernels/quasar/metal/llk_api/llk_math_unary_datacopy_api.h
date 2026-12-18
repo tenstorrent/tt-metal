@@ -43,8 +43,10 @@ inline void llk_math_eltwise_unary_datacopy_init_route(const std::uint32_t opera
     if constexpr (src_b_bcast_type == BroadcastType::NONE) {
         static_assert(!acc_to_dest, "acc_to_dest is supported only for unary broadcast");
         _configure_alu_cfg_<AluCfgType::DEFAULT, EN_32BIT_DEST>(srcA_format, srcB_format);
-        // Unpack-to-dest: the unpacker writes Dest under a loan, so math has nothing to do.
-        if constexpr (!unpack_to_dest) {
+        if constexpr (unpack_to_dest) {
+            // The unpacker writes Dest under a loan; math only records where it puts each tile.
+            _llk_math_eltwise_unary_datacopy_unpack_to_dest_init_(get_operand_tensor_shape(operand_id));
+        } else {
             _llk_math_eltwise_unary_datacopy_init_<type, EN_32BIT_DEST>(
                 num_rows /*num_rows_per_matrix*/, 1 /*num_matrices*/);
         }

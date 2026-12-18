@@ -12,10 +12,12 @@
 #include "llk_math_eltwise_ternary_sfpu_init.h"
 
 // Quasar keeps the same macro surface as BH/WH.
+//
+// The forms that name no tile shape use DstTileShape::Recorded, as the binary macros do.
 
 namespace ckernel {
 
-template <DstSync DST_SYNC, bool DST_ACCUM, trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+template <DstSync DST_SYNC, bool DST_ACCUM, trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded>
 inline __attribute__((always_inline)) void _sfpu_ternary_check_(
     std::uint32_t dst_index_in0,
     std::uint32_t dst_index_in1,
@@ -58,7 +60,7 @@ inline __attribute__((always_inline)) void _sfpu_ternary_check_(
          VECTOR_MODE,                                                                                               \
          ##__VA_ARGS__))
 
-// Templated functor in `ckernel::sfpu` operating on a non-default Dest tile shape.
+// Templated functor in `ckernel::sfpu` on a Dest tile shape named at compile time, whatever the math inits recorded.
 #define SFPU_TERNARY_CALL_TINY_TILE(                                                                      \
     DST_SYNC, DST_ACCUM, TILE_SHAPE, FN, TEMPLATES, DST_IN0, DST_IN1, DST_IN2, DST_OUT, VECTOR_MODE, ...) \
     (::ckernel::_sfpu_ternary_check_<DST_SYNC, DST_ACCUM, TILE_SHAPE>(                                    \

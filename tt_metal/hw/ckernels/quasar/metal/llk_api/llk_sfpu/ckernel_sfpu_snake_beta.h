@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ckernel.h"
+#include "ckernel_trisc_common.h"
 #include "llk_math_eltwise_unary_sfpu.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_polyval.h"
@@ -22,7 +23,7 @@ inline void calculate_snake_beta(uint dst_index_x, uint dst_index_alpha, uint ds
         data_format == DataFormat::Float32 || data_format == DataFormat::Float16_b,
         "snake_beta supports only Float32 and Float16_b");
 
-    constexpr uint dst_tile_size_sfpi = 32;
+    const uint dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
     constexpr float one_over_pi = 0.318309886183791f;
     constexpr float pi_f = 3.141592653589793f;
 

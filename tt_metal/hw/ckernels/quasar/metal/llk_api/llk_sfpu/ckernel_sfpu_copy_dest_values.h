@@ -45,13 +45,13 @@ template <
     DataFormat DATA_FORMAT,
     [[maybe_unused]] bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded>
 inline void copy_dest_value(
     const std::uint32_t dst_index_in,
     const std::uint32_t dst_index_out,
     [[maybe_unused]] const std::uint32_t dst_index_unused) {
     constexpr std::uint32_t SFPMEM_MODE = _sfpu_sfpmem_type_<DATA_FORMAT>();
-    constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
+    const std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
     const std::uint32_t in_offset = dst_index_in * tile_stride;
     const std::uint32_t out_offset = dst_index_out * tile_stride;
 
@@ -78,7 +78,7 @@ inline void copy_dest_value(
 template <
     [[maybe_unused]] bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded>
 [[deprecated("Use copy_dest_value<DataFormat, APPROXIMATION_MODE, ITERATIONS> instead")]]
 inline void copy_dest_value(
     const std::uint32_t dst_index_in,
@@ -86,7 +86,7 @@ inline void copy_dest_value(
     [[maybe_unused]] const std::uint32_t dst_index_unused) {
     // sfpi dst_reg indexes in SFP_ROWS (2) units, so the tile stride is dest-rows / 2
     // (32 for Tile32x32; same as BH/WH 64/SFP_DESTREG_STRIDE).
-    constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
+    const std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] =

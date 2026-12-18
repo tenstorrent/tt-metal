@@ -30,6 +30,9 @@ namespace ckernel {
  * A maximum of 4 tiles from each operand can be loaded into DST at once, for a total of 8 tiles,
  * when using 16 bit formats. This gets reduced to 2 tiles from each operand for 32 bit formats.
  *
+ * NOTE: On Quasar a DST index is sized by the tile shape of the last copy or FPU op init, the same as in copy_tile
+ * and pack_tile, so idst0, idst1 and odst name the tiles those calls placed, and RC covers the faces of that tile.
+ *
  * Return value: None
  *
  * | Argument       | Description                                                           | Type     | Valid Range                                           | Required |

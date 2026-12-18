@@ -8,6 +8,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
 
@@ -39,7 +40,7 @@ inline void calculate_add_top_row(
     // lanes as on Blackhole (4 Dest rows x 8 even or odd columns). The Blackhole indices
     // {0, +1, +8, +9} therefore cover the same datums here: rows 0-3 of face 0 (index 0 even and
     // 1 odd columns) and of face 1 (index 8, 9), i.e. the top four rows of the tile.
-    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+    const std::uint32_t dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
     const std::uint32_t off0 = tile_idx_0 * dst_tile_size_sfpi;
     const std::uint32_t off1 = tile_idx_1 * dst_tile_size_sfpi;
     const std::uint32_t offd = tile_idx_dst * dst_tile_size_sfpi;

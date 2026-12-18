@@ -9,6 +9,7 @@
 
 #include "ckernel_addrmod.h"
 #include "ckernel_ops.h"
+#include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "llk_defs.h"
 #include "sfpi.h"
@@ -47,8 +48,8 @@ inline void calculate_sfpu_binary_bitwise(
         (INSTRUCTION_MODE == InstrModLoadStore::UINT16) ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32;
     using vType = std::conditional_t<layout == sfpi::DataLayout::U16, sfpi::vUInt, sfpi::vInt>;
 
-    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+    // Dest tile stride in sfpi::dst_reg units, at the tile shape the last math init recorded
+    const std::uint32_t dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
