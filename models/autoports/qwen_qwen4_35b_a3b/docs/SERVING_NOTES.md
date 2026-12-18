@@ -443,3 +443,50 @@ Host-sampled decode steps are counted in the adapter (`stats` log line: `host-sa
    structured output (known plugin defect 6.2 with the reasoning parser).
 6. **Process slip:** one interactive `python -c` that imported vLLM (and through the TT platform plugin ttnn) ran
    outside devjob (12:48Z, a few seconds, no device open logged). Recorded; not repeated.
+
+### 7.1 Fused decode backend (13:00-14:00Z): NOT served yet. Two blockers, offline numbers below
+
+Adapter (`QWEN4_DECODE_BACKEND=fused`) is on the decoder serving API (93af6724991): `Qwen4Decoder(..., logits_variant=True)`;
+`exec_b(logits=True)` for host-sampled steps; `write_positions` / `write_page_table` / write_tokens only on
+`reload_inputs` (page table alone on `reload_page_table`; steady steps upload nothing but the PLE rows);
+`remap_slots` + `load_prefill_slot` wired. The B=32 bucket is built only if `mask_layers` holds GdnAttnLayer and
+QsaAttnLayer (checked at runtime); otherwise multi-user is refused (`--max-num-seqs` > 1 raises) and only B=1
+exists. Since a11c33103b4 / 7eef54296ed both are masked, so buckets are (1, 32).
+
+DRAM per chip with prefill weights + both decoders + state: 17.46 GiB weights, 21.58 GiB with 1024 KV blocks.
+At 6176 blocks of 64 (`QWEN4_KV_TOKENS=393216`, 395264 tokens) 25.89 / 31.58 GiB, 5.7 GiB left for prefill
+activations (a block is ≈880 KiB/chip over the 10 QSA layers). `QWEN4_KV_TOKENS=393216` is the setting to serve with.
+
+**Blocker 1: the decode hangs within a few steps in the adapter's step pattern.** Each step runs exec_a, then
+read_tokens on chip 0, then the PLE host upload, then exec_b. Signature in every triage (logs/vllm_fused_test.log.triage,
+vllm_fused_test2, serve_qwen4_fused3): 128 RISCs at gdn_layer.cpp 1032 (955 in the older build), 64 each at 917 / 680, combine 498 / 517,
+`q4::ar::hc_recv_packed` allreduce.hpp:144, one core at moe_layer.cpp 763-782. vllm_fused_late (decode trace captured after the prefill, so
+no buffer was allocated after capture) hangs instead in qsa_layer.cpp 1632 / 1577 / 1436, hc_recv_packed qsa_layer.cpp 206,
+combine 1228 / 1247 and moe_layer.cpp 782. So the hang is a cross-chip wait. It is not the allocation hazard, since the
+capture-after-prefill probe hangs too. A host `synchronize_device` after every step (`QWEN4_FUSED_SYNC=1`, now the default)
+let the offline test run 39 steps, but the served run with sync on still hung after 3 decode steps. time_decoder.py
+runs the same traces fine without the read and upload in between. Owner: decoder (main agent).
+
+**Blocker 2: the plugin's trace allocation tracker refuses the replay (`TT_METAL_TRACE_ALLOC_TRACKING=1`, on in
+qwen4_serve.sh).** Buffers allocated after the decode capture are still alive when the trace replays. Run 1 had 265 of them. The adapter's own
+snapshots (62, device clones) are now host copies (restore = upload + fill_cache, still KL 0 in
+test_vllm_adapter). The 224 left (logs/serve_qwen4_fused2a.log) are all prefill **program-cache** buffers from
+programs compiled after capture: SparseMatmul with nnz = 81..98 (routing-dependent, a new program per prompt),
+Slice, Embeddings, Typecast, Tilize/Untilize at new padded shapes. MODEL_LIFECYCLE.md requires prefill warmup to cover every shape
+before capture. That needs the prefill MoE shapes to stop depending on routing (owner: prefill), or proof that the
+decode trace holds no transient buffer. The tracker stays on, and the run with it off was labelled diagnostic (it hung, blocker 1).
+
+Offline adapter numbers (tests/test_vllm_fused.py, 1 user, 128-token prompt, warm, logs/vllm_fused_sync.log, sync on):
+TTFT (prefill of 128) 515 ms; decode 11.51 ms/step over 39 steps = 86.9 tok/s. Decoder benchmark: 11.68 ms at 4K (11.82 in REPORT).
+Host time per step: 0.02 ms input upload, 0.44 ms waiting on the exec_a token read, 0.28 ms PLE n-gram ids and gather, 0.08 ms PLE
+upload, gap between calls 0.05 ms. The device idles during the PLE work, ≈0.4 ms per step. Host-sampled steps 0/39.
+Steady steps upload no page table (pt_only 0, steady 38). A logits-variant step gave finite [1,1,V] logits whose argmax
+equals the teacher-forced prefill argmax (271). Greedy decode vs teacher-forced prefill: first divergence at
+token 5, at a reference top1-top2 logit margin of 0.37, so this check FAILs (bf16-level; aggregate KL is acc_decode's job).
+Floors and tier (served-speed skill, provisional because offline):
+- Active parameters are 3.30 B (2.30 B dense incl. LM head + 8/256 of 32.2 B routed). Ceiling step = 5.90 ms, decode
+  ceiling 169.6 tok/s. TTFT ceiling (one read of 35.0 B params) = 62.5 ms.
+- Decode is 86.9 tok/s = 51 % of the ceiling. TTFT is 515 ms = 8.2× its ceiling. Tier: **FUNCTIONAL**; COMPLETE misses
+  only on TTFT (needs ≤ 125 ms).
+- Share of floors: decode 4.09 / 11.51 = 0.36; TTFT floor (prefill 128 = 35.8 ms + one decode step 4.09 ms = 39.8 ms) / 515 = 0.077.
+- Cold TTFT at 2048 / 8192 / 32768 was not measured: the served run died first. Floors are 40.4 / 148.6 / 592.3 ms.
