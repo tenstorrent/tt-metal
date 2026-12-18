@@ -77,6 +77,21 @@ def check_frontend():
         prompt = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, reasoning_effort="none")
         assert prompt.endswith("What time is it?<|end_message|>") and "Thinking effort level: 0<" in prompt
         tools = [dict(type="function", function=dict(name="clock", parameters={"type": "object"}))]
+        template = (Path(dest) / "visible.jinja").read_text()
+
+        def render(template=None, **options):
+            return tok.apply_chat_template(
+                messages,
+                chat_template=template,
+                tokenize=False,
+                add_generation_prompt=True,
+                reasoning_effort="none",
+                **options,
+            )
+
+        assert render(template) == render(template, enable_thinking=True) == prompt
+        assert render(template, enable_thinking=False) == prompt + "<|message_model|><|content_text|>"
+        assert render(template, enable_thinking=False, tools=tools) == render(tools=tools)
         req = ChatCompletionRequest(model="test", messages=messages, tools=tools)
         answer = (
             "<|message_model|><|content_thinking|>check<|end_message|>"

@@ -15,6 +15,7 @@ from .roofline import VISITS
 from .tail import LOCAL, VOCAB
 
 logger = logging.getLogger(__name__)
+VARIANT = ("INK_STRIPE", "INK_MULTICAST", "INK_DIRECT", "INKLING_FIXED_SPLITS")
 
 
 class Generator:
@@ -35,10 +36,10 @@ class Generator:
             raise ValueError((num_blocks, block_size, self.context))
         self.num_blocks = num_blocks
         self.cache = [cache_pages(self.mesh, num_blocks) for _ in VISITS]
-        self.prefill_plan = Plan(self.model, self.cache, 16, self.context, chunk=True)
+        self.prefill_plan = Plan(self.model, self.cache, 16, self.context, chunk=True, variant=VARIANT)
         self.prefill_out = self.model.tail.allocate(1, LOCAL)
         for batch in (1,) if self.max_batch_size == 1 else (1, 16):
-            self.decode_plans[batch] = Plan(self.model, self.cache, batch, self.context)
+            self.decode_plans[batch] = Plan(self.model, self.cache, batch, self.context, variant=VARIANT)
         logger.info("Inkling initialized %d KV pages per visit on TP4", num_blocks)
         return self.cache
 

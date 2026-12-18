@@ -33,7 +33,7 @@ def run_tests(tti, name, url, output):
         "--task-name",
         "vllm_chat_completions",
         "--chat-template-kwargs",
-        '{"reasoning_effort":"none"}',
+        '{"reasoning_effort":"none","enable_thinking":false}',
         "--output-path",
         str(output),
     ]
@@ -72,7 +72,10 @@ def main():
     if args.standin:
         launch.append("--standin")
     print(f"Running {rev=} on {name} at {url}, {output=}", flush=True)
-    server = subprocess.Popen(launch)
+    from .counters import read_counts
+
+    counts = output / "counts.bin"
+    server = subprocess.Popen(launch, env=dict(os.environ, INKLING_SAMPLING_COUNTS=str(counts)))
     try:
         while server.poll() is None:
             try:
@@ -84,10 +87,16 @@ def main():
             if [entry["id"] for entry in served["data"]] != [name]:
                 raise RuntimeError("Unexpected served model")
             rc = run_tests(tti, name, url, output)
+            previous = read_counts(counts)
+            print("TTI sampling", previous, flush=True)
             if args.speed:
                 from .speed import measure
 
-                measure(url, 1, 128, 128, 3)
+                for batch, length, trials in [(1, 128, 3), (16, 128, 1), (1, 4096, 1)]:
+                    measure(url, batch, length, 128, trials)
+                    current = read_counts(counts)
+                    print("speed sampling", batch, length, {k: v - previous[k] for k, v in current.items()}, flush=True)
+                    previous = current
             return rc
         raise RuntimeError(f"Server exited before becoming ready ({server.returncode})")
     finally:

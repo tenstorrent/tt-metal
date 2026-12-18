@@ -9,6 +9,8 @@ import shlex
 import sys
 from pathlib import Path
 
+from .template import text_template
+
 MODEL = Path(__file__).resolve().parents[1]
 ROOT = Path(os.environ.get("TT_METAL_HOME", MODEL.parents[2]))
 LOCAL = Path(os.environ.get("INKLING_LOCAL", MODEL / ".local"))
@@ -52,6 +54,7 @@ def metadata(checkpoint, dest, standin):
         if path.is_symlink() and path.resolve() == (checkpoint / filename).resolve():
             continue
         path.symlink_to(checkpoint / filename)
+    (dest / "visible.jinja").write_text(text_template(checkpoint))
     return dest
 
 
@@ -93,6 +96,8 @@ def main():
         l1_small_size=24576,
         fabric_config="FABRIC_1D",
     )
+    if not args.standin:
+        tt["sample_on_device_mode"] = "decode_only"
     cmd = [
         sys.executable,
         "-m",
@@ -117,10 +122,12 @@ def main():
         "bfloat16",
         "--shutdown-timeout",
         "15",
-        "--no-async-scheduling",
+        "--no-async-scheduling" if args.standin else "--async-scheduling",
         "--enable-chunked-prefill",
         "--enable-prefix-caching",
         "--enable-prompt-tokens-details",
+        "--chat-template",
+        str(dest / "visible.jinja"),
         "--chat-template-content-format",
         "string",
         "--reasoning-parser",

@@ -1,4 +1,4 @@
-Current item: measure activation and expert precision sensitivity | started 2026-12-18 16:50:56 UTC | next: fixed-order decode comparison and stage sweep | latest B1 32768 DRAM utilization: 27.34% at 8b8e978196a
+Current item: rerun all 22 TTI cases and three speed points on async vLLM | started 2026-12-18 16:56:40 UTC | next: trace wide prefill and check equivalence | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
 
 # Inkling 2 Mini on QB2
 
@@ -221,3 +221,37 @@ At e7c0abf8fbe all five integrated isolated tests passed exact B1 vs B16 equalit
 ### Precision attribution
 
 Estimate 0.15 h. Probe 579 positions under software rounding at linear inputs and expert weights to distinguish expected BF16 arithmetic effects, discrete router changes, and possible implementation defects. This is a separate diagnostic with FP32 attention. Do not use the rounded results as the reference. The 0–127 KL tail predates any change of page partitioning.
+
+### Fixed partitions and direct activation delivery
+
+At e7c0abf8fbe all logits at all 579 positions were identical for single-token and contiguous 16-row execution, maximum absolute difference zero. For 553 scored tokens, KL mean 0.01996, p95 0.05010 and top-1 95.84%. Positions 0–127 had KL mean 0.02955, p95 0.1582 and top-1 92.19%. This is a diagnostic on the TT graph.
+
+The direct transfer and partition changes together save 6.921 ms at B1 and 37.928 ms at B16 at the target context, above the estimated 4–6 and 25 ms respectively. About 0.15 h elapsed including the attention comparison. Trace timings use the same synthetic prefix protocol as 6d25cf86a51. The second table gives measured / DRAM floor / gap in µs.
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 12.3857 | 5.0036 | 40.40% |
+| 1 | 4,096 | 12.7978 | 5.1386 | 40.15% |
+| 1 | 32,768 | 13.5525 | 5.5974 | 41.30% |
+| 1 | 1,048,448 | 42.0965 | 21.8483 | 51.90% |
+| 16 | 128 | 53.9137 | 15.8842 | 29.46% |
+| 16 | 4,096 | 62.5437 | 17.9678 | 28.73% |
+| 16 | 32,768 | 75.1114 | 25.3701 | 33.78% |
+| 16 | 1,048,448 | 526.2508 | 285.3919 | 54.23% |
+
+| Batch | Prefix | Block mixes + gates | QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 2581 / 226 / 2355 | 1088 / 930 / 158 | 2098 / 351 / 1747 | 1392 / 3 / 1389 | 4532 / 3041 / 1491 | 694 / 452 / 242 |
+| 1 | 4,096 | 2578 / 226 / 2352 | 1091 / 930 / 161 | 2409 / 486 / 1922 | 1518 / 3 / 1515 | 4533 / 3041 / 1492 | 668 / 452 / 216 |
+| 1 | 32,768 | 2579 / 226 / 2354 | 1088 / 930 / 158 | 3195 / 945 / 2250 | 1530 / 3 / 1527 | 4530 / 3041 / 1489 | 630 / 452 / 178 |
+| 1 | 1,048,448 | 2578 / 226 / 2353 | 1088 / 930 / 158 | 30066 / 17196 / 12870 | 2915 / 3 / 2912 | 4533 / 3041 / 1492 | 915 / 452 / 463 |
+| 16 | 128 | 16587 / 226 / 16361 | 962 / 930 / 32 | 7665 / 536 / 7129 | 5195 / 46 / 5149 | 22586 / 13694 / 8891 | 919 / 452 / 467 |
+| 16 | 4,096 | 16586 / 226 / 16360 | 964 / 930 / 34 | 16165 / 2697 / 13468 | 5343 / 46 / 5297 | 22670 / 13617 / 9053 | 817 / 452 / 364 |
+| 16 | 32,768 | 16586 / 226 / 16360 | 965 / 930 / 35 | 28121 / 10037 / 18084 | 6049 / 46 / 6003 | 22425 / 13679 / 8746 | 966 / 452 / 514 |
+| 16 | 1,048,448 | 16589 / 226 / 16363 | 964 / 930 / 34 | 454044 / 270051 / 183993 | 30916 / 46 / 30870 | 22510 / 13687 / 8823 | 1228 / 452 / 776 |
+
+### Async scheduling, direct continuation and device sampling
+
+Estimate 0.12 h to wire and check, then 0.25 h to run the parameter suite. At B1 the 128-position step fell by 10.87 ms. Adding 74 µs sampled on the device with resident token feedback should allow 75–80 tokens/s through vLLM vs 35.36 with host sampling. Eight 16-token chunks still require at least 0.4 s at current timings. Only explicit enable_thinking=false without tools selects the text continuation. Keep tool prompts, default thinking and model-card eval formatting unaltered.
+
+At e7f1786b048 the standalone sampler and adapter passed three delayed readbacks, page-only updates, row movement, host transitions, trace selection and reseeding. The updated adapter also passed the CPU paging and template checks. Integration to first run took 0.035 h.

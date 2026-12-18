@@ -63,8 +63,10 @@ class Inkling2ForCausalLM:
     model_capabilities = {
         "supports_chunked_prefill": True,
         "supports_prefix_caching": True,
-        "supports_async_decode": False,
-        "supports_sample_on_device": False,
+        "supports_async_decode": True,
+        "supports_sample_on_device": True,
+        "supports_device_top_k_unset": True,
+        "max_device_top_k": VOCAB,
         "supports_device_penalties": False,
     }
     decode_input_update_contract = 1
@@ -90,6 +92,8 @@ class Inkling2ForCausalLM:
         self.cache = None
         self.decode_steps = 0
         self.prefill_tokens = 0
+        self.async_decode = None
+        self.counts = None
 
     # Upstream model registry inspection. Execution goes through the plugin.
     def embed_input_ids(self, input_ids):
@@ -114,6 +118,15 @@ class Inkling2ForCausalLM:
             raise ValueError(f"Wrong TP4 cache layout {kv_cache_shape=} {num_layers=}")
         self.cache = self.generator.allocate_cache(pages, block)
         self._check_cache(self.cache)
+        if hasattr(self.generator, "decode_plans"):
+            from .sampler.integration import AsyncDecode
+
+            self.async_decode = AsyncDecode(self.generator)
+            counter_file = os.environ.get("INKLING_SAMPLING_COUNTS")
+            if counter_file:
+                from ..serving.counters import Counts
+
+                self.counts = Counts(Path(counter_file))
         return self.cache
 
     def _check_cache(self, kv_cache):
@@ -128,9 +141,11 @@ class Inkling2ForCausalLM:
 
     def warmup_model_decode(self, *, kv_cache, max_batch_size, num_blocks, can_sample_on_device, enable_trace):
         self._check_cache(kv_cache)
-        if can_sample_on_device:
-            raise ValueError("Use vLLM host sampling")
+        if can_sample_on_device and self.async_decode is None:
+            raise ValueError("Stand-in requires vLLM host sampling")
         self.generator.warmup_decode(trace=enable_trace)
+        if can_sample_on_device:
+            self.async_decode.warmup(trace=enable_trace)
 
     def prefill_forward(
         self, *, tokens, start_pos, prompt_lens, page_table, kv_cache, enable_trace=False, empty_slots=None
@@ -159,8 +174,28 @@ class Inkling2ForCausalLM:
         reload_page_table=False,
         reload_sampling_params=False,
         reset_sampling_state=False,
+        sampling_params=None,
     ):
         self._check_cache(kv_cache)
+        if self.async_decode is not None:
+            out = self.async_decode.decode(
+                tokens=tokens,
+                start_pos=start_pos,
+                page_table=page_table,
+                sampling_params=sampling_params,
+                enable_trace=enable_trace,
+                read_from_device=read_from_device,
+                slot_remap=slot_remap,
+                reload_inputs=reload_inputs,
+                reload_page_table=reload_page_table,
+                reload_sampling_params=reload_sampling_params,
+                reset_sampling_state=reset_sampling_state,
+            )
+            steps = self.async_decode.steps
+            self.decode_steps = sum(steps.values())
+            if self.counts is not None:
+                self.counts.record(steps, self.prefill_tokens)
+            return out
         if not reload_inputs or reload_page_table:
             raise ValueError("Host-sampled decode requires authoritative token and page inputs")
         # Both front-packed and synchronous decode accept host torch tensors.
@@ -169,11 +204,25 @@ class Inkling2ForCausalLM:
         self.decode_steps += 1
         return _logits(out, len(tokens))
 
+    def read_decode_output(self, output, async_read=False):
+        if self.async_decode is None:
+            return (output, []) if async_read else output
+        return self.async_decode.read_decode_output(output, async_read=async_read)
+
+    def process_decode_output_host(self, output, *, is_tokens):
+        if self.async_decode is None:
+            return output
+        return self.async_decode.process_decode_output_host(output, is_tokens=is_tokens)
+
     def release_persistent_capture(self):
+        if self.async_decode is not None:
+            self.async_decode.close()
+        if self.counts is not None:
+            self.counts.close()
         logger.info(
             "Inkling sampling total_decode_steps=%d host_decode_steps=%d computed_prefill_tokens=%d",
             self.decode_steps,
-            self.decode_steps,
+            self.decode_steps if self.async_decode is None else self.async_decode.steps["host"],
             self.prefill_tokens,
         )
         self.generator.close()
