@@ -491,6 +491,11 @@ class TTSampling(LightweightModule):
         self.min_p_watch = None
         self.min_p_watch_steps = None
         self.min_p_bound_hits = None
+        # Optional model-provided replacement of the candidate stage on the per-shard top-k path (None = the ttnn ops
+        # below): candidate_stage(gathered values bf16 [1,1,B,C] TILE, gathered per-shard indices [1,1,B,C] TILE) ->
+        # (sampling values bf16 TILE, global indices uint32 ROW_MAJOR). It must do what the global-index ops,
+        # _apply_min_p (with the bound watch) and _adjust_values_for_tiebreak do. Used only without logprobs.
+        self.candidate_stage = None
 
         # Stores changing packed grammar bits.
         self.grammar_bitmask_tensor = None
@@ -1566,6 +1571,29 @@ class TTSampling(LightweightModule):
             ttnn.deallocate(topk_indices)
 
         # Convert indices to appropriate data types
+
+        if self.candidate_stage is not None and not route_full_row and not self.log_probs_calculator.enable_log_probs:
+            sampling_values, topk_global_indices_interleaved_untilised = self.candidate_stage(
+                topk_values_gathered_bf16_interleaved, topk_indices_gathered
+            )
+            ttnn.deallocate(topk_indices_gathered)
+            ttnn.manual_seed(
+                seeds=self.seeds_tt_tensor, user_ids=self.user_ids_tt_tensor, sub_core_grids=self._sampling_sub_core_grids
+            )
+            tt_out_tok = ttnn.sampling(
+                sampling_values,
+                topk_global_indices_interleaved_untilised,
+                k=self.k_tensor,
+                p=self.p_tensor,
+                temp=self.temp_tensor,
+                sub_core_grids=self._sampling_sub_core_grids,
+                output_tensor=tt_out_tok,
+            )
+            self.tt_log_probs = None
+            ttnn.deallocate(sampling_values)
+            ttnn.deallocate(topk_values_gathered_bf16_interleaved)
+            ttnn.deallocate(topk_global_indices_interleaved_untilised)
+            return tt_out_tok, None
 
         if route_full_row:
             # Full-row top-k indices are already global vocab positions; there are no
