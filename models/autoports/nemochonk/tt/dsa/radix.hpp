@@ -11,6 +11,7 @@ struct Epoch {
     uint32_t row = 0;
     uint32_t column = 0;
     uint32_t total = 0;
+    uint32_t next_column = 0;
 };
 
 template <bool vertical, bool split>
@@ -35,6 +36,7 @@ inline void sum8(uint32_t src, uint32_t dst) {
     for (uint32_t i = 0; i < 8; ++i) {
         auto data = words(src + 4 * i);
         uint32_t total = 0;
+        uint32_t next_column = 0;
 #pragma GCC unroll 8
         for (uint32_t j = 0; j < 8; ++j) {
             total += data[j * 8];
@@ -46,8 +48,13 @@ inline void sum8(uint32_t src, uint32_t dst) {
 inline void histogram(uint32_t id, uint32_t buf, Epoch& epoch) {
     exchange<false, true>(id, 8, epoch.row, buf, buf + 256);
     sum8(buf + 256, buf);
-    exchange<true, false>(id, 9, epoch.column, buf, buf + 512);
-    sum8(buf + 512, buf);
+    // Rows can finish the third exchange at different times. A fast row
+    // may already be sending its next vertical partial while a slow row
+    // has yet to consume this one. Alternate both inbox and notification.
+    const bool odd = (epoch.total & 8) != 0;
+    const auto inbox = buf + (odd ? 3072 : 512);
+    exchange<true, false>(id, odd ? 11 : 9, odd ? epoch.next_column : epoch.column, buf, inbox);
+    sum8(inbox, buf);
     exchange<false, false>(id, 10, epoch.total, buf, buf + 768);
 }
 
@@ -112,7 +119,7 @@ inline void distribute(uint32_t id, uint32_t buf, Epoch& epoch, uint32_t wins, u
     cb_push_back(SELECTED, 1);
 }
 
-inline void topk(uint32_t id, uint32_t count, Epoch& epoch) {
+inline void topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user) {
     const uint32_t start = stripe_start(count, id), tiles = stripe_tiles(count, id);
     const uint32_t buf = get_write_ptr(RADIX);
     auto hist = words(buf);
@@ -125,6 +132,14 @@ inline void topk(uint32_t id, uint32_t count, Epoch& epoch) {
         invalidate_l1_cache();
         const auto data = words(get_read_ptr(RANK_SCORE));
         const auto first = start + i * 32;
+        constexpr uint32_t pages = get_compile_time_arg_val(2);
+        if constexpr (pages > 0) {
+            const auto debug = TensorAccessor(TensorAccessorArgs<3>(), get_arg_val<uint32_t>(67), 128);
+            const auto dest = debug.get_noc_addr(user * pages + first / 32);
+            noc_async_write(get_read_ptr(RANK_SCORE), dest, 64);
+            noc_async_write(get_read_ptr(RANK_SCORE) + 1024, dest + 64, 64);
+            noc_async_write_barrier();
+        }
         const uint32_t n = count - first < 32 ? count - first : 32;
         for (uint32_t c = 0; c < n; ++c) {
             const auto key = ordered(data[(c / 16) * 256 + c % 16]);

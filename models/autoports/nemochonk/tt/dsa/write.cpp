@@ -26,7 +26,7 @@ void kernel_main() {
         }
         cb_pop_front(INFO, 1);
         if (count > TOPK) {
-            topk(id, count, epoch);
+            topk(id, count, epoch, b);
         }
         // One dummy zero row makes the inactive case a finite softmax.
         const auto length = count ? count : 1;

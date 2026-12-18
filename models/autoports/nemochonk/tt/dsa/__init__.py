@@ -37,6 +37,7 @@ def bind(
     input_stride=2240,
     output_stride=1024,
     selected=None,
+    score_trace=None,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
@@ -66,7 +67,7 @@ def bind(
 
     peers = list(map(packed, workers))
     semaphores = [
-        ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, plus_boundary if i <= 4 else cores, 0) for i in range(3, 11)
+        ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, plus_boundary if i <= 4 else cores, 0) for i in range(3, 12)
     ]
 
     # All workers reserve the same CBs. Remote writes use the sender's own
@@ -122,7 +123,7 @@ def bind(
             *(a.buffer_address() for a in tensors),
             selected.buffer_address() if selected is not None else 0,
         ]
-        write_rt[core.x][core.y] = [i, *common]
+        write_rt[core.x][core.y] = [i, *common, score_trace.buffer_address() if score_trace is not None else 0]
         compute_rt[core.x][core.y] = [i]
     ct = [batch, block_size, pos_bytes, table_bytes, 2 * input_stride]
     for tensor in tensors:
@@ -144,7 +145,17 @@ def bind(
     )
     kernels = [
         kernel("read.cpp", ct, read_rt, ttnn.ReaderConfigDescriptor()),
-        kernel("write.cpp", [batch, 2 * output_stride], write_rt, ttnn.WriterConfigDescriptor()),
+        kernel(
+            "write.cpp",
+            [
+                batch,
+                2 * output_stride,
+                score_trace.shape[-2] if score_trace is not None else 0,
+                *ttnn.TensorAccessorArgs(pos).get_compile_time_args(),
+            ],
+            write_rt,
+            ttnn.WriterConfigDescriptor(),
+        ),
         kernel("compute.cpp", [batch], compute_rt, cfg),
     ]
     return Fragment(peers[0], cbs, kernels, semaphores)

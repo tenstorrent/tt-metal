@@ -52,7 +52,7 @@ def extend(source, rows):
     return x
 
 
-def run(mesh, inputs, w, gold, positions, block, timing, ties=False):
+def run(mesh, inputs, w, gold, positions, block, timing, ties=False, dump=False):
     batch = len(positions)
     q, kv, iq, ik, mix = inputs
     rows = max(positions) + 1
@@ -72,6 +72,7 @@ def run(mesh, inputs, w, gold, positions, block, timing, ties=False):
     keys = torch.full((len(cache), 128), torch.nan, dtype=torch.bfloat16)
     expected = []
     reference_ids = {}
+    reference_scores = {}
     vectors = []
     for user, p in enumerate(positions):
         if p == -1:
@@ -90,6 +91,7 @@ def run(mesh, inputs, w, gold, positions, block, timing, ties=False):
             scores = mix[r].bfloat16().float() @ scores
             ids = scores.argsort(descending=True, stable=True)[:2048]
             reference_ids[user] = ids
+            reference_scores[user] = scores
             chosen = kv[ids]
         k, value = chosen.bfloat16().float().chunk(2, -1)
         attention = (q[r].bfloat16().float() @ k.T / 16).softmax(-1)
@@ -119,7 +121,18 @@ def run(mesh, inputs, w, gold, positions, block, timing, ties=False):
     state = list(map(upload, (pos, table, cache, keys)))
     selected = upload(torch.full((batch, 2048), -1, dtype=torch.int32))
     addrs = [vectors_tt.buffer_address() + offset * 2 for offset in (0, 1024, 1280, 1536, 2048, 2176)]
-    part = bind(mesh, [], *addrs, out.buffer_address(), *state, block, batch=batch, selected=selected)
+    trace = [upload(torch.zeros(batch, -(-rows // 32), 32, dtype=torch.int32))] if dump else []
+    part = bind(
+        mesh,
+        [],
+        *addrs,
+        out.buffer_address(),
+        *state,
+        block,
+        batch=batch,
+        selected=selected,
+        score_trace=trace[0] if dump else None,
+    )
     core = ttnn.CoreCoord(0, 1)
     send = ttnn.KernelDescriptor(
         kernel_source=str(KERNELS / "check_boundary.cpp"),
@@ -131,7 +144,7 @@ def run(mesh, inputs, w, gold, positions, block, timing, ties=False):
     program = ttnn.ProgramDescriptor(kernels=[send, *part.kernels], cbs=part.cbs, semaphores=part.semaphores)
 
     def op():
-        ttnn.generic_op([vectors_tt, *state, selected, out], program)
+        ttnn.generic_op([vectors_tt, *state, selected, *trace, out], program)
 
     print(f"positions {positions}, block {block}")
     op()
@@ -150,6 +163,31 @@ def run(mesh, inputs, w, gold, positions, block, timing, ties=False):
         assert all(torch.equal(rank_ids[0], idx) for idx in rank_ids[1:])
         for user, ids in reference_ids.items():
             device_ids = rank_ids[0][user].long()
+            if dump:
+                raw = ttnn.to_torch(ttnn.get_device_tensors(trace[0])[0])
+                s = raw[user].flatten()[: positions[user] + 1].view(torch.float32)
+                expected_scores = reference_scores[user]
+                print("device scores", s[:16].tolist(), "reference", expected_scores[:16].tolist())
+                print(
+                    "score range",
+                    s.min().item(),
+                    s.max().item(),
+                    "score error",
+                    (s - expected_scores).abs().max().item(),
+                )
+                print(
+                    "device sort overlap",
+                    torch.isin(s.argsort(descending=True, stable=True)[:2048], device_ids).sum().item(),
+                )
+                projected_mix = (
+                    (iq[positions[user] % len(q)].bfloat16().float() @ ik[: len(s)].bfloat16().float().T).relu().T
+                )
+                print(
+                    "fitted mix",
+                    torch.linalg.lstsq(projected_mix, s).solution.tolist(),
+                    "reference mix",
+                    mix[positions[user] % len(q)].bfloat16().tolist(),
+                )
             assert len(device_ids.unique()) == 2048 and 0 <= device_ids.min() and device_ids.max() <= positions[user]
             overlap = int(torch.isin(ids, device_ids).sum())
             print(f"row {user} indexer overlap {overlap}/2048 first {device_ids[:8].tolist()}")
@@ -189,6 +227,7 @@ def main():
     parser.add_argument("--batch", action="store_true")
     parser.add_argument("--timing", action="store_true")
     parser.add_argument("--ties", action="store_true")
+    parser.add_argument("--dump-scores", action="store_true")
     a = parser.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(27)
@@ -204,7 +243,7 @@ def main():
     try:
         cases = [a.positions] if a.batch else [[p] for p in a.positions]
         for case in cases:
-            assert run(mesh, inputs, w, gold, case, a.block, a.timing, a.ties)
+            assert run(mesh, inputs, w, gold, case, a.block, a.timing, a.ties, a.dump_scores)
     finally:
         ttnn.close_mesh_device(mesh)
 
