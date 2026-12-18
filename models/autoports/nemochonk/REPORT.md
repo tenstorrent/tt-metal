@@ -1,4 +1,4 @@
-Current item: Compare packing short prompts into a 2048-row trace with serial and four-prompt traces | Started 2026-12-18T12:26:26Z | Next: Select defaults for a SWE checkpoint | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Exercise both SWE tasks through the shared cache on the long-eval service geometry | Started 2026-12-18T12:27:18Z | Next: Inspect cache hits, replays and verifier evidence, improve prompt latency | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -697,3 +697,7 @@ Profiling correction estimate 0.07 h. An unexecuted pass had no valid timestamp 
 12:26 UTC. 1797596661 at 82db202254 with table 73728, 589312 KV slots, 16 users, 2048 prompt. Compared all 1920 × 262144 logits with 1797591213. Exact in all four saved tensors. KL mean 0.002324 (short), 0.001235 (after 128), 0.001828 (32K), 0.001987 (agent), top-1 98.76/98.59/98.76/98.83%. Prefilled 32768 in 5.481 s. 1M CPU reached the end of the layer 30 sparse pass at 38945.56 s and is now processing layer 32.
 
 Sixteen short prompts per physical 2048 trace. Of fourteen bursts, ten split 1+15, two 2+14, one each 3+13 or 4+12. Can combine 14–16 inputs without waiting. Expected TTFT 497–535 ms vs ~573 ms on four-prompt groups, reserve 160 MB for trace. Estimate 0.25 h, including logit, routing and KV comparisons, see tt/packed.md. 51 CPU tests passed in that subset.
+
+12:27 UTC. 1797596791 W2 store retirement during next W1 gather, contiguous 2048 inputs L5/27/61. 6298→6291, 6305→6309, 6397→6400 µs. Below measurement variation. Leave off. 1797596746 detaching at 2944 vs 3456 exact, 33.45/44.33 vs 32.29/45.39 µs/token at 524288 and 1048064. Keep 3456 as candidate pending overlap and intermediate prefix checks.
+
+Run SWE short together with eight-user solver geometry 131072 context, 524288 requested KV, 16 recurrent snapshots, 2048 chunks. Native stock images as in the earlier two individual checks. Neither raw task nor prompt token policy is modified. Estimate 0.20 h device time plus 0.08 h CPU verification. Compare generated token throughput, cache restoration, response validity, verifier result and host sampling. The first run of each individual problem already passed. This also exercises the global resume and mixed sampling policies, with concurrent tool feedback.
