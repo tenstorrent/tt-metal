@@ -13750,7 +13750,7 @@ own unary chains do (SFPU_OP_CHAIN_0; SFPU_OP_INIT_ACTIVATION empty, SFPU_OP_FUN
   x * _relu_max_body_(x Prgm0 + Prgm1, 1) written as a lambda in the FUNC define (`_llk_math_eltwise_unary_sfpu_params_`).
 LGAMMA's kernel needs five Dst tiles (Stirling, the reflection's sin and floor, where): no one-tile form, so the package
 runs it after the call by one ttnn.unary_chain (py `_UNARY_AFTER`, recorded in last_info io), as ttnn.linear runs every
-activation; a native form needs scratch Dst tiles beside the subblock (open). The probe measures the chains as built
+activation; a native form needs scratch Dst tiles beside the subblock (§4 NAT13-1). The probe measures the chains as built
 (test_unary_cycles; job 292986 used a Python mirror of these defines on the older tree,
 test_dedicated_defines_mirror checks the mirror against the C++). Accuracy: test_dedicated_ops compares each against
 torch and against tt-metal's own unary_chain on the same values (identity weight): NAT13_DED.
@@ -16260,6 +16260,11 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   row's tiles rotating over the 8 banks). Its true bank loads follow the shard map (e.g. WIDTH_SHARDED on 4 banks: half
   the banks, twice the bytes each). Mechanism to add: the page -> bank map from the buffer's distribution spec in
   cost1d il_col_reads / the 2D il read and plan_batched's bank count.
+- **NAT13-1 (2026-12-18, §2.73 "Dedicated-kernel ops"): LGAMMA runs after the call (ttnn.unary_chain).** Its tt-metal
+  kernel (lgamma_kernel / lgamma_fast_kernel) needs five Dst tiles (Stirling, the reflection's sin and floor, a where),
+  so it has no one-tile SFPU form; ttnn.linear runs it (as every activation) by unary_chain too, so this is parity, not
+  a loss. Native form (coordinator, 2026-12-18): a plan with 1-tile final subblocks, leaving 4 Dst tiles of scratch for
+  tt-metal's LLK sequence per output tile (planner flag like tiles_only; priced by the probe on that sequence).
 
 ## 5. Contradictions between sources (latest state)
 
