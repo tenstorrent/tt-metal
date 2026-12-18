@@ -113,12 +113,14 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
 - Copy of the run spec: run_spec.json next to this file.
 
 ## Hours and cost
+- At 23:05Z: 18.3 h of 48 used; API-equivalent cost $496 (6178 model calls; output 5.7M tokens, cache read 1295M,
+  input + cache write 23.5M).
 - At 17:15Z: 12.6 h of 48 used; API-equivalent cost $354 (bringup/run_cost.py: 4265 model calls; output 4.3M
   tokens, cache read 903M, input + cache write 16.3M; opus $352, sonnet $2). Per-attempt estimates vs actuals in
   HOURS.md.
 
 ## Changes outside the model folder
-- None so far: no tt-metal file outside models/autoports/qwen_qwen4_35b_a3b and no plugin file was changed
+- None (checked 23:30Z): no tt-metal file outside models/autoports/qwen_qwen4_35b_a3b and no plugin file was changed
   (`git diff --stat bringup-base..HEAD -- . ':!models/autoports/qwen_qwen4_35b_a3b'` shows only the setup commit).
 
 ## Running notes (folded into the sections above at the end)
