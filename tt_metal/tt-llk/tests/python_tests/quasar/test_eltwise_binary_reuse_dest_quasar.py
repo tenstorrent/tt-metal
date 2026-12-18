@@ -54,6 +54,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
     OUTPUT_TILE_CNT,
+    REUSE_DEST_AFTER_MXFP4_MATMUL,
     REUSE_DEST_AFTER_PACKED_SRCB,
     REUSE_DEST_TYPE,
     TEST_FACE_DIMS,
@@ -194,6 +195,7 @@ def test_eltwise_binary_reuse_dest_quasar(
     perf_report=None,
     dest_acc=DestAccumulation.No,
     packed_srcb_write_first=False,
+    mxfp4_matmul_first=False,
 ):
 
     tile_rows, tile_cols = tile_dimensions
@@ -361,6 +363,10 @@ def test_eltwise_binary_reuse_dest_quasar(
         # Appended, not listed above: compile-only, so it adds no perf column, and the perf column gate cannot read a conditional entry in that list.
         test_config_kwargs["templates"].append(
             compile_only(REUSE_DEST_AFTER_PACKED_SRCB())
+        )
+    if mxfp4_matmul_first:
+        test_config_kwargs["templates"].append(
+            compile_only(REUSE_DEST_AFTER_MXFP4_MATMUL())
         )
 
     configuration = create_test_or_perf_config(
@@ -624,6 +630,11 @@ def test_eltwise_binary_reuse_dest_after_packed_srcb_quasar(
     input_dimensions,
     output_dimensions,
 ):
+    """Sweep and smoke id for the packed SrcB write before the reuse-Dest Elwadd; not a regression guard for the retag (TEN-4935).
+
+    It passes with the retag removed from the reuse-Dest unpack, so a failure here does not point at the retag and a pass does not show it works.
+    test_eltwise_binary_reuse_dest_after_mxfp4_matmul_quasar is the id that runs the real 2x matmul before the Elwadd.
+    """
     if is_4row_arch():
         pytest.skip("MxFp4_2x_B is an 8-row format")
     test_eltwise_binary_reuse_dest_quasar(
@@ -638,4 +649,44 @@ def test_eltwise_binary_reuse_dest_after_packed_srcb_quasar(
         [PerfRunType.L1_TO_L1],
         1,
         packed_srcb_write_first=True,
+    )
+
+
+# A real 2x MxFp4 matmul (one output tile, two K steps) runs first and writes SrcB as MxFp4_2x_B in both banks, then the move-free Elwadd with DEST_TO_SRCB on a
+# 16-bit Dest follows. The golden is the one of the plain ids, because the test proper overwrites the matmul tile.
+@pytest.mark.quasar
+@parametrize(
+    formats=quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b),
+    mathop=[MathOperation.Elwadd],
+    math_fidelity=[MathFidelity.LoFi],
+    reuse_dest_type=[EltwiseBinaryReuseDestType.DEST_TO_SRCB],
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
+    tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),
+    input_dimensions=runtime(reuse_dest_input_dimensions),
+    output_dimensions=runtime(valid_output_dimensions),
+)
+def test_eltwise_binary_reuse_dest_after_mxfp4_matmul_quasar(
+    formats,
+    mathop,
+    reuse_dest_type,
+    math_fidelity,
+    dest_sync,
+    tile_dimensions,
+    input_dimensions,
+    output_dimensions,
+):
+    if is_4row_arch():
+        pytest.skip("MxFp4_2x_B is an 8-row format")
+    test_eltwise_binary_reuse_dest_quasar(
+        formats,
+        mathop,
+        reuse_dest_type,
+        math_fidelity,
+        dest_sync,
+        tile_dimensions,
+        input_dimensions,
+        output_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+        mxfp4_matmul_first=True,
     )
