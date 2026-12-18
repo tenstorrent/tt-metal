@@ -127,6 +127,17 @@ BandsProgram build_bands_program(
     TT_FATAL(layp.has_value(), "automatmul BANDS: no layout");
     const Layout& lay = *layp;
     const uint32_t th = sh.th, m_r = sh.m_r, kb = sh.kb, NB = sh.NB, D = sh.D, Da = sh.Da, act_tb = sh.act_tb;
+    // TINY (DESIGN.md 2.71): the program reads the input's own pages: its tile height is the input's, or the 16-row
+    // half view of a 32-row input (interleaved only, half_defines below). Anything else reads the pages wrong.
+    TT_FATAL(
+        th == io.in_tile_h || (th == 16 && io.in_tile_h == 32 && !gather),
+        "automatmul BANDS: a {}-row program on {}-row input tiles (P{}c{}k{}, M={})",
+        th,
+        io.in_tile_h,
+        P,
+        cs,
+        ks,
+        M);
     const uint32_t wmax = sh.wmax;
 
     std::set<Core> uni;

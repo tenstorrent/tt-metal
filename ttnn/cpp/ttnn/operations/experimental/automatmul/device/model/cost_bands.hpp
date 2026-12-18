@@ -102,6 +102,7 @@ struct CostEpi {
     bool rm = false;    // NAT12b: a row-major output (1D / 2D, one output block per core, no remainder subblock)
     bool fp32_out() const { return odt == Dt::FP32; }
     std::optional<OutGeo> out_geo;  // ISR-5: set for an L1-sharded output (native_matmul plan_entry)
+    uint32_t ochunk = 0;  // GCL4 (C8): the output written as column chunks of ochunk tiles (2D only; 0: one output)
 };
 
 struct Reader {

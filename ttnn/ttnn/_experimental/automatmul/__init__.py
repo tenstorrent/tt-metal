@@ -719,7 +719,8 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
     memory_config: output placement (default DRAM interleaved). L1 interleaved / L1 sharded native; DRAM sharded and
        ND shard specs are converted from an interleaved result.
     dtype: output dtype; None = a's dtype, as ttnn.matmul. bfloat16 / float32 / bfloat8_b / bfloat4_b packed by the
-       kernels (block-float in 32x32 and 16x32 tiles; 8x32 tiles or a bias added after the call: typecast after).
+       kernels (block-float in 32x32 and 16x32 tiles; a bias added after the call: typecast after; 8x32 tiles:
+       refused, as ttnn.typecast writes past its buffer on tiny tiles).
     output_tensor / optional_output_tensor: a preallocated output (written in place when it is the default output's
        spec, else filled by a copy).
     activation: fused into the kernels: "relu", "silu", "gelu" ("gelu_approx" fast), "gelu_tanh", "tanh", "sigmoid",
@@ -1057,8 +1058,9 @@ def sparse_matmul(input_tensor_a, input_tensor_b, *, sparsity=None, program_conf
        math_approx_mode: accepted; the program accumulates in an fp32 Dst (as accurate or more).
     bias: the indexed mode's per-group bias (TILE bf16 interleaved, padded [E, 32, N]; tile row ids[j] added to slot j),
        fused as ttnn.sparse_matmul's.
-    output_tile: None or [th, 32] (the input's tile height). core_grid (ttnn.sparse_matmul refuses it with the program
-       config it requires), prefetcher_pipes and the per-group bias with tiles below 32 rows are refused (ValueError).
+    output_tile: None or [th, 32] (the input's tile height; the output's tiles). core_grid (ttnn.sparse_matmul refuses it
+       with the program config it requires) and prefetcher_pipes are refused (ValueError). The per-group bias works with
+       any input tile height (SPM4).
     global_cb: accepted and ignored, as by ttnn.sparse_matmul (its program never reads it; logged once).
     fallback: True runs a refused call (ValueError / TypeError / NotImplementedError) as ttnn.sparse_matmul with the
        same arguments (last_info(input_tensor_b) says why; logged once). None: the AMM_FALLBACK environment switch."""
@@ -1432,7 +1434,8 @@ def _ccl_weight(w, kind, *, math_fidelity=None, cluster_axis=None, kbw=None, swi
 
 
 def all_gather_matmul(x, w, *, activation=None, path=None, dtype=None, memory_config=None, bias=None,
-                      output_tensor=None, gather_buffer=None, cluster_axis=None, math_fidelity=None, swiglu=False):
+                      output_tensor=None, gather_buffer=None, cluster_axis=None, math_fidelity=None, swiglu=False,
+                      chunks=1):
     """y_r = act(gather(x) @ W_r + bias_r) on every die of the weight's groups: x [..., S, K / n] per die (sharded on its
     last dim; leading dims fold into M), bf16 / bf8_b / bf4_b (gathered as they are) or float32 (gathered by
     ttnn.all_gather, the split path).
@@ -1442,8 +1445,18 @@ def all_gather_matmul(x, w, *, activation=None, path=None, dtype=None, memory_co
     dtype: output dtype (default: x's, as tt-metal). memory_config: DRAM / L1 interleaved native, sharded converted.
     bias: per die [..., 1, N'] (fused). output_tensor: written in place. gather_buffer: the gathered x [.., >= M, K] in
     x's dtype, DRAM interleaved (tt-metal's persistent_output_buffer; default: the op's own).
-    path: None (priced), "fused" or "split"."""
+    path: None (priced), "fused" or "split".
+    chunks > 1 (GCL4, C8): the output as that many equal column chunks, each its own tensor (a list, as tt-metal's
+    chunks): written by the split path's 2D program; a fused-path call or one without a 2D plan is sliced (last_info
+    io)."""
     cw, wt = _ccl_weight(w, "ag", math_fidelity=math_fidelity, cluster_axis=cluster_axis, swiglu=swiglu)
+    if int(chunks or 1) > 1:
+        if output_tensor is not None:
+            raise ValueError("automatmul: chunks > 1 takes no output_tensor (the chunks are the outputs)")
+        return list(_op().automatmul_all_gather_matmul_chunks(
+            x, cw, int(chunks), activation=_act_arg(activation),
+            path=path if path is not None else _debug.get("AG_PATH"), kernel_dir=KDIR, dtype=dtype,
+            memory_config=memory_config, bias=bias, gather_buffer=gather_buffer, w_tensor=wt))
     return _op().automatmul_all_gather_matmul(
         x, cw, activation=_act_arg(activation), path=path if path is not None else _debug.get("AG_PATH"),
         kernel_dir=KDIR, dtype=dtype, memory_config=memory_config, bias=bias, output_tensor=output_tensor,
@@ -1529,10 +1542,18 @@ def all_gather_minimal_matmul_async(input_tensor, weight_tensor, *, bias_tensor=
         raise ValueError(f"automatmul: dim={dim}: the gather runs on the last dim (as tt-metal's -1)")
     if fuse_swiglu and fused_activation is not None:
         raise ValueError("automatmul: fuse_swiglu and fused_activation exclude each other (as tt-metal)")
+    # GCL4 (C8): equal chunks (chunks, or chunk_sizes all equal) written as separate tensors by automatmul's program;
+    # unequal chunk_sizes, or chunks with the addcmul ternary: sliced after (_chunked)
+    sizes = [int(v) for v in (chunk_sizes or [])]
+    nch = len(sizes) if sizes and len(set(sizes)) == 1 else (int(chunks or 1) if not sizes else 1)
+    native_chunks = nch > 1 and addcmul_input_tensor1 is None and addcmul_input_tensor2 is None
     y = all_gather_matmul(input_tensor, weight_tensor, activation="swiglu" if fuse_swiglu else fused_activation,
                           dtype=dtype, memory_config=memory_config, bias=bias_tensor,
                           gather_buffer=persistent_output_buffer, cluster_axis=cluster_axis,
-                          math_fidelity=_ckc_fid(compute_kernel_config), swiglu=bool(fuse_swiglu))
+                          math_fidelity=_ckc_fid(compute_kernel_config), swiglu=bool(fuse_swiglu),
+                          chunks=nch if native_chunks else 1)
+    if native_chunks:
+        return y
     y = _addcmul(y, scalar, addcmul_input_tensor1, addcmul_input_tensor2)
     return _chunked(y, chunks, chunk_sizes, memory_config)
 

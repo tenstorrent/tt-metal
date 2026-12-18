@@ -115,19 +115,25 @@ def run(device, name, plan_case, odt="bf16", mc=ttnn.DRAM_MEMORY_CONFIG, bias=Fa
     if mode is not None and plan is not None:
         assert info.get("mode") == mode, f"ran {info.get('mode')}, expected {mode}"
     got = ttnn.to_torch(y).float().reshape(1, 1, M, N)
-    # tt-metal's own op on the unactivated result (float32 output, so the reference rounds only once)
-    y0 = amm.linear(a, w, dtype=ttnn.float32, plan=plan, **kw)
-    u = act if not isinstance(act, str) else ttnn.UnaryWithParam(getattr(U, amm.TRAIL_STRINGS[act][0]),
-                                                                  *amm.TRAIL_STRINGS[act][1])
-    ref_tt = ttnn.to_torch(ttnn.unary_chain(y0, [u])).float().reshape(1, 1, M, N)
-    p_tt = pcc(got, ref_tt)
-    assert p_tt >= PCC_TT[odt], f"{name} {plan_case} {odt}: PCC vs tt-metal's op {p_tt:.5f} ({info.get('mode')})"
+    # tt-metal's own op on the unactivated result (float32 output, so the reference rounds only once); ttnn's unary ops
+    # take 32x32 tiles only, so tiny-tile cases are checked against torch alone
+    y0 = None
+    if th == 32:
+        y0 = amm.linear(a, w, dtype=ttnn.float32, plan=plan, **kw)
+        u = act if not isinstance(act, str) else ttnn.UnaryWithParam(getattr(U, amm.TRAIL_STRINGS[act][0]),
+                                                                      *amm.TRAIL_STRINGS[act][1])
+        ref_tt = ttnn.to_torch(ttnn.unary_chain(y0, [u])).float().reshape(1, 1, M, N)
+        p_tt = pcc(got, ref_tt)
+        assert p_tt >= PCC_TT[odt], f"{name} {plan_case} {odt}: PCC vs tt-metal's op {p_tt:.5f} ({info.get('mode')})"
+    elif golden is None:
+        pytest.skip("no torch golden and ttnn's unary takes 32x32 tiles only")
     if golden is not None:
         pre = a_t.float() @ w_t.float() + (b_t.float() if b_t is not None else 0.0)
         p_t = pcc(got, golden(pre))
         assert p_t >= PCC_TORCH[odt], f"{name} {plan_case} {odt}: PCC vs torch {p_t:.5f} ({info.get('mode')})"
     for t in (y, y0, a):
-        ttnn.deallocate(t)
+        if t is not None:
+            ttnn.deallocate(t)
     return info
 
 

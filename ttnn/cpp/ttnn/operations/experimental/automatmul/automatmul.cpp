@@ -186,6 +186,8 @@ Tensor automatmul_2d(
     bool transpose_a,
     uint32_t koff,
     uint32_t ktf,
+    uint32_t nchunks,
+    std::vector<Tensor>* chunk_outs,
     bool rm) {
     namespace prim = ttnn::experimental::prim::automatmul;
     TT_FATAL(!chunks.empty(), "automatmul 2D: no chunks");
@@ -205,6 +207,27 @@ Tensor automatmul_2d(
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
     L.fabric = fabric_enabled(a.device());  // FAB: the fabric bit (DESIGN.md 2.41 item 4)
+    if (nchunks > 1) {  // GCL4 (C8): nchunks output tensors [..., M, N / nchunks], written by the one program
+        TT_FATAL(!output.has_value() && !transpose_a && chunk_outs != nullptr && nchunks <= prim::kMaxOutChunks &&
+                     layout->Nt % nchunks == 0,
+                 "automatmul 2D: {} output chunks of N = {}", nchunks, layout->N);
+        L.epi.ochunk = layout->Nt / nchunks;
+        auto spec = bands_output_spec(a, *layout, L.epi, 32, out_buffer);
+        ttnn::Shape sh = spec.logical_shape();
+        sh[sh.rank() - 1] = L.epi.ochunk * 32;
+        const tt::tt_metal::TensorSpec cspec(sh, spec.tensor_layout());
+        chunk_outs->clear();
+        for (uint32_t c = 0; c < nchunks; ++c) {
+            chunk_outs->push_back(ttnn::create_device_tensor(cspec, a.device()));
+        }
+        const std::vector<Tensor> rest(chunk_outs->begin() + 1, chunk_outs->end());
+        for (const auto& ch : chunks) {
+            L.config = ch;
+            ttnn::prim::automatmul_native_launch(a, w, chunk_outs->front(), L, std::nullopt, std::nullopt, bias,
+                                                 std::nullopt, rest);
+        }
+        return chunk_outs->front();
+    }
     Tensor out = output.has_value()
                      ? *output
                      : ttnn::create_device_tensor(transpose_a ? tra_output_spec(a, *layout, L.epi, out_buffer)
@@ -250,9 +273,16 @@ Tensor automatmul_mlp(
                 PageConfig(Layout::TILE, Tile({th, 32})),
                 MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1))),
         a.device());
+    // TINY (DESIGN.md 2.71): the output in the input's tile shape, as phase B writes it (th-row tiles): the 32-row spec
+    // it had took a 16-row output at M <= 16 by luck (a 16x32 tile is the top half of a 32x32 one) and garbled every
+    // 8-row output (PCC 0.25-0.70, Galaxy 291686)
+    TT_FATAL(config.phase_a.tile_h == th && config.phase_b.tile_h == th, "fused MLP: phases planned on {} / {}-row tiles, input {}",
+             config.phase_a.tile_h, config.phase_b.tile_h, th);
+    TT_FATAL(!output.has_value() || output->tensor_spec().tile().get_height() == th,
+             "fused MLP: the output's tiles must be the input's ({} rows)", th);
     Tensor out = output.has_value()
                      ? *output
-                     : ttnn::create_device_tensor(bands_output_spec(a, *layout_dn, prim::Epilogue{}, 32, out_buffer), a.device());
+                     : ttnn::create_device_tensor(bands_output_spec(a, *layout_dn, prim::Epilogue{}, th, out_buffer), a.device());
     Tensor y = ttnn::prim::automatmul_native_launch(a, w_gu, out, L, w_dn, hidden);
     hidden.deallocate(true);  // as _mlp._run_fused: the hidden activation lives for the call only
     return y;

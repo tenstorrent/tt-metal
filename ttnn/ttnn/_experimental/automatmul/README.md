@@ -48,7 +48,7 @@ The full matrix, with the serving mode, the conversion cost and the test of each
 
 | | native |
 |---|---|
-| activation `a` | `[..., M, K]` bf16 / bf8 / bf4 / fp32 in 32x32 tiles (bf16 / bf8 / bf4 also in 16x32 tiles up to 256 rows, bf16 in 8x32 tiles at M <= 32); DRAM or L1 interleaved; L1 width / height / block sharded at any M (any grid, ROW_MAJOR or COL_MAJOR, uneven last shard); leading dims folded into M as a view; `transpose_a` for an interleaved 32x32-tile input of one batch with an interleaved output; `in0_column_offset` (a tile-aligned K-column window of a wider interleaved TILE input, ttnn.linear's argument: read in place by every interleaved family, NAT5) |
+| activation `a` | `[..., M, K]` bf16 / bf8 / bf4 / fp32 in 32x32 tiles (bf16 / bf8 / bf4 also in 16x32 tiles up to 256 rows, bf16 in 8x32 tiles up to 128 rows); DRAM or L1 interleaved; L1 width / height / block sharded at any M (any grid, ROW_MAJOR or COL_MAJOR, uneven last shard); leading dims folded into M as a view; `transpose_a` for an interleaved 32x32-tile input of one batch with an interleaved output; `in0_column_offset` (a tile-aligned K-column window of a wider interleaved TILE input, ttnn.linear's argument: read in place by every interleaved family, NAT5) |
 | weight, a ttnn tensor read in place | DRAM interleaved (any N), DRAM WIDTH_SHARDED (a partial last shard too), any other DRAM-sharded layout incl. ND shard specs (tile by tile, NAT6), `[N, K]` with `transpose_b=True` (interleaved or DRAM-sharded), 32x32 tiles stored transposed (`ttnn.Tile((32, 32), transpose_tile=True)`), L1 interleaved / WIDTH_SHARDED / BLOCK_SHARDED, bf16 / bf8 / bf4 / fp32, K not a multiple of 32 (computed on the zero-padded tile, as tt-metal) |
 | batched second operand `[..., B, K, N]` | DRAM interleaved, DRAM HEIGHT_SHARDED by batch, any other DRAM-sharded layout (NAT6), L1 interleaved (a GDN state, attention's K); a runtime operand re-allocated every call is wrapped and planned once per tensor spec, not per address |
 | weight, prepared | `prepare_weight(device, torch_w)`: the strip layout, still the fastest for bf4, small weights and mid M (see "Weight layout") |
@@ -77,7 +77,7 @@ since automatmul plans those itself. A config with a smaller grid is refused (be
   fused on every plan, the L1S conversion route included, also with tiny-tile input (in the input's tiles) and into
   an `output_tensor` in place (NAT6); an
   activation outside the pack-thread list (`exp`, `sqrt`, `mish`, any UnaryOpType / UnaryWithParam: fused too, NAT12,
-  DESIGN.md 2.70: tt-metal's own SFPU op on the final Dst tiles after the bias, where ttnn.linear runs a trailing
+  DESIGN.md 2.72: tt-metal's own SFPU op on the final Dst tiles after the bias, where ttnn.linear runs a trailing
   ttnn.unary_chain and tt-metal's matmul throws on it in program_config.fused_activation).
 
 Every conversion left is one of: a configuration tt-metal's matmul refuses (served here with one op, beyond tt-metal),
@@ -87,7 +87,7 @@ one where tt-metal runs the same extra op itself, or one marked "open" (tt-metal
 
 | call | error | instead |
 |---|---|---|
-| `amm.sparse_matmul` with `core_grid` (ttnn.sparse_matmul refuses it with the program config it requires), `prefetcher_pipes`, or the indexed bias with input tiles below 32 rows (`global_cb` is accepted and ignored, as ttnn.sparse_matmul ignores it) | ValueError naming it (`fallback=True` runs `ttnn.sparse_matmul`) | `fallback=True`, or ttnn.sparse_matmul |
+| `amm.sparse_matmul` with `core_grid` (ttnn.sparse_matmul refuses it with the program config it requires) or `prefetcher_pipes` (`global_cb` is accepted and ignored, as ttnn.sparse_matmul ignores it) | ValueError naming it (`fallback=True` runs `ttnn.sparse_matmul`) | `fallback=True`, or ttnn.sparse_matmul |
 | `core_grid` | ValueError: `automatmul: core_grid is not supported: automatmul plans its own grid over the whole device. ...` | a rectangular `sub_device_id`, or ttnn.matmul |
 | `program_config` with `compute_with_storage_grid_size` smaller than the device's worker grid (tt_transformers' 8 x 8 on 11 x 10) | ValueError: `automatmul: program_config.compute_with_storage_grid_size (x, y) is smaller than the device's X x Y worker grid: ...` (not checked with a `sub_device_id`) | drop the config, give it the whole grid, or pass a `sub_device_id` |
 | a non-empty `prefetcher_pipes` | ValueError: `automatmul: prefetcher_pipes (the DRAM prefetcher) is not supported; ...` | drop the pipes for this call (no model passes them) |
@@ -98,7 +98,7 @@ one where tt-metal runs the same extra op itself, or one marked "open" (tt-metal
 | an unknown keyword argument | TypeError: `automatmul: unknown argument(s) [...] (pass fallback=True to run such a call as ttnn.linear / ttnn.matmul)` | |
 | an unknown activation string | ValueError: `activation '...' not supported; one of [...]` | |
 | a float32 activation in 16x32 / 8x32 tiles (NAT5: before it, a typecast to bf16 that is wrong on BH) | ValueError: `a float32 activation in 16x32 tiles is not served yet (open, DESIGN 2.59: ...)` | 32x32 tiles, or `fallback=True` (ttnn.matmul reads them correctly); open |
-| 8x32-tile inputs above M = 32 (or with no 8-row plan); block-float inputs in 8x32 tiles or in 16x32 tiles above 256 rows; tile widths other than 32 | ValueError naming 16x32 or 32x32 tiles (tt-metal refuses block-float 8x32 too; for the others ttnn's retile returns wrong data on BH, NAT-5) | 16x32 or 32x32 tiles |
+| 8x32-tile inputs above 128 rows; block-float inputs in 8x32 tiles or in 16x32 tiles above 256 rows; tile widths other than 32 | ValueError naming 16x32 or 32x32 tiles (tt-metal refuses block-float 8x32 too; for the others ttnn's retile returns wrong data on BH, NAT-5) | 16x32 or 32x32 tiles |
 | integer dtypes; rank-1 inputs; an `output_tile` other than the input's tile height x 32; L1 height / block-sharded output configs without a shard spec; DRAM block sharding; a bias with `activation="swiglu"`; a preallocated output not `[..., M, N]` | ValueError | |
 | a call signature first seen inside a trace capture | ValueError: `automatmul: trace capture: ...: this call signature was not warmed up before the capture. ...` (never falls back) | one eager call or `amm.warmup(w, Ms, ...)` before `begin_trace_capture` |
 | any other device (Wormhole, p100-class parts, other grids) | ValueError: `automatmul: unsupported device: ...` | ttnn.linear / ttnn.matmul |
@@ -711,7 +711,7 @@ y = amm.matmul(x, w, activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0))
 Accepted: `None`, `"relu"`, `"silu"`, `"gelu"` (accurate, erf; what `ttnn.linear(activation="gelu")` means),
 `"gelu_approx"`, `"gelu_tanh"`, `"tanh"`, `"sigmoid"`, `"sigmoid_approx"`, `"relu6"`, `"hardsigmoid"`, `"hardtanh"`,
 `"selu"`, `"softplus"`, or the `ttnn.UnaryOpType` / `ttnn.UnaryWithParam` of those (parameters as tt-metal's
-`get_activation_params`). NAT12 (DESIGN.md 2.70): ttnn.linear's other activation strings (`exp`, `sqrt`, `mish`, ...)
+`get_activation_params`). NAT12 (DESIGN.md 2.72): ttnn.linear's other activation strings (`exp`, `sqrt`, `mish`, ...)
 and a UnaryOpType / UnaryWithParam of any other op are fused as well: tt-metal's own SFPU op (its `get_defines`) on the
 math thread over the final Dst tiles, after the bias, priced per op; no op runs after the call. An unknown string raises
 `ValueError`. Every fused path supports it: BANDS (all P / column split / K split, tiny tiles), 2D, ROWS, and the L1-sharded
