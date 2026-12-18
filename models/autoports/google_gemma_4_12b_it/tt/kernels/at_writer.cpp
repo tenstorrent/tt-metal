@@ -42,6 +42,7 @@ constexpr uint32_t rounds = get_compile_time_arg_val(21);
 constexpr uint32_t HPG = get_compile_time_arg_val(23);
 constexpr uint32_t TH = get_compile_time_arg_val(24);
 constexpr uint32_t ktb = get_compile_time_arg_val(25);
+constexpr uint32_t MAXE = get_compile_time_arg_val(26);
 constexpr uint32_t RB = get_compile_time_arg_val(27);
 constexpr uint32_t TA0 = 28;
 constexpr uint32_t TILE = TH * 64;  // q-row tile bytes ([TH, 32] bf16: face 0 then face 1, TH rows of 16 each)

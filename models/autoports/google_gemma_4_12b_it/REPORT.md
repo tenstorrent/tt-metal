@@ -103,6 +103,21 @@ traced decode; commit 74b3c32d188):
 | math 15-883 | 0.0037 | 0.0110 | 0.987 | 0.0008 / 0.0037 / 0.9962 |
 | long32k 32767-33022 (after a 32768 prefill) | 0.0074 | 0.0387 | 0.965 | (all model-written) |
 
+Same test on commit 0de775d7a00 (exact embedding scale, short-chunk 1D prefill matmuls, fused attention P2, ring +32
+KB; `logs/served_acc_0de775d7a00.json`):
+
+| text / positions | KL mean | KL p95 | top-1 | model-written tokens: KL mean / p95 / top-1 |
+|---|---|---|---|---|
+| gpqa 15-868 | 0.0210 | 0.0548 | 0.975 | 0.0011 / 0.0031 / 0.9943 |
+| code 15-849 | 0.0158 | 0.0470 | 0.966 | 0.0050 / 0.0299 / 0.9750 |
+| agentic 15-316 | 0.1267 | 0.3945 | 0.920 | 0.0023 / 0.0011 / 0.9767 (43 tokens) |
+| math 15-883 | 0.0037 | 0.0115 | 0.987 | 0.0008 / 0.0046 / 0.9937 |
+| long32k 32767-33022 | 0.0088 | 0.0488 | 0.965 | (all model-written) |
+
+Within a point of the earlier table everywhere (code model-written top-1 -1.0 point, 6 of 600 tokens; long32k KL p95
+0.039 -> 0.049, top-1 equal). Teacher-forced decode alone (gpqa, `tests/test_decode_model.py`): P2 0.0206 / 0.0452 /
+0.9804 vs stock SDPA 0.0215 / 0.0452 / 0.9770. A served-path A/B with GEMMA4_FUSED_ATTN=0 on the same commit is pending.
+
 Reading: model-written tokens (what the evals generate) are within the bound of ports with uncompressed weights (KL
 p95 0.01-0.03); prompt tokens at the start of a text are not (p95 up to 1.1). The prefill study (doc/PREFILL.md)
 reproduced the same error on CPU with fp32 activations and emulated bfp8 weights (KL 0.264 / p95 1.13 vs TT 0.247 /

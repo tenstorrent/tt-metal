@@ -72,8 +72,9 @@ def f32_bits(v):
     return struct.unpack("<I", struct.pack("<f", float(v)))[0]
 
 
-def workers():
-    bw = bank_workers(PER_BANK, mode="row", xmax=RECT[1][0])
+def workers(per_bank=None):
+    """per_bank: default PER_BANK (P1/P4); the LM head and embedding keep 3 (their weight cache layout)."""
+    bw = bank_workers(per_bank or PER_BANK, mode="row", xmax=RECT[1][0])
     ws, banks = [], []
     for b in range(8):
         for c in bw[b]:
@@ -190,7 +191,7 @@ def build_program(
     batch,
     ready_sem,
     full=True,
-    block_tiles=20,
+    block_tiles=0,
     num_bufs=12,
     fidelity=ttnn.MathFidelity.HiFi2,
     layer_scalar=None,

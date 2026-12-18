@@ -94,7 +94,7 @@ def load_embedding(mesh, cache_root=CACHE_ROOT):
 class LMHeadWeights:
     def __init__(self, mesh, cfg: Gemma4Config = None, wdtype=ttnn.bfloat8_b, cache_root=CACHE_ROOT):
         cfg = cfg or Gemma4Config()
-        ws, banks = workers()
+        ws, banks = workers(3)
         self.nt = cfg.vocab // cfg.tp // 32  # column tiles per chip
         # per bank 512 columns, split 171/171/170 over its 3 workers
         self.ncols, self.col0 = [], []
@@ -168,7 +168,7 @@ def build_lm_program(
 ):
     """cand: (values, labels, B) candidate tensors from candidate_tensors()."""
     cfg = cfg or Gemma4Config()
-    ws, banks = workers()
+    ws, banks = workers(3)
     tb = TILE_BYTES[LW.wdtype]
     block_bytes = block_tiles * tb
     pages = 1
