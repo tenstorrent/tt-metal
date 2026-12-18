@@ -65,7 +65,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else
         {
-            _llk_unpack_tilize_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, BLOCK_CT_DIM, FACE_R_DIM, false /* narrow_tile */, num_faces);
+            _llk_unpack_tilize_init_wrapper_(
+                formats.unpack_A_src, formats.unpack_A_dst, BLOCK_CT_DIM, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
         }
         PROFILER_SYNC();
     }
@@ -113,10 +114,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                                 j,
                                 formats.unpack_A_src,
                                 formats.unpack_A_dst,
-                                0 /* block_ct_dim */,
-                                FACE_R_DIM,
-                                num_faces,
-                                false /* narrow_tile */);
+                                0 /*block_ct_dim*/,
+                                ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
                         }
                     }
                 }
@@ -126,7 +125,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     if constexpr (tilize_en)
     {
-        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, num_faces);
+        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
     }
 }
 
@@ -159,7 +158,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const std::uint32_t num_tiles           = NUM_BLOCKS * NUM_TILES_IN_BLOCK;
     const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(tilize_en, num_tiles, num_faces);
-
     const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
 
     const auto datacopy_init = [&]()
