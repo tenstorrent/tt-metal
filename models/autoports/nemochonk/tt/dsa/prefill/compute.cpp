@@ -625,7 +625,6 @@ ALWI void softmax(uint32_t n) {
 
 template <bool Half = false>
 ALWI void pv(uint32_t n, bool expanded = false) {
-    using Left = LeftOperand<PROBS, Half>;
     for (uint32_t base = 0; base < n; base += 8) {
         tilize_rows<DATA, TILES, 8, 8>(expanded);
         const auto active = base + 8 <= n ? 8 : n - base;
@@ -650,6 +649,7 @@ ALWI void pv(uint32_t n, bool expanded = false) {
             matmul_block_init<true>(PROBS, TILES, 0, 4, 1, 8);
             matmul_block_k<true>(PROBS, TILES, base, col, 0, 0, 4, 1, 8, active, 8);
 #else
+            using Left = LeftOperand<PROBS, Half>;
             Left::init(TILES);
             for (uint32_t j = 0; j < active; ++j) {
                 for (uint32_t d = 0; d < 4; ++d) {

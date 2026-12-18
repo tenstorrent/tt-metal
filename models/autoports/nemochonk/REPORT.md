@@ -1,4 +1,4 @@
-Current item: Use 16 staging workers for an additional routed expert pipeline | Started 2026-12-18T18:18:25Z | Next: Prove assignment, completion and L1 bounds, then test bitwise | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Repair row matmul compilation and audit fourth-lane L1 addresses | Started 2026-12-18T18:25:26Z | Next: Measure expert transfer and prompt stalls | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1714,3 +1714,5 @@ Long attention split tail 1797617615 exposes 1.87 µs local selection after the 
 18:24 UTC. Fourth lane implementation and host count test 0.10 h. 759416 visits per cut at 192..1152 by 96 checked for unique ordered ownership across every possible group count 1280..1776. Estimated spare L1 high water 735520 B including both complete split planes in two slots, 32 input tiles and 32 output tiles, plus existing staging, plan, counters and timeline. Constrain the fourth lane to the 4096-row split setup with VC1 and uniform assignment. 1797617933 initial cold cache load 208.80 s, end to end trial with VC1/2 phases and even assignment T128/4096/32768 57.487/489.017/4226.126 ms vs 57.518/532.079/4612.109 at 1797613215, 3 cold logits and all 8 route snapshots bit exact. The change in throughput includes configuration changes, separate from load time. Full cache verification queued.
 
 Guard GPQA198 against preemption stalls with a 1800 s read timeout. No change to score, model limits or short checkpoint. Long attention pilot-carry variant projects ~1.04 µs improvement on 811008 rows, see tt/dsa/prefill/MULTICAST.md.
+
+18:25 UTC. 1797618247 experimental row matmul failed JIT with unused-local-typedefs at compute.cpp:628. Reset by watchdog. Keep the LeftOperand typedef in its non-row branch. Estimate 0.02 h, implementation 0.01 h. CPU suite 169 tests and 7 image mapping tests passed. Check L1 addresses under combined core ranges, estimate 0.06 h.
