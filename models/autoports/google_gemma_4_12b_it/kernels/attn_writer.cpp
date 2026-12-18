@@ -63,7 +63,7 @@ void kernel_main() {
     if (ROLE_R && red != NONE) {
         // arrival counters start at zero before the hub lets any chunk core send (it waits for every reducer)
         volatile uint32_t* cn = reinterpret_cast<volatile uint32_t*>(cnt);
-        for (uint32_t b = 0; b < BMAX; ++b) {
+        for (uint32_t b = 0; b <= BMAX; ++b) {  // word BMAX: ring blocks this reducer has freed
             cn[b] = 0;
         }
         const uint32_t hub = get_arg_val<uint32_t>(RA_HUB);
@@ -216,9 +216,8 @@ void kernel_main() {
         const uint32_t upto = red_pushed < nfree ? red_pushed : nfree;
         if (upto > red_freed) {
             cb_reserve_back(CB_OSTK, RB * (HDTR + 2));  // compute has tilized every pushed block
-            for (; red_freed < upto; ++red_freed) {
-                mcast_inc_rects(get_semaphore(SEM_FREE), nrect, RA_RECTS, my_x, my_y);
-            }
+            red_freed = upto;
+            cn[BMAX] = upto;  // chunk cores poll it (wait_freed)
         }
     };
     auto push_users_before = [&](uint32_t nd) {
@@ -237,7 +236,37 @@ void kernel_main() {
         const uint32_t qrows = get_arg_val<uint32_t>(RA_QROWS);
         const uint32_t qb = get_arg_val<uint32_t>(RA_QB);
         const uint32_t rb = get_arg_val<uint32_t>(RA_RB);
-        volatile uint32_t* sem_free = reinterpret_cast<volatile uint32_t*>(get_semaphore(SEM_FREE));
+        // ring credit: every reducer of group g has freed >= nd blocks. Polled from each reducer's own counter (a
+        // per-reducer count; a summed semaphore could be satisfied by fast reducers while a slow one still holds the
+        // slot). Reducers zero it before the hub, and so before SEM_H.
+        uint32_t conf[16] = {0};
+        auto wait_freed = [&](uint32_t g, uint32_t nd) {
+            if (conf[g] >= nd) {
+                return;
+            }
+            constexpr uint32_t NR = NQ * RPH, BATCH = 32;
+            const uint32_t scr = cnt + 128;  // BATCH x 16 B
+            uint32_t mn_all = 0xFFFFFFFFu;
+            for (uint32_t r0 = 0; r0 < NR; r0 += BATCH) {
+                const uint32_t nr = NR - r0 < BATCH ? NR - r0 : BATCH;
+                uint32_t mn;
+                do {
+                    for (uint32_t r = 0; r < nr; ++r) {
+                        const uint32_t rc = xy_of(rb + g * NR + r0 + r);
+                        noc_async_read(get_noc_addr(xy_x(rc), xy_y(rc), cnt + BMAX * 4), scr + r * 16, 4);
+                    }
+                    noc_async_read_barrier();
+                    invalidate_l1_cache();
+                    mn = 0xFFFFFFFFu;
+                    for (uint32_t r = 0; r < nr; ++r) {
+                        const uint32_t v = *reinterpret_cast<volatile uint32_t*>(scr + r * 16);
+                        mn = v < mn ? v : mn;
+                    }
+                } while (mn < nd);
+                mn_all = mn < mn_all ? mn : mn_all;
+            }
+            conf[g] = mn_all;
+        };
         noc_semaphore_wait_min(sem_h, 1);
         stamp(dbg, DBG_W_Q);
         for (uint32_t i = 0; i <= np; ++i) {
@@ -276,7 +305,7 @@ void kernel_main() {
                 // its ring slot must have been freed by every reducer
                 const uint32_t nd = P.need(p.b, p.i, RBS);
                 if (nd > 0) {
-                    noc_semaphore_wait_min(sem_free, NRED * nd);
+                    wait_freed(p.g, nd);
                 }
                 const uint32_t row = ((P.bq[p.b] + p.i / 32) % RB) * 32 + (p.i & 31);
                 for (uint32_t hl = 0; hl < NQ; ++hl) {
