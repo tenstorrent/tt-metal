@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "io.hpp"
+#ifdef STRIPED_TAIL
+#include "striped_reader.hpp"
+#endif
 #include "../index_cache.hpp"
 #if defined(SPLIT_INDEX) || defined(SPLIT_DIRECT)
 #include "selection.hpp"
@@ -275,8 +278,17 @@ void kernel_main() {
                 noc_semaphore_inc(get_noc_addr(loader >> 16, loader & 65535, get_semaphore(sem)), 1);
                 noc_async_atomic_barrier();
             };
+#ifdef STRIPED_TAIL
+            const bool striped = id % SHARDS == SHARDS - 1;
+            const auto shared_pages = (end_shared - begin_shared) / 32;
+            if (striped && shared_pages) {
+                stripe::enter(shared_pages);
+            }
+#else
+            constexpr bool striped = false;
+#endif
             // Cache insertion and its normalization alias are now drained.
-            if (begin_shared < end_shared) {
+            if (!striped && begin_shared < end_shared) {
                 credit(registered(other_stream(id)));
             }
 #endif
@@ -644,13 +656,20 @@ void kernel_main() {
                 const auto slot = pair % PAIRS;
                 const bool odd = ((k - begin_shared) & 32) != 0;
                 if (shared) {
-                    if (!odd) {
-                        noc_semaphore_wait_min(words(get_semaphore(ARRIVED)), pair + 1);
+#ifdef STRIPED_TAIL
+                    if (striped) {
+                        stripe::fetch((k - begin_shared) / 32, dst);
+                    } else
+#endif
+                    {
+                        if (!odd) {
+                            noc_semaphore_wait_min(words(get_semaphore(ARRIVED)), pair + 1);
+                        }
+                        // A shared IQ allocation occupies the first 8 KiB
+                        // in three-slot mode and is separate with four.
+                        const auto addr = get_read_ptr(SUMS) + pair_offset(slot) + (odd ? 8192 : 0);
+                        noc_async_read(get_noc_addr(addr), dst, 8192);
                     }
-                    // A shared IQ allocation occupies the first 8 KiB
-                    // in three-slot mode and is separate with four.
-                    const auto addr = get_read_ptr(SUMS) + pair_offset(slot) + (odd ? 8192 : 0);
-                    noc_async_read(get_noc_addr(addr), dst, 8192);
                 } else
 #endif
 #endif
@@ -696,9 +715,14 @@ void kernel_main() {
                 cb_push_back(IK_RM, pages);
 #endif
 #if defined(MULTICAST_INDEX) && !defined(CONSUME_MULTICAST)
+#ifdef STRIPED_TAIL
+                if (striped && shared) {
+                    stripe::leave((k - begin_shared) / 32, shared_pages);
+                }
+#endif
                 // The source can only wrap after every reader released
                 // both pages. No acknowledgement for the final send.
-                if (shared && odd && k + 64 * PAIRS < end_shared) {
+                if (!striped && shared && odd && k + 64 * PAIRS < end_shared) {
                     credit(credit_base(other_stream(id)) + slot);
 #ifdef DETACH_AT
                     // This pair has been copied and credited. No later

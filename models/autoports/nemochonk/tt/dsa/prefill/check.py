@@ -64,6 +64,18 @@ def report_scan(events, full):
     before = torch.where((values[:, 12] > 0)[:, None], values[:, :6], values[:, 6:12])
     for label, columns in (("direct", before), ("tail", values[:, 6:12] - before)):
         show(label + " reserve, issue, barrier, wait, consume, cutoff", columns)
+    # Physical workers are enumerated in query groups of six. Track
+    # the slowest worker on each logical shard, including nonowners.
+    by_shard = []
+    for shard in range(6):
+        part = values[(values[:, 20] - 1) % 6 == shard]
+        if not len(part):
+            by_shard.append([])
+            continue
+        last = part[part[:, 21].argmax()]
+        costs = last[[21, 7, 8, 9, 10, 11]].float() / (512 * 1350)
+        by_shard.append([round(float(v), 3) for v in costs])
+    print("last worker on shards 0–5, scan, issue, barrier, wait, consume, cutoff us/token", by_shard)
     checkpoints = values[:, 32:].reshape(-1, 2, 4, 4)
     for half, counters in zip(("BRISC", "NCRISC"), checkpoints.unbind(1), strict=True):
         show(half + " histogram, sync, quantile, sync", counters.sum(dim=1))
@@ -164,6 +176,7 @@ def run(
     four_slots,
     consume_multicast,
     overlap_loader,
+    striped_tail,
     pipeline_ready,
     multicast_tiles,
     multicast_after,
@@ -365,6 +378,7 @@ def run(
         four_slots=four_slots,
         consume_multicast=consume_multicast,
         overlap_loader=overlap_loader,
+        striped_tail=striped_tail,
         pipeline_ready=pipeline_ready,
         multicast_tiles=multicast_tiles,
         multicast_after=multicast_after,
@@ -859,6 +873,7 @@ def check_case(mesh, args, ckpt, path):
                 a.four_slots,
                 a.consume_multicast,
                 a.overlap_loader,
+                a.striped_tail,
                 pipeline_ready,
                 a.multicast_tiles,
                 a.multicast_after,
@@ -939,6 +954,7 @@ def main():
     parser.add_argument("--four-slots", action="store_true")
     parser.add_argument("--consume-multicast", action="store_true")
     parser.add_argument("--overlap-loader", action="store_true")
+    parser.add_argument("--striped-tail", action="store_true")
     parser.add_argument("--pipeline-ready", action="store_true")
     compare_modes.add_argument("--compare-ready", action="store_true", help="Compare ready signal barriers")
     parser.add_argument("--multicast-tiles", action="store_true")

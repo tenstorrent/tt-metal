@@ -142,6 +142,7 @@ def bind(
     four_slots=False,
     consume_multicast=False,
     overlap_loader=False,
+    striped_tail=False,
     pipeline_ready=False,
     multicast_tiles=False,
     multicast_after=0,
@@ -189,6 +190,14 @@ def bind(
     if multicast_after:
         assert 0 < multicast_after <= 131072 and multicast_after % 64 == 0
         multicast_index = True
+    if striped_tail:
+        assert multicast_index and queries == 8 and shards == 6 and tokens == 512
+        assert align_cutoff and global_cutoff and sample_threshold and split_index
+        assert not (multicast_quarters or multicast_halves or multicast_tiles or consume_multicast)
+        assert not (cache.TILED_INDEX or paired or share_short or half_index or four_slots)
+        # The watermark is above the per-shard lengths in INFO. The loader
+        # also reserves 416 KiB after its shared metadata and page table.
+        assert pos.shape[-1] <= 128 and pt_bytes <= 196608 and table.shape[-1] * block_size <= 1049600
     if pipeline_ready:
         assert overlap_loader and queries == 8 and shards == 6 and not multicast_quarters
     if split_loaders:
@@ -237,14 +246,27 @@ def bind(
         _, groups, destinations = min((plan(False), plan(True)), key=lambda layout: layout[0])
         workers = [group[g] for g in range(lanes) for group in groups]
         loaders = [ttnn.CoreCoord(10, 2 * s) for s in range(5)] + [ttnn.CoreCoord(8, 8)]
-        if multicast_quarters or multicast_halves:
+        if multicast_quarters or multicast_halves or striped_tail:
             loaders.extend([ttnn.CoreCoord(10, 2 * s + 1) for s in range(4)])
             loaders.extend([ttnn.CoreCoord(8, 9), ttnn.CoreCoord(9, 8)])
+        if striped_tail:
+            # Five ordinary multicast loaders. Seven independent producers
+            # share the last shard, including its original multicast source.
+            striped = loaders[5:]
+            assert len(striped) == 7 and len({(c.x, c.y) for c in workers + loaders}) == n + 12
+            stripe_cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in striped])
+            stripe_xy = [(c.x << 16) | c.y for c in map(mesh.worker_core_from_logical_core, striped)]
+            loaders = loaders[:5]
+            destinations = destinations[:5]
         loader_cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in loaders])
         loader_xy = [(c.x << 16) | c.y for c in map(mesh.worker_core_from_logical_core, loaders)]
         # Each stream handles one shard for a consecutive set of query groups.
         # A second pass through the loaders uses their opposite data mover.
         sources = [loader_xy[(i % shards + (i // (shards * readers)) * shards) % len(loaders)] for i in range(n)]
+        if striped_tail:
+            # The tail uses the full stripe_xy argument array. Keep the
+            # original source field pointing at the first of its ports.
+            sources[5::6] = [stripe_xy[0]] * lanes
         sender = ttnn.CoreCoord(10, 9)
     else:
         workers = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
@@ -256,6 +278,9 @@ def bind(
     staging = cores
     if multicast_index:
         staging = cores.merge(loader_cores)
+        if striped_tail:
+            staging = staging.merge(stripe_cores)
+            assert not staging.contains(sender)
     shared = staging
     if fabric:
         from .fabric import Exchange
@@ -385,6 +410,8 @@ def bind(
                 )
             )
         target = shared if index == 9 else staging if index in (0, 1, 20) else cores
+        if striped_tail and index in (39, 40):
+            target = stripe_cores
         if multicast_tiles and index in (39, 40):
             target = loader_cores
         return ttnn.CBDescriptor(total_size=tiles * page, core_ranges=target, format_descriptors=formats)
@@ -486,6 +513,9 @@ def bind(
     if overlap_loader:
         assert multicast_index and not multicast_tiles
         cache_options.append(("OVERLAP_LOADER", "1"))
+    if striped_tail:
+        cache_options.append(("STRIPED_TAIL", "1"))
+        cbs.extend([cb(39, 16), cb(40, 3 * 16 * 4)])
     if multicast_tiles:
         cache_options.append(("MULTICAST_TILES", "1"))
         cbs.extend([cb(39, 16), cb(40, 16)])
@@ -752,6 +782,7 @@ def bind(
                 exchange.sender_xy(i) if exchange else 0,
                 row_offset,
                 *([sources[i]] if multicast_index else []),
+                *(stripe_xy if striped_tail else []),
                 *([trace.buffer_address()] if probe is not None else []),
             ]
             cr[c.x][c.y] = [i, rank]
@@ -805,6 +836,19 @@ def bind(
                     kernels.append(kernel("multicast_tilize.cpp", loader_rt, cfg, loader_cores))
                     config = ttnn.WriterConfigDescriptor()
                 kernels.append(kernel("multicast.cpp", loader_rt, config, active_loaders))
+            if striped_tail:
+                stripe_rt = ttnn.RuntimeArgs()
+                for port, c in enumerate(striped):
+                    stripe_rt[c.x][c.y] = [
+                        port,
+                        pos.buffer_address(),
+                        table.buffer_address(),
+                        ik_cache.buffer_address(),
+                        row_offset,
+                        *peers[5::6],
+                    ]
+                kernels.append(kernel("multicast_tilize.cpp", stripe_rt, cfg, stripe_cores))
+                kernels.append(kernel("striped_loader.cpp", stripe_rt, ttnn.WriterConfigDescriptor(), stripe_cores))
         return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
 
     program = exchange.program(ct, build, projected if own_queries else None, dense_groups) if exchange else build(0)
