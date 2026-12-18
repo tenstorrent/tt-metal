@@ -213,6 +213,10 @@ def bank_rows(md, R, noc):
         assert y not in taken
         taken.add(y)
         rows[b] = y
+    for kv in filter(None, os.environ.get("BANKROWS", "").split(",")):  # e.g. "0:2,4:5"
+        b, y = (int(v) for v in kv.split(":"))
+        rows[b] = y
+    assert len(set(rows.values())) == len(rows)
     out = {}
     for b, w in enumerate(opt):
         xs = [x for x in range(GRID_X) if (x, rows[b]) != HUB]
@@ -226,7 +230,7 @@ class Plan:
     def __init__(self, md, R, W, NBUF, rnoc):
         self.R, self.W, self.NBUF, self.rnoc = R, W, NBUF, rnoc
         self.dfl = int(os.environ.get("DFL", "2"))
-        self.gate = int(os.environ.get("GATE", "0"))
+        self.gate = int(os.environ.get("GATE", "1"))
         self.kc = int(os.environ.get("KC", "16"))
         nbank = md.dram_grid_size().x
         assert NT % nbank == 0
@@ -698,7 +702,11 @@ def main():
             par = make_params(B, temperature=1.0, top_k=20, top_p=0.95, seeds=[r for r in range(32)])
             cfgs = os.environ.get("CONFIGS", f"{R}:{W}:{NBUF}:{rnoc}").split(",")
             for cfg in cfgs:
-                v = [int(x) for x in cfg.split(":")]
+                parts = cfg.split("/")
+                v = [int(x) for x in parts[0].split(":")]
+                for kv in parts[1:]:  # per-config env overrides, e.g. /BANKROWS=0:2;4:5
+                    key, val = kv.split("=", 1)
+                    os.environ[key] = val.replace(";", ",")
                 plan = Plan(md, *v[:4])
                 if len(v) > 4:
                     plan.dfl, plan.gate, plan.kc = v[4], v[5], v[6]

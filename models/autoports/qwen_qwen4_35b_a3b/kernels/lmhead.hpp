@@ -94,6 +94,51 @@ FORCE_INLINE void heap_merge(uint32_t heap, uint32_t in, bool sorted) {
     }
 }
 
+// Merge L lists (256 B each, consecutive at `lists`) into a sorted best-K list at `out`. The heap lives on the stack
+// (RISC local memory: much faster than L1 for the sift loops).
+FORCE_INLINE void merge_lists(uint32_t out, uint32_t lists, uint32_t L, bool sorted) {
+    int32_t k[K];
+    uint32_t id[K];
+    for (uint32_t i = 0; i < K; i++) {
+        k[i] = KEY_MIN;
+        id[i] = 0xFFFFFFFFu;
+    }
+    for (uint32_t l = 0; l < L; l++) {
+        const int32_t* ik = reinterpret_cast<const int32_t*>(lists + l * LIST_BYTES);
+        const uint32_t* ii = reinterpret_cast<const uint32_t*>(lists + l * LIST_BYTES + 128);
+        for (uint32_t i = 0; i < K; i++) {
+            const int32_t kk = ik[i];
+            if (kk < k[0]) {
+                if (sorted) {
+                    break;
+                }
+                continue;
+            }
+            const uint32_t v = ii[i];
+            if (!better(kk, v, k[0], id[0])) {
+                if (sorted) {
+                    break;
+                }
+                continue;
+            }
+            sift_root(k, id, kk, v);
+        }
+    }
+    for (uint32_t end = K - 1; end > 0; end--) {
+        const int32_t kk = k[end];
+        const uint32_t ii = id[end];
+        k[end] = k[0];
+        id[end] = id[0];
+        sift_root(k, id, kk, ii, end);
+    }
+    int32_t* ok = reinterpret_cast<int32_t*>(out);
+    uint32_t* oi = reinterpret_cast<uint32_t*>(out + 128);
+    for (uint32_t i = 0; i < K; i++) {
+        ok[i] = k[i];
+        oi[i] = id[i];
+    }
+}
+
 // two sorted lists -> sorted best K into out (out must not alias a or b)
 FORCE_INLINE void merge2(uint32_t out, uint32_t a, uint32_t b) {
     const int32_t* ak = reinterpret_cast<const int32_t*>(a);

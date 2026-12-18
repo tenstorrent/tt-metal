@@ -383,15 +383,11 @@ void kernel_main() {
         if (merger) {
             const uint32_t L = ca(A_L);
             const uint32_t out = scr, rem = scr + 256, par = scr + 512, fin = scr + 768;
-            lm::list_init(out);
             wait_sem(s_mrg, L);
             invalidate_l1_cache();
             stamp<cb_ts>(10);
-            for (uint32_t l = 0; l < L; l++) {
-                lm::heap_merge(out, mrg + l * lm::LIST_BYTES, sorted);
-            }
+            lm::merge_lists(out, mrg, L, sorted);
             stamp<cb_ts>(11);
-            lm::heap_sort(out);
             stamp<cb_ts>(7);
             asm volatile("" ::: "memory");
             const uint32_t xx = ca(A_XCX), xy = ca(A_XCY);
