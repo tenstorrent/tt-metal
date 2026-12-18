@@ -16,6 +16,7 @@ from ...gdp.connection import Exchange
 from ...gdp.mixer import ProjectionPair
 from ...mixer import Mixer
 from ...runtime import Runtime
+from ..cache import pack_index, unpack_index
 from ..check import extend, projections
 from .stage import allocate
 
@@ -42,7 +43,7 @@ def check(mesh, ckpt, args):
         data = torch.zeros(arena, x.shape[-1], dtype=torch.bfloat16)
         data[slots] = extend(x, len(slots))[: len(slots)].bfloat16()
         for cache in caches:
-            rt.put(cache[idx], data)
+            rt.put(cache[idx], pack_index(data) if idx else data)
     # Reuse identical weights, inputs and page numbers. Compare each
     # reachable intermediate at the active row on every rank.
     x = gold["input"][args.row].reshape(3, 3072).bfloat16()
@@ -97,7 +98,7 @@ def check(mesh, ckpt, args):
         ]:
             intermediates(name, projected, pp, hi, lo)
         for idx, name in enumerate(("kv cache", "index key cache")):
-            a, b = ([t[slots[prefix]] for t in read(cache[idx])] for cache in caches)
+            a, b = ([(unpack_index(t) if idx else t)[slots[prefix]] for t in read(cache[idx])] for cache in caches)
             compare(name, a, b)
         intermediates("heads", mixed, pm, 1024)
         intermediates("partial", partial, pd, 3072)

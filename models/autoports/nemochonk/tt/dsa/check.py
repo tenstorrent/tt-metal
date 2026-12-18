@@ -100,7 +100,7 @@ def seed_cache(model, cache, ckpt, folder, rt):
         host = extend(data, slots)[:slots].bfloat16()
         rt.put(kv, pack_cache(host) if compressed else host)
         del host
-        rt.put(ik, extend(keys, slots)[:slots].bfloat16())
+        rt.put(ik, kv_format.pack_index(extend(keys, slots)[:slots].bfloat16()))
         if compressed:
             rt.sync()
             print(f"seeded compressed DSA layer {i} ({slots} rows)", flush=True)
@@ -177,7 +177,7 @@ def run(
 
         return ttnn.to_device(host, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
-    state = list(map(upload, (pos, table, pack_cache(cache) if compressed else cache, keys)))
+    state = list(map(upload, (pos, table, pack_cache(cache) if compressed else cache, kv_format.pack_index(keys))))
     selected = upload(torch.full((batch, 2048), -1, dtype=torch.int32))
     addrs = [vectors_tt.buffer_address() + offset * 2 for offset in (0, 1024, 1280, 1536, 2048, 2176)]
     trace = [upload(torch.zeros(batch, -(-rows // 32), 32, dtype=torch.int32))] if dump else []
@@ -272,7 +272,9 @@ def run(
         slot = slots[user, p]
         cache[slot] = kv[p].bfloat16()
         keys[slot] = ik[p].bfloat16()
-    for device_cache, target in zip(state[2:], (pack_cache(cache) if compressed else cache, keys)):
+    for device_cache, target in zip(
+        state[2:], (pack_cache(cache) if compressed else cache, kv_format.pack_index(keys))
+    ):
         for rank in ttnn.get_device_tensors(device_cache):
             torch.testing.assert_close(ttnn.to_torch(rank), target, rtol=0, atol=0, equal_nan=True)
     print("cache checks passed")

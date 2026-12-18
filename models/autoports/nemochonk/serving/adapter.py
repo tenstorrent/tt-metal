@@ -162,6 +162,7 @@ class NemoChonkForCausalLM:
         before = (prefix.reused, prefix.saved, prefix.skipped) if prefix else (0, 0, 0)
         extra = {"history": tokens} if prefix else {}
         groups = getattr(self.generator, "packed_groups", 0)
+        rows = getattr(self.generator, "packed_rows", 0)
         logits = self.generator.prefill(chunks, starts, page_table, slots, kv_cache, final, **extra)
         if not any(final) and logits is None:
             logits = torch.zeros((batch, 1, self.vocab_size))
@@ -175,6 +176,7 @@ class NemoChonkForCausalLM:
         packed_groups = getattr(self.generator, "packed_groups", 0) - groups
         if packed_groups:
             counts["packed_groups"] = packed_groups
+            counts["packed_rows"] = self.generator.packed_rows - rows
         self._record(start, step="prefill", starts=starts, ends=ends, final=final, **counts)
         if self.stats and any(a // 65536 < b // 65536 for a, b in zip(starts, ends)):
             print("Long prefill progress", ends, flush=True)

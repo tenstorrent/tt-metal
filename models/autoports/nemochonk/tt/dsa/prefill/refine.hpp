@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "../index_cache.hpp"
 #include "io.hpp"
 
 namespace pf::refine {
@@ -31,6 +32,15 @@ inline uint32_t ordered_key(int64_t value) {
     return value < 0 ? 0x7fffffffu - bits : 0x80000000u + bits;
 }
 
+template <uint32_t Elements>
+inline uint32_t channel(uint32_t j) {
+#ifdef TILED_INDEX_CACHE
+    return j + (j / Elements) * Elements;
+#else
+    return j;
+#endif
+}
+
 inline uint32_t score(uint32_t q, uint32_t k, uint32_t weights, uint32_t backup) {
     int64_t mixed = 0;
     for (uint32_t h = 0; h < 4; ++h) {
@@ -39,7 +49,7 @@ inline uint32_t score(uint32_t q, uint32_t k, uint32_t weights, uint32_t backup)
         const auto b = words(k);
         int64_t dot = 0;
         for (uint32_t j = 0; j < 64; ++j) {
-            const uint32_t xs = a[j], ys = b[j];
+            const uint32_t xs = a[j], ys = b[channel<8>(j)];
 #pragma GCC unroll 2
             for (uint32_t lane = 0; lane < 2; ++lane) {
                 const uint32_t x = xs >> (16 * lane), y = ys >> (16 * lane);
@@ -64,7 +74,7 @@ inline uint32_t score(uint32_t q, uint32_t k, uint32_t weights, uint32_t backup)
         const auto b = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(k);
         int64_t dot = 0;
         for (uint32_t j = 0; j < 128; ++j) {
-            const uint32_t x = a[j], y = b[j];
+            const uint32_t x = a[j], y = b[channel<16>(j)];
             // BF16 = mantissa * 2^(biased_exponent - 127 - 7).
             // Accumulate exact mantissa products before discarding bits
             // below 2^-26. The bounds prevent signed overflow at every step.
@@ -133,12 +143,17 @@ inline void cutoff(uint32_t row, uint32_t scores, uint32_t ids, uint32_t n, uint
     const auto q = get_read_ptr(IQ_RM) + 256 * row;
     const auto w = get_read_ptr(WEIGHTS) + 32 * row;
     // The reader cannot start assembling Q until IDS is published.
-    const auto key = get_read_ptr(Q_RM) + (row % 2) * 256;
+    const auto scratch = get_read_ptr(Q_RM) + (row % 2) * 512;
     for (uint32_t i = 0; i < n; ++i) {
         if (close(i, gap)) {
             const auto token = words(ids)[i];
             const auto slot = pt[token / block] * block + token % block;
+#ifdef TILED_INDEX_CACHE
+            const auto key = index_cache::read_key(ik, slot, scratch);
+#else
+            const auto key = scratch;
             noc_async_read(ik.get_noc_addr(slot), key, 256);
+#endif
             noc_async_read_barrier();
             invalidate_l1_cache();
             keys[i] = score(q, key, w, keys[i]);

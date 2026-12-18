@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "noc.hpp"
+#include "index_cache.hpp"
 #include "cache_io.hpp"
 
 #ifdef SHARE_TABLE
@@ -161,7 +162,11 @@ void kernel_main() {
 #else
                 noc_async_write(tmp, cache.get_noc_addr(slot), 1024);
 #endif
+#ifdef TILED_INDEX_CACHE
+                index_cache::store(keys, slot, tmp + 1024, tmp + 1280);
+#else
                 noc_async_write(tmp + 1024, keys.get_noc_addr(slot), 256);
+#endif
                 noc_async_write_barrier();
             }
 #ifdef BFP8_CACHE
@@ -218,6 +223,9 @@ void kernel_main() {
                 cb_reserve_back(IK_RM, 4);
                 const auto dst = get_write_ptr(IK_RM);
                 const auto n = i + 32 <= count ? 32 : count - i;
+#ifdef TILED_INDEX_CACHE
+                index_cache::read_page(keys, physical(i), n, dst, id);
+#else
 #ifdef PACKED_INDEX
                 static_assert(NUM_DRAM_BANKS == 8 && block % 32 == 0);
                 if (n == 32) {
@@ -234,6 +242,7 @@ void kernel_main() {
                     }
                 }
                 zero(dst + n * 256, (32 - n) * 256);
+#endif
                 noc_async_read_barrier();
                 cb_push_back(IK_RM, 4);
             }

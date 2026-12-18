@@ -71,6 +71,7 @@ class Generator:
                 raise ValueError("Use four packed prefill lanes with a capacity of at least four")
             self.model.pack_prefill = pack_prefill
         self.packed_groups = 0
+        self.packed_rows = 0
         self.runtime = runtime
         self.capacity = max_batch_size
         self.max_seq_len = max_seq_len
@@ -215,12 +216,18 @@ class Generator:
                 self.prefix.save(lane, history[i, :boundary])
                 chunk = chunk[boundary - start :]
                 start = boundary
-            if packed is not None and i not in outputs and i + packed.width <= count:
-                stop = i + packed.width
-                if all(starts[j] == 0 and final[j] and 4 < len(chunks[j]) <= packed.segment for j in range(i, stop)):
+            if packed is not None and i not in outputs and count - i >= 3:
+                stop = i
+                while stop < min(count, i + packed.width):
+                    if starts[stop] or not final[stop] or not 4 < len(chunks[stop]) <= packed.segment:
+                        break
+                    stop += 1
+                # Two serial rows are faster than one padded four-row group.
+                if stop - i >= 3:
                     projected = packed.run(chunks[i:stop], lanes[i:stop], table[i:stop])
                     outputs.update(zip(range(i, stop), projected, strict=True))
                     self.packed_groups += 1
+                    self.packed_rows += stop - i
             if i in outputs:
                 output = outputs.pop(i)
             else:

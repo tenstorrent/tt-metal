@@ -2,7 +2,9 @@
 """Compare index-key schedules on the complete B1 and B16 layers at sparse positions."""
 
 import argparse
+from itertools import product
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -15,6 +17,7 @@ from ..check_dense import check
 from ..dense import Exchange, flat, ring
 from ..mixer import Mixer
 from ..probe import traced_us
+from . import cache as kv_format
 from .check import extend, pack_cache, projections
 
 
@@ -65,14 +68,17 @@ def run(mesh, args):
     physical = shuffled(kv)
     cache = staged(pack_cache(physical) if args.compressed else physical)
     del physical
-    index = staged(shuffled(ik))
+    keys = shuffled(ik)
+    indices = {False: staged(keys)}
+    if kv_format.TILED_INDEX:
+        indices[True] = staged(kv_format.pack_index(keys))
+    del keys
     # Descending positions keep cache writes out of the next iteration's past.
     for p in sorted(args.positions, reverse=True):
         assert 0 <= p < slots
         positions = (p - torch.arange(args.batch, dtype=torch.int32)).clamp_min(0)
         row = positions.long() % len(q)
         pos = upload(mesh, F.pad(positions[None], (0, 16 - args.batch), value=-1))
-        layer.stage.cache = (pos, table, cache, index, 32)
         if args.batch == 1:
             res = flat(mesh, 9, gold["input"][row[0]])
             out = flat(mesh, 9)
@@ -86,12 +92,16 @@ def run(mesh, args):
             return bind_mixer(layer, boundary, site, res, out, args.batch)
 
         reference = None
-        for mode in args.modes:
+        for mode, tiled in product(args.modes, indices):
             layer.stage.index_mode = mode
-            op, x, update = bind(0)
-            other, _, _ = bind(1)
+            layer.stage.cache = (pos, table, cache, indices[tiled], 32)
+            with patch.object(kv_format, "TILED_INDEX", tiled):
+                op, x, update = bind(0)
+                other, _, _ = bind(1)
             us = traced_us(mesh, lambda: (op(), other()), group=2 if p > 131072 else 8) / 2
-            print(f"DSA layer={i} B{args.batch} pos={p} mode={mode} compressed={args.compressed} us={us:.3f}")
+            print(
+                f"DSA layer={i} B{args.batch} pos={p} mode={mode} compressed={args.compressed} tiled={tiled} us={us:.3f}"
+            )
             if args.profile:
                 marks = (
                     torch.cat([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(layer.stage.index_timing)])[

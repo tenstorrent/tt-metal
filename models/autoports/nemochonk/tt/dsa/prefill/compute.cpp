@@ -132,16 +132,22 @@ ALWI void rank_scores(uint32_t count, bool both) {
     }
 #endif
     for (; k < count; k += 32) {
+#ifdef TILED_INDEX_CACHE
+        constexpr uint32_t source = IK_RM;
+        cb_wait_front(source, 4);
+#else
+        constexpr uint32_t source = IK;
         tilize_rows<IK_RM, IK, 4>();
-        configure(IK, IQ, LOGITS);
+#endif
+        configure(source, IQ, LOGITS);
         cb_reserve_back(LOGITS, 1);
         if (both) {
             cb_reserve_back(SECOND_LOGITS, 1);
         }
         tile_regs_acquire();
-        matmul_init(IQ, IK, 1);
+        matmul_init(IQ, source, 1);
         for (uint32_t d = 0; d < 4; ++d) {
-            matmul_tiles(IQ, IK, d, d, 0);
+            matmul_tiles(IQ, source, d, d, 0);
         }
         copy_init(WEIGHTS);
         copy_tile(WEIGHTS, 0, 1);
@@ -152,7 +158,7 @@ ALWI void rank_scores(uint32_t count, bool both) {
         if (both) {
             cb_push_back(SECOND_LOGITS, 1);
         }
-        cb_pop_front(IK, 4);
+        cb_pop_front(source, 4);
     }
     cb_pop_front(WEIGHTS, 1);
     cb_pop_front(IQ, 4);

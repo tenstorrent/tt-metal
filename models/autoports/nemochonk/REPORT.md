@@ -1,4 +1,4 @@
-Current item: Pipeline shortcut gathers for router and latent projection | Started 2026-12-18T07:39:14Z | Next: Compare the critical route plan end time and fused expert latency | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Validate tiled index-cache storage and inactive lanes in cold prompt groups | Started 2026-12-18T07:40:29Z | Next: Apply passing expert schedules and verify end-to-end prefill | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -796,3 +796,7 @@ W1 workers now wait 11–12 µs for results while W2 workers assemble the next l
 1797578363 T2048 shared activation movement finishes at 1258–1320 µs, planner finishes 1488. Tilers broadcast the equivalent of 40×2048×6144 bytes off 16 L1 endpoints, 728 µs minimum. Dot products for each output column cost 64 row blocks × 96 K tiles × 64 cycles / 1350 = 291 µs. Overlap the 96-tile fetch for the next 32 rows with the current dot product and pack. Target 130–240 µs earlier route plan. Estimate 0.12 h, include partial-panel and CB placement checks. Keep the first 96 tiles at the same physical address and adjust the W1 output ring for the enlarged buffer.
 
 07:39 UTC. Also try fetching the initial 96 KiB W1 block directly on odd stripes before they cache the next block. Upper bound 3–6 µs × 16 panels ~48–96 µs. Estimate 0.09 h.
+
+07:40 UTC. Estimate 0.4 h for tiled index pages. 1797579138 halved index DRAM reads yet score time only reduced by 0.45 µs per token. A pre-tiled index using the same 256 BF16 bytes per token could avoid ~400 cycles per page (3.16 µs/token at 1M). Require logical page parity, scattered appends, causal masking and trace replays across noncontiguous tables. [DSA notes](tt/dsa/README.md).
+
+Estimate 0.12 h for padding a three-user cold group to four, predicted 34–48 ms savings versus ~222 ms sequential, inactive state and pages must remain untouched. Two requests stay sequential as ~148 ms is faster than the 174–188 ms measured for four rows.

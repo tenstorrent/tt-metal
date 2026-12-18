@@ -191,6 +191,9 @@ def bind(
         if index not in reuse:
             cbs.append(cb(index, tiles, index == 7))
     cache_options = cache.configure(kv, cores, cbs, 8 if fabric and not split_kv else 16, peer=36 if split_kv else None)
+    if cache.TILED_INDEX:
+        assert block_size % 32 == 0
+        cache_options.append(("TILED_INDEX_CACHE", "1"))
     tensors = [projected, pos, table, kv, ik_cache, out]
     if own_queries:
         cache_options.append(("OWN_QUERIES", "1"))
@@ -252,6 +255,7 @@ def bind(
         assert (split_direct or (split_index and prefetch_index)) and own_queries
         cache_options.append(("INDEX_LOOKAHEAD", "1"))
     if paired:
+        assert not cache.TILED_INDEX, "Paired scoring uses a separate tilization buffer"
         assert n // shards * cluster >= tokens
         cache_options.append(("PAIRED_SCORES", "1"))
     if full_stripe:

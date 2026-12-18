@@ -78,6 +78,15 @@ class Packed:
             self.rt.put(self.metadata[i], page.clone())
             page[0, 2] = offset + n
             self.rt.put(self.final[i], page.clone())
+        if len(chunks) < self.width:
+            # Zero valid rows suppresses all DSA cache writes and GDP
+            # history updates. Use reserved page zero and leave the head
+            # on an in-bounds dummy row. Its logits never leave the chip.
+            self.rt.put(self.tables[-1], torch.zeros_like(table[:1]))
+            self.rt.put(self.metadata[-1], torch.zeros_like(page))
+            page.zero_()
+            page[0, 2] = (self.width - 1) * self.segment + 1
+            self.rt.put(self.final[-1], page)
         self.rt.put(self.tokens, self.host)
 
     def forward(self):
@@ -94,7 +103,7 @@ class Packed:
             self.trace = None
 
     def run(self, chunks, lanes, table):
-        assert self.trace is not None and len(chunks) == len(lanes) == len(table) == self.width
+        assert self.trace is not None and len(chunks) == len(lanes) == len(table) and len(chunks) in (3, 4)
         self.inputs(chunks, lanes, table)
         self.rt.replay(self.trace)
-        return self.outputs
+        return self.outputs[: len(chunks)]

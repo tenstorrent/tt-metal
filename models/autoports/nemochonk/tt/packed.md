@@ -82,3 +82,33 @@ about 225 ms in that run. Grouping four at a time and allowing
 for one to three leftover prompts suggests about 0.72–0.92 s
 of short prefill work, a wall target of 4.64–4.84 s including
 decode. These are estimates.
+
+## First device check and three-user tail
+
+At 07:29 UTC, job 1797578885 on 6f494d7e47 compared all three
+replays of the four-lane path with four serial prefill calls. Median
+time fell from 299.88 to 188.09 ms at T128. At lengths 127, 5, 33 and
+83 it fell from 282.37 to 174.35 ms. The final logits, cache bytes on
+every rank, and first and last E probes at full length matched. The
+B4 capture occupied 61,038,592 bytes per chip. Initial implementation
+and checks took 0.19 agent h including queue time.
+
+At 07:38 UTC the estimate for three active lanes in the same trace was
+0.12 agent h. The fourth metadata page declares zero valid tokens.
+Its page table points only to reserved page zero. The last-token head
+selects an in-bounds dummy row and its output stays on the device.
+The test leaves physical slot zero idle with a previously written
+state, and checks all cache bytes after both full and ragged inputs.
+A three-request group could save 34–48 ms against three 74 ms serial
+prompts. Two 74 ms serial prompts cost less than one 174–188 ms trace,
+so groups of two keep the serial path. Prefix caching continues to
+use the original snapshot-aware serial path.
+
+A schedule simulation using the measured median bucket dispatch
+spacing and single-user prompt times reproduced 142/247 launches
+and 70/560 extra lane slots for T4096/T32768. Changing the current
+two-to-one interleave to four-to-one saves about 0.13/0.98 s but
+doubles peak stalls. One-to-one costs about 0.25/0.94 s before
+additional transition overhead. Estimated maximum gaps approach
+0.4 s at that setting. Queueing and route differences account for
+a further 0.36/1.47 s of unexplained time in the baseline estimate.

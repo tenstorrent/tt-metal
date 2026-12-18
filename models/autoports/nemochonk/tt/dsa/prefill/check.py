@@ -11,6 +11,7 @@ import torch.nn.functional as F
 import ttnn
 
 from ....reference.fp32 import Checkpoint, snapshot_path
+from .. import cache as kv_format
 from ..check import compare, extend, pack_cache, projections
 from . import bind
 
@@ -110,7 +111,7 @@ def run(
 
     inputs = upload(host, True)
     out = upload(torch.full((capacity, 1024), torch.nan, dtype=torch.bfloat16))
-    state = [upload(x) for x in (pos, table, pack_cache(cache) if compressed else cache, keys)]
+    state = [upload(x) for x in (pos, table, pack_cache(cache) if compressed else cache, kv_format.pack_index(keys))]
     selected = upload(torch.full((capacity, 2048), -1, dtype=torch.int32))
     timing = upload(torch.zeros(capacity, 16, dtype=torch.int32)) if profile else None
     probe = None
@@ -191,7 +192,7 @@ def run(
         assert (sparse.diff(dim=-1) > 0).all()
     cache[slots[live]] = kv[live].bfloat16()
     keys[slots[live]] = ik[live].bfloat16()
-    for actual, target in zip(state[2:], (pack_cache(cache) if compressed else cache, keys)):
+    for actual, target in zip(state[2:], (pack_cache(cache) if compressed else cache, kv_format.pack_index(keys))):
         for t in ttnn.get_device_tensors(actual):
             torch.testing.assert_close(ttnn.to_torch(t), target, rtol=0, atol=0, equal_nan=True)
     print("caches match")
@@ -226,7 +227,7 @@ def run(
             if i == dump_row:
                 rank = i // queries % 4 if fabric else 0
                 raw = ttnn.to_torch(ttnn.get_device_tensors(probe[1])[rank]).view(torch.float32).reshape(-1, 4, 32)
-                if block % 32 == 0:
+                if block % 32 == 0 and not kv_format.TILED_INDEX:
                     packed = (prefix + min(tokens, (i // queries + 1) * queries)) // 32
                     idx = torch.arange(32)
                     raw[:packed] = raw[:packed, :, (idx % 8) * 4 + idx // 8].clone()

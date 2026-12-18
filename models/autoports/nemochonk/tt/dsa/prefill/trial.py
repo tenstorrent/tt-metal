@@ -19,6 +19,7 @@ def main():
     projections.add_argument("--l1-qnorm", action="store_true")
     p.add_argument("--long-shards", type=int, choices=(4, 6))
     p.add_argument("--kv-ties-even", action=argparse.BooleanOptionalAction, default=cache.TIES_EVEN)
+    p.add_argument("--tiled-index-cache", action=argparse.BooleanOptionalAction, default=cache.TILED_INDEX)
     options = (
         "hybrid",
         "hybrid_native",
@@ -51,6 +52,11 @@ def main():
         "check",
         choices=(
             "tt.audit",
+            "tt.bench",
+            "tt.check_packed",
+            "serving.check_packed",
+            "serving.check_prefix",
+            "tt.dsa.prefill.check_pair",
             "tt.dsa.check",
             "tt.dsa.check_fused",
             "tt.dsa.prefill.check",
@@ -68,6 +74,7 @@ def main():
     p.add_argument("arguments", nargs=argparse.REMAINDER)
     a = p.parse_args()
     cache.TIES_EVEN = a.kv_ties_even
+    cache.TILED_INDEX = a.tiled_index_cache
     if a.qnorm_workers:
         DSA.norm_cores = norm_strip(a.qnorm_workers)
     if a.split_merge and not a.long_shards:

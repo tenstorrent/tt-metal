@@ -14,6 +14,7 @@ from ....reference.fp32 import Checkpoint, snapshot_path
 from ...attention import Attention, upload
 from ...gdp.mixer import ProjectionPair
 from ...mixer import Mixer
+from ..cache import pack_index, unpack_index
 from ..check import compare, projections
 from .stage import DSA, allocate
 
@@ -40,7 +41,7 @@ def exercise(mesh, pair, w, gold, data, start, rows, repeats, exchange):
     for src in (kv, ik):
         state = torch.full((pages * 32, src.shape[-1]), torch.nan, dtype=torch.bfloat16)
         state[slots[:start]] = src[:start].bfloat16()
-        cache.append(upload(mesh, state))
+        cache.append(upload(mesh, pack_index(state) if src is ik else state))
     pair.stage.cache = (pos, table, *cache, 32)
     passed = True
     if exchange is None:
@@ -83,6 +84,8 @@ def exercise(mesh, pair, w, gold, data, start, rows, repeats, exchange):
             passed &= compare(name, copies[0], target)
     for name, buf, src in zip(("kv", "normalized key"), cache, (kv, ik)):
         copies = ranks(buf, len(slots), src.shape[-1])
+        if src is ik:
+            copies = [unpack_index(k) for k in copies]
         for copy in copies:
             torch.testing.assert_close(copy, copies[0], rtol=0, atol=0, equal_nan=True)
         torch.testing.assert_close(copies[0][slots[:start]], src[:start].bfloat16().float(), rtol=0, atol=0)

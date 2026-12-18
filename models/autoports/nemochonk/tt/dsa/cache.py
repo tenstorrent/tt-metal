@@ -1,9 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional two-row BFP8_B cache layout for the 1M context arena."""
+"""Cache layouts for the optional BFP8_B K/V and tiled BF16 index keys."""
 
 import ttnn
 
 TIES_EVEN = False
+TILED_INDEX = False
+
+
+def pack_index(keys, tiled=None):
+    """Map a logical BF16 index page to four physical half-tile pairs."""
+    if not (TILED_INDEX if tiled is None else tiled):
+        return keys
+    assert keys.shape[0] % 32 == 0 and keys.shape[1] == 128
+    tiles = keys.reshape(-1, 2, 16, 4, 2, 16).permute(0, 3, 1, 4, 2, 5)
+    return tiles.reshape(-1, 8, 4, 128).transpose(1, 2).reshape_as(keys).contiguous()
+
+
+def unpack_index(keys):
+    """Recover logical token rows for bytewise cache checks."""
+    if not TILED_INDEX:
+        return keys
+    banks = keys.reshape(-1, 4, 8, 128).transpose(1, 2)
+    return banks.reshape(-1, 4, 2, 2, 16, 16).permute(0, 2, 4, 1, 3, 5).reshape_as(keys)
 
 
 def allocate(mesh, pages, block_size):

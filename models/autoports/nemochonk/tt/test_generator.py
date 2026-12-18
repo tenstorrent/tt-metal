@@ -311,6 +311,13 @@ class GeneratorTest(unittest.TestCase):
         gen.prefill(chunks, starts, table, slots, gen.cache, final)
         self.assertEqual(gen.packed_groups, 1)
         self.assertEqual(len(backend.prefills), 12)
+        final[2] = True
+        for n in (2, 3):
+            serial = gen.prefill(chunks[:n], starts[:n], table[:n], slots[:n], gen.cache, final[:n])
+            self.assertTrue(torch.equal(expected[:n], serial))
+        self.assertEqual(calls, [slots[:4], slots[:3]])
+        self.assertEqual(gen.packed_rows, 7)
+        self.assertEqual(len(backend.prefills), 14)
 
     def test_serial_prefill_preserves_each_final_row(self):
         model, gen, runtime, backend = engine(4)

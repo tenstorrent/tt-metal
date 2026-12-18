@@ -118,18 +118,24 @@ ALWI void index_scores() {
     }
 #endif
     for (; i < tiles; ++i) {
+#ifdef TILED_INDEX_CACHE
+        constexpr uint32_t source = IK_RM;
+        cb_wait_front(source, 4);
+#else
+        constexpr uint32_t source = IK;
         tilize_row<IK_RM, IK, 4>();
         cb_wait_front(IK, 4);
-        configure(IK, IQ, RANK_SCORE);
+#endif
+        configure(source, IQ, RANK_SCORE);
         tile_regs_acquire();
-        matmul_init(IQ, IK, 1);
+        matmul_init(IQ, source, 1);
         for (uint32_t k = 0; k < 4; ++k) {
-            matmul_tiles(IQ, IK, k, k, 0);
+            matmul_tiles(IQ, source, k, k, 0);
         }
         binop_with_scalar_tile_init();
         MATH((_llk_math_eltwise_unary_sfpu_params_(weighted_relu, 0, VectorMode::R, lo, hi)));
         publish<RANK_SCORE>();
-        cb_pop_front(IK, 4);
+        cb_pop_front(source, 4);
     }
     cb_pop_front(IQ, 4);
 }

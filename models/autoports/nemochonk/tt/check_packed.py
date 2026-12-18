@@ -85,10 +85,13 @@ def trial(model, data, trials):
     g = model.generator
     group = g.model.packed
     assert group is not None
-    lanes = [3, 0, 2, 1]
-    table = (1 + torch.randperm(16, generator=torch.Generator().manual_seed(123), dtype=torch.int32)).reshape(4, 4)
-    full = g._table(table, 4, 4)
-    for lengths in ([128] * 4, [127, 5, 33, 83]):
+    all_tables = (1 + torch.randperm(16, generator=torch.Generator().manual_seed(123), dtype=torch.int32)).reshape(4, 4)
+    for lengths in ([128] * 4, [127, 5, 33, 83], [128] * 3, [17, 61, 113]):
+        count = len(lengths)
+        # Slot 0 and one set of four physical pages stay live but idle at B3.
+        lanes = [3, 1, 2, 0][:count]
+        table = all_tables[:count]
+        full = g._table(table, count, count)
         chunks = [torch.roll(data, i * 47)[:n].clone() for i, n in enumerate(lengths)]
         assert all(len(v) == n for v, n in zip(chunks, lengths))
 
@@ -99,7 +102,7 @@ def trial(model, data, trials):
                 for _ in range(trials):
                     g.runtime.sync()
                     begin = time.perf_counter()
-                    vals = g.prefill(chunks, [0] * 4, table, lanes, g.cache, [True] * 4)
+                    vals = g.prefill(chunks, [0] * count, table, lanes, g.cache, [True] * count)
                     g.runtime.sync()
                     times.append((time.perf_counter() - begin) * 1000)
                 print(
@@ -122,7 +125,7 @@ def trial(model, data, trials):
         save = g.model.packed
         g.model.packed = None
         try:
-            g.prefill([v.flip(0) for v in chunks], [0] * 4, table, lanes, g.cache, [True] * 4)
+            g.prefill([v.flip(0) for v in chunks], [0] * count, table, lanes, g.cache, [True] * count)
         finally:
             g.model.packed = save
         actual, new_state = measure(True)
@@ -137,7 +140,7 @@ def trial(model, data, trials):
                 issues += compare(str(key), value, result[key])
         print("packed group count", g.packed_groups, "differences", issues, flush=True)
         assert not issues
-    assert g.packed_groups == 2 * trials
+    assert g.packed_groups == 4 * trials and g.packed_rows == 14 * trials
 
 
 def main():

@@ -5,6 +5,7 @@ import argparse
 import statistics
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -17,6 +18,7 @@ from ...gdp.connection import Exchange
 from ...gdp.mixer import WINDOW, ProjectionPair
 from ...mixer import Mixer
 from ...runtime import Runtime
+from .. import cache as kv_format
 from ..cache import allocate as compressed_cache
 from ..check import extend, pack_cache, projections
 from .stage import DSA, allocate, norm_strip
@@ -81,7 +83,8 @@ def check(mesh, ckpt, args):
         kv_buffer = compressed_cache(mesh, arena // 32, 32) if args.compressed else allocate(mesh, arena, 512)
         cache = kv_buffer, allocate(mesh, arena, 128), 32
         rt.put(src, input_rows[: 3 * n])
-        run, _, update = pair.bind_wide(exchange, src, dst, n, metadata=meta, cache=cache, table=table)
+        with patch.object(kv_format, "TILED_INDEX", kv_format.TILED_INDEX and not control):
+            run, _, update = pair.bind_wide(exchange, src, dst, n, metadata=meta, cache=cache, table=table)
         return src, dst, cache, run, update
 
     variants = [setup(piece, True), setup(rows, False)]
@@ -90,8 +93,8 @@ def check(mesh, ckpt, args):
         data[slots] = extend(x, len(slots)).bfloat16()
         if args.compressed and index == 0:
             data = pack_cache(data)
-        for _, _, cache, _, _ in variants:
-            rt.put(cache[index], data)
+        for which, (_, _, cache, _, _) in enumerate(variants):
+            rt.put(cache[index], kv_format.pack_index(data) if which and index == 1 else data)
     for _, _, _, op, _ in variants:
         op()
     rt.sync()
@@ -139,7 +142,11 @@ def check(mesh, ckpt, args):
                 print("identical update and residual", rows, prefix, valid, flush=True)
             for index in range(2):
                 control, full = (ttnn.get_device_tensors(v[2][index]) for v in variants)
-                assert all(torch.equal(ttnn.to_torch(a), ttnn.to_torch(b)) for a, b in zip(full, control))
+                for a, b in zip(full, control, strict=True):
+                    got = ttnn.to_torch(a)
+                    if index == 1:
+                        got = kv_format.unpack_index(got)
+                    assert torch.equal(got.view(torch.uint8), ttnn.to_torch(b).view(torch.uint8))
             print("identical caches", rows, prefix, flush=True)
 
             for i, n in enumerate((piece, rows)):

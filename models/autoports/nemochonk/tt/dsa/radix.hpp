@@ -341,7 +341,7 @@ inline uint32_t topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user, u
         constexpr uint32_t pages = get_compile_time_arg_val(2);
         const uint32_t n = count - first < 32 ? count - first : 32;
         for (uint32_t c = 0; c < n; ++c) {
-#ifdef PACKED_INDEX
+#if defined(PACKED_INDEX) && !defined(TILED_INDEX_CACHE)
             const auto j = n == 32 ? (c % 8) * 4 + c / 8 : c;
 #else
             const auto j = c;

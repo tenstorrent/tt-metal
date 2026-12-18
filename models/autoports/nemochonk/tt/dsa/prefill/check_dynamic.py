@@ -15,6 +15,7 @@ from ...gdp.mixer import ProjectionPair
 from ...mixer import Mixer
 from ...runtime import Runtime
 from ..cache import allocate as compressed_cache
+from ..cache import pack_index, unpack_index
 from ..check import cache_rows, compare, extend, pack_cache, projections, unpack_rows
 from .check_pair import ranks
 from .stage import allocate
@@ -74,7 +75,7 @@ def check(mesh, ckpt, gold, layer, capacity, table_width, prefix, sharing, compr
             rt.put(tensor, packed)
             seeded.append(cache_rows(packed))
         else:
-            rt.put(tensor, values)
+            rt.put(tensor, pack_index(values) if tensor.shape[-1] == 128 else values)
             seeded.append(values)
     rt.put(residual, torch.zeros(3 * capacity, 3072))
     ops = {}
@@ -91,6 +92,8 @@ def check(mesh, ckpt, gold, layer, capacity, table_width, prefix, sharing, compr
                 copies = [cache_rows(ttnn.to_torch(t)) for t in ttnn.get_device_tensors(tensor)]
             else:
                 copies = ranks(tensor, arena, tensor.shape[-1])
+            if tensor.shape[-1] == 128:
+                copies = [unpack_index(k) for k in copies]
             rows.append(torch.stack(copies))
         return rows
 

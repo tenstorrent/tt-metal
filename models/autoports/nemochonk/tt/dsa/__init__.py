@@ -131,10 +131,14 @@ def bind(
         cb(44, 1),
     ]
     cache_options = cache.configure(kv, cores, cbs, 16)
+    if cache.TILED_INDEX:
+        assert block_size % 32 == 0
+        cache_options.append(("TILED_INDEX_CACHE", "1"))
     exchange = None
     if filtered:
         cache_options.append(("FILTER_INDEX", "1"))
     if paired:
+        assert not cache.TILED_INDEX, "Paired scoring uses a separate tilization buffer"
         cache_options.append(("PAIR_SCORES", "1"))
     if timing is not None:
         assert batch == 1 and timing.shape[-2] == 64 and timing.shape[-1] == 16

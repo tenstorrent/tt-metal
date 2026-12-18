@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "io.hpp"
+#include "../index_cache.hpp"
 #if defined(SPLIT_INDEX) || defined(SPLIT_DIRECT)
 #include "selection.hpp"
 #ifdef SPLIT_MERGE
@@ -85,6 +86,13 @@ void kernel_main() {
         index_norm::load<24, 1>(params, 2);
     }
 
+    auto store_key = [&](uint32_t slot, uint32_t src) {
+#ifdef TILED_INDEX_CACHE
+        index_cache::store(ik, slot, src, tmp + 1280);
+#else
+        noc_async_write(src, ik.get_noc_addr(slot), 256);
+#endif
+    };
     // Populate only this chunk's physical slots. Every subsequent read is
     // bounded by the query's absolute position, including the indexer.
     for (uint32_t i = id; i < live; i += WORKERS) {
@@ -106,11 +114,11 @@ void kernel_main() {
             noc_async_read_barrier();
             cb_push_back(27, 1);
             cb_wait_front(32, 1);
-            noc_async_write(get_read_ptr(32), ik.get_noc_addr(dst), 256);
+            store_key(dst, get_read_ptr(32));
             noc_async_write_barrier();
             cb_pop_front(32, 1);
         } else {
-            noc_async_write(tmp + 1024, ik.get_noc_addr(dst), 256);
+            store_key(dst, tmp + 1024);
             noc_async_write_barrier();
         }
     }
@@ -244,6 +252,9 @@ void kernel_main() {
 #endif
             auto fetch_page = [&](uint32_t k, uint32_t dst) {
                 const auto n = k + 32 <= end ? 32 : end - k;
+#ifdef TILED_INDEX_CACHE
+                index_cache::read_page(ik, slot(k), n, dst, id);
+#else
                 if (PACKED_KEYS && n == 32) {
                     const auto index = slot(k);
                     for (uint32_t b = 0; b < 8; ++b) {
@@ -256,6 +267,7 @@ void kernel_main() {
                     }
                     zero(dst + n * 256, (32 - n) * 256);
                 }
+#endif
             };
 #ifdef PEER_INDEX
             // Adjacent groups usually score the same 32-key pages. Keep

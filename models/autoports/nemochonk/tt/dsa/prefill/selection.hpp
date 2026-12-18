@@ -127,6 +127,20 @@ inline void add(uint32_t hist, uint32_t key) {
     p[d] = p[d] + 1;
 }
 
+// The row-major cache is read in bank order on complete pages.
+// Pre-tiled pages are already chronological, even on a partial page.
+constexpr uint32_t score_column(uint32_t j, bool packed = true) {
+#ifdef TILED_INDEX_CACHE
+    return j;
+#else
+    return packed ? (j % 8) * 4 + j / 8 : j;
+#endif
+}
+constexpr uint32_t score_offset(uint32_t r, uint32_t j) {
+    const auto col = score_column(j);
+    return (col / 16) * 256 + r * 16 + col % 16;
+}
+
 inline void add_scores(
     uint32_t r,
     uint32_t first,
@@ -145,7 +159,7 @@ inline void add_scores(
             // Read the four chronological groups of eight banks.
 #pragma GCC unroll 8
             for (uint32_t bank = 0; bank < 8; ++bank) {
-                const auto x = (bank / 4) * 256 + r * 16 + (bank % 4) * 4 + row;
+                const auto x = score_offset(r, row * 8 + bank);
                 const auto key = ordered(scores[x]);
                 add(counts, key);
                 dest[row * 8 + bank] = key;
@@ -153,7 +167,7 @@ inline void add_scores(
         }
     } else {
         for (uint32_t j = 0; j < n; ++j) {
-            const auto c = PACKED_KEYS && k + 32 <= end ? (j % 8) * 4 + j / 8 : j;
+            const auto c = score_column(j, PACKED_KEYS && k + 32 <= end);
             const auto key = ordered(scores[(c / 16) * 256 + r * 16 + c % 16]);
             add(counts, key);
             dest[j] = key;
@@ -386,12 +400,11 @@ inline void consume(
 #ifdef PRELOAD_SCORES
 #pragma GCC unroll 2
                 for (uint32_t face = 0; face < 2; ++face) {
-                    const auto x = face * 256 + r * 16 + row;
                     const auto j = row * 8 + face * 4;
-                    const auto a = scores[x];
-                    const auto b = scores[x + 4];
-                    const auto c = scores[x + 8];
-                    const auto d = scores[x + 12];
+                    const auto a = scores[score_offset(r, j)];
+                    const auto b = scores[score_offset(r, j + 1)];
+                    const auto c = scores[score_offset(r, j + 2)];
+                    const auto d = scores[score_offset(r, j + 3)];
                     append(j, a, positive);
                     append(j + 1, b, positive);
                     append(j + 2, c, positive);
@@ -400,7 +413,7 @@ inline void consume(
 #else
 #pragma GCC unroll 8
                 for (uint32_t bank = 0; bank < 8; ++bank) {
-                    const auto x = (bank / 4) * 256 + r * 16 + (bank % 4) * 4 + row;
+                    const auto x = score_offset(r, row * 8 + bank);
                     append(row * 8 + bank, scores[x], positive);
                 }
 #endif
@@ -416,7 +429,7 @@ inline void consume(
         }
     } else {
         for (uint32_t j = 0; j < n; ++j) {
-            const auto c = PACKED_KEYS && k + 32 <= end ? (j % 8) * 4 + j / 8 : j;
+            const auto c = score_column(j, PACKED_KEYS && k + 32 <= end);
             append(j, scores[(c / 16) * 256 + r * 16 + c % 16], false);
         }
     }
