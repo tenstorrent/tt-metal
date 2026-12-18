@@ -38,6 +38,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "..", ".."))  # tt-metal root 
 from prefill_combine import PrefillCombine  # noqa: E402
 from prefill_conv import PrefillConv  # noqa: E402
 from prefill_convx import PrefillConvX  # noqa: E402
+from prefill_gdnpro import PrefillGdnPro  # noqa: E402
 from prefill_hc import PrefillHC  # noqa: E402
 from prefill_hcx import PrefillHCX  # noqa: E402
 from prefill_moe import MAXI as MOE_MAXI  # noqa: E402
@@ -201,6 +202,12 @@ class Qwen4Prefill:
             if os.environ.get("QWEN4_PF_CONVK", "0") == "1"
             else None
         )
+        # GDN prologue (conv + silu + q/k/v split, beta / g gates) as one program with QWEN4_PF_GDNPRO=1
+        self.gdnpro = None
+        if os.environ.get("QWEN4_PF_GDNPRO", "0") == "1":
+            nq, nv = c.lk_heads // TP * c.lk_dim // 32, c.lv_heads // TP * c.lv_dim // 32
+            self.gdnpro = PrefillGdnPro(mesh, nq, nv, c.lv_heads // TP, (2 * nq + 2 * nv) * 1)
+            self._cx = self.convx or PrefillConvX(mesh)  # prev tiles and full taps
         # runtime-offset page copies/gathers: program shapes independent of T, slot and page table
         self.pc = PrefillPageCopy(mesh)
         self.dc = PrefillDynCopy(mesh)
@@ -480,6 +487,29 @@ class Qwen4Prefill:
         return ttnn.add(ttnn.add(h, gv), ttnn.silu(conv))
 
     # -- GDN -------------------------------------------------------------------------------------------------------
+    def _gdn_pro(self, li, a, y, z, T, slot, fresh, rowmask):
+        """gdn after the projection, with the prologue as one program (tt/prefill_gdnpro.py)."""
+        c = self.cfg
+        Tp = y.shape[2]
+        nk, nv = c.lk_heads // TP, c.lv_heads // TP
+        kd, vd = nk * c.lk_dim, nv * c.lv_dim
+        C = 2 * kd + vd
+        prev_bf = self.read_slot_rows_bf(self.S.gdn_conv[li], slot, fresh)
+        prev = self.read_slot_rows(self.S.gdn_conv[li], slot, fresh)
+        self.write_slot_rows(self.S.gdn_conv[li], self.state_tail(prev_bf, y, C, T, c.lconv - 1), slot)
+        cx = self._cx
+        q, k, v, beta, g = self.gdnpro.run(
+            y, cx.prev_tile(prev, fresh), cx.taps_full(("gdn", li), a["taps"]), rowmask, a["dt_bias"], a["neg_A"]
+        )
+        if self.dbg is not None:
+            self.dbg.update(gdn_y=y, gdn_g=g, gdn_beta=beta)
+        q = ttnn.reshape(q, [1, Tp, kd])
+        k = ttnn.reshape(k, [1, Tp, kd])
+        v = ttnn.reshape(v, [1, Tp, vd])
+        g = ttnn.reshape(g, [1, Tp, nv])
+        beta = ttnn.reshape(beta, [1, Tp, nv])
+        return self._gdn_core(li, a, q, k, v, g, beta, z, Tp, slot, fresh)
+
     def gdn(self, li, a, xa, T, slot, fresh, rowmask):
         c = self.cfg
         Tp = xa.shape[2]
@@ -488,6 +518,8 @@ class Qwen4Prefill:
         vd = nv * c.lv_dim
         y = self.mm(xa, a["Wqkvzab"], dtype=FP32)  # [1,1,Tp,6176]
         z = self.cols(y, 2 * kd + vd, 2 * kd + 2 * vd)
+        if self.gdnpro is not None:
+            return self._gdn_pro(li, a, y, z, T, slot, fresh, rowmask)
         ab = ttnn.to_layout(self.cols(y, 2 * kd + 2 * vd, 2 * kd + 2 * vd + 2 * nv), RM)  # [1,1,Tp,32] b|a
         b = ttnn.to_layout(self.cols(ab, 0, nv), TILE)
         aa = ttnn.to_layout(self.cols(ab, nv, 2 * nv), TILE)
@@ -517,6 +549,12 @@ class Qwen4Prefill:
             v = ttnn.reshape(ttnn.typecast(self.cols(conv, 2 * kd, 2 * kd + vd), BF16), [1, Tp, vd])
         g = ttnn.reshape(g, [1, Tp, nv])
         beta = ttnn.reshape(beta, [1, Tp, nv])
+        return self._gdn_core(li, a, q, k, v, g, beta, z, Tp, slot, fresh)
+
+    def _gdn_core(self, li, a, q, k, v, g, beta, z, Tp, slot, fresh):
+        """Chunked delta-rule scan, state write-back and the output stage (norm, gate, Wout)."""
+        c = self.cfg
+        nk, nv = c.lk_heads // TP, c.lv_heads // TP
         rec = self.S.gdn_rec[li]
         s0 = None
         if not fresh:  # the slot's state, copied at a runtime page offset (no program per slot)
