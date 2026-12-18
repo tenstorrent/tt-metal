@@ -10931,6 +10931,18 @@ axes x ring / line) clean. Galaxy 290786 (a09u02, 75 W): 65 points, geomean 0.76
 - Offline (5e93171228b): audit with FABRIC_BIT=1, 134 cases / 1583 programs (24 with XAG_ROW4): doors clean, 0 lock
   exposures with the EDM writes, fence clean; 830 diff 0 changes. QB2 292069: io 77 / 2 / 0, ccl 49 / 49, 100 k race
   (row-form fused / split, bf8 fused, fp32 fused) clean, bench 50 / 50 <= tt (geomean 0.682).
+- **Galaxy 292068 (a09u14, tree f1bedf9d438):** 100 k consumer race on the row-form reader (bf8 K 6144 fused and split),
+  ring and line, both axes: 8 records clean; word-compare smoke clean. Bench: 65 points, geomean 0.763, both bf8
+  q_gdn_out cells under tt (2048 265.7 vs 297.8 = 0.892, 4096 543.7 vs 555.3 = 0.979), one over: bf8 q_attn_qkv S 1024
+  ran the split (293.6 vs tt 260.6). Forced arms on the cells the price moved (fused / split, us): qkv bf8 1024 250.2 /
+  288.0, gdn_in bf8 1024 250.0 / 273.3, l70_ff2 bf8 512 / 1024 / 2048 / 4096 71.0 / 121.1 / 230.7 / 407.8 vs 70.2 /
+  127.1 / 250.5 / 500.6, l70_ff2 bf16 512 / 1024 84.5 / 157.8 vs 84.0 / 154.1, gdn_out bf8 2048 / 4096 262.1 / 542.0 vs
+  334.7 / 668.2. **Fix (the split's 1- / 4-tile gather):** its packet time is the counted reader at the stamp's cycles
+  per instruction (gather_rd_us, NoC1 readers, the row form where it applies), as the fused path's; the 2-tile loop
+  keeps XAG_RD_US, which was stamped on that very standalone gather (X7). Priced split vs measured: gdn_out bf8 2048 /
+  4096 336.7 / 646.7 vs 334.7 / 668.2; qkv bf8 1024 268 vs 288 (was 243). Picks moved (all to the faster measured
+  path): qkv / gdn_in bf8 1024 -> fused (250.2 / 250.0 vs tt 260.6 / 259.8), l70_ff2 bf8 2048 -> fused (230.7 vs 256.9).
+  With them every one of the 65 Galaxy points is at or below tt on the measured programs.
 - **REL2's 291630 hang (a08u20) is the node's.** The exact sequence replayed on a09u14 (292054: amm bf16 gdn_in / qkv
   S 128-4096 under a 15 min kill timeout) completed, and the 100 k consumer race of the call that hung (qkv bf16 S 1024
   fused, ring, both axes) was clean; a pure tt-metal arm hung on a08u20 too, which also has /scratch I/O errors. The

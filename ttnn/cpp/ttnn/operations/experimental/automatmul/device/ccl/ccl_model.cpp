@@ -733,7 +733,13 @@ AgPrice price_ag(
     // fused gather's too): its 4-stream cap T_PKT_US (X3), or the loops at tpp tiles per packet, the slower
     auto pkt_t = [&](uint32_t tpp) {
         const LoopCosts a = LoopCosts::ag(tpp, tb);
-        return pmax(pmax(T_PKT_US, a.rd_us + a.ret_us[1]), a.snd_us);
+        // the 2-tile loop is the stamped one (XAG_RD_US was stamped on this standalone gather, X7); a 1- / 4-tile reader
+        // has no stamp of its own: its counted path at the stamp's cycles per instruction (gather_rd_us, the NoC1 split
+        // included); GCL3 292068: bf8 q_attn_qkv S 1024 split measured 288 us, priced 243 with the 2-tile ratio form
+        if (tpp == 2) {
+            return pmax(pmax(T_PKT_US, a.rd_us + a.ret_us[1]), a.snd_us);
+        }
+        return pmax(pmax(T_PKT_US, gather_rd_us(tpp, tb, 1, gather_row4(tpp, kbw))), a.snd_us);
     };
     uint32_t npk = gather_stream_packets(Mt, Ktl, 2, tpp_s);
     if (gn) {  // the longest worker sequence over the group's dies (store-and-forward)
