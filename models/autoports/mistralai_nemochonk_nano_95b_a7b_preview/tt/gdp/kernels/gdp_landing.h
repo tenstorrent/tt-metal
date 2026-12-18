@@ -22,13 +22,15 @@ FORCE_INLINE uint16_t land_bf16(uint32_t gate_tile, uint32_t R, uint32_t row, ui
 
 // cb_x / cb_z / cb_gt item tiles (L1 addresses x, z, gt; zero outside the written rows) for batch row `row` of the
 // landing tiles, local head h. Issues NoC copies (caller barriers) and writes the gate rows directly.
-FORCE_INLINE void build_item_from_landing(
-    uint32_t land, uint32_t R, uint32_t row, uint32_t h, uint32_t x, uint32_t z, uint32_t gt) {
+// Two parts: z and the gates first (the compute's gate stage and silu(z) run while the item tile is built), then x.
+FORCE_INLINE void build_item_x(uint32_t land, uint32_t R, uint32_t row, uint32_t x) {
     for (uint32_t r = 0; r < ITEM_ROWS; ++r) {
         const uint32_t s = land_slot(land, R, r);
         l1_copy(x + row_off(r, 0), s + rrow_off(R, row, 0), HALF_ROW);
         l1_copy(x + row_off(r, 1), s + rrow_off(R, row, 1), HALF_ROW);
     }
+}
+FORCE_INLINE void build_item_zg(uint32_t land, uint32_t R, uint32_t row, uint32_t h, uint32_t z, uint32_t gt) {
     for (uint32_t t = 0; t < 2; ++t) {
         const uint32_t s = land_slot(land, R, LAND_Z + t);
         l1_copy(z + t * BF16_TILE + row_off(3, 0), s + rrow_off(R, row, 0), HALF_ROW);
@@ -41,6 +43,11 @@ FORCE_INLINE void build_item_from_landing(
         land_bf16(g, R, row, 8 + h),
         land_bf16(g, R, row, 14 + h),
         land_bf16(g, R, row, 20 + h));
+}
+FORCE_INLINE void build_item_from_landing(
+    uint32_t land, uint32_t R, uint32_t row, uint32_t h, uint32_t x, uint32_t z, uint32_t gt) {
+    build_item_x(land, R, row, x);
+    build_item_zg(land, R, row, h, z, gt);
 }
 
 // staging row (704 bf16, item order) <-> item tile rows 0..21, as NoC copies (caller barriers)

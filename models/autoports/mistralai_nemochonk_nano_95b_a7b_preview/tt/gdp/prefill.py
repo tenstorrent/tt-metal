@@ -30,7 +30,7 @@ def _cfg(fid=ttnn.MathFidelity.HiFi4):
     )
 
 
-PROJ_FIDELITY = ttnn.MathFidelity.HiFi4  # bf16 x bf16 at HiFi2 drops ~4e-3 relative vs the exact bf16 product
+PROJ_FIDELITY = ttnn.MathFidelity.HiFi3  # bf16 x bf16: HiFi3 is exact (= HiFi4, 2.27 vs 2.64 ms at 8192); HiFi2 4.4e-3 (bench_gdp_proj)
 
 
 GdpState = gd.GdpState

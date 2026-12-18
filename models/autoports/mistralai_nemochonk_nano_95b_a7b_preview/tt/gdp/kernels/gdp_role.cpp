@@ -95,18 +95,23 @@ void kernel_main() {
     // the projection
     noc_semaphore_wait_min(ncf::sem_ptr(land_sem), land_count);
     tr.mark(0x603);
-    cb_reserve_back(cb_x, NI);
+    // gates and z first: the compute runs its gate stage and silu(z) while the item tiles are built
     cb_reserve_back(cb_z, NI * 2);
     cb_reserve_back(cb_gt, NI * 3);
-    const uint32_t x_l1 = get_write_ptr(cb_x), z_l1 = get_write_ptr(cb_z), gt_l1 = get_write_ptr(cb_gt);
+    const uint32_t z_l1 = get_write_ptr(cb_z), gt_l1 = get_write_ptr(cb_gt);
     for (uint32_t k = 0; k < NI; ++k) {
-        build_item_from_landing(
-            land, R, users[k] % R, h, x_l1 + k * BF16_TILE, z_l1 + k * 2 * BF16_TILE, gt_l1 + k * 3 * BF16_TILE);
+        build_item_zg(land, R, users[k] % R, h, z_l1 + k * 2 * BF16_TILE, gt_l1 + k * 3 * BF16_TILE);
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb_gt, NI * 3);
+    cb_push_back(cb_z, NI * 2);
+    cb_reserve_back(cb_x, NI);
+    const uint32_t x_l1 = get_write_ptr(cb_x);
+    for (uint32_t k = 0; k < NI; ++k) {
+        build_item_x(land, R, users[k] % R, x_l1 + k * BF16_TILE);
     }
     noc_async_read_barrier();
     cb_push_back(cb_x, NI);
-    cb_push_back(cb_z, NI * 2);
-    cb_push_back(cb_gt, NI * 3);
     tr.mark(0x604);
 
     // conv history <- [x_{t-2}, x_{t-1}, x_t]

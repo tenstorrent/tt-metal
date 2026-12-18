@@ -405,18 +405,35 @@ ALWI void recurrence_read() {
     cb_pop_front(cb_r, 2);
 }
 
-// p = rmsnorm(o * silu(z)) * o_norm  -> cb_out (bf16, row 3 of 2 tiles)
-ALWI void output_stage() {
-    cb_wait_front(cb_uc, 2);
+// silu(z) -> cb_p (row 3), ahead of the item tile: off the critical path
+ALWI void zsilu_stage() {
     cb_wait_front(cb_z, 2);
     begin();
-    cp(cb_uc, 0, 0);
-    cp(cb_z, 0, 1);
-    cp(cb_uc, 1, 2);
-    cp(cb_z, 1, 3);
+    cp(cb_z, 0, 0);
+    cp(cb_z, 1, 1);
     silu_tile_init();
+    silu_v<VectorMode::R, 2>(0);
     silu_v<VectorMode::R, 2>(1);
-    silu_v<VectorMode::R, 2>(3);
+    to_pack();
+    cb_reserve_back(cb_p, 2);
+    pack_reconfig_data_format(cb_p);
+    pack_tile(0, cb_p);
+    pack_tile(1, cb_p);
+    cb_push_back(cb_p, 2);
+    end();
+    cb_pop_front(cb_z, 2);
+}
+
+// p = rmsnorm(o * silu(z)) * o_norm  -> cb_out (bf16, row 3 of 2 tiles); silu(z) from cb_p (zsilu_stage)
+ALWI void output_stage() {
+    cb_wait_front(cb_uc, 2);
+    cb_wait_front(cb_p, 2);
+    begin();
+    cp(cb_uc, 0, 0);
+    cp(cb_p, 0, 1);
+    cp(cb_uc, 1, 2);
+    cp(cb_p, 1, 3);
+    cb_pop_front(cb_p, 2);  // unpacked: the pages take -o * silu(z) below
     mul_binary_tile_init();
     mul_b<VectorMode::R, 2>(0, 1, 0);
     mul_b<VectorMode::R, 2>(2, 3, 2);
@@ -434,7 +451,6 @@ ALWI void output_stage() {
     cb_push_back(cb_p2, 2);
     end();
     cb_pop_front(cb_uc, 2);
-    cb_pop_front(cb_z, 2);
 
     cb_wait_front(cb_p, 2);
     cb_wait_front(cb_p2, 2);
@@ -511,23 +527,25 @@ ALWI void state_update() {
     cb_pop_front(cb_hc, 6);
 }
 
-// One item, in critical-path order. Trace (fused programs): 0x640 + 8k + stage end (0 dense, 1 gate, 2 recurrence,
-// 3 output, 4 state update).
+// One item, in critical-path order. Trace (fused programs): 0x640 + 8k + stage end (1 gate + silu(z), 0 dense,
+// 2 recurrence, 3 output, 4 state update; in that order).
 struct NoTrace {
     ALWI void mark(uint32_t) {}
 };
 template <class Tr>
 ALWI void item(Tr& tr, uint32_t k) {
+    // the gate stage and silu(z) need only the gate / z tiles, which land first: they run while x is built
+    {
+        DeviceZoneScopedN("gdp-gate");
+        gate_stage();
+        zsilu_stage();
+    }
+    tr.mark(0x641 + 8 * k);
     {
         DeviceZoneScopedN("gdp-dense");
         dense_stage();
     }
     tr.mark(0x640 + 8 * k);
-    {
-        DeviceZoneScopedN("gdp-gate");
-        gate_stage();
-    }
-    tr.mark(0x641 + 8 * k);
     {
         DeviceZoneScopedN("gdp-recur");
         recurrence_read();
