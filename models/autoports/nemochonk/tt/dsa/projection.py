@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: Apache-2.0
+"""B1 DSA projection schedules with the same BF16 weights and column order."""
+
+from pathlib import Path
+
+import ttnn
+
+from ..dense import coords
+
+TT = Path(__file__).resolve().parents[1]
+
+
+def configure(layer, reader, writer, compute, cbs, sems):
+    stage = layer.stage
+    profile = stage.index_timing
+    if profile is not None and profile.shape[-2] == 88:
+        writer.defines = [*writer.defines, ("NEMO_PROFILE", str(profile.buffer_address()))]
+        writer.compile_time_args = [
+            *writer.compile_time_args,
+            *ttnn.TensorAccessorArgs(profile).get_compile_time_args(),
+        ]
+        cbs.append(layer._cb(51, ttnn.bfloat16, 2048, 1))
+    schedule = stage.single_projection
+    if not schedule:
+        return
+    assert layer.readers == 3 and layer.cols == 3 and stage.out_k == 32
+    # Each input column holds 32 outputs. The index query is padded to
+    # 18 columns, and the index head weights are padded to two columns.
+    active = ttnn.RuntimeArgs()
+    stream = ttnn.RuntimeArgs()
+    defer = schedule == 2
+    depth = reader.compile_time_args[5]
+    for core, bank, slot, vc in layer.assignments:
+        idx = bank * 3 + slot
+        cols = {21: 1, 23: 2}.get(idx, 3)
+        active[core.x][core.y] = [0, cols, 1]
+        data = [layer.weights.buffer_address(), bank, vc, slot, 0, 0, 0, 0, cols * 96]
+        if defer:
+            peers = [peer for peer, b, s, _ in layer.assignments if b == bank and s != slot]
+            assert len(peers) == 2
+            data.extend(coords(layer.mesh_device, peers))
+        stream[core.x][core.y] = data
+    defines = [("NEMO_SHARED_WEIGHT_CB", "1"), ("NEMO_EARLY_GATE", "1"), ("NEMO_REBALANCE", "1")]
+    if defer:
+        defines.extend([("NEMO_DEFER_W2", "1"), ("NEMO_BANK_PEERS", "2")])
+        sems.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, layer.cores, 0))
+    reader.kernel_source = str(TT / "gdp" / "projection" / "mixed_read.cpp")
+    reader.runtime_args = stream
+    reader.compile_time_args = [3 * 96, 4 * 32, 32, depth, 1]
+    reader.defines = defines
+    compute.kernel_source = str(TT / "batch" / "project.cpp")
+    compute.runtime_args = active
+    compute.defines = [("NEMO_REBALANCE", "1")]
+    writer.defines = [*writer.defines, ("NEMO_SHORT_INDEXER", "1")]

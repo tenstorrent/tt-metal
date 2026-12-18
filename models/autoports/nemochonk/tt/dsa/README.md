@@ -1260,3 +1260,35 @@ Implementation and CPU verification took 0.02 h. In 10,685 crowded
 lists with 33,736,671 scores, the adaptive path matched the original
 winner keys, ID order, and exact threshold, including all ties. Use
 `--adaptive-compact --adaptive-final` with merge lengths enabled.
+
+Hardware checks for eight-key bounds and early departure. In job
+1797596997 the 4097 eight-key summaries at 131072 matched all raw
+scores. On layer 48 regional inputs at 524288/1048064, MC32768
+detaching at 3456 with overlapping key reads in job 1797595805 took
+32.76/44.49 µs per query, versus 32.48/44.21 with MC65536 in job
+1797596828. Reducing departure to 2944 alone took 33.45/44.33 in
+1797596746. MC32768 with 3456, overlapping reads, two 16-key bounds
+and adaptive compaction took 31.20/42.07 in 1797596872. All matched
+the unscreened baseline on all rank-local heads and IDs.
+
+### Skip unused DSA projection columns during B1 decode
+
+Estimate 0.18 h. The B1 profile in 1797593454 at C32768 shows 58.1 µs
+to score launch, 25.4 for scores, 16.9 selection, 19.3 attention and
+25.3 remaining in down projection, TP reduction and the wide residual.
+The minimum durations at 512 GB/s are 27.65 µs input weights, 16.38
+index keys, 4.10 K/V, and 12.29 output weights. On the last DRAM bank
+three columns are padding. Skip their reads and computation. This
+cuts bank 7 input bytes from 9×196608 to 6×196608. Saving up to
+9.22 µs at 64 GB/s on that bank could overlap the K LayerNorm with
+remaining projections. Keep the physical weight layouts and all
+useful dot products unchanged. Defer W2 until W1 completion within
+each bank so no W2 reads can consume the savings. Aim to remove
+5–9 µs per layer, then compare this with omitting the bank barrier.
+
+Implementation and CPU verification took 0.04 h. A mock of the actual
+DRAM reader checked 1212 packet source and destination addresses over
+24 workers and 69 input columns in each of the plain and deferred
+schedules. All 3072 output tiles retained their original addresses.
+Use the fused layer's `--dsa-projection 0 1 2` to compare both schedules
+against the baseline. `--profile` now includes projection checkpoints.

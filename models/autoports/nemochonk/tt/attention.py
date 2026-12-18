@@ -29,6 +29,7 @@ class Attention:
     done = 8
     index_mode = None
     index_timing = None
+    single_projection = 0
     index_groups = 4
     batch_mode = 2
     chronological = False

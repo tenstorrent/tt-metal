@@ -172,7 +172,7 @@ def bind(
         assert not cache.TILED_INDEX, "Paired scoring uses a separate tilization buffer"
         cache_options.append(("PAIR_SCORES", "1"))
     if timing is not None:
-        assert (batch, groups, timing.shape[-2], timing.shape[-1]) in ((1, 1, 64, 16), (16, 4, 88, 16))
+        assert (batch, groups, timing.shape[-2], timing.shape[-1]) in ((1, 1, 64, 16), (1, 1, 88, 16), (16, 4, 88, 16))
         cache_options.append(("INDEX_TIMING", "1"))
     if index_mode in ("shared", "tp_shared"):
         assert batch == 1 and groups == 1

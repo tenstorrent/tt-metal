@@ -30,7 +30,7 @@ def run(mesh, args):
     if args.profile:
         assert args.batch in (1, 16)
         layer.stage.index_timing = ttnn.empty(
-            [64 if args.batch == 1 else 88, 16],
+            [88, 16],
             dtype=ttnn.int32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=mesh,
@@ -105,7 +105,8 @@ def run(mesh, args):
         if args.check_cache:
             # Use the same synthetic extension across every schedule.
             poisoned = [shuffled(data).index_fill_(0, touched, 0) for data in (kv, ik)]
-        for mode, tiled, schedule in product(args.modes, indices, args.schedules):
+        for mode, tiled, schedule, projection in product(args.modes, indices, args.schedules, args.dsa_projection):
+            layer.stage.single_projection = projection
             layer.stage.batch_mode = schedule
             layer.stage.index_mode = mode
             if args.check_cache:
@@ -121,7 +122,7 @@ def run(mesh, args):
                 other, _, _ = bind(1)
             us = traced_us(mesh, lambda: (op(), other()), group=2 if p > 131072 else 8) / 2
             print(
-                f"DSA layer={i} B{args.batch} pos={p} mode={mode} schedule={schedule} compressed={args.compressed} tiled={tiled} us={us:.3f}"
+                f"DSA layer={i} B{args.batch} pos={p} mode={mode} schedule={schedule} projection={projection} compressed={args.compressed} tiled={tiled} us={us:.3f}"
             )
             if args.profile:
                 marks = torch.stack(
@@ -136,7 +137,7 @@ def run(mesh, args):
                 if args.batch == 1:
                     show(
                         "us per core: projections + table, scores, local select, TP wait, global select, attention, total",
-                        marks[:, :, :7],
+                        marks[:, :64, :7],
                     )
                 else:
                     details = (
@@ -148,13 +149,14 @@ def run(mesh, args):
                         f"attention us: inputs, scan, select, QK, AV, subtotal, {details}, total",
                         marks[:, :64],
                     )
-                    for label, region in (
-                        ("raw", slice(64, 80)),
-                        ("normalized", slice(80, 86)),
-                        ("key", slice(86, 88)),
-                    ):
-                        intervals = marks[:, region, :11].diff(dim=2) % (1 << 32)
-                        show(f"{label} projection us: 2x(wait, norm, gather, matmul, output)", intervals)
+                for label, region in (
+                    ("raw", slice(64, 80)),
+                    ("normalized", slice(80, 86)),
+                    ("key", slice(86, 88)),
+                ):
+                    intervals = marks[:, region, :11].diff(dim=2) % (1 << 32)
+                    show(f"{label} projection us: 2x(wait, norm, gather, matmul, output)", intervals)
+                    show(f"{label} time to W1 and W2 completion", intervals.cumsum(dim=2)[:, :, [4, 9]])
             assert check("normalized", x, gold["attention_input"][row])
             if p < len(q):
                 assert check("update", update, gold["attention_output"][row[:active]])
@@ -225,11 +227,15 @@ def main():
     )
     parser.add_argument("--batch", type=int, choices=(1, 2, 4, 8, 16), default=1)
     parser.add_argument("--schedules", nargs="+", type=int, choices=(0, 1, 2), default=[Attention.batch_mode])
+    parser.add_argument("--dsa-projection", nargs="+", type=int, choices=(0, 1, 2))
     parser.add_argument("--inactive", type=int, default=0)
     parser.add_argument("--check-cache", action="store_true")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
+    if args.dsa_projection is None:
+        args.dsa_projection = [Attention.single_projection if args.batch == 1 else 0]
+    assert args.batch == 1 or not any(args.dsa_projection)
     assert (
         not {"owners", "owners_filter", "heads_pair", "heads_tag", "heads_bins"}.intersection(args.modes)
         or args.batch == 16

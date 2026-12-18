@@ -390,6 +390,10 @@ class Mixer(stream._BankStreamOp):
             sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, peers, 0) for i in (1, 2)]
             if early is not None:
                 sems.append(ttnn.SemaphoreDescriptor(5, ttnn.CoreType.WORKER, gate_cores, 0))
+            if indexer and (self.stage.single_projection or self.stage.index_timing is not None):
+                from .dsa.projection import configure
+
+                configure(self, reader, writer, compute, cbs, sems)
             if pace or defer:
                 sems.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, layout.cores, 0))
             return ttnn.ProgramDescriptor(

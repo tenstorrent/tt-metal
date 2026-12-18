@@ -25,7 +25,9 @@ void stream() {
     constexpr uint32_t stride = up_tiles;
 #endif
     constexpr uint32_t bytes = chunk * tile_bytes;
-    constexpr uint32_t packet = tile_bytes == 2048 ? bytes / 2 : bytes;
+    constexpr uint32_t half_packet = bytes / 2;
+    constexpr uint32_t packet = tile_bytes == 2048 ? (half_packet > 16384 ? 16384 : half_packet) : bytes;
+    static_assert(bytes % packet == 0);
     static_assert(packet <= 16384 && up_tiles % chunk == 0 && down_tiles % chunk == 0);
     const uint32_t bank = get_arg_val<uint32_t>(1), vc = get_arg_val<uint32_t>(2), slot = get_arg_val<uint32_t>(3);
     const auto up = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(0));
@@ -76,12 +78,17 @@ void stream() {
                 // All readers on this bank must finish their W1 columns
                 // before a short reader can use its bandwidth for W2.
                 const uint32_t sem = get_semaphore(6);
-                for (uint32_t i = 0; i < 3; ++i) {
+#ifdef NEMO_BANK_PEERS
+                constexpr uint32_t peers = NEMO_BANK_PEERS;
+#else
+                constexpr uint32_t peers = 3;
+#endif
+                for (uint32_t i = 0; i < peers; ++i) {
                     const uint32_t xy = get_arg_val<uint32_t>(9 + i);
                     noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, sem), 1);
                 }
                 noc_async_atomic_barrier();
-                noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), 3);
+                noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), peers);
             }
 #endif
 #ifdef NEMO_GDP_INFLIGHT
