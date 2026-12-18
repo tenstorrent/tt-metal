@@ -172,6 +172,9 @@ constexpr bool EXP_NSPLIT = NAMED("EXP_NSPLIT") != 0;
 // row 0 (M_c, M, l_c: 8 columns each), U rows 0..3 x cols 0..15 of both cb_m pages (fp32), stack tile 0 face 0 rows
 // 0..7 (bf16), out tile 0 face 0 rows 0..3 (bf16)
 constexpr bool EXP_DBGO = NAMED("EXP_DBGO") != 0;
+// mesh-output rounding to 1+6 bits via bf16 with ties to even (mqa_sfpu::round_r7_even); off: ties away straight from
+// fp32 (biased at t < 32). Opt-in during the decode-defaults freeze, the default after its whole-step check
+constexpr bool EXP_R7EVEN = NAMED("EXP_R7EVEN") != 0;
 // (per user at run time: only from NSP_MIN owned key groups on; below it the split cost more than it saved: b16 G=2
 // 4K (16 groups per core) +7.8 us, 32K (128 groups) -32 us, mqa_times2)
 constexpr uint32_t NSP_MIN = 64;
@@ -2561,8 +2564,12 @@ void kernel_main() {
                 NL_mul_binary_tile(j, 3, j);
             }
             MATH((ncf_sfpu::round_srcb_init()));
-            for (uint32_t j = 0; j < n; ++j) {
-                MATH((ncf_sfpu::round_srcb_tile(j)));
+            for (uint32_t j = 0; j < n; ++j) {  // 1+6 bits via bf16, ties to even (see mqa_sfpu::round_r7_even)
+                if constexpr (EXP_R7EVEN) {
+                    MATH((mqa_sfpu::round_r7_even_rows16(j)));
+                } else {
+                    MATH((ncf_sfpu::round_srcb_tile(j)));
+                }
             }
             NL_tile_regs_commit();
             NL_tile_regs_wait();

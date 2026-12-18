@@ -38,4 +38,34 @@ inline void round_bf16_tile(uint32_t dst_index) {
     _llk_math_eltwise_unary_sfpu_params_(calculate_round_bf16, dst_index, VectorMode::RC);
 }
 
+// fp32 -> 1+6 mantissa bits (the wo matvec's LoFi srcB), via the nearest bf16 and then ties to even. The mesh combine's
+// out = (U x o) / (U x ONES) of bf16 partials o: with one chip holding all keys it is o x w x tf32(1/w) = o (1 +- 2^-11),
+// and half of the bf16 o sit exactly on a 1+6-bit tie; rounded ties-away straight from fp32, the sign of that 2^-11
+// decided every tie of a head: per-head gains -0.28% / +0.30% at t < 32 (mqa_meshdbg). Snapped to bf16 first, the tie
+// is exact and goes to even (unbiased); a mixed (multi-chip) value is a plain double rounding.
+FORCE_INLINE sfpi::vFloat round_r7_even(sfpi::vFloat v) {
+    sfpi::vInt u = sfpi::as<sfpi::vInt>(v);
+    u = u + 0x8000;
+    u = u & sfpi::vInt(0xFFFF0000u);
+    sfpi::vInt lsb = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(u) >> 17) & 1;
+    u = u + 0xFFFF;
+    u = u + lsb;
+    u = u & sfpi::vInt(0xFFFE0000u);
+    return sfpi::as<sfpi::vFloat>(u);
+}
+
+inline void calculate_round_r7_even() {
+#pragma GCC unroll 0
+    for (int d = 0; d < 8; d++) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::dst_reg[0] = round_r7_even(x);
+        sfpi::dst_reg++;
+    }
+}
+
+// rows 0..15 of a tile (faces 0, 1)
+inline void round_r7_even_rows16(uint32_t dst_index) {
+    _llk_math_eltwise_unary_sfpu_params_(calculate_round_r7_even, dst_index, VectorMode::R);
+}
+
 }  // namespace mqa_sfpu
