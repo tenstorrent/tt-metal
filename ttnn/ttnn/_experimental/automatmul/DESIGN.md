@@ -13948,9 +13948,21 @@ hotfixes; device results: DEVICE_TINY2 below).
   an 8-row HiFi4 pair at 17 against 46: TINY's 8-row bf16 spill plans ran 1.3-1.85x their price (QB2 M 56 8192 x 2048
   P1c1k1: 75.7 -> 148.3 priced, 139.9 measured). Lands with NAT14's clock duty (the FPU activity of a tiny pair is its 8
   MVMULs x phases, not the pair's unpack-bound cycles): alone it over-prices TDP-bound cells (Galaxy 0.63-0.76).
-- **(c) 8-row M 33-128 one-band picks over tt's 1D (TINY 2.71's open item).** Their BANDS price missed the pair above;
-  with the joint fix the planner picks among BANDS / tiny 1D / 2D at the measured costs: DEVICE_TINY2.
-- **(a) K split at short K:** DEVICE_TINY2 (zones of k1 / k2 / k4 at M 9, K 512 / 1024, N 256, QB2 292950).
+- **(c) 8-row M 33-128 one-band picks over tt's 1D (TINY 2.71's open item).** Their BANDS price missed the pair above.
+  QB2 292950 (qb2-120-p01t01, tree 6960b05f045, ABBA A B B A traced, bf16 weight HiFi4, 25 cells M 40 / 56 / 64 / 96 / 128 x
+  3072x4096, 8192x2048, 4096x4096, 2048x8192, 1024x16384; job/t2_cmp.py, data scratchpad/tiny2/data/j292950): measured
+  forced 1D / 2D / P1c1k1 / P1c2k1 and tt's default + 1D ibw 1-8. On the joint tree (this pair + NAT14's duty, offline
+  pmc.py) the prices sit on the measurements (P1c1k1 within 1-3 %, the tiny 1D within 3-10 %; before: P1c1k1 at M 56
+  8192x2048 priced 75.7, measured 139.9) and the picks are the tiny 1D (M <= 96) or 2D (M 128, three cells): new / tt
+  0.72-0.98 on 24 cells; one over: M 96 3072x4096 1D 95.8 vs tt 94.3 (1.016), where the 2D measured 91.2 (0.967) but is
+  priced 104 (the tiny 2D over-priced 14 % there: open, TINY2-c, §4). P1c2k1 at K 8192 N 2048 is priced 20 % under
+  (73-102 vs 93-123; not picked).
+- **(a) K split at short K (open, TINY2-a).** Zones (QB2 292950, device profiler, M 9 K 512 N 256 bf8 and M 9 K 1024 /
+  M 32 K 512): the kernel span is flat in ks (k1 / k2 / k4: 6116 / 6092 / 6241 cycles at M 9 K 512; the partial send /
+  receive zones P_SEND / P_RECV 0.7-0.9 k cycles overlap the other bands' compute), while the traced period is 3.92 / 4.24
+  us (k1 / k4): the 0.3 us is outside the kernels' span, in the launch of 8 vs 80 cores (BANDS prices the launch as a
+  flat T_LAUNCH_CYC with an empty-program floor; the per-core runtime-argument dispatch of a many-core program is not in
+  a BANDS price). Not fixed in this round.
 
 ### 2.75 Tiny tiles' TDP duty: 8 MVMULs per fidelity phase per pair (NAT14, 2026-12-18; lands with TINY2 §2.74)
 
@@ -14108,6 +14120,12 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 | Merging kernel-group rectangles (fewer kernel ranges) to cut the replay boundary | ~2.0 k cycles per rectangle per replay: 0.15 us per call in the 10-call contract, nothing in a model's trace unless the dispatcher is the bottleneck; 1D rows' in-replay dispatch (8.2 us) is below every rows plan's period | §2.18 TRC | Not built |
 
 ## 4. Open questions and known gaps
+- **TINY2-c: the tiny 2D at M 96-128 8-row and big compute-heavy 8-row BANDS cells over-priced (open, §2.74).** The tiny
+  2D 14 % over at M 96 3072x4096 (one pick at 1.016 of tt); BANDS spill plans at K 8192 N 16384-28672 priced 0.62-0.76 of
+  measured (Galaxy and QB2, the clock solve at 0.85-1.09 GHz: per-member math alone needs >= 0.97 GHz in the measured
+  time), already over before TINY2 / NAT14.
+- **TINY2-a: K split at short K (open, §2.74).** The many-core launch (runtime-argument dispatch to 80 vs 8 cores) is
+  outside BANDS' price; k4 0.3 us over k1 at M 9 K 512 N 256.
 - **TINY2-b: P1c2k1 vs P1c3k1 at M 9, K 3072, N 11008 bf4 8x32 (open, recorded; TINY ABBA 291906 / 291686).** The pick
   c2 measured 46.12 / 46.22 us (QB2 / Galaxy) against c3's 46.00 / 45.43 (+0.3 % / +1.8 %). The prices are 46.53 / 47.84
   for c2 and 57.51 / 61.42 for c3: c2 is priced within 1-4 %, c3 25-35 % over. Both read the same 19.5 MB and run
