@@ -16,6 +16,9 @@
 #define INP_FLOAT32 1
 #endif
 #include "common.hpp"
+#if defined(TRISC)
+#include "api/compute/eltwise_unary/typecast.h"
+#endif
 
 using namespace q4;
 
@@ -238,6 +241,10 @@ void kernel_main() {
             }
             silu_tile_init();
             silu_tile(0);
+            // round to bf16 as ttnn.typecast does (SFPU round-to-nearest-even, kept in fp32 DEST): the packer's own
+            // fp32 -> bf16 conversion rounds differently, and q/k/v then differed from the chain by 1 bf16 ulp
+            typecast_tile_init<(uint32_t)DataFormat::Float32, (uint32_t)DataFormat::Float16_b>();
+            typecast_tile<(uint32_t)DataFormat::Float32, (uint32_t)DataFormat::Float16_b>(0);
             tile_regs_commit();
             tile_regs_wait();
             pack_to(0, cb_o, 0);
