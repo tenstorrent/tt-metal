@@ -210,8 +210,9 @@ void kernel_main() {
     constexpr bool shorten_tail =
         shorten_k_tail(PNHt, num_heads_per_core, sliding_window_size, is_causal, use_attention_mask);
     const uint32_t tail_chunk = shorten_tail ? k_num_chunks - 1 : UINT32_MAX;
-    const uint32_t Sk_tail_t =
-        shorten_tail ? get_tail_Sk_chunk_t<Sk_chunk_t>(cur_pos, Sk_chunk_t_dynamic) : Sk_chunk_t_dynamic;
+    const uint32_t Sk_tail_t = shorten_tail
+                                   ? get_tail_Sk_chunk_t<Sk_chunk_t, has_block_padding>(cur_pos, Sk_chunk_t_dynamic)
+                                   : Sk_chunk_t_dynamic;
 
     constexpr uint32_t onetile = 1;
 #ifdef TILIZE_Q

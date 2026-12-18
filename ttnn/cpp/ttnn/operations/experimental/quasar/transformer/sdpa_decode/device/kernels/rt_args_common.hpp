@@ -111,12 +111,14 @@ constexpr bool shorten_k_tail(
     return q_tiles == 1 && heads_per_core == 1 && sliding_window_size == 0 && is_causal && !use_attention_mask;
 }
 
-// Tiles of the last K chunk that hold positions <= cur_pos. A fixed chunk splits its QK into subblocks, so the
-// count is rounded up to a power of 2; a dynamic chunk is one subblock and takes the exact count.
-template <uint32_t Sk_chunk_t>
+// Tiles of the last K chunk that hold positions <= cur_pos. Each in-place QK pass packs right behind the previous
+// one and a pack does not wrap the ring. A fixed chunk, or one with the block padding pass, rounds the count up to a
+// power of 2 so that it divides the ring. A dynamic chunk takes the exact count; the host then gives qk_im two
+// chunks so that the tail's QK and its in-place exp both fit.
+template <uint32_t Sk_chunk_t, bool has_block_padding>
 inline uint32_t get_tail_Sk_chunk_t(uint32_t cur_pos, uint32_t Sk_chunk_t_dynamic) {
     const uint32_t valid_tiles = (cur_pos / tt::constants::TILE_HEIGHT) % Sk_chunk_t_dynamic + 1;
-    if constexpr (Sk_chunk_t == 0) {
+    if constexpr (Sk_chunk_t == 0 && !has_block_padding) {
         return valid_tiles;
     }
     uint32_t tail = 1;

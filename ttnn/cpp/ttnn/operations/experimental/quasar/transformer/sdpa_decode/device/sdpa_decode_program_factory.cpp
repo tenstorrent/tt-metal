@@ -818,7 +818,11 @@ ttnn::device_operation::ProgramArtifacts SdpaDecodeDeviceOperation::SdpaDecodePr
         bind(compute_dfb, name, accessor, DFBEndpointType::PRODUCER);
         bind(compute_dfb, name, std::move(accessor), DFBEndpointType::CONSUMER);
     };
-    add_compute_intermediate(DFB_QK_IM, "qk_im", im_tile_size, qk_tiles, im_df, &im_tile);
+    // A shortened dynamic last chunk takes its exact tile count and packs its in-place exp right behind its QK, so
+    // qk_im holds two chunks then (shorten_k_tail and get_tail_Sk_chunk_t in kernels/rt_args_common.hpp).
+    const bool exact_k_tail = Sk_chunk_t == 0 && !has_block_padding && PNHt == 1 && num_heads_per_core == 1 &&
+                              sliding_window_size == 0 && is_causal && !use_attention_mask;
+    add_compute_intermediate(DFB_QK_IM, "qk_im", im_tile_size, exact_k_tail ? 2 * qk_tiles : qk_tiles, im_df, &im_tile);
     add_compute_intermediate(DFB_OUT_IM, "out_im", im_tile_size, out_tiles, im_df, &im_tile);
     add_compute_intermediate(DFB_OUT_ACC_IM, "out_accumulate_im", im_tile_size, out_tiles, im_df, &im_tile);
     // Max ping-pong: two separate depth-statistics_tiles buffers (cur/prev) whose roles alternate by pointer swap.
