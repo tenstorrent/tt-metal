@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: Apache-2.0
+// Attention stage (gemma-4-12B decode): work split shared by the data-movement kernels.
+//
+// Segments s = (user b, kv group g), b < B active (pos >= 0), ordered user-major (s = b*G + g).
+// Segment s covers tile rows t0..t1 of user b (t0 = lo/32, t1 = pos/32, lo = sliding ? max(0,pos-1023) : 0),
+// split into nch = ceil(nt/KB) chunks of KB tile rows (the last chunk is padded and masked).
+// All chunks of all segments form one sequence of U units, cut into Neff = min(N, U) contiguous core ranges
+// [c*U/Neff, (c+1)*U/Neff). A (core, segment) intersection is a piece; each piece yields one partial per q head of
+// the group, sent to the reducer of that head at slot = (pieces of earlier users in group g) + piece index.
+#pragma once
+#include <cstdint>
+
+namespace attn {
+
+constexpr uint32_t BMAX = 16;
+
+struct Plan {
+    uint32_t B, G, N, KB, U, Neff;
+    bool sliding;
+    int32_t pos[BMAX];
+    uint32_t lo[BMAX], t0[BMAX], nt[BMAX], nch[BMAX], ubase[BMAX + 1];
+
+    void init(const volatile int32_t* p, uint32_t B_, uint32_t G_, uint32_t N_, uint32_t KB_, bool sliding_) {
+        B = B_;
+        G = G_;
+        N = N_;
+        KB = KB_;
+        sliding = sliding_;
+        uint32_t u = 0;
+        for (uint32_t b = 0; b < BMAX; ++b) {
+            ubase[b] = u;
+            int32_t ps = b < B ? p[b] : -1;
+            pos[b] = ps;
+            if (ps < 0) {
+                lo[b] = t0[b] = nt[b] = nch[b] = 0;
+                continue;
+            }
+            uint32_t pp = (uint32_t)ps;
+            uint32_t l = (sliding && pp >= 1023) ? pp - 1023 : 0;
+            lo[b] = l;
+            t0[b] = l >> 5;
+            nt[b] = (pp >> 5) - t0[b] + 1;
+            nch[b] = (nt[b] + KB - 1) / KB;
+            u += G * nch[b];
+        }
+        ubase[BMAX] = u;
+        U = u;
+        Neff = U < N ? U : N;
+    }
+    uint32_t seg_start(uint32_t b, uint32_t g) const { return ubase[b] + g * nch[b]; }
+    uint32_t core_start(uint32_t c) const { return (uint32_t)(((uint64_t)c * U) / Neff); }
+    uint32_t core_of(uint32_t u) const { return (uint32_t)((((uint64_t)u + 1) * Neff - 1) / U); }
+    uint32_t npieces(uint32_t b, uint32_t g) const {
+        if (nch[b] == 0) {
+            return 0;
+        }
+        uint32_t s = seg_start(b, g);
+        return core_of(s + nch[b] - 1) - core_of(s) + 1;
+    }
+    // first slot of user b in group g's reducer stack
+    uint32_t slot_base(uint32_t b, uint32_t g) const {
+        uint32_t n = 0;
+        for (uint32_t bb = 0; bb < b; ++bb) {
+            n += npieces(bb, g);
+        }
+        return n;
+    }
+    uint32_t total_pieces(uint32_t g) const { return slot_base(BMAX, g); }
+    // chunk needs a mask: first chunk when lo is not tile aligned, last chunk when it runs past pos
+    bool mask_first(uint32_t b) const { return (lo[b] & 31) != 0; }
+    bool mask_last(uint32_t b) const { return ((t0[b] + nch[b] * KB) << 5) - 1 > (uint32_t)pos[b]; }
+};
+
+struct Piece {
+    uint32_t b, g, k0, k1;  // chunks [k0, k1) of segment (b, g)
+    uint32_t slot;          // reducer slot of this piece
+};
+
+// Pieces of core c, in order. Returns count (<= maxp).
+inline uint32_t core_pieces(const Plan& P, uint32_t c, Piece* out, uint32_t maxp) {
+    if (c >= P.Neff) {
+        return 0;
+    }
+    uint32_t a = P.core_start(c), e = P.core_start(c + 1);
+    uint32_t n = 0;
+    for (uint32_t b = 0; b < BMAX && n < maxp; ++b) {
+        if (P.nch[b] == 0) {
+            continue;
+        }
+        if (P.ubase[b + 1] <= a || P.ubase[b] >= e) {
+            continue;
+        }
+        for (uint32_t g = 0; g < P.G && n < maxp; ++g) {
+            uint32_t s0 = P.seg_start(b, g), s1 = s0 + P.nch[b];
+            uint32_t x0 = a > s0 ? a : s0, x1 = e < s1 ? e : s1;
+            if (x0 >= x1) {
+                continue;
+            }
+            Piece& p = out[n++];
+            p.b = b;
+            p.g = g;
+            p.k0 = x0 - s0;
+            p.k1 = x1 - s0;
+            p.slot = P.slot_base(b, g) + (c - P.core_of(s0));
+        }
+    }
+    return n;
+}
+
+}  // namespace attn

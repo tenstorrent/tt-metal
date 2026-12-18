@@ -1,0 +1,359 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Attention stage (tt/attn_stage.py) standalone: M-core stand-ins send raw q/k/v tiles, the stage runs, the output
+tiles in the M attn buffer are compared with fp32 references.
+
+golden cases: real layer activations (work/goldens/short/<text>), cache pre-filled with the golden K/V of earlier
+positions, output vs HF attn_out_pre_oproj. random cases: random raw q/k/v and cache (long contexts), output vs an
+fp32 torch reference on the dequantized cache. Run through scripts/devjob.sh:
+  STALL_S=120 scripts/devjob.sh 900 log -- python -m models.autoports.google_gemma_4_12b_it.tests.test_attn_stage
+"""
+import argparse
+import os
+import time
+
+import torch
+
+import ttnn
+
+from ..tt.attn_stage import AttnStage, _l1_rm
+from ..tt.cores import m_cores
+from ..tt.weights import Checkpoint, Gemma4Config, rope_cos_sin
+
+GOLD = "/home/ttuser/bringup-gemma4-12b-p150/work/goldens/short"
+KDIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kernels")
+AICLK_MHZ = 1350.0
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def pcc(a, b):
+    a, b = a.flatten().double(), b.flatten().double()
+    return torch.corrcoef(torch.stack([a, b]))[0, 1].item()
+
+
+def gain(out, ref):
+    out, ref = out.flatten().double(), ref.flatten().double()
+    return (out @ ref / (ref @ ref)).item()
+
+
+def rms(x, eps=1e-6):
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+
+
+def rope(x, cfg, full, pos):
+    """x [..., hd] at integer position pos (HF rotate_half; full layers rotate the first n_rot of each half)."""
+    hd = x.shape[-1]
+    c, s = rope_cos_sin(cfg, full, torch.tensor([pos]))
+    c, s = c[0], s[0]
+    n = c.shape[0]
+    h = hd // 2
+    a, b = x[..., :n], x[..., h : h + n]
+    y = x.clone()
+    y[..., :n] = a * c - b * s
+    y[..., h : h + n] = b * c + a * s
+    return y
+
+
+def face_tile(t16x32):
+    """[16, 32] -> 512 values in tile face order (face 0 = cols 0..15, face 1 = cols 16..31)."""
+    return t16x32.reshape(16, 2, 16).permute(1, 0, 2).reshape(-1)
+
+
+def unface(v512):
+    return v512.reshape(2, 16, 16).permute(1, 0, 2).reshape(16, 32)
+
+
+class Harness:
+    def __init__(self, dev, cfg, max_pos):
+        self.dev = dev
+        self.cfg = cfg
+        self.st = AttnStage(dev, cfg, max_pos=max_pos)
+        self.m = m_cores(dev)
+        self.col = self.st.col_cores
+        # M attn buffer: 256 tiles [16,32] bf16, rows = users, logical attn column order
+        self.attn = _l1_rm(dev, self.col, (16, 256 * 32))
+        self.mscr = _l1_rm(dev, self.col, (17, 512))
+        self.mdbg = _l1_rm(dev, self.col, (1, 16), dtype=ttnn.uint32)
+        self.ck = Checkpoint()
+
+    def attn_tiles(self, n_tiles):
+        """[16 users, n_tiles*32] from the attn buffer of M core 0."""
+        t = ttnn.to_torch(self.attn).float()  # [20*16, W]
+        # shard of the first column core holding M core 0
+        idx = [i for i, c in enumerate(self.col) if (c.x, c.y) == (self.m[0].x, self.m[0].y)][0]
+        raw = t[idx * 16 : (idx + 1) * 16].reshape(-1)[: n_tiles * 512]
+        return torch.cat([unface(raw[i * 512 : (i + 1) * 512]) for i in range(n_tiles)], dim=1), t
+
+    def run(self, full, B, pos, raw, kc, vc, pt_dev, pos_dev, nw, delay=0, iters=1):
+        st = self.st
+        order = st.qkv_order(full)
+        table = st.qkv_table(full)
+        # source tiles, owner-major
+        pages = []
+        first = []
+        for o in range(16):
+            first.append(len(pages))
+            for part, n in order[o]:
+                pages.append(face_tile(raw[part][:, n * 32 : (n + 1) * 32]))
+        src = ttnn.from_torch(
+            torch.stack(pages).to(torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        kernels, cbs, sems, units = st.build(full, B, kc, vc, pos_dev, pt_dev, nw, self.attn.buffer_address(), dbg=True)
+        margs = ttnn.RuntimeArgs()
+        for o, c in enumerate(self.m):
+            a = [
+                src.buffer_address(),
+                first[o],
+                len(order[o]),
+                delay,
+                units,
+                self.mdbg.buffer_address(),
+                self.mscr.buffer_address(),
+            ]
+            for xy, addr in table[o]:
+                a += [xy, addr]
+            margs[c.x][c.y] = a
+        mcrs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in self.m])
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=os.path.join(KDIR, "attn_test_m.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=mcrs,
+                runtime_args=margs,
+                config=ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
+                ),
+            )
+        )
+        colcrs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in self.col])
+        sems.append(ttnn.SemaphoreDescriptor(id=0, core_ranges=colcrs, initial_value=0))
+        pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+        times = []
+        for it in range(iters):
+            t0 = time.time()
+            ttnn.generic_op([src, self.attn], pd)
+            ttnn.synchronize_device(self.dev)
+            times.append(time.time() - t0)
+        md = ttnn.to_torch(self.mdbg).to(torch.int64).reshape(len(self.col), 16) & 0xFFFFFFFF
+        midx = [i for i, c in enumerate(self.col) if any((c.x, c.y) == (m.x, m.y) for m in self.m)]
+        md = md[midx]
+        sent, done = md[:, 1].max().item(), md[:, 2].max().item()
+        lat_us = ((done - sent) & 0xFFFFFFFF) / AICLK_MHZ
+        cd = st.read_dbg()
+        return lat_us, times, cd, sent
+
+    def phases(self, cd, sent):
+        """Per-phase latest timestamps relative to `sent` (us)."""
+        rel = lambda w: ((cd[:, w] - sent) & 0xFFFFFFFF).float()
+        names = dict(hin=1, hout=2, q=3, part=4, rin=5, rout=6, kv=9, rend=10)
+        out = {}
+        for k, w in names.items():
+            v = cd[:, w]
+            m = v != 0
+            if m.any():
+                r = rel(w)[m]
+                r = torch.where(r > 2**31, r - 2**32, r)
+                out[k] = round(r.max().item() / AICLK_MHZ, 1)
+        return out
+
+
+def make_cache(nblocks, kvh, bs, hd):
+    return torch.zeros(nblocks, kvh, bs, hd)
+
+
+def to_dev_cache(dev, t):
+    return ttnn.from_torch(
+        t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+
+
+def run_case(H, li, B, pos, mode, text="window1536", seed=0, iters=1, check=True):
+    cfg = H.cfg
+    dev = H.dev
+    full = cfg.is_full(li)
+    hd = cfg.head_dim(li)
+    G = cfg.kv_heads(li)
+    NQ = 16 // G
+    bs = 128 if full else 32
+    g = torch.Generator().manual_seed(seed)
+    ck = H.ck
+    qn = ck.get(f"layers.{li}.self_attn.q_norm.weight").float()
+    kn = ck.get(f"layers.{li}.self_attn.k_norm.weight").float()
+    nw = H.st.norm_weights(qn, kn, full)
+    act = [p for p in pos if p >= 0]
+    pos = list(pos) + [-1] * (16 - len(pos))
+    # raw rows (16 users) and the K/V history of each user
+    raw = dict(q=torch.zeros(16, 16 * hd), k=torch.zeros(16, G * hd), v=torch.zeros(16, G * hd))
+    hist_k, hist_v = {}, {}
+    gold = None
+    if mode == "golden":
+        d = torch.load(f"{GOLD}/{text}/layer_{li:02d}.pt", map_location="cpu")
+        it = d["intermediates"]
+        S = it["q_raw"].shape[0]
+        assert max(act) < S
+        if not full:
+            wv = ck.get(f"layers.{li}.self_attn.v_proj.weight").float()
+        gold = it["attn_out_pre_oproj"]
+        for b in range(B):
+            p = pos[b]
+            if p < 0:
+                continue
+            raw["q"][b] = it["q_raw"][p].reshape(-1)
+            raw["k"][b] = it["k_raw"][p].reshape(-1)
+            if not full:
+                raw["v"][b] = (it["input_layernorm"][p] @ wv.T).reshape(-1)
+            hist_k[b] = d["k"][:, :p]  # [kvh, p, hd]
+            hist_v[b] = d["v"][:, :p]
+    else:
+        for b in range(B):
+            p = pos[b]
+            if p < 0:
+                continue
+            raw["q"][b] = torch.randn(16 * hd, generator=g) * 2
+            raw["k"][b] = torch.randn(G * hd, generator=g) * 2
+            raw["v"][b] = torch.randn(G * hd, generator=g) * 2
+            lo = max(0, p - 1023) if not full else 0
+            hk = torch.zeros(G, p, hd)
+            hv = torch.zeros(G, p, hd)
+            hk[:, lo:] = torch.randn(G, p - lo, hd, generator=g)
+            hv[:, lo:] = torch.randn(G, p - lo, hd, generator=g)
+            hist_k[b], hist_v[b] = hk, hv
+    # expected new rows
+    new_k, new_v, qf = {}, {}, {}
+    for b in hist_k:
+        p = pos[b]
+        q = rms(raw["q"][b].reshape(16, hd)) * qn
+        qf[b] = rope(q, cfg, full, p)
+        k = raw["k"][b].reshape(G, hd)
+        new_k[b] = rope(rms(k) * kn, cfg, full, p)
+        new_v[b] = rms(k) if full else rms(raw["v"][b].reshape(G, hd))
+    # page tables: shuffled blocks; sliding blocks outside the window -> block 0 (zero, never read)
+    nb_user = {b: pos[b] // bs + 1 for b in hist_k}
+    need = []
+    for b in hist_k:
+        lo = 0 if full else max(0, pos[b] - 1023)
+        need += [(b, j) for j in range(lo // bs, nb_user[b])]
+    perm = torch.randperm(len(need), generator=g) + 1
+    nblocks = len(need) + 1
+    width = max(nb_user.values()) if nb_user else 1
+    width = (width + 15) // 16 * 16
+    pt = torch.zeros(32, width, dtype=torch.int32)
+    for (b, j), blk in zip(need, perm.tolist()):
+        pt[b, j] = blk
+    K = make_cache(nblocks, G, bs, hd)
+    V = make_cache(nblocks, G, bs, hd)
+    for b in hist_k:
+        p = pos[b]
+        lo = 0 if full else max(0, p - 1023)
+        t = torch.arange(lo, p)
+        blk = pt[b, t // bs].long()
+        K[blk, :, t % bs] = hist_k[b][:, lo:p].permute(1, 0, 2)
+        V[blk, :, t % bs] = hist_v[b][:, lo:p].permute(1, 0, 2)
+    kc, vc = to_dev_cache(dev, K), to_dev_cache(dev, V)
+    Kq = ttnn.to_torch(kc).float()
+    Vq = ttnn.to_torch(vc).float()
+    kw = dict(layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    pt_dev = ttnn.from_torch(pt, dtype=ttnn.int32, **kw)
+    pos_dev = ttnn.from_torch(torch.tensor(pos + [-1] * 16, dtype=torch.int32), dtype=ttnn.int32, **kw)
+    lat, times, cd, sent = H.run(full, B, pos, raw, kc, vc, pt_dev, pos_dev, nw, iters=iters)
+    out, _ = H.attn_tiles(16 * hd // 32)
+    res = dict(lat_us=round(lat, 1), host_ms=round(min(times) * 1e3, 2), phases=H.phases(cd, sent))
+    if not check:
+        return res
+    # reference on the dequantized cache, new row in fp32
+    ref = torch.zeros(16, 16 * hd)
+    for b in hist_k:
+        p = pos[b]
+        lo = 0 if full else max(0, p - 1023)
+        t = torch.arange(lo, p)
+        blk = pt[b, t // bs].long()
+        ks = torch.cat([Kq[blk, :, t % bs].permute(1, 0, 2), new_k[b][:, None]], dim=1)  # [G, n, hd]
+        vs = torch.cat([Vq[blk, :, t % bs].permute(1, 0, 2), new_v[b][:, None]], dim=1)
+        for h in range(16):
+            s = qf[b][h] @ ks[h // NQ].T
+            ref[b, h * hd : (h + 1) * hd] = torch.softmax(s, -1) @ vs[h // NQ]
+    rows = sorted(hist_k)
+    o, r = out[rows], ref[rows]
+    res.update(pcc=round(pcc(o, r), 6), gain=round(gain(o, r), 4), maxerr=round((o - r).abs().max().item(), 4))
+    res["inactive_zero"] = (
+        bool(out[[b for b in range(16) if b not in hist_k]].abs().max().item() == 0) if len(rows) < 16 else True
+    )
+    if gold is not None:
+        gr = torch.stack([gold[pos[b]] for b in rows])
+        res.update(pcc_gold=round(pcc(o, gr), 6), gain_gold=round(gain(o, gr), 4))
+    # cache write-back of the new rows
+    Kn = ttnn.to_torch(kc).float()
+    Vn = ttnn.to_torch(vc).float()
+    ek = ev = 0.0
+    for b in rows:
+        p = pos[b]
+        blk = pt[b, p // bs].long()
+        ek = max(ek, ((Kn[blk, :, p % bs] - new_k[b]).abs().max() / new_k[b].abs().max()).item())
+        ev = max(ev, ((Vn[blk, :, p % bs] - new_v[b]).abs().max() / new_v[b].abs().max()).item())
+        # the rest of the tile row's block must be unchanged
+        other = torch.ones(bs, dtype=torch.bool)
+        other[p % bs] = False
+        assert torch.equal(Kn[blk][:, other], Kq[blk][:, other]), "cache rows other than pos changed"
+    res.update(kv_write_relerr=(round(ek, 4), round(ev, 4)))
+    for t in (kc, vc, pt_dev, pos_dev):
+        ttnn.deallocate(t)
+    return res
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--layers", type=int, nargs="+", default=[0, 5])
+    ap.add_argument("--cases", default="short", help="short | long | bench | all | smoke")
+    ap.add_argument("--max-pos", type=int, default=40960)
+    args = ap.parse_args()
+    torch.manual_seed(0)
+    cfg = Gemma4Config.from_snapshot()
+    dev = ttnn.open_device(device_id=0)
+    ok = True
+    try:
+        H = Harness(dev, cfg, args.max_pos)
+        log("harness ready; chunk cores", H.st.N)
+        cases = []
+        b16 = [0, 1, 31, 32, 33, 100, 511, 1000, 1023, 1024, 1025, 1200, 1400, 1500, 1534, 1535]
+        if args.cases == "smoke":
+            cases = [("golden", 1, [5]), ("golden", 1, [200])]
+        if args.cases in ("short", "all"):
+            cases += [
+                ("golden", 1, [0]),
+                ("golden", 1, [5]),
+                ("golden", 1, [600]),
+                ("golden", 1, [1535]),
+                ("golden", 16, b16),
+                ("golden", 5, [7, -1, 1300, 64, 1100]),
+            ]
+        if args.cases in ("long", "all"):
+            cases += [("random", 1, [32767]), ("random", 16, [4096 + 37 * i for i in range(16)])]
+        for li in args.layers:
+            for mode, B, pos in cases:
+                log(f"layer {li} {mode} B={B} pos={pos[:4]}{'...' if len(pos) > 4 else ''}")
+                r = run_case(H, li, B, pos, mode)
+                good = r["pcc"] > 0.999 and abs(r["gain"] - 1) < 0.01 and r["inactive_zero"]
+                good = good and max(r["kv_write_relerr"]) < 0.05
+                if "pcc_gold" in r:
+                    good = good and r["pcc_gold"] > 0.995
+                ok &= good
+                log(("PASS" if good else "FAIL"), r)
+        if args.cases in ("bench", "all"):
+            for li in args.layers:
+                for B, pos in ((1, [4095]), (1, [32767]), (16, [4095] * 16), (16, [4096 + 37 * i for i in range(16)])):
+                    r = run_case(H, li, B, pos, "random", iters=5, check=False)
+                    log(f"BENCH layer {li} B={B} pos={pos[0]}: {r}")
+    finally:
+        ttnn.close_device(dev)
+    log("ALL PASS" if ok else "SOME FAILED")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

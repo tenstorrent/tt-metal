@@ -1,0 +1,416 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Attention stage of the fused decode layer (gemma-4-12B, one Blackhole chip): runs on the A cores.
+
+H cores normalise and rope the raw q/k/v head tiles the M cores send, chunk cores run flash decode over the paged bfp8
+KV cache (the core holding a segment's newest tile row patches the new K/V row into it and writes it back), 16
+reducers (one per q head) combine the partials and multicast the output tiles [16 users, 32] to the M columns, then
+increment SEM_ATTN there. See kernels/attn_common.hpp for the argument layout and doc/DECODE_DESIGN.md for the contract.
+
+Usage:
+    st = AttnStage(dev, cfg)                       # once: persistent L1 buffers, RoPE tables
+    nw = st.norm_weights(q_norm, k_norm, full)     # once per layer (DRAM)
+    table = st.qkv_table(full)                     # destinations of the M writer (per owner, per tile)
+    kernels, cbs, sems, attn_units = st.build(full, B, k_cache, v_cache, positions, page_table, nw, attn_addr)
+"""
+import os
+
+import torch
+
+import ttnn
+
+from .cores import m_cores
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+KDIR = os.path.join(os.path.dirname(HERE), "kernels")
+
+# kernels/attn_common.hpp
+(
+    CB_PLAN,
+    CB_K,
+    CB_V,
+    CB_MASK,
+    CB_SCAL,
+    CB_ZERO,
+    CB_QRM,
+    CB_Q,
+    CB_S,
+    CB_P,
+    CB_MA,
+    CB_MB,
+    CB_LA,
+    CB_LB,
+    CB_CORR,
+    CB_OA,
+    CB_OB,
+    CB_FIN,
+    CB_ORM,
+    CB_HX,
+    CB_COS,
+    CB_SIN,
+    CB_NW,
+    CB_SQ,
+    CB_HSC,
+    CB_RS,
+    CB_XN,
+    CB_QT,
+    CB_QROWS,
+    CB_KOUT,
+    CB_VOUT,
+    CB_OSTK,
+    CB_STK,
+    CB_MREF,
+    CB_SEL,
+    CB_E,
+    CB_ET,
+    CB_W,
+    CB_LINV,
+    CB_W2,
+    CB_ROUT,
+    CB_WSCR,
+    CB_RSCR,
+) = range(43)
+RA_COUNT = 95
+HK_NONE, HK_Q, HK_K, HK_V, HK_KV = range(5)
+NONE = 0xFFFFFFFF
+SEM_QKV, SEM_Q, SEM_KV, SEM_PART = 8, 9, 10, 11
+SEM_ATTN = 0
+KV_TILE = 1088
+VOFF = 16 * KV_TILE
+PMAX = 128  # reducer stack rows
+MAXP = 20
+N_QH = 16
+DBG_WORDS = 16
+
+
+def _xy(dev, c):
+    v = dev.worker_core_from_logical_core(c)
+    return (v.x << 16) | v.y
+
+
+def _l1_rm(dev, cores, shard_hw, dtype=ttnn.bfloat16):
+    """Zeroed row-major L1 height-sharded tensor (same address on every core)."""
+    h, w = shard_hw
+    mc = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores]), [h, w], ttnn.ShardOrientation.ROW_MAJOR
+        ),
+    )
+    tdt = {ttnn.float32: torch.float32, ttnn.uint32: torch.int32}.get(dtype, torch.bfloat16)
+    t = torch.zeros(h * len(cores), w, dtype=tdt)
+    return ttnn.from_torch(t, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=mc)
+
+
+def _cb(idx, crs, ntiles, dtype=ttnn.bfloat16, tensor=None, offset=0, page=None):
+    page = page or {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: KV_TILE}[dtype]
+    fmt = ttnn.CBFormatDescriptor(
+        buffer_index=idx, data_format=dtype, page_size=page, tile=ttnn.TileDescriptor(ttnn.Tile([32, 32]))
+    )
+    if tensor is not None:
+        d = ttnn.cb_descriptor_from_sharded_tensor(idx, tensor, address_offset=offset)
+        d.core_ranges = crs
+        d.total_size = ntiles * page
+        d.format_descriptors = [fmt]
+        return d
+    return ttnn.CBDescriptor(total_size=ntiles * page, core_ranges=crs, format_descriptors=[fmt])
+
+
+def _rects(dev, cores, full_columns=True):
+    """Virtual-coordinate rectangles covering `cores` (whole logical columns, consecutive virtual x)."""
+    gy = dev.compute_with_storage_grid_size().y
+    cols = sorted({c.x for c in cores})
+    runs = []
+    for x in cols:
+        v0 = dev.worker_core_from_logical_core(ttnn.CoreCoord(x, 0))
+        v1 = dev.worker_core_from_logical_core(ttnn.CoreCoord(x, gy - 1))
+        assert v1.y - v0.y == gy - 1, "virtual y not contiguous"
+        if runs and runs[-1][2] + 1 == v0.x and runs[-1][1] == v0.y:
+            runs[-1][2] = v0.x
+        else:
+            runs.append([v0.x, v0.y, v0.x, v1.y])
+    return runs
+
+
+class AttnStage:
+    def __init__(self, dev, cfg, max_pos=None, cores_m=None):
+        self.dev = dev
+        self.cfg = cfg
+        g = dev.compute_with_storage_grid_size()
+        self.m = cores_m or m_cores(dev)
+        mcols = sorted({c.x for c in self.m})
+        self.mcols = mcols
+        # chunk cores: all cores of the columns without M cores (column-major)
+        self.cores = [ttnn.CoreCoord(x, y) for x in range(g.x) if x not in mcols for y in range(g.y)]
+        self.N = len(self.cores)
+        self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in self.cores])
+        self.rects = _rects(dev, self.cores)
+        assert len(self.rects) <= 4
+        self.mrects = _rects(dev, [ttnn.CoreCoord(x, 0) for x in mcols])
+        assert len(self.mrects) <= 2
+        self.col_cores = [ttnn.CoreCoord(x, y) for x in mcols for y in range(g.y)]
+        self.xy = [_xy(dev, c) for c in self.cores]
+        # persistent L1 buffers (same address on every chunk core)
+        self.h_in = _l1_rm(dev, self.cores, (32, 512))  # 16 x 2 KB slots: raw [16,32] tile + 1 KB zeros
+        self.q_rows = _l1_rm(dev, self.cores, (32, 512))  # q rows [32 users, hd] bf16
+        self.kvp = _l1_rm(dev, self.cores, (17, 1024))  # K (16 bfp8 tiles) then V (16)
+        self.ostk = _l1_rm(dev, self.cores, (PMAX, 576))  # reducer stack: PMAX rows x (hd + 64) bf16
+        self.dbg = _l1_rm(dev, self.cores, (1, DBG_WORDS), dtype=ttnn.uint32)
+        # RoPE tables (fp32 row-major [max_pos, n_rot], one row per DRAM page)
+        from .weights import rope_cos_sin
+
+        self.max_pos = max_pos or cfg.max_context
+        pos = torch.arange(self.max_pos)
+        self.rope = {}
+        for full in (False, True):
+            c, s = rope_cos_sin(cfg, full, pos)
+            kw = dict(
+                dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+            self.rope[full] = (
+                ttnn.from_torch(c.contiguous(), **kw),
+                ttnn.from_torch(s.contiguous(), **kw),
+                c.shape[1] * 4,
+            )
+
+    # ---------------- geometry ----------------
+    def geom(self, full):
+        cfg = self.cfg
+        hd = cfg.fa_head_dim if full else cfg.sl_head_dim
+        G = cfg.fa_kv_heads if full else cfg.sl_kv_heads
+        hdt = hd // 32
+        return dict(
+            hd=hd,
+            HDT=hdt,
+            G=G,
+            NQ=cfg.n_heads // G,
+            KB=2 if full else 4,  # tile rows per chunk (32 K tiles per chunk either way)
+            BST=4 if full else 1,
+            NRT=2 if full else 4,
+            NKVH=1 if full else 2 * G,
+        )
+
+    def roles(self, full):
+        """Chunk-core index of each H role and reducer."""
+        gm = self.geom(full)
+        q = list(range(N_QH))
+        if full:
+            k = [16]
+            v = [16]
+            nh = 17
+        else:
+            k = [16 + g for g in range(gm["G"])]
+            v = [24 + g for g in range(gm["G"])]
+            nh = 32
+        red = list(range(nh, nh + N_QH))
+        assert nh + N_QH <= self.N
+        return q, k, v, red
+
+    def qkv_order(self, full):
+        """Per owner o = 2*bank + half: [(part, n)] in the M writer's output order; part 'q'|'k'|'v', n = logical
+        column tile of that projection's output (head n // hd_t, tile n % hd_t)."""
+        gm = self.geom(full)
+        q_nt, k_nt = N_QH * gm["HDT"], gm["G"] * gm["HDT"]
+        parts = [("q", q_nt), ("k", k_nt)] + ([] if full else [("v", k_nt)])
+        out = []
+        for o in range(16):
+            bank, half = o // 2, o % 2
+            ent = []
+            for part, nt in parts:
+                per = nt // 16
+                ent += [(part, bank + 8 * (half * per + c)) for c in range(per)]
+            out.append(ent)
+        return out
+
+    def qkv_table(self, full):
+        """Per owner o = 2*bank + half: [(noc_xy, l1_addr)] in the M writer's output order (q tiles, k, then v)."""
+        HDT = self.geom(full)["HDT"]
+        q, k, v, _ = self.roles(full)
+        cores = dict(q=q, k=k, v=v)
+        base = self.h_in.buffer_address()
+        return [
+            [(self.xy[cores[part][n // HDT]], base + (n % HDT) * 2048) for part, n in ent]
+            for ent in self.qkv_order(full)
+        ]
+
+    def norm_weights(self, q_norm, k_norm, full):
+        """q_norm/k_norm [hd] -> DRAM bf16 tiles [32, hd] with every row equal to the weight."""
+        kw = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        rep = lambda w: w.float().reshape(1, -1).expand(32, -1).contiguous()
+        return dict(q=ttnn.from_torch(rep(q_norm), **kw), k=ttnn.from_torch(rep(k_norm), **kw))
+
+    # ---------------- program ----------------
+    def build(self, full, B, k_cache, v_cache, positions, page_table, nw, attn_addr, dbg=True, fidelity=None):
+        """Kernels, CBs and semaphores of the attention stage for one layer, plus the SEM_ATTN count per M core.
+
+        positions: int32 [32] row-major DRAM (-1 = inactive). page_table: int32 [32, nb] row-major DRAM of the layer's
+        KV group. k_cache/v_cache: bfp8 paged caches (sliding [nb, 8, 32, 256], full [nb, 1, 128, 512]).
+        """
+        gm = self.geom(full)
+        HDT, G, NQ, KB, BST, NRT, NKVH = (gm[k] for k in ("HDT", "G", "NQ", "KB", "BST", "NRT", "NKVH"))
+        assert 1 <= B <= 16
+        assert page_table.memory_config().buffer_type == ttnn.BufferType.DRAM
+        assert positions.memory_config().buffer_type == ttnn.BufferType.DRAM
+        assert k_cache.dtype == ttnn.bfloat8_b and v_cache.dtype == ttnn.bfloat8_b
+        pt_page = page_table.shape[-1] * 4
+        q, k, v, red = self.roles(full)
+        hkind = [HK_NONE] * self.N
+        hhead = [0] * self.N
+        rhead = [NONE] * self.N
+        for h, c in enumerate(q):
+            hkind[c], hhead[c] = HK_Q, h
+        if full:
+            hkind[k[0]] = HK_KV
+        else:
+            for g in range(G):
+                hkind[k[g]], hhead[k[g]] = HK_K, g
+                hkind[v[g]], hhead[v[g]] = HK_V, g
+        for h, c in enumerate(red):
+            rhead[c] = h
+        cos_t, sin_t, rope_page = self.rope[full]
+        rect_words = []
+        for r in self.rects:
+            rect_words += r
+        rect_words += [0] * (16 - len(rect_words))
+        mrect_words = []
+        for r in self.mrects:
+            mrect_words += r
+        mrect_words += [0] * (8 - len(mrect_words))
+        qh = [self.xy[c] for c in q]
+        kh = [self.xy[c] for c in k] + [0] * (8 - len(k))
+        vh = [self.xy[c] for c in v] + [0] * (8 - len(v))
+        rh = [self.xy[c] for c in red]
+        args = ttnn.RuntimeArgs()
+        for i, c in enumerate(self.cores):
+            nwt = 0
+            if hkind[i] == HK_Q:
+                nwt = nw["q"].buffer_address()
+            elif hkind[i] in (HK_K, HK_KV):
+                nwt = nw["k"].buffer_address()
+            a = [
+                i,
+                hkind[i],
+                hhead[i],
+                rhead[i],
+                B,
+                positions.buffer_address(),
+                page_table.buffer_address(),
+                pt_page,
+                k_cache.buffer_address(),
+                v_cache.buffer_address(),
+                self.q_rows.buffer_address(),
+                self.kvp.buffer_address(),
+                self.ostk.buffer_address(),
+                attn_addr,
+                self.h_in.buffer_address(),
+                cos_t.buffer_address(),
+                sin_t.buffer_address(),
+                rope_page,
+                nwt,
+                self.xy[i],
+                self.dbg.buffer_address() if dbg else 0,
+                len(self.rects),
+            ]
+            a += rect_words
+            a += [len(self.mrects)] + mrect_words
+            a += qh + kh + vh + rh
+            assert len(a) == RA_COUNT, len(a)
+            args[c.x][c.y] = a
+        ct = [HDT, NQ, G, KB, BST, NRT, 0 if full else 1, self.N, PMAX, NKVH]
+        src = lambda n: os.path.join(KDIR, n)
+        crs = self.crs
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=src("attn_reader.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=crs,
+                compile_time_args=ct,
+                runtime_args=args,
+                config=ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0
+                ),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=src("attn_writer.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=crs,
+                compile_time_args=ct,
+                runtime_args=args,
+                config=ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1
+                ),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=src("attn_compute.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=crs,
+                compile_time_args=ct,
+                runtime_args=args,
+                config=ttnn.ComputeConfigDescriptor(
+                    math_fidelity=fidelity or ttnn.MathFidelity.HiFi4,
+                    fp32_dest_acc_en=True,
+                    dst_full_sync_en=False,
+                    math_approx_mode=False,
+                ),
+            ),
+        ]
+        bf, f32, b8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
+        CT = KB * HDT
+        W = HDT + 2
+        nblk = (PMAX + 31) // 32
+        cbs = [
+            _cb(CB_PLAN, crs, 1),
+            _cb(CB_K, crs, 2 * CT, b8),
+            _cb(CB_V, crs, 2 * CT, b8),
+            _cb(CB_MASK, crs, KB),
+            _cb(CB_SCAL, crs, 1),
+            _cb(CB_ZERO, crs, 1),
+            _cb(CB_QRM, crs, HDT),
+            _cb(CB_Q, crs, HDT),
+            _cb(CB_S, crs, KB, f32),
+            _cb(CB_P, crs, KB),
+            _cb(CB_MA, crs, 1, f32),
+            _cb(CB_MB, crs, 1, f32),
+            _cb(CB_LA, crs, 1, f32),
+            _cb(CB_LB, crs, 1, f32),
+            _cb(CB_CORR, crs, 1, f32),
+            _cb(CB_OA, crs, HDT),
+            _cb(CB_OB, crs, HDT),
+            _cb(CB_FIN, crs, W),
+            _cb(CB_ORM, crs, W),
+            _cb(CB_HX, crs, HDT, tensor=self.h_in),
+            _cb(CB_COS, crs, NRT, f32),
+            _cb(CB_SIN, crs, NRT, f32),
+            _cb(CB_NW, crs, HDT),
+            _cb(CB_SQ, crs, HDT, f32),
+            _cb(CB_HSC, crs, 1),
+            _cb(CB_RS, crs, 1, f32),
+            _cb(CB_XN, crs, HDT),
+            _cb(CB_QT, crs, HDT),
+            _cb(CB_QROWS, crs, HDT, tensor=self.q_rows),
+            _cb(CB_KOUT, crs, HDT, b8, tensor=self.kvp),
+            _cb(CB_VOUT, crs, HDT, b8, tensor=self.kvp, offset=VOFF),
+            _cb(CB_OSTK, crs, nblk * W, tensor=self.ostk),
+            _cb(CB_STK, crs, nblk * W),
+            _cb(CB_MREF, crs, nblk),
+            _cb(CB_SEL, crs, nblk),
+            _cb(CB_E, crs, 1, f32),
+            _cb(CB_ET, crs, 1, f32),
+            _cb(CB_W, crs, nblk),
+            _cb(CB_LINV, crs, 1, f32),
+            _cb(CB_W2, crs, nblk),
+            _cb(CB_ROUT, crs, 2),
+            _cb(CB_WSCR, crs, 1),
+            _cb(CB_RSCR, crs, 2),
+        ]
+        sems = [
+            ttnn.SemaphoreDescriptor(id=i, core_ranges=crs, initial_value=0) for i in (SEM_QKV, SEM_Q, SEM_KV, SEM_PART)
+        ]
+        return kernels, cbs, sems, N_QH
+
+    def cb_bytes(self, cbs):
+        return sum(d.total_size for d in cbs)
+
+    def read_dbg(self):
+        t = ttnn.to_torch(self.dbg).reshape(self.N, DBG_WORDS)
+        return t.to(torch.int64) & 0xFFFFFFFF
