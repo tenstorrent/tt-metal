@@ -255,7 +255,8 @@ void kernel_main() {
             cb_wait_front(cb_gu, 2);
 #ifdef P4_ABL_GELU  // timing ablation only: h = g (no rinv scale, no gelu)
             tile_regs_acquire();
-            copy_tile_to_dst_init_short(cb_gu);
+            reconfig_data_format_srca(cb_gu);
+            copy_init(cb_gu);
             copy_tile(cb_gu, 0, 2);
 #else
             tile_regs_acquire();
