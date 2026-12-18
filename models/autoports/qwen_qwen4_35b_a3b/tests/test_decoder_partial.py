@@ -46,8 +46,10 @@ def ref_steps(ref, NL, toks):
                     if li in st.ple:
                         h = ref.ple(li, h, tk, st.ple[li])
                     xa, inj = ref.hc_mix(f"layers.{li}.attn_hyper_connection.", h)
-                    assert c.layer_types[li] == "linear_attention"
-                    ya = ref.gdn(li, xa, st.layers[li])
+                    if c.layer_types[li] == "linear_attention":
+                        ya = ref.gdn(li, xa, st.layers[li])
+                    else:
+                        ya = ref.qsa(li, xa, st.layers[li], t)
                     h = ref.hc_combine(h, ya, inj)
                     xm, inj = ref.hc_mix(f"layers.{li}.mlp_hyper_connection.", h)
                     dm = {}
@@ -91,7 +93,8 @@ def main():
     md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=256 << 20)
     try:
         L = WeightLoader(md)
-        state = Qwen4State(md, L.cfg, num_blocks=8, max_blocks_per_user=1)
+        state = Qwen4State(md, L.cfg, num_blocks=32, max_blocks_per_user=1)
+        state.page_table[:, 0] = list(range(32))  # one 64-token page per user
         t0 = time.time()
         forced = os.environ.get("FORCED", "0") == "1"
         dec = Qwen4Decoder(md, L, state, B=B, n_layers=NL, lm_head=False, forced=forced)
@@ -134,6 +137,20 @@ def main():
             dt = (time.time() - t0) / n
             print(f"traced step of {NL} layers: {dt*1e6:.0f} us ({dt/NL*1e6:.0f} us/layer)")
             dec.release()
+            # per-program traced time: each program alone, 20 back-to-back launches in one trace
+            for name, f in dec.prog_a + dec.prog_b:
+                f()
+                ttnn.synchronize_device(md)
+                tr = ttnn.begin_trace_capture(md, cq_id=0)
+                for _ in range(20):
+                    f()
+                ttnn.end_trace_capture(md, tr, cq_id=0)
+                ttnn.execute_trace(md, tr, cq_id=0, blocking=True)
+                t0 = time.time()
+                ttnn.execute_trace(md, tr, cq_id=0, blocking=True)
+                dt = (time.time() - t0) / 20
+                ttnn.release_trace(md, tr)
+                print(f"traced alone {name}: {dt*1e6:.0f} us")
         print("PASS" if ok else "FAIL")
     finally:
         ttnn.close_mesh_device(md)
