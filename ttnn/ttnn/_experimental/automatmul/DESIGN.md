@@ -13404,8 +13404,10 @@ model: the pack bound per tile (the packer moves th / 32 of the bytes: over-pric
 FPU duty of the clock fixed point (16 MVMUL cycles x phases per pair; the tiny pair runs th / 32 of them: the clock is
 priced lower than it runs, so the plan is over-priced, never under). Limits (`Planner::tiny2d_ok`): bf16 / fp32
 activation and output (block-float tiny pages are not 64 B multiples: aligned CB slots needed, later), th 8 with a
-bf16 / fp32 weight only (tt-metal's 2D / 1D: no block-float weight below 16 rows), no fused bias (added after, priced
-as ROWS's), no SwiGLU, no transpose_a, one weight matrix. Offered where BANDS / GATHER has no plan (a weight read tile
+bf16 / fp32 weight only (tt-metal's 2D / 1D: no block-float weight below 16 rows), no bias (not fused there, and a bias
+added after the call cannot run: ttnn::add's binary_ng takes 32x32 tiles only, NAT6 R9b / R9d; so a tiny-tile call with
+a bias keeps BANDS / GATHER, or the head's behaviour; open: the fused tiny bias, §4 NAT7-3), no SwiGLU, no transpose_a,
+one weight matrix. Offered where BANDS / GATHER has no plan (a weight read tile
 by tile, M above the band caps, no fit) and for plan="2D" / "1D" (1D also at one th-row tile there), and priced beside
 BANDS / GATHER at every M (default since 2026-12-18, coordinator: NAT10's QB2 292623 measured BANDS at 1.80 of tt on
 bf16 16x32 M 256 (49.9 vs 27.8 us, K = N = 2048 bf8) and the tiny 2D at 0.885 (24.6), its price within 3 % at M 256 /
@@ -13544,6 +13546,10 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   outputs whose call has no BANDS plan (a weight read tile by tile): the 1D / 2D tiny-tile programs need 64 B-aligned CB
   slots for 544 / 272 B pages (BANDS's AMM_IN_DSTRIDE / AMM_OUT_DSTRIDE pattern); 8x32 activations with a block-float
   weight (tt-metal's 2D / 1D refuse those too). Sweep (1176 sharded calls): 70 such calls, refused as by the head.
+- **NAT7-3: a fused bias in the tiny-tile 1D / 2D programs (open).** tt-metal fuses a th x 32-tile bias in its 1D / 2D
+  (SM, NAT6 R9b); NAT7's tiny programs take no bias (Planner::tiny2d_ok), so such calls stay on BANDS / GATHER where they
+  fit (TINY2's R2 wiring keeps the retile route with a bias). Needs the bias CBs (3 / 8) in th-row tiles and the
+  mm2d_compute bias pass validated on partial faces.
 - **NAT7-2: the tiny-tile 1D / 2D programs' [A] terms (open).** The 32-row pack bound per tile and the 32-row FPU duty
   in the clock fixed point are kept (both over-price the tiny programs); Galaxy fp32 16x32 2D at M >= 1024 measured
   1.20-1.28 of tt (NAT10 292063) while QB2 matched its price within 3 %: the Galaxy mech cells decide.

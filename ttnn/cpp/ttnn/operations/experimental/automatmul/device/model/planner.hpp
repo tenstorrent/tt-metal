@@ -73,7 +73,7 @@ public:
     std::optional<PlanC> plan2d_sharded(uint32_t M, bool out_l1, uint32_t in_mh, uint32_t in_kw, uint32_t th = 32);
     // NAT7: whether the 2D program runs on th-row activation tiles for this weight / epilogue (th 16: any weight; th 8:
     // a bf16 / fp32 weight, as tt-metal's 2D / 1D; bf16 / fp32 activation and output; no SwiGLU, no transpose_a, one
-    // weight matrix). The fused bias is not taken (added after the call, priced as ROWS's).
+    // weight matrix), no bias (not fused there, and ttnn::add cannot add one after on th x 32 tiles).
     bool tiny2d_ok(uint32_t th) const;
     std::optional<PlanC> rows(uint32_t M, bool in_l1, bool out_l1);
     // _mode1d.plan (cached as the Python caches it in w._plans): the 1D candidate or nullopt
