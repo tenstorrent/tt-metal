@@ -125,10 +125,24 @@ bad_words, allowed_token_ids; any structured output / grammar unless `supports_d
 position (llama31_8b_qb2 does `% (2**31-131072-1)`); test unseeded and large seeds.
 `model_capabilities` used by this plugin version (declare only what is implemented): `supports_prefix_caching`, `supports_chunked_prefill`, `supports_async_decode`,
 `supports_sample_on_device`, `max_device_top_k`, `supports_device_penalties`, `supports_original_prompt_lens`, `supports_prefill_sampling_mask`, `supports_device_grammar`,
-`preserve_prefill_state_slots`, `prefix_cache_recurrent_state_in_model`, `fabric_config` (`{"config": ttnn.FabricConfig.FABRIC_1D_RING, "router_config": ...}`), plus `tt_supported_decode_batch_sizes`
-as a class attribute where used. Warmup must prepare every traced shape and compile everything before trace capture; `TT_METAL_TRACE_ALLOC_TRACKING=1` is exported by serve.sh.
+`preserve_prefill_state_slots`, `prefix_cache_recurrent_state_in_model`, `fabric_config` (`{"config": ttnn.FabricConfig.FABRIC_1D_RING, "router_config": ...}`), plus the instance attribute `tt_supported_decode_batch_sizes` (list of ints; read with getattr on the model)
+Warmup must prepare every traced shape and compile everything before trace capture; `TT_METAL_TRACE_ALLOC_TRACKING=1` is exported by serve.sh.
 KV: pool = `get_max_tokens_all_users` tokens (plugin adds headroom); it does not measure DRAM, so size it from measured free DRAM after load. vLLM sees 8 attention layers of
 1 KV head x head_dim 256 (shape `(blocks, 1, block_size, 256)`); the DSA indexer cache and fp8 KV of the checkpoint are the adapter's own business.
 
 **Counting host-sampled steps.** The plugin does not log them. In the real adapter count `decode_forward` calls with `sampling_params is None` (host) vs not (device) as
 the stub does (`STUB_STATS_PATH` json, every 20 steps) and report the share per speed sweep and per eval.
+
+## Evidence (2026-12-18)
+**Stand-in on the real mesh: Llama-3.1-8B-Instruct, `models/demos/llama31_8b_qb2` adapter, P300x2, plugin 67e1fac / vLLM 0.32.0** (job `standin_check`, log
+`runs/nemochonk-claude/joblogs/standin_check.20261218T025308Z.log`, commit `8ea0360d356`). Chat request OK ("5."); 128-in/128-out, 1 user, warm, device sampling:
+TTFT 23.5 ms, 7.65 ms/token = 130.7 tokens/s/user; tt-inference-server `560d03f` API tests: **22 passed** (`results/standin_llama_api_report.json`). Async decode
+active (`TT async decode: ... overlapped` lines), KV pool 135,168 tokens. No stand-in-specific failure remains. (This measures the stack, not our model.)
+
+**Stub adapter with OUR tokenizer/parsers (no device)**: both parsers mistral, `reasoning_effort` low/high/max, tools, streaming: work (see above). API tests: 13 pass; 9 fail, all
+`test_penalties` (presence/frequency/repetition x 3 prompts): class "test asks for model behaviour the stub does not have": the stub's scripted logits carry a 3+ logit margin that a
+1.2/1.5 penalty cannot overturn and the replies are echoes, so there is no repetition to reduce; they run on the host sampler (penalties not device-supported) and the penalties are
+applied by vLLM (the real model must be checked on the real adapter). Pass: n, max_tokens, stop, seed twice, verbatim echo, non-uniform seeding, logprobs, determinism at
+temperature 0 / top_k 1 / top_p 0.01. Probes: determinism (10 concurrent, staggered), batched == solo (10), session reuse == cold (prefix caching off, so trivial) all PASS.
+`results/stub_nemochonk_api_report.json` has the per-test result. Stub numbers (7 ms/token, CPU) are meaningless for speed.
+Host share on the stub: with parsers on, 100% of steps host-sampled (grammar); without parsers, device-sampled whenever top_k in 1..32.

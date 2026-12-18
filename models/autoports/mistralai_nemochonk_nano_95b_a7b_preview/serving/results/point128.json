@@ -1,0 +1,29 @@
+{
+ "args": {
+  "url": "http://127.0.0.1:8011",
+  "model": "meta-llama/Llama-3.1-8B-Instruct",
+  "seed": 1234,
+  "json_out": "/home/ttuser/bringup-nemochonk-claude/runs/nemochonk-claude/standin/point128.json",
+  "cmd": "point128",
+  "repeats": 5,
+  "warmup": 2
+ },
+ "results": [
+  {
+   "batch": 1,
+   "prompt": 128,
+   "out": 128,
+   "ttft_ms_mean": 23.5257632099092,
+   "ttft_ms_max": 23.842459078878164,
+   "ms_per_token_mean": 7.648571475416304,
+   "tokens_per_s_per_user": 130.74336864264853,
+   "total_tokens_per_s": 128.65358817699075,
+   "chunks_ne_tokens": 0
+  }
+ ],
+ "metrics_delta": {
+  "vllm:num_preemptions_total": 0.0,
+  "vllm:prefix_cache_queries_total": 0.0,
+  "vllm:prefix_cache_hits_total": 0.0
+ }
+}
