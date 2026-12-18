@@ -3560,6 +3560,8 @@ bool lanes_s2_reason(const Geometry& geo, const PlanInputs& inputs) {
 }
 
 std::optional<Plan> lanes_s2_choice(const Geometry& geo, const PlanInputs& inputs) {
+    // (a 3x3 window, which lanes_s2_reason passes for lanes_local_choice, is that rule's alone: this plan, computed
+    // on the cores of the output's shards, takes the 1x1 window)
     if (lanes_s2_reason(geo, inputs) || geo.kh != 1) {
         return std::nullopt;
     }
@@ -3590,6 +3592,95 @@ std::optional<Plan> lanes_s2_choice(const Geometry& geo, const PlanInputs& input
     return plan;
 }
 
+// The LanesPlan at stride 2 computed where the input lies: the calls of lanes_s2_reason with the 3x3 window, where
+// the output's rows can be dealt to the cores of the input's shards: a padded row of the output is a tile-row at
+// most; a band row's sticks, and an output row, are one read each; every core computes at most kLanesLocalMostRows
+// tile-rows; the sticks a core's rows read lie in its own shard and in those of the cores before and after it; and a
+// shard of the output takes its rows from three cores at most (the kernels' arguments).
+std::optional<Plan> lanes_local_choice(const Geometry& geo, const PlanInputs& inputs) {
+    if (lanes_s2_reason(geo, inputs) || geo.kh != 3) {
+        return std::nullopt;
+    }
+    if (geo.w_out + 1 > kTile || geo.w_out * geo.stick_bytes() > kLanesLocalReadBytes ||
+        geo.w_out * geo.n_t() * kTile * geo.elem_bytes > kLanesLocalReadBytes) {
+        return std::nullopt;
+    }
+    Plan plan;
+    plan.kind = PlanKind::Lanes;
+    plan.geo = geo;
+    plan.lanes_strided = true;
+    plan.lanes_local = true;
+    plan.lanes_out_rows = inputs.native_out_rows;
+    plan.lanes_out_cores = inputs.native_out_cores;
+    plan.g_m = ceil_div(geo.m_t(), plan.lanes_out_rows);  // the cores of the output's shards with tile-rows
+    plan.g_n = 1;
+    plan.rounds_per_group = plan.lanes_out_rows;
+    plan.m_b = 1;
+    plan.weight_mcast = true;
+    plan.grid_x = inputs.grid_x;
+    // The fewest tile-rows a core with which the rows are dealt.
+    const i64 sticks = geo.n * geo.h * geo.w;
+    const i64 shards = ceil_div(sticks, geo.in_shard_rows);
+    const i64 rpt = plan.lanes_local_rows_per_tile();
+    std::optional<std::vector<LanesLocalRows>> deal;
+    for (plan.lanes_local_cap = ceil_div(ceil_div(geo.n * geo.h_out, shards), rpt); !deal; ++plan.lanes_local_cap) {
+        if (plan.lanes_local_cap > kLanesLocalMostRows) {
+            return std::nullopt;
+        }
+        deal = plan.lanes_local_deal();
+        if (deal) {
+            break;
+        }
+    }
+    // A core's rows of every band lie in its own shard and its neighbours'.
+    std::vector<i64> first_row;  // the first output row of each core with rows, in their order
+    for (i64 c = 0; c < shards; ++c) {
+        const LanesLocalRows& rows = (*deal)[static_cast<std::size_t>(c)];
+        if (rows.rows == 0) {
+            continue;
+        }
+        first_row.push_back(rows.row0);
+        for (i64 row = -1; row < rows.rows; ++row) {
+            for (i64 row_parity = 0; row_parity < 2; ++row_parity) {
+                const auto stick = plan.lanes_local_row_stick(c, rows, row, row_parity);
+                if (!stick) {
+                    continue;
+                }
+                const i64 first = c * geo.in_shard_rows + *stick, last = first + geo.w - 1;
+                if (first < std::max<i64>(c - 1, 0) * geo.in_shard_rows || last >= sticks ||
+                    last >= (c + 2) * geo.in_shard_rows) {
+                    return std::nullopt;
+                }
+            }
+        }
+    }
+    // A shard of the output: the cores that computed its rows.
+    constexpr i64 kMostSources = 3;
+    for (i64 m = 0; m < plan.g_m; ++m) {
+        const i64 first = m * plan.lanes_out_rows * kTile;
+        const i64 last = std::min(first + plan.lanes_out_rows * kTile, geo.m()) - 1;
+        const auto source_of = [&](i64 position) {
+            return std::upper_bound(first_row.begin(), first_row.end(), position / geo.w_out) - first_row.begin();
+        };
+        if (source_of(last) - source_of(first) + 1 > kMostSources) {
+            return std::nullopt;
+        }
+    }
+    // The mode as lanes_choice takes it, on the tile-rows of a core that computes.
+    const bool seats = plan.g_m <= (kLanesGridY - 1) * kLanesGridX + 1;
+    const bool one_stream = plan.lanes_local_cap > kLanesMostRows || !seats || plan.lanes_part_banks() != 1;
+    plan.lanes_mode = one_stream ? LanesMode::OneStream : LanesMode::OneSender;
+    plan.lanes_read_window = plan.lanes_mode == LanesMode::OneSender ? kLanesOneSenderReadWindow : kLanesReadWindow;
+    plan.lanes_send_window = kLanesLoneSendWindow;
+    if (plan.lanes_slots() >= 0xFF) {
+        return std::nullopt;
+    }
+    if (plan.footprint_bytes() > inputs.l1_budget) {
+        return std::nullopt;
+    }
+    return plan;
+}
+
 }  // namespace
 
 // The store of a LanesPlan's core, in tiles: a signal page, then each stream's slots, a slot being a tile of room for
@@ -3603,6 +3694,13 @@ i64 Plan::lanes_stream_store_tiles() const { return 1 + lanes_streams() * lanes_
 i64 Plan::lanes_store_tiles() const {
     if (!lanes_strided) {
         return lanes_stream_store_tiles() + lanes_foreign_rows() * (geo.c_in_t() + geo.n_t());
+    }
+    if (lanes_local) {
+        // Computed where the input lies (conv2d_lanes_s2p.hpp): a page of words, both exports and the zero block
+        // (rows of the input's width), the four bands, the staging (a core's tile-rows of the output) and the home
+        // buffer (a shard of the output, row-major).
+        return lanes_stream_store_tiles() + 1 + geo.c_in_t() * (kLanes * lanes_export_rows() + kTile) / kTile +
+               4 * lanes_local_band_tiles() + (lanes_local_cap + lanes_out_rows) * geo.n_t();
     }
     return lanes_stream_store_tiles() + 1 + geo.c_in_t() * (lanes_export_rows() + lanes_band_rows()) / kTile;
 }
@@ -3639,6 +3737,91 @@ std::pair<i64, i64> Plan::lanes_kept(i64 shard) const {
 // The LanesPlan at stride 2: an export row for every stick of one parity of a shard of the input, in whole pairs of
 // tile-rows (a pair's sticks of one parity are one tile's rows).
 i64 Plan::lanes_export_rows() const { return ceil_div(geo.in_shard_rows / kTile, 2) * kTile; }
+
+// LANES computed where the input lies: the deal of the output's rows to the cores of the input's shards. The padded
+// rows are every image's output rows with a row of zeros behind each image (the window's padding above the next
+// image's first row). Core after core, in shard order, takes them from where the one before stopped up to the last
+// output row whose window's middle row starts in its own shard, at most lanes_local_cap tile-rows of them; zero rows
+// at a run's start or end are left out (the halo of the run behind is the padding). No deal where rows stay over, or
+// a run crosses two images' ends.
+std::optional<std::vector<LanesLocalRows>> Plan::lanes_local_deal() const {
+    const i64 sticks = geo.n * geo.h * geo.w;
+    const i64 shards = ceil_div(sticks, geo.in_shard_rows);
+    const i64 cap = lanes_local_cap * lanes_local_rows_per_tile();
+    const i64 image_rows = geo.h_out + 1;
+    const i64 padded = geo.n * image_rows;
+    const auto zero = [&](i64 p) { return p % image_rows == geo.h_out; };
+    // (the padded rows up to the last output row whose middle input row, 2 W sticks an output row, starts in the
+    // shards 0 .. c)
+    const auto natural_end = [&](i64 c) {
+        const i64 rows = std::min(geo.n * geo.h_out, ceil_div((c + 1) * geo.in_shard_rows, 2 * geo.w));
+        return rows == 0 ? i64{0} : ((rows - 1) / geo.h_out) * image_rows + (rows - 1) % geo.h_out + 1;
+    };
+    std::vector<LanesLocalRows> deal(static_cast<std::size_t>(shards));
+    i64 at = 0;
+    for (i64 c = 0; c < shards; ++c) {
+        while (at < padded && zero(at)) {
+            ++at;
+        }
+        i64 end = std::min(c + 1 == shards ? padded : std::max(natural_end(c), at), at + cap);
+        while (end > at && zero(end - 1)) {
+            --end;
+        }
+        LanesLocalRows rows;
+        if (end > at) {
+            rows.row0 = (at / image_rows) * geo.h_out + at % image_rows;
+            rows.rows = end - at;
+            for (i64 p = at; p < end; ++p) {
+                if (zero(p)) {
+                    if (rows.zero_row >= 0) {
+                        return std::nullopt;
+                    }
+                    rows.zero_row = p - at;
+                }
+            }
+        }
+        deal[static_cast<std::size_t>(c)] = rows;
+        at = end;
+    }
+    while (at < padded && zero(at)) {
+        ++at;
+    }
+    if (at != padded) {
+        return std::nullopt;
+    }
+    return deal;
+}
+
+std::optional<i64> Plan::lanes_local_row_stick(i64 shard, const LanesLocalRows& rows, i64 row, i64 row_parity) const {
+    const i64 stick0 = 2 * geo.w * rows.row0 - shard * geo.in_shard_rows;
+    if (row == -1) {
+        // The row above the core's first: a row of the same image (a band of even rows is never read a row up).
+        if (rows.row0 % geo.h_out == 0 || row_parity == 0) {
+            return std::nullopt;
+        }
+        return stick0 - geo.w;
+    }
+    if (row < 0 || row >= rows.rows || row == rows.zero_row) {
+        return std::nullopt;
+    }
+    const i64 real = rows.zero_row >= 0 && row > rows.zero_row ? row - 1 : row;
+    return stick0 + 2 * geo.w * real + row_parity * geo.w;
+}
+
+bool Plan::lanes_local_engine_tile(i64 shard, const LanesLocalRows& rows, i64 tile, i64 row_parity) const {
+    if (tile < 1) {
+        return false;  // the halo is the hart's
+    }
+    const i64 valid = std::min(geo.in_shard_rows, geo.n * geo.h * geo.w - shard * geo.in_shard_rows);
+    const i64 rpt = lanes_local_rows_per_tile();
+    for (i64 i = 0; i < rpt; ++i) {
+        const auto stick = lanes_local_row_stick(shard, rows, (tile - 1) * rpt + i, row_parity);
+        if (stick && (*stick < 0 || *stick + geo.w > valid)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // plan_of, unpinned
@@ -3686,6 +3869,9 @@ PlanChoice plan_of(const PlanInputs& inputs) {
     // rule of them nor their kernels account for that pitch: such a call is not theirs.
     if (geos.front().in_w_stride == geos.front().w) {
         if (auto lanes = lanes_choice(geos.front(), inputs)) {
+            return {lanes, ""};
+        }
+        if (auto lanes = lanes_local_choice(geos.front(), inputs)) {
             return {lanes, ""};
         }
         if (auto lanes = lanes_s2_choice(geos.front(), inputs)) {

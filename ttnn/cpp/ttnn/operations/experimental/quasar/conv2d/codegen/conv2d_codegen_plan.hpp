@@ -11,7 +11,7 @@
 // geometry and the call's own) and LANES (PlanKind::Lanes: the weights as two lanes the engines follow). Each design's
 // program is built by its factory (conv2d_codegen_program_factory.cpp, conv2d_codegen_padgrid.cpp,
 // conv2d_codegen_planes.cpp, conv2d_codegen_neo_channels.cpp, conv2d_codegen_ksplit.cpp, conv2d_codegen_lanes.cpp and
-// at stride 2 conv2d_codegen_lanes_s2.cpp).
+// at stride 2 conv2d_codegen_lanes_s2.cpp and conv2d_codegen_lanes_s2p.cpp).
 //
 // Every quantity is a function of the call's static parameters (shapes, dtypes, layouts, placements, the device's
 // grid and its static L1 sizes). The arithmetic is in double precision, term by term in a fixed order, each operation
@@ -153,6 +153,12 @@ const char* lanes_mode_name(LanesMode mode);
 constexpr std::array<std::pair<i64, i64>, 2> lanes_one_sender_seats(i64 grid_x, i64 grid_y) {
     return {{{grid_x / 2, grid_y - 1}, {grid_x / 2 - 1, grid_y - 1}}};
 }
+// LANES at stride 2, a 3x3 window: the call is computed WHERE ITS INPUT LIES (Plan::lanes_local: the cores of the
+// input's shards compute, each the output rows about its own shard, and the cores of the output's shards read their
+// rows home). The most tile-rows of a core (a bit each in the kernels' masks of a band's tiles), and the bytes of
+// one read.
+inline constexpr i64 kLanesLocalMostRows = 16;
+inline constexpr i64 kLanesLocalReadBytes = 8192;
 // The channel tiles of a unit of the holders' pass of every plan at stride 2, the LanesPlan's too (half of DEST:
 // device/kernels_codegen/conv2d_s2_pass.hpp).
 inline constexpr i64 kColumnsPassUnitTiles = 8;
@@ -236,14 +242,16 @@ struct Geometry {
 // of them leaves the busiest cluster less work than whole row-pairs do. With g_n N groups the clusters (m, 0) ..
 // (m, g_n - 1) take the same tile-rows, cluster (m, n) on N group n's n_b() channel tiles: each takes in that part of
 // the weight slice only, N group 0's clusters hold the output's shards, and the others send their tiles there.
-// Lanes (a matrix product on an input in L1, tiled or row-major in shards of whole tile-rows, whose height shards are
-// the output's): every cluster that holds a shard computes its own tile-rows where they lie, in passes of two channel
-// tiles over up to four tile-rows, each one sweep along K; the weights reach it as two lanes (the DRAM's two banks,
-// each read by one injector core) or as one stream of both banks, multicast part by part in the order the engines'
-// passes take them (conv2d_codegen_lanes.hpp). With the spread a holder's last tile-row is computed by another cluster,
-// or half of it, and written to its place (LanesWork), for the first groups of a lane's channel tiles. At stride 2
-// (lanes_strided: a 1x1 window on a tiled input) the engines of the input's cores copy the kept sticks into planes and
-// the cores of the output's shards gather their rows of them and compute (conv2d_codegen_lanes_s2.cpp).
+// Lanes (a matrix product on an input in L1, tiled or row-major in shards of whole tile-rows, whose height shards
+// are the output's): every cluster that holds a shard computes its own tile-rows where they lie, in passes of two
+// channel tiles over up to four tile-rows, each one sweep along K; the weights reach it as two lanes (the DRAM's two
+// banks, each read by one injector core) or as one stream of both banks, multicast part by part in the order the
+// engines' passes take them (conv2d_codegen_lanes.hpp). With the spread a holder's last tile-row is computed by
+// another cluster, or half of it, and written to its place (LanesWork), for the first groups of a lane's channel
+// tiles. At stride 2 (lanes_strided: a 1x1 or a 3x3 window on a tiled input) the engines of the input's cores copy
+// the kept sticks into planes and the cores of the output's shards gather their rows of them and compute
+// (conv2d_codegen_lanes_s2.cpp), or (lanes_local, a 3x3 window) the cores of the input's shards compute and the
+// cores of the output's shards read their rows home (conv2d_codegen_lanes_s2p.cpp).
 enum class PlanKind { Base, NeoChannels, Ksplit, Planes, Pad, Lanes };
 
 const char* plan_kind_name(PlanKind kind);
@@ -267,6 +275,16 @@ struct LanesWork {
     i64 own_rows = 0;
     i64 half = 0;
     std::vector<i64> foreign;
+};
+
+// LANES computed where the input lies: the rows a core of the input's shards computes (Plan::lanes_local_deal).
+// `rows` padded rows of its own grid: the output's rows from row `row0` on (counted over the whole output, image
+// after image), with the local row `zero_row` a row of zeros where the run crosses from an image into the next
+// (-1: it crosses none). No rows: the core computes nothing.
+struct LanesLocalRows {
+    i64 row0 = 0;
+    i64 rows = 0;
+    i64 zero_row = -1;
 };
 
 // A plan of any design: the base plan's fields, with the fields of the other designs where `kind` says. Each method
@@ -322,6 +340,13 @@ struct Plan {
     bool lanes_strided = false;
     i64 lanes_out_rows = 0;
     std::vector<std::pair<i64, i64>> lanes_out_cores;
+    // LANES at stride 2 with a 3x3 window, computed where the input lies (conv2d_codegen_lanes_s2p.cpp, the
+    // kernels' conv2d_lanes_s2p.hpp): the cores of the input's shards compute, each a run of the output's rows about
+    // its own shard on a padded grid of its own (lanes_local_deal), at most lanes_local_cap tile-rows; the engines lay
+    // their bands out from the core's own shard, and the cores of the output's shards (lanes_out_cores) read their rows
+    // from the cores that computed them.
+    bool lanes_local = false;
+    i64 lanes_local_cap = 0;
     bool lanes_spread = false;
     i64 lanes_spread_groups = 0;
 
@@ -606,6 +631,20 @@ struct Plan {
     i64 lanes_band_rows() const;
     std::pair<i64, i64> lanes_kept(i64 shard) const;
     std::vector<LanesWork> lanes_work() const;
+    // LANES computed where the input lies: the positions of a padded row of a core's grid (a tile-row, or half of
+    // one) and the padded rows of a tile-row; the tiles of a band of the store (a tile-row of the input wide: the
+    // halo's and one for each tile-row a core computes); the rows each core of the input's shards computes, in shard
+    // order (nullopt where the output's rows cannot be dealt so); and whether band tile `tile` (1 + tile-row) of the
+    // band of the row parity `row_parity` lies whole in the core's own shard, so that its engines lay it out.
+    // (The kernels' arithmetic: conv2d_lanes_s2p.hpp.)
+    i64 lanes_local_wp() const { return geo.w_out + 1 > kTile / 2 ? kTile : kTile / 2; }
+    i64 lanes_local_rows_per_tile() const { return kTile / lanes_local_wp(); }
+    i64 lanes_local_band_tiles() const { return (1 + lanes_local_cap) * geo.c_in_t(); }
+    std::optional<std::vector<LanesLocalRows>> lanes_local_deal() const;
+    // (the first even-column stick, counted from the first stick of the core's own shard, of the input row that the
+    // band row `row` of the row parity reads: row -1 the row above the core's first; nullopt for a row of zeros)
+    std::optional<i64> lanes_local_row_stick(i64 shard, const LanesLocalRows& rows, i64 row, i64 row_parity) const;
+    bool lanes_local_engine_tile(i64 shard, const LanesLocalRows& rows, i64 tile, i64 row_parity) const;
     // The head-first wave: its shares in K tile-rows (PLANES: its own cut of the slice), their count, its DRAM readers
     // a group, and whether the plan's wave is the head-first one for N groups of `rects` rectangles each
     std::vector<i64> head_rows() const;

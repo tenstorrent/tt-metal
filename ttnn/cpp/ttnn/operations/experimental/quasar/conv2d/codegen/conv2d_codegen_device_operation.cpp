@@ -90,6 +90,8 @@ std::vector<std::int64_t> plan_key(const cg::Plan& plan) {
         plan.lanes_send_window,
         plan.lanes_strided,
         plan.lanes_out_rows,
+        plan.lanes_local,
+        plan.lanes_local_cap,
         plan.lanes_spread,
         plan.lanes_spread_groups,
         static_cast<std::int64_t>(plan.lanes_out_cores.size())};
@@ -122,6 +124,9 @@ Conv2dCodegenDeviceOperation::program_factory_t Conv2dCodegenDeviceOperation::se
     }
     if (params.plan.kind == cg::PlanKind::Ksplit) {
         return Conv2dCodegenKsplitProgramFactory{};
+    }
+    if (params.plan.kind == cg::PlanKind::Lanes && params.plan.lanes_strided && params.plan.lanes_local) {
+        return Conv2dCodegenLanesLocalProgramFactory{};
     }
     if (params.plan.kind == cg::PlanKind::Lanes && params.plan.lanes_strided) {
         return Conv2dCodegenLanesS2ProgramFactory{};

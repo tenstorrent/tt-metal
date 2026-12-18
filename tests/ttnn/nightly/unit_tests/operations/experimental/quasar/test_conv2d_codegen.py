@@ -623,7 +623,8 @@ CASES = {
     # every cluster, which the block keeps as its residual; the first module's downsample takes the same tensor and
     # gives it up. A strided 3x3 takes the output of its layer's first 1x1; the native op returns a strided call's
     # output on its input's cores, so layer 2's 392 tile-rows come on 32 cores in shards of 13, the last shard without
-    # rows, and the widening 1x1 after it takes them so.
+    # rows, and the widening 1x1 after it takes them so. Layer 3's strided 3x3 has the one Conv2dConfig of these that
+    # reshards. A LanesPlan takes the strided 3x3 calls at stride 2, as it takes the downsamples below.
     "resnet50_layer1_m1_conv1_b16_model": (
         _resnet(56, 56, 64, 64, (1, 1), reshard_if_not_optimal=False, act_block_h_override=0, **KEPT_RESIDUAL),
         "Lanes",
@@ -632,8 +633,16 @@ CASES = {
         _resnet(56, 56, 64, 256, (1, 1), activation=None, reshard_if_not_optimal=False),
         "Lanes",
     ),
+    "resnet50_layer2_m1_conv2_b16_model": (
+        _resnet(56, 56, 128, 128, (3, 3), (2, 2), (1, 1), **_model_input(1568)),
+        "Lanes",
+    ),
     "resnet50_layer2_m1_conv3_b16_model": (
         _resnet(28, 28, 128, 512, (1, 1), activation=None, **_model_input(416, cores=32, act_block_h_override=0)),
+        "Lanes",
+    ),
+    "resnet50_layer3_m1_conv2_b16_model": (
+        _resnet(28, 28, 256, 256, (3, 3), (2, 2), (1, 1), **{**_model_input(416), "reshard_if_not_optimal": True}),
         "Lanes",
     ),
     # The 1x1 at stride 2 beside the first block of layers 2 and 3 (the downsample) as the model's graph makes it: on
@@ -927,6 +936,13 @@ SHAPE_CASES = {
             **KEPT_RESIDUAL,
         ),
         "Native",
+    ),
+    # A 3x3 window at stride 2 on a tiled input that the LanesPlan computed where the input lies does not take: the
+    # call goes on to the rules behind it. On 32 shards of one tile-row with resharding a shard of the output would
+    # take its rows from more than three cores: the base design's call.
+    "base_3x3s2_512_256_16_b4": (
+        _resnet(16, 16, 512, 256, (3, 3), (2, 2), (1, 1), n=4, **{**_model_input(32), "reshard_if_not_optimal": True}),
+        "Base",
     ),
     # and where no plan fits beside the input's shards of 16 tile-rows the route leaves the call to the native op.
     "native_3x3s2_512_64_32_b1_2x16": (
@@ -1245,6 +1261,7 @@ CACHE_CASES = [
     "resnet50_layer1_conv1_b16_model_native",  # LANES with parts of both banks' tiles
     # LANES at stride 2: the second call's sources and holders take their own nonce in their READY and PROGRESS words
     "resnet50_layer3_m1_downsample_b16_model",
+    "resnet50_layer3_m1_conv2_b16_model",  # and with a 3x3 window, where the input lies: its bands and home rows
 ]
 
 
@@ -1328,6 +1345,7 @@ REPEATED_CASES = [
     # LANES at stride 2: the READY and PROGRESS words, the export rows and the band of the call before lie where
     # this call's do
     "resnet50_layer3_m1_downsample_b16_model",
+    "resnet50_layer3_m1_conv2_b16_model",  # (a 3x3 window: the bands, the staging and the home rows too)
 ]
 
 
@@ -1465,6 +1483,8 @@ def test_output_shards_are_the_native_ops(device, name):
 
 # The LANES cases at stride 2: the plan's cores are the native op's shards of the output, whatever the input's are.
 LANES_STRIDED = (
+    "resnet50_layer2_m1_conv2_b16_model",
+    "resnet50_layer3_m1_conv2_b16_model",
     "resnet50_layer2_m1_downsample_b16_model",
     "resnet50_layer3_m1_downsample_b16_model",
     "lanes_s2_1x1_512_1024_28_b16_16x26",
@@ -1523,6 +1543,7 @@ THROUGH_WRITER_CASES = [
     "spans_4x4_16_64_26x51",  # (the merge gate's)
     "resnet50_layer3_conv2_full",  # several N groups: every cluster sends
     "resnet50_layer4_conv2_b16",
+    "base_3x3s2_512_256_16_b4",  # a 3x3 window at stride 2 on a tiled input
     "resnet50_layer3_downsample_lofi",  # (the merge gate's)
     "yolov8l_1x1_1280_512_20_height",
     "yolov8l_1x1_1280_512_40_height",
@@ -1581,6 +1602,7 @@ NATIVE_GRID_CASES = {
         **{**_model_input(416, cores=32, act_block_h_override=0), "reshard_if_not_optimal": True},
         **KEPT_RESIDUAL,
     ),
+    "strided_3x3": CASES["resnet50_layer2_m1_conv2_b16_model"][0],
     "strided_3x3_resharded": _resnet(
         28, 28, 256, 256, (3, 3), (2, 2), (1, 1), **{**_model_input(416, cores=32), "reshard_if_not_optimal": True}
     ),
@@ -2393,8 +2415,9 @@ def test_call_with_a_kept_weight_under_a_tensor_in_l1(device, expect_error, name
 # a channel's ones, exactly where the inputs are whole numbers above zero and the sum is 255 at most.
 
 # Every case of the LanesPlan (LANES_CASES: one stream and two lanes from one sender, with the spread and without, a
-# tiled input and a row-major one, at stride 1 and at stride 2 with a 1x1 window), and of every other design one case at
-# least in each of the forms its plan tells apart (EXPECTED_PLANS), the smaller calls of a form where it has several.
+# tiled input and a row-major one, at stride 1 and at stride 2 with a 1x1 window and with a 3x3 one), and of every other
+# design one case at least in each of the forms its plan tells apart (EXPECTED_PLANS), the smaller calls of a form
+# where it has several.
 EXACT_CASES = LANES_CASES + [
     # PADGRID with the row pass (a tiled input): one pass a NEO (STAIR), and in blocks two, two on a grid whose last
     # core is empty, and four; on the merge gate's device.
@@ -2809,6 +2832,19 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 28,
+        "window_in_place": False,
+    },
+    "base_3x3s2_512_256_16_b4": {
+        "design": "Plan",
+        "g_m": 2,
+        "g_n": 4,
+        "rounds_per_group": 1,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 32,
         "window_in_place": False,
     },
     "native_3x3s2_512_64_32_b1_2x16": {
@@ -3231,6 +3267,7 @@ EXPECTED_PLANS = {
         "rows": 13,
         "strided": True,
         "export_rows": 800,
+        "band_rows": 416,
         "mode": "one_stream",
         "groups": 2,
         "part_tiles": 4,
@@ -3253,6 +3290,7 @@ EXPECTED_PLANS = {
         "rows": 4,
         "strided": True,
         "export_rows": 224,
+        "band_rows": 128,
         "mode": "one_sender",
         "groups": 4,
         "part_tiles": 4,
@@ -3275,6 +3313,7 @@ EXPECTED_PLANS = {
         "rows": 4,
         "strided": True,
         "export_rows": 416,
+        "band_rows": 128,
         "mode": "one_sender",
         "groups": 4,
         "part_tiles": 4,
@@ -3465,6 +3504,31 @@ EXPECTED_PLANS = {
         "spread": False,
         "spread_groups": 0,
     },
+    "resnet50_layer2_m1_conv2_b16_model": {
+        "design": "LanesPlan",
+        "g_m": 31,
+        "g_n": 1,
+        "rounds_per_group": 13,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 1568,
+        "rows": 13,
+        "strided": True,
+        "local": True,
+        "cap_rows": 14,
+        "export_rows": 800,
+        "band_tiles": 60,
+        "mode": "one_stream",
+        "groups": 1,
+        "part_tiles": 4,
+        "part_banks": 2,
+        "store_tiles": 744,
+        "read_window": 5,
+        "send_window": 4,
+    },
     "resnet50_layer2_m1_conv3_b16_model": {
         "design": "LanesPlan",
         "g_m": 31,
@@ -3486,6 +3550,31 @@ EXPECTED_PLANS = {
         "send_window": 4,
         "spread": False,
         "spread_groups": 0,
+    },
+    "resnet50_layer3_m1_conv2_b16_model": {
+        "design": "LanesPlan",
+        "g_m": 25,
+        "g_n": 1,
+        "rounds_per_group": 4,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 416,
+        "rows": 4,
+        "strided": True,
+        "local": True,
+        "cap_rows": 4,
+        "export_rows": 224,
+        "band_tiles": 40,
+        "mode": "one_sender",
+        "groups": 1,
+        "part_tiles": 4,
+        "part_banks": 1,
+        "store_tiles": 1086,
+        "read_window": 6,
+        "send_window": 4,
     },
     "yolov8l_3x3_256_256_80": {
         "design": "PlanesPlan",
