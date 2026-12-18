@@ -12,7 +12,7 @@ Run started 2026-12-18T02:20:57Z, budget 60 h. Spec: [run_spec.json](run_spec.js
 | GDP | vs fp32 torch: decode 300 steps flat (state err max 2.8e-3), prefill T=128 y 6.0e-3, chunked == one-shot | ~15 us compute on the critical path after the projection (floor: a few us) | 8192: 12.45 ms/layer vs FPU floor 1.7 ms (recurrence op 65x its floor) |
 | MoE | router top-10 exact vs fp32 (16 seeds); experts routed rel 5.3e-3 | expert stage 1.1x its DRAM floor (stream at 498 GB/s) | 8192: 25.8 ms -> slot-sum kernel replaced; experts 7.1 ms vs 1.64 ms floor |
 | dense FFN (fused) | PCC 0.9998 vs bfp8 golden | 42.3 us vs 39.2 us DRAM floor (1.08x) | ttnn ops |
-| MQA (DSA) | in progress (sequence-sharded caches) | | |
+| MQA (DSA) | vs fp32 golden: prefill y PCC >= 0.9995, chunked == one-shot (caches bit-identical); decode 25 cases b1-b16, t<=9200: valid top-2048 (fp32 margin check), out PCC >= 0.99995 | 154 us/layer b1/4K, 160 b1/32K, 435 b1/1M, 340 b16/32K vs floors 1.3/3.2/70.7/51.2 us (phase chain) | 4K 10.4 ms, 32K 215 ms per layer vs FPU floors 0.41/4.1 ms (dense masked SDPA) |
 
 ## Choices (and why)
 - KV + DSA indexer caches sharded by sequence over the 4 chips (block 128, chip c holds rows [32c,32c+32) of each
