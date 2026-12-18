@@ -99,6 +99,7 @@ class Boundary:
         self.rotate_entry = False
         self.skip_diagnostics = False
         self.combine_pipeline = False
+        self.fused_gains = False
         self.stateful_x = False
         self.wave128 = False
         self.pull_rows = 1
@@ -227,6 +228,7 @@ class Boundary:
                 defines=([("NEMO_HELPER_DOWN", "1"), ("NEMO_PACK_STRIPES", "1")] if self.helper_down else [])
                 + stream_flags
                 + precision
+                + ([("NEMO_PROMPT_GAINS", "1")] if self.fused_gains else [])
                 + ([("NEMO_LAGGED_OUTPUT", "1")] if self.lagged_output else []),
                 config=config,
             ),

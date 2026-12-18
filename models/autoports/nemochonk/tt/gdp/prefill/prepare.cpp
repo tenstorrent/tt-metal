@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "common.hpp"
+#ifdef NEMO_CONV_SUM
+#include "../../kernels/four_sum.hpp"
+#endif
 namespace {
 constexpr uint32_t payload = 22, taps = 24, raw = 25, activations = 26, vectors = 27, control = 28;
 constexpr uint32_t secondary = 40;
@@ -27,10 +30,14 @@ ALWI void conv() {
         for (uint32_t i = 0; i < 4; ++i) {
             mul_tiles(raw, taps, t + i, i, i);
         }
+#ifdef NEMO_CONV_SUM
+        four_sum();
+#else
         add_binary_tile_init();
         add_binary_tile(0, 1, 0);
         add_binary_tile(2, 3, 2);
         add_binary_tile(0, 2, 0);
+#endif
         silu_tile_init();
         silu_tile(0);
         round_source(0);

@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -17,6 +18,27 @@ from .launch import interleave_options, options, sampling_options
 from .spec_sweep import intervals, memory, plan
 from .sweep import flags, make_prompt, run, step_counts
 
+# Keep both waves within the standard 2048-token scheduler slice.
+MIXED = (
+    [128] * 7 + [129] + [128] * 7 + [127],
+    [128, 129, 128, 130, 128, 131, 128, 132, 128, 133, 128, 134, 128, 135, 128, 64],
+)
+
+
+def crossed_rows(row):
+    """Count eligible rows only if a single group spanned at least one long row."""
+    if row.get("packed_groups") != 1 or row.get("packed_rows", 0) < 9:
+        return 0
+    if any(row["starts"]) or not all(row.get("final", [])):
+        return 0
+    lengths = row.get("ends", [])
+    if len(lengths) != len(row["starts"]) or len(lengths) != len(row.get("final", [])):
+        return 0
+    selected = [i for i, n in enumerate(lengths) if 4 < n <= 128]
+    if len(selected) != row["packed_rows"]:
+        return 0
+    return len(selected) if max(lengths[selected[0] : selected[-1] + 1]) > 128 else 0
+
 
 def groups(stats, offset):
     with stats.open() as stream:
@@ -24,30 +46,46 @@ def groups(stats, offset):
         rows = [r for r in map(json.loads, stream) if r["step"] == "prefill"]
     return dict(
         prompt_groups=[len(r["starts"]) for r in rows],
+        mixed_rows=max(map(crossed_rows, rows), default=0),
         packed_groups=sum(r.get("packed_groups", 0) for r in rows),
         eight_groups=sum(r.get("packed_groups") == 1 and 6 <= r.get("packed_rows", 0) <= 8 for r in rows),
         wide_groups=sum(r.get("packed_groups") == 1 and r.get("packed_rows", 0) >= 14 for r in rows),
     )
 
 
-def compare(base, args, ids, stats, seeded):
+def compare(base, args, ids, stats, seeded, *, lengths=None, control=None):
     users = 8 if args.pack_prefill == 8 else args.users
-    prompts = [make_prompt(ids, args.generate, 1, i) for i in range(users)]
+    mixed = lengths is not None
+    lengths = lengths if mixed else [args.generate] * users
+    assert len(lengths) == users
+    prompts = [make_prompt(ids, n, 1, i) for i, n in enumerate(lengths)]
+    short = sum(n <= 128 for n in lengths)
+    leader = 1 if short == 9 else 0
     barrier = Barrier(users, timeout=60)
 
     def ask(i, parallel=True):
         if parallel:
             barrier.wait()
+            # If the first wave fragmented, submit one request early and
+            # stagger the rest during its prefill. Preserve all ID checks.
+            if mixed and attempt and i != leader:
+                time.sleep(0.012 * attempt + 0.001 * i)
         policy = dict(temperature=1.0, top_p=1.0, min_p=0.005, seed=1731 + i) if seeded else GREEDY
         return complete(base, prompts[i], args.generate, args.timeout, **policy)
 
     start = stats.stat().st_size
-    serial = [ask(i, False) for i in range(users)]
+    # The original solo control used the same policy and per-index seed.
+    # Only reuse an identical input at that same index.
+    serial = [
+        control[1][i] if control is not None and control[0][i] == prompts[i] else ask(i, False) for i in range(users)
+    ]
     if groups(stats, start)["packed_groups"]:
         raise AssertionError("A single request used the packed path")
     # Arrival order is external. Verify every ID even when fragmentation
     # forces a fallback. Require a real large trace for each policy.
     name = "seeded" if seeded else "greedy"
+    if mixed:
+        name += f"-mixed-{short}"
     metric = {8: "eight_groups", 16: "wide_groups"}.get(args.pack_prefill)
     attempts = 3 if metric else 1
     for attempt in range(attempts):
@@ -56,6 +94,8 @@ def compare(base, args, ids, stats, seeded):
             concurrent = list(pool.map(ask, range(users)))
         counters = {**groups(stats, offset), **step_counts(stats, offset)}
         covered = metric is None or counters[metric]
+        if mixed:
+            covered = counters["mixed_rows"] >= min(short, 14)
         suffix = "" if covered else f"-fallback-{attempt}"
         Path(f"cold-{name}{suffix}.json").write_text(
             json.dumps(dict(prompts=prompts, serial=serial, concurrent=concurrent, **counters)) + "\n"
@@ -63,7 +103,7 @@ def compare(base, args, ids, stats, seeded):
         print("comparison", name, counters, flush=True)
         if bool(counters["packed_groups"]) != bool(args.pack_prefill):
             raise RuntimeError("Did not exercise the selected prefill mode")
-        if counters["host_steps"] or counters["computed_prompt_tokens"] != users * args.generate:
+        if counters["host_steps"] or counters["computed_prompt_tokens"] != sum(lengths):
             raise RuntimeError("Unexpected sampling or prompt fallback")
         if serial != concurrent:
             changes = [
@@ -74,7 +114,7 @@ def compare(base, args, ids, stats, seeded):
             ]
             raise AssertionError((name, "first token differences", changes[:4]))
         if covered:
-            return
+            return prompts, serial
     raise RuntimeError(f"No request wave reached the width-{args.pack_prefill} trace")
 
 
@@ -118,6 +158,10 @@ def main():
     args.prefill_4096 = resolved.prefill_4096
     args.coalesce_ms = resolved.coalesce_ms
     args.trace_bytes = resolved.trace_bytes
+    if args.pack_gdp and args.pack_mixed:
+        if args.chunk < max(map(sum, MIXED)):
+            p.error("Mixed HTTP validation needs --chunk 2048 or larger")
+        profile["mixed_prompt_lengths"] = MIXED
     profile["flags"] = flags(args)
     profile["coalesce_ms"] = args.coalesce_ms
     print(json.dumps(profile), flush=True)
@@ -140,7 +184,9 @@ def main():
             if row["preemptions"] or row["recomputed_prompt_tokens"] or row["host_steps"]:
                 raise RuntimeError("Unexpected preemption, prompt replay or host fallback")
         for seeded in (True, False):
-            compare(base, args, ids, stats, seeded)
+            control = compare(base, args, ids, stats, seeded)
+            for lengths in profile.get("mixed_prompt_lengths", ()):
+                compare(base, args, ids, stats, seeded, lengths=lengths, control=control)
         print("Serial and concurrent IDs agree for both policies", flush=True)
 
 

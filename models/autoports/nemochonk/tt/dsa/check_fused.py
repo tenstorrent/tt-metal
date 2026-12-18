@@ -19,7 +19,21 @@ from ..dispatch import DEFAULT_RING_KIB, worker_l1_size
 from ..mixer import Mixer
 from ..probe import traced_us
 from . import cache as kv_format
-from .check import extend, pack_cache, projections
+from .check import cache_rows, extend, pack_cache, projections, unpack_rows
+
+
+def checked_rows(host, expected, touched, packed):
+    """Verify all inactive and untouched bytes and retain the active writes for comparison."""
+    if packed:
+        assert host.dtype == torch.int32 and host.shape[1] == 272
+        host = cache_rows(host)
+    assert host.shape == expected.shape and host.dtype == expected.dtype
+    writes = host[touched].clone()
+    values = unpack_rows(writes) if packed else writes
+    assert torch.isfinite(values).all() and values.abs().amax(dim=1).gt(0).all()
+    host[touched] = 0
+    assert torch.equal(host.view(torch.int16), expected.view(torch.int16))
+    return writes.view(torch.int16)
 
 
 def run(mesh, args):
@@ -102,9 +116,14 @@ def run(mesh, args):
 
         reference = None
         cache_reference = None
-        if args.check_cache:
+        if args.check_cache or args.check_packed_cache:
             # Use the same synthetic extension across every schedule.
             poisoned = [shuffled(data).index_fill_(0, touched, 0) for data in (kv, ik)]
+            if args.check_packed_cache:
+                poisoned[0] = pack_cache(poisoned[0])
+                expected_rows = [cache_rows(poisoned[0]), poisoned[1]]
+            else:
+                expected_rows = poisoned
         for mode, tiled, schedule, projection, queue, histogram, probability in product(
             args.modes,
             indices,
@@ -124,7 +143,10 @@ def run(mesh, args):
             layer.stage.single_projection = projection
             layer.stage.batch_mode = schedule
             layer.stage.index_mode = mode
-            if args.check_cache:
+            if args.check_packed_cache:
+                assert args.compressed and not tiled
+                kv_pages, index_pages = (staged(a) for a in poisoned)
+            elif args.check_cache:
                 # A fresh allocation for each schedule prevents a previous
                 # program's writes from hiding a missing remote publication.
                 assert not (tiled or args.compressed)
@@ -186,17 +208,18 @@ def run(mesh, args):
             assert check("normalized", x, gold["attention_input"][row])
             if p < len(q):
                 assert check("update", update, gold["attention_output"][row[:active]])
-            if args.check_cache:
+            if args.check_cache or args.check_packed_cache:
                 published = []
-                for tensor, expected in zip((kv_pages, index_pages), poisoned):
+                for index, tensor in enumerate((kv_pages, index_pages)):
                     for chip in ttnn.get_device_tensors(tensor):
-                        host = ttnn.to_torch(chip)
-                        writes = host[touched[:active]].clone()
-                        assert torch.isfinite(writes).all() and writes.abs().amax(dim=1).gt(0).all()
-                        # Compare all untouched bytes, including inactive rows.
-                        host[touched[:active]] = 0
-                        assert torch.equal(host.view(torch.int16), expected.view(torch.int16))
-                        published.append(writes.view(torch.int16))
+                        published.append(
+                            checked_rows(
+                                ttnn.to_torch(chip),
+                                expected_rows[index],
+                                touched[:active],
+                                args.check_packed_cache and index == 0,
+                            )
+                        )
                 if cache_reference is None:
                     cache_reference = published
                 else:
@@ -278,10 +301,16 @@ def main():
     parser.add_argument("--histogram", nargs="+", type=int, choices=range(4), default=[Attention.histogram])
     parser.add_argument("--probability", type=int, nargs="+", choices=range(4), default=[Attention.probability])
     parser.add_argument("--inactive", type=int, default=0)
-    parser.add_argument("--check-cache", action="store_true")
+    cache_checks = parser.add_mutually_exclusive_group()
+    cache_checks.add_argument("--check-cache", action="store_true")
+    cache_checks.add_argument("--check-packed-cache", action="store_true")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
+    if args.check_cache and args.compressed:
+        parser.error("--check-cache requires BF16 KV, use --check-packed-cache with --compressed")
+    if args.check_packed_cache and not args.compressed:
+        parser.error("--check-packed-cache requires --compressed")
     if args.batch != 1 and any(args.probability):
         parser.error("Alternate probability distribution is B1 only")
     if args.batch != 1 and args.weight_queues != [f"{Attention.single_depth},{Attention.single_credits}"]:

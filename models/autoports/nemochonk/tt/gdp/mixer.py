@@ -757,6 +757,7 @@ class ProjectionPair:
                     )
                     edge.skip_diagnostics = streaming and bool(self.mode & (1 << 51))
                     edge.combine_pipeline = streaming and bool(self.mode & 1073741824)
+                    edge.fused_gains = streaming and bool(self.mode & (1 << 59))
                     edge.stateful_x = streaming and bool(self.mode & (1 << 37))
                     edge.wave128 = streaming and bool(self.mode & (1 << 38))
                     if streaming:
@@ -805,6 +806,7 @@ class ProjectionPair:
                 overlap_prepare=bool(self.mode & (1 << 32)),
                 reuse_tail=bool(self.mode & (1 << 33)),
                 batch_masks=direct and bool(self.mode & (1 << 57)),
+                conv_sum=direct and bool(self.mode & (1 << 58)),
                 grouped_state=bool(self.mode & (1 << 40)),
                 column_norm=bool(self.mode & (1 << 41)),
                 pipeline_scan=streaming and bool(self.mode & (1 << 44)),

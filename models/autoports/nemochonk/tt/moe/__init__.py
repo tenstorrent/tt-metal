@@ -325,7 +325,7 @@ class MoE:
         self.workers = [Workers(self.mesh, i, cores) for i, cores in enumerate(groups)]
 
     single_readers = 31
-    weight_vc = 0
+    weight_vc = 2 if BFP8_W1 else 0
     # Two RISCs each rank 256 expert scores for the standard W1.
     # The native W1 experiment uses a separately timed gate schedule.
     schedule = 103882759 if BFP8_W1 else 129040391 | (1 << 31)

@@ -2,6 +2,10 @@
 // Row-parallel variant of tt/kernels/wide_compute.cpp.
 #pragma once
 #include "../prefill/common.hpp"
+#ifdef NEMO_PROMPT_GAINS
+#include "../../kernels/four_sum.hpp"
+#include "../../kernels/residual_gains.hpp"
+#endif
 #ifdef EXACT_MIX
 #include "../../terminal/readout.hpp"
 #endif
@@ -107,10 +111,14 @@ ALWI void combine() {
         for (uint32_t j = 0; j < 4; ++j) {
             copy_tile(received, stride * j + t, j);
         }
+#ifdef NEMO_PROMPT_GAINS
+        four_sum();
+#else
         add_binary_tile_init();
         add_binary_tile(0, 1, 0);
         add_binary_tile(2, 3, 2);
         add_binary_tile(0, 2, 0);
+#endif
         if constexpr (routed) {
             copy_init(14);
             copy_tile(14, t, 1);
@@ -139,6 +147,37 @@ ALWI void combine() {
     cb_wait_front(update, 3);
     cb_wait_front(res, 9);
     cb_reserve_back(out, 9);
+#ifdef NEMO_PROMPT_GAINS
+#ifdef NEMO_ACCUM_UPDATE
+    pack_reconfig_data_format(out);
+#endif
+    for (uint32_t t = 0; t < 3; ++t) {
+        tile_regs_acquire();
+#ifdef NEMO_ACCUM_UPDATE
+        reconfig_data_format_srca(res);
+#endif
+        copy_init(res);
+        for (uint32_t j = 0; j < 3; ++j) {
+            copy_tile(res, j * 3 + t, j);
+        }
+        binop_with_scalar_tile_init();
+        for (uint32_t j = 0; j < 3; ++j) {
+            mul_unary_tile(j, get_arg_val<uint32_t>(j + 3));
+        }
+#ifdef NEMO_ACCUM_UPDATE
+        reconfig_data_format_srca(full);
+#endif
+        copy_init(full);
+        copy_tile(full, t, 3);
+        add_residual_gains();
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < 3; ++j) {
+            pack_tile<true>(j, out, j * 3 + t);
+        }
+        tile_regs_release();
+    }
+#else
     for (uint32_t j = 0; j < 3; ++j) {
         tile_regs_acquire();
 #ifdef NEMO_ACCUM_UPDATE
@@ -165,6 +204,7 @@ ALWI void combine() {
         }
         emit(out, 3);
     }
+#endif
     cb_push_back(out, 9);
     cb_pop_front(res, 9);
     cb_pop_front(update, 3);
