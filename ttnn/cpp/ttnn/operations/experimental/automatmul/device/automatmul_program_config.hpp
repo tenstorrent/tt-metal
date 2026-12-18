@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <tuple>
@@ -60,11 +61,13 @@ struct AutomatmulSparse {
     bool zero_fill = false;   // an expanded output: the inactive slots written as zeros
     uint32_t cap = 0;         // a compact output [1, nnz, M, N]: nnz slots, item j of group g at slot g + j G
     bool res = false;         // SPM: the resident activation (the in0 CB holds the row block; same-row items replay)
+    uint32_t in1_slots = 0;   // SPM2: the weight's read-ahead slots (plan_sparse; 0: sparse_in1_slots' default)
+    bool mc = false;          // SPM2: the activation multicast along each group's row segment (one reader per group)
 
-    static constexpr auto attribute_names =
-        std::forward_as_tuple("T", "E", "D0", "pages", "page_bytes", "k", "a_sparse", "zero_fill", "cap", "res");
+    static constexpr auto attribute_names = std::forward_as_tuple(
+        "T", "E", "D0", "pages", "page_bytes", "k", "a_sparse", "zero_fill", "cap", "res", "in1_slots", "mc");
     auto attribute_values() const {
-        return std::forward_as_tuple(T, E, D0, pages, page_bytes, k, a_sparse, zero_fill, cap, res);
+        return std::forward_as_tuple(T, E, D0, pages, page_bytes, k, a_sparse, zero_fill, cap, res, in1_slots, mc);
     }
 };
 // the scratch layout of kernels/amm_sparse.h build_list (build_sparse_program's CBs 6 / 7, cost2d::plan_sparse's L1):
@@ -75,6 +78,11 @@ inline uint32_t sparse_scratch_bytes(uint32_t pages, uint32_t page_bytes, uint32
     return (pages * sparse_stride(page_bytes) + T * (in1rw ? 6u : 4u) + 64 + 63) / 64 * 64;
 }
 inline uint32_t sparse_stride(const AutomatmulSparse& sp) { return sparse_stride(sp.page_bytes); }
+// SPM2: the in1 reader-writer's weight slots (amm_sp_in1rw.cpp keeps up to max(1, slots - 1) blocks in flight): 3 (one
+// block ahead), 1 when a core reads a single block. Deeper read-ahead (up to 15, AutomatmulSparse::in1_slots, debug
+// hook SP_FORCE) measured no gain on the decode cells it was meant for and up to +19 % on others (QB2 290513 vs 289656):
+// not the default.
+inline uint32_t sparse_in1_slots(uint32_t nblocks_total, uint32_t /*blk_tiles*/) { return nblocks_total <= 1 ? 1 : 3; }
 inline uint32_t sparse_scratch_bytes(const AutomatmulSparse& sp, bool in1rw) {
     return sparse_scratch_bytes(sp.pages, sp.page_bytes, sp.T, in1rw);
 }

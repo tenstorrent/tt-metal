@@ -8016,7 +8016,62 @@ DRAM-sharded output on QB2 / Galaxy geometry) clean fabric off and FABRIC_BIT=1;
   Five cells are above tt and stay on SPM2's list, not landed until <= tt on both: gemma4 decode gate_up and the QB2
   indexed gate_up, kolibri's indexed gate_up (decode, one column per core down K 2560-2816; the read-ahead depth was
   not it, QB2 290513), q36 decode B=8 and gemma4's dense prefill chunk on Galaxy (activation copies per column part:
-  an activation multicast is being built).
+  the multicast below).
+
+*SPM2 round 2: the weight read-ahead and the activation multicast.* (1) QB2 289656 / Galaxy 289675: gemma4's decode
+gate_up (b-sparse and indexed, 8 of 32 / 128 experts, K 2816, N 1408 bf8) and kolibri's (6 of 384, bf4) ran at 1.23-1.51
+of tt-metal. Both programs read one weight column per core down K. tt-metal keeps one 11-22 tile block in flight per
+core; amm_sp_in1rw kept two 4-5 tile blocks: 234 GB/s against tt's 332 GB/s on the same 33.7 MB. Little's law then
+puts the loaded round trip at ~1.6 us for both. The in1 reader-writer now issues blocks up to NSLOT - 1 ahead, whenever
+their slots are free. NSLOT = sparse_in1_slots, enough to keep Q_RD (48, the measured reads a reader keeps
+outstanding) requests in flight, between 3 and 15 (transaction ids). plan_sparse sizes it within the CB budget
+(AutomatmulSparse::in1_slots, at least the old 3). The price is unchanged: the model already priced the reader as
+streaming, and the deeper pipe makes that so. (2) Galaxy 289675: gemma4's dense prefill chunk (M 512, 32 experts, DRAM
+activation) was DRAM-bound by the activation copies, one per column part (s x 2.8 MB per item), at 1.016 of tt.
+AutomatmulSparse::mc multicasts the activation: each group's s column parts sit on one row segment (gx / s groups per
+row). The group's first core reads with mm2d_in0_sender (AMM_SPARSE without SKIP_MCAST: the row multicast, its
+link / prefetch rules unchanged). The other s - 1 run amm_sp_in0r.cpp: the same item list, tt-metal's receiver
+handshake, and the same replay rule for the resident activation. In plan_sparse it is a candidate for s > 1. Price: the
+activation's DRAM bytes / s; the sender's block max(read, loop + row multicast: C_LOOP0 + MC_COL_A + MC_COL_PKT per 16
+KB, measured). The audit is clean with the receivers (mask rows only); regular picks are unchanged.
+
+*SPM2 round 3 (Galaxy 290514, tree 8c2485a986c): the multicast and the forced-plan sweep.* Tests 73 / 73 (and under
+FABRIC_BIT=1), race clean on both NoCs (also FABRIC_BIT=1). The activation multicast takes gemma4's dense prefill chunk
+from 1.016 to 0.555 of tt; q36 prefill 0.355, glm down 0.695, glm gate_up 0.779. The decode cells' picks did not move
+(gemma4 decode gate_up 1.31, the QB2 indexed 1.50, kolibri 1.36, q36 decode B=8 1.12). The sweep (sp_sweep.py, debug
+hook SP_FORCE = pcn:G:ibw:res:mc:s1 over the five cells; 299 configs) shows that the resident activation is what those
+picks lacked: at the planner's own pcn / ibw, res 1 against res 0 runs gemma4 102.3 / 153.3 us, the indexed 102.3 /
+153.9, kolibri 43.1 / 63.4, q36 B=8 217 / 492. With an L1 activation, res does not change a single priced term (the
+in0 reads are not the bound), so the two price exactly the same and the tie kept the first candidate generated, res 0.
+plan_sparse now generates res 1 first, the measured preference at a tie (DESIGN 2.0 "Ties"); no price changes. Open:
+the sweep's faster configs are not the planner's picks (4 column parts x 8 groups: gemma4 93.5 us, the indexed 91.2,
+q36 B=8 176; 2 x 6 kolibri 35.2). In the model those differ from the picks by 0.01-1.4 % (all DRAM-bound at the same
+bytes), while the measured per-block time grows with ibw at res 0 (kolibri 43 / 63 / 97 / 112 us at ibw 2 / 5 / 10 /
+16): an in0 / in1 per-block mechanism the price lacks (to be measured: zone stamps on the in0 sender and the in1
+reader-writer).
+
+*SPM2 round 4 (QB2 exabox 290861, tree 81e5570cfb1 = res-first picks + the multicast, on origin 15ebc79cb88):* tests
+73 / 73, race clean on both NoCs (planted check counted). All 18 ABBA cells are at or below ttnn.sparse_matmul's best:
+gemma4 decode gate_up 0.830, the QB2 indexed 0.958, kolibri 0.922, q36 decode B=8 0.458, gemma4 dense prefill 0.474;
+the others 0.36-0.85. The QB2 sweep keeps the 4 x 8 class 2-20 % ahead of the picks: gemma4 93.5 us (pick 97.6), the
+indexed 91.3 (97.2), kolibri 34.9 (43.5), q36 B=8 174.7 (200.8).
+Zones (sp_zcap.py, pick vs forced 4 x 8 / 2 x 6), per K block. The pick (one weight column per core, 4-tile blocks,
+176 blocks a core) is bound by its in1 reader-writer's loop at ~650 cycles a block: SP_ISS 291 (73 a tile), the landing
+wait SP_RD 111, the slot wait 46, the rest the loop and the writes. The pack thread's per-block C_PACK is 363 (one
+L1-accumulated tile). The 4 x 8 programs' readers mostly wait for landings (SP_RD 464-712 a block): DRAM-bound.
+Pricing the reader's loop from these zones (73 a tile, 361 a block) does not reproduce the ranking: it moves the picks
+to larger blocks (ibw 8), which the sweeps measured slower (gemma4 Galaxy 115 against 102 us). The measured cost of a
+one-column core grows with the tiles it reads from one bank per block (Nt = 32: every tile of a column is in one bank;
+Nt = 44: in two). That points at the GDDR side: row activations serialised in one bank, invisible to the channel-rate
+DRAM term. Pricing it needs the controller's address map (the Rambus GDDR6 controller documents), not done. The picks
+stay res-first, and the price is unchanged.
+**Open (2026-12-18; a separate agent builds the GDDR bank-level model, which affects every DRAM price):** the 4 x 8 gap
+(2-20 % below the picks, all cells already <= tt) and the bank / row-serialisation hypothesis. Evidence, per sweep row:
+the most tiles a core reads from one bank within a K block (the interleaved page (e Kt + k) Nt + n sits in bank page mod
+8; scratchpad spm/res/bank_per_block.txt). Kolibri (Nt 32: a column in one bank), res 1, Galaxy, pcn 1: 2 / 5 / 10 / 16
+tiles a bank -> 39.5 / 43.1 / 63.2 / 71.9 us; pcn 4 -> 35.3 / 36.2 / 44.9 / 52.8. gemma4 decode (Nt 44: a column over
+two banks), pcn 1 / 2 / 4 at 2 tiles a bank: 102.3 / 96.0 / 93.5 us; at 6: 122.5 / 122.6 / 97.9. QB2 orders the same.
+Zones and sweeps: exabox out_290861 (prof_<label>, zcap.jsonl, sweep.jsonl) and out_290514 (sweep.jsonl).
 
 *tt-metal hang (SPM2, exabox 289366):* ttnn.sparse_matmul with indices and a's outer batches > 1 (e.g. a [1, 2, 32, K],
 3 ids) hangs: its in0 sender multicasts batchA x k batches, its compute loops num_active = k (sparse factory
