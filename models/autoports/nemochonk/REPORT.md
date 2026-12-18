@@ -1,4 +1,4 @@
-Current item: Split sparse selection over both reader processors and verify exact top-2048 behavior | Started 2026-12-18T09:48:03Z | Next: Qualify aligned long attention and check cached serving | B1 32768 decode DRAM utilization: 63.593% forward, 63.349% with sampling (seeded KV)
+Current item: Combine single-user GDP readout and residual reuse and bound expert prompt work | Started 2026-12-18T09:50:40Z | Next: Integrate selected long attention and measure 1M | B1 32768 decode DRAM utilization: 65.811% forward, 65.614% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1225,3 +1225,7 @@ Earlier CPU projections on reference hidden states estimated 0.000073 KL for the
 09:47 UTC. 1797587093, ca12c2cab1 exact all 18 finite and partial prompt checks. Shortcut finished in 602 µs but planner was 1584 vs 1610. L5/27 at 2048 rows 6793/6516→6809/6534, 128 rows 2005/1390→2009/1396. Retain previous defaults. Probe 24/48-tile releases of the input gather. Per block of 32 prompt rows, the 96-tile gather and matching HiFi4 math both have minima near 4.55 µs per worker. Perfect overlap over 64 blocks saves ≤291 µs per 2048 tokens assuming those rates. Two and four pieces trade reduced overlap against fewer barriers, with and without fetching ahead of the prior score write. Estimate 0.14 h.
 
 09:48 UTC. 1797587147, 1194b7075f aligned four-way multicast 21.63/34.09 µs per token (524288/1048064). Keep the delayed 16-way candidate for full million-token timing pending the fused aligned-cutoff validation. Verify this in integrated windows against prior IDs and values. Estimate 0.05 h. For standard context, current selection consumes 1.08 µs/token at C16384 and 1.55 at C32384. Test two-processor exact final selection after 87647985 CPU keys, including 32768 ties. Target 0.5–0.8 µs or 130–210 ms at 32K. Estimate 0.20 h.
+
+09:51 UTC. 1797587358 at 64b933eec9 combined 31 single-token readers, depth 12, W2 deferral and 149 KiB dispatch. Feedback 8.4980/8.8193 ms at 4096/32768, improving ~0.31 ms over 1797586867. At 4K the expert programs took 3.356 ms vs 3.590 in 1797585869 with the same routes. 1797587282 retaining wide residual mode 1 and 1797587293 GDP readout 3 separately had TP tail −1.07 and recurrence −3.24 µs. Bound further improvement on 32 blocks ~138 µs. Check combined, estimate 0.05 h.
+
+T2048 MoE took ~6.8 ms, active expert work ~4.5 ms with ~2.78 ms physical weight floor on the repeated short positions. Estimate 0.12 h to remeasure the ceilings by suppressing one part at a time. Invalid outputs for probe timings only.
