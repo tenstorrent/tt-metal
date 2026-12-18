@@ -157,6 +157,15 @@ def bfp8_roundtrip(w):
     return ttnn.to_torch(t).float()
 
 
+def keep_bits(w, k):
+    """Round w (bfp8-representable after) to k magnitude bits of a 7-bit bfp8 field per 16 elements along K."""
+    o, i = w.shape
+    g = w.reshape(o, i // 16, 16).double()
+    e = torch.floor(torch.log2(g.abs().amax(-1, keepdim=True).clamp_min(1e-300)))
+    q = 2.0 ** (e - 6) * 2 ** (7 - k)
+    return (torch.round(g / q) * q).reshape(o, i).float()
+
+
 def csr(x):
     return torch.relu(16 * torch.tanh(x / 16)) ** 2
 
@@ -223,6 +232,21 @@ def main():
     w1 = fp8_like(torch.randn(N1, K1) * K1 ** -0.5 * 4)
     w2 = fp8_like(torch.randn(3072, N1) * N1 ** -0.5 * 0.05)
     x = round_srcb(torch.randn(B, K1))
+    import os
+
+    # precision experiments: NCF_W_KEEP=k rounds every weight to k magnitude bits of its bfp8 field (relative to the
+    # 16-element block max); NCF_W2_EYE=1 makes w2 an identity on the first N1 outputs (y = the w1 output);
+    # NCF_X_RAW=1 feeds an unrounded bf16 activation
+    keep = int(os.environ.get("NCF_W_KEEP", "0"))
+    if keep:
+        w1, w2 = keep_bits(w1, keep), keep_bits(w2, keep)
+    if os.environ.get("NCF_W2_EYE"):
+        w2 = torch.zeros(3072, N1)
+        w2[:N1, :N1] = torch.eye(N1)
+    if os.environ.get("NCF_X_RAW"):
+        x = torch.randn(B, K1).bfloat16().float()
+    print(f"RES precision experiment keep={keep} w2_eye={bool(os.environ.get('NCF_W2_EYE'))} "
+          f"x_raw={bool(os.environ.get('NCF_X_RAW'))}", flush=True)
     E = int(sys.argv[3]) if len(sys.argv) > 3 else 0
     experts, e_sel = None, 0
     if E:
@@ -251,6 +275,10 @@ def main():
         print(f"RES B={B} pcc_vs_bfp8golden={pcc(y, yq):.6f} maxerr={float((y-yq).abs().max()):.4g} "
               f"pcc_vs_fp32={pcc(y, yf):.6f} maxerr={float((y-yf).abs().max()):.4g} |y|max={float(yf.abs().max()):.3g}",
               flush=True)
+        if os.environ.get("NCF_W2_EYE"):  # y[:, :N1] = round(csr(x w1)): per-matvec gain = sqrt(gain of csr)
+            hq = csr(xd @ w1d.T)
+            gh = gain(y[:, :N1], hq)
+            print(f"RES w1 matvec gain {gh ** 0.5:.5f} (csr output gain {gh:.5f})", flush=True)
         g, gf = gain(y, yq), gain(y, yf)
         ok = abs(g - 1) <= GAIN_TOL and abs(gf - 1) <= GAIN_TOL
         print(f"RES gain(ls) vs fp64 golden={g:.5f} vs fp64 model={gf:.5f} tol {GAIN_TOL} -> {'PASS' if ok else 'FAIL'}",

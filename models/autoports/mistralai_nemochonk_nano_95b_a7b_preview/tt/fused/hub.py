@@ -160,7 +160,7 @@ class Hub:
     """The HUB role of one sublayer program."""
 
     def __init__(self, prog, state: ResidualState, *, gamma=None, read_logits=None, write_logits=None,
-                 retention_logits=None, parity=0, head_write=False, tail_write=True, eps=1e-5, debug=0):
+                 retention_logits=None, parity=0, head_write=False, tail_write=True, eps=1e-5, debug=0, dump=False):
         """parity: this sublayer's; its partials land in z[parity] (z_slot_addr, zsem). The write consumes
         z[parity] (tail_write: this sublayer's update, at the end of this program) or z[1 - parity] (head_write:
         the previous sublayer's update, deferred to the head of this program and fused with the read; then
@@ -182,12 +182,25 @@ class Hub:
         self.cb_z = c("hub.z", hc, ttnn.float32, 4 * p.RT * p.F, tensor=state.z[self.zin])
         self.cb_gamma = c("hub.gamma", hc, ttnn.float32, p.RT * p.F)
         self.cb_a = c("hub.a", hc, ttnn.float32, p.RT * p.F)
-        self.cb_sq = c("hub.sq", hc, ttnn.float32, p.RT * p.F)
-        self.cb_part = c("hub.part", hc, ttnn.float32, p.RT)
-        self.cb_parts = c("hub.parts", hc, ttnn.float32, p.H * p.RT)
-        self.cb_j = c("hub.j", hc, ttnn.float32, 1)
-        self.cb_p = c("hub.p", hc, ttnn.float32, 1)
-        self.cb_rs = c("hub.rs", hc, ttnn.float32, p.RT)
+        # dump (tests): the statistics CBs sit on L1 tensors that the host reads after the run (self.dumps)
+        self.dumps = {}
+
+        def dc(name, pages):
+            t = None
+            if dump:
+                shard = ttnn.ShardSpec(crs(hc), [pages * 32, 32], ttnn.ShardOrientation.ROW_MAJOR)
+                mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
+                t = ttnn.allocate_tensor_on_device(ttnn.Shape([p.H * pages * 32, 32]), ttnn.float32,
+                                                   ttnn.ROW_MAJOR_LAYOUT, mesh, mc)
+                self.dumps[name] = (t, pages)
+            return c(f"hub.{name}", hc, ttnn.float32, pages, tensor=t)
+
+        self.cb_sq = dc("sq", p.RT * p.F)
+        self.cb_part = dc("part", p.RT)
+        self.cb_parts = dc("parts", p.H * p.RT)
+        self.cb_j = dc("j", 1)
+        self.cb_p = dc("p", 1)
+        self.cb_rs = dc("rs", p.RT)
         self.cb_act = c("hub.act", hc, ttnn.bfloat16, p.RT * p.F)
         self.s_parts = prog.sem("hub.parts", hc)
         self.gamma_t = gamma_tensor(mesh, p, gamma) if self.do_read else None

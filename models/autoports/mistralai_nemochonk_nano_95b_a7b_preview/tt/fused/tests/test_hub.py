@@ -49,7 +49,8 @@ def main():
         dbg = int(os.environ.get("NCF_HUB_DEBUG", "0"))
         prog = FusedProgram(mesh, "hub_test")
         hub = Hub(prog, state, gamma=gamma, read_logits=ql.tolist(), write_logits=wl.tolist(),
-                  retention_logits=rl.tolist(), parity=0, head_write=False, tail_write=True, debug=dbg)
+                  retention_logits=rl.tolist(), parity=0, head_write=False, tail_write=True, debug=dbg,
+                  dump=bool(os.environ.get('NCF_HUB_DUMP')))
         hub.zcount = [0] * p.H
         tb = tile_bytes(ttnn.bfloat16, p.R)
         sink_t = l1_tensor(mesh, sink, (p.RT * 96 * p.R, 32), ttnn.bfloat16)
@@ -88,6 +89,24 @@ def main():
         Xd = state.read_x(0)
         print(f"RES write pcc={pcc(Xd - X, Xw - X):.7f} max|err|={float((Xd - Xw).abs().max()):.4g}", flush=True)
         print(f"RES write row0 dev {Xd[0, 0, :4].tolist()} ref {Xw[0, 0, :4].tolist()}", flush=True)
+        if hub.dumps:
+            def faces(t):  # one 32x32 tile in face order -> [32, 32]
+                f = t.reshape(2, 2, 16, 16)
+                return torch.cat([torch.cat([f[0, 0], f[0, 1]], 1), torch.cat([f[1, 0], f[1, 1]], 1)], 0)
+
+            asq = to_rtiles(a, p.R, p.RT).reshape(p.RT, p.flat, 1024)
+            for name, (t, pages) in hub.dumps.items():
+                raw = ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float().reshape(p.H, pages, 1024)
+                for h in range(min(p.H, 2)):
+                    tl = faces(raw[h, 0])
+                    print(f"RES dump {name} hub{h} tile0 rows0-1 cols0-5 {tl[:2, :6].tolist()} "
+                          f"sum {float(tl.sum()):.5g} finite {bool(torch.isfinite(tl).all())}", flush=True)
+            for h in range(min(p.H, 2)):
+                sq0 = faces(asq[0, h * p.F] ** 2) if False else None
+                exp_rows = (asq[0, h * p.F:(h + 1) * p.F] ** 2)
+                fr = torch.stack([faces(t) for t in exp_rows])  # [F, 32, 32]
+                print(f"RES expect sq hub{h} tile0 rows0-1 cols0-5 {fr[0, :2, :6].tolist()} "
+                      f"part row sums (rows 0-3) {fr.sum(2).sum(0)[:4].tolist()}", flush=True)
         summarize_trace(prog, None)
     except Exception:
         traceback.print_exc()

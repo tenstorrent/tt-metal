@@ -34,8 +34,9 @@ Kernels read them through `ncf::ArgCursor{index, common}`. Fabric connections: `
 
 ## CBs, semaphores, addresses
 
-* `prog.cb(name, cores, dtype, pages, tile=(R, 32), tensor=None)` gives the next CB id (max 32: custom_mm and most
-  compute APIs take 0..31). A CB is one descriptor over its core set, so it has **one L1 address on all its cores**.
+* `prog.cb(name, cores, dtype, pages, tile=(R, 32), tensor=None)` gives the lowest CB id free on every core of the
+  set (max 32: custom_mm and most compute APIs take 0..31); roles on disjoint cores reuse ids. An explicit `cb_id`
+  that clashes on shared cores raises; `AliasCB.ids` (tt/gdp/role.py) count as taken. A CB is one descriptor over its core set, so it has **one L1 address on all its cores**.
   Tensor-backed CBs (`tensor=`) sit at the tensor's address (persistent state: residual streams, landings).
 * A landing buffer written by a multicast must exist on every core of the rectangle (put landings on the bounding
   box of the program's cores; `dense_ffn.py` does).
@@ -65,6 +66,19 @@ value in L1, for routed experts). BRISC per-core: per job `ndest` + `ndest` Dest
 The reader runs ahead across jobs (ring of `ring_blocks` blocks of `block_tiles` tiles, `max_inflight` reads in
 flight with transaction ids). Compute: `custom_mm` (LoFi, fp32 DEST, `rt * ct <= 4` tiles), epilogue (clamped
 squared ReLU in fp32 SFPU), `pack_block_contiguous` to the job's out CB.
+
+**Precision rule (every matvec input).** LoFi multiplies the top 1+6 mantissa bits of srcB (the activation; the
+weight is srcA, 1+4 bits: fp8 e4m3 / MXFP4 checkpoint values are exact). A bf16 activation has 1+7, so LoFi would
+truncate one bit toward zero and every output would shrink (gain 0.953-0.9935 measured); with no norm after w2 / wo
+/ up-proj / LM head that bias accumulates in the residual. So every *producer* of a matvec input rounds its fp32
+value to nearest at 1+6 bits before the bf16 pack (`kernels/sfpu_round.h` `round_srcb`, streamer epilogue bit
+`EPI_ROUND`, the hub's norm output, GDP `p`); host model `streamer.round_srcb`. Then LoFi is exact on both operands,
+with no extra FPU passes (HiFi3 would triple FPU cycles, above the DRAM time at B=16). Tests report the
+least-squares gain against an fp64 golden of the device-held inputs and against the fp32 model; both must be within
+`GAIN_TOL` = 1e-3 of 1.
+
+`Streamers.tile_map(job)` gives (bank, tile index) of every weight tile of a static job, for readers outside the
+streamers (prefill re-layout: one DRAM copy of the weights).
 
 ## Hub
 
@@ -100,3 +114,10 @@ hub waits `local entries + 3 x packets` and sums in fp32.
 `prog.enable_trace()` allocates an L1 buffer on every core (320 words: 64 per RISC); kernels call
 `tr.mark(event)`; `prog.read_trace()` returns `{chip: {(x, y): {risc: [(event, wall_clock)]}}}`. Event ids:
 streamer reader 0x1xx, writer 0x2xx (job), hub 0x1x/0x2x/0x3x, CCL 0x5x.
+
+## Device jobs
+
+`tools/snapjob.sh NAME TIMEOUT STALL -- cmd` (same arguments and `LANE` as `devjob.sh`) runs the job from a
+detached worktree of HEAD (`$SNAP`), so the tree can be edited while the job waits for the device: the JIT compiles
+kernels from the files on disk at run time, and an edit made while a job is queued changes what it runs.
+`KERNEL_DIR` is absolute (from `__file__`) for this reason.

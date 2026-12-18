@@ -143,6 +143,7 @@ class Streamers:
         self.jobs: list[Job] = []
         self.w_cb = prog.cb(f"{name}.ring", self.cores, wdtype, block_tiles * ring_blocks)
         self.weight_tensor = None
+        self.core_offset = None
 
     # ------------------------------------------------------------------ jobs
     def add_job(self, job: Job):
@@ -244,6 +245,35 @@ class Streamers:
         self.weight_tensor = ttnn.to_device(host, self.mesh, memory_config=mc)
         self.prog.io_tensors.append(self.weight_tensor)
         return self.weight_tensor
+
+    def tile_map(self, job_name):
+        """Where each weight tile of a static job lives, for readers outside the streamers (prefill re-layout):
+        int64 [N/32, K/32, 2] = (DRAM bank, tile index in the bank's shard); byte address in the bank =
+        weight_tensor.buffer_address() + tile index * tile_bytes(wdtype) (the same on every chip). Tile (n, k) holds
+        W[n*32:(n+1)*32, k*32:(k+1)*32] (transposed in the stream iff not self.transposed: see _core_stream_w)."""
+        import torch
+
+        if self.core_offset is None:
+            raise RuntimeError("build_weights first")
+        job = next(j for j in self.jobs if j.name == job_name)
+        if job.experts:
+            raise ValueError("expert jobs are addressed by expert index")
+        kt, nt, ct, kb = self._job_shape(job)
+        out = torch.zeros(nt * len(self.cores), kt, 2, dtype=torch.int64)
+        for ci, (b, c) in enumerate(self.placement):
+            base = self.core_offset[ci]
+            for j in self.jobs:
+                if j is job:
+                    break
+                base += self._job_tiles(j)
+            i = base
+            for g in range(nt // ct):
+                for kblk in range(kt // kb):
+                    for kk in range(kb):
+                        for cc in range(ct):
+                            out[ci * nt + g * ct + cc, kblk * kb + kk] = torch.tensor([b, i])
+                            i += 1
+        return out
 
     def weight_bytes_per_chip(self):
         """Bytes each chip streams per program (one expert per expert job)."""
