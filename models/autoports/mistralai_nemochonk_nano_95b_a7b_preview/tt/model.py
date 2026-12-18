@@ -28,12 +28,17 @@ PKG = __name__.rsplit(".", 1)[0]
 # while a repeat of the same length took 0.27 s (tests/prefill_lengths.py, job prefill_len). Buckets grow by <= 1.5x
 # below 1024 (weight-read bound there, padding is nearly free) and by <= 1.25x above; past 8192 (the served chunk
 # limit) multiples of 2048. Padding rows are masked out of the GDP state, and MQA writes only the real rows to its
-# caches; every per-token op ignores them. NEMOCHONK_PREFILL_BUCKETS=0: the old 32-row padding.
+# caches; every per-token op ignores them. Opt-in (NEMOCHONK_PREFILL_BUCKETS=1) until tests/prefill_lengths.py's
+# padded == unpadded check passes on device; default: the old 32-row padding.
 PREFILL_BUCKETS = (32, 64, 128, 256, 384, 512, 768, 1024, 1280, 1536, 2048, 2560, 3072, 4096, 5120, 6144, 8192)
 
 
+def buckets_on() -> bool:
+    return os.environ.get("NEMOCHONK_PREFILL_BUCKETS", "0") != "0"
+
+
 def prefill_pad(T: int) -> int:
-    if os.environ.get("NEMOCHONK_PREFILL_BUCKETS", "1") == "0":
+    if not buckets_on():
         return max(32, math.ceil(T / 32) * 32)
     for b in PREFILL_BUCKETS:
         if T <= b:

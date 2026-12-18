@@ -394,7 +394,9 @@ class NemoChonkForCausalLM:
     # ------------------------------------------------------------------ warmup / lifecycle
     def warmup_model_prefill(self, kv_cache=None, can_sample_on_device=None, enable_trace=False, **kwargs):
         # every prefill shape bucket up to the served chunk size (model.PREFILL_BUCKETS), so no request compiles
-        if os.environ.get("NEMOCHONK_WARM_PREFILL", "1") == "0" or self.gen.step is None:
+        from .model import buckets_on
+
+        if not buckets_on() or os.environ.get("NEMOCHONK_WARM_PREFILL", "1") == "0" or self.gen.step is None:
             _log("warmup prefill: skipped (compiled on first use)")
             return
         t = time.perf_counter()

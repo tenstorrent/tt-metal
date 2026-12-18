@@ -36,6 +36,35 @@ def main():
         pt = torch.arange(0, 320, dtype=torch.int32).reshape(1, -1)
         gen = torch.Generator().manual_seed(0)
         g.set_sampling(top_k=1, top_p=0.0, temperature=0.0, seed=0)
+        # padded == unpadded: the same prompt (and a continuation) with buckets on and off; last-position logits and
+        # 8 greedy decode tokens must agree (bucket padding is masked out, so only reduction-order noise may differ)
+        if os.environ.get("NEMOCHONK_PREFILL_BUCKETS", "0") != "0":
+            for c in ("1100", "300+1500"):
+                parts = [int(x) for x in c.split("+")]
+                ids = torch.randint(1000, 100000, (1, sum(parts)), generator=gen)
+                res = {}
+                for mode in ("0", "1"):
+                    os.environ["NEMOCHONK_PREFILL_BUCKETS"] = mode
+                    s = 0
+                    for j, p in enumerate(parts):
+                        g.prefill(ids, [s], [s + p], [0], pt, [j == len(parts) - 1])
+                        s += p
+                    lg = g.read_logits_rows([0])[0].float()
+                    first = int(lg.argmax())
+                    g.refresh_inputs(torch.tensor([first], dtype=torch.int32), torch.tensor([s], dtype=torch.int32),
+                                     pt[:, : g.W])
+                    toks = [first]
+                    for _ in range(7):
+                        g.decode(sample=True)
+                        toks.append(int(g._read0(g.tokens).flatten()[0]))
+                    res[mode] = (lg, toks)
+                os.environ["NEMOCHONK_PREFILL_BUCKETS"] = "1"
+                (l0, t0), (l1, t1) = res["0"], res["1"]
+                p0, p1 = torch.log_softmax(l0, -1), torch.log_softmax(l1, -1)
+                kl = float((p0.exp() * (p0 - p1)).sum())
+                ok = kl < 1e-3 and t0 == t1
+                print(f"RES padded==unpadded case {c}: KL {kl:.2e} top1 {int(l0.argmax())}/{int(l1.argmax())} "
+                      f"greedy {t0} vs {t1} {'PASS' if ok else 'FAIL'}", flush=True)
         for c in cases:
             parts = [int(x) for x in c.split("+")]
             n = sum(parts)
