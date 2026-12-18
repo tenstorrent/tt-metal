@@ -408,7 +408,7 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
   - Half sync: 4 tiles, so 1D/2D subblocks need h × w ≤ 4.
   [CAT CMP-11, CMP-12; B line 114, 615; K/compute.cpp line 6; M1 line 270-277]
   - Full sync serializes pack with math. [CP s5; RB s1]
-- **fp32 spill on 8-row tiles gives wrong results** (not root-caused), so th is forced to 16 when spilling. [CAT CMP-20; B shape5 line 603-604]
+- **8-row tiles spill and split K on 8-row tiles** (TINY, §2.71). The old note "fp32 spill on 8-row tiles gives wrong results, so th is forced to 16 when spilling" [CAT CMP-20] is superseded: the forced 16 built a 16-row program over an 8x32-tile input's pages, which was the wrong result.
 - **MVMUL:** 16 / 32 / 64 cycles per 32x32x32 pair at LoFi / HiFi2 / HiFi4 (= rows/8 × 4 faces × phases). [CAT CMP-2; HW line 33]
   - MVMUL works on 8 rows, so M=1 costs what M=8 costs. [CAT CMP-19]
 - **Unpack:** 128 B/cycle for bf16 and bf8, 64 for bf4. The old 64 B/c for bf16/bf8 is refuted. [CP s7; DM s10.7; TT s2]
@@ -12545,6 +12545,82 @@ tt-metal), tt-metal runs the same extra op itself, or "open" (tt-metal reads it 
   fuses it only with an explicit MatmulMultiCoreReuseProgramConfig; its default program adds it after, as automatmul),
   the L1S conversion route above M = 256 where no native 2D plan fits, and block-float outputs in 8x32 tiles.
   None of them has a call site in models/ (grep 2026-12-17).
+### 2.71 Tiny tiles run on their own tile height: 8-row spill and K split native, 8-row tiles to 128 rows (TINY, 2026-12-18)
+
+(Numbered at merge with tcheda/automatmul 5b552453350; take the next free number if it is taken.)
+
+- **The bug (release blocker, NAT5's diag3, QB2 291068).** 8x32-tile activations gave PCC 0.03-0.13 (bf16 too) on
+  forced BANDS plans: P1c1k2 at every M 8..32, K 1024-4096; P1c1k1 at K 4096, M 24 / 32. last_info showed tile_h 16 on
+  those calls.
+- **Root cause.** `bands::shape5` replaced a given 8-row tile height with 16 whenever the shape spilled its Dst
+  (m_r x the widest strip > 8 tiles) or split K. That was a Python-era workaround (§1.6, "fp32 spill on 8-row tiles
+  gives wrong results", CAT CMP-20, never root-caused) from the time the tile height was a view the planner chose
+  (`tile_h_for`), not the input's. Since NAT-4 the tile height passed in is the input's own: the program factory
+  called shape5 with tile_h 8 and built a 16-row program (1 KiB activation pages, 16-row CB tiles and output) over the
+  input's 512 B 8x32 pages. 16-row tiles were never changed. The 16-row half view of a 32-row input (half32) is a
+  real view (faces 0-1 of a 32-row tile are a contiguous 16x32 tile) and is unaffected.
+- **Exposure on the head (offline, the op's own planning entries plus the program's shape5 on the config the op passes;
+  harness scratchpad/tiny/h/tiny_scan.cpp).** The unforced walk (`Planner::plan`, `plan_bands`) skipped shapes whose
+  shape5 tile height differed from the input's, so no unforced pick was wrong: 0 of 41,472 tiny-tile calls (M 1..64,
+  th 8 / 16, K 256..8192, N 256..16384, 8 dtype / fidelity rows, il / prep, QB2 / Galaxy), 0 of the 1,328 calls of
+  the 830 sets, 0 of 1,672 unforced `amm.mlp` calls (the split pair). Wrong: 18,432 forced plan strings (all 8-row,
+  every k > 1 and every spilling k1) and 70 of 836 `amm.mlp(plan="fused")` calls (mlp_price / estimate5, then
+  bands_cfg(th) -> shape5). The same skip left 2,240 8-row calls (and 424 mlp halves) without a plan: refused.
+- **Fix.** shape5 keeps a given tile height (the promotion stays only for the offline call without one). Forced plan
+  strings check the tile height as the unforced walk does. `build_bands_program` refuses (TT_FATAL) a program whose
+  tile height is not the input's, except the 16-row half view of an interleaved 32-row input. No kernel changed: the
+  BANDS compute's spill path (packer L1 accumulation into fp32 partials, out-of-order pack, copy_tile back) and the
+  K-split partial exchange (cb_recv unpacked to Dst) run on 8-row tiles as they are: the BH LLK keeps 16-row face
+  slots in Dst for partial faces in all three (matmul's partial-face dest step, the A2D datacopy's 16 rows per face
+  with SrcA rows past the face zeroed, unpack-to-dest's ch1 Z stride of 16 rows), and the packer reads them back the
+  same way. Debug hook TINY_SPILL=16 rebuilds the old program (the reproduction), TINY_SPILL=refuse drops the
+  spilling 8-row shapes (A / B only).
+- **8-row tiles to 128 rows.** With spill and K split native, 8x32 activations take one BANDS band of up to 16 tile
+  rows (M <= 128, batches folded), as 16x32 tiles do up to 256 rows (planner TINY8_MAX_M, matmul_io's tile check);
+  before, M <= 32 of one batch only, the rest refused (no correct retile: §4 IO-4). Above 128 rows: refused (phase 2:
+  1D / 2D tiny-tile plans, NAT7).
+- **Picks.** The 830 sets do not move (both platforms; determinism and 551 accuracy unchanged; planning max 71 ms;
+  8-row picks <= 12 ms). In the tiny sweep 5,180 of 41,472 calls move, all 8-row: 2,240 formerly refused now native
+  (P1c3k1 1,538, P1c2k1 622, P1c1k1 68, P1c1k2 12), 2,940 to K-split / spill plans priced faster (P1c1k2 1,256,
+  k4 862, k8 528, k6 114, others 180); 16 / 32-row: 0. M 33..128 8-row: newly native.
+- **krn audit.** 830 sets: 0 exposed, fabric off and FABRIC_BIT=1, identical to the head. 384 tiny-tile cases (th 8 /
+  16, M 8..128, unforced and forced k1 / k2 / k4, DRAM / L1, QB2 / Galaxy): 0 exposed on the 288 programs that build
+  (the other 96 are forced strings the planner does not offer).
+- **Device.** Galaxy 291686 (bh-glx-110-a09u14, tree b6c2a996191) and QB2 291906 (qb2-120-p01t01, tree a7f8d242222 =
+  the fix + the fused MLP output fix below), one die each:
+  - test_automatmul_tiny.py: QB2 150 / 150; Galaxy 142 passed + 5 failed: two test bugs (a forced P1c1k4 the planner
+    does not offer) and the fused MLP below (fixed, QB2 green on it).
+  - Forced-plan sweep vs torch fp32 (tiny_sweep.py, 1,098 cells: plans None / P1c1k1 / c2 / c3 / k2 / k4 / c2k2 / k8 /
+    c3k2 at 8 rows, 2D / 1D / ROWS / P2 at 32, x th 8 / 16 / 32 x K 1024 / 4096 / 8192 x N 1024 / 4096 x M x dtype
+    rows bf16 / bf8 / bf4 activations, bf8 / bf16 / bf4 weights, bf16 / fp32 / bf8 / bf4 outputs): every bf16 / bf8 /
+    bf4 cell correct on its own tile height on both platforms (QB2: th 8 288 / 288, th 16 288 / 288, th 32 168 / 168;
+    worst PCC 0.99999 for bf16 / bf8 outputs, 0.984 for a bf4 output). 8-row plans run: k1 c1 / c2 / c3, k2 c1 / c2 /
+    c3 (more k by the ABBA picks). fp32 tiny-tile activations: wrong on the pre-NAT5 tree (its ttnn.typecast route,
+    NAT5's DESIGN 2.59), refused on the merged tree. TINY_SPILL=16: the planner and the factory guard refuse the old
+    16-row program (no wrong result can be built any more).
+  - Race (p_race.py, 100 k producer calls per case, both consumer NoCs, comparator check 1): QB2 tiny8_k2 (M 32, K = N
+    4096, P1c1k2), tiny8_spill (P1c1k1), tiny8_pick (M 24, 4096 x 8192 bf4, the planner's pick), bands: 0 bad words.
+  - Existing tests, both platforms: test_automatmul.py tiny / forced 8, l1s tiny 12, sparse tiny 19 (incl. th 1 / 2 /
+    4 / 8 / 16 at K 4096: the 2D batched program's fp32 partials on tiny tiles), act tiny 18, epi tiny 14, raw tiny 5,
+    mlp 17, io 626 passed / 1 skipped.
+  - ABBA (tiny_cmp.py, 8x32 activation, in-place DRAM weight; new = the unforced pick, old = the head's pick forced by
+    its plan string, tt = ttnn.matmul default + 1D mcast_in0 ibw 1-8; 73 Galaxy / 69 QB2 cells over every moved and new
+    class). new / old (QB2 | Galaxy, max and median): k2 1.001 / 0.898 | 0.993 / 0.834; k4 1.080 / 0.640 | 1.076 /
+    0.651; k5 0.590 / 0.507 | 0.589 / 0.507; k6 0.865 / 0.520 | 0.862 / 0.519; k8 0.963 / 0.613 | 0.963 / 0.608; k10
+    0.883 | 0.883; c2k1 1.003 / 0.998 | 1.018 / 0.994; c2k2 0.975 / 0.907 | 0.905 / 0.824. new / tt where tt runs (bf16
+    weights; tt-metal refuses block-float weights with in0 tiles below 16 rows on its mcast configs,
+    matmul_device_operation.cpp:213, #42927): moved classes 0.30-0.88; newly native M <= 32 0.78-0.98; 8-row M 33-128
+    0.30-0.95 except k1 one-band picks (below).
+  - **Open (price fixes, not correctness):** (a) K split at short K: M 9, K 512, N 256 bf8 k4 4.24 vs k1 3.92 us (+8 %,
+    both platforms; the partial exchange at Kt 16 under-priced); (b) P1c2k1 vs P1c3k1 at M 9, K 3072, N 11008 bf4
+    (+0.3 % QB2, +1.8 % Galaxy); (c) the newly native 8-row M 33-128 k1 one-band picks are over tt's 1D: 1.21 (Galaxy
+    M 40, 3072 x 4096) and 1.42 (QB2 M 56, 8192 x 2048) — tt's 1D mcast_in0 reads 8-row tiles at any M; automatmul's
+    1D / 2D take 32-row tiles only (NAT7 adds tiny tiles there), and BANDS takes one band for tiny tiles (P > 1
+    refused in shape5).
+- **The fused MLP's output tile (found by the device sweep, pre-existing).** automatmul_mlp created its output with a
+  32-row tile spec while phase B writes th-row tiles: 8-row fused calls came back garbled (PCC 0.25-0.70, Galaxy
+  291686, M 8 / 24 / 32) and 16-row ones were right only at M <= 16 (a 16x32 tile is the top half of a 32x32 one).
+  The output now takes the input's tile shape; both phases' tile heights are checked against it (QB2 291906: green).
 
 ### 2.60 The instruction cache: the layout effect measured and attributed; a prefetcher hook, off (ICACHE, 2026-12-17)
 

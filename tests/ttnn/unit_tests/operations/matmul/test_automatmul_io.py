@@ -228,11 +228,13 @@ def test_io_row_major_input(device, M, mc, idt):
 @pytest.mark.parametrize("tile, M, status", [((32, 32), 32, "native"), ((16, 32), 16, "native"), ((8, 32), 8, "native"),
                                              ((16, 32), 32, "native"), ((16, 32), 64, "native"),
                                              ((16, 32), 128, "native"), ((16, 32), 512, "converted"),
-                                             ((8, 32), 128, "refused"),
+                                             ((8, 32), 64, "native"), ((8, 32), 128, "native"),
+                                             ((8, 32), 256, "refused"),
                                              ((32, 16), 32, "refused")])
 def test_io_tiles(device, tile, M, status):
-    """8-row tiles are native at M <= 32, 16-row tiles up to 256 rows (NAT-4) (BANDS tiny-tile plans, one band). 16x32
-    tiles above are converted to 32x32 through row-major (to_layout x 2). 8x32 above M = 32 and tile widths other than 32 are refused: ttnn's device untilize
+    """8-row tiles are native up to 128 rows (TINY, DESIGN 2.71), 16-row tiles up to 256 rows (NAT-4) (BANDS tiny-tile
+    plans, one band). 16x32 tiles above are converted to 32x32 through row-major (to_layout x 2). 8x32 above 128 rows
+    and tile widths other than 32 are refused: ttnn's device untilize
     returns wrong data for those tiles (measured: to_layout(ROW_MAJOR) of an 8x32 / 32x16-tile tensor differs from
     its contents; fp_model/io/dbg_tiles.py)."""
     w_t, w = weight(device, K0, N0)
