@@ -38,7 +38,7 @@ def run_layer(mesh, cfg, layer, batches, ropes, iters=50):
         f"slots={W.nslot} units/worker={[len(p[0]) for p in W.plan]}",
         flush=True,
     )
-    rope = ropes["global" if glob else "sliding"]
+    kind = "global" if glob else "sliding"
     nkv = 1 if glob else 4
     for B in batches:
         th = tile_h(B)
@@ -66,6 +66,9 @@ def run_layer(mesh, cfg, layer, batches, ropes, iters=50):
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
         q_d, k_d, v_d = p1.qkv_out_tensors(mesh, B, 8, nkv, hd)
+        tiles = {kd: p1.rope_tiles_tensor(mesh, ropes[kd].shape[1], th) for kd in ("sliding", "global")}
+        p1.rope_prep(mesh, ropes, pos_d, tiles, B, th)
+        rope = tiles[kind]
         prog = p1.build_program(mesh, W, x_d, rope, pos_d, q_d, k_d, v_d, B, th)
         io = [x_d, rope, pos_d, q_d, k_d, v_d, W.w, W.gam(th)]
         ttnn.generic_op(io, prog)
@@ -105,7 +108,7 @@ def run_layer(mesh, cfg, layer, batches, ropes, iters=50):
             f"(floor@512: {nbytes/512e9*1e6:.1f} us)",
             flush=True,
         )
-        for t in (x_d, pos_d, q_d, k_d, v_d):
+        for t in (x_d, pos_d, q_d, k_d, v_d, *tiles.values()):
             ttnn.deallocate(t)
     ttnn.deallocate(W.w)
 

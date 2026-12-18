@@ -152,6 +152,76 @@ def rope_table(mesh, cos, sin):
     )
 
 
+ROPE_CORES = [(x, y) for y in range(6, 9) for x in range(8)]  # disjoint from lm_head.EMBED_CORES (rows 0-5)
+
+
+def rope_tiles_tensor(mesh, hd, th):
+    """Per-step rope tiles of one layer kind: hd/64 cos tiles then hd/64 sin tiles, each a [th, 32] fp32 tile in face
+    layout (row b = user b) stored as one row of a ROW_MAJOR DRAM tensor (page = one tile)."""
+    return ttnn.from_torch(
+        torch.zeros(hd // 32, th * 32, dtype=torch.float32),
+        dtype=ttnn.float32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+
+
+def rope_prep_parts(mesh, ropes, pos, tiles, batch, th, cb0=1):
+    """Kernel + circular buffers that fill tiles[kind] from the tables ropes[kind] at the users' positions, one tile
+    per core on ROPE_CORES (sliding 8 + global 16): built into the step's embedding program so it costs no program
+    of its own. Returns (kernels, cbs, io tensors)."""
+    t32 = th * 128
+    jobs = []
+    for kind in ("sliding", "global"):
+        rope, tl = ropes[kind], tiles[kind]
+        hd = rope.shape[1]
+        npair = hd // 64
+        for which in (0, 1):  # cos, sin
+            for j in range(npair):
+                jobs.append((rope, tl, hd * 4, which * npair + j, which * hd * 2 + j * 128))
+    cores = ROPE_CORES[: len(jobs)]
+    assert len(cores) == len(jobs)
+    cr = crs(cores)
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=t32,
+            core_ranges=cr,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=cb0, data_format=ttnn.float32, page_size=t32)],
+        ),
+        ttnn.CBDescriptor(
+            total_size=64,
+            core_ranges=cr,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=cb0 + 1, data_format=ttnn.uint32, page_size=64)],
+        ),
+    ]
+    rt = ttnn.RuntimeArgs()
+    for c, (rope, tl, row_bytes, page, off) in zip(cores, jobs):
+        rt[c[0]][c[1]] = [rope.buffer_address(), pos.buffer_address(), tl.buffer_address(), row_bytes, page, off]
+    ta = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
+    # both tables (and both tile tensors) are interleaved DRAM: their accessor args are the same
+    ct = [cb0, cb0 + 1, batch, th] + ta(ropes["sliding"]) + ta(pos) + ta(tiles["sliding"])
+    k = ttnn.KernelDescriptor(
+        kernel_source=f"{KDIR}/rope_prep.cpp",
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=cr,
+        compile_time_args=ct,
+        runtime_args=rt,
+        config=ttnn.DataMovementConfigDescriptor(
+            processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
+        ),
+    )
+    io = [ropes["sliding"], ropes["global"], pos, tiles["sliding"], tiles["global"]]
+    return [k], cbs, io
+
+
+def rope_prep(mesh, ropes, pos, tiles, batch, th):
+    """Standalone rope prep (tests): fills tiles from ropes at pos."""
+    ks, cbs, io = rope_prep_parts(mesh, ropes, pos, tiles, batch, th)
+    ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=ks, cbs=cbs, semaphores=[]))
+
+
 def user_cores(mesh, batch, start=0):
     """Cores of the height-sharded q/k/v: one user per core, row-major over the grid from core index `start`
     (each decode batch bucket owns its own range so their persistent L1 buffers stay small per core)."""

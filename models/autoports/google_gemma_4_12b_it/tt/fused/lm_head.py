@@ -37,8 +37,9 @@ def _ta(t):
 EMBED_CORES = [(x, y) for y in range(6) for x in range(10)]
 
 
-def build_embed_program(mesh, table, ids, xf, xb, B, th, cfg: Gemma4Config = None):
-    """table: raw bf16 embedding [V, H] row-major (load_embedding); scale sqrt(H) applied exactly in fp32."""
+def build_embed_program(mesh, table, ids, xf, xb, B, th, cfg: Gemma4Config = None, extra=None):
+    """table: raw bf16 embedding [V, H] row-major (load_embedding); scale sqrt(H) applied exactly in fp32.
+    extra: (kernels, cbs) on other cores to run in the same program (the step's rope prep)."""
     import math
 
     cfg = cfg or Gemma4Config()
@@ -71,7 +72,8 @@ def build_embed_program(mesh, table, ids, xf, xb, B, th, cfg: Gemma4Config = Non
             processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
         ),
     )
-    return ttnn.ProgramDescriptor(kernels=[k], cbs=cbs, semaphores=[])
+    ek, ecb = extra or ([], [])
+    return ttnn.ProgramDescriptor(kernels=[k, *ek], cbs=cbs + list(ecb), semaphores=[])
 
 
 def load_embedding(mesh, cache_root=CACHE_ROOT):

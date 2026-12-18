@@ -53,6 +53,7 @@ def main():
             ttnn.from_torch(pos.to(torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep),
             bk.pos,
         )
+        p1.rope_prep(mesh, ropes, bk.pos, bk.rope, B, th)
         for layer in layers:
             t0 = time.time()
             L = dm.DecodeLayer(mesh, cfg, layer)
@@ -116,7 +117,7 @@ def main():
                     dst,
                 )
             print(f"layer {layer}: setup {time.time()-t0:.0f}s", flush=True)
-            L.forward(bk, ropes[L.kind], ready, 0, kc, vc, pt)
+            L.forward(bk, ready, 0, kc, vc, pt)
             ttnn.synchronize_device(mesh)
             outs = [ttnn.to_torch(t).float().reshape(th, 3840)[:B] for t in ttnn.get_device_tensors(bk.xf[1])]
             same = (outs[0] - outs[1]).abs().max().item()
@@ -140,7 +141,7 @@ def main():
             # timing of the layer (traced)
             tid = ttnn.begin_trace_capture(mesh, cq_id=0)
             for _ in range(20):
-                L.forward(bk, ropes[L.kind], ready, 0, kc, vc, pt)
+                L.forward(bk, ready, 0, kc, vc, pt)
             ttnn.end_trace_capture(mesh, tid, cq_id=0)
             ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
             t1 = time.perf_counter()

@@ -48,6 +48,7 @@ class Bucket:
     qkv: dict  # "sliding"/"global" -> (q, k, v) sharded
     attn: dict  # "sliding"/"global" -> concat-heads output [1, 1, B, 8*hd] (fixed buffer read by P4)
     pos: ttnn.Tensor  # int32 [B]
+    rope: dict  # "sliding"/"global" -> this step's rope tiles at pos (pre_attn.rope_tiles_tensor), read by P1
 
 
 BUCKET_START = {
@@ -78,7 +79,11 @@ def make_bucket(mesh, cfg: Gemma4Config, B, th):
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
     )
-    return Bucket(B, th, xf, xb, qkv, attn, pos)
+    rope = {
+        "sliding": p1.rope_tiles_tensor(mesh, cfg.s_head_dim, th),
+        "global": p1.rope_tiles_tensor(mesh, cfg.g_head_dim, th),
+    }
+    return Bucket(B, th, xf, xb, qkv, attn, pos, rope)
 
 
 FUSED_ATTN = os.environ.get("GEMMA4_FUSED_ATTN", "1") == "1"  # P2 (fused/attn.py); 0: stock SDPA + concat ops
@@ -143,12 +148,13 @@ class DecodeLayer:
         self.progs = {}
         self.p2 = {}
 
-    def build(self, bk: Bucket, rope, ready_sem, parity):
+    def build(self, bk: Bucket, ready_sem, parity):
         """Programs for this layer in bucket bk; reads x[parity], writes x[1 - parity]."""
         key = (bk.B, bk.th, parity)
         if key in self.progs:
             return self.progs[key]
         q, k, v = bk.qkv[self.kind]
+        rope = bk.rope[self.kind]
         pr1 = p1.build_program(self.mesh, self.pre, bk.xb[parity], rope, bk.pos, q, k, v, bk.B, bk.th)
         io1 = [bk.xb[parity], rope, bk.pos, q, k, v, self.pre.w, self.pre.gam(bk.th)]
         attn = bk.attn[self.kind]
@@ -201,8 +207,9 @@ class DecodeLayer:
             self.p2[key] = hit
         return hit
 
-    def forward(self, bk: Bucket, rope, ready_sem, parity, k_cache, v_cache, page_table):
-        pr1, io1, pr4, io4 = self.build(bk, rope, ready_sem, parity)
+    def forward(self, bk: Bucket, ready_sem, parity, k_cache, v_cache, page_table):
+        """bk.rope must hold this step's rope tiles (the step's embedding program, or p1.rope_prep)."""
+        pr1, io1, pr4, io4 = self.build(bk, ready_sem, parity)
         q, k, v = bk.qkv[self.kind]
         ttnn.generic_op(io1, pr1)
         if "upd" not in ABLATE and not (FUSED_ATTN and P2_KVUPD and "sdpa" not in ABLATE):
@@ -303,8 +310,12 @@ class DecodeModel:
             )
             bk.logits = lm.logits_tensor(self.mesh, self.cfg)
             bk.cand = lm.candidate_tensors(self.mesh, B)
-            bk.p_embed = lm.build_embed_program(self.mesh, self.table, bk.tok, bk.xf[0], bk.xb[0], B, th)
-            bk.io_embed = [bk.tok, self.table, bk.xf[0], bk.xb[0]]
+            # the embedding program also builds this step's rope tiles for every layer's P1
+            rk, rcb, rio = p1.rope_prep_parts(self.mesh, self.ropes, bk.pos, bk.rope, B, th)
+            bk.p_embed = lm.build_embed_program(
+                self.mesh, self.table, bk.tok, bk.xf[0], bk.xb[0], B, th, extra=(rk, rcb)
+            )
+            bk.io_embed = [bk.tok, self.table, *rio, bk.xf[0], bk.xb[0]]
             par = len(self.layer_ids) % 2
             bk.p_lm = lm.build_lm_program(self.mesh, self.lm, bk.xb[par], bk.logits, bk.cand, th, self.cfg)
             bk.io_lm = [bk.xb[par], self.lm.w, bk.logits, bk.cand[0], bk.cand[1]]
@@ -369,7 +380,7 @@ class DecodeModel:
     def layers_forward(self, bk, cache, tables):
         for j, L in enumerate(self.layers):
             lc = cache.layer(L.i)
-            L.forward(bk, self.ropes[L.kind], self.ready, j % 2, lc.k, lc.v, tables[lc.group])
+            L.forward(bk, self.ready, j % 2, lc.k, lc.v, tables[lc.group])
 
     def step(self, bk, cache, tables, sample=True):
         """tables: group id -> device page table [B, n] int32. Leaves the next tokens in bk.tok, pos advanced."""
