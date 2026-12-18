@@ -6,6 +6,9 @@
 #include "api/dataflow/dataflow_api.h"
 
 constexpr uint32_t CB_IN1 = 1;
+constexpr uint32_t CB_XS = 2;  // sender only: activation staging, multicast from here by pmm_in0.cpp
+constexpr uint32_t MB = get_named_compile_time_arg_val("mb");
+constexpr uint32_t KT = get_named_compile_time_arg_val("kt");
 constexpr uint32_t BW = get_named_compile_time_arg_val("bw");
 constexpr uint32_t NKB = get_named_compile_time_arg_val("nkb");
 constexpr uint32_t NMB = get_named_compile_time_arg_val("nmb");
@@ -18,9 +21,25 @@ void kernel_main() {
     const uint32_t bank = get_arg_val<uint32_t>(0);
     const uint32_t j0 = get_arg_val<uint32_t>(1);
     const uint32_t nvalid = get_arg_val<uint32_t>(2);
+    const uint32_t is_sender = get_arg_val<uint32_t>(3);
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(1);
+    const InterleavedAddrGen<true> xg = {.bank_base_address = x_addr, .page_size = 2048};
     const uint32_t run = nvalid * WTB;
     for (uint32_t mb = 0; mb < NMB; ++mb) {
         for (uint32_t kb = 0; kb < NKB; ++kb) {
+            if (is_sender) {
+                cb_reserve_back(CB_XS, MB * BW);
+                uint32_t dst = get_write_ptr(CB_XS);
+                for (uint32_t r = 0; r < MB; ++r) {
+                    const uint32_t page0 = (mb * MB + r) * KT + kb * BW;
+                    for (uint32_t c = 0; c < BW; ++c) {
+                        noc_async_read_tile(page0 + c, xg, dst);
+                        dst += 2048;
+                    }
+                }
+                noc_async_read_barrier();
+                cb_push_back(CB_XS, MB * BW);
+            }
             cb_reserve_back(CB_IN1, BW * PN);
             uint32_t l1 = get_write_ptr(CB_IN1);
             if (run) {

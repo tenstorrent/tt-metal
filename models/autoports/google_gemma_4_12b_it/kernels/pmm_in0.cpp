@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Prefill matmul, activation multicast and output writer. One sender core reads each [MB x BW] activation block
-// (bf16 tiles, row-major) from DRAM and multicasts it to every core of the grid rectangle, into the same CB_IN0 slot
+// Prefill matmul, activation multicast and output writer. The sender core's weight reader (pmm_in1.cpp) stages each
+// [MB x BW] activation block (bf16 tiles, row-major) in CB_XS; this kernel multicasts it (loopback) to every core of
+// the grid rectangle, into the same CB_IN0 slot
 // (all cores walk CB_IN0 identically). After each M block the core writes its output tiles: compute pushes them in
 // subblock order (SH x SW subblocks, row-major over the [MB x PN] block); tile (r, j) goes to row m0 + r, column
 // n = bank + 8 * (j0 + j), only for j < nvalid.
@@ -8,6 +9,7 @@
 
 constexpr uint32_t CB_IN0 = 0;
 constexpr uint32_t CB_OUT = 4;
+constexpr uint32_t CB_XS = 2;
 constexpr uint32_t MB = get_named_compile_time_arg_val("mb");
 constexpr uint32_t BW = get_named_compile_time_arg_val("bw");
 constexpr uint32_t NKB = get_named_compile_time_arg_val("nkb");
@@ -36,7 +38,6 @@ void kernel_main() {
     const uint32_t j0 = get_arg_val<uint32_t>(a++);
     const uint32_t nvalid = get_arg_val<uint32_t>(a++);
 
-    const InterleavedAddrGen<true> xg = {.bank_base_address = x_addr, .page_size = ATB};
     const InterleavedAddrGen<true> og = {.bank_base_address = out_addr, .page_size = ATB};
     const uint32_t ready_addr = get_semaphore(0);
     const uint32_t valid_addr = get_semaphore(1);
@@ -51,23 +52,19 @@ void kernel_main() {
             cb_reserve_back(CB_IN0, BLK);
             const uint32_t l1 = get_write_ptr(CB_IN0);
             if (is_sender) {
-                uint32_t dst = l1;
-                for (uint32_t r = 0; r < MB; ++r) {
-                    const uint32_t page0 = (mb * MB + r) * KT + kb * BW;
-                    for (uint32_t c = 0; c < BW; ++c) {
-                        noc_async_read_tile(page0 + c, xg, dst);
-                        dst += ATB;
-                    }
-                }
-                noc_async_read_barrier();
+                cb_wait_front(CB_XS, BLK);
+                const uint32_t src = get_read_ptr(CB_XS);
                 if constexpr (NDESTS > 0) {
                     noc_semaphore_wait(ready, NDESTS);
                     noc_semaphore_set(ready, 0);
-                    noc_async_write_multicast(l1, mc_data_base | l1, BLK * ATB, NDESTS, true);
+                }
+                noc_async_write_multicast_loopback_src(src, mc_data_base | l1, BLK * ATB, NDESTS + 1, true);
+                if constexpr (NDESTS > 0) {
                     *valid = 1;
                     noc_semaphore_set_multicast(valid_addr, mc_valid, NDESTS);
-                    noc_async_write_barrier();
                 }
+                noc_async_write_barrier();
+                cb_pop_front(CB_XS, BLK);
             } else {
                 noc_semaphore_set(valid, 0);
                 noc_semaphore_inc(sender_ready, 1);

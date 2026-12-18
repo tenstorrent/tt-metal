@@ -26,7 +26,7 @@ def _sub(n, cap):
 
 
 class PrefillMatmul:
-    def __init__(self, dev, fidelity=ttnn.MathFidelity.HiFi2, bw=8, max_mb=16, in1_blocks=3):
+    def __init__(self, dev, fidelity=ttnn.MathFidelity.HiFi2, bw=8, max_mb=8, in1_blocks=3):
         self.dev = dev
         g = dev.compute_with_storage_grid_size()
         self.gx, self.gy = g.x, g.y
@@ -85,9 +85,9 @@ class PrefillMatmul:
         for c, (b, j0, nv) in zip(self.cores, assign):
             is_sender = 1 if (c.x, c.y) == self.sender else 0
             rt0[c.x][c.y] = [is_sender, sx, sy, x0, y0, x1, y1, b, j0, nv]
-            rt1[c.x][c.y] = [b, j0, nv]
+            rt1[c.x][c.y] = [b, j0, nv, is_sender]
         named0 = dict(mb=mb, bw=bw, nkb=nkb, nmb=nmb, kt=Kt, nt=Nt, pn=pn, sh=sh, sw=sw, n_dests=ncores - 1)
-        named1 = dict(bw=bw, nkb=nkb, nmb=nmb, pn=pn, per_bank=Nt // 8, w_tile_bytes=WTB)
+        named1 = dict(bw=bw, nkb=nkb, nmb=nmb, pn=pn, per_bank=Nt // 8, w_tile_bytes=WTB, mb=mb, kt=Kt)
         k0 = ttnn.KernelDescriptor(
             kernel_source=os.path.join(KDIR, "pmm_in0.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -103,7 +103,7 @@ class PrefillMatmul:
             core_ranges=crs,
             named_compile_time_args=list(named1.items()),
             runtime_args=rt1,
-            common_runtime_args=[0],
+            common_runtime_args=[0, 0],
             config=ttnn.DataMovementConfigDescriptor(
                 processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1 if self.in1_noc1 else ttnn.NOC.NOC_0
             ),
@@ -164,6 +164,7 @@ class PrefillMatmul:
         cbs = [
             cb(0, 2 * mb * bw, ttnn.bfloat16, ATB),
             cb(1, self.in1_blocks * bw * pn, ttnn.bfloat8_b, WTB),
+            cb(2, 2 * mb * bw, ttnn.bfloat16, ATB),
             cb(4, mb * pn, ttnn.bfloat16, ATB),
             cb(5, mb * pn, ttnn.float32, FTB),
         ]
@@ -183,6 +184,6 @@ class PrefillMatmul:
                 ttnn.Shape([1, 1, M, N]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.dev, ttnn.DRAM_MEMORY_CONFIG
             )
         k0.common_runtime_args = [x.buffer_address(), out.buffer_address()]
-        k1.common_runtime_args = [w.buffer_address()]
+        k1.common_runtime_args = [w.buffer_address(), x.buffer_address()]
         pd = ttnn.ProgramDescriptor(kernels=[k0, k1, kc], cbs=cbs, semaphores=sems)
         return ttnn.generic_op([x, w, out], pd)
