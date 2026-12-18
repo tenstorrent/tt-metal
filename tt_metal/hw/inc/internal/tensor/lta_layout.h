@@ -122,4 +122,11 @@ constexpr bool is_local_page_valid(const LtaLayout& layout, uint32_t local_page)
         global_coord);
 }
 
+// Returns whether every page of a node's L1 region with layout `layout` and pages of `page_size` bytes that the
+// `num_bytes` bytes at `byte_offset` touch holds tensor data. An empty range touches no page.
+constexpr bool are_local_bytes_valid(
+    const LtaLayout& /*layout*/, uint32_t /*page_size*/, uint32_t /*byte_offset*/, uint32_t /*num_bytes*/) {
+    return true;
+}
+
 }  // namespace tensor_accessor

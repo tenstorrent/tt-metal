@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// JIT-compile tests for tensor_accessor::is_local_page_valid, the device rule for which pages of a node's L1 region
-// hold tensor data, and for is_access_valid, the kernel query of that rule. Each kernel checks with static_assert,
-// so a wrong answer fails the compile (mock Wormhole or Blackhole).
+// JIT-compile tests for tensor_accessor::is_local_page_valid and are_local_bytes_valid, the device rules for which
+// pages of a node's L1 region hold tensor data, and for is_access_valid, the kernel query of that rule. Each kernel
+// checks with static_assert, so a wrong answer fails the compile (mock Wormhole or Blackhole).
 
 #include <gtest/gtest.h>
 #include <string>
@@ -163,6 +163,36 @@ TEST_F(ProgramSpecTestGen1, CPU_OnlyTheFirstValidPagesOfAnInterleavedBankAreVali
     EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
 }
 
+// 3 x 3 pages of 16 bytes in shards of 2 x 2 pages on 4 banks: bank 1 holds shard (0, 1), whose local pages {0, 2}
+// hold data and {1, 3} are padding. A byte range passes only when every page it touches holds data.
+constexpr const char* kByteRangeSource = R"(
+#include "internal/tensor/lta_layout.h"
+using namespace tensor_accessor;
+constexpr ShardGeometry kGeometry = make_shard_geometry(
+    {.rank = 2, .num_banks = 4, .tensor_shape_in_pages = {3, 3}, .shard_shape_in_pages = {2, 2}});
+constexpr LtaLayout kLayout = make_sharded_lta_layout(kGeometry, /*bank_index=*/1);
+static_assert(are_local_bytes_valid(kLayout, 16, /*byte_offset=*/0, /*num_bytes=*/16));
+static_assert(!are_local_bytes_valid(kLayout, 16, /*byte_offset=*/0, /*num_bytes=*/17));
+static_assert(are_local_bytes_valid(kLayout, 16, /*byte_offset=*/36, /*num_bytes=*/12));
+static_assert(!are_local_bytes_valid(kLayout, 16, /*byte_offset=*/16, /*num_bytes=*/1));
+static_assert(!are_local_bytes_valid(kLayout, 16, /*byte_offset=*/0, /*num_bytes=*/48));
+static_assert(!are_local_bytes_valid(kLayout, 16, /*byte_offset=*/64, /*num_bytes=*/1));
+static_assert(are_local_bytes_valid(kLayout, 16, /*byte_offset=*/16, /*num_bytes=*/0));
+static_assert(are_local_bytes_valid(kLayout, 16, /*byte_offset=*/1000, /*num_bytes=*/0));
+static_assert(!are_local_bytes_valid(kLayout, 16, /*byte_offset=*/0xFFFFFFF0u, /*num_bytes=*/32));
+constexpr LtaLayout kInterleaved = make_interleaved_lta_layout(/*num_valid_pages=*/2);
+static_assert(are_local_bytes_valid(kInterleaved, 16, /*byte_offset=*/8, /*num_bytes=*/24));
+static_assert(!are_local_bytes_valid(kInterleaved, 16, /*byte_offset=*/8, /*num_bytes=*/25));
+void kernel_main() {}
+)";
+
+TEST_F(ProgramSpecTestGen1, CPU_AByteRangeIsValidOnlyWhenEveryPageItTouchesHoldsData) {
+    // A byte range is valid when every page it touches holds data; an empty range touches no page.
+    Program program(*mesh_device_, MakeOneDMKernelProgramSpec(kByteRangeSource));
+
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
+}
+
 // Test helper (not a public API): a ProgramSpec that runs `kernel` in LLK debug mode on node (0, 0), with a sharded
 // TensorParameter "t" bound as "t".
 ProgramSpec MakeLlkDebugProgramSpecBindingT(KernelSpec kernel) {
@@ -185,6 +215,33 @@ TEST_F(ProgramSpecTestGen1, CPU_ElementAccessCompilesInLlkDebugMode) {
 void kernel_main() {
     LocalTensorAccessor<uint32_t> t(tensor::t);
     t[0] = t[1];
+}
+)"};
+    Program program(*mesh_device_, MakeLlkDebugProgramSpecBindingT(kernel));
+
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
+}
+
+TEST_F(ProgramSpecTestGen1, CPU_ScopedLockAndNocTransfersCompileInLlkDebugMode) {
+    // A DM kernel in LLK debug mode compiles a scoped lock on a sharded LocalTensorAccessor and NoC transfers to and
+    // from it, with the page check.
+    KernelSpec kernel = MakeMinimalGen1DMKernel("dm");
+    kernel.source = KernelSpec::SourceCode{R"(
+#include "api/core_local_mem.h"
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/tensor/local_tensor_accessor.h"
+#include "api/tensor/noc_traits.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> t(tensor::t);
+    {
+        auto lock = t.scoped_lock(0, 2);
+    }
+    Noc noc;
+    noc.async_read(t, t, 64, {.offset_bytes = 0}, {.offset_bytes = 64});
+    noc.async_read_barrier();
+    noc.async_write(t, t, 64, {.offset_bytes = 64}, {.offset_bytes = 0});
+    noc.async_write_barrier();
 }
 )"};
     Program program(*mesh_device_, MakeLlkDebugProgramSpecBindingT(kernel));

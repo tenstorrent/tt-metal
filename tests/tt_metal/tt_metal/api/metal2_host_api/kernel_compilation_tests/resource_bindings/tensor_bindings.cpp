@@ -6,6 +6,8 @@
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
+#include <exception>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -20,6 +22,7 @@ namespace tt::tt_metal::experimental {
 namespace {
 
 using test_helpers::BindTensorParameterToKernel;
+using test_helpers::MakeMinimalGen1ComputeKernel;
 using test_helpers::MakeMinimalGen1DMKernel;
 using test_helpers::MakeMinimalGen1ValidProgramSpec;
 using test_helpers::MakeMinimalTensorParameter;
@@ -263,6 +266,81 @@ void kernel_main() {
 
     Program program(*mesh_device_, spec);
     EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+}
+
+// Locks and accesses elements of a LocalTensorAccessor built from binding "local".
+constexpr const char* kLocalTensorAccessorBoundsCheckedAccessSource = R"(
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> local(tensor::local);
+    auto lock = local.scoped_lock(0, 2);
+    local[0] = local[1];
+}
+)";
+
+TEST_F(ProgramSpecTestGen1, CPU_LocalTensorAccessorBoundsCheckedAccessJITSmokeDMKernel) {
+    // A DM kernel in LLK debug mode compiles checked access to an L1 binding's local region through
+    // LocalTensorAccessor.
+    auto dm_kernel = MakeMinimalGen1DMKernel("dm_kernel");
+    dm_kernel.advanced_options.llk_debug_mode = LLKDebugMode::ENABLE;
+    dm_kernel.source = KernelSpec::SourceCode{kLocalTensorAccessorBoundsCheckedAccessSource};
+    BindTensorParameterToKernel(dm_kernel, "t", "local");
+    const ProgramSpec spec{
+        .name = "lta_access_dm",
+        .kernels = {dm_kernel},
+        .tensor_parameters = {MakeMinimalTensorParameter("t", BufferType::L1)},
+        .work_units = {MakeMinimalWorkUnit("work_unit", NodeCoord{0, 0}, {"dm_kernel"})},
+    };
+
+    Program program(*mesh_device_, spec);
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+}
+
+TEST_F(ProgramSpecTestGen1, CPU_LocalTensorAccessorBoundsCheckedAccessJITSmokeComputeKernel) {
+    // A compute kernel in LLK debug mode compiles checked access to an L1 binding's local region through
+    // LocalTensorAccessor.
+    auto compute_kernel = MakeMinimalGen1ComputeKernel("compute_kernel");
+    compute_kernel.advanced_options.llk_debug_mode = LLKDebugMode::ENABLE;
+    compute_kernel.source = KernelSpec::SourceCode{kLocalTensorAccessorBoundsCheckedAccessSource};
+    BindTensorParameterToKernel(compute_kernel, "t", "local");
+    const ProgramSpec spec{
+        .name = "lta_access_compute",
+        .kernels = {compute_kernel},
+        .tensor_parameters = {MakeMinimalTensorParameter("t", BufferType::L1)},
+        .work_units = {MakeMinimalWorkUnit("work_unit", NodeCoord{0, 0}, {"compute_kernel"})},
+    };
+
+    Program program(*mesh_device_, spec);
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+}
+
+TEST_F(ProgramSpecTestGen1, CPU_LocalTensorAccessorHasNoSizeGetters) {
+    // LocalTensorAccessor has no size(), size_in_bytes() or num_pages(): a kernel that calls one fails to compile.
+    for (const std::string getter : {"size", "size_in_bytes", "num_pages"}) {
+        SCOPED_TRACE(getter);
+        auto dm_kernel = MakeMinimalGen1DMKernel("dm_kernel");
+        dm_kernel.source = KernelSpec::SourceCode{
+            R"(
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> local(tensor::local);
+    volatile uint32_t extent = local.)" +
+            getter + R"(();
+    (void)extent;
+}
+)"};
+        BindTensorParameterToKernel(dm_kernel, "t", "local");
+        const ProgramSpec spec{
+            .name = "lta_no_size_getters",
+            .kernels = {dm_kernel},
+            .tensor_parameters = {MakeMinimalTensorParameter("t", BufferType::L1)},
+            .work_units = {MakeMinimalWorkUnit("work_unit", NodeCoord{0, 0}, {"dm_kernel"})},
+        };
+
+        EXPECT_THAT(
+            [&] { Program(*mesh_device_, spec); },
+            ::testing::ThrowsMessage<std::exception>(::testing::HasSubstr("has no member named")));
+    }
 }
 
 }  // namespace

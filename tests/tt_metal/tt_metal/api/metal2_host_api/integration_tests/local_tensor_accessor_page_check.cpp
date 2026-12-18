@@ -265,6 +265,39 @@ void kernel_main() {
 }
 )";
 
+// Test helper (not a public API): the source of a DM kernel that copies page `page` of binding "t" to its page 0 with a
+// NoC read, through a LocalTensorAccessor made with constructor arguments `accessor_args`.
+std::string MakeNocPageCopySource(const std::string& accessor_args) {
+    return R"(
+#include <cstdint>
+#include "api/core_local_mem.h"
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/endpoints.h"
+#include "api/dataflow/noc.h"
+#include "api/tensor/local_tensor_accessor.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
+void kernel_main() {
+    constexpr uint32_t kPageBytes = 2048;
+    const LocalTensorAccessor<uint32_t> t()" +
+           accessor_args + R"();
+    Noc noc;
+    noc.async_read(t, t, kPageBytes, {.offset_bytes = get_arg(args::page) * kPageBytes}, {.offset_bytes = 0});
+    noc.async_read_barrier();
+}
+)";
+}
+
+// Test helper (not a public API): a Gen1 DM kernel of source `source` with runtime arg "page", bound to TensorParameter
+// "t".
+KernelSpec MakeNocPageCopyDMKernel(const std::string& source) {
+    KernelSpec kernel = MakeMinimalGen1DMKernel("dm");
+    kernel.source = KernelSpec::SourceCode{source};
+    kernel.runtime_arg_schema = {.runtime_arg_names = {"page"}};
+    BindTensorParameterToKernel(kernel, "t", "t");
+    return kernel;
+}
+
 // Test helper (not a public API): a Gen1 compute kernel of source `source` that reports at `report_addr` (a runtime
 // arg) about the LLK operand that TensorParameter "t" makes at tile `first_tile` (a runtime arg), with runtime arg
 // "tile" for the tile it checks.
@@ -514,6 +547,19 @@ TEST_F(LtaPageCheckHWTest, LlkOperandAtATileOffsetStartsThatManyTilesIn) {
 
     // A bfloat16 32x32 tile is 2048 B: 128 16-byte L1 words.
     EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(128u, 128u));
+}
+
+TEST_F(LtaPageCheckHWTest, NocReadFromAPaddingPageAsserts) {
+    // A NoC read from a page of a partial shard that holds no tensor data trips a device assert.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    // 3 tiles high, 2 tiles per shard: local page 1 of node (1, 0) is padding.
+    const TensorParameter t = MakeShardedTensorParameter("t", Shape{3 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2);
+    MeshTensor tensor = MeshTensor::allocate_on_device(*mesh_device, t.spec);
+    distributed::MeshWorkload workload =
+        MakeTwoNodeWorkload(*mesh_device, MakeNocPageCopyDMKernel(MakeNocPageCopySource("tensor::t")), {t});
+    SetRunArgs(workload, "dm", {{"page", 1}}, {{"t", &tensor}});
+
+    EXPECT_FALSE(RunAndReadWatcherException(*mesh_device, workload).empty());
 }
 
 }  // namespace
