@@ -85,6 +85,9 @@ class Prompt:
                 and self.l1
                 and not (self.share_tiles or self.side or Pipeline.shared_network or self.guard_projection)
             )
+            # At 128 rows another 16 workers cost more than the first wide pass saves.
+            if self.paired_shared and rows >= 512:
+                self.paired_shared = 2
         self.spares = []
         if self.paired_shared:
             assert self.partitioned and self.l1 and not (self.share_tiles or self.side or Pipeline.shared_network)

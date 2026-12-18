@@ -1,4 +1,4 @@
-Current item: Distribute expert weight reads across both NoCs by lane | Started 2026-12-18T09:21:00Z | Next: Validate full serving speed and sampler coverage | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Run 16 shortcut workers alongside the 16 paired projection workers for prompts of 512 or more | Started 2026-12-18T09:22:15Z | Next: Cold serving sweep and B1 depth test | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -341,27 +341,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 09:10:47 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 604 completed attempts, including 88 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 09:22:15 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 619 completed attempts, including 88 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$764.3356 API-equivalent · 1,406,855,999 tokens
+$785.2183 API-equivalent · 1,448,481,067 tokens
 
-7.9834 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+8.1745 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1401359940 | 1389359020 | 0 | 2799720 | 1404159660 | 763.7398 | 39.6960 |
+| gpt-6.3-astra | 1442925884 | 1430676105 | 0 | 2858844 | 1445784728 | 784.6224 | 40.6717 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 1404037499 | 1391962752 | 0 | 2818500 | 1406855999 | 764.3356 | 7.9834 |
+| Total (elapsed) | 1445603443 | 1433279837 | 0 | 2877624 | 1448481067 | 785.2183 | 8.1745 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 483353046 | 479474792 | 0 | 764388 | 484117434 | 253.3915 | 7.9834 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 291784271 | 289160424 | 0 | 670406 | 292454677 | 163.4712 | 7.9553 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 318205214 | 315416732 | 0 | 677024 | 318882238 | 175.5555 | 7.9725 |
+| main | 498808976 | 494843129 | 0 | 781105 | 499590081 | 260.9082 | 8.1745 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 296011538 | 293351712 | 0 | 677415 | 296688953 | 165.7159 | 8.1557 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 327314877 | 324457168 | 0 | 698328 | 328013205 | 180.5777 | 8.1629 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 308017409 | 305307072 | 0 | 687902 | 308705311 | 171.3216 | 7.8305 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.9543 |
-| Total (elapsed) | 1404037499 | 1391962752 | 0 | 2818500 | 1406855999 | 764.3356 | 7.9834 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 320790493 | 318024096 | 0 | 701996 | 321492489 | 177.4207 | 8.0247 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 8.1539 |
+| Total (elapsed) | 1445603443 | 1433279837 | 0 | 2877624 | 1448481067 | 785.2183 | 8.1745 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -519,8 +519,15 @@ $764.3356 API-equivalent · 1,406,855,999 tokens
 | Verify split multicast rectangles and exact batched cache writes | 3553650 | 3521770 | 0 | 8090 | 3561740 | 1.9873 | 0.0229 |
 | Measure how grouped expert throughput scales from two to six lanes | 3479645 | 3453457 | 0 | 6638 | 3486283 | 1.8564 | 0.0236 |
 | Test safe snapshot release under concurrent agent requests | 2591812 | 2570558 | 0 | 6895 | 2598707 | 1.4741 | 0.0199 |
-| Fit the shared expert on 16 workers to make room for a fourth routed pipeline | 6941372 | 6903103 | 0 | 11263 | 6952635 | 3.5179 | 0.0322 |
-| Total (elapsed) | 1404037499 | 1391962752 | 0 | 2818500 | 1406855999 | 764.3356 | 7.9834 |
+| Fit the shared expert on 16 workers to make room for a fourth routed pipeline | 6941372 | 6903103 | 0 | 11263 | 6952635 | 3.5179 | 0.0323 |
+| Time exact signed-word sampling on the faster B16 trajectory | 3311352 | 3296008 | 0 | 6210 | 3317562 | 1.6896 | 0.0229 |
+| Enable short prompt windows and validate dynamic panel selection | 4068231 | 4051737 | 0 | 6524 | 4074755 | 2.0136 | 0.0205 |
+| Model and test repeated weight reuse within streamed expert windows | 5584453 | 5562389 | 0 | 5777 | 5590230 | 2.6325 | 0.0206 |
+| Isolate the five multicast counters from the fabric sender | 7431631 | 7391676 | 0 | 8575 | 7440206 | 3.6193 | 0.0291 |
+| Run both expert residual reads concurrently using sixteen freed workers | 6354010 | 6322742 | 0 | 8272 | 6362282 | 3.1101 | 0.0350 |
+| Enable paired shared columns and filtered per-chip attention at four and eight users | 10913498 | 10825101 | 0 | 14329 | 10927827 | 5.6104 | 0.0423 |
+| Distribute expert weight reads across both NoCs by lane | 3902769 | 3867432 | 0 | 9437 | 3912206 | 2.2071 | 0.0208 |
+| Total (elapsed) | 1445603443 | 1433279837 | 0 | 2877624 | 1448481067 | 785.2183 | 8.1745 |
 <!-- cost-end -->
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
@@ -1088,4 +1095,6 @@ Estimate 0.27 h of the four-lane budget for a paired shared worker. Each of 16 c
 
 09:18 UTC. 1797585401 B8 5 live, exact cache, residuals and updates at 0,1,31,32,2047,2048,4095,32768. At 32768 479.15→257.77 µs. Use filtered 16-head assignment on BF16 B4/8 in the validated range 4096–262144. B8 with full batches at 32768 expected step reduction ~2 ms. Enable the 16-worker paired shared path for physical partitioned prompts after the exact checks in 1797585276. Additional precision and HTTP retests ahead. Estimate 0.07 h for full B16 paired GDP exchange with direct W2 delivery, expected ~4 µs × 32 layers (0.13 ms).
 
-09:22 UTC. Per-lane NoC sweep, estimated 0.08 h. At 852 groups the W1/W2 isolated lower bound is 2.78 ms vs 4.51 measured. Direct one or two of the three streams on each bank to the reverse network, preserving all tensor ownership and barriers. Recovering half of this excess would save ~860 µs isolated. The full program exposes only part of this cost. 1797585619, e8023f1e7d passed all live B8 cache bytes.
+09:21 UTC. Per-lane NoC sweep, estimated 0.08 h. At 852 groups the W1/W2 isolated lower bound is 2.78 ms vs 4.51 measured. Direct one or two of the three streams on each bank to the reverse network, preserving all tensor ownership and barriers. Recovering half of this excess would save ~860 µs isolated. The full program exposes only part of this cost. 1797585619, e8023f1e7d passed all live B8 cache bytes.
+
+09:22 UTC. 1797585656 e8023f1e7d all 18 configurations passed static CB checks and exact same-layer comparisons. With a separate set of 16 shortcut workers at 2048 rows, L5 6973→6779 and L27 6954→6520 µs. At 512 rows 3163→3110 and 2718→2683. At 128 rows 2003→2038 and 1396→1414. Enable for physical rows ≥512. At 32768 estimate ~140 ms saved from shortcut workers and ~240 ms from paired projections. Budget 0.10 h to measure all standard cold HTTP cases and 0.07 h for B1 GDP depth 12 and route controls (estimated 2–3 µs × 32).
