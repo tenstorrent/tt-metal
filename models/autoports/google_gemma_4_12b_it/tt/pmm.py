@@ -194,7 +194,9 @@ class PrefillMatmul:
         )
         ub = f * bw * pn * WTB
         nstu = max(2, min(12, self.stage_bytes // ub))
-        max_if = min(nstu, 15 // f)
+        # the forwarder holds one pushed unit while it writes the next (pmm_wfwd.cpp), and the reader reserves its
+        # in-flight units plus one before it pushes any: in flight <= stage units - 1 or the two deadlock
+        max_if = max(1, min(nstu - 1, 15 // f))
         named0 = dict(
             mb=mb,
             bw=bw,
