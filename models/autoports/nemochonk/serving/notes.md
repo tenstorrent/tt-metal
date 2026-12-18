@@ -218,3 +218,31 @@ seven CPU sampler and penalty tests. The CPU header test compared
 1,024 rows of 1,024 raw words, including opposite signed zeros,
 ties and arbitrary bit patterns. For each finite row it checked
 seven thresholds against the original filtered Philox scan.
+
+Board probes used the same logits and sampling parameters in both
+implementations. The new scan passed greedy, card, mixed and unbounded
+sampling in job 1797584541. Job 1797584638 checked penalties at every
+bucket with token, position and entire penalized FP32 logit tensors
+matching for each of four steps. Timings below are µs per device step.
+
+| Batch | DRAM floor | Greedy | Card |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.512 | 17.801 | 27.396 |
+| 2 | 1.024 | 25.111 | 44.213 |
+| 4 | 2.048 | 40.278 | 85.938 |
+| 8 | 4.096 | 71.055 | 156.160 |
+| 16 | 8.192 | 136.109 | 283.543 |
+
+Against 1797557448 the isolated B16 greedy latency fell 49.9% and
+card latency fell 43.4%. The remaining cost includes 64 parallel
+scalar processors scanning 16,384 FP32 words each and the two fabric
+reductions. Use `serving.sampler.trial --legacy serving.sampler.probe`
+for the original ordering scan.
+
+Enabled this exact scan as the default after both probes. At 09:09 UTC
+the estimated cost of a separate opt-in dual-processor trial was 0.15
+agent h. At B16 dividing the row scans across both data-movement
+processors can at best save 142 µs of the 284 µs card step, less shared
+DRAM time, the inter-chip reductions and local handshakes. Estimated
+saving 75–125 µs. Keep the original scan available for compatibility
+and time comparisons.

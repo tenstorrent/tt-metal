@@ -339,3 +339,24 @@ slots all 3,712 skipped saves disappeared. At B12, baseline saves
 evicted older unpinned states of other lanes. With retirement the lane
 overwrites its own snapshot. The served policy remains opt-in pending
 hardware checks of actual cache pressure and exact cold comparisons.
+
+### Paired publication control
+
+Job 1797584694 at f869095f26 ran `check_prompt_kv --paired` with the
+same code, inputs and device parameters in two server launches. The
+negative flag allowed 64 generated pages into APC across all requests.
+The default published zero. Prompt cache counts were identical, so
+the improvement comes from page identity. Each row compares a
+256-token greedy completion and the full terminal logit hash against
+the matching cold prompt. Offsets below are zero based.
+
+| Request | Tokens cached | Stale pages in control | First greedy mismatch in control | Default |
+| --- | ---: | ---: | ---: | --- |
+| turn0 | 0 | 0 | exact | exact |
+| turn1 | 1,152 | 0 | exact | exact |
+| turn1_repeat | 4,160 | 8 | 80 | exact |
+| turn2 | 4,160 | 8 | 87 | exact |
+| turn2_repeat | 14,304 | 16 | 87 | exact |
+
+Only the three stale control requests had different terminal logits.
+Both server exits and the enclosing job reported status 0.

@@ -197,10 +197,55 @@ inline uint32_t four_scores(uint32_t q, uint32_t k, uint32_t w, uint32_t backup,
 }
 #endif
 
+#ifdef LOCAL_REFINE
+// The original shortlist order is immaterial because the next pass
+// sorts positions chronologically. Break score ties in source order.
+inline bool repair(
+    volatile tt_l1_ptr uint32_t* keys,
+    volatile tt_l1_ptr uint32_t* picked,
+    volatile tt_l1_ptr uint32_t* near,
+    uint32_t n,
+    uint32_t kept,
+    uint32_t threshold,
+    uint32_t gap) {
+    const uint32_t take = TOP - kept;
+    if (take > n) {
+        return false;
+    }
+    for (uint32_t i = 1; i < n; ++i) {
+        const auto index = near[i], key = keys[index];
+        auto j = i;
+        while (j && keys[near[j - 1]] < key) {
+            near[j] = near[j - 1];
+            --j;
+        }
+        near[j] = index;
+    }
+    // A rescored entry can cross the interval in either direction.
+    // Rebuild the full histogram whenever that could change membership
+    // outside the interval. All other keys are unchanged.
+    if (take) {
+        const auto low = keys[near[take - 1]];
+        if (low < threshold && threshold - low > gap) {
+            return false;
+        }
+    }
+    if (take < n) {
+        const auto high = keys[near[take]];
+        if (high > threshold && high - threshold > gap) {
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < take; ++i) {
+        picked[kept + i] = near[i];
+    }
+    return true;
+}
+#endif
 // Sparse decode consumes all selected IDs. Here a prefill worker sees
 // several shard lists. Revisit close competitors before publishing the
 // final IDs. Stop shrinking an overfull window on an exact tie.
-inline void cutoff(uint32_t row, uint32_t scores, uint32_t ids, uint32_t n, uint32_t picked) {
+inline bool cutoff(uint32_t row, uint32_t scores, uint32_t ids, uint32_t n, uint32_t picked) {
     constexpr uint32_t block = get_compile_time_arg_val(5);
     const auto keys = words(scores);
     auto threshold = 0xffffffffu;
@@ -213,21 +258,44 @@ inline void cutoff(uint32_t row, uint32_t scores, uint32_t ids, uint32_t n, uint
         return (x < threshold ? threshold - x : x - threshold) <= gap;
     };
     uint32_t gap = 8192;
+#ifdef LOCAL_REFINE
+    auto near = words(get_read_ptr(Q_RM) + (row % 2) * 8192 + 3072);
+#endif
+    uint32_t close_count = 0;
     for (;;) {
-        uint32_t seen = 0;
+        close_count = 0;
         for (uint32_t i = 0; i < n; ++i) {
-            if (close(i, gap) && ++seen > 96) {
-                break;
+            if (close(i, gap)) {
+                if (++close_count > 96) {
+                    break;
+                }
+#ifdef LOCAL_REFINE
+                near[close_count - 1] = i;
+#endif
             }
         }
-        if (seen <= 96) {
+        if (close_count <= 96) {
             break;
         }
         gap >>= 1;
         if (!gap) {
-            return;
+#ifdef LOCAL_REFINE
+            return true;  // No scores changed.
+#else
+            return false;
+#endif
         }
     }
+#ifdef LOCAL_REFINE
+    auto list = words(picked);
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < TOP; ++i) {
+        const auto index = list[i];
+        if (!close(index, gap)) {
+            list[kept++] = index;
+        }
+    }
+#endif
     const auto ik = TensorAccessor(ia, get_arg_val<uint32_t>(5), 256);
     const auto pt = words(get_read_ptr(TEMP) + 8192);
     const auto q = get_read_ptr(IQ_RM) + 256 * row;
@@ -237,13 +305,15 @@ inline void cutoff(uint32_t row, uint32_t scores, uint32_t ids, uint32_t n, uint
     // One private 8 KiB half per mover, including a 16-key batch.
     const auto scratch = get_read_ptr(Q_RM) + (row % 2) * 8192;
     prepare(q, scratch);
+#ifndef LOCAL_REFINE
     auto near = words(scratch + 3072);
-    uint32_t close_count = 0;
+    close_count = 0;
     for (uint32_t i = 0; i < n; ++i) {
         if (close(i, gap)) {
             near[close_count++] = i;
         }
     }
+#endif
     for (uint32_t base = 0; base < close_count; base += 16) {
         const auto size = close_count - base < 16 ? close_count - base : 16;
         const auto batch = scratch + 4096;
@@ -261,21 +331,32 @@ inline void cutoff(uint32_t row, uint32_t scores, uint32_t ids, uint32_t n, uint
     }
 #else
     const auto scratch = get_read_ptr(Q_RM) + (row % 2) * 512;
-    for (uint32_t i = 0; i < n; ++i) {
-        if (close(i, gap)) {
-            const auto token = words(ids)[i];
-            const auto slot = pt[token / block] * block + token % block;
-#ifdef TILED_INDEX_CACHE
-            const auto key = index_cache::read_key(ik, slot, scratch);
+#ifdef LOCAL_REFINE
+    for (uint32_t j = 0; j < close_count; ++j) {
+        const auto i = near[j];
 #else
-            const auto key = scratch;
-            noc_async_read(ik.get_noc_addr(slot), key, 256);
-#endif
-            noc_async_read_barrier();
-            invalidate_l1_cache();
-            keys[i] = score(q, key, w, keys[i]);
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!close(i, gap)) {
+            continue;
         }
+#endif
+        const auto token = words(ids)[i];
+        const auto slot = pt[token / block] * block + token % block;
+#ifdef TILED_INDEX_CACHE
+        const auto key = index_cache::read_key(ik, slot, scratch);
+#else
+        const auto key = scratch;
+        noc_async_read(ik.get_noc_addr(slot), key, 256);
+#endif
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        keys[i] = score(q, key, w, keys[i]);
     }
+#endif
+#ifdef LOCAL_REFINE
+    return repair(keys, list, near, close_count, kept, threshold, gap);
+#else
+    return false;
 #endif
 }
 }  // namespace pf::refine

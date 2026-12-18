@@ -74,6 +74,7 @@ def bind(
     early_direct=False,
     fast_refine=False,
     four_head_refine=False,
+    local_refine=False,
     paired=False,
     burst=False,
     lookahead=False,
@@ -321,6 +322,9 @@ def bind(
         # Below this threshold the kernel uses the original FP32
         # score order. A raw-score probe must reflect that same order.
         refine = shards > 1 and table.shape[-1] * block_size >= 262144 and probe is None
+    if local_refine:
+        assert refine and split_merge and ordered_bits and canonical
+        cache_options.append(("LOCAL_REFINE", "1"))
     if refine:
         assert shards > 1 and probe is None
         cache_options.append(("REFINE_INDEX", "1"))

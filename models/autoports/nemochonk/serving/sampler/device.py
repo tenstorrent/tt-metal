@@ -34,7 +34,7 @@ def _kernel(name, cores, compile_args, args, sender=False):
 class Sampler:
     """Allocate once before capture. Bind once per bucket, configure only on transitions."""
 
-    fast_scan = False
+    fast_scan = True
 
     def __init__(self, mesh, *, penalty_capacity=0):
         if tuple(mesh.shape) != (1, 4):

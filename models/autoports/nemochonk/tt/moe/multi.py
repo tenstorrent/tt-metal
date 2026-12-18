@@ -114,7 +114,11 @@ class Group:
                     if name == "weight" and reuse and role != SHARED and layer.tagged_reads & (1 if up else 2)
                     else []
                 )
-                + ([("NEMO_BANK_MODE", str(layer.bank_mode))] if name == "weight" and reuse and role != SHARED else [])
+                + (
+                    [("NEMO_BANK_MODE", str(layer.bank_mode if layer.bank_mode is not None else int(rows == 16)))]
+                    if name == "weight" and reuse and role != SHARED
+                    else []
+                )
                 + ([("NEMO_INPUT_GROUPS", "1")] if name == "compute" and layer.input_groups else [])
                 + ([("NEMO_MOE_STRIPE", "1")] if striped else [])
                 + (
@@ -281,7 +285,8 @@ class Routes:
 
 def bind_moe(layer, b, site, old, res, out, batch, *, depth=4, pipeline=False, profile=False, reuse=0, striped=False):
     parallel = layer.parallel_shortcut and batch >= 8
-    assignments, routers = placement(b, 1 if parallel else min(batch, 4), layer.reader_mode)
+    mode = layer.reader_mode if layer.reader_mode is not None else (5 if batch == 16 else 0)
+    assignments, routers = placement(b, 1 if parallel else min(batch, 4), mode)
     groups = [Group(layer.mesh, i, cores) for i, cores in enumerate(assignments)]
     shared, gate, down, up = groups
     router = Routes(b, routers)

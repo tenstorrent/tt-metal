@@ -43,6 +43,7 @@ def run(
     early_direct,
     fast_refine,
     four_head_refine,
+    local_refine,
     paired,
     burst,
     lookahead,
@@ -173,6 +174,7 @@ def run(
         selected=selected,
         timing=timing,
         scan_profile=scan_profile,
+        local_refine=local_refine,
         multicast_index=multicast_index,
         screen_rows=screen_rows,
         **options,
@@ -185,26 +187,6 @@ def run(
         return y[:tokens]
 
     got = read()
-    if check_transport:
-        assert multicast_index or screen_rows
-        control = upload(torch.full((capacity, 1024), torch.nan, dtype=torch.bfloat16))
-        control_ids = upload(torch.full((capacity, 2048), -1, dtype=torch.int32))
-        reference = bind(
-            mesh,
-            inputs,
-            control,
-            *state,
-            block,
-            selected=control_ids,
-            **{**options, "max_scores": False, "probe": None},
-        )
-        reference()
-        assert torch.equal(read(control).view(torch.int32), got.view(torch.int32))
-        for expected, actual in zip(
-            ttnn.get_device_tensors(control_ids), ttnn.get_device_tensors(selected), strict=True
-        ):
-            assert torch.equal(ttnn.to_torch(expected), ttnn.to_torch(actual))
-        print("all output heads and rank-local IDs match direct index reads exactly")
     if profile:
         data = ttnn.to_torch(ttnn.get_device_tensors(timing)[0]).float()
         data = data[data[:, 1] > 0]
@@ -328,6 +310,26 @@ def run(
         dt = (time.perf_counter() - before) / repeats
         print(f"prefill DSA {dt*1e3:.4f} ms, {dt*1e6/tokens:.4f} us/token with index readback enabled")
         torch.testing.assert_close(read(), got, rtol=0, atol=0)
+    if check_transport:
+        assert local_refine or multicast_index or screen_rows
+        control = upload(torch.full((capacity, 1024), torch.nan, dtype=torch.bfloat16))
+        control_ids = upload(torch.full((capacity, 2048), -1, dtype=torch.int32))
+        reference = bind(
+            mesh,
+            inputs,
+            control,
+            *state,
+            block,
+            selected=control_ids,
+            **{**options, "max_scores": False, "probe": None},
+        )
+        reference()
+        assert torch.equal(read(control).view(torch.int32), got.view(torch.int32))
+        for expected, actual in zip(
+            ttnn.get_device_tensors(control_ids), ttnn.get_device_tensors(selected), strict=True
+        ):
+            assert torch.equal(ttnn.to_torch(expected), ttnn.to_torch(actual))
+        print("all output heads and rank-local IDs match the unscreened direct reader and full selection exactly")
     if check_baseline:
         control = upload(torch.full((capacity, 1024), torch.nan, dtype=torch.bfloat16))
         control_ids = upload(torch.full((capacity, 2048), -1, dtype=torch.int32))
@@ -401,6 +403,7 @@ def main():
     parser.add_argument("--early-direct", action="store_true")
     parser.add_argument("--fast-refine", action="store_true")
     parser.add_argument("--four-head-refine", action="store_true")
+    parser.add_argument("--local-refine", action="store_true")
     parser.add_argument("--check-baseline", action="store_true")
     parser.add_argument("--ties", action="store_true")
     parser.add_argument("--shards", type=int, default=1)
@@ -451,6 +454,7 @@ def main():
                 a.early_direct,
                 a.fast_refine,
                 a.four_head_refine,
+                a.local_refine,
                 a.paired,
                 a.burst,
                 a.lookahead,

@@ -570,3 +570,44 @@ Host mock tests for the new precheck took 0.03 h including
 implementation. For 3,219,736 score comparisons, the 13,294
 early rejections preserved every key and position in the scalar
 reference, including both signs of zero and partial pages.
+
+### Exact shortlist repair after cutoff rescoring
+
+Estimate 0.2 h including a host differential test. Job 1797584173 at
+1048064 took 4.80 µs for exchange and refinement, of which the slower
+median rescoring pass cost 0.66 µs. Replacing the second histogram and
+full selection over 2048–12288 entries with an insertion sort on at most
+96 competitors could save 0.5–1.1 µs at long prefixes. The sorted final
+IDs make the pre-sort order immaterial on this path.
+
+All original winners outside the rescoring interval have keys above its
+upper edge. All original losers outside have keys below its lower edge.
+Keep the former and fill the remaining slots from a stable sort of just
+the rescored subset. Fall back to full selection if a selected key from
+this subset falls below the low edge or a rejected key rises above the
+high edge. No additional cutoff approximation or static scratch.
+
+Host differential tests took 0.04 h including implementation. Each of
+two mock score paths matched the full two-pass selector on 39,011,511
+candidate keys, including repeated keys, zero-width intervals, dense
+ties, saturation near both integer endpoints, and arbitrary key changes.
+Stable repair succeeded for 4410 test rows. Another 2190 rows exercised
+the full fallback. The test compares all post-refinement key bits and
+the complete 2048-element set after sorting for chronological order.
+
+### Decode ownership bounds and timings
+
+A CPU mock of the 16-worker grouped and 64-worker owner paths returned
+the same ordered 2048 positions on 7,133,115 scores in 132 trials through
+262144 positions. All 2048 high digits at their low and high edges passed
+each of the 64 cutoff inequalities. Every nonempty sparse shard fit the
+allocated stripe for every context through capacities 4096, 33792, 131072
+and 262144. The B4 and B8 paths use one or two rounds with independent
+inboxes. Inactive rounds drain the incoming packets and skip KV and
+index reads and writes for inactive users.
+
+At context 32768, job 1797584498 for B4 took 296.22 µs with dual index
+scans and 169.95 µs with filtered ownership. Job 1797584625 measured
+511.71 and 261.37 µs for B8. The B16 bin-range experiment in 1797584476
+reduced 329.50 to 312.65 µs per layer, an isolated saving of 134.8 µs
+across the eight attention layers.

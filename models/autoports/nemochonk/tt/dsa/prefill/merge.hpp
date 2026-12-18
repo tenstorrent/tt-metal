@@ -62,6 +62,9 @@ inline void merge_rows(uint32_t id, uint32_t first, uint32_t nr, uint32_t local)
         for (uint32_t k = 0; k < count; ++k) {
             add(hist, words(scores)[k]);
         }
+#ifdef SPLIT_MERGE
+        bool ready = false;
+#endif
 #ifdef REFINE_INDEX
         if (first + r >= 262144) {
             // Keep the lists intact while locating the provisional cutoff.
@@ -69,19 +72,26 @@ inline void merge_rows(uint32_t id, uint32_t first, uint32_t nr, uint32_t local)
 #ifdef SCAN_PROFILE
             const auto refine_start = stamp();
 #endif
-            refine::cutoff(r, scores, ids, count, local + page * i);
+            const bool repaired = refine::cutoff(r, scores, ids, count, local + page * i);
 #ifdef SCAN_PROFILE
             words(get_read_ptr(INFO) + 1024)[6 + Half] = stamp() - refine_start;
 #endif
-            clear(hist);
-            for (uint32_t k = 0; k < count; ++k) {
-                add(hist, words(scores)[k]);
+#ifdef SPLIT_MERGE
+            ready = repaired;
+#endif
+            if (!repaired) {
+                clear(hist);
+                for (uint32_t k = 0; k < count; ++k) {
+                    add(hist, words(scores)[k]);
+                }
             }
         }
 #endif
 #ifdef SPLIT_MERGE
         const auto result = local + page * i;
-        select<true, false, Offset>(scores, result, scratch, count, 0, hist, true);
+        if (!ready) {
+            select<true, false, Offset>(scores, result, scratch, count, 0, hist, true);
+        }
         for (uint32_t k = 0; k < TOP; ++k) {
             words(result)[k] = words(ids)[words(result)[k]];
         }

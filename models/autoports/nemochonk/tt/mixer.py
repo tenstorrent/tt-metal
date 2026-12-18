@@ -47,7 +47,7 @@ class GDP:
     head_waves = False
     rebalance = False
     single_depth = None
-    batch_rebalance = False
+    batch_rebalance = True
     batch_gather = 0
     tiled_readout = False
     bfp8_from = None

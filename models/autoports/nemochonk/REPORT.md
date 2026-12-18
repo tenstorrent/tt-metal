@@ -1,4 +1,4 @@
-Current item: Fit the shared expert on 16 workers to make room for a fourth routed pipeline | Started 2026-12-18T09:08:51Z | Next: Measure the shared projection and whole-layer time before increasing parallelism | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Time exact signed-word sampling on the faster B16 trajectory | Started 2026-12-18T09:10:47Z | Next: Check prefix reuse and prefill timings, then repeat short evaluations | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -341,27 +341,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 08:51:13 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 577 completed attempts, including 87 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 09:10:47 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 604 completed attempts, including 88 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$736.9854 API-equivalent · 1,357,217,351 tokens
+$764.3356 API-equivalent · 1,406,855,999 tokens
 
-7.6573 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+7.9834 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1351821368 | 1340285153 | 0 | 2699644 | 1354521012 | 736.3895 | 38.0459 |
+| gpt-6.3-astra | 1401359940 | 1389359020 | 0 | 2799720 | 1404159660 | 763.7398 | 39.6960 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 1354498927 | 1342888885 | 0 | 2718424 | 1357217351 | 736.9854 | 7.6573 |
+| Total (elapsed) | 1404037499 | 1391962752 | 0 | 2818500 | 1406855999 | 764.3356 | 7.9834 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 462187377 | 458472136 | 0 | 731525 | 462918902 | 242.3718 | 7.6573 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 288009824 | 285402560 | 0 | 663140 | 288672964 | 161.5447 | 7.6480 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 305482858 | 302797713 | 0 | 654603 | 306137461 | 168.7844 | 7.6192 |
+| main | 483353046 | 479474792 | 0 | 764388 | 484117434 | 253.3915 | 7.9834 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 291784271 | 289160424 | 0 | 670406 | 292454677 | 163.4712 | 7.9553 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 318205214 | 315416732 | 0 | 677024 | 318882238 | 175.5555 | 7.9725 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 296141309 | 293612744 | 0 | 650376 | 296791685 | 163.6887 | 7.4976 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.6239 |
-| Total (elapsed) | 1354498927 | 1342888885 | 0 | 2718424 | 1357217351 | 736.9854 | 7.6573 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 308017409 | 305307072 | 0 | 687902 | 308705311 | 171.3216 | 7.8305 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.9543 |
+| Total (elapsed) | 1404037499 | 1391962752 | 0 | 2818500 | 1406855999 | 764.3356 | 7.9834 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -509,8 +509,18 @@ $736.9854 API-equivalent · 1,357,217,351 tokens
 | Verify the normalization fix across all 28 expert layers and audit both adapter profiles | 30726130 | 30527008 | 0 | 60079 | 30786209 | 16.2069 | 0.1584 |
 | Parallelize single-user routing while validating split normalization and batched attention | 11187248 | 11124699 | 0 | 18395 | 11205643 | 5.6861 | 0.0522 |
 | Test overlapping the next expert weight request with the current read on B16 | 15501622 | 15437264 | 0 | 21501 | 15523123 | 7.5498 | 0.0709 |
-| Move prompt expert reductions to 64-row intervals and overlap them with fabric delivery | 5441691 | 5364766 | 0 | 14662 | 5456353 | 3.3478 | 0.0541 |
-| Total (elapsed) | 1354498927 | 1342888885 | 0 | 2718424 | 1357217351 | 736.9854 | 7.6573 |
+| Move prompt expert reductions to 64-row intervals and overlap them with fabric delivery | 5441691 | 5364766 | 0 | 14662 | 5456353 | 3.3478 | 0.0542 |
+| Check prefix reuse across generated pages and validate revised HTTP defaults | 5878624 | 5761954 | 0 | 14933 | 5893557 | 3.8355 | 0.0517 |
+| Tune expert DRAM requests under full-batch routing and check session accuracy | 6389164 | 6326914 | 0 | 13113 | 6402277 | 3.5533 | 0.0426 |
+| Place expert readers on bank rows and test multicast index scans | 5861621 | 5813956 | 0 | 13326 | 5874947 | 3.2399 | 0.0518 |
+| Reuse unpacked activation tiles across expert output columns | 7960278 | 7918250 | 0 | 13543 | 7973821 | 4.0452 | 0.0447 |
+| Publish only prompt KV pages and repeat the generation control on one revision | 3356802 | 3338583 | 0 | 5395 | 3362197 | 1.6970 | 0.0167 |
+| Align normalization and expansion to 64-row fabric deliveries | 3525604 | 3465322 | 0 | 6880 | 3532484 | 2.1436 | 0.0199 |
+| Verify split multicast rectangles and exact batched cache writes | 3553650 | 3521770 | 0 | 8090 | 3561740 | 1.9873 | 0.0229 |
+| Measure how grouped expert throughput scales from two to six lanes | 3479645 | 3453457 | 0 | 6638 | 3486283 | 1.8564 | 0.0236 |
+| Test safe snapshot release under concurrent agent requests | 2591812 | 2570558 | 0 | 6895 | 2598707 | 1.4741 | 0.0199 |
+| Fit the shared expert on 16 workers to make room for a fourth routed pipeline | 6941372 | 6903103 | 0 | 11263 | 6952635 | 3.5179 | 0.0322 |
+| Total (elapsed) | 1404037499 | 1391962752 | 0 | 2818500 | 1406855999 | 764.3356 | 7.9834 |
 <!-- cost-end -->
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
@@ -1046,3 +1056,18 @@ For the 64-row trial, 1797578363 expansion+combine end ~437 µs after the last s
 09:08 UTC. Paired HTTP generation control on f869095f26 job 1797584694. With obsolete publication, 64 generated pages published, 32 reused, and three greedy divergences starting at indices 80/87/87. Default 0 published, 0 reused. All five 262144-logit hashes and 1280/1280 IDs exact against cold. Both servers exited cleanly. With prefix caching off there is no change. In SWE snapshots may share only prefilled pages.
 
 Estimate 0.27 h of the four-lane budget for a paired shared worker. Each of 16 cores handles two logical columns instead of one. Buffer 192 BF16 weight tiles, 96 activation tiles, 32 staging and 4 outputs, 663552 B, under the 751488 B budget. 2048 rows × 3072 × 2 bytes × 16 is 201 MB W1 activations instead of 403 MB. W2 and expansion read 134 MB instead of 268 MB, saving 655 µs DRAM floor in total. At 264 tiles per logical worker × 64 row tiles × 64 cycles, paired FPU floor 1.602 ms. Measure this first on the unmodified three routed lanes. Require bit identity across placements.
+
+09:10 UTC. 1797584903 ddce315311 with B16 east-biased alternating expert placement, 8-tile packets, binned attention and rebalanced GDP. All 716800 route IDs identical to 1797582989. Enable this configuration. Sampled 25.7893 ms (61.536%) at 4096 and 26.7596 (61.739%) at 32768. Saved 1.79/1.88 ms vs 27.576/28.638. Combined estimate 1.43–1.59 ms. C32768 breakdown from report_speed follows. Enable signed word sampler after isolated validation and check the full trajectory, estimate 0.08 h including analysis. Correction to 09:03, the comparable B16 card baseline was 500.98 µs for the isolated sampler and 671 µs for the B16 harness sampler, so the isolated saving is 217.44 µs. Production baseline controls remain available via sampler.trial --legacy.
+### feedback B16 C32768, 119.80 experts per layer
+
+| Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
+|---|---:|---:|---:|---:|
+| Embedding | 0.000192 | 0.014630 | +0.014438 | 1.31% |
+| GDP | 2.150642 | 4.777567 | +2.626925 | 45.02% |
+| DSA | 0.963176 | 2.497578 | +1.534402 | 38.56% |
+| Dense | 0.294960 | 0.477812 | +0.182852 | 61.73% |
+| MoE | 12.325804 | 17.035910 | +4.710106 | 72.35% |
+| Head | 0.786444 | 1.114842 | +0.328398 | 70.54% |
+| Isolated sampling | 0.000000 | 0.671215 | +0.671215 | — |
+| Unassigned difference | 0.000000 | 0.170045 | +0.170045 | — |
+| Uninterrupted | 16.521218 | 26.759600 | +10.238382 | 61.74% |
