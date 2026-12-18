@@ -298,7 +298,19 @@ def main():
     parser.add_argument("--dump-scores", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     parser.add_argument(
-        "--index-mode", choices=("base", "packed", "window", "dual", "tp", "shared", "tp_shared", "owners")
+        "--index-mode",
+        choices=(
+            "base",
+            "packed",
+            "window",
+            "dual",
+            "dual_filter",
+            "dual_prefix",
+            "tp",
+            "shared",
+            "tp_shared",
+            "owners",
+        ),
     )
     parser.add_argument("--groups", type=int, choices=(1, 4), default=1)
     parser.add_argument("--repeat", type=int, default=1)

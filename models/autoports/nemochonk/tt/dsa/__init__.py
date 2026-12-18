@@ -99,6 +99,11 @@ def bind(
         index_mode = "dual" if table.shape[-1] * block_size <= 65536 else "window"
         if block_size % 32:
             index_mode = "base"
+    prefix = index_mode == "dual_prefix"
+    local_filter = prefix or index_mode == "dual_filter"
+    if local_filter:
+        assert batch == groups == 1 and block_size % 32 == 0
+        index_mode = "dual"
     filtered = index_mode in ("tp_filter", "tp_filter_dual")
     if filtered:
         index_mode = "tp_dual" if index_mode == "tp_filter_dual" else "tp_shared"
@@ -152,7 +157,12 @@ def bind(
         assert block_size % 32 == 0
         cache_options.append(("TILED_INDEX_CACHE", "1"))
     exchange = None
-    if filtered or batch_filter:
+    if prefix:
+        semaphores.extend(ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in (12, 13, 14))
+        cache_options.append(("ROW_PREFIX", "1"))
+    if local_filter:
+        cache_options.append(("LOCAL_RANGES", "1"))
+    if filtered or batch_filter or local_filter:
         cache_options.append(("FILTER_INDEX", "1"))
     if bins:
         cache_options.append(("DSA_BIN_RANGES", "1"))

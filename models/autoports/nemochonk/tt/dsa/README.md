@@ -920,3 +920,34 @@ requires bitwise mixed-head agreement with the capture and the old
 selector's IDs on all ranks. The new pruning bound leaves the original
 score gap intact. Check the cases in which score repair falls back
 to full selection, since local compactions can change candidate order.
+
+### Hierarchical winner offsets for B1 decode at 32K
+
+Estimate 0.20 h. 1797575966 used a large compressed arena but at
+C32768 still scored the whole context locally. Its two-NoC profile
+showed 59/26/27/23 µs for inputs, score scan, selection, attention
+before final projection. BF16 read floors at C32768 are 27.65 and
+12.29 µs for padded input and output projections, 16.38 µs for
+index and 4.10 µs for selected K/V. Reduce the global selection
+distribution overhead separately from pruning on the first digit.
+Each of the 64 processors currently delivers winner counts with 64
+writes and 64 atomics, followed by a 64-peer completion signal.
+Exchange eight row totals in each row and then eight row sums in
+each column. Signal only the actual destinations of the final
+index packets by the number of entries written. The two prefix
+rounds and one to three destination counts cost about 34 NoC
+commands instead of 192. Keep source order, row assignment,
+first-match ties and all softmax arithmetic identical. Target
+8–14 µs per layer together with the first-pass high-bin filter.
+
+Actual 0.04 h to implement and verify on host. The 64-worker C++
+model ran the original, local-filter and row-prefix selectors over
+6,866,885 scores in 132 cases. Ordered IDs matched byte-for-byte
+and agreed with a stable CPU sort for all ties and saturation cases.
+
+Further global-cutoff host validation used 298,462,464 keys and
+matched all final selected IDs, including 20 fallbacks from local
+score repair to full selection. At 294912-key six-region inputs
+across layers 5–64, full local list events fell from 3371–3758 to
+270–410 per 64 queries. In layer 48, 542923 tiles were examined by
+the old filter vs 224778 with a global bound.

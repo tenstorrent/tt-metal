@@ -203,6 +203,8 @@ def main():
             "packed",
             "window",
             "dual",
+            "dual_filter",
+            "dual_prefix",
             "tp",
             "shared",
             "tp_shared",
@@ -234,6 +236,8 @@ def main():
     )
     assert not {"heads", "heads_filter"}.intersection(args.modes) or args.batch in (4, 8, 16)
     assert args.batch == 1 or not set(args.modes) & {
+        "dual_filter",
+        "dual_prefix",
         "tp",
         "tp_shared",
         "shared",

@@ -167,6 +167,30 @@ inline void distribute(
     words(buf)[0] = wins;
     words(buf)[1] = tied;
     const uint32_t counts = buf + 1024;
+#ifdef ROW_PREFIX
+    static_assert(N == 64 && SIDE == 8 && ROWS == 32 && GROUPS == 1);
+    // Only one user and no TP candidate pass. Semaphores 12–14 are
+    // private to this phase. Both inboxes follow the final histogram.
+    uint32_t row = 0, column = 0;
+    exchange<false, false>(id, 12, row, buf, counts);
+    uint32_t earlier = 0, prior_ties = 0, row_wins = 0, row_ties = 0;
+    for (uint32_t i = 0; i < SIDE; ++i) {
+        if (i == id % SIDE) {
+            earlier = row_wins;
+            prior_ties = row_ties;
+        }
+        row_wins += words(counts)[8 * i];
+        row_ties += words(counts)[8 * i + 1];
+    }
+    words(buf)[0] = row_wins;
+    words(buf)[1] = row_ties;
+    const auto totals = counts + SIDE * BYTES;
+    exchange<true, false>(id, 13, column, buf, totals);
+    for (uint32_t i = 0; i < id / SIDE; ++i) {
+        earlier += words(totals)[8 * i];
+        prior_ties += words(totals)[8 * i + 1];
+    }
+#else
     for (uint32_t i = 0; i < N; ++i) {
         noc_async_write(buf, at(peer(i), counts + id * 32), 32);
     }
@@ -183,6 +207,7 @@ inline void distribute(
         earlier += words(counts)[8 * i];
         prior_ties += words(counts)[8 * i + 1];
     }
+#endif
     const uint32_t offset = earlier + (prior_ties < take ? prior_ties : take);
     const uint32_t left = prior_ties < take ? take - prior_ties : 0;
     const uint32_t n = wins + (tied < left ? tied : left);
@@ -271,12 +296,25 @@ inline void distribute(
         }
     }
     noc_async_write_barrier();
+#ifdef ROW_PREFIX
+    // Every ID belongs to exactly one packet. Only release the local
+    // gather once the sum of completed packet lengths reaches 32.
+    for (uint32_t i = 0; i < n;) {
+        const auto j = offset + i;
+        const uint32_t chunk = n - i < ROWS - j % ROWS ? n - i : ROWS - j % ROWS;
+        noc_semaphore_inc(at(peer(j / ROWS), get_semaphore(14)), chunk);
+        i += chunk;
+    }
+    noc_async_atomic_barrier();
+    wait_for(14, ROWS);
+#else
     for (uint32_t i = 0; i < N; ++i) {
         signal(peer(i), 9);
     }
     noc_async_atomic_barrier();
     epoch.column += N;
     wait_for(9, epoch.column);
+#endif
     if (!share) {
         cb_push_back(SELECTED, 1);
     }
@@ -346,7 +384,7 @@ inline void refine(uint32_t id, uint32_t count, Epoch& epoch, uint32_t active, b
 #ifdef FILTER_INDEX
         if (shift == 32) {
             const auto lower = lower_key(bin);
-#ifdef DSA_BIN_RANGES
+#if defined(DSA_BIN_RANGES) || defined(LOCAL_RANGES)
             const auto high = bin == 63 ? 0xffffffffu : lower_key(bin + 1) - 1;
             auto filter = [&](uint32_t i, uint32_t key) {
                 if (__builtin_expect(key >= lower, 0)) {
