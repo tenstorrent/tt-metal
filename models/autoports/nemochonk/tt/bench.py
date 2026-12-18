@@ -57,6 +57,8 @@ def run(mesh, args):
                 layer.stage.defer_w2 = True
             if args.batch_readout is not None:
                 layer.stage.batch_readout_mode = args.batch_readout
+            if args.no_both_gates:
+                layer.stage.both_gates = False
             if args.batch_rebalance:
                 layer.stage.batch_rebalance = True
             if args.gdp_gather is not None:
@@ -322,6 +324,9 @@ def main():
     p.add_argument("--gdp-readout", type=int, choices=range(4), help="B1 compact readout mode")
     p.add_argument("--batch-readout", type=int, choices=range(4), help="Batched compact readout mode")
     p.add_argument("--single-depth", type=int, choices=range(3, 16), help="B1 GDP weight buffer depth")
+    p.add_argument(
+        "--no-both-gates", action="store_true", help="Only precompute gates for the first B16 user per worker"
+    )
     p.add_argument("--batch-rebalance", action="store_true", help="Read GDP replica columns once at B2–16")
     p.add_argument("--gdp-gather", type=int, choices=range(8), help="Batched GDP gather mode")
     p.add_argument("--tiled-readout", action="store_true", help="Send B16 GDP readout directly to W2 workers")
