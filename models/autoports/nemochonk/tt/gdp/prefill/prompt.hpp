@@ -19,11 +19,14 @@ inline Prompt read_prompt(uint32_t head, uint32_t capacity) {
     noc_async_read_barrier();
     invalidate_l1_cache();
     auto words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ptr);
-    uint32_t valid = words[2];
-    if (valid == 0 || valid > capacity) {
+    // The second argument is an offset into the physical trace when
+    // metadata supplies the absolute start of the whole prefill.
+    const uint32_t offset = get_arg_val<uint32_t>(argument + 1);
+    if (words[2] <= offset) {
         return {head, 0, true};
     }
-    return {6 * words[1] + head, valid, words[0] == 0};
+    const uint32_t left = words[2] - offset;
+    return {6 * words[1] + head, left < capacity ? left : capacity, words[0] == 0 && offset == 0};
 #else
     return {6 * get_arg_val<uint32_t>(argument) + head, capacity, get_arg_val<uint32_t>(argument + 1) == 0};
 #endif

@@ -5,7 +5,7 @@ import ttnn
 
 from ..dense import BF16, coords
 from ..dense import ring as fabric
-from .mixer import Sync, allocate
+from .mixer import Sync, allocate, row_offset_bytes
 from .op import FP32, HERE
 from .prefill_op import cb, core_set
 
@@ -40,14 +40,15 @@ class Exchange:
 
     def reserve(self, rows):
         """Call before binding any length to share scratch across prompt buckets."""
-        assert 1 <= rows <= 1024
+        assert rows >= 1
         self.capacity = max(self.capacity, rows)
         return self
 
-    def scratch(self, role, rows, width, pages=1):
+    def scratch(self, role, rows, width, pages=1, *, limit=None):
         """One row-major workspace per role, reused sequentially on CQ0."""
         key = (role, width, pages)
-        size = max(self.capacity, rows) * pages
+        capacity = self.capacity if limit is None else min(limit, self.capacity)
+        size = max(capacity, rows) * pages
         if key not in self._scratch or self._scratch[key].shape[-2] < size:
             self._scratch[key] = allocate(self.mesh_device, size, width)
         return self._scratch[key]
@@ -79,6 +80,7 @@ class Boundary:
         self.wide = wide
         self.sync = sync
         self.rows = rows
+        self.row_offset = 0
         self.entry = x is not None
         self.exit = partial is not None
         self.io = (res, wide.gamma, x, update, out)
@@ -121,9 +123,13 @@ class Boundary:
         grid = self.grid
         ct = [int(self.entry), int(self.exit), n, (6144 + b.chunk - 1) // b.chunk]
         rt, wts = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        delta = row_offset_bytes(self.row_offset)
+        # Residuals carry three pages per token, gamma is shared, x and
+        # update are single-page streams. Partial is always window-local.
+        io = [t.buffer_address() + n * delta if t is not None else 0 for t, n in zip(self.io, (3, 0, 1, 1, 3))]
         for i, c in enumerate(self.helpers):
             rt[c.x][c.y] = [
-                *(t.buffer_address() if t is not None else 0 for t in self.io),
+                *io,
                 i,
                 rows,
                 len(self.senders) if self.exit else 0,

@@ -18,6 +18,7 @@ def main():
             "tt.batch.check_mixer",
             "tt.gdp.check_pair",
             "tt.gdp.check_dynamic",
+            "tt.gdp.check_windows",
             "serving.accuracy",
         ),
     )

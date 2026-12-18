@@ -37,6 +37,9 @@ def options(argv=None):
     )
     parser.add_argument("--stats", type=Path, help="append JSON counters to this file")
     parser.add_argument("--log-replies", action="store_true", help="log evaluation requests and replies")
+    parser.add_argument(
+        "--log-token-ids", action="store_true", help="Record exact non-streaming chat IDs for teacher replay"
+    )
     parser.add_argument("--dry-run", action="store_true", help="print command without importing vLLM")
     args = parser.parse_args(argv)
     if not 1 <= args.users <= 16 or not 32 <= args.context <= 1048576:
@@ -161,4 +164,10 @@ if __name__ == "__main__":
             from .chat import install
 
             install()
+            if opt.log_token_ids:
+                from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+
+                from .trajectory import install_token_log
+
+                install_token_log(OpenAIServingChat, Path("token-ids.jsonl"))
             main()

@@ -61,11 +61,32 @@ void kernel_main() {
         uint32_t src = get_write_ptr(22);
         uint32_t vec = get_write_ptr(24);
         uint32_t scalar = get_write_ptr(25);
+        auto sc = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scalar);
         if (!u) {
             clear_tiles(src, 8192);
             clear_tiles(scalar, 6 * 2048);
             clear_tiles(vec, 10 * 4096);
             noc_async_read_barrier();
+            // All views have single-slot CBs. Gamma, static factors and masks
+            // are read-only after this point and reused by each lane.
+            sc[2048] = w[2880];
+            sc[3072] = w[2881];
+            for (uint32_t r = 0; r < 4; ++r) {
+                for (uint32_t c = 0; c < r; ++c) {
+                    sc[4 * 1024 + r * 16 + c] = 0xbf80;
+                }
+            }
+            for (uint32_t r = 0; r < 3; ++r) {
+                for (uint32_t c = 0; c < 16; ++c) {
+                    sc[5 * 1024 + r * 16 + c] = 0x3f80;
+                    sc[5 * 1024 + 256 + r * 16 + c] = 0x3f80;
+                }
+            }
+            // Gamma and gate occupy only the output row, the fourth row of each tile.
+            for (uint32_t i = 0; i < 64; ++i) {
+                uint32_t off = (6 + i / 32) * 4096 + 3 * 64 + (i / 16 % 2) * 1024 + (i % 16) * 4;
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(vec + off) = uint32_t(w[2816 + i]) << 16;
+            }
         }
         if (lane.position <= 0) {
             clear_tiles(get_write_ptr(27), 8 * 4096);
@@ -88,32 +109,21 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(22, 4);
         auto x = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src + 3 * 2048);
-        // beta[3] = 1 for the query row. The last two tiles hold -tril(1,-1)
-        // and a mask that eliminates the query from the state update.
-        auto sc = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scalar);
+        // beta[3] = 1 for the query. Fill two BF16 values per store.
+        auto pair = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scalar);
         for (uint32_t r = 0; r < 4; ++r) {
-            for (uint32_t c = 0; c < 32; ++c) {
-                const uint32_t addr = (c / 16) * 256 + r * 16 + c % 16;
-                sc[addr] = (r == 3 ? 0x42a0 : x[704 + r]);
-                if (!u) {
-                    sc[4 * 1024 + addr] = c < r ? 0xbf80 : 0;
-                    sc[5 * 1024 + addr] = r < 3 ? 0x3f80 : 0;
-                }
+            const uint32_t value = (r == 3 ? 0x42a0 : x[704 + r]) * 0x10001u;
+            for (uint32_t i = 0; i < 8; ++i) {
+                pair[r * 8 + i] = value;
+                pair[128 + r * 8 + i] = value;
             }
         }
         sc[1024] = x[707];
-        sc[2048] = w[2880];
-        sc[3072] = w[2881];
         cb_push_back(25, 6);
         for (uint32_t t = 0; t < 3; ++t) {
             if (lane.position >= 0) {
                 noc_async_write(src + (t + 1) * 2048, hist.get_noc_addr(lane.id) + 1408 * t, 1408);
             }
-        }
-        // Gamma and gate occupy only the output row, the fourth row of each tile.
-        for (uint32_t i = 0; i < 64; ++i) {
-            uint32_t off = (6 + i / 32) * 4096 + 3 * 64 + (i / 16 % 2) * 1024 + (i % 16) * 4;
-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(vec + off) = uint32_t(w[2816 + i]) << 16;
         }
         noc_async_write_barrier();
         cb_wait_front(23, 1);

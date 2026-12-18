@@ -343,8 +343,8 @@ void kernel_main() {
         cb_wait_front(vector_exact, 10);
         system_matrices();
         solve();
-        update();
         finish();
+        update();
         cb_pop_front(vector_exact, 10);
         cb_pop_front(vectors, 10);
         cb_pop_front(factors, 2);

@@ -12,6 +12,28 @@ from . import prefill_op
 from .op import HERE
 from .prefill_op import cb, core_set
 
+WINDOW = 512
+
+
+def row_offset_bytes(offset):
+    """Offset [T,3072] BF16 after whole rounds of eight interleaved DRAM banks."""
+    assert offset >= 0 and offset % 8 == 0
+    return offset // 8 * 6144
+
+
+def windows(rows, bind):
+    """Reuse bounded L1 and local DRAM scratch in successive programs on CQ0."""
+    assert rows > 0
+    ops = [bind(start, min(WINDOW, rows - start)) for start in range(0, rows, WINDOW)]
+    if len(ops) == 1:
+        return ops[0]
+
+    def run():
+        for op in ops:
+            op()
+
+    return run
+
 
 def allocate(mesh, rows, width):
     return ttnn.empty(
@@ -101,7 +123,19 @@ class ProjectionPair:
         self.workers = [a[0] for a in self.layout.assignments]
 
     def fragment(
-        self, x, projected, mixed, partial, rows, first, stop, sync, tiled=None, helpers=None, local_gate=None
+        self,
+        x,
+        projected,
+        mixed,
+        partial,
+        rows,
+        first,
+        stop,
+        sync,
+        tiled=None,
+        helpers=None,
+        local_gate=None,
+        row_offset=0,
     ):
         pair = self.decode
         m = 4 if tiled is not None else 1 if rows <= 32 else 2
@@ -173,7 +207,7 @@ class ProjectionPair:
             wt[c.x][c.y] = [
                 index,
                 rows,
-                src.buffer_address(),
+                src.buffer_address() + (row_offset_bytes(row_offset) if src is x else 0),
                 projected.buffer_address(),
                 mixed.buffer_address(),
                 partial.buffer_address(),
@@ -249,24 +283,29 @@ class ProjectionPair:
         """
         x = exchange.scratch("mixer_input", rows, 3072)
         update = exchange.scratch("mixer_update", rows, 3072)
-        run, _, _, _ = self.bind(
-            x,
-            rows,
-            lane=lane,
-            start=start,
-            wide=(exchange, res, update, out),
-            metadata=metadata,
-            cache=cache,
-            table=table,
-        )
-        return run, x, update
 
-    def bind(self, x, rows, *, lane=0, start=0, wide=None, metadata=None, cache=None, table=None):
+        def piece(offset, count):
+            run, _, _, _ = self.bind(
+                x,
+                count,
+                lane=lane,
+                start=start + offset if metadata is None else offset,
+                wide=(exchange, res, update, out),
+                metadata=metadata,
+                cache=cache,
+                table=table,
+                row_offset=offset,
+            )
+            return run
+
+        return windows(rows, piece), x, update
+
+    def bind(self, x, rows, *, lane=0, start=0, wide=None, metadata=None, cache=None, table=None, row_offset=0):
         stage = self.stage
 
         def temp(tag, width, pages=1):
             if wide is not None:
-                return wide[0].scratch(tag, rows, width, pages)
+                return wide[0].scratch(tag, rows, width, pages, limit=WINDOW)
             return allocate(self.mesh, rows * pages, width)
 
         projected = temp("projected", stage.in_width // self.pages, self.pages)
@@ -293,9 +332,11 @@ class ProjectionPair:
                 exit = exchange.plan(
                     weights, res, None, partial, update, out, rows, grid, blank, last=("down", self.workers)
                 )
-            parts = [stage.qnorm(x, rows, sync), self.fragment(*args, 0, 1, sync)]
+                entry.row_offset = exit.row_offset = row_offset
+            extra = dict(row_offset=row_offset) if row_offset else {}
+            parts = [stage.qnorm(x, rows, sync, **extra), self.fragment(*args, 0, 1, sync, **extra)]
             up = entry.bind(parts, [projected]) if wide is not None else assembled(parts, sync, [x, projected])
-            body = stage.bind(projected, mixed, rows, metadata=metadata)
+            body = stage.bind(projected, mixed, rows, metadata=metadata, **extra)
             parts = [self.fragment(*args, 1, 2, blank)]
             down = exit.bind(parts, [mixed]) if wide is not None else assembled(parts, blank, [mixed, partial])
 
@@ -325,6 +366,7 @@ class ProjectionPair:
                     first=("up", self.workers),
                     last=("down", self.workers),
                 )
+                edge.row_offset = row_offset
                 edge.profile = self.profile
                 if panels and self.mode & 64 and len(edge.helpers) == 32:
                     edge.panels = True
@@ -364,7 +406,9 @@ class ProjectionPair:
                 edge.local_x = edge.local_x.merge(core_set(local_gate))
             parts = [
                 (*body, [*state, self.mask]),
-                self.fragment(*args, 0, 2, sync, tiled=tiled, helpers=helpers, local_gate=local_gate),
+                self.fragment(
+                    *args, 0, 2, sync, tiled=tiled, helpers=helpers, local_gate=local_gate, row_offset=row_offset
+                ),
             ]
             run = (
                 edge.bind(parts, [projected, mixed])

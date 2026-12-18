@@ -183,6 +183,8 @@ def main():
     args.kv_tokens = args.kv_tokens or args.users * args.context
     notices = Path("steps.jsonl")
     options = [*flags(args), "--log-replies"]
+    if args.task in ("swe-short", "swe-easy", "swe-hard"):
+        options.append("--log-token-ids")
     if args.prefix_slots:
         try:
             CacheSize(args.kv_tokens, args.users).check_prefix(args.prefix_slots, args.chunk)

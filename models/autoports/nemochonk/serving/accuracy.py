@@ -14,7 +14,10 @@ import ttnn
 
 from ..reference.fp32 import snapshot_path
 from ..reference.score import score
+from ..tt.cache_size import CacheSize
 from .adapter import NemoChonkForCausalLM
+from .session import fixed, session, trajectory
+from .trajectory import load_turns, options
 
 
 def load(directory, key):
@@ -107,7 +110,13 @@ def run(model, directory, chunk, limit, prefix=None):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("directories", type=Path, nargs="+")
+    p.add_argument("directories", type=Path, nargs="*")
+    p.add_argument(
+        "--session", action="store_true", help="Check cold and restored exact logits for the same teacher tokens"
+    )
+    p.add_argument("--compare", type=Path, help="Directory with accepted session_*.pt teacher logits")
+    p.add_argument("--kv-tokens", type=int, help="Total requested pool, excluding per-user output guards")
+    options(p)
     p.add_argument("--cache", type=Path)
     p.add_argument("--capacity", type=int, default=16)
     p.add_argument("--context", type=int, default=33792)
@@ -115,12 +124,45 @@ def main():
     p.add_argument("--chunk", type=int, default=128)
     p.add_argument("--trace-bytes", type=int, default=256000000)
     a = p.parse_args()
+    if not a.directories and not a.load_log:
+        p.error("Pass a reference directory or --load-log")
+    if (a.load_log or a.compare) and not a.session:
+        p.error("--load-log and --compare require --session")
+    if a.limit < 1 or a.chunk < 1:
+        p.error("Use positive chunk and score lengths")
+    pool = None
+    if a.kv_tokens is not None:
+        if a.kv_tokens < a.context:
+            p.error("KV pool must hold a complete prompt")
+        pool = CacheSize(a.kv_tokens, a.capacity).slots // 32 - 1
+    cases = []
+    if a.session:
+        CacheSize(a.kv_tokens or a.context, a.capacity).check_prefix(16, a.chunk)
+        if a.chunk % 32:
+            p.error("Use block-aligned session chunks")
+        os.environ["NEMO_PREFIX_SLOTS"] = "16"
+        for directory in a.directories:
+            case = fixed(directory.name, load(directory, "tokens"), load(directory, "logits"), a.limit)
+            cases.append(([case], True))
+        if a.load_log:
+            turns = load_turns(a.load_log, a.task_id, a.turn_count)
+            if len(turns) < 2:
+                p.error("Select at least two agent turns for a session restore")
+            cases.append((trajectory(turns, a.limit), False))
+        if any(len(c.inputs) > a.context for group, _ in cases for c in group):
+            p.error("Increase --context to fit the recorded prompts and forced continuations")
     torch.set_num_threads(5)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=a.trace_bytes, l1_small_size=24576)
     try:
-        model = initialize(mesh, a.capacity, a.context, a.cache)
+        model = initialize(mesh, a.capacity, a.context, a.cache, pool=pool)
         try:
+            if a.session:
+                import vllm_tt_plugin
+
+                for group, prime in cases:
+                    session(model, group, a.chunk, accepted=a.compare, clip=vllm_tt_plugin.prefix_hit_clip, prime=prime)
+                return
             for directory in a.directories:
                 run(model, directory, a.chunk, a.limit)
                 if directory.name == "short":

@@ -131,3 +131,15 @@ At bf823b16bb, layer 0 in a TP4 trace with reversed state slots and mixed positi
 The B16 improvement of 200.195 µs at depth four exceeds the 180 µs goal. Use stripes and four weight chunks by default for GDP batches 2, 4, 8 and 16. The check module accepts --striped and --depth 4 12 for the same comparison. The direct transport remains for attention, with independent normalized-index reads. Batch one reads contiguous rows and retains its direct path. Elapsed 0.46 h through queued validation, including overlap with GPQA and CPU work.
 
 Committed reference/precision.py reproduced both earlier CPU BFP8_B trials with identical logits.
+
+### Long physical prompt chunks, estimated 0.35 h starting 03:34
+
+Prefer 512-row internal windows to larger buffers. A receiver on 32 helpers needs 16×24576 B for 512 rows and 64×24576 B for 2048 rows, which alone would exceed 830 KiB. Advance the residual and normalized/output pointers by interleaved DRAM pages, chaining four complete programs within a 2048-row trace. All kernels still use device-side absolute start, lane and valid count. Use the same offset mechanism for sparse, dense and GDP layers. Preserve 128/256-row calls. At 256 rows mode 507 already costs 782 µs so extrapolation is 6.26 ms/2048 rows. Target under 6 ms initially and 4.5 ms after optimization. Four projection weight passes over each 512-row blocked window cost 16 × 33,816,576 B / 475 GB/s = 1.14 ms per 2048 rows as an upper estimate of the weight floor, including repeated down weights that the blocked reader avoids.
+
+At 2ac0347ef7, same-depth B1 compact checks on layers 0 and 70 were 106.160/105.677 µs in BF16 and 79.474/78.601 µs in BFP8_B up only (depth 12), saving 26.686/27.076 µs. Phase through the first device comparison used 0.41 h, including the first GPQA-10 hold. Accuracy in these isolated layers is insufficient to adopt a precision change.
+
+At 2ac0347ef7, BFP8_B up depth 12 plus striped aggregation took 94.444/101.353/114.496/159.047 µs across batches 2/4/8/16 at layer 0. Layer 70 gave 94.658/100.966/114.240/158.314 µs. B16 improved a further 22.7 µs over the depth-4 striped BF16 default.
+
+### Compact recurrence schedule, estimated 0.25 h starting 03:07
+
+A single compact head's 30 µs includes setup, state updates and readback. Matrix math has only a 1.23 µs ideal floor. Move the invariant gamma and mask stores before waiting for the first inputs, reduce beta stores twofold by duplicating each BF16 value within a 32-bit word. Once innovations are solved, produce the gate before the state update, signaling the next projection immediately after writing the last gated output. The unconditional state write still completes before this program returns. This should overlap up to 4 µs of state writes with down projection and save several hundred RISC-V stores per head. Target 4–7 µs. The BF16 and FP32 arithmetic order within each result remains the same.

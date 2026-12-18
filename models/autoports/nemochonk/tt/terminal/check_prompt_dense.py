@@ -20,8 +20,9 @@ from .prompt_dense import bind_dense
 
 def check(mesh, dense, exchange, ref, rows, start):
     print("checking", rows, "prompt rows starting at", start, flush=True)
-    sl = slice(start, start + rows)
-    assert start + rows <= len(ref["post_attention"])
+    count = len(ref["post_attention"])
+    sl = torch.arange(start, start + rows)
+    sl = (sl + 17 * (sl // count)) % count
     res = upload(mesh, ref["post_attention"][sl].reshape(-1, HIDDEN))
     out = allocate(mesh, 3 * rows, HIDDEN)
     op, x, update = bind_dense(dense, exchange, res, out, rows)
