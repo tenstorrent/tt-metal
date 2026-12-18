@@ -110,16 +110,14 @@ def test_flux1_pipeline_performance_speed(
     logger.info(f"  Guidance scale: {guidance_scale}")
     logger.info(f"  Inference steps: {num_inference_steps}")
 
-    pipeline = Flux1Pipeline(
-        device=mesh_device,
-        config=Flux1PipelineConfig.default(
-            mesh_shape=mesh_device.shape,
-            pipeline_config=pipeline_config,
-            width=image_w,
-            height=image_h,
-            checkpoint_name=model_location_generator(f"black-forest-labs/FLUX.1-{model_variant}"),
-        ),
+    config = Flux1PipelineConfig.default(
+        mesh_shape=mesh_device.shape,
+        pipeline_config=pipeline_config,
+        width=image_w,
+        height=image_h,
+        checkpoint_name=model_location_generator(f"black-forest-labs/FLUX.1-{model_variant}"),
     )
+    pipeline = Flux1Pipeline(device=mesh_device, config=config)
 
     # Warmup runs
     for i in range(2):
@@ -186,12 +184,12 @@ def test_flux1_pipeline_performance_speed(
             all_denoising_steps.append(benchmark_profiler.get_duration(f"denoising_step_{j}", i))
 
     # Report results
-    sp_factor = pipeline_config["sp"][0]
-    tp_factor = pipeline_config["tp"][0]
-    encoder_tp_factor = pipeline_config["encoder_tp"][0]
-    vae_tp_factor = pipeline_config["vae_tp"][0]
-    topology = ttnn.Topology.Linear  # Flux1PipelineConfig.default's
-    num_links = pipeline_config["num_links"]
+    sp_factor = config.dit_parallel_config.sequence_parallel.factor
+    tp_factor = config.dit_parallel_config.tensor_parallel.factor
+    encoder_tp_factor = config.encoder_parallel_config.tensor_parallel.factor
+    vae_tp_factor = config.vae_parallel_config.tensor_parallel.factor
+    topology = config.topology
+    num_links = config.num_links
 
     print("\n" + "=" * 80)
     print(f"FLUX.1 {model_variant.upper()} PIPELINE PERFORMANCE RESULTS")
