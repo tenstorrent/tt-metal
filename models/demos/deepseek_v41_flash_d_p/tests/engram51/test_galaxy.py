@@ -98,6 +98,11 @@ def test_galaxy(mesh_device, monkeypatch):
         from .probe import instrument
 
         instrument(mesh, monkeypatch)
+    if os.getenv("ENGRAM51_SENDERS"):
+        from .probe import instrument_senders
+
+        assert os.getenv("ENGRAM51_METHOD") == "direct_pipeline" and os.getenv("ENGRAM51_PROBE")
+        instrument_senders(monkeypatch)
     for method in os.environ.get("ENGRAM51_METHOD", "baseline").split(","):
         assert method in (
             "baseline",
@@ -309,6 +314,23 @@ def compare_trace(mesh, lookup, inputs, load, weights, method: str) -> None:
                 replay()
                 ttnn.synchronize_device(mesh)
                 verify(outputs, name)
+            if os.getenv("ENGRAM51_SENDERS"):
+                for _ in range(6):
+                    replay()
+                    ttnn.synchronize_device(mesh)
+                    assert not any(map(any, lookup.read_status()))
+                    offset = lookup.pkt // 4
+                    metrics = [
+                        s.flatten()[offset : offset + 128].long().reshape(8, 16).tolist()
+                        for s in read_shards(lookup.inbox)
+                    ]
+                    assert all(
+                        r[11] == q and r[12] == j and r[0] > 0
+                        for q, chip in enumerate(metrics)
+                        for j, r in enumerate(chip)
+                    )
+                    assert sum(r[7] for chip in metrics for r in chip) == N * 48
+                    emit("senders", metrics=metrics)
             for batch in (1,) if probe else (1, 16):
                 samples = {"eager": [], "trace": []}
                 boundaries = {"eager": [], "trace": []}
