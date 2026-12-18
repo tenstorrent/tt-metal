@@ -215,6 +215,15 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 20:41Z served_b16 (9edcbb3, MAX_NUM_SEQS=16, interim MQA at B=16): server up in 130 s, no hang, host share 0.0.
+  | batch | prompt | TTFT mean / max | ms/token | tok/s/user | total tok/s |
+  | 1 | 128 | 99 / 100 ms | 14.63 | 68.3 | 65.4 |
+  | 1 | 4096 | 460 / 461 ms | 15.35 | 65.1 | 53.1 |
+  | 16 | 128 | 1413 / 1632 ms | 25.13 | 39.8 | 452.3 |
+  | 16 | 4096 | 4253 / 7743 ms | 49.08 | 20.4 | 194.5 |
+  Every step runs the B=16 layout, so 1 user is 2.2x slower than on the B=1 server (6.57 ms). Fix: decode buckets
+  {1, 4, 16} in one server (framework agent). B=16 4096 ms/token includes the other users' prefills interleaved.
+  26 trace re-captures (1.28 s) in the run. warm_prefill now also warms continuations (3abdda2, opt-in with buckets).
 - 20:3xZ test integrity: test_gdp_block and other fused tests exited 0 after printing FAIL until the fused-block
   agent's latest commit; results from earlier snapshots were read from their PASS/FAIL lines, not rc.
 - 20:28Z short eval swe-short (served, 2460bb7d6cd, batch 1 server, effort max, mini-swe-agent, 4 workers): 1/2
