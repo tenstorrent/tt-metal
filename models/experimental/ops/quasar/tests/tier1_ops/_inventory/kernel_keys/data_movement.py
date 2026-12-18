@@ -847,9 +847,15 @@ def _key_untilize(rec, op):
     if _prod(t["shape"]) == 0:
         return ("NO_DEVICE_OP", "empty")
     out_mem = _mem_arg(rec, None) or t.get("mem")
-    return _key_untilize_core(
-        op, t, out_mem, bool(_arg(rec, None, "use_multicore", True)), bool(_arg(rec, None, "sub_core_grids"))
-    )
+    sub = bool(_arg(rec, None, "sub_core_grids"))
+    if sub and not _sh(t.get("mem")):
+        # untilize_device_operation.cpp (quasar and mainline, #51216): the sub_core_grids writer only handles a single
+        # tile row (ntiles_per_column = tensor height / 32 must be 1)
+        s = list(t["shape"]) or [1]
+        rows = _prod(s[:-2]) * (-(-s[-2] // T) * T) if len(s) >= 2 else T
+        if rows // T != 1:
+            return (op, "FATAL", "sub_core_grids_multi_tile_row")
+    return _key_untilize_core(op, t, out_mem, bool(_arg(rec, None, "use_multicore", True)), sub)
 
 
 def _key_uwu(rec, op):
@@ -915,7 +921,34 @@ def _shrink_to_layout(rec, op):
         if isinstance(mo, dict) and _sh(mo) and len(c["args"]) > 3:
             c["args"][3] = dict(_mk_mem(mo, shp, _arg(rec, 1), t["dtype"]), k="mem")
 
-    return _shrink_single_tensor(rec, op, fix)
+    cands = _shrink_single_tensor(rec, op, fix)
+    if _arg(rec, 1, "layout") != "TILE":
+        return cands
+
+    # A sharded input keeps its shard spec through to_layout(TILE): tensor_layout.cpp:88 requires the physical
+    # shard to be tile sized and tensor_spec.cpp:201 requires the tile-padded tensor to fit the shard grid. The
+    # generic resize sizes a height shard from the row-major rows, so rebuild it as [32, W] tiles on as many
+    # cores as the tile-padded height needs (the model's shard is [32, W] too); drop candidates that cannot fit.
+    def tile_fit(c):
+        t_in = _arg(c, 0, "input_tensor") or {}
+        mem = t_in.get("mem") or {}
+        sh = mem.get("shard")
+        if not sh:
+            return True
+        if mem.get("layout") != "HEIGHT_SHARDED":
+            return not any(int(x) % T for x in sh["shape"])
+        shape = list(t_in["shape"])
+        rows = _rup(shape[-2]) if len(shape) >= 2 else T
+        for d in shape[:-2]:
+            rows *= d
+        n = -(-rows // T)
+        if n > 2:
+            return False
+        sh["shape"] = [T, _rup(shape[-1])]
+        sh["grid"] = [[0, 0, n - 1, 0]]
+        return True
+
+    return [c for c in cands if tile_fit(c)]
 
 
 def _shrink_twvp(rec, op):

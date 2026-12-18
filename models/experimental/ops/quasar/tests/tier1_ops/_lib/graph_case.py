@@ -117,6 +117,7 @@ import torch
 
 import ttnn
 from models.experimental.ops.quasar.tests.tier1_ops._lib import op_utils as U
+from models.experimental.ops.quasar.tests.tier1_ops._lib import known_failures
 
 
 def _env_flag(*names):
@@ -141,9 +142,9 @@ def _capacity_skip(why):
 DTYPE = {
     "BFLOAT16": ttnn.bfloat16,
     "FLOAT32": ttnn.float32,
-    "UINT32": ttnn.uint32,
+    "UINT32": ttnn.int32,
     "INT32": ttnn.int32,
-    "UINT16": ttnn.uint16,
+    "UINT16": ttnn.int32,
     "UINT8": ttnn.uint8,
     # MX: per-element E4M3 under a shared E8M0 scale per 32 elements (``LLK MxFp8P``). TILE only:
     # ``ttnn.from_torch`` packs it on the host (tt_metal/impl/tensor/mx_host_packing.hpp,
@@ -183,6 +184,7 @@ ORIENTATION = {"ROW_MAJOR": ttnn.ShardOrientation.ROW_MAJOR, "COL_MAJOR": ttnn.S
 # =============================================================================
 
 
+@functools.lru_cache(maxsize=None)  # called once per case at collection; the arch can't change in a process
 def is_quasar() -> bool:
     try:
         return "quasar" in ttnn.get_arch_name()
@@ -547,6 +549,11 @@ _L1_NEVER_FITS = re.compile(r"each bank needs to store (\d+) B, but bank size is
 _L1_NEVER_FITS_HYBRID = re.compile(r"\bL1 across \d+ banks \((\d+) B per bank\), bank size is (\d+) B")
 
 
+# An op that places one worker per DRAM bank (get_optimal_dram_bank_to_logical_worker_assignment) and needs more banks
+# than the part has (topk_router_gpt_program_factory.cpp: "requires at least N DRAM-aligned cores, got M").
+_DRAM_WORKERS_SHORT = re.compile(r"requires at least (\d+) DRAM-aligned cores, got (\d+)")
+
+
 def _l1_never_fits(msg):
     """(needed, bank) when an L1 OOM can never succeed on this part (from gpt_oss), else None."""
     m = _L1_NEVER_FITS.search(msg) if "L1 buffer across " in msg else None
@@ -749,6 +756,7 @@ class _Ctx:
         self.torch_inputs = {}
         self.per_device = {}
         self.keepalive = []
+        self.routed = False  # set by run_case: the call goes to a ttnn.experimental.quasar copy
 
 
 def _semaphore(ctx):
@@ -825,10 +833,20 @@ def _slice_bound_tensor(ctx, which):
     )
 
 
-def _enum_from_text(text):
-    """'DispatchAlgorithm.SPARSE_UNICAST' -> the enum member on ttnn / ttnn.experimental / ttnn.transformer."""
+def _enum_from_text(text, routed=False):
+    """'DispatchAlgorithm.SPARSE_UNICAST' -> the enum member on ttnn / ttnn.experimental / ttnn.transformer.
+
+    A call routed to a Quasar copy takes the copy's own enum type when it has one
+    (``ttnn.experimental.quasar.RoutedExpertActivation``, not the deepseek_prefill one)."""
     owner, _, member = text.partition(".")
-    for mod in (ttnn, getattr(ttnn, "experimental", None), getattr(ttnn, "transformer", None)):
+    mods = [ttnn, getattr(ttnn, "experimental", None), getattr(ttnn, "transformer", None)]
+    if routed:
+        # The copy's enums are registered on the native submodule; ttnn.experimental.quasar may not re-export them.
+        native = getattr(
+            getattr(getattr(getattr(ttnn, "_ttnn", None), "operations", None), "experimental", None), "quasar", None
+        )
+        mods[:0] = [getattr(getattr(ttnn, "experimental", None), "quasar", None), native]
+    for mod in mods:
         cls = getattr(mod, owner, None) if mod is not None else None
         if cls is not None and hasattr(cls, member):
             return getattr(cls, member)
@@ -896,7 +914,7 @@ def _resolve_placeholder(name, value, ctx):
         shape = ctx.case["args"][0]["shape"]
         return [0] * len(shape) if name == "begins" else list(shape)
     if "." in value and value.split(".")[0][:1].isupper():
-        enum = _enum_from_text(value)
+        enum = _enum_from_text(value, routed=ctx.routed)
         if enum is not None:
             return enum
     if ctx.op_name == "ttnn.Tensor.__getitem__" and value.startswith("["):
@@ -1055,6 +1073,15 @@ def build_slice_config(spec):
     return ttnn.Op2DSliceConfig(slice_type=member, num_slices=int(fields["num_slices"]))
 
 
+# Ctor fields without a default that extraction did not record (the model built the config from a helper):
+# the helper's values (1D: in0 multicast over a fused batch; 2D: no transposed multicast; sharded norm: not in place).
+_REQUIRED_CFG_DEFAULTS = {
+    "MatmulMultiCoreReuseMultiCast1DProgramConfig": {"mcast_in0": True, "fuse_batch": True},
+    "MatmulMultiCoreReuseMultiCastProgramConfig": {"transpose_mcast": False, "fuse_batch": False},
+    "LayerNormShardedMultiCoreProgramConfig": {"inplace": False},
+}
+
+
 def build_config(spec, mesh_device, routed=False):
     """Rebuild a recorded cfg (program / conv / slice / compute config). Capacity -> skip; else build or fail."""
     kind = spec["kind"]
@@ -1076,6 +1103,9 @@ def build_config(spec, mesh_device, routed=False):
         if value is None and name in ("fused_activation", "sub_core_grids", "allowed_worker_cores"):
             continue  # optional, default None
         kwargs[name] = value
+    if kwargs:  # a notes-only record builds nothing (see _notes_only_cfg); otherwise fill required fields
+        for name, default in _REQUIRED_CFG_DEFAULTS.get(kind, {}).items():
+            kwargs.setdefault(name, default)
     if routed:
         for name, default in QUASAR_CONFIG_DROPPED_FIELDS.get(kind, {}).items():
             if name in kwargs and kwargs[name] == default:
@@ -1495,10 +1525,23 @@ def _mesh_mapper_for(per_device, mesh_device):
     )
 
 
+# Inputs that keep their recorded unsigned dtype instead of running as int32. On Quasar topk runs 16-bit
+# indices as Int16 internally, and embedding reads its ids as raw bytes in its data-movement kernels; both
+# reject int32 here.
+_KEEP_UNSIGNED = {("ttnn.topk", "indices_tensor"), ("ttnn.embedding", "0"), ("ttnn.embedding", "input_tensor")}
+_UNSIGNED_DTYPE = {"UINT32": ttnn.uint32, "UINT16": ttnn.uint16}
+
+
+def _input_dtype(spec, op_name, key):
+    if (op_name, key.split("[")[0]) in _KEEP_UNSIGNED and spec["dtype"] in _UNSIGNED_DTYPE:
+        return _UNSIGNED_DTYPE[spec["dtype"]]
+    return DTYPE[spec["dtype"]]
+
+
 def build_tensor(spec, ctx, key):
     """Materialize one recorded input tensor. Returns the ttnn tensor; records the torch values it holds."""
     case, op_name, mesh_device = ctx.case, ctx.op_name, ctx.mesh_device
-    dtype, layout = DTYPE[spec["dtype"]], LAYOUT[spec["layout"]]
+    dtype, layout = _input_dtype(spec, op_name, key), LAYOUT[spec["layout"]]
     if _is_host_spec(spec) or (op_name, key) in HOST_INPUT:
         data = _torch_data(spec, case, op_name, key)
         tt = ttnn.from_torch(data, dtype=dtype, layout=layout)
@@ -2112,13 +2155,12 @@ def _ref_pad(v):
 
 
 def _ref_tilize_with_val_padding(v):
-    x, shape, value = v.t("0"), v.get(1, "output_tensor_shape"), v.get(2, "pad_value", 0)
+    """The output's LOGICAL shape is the input's (TilizeWithValPaddingDeviceOperation::compute_output_specs);
+    output_tensor_shape only sets the padded shape, which to_torch does not read back."""
+    x, shape = v.t("0"), v.get(1, "output_tensor_shape")
     if not isinstance(shape, (list, tuple)) or len(shape) != x.dim():
         return None
-    flat = []
-    for have, want in reversed(list(zip(x.shape, shape))):
-        flat += [0, int(want) - int(have)]
-    return torch.nn.functional.pad(x, flat, value=float(value or 0))
+    return x
 
 
 def _ref_untilize_with_unpadding(v):
@@ -2195,6 +2237,11 @@ def _ref_embedding(v):
     ids, table = v.first("0", "input_tensor"), v.first("1", "weight")
     if ids is None or table is None:
         return None
+    # embedding.cpp: rank-1 ids -> [S, H], else [ids.shape[0], ids.shape[-1], H] (middle dims must be 1)
+    if ids.dim() > 2:
+        if ids.numel() != ids.shape[0] * ids.shape[-1]:
+            return None
+        ids = ids.reshape(ids.shape[0], ids.shape[-1])
     return torch.nn.functional.embedding(ids.long(), table.reshape(-1, table.shape[-1]))
 
 
@@ -2226,7 +2273,8 @@ def _ref_create_qkv_heads(v):
     """[B, 1, S, (H + 2 KV) * D] -> Q [B, H, S, D], K/V [B, KV, S, D] (no fused kv input, K not transposed)."""
     x = v.t("0")
     heads, kv = v.kw("num_heads"), v.kw("num_kv_heads", v.kw("num_heads"))
-    if x.dim() != 4 or not isinstance(heads, int) or v.kw("transpose_k_heads") or "1" in v.ctx.per_device:
+    # transpose_k_heads defaults to True (nlp_create_qkv_heads_nanobind.cpp)
+    if x.dim() != 4 or not isinstance(heads, int) or v.kw("transpose_k_heads", True) or "1" in v.ctx.per_device:
         return None
     width = x.shape[-1]
     if width % (heads + 2 * kv):
@@ -3180,7 +3228,73 @@ def _qkv_exchange_semaphores(ctx, args, kwargs):
     return sems
 
 
+def _gathered_kv(index):
+    """Ring SDPA's persistent all-gather landing buffer for the local K (index 1) or V (index 2): that tensor's
+    shape with the gather dim times the ring size, same dtype, TILE DRAM interleaved, replicated (zeros). The
+    validate (ring_joint_sdpa_device_operation.cpp:158-217) requires exactly that; the models get it from
+    ccl_manager.get_ag_ping_pong_buffer, which static analysis records as a placeholder string."""
+
+    def build(ctx, args, kwargs):
+        src = args[index]
+        dim = int(kwargs.get("dim", 2))
+        axis = int(kwargs.get("cluster_axis", 1))
+        ring = int(tuple(ctx.mesh_device.shape)[axis])
+        shape = list(ctx.case["args"][index]["shape"])
+        shape[dim] *= ring
+        buf = ttnn.zeros(
+            shape,
+            dtype=src.dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=ctx.mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        ctx.keepalive.append(buf)
+        return buf
+
+    return build
+
+
+# create_stats_buffer keyword arguments each DiT fused norm passes through (their nanobind signatures)
+_DIT_STATS_KWARGS = {
+    "rmsnorm": ("num_heads_per_device", "per_head_norm", "weight", "transformation_mat", "rope_cos", "rope_sin"),
+    "layernorm": ("num_heads_per_device", "weight", "transformation_mat", "rope_cos", "rope_sin"),
+    "groupnorm": (),
+}
+
+
+def _dit_stats_buffer(ctx, args, kwargs):
+    """The DiT fused norms' persistent stats DRAM scratch, required on the all-gather path (TP>1, whole-row norm:
+    dit_fused_distributed_rmsnorm_device_operation.cpp:38-44). Models allocate it with the op's
+    *_create_stats_buffer (recorded as the placeholder 'stats buffer (create_stats_buffer)', which resolves to
+    None); that helper returns None where the op needs none."""
+    kind = ctx.op_name.rsplit("_", 1)[-1]
+    create = getattr(ttnn.experimental, f"dit_fused_distributed_{kind}_create_stats_buffer")
+    names = ("input_tensor", "num_groups", "cluster_axis") if kind == "groupnorm" else ("input_tensor", "cluster_axis")
+    vals = [args[i] if i < len(args) else kwargs.get(n) for i, n in enumerate(names)]
+    if kind == "groupnorm":
+        return create(*vals, ctx.mesh_device)
+    extra = {n: kwargs[n] for n in _DIT_STATS_KWARGS[kind] if kwargs.get(n) is not None}
+    if kwargs.get("num_preferred_links") is not None:
+        extra["num_links"] = kwargs["num_preferred_links"]
+    if kwargs.get("row_capacity") is not None:
+        extra["row_capacity"] = kwargs["row_capacity"]
+    buf = create(*vals, ctx.mesh_device, **extra)
+    if buf is not None:
+        ctx.keepalive.append(buf)
+    return buf
+
+
 _AG2 = {"multi_device_global_semaphore": _sems(2)}
+_DIT_NORM = {**_AG2, "mesh_device": _mesh, "persistent_output_buffer": _dit_stats_buffer}
+_RING_SDPA = (
+    {
+        **_AG2,
+        "mesh_device": _mesh,
+        "persistent_output_buffer_k": _gathered_kv(1),
+        "persistent_output_buffer_v": _gathered_kv(2),
+    },
+    6,
+)
 _RS3 = {"multi_device_global_semaphore": _sems(3)}
 
 # op -> {kwarg: builder(ctx, args, kwargs)}; positional index the kwarg would occupy, to not double-pass it.
@@ -3195,14 +3309,16 @@ REQUIRED_ARGS = {
         {**_RS3, "reduce_scatter_core_grid_offset": _last_row_offset},
         3,
     ),
-    "ttnn.experimental.dit_fused_distributed_rmsnorm": ({**_AG2, "mesh_device": _mesh}, 3),
-    "ttnn.experimental.dit_fused_distributed_layernorm": ({**_AG2, "mesh_device": _mesh}, 3),
-    "ttnn.experimental.dit_fused_distributed_groupnorm": ({**_AG2, "mesh_device": _mesh}, 4),
+    "ttnn.experimental.dit_fused_distributed_rmsnorm": (_DIT_NORM, 3),
+    "ttnn.experimental.dit_fused_distributed_layernorm": (_DIT_NORM, 3),
+    "ttnn.experimental.dit_fused_distributed_groupnorm": (_DIT_NORM, 4),
     "ttnn.experimental.neighbor_pad_async": ({"neighbor_semaphore": _np_sems, "barrier_semaphore": _np_sems}, 6),
     "ttnn.experimental.neighbor_pad_halo": (
         {"h_neighbor_semaphore": _sem1, "barrier_semaphore": _sem1, "w_neighbor_semaphore": _sem1},
         2,
     ),
+    "ttnn.transformer.ring_joint_scaled_dot_product_attention": _RING_SDPA,
+    "ttnn.transformer.sparse_ring_sdpa": _RING_SDPA,
     "ttnn.experimental.kda.qkv_causal_conv1d_silu_with_carry": (
         {"exchange_buffer": _qkv_exchange_buffer, "exchange_semaphores": _qkv_exchange_semaphores},
         9,
@@ -3218,13 +3334,37 @@ def _inject_required(op_name, args, kwargs, ctx):
     if len(args) > first_pos:
         return  # the record passed them positionally
     for name, build in builders.items():
-        if name not in kwargs:
+        if kwargs.get(name) is None:  # absent, or a placeholder the resolver maps to None
             kwargs[name] = build(ctx, args, kwargs)
+
+
+_COMMUTATIVE_SCALAR_FIRST = frozenset({"ttnn.add", "ttnn.multiply", "ttnn.mul"})
 
 
 def _adapt_case(op_name, case):
     """Record-shape fixes applied before materialization (returns a copy when it changes anything)."""
     kwargs = case["kwargs"]
+    args = case["args"]
+    if (
+        op_name in _COMMUTATIVE_SCALAR_FIRST
+        and len(args) == 2
+        and args[0].get("k") == "lit"
+        and isinstance(args[0].get("v"), (int, float))
+        and args[1].get("k") == "t"
+    ):
+        # ``1.0 + x`` records as add(1.0, x); the binding takes the tensor first, and the program is the same
+        case = copy.deepcopy(case)
+        case["args"] = [case["args"][1], case["args"][0]]
+        kwargs = case["kwargs"]
+    if op_name.endswith("slice_write") and len(args) == 2 and {"begins", "ends"} <= set(kwargs):
+        # slice_write(input, output, start, end, step) is positional (minimax_h3 calls it so); the record spells
+        # the bounds as begins/ends placeholders. Write the whole input at the origin of the output, step 1.
+        case = copy.deepcopy(case)
+        shape = list(case["args"][0]["shape"])
+        for name in ("begins", "ends"):
+            case["kwargs"].pop(name)
+        case["args"] += [{"k": "lit", "v": v} for v in ([0] * len(shape), shape, [1] * len(shape))]
+        kwargs = case["kwargs"]
     if "mmrs_params" in kwargs:
         # minimal_matmul_strided_reduce_scatter_async has no mmrs_params kwarg: the record carries the
         # model's FusedMMRSConfig; its real fields are kwargs of the op (blocking is a model-side table).
@@ -3506,7 +3646,7 @@ def _run_dram_prefetcher(op, case, mesh_device):
     )
     tt_addrs = ttnn.from_torch(
         addrs,
-        dtype=ttnn.uint32,
+        dtype=ttnn.int32,
         device=mesh_device,
         memory_config=addr_mem,
         mesh_mapper=ttnn.replicate_tensor_to_mesh_mapper(mesh_device),
@@ -3542,7 +3682,17 @@ SPECIAL_RUNNERS = {"ttnn.dram_prefetcher": _run_dram_prefetcher}
 _DESTINATION_KWARGS = {"output_tensor"}
 
 
+# Ops whose factory hard-codes a minimum compute grid (x, y).
+_REQUIRED_GRID = {
+    # unified_routed_expert_ffn_types.hpp:28-29 kCoreGridX/Y, checked in the program factory (:233)
+    "ttnn.experimental.deepseek_prefill.unified_routed_expert_moe": (11, 8),
+}
+
+
 def _check_required_cores(op_name, case, mesh_device):
+    grid = _REQUIRED_GRID.get(op_name)
+    if grid is not None:
+        _check_grid_fits(grid, mesh_device, f"{op_name} fixed compute grid")
     fn = _REQUIRED_CORES.get(op_name)
     n = fn(case) if fn is not None else None
     if isinstance(n, int):
@@ -3582,7 +3732,8 @@ def run_case(op_name, case, mesh_device):
     _check_required_cores(op_name, case, mesh_device)
     case = _adapt_case(op_name, case)
     ctx = _Ctx(mesh_device, case, op_name)
-    args, kwargs = _build_call(op_name, case, ctx, routed=quasar_path is not None)
+    ctx.routed = quasar_path is not None
+    args, kwargs = _build_call(op_name, case, ctx, routed=ctx.routed)
     ctx.kwargs = kwargs
 
     try:
@@ -3591,6 +3742,11 @@ def run_case(op_name, case, mesh_device):
         never = _l1_never_fits(str(e))
         if never is not None:
             _capacity_skip(f"L1 buffer needs {never[0]} B per bank; bank is {never[1]} B on this device")
+        short = _DRAM_WORKERS_SHORT.search(str(e))
+        if short is not None:
+            _capacity_skip(
+                f"needs {short.group(1)} DRAM-aligned worker cores (one per DRAM bank); device has {short.group(2)}"
+            )
         raise
 
     tensors = _output_tensors(out)
@@ -3632,7 +3788,7 @@ _EMU_MAX_ROWS = 128
 _EMU_GRID = (2, 1)  # the 2-node emulator's compute grid (x, y), the grid the shrinker targets
 _EMU_MAX_INPUT_BYTES = 16 << 20
 _EMU_MAX_SCALAR_ELEMS = {"ttnn.argmax": 1 << 20}
-_ELEM_BYTES = {"FLOAT32": 4, "INT32": 4, "UINT32": 4, "BFLOAT16": 2, "UINT16": 2, "UINT8": 1, "MXFP8_E4M3": 1.03125}
+_ELEM_BYTES = {"FLOAT32": 4, "INT32": 4, "UINT32": 4, "BFLOAT16": 2, "UINT16": 4, "UINT8": 1, "MXFP8_E4M3": 1.03125}
 # Ops whose arg 0 is a cache, not the activation that decides "prefill sized".
 _PRIMARY_ARG = {
     "ttnn.experimental.paged_update_cache": 1,
@@ -3747,5 +3903,8 @@ def case_params(cases):
         if multi and _topology(case) == "Ring":
             fixture["fabric_config"] = ttnn.FabricConfig.FABRIC_1D_RING
         marks = [pytest.mark.emulator] if fits_emulator(case) else []
+        # The tables record Quasar failures; on Wormhole/Blackhole resolve_op runs the mainline op.
+        if is_quasar():
+            marks += known_failures.marks_for(case)
         params.append(pytest.param(case, fixture, id=case["id"], marks=marks))
     return params

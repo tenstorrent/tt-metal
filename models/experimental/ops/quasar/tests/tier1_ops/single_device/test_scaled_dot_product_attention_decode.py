@@ -96,7 +96,10 @@ CASES = [
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             }
         ],
-        "notes": "",
+        "notes": (
+            " | fix: nlp_create_qkv_heads_decode default HEIGHT shard spelled out ([round_up("
+            "heads,32), head_dim] per batch row)"
+        ),
         "id": "00_1x1x32x32_bf16_hs-l1_ddf390",
         "kernel_key": [
             "SdpaDecodeProgramFactory",
@@ -775,7 +778,10 @@ CASES = [
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             }
         ],
-        "notes": "",
+        "notes": (
+            " | fix: nlp_create_qkv_heads_decode default HEIGHT shard spelled out ([round_up("
+            "heads,32), head_dim] per batch row)"
+        ),
         "id": "06_1x1x32x32_bf16_hs-l1_c26f1b",
         "kernel_key": [
             "SdpaDecodeProgramFactory",

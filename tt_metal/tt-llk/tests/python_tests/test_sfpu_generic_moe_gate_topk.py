@@ -404,6 +404,7 @@ def _check_moe_gate(
             test_name="sources/sfpu_generic_moe_gate_topk_test.cpp",
             formats=formats,
             templates=[
+                LOOP_FACTOR(1),
                 DEST_SYNC(DestSync.Half),
                 MOE_GATE_TOPK(
                     num_selected_experts=num_selected_experts,
@@ -417,7 +418,7 @@ def _check_moe_gate(
                 MOE_GATE_TOPK_STIMULUS(spread_biased_scores=spread_biased_scores),
                 MOE_GATE_NORMALIZE_PARAMS(eps_bits=EPS_BITS, scale_bits=SCALE_BITS),
             ],
-            runtimes=[LOOP_FACTOR(1), TILE_COUNT(1)],
+            runtimes=[TILE_COUNT(1)],
             variant_stimuli=StimuliConfig(
                 src_A,
                 formats.input_format,

@@ -98,6 +98,10 @@ void ValidateFabricConnectionsSpec(
 void ValidateFabricConnectionBindings(const KernelSpec& kernel);
 void ValidateFabricConnectionsUsed(const ValidationContext& ctx);
 
+// mesh_socket.cpp
+void ValidateMeshSocketBindings(const KernelSpec& kernel);
+void ValidateMeshSocketParametersUsed(const ValidationContext& ctx);
+
 // tensor.cpp
 void ValidateTensorBindings(const KernelSpec& kernel);
 void ValidateTensorParametersUsed(const ValidationContext& ctx);

@@ -100,6 +100,33 @@ def test_no_match_lists_valid_options(tests_yaml: Path):
     assert "Valid combinations" in r.stdout
 
 
+def test_deprecated_legs_neither_match_nor_list(tmp_path: Path):
+    path = tmp_path / "tests.yaml"
+    path.write_text(
+        textwrap.dedent(
+            """\
+            - name: Old
+              model: Qwen/Qwen2.5-VL-7B-Instruct
+              skus:
+                wh_llmbox:
+                  timeout: 10
+                  tier: deprecated
+            - name: Live
+              model: google/gemma-4-E2B-it
+              skus:
+                wh_n150:
+                  timeout: 10
+                  tier: 3
+            """
+        )
+    )
+    r = run(path, "wh_llmbox", "all", "all")
+    assert r.returncode == 1
+    assert "Qwen2.5-VL-7B" not in r.stdout
+    assert "deprecated" not in r.stdout
+    assert "google/gemma-4-E2B-it" in r.stdout
+
+
 def test_usage_error_on_wrong_argc(tests_yaml: Path):
     r = subprocess.run(
         [sys.executable, str(SCRIPT), str(tests_yaml), "wh_n150"],

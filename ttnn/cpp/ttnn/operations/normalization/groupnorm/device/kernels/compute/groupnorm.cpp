@@ -66,8 +66,10 @@ ALWI void reduce_partial_statistics(
 }
 
 // Copies a group's statistic tile into an output CB, from which the writer stores the mean/rstd outputs.
-template <uint32_t stat_id, uint32_t out_id>
-void copy_stat_for_writer(DataflowBuffer& stat) {
+// The DFB type is a template parameter: on Quasar DataflowBuffer is a class template, so a bare
+// DataflowBuffer& parameter does not compile there.
+template <uint32_t stat_id, uint32_t out_id, typename StatDfb>
+void copy_stat_for_writer(StatDfb& stat) {
     DataflowBuffer out(out_id);
     ckl::eltwise_chain(
         ckl::IterationShape::one_tile(),
@@ -281,7 +283,8 @@ void kernel_main() {
     std::uint32_t index_subblock_w_offset = 0;
     std::uint32_t index_h_offset = 0;
     bool apply_gamma_beta[block_w];
-    constexpr std::uint32_t data_per_core_N_per_group = (per_core_N * tile_width / group);
+    // Logical channels per group; per_core_N * tile_width / group would count the C tile padding.
+    constexpr std::uint32_t data_per_core_N_per_group = get_named_compile_time_arg_val("num_channels_per_group");
 
     constexpr int dfb_outgamma_id = do_beta ? dfb_in_id : dfb_out0_id;
     constexpr int dfb_inbeta_id = do_gamma ? dfb_outgamma_id : dfb_reread_write_out_id;
@@ -973,8 +976,9 @@ void kernel_main() {
                         index_block_w += 1;
                     }
 
-                    const bool is_past_end_of_group =
-                        (((w + index_g_offset) + 1) * tile_width) > ((g + 1) * data_per_core_N_per_group);
+                    // The last group completes every tile it touches, including the C tile padding.
+                    const bool is_past_end_of_group = (g + 1 < group) && ((((w + index_g_offset) + 1) * tile_width) >
+                                                                          ((g + 1) * data_per_core_N_per_group));
                     apply_gamma_beta[w] = !is_past_end_of_group;
                 }
                 dfb_xmm.pop_front(static_cast<uint16_t>(out_block_hw_normal));

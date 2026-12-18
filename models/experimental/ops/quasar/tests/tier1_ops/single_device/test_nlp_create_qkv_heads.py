@@ -46,29 +46,7 @@ CASES = [
             "transpose_k_heads": {"k": "lit", "v": False},
             "memory_config": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None, "k": "mem"},
         },
-        "outs": [
-            {
-                "k": "t",
-                "shape": [1, 20, 1, 64],
-                "dtype": "BFLOAT16",
-                "layout": "TILE",
-                "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
-            },
-            {
-                "k": "t",
-                "shape": [1, 20, 1, 64],
-                "dtype": "BFLOAT16",
-                "layout": "TILE",
-                "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
-            },
-            {
-                "k": "t",
-                "shape": [1, 20, 1, 64],
-                "dtype": "BFLOAT16",
-                "layout": "TILE",
-                "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
-            },
-        ],
+        "outs": [],
         "notes": "",
         "id": "00_1x1x32x192_bf16_i-dram_62c77b",
         "kernel_key": [
@@ -137,15 +115,7 @@ CASES = [
             "num_kv_heads": {"k": "lit", "v": 0},
             "transpose_k_heads": {"k": "lit", "v": False},
         },
-        "outs": [
-            {
-                "k": "t",
-                "shape": [1, 8, 1024, 64],
-                "dtype": "BFLOAT16",
-                "layout": "TILE",
-                "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
-            }
-        ],
+        "outs": [],
         "notes": "",
         "id": "01_1x1x32x64_bf16_i-dram_e1fe09",
         "kernel_key": [
@@ -216,15 +186,7 @@ CASES = [
             "num_heads": {"k": "lit", "v": 1},
             "num_kv_heads": {"k": "lit", "v": 0},
         },
-        "outs": [
-            {
-                "k": "t",
-                "shape": [1, 20, 1, 64],
-                "dtype": "BFLOAT16",
-                "layout": "TILE",
-                "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
-            }
-        ],
+        "outs": [],
         "notes": "x2 (K and V separately); [0] used; test feeds 1-token encoder states [B,1,1280]",
         "id": "02_1x1x32x64_bf16_i-dram_e9390a",
         "kernel_key": [
@@ -274,29 +236,7 @@ CASES = [
             "transpose_k_heads": {"k": "lit", "v": False},
             "memory_config": {"layout": "INTERLEAVED", "buffer": "L1", "shard": None, "k": "mem"},
         },
-        "outs": [
-            {
-                "k": "t",
-                "shape": [1, 4, 128, 256],
-                "dtype": "BFLOAT16",
-                "layout": "TILE",
-                "mem": {"layout": "INTERLEAVED", "buffer": "L1", "shard": None},
-            },
-            {
-                "k": "t",
-                "shape": [1, 1, 128, 256],
-                "dtype": "BFLOAT16",
-                "layout": "TILE",
-                "mem": {"layout": "INTERLEAVED", "buffer": "L1", "shard": None},
-            },
-            {
-                "k": "t",
-                "shape": [1, 1, 128, 256],
-                "dtype": "BFLOAT16",
-                "layout": "TILE",
-                "mem": {"layout": "INTERLEAVED", "buffer": "L1", "shard": None},
-            },
-        ],
+        "outs": [],
         "notes": "_make_heads: q_flat + kv",
         "id": "03_1x1x32x1024_bf16_i-l1_2feedf",
         "kernel_key": [
@@ -335,15 +275,7 @@ CASES = [
             "transpose_k_heads": {"k": "lit", "v": False},
             "runtime_rows": {"k": "lit", "v": True},
         },
-        "outs": [
-            {
-                "k": "t",
-                "shape": [1, 14, 256, 128],
-                "dtype": "BFLOAT16",
-                "layout": "TILE",
-                "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
-            }
-        ],
+        "outs": [],
         "notes": "",
         "id": "04_1x1x32x128_bf16_i-dram_82efcc",
         "kernel_key": ["NlpCreateHeadsDeviceOperation::InterleavedRuntimeRows", "fused", "untied", "noT", "noqsplit"],

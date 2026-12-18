@@ -11,6 +11,7 @@
 #include <cstdint>
 
 #include "experimental/llk_math_eltwise_binary_custom.h"
+#include "experimental/llk_math_matmul_custom_no_mop.h"
 #include "experimental/llk_math_reduce_custom.h"
 #include "llk_math_common.h"
 #include "llk_math_eltwise_unary_datacopy.h"
@@ -93,6 +94,12 @@ inline void _llk_math_reduce_block_max_row_reinit_wrapper_(const ckernel::Tensor
     _llk_math_reduce_block_max_row_init_<block_ct_dim, is_fp32_dest_acc_en>(tensor_shape);
 }
 
+template <MathFidelity math_fidelity, int THROTTLE_LEVEL>
+inline void _llk_math_matmul_reinit_no_mop_wrapper_(const bool transpose, const std::uint32_t ct_dim, const std::uint32_t rt_dim)
+{
+    matmul_reinit_no_mop<math_fidelity, THROTTLE_LEVEL>(transpose, ct_dim, rt_dim);
+}
+
 #elif defined(ARCH_BLACKHOLE)
 
 template <EltwiseBinaryType type, BroadcastType bcast_type, MathFidelity math_fidelity>
@@ -140,6 +147,15 @@ template <std::uint32_t block_ct_dim /*maybe_unused*/, bool is_fp32_dest_acc_en 
 inline void _llk_math_reduce_block_max_row_reinit_wrapper_([[maybe_unused]] const ckernel::TensorShape& tensor_shape)
 {
     reduce_max_row_configure_addrmod_reinit_minimal();
+}
+
+// Blackhole's LLK has no matmul_reinit_no_mop; this is the body of the Blackhole llk_api llk_math_matmul_reinit_no_mop.
+template <MathFidelity math_fidelity, int THROTTLE_LEVEL>
+inline void _llk_math_matmul_reinit_no_mop_wrapper_(
+    const bool transpose, [[maybe_unused]] const std::uint32_t ct_dim, [[maybe_unused]] const std::uint32_t rt_dim)
+{
+    matmul_configure_addrmod_reinit<math_fidelity, THROTTLE_LEVEL>(transpose);
+    math::reset_counters(p_setrwc::SET_ABD_F);
 }
 
 #else

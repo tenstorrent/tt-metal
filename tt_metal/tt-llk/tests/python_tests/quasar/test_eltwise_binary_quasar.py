@@ -59,7 +59,7 @@ from helpers.test_variant_parameters import (
     UNPACK_TRANS_WITHIN_FACE,
     generate_input_dim,
 )
-from helpers.tile_constants import is_mx_unsupported_tile_dims
+from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
@@ -159,10 +159,16 @@ def eltwise_binary_tile_dimensions(
         is_perf=is_perf,
     ):
         return [(32, 32)]
-    # Cover full, single-face, narrow, and sparse two-face tiles.
-    tile_sizes = [(32, 32), (16, 16), (32, 16), (1, 32)]
+    # 16x32 reduces to the same 2-face, 16-row path as 32x16 on this kernel.
+    tile_sizes = [dims for dims in SUPPORTED_TILE_SIZES if dims != (16, 32)]
     if is_perf:
         tile_sizes = select_perf_tile_sizes(tile_sizes)
+    elif mathop != MathOperation.Elwadd or enable_direct_indexing:
+        # 2/4/8x32 differ from 1x32 only in unpack/pack face stride and descriptor y_dim; their math
+        # matches 1x32, so they run on one math combo (Elwadd, no direct indexing) per format and dest_acc.
+        tile_sizes = [
+            dims for dims in tile_sizes if dims not in ((2, 32), (4, 32), (8, 32))
+        ]
     return [
         dims
         for dims in tile_sizes
@@ -332,6 +338,7 @@ def test_eltwise_binary(
         "test_name": "sources/quasar/eltwise_binary_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(math_fidelity),
             MATH_OP(mathop=mathop),
             DEST_SYNC(dest_sync),
@@ -360,7 +367,6 @@ def test_eltwise_binary(
                 input_num_tiles_in_block=input_tiles_in_block,
                 output_num_tiles_in_block=output_tiles_in_block,
             ),
-            LOOP_FACTOR(loop_factor),
             UNPACK_TRANS_FACES(Transpose.No),
             UNPACK_TRANS_WITHIN_FACE(Transpose.No),
         ],
