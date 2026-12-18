@@ -16778,6 +16778,17 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   row's tiles rotating over the 8 banks). Its true bank loads follow the shard map (e.g. WIDTH_SHARDED on 4 banks: half
   the banks, twice the bytes each). Mechanism to add: the page -> bank map from the buffer's distribution spec in
   cost1d il_col_reads / the 2D il read and plan_batched's bank count.
+- **GCL5-FB (2026-12-18, §2.76): the full-b addcmul on the Galaxy at S 4096 (release blocker).** Galaxy 291967 (tree
+  c0c563062ae, ABBA one process per side): flux_o_n8_full (axis 0, K 3072, N' 384, b full [S, N'], s 0.5, no bias) at S
+  4096: bf8_b weight 440.6 us vs tt_dit's 414.6 (1.063); bf16 441.6 vs tt_dit 442.5 (0.998) but vs the head's route
+  (all_gather_matmul then ttnn.addcmul) 412.1 (1.072), the one cell above the route (every other bf16 cell 0.93-0.98;
+  on bf8 the route crashes: ttnn.addcmul takes one dtype). The plan is the same with and without the addcmul (FusedAG
+  6 x 8, one chunk) and cost2d prices the addcmul at about +1 us, so the full-b reads (a and b [4096, 384] per die, in
+  <= 1 KiB NoC1 pieces on the in0 RISCs during the gather) cost some 30-50 us cost2d does not see. Landing decision
+  (coordinator, 2026-12-18): item 41 landed (9f59aa13f42) with this cell, since the head's route breaks the native bar
+  and crashes on bf8; the cell must reach <= tt. Next: Galaxy 295308 (the same shapes at S 1024 / 2048 / 4096, with and
+  without the addcmul) splits the plain AG's gap from the addcmul's cost; then the in0 RISC's full-b reads during the
+  gather priced from first principles (issue rate, NoC1 pieces, DRAM share) and the pick or the kernel fixed.
 
 ## 5. Contradictions between sources (latest state)
 
