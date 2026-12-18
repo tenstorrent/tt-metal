@@ -4,6 +4,9 @@ python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.test_d
 - Row 0 holds a real prompt prefilled to n tokens; rows 1..B-1 hold other prompts (B > 1) or are inactive (-1).
 - Check: decode logits of row 0 at position n vs a 1-token prefill at n in a spare slot (KL, top-1), then K greedy
   steps: decode tokens vs the prefill path's greedy tokens (agreement), with the decode-produced text printed.
+- All rows (NEMO_ACC_ROWS=1, default): every row's decode logits at every step vs a prefill-path reference of
+  the same prefix (the decode-chosen tokens, teacher-forced) in a reference slot of its own: KL(ref || dec) and
+  top-1 agreement per row and step, mean / max over rows and steps. Each row has its own prompt (different lengths).
 - Speed: trace of DecodeStep (+ position advance), replay N times: ms/step; DRAM free after build.
 NEMO_CTX=<tokens> pads row 0's prompt with filler text to that context first (speed at a context).
 """
@@ -24,6 +27,26 @@ PROMPTS = [
     "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n",
     "Paris is the capital of France. Berlin is the capital of",
     "List three prime numbers greater than ten:",
+    "In 1969, the Apollo 11 mission landed the first humans on the Moon. Neil Armstrong and Buzz Aldrin spent about "
+    "two and a half hours outside the lunar module, collecting samples and setting up experiments, while Michael "
+    "Collins remained in orbit aboard the command module. The crew returned safely to Earth on July 24, and the",
+    "Translate to French: 'The weather is beautiful today, so we are going to the park.'\nFrench:",
+    "SELECT name, COUNT(*) AS orders FROM customers JOIN orders ON customers.id = orders.customer_id GROUP BY",
+    "Q: A train travels 120 km in 1.5 hours. What is its average speed in km/h?\nA: Let's think step by step.",
+    "Photosynthesis",
+    "Once upon a time, in a small village at the edge of a vast forest, there lived an old clockmaker who had never "
+    "left the valley. Every morning he opened his shop at dawn, wound each of the hundred clocks on the walls, and "
+    "listened for the one that was out of step. One winter morning, a stranger arrived carrying a broken watch "
+    "that no one had been able to repair. The clockmaker turned it over in his hands and noticed",
+    "import numpy as np\n\ndef softmax(x):\n",
+    "The three branches of the United States government are",
+    "Water boils at 100 degrees Celsius at sea level. At higher altitudes, the boiling point",
+    "Here is a haiku about autumn leaves:\n",
+    "The mitochondria is often called the powerhouse of the cell because it produces most of the cell's supply of "
+    "adenosine triphosphate, which is used as a source of chemical energy. In addition to supplying energy, "
+    "mitochondria are involved in other tasks, such as signaling, cellular differentiation, and cell death, as "
+    "well as maintaining control of the cell cycle and cell growth. Mitochondrial biogenesis is in turn",
+    "1, 1, 2, 3, 5, 8, 13,",
 ]
 
 
@@ -43,13 +66,15 @@ def main():
     mesh = open_mesh()
     try:
         with heartbeat("weights"):
-            m = NemoChonk(mesh, max_slots=B + 1)  # slot B = spare slot for the prefill-path reference
+            acc_rows = os.environ.get("NEMO_ACC_ROWS", "1") == "1"
+            nslots = B + 1 + (B if acc_rows else 0)  # slot B: row 0's greedy reference; B+1+r: row r's reference
+            m = NemoChonk(mesh, max_slots=nslots)
         bs = 128
         per = (max(ctx, 512) + K + 2 * bs) // bs
-        nb = per * (B + 1)
+        nb = per * nslots
         caches = m.allocate_caches(num_kv_blocks=nb, block_size=bs)
         W = per
-        tables = [torch.arange(r * per, (r + 1) * per, dtype=torch.int32) for r in range(B + 1)]
+        tables = [torch.arange(r * per, (r + 1) * per, dtype=torch.int32) for r in range(nslots)]
         seqs = []
         for r in range(B):
             ids = t.encode(PROMPTS[r % len(PROMPTS)], bos=True, eos=False)
@@ -95,7 +120,27 @@ def main():
             step.record_routes = False  # no host reads inside the trace capture below
         print(f"DRAM free/chip after decode build {dram_free_bytes(mesh) / 2**30:.2f} GiB", flush=True)
         full = lambda: torch.cat([ttnn.to_torch(x).float() for x in ttnn.get_device_tensors(logits)], -1)[0, 0]
-        lg_dec = full()[0]
+        lg_all = full()
+        lg_dec = lg_all[0]
+        acc = []  # (step, row, KL, top1 equal)
+        accseq = [list(sq) for sq in seqs]
+
+        def acc_record(k, rows):
+            """Every row's decode logits at step k vs its prefill-path reference on the same prefix; then append the
+            row's decode token (fed at the next step)."""
+            for r in range(B):
+                slot = B + 1 + r
+                lr = m.logits_host(m.prefill_row(torch.tensor(accseq[r]), len(accseq[r]) - 1, slot, tables[slot]))
+                pr, qr = torch.log_softmax(lr.float(), -1), torch.log_softmax(rows[r].float(), -1)
+                acc.append((k, r, float((pr.exp() * (pr - qr)).sum()), int(lr.argmax()) == int(rows[r].argmax())))
+                accseq[r].append(int(rows[r].argmax()))
+
+        if acc_rows:  # reference prefixes (positions [0, len - 1)) of every row
+            for r in range(B):
+                slot, ids = B + 1 + r, torch.tensor(seqs[r])
+                for s in range(0, len(ids) - 1, 8192):
+                    m.prefill_row(ids[:min(len(ids) - 1, s + 8192)], s, slot, tables[slot], want_hidden=False)
+            acc_record(1, lg_all)
         # reference: 1-token prefill of row 0's last token in the spare slot (restore the prefix first by prefill)
         ids0 = torch.tensor(seqs[0])
         spare = B
@@ -120,13 +165,28 @@ def main():
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(posv, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT,
                                                             mesh_mapper=rep), pos_d)
             step(tok_d, pos_d, pt_d, logits)
-            dec_toks.append(int(full()[0].argmax()))
+            rows_now = full()
+            dec_toks.append(int(rows_now[0].argmax()))
+            if acc_rows:
+                acc_record(k + 2, rows_now)
             lr = m.logits_host(m.prefill_row(torch.tensor(refseq), len(refseq) - 1, spare, tables[B]))
             ref_toks.append(int(lr.argmax()))
             refseq.append(ref_toks[-1])
         agree = sum(a == b for a, b in zip(dec_toks, ref_toks))
         print(f"RES greedy agreement {agree}/{K}; decode text {t.decode(dec_toks)!r}; prefill-path text "
               f"{t.decode(ref_toks)!r}", flush=True)
+        if acc:
+            kls = [a[2] for a in acc]
+            worst = max(acc, key=lambda a: a[2])
+            lens = [len(sq) - 1 for sq in seqs]
+            print(f"RES acc rows B={B} steps {K} (prompt lengths {min(lens)}..{max(lens)}): KL mean {sum(kls) / len(kls):.3g} "
+                  f"max {worst[2]:.3g} (row {worst[1]} step {worst[0]}); top1 {sum(a[3] for a in acc)}/{len(acc)}",
+                  flush=True)
+            for r in range(B):
+                kr = [a[2] for a in acc if a[1] == r]
+                tr = sum(a[3] for a in acc if a[1] == r)
+                print(f"RES acc row {r} len {lens[r]}: KL mean {sum(kr) / len(kr):.3g} max {max(kr):.3g} top1 {tr}/{len(kr)}",
+                      flush=True)
         # speed: trace the step with on-device position advance (plus_one compiled before the capture, then the
         # positions restored: a program first seen during capture fails "not yet in program cache")
         ttnn.plus_one(pos_d, skip_negative_entries=True)
