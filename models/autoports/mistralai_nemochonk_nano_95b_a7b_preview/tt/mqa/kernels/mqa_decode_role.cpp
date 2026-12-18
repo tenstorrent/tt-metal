@@ -40,6 +40,7 @@
 #include "api/compute/pack.h"
 #include "api/compute/pack_untilize.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "../../fused/kernels/sfpu_round.h"
 #include "api/compute/reconfig_data_format.h"
 #endif
 
@@ -1349,6 +1350,9 @@ void kernel_main() {
             mul_bcast_cols_init(cb_tmp, cb_tmp);
             tile_regs_acquire();
             mul_tiles_bcast_cols(cb_tmp, cb_tmp, 0, 1, 0);
+            // the stage output feeds the wo matvec at LoFi: round to the 1+6 mantissa bits it multiplies
+            MATH((ncf_sfpu::round_srcb_init()));
+            MATH((ncf_sfpu::round_srcb_tile(0)));
             tile_regs_commit();
             tile_regs_wait();
             pack_tile(0, cb_cout, k);

@@ -18,13 +18,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import os
+
 import torch
 
 import ttnn
 
 from ..fused.program import FusedProgram, Role, Variant
 
-KERNEL_DIR = "models/autoports/mistralai_nemochonk_nano_95b_a7b_preview/tt/mqa/kernels"
+KERNEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")  # absolute: snapshot jobs
 KV_ROW = 512  # [K | V] bf16
 IDX_D = 128
 KV_ROW_BYTES = KV_ROW * 2
