@@ -80,8 +80,8 @@ class PrefillNorm:
                     plan.append((core, n, i, nc, 0, [core]))
         return plan, G
 
-    def _program(self, R, mode, a_fp32, has_g, want_n, out_fp32, scalar):
-        key = (R, mode, a_fp32, has_g, want_n, out_fp32, scalar, self.fpu)
+    def _program(self, R, mode, a_fp32, has_g, want_n, out_fp32):
+        key = (R, mode, a_fp32, has_g, want_n, out_fp32, self.fpu)
         if key in self._progs:
             return self._progs[key]
         plan, G = self._plan(R)
@@ -112,7 +112,6 @@ class PrefillNorm:
             p=self.P,
             g=G,
             wt=self.wt,
-            scalar_bits=_bits(scalar),
             inv_w_bits=_bits(1.0 / (self.wt * TILE)),
             eps_bits=_bits(self.eps),
             fpu=self.fpu,
@@ -147,6 +146,7 @@ class PrefillNorm:
             core_ranges=crs,
             named_compile_time_args=list(named.items()),
             runtime_args=rt_c,
+            common_runtime_args=[0],
             config=cc,
         )
         kernels = [
@@ -186,13 +186,12 @@ class PrefillNorm:
         M = a.shape[-2]
         assert a.shape[-1] == self.wt * TILE and M % TILE == 0
         a_fp32 = a.dtype == ttnn.float32
-        kernels, cbs, sems = self._program(
-            M // TILE, 0, a_fp32, gamma is not None, False, out_dtype == ttnn.float32, 1.0
-        )
+        kernels, cbs, sems = self._program(M // TILE, 0, a_fp32, gamma is not None, False, out_dtype == ttnn.float32)
         out = self._alloc(a.shape, out_dtype)
         g_addr = gamma.buffer_address() if gamma is not None else 0
         kernels[0].common_runtime_args = [a.buffer_address(), 0, g_addr]
         kernels[1].common_runtime_args = [0, out.buffer_address()]
+        kernels[2].common_runtime_args = [_bits(1.0)]
         pd = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
         io = [a] + ([gamma] if gamma is not None else []) + [out]
         return ttnn.generic_op(io, pd)
@@ -201,11 +200,12 @@ class PrefillNorm:
         """r = (x + norm(a) * gamma) * scalar (fp32), n = norm(r) (bf16, None if not want_n). a bf16, x fp32."""
         M = a.shape[-2]
         assert a.dtype == ttnn.bfloat16 and x.dtype == ttnn.float32 and tuple(a.shape) == tuple(x.shape)
-        kernels, cbs, sems = self._program(M // TILE, 1, False, True, want_n, False, float(scalar))
+        kernels, cbs, sems = self._program(M // TILE, 1, False, True, want_n, False)
         r = self._alloc(x.shape, ttnn.float32)
         n = self._alloc(x.shape, ttnn.bfloat16) if want_n else None
         kernels[0].common_runtime_args = [a.buffer_address(), x.buffer_address(), gamma.buffer_address()]
         kernels[1].common_runtime_args = [r.buffer_address(), n.buffer_address() if want_n else 0]
+        kernels[2].common_runtime_args = [_bits(scalar)]
         pd = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
         io = [a, x, gamma, r] + ([n] if want_n else [])
         ttnn.generic_op(io, pd)

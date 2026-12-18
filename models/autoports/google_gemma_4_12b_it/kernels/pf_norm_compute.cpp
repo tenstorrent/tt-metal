@@ -31,7 +31,7 @@ constexpr uint32_t WANT_N = get_named_compile_time_arg_val("want_n");
 constexpr uint32_t T = get_named_compile_time_arg_val("t");
 constexpr uint32_t K = get_named_compile_time_arg_val("k");
 constexpr uint32_t P = get_named_compile_time_arg_val("p");
-constexpr uint32_t SCALAR = get_named_compile_time_arg_val("scalar_bits");
+static uint32_t scalar_bits = 0x3F800000u;  // common runtime arg 0 (one program for every layer scalar)
 constexpr uint32_t INV_W = get_named_compile_time_arg_val("inv_w_bits");
 constexpr uint32_t EPS_B = get_named_compile_time_arg_val("eps_bits");
 constexpr uint32_t FPU = get_named_compile_time_arg_val("fpu");
@@ -176,10 +176,10 @@ static void apply_fpu(uint32_t src, uint32_t out) {
                 for (uint32_t i = 0; i < m; ++i) {
                     add_binary_tile(C + i, i, i);
                 }
-                if constexpr (SCALAR != 0x3F800000u) {
+                if (scalar_bits != 0x3F800000u) {
                     binop_with_scalar_tile_init();
                     for (uint32_t i = 0; i < m; ++i) {
-                        mul_unary_tile(i, SCALAR);
+                        mul_unary_tile(i, scalar_bits);
                     }
                 }
             }
@@ -235,9 +235,9 @@ static void apply(uint32_t src, uint32_t out) {
                     copy_in(CB_X, c0 + i, D_T);
                     add_binary_tile_init();
                     add_binary_tile(D_T, i, i);
-                    if constexpr (SCALAR != 0x3F800000u) {
+                    if (scalar_bits != 0x3F800000u) {
                         binop_with_scalar_tile_init();
-                        mul_unary_tile(i, SCALAR);
+                        mul_unary_tile(i, scalar_bits);
                     }
                 }
             }
@@ -261,6 +261,7 @@ static void apply(uint32_t src, uint32_t out) {
 
 void kernel_main() {
     const uint32_t n_units = get_arg_val<uint32_t>(0);
+    scalar_bits = get_common_arg_val<uint32_t>(0);
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_SQ, CB_ONES, CB_PART);
     cb_wait_front(CB_ONES, 1);
     if constexpr (FPU) {
