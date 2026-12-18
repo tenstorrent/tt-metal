@@ -301,7 +301,11 @@ double kernel_busy(const std::string& dtype, const std::string& fid, int64_t sh,
     }
     const double per_core = double(pcm * pcn * Kt) * cyc + double(nb) * cyc_blk + rl_cyc;
     const double d = double(16 * tw / 32 * phases(fid) * pcm * pcn * Kt) / per_core;  // (NAT8: tw 16, 8 MVMULs)
-    return double(cores) * per_core * clk::duty_k(dtype, fid, d) * clk::in0_k(atb / 1024.0);
+    // NAT15 (DESIGN §2.75): a 32x16 weight's duty (8 MVMULs per phase in a 32x32 pair's cycles: d about half the 32x32
+    // kernels') lies below DUTY_K's measured range (d >= 0.80 for bf8 HiFi2), inside DUTY_K_IL's measured points (the
+    // in-place interleaved read's, d 0.44-0.6; a 32x16 weight is read in place tile by tile): that table, not DUTY_K's
+    // extrapolation (QB2 293403: M 512 2D ran at 1.251 GHz, DUTY_K's extrapolation solved 1.115)
+    return double(cores) * per_core * clk::duty_k(dtype, fid, d, tw != 32) * clk::in0_k(atb / 1024.0);
 }
 
 // Cycles per tile pair of the matmul in the K loop: max(unpack, MVMUL) + the per-subblock call spread over its pairs
@@ -323,9 +327,16 @@ double kernel_busy(const std::string& dtype, const std::string& fid, int64_t sh,
 // them into per-tile and per-datum parts, and the device shows the per-tile part dominates (exabox 292040 QB2, 1D 1 x 1
 // subblocks, M 512 K = N 4096 bf8 HiFi2: 212.7 us measured against 157.9 priced with half the unpack). The activation's
 // re-unpack (+9, 16 + 9 / sh) is of the 32x32 in0 tile, as before. w_tb: the 32 x tw tile.
+// NAT15 (DESIGN §2.75, K stamped): the in1 32x16 MOP's 8 MVMULs per phase take the cycles of a 32x32 tile's 16, not
+// half: zone stamps of matmul_block on 32x16 tiles (exabox 293403 QB2, math thread C_MM per subblock over its pairs,
+// M 512 K = N 4096 bf8 HiFi2): 35.2 (2D 1 x 4), 39.3 (1D 4 x 1), 41.5 (1D 1 x 3) cycles per pair against 34.3-34.9 for
+// a 32x32 pair (FIT2c's matmul_block probe); LoFi (2D 1 x 4, bf4, the block period less its in1 wait) 18.2. The 8-MVMUL
+// price (NAT8) left M 512's 1D at 159.5 priced vs 200 measured. So mv = 16 x phases whatever tw (a hardware
+// measurement; the FPU duty below keeps the MVMUL count)
 double mm_pair_cycles(int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth, bool mmb = false,
                       int64_t tw = 32) {
-    const double mv = double(4 * 4 * phases(fid) * tw / 32);
+    (void)tw;
+    const double mv = double(4 * 4 * phases(fid));
     const double ua = int64_t(w_tb) * 32 / tw >= 2048 ? 17.0 : 16.0;
     const double call = hw::C_SUB_CALL / double(std::max<int64_t>(1, sh * sw * kdepth));
     if (!mmb && sw >= sh) {
@@ -4569,7 +4580,7 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const 
     // busy_lo (lower_bound's busy: nob kernel_busy + the grid's byte terms)
     const double u_lo = double(pcm * pcn * Kt) * cyc + double(nb_lo) * (cblk_fb_min() + C::C_NOCW) + rl;
     const double cc = double(16 * int64_t(kw.tw) / 32 * phases(fid) * pcm * pcn * Kt);  // (NAT8: tw 16, 8 MVMULs)
-    double g = u_lo * clk::duty_k(dt, fid, cc / u_lo);
+    double g = u_lo * clk::duty_k(dt, fid, cc / u_lo, kw.tw != 32);  // (NAT15: kernel_busy's table)
     for (size_t i = 0; i < knots.size(); ++i) {  // (P7: duty_k at the knots once per chunk shape: knot_k)
         const double d = knots[i];
         if (d > 0 && cc / d > u_lo) {
@@ -4630,10 +4641,10 @@ struct ChunkState {
         grids = grids_of(Mt, Nt, grid, kw_);
         const uint32_t perm = kw_.out_px.empty() ? 0 : kw_.out_perm;
         dt_eff = dtype.empty() ? tb_name(w_tb) : dtype;
-        const auto knots = clk::duty_k_knots(dt_eff, fid);
+        const auto knots = clk::duty_k_knots(dt_eff, fid, kw_.tw != 32);  // (NAT15: kernel_busy's table)
         std::vector<double> knot_k;
         for (double d : knots) {
-            knot_k.push_back(d > 0 ? clk::duty_k(dt_eff, fid, d) : 0.0);
+            knot_k.push_back(d > 0 ? clk::duty_k(dt_eff, fid, d, kw_.tw != 32) : 0.0);
         }
         std::vector<GridLB> lbs;
         lbs.reserve(grids.size());
