@@ -9,6 +9,9 @@
 #include "meter.hpp"
 #ifdef INKLING_FIXED_SPLITS
 #include "wide_exact.hpp"
+#ifdef INKLING_SFPU_EXP
+#include "ordered_exp.hpp"
+#endif
 #ifdef INKLING_FP16_KV
 #include "sdpa_compute.hpp"
 #endif
@@ -96,6 +99,41 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
             reinterpret_cast<const float*>(vectors),
             reinterpret_cast<float*>(scores_address),
             reinterpret_cast<uint16_t*>(pr.get_write_ptr() << 4));
+#endif
+#ifdef INKLING_SFPU_EXP
+        if (dense(p, t, page)) {
+            // Pack wrote shifted scores in-place. Do not let unpack load them
+            // until the RVV stores have completed.
+            finish_vectors();
+            DataflowBuffer exponents(acc_b);
+            exponents.reserve_back(4);
+            pack_reconfig_data_format(acc_b);
+            tile_regs_acquire();
+            for (unsigned j = 0; j < 4; ++j) {
+                sdpa_load_fp32(scores, j, j);
+            }
+            binop_with_scalar_tile_init();
+            for (unsigned j = 0; j < 4; ++j) {
+                ink_exp5_tile(j);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (unsigned j = 0; j < 4; ++j) {
+                pack_tile(j, acc_b);
+            }
+            tile_regs_release();
+            exponents.push_back(4);
+            exponents.wait_front(4);
+            auto ptr = exponents.get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+            dense_finish(
+                context,
+                reinterpret_cast<const float*>(ptr),
+                reinterpret_cast<uint16_t*>(pr.get_write_ptr() << 4),
+                ((p.start + t.offset) / 128 - page) % 32);
+#endif
+            exponents.pop_front(4);
+        }
 #endif
         pr.push_back(4);
         meter.lap(6);

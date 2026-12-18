@@ -53,6 +53,7 @@ def check(
     low_gate=False,
     fp16_kv=False,
     dense=False,
+    sfpu_exp=False,
     last_position=False,
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
@@ -118,6 +119,7 @@ def check(
             low_gate=low_gate,
             fp16_kv=fp16_kv,
             dense=dense,
+            sfpu_exp=sfpu_exp,
             full=full,
             wide=wide,
             audit=audit,
@@ -253,6 +255,7 @@ def main():
     parser.add_argument("--low-gate", action="store_true")
     parser.add_argument("--fp16-kv", action="store_true")
     parser.add_argument("--dense", action="store_true")
+    parser.add_argument("--sfpu-exp", action="store_true")
     parser.add_argument("--orders", action="store_true")
     parser.add_argument("--edge", action="store_true")
     parser.add_argument("--repeats", type=int, choices=(8, 16, 32, 64, 128), default=8)
@@ -303,6 +306,7 @@ def main():
                     valid,
                     grouped=args.grouped and not args.compare,
                     dense=args.dense,
+                    sfpu_exp=args.sfpu_exp,
                     **opts,
                 )
                 if args.dense and visit == 5 and start + valid > 4096:

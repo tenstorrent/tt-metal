@@ -34,6 +34,7 @@ def run(
     fp16_kv=False,
     precise_history=False,
     dense=False,
+    sfpu_exp=False,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -56,6 +57,8 @@ def run(
         raise ValueError((x.shape, out.shape, rows))
     if pages.shape[-1] % 8 or pages.shape[-1] * 128 < start + valid_rows:
         raise ValueError(pages.shape)
+    if sfpu_exp and not dense:
+        raise ValueError("SFPU exponent requires dense pages")
     if dense and not (wide and fixed and fp16_kv and poly_exp):
         raise ValueError("Dense pages require FP16-A, polynomial exponential and fixed wide mode")
     if fp16_kv and not fixed:
@@ -103,6 +106,7 @@ def run(
             fp16_kv,
             precise_history,
             dense,
+            sfpu_exp,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]

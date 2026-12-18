@@ -31,6 +31,7 @@ def launch(
     fp16_kv=False,
     precise_history=False,
     dense=False,
+    sfpu_exp=False,
 ):
     coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(coords[0], coords[87]), ttnn.CoreRange(coords[88], coords[95])])
@@ -72,6 +73,8 @@ def launch(
             flags.append(("INKLING_FIXED_SPLITS", "1"))
         if low_wo is not None:
             flags.append(("INKLING_LOW_WO", "1"))
+        if sfpu_exp:
+            flags.append(("INKLING_SFPU_EXP", "1"))
         if dense:
             flags.append(("INKLING_DENSE_PAGES", "1"))
         if fp16_kv:
@@ -136,7 +139,7 @@ def launch(
     cbs = [
         buffer(cores, i, dtype, n)
         for i, (dtype, n) in enumerate(buffers)
-        if not fixed or i not in (14, 15, 16, 17, 19, 20)
+        if not fixed or i not in (14, 15, 16, 17, 19, 20) or (sfpu_exp and i == 19)
     ]
     if fixed:
         cbs.append(buffer(cores, 24, f32, 131))

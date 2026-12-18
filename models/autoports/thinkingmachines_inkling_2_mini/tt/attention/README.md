@@ -152,3 +152,9 @@ The CPU combined sweep used `S+qo+ctrl+gate+raw+qrel+kv+prob` and `XA+qo+ctrl+ga
 | XA plus K | .012629 | .028216 | .97107 |
 | XA plus V | .019045 | .038581 | .95479 |
 | XA plus K and V | .009164 | .032302 | .96745 |
+
+### Fully visible pages in long prefill
+
+The optional `dense=True` path is available with `wide=True`, `fixed=True`, `poly_exp=True` and `fp16_kv=True`. A fully visible global page at least 32 pages behind a full 32-row block has neither a learned relative term nor a causal mask. When all rows use the same stripe, the positive QK scale commutes with the maximum. Scale each score once when computing the exponential. Vectorize the rescaling terms over the 32 query rows and keep the same ordered FMAs for each output. Other pages retain the general implementation.
+
+`check_prefill --long --profile --dense --wide --fixed --dynamic --poly-exp --low-wo --low-gate --fp16-kv` compares the live outputs to an otherwise identical launch without the dense path. With 2048 new tokens the global layer took 15.85 ms after 4096 tokens and 74.25 ms after 32768, down from 16.58 ms and 87.12 ms. Both comparisons were bitwise identical. The long case spent 82.99 million cycles in softmax, down from 99.20 million of 117.59 million total. Estimated effort 0.10 h, actual 0.05 h plus 0.11 h of queue time.

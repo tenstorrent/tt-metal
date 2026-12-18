@@ -25,24 +25,57 @@ struct alignas(64) Ordered {
 constexpr unsigned ordered_pages = 131;
 static_assert(sizeof(Ordered) <= ordered_pages * 4096);
 
+#ifdef INKLING_DENSE_PAGES
+inline bool dense(const Parameters& p, const QueryTask& t, unsigned page) {
+    unsigned first = p.start + t.offset;
+    return p.full && t.rows == 32 && first % 128 <= 96 && first / 128 >= page + 32;
+}
+
+#endif
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 inline Vec expand_bits(uint32_t x) { return __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vmv_v_x_u32m4(x, lanes)); }
 inline uint32_t scalar_bits(Vec x) { return __riscv_vmv_x_s_u32m4_u32(__riscv_vreinterpret_v_f32m4_u32m4(x)); }
 #ifdef INKLING_DENSE_PAGES
 // Only all-visible, bias-free pages with one shared stripe index. Max commutes
 // with a positive finite scale. Scale each score just once, at exponentiation.
-inline bool dense(const Parameters& p, const QueryTask& t, unsigned page) {
-    unsigned first = p.start + t.offset;
-    return p.full && t.rows == 32 && first % 128 <= 96 && first / 128 >= page + 32;
-}
-
 inline unsigned face(unsigned j) { return ((j & 1) << 8) + ((j >> 1) << 10); }
+template <bool Packed>
+inline uint32_t finish_row(uint16_t* dst, const float* x, [[maybe_unused]] Vec m) {
+    auto sum_p = splat(0);
+#pragma GCC unroll 1
+    for (unsigned j = 0; j < 8; ++j) {
+        unsigned offset = face(j);
+        Vec pr;
+        if constexpr (Packed) {
+            pr = read(x + offset);
+        } else {
+            auto score = mul(read(x + offset), splat(qk_scale));
+            pr = attention_exp(sub(score, m));
+        }
+        store_probability(dst + offset, pr);
+        sum_p = add(sum_p, pr);
+    }
+    return scalar_bits(query_sum(sum_p));
+}
+inline void rescale_dense(Ordered& state, unsigned s) {
+    // Compute page rescaling in vectors, retaining each FP32 FMA's order.
+    for (unsigned i = 0; i < 32; i += lanes) {
+        auto load = [](uint32_t* p) { return __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vle32_v_u32m4(p, lanes)); };
+        auto store = [](uint32_t* p, Vec v) { __riscv_vse32_v_u32m4(p, __riscv_vreinterpret_v_f32m4_u32m4(v), lanes); };
+        auto factor = attention_exp(sub(load(state.prev + i), load(state.next + i)));
+        store(state.scale + i, factor);
+        store(state.new_mass + i, madd(load(state.old_mass + i), factor, load(state.new_mass + i)));
+    }
+    for (unsigned i = 0; i < 32; ++i) {
+        state.mass[i][s] = state.new_mass[i];
+    }
+}
 __attribute__((noinline)) inline void dense_probabilities(
-    Ordered& state, const float* logits, uint16_t* prob, unsigned s) {
+    Ordered& state, float* logits, [[maybe_unused]] uint16_t* prob, unsigned s) {
     for (unsigned i = 0; i < 32; ++i) {
         unsigned base = tile_offset(i, 0);
         auto x = logits + base;
-        auto dst = prob + base;
+        [[maybe_unused]] auto dst = prob + base;
         auto a = read(x);
         auto b = read(x + face(1));
 #pragma GCC unroll 3
@@ -57,29 +90,29 @@ __attribute__((noinline)) inline void dense_probabilities(
         state.next[i] = scalar_bits(m);
         state.old_mass[i] = state.mass[i][s];
         state.peak[i][s] = state.next[i];
-        auto sum_p = splat(0);
-#pragma GCC unroll 1
+#ifdef INKLING_SFPU_EXP
+#pragma GCC unroll 8
         for (unsigned j = 0; j < 8; ++j) {
-            unsigned offset = face(j);
-            auto score = mul(read(x + offset), splat(qk_scale));
-            auto pr = attention_exp(sub(score, m));
-            store_probability(dst + offset, pr);
-            sum_p = add(sum_p, pr);
+            auto ptr = x + face(j);
+            save(ptr, sub(mul(read(ptr), splat(qk_scale)), m));
         }
-        state.new_mass[i] = scalar_bits(query_sum(sum_p));
+#else
+        state.new_mass[i] = finish_row<false>(dst, x, m);
+#endif
     }
-    // Compute page rescaling in vectors, retaining each FP32 FMA's order.
-    for (unsigned i = 0; i < 32; i += lanes) {
-        auto load = [](uint32_t* p) { return __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vle32_v_u32m4(p, lanes)); };
-        auto store = [](uint32_t* p, Vec v) { __riscv_vse32_v_u32m4(p, __riscv_vreinterpret_v_f32m4_u32m4(v), lanes); };
-        auto factor = attention_exp(sub(load(state.prev + i), load(state.next + i)));
-        store(state.scale + i, factor);
-        store(state.new_mass + i, madd(load(state.old_mass + i), factor, load(state.new_mass + i)));
-    }
-    for (unsigned i = 0; i < 32; ++i) {
-        state.mass[i][s] = state.new_mass[i];
-    }
+#ifndef INKLING_SFPU_EXP
+    rescale_dense(state, s);
+#endif
 }
+#ifdef INKLING_SFPU_EXP
+__attribute__((noinline)) inline void dense_finish(Ordered& state, const float* logits, uint16_t* prob, unsigned s) {
+    for (unsigned i = 0; i < 32; ++i) {
+        unsigned base = tile_offset(i, 0);
+        state.new_mass[i] = finish_row<true>(prob + base, logits + base, splat(0));
+    }
+    rescale_dense(state, s);
+}
+#endif
 inline void dense_accumulate(Ordered& state, const float* current, unsigned s) {
     for (unsigned i = 0; i < 32; ++i) {
         auto scale = expand_bits(state.scale[i]);
