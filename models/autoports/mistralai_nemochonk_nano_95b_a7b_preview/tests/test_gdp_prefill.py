@@ -73,7 +73,7 @@ def main():
         slot = 2
         dec = gd.GdpDecode(mesh, w, state=state)
 
-        def run_prefill(hrows, start, n_valid=None):
+        def run_prefill(hrows, start, n_valid=None, slot=slot):
             T = hrows.shape[0]
             Tp = (T + 31) // 32 * 32
             hp = torch.zeros(1, 1, Tp, 3072)
@@ -127,9 +127,8 @@ def main():
             for t in range(T1):
                 _, C, S, _ = gd.reference_step(pj[c][t].float(), C, S, w, c, hl)
             S_host.append(S)
-        tr = ttnn.transformer
-        variants = {"horner": dict(wy_inverse=tr.ChunkGdnWyInverse.HORNER),
-                    "phased": dict(program_config=tr.ChunkGdnPhasedProgramConfig()),
+        variants = {"horner": dict(wy_inverse=ttnn.ChunkGdnWyInverse.HORNER),
+                    "phased": dict(program_config=ttnn.ChunkGdnPhasedProgramConfig()),
                     "fused-noexact": dict(exact_state=False)}
         for name, kw in variants.items():
             try:
@@ -180,6 +179,36 @@ def main():
         S_err = max(rel(Sd[h], st3.gdp_S[a.block][h]) for h in range(NH))
         C_err = rel(Cd[:, chans], st3.gdp_conv[a.block][:, chans])
         print(f"[gdp-prefill] RESULT case3 padded ({Tv} of {T1}): state relerr {S_err:.3e}, conv relerr {C_err:.3e}")
+
+        # chunked prefill at arbitrary boundaries (1- and 2-token chunks) == one prefill
+        NT = 200
+        y_one = run_prefill(H[:NT], 0, slot=0)
+        ys = []
+        for c0, c1 in ((0, 37), (37, 38), (38, 40), (40, NT)):
+            ys.append(run_prefill(H[c0:c1], c0, slot=1))
+        y_ch = torch.cat(ys)
+        S0, C0 = dec.get_state(0)
+        S1, C1 = dec.get_state(1)
+        ey = rel(y_ch, y_one)
+        es = max(rel(S1[Hh], S0[Hh]) for Hh in range(NH))
+        ec = rel(C1[:, chans], C0[:, chans])
+        print(f"[gdp-prefill] RESULT chunks [0,37)[37,38)[38,40)[40,200) vs one prefill: y relerr {ey:.3e}, "
+              f"state {es:.3e}, conv {ec:.3e}", flush=True)
+        assert ec == 0.0, "conv history differs between chunked and one-shot prefill"
+        assert ey < 2e-2 and es < 2e-2, "chunked prefill disagrees with one-shot prefill"
+        # slot management: snapshot / reset / restore / move / remap
+        hnd = state.snapshot(1)
+        state.reset(1)
+        Sz, Cz = dec.get_state(1)
+        assert Sz.abs().max() == 0 and Cz.abs().max() == 0, "reset left state behind"
+        state.restore(hnd, 1)
+        Sr, Cr = dec.get_state(1)
+        assert torch.equal(Sr, S1) and torch.equal(Cr, C1), "snapshot/restore mismatch"
+        state.move({3: 1})
+        assert torch.equal(dec.get_state(3)[0], S1), "move mismatch"
+        state.remap([1, 0, 2, 3])
+        assert torch.equal(dec.get_state(0)[0], S1) and torch.equal(dec.get_state(1)[0], S0), "remap mismatch"
+        print("[gdp-prefill] RESULT slot ops (snapshot/reset/restore/move/remap): ok", flush=True)
 
         for L in [int(x) for x in a.time.split(",") if x]:
             hp = torch.randn(1, 1, L, 3072) * 0.5

@@ -30,7 +30,7 @@ def main(path, skip=2):
             if name.endswith("-KERNEL"):
                 runs[run][0] = min(runs[run][0], t0)
                 runs[run][1] = max(runs[run][1], t)
-            if name.startswith("gdp-") or name.endswith("-KERNEL"):
+            if name.startswith(("gdp-", "d-")) or name.endswith("-KERNEL"):
                 zones[(name, key[3])].append((run, (t - t0) / mhz))
     by_chip = collections.defaultdict(list)
     for (chip, rid), (a, b) in sorted(runs.items(), key=lambda kv: int(kv[0][1])):

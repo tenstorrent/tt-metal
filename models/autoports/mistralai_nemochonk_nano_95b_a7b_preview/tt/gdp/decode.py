@@ -196,6 +196,13 @@ def _accessor(t):
     return list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 
 
+def _rect_set(cores):
+    """The cores as few rectangles (launch cost grows with the number of CoreRanges)."""
+    from ..fused.program import crs
+
+    return crs(cores)
+
+
 def nchips(mesh):
     """Chips of the mesh = head groups present (4 on the QB2 1x4 mesh; 2 on a 1x2 test lane: heads 0..11)."""
     return mesh.get_num_devices()
@@ -209,6 +216,38 @@ class GdpState:
         self.mesh, self.slots = mesh, slots
         self.conv = _shard0(mesh, [torch.zeros(slots, 3, QKV_W)] * nchips(mesh), BF16, layout=ttnn.ROW_MAJOR_LAYOUT)
         self.rec = _shard0(mesh, [torch.zeros(slots, H_LOCAL, K, V)] * nchips(mesh), FP32)
+        self._zconv = _shard0(mesh, [torch.zeros(1, 3, QKV_W)] * nchips(mesh), BF16, layout=ttnn.ROW_MAJOR_LAYOUT)
+        self._zrec = _shard0(mesh, [torch.zeros(1, H_LOCAL, K, V)] * nchips(mesh), FP32)
+
+    # Slot management (eager ttnn ops, outside any trace). Every op writes in place: the tensors keep their
+    # addresses, so a captured decode trace stays valid. A slot is one contiguous region in each tensor
+    # (conv: 3 rows = 25 KB; rec: 6 x 32 KB), so a slot copy is one DRAM copy per tensor.
+    def snapshot(self, slot):
+        """Device copy of the slot's state (conv window, recurrent S): a handle for restore()."""
+        return (ttnn.slice(self.conv, (slot, 0, 0), (slot + 1, 3, QKV_W)),
+                ttnn.slice(self.rec, (slot, 0, 0, 0), (slot + 1, H_LOCAL, K, V)))
+
+    def restore(self, handle, slot):
+        conv, rec = handle
+        ttnn.experimental.slice_write(conv, self.conv, (slot, 0, 0), (slot + 1, 3, QKV_W), (1, 1, 1))
+        ttnn.experimental.slice_write(rec, self.rec, (slot, 0, 0, 0), (slot + 1, H_LOCAL, K, V), (1, 1, 1, 1))
+
+    def reset(self, slot):
+        """Zero the slot (gdp_prefill with start_pos == 0 also ignores the slot's old contents)."""
+        self.restore((self._zconv, self._zrec), slot)
+
+    def move(self, moves: dict):
+        """{dst: src} slot copies; all sources are read before any destination is written."""
+        snaps = {d: self.snapshot(s) for d, s in moves.items() if d != s}
+        for d, hnd in snaps.items():
+            self.restore(hnd, d)
+        for hnd in snaps.values():
+            for t in hnd:
+                ttnn.deallocate(t)
+
+    def remap(self, perm):
+        """Absolute permutation: new slot i takes the state of old slot perm[i] (slots not listed keep theirs)."""
+        self.move({i: int(p) for i, p in enumerate(perm)})
 
 
 class GdpDecode:
@@ -240,8 +279,9 @@ class GdpDecode:
                 H = c * H_LOCAL + h
                 st[c, slot, h] = S[H].T
                 cv[c, slot, :, proj_cols_of_head(h)] = conv_hist[:, local_channels(H)]
-        self.st.rec = _shard0(self.mesh, [st[c] for c in range(nchips(self.mesh))], FP32)
-        self.st.conv = _shard0(self.mesh, [cv[c] for c in range(nchips(self.mesh))], BF16, layout=ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.copy(_shard0(self.mesh, [st[c] for c in range(nchips(self.mesh))], FP32), self.st.rec)
+        ttnn.copy(_shard0(self.mesh, [cv[c] for c in range(nchips(self.mesh))], BF16, layout=ttnn.ROW_MAJOR_LAYOUT),
+                  self.st.conv)
 
     def get_state(self, slot):
         st = ttnn.to_torch(self.st.rec, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
@@ -262,7 +302,7 @@ class GdpDecode:
         gx = mesh.compute_with_storage_grid_size().x
         items = [(u, h) for u in range(batch) for h in range(H_LOCAL)]
         cores = [ttnn.CoreCoord(i % gx, i // gx) for i in range(len(items))]
-        crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+        crs = _rect_set(cores)
         cbs = []
         for ids, dt, pages in CBS:
             cbs.append(

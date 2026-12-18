@@ -114,131 +114,146 @@ ALWI void dense_stage() {
         cb_wait_front(cb_hc, 6);
         cb_wait_front(cb_x, 1);
     }
-    // c = silu(sum_i w_i x_i): FPU products (bf16 x bf16, exact in fp32 DST), SFPU fp32 sum
-    begin();
-    reconfig_data_format(cb_h, cb_hc);
-    mul_init(cb_h, cb_hc, false);
-    mul_tiles(cb_h, cb_hc, 0, 0, 0);
-    mul_tiles(cb_h, cb_hc, 1, 1, 1);
-    mul_tiles(cb_h, cb_hc, 2, 2, 2);
-    reconfig_data_format(cb_x, cb_hc);
-    mul_init(cb_x, cb_hc, false);
-    mul_tiles(cb_x, cb_hc, 0, 3, 3);
-    add_binary_tile_init();
-    add_binary_tile(0, 1, 0);
-    add_binary_tile(2, 3, 2);
-    add_binary_tile(0, 2, 0);
-    silu_tile_init();
-    silu_tile(0);
-    to_pack();
-    cb_reserve_back(cb_c, 1);
-    pack_to(0, cb_c);
-    cb_push_back(cb_c, 1);
-    end();
-    cb_pop_front(cb_h, 3);
-    cb_pop_front(cb_x, 1);
-
-    // c^2 on rows 0..15 (q, k; the v rows 16..21 are not normalized), SFPU fp32
-    cb_wait_front(cb_c, 1);
-    begin();
-    cp(cb_c, 0, 0);
-    mul_binary_tile_init();
-    mul_b<VectorMode::R>(0, 0, 0);
-    to_pack();
-    cb_reserve_back(cb_c2, 1);
-    pack_to(0, cb_c2);
-    cb_push_back(cb_c2, 1);
-    end();
-
-    // t1 = Gm @ c^2 (sums the 4 rows of each q/k vector; v rows -> 0)
-    cb_wait_front(cb_c2, 1);
-    begin();
-    mm_init(cb_cb, cb_c2);
-    matmul_tiles(cb_cb, cb_c2, c_GM, 0, 0);
-    to_pack();
-    cb_reserve_back(cb_t1, 1);
-    pack_to(0, cb_t1);
-    cb_push_back(cb_t1, 1);
-    end();
-    cb_pop_front(cb_c2, 1);
-
-    // s = t1 @ J (row sums, every column); rows 0..15: n = c * rsqrt(s + eps) * rowsc; rows 16..31: n = c
-    cb_wait_front(cb_t1, 1);
-    begin();
-    mm_init(cb_t1, cb_cb);
-    matmul_tiles(cb_t1, cb_cb, 0, c_J, 0);
-    binop_with_scalar_tile_init();
-    add_unary_tile(0, F_EPS_L2, VectorMode::R);
-    rsqrt_tile_init();
-    rsqrt_tile(0, VectorMode::R);
-    cp(cb_cf, 0, 1);
-    mul_binary_tile_init();
-    mul_b<VectorMode::R>(0, 1, 0);
-    cp(cb_c, 0, 1);
-    mul_binary_tile_init();
-    mul_b<VectorMode::R>(1, 0, 1);
-    to_pack();
-    cb_reserve_back(cb_n, 1);
-    pack_to(1, cb_n);
-    cb_push_back(cb_n, 1);
-    end();
-    cb_pop_front(cb_t1, 1);
-    cb_pop_front(cb_c, 1);
-
-    // n^T
-    cb_wait_front(cb_n, 1);
-    begin();
-    reconfig_data_format_srca(cb_n);
-    transpose_init(cb_n);
-    transpose_tile(cb_n, 0, 0);
-    to_pack();
-    cb_reserve_back(cb_nt, 1);
-    pack_to(0, cb_nt);
-    cb_push_back(cb_nt, 1);
-    end();
-
-    // K4_kt = Esel_kt @ n ; Vr_vt = Fsel_vt @ n
-    begin();
-    mm_init(cb_cb, cb_n);
-    for (uint32_t kt = 0; kt < 4; ++kt) {
-        matmul_tiles(cb_cb, cb_n, c_ESEL + kt, 0, kt);
+    {
+        DeviceZoneScopedN("d-conv");
+        // c = silu(sum_i w_i x_i): FPU products (bf16 x bf16, exact in fp32 DST), SFPU fp32 sum
+        begin();
+        reconfig_data_format(cb_h, cb_hc);
+        mul_init(cb_h, cb_hc, false);
+        mul_tiles(cb_h, cb_hc, 0, 0, 0);
+        mul_tiles(cb_h, cb_hc, 1, 1, 1);
+        mul_tiles(cb_h, cb_hc, 2, 2, 2);
+        reconfig_data_format(cb_x, cb_hc);
+        mul_init(cb_x, cb_hc, false);
+        mul_tiles(cb_x, cb_hc, 0, 3, 3);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+        add_binary_tile(2, 3, 2);
+        add_binary_tile(0, 2, 0);
+        silu_tile_init();
+        silu_tile(0);
+        to_pack();
+        cb_reserve_back(cb_c, 1);
+        pack_to(0, cb_c);
+        cb_push_back(cb_c, 1);
+        end();
+        cb_pop_front(cb_h, 3);
+        cb_pop_front(cb_x, 1);
     }
-    to_pack();
-    cb_reserve_back(cb_k4, 4);
-    pack_reconfig_data_format(cb_k4);
-    for (uint32_t kt = 0; kt < 4; ++kt) {
-        pack_tile(kt, cb_k4);
+    {
+        DeviceZoneScopedN("d-sq");
+        // c^2 on rows 0..15 (q, k; the v rows 16..21 are not normalized), SFPU fp32
+        cb_wait_front(cb_c, 1);
+        begin();
+        cp(cb_c, 0, 0);
+        mul_binary_tile_init();
+        mul_b<VectorMode::R>(0, 0, 0);
+        to_pack();
+        cb_reserve_back(cb_c2, 1);
+        pack_to(0, cb_c2);
+        cb_push_back(cb_c2, 1);
+        end();
     }
-    cb_push_back(cb_k4, 4);
-    end();
-    begin();
-    matmul_tiles(cb_cb, cb_n, c_FSEL + 0, 0, 0);
-    matmul_tiles(cb_cb, cb_n, c_FSEL + 1, 0, 1);
-    to_pack();
-    cb_reserve_back(cb_v, 2);
-    pack_reconfig_data_format(cb_v);
-    pack_tile(0, cb_v);
-    pack_tile(1, cb_v);
-    cb_push_back(cb_v, 2);
-    end();
-    cb_pop_front(cb_n, 1);
-
-    // K3_kt = n^T @ EselT_kt (columns k0, k1, k2 of chunk kt)
-    cb_wait_front(cb_nt, 1);
-    begin();
-    mm_init(cb_nt, cb_cb);
-    for (uint32_t kt = 0; kt < 4; ++kt) {
-        matmul_tiles(cb_nt, cb_cb, 0, c_ESELT + kt, kt);
+    {
+        DeviceZoneScopedN("d-gm");
+        // t1 = Gm @ c^2 (sums the 4 rows of each q/k vector; v rows -> 0)
+        cb_wait_front(cb_c2, 1);
+        begin();
+        mm_init(cb_cb, cb_c2);
+        matmul_tiles(cb_cb, cb_c2, c_GM, 0, 0);
+        to_pack();
+        cb_reserve_back(cb_t1, 1);
+        pack_to(0, cb_t1);
+        cb_push_back(cb_t1, 1);
+        end();
+        cb_pop_front(cb_c2, 1);
     }
-    to_pack();
-    cb_reserve_back(cb_k3, 4);
-    pack_reconfig_data_format(cb_k3);
-    for (uint32_t kt = 0; kt < 4; ++kt) {
-        pack_tile(kt, cb_k3);
+    {
+        DeviceZoneScopedN("d-norm");
+        // s = t1 @ J (row sums, every column); rows 0..15: n = c * rsqrt(s + eps) * rowsc; rows 16..31: n = c
+        cb_wait_front(cb_t1, 1);
+        begin();
+        mm_init(cb_t1, cb_cb);
+        matmul_tiles(cb_t1, cb_cb, 0, c_J, 0);
+        binop_with_scalar_tile_init();
+        add_unary_tile(0, F_EPS_L2, VectorMode::R);
+        rsqrt_tile_init();
+        rsqrt_tile(0, VectorMode::R);
+        cp(cb_cf, 0, 1);
+        mul_binary_tile_init();
+        mul_b<VectorMode::R>(0, 1, 0);
+        cp(cb_c, 0, 1);
+        mul_binary_tile_init();
+        mul_b<VectorMode::R>(1, 0, 1);
+        to_pack();
+        cb_reserve_back(cb_n, 1);
+        pack_to(1, cb_n);
+        cb_push_back(cb_n, 1);
+        end();
+        cb_pop_front(cb_t1, 1);
+        cb_pop_front(cb_c, 1);
     }
-    cb_push_back(cb_k3, 4);
-    end();
-    cb_pop_front(cb_nt, 1);
+    {
+        DeviceZoneScopedN("d-tr");
+        // n^T
+        cb_wait_front(cb_n, 1);
+        begin();
+        reconfig_data_format_srca(cb_n);
+        transpose_init(cb_n);
+        transpose_tile(cb_n, 0, 0);
+        to_pack();
+        cb_reserve_back(cb_nt, 1);
+        pack_to(0, cb_nt);
+        cb_push_back(cb_nt, 1);
+        end();
+    }
+    {
+        DeviceZoneScopedN("d-sel");
+        // K4_kt = Esel_kt @ n ; Vr_vt = Fsel_vt @ n
+        begin();
+        mm_init(cb_cb, cb_n);
+        for (uint32_t kt = 0; kt < 4; ++kt) {
+            matmul_tiles(cb_cb, cb_n, c_ESEL + kt, 0, kt);
+        }
+        to_pack();
+        cb_reserve_back(cb_k4, 4);
+        pack_reconfig_data_format(cb_k4);
+        for (uint32_t kt = 0; kt < 4; ++kt) {
+            pack_tile(kt, cb_k4);
+        }
+        cb_push_back(cb_k4, 4);
+        end();
+        begin();
+        matmul_tiles(cb_cb, cb_n, c_FSEL + 0, 0, 0);
+        matmul_tiles(cb_cb, cb_n, c_FSEL + 1, 0, 1);
+        to_pack();
+        cb_reserve_back(cb_v, 2);
+        pack_reconfig_data_format(cb_v);
+        pack_tile(0, cb_v);
+        pack_tile(1, cb_v);
+        cb_push_back(cb_v, 2);
+        end();
+        cb_pop_front(cb_n, 1);
+    }
+    {
+        DeviceZoneScopedN("d-k3");
+        // K3_kt = n^T @ EselT_kt (columns k0, k1, k2 of chunk kt)
+        cb_wait_front(cb_nt, 1);
+        begin();
+        mm_init(cb_nt, cb_cb);
+        for (uint32_t kt = 0; kt < 4; ++kt) {
+            matmul_tiles(cb_nt, cb_cb, 0, c_ESELT + kt, kt);
+        }
+        to_pack();
+        cb_reserve_back(cb_k3, 4);
+        pack_reconfig_data_format(cb_k3);
+        for (uint32_t kt = 0; kt < 4; ++kt) {
+            pack_tile(kt, cb_k3);
+        }
+        cb_push_back(cb_k3, 4);
+        end();
+        cb_pop_front(cb_nt, 1);
+    }
 }
 
 // g, Bc, -Bc*g, Br -> cb_gb (SFPU fp32). The gate tiles carry data in face 0 only (zeros elsewhere): the

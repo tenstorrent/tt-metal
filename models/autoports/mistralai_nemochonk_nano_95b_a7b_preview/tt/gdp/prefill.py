@@ -104,7 +104,7 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
     mesh = w.mesh
     T = h.shape[-2]
     n_valid = T if n_valid is None else n_valid
-    assert T % 32 == 0 and 3 <= n_valid <= T
+    assert T % 32 == 0 and 1 <= n_valid <= T
     mark = timer or (lambda name: None)
     dram = ttnn.DRAM_MEMORY_CONFIG
 
@@ -121,11 +121,15 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
         actual_start=w.start0, predecessor_carry=hist, memory_config=dram,
     )
     mark("conv")
-    # new conv history: the last 3 valid raw rows
+    # new conv history: the last 3 raw rows of [old history; the n_valid new rows]
     r0 = max(0, n_valid - 32)
     tail = ttnn.slice(proj3, (0, r0, 0), (1, r0 + 32, gd.QKV_W))
     tail = ttnn.to_layout(tail, ttnn.ROW_MAJOR_LAYOUT)
-    new_hist = ttnn.slice(tail, (0, n_valid - r0 - 3, 0), (1, n_valid - r0, gd.QKV_W))
+    if n_valid >= 3:
+        new_hist = ttnn.slice(tail, (0, n_valid - r0 - 3, 0), (1, n_valid - r0, gd.QKV_W))
+    else:
+        old = ttnn.slice(hist, (0, n_valid, 0), (1, 3, gd.QKV_W))
+        new_hist = ttnn.concat([old, ttnn.slice(tail, (0, 0, 0), (1, n_valid, gd.QKV_W))], dim=1)
 
     # gates: g = -exp(A_log) softplus(dlog + dt_bias) (cols 0..5), beta = sigmoid (cols 8..25), fp32
     gates = ttnn.slice(proj, (0, 0, 0, gd.GATE_COL0), (1, 1, T, gd.PROJ_W))
