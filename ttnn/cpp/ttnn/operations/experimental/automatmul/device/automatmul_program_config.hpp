@@ -94,13 +94,12 @@ inline uint32_t sparse_scratch_bytes(const AutomatmulSparse& sp, bool in1rw) {
 // that row's links (a row-shaped shard grid: P V's 8 heads on one row; exabox 286127 I0_READ 1572 cycles = the row
 // link's 1221 flits + latency). Priced per assignment (cost2d l1_link_flits).
 inline constexpr uint32_t BL1_N0 = 16;
-// L1SAT (DESIGN 2.43 L1SAT): the batched program's cores on the grid's diagonals instead of row-major: core i at
-// (x, y) = ((i mod gy + i / gy) mod gx, i mod gy), a bijection onto the gx x gy grid, so n cores take at most
-// ceil(n / gy) cores of a row and about n / gx of a column. The L1-to-L1 streams converge on the readers' rows (NoC1:
-// Y then X) or columns (NoC0: X then Y); row-major placement packs 32 readers into three rows. Not with INPLACE (the
-// shard cores). Priced per placement (cost2d l1_link_flits).
-inline constexpr uint32_t BL1_DIAG = 32;
-// L1SAT: the batched program's cores strided over the rows: core i = j gx + x at (x, (st j + x) mod gy), st =
+// L1SAT (DESIGN 2.43 L1SAT): the batched program's cores column-major, as tt-metal's reuse program places them
+// (split_work_to_cores, row_wise false): core i at (i / gy, i mod gy). Row-major packs 32 readers into three rows, whose
+// links every response to them then shares; column-major spreads a row's readers over gy rows. A few rectangles (one
+// dispatch core range per column). Not with INPLACE (the shard cores). Priced per placement (cost2d l1_link_flits).
+inline constexpr uint32_t BL1_COL = 32;
+// L1SAT (probe only, not planned): the batched program's cores strided over the rows: core i = j gx + x at (x, (st j + x) mod gy), st =
 // gy / ceil(n / gx) for n cores, so a column's readers sit st rows apart (NoC0 brings responses down the reader's
 // column) and a row's readers spread over the columns (NoC1 along the reader's row). Not with INPLACE.
 inline constexpr uint32_t BL1_STRIDE = 64;
