@@ -2,6 +2,7 @@
 // Probe only: the prefill matmul's compute kernel without the math (consumes in0 / in1 blocks, pushes untouched output
 // tiles), to time the data movement alone.
 #include <cstdint>
+#include "api/compute/cb_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/pack.h"

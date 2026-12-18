@@ -66,6 +66,7 @@ class PrefillMatmul:
         self.stage_bytes = int(os.environ.get("GEMMA4_PMM_STAGE_BYTES", 400_000))
         self.f_env = int(os.environ.get("GEMMA4_PMM_F", 0))
         self.null_compute = os.environ.get("GEMMA4_PMM_NULL_COMPUTE") == "1"  # probe only
+        self.h1_noc1 = os.environ.get("GEMMA4_PMM_H1_NOC", "1") == "1"
         self.readers = m_cores(dev)
         rset = {(c.x, c.y) for c in self.readers}
         self.workers = [c for c in self.cores if (c.x, c.y) not in rset]
@@ -256,7 +257,8 @@ class PrefillMatmul:
         sender = comp[0]
         sx, sy = self.virt[(sender.x, sender.y)].x, self.virt[(sender.x, sender.y)].y
         x0, y0, x1, y1 = self.rect
-        rt0, rt1, rtr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        rt0, rt1 = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        rtr = [ttnn.RuntimeArgs(), ttnn.RuntimeArgs()]  # per reader half
         maxr = max(len(u) for _, _, u in plan)
         for o, (b, j0, units) in enumerate(plan):
             r = self.readers[o]
@@ -268,8 +270,9 @@ class PrefillMatmul:
                 is_sender = 1 if (c.x, c.y) == (sender.x, sender.y) else 0
                 rt0[c.x][c.y] = [is_sender, sx, sy, x0, y0, x1, y1, b, j0 + i * pn, n]
                 rt1[c.x][c.y] = [is_sender, rv.x, rv.y]
-            rtr[r.x][r.y] = args
+            rtr[o % 2][r.x][r.y] = args
         ccrs, rcrs = _crs(comp), _crs(self.readers)
+        rcrs_h = [_crs(self.readers[0::2]), _crs(self.readers[1::2])]
         dm = ttnn.DataMovementConfigDescriptor
         named0 = dict(
             mb=mb,
@@ -321,8 +324,18 @@ class PrefillMatmul:
         R0, R1 = ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1
         k0 = kd("pmm_in0.cpp", ccrs, named0, rt0, 2, R0, ttnn.NOC.NOC_1)
         k1 = kd("pmm_wrecv.cpp", ccrs, named1, rt1, 2, R1, ttnn.NOC.NOC_0)
-        kr = kd("pmm_wread.cpp", rcrs, namedr, rtr, 1, R1, ttnn.NOC.NOC_0)
-        kf = kd("pmm_wfwd.cpp", rcrs, namedf, rtr, 0, R0, ttnn.NOC.NOC_1)
+        # half 0 (the bank's NOC0-optimal worker) reads on NOC0, its partner on NOC1 (459 vs 357 GB/s with both
+        # on NOC0, scripts/probe/dram_mixnoc_probe.py); each forwards on the other NOC
+        nocs = [ttnn.NOC.NOC_0, ttnn.NOC.NOC_1]
+        h1 = 1 if self.h1_noc1 else 0
+        kr = [
+            kd("pmm_wread.cpp", rcrs_h[0], namedr, rtr[0], 1, R1, nocs[0]),
+            kd("pmm_wread.cpp", rcrs_h[1], namedr, rtr[1], 1, R1, nocs[h1]),
+        ]
+        kf = [
+            kd("pmm_wfwd.cpp", rcrs_h[0], namedf, rtr[0], 0, R0, nocs[1]),
+            kd("pmm_wfwd.cpp", rcrs_h[1], namedf, rtr[1], 0, R0, nocs[1 - h1]),
+        ]
         kc = self._compute(ccrs, mb, nmb, nkb, pn, sh, sw, act)
         cbs = [
             # on every core, first, so their addresses agree everywhere (readers write into CB_IN1 by address,
@@ -335,7 +348,7 @@ class PrefillMatmul:
             _cb(rcrs, 6, nstu * f * bw * pn, ttnn.bfloat8_b, WTB),
         ]
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.crs, initial_value=0) for i in range(4)]
-        self._progs[key] = ([k0, k1, kr, kf, kc], cbs, sems)
+        self._progs[key] = ([k0, k1, kr[0], kr[1], kf[0], kf[1], kc], cbs, sems)
         return self._progs[key]
 
     def __call__(self, x, w, act=None, out=None):
@@ -348,7 +361,8 @@ class PrefillMatmul:
             )
         kernels[0].common_runtime_args = [x.buffer_address(), out.buffer_address()]
         kernels[1].common_runtime_args = [w.buffer_address(), x.buffer_address()]
-        if len(kernels) == 5:
+        if len(kernels) == 7:
             kernels[2].common_runtime_args = [w.buffer_address()]
+            kernels[3].common_runtime_args = [w.buffer_address()]
         pd = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
         return ttnn.generic_op([x, w, out], pd)
