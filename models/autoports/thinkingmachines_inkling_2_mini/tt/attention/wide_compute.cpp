@@ -6,6 +6,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
 #include "wide_vector.hpp"
+#include "meter.hpp"
 
 namespace ink::attn::wide {
 // The pack RISC reads the received inputs directly in L1. Do not release
@@ -35,12 +36,13 @@ inline void cache(const Parameters& p) {
         in.pop_front(6);
     }
 }
-inline void attention(const Parameters& p, const QueryTask& t) {
+inline void attention(const Parameters& p, const QueryTask& t, Meter& meter) {
     DataflowBuffer data(q_input), q(query), r(rel_query), projected(bias), mask(masks), tmp(staging), result(gated);
     data.wait_front(11);
     q.reserve_back(4);
     r.reserve_back(1);
     auto addr = data.get_tile_address(0);
+    meter.lap(1);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
     auto& src = *reinterpret_cast<QueryData*>(addr);
     normalize(
@@ -51,11 +53,13 @@ inline void attention(const Parameters& p, const QueryTask& t) {
 #endif
     r.push_back(1);
     q.push_back(4);
+    meter.lap(2);
     pack_reconfig_data_format(bias);
     matmul_blocks(rel_query, profiles, bias, 1, 32, 1, 1, 8, 1, 1, 4, true);
     r.pop_front(1);
     projected.wait_front(32);
     auto vectors = projected.get_tile_address(0);
+    meter.lap(3);
     mask.reserve_back(40);
     tmp.reserve_back(1);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
@@ -71,6 +75,7 @@ inline void attention(const Parameters& p, const QueryTask& t) {
     tmp.wait_front(1);
     tmp.pop_front(1);
     projected.pop_front(32);
+    meter.lap(4);
     unsigned prev_max = max_a, cur_max = max_b, prev_sum = sum_a, cur_sum = sum_b, prev_acc = acc_a, cur_acc = acc_b;
     constexpr uint32_t unit = 0x3f800000;
 #ifdef INKLING_ROW_STATS
@@ -80,15 +85,18 @@ inline void attention(const Parameters& p, const QueryTask& t) {
     for (unsigned page = t.first; page <= t.last; ++page) {
         pack_reconfig_data_format(scores);
         matmul_blocks(query, keys, scores, 1, 4, 4, 1, 1, 4, 1, 4, true);
+        meter.lap(5);
         if (page >= t.masked) {
             add_mask_block_fp32(scores, masks, 4);
             mask.pop_front(4);
         }
         reduce_max_row_fp32<scores, 1>(cur_max, prev_max, 4, page != t.first);
         sub_exp_block_bcast_cols_inplace<scores, 1, unit>(cur_max, cur_sum, 4);
+        meter.lap(6);
         pack_reconfig_data_format(cur_acc);
         matmul_blocks(scores, values, cur_acc, 1, 4, 4, 1, 1, 4, 1, 4, false);
         DataflowBuffer(scores).pop_front(4);
+        meter.lap(7);
         if (page != t.first) {
             reconfig_data_format(prev_max, cur_max);
             sub_exp_block<unit>(prev_max, cur_max, factor, 1);
@@ -119,6 +127,7 @@ inline void attention(const Parameters& p, const QueryTask& t) {
         std::swap(prev_max, cur_max);
         std::swap(prev_sum, cur_sum);
         std::swap(prev_acc, cur_acc);
+        meter.lap(8);
     }
     if (t.last - t.masked + 1 < 10) {
         mask.pop_front(40 - 4 * (t.last - t.masked + 1));
@@ -150,6 +159,7 @@ inline void attention(const Parameters& p, const QueryTask& t) {
     sm.pop_front(1);
     peak.pop_front(1);
     data.pop_front(11);
+    meter.lap(9);
 }
 }  // namespace ink::attn::wide
 void kernel_main() {
@@ -157,11 +167,14 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(query, keys, scores);
     Parameters p{
         get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2), bool(get_arg_val<uint32_t>(3))};
+    Meter meter;
     cache(p);
+    meter.lap(0);
     DataflowBuffer unit(ones);
     unit.wait_front(1);
     for (unsigned task = p.worker; task < p.q_count(); task += cores) {
-        attention(p, QueryTask(p, task));
+        attention(p, QueryTask(p, task), meter);
+        meter.publish();
     }
     unit.pop_front(1);
 }

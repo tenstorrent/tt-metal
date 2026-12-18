@@ -33,7 +33,7 @@ def host(t):
     return torch.stack([ttnn.to_torch(a).float() for a in ttnn.get_device_tensors(t)])
 
 
-def check(mesh, checkpoint, g, visit, start, valid, wide=False, audit=False, grouped=False):
+def check(mesh, checkpoint, g, visit, start, valid, wide=False, audit=False, grouped=False, profile=False, repeats=8):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
     full = visit % 6 == 5
     w = checkpoint.layer(visit, experts=None)
@@ -61,7 +61,9 @@ def check(mesh, checkpoint, g, visit, start, valid, wide=False, audit=False, gro
     table = upload(mesh, page_ids, ttnn.int32)
     kv = upload(mesh, [paged_kv(g, r, [start], page_ids, n_pages) for r in range(4)], layout=ttnn.TILE_LAYOUT)
     profiles = upload(mesh, relative_bank(w["attn.rel_logits_proj.proj"]), layout=ttnn.TILE_LAYOUT)
-    out = upload(mesh, torch.zeros(rows * (2 if audit else 1), 768, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
+    out = upload(
+        mesh, torch.zeros(rows * (2 if audit or profile else 1), 768, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT
+    )
 
     def launch():
         return run(
@@ -79,6 +81,7 @@ def check(mesh, checkpoint, g, visit, start, valid, wide=False, audit=False, gro
             wide=wide,
             audit=audit,
             grouped=grouped,
+            profile=profile,
         )
 
     launch()
@@ -89,6 +92,19 @@ def check(mesh, checkpoint, g, visit, start, valid, wide=False, audit=False, gro
     rel = (result[:valid] - ref).norm(dim=-1) / ref.norm(dim=-1)
     gain = (result[:valid] * ref).sum() / ref.square().sum()
     print("relative mean", rel.mean().item(), "max", rel.max().item(), "gain", gain.item(), flush=True)
+    if profile:
+        labels = ("cache", "input", "normalize", "project", "shift", "qk", "softmax", "pv", "combine", "finish")
+        blocks = rows // 32
+        slots = output[:, rows:].reshape(4, blocks, 32, 6, 4, 32)
+        packed = slots[:, :, :10, :, 2, :4].transpose(2, 3).bfloat16().view(torch.int16).long() - 0x3F00
+        assert packed.min() >= 0 and packed.max() <= 255
+        ticks = (packed << (torch.arange(4) * 8)).sum(-1)
+        order = torch.tensor([i // 2 if i % 2 == 0 else blocks - 1 - i // 2 for i in range(blocks)])
+        by_worker = torch.zeros(4, 96, 10, dtype=torch.long)
+        by_worker.index_add_(1, torch.arange(6 * blocks) % 96, ticks[:, order].reshape(4, -1, 10))
+        totals = by_worker.sum(2)
+        slowest = by_worker.reshape(-1, 10)[totals.argmax()]
+        print("pack wall ticks", int(totals.max()), dict(zip(labels, slowest.tolist(), strict=True)), flush=True)
     if audit:
         stats = output[:, rows:].reshape(4, rows // 32, 32, 6, 4, 32).permute(1, 2, 0, 3, 4, 5).reshape(rows, 24, 4, 32)
         for row in range(0, valid, 32):
@@ -144,7 +160,7 @@ def check(mesh, checkpoint, g, visit, start, valid, wide=False, audit=False, gro
     if start % 128 == 0:
         if wide:
             print("wide costs", costs(start, valid, full, grouped), flush=True)
-        print("traced prefill", visit, start, valid, traced_us(mesh, launch, repeats=8), "us", flush=True)
+        print("traced prefill", visit, start, valid, traced_us(mesh, launch, repeats=repeats), "us", flush=True)
     return result
 
 
@@ -155,8 +171,11 @@ def main():
     parser.add_argument("--audit", action="store_true")
     parser.add_argument("--grouped", action="store_true")
     parser.add_argument("--compare", action="store_true")
+    parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--orders", action="store_true")
+    parser.add_argument("--repeats", type=int, choices=(8, 16, 32, 64, 128), default=8)
     args = parser.parse_args()
-    if (args.compare or args.audit or args.grouped) and not args.wide:
+    if (args.compare or args.audit or args.grouped or args.profile or args.orders) and not args.wide:
         parser.error("These options require --wide")
     torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
@@ -174,12 +193,15 @@ def main():
         for visit in (0, 5):
             g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True)
             for start, valid in cases:
+                opts = dict(wide=args.wide, audit=args.audit, profile=args.profile, repeats=args.repeats)
+                result = check(mesh, ckpt, g, visit, start, valid, grouped=args.grouped and not args.compare, **opts)
                 if args.compare:
-                    independent = check(mesh, ckpt, g, visit, start, valid, True, args.audit, False)
-                    grouped = check(mesh, ckpt, g, visit, start, valid, True, args.audit, True)
-                    torch.testing.assert_close(grouped, independent, atol=0, rtol=0)
-                else:
-                    check(mesh, ckpt, g, visit, start, valid, args.wide, args.audit, args.grouped)
+                    grouped = check(mesh, ckpt, g, visit, start, valid, grouped=True, **opts)
+                    torch.testing.assert_close(grouped, result, atol=0, rtol=0)
+                if args.orders:
+                    serial = check(mesh, ckpt, g, visit, start, valid)
+                    delta = (serial[:valid] - result[:valid]).norm(dim=-1) / serial[:valid].norm(dim=-1)
+                    print("16-row vs 32-row mean/max", float(delta.mean()), float(delta.max()), flush=True)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

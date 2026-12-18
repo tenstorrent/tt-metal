@@ -61,6 +61,14 @@ void kernel_main() {
         stats.pop_front(2);
 #endif
         cb.pop_front(4);
+#ifdef INKLING_PROFILE
+        DataflowBuffer measured(23);
+        measured.wait_front(1);
+        unsigned counter_tile = p.q_count() * 4 + t.offset / 32 * 24 + t.head * 4 + 2;
+        noc_async_write(measured.get_read_ptr(), out.get_noc_addr(counter_tile), 2048);
+        noc_async_write_barrier();
+        measured.pop_front(1);
+#endif
     }
     meta.pop_front(9);
 }

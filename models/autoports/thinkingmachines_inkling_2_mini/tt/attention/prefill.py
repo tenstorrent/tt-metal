@@ -10,7 +10,22 @@ from .buffers import attention_buffers
 
 
 def run(
-    mesh, x, coeff, raw, pages, kv, profiles, out, *, start, valid_rows, full, wide=False, audit=False, grouped=False
+    mesh,
+    x,
+    coeff,
+    raw,
+    pages,
+    kv,
+    profiles,
+    out,
+    *,
+    start,
+    valid_rows,
+    full,
+    wide=False,
+    audit=False,
+    grouped=False,
+    profile=False,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -29,7 +44,7 @@ def run(
     if wide:
         from .wide import launch
 
-        return launch(mesh, x, coeff, raw, pages, kv, profiles, out, start, valid_rows, full, audit, grouped)
+        return launch(mesh, x, coeff, raw, pages, kv, profiles, out, start, valid_rows, full, audit, grouped, profile)
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
     cfg = ttnn.ComputeConfigDescriptor(
