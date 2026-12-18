@@ -47,7 +47,7 @@ ALWI void pack_result() {
 #ifdef TRISC_MATH
 inline void blend() {
     // Two SFPU registers span four rows of each 16-wide face. Rows
-    // h*4 and h*4+1 hold two adjacent queries for index head h.
+    // h*4 through h*4+3 hold adjacent queries for index head h.
 #pragma GCC unroll 2
     for (uint32_t i = 0; i < 2; ++i) {
         auto v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[0]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[32]);
@@ -219,7 +219,7 @@ void kernel_main() {
             Norm::row();
         }
     }
-    for (uint32_t i = id * 2; i < TOKENS; i += 2 * WORKERS) {
+    for (uint32_t i = id * QUERIES; i < TOKENS; i += QUERIES * WORKERS) {
         const auto nr = rows(i);
         if (start + i + nr > TOP) {
             rank_scores(start + i + nr);

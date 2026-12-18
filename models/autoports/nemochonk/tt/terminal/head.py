@@ -90,18 +90,27 @@ class Head(stream._BankStreamOp):
             )
             self.weights.append(ttnn.to_device(host, mesh, memory_config=memory))
 
-    def bind(self, res, batch=1):
+    def bind(self, res, batch=1, *, scratch=None):
         """Return (run, logits) with 64 pages of 1,024 FP32 values per row per rank."""
-        run, logits, _ = self.bind_with_readout(res, batch)
+        run, logits, _ = self.bind_with_readout(res, batch, scratch=scratch)
         return run, logits
 
-    def bind_with_readout(self, res, batch=1):
-        if batch not in (1, 2, 4, 8, 16) or list(res.shape) != ring.flat_shape(HIDDEN, 9 * batch):
+    def bind_with_readout(self, res, batch=1, *, scratch=None):
+        if (
+            batch not in (1, 2, 4, 8, 16)
+            or list(res.shape)[:3] != [1, 1, 32]
+            or res.shape[-1] < 288 * batch
+            or res.dtype != BF16
+        ):
             raise ValueError("Use a contiguous flat residual with 9 pages per row and a power-of-two batch <= 16")
         rows = min(batch, 8)
         groups = batch // rows
         cols = 256 // self.readers
-        x = flat(self.mesh_device, 3 * batch)
+        # Alternate buckets never run concurrently on CQ0. They may share a
+        # single upper-capacity flat buffer for the normalized activations.
+        x = flat(self.mesh_device, 3 * batch) if scratch is None else scratch
+        if list(x.shape)[:3] != [1, 1, 32] or x.shape[-1] < 96 * batch or x.dtype != BF16:
+            raise ValueError("Readout scratch must hold at least 3 flat BF16 pages per row")
         logits = ttnn.empty(
             [batch, 64, 1024],
             dtype=ttnn.float32,

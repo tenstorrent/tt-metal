@@ -25,18 +25,12 @@ inline uint32_t ordered(uint32_t bits) {
     return bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
 }
 
-// A monotone first digit covering the common exponent range with
-// three mantissa bits. The four saturation buckets recurse on all bits.
-inline uint32_t coarse(uint32_t key) {
-    const uint32_t sign = key >> 31;
-    const uint32_t start = sign ? 0xbb8 : 0x3c8;
-    const uint32_t group = key >> 20;
-    const uint32_t d = group < start ? 0 : (group - start > 127 ? 127 : group - start);
-    return (sign << 7) | d;
-}
+// Rank by the top eleven bits of the monotonic IEEE key, then refine
+// only the cutoff bin in eight-bit passes. No approximation of scores.
+inline uint32_t coarse(uint32_t key) { return key >> 21; }
 
-inline void clear(uint32_t hist) {
-    for (uint32_t d = 0; d < 256; ++d) {
+inline void clear(uint32_t hist, uint32_t n = 2048) {
+    for (uint32_t d = 0; d < n; ++d) {
         words(hist)[d] = 0;
     }
 }
@@ -60,13 +54,13 @@ inline uint32_t select(uint32_t buf, uint32_t scratch, uint32_t n, uint32_t coun
     int shift = 32;
     while (true) {
         if (shift != 32) {
-            clear(counts);
+            clear(counts, 256);
             for (uint32_t j = 0; j < n; ++j) {
                 const auto d = (a[2 * j] >> shift) & 255;
                 hist[d] = hist[d] + 1;
             }
         }
-        uint32_t take = TOP - wins, bin = 255;
+        uint32_t take = TOP - wins, bin = shift == 32 ? 2047 : 255;
         while (bin && hist[bin] < take) {
             take -= hist[bin];
             --bin;
@@ -92,8 +86,7 @@ inline uint32_t select(uint32_t buf, uint32_t scratch, uint32_t n, uint32_t coun
             break;
         }
         if (shift == 32) {
-            const auto b = bin & 127;
-            shift = (b == 0 || b == 127) ? 24 : 12;
+            shift = 13;
         } else {
             shift = shift < 8 ? 0 : shift - 8;
         }
@@ -110,13 +103,13 @@ inline void index(uint32_t start, uint32_t query, Counters& perf) {
     const uint32_t end = start + query + nr;
     constexpr uint32_t bytes = (CHUNK + TOP) * 8;
     const auto data = get_write_ptr(SORT);
-    const auto scratch = data + 2 * bytes;
-    uint32_t sizes[2] = {0, 0};
+    const auto scratch = data + QUERIES * bytes;
+    uint32_t sizes[QUERIES] = {};
     for (uint32_t base = 0; base < end; base += CHUNK) {
         const auto begin = stamp();
         const auto hist = scratch + TOP * 8;
         for (uint32_t r = 0; r < nr; ++r) {
-            const auto counts = hist + r * 1024;
+            const auto counts = hist + r * 8192;
             clear(counts);
             auto a = words(data + r * bytes);
             for (uint32_t j = 0; j < sizes[r]; ++j) {
@@ -130,11 +123,11 @@ inline void index(uint32_t start, uint32_t query, Counters& perf) {
             const auto scores = words(get_read_ptr(LOGITS));
             for (uint32_t r = 0; r < nr; ++r) {
                 const auto limit = start + query + r + 1;
-                const auto n = k + 32 <= limit ? 32 : limit - k;
+                const auto n = k >= limit ? 0 : (k + 32 <= limit ? 32 : limit - k);
                 auto dest = words(data + r * bytes + sizes[r] * 8);
                 for (uint32_t j = 0; j < n; ++j) {
                     const auto key = ordered(scores[(j / 16) * 256 + r * 16 + j % 16]);
-                    add(hist + 1024 * r, key);
+                    add(hist + 8192 * r, key);
                     dest[2 * j] = key;
                     dest[2 * j + 1] = k + j;
                 }
@@ -144,12 +137,12 @@ inline void index(uint32_t start, uint32_t query, Counters& perf) {
         }
         const auto done = stamp();
         for (uint32_t r = 0; r < nr; ++r) {
-            sizes[r] = select(data + r * bytes, scratch, sizes[r], hist + r * 1024);
+            sizes[r] = select(data + r * bytes, scratch, sizes[r], hist + r * 8192);
         }
         perf.gather += done - begin;
         perf.selection += stamp() - done;
     }
-    cb_reserve_back(IDS, 8);
+    cb_reserve_back(IDS, 4 * QUERIES);
     for (uint32_t r = 0; r < nr; ++r) {
         auto p = words(get_write_ptr(IDS) + r * TOP * 4);
         auto a = words(data + r * bytes);
@@ -164,7 +157,7 @@ inline void index(uint32_t start, uint32_t query, Counters& perf) {
         }
     }
     noc_async_write_barrier();
-    cb_push_back(IDS, 8);
+    cb_push_back(IDS, 4 * QUERIES);
 }
 }  // namespace pf
 
@@ -181,7 +174,7 @@ void kernel_main() {
     cb_reserve_back(SORT, 1);
     cb_reserve_back(FLAT, 1);
     const auto flat = get_write_ptr(FLAT);
-    for (uint32_t i = id * 2; i < TOKENS; i += 2 * WORKERS) {
+    for (uint32_t i = id * QUERIES; i < TOKENS; i += QUERIES * WORKERS) {
         const auto nr = rows(i);
         Counters perf;
         perf.entry = stamp();

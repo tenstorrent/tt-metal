@@ -19,18 +19,20 @@ from .terminal import Embedding, Head
 class _Endpoints:
     """Test double. Real embedding and head with the transformer layers omitted."""
 
-    def __init__(self, mesh, runtime):
+    def __init__(self, mesh, runtime, capacity):
         self.mesh = mesh
         self.runtime = runtime
         ckpt = Checkpoint(snapshot_path())
         self.embedding = Embedding(mesh, ckpt)
         self.head = Head(mesh, ckpt)
         self.ops = {}
+        self.res = flat(mesh, 9 * capacity)
+        self.scratch = flat(mesh, 3 * capacity)
 
     def bind_decode(self, cache, tokens, positions, page_table, state_ids, batch):
-        res = flat(self.mesh, 9 * batch)
+        res = self.res
         lookup = self.embedding.bind(tokens, res, batch)
-        project, logits = self.head.bind(res, batch)
+        project, logits = self.head.bind(res, batch, scratch=self.scratch)
 
         def run():
             lookup()
@@ -123,7 +125,7 @@ def main():
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
         runtime = Runtime(mesh)
-        model = _Endpoints(mesh, runtime)
+        model = _Endpoints(mesh, runtime, capacity)
         gen = Generator(
             mesh_device=mesh,
             model_path=None,

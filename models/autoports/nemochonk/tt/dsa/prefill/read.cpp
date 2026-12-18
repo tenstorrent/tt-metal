@@ -86,7 +86,7 @@ void kernel_main() {
         }
     }
     cache_barrier(id);
-    for (uint32_t i = 2 * id; i < TOKENS; i += 2 * WORKERS) {
+    for (uint32_t i = QUERIES * id; i < TOKENS; i += QUERIES * WORKERS) {
         const auto nr = rows(i);
         const auto end = start + i + nr;
         const bool sparse = end > TOP;
@@ -127,7 +127,7 @@ void kernel_main() {
                 noc_async_read_barrier();
                 cb_push_back(IK_RM, 4);
             }
-            cb_wait_front(IDS, 8);
+            cb_wait_front(IDS, 4 * QUERIES);
             invalidate_l1_cache();
         }
         for (uint32_t r = 0; r < nr; ++r) {
@@ -172,7 +172,7 @@ void kernel_main() {
             }
         }
         if (sparse) {
-            cb_pop_front(IDS, 8);
+            cb_pop_front(IDS, 4 * QUERIES);
         }
     }
 }

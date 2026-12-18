@@ -6,7 +6,7 @@ from pathlib import Path
 
 import ttnn
 
-from ..dense import BF16, HIDDEN, args, ring
+from ..dense import BF16, args, ring
 
 HERE = Path(__file__).resolve().parent
 
@@ -44,7 +44,12 @@ class Embedding:
             self.weights.append(ttnn.to_device(host, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG))
 
     def bind(self, tokens, res, batch=1):
-        if not 1 <= batch <= 16 or list(res.shape) != ring.flat_shape(HIDDEN, 9 * batch):
+        if (
+            not 1 <= batch <= 16
+            or list(res.shape)[:3] != [1, 1, 32]
+            or res.shape[-1] < 288 * batch
+            or res.dtype != BF16
+        ):
             raise ValueError("Use a contiguous flat residual with 9 pages per row, 1 to 16 rows")
         if (
             tokens.layout != ttnn.ROW_MAJOR_LAYOUT

@@ -22,6 +22,7 @@ def bind(
     timing=None,
     params=None,
     worker_limit=110,
+    queries=4,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     tokens = projected.shape[-2] if tokens is None else tokens
@@ -32,7 +33,9 @@ def bind(
     assert timing is None or (timing.shape[-1] == 16 and timing.shape[-2] >= tokens)
     assert selected is None or (selected.shape[-1] == 2048 and selected.shape[-2] >= tokens)
     grid = mesh.compute_with_storage_grid_size()
-    n = min(110, worker_limit, grid.x * grid.y, (tokens + 1) // 2)
+    assert queries in (1, 2, 4)
+    queries = min(queries, 2 if tokens < 440 else 4)
+    n = min(110, worker_limit, grid.x * grid.y, (tokens + queries - 1) // queries)
     workers = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
     physical = [mesh.worker_core_from_logical_core(c) for c in workers]
     peers = [(c.x << 16) | c.y for c in physical]
@@ -47,7 +50,7 @@ def bind(
         return ttnn.CBDescriptor(total_size=tiles * page, core_ranges=cores, format_descriptors=[fmt])
 
     pt_bytes = table.shape[-1] * 4
-    stripe = 16384 if pt_bytes <= 131072 else 8192
+    stripe = (16384 if pt_bytes <= 131072 else 8192) * 2 // queries
     cbs = [
         cb(0, 1),
         cb(1, 4 + (pt_bytes + 2047) // 2048),
@@ -57,8 +60,8 @@ def bind(
         cb(5, 8),
         cb(6, 4),
         cb(7, 2, True),
-        cb(8, 2 * (stripe + 2048) * 8 // 2048 + 16),
-        cb(9, 8),
+        cb(8, queries * (stripe + 2048) * 8 // 2048 + 8 + 4 * queries),
+        cb(9, 4 * queries),
         cb(10, 8),
         cb(11, 8),
         cb(12, 16),
@@ -89,7 +92,17 @@ def bind(
             params.buffer_address() if params is not None else 0,
         ]
         cr[c.x][c.y] = [i]
-    ct = [tokens, n, stripe, pos.shape[-1] * 4, pt_bytes, block_size, int(timing is not None), int(params is not None)]
+    ct = [
+        tokens,
+        n,
+        stripe,
+        pos.shape[-1] * 4,
+        pt_bytes,
+        block_size,
+        int(timing is not None),
+        int(params is not None),
+        queries,
+    ]
     for a in tensors:
         ct.extend(ttnn.TensorAccessorArgs(a).get_compile_time_args())
 
