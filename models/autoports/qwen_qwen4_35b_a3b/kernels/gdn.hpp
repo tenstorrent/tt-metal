@@ -510,7 +510,6 @@ ALWI void out_norm(uint32_t eps_bits) {
     }
     cb_push_back(cb_out, 4);
 }
-#endif
 
 // Per-user recurrence, v2 (one A.S pass): A = [q_b; k_b] (rows 0, 1), M = dec * A.S (row0 dec q.S, row1 dec k.S = vr),
 // U = (V - M) * beta_col (only row 1 = u nonzero), kc = A^T (col0 q, col1 k), Gram = A.kc ([0,1] = q.k),
@@ -751,4 +750,5 @@ ALWI void user_step2(uint32_t b, bool first) {
     }
 }
 
+#endif
 }  // namespace q4::gdn
