@@ -586,7 +586,11 @@ tt::tt_metal::TensorSpec LayerNormDeviceOperation::compute_output_specs(
                         operation_attributes.output_mem_config.buffer_type(),
                         shard_spec);
                     return tt::tt_metal::TensorSpec(
-                        output_shape, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), mem_config));
+                        output_shape,
+                        TensorLayout(
+                            operation_attributes.dtype.value_or(DataType::BFLOAT16),
+                            PageConfig(Layout::TILE),
+                            mem_config));
                 }
                 // POST_ALL_GATHER keeps the input's padded width even when the output shard grid is wider than the
                 // tensor: that grid padding comes from the shard spec, not from the tensor's padded shape.
