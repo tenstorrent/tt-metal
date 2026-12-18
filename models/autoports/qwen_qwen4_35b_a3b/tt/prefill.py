@@ -38,6 +38,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "..", ".."))  # tt-metal root 
 from prefill_combine import PrefillCombine  # noqa: E402
 from prefill_conv import PrefillConv  # noqa: E402
 from prefill_hc import PrefillHC  # noqa: E402
+from prefill_hcx import PrefillHCX  # noqa: E402
 from prefill_moe import MAXI as MOE_MAXI  # noqa: E402
 from prefill_moe import MT as MOE_MT  # noqa: E402
 from prefill_moe import NCORES as MOE_NCORES  # noqa: E402
@@ -179,11 +180,13 @@ class Qwen4Prefill:
         # HC as custom programs (tt/prefill_hc.py) with QWEN4_PF_HC=1 (default after validation)
         self.hcp = PrefillHC(mesh, self.cfg, self.cfg.eps) if os.environ.get("QWEN4_PF_HC", "0") == "1" else None
         # routed experts as one program per layer (tt/prefill_moe.py) with QWEN4_PF_MOEK=1
-        self.combk = PrefillCombine(mesh, self.cfg.topk) if os.environ.get("QWEN4_PF_COMBK", "0") == "1" else None
-        self.moek = PrefillMoE(mesh) if os.environ.get("QWEN4_PF_MOEK", "0") == "1" else None
+        self.combk = PrefillCombine(mesh, self.cfg.topk) if os.environ.get("QWEN4_PF_COMBK", "1") == "1" else None
+        self.moek = PrefillMoE(mesh) if os.environ.get("QWEN4_PF_MOEK", "1") == "1" else None
+        # HC combine and stream mean as one exact program each (bit-identical to the ttnn chains)
+        self.hcx = PrefillHCX(mesh) if os.environ.get("QWEN4_PF_HCX", "0") == "1" else None
         # route layout on the device (no routing readback; needs MOEK + COMBK and Tp buckets)
         self.devroute = None
-        if os.environ.get("QWEN4_PF_DEVROUTE", "0") == "1" and self.moek is not None and self.combk is not None:
+        if os.environ.get("QWEN4_PF_DEVROUTE", "1") == "1" and self.moek is not None and self.combk is not None:
             self.devroute = PrefillRoute(mesh, self.cfg.n_experts, self.cfg.topk, MOE_NCORES, MOE_MAXI, MOE_MT)
         # GDN conv + silu as one program (tt/prefill_conv.py) with QWEN4_PF_CONVK=1
         c = self.cfg
@@ -310,11 +313,14 @@ class Qwen4Prefill:
         g = ttnn.silu(ttnn.multiply(self.cols(d, 0, c.hc_lowrank), 1.0 / c.hc))
         gu = ttnn.sigmoid(self.mm(ttnn.typecast(g, BF16), hc.Wu, dtype=FP32))
         self.T("hc_prod")
-        prod = ttnn.multiply(gu, xn)
-        mixed = self.cols(prod, 0, H)
-        for s in range(1, c.hc):
-            mixed = ttnn.add(mixed, self.cols(prod, s * H, (s + 1) * H))
-        mixed = ttnn.multiply(mixed, 1.0 / c.hc)
+        if self.hcx is not None and c.hc == 4:
+            mixed = self.hcx.prod(gu, xn)
+        else:
+            prod = ttnn.multiply(gu, xn)
+            mixed = self.cols(prod, 0, H)
+            for s in range(1, c.hc):
+                mixed = ttnn.add(mixed, self.cols(prod, s * H, (s + 1) * H))
+            mixed = ttnn.multiply(mixed, 1.0 / c.hc)
         inj = None
         if with_inject:
             inj = ttnn.multiply(ttnn.sigmoid(ttnn.multiply(self.cols(d, 256, 288), 1.0 / c.hc)), 2.0)  # [.., 32]
@@ -324,6 +330,8 @@ class Qwen4Prefill:
         self.T("hc_combine")
         c = self.cfg
         H = c.hidden
+        if self.hcx is not None and c.hc == 4:
+            return self.hcx.combine(h, y, inj)
         inj_rm = ttnn.to_layout(inj, RM)
         parts = []
         for s in range(c.hc):
@@ -811,9 +819,7 @@ class Qwen4Prefill:
         sblk = ttnn.to_layout(sblk, TILE)  # [1,1,Sq,NB] bf16, -inf past each query's complete groups
         k_top = c.idx_budget // R
         vals, _ = ttnn.topk(sblk, k_top, dim=-1, largest=True, sorted=True)
-        if (
-            os.environ.get("QWEN4_PF_THR_OLD", "0") == "1"
-        ):  # A/B only: the 1-column RM slice gave other values on chip 1
+        if os.environ.get("QWEN4_PF_THR_OLD", "0") == "1":  # A/B only (same values, 3 programs instead of 1)
             thr = ttnn.to_layout(self.cols(ttnn.to_layout(vals, RM), k_top - 1, k_top), TILE)  # [1,1,Sq,1]
         else:  # the k-th largest score = the minimum of the sorted top-k (exact)
             thr = ttnn.min(vals, dim=-1, keepdim=True)  # [1,1,Sq,1]
