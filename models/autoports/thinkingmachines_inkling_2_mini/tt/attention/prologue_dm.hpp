@@ -164,7 +164,11 @@ inline void prologue_read(
     grid.await(1);
     const auto address = DataflowBuffer(16).get_read_ptr();
     for (unsigned i = plan.first; i < plan.last; ++i) {
+#ifdef INK_PREFETCH_LOCAL
+        a->tau[i] = full && worker < 12 ? tau_bits(a->positions[i]) : 0x3f800000;
+#else
         a->tau[i] = tau_bits(a->positions[i]);
+#endif
         for (unsigned j = 0; j < (relative ? 1 : 8); ++j) {
             unsigned half = relative ? worker % 2 : j % 2;
             auto from = grid.remote(column + j / 2, address + tile_offset(i, half) * 4);

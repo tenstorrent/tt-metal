@@ -5,6 +5,7 @@
 #include "api/compute/cb_api.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
+#include "clock.hpp"
 
 namespace ink::attn {
 template <unsigned A, unsigned B, unsigned Out, unsigned K, bool Transpose>
@@ -68,6 +69,7 @@ inline void reduce_users(unsigned worker, unsigned batch, bool full) {
 #endif
     for (unsigned u = task.first; u < task.stop; ++u) {
         gathered.wait_front(combination_pages);
+        clock_mark(9);
         auto src = gathered.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
         combine(
@@ -78,6 +80,7 @@ inline void reduce_users(unsigned worker, unsigned batch, bool full) {
             u,
             full);
 #endif
+        clock_mark(10);
         // Reuse the probability buffer, whose sole producer is pack.
         // Fence RVV loads before unpack returns the partials to DMA.
         DataflowBuffer consumed(25);
@@ -134,6 +137,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
     }
     DataflowBuffer meta(20), query(18), scores(24), p(25), pv(27), partial(28);
     meta.wait_front(9);
+    clock_mark(2);
     unsigned user = (worker % 32) / physical_splits(batch);
     unsigned pos = read_tile_value(20, 0, user);
     if (user >= batch) {
@@ -152,6 +156,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
 #endif
     if (plan.count) {
         query.wait_front(query_tiles);
+        clock_mark(3);
 #ifdef INKLING_PIPELINED_QK
         bool prefetched = false;
         unsigned short_reads = 0;
@@ -197,6 +202,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
             }
             scores.wait_front(8);
 #endif
+            clock_mark(4);
             auto score_addr = scores.get_tile_address(0);
             p.reserve_back(vector_tiles);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
@@ -233,6 +239,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
             }
 #endif
             p.push_back(vector_tiles);
+            clock_mark(5);
 #ifdef INKLING_PIPELINED_QK
             scores.pop_front(plan.relative(i) ? 8 : 4);
             // Unpack and math can start QK(i+1) while pack is still
@@ -248,11 +255,13 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
             matmul_four<25, 22, 27, 4, false>();
             p.pop_front(vector_tiles);
             pv.wait_front(4);
+            clock_mark(6);
             auto pv_addr = pv.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
             accumulate(state, reinterpret_cast<const float*>(pv_addr), first_head, end_head, fresh);
 #endif
             pv.pop_front(4);
+            clock_mark(7);
         }
 #ifdef INKLING_PIPELINED_QK
         // Restore contiguous score+bias storage before a subsequent chunk.
@@ -272,6 +281,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
         empty.pop_front(16);
     }
 #endif
+    clock_mark(8);
     partial.push_back(partial_pages);
     meta.pop_front(9);
 #ifdef INKLING_TEAM_REDUCE

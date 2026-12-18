@@ -20,7 +20,14 @@ void kernel_main() {
     const auto gated = TensorAccessor(d, get_arg_val<uint32_t>(6));
     ink::attn::Grid grid{worker, 7, 0};
     grid.rectangles = 7 + 72;
+#ifdef INK_ATTN_CLOCKS
+    auto timer = []() { return *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); };
+    uint32_t before = timer();
+#endif
     ink::attn::prologue_write(grid, batch, raw, kv, contiguous);
+#ifdef INK_ATTN_CLOCKS
+    uint32_t ready = timer();
+#endif
 #ifndef INKLING_TIMING
     if (worker < ink::attn::ProloguePlan::count) {
         ink::attn::ProloguePlan plan(worker, batch, contiguous);
@@ -35,10 +42,33 @@ void kernel_main() {
 #ifdef INKLING_DUAL_KV
     ink::attn::sdpa_values(grid, batch, get_arg_val<uint32_t>(2), kv);
 #endif
+#ifdef INK_ATTN_CLOCKS
+    uint32_t fetched = timer();
+#endif
 #ifdef INKLING_TEAM_REDUCE
     ink::attn::sdpa_write(grid, batch);
 #else
     ink::attn::sdpa_write(grid);
+#endif
+#ifdef INK_ATTN_CLOCKS
+    uint32_t done = timer();
+    DataflowBuffer clock_buffer(29);
+    clock_buffer.wait_front(1);
+    auto ticks = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(clock_buffer.get_read_ptr());
+    ticks[12] = before;
+    ticks[13] = ready;
+    ticks[14] = fetched;
+    ticks[15] = done;
+    auto packed = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(clock_buffer.get_read_ptr() + 64);
+    for (unsigned i = 0; i < 16; ++i) {
+        auto stamp = ticks[i];
+        for (unsigned j = 0; j < 4; ++j) {
+            packed[i * 4 + j] = 0x3f00 + ((stamp >> (j * 8)) & 255);
+        }
+    }
+    noc_async_write(clock_buffer.get_read_ptr() + 64, output.get_noc_addr(22 * batch + worker), 128);
+    noc_async_write_barrier();
+    clock_buffer.pop_front(1);
 #endif
     DataflowBuffer cb(3);
     cb.wait_front(24);

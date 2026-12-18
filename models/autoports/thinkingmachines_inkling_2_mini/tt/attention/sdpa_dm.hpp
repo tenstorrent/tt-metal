@@ -4,6 +4,9 @@
 
 #include "prologue_dm.hpp"
 #include "sdpa.hpp"
+#if defined(INK_PREFETCH_LOCAL) && defined(INKLING_FAST_DECODE) && !defined(INK_PAIRED_ATTN)
+#include "local_page.hpp"
+#endif
 
 namespace ink::attn {
 inline void read_query(const Grid& grid, unsigned user, unsigned group, bool single) {
@@ -180,6 +183,11 @@ inline void read_page_values(
 // the reader's metadata, but only unpack pops it, after consuming V.
 template <typename KV>
 inline void sdpa_values(const Grid& grid, unsigned batch, bool full, const KV& kv) {
+#if defined(INK_PREFETCH_LOCAL) && defined(INKLING_FAST_DECODE) && !defined(INK_PAIRED_ATTN)
+    if (batch == 1 && !full) {
+        return;
+    }
+#endif
     unsigned worker = grid.worker;
     if (worker >= 64) {
         return;
@@ -250,19 +258,40 @@ inline void sdpa_read(
             pages.get_noc_addr(contiguous ? 0 : user, start * 4), address + 64 + start * 4, (end - start) * 4);
         noc_async_read_barrier();
     }
-#ifdef INKLING_FAST_DECODE
+#if defined(INK_PREFETCH_LOCAL) && defined(INKLING_FAST_DECODE) && !defined(INK_PAIRED_ATTN)
+    const bool eager = batch == 1 && !full;
+    if (eager && plan.count) {
+        unsigned page = plan.page(0);
+        auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address + 64);
+        prefetch_local_page(grid, group, pos, page, ids[page], kv, profiles);
+    } else {
+        grid.await(2);
+    }
+#elif defined(INKLING_FAST_DECODE)
     // Positions and page IDs are independent of the K/V update. Defer the
     // barrier until the first read which actually depends on that update.
     grid.await(2);
 #endif
     meta.push_back(9);
     if (!plan.count) {
+#if defined(INK_PREFETCH_LOCAL) && defined(INKLING_FAST_DECODE) && defined(INKLING_DUAL_KV) && !defined(INK_PAIRED_ATTN)
+        if (eager) {
+            DataflowBuffer empty(22);
+            empty.reserve_back(16);
+            empty.push_back(16);
+        }
+#endif
 #ifdef INKLING_TEAM_REDUCE
         read_slices(grid, batch, full, contiguous);
 #endif
         return;
     }
     read_query(grid, user, group, split_heads(batch, full, pos));
+#if defined(INK_PREFETCH_LOCAL) && defined(INKLING_FAST_DECODE) && !defined(INK_PAIRED_ATTN)
+    if (eager) {
+        return;  // At B1, only the six dedicated workers reduce.
+    }
+#endif
     auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address + 64);
     DataflowBuffer keys(21), rel(23);
     for (unsigned i = 0; i < plan.count; ++i) {

@@ -47,6 +47,8 @@ def build(
     fp16_kv=False,
     low_rel=False,
     paired=False,
+    extra=(),
+    clocks=False,
 ):
     coords, cores = workers(72)
     physical = [mesh.worker_core_from_logical_core(c) for c in coords]
@@ -83,7 +85,9 @@ def build(
             + ([("INKLING_LOW_GATE", "1")] if low_gate else [])
             + ([("INK_LOW_REL", "1")] if low_rel else [])
             + ([("INK_PAIRED_ATTN", "1")] if paired else [])
-            + ([("INKLING_FP16_KV", "1")] if fp16_kv else []),
+            + ([("INKLING_FP16_KV", "1")] if fp16_kv else [])
+            + [(key, "1") for key in extra]
+            + ([("INK_ATTN_CLOCKS", "1")] if clocks else []),
         )
 
     return ttnn.ProgramDescriptor(
@@ -96,6 +100,7 @@ def build(
             buffer(cores, 16, ttnn.float32, 1),
             buffer(cores, 3, ttnn.bfloat16, 24),
             *attention_buffers(cores, fixed=fixed, low_gate=low_gate, paired=paired),
+            *([buffer(cores, 29, ttnn.uint32, 1)] if clocks else []),
         ],
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)],
     )
@@ -142,6 +147,8 @@ def check(
     fp16_kv=False,
     low_rel=False,
     paired=False,
+    extra=(),
+    clocks=False,
     last_position=False,
 ):
     g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, map_location="cpu")
@@ -208,7 +215,7 @@ def check(
     kv = upload([paged_kv(g, r, prefix, pages, n_pages, fp16_kv, paired) for r in range(4)], layout=ttnn.TILE_LAYOUT)
     profiles = upload(relative_bank(w["attn.rel_logits_proj.proj"], paired=low_rel), layout=ttnn.TILE_LAYOUT)
     gated = upload(torch.zeros(72 * 24, 32, 32, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
-    out = upload(torch.zeros(22 * batch, 128, dtype=torch.bfloat16))
+    out = upload(torch.zeros(22 * batch + (72 if clocks else 0), 128, dtype=torch.bfloat16))
     tensors = [x, coeff, raw, pos, table, kv, out, profiles, gated]
     desc = build(
         mesh,
@@ -229,6 +236,7 @@ def check(
         fp16_kv=fp16_kv,
         low_rel=low_rel,
         paired=paired,
+        extra=extra,
     )
     ttnn.generic_op(tensors, desc)
     ttnn.synchronize_device(mesh)
@@ -236,7 +244,7 @@ def check(
     def host(t):
         return torch.stack([ttnn.to_torch(a).float() for a in ttnn.get_device_tensors(t)])
 
-    values = host(out).view(4, 22, batch, 128)
+    values = host(out)[:, : 22 * batch].reshape(4, 22, batch, 128)
     cached = host(kv).view(4, n_pages, 8 if paired else 4, 128, 128)
     updated = host(raw).view(4, n_pages, 4, 3, 128)
     inactive = [i for i in range(batch) if i not in rows]
@@ -316,12 +324,8 @@ def check(
     if timing:
         # The current position is the first on its page. Replays always read the previous page's ring.
         assert tokens[0] % 128 == 0
-        timed = build(
-            mesh,
-            batch,
-            full,
-            *tensors,
-            sdpa,
+        timed_options = dict(
+            extra=extra,
             timing=True,
             fixed=fixed,
             fast=fast,
@@ -336,9 +340,15 @@ def check(
             low_rel=low_rel,
             paired=paired,
         )
+        timed = build(mesh, batch, full, *tensors, sdpa, **timed_options)
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, timed), repeats=16)
         floor = batch * (tokens[0] if full else min(tokens[0], 1023)) * 1024 / 512000
         print("timing", visit, batch, tokens[0], us, "us", floor, "us useful KV floor", flush=True)
+        if clocks:
+            clocked = build(mesh, batch, full, *tensors, sdpa, clocks=True, **timed_options)
+            ttnn.generic_op(tensors, clocked)
+            ttnn.synchronize_device(mesh)
+            report_timing(host(out)[:, 22 * batch :, :64])
 
     if sdpa:
         # Include the optional remainder in the bitwise cross-batch check.
@@ -348,6 +358,82 @@ def check(
             (stages.transpose(1, 2).flatten(2), values[:, 6:12, :active, :channels].transpose(1, 2).flatten(2)), dim=-1
         )
         return vectors.clone(), result.clone()
+
+
+def report_timing(data):
+    packed = data.bfloat16().view(torch.int16).long().reshape(4, 72, 16, 4) - 0x3F00
+    assert packed.min() >= 0 and packed.max() <= 255
+    stamps = (packed << (torch.arange(4) * 8)).sum(-1)
+    # Keep TRISC and DMA stamps on their shared wall-time axis. Some pack
+    # loops can run ahead of unpack until a destination or a tile is needed.
+    zero = stamps[:, :1, 12:13]
+    marks = ((stamps - zero + (1 << 31)) % (1 << 32) - (1 << 31)).double() / 1350
+    columns = (
+        ("entry", 12),
+        ("prologue", 1),
+        ("kv", 13),
+        ("metadata", 2),
+        ("query", 3),
+        ("qk", 4),
+        ("prob", 5),
+        ("pv", 6),
+        ("acc", 7),
+        ("partial", 8),
+        ("gather", 9),
+        ("combine", 10),
+        ("v", 14),
+        ("send", 15),
+    )
+    for rank in range(4):
+        active = (stamps[rank, :64, 7] != 0).nonzero().flatten()
+        assert len(active)
+        critical = int(active[marks[rank, active, 7].argmax()])
+        publisher = 64 + int(marks[rank, 64:70, 10].argmax())
+        if rank == 0:
+            for worker in sorted({0, critical, publisher}):
+                row = {key: round(float(marks[rank, worker, i]), 3) for key, i in columns if stamps[rank, worker, i]}
+                print("clock us", rank, worker, row, flush=True)
+    print("clock us slowest writer", round(float(marks[:, :, 15].max()), 3), flush=True)
+
+
+def latency(mesh, checkpoint, directory):
+    """Compare local prefetch and narrowing against an otherwise identical schedule."""
+    shared = ("INK_NEW_PARTIAL", "INK_COMBINE_FOUR", "INK_CONTEXT_RNE", "INK_EARLY_PAD")
+    modes = ((), ("INK_PREFETCH_LOCAL",), ("INK_PREFETCH_LOCAL", "INK_HALF_RNE"))
+    for pos in (128, 32768, 0, 1, 15, 16, 31, 32, 63, 64, 126, 127, 129, 578, 1025, 1151):
+        control = None
+        timing = pos in (128, 32768)
+        for mode in modes if timing else (modes[0], modes[-1]):
+            print("latency schedule", pos, mode, flush=True)
+            observed = check(
+                mesh,
+                checkpoint,
+                directory,
+                0,
+                [pos],
+                True,
+                timing=timing,
+                repeated=True,
+                fixed=True,
+                fast=True,
+                poly_exp=True,
+                teams=True,
+                pipeline=True,
+                dual=True,
+                low_wo=True,
+                grouped_prologue=True,
+                low_gate=True,
+                fp16_kv=True,
+                low_rel=True,
+                extra=shared + mode,
+                clocks=timing,
+            )
+            if control is None:
+                control = observed
+            else:
+                for value, golden in zip(observed, control, strict=True):
+                    torch.testing.assert_close(value, golden, rtol=0, atol=0)
+        print("identical local schedules", pos, flush=True)
 
 
 def deterministic(
@@ -413,6 +499,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--sdpa", action="store_true")
     p.add_argument("--determinism", action="store_true")
+    p.add_argument("--latency", action="store_true")
     p.add_argument("--fixed", action="store_true")
     p.add_argument("--fast", action="store_true")
     p.add_argument("--poly-exp", action="store_true")
@@ -439,6 +526,9 @@ def main():
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
     )
     try:
+        if args.latency:
+            latency(mesh, checkpoint, directory)
+            return
         if args.determinism:
             deterministic(
                 mesh,

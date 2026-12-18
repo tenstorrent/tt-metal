@@ -39,12 +39,20 @@ inline void half_store(uint16_t* dst, Vec v) {
     auto mag = Probability ? bits : __riscv_vand_vx_u32m4(bits, 0x7fffffff, lanes);
     auto tiny = __riscv_vmsltu_vx_u32m4_b8(mag, bias + (1u << 23), lanes);
     mag = __riscv_vmerge_vxm_u32m4(mag, bias, tiny, lanes);
+#ifdef INK_HALF_RNE
+    auto aligned = __riscv_vsub_vx_u32m4(mag, bias, lanes);
+    auto half = __riscv_vnclipu_wx_u16m2(aligned, cut, __RISCV_VXRM_RNE, lanes);
+    if constexpr (Right) {
+        half = __riscv_vsll_vx_u16m2(half, 1, lanes);
+    }
+#else
     auto lsb = __riscv_vand_vx_u32m4(__riscv_vsrl_vx_u32m4(mag, cut, lanes), 1, lanes);
     auto rounded = __riscv_vadd_vv_u32m4(__riscv_vadd_vx_u32m4(mag, (1u << (cut - 1)) - 1 - bias, lanes), lsb, lanes);
     auto half = __riscv_vnsrl_wx_u16m2(rounded, 13, lanes);
     if constexpr (Right) {
         half = __riscv_vand_vx_u16m2(half, 0xfffe, lanes);
     }
+#endif
     if constexpr (!Probability) {
         auto sign = __riscv_vand_vx_u16m2(__riscv_vnsrl_wx_u16m2(bits, 16, lanes), 0x8000, lanes);
         half = __riscv_vor_vv_u16m2(half, sign, lanes);

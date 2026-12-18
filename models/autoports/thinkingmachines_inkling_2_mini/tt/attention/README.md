@@ -185,3 +185,14 @@ The probes accept `--paired` alongside `--fixed --fp16-kv --poly-exp`. Both insp
 | Paired relative with FP32 K/V | .002065 | .007806 | .99096 |
 | Paired relative with FP32 history | .007112 | .028063 | .97830 |
 | Paired relative with FP32 probabilities | .008252 | .027185 | .97468 |
+
+### Solo local decode timing
+
+Run `probe --latency` to compare three schedules with identical input rows and require bitwise equality of the prologue and the gated context. The first uses one reader per KV pair and three query heads, with the writer handling V. The second adds `INK_PREFETCH_LOCAL` to read K, V and bias on the reader starting at barrier 1. No transfer includes the currently written token. Barrier 2 protects copying that row directly from the owner. This path targets fixed single-user local attention with a single 16-bit cache word per element. The third also uses `INK_HALF_RNE` to perform ties-to-even narrowing with vnclipu after exponent adjustment. The threshold and zero masks are unchanged.
+
+The timing harness measures traced uninstrumented calls first, then runs a separate `INK_ATTN_CLOCKS` program. The pack and writer RISCs record shared wall clock values. At B1 each active local worker computes one page. The values show critical worker and reducer stamps relative to writer 0 entering the prologue. A pack stamp before a GEMM includes subsequent waiting for its input dependencies in the next interval. Check 128 and 32768 tokens, followed by unaligned starts and boundaries.
+
+| Attempt | Estimated h | Actual h | Result |
+|---|---:|---:|---|
+| Paired standalone implementation | 0.80 | 0.10 | Compiled DMA and compute variants offline, including 16 baseline and paired RVV spill checks. Board checks pending. |
+| Solo prefetch, narrowing and timestamps | 0.20 | 0.10 | Five offline variants compiled with no RVV spills. Board checks pending. |
