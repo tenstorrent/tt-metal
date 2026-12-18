@@ -371,10 +371,14 @@ def test_xlogy_near_one(device, dtype):
     assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=2)
 
 
-def _assert_xlogy_class(result, mask, *, allow_nan, allow_pos_inf, allow_neg_inf, desc):
+def _assert_xlogy_class(
+    result, mask, *, allow_nan=False, allow_pos_inf=False, allow_neg_inf=False, allow_zero=False, desc
+):
     """Fail with a class count. assert_equal reports Max ATOL nan for any inf, because inf - inf is nan."""
     values = result[mask]
     ok = torch.zeros(values.shape, dtype=torch.bool)
+    if allow_zero:
+        ok |= values == 0
     if allow_nan:
         ok |= torch.isnan(values)
     if allow_pos_inf:
@@ -399,70 +403,43 @@ def _assert_xlogy_class(result, mask, *, allow_nan, allow_pos_inf, allow_neg_inf
 def test_xlogy_nonpositive(device):
     """b <= 0, which the accuracy sweep drops.
 
-    b < 0 takes the kernel's NaN path. Torch returns NaN (and 0 when a == 0).
-    A bfloat16 destination reads that NaN back as +inf on Wormhole and as NaN
-    on Blackhole, so both are accepted and a finite value or a -inf is not.
+    b < 0, a != 0 takes the kernel's NaN path. Torch returns NaN there; a
+    bfloat16 destination reads it back as +inf on Wormhole and as NaN on
+    Blackhole, so both are accepted and a finite value or a -inf is not.
 
-    b == 0 matches torch's signed inf: +a gives -inf and -a gives +inf, because
-    log(0) is -inf. a == 0 is the exception. Torch returns 0, and 0 * log(0)
-    is the same NaN. Wormhole reads it back as -inf and Blackhole as +inf, so
-    any non-finite value is accepted and a finite one is not.
+    b == 0, a != 0 matches torch's signed inf: +a gives -inf and -a gives +inf,
+    because log(0) is -inf. a == 0 is the exception: torch.xlogy(0, y) == 0 for
+    any non-NaN y, which the kernel now returns directly.
     """
     input_a, input_b = pairwise_from_values(binary_grid_values(), binary_grid_values(high=0.0))
     result = ttnn.to_torch(ttnn.xlogy(to_tt_tensor(input_a, device), to_tt_tensor(input_b, device)))
 
     negative_b = input_b < 0
     zero_b = input_b == 0
+    a_zero = input_a == 0
     assert negative_b.any() and zero_b.any(), "expected both negative b and zero"
-    assert (zero_b & (input_a == 0)).any() and (zero_b & (input_a > 0)).any() and (zero_b & (input_a < 0)).any()
+    assert (zero_b & a_zero).any() and (zero_b & (input_a > 0)).any() and (zero_b & (input_a < 0)).any()
+    assert (negative_b & a_zero).any(), "expected a == 0 with negative b"
 
-    _assert_xlogy_class(result, negative_b, allow_nan=True, allow_pos_inf=True, allow_neg_inf=False, desc="xlogy b < 0")
-    _assert_xlogy_class(
-        result,
-        zero_b & (input_a > 0),
-        allow_nan=False,
-        allow_pos_inf=False,
-        allow_neg_inf=True,
-        desc="xlogy b == 0, a > 0",
-    )
-    _assert_xlogy_class(
-        result,
-        zero_b & (input_a < 0),
-        allow_nan=False,
-        allow_pos_inf=True,
-        allow_neg_inf=False,
-        desc="xlogy b == 0, a < 0",
-    )
-    _assert_xlogy_class(
-        result,
-        zero_b & (input_a == 0),
-        allow_nan=True,
-        allow_pos_inf=True,
-        allow_neg_inf=True,
-        desc="xlogy b == 0, a == 0",
-    )
+    _assert_xlogy_class(result, (negative_b | zero_b) & a_zero, allow_zero=True, desc="xlogy b <= 0, a == 0")
+    _assert_xlogy_class(result, negative_b & ~a_zero, allow_nan=True, allow_pos_inf=True, desc="xlogy b < 0, a != 0")
+    _assert_xlogy_class(result, zero_b & (input_a > 0), allow_neg_inf=True, desc="xlogy b == 0, a > 0")
+    _assert_xlogy_class(result, zero_b & (input_a < 0), allow_pos_inf=True, desc="xlogy b == 0, a < 0")
 
 
 def test_xlogy_b_inf(device):
-    """b = +inf: the accurate log(+inf) = +inf, so a != 0 gives signed inf and
-    a == 0 gives 0 * inf = NaN. This diverges from torch.xlogy(0, inf) == 0, the
-    same way xlogy(0, 0) -> NaN already does: the kernel has no a == 0 short-circuit.
-    Wormhole reads a bf16-dest NaN back as +inf, Blackhole as NaN, so any non-finite is accepted.
+    """b = +inf: the accurate log(+inf) = +inf, so a != 0 gives signed inf. a == 0
+    returns 0: torch.xlogy(0, inf) == 0, and the kernel short-circuits a == 0 to
+    match rather than storing the 0 * inf = NaN that IEEE would give.
     """
     input_a = 4 * torch.randn(32, 32)
     input_a[:, 0] = 0.0
     input_b = torch.full((32, 32), float("inf"))
     result = ttnn.to_torch(ttnn.xlogy(to_tt_tensor(input_a, device), to_tt_tensor(input_b, device)))
 
-    _assert_xlogy_class(
-        result, input_a > 0, allow_nan=False, allow_pos_inf=True, allow_neg_inf=False, desc="xlogy b = +inf, a > 0"
-    )
-    _assert_xlogy_class(
-        result, input_a < 0, allow_nan=False, allow_pos_inf=False, allow_neg_inf=True, desc="xlogy b = +inf, a < 0"
-    )
-    _assert_xlogy_class(
-        result, input_a == 0, allow_nan=True, allow_pos_inf=True, allow_neg_inf=True, desc="xlogy b = +inf, a == 0"
-    )
+    _assert_xlogy_class(result, input_a > 0, allow_pos_inf=True, desc="xlogy b = +inf, a > 0")
+    _assert_xlogy_class(result, input_a < 0, allow_neg_inf=True, desc="xlogy b = +inf, a < 0")
+    _assert_xlogy_class(result, input_a == 0, allow_zero=True, desc="xlogy b = +inf, a == 0")
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -171,10 +171,15 @@ inline void calculate_sfpu_binary(
             // Accurate ln(in1) (log(1)==0); in0/in1 re-read after to keep them off the lreg-heavy log body.
             result = calculate_log_body<false /*FAST_APPROX*/, false /*HAS_BASE_SCALING*/, is_fp32_dest_acc_en>(
                 in1, 0 /*log_base_scale_factor*/);
-            result = result * sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
+            sfpi::vFloat in0_r = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
+            result = result * in0_r;
             sfpi::vFloat in1_r = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
             // calculate_log_body already returns NaN for a NaN in1; this only adds ln(negative) = NaN.
             v_if(in1_r < 0.0f) { result = std::numeric_limits<float>::quiet_NaN(); }
+            v_endif;
+            // torch.xlogy(0, y) == 0 for any non-NaN y; setsgn clears the sign (SFPSETCC is unspecified for -0.0).
+            constexpr float inf = std::numeric_limits<float>::infinity();
+            v_if(sfpi::setsgn(in0_r, 0) == 0.0f && sfpi::setsgn(in1_r, 0) <= inf) { result = 0.0f; }
             v_endif;
         }
 
