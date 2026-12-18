@@ -46,6 +46,9 @@ def bind_mixer(layer, b, site, res, out, batch):
         # Diagnostic layouts may consume the same scratch earlier.
         paired = tiled and rows == 8 and not scatter and not getattr(stage, "local_input", False)
         schedule = 33 if paired and getattr(stage, "both_gates", True) and not stage.round_compact else 1
+    probe_vc = overlap and batch == 16
+    state_vc = getattr(stage, "state_vc", -1) if probe_vc else -1
+    reset_vc = [("NEMO_RESET_VC", "1")] if probe_vc and getattr(stage, "reset_vc", False) else []
     defer_w2 = bool(schedule & 1 and rebalance)
     pace = bool(schedule & 1 and protected)
     grouped = [("NEMO_GROUPED_UNPACK", "1")] if schedule & 2 else []
@@ -126,6 +129,13 @@ def bind_mixer(layer, b, site, res, out, batch):
         ready = coords(mesh, [ttnn.CoreCoord(*xy) for xy in gdp.worker_coords(mesh, batch, involved)])
         done = len(ready)
         readout_mode = getattr(stage, "batch_readout_mode", None)
+        if state_vc >= 0 or reset_vc:
+            assert state_vc <= 5
+            fragment[0].defines = [
+                *fragment[0].defines,
+                *reset_vc,
+                *([("NEMO_STATE_VC", str(state_vc))] if state_vc >= 0 else []),
+            ]
         if schedule & 64:
             assert tail_state and both_gates and not stage.round_compact
             for kernel in fragment:
@@ -229,6 +239,8 @@ def bind_mixer(layer, b, site, res, out, batch):
         reader, wcbs = layer.weight_reader(
             workers, depth, early=early, waves=waves, rebalance=rebalance, defer=defer_w2, pace=pace
         )
+        if reset_vc:
+            reader.defines = [*reader.defines, *reset_vc]
         if defer_w2 or pace:
             reader.defines = [*reader.defines, ("NEMO_BANK_SEM", "7")]
         down_input = activation(2, dk)

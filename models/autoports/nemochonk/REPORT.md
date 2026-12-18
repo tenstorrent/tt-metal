@@ -1,4 +1,4 @@
-Current item: Measure GDP predecessor effects on identical MoE binaries and weights | Started 2026-12-18T16:06:23Z | Next: Validate ordered protected-V weights at teacher positions | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
+Current item: Test channel inheritance on recurrent readers and integrated paired DSA windows | Started 2026-12-18T16:07:59Z | Next: Validate protected V accuracy across all teacher windows | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -429,27 +429,27 @@ The two DRAM times assume maximum and minimum overlap among previously cached KV
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 15:51:18 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 969 completed attempts, including 110 nonzero exits. See entries [1–800](device_jobs.csv), 801–969 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 16:07:59 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 985 completed attempts, including 111 nonzero exits. See entries [1–800](device_jobs.csv), 801–985 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$1,381.2638 API-equivalent · 2,569,134,175 tokens
+$1,410.0678 API-equivalent · 2,624,291,906 tokens
 
-14.6588 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+14.9369 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2561637071 | 2540060424 | 0 | 4800765 | 2566437836 | 1380.6679 | 73.0193 |
+| gpt-6.3-astra | 2616709483 | 2594690422 | 0 | 4886084 | 2621595567 | 1409.4720 | 74.4780 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 2564314630 | 2542664156 | 0 | 4819545 | 2569134175 | 1381.2638 | 14.6588 |
+| Total (elapsed) | 2619387042 | 2597294154 | 0 | 4904864 | 2624291906 | 1410.0678 | 14.9369 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 955247161 | 947679919 | 0 | 1456765 | 956703926 | 497.8805 | 14.6588 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 431549884 | 427646363 | 0 | 917682 | 432467566 | 238.9940 | 14.5953 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 574975159 | 570136415 | 0 | 1155726 | 576130885 | 312.9936 | 14.6392 |
+| main | 975460250 | 967710390 | 0 | 1489312 | 976949562 | 508.6555 | 14.9369 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 437951149 | 434009814 | 0 | 924945 | 438876094 | 242.1324 | 14.9232 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 594798773 | 589854708 | 0 | 1185866 | 595984639 | 322.9290 | 14.9250 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 599864867 | 594597727 | 0 | 1270592 | 601135459 | 330.7999 | 14.5092 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 14.6169 |
-| Total (elapsed) | 2564314630 | 2542664156 | 0 | 4819545 | 2569134175 | 1381.2638 | 14.6588 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 608499311 | 603115510 | 0 | 1285961 | 609785272 | 335.7551 | 14.7807 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 14.9122 |
+| Total (elapsed) | 2619387042 | 2597294154 | 0 | 4904864 | 2624291906 | 1410.0678 | 14.9369 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -862,8 +862,21 @@ $1,381.2638 API-equivalent · 2,569,134,175 tokens
 | Overlap shared W2 and expansion reads with the preceding write | 3922964 | 3906991 | 0 | 4292 | 3927256 | 1.8623 | 0.0176 |
 | Replay identical expert programs alongside both GDP modes in the same arena | 3546908 | 3535645 | 0 | 2995 | 3549903 | 1.6242 | 0.0104 |
 | Validate ordered GDP prompt shadows on all 31 protected layers | 4273433 | 4232933 | 0 | 5364 | 4278797 | 2.2317 | 0.0404 |
-| Enable long-table bitmap and recheck pilot carry | 290794 | 287759 | 0 | 1172 | 291966 | 0.1863 | 0.0025 |
-| Total (elapsed) | 2564314630 | 2542664156 | 0 | 4819545 | 2569134175 | 1381.2638 | 14.6588 |
+| Enable long-table bitmap and recheck pilot carry | 1471418 | 1447975 | 0 | 2548 | 1473966 | 0.8687 | 0.0140 |
+| Measure 64-row weighted and fabric releases on 4096-row prompts | 1590940 | 1539597 | 0 | 3834 | 1594774 | 1.1799 | 0.0244 |
+| Measure component ceilings inside the 4096-row MoE program | 1783832 | 1760100 | 0 | 3589 | 1787421 | 1.0375 | 0.0109 |
+| Check paired GDP modes and expert timing sensitivity | 9012374 | 8908323 | 0 | 16338 | 9028712 | 5.0493 | 0.0504 |
+| Bound B16 expert rereads and scheduling slack from real routes | 4478858 | 4441689 | 0 | 8247 | 4487105 | 2.4039 | 0.0235 |
+| Measure dual expert phase and activation cost at B16 | 2315871 | 2297378 | 0 | 4303 | 2320174 | 1.2390 | 0.0133 |
+| Validate earlier pilot cutoffs and short suffix attention | 4643294 | 4616585 | 0 | 5918 | 4649212 | 2.2970 | 0.0175 |
+| Hoist W1 arithmetic setup out of the 160-expert loop | 4461432 | 4432055 | 0 | 6805 | 4468237 | 2.2800 | 0.0245 |
+| Control B1 expert reader virtual channels independently of prior layers | 4616391 | 4591318 | 0 | 6052 | 4622443 | 2.2792 | 0.0202 |
+| Run shared W1 precision with real server and matching floors | 3983574 | 3963227 | 0 | 6146 | 3989720 | 1.9939 | 0.0261 |
+| Check paired attention transfer and depth at short and million-token positions | 2315461 | 2300245 | 0 | 4423 | 2319884 | 1.2187 | 0.0081 |
+| Transfer shared W1 natively on batched decode | 6167060 | 6133514 | 0 | 6972 | 6174032 | 3.0007 | 0.0211 |
+| Measure GDP predecessor effects on identical MoE binaries and weights | 8325824 | 8290207 | 0 | 10742 | 8336566 | 4.0307 | 0.0267 |
+| Test channel inheritance on recurrent readers and integrated paired DSA windows | 196877 | 195544 | 0 | 574 | 197451 | 0.1118 | -0.0000 |
+| Total (elapsed) | 2619387042 | 2597294154 | 0 | 4904864 | 2624291906 | 1410.0678 | 14.9369 |
 <!-- cost-end -->
 
 ## Experiments from 11:30 UTC
@@ -1399,3 +1412,7 @@ Server shared W1 precision experiment estimate 0.13 h. 28×3072×1024×15/16 byt
 16:05 UTC. Extend native W1 to B2–16 to save 5.76 µs/layer at peak vs the BF16 shadow used in 1797609455. Shared workers are off the critical path except for DRAM contention. Estimated 2 µs/layer net and 0.10 h to implement and validate. Test both layouts in one process with identical matrices rounded once before staging.
 
 16:06 UTC. c439d5cf092 batched native W1 0.02 h through submission. 1797609844 32a5f8dd1b different GDP schedules in one process. Unchanged expert executables and buffers, exact final logits (all 262144). 2899390185467→5658840892669947 cut GDP 137.426→128.834 ms and moved DSA 87.967→87.502 but increased MoE 322.885→344.084. Every one of 28 expert layers was slower by 458–1050 µs, mean 757.1 µs. When replaying each expert twice more immediately the slowdown remained (786.4 µs mean). This isolates persistent effects of the preceding GDP work, ruling out different addresses or expert binaries. Investigate the prior static VC from block_read.cpp. In parallel 1797609917 a1feb754d5 T4096 L2 ordered protected V 3997.82 vs legacy 7029.53 µs, 9437184 copied values and guards exact, ~50 µs ahead of BF16. Estimate 0.06 h to confirm integrated accuracy, B1 decode gain target 0.3 ms.
+
+16:08 UTC. 9bef8c9b666 expert VC control submitted, 0.20 agent h through qualification including 12 CPU maps. Recurrent reader VC estimate 0.08 h. At B16 depth 6 costs 20 µs more than depth 4. Isolate inherited versus assigned state reader channels to test traffic contention. For full DSA short setup T4096 in 1797608165→1797609072 at P0/2048/12288/28672, 2.429/3.008/3.870/5.184→2.279/2.819/3.562/4.640 µs/token. Overlap plus faster transfer predicts ~140 ms less at T32768. Estimate 0.07 h full benchmark. 1797609938 carry on real P262144 exact. Measured device phases 14.06 µs/token vs 14.29 for 1797605578, synchronized replay 18.15 vs 17.21. At P811008 1797609969 synthetic 2048-row windows 29.699 vs 29.952 µs/token.
+
+16:08 UTC. 1797610058 exact T2048 paired projections, split suffix on standard tables at prefixes 0/30720/31744/32768/65536/131072 taking 1.945/5.134/7.610/9.585/12.509/17.742 µs/token. 1797609969 passed also at 1046528 in 34.295 µs/token. Preparing combined 32K run on the existing GDP layout. Keep its same 11 reference logits for comparison.

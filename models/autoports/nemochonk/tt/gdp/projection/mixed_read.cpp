@@ -203,8 +203,13 @@ void kernel_main() {
 #ifdef NEMO_PROTECT_V
     if (get_arg_val<uint32_t>(6)) {
         stream<true>();
-        return;
-    }
+    } else
 #endif
-    stream<false>();
+    {
+        stream<false>();
+    }
+#ifdef NEMO_RESET_VC
+    // Reset only after the final W2 request has retired.
+    noc_async_read_one_packet_set_state<true>(get_noc_addr(MEM_ZEROS_BASE), 64, 1);
+#endif
 }

@@ -241,3 +241,72 @@ read exactly once in order, within the release boundary and at most
 one stripe ahead. No additional CB storage. Estimated 0.13 agent h,
 actual 0.06 through CPU validation and publication. Hardware replay
 and timing remain prerequisites to enabling this path.
+
+1797609772 passed the complete paired lookahead matrix on L5/27 with
+single-stream BFP8_B. At 4096 rows shared W2 fell from 1813 to 1351 µs
+and 1813 to 1350 µs respectively. Total layer times moved only from
+10189 to 10187 and 10306 to 10294 µs, since late routed groups still
+controlled readout. Keep off unless a faster routed schedule changes this.
+
+## Dedicated read virtual channels
+
+Investigation and implementation estimated 0.20 agent h, actual 0.20
+including allocation analysis, CPU map checks and mock kernel checks.
+
+Jobs 1797607711 and 1797608622 shared the same E code. Inspector logs
+listed 54 MoE prompt kernel variants with identical paths and counts,
+and all 11 saved logit and suffix tensor files matched byte for byte.
+The second run used exactly 147456 more DRAM bytes per chip. Its 4096-row
+GDP no longer reused the 2048-row program. Reconstructing the four
+additional chip programs from ELF load spans and 2048-byte RISC page
+rounding yields 69 pages per chip. Nine pages on each of eight banks
+explain all 147456 B. Program binaries allocate from the top of DRAM
+(program.cpp, allocate_kernel_bin_buf_on_device). Tensor buffers use
+the opposite default direction (buffer.cpp). The inspector files did
+not record absolute tensor addresses.
+
+1797609844 then kept identical buffers and E programs in one process.
+For that run the selected routes, scores, latent values and expert
+product workspaces started at 0xb231f680, 0xf7d45680, 0xf7e45680 and
+0xf7f05680 respectively. GDP modes 2899390185467 and 5658840892669947
+took 137.43 and 128.83 ms for GDP, 322.89 and 344.08 ms for the 28 E
+layers. Even consecutive replays of each E retained the slowdown.
+
+The Blackhole dedicated reader reuses the read command buffer control
+field. In noc_nonblocking_api.h, ncrisc_noc_fast_read updates it only
+for dynamic NoC. In contrast, ncrisc_noc_read_set_state with use_vc
+sets a static virtual channel in both modes. brisc.cc calls noc_init
+on NoC mode transitions while noc_local_state_init updates counters.
+The GDP block reader selects a per-worker VC and resets its transaction
+ID at exit. The ordinary expert reader can therefore inherit different
+channels from the four-reader and five-reader GDP layouts.
+
+The optional expert VC selector is restricted to routed weight reads
+with at least 512 prompt rows. It runs after gate and latent projection
+and route planning. It preserves ordinary address and size setup and
+restores the previous control word after the final read barrier. The
+previous --read-mode experiment changes both stateful packet handling
+and channel and is intentionally separate. The selector works with both
+split and single-stream expert payloads. No new CB storage.
+
+* `inherit` is the unchanged default.
+* `gdp4` and `gdp5` reconstruct worker assignment and VC selection
+  for standard pipelined dense, GDP and DSA, in last-writer order.
+  The two 4096-row layouts cover all 48 readers, differing on four W1
+  and three W2 cores after GDP. A later DSA projection supersedes the
+  GDP assignment on overlapping cores. The mapping assumes the normal
+  NoC0 placement and the standard sequence of preceding operators.
+* `one` assigns VC1 to all. `bank` assigns (bank + lane) modulo four
+  to both matrices. `split` and `rotate` offset W2 by two or one.
+
+CPU extraction of the actual stream placement reproduced the two
+assignment maps using the recorded grid and W1/W2 core lists. Four
+mock C++ runs checked selection and restoration for each role and
+weight layout. Validate by running `tt.moe.prompt.check` with
+`--rows 4096 --layers 5 27 --profile --stalls --expert-vc inherit
+gdp4 gdp5 one bank split rotate`. Each active setting checks all
+channel and restoration words as well as snapshots against the first
+configuration. Compare the winning control with paired GDP modes via
+`tt.moe.trial --expert-vc gdp4 tt.bench_prompt`. The measured 21.2 ms
+difference per 4096 rows bounds the loss recoverable by returning to
+the original E schedule, about 170 ms at 32K before any further gains.

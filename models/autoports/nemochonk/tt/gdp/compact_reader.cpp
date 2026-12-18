@@ -22,6 +22,14 @@ void kernel_main() {
     const auto hist = TensorAccessor(hist_args, get_arg_val<uint32_t>(2), 4224);
     const auto states = TensorAccessor(state_args, get_arg_val<uint32_t>(3), 4096);
     uint32_t head = get_arg_val<uint32_t>(0);
+#ifdef NEMO_STATE_VC
+    // Dedicated fast reads inherit the last VC in this command buffer.
+    // Select it before metadata or parameters issue. No transfer here.
+    constexpr uint32_t mode = NEMO_STATE_VC;
+    const uint32_t row_pair = get_arg_val<uint32_t>(7) / 2;
+    const uint32_t vc = mode < 4 ? mode : ((mode == 4 ? 6 * row_pair : row_pair) + head) % 4;
+    noc_async_read_one_packet_set_state<true>(states.get_noc_addr(0), 4096, vc);
+#endif
 #ifndef NEMO_LOCAL_INPUT
     auto projected = get_noc_addr(get_arg_val<uint32_t>(5), get_arg_val<uint32_t>(6), get_arg_val<uint32_t>(4));
 #endif
@@ -404,6 +412,9 @@ void kernel_main() {
     noc_async_write_barrier();
     stamps.mark(8);
     stamps.mark(11);
+#endif
+#ifdef NEMO_RESET_VC
+    noc_async_read_one_packet_set_state<true>(get_noc_addr(MEM_ZEROS_BASE), 64, 1);
 #endif
     stamps.write(params_args, 32 + get_arg_val<uint32_t>(7) * 3 + head);
 }
