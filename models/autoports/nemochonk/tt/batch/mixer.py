@@ -37,6 +37,10 @@ def bind_mixer(layer, b, site, res, out, batch):
     schedule = getattr(stage, "batch_schedule", 0) if rebalance and batch == 16 else 0
     defer_w2 = bool(schedule & 1)
     grouped = [("NEMO_GROUPED_UNPACK", "1")] if schedule & 2 else []
+    prefix = []
+    if batch_gather in (37, 45):
+        assert rebalance and batch == 16 and rows == 8 and not grouped
+        prefix = [("NEMO_PREFIX_TILES", str(int(batch_gather == 45)))]
     if grouped:
         assert rows == 8
     pull_readout = bool(schedule & 16)
@@ -255,10 +259,11 @@ def bind_mixer(layer, b, site, res, out, batch):
                 + direct
                 + divide
                 + readout
+                + prefix
                 + ([("NEMO_ROTATE_STRIPES", "1")] if batch_gather & 1 else [])
                 + ([("NEMO_GATHER_FACES", "1")] if batch_gather & 2 else [])
                 + (
-                    [("NEMO_PAIRED_STRIPES", str(1 << (batch_gather >> 3) if batch_gather >> 3 else 32))]
+                    [("NEMO_PAIRED_STRIPES", str(1 << (batch_gather >> 3) if 8 <= batch_gather < 32 else 32))]
                     if batch == 16 and batch_gather & 4
                     else []
                 )
@@ -272,7 +277,7 @@ def bind_mixer(layer, b, site, res, out, batch):
             core_ranges=workers.cores,
             compile_time_args=[up, down, dk, chunk, groups],
             runtime_args=layer.projection_args(workers, rebalance=rebalance),
-            defines=layer.projection_defines + flush + divide + grouped,
+            defines=layer.projection_defines + flush + divide + grouped + prefix,
             config=compute(),
         )
         extra, kernels = b.program(layer.wide, site, peers, res, out, batch, ready, done)

@@ -209,10 +209,11 @@ def main():
     p.add_argument(
         "--gather",
         type=int,
-        choices=(*range(8), 13, 21, 29),
+        choices=(*range(8), 13, 21, 29, 37, 45),
         nargs="+",
         default=[0],
-        help="Use 13/21/29 to finish the B16 pairwise exchange with direct fanout after 2/4/8 stripes.",
+        help="Use 13/21/29 to finish the B16 pairwise exchange with direct fanout after 2/4/8 stripes. "
+        "37 interleaves K chunks and 45 also releases complete prefixes.",
     )
     p.add_argument("--gdp-readout", type=int, choices=range(4), nargs="+", default=[0])
     p.add_argument("--both-gates", action="store_true")
@@ -234,6 +235,9 @@ def main():
     GDP.head_waves = a.head_waves
     if any(g >= 8 for g in a.gather):
         assert a.batches == [16] and a.control
+    if any(g >= 32 for g in a.gather):
+        assert not a.tile16 and not any(s & 2 for s in a.schedule)
+        a.rebalance = True
     if any(a.schedule):
         assert a.batches == [16] and a.control and not a.tile16
         a.rebalance = True

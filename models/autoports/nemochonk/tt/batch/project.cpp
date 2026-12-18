@@ -44,13 +44,23 @@ void kernel_main() {
         static_assert(groups == 2);
         matmul_block_init(x, weight, 0, 1, groups, kt);
 #endif
-        cb_wait_front(x, kt * groups);
+#if defined(NEMO_PREFIX_TILES) && NEMO_PREFIX_TILES
+        if (pass)
+#endif
+        {
+            cb_wait_front(x, kt * groups);
+        }
 #ifndef NEMO_FLUSH_COLS
         cb_reserve_back(y, cols * groups);
 #endif
         for (uint32_t c = 0; c < cols; ++c) {
             tile_regs_acquire();
             for (uint32_t i = 0; i < kt; i += chunk) {
+#if defined(NEMO_PREFIX_TILES) && NEMO_PREFIX_TILES
+                if (!pass && !c) {
+                    cb_wait_front(x, (i + chunk) * groups);
+                }
+#endif
                 cb_wait_front(weight, chunk);
 #ifdef NEMO_GROUPED_UNPACK
                 // The same 32x32 tile feeds both 8x32 groups. A single
@@ -59,7 +69,14 @@ void kernel_main() {
 #else
                 for (uint32_t g = 0; g < groups; ++g) {
                     for (uint32_t k = 0; k < chunk; ++k) {
+#ifdef NEMO_PREFIX_TILES
+                        static_assert(chunk == 12 && dk == chunk && groups == 2);
+                        // W1 contains both 8-row groups per K chunk.
+                        // W2 is a single K chunk, identical under either layout.
+                        matmul_tiles(x, weight, i * groups + g * chunk + k, k, g);
+#else
                         matmul_tiles(x, weight, g * kt + i + k, k, g);
+#endif
                     }
                 }
 #endif

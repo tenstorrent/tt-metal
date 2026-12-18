@@ -51,6 +51,15 @@ void kernel_main() {
         const uint32_t count = pass ? 1 : down;
         const uint32_t part = count * 64;
         cb_reserve_back(x, kt * groups);
+#ifdef NEMO_PREFIX_TILES
+        static_assert(users == 16 && rows == 8 && peers == 32 && down == 3 && NEMO_PAIRED_STRIPES == 32);
+        // Stripe i is owned by bank i%8 and reader i/8 on that bank.
+        const uint32_t stripe = pass ? slot : (slot % 4) * 8 + slot / 4;
+        const uint32_t x_base = get_write_ptr(x);
+        uint32_t published = 0;
+#else
+        [[maybe_unused]] const uint32_t stripe = slot;
+#endif
         auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
 #if defined(NEMO_TILED_READOUT) && !defined(NEMO_SCATTER_READOUT)
         if (!pass) {
@@ -107,12 +116,18 @@ void kernel_main() {
 #else
                 const uint32_t local = get_write_ptr(18);
                 for (uint32_t u = 0; u < users; ++u) {
-                    const auto addr = pass ? remote(7, src + (u * dk + slot) * 64) : remote(7 + u, src + slot * part);
+                    const auto addr = pass ? remote(7, src + (u * dk + slot) * 64) : remote(7 + u, src + stripe * part);
                     noc_async_read(addr, local + u * part, part);
                 }
                 noc_async_read_barrier();
                 for (uint32_t u = 0; u < users; ++u) {
+#ifdef NEMO_PREFIX_TILES
+                    const uint32_t page =
+                        pass ? u / rows * kt + slot : stripe / 4 * 24 + u / rows * 12 + stripe % 4 * down;
+                    const uint32_t off = page * rows * 64;
+#else
                     const uint32_t off = (u / rows * kt + slot * count) * rows * 64;
+#endif
                     const uint32_t p = get_write_ptr(x) + off + (u % rows) * 32;
                     for (uint32_t f = 0; f < count * 2; ++f) {
                         noc_async_write(local + u * part + f * 32, get_noc_addr(p + f * rows * 32), 32);
@@ -134,17 +149,42 @@ void kernel_main() {
                 for (uint32_t n = 1; n < cluster; n *= 2) {
                     // Each worker owns n adjacent stripes in their final
                     // positions. Exchange the whole interval with its peer.
-                    const uint32_t begin = (slot & ~(n - 1)) * down;
+                    const uint32_t begin = (stripe & ~(n - 1)) * down;
+#ifdef NEMO_PREFIX_TILES
+                    const uint32_t other = stripe ^ n;
+                    const uint32_t peer = first + (other % 8) * 4 + other / 8;
+                    if (n >= 4) {
+                        // The whole transmitted interval contains adjacent
+                        // K panels for both user groups.
+                        const uint32_t p = x_base + begin * groups * rows * 64;
+                        noc_async_write(p, remote(peer, p), n * down * groups * rows * 64);
+                    } else {
+                        for (uint32_t g = 0; g < groups; ++g) {
+                            const uint32_t p = x_base + (begin / 12 * 24 + g * 12 + begin % 12) * rows * 64;
+                            noc_async_write(p, remote(peer, p), n * down * rows * 64);
+                        }
+                    }
+#else
                     const uint32_t peer = first + (slot ^ n);
                     for (uint32_t g = 0; g < groups; ++g) {
                         const uint32_t p = get_write_ptr(x) + (g * 96 + begin) * rows * 64;
                         noc_async_write(p, remote(peer, p), n * down * rows * 64);
                     }
+#endif
                     noc_async_write_barrier();
                     // Weights 17,8,4,2,1 sum to the usual 32 releases.
                     // Later rounds arriving early cannot satisfy this wait.
                     noc_semaphore_inc(remote(peer, sem), n == 1 ? 17 : 16 / n);
                     noc_semaphore_wait_min(arrived, 33 - 16 / n);
+#if defined(NEMO_PREFIX_TILES) && NEMO_PREFIX_TILES
+                    if (n >= 2 && n < 16 && stripe < 2 * n) {
+                        // This worker now holds a contiguous K prefix. Only
+                        // append pages, retaining all of CB0 for later sends.
+                        const uint32_t pages = 2 * n * down * groups;
+                        cb_push_back(x, pages - published);
+                        published = pages;
+                    }
+#endif
                 }
                 if constexpr (cluster < peers) {
                     // Each group now has a complete block of adjacent stripes.
@@ -210,7 +250,11 @@ void kernel_main() {
 #else
         noc_semaphore_wait_min(complete, peers + pass * dk);
 #endif
+#ifdef NEMO_PREFIX_TILES
+        cb_push_back(x, kt * groups - published);
+#else
         cb_push_back(x, kt * groups);
+#endif
 #if defined(NEMO_DEFER_STATE) && !defined(NEMO_TAIL_STATE)
         if (pass) {
             release_state();
