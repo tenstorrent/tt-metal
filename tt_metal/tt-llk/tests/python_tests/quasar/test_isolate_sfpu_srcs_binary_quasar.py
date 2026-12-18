@@ -118,6 +118,8 @@ def _run_srcs_binary(
             tile_count_B=tile_cnt_A,
             tile_count_res=tile_cnt_A,
             num_faces=4,
+            # Int32 tiles in L1 are two's complement, as a DFB holds them; unpacker 2 and packer 1 move the words.
+            twos_complement=True,
         ),
         unpack_to_srcs=True,
         dest_acc=dest_acc,
@@ -280,9 +282,9 @@ def test_isolate_sfpu_srcs_binary_domain_quasar(mathop, formats, dest_acc):
     _run_srcs_binary(mathop, formats, dest_acc, src_A, src_B, 1, golden_tensor)
 
 
-# Int32 SrcS slices. The unpacker turns the Int32 of L1 into sign-magnitude and the packer turns it back, so the
-# references are plain integer math. Ranges keep every input and result away from INT_MIN, which sign-magnitude
-# cannot hold.
+# Int32 SrcS slices. Unpacker 2 and packer 1 move the Int32 words of L1 as they are: two's complement here
+# (twos_complement=True), as a DFB holds them, so the references are plain integer math. Ranges keep every input
+# and result away from INT_MIN.
 _INT30 = 2**30
 
 

@@ -322,9 +322,9 @@ def test_isolate_sfpu_srcs_unary_single_tile_quasar(
     _run_srcs_unary(mathop, formats, dest_acc, input_dimensions)
 
 
-# Int32 SrcS slices. The unpacker turns the Int32 of L1 into sign-magnitude and the packer turns it back, so the
-# references are plain integer math. Ranges keep every input and result away from INT_MIN, which sign-magnitude
-# cannot hold.
+# Int32 SrcS slices. Unpacker 2 and packer 1 move the Int32 words of L1 as they are: two's complement here
+# (twos_complement=True), as a DFB holds them, so the references are plain integer math. Ranges keep every input
+# and result away from INT_MIN.
 SRCS_INT32_SHIFT = (
     3  # unary_op_values<left_shift / right_shift> in sfpu_operations_quasar.h
 )
@@ -418,6 +418,8 @@ def _run_srcs_unary_exact(mathop, formats, dest_acc, src_A, golden_tensor):
             tile_count_B=tile_cnt_A,
             tile_count_res=tile_cnt_A,
             num_faces=4,
+            # Int32 tiles in L1 are two's complement, as a DFB holds them; unpacker 2 and packer 1 move the words.
+            twos_complement=True,
         ),
         unpack_to_srcs=True,
         dest_acc=dest_acc,
@@ -478,7 +480,7 @@ SRCS_TYPECAST_RANGE = 2**24
     )
 )
 def test_isolate_sfpu_srcs_typecast_int32_to_fp32_quasar(formats, dest_acc):
-    """Float32 y = float(x) of an Int32 SrcS slice (op::TypecastInt32ToFp32), one tile."""
+    """Float32 y = float(x) of an Int32 SrcS slice (op::Typecast to Float32), one tile."""
     src_A = _int32_stimuli(-SRCS_TYPECAST_RANGE, SRCS_TYPECAST_RANGE)
     _run_srcs_unary_exact(
         MathOperation.Typecast, formats, dest_acc, src_A, src_A.to(torch.float32)
@@ -495,7 +497,7 @@ def test_isolate_sfpu_srcs_typecast_int32_to_fp32_quasar(formats, dest_acc):
     )
 )
 def test_isolate_sfpu_srcs_typecast_fp32_to_int32_quasar(formats, dest_acc):
-    """Int32 y = int(x) of a Float32 SrcS slice (op::Typecast to sign-magnitude Int32), one tile."""
+    """Int32 y = int(x) of a Float32 SrcS slice (op::Typecast to two's-complement Int32), one tile."""
     # Integer-valued floats: no rounding to decide.
     src_A = _int32_stimuli(-SRCS_TYPECAST_RANGE, SRCS_TYPECAST_RANGE).to(torch.float32)
     _run_srcs_unary_exact(

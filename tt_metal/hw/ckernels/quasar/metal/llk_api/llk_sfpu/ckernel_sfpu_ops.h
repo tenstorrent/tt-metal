@@ -480,7 +480,7 @@ struct Mask {};
 /** @brief in0 where the float mask in1 is not zero, else +inf. */
 struct MaskPosinf {};
 
-/** @brief Cast the input layout to TO. An Int32 result is I32 (two's complement) or SM32 (sign-magnitude, SrcS). */
+/** @brief Cast the input layout to TO. An Int32 result is I32 (two's complement) or SM32 (sign-magnitude, Dest). */
 template <sfpi::DataLayout TO>
 struct Typecast {};
 
@@ -493,7 +493,7 @@ struct CastFp32ToFp16a {};
 // Quantization.
 
 /**
- * @brief round(in0 * in1) + zero point, saturated to int8; in0 fp32, in1 the fp32 scale. TO: I32, or SM32 (SrcS).
+ * @brief round(in0 * in1) + zero point, saturated to int8; in0 fp32, in1 the fp32 scale. TO: I32, or SM32 (Dest).
  *        Init value: the zero point, fp32 bits.
  */
 template <sfpi::DataLayout TO>

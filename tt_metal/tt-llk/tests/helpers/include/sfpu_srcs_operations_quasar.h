@@ -154,7 +154,7 @@ SRCS_UNARY_OP(tanh_derivative, TanhDerivative);
 SRCS_UNARY_OP(tanhshrink, Tanhshrink);
 SRCS_UNARY_OP(threshold, Threshold);
 SRCS_UNARY_OP(trunc, Trunc);
-SRCS_UNARY_OP(typecast, Typecast<sfpi::DataLayout::SM32>); // Float32 to Int32, the one float cast that keeps the SrcS width
+SRCS_UNARY_OP(typecast, Typecast<sfpi::DataLayout::I32>); // Float32 to Int32, the one float cast that keeps the SrcS width
 SRCS_UNARY_OP(unary_eq, UnaryCompFloat<SfpuType::unary_eq>);
 SRCS_UNARY_OP(unary_ge, UnaryCompFloat<SfpuType::unary_ge>);
 SRCS_UNARY_OP(unary_gt, UnaryCompFloat<SfpuType::unary_gt>);
@@ -167,7 +167,7 @@ SRCS_UNARY_OP(xielu, Xielu);
 
 #undef SRCS_UNARY_OP
 
-// Op tag of a unary SfpuType on an Int32 SrcS (sign-magnitude slices), as srcs_unary_int32_op<OP>::type; it runs
+// Op tag of a unary SfpuType on an Int32 SrcS (two's-complement slices), as srcs_unary_int32_op<OP>::type; it runs
 // instead of srcs_unary_op<OP> when the SrcS format is Int32. no_op_tag when the op has none.
 template <SfpuType OP>
 struct srcs_unary_int32_op
@@ -198,7 +198,7 @@ SRCS_UNARY_INT32_OP(negative, Negative);
 SRCS_UNARY_INT32_OP(not_equal_zero, CompIntZero<SfpuType::not_equal_zero>);
 SRCS_UNARY_INT32_OP(right_shift, RightShift);
 SRCS_UNARY_INT32_OP(rsub_scalar_int32, RsubScalarInt);
-SRCS_UNARY_INT32_OP(typecast, TypecastInt32ToFp32);
+SRCS_UNARY_INT32_OP(typecast, Typecast<sfpi::DataLayout::F32>);
 SRCS_UNARY_INT32_OP(unary_eq, CompUnaryInt<SfpuType::unary_eq>);
 SRCS_UNARY_INT32_OP(unary_ne, CompUnaryInt<SfpuType::unary_ne>);
 
@@ -309,11 +309,11 @@ SRCS_BINARY_OP(CLAMPED_SILU_GLU, ClampedSiluGlu<>);
 SRCS_BINARY_OP(SITU_GLU, SituGlu<>);
 SRCS_BINARY_OP(MASK, Mask);
 SRCS_BINARY_OP(MASK_POSINF, MaskPosinf);
-SRCS_BINARY_OP(QUANT, Quant<sfpi::DataLayout::SM32>); // Float32 operand and scale, Int32 result
+SRCS_BINARY_OP(QUANT, Quant<sfpi::DataLayout::I32>); // Float32 operand and scale, Int32 result
 
 #undef SRCS_BINARY_OP
 
-// Op tag of a BinaryOp on an Int32 SrcS (sign-magnitude slices), as srcs_binary_int32_op<BINOP>::type; it runs
+// Op tag of a BinaryOp on an Int32 SrcS (two's-complement slices), as srcs_binary_int32_op<BINOP>::type; it runs
 // instead of srcs_binary_op<BINOP> when the SrcS format is Int32. no_op_tag when the op has none.
 template <ckernel::BinaryOp BINOP>
 struct srcs_binary_int32_op
