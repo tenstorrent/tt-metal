@@ -564,3 +564,29 @@ vocabulary ID. The explicit response must include both requested IDs
 and the sampled ID, preserving greedy output and any overlapping
 scores. A rejection, missing scores or changed token is a failure
 of this extension. The original parameter suite remains independent.
+
+### Forced preemption and exact replay, 11:09 UTC
+
+The 1797591760 pressure job measured one preemption per trial, with
+cached spans [352,383) and [384,399), then [352,513) on resume.
+In both greedy trials and both mixed trials the first difference occurred
+on user 0 at generated index 175. All 49 remaining IDs differed. User 1
+and both seeded trials were exact. This repeated for device-only and mixed
+host/device sampling. The resumed chunk covered 31 prompt IDs and 130 IDs
+previously processed by decode. Running those 130 through prefill can
+change both recurrent state and attention cache.
+
+The model now requests the plugin's authoritative original prompt lengths,
+splits straddling chunks and rebuilds generated history with the existing B1
+trace, without sampling intermediate tokens. Only original prompt pages
+are eligible for prompt snapshot creation. The dev-only
+`--no-replay-generated` negative control retains prior arithmetic and
+all output assertions. At roughly 8 ms per decode replay the 130 consumed
+IDs cost about 1 s per preemption. Ordinary requests do not take this
+path. An active estimate of 0.12 agent h covers the fix, tests and a
+second pressure schedule. Through 11:09 the changes used 0.07 agent h.
+CPU checks covered masked prefill, a replay split over two submissions,
+multiple remapped lanes, absolute page contents and a separate wide
+pressure schedule. The latter checks B8 or B16 with four-way packing,
+ragged 49–127 token inputs and forced preemption crossing the 128-token
+boundary. It checks every ID against serial cold output twice.

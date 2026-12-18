@@ -148,3 +148,5 @@ The dense pipeline holds the same eight 64-row streaming panels.
 Its 4096-row HiFi4 floor doubles from 2048 with no extra weight
 load. Production ordering, token striping, ragged tail handling,
 trace sizes and helper count below 2049 rows remain unchanged.
+
+11:10 UTC. Endpoint preparation used 0.04 active agent h. The three CPU suites on dispatch and sweep passed 18 tests, including independent activation of the 4096 physical trace and scheduler chunk. The existing check_prompt_dense uses wraparound FP32 fixtures phased by 17 positions on each repeat, an ordered 512-row control, exact normalized inputs, updates and residuals on all ranks and exact replay.

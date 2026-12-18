@@ -124,3 +124,45 @@ class TestPreemption(unittest.TestCase):
         self.assertEqual(gen.ends, [513, 0, 0, 513])
         self.assertTrue(torch.equal(model.cache[1:35].reshape(2, -1)[:, :513], prompt))
         backend.packed.run.assert_not_called()
+
+    def test_wide_pressure(self):
+        from . import check_preemption_wide as wide
+
+        for users in (8, 16):
+            slots = probe.CacheSize(users * 128, users).slots
+            lengths = wide.LENGTHS[:users]
+            self.assertLess(sum(((n + 31) // 32) * 32 for n in lengths) + 32, slots)
+            self.assertGreater(sum(lengths) + users * wide.GENERATE, slots)
+            with (
+                patch("sys.argv", ["wide", "test", "--users", str(users)]),
+                patch.object(wide.torch, "load", return_value={"input_ids": torch.arange(512)}),
+                patch.object(wide, "server") as server,
+                patch.object(wide, "exercise") as run,
+            ):
+                wide.main()
+                low = options(server.call_args.args[0])
+                self.assertEqual((low.kv_tokens, low.prefix_slots, low.pack_prefill), (users * 128, 0, 4))
+                self.assertTrue(run.called)
+            counters = dict(
+                groups=1,
+                replay=80,
+                decode_buckets={users: 3},
+                host_steps=0,
+                host_first_tokens=0,
+                computed_prompt_tokens=sum(lengths) + 80 + 100,
+                prefill=[dict(replayed_generated=80, ends=[180])],
+            )
+            wide.verify(users, counters, 1)
+            for bad in (
+                dict(replay=0),
+                dict(groups=0),
+                dict(decode_buckets={1: 3}),
+                dict(host_steps=1),
+                dict(host_first_tokens=1),
+                dict(computed_prompt_tokens=sum(lengths) + 80),
+                dict(prefill=[dict(replayed_generated=80, ends=[120])]),
+            ):
+                with self.assertRaises(AssertionError):
+                    wide.verify(users, {**counters, **bad}, 1)
+            with self.assertRaises(AssertionError):
+                wide.verify(users, counters, 0)
