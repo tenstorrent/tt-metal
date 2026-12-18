@@ -2614,8 +2614,8 @@ def test_eltwise_binary_sfpu_mul_int_sm_shift23_quasar(
 
 # The tests above run the named kernels (calculate_*), float ADD excepted. These are the same tests, with the same
 # cases, built with SFPU_OP_TYPES: every op that has an op type runs through it. The tests with no twin run ops or
-# routes that have no op type (a broadcast, Int32 MAX / MIN, SUB / RSUB with NearestEven, ADD_TOP_ROW, the 8-bit
-# quant ops), or are SFPU_COMPUTE_API_KERNELS tests.
+# routes that have no op type (a broadcast, SUB / RSUB with NearestEven, ADD_TOP_ROW, the 8-bit quant ops), or are
+# SFPU_COMPUTE_API_KERNELS tests.
 test_eltwise_binary_sfpu_int_op_types_quasar = op_types_twin(
     test_eltwise_binary_sfpu_int_quasar
 )
@@ -2633,6 +2633,9 @@ test_eltwise_binary_sfpu_fmod_op_types_quasar = op_types_twin(
 )
 test_eltwise_binary_sfpu_max_min_float_op_types_quasar = op_types_twin(
     test_eltwise_binary_sfpu_max_min_float_quasar
+)
+test_eltwise_binary_sfpu_max_min_int32_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_max_min_int32_quasar
 )
 test_eltwise_binary_sfpu_quant_op_types_quasar = op_types_twin(
     test_eltwise_binary_sfpu_quant_quasar

@@ -4,7 +4,7 @@
 import pytest
 from helpers.llk_params import (
     PERF_LOOP_FACTOR_QUASAR,
-    PERF_RUN_TYPES_QUASAR,
+    PERF_RUN_TYPES_QUASAR_4_TRISC,
     DestSync,
 )
 from helpers.param_config import parametrize
@@ -33,7 +33,7 @@ from quasar.test_eltwise_unary_sfpu_quasar import (
     approx_mode=_approx_modes_for_mathop,
     dest_sync=[DestSync.Half],
     input_dimensions=PERF_INPUT_DIMENSIONS_UNARY,
-    run_types=PERF_RUN_TYPES_QUASAR,
+    run_types=PERF_RUN_TYPES_QUASAR_4_TRISC,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
 )
@@ -72,7 +72,7 @@ def test_perf_eltwise_unary_sfpu_quasar(
     approx_mode=_approx_modes_for_mathop,
     dest_sync=[DestSync.Half],
     input_dimensions=PERF_INPUT_DIMENSIONS_UNARY,
-    run_types=PERF_RUN_TYPES_QUASAR,
+    run_types=PERF_RUN_TYPES_QUASAR_4_TRISC,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
 )
@@ -111,7 +111,7 @@ def test_perf_eltwise_unary_sfpu_comp_quasar(
     approx_mode=_approx_modes_for_mathop,
     dest_sync=[DestSync.Half],
     input_dimensions=PERF_INPUT_DIMENSIONS_UNARY,
-    run_types=PERF_RUN_TYPES_QUASAR,
+    run_types=PERF_RUN_TYPES_QUASAR_4_TRISC,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
 )
@@ -150,7 +150,7 @@ def test_perf_eltwise_unary_sfpu_int32_quasar(
     approx_mode=_approx_modes_for_mathop,
     dest_sync=[DestSync.Half],
     input_dimensions=PERF_INPUT_DIMENSIONS_UNARY,
-    run_types=PERF_RUN_TYPES_QUASAR,
+    run_types=PERF_RUN_TYPES_QUASAR_4_TRISC,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
 )

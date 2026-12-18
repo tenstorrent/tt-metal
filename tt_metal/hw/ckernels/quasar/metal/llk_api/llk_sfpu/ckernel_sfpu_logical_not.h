@@ -8,6 +8,8 @@
 
 #include "ckernel_addrmod.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_operand.h"
@@ -95,4 +97,27 @@ inline void calculate_logical_not() {
         sfpi::dst_reg++;
     }
 }
+
+/** @brief Dest logical NOT op type: its own loop, which is not unrolled. */
+template <typename VALUE, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<LogicalNotMath<VALUE>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<LogicalNotMath<VALUE>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<VALUE, layout_value_t<LAYOUT>> && LAYOUT != sfpi::DataLayout::U8,
+        "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void calculate() {
+        using Math = LogicalNotMath<VALUE>;
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, VALUE>>;
+        const auto setup = math_setup<Math>();
+#pragma GCC unroll 0
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
+    }
+};
+
 }  // namespace ckernel::sfpu

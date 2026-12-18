@@ -188,31 +188,6 @@ inline void relu_clamp_int(const std::uint32_t threshold) {
     }
 }
 
-/** @brief ReLU-min math policy, out = max(x, threshold); shared by Dest and SrcS. */
-struct ReluMinMath {
-    using value_type = sfpi::vFloat;
-
-    // The threshold, kept in a register across the rows.
-    struct Setup {
-        sfpi::vFloat threshold;
-    };
-
-    // threshold: the lower bound as an fp32 bit pattern.
-    sfpi_inline static Setup setup(const std::uint32_t threshold) { return {Converter::as_float(threshold)}; }
-
-    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat in) {
-        v_if(setup.threshold > in) { in = setup.threshold; }
-        v_endif;
-        return in;
-    }
-};
-
-/** @brief Math of op::ReluMin on Dest and SrcS; value: the lower bound as an fp32 bit pattern. */
-template <sfpi::DataLayout LAYOUT>
-struct math_for<op::ReluMin, LAYOUT> {
-    using type = ReluMinMath;
-};
-
 // Calculates RELU MIN for number of rows of output SFPU ops (Quasar = 2 rows)
 inline void _calculate_relu_min_sfp_rows_() {
     TTI_SFPLOAD(

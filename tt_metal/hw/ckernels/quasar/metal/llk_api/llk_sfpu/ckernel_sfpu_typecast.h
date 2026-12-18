@@ -525,26 +525,37 @@ struct SfpuDestOp<
         TypecastMath<DataFormat::Float32, DataFormat::Int32>::init_op();
     }
 
+    // F32 and I32 tiles say Dest is 32-bit: a bf16 result is stored as fp32 there.
+    static constexpr bool bf16_as_fp32 =
+        DST_FMT == DataFormat::Float16_b && (LAYOUT == sfpi::DataLayout::F32 || LAYOUT == sfpi::DataLayout::I32);
+
     // Cast a Dest tile in place from SRC_FMT to DST_FMT. MX casts are a datacopy, not this op.
-    // EN_32BIT_DEST: Dest is in 32-bit mode: a bf16 source is loaded as fp32, a bf16 result is stored as fp32 and an
-    // 8-bit result as a whole 32-bit word.
+    // A 32-bit Dest (EN_32BIT_DEST or bf16_as_fp32): a bf16 source is loaded as fp32, a bf16 result is stored as fp32
+    // and an 8-bit result as a whole 32-bit word.
     static void calculate() {
         if constexpr (SRC_FMT == DataFormat::UInt16 && DST_FMT == DataFormat::Float32) {
-            // UInt16 in a 32-bit Dest word: load the low 16 bits zero-extended and store fp32.
-            _calculate_typecast_uint16_to_fp32_<ITERATIONS>();
+            // This pair runs the TypecastMath rows of the shared Dest loop.
+            detail::DestLoop<
+                1 /*ARITY*/,
+                TypecastMath<SRC_FMT, DST_FMT, false /*SIGN_MAGNITUDE_FORMAT*/, EN_32BIT_DEST>,
+                LAYOUT,
+                OUT_LAYOUT,
+                ITERATIONS,
+                TILE_SHAPE>::calculate();
             return;
         }
-        using Math = TypecastMath<SRC_FMT, DST_FMT, false /*SIGN_MAGNITUDE_FORMAT*/, EN_32BIT_DEST>;
+        constexpr bool en_32bit_dest = EN_32BIT_DEST || bf16_as_fp32;
+        using Math = TypecastMath<SRC_FMT, DST_FMT, false /*SIGN_MAGNITUDE_FORMAT*/, en_32bit_dest>;
         // A bf16 tile in a 32-bit Dest is a full fp32: a source came through SrcA and the packer reads a result as
         // fp32. The bf16 load and store modes read and write wrong values there past the first tile.
         constexpr sfpi::DataLayout in_layout =
-            EN_32BIT_DEST && SRC_FMT == DataFormat::Float16_b ? sfpi::DataLayout::F32 : _typecast_layout_<SRC_FMT>();
-        constexpr sfpi::DataLayout out_layout = EN_32BIT_DEST && DST_FMT == DataFormat::Float16_b
+            en_32bit_dest && SRC_FMT == DataFormat::Float16_b ? sfpi::DataLayout::F32 : _typecast_layout_<SRC_FMT>();
+        constexpr sfpi::DataLayout out_layout = en_32bit_dest && DST_FMT == DataFormat::Float16_b
                                                     ? sfpi::DataLayout::F32
-                                                    : _typecast_result_layout_<DST_FMT, EN_32BIT_DEST>();
+                                                    : _typecast_result_layout_<DST_FMT, en_32bit_dest>();
         using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<in_layout, _typecast_value_t_<SRC_FMT>>>;
         using Output =
-            SfpuOperand<SfpuReg::Dest, SfpiFormat<out_layout, _typecast_result_t_<DST_FMT, EN_32BIT_DEST>, ADDR_MOD_6>>;
+            SfpuOperand<SfpuReg::Dest, SfpiFormat<out_layout, _typecast_result_t_<DST_FMT, en_32bit_dest>, ADDR_MOD_6>>;
         // One row per pass; the ADDR_MOD_6 store also advances Dest, so the loop issues no increment.
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
@@ -552,6 +563,22 @@ struct SfpuDestOp<
         }
     }
 };
+
+/** @brief Dest typecast op type from SM32 tiles to bf16: SM32 tiles say Dest is 32-bit, so the result is stored as
+ *         fp32, as above. */
+template <bool EN_32BIT_DEST, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<
+    TypecastMath<DataFormat::Int32, DataFormat::Float16_b, true /*SIGN_MAGNITUDE_FORMAT*/, EN_32BIT_DEST>,
+    sfpi::DataLayout::I32,
+    ITERATIONS,
+    TILE_SHAPE,
+    sfpi::DataLayout::F16b>
+    : SfpuDestOp<
+          TypecastMath<DataFormat::Int32, DataFormat::Float16_b, true /*SIGN_MAGNITUDE_FORMAT*/, EN_32BIT_DEST>,
+          sfpi::DataLayout::I32,
+          ITERATIONS,
+          TILE_SHAPE,
+          sfpi::DataLayout::F32> {};
 
 }  // namespace sfpu
 }  // namespace ckernel

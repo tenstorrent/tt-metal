@@ -4,7 +4,7 @@
 import pytest
 from helpers.llk_params import (
     PERF_LOOP_FACTOR_QUASAR,
-    PERF_RUN_TYPES_QUASAR,
+    PERF_RUN_TYPES_QUASAR_4_TRISC,
 )
 from helpers.param_config import parametrize
 from quasar.test_sfpu_binop_scalar_quasar import (
@@ -30,7 +30,7 @@ PERF_INPUT_DIMENSIONS = _INPUT_DIMENSIONS[-1]
     format_variant=_FLOAT_ROUTES,
     mathop=_FLOAT_OPS,
     input_dimensions=[PERF_INPUT_DIMENSIONS],
-    run_types=PERF_RUN_TYPES_QUASAR,
+    run_types=PERF_RUN_TYPES_QUASAR_4_TRISC,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
 )
@@ -63,7 +63,7 @@ def test_perf_sfpu_binop_scalar_quasar(
     mathop=_INT32_OPS,
     scalar=_INT32_SCALARS[:1],
     input_dimensions=[PERF_INPUT_DIMENSIONS],
-    run_types=PERF_RUN_TYPES_QUASAR,
+    run_types=PERF_RUN_TYPES_QUASAR_4_TRISC,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
 )

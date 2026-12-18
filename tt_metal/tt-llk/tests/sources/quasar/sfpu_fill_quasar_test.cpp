@@ -9,7 +9,6 @@
 #include "llk_defs.h"
 #include "llk_memory_checks.h"
 #include "quasar_test_common.h"
-#include "sfpu_stub.h"
 
 using namespace ckernel;
 #include "params.h" // FILL_INT_FORMAT, is_fp32_dest_acc_en
@@ -84,6 +83,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #ifdef LLK_TRISC_MATH
 
+#include "params.h"
+
+// Fill unpacks straight to Dest and runs on the SFPU thread; the math thread has nothing to do.
+void run_kernel(RUNTIME_PARAMETERS /*params*/)
+{
+}
+
+#endif
+
+#ifdef LLK_TRISC_ISOLATE_SFPU
+
 #include "cfg_defines.h"
 #include "cmath_common.h"
 #include "experimental/ckernel_sfpu_fill.h"
@@ -105,7 +115,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t DST_INDEX = params.DST_INDEX;
     const std::uint32_t TILE_CNT  = params.TILE_CNT;
 #endif
-    // Math acts as the SFPU client of the DEST DVALID chain.
+    // The SFPU thread is the SFPU client of the DEST DVALID chain.
     // fill always uses unpack_to_dest path.
     set_up_dest_dvalid_per_thread<dest_dvalid_client::SFPU>({dest_dvalid_client::UNPACK, dest_dvalid_client::SFPU, dest_dvalid_client::PACK});
 
@@ -142,10 +152,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_set_dvalid_<p_cleardvalid::SFPU, dest_sync>();
     }
 
-    // Drain SFPU/FPU/MOP queues before this thread returns.
+    // Drain the SFPU queue before this thread returns.
     wait_sfpu_idle();
-    wait_fpu_idle();
-    wait_mop_idle();
 }
 
 #endif

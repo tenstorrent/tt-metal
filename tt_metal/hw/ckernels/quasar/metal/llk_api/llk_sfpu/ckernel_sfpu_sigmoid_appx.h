@@ -131,38 +131,26 @@ struct SfpuDestOp<SigmoidAppxMath, LAYOUT, ITERATIONS, TILE_SHAPE>
         using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
 
         // Passes 0 and 1 in flight.
-        {
-            sfpi::vFloat even = sfpi::lut<sfpi::LutMode::Fp8x3>(Input{}.load(0));
-            sfpi::l_reg[SIGMOID_APPX_ODD_LREG] = sfpi::lut<sfpi::LutMode::Fp8x3>(Input{}.load(1));
-            sfpi::l_reg[SIGMOID_APPX_EVEN_LREG] = even + 0.5f;
-        }
-        // Body for passes r, r+1 (r even): load r+2, store r, lut r+2, addi r+1; then the same one pass
-        // on. The two passes still unstored put each load two passes ahead of the counter.
-        TTI_REPLAY(SIGMOID_APPX_REPLAY_START, SIGMOID_APPX_REPLAY_LEN, 0, 0, 0, 1);
-        {
-            sfpi::vFloat even = sfpi::l_reg[SIGMOID_APPX_EVEN_LREG];
-            sfpi::vFloat odd = sfpi::l_reg[SIGMOID_APPX_ODD_LREG];
+        sfpi::vFloat even = sfpi::lut<sfpi::LutMode::Fp8x3>(Input{}.load(0));
+        sfpi::vFloat odd = sfpi::lut<sfpi::LutMode::Fp8x3>(Input{}.load(1));
+        even += 0.5f;
+        // Passes r, r+1 (r even): load r+2, store r, lut r+2, addi r+1; then the same one pass on. The two passes
+        // still unstored put each load two passes ahead of the counter.
+#pragma GCC unroll 8
+        for (int d = 2; d < ITERATIONS; d += 2) {
             sfpi::vFloat next = Input{}.load(2);
             Output{}.store(0, even);
             even = sfpi::lut<sfpi::LutMode::Fp8x3>(next);
             odd += 0.5f;
             next = Input{}.load(2);
             Output{}.store(0, odd);
-            sfpi::l_reg[SIGMOID_APPX_ODD_LREG] = sfpi::lut<sfpi::LutMode::Fp8x3>(next);
-            sfpi::l_reg[SIGMOID_APPX_EVEN_LREG] = even + 0.5f;
-        }
-#pragma GCC unroll 8
-        for (int d = 2; d < ITERATIONS; d += 2) {
-            TTI_REPLAY(SIGMOID_APPX_REPLAY_START, SIGMOID_APPX_REPLAY_LEN, 0, 0, 0, 0);
+            odd = sfpi::lut<sfpi::LutMode::Fp8x3>(next);
+            even += 0.5f;
         }
         // Drain passes ITERATIONS-2 and ITERATIONS-1.
-        {
-            sfpi::vFloat even = sfpi::l_reg[SIGMOID_APPX_EVEN_LREG];
-            sfpi::vFloat odd = sfpi::l_reg[SIGMOID_APPX_ODD_LREG];
-            odd += 0.5f;
-            Output{}.store(0, even);
-            Output{}.store(0, odd);
-        }
+        odd += 0.5f;
+        Output{}.store(0, even);
+        Output{}.store(0, odd);
     }
 };
 

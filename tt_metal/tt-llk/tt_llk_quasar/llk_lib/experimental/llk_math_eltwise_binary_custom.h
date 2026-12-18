@@ -69,8 +69,8 @@ inline void _llk_math_eltwise_binary_init_custom_([[maybe_unused]] const ckernel
  * @param dst_index: First destination tile index.
  * @note Call @ref _llk_math_eltwise_binary_init_custom_ first.
  * @note Programs ADDR_MOD_5/6/7 itself (mirroring Blackhole) so no other init can leave them stale,
- *       and restores ADDR_MOD_7 to all-zeroes on the way out because the SFPU addresses Dest through
- *       that slot; see @ref _sfpu_configure_addrmod_. ADDR_MOD_5/6 are left holding this op's values.
+ *       and on the way out restores ADDR_MOD_6/7 to what @ref _sfpu_configure_addrmod_ programs, because
+ *       the SFPU addresses and steps Dest through those slots. ADDR_MOD_5 is left holding this op's value.
  */
 inline void _llk_math_sub_bcast_cols_reuse_custom_(
     const std::uint32_t ct_dim = 1, const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE, const std::uint32_t dst_index = 0)
@@ -142,6 +142,9 @@ inline void _llk_math_sub_bcast_cols_reuse_custom_(
     // through this slot and relies on it being all-zeroes, but @ref _sfpu_configure_addrmod_ only runs
     // from the SFPU init, which may already have happened before this op. Same literal as that function.
     addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
+
+    // ADDR_MOD_6 likewise: the shared SFPU Dest loop steps Dest through it on its store. Same literal as that function.
+    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = SFP_ROWS}}.set(ADDR_MOD_6);
 
     _reset_counters_<p_setrwc::SET_ABD_F>();
 }
