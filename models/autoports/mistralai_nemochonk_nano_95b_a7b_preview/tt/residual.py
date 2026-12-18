@@ -196,10 +196,13 @@ class ResidualKernels:
         key = (nr, u is not None, ufp32)
         if key not in self._desc:
             self._desc[key] = self._build(*key)
-            end = self.cb_end(*key)
-            assert end <= L1_TOP - DECODE_RESERVED, (
-                f"residual program {key}: static CBs end at {end} B > L1_top - 320 KB = {L1_TOP - DECODE_RESERVED} B "
-                "(L1 contract, doc/DESIGN.md)")
+            from .gdp.chunked import l1_cb_budget  # usable top (allocator base + bank size) - 320 KB
+
+            base = ttnn._ttnn.device.GetAllocatorBaseAddress(self.mesh, ttnn.BufferType.L1)
+            used, budget = self.cb_end(*key) - base, l1_cb_budget(self.mesh)
+            assert used <= budget, (
+                f"residual program {key}: static CBs {used} B > budget {budget} B (usable L1 top - 320 KB; "
+                "L1 contract, doc/DESIGN.md)")
         (krs, kws, kc), cbs, sems = self._desc[key]
         outs = [ttnn.allocate_tensor_on_device(x0.shape, BF, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
                 for _ in range(nr)]
