@@ -517,6 +517,9 @@ class SpecRunner:
             and self.sampled
             and (self.sample_cfg is not None or self.grammar_packed is not None)
         )
+        if not late and callable(self.grammar_packed):
+            # (DSV41_SPECSO: the masks of the verified drafts; it may also lower accept_cap, so it runs before the cap upload)
+            self.grammar_packed = self.grammar_packed()
         if not late:
             self.dec.set_force(-1 if force is None else force)
             self.dec.set_cap(self.accept_cap)  # (no-op without DSV41_STRUCTURED_SPEC)
@@ -543,7 +546,8 @@ class SpecRunner:
             if late:
                 self._set_sample_params()
                 if gp is not None:
-                    self.dec.set_mask(gp)
+                    # (DSV41_SPECSO: the masks are built here, while trace A runs; set_cap below reads the caps they set)
+                    self.dec.set_mask(gp() if callable(gp) else gp)
                 self.dec.set_force(-1 if force is None else force)
                 self.dec.set_cap(self.accept_cap)
             (self.tid_sm if gp is not None else self.tid_s).replay()

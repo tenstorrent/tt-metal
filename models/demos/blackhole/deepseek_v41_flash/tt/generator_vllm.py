@@ -55,6 +55,7 @@ from models.demos.blackhole.deepseek_v41_flash.tt import hostopt
 from models.demos.blackhole.deepseek_v41_flash.tt import image_keys as IK
 from models.demos.blackhole.deepseek_v41_flash.tt import lazy_draft as LZ
 from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
+from models.demos.blackhole.deepseek_v41_flash.tt import specso as SO
 from models.demos.blackhole.deepseek_v41_flash.tt import vllm_state as VS
 from models.demos.blackhole.deepseek_v41_flash.tt.prefill_waves import (
     cont_first_on,
@@ -294,6 +295,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         # structured outputs on the speculative verify round (MODEL_MASK_NOTES.md, plugin interface STRUCTURED_SPEC_INTERFACE.md): the plugin hands a packed grammar bitmask to the verify call;
         # needs DSV41_STRUCTURED_SPEC=1 (default off) and a speculative launch
         "supports_verify_grammar_bitmask": _struct_mask_on(),
+        # DSV41_SPECSO=1 (default off, needs DSV41_STRUCTURED_SPEC=1): the plugin's mode m3 hands a mask provider instead; masks follow the drafts this model verifies (tt/specso.py)
+        "supports_verify_grammar_draft_masks": _struct_mask_on() and SO.specso_on(),
         # speculative decoding through the plugin's model-owned drafter contract (``speculative_config`` method custom_class): see ``spec_plan`` and the SPECULATIVE DECODING section
         "supports_spec_decode": True,
         "spec_requirements": ["device_propose"],
@@ -977,6 +980,7 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         self.verify_grammar_positions = bool(
             self.verify_grammar_enabled and os.environ.get("DSV41_STRUCTURED_M2", "0") == "1"
         )
+        self.verify_grammar_draft_masks = bool(self.verify_grammar_enabled and SO.specso_on())
         self.vision = self.vbook = None  # image input (init_vision, DSV41_VISION=1)
         self.gens = {}  # seeded per-request generators by model user
         self.rng = torch.Generator().manual_seed(int(os.environ.get("DSV41_VLLM_SAMPLE_SEED", "9472")))
@@ -2520,7 +2524,11 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             self._ab_done = True
             self._ab_compare(tokens, base, rows)
         gpk = None
-        if grammar_bitmask is not None:
+        so_prov = grammar_bitmask if SO.is_provider(grammar_bitmask) else None
+        so_pre = None
+        if so_prov is not None:
+            gpk, so_pre = self._specso_plan(so_prov, runner, rows, X, nv_l, B, n)
+        elif grammar_bitmask is not None:
             t_gm = time.perf_counter()
             gpk = self._grammar_for_runner(grammar_bitmask, runner, rows, nv_l, B, n)
             if gpk is not None:
@@ -2539,6 +2547,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 runner.accept_cap = cap
             else:
                 runner.accept_cap = None
+        if so_pre:
+            runner.accept_cap = SO.merge_caps(runner.accept_cap, so_pre, rows, B)
         runner.grammar_packed = gpk  # None = the unmasked rounds; else the masked trace S (DSV41_STRUCTURED_SPEC=1)
         try:
             a, mm, d = runner._round(X, base, force, lazy_tail=runner.split_tail)
@@ -2641,7 +2651,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 )
                 if tot.get("calls"):
                     logger.info(
-                        f"DSV4.1 grammar mask (cumulative): {ss['masked_rounds']} masked rounds, permute {ss.get('perm_ms', 0.0) / ss['masked_rounds']:.2f} ms/round, upload {tot['ms'] / tot['calls']:.2f} ms/round "
+                        f"DSV4.1 grammar mask (cumulative): {ss['masked_rounds']} masked rounds, permute {ss.get('perm_ms', 0.0) / ss['masked_rounds']:.2f} ms/round, "
+                        f"draft masks (DSV41_SPECSO, under trace A) {ss.get('so_ms', 0.0) / max(ss.get('so_rounds', 0), 1):.2f} ms/round, upload {tot['ms'] / tot['calls']:.2f} ms/round "
                         f"(unchanged-skipped {tot['skipped']}, partial {tot['partial']}, full {tot['full']}; device shards written {tot['shards'] / tot['calls']:.1f} per round of {int(os.environ.get('DSV41_MASK_SHARDS', '32'))}; mode {os.environ.get('DSV41_MASK_UPLOAD', 'diff')})"
                     )
         out = torch.zeros(W, n, dtype=torch.int32)
@@ -2654,7 +2665,24 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         if lazy_kk is not None:
             LZ.attach_verified(ids_out, LZ.verified_block(X, rows, W, n))
             self.spec_stats["lazy_rounds"] = self.spec_stats.get("lazy_rounds", 0) + 1
+        if so_prov is not None:
+            ids_out = SO.attach_caps(ids_out, so_prov.caps)
         return VerifyOutput(spec_mode="argmax_ids", argmax_ids=ids_out)
+
+    def _specso_plan(self, prov, runner, rows, X, nv_l, B, n):
+        """DSV41_SPECSO: (deferred mask or None, caps before the round) of a verify whose plugin sent a mask provider. Masked round iff a live structured row
+        is restricted now (the M1 / M2 rule); unrestricted rows only get caps."""
+        if not getattr(runner, "mask_on", False):
+            raise ValueError(
+                "a grammar mask provider on a verify call, but DSV41_STRUCTURED_SPEC is off / the runner has no mask buffer"
+            )
+        drafts = SO.drafts_by_row(X, rows, nv_l, n)
+        pre = prov.free_caps(drafts)
+        gpk = None
+        if prov.active_rows([x[0] for x in rows]):
+            self.spec_stats["masked_rounds"] = self.spec_stats.get("masked_rounds", 0) + 1
+            gpk = SO.mask_thunk(prov, drafts, rows, B, n, runner, self.spec_stats)
+        return gpk, pre
 
     def _resolve_tail(self):
         """DSV41_SPLIT_TAIL=1: collect the drafts / confidences of the last verify round (trace B2, the drafter, ran while the host did its post-processing) and book the round time. Called at the top of
