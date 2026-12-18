@@ -115,9 +115,10 @@ def main():
             rd2 = [(f_nmix, N["nmix"]), (f_nsc, N["nsc"])]
             for cfg in [c.split("/") for c in os.environ.get("NEMO_TUNE", "13/4/3,8/4/3,6/4/3,4/4/3,13/2/3,13/6/2,13/4/4").split(",")]:
                 pb, ch, nbuf = (int(v) for v in cfg[:3])
-                noc = cfg[3] if len(cfg) > 3 else "0"
+                noc = cfg[3] if len(cfg) > 3 else "auto"
                 abl = int(cfg[4]) if len(cfg) > 4 else 0  # ablation bits (resid_common.h ABL)
-                kk = ResidualKernels(mesh, per_bank=pb, chunk=ch, nbuf=nbuf, read_noc=noc, abl=abl)
+                wlag = int(cfg[5]) if len(cfg) > 5 else None
+                kk = ResidualKernels(mesh, per_bank=pb, chunk=ch, nbuf=nbuf, read_noc=noc, abl=abl, wlag=wlag)
                 line = []
                 for name, call, nr, wr in (("wr2", lambda: kk(xs, u=ut, w=wmix, reads=rd2), 2, True),
                                            ("read1", lambda: kk(xs, reads=rd2[:1]), 1, False),
@@ -134,7 +135,7 @@ def main():
                             ttnn.deallocate(o)
                     fl = floor_bytes(T, nr, wr) / BW
                     line.append(f"{name} {dt * 1e3:.3f} ms ({fl / dt:.2f} of floor)")
-                print(f"TUNE per_bank {pb} chunk {ch} nbuf {nbuf} read noc {noc} abl {abl} ({len(kk.cores)} cores): " + "; ".join(line), flush=True)
+                print(f"TUNE per_bank {pb} chunk {ch} nbuf {nbuf} read noc {noc} abl {abl} wlag {kk.wlag} ({len(kk.cores)} cores): " + "; ".join(line), flush=True)
             return
         K = kernels(mesh)
         print(f"kernels: {len(K.cores)} cores, {K.NG} groups x {K.G} banks, {K.ncol} column tiles per core, "

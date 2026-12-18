@@ -24,19 +24,42 @@ void kernel_main() {
     const uint32_t land = get_write_ptr(CB_LAND);  // base (nothing reserved yet); same address on every core
     const uint32_t sem[2] = {get_semaphore(0), get_semaphore(1)};
 
+    // WLAG: chunk i's X' sits at xo0 + (i % NBUF) * 3 B tiles (the producer pushes whole chunks); after issuing
+    // chunk i, wait only until chunk i-1's write requests have left (sent counter), then pop chunk i-1
+    const uint32_t xo0 = get_write_ptr(CB_XO);
+    uint32_t wi = 0, prev_sent = 0;
+    bool pend = false;
+
     uint32_t it = 0;
     for (uint32_t r = m; r < R; r += NG, ++it) {
         const uint32_t base = r * NCOL;
         if constexpr (WR) {
             for (uint32_t ch = 0; ch < NCH; ++ch) {
-                cb_wait_front(CB_XO, 3 * B);
-                const uint32_t src = get_read_ptr(CB_XO);
                 const uint32_t o = base + ch * B;
-                for (uint32_t s = 0; s < 3 && !(ABL & 8); ++s) {
-                    noc_async_write(src + s * B * FB, get_noc_addr_from_bank_id<true>(k, ax[s] + o * FB), B * FB);
+                if constexpr (WLAG) {
+                    cb_wait_front(CB_XO, 3 * B * (pend ? 2 : 1));
+                    const uint32_t src = xo0 + (wi % NBUF) * 3 * B * FB;
+                    for (uint32_t s = 0; s < 3 && !(ABL & 8); ++s) {
+                        noc_async_write(src + s * B * FB, get_noc_addr_from_bank_id<true>(k, ax[s] + o * FB), B * FB);
+                    }
+                    const uint32_t sent = noc_nonposted_writes_num_issued[noc_index];
+                    if (pend) {
+                        while ((int32_t)(NOC_STATUS_READ_REG(noc_index, NIU_MST_NONPOSTED_WR_REQ_SENT) - prev_sent) < 0) {
+                        }
+                        cb_pop_front(CB_XO, 3 * B);
+                    }
+                    prev_sent = sent;
+                    pend = true;
+                    ++wi;
+                } else {
+                    cb_wait_front(CB_XO, 3 * B);
+                    const uint32_t src = get_read_ptr(CB_XO);
+                    for (uint32_t s = 0; s < 3 && !(ABL & 8); ++s) {
+                        noc_async_write(src + s * B * FB, get_noc_addr_from_bank_id<true>(k, ax[s] + o * FB), B * FB);
+                    }
+                    noc_async_writes_flushed();
+                    cb_pop_front(CB_XO, 3 * B);
                 }
-                noc_async_writes_flushed();
-                cb_pop_front(CB_XO, 3 * B);
             }
         }
         if constexpr (NR > 0) {
@@ -68,6 +91,12 @@ void kernel_main() {
                     cb_pop_front(CB_H, B);
                 }
             }
+        }
+    }
+    if constexpr (WR && WLAG) {
+        if (pend) {
+            noc_async_writes_flushed();
+            cb_pop_front(CB_XO, 3 * B);
         }
     }
     noc_async_write_barrier();

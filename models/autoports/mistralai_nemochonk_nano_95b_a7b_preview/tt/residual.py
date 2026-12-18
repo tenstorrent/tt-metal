@@ -68,10 +68,12 @@ def placement(mesh, per_bank: int):
 class ResidualKernels:
     """Builds and launches the fused residual programs. per_bank: cores per DRAM bank (= number of groups);
     chunk: column tiles per CB push; nbuf: chunks of buffering in the X / u / X' / h CBs; read_noc: NoC of the
-    readers (NCRISC; the writers take the other): "0", "1", or "mix" (odd groups on NOC1)."""
+    readers (NCRISC; the writers take the other): "0", "1", "mix" (odd groups read on NOC1, write on NOC0) or
+    "auto" (default): "mix" for programs that write X back, "0" for reads only (tests/test_residual.py --tune:
+    the X' writes are the slow part, and spreading them over both NoCs helped writes but slowed pure reads)."""
 
     def __init__(self, mesh, per_bank: int | None = None, chunk: int = 4, nbuf: int = 3, read_noc: str | None = None,
-                 abl: int = 0):
+                 abl: int = 0, wlag: int | None = None):
         self.mesh = mesh
         self.G = mesh.dram_grid_size().x
         nopt = len(mesh.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0))
@@ -83,8 +85,9 @@ class ResidualKernels:
         self.NG = per_bank
         self.B = chunk
         self.nbuf = nbuf
-        self.read_noc = read_noc or os.environ.get("NEMO_RESID_NOC", "0")
+        self.read_noc = read_noc or os.environ.get("NEMO_RESID_NOC", "auto")
         self.abl = abl  # ablation bits (timing only; residual_kernels/resid_common.h)
+        self.wlag = int(os.environ.get("NEMO_RESID_WLAG", "0")) if wlag is None else wlag
         assert self.ncol % chunk == 0
         self.slots = placement(mesh, per_bank)
         self.cores = [self.slots[k][m] for m in range(per_bank) for k in range(self.G)]
@@ -96,7 +99,8 @@ class ResidualKernels:
         G, B, nb, ncol = self.G, self.B, self.nbuf, self.ncol
         rs = crs(self.cores)
         named = [("nreads", nr), ("write", int(write)), ("ncol", ncol), ("chunk", B), ("group", G), ("wt", WT),
-                 ("u_bytes", 4096 if ufp32 else 2048), ("abl", self.abl)]
+                 ("u_bytes", 4096 if ufp32 else 2048), ("abl", self.abl), ("nbuf", nb),
+                 ("wlag", self.wlag)]
         cbs = []
 
         def cb(i, dt, pages):
@@ -123,8 +127,9 @@ class ResidualKernels:
             fp32_cbs += [CB_A, CB_SQ, CB_TMP, CB_LAND, CB_RS, CB_G]
             sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rs, initial_value=0) for i in range(2)]
         rd, wr, cp = {0: [], 1: []}, {0: [], 1: []}, []
+        noc = self.read_noc if self.read_noc != "auto" else ("mix" if write else "0")
         for m in range(self.NG):
-            n1 = int(self.read_noc == "1" or (self.read_noc == "mix" and m % 2 == 1))
+            n1 = int(noc == "1" or (noc == "mix" and m % 2 == 1))
             peers = []
             for k in range(G):
                 v = self.noc[(self.slots[k][m].x, self.slots[k][m].y)]

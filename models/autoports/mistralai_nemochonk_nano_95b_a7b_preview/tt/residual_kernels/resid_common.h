@@ -36,6 +36,9 @@ constexpr uint32_t UB = get_named_compile_time_arg_val("u_bytes");       // u ti
 // ablation (timing only, tests): 1 no SFPU math, 2 no unpack/pack in pass 1 / 2 (CB handshakes only),
 // 4 no DRAM reads of X / u, 8 no DRAM writes of X' / h
 constexpr uint32_t ABL = get_named_compile_time_arg_val("abl");
+constexpr uint32_t NBUF = get_named_compile_time_arg_val("nbuf");  // chunks of buffering in CB_X / CB_U / CB_XO / CB_H
+// writer: 1 = keep the previous chunk's X' writes in flight while issuing the next (pop after its own writes left)
+constexpr uint32_t WLAG = get_named_compile_time_arg_val("wlag");
 constexpr uint32_t FB = 4096;
 constexpr uint32_t HB = 2048;
 constexpr uint32_t NCH = NCOL / B;
