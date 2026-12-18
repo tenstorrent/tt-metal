@@ -17,6 +17,7 @@ class Prefill:
     # reduction order fixed through the dynamic 512-row subwindows.
     gdp_mode = 2047995
     dense_pipeline = 1
+    long_layout = True
     later_gdp_mode = None
     ordered_layers = 0
 
@@ -50,7 +51,12 @@ class Prefill:
                 if self.later_gdp_mode is not None and i >= self.ordered_layers:
                     mode = self.later_gdp_mode
                 pair = ProjectionPair(layer, mode=mode if kind == "M" else 0)
-                if kind == "*" and self.table.shape[-1] * 32 >= 262144 and pair.stage.long_shards is None:
+                if (
+                    self.long_layout
+                    and kind == "*"
+                    and self.table.shape[-1] * 32 >= 262144
+                    and pair.stage.long_shards is None
+                ):
                     # Keep the same canonical merge order on all suffix
                     # buckets. Only the 512-row window uses six shards.
                     pair.stage.hybrid, pair.stage.hybrid_native = True, False

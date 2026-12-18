@@ -38,6 +38,7 @@ def main():
     p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
     p.add_argument("--group-rows", type=int, choices=(16, 32), default=Pipeline.group_rows)
     p.add_argument("--block", type=int, choices=range(4), default=Pipeline.block)
+    p.add_argument("--long-layout", action=argparse.BooleanOptionalAction, default=Prefill.long_layout)
     p.add_argument("--pairs", type=int, choices=range(7), default=Pipeline.pairs)
     p.add_argument("--pack-rows", action=argparse.BooleanOptionalAction, default=Pipeline.pack_rows)
     p.add_argument("--stages", type=int, choices=range(4), default=Pipeline.stages)
@@ -82,6 +83,7 @@ def main():
     if a.ordered_layers is not None:
         Prefill.later_gdp_mode = 81915
         Prefill.ordered_layers = a.ordered_layers
+    Prefill.long_layout = a.long_layout
     Exchange.precise = a.prompt_precise
     Wide.direct_unpack = a.direct_unpack
     Wide.precise, Wide.accum_update = a.precise_mix, a.accum_update

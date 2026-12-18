@@ -1,4 +1,4 @@
-Current item: Test expert group widths with local bank reads | Started 2026-12-18T07:11:12Z | Next: Verify reduced-precision cache source and apply bounded correction | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Compare native sparse selection and recurrent rounding at million capacity | Started 2026-12-18T07:12:09Z | Next: Verify the lowest divergence layout and optimize the cold prompt | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -726,3 +726,5 @@ SWE build support, 0.15 h budget plus unattended local builds. 41/100 instances 
 07:11 UTC. 1797577747 paired T2048 6975 µs. Timing probes removing both weights 4345, W1 alone 4353, W2 alone 4467, dots 6342, activation and dots 5952, all 1242. Bank migration and traffic cost 2.63 ms vs the 2.78 ms DRAM floor that should overlap compute. Estimate 0.18 h for moving worker pairs to groups of 8/4/2/1 per expert, streaming adjacent banks and using ring credits instead of waiting at each handoff. Target <=4.55 ms. 1797577722 T2048 row MOP W1/W2/both 4753/4812/4791 vs 4808 baseline, exact, W1 saving 55 µs. 1797577698 DSA key lookahead with 384 pieces 4.200/5.540/6.808/9.572 µs per row at 2048/16384/30720/31744. 1797577772 14.074/41.100 at 131072/1048064.
 
 07:11 UTC. Estimate 0.18 h. On short layer goldens CPU attention output error from compact KV vs BF16 ~0.00965. Hardware packs ties away from zero, amplifying the largest quantized channels. Correct ties to even at insertion (~0.00870 projected error), unchanged bytes. Require exact encoder comparison on board plus end-to-end fp32. Also probe neighboring GDP workers sharing alternating K blocks to save 0.15–0.35 ms per T2048 (~0.2 h).
+
+07:12 UTC. 1797577807 4f6c44fa78 B1 BF16 cache with 262144 context and six-way canonical scheduling at 32K KL 0.002873/0.006391 and top1 98.96%. Only 0.000334 below compressed million capacity, 0.001041 above BF16 normal scheduling. First 128 mean 0.00778. Test native radix ordering in the million table with compressed KV on its own and test GDP rounding independently. Estimate 0.11 h. 1797577891 ordered mode 69156859 passed layer-equivalence at T2048 in 2849 µs, within 0.6% of 2047995.
