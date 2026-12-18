@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// One non-posted multicast to a rectangle of cores. The NIU adds one to the ID 0 count for the
-// request and takes one off per destination ack, so it leaves that count 1 - num_dests.
+// Non-posted multicasts to a rectangle of cores on this kernel's NOC, one with transaction ID 0 and one
+// with the last ID. The NIU adds one to an ID's count for the request and takes one off per destination
+// ack, so each leaves its ID's count at 1 - num_dests.
 
 #include "api/dataflow/dataflow_api.h"
 
@@ -15,6 +16,12 @@ void kernel_main() {
     const uint32_t num_dests = get_arg_val<uint32_t>(4);
 
     const uint32_t addr = get_write_ptr(tt::CBIndex::c_0);
-    noc_async_write_multicast(addr, get_noc_multicast_addr(x_start, y_start, x_end, y_end, addr), 16, num_dests);
-    noc_async_write_barrier();
+    const uint64_t dst = get_noc_multicast_addr(x_start, y_start, x_end, y_end, addr);
+    const uint32_t trids[] = {0, NOC_MAX_TRANSACTION_ID};
+    for (uint32_t trid : trids) {
+        noc_async_write_set_trid(trid);
+        noc_async_write_multicast(addr, dst, 16, num_dests);
+        noc_async_write_barrier();
+    }
+    noc_async_write_set_trid(0);
 }

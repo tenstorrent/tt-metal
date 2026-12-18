@@ -12,8 +12,8 @@ KERNELS = "tests/ttnn/unit_tests/operations/debug/kernels/noc_trid_counts"
 NUM_NOCS, NUM_IDS = 2, 16
 
 
-def run_one_kernel(device, kernel, cores, cb_cores, runtime_args, compile_time_args, output):
-    """Runs one data movement kernel on BRISC and NOC 0 as its own program."""
+def run_one_kernel(device, kernel, cores, cb_cores, runtime_args, compile_time_args, output, noc=0):
+    """Runs one data movement kernel as its own program: on BRISC with NOC 0, or on NCRISC with NOC 1."""
     dummy = ttnn.from_torch(torch.zeros(32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     cbs = [
         ttnn.CBDescriptor(
@@ -28,7 +28,10 @@ def run_one_kernel(device, kernel, cores, cb_cores, runtime_args, compile_time_a
         core_ranges=cores,
         compile_time_args=compile_time_args,
         runtime_args=runtime_args,
-        config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+        config=ttnn.DataMovementConfigDescriptor(
+            processor=[ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1][noc],
+            noc=[ttnn.NOC.NOC_0, ttnn.NOC.NOC_1][noc],
+        ),
     )
     return ttnn.generic_op([dummy, output], ttnn.ProgramDescriptor(kernels=[descriptor], cbs=cbs, semaphores=[]))
 
@@ -51,10 +54,12 @@ def test_multicast_leaves_trid_counts_zero_for_next_kernel(device):
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
 
-    # A non-posted multicast to several cores, then a later kernel on the same core reads the counts.
-    mcast_args = ttnn.RuntimeArgs()
-    mcast_args[sender.x][sender.y] = [start.x, start.y, end.x, end.y, num_dests]
-    run_one_kernel(device, "mcast_writer.cpp", sender_cores, all_cores, mcast_args, [], counts)
+    # Non-posted multicasts to several cores on each NOC, then a later kernel on the same core reads the counts.
+    for noc in range(NUM_NOCS):
+        first_xy, last_xy = (start, end) if noc == 0 else (end, start)  # NOC 1 runs the other way
+        mcast_args = ttnn.RuntimeArgs()
+        mcast_args[sender.x][sender.y] = [first_xy.x, first_xy.y, last_xy.x, last_xy.y, num_dests]
+        run_one_kernel(device, "mcast_writer.cpp", sender_cores, all_cores, mcast_args, [], counts, noc=noc)
 
     read_args = ttnn.RuntimeArgs()
     read_args[sender.x][sender.y] = [counts.buffer_address()]
