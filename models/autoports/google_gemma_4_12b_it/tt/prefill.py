@@ -257,6 +257,18 @@ class Gemma4Prefill:
         self.n_layers = len(self.w.layers)
         # residual add and layer scalar in one op (fp32 residual only; off until it passes test_prefill/test_generator)
         self.fuse_scale = os.environ.get("GEMMA4_PREFILL_FUSE_SCALE", "0") == "1" and self.res_dtype == ttnn.float32
+        # row-local multi-core norms (tt/pf_norm.py): the hidden-width norms with their residual adds and casts as
+        # 2 ops per layer; off until it passes test_prefill and test_generator
+        self.pf_norm = None
+        self._next_xn = None
+        if os.environ.get("GEMMA4_PREFILL_PF_NORM", "0") == "1" and self.res_dtype == ttnn.float32:
+            from .pf_norm import PrefillNorm
+
+            self.pf_norm = PrefillNorm(dev, self.cfg.eps, self.cfg.hidden)
+            self.gtile = [
+                None if L is None else {k: self.pf_norm.gamma_tile(L[k]) for k in ("post_attn", "post_ff")}
+                for L in self.w.layers
+            ]
         self._views = {}
         self.timer = None  # optional callable(name) for per-op timing (tests)
         # traced one-row passes (tt/prefill_trace.py); off by default until it passes test_prefill and test_generator
@@ -515,9 +527,19 @@ class Gemma4Prefill:
         nkv = cfg.kv_heads(i)
         nq = cfg.n_heads
 
-        xn = self._norm(x)
-        if xn.dtype != ttnn.bfloat16:
-            xn = ttnn.typecast(xn, ttnn.bfloat16)
+        pfn = self.pf_norm
+        nxt, self._next_xn = self._next_xn, None
+        if pfn is not None and nxt is not None and nxt[0] is x:
+            xn = nxt[1]  # the previous layer's residual op normed x already
+        else:
+            if nxt is not None:
+                ttnn.deallocate(nxt[1])
+            if pfn is not None:
+                xn = pfn.plain(x)
+            else:
+                xn = self._norm(x)
+                if xn.dtype != ttnn.bfloat16:
+                    xn = ttnn.typecast(xn, ttnn.bfloat16)
         self._t("norm_in")
         q = self._mm(xn, L["wq"], dtype=self.qkv_dtype)
         k = self._mm(xn, L["wk"], dtype=self.qkv_dtype)
@@ -630,14 +652,19 @@ class Gemma4Prefill:
         o = self._mm(attn, L["wo"])
         ttnn.deallocate(attn)
         self._t("o_mm")
-        o2 = self._norm(o, V["post_attn"])
-        ttnn.deallocate(o)
-        x2 = ttnn.add(x, o2, dtype=self.res_dtype, memory_config=DRAM)
-        ttnn.deallocate(o2)
-        ttnn.deallocate(x)
-        hn = self._norm(x2)
-        if hn.dtype != ttnn.bfloat16:
-            hn = ttnn.typecast(hn, ttnn.bfloat16)
+        if pfn is not None:
+            x2, hn = pfn.residual(o, x, self.gtile[i]["post_attn"])
+            ttnn.deallocate(o)
+            ttnn.deallocate(x)
+        else:
+            o2 = self._norm(o, V["post_attn"])
+            ttnn.deallocate(o)
+            x2 = ttnn.add(x, o2, dtype=self.res_dtype, memory_config=DRAM)
+            ttnn.deallocate(o2)
+            ttnn.deallocate(x)
+            hn = self._norm(x2)
+            if hn.dtype != ttnn.bfloat16:
+                hn = ttnn.typecast(hn, ttnn.bfloat16)
         self._t("norm_mid")
         # GELU (exact) fused into the gate matmul's packer stage: the multiply after it is a plain product
         g = self._mm(hn, L["wg"], act=self.gelu_act if self.gelu_fused else None)
@@ -656,6 +683,15 @@ class Gemma4Prefill:
         d = self._mm(a, L["wd"])
         ttnn.deallocate(a)
         self._t("down_mm")
+        if pfn is not None:
+            last = i == self.n_layers - 1
+            x4, xn_next = pfn.residual(d, x2, self.gtile[i]["post_ff"], float(L["scalar"]), want_n=not last)
+            ttnn.deallocate(d)
+            ttnn.deallocate(x2)
+            if xn_next is not None:
+                self._next_xn = (x4, xn_next)
+            self._t("norm_out_res")
+            return x4
         d2 = self._norm(d, V["post_ff"])
         ttnn.deallocate(d)
         if self.fuse_scale:
