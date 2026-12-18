@@ -44,6 +44,7 @@ struct PipeShape {
     uint32_t a_tb = 2048, w_tb = 1088, o_tb = 2048;
     tt::DataFormat w_fmt = tt::DataFormat::Bfp8_b;
     uint32_t ring_blocks = 0;  // whole entries the pipe's ring holds
+    uint32_t rpb = 1;          // GCB5: receivers of the busiest pipe (its sender writes each block to all of them)
     bool ring_order = false;   // gather_in0 + stream_in1: block b of worker i is K block (i + b) % NB
     bool dram_sender = false;  // the pipes' senders are DRAM cores (the tensor prefetcher)
     In0Src in0 = In0Src::Shards;
@@ -70,6 +71,9 @@ struct PipeShape {
 // The plan and its price (closed form; DESIGN.md 2.73 "Price").
 struct PipePlan {
     uint32_t spill = 0, sbh = 1, sbw = 1, win = 2;
+    // GCB5: the producer's credit loop per block (ack to the sender, its writes, the credit back), the stream's period
+    // per block with the chosen window, cycles at the price clock
+    double turn_cyc = 0, period_cyc = 0;
     double f_ghz = 1.35;
     // us at the price clock: the activation resident on the slowest worker, compute (every block's tile pairs + the
     // final pack and epilogue), the matmul with the weight already in the ring, the consumer's share of the stream

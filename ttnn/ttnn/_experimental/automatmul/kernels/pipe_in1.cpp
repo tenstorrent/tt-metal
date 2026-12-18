@@ -9,7 +9,10 @@
 // producer's: K order, or tt-metal's stream_in1 ring order; compute walks the same order).
 // Per block b: reserve the relay slot, wait until the entry has landed, publish it to compute; once WIN blocks are
 // published and unacked, hand the oldest back to the sender (pop_front: waits until compute has popped that block's
-// tiles, i.e. the unpacker has read it, then the credit atomic). tt-metal's gathered K-order consumer keeps the whole
+// tiles, i.e. the unpacker has read it, then the credit atomic). WIN (GCB5, DESIGN.md 2.73 "Window"; the host picks
+// it by price): 2 = tt-metal's (block b goes back once b + 1 has landed, so compute never waits on this kernel);
+// 1 = block b goes back as soon as compute drained it, before b + 1 lands: the sender refills a slot one credit loop
+// earlier (on a short ring the stream's period nearly halves), while compute waits for each hand-off. tt-metal's gathered K-order consumer keeps the whole
 // layer until compute is done; here each entry goes back as soon as compute has drained it, so the producer refills it
 // while this matmul still runs. At the end the rest go back once drained, and this kernel waits for compute's output
 // (the output DFB's consumer: the output is written in place by the packer), then retires its acks.
@@ -24,7 +27,7 @@
 // AMM_PIPE_BIAS (host define; mcast_in0 with a bias, as tt-metal's): before the stream, this core's bias tiles (row
 // tile 0 of the bias, its real columns) are read into the bias DFB (W tiles, compute.cpp AMM_BIAS adds them after all
 // of K): bank-id reads built for this kernel's NoC (NoC0: the MRISC door), whole tiles.
-// Compile-time varargs: 0 NB (blocks), 1 tiles per block (KB x W), 2 WIN (>= 2: published unacked blocks), 3 output
+// Compile-time varargs: 0 NB (blocks), 1 tiles per block (KB x W), 2 WIN (1 or 2: published unacked blocks), 3 output
 // tiles of this core (the out DFB's wait), 4 the in1 relay's DFB id, 5 the out DFB's id, 6 OUT_DRAM, 7 the output's
 // row pitch in tiles (Nt), 8 output tile bytes, 9 W (the block's row width in tiles), 10 the bias DFB's id, 11 BIAS_DRAM,
 // 12 bias tile bytes (6-12 used under AMM_PIPE_OUT_IL / AMM_PIPE_BIAS only).
@@ -46,7 +49,7 @@ void kernel_main() {
     constexpr uint32_t wblk = get_compile_time_arg_val(1);
     constexpr uint32_t WIN = get_compile_time_arg_val(2);
     constexpr uint32_t out_tiles = get_compile_time_arg_val(3);
-    static_assert(WIN >= 2, "pipe_in1: the window holds the published block and one compute may still drain");
+    static_assert(WIN >= 1, "pipe_in1: the window holds at least the published block");
     static_assert(uint32_t(dfb::in1) == get_compile_time_arg_val(4) && uint32_t(dfb::out) == get_compile_time_arg_val(5),
                   "pipe_in1: DFB ids differ from the host's");
     if (get_arg_val<uint32_t>(0) == 0) {

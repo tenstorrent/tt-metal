@@ -825,6 +825,9 @@ Tensor pipe_matmul(
     s.o_tb = hw::dt_tile_bytes(s.epi.odt, 32);
     const uint32_t entry = s.KB * s.W * s.w_tb;
     s.ring_blocks = pipes.front()->ring_size() / entry;
+    for (const auto& p : pipes) {  // GCB5: the producer's per-block writes go to every receiver of its pipe
+        s.rpb = std::max<uint32_t>(s.rpb, uint32_t(p->receiver_cores().num_cores()));
+    }
     if (call.gather && !call.stream_in1 && s.ring_blocks < s.R) {
         refuse("gather_in0 with stream_in1=False delivers the whole layer in K order: the pipe ring must hold " +
                std::to_string(s.R) + " K blocks of " + std::to_string(entry) + " B, it holds " +
@@ -931,7 +934,7 @@ Tensor pipe_matmul(
                        uint64_t(s.b_fmt), uint64_t(attrs.plan.spill), uint64_t(attrs.plan.sbh),
                        uint64_t(attrs.plan.sbw), uint64_t(attrs.plan.win), uint64_t(attrs.fabric),
                        uint64_t(s.untilize), uint64_t(s.o_row_b), uint64_t(s.m_rows), uint64_t(s.in0_stream),
-                       uint64_t(s.in0_tr)}) {
+                       uint64_t(s.in0_tr), uint64_t(s.rpb)}) {
         combine(h, v);
     }
     for (const auto& c : workers) {

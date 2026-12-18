@@ -61,9 +61,7 @@ PipePlan plan_pipe(const PipeShape& s) {
         p.sbh = s.MR;
         p.sbw = s.W;
     }
-    // pipe_in1: the published block and the one compute may still drain stay unacked (the ring holds >= 2 entries);
-    // a deeper window only delays the acks (each entry goes back once compute has drained it either way)
-    p.win = 2;
+    // pipe_in1's window (the blocks it holds unacked) is chosen below, with the price of the stream
 
     // ---- price (DESIGN.md 2.73 "Price"), cycles at the price clock (the pinned clock, else F_MAX) ----
     const double f = clk::price_clock();
@@ -149,11 +147,37 @@ PipePlan plan_pipe(const PipeShape& s) {
         in0_cyc = ph1 + sig + ph2;
         res_cyc = std::max(in0_cyc + c_block, ph1 + comp) + pack;
     }
-    // the consumer's share of the stream: entries land at the producer's pace (the producer is tt-metal's: one sender
-    // feeding its receivers); its own cost per block is the relay handshake, inside the compute terms. The price takes
-    // the consumer's side only (the prefetcher's per-layer cost is DESIGN.md 2.64 GCB-1's).
+    // the stream (GCB5, DESIGN.md 2.73 "Window"). The producer (tt-metal's sender: one per pipe, writing each block to
+    // its rpb receivers) refills a ring slot only once that slot's receiver acked it, so per block it runs a credit
+    // loop: the ack atomic reaches the sender's L1 (C_CRED_RET1, a lone credit's issue to completion), the sender sees
+    // it (C_CRED_SEEN), writes the block to its rpb receivers through its NIU (a flit per cycle, a header flit per
+    // packet; the writes leave before the credit, which travels behind them), the credit atomic completes at the
+    // receiver (C_CRED_RET1) and its poll sees it (C_CRED_SEEN): turn. pipe_in1 with a window of WIN blocks acks block
+    // b once compute drained it AND (WIN 2) block b + 1 has landed, so with a ring of E whole entries:
+    //   WIN 2: block b + E lands one turn after block b + 1 did: a period of turn / (E - 1);
+    //   WIN 1: block b + E lands one turn after compute drained block b: (turn + c_block + h) / E, but compute then
+    //          waits for each block's hand-off (pipe_in1 blocks in the ack until compute drained the previous block,
+    //          and only then publishes the next): c_block + h, h = the ack's issue (C_ATOM_ISS) and two L1 polls seeing
+    //          the other side (C_CRED_SEEN each).
+    // Both are bounded below by the sender's own writes and by its bank's channel (the sender reads each block of its
+    // rpb receivers from one GDDR channel, CH_GBPS on the GDDR clock). The smaller period wins; a tie keeps tt-metal's
+    // WIN 2 (the first block's latency is the same, the last block is acked once drained either way).
     const double entry_b = double(s.KB) * s.W * s.w_tb;
-    const double stream_cyc = rt + entry_b / noc::LINK_B + c_block + pack;
+    const double snd_b = entry_b * double(std::max(1u, s.rpb));
+    const double snd_wr = snd_b / noc::LINK_B + std::ceil(entry_b / noc::PKT_MAX) * std::max(1u, s.rpb);
+    const double turn = 2.0 * (cost::C::C_CRED_RET1 + cost::C::C_CRED_SEEN) + snd_wr;
+    const double floor_cyc = std::max(snd_wr, snd_b / (noc::CH_GBPS / f));
+    const double E = double(std::max(2u, s.ring_blocks));
+    const double h = noc::C_ATOM_ISS + 2.0 * cost::C::C_CRED_SEEN;
+    const double per2 = std::max({turn / (E - 1.0), c_block, floor_cyc});
+    const double per1 = std::max({(turn + c_block + h) / E, c_block + h, floor_cyc});
+    p.win = per1 < per2 ? 1u : 2u;
+    p.turn_cyc = turn;
+    p.period_cyc = p.win == 1 ? per1 : per2;
+    // the last block lands (NB - 1) periods after the first, which lands one turn after the layer starts (the
+    // sender's ring is empty at a layer's start: tt-metal's sender drains it with a barrier at every layer's end);
+    // then the last block's compute and the pack
+    const double stream_cyc = turn + double(s.NB - 1) * p.period_cyc + c_block + pack;
     // the interleaved output: one write per real tile, posted, then the fence's round trip to each bank
     double out_cyc = 0;
     if (!s.out_sharded) {
