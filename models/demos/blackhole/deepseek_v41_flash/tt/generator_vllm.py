@@ -2456,6 +2456,7 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         K = self.spec.k
         if n != K + 1:
             raise ValueError(f"verify block width {n} != 1 + K ({1 + K})")
+        vpre = HLP.on("VPRE")
         nv_l = num_valid_drafts.reshape(-1).tolist()
         sp_l = start_pos.reshape(W, -1)[:, 0].tolist()
         lz_users, self._lazy_users = getattr(self, "_lazy_users", set()), set()
@@ -2464,9 +2465,16 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             if lazy_kk is None:
                 lazy_kk = self.spec.k
             # (the scheduler counted K placeholder drafts for these users; the round verifies the k chosen at entry)
-            nv_l = [
-                LZ.effective_nv([x], lazy_kk)[0] if self.slots.phys[i] in lz_users else x for i, x in enumerate(nv_l)
-            ]
+            if vpre:  # (LZ.effective_nv inline)
+                kk_, ph_ = int(lazy_kk), self.slots.phys
+                nv_l = [
+                    (min(int(x), kk_) if int(x) > 0 else 0) if ph_[i] in lz_users else x for i, x in enumerate(nv_l)
+                ]
+            else:
+                nv_l = [
+                    LZ.effective_nv([x], lazy_kk)[0] if self.slots.phys[i] in lz_users else x
+                    for i, x in enumerate(nv_l)
+                ]
         else:
             lazy_kk = None
         base_runner = self.spec
@@ -2533,7 +2541,13 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             elif nv > kv:
                 raise ValueError(f"row {i}: {nv} valid drafts of a block verified at k={kv}")
             rows.append((i, p, pos, p if row_of is None else row_of[p], nv))
-        if rows:
+        rt_ = None
+        if rows and vpre:  # (one index tensor: logical row, runner row, position, valid drafts)
+            rt_ = torch.tensor([(x[0], x[3], x[2], x[4]) for x in rows], dtype=torch.long)
+            X[rt_[:, 1]] = tokens[rt_[:, 0]].long().clamp(min=0)
+            base[rt_[:, 1]] = rt_[:, 2]
+            force[rt_[:, 1]] = torch.where(rt_[:, 3] > 0, -1.0, 0.0)
+        elif rows:
             ii, rr = torch.tensor([x[0] for x in rows]), torch.tensor([x[3] for x in rows])
             X[rr] = tokens[ii].long().clamp(min=0)
             base[rr] = torch.tensor([x[2] for x in rows])
@@ -2546,7 +2560,7 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         elif _idle_park_on() and getattr(self, "inprog", None) is not None:
             park_idle_rows(base, [x[3] for x in rows], self.inprog.parked(), row_of)
         if lazy_kk is not None:
-            (HLP.fill_block if HLP.on("FILL") else LZ.fill_block)(
+            (HLP.fill_block if vpre or HLP.on("FILL") else LZ.fill_block)(
                 X, [x[:4] for x in rows if x[1] in lz_users], self.spec_drafts, nv_l, n
             )
         trimmed = [
@@ -2556,8 +2570,11 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             getattr(runner, "s2", None) is not None
         ):  # spec2 Stage B: the drafts each runner row really carries (the rest is filler)
             nvr = torch.zeros(B, dtype=torch.long)
-            for x in rows:
-                nvr[x[3]] = int(x[4])
+            if rt_ is not None:
+                nvr[rt_[:, 1]] = rt_[:, 3]
+            else:
+                for x in rows:
+                    nvr[x[3]] = int(x[4])
             runner.spec2_nv = nvr
         rows = [x[:4] for x in rows]
         ok_l, has_l = self.spec_ok.tolist(), self.spec_has.tolist()

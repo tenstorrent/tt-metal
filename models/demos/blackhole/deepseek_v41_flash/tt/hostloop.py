@@ -8,14 +8,17 @@ Each is bit-exact (same values on the device, same tokens) and default off.
                                host waits for B2 (decode_forward), so the round's own _ensure finds the pages there
     DSV41_HOSTLOOP_TABLE=1     the host page table is kept between uploads; a user's row is rebuilt only when its page list changed
     DSV41_HOSTLOOP_FILL=1      the drafts go into the verify block with one indexed copy per draft count instead of one per row
-    DSV41_HOSTLOOP_SWITCH=f    a file whose first byte switches all three at run time ('1' on, else off; re-read at most every 0.5 s; the
+    DSV41_HOSTLOOP_PARSE=1     the drafter's read-back (drafts | confidences of every mesh row) is unpacked with numpy views instead of torch ops
+    DSV41_HOSTLOOP_VPRE=1      the verify block's rows (tokens, positions, force, spec2 counts) are written with one indexed copy each instead
+                               of one torch op per row, the lazy valid counts trimmed inline, and the drafts go in as with FILL
+    DSV41_HOSTLOOP_SWITCH=f    a file whose first byte switches all of them at run time ('1' on, else off; re-read at most every 0.5 s; the
                                env values while it is missing): an in-boot served A/B on one server
 """
 
 import os
 import time
 
-_ENV = {k: os.environ.get(f"DSV41_HOSTLOOP_{k}", "0") == "1" for k in ("PREWAIT", "TABLE", "FILL")}
+_ENV = {k: os.environ.get(f"DSV41_HOSTLOOP_{k}", "0") == "1" for k in ("PREWAIT", "TABLE", "FILL", "PARSE", "VPRE")}
 _SW = {"t": -1.0, "v": None}
 
 
@@ -49,6 +52,31 @@ def fill_block(X, rows, spec_drafts, nv_eff, n):
 
     for m, (rr, pp) in groups.items():
         X[torch.tensor(rr), 1 : 1 + m] = spec_drafts[torch.tensor(pp), :m].long()
+
+
+def parse_tail(hs, rows, U, B, block):
+    """``SpecRunner.finish_tail``'s unpack with numpy: per mesh row the pack is [drafts | confidences], each [block, U] block-index-major.
+    -> (drafts [B, block] int64, confidences [B, block] float32 = q / 65535, or None without the confidence half). Same values as the torch
+    path: integer reshuffles, and the confidences go through the same torch float32 conversion and division. None when a read-back is not an
+    integer tensor (the caller then runs the torch path)."""
+    import numpy as np
+    import torch
+
+    parts = [h.to_torch() for h in hs]
+    if any(p.dtype not in (torch.int32, torch.int64, torch.int16, torch.uint8) for p in parts):
+        return None
+    v = np.concatenate([p.numpy().reshape(1, -1) for p in parts])
+    n = block * U
+    d = torch.from_numpy(v[:, :n].reshape(rows, block, U).transpose(0, 2, 1).reshape(B, block).astype(np.int64))
+    conf = None
+    if v.shape[1] - n == n:
+        conf = (
+            torch.from_numpy(
+                np.ascontiguousarray(v[:, n:].reshape(rows, block, U).transpose(0, 2, 1).reshape(B, block))
+            ).float()
+            / 65535.0
+        )
+    return d, conf
 
 
 def prewait_ensure(gen, tokens, start_pos):

@@ -25,6 +25,7 @@ import time
 import torch
 from ttnn.experimental.moe_compute_utils import auto_output_width_shard_dim
 
+import models.demos.blackhole.deepseek_v41_flash.tt.hostloop as HLP
 import models.demos.blackhole.deepseek_v41_flash.tt.hostloop_tl as HTL
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
@@ -621,14 +622,18 @@ class SpecRunner:
         if HTL.ON:
             HTL.mark("ev")
         U, rows = self.U, self.rows
-        v = torch.cat([h.to_torch().reshape(1, -1) for h in hs2]).long()
-        d = v[:, : BLOCK * U].reshape(rows, BLOCK, U).permute(0, 2, 1).reshape(self.B, BLOCK)
-        rest = v[:, BLOCK * U :]
-        self.conf = (
-            rest.reshape(rows, BLOCK, U).permute(0, 2, 1).reshape(self.B, BLOCK).float() / 65535.0
-            if rest.shape[1] == BLOCK * U
-            else None
-        )
+        pt = HLP.parse_tail(hs2, rows, U, self.B, BLOCK) if HLP.on("PARSE") else None
+        if pt is not None:
+            d, self.conf = pt
+        else:
+            v = torch.cat([h.to_torch().reshape(1, -1) for h in hs2]).long()
+            d = v[:, : BLOCK * U].reshape(rows, BLOCK, U).permute(0, 2, 1).reshape(self.B, BLOCK)
+            rest = v[:, BLOCK * U :]
+            self.conf = (
+                rest.reshape(rows, BLOCK, U).permute(0, 2, 1).reshape(self.B, BLOCK).float() / 65535.0
+                if rest.shape[1] == BLOCK * U
+                else None
+            )
         if SPEC2_DUMP:
             self._spec2_draft(d, "s2_d_b")
         return d
