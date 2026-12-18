@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: Apache-2.0
+// M-core reader (NCRISC, NOC0): streams this core's weight columns for the whole layer into the ring CB_W, never
+// waiting on anything but ring space, so weights prefetch through every dependency stall of the layer. Also loads the
+// small per-layer inputs (norm weight vectors, ones tile, optional x / attn from DRAM for tests and layer 0).
+#include "api/dataflow/dataflow_api.h"
+#include "m_common.hpp"
+
+using namespace g4;
+
+constexpr uint32_t RING = get_named_compile_time_arg_val("ring_tiles");
+constexpr uint32_t WTB = get_named_compile_time_arg_val("w_tile_bytes");
+constexpr uint32_t ATB = get_named_compile_time_arg_val("act_tile_bytes");
+constexpr uint32_t X_FROM_DRAM = get_named_compile_time_arg_val("x_from_dram");
+constexpr uint32_t ATTN_FROM_DRAM = get_named_compile_time_arg_val("attn_from_dram");
+constexpr uint32_t LMHEAD = get_named_compile_time_arg_val("lmhead");
+constexpr uint32_t MAX_IF = 4;  // groups in flight
+
+struct Ring {
+    uint32_t pos = 0;      // ring position (tiles) of the next group's first tile
+    uint32_t pending = 0;  // tiles reserved and in flight, not yet pushed
+    uint32_t q_tiles[MAX_IF];
+    uint32_t q_trid[MAX_IF];
+    uint32_t q_head = 0, q_n = 0;
+    uint32_t next_trid = 1;
+    uint32_t base = 0;  // L1 address of ring tile 0
+
+    void pop_oldest() {
+        noc_async_read_barrier_with_trid(q_trid[q_head]);
+        cb_push_back(CB_W, q_tiles[q_head]);
+        pending -= q_tiles[q_head];
+        q_head = (q_head + 1) % MAX_IF;
+        q_n--;
+    }
+    void drain() {
+        while (q_n) {
+            pop_oldest();
+        }
+    }
+    // Returns the L1 address of a fresh group of g tiles; the caller issues reads with trid() then commit().
+    uint32_t begin(uint32_t g) {
+        if (pos + g > RING) {
+            drain();
+            uint32_t skip = RING - pos;
+            cb_reserve_back(CB_W, skip);
+            cb_push_back(CB_W, skip);
+            pos = 0;
+        }
+        if (q_n == MAX_IF) {
+            pop_oldest();
+        }
+        cb_reserve_back(CB_W, pending + g);
+        uint32_t addr = base + pos * WTB;
+        noc_async_read_set_trid(next_trid);
+        return addr;
+    }
+    uint32_t trid() const { return next_trid; }
+    void commit(uint32_t g) {
+        uint32_t slot = (q_head + q_n) % MAX_IF;
+        q_tiles[slot] = g;
+        q_trid[slot] = next_trid;
+        q_n++;
+        pending += g;
+        pos += g;
+        if (pos == RING) {
+            pos = 0;
+        }
+        next_trid = next_trid == 15 ? 1 : next_trid + 1;
+    }
+};
+
+static void stream_segment(Ring& ring, const Seg& s, uint32_t bank) {
+    const uint32_t per_bank = s.nt / 8;
+    const uint32_t nblocks = (s.ncols + s.ct - 1) / s.ct;
+    const uint64_t bank_base = get_noc_addr_from_bank_id<true>(bank, 0);
+    for (uint32_t blk = 0; blk < nblocks; ++blk) {
+        const uint32_t c0 = blk * s.ct;
+        const uint32_t w = (s.ncols - c0) < s.ct ? (s.ncols - c0) : s.ct;
+        const uint32_t tpr = s.kind == 1 ? 2 * w : w;
+        const uint32_t rpg = rows_per_group(tpr);
+        const uint32_t g = tpr * rpg;
+        const uint32_t run_bytes = w * WTB;
+        noc_async_read_one_packet_set_state<true>(bank_base, run_bytes, 0);
+        for (uint32_t k0 = 0; k0 < s.kt; k0 += rpg) {
+            uint32_t l1 = ring.begin(g);
+            const uint32_t t = ring.trid();
+            for (uint32_t r = 0; r < rpg; ++r) {
+                const uint32_t k = k0 + r;
+                const uint32_t off = (k * per_bank + s.j0 + c0) * WTB;
+                noc_async_read_one_packet_with_state_with_trid((uint32_t)bank_base, s.addr_a + off, l1, t);
+                l1 += run_bytes;
+                if (s.kind == 1) {
+                    noc_async_read_one_packet_with_state_with_trid((uint32_t)bank_base, s.addr_b + off, l1, t);
+                    l1 += run_bytes;
+                }
+            }
+            ring.commit(g);
+        }
+    }
+}
+
+// Reads n tiles of an interleaved DRAM tensor (page size pb) at logical pages first + 8*i into cb.
+static void read_strided_tiles(uint32_t cb, uint32_t addr, uint32_t pb, uint32_t first, uint32_t n) {
+    const InterleavedAddrGen<true> gen = {.bank_base_address = addr, .page_size = pb};
+    cb_reserve_back(cb, n);
+    uint32_t l1 = get_write_ptr(cb);
+    for (uint32_t i = 0; i < n; ++i) {
+        noc_async_read(get_noc_addr(first + 8 * i, gen), l1, pb);
+        l1 += pb;
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb, n);
+}
+
+void kernel_main() {
+    uint32_t a = 0;
+    const uint32_t bank = get_arg_val<uint32_t>(a++);
+    const uint32_t half = get_arg_val<uint32_t>(a++);
+    const uint32_t ones_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t wv_addr = get_arg_val<uint32_t>(a++);  // [16 rows, 2*3840] post_attn | post_ff, tiles [TH,32]
+    const uint32_t x_addr = get_arg_val<uint32_t>(a++);   // x_from_dram: [TH, 3840] bf16 tiles
+    const uint32_t attn_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t n_attn = get_arg_val<uint32_t>(a++);
+    const uint32_t n_seg = get_arg_val<uint32_t>(a++);
+    Seg segs[8];
+    for (uint32_t i = 0; i < n_seg; ++i) {
+        uint32_t* p = reinterpret_cast<uint32_t*>(&segs[i]);
+        for (uint32_t j = 0; j < 8; ++j) {
+            p[j] = get_arg_val<uint32_t>(a++);
+        }
+    }
+    // first own logical hidden tile: n = bank + 8 * (half * NSL); own tiles n + 8i
+    const uint32_t first_hid = bank + 8 * (half * NSL);
+
+    if constexpr (!LMHEAD) {
+        // ones tile (32x32 bf16, 2048 B)
+        cb_reserve_back(CB_ONES, 1);
+        noc_async_read(get_noc_addr_from_bank_id<true>(0, ones_addr), get_write_ptr(CB_ONES), 2048);
+        noc_async_read_barrier();
+        cb_push_back(CB_ONES, 1);
+        // norm weight vectors: post_attn tiles at pages first_hid + 8i, post_ff at 120 + first_hid + 8i
+        read_strided_tiles(CB_WV, wv_addr, ATB, first_hid, NSL);
+        read_strided_tiles(CB_WV, wv_addr, ATB, 128 + first_hid, NSL);
+        if constexpr (X_FROM_DRAM) {
+            read_strided_tiles(CB_XIN, x_addr, ATB, first_hid, NSL);
+        } else {
+            cb_reserve_back(CB_XIN, NSL);  // residual already in the persistent buffer
+            cb_push_back(CB_XIN, NSL);
+        }
+    }
+
+    Ring ring;
+    ring.base = get_write_ptr(CB_W);
+    for (uint32_t i = 0; i < n_seg; ++i) {
+        if constexpr (ATTN_FROM_DRAM) {
+            // the attention output of a test comes from DRAM, loaded right before the O segment (index n_seg-3)
+            if (!LMHEAD && i == n_seg - 3) {
+                const InterleavedAddrGen<true> gen = {.bank_base_address = attn_addr, .page_size = ATB};
+                cb_reserve_back(CB_ATTN, n_attn);
+                uint32_t l1 = get_write_ptr(CB_ATTN);
+                for (uint32_t t = 0; t < n_attn; ++t) {
+                    noc_async_read(get_noc_addr(t, gen), l1, ATB);
+                    l1 += ATB;
+                }
+                noc_async_read_barrier();
+                cb_push_back(CB_ATTN, n_attn);
+            }
+        }
+        stream_segment(ring, segs[i], bank);
+    }
+    ring.drain();
+}

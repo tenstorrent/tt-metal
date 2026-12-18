@@ -1,0 +1,304 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Host builder of the fused decode-layer program (M-core part; the attention stage comes from tt/attn_stage.py).
+
+See doc/DECODE_DESIGN.md. Activations are [TH=16 rows (users), cols] in [16,32] bf16 tiles.
+"""
+import os
+import struct
+from dataclasses import dataclass
+
+import torch
+
+import ttnn
+
+from .cores import m_cores
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+KDIR = os.path.join(os.path.dirname(HERE), "kernels")
+
+TH = 16
+ACT_TILE = ttnn.Tile([TH, 32])
+ATB = TH * 32 * 2  # bf16 activation tile bytes
+PTB = TH * 32 * 4  # fp32 partial tile bytes
+NSL = 8
+ACT_SL = 30
+N_OWNERS = 16
+WTILE_BYTES = {ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576, ttnn.bfloat16: 2048}
+
+# CB ids (kernels/m_common.hpp)
+CB_IN, CB_W, CB_ATTN, CB_ACT, CB_QKV, CB_SL, CB_X, CB_H, CB_SQ, CB_PART = range(10)
+CB_PA, CB_PB = 10, 11
+CB_S, CB_ONES, CB_WV, CB_XS, CB_ACTS, CB_LOG, CB_XIN = range(15, 22)
+SEM_IDS_M = [0, 1, 2, 3, 4, 5, 6, 7, 24, 25]
+
+
+def f32_bits(x):
+    return struct.unpack("<I", struct.pack("<f", float(x)))[0]
+
+
+def l1_sharded(dev, cores, shard_hw, dtype=ttnn.bfloat16, tile=ACT_TILE):
+    """Zeroed L1 height-sharded tensor, one [shard_h, shard_w] shard per core (same address on every core)."""
+    h, w = shard_hw
+    mc = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores]), [h, w], ttnn.ShardOrientation.ROW_MAJOR
+        ),
+    )
+    t = torch.zeros(h * len(cores), w)
+    return ttnn.from_torch(t, dtype=dtype, layout=ttnn.TILE_LAYOUT, tile=tile, device=dev, memory_config=mc)
+
+
+@dataclass
+class MBuffers:
+    """Persistent L1 buffers of the M cores (shared by all layer programs and the LM head program)."""
+
+    xn: ttnn.Tensor  # 16 owners x 8 tiles, owner-major
+    big: ttnn.Tensor  # attention output (<=256 tiles) / act (480 tiles)
+    x: ttnn.Tensor  # residual slice, 8 tiles
+
+    @classmethod
+    def create(cls, dev):
+        cores = m_cores(dev)
+        return cls(
+            xn=l1_sharded(dev, cores, (TH, N_OWNERS * NSL * 32)),
+            big=l1_sharded(dev, cores, (TH, N_OWNERS * ACT_SL * 32)),
+            x=l1_sharded(dev, cores, (TH, NSL * 32)),
+        )
+
+
+def cbd(idx, cores_crs, ntiles, dtype=ttnn.bfloat16, tile=ACT_TILE, tensor=None, page=None):
+    page = page or (
+        WTILE_BYTES[dtype]
+        if tile.tile_shape[0] == 32
+        else tile.tile_shape[0] * 32 * {ttnn.bfloat16: 2, ttnn.float32: 4}[dtype]
+    )
+    fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=page, tile=ttnn.TileDescriptor(tile))
+    if tensor is not None:
+        d = ttnn.cb_descriptor_from_sharded_tensor(idx, tensor)
+        d.total_size = ntiles * page
+        d.format_descriptors = [fmt]
+        return d
+    return ttnn.CBDescriptor(total_size=ntiles * page, core_ranges=cores_crs, format_descriptors=[fmt])
+
+
+def seg(kind, a, b, nt, kt, j0, ncols, ct):
+    return [kind, a, b, nt, kt, j0, ncols, ct]
+
+
+class DecodeLayerM:
+    """Builds the M-core kernels of one layer program (or the LM head program)."""
+
+    def __init__(self, dev, cfg, bufs: MBuffers, ring_tiles=None):
+        self.dev = dev
+        self.cfg = cfg
+        self.bufs = bufs
+        self.cores = m_cores(dev)
+        self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in self.cores])
+        self.xy = []
+        for c in self.cores:
+            v = dev.worker_core_from_logical_core(c)
+            self.xy.append((v.x << 16) | v.y)
+        self.ring_tiles = ring_tiles or int(os.environ.get("GEMMA4_RING_TILES", "432"))
+        # constant tiles in DRAM
+        self.ones = ttnn.from_torch(torch.ones(32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
+
+    def wv_tensor(self, w_post_attn, w_post_ff):
+        """[TH, 256*32]: tiles 0..119 post_attn (all rows equal), 128..247 post_ff."""
+        t = torch.zeros(TH, 256 * 32)
+        t[:, :3840] = w_post_attn[None, :]
+        t[:, 128 * 32 : 128 * 32 + 3840] = w_post_ff[None, :]
+        return ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, tile=ACT_TILE, device=self.dev)
+
+    def segments(self, L, full, half):
+        q_nt = 256 if full else 128
+        k_nt = 16 if full else 64
+        segs = []
+        segs.append(seg(0, L["wq"].buffer_address(), 0, q_nt, 120, half * q_nt // 16, q_nt // 16, 8))
+        segs.append(seg(0, L["wk"].buffer_address(), 0, k_nt, 120, half * k_nt // 16, k_nt // 16, 8))
+        if not full:
+            segs.append(seg(0, L["wv"].buffer_address(), 0, k_nt, 120, half * k_nt // 16, k_nt // 16, 8))
+        n_attn = (8192 if full else 4096) // 32
+        nsl = NSL if half == 0 else 7  # 15 hidden tiles per bank: halves 8 + 7
+        segs.append(seg(0, L["wo"].buffer_address(), 0, 120, n_attn, half * NSL, nsl, 8))
+        segs.append(seg(1, L["wg"].buffer_address(), L["wu"].buffer_address(), 480, 120, half * ACT_SL, ACT_SL, 4))
+        segs.append(seg(0, L["wd"].buffer_address(), 0, 120, 480, half * NSL, nsl, 8))
+        return segs, n_attn
+
+    def qkv_pages(self, full, bank, half):
+        """Logical output columns (debug DRAM pages) of the q/k/v tiles in compute output order."""
+        q_nt = 256 if full else 128
+        k_nt = 16 if full else 64
+        out = []
+        base = 0
+        for nt in [q_nt, k_nt] if full else [q_nt, k_nt, k_nt]:
+            j0, nc = half * nt // 16, nt // 16
+            out += [base + bank + 8 * (j0 + c) for c in range(nc)]
+            base += nt
+        return out
+
+    def build(
+        self,
+        L,
+        layer_idx,
+        wv,
+        x_from_dram=False,
+        x_dram=None,
+        attn_from_dram=False,
+        attn_dram=None,
+        qkv_out=1,
+        qkv_table=None,
+        dbg=None,
+        x_dbg=False,
+        attn_units=0,
+        qkv_cols=0,
+        fidelity=ttnn.MathFidelity.HiFi2,
+    ):
+        """Returns (kernels, cbs, semaphores) for the M cores of one layer."""
+        full = self.cfg.is_full(layer_idx)
+        wdt = L["wq"].dtype
+        named = [
+            ("ring_tiles", self.ring_tiles),
+            ("w_tile_bytes", WTILE_BYTES[wdt]),
+            ("act_tile_bytes", ATB),
+            ("part_tile_bytes", PTB),
+            ("x_from_dram", int(x_from_dram)),
+            ("attn_from_dram", int(attn_from_dram)),
+            ("lmhead", 0),
+            ("qkv_out", qkv_out),
+            ("x_dbg", int(x_dbg)),
+        ]
+        rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        scalar = f32_bits(L["scalar"])
+        for o, c in enumerate(self.cores):
+            bank, half = o // 2, o % 2
+            segs, n_attn = self.segments(L, full, half)
+            flat = [v for s in segs for v in s]
+            rd[c.x][c.y] = [
+                bank,
+                half,
+                self.ones.buffer_address(),
+                wv.buffer_address(),
+                x_dram.buffer_address() if x_dram is not None else 0,
+                attn_dram.buffer_address() if attn_dram is not None else 0,
+                n_attn,
+                len(segs),
+            ] + flat
+            cp[c.x][c.y] = [8 if half == 0 else 7, n_attn, scalar, len(segs)] + flat
+            if qkv_out == 2:
+                pages = self.qkv_pages(full, bank, half)
+                tbl = [v for p in pages for v in (p, 0)]
+            elif qkv_out == 1:
+                tbl = [v for e in qkv_table[o] for v in e]
+            else:
+                tbl = []
+            n_out = len(tbl) // 2
+            if x_dbg:
+                tbl = tbl + [qkv_cols // 32 + bank + 8 * (half * NSL)]
+            wr[c.x][c.y] = (
+                [o]
+                + self.xy
+                + [
+                    self.bufs.xn.buffer_address(),
+                    self.bufs.big.buffer_address(),
+                    self.bufs.x.buffer_address(),
+                    n_attn,
+                    attn_units,
+                    dbg.buffer_address() if dbg is not None else 0,
+                    n_out,
+                ]
+                + tbl
+            )
+        return self._program(named, rd, wr, cp, n_attn, wdt, fidelity)
+
+    def build_lmhead(self, lm_head, logits, fidelity=ttnn.MathFidelity.HiFi2):
+        named = [
+            ("ring_tiles", self.ring_tiles),
+            ("w_tile_bytes", WTILE_BYTES[lm_head.dtype]),
+            ("act_tile_bytes", ATB),
+            ("part_tile_bytes", PTB),
+            ("x_from_dram", 0),
+            ("attn_from_dram", 0),
+            ("lmhead", 1),
+            ("qkv_out", 0),
+            ("x_dbg", 0),
+        ]
+        rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        nt = lm_head.shape[-1] // 32
+        per = nt // 16
+        for o, c in enumerate(self.cores):
+            bank, half = o // 2, o % 2
+            s = seg(0, lm_head.buffer_address(), 0, nt, 120, half * per, per, 8)
+            rd[c.x][c.y] = [bank, half, 0, 0, 0, 0, 0, 1] + s
+            cp[c.x][c.y] = [8, 0, 0, 1] + s
+            pages = [bank + 8 * (half * per + j) for j in range(per)]
+            wr[c.x][c.y] = (
+                [o] + self.xy + [self.bufs.xn.buffer_address(), 0, 0, 0, 0, logits.buffer_address(), per] + pages
+            )
+        return self._program(named, rd, wr, cp, 0, lm_head.dtype, fidelity, lmhead=True)
+
+    def _program(self, named, rd, wr, cp, n_attn, wdt, fidelity, lmhead=False):
+        crs = self.crs
+        src = lambda n: os.path.join(KDIR, n)
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=src("m_reader.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=crs,
+                named_compile_time_args=named,
+                runtime_args=rd,
+                config=ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0
+                ),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=src("m_writer.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=crs,
+                named_compile_time_args=named,
+                runtime_args=wr,
+                config=ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1
+                ),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=src("m_compute.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=crs,
+                named_compile_time_args=named,
+                runtime_args=cp,
+                config=ttnn.ComputeConfigDescriptor(
+                    math_fidelity=fidelity, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
+                ),
+            ),
+        ]
+        T32 = ttnn.Tile([32, 32])
+        b = self.bufs
+        cbs = [
+            cbd(CB_IN, crs, N_OWNERS * NSL, tensor=b.xn),
+            cbd(CB_W, crs, self.ring_tiles, dtype=wdt, tile=T32),
+        ]
+        if lmhead:
+            cbs.append(cbd(CB_LOG, crs, 8))
+        else:
+            cbs += [
+                cbd(CB_ATTN, crs, n_attn, tensor=b.big),
+                cbd(CB_ACT, crs, N_OWNERS * ACT_SL, tensor=b.big),
+                cbd(CB_QKV, crs, 16),
+                cbd(CB_SL, crs, NSL),
+                cbd(CB_X, crs, NSL, tensor=b.x),
+                cbd(CB_H, crs, NSL),
+                cbd(CB_SQ, crs, NSL),
+                cbd(CB_PART, crs, 1, dtype=ttnn.float32),
+                cbd(CB_PA, crs, N_OWNERS, dtype=ttnn.float32),
+                cbd(CB_PB, crs, N_OWNERS, dtype=ttnn.float32),
+                cbd(CB_XIN, crs, NSL, tensor=b.x),
+                cbd(CB_S, crs, 1, dtype=ttnn.float32),
+                cbd(CB_ONES, crs, 1, tile=T32, page=2048),
+                cbd(CB_WV, crs, 2 * NSL),
+                cbd(CB_XS, crs, NSL),
+                cbd(CB_ACTS, crs, ACT_SL),
+            ]
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=crs, initial_value=0) for i in SEM_IDS_M]
+        return kernels, cbs, sems

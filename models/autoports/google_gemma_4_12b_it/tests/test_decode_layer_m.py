@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: Apache-2.0
+"""M-core engine of the fused decode layer vs an fp32 host reference on the real layer weights.
+
+Attention output and x come from DRAM (random); checks q/k/v, x_next and xn_next. Run through scripts/devjob.sh.
+  python -m models.autoports.google_gemma_4_12b_it.tests.test_decode_layer_m --layers 0 5
+"""
+import argparse
+import time
+
+import torch
+
+import ttnn
+
+from ..tt.decode_layer import ACT_TILE, NSL, TH, DecodeLayerM, MBuffers
+from ..tt.weights import Checkpoint, Gemma4Config, Gemma4Weights, layer_host_weights
+
+
+def pcc(a, b):
+    a, b = a.flatten().double(), b.flatten().double()
+    return torch.corrcoef(torch.stack([a, b]))[0, 1].item()
+
+
+def rms(x, eps):
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+
+
+def unpermute_hidden(xn_owner_major):
+    """[TH, 16*8*32] owner-major -> [TH, 3840] logical."""
+    out = torch.zeros(TH, 3840)
+    for n in range(120):
+        b, jj = n % 8, n // 8
+        h = 1 if jj >= NSL else 0
+        slot = (2 * b + h) * NSL + (jj - h * NSL)
+        out[:, n * 32 : (n + 1) * 32] = xn_owner_major[:, slot * 32 : (slot + 1) * 32]
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--layers", type=int, nargs="+", default=[0, 5])
+    ap.add_argument("--iters", type=int, default=20)
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args()
+    torch.manual_seed(args.seed)
+    cfg = Gemma4Config.from_snapshot()
+    dev = ttnn.open_device(device_id=0)
+    try:
+        W = Gemma4Weights(dev, cfg, n_layers=max(args.layers) + 1, load_lm_head=False)
+        ck = Checkpoint()
+        bufs = MBuffers.create(dev)
+        eng = DecodeLayerM(dev, cfg, bufs)
+        ok = True
+        for li in args.layers:
+            L = W.layers[li]
+            hw = layer_host_weights(ck, cfg, li)
+            full = cfg.is_full(li)
+            n_attn_cols = 8192 if full else 4096
+            x = torch.randn(TH, 3840) * 3.0
+            attn = torch.randn(TH, n_attn_cols)
+            # device inputs (bf16-rounded, so the reference uses the same inputs)
+            x = x.bfloat16().float()
+            attn = attn.bfloat16().float()
+            tt = lambda t: ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, tile=ACT_TILE, device=dev)
+            x_d, attn_d = tt(x), tt(attn)
+            wv = eng.wv_tensor(L["post_attn"], L["post_ff"])
+            qkv_cols = (8192 + 512) if full else (4096 + 2048 + 2048)
+            dbg = tt(torch.zeros(TH, qkv_cols + 128 * 32))
+            kern, cbs, sems = eng.build(
+                L,
+                li,
+                wv,
+                x_from_dram=True,
+                x_dram=x_d,
+                attn_from_dram=True,
+                attn_dram=attn_d,
+                qkv_out=2,
+                dbg=dbg,
+                x_dbg=True,
+                qkv_cols=qkv_cols,
+            )
+            pd = ttnn.ProgramDescriptor(kernels=kern, cbs=cbs, semaphores=sems)
+            t0 = time.time()
+            ttnn.generic_op([x_d, dbg], pd)
+            ttnn.synchronize_device(dev)
+            print(f"layer {li}: first run (incl. compile) {time.time() - t0:.1f}s", flush=True)
+
+            # reference (fp32, folded weights; eps from config)
+            eps = cfg.eps
+            xn = rms(x, eps)
+            q, k = xn @ hw["wq"], xn @ hw["wk"]
+            v = xn @ hw["wv"] if not full else None
+            o = attn @ hw["wo"]
+            h = x + rms(o, eps) * hw["post_attn"]
+            hn = rms(h, eps)
+            act = torch.nn.functional.gelu(hn @ hw["wg"], approximate="tanh") * (hn @ hw["wu"])
+            y = act @ hw["wd"]
+            xnext = (h + rms(y, eps) * hw["post_ff"]) * hw["scalar"]
+            xn_next = rms(xnext, eps)
+
+            d = ttnn.to_torch(dbg).float()
+            res = {}
+            res["q"] = pcc(d[:, : q.shape[1]], q)
+            res["k"] = pcc(d[:, q.shape[1] : q.shape[1] + k.shape[1]], k)
+            if v is not None:
+                res["v"] = pcc(d[:, q.shape[1] + k.shape[1] : qkv_cols], v)
+            xd = d[:, qkv_cols : qkv_cols + 3840]
+            res["x_next"] = pcc(xd, xnext)
+            xb = ttnn.to_torch(bufs.xn).float()[:TH]
+            xnd = unpermute_hidden(xb)
+            res["xn_next"] = pcc(xnd, xn_next)
+            rel = (xd - xnext).abs().max() / xnext.abs().max()
+            print(
+                f"layer {li} ({'full' if full else 'sliding'}): "
+                + " ".join(f"{k}={v:.5f}" for k, v in res.items())
+                + f" x_next max-rel={rel:.4f}",
+                flush=True,
+            )
+            if min(res.values()) < 0.999:
+                ok = False
+                # per-stage localisation
+                print("  q rows pcc:", [round(pcc(d[r, : q.shape[1]], q[r]), 4) for r in range(4)])
+            # timing (no trace; includes enqueue)
+            for _ in range(3):
+                ttnn.generic_op([x_d, dbg], pd)
+            ttnn.synchronize_device(dev)
+            t0 = time.time()
+            for _ in range(args.iters):
+                ttnn.generic_op([x_d, dbg], pd)
+            ttnn.synchronize_device(dev)
+            dt = (time.time() - t0) / args.iters
+            nbytes = sum(hw[k].numel() for k in ("wq", "wk", "wv", "wo", "wg", "wu", "wd") if k in hw) * 1.0625
+            print(
+                f"layer {li}: {dt * 1e6:.0f} us/run (untraced), weights {nbytes / 1e6:.1f} MB -> {nbytes / dt / 1e9:.0f} GB/s",
+                flush=True,
+            )
+        print("PASS" if ok else "FAIL")
+    finally:
+        ttnn.close_device(dev)
+
+
+if __name__ == "__main__":
+    main()

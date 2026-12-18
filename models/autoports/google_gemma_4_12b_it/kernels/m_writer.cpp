@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: Apache-2.0
+// M-core writer (BRISC): all NoC sends of the M cores (q/k/v tiles to the attention cores, all-gathers between the
+// 16 owners) and the semaphore waits that release compute on remotely filled CBs.
+#include "api/dataflow/dataflow_api.h"
+#include "m_common.hpp"
+
+using namespace g4;
+
+constexpr uint32_t ATB = get_named_compile_time_arg_val("act_tile_bytes");
+constexpr uint32_t PTB = get_named_compile_time_arg_val("part_tile_bytes");
+constexpr uint32_t X_FROM_DRAM = get_named_compile_time_arg_val("x_from_dram");
+constexpr uint32_t ATTN_FROM_DRAM = get_named_compile_time_arg_val("attn_from_dram");
+constexpr uint32_t LMHEAD = get_named_compile_time_arg_val("lmhead");
+constexpr uint32_t QKV_OUT = get_named_compile_time_arg_val("qkv_out");  // 0 none, 1 to attention cores, 2 to DRAM
+constexpr uint32_t X_DBG = get_named_compile_time_arg_val("x_dbg");
+
+static uint32_t own;
+static uint32_t owner_xy[N_OWNERS];
+
+ALWI uint64_t owner_addr(uint32_t o, uint32_t addr) {
+    return get_noc_addr(owner_xy[o] >> 16, owner_xy[o] & 0xFFFF, addr);
+}
+
+// Send `bytes` at local l1 to the same-offset slot of every owner, then increment `sem` on every owner.
+static void all_gather(uint32_t l1, uint32_t dst_base, uint32_t bytes, uint32_t sem_id) {
+    const uint32_t dst = dst_base + own * bytes;
+    for (uint32_t o = 0; o < N_OWNERS; ++o) {
+        noc_async_write(l1, owner_addr(o, dst), bytes);
+    }
+    noc_async_write_barrier();
+    const uint32_t sem = get_semaphore(sem_id);
+    for (uint32_t o = 0; o < N_OWNERS; ++o) {
+        noc_semaphore_inc(owner_addr(o, sem), 1);
+    }
+}
+
+static void wait_sem(uint32_t sem_id, uint32_t count) {
+    volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_id));
+    noc_semaphore_wait_min(s, count);
+}
+
+// own partial (CB_PART) -> parts CB of every owner; then make the gathered parts visible to compute
+static void gather_partial(uint32_t parts_cb, uint32_t sem_id) {
+    const uint32_t base = get_write_ptr(parts_cb);  // same layout on every M core
+    cb_wait_front(CB_PART, 1);
+    all_gather(get_read_ptr(CB_PART), base, PTB, sem_id);
+    cb_pop_front(CB_PART, 1);
+    wait_sem(sem_id, N_OWNERS);
+    cb_reserve_back(parts_cb, N_OWNERS);
+    cb_push_back(parts_cb, N_OWNERS);
+}
+
+// own slice (src_cb, n tiles) -> owner-major buffer dst_base on every owner
+static void gather_slice(uint32_t src_cb, uint32_t n, uint32_t dst_base, uint32_t sem_id) {
+    cb_wait_front(src_cb, n);
+    all_gather(get_read_ptr(src_cb), dst_base, n * ATB, sem_id);
+    cb_pop_front(src_cb, n);
+    wait_sem(sem_id, N_OWNERS);
+}
+
+void kernel_main() {
+    uint32_t a = 0;
+    own = get_arg_val<uint32_t>(a++);
+    for (uint32_t o = 0; o < N_OWNERS; ++o) {
+        owner_xy[o] = get_arg_val<uint32_t>(a++);
+    }
+    const uint32_t in_base = get_arg_val<uint32_t>(a++);   // CB_IN backing tensor address (owner-major xn/hn)
+    const uint32_t act_base = get_arg_val<uint32_t>(a++);  // CB_ACT / CB_ATTN backing tensor address
+    const uint32_t x_base = get_arg_val<uint32_t>(a++);    // CB_X backing tensor address
+    const uint32_t n_attn = get_arg_val<uint32_t>(a++);
+    const uint32_t attn_units = get_arg_val<uint32_t>(a++);
+    const uint32_t dbg_addr = get_arg_val<uint32_t>(a++);  // DRAM tensor for debug outputs (qkv / x / logits)
+    const uint32_t n_out = get_arg_val<uint32_t>(a++);     // number of qkv (or logit) tiles
+    const uint32_t tbl = a;                                // n_out entries: (noc_xy, l1 addr) or DRAM page
+
+    if constexpr (LMHEAD) {
+        cb_reserve_back(CB_IN, N_OWNERS * NSL);
+        cb_push_back(CB_IN, N_OWNERS * NSL);
+        const InterleavedAddrGen<true> gen = {.bank_base_address = dbg_addr, .page_size = ATB};
+        for (uint32_t i = 0; i < n_out; ++i) {
+            cb_wait_front(CB_LOG, 1);
+            noc_async_write(get_read_ptr(CB_LOG), get_noc_addr(get_arg_val<uint32_t>(tbl + i), gen), ATB);
+            noc_async_writes_flushed();
+            cb_pop_front(CB_LOG, 1);
+        }
+        noc_async_write_barrier();
+        return;
+    }
+
+    if constexpr (X_FROM_DRAM) {
+        gather_partial(CB_PA, SEM_P0);
+        gather_slice(CB_XS, NSL, in_base, SEM_XN0);
+    }
+    cb_reserve_back(CB_IN, N_OWNERS * NSL);
+    cb_push_back(CB_IN, N_OWNERS * NSL);
+
+    if constexpr (QKV_OUT == 1) {
+        const uint32_t sem = get_semaphore(8);
+        for (uint32_t i = 0; i < n_out; ++i) {
+            const uint32_t xy = get_arg_val<uint32_t>(tbl + 2 * i);
+            const uint32_t addr = get_arg_val<uint32_t>(tbl + 2 * i + 1);
+            cb_wait_front(CB_QKV, 1);
+            noc_async_write(get_read_ptr(CB_QKV), get_noc_addr(xy >> 16, xy & 0xFFFF, addr), ATB);
+            noc_async_write_barrier();
+            noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, sem), 1);
+            cb_pop_front(CB_QKV, 1);
+        }
+    } else if constexpr (QKV_OUT == 2) {
+        const InterleavedAddrGen<true> gen = {.bank_base_address = dbg_addr, .page_size = ATB};
+        for (uint32_t i = 0; i < n_out; ++i) {
+            cb_wait_front(CB_QKV, 1);
+            noc_async_write(get_read_ptr(CB_QKV), get_noc_addr(get_arg_val<uint32_t>(tbl + 2 * i), gen), ATB);
+            noc_async_write_barrier();
+            cb_pop_front(CB_QKV, 1);
+        }
+    }
+
+    if constexpr (!ATTN_FROM_DRAM) {
+        wait_sem(SEM_ATTN, attn_units);
+        cb_reserve_back(CB_ATTN, n_attn);
+        cb_push_back(CB_ATTN, n_attn);
+    }
+
+    gather_partial(CB_PB, SEM_PO);
+    gather_partial(CB_PA, SEM_PH);
+    gather_slice(CB_XS, NSL, in_base, SEM_XN);
+    cb_reserve_back(CB_IN, N_OWNERS * NSL);
+    cb_push_back(CB_IN, N_OWNERS * NSL);
+
+    gather_slice(CB_ACTS, ACT_SL, act_base, SEM_ACT);
+    cb_reserve_back(CB_ACT, N_OWNERS * ACT_SL);
+    cb_push_back(CB_ACT, N_OWNERS * ACT_SL);
+
+    gather_partial(CB_PB, SEM_PY);
+    gather_partial(CB_PA, SEM_PX);
+    gather_slice(CB_XS, NSL, in_base, SEM_XN2);
+
+    if constexpr (X_DBG) {
+        // own residual slice (x_next) -> DRAM debug tensor, logical pages bank + 8*(half*NSL + i)
+        const InterleavedAddrGen<true> gen = {.bank_base_address = dbg_addr, .page_size = ATB};
+        const uint32_t first = get_arg_val<uint32_t>(tbl + 2 * n_out);
+        for (uint32_t i = 0; i < NSL; ++i) {
+            noc_async_write(x_base + i * ATB, get_noc_addr(first + 8 * i, gen), ATB);
+        }
+        noc_async_write_barrier();
+    }
+}
