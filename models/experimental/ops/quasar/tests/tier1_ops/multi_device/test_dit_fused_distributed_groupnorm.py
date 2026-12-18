@@ -41,7 +41,7 @@ CASES = [
         "kwargs": {
             "num_groups": {"k": "lit", "v": 2},
             "epsilon": {"k": "lit", "v": 1e-05},
-            "cluster_axes": {"k": "lit", "v": [1]},
+            "cluster_axis": {"k": "lit", "v": 1},
             "topology": {"k": "lit", "v": "Linear"},
             "input_mask": {
                 "k": "t",
@@ -115,7 +115,7 @@ CASES = [
         "kwargs": {
             "num_groups": {"k": "lit", "v": 2},
             "epsilon": {"k": "lit", "v": 1e-05},
-            "cluster_axes": {"k": "lit", "v": [1]},
+            "cluster_axis": {"k": "lit", "v": 1},
             "topology": {"k": "lit", "v": "Linear"},
             "input_mask": {
                 "k": "t",

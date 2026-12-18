@@ -37,7 +37,7 @@ CASES = [
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
             {"k": "lit", "v": 2},
-            {"k": "lit", "v": [1]},
+            {"k": "lit", "v": 1},
             {"k": "lit", "v": "mesh_device"},
         ],
         "kwargs": {},
