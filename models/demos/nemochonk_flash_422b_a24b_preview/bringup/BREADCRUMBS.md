@@ -236,3 +236,14 @@
 - Boundary: `_RowBoundary` (ffn_norm full row in, column split [640, 1408] out). linear_moe shared_mlp uses the same branch.
 - Gate: pcc 0.99996, auto_margin_min 1.67, 10 ttnn ops, host FLOPs 0.
 - Re-run: `bfw job check --task C.dsa_moe.shared_mlp --gate-only`.
+
+## C.dsa_moe.ffn_residual (layer 3)
+
+- No new module: `tt/residual.py:TtWideWrite.__call__(h, u, u2=None)` takes an optional second sublayer output; with
+  it, u = bf16(fp32(routed_out) + fp32(shared_out)) on device (the reference's rounding), then the same per-stream
+  retention / write as attn_residual. The two-input path (dense ffn_residual, attn_residual) is unchanged.
+- Weights: `layers.<attn sublayer>.ffn_connection.writer.*` (an MoE layer's ffn_connection sits on the attention
+  sublayer, `_sublayer_prefix`). Boundary: `_MoeWriteBoundary` (residual + two column-split inputs). linear_moe
+  ffn_residual takes the same branch.
+- Gate: pcc 0.9999959, auto_margin_min 2.00, 20 ttnn ops, host FLOPs 0.
+- Re-run: `bfw job check --task C.dsa_moe.ffn_residual --gate-only`.

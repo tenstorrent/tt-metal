@@ -69,6 +69,27 @@ class _WriteBoundary:
         return host
 
 
+class _MoeWriteBoundary:
+    """fn(dctx, h, r, s) for an MoE layer's ffn_residual: reference [T * S, H], routed_out and shared_out [T, H] ->
+    device (the two column split) -> module -> [T * S, H]."""
+
+    def __init__(self, mesh, module, streams: int):
+        self.mesh, self.module, self.streams = mesh, module, streams
+
+    def __call__(self, dctx, h, r, s):
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt import layout
+
+        hd = layout.residual_to_device(self.mesh, h, dctx.start, self.streams)
+        rd = layout.col_split_to_device(self.mesh, r, dctx.start)
+        sd = layout.col_split_to_device(self.mesh, s, dctx.start)
+        out = self.module(hd, rd, sd)
+        for t in (hd, rd, sd):
+            ttnn_free(t)
+        host = layout.residual_to_host(self.mesh, out, dctx.start, self.streams)
+        ttnn_free(out)
+        return host
+
+
 class _RowBoundary:
     """fn(dctx, x) for a stateless step on a norm output: the reference [T, H] full row -> device -> module -> its
     column-split [T, H] output in chunk order."""
@@ -229,12 +250,14 @@ def device_component(mesh, spec, layer, step):
 
         ck = _checkpoint(spec)
         which, conn = _WRITES[step]
-        if step == "ffn_residual" and ck.config["ffn_layer_types"][layer] != "dense":
-            raise NotImplementedError(f"implement stage: no device module for the MoE {step} yet")
+        moe = step == "ffn_residual" and ck.config["ffn_layer_types"][layer] == "moe"
+        assert step != "ffn_residual" or moe or ck.config["ffn_layer_types"][layer] == "dense", f"layer {layer}: no FFN"
         p = _sublayer_prefix(ck.config, layer, which) + conn + ".writer."
         mod = TtWideWrite(
             mesh, ck[p + "write_logit"], ck[p + "discount.retention_logit"], ck.config["wide_residual_max_forget"]
         )
+        if moe:
+            return _MoeWriteBoundary(mesh, mod, ck.config["num_residual_streams"])
         return _WriteBoundary(mesh, mod, ck.config["num_residual_streams"])
     if step in _READS:
         from models.demos.nemochonk_flash_422b_a24b_preview.tt.norm import TtWideRead
