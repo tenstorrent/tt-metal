@@ -1,0 +1,79 @@
+{
+ "summary": {
+  "mode": "nominp",
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.0
+  },
+  "seconds": 4.6,
+  "stats_delta": {
+   "decode_steps": 272,
+   "host_sampled": 272,
+   "device_sampled": 0,
+   "device_grammar_steps": 0,
+   "prefill_sampled_steps": 14,
+   "prefill_host": 14,
+   "prefill_device": 0,
+   "prefill_device_grammar": 0,
+   "minp_unbounded_draws": 0,
+   "minp_bound_may_bite": 0
+  },
+  "decode_host_share": 1.0,
+  "prefill_host_share": 1.0,
+  "repeat_identical": false
+ },
+ "outputs": {
+  "think_high": {
+   "content": "\u0b3f\u0b28\u0d4d\u0d28 \u051e\u0b4d\u0b1a.",
+   "reasoning": "Stub\u05d5\u05deServiceATEG",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 12
+  },
+  "think_low": {
+   "content": " Delta quick \uc120 loro",
+   "reasoning": " \u06a9\u0648\u0644 conservation step --",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 11
+  },
+  "system": {
+   "content": "\":/stable\u06d5\u0645\u06d5\u063317 times\u58d5\u0d4d\u0d38?",
+   "reasoning": "\u05e7\u05e8 \u0cae\u0cbe\u0c82\u0ead\u0e87 f",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 15
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": " \u0d26 \u614d\uabe5\uabc1\ufe0f",
+   "tool_calls": [
+    [
+     "get_weather",
+     "{\" \u0d85\u0dad\u0dca\": \" \u05d3\u05d1\u05e8ub Azure\u062f\u0629\u0435\u0440\u0448 edges\u0a40\u0a21 Al circulation\u0b4d\u0b5fvoegd valve_slack hai \u043e\u0445 \u0644\u067e etishhire\u0430\u0446\u0438\u0439Interface\u0639\u0644 energy\u0561\u057e\u0578\u0580\u0567\u5236ivate\u093f\u092e Sur\u00e5\u00ed\u00e8\u00ff run \u049b\u044b\u0437\u043c\u0435\u0442 \u05d4\u05d3voud\"  \n  \n\t\t \n\n\n\n\n                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     \n\n  \n\t\t\t\n\t\t\t\t\t\t\n\t                              \t                                \t\t\t                               \t\t                                                \t\t\t\t}"
+    ]
+   ],
+   "finish": "tool_calls",
+   "usage": 68
+  },
+  "tool_result": {
+   "content": " Word in Paris Kids",
+   "reasoning": "Stubront \u10d9\u10dd\u10db B\u00e1s",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 11
+  },
+  "stream": {
+   "content": "ittedRegistry \u603b",
+   "reasoning": "Stub reasoning(const[Y"
+  },
+  "long_prompt": {
+   "content": "SumHaveise\u05e9\u05d1 word0Lat \ud14c(',2abi3 word\u0633\u0646 \u0633\u0628\u7236 word\u5728 word \u0440\u0435\u0433\u0438\u043e\u043dalie\u0b6e word9 word10 word11 word \u0928\u093f\u0930\u094d\u0935 word13 word14",
+   "reasoning": "RA\u0a23\u0f7a\u0f42\u0f66esser",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 40
+  }
+ }
+}

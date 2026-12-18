@@ -14,7 +14,7 @@ What it "generates" (greedy, temperature 0), per request, decided when the final
 Distribution: the scripted token has logit STUB_GAP above 31 pseudo-random distractors (set STUB_GAP=40 for a
 near-deterministic stream at temperature 1; the default 7 gives ~93% on the script so sampling tests vary).
 Sampling on device is emulated on the CPU exactly as tt/generator.py + TTSampling do it (emulate_device_sample):
-vLLM grammar bitmask applied to the full logits (-inf), the best BOUND (64) candidates, min_p on the candidates relative
+vLLM grammar bitmask applied to the full logits (-inf), the best BOUND (32) candidates, min_p on the candidates relative
 to their max (after temperature), top-k (explicit <= 32; unset = all BOUND candidates), temperature, top-p, per-request seed + position. The device-grammar contract is
 implemented like the real adapter (deferred decode and deferred final-prefill sampling). Anything else (penalties,
 top_k > 32 or unset with temperature > 0, logit_bias, ...) arrives as host sampling and the stub returns logits.
@@ -73,7 +73,7 @@ def unpack_bitmask_row(words: torch.Tensor, vocab: int) -> torch.Tensor:
     return bits.reshape(-1)[:vocab].bool()
 
 
-BOUND = int(os.environ.get("STUB_SAMPLER_CANDIDATES", "64"))  # tt/generator.py SAMPLER_CANDIDATES
+BOUND = int(os.environ.get("STUB_SAMPLER_CANDIDATES", "32"))  # tt/generator.py SAMPLER_CANDIDATES
 
 
 def device_candidates(logits, temp, top_k, top_p, min_p=0.0, allowed=None, bound=None):

@@ -34,9 +34,11 @@ VOCAB = ckpt.VOCAB
 INTERIM = os.environ.get("NEMOCHONK_INTERIM_DECODE") == "1"
 SAMPLE_ROWS = 32
 DEVICE_GRAMMAR = os.environ.get("NEMOCHONK_DEVICE_GRAMMAR", "1") == "1"
-# Sampler candidates per vocab shard (TTSampling max_top_k, 32 or 64). Explicit top_k requests stay <= 32 (the adapter's
+# Sampler candidates per vocab shard (TTSampling max_top_k). Explicit top_k requests stay <= 32 (the adapter's
 # max_device_top_k); rows with top_k unset + min_p draw from the min_p survivors among the best SAMPLER_CANDIDATES tokens.
-SAMPLER_CANDIDATES = int(os.environ.get("NEMOCHONK_SAMPLER_CANDIDATES", "64"))
+# 64 (ttnn.sampling's 64-candidate variant) is experimental and NOT used: +35 us per sampler step, and its draws beyond
+# rank 32 do not match the host distribution (job bound64, serving/README.md "64 candidates").
+SAMPLER_CANDIDATES = int(os.environ.get("NEMOCHONK_SAMPLER_CANDIDATES", "32"))
 
 
 class QB2Sampling(TTSampling):

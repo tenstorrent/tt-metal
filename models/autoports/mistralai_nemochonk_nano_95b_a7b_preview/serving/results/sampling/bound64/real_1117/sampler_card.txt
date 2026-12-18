@@ -1,0 +1,63 @@
+ok   eager greedy masked=False: draws [123] == argmax 123
+ok   eager T=1.0 k=32 p=1.0 min_p=0.05 masked=False: draws within host support (3 tokens)
+ok   eager T=1.0 min_p=0.05 masked=False: frequencies vs host distribution, worst 1.01 sigma (n=192)
+ok   eager T=2.0 k=32 p=1.0 min_p=0.05 masked=False: draws within host support (6 tokens)
+ok   eager T=2.0 min_p=0.05 masked=False: frequencies vs host distribution, worst 2.13 sigma (n=192)
+ok   eager T=1.0 k=32 p=1.0 min_p=0.005 masked=False: draws within host support (6 tokens)
+ok   eager T=1.0 min_p=0.005 masked=False: frequencies vs host distribution, worst 1.31 sigma (n=192)
+ok   eager T=1.0 k=20 p=0.9 min_p=0.0 masked=False: draws within host support (3 tokens)
+ok   eager T=1.0 min_p=0.0 masked=False: frequencies vs host distribution, worst 1.44 sigma (n=192)
+ok   eager T=1.0 k=32 p=1.0 min_p=0.0 masked=True: draws within host support (4 tokens)
+ok   eager T=1.0 min_p=0.0 masked=True: frequencies vs host distribution, worst 1.05 sigma (n=192)
+ok   eager T=1.0 k=32 p=1.0 min_p=0.05 masked=True: draws within host support (2 tokens)
+ok   eager T=1.0 min_p=0.05 masked=True: frequencies vs host distribution, worst 0.92 sigma (n=192)
+ok   eager greedy masked=True: draws [78456] == argmax 78456
+ok   eager T=1 min_p=0.05 boundary: [123, 26234, 52345] within [123, 26234, 52345]
+ok   eager T=2 min_p=0.05 boundary: [123, 26234, 52345, 78456, 104567, 130678] within [123, 26234, 52345, 78456, 104567, 130678]
+ok   eager mask + min_p: [78456, 104567] within [78456, 104567]
+ok   traced greedy masked=False: draws [123] == argmax 123
+ok   traced T=1.0 k=32 p=1.0 min_p=0.05 masked=False: draws within host support (3 tokens)
+ok   traced T=1.0 min_p=0.05 masked=False: frequencies vs host distribution, worst 0.68 sigma (n=192)
+ok   traced T=2.0 k=32 p=1.0 min_p=0.05 masked=False: draws within host support (6 tokens)
+ok   traced T=2.0 min_p=0.05 masked=False: frequencies vs host distribution, worst 2.13 sigma (n=192)
+ok   traced T=1.0 k=32 p=1.0 min_p=0.005 masked=False: draws within host support (6 tokens)
+ok   traced T=1.0 min_p=0.005 masked=False: frequencies vs host distribution, worst 1.31 sigma (n=192)
+ok   traced T=1.0 k=20 p=0.9 min_p=0.0 masked=False: draws within host support (3 tokens)
+ok   traced T=1.0 min_p=0.0 masked=False: frequencies vs host distribution, worst 1.44 sigma (n=192)
+ok   traced T=1.0 k=32 p=1.0 min_p=0.0 masked=True: draws within host support (4 tokens)
+ok   traced T=1.0 min_p=0.0 masked=True: frequencies vs host distribution, worst 1.05 sigma (n=192)
+ok   traced T=1.0 k=32 p=1.0 min_p=0.05 masked=True: draws within host support (2 tokens)
+ok   traced T=1.0 min_p=0.05 masked=True: frequencies vs host distribution, worst 0.43 sigma (n=192)
+ok   traced greedy masked=True: draws [78456] == argmax 78456
+ok   traced T=1 min_p=0.05 boundary: [123, 26234, 52345] within [123, 26234, 52345]
+ok   traced T=2 min_p=0.05 boundary: [123, 26234, 52345, 78456, 104567, 130678] within [123, 26234, 52345, 78456, 104567, 130678]
+ok   traced mask + min_p: [78456, 104567] within [78456, 104567]
+ok   traced replay with a new mask (only token 7): [7]
+ok   eager bound watch: watched draws per row [6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] == [6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+ok   eager bound watch: may-bite draws per row [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+ok   eager bound watch totals (144, 72) == (144, 72)
+ok   traced bound watch: watched draws per row [6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] == [6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+ok   traced bound watch: may-bite draws per row [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+ok   traced bound watch totals (144, 72) == (144, 72)
+ok   traced replay, only token 7, after the bound-watch parameters: wrong rows {}
+ok   eager, only token 7, bound-watch parameters: wrong rows {}
+FAIL eager min_p wide: 48 survivors T=1.0 k=unset p=1.0: support ok=True, worst 7.40 sigma (n=384); draws ranked >= 33: 0 (expected 10.5)
+ok   eager min_p wide: 48 survivors T=1.0 k=unset p=1.0: support ok=True, worst 4.64 sigma (n=384); draws ranked >= 33: 8 (expected 10.5)
+FAIL eager min_p wide: 60 survivors T=1.0 k=unset p=1.0: support ok=True, worst 7.55 sigma (n=384); draws ranked >= 33: 47 (expected 23.3)
+ok   eager min_p wide: 48 survivors T=1.0 k=32 p=1.0: support ok=True, worst 3.80 sigma (n=384); draws ranked >= 33: 0 (expected 0.0)
+ok   eager min_p wide: 48 survivors T=1.0 k=unset p=0.9: support ok=True, worst 3.71 sigma (n=384); draws ranked >= 33: 0 (expected 0.0)
+FAIL eager min_p wide: 48 survivors T=1.2 k=unset p=1.0: support ok=True, worst 6.67 sigma (n=384); draws ranked >= 33: 14 (expected 17.3)
+FAIL eager min_p wide: 60 survivors T=1.0 k=unset p=1.0: support ok=True, worst 5.85 sigma (n=384); draws ranked >= 33: 14 (expected 23.3)
+ok   eager min_p wide: 20 survivors T=1.0 k=unset p=1.0: support ok=True, worst 4.06 sigma (n=384); draws ranked >= 33: 0 (expected 0.0)
+FAIL traced min_p wide: 48 survivors T=1.0 k=unset p=1.0: support ok=True, worst 7.40 sigma (n=384); draws ranked >= 33: 0 (expected 10.5)
+ok   traced min_p wide: 48 survivors T=1.0 k=unset p=1.0: support ok=True, worst 4.64 sigma (n=384); draws ranked >= 33: 8 (expected 10.5)
+FAIL traced min_p wide: 60 survivors T=1.0 k=unset p=1.0: support ok=True, worst 7.55 sigma (n=384); draws ranked >= 33: 47 (expected 23.3)
+ok   traced min_p wide: 48 survivors T=1.0 k=32 p=1.0: support ok=True, worst 3.80 sigma (n=384); draws ranked >= 33: 0 (expected 0.0)
+ok   traced min_p wide: 48 survivors T=1.0 k=unset p=0.9: support ok=True, worst 3.54 sigma (n=384); draws ranked >= 33: 0 (expected 0.0)
+FAIL traced min_p wide: 48 survivors T=1.2 k=unset p=1.0: support ok=True, worst 6.67 sigma (n=384); draws ranked >= 33: 13 (expected 17.3)
+FAIL traced min_p wide: 60 survivors T=1.0 k=unset p=1.0: support ok=True, worst 5.85 sigma (n=384); draws ranked >= 33: 13 (expected 23.3)
+ok   traced min_p wide: 20 survivors T=1.0 k=unset p=1.0: support ok=True, worst 4.36 sigma (n=384); draws ranked >= 33: 0 (expected 0.0)
+ok   eager (min_p enabled) single allowed token at logit +20..-90 always drawn
+ok   traced (min_p enabled) single allowed token at logit +20..-90 always drawn
+ok   eager (sampler without min_p) single allowed token at logit +20..-90 always drawn
+RESULT FAIL (8 failures)

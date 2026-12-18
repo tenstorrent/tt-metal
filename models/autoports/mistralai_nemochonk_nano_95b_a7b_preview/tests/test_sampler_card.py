@@ -31,7 +31,7 @@ from ..tt.generator import QB2Sampling
 
 V = 262144
 ROWS = 32
-CAND = int(os.environ.get("NEMOCHONK_SAMPLER_CANDIDATES", "64"))  # sampler candidates per shard (tt/generator.py)
+CAND = int(os.environ.get("NEMOCHONK_SAMPLER_CANDIDATES", "32"))  # sampler candidates per shard (tt/generator.py)
 FAIL = []
 
 
@@ -195,8 +195,9 @@ def scenario(h, traced, label):
 
 
 def wide_min_p(h, label, traced=False):
-    """top_k unset + min_p with 33..63 survivors (the card recipe in the rare unsure step): with 64 candidates per shard
-    the device must draw from all of them with vLLM's min_p distribution; an explicit top_k=32 row keeps 32."""
+    """top_k unset + min_p with 20..60 survivors (the card recipe in the rare unsure step). The device draws from the
+    min_p survivors among its best CAND candidates: vLLM's distribution while fewer than CAND tokens pass, else the top
+    CAND survivors renormalised (the documented bound; with CAND=64 every row here is exact)."""
     x = torch.full((ROWS, V), -30.0)
     spread = lambda n: torch.arange(n) * (V // n) + 11  # noqa: E731
     # (survivor indices, temp, k, p): graded logits 0 .. -5 (all pass min_p 0.005 at T=1: >= -5.298)
@@ -217,7 +218,7 @@ def wide_min_p(h, label, traced=False):
         for r in range(ROWS):
             draws[r].append(int(t[r]))
     for g, (idx, temp, k, p) in enumerate(kinds):
-        dist = host_dist(xb[g * 4], temp, V if k == V else min(k, CAND), p, 0.005, None)
+        dist = host_dist(xb[g * 4], temp, min(k, CAND), p, 0.005, None)
         got = [d for r in range(g * 4, g * 4 + 4) for d in draws[r]]
         extra = set(got) - set(dist)
         n = len(got)

@@ -82,7 +82,7 @@ class NemoChonkForCausalLM:
         "supports_device_grammar": True,  # DEVICE_GRAMMAR_CONTRACT.md (decode)
         "supports_device_grammar_prefill": True,  # plugin extension: deferred grammar sampling of the final prefill chunk
         "supports_device_min_p": True,  # TTSampling min_p on the gathered candidates
-        # unset top_k + min_p on device: exact while < 64 tokens pass min_p; counted on device (stats minp_bound_*)
+        # unset top_k + min_p on device: exact while < 32 tokens pass min_p; counted on device (stats minp_bound_*)
         "supports_device_min_p_unset_top_k": True,
         "supports_original_prompt_lens": True,
         "supports_prefill_sampling_mask": True,
@@ -144,7 +144,7 @@ class NemoChonkForCausalLM:
         self._pending = None  # the one deferred forward awaiting sample_deferred_*
         self._failed = None  # failure latch (DEVICE_GRAMMAR_CONTRACT.md 2b.5)
         self.device_grammar_enabled = False
-        # (min_p draws with unbounded top-k, of which >= SAMPLER_CANDIDATES (64) candidates passed min_p)
+        # (min_p draws with unbounded top-k, of which >= SAMPLER_CANDIDATES (32) candidates passed min_p)
         self._bound = (0, 0)
         self._watch_seen = False  # a watched row was loaded since the last bound read
         self.prefix = None  # PrefixCache, built with the caches
@@ -210,7 +210,7 @@ class NemoChonkForCausalLM:
         seeds = [int(s) if s is not None else int(torch.randint(0, 2**30, ())) for s in seeds]
         top_k, temps, min_p = per_slot("top_k", 1), per_slot("temperature", 0.0), per_slot("min_p", 0.0)
         # live rows (position >= 0; padded decode rows are -1) whose top-k is unbounded (unset -> vocab size) with
-        # min_p: the sampler's candidate bound (generator.SAMPLER_CANDIDATES, 64) is the only cut there
+        # min_p: the sampler's candidate bound (generator.SAMPLER_CANDIDATES, 32) is the only cut there
         live = [False] * self.gen.B
         for s, p in zip(slots, torch.as_tensor(positions).flatten().tolist()):
             live[s] = p >= 0

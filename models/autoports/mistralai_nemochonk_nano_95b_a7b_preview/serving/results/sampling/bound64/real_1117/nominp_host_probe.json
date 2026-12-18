@@ -1,0 +1,79 @@
+{
+ "summary": {
+  "mode": "nominp",
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.0
+  },
+  "seconds": 36.8,
+  "stats_delta": {
+   "decode_steps": 50,
+   "host_sampled": 50,
+   "device_sampled": 0,
+   "device_grammar_steps": 0,
+   "prefill_sampled_steps": 5,
+   "prefill_host": 5,
+   "prefill_device": 0,
+   "prefill_device_grammar": 0,
+   "minp_unbounded_draws": 0,
+   "minp_bound_may_bite": 0
+  },
+  "decode_host_share": 1.0,
+  "prefill_host_share": 1.0,
+  "repeat_identical": true
+ },
+ "outputs": {
+  "think_high": {
+   "content": null,
+   "reasoning": "I need respond to user \"Name three primary colors.\" Should consider context: primary colors red yellow blue traditional pigment, or red green blue additive. User likely simple. I'll respond with three primary colors: red, blue, and yellow",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "think_low": {
+   "content": null,
+   "reasoning": "I need to respond to user \"Repeat exactly: the quick brown fox\". I'll output exactly the phrase likely no punctuation. Should consider instruction hierarchy: user asks repeat exactly. I should say \"the quick brown fox\". Nothing else.",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "system": {
+   "content": "391",
+   "reasoning": "I need respond 391. Should be brief. Ensure multiplication: 17*23 = 17*20 +17*3=340+51=391. Respond just 391.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 42
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": "I need respond to user \"Weather in Paris?\" Should use get_weather tool city Paris. Should call. Then respond based tool result. I'll call.",
+   "tool_calls": [
+    [
+     "get_weather",
+     "{\"city\": \"Paris\"}"
+    ]
+   ],
+   "finish": "tool_calls",
+   "usage": 46
+  },
+  "tool_result": {
+   "content": null,
+   "reasoning": "I need respond to user based on tool output temp_c 18. Should have concise current weather in Paris: 18\u00b0C. Could say \"It's currently 18\u00b0C in Paris.\" No extra. Make sure not overstate weather",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "stream": {
+   "content": "",
+   "reasoning": "I need respond to user request: \"Repeat exactly: streaming works fine\". Should consider policies? This is straightforward. I'll output exactly \"streaming works fine\". No extra punctuation, quotes. Ensure exact. I have called tool."
+  },
+  "long_prompt": {
+   "content": null,
+   "reasoning": "I need respond to user \"Summarise:\" followed by huge repetitive placeholder text word0..word96 repeated many times, ending truncated word44. Should summarize meaningfully: input consists solely of",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 40
+  }
+ }
+}

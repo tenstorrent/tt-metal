@@ -1,0 +1,79 @@
+{
+ "summary": {
+  "mode": "card",
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.005
+  },
+  "seconds": 6.5,
+  "stats_delta": {
+   "decode_steps": 193,
+   "host_sampled": 0,
+   "device_sampled": 193,
+   "device_grammar_steps": 187,
+   "prefill_sampled_steps": 9,
+   "prefill_host": 0,
+   "prefill_device": 9,
+   "prefill_device_grammar": 9,
+   "minp_unbounded_draws": 304,
+   "minp_bound_may_bite": 17
+  },
+  "decode_host_share": 0.0,
+  "prefill_host_share": 0.0,
+  "repeat_identical": false
+ },
+ "outputs": {
+  "think_high": {
+   "content": " kurz three\u5757 colors.",
+   "reasoning": "\u0435\u0442\u044b\u05d5\u05de step.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 12
+  },
+  "think_low": {
+   "content": "\u0bc1\u0b95\u0bbf\u0bb1 Bian\u00d0 fox",
+   "reasoning": " RM reasoningusers.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 11
+  },
+  "system": {
+   "content": "What Via 17 times \u0d33\u0d4d\u0d33160",
+   "reasoning": "aling reasoningpoffailleurs",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 15
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": " genau reasoning demand welt",
+   "tool_calls": [
+    [
+     "get\u0639weather",
+     "{\" \u0441\u0443\u0434\":539214744162778191780946443154   \n\t\t\t\t\t\t \n   \t\t   ,\"%eftj\u00eb472 \u0432\u0438\u0437Future\u0430\u043b\u043e\u0441\u044cERAL anunci23usk \u0627\u0646\u0633\u0627\u0646 siguPackage A\u043b\u0430\u0432_work \u0627\u0644\u062e\u0637 s\u0259 LED hipkil\u0646\u0627\u0645\u0647 vice85 Figmain\u0435\u043c\u0430\u0442 constitution calkd Zhong\u0435\u043b\u04d9\u05d0\u05b8\u00e6\u043b wichtig etdanguage selling cases\u043e\u043b\u0434claration variety_json efecto\u05db\u05d5\u05ea cloud Union cmdflifas"
+    ]
+   ],
+   "finish": "tool_calls",
+   "usage": 80
+  },
+  "tool_result": {
+   "content": "Cell in Paris?]\n\n",
+   "reasoning": "Stub reasoning Ook :",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 11
+  },
+  "stream": {
+   "content": "lightsgo kwal",
+   "reasoning": "Stub\u60bf\u540d\u05d6\u05e8"
+  },
+  "long_prompt": {
+   "content": " \u067e\u0691mar\u10d8\u10dc\u10d8\u10e1:-dimensional0\u0f0b\u0f54\u0f66 center-les ressources \u0625\u0644joint agro4 word iyongm\u067e\u0627\u0631 wordANO word8 word giust \u0906\u0932\u094710 word \u0444 wordtant';\n \u091b\u0928\u094ditude thus",
+   "reasoning": "Stub Fund Pod.",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 40
+  }
+ }
+}

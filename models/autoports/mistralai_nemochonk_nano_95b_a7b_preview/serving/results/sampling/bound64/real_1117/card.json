@@ -1,0 +1,79 @@
+{
+ "summary": {
+  "mode": "card",
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.005
+  },
+  "seconds": 30.9,
+  "stats_delta": {
+   "decode_steps": 51,
+   "host_sampled": 0,
+   "device_sampled": 51,
+   "device_grammar_steps": 51,
+   "prefill_sampled_steps": 6,
+   "prefill_host": 0,
+   "prefill_device": 6,
+   "prefill_device_grammar": 6,
+   "minp_unbounded_draws": 314,
+   "minp_bound_may_bite": 0
+  },
+  "decode_host_share": 0.0,
+  "prefill_host_share": 0.0,
+  "repeat_identical": true
+ },
+ "outputs": {
+  "think_high": {
+   "content": null,
+   "reasoning": "I need respond to user \"Name three primary colors.\" Should consider ambiguity traditional RYB vs RGB. User asks simple. I'll likely respond red, blue, yellow (traditional primary colors) or red green blue (light). Should",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "think_low": {
+   "content": "the quick brown fox",
+   "reasoning": "I'll respond exactly phrase. User \"Repeat exactly: the quick brown fox\" So output the quick brown fox, no quotes.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 33
+  },
+  "system": {
+   "content": null,
+   "reasoning": "I need respond to user simple arithmetic 17*23. Should be brief. Compute 17*20=340, +51=391. Respond just 391 perhaps \"17 \u00d7 23 = 391.\" Ensure no issues.",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": "I need respond to user weather in Paris. I have tool get_weather. Should call. Should decide city \"Paris\". Then respond with result. Call the tool.",
+   "tool_calls": [
+    [
+     "get_weather",
+     "{\"city\": \"Paris\"}"
+    ]
+   ],
+   "finish": "tool_calls",
+   "usage": 48
+  },
+  "tool_result": {
+   "content": null,
+   "reasoning": "I will respond with the weather. I have tool result temp_c 18. I'll say Current temperature in Paris is 18\u00b0C. Could mention tool only returned temp, no conditions. Concise. Ensure no extra unsupported. \"",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "stream": {
+   "content": "",
+   "reasoning": "I need to respond to user asking \"Repeat exactly: streaming works fine\". I'll output exactly \"streaming works fine\" no quotes, no punctuation additions. Should consider context identity irrelevant. Should just repeat exact. Respond only."
+  },
+  "long_prompt": {
+   "content": null,
+   "reasoning": "I need respond to user summarise huge repetitive placeholder words. I'll produce concise summary noting no meaningful content, repetitive sequence word0...word96 repeated many times, ending truncated at word44.",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 40
+  }
+ }
+}

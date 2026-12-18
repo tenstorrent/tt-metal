@@ -1,0 +1,80 @@
+{
+ "summary": {
+  "mode": "card_k32",
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.005,
+   "top_k": 32
+  },
+  "seconds": 4.6,
+  "stats_delta": {
+   "decode_steps": 279,
+   "host_sampled": 0,
+   "device_sampled": 279,
+   "device_grammar_steps": 273,
+   "prefill_sampled_steps": 14,
+   "prefill_host": 0,
+   "prefill_device": 14,
+   "prefill_device_grammar": 14,
+   "minp_unbounded_draws": 0,
+   "minp_bound_may_bite": 0
+  },
+  "decode_host_share": 0.0,
+  "prefill_host_share": 0.0,
+  "repeat_identical": false
+ },
+ "outputs": {
+  "think_high": {
+   "content": "bert\u0631\u0648\u062d \u0529\ub2c8\ub2e4 \u043d\u0438\u0433",
+   "reasoning": " visual reasoning step.ok",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 12
+  },
+  "think_low": {
+   "content": " cond SL forms beperkt",
+   "reasoning": " feit \u0647\u0647 employees Deb",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 11
+  },
+  "system": {
+   "content": "What is\u05e8 externalc\u0131 23 \u304b",
+   "reasoning": "Stub\u043b\u043e\u043d protezione.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 15
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": " Yan SSL\u0daf\u0db1.",
+   "tool_calls": [
+    [
+     "Game_weather",
+     "{\"estro\": \"st concret.Assert\u0c3e\u0c32\u0c41 Champions prontotemper\u0628\u0627\u0632 dhe \u043c\u044b Ville objectif departamentogf\u062c\u062f03pr \u09b8\u09c7\u0430\u0446\u0438\u0439ref pel\u00edcula \u500b\u0561\u057e\u0578\u0580\u0567\u5236\u5836\u03bd\u03b1\u03b9iletANK................................ ContratocionesvoudDevice\u0443\u0c41\u0c17\u093e\u0926ummy meeste ofereuku \u0aae\u0ab3 \uae66\u95e8\u10d4\u10d1\u10e3\u10daErrorsrition\u8d23\u4efborb.. test\u0643\u0648\u0646 Stefale\u8a3dolicy074spraak\u663e\u7136175251 golf\u10d4\u10d5 \u0443\u043d \u5149"
+    ]
+   ],
+   "finish": "tool_calls",
+   "usage": 80
+  },
+  "tool_result": {
+   "content": " f\u0259aliyy\u0259t^{ Paris?",
+   "reasoning": "StubConst Ook incorrectly",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 11
+  },
+  "stream": {
+   "content": " streaming\u0d19\u0d4d\u0d19\u0d7e fine",
+   "reasoning": "StubLogicl\u00e9."
+  },
+  "long_prompt": {
+   "content": " Fundamentmar_grid: \u0a24\u0a41\u0a39\u9875 word altern-les UE Ant3 word4 word jorn word6 \u0431\u043e\u043b\u044c\u0448\u0648\u0631\u064a\u0c4b\u0c358 EST\u200c\u0645 Fallagy \u0c95\u0cc6\u0cb211 \u067e\u06d5\u0631tant word\u10e3\u10e0 word14",
+   "reasoning": " ` nikIMA.",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 40
+  }
+ }
+}

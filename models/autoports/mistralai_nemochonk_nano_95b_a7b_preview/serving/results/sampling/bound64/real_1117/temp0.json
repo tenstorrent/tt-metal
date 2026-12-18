@@ -1,0 +1,72 @@
+{
+ "summary": {
+  "mode": "temp0",
+  "sampling": {
+   "temperature": 0
+  },
+  "seconds": 34.8,
+  "stats_delta": {
+   "decode_steps": 54,
+   "host_sampled": 0,
+   "device_sampled": 54,
+   "device_grammar_steps": 54,
+   "prefill_sampled_steps": 11,
+   "prefill_host": 0,
+   "prefill_device": 11,
+   "prefill_device_grammar": 11,
+   "minp_unbounded_draws": 0,
+   "minp_bound_may_bite": 0
+  },
+  "decode_host_share": 0.0,
+  "prefill_host_share": 0.0,
+  "repeat_identical": true
+ },
+ "outputs": {
+  "think_high": {
+   "content": null,
+   "reasoning": "I need respond to user \"Name three primary colors.\" Should consider ambiguity: traditional pigment primary colors red yellow blue vs",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "think_low": {
+   "content": null,
+   "reasoning": "I need to respond exactly \"the quick brown fox\". Should consider user says Repeat exactly: the quick brown fox.",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "system": {
+   "content": null,
+   "reasoning": "I need respond to user simple arithmetic 17*23 = 391. Should be brief. Make sure calculation:",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": "I need respond to user weather in Paris. Should use get_weather tool. Should call with city Paris. Then",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "tool_result": {
+   "content": null,
+   "reasoning": "I need respond to user weather in Paris based tool result temp_c 18. Should be concise. Could say \"",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "stream": {
+   "content": "",
+   "reasoning": "I need respond to user \"Repeat exactly: streaming works fine\". Should repeat exactly likely output \"streaming works fine"
+  },
+  "long_prompt": {
+   "content": null,
+   "reasoning": "I need respond to user asking \"Summarise:\" followed by huge repetitive placeholder text word0...word96 repeated",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  }
+ }
+}
