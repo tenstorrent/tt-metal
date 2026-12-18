@@ -1,4 +1,4 @@
-Current item: Measure projection delivery into the GDP receive ring and verify exact output | Started 2026-12-18T22:31:24Z | Next: Probe remapped NoC in expert prefill | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Use the slowest bank reads to pick virtual channels for T4096 experts | Started 2026-12-18T22:32:27Z | Next: Evaluate release accuracy on one million tokens | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1370,3 +1370,7 @@ serving.release combines all prescribed measurements and evaluations with three 
 22:31 UTC. Harness through CPU verification 0.016 h. All 235+7 tests pass with both matrices, VC controls retained and no device imports. 1797632796 69c42599d8, B16 sessions on 884736 slots with 4 protected W1 projections. Reuse matches cold exactly, including all five recorded turns. Agentic p95 .0118957, same defect as the eight-user case, retain full W1.
 
 22:31 UTC. 338e5208eaf direct TP prototype, 32 descriptor controls, 160 variants and eight C++ host simulations passed. See tt/gdp/notes.md. Separate instrumented and throughput runs to quantify interference.
+
+22:32 UTC. GDP direct placement implementation + checks 0.13 h (estimate 0.39 h) plus experiments in queue. At 1797632610 two phases with W1 lag, slot reuse, shared prefetch and original row gather (runs 14 and 30, averaged over both layers and four ranks), B3 lane 2 W1 read barrier took 7.242 µs/group and compute wait 5.464, vs B2 on the same lane 4.541 and 1.133. Three W2 barriers on lane 1 took 6.579/7.231/6.452 µs for B1/B3/B6 vs 3.533 on B7. Bank and lane indices are zero based. Reversing entire networks hurt earlier trials. Redirect just the expert read VC of the slow streams to preserve projection timing. With ~510 groups on a lane, the ceiling is the 627–796 µs spread measured across lanes at T4096. Aim to cut 0.15–0.30 ms, estimate 0.06 h CPU, 0.04 h board. Compare original, 3 hotspot assignments and uniform settings independently. Keep all controls.
+
+22:33 UTC. 0.012 h through 236+7 CPU tests. The ten schedules target the four slow readers separately or together and include uniform VC0/2/3 controls. All 480 choices checked for exact stream selection. The profile run also checks incoming, assigned and restored channels on both stages and each rank.

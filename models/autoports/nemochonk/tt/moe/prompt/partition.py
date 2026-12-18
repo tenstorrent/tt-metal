@@ -3,6 +3,7 @@
 
 import ttnn
 
+from ... import read_channels
 from ...dense import BF16, args, coords, stream
 from ...terminal.head import compute
 from .. import ranges
@@ -41,6 +42,8 @@ def preceding_channels(mesh, mode, after_dsa):
 def expert_channel(mode, previous, core, bank, lane, k):
     if lane >= 3 or mode == "one":
         return 1
+    if mode in read_channels.CHANNELS:
+        return read_channels.channel(mode, k, bank, lane)
     if mode in ("gdp4", "gdp5"):
         return previous[(core.x, core.y)]
     shift = {"bank": 0, "split": 2, "rotate": 1}[mode] if k == 32 else 0

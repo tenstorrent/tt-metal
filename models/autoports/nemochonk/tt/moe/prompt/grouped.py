@@ -5,6 +5,7 @@ from pathlib import Path
 
 import ttnn
 
+from ... import read_channels
 from ...dense import BF16, args, coords, stream
 from ...terminal.head import compute
 from .. import ranges
@@ -40,7 +41,7 @@ class Pipeline:
     w1_lag = 0
     packet_tiles = 4
     read_mode = 0
-    vc_modes = ("auto", "inherit", "gdp4", "gdp5", "one", "bank", "split", "rotate")
+    vc_modes = ("auto", "inherit", "gdp4", "gdp5", "one", "bank", "split", "rotate", *read_channels.CHANNELS)
     expert_vc = "auto"
     pack_rows = None  # use packed writes on the 32-row partition only
 

@@ -11,6 +11,7 @@ import torch
 import ttnn
 
 from ....reference.fp32 import Checkpoint, snapshot_path
+from ... import read_channels
 from ...dispatch import DEFAULT_RING_KIB, worker_l1_size
 from ...gdp.check_connection import upload
 from ...gdp.connection import Exchange
@@ -414,7 +415,10 @@ def main():
     p.add_argument(
         "--short-fourth", action="store_true", help="Compare T128 fourth-lane cuts against the normal three streams"
     )
+    p.add_argument("--late-vc", nargs="+", choices=read_channels.CHANNELS)
     a = p.parse_args()
+    if a.late_vc and (a.tail_plan != [0] or a.compare_wide or any(a.lane_bias) or any(a.dram_reorder)):
+        p.error("--late-vc requires a clean --tail-plan 0 baseline")
     if a.short_fourth and not (
         a.dual
         and a.rows == [128]
@@ -804,6 +808,25 @@ def main():
                         if a.dual or a.input_groups:
                             mode = "dual" if a.dual else "input groups"
                             print(mode, "snapshots exact", i, n, fast_dual, phases, flush=True)
+                    if a.late_vc and tail_plan == 0:
+                        assert phases == 2 and expert_vc == "one"
+                        for vc in a.late_vc:
+                            with patch.object(Pipeline, "expert_vc", vc):
+                                print("late VC", vc, flush=True)
+                                candidate = run(
+                                    mesh,
+                                    layer,
+                                    b,
+                                    gold,
+                                    ckpt(f"layers.{i}.router_biases"),
+                                    n,
+                                    lambda key: ckpt(f"layers.{i}." + key),
+                                    a.profile,
+                                )
+                                assert candidate.keys() == control.keys()
+                                for key in control:
+                                    assert torch.equal(control[key], candidate[key]), (i, vc, key)
+                                print("late snapshots exact", i, vc, flush=True)
                     if a.short_fourth and phases == 2:
                         for cut in (3, 24, 48, 96):
                             with patch.object(Prompt, "short_fourth", cut):
