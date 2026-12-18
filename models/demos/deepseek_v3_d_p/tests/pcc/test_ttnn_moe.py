@@ -24,7 +24,6 @@ import ttnn
 from models.common.utility_functions import is_blackhole, profiler
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
-from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import (
     ACTIVATION_CLAMPED_SILU_GLU,
     ACTIVATION_SILU,
@@ -170,7 +169,7 @@ def run_model(
     the clamp; it is part of the weight-cache key. ``score_func`` is the gate's router affinity,
     None keeping the gate config's default. ``skip_upstream_reference`` drops the vendored-model
     cross-check. ``overlap_routed_expert_with_combine`` goes straight to TtMoe: off unless the caller passes
-    routed_expert_combine_overlap_arg for a model that opts in (GLM 5.3, Mistral Small 4).
+    routed_expert_combine_overlap_arg for a model that opts in (GLM 5.3).
     ``moe_transport`` and the two channel depths go straight to TtMoe too; every caller passes both.
 
     A HASH_HOST / HASH_DEVICE ``gate_fallback_mode`` selects hash routing: the tid2eid table and
@@ -1021,109 +1020,6 @@ def _run_moe_case(
         gate_fallback_mode,
         request,
         **run_model_kwargs,
-    )
-
-
-# Mistral-Small-4-119B MoE. Own test function rather than a row on test_ds_moe because the upstream
-# reference is a different class; the shared run_model body is unchanged.
-#
-# 640 x dgs 8 = 5120 tokens, matching the rest of the mistral4 suite. 128 experts at top-4 exercises
-# the unfused extract -> FFN -> insert path that DSv3/Kimi/GLM only cover at top-8. 3200 x dgs 8 =
-# 25600 tokens is the same shape at 5x the load. Random weights only: the checkpoint stacks the
-# routed experts, so the pretrained fixture loads attention alone.
-#
-# GPT_DEVICE, not DEVICE_FP32. Mistral's router is softmax -> top-4 -> renormalize, which at zero
-# bias equals top-4 on the raw logits followed by softmax over the selection -- what the GPT gate
-# computes. Exact in real arithmetic; in bf16 the softmax quantizes before the top-k, so ~0.3% of
-# tokens tie differently and land on another expert. That residual is the gap to a perfect PCC.
-# The sigmoid modes would apply a different affinity silently. The synthesized
-# correction bias is zeroed to match a router that has none, and the weight cache is keyed on that so
-# a cache built with a random bias cannot be loaded over it.
-@pytest.mark.parametrize(
-    (
-        "seq_len_per_chip, emb_dim, hidden_dim, num_routed_experts, num_experts_per_tok, "
-        "dispatch_buffer_capacity_factor, gate_fallback_mode, run_pcc_check"
-    ),
-    [
-        # fmt: off
-        pytest.param( 640, MistralSmall4Config.EMB_SIZE, MistralSmall4Config.MOE_INTERMEDIATE_SIZE, MistralSmall4Config.NUM_ROUTED_EXPERTS, MistralSmall4Config.NUM_EXPERTS_PER_TOKEN, 5, GateComputeMode.GPT_DEVICE, True, marks=[pytest.mark.skipif(not is_blackhole(), reason="Mistral-Small-4 requires Blackhole"), pytest.mark.timeout(0)], id="mistral4-5k-pcc"),
-        pytest.param(3200, MistralSmall4Config.EMB_SIZE, MistralSmall4Config.MOE_INTERMEDIATE_SIZE, MistralSmall4Config.NUM_ROUTED_EXPERTS, MistralSmall4Config.NUM_EXPERTS_PER_TOKEN, 5, GateComputeMode.GPT_DEVICE, True, marks=[pytest.mark.skipif(not is_blackhole(), reason="Mistral-Small-4 requires Blackhole"), pytest.mark.timeout(0)], id="mistral4-25k-pcc"),
-        # run_pcc_check=False: the device-perf wrapper in tests/perf/test_moe_perf.py selects this row
-        # so the timed region is the device forward alone, with no host reference pass inside it.
-        pytest.param( 640, MistralSmall4Config.EMB_SIZE, MistralSmall4Config.MOE_INTERMEDIATE_SIZE, MistralSmall4Config.NUM_ROUTED_EXPERTS, MistralSmall4Config.NUM_EXPERTS_PER_TOKEN, 5, GateComputeMode.GPT_DEVICE, False, marks=[pytest.mark.skipif(not is_blackhole(), reason="Mistral-Small-4 requires Blackhole"), pytest.mark.timeout(0)], id="mistral4-5k-perf"),
-        # fmt: on
-    ],
-)
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        pytest.param(
-            (8, 4),
-            # fabric2d, not torus_xy, and deliberately unlike the sibling 8x4 rows: measured on CI run
-            # 32567382271, every torus_xy mistral4 case SKIPPED ("Galaxy TorusXY ... requires an
-            # explicit ring/ring descriptor and a cabling-certified allocation"), and a skipped leg
-            # reports green. FABRIC_2D is what this test ran under on ssalice/mistral4-119b-prefill,
-            # where it genuinely passed on CI. Revert once bh_sc1 is ring-cabled.
-            fabric2d_device_params(
-                fabric_payload_size=moe_fabric_payload(MistralSmall4Config),
-            ),
-            2 if is_blackhole() else 1,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="fabric2d-8x4",
-        ),
-        # SP=8 proxy on a LoudBox -- the stage shape PP=4 actually runs (SP=8 x TP=1), where the
-        # 8x4 row above is the single-rank shape. torus_y matches the PP=4 rank binding's fabric.
-        # An (8,1) row cannot run on a Galaxy at all, so this slot is LoudBox-only.
-        pytest.param(
-            (8, 1),
-            torus_y_device_params(fabric_payload_size=MistralSmall4Config.FABRIC_PAYLOAD_SIZE),
-            2 if is_blackhole() else 1,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 1), topology="ring"),
-            id="torus-y-8x1",
-        ),
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.parametrize("variant", ["mistral_small_4"], indirect=True, ids=["mistral4"])
-def test_mistral4_moe(
-    variant,
-    config_only,
-    mesh_device,
-    device_params,
-    seq_len_per_chip,
-    emb_dim,
-    hidden_dim,
-    num_routed_experts,
-    num_experts_per_tok,
-    dispatch_buffer_capacity_factor,
-    run_pcc_check,
-    num_links,
-    gate_fallback_mode,
-    request,
-):
-    _run_moe_case(
-        variant=variant,
-        config_only=config_only,
-        mesh_device=mesh_device,
-        device_params=device_params,
-        seq_len_per_chip=seq_len_per_chip,
-        emb_dim=emb_dim,
-        hidden_dim=hidden_dim,
-        num_routed_experts=num_routed_experts,
-        num_experts_per_tok=num_experts_per_tok,
-        dispatch_buffer_capacity_factor=dispatch_buffer_capacity_factor,
-        run_pcc_check=run_pcc_check,
-        num_links=num_links,
-        gate_fallback_mode=gate_fallback_mode,
-        request=request,
-        # Measured on this row, and identical at 5k and 25k to within 2e-5: shared 0.999761,
-        # routed 0.976144, final 0.994548. The inherited defaults (0.997 / 0.96 / 0.982) are
-        # DeepSeek-derived and leave enough slack here to pass a real regression through.
-        shared_output_pcc=0.998,
-        routed_output_pcc=0.972,
-        final_output_pcc=0.992,
-        dispatch_fwd_vc_pages=64,
-        combine_fwd_vc_pages=64,
     )
 
 

@@ -20,7 +20,6 @@ import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.gpt_oss_120b_config import GptOss120BConfig
-from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.reduce import TorchReduceModule
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_y_device_params
 from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape, Moe3072x1536, Moe7168x2048, ProShape
@@ -43,7 +42,7 @@ REDUCE_MESH_PARAMS = [
     ),
     # Blackhole accepts 32-device meshes only, so the 4x2 row above does not run on the galaxy and
     # skips there -- rc=0, which reads as coverage. This row is the only one that executes there, and
-    # so the only one covering mistral_small_4 (or any model) on Blackhole.
+    # so the only one covering these shapes on Blackhole.
     pytest.param(
         (8, 4),
         fabric2d_device_params(),
@@ -272,10 +271,6 @@ REDUCE_MODELS = [
     ("dsv4_pro", ProShape, True),
     ("dsv4_flash", FlashShape, True),
     ("gptoss_120b", GptOss120BConfig, True),
-    # Mistral-Small-4-119B: emb_dim 4096, topk 4. Top-4 is the smallest topk here that the mesh-4x2
-    # mapper can still shard across the two dispatch groups (2 each) — top-1 needs the 4x1
-    # mesh, which is why it has its own test above.
-    ("mistral4", MistralSmall4Config, True),
 ]
 
 

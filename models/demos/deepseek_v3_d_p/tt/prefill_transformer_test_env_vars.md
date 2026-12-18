@@ -6,7 +6,7 @@ itself, its `conftest.py`, and the helper modules it imports.
 
 ## How env vars get resolved
 
-Tests select GLM-5.3 or Mistral Small 4 through their parametrized adapter.
+Tests select GLM-5.3 through their parametrized adapter.
 Use `GLM53_HF_MODEL` and `TT_GLM53_PREFILL_TTNN_CACHE` for GLM. Shared dense
 reference helpers still use the `DEEPSEEK_V3_*` and `TT_DS_*` variables below.
 
@@ -177,7 +177,7 @@ and concatenates into `$GITHUB_STEP_SUMMARY`. Default `/tmp/prefill_summaries_<u
 separate and still go to the trace dir, not here.)
 
 ### `DEEPSEEK_V3_MLA_REF_CACHE`  (`variant.mla_ref_cache_env`)
-MLA-layer reference cache dir. Primarily exercised by `test_mla.py`, defined on the variant.
+MLA-layer reference cache dir. Used by `sparse_mla/test_sparse_mla.py`, defined on the variant.
 
 ### `TT_PREFILL_PCC_PLOTS`
 Set to `1` to render PCC plot PNGs into the trace dir (opt-in; off by default). Only takes effect
@@ -203,16 +203,6 @@ Galaxy wrapped (ring/torus) fabric cases are skipped unless certified (see `PREF
 
 ---
 
-## Mistral variant equivalents (only if you run the `mistral_small_4` variant)
-
-Same roles again:
-
-- `DEEPSEEK_V3_HF_MODEL` → `MISTRAL4_HF_MODEL`
-- `TT_DS_PREFILL_TTNN_CACHE` → `TT_MISTRAL4_PREFILL_TTNN_CACHE`
-- `TT_DS_PREFILL_HOST_REF_CACHE` → `TT_MISTRAL4_PREFILL_HOST_REF_CACHE`
-- `DEEPSEEK_V3_MLA_REF_CACHE` → `MISTRAL4_MLA_REF_CACHE`
-
-`TT_MISTRAL4_PREFILL_TTNN_CACHE` has no default — point it at a writable directory of your own.
 
 ---
 

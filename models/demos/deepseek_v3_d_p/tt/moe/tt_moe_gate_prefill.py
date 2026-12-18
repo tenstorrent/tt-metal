@@ -19,7 +19,6 @@ from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.gpt_oss_120b_config import GptOss120BConfig
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
-from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
 from models.demos.deepseek_v3_d_p.tt.mla.utils import rotated_chip_real_token_counts
 from models.demos.deepseek_v3_d_p.tt.moe.debug_logging import DEBUG_LOGGING_ENABLED
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import get_sp_mesh_composer, mesh_shard_dims
@@ -82,7 +81,7 @@ class GateComputeMode(Enum):
 # Routing-math family: modes in the same family are mutually substitutable (they only trade off
 # where the compute runs), but crossing families silently applies the wrong affinity function --
 # moe_grouped_topk.cpp implements only sigmoid/sqrtsoftplus, never softmax, so a GPT-style router
-# (Mistral) run under a "sigmoid" mode produces plausible-looking, wrong-expert routing with no error.
+# run under a "sigmoid" mode produces plausible-looking, wrong-expert routing with no error.
 GATE_MODE_FAMILY = {
     GateComputeMode.DEVICE_FP32: "sigmoid",
     GateComputeMode.HOST_ALL: "sigmoid",
@@ -453,20 +452,6 @@ class TtMoEGateConfig:
                 ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
                     compute_with_storage_grid_size=ttnn.CoreCoord(4, 10),
                     in0_block_w=23,
-                    out_subblock_h=1,
-                    out_subblock_w=1,
-                    out_block_h=2,
-                    out_block_w=1,
-                    per_core_M=2,
-                    per_core_N=1,
-                    transpose_mcast=False,
-                    fuse_batch=True,
-                )
-            ),
-            (GATE_PRODUCTION_SP_DIM, MistralSmall4Config.EMB_SIZE // 4, MistralSmall4Config.NUM_ROUTED_EXPERTS): (
-                ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-                    compute_with_storage_grid_size=ttnn.CoreCoord(4, 10),
-                    in0_block_w=8,
                     out_subblock_h=1,
                     out_subblock_w=1,
                     out_block_h=2,

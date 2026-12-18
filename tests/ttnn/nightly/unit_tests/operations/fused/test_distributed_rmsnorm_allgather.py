@@ -140,7 +140,7 @@ def test_rmsnorm_2d_core_grid_single_device(device, seq_len, hidden_dim_total, n
 @pytest.mark.parametrize(
     "seq_len, hidden_dim_total, num_simulated_devices",
     [
-        # 20 tile rows (Mistral-Small-4 prefill: 5120-token chunk over SP=8, hidden 4096 over TP=4).
+        # 20 tile rows (5120-token chunk over SP=8, hidden 4096 over TP=4).
         # Several tile rows per core; each must be read and written at its own row (#59787).
         (640, 4096, 4),
         # 80 tile rows: more rows than grid columns, a different per-core row count.
@@ -150,7 +150,7 @@ def test_rmsnorm_2d_core_grid_single_device(device, seq_len, hidden_dim_total, n
     ],
 )
 def test_rmsnorm_post_2d_core_grid_multi_row(device, seq_len, hidden_dim_total, num_simulated_devices):
-    """2D post-all-gather with more than one tile row per core, as Mistral-Small-4 runs it. Pre stays
+    """2D post-all-gather with more than one tile row per core. Pre stays
     1D, as in the model."""
     passing, pcc_msg = _run_distributed_rmsnorm_single_device(
         device=device,

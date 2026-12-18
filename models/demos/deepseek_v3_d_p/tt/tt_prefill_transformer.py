@@ -293,9 +293,7 @@ class TtPrefillTransformer(LightweightModule):
         # With kv_only_last_layer, the last block is built kv_only=True (only attn_norm + the KV
         # branch of MLA).
         self.layers = []
-        # One llama4 query-scale cache for every layer: its contents depend only on the chunk offset
-        # and mesh/config geometry, all layer-invariant (see ttMLA._llama4_scale). Per-layer dicts held
-        # 36 byte-identical copies of each offset's tensor.
+        # SSMax position terms depend on the chunk offset and mesh geometry and are shared across layers.
         self._llama4_scale_cache: dict = {}
         for local_idx in range(num_layers):
             layer_idx = first_layer_idx + local_idx

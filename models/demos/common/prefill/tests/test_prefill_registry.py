@@ -18,7 +18,6 @@ SUPPORTED = {
     "glm_5_4",
     "kimi_k3",
     "kimi_k3_1",
-    "mistral_small_4",
     "mistral_large_4",
     "llama_3p1_8b",
     "gpt_oss_d_p",
