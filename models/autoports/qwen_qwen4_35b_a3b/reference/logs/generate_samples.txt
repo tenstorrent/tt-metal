@@ -1,0 +1,5 @@
+=== thinking off: prompt 34 tok, prefill 2.5s (75 ms/tok), decode 40 steps mean 0.53s/step
+"The sky appears blue because molecules in Earth's atmosphere scatter shorter wavelengths of sunlight—particularly blue and violet—more effectively than longer wavelengths, a phenomenon known as Rayleigh scattering. Our eyes are more sensitive"
+=== thinking on: prompt 33 tok, prefill 1.9s (56 ms/tok), decode 40 steps mean 0.54s/step
+'The user wants a two-sentence explanation of why the sky is blue. Keep it accurate and concise.\n\nKey physics: sunlight (broad spectrum) enters atmosphere, collides with gas molecules ('
+peak RSS 60.0 GB
