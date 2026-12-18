@@ -297,9 +297,8 @@ Tensor io_impl(
         for (size_t i = 0; i + 2 < a.logical_shape().rank(); ++i) {
             lead1 = lead1 && a.logical_shape()[i] == 1;
         }
-        // tiny tiles serve M <= 32 of one batch only (the planner's tiny-tile plans); other tiles go through row-major
-        // (NAT-4: 16-row tiles up to 256 rows, batches folded: one BANDS band reads them; TINY: 8-row tiles 128 rows)
-        // TINY (DESIGN.md 2.60): 8-row tiles likewise up to 128 rows, batches folded (one band of 16 tile rows)
+        // tiny tiles are read by one BANDS band, batches folded: 16-row tiles up to 256 rows (NAT-4), 8-row tiles up to
+        // 128 rows (TINY, DESIGN.md 2.60); other tiles go through row-major
         uint32_t rows_t = 0;
         if (th == 16 || th == 8) {
             uint32_t Bl = 1;
