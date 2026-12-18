@@ -3,7 +3,8 @@
 
 Produce stamps: GEMMA4_TS=1 python -m models.autoports.google_gemma_4_12b_it.tests.test_decode_sweep --points 1:4096
 then: python -I scripts/ts_chain.py work/logs/decode/ts_chain_b1_c4096.pt
-Writer slots (layers >= 1): 31 program start, 32 last QKV tile sent, 33 attention output arrived (SEM_ATTN), 47 end.
+Writer slots (layers >= 1): 31 program start, 32 last QKV tile sent, 29 attention output arrived (SEM_ATTN; 0 when
+attention comes from DRAM), 33 O-projection partial ready (O matmul done), 47 end.
 """
 import sys
 
@@ -24,10 +25,11 @@ if T.shape[0] > 48:
         f"LM head: gap from layer 47 {s0 - end(47):.1f} us, span {e0 - s0:.1f} us (floor 2089), reader drained at {rd - s0:.1f}"
     )
 for kind, sel in (("sliding", [i for i in range(1, 48) if i % 6 != 5]), ("full", [i for i in range(48) if i % 6 == 5])):
-    a = [(us(T[i, :16, 33]).max() - us(T[i, :16, 32]).max()).item() for i in sel]
+    a = [(us(T[i, :16, 29]).max() - us(T[i, :16, 32]).max()).item() for i in sel]
+    o = [(us(T[i, :16, 33]).max() - us(T[i, :16, 32]).max()).item() for i in sel]
     q = [us(T[i, :16, 32]).max().item() - start(i) for i in sel]
     sp = [end(i) - start(i) for i in sel]
     print(
         f"{kind}: last QKV tile at {sum(q) / len(q):.1f} us, attention output +{sum(a) / len(a):.1f} us after "
-        f"(min {min(a):.1f} max {max(a):.1f}), layer span {sum(sp) / len(sp):.1f} us"
+        f"(min {min(a):.1f} max {max(a):.1f}), O done +{sum(o) / len(o):.1f}, layer span {sum(sp) / len(sp):.1f} us"
     )

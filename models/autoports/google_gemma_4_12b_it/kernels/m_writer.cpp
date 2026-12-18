@@ -214,6 +214,7 @@ void kernel_main() {
     TSNEXT();  // QKV sent
     if constexpr (!ATTN_FROM_DRAM) {
         wait_sem(SEM_ATTN, attn_units);
+        TSMARK(29);  // attention output arrived
         cb_reserve_back(CB_ATTN, n_attn);
         cb_push_back(CB_ATTN, n_attn);
     }
