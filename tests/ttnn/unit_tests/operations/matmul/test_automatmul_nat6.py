@@ -103,7 +103,7 @@ def test_nat6_bias_l1s_route(device, M, plan, activation):
 
 # ----------------------------------------------------------------------------------- R12a: output_tensor + bias
 @pytest.mark.parametrize("plan, M, N", [(None, 32, 1024), ("BANDS", 32, 1024), ("2D", 32, 1024), ("1D", 256, 1024),
-                                        ("ROWS", 2048, 256)])
+                                        ("ROWS", 4096, 256)])
 @pytest.mark.parametrize("kind", ["dram_i", "l1_ws", "folded"])
 @pytest.mark.parametrize("activation", [None, "silu"])
 def test_nat6_bias_output_tensor(device, plan, M, N, kind, activation):
@@ -111,7 +111,10 @@ def test_nat6_bias_output_tensor(device, plan, M, N, kind, activation):
     K = 1024
     if kind == "l1_ws" and plan in ("ROWS", "1D"):
         pytest.skip("a sharded output: BANDS (GATHER) / 2D")
-    w_t, w = prepared(device, K, N)
+    if plan == "ROWS":  # (NAT5's ROWS cell: a DRAM-interleaved bf8 weight read in place as strips)
+        w_t, w = raw(device, K, N, dt=ttnn.bfloat8_b)
+    else:
+        w_t, w = prepared(device, K, N)
     shape = (1, 2, M, K) if kind == "folded" else (1, 1, M, K)
     a, a_q = act(device, shape)
     b, b_q = bias(device, (1, 1, 1, N))
@@ -276,8 +279,10 @@ def test_nat6_tiny_tile_bias(device, th, M, activation):
     assert not any(s.startswith("bias: added") for s in io), io
     ref = ACT[activation](a_q @ w_q + b_q)
     check(f"tiny_bias:{th}:{M}:{activation}", y, ref)
-    yt = ttnn.linear(a, w, bias=b, activation=activation)  # (tt-metal's fused tiny-tile bias, for the record)
-    check(f"tiny_bias_tt:{th}:{M}:{activation}", yt, ref)
+    if activation is None:  # (tt-metal's fused tiny-tile bias, for the record; with activation= its trailing unary_chain
+        # refuses tiny tiles: "Unary supports only 32x32 tiles", exabox 291745)
+        yt = ttnn.linear(a, w, bias=b)
+        check(f"tiny_bias_tt:{th}:{M}", yt, ref)
 
 
 def test_nat6_tiny_input_bias32(device):
