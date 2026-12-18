@@ -69,7 +69,7 @@ def launch(
         fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False
     )
     cfg.enable_trisc2_rvv = True
-    if sfpu_cast or sfpu_shift or "cast" in float_options:
+    if sfpu_cast or sfpu_shift or "cast" in float_options or "tile" in float_options:
         cfg.dst_full_sync_en = True
     modes = [ttnn.UnpackToDestMode.Default] * 64
     for cb in () if fixed else range(16, 21):
@@ -146,6 +146,12 @@ def launch(
                 flags.append(("INK_RVV_" + op, "1"))
         if precise_tau:
             flags.append(("INK_PRECISE_TAU", "1"))
+        if "tile" in float_options:
+            flags.extend((("INK_TILE_FLOAT", "1"), ("INK_TWIN_PV", "1")))
+        if "bias" in float_options:
+            flags.append(("INK_BIAS_TILES", "1"))
+        if "fold" in float_options:
+            flags.append(("INK_WIDE_FOUR", "1"))
         if "cache" in float_options:
             flags.append(("INK_CACHE_PLANES", "1"))
         if "rel" in float_options:
@@ -232,7 +238,7 @@ def launch(
             buffers[8] = (b16, 8)
         if sfpu_cast:
             buffers[19] = (f32, 1)
-        if "cast" in float_options:
+        if "cast" in float_options or "tile" in float_options:
             buffers[19] = (f32, 5)
         if low_wo is not None:
             buffers[21] = (b16, 8)
@@ -250,7 +256,7 @@ def launch(
         if not fixed
         or i not in (14, 15, 16, 17, 19, 20)
         or ((sfpu_exp or "exp8" in float_options) and i == 19)
-        or (sfpu_shift and i == 14)
+        or ((sfpu_shift or "tile" in float_options) and i == 14)
     ]
     if fixed:
         cbs.append(buffer(cores, 24, f32, 131))

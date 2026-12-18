@@ -21,7 +21,7 @@
 #endif
 
 namespace ink::attn {
-template <unsigned A, unsigned B, unsigned Out, unsigned K, bool Transpose>
+template <unsigned A, unsigned B, unsigned Out, unsigned K, bool Transpose, bool Keep = false>
 inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles = false) {
 #ifdef INK_RVV_QK
     if constexpr (K == 4 && Transpose) {
@@ -56,7 +56,7 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
     }
     pack_reconfig_data_format(Out);
     b.wait_front(K * 4);
-    if constexpr (!direct_store) {
+    if constexpr (!direct_store && !Keep) {
         out.reserve_back(4);
     }
     tile_regs_acquire();
@@ -111,6 +111,12 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
 #endif
     }
 #endif
+    if constexpr (Keep) {
+        // The caller consumes the product directly in DST and owns
+        // the subsequent commit, pack and destination release.
+        b.pop_front(K * 4);
+        return;
+    }
     tile_regs_commit();
     b.pop_front(K * 4);
     tile_regs_wait();

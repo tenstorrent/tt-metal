@@ -1,0 +1,151 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "ordered_pv.hpp"
+#include "resident.hpp"
+
+namespace ink::attn::wide {
+// A whole 32-row query block is aligned within a page. All rows
+// agree on the destination stripe and whether it needs rescaling.
+inline void paired_probabilities(unsigned step, [[maybe_unused]] unsigned address) {
+    const unsigned stripe = step % 32;
+    const bool fresh = step < 32;
+    DataflowBuffer scales(max_a), pr(masks), totals(acc_b);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    auto& state = *reinterpret_cast<Ordered*>(address);
+#endif
+    // Keep QK in DST 0..3. Tile 4 receives maxima and denominators,
+    // tile 5 holds broadcasts. The first nine pages may use tiles 4..7
+    // for their learned distance offsets before peak reduction.
+    matmul_four<query, keys, acc_b, 4, true, true>();
+    if (!fresh) {
+        scales.reserve_back(1);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+        auto column = reinterpret_cast<uint32_t*>(scales.get_write_ptr() << 4);
+        for (unsigned i = 0; i < 32; ++i) {
+            auto prev = state.peak[i][stripe];
+            state.prev[i] = prev;
+            state.old_mass[i] = state.mass[i][stripe];
+            column[tile_offset(i, 0)] = prev;
+            column[tile_offset(i, 1)] = prev;
+        }
+#endif
+        scales.push_back(1);
+        scales.wait_front(1);
+        sdpa_load_fp32<BroadcastType::COL>(max_a, 0, 5);
+        scales.pop_front(1);
+    }
+#ifdef INK_BIAS_TILES
+    else if (step < 9) {
+        for (unsigned j = 0; j < 4; ++j) {
+            sdpa_load_fp32(24, (23 + step) * 4 + j, j + 4);
+        }
+    }
+#endif
+    binop_with_scalar_tile_init();
+    for (unsigned j = 0; j < 4; ++j) {
+        mul_unary_tile(j, __builtin_bit_cast(uint32_t, 0.08838834764831845f / (1u << 18)));
+    }
+#ifdef INK_BIAS_TILES
+    if (step < 9) {
+        add_binary_tile_init();
+        for (unsigned j = 0; j < 4; ++j) {
+            add_binary_tile(j, j + 4, j);
+        }
+        binop_with_scalar_tile_init();
+    }
+#endif
+    if (fresh) {
+        ink_row_peak_tile<true>();
+    } else {
+        ink_row_peak_tile();
+    }
+    sub_binary_tile_init();
+    for (unsigned j = 0; j < 4; ++j) {
+        sub_binary_tile(j, 5, j);
+    }
+    binop_with_scalar_tile_init();
+    for (unsigned j = 0; j < 4; ++j) {
+        ink_exp5_tile(j);
+    }
+#ifdef INK_FLOAT_CASTS
+    ink_accumulate_probability_tile<0>();
+    ink_accumulate_probability_tile<1>();
+    ink_accumulate_probability_tile<2>();
+    ink_accumulate_probability_tile<3>();
+#endif
+    tile_regs_commit();
+    pr.reserve_back(vector_tiles);
+    totals.reserve_back(5);
+    tile_regs_wait();
+    for (unsigned j = 0; j < 5; ++j) {
+        pack_tile(j, acc_b);
+    }
+    tile_regs_release();
+    totals.push_back(5);
+    totals.wait_front(5);
+    [[maybe_unused]] auto base = totals.get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    auto output = reinterpret_cast<uint16_t*>(pr.get_write_ptr() << 4);
+    auto raw = reinterpret_cast<const uint32_t*>(base);
+#ifdef INK_FLOAT_CASTS
+    split_probability_words(raw, output);
+#endif
+    auto stats = raw + 4096;
+    for (unsigned i = 0; i < 32; ++i) {
+        auto peak = stats[tile_offset(i, 1)];
+        state.next[i] = peak;
+        state.peak[i][stripe] = peak;
+        unsigned j = tile_offset(i, 0);
+#ifdef INK_FLOAT_CASTS
+        auto mass = scalar_bits(query_sum(read(reinterpret_cast<const float*>(stats + j))));
+#else
+        auto mass = finish_row<true>(output + j, reinterpret_cast<const float*>(raw + j), splat(0));
+#endif
+        if (fresh) {
+            state.mass[i][stripe] = mass;
+        } else {
+            state.new_mass[i] = mass;
+        }
+    }
+    if (!fresh) {
+        rescale_dense(state, stripe);
+    }
+#endif
+    pr.push_back(vector_tiles);
+    totals.pop_front(5);
+}
+
+inline void paired_values(unsigned step, [[maybe_unused]] unsigned address) {
+    DataflowBuffer pr(masks), scales(max_a);
+    const unsigned start = step % 32 * 4;
+    pr.wait_front(vector_tiles);
+    if (step < 32) {
+        matmul_four<masks, values, 24, 4, false>(step);
+    } else {
+        matmul_four<masks, values, 24, 4, false, true>();
+        scales.reserve_back(1);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+        auto& state = *reinterpret_cast<Ordered*>(address);
+        auto column = reinterpret_cast<uint32_t*>(scales.get_write_ptr() << 4);
+        for (unsigned i = 0; i < 32; ++i) {
+            column[tile_offset(i, 0)] = state.scale[i];
+            column[tile_offset(i, 1)] = state.scale[i];
+        }
+#endif
+        scales.push_back(1);
+        scales.wait_front(1);
+        sdpa_load_fp32<BroadcastType::COL>(max_a, 0, 7);
+        scales.pop_front(1);
+        update_stripe<0>(start);
+        update_stripe<2>(start);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (unsigned j = 0; j < 4; ++j) {
+            pack_tile<true>(j, 24, start + j);
+        }
+        tile_regs_release();
+    }
+    pr.pop_front(vector_tiles);
+}
+}  // namespace ink::attn::wide

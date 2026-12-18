@@ -14,6 +14,20 @@
 #endif
 #ifdef INKLING_FP16_KV
 #include "sdpa_compute.hpp"
+#if defined(INK_FLOAT_CASTS) && defined(TRISC_PACK) && defined(__riscv_vector)
+namespace ink::attn::wide {
+inline void split_probability_words(const uint32_t* words, uint16_t* out) {
+    for (unsigned j = 0; j < 4096; j += lanes) {
+        auto bits = __riscv_vle32_v_u32m4(words + j, lanes);
+        __riscv_vse16_v_u16m2(out + j, __riscv_vnsrl_wx_u16m2(bits, 16, lanes), lanes);
+        __riscv_vse16_v_u16m2(out + j + 4096, __riscv_vnsrl_wx_u16m2(bits, 0, lanes), lanes);
+    }
+}
+}  // namespace ink::attn::wide
+#endif
+#ifdef INK_TILE_FLOAT
+#include "paired_page.hpp"
+#endif
 #ifdef INKLING_SFPU_ACCUM
 #include "ordered_pv.hpp"
 #ifdef INK_RESIDENT_ATTN
@@ -156,7 +170,31 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
     constexpr bool retile = false;
 #endif
 #endif
+#ifdef INK_TILE_FLOAT
+    const bool same_page = t.rows == 32 && (p.start + t.offset) % 128 <= 96;
+#ifdef INK_BIAS_TILES
+    constexpr bool initial_pages = true;
+    if (same_page) {
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+        bias_tiles(p, t, context, reinterpret_cast<const float*>(vectors));
+#endif
+        finish_vectors();
+    }
+#else
+    constexpr bool initial_pages = false;
+#endif
+#endif
     for (unsigned step = 0; step <= t.last - t.first; ++step) {
+#ifdef INK_TILE_FLOAT
+        if (same_page && (initial_pages || step >= 9)) {
+            q.wait_front(vector_tiles);
+            paired_probabilities(step, storage.get_write_ptr() << 4);
+            meter.lap(6);
+            paired_values(step, storage.get_write_ptr() << 4);
+            meter.lap(7);
+            continue;
+        }
+#endif
         unsigned page = t.last - step;
 #ifdef INK_RESIDENT_ATTN
 #ifdef INK_FRESH_ATTN
@@ -226,7 +264,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
             finish_vectors();
 #endif
             DataflowBuffer exponents(acc_b);
-#ifdef INK_FLOAT_CASTS
+#if defined(INK_FLOAT_CASTS) || defined(INK_TILE_FLOAT)
             constexpr unsigned exponent_tiles = 5;
 #elif defined(INKLING_SFPU_CAST)
             constexpr unsigned exponent_tiles = 1;
@@ -279,7 +317,13 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
             pack_tile(4, acc_b);
 #else
             for (unsigned j = 0; j < exponent_tiles; ++j) {
+#if defined(INK_TILE_FLOAT) && !defined(INK_FLOAT_CASTS)
+                // The tiled peak path consumes a five-tile buffer.
+                // Keep the same rotation for this four-tile fallback.
+                pack_tile(j % 4, acc_b);
+#else
                 pack_tile(j, acc_b);
+#endif
             }
 #endif
             tile_regs_release();
@@ -288,13 +332,8 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
             auto ptr = exponents.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 #ifdef INK_FLOAT_CASTS
-            auto words = reinterpret_cast<const uint32_t*>(ptr);
-            auto out = reinterpret_cast<uint16_t*>(pr.get_write_ptr() << 4);
-            for (unsigned j = 0; j < 4096; j += lanes) {
-                auto bits = __riscv_vle32_v_u32m4(words + j, lanes);
-                __riscv_vse16_v_u16m2(out + j, __riscv_vnsrl_wx_u16m2(bits, 16, lanes), lanes);
-                __riscv_vse16_v_u16m2(out + j + 4096, __riscv_vnsrl_wx_u16m2(bits, 0, lanes), lanes);
-            }
+            split_probability_words(
+                reinterpret_cast<const uint32_t*>(ptr), reinterpret_cast<uint16_t*>(pr.get_write_ptr() << 4));
             ptr += 4 * 4096;
 #endif
 #if defined(INKLING_SFPU_MASKED) || defined(INK_FLOAT_EXP8)

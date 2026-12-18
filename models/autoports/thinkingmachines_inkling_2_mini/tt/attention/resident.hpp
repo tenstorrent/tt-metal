@@ -137,6 +137,7 @@ __attribute__((noinline)) inline void bias_tiles(
 #endif
 #endif
 
+#ifndef INK_TILE_FLOAT
 // All 32 rows share a stripe. Keep four QK tiles in destination registers
 // through the probability encoding. For later pages unpack broadcasts 32
 // previous peaks. Pack returns 32x16 subtotals and one peak per row.
@@ -268,4 +269,5 @@ inline void resident_probability(
 #endif
     totals.pop_front(1);
 }
+#endif
 }  // namespace ink::attn::wide
