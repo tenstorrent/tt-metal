@@ -1,0 +1,42 @@
+# Served comparisons
+
+Run from the Metal checkout. Use a fresh absolute output path for each run. Keep the logs, token IDs and full reference logits local. The client connects only to an already running loopback endpoint. Keep the device lock around the server's entire lifetime and run offline jobs separately.
+
+## Accepted build and later comparisons
+
+Generate controls with the same snapshot and runtime environment as the server. The adapter warms eager and traced B1/B16 decode, uses plugin-compatible CPU sampling on the final prefill logits and feeds the device sampler's own outputs back for subsequent steps. These commands use Bash.
+
+```bash
+model="$PWD/models/autoports/thinkingmachines_inkling_2_mini"
+python="$PWD/python_env/bin/python"
+suite=models.autoports.thinkingmachines_inkling_2_mini.tests
+export INKLING_FILTER_PARALLEL=1
+out="$model/.local/checks-$(git rev-parse --short HEAD)"
+"$python" "$model/tools/job.py" --timeout 600 --idle 120 -- \
+  "$python" -m "$suite.replay" --controls --context 32768 --output "$out/generator"
+```
+
+With traced async serving, prefix caching, prompt token details and a 16-user limit enabled, run the client below. Allow at least 32,768 context and 65,536 KV tokens for the full profile. Supply the server's port. For development add `--profile smoke` to both invocations. Smoke uses shorter prompts and generations and does not establish long-context correctness.
+
+```bash
+"$python" -m "$suite.served" --port 8912 --generator "$out/generator" \
+  --record --output "$out/live"
+```
+
+Review before accepting. For each new build regenerate the offline controls. Replace `--record` by `--accepted /absolute/accepted/live` and choose a new output location. The baseline must have passed the same checks. The client records token IDs for every completion and fails on any token mismatch. It compares both greedy and seeded generators to HTTP twice, then checks ten staggered greedy requests with two generations exceeding 10k tokens. It verifies overlap of more than four generation intervals, compares six of those requests against fresh solo runs, and continues a 30k prompt with its exact answer and another 17 IDs. Reuse must hit at least all complete 128-token pages of the parent prompt. A separate cache salt forces a cold continuation, whose answer must match. `--idle` and `--deadline` set per-request idle and total timeouts in seconds. The outer device job still needs its own watchdog.
+
+## Replay captured trajectories
+
+Set `INKLING_CAPTURE_IDS=1` on the **eval harness** while recording short SWE tasks. This requests prompt and response IDs in streamed or complete chat responses. Keep the original replies.jsonl and use that same file for both builds. The pinned plugin rejects prompt logprobs, so the online request comparisons above are paired with full-vocabulary teacher forcing through the exact serving adapter offline.
+
+```bash
+"$python" "$model/tools/job.py" --timeout 7200 --idle 180 -- \
+  "$python" -m "$suite.replay" --replies "$replies" --task "$task_id" \
+  --context 65536 --output "$out/trajectory"
+```
+
+Repeat `--task` to select more tasks, or omit to replay all replies. Increase context to fit the longest selected request and use the server's `--chunk` size. The baseline stores one FP32 matrix per reply, 800,232 bytes per generated token. The candidate adds `--accepted /absolute/accepted/trajectory` and writes per-token KL(accepted || candidate), both top IDs and top-1 agreement to positions.jsonl. The position is the zero-based index of the input predicting the recorded target. The summary gives mean and p95 KL and top-1 agreement over all model-written tokens. Incomplete replies, missing tokens, counts disagreeing with usage, changed inputs, and nonfinite logits fail. A completed comparison reports the measured divergence without applying a synthetic accuracy threshold.
+
+## Verification
+
+The initial tooling estimate at 17:00:59 UTC was 0.20 h. The five CPU checks for stream handling, schedule, cache enforcement, capture validation and teacher-forcing alignment passed in 0.12 h including implementation. Run with `"$python" -m unittest "$suite.test_served"`. These tests use synthetic data. The scripts require separate device and endpoint runs to produce model evidence.
