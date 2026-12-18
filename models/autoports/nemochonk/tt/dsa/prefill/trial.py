@@ -29,6 +29,7 @@ def main():
             "tt.audit",
             "tt.bench_prompt",
             "tt.dsa.prefill.check_windows",
+            "tt.dsa.prefill.check_schedule",
             "tt.dsa.prefill.check_bridge",
             "tt.moe.trial",
             "tt.gdp.precision",

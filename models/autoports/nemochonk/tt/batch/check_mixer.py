@@ -82,8 +82,17 @@ def run(b, ckpt, index, folder, batches, depth, striped, flush_cols, overlap, co
         op, x, update = bind_mixer(layer, b, 0, res, out, batch)
         op()
         if expected is not None:
+            mismatches = {}
             for i, (a, actual) in enumerate(zip(expected, readback(x, update, batch))):
-                assert torch.equal(a, actual), (batch, i)
+                if not torch.equal(a, actual):
+                    name = ("normalized", "update", "residual", "history", "state")[i // 4]
+                    diff = a != actual
+                    if i < 12:
+                        per_user = diff.unflatten(-1, (batch, -1)).movedim(-2, 0)
+                    else:
+                        per_user = diff.reshape(16, -1).flip(0)
+                    mismatches[name, i % 4] = per_user.reshape(len(per_user), -1).sum(1).tolist()
+            assert not mismatches, (batch, mismatches)
             print("identical", batch, flush=True)
         subset = pos[:batch]
         good = bool(check("normalized", x, gold["attention_input"][subset]))

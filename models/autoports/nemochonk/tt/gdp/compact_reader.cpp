@@ -131,13 +131,20 @@ void kernel_main() {
             cb_push_back(25, 6);
         };
 #ifdef NEMO_EARLY_GATE
-        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 1);
-        noc_async_read_one_packet(projected + item * 1568 + 1408, src + 3 * 2048 + 1408, 32);
-        noc_async_read_barrier();
-        publish_gates();
+        const bool early = get_compile_time_arg_val(0) == 1 || u == 0;
+        if (early) {
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 1);
+            noc_async_read_one_packet(projected + item * 1568 + 1408, src + 3 * 2048 + 1408, 32);
+            noc_async_read_barrier();
+            publish_gates();
+        }
+#else
+        constexpr bool early = false;
 #endif
 #ifdef NEMO_PIPELINED
-        cb_push_back(22, 3);
+        if (early) {
+            cb_push_back(22, 3);
+        }
 #endif
         if (!u) {
             noc_semaphore_wait(ready, 1);
@@ -146,13 +153,13 @@ void kernel_main() {
         noc_async_read(projected + item * 1568, src + 3 * 2048, 1568);
         noc_async_read_barrier();
 #ifdef NEMO_PIPELINED
-        cb_push_back(22, 1);
+        cb_push_back(22, early ? 1 : 4);
 #else
         cb_push_back(22, 4);
 #endif
-#ifndef NEMO_EARLY_GATE
-        publish_gates();
-#endif
+        if (!early) {
+            publish_gates();
+        }
         for (uint32_t t = 0; t < 3; ++t) {
             if (lane.position >= 0) {
                 noc_async_write(src + (t + 1) * 2048, hist.get_noc_addr(lane.id) + 1408 * t, 1408);

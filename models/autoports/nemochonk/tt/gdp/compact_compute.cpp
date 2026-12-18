@@ -359,15 +359,21 @@ void kernel_main() {
     cb_wait_front(taps, 4);
     cb_wait_front(scaler, 1);
     for (uint32_t u = 0; u < get_arg_val<uint32_t>(2); ++u) {
-#ifndef NEMO_EARLY_GATE
-        conv();
+#ifdef NEMO_EARLY_GATE
+        // Only the first wave overlaps with the input projection.
+        const bool early = get_compile_time_arg_val(0) == 1 || u == 0;
+#else
+        constexpr bool early = false;
 #endif
+        if (!early) {
+            conv();
+        }
         gates();
         cb_wait_front(factors, 2);
         decay_state();
-#ifdef NEMO_EARLY_GATE
-        conv();
-#endif
+        if (early) {
+            conv();
+        }
         cb_wait_front(vectors, 10);
         cb_wait_front(vector_exact, 10);
         system_matrices();

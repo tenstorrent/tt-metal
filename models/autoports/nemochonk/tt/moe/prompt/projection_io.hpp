@@ -33,13 +33,20 @@ void await_panel(uint32_t start, uint32_t sem, uint32_t active) {
 #endif
 #ifdef NEMO_L1_PROJECTION
 constexpr uint32_t tilers = shared + 32;
+// On the 16 tilers, one acknowledgement byte per panel prevents a
+// later read by a fast peer from retiring a slow peer's earlier panel.
+// The 40 consumers use these semaphore numbers for ready flags instead.
+void await_readers(uint32_t panel) {
+    const uint32_t shift = 8 * (3 - panel % 4);
+    auto ack = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(12 + panel / 4));
+    noc_semaphore_wait_min(ack, 40 * (0x01010101u & (~0u << shift)));
+}
 void distribute(uint32_t index) {
     auto x = TensorAccessor(accessor, get_arg_val<uint32_t>(36), 6144);
-    auto ack = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
     for (uint32_t start = 0; start < batch; start += 128) {
         uint32_t panel = start / 128;
         if (panel >= 4) {
-            noc_semaphore_wait_min(ack, 40 * (panel - 3));
+            await_readers(panel - 4);
         }
         await_panel(start, 8, batch - start < helpers ? batch - start : helpers);
         uint32_t end = start + 128 < batch ? start + 128 : batch;
@@ -58,6 +65,9 @@ void distribute(uint32_t index) {
         // Nothing else pushes into this ring until ack releases space.
         cb_pop_front(27, ready);
     }
+    // The expert activation store aliases the tilizer. No consumer
+    // may still be fetching the last panel when that alias goes live.
+    await_readers((batch - 1) / 128);
 }
 void collect(uint32_t start, uint32_t index) {
     // CB27 is allocated jointly on the up and down workers. Every reader
@@ -72,8 +82,9 @@ void collect(uint32_t start, uint32_t index) {
     }
     noc_async_read_barrier();
     cb_push_back(27, 96);
-    if ((start + 32) % 128 == 0 && start + 32 + 384 < batch) {
-        signal(tilers, 16, 0);
+    if ((start + 32) % 128 == 0 || start + 32 >= batch) {
+        const uint32_t panel = start / 128;
+        signal(tilers, 16, 12 + panel / 4, 1u << (8 * (3 - panel % 4)));
     }
 }
 #endif
