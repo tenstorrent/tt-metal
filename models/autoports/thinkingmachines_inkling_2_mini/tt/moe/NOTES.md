@@ -18,13 +18,14 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 16:16 | Router accumulation | 0.10 | 0.07 | Three 24-tile dot products with an FP32 SFPU sum reproduced both near ties at visits 18 and 23. Removed the experiment and retained all acceptance checks. |
 | 16:20 | Attribute numerical differences | 0.10 | 0.04 | 75c913454f9 added packed CPU arithmetic at the device-selected expert IDs. Tested at a0bbd34910. Matched-choice rank relative error was 0.00185–0.00207 for visits 18, 23 and 47. The independent choice checks still failed on the same two near ties. |
 | 16:40 | Profile and split DRAM readers | 0.22 | 0.15 | f02957a74d6, opt-in only. Gate and up reads on the writer for 2–4 worker rows reduced median worker time from 97.8 to 91.5–93.0 µs at B1. At B16, two rows reduced visits 0 and 5 from 686.62/582.22 to 623.00/532.52 µs. Outputs identical across all tested variants. |
+| 16:50 | Match decoder expert sums | 0.16 | 0.15 | 076a3f21922 gathered the FP32 partial before each expert. First 32 rows on all 4 ranks now agree bitwise with decoder on 25 cases over five visits. Full shared prefixes agree at all lengths. 2048 tokens took 10.58 ms vs 10.38 ms on visit 5. Independent CPU routing discrepancies persist at visits 18 and 23. |
+| 16:52 | Trim final decoder expert wave | 0.10 | 0.14 | 7d503b4ddd0 omitted unused experts. Across 5 visits, three rows of gate/up on the writer lowered B1/B3/B16 median worker times from 97.77/298.92/577.56 µs to 88.26/222.82/500.52 µs. 60 probes passed with identical overlaps. |
 | 17:00 | Expert accuracy attribution on CPU | 0.12 | 0.03 | 2f89fc5949b tested 32 actual dispatched positions. Holding expert IDs fixed, inner weights were BF16-exact. Relative errors in the table below. |
 | 17:01 | Opt-in decoder and dynamic replay | 0.06 | 0.02 | c796e391aff adds dual-reader configuration to decoder with CB51 aliased onto CB1 after routing. Full-model validation is separate. |
-| 17:08 | Scaled cache | 0.16 | active | Prepare all 24 physical layers and compare a saved expert per layer bitwise with FP32 reconstruction on all ranks. |
-| 17:06 | Earlier scratch clear | 0.10 | active | Overlap zeroing with router and delay scale tile expansion until gate/up is in flight. |
-| 17:03 | Device precision | 0.22 | active | Check lower activation and input terms in the unused half of each tile. |
-| 16:52 | Trim final decoder expert wave | 0.10 | 0.14 | 7d503b4ddd0 omitted unused experts. Across 5 visits, three rows of gate/up on the writer lowered B1/B3/B16 median worker times from 97.77/298.92/577.56 µs to 88.26/222.82/500.52 µs. 60 probes passed with identical overlaps. |
-| 16:50 | Match decoder expert sums | 0.16 | 0.15 | 076a3f21922 gathered the FP32 partial before each expert. First 32 rows on all 4 ranks now agree bitwise with decoder on 25 cases over five visits. Full shared prefixes agree at all lengths. 2048 tokens took 10.58 ms vs 10.38 ms on visit 5. Independent CPU routing discrepancies persist at visits 18 and 23. |
+| 17:03 | Device precision | 0.22 | 0.14 | 92ba17f7f31 passed all 40 device tests on micro_fp32. Lower input and activation precision results below. |
+| 17:06 | Earlier scratch clear | 0.10 | active | Overlap zeroing with routing and delay scale tile expansion until gate/up streams. |
+| 17:08 | Scaled cache and wiring | 0.16 | 0.10 | 045c652d02e and b6414b7c88b prepare and load 46 GiB across all 24 physical layers separately. Verified a saved expert per layer bitwise against FP32 reconstruction on all ranks. |
+| 17:14 | Wide scaled prefill | 0.40 | active | 83141bfadea tests scaled expert factors and 52fa920d47e adds either or both low terms. Compare all four ranks and all 579 distinct positions to decoder. |
 
 ### Device results on 8f3296e606b
 
@@ -66,3 +67,21 @@ At visits 0, 5, 18 and 23 all selected experts use NVFP4. The inner product E2M1
 | Plus low input | 0.00121–0.00148 | 0.00128 |
 | Plus low routed activation | 0.00107–0.00162 | 0.00153 |
 | Both low terms | 2.44–3.20 × 10⁻⁶ | 2.96 × 10⁻⁶ |
+
+
+### Scaled expert device measurements
+
+S separates FP32 outer factors from the BF16 inner weights. X adds the BF16 residual of the normalized input, including in router projections. A adds the BF16 residual of the activation after multiplying the routing weight and the down factor. XA retains both terms. For B1–16, the decoder uses the bottom two tile faces for these residuals. The down projection carries two independent FP32 accumulators through the selected experts and merges them only after the last group.
+
+The table gives median worker time and relative TP-sum error over visits 0, 5, 18, 23, 47 on the 32-row micro golden. All 40 cases in 92ba17f7f31 matched selected IDs and preserved the first row bitwise across batch sizes. The maximum XA relative error was 0.001082 at B1 and 0.000931 at B16.
+
+| Mode | B1 µs | B1 error | B16 µs | B16 error |
+|---|---:|---:|---:|---:|
+| S | 88.56 | 0.002282 | 507.71 | 0.002133 |
+| X | 88.51 | 0.001502 | 507.66 | 0.001547 |
+| A | 91.74 | 0.001223 | 626.27 | 0.001663 |
+| XA | 92.29 | 0.000706 | 628.61 | 0.000848 |
+
+For grouped prefill, pass the factors tensor after the four original weight tensors. X takes a separate row-major BF16 input with the same padded [rows,2304] shape as the high input. With either low term enabled, use 16-token groups and exact accumulation. At 2048 rows, XA allocates 1240 KiB of CBs per worker. Reading the expert inputs from DRAM frees the L1 needed for the second FP32 accumulator.
+
+Averaged over all 48 short goldens, repeating the 579 positions when necessary, 16-token groups produce 15.77, 40.04 and 135.38 waves for 128, 512 and 2048 tokens. The XA DRAM floors, including repeated router matrices, gate/up and down blocks, repeated high and low inputs on nine workers and dense outputs, are 1.16, 3.20 and 11.26 ms. At 2048 tokens the input reads alone take 2.65 ms at 512 GB/s. S retains 32-token groups and a persistent input stripe. Its corresponding floors are 0.81, 1.58 and 4.60 ms.
