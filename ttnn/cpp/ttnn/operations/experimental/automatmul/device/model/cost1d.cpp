@@ -417,7 +417,7 @@ double power_ratio(const std::string& dtype, const std::string& fid, int64_t sh,
     }
     return 1.0;
 }
-// busy core-cycles of n cores at per_core cycles each with d16 MVMUL cycles per core (16 per pair per phase); CAL2
+// busy core-cycles of n cores at per_core cycles each with d16 MVMUL cycles per core (c2::mv_pair_cycles per pair: 16 x phases, 8 x phases at th 8 / 16); CAL2
 // (DESIGN §2.72): x clk::in0_k of the activation's format (atb: its bytes per 32-row page)
 double busy_1d(const std::string& dtype, const std::string& fid, bool il, int64_t sh, int64_t sw, int64_t n, double per_core,
                double d16, double atb) {
@@ -658,10 +658,11 @@ double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, d
     // at f < g_up). The door time in cycles is then non-increasing as f falls everywhere, not only on the grid:
     // rounding f to the nearest grid point applied the factor of g_dn to the channel time at f > g_dn, a saw of up to
     // +7 % in cycles at each half step as the clock fell (sub84 prep forced pcn 3 ibw 8 near: 17102 -> 16741 -> 16381
-    // -> 16020 -> 16993 cycles at 1.075 / 1.05 / 1.025 / 1.0 / 0.975 GHz). HELD (coordinator, 2026-12-17): one of its
-    // moves measured slower (Galaxy tra_m32 prep pcn 1 -> pcn 2 1x2, +1.3 %, 290746): debug hook 1D_KGRID=1 opts in
-    // (A / B only); the default is the nearest grid point's factor, as before
-    const bool kgrid = debug::get_or("1D_KGRID", "") == "1";
+    // -> 16020 -> 16993 cycles at 1.075 / 1.05 / 1.025 / 1.0 / 0.975 GHz). Held at first (Galaxy tra_m32 prep pcn 1 ->
+    // pcn 2 1x2 measured +1.3 %, 290746: the 75 W clock solve's error, gone with FIT2c's duty form); landed by PLN3
+    // (DESIGN.md 2.61): on the head its two moves measure faster. Debug hook 1D_KGRID=0: the nearest grid point's
+    // factor, as before (A / B only)
+    const bool kgrid = debug::get_or("1D_KGRID", "1") != "0";
     std::vector<std::pair<int, double>> slow_dn, slow_up;
     const double g_up = kresp_grid(f, true), chb_up = noc::ch_bclk(g_up);
     if (!lb) {
@@ -3577,7 +3578,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     double busy;
     {  // NTP: power per busy cycle by FPU duty, with ACT's points below the 2D range (_mode1d); FIT2c: every 1D plan
         const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc;
-        busy = busy_1d(dtype, fid, ilq, sh, sw, n, per_core, double(16 * c2::phases(fid) * Mt * pcn * Kt), double(atb));
+        busy = busy_1d(dtype, fid, ilq, sh, sw, n, per_core, double(c2::mv_pair_cycles(fid, cfg.th) * Mt * pcn * Kt), double(atb));
     }
     const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * osc;
@@ -3884,7 +3885,7 @@ bool lb_above(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, cons
     const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc;
     double busy;
     const int64_t atb = cfg.atbv();
-    busy = busy_1d(dt, fid, il_applies(cfg), sh, sw, n, per_core, double(16 * c2::phases(fid) * Mt * pcn * Kt),
+    busy = busy_1d(dt, fid, il_applies(cfg), sh, sw, n, per_core, double(c2::mv_pair_cycles(fid, cfg.th) * Mt * pcn * Kt),
                    double(atb));
     const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * cfg.osc();

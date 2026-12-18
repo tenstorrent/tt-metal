@@ -12994,6 +12994,30 @@ fastest on the device). Part of it is the harvest: the op places on the column m
 so the routes the doors share are not the modelled ones. Both read phases end 2-2.4 k cycles after the model's while the
 tails (last block's compute + writer) are 1 k shorter than priced (pcn 1: 2.0 k, pcn 2: 2.7 k measured).
 
+**1D_KGRID landed (PLN3, 2026-12-18; 73fbeceecbc).** On the head 0ed29737dc2 (CAL's clock per MeshDevice and FIT2's
+duty form, piece 10, which removed the 75 W clock error behind the pcn 1 -> pcn 2 move above) the door factor between
+kresp_clock's grid points moves two picks, both on the Galaxy, both measured faster: tra_m32 prep pcn 2 ibw 8 1x2 tt near
+(the head's pick, 13.752 priced) -> pcn 1 ibw 16 tt near (13.728), and il_q27_inproj_m128 prep under the fabric bit
+ibw 32 -> 16 (72.720 -> 72.412). Prices only: glx sub84 / sub86o prep -1.5 / -1.0 %, glx tra_m32 fabric on -0.7 %, qb2
+t5120_m128 prep +1.6 % (every die). Default on; debug hook 1D_KGRID=0: the nearest grid point's factor (A / B only).
+test_automatmul_door_clock steps every configuration at 25 MHz. Offline vs 0ed29737dc2 (model mode): 332 / 498 / fabric
+on 1 / 0 / 1 picks (above); 551 accuracy model stamped -0.010 / 0.065 -> -0.009 / 0.064, solved +0.004 / 0.055 (same),
+die mode stamped -0.008 / 0.065 -> -0.008 / 0.064, solved +0.005 / 0.056 (same) (with the straddle term above); clock scans
+at 25 MHz 1.35-0.8 GHz: 0 rises (105 1D-picked cases, 18 door_clock configurations); determinism bit-identical (3 reps
+on fresh threads, fabric on); planning max 74 ms; krn audit of both moved programs clean (doors OK, RVL SAFE, writes
+posted), fabric off and on.
+
+- Device (round 2; tree pln3_73fbeceecbc = this change on 0ed29737dc2, gated build, -Werror; template v2, reset first, end
+  reset served, host reset on exit; `scratchpad/pln3/dev/out_29189{6,7}`). Galaxy 291896 (bh-glx-110-a09u20 dies 1
+  (0x3ffb) and 0 (0x3fbf)), ABBA new / old / tt, us: tra_m32 prep (the device planner's pick: pcn 1 ibw 16 tt near)
+  13.626 / 13.624 vs pcn 2 ibw 8 1x2 13.742 / 13.739 (d1, **0.992**), 13.541 / 13.532 vs 13.752 / 13.751 (d0, **0.984**);
+  tt-metal 14.257 / 14.235, 14.324 / 14.206 (0.956 / 0.951). il_q27_inproj_m128 prep under FABRIC_BIT=1 (the planner's
+  ibw 16, dedicated in0 sender) 71.512 / 71.394 vs ibw 32 73.131 / 73.122 (d1, **0.977**), 73.978 / 73.877 vs 75.464 /
+  75.480 (d0, **0.980**); tt-metal 83.16 / 83.39, 85.97 / 85.84 (0.858 / 0.861). PCC 0.999963-0.999965 every arm.
+  test_automatmul_door_clock (every configuration at 25 MHz steps) 9 passed and test_automatmul_plan_determinism 1 passed
+  on the Galaxy and on QB2 291897 (qb2-120-p01t01), whose tra_m32 pick is unchanged (pcn 2 ibw 8 near, 13.72 / 13.67 on
+  d0 / d1). Both moves faster than the picks they replace and under tt-metal's best.
+
 **PLN3-1, the in-situ door rate: the column model's routes on a 7-west die (found, not priced).** QB2 291897
 (qb2-120-p01t01 d1, mask 0x3fd7, 7 west; tree pln3_73fbeceecbc; template v2, reset first, end reset served) repeats
 291303's d0 on another 7-west die: tra_m32 prep pcn 1 ibw 16 near 13.642 / 13.645, pcn 2 ibw 16 1x2 near 13.979 / 13.981
@@ -13928,6 +13952,41 @@ hotfixes; device results: DEVICE_TINY2 below).
   with the joint fix the planner picks among BANDS / tiny 1D / 2D at the measured costs: DEVICE_TINY2.
 - **(a) K split at short K:** DEVICE_TINY2 (zones of k1 / k2 / k4 at M 9, K 512 / 1024, N 256, QB2 292950).
 
+### 2.75 Tiny tiles' TDP duty: 8 MVMULs per fidelity phase per pair (NAT14, 2026-12-18; lands with TINY2 §2.74)
+
+**Mechanism.** The clock's fixed point weights a plan's busy cycles by `clk::duty_k` at the FPU duty d = MVMUL cycles /
+kernel cycles (§1.8, §2.10). Every model counted 16 x phases MVMUL cycles per tile pair, the 32-row tile's 4 face pairs
+x 4 cycles. An in0 tile of <= 16 rows (th 8 and th 16 alike) is llk_math_matmul.h's 16x32 in0 class: 8 MVMULs per
+fidelity phase (Spec: llk; TINY2's one-core probe QB2 292943: 11.05 / 12.05 cycles per pair per phase at th 8 / 16 =
+8 MVMULs + the partial-face turnaround). With 16 x phases over TINY2's ~24-cycle pair (HiFi2) the duty read 1.33 and
+the QB2 solve pinned low; with the old 17-19-cycle pair it cancelled (QB2 prices right by accident, Galaxy 0.62-0.87).
+- `hw::mvmul_pair_cycles(th, fid)` / `cost2d::internal::mv_pair_cycles(fid, th)`: 16 x phases at 32 rows, 8 x phases
+  below. Used by cost2d `kernel_busy` (5 call sites, cfg.th) and `grid_lb`'s bound (kw.th), cost1d `busy_1d` (2 sites).
+- BANDS (cost_bands_sim: `closed`, the BANDS_SIM loop, `lower_bound`): a tiny-tile member's compute cycles count at
+  `duty_k` of that duty (`tiny_busy`), as cost2d does; 32-row members keep the raw cycles (unchanged prices). The bound
+  uses the same form, so it stays below the estimate.
+- 32-row prices are bit-identical (offline: every th 32 cell of the table below unchanged).
+
+**Joint check (offline, the measured plan forced; price / measured, mean [min, max], mean |1 - r|).** Harness tags:
+d0 = NAT7 c16f65de4e5 + head a7736148d28 (before), dj = + this + TINY2 ff30cd39aec (pair). Cells: Galaxy probe9
+292916 (M 1024 N 2048 K 2048 / 4096, sw 1 / 2 / 4), NAT10 mech 292623 (QB2) / 292624 (Galaxy), NAT7 crossover 291951
+(QB2), QB2 probe9 292896 (fp32 only: its bf16 arms ran the retile route, T-3), TINY's 8-row ABBA 291906 / 291686.
+
+| plat | th / plan | n | d0 | dj (duty + pair) |
+|---|---|---|---|---|
+| Galaxy | th16 2D | 19 | 0.746 [0.618, 0.896] e 0.254 | 0.999 [0.919, 1.104] e 0.036 |
+| Galaxy | th16 BANDS | 2 | 0.897 e 0.103 | 1.006 e 0.015 |
+| QB2 | th16 2D | 31 | 0.954 [0.813, 1.044] e 0.052 | 1.007 [0.957, 1.124] e 0.034 |
+| QB2 | th16 BANDS | 14 | 0.912 [0.807, 1.105] e 0.118 | 0.987 [0.812, 1.121] e 0.059 |
+| both | th32 2D | 34 | 0.965-0.987 e 0.043-0.047 | identical |
+
+**8-row BANDS (TINY's ABBA) is not matched yet:** small cells move from 0.78-0.98 to 0.86-1.09, but the
+large compute-heavy cells over-price after the pair term (Galaxy M 64 K 8192 N 16384 bf16 HiFi4 0.996 -> 1.491, M 40
+1.002 -> 1.286; QB2 M 128 K 8192 N 28672 bf8 1.456 -> 1.581). The duty is not the gap: counting MVMUL cycles only
+(k = d) moves the Galaxy M 64 cell to 1.27; its priced compute end (1143 us at 0.85 GHz) is 2.2x the cores' busy cycles
+/ clock (the BANDS member chain's wait on the weight plus the compute; not yet traced to a mechanism). Open; the
+pick moves this causes need a device ABBA before the two terms land.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -14110,12 +14169,9 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   over-prices full-die near layouts (t5120_m128 prep 1D -> BANDS, glx priced 80.9 -> 97.0 us); by the user's harvest
   decision a margin is for cells that would otherwise be over tt-metal, and none is. Beyond it the least-loaded doors run
   about 4 % over the price (ramp and a small uniform loss), FIT4's block-period side.
-- **PLN2-1: the 1D strip door factor saws between kresp_clock's 0.1 GHz grid points (open; fix held).** Up to +7 % in
-  cycles at each half step as the clock falls (§2.54). The fix (1D_KGRID=1) is monotone at every clock; in model mode it
-  moves glx sub86o prep amm -> tt near (measured 0.994 / 1.000), glx il_q27_inproj fabric on (0.979) and glx tra_m32
-  prep pcn 1 -> pcn 2 1x2, 0.4-3.0 % slower (291302) and 1.3 % (290746). The tra move is the Galaxy clock solve (pcn 1
-  solved 1.324 vs 1.346 stamped; at the stamped or any pinned clock 1D_KGRID keeps pcn 1) plus PLN3-1; held until one of
-  the two is priced.
+- **PLN2-1: the 1D strip door factor saws between kresp_clock's 0.1 GHz grid points.** CLOSED (PLN3, §2.61): 1D_KGRID
+  landed on 0ed29737dc2; its two moves (Galaxy tra_m32 prep pcn 2 ibw 8 -> pcn 1 ibw 16, il_q27_inproj prep under the
+  fabric bit ibw 32 -> 16) measure 0.984-0.992 and 0.977-0.980 of the picks they replace (291896).
 - **PLN-2: the fused bias read itself was unpriced in 2D / 1D / GATHER.** CLOSED (PLN2, §2.54): priced from its data
   movement in all three; hidden behind the last block on every suite cell (no price moves).
 - **PF-1: 2D fp32 ibw 4, the absolute time and the prefetch loss (open; not release-blocking: the pick side is
@@ -16177,6 +16233,15 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   - Next: the per-block zones were lost to the profiler buffer (block 1-2 stamps of 64 requests per core fill it before
     block 1's I1_BAR); rerun with 16 stamped requests per core and blocks 0-3 zoned only, then price the rows' share of
     the doors with the credit window as the slot count (a closed form in the window, not a queue test).
+  **FIT4 (2026-12-18): the zones are in (exabox 291729, qb2-120-p03t06 d0 at 1.35 GHz, tree 8c47acd3797, FIT2's
+  fit2_zones.py: 16 stamped requests of block 1 per core and every block's I1_* / X_* zones, 20 / 10 blocks complete; out
+  /data/tcheda/ibwx/out_291729 prof_h8on / h8off / h16on / h16off, an/fz_an.py).** il_head_m32 in place pcn 20 1 x 4
+  blind, 97 readers. ILNOC1 on, ibw 8: kernel end 1.164 / 1.177 M cycles (BRISC / NCRISC; 862 / 872 us), steady block
+  period 56.6-59.4 k from block 6, each block's landings spread over ~0.1 M (about two blocks) between the first and the
+  last reader, block 0's own 9 k .. 162 k; ibw 16: 1.220 / 1.237 M, period 122-130 k. ILNOC1 off: blocks land in pairs
+  (a 10-11 k step then a 70-150 k step: the readers run two blocks ahead in turns), 1.215 / 1.229 M (ibw 8), 1.225 /
+  1.240 M (ibw 16). The head prices on 925.1 / 928.4 us (ibw 8 / 16; +6 / +3 % over the zoned NCRISC end) and off
+  1106.8 / 1107.2 us (+23 / +21 %): DBK-1's tail is the larger miss with ILNOC1 off (not the default).
 - **FIT2-2 (2026-12-17, §2.48 FIT2 piece 5): C_REM_SWITCH -> 0 and C_BLK_FB from 289682.** Measured; 48 + 66 and 33 +
   39 pick moves offline: land with their own device ABBA.
 - **FIT2-3 (CLOSED 2026-12-18, FIT4): the harvest margin on the Galaxy is right, not an over-price.** About half the
