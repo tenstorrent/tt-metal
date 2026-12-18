@@ -35,25 +35,27 @@ constexpr uint32_t M2_NCHUNK = 0, M2_LASTVALID = 1;
 // xchg region (DM-only, same L1 address on every core), word offsets
 constexpr uint32_t X_HIST = 0;                          // local histogram [256]
 constexpr uint32_t X_INBOX = X_HIST + NBINS;            // [2 rounds][256]: slice owner's inbox [core][slice bin]
-constexpr uint32_t X_MERGED = X_INBOX + 2 * NBINS;      // leader: [2 rounds][256] chip histogram (merged slices)
-constexpr uint32_t X_MS = X_MERGED + 2 * NBINS;         // merged-slice staging [256]
-constexpr uint32_t X_RES1 = X_MS + NBINS;               // leader result round 1 [16]: b1, above
+constexpr uint32_t HWORDS = NBINS + 64;                 // chip histogram packet: 256 bins | slice totals [G]
+constexpr uint32_t X_MERGED = X_INBOX + 2 * NBINS;      // leader: [2 rounds][HWORDS] chip histogram (merged slices)
+constexpr uint32_t X_MS = X_MERGED + 2 * HWORDS;        // merged-slice staging [256]
+constexpr uint32_t X_STOT = X_MS + NBINS + 4;           // leader: slice totals [64][4] (16 B per slice owner)
+constexpr uint32_t X_RES1 = X_STOT + 256;              // leader result round 1 [16]: b1, above
 constexpr uint32_t X_RES2 = X_RES1 + 16;                // leader result round 2 [16]: b2, above, ties, chip quota
 constexpr uint32_t X_QUOTA = X_RES2 + 16;               // tie quotas of the cores [64] (from the slice owner)
-constexpr uint32_t X_MX = X_QUOTA + 64;                 // leader: [64][16] row maxima (order keys) of the cores
-constexpr uint32_t X_MAXR = X_MX + 64 * NH;             // chip max per head [16] (fp32 bits, from the leader)
+constexpr uint32_t X_MAXR = X_QUOTA + 64;               // combiner: chip max per head [16] (fp32 bits)
 constexpr uint32_t X_MYMX = X_MAXR + NH;                // staging of my sends [16]
 constexpr uint32_t X_META = X_MYMX + NH;                // copy of meta for BRISC [16]
 constexpr uint32_t X_ML = X_META + 16;                  // leader: M, l staging [16 heads][4 words]
 constexpr uint32_t X_STG = X_ML + 64;                   // staging [256]
 constexpr uint32_t X_SEND = X_STG + 256;                // partial staging: [8 d tiles][16 rows x 32 words]
-constexpr uint32_t X_WORDS = X_SEND + 8 * 512;
+constexpr uint32_t X_MX = X_SEND + 8 * 512;             // combiner: row maxima of the cores [64][16] (fp32 bits)
+constexpr uint32_t X_WORDS = X_MX + 64 * NH;
 
 // leader landing of the chips' partials (cb_land): rows r = 4c + h (chip c, head h of this chip), LROW bytes each:
 // 256 bf16 of o_c (normalized partial), then fp32 M_c (chip max), fp32 l_c (chip sum), zero padding to 288 cols
 constexpr uint32_t LROW = 576;
 constexpr uint32_t LPAGES = 9;  // tilize width (tiles)
-constexpr uint32_t L1_EMPTY_KEY = 0x00800000u;  // order key of -3.4e38 (row max of a core with no keys)
+constexpr uint32_t M_EMPTY = 0xFF7FFFFFu;      // -3.4e38 (fp32 bits): row max of a core with no keys
 constexpr uint16_t L_EMPTY = 0x0DA2;              // bf16 1e-30: l of a core with no keys (keeps 1/l finite)
 
 }  // namespace mqa

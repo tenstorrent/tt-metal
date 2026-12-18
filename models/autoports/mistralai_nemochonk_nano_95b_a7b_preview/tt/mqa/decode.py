@@ -147,7 +147,7 @@ class MQADecode:
             setattr(self, k, v)
         self.dbg = self.dbgk = None
         ngroups_max = -(-npt // G)  # local key groups (one per block) per core
-        self.keycap = -(-ngroups_max // 32) * 1024  # keys in score-tile face order
+        self.keycap = -(-ngroups_max // 32) * 1024  # keys: 32 per owned group (key_code in mqa_decode_role.cpp)
         if debug:
             self.dbgk = _rm(mesh, (batch * G, self.keycap // 2), ttnn.uint32,
                             data=torch.zeros(batch * G, self.keycap // 2, dtype=torch.int32))
@@ -185,14 +185,15 @@ class MQADecode:
         o_stage = o_sel + al((16 + SELCAP) * 4)
         o_lq = o_stage + 8192
         o_lh = o_lq + nd * 2048
-        dm_bytes = o_lh + 2 * nd * 1024
+        HB = HPP["HWORDS"] * 4  # chip histogram packet: bins | slice totals
+        dm_bytes = o_lh + 2 * nd * HB
         cb = {}
         for name, dt, pages in (
             ("const", bf, N_CONST), ("in", bf, N_IN), ("meta", bf, 1), ("qa", bf, N_QA), ("qsel", bf, 32),
             ("wsel", bf, 4), ("tmp", f32, 2), ("kidx", b8, 64), ("kold", b8, 4), ("patched", b8, 4),
             ("relu", f32, 8), ("scores", f32, 2), ("kvrm", bf, 32), ("kv", bf, 32), ("amask", bf, 2),
             ("s", f32, 2), ("p", f32, 2), ("m", f32, 2), ("l", f32, 2), ("cm", f32, 1), ("corr", f32, 2),
-            ("rs", f32, 1), ("o", f32, 16), ("mx", f32, 2), ("M", f32, 4), ("ofin", bf, 16), ("qrm", bf, N_QA),
+            ("rs", f32, 1), ("o", f32, 16), ("mx", f32, 2), ("M", f32, 5), ("wsc", bf, RT), ("ofin", bf, 16), ("qrm", bf, N_QA),
             # the leader's final tiles follow its combiner tiles without wrapping (LLK tile indices do not wrap)
             ("stackrm", bf, ndt_max * RT * 2), ("stack", bf, ndt_max * RT * 2 + LPAGES),
             ("cout", bf, ndt_max + 8),
@@ -207,7 +208,7 @@ class MQADecode:
                      o_xchg=o_xchg, o_keys=o_keys, o_sel=o_sel, o_stage=o_stage, o_lq=o_lq, o_lh=o_lh, **cb, **sems)
 
         # ---- cross-chip: CCL staging (L1 on the CCL core) and global semaphores on the group cores
-        q_off, h_off, p_off = 0, batch * 2048, batch * 2048 + 2 * batch * 1024
+        q_off, h_off, p_off = 0, batch * 2048, batch * 2048 + 2 * batch * HB
         stg_bytes = p_off + batch * nd * 4 * LROW
         rows = -(-stg_bytes // 1024)
         shard = ttnn.ShardSpec(crs([cc]), [rows, 256], ttnn.ShardOrientation.ROW_MAJOR)
@@ -262,8 +263,8 @@ class MQADecode:
                                 pk.append([stg + q_off + u * 2048, 2048, vl[u].x, vl[u].y,
                                            cb_addr(cb["cb_dm"], o_lq + r * 2048), GQ, 1, rng])
                             else:
-                                pk.append([stg + h_off + (rnd * batch + u) * 1024, 1024, vl[u].x, vl[u].y,
-                                           cb_addr(cb["cb_dm"], o_lh + (rnd * nd + r) * 1024), (GH1 if rnd else GH0),
+                                pk.append([stg + h_off + (rnd * batch + u) * HB, HB, vl[u].x, vl[u].y,
+                                           cb_addr(cb["cb_dm"], o_lh + (rnd * nd + r) * HB), (GH1 if rnd else GH0),
                                            1, rng])
                     ph.append((sem, cnt, pk))
                 pk = []
@@ -371,10 +372,8 @@ class MQADecode:
             pos, val = [], []
             for g in range(self.G):
                 row = k[u * self.G + g]
-                n = torch.arange(row.shape[0])  # face order (mqa_decode_role.cpp key_code)
-                b, f, r, c = n // 1024, (n // 256) % 4, (n // 16) % 16, n % 16
-                i = b * 32 + (f // 2) * 16 + r
-                pos.append(self.local_to_pos((g + i * self.G) * 32 + (f % 2) * 16 + c, chip))
+                n = torch.arange(row.shape[0])  # key n = 32 i + c (mqa_decode_role.cpp key_code)
+                pos.append(self.local_to_pos((g + (n // 32) * self.G) * 32 + n % 32, chip))
                 val.append(row)
             res.append((torch.cat(pos), torch.cat(val)))
         return res
