@@ -238,6 +238,9 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 22:50Z compile_all (lead's job, all three compile flags on) ended rc=stall: not a device hang (no op running in
+  the triage) but the cold compile of the warm-up (~18 min) with my grep filter hiding all output from the 900 s
+  watchdog. Requeued as compile_all2 unfiltered with a 2400 s stall limit; the board reset cost ~2 min.
 - 22:1xZ MQA decode small-t gain defect root-caused: at t < 32 one chip holds every key; the leader computes
   o * w * tf32(1/w) = o(1 +- 2^-11) on bf16 partials, then rounds to bf16 with ties away from zero, so every tie of a
   head moves the same way (-0.28 % / +0.30 % per head). Fix (snap to bf16 first, ties to even) opt-in
