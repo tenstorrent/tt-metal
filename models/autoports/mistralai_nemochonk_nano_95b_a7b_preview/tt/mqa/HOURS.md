@@ -28,3 +28,5 @@
 | 24 | combine accuracy: core partials O x bf16(l)/l (lscale) | 0.3 | 0.4 | b2 t=40 gain 1.00104 -> 1.00013, land b16 u10 pass; b16 grid (G=4) t=5 0.9973 unchanged (open: uniform -0.3% over heads, G=4 only); +3.9 us (103.9 -> 107.8) |
 | 25 | latency: attention mask tile by NoC doubling copies (1024 single L1 stores: the last chunk waited 12.6K ticks) | 0.2 | 0.2 | expected -9..-15 us; check queued (opt-in mask) |
 | 26 | leader mesh combine 3 tiles per DST round | 0.1 | 0.1 | in 011abc192aa's 103.9 us; mesh combine ~10K ticks |
+| 27 | latency (e): kI split, opt-in ksplit: qI multicast alone; the new key normalized by the owner core (core 1 if the owner is the leader) | 0.5 | 0.4 | expected -4.3 us (scores start ~5.8K ticks earlier); check queued |
+| 28 | latency (c): speculative round 2, opt-in spec: previous step's round-1 bucket (DRAM page per user) gets its low-byte histogram in pass 1, one exchange for both; hit: no rescan / no 2nd NoC + fabric round | 2.0 | 0.8 | expected -14 us on a hit; check queued (test MQA_RUN2=1: 2nd step takes the hit path) |
