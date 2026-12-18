@@ -111,6 +111,8 @@ def assembled(parts, sync, tensors):
 class ProjectionPair:
     """Bind one GDP or DSA projection pair to buffers holding contiguous prompt rows."""
 
+    dsa_mode = 0
+
     def __init__(self, decode, stage=None, groups=8, mode=0, profile=None):
         self.profile = profile
         self.mode = mode
@@ -149,6 +151,11 @@ class ProjectionPair:
         down = 12 // pair.readers
         chunk = 6 if tiled is not None else math.gcd(96, k)
         tagged = bool(self.mode & 16) and not self.dsa and tiled is None
+        fast_dsa = self.dsa and bool(sync.peers)
+        if fast_dsa:
+            assert m == 2 and not pair.bfp8 and first + 1 == stop
+            tagged = True
+            chunk = 8 if first else 12
         tiles = 96 * pair.cols + down * k
         grid = core_set(helper_outputs) if helper_outputs else self.layout.cores
         blocked = bool(self.mode & 512) and local_gate and rows > 64 and "entry" in sync.peers
@@ -179,6 +186,9 @@ class ProjectionPair:
                 # Keep five-tile and three-tile stripes in separate rings.
                 # Their pointer positions are not mutually aligned.
                 cbs.append(cb(grid, [17], 6, BF16))
+        elif fast_dsa:
+            kt, cols = (k, down) if first else (96, pair.cols)
+            cbs = [cb(grid, [i], n, BF16) for i, n in [(0, kt), (1, 4 * chunk), (2, kt * m), (16, cols * m)]]
         elif tiled is not None:
             assert not self.dsa and k == 12
             # Separate producer pointers for the same storage: the NoC reader
@@ -268,9 +278,9 @@ class ProjectionPair:
                     if name == "compute"
                     else []
                 )
-                + ([("NEMO_GDP_PANELS", "1")] if sync.peers and name == "io" else [])
+                + ([("NEMO_GDP_PANELS", "1")] if sync.peers and name in ("io", "dsa_io") else [])
                 + ([("NEMO_GDP_STREAM", "1")] if sync.streaming and name == "io" else [])
-                + ([("NEMO_GDP_EDGES", "1")] if "entry" in sync.peers and name == "io" else [])
+                + ([("NEMO_GDP_EDGES", "1")] if "entry" in sync.peers and name in ("io", "dsa_io") else [])
                 + ([("NEMO_L1_GATE", "1")] if local_gate else [])
                 + ([("NEMO_L1_X", "1")] if helpers else [])
                 + ([("NEMO_ORDERED_K", "1")] if ordered else [])
@@ -301,9 +311,14 @@ class ProjectionPair:
             reader = kernel("read", ttnn.ReaderConfigDescriptor(), rt)
         kernels = [
             reader,
-            kernel("io", ttnn.WriterConfigDescriptor(), wt, ttnn.TensorAccessorArgs(x).get_compile_time_args()),
             kernel(
-                "ordered" if ordered else "block_compute" if blocked else "compute",
+                "dsa_io" if fast_dsa else "io",
+                ttnn.WriterConfigDescriptor(),
+                wt,
+                ttnn.TensorAccessorArgs(x).get_compile_time_args(),
+            ),
+            kernel(
+                "dsa_compute" if fast_dsa else "ordered" if ordered else "block_compute" if blocked else "compute",
                 (
                     prefill_op.compute_config([18])
                     if blocked and not ordered
@@ -358,7 +373,8 @@ class ProjectionPair:
         mixed = temp("mixed", 32 * stage.out_k // self.pages, self.pages)
         partial = temp("mixer_partial", 3072)
         args = x, projected, mixed, partial, rows
-        counter_words = math.ceil(rows / 256) if self.mode & 256 and rows <= WINDOW else 0
+        fast_dsa = self.dsa and self.dsa_mode and wide is not None and 64 <= rows <= WINDOW
+        counter_words = math.ceil(rows / 256) if (self.mode & 256 and rows <= WINDOW) or fast_dsa else 0
         streaming = bool(self.mode & 65536) and not self.dsa and rows > WINDOW and wide is not None
         sync = Sync(self.mesh, counters=counter_words, streaming=streaming)
         grid = self.layout.cores
@@ -372,7 +388,7 @@ class ProjectionPair:
             stage.normalized_x = temp("indexer_input", 3072)
             norm = [ttnn.CoreCoord(*xy) for xy in stage.norm_cores]
             sync.link("qnorm", norm, "up", self.workers, 0)
-            blank = Sync(self.mesh)
+            blank = Sync(self.mesh, counters=counter_words)
             if wide is not None:
                 entry = exchange.plan(
                     weights, res, x, None, None, None, rows, grid.merge(core_set(norm)), sync, first=("qnorm", norm)
@@ -381,6 +397,12 @@ class ProjectionPair:
                     weights, res, None, partial, update, out, rows, grid, blank, last=("down", self.workers)
                 )
                 entry.row_offset = exit.row_offset = row_offset
+                if fast_dsa:
+                    assert len(entry.helpers) == len(exit.helpers) == 32
+                    entry.panels = exit.panels = exit.rowwise = True
+                    sync.pipeline("entry", entry.helpers, "qnorm")
+                    sync.pipeline("qnorm", norm, "up")
+                    blank.pipeline("down", self.workers, "publish")
             extra = dict(row_offset=row_offset) if row_offset else {}
             parts = [stage.qnorm(x, rows, sync, **extra), self.fragment(*args, 0, 1, sync, **extra)]
             up = entry.bind(parts, [projected]) if wide is not None else assembled(parts, sync, [x, projected])

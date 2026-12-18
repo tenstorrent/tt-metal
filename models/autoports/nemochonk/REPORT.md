@@ -1,6 +1,20 @@
-Current item: Overlap expert sums and TP4 transfers with residual work on the eight prompt tilers | Started 2026-12-18T05:49:54Z | Next: Measure the three-way pipeline and overlap independently and in full traces | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Validate split prompt tails, ordered projection and partition timing | Started 2026-12-18T05:52:09Z | Next: Price 4K and 32K TTFT on the combined exact fast schedule | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
+
+## Checkpoint at 05:53 UTC, 18 December
+
+Validation is in progress on all four chips. These checkpoints span different commits. Each decoder block and each prompt block is one mesh program. Final release measurements will use one configuration.
+
+| Outcome | Evidence to date | Open work |
+|---|---|---|
+| Sampled decode on seeded KV | B1 at 4096, 32768 and 1048576 took 9.3370, 9.6436 and 13.5868 ms (60.75%, 60.01%, 49.23% of nominal DRAM). B16 at 4096 and 32768 took 36.3791 and 37.5471 ms (43.23%, 43.20%). | Close the B16 gap, verify maximum capacity and retime. |
+| Cold prompt through adapter | 128 in 0.0973 s and 4096 in 1.0606 s on 1d2ad334ef, 2.50% and 7.45% FPU. 32768 in 16.1278 s on 649b6c0273, 3.98% FPU. | Stream the expert tail, optimize attention, measure 1M. |
+| Served | 0a830ad7c9, 128 in and 128 out at one user, 108.14 tokens/s and TTFT 103.36 ms. Meets Complete. At 16 users 25.28 tokens/s/user and 323.82 aggregate. No host decode sampling in either. | Full sweep and API qualification. |
+| FP32 comparison | a92665ee36 short and 32K mean KL 0.00193 and 0.00270, top-1 agreement 98.13% and 98.76%. Held-out agent after 33811 tokens KL 0.00184, top-1 99.22% on 7b49aa3a34. | Restore ordered accumulation on fast prefill. A later mode missed the 0.003 long mean bound at 0.003021. |
+| Served evaluations | GPQA 10/10 (95% Wilson 72.25–100%), SWE Verified 2/2 (34.24–100%) on two checkpoints. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
+
+The [board ledger](device_jobs.csv) links job IDs below to model commits, command lines, exit status and measured device hours. Time, cost and decisions follow in the experiment record.
 
 ## Environment and decisions
 
@@ -541,3 +555,5 @@ Additional plugin commit ed420ec after d398268 isolates history forwarding for h
 05:50 UTC. Job 1797570626 M16 T2048 first accumulation completion to first normalization start 210.1 µs with TP4 fabric. From first normalized write to last residual 5.741 ms over 16 panels. New three-way schedule compresses expert weights to ~5.3 ms and makes the postprocessing chain more critical. Each rank must receive up to 2048 × 8192 × 3 = 50.3 MB, ~1 ms even at 50 GB/s, plus ~0.1 ms per panel of sum, normalization and residual work. Use eight tilers, previously idle after projection, for routed sum so the next TP transfer can launch while helpers finish the preceding residual. Predict saving 0.6–1.5 ms for 2048 via a one-panel head start, 0.22 h estimated. Compare byte identity on FP32-golden inputs and final logits.
 
 05:51 UTC. Job 1797573011 acf38e9a84 passed full three-way prompt checks 512/513/2048. 4.091/3.995/11.030 ms. Only 0.359 ms saved vs 2.2 ms predicted. T2048 plan 2.135, down completion 7.348 vs 10.773 previously, but the first 128-row sum now finishes at 5.546 and the first TP completion at 5.981. Last residual 10.909. The remaining gap supports the independent sum path. Estimate 0.2 h in parallel for grouping DSA dense queries.
+
+05:52 UTC. Job 1797573031 acf38e9a84 failed 512 vs 128 comparison only after enabling bit 512, modes 1019 and 2043, first row, 1203 projection bytes on chip zero and 580205 residual bytes per rank. Through mode 507 exact. Ordered reduction queued. Job 1797572932 eb230df82c recorded 6683/6453/6478 routes for the prompts from the earlier B1 HTTP T128 test. Exact terminal replay. Floor with these route unions 31.6605 ms, 30.63% of wall. Q8/S4 selection with shared cutoff and score prefetch 1797573049 times 10.944/18.226/60.560 µs per query at 32K, 131K, ~1M, saving 22.55 µs at the largest. Compare 6 shards and assert baseline equality. Estimate 0.10 h on the checks. Estimate 0.08 h to keep 1–4 row APC tails on prefill arithmetic. The former decode shortcut could save ~0.18 s on 2 tasks but risks incorrect session reproducibility.

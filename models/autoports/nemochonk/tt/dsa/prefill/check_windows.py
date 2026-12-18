@@ -18,7 +18,7 @@ from ...mixer import Mixer
 from ...runtime import Runtime
 from ..cache import allocate as compressed_cache
 from ..check import extend, pack_cache, projections
-from .stage import allocate
+from .stage import DSA, allocate, norm_strip
 
 
 @torch.inference_mode()
@@ -47,8 +47,12 @@ def check(mesh, ckpt, args):
     arena = (blocks + 1) * 32
 
     def setup(n, control):
-        pair = ProjectionPair(layer)
+        stage = DSA.from_decode(layer.stage)
         if control:
+            stage.norm_cores = norm_strip(8)
+        pair = ProjectionPair(layer, stage)
+        if control:
+            pair.dsa_mode = 0
             pair.stage.canonical |= pair.stage.hybrid
             pair.stage.hybrid = False
             pair.stage.hybrid_native = False

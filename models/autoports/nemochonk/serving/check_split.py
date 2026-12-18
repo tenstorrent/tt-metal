@@ -13,7 +13,7 @@ import ttnn
 from ..tt.cache_size import CacheSize
 from ..tt.dispatch import DEFAULT_RING_KIB, DEFAULT_TRACE_BYTES, worker_l1_size
 from .accuracy import decode, initialize
-from .session import admit
+from .session import Tokens, admit
 from .trajectory import load_turns
 
 
@@ -116,11 +116,49 @@ def run(model, prompt, chunk):
         raise AssertionError("Aligned replay differs from cold")
 
 
+def tails(model, prompt, chunk):
+    """Fresh APC and restored APC must use the same prompt math for tiny tails."""
+    g = model.generator
+    prefix = g.prefix
+    table = (1 + torch.randperm(g.pages - 1, generator=torch.Generator().manual_seed(173), dtype=torch.int32))[None]
+    rows = []
+    try:
+        for cut in (1184, 2048):
+            for size in (1, 2, 3, 4):
+                ids = prompt[: cut + size]
+                g.prefix = None
+                expected = admit(model, ids, table, 0, chunk, True).clone()
+                state = snapshot(model)
+                model.release_request(0)
+                g.prefix = prefix
+                for mode in ("fresh", "restore"):
+                    request = Tokens(ids)
+                    start = 0 if mode == "fresh" else prefix.clip(request, cut)
+                    if mode == "restore" and start != cut:
+                        raise RuntimeError(f"Expected {cut} cached prompt rows, received {start}")
+                    actual = admit(model, ids, table, start, chunk, True)
+                    changed = compare(state, snapshot(model))
+                    difference = delta(expected, actual)
+                    model.release_request(0)
+                    row = dict(cut=cut, size=size, mode=mode, changed=changed, logits=difference)
+                    rows.append(row)
+                    print(
+                        "APC tail", cut, size, mode, "changed tensors", len(changed), "logits", difference, flush=True
+                    )
+                    Path("tails.json").write_text(json.dumps(rows, indent=2) + "\n")
+                    del request
+    finally:
+        g.prefix = prefix
+    if any(r["changed"] or r["logits"] for r in rows):
+        raise AssertionError("Prompt tails differ from cold prefill")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("job", type=Path, help="Original SWE easy job 1797567445-59d6729848")
     p.add_argument("--cache", type=Path)
     p.add_argument("--chunk", type=int, default=2048)
+    p.add_argument("--tails-only", action="store_true", help="Compare one to four token tails with cold prefill")
     args = p.parse_args()
     if args.chunk < 512 or args.chunk % 512:
         p.error("Use a whole number of 512-row chunks")
@@ -141,7 +179,8 @@ def main():
         model = initialize(mesh, 4, 131072, args.cache, pool=CacheSize(524288, 4).slots // 32 - 1)
         prefix = model.generator.prefix
         try:
-            run(model, torch.tensor(b["prompt"], dtype=torch.int64), args.chunk)
+            probe = tails if args.tails_only else run
+            probe(model, torch.tensor(b["prompt"], dtype=torch.int64), args.chunk)
         finally:
             model.generator.prefix = prefix
             model.release_persistent_capture()

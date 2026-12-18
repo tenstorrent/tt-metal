@@ -244,7 +244,9 @@ class Model:
 
     def prefill(self, cache, chunks, starts, page_table, slots, final):
         assert len(chunks) == 1 and self.prefill_trace is not None
-        if len(chunks[0]) > 4:
+        # Keep continuations on prompt arithmetic even for 1–4 token tails
+        # after a prefix save or restore. Only tiny standalone prompts use B1.
+        if starts[0] or len(chunks[0]) > 4:
             return self.prompt.run(chunks[0], starts[0], slots[0], page_table, final[0])
         rt = self.prefill_runtime
         rt.put(self.prefill_table, page_table)

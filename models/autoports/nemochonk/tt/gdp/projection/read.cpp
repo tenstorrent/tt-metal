@@ -14,8 +14,8 @@ void kernel_main() {
     // As in GPT-OSS stream_linear_reader.cpp, tag contiguous DRAM reads and
     // complete the preceding one after issuing the next. Carry the in-flight
     // chunk across panel boundaries since the receive order stays unchanged.
-    static_assert(chunk == 12);
-    constexpr uint32_t packet = 12288;
+    static_assert(chunk == 12 || chunk == 8);
+    constexpr uint32_t packet = chunk * 1024;
 #ifdef NEMO_DENSE_BLOCK
     constexpr uint32_t depth = 2 * up;
 #else
