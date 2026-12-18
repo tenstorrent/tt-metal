@@ -361,7 +361,10 @@ void kernel_main() {
             ckl::NoAccumulation{},
             [](uint32_t dst_idx) {
                 log_tile_init();
-                log_tile<false, DST_ACCUM_MODE, ckl::reduce_output_iterations<ReduceDim::REDUCE_COL>>(
+                log_tile<
+                    false /*fast_and_approx*/,
+                    DST_ACCUM_MODE,
+                    ckl::reduce_output_iterations<ReduceDim::REDUCE_COL>>(
                     dst_idx, ckl::reduce_output_vector_mode<ReduceDim::REDUCE_COL>);
             });
 #else
