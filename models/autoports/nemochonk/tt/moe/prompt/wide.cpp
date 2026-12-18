@@ -84,7 +84,7 @@ void kernel_main() {
 #endif
     // Both sets of workers handle the input mixes. Only the original
     // helpers consume TP packets and produce the final residual.
-#ifdef NEMO_TWIN_MAIN
+#if defined(NEMO_TWIN_MAIN) || (defined(NEMO_EARLY_SHARED) && defined(NEMO_SHORTCUT_ONLY))
     const auto mix_rows = (count + 1) / 2;
 #elif defined(NEMO_TWIN_SPARE)
     const auto mix_rows = count / 2;

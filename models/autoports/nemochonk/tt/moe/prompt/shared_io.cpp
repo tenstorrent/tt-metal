@@ -6,7 +6,7 @@
 // Produce the pre-mixer shortcut from the other residual in that interval.
 static void shortcut() {
     using namespace projection;
-#if NEMO_SPLIT_SHARED == 2
+#if NEMO_SPLIT_SHARED == 2 || defined(NEMO_EARLY_SHARED)
     constexpr uint32_t base = shared + 2 * shared_workers;
     constexpr uint32_t panel_rows = batch > 2048 ? 256 : 128;
 #else
@@ -35,7 +35,14 @@ static void shortcut() {
         cb_push_back(3, 9);
     };
     const uint32_t first = get_arg_val<uint32_t>(0);
-    for (uint32_t row = first; row < batch; row += shared_workers) {
+#ifdef NEMO_EARLY_SHARED
+    constexpr auto stride = 2 * shared_workers;
+    constexpr auto begin = shared_workers;
+#else
+    constexpr auto stride = shared_workers;
+    constexpr auto begin = 0;
+#endif
+    for (uint32_t row = first + begin; row < batch; row += stride) {
 #ifdef NEMO_STREAM_SHARED
         if (row == first) {
             read_input(row);
@@ -50,7 +57,7 @@ static void shortcut() {
         noc_async_write(get_read_ptr(10), out.get_noc_addr(row), 6144);
         noc_async_write_barrier();
         cb_pop_front(10, 3);
-        if (row % panel_rows + shared_workers >= panel_rows || row + shared_workers >= batch) {
+        if (row % panel_rows + stride >= panel_rows || row + stride >= batch) {
             const auto panel = row / panel_rows;
             signal(base + 3, 16, 8 + panel / 4, 1u << (8 * (3 - panel % 4)));
         }
@@ -100,7 +107,7 @@ void kernel_main() {
         retire(p);
     }
 #endif
-#ifdef NEMO_PROMPT_EVENTS
+#if defined(NEMO_PROMPT_EVENTS) && !defined(NEMO_EARLY_SHARED)
     if (!get_arg_val<uint32_t>(0)) {
         events::stamp(1);
         events::flush(56);

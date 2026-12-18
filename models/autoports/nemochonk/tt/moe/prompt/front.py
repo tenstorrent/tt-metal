@@ -40,6 +40,7 @@ class Prompt:
     feed = 0
     packed_shared = None
     shared_ahead = 0
+    early_shared = False
     w1_pieces = None
     split_shared = False
     stage_shared = None
@@ -165,6 +166,10 @@ class Prompt:
             self.packed_shared = pieces
         if self.w1_pieces is None:
             self.w1_pieces = 4 if pieces else 0
+        if self.early_shared:
+            assert rows in (2048, 4096) and self.stage_shared and self.packed_shared and not self.side
+            assert self.paired_shared == 2 and not self.split_shared and self.pipeline_input
+            assert self.l1 and self.precise_read and self.precise_stat and not self.fused_mix
         if self.shared_ahead:
             assert self.shared_ahead in (1, 2, 3) and self.packed_shared and self.stage_shared and not self.split_shared
         if self.packed_shared:
@@ -237,7 +242,7 @@ class Prompt:
 
     def shared_kernels(self, down=False):
         workers = self.spares if down else self.shared
-        side = self.side or down
+        side = self.side or down or self.early_shared
         grid = ranges(workers)
         rd, wr, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for i, c in enumerate(workers):
@@ -258,7 +263,11 @@ class Prompt:
                     self.mem["shortcut"].buffer_address(),
                     *coords(self.mesh, self.tilers),
                 ]
-                cm[c.x][c.y] = [1, *router.scalars, ceil((self.rows - i) / len(workers))]
+                cm[c.x][c.y] = [
+                    1,
+                    *router.scalars,
+                    ceil((self.rows - i) / (len(workers) * (2 if self.early_shared else 1))),
+                ]
             else:
                 cm[c.x][c.y] = [1]
         ct = [0, 0, self.rows, self.h, self.links, *ttnn.TensorAccessorArgs(self.res).get_compile_time_args()]
@@ -281,6 +290,9 @@ class Prompt:
             assert Pipeline.prompt_activation and self.paired_shared == 2
             for k in ks:
                 k.defines = [*k.defines, ("NEMO_W1_PIECES", str(self.w1_pieces))]
+        if self.early_shared:
+            for k in ks:
+                k.defines = [*k.defines, ("NEMO_SIDE_SHORTCUT", "1")]
         if self.shared_ahead:
             writer = ks[1]
             writer.defines = [*writer.defines, ("NEMO_SHARED_AHEAD", str(self.shared_ahead))]
@@ -304,10 +316,10 @@ class Prompt:
                 [
                     cb(grid, [25], 32, BF16),
                     cb(grid, [26], 192, BF16),
-                    cb(grid, [24, 27] if staged else [27], 96 if staged else 32, BF16),
+                    cb(grid, [24, 27] if staged else [27], 96 if staged or self.early_shared else 32, BF16),
                     cb(grid, [28], 4, BF16),
                 ]
-                if down
+                if down or self.early_shared
                 else buffers(grid, 0)
             )
             return ks, [
@@ -501,6 +513,12 @@ class Prompt:
         for k in ks:
             if role(k) in {"shared_io.cpp", "exchange.cpp", "wide_io.cpp", "wide.cpp"}:
                 k.defines = [*k.defines, ("NEMO_MOE_WINDOW", str(window))]
+        if self.early_shared:
+            for k in ks:
+                if role(k) in {"shared_io.cpp", "wide_io.cpp", "wide.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_EARLY_SHARED", "1")]
+                if role(k) == "exchange.cpp":
+                    k.defines = [*k.defines, ("NEMO_TWIN_INPUTS", "1")]
         if self.paired_shared == 3:
             for k in ks:
                 if role(k) in {"shared_io.cpp", "exchange.cpp"}:

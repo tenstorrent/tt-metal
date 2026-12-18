@@ -1,4 +1,4 @@
-Current item: Qualify a 256-row prompt bucket for 118 GPQA questions | Started 2026-12-18T17:39:39Z | Next: Start shared W1 sooner by sharing shortcut work and releasing input panels | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Start shared W1 during 4096-row input normalization | Started 2026-12-18T17:40:47Z | Next: Measure routed and shared slack with balanced split weights | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1605,3 +1605,5 @@ T4096 GDP markers, estimate 0.10 h. Timing against the same shape. Keep all 32 p
 DSA striped tail estimate 0.4 h development, 0.05 h replay. Seven staggered sources sharing the last shard among 16 workers. CPU event model predicts 2.92–3.18 µs/query gain at 811008, storage and ACK conditions in tt/dsa/prefill/MULTICAST.md. CPU randomized mock checked 42614176 page reads. In 1797615172 a separate repeated-exit schedule shortened T128 at P131072 from 47.93 to 32.41 µs/token with exact output.
 
 17:39 UTC. Recovery completed. Device lock passed at 17:38:35 to 1797615515 which exited cleanly, then 1797615525. Scheduling T256 experiment. Of 198 GPQA questions, 118 use 129–256 tokens (9/10 in the checkpoint). A 256-row trace could save 25–38 ms per eligible prompt for 16 MB of trace capacity. Estimate 0.13 h. CPU 112 checks passed. Keep off pending exact comparisons with existing schedule.
+
+17:40 UTC. Estimate 0.16 h for parallel shortcut. 1797611894 L27 best shared W1 starts at 1415 µs after production of all 4096 × 3072 values, finishes at 3459. The 16 W1 workers can help normalize 2048 of the shortcut rows then consume the first completed 256-row panel, while the other readout is still in progress. Thus at most 708 µs saved with ideal division. Expect 250–450 µs earlier W1 after contention and serial readout on the projection cores. The extra buffers require 32 BF16-equivalent pages, for 362 total on each of the 16 cores. Equal-sided split has 148 µs headroom at L27 on the routed path. Test both layouts and compare all intermediates, with timings for each pass.

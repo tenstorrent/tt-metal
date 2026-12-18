@@ -187,7 +187,7 @@ void run() {
         auto y = TensorAccessor(accessor, arg(offset + 1), page);
         const uint32_t sem = pass == 0 ? 0 : (pass == 1 ? 4 : 6);
 #if !defined(NEMO_SHORTCUT_PANELS) && NEMO_SPLIT_SHARED != 2
-#ifdef NEMO_SHARED_PANELS
+#if defined(NEMO_SHARED_PANELS) || defined(NEMO_EARLY_SHARED)
         if (pass == 1) {
 #else
         if (pass != 2) {

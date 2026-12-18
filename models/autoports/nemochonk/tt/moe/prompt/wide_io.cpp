@@ -71,7 +71,7 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(5, 3);
         auto x = TensorAccessor(a, get_arg_val<uint32_t>(3 + pass), 6144);
-#if defined(NEMO_TWIN_MAIN) || defined(NEMO_TWIN_SPARE)
+#if defined(NEMO_TWIN_MAIN) || defined(NEMO_TWIN_SPARE) || (defined(NEMO_EARLY_SHARED) && defined(NEMO_SHORTCUT_ONLY))
         constexpr uint32_t input_workers = 2 * helpers;
 #else
         constexpr uint32_t input_workers = helpers;
@@ -108,6 +108,14 @@ void kernel_main() {
             // The final producer for a partial panel need not have index
             // input_workers-1. Notify once per helper whose stripe is nonempty.
             constexpr uint32_t input_panel = rows > 2048 ? 256 : 128;
+#ifdef NEMO_EARLY_SHARED
+            // Spares own counters 4..7 for incoming readout panels.
+            // Counters 8..11 acknowledge W1 delivery separately.
+            if (pass == 1 && row % input_panel + input_workers >= input_panel) {
+                const uint32_t panel = row / input_panel;
+                notify(shared + shared_workers + 16, 16, 4 + panel / 4, 1u << (8 * (3 - panel % 4)));
+            }
+#endif
             if (pass == 0 && (row % input_panel + input_workers >= input_panel || row + input_workers >= rows)) {
                 uint32_t panel = row / input_panel;
 #ifdef NEMO_L1_PROJECTION
@@ -124,7 +132,7 @@ void kernel_main() {
             notify(gated, 40, 0);
 #endif
         } else {
-#ifndef NEMO_SHARED_PANELS
+#if !defined(NEMO_SHARED_PANELS) && !defined(NEMO_EARLY_SHARED)
             notify(shared, shared_workers, 0);
 #ifdef NEMO_STAGE_SHARED
             notify(shared + shared_workers + 16, 16, 0);
@@ -149,9 +157,15 @@ void kernel_main() {
     if (!first) {
         notify(shared, shared_workers, 3, get_write_ptr(27));
     }
+#ifndef NEMO_EARLY_SHARED
     wait(0, 16);
+#endif
     for (uint32_t base = 0; base < rows; base += shared_panel) {
         const uint32_t p = base / shared_panel;
+#ifdef NEMO_EARLY_SHARED
+        const uint32_t ready = 0x10101010u & (~0u << (8 * (3 - p % 4)));
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4 + p / 4)), ready);
+#endif
         if (base >= 512) {
             const uint32_t done = p - 512 / shared_panel;
             const uint32_t mask = 0x10101010u & (~0u << (8 * (3 - done % 4)));

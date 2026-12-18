@@ -320,6 +320,7 @@ def main():
         default=[Prompt.shared_ahead],
         help="Prefetch packed shared W2 (1), expansion (2), or both (3), with 0 as the comparison",
     )
+    p.add_argument("--early-shared", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.early_shared)])
     p.add_argument("--packed-shared", type=int, nargs="+", choices=(0, 1), default=[Prompt.packed_shared])
     p.add_argument("--split-shared", type=int, nargs="+", choices=(0, 1, 2), default=[int(Prompt.split_shared)])
     p.add_argument("--pipeline-input", type=int, nargs="+", choices=(0, 1), default=[Prompt.pipeline_input])
@@ -425,6 +426,7 @@ def main():
                     w1_pieces,
                     packed_shared,
                     shared_ahead,
+                    early_shared,
                     split_shared,
                     stage_shared,
                     pipeline_input,
@@ -464,6 +466,7 @@ def main():
                     a.w1_pieces,
                     a.packed_shared,
                     a.shared_ahead,
+                    a.early_shared,
                     a.split_shared,
                     a.stage_shared,
                     a.pipeline_input,
@@ -540,6 +543,8 @@ def main():
                     print("split shared", split_shared, flush=True)
                     Prompt.pipeline_input = pipeline_input
                     print("pipeline input", pipeline_input, flush=True)
+                    Prompt.early_shared = early_shared
+                    print("early shared", early_shared, flush=True)
                     Prompt.stage_shared = stage_shared
                     print("stage shared", stage_shared, flush=True)
                     Prompt.feed = feed
