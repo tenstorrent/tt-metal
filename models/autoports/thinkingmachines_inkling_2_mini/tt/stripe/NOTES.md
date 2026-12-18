@@ -251,3 +251,28 @@ INK_STRIPE_REVERSE flips the order, and INK_STRIPE_SPLIT_READS uses three
 rounds of 2048-byte reads to shorten queue residence. No added DRAM or L1.
 Aim to save 6–10 µs per stage after two barriers, i.e. 0.58–0.96 ms per B16
 step of savings if removing 6–10 µs from each front and MLP on 48 visits.
+
+## Forward activations by column, then by row
+
+Estimate 0.12 agent h and 0.019 device h. The 3.52 µs bound above counts
+injection only. On the row-major 9×8 worker grid, count one 6144-byte packet
+along each directed horizontal link from source column to receiver column at
+the source row and similarly along each vertical link at the receiver column.
+Over all 24×24 transfers per group, the hottest horizontal link carries 105
+packets in either direction, 14.93 µs at 43.2 GB/s. Rotation preserves this
+load. For shared inputs, each worker x+9y already owns stripe (x+9y) mod 24.
+Eight rows give distinct residues modulo 24, all congruent to x modulo 3.
+All 24 stripes therefore reach each worker after one vertical broadcast and
+two horizontal forwards to neighbors.
+
+INK_STRIPE_COLUMNS makes eight unicast copies per column (maximum 28 packets
+per link, 3.98 µs), then eight stripes to each of the next two columns
+(maximum 24 packets per link, 3.41 µs), with two global barriers. A multicast
+on translated contiguous columns, INK_STRIPE_COLUMN_CAST, can replace the
+first bound by eight packets, 1.14 µs. INK_STRIPE_COLUMN_FAN also multicasts
+the forwarded stripes when the two adjacent workers have contiguous coordinates.
+Check both NoC directions with a host model of the exact 72×24 destinations.
+The 24 distinct indices must appear once per consumer. Apply at B16 only to
+shared fronts and MLP branches, using CB0 and CB7, unchanged DRAM and L1.
+Aim to cut 12–15 µs from the current 24 µs in each of 48 MLP and 20 shared
+QKV branches, saving 0.82–1.02 ms per step.

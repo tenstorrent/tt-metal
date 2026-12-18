@@ -209,6 +209,71 @@ static __attribute__((noinline)) void rotate_stripes(
 }
 #endif
 
+#ifdef INK_STRIPE_COLUMNS
+#ifndef INK_STRIPE_ROWS
+#error "Column relay requires the shared stripe row partition"
+#endif
+static __attribute__((noinline)) void column_stripes(
+    unsigned worker, Group grid, DataflowBuffer& result, DataflowBuffer& landing) {
+    // In row-major order, column x contains (x+9*y)%24 for y=0..7.
+    // These are the eight distinct stripes of residue x%3. Populate that
+    // third of the landing bank before forwarding to the next two columns.
+    constexpr unsigned bytes = 6144;
+    const control::Group all{peers};
+    const unsigned col = worker % 9;
+    const unsigned row = worker / 9;
+    const auto src = result.get_read_ptr();
+    const auto base = landing.get_write_ptr();
+    const auto dst = base + (worker % 24) * bytes;
+    const unsigned step = noc_index ? 8 : 1;
+    stripe::stamp(13);
+#ifdef INK_STRIPE_COLUMN_CAST
+    const auto top = all.coord(col);
+    bool contiguous = true;
+    for (unsigned i = 1; i < 8; ++i) {
+        contiguous &= all.coord(col + 9 * i) == top + (i << 8);
+    }
+    if (contiguous) {
+        const auto x = top & 255;
+        const auto y = top >> 8;
+        const auto route = get_noc_multicast_addr(x, y + (noc_index ? 7 : 0), x, y + (noc_index ? 0 : 7), dst);
+        noc_async_write_multicast_loopback_src(src, route, bytes, 8);
+    } else
+#endif
+    {
+        for (unsigned i = 0; i < 8; ++i) {
+            auto xy = all.coord(col + 9 * ((i + row) % 8));
+            noc_async_write<bytes>(src, get_noc_addr(xy & 255, xy >> 8, dst), bytes);
+        }
+    }
+    grid.finish(worker, true, 72);
+    result.pop_front(3);
+    stripe::stamp(14);
+    const auto left = all.coord(row * 9 + (col + step) % 9);
+    const auto right = all.coord(row * 9 + (col + 2 * step) % 9);
+    const auto a = get_noc_addr(left & 255, left >> 8, 0);
+    const auto b = get_noc_addr(right & 255, right >> 8, 0);
+#ifdef INK_STRIPE_COLUMN_FAN
+    const bool pair = noc_index ? left == right + 1 : right == left + 1;
+    const auto route2 = pair ? get_noc_multicast_addr(left & 255, left >> 8, right & 255, right >> 8, 0) : 0;
+#endif
+    for (unsigned i = 0; i < 8; ++i) {
+        auto start = base + ((col + 9 * i) % 24) * bytes;
+#ifdef INK_STRIPE_COLUMN_FAN
+        if (pair) {
+            noc_async_write_multicast<bytes>(start, route2 + start, bytes, 2);
+            continue;
+        }
+#endif
+        noc_async_write<bytes>(start, a + start, bytes);
+        noc_async_write<bytes>(start, b + start, bytes);
+    }
+    grid.finish(worker, true, 72);
+    stripe::stamp(15);
+    landing.push_back(72);
+}
+#endif
+
 static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     unsigned n = p.blocks + (mlp && p.save);
     auto params = TensorAccessor(TensorAccessorArgs<0>(), get_arg_val<uint32_t>(args + 17 + mlp));
@@ -263,6 +328,12 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
 #ifdef INK_STRIPE_ROWS
         if (part.split) {
             share_rows(part, local, result, split_input(mlp));
+        }
+#endif
+#ifdef INK_STRIPE_COLUMNS
+        if (part.split && p.rows == 16 && split_input(mlp)) {
+            column_stripes(p.worker, grid, result, landing);
+            return;
         }
 #endif
 #ifdef INK_STRIPE_ROTATE
