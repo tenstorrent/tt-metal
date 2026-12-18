@@ -173,13 +173,13 @@ class Harness:
         return torch.cat([lg[0], lg[32]]).float()  # chip c holds vocab half c
 
     # -- one run -----------------------------------------------------------------------------------------------------
-    def run(self, toks, routing, p0, steps=None, routes=None):
+    def run(self, toks, routing, p0, steps=None, routes=None, noprefill=False):
         ttnn = self.ttnn
         forced = routing == "forced"
         assert forced == self.is_forced
         d, T = self.dec, len(toks)
         t0 = time.time()
-        if p0 > 0:
+        if p0 > 0 and not noprefill:
             self.pf_last = self.P.prefill(toks[:p0], 0, 0)
         else:
             self.reset_slot(0)
@@ -531,6 +531,8 @@ def long_main(a, open_q4_mesh):
     res = {}
     try:
         H = Harness(md, False, None, B=1, nb=(P + steps + 2 * 64) // 64 + 1)
+        if os.environ.get("ACC_LONG_PROBE") == "1":
+            return long_probe(a, H, toks, P, steps, ref, rs)
         lg = H.run(toks[: P + steps + 1], "free", P, steps)
         kls, ags = [], []
         for i in range(steps):
@@ -582,6 +584,52 @@ def long_main(a, open_q4_mesh):
     finally:
         ttnn.close_mesh_device(md)
     with open(os.path.join(OUT, f"acc_decode_long{a.tag}.json"), "w") as f:
+        json.dump(res, f, indent=1)
+
+
+def long_probe(a, H, toks, P, steps, ref, rs):
+    """Localization (ACC_LONG_PROBE=1): (1) prefill window [P - 64, P + 64) as one chunk after prefill [0, P - 64):
+    first half vs the reference prefill samples, second half vs the reference decode logits (does prefill break at
+    position P?); (2) decode vs prefill logits from each --long-dd start; (3) decode from P with zero caches (no
+    prefill): finite / entropy (decode path mechanically sane at large positions?)."""
+    res = {}
+    H.P.prefill(toks[: P - 64], 0, 0)
+    pl = H.P.prefill(toks[P - 64 : P + 64], 0, P - 64, all_logits=True).float().reshape(128, -1)
+    pp = rs["prefill_positions"].tolist()
+    k1 = []
+    for i in range(64):
+        j = pp.index(P - 64 + i)
+        ids, rlp = rs["prefill"]["topk_ids"][j].long(), rs["prefill"]["topk_logprobs"][j].float()
+        dlp = torch.log_softmax(pl[i], -1)
+        k1.append(float((rlp.exp() * (rlp - dlp[ids])).sum()))
+    k2 = [kl_agree(ref["logits"][i].float(), pl[64 + i])[0] for i in range(64)]
+    res["window"] = dict(
+        before_P_topk_kl=sum(k1) / 64,
+        after_P_kl=sum(k2) / 64,
+        per8_before=[sum(k1[i : i + 8]) / 8 for i in range(0, 64, 8)],
+        per8_after=[sum(k2[i : i + 8]) / 8 for i in range(0, 64, 8)],
+    )
+    print(f"[probe window] {json.dumps(res['window'])}", flush=True)
+    for Pd in [int(x) for x in a.long_dd.split(",") if x]:
+        lg = H.run(toks[: Pd + steps + 1], "free", Pd, steps)
+        H.P.prefill(toks[:Pd], 0, 0)
+        pl = H.P.prefill(toks[Pd : Pd + steps], 0, Pd, all_logits=True).float().reshape(steps, -1)
+        dd = torch.tensor([kl_agree(pl[i], lg[Pd + i])[0] for i in range(steps)])
+        e = dict(P=Pd, dec_vs_prefill_kl=float(dd.mean()), first10=float(dd[:10].mean()))
+        res.setdefault("dd", []).append(e)
+        print(f"[probe dd] {json.dumps(e)}", flush=True)
+    lg = H.run(toks[: P + steps + 1], "free", P, steps, noprefill=True)
+    x = torch.stack([lg[P + i] for i in range(steps)])
+    lp = torch.log_softmax(x.double(), -1)
+    e = dict(
+        finite=bool(torch.isfinite(x).all()),
+        absmax=float(x.abs().max()),
+        entropy=float(-(lp.exp() * lp).sum(-1).mean()),
+        top1_vs_ref=float((x.argmax(-1) == ref["logits"][:steps].argmax(-1)).float().mean()),
+    )
+    res["zero_cache"] = e
+    print(f"[probe zero-cache P={P}] {json.dumps(e)}", flush=True)
+    with open(os.path.join(OUT, f"acc_decode_probe{a.tag}.json"), "w") as f:
         json.dump(res, f, indent=1)
 
 
