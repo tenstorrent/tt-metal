@@ -20,7 +20,7 @@ from .connection import Exchange
 from .mixer import WINDOW, ProjectionPair, allocate
 
 
-def report(tape):
+def report(tape, workers):
     """Time the last worker to complete each 512-row interval."""
     for rank, t in enumerate(ttnn.get_device_tensors(tape)):
         raw = ttnn.to_torch(t).long()
@@ -28,7 +28,7 @@ def report(tape):
         us -= us[48:80, 0].min()
         phases = [
             us[48:80, 4:8],  # normalized
-            us[:32, 7:11],  # projection into the recurrence
+            us[:workers, 7:11],  # projection into the recurrence
             us[88:94, 0:4],  # scanner
             us[96:128, 1:5],  # projection out of the recurrence
             us[48:80, 8:12],  # TP receive plus residual
@@ -126,7 +126,7 @@ def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=Fals
     us = traced_us(mesh, run, group=2)
     print(f"GDP {rows} rows {us:.3f} us, {us/rows:.3f} us/token", flush=True)
     if profile:
-        report(tape)
+        report(tape, 40 if pair.four_columns else 32)
 
 
 def main():
@@ -134,7 +134,7 @@ def main():
     parser.add_argument("--rows", type=int, default=2048)
     parser.add_argument("--layer", type=int, default=0)
     parser.add_argument("--piece", type=int, choices=(128, 256, 512), default=WINDOW)
-    parser.add_argument("--mode", type=int, default=251)
+    parser.add_argument("--mode", type=int, nargs="+", default=[251])
     parser.add_argument("--piece-mode", type=int, help="Control mode used for separate smaller replays")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument(
@@ -153,7 +153,8 @@ def main():
         worker_l1_size=worker_l1_size(DEFAULT_RING_KIB),
     )
     try:
-        check(mesh, ckpt, args.layer, args.rows, args.mode, args.piece, args.piece_mode, args.profile)
+        for mode in args.mode:
+            check(mesh, ckpt, args.layer, args.rows, mode, args.piece, args.piece_mode, args.profile)
     finally:
         ttnn.close_mesh_device(mesh)
 

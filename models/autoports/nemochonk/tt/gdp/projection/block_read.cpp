@@ -13,7 +13,11 @@ void stream() {
     constexpr uint32_t depth = protect && NEMO_GDP_K_BLOCK == 4 ? 4 : 2 * up;
 #endif
     constexpr uint32_t cb = protect ? 19 : 1;
+#if defined(NEMO_CACHE_X)
+    static_assert(chunk == 12 && (up == 4 || up == 5));
+#else
     static_assert(chunk == 12 && up == 5);
+#endif
 #ifdef NEMO_BFP_UP
     constexpr uint32_t tile = protect ? 2048 : 1088, packet = protect ? 12288 : 13056;
 #else
@@ -32,20 +36,31 @@ void stream() {
             for (uint32_t c = 0; c < up; ++c) {
                 cb_reserve_back(cb, previous ? 2 * chunk : chunk);
                 noc_async_read_set_trid(next);
-                for (uint32_t b = 0; b < chunk * tile; b += packet) {
+                uint32_t address;
+#ifdef NEMO_ORDERED_K
+                constexpr uint32_t steps = 96 / chunk;
+                const uint32_t i = k / chunk * up + c;
 #ifdef NEMO_PAIR_X
-                    // Interleave the first two pairs over all eight K slices,
-                    // then fetch the final unpaired column in K order.
-                    constexpr uint32_t steps = 96 / chunk;
-                    const uint32_t i = k / chunk * up + c;
-                    const uint32_t column = i < 4 * steps ? 2 * (i / (2 * steps)) + i % 2 : 4;
-                    const uint32_t group = i < 4 * steps ? i / 2 % steps : i - 4 * steps;
-                    const uint32_t addr = offset + (96 * column + group * chunk) * tile + b;
-#elif defined(NEMO_ORDERED_K)
-                    const uint32_t addr = offset + (k * up + c * chunk) * tile + b;
+                // Interleave pairs across all K slices. The optional
+                // unpaired column follows the last complete pair.
+                const uint32_t column = i < 4 * steps ? 2 * (i / (2 * steps)) + i % 2 : 4;
+                const uint32_t group = i < 4 * steps ? i / 2 % steps : i - 4 * steps;
 #else
-                    const uint32_t addr = offset + (c * 96 + k) * tile + b;
+                const uint32_t column = i / steps, group = i % steps;
 #endif
+                if constexpr (up == 4) {
+                    // Offset indexes the first column of this reader.
+                    // Skip 36 down tiles after every five up columns.
+                    const uint32_t physical = offset + column;
+                    address = (physical * 96 + (physical / 5) * 36 + group * chunk) * tile;
+                } else {
+                    address = offset + (column * 96 + group * chunk) * tile;
+                }
+#else
+                address = offset + (c * 96 + k) * tile;
+#endif
+                for (uint32_t b = 0; b < chunk * tile; b += packet) {
+                    const uint32_t addr = address + b;
                     const uint32_t dst = base + (next - 1) * chunk * tile + b;
                     noc_async_read_one_packet_with_state_with_trid(src, addr, dst, next);
                 }

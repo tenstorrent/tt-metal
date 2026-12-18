@@ -87,3 +87,7 @@ Run `python gdp_rounding.py` after generating the short fp32 layers. The script 
 | All sites | .003773 |
 
 After writing these perturbed updates into fp32 residuals, the contribution was .001214 RMS. The largest contributions were layers 0 (.00249), 34 (.00223), 32 (.00208), 70 (.00190) and 29 (.00186). Separately rounding the clean residual to BF16 gave .001659 RMS. This sensitivity test does not estimate whole-model KL or the error from device reciprocal, recurrence or sparse selection.
+
+## 1M timing update at 06:31 UTC
+
+Through the second sparse mixer and its MoE, elapsed time was 17871 s on eight threads. The sparse mixer pairs took 6011 and 7952 s. Remaining work is six sparse mixer pairs plus eighteen GDP+MoE, six GDP-only and two GDP+dense pairs. Applying the measured averages with 67 s per checkpoint gives approximately 18 h remaining, or 00:30 UTC on Dec 19 with an uncertainty of ~3 h due to other CPU work.

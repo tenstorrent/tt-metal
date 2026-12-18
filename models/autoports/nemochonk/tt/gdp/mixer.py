@@ -128,6 +128,10 @@ class ProjectionPair:
         avoid = getattr(self.stage, "norm_cores", ())
         self.layout = stream._BankStreamOp(self.mesh, decode.readers, exclude=(*avoid, (0, 1), (0, 2)))
         self.workers = [a[0] for a in self.layout.assignments]
+        self.four_columns = None
+        if mode & 2097152 and not (self.dsa or decode.bfp8 or decode.head_waves):
+            assert mode & 393216 == 393216 and decode.readers == 4 and decode.cols == 5
+            self.four_columns = stream._BankStreamOp(self.mesh, 5, exclude=((0, 1), (0, 2)))
 
     def fragment(
         self,
@@ -145,6 +149,7 @@ class ProjectionPair:
         row_offset=0,
         helper_outputs=None,
         norm_helpers=None,
+        up_layout=None,
     ):
         pair = self.decode
         m = 4 if tiled is not None else 1 if rows <= 32 else 2
@@ -158,13 +163,16 @@ class ProjectionPair:
             tagged = True
             chunk = 8 if first else 12
         tiles = 96 * pair.cols + down * k
-        grid = core_set(helper_outputs) if helper_outputs else self.layout.cores
+        layout = up_layout or self.layout
+        up_cols = 4 if up_layout else pair.cols
+        grid = core_set(helper_outputs) if helper_outputs else layout.cores
         blocked = bool(self.mode & 512) and local_gate and rows > 64 and "entry" in sync.peers
         ordered = blocked and bool(self.mode & 131072)
         if ordered:
             assert self.mode & 1024
         dedicated = ordered and not pair.bfp8 and stop == 1
         cached = dedicated and rows >= 512 and bool(self.mode & 262144)
+        assert up_layout is None or cached
         paired = bool(cached and self.mode & 1048576)
         block_m = 4 if cached else 2 if ordered or self.mode & 32768 else 4
         if helper_outputs:
@@ -177,7 +185,7 @@ class ProjectionPair:
             cbs = [
                 cb(grid, [1], 4 * chunk, BF16),
                 cb(grid, [2], 2 * block_m * chunk if cached else 2 * 96, BF16),
-                cb(grid, [16], block_m * pair.cols, BF16),
+                cb(grid, [16], block_m * up_cols, BF16),
             ]
             if cached:
                 # First 12 K tiles of the 48-tile cache use local CB52.
@@ -222,14 +230,14 @@ class ProjectionPair:
                 for i, n in [(0, 96), (1, chunk * (4 if tagged else 2)), (2, 96 * m), (16, m * 2)]
             ]
         if self.profile is not None:
-            assert not self.dsa and len(self.workers) <= 48
+            assert not self.dsa and len(layout.assignments) <= 48
             cbs.append(cb(grid, [55 if helper_outputs else 51], 1, BF16))
         rt, wt, ct = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         helper_xy = coords(self.mesh, helpers) if helpers else []
         norm_xy = coords(self.mesh, norm_helpers) if norm_helpers else []
         gate_xy = coords(self.mesh, local_gate) if local_gate else []
-        for c, b, r, vc in self.layout.assignments:
-            index = pair.logical_stripe(b * pair.readers + r)
+        for c, b, r, vc in layout.assignments:
+            index = b * 5 + r if up_layout else pair.logical_stripe(b * pair.readers + r)
             if helper_outputs:
                 c = helper_outputs[index]
             src = x if tiled is None else tiled
@@ -245,7 +253,7 @@ class ProjectionPair:
                 rt[c.x][c.y] = [
                     base,
                     b,
-                    up,
+                    r * up_cols if up_layout else up,
                     rows,
                     vc,
                     pair.projection_weights[int(pair.bfp8)].buffer_address(),
@@ -283,7 +291,7 @@ class ProjectionPair:
                     *deps,
                 ]
             ct[c.x][c.y] = [rows, high] + ([index % 2] if cached else [])
-        args = [m, k, pair.cols, down, first, stop, chunk, self.pages, self.stage.in_width]
+        args = [m, k, up_cols, down, first, stop, chunk, self.pages, self.stage.in_width]
 
         def kernel(name, config, rt, extra=()):
             return ttnn.KernelDescriptor(
@@ -461,6 +469,11 @@ class ProjectionPair:
             tiled = None
             helpers = None
             helper_outputs = None
+            up_layout = self.four_columns if wide is not None and rows >= 512 else None
+            up_workers = self.workers
+            if up_layout:
+                grid = up_layout.cores
+                up_workers = [a[0] for a in up_layout.assignments]
             panels = bool(self.mode & 32) and rows > 64 and not self.mode & 4
             if wide is not None:
                 if self.mode & 4:
@@ -468,6 +481,7 @@ class ProjectionPair:
                 helper_down = (
                     panels and (rows <= WINDOW or streaming) and (self.mode & 4096) and (self.mode & 4088 == 4088)
                 )
+                assert up_layout is None or helper_down
                 edge = exchange.plan(
                     weights,
                     res,
@@ -479,7 +493,7 @@ class ProjectionPair:
                     grid,
                     sync,
                     tiled=tiled,
-                    first=("up", self.workers),
+                    first=("up", up_workers),
                     last=None if helper_down else ("down", self.workers),
                 )
                 if helper_down:
@@ -513,7 +527,7 @@ class ProjectionPair:
                 self.groups,
                 grid,
                 sync=sync,
-                workers=self.workers,
+                workers=up_workers,
                 down_workers=helper_outputs,
                 batch_gate=local_gate is not None and panels and bool(self.mode & 16384),
                 lane=lane,
@@ -539,6 +553,7 @@ class ProjectionPair:
                     helpers=helpers,
                     local_gate=local_gate,
                     row_offset=row_offset,
+                    up_layout=up_layout,
                 ),
             ]
             if helper_outputs:
