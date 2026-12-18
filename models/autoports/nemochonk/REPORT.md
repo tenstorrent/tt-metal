@@ -1,4 +1,4 @@
-Current item: Profile both KV formats with 4096-row prompts and recheck fp32 at the BF16 capacity boundary | Started 2026-12-18T12:32:36Z | Next: Integrate exact long selection after replay and timing | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Validate farthest-use cache eviction on the full B16 route stream | Started 2026-12-18T12:33:25Z | Next: Check combined expert sum timing and SWE short | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -717,3 +717,5 @@ B1 gate priority estimate 0.09 h. The original 1797593620 timeline showed gate w
 12:33 UTC. Additional 0.09 h for BF16 pool measurement and teacher replay. Requesting 589824 slots with 16 users adds 512 guard slots, so that diagnostic uses compact storage. For 589824 total with BF16 request 589312 slots, as in 1797596661. Both cover 4096 prompts, and compare served-path teacher scores to the 2048 admission control. At T4096, the 568 ms provisional time saved ~71 ms vs 27–34 ms estimated for the MoE alone. Suppress redundant accessor construction only in the path that routes and sums on separate workers. This clears repeated unused variable warnings from the warmup log without touching their checks.
 
 For opt-in 4096 admission the launcher now budgets 96, 128 or 192 MB without packing, with four prompts, or with sixteen. The extra 32 MB for each includes the observed 23 MB increase and headroom for other trace content. At 2048 the previous 64/96/160 MB budgets are unchanged. Estimate 0.05 h, 52 host tests passed.
+
+12:33 UTC. 1797597174 cache level 4 with farthest-use eviction off/on exact on full, padded and reused B16 lanes. L5 586.27/574.45 µs, L27 546.86/543.12, L61 558.15/539.50. B9 padded essentially flat (527.4/526.9, 517.8/518.3, 506.5/507.1). Full B16 estimate ~0.23–0.32 ms per step, test against 1797596915 measured IDs and step time. Estimate 0.05 h.
