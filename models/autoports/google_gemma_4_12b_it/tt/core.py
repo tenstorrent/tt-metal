@@ -91,8 +91,13 @@ class Gemma4Core:
         try:
             return self.prefill_engine.forward(tokens, starts, ends, page_tables, kv, self.layout)
         finally:
-            self.bufs.restore(self.dev)
-            self.programs.clear()  # cached descriptors hold the old buffer objects; traces keep the (same) addresses
+            self._restore_l1()
+
+    def _restore_l1(self):
+        self.bufs.restore(self.dev)
+        if self.attn_stage is not None:
+            self.attn_stage.arena = self.bufs.big  # its arena is bufs.big's range on the non-column cores
+        self.programs.clear()  # cached descriptors hold the old buffer objects; traces keep the (same) addresses
 
     def warmup_prefill(self, kv):
         if hasattr(self.prefill_engine, "warmup"):
@@ -100,8 +105,7 @@ class Gemma4Core:
             try:
                 self.prefill_engine.warmup(kv, self.layout)
             finally:
-                self.bufs.restore(self.dev)
-                self.programs.clear()
+                self._restore_l1()
 
     # ---- decode ------------------------------------------------------------------------------------------------
     def decode_inputs(self, max_batch):
