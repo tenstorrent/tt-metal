@@ -33,11 +33,6 @@ inline constexpr Field kSlot{0, 16}, kHops{kSlot.end(), 4}, kOrder{kHops.end(), 
 // An END entry (no row) carries a phase in word 0; a metadata page of SKIP is filler.
 inline constexpr uint32_t kEndBit = 1u << 31, kSkipBit = 1u << 30;
 
-// kStaged selects L1. Only the owner's reader sets kLocalEncoded, so only
-// its sender checks the range flags. Forwarded entries retain just kStaged.
-inline constexpr uint32_t kStaged = 1u << kOrder.end(), kLocalEncoded = kStaged << 1;
-static_assert(kLocalEncoded < kSkipBit);
-
 namespace relay {
 // The logical 8x8 worker grid straddles a gap in the Blackhole virtual X coordinates.
 // The host validates this mapping before the ports use it for remote L1 addresses.
@@ -73,63 +68,55 @@ namespace codec {
 constexpr uint32_t kMaxWaves = 2 * relay::kHeight;  // Two columns of wave counters.
 constexpr uint32_t kMaxPages = 160;                 // Bound the landing kernel's pending list to 640 bytes.
 constexpr uint32_t kCommandBytes = 16;
-constexpr uint32_t kVectorBytes = 32 * sizeof(uint16_t);
-constexpr uint32_t kMinGroups = 5;
-constexpr uint32_t kGroupBytes = 16 * kVectorBytes, kPackedVectors = 13;
-constexpr uint32_t kTileBytes = 2048, kRawTiles = 4, kIncomingTiles = 3;
-constexpr uint32_t kRawPage = kRawTiles * kTileBytes, kPage = kIncomingTiles * kTileBytes;
-// Leave one vector pair free so the last packed group clears all seven raw groups.
-// Incoming pages omit the first tile. Decode restores it by loading at DEST tile 1.
-constexpr uint32_t kOffset = 2 * kVectorBytes;
-constexpr uint32_t kPackedStart = (kTileBytes + kOffset) / kVectorBytes;
+// A piece contains whole or half tiles. Each BFP8_b tile starts with
+// 64 shared exponents, even when only the first two faces are sent.
+constexpr uint32_t kTileBytes = 32 * 32 * sizeof(uint16_t);
+constexpr uint32_t kGroupBytes = kTileBytes / 2;
+constexpr uint32_t kMinGroups = 5, kMaxGroups = 7;
+constexpr uint32_t kBfpExponents = 32 * 32 / 16;
+constexpr uint32_t kBfpTile = kBfpExponents + 32 * 32;
+constexpr uint32_t tiles(uint32_t groups) { return (groups + 1) / 2; }
 constexpr uint32_t wire_bytes(uint32_t groups) {
-    // 13 vectors per 1 KiB, plus a validity vector. Round to a pair of SFPU vectors.
-    return (kPackedVectors * groups / 2 + 1) * (2 * kVectorBytes);
+    return tiles(groups) * kBfpExponents + groups * (kGroupBytes / sizeof(uint16_t));
 }
 
-static_assert(kOffset + wire_bytes(7) <= kPage);
-
-// The SFPU processes up to seven 1 KiB groups at once. A fabric packet can
-// carry both results, even though they occupy separate tiles on the receiver.
+// A packet can scatter into two distinct tile-aligned pieces at the receiver.
 struct PacketPlan {
     uint32_t pieces, groups, packets;
 };
 
 constexpr PacketPlan packet_plan(uint32_t row_bytes, uint32_t payload) {
-    const uint32_t pieces = row_bytes <= 7 * kGroupBytes ? 1 : 2;
+    const uint32_t pieces = row_bytes <= kMaxGroups * kGroupBytes ? 1 : 2;
     const uint32_t groups = row_bytes / (pieces * kGroupBytes);
-    if (groups < kMinGroups || groups > 7 || groups * pieces * kGroupBytes != row_bytes ||
-        wire_bytes(groups) > payload) {
+    const auto bytes = wire_bytes(groups);
+    if (groups < kMinGroups || groups > kMaxGroups || groups * pieces * kGroupBytes != row_bytes || bytes > payload) {
         return {};
     }
-    return {pieces, groups, pieces * wire_bytes(groups) <= payload ? 1u : pieces};
+    return {pieces, groups, pieces * bytes <= payload ? 1u : pieces};
 }
-static_assert(packet_plan(12288, 10240).packets == 1 && packet_plan(12288, 10239).packets == 2);
-static_assert(packet_plan(12288, 4096).packets == 0);
+static_assert(packet_plan(12288, 6528).packets == 1 && packet_plan(12288, 6527).packets == 2);
+static_assert(packet_plan(12288, 3263).packets == 0);
 
 struct Plan {
-    uint32_t chips, pieces, waves;
-    bool compact = false;
-    // The encoder consumes one piece at a time. The decoder drains whole rows.
-    // Only those two FIFOs wrap. All encoded and incoming pages remain live.
-    constexpr uint32_t input_depth() const { return compact ? 2 : waves * pieces; }
-    constexpr uint32_t output_depth() const { return compact ? 3 * pieces : 16; }
+    uint32_t chips, pieces, piece_tiles, waves;
     constexpr uint32_t pages() const { return chips * waves; }
+    // One command per landing page plus the end marker, aligned to 64 bytes.
     constexpr uint32_t queue_bytes() const { return ((pages() + 4) / 4) * 4 * kCommandBytes; }
+    constexpr uint32_t incoming_bytes() const { return pages() * pieces * piece_tiles * kBfpTile; }
+    constexpr uint32_t encoded_bytes() const { return waves * pieces * piece_tiles * kBfpTile; }
+    constexpr uint32_t input_bytes() const { return waves * pieces * piece_tiles * kTileBytes; }
+    constexpr uint32_t output_bytes() const { return 16 * piece_tiles * kTileBytes; }
     constexpr uint32_t scratch_bytes() const {
-        return pages() * pieces * kPage + (waves * pieces + input_depth() + output_depth()) * kRawPage + queue_bytes();
+        return incoming_bytes() + encoded_bytes() + input_bytes() + output_bytes() + queue_bytes();
     }
 };
 
-// Each worker owns one row of each wave. Only reserve pages for the encoded suffix.
-// Keep at least one direct row for overlap, and bound the worker stack and counter array.
-constexpr Plan plan(uint32_t chips, uint32_t rows, uint32_t pieces, uint32_t space) {
-    Plan p{chips, pieces, 0};
+// Keep a direct prefix for overlap and bound worker stack and counter usage.
+constexpr Plan plan(uint32_t chips, uint32_t rows, PacketPlan packet, uint32_t space) {
+    Plan p{chips, packet.pieces, tiles(packet.groups), 0};
     while (p.waves < kMaxWaves && (p.waves + 1) * relay::kWorkers < rows && (p.waves + 1) * chips <= kMaxPages) {
-        Plan next{chips, pieces, p.waves + 1};
-        // With 32 chips and two pieces, the third wave needs 96 landing
-        // pages. Trade FIFO depth for coverage only when the arena is tight.
-        next.compact = chips == 32 && pieces == 2 && next.waves == 3 && next.scratch_bytes() > space;
+        Plan next = p;
+        ++next.waves;
         if (next.scratch_bytes() > space) {
             break;
         }
@@ -137,7 +124,6 @@ constexpr Plan plan(uint32_t chips, uint32_t rows, uint32_t pieces, uint32_t spa
     }
     return p;
 }
-static_assert(plan(32, 320, 2, 1280 * 1024 - 256).waves == 3);
 }  // namespace codec
 
 constexpr uint32_t entry_word0(uint32_t slot, uint32_t hops, uint32_t order) {

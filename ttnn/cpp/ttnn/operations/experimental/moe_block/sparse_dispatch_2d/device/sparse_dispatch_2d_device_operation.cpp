@@ -36,6 +36,7 @@ ttsl::hash::hash_t SparseDispatch2dDeviceOperation::compute_program_hash(
         args.plan_key,
         args.group,
         args.pack,
+        args.expert_bfp8,
         t.xbuf.tensor_spec(),
         t.route.tensor_spec(),
         t.sems.tensor_spec(),

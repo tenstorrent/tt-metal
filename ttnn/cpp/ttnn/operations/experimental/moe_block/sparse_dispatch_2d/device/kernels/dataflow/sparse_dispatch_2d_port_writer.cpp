@@ -170,19 +170,18 @@ struct ManifestStager {
 template <typename STAGER>
 FORCE_INLINE void follow(STAGER& stager, const Neighbour& nb, uint32_t w0, uint32_t m) {
     const uint32_t slot = lay::kSlot.get(w0), h = lay::kHops.get(w0), order = lay::kOrder.get(w0);
-    const uint32_t source = w0 & lay::kStaged;
     if (h > 1) {
-        stager.stage(0, lay::entry_word0(slot, h - 1, order) | source, m);
+        stager.stage(0, lay::entry_word0(slot, h - 1, order), m);
     }
     if (nb.axis_x == (order == 0)) {  // first leg: the neighbour turns into the other axis where its line needs it
         const uint32_t t = slot % S;
         const uint32_t span = turn_span(!nb.axis_x, nb.row, nb.col, m, t);
         const uint32_t fwd = lay::kSpanForward.get(span), bwd = lay::kSpanBackward.get(span);
         if (fwd) {
-            stager.stage(1, lay::entry_word0(slot, fwd, order) | source, m);
+            stager.stage(1, lay::entry_word0(slot, fwd, order), m);
         }
         if (bwd) {
-            stager.stage(2, lay::entry_word0(slot, bwd, order) | source, m);
+            stager.stage(2, lay::entry_word0(slot, bwd, order), m);
         }
     }
 }
@@ -253,7 +252,7 @@ void send(const SenderArgs& args, CONN& conn) {
         const uint32_t rows_l1 = get_read_ptr(cb_rows);
         uint32_t used = 0;  // (headers of this group's packets, a row in pieces)
         for (uint32_t i = 0; i < group; ++i) {
-            uint32_t w0 = meta[i * META_WORDS];
+            const uint32_t w0 = meta[i * META_WORDS];
             const uint32_t m = meta[i * META_WORDS + 1];
             if (w0 & END) {
                 const uint32_t phase = lay::kPhase.get(w0);
@@ -292,19 +291,7 @@ void send(const SenderArgs& args, CONN& conn) {
             }
             const uint32_t slot = lay::kSlot.get(w0);
             const uint32_t src = rows_l1 + i * row_bytes;
-            // Check every piece before issuing a packet. A range failure restores
-            // both the original bytes and the original packet count for all hops.
-            if (staged && (w0 & lay::kLocalEncoded)) {
-                for (uint32_t p = 0; p < pieces; ++p) {
-                    if (*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + (p + 1) * wire - 4) > 0xffffu) {
-                        noc_async_read(out.get_noc_addr(slot), src, row_bytes);
-                        noc_async_read_barrier();
-                        w0 &= ~(lay::kStaged | lay::kLocalEncoded);
-                        break;
-                    }
-                }
-            }
-            const bool encoded = staged && (w0 & lay::kStaged);
+            const bool encoded = is_encoded(slot);
             const uint32_t len = encoded ? encoded_bytes : raw_bytes;
             const uint32_t packets = encoded ? encoded_packets : raw_packets;
             for (uint32_t p = 0; p < packets; ++p) {
@@ -321,7 +308,7 @@ void send(const SenderArgs& args, CONN& conn) {
                         // The reader has gathered both pieces contiguously. One Ethernet packet
                         // scatters into the two tile-aligned L1 pages at every hop.
                         hdr->to_noc_unicast_scatter_write(
-                            NocUnicastScatterCommandHeader({dst, dst + codec::kPage}, {static_cast<uint16_t>(wire)}),
+                            NocUnicastScatterCommandHeader({dst, dst + landing_stride}, {static_cast<uint16_t>(wire)}),
                             encoded_bytes);
                     } else {
                         hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, encoded_bytes);

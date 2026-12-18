@@ -1,6 +1,6 @@
 # sparse_dispatch_2d
 
-`ttnn.experimental.moe_block.sparse_dispatch_2d(xbuf, route, resources, *, arena=None) -> xbuf`
+`ttnn.experimental.moe_block.sparse_dispatch_2d(xbuf, route, resources, *, arena=None, expert_bfp8=False) -> xbuf`
 
 The MoE block's dispatch: each chip sends its rows along the trees selected by the route words.
 
@@ -34,7 +34,7 @@ link's Ethernet core runs two kernels:
 ### Completion on lines and rings
 
 Raw and encoded rows use the same forwarding protocol. Word 0 holds the slot, remaining hops,
-axis order and L1 source flags. Only the owner checks the encoded range. Word 1 holds the
+and axis order. Every hop identifies the encoded suffix from the slot number. Word 1 holds the
 destination mask. Each sender issues all pieces on one connection before publishing an entry.
 
 Each axis has its own maximum arm length H, computed from its ring span table or the length of
@@ -50,7 +50,44 @@ keep the next hop busy. Markers flush their streams immediately. Before waiting 
 the sender drains all partial batches. It waits for the NoC to finish reading each batch and
 header before reuse, so each stream needs one buffer.
 
-### Lossless BF16 transport
+### BFP8 transport for routed experts
+
+The block passes `expert_bfp8=True` when the injector consumes BFP8. This moves the
+injector's quantization ahead of the fabric transfer. **The BF16 buffer can change on
+receiving chips.** Standalone dispatch defaults to exact BF16. Keep the default whenever
+another consumer needs the original activation bits.
+
+#### How a row fits in a tile
+
+The sender reads consecutive values of **one token** into the native packer. A full tile
+holds 1,024 values from that row. Its four faces contain 64 groups of 16 adjacent values.
+Each group has its own exponent. No other token participates in the conversion.
+
+```text
+one BF16 row        [values 0..1023] [values 1024..2047] ...
+one BFP8_b tile     [64 exponent bytes][1,024 sign and magnitude bytes]
+receiver            unpack each piece into the same row-major BF16 slot
+expert injector     gather rows by expert, then tilize for matrix multiplication
+```
+
+The native packer rounds each value to E8M6 before rounding at the group's shared exponent.
+For example, with a group maximum of 1.0, 38.25/64 becomes 38.5/64 and then 39/64.
+Rounding directly would produce 38/64. Matching the injector's rounding and group boundaries
+allows it to repack the received values without further precision loss.
+
+Each piece occupies three or four tiles. A half-full last tile sends the entire exponent
+section and only the two live faces. If two pieces fit in one packet, the receiver scatters
+them into separate tile-aligned pages. The fabric payload remains the model's configured size.
+
+| Model | Values per row | Raw bytes | BFP8 bytes | Payload bytes | Packets per encoded row |
+|---|---:|---:|---:|---:|---:|
+| Kimi K3 and K3.1 | 3,584 | 7,168 | 3,840 | 7,232 | 1 |
+| DeepSeek V4.1 Flash | 5,120 | 10,240 | 5,504 | 10,304 | 1 |
+| GLM 5.3 and Mistral Large 4 stage | 6,144 | 12,288 | 6,528 | 6,208 | 2 |
+| MiniMax M3 and Mistral Large 4 whole mesh | 6,144 | 12,288 | 6,528 | 12,352 | 1 |
+| MiniMax M4 | 7,168 | 14,336 | 7,680 | 14,400 | 1 |
+
+#### Overlap and completion
 
 On Blackhole, 64 non-port workers encode a suffix of complete 64-row waves. The host checks the
 worker grid, virtual coordinates and arena capacity. Ports send a raw prefix while workers encode
@@ -62,26 +99,16 @@ next wave cannot release the current one.
 Without an eligible layout the same ports send raw rows throughout. On a program cache miss,
 the Op debug log reports the chosen transport, wave count and any reason for raw transport. To see it,
 build with `TT_METAL_ENABLE_LOGGING=ON` and run with `TT_LOGGER_LEVEL=debug TT_LOGGER_TYPES=Op`.
-This reports the program choice. Individual outlier rows can still go raw at runtime.
 
-Each piece contains five to seven 1 KiB groups. The SFPU packs 16 vectors into 13 by subtracting
-`0x3200` from nonzero BF16 bit patterns with exponent fields 100 through 131. Code zero represents
-+0. The colliding value `0x3200`, negative zero, subnormals, out-of-range values, infinities and
-NaNs force the **whole row** to travel raw. The sender checks both pieces before sending either.
-On failure it reloads the original bytes, restores the raw packet count and clears the L1 flags.
-
-The reader gathers both pieces contiguously. When they fit in one payload a scatter write lands
-them in separate tile-aligned L1 pages. For example, a 12,288-byte row compresses to 10,240 bytes,
-so it takes one packet with a 10,304-byte payload or two with a 6,208-byte payload. Each worker
-reserves one page per source, wave and piece. On 32 chips, compact input and output FIFOs let
-three waves of two-piece rows fit in a 1,280 KiB arena.
-
-Workers initialize the last word of each of the four NoC streams per piece to `0xffffffff`.
-Valid pieces have zero high halfwords there. Because
-[Blackhole orders each stream](https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/NoC/Ordering.md),
-workers can decode complete rows while ports forward them from L1. The final link increment
-requests a fabric flush, ordering earlier writes to all cores on that channel. After all incoming
-links and workers signal, workers scan once more, drain the queue and fence their DRAM writes.
+Incoming pages precede the owner's encoded pages in each worker's arena. The worker marks
+the last word of each of four 16-byte NoC streams with `0x80808080`. The trailing bytes
+are mantissas. The [packer](https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/Packers/FormatConversion.md)
+clears the sign of a zero magnitude, so a valid mantissa cannot equal `0x80`.
+Once all four words have changed, the piece is ready because
+[Blackhole orders each stream](https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/NoC/Ordering.md).
+Ports can forward from L1 while workers unpack complete rows. The last increment on each link
+requests a fabric flush. After all links and workers signal, workers scan once more, drain
+the queue and fence their DRAM writes.
 
 ### State and caching
 
@@ -94,7 +121,7 @@ links and workers signal, workers scan once more, drain the queue and fence thei
 | Codec semaphores | Four program semaphores for readiness and completion, per-wave publication and their readbacks. |
 | Args CB (`CB_ARGS`) | 256 B a port core: the reader's and sender's blocks of values, copied in from the DRAM args table. |
 
-The program hash covers the resource plan key, group cap, packing and tensor specs.
+The program hash covers the resource plan key, group cap, packing, expert transport choice and tensor specs.
 The factory derives the actual group, manifest batch and worker scratch layout on cache misses.
 The hash excludes addresses. Every address in the runtime args is a tensor base (xbuf, route, the semaphore words); the blocks hold
 them as fixups and the kernels add the addresses from their common args (`common/args_table.hpp`). A cache hit
@@ -117,15 +144,11 @@ port cores and semaphore words are computed once per resources object.
 `tests/ttnn/unit_tests/operations/experimental/moe_block/sparse_dispatch_2d/`:
 
 - `test_sparse_dispatch_2d_host.py` (no device): the wiring's invariants and the group / pack defaults.
-- `test_sparse_dispatch_2d.py` (device, LoudBox 2x4 FABRIC_2D or Galaxy 8x4 FABRIC_2D_TORUS_XY): bit-exact against the
-  torch model on random rows with uniform routing, raw and arena-backed transport, single and split packets,
-  forced fallback in either piece and a cache hit with a different arena address. On a Blackhole Galaxy,
-  a row of positive zeros must overwrite a marker in the receiver's encoded page. The 10,240-token split case
-  checks that the first of three waves arrives in a 1,280 KiB arena.
+- `test_sparse_dispatch_2d.py` checks routing, single and split packets, and program-cache
+  reuse after moving the arena. Exact integer rows isolate routing from rounding in BFP8 mode.
+  Standalone calls exercise arbitrary BF16 data, including NaN payloads.
 
 Run `scripts/run_safe_pytest.sh models/demos/deepseek_v3_d_p/tests/moe_block/test_dispatch_paths.py`
-on Blackhole ring×ring meshes. The model checks verify an encoded landing with Kimi K3.1 at
-5,120 tokens on 4×4 and GLM 5.3 at 2,560 and 5,120 tokens on 8×4, using each model's arena and
-fabric payload. The 4×4 Kimi test at 10,240 tokens exercises both worker counter columns, idle links, a single owner with
-padded four-hop routes, and dense traffic. Two trace replays must overwrite a poisoned L1 page
-with different encoded values. The test verifies the dispatched BF16 bits without checkpoint data.
+on Blackhole ring × ring meshes. The Kimi K3.1 and GLM 5.3 cases check native double rounding
+and the raw prefix with the models' own arenas and packet sizes. The Kimi 10,240-token case
+covers both counter columns, idle links, sparse four-hop routes and replay with changed data.

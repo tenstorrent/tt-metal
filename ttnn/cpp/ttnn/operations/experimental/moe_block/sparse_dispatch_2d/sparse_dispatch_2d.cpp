@@ -44,7 +44,8 @@ Tensor sparse_dispatch_2d(
     const Tensor& xbuf,
     const Tensor& route,
     MoEBlockResources& resources,
-    const std::optional<Tensor>& arena) {
+    const std::optional<Tensor>& arena,
+    bool expert_bfp8) {
     ZoneScopedN("sparse_dispatch_2d: entry");
     using namespace sparse_dispatch_2d_detail;
     const State& state = state_of(resources);
@@ -53,6 +54,7 @@ Tensor sparse_dispatch_2d(
         .plan_key = resources.plan_key(),
         .group = dispatch_group(resources),
         .pack = default_pack(row_bytes, resources.fabric_max_payload_bytes()),
+        .expert_bfp8 = expert_bfp8,
         .ports = state.ports,
     };
     return ttnn::prim::moe_block_sparse_dispatch_2d(xbuf, route, state.sems, params, arena);
