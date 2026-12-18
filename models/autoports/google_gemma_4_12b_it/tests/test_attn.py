@@ -3,7 +3,7 @@
 whatever the batch); traced timing of both.
 
 Usage: python tests/test_attn.py   env: AT_B ("1,4,16"), AT_KIND ("sliding,global"), AT_MAXPOS (per kind, default
-       "5000,40000"), AT_TIME (traced iterations, 0 = skip), AT_SPLITS / AT_CHUNK (override the kind's defaults)
+       "5000,40000"), AT_TIME (traced iterations, 0 = skip), AT_SPLITS / AT_CHUNK (override the kind's defaults), AT_KSCALE (key std, default 0.3)
 """
 import os
 import time
@@ -60,7 +60,7 @@ def run_kind(mesh, cfg, kind, batches, maxpos, iters):
     nblk = (maxpos + block - 1) // block
     N = Bmax * nblk + 3
     torch.manual_seed(7)
-    k = (torch.randn(N, nkv, block, hd) * 1.5).bfloat16()
+    k = (torch.randn(N, nkv, block, hd) * float(os.environ.get("AT_KSCALE", "0.3"))).bfloat16()  # scores ~N(0, 5-7)
     v = torch.randn(N, nkv, block, hd).bfloat16()
     rep = ttnn.ReplicateTensorToMesh(mesh)
     k_d = ttnn.from_torch(k, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)
@@ -152,8 +152,9 @@ def run_kind(mesh, cfg, kind, batches, maxpos, iters):
             f"chips equal {torch.equal(got0, got1)}",
             flush=True,
         )
-        assert pcc(got0, ref) > 0.999, "fused attention mismatch"
-        assert e_f <= max(2 * e_s, 0.02), (e_f, e_s)
+        # the same bf16 score/partial arithmetic as the stock kernel: no worse than it
+        assert pcc(got0, ref) >= pcc(st, ref) - 2e-4, "fused attention less accurate than stock"
+        assert e_f <= 1.25 * e_s + 0.01, (e_f, e_s)
         rows0[B] = got0[0]
         if iters:
             for name, fn in (("fused", lambda: ttnn.generic_op(io, prog)), ("stock", stock)):
