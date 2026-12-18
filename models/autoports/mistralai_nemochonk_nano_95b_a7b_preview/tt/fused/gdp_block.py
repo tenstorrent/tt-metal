@@ -14,6 +14,7 @@ ids, so a CB-backed landing over a bounding box (dense_ffn) cannot cover them.
 """
 from __future__ import annotations
 
+import torch
 import ttnn
 
 from .ccl import LineAllGather
@@ -157,22 +158,43 @@ class GdpMixer:
         # GDP role: p of every item unicast into the relay's copy of the gdp_wo landing
         rx, ry = noc_xy(mesh, relay_core)
         wo_dest = Dest(0, rx, ry, rx, ry, a_wo, s_relay, 1)
-        land_counts = {}
+        # two waves (GDP agent): wave 1 = q, k, gate (the recurrence's K4 and R steps start on it), wave 2 = v, z;
+        # one streamer job each (every core streams its wave-1 tiles first), each wave on its own landing semaphore
+        import inspect
+        import os
+
+        two = (os.environ.get("NEMO_GDP_WAVES", "2") != "1"
+               and "land_count2" in inspect.signature(gr.GdpRole.__init__).parameters)
+        land_counts = [{}, {}]
+        kw = dict(land_count2=lambda chip, core: land_counts[1].get((core.x, core.y), 0)) if two else {}
         self.gdp = role = gr.GdpRole(prog, consts, slot_tab, batch=B, users_per_core=users_per_core,
                                      resident=gdp_resident, wo_dest=lambda chip: wo_dest,
-                                     land_count=lambda chip, core: land_counts[(core.x, core.y)])
+                                     land_count=lambda chip, core: land_counts[0].get((core.x, core.y), 0), **kw)
+        NS = gr.LAND_SLOTS
+        if two:
+            waves = [list(range(96)) + [PROJ_TILES - 1], list(range(96, PROJ_TILES - 1))]
+            wave_slots = [[(0, 16), (gr.LAND_GATE, 1)], [(16, NS - 1 - 16)]]  # per head: v 16..21, z 22..23
+            land_sems = [role.land_sem, role.land_sem2]
+        else:
+            waves = [list(range(PROJ_TILES))]
+            wave_slots = [[(0, NS)]]
+            land_sems = [role.land_sem]
+        self.waves = len(waves)
+        slot_of = {T: gr.landing_slot(T) for T in range(PROJ_TILES)}
 
-        # proj: 145 output tiles, 5 or 4 per streamer core
-        base, extra = divmod(PROJ_TILES, S)
-        split_p = [base + (1 if i < extra else 0) for i in range(S)]
-        n0p = [sum(split_p[:i]) for i in range(S)]
-        w_proj = [gd.projection_weight(weights, c).T.contiguous() for c in range(TP)]  # [4640, 3072]
-        runs = gr.landing_runs()  # (head or None, first tile, first slot, count)
+        def split_of(n):
+            base, extra = divmod(n, S)
+            sp = [base + (1 if i < extra else 0) for i in range(S)]
+            return sp, [sum(sp[:i]) for i in range(S)]
+
+        splits = [split_of(len(wt)) for wt in waves]
+        w_full = [gd.projection_weight(weights, c).T.contiguous() for c in range(TP)]  # [4640, 3072]
+        w_waves = [[torch.cat([w_full[c][T * 32:(T + 1) * 32] for T in wt]) for c in range(TP)] for wt in waves]
 
         if gather is None:  # B=1: direct multicasts measured 71.9 us vs 75.5 gathered; B=16: 187 -> 143 us
             gather = B > 1
-        NS = gr.LAND_SLOTS
         HB = NS * tb_act  # one head's landing bytes
+        s_gath = [prog.sem(f"gath{w}", [relay_core]) for w in range(len(waves))] if gather else []
         if gather:
             from .ccl import scratch
 
@@ -189,51 +211,75 @@ class GdpMixer:
             g_addr = lambda rt, hh, slot: (g_base  # noqa: E731
                                            + (rt * gd.H_LOCAL + hh) * HB + slot * tb_act)
 
-        def proj_entries(ci):
-            lo, hi = n0p[ci], n0p[ci] + split_p[ci]
+        def groups(w, lo, hi):
+            """(head or None, first slot, first local tile, count): runs of this core's tiles [lo, hi) of wave w that
+            are consecutive projection tiles of one head landing in consecutive slots."""
             out = []
-            for h, t0, s0, n in runs:
-                a, b = max(lo, t0), min(hi, t0 + n)
-                if a >= b:
-                    continue
+            for j in range(lo, hi):
+                h, sl = slot_of[waves[w][j]]
+                if out and h is not None and out[-1][0] == h and out[-1][1] + out[-1][3] == sl \
+                        and waves[w][j - 1] + 1 == waves[w][j]:
+                    out[-1][3] += 1
+                else:
+                    out.append([h, sl, j, 1])
+            return out
+
+        def proj_entries(w, ci):
+            sp, n0 = splits[w]
+            lo, hi = n0[ci], n0[ci] + sp[ci]
+            out = []
+            for h, sl, j, n in groups(w, lo, hi):
                 for rt in range(RT):
                     heads = range(gd.H_LOCAL) if h is None else [h]
                     for hh in heads:  # the gate tile: once per head
                         if gather:
-                            out.append((Dest(0, rx, ry, rx, ry, g_addr(rt, hh, s0 + (a - t0)), s_relay, 1, 0, a - lo,
-                                             b - a, 0, 1 << rt), []))
+                            out.append((Dest(0, rx, ry, rx, ry, g_addr(rt, hh, sl), s_gath[w], 1, 0, j - lo, n, 0,
+                                             1 << rt), []))
                         else:
-                            out += dests_to(mesh, role.column(hh, rt), role.land_addr(s0 + (a - t0)), role.land_sem,
-                                            a - lo, b - a, 0, 1 << rt)
+                            out += dests_to(mesh, role.column(hh, rt), role.land_addr(sl), land_sems[w], j - lo, n,
+                                            0, 1 << rt)
             return out
 
-        gathered = 0
-        for ci in range(S):
-            for _, cores in proj_entries(ci):
-                gathered += 1
-                for c in cores:
-                    land_counts[(c.x, c.y)] = land_counts.get((c.x, c.y), 0) + 1
+        gathered = [0] * len(waves)
+        for w in range(len(waves)):
+            for ci in range(S):
+                for _, cores in proj_entries(w, ci):
+                    gathered[w] += 1
+                    for c in cores:
+                        land_counts[w][(c.x, c.y)] = land_counts[w].get((c.x, c.y), 0) + 1
         gather_stages = []
         nc_stages = []  # odd heads go out from NCRISC (the other NOC) at the same time
+        n_br = n_nc = 0
         if gather:
-            for rt in range(RT):
-                for hh in range(gd.H_LOCAL):
-                    ds = dests_to(mesh, role.column(hh, rt), role.land_addr(0), role.land_sem, 0, 0)
-                    for _, cores in ds:
-                        for c in cores:
-                            land_counts[(c.x, c.y)] = land_counts.get((c.x, c.y), 0) + 1
-                    lst = nc_stages if hh % 2 else gather_stages
-                    first = not lst
-                    lst += ([s_relay, gathered] if first else [NO_SEM, 0]) + [g_addr(rt, hh, 0), 1, HB, len(ds)]
-                    for d, _ in ds:
-                        lst += d.words()
-        self.n_gather = RT * ((gd.H_LOCAL + 1) // 2) if gather else 0
-        n_nc = RT * (gd.H_LOCAL // 2) if gather else 0
+            for w in range(len(waves)):
+                first = [True, True]
+                for rt in range(RT):
+                    for hh in range(gd.H_LOCAL):
+                        for sl, n in wave_slots[w]:
+                            ds = dests_to(mesh, role.column(hh, rt), role.land_addr(sl), land_sems[w], 0, 0)
+                            for _, cores in ds:
+                                for c in cores:
+                                    land_counts[w][(c.x, c.y)] = land_counts[w].get((c.x, c.y), 0) + 1
+                            odd = hh % 2
+                            lst = nc_stages if odd else gather_stages
+                            lst += ([s_gath[w], gathered[w]] if first[odd] else [NO_SEM, 0]) \
+                                + [g_addr(rt, hh, sl), 1, n * tb_act, len(ds)]
+                            first[odd] = False
+                            for d, _ in ds:
+                                lst += d.words()
+                            if odd:
+                                n_nc += 1
+                            else:
+                                n_br += 1
+        self.n_gather = n_br
         st = self.streamers = Streamers(prog, "gdp", placement, rows=R, row_tiles=RT, block_tiles=block_tiles,
                                         ring_blocks=ring_blocks, max_inflight=max_inflight, wdtype=wdtype,
                                         ring_tensor=ring_tensor)
-        st.add_job(Job("proj", w_proj, act, s_act, 1, out_p, epi=EPI_NONE, ct=1,
-                       dests=lambda chip, ci, core: [d for d, _ in proj_entries(ci)], split=split_p, hifi=True))
+        for w in range(len(waves)):
+            st.add_job(Job(f"proj{w}", w_waves[w], act, s_act if w == 0 else NO_SEM, 1 if w == 0 else 0, out_p,
+                           epi=EPI_NONE, ct=1, pop_act=(w == len(waves) - 1),
+                           dests=lambda chip, ci, core, w=w: [d for d, _ in proj_entries(w, ci)], split=splits[w][0],
+                           hifi=True))
 
         # wo: [3072, 384] per chip, 96 output tiles
         nw = D // 32
@@ -292,11 +338,10 @@ class GdpMixer:
         s_relay_act = prog.sem("relay_act", [relay_core])
         wait1 = hub.act_via_relay(relay_core, lambda off: a_act + off, s_relay_act)
         act_dest = Dest(1, gx0, gy0, gx1, gy1, a_act, s_act, len(grid), 1, 0, 0, 0)
-        # s_relay is cumulative: the gathered projection entries first (all arrive before any item can finish),
-        # then the 6 B item signals
+        # s_relay counts the 6 B item signals (the gathered projection entries count on s_gath, one per wave)
         relay_args = ([2 + self.n_gather] + wait1 + [a_act, 1, RT * (D // 32) * tb_act, 1]
                       + act_dest.words() + gather_stages
-                      + [s_relay, gd.H_LOCAL * B + (gathered if gather else 0), a_wo, RT, row_bytes,
+                      + [s_relay, gd.H_LOCAL * B, a_wo, RT, row_bytes,
                          1] + relay_dest.words())
         nc_args = [n_nc] + nc_stages
         prog.add_role(Role("relay", f"{KERNEL_DIR}/feeder_role.cpp", {}, [Variant([relay_core])],
