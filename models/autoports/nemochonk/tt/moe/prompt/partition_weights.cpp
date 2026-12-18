@@ -38,6 +38,19 @@ void kernel_main() {
     constexpr uint32_t banks = assignment::banks;
     const uint32_t first = (bank % banks) * MOE_LANES + lane;
     const uint32_t groups = assignment::size(first, count);
+#if defined(NEMO_EXPERT_VC) || defined(NEMO_WEIGHT_STALLS)
+    static_assert(noc_mode == DM_DEDICATED_NOC);
+    auto read_control = []() { return NOC_CMD_BUF_READ_REG(noc_index, read_cmd_buf, NOC_CTRL); };
+    const auto incoming = read_control();
+#endif
+#ifdef NEMO_EXPERT_VC
+    // Only the expert payload is affected. This read buffer is private
+    // to this data mover. The ordinary dedicated read path updates
+    // addresses and lengths but reuses the previously programmed VC.
+    static_assert(!MOE_READ_MODE && !MOE_COLUMN_READS && banks == 1);
+    const auto channel = get_arg_val<uint32_t>(16);
+    noc_async_read_one_packet_set_state<true>(get_noc_addr_from_bank_id<true>(bank, 0), packet, channel);
+#endif
 #if MOE_READ_MODE >= 2
     static_assert(banks == 1);
     // State is private to this RISC. No other reads after the projection.
@@ -141,12 +154,31 @@ void kernel_main() {
     }
 #endif
 #ifdef NEMO_WEIGHT_STALLS
+    const auto active = read_control();
+#endif
+#ifdef NEMO_EXPERT_VC
+    // The final read barrier has drained every expert request. Restore
+    // the command field for later programs that also use dedicated NoC.
+    while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
+    }
+    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CTRL, incoming);
+#endif
+#ifdef NEMO_WEIGHT_STALLS
+    auto audit = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(29) + 128);
+    audit[20] = incoming;
+    audit[21] = active;
+    audit[22] = read_control();
+#ifdef NEMO_EXPERT_VC
+    audit[23] = channel;
+#else
+    audit[23] = 4;
+#endif
     // The activation mover reports separately at offset zero. Neither
     // RISC may overwrite the other's counters, even on the final group.
     static_assert(banks == 1 && MOE_LANES == 3);
     waits.finish(groups, 128);
     auto dst = get_noc_addr_from_bank_id<true>(0, NEMO_WEIGHT_STALLS);
-    const auto line = (k == 24 ? 64 : 88) + bank * 3 + lane;
+    const auto line = (get_compile_time_arg_val(0) == 24 ? 64 : 88) + bank * 3 + lane;
     noc_async_write_one_packet(get_write_ptr(29) + 128, dst + 128 * line, 128);
     noc_async_write_barrier();
 #endif

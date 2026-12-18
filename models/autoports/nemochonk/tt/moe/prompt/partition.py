@@ -9,6 +9,44 @@ from .. import ranges
 from .grouped import Pipeline, kernel, placement, raw
 
 
+def preceding_channels(mesh, mode, after_dsa):
+    """Reconstruct the dedicated NoC0 read channel on each expert worker.
+
+    Standard prefill starts with pipelined dense projections, then GDP
+    and DSA. Each stateful reader overwrites the previous VC on its core.
+    Four-reader GDP covers 32 workers. The five-reader path keeps 38.
+    """
+    from ...dsa.prefill.stage import DSA
+
+    reserved = ((0, 1), (0, 2))
+    shape = mesh.compute_with_storage_grid_size()
+    free = {(x, y) for x in range(shape.x) for y in range(shape.y)} - set(reserved)
+    placed = []
+    for bank, preferred in enumerate(stream.bank_workers(mesh)):
+        for reader in range(8):
+            pos = min(free, key=lambda xy: (2 * abs(xy[1] - preferred.y) + abs(xy[0] - preferred.x), xy))
+            free.remove(pos)
+            placed.append((ttnn.CoreCoord(*pos), bank, reader))
+
+    def assigned(readers, limit=None, **kwargs):
+        layout = stream._BankStreamOp(mesh, readers, **kwargs)
+        return {(c.x, c.y): vc for c, _, _, vc in layout.assignments[:limit]}
+
+    dense = assigned(8, placed=placed)
+    dsa = assigned(3, exclude=(*DSA.norm_cores, *reserved))
+    gdp = assigned(4, exclude=reserved) if mode == "gdp4" else assigned(5, 38, exclude=reserved)
+    return dense | (gdp | dsa if after_dsa else dsa | gdp)
+
+
+def expert_channel(mode, previous, core, bank, lane, k):
+    if lane >= 3 or mode == "one":
+        return 1
+    if mode in ("gdp4", "gdp5"):
+        return previous[(core.x, core.y)]
+    shift = {"bank": 0, "split": 2, "rotate": 1}[mode] if k == 32 else 0
+    return (bank + lane + shift) % 4
+
+
 def dual_weights(workers, projection):
     # Keep the production 208896-byte region. Before routing the BF16
     # projection takes 72 and 24 pages across the two buffers. Afterwards
@@ -39,6 +77,15 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         assert m == 32 and Pipeline.packed(m) and Pipeline.stages == 0 and Pipeline.ahead == 8
     assert not Pipeline.multicast and not Pipeline.combined_writes
     mesh = layer.mesh
+    vc_mode = Pipeline.expert_vc
+    configure_vc = vc_mode != "inherit" and full is not None and rows >= 512
+    previous = None
+    if configure_vc:
+        assert m == 32 and vc_mode in Pipeline.vc_modes
+        assert not (Pipeline.read_mode or Pipeline.pairs or Pipeline.column_reads)
+        if vc_mode in ("gdp4", "gdp5"):
+            assert not (Pipeline.networks or Pipeline.lane_networks or Pipeline.asymmetric or Pipeline.bank_networks)
+            previous = preceding_channels(mesh, vc_mode, layer.after_dsa)
     up, down, shared, other = placement(mesh)
     lanes = Pipeline.lanes
     if lanes != 3:
@@ -226,6 +273,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     else []
                 ),
             ]
+            if configure_vc:
+                channel = expert_channel(vc_mode, previous, c, bank, lane, k)
+                rd[c.x][c.y] = [*rd[c.x][c.y], channel]
             dest = endpoints[lane::lanes] if lane < lanes else [0] * 8
             if k == 32 and 2 <= Pipeline.latent_push <= 4:
                 # This is also W2's source list. Preserve its bank order
@@ -253,7 +303,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             if full and full.gate_readers and k == 24 and lane < full.gate_readers:
                 # The projection phase runs on the other network for these
                 # workers. The expert phase keeps its bank-affine placement.
-                assert not own and len(rd[c.x][c.y]) == 16
+                assert not own and len(rd[c.x][c.y]) == 16 + int(configure_vc)
                 writer_args = list(wr[c.x][c.y])
                 reader_args = list(rd[c.x][c.y])
                 writer_args[17:22] = reader_args[11:16]
@@ -296,6 +346,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     ),
                 ]
             )
+            if configure_vc:
+                kernels[-2].defines = [*kernels[-2].defines, ("NEMO_EXPERT_VC", "1")]
             if layer.dual:
                 kernels[-2].defines = [*kernels[-2].defines, ("NEMO_DUAL_EXPERT", "1")]
             if full and full.gate_readers and k == 24:
@@ -308,7 +360,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 kernels[-1].defines = [*kernels[-1].defines, ("NEMO_STREAM_PLAN", "1")]
                 kernels[-2].defines = [
                     *kernels[-2].defines,
-                    ("NEMO_PROJECTION_OFFSET", "16"),
+                    ("NEMO_PROJECTION_OFFSET", str(16 + int(configure_vc))),
                     *([("NEMO_PAIRED_SHARED", "1")] if full.paired_shared else []),
                     ("NEMO_PROJECTION_PIECES", "4"),
                     ("NEMO_SHORTCUT_PANELS", "1"),

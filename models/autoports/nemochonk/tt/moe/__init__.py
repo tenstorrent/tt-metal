@@ -269,6 +269,7 @@ class MoE:
     def __init__(self, mesh, ckpt, index, cache=None):
         self.mesh = mesh
         assert ckpt.config["hybrid_layer_pattern"][index + 1] == "E"
+        self.after_dsa = ckpt.config["hybrid_layer_pattern"][index] == "*"
         prefix = f"layers.{index}."
 
         def w(k):

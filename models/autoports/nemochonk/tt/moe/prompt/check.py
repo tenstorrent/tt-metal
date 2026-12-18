@@ -206,6 +206,13 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                             assert (data[:, :, 6] > 0).all()
                             rates = data[:, :, :6] / data[:, :, 6:] / 1350
                             first = 64 if label == "W1" else 88
+                            before, current, after, expected = ticks[:, first + lane : first + 24 : 3, 20:24].unbind(-1)
+                            channels = (current >> 13) & 3
+                            if Pipeline.expert_vc != "inherit":
+                                assert torch.equal(channels, expected) and torch.equal(before, after)
+                            print(
+                                "channels", label, lane, "in,active", ((before >> 13) & 3).tolist(), channels.tolist()
+                            )
                             w = ticks[:, first + lane : first + 24 : 3, 24:31].float()
                             assert torch.equal(w[:, :, 6], data[:, :, 6])
                             cost = w[:, :, :3] / w[:, :, 6:] / 1350
@@ -280,6 +287,7 @@ def main():
         help="Input-group expert matmul passes. Start with 4 as control. Two passes use phases 0 and 2.",
     )
     p.add_argument("--layers", type=int, nargs="+", default=[5])
+    p.add_argument("--expert-vc", nargs="+", choices=Pipeline.vc_modes, default=[Pipeline.expert_vc])
     p.add_argument("--read-mode", type=int, nargs="+", choices=range(8), default=[Pipeline.read_mode])
     p.add_argument("--side-shortcut", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.side_shortcut)])
     p.add_argument("--block", type=int, nargs="+", choices=range(16), default=[Pipeline.block])
@@ -346,6 +354,8 @@ def main():
     a = p.parse_args()
     if any(a.shared_ahead) and (a.shared_ahead[0] or set(a.rows) - {2048, 4096} or a.compare_prompt):
         p.error("Use --shared-ahead 0 1 2 3 with packed shared projections at 2048 or 4096 rows")
+    if a.expert_vc != ["inherit"] and (a.expert_vc[0] != "inherit" or min(a.rows) < 512 or any(a.read_mode)):
+        p.error("Start with --expert-vc inherit at 512 rows or more with --read-mode 0")
     reduced = min(a.phases) < 4
     if a.phases[0] != 4 or (reduced and not (a.dual or a.input_groups)):
         p.error("Use --input-groups or --dual with --phases 4 3 2 for paired checks against HiFi4")
@@ -415,6 +425,7 @@ def main():
                     planner,
                     packet_tiles,
                     mode,
+                    expert_vc,
                     side,
                     network,
                     half,
@@ -453,6 +464,7 @@ def main():
                     a.planner,
                     a.packet_tiles,
                     a.read_mode,
+                    a.expert_vc,
                     a.side_shortcut,
                     a.shared_network,
                     a.half_sum,
@@ -492,6 +504,8 @@ def main():
                     Prompt.side_shortcut = bool(side)
                     print("side shortcut", side, flush=True)
                     Pipeline.read_mode = mode
+                    Pipeline.expert_vc = expert_vc
+                    print("expert VC", expert_vc, flush=True)
                     print("read mode", mode, flush=True)
                     Pipeline.packet_tiles = packet_tiles
                     print("packet tiles", packet_tiles, flush=True)

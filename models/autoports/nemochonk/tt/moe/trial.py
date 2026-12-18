@@ -44,6 +44,7 @@ def main():
     p.add_argument("--schedule", type=int, default=MoE.schedule)
     p.add_argument("--single-readers", type=int, choices=range(32), default=MoE.single_readers)
     p.add_argument("--reader-mode", type=int, choices=range(8), default=MoE.reader_mode)
+    p.add_argument("--expert-vc", choices=Pipeline.vc_modes, default=Pipeline.expert_vc)
     p.add_argument("--prompt-readers", type=int, choices=range(8), default=Pipeline.reader_mode)
     p.add_argument("--bank-mode", type=int, choices=range(10), default=MoE.bank_mode)
     p.add_argument("--tagged-reads", type=int, choices=range(4), default=MoE.tagged_reads)
@@ -134,6 +135,8 @@ def main():
     MoE.single_readers = a.single_readers
     MoE.reader_mode = a.reader_mode
     Pipeline.reader_mode = a.prompt_readers
+    Pipeline.expert_vc = a.expert_vc
+    print("expert VC", Pipeline.expert_vc, flush=True)
     MoE.half_row = a.half_row
     if a.half_row or not a.pipeline:
         MoE.skip_inactive = False
