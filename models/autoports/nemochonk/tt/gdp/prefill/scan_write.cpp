@@ -87,6 +87,11 @@ void kernel_main() {
 #endif
 #ifdef NEMO_GDP_PANELS
         if ((start + 8) % 64 == 0 || start + 8 >= rows) {
+#ifdef NEMO_PROFILE
+            if (rows == 2048 && (start + 8) % 512 == 0) {
+                stamps.mark(start / 512);
+            }
+#endif
             publish_panel(9, 1 + start / 64);
         }
 #endif

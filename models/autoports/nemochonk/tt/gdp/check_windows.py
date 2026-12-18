@@ -19,8 +19,28 @@ from .connection import Exchange
 from .mixer import WINDOW, ProjectionPair, allocate
 
 
+def report(tape):
+    """Time the last worker to complete each 512-row interval."""
+    for rank, t in enumerate(ttnn.get_device_tensors(tape)):
+        raw = ttnn.to_torch(t).long()
+        us = ((raw - raw[0, 0] + 2**31) % 2**32 - 2**31).double() / 1350
+        us -= us[48:80, 0].min()
+        phases = [
+            us[48:80, 4:8],  # normalized
+            us[:32, 7:11],  # projection into the recurrence
+            us[88:94, 0:4],  # scanner
+            us[96:128, 1:5],  # projection out of the recurrence
+            us[48:80, 8:12],  # TP receive plus residual
+        ]
+        milestones = torch.stack([phase.amax(0) for phase in phases])
+        for i, current in enumerate(milestones.T):
+            print(
+                f"rank {rank} through {512*(i+1)} entry/up/scan/down/output us", (current * 10).round().div(10).tolist()
+            )
+
+
 @torch.inference_mode()
-def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None):
+def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=False):
     folder = Path(os.environ["TT_METAL_HOME"]) / "models/autoports/nemochonk/reference/_local/short"
     gold = torch.load(folder / f"layer_{layer_id:02d}.pt", weights_only=True, mmap=True)
     assert rows >= WINDOW
@@ -38,7 +58,17 @@ def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None):
     layer.stage.reset(torch.zeros(2, 24, 3, 704), torch.zeros(2, 24, 128, 64))
     cache = layer.stage.history, layer.stage.state
     exchange = Exchange(mesh, links=2).reserve(rows)
-    pair = ProjectionPair(layer, mode=mode)
+    tape = None
+    if profile:
+        assert mode & 65536 and rows == 2048
+        tape = ttnn.empty(
+            [128, 16],
+            device=mesh,
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+    pair = ProjectionPair(layer, mode=mode, profile=tape)
     rt = Runtime(mesh, sampler=False)
     meta = rt.zeros(1, 32)
 
@@ -50,7 +80,7 @@ def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None):
     src = upload(mesh, residual.flatten(0, 1))
     dst = allocate(mesh, 3 * rows, 3072)
     run, x, update = pair.bind_wide(exchange, src, dst, rows, metadata=meta, cache=cache)
-    control = pair if piece_mode is None else ProjectionPair(layer, mode=piece_mode)
+    control = ProjectionPair(layer, mode=mode if piece_mode is None else piece_mode)
     pieces = []
     for offset in range(0, rows, piece):
         n = min(rows - offset, piece)
@@ -94,6 +124,8 @@ def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None):
     set_meta(0, 0, rows)
     us = traced_us(mesh, run, group=2)
     print(f"GDP {rows} rows {us:.3f} us, {us/rows:.3f} us/token", flush=True)
+    if profile:
+        report(tape)
 
 
 def main():
@@ -103,13 +135,14 @@ def main():
     parser.add_argument("--piece", type=int, choices=(128, 256, 512), default=WINDOW)
     parser.add_argument("--mode", type=int, default=251)
     parser.add_argument("--piece-mode", type=int, help="Control mode used for separate smaller replays")
+    parser.add_argument("--profile", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(2)
     ckpt = Checkpoint(snapshot_path())
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
-        check(mesh, ckpt, args.layer, args.rows, args.mode, args.piece, args.piece_mode)
+        check(mesh, ckpt, args.layer, args.rows, args.mode, args.piece, args.piece_mode, args.profile)
     finally:
         ttnn.close_mesh_device(mesh)
 

@@ -1,4 +1,4 @@
-Current item: Retain the low part of the shortcut through the gate dot product | Started 2026-12-18T04:59:24Z | Next: Probe expert reorder and scatter traffic | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Trace 32K KL regression after larger scheduler chunks | Started 2026-12-18T05:00:29Z | Next: Verify correction with teacher-forced runs | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -440,3 +440,9 @@ b66e9e5e2f 1797569454 completed the audit of static CBs in 51 layouts / 6846 des
 0fb549c28e 1797569868 subtractive timing test, layer 5 T2048. Suppressing weight reads / activation gathers / both / dot products / all three after initializing both rings measured M16 7.867 / 7.566 / 6.880 / 7.911 / 5.302 ms vs 7.920 ms control. M32 9.098 / 5.516 / 5.500 / 9.218 / 4.903 ms vs 9.101 ms. Suppressed paths produce invalid outputs by design. Reusing expert weights alone at best removes 52 µs per layer, so keep the planner order. Next bound reorder and scatter pressure.
 
 04:59 UTC. Estimate 0.2 h for the decode precision test. CPU isolating individual BF16 rounding sites over 14336 rows changes 143 sets for input, 136 for intermediate sum, 139 for the final shortcut, 272 for all three. Feed a second BF16 correction vector to the same 16 gate workers, reusing all gate weights. Expected cost 96 additional 8-row tiles at 16 HiFi4 cycles, 1.14 µs FPU per gate worker plus the pack/unpack on one router. Keep the latent path unchanged. Test all three known disagreements.
+
+05:00 UTC. 0fb549c28e 1797569892 served adapter with 2048-token scheduler chunks and 128/256/512 physical buckets. Short 482 KL 0.001932 / 0.004938, 98.13% top1. 128-prefill 354 KL 0.001860 / 0.004857, 98.59%. Long 482 KL 0.00302129 / 0.00727049, 98.76%. Long exceeds mean limit by 0.00002129. First 128 mean 0.008279 vs 0.006574 in 1797562713. Keep original limits and trace outliers. Estimated 0.3 h diagnostic plus 1.0 h correction and re-measurement.
+
+1797570009 f7decc1889 combined M16 lead 8 with parallel routing, L1 projections and 128-row overlap tested at 512, 513 and 2048. Measured 4.453, 4.506 and 13.636 ms. 2048 first plan 2.65, expert work 7.87, tail 2.94 ms. Gains over earlier 20.999 ms schedule include 7.363 ms on the 2048-row test.
+
+Outlier 32799 alone contributes (0.412091-0.172534)/482 = 0.000497 of the mean difference, higher than the entire regression. All three paths have the same top-1 there. 32769 increased 0.12280→0.20180, 32768 decreased 0.14984→0.07194. Generate 32K fp32 layer references for the 512-row suffix (estimated CPU 0.5–1 h under load). SWE hard started on f7decc1889 at 05:01:53 UTC.

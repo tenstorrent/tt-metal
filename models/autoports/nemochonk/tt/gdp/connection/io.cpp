@@ -66,6 +66,11 @@ void kernel_main() {
         noc_async_write_barrier();
         cb_pop_front(12, 9);
 #ifdef NEMO_GDP_STREAM
+#ifdef NEMO_PROFILE
+        if (i < 2048 && i % 512 >= 480) {
+            stamps.mark(8 + i / 512);
+        }
+#endif
         if (i % 128 >= 96) {
             for (uint32_t j = 0; j < links; ++j) {
                 const uint32_t xy = get_arg_val<uint32_t>(8 + j);
@@ -130,6 +135,11 @@ void kernel_main() {
                 emit(i);
             }
 #ifdef NEMO_GDP_K_BLOCK
+#if defined(NEMO_GDP_STREAM) && defined(NEMO_PROFILE)
+            if (start < 2048 && (start + 64) % 512 == 0) {
+                stamps.mark(4 + start / 512);
+            }
+#endif
             publish_panel(8 + links + workers, 1 + start / 64);
 #else
             publish_panel(8 + links, 1 + start / 64);

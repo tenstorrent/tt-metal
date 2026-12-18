@@ -202,7 +202,14 @@ void kernel_main() {
                 stamps.mark(event + 3);
             }
 #ifdef NEMO_GDP_EDGES
-            // The same workers and semaphore span both projections.
+#if defined(NEMO_GDP_STREAM) && defined(NEMO_PROFILE)
+            // Streamed projections have disjoint workers. Sample every
+            // 512 rows in the event slots belonging to the other pass.
+            if (start < 2048 && (start + 32 * m) % 512 == 0) {
+                stamps.mark((pass ? 1 : 7) + start / 512);
+            }
+#endif
+            // The non-streaming path can share one semaphore across passes.
             publish_panel(sync, 1 + start / 64, pass * ((rows + 63) / 64));
 #ifdef NEMO_GDP_K_BLOCK
             if (!pass && m == 4 && start + 64 < rows) {
