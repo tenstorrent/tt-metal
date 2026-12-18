@@ -1,4 +1,4 @@
-Current item: run SWE short with frozen 4b7a2a12817 and instrument early precision | started 2026-12-18 19:05:23 UTC | next: audit the two SWE outcomes and test the next fused layer variants | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
+Current item: verify nonstreaming evaluation timing and follow SWE short | started 2026-12-18 19:08:13 UTC | next: audit solves and check precision variants on the mesh | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
 
 # Inkling 2 Mini on QB2
 
@@ -1182,3 +1182,7 @@ The SWE short evaluation started at 19:05 UTC on the same unmodified process. Us
 ### Optional extra precision in the first visits
 
 Estimate 0.8–1.2 agent h for kernels, 0.2 h for graph integration plus tests. Correcting the first six visits requires one buffer set with an additional 128 KiB per page on each chip. At 9232 physical pages this is 1.127 GiB. Twelve visits cost 2.254 GiB. Use two terms each for Q, K, V and the numerator weights, accumulating high by high and both cross terms in FP32. The additional cache read for B1 32K over the first twelve visits is 74 MiB per chip, 0.152 ms at peak bandwidth. Release decisions depend on the short and long measurements, including the paired query and SiTU gains already in testing.
+
+### Evaluation timing
+
+Estimate 0.035 h. The SWE client used nonstreaming completions. A nonstreaming HTTP response lacks the first-token timestamp. Compute mean TTFT and decode tokens/s per user from the server's time_to_first_token_seconds and inter_token_latency_seconds histogram differences. Require TTFT count equal to logged replies with usage, each reply nonempty, and decode interval count equal to total generated tokens less one per reply. Withhold the derived rates on a discrepancy. This is offline accounting on the existing before and after snapshots. It does not change any requests or the live engine. The preflight baseline had 187 requests and 60,255 intervals for 60,442 generated tokens.

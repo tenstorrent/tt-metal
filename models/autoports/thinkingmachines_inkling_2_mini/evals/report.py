@@ -186,6 +186,20 @@ def server_accounting(root, rows, elapsed_s):
     timed_tokens = sum(tokens for tokens, _ in options)
     timed_s = sum(seconds for _, seconds in options)
     time_to_first = [row["first_token_s"] for row in rows if row["first_token_s"] is not None]
+    # Non-streaming Harbor agents get one HTTP response at the end. Use
+    # dedicated-engine histograms over exactly the eval interval, excluding
+    # both startup and preflight. TTFT includes queueing. For decode, each
+    # request contributes one fewer interval than generated tokens.
+    n_ttft = deltas.get("vllm:time_to_first_token_seconds_count")
+    s_ttft = deltas.get("vllm:time_to_first_token_seconds_sum")
+    n_itl = deltas.get("vllm:inter_token_latency_seconds_count")
+    s_itl = deltas.get("vllm:inter_token_latency_seconds_sum")
+    complete = (
+        bool(rows)
+        and len(rows) == len(usage_rows) == n_ttft
+        and n_itl == total_out - len(rows)
+        and all(row["usage"]["completion_tokens"] >= 1 for row in usage_rows)
+    )
     return {
         "requests": len(rows),
         "sampling": worker_counts(root),
@@ -198,6 +212,11 @@ def server_accounting(root, rows, elapsed_s):
         "end_to_end_total_output_tokens_per_s": total_out / elapsed_s if elapsed_s else None,
         "streaming_output_tokens_per_s_per_user": timed_tokens / timed_s if timed_s else None,
         "streaming_mean_ttft_s": statistics.fmean(time_to_first) if time_to_first else None,
+        "engine_intervals": n_itl,
+        "engine_ttft_count": n_ttft,
+        "engine_timing_matches_usage": complete,
+        "engine_mean_ttft_s": s_ttft / n_ttft if complete and s_ttft is not None else None,
+        "engine_output_tokens_per_s_per_user": n_itl / s_itl if complete and n_itl and s_itl else None,
         "preemptions": deltas.get("vllm:num_preemptions_total"),
         "prompt_tokens_by_source": {
             name.split("/", 1)[1]: value

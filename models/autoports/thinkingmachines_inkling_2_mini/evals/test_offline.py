@@ -19,6 +19,32 @@ from run import HERE, gpqa_question
 
 
 class CaptureIDs(unittest.TestCase):
+    def test_engine_timing(self):
+        from report import server_accounting
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for edge, n in (("before", 7), ("after", 9)):
+                (root / f"metrics-{edge}.txt").write_text(
+                    f'vllm:time_to_first_token_seconds_count{{engine="0"}} {n}\n'
+                    f'vllm:time_to_first_token_seconds_sum{{engine="0"}} {n * 3}\n'
+                    f'vllm:inter_token_latency_seconds_count{{engine="0"}} {n * 20}\n'
+                    f'vllm:inter_token_latency_seconds_sum{{engine="0"}} {n / 2}\n'
+                )
+            rows = [
+                dict(usage=dict(prompt_tokens=30, completion_tokens=count), first_token_s=None) for count in (5, 37)
+            ]
+            stats = server_accounting(root, rows, 11)
+            self.assertTrue(stats["engine_timing_matches_usage"])
+            self.assertEqual(stats["engine_mean_ttft_s"], 3)
+            self.assertEqual(stats["engine_output_tokens_per_s_per_user"], 40)
+            self.assertIsNone(stats["streaming_mean_ttft_s"])
+            rows[0]["usage"]["completion_tokens"] += 1
+            incomplete = server_accounting(root, rows, 11)
+            self.assertFalse(incomplete["engine_timing_matches_usage"])
+            self.assertIsNone(incomplete["engine_mean_ttft_s"])
+            self.assertIsNone(incomplete["engine_output_tokens_per_s_per_user"])
+
     def test_step_accounting(self):
         from report import worker_counts
 
