@@ -30,11 +30,16 @@ void kernel_main() {
     auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sync);
     constexpr uint32_t link = get_compile_time_arg_val(2), links = get_compile_time_arg_val(3);
     const uint32_t base = get_write_ptr(4) + rank * payload_bytes;
-#ifdef NEMO_DSA_PUBLISH
+#if defined(NEMO_DSA_PUBLISH) || defined(NEMO_MOE_PUBLISH)
     // Consecutive rows on one link occupy contiguous slots in CB15.
     // No batch crosses a 64-row panel, a heartbeat or the CB ring end.
+#ifdef NEMO_MOE_PUBLISH
+    constexpr uint32_t batch = NEMO_MOE_PUBLISH;
+    static_assert(links == 2 && 32 % batch == 0 && payload_pages == 4 && NEMO_MOE_WINDOW == 128);
+#else
     constexpr uint32_t batch = NEMO_DSA_PUBLISH;
     static_assert(links == 2 && 32 % batch == 0 && payload_pages == 3);
+#endif
     uint64_t local[batch];
 #endif
     for (uint32_t i = link; i < rows; i += links) {
@@ -95,7 +100,7 @@ void kernel_main() {
 #else
         uint32_t arrival = get_semaphore(5);
 #endif
-#ifdef NEMO_DSA_PUBLISH
+#if defined(NEMO_DSA_PUBLISH) || defined(NEMO_MOE_PUBLISH)
         const uint32_t row = (i / links) % batch;
         if (!row) {
             cb_wait_front(15, batch * payload_pages);
@@ -126,7 +131,7 @@ void kernel_main() {
             bwd.send_payload_without_header_non_blocking_from_address(src + offset, bytes);
             bwd.send_payload_flush_non_blocking_from_address((uint32_t)hdr[1], sizeof(PACKET_HEADER_TYPE));
         }
-#ifdef NEMO_DSA_PUBLISH
+#if defined(NEMO_DSA_PUBLISH) || defined(NEMO_MOE_PUBLISH)
         if (row + 1 == batch) {
             noc_async_write_barrier();
             for (uint32_t j = 0; j < batch; ++j) {

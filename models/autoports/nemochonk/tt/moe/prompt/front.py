@@ -36,6 +36,8 @@ class Prompt:
     normalize_half = False
     expand_rows = None
     pull_rows = 8
+    publish_rows = 1
+    w2_quarters = False
     gate_panels = True
     planner = None
     feed = 0
@@ -592,6 +594,15 @@ class Prompt:
             for k in ks:
                 if role(k) in {"shared_io.cpp", "shared_compute.cpp", "wide_io.cpp", "wide.cpp"}:
                     k.defines = [*k.defines, ("NEMO_STAGE_SHARED", str(self.rows))]
+        if self.w2_quarters:
+            assert self.rows in (2048, 4096) and self.stream_tail and self.panels
+            assert self.stage_shared and self.packed_shared and not self.split_shared
+            assert self.paired_shared == 2 and self.h == 16
+            for k in ks:
+                if role(k) == "shared_io.cpp":
+                    k.defines = [*k.defines, ("NEMO_W2_QUARTERS", "1")]
+                if role(k) == "pull.cpp":
+                    k.defines = [*k.defines, ("NEMO_STREAM_SHARED", str(self.rows))]
         if self.split_shared == 2:
             for k in ks:
                 if role(k) in {"shared_io.cpp", "shared_compute.cpp", "pull.cpp"}:
@@ -851,6 +862,10 @@ class Prompt:
                     moe=True,
                 )
                 sender.defines = [*sender.defines, ("NEMO_MOE_WINDOW", str(window))]
+                if self.publish_rows > 1:
+                    assert self.rows in (2048, 4096) and self.links == 2 and window == 128
+                    assert self.publish_rows in (2, 4, 8) and self.pull_rows % self.publish_rows == 0
+                    sender.defines = [*sender.defines, ("NEMO_MOE_PUBLISH", str(self.publish_rows))]
                 if pair_tail:
                     sender.defines = [*sender.defines, ("NEMO_PAIR_TAIL", "1")]
                 Port(self.mesh, core)._add_sender(pos, desc, sender, link)

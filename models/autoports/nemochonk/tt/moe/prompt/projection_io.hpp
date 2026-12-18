@@ -448,10 +448,11 @@ void run() {
                 noc_async_write_barrier();
                 cb_pop_front(output, blocks * packed);
             }
-#if defined(NEMO_STREAM_SHARED) && NEMO_SPLIT_SHARED == 2
+#if (defined(NEMO_STREAM_SHARED) && NEMO_SPLIT_SHARED == 2) || defined(NEMO_W2_QUARTERS)
             // Four independent bytes. Later panels cannot release a
             // partial earlier one, even when writers run at unequal rates.
-            if ((start + 32) % (batch / 4) == 0) {
+            static_assert(shared_workers == 16 && batch % 512 == 0);
+            if (pass == 1 && (start + 32) % (batch / 4) == 0) {
                 signal(fabric, links, 6, 1u << (8 * (3 - start / (batch / 4))));
             }
 #endif
@@ -534,7 +535,7 @@ void run() {
             signal(shared, shared_workers, 4);
 #endif
         } else if (pass == 1) {
-#ifndef NEMO_STREAM_SHARED
+#if !defined(NEMO_STREAM_SHARED) && !defined(NEMO_W2_QUARTERS)
             signal(fabric, links, 6);
 #endif
         }

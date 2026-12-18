@@ -375,6 +375,8 @@ def main():
     p.add_argument("--normalize-half", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.normalize_half)])
     p.add_argument("--expand-rows", type=int, nargs="+", choices=(0, 32, 64), default=[Prompt.expand_rows])
     p.add_argument("--pair-tail", type=int, choices=(0, 1), nargs="+", default=[int(Prompt.pair_tail)])
+    p.add_argument("--w2-quarters", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.w2_quarters)])
+    p.add_argument("--publish-rows", type=int, nargs="+", choices=(1, 2, 4, 8), default=[Prompt.publish_rows])
     p.add_argument("--pull-rows", type=int, nargs="+", choices=(1, 2, 4, 8, 16), default=[Prompt.pull_rows])
     p.add_argument("--stalls", action="store_true")
     p.add_argument("--profile", action="store_true")
@@ -397,6 +399,9 @@ def main():
         or a.fast_dual != [1]
     ):
         p.error("Use --fourth-start 0 384 with --rows 4096 --dual --fast-dual 1 --phases 2 --balance 0")
+    if any(a.w2_quarters) or a.publish_rows != [1]:
+        if a.w2_quarters[0] or a.publish_rows[0] != 1 or set(a.rows) - {2048, 4096} or a.compare_prompt:
+            p.error("Use --w2-quarters 0 1 and --publish-rows 1 4 only on full 2048/4096 windows")
     if any(a.tiled_hidden) and (a.tiled_hidden[0] or set(a.rows) - {2048, 4096} or a.compare_prompt):
         p.error("Use --tiled-hidden 0 1 for staged shared W1 and packed W2")
     if any(a.normalize_half) and (a.normalize_half[0] or set(a.rows) - {2048, 4096} or a.compare_prompt):
@@ -471,6 +476,8 @@ def main():
                     routing,
                     diagonals,
                     expand_rows,
+                    w2_quarters,
+                    publish_rows,
                     tiled_hidden,
                     normalize_half,
                     gate_readers,
@@ -516,6 +523,8 @@ def main():
                     a.routing,
                     a.diagonals,
                     a.expand_rows,
+                    a.w2_quarters,
+                    a.publish_rows,
                     a.tiled_hidden,
                     a.normalize_half,
                     a.gate_readers,
@@ -603,6 +612,10 @@ def main():
                     print("routing", routing, flush=True)
                     Prompt.diagonals = diagonals
                     print("diagonals", diagonals, flush=True)
+                    Prompt.w2_quarters = bool(w2_quarters)
+                    Prompt.publish_rows = publish_rows
+                    if any(a.w2_quarters) or a.publish_rows != [1]:
+                        print("W2 quarters", w2_quarters, "publish rows", publish_rows, flush=True)
                     Prompt.tiled_hidden = bool(tiled_hidden)
                     if any(a.tiled_hidden):
                         print("tiled hidden", tiled_hidden, flush=True)
