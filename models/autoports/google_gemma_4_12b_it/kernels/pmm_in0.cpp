@@ -19,7 +19,8 @@ constexpr uint32_t NT = get_named_compile_time_arg_val("nt");
 constexpr uint32_t PN = get_named_compile_time_arg_val("pn");
 constexpr uint32_t SH = get_named_compile_time_arg_val("sh");
 constexpr uint32_t SW = get_named_compile_time_arg_val("sw");
-constexpr uint32_t NDESTS = get_named_compile_time_arg_val("n_dests");
+constexpr uint32_t NDESTS = get_named_compile_time_arg_val("n_dests");  // multicast rectangle cores other than self
+constexpr uint32_t NREADY = get_named_compile_time_arg_val("n_ready");  // compute cores other than the sender
 constexpr uint32_t ATB = 2048;  // bf16 tile
 constexpr uint32_t BLK = MB * BW;
 
@@ -66,7 +67,7 @@ void kernel_main() {
                 cb_wait_front(CB_XS, BLK);
                 const uint32_t src = get_read_ptr(CB_XS);
                 if constexpr (NDESTS > 0) {
-                    noc_semaphore_wait(ready, NDESTS);
+                    noc_semaphore_wait(ready, NREADY);
                     noc_semaphore_set(ready, 0);
                 }
                 noc_async_write_multicast_loopback_src(src, mc_data_base | l1, BLK * ATB, NDESTS + 1, true);

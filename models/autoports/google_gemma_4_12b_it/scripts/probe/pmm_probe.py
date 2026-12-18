@@ -30,6 +30,7 @@ SHAPES = [
 if len(sys.argv) > 1:
     SHAPES = [tuple(int(v) for v in s.split("x")) for s in sys.argv[1:]]
 pmm = PrefillMatmul(dev)
+print("pmm mode", pmm.mode, flush=True)
 
 
 def timeit(fn, reps=20):
@@ -62,6 +63,13 @@ for K, N in SHAPES:
             try:
                 y = ttnn.to_torch(pmm(x, w, act=act)).float()
                 d = float((y - ref).abs().max())
+                if d != 0:
+                    bad = ((y - ref).abs()[0, 0].reshape(M // 32, 32, N // 32, 32).amax(dim=(1, 3)) != 0).nonzero()
+                    print(
+                        f"  bad tiles {len(bad)}: cols {sorted(set(bad[:, 1].tolist()))[:20]} rows "
+                        f"{sorted(set(bad[:, 0].tolist()))[:8]}",
+                        flush=True,
+                    )
                 xt = ttnn.to_torch(x).float()[0, 0]
                 wt = ttnn.to_torch(w).float()
                 rel = float((y[0, 0] - xt @ wt).norm() / (xt @ wt).norm()) if act is None else float("nan")

@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 
 import ttnn
+from models.autoports.google_gemma_4_12b_it.tt.cores import m_cores
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kernels")
 COMPUTE = "ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/bmm_large_block_zm_fused_bias_activation.cpp"
@@ -23,6 +24,18 @@ ACT_GELU = 1  # ttnn::operations::matmul::KernelActivation::GELU
 
 def _sub(n, cap):
     return max(d for d in range(1, cap + 1) if n % d == 0)
+
+
+def _cb(crs, idx, ntiles, dt, page):
+    return ttnn.CBDescriptor(
+        total_size=ntiles * page,
+        core_ranges=crs,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=page)],
+    )
+
+
+def _crs(cores):
+    return ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
 
 
 class PrefillMatmul:
@@ -47,6 +60,13 @@ class PrefillMatmul:
         # weight reads on NOC0 (measured 352 GB/s with 110 NOC0 readers vs 233 on NOC1, logs/probe_dram2.log);
         # activation multicast and output writes on the other NOC
         self.in1_noc1 = os.environ.get("GEMMA4_PMM_IN1_NOC", "0") == "1"
+        # fwd: 16 bank-adjacent reader cores (tt/cores.py m_cores) read the weight and forward it to the compute cores
+        # (500 GB/s measured with 16 such readers, logs/probe_dram3.log); direct: every core reads its own columns
+        self.mode = os.environ.get("GEMMA4_PMM_MODE", "fwd")
+        self.stage_blocks = int(os.environ.get("GEMMA4_PMM_STAGE", 2))
+        self.readers = m_cores(dev)
+        rset = {(c.x, c.y) for c in self.readers}
+        self.workers = [c for c in self.cores if (c.x, c.y) not in rset]
         self._progs = {}
 
     def supports(self, K, N):
@@ -69,54 +89,36 @@ class PrefillMatmul:
             out.append((b, min(j0, per_bank), nv))
         return pn, out
 
-    def _program(self, M, K, N, act):
-        key = (M, K, N, act)
-        if key in self._progs:
-            return self._progs[key]
-        Mt, Kt, Nt = M // TILE, K // TILE, N // TILE
-        bw = self.bw
-        mb = max(d for d in range(1, min(Mt, self.max_mb) + 1) if Mt % d == 0)
-        nmb = Mt // mb
-        nkb = Kt // bw
-        pn, assign = self._assign(Nt)
-        sw = _sub(pn, 4)
-        sh = _sub(mb, max(1, 4 // sw))
-        ncores = len(self.cores)
-        crs = self.crs
-        sx, sy = self.virt[self.sender].x, self.virt[self.sender].y
-        x0, y0, x1, y1 = self.rect
+    def _assign_fwd(self, Nt):
+        """Reader o = 2 * bank + half owns half of the bank's columns; its columns are split into units of pn over the
+        nearest compute cores. Returns pn, per reader (bank, j0, [(core, ncols)]), compute cores in assignment order."""
+        per_bank = Nt // 8
+        cols = []
+        for o in range(16):
+            h0 = -(-per_bank // 2)
+            cols.append((0, h0) if o % 2 == 0 else (h0, per_bank - h0))
+        nw = len(self.workers)
+        quota = [nw // 16 + (1 if o < nw % 16 else 0) for o in range(16)]
+        pn = max(-(-c[1] // q) for c, q in zip(cols, quota) if c[1])
+        need = [-(-c[1] // pn) for c in cols]
+        free = list(self.workers)
+        got = [[] for _ in range(16)]
+        while any(len(got[o]) < need[o] for o in range(16)):
+            for o in range(16):
+                if len(got[o]) < need[o]:
+                    r = self.readers[o]
+                    best = min(free, key=lambda c: abs(c.x - r.x) + abs(c.y - r.y))
+                    free.remove(best)
+                    got[o].append(best)
+        plan = []
+        for o in range(16):
+            j0, n = cols[o]
+            units = [(c, min(pn, n - i * pn)) for i, c in enumerate(got[o])]
+            plan.append((o // 2, j0, units))
+        return pn, plan
 
-        rt0, rt1 = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        for c, (b, j0, nv) in zip(self.cores, assign):
-            is_sender = 1 if (c.x, c.y) == self.sender else 0
-            rt0[c.x][c.y] = [is_sender, sx, sy, x0, y0, x1, y1, b, j0, nv]
-            rt1[c.x][c.y] = [b, j0, nv, is_sender]
-        named0 = dict(mb=mb, bw=bw, nkb=nkb, nmb=nmb, kt=Kt, nt=Nt, pn=pn, sh=sh, sw=sw, n_dests=ncores - 1)
-        named1 = dict(bw=bw, nkb=nkb, nmb=nmb, pn=pn, per_bank=Nt // 8, w_tile_bytes=WTB, mb=mb, kt=Kt)
-        k0 = ttnn.KernelDescriptor(
-            kernel_source=os.path.join(KDIR, "pmm_in0.cpp"),
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=crs,
-            named_compile_time_args=list(named0.items()),
-            runtime_args=rt0,
-            defines=self.dm_defines,
-            common_runtime_args=[0, 0],
-            config=ttnn.DataMovementConfigDescriptor(
-                processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0 if self.in1_noc1 else ttnn.NOC.NOC_1
-            ),
-        )
-        k1 = ttnn.KernelDescriptor(
-            kernel_source=os.path.join(KDIR, "pmm_in1.cpp"),
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=crs,
-            named_compile_time_args=list(named1.items()),
-            runtime_args=rt1,
-            defines=self.dm_defines,
-            common_runtime_args=[0, 0],
-            config=ttnn.DataMovementConfigDescriptor(
-                processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1 if self.in1_noc1 else ttnn.NOC.NOC_0
-            ),
-        )
+    def _compute(self, crs, mb, nmb, nkb, pn, sh, sw, act):
+        bw = self.bw
         in1_num_subblocks = pn // sw
         compute_args = [
             bw,  # in0_block_w
@@ -163,12 +165,64 @@ class PrefillMatmul:
             config=cc,
         )
 
+        return kc
+
+    def _program(self, M, K, N, act):
+        if self.mode == "fwd":
+            return self._program_fwd(M, K, N, act)
+        key = (M, K, N, act)
+        if key in self._progs:
+            return self._progs[key]
+        Mt, Kt, Nt = M // TILE, K // TILE, N // TILE
+        bw = self.bw
+        mb = max(d for d in range(1, min(Mt, self.max_mb) + 1) if Mt % d == 0)
+        nmb = Mt // mb
+        nkb = Kt // bw
+        pn, assign = self._assign(Nt)
+        sw = _sub(pn, 4)
+        sh = _sub(mb, max(1, 4 // sw))
+        ncores = len(self.cores)
+        crs = self.crs
+        sx, sy = self.virt[self.sender].x, self.virt[self.sender].y
+        x0, y0, x1, y1 = self.rect
+
+        rt0, rt1 = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for c, (b, j0, nv) in zip(self.cores, assign):
+            is_sender = 1 if (c.x, c.y) == self.sender else 0
+            rt0[c.x][c.y] = [is_sender, sx, sy, x0, y0, x1, y1, b, j0, nv]
+            rt1[c.x][c.y] = [b, j0, nv, is_sender]
+        named0 = dict(
+            mb=mb, bw=bw, nkb=nkb, nmb=nmb, kt=Kt, nt=Nt, pn=pn, sh=sh, sw=sw, n_dests=ncores - 1, n_ready=ncores - 1
+        )
+        named1 = dict(bw=bw, nkb=nkb, nmb=nmb, pn=pn, per_bank=Nt // 8, w_tile_bytes=WTB, mb=mb, kt=Kt)
+        k0 = ttnn.KernelDescriptor(
+            kernel_source=os.path.join(KDIR, "pmm_in0.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=crs,
+            named_compile_time_args=list(named0.items()),
+            runtime_args=rt0,
+            defines=self.dm_defines,
+            common_runtime_args=[0, 0],
+            config=ttnn.DataMovementConfigDescriptor(
+                processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0 if self.in1_noc1 else ttnn.NOC.NOC_1
+            ),
+        )
+        k1 = ttnn.KernelDescriptor(
+            kernel_source=os.path.join(KDIR, "pmm_in1.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=crs,
+            named_compile_time_args=list(named1.items()),
+            runtime_args=rt1,
+            defines=self.dm_defines,
+            common_runtime_args=[0, 0],
+            config=ttnn.DataMovementConfigDescriptor(
+                processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1 if self.in1_noc1 else ttnn.NOC.NOC_0
+            ),
+        )
+        kc = self._compute(crs, mb, nmb, nkb, pn, sh, sw, act)
+
         def cb(idx, ntiles, dt, page):
-            return ttnn.CBDescriptor(
-                total_size=ntiles * page,
-                core_ranges=crs,
-                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=page)],
-            )
+            return _cb(crs, idx, ntiles, dt, page)
 
         cbs = [
             cb(0, self.in0_slots * mb * bw, ttnn.bfloat16, ATB),
@@ -181,18 +235,110 @@ class PrefillMatmul:
             ttnn.SemaphoreDescriptor(id=0, core_ranges=crs, initial_value=0),
             ttnn.SemaphoreDescriptor(id=1, core_ranges=crs, initial_value=0),
         ]
-        self._progs[key] = (k0, k1, kc, cbs, sems)
+        self._progs[key] = ([k0, k1, kc], cbs, sems)
+        return self._progs[key]
+
+    def _program_fwd(self, M, K, N, act):
+        key = ("fwd", M, K, N, act)
+        if key in self._progs:
+            return self._progs[key]
+        Mt, Kt, Nt = M // TILE, K // TILE, N // TILE
+        bw = self.bw
+        mb = max(d for d in range(1, min(Mt, self.max_mb) + 1) if Mt % d == 0)
+        nmb = Mt // mb
+        nkb = Kt // bw
+        pn, plan = self._assign_fwd(Nt)
+        sw = _sub(pn, 4)
+        sh = _sub(mb, max(1, 4 // sw))
+        comp = [c for _, _, units in plan for c, _ in units]
+        sender = comp[0]
+        sx, sy = self.virt[(sender.x, sender.y)].x, self.virt[(sender.x, sender.y)].y
+        x0, y0, x1, y1 = self.rect
+        rt0, rt1, rtr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        maxr = max(len(u) for _, _, u in plan)
+        for o, (b, j0, units) in enumerate(plan):
+            r = self.readers[o]
+            rv = self.virt[(r.x, r.y)]
+            args = [b, j0, len(units)]
+            for i, (c, n) in enumerate(units):
+                v = self.virt[(c.x, c.y)]
+                args += [v.x, v.y, n]
+                is_sender = 1 if (c.x, c.y) == (sender.x, sender.y) else 0
+                rt0[c.x][c.y] = [is_sender, sx, sy, x0, y0, x1, y1, b, j0 + i * pn, n]
+                rt1[c.x][c.y] = [is_sender, rv.x, rv.y]
+            rtr[r.x][r.y] = args
+        ccrs, rcrs = _crs(comp), _crs(self.readers)
+        dm = ttnn.DataMovementConfigDescriptor
+        named0 = dict(
+            mb=mb,
+            bw=bw,
+            nkb=nkb,
+            nmb=nmb,
+            kt=Kt,
+            nt=Nt,
+            pn=pn,
+            sh=sh,
+            sw=sw,
+            n_dests=len(self.cores) - 1,
+            n_ready=len(comp) - 1,
+        )
+        named1 = dict(mb=mb, kt=Kt, bw=bw, nkb=nkb, nmb=nmb, pn=pn)
+        namedr = dict(
+            bw=bw,
+            nkb=nkb,
+            nmb=nmb,
+            pn=pn,
+            per_bank=Nt // 8,
+            w_tile_bytes=WTB,
+            in1_slots=self.in1_blocks,
+            stage_blocks=self.stage_blocks,
+            max_recv=maxr,
+        )
+
+        def kd(src, crs, named, rt, ncommon, proc, noc):
+            return ttnn.KernelDescriptor(
+                kernel_source=os.path.join(KDIR, src),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=crs,
+                named_compile_time_args=list(named.items()),
+                runtime_args=rt,
+                defines=self.dm_defines,
+                common_runtime_args=[0] * ncommon,
+                config=dm(processor=proc, noc=noc),
+            )
+
+        R0, R1 = ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1
+        k0 = kd("pmm_in0.cpp", ccrs, named0, rt0, 2, R0, ttnn.NOC.NOC_1)
+        k1 = kd("pmm_wrecv.cpp", ccrs, named1, rt1, 2, R1, ttnn.NOC.NOC_0)
+        kr = kd("pmm_wread.cpp", rcrs, namedr, rtr, 1, R1, ttnn.NOC.NOC_0)
+        kc = self._compute(ccrs, mb, nmb, nkb, pn, sh, sw, act)
+        unitb = bw * pn * WTB
+        cbs = [
+            # on every core, first, so their addresses agree everywhere (readers write into CB_IN1 by address,
+            # the activation multicast covers the reader cores' CB_IN0)
+            _cb(self.crs, 0, self.in0_slots * mb * bw, ttnn.bfloat16, ATB),
+            _cb(self.crs, 1, self.in1_blocks * bw * pn, ttnn.bfloat8_b, WTB),
+            _cb(_crs([sender]), 2, self.in0_slots * mb * bw, ttnn.bfloat16, ATB),
+            _cb(ccrs, 4, mb * pn, ttnn.bfloat16, ATB),
+            _cb(ccrs, 5, mb * pn, ttnn.float32, FTB),
+            _cb(rcrs, 6, self.stage_blocks * maxr * bw * pn, ttnn.bfloat8_b, WTB),
+        ]
+        assert unitb * maxr * self.stage_blocks < 700_000
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.crs, initial_value=0) for i in range(4)]
+        self._progs[key] = ([k0, k1, kr, kc], cbs, sems)
         return self._progs[key]
 
     def __call__(self, x, w, act=None, out=None):
         M, K = x.shape[-2], x.shape[-1]
         N = w.shape[-1]
-        k0, k1, kc, cbs, sems = self._program(M, K, N, act)
+        kernels, cbs, sems = self._program(M, K, N, act)
         if out is None:
             out = ttnn.allocate_tensor_on_device(
                 ttnn.Shape([1, 1, M, N]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.dev, ttnn.DRAM_MEMORY_CONFIG
             )
-        k0.common_runtime_args = [x.buffer_address(), out.buffer_address()]
-        k1.common_runtime_args = [w.buffer_address(), x.buffer_address()]
-        pd = ttnn.ProgramDescriptor(kernels=[k0, k1, kc], cbs=cbs, semaphores=sems)
+        kernels[0].common_runtime_args = [x.buffer_address(), out.buffer_address()]
+        kernels[1].common_runtime_args = [w.buffer_address(), x.buffer_address()]
+        if len(kernels) == 4:
+            kernels[2].common_runtime_args = [w.buffer_address()]
+        pd = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
         return ttnn.generic_op([x, w, out], pd)
