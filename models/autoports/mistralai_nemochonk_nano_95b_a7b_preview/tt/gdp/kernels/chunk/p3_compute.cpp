@@ -117,9 +117,58 @@ void kernel_main() {
                 matmul_tiles(cb_qk, cb_un, j, j * 2 + vt, vt);
             }
         }
+#ifdef GDP_FUSE_NORM
+        // the gate / RMSNorm of the output (prefill.py _finish): p = o * silu(z); p * rsqrt(mean_64(p^2) + eps) * o_norm
+        cb_wait_front(cb_z, 2);
+        cp_init(cb_z);
+        copy_tile(cb_z, 0, 2);
+        copy_tile(cb_z, 1, 3);
+        silu_tile_init();
+        silu_tile(2);
+        silu_tile(3);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 2, 0);
+        mul_binary_tile(1, 3, 1);
+        mul_binary_tile(0, 0, 2);
+        mul_binary_tile(1, 1, 3);
+        add_binary_tile_init();
+        add_binary_tile(2, 3, 2);
+        commit(3);
+        packn(cb_pn, 0, 3);
+        rel();
+        cb_pop_front(cb_z, 2);
+        cb_wait_front(cb_pn, 3);
+        cb_wait_front(cb_on, 2);
+        acq();
+        mm_init(cb_pn, cb_c);
+        matmul_tiles(cb_pn, cb_c, 2, C_J, 0);  // the 64-sum of p^2 of each token, in every column
+        smul(0, F_INV64);
+        sadd(0, F_EPS_RMS);
+        rsqrt_tile_init();
+        rsqrt_tile(0);
+        cp_init(cb_pn);
+        copy_tile(cb_pn, 0, 1);
+        copy_tile(cb_pn, 1, 2);
+        cp_init(cb_on);
+        copy_tile(cb_on, 0, 3);
+        mul_binary_tile_init();
+        mul_binary_tile(1, 0, 1);
+        mul_binary_tile(2, 0, 2);
+        mul_binary_tile(1, 3, 1);
+        cp_init(cb_on);
+        copy_tile(cb_on, 1, 3);
+        mul_binary_tile_init();
+        mul_binary_tile(2, 3, 2);
+        commit();
+        packn(cb_o, 1, 2);  // bf16
+        rel();
+        cb_pop_front(cb_pn, 3);
+        cb_pop_front(cb_on, 2);
+#else
         commit();
         packn(cb_o, 0, 2);
         rel();
+#endif
         cb_pop_front(cb_qk, 3);
         cb_pop_front(cb_un, 6);
         cb_pop_front(cb_g, 1);

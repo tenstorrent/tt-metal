@@ -54,6 +54,8 @@ namespace gc {
 constexpr uint32_t F_EPS_L2 = 0x358637BD;  // 1e-6
 constexpr uint32_t F_MINUS1 = 0xBF800000;  // -1
 constexpr uint32_t F_QSCALE = 0x3DB504F3;  // 128^-0.5
+constexpr uint32_t F_INV64 = 0x3C800000;   // 1/64
+constexpr uint32_t F_EPS_RMS = 0x3727C5AC; // 1e-5
 // constant tiles (cb_c, chunked.py const_tiles): ones, c <= r, c < r, identity; the recursive-inverse masks M_k
 // (k = 1, 2, 4, 8, 16: r, c in one 2k-block, r in its lower k-block, c in its upper); the output masks Q_s
 // (row t sees rows 32 s + c <= 3 t + 2 of block s)

@@ -9,6 +9,12 @@ void kernel_main() {
     const InterleavedAddrGen<true> wy{get_common_arg_val<uint32_t>(3), FP};
     const InterleavedAddrGen<true> sc{get_common_arg_val<uint32_t>(4), FP};
     const uint32_t nch = get_arg_val<uint32_t>(0), first = get_arg_val<uint32_t>(1), items = get_arg_val<uint32_t>(2);
+#ifdef GDP_FUSE_NORM
+    // common 5..8: proj address, its tiles per tile row, z's first column tile, o_norm tiles (h*2+vt) address
+    const InterleavedAddrGen<true> proj{get_common_arg_val<uint32_t>(5), BF};
+    const uint32_t proj_row = get_common_arg_val<uint32_t>(6), z0 = get_common_arg_val<uint32_t>(7);
+    const InterleavedAddrGen<true> onorm{get_common_arg_val<uint32_t>(8), FP};
+#endif
     read_tiles(cst, cb_c, 0, gc_n_const, FP);
     cb_reserve_back(cb_kraw, 12);
     const uint32_t kraw = get_write_ptr(cb_kraw);  // scratch (never pushed)
@@ -19,5 +25,9 @@ void kernel_main() {
         read_tiles(sc, cb_sc, it * SC_TILES, 8, FP);
         read_tiles(wy, cb_w, it * WY_TILES + WY_W, 12, FP);
         read_tiles(wy, cb_u, it * WY_TILES + WY_U, 6, FP);
+#ifdef GDP_FUSE_NORM
+        read_tiles(proj, cb_z, c * proj_row + z0 + 2 * h, 2, BF);
+        read_tiles(onorm, cb_on, 2 * h, 2, FP);
+#endif
     }
 }

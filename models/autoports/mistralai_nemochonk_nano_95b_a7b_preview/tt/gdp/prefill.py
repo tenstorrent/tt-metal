@@ -70,6 +70,12 @@ class GdpPrefillWeights:
                             lambda: torch.cat([W().o_norm[c * H6 * V : (c + 1) * H6 * V].view(1, -1) for c in range(TP)]),
                             sh, gd.FP32)
 
+        def onorm_tiles():  # [12 * 32, 32] per chip: tile 2h + vt has every row = o_norm[64 h + 32 vt + c]
+            on = W().o_norm[: TP * H6 * V].float().view(TP, H6 * 2, 1, 32)
+            return on.expand(TP, H6 * 2, 32, 32).reshape(TP * H6 * 2 * 32, 32).contiguous()
+
+        self.onorm_t = cached(mesh, name("onorm_tiles"), onorm_tiles, sh, gd.FP32)
+
         def gate_consts():
             dtb = torch.zeros(TP, 1, 32)
             nea = torch.zeros(TP, 1, 32)
@@ -161,20 +167,9 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
     gdr_kwargs = dict(gdr_kwargs or {})
     if gdr_kwargs.pop("recurrence", RECURRENCE) == "chunked":
         mark("gates")
-        dump = os.environ.get("GDP_CHUNK_DUMP")  # debug: inputs, chunked and op outputs of chip 0 -> torch file
-        if dump:
-            d0 = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()  # noqa: E731
-            rec = {nm: d0(t) for nm, t in (("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta))}
-            rec["s0"] = d0(state.rec)[slot] if start_pos else None
-            rec["T"], rec["start_pos"] = T, start_pos
-        o = _chunked(mesh)(q, k, v, g, beta, state, slot, start_pos, timer=mark)
-        if dump:
-            rec["o"] = d0(o)
-            rec["s1"] = d0(state.rec)[slot]
-            n = len([f for f in os.listdir(dump) if f.endswith(".pt")])
-            torch.save(rec, os.path.join(dump, f"call{n:02d}.pt"))
-            print(f"[chunked] dumped call{n:02d} T={T} start {start_pos}", flush=True)
-        return _finish(w, proj, o, new_hist, state, slot, T, mark)
+        # the kernel's output stage also does the gate / RMSNorm (p in bf16, the wo input)
+        p = _chunked(mesh)(q, k, v, g, beta, state, slot, start_pos, timer=mark, norm=(proj, w.onorm_t))
+        return _finish(w, proj, p, new_hist, state, slot, T, mark, normed=True)
     g = ttnn.reshape(ttnn.slice(g, (0, 0, 0, 0), (1, 1, T, 18)), (1, 3 * T, H6))
     beta = ttnn.reshape(ttnn.slice(beta, (0, 0, 0, 8), (1, 1, T, 26)), (1, 3 * T, H6))
     mark("gates")
@@ -207,16 +202,19 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
     return _finish(w, proj, o, new_hist, state, slot, T, mark, s1)
 
 
-def _finish(w, proj, o, new_hist, state, slot, T, mark, s1=None):
-    """o [1, 1, T, 384] fp32 TILE -> o * silu(z) -> group RMSNorm * o_norm -> wo; state hand-off."""
-    z = ttnn.slice(proj, (0, 0, 0, gd.Z_COL0), (1, 1, T, gd.GATE_COL0))
-    p = ttnn.multiply(o, ttnn.silu(ttnn.typecast(z, ttnn.float32)))
-    ss = ttnn.matmul(ttnn.multiply(p, p), w.gsum, compute_kernel_config=_cfg())  # group sums of p^2
-    rs = ttnn.rsqrt(ttnn.add(ttnn.multiply(ss, 1.0 / V), 1e-5))
-    p = ttnn.multiply(ttnn.multiply(p, rs), w.onorm)
-    mark("gate-norm")
-    y = ttnn.linear(ttnn.typecast(p, ttnn.bfloat16), w.wo, dtype=ttnn.bfloat16,
-                    compute_kernel_config=_cfg(ttnn.MathFidelity.HiFi2))
+def _finish(w, proj, o, new_hist, state, slot, T, mark, s1=None, normed=False):
+    """o [1, 1, T, 384] fp32 TILE -> o * silu(z) -> group RMSNorm * o_norm -> wo; state hand-off.
+    normed: o is already p (bf16; the chunked kernel's output stage did the gate / norm)."""
+    if normed:
+        p = o
+    else:
+        z = ttnn.slice(proj, (0, 0, 0, gd.Z_COL0), (1, 1, T, gd.GATE_COL0))
+        p = ttnn.multiply(o, ttnn.silu(ttnn.typecast(z, ttnn.float32)))
+        ss = ttnn.matmul(ttnn.multiply(p, p), w.gsum, compute_kernel_config=_cfg())  # group sums of p^2
+        rs = ttnn.rsqrt(ttnn.add(ttnn.multiply(ss, 1.0 / V), 1e-5))
+        p = ttnn.typecast(ttnn.multiply(ttnn.multiply(p, rs), w.onorm), ttnn.bfloat16)
+        mark("gate-norm")
+    y = ttnn.linear(p, w.wo, dtype=ttnn.bfloat16, compute_kernel_config=_cfg(ttnn.MathFidelity.HiFi2))
     mark("wo")
     # state hand-off (in place, decode layouts)
     ttnn.experimental.slice_write(new_hist, state.conv, (slot, 0, 0), (slot + 1, 3, gd.QKV_W), (1, 1, 1))

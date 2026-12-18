@@ -19,6 +19,7 @@ import torch
 import ttnn
 
 from ..fused.program import crs
+from .decode import Z_COL0
 
 KDIR = Path(__file__).resolve().parent / "kernels" / "chunk"
 H6, C = 6, 32
@@ -38,6 +39,8 @@ P3_CBS = [(0, BF, 24), (2, FP, 1), (4, FP, 12), (6, FP, 1), (8, FP, 3), (9, FP, 
           (12, FP, 8), (13, FP, 6), (15, FP, 3), (16, FP, 2), (17, FP, 12), (18, FP, 6), (21, FP, 4), (22, FP, 4),
           (26, FP, 1), (27, BF, 8), (28, FP, 8), (29, FP, 8), (30, BF, 12)]
 P3_FP32 = (28, 29)
+# GDP_FUSE_NORM: + z (bf16), o_norm tiles, p / sum p^2; the output p in bf16
+P3N_CBS = [x for x in P3_CBS if x[0] != 16] + [(3, BF, 4), (5, FP, 4), (16, BF, 4), (19, FP, 3)]
 
 
 def const_tiles() -> torch.Tensor:
@@ -69,9 +72,10 @@ def _compute_cfg(fp32_cbs=()):
     return cc
 
 
-def _kd(name, cores, rt, config):
+def _kd(name, cores, rt, config, defines=()):
     return ttnn.KernelDescriptor(kernel_source=str(KDIR / name), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                                 core_ranges=crs(cores), compile_time_args=[], runtime_args=rt, config=config)
+                                 core_ranges=crs(cores), compile_time_args=[], runtime_args=rt, config=config,
+                                 defines=list(defines))
 
 
 def _split(items, cores):
@@ -106,16 +110,17 @@ class ChunkedGdr:
             t = ttnn.to_memory_config(t, ttnn.DRAM_MEMORY_CONFIG)
         return t
 
-    def _alloc(self, shape):
-        return ttnn.allocate_tensor_on_device(ttnn.Shape(shape), FP, ttnn.TILE_LAYOUT, self.mesh,
+    def _alloc(self, shape, dtype=FP):
+        return ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, ttnn.TILE_LAYOUT, self.mesh,
                                               ttnn.DRAM_MEMORY_CONFIG)
 
-    def _descs(self, T):
+    def _descs(self, T, fused=False):
         """Kernel and CB descriptors of the three programs for T tokens, cached: per-core args (item ranges) are
         static; the tensor addresses are common args set per call (building the descriptors took ~0.5 ms host time
         per call)."""
-        if T in self._cache:
-            return self._cache[T]
+        if (T, fused) in self._cache:
+            return self._cache[(T, fused)]
+        dn = [("GDP_FUSE_NORM", "1")] if fused else []
         nch = T // C
         sp = _split(H6 * nch, self.grid)
         cores = [c for c, _, _ in sp]
@@ -130,21 +135,22 @@ class ChunkedGdr:
                  _kd("p2_writer.cpp", cores2, p2rt, ttnn.WriterConfigDescriptor()),
                  _kd("p2_compute.cpp", cores2, [(c, [nch]) for c in cores2], _compute_cfg(P2_FP32))],
                 _cbs(P2_CBS, cores2)),
-            p3=([_kd("p3_reader.cpp", cores, [(c, [nch, f, n]) for c, f, n in sp], ttnn.ReaderConfigDescriptor()),
-                 _kd("p3_writer.cpp", cores, [(c, [nch, f, n]) for c, f, n in sp], ttnn.WriterConfigDescriptor()),
-                 _kd("p3_compute.cpp", cores, [(c, [n]) for c, _, n in sp], _compute_cfg(P3_FP32))],
-                _cbs(P3_CBS, cores)),
+            p3=([_kd("p3_reader.cpp", cores, [(c, [nch, f, n]) for c, f, n in sp], ttnn.ReaderConfigDescriptor(), dn),
+                 _kd("p3_writer.cpp", cores, [(c, [nch, f, n]) for c, f, n in sp], ttnn.WriterConfigDescriptor(), dn),
+                 _kd("p3_compute.cpp", cores, [(c, [n]) for c, _, n in sp], _compute_cfg(P3_FP32), dn)],
+                _cbs(P3N_CBS if fused else P3_CBS, cores)),
         )
-        self._cache[T] = d
+        self._cache[(T, fused)] = d
         return d
 
-    def programs(self, q, k, v, g, beta, rec, slot, start_pos, wy, sc, o):
+    def programs(self, q, k, v, g, beta, rec, slot, start_pos, wy, sc, o, norm=None):
         A = lambda t: t.buffer_address()  # noqa: E731
-        d = self._descs(q.shape[-2])
+        d = self._descs(q.shape[-2], norm is not None)
+        p3n = [] if norm is None else [A(norm[0]), norm[0].shape[-1] // 32, Z_COL0 // 32, A(norm[1])]
         common = dict(
             p1=[[A(k), A(v), A(self.cst)], [A(wy), A(g), A(beta)], []],
             p2=[[A(wy), A(rec), 0xFFFFFFFF if start_pos == 0 else slot * H6 * 8], [A(sc), A(rec), slot * H6 * 8], []],
-            p3=[[A(k), A(q), A(self.cst), A(wy), A(sc)], [A(o), A(g)], []],
+            p3=[[A(k), A(q), A(self.cst), A(wy), A(sc)] + p3n, [A(o), A(g)], []],
         )
         out = []
         for p in ("p1", "p2", "p3"):
@@ -154,7 +160,9 @@ class ChunkedGdr:
             out.append(ttnn.ProgramDescriptor(kernels=kds, semaphores=[], cbs=cbs))
         return out
 
-    def __call__(self, q, k, v, g, beta, state, slot, start_pos, timer=None):
+    def __call__(self, q, k, v, g, beta, state, slot, start_pos, timer=None, norm=None):
+        """norm = (proj [1, 1, T, PROJ_W] bf16, o_norm tiles [12 * 32, 32] fp32): the output stage also applies the
+        gate and RMSNorm and returns p [1, 1, T, 384] bf16 (the wo input) instead of o (fp32)."""
         mark = timer or (lambda name: None)
         # the kernels read DRAM-interleaved tiles: bf16 q, k, v; fp32 gates
         want = ((q, ttnn.bfloat16), (k, ttnn.bfloat16), (v, ttnn.bfloat16), (g, FP), (beta, FP))
@@ -164,9 +172,11 @@ class ChunkedGdr:
         nch = T // C
         wy = self._alloc([H6 * nch * WY_TILES * 32, 32])
         sc = self._alloc([H6 * nch * SC_TILES * 32, 32])
-        o = self._alloc([1, 1, T, H6 * 64])
+        o = self._alloc([1, 1, T, H6 * 64], BF if norm is not None else FP)
         t0 = time.perf_counter()
-        p1, p2, p3 = self.programs(q, k, v, g, beta, state.rec, slot, start_pos, wy, sc, o)
+        if norm is not None:
+            norm = (self._dram(norm[0], BF), norm[1])
+        p1, p2, p3 = self.programs(q, k, v, g, beta, state.rec, slot, start_pos, wy, sc, o, norm)
         t_build = time.perf_counter() - t0
 
         sync = os.environ.get("GDP_CHUNK_SYNC") == "1"
@@ -185,7 +195,7 @@ class ChunkedGdr:
         mark("rec-p1")
         run(p2, [wy, state.rec, sc], "p2")
         mark("rec-p2")
-        run(p3, [k, q, g, self.cst, wy, sc, o], "p3")
+        run(p3, [k, q, g, self.cst, wy, sc, o] + ([] if norm is None else list(norm)), "p3")
         mark("rec-p3")
         if os.environ.get("GDP_CHUNK_HOSTTIME") == "1":
             print(f"[chunked] host: descriptors {t_build * 1e3:.2f} ms, p1 generic_op {t_p1 * 1e3:.2f} ms", flush=True)
