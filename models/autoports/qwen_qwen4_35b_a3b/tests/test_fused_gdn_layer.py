@@ -163,7 +163,7 @@ def main():
             po = pcc(dbgo[c, :B], gold["o"][c][:B])
             ph = pcc(hout[c, :B] - h[:B], gold["hn"][:B] - h[:B])
             ps = pcc(S[c, :B], gold["S"][c][:B])
-            cse = (cs[c] - gold["cs"][c]).abs().max().item()
+            cse = (cs[c][:, :B] - gold["cs"][c][:, :B]).abs().max().item()  # rows >= B are not defined
             print(
                 f"chip{c}: mixed x pcc {px:.6f} | gdn out pcc {po:.6f} | state pcc {ps:.7f} | conv maxabs {cse:.4f} | "
                 f"hyper delta pcc {ph:.6f} maxabs {(hout[c,:B]-gold['hn'][:B]).abs().max():.4f}"

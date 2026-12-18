@@ -1,0 +1,65 @@
+# GDN attention half: speed (kernels/gdn_layer.cpp, kernels/gdn.hpp, tt/fused/gdn_layer.py)
+
+Times are chip0 ticks at 1.35 GHz from tests/test_fused_gdn_layer.py (chip0 starts ~7 us after chip1, so its end
+is the one that counts). "end" = HC hn written.
+
+## Results
+
+| config | end before | end now | worst-user state PCC |
+|---|---|---|---|
+| EMB0 B1 | 150.4 us | 128.7 us | 0.9999996 |
+| EMB0 B32 | 729.7 us | 561.2 us | 0.999998 |
+
+(EMB1 numbers: see the commit log / handback; same changes apply.)
+
+## B=1: projection weight stream
+
+Before: projection weights ready at 111k ticks (HC cores) after GO at ~29k: 17.9 MB per chip (13.4 MB wp + 4.5 MB
+wo) in 61 us = ~293 GB/s, all on NCRISC's NOC1.
+
+| variant | weights ready (ticks) | end (ticks) |
+|---|---|---|
+| NOC1 only, no chains | 111k | 197k |
+| read chains, k = 2/3/4 streams per bank | 112-117k | 196-200k |
+| 1/4 of chunks on NOC0 | 99k | 191k |
+| 1/3 on NOC0 | 98k | 191k |
+| 2/3 on NOC0 | 103k | 187k |
+| **1/2 on NOC0 (default)** | **87-89k** | **174k** |
+
+- Read chains (a token per bank so only k readers per bank are in flight; `read_chains`, GDN_CHAINS=k) give
+  nothing: the limit is not the number of streams per bank. Kept in the code, default off.
+- Splitting the chunks of every blob 1:1 over both NOCs (`rd_on/rd_den`, GDN_RD_SPLIT) is the gain: ~400 GB/s
+  effective from GO. Weights now arrive at 87k = 64 us, xf at the same time; the remaining time from GO is
+  17.9 MB / ~430 GB/s. Floor at 475 GB/s: ~38 us of stream after GO (GO itself at ~21 us is set by the HC mix
+  weight reads, which have priority).
+- Early wp read on the HC cores (before GO): not done. It would compete with the HC mix weights, which are on the
+  critical path to GO, and the stream is already near the DRAM rate once it starts.
+- Projection tiles off the HC cores: not needed now; HC and proj-only cores finish their weights at the same time
+  (the 1:1 split balanced them).
+- Per-chip bank maps: chip0 (the late chip) already uses the right map (the mesh-level query returns chip0's), so
+  per-chip maps can only move chip1, which finishes ~7 us earlier anyway: no step gain. Not applied to MoE for the
+  same reason.
+- Proj compute (xf -> proj sent) is ~19-20k ticks for 2-3 output tiles x 64 K tiles: HiFi2 vs HiFi4 measured the
+  same (unpack/issue bound, ~100 ticks per matmul_tiles call), so HiFi4 stays (GDN_MM_HIFI4=0 for HiFi2).
+
+## B=32: per-user state update
+
+Per user on one core (one core per v-head): 24.7k ticks before, 18.2k now (B=32 users phase 791k -> 582k ticks).
+User 0 phases now (ticks): A/V 1.0k, t1/dec 2.3k, kc/gram 1.7k, M 2.4k (was 3.6k), U 2.6k, O 1.8k,
+S update 5.7k (was 11.3k).
+
+Change: dec = exp(g) is one scalar per user. The unpack thread reads it from the sc tile
+(`read_tile_value`, mailbox to math/pack) and it is applied as an SFPU immediate (`mul_unary_tile`), instead of a
+tile copy + column broadcast per DEST batch. That frees the DEST slot, so the S update runs in 4 batches of 4 fp32
+tiles instead of 8 batches of 3. Gotcha found on the way: the SFPU init changes math address modes, so
+`matmul_init` must follow it again before the next matmul (M step); without that, state PCC fell to 0.9995.
+
+Not done, with bounds:
+- Splitting a head's users over 2-3 cores: there are no free cores (110 used, the matmul cap), and the projection
+  cores that idle during the S phase have ~52 KB of L1 left above the CB stack; a helper needs S/sv/sn (>= 192 KB
+  single-buffered) plus the constant tiles. LayoutAlloc cannot alias CBs, so this needs a CB-lifetime redesign.
+- 7-tile full-sync DEST batches: full sync is kernel-wide and would cost the other roles their pack/math overlap.
+  With dec as an immediate, 4-tile half-sync batches already take most of that gain (11.3k -> 5.7k).
+- S DMA overlap: S for user b+1 is already read while user b computes (cb_S holds 2 users); compute-bound.
+- Next lever: the remaining ~12.5k ticks per user are many small matmuls and reconfigs per user (selection-matrix
+  matmuls Q32_b/R32_b/P32_b). Batching steps 1-2 over all users would remove most of them.
