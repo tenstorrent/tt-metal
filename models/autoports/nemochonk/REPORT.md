@@ -1,4 +1,4 @@
-Current item: Repair prefetch guard and retest exact B1 history pages | Started 2026-12-18T19:40:13Z | Next: Compare all native sorted W1 with protected W1 | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
+Current item: Carry shared W1 norm ordering into served dual layouts and teacher checks | Started 2026-12-18T19:41:14Z | Next: Profile long DSA and prompt projection candidates | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1930,3 +1930,9 @@ Bound 0.05 h estimate, 0.028 h elapsed. 1797617615 prefix 811008, mean index 18.
 1797622586 215b1189c7 short, after 128, long, agent KL mean .001800/.001027/.002792/.002420, p95 .004103/.004222/.008438/.009227 and top-1 98.13/99.44/98.96/99.22% with all W1 in BFP8_B sorted by norm, ordered GDP with V protection. Check this exact choice with full serving weight layouts. No new default from a single bucket.
 
 19:40 UTC. 1797622720 ae76703517, B1 standalone page lookahead, control ran then an internal descriptor assertion at dsa/__init__.py:205 before the first prefetch trial. The requested all_digits selector had already lowered to the shared dual layout before validation. Preserve the exact selector and require both all_digits on input and dual, eight-query digits after lowering. All mode, tiling, block, stream and size restrictions remain. CPU check 288 mode/length/layout combinations, estimate 0.025 h, actual 0.013 h. Recheck the same scope on device.
+
+### Native shared weights on the split expert server
+
+19:41 UTC. 1797622586 logs confirm 28 sorted native shared W1 matrices in mode 2. This was the single-plane setup. Compare with split weights using the full launcher and the same 73728-capacity table. Estimated 0.1 h to carry the option through the server and 0.05 h device. Relative to keeping four shared projections in BF16 the 4 × 96 × 32 × 960 bytes saved give 23.04 µs/step at 512 GB/s per chip, excluding imbalances between banks. Require verified coverage and reference gates across all positions. B16 single-plane two-pass 1797622730 at 4096/32768 sampled 22.7029/23.8487 ms vs 22.969/24.126 at four passes, a gain of 266/277 µs.
+
+19:41 UTC. Native norm-order option 0.014 h through launcher dry run. 189 CPU tests and 7 image checks passed. Sorting is local to each TP rank during load. The adapter verifies the permutation was applied on all and only the rounded layers. The ordinary defaults remain unchanged pending qualification.

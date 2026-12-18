@@ -96,6 +96,11 @@ def configure_weights():
 def verify_weights(model):
     if mode := int(os.getenv("NEMO_BFP8_W1", "0")):
         verify_shared(model, mode, os.getenv("NEMO_PROTECT_SHARED") == "1")
+        if os.getenv("NEMO_SORT_SHARED") == "1":
+            for i, (kind, layer) in enumerate(zip(model.pattern, model.layers, strict=True)):
+                if kind == "E" and layer.sorted_shared != (layer.short_w1 is not None):
+                    raise ValueError(f"Shared channel order disagrees with W1 storage at layer {i}")
+            print("Verified shared W1 norm order on every native layer", flush=True)
     if os.getenv("NEMO_SHADOW_V") == "1":
         from ..tt.prefill import Prefill
         from . import shadow

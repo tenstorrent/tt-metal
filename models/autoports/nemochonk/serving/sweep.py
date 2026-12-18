@@ -48,6 +48,7 @@ def shared_metadata(args):
     return dict(
         shared_w1=mode,
         protect_shared=protected,
+        **({"sort_shared": True} if getattr(args, "sort_shared", False) else {}),
         bfp8_w1=mode != 0,
         batch_bfp8_w1=mode == 2,
         bfp8_shared_layers=(floors.MOE - len(SENSITIVE_W1) * protected) if mode else 0,
@@ -81,7 +82,7 @@ def flags(args):
         value = getattr(args, key)
         if value is not None:
             result.extend(["--" + key.replace("_", "-"), str(value)])
-    for key in ("pack_gdp", "pack_mixed", "dual", "bf16_million", "shadow_v", "protect_shared"):
+    for key in ("pack_gdp", "pack_mixed", "dual", "bf16_million", "shadow_v", "protect_shared", "sort_shared"):
         value = getattr(args, key, None)
         if value is not None:
             result.append(("--" if value else "--no-") + key.replace("_", "-"))

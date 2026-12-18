@@ -42,7 +42,14 @@ def prompt_buckets(*, prefill_256=False, prefill_1024=False, prefill_4096=False)
 def shared_environment(args):
     if args.protect_shared and not args.shared_w1:
         raise ValueError("--protect-shared requires --shared-w1 1 or 2")
-    return dict(NEMO_BFP8_W1=str(args.shared_w1), NEMO_PROTECT_SHARED=str(int(args.protect_shared)))
+    sort_shared = getattr(args, "sort_shared", False)
+    if sort_shared and not args.shared_w1:
+        raise ValueError("--sort-shared requires --shared-w1 1 or 2")
+    return dict(
+        NEMO_BFP8_W1=str(args.shared_w1),
+        NEMO_PROTECT_SHARED=str(int(args.protect_shared)),
+        NEMO_SORT_SHARED=str(int(sort_shared)),
+    )
 
 
 def service_options(parser):
@@ -53,6 +60,12 @@ def service_options(parser):
         choices=(0, 1, 2),
         default=int(W1_MODE),
         help="Shared expert W1. Use 0 for BF16, 1 for native BFP8_B at B1, 2 for native BFP8_B at all decode sizes. Both BFP8 modes round prompt weights.",
+    )
+    parser.add_argument(
+        "--sort-shared",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Order native shared W1 channels by norm within each TP rank, including matching W2 columns.",
     )
     parser.add_argument(
         "--protect-shared",

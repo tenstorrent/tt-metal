@@ -95,6 +95,23 @@ class TestDispatch(unittest.TestCase):
             verify_shadow.assert_called_once_with(model, prefill)
             verify_shared.assert_called_once_with(model, 2, True)
 
+    def test_sorted_w1(self):
+        from . import spec_sweep
+
+        with self.assertRaises(SystemExit):
+            options(["--shared-w1", "0", "--sort-shared"])
+        for flag in ("--sort-shared", "--no-sort-shared"):
+            with patch("sys.argv", ["spec_sweep", "goldens", "--dry-run", "--shared-w1", "2", flag]), patch(
+                "builtins.print"
+            ) as out:
+                spec_sweep.main()
+                plan = json.loads(out.call_args.args[0])
+            opt = options(plan["flags"])
+            self.assertEqual(bool(plan.get("sort_shared")), flag == "--sort-shared")
+            with TemporaryDirectory() as temp:
+                env, _ = command(opt, temp)
+            self.assertEqual(env["NEMO_SORT_SHARED"], str(int(flag == "--sort-shared")))
+
     def test_shared_w1(self):
         from ..tt.dispatch import W1_MODE
         from . import check_model, spec_sweep

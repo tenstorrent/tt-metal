@@ -131,6 +131,8 @@ def options(argv=None):
     try:
         resolve_service(args)
         shared_environment(args)
+        if args.sort_shared and args.standin:
+            raise ValueError("--sort-shared requires the real model")
         if args.protect_shared and args.standin:
             raise ValueError("--protect-shared requires the real model")
         check_order(args.page_order, args.users, args.context)

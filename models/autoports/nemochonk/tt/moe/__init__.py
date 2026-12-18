@@ -275,7 +275,7 @@ class MoE:
 
     emulate_shared = None
     test_w1 = False
-    sort_shared = False
+    sort_shared = os.environ.get("NEMO_SORT_SHARED") == "1"
     bfp8_w1 = BFP8_W1
     sensitive_w1 = SENSITIVE_W1
     protect_shared = os.environ.get("NEMO_PROTECT_SHARED") == "1"
@@ -305,6 +305,8 @@ class MoE:
 
             permutation = neuron_order(w("shared_experts.w1.weight"), w("shared_experts.w2.weight"), "norm")
             print("W1 norm order", index, flush=True)
+
+        self.sorted_shared = permutation is not None
 
         def raw(k):
             weight = ckpt.raw(prefix + k)
