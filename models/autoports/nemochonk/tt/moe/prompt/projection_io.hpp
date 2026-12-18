@@ -53,9 +53,19 @@ constexpr uint32_t tilers = shared + shared_workers;
 // later read by a fast peer from retiring a slow peer's earlier panel.
 // The 40 consumers use these semaphore numbers for ready flags instead.
 void await_readers(uint32_t panel) {
-    const uint32_t shift = 8 * (3 - panel % 4);
+    [[maybe_unused]] const uint32_t shift = 8 * (3 - panel % 4);
+#ifdef NEMO_WIDE_PLAN
+    // Only tilers receive acknowledgements. Their semaphores 0 and 3
+    // are free (the column barrier on 3 is specific to W2 workers).
+    // Each parity owns 256 rows of the 512-row input ring. No reader
+    // can acknowledge a future generation until every tile producer
+    // has already received all 40 acknowledgements for this one.
+    auto ack = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3 * (panel % 2)));
+    noc_semaphore_wait_min(ack, 40 * (1 + panel / 2));
+#else
     auto ack = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(12 + panel / 4));
     noc_semaphore_wait_min(ack, 40 * (0x01010101u & (~0u << shift)));
+#endif
 }
 // Give each group of four sources an equal share of the first K
 // piece when consumers start on different rows of the same panel.
@@ -103,7 +113,11 @@ void distribute(uint32_t index) {
         }
         uint32_t ready = 6 * ((end - start + 31) / 32);
         cb_wait_front(27, ready);
+#ifdef NEMO_WIDE_PLAN
+        signal(tilers + 16, 40, 8 + panel / 4, 1u << (8 * (3 - panel % 4)));
+#else
         signal(tilers + 16, 40, 12 + panel / 4, 1u << (8 * (3 - panel % 4)));
+#endif
         // Nothing else pushes into this ring until ack releases space.
         cb_pop_front(27, ready);
     }
@@ -149,7 +163,11 @@ void collect(uint32_t start, uint32_t index) {
 #endif
     if ((start + 32) % input_panel == 0 || start + 32 >= batch) {
         const uint32_t panel = start / input_panel;
+#ifdef NEMO_WIDE_PLAN
+        signal(tilers, 16, 3 * (panel % 2));
+#else
         signal(tilers, 16, 12 + panel / 4, 1u << (8 * (3 - panel % 4)));
+#endif
     }
 }
 #endif
@@ -217,10 +235,20 @@ void run() {
                 prefetch(start + 32);
             }
 #elif defined(NEMO_SHORTCUT_PANELS)
+#ifdef NEMO_WIDE_PLAN
+            static_assert(role != 0 && batch == 8192 && input_panel == 256);
+#else
             static_assert(role != 0 && (batch + input_panel - 1) / input_panel <= 16);
+#endif
             if (start % input_panel == 0) {
 #ifdef NEMO_L1_PROJECTION
+#ifdef NEMO_WIDE_PLAN
+                auto p = start / input_panel;
+                const auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4));
+                noc_semaphore_wait_min(ready, 0x10101010u & (~0u << (8 * (3 - p % 4))));
+#else
                 await_panel(start, 12, 16);
+#endif
 #else
                 await_panel(start, 8, batch - start < helpers ? batch - start : helpers);
 #endif

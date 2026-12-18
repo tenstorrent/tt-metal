@@ -38,7 +38,16 @@ constexpr uint32_t tile_bytes = 196608;
 constexpr uint32_t ring = tile_bytes / (4 * MOE_GROUP * 64), readers = 96 / k;
 constexpr uint32_t latent_ring = 65536 / (3 * MOE_GROUP * 64);
 #ifdef NEMO_MOE_LARGE
+#ifdef NEMO_WIDE_PLAN
+static_assert(rows == 8192 && MOE_LANES == 3 && MOE_GROUP == 32 && !MOE_PAIRS && !MOE_READ_MODE);
+#ifdef NEMO_DRAM_REORDER
+static_assert(k == 32 && (NEMO_DRAM_REORDER == 2 || NEMO_DRAM_REORDER == 3));
+#else
+static_assert(k == 24);
+#endif
+#else
 static_assert(rows > 2048 && rows <= 4096);
+#endif
 #else
 static_assert(65536 + rows * 64 <= 196608);
 #endif
@@ -300,7 +309,15 @@ void kernel_main() {
 #endif
 #ifdef NEMO_DRAM_REORDER
     static_assert(k == 32 && MOE_GROUP == 32 && !MOE_ASSEMBLE_UP && !MOE_PAIRS);
-    auto from_dram = [](uint32_t row) { return NEMO_DRAM_REORDER & (row < rows / 2 ? 1 : 2); };
+    auto from_dram = [](uint32_t row) {
+#ifdef NEMO_WIDE_PLAN
+        // CB16 holds 2048 rows after the gather ring. Use 1536
+        // more in CB23 (96 KiB) and bypass both for the remaining rows.
+        return NEMO_DRAM_REORDER == 3 || row >= 3584;
+#else
+        return NEMO_DRAM_REORDER & (row < rows / 2 ? 1 : 2);
+#endif
+    };
 #endif
     auto reorder = [&](uint32_t g) {
         auto entry = record(g);

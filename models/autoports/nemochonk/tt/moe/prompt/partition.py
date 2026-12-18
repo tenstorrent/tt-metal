@@ -122,16 +122,26 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         size = ((capacity + 1) * 68 + 31) // 32 * 32
     lane_plan = full.lane_plan if large else 0
     if lane_plan:
-        assert rows == 4096 and m == 32 and layer.dual and full.planner >= 2
+        if rows == 8192:
+            assert m == 32 and layer.dual and full.planner == 4 and lane_plan == 3 and full.route_rows == 448
+            assert full.dram_reorder in (2, 3) and full.local_plans and not Pipeline.read_mode
+        else:
+            assert rows == 4096 and m == 32 and layer.dual and full.planner >= 2
         assert not (
             subpanels or full.slot_reuse or full.feed or full.fourth_start or full.reader_store or full.row_gather
         )
         assert not (Pipeline.stages or Pipeline.defer_scatter or Pipeline.w1_lag or Pipeline.balance)
-        assert lanes == 3 and capacity == 1776 and Pipeline.balance == 0 and lane_plan in (1, 2, 3)
+        assert (
+            lanes == 3
+            and capacity == (3056 if rows == 8192 else 1776)
+            and Pipeline.balance == 0
+            and lane_plan in (1, 2, 3)
+        )
         # A common header and up to 592 records. Keep CB20 the first
         # allocation on all cores so workers can address the planner.
-        lane_size = ((capacity // lanes + 1) * 68 + 63) // 64 * 64
-        assert lane_size == 40384
+        header = 2 if rows == 8192 else 1
+        lane_size = (((capacity + lanes - 1) // lanes + header) * 68 + 63) // 64 * 64
+        assert lane_size == (69440 if rows == 8192 else 40384)
     if large and full.slot_reuse:
         assert capacity == 1776
         size += 2 * capacity
@@ -153,8 +163,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     # to the tiler. CB1 overwrites projection weights only after routing.
     cbs = [
         *([raw(plan, 20, lanes * lane_size), raw(workers, 20, lane_size)] if lane_plan else [raw(grid, 20, size)]),
-        raw(plan, 22, 128 * rows + 2048),
-        raw(all_workers, 24, (16 if Pipeline.assemble_up or subpanels else 8) * 16),
+        raw(plan, 22, 128 * (full.route_rows if rows == 8192 else rows) + 2048),
+        raw(all_workers, 24, (16 if Pipeline.assemble_up or subpanels or rows == 8192 else 8) * 16),
     ]
     if full:
         if not large:
@@ -220,7 +230,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 # The compact lane plan frees room for a second W2
                 # activation without increasing peak L1 over the control.
                 slots = 2 if lane_plan >= 2 else 1
-                for nbytes, indices in ((131072, [23, 25, 28]), (slots * 65536, [22, 0])):
+                column_bytes = 98304 if rows == 8192 else 131072
+                for nbytes, indices in ((column_bytes, [23, 25, 28]), (slots * 65536, [22, 0])):
                     cbs.append(
                         ttnn.CBDescriptor(
                             core_ranges=active,

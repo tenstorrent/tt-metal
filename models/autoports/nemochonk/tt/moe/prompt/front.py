@@ -81,8 +81,17 @@ class Prompt:
     l1_projection = True
 
     def __init__(self, layer, b, old, res, out, rows):
-        assert 1 <= rows <= 4096
-        if self.local_plans and rows == 4096:
+        if rows == 8192:
+            assert self.local_plans and layer.dual and Pipeline.phases == 2 and Pipeline.fast_dual
+            assert self.stream_plan and self.gate_panels and self.projection_ahead == 4
+            assert not (self.subpanels or self.early_shared or self.early_column or self.half_credit)
+            assert not (self.feed or self.split_shared or self.diagonals or self.row_gather)
+            self.route_rows = 448
+            self.gate_readers = 2
+            self.dram_reorder = self.dram_reorder or 2
+        else:
+            assert 1 <= rows <= 4096
+        if self.local_plans and rows in (4096, 8192):
             assert layer.dual and Pipeline.balance == 0
             self.lane_plan, self.planner, self.shared_ahead = 3, 4, 1
             self.w2_quarters, self.publish_rows = True, 4
@@ -142,7 +151,9 @@ class Prompt:
                 self.paired_shared = 2
         if self.expand_rows is None:
             early = self.paired_shared and self.overlap_sum and self.stream_tail and self.parallel
-            self.expand_rows = 64 if early and rows in (2048, 4096) and self.window == 128 and not self.pair_tail else 0
+            self.expand_rows = (
+                64 if early and rows in (2048, 4096, 8192) and self.window == 128 and not self.pair_tail else 0
+            )
         self.spares = []
         if self.paired_shared:
             assert self.partitioned and self.l1 and not (self.share_tiles or self.side or Pipeline.shared_network)
@@ -156,7 +167,7 @@ class Prompt:
         # consume the previous panel. CB3 already holds two full rows
         # for the residual combine, so overlap reads during normalization too.
         overlap = (
-            rows in (512, 2048, 4096)
+            rows in (512, 2048, 4096, 8192)
             and self.paired_shared == 2
             and self.stage_mix == 4
             and self.l1
@@ -180,7 +191,7 @@ class Prompt:
             overlap
             and self.stage_shared
             and self.pipeline_input
-            and rows in (2048, 4096)
+            and rows in (2048, 4096, 8192)
             and Pipeline.prompt_activation
             and self.packed_shared is None
             and self.w1_pieces is None
@@ -215,7 +226,7 @@ class Prompt:
             )
             assert not Pipeline.shared_network and self.l1 and len(self.spares) == self.h == 16
         if self.stage_shared:
-            assert 512 <= rows <= 4096 and self.partitioned and self.paired_shared == 2
+            assert (512 <= rows <= 4096 or rows == 8192) and self.partitioned and self.paired_shared == 2
             assert not (self.feed or self.share_tiles or self.stage_mix & 1)
             assert not Pipeline.shared_network and self.l1 and len(self.spares) == 16
         if self.feed:
@@ -606,7 +617,7 @@ class Prompt:
                 if role(k) in {"shared_io.cpp", "shared_compute.cpp", "wide_io.cpp", "wide.cpp"}:
                     k.defines = [*k.defines, ("NEMO_STAGE_SHARED", str(self.rows))]
         if self.w2_quarters:
-            assert self.rows in (2048, 4096) and self.stream_tail and self.panels
+            assert self.rows in (2048, 4096, 8192) and self.stream_tail and self.panels
             assert self.stage_shared and self.packed_shared and not self.split_shared
             assert self.paired_shared == 2 and self.h == 16
             for k in ks:
@@ -679,7 +690,7 @@ class Prompt:
             # CB3 uses the same two rows already needed during output
             # combination. Only prefetch when that allocation is present.
             assert self.stage_mix == 4 and self.l1 and not self.side
-            assert 512 <= self.rows <= 4096 and self.paired_shared == 2
+            assert (512 <= self.rows <= 4096 or self.rows == 8192) and self.paired_shared == 2
         if self.stage_mix & 2 or self.pipeline_input:
             for k in ks:
                 if role(k) == "wide_io.cpp":
@@ -701,7 +712,7 @@ class Prompt:
         if self.gate_panels and (self.rows > 512 or self.partitioned):
             assert Pipeline.partition and early
             if self.route_rows != 224:
-                assert self.route_rows in (112, 168, 280)
+                assert self.route_rows in (112, 168, 280) or (self.route_rows == 448 and self.rows == 8192)
                 for k in ks:
                     if role(k) in {"exchange.cpp", "weights.cpp", "plan.cpp"}:
                         k.defines = [*k.defines, ("NEMO_ROUTE_ROWS", str(self.route_rows))]
@@ -741,10 +752,21 @@ class Prompt:
             # The 4096-row path uses sixteen 256-row gathers, twenty
             # routing counters, and 32 independently signalled reductions.
             assert self.partitioned and self.overlap_sum and self.stream_tail and not self.half_sum
-            assert self.route_rows == 280 and self.gate_panels and self.projection_ahead == 4
+            assert (
+                self.route_rows == (448 if self.rows == 8192 else 280)
+                and self.gate_panels
+                and self.projection_ahead == 4
+            )
             assert window == 128 and not self.pair_tail and self.stage_mix == 4 and self.l1
             assert Pipeline.group_rows == 32 and not (Pipeline.assemble_up or Pipeline.pairs or Pipeline.stages)
             assert Pipeline.lanes == 3 and Pipeline.latent_push == 0
+            if self.rows == 8192:
+                assert timeline is None and self.stage_shared and self.pipeline_input and self.w1_pieces == 4
+                assert self.lane_plan == 3 and self.dram_reorder in (2, 3) and self.w2_quarters
+                assert self.links == 2 and self.h == 16 and self.gate_readers == 2
+                for k in ks:
+                    if role(k) in {"plan.cpp", "exchange.cpp", "weights.cpp", "pull.cpp"}:
+                        k.defines = [*k.defines, ("NEMO_WIDE_PLAN", "1")]
             if self.dram_reorder:
                 assert self.dram_reorder in (1, 2, 3) and self.local_plans
                 assert not (self.early_column or self.feed or self.row_gather or Pipeline.read_mode)
@@ -872,7 +894,9 @@ class Prompt:
                 ttnn.SemaphoreDescriptor(
                     i,
                     ttnn.CoreType.WORKER,
-                    participants.merge(ranges(self.senders)) if self.subpanels and i < 12 else participants,
+                    participants.merge(ranges(self.senders))
+                    if (self.subpanels or self.rows == 8192) and i < 12
+                    else participants,
                     0,
                 )
                 for i in range(8, 16 if self.l1 else 12)
@@ -906,7 +930,7 @@ class Prompt:
                 if self.half_credit:
                     sender.defines = [*sender.defines, ("NEMO_HALF_CREDIT", "1")]
                 if self.publish_rows > 1:
-                    assert self.rows in (2048, 4096) and self.links == 2 and window == 128
+                    assert self.rows in (2048, 4096, 8192) and self.links == 2 and window == 128
                     assert self.publish_rows in (2, 4, 8) and self.pull_rows % self.publish_rows == 0
                     sender.defines = [*sender.defines, ("NEMO_MOE_PUBLISH", str(self.publish_rows))]
                 if pair_tail:

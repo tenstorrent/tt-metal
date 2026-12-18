@@ -227,7 +227,10 @@ def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
         # and 32 independent sum markers. The legacy planner tops out at 16.
         from .partition import parts
 
-        assert rows <= 4096 and full is not None and full.rows == rows
+        if rows == 8192:
+            assert full is not None and full.rows == rows and full.local_plans and layer.dual
+        else:
+            assert rows <= 4096 and full is not None and full.rows == rows
         assert Pipeline.partition and full.partitioned and full.overlap_sum
         assert (group_rows or Pipeline.group_rows) == 32
         result = parts(layer, rows, ids, latent, out, 32, full)

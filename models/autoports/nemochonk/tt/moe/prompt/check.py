@@ -4,6 +4,7 @@
 import argparse
 from itertools import product
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -293,6 +294,9 @@ def main():
     p.add_argument("--cache", type=Path)
     p.add_argument("--rows", type=int, nargs="+")
     p.add_argument(
+        "--compare-wide", action="store_true", help="Check T8192 against two repetitions of every T4096 layer snapshot"
+    )
+    p.add_argument(
         "--dual", action="store_true", default=MoE.dual, help="split BFP4_B + BFP2_B routed weights on 32-row groups"
     )
     p.add_argument(
@@ -407,6 +411,8 @@ def main():
     p.add_argument("--l1-projection", action="store_true", default=Prompt.l1_projection)
     p.add_argument("--window", type=int, choices=(64, 128, 256), default=Prompt.window)
     a = p.parse_args()
+    if a.compare_wide and (a.tail_plan != [0] or any(a.dram_reorder) or a.stalls):
+        p.error("--compare-wide requires --tail-plan 0 without gather or stall probes")
     if a.tail_plan is not None and (
         a.tail_plan[0] != 0
         or a.rows != [4096]
@@ -778,6 +784,32 @@ def main():
                         if a.dual or a.input_groups:
                             mode = "dual" if a.dual else "input groups"
                             print(mode, "snapshots exact", i, n, fast_dual, phases, flush=True)
+                    if a.compare_wide and tail_plan == 0:
+                        assert n == 4096 and len(gold["input"]) == n
+                        with patch.object(Prompt, "dram_reorder", 2):
+                            longer = Exchange(mesh, links=2).reserve(8192)
+                            for use_dram in (2, 3):
+                                Prompt.dram_reorder = use_dram
+                                print("wide plan DRAM", use_dram, flush=True)
+                                extended = run(
+                                    mesh,
+                                    layer,
+                                    longer,
+                                    gold,
+                                    ckpt(f"layers.{i}.router_biases"),
+                                    8192,
+                                    lambda key: ckpt(f"layers.{i}." + key),
+                                    False,
+                                )
+                                assert control.keys() == extended.keys()
+                                for key in control:
+                                    first, last = extended[key].chunk(2)
+                                    assert torch.equal(first, control[key]) and torch.equal(last, control[key]), (
+                                        i,
+                                        use_dram,
+                                        key,
+                                    )
+                                print("wide snapshots exact", i, use_dram, flush=True)
     finally:
         ttnn.close_mesh_device(mesh)
 
