@@ -7,6 +7,7 @@
 #include <tt-metalium/utils/math.hpp>
 #include "pad_device_operation.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/full/device/full_device_operation.hpp"
 #include "ttnn/operations/creation/creation.hpp"
@@ -71,6 +72,39 @@ tt::tt_metal::operation::OpPerformanceModelGeneral<std::vector<Tensor>> PadDevic
     tt::tt_metal::operation::OpPerformanceModelGeneral<std::vector<Tensor>> result(
         input_tensors, output_tensors, ideal_dev_clock_cycles);
     return result;
+}
+
+// The interleaved row-major program takes the sizes at run time, so its key holds what its kernels and buffers
+// follow: the row widths, the front pad of the last dim, the pad value, the memory configs and, when the sticks do
+// not cover the cores, the stick count, which sets the cores that run.
+ttsl::hash::hash_t PadDeviceOperation::compute_program_hash(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    const auto factory = select_program_factory(operation_attributes, tensor_args);
+    if (!std::holds_alternative<PadRmReaderWriterMultiCoreDefaultProgramFactory>(factory) ||
+        !pad_rm_default_is_shape_free(operation_attributes, tensor_args)) {
+        return ttsl::hash::hash_objects_with_default_seed(
+            ttsl::hash::type_hash<PadDeviceOperation>, operation_attributes, tensor_args);
+    }
+    using ttnn::operations::common::hash_spec_row_width;
+    const auto& input = tensor_args.input;
+    const auto& output_padded_shape = operation_attributes.output_padded_shape;
+    const uint32_t num_sticks = output_padded_shape[2] * output_padded_shape[1] * output_padded_shape[0];
+    const auto& sub_core_grids = operation_attributes.sub_core_grids;
+    const auto grid = input.device()->compute_with_storage_grid_size();
+    const uint32_t num_grid_cores = sub_core_grids.has_value() ? sub_core_grids->num_cores() : grid.x * grid.y;
+    const uint32_t sticks_key = num_sticks > num_grid_cores ? 0 : num_sticks;
+    const auto& output = tensor_args.preallocated_output;
+    return tt::tt_metal::operation::hash_operation<PadDeviceOperation>(
+        factory.index(),
+        hash_spec_row_width(input),
+        output.has_value() ? hash_spec_row_width(*output) : ttsl::hash::hash_objects_with_default_seed(false),
+        output_padded_shape.rank(),
+        output_padded_shape[-1],
+        operation_attributes.input_tensor_start[-1],
+        operation_attributes.pad_value,
+        operation_attributes.output_mem_config,
+        sub_core_grids,
+        sticks_key);
 }
 
 PadDeviceOperation::program_factory_t PadDeviceOperation::select_program_factory(
