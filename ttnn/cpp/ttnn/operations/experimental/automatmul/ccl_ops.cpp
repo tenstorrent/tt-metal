@@ -1272,8 +1272,11 @@ Tensor matmul_reduce_scatter(
         throw std::invalid_argument("automatmul matmul_reduce_scatter: the " + *path_in +
                                     " path serves bf16 x and output, DRAM interleaved, a prepared weight and no bias");
     }
-    const std::optional<std::string> path = plain ? path_in : std::optional<std::string>("split");
-    if (!plain) {
+    // GCL4 (C1): a priced call with x not in DRAM interleaved takes the split path, whose matmul reads L1 / sharded x
+    // as it is (the fused programs read DRAM pages and copy x there first, FIX-1; a forced fused path still does)
+    const std::optional<std::string> path =
+        plain && (path_in || x_is_dram(x)) ? path_in : std::optional<std::string>("split");
+    if (!plain || (!path_in && !x_is_dram(x))) {
         // split: automatmul's matmul (through matmul_io), then tt-metal's RS. GCL4: the partials in the output's dtype
         // (C5: bf8_b / bf4_b reduced as tt-metal's fused RS ops reduce them, no typecast after), the output written in
         // its placement (C6) and into the persistent output (C7) by the RS itself
