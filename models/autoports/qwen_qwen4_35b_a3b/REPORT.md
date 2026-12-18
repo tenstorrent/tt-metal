@@ -54,3 +54,15 @@
   Remaining gaps (largest first): GDN core compute 25 µs conv/norm/gates + 20–24 µs per user + 10 µs out-norm (fp32
   per-head on one core; plan: conv+gates on projection cores, state split by v-column over 4 cores); DRAM ≈370 GB/s
   with ~110 readers vs ~480 with ~32 bank-adjacent readers; hub_down 18 µs; projection FPU at HiFi4.
+- 08:40–09:25 GDN core: compute-side stamps (UNPACK thread wall clock into cb_ts) show per head: conv ≈34k ticks,
+  qk_norm 6–10k, gates 4k, per user 26k (state update 11k of it), out-norm 8k. Conv+silu moved to the projection
+  cores (≈1.4 channel tiles each, they also write the conv state back): GDN core now 48k ticks at B=1; half layer
+  ≈209k ticks ≈155 µs (chip 0) vs 240k before. Expected −34k, measured −31k. B=32 still ≈1.07M ticks (per-user loop).
+- Roofline (tools/roofline.py, uniform routing): resident weights 18.6 GB/chip; decode floor B=1: 4.09 / 4.13 /
+  5.40 ms at 4K / 32K / 1M; B=32: 29.6 / 30.8 / 71.4 ms. At B=1 32K: HC mixes 0.75 ms (replicated on both chips —
+  splitting them halves that), GDN proj+out 1.05, routed experts 1.04, LM head 0.53, router+shared 0.22,
+  QSA proj+out 0.31. Target 0.4 util = 10.3 ms/step.
+- PLE (layer 1) needs the n-gram embedding rows of the token just sampled; the table (41 GB) stays on host. v1: host
+  computes ids and gathers rows between steps (breaks pure token-in/token-out tracing; costs a host round trip per
+  step). Planned: overlap the gather with layer 0 via a second command queue. Moving the table to device (bfp8 ≈22 GB)
+  would not leave room for the 1M context.
