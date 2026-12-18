@@ -76,6 +76,10 @@ inline void reader(
     const uint32_t tail = schedule[129];
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta.get_write_ptr())[1] = tail;
 #endif
+#ifdef INK_MOE_SINGLE
+    // Words 2..33 hold the factors for up to 16 waves.
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta.get_write_ptr())[34] = schedule[130];
+#endif
     meta.push_back(1);
     for (uint32_t wave = 0; wave < waves; ++wave) {
         const auto slots = schedule + 1 + wave * 8;

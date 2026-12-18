@@ -45,7 +45,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 18:26 | Third direct launcher | 0.14 | 0.10 | 6eb81381f06 selects dual reads and distributed routing on X and XA through 1024 rows and retains the second setting on larger X and XA prompts. |
 | 18:28 | Remove unsuccessful experiments | 0.06 | 0.03 | Preserved the active preprocessed C++ across 60 file and macro combinations. Compared all 200 launcher descriptor configurations on the CPU and retained all accuracy assertions. |
 | 18:35 | Overlap individual activation sends with late workers | 0.18 | 0.13 | e316d0c9203 matched the original scaled XA variant in all 40 cases, including routes and live output bits. The direct multicast variant was much slower. Removed it after recording the timings below. |
-| 18:43 | Publish a prefix of ordered activations | 0.22 | Pending | Compare a prefix of five or six experts to the same baseline after the server validation window. |
+| 18:43 | Publish a prefix of ordered activations | 0.22 | 0.12 | 1c405430679 supports prefixes of five, six and five plus one. 96 host transfer simulations passed. Pending a device window. |
+| 18:53 | Precise SiTU softcap | 0.25 | 0.14 | Native compile and CPU error attribution below. Pending a device window. |
 
 ### Device results on 8f3296e606b
 
@@ -181,3 +182,20 @@ The B1 INK_MOE_PUSH option with INK_MOE_EARLY permutes the physical assignment o
 
 
 A timing model for b808f17174 assumes a 1.25 µs schedule improvement, 1.1 µs for each barrier and a 7.2 µs cost to send or receive all 72 active stripes. It scales receive time by the number of stripes and estimates the arrival of each of eight groups of down weights by uniform interpolation between the first request and final delivery. The estimated per-token savings are 0.38 ms with five early experts and 0.44 ms with six. Raising the send cost to 9 µs reduces the latter to 0.38 ms. These are predictions before device testing.
+
+
+### Precise SiTU softcap
+
+Enable INK_MOE_SITU in decode and pass precise_situ=True to prefill program or launch. Both default to the existing activation. A second decode-only option INK_MOE_SINGLE visits only the first pair of rows on B1. The sigmoid already uses the FP32 exponential and two reciprocal corrections. Replace the two stock Sollya softcaps with the controller's rational approximation to tanh. The positive denominator allows the native SFPU reciprocal estimate and two Newton corrections. Sign clearing after each product preserves the rounding point. With a low input or activation term only the top two faces carry live rows.
+
+The CPU probe tt.moe.situ compares tanh on a signed logarithmic sweep from 1e-20 to 0.1, a dense sweep from −40 to 40 and the eight saved positions in each of five visits. It holds the gate, up and route values at their saved FP32 values. It uses the actual W2 weights with two BF16 terms for the routed activation. The reciprocal seed is a BF16-rounded reciprocal, so these CPU values are estimates of the approximation error. Maximum relative error on the sweeps was 2.96e-7 and 3.59e-7. A separate CPU check of the stored W13 values at all 48 visits gave median activation relative error 1.71e-7 with the rational approximation and 7.97e-4 with the stock polynomial.
+
+| Visit | Stock activation rel | Precision activation rel | Stock output rel | Precision output rel |
+|---:|---:|---:|---:|---:|
+| 0 | 0.0006145 | 1.76e-7 | 0.0004528 | 1.75e-6 |
+| 5 | 0.0010024 | 1.54e-7 | 0.0008483 | 1.91e-6 |
+| 18 | 0.0007479 | 1.81e-7 | 0.0006786 | 1.94e-6 |
+| 23 | 0.0009052 | 1.81e-7 | 0.0008561 | 2.03e-6 |
+| 47 | 0.0008038 | 1.83e-7 | 0.0006409 | 1.84e-6 |
+
+Offline TRISC1 compilation of the XA decoder, XA grouped prefill and S grouped prefill emitted identical inner function bytes. Each vector iteration uses two SFPU destination loads and one store, with no spills. After expanding the replayed instructions, the loop executes roughly 144 instructions per 32 lanes, versus 97 in stock SiTU. XA needs 16 iterations versus 32 in the original, approximately 2304 versus 3104 instructions excluding setup. The single-token version takes about 310 instructions across both live faces. These counts are static estimates, not cycle measurements. Descriptor comparisons on the CPU checked 200 default cases and 200 enabled cases, with the SiTU flag the sole difference.

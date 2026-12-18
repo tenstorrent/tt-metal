@@ -52,7 +52,7 @@ def phase_times(timing, flags):
     )
 
 
-def check(mesh, root, ckpt, visit, modes, variants):
+def check(mesh, root, ckpt, visit, modes, variants, precise_situ=False):
     g = torch.load(root / f"layer_{visit:02d}.pt", weights_only=True)
     packed, factors = scaled_pack(ckpt, VISITS[visit])
     router, bias = packed[0][:2]
@@ -84,6 +84,8 @@ def check(mesh, root, ckpt, visit, modes, variants):
             baseline = None
             for version in variants:
                 flags = () if version == "base" else tuple(version.split("+"))
+                if precise_situ:
+                    flags = (*flags, "SITU")
                 print("visit", visit, "mode", mode, "rows", rows, "version", version, flush=True)
                 desc = program(
                     tensors, rows, 3, early=len(variants) > 1, precision=mode.replace("S", ""), diagnostic=flags
@@ -124,6 +126,7 @@ def check(mesh, root, ckpt, visit, modes, variants):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--visits", nargs="+", type=int, default=[0, 5, 18, 23, 47])
+    ap.add_argument("--precise-situ", action="store_true")
     ap.add_argument("--modes", nargs="+", choices=["S", "A", "X", "XA"], default=["S", "A", "X", "XA"])
     ap.add_argument(
         "--compare",
@@ -137,7 +140,9 @@ def main():
         modifiers = flags & {"SIX", "SPLIT"}
         if modifiers and ("PUSH" not in flags or len(modifiers) > 1):
             ap.error("SIX and SPLIT each require PUSH and are mutually exclusive")
-        if flags - {"PUSH", "SIX", "SPLIT", "ROUTE", "BLOCK"}:
+        if "SINGLE" in flags and not args.precise_situ:
+            ap.error("SINGLE requires --precise-situ")
+        if flags - {"PUSH", "SIX", "SPLIT", "ROUTE", "BLOCK", "SINGLE"}:
             ap.error(f"Unknown diagnostic {version}")
     root = Path(os.environ["TT_METAL_HOME"])
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/micro_fp32"
@@ -150,7 +155,7 @@ def main():
     try:
         validate_grid(mesh, root)
         for visit in args.visits:
-            check(mesh, golden, ckpt, visit, args.modes, ["base", *args.compare])
+            check(mesh, golden, ckpt, visit, args.modes, ["base", *args.compare], args.precise_situ)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

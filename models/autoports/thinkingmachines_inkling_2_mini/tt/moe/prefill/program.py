@@ -25,6 +25,7 @@ def program(
     spread=False,
     exchange="full",
     parallel=False,
+    precise_situ=False,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -43,6 +44,8 @@ def program(
             raise ValueError("Expected packed [32,32] FP32 tiled outer factors")
     coords, cores = workers(72)
     flags = [("INK_MOE_OUTER", "1")] if scaled else []
+    if precise_situ:
+        flags.append(("INK_MOE_SITU", "1"))
     split = low_x is not None or low_a
     if split and not (scaled and exact):
         raise ValueError("Low terms require scaled expert weights and exact accumulation")
@@ -154,11 +157,12 @@ def program(
     )
 
 
-def launch(x, weights, out, rows, *, exact=False, low_x=None, low_a=False, fast=False):
+def launch(x, weights, out, rows, *, exact=False, low_x=None, low_a=False, fast=False, precise_situ=False):
     """All fast modes preserve ordered FP32 sums.
 
     Mode 2 adds column relays and parallel assignments. Mode 3 also
     distributes low-term routing and uses both NoCs through 1024 rows.
+    Set precise_situ when the decoder was built with INK_MOE_SITU.
     """
     options = {}
     if fast and len(weights) == 5:
@@ -170,7 +174,9 @@ def launch(x, weights, out, rows, *, exact=False, low_x=None, low_a=False, fast=
             options.update(exchange="columns", parallel=True, share=low_x is not None or rows >= 512)
         if fast == 3 and low_x is not None and rows <= 1024:
             options.update(dual=True, spread=True)
-    desc = program(x, weights, out, rows, exact=exact or bool(fast), low_x=low_x, low_a=low_a, **options)
+    desc = program(
+        x, weights, out, rows, exact=exact or bool(fast), low_x=low_x, low_a=low_a, precise_situ=precise_situ, **options
+    )
     extra = [] if low_x is None else [low_x]
     ttnn.generic_op([x, *weights, *extra, out], desc)
     return out

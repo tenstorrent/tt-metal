@@ -1,0 +1,83 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "api/compute/situ_glu.h"
+
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+inline void ink_situ_init() {
+    math::reset_counters(p_setrwc::SET_ABD_F);
+    // The sigmoid uses only literals. Program the three upper-order
+    // coefficients once, reused on both halves of every face.
+    sfpi::vConstFloatPrgm0 = 1.4097247624454587e-08f;
+    sfpi::vConstFloatPrgm1 = 2.1120236577313374e-05f;
+    sfpi::vConstFloatPrgm2 = 8.072834938007485e-07f;
+}
+
+// Use the same rational approximation as the controller. The denominator
+// is positive and bounded, so two corrections to the hardware reciprocal
+// suffice without any special handling of zero or infinity.
+sfpi_inline sfpi::vFloat ink_tanh(sfpi::vFloat x) {
+    sfpi::vFloat u = sfpi::min(sfpi::setsgn(x, 0), 8.5f);
+    sfpi::vFloat t = u * u;
+    sfpi::vFloat p = t * sfpi::vConstFloatPrgm0 + sfpi::vConstFloatPrgm1;
+    sfpi::vFloat q = t * sfpi::vConstFloatPrgm2 + 0.0003335561452293039f;
+    p = t * p + 0.0035257419973683236f;
+    q = t * q + 0.025990844821325593f;
+    p = t * p + 0.13406141983129874f;
+    q = t * q + 0.46739453362641f;
+    p = t * p + 0.9999999455052736f;
+    q = t * q + 1.f;
+    p = u * p;
+    sfpi::vFloat r = sfpi::approx_recip(q);
+#pragma GCC unroll 2
+    for (unsigned i = 0; i < 2; ++i) {
+        sfpi::vFloat product = sfpi::setsgn(r * q, 0);
+        r = r * (2.f - product);
+    }
+    return sfpi::copysgn(sfpi::min(p * r, 1.f), x);
+}
+
+// Keep the same SFPU sequence in the decoder and grouped prefill even
+// when the two surrounding kernels have very different register pressure.
+template <int N>
+__attribute__((noinline)) void ink_situ(unsigned, unsigned, unsigned) {
+    // Gate and up are adjacent FP32 destination tiles. Both consumers
+    // use tiles 0 and 1 with the output overwriting the gate.
+    for (int i = 0; i < N; ++i) {
+        sfpi::vFloat g = sfpi::dst_reg[0];
+        sfpi::vFloat sig = _situ_glu_sigmoid_<true>(g);
+        sfpi::vFloat a = 4.f * ink_tanh(g * 0.25f) * sig;
+        sfpi::vFloat u = sfpi::dst_reg[32];
+        sfpi::dst_reg[0] = a * (25.f * ink_tanh(u * 0.04f));
+        sfpi::dst_reg++;
+    }
+    if constexpr (N == 1) {
+        // Advance an entire face even when only its first row is live.
+#pragma GCC unroll 7
+        for (int i = 1; i < 8; ++i) {
+            sfpi::dst_reg++;
+        }
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+
+namespace ckernel {
+inline void ink_situ_tile([[maybe_unused]] bool single = false) {
+    MATH((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::ink_situ_init)));
+#ifdef INK_MOE_SINGLE
+    if (single) {
+        MATH((SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, ink_situ, (1), 0, 1, 0, VectorMode::R)));
+        return;
+    }
+#endif
+#if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A)
+    [[maybe_unused]] constexpr auto mode = VectorMode::R;
+#else
+    [[maybe_unused]] constexpr auto mode = VectorMode::RC;
+#endif
+    MATH((SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, ink_situ, (8), 0, 1, 0, mode)));
+}
+}  // namespace ckernel

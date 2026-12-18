@@ -127,8 +127,13 @@ void kernel_main() {
         mul_unary_tile(0, gate_factor);
         mul_unary_tile(1, gate_factor);
 #endif
+#ifdef INK_MOE_SITU
+        static_assert(input_tiles == 1);
+        ink_situ_tile();
+#else
         situ_glu_tile_init();
         situ_glu_tile(0, input_tiles, 0);
+#endif
         load_scalar_tile<45>(2);
         mul_binary_tile_init();
         mul_binary_tile(0, 2, 0);

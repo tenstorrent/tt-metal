@@ -245,7 +245,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
 #else
         const uint32_t bytes = 1024 + count * 128;
 #endif
-#ifdef INK_MOE_PUSH
+#if defined(INK_MOE_PUSH) || defined(INK_MOE_SINGLE)
         schedule[130] = rows;
 #endif
         auto broadcast = [&](uint32_t left, uint32_t right, uint32_t peers) {

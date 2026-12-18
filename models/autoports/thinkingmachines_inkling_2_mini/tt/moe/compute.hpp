@@ -8,6 +8,9 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/situ_glu.h"
+#ifdef INK_MOE_SITU
+#include "situ.hpp"
+#endif
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
 #ifdef INK_MOE_OUTER
@@ -106,6 +109,14 @@ inline void compute(uint32_t worker) {
     }
     count.wait_front(1);
     const uint32_t waves = count.read_tile_value<uint32_t>(0, 0);
+#ifdef INK_MOE_SINGLE
+#ifndef INK_MOE_SITU
+#error "INK_MOE_SINGLE requires INK_MOE_SITU"
+#endif
+    const bool single = count.read_tile_value<uint32_t>(0, 34) == 1;
+#elif defined(INK_MOE_SITU)
+    constexpr bool single = false;
+#endif
 #ifdef INK_MOE_TRIM
     const uint32_t tail = count.read_tile_value<uint32_t>(0, 1);
 #endif
@@ -136,8 +147,12 @@ inline void compute(uint32_t worker) {
             mul_unary_tile(1, gate_factor);
 #endif
             // Uses 4*tanh(g/4) * sigmoid(g) * 25*tanh(u/25).
+#ifdef INK_MOE_SITU
+            ink_situ_tile(single);
+#else
             situ_glu_tile_init();
             situ_glu_tile(0, 1, 0);
+#endif
             load_scalar_tile<45>(2);
             mul_binary_tile_init();
             mul_binary_tile(0, 2, 0);
