@@ -69,6 +69,10 @@ static_assert(pv_block_h * pv_block_w <= sm_block_size, "PV block must fit DST")
 static_assert(
     vWt % block_size == 0U && block_size < sm_block_size, "element-wise block must leave the factor slot free");
 
+// The accumulator rescale holds rescale_block (= block_size) tiles and alpha; where a slot is left over, the same pass
+// rescales the running sum too (matmul_qk_by_v), and the separate sum pass is not run.
+constexpr bool kRescaleSumInPv = block_size + 2U <= sm_block_size;
+
 // Per-row state passes (max, alpha, sums, finalize) batch up to a DST's worth of rows into one pass.
 constexpr uint32_t kRowsPerPass = sm_block_size;
 constexpr uint32_t rows_in_pass(uint32_t row0, uint32_t per_pass) {
@@ -367,8 +371,16 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
         cb_push_back(cb_attention_weights, score_tiles);
         cb_push_back(alias_cb_cur_sum_exp, rows);
 
-        // (4) O = P @ V, then O_prev * alpha accumulated onto it in L1
-        matmul_qk_by_v<Sk_chunk_t, rows>(
+        // (4) O = P @ V, then O_prev * alpha accumulated onto it in L1; (5) sum = sum_prev * alpha + sum_step, the
+        //     product added onto sum_step in L1, in (4)'s rescale passes or in a pass of its own. The sum is rewritten
+        //     in place: the CB holds exactly rows tiles, so pop + reserve lands on the same slots.
+        if (!first_step) {
+            cb_wait_front(alias_cb_prev_sum_exp, rows);
+            cb_wait_front(alias_cb_cur_sum_exp, rows);
+            cb_pop_front(alias_cb_cur_sum_exp, rows);
+            cb_reserve_back(alias_cb_cur_sum_exp, rows);
+        }
+        matmul_qk_by_v<Sk_chunk_t, rows, kRescaleSumInPv>(
             vWt,
             pv_block_h,
             pv_block_w,
@@ -378,25 +390,23 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
             alias_cb_prev_mm_out,
             cb_exp_max_diff,
             alias_cb_cur_mm_out,
+            alias_cb_prev_sum_exp,
+            alias_cb_cur_sum_exp,
             /* rescale */ !first_step);
 
         cb_pop_front(cb_attention_weights, score_tiles);
         cb_pop_front(cb_value, v_tiles);
 
-        // (5) sum = sum_prev * alpha + sum_step, the product added onto sum_step in L1 (CB holds exactly rows
-        //     tiles, pop + reserve lands on the same slots)
         if (!first_step) {
-            cb_wait_front(alias_cb_prev_sum_exp, rows);
-            cb_wait_front(alias_cb_cur_sum_exp, rows);
-            cb_pop_front(alias_cb_cur_sum_exp, rows);
-            cb_reserve_back(alias_cb_cur_sum_exp, rows);
-            for (uint32_t r0 = 0; r0 < rows; r0 += kRowsPerPass / 2U) {
-                update_cur_exp_sums_inplace(
-                    alias_cb_prev_sum_exp,
-                    alias_cb_cur_sum_exp,
-                    cb_exp_max_diff,
-                    r0,
-                    rows_in_pass(r0, kRowsPerPass / 2U));
+            if constexpr (!kRescaleSumInPv) {
+                for (uint32_t r0 = 0; r0 < rows; r0 += kRowsPerPass / 2U) {
+                    update_cur_exp_sums_inplace(
+                        alias_cb_prev_sum_exp,
+                        alias_cb_cur_sum_exp,
+                        cb_exp_max_diff,
+                        r0,
+                        rows_in_pass(r0, kRowsPerPass / 2U));
+                }
             }
             cb_push_back(alias_cb_cur_sum_exp, rows);
             cb_pop_front(alias_cb_prev_sum_exp, rows);

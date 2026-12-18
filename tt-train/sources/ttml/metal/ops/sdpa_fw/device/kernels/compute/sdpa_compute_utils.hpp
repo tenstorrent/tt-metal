@@ -182,7 +182,10 @@ void apply_exp_inplace_and_find_exp_sum(uint32_t cb_attention_weights, uint32_t 
 // the previous accumulator loaded at full fp32 (UnpackToDestFp32), its row's alpha broadcast through SrcB into
 // the spare slot rescale_block, and the product formed on the SFPU. The packs of the two loops go through the
 // same packer in order, so the accumulate always finds the matmul result in L1.
-template <uint32_t Sk_chunk_t, uint32_t rows>
+// With `rescale_sum`, the first pass of each row also forms prev_sum[r] * alpha[r] in slot rescale_block + 1 and
+// adds it onto cur_sum[r] the same way (update_cur_exp_sums_inplace's work, same bits); the caller has waited on both
+// sum CBs and popped and re-reserved cb_cur_sum_exp, so the pack lands on the tiles this step's exp wrote.
+template <uint32_t Sk_chunk_t, uint32_t rows, bool rescale_sum>
 void matmul_qk_by_v(
     uint32_t Wt,
     uint32_t block_h,
@@ -193,6 +196,8 @@ void matmul_qk_by_v(
     uint32_t cb_prev_mm_out,
     uint32_t cb_exp_max_diff,
     uint32_t cb_cur_mm_out,
+    uint32_t cb_prev_sum_exp,
+    uint32_t cb_cur_sum_exp,
     bool rescale) {
     cb_wait_front(cb_attention_weights, rows * Sk_chunk_t);
     cb_wait_front(cb_value, Sk_chunk_t * Wt);
@@ -238,11 +243,13 @@ void matmul_qk_by_v(
     if (rescale) {
         cb_wait_front(cb_prev_mm_out, rows * Wt);
         cb_wait_front(cb_exp_max_diff, rows);
-        // SrcA: the accumulator; SrcB: alpha.
+        // SrcA: the accumulator (and the sums, the same FP32 UnpackToDestFp32 CBs); SrcB: alpha.
         reconfig_data_format(cb_prev_mm_out, cb_exp_max_diff);
         pack_reconfig_l1_acc(1);
+        const uint32_t sum_slot = rescale_block + 1U;
         for (uint32_t r = 0; r < rows; ++r) {
             for (uint32_t col0 = 0; col0 < Wt; col0 += rescale_block) {
+                const bool with_sum = rescale_sum && col0 == 0U;
                 tile_regs_acquire();
                 // DST[j] = O_prev[r][col0 + j] * alpha[r]; the copy and the broadcast reprogram the same
                 // unpacker MOP, so each pass sets both up again.
@@ -250,16 +257,27 @@ void matmul_qk_by_v(
                 for (uint32_t j = 0; j < rescale_block; ++j) {
                     copy_tile(cb_prev_mm_out, r * Wt + col0 + j, j);
                 }
+                if (with_sum) {  // the accumulator's copy_init serves: same format and unpack mode
+                    copy_tile(cb_prev_sum_exp, r, sum_slot);
+                }
                 unary_bcast_init<BroadcastType::COL>(cb_exp_max_diff);
                 unary_bcast<BroadcastType::COL>(cb_exp_max_diff, r, rescale_block);
                 mul_binary_tile_init();
                 for (uint32_t j = 0; j < rescale_block; ++j) {
                     mul_binary_tile(j, rescale_block, j);
                 }
+                if (with_sum) {
+                    mul_binary_tile(sum_slot, rescale_block, sum_slot);
+                }
                 tile_regs_commit();
                 tile_regs_wait();
                 for (uint32_t j = 0; j < rescale_block; ++j) {
                     pack_tile</* out_of_order */ true>(j, cb_cur_mm_out, /* offset */ r * Wt + col0 + j);
+                }
+                if (with_sum) {
+                    pack_to(cb_cur_sum_exp);
+                    pack_tile</* out_of_order */ true>(sum_slot, cb_cur_sum_exp, /* offset */ r);
+                    pack_to(cb_cur_mm_out);
                 }
                 tile_regs_release();
             }
@@ -297,7 +315,8 @@ void update_exp_max_diffs(
 // cur_sum[row] += prev_sum[row] * exp_max_diff[row] for rows [row0, row0 + n), in FP32: the product is formed on the
 // SFPU and added onto cur_sum in L1 by the packer (L1-accumulate), as matmul_qk_by_v adds O_prev * alpha onto O. The
 // sum CBs are UnpackToDestFp32, so the sums reach DST exactly, and the factor is column-broadcast through SrcB as in
-// matmul_qk_by_v. Two DST slots per row (sum, factor), so n <= 2.
+// matmul_qk_by_v. Two DST slots per row (sum, factor), so n <= 2. Used where matmul_qk_by_v's rescale pass has no
+// slot left for the sum (rescale_block 3).
 void update_cur_exp_sums_inplace(
     uint32_t cb_prev_sum_exp, uint32_t cb_cur_sum_exp, uint32_t cb_exp_max_diff, uint32_t row0, uint32_t n) {
     tile_regs_acquire();
