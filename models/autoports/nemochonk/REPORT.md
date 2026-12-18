@@ -1,4 +1,4 @@
-Current item: Qualify a B16 BF16 conversation pool with 32 recurrent snapshots | Started 2026-12-18T21:06:22Z | Next: Measure dual expert accuracy and DRAM headroom | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Isolate agent KL regression with split experts | Started 2026-12-18T21:08:56Z | Next: Select passing shared-expert and GDP precision and confirm all four gates | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1146,3 +1146,5 @@ Concurrent flow-control and paired matmul changes for million-token prompt atten
 21:07 UTC. Fixed conversation pool development 0.024 h including CPU capacity, minimum-free and fragmentation boundary tests. 214+7 checks passed. Warm/cold turn replay should restore 369152 prompt tokens in 160 calls. Added a concurrent CPU projection of SWE100 pressure and latency with the new pool, estimate 0.55 h.
 
 1797627840 at 2c62ee5e9e ran in 0.041 h, all eight BF16-expanded proxies exact at P811008. Adding both striping and load balancing to binned pilot (1797622852) reduced host time 26.538→20.625 µs/query, index 20.921→15.291, shared stream 16.668→11.083. Native BF16 prompt integration pending.
+
+21:09 UTC. **Reject** the proposed split weights plus both shadow V and protected shared W1 in 1797627990 at 793d5b20e9. Device run 0.0345 h. All 1920 saved logit rows read back and rescored. Mean KL/p95/top-1 short .001624/.004750/98.76%, suffix .001493/.004284/99.44%, long .002106/.004664/98.34%, agent .002636/.011472/99.22%. Fails the 0.010000 agent p95 limit. Earlier scheduled trials at this precision are diagnostics only. Retain passing references 1797616852 for standard and 1797621161 for 1M. Isolate shared W1 and GDP independently at the same B16 geometry and check the full BF16 projection control there. Estimated 0.10 h CPU + 0.11 h device, restoring 24 shared matrices costs 138 µs/step at peak, restoring all GDP V-protected projections costs ~626 µs. Require the same bounds on all four cases.
