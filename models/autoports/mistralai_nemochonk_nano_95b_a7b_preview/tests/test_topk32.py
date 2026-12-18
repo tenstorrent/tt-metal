@@ -106,7 +106,7 @@ def main():
                 ttnn.deallocate(b)
             return f
 
-        print(f"TIME top-32 per chip: stock {timed(mesh, run(stock)):8.1f} us  fused {timed(mesh, run(topk)):8.1f} us",
+        print(f"TIME top-32 per chip: stock {timed(mesh, run(stock)):8.1f} us  fused {timed(mesh, run(lambda: topk(x))):8.1f} us",
               flush=True)
 
         h = Harness(mesh, cand=32)
