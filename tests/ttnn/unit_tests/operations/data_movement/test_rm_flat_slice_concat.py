@@ -2,10 +2,10 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# These tests cover row-major slices and concats with runtime_rows whose output pages are a range of
-# the input's pages, or the inputs' pages one after the other: every dim before the sliced or
-# concatenated one is 1. Such as the frames of a [1, T, H, W, C] video along T. They are exact
-# against torch, and one program serves every shape of one row width.
+# Tests for row-major slices and concats with runtime_rows, such as the frames of a [1, T, H, W, C]
+# video along T. Each output page of the concats is an input page, one input after the other, and
+# each output page of the slices is an input page or an aligned part of one. The outputs must match
+# torch exactly, and one program must serve every shape with the same row width.
 
 import pytest
 import torch
@@ -94,8 +94,7 @@ def test_rm_flat_slice_inner_dim(device):
 
 
 def test_rm_slice_not_flat_is_exact(device):
-    """A slice that cuts a dim after the first cut one takes the regular path, also with
-    runtime_rows."""
+    """A slice that cuts two dims before the last matches torch exactly with runtime_rows."""
     torch.manual_seed(0)
     x = torch.randn(1, 4, 6, 8, 64, dtype=torch.bfloat16)
     out = ttnn.slice(_to_device(device, x, ttnn.bfloat16), [0, 1, 2, 0, 0], [1, 3, 5, 8, 64], runtime_rows=True)
@@ -148,3 +147,28 @@ def test_rm_slice_last_dim_with_leading_dims(device):
     x = torch.randn(2, 3, 5, 128, dtype=torch.bfloat16)
     out = ttnn.slice(_to_device(device, x, ttnn.bfloat16), [0, 0, 0, 64], [2, 3, 5, 128], runtime_rows=True)
     assert torch.equal(ttnn.to_torch(out), x[..., 64:])
+
+
+def test_rm_slice_strided_one_program(device):
+    """Slicing the odd rows and columns of [1, T, H, W, C] frames, as the Wan VAE encoder does after
+    a stride-2 conv, uses one program for every size and frame count and matches torch exactly."""
+    torch.manual_seed(0)
+    entries = []
+    for t, h, w in [(1, 30, 52), (4, 16, 40), (2, 38, 26)]:
+        x = torch.randn(1, t, h, w, 96, dtype=torch.bfloat16)
+        out = ttnn.slice(
+            _to_device(device, x, ttnn.bfloat16), [0, 0, 1, 1, 0], [1, t, h, w, 96], [1, 1, 2, 2, 1], runtime_rows=True
+        )
+        assert torch.equal(ttnn.to_torch(out), x[:, :, 1::2, 1::2, :]), f"{t}x{h}x{w}"
+        entries.append(device.num_program_cache_entries())
+    assert entries[1:] == entries[:1] * (len(entries) - 1), f"program cache entries after each shape: {entries}"
+
+
+def test_rm_slice_strided_mixed_bounds(device):
+    """Steps, starts and ends on several dims at once, with a channel range, read the correct pages."""
+    torch.manual_seed(0)
+    x = torch.randn(3, 7, 9, 128, dtype=torch.bfloat16)
+    out = ttnn.slice(
+        _to_device(device, x, ttnn.bfloat16), [1, 2, 0, 64], [3, 7, 9, 128], [1, 2, 3, 1], runtime_rows=True
+    )
+    assert torch.equal(ttnn.to_torch(out), x[1:3, 2:7:2, 0:9:3, 64:128])

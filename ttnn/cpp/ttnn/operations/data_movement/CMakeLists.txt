@@ -263,7 +263,7 @@ target_sources(
             slice/device/slice_device_operation.hpp
             slice/device/slice_device_operation_types.hpp
             slice/device/slice_program_factory_rm.hpp
-            slice/device/slice_program_factory_rm_flat.hpp
+            slice/device/slice_program_factory_rm_pages.hpp
             slice/device/slice_program_factory_rm_sharded.hpp
             slice/device/slice_program_factory_rm_stride.hpp
             slice/device/slice_program_factory_tile.hpp
