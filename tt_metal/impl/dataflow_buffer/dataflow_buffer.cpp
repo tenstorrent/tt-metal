@@ -910,8 +910,21 @@ size_t serialize_dfb_config_for_core(
                 entry.stride_size_precomp = dfb->config.entry_size >> kTRISCCbAddrShift;
                 entry.stride_size_tiles = 1u;
             } else {
-                entry.stride_size_precomp = (dfb->config.entry_size >> kTRISCCbAddrShift) * side_stride_entries;
-                entry.stride_size_tiles = dfb_narrow_field<uint8_t>(side_stride_entries, dfb->id, "stride_size_tiles");
+                // A TRISC with several counters on a STRIDED ring runs each op over them tile by tile (llk_io
+                // round-robin op). Its counters interleave, so its own entries are stride / num_tcs apart:
+                // serialize that step. Each counter still moves by jump (= stride).
+                uint32_t hart_stride_entries = side_stride_entries;
+                if (!producer_blocked && dfb->config.cap == ::dfb::AccessPattern::STRIDED && num_tcs > 1) {
+                    TT_FATAL(
+                        side_stride_entries % num_tcs == 0,
+                        "DFB {}: stride {} is not a multiple of the hart's {} tile counters",
+                        dfb->id,
+                        side_stride_entries,
+                        num_tcs);
+                    hart_stride_entries = side_stride_entries / num_tcs;
+                }
+                entry.stride_size_precomp = (dfb->config.entry_size >> kTRISCCbAddrShift) * hart_stride_entries;
+                entry.stride_size_tiles = dfb_narrow_field<uint8_t>(hart_stride_entries, dfb->id, "stride_size_tiles");
             }
 
             uint8_t flags = 0;

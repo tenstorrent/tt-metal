@@ -263,9 +263,13 @@ inline ExtentRecord expected_strided_extent(
     const uint32_t num_endpoint_threads = is_producer ? num_producers : num_consumers;
     const uint32_t ring_span_bytes =
         expected_strided_ring_span_bytes(entry_size, layout.ring_bytes, layout.num_tcs_on_risc, num_endpoint_threads);
+    // The consumer here is a compute thread. Its stride is its own entry step: the ring stride
+    // divided by its tile counters (they interleave). The producer is a DM thread (ring stride).
+    const uint32_t stride_in_entries =
+        is_producer ? layout.stride_in_entries : layout.stride_in_entries / layout.num_tcs_on_risc;
     return ExtentRecord{
         entry_size,
-        entry_size * layout.stride_in_entries,
+        entry_size * stride_in_entries,
         num_entries,
         total_bytes,
         layout.capacity,
