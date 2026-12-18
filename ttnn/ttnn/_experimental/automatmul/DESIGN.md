@@ -12374,9 +12374,11 @@ scratchpad/gcb/scripts_gcb, jobs scratchpad/gcb/jobs.txt).
   its worker-sender global CB; mcast_in0 + global_cb needs a DRAM sender, which tt-metal refuses) is served natively.
   F11 (non-empty `prefetcher_pipes`) is still refused. tt-metal has the transport on Blackhole (PrefetcherPipe: worker-
   and DRAM-sender pipes, ttnn.dram_prefetcher(prefetcher_pipes=...), the tensor prefetcher; its BH tests
-  test_prefetcher_worker_pipes*.py / test_prefetcher_BH_tensor_large.py); no model passes it. Its device check on QB2
-  (job 291771: tt-metal's own pipe tests) is pending. Serving it means a new consumer (the pipe's entry window,
-  prefetcher_pipe_in1_window.hpp), so it is a follow-up item (GCB-2), not part of this SHA.
+  test_prefetcher_worker_pipes*.py / test_prefetcher_BH_tensor_large.py); no model passes it. tt-metal is correct there
+  on BH: QB2 291771 (p01t01) ran its own pipe tests, test_prefetcher_worker_pipes_minimal 9 passed,
+  test_prefetcher_worker_pipes 25 passed, test_prefetcher_BH_tensor_large 175 passed (gather_in0 / mcast_in0 over
+  worker- and DRAM-sender pipes, traced replays). So automatmul must serve it natively. That needs a new consumer (the
+  pipe's entry window, prefetcher_pipe_in1_window.hpp), so it is follow-up GCB-2, not part of this SHA.
 - io: test_automatmul_io 610 passed, 2 skipped on QB2 (290141) and Galaxy (290777).
 
 
