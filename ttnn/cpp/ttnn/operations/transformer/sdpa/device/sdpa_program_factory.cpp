@@ -241,9 +241,9 @@ bool causal_chains_pay(uint32_t num_cores, uint32_t DHt, bool bf16_kv, bool fp32
     return num_cores >= 64 || (bf16_kv && !fp32_dest_acc_en && DHt >= 4 && num_cores >= 32);
 }
 
-// Opt-in switches for causal K/V prefix chains on chunked calls whose chunk start is known on the host
-// (chunk_start_idx; not the chunk_start_idx tensor). Read when the program is built and not part of the program hash,
-// so set them before the first call of a shape. Unset: chunked calls are built exactly as before (no chains).
+// Opt-in switches for causal K/V prefix chains on chunked calls with one chunk start (chunk_start_idx, or a [1]
+// chunk_start_idx tensor). Read when the program is built and not part of the program hash, so set them before the
+// first call of a shape. Unset: chunked calls are built exactly as before (no chains).
 const char* sdpa_env(const char* name) { return std::getenv(name); }
 // TTNN_SDPA_CHUNKED_KV_CHAINS=1: build the chains.
 bool chunked_kv_chains_enabled() {
@@ -1460,9 +1460,12 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     const bool lw_partial_active = (k_partial_col > 0);
     const uint32_t kv_retain =
         kv_retain_group(use_streaming_compute && !is_chunked && !use_mla, k_num_chunks, NQH, NKH, NVH);
-    // Causal chunked calls with a host-known chunk start take the causal prefix chains when opted in (see
-    // chunked_kv_chains_enabled); the reader then counts each Q chunk's K chunks from the chunk start.
-    const bool chunked_kv_chains = is_chunked_legacy && use_causal_kernel && chunked_kv_chains_enabled();
+    // Causal chunked calls of one chunk start take the causal prefix chains when opted in (see
+    // chunked_kv_chains_enabled); the reader counts each Q chunk's K chunks from the chunk start (a chunk_start_idx
+    // tensor is read on the device, so pair uniformity is checked at start 0: with a start that is a multiple of the K
+    // chunk both counts of a pair shift by the same amount; otherwise only the balance of the pairs differs).
+    const bool chunked_kv_chains = is_chunked && use_causal_kernel && chunked_kv_chains_enabled() &&
+                                   !(flexible_chunked && tensor_args.chunk_start_idx_tensor->logical_shape()[0] > 1);
     // 0: no K/V chains, 1: the non causal lock step chain, 2 and 3: causal prefix chains (see build_causal_chains).
     const bool block_float_kv =
         input_tensor_k.dtype() == DataType::BFLOAT8_B || input_tensor_k.dtype() == DataType::BFLOAT4_B;
@@ -1478,7 +1481,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         Sq_chunk_t,
         Sk_chunk_t,
         Skt,
-        chunked_kv_chains ? chunked_q_chunk_offset : 0u);
+        chunked_kv_chains && is_chunked_legacy ? chunked_q_chunk_offset : 0u);
     const bool kv_chains_possible = kv_chain_mode != 0;
     const bool remainder_on_last_cores = remainder_goes_to_last_cores(
         use_causal_kernel,
