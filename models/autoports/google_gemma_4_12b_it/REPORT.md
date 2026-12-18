@@ -1,4 +1,4 @@
-STATUS: current item: decode speed b16/b1 (LM top-64 on the pack thread, P1 after rope tiles), prefill 256-row matmul outputs in L1 | started at: 2026-12-18T18:45Z | next item: tau2 (all domains) + swe-short on the faster build after ~07:31Z | latest decode DRAM util @ b1/32K: 0.707
+STATUS: current item: long evals (tau2 telecom/airline/retail + swe-short) on snapshot e82e04903ad, with decode work in the working tree | started at: 2026-12-18T20:36Z | next item: decode KV-cache row write in P1 (replaces the two stock update programs), tested after the evals | latest decode DRAM util @ b1/32K: 0.707
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -57,43 +57,50 @@ Part by part (b=4, per layer, measured with the per-stage test; per step x48):
 
 ### 2. Prefill (served TTFT, cold, and generator; FPU utilization = FPU floor / measured)
 FPU floor: tile matmuls of the busiest chip x 32 cycles/tile (HiFi2) / (110 cores x 1.35 GHz), attention included.
-Commit 7ae833eb828 (PN + PQ + GeGLU; served prefill chunk 2048 tokens; `logs/bench_g14.log`). Generator timing:
-`tests/test_prefill.py timing` (4096-token chunks).
+Commit f328ed13f5a, served with the scheduler step 4096 tokens (`logs/bench_g16b.log`; prefill 1D matmul outputs in L1
+for chunks <= 256 rows). Generator timing: `tests/test_prefill.py timing` (4096-token chunks, commit 7ae833eb828;
+the 256-row traced chunk at 42edf7aa051). Previous column: 7ae833eb828 served with step 2048 (bench_g14).
 
-| prompt | served TTFT (cold) | generator | FPU floor s | FPU util (served / generator) | before PN/PQ/GeGLU (served) |
+| prompt | served TTFT (cold) | generator | FPU floor s | FPU util (served / generator) | 7ae833eb828 served (step 2048) |
 |---|---|---|---|---|---|
-| 128 | 60.1 ms (warm; incl. first token) | 52.1 ms traced 256-row chunk | 0.005 (weight read 12.4 ms dominates) | 0.21 vs the weight-read floor | 66.3 ms |
-| 2048 | 0.298 s | | 0.076 | 0.255 | 0.303 s |
-| 4096 | | 0.488 s | 0.155 | 0.317 | 0.552 s (generator) |
-| 8192 | 1.233 s | | 0.317 | 0.257 | 1.389 s |
-| 32768 | 5.927 s | 5.050 s | 1.443 | 0.243 / 0.286 | 6.547 s |
+| 128 | 57.4 ms (warm; incl. first token) | 49.2 ms traced 256-row chunk | 0.005 (weight read 12.4 ms dominates) | 0.22 vs the weight-read floor | 60.1 ms |
+| 2048 | 0.281 s | | 0.076 | 0.270 | 0.298 s |
+| 4096 | | 0.488 s | 0.155 | 0.317 | 0.552 s (generator, before PN/PQ/GeGLU) |
+| 8192 | 1.080 s | | 0.317 | 0.294 | 1.233 s |
+| 32768 | 5.316 s | 5.050 s | 1.443 | 0.271 / 0.286 | 5.927 s |
 | 262144 | not run (served max_model_len 65536, see limits) | | 24.5 | | |
 
-Served long prompts are slower than the generator by the served chunk size (2048 vs 4096 tokens: per-chunk costs
-paid twice as often).
+Per part at 4096 (`tests/test_prefill.py timing --lens 4096 --parts`, synchronized at part boundaries, 0.547 s):
+gate/up (GeGLU) 129 ms (FPU floor 76), down 54 (38), all-reduces 88 (2 per layer, 31.5 MB each at 41 GB/s over both
+Ethernet links: `tests/probe_ar.py`, 1 link 28.6 GB/s, no third link), norms + residual + head norms 86, sliding SDPA 50,
+qkv 43, o 27, head split 33, global SDPA 23, cache fill 10. 256-row traced chunk (49.2 ms, device profile
+`logs/prof_pf256`): matmuls ~19 ms (weight-read floor 11.3), all-reduces ~9 ms (~97 µs each, latency-bound),
+fused norm/rope programs 6 ms, SDPA 1.8 ms, ~10 ms between ~1000 programs.
+
 
 ### 3. Served speed (vLLM, `serving/bench_served.py`, async decode, device sampling, greedy, ignore_eos)
-Latest: commit 0c011a21318 (rope tiles per step, LM row-max filter; `logs/bench_g15.log`). Previous column: 7ae833eb828
-(prefill PN + PQ + GeGLU, bench_g14).
-| point | TTFT | ms/token after first | tok/s per user | tok/s total | previous TTFT / ms per token / tok/s total |
-|---|---|---|---|---|---|
-| 1 user, 128 in / 128 out, warm | 61.8 ms | 18.17 | 55.0 | 54.0 | 60.1 ms / 18.28 / 53.7 |
-| 4 users, 128/128 cold | 183 ms | 18.79 | 53.2 | 199.2 | 187 ms / 19.76 / 190.5 |
-| 16 users, 128/128 cold | 826 ms | 20.74 | 48.2 | 591.5 | 826 ms / 23.66 / 534.1 |
-| 1 user, 2048 in cold | 281 ms | 18.91 | 52.9 | | 298 ms |
-| 1 user, 8192 in cold | 1233 ms | 19.50 | 51.3 | | 1233 ms |
-| 1 user, 32768 in cold | 5921 ms | 20.00 | 50.0 | | 5927 ms |
+Latest: commit f328ed13f5a, served with the scheduler step 4096 tokens (now the default; `logs/bench_g16b.log`; P1
+peer norms, P4 NoC split, LM top-64 split, prefill L1 outputs). Columns: same build at the old step 2048
+(`logs/bench_g16.log`), and 0c011a21318 (`logs/bench_g15.log`).
+| point | TTFT | ms/token after first | tok/s per user | tok/s total | same build, step 2048: TTFT / ms per token / tok/s total | 0c011a21318 |
+|---|---|---|---|---|---|---|
+| 1 user, 128 in / 128 out, warm | 57.4 ms | 17.53 | 57.0 | 56.0 | 58.6 ms / 17.54 / 56.0 | 61.8 ms / 18.17 / 54.0 |
+| 4 users, 128/128 cold | 174 ms | 18.51 | 54.1 | 202.8 | 177 ms / 17.99 / 207.9 | 183 ms / 18.79 / 199.2 |
+| 16 users, 128/128 cold | 794 ms | 19.07 | 52.4 | 635.7 | 792 ms / 19.00 / 630.2 | 826 ms / 20.74 / 591.5 |
+| 1 user, 2048 in cold | 281 ms | 18.03 | 55.5 | | 284 ms | 281 ms |
+| 1 user, 8192 in cold | 1080 ms | 18.20 | 54.9 | | 1239 ms | 1233 ms |
+| 1 user, 32768 in cold | 5316 ms | 19.24 | 52.1 | | 5920 ms | 5921 ms |
 
 Before (commit 942454e4fe6, eager prefill): 128/128 TTFT 99.4 ms, 18.62 ms/token; 16x128 TTFT 1286 ms, 461.7 tok/s.
 
-128/128 at 1 user against its floors: decode floor at ~256 context 12.42 ms -> 0.684 of floor (18.17 ms); TTFT floor =
-weight read for a 128-token chunk (12.4 ms > FPU 5 ms) + one decode step 12.4 ms = 24.8 ms -> 0.40 of floor (61.8 ms).
+128/128 at 1 user against its floors: decode floor at ~256 context 12.42 ms -> 0.708 of floor (17.53 ms); TTFT floor =
+weight read for a 128-token chunk (12.4 ms > FPU 5 ms) + one decode step 12.4 ms = 24.8 ms -> 0.43 of floor (57.4 ms).
 **Tier (tt-inference-server convention): COMPLETE.** Ceiling step = 11.92 B parameters x 2 B / (2 chips x 560 GB/s)
-= 21.3 ms: decode ceiling 47.0 tok/s, TTFT ceiling 42.6 ms. Decode 55.0 tok/s = 117% of ceiling (COMPLETE bar >= 50%);
-TTFT 61.8 ms = 1.45x ceiling (COMPLETE bar <= 2x). The next tier has no published bar in this convention; TTFT is the
-weaker of the two (0.37 of its floor).
+= 21.3 ms: decode ceiling 47.0 tok/s, TTFT ceiling 42.6 ms. Decode 57.0 tok/s = 121% of ceiling (COMPLETE bar >= 50%);
+TTFT 57.4 ms = 1.35x ceiling (COMPLETE bar <= 2x). The next tier has no published bar in this convention; TTFT is the
+weaker of the two (0.43 of its floor).
 
-Served decode ms/token at 1 user (18.6-20.0) equals the generator's traced step: async decode leaves no host gap.
+Served decode ms/token at 1 user (17.5-19.2) equals the generator's traced step: async decode leaves no host gap.
 
 ### 4. Accuracy on the served path vs fp32 (KL nats, top-1)
 Generator, teacher-forced decode through the traced step (gpqa golden, 869 tokens, before the exact embedding scale):
@@ -139,7 +146,8 @@ Latest: commit 7ae833eb828 (prefill PN + PQ + GeGLU; `logs/served_acc_7ae833eb82
 | math 15-883 | 0.0030 | 0.0088 | 0.989 | 0.0008 / 0.0035 / 0.9950 |
 | long32k 32767-33022 | 0.0073 | 0.0399 | 0.969 | (all model-written) |
 
-Equal to or better than 0de775d7a00 everywhere except code's KL mean (0.0158 -> 0.0178, while its top-1 rose 0.966 ->
+Same table, to every printed digit, at 0c011a21318 and at 42edf7aa051 (decode kernels since then bit-identical; prefill
+L1 outputs bit-identical; `logs/v16_sa_bw8.log`). Equal to or better than 0de775d7a00 everywhere except code's KL mean (0.0158 -> 0.0178, while its top-1 rose 0.966 ->
 0.975 and model-written top-1 0.975 -> 0.985). Long positions stay within a point of short ones.
 
 Reading: model-written tokens (what the evals generate) are within the bound of ports with uncompressed weights (KL
@@ -210,6 +218,7 @@ measured -2.73 ms.
 | 21f631817fd (P2 + kernel-config ring +32 KB, worker_l1_size 1427552) | 22/22 passed (`serving/api_results/21f631817fd_*`) | same probe: concurrent-twice PASS, batched==solo PASS, long continuation (40060) == cold PASS, session reuse == cold FAIL at token 62 (29952 cached) | identical outcome to fcb423e4a87 (same cause, same open decision). Teacher-forced decode at this commit equals 0de775d7a00 (KL 0.0206 / 0.0452 / 0.9804) |
 | 7ae833eb828 (prefill PN + PQ + GeGLU; minimal_matmul rebuilt; suite run labelled 1cebef2a322, same model code) | 21/22 (`serving/api_results/1cebef2a322_*`): repetition_penalty=1.5 on natural_repetition failed its mean-of-5-seeds diversity rule (unique-word ratio 0.7527 -> 0.7487); class: the test asks more than the API promises (a mean over 5 fixed-seed draws at T=0.1; the suite's own note: this case passes 13/16 single seeds on this model). Seeded, so 3 reruns repeat it exactly (1234: 0.7568 -> 0.7363, 1: 0.7260 -> 0.7363, 2: 0.7671 -> 0.7792, 3: 0.7568 -> 0.7556, 4: 0.7568 -> 0.7363). Direct probe (`serving/penalty_probe.py`, the suite's metric, `logs/penalty_probe15.log`): 20 other seeds 0.7418 -> 0.7589, raised on 16/20 and in all four 5-seed groups, every reply changed; greedy 0.7123 -> 0.7614: the penalty works (applied by vLLM on the host) | concurrent-twice PASS, batched==solo PASS, session reuse == cold PASS (29952 cached), long continuation (40060) == cold PASS | session reuse now passes, but the <= 256-row 1D-matmul chunk difference still exists offline (test_prefill chunked, tiny chunks): this probe case matches by chance, the open decision stands |
 | 0c011a21318 (rope tiles per step in the embedding program, LM head row-max filter) | 21/22 (`serving/api_results/395accfe1e5_*`): the same repetition_penalty=1.5 natural_repetition failure with the same numbers (0.7527 -> 0.7487; fixed seeds, deterministic), classified as above (test asks more than the API promises; direct probe in the 7ae833eb828 row) | 4/4 PASS (concurrent-twice, batched == solo 10 users, session reuse == cold 29952 cached, 40060-token continuation == cold) | served accuracy identical to 7ae833eb828 on all five texts (`logs/served_acc_0c011a21318.json`); host_sampled_steps 3107/3107 in the SA test (penalties/logprobs path) |
+| f328ed13f5a (LM top-64 split, P1 peer norms, P4 NoC split, prefill 256-row matmul outputs in L1 with down in0 block 24) | 22/22 (`serving/api_results/f328ed13f5a_*`): the repetition_penalty=1.5 natural_repetition test passed this time; the prefill down-projection blocking of this build changes short-prompt numerics by ~1 bf16 ulp, which moves that sampled text (the decode kernels are bit-identical) | 4/4 PASS (same probe); again 4/4 with the scheduler step 4096 (`logs/probe_g16b.log`) | served accuracy: down in0 block 24 shifted the four short texts slightly (gpqa KL mean 0.0175 -> 0.0198, code model-written top-1 0.985 -> 0.978); with block 8 (`GEMMA4_PREFILL_DOWN_BW=8`, now the default, commit 42edf7aa051) and L1 outputs kept the five texts are identical to 7ae833eb828 to every printed digit (`logs/v16_sa_bw8.log`); GPQA-10 80% (8/10) in 458 s |
 
 Share of decode steps sampled on the host: device sampling covers temperature/top-k <= 64/top-p/seed. During the API
 test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens requests); during the speed benchmark
@@ -318,3 +327,9 @@ tt-inference-server test suite 560d03fc50f8.
 | P4 x1 / h multicasts split over both NoCs (a second gather kernel on the hub's idle NCRISC sends half on NOC0; expected -5 to -8 µs/layer from a ~24 GB/s single-NoC multicast) | 0.5 | 0.4 | kept: P4 254.8 -> 249.8 µs (B=16 standalone), outputs identical; step -0.17 to -0.21 ms at every size (b1/4K 18.14 -> 17.97, b16/4K 22.65 -> 22.46) |
 | bound for fusing the KV cache update into P1 (DM_ABLATE=upd, timing only) | 0.2 | 0.2 | at most -0.52 ms (b1) / -0.37 ms (b16); the cache is bfp8 (shared exponent per 16-value row) so a row write needs a read-modify-write of the tile as the stock op does, and the earlier fused write in P2 was slower at b16; not built |
 | P4 stamp profile at B=16 after the NoC split (`logs/p4_prof16.log`): O 12.5 µs after 6.4 µs of attention-row input, all-reduce fabric hop ~10 µs (5.6 µs latency + send), norm round trip 3.4, x1 gather + multicast 11.6, gate/up 114 (compute-bound at ~64 cycles per bfp8 weight tile, below the DRAM floor thanks to the ring prefetch), h exchange 10.5, down 52, all-reduce 2 + norm ~15 | 0.3 | 0.3 | remaining P4 gap is ~60 µs of 3-12 µs exchange pieces; next structural lever: P1(i+1) weight streaming inside P4(i) on its 80 idle cores (est. -0.7 to -1.2 ms/step, 5+ h) |
+| served validation of f328ed13f5a (val16: served accuracy, API suite, probe, bench, GPQA-10) | 0.5 | 0.9 | API 22/22, probe 4/4, 1x128 TTFT 61.8 -> 58.6 ms, 17.54 ms/token, 16x128 630 tok/s; served accuracy shift traced to the down in0 block (next rows) |
+| prefill down projection in0 block 24 vs 8 with L1 outputs (served accuracy A/B on the same build) | 0.2 | 0.3 | block 24 changes the K accumulation order: KL mean slightly worse on all four short texts; block 8 + L1 outputs identical to before to every digit: default back to 8 (256-row chunk 48.86 -> 49.21 ms, the L1 outputs keep -3.0 ms) |
+| served scheduler step 4096 tokens instead of 2048 (serve.sh default for gemma4; expected -10 to -15% TTFT at 8K-32K from half the per-chunk costs) | 0.2 | 0.3 | kept: 8192 TTFT 1239 -> 1080 ms, 32768 5920 -> 5316 ms, short points equal; probe 4/4 PASS; API suite rerun on the eval server (val17) |
+| prefill all-reduce link count (`tests/probe_ar.py`) | 0.2 | 0.2 | default already uses both Ethernet links (41 GB/s at 4096 rows; 1 link 28.6; a third does not exist); no gain |
+| b1 traced-step profile (`logs/prof_b1t`): P2 at b1 sliding 29 µs (leaf compute until 14-19 µs, 2 merge rounds ~10 µs), global 64 µs (leaf 22, 4 merge rounds of ~4.6 µs compute each on full 32-row tiles of which 8 rows are real, output writes 6) | 0.3 | 0.3 | a tiny-tile P2 (16-row q/O tiles) is the lever: est. -0.35 to -0.6 ms at b1, -0.1 to -0.2 at b16, 3-4 h with the stock SDPA helpers on tiny tiles; not started |
+| long evals started before half budget (20:36Z, snapshot `scripts/snapshot.sh`) | | | chosen: the decode gains left are 1-3% each and multi-hour; evals are a required outcome, and running them now overlaps their 8-10 h of device time with kernel work in the working tree; later bit-identical speed changes keep the scores valid |
