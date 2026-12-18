@@ -1183,7 +1183,6 @@ void kernel_main() {
             if (i < live) {
                 const auto exp = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(rb);
                 const auto data = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rb + 16);
-#pragma GCC unroll 8
                 for (uint32_t k = 0; k < 8; ++k) {
                     const uint32_t tb = tiles + k * 1088;
                     auto dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tb + dr);
@@ -1191,10 +1190,22 @@ void kernel_main() {
                     const uint32_t scales = exp[k];
                     ex[0] = scales & 255;
                     ex[16] = scales >> 8;
-                    for (uint32_t j = 0; j < 4; ++j) {
-                        dst[j] = data[k * 8 + j];
-                        dst[64 + j] = data[k * 8 + j + 4];
-                    }
+                    const uint32_t v0 = data[k * 8 + 0];
+                    const uint32_t v1 = data[k * 8 + 1];
+                    const uint32_t v2 = data[k * 8 + 2];
+                    const uint32_t v3 = data[k * 8 + 3];
+                    const uint32_t v4 = data[k * 8 + 4];
+                    const uint32_t v5 = data[k * 8 + 5];
+                    const uint32_t v6 = data[k * 8 + 6];
+                    const uint32_t v7 = data[k * 8 + 7];
+                    dst[0] = v0;
+                    dst[1] = v1;
+                    dst[2] = v2;
+                    dst[3] = v3;
+                    dst[64] = v4;
+                    dst[65] = v5;
+                    dst[66] = v6;
+                    dst[67] = v7;
                 }
             } else {
                 for (uint32_t k = 0; k < 8; ++k) {
