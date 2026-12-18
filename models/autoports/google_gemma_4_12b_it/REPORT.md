@@ -29,6 +29,31 @@ Where the gap is: b1 — weight stream runs at ~485 GB/s (sliding stream drained
 b16 — the attention window: attention output arrives ~+260–340 µs after the last QKV tile for sliding layers while
 the M engine's ring holds only ~20 µs of weights, so the weight stream stalls.
 
+### 2. Prefill (seconds; FPU util = tile-matmul FPU floor at HiFi2, 110 cores, 1350 MHz / wall)
+Commit 5f4d6bb8efc, bf16 KV cache, pmm off, 4096-row chunks. Eager is the default path; traced is
+`GEMMA4_PREFILL_TRACE=1` (P14, off by default). Wall time is the best of 3–5 runs after a warm-up. The host runs
+other agents' jobs, and repeated runs of one case differ by up to ±10 ms at 128 tokens. Script:
+scripts/prefill_parts.py; logs: work/logs/ptrace/m1.log (eager and traced) and t7.log (traced, ± P15).
+
+| prompt | eager wall | eager host enqueue | traced wall | traced host enqueue | FPU floor | FPU util (traced) |
+|---|---|---|---|---|---|---|
+| 128 | 0.072 | 0.038 | 0.070 | 0.002 | 0.009 | 0.13 |
+| 512 | 0.136 | 0.032 | 0.135 | 0.005 | 0.037 | 0.27 |
+| 512-token chunk at 32768 | 0.331 | 0.037 | 0.330 | 0.004 | 0.053 | 0.16 |
+| 4096 | 1.028 | 0.142 | 0.981 | 0.018 | 0.309 | 0.32 |
+| 32768 | 10.41 | 8.86 | 10.44 | 0.18 | 2.883 | 0.28 |
+
+Tracing takes the host out of prefill: enqueue drops to a few ms (8.86 → 0.18 s at 32K). Wall time does not change,
+because every length is device bound, including 128 tokens. The earlier 0.093 s at 128 tokens (host 0.064 s) was
+host contention, not a host-bound pass: the device itself needs ~70 ms. Where that device time goes at 128 tokens
+(tracy, one pass): kernels sum to 66.6 ms. Matmuls are 38 ms (gate/up 21.0, down 8.5, q/k/v 5.8, o 2.1, LM head 3.0)
+against a 24.7 ms weight-read floor. RMSNorm is 10.9 ms: 337 calls on 4 cores, because one core takes a tile row.
+Binary eltwise 3.8, RoPE 2.7, SDPA 3.0, head reshapes 1.2, typecasts 1.0. At 4096 tokens: gate/up 250 ms, down 100,
+sliding SDPA 94, binary eltwise 80, RMSNorm 62, full SDPA 49, RoPE 30, typecasts 19.
+
+Synced part-by-part pass at 4096 (eager, a device sync after every op): matmuls 0.545 s (util 0.54), norms/eltwise
+0.397, SDPA 0.179, KV write 0.017, LM head 0.009.
+
 ### 4. Accuracy against fp32 (device decode, teacher-forced; scoreable positions only)
 | test | KL mean | KL p95 | top-1 | bound (mean / p95 / top-1) |
 |---|---|---|---|---|
@@ -97,6 +122,10 @@ with card sampling (temperature/top_p/top_k 64, seeds) ran 100% on device.
 | P11 | GELU fused into the gate matmul | −1 ms at 128 | 0.3 | 0.3 | none; kept (accuracy unchanged) |
 | P12 | Sharded RMSNorm probe | −5 ms per prompt | 0.3 | 0.3 | rejected: different reduction order breaks bit-exact resume |
 | P13 | Bank-local small-M matmul (tt/pmm.py: 16 bank-adjacent readers forward weight columns to 94 compute cores, rotating activation multicast; stock compute kernel, so bit-identical to ttnn) | matmuls 41 → ~28 ms at 128 tokens (floor 24.7) | 3 | 6.5 | bit-identical to ttnn at every shape and M (GELU fused too); µs ttnn/pmm at M=128: gate 227/192, down 191/232, 3840×4096 62/108, 3840×2048 54/136, 2048×3840 47/78; at M=512 pmm is slower everywhere (sum over the probe: ttnn 2.49 ms, pmm 3.17 ms). Reads plus forwarding on the reader cores cap near 360 GB/s; credit-ahead made no difference. Writes under transaction ids with per-id barriers hung (bisected), replaced by flush-then-signal. Kept OFF (`GEMMA4_PREFILL_PMM_MAX_M=0`) |
+| P14 | Traced prefill (tt/prefill_trace.py, `GEMMA4_PREFILL_TRACE=1`, off): one trace per padded one-row pass length (128 … 4096) plus one for the LM head. Inputs are persistent device tensors written before each replay: token ids, RoPE rows, fill tables, fixed-width SDPA tables, and the SDPA start as a device tensor (flexible chunked mode). Unaligned starts are handled by a DM kernel (kernels/pf_kv_head.cpp) that copies the cached rows below the start into the new K/V before the fill. Tiles past the row's allocation go to null block 0. Traces are captured at the end of the call that first uses a length, after every eager pass, so no program is compiled after a capture. Capturing right after the first eager pass compiled the head and output copy after a capture; those programs keep their first tensors in the program cache, and the tracker refused the next replay. The generator guard also releases prefill traces on a cache miss | −25 ms at 128 (host enqueue 64 ms) | 3.5 | 4.5 | bit-exact against eager (logits and cache max\|d\| 0 at 128@0, 200@301, 512@4096, 700@3999, 1000@2100, 5000@1000, bf16 and bfp8 KV); resume bit-exact; model KL unchanged; test_generator (fused core, batched / decode_vs_prefill / resume / serving_flow) passes with `TT_METAL_TRACE_ALLOC_TRACKING=1` and 12 traced passes. Host enqueue 38 → 2 ms at 128, 142 → 18 ms at 4096, 8.86 → 0.18 s at 32K. Wall unchanged (device bound, table §2). Trace sizes 9–15 MB per length, ~95 MB estimated for all 8 (2048 and 3072 not measured); serve.sh `--prefill-trace` sets a 356 MB trace region, and the adapter takes the extra from the KV pool. Off by default: TTFT does not improve, and it costs 256 MB of trace region and KV pool |
+| P15 | Residual add and layer scalar as one op (`ttnn.add` with a MUL_UNARY_SFPU activation, `GEMMA4_PREFILL_FUSE_SCALE=1`, off) | −1.7 ms at 128, −16 ms at 4096 (one 35–330 µs multiply per layer) | 0.5 | 0.7 | bit-identical to add then multiply (probe max\|d\| 0; model KL identical to the baseline for agentic, code and reasoning; resume bit-exact). Wall change is inside run-to-run noise (traced 128: 74.3 → 69.9 ms, 4096: 981 → 988 ms). Kept off, waiting for a quieter measurement |
+| P16 | RMSNorm gamma as a TILE tensor instead of ROW_MAJOR sticks (probe) | small | 0.2 | 0.2 | bit-identical. µs RM/TILE: 63.5/45.7 at M=128, 66.7/47.3 at 512, 191.5/236.9 at 4096. Mixed result, not applied |
+| P17 | RMSNorm writing bf16 directly (removes 2 typecasts per layer: 1.0 ms at 128, 19 ms at 4096) | −19 ms at 4096 | — | 0.2 | not done: the device op supports an output dtype, but ttnn's Python `rms_norm` does not expose it. Needs a one-line nanobind change outside the model folder, and the shared build is being changed by the SDPA agent |
 
 Prefill now (commit 0de3bda9314): 128 tok 69.6 ms, 4096 0.95 s (FPU util 0.36), 32768 9.4 s (0.30), 262144 201.7 s (0.24, earlier build). Cached-prefix chunks: 512@4K 158 ms, 2048@4K 528 ms, 512@32K 259 ms, 2048@32K 803 ms.
 
