@@ -348,3 +348,20 @@ Whole model (tests/run_res.py ACTIVE=n, B=32 trace, CTX 4096; logs/job15.log, jo
 - All HOST=300 loops ran OK.
 - With `MOE_RT_STATIC=1`, the active rows' final hyper state and tokens are bit-identical to ACTIVE=32 for n = 1 and 2, after 30 traced + 300 host steps.
 - With the default map the trajectories diverge. The union changes which expert core sums which expert, which is the batch dependence described above, and argmax amplifies it over the steps. So the mask itself is exact; batched equals solo only with the static map.
+
+## Distributed top-8 merge (`MOE_TK_MERGE`, default 1, job 11)
+
+Before, the routers' per-tile candidate lists (8 per row) went to the MoE hub, and the hub's two RISCs merged 16 rows each serially (~0.9 us per row; 14 us at B=32).
+
+Now:
+- Row b's candidates go to router b (ridx b; NOC coordinates in common args A_RTXY = 216..279).
+- Router b merges its 8 lists (`topk_merge_send`, same keys and tie rule) and writes a 96 B record to the hub's staging area (cb_tk + 128 b): selected logits, ids, and the row's bitmap.
+- The hub's NCRISC and BRISC collect the odd and even rows into ido, sel and the bitmaps (`topk_collect`, plain loads).
+
+Inactive rows (active mask) send nothing; the hub waits for popcount(active rows < B) records.
+
+Unit test, LI=0, RES_SELF, chip0 (logs/job22.log):
+- Outputs are bit-identical to MOE_TK_MERGE=0 at B=1, 8 and 32, with and without the mask (ACT=1,2).
+- B=32: top-k done 71.0 -> 63.2 us, W 83.3 -> 75.4 us. The hub collect takes 3.5 us; with volatile loads it took 7.6 us.
+- B=1 and B=8: no change (within noise).
+- ROUTES=text uses forced routes, which bypass the top-k, so whole-model ROUTES=text steps are unchanged (45.66 ms both).
