@@ -22,17 +22,17 @@ export HF_HOME=${HF_HOME:-/home/ttuser/bringup-gemma4-12b-p300/hf}
 export TT_VISIBLE_DEVICES=${TT_VISIBLE_DEVICES:-0,1}
 export TT_MESH_GRAPH_DESC_PATH=${TT_MESH_GRAPH_DESC_PATH:-$TT/tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto}
 export MESH_DEVICE=P300
-export TT_METAL_TRACE_ALLOC_TRACKING=1
+export TT_METAL_TRACE_ALLOC_TRACKING=${TT_METAL_TRACE_ALLOC_TRACKING:-1}   # standin: ttt_compat chunked prefill leaks SDPA/slice buffers into the tracker; use 0 there
 export VLLM_SERVER_DEV_MODE=${VLLM_SERVER_DEV_MODE:-1}   # exposes POST /reset_prefix_cache
 export PYTHONPATH=$SNAPSHOT:${PYTHONPATH:-}
 
 EXTRA=()
 case "$MODEL" in
-  standin)
-    SNAP=$(ls -d $HF_HOME/hub/models--Qwen--Qwen2.5-1.5B-Instruct/snapshots/*/ | head -1)
+  standin)  # Llama-3.2-1B via ttt_compat: vocab 128256/2 chips fits the device sampler (Qwen's 151936 does not; gemma4's 262144 does not either)
+    SNAP=$(ls -d $HF_HOME/hub/models--meta-llama--Llama-3.2-1B-Instruct/snapshots/*/ | head -1)
     MODEL_PATH=${MODEL_PATH:-$SNAP}
     export HF_MODEL=$MODEL_PATH
-    SERVED_NAME=${SERVED_NAME:-Qwen/Qwen2.5-1.5B-Instruct}
+    SERVED_NAME=${SERVED_NAME:-meta-llama/Llama-3.2-1B-Instruct}
     TT_CFG='{"tt":{"sample_on_device_mode":"all","trace_mode":"all","trace_region_size":134217728,"l1_small_size":24576}}'
     ;;
   gemma4)
