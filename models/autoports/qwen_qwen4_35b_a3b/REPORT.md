@@ -482,3 +482,8 @@
   compact block list was −426 µs per B=32 32K QSA program; measured after it with the exact read pattern (QSA_XREAD2K)
   −5 µs (B=1 0), because the read-issue stall it targeted is gone and the K/V phase is now compute-bound; it would
   also add a tilize on the same core and 16–20 h across prefill, decode and tooling (docs/QSA_LAYER.md, r76).
+- 01:00 decode at 262144 context works with QSA_STREAM=1 (fixed-size per-core candidate window; r77): B=1 CTX
+  200000 12.78 ms, 262000 13.15 ms; B=32 (ROUTES=text, aliased pages) 61.69 / 65.25 ms; finite, no hang. The
+  window costs +2.05 ms/step at B=32 32K (+4.2 %; B=1 +0.04 ms), so it is enabled at build time only when
+  max-model-len > 122880. The 1M context (decode_contexts) needs > 1M KV tokens against the 395K-token pool and is
+  not run.
