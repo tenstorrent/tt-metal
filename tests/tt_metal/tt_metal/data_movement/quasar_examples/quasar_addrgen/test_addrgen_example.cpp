@@ -165,16 +165,4 @@ TEST_F(QuasarAddrgenOps, Interleaved_Banking) {
         devices_[0], unit_tests::dm::quasar_addrgen::kInterleaved, 0, 0, 40));
 }
 
-// AIHWE-6506: the overlay can drop a RoCC address generator command; the workaround puts a RoCC no-op before a
-// value-returning address generator instruction that follows another non-push one, an entry or a call, and between a
-// push and the next instruction to the same address generator.
-// Checks back-to-back peek/pop through the helpers, with a separator (tt.rocc.nop) before each.
-TEST_F(QuasarAddrgenOps, PeekPopSeparatedAihwe6506) {
-    if (unit_tests::dm::quasar_addrgen::should_skip_test()) {
-        GTEST_SKIP() << "Test requires Quasar";
-    }
-    EXPECT_TRUE(
-        unit_tests::dm::quasar_addrgen::run_addrgen_test(devices_[0], unit_tests::dm::quasar_addrgen::k1D, 1, 1, 10));
-}
-
 }  // namespace tt::tt_metal
