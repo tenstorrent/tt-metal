@@ -35,6 +35,7 @@ class Group:
 
     def fragment(self, layer, b, rows, routers, storage, depth, pipeline, reuse, striped):
         role = self.role
+        tile_out = layer.tail_tiles and role == SHARED and rows >= 8
         striped = striped and role in (GATE, LATENT)
         n = len(routers)
         shortcut, scores, selected, latent, acts = storage
@@ -79,6 +80,7 @@ class Group:
                 compile_time_args=[role, rows, n],
                 defines=([("NEMO_REUSE", str(reuse))] if reuse and role != SHARED else [])
                 + ([("NEMO_MOE_STRIPE", "1")] if striped else [])
+                + ([("NEMO_MOE_TILED_OUT", "1")] if tile_out else [])
                 + ([("NEMO_GATE_CORRECTION", "1")] if correction else []),
                 runtime_args=values,
                 config=config,
@@ -119,10 +121,10 @@ class Group:
                     cb(1, BF16, 2048, 96),
                     vec(2, rows * 32),
                     cb(3, BF16, 2048, 32),
-                    vec(4, rows * 24),
-                    cb(5, BF16, 2048, 24),
+                    cb(4, BF16, 512, rows // 8 * 24, tiny=True, rows=8) if tile_out else vec(4, rows * 24),
+                    cb(5, BF16, 2048, 72 if tile_out else 24),
                     vec(17, rows),
-                    vec(18, rows),
+                    cb(18, BF16, 512, rows // 8 * 3, tiny=True, rows=8) if tile_out else vec(18, rows),
                 ]
             )
         else:

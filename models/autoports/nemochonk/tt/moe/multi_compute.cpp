@@ -118,11 +118,38 @@ void kernel_main() {
             reused<2, 3, 32, 17, true>();
         }
         cb_pop_front(2, batch * 32);
+#ifdef NEMO_MOE_TILED_OUT
+        constexpr uint32_t tiles = batch / 8;
+        compute_kernel_hw_startup<SrcOrder::Reverse>(4, 5, 18);
+        pack_reconfig_data_format(18);
+        matmul_init(4, 5);
+        cb_wait_front(4, tiles * 24);
+        cb_wait_front(5, 72);
+        for (uint32_t c = 0; c < 3; ++c) {
+            tile_regs_acquire();
+            for (uint32_t g = 0; g < tiles; ++g) {
+                for (uint32_t k = 0; k < 24; ++k) {
+                    matmul_tiles(4, 5, g * 24 + k, c * 24 + k, g);
+                }
+            }
+            tile_regs_commit();
+            cb_reserve_back(18, tiles);
+            tile_regs_wait();
+            for (uint32_t i = 0; i < tiles; ++i) {
+                pack_tile(i, 18);
+            }
+            tile_regs_release();
+            cb_push_back(18, tiles);
+        }
+        cb_pop_front(5, 72);
+        cb_pop_front(4, tiles * 24);
+#else
         cb_wait_front(4, batch * 24);
         for (uint32_t c = 0; c < 3; ++c) {
             reused<4, 5, 24, 18>();
         }
         cb_pop_front(4, batch * 24);
+#endif
     } else {
         compute_kernel_hw_startup<SrcOrder::Reverse>(2, 3, 17);
         pack_reconfig_data_format(17);

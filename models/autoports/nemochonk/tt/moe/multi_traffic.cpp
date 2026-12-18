@@ -125,10 +125,52 @@ void kernel_main() {
         noc_async_atomic_barrier();
         wait(6, 1);
         tape.mark(5);
+#ifdef NEMO_MOE_TILED_OUT
+        // The first 24 workers each transpose one normalized column. All
+        // workers on this 32-core grid own an identical 24-column CB4.
+        constexpr uint32_t tiles = batch / 8;
+        cb_reserve_back(4, tiles * 24);
+        if (slot < 24) {
+            const auto start = get_write_ptr(4) + 512 * slot;
+            for (uint32_t u = 0; u < batch; ++u) {
+                uint32_t to = start + 512 * 24 * (u / 8) + 32 * (u % 8);
+                noc_async_read_one_packet(row(u, latent_addr + 64 * slot), to, 32);
+                noc_async_read_one_packet(row(u, latent_addr + 64 * slot + 32), to + 256, 32);
+            }
+            noc_async_read_barrier();
+            for (uint32_t g = 0; g < tiles; ++g) {
+                const auto from = start + 512 * 24 * g;
+                for (uint32_t j = 1; j < 32; ++j) {
+                    auto peer = get_arg_val<uint32_t>(peer_arg + (slot + j) % 32);
+                    noc_async_write_one_packet(from, addr(peer, from), 512);
+                }
+            }
+            noc_async_write_barrier();
+            for (uint32_t j = 0; j < 32; ++j) {
+                signal(get_arg_val<uint32_t>(peer_arg + j), 2);
+            }
+            noc_async_atomic_barrier();
+        }
+        // The first 32 counts acknowledged the shared FFN input exchange.
+        wait(2, 32 + 24);
+        cb_push_back(4, tiles * 24);
+        cb_wait_front(18, tiles * 3);
+        for (uint32_t u = 0; u < batch; ++u) {
+            for (uint32_t c = 0; c < 3; ++c) {
+                uint32_t from = get_read_ptr(18) + 512 * (c * tiles + u / 8) + 32 * (u % 8);
+                uint32_t to = target + slot * 192 + c * 64;
+                noc_async_write_one_packet(from, row(u, to), 32);
+                noc_async_write_one_packet(from + 256, row(u, to + 32), 32);
+            }
+        }
+        noc_async_write_barrier();
+        cb_pop_front(18, tiles * 3);
+#else
         gather<4, 24>(latent_addr);
         for (uint32_t i = 0; i < 3; ++i) {
             scatter<18>(target + slot * 192 + i * 64);
         }
+#endif
         signal(leader, 7);
         tape.mark(6);
     }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "sync.hpp"
+#include "cache.hpp"
 #include "../markers.hpp"
 
 // Grouping describes DRAM pages only. One GDP row spans six 784-element
@@ -106,8 +107,11 @@ void kernel_main() {
                 constexpr uint32_t slices = 16;
                 const auto cache_base = get_write_ptr(52);
                 for (uint32_t col = 0; col < up; ++col) {
-                    for (uint32_t block = col ? 4 : 0; block < 8; ++block) {
-                        const uint32_t cb = block == 0 ? 52 : block < 4 ? 18 : 2;
+                    for (uint32_t block = 0; block < 8; ++block) {
+                        const uint32_t cb = activation_slot(cache_position(block, index % 2));
+                        if (col && cb != 2) {
+                            continue;
+                        }
                         cb_reserve_back(cb, 3 * slices);
                         const auto dst = get_write_ptr(cb);
                         for (uint32_t r = 0; r < slices; ++r) {

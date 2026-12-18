@@ -8,6 +8,7 @@
 #include "api/compute/pack_untilize.h"
 #include "api/compute/reconfig_data_format.h"
 #include "down.hpp"
+#include "cache.hpp"
 
 void kernel_main() {
     constexpr uint32_t up = get_compile_time_arg_val(2), down = get_compile_time_arg_val(3);
@@ -40,9 +41,9 @@ void kernel_main() {
             for (uint32_t k = 0; k < 96; k += chunk) {
                 cb_wait_front(w, chunk);
 #ifdef NEMO_CACHE_X
-                const uint32_t block = k / chunk;
-                const uint32_t input = block == 0 ? 52 : block < 4 ? 18 : 2;
-                const uint32_t offset = input == 18 ? (block - 1) * m * chunk : 0;
+                const uint32_t position = cache_position(k / chunk, get_arg_val<uint32_t>(2));
+                const uint32_t input = activation_slot(position);
+                const uint32_t offset = input == 18 ? (position - 1) * m * chunk : 0;
                 if (c == 0 || input == 2) {
                     cb_wait_front(input, offset + m * chunk);
                 }

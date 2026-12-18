@@ -86,10 +86,45 @@ inline void add(uint32_t hist, uint32_t key) {
     p[d] = p[d] + 1;
 }
 
+inline void add_scores(
+    uint32_t r,
+    uint32_t first,
+    uint32_t k,
+    uint32_t end,
+    volatile tt_l1_ptr uint32_t* scores,
+    uint32_t output,
+    uint32_t hist,
+    uint32_t& size) {
+    const auto limit = first + r + 1;
+    const auto n = k >= limit ? 0 : (k + 32 <= limit ? 32 : limit - k);
+    auto dest = words(output + size * 4);
+    const auto counts = hist + 8192 * r;
+    if (PACKED_KEYS && n == 32) {
+        for (uint32_t row = 0; row < 4; ++row) {
+            // Read the four chronological groups of eight banks.
+#pragma GCC unroll 8
+            for (uint32_t bank = 0; bank < 8; ++bank) {
+                const auto x = (bank / 4) * 256 + r * 16 + (bank % 4) * 4 + row;
+                const auto key = ordered(scores[x]);
+                add(counts, key);
+                dest[row * 8 + bank] = key;
+            }
+        }
+    } else {
+        for (uint32_t j = 0; j < n; ++j) {
+            const auto c = PACKED_KEYS && k + 32 <= end ? (j % 8) * 4 + j / 8 : j;
+            const auto key = ordered(scores[(c / 16) * 256 + r * 16 + c % 16]);
+            add(counts, key);
+            dest[j] = key;
+        }
+    }
+    size += n;
+}
+
 // Only previous winners have an explicit position. New keys are contiguous in
 // absolute token order. Cutoff candidates stay in input order throughout every
 // pass so ties at the final bit resolve by earliest position across stripes.
-template <bool Direct = false, bool Stream = false>
+template <bool Direct = false, bool Stream = false, class Offset = uint32_t>
 inline void select(
     uint32_t buf,
     uint32_t ids,
@@ -118,7 +153,7 @@ inline void select(
     // Streaming compaction has explicit positions, so its scratch space
     // for candidate keys can start directly after the selected IDs.
     constexpr uint32_t temp = Stream ? TOP * 4 : TOP * 8;
-    auto candidates = words(Direct ? scratch : scratch + temp);
+    auto candidates = reinterpret_cast<volatile tt_l1_ptr Offset*>(Direct ? scratch : scratch + temp);
     uint32_t wins = 0;
     int shift = 32;
     while (true) {
@@ -191,6 +226,19 @@ inline void select(
         out[i] = lookup ? words(lookup)[source[i]] : source[i];
     }
 }
+
+#ifdef SPLIT_DIRECT
+// The two direct rows have at most 32768 scores apiece. Their
+// candidate positions fit in uint16_t, leaving room for both passes.
+template <uint32_t Half>
+inline void select_direct(uint32_t id, uint32_t first, uint32_t local, uint32_t hist, uint32_t data) {
+    static_assert(ALL_HEADS && SHARDS == 2 && QUERIES == 4 && TOKENS == EPOCH);
+    const auto row = (id % 2) * 2 + Half;
+    const auto counts = local + (2 + Half) * TOP * 4;
+    const auto keys = Half ? hist + 128 * 1024 : data;
+    select<true, false, uint16_t>(keys, local + Half * TOP * 4, hist + Half * 65536, first + row + 1, 0, counts, true);
+}
+#endif
 
 #ifdef COMPACT_INDEX
 // Only the final pass needs an exact top-k set. In earlier passes keep

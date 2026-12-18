@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "io.hpp"
-#ifdef SPLIT_INDEX
+#if defined(SPLIT_INDEX) || defined(SPLIT_DIRECT)
 #include "selection.hpp"
 #ifdef SHARED_CUTOFF
 #include "cutoff.hpp"
@@ -185,6 +185,25 @@ void kernel_main() {
 #endif
             };
 #endif
+#ifdef SPLIT_DIRECT
+            const bool both = split_direct(end, nr);
+            const auto hist = get_read_ptr(CUTOFF);
+            uint32_t sizes[2] = {};
+            if (both) {
+                clear(hist + 8192);
+                clear(hist + 24576);
+            }
+            const auto consume_odd = [&](uint32_t k) {
+                cb_wait_front(SECOND_LOGITS, 1);
+                invalidate_l1_cache();
+                const auto scores = words(get_read_ptr(SECOND_LOGITS));
+                for (uint32_t j = 0; j < 2; ++j) {
+                    const auto dst = hist + 131072 + j * boundary(end, 1) * 4;
+                    add_scores(1 + j * 2, start + i - lo, k - lo, hi - lo, scores, dst, hist, sizes[j]);
+                }
+                cb_pop_front(SECOND_LOGITS, 1);
+            };
+#endif
             for (uint32_t k = lo; k < hi; k += 32) {
                 cb_reserve_back(IK_RM, 4);
                 const auto dst = get_write_ptr(IK_RM);
@@ -201,6 +220,11 @@ void kernel_main() {
                     }
                     zero(dst + n * 256, (32 - n) * 256);
                 }
+#ifdef SPLIT_DIRECT
+                if (both && k > lo) {
+                    consume_odd(k - 32);
+                }
+#endif
 #ifdef PREFETCH_INDEX
                 // The preceding tile needs no more keys. Its compaction
                 // can run while these eight bank requests are in flight.
@@ -216,6 +240,17 @@ void kernel_main() {
                 }
 #endif
             }
+#ifdef SPLIT_DIRECT
+            if (both) {
+                consume_odd(lo + 32 * (index_tiles(hi - lo) - 1));
+                const auto gate = words(get_semaphore(4));
+                noc_semaphore_set(gate, 1);
+                noc_semaphore_wait(gate, 2);
+                invalidate_l1_cache();
+                select_direct<1>(id, start + i, get_read_ptr(IDS), hist, get_read_ptr(SORT));
+                noc_semaphore_set(gate, 3);
+            }
+#endif
 #ifdef SPLIT_INDEX
             ingest(lo + 32 * (index_tiles(hi - lo) - 1));
             noc_semaphore_set(words(get_semaphore(4)), 1);

@@ -277,7 +277,7 @@ class ProjectionPair:
                     partial.buffer_address(),
                     *deps,
                 ]
-            ct[c.x][c.y] = [rows, high]
+            ct[c.x][c.y] = [rows, high] + ([index % 2] if cached else [])
         args = [m, k, pair.cols, down, first, stop, chunk, self.pages, self.stage.in_width]
 
         def kernel(name, config, rt, extra=()):
@@ -303,6 +303,7 @@ class ProjectionPair:
                 + ([("NEMO_L1_X", "1")] if helpers else [])
                 + ([("NEMO_ORDERED_K", "1")] if ordered else [])
                 + ([("NEMO_CACHE_X", "1")] if cached else [])
+                + ([("NEMO_ALTERNATE_X", "1")] if cached and self.mode & 524288 else [])
                 + ([("NEMO_GDP_K_BLOCK", str(block_m))] if blocked else [])
                 + ([("NEMO_HELPER_DOWN", "1")] if helper_outputs else [])
                 + ([("NEMO_PACK_STRIPES", "1")] if blocked and self.mode & 1024 else [])

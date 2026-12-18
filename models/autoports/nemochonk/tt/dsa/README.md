@@ -262,3 +262,9 @@ At fa3b459fe9 Q8/S6 compressed with shorter merges matched all Q4/S2 chronologic
 The packed split took 0.015 h. The C++ simulation matched all exponents, payloads and padding byte for byte against the original gather on 6600 cases across both passes, all valid counts and randomized slots. Input 47 and its alias publish one queue entry each per group.
 
 25f77a7651. The integrated eight-row dense path with 32 normalization workers and pipelined projections matched T128 controls bitwise on all active updates, residuals and caches. T2048 measured 2.744/5.184/9.669 µs/token at 0/2048/30720, respectively, on a 4096-page table.
+
+At 485ccf55bb Q8/S6 compressed with shorter exchanges passed 131072 and 1048064 at 17.632/46.060 µs/token. At 1M the median worker profile gives 27.14 µs in score gathering, 0.18 µs local selection, 9.25 µs in merge and refinement and 7.17 µs for attention plus return.
+
+06:08 UTC. Split direct score selection estimate 0.15 h. The 8f320b5eb8 Q4/S2 profile at 16384 spent 422.6 µs per row on score gathering and 470.3 µs on the raw-score exchange, selection and chronological sort. The native direct path skips the 170 µs sort. With 64 workers, the two remaining serial stages cost roughly 2.82 µs per input token against an IK read floor of 0.512 µs. Let the reader also consume the odd score rows and select the second row after exchange. Limit to the existing direct path with 32768 or fewer keys, so all query positions fit in 16 bits and two 64 KiB scratch regions coexist. Target 1 µs/token savings for T512 at 16384, with identical ID order and no L1 increase.
+
+The split direct selector took 0.04 h. A four-thread C++ simulation of both workers and both data movers matched stable selection on 1596 query rows at lengths up to 32768, including repeated scores, all ties, partial tiles and both physical key layouts. With incomplete direct groups or longer prefixes the usual score path still runs.

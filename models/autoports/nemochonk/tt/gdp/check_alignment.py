@@ -2,12 +2,14 @@
 """Compare one live token per lane across GDP B1, B16 and prompt schedules."""
 
 import argparse
+import os
+from pathlib import Path
 
 import torch
 
 import ttnn
 
-from ...reference.fp32 import LOCAL, Checkpoint, snapshot_path
+from ...reference.fp32 import Checkpoint, snapshot_path
 from ..attention import upload
 from ..batch.mixer import bind_mixer
 from ..batch.wide import Boundary
@@ -128,7 +130,8 @@ def compare(label, baseline, candidate, gold, exact):
 @torch.inference_mode()
 def check(mesh, ckpt, i, args):
     print("GDP alignment", i, args.positions, flush=True)
-    saved = torch.load(LOCAL / "short" / f"layer_{i:02d}.pt", weights_only=True, mmap=True)
+    folder = Path(os.environ["TT_METAL_HOME"]) / "models/autoports/nemochonk/reference/_local/short"
+    saved = torch.load(folder / f"layer_{i:02d}.pt", weights_only=True, mmap=True)
     layer = Mixer(mesh, ckpt, i)
 
     def weight(name):

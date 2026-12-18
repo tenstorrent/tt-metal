@@ -45,6 +45,7 @@ def bind(
     dense_groups=False,
     block_qk=False,
     split_kv=False,
+    split_direct=False,
     prefetch_index=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
@@ -113,6 +114,9 @@ def bind(
         aliases[18].append(35)
     if split_index:
         assert queries == 8 and compact and not paired and n // shards * cluster >= tokens
+    if split_direct:
+        assert direct and not paired and not split_index
+    if split_index or split_direct:
         aliases.setdefault(7, []).append(34)
 
     # With one epoch, all index tiles have drained before IDS lets
@@ -175,6 +179,8 @@ def bind(
     tensors = [projected, pos, table, kv, ik_cache, out]
     if own_queries:
         cache_options.append(("OWN_QUERIES", "1"))
+    if split_direct:
+        cache_options.append(("SPLIT_DIRECT", "1"))
     if split_kv:
         cache_options.append(("SPLIT_KV", "1"))
     if block_qk:

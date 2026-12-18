@@ -58,6 +58,7 @@ def main():
     p.add_argument("--wide-fp32", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--reuse", nargs="+", type=int, default=[0])
     p.add_argument("--striped", nargs="+", type=int, choices=(0, 1), default=[0])
+    p.add_argument("--tail-tiles", nargs="+", type=int, choices=(0, 1), default=[int(MoE.tail_tiles)])
     a = p.parse_args()
     MoE.precise, MoE.correction = a.precise, a.correction
     dtype = ttnn.float32 if a.wide_fp32 else ttnn.bfloat16
@@ -80,7 +81,9 @@ def main():
                 args = (old, res, b.residuals[1], batch)
                 baseline = {}
                 for depth in a.depth:
-                    for pipeline, reuse, striped in product(a.pipeline, a.reuse, a.striped):
+                    for pipeline, reuse, striped, tail in product(a.pipeline, a.reuse, a.striped, a.tail_tiles):
+                        MoE.tail_tiles = bool(tail)
+                        print("tail_tiles", tail, flush=True)
                         print("depth", depth, "pipeline", pipeline, "reuse", reuse, "striped", striped, flush=True)
                         op, view = bind_moe(
                             model,

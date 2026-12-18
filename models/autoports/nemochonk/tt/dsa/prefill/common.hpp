@@ -9,6 +9,13 @@ constexpr bool SPLIT_INDEX_ROWS = true;
 #else
 constexpr bool SPLIT_INDEX_ROWS = false;
 #endif
+constexpr bool split_direct(uint32_t count, uint32_t rows) {
+#ifdef SPLIT_DIRECT
+    return rows == 4 && count <= 32768;
+#else
+    return false;
+#endif
+}
 constexpr uint32_t SECOND_LOGITS = 34, K_BLOCK = 35, SECOND_DATA = 36;
 constexpr uint32_t PITCH = QUERIES == 8 ? 8 : 4;
 constexpr uint32_t mix_offset(uint32_t row) { return (row / 16) * 256 + (row % 16) * 8; }

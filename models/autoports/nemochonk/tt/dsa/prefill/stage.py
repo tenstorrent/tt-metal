@@ -43,6 +43,7 @@ class DSA:
     dense_groups = True
     block_qk = False
     split_kv = False
+    split_direct = False
     long_shards = None
     refine = None
 
@@ -112,6 +113,7 @@ class DSA:
                 dense_groups=self.dense_groups and owned,
                 block_qk=self.block_qk and owned,
                 split_kv=self.split_kv and owned,
+                split_direct=self.split_direct and owned and (self.direct or hybrid) and (queries, shards) == (4, 2),
                 compact=compact,
                 paired=self.paired and rows in (128, 256, 512),
                 full_stripe=self.full_stripe and not compact,

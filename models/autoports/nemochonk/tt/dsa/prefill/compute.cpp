@@ -96,7 +96,7 @@ inline void blend() {
 }
 #endif
 
-ALWI void rank_scores(uint32_t count) {
+ALWI void rank_scores(uint32_t count, bool both) {
     tilize_rows<IQ_RM, IQ, 4>();
     cb_wait_front(WEIGHTS, 1);
     uint32_t k = 0;
@@ -129,7 +129,7 @@ ALWI void rank_scores(uint32_t count) {
         tilize_rows<IK_RM, IK, 4>();
         configure(IK, IQ, LOGITS);
         cb_reserve_back(LOGITS, 1);
-        if constexpr (SPLIT_INDEX_ROWS) {
+        if (both) {
             cb_reserve_back(SECOND_LOGITS, 1);
         }
         tile_regs_acquire();
@@ -143,7 +143,7 @@ ALWI void rank_scores(uint32_t count) {
         MATH((_llk_math_eltwise_unary_sfpu_params_(blend<32>, 0, VectorMode::R)));
         pack_result<LOGITS>();
         cb_push_back(LOGITS, 1);
-        if constexpr (SPLIT_INDEX_ROWS) {
+        if (both) {
             cb_push_back(SECOND_LOGITS, 1);
         }
         cb_pop_front(IK, 4);
@@ -354,7 +354,9 @@ void kernel_main() {
         const auto mine = i + rank * QUERIES;
         const auto end = start + mine + rows(mine, QUERIES, live);
         if (mine < live && end > TOP) {
-            rank_scores(boundary(end, id % SHARDS + 1) - boundary(end, id % SHARDS));
+            rank_scores(
+                boundary(end, id % SHARDS + 1) - boundary(end, id % SHARDS),
+                SPLIT_INDEX_ROWS || split_direct(end, rows(mine, QUERIES, live)));
         }
         for (uint32_t r = 0; r < nr; ++r) {
             const auto row = dense ? id * 8 + packed - 1 : query_row(i, id, r, rank);

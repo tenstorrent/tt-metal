@@ -28,6 +28,7 @@ def main():
         "dense_groups",
         "block_qk",
         "split_kv",
+        "split_direct",
         "refine",
     )
     for name in options:

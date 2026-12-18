@@ -36,6 +36,11 @@ inline void exchange_scores(uint32_t id, uint32_t first, uint32_t local) {
     const auto mine = (id % 2) * 2;
     const auto theirs = 2 - mine;
     const auto remote_hist = local + 2 * TOP * 4;
+#ifdef SPLIT_DIRECT
+    const auto gate = words(get_semaphore(4));
+    noc_semaphore_wait(gate, 1);
+    invalidate_l1_cache();
+#endif
     // The peer's temporary buffer and upper ID slots stay idle throughout
     // score ingestion. Only receive once its complete row is available.
     noc_async_write(hist + theirs * 8192, peer(remote_hist), 16384);
@@ -57,11 +62,18 @@ inline void exchange_scores(uint32_t id, uint32_t first, uint32_t local) {
         }
     }
     invalidate_l1_cache();
+#ifdef SPLIT_DIRECT
+    noc_semaphore_set(gate, 2);
+    select_direct<0>(id, first, local, hist, get_write_ptr(SORT));
+    noc_semaphore_wait(gate, 3);
+    invalidate_l1_cache();
+#else
     // Both merged rows are contiguous. Select straight into their output
     // slots, leaving 128 KiB for candidates, even in the all-tie case.
     for (uint32_t i = 0; i < 2; ++i) {
         select<true>(row_base(i), local + i * TOP * 4, hist, first + mine + i + 1, 0, remote_hist + i * 8192, true);
     }
+#endif
 }
 #endif
 
@@ -163,9 +175,10 @@ inline void index(
     if (direct)
 #endif
     {
+        const uint32_t step = direct && split_direct(origin + end, nr) ? 2 : 1;
         for (uint32_t base = 0; base < end;) {
             const auto begin = stamp();
-            for (uint32_t r = 0; r < nr; ++r) {
+            for (uint32_t r = 0; r < nr; r += step) {
                 const auto counts = hist + r * 8192;
                 clear(counts);
                 auto a = words(row_addr(r));
@@ -184,31 +197,8 @@ inline void index(
                 cb_wait_front(LOGITS, 1);
                 invalidate_l1_cache();
                 const auto scores = words(get_read_ptr(LOGITS));
-                for (uint32_t r = 0; r < nr; ++r) {
-                    const auto limit = first + r + 1;
-                    const auto n = k >= limit ? 0 : (k + 32 <= limit ? 32 : limit - k);
-                    auto dest = words(row_addr(r) + sizes[r] * 4);
-                    const auto counts = hist + 8192 * r;
-                    if (PACKED_KEYS && n == 32) {
-                        for (uint32_t row = 0; row < 4; ++row) {
-                            // Read the four chronological groups of eight banks.
-#pragma GCC unroll 8
-                            for (uint32_t bank = 0; bank < 8; ++bank) {
-                                const auto x = (bank / 4) * 256 + r * 16 + (bank % 4) * 4 + row;
-                                const auto key = ordered(scores[x]);
-                                add(counts, key);
-                                dest[row * 8 + bank] = key;
-                            }
-                        }
-                    } else {
-                        for (uint32_t j = 0; j < n; ++j) {
-                            const auto c = PACKED_KEYS && k + 32 <= end ? (j % 8) * 4 + j / 8 : j;
-                            const auto key = ordered(scores[(c / 16) * 256 + r * 16 + c % 16]);
-                            add(counts, key);
-                            dest[j] = key;
-                        }
-                    }
-                    sizes[r] += n;
+                for (uint32_t r = 0; r < nr; r += step) {
+                    add_scores(r, first, k, end, scores, row_addr(r), hist, sizes[r]);
                 }
 
 #ifdef PROBE_INDEX

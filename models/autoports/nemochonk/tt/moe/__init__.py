@@ -233,6 +233,7 @@ class MoE:
     profile_workers = False
     precise = True
     correction = True
+    tail_tiles = False
     striped = True
     reuse = 64
 

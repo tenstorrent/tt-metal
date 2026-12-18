@@ -64,6 +64,7 @@ def check(mesh, ckpt, args):
             pair.stage.dense_groups = False
             pair.stage.block_qk = False
             pair.stage.split_kv = False
+            pair.stage.split_direct = False
             pair.stage.long_shards = None
         src, dst = [allocate(mesh, 3 * n, 3072) for _ in range(2)]
         kv_buffer = compressed_cache(mesh, arena // 32, 32) if args.compressed else allocate(mesh, arena, 512)
