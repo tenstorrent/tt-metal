@@ -64,16 +64,19 @@ def host_dist(row, temp, k, p, min_p, allowed):
 
 
 class Harness:
-    def __init__(self, mesh):
+    def __init__(self, mesh, min_p=True):
         self.mesh = mesh
-        self.ccl = TT_CCL(mesh)
+        self.ccl = TT_CCL(mesh) if not isinstance(mesh, Harness) else mesh.ccl
+        if isinstance(mesh, Harness):
+            self.mesh = mesh = mesh.mesh
         args = SimpleNamespace(
             vocab_size=V, padded_vocab_size=V, max_batch_size=ROWS, max_top_k=32, cluster_shape=tuple(mesh.shape),
             pad_logits_to_power_of_2=True,
             model_config={"SAMPLING_AG_CONFIG": {"allow_force_argmax": False, "num_links": 2,
                                                  "topology": ttnn.Topology.Ring}})
         self.s = QB2Sampling(mesh, self.ccl, args)
-        self.s.enable_min_p()
+        if min_p:
+            self.s.enable_min_p()
         self.s.enable_device_grammar()
         self.logits = ttnn.empty((1, 1, ROWS, V // 4), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                                  memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -188,6 +191,31 @@ def scenario(h, traced, label):
     check(got3 <= b3, f"{label} mask + min_p: {sorted(got3)} within {sorted(b3)}")
 
 
+def single_allowed(h, label, min_p=True):
+    """The grammar allows one token (7) whose logit is far below the others: every row must draw it, whatever its
+    logit (+20 .. -90), k, temperature and min_p."""
+    x = torch.randn(ROWS, V, generator=torch.Generator().manual_seed(9)) * 1.5 + 5.0
+    lv = [20.0, 0.0, -8.0, -20.0, -30.0, -45.0, -60.0, -90.0]
+    rc = [(0.0, 1, 0.0), (1.0, 32, 0.005), (1.0, 32, 0.0), (0.6, 32, 0.005)]  # (temp, k, min_p) per row in a group
+    for r in range(ROWS):
+        x[r, 7] = lv[r // 4]
+    h.set_logits(x)
+    only7 = torch.zeros(ROWS, V, dtype=torch.bool)
+    only7[:, 7] = True
+    h.s.update_grammar_bitmask(pack(only7))
+    cfg = [rc[r % 4] for r in range(ROWS)]
+    h.set_params([c[1] for c in cfg], [1.0] * ROWS, [c[0] for c in cfg], [c[2] if min_p else 0.0 for c in cfg],
+                 [31 + r for r in range(ROWS)])
+    bad = {}
+    for _ in range(4):
+        t = h.sample(grammar=True)
+        for r in range(ROWS):
+            if int(t[r]) != 7:
+                bad.setdefault((lv[r // 4], cfg[r]), set()).add(int(t[r]))
+    check(not bad, f"{label} single allowed token at logit +20..-90 always drawn"
+                   f"{'' if not bad else ': wrong draws (logit, (T, k, min_p)) -> tokens ' + str(sorted(bad.items()))}")
+
+
 def per_row(t):
     return ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float().flatten()
 
@@ -236,14 +264,20 @@ def main():
         h = Harness(mesh)
         scenario(h, traced=False, label="eager")
         scenario(h, traced=True, label="traced")
-        bound_watch(h, traced=False, label="eager")
-        bound_watch(h, traced=True, label="traced")
         # traced replay picks up a new mask: allow only token 7 for every row
         only7 = torch.zeros(ROWS, V, dtype=torch.bool)
         only7[:, 7] = True
         h.s.update_grammar_bitmask(pack(only7))
         t = h.sample(grammar=True, traced=True)
         check(bool((t == 7).all()), f"traced replay with a new mask (only token 7): {sorted(set(t.tolist()))}")
+        if h.trace is not None:
+            ttnn.release_trace(mesh, h.trace)
+            h.trace = None
+        bound_watch(h, traced=False, label="eager")
+        bound_watch(h, traced=True, label="traced")  # captures a new trace (bound-watch logits)
+        single_allowed(h, "eager (min_p enabled)")
+        h2 = Harness(h, min_p=False)
+        single_allowed(h2, "eager (sampler without min_p)", min_p=False)
         if h.trace is not None:
             ttnn.release_trace(mesh, h.trace)
     finally:

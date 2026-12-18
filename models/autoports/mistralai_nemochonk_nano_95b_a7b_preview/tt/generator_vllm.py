@@ -208,8 +208,13 @@ class NemoChonkForCausalLM:
         seeds = per_slot("seed", None)
         seeds = [int(s) if s is not None else int(torch.randint(0, 2**30, ())) for s in seeds]
         top_k, temps, min_p = per_slot("top_k", 1), per_slot("temperature", 0.0), per_slot("min_p", 0.0)
-        # rows whose top-k is unbounded (unset -> vocab size) with min_p: the 32-candidate bound is the only cut
-        watch = [1.0 if (t > 0 and m > 0 and (k <= 0 or k > 32)) else 0.0 for k, t, m in zip(top_k, temps, min_p)]
+        # live rows (position >= 0; padded decode rows are -1) whose top-k is unbounded (unset -> vocab size) with
+        # min_p: the 32-candidate bound is the only cut there
+        live = [False] * self.gen.B
+        for s, p in zip(slots, torch.as_tensor(positions).flatten().tolist()):
+            live[s] = p >= 0
+        watch = [1.0 if (a and t > 0 and m > 0 and (k <= 0 or k > 32)) else 0.0
+                 for a, k, t, m in zip(live, top_k, temps, min_p)]
         self._watch_seen |= any(watch)
         self.gen.set_sampling(top_k=top_k, top_p=per_slot("top_p", 1.0), temperature=temps, seed=seeds,
                               seed_positions=positions, min_p=min_p, min_p_watch=watch)

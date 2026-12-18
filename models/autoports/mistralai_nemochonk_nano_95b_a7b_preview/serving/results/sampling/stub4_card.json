@@ -6,18 +6,18 @@
    "top_p": 1.0,
    "min_p": 0.005
   },
-  "seconds": 5.5,
+  "seconds": 6.8,
   "stats_delta": {
-   "decode_steps": 197,
+   "decode_steps": 198,
    "host_sampled": 0,
-   "device_sampled": 197,
-   "device_grammar_steps": 191,
-   "prefill_sampled_steps": 11,
+   "device_sampled": 198,
+   "device_grammar_steps": 193,
+   "prefill_sampled_steps": 9,
    "prefill_host": 0,
-   "prefill_device": 11,
-   "prefill_device_grammar": 11,
-   "minp_unbounded_draws": 308,
-   "minp_bound_may_bite": 163
+   "prefill_device": 9,
+   "prefill_device_grammar": 9,
+   "minp_unbounded_draws": 364,
+   "minp_bound_may_bite": 173
   },
   "decode_host_share": 0.0,
   "prefill_host_share": 0.0,
@@ -25,52 +25,52 @@
  },
  "outputs": {
   "think_high": {
-   "content": "Namecorr \u0438\u0437\u0431\u0443\u0443\u0447\u0443.",
-   "reasoning": "Stub reasoning step05",
+   "content": " maraq\u1f4a\u17c4\u1799\u17a5\u178f\u1782\u17b7\u178f\u1790\u17d2\u179b\u17c3 \u10db\u10eeentries",
+   "reasoning": "Stubnama bonds.",
    "tool_calls": [],
    "finish": "stop",
    "usage": 12
   },
   "think_low": {
-   "content": "Observ\u0446\u0456 \ubc1b fox",
-   "reasoning": "constants reasoning step Eng",
+   "content": " Delta quickproduct \u0628\u0637",
+   "reasoning": "Stub \u043c\u0435\u0434 hate\u7eed",
    "tool_calls": [],
    "finish": "stop",
    "usage": 11
   },
   "system": {
-   "content": "What is -specific retrieve  dispon\u00edvel?",
-   "reasoning": " \u0433\u0435\u4f9d\u0644\u064a\u0629 belangrijkste",
+   "content": null,
+   "reasoning": "<>\n \u10e6\u10d0\u10db step \u833b\u8f91ndef \u0cae\u0cbe\u0ca4 Who17 retrievetemper23?P Quart L Heartourn SANT hosts difficult\u00e9s\u17c1\u179f}]}\n \u0645\u0646\u0647 \u092c\u0948\u0920 \u090f\u0915 </>\n-sizeWeight \u043a\u0430\u043d \u10db\u10dd dif\u00edc /></script()), \u2022leme ush consomm membritu\u0abf\u0ab6gradient:`\u043b\u043e\u0433 \u0b2d\u0b3e\u0b2c hypotheses\u0634\u0627\u0646 wonder \u0442\u0435\u0433 jaw wa pref\u062f Price \u067e\u0627\u0631\u06ce\u0632 becomes requer Director",
    "tool_calls": [],
-   "finish": "stop",
-   "usage": 15
+   "finish": "length",
+   "usage": 60
   },
   "tool_call": {
    "content": null,
-   "reasoning": "Stub\u7ec7 step.",
+   "reasoning": " \u0646 reasoningorld\u0646\u0648",
    "tool_calls": [
     [
-     "get_\u0691",
-     "{\"city Way activit\u00e9uhub dump\u0c3e\u0c32\u0c41 substances \u0647\u064a\u7684\u89c4\u5b9a\u0688iy\u00ean connection\u4ef6Pos\u062e\u0627\u0628y\u00fck \u043e\u0445Can jusqu \u0aae\u0ac7\u0a9b\u1031\u1038\u1034ituurid CAP\u00db\u0930\u094d\u0915\u4e8c file Alum conceito \u092e\u093f\u0932\u0a42\u0a30\u057d\u056f \u0414\u043b\u044f izquier \u5e02\u093e\u0926\u043c\u0435\u043d\u0442 contro sampling\u2265\u0927\u094d\u092f\u0947\u0131m\u0131 PadreHoe strlen_entry enUsed Verwendung\u1005\u1039 etd883 porte ditof\u00fchl\u04d9\u0431 ther server\u091c\u0928 Environment cloudstmt-------- \u0570\u0561\u0580\u0581 Issue"
+     "substance \u09a8\u09bf\u09f0 rela",
+     "{\":n\": \"uh bi\u1ebft por\u00e9m\u0435\u043f\u0442 sod Wik\u0c32\u0c4d compil\u0f7c\u0f44\u043b\u0438\u043d\u0430\u0f0b\u0f42\u0f49\u0f72\u0f66ts comandogroep\u8267\u10e3\u10e0commh\u00f5es ust \u0646\u0646 \u0628\u06ce\u062a\u0942\u0924 anunci\u0bbf\u0bb5\u0dc4\u011fi siguroph habagatan\u517429 gebruik Cour comm\u552eAttr11 \u0437\u043e\u0440\u0438\u043b Communic \u672c'\u00e9c molti\u00e9gi\u0c3e\u0c35 milano tim \u0411\u0430\u0448\u04a1\u043e\u0440\u0442\u043e\u0441\u0442\u0430\u043d lack Album durchgef\u00fchrtrei\u0d9b \u062c\u0646\u0648\u0628 gente\u043e\u043b\u0434_tr\u094b\u0902 server\u6ce8\u610fzinha durante golf \u0441\u0435\u0431 est\u00e1 wouldn"
     ]
    ],
    "finish": "tool_calls",
    "usage": 80
   },
   "tool_result": {
-   "content": "Weather}'\u0648\u06cc\u06cc\u5e72",
-   "reasoning": " \u0c05\u0c02\u0c26 reasoning \u0647\u062f\u0641\u307e",
+   "content": "Weather \u064a\u0639 conflic segment",
+   "reasoning": " compens ei Manufact Care",
    "tool_calls": [],
    "finish": "stop",
    "usage": 11
   },
   "stream": {
-   "content": " streaming\u0418\u0419Gen",
-   "reasoning": "\uc72c\u83dc \u044d\u043b \u062f\u06d5\u0643"
+   "content": " \u00ea\u00ee bounds fine",
+   "reasoning": " Tip reasoning \u043a\u043e\u043d\u0443\u0441 \u05d4\u05d1\u05e8"
   },
   "long_prompt": {
-   "content": "Sum hoje access\u597d\u5427 condiciones0iji\u0578\u0582\u0569\u0575\u0561\u0576initan UE Age3 word soul \"\n\u0434\u04e9\u04e9 word6\u093e\u0917\u0440\u0430\u043d word8=> puls Amount \u049b\u043e\u043b\u0434\u0430\u043d word\u0ba4\u0bbf\u0bb0la \u0928\u093f\u0930\u094d\u0935 Are \u09ac\u09a8\u09cd\u09a7 word Manual",
-   "reasoning": " \u0dba\u0dd4CiBr \u05d5\u05d5\u05d0",
+   "content": " \u067e\u0691mar \u0432\u0441\u0435\u0433\u043er\u00f3 word0 beoord \ud14c;-nav Sistema3 word soul word iyong\u0662\u0660 ws566zi Gel vital word9 word10 caracter\u00edstica\u0ba4\u0bbf\u0bb0 \u043c\u0435\u0445\u044b\u043d\u044b\u04a3 Scientific13 word14",
+   "reasoning": "Stub reasoning \u89e3 programma",
    "tool_calls": [],
    "finish": "length",
    "usage": 40

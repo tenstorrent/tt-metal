@@ -31,9 +31,12 @@ def stats():
         return {}
 
 
+RUN = f"pg{int(time.time())}-"  # salts unique to this run (prefix_check.py on the same server uses a / b)
+
+
 def chat(msgs, salt, n=40, tools=None):
     body = {"model": MODEL, "messages": msgs, "max_tokens": n, "temperature": 0, "reasoning_effort": "low",
-            "cache_salt": salt}
+            "cache_salt": RUN + salt}
     if tools:
         body["tools"] = tools
     req = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/chat/completions", data=json.dumps(body).encode(),

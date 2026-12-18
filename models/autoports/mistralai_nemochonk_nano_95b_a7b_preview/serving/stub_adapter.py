@@ -252,7 +252,7 @@ class NemoChonkStubForCausalLM:
 
     def _sample_row(self, logits: torch.Tensor, temp, top_k, top_p, seed, position, min_p=0.0, allowed=None) -> int:
         idx, probs = device_candidates(logits, temp, top_k, top_p, min_p, allowed)
-        if temp and min_p and min_p > 0 and not (top_k and 0 < int(top_k) <= 32):
+        if position >= 0 and temp and min_p and min_p > 0 and not (top_k and 0 < int(top_k) <= 32):
             # TTSampling bound watch: >= 32 of the gathered candidates pass the cut <=> >= 32 tokens pass overall
             x = logits.float() if allowed is None else logits.float().masked_fill(~allowed, float("-inf"))
             self.n_minp_watch += 1
