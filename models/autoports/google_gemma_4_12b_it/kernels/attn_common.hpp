@@ -81,7 +81,7 @@ constexpr uint32_t CB_MA = 10;
 constexpr uint32_t CB_MB = 11;
 constexpr uint32_t CB_LA = 12;
 constexpr uint32_t CB_LB = 13;
-constexpr uint32_t CB_CORR = 14;
+constexpr uint32_t CB_CORR = 32;  // ids >= 32: not used by the tilize/untilize helpers
 constexpr uint32_t CB_OA = 15;
 constexpr uint32_t CB_OB = 16;
 constexpr uint32_t CB_FIN = 17;
@@ -99,7 +99,7 @@ constexpr uint32_t CB_QROWS = 28;
 constexpr uint32_t CB_KOUT = 29;
 constexpr uint32_t CB_VOUT = 30;
 constexpr uint32_t CB_OSTK = 31;
-constexpr uint32_t CB_STK = 32;
+constexpr uint32_t CB_STK = 14;
 constexpr uint32_t CB_MREF = 33;
 constexpr uint32_t CB_SEL = 34;
 constexpr uint32_t CB_E = 35;

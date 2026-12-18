@@ -23,52 +23,50 @@ from .cores import m_cores
 HERE = os.path.dirname(os.path.abspath(__file__))
 KDIR = os.path.join(os.path.dirname(HERE), "kernels")
 
-# kernels/attn_common.hpp
-(
-    CB_PLAN,
-    CB_K,
-    CB_V,
-    CB_MASK,
-    CB_SCAL,
-    CB_ZERO,
-    CB_QRM,
-    CB_Q,
-    CB_S,
-    CB_P,
-    CB_MA,
-    CB_MB,
-    CB_LA,
-    CB_LB,
-    CB_CORR,
-    CB_OA,
-    CB_OB,
-    CB_FIN,
-    CB_ORM,
-    CB_HX,
-    CB_COS,
-    CB_SIN,
-    CB_NW,
-    CB_SQ,
-    CB_HSC,
-    CB_RS,
-    CB_XN,
-    CB_QT,
-    CB_QROWS,
-    CB_KOUT,
-    CB_VOUT,
-    CB_OSTK,
-    CB_STK,
-    CB_MREF,
-    CB_SEL,
-    CB_E,
-    CB_ET,
-    CB_W,
-    CB_LINV,
-    CB_W2,
-    CB_ROUT,
-    CB_WSCR,
-    CB_RSCR,
-) = range(43)
+# kernels/attn_common.hpp (CB ids)
+CB_PLAN = 0
+CB_K = 1
+CB_V = 2
+CB_MASK = 3
+CB_SCAL = 4
+CB_ZERO = 5
+CB_QRM = 6
+CB_Q = 7
+CB_S = 8
+CB_P = 9
+CB_MA = 10
+CB_MB = 11
+CB_LA = 12
+CB_LB = 13
+CB_STK = 14
+CB_OA = 15
+CB_OB = 16
+CB_FIN = 17
+CB_ORM = 18
+CB_HX = 19
+CB_COS = 20
+CB_SIN = 21
+CB_NW = 22
+CB_SQ = 23
+CB_HSC = 24
+CB_RS = 25
+CB_XN = 26
+CB_QT = 27
+CB_QROWS = 28
+CB_KOUT = 29
+CB_VOUT = 30
+CB_OSTK = 31
+CB_CORR = 32
+CB_MREF = 33
+CB_SEL = 34
+CB_E = 35
+CB_ET = 36
+CB_W = 37
+CB_LINV = 38
+CB_W2 = 39
+CB_ROUT = 40
+CB_WSCR = 41
+CB_RSCR = 42
 RA_COUNT = 95
 HK_NONE, HK_Q, HK_K, HK_V, HK_KV = range(5)
 NONE = 0xFFFFFFFF
