@@ -391,6 +391,13 @@ def main():
                     f"gdn out sent {r(st[GDN,1,3].max())}, of all {r(st[HC,0,4].max())}, yp sent {r(st[HC,1,3].max())}, "
                     f"AR links {r(st[HUB,0,2])}/{r(st[HUB,1,2])}, rr {r(st[HC,0,5].max())}, hn written {r(st[HC,1,4].max())}"
                 )
+                LD = LEAD
+                print(
+                    f"  mix: HC ss sent {r(st[HC,1,10].max())}, leaders ssr {r(st[LD,0,10].max())}, hub ssr {r(st[HUB,0,10])}, "
+                    f"hub r mcast {r(st[HUB,1,10])}, HC r {r(st[HC,0,11].max())}, HC dp sent {r(st[HC,1,11].max())}, "
+                    f"leaders dpr {r(st[LD,0,12].max())}, hub dpr {r(st[HUB,0,12])}, hub h mcast {r(st[HUB,1,1])}, HC h {r(st[HC,0,13].max())}; "
+                    f"core starts min/max {r(st[:,0,0].min())}/{r(st[:,0,0].max())}"
+                )
     finally:
         ttnn.close_mesh_device(md)
 

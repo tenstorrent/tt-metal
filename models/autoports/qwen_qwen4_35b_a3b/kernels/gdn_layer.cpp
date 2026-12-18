@@ -249,16 +249,19 @@ void kernel_main() {
         wait_sem(get_semaphore(SEM_SS), 8);
         cb_reserve_back(cb_ssr, 8);
         cb_push_back(cb_ssr, 8);
+        stamp<cb_ts>(10);
     }
     if constexpr (Role::hc) {
         wait_sem(get_semaphore(SEM_R), 1);
         cb_reserve_back(cb_r, 4);
         cb_push_back(cb_r, 4);
+        stamp<cb_ts>(11);
     }
     if constexpr (Role::leader || Role::hub) {
         wait_sem(get_semaphore(SEM_DP), 8);
         cb_reserve_back(cb_dpr, 72);
         cb_push_back(cb_dpr, 72);
+        stamp<cb_ts>(12);
     }
     if constexpr (Role::hc) {
         wait_sem(get_semaphore(SEM_H), 1);
@@ -266,6 +269,7 @@ void kernel_main() {
         cb_push_back(cb_h, 8);
         cb_reserve_back(cb_inj, 4);
         cb_push_back(cb_inj, 4);
+        stamp<cb_ts>(13);
     }
     if constexpr (Role::proj || Role::hc) {
         noc_async_read_barrier();
@@ -357,12 +361,14 @@ void kernel_main() {
         const uint32_t lx = get_arg_val<uint32_t>(1), ly = get_arg_val<uint32_t>(2);
         cb_wait_front(cb_ss, 1);
         send_to(get_read_ptr(cb_ss), 4096, lx, ly, raddr(NCT("off_ssr")) + (j % 8) * 4096, s_ss);
+        stamp<cb_ts>(10);
         if constexpr (Role::leader) {
             cb_wait_front(cb_ssl, 1);
             send_to(get_read_ptr(cb_ssl), 4096, hub_x, hub_y, raddr(NCT("off_ssr")) + (j / 8) * 4096, s_ss);
         }
         cb_wait_front(cb_dp, 9);
         send_to(get_read_ptr(cb_dp), 9 * 4096, lx, ly, raddr(NCT("off_dpr")) + (j % 8) * 9 * 4096, s_dp);
+        stamp<cb_ts>(11);
         if constexpr (Role::leader) {
             cb_wait_front(cb_dl, 9);
             send_to(get_read_ptr(cb_dl), 9 * 4096, hub_x, hub_y, raddr(NCT("off_dpr")) + (j / 8) * 9 * 4096, s_dp);
@@ -387,6 +393,7 @@ void kernel_main() {
     if constexpr (Role::hub) {
         cb_wait_front(cb_r, 4);
         mcast_tiles(cb_r, 0, 4, CA(A_HCR), CA(A_HCR + 1), CA(A_HCR + 2), CA(A_HCR + 3), CA(A_HCR + 4), s_r);
+        stamp<cb_ts>(10);
         cb_wait_front(cb_h, 8);
         cb_wait_front(cb_inj, 4);
         {
