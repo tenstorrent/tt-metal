@@ -116,7 +116,8 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
     keyss = [dec.read_keys(c) for c in range(nd)]
     fails = []
     if kv_before is not None:  # exactly one appended K|V row per active user over all chips
-        changed = sum(int((a != b).any(1).sum()) for a, b in zip(kv_before, snap()))
+        # bit patterns: the never-written rows of a fresh cache hold arbitrary bf16 (NaN != NaN as values)
+        changed = sum(int((a.view(torch.int16) != b.view(torch.int16)).any(1).sum()) for a, b in zip(kv_before, snap()))
         nact = sum(1 for t in ts if t >= 0)
         print(f"RES b{batch} inactive rows: changed cache rows {changed} (active users {nact})", flush=True)
         if changed != nact:
