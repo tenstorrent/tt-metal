@@ -43,7 +43,7 @@ def bind(
     grid = mesh.compute_with_storage_grid_size()
     assert queries in (1, 2, 4)
     pt_bytes = table.shape[-1] * 4
-    assert shards in (1, 2, 4) and queries % shards == 0
+    assert shards in (1, 2, 4, 8) and shards <= 2 * queries
     if shards > 1:
         assert fabric
     else:
@@ -100,7 +100,7 @@ def bind(
     stripe = {1: 30720, 2: 26624, 4: 14336}[queries]
     cbs = [
         # Keep the ID exchange CB first, with one common base address.
-        cb(9, 4 * group_size),
+        cb(9, 4 * max(ranks, group_size)),
         cb(0, 1),
         cb(1, 4 + (pt_bytes + 2047) // 2048),
         cb(2, 4),

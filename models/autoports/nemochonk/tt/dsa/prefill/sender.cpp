@@ -21,7 +21,7 @@ void kernel_main() {
     PacketHeaderPool::reset();
     auto fwd = PacketHeaderPool::allocate_header();
     auto bwd = PacketHeaderPool::allocate_header();
-    cb_reserve_back(IDS, 4 * GROUP);
+    cb_reserve_back(IDS, 4 * ID_ROWS);
     const uint32_t addr = get_write_ptr(IDS) + rank * block;
     fabric.open_finish();
 
@@ -63,6 +63,9 @@ void kernel_main() {
         noc_semaphore_wait(arrived, 3);
         noc_semaphore_set(arrived, 0);
         for (uint32_t i = 0; i < WORKERS; ++i) {
+            if (i % SHARDS >= QUERIES) {
+                continue;
+            }
             const auto xy = get_arg_val<uint32_t>(3 + i);
             noc_async_read(get_noc_addr(xy >> 16, xy & 65535, addr), addr, block);
             noc_async_read_barrier();

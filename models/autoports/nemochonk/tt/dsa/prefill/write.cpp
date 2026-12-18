@@ -280,14 +280,29 @@ inline void merge(uint32_t id, uint32_t first, uint32_t nr, uint32_t local) {
     }
 }
 
-inline void share() {
+inline void share(uint32_t id, uint32_t ids) {
     const uint32_t xy = get_arg_val<uint32_t>(SENDER_ARG);
     noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(READY)), 1);
     noc_async_atomic_barrier();
     auto done = words(get_semaphore(DELIVERED));
+    if constexpr (SPLIT == 2) {
+        if (id % SHARDS >= QUERIES) {
+            noc_semaphore_wait(done, 1);
+            noc_semaphore_set(done, 0);
+            return;
+        }
+    }
     // Three incoming blocks and one local read-complete notification.
     noc_semaphore_wait(done, 4);
     noc_semaphore_set(done, 0);
+    if constexpr (SPLIT == 2) {
+        const auto target = get_arg_val<uint32_t>(9 + id + QUERIES);
+        constexpr auto bytes = GROUP * TOP * 4;
+        noc_async_write(ids + bytes, get_noc_addr(target >> 16, target & 65535, ids), bytes);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(target >> 16, target & 65535, get_semaphore(DELIVERED)), 1);
+        noc_async_atomic_barrier();
+    }
 }
 
 }  // namespace pf
@@ -330,7 +345,7 @@ void kernel_main() {
         Counters perf;
         perf.entry = stamp();
         if (RANKS > 1 || sparse) {
-            cb_reserve_back(IDS, 4 * GROUP);
+            cb_reserve_back(IDS, 4 * ID_ROWS);
             const auto dst_id = get_write_ptr(IDS);
             if (sparse) {
                 const auto end = start + mine + owned;
@@ -343,7 +358,7 @@ void kernel_main() {
                 }
             }
             if constexpr (RANKS > 1) {
-                share();
+                share(id, dst_id);
             }
             if (const auto trace = get_arg_val<uint32_t>(7)) {
                 const auto debug = TensorAccessor(pa, trace, TOP * 4);
@@ -354,7 +369,7 @@ void kernel_main() {
                 }
                 noc_async_write_barrier();
             }
-            cb_push_back(IDS, 4 * GROUP);
+            cb_push_back(IDS, 4 * ID_ROWS);
         }
         perf.index = stamp();
         for (uint32_t r = 0; r < nr; ++r) {

@@ -153,7 +153,7 @@ void kernel_main() {
             }
         }
         if (sparse) {
-            cb_wait_front(IDS, 4 * GROUP);
+            cb_wait_front(IDS, 4 * ID_ROWS);
             invalidate_l1_cache();
         }
         for (uint32_t r = 0; r < live_rows(first, id, live); ++r) {
@@ -203,7 +203,7 @@ void kernel_main() {
             }
         }
         if (sparse) {
-            cb_pop_front(IDS, 4 * GROUP);
+            cb_pop_front(IDS, 4 * ID_ROWS);
         }
     }
 }

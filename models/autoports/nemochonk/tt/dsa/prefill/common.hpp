@@ -8,9 +8,11 @@ constexpr bool KEY_NORM = get_compile_time_arg_val(7) != 0;
 constexpr uint32_t TOKENS = get_compile_time_arg_val(0), WORKERS = get_compile_time_arg_val(1);
 constexpr uint32_t RANKS = get_compile_time_arg_val(9);
 constexpr uint32_t SHARDS = get_compile_time_arg_val(10);
-constexpr uint32_t LOCAL_ROWS = QUERIES / SHARDS;
-constexpr uint32_t GROUP = LOCAL_ROWS * RANKS;
-static_assert(WORKERS % SHARDS == 0 && QUERIES % SHARDS == 0);
+constexpr uint32_t SPLIT = SHARDS > QUERIES ? 2 : 1;
+constexpr uint32_t LOCAL_ROWS = QUERIES * SPLIT / SHARDS;
+constexpr uint32_t ID_ROWS = LOCAL_ROWS * RANKS;
+constexpr uint32_t GROUP = ID_ROWS / SPLIT;
+static_assert(WORKERS % SHARDS == 0 && QUERIES * SPLIT % SHARDS == 0);
 static_assert(SHARDS == 1 || RANKS == 4);
 constexpr uint32_t EPOCH = GROUP * WORKERS;
 constexpr uint32_t CHUNK = get_compile_time_arg_val(2), TOP = 2048;
@@ -28,7 +30,11 @@ constexpr uint32_t rows(uint32_t t, uint32_t size, uint32_t valid) {
 // rows per rank and consumes their IDs directly from the ring sender.
 constexpr uint32_t group_start(uint32_t epoch, uint32_t id) { return epoch + id / SHARDS * SHARDS * GROUP; }
 constexpr uint32_t query_row(uint32_t first, uint32_t id, uint32_t r) {
-    return first + r / LOCAL_ROWS * QUERIES + (id % SHARDS) * LOCAL_ROWS + r % LOCAL_ROWS;
+    // Each worker in the second half receives rows of ranks 2 and 3
+    // from the corresponding worker in the first half.
+    const auto shard = id % SHARDS;
+    const auto rank = r / LOCAL_ROWS + (shard / QUERIES) * GROUP;
+    return first + rank * QUERIES + (shard % QUERIES) * LOCAL_ROWS + r % LOCAL_ROWS;
 }
 constexpr uint32_t live_rows(uint32_t first, uint32_t id, uint32_t live) {
     if constexpr (SHARDS == 1) {
