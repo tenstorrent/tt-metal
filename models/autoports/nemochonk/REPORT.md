@@ -1,4 +1,4 @@
-Current item: Separate router stalls from prompt plan construction at 512 and 2048 rows | Started 2026-12-18T10:30:48Z | Next: Review six-shard runs and compare B1 reader timing | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
+Current item: Correct multicast expert bank order after failed exact-output check | Started 2026-12-18T10:32:14Z | Next: Assess all captured long attention windows and schedule GPQA checkpoint | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1327,3 +1327,5 @@ Admission trial. Added opt-in --interleave PREFILL DECODE to forward existing pl
 10:30 UTC. 1797589769 GDP 2048 all exact, modes 1799878557691/2899390185467/3998901813243 at 2369.2/2316.0/2324.0 µs vs about 2397. At T32768, saving 81 µs × 512 = 41.5 ms. Verify gain with other prompt changes. 1797589804 L5 pos32768 unfiltered vs TP-filtered 162.87→156.39 µs. Await single-rank prefix variant and compare below 32K too.
 
 Planner profiling, estimate 0.13 h. L5 T2048 router in 1797589565 receives first 112 ready scores at ~240 µs, finishes plan at ~1360 µs. Last projection ends ~1130 µs, bounding exposed latency by 230 µs if computation and handshakes afterward are unchanged. 20480 IDs, ~74 cycles per ID between these two events. If 10 inner-loop cycles/ID could be removed the planner would save 152 µs. Instrument all six stages, then unroll and encode halfword offsets in the per-expert state table. Verify all published fields bitwise.
+
+10:32 UTC. 1797589819 L48 isolated synthetic 131072/524288/1048064 prefill 11.96/22.30/32.83 µs/token, matched full selection. 1797589878 d82583cfaf failed standalone relative error check on opt-in latent multicast mode 2 (1.31403 vs limit 0.02). Baseline/unicast mode 1 both 0.002045 and 2249/2247 µs at T513. The W2 argument list sorted to find multicast corners doubles as a W1 read list in original bank order. Sorting changes activation positions and allows W2 to wait on the wrong counter for a given W1. Keep original order and compute endpoints once on W2 without moving any bank or signal. Recheck all modes, estimate 0.07 h. No release configuration uses the failed path.

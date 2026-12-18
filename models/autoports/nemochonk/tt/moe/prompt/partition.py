@@ -140,11 +140,11 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             ]
             dest = endpoints[lane::lanes] if lane < lanes else [0] * 8
             if k == 32 and 2 <= Pipeline.latent_push <= 4:
-                # Position in this list only affects signal order on W2.
-                # Each destination gets a distinct counter per source bank.
-                dest = sorted(dest)
-                assert dest == list(range(dest[0], dest[0] + 8))
-                assert dest[0] >> 16 == dest[-1] >> 16
+                # This is also W2's source list. Preserve its bank order
+                # for both the gather offsets and per-source counters.
+                endpoints_y = sorted(dest)
+                assert endpoints_y == list(range(endpoints_y[0], endpoints_y[0] + 8))
+                assert endpoints_y[0] >> 16 == endpoints_y[-1] >> 16
             own = sources[lane::3] if Pipeline.assemble_up and lane < 3 else []
             wr[c.x][c.y] = [
                 i,

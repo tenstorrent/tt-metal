@@ -160,6 +160,17 @@ void kernel_main() {
     // buffers. Capture the initial address before the W2 write pointer
     // starts rolling over its two slots. W1 allocates lead slots instead.
     const uint32_t activation_base = get_write_ptr(0);
+#if MOE_LATENT_PUSH >= 2
+    // Read physical endpoints independently of the W1 bank mapping.
+    uint32_t low = get_arg_val<uint32_t>(4), high = low;
+    if constexpr (k == 32) {
+        for (uint32_t j = 1; j < 8; ++j) {
+            const auto xy = get_arg_val<uint32_t>(4 + j);
+            low = xy < low ? xy : low;
+            high = xy > high ? xy : high;
+        }
+    }
+#endif
     static_assert(lead <= 3 && !MOE_ASSEMBLE_UP && MOE_GROUP == 32);
 #endif
     auto reorder = [&](uint32_t g) {
@@ -207,8 +218,8 @@ void kernel_main() {
             noc_async_write_one_packet(from, remote(xy, to), strip);
         }
 #else
-        const auto first = get_arg_val<uint32_t>(noc_index == 0 ? 4 : 11);
-        const auto last = get_arg_val<uint32_t>(noc_index == 0 ? 11 : 4);
+        const auto first = noc_index == 0 ? low : high;
+        const auto last = noc_index == 0 ? high : low;
         const auto target = get_noc_multicast_addr(first >> 16, first & 65535, last >> 16, last & 65535, to);
         noc_async_write_multicast(from, target, strip, 8);
 #endif
