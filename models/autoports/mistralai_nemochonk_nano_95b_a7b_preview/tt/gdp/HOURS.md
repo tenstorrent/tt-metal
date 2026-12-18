@@ -34,3 +34,6 @@ Actual hours include waiting for the shared device queue (30-40 min per job befo
 | 28 | chunked P3: Q / K norms from the Gram diagonals | 0.5 | 0.4 | reverted (d57e0ca): P3 not compute-bound (0.95 -> 0.94 ms), o 1.96e-3 -> 2.01e-3 |
 | 29 | chunked: lo-part matmuls at lower fidelity | 0.3 (expected P2 -0.2 ms) | 0.3 | kept HiFi2 (86ca948): accuracy identical, P2 1.21 -> 1.10, P3 0.94 -> 0.90 ms at 8192; LoFi no faster, o +0.004e-3 |
 | 30 | P1 inverse: -M_k masks, correction accumulated onto a DST copy of Inv_k (no rsub) | 0.3 (expected -4 us per item) | 0.3 | kept (fd48cf6): inverse 21.7 -> 17.4 us per item; P1 compute 85 us per item |
+| 31 | P1 gate: one fused SFPU pass per tile (sub, clamp, exp, mask / b / column factors, sign, round) | 0.5 (expected gate 21.7 -> ~16 us per item) | 0.5 | kept (b45bf19) for accuracy only: gate unchanged (21.9 us; the passes were not the bound), o relerr 2.008e-3 -> 1.960e-3 |
+| 32 | prefill wo: HiFi3 + 2D-multicast config (bench_gdp_proj BENCH_SHAPE=384,3072) | 0.4 (expected wo 0.45 -> 0.30 ms at 8192) | 0.4 | kept (c130cab): GDP y relerr 5.6e-3 -> 4.15e-3; wo 0.45 -> 0.38 ms at 8192 (synced) |
+| 33 | profiling infrastructure: P2 / P3 zones, one phase's zones at a time, profiler drained per phase | 0.3 | 0.5 | kept; P2 profile: math thread 4.04 us per chunk, no input waits (compute-bound) |
