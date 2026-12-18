@@ -384,6 +384,11 @@ def test_pack(
         configuration.run(perf_report)
         return
 
+    if make_config is not None and TestConfig.BUILD_MODE != BuildMode.PRODUCE:
+        # the result buffer still holds the output of an earlier run on the same stimuli: fill it with the sentinel,
+        # so a tile this kernel does not write cannot match the golden
+        configuration.variant_stimuli.clear_result_buffer(TestConfig.TENSIX_LOCATION)
+
     if equiv_out is not None:
         # the raw L1 bytes of the result tiles, for the form equivalence check
         raw_bytes = tile_cnt_A * EQUIV_TILE_BYTES[formats.output_format]
