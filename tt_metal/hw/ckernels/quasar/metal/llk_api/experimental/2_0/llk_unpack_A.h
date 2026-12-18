@@ -5,16 +5,20 @@
 #pragma once
 
 // Quasar 2.0 LLK unpack A: same names and signatures as Blackhole's experimental/2_0/llk_unpack_A.h. One operand to
-// SrcA (Unp0, fixed buffer-descriptor id) with llk_unpack_A*, or straight to Dest with llk_unpack_A_to_dest*.
+// SrcA (Unp0, fixed buffer-descriptor id) or with a broadcast to SrcB (Unp1) with llk_unpack_A*, or straight to Dest
+// with llk_unpack_A_to_dest*.
 
 #include <cstdint>
 
 #include "experimental/2_0/llk_hw_configure.h"
+#include "llk_unpack_unary_broadcast_operands.h"
 #include "llk_unpack_unary_operand.h"
 #include "llk_unpack_unary_operand_to_dest.h"
 
 /**
- * @brief Init for unpacking one operand to SrcA: Unp0 descriptor at `l1_base`, register formats, one-tile MOP.
+ * @brief Init for unpacking one operand: buffer descriptor at `l1_base`, register formats, MOP. To SrcA (Unp0, one-tile
+ * MOP); with a broadcast (ROW / COL / SCALAR) to SrcB (Unp1; full 32x32 tiles, and no Float32 at a 32-bit Dest, which
+ * SrcB would narrow to Tf32). Unpack to Dest is @ref llk_unpack_A_to_dest_init.
  * @tparam DESC: Operand descriptor.
  * @param l1_base: Buffer-descriptor base (16B units); tile indices of @ref llk_unpack_A are relative to it.
  */
@@ -29,10 +33,32 @@ __attribute__((noinline)) void llk_unpack_A_init(
     [[maybe_unused]] const std::uint32_t within_face_16x16_transpose = 0,
     const std::uint32_t l1_base = 0) {
     static_assert(
-        BType == BroadcastType::NONE && !acc_to_dest && binary_reuse_dest == EltwiseBinaryReuseDestType::NONE,
-        "Quasar 2.0 llk_unpack_A_init: no broadcast, Dest accumulation or Dest reuse.");
+        !acc_to_dest && binary_reuse_dest == EltwiseBinaryReuseDestType::NONE,
+        "Quasar 2.0 llk_unpack_A_init: no Dest accumulation or Dest reuse.");
     LLK_ASSERT(
         transpose_of_faces == 0 && within_face_16x16_transpose == 0, "Quasar 2.0 llk_unpack_A_init: no transpose");
+    if constexpr (BType != BroadcastType::NONE) {
+        static_assert(
+            ckernel::experimental::llk_fpu_operand_format<DESC.format, is_fp32_dest_acc_en>(),
+            "unary broadcast (Quasar 2.0): unsupported operand format (Float16_b / Float32 / MxFp8R / MxFp8P / "
+            "MxInt8).");
+        static_assert(
+            DESC.shape.face_r_dim == ckernel::MAX_FACE_R_DIM &&
+                DESC.shape.num_faces_r_dim == ckernel::MAX_NUM_FACES_R_DIM &&
+                DESC.shape.num_faces_c_dim == ckernel::MAX_NUM_FACES_C_DIM,
+            "unary broadcast (Quasar 2.0): 32x32 tiles only.");
+        static_assert(
+            !(is_fp32_dest_acc_en && DESC.format == DataFormat::Float32),
+            "unary broadcast (Quasar 2.0): Float32 at a 32-bit Dest would narrow to Tf32 through SrcB.");
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(
+            DESC.shape, l1_base, static_cast<std::uint32_t>(DESC.format));
+        _llk_unpack_configure_unary_<p_unpacr::UNP_B>(
+            ckernel::experimental::llk_detail::src_format(DESC.format, is_fp32_dest_acc_en));
+        _llk_unpack_unary_broadcast_operands_init_<BType, is_fp32_dest_acc_en>(
+            ckernel::trisc::BFD_ID_UNP1, DESC.shape, 1 /*num_tiles*/);
+        ckernel::experimental::llk_detail::tdma_guard_set_base<ckernel::experimental::llk_detail::UNP1>(l1_base);
+        return;
+    }
     ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(
         DESC.shape, l1_base, static_cast<std::uint32_t>(DESC.format));
     constexpr std::uint8_t bfd = ckernel::trisc::BFD_ID_UNP0;
@@ -48,7 +74,7 @@ __attribute__((noinline)) void llk_unpack_A_init(
     ckernel::experimental::llk_detail::tdma_guard_set_base<ckernel::experimental::llk_detail::UNP0>(l1_base);
 }
 
-/** @brief Unpack L1 tile `l1_tile` (relative to the init's base) into SrcA. */
+/** @brief Unpack L1 tile `l1_tile` (relative to the init's base) into SrcA, or with a broadcast into SrcB. */
 template <
     ckernel::experimental::LLKMemDescriptor DESC,
     bool is_fp32_dest_acc_en = false,
@@ -56,6 +82,11 @@ template <
     bool acc_to_dest = false,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE>
 inline void llk_unpack_A(const std::uint32_t l1_tile, [[maybe_unused]] const std::uint32_t dst_index = 0) {
+    if constexpr (BType != BroadcastType::NONE) {
+        ckernel::experimental::llk_detail::tdma_guard_note<ckernel::experimental::llk_detail::UNP1>();
+        _llk_unpack_unary_broadcast_operands_(l1_tile, DESC.shape);
+        return;
+    }
     ckernel::experimental::llk_detail::tdma_guard_note<ckernel::experimental::llk_detail::UNP0>();
     _llk_unpack_unary_operand_<p_unpacr::UNP_A>(l1_tile, DESC.shape);
 }
