@@ -155,10 +155,13 @@ void kernel_main() {
             for (uint32_t i = 0; i < 3; ++i) {
                 mul_tiles(cb_n, cb_c, i, C_M1, i);
             }
+            // N is tf32 and the masks 0 / 1: N * M_1 and I - N * M_1 (zero diagonal) are exact, no rounding
+            reconfig_data_format(cb_c, cb_c);
+            sub_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb_c);
             for (uint32_t i = 0; i < 3; ++i) {
-                rsub(cb_c, C_I, i);
+                sub_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb_c, C_I, i);
             }
-            commit(3);
+            commit();
             packn(cb_inv, 0, 3);
             rel();
             for (uint32_t l = 1; l < 5; ++l) {
@@ -168,7 +171,7 @@ void kernel_main() {
                 for (uint32_t i = 0; i < 3; ++i) {
                     mul_tiles(cb_n, cb_c, i, C_M1 + l, i);
                 }
-                commit(3);
+                commit();  // exact (mask product)
                 packn(cb_ob, 0, 3);
                 rel();
                 cb_wait_front(cb_ob, 3);

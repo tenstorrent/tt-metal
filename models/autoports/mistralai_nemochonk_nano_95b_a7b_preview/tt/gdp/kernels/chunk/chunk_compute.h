@@ -70,8 +70,11 @@ ALWI void rnd(uint32_t d) {
 // hand DST to the packer; nr > 0 first rounds tiles 0 .. nr-1 to tf32 (every tile the next phase reads through
 // srcA / srcB: matmul operands, FPU eltwise operands, copies of non-UnpackToDestFp32 CBs)
 ALWI void commit(uint32_t nr = 0) {
+    if (nr) {
+        MATH((::ckernel::llk_math_eltwise_unary_sfpu_init<::SfpuType::unused>([]() {})));
+    }
     for (uint32_t d = 0; d < nr; ++d) {
-        rnd(d);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::gc_round_tf32<8>, d, VectorMode::RC)));
     }
     tile_regs_commit();
     tile_regs_wait();
