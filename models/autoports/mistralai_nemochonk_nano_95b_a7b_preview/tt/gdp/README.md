@@ -285,3 +285,10 @@ within run-to-run noise; accuracy identical); off. With the GC_EXPT 3 result (no
 (-16 KB per item: -0.07 ms) P3 is bound by its aggregate DRAM bytes (~350 GB/s marginal), not by read latency.
 Remaining byte cuts measured on the CPU model (tf32 operands, decay spikes): W in bf16 o 4.84e-4 -> 5.33e-4
 (acceptable, -24 KB per item, needs a rounding pass in the compute-bound P1), U0 in bf16 1.61e-3 (rejected).
+**Conv rows** (NEMO_GDP_CONV_ROWS, default since 8b620de, job gdp_convrows2): the decode conv's SFPU passes (3 adds,
+silu, tf32 round) only on the rows read later: wave 1 rows 0..15 (VectorMode::R), wave 2 the v rows (rows 0..7 of faces
+2, 3 through a faces-2/3 SFPU wrapper; an SFPU iteration covers 4 rows x 8 even or odd columns, so 6 rows need 4
+iterations). Updates bit-identical. B=1 two-wave trace: dense 3.0 -> 2.1 us, v conv + U4 2.7 -> 1.3 us, p sent 38.96 ->
+37.54 us; per program 50.40 -> 49.20 us (B=1), 112.09 -> 106.15 us (B=16 upc2). What is left after the wave-2 landing at
+B=1 (33.4 us): v conv + U4 1.3, output (gate, RMSNorm, o_norm) 2.6, p write 0.2; the state update ends at 42.1 us,
+~2 us before the program ends (wo + CCL).
