@@ -12193,6 +12193,93 @@ platforms).**
 - Not priced here: a 2D il_starve (S overtaken by F's newer blocks until the slot window closes, per block in
   max-plus) for the stock and read-ahead in1 senders, and the same for the in0 senders over shards (R2D-1's transient).
 
+### 2.58 Straddled banks' block boundary priced; the offline harness's die mode; PLN-4 / PLN-5 / PLN2-1 evidence (PLN3, 2026-12-18)
+
+Branch `tcheda/automatmul-pln3` (on f1efe3909e4, merged with 6a78eae02aa). Offline harness `scratchpad/pln3/h`; device
+exabox **291303** (QB2 qb2-120-p03t06 dies 0-3: 0x1fdf 7 west, 0x27ff, 0x1bff, 0x1ffb) and **291302** (Galaxy
+bh-glx-110-a09u08 dies 10 (0x3ffb) and 0); tree pln3_f1efe3909e4 (= tcheda/automatmul f1efe, fresh clone, gated build,
+-Werror); template v2 (pln3_ibw15w.sbatch = PLN2's), reset first, end reset served, host reset on exit. Every amm arm a
+forced config (AMM_1D_*), ABBA; zones `pln3_zones.py` = PLN2's + the strip read's S_ISS / S_BAR (block issue / landed);
+scripts `scratchpad/pln3/job/scripts`, outputs `scratchpad/pln3/dev/out_29130{2,3}`, tools `scratchpad/pln3/tools`
+(ab.py, sz.py, bank.py). PCC 0.999965 every arm.
+
+**The offline harness ran in die mode since HRV2 (process note).** PLN2's harness (`scratchpad/pln2/h/pharn.cpp`, used
+for every PLN2 gate since its HRV2 merge b80cbb15745, and copied here) built `WeightLayout::phys_x` from each case's die
+columns (the pre-HRV2 probe), while the op plans on `hw::model_columns` on every die (§2.53). So the PLN2 numbers in
+§2.54 from the HRV2 merge on (830 / 498 per-die moves, prices, accuracy) are die-mode numbers. The harness now takes
+HRV2's probe by default (as `scratchpad/r2d2/h/pharn.cpp`: the column model, the readers' east anchor at
+model_east_anchor, the die's columns as die_phys_x for the guard; `die=1` the old probe). In model mode the QB2 dies plan
+identically (0 of 664 suite cells differ between qb2 and d1-d3). The apparent "die 0 picks sub84_m32 prep pcn 3 ibw 8
+near" was die mode (d0's 7-west columns); the op picks pcn 2 ibw 8 1x2 tt near on every die (13.394), measured 14.37 /
+13.09 us on d0 / d1 against tt-metal's 17.69-17.73 / 14.17 (289343): under tt, no release-bar question.
+
+**Landed: a straddled bank's strip block boundary.** A pcn that is not a multiple of the strip width puts a slice over two
+strips of different banks (sub84_m32 prep pcn 3: every one of its 22 slices reads 2 + 1 or 1 + 2 tiles from two banks;
+prepare_weight's strips are 2 tiles wide at N 2048). Such a reader lands its block at the later of its two doors and,
+with the strip read's two slots (no read-ahead: block k + 1 issued after k's barrier), issues the next block only then.
+A door whose every reader straddles therefore has no reader that re-issues while it still serves block k: between its
+blocks it waits one strip read's latency from the block's start (L_RD_IN1: the next block's issue to its first request,
+the request's trip, the first response's trip and barrier). A door with one reader of its own keeps busy across the
+boundary (that reader re-issues as soon as its own block lands; tra_m32's zones: a bank's readers land block 0 over
+1.6-4.8 k cycles and the first re-issues at once). Price (cost1d `straddled_banks`, `ch_time_us(..., strad)`, the strip
+chain's W1): the period is at least the busiest straddled bank's door time + L1. From the slices and strip segments only
+(no die geometry, no constant). Debug hook 1D_STRAD=0: off (A / B only).
+- Measured (291303, us): pcn 3 ibw 8 tt near 16.651 / 16.650 (d0), 14.705 / 14.703 (d1); pcn 2 ibw 8 1x2 tt near 14.369 /
+  14.370, 13.090 / 13.086; amm near 14.58 / 12.90. Priced before / after at 1.35 GHz: model columns 13.401 / 15.817;
+  d0's columns 14.371 / 16.931; d1's 13.393 / 15.782 (pcn 2 13.174 / 15.101 / 13.174, unchanged). The pcn 3 price was
+  12-16 % light (it was die 0's die-mode pick); now 1.6 % over on d0, 7 % over on d1, pcn 2 picked on every die by 2.4 k
+  cycles.
+- Offline against 6a78eae02aa (model mode): 332 / 498 / fabric on: **0 picks, 0 prices move** (no suite pick is a
+  straddled layout); planning max 73 ms warm; determinism bit-identical (3 reps on fresh threads, fabric on, vs the suite
+  run). Accuracy (551): model mode stamped -0.010 / 0.065 -> -0.009 / 0.064, solved +0.004 / 0.055 (same); die mode
+  stamped -0.008 / 0.065 -> -0.008 / 0.064, solved +0.005 / 0.056 (same); the one record that moves is qb2 sub84_m32 prep
+  pcn 3 (sust 15.685): model -0.140 -> +0.008. No pick moves, so every built program is the base's (audit as 6a78eae02aa);
+  no device ABBA needed (the forced pcn 3 / pcn 2 pair above is the mechanism's check).
+
+**PLN2-1 (1D_KGRID) in model mode, measured.** Moves on f1efe: glx sub86o prep amm near -> tt near (a tie: with 1D_KGRID
+amm and tt near price the same at every clock; the base's amm lead was the grid saw near 1.275 GHz), glx tra_m32 prep
+pcn 1 -> pcn 2 1x2 ibw 16 (fabric off and on), glx il_q27_inproj prep fabric on ibw 32 -> 16 (290746: 0.979). The qb2
+sub86o fabric move of §2.54 was die mode. 291302 (us, new / old): glx sub86o tt / amm near d10 13.086 / 13.082 vs 13.155
+/ 13.169 (0.994), d0 13.269 / 13.281 vs 13.277 / 13.266 (1.000); tt-metal 14.37 / 14.70. glx tra_m32 pcn 2 / pcn 1 d10
+13.700 / 13.692 vs 13.645 / 13.635 (1.004), d0 13.985 / 13.981 vs 13.577 / 13.580 (1.030); tt-metal 14.25 / 16.02. **Still
+held**: tra_m32's move is slower on both Galaxy dies (and 290746: 1.013). Its cause is in two parts:
+- the clock solve: the 75 W Galaxy contour solves pcn 1 (64 cores) at 1.324 GHz and pcn 2 at 1.344, where the device
+  stamps 1.346 / 1.3475 (neither throttled; busy 323.9 k vs 299.9 k core-cycles puts pcn 1 just past the contour's 16-core
+  point). At the stamped clocks 1D_KGRID prices pcn 1 13.747 < pcn 2 13.788; at every pinned clock 1.0-1.35 GHz pcn 1
+  wins with 1D_KGRID on or off. (The accuracy set's clock term, +1.2 % on Galaxy, is the same bias: CAL's.)
+- the in-situ door rate (below): pcn 2 ibw 16 1x2 near runs 0-3 % slower than pcn 1, harvest-dependent (QB2 d0 13.98
+  vs 13.66, d1 13.69 vs 13.70; Galaxy d0 +3.0 %, d10 +0.4 %), which the door model does not see.
+
+**PLN-5 evidence: the near amm / tt order is door-service noise.** sub86o prep 2/8 1x2 near, amm vs tt (us): QB2 d0
+13.30 / 13.29, d1 13.26 / 13.16, d2 13.09 / 13.02, d3 13.09 / 13.02; Galaxy d10 13.16 / 13.08, d0 13.27 / 13.28; sub84
+near Galaxy d10 12.95 / 13.07 (290747 FIT2: 12.94 / 13.06), QB2 d0 14.58 / 14.37, d1 12.90 / 13.09. Neither sender wins
+consistently (-1.0 .. +1.5 %, by die). The zones: the tt sender's chain (read, then multicast: 0.91-0.98 of the strip
+period on these layouts) never gates compute (C_WAIT0 ~ 0.02 k cycles every block, both senders); each bank's last
+landing moves by up to ~1 k cycles between consecutive profiled calls and the slowest bank changes. The model pricing
+them equal (and the tie preferring tt) is right; no sender mechanism to add. Galaxy sub86o blind amm: d10 12.687, d0
+17.497 (FIT2's harvest margin's case, §2.48).
+
+**The in-situ door rate (open, §4 PLN3-1).** tra_m32 QB2 d0 zones (pcn 1 ibw 16 and pcn 2 ibw 16 1x2 near; per bank,
+`tools/bank.py` with the layout's flows): the banks' doors move their 4 blocks (557 KB each) in 13.9-15.1 k cycles from
+the first issue (pcn 1) and 12.5-14.6 k (pcn 2): the slowest at about 80 % of the channel rate (11.9 k) where
+door_kresp's factors price 89 %
+(3.1-3.36 k cycles a block); the slowest banks (pcn 2: b0) are not the ones door_kresp ranks highest (b3 / b7; b7 is the
+fastest on the device). Part of it is the harvest: the op places on the column model and d0's physical columns differ,
+so the routes the doors share are not the modelled ones. Both read phases end 2-2.4 k cycles after the model's while the
+tails (last block's compute + writer) are 1 k shorter than priced (pcn 1: 2.0 k, pcn 2: 2.7 k measured).
+
+**PLN-4: the tile-read trb's row order (not landed).** The zones' strict y 8 -> y 2 order at both door columns: a block's
+reads all go to one door column (banks (k ibw + r) % 8), and the column's four doors share its +y request chain (NTP's
+column queue, §2.30). The chain backs up from the doors through every merge, so who advances is set where the rows merge
+onto it, not at each door: each merge router's round robin gives its own row 1/2 and the through traffic 1/2, and the
+readers' rows merge in order y 2 .. 8 before the y 8 -> 9 link every row's traffic passes (a reader's requests leave its
+NIU in order, so one waiting request holds its later ones for the other doors). Galaxy g3_4 agrees where it differs: its
+row y 2 has 3 readers and lands before y 3 / y 4. Prototype `scratchpad/pln3/py/colpri.py` (per column a fluid at 4
+doors x the channel rate x door_hol_frac(4), rows by merge order, the stock reader's chains): QB2 pcn 3 ibw 4 55.5 us
+(merges' round robin; strict priority 54.3; first come first served 37.3) vs 50.8 measured; Galaxy 54.2 vs 54.92; pcn 14
+ibw 4 95 vs 50.0 (16 readers in 2 rows, issue-bound, the column not backed up). Open: the column's rate under the stock
+reader's bursts (b, b, b, b + 1 .. per reader) and the in-row merges.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -12323,20 +12410,23 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   queue capacity at the served rate and its feasibility bound over a 25 MHz grid. The strip doors' saw between grid
   points found with it: PLN2-1 (held).
 - **PLN-4: the tile-read trb at ibw < 8 (open; FIT-2, §2.46; zones PLN2 §2.54).** Priced 41.11 / 42.79 us (QB2 pcn 14 /
-  pcn 3, ibw 4), measured 50.0 / 50.8 (290745). The stamps: the in0 window (nslot0 = 2, as priced) gates the blocks in
-  groups; inside a group the blocks alternate door columns and overlap; the rows are served nearest-first per door (a
-  different row order at each bank's door). Missing: a per-door, per-row service order inside the window (the per-column
-  il_starve over-prices 16-22 %). No release pick or accuracy record is affected.
-- **PLN-5: the sub-device cells' door coupling (open).** sub84_m32 / sub86o_m32 prep (sub-device [0,0]-[7,3] /
-  [2,2]-[9,7]): with door_kresp's closed form the near layout prices 2.4 % over blind and the tt / amm senders tie, but
-  the device runs near / amm 0.5-1.8 % faster (§2.50, 289411 / 289412). The sub-device rectangle concentrates the doors'
-  responses (NAT-4's converging links) in a way the stationary pair model with competitors at their channel share
-  over-weights. Next: per-door stamps on the sub-device (HRV2's sub-device run 289344 has the cells).
+  pcn 3, ibw 4), measured 50.0 / 50.8 (290745). The row order is found (PLN3, §2.58): the door column's +y request chain
+  admits rows by their merge position (y 8 first at every door of either column), not by hops to each door. Missing: the
+  column's rate under the stock reader's per-door bursts and the in-row merges (prototype 55.5 / 54.2 us vs 50.8 / 54.9;
+  pcn 14 not covered). No release pick or accuracy record is affected.
+- **PLN-5: the sub-device cells' door coupling.** CLOSED as a sender question (PLN3, §2.58): near amm vs tt has no
+  consistent order (-1.0 .. +1.5 % by die on QB2 and Galaxy; the tt chain never gates compute); the model's tie is right.
+  The coupled near layouts' door rate itself is PLN3-1.
+- **PLN3-1: the strip doors' in-situ rate (open).** tra_m32 QB2 d0 zones: about 80 % of the channel rate per bank where
+  door_kresp prices about 89 %, and a different slowest bank; pcn 2 ibw 16 1x2 near 0-3 % slower than pcn 1 by die (the
+  op's placement on the column model routes differently on a 7-west die). Next: per-bank stamps on a die whose columns
+  are the model's, and door_kresp's pair draw against the measured landing order.
 - **PLN2-1: the 1D strip door factor saws between kresp_clock's 0.1 GHz grid points (open; fix held).** Up to +7 % in
-  cycles at each half step as the clock falls (§2.54). The fix (1D_KGRID=1: the grid point below's factor, capped by the
-  grid point above's door time) is monotone at every clock but moves Galaxy tra_m32 prep to pcn 2 1x2, 1.3 % slower on
-  290746 (the coupled near layout's door factor is light there, PLN-5's side), and glx sub86o prep (unmeasured). Land it
-  with PLN-5's coupled-door fix, re-measuring both.
+  cycles at each half step as the clock falls (§2.54). The fix (1D_KGRID=1) is monotone at every clock; in model mode it
+  moves glx sub86o prep amm -> tt near (measured 0.994 / 1.000), glx il_q27_inproj fabric on (0.979) and glx tra_m32
+  prep pcn 1 -> pcn 2 1x2, 0.4-3.0 % slower (291302) and 1.3 % (290746). The tra move is the Galaxy clock solve (pcn 1
+  solved 1.324 vs 1.346 stamped; at the stamped or any pinned clock 1D_KGRID keeps pcn 1) plus PLN3-1; held until one of
+  the two is priced.
 - **PLN-2: the fused bias read itself was unpriced in 2D / 1D / GATHER.** CLOSED (PLN2, §2.54): priced from its data
   movement in all three; hidden behind the last block on every suite cell (no price moves).
 - **PF-1: 2D fp32 ibw 4, the absolute time and the prefetch loss (open; not release-blocking: the pick side is
