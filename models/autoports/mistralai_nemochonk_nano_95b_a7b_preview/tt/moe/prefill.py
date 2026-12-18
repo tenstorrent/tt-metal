@@ -432,6 +432,8 @@ if _PROF_MODE in ("sync", "host"):
     import atexit
 
     PROF = {}
+    if _PROF_MODE == "sync":
+        EXPERT_TICKS = []
 
     def _summary():
         if not _CALLS:
@@ -442,6 +444,17 @@ if _PROF_MODE in ("sync", "host"):
         tot = sum(v for k, v in mean.items() if k != "pre")
         print(f"RES moe_prefill {_PROF_MODE} per call (ms, mean of {len(use)} calls, T={use[-1].get('_T')}): "
               f"total {tot:.2f} " + " ".join(f"{k} {v:.2f}" for k, v in mean.items() if k != "pre"), flush=True)
+        if EXPERT_TICKS:
+            tks = EXPERT_TICKS[len(EXPERT_TICKS) // 2:]
+            ms = lambda v: v / 1.35e6  # noqa: E731  (wall clock ticks at 1.35 GHz)
+            for name, f in (("max-core total", lambda t: ms(t[:, 7].max())), ("mean-core total", lambda t: ms(t[:, 7].float().mean())),
+                            ("chunks", lambda t: t[:, 8].sum()), ("max-core chunks", lambda t: t[:, 8].max()),
+                            ("rows", lambda t: t[:, 9].sum()), ("experts", lambda t: t[:, 10].sum()),
+                            ("max-core list", lambda t: ms(t[:, 1].max())), ("max-core x+wt", lambda t: ms(t[:, 2].max())),
+                            ("max-core w1 room", lambda t: ms(t[:, 3].max())), ("max-core w1 read", lambda t: ms(t[:, 4].max())),
+                            ("max-core w2 room", lambda t: ms(t[:, 5].max())), ("max-core w2 read", lambda t: ms(t[:, 6].max()))):
+                v = [float(f(t)) for t in tks]
+                print(f"RES experts {name}: mean {sum(v) / len(v):.3f} min {min(v):.3f} max {max(v):.3f}", flush=True)
     atexit.register(_summary)
 
 
