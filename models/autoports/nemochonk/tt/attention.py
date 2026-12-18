@@ -34,6 +34,16 @@ class Attention:
     single_credits = 0
     histogram = 0
     probability = 0
+    pull_exchange = False
+
+    @property
+    def weight_queue(self):
+        # The 6-buffer ring only benefits the deferred B1 reader. Limit
+        # the in-flight reads to four irrespective of the staging depth.
+        if self.pull_exchange:
+            assert self.projection_schedule == 2 and self.active_index_mode in ("all_digits", "tp_bitmap_pad")
+            return 6, 4
+        return self.single_depth, self.single_credits
 
     @property
     def projection_schedule(self):
@@ -127,7 +137,7 @@ class Attention:
             input_stride=self.in_width,
             index_mode=mode,
             histogram=self.histogram,
-            probability=self.probability if batch == 1 else 0,
+            probability=(3 if self.pull_exchange else self.probability) if batch == 1 else 0,
             timing=self.index_timing,
             norm=lanes,
             chronological=self.chronological or long_table,

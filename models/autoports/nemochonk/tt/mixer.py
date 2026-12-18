@@ -281,8 +281,6 @@ class Mixer(stream._BankStreamOp):
         chunk = math.gcd(96, down_k)
         wt = ttnn.RuntimeArgs()
         indexer = isinstance(self.stage, Attention)
-        depth = self.stage.single_depth if indexer else (self.stage.single_depth or self.stage.depth)
-        assert 3 <= depth <= 15
         if indexer:
             assert self.readers == 3
         early = None
@@ -343,6 +341,8 @@ class Mixer(stream._BankStreamOp):
         peers = layout.cores.merge(b.cores)
         extra_args = (x, self.peers) if indexer else ()
         fragment, mem, signals, state = self.stage.fragment(peers, projected, mixed, *extra_args)
+        depth = self.stage.weight_queue[0] if indexer else (self.stage.single_depth or self.stage.depth)
+        assert 3 <= depth <= 15
         if indexer:
             peers = peers.merge(self.stage.grid)
 
