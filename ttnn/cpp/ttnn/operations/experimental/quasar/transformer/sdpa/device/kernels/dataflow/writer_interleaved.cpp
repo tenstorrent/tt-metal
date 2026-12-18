@@ -108,15 +108,6 @@ void kernel_main() {
 #else
     auto& dfb_mask = dfb_out_obj;  // placeholder; see dfb_mask_in
 #endif
-    DataflowBuffer dfb_identity_scale(dfb_identity_scale_in);
-    dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
-        dfb_identity_scale_in,
-        ckernel::PoolType::MAX,
-        ckernel::ReduceDim::REDUCE_ROW,
-        dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>(dfb_identity_scale);
-    DataflowBuffer dfb_col(dfb_col_identity);
-    generate_bcast_col_scalar(dfb_col, identity_scalar_packed);
-
     // Lightweight mask: generate template tiles once, leave permanently fronted.
     // Sliding layout: [neginf, trailing_primary, leading_prev, leading_current, trailing_next, k_partial?].
     // Non-sliding layout: [neginf, causal_diag?, k_partial?].
@@ -130,6 +121,14 @@ void kernel_main() {
             is_causal,
             sliding_window_size>(noc, dfb_mask);
     }
+    DataflowBuffer dfb_identity_scale(dfb_identity_scale_in);
+    dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
+        dfb_identity_scale_in,
+        ckernel::PoolType::MAX,
+        ckernel::ReduceDim::REDUCE_ROW,
+        dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>(dfb_identity_scale);
+    DataflowBuffer dfb_col(dfb_col_identity);
+    generate_bcast_col_scalar(dfb_col, identity_scalar_packed);
 
     // Windowed: load cu_window_seqlens into L1 once; the writer synthesizes the block-diagonal mask per
     // Q chunk from it (so the reader streams Q/K/V only). cu_window_seqlens is bound only in windowed
