@@ -77,9 +77,8 @@ def test_ag_chunks(mesh_device, device_params, axis, path, opt, S, K, Nn, nch, w
     print(f"GCL4 chunks {path}/{opt} S={S} N={Nn} c={nch} w={w}: mode {mode} io {io}")
     assert isinstance(ys, list) and len(ys) == nch
     Nc = Nn // nch
-    sliced = any("ttnn.slice" in e for e in io)
-    if path == "split" and w == "prep":
-        assert not sliced, f"the split path's 2D program writes the chunks itself: {io}"
+    # (GCL4 hotfix: the native chunk writes are off (CCL_OCHUNK): every chunked call slices, recorded in io)
+    assert any("ttnn.slice" in e for e in io), io
     floor = 0.995 if opt == "odt_bf8" else 0.998
     for c, y in enumerate(ys):
         assert list(y.shape) == [1, 1, S, Nc]

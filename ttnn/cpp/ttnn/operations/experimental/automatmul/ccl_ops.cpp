@@ -1186,7 +1186,10 @@ Tensor all_gather_matmul(
     }
     // GCL4: through matmul_io, as amm.matmul: a bias the picked plan cannot fuse (and the activation after it) is added
     // after the call, and the output placement / dtype go through the same io routes (was matmul(): dropped both)
-    if (nch > 1 && !place.convert_to && !pair) {
+    // GCL4 hotfix (2026-12-18): the 2D program's chunk writes returned wrong data on QB2 (291947: chunk 0 PCC 0.28-0.76,
+    // its bench process killed twice): off until fixed; chunked calls slice the one output (as before C8). Debug hook
+    // CCL_OCHUNK=1 runs the native chunk writes (diagnosis only)
+    if (nch > 1 && !place.convert_to && !pair && prim::debug::get("CCL_OCHUNK") == std::optional<std::string>("1")) {
         // GCL4 (C8): the chunks written by the 2D program itself (each core's block into its chunk tensors)
         OutChunks oc;
         oc.n = nch;
