@@ -148,6 +148,23 @@ class Harness:
         cd = st.read_dbg()
         return lat_us, times, cd, sent
 
+    def phase_detail(self, cd, sent):
+        names = dict(start=0, hin=1, hout=2, q=3, part=4, rin=5, rout=6, rstart=8, kv=9, rend=10)
+        lines = []
+        for k, w in names.items():
+            v = cd[:, w]
+            m = (v != 0).nonzero().flatten()
+            if len(m) == 0:
+                continue
+            r = ((v[m] - sent) & 0xFFFFFFFF).double()
+            r = torch.where(r > 2**31, r - 2**32, r) / AICLK_MHZ
+            i = int(r.argmax())
+            c = self.st.cores[int(m[i])]
+            lines.append(
+                f"{k}: n={len(m)} min={r.min():.1f} med={r.median():.1f} max={r.max():.1f} @({c.x},{c.y})#{int(m[i])}"
+            )
+        return lines
+
     def phases(self, cd, sent):
         """Per-phase latest timestamps relative to `sent` (us)."""
         rel = lambda w: ((cd[:, w] - sent) & 0xFFFFFFFF).float()
@@ -301,6 +318,9 @@ def run_case(H, li, B, pos, mode, text="window1536", seed=0, iters=1, check=True
     pos_dev = ttnn.from_torch(torch.tensor(pos + [-1] * 16, dtype=torch.int32), dtype=ttnn.int32, **kw)
     lat, times, cd, sent = H.run(full, B, pos, raw, kc, vc, pt_dev, pos_dev, nw, iters=iters)
     out, _ = H.attn_tiles(16 * hd // 32)
+    if os.environ.get("ATTN_DETAIL"):
+        for line in H.phase_detail(cd, sent):
+            log("  ", line)
     if os.environ.get("ATTN_DUMP"):
         dump(H, full, raw, qf, new_k, new_v, sorted(hist_k))
     res = dict(lat_us=round(lat, 1), host_ms=round(min(times) * 1e3, 2), phases=H.phases(cd, sent))

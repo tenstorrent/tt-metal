@@ -67,7 +67,7 @@ void h_phase(uint32_t kind) {
     // rs = (mean(x^2) + eps)^-0.5   (column 0)
     cb_wait_front(CB_SQ, HDT);
     cb_reserve_back(CB_RS, 1);
-    reconfig_data_format(CB_SQ, CB_HSC);
+    reconfig_data_format(CB_HSC, CB_SQ);  // SUM row reduce: scaler -> srcA, data -> srcB
     pack_reconfig_data_format(CB_RS);
     acq();
     reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(CB_SQ, CB_HSC, CB_RS);
@@ -271,7 +271,7 @@ void chunk_phase(uint32_t np) {
             }
             // l_cur = rowsum(P) + l_prev * corr
             cb_reserve_back(l_cur, 1);
-            reconfig_data_format(CB_P, CB_SCAL);
+            reconfig_data_format(CB_SCAL, CB_P);  // SUM row reduce: scaler -> srcA
             pack_reconfig_data_format(l_cur);
             acq();
             reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(CB_P, CB_SCAL, l_cur);
