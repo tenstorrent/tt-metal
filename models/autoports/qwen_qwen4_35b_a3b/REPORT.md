@@ -138,3 +138,9 @@
   kernel binaries of ~40–55 KB) does not fit twice in the 69 KB kernel-config ring, so the next program's config
   cannot be written while the current one runs. Probe: grow the ring via worker_l1_size (ring = l1_unreserved_base −
   KERNEL_CONFIG base, tt_metal/impl/program/program.cpp get_ringbuffer_size).
+- 12:00 config-ring sweep (decoder chain 3 layers, B=1, 7 programs; sum of programs traced alone 972 µs):
+  +0 KB 1446 µs, +40 KB 1282, +72 KB 1140, +112 KB 1138 → saturates at +72 KB (default now, open_q4_mesh).
+  Per-program config (JIT telemetry): max 61 KB, of which kernel text 58.5 KB. Residual ~24 µs per switch is not
+  the ring; open item (dispatch microbenchmark: launch, CB/RTA setup, two traces per step).
+- PLE active-slot mask done (inactive rows bit-identical, ~0 µs); PLE 104–108 µs at B=32 (2.1–2.2× floor) after
+  moving the state-shift writes into the DRAM-idle window.
