@@ -121,8 +121,12 @@ class MQADecode:
         self.io = io
         for k, v in io.items():
             setattr(self, k, v)
-        self.dbg = None
+        self.dbg = self.dbgk = None
+        ngroups_max = -(-(-(-max_ctx // 32)) // G)  # ceil(ceil(ctx / 32) / G)
+        self.keycap = ngroups_max * 32
         if debug:
+            self.dbgk = _rm(mesh, (batch * G, self.keycap // 2), ttnn.uint32,
+                            data=torch.zeros(batch * G, self.keycap // 2, dtype=torch.int32))
             self.dbg = _rm(mesh, (batch * G, 16 + SELCAP), ttnn.uint32,
                            data=torch.zeros(batch * G, 16 + SELCAP, dtype=torch.int32))
 
@@ -142,7 +146,6 @@ class MQADecode:
         bf, f32, b8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
         RT = max(32, 4 * G) // 32
         ndt_max = -(-8 // G)
-        ngroups_max = -(-(-(-max_ctx // 32)) // G)  # ceil(ceil(ctx / 32) / G)
         o_pt = 0
         o_xchg = o_pt + -(-ptb // 64) * 64
         o_keys = o_xchg + X_WORDS * 4
@@ -164,13 +167,14 @@ class MQADecode:
                                                      "sel")}
         if trace:
             P.enable_trace()
-        named = dict(G=G, GX=GX, BS=BS, NSC=2, SELCAP=SELCAP, NDT=ndt_max, SROWS=RT * 32, o_pt=o_pt, o_xchg=o_xchg,
+        named = dict(G=G, GX=GX, BS=BS, NSC=2, SELCAP=SELCAP, NDT=ndt_max, SROWS=RT * 32, KEYCAP=self.keycap, o_pt=o_pt, o_xchg=o_xchg,
                      o_keys=o_keys, o_sel=o_sel, o_stage=o_stage, **cb, **sems)
 
         addr = lambda t: t.buffer_address()  # noqa: E731
         common = [addr(cache.idx), addr(cache.kv), addr(io["pt"]), ptb, addr(io["pos"]), addr(io["q"]),
                   addr(io["qi"]), addr(io["wi"]), addr(io["kvnew"]), addr(io["kinew"]), addr(io["out"]),
-                  addr(io["const"]), addr(self.dbg) if self.dbg is not None else 0]
+                  addr(io["const"]), addr(self.dbg) if self.dbg is not None else 0,
+                  addr(self.dbgk) if self.dbgk is not None else 0]
 
         def per_core(chip, c):
             u, g, x0, y0 = where[(c.x, c.y)]
@@ -189,7 +193,7 @@ class MQADecode:
         ))
         self.prog = P
         self._desc = None
-        self.extra = [cache.idx, cache.kv] + list(io.values()) + ([self.dbg] if self.dbg is not None else [])
+        self.extra = [cache.idx, cache.kv] + list(io.values()) + ([self.dbg, self.dbgk] if self.dbg is not None else [])
 
     def run(self):
         if self._desc is None:
@@ -235,4 +239,19 @@ class MQADecode:
                 sel.append(row[16 : 16 + n])
                 info.append(row[1:5].tolist())
             res.append((torch.sort(torch.cat(sel)).values, info))
+        return res
+
+    def read_keys(self, chip=0):
+        """Per user: {position: 16-bit key} of the scored positions (sparse steps only)."""
+        a = ttnn.to_torch(ttnn.get_device_tensors(self.dbgk)[chip]).to(torch.int64) & 0xFFFFFFFF
+        k = torch.stack([a & 0xFFFF, a >> 16], -1).reshape(a.shape[0], -1)  # [B*G, keycap]
+        res = []
+        for u in range(self.batch):
+            pos, val = [], []
+            for g in range(self.G):
+                row = k[u * self.G + g]
+                n = torch.arange(row.shape[0])
+                pos.append((g + (n // 32) * self.G) * 32 + n % 32)
+                val.append(row)
+            res.append((torch.cat(pos), torch.cat(val)))
         return res

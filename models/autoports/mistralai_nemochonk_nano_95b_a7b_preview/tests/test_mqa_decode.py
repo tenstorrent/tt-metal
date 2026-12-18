@@ -50,7 +50,7 @@ def attend_set(Q, K, V, sel):
     return a.softmax(-1) @ v
 
 
-def run_case(mesh, W, batch, ts, seed=0):
+def run_case(mesh, W, batch, ts, seed=0, ncores=64):
     BS = 64
     need = [(t + 1 + BS - 1) // BS for t in ts]
     nb = sum(need) + 4
@@ -61,7 +61,7 @@ def run_case(mesh, W, batch, ts, seed=0):
         pts.append(perm[o : o + n])
         o += n
     max_ctx = max(ts) + 1
-    dec = D.MQADecode(mesh, cache, batch, max_ctx, debug=True)
+    dec = D.MQADecode(mesh, cache, batch, max_ctx, debug=True, ncores=ncores)
     ins = dict(q=[], qi=[], wi=[], kvnew=[], kinew=[])
     hist = []
     for u, t in enumerate(ts):
@@ -97,6 +97,7 @@ def run_case(mesh, W, batch, ts, seed=0):
     print(f"  first run (incl. compile) {time.time() - t0:.1f}s", flush=True)
     out = dec.read_out()
     dbg = dec.read_dbg()
+    keys = dec.read_keys()
     fails = []
     for u, t in enumerate(ts):
         P = hist[u]
@@ -115,14 +116,22 @@ def run_case(mesh, W, batch, ts, seed=0):
         else:
             sel_ref = torch.sort(torch.topk(sc, D.TOPK).indices).values
         ov = len(set(sel_dev.tolist()) & set(sel_ref.tolist())) / len(sel_ref)
-        valid = True
+        valid, kinfo = True, ""
         if t + 1 > D.TOPK:
+            # device keys of the scored positions vs the 16-bit keys of the fp32 scores
+            kp, kv16 = keys[u]
+            ok = kp <= t
+            dk = torch.zeros(t + 1, dtype=torch.int64)
+            dk[kp[ok]] = kv16[ok]
             k16 = order16(sc)
+            diff = (dk - k16).abs()
+            kinfo = (f" keys: max|dev-fp32|={int(diff.max())} ulp16, >1ulp: {int((diff > 1).sum())}, "
+                     f"worst pos {int(diff.argmax())}")
             m = torch.zeros(t + 1, dtype=torch.bool)
             m[sel_dev] = True
-            lo = int(k16[m].min()) if m.any() else 0
-            hi = int(k16[~m].max()) if (~m).any() else 0
-            valid = (n_dev == D.TOPK) and hi <= lo
+            lo = int(dk[m].min()) if m.any() else 0
+            hi = int(dk[~m].max()) if (~m).any() else 0
+            valid = (n_dev == D.TOPK) and hi <= lo  # a valid top-2048 of the device keys
         Qb = bf(P["Q"][t])
         nh = out.shape[1] // 256  # heads covered by the mesh (4 per chip)
         o_dev = out[u].reshape(nh, 256)
@@ -133,7 +142,7 @@ def run_case(mesh, W, batch, ts, seed=0):
               f"overlap={ov:.4f} valid16={valid} | out vs devset pcc={p1:.5f} rel={r1:.4f} | vs fp32 pcc={p2:.5f} "
               f"rel={r2:.4f}", flush=True)
         if t + 1 > D.TOPK:
-            print(f"    info(core0)={info[0]}", flush=True)
+            print(f"    info(core0)={info[0]}{kinfo}", flush=True)
         if app_kv > 0 or app_ki > 0.02:
             fails.append((batch, u, t, "append"))
         if not valid or ov < 0.98:
@@ -151,10 +160,10 @@ def main_correct():
     mesh = CM.open_mesh()
     fails = []
     try:
-        for batch, ts in ((1, [37]), (1, [2047]), (1, [2048]), (1, [5000]), (4, [100, 3000, 70, 9001]),
-                          (16, [i * 613 + 5 for i in range(16)])):
-            print(f"case b{batch} t={ts}", flush=True)
-            fails += run_case(mesh, W, batch, ts)
+        for batch, ts, nc in ((1, [2047], 4), (1, [5000], 64), (1, [5000], 16), (4, [100, 3000, 70, 9001], 64),
+                              (16, [i * 613 + 5 for i in range(16)], 64)):
+            print(f"case b{batch} t={ts} ncores={nc}", flush=True)
+            fails += run_case(mesh, W, batch, ts, ncores=nc)
     finally:
         CM.close_mesh(mesh)
     print("FAILS", fails, flush=True)

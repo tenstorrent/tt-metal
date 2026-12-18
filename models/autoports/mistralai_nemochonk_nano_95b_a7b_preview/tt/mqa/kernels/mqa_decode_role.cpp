@@ -30,6 +30,7 @@
 #include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/eltwise_unary/relu.h"
 #include "api/compute/binary_max_min.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #endif
@@ -44,6 +45,7 @@ constexpr uint32_t NSC = get_named_compile_time_arg_val("NSC");        // score 
 constexpr uint32_t SELCAP = get_named_compile_time_arg_val("SELCAP");  // selected-list capacity per core
 constexpr uint32_t NDT = get_named_compile_time_arg_val("NDT");        // d tiles per combiner core
 constexpr uint32_t SROWS = get_named_compile_time_arg_val("SROWS");    // stack rows (max(32, 4G))
+constexpr uint32_t KEYCAP = get_named_compile_time_arg_val("KEYCAP");  // 16-bit keys capacity per core (debug dump)
 constexpr uint32_t cb_const = get_named_compile_time_arg_val("cb_const");
 constexpr uint32_t cb_in = get_named_compile_time_arg_val("cb_in");
 constexpr uint32_t cb_meta = get_named_compile_time_arg_val("cb_meta");
@@ -93,7 +95,7 @@ constexpr uint32_t s_sel = get_named_compile_time_arg_val("s_sel");
 
 // common runtime args
 enum : uint32_t {
-    A_IDX = 0, A_KV, A_PT, A_PTB, A_POS, A_Q, A_QI, A_WI, A_KVNEW, A_KINEW, A_OUT, A_CONST, A_DBG, A_NCOMMON
+    A_IDX = 0, A_KV, A_PT, A_PTB, A_POS, A_Q, A_QI, A_WI, A_KVNEW, A_KINEW, A_OUT, A_CONST, A_DBG, A_DBGK, A_NCOMMON
 };
 // per-core runtime args: u, g, rect x0 y0 x1 y1 (virtual, NOC0 order), then G peers (x | y << 16)
 enum : uint32_t { P_U = 0, P_G, P_RX0, P_RY0, P_RX1, P_RY1, P_PEERS };
@@ -397,6 +399,11 @@ void kernel_main() {
             }
             cb_pop_front(cb_scores, 1);
         }
+        if (carg(A_DBGK)) {
+            const InterleavedAddrGen<true> dk{.bank_base_address = carg(A_DBGK), .page_size = KEYCAP * 2};
+            noc_async_write((base_of(cb_dm) + o_keys), dk.get_noc_addr(u * G + g), KEYCAP * 2);
+            noc_async_write_barrier();
+        }
         const uint32_t nkeys = ngroups * 32;
         // ---- slice-merge round: H -> merged (every core gets the group's merged histogram)
         constexpr uint32_t SS = NBINS / G;
@@ -697,15 +704,15 @@ void kernel_main() {
         reconfig_data_format(cb_const, cb_in);
         pack_reconfig_data_format(cb_tmp);
         matmul_init(cb_in, cb_const, 1);
-        cb_reserve_back(cb_tmp, 1);
+        cb_reserve_back(cb_tmp, 2);  // whole CB (2 tiles), so later 2-tile uses do not straddle the wrap
         tile_regs_acquire();
         matmul_tiles(cb_in, cb_const, I_WT, K_PALL, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_tmp, 0);
         tile_regs_release();
-        cb_push_back(cb_tmp, 1);
-        cb_wait_front(cb_tmp, 1);
+        cb_push_back(cb_tmp, 2);
+        cb_wait_front(cb_tmp, 2);
         reconfig_data_format(cb_const, cb_tmp);
         pack_reconfig_data_format(cb_wsel);
         mul_bcast_rows_init(cb_const, cb_tmp);
@@ -719,7 +726,7 @@ void kernel_main() {
             tile_regs_release();
         }
         cb_push_back(cb_wsel, 4);
-        cb_pop_front(cb_tmp, 1);
+        cb_pop_front(cb_tmp, 2);
         cb_wait_front(cb_qsel, 32);
         cb_wait_front(cb_wsel, 4);
         tr.mark(2);
@@ -841,35 +848,29 @@ void kernel_main() {
             tile_regs_release();
             cb_push_back(cb_m, 1);
         } else {
-            // cb_m holds the old max at the front
+            // in DST: d1 = max(m_old, cm) (new max), d0 = exp(m_old - d1) (correction); cb_m front = old max.
+            // (Only tile index 0 of cb_m is read: LLK tile indices past the front do not wrap at the CB end.)
             reconfig_data_format_srca(cb_m);
             pack_reconfig_data_format(cb_m);
+            cb_reserve_back(cb_corr, 1);
             copy_init(cb_m);
             tile_regs_acquire();
             copy_tile(cb_m, 0, 0);
             copy_init(cb_cm);
             copy_tile(cb_cm, 0, 1);
             binary_max_tile_init();
-            binary_max_tile(0, 1, 1);  // dst1 = new max
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile(1, cb_m, 0);
-            tile_regs_release();
-            cb_push_back(cb_m, 1);
-            // corr = exp(old - new)
-            cb_wait_front(cb_m, 2);
-            reconfig_data_format(cb_m, cb_m);
-            pack_reconfig_data_format(cb_corr);
-            sub_init(cb_m, cb_m);
-            cb_reserve_back(cb_corr, 1);
-            tile_regs_acquire();
-            sub_tiles(cb_m, cb_m, 0, 1, 0);
+            binary_max_tile(0, 1, 1);
+            sub_binary_tile_init();
+            sub_binary_tile(0, 1, 0);
             exp_tile_init();
             exp_tile(0);
             tile_regs_commit();
             tile_regs_wait();
+            pack_tile(1, cb_m, 0);
+            pack_reconfig_data_format(cb_corr);
             pack_tile(0, cb_corr, 0);
             tile_regs_release();
+            cb_push_back(cb_m, 1);
             cb_push_back(cb_corr, 1);
             cb_pop_front(cb_m, 1);  // drop old max
         }
