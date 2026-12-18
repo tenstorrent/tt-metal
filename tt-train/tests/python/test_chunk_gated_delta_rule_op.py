@@ -33,11 +33,16 @@ import torch.nn.functional as F
 
 import ttnn
 import ttml
-from tests.ttnn.utils_for_testing import assert_numeric_metrics
-from ttnn.operations.transformer_golden import recurrent_gated_delta_rule
 
 # conftest.py puts this directory on sys.path (pytest.ini uses --import-mode=importlib).
-from chunk_gated_delta_rule_reference import DECAY_GATE, WEAK_GATE, build_inputs  # noqa: E402
+from chunk_gated_delta_rule_reference import (  # noqa: E402
+    DECAY_GATE,
+    WEAK_GATE,
+    build_inputs,
+    reference_forward,
+    reference_vjp,
+)
+from tensor_helpers import check_close, to_device  # noqa: E402
 
 pytestmark = pytest.mark.requires_device
 
@@ -83,27 +88,15 @@ def _flat(x, shape):
     }
 
 
-def _ttml_tensor(t, requires_grad, dtype=ttnn.DataType.BFLOAT16):
-    out = ttml.autograd.Tensor.from_numpy(
-        np.ascontiguousarray(t.numpy(), dtype=np.float32), layout=ttnn.Layout.TILE, new_type=dtype
-    )
-    out.set_requires_grad(requires_grad)
-    return out
-
-
-def _leaves(x, shape, needs_grad=NAMES, gate_dtype=ttnn.DataType.BFLOAT16):
+def _leaves(x, shape, needs_grad=NAMES, gate_dtype="bf16"):
     return {
-        n: (
-            None
-            if t is None
-            else _ttml_tensor(t, n in needs_grad, gate_dtype if n in ("g", "beta") else ttnn.DataType.BFLOAT16)
-        )
+        n: None if t is None else to_device(t.numpy(), gate_dtype if n in ("g", "beta") else "bf16", n in needs_grad)
         for n, t in _flat(x, shape).items()
     }
 
 
 def _forward_backward(leaves, x, chunk_size, key_head_dim, scale=None):
-    """(o, {name: grad of a leaf that requires one}, [names of frozen leaves that got one])."""
+    """(o, {name: grad of a leaf that requires one}, [names of frozen leaves that got one], {name: grad dtype})."""
     out = ttml.ops.chunk_gated_delta_rule.chunk_gated_delta_rule(
         leaves["q"],
         leaves["k"],
@@ -116,59 +109,45 @@ def _forward_backward(leaves, x, chunk_size, key_head_dim, scale=None):
         initial_state=leaves["h0"],
     )
     out_np = out.to_numpy()
-    ttml.ops.unary.mean(ttml.ops.binary.mul(out, _ttml_tensor(x["w"], False))).backward(False)
-    grads, frozen_with_grad = {}, []
+    ttml.ops.unary.mean(ttml.ops.binary.mul(out, to_device(x["w"].numpy()))).backward(False)
+    grads, frozen_with_grad, dtypes = {}, [], {}
     for n, leaf in leaves.items():
         if leaf is None:
             continue
         if leaf.get_requires_grad():
             grads[n] = leaf.get_grad_tensor().to_numpy()
+            dtypes[n] = leaf.get_grad().dtype
         elif leaf.is_grad_initialized():
             frozen_with_grad.append(n)
-    return out_np, grads, frozen_with_grad
+    return out_np, grads, frozen_with_grad, dtypes
 
 
-def _run_ttml(x, shape, chunk_size, needs_grad=NAMES, gate_dtype=ttnn.DataType.BFLOAT16, scale=None):
+def _run_ttml(x, shape, chunk_size, needs_grad=NAMES, gate_dtype="bf16", scale=None):
     leaves = _leaves(x, shape, needs_grad, gate_dtype)
     return _forward_backward(leaves, x, chunk_size, shape[4], scale)
 
 
-def _oracle(x, shape, scale=None):
-    """float64 head-major output of ttnn's recurrent golden and the gradients of mean(o * w), in the op's input
-    layouts."""
+def _oracle(x, shape, chunk_size, scale=None):
+    """float64 head-major o and the gradients of mean(o * w), in the op's input layouts."""
     B, T, HK, HV, K, V = shape
-    leaves = {n: None if t is None else t.clone().requires_grad_(True) for n, t in x.items() if n != "w"}
-    o, _ = recurrent_gated_delta_rule(
-        leaves["q"],
-        leaves["k"],
-        leaves["v"],
-        leaves["beta"],
-        leaves["g"],
-        scale=scale,
-        initial_state=leaves["h0"],
-        dtype=torch.float64,
-    )
-    o = o.permute(0, 2, 1, 3).reshape(B * HV, 1, T, V)
-    (o * x["w"]).mean().backward()
-    flat = _flat({n: None if t is None else t.grad for n, t in leaves.items()}, shape)
-    return o.detach(), flat
+    args = [x[n] for n in ("q", "k", "v", "g", "beta")]
+    o = reference_forward(*args, chunk_size=chunk_size, initial_state=x["h0"], scale=scale)[0]
+    d_out = (x["w"] / x["w"].numel()).reshape(B, HV, T, V).transpose(1, 2)  # d mean(o * w) / do, token-major
+    grads = reference_vjp(*args, d_out, initial_state=x["h0"], scale=scale)
+    return o.reshape(B * HV, 1, T, V), _flat(dict(zip(NAMES, grads)), shape)
 
 
 def _check(name, got, exp):
-    got = torch.as_tensor(np.asarray(got), dtype=torch.float64)
-    passed, message = assert_numeric_metrics(
-        exp, got, pcc_threshold=PCC_MIN, frobenius_threshold=RMS_MAX, check_allclose=False, assert_on_fail=False
-    )
-    assert passed, f"{name}: {message}"
+    check_close(name, exp, torch.as_tensor(np.asarray(got), dtype=torch.float64), PCC_MIN, RMS_MAX)
 
 
 @pytest.mark.parametrize("with_h0", [False, True], ids=["no_h0", "h0"])
 @pytest.mark.parametrize("shape,chunk_size", SHAPES, ids=SHAPE_IDS)
 def test_vs_torch_autograd(shape, chunk_size, with_h0):
     x = _build_inputs(shape, with_h0)
-    out, grads, frozen = _run_ttml(x, shape, chunk_size)
+    out, grads, frozen, _ = _run_ttml(x, shape, chunk_size)
     assert not frozen
-    o_ref, g_ref = _oracle(x, shape)
+    o_ref, g_ref = _oracle(x, shape, chunk_size)
     _check("o", out, o_ref)
     for name in NAMES:
         if g_ref[name] is None:
@@ -186,8 +165,10 @@ def test_fp32_gates(shape, chunk_size):
     # Not representable in bf16, so a gate silently rounded to bf16 anywhere would be seen.
     x["g"] = (F.logsigmoid(torch.randn(B, T, HV, generator=gen, dtype=torch.float64)) * 0.5).float().double()
     x["beta"] = torch.rand(B, T, HV, generator=gen, dtype=torch.float64).float().double()
-    out, grads, _ = _run_ttml(x, shape, chunk_size, gate_dtype=ttnn.DataType.FLOAT32)
-    o_ref, g_ref = _oracle(x, shape)
+    out, grads, _, dtypes = _run_ttml(x, shape, chunk_size, gate_dtype="fp32")
+    # Rounding the gates to bf16 moves o by less than these bounds, so the dtypes are what pins it.
+    assert dtypes["g"] == ttnn.DataType.FLOAT32 and dtypes["beta"] == ttnn.DataType.FLOAT32, dtypes
+    o_ref, g_ref = _oracle(x, shape, chunk_size)
     _check("o", out, o_ref)
     for name in NAMES:
         if g_ref[name] is None:
@@ -199,8 +180,8 @@ def test_fp32_gates(shape, chunk_size):
 def test_decaying_gate(shape, chunk_size):
     """The previous default gate (decay of e^-13 .. e^-26 per chunk): the within-chunk decay terms."""
     x = _build_inputs(shape, with_h0=True, gate_scale=DECAY_GATE)
-    out, grads, _ = _run_ttml(x, shape, chunk_size)
-    o_ref, g_ref = _oracle(x, shape)
+    out, grads, *_ = _run_ttml(x, shape, chunk_size)
+    o_ref, g_ref = _oracle(x, shape, chunk_size)
     _check("o", out, o_ref)
     for name in NAMES:
         _check(f"d{name}", grads[name], g_ref[name])
@@ -212,12 +193,12 @@ def test_explicit_scale(scale):
     shape, chunk_size = SHAPES[0]
     assert abs(scale - shape[4] ** -0.5) > 0.1, "scale must differ from the default K^-0.5"
     x = _build_inputs(shape, with_h0=True)
-    out, grads, _ = _run_ttml(x, shape, chunk_size, scale=scale)
-    o_ref, g_ref = _oracle(x, shape, scale=scale)
+    out, grads, *_ = _run_ttml(x, shape, chunk_size, scale=scale)
+    o_ref, g_ref = _oracle(x, shape, chunk_size, scale=scale)
     _check("o", out, o_ref)
     for name in NAMES:
         _check(f"d{name}", grads[name], g_ref[name])
-    default_out, default_grads, _ = _run_ttml(x, shape, chunk_size)
+    default_out, default_grads, *_ = _run_ttml(x, shape, chunk_size)
     for name, got, default in (("o", out, default_out), ("dq", grads["q"], default_grads["q"])):
         ratio = np.linalg.norm(np.asarray(got, dtype=np.float64)) / np.linalg.norm(
             np.asarray(default, dtype=np.float64)
@@ -235,8 +216,8 @@ def test_partial_requires_grad(needs):
     for a frozen q or k."""
     shape, chunk_size = SHAPES[0]
     x = _build_inputs(shape, with_h0=True, seed=1)
-    _, grads, frozen_with_grad = _run_ttml(x, shape, chunk_size, needs_grad=needs)
-    _, g_ref = _oracle(x, shape)
+    _, grads, frozen_with_grad, _ = _run_ttml(x, shape, chunk_size, needs_grad=needs)
+    _, g_ref = _oracle(x, shape, chunk_size)
     assert set(grads) == set(needs)
     assert not frozen_with_grad, f"frozen leaves received a gradient: {frozen_with_grad}"
     for name in needs:
@@ -250,13 +231,13 @@ def test_cache_hit_with_both_input_sets_alive():
     device = ttml.autograd.AutoContext.get_instance().get_device()
     xa, xb = _build_inputs(shape, True, seed=1), _build_inputs(shape, True, seed=2)
     la, lb = _leaves(xa, shape), _leaves(xb, shape)
-    out_a, grads_a, _ = _forward_backward(la, xa, chunk_size, shape[4])
+    out_a, grads_a, *_ = _forward_backward(la, xa, chunk_size, shape[4])
     entries = device.num_program_cache_entries()
     assert entries > 0
-    out_b, grads_b, _ = _forward_backward(lb, xb, chunk_size, shape[4])
+    out_b, grads_b, *_ = _forward_backward(lb, xb, chunk_size, shape[4])
     assert device.num_program_cache_entries() == entries, "a second input set at the same shape recompiled"
     for x, out, grads in ((xa, out_a, grads_a), (xb, out_b, grads_b)):
-        o_ref, g_ref = _oracle(x, shape)
+        o_ref, g_ref = _oracle(x, shape, chunk_size)
         _check("o", out, o_ref)
         for name in NAMES:
             _check(f"d{name}", grads[name], g_ref[name])
@@ -283,7 +264,7 @@ def test_forward_without_backward_matches_and_does_not_poison_the_cache(grad_mod
     correct gradients."""
     shape, chunk_size = SHAPES[0]
     x = _build_inputs(shape, with_h0=True, seed=3)
-    o_ref, g_ref = _oracle(x, shape)
+    o_ref, g_ref = _oracle(x, shape, chunk_size)
     ctx = ttml.autograd.AutoContext.get_instance()
     if grad_mode_disabled:
         ctx.set_gradient_mode(ttml.autograd.GradMode.DISABLED)
@@ -293,7 +274,7 @@ def test_forward_without_backward_matches_and_does_not_poison_the_cache(grad_mod
         _check("o", out.to_numpy(), o_ref)
     finally:
         ctx.set_gradient_mode(ttml.autograd.GradMode.ENABLED)
-    o, grads, _ = _run_ttml(x, shape, chunk_size)
+    o, grads, *_ = _run_ttml(x, shape, chunk_size)
     _check("o", o, o_ref)
     for name in NAMES:
         _check(f"d{name}", grads[name], g_ref[name])
@@ -307,4 +288,4 @@ def test_too_many_value_heads_fail_before_the_forward(expect_error):
     with expect_error(RuntimeError, "the backward takes at most 32 value heads, got HV=48"):
         _forward_only(_leaves(x, shape), chunk_size, shape[4])
     out = _forward_only(_leaves(x, shape, needs_grad=()), chunk_size, shape[4])
-    _check("o", out.to_numpy(), _oracle(x, shape)[0])
+    _check("o", out.to_numpy(), _oracle(x, shape, chunk_size)[0])
