@@ -31,7 +31,11 @@ inline void compute(unsigned rows, bool chunk, bool add_base) {
 #ifdef INK_TP_CONV
             // Keep exactly the same rank tree as fabric_reduce. Only live rows
             // participate, so no reads from unused tile faces are necessary.
+#ifdef INK_TP_SIGNS
+            v = add(sub(v, read(row + 1024)), sub(read(row + 2048), read(row + 3072)));
+#else
             v = add(add(v, read(row + 1024)), add(read(row + 2048), read(row + 3072)));
+#endif
 #endif
             save(y->raw[i] + j, v);
             auto c = mul(v, read(a->taps[0] + j));

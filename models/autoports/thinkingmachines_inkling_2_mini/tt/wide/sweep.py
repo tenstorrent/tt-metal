@@ -44,6 +44,7 @@ def check(mesh, args, record=None):
         scaled="INK_MOE_OUTER" in args.variant,
         direct=True,
         paired="INK_LOW_REL" in args.variant,
+        signs="INK_TP_SIGNS" in args.variant,
     )
     configure(net, Checkpoint(CHECKPOINT), args.route_planes)
     split_qkv(

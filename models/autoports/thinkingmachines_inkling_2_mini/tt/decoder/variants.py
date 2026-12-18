@@ -4,6 +4,7 @@
 
 VARIANTS = (
     "INK_COMBINE_FOUR",
+    "INK_TP_SIGNS",
     "INK_CONTEXT_RNE",
     "INK_PAIR_FIRST",
     "INK_PAIR_TWO",

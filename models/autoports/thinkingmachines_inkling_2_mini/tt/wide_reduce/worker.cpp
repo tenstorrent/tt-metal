@@ -39,12 +39,26 @@ inline void pair_sum(uint32_t n, uint32_t reverse, [[maybe_unused]] uint32_t fir
     local.wait_front(n);
     other.wait_front(n);
     copy_init(Local);
-    add_binary_tile_init();
+#ifdef INK_TP_SIGNS
+    if constexpr (Dest == 16) {
+        sub_binary_tile_init();
+    } else
+#endif
+    {
+        add_binary_tile_init();
+    }
     for (uint32_t i = 0; i < n; ++i) {
         tile_regs_acquire();
         copy_tile(Local, i, reverse);
         copy_tile(Other, i, 1 - reverse);
-        add_binary_tile(0, 1, 0);
+#ifdef INK_TP_SIGNS
+        if constexpr (Dest == 16) {
+            sub_binary_tile(0, 1, 0);
+        } else
+#endif
+        {
+            add_binary_tile(0, 1, 0);
+        }
         tile_regs_commit();
         out.reserve_back(1);
         tile_regs_wait();

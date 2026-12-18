@@ -77,6 +77,39 @@ def analyze(args):
         def tree(y):
             return (y[0] + y[1]) + (y[2] + y[3])
 
+        def bias(label, tt, fp, dx):
+            delta = (tt.double() - fp.double()) * 1e6
+            s = float(fp.square().mean().sqrt())
+            pred = torch.stack(
+                [
+                    fp.double().flatten() / s,
+                    fp.sign().double().flatten(),
+                    fp.double().abs().flatten() / s,
+                    torch.ones_like(fp).double().flatten(),
+                ],
+                dim=0,
+            )
+            coef = torch.linalg.solve(pred @ pred.T, pred @ delta.flatten())
+            predicted = coef * (pred @ dx.double().flatten())
+            rms = float(delta.square().mean().sqrt() / s)
+            print(
+                "bias",
+                v,
+                label,
+                "rms",
+                round(rms, 3),
+                "mean",
+                round(float(delta.mean()) / s, 3),
+                "std",
+                round(float(delta.std()) / s, 3),
+                "coef",
+                [round(t / s, 3) for t in coef.tolist()],
+                "gap",
+                round(float((delta * dx.double()).sum()), 5),
+                [round(t, 5) for t in predicted.tolist()],
+                flush=True,
+            )
+
         def project(label, tt, fp, dx):
             assert tt.shape == fp.shape == dx.shape
             delta = tt - fp
@@ -123,6 +156,11 @@ def analyze(args):
             projected += project(k, before, t, derivatives[k])
         context = project("gated", join(sum(read("attention"))), values["gated"], derivatives["gated"])
         output = project("project", tree(read("project")[0]), g["attn"], derivatives["wo_ud.weight"])
+        exact = join(sum(read("attention"))).double() @ w["attn.wo_ud.weight"].double().T
+        bias("wo", tree(read("project")[0]), exact, derivatives["wo_ud.weight"])
+        bias(
+            "cpu", g["attn"], values["gated"].double() @ w["attn.wo_ud.weight"].double().T, derivatives["wo_ud.weight"]
+        )
         attn = project("residual", replicated(read("attn_tp_conv")[0]), g["residual"], seed["residual"])
         mix = project("mix", replicated(sum(read("mlp_mix"))), g["mlp_input"], seed["mlp_input"])
         parts = dict(qkv=projected, context=context - projected, wo=output - context, attn_conv=attn - output)
@@ -131,6 +169,7 @@ def analyze(args):
             conv = short_conv(raw, w["mlp_sconv.weight"])
             torch.testing.assert_close(conv + g["residual"], x, atol=0, rtol=0)
             (dmoe,) = torch.autograd.grad(conv, (raw,), grad_outputs=seed["output"])
+            bias("experts", tree(read("experts")[0]), g["moe"], dmoe)
             experts = project("experts", tree(read("experts")[0]), g["moe"], dmoe)
             post = project("post", replicated(read("mlp_tp_conv")[0]), g["output"], seed["output"])
             parts.update(experts=experts, mlp_conv=post - experts)

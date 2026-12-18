@@ -191,7 +191,9 @@ def exercise(net, cache, opts, fixture):
 
 def run(mesh, args):
     ckpt = Checkpoint(CHECKPOINT)
-    net = Backbone(mesh, ckpt, scaled=True, direct=True, paired="INK_LOW_REL" in args.variant)
+    net = Backbone(
+        mesh, ckpt, scaled=True, direct=True, paired="INK_LOW_REL" in args.variant, signs="INK_TP_SIGNS" in args.variant
+    )
     split_qkv(net, ckpt, args.qkv_planes, full_depth=True, half="INK_HALF_QKV" in args.variant)
     routers(net, ckpt, args.route_planes)
     dense(net, ckpt, args.dense_planes)

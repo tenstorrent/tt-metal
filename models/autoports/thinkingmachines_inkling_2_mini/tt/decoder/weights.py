@@ -28,15 +28,20 @@ def put(mesh, data, *, tile=False):
     return ttnn.to_device(host, mesh)
 
 
-def load(mesh, ckpt, index, *, scaled=False, direct=False, paired=False):
+def load(mesh, ckpt, index, *, scaled=False, direct=False, paired=False, signs=False):
     w = ckpt.layer(index, experts=None)
 
     def tile(x):
         return put(mesh, x, tile=True)
 
+    def orient(x, r):
+        # The two odd ranks contract against -W, then the first TP step
+        # subtracts them. This cancels part of the matrix rounding bias.
+        return -x if signs and r % 2 else x
+
     params = {}
     params["qkv"] = tile([packing.projection(w, r).bfloat16() for r in range(4)])
-    params["o"] = tile([packing.output(w, r).bfloat16() for r in range(4)])
+    params["o"] = tile([orient(packing.output(w, r).bfloat16(), r) for r in range(4)])
     params["coeff"] = put(mesh, [coefficients(w, r) for r in range(4)])
     params["unfolded"] = put(mesh, [coefficients(w, r, fold=False) for r in range(4)])
     params["paired_profiles" if paired else "profiles"] = tile(
@@ -71,6 +76,10 @@ def load(mesh, ckpt, index, *, scaled=False, direct=False, paired=False):
                 raise ValueError(f"Malformed expert cache {path}")
             # Give the mesh uploader owned storage. A file-backed mapping can block in the PCIe driver.
             mapper = ttnn.ShardTensorToMesh(mesh, dim=0)
+            if signs and name == "w2":
+                # The mapped tiles are shared with the ordinary plan.
+                x = x.clone()
+                x.view(4, count, 1024)[1::2].neg_()
             if direct:
                 # The expert streams use physical 2048-byte pages. Each
                 # cached row already has exactly the four faces in order.
@@ -92,5 +101,5 @@ def load(mesh, ckpt, index, *, scaled=False, direct=False, paired=False):
     params["router"] = tile(parts[0][0])
     params["bias"] = tile(parts[0][1])
     params["w13"] = tile([p[2] for p in parts])
-    params["w2"] = tile([p[3] for p in parts])
+    params["w2"] = tile([orient(p[3], r) for r, p in enumerate(parts)])
     return params

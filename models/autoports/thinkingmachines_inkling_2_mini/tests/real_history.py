@@ -183,6 +183,7 @@ def run(mesh, options):
         scaled="INK_MOE_OUTER" in options.variant,
         direct=True,
         paired="INK_LOW_REL" in options.variant,
+        signs="INK_TP_SIGNS" in options.variant,
     )
     if options.qkv_planes > 1 or "INK_HALF_QKV" in options.variant:
         from ..tt.decoder.planes import split_qkv

@@ -21,14 +21,15 @@ log = logging.getLogger(__name__)
 
 
 class Backbone:
-    def __init__(self, mesh, checkpoint, *, scaled=False, direct=False, paired=False):
+    def __init__(self, mesh, checkpoint, *, scaled=False, direct=False, paired=False, signs=False):
+        self.signs = signs
         self.mesh = mesh
         self.scaled = scaled
         self.tail = Tail(mesh, checkpoint)
         self.weights = []
         for index in range(24):
             start = perf_counter()
-            self.weights.append(load(mesh, checkpoint, index, scaled=scaled, direct=direct, paired=paired))
+            self.weights.append(load(mesh, checkpoint, index, scaled=scaled, direct=direct, paired=paired, signs=signs))
             ttnn.synchronize_device(mesh)
             log.info("Physical layer %d loaded in %.2f s", index, perf_counter() - start)
 
@@ -53,6 +54,12 @@ class Plan:
             raise ValueError((rows, context, chunk, len(cache)))
         if "INK_MOE_LOW_X" in variant and not {"INK_STRIPE", "INK_DIRECT", "INK_MOE_OUTER"}.issubset(variant):
             raise ValueError("Two-term inputs require direct stripes and scaled experts")
+        if getattr(backbone, "signs", False) != ("INK_TP_SIGNS" in variant):
+            raise ValueError("Signed weights require the matching TP reduction")
+        if getattr(backbone, "signs", False) and any("wo_planes" in w for w in backbone.weights):
+            raise ValueError("Expanded output banks require ordinary TP signs")
+        if "INK_TP_SIGNS" in variant and "INK_TP_CONV" not in variant:
+            raise ValueError("Signed reduction requires TP convolution")
         self.backbone = backbone
         self.paired_visits = paired_visits(variant)
         self.float_ring = float_history(variant)

@@ -50,6 +50,7 @@ class Workspace:
             mesh,
             group=groups[0] if groups else 0,
             coalesce="INK_SUM_ACK" in variant,
+            signs="INK_TP_SIGNS" in variant,
             vector=rows >= 512 and "INK_SUM_VECTOR" in variant,
             block="INK_WO_BLOCK" in variant,
             share="INK_WO_SHARE" in variant,
@@ -288,6 +289,10 @@ class Prompt:
     def __init__(self, backbone, cache, rows, context, *, dynamic=False, variant=(), hybrid=False):
         self.dynamic = dynamic
         self.trace = None
+        if getattr(backbone, "signs", False) != ("INK_TP_SIGNS" in variant):
+            raise ValueError("Signed weights require the matching TP reduction")
+        if getattr(backbone, "signs", False) and any("wo_planes" in w for w in backbone.weights):
+            raise ValueError("Expanded output banks require ordinary TP signs")
         self.net = backbone
         self.cache = cache
         self.context = context
