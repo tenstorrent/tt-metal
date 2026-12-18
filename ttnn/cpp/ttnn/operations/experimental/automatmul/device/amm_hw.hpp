@@ -68,6 +68,19 @@ tt::DataFormat dt_format(Dt d);  // Float16_b / Float32 / Bfp8_b / Bfp4_b
 // the row MOP, per pair. K (stamped): mm_fast.h's one-core probe (HiFi2 34.3-34.9 vs 32.1-32.6, HiFi4 66.3 vs 64.1);
 // CMO's 2 x 1 / 4 x 1 matmul_block subblocks 2.25-2.5 per pair.
 inline constexpr double C_SUB_CALL = 16.0, C_MMB_PAIR = 2.2;
+// TINY2 (DESIGN.md 2.74): matmul_block on 8 / 16-row activation tiles, AICLK cycles per (activation tile x 32x32
+// weight tile) pair. K (stamped): one-core probe QB2 292943 (qb2-120-p01t01, scratchpad/tiny2/probe tp_mm.cpp: the BANDS
+// spill loop's matmul_block calls over resident operands, wall-clock stamps per TRISC, the per-call slope from KB 4 and
+// 16 K tiles per Dst acquire, every subblock 1x1..8x1, bf16 / bf8 / bf4 weights, bf16 / fp32 activations):
+// - C_TINY_PH8 / PH16: per pair per fidelity phase (math-bound; HiFi2 22.1 / 24.1 at every subblock of >= 2 pairs,
+//   HiFi4 46.1 / 48.1, i.e. 11.5 / 12.0 per phase; bf16 / bf8 weights and fp32 / bf16 activations alike)
+// - C_TINY_UW + C_TINY_UA_ROW / sw: a wide subblock's unpack (bf4 LoFi 1x2..1x8: 19.1, 17.7, 17.2, 16.5, 16.1; 2x2..2x4
+//   19.5, 17.7, 17.1); C_TINY_UA_COL + C_TINY_UW_REUSE / sh: a tall one's (2x1, 4x1, 8x1: 22.1, 21.4, 20.7; 3x2 / 4x2:
+//   21.2 / 20.9); ua + C_TINY_U11: 1x1 (LoFi 27.0, both tile heights). The 32-row tiles are unchanged (the probe's
+//   32-row matmul_block pair, 34.1-35.0 at HiFi2, is the existing form's 34.2).
+inline constexpr double C_TINY_PH8 = 11.05, C_TINY_PH16 = 12.05;
+inline constexpr double C_TINY_UW = 15.1, C_TINY_UA_ROW = 8.0, C_TINY_UA_COL = 20.35, C_TINY_UW_REUSE = 2.8,
+                        C_TINY_U11 = 11.0;
 
 // Compute cycles per (activation tile x 32x32 weight tile) step (_hw.mm_pair_cycles); fast: nullopt = fast_mm(th) and
 // sw >= sh.
