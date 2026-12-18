@@ -33,8 +33,12 @@ def bind_mixer(layer, b, site, res, out, batch):
     if batch_gather is None:
         batch_gather = 5 if batch == 16 else 0
     tiled = striped and batch == 16 and not waves and getattr(stage, "tiled_readout", False)
+    scatter = tiled and getattr(stage, "scatter_readout", False)
     readout = [("NEMO_TILED_READOUT", str(rows))] if tiled else []
+    if scatter:
+        readout.append(("NEMO_SCATTER_READOUT", "1"))
     local = striped and batch == 16 and getattr(stage, "local_input", False)
+    assert not (local and scatter)
     direct = [("NEMO_LOCAL_INPUT", "1")] if local else []
     flush = (
         [("NEMO_FLUSH_COLS", "1")]
@@ -80,7 +84,7 @@ def bind_mixer(layer, b, site, res, out, batch):
             short_rows=stage.short_compact and overlap,
             excluded=involved,
             routing=stage.routing,
-            collectors=peers[:12] if tiled else (),
+            collectors=peers if scatter else peers[:12] if tiled else (),
         )
         ready = coords(mesh, [ttnn.CoreCoord(*xy) for xy in gdp.worker_coords(mesh, batch, involved)])
         done = len(ready)
@@ -103,7 +107,8 @@ def bind_mixer(layer, b, site, res, out, batch):
             if tiled:
                 assert len(ready) == 48
                 fragment[2].defines = [*fragment[2].defines, *readout]
-                signals.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, recurring.merge(workers.cores), 0))
+                if not scatter:
+                    signals.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, recurring.merge(workers.cores), 0))
             if timing:
                 assert striped and len(ready) == 48
                 fragment[0].defines = [*fragment[0].defines, *timing, ("NEMO_TIMED_READER", "1")]
@@ -168,17 +173,23 @@ def bind_mixer(layer, b, site, res, out, batch):
             return workers._cb(index, BF16, 64 * rows, count * groups, tiny=True, rows=rows)
 
         reader, wcbs = layer.weight_reader(workers, depth, early=early, waves=waves, rebalance=rebalance)
+        down_input = activation(2, dk)
         cbs = [
+            *([down_input] if scatter else []),
             activation(0, 96),
             *wcbs,
-            activation(2, dk),
+            *([] if scatter else [down_input]),
             activation(16, up),
             activation(17, down),
         ]
         if local:
             # The first allocation has a common address on both grids.
             cbs.insert(0, cb(workers.cores.merge(recurring), [56], 2, BF16))
-        if tiled:
+        if scatter:
+            # All 32 projection workers receive into their existing CB2.
+            # On the recurrence workers the first CB provides its address.
+            cbs.insert(0, cb(recurring, [57], 1, BF16))
+        elif tiled:
             # Match the remote write address on recurrent and projection workers.
             cbs.insert(0, cb(workers.cores.merge(recurring), [57], 1, BF16))
         if striped:

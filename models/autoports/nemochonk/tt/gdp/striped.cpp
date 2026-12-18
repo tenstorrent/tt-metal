@@ -43,7 +43,7 @@ void kernel_main() {
         const uint32_t part = count * 64;
         cb_reserve_back(x, kt * groups);
         auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
-#ifdef NEMO_TILED_READOUT
+#if defined(NEMO_TILED_READOUT) && !defined(NEMO_SCATTER_READOUT)
         if (!pass) {
             noc_semaphore_wait(ready, 1);
         }
@@ -53,7 +53,11 @@ void kernel_main() {
         if (!pass) {
             stamps.mark(12);
         }
+#ifdef NEMO_SCATTER_READOUT
+        if (!pass) {
+#else
         if (!pass || slot < dk) {
+#endif
 #ifdef NEMO_TILED_READOUT
             if (pass) {
                 static_assert(users == 16 && dk == 12 && rows == NEMO_TILED_READOUT);
@@ -154,9 +158,17 @@ void kernel_main() {
             }
         }
         auto complete = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
+#ifdef NEMO_SCATTER_READOUT
+        // W2 is written directly by every readout worker. The leader's
+        // second release follows all 48 write barriers.
+        if (!pass) {
+            noc_semaphore_wait_min(complete, peers);
+        }
+#else
         noc_semaphore_wait_min(complete, peers + pass * dk);
+#endif
         cb_push_back(x, kt * groups);
-#ifdef NEMO_TILED_READOUT
+#if defined(NEMO_TILED_READOUT) && !defined(NEMO_SCATTER_READOUT)
         // Preserve the boundary handshake, overlapping it with W2 startup.
         if (pass) {
             noc_semaphore_wait(ready, 2);

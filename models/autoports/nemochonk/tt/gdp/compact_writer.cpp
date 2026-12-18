@@ -37,8 +37,18 @@ void kernel_main() {
 #ifdef NEMO_TILED_READOUT
             // A worker contributes two consecutive users of the same head.
             const uint32_t row = item / 6;
+#ifdef NEMO_SCATTER_READOUT
+            const uint32_t tile = row / m * 12 + head * 2 + i / 2;
+            const uint32_t dest = get_write_ptr(57) + tile * m * 64 + ((i % 2) * m + row % m) * 32;
+            // Rotate the first receiver so simultaneous writers use
+            // different NoC destinations.
+            for (uint32_t j = 0; j < 32; ++j) {
+                noc_async_write_one_packet(src, collector((item / 12 * 6 + head + j) % 32, dest), 32);
+            }
+#else
             const uint32_t off = (row / m) * m * 64 + ((i % 2) * m + row % m) * 32;
             noc_async_write(src, collector(i / 2, get_write_ptr(57) + off), 32);
+#endif
 #else
             noc_async_write(src, result + item * 128 + i * 32, 32);
 #endif
@@ -48,7 +58,7 @@ void kernel_main() {
         // The last state's update is independent of its readout. Overlap the
         // update with the down projection and flush it before kernel exit.
         if (u + 1 == rows) {
-#ifdef NEMO_TILED_READOUT
+#if defined(NEMO_TILED_READOUT) && !defined(NEMO_SCATTER_READOUT)
             noc_semaphore_inc(collector(0, get_semaphore(6)), 1);
             noc_semaphore_inc(collector(1, get_semaphore(6)), 1);
 #endif

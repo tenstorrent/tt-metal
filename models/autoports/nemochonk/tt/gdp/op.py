@@ -66,7 +66,7 @@ def stage(
     workers = [ttnn.CoreCoord(*xy) for xy in worker_coords(mesh, rows, excluded if compact else None)]
     groups = len(workers) // 6
     if collectors:
-        assert compact and rows == 16 and groups == 8 and len(collectors) == 12 and not head_waves
+        assert compact and rows == 16 and groups == 8 and len(collectors) in (12, 32) and not head_waves
     grid = (
         ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in workers])
         if excluded is not None and compact and rows > 1
@@ -127,7 +127,7 @@ def stage(
             values.extend([first, count] if compact else [])
             values.extend(address(t) for t in routing)
             if collectors and name == "writer":
-                values.extend(collectors[2 * head : 2 * head + 2])
+                values.extend(collectors if len(collectors) == 32 else collectors[2 * head : 2 * head + 2])
             rt[c.x][c.y] = values
         if compact:
             name = "compact_" + name
