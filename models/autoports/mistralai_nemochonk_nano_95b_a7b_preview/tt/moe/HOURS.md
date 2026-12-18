@@ -38,3 +38,4 @@
 | tail as one all-gather at B=1 (ViewsCB [8,32]/[1,32] views, local stats) | 1.5 | 1.0 | opt-in NEMO_MOE_TAIL_AG; pending moe_tailag |
 | SFPU rows R=1 fix (lane geometry), whole-step A/B, default flips | 0.3 | 0.3 | B=1 5.469 -> 5.309 ms/step; B=16 unchanged |
 | MoEResident mode="routes" (fused-block request: B=16 route dump under the L1 contract) | 0.1 | 0.1 | |
+| in-step phase trace with the new defaults (moe_step3), weight ring depth knob + A/B | 0.3 | 0.3 | B=1 -4.0 us/program at ring 3 |

@@ -319,6 +319,8 @@ Measured (test_moe_ffn, real block 3, TP=4; us/program; A/B inside one job, sinc
 | SFPU passes over the occupied rows only (`NEMO_MOE_SFPU_ROWS`) | experts -8..-10 (B=1) | B=1 93.1 -> 89.4 (moe_rows2; first version FAIL, see below); B=16 445.9 -> 433.1 (moe_rows) | identical | default (314a60d) |
 | tail as one all-gather at B=1 (`NEMO_MOE_TAIL_AG`) | -3 | 93.1 -> 90.5 (moe_tailag); with SFPU rows 87.9 (moe_rows2) | identical (z rel 1.01e-3, gain 1.00001) | default (ad4a3a8) |
 
+| weight ring depth (`NEMO_MOE_WRING`, experts of 96 tiles) | B=1 experts -5..-7 | B=1 ring 2/3/4: 87.94 / 83.96 / 83.70; B=16 ring 2/3: 441.0 / 434.4 (moe_wring) | identical | opt-in (decode freeze); L1 check with buckets 1,16: moe_wringbk |
+
 Whole step (moe_stepab, test_decode_step at b404fa1, both flags vs off): B=1 5.469 -> 5.309 ms/step (-0.16 ms, about
 28 x 5.7 us); B=16 20.92 -> 20.94 ms/step, so the standalone -12.7 us/program gives nothing in the step. KL and top-1
 were identical on every row (B=1 KL max 2.18e-3; B=16 KL mean 1.09e-3, max 9.28e-3, top-1 248/256).
