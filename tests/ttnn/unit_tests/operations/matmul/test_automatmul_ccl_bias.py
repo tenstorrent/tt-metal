@@ -1,0 +1,125 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+"""GCL4 (DESIGN.md, GCL4 section): the collectives' split paths apply a bias and the activation after it whatever plan
+their matmul picks. Before GCL4 the split paths called the native matmul() directly, which runs a plan that does not
+fuse a bias (ROWS before NAT5, the L1S conversion route, SwiGLU) without the bias and without the activation (the
+caller adds both: only matmul_io did), so a split call that picked such a plan returned act-less, bias-less y with no
+error (REL side finding 1). The split paths now go through matmul_io, and matmul() refuses (TT_FATAL) a bias it cannot
+fuse outside matmul_io.
+
+Cases: the shape the planner prices to ROWS (narrow N' = 256 at a large gathered S: K 2048, S 4096, in-place bf8
+weight; QB2 and Galaxy), every plan kind forced through the debug hook CCL_MM_PLAN, both collectives, tt-metal's
+all_gather_matmul_async signature (always the split path). PCC per die against torch on the device-rounded inputs."""
+import math
+
+import pytest
+import torch
+
+import ttnn
+
+from tests.ttnn.unit_tests.operations.matmul.test_automatmul_ccl_io import (
+    AXES,
+    C,
+    FABRICS,
+    MESH,
+    R,
+    ag_ref,
+    amm,
+    check,
+    device_rounded,
+    forced,
+    group_x,
+    mesh_per_die,
+    ngroups,
+    per_die,
+    rank_of,
+    rs_ref,
+    ttnn_weight,
+)
+
+TIMEOUT = 600
+ACTS = {None: lambda y: y, "relu": torch.relu, "silu": torch.nn.functional.silu}
+
+
+def _bias(mesh, axis, n, N, seed=7):
+    torch.manual_seed(seed)
+    bs = [torch.randn(N) * 0.5 + 0.25 for _ in range(n)]  # large next to y: a dropped bias cannot pass the PCC floor
+    b = mesh_per_die(mesh, [bs[rank_of(axis, d)].reshape(1, N) for d in range(R * C)], ttnn.bfloat16)
+    return b, {rank_of(axis, e): t.reshape(-1, N)[0] for e, t in enumerate(per_die(b))}
+
+
+def _split_mode(wt, kind, axis):
+    """the split path's matmul mode and io (the collective weight's layout, its last call)"""
+    cw, _ = amm()._ccl_weight(wt, kind, cluster_axis=axis)
+    li = amm()._op().automatmul_last_info(cw.layout)
+    return (li or {}).get("mode"), (li or {}).get("io")
+
+
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("act", [None, "relu", "silu"], ids=["noact", "relu", "silu"])
+@pytest.mark.parametrize("plan", [None, "ROWS", "2D"], ids=["priced", "rows", "2d"])
+@pytest.mark.parametrize("S, K, Nn", [(4096, 2048, 256), (512, 5120, 512)], ids=["s4096_n256", "s512_n512"])
+def test_ag_split_bias_act(mesh_device, device_params, axis, act, plan, S, K, Nn):
+    n = ngroups(axis)[1]
+    torch.manual_seed(0)
+    Ws = [torch.randn(K, Nn) / math.sqrt(K) for _ in range(n)]
+    wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
+    Wr = {rank_of(axis, e): t.reshape(K, Nn) for e, t in enumerate(device_rounded(wt))}
+    x, xs = group_x(mesh_device, axis, S, K // n)
+    b, bias_r = _bias(mesh_device, axis, n, Nn)
+    with forced(AG_PATH="split", CCL_MM_PLAN=plan):
+        y = amm().all_gather_matmul(x, wt, cluster_axis=axis, activation=act, bias=b)
+    mode, io = _split_mode(wt, "ag", axis)
+    print(f"GCL4 ag S={S} K={K} N={Nn} plan={plan} act={act}: split matmul mode {mode} io {io}")
+    if plan is not None:
+        assert mode == plan, f"forced {plan}, ran {mode}"
+    check(y, lambda d: ACTS[act](ag_ref(axis, xs, Wr, d, bias=bias_r)), 0.997, f"ag split {plan}/{act} ({mode})")
+
+
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("plan", [None, "ROWS", "2D"], ids=["priced", "rows", "2d"])
+@pytest.mark.parametrize("S, Kr, N", [(4096, 2048, 256), (256, 1024, 4096)], ids=["s4096_n256", "s256_n4096"])
+def test_rs_split_bias(mesh_device, device_params, axis, plan, S, Kr, N):
+    n = ngroups(axis)[1]
+    torch.manual_seed(0)
+    Ws = [torch.randn(Kr, N) / math.sqrt(Kr * n) for _ in range(n)]
+    wt = ttnn_weight(mesh_device, axis, Ws, "bf8")  # a ttnn weight: the split path
+    Wr = {rank_of(axis, e): t.reshape(Kr, N) for e, t in enumerate(device_rounded(wt))}
+    x, xs = group_x(mesh_device, axis, S, Kr)
+    b, bias_r = _bias(mesh_device, axis, n, N)
+    with forced(CCL_MM_PLAN=plan):
+        y = amm().matmul_reduce_scatter(x, wt, cluster_axis=axis, bias=b)
+    mode, io = _split_mode(wt, "rs", axis)
+    print(f"GCL4 rs S={S} Kr={Kr} N={N} plan={plan}: split matmul mode {mode} io {io}")
+    if plan is not None:
+        assert mode == plan, f"forced {plan}, ran {mode}"
+    check(y, lambda d: rs_ref(axis, xs, Wr, d, bias_r), 0.997, f"rs split {plan} ({mode})")
+
+
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("plan", [None, "ROWS"], ids=["priced", "rows"])
+def test_all_gather_matmul_async_bias_act(mesh_device, device_params, axis, plan):
+    """tt-metal's all_gather_matmul_async signature (always the split path) at the ROWS-priced shape"""
+    if R > 1 and C > 1:
+        pytest.skip("all_gather_matmul_async gathers over the whole mesh (cluster_axis None): one axis only (QB2)")
+    n = ngroups(axis)[1]
+    S, K, Nn = 4096, 2048, 256
+    torch.manual_seed(0)
+    Ws = [torch.randn(K, Nn) / math.sqrt(K) for _ in range(n)]
+    wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
+    Wr = {rank_of(axis, e): t.reshape(K, Nn) for e, t in enumerate(device_rounded(wt))}
+    x, xs = group_x(mesh_device, axis, S, K // n)
+    b, bias_r = _bias(mesh_device, axis, n, Nn)
+    with forced(CCL_MM_PLAN=plan):
+        ag, y = amm().all_gather_matmul_async(x, wt, bias=b, activation="relu")
+    check(y, lambda d: torch.relu(ag_ref(axis, xs, Wr, d, bias=bias_r)), 0.997, f"agmm_async {plan}")

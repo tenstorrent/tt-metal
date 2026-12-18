@@ -453,6 +453,9 @@ Tensor x_dram(const Tensor& x) { return x_is_dram(x) ? x : ttnn::to_memory_confi
 // GCL: any 2D mesh; the collective's axis and its groups (ring_of): the group size n of the weight's split
 // the debug hook CCL_LINE=1 at prep: the weight's groups run the line schedule even where the fabric closes the ring
 bool line_hook() { return prim::debug::get("CCL_LINE") == std::optional<std::string>("1"); }
+// GCL4: the split paths' matmul forced to a plan (CCL_MM_PLAN=ROWS|2D|BANDS|...; the bias / activation test of every
+// plan kind, A / B only)
+std::optional<std::string> split_mm_plan() { return prim::debug::get("CCL_MM_PLAN"); }
 MeshRing& mesh_check(MeshDevice* mesh, std::optional<uint32_t> axis) {
     return ring_of(mesh, axis_of(mesh, axis), line_hook());
 }
@@ -1149,7 +1152,10 @@ Tensor all_gather_matmul(
         }
         run(ent->launches[0], xd, xd, G);
     }
-    Tensor y = matmul(G, W, w.layout, activation, odt, o.memory_config, user_out, std::nullopt, kernel_dir, true, o.bias);
+    // GCL4: through matmul_io, as amm.matmul: a bias the picked plan cannot fuse (and the activation after it) is added
+    // after the call, and the output placement / dtype go through the same io routes (was matmul(): dropped both)
+    Tensor y = matmul_io(G, W, w.layout, activation, odt_t, o.memory_config, user_out, o.bias, false, split_mm_plan(),
+                         kernel_dir, true);
     if (own_g) {
         G.deallocate(true);
     }
@@ -1222,8 +1228,9 @@ Tensor matmul_reduce_scatter(
     const std::optional<std::string> path = plain ? path_in : std::optional<std::string>("split");
     if (!plain) {  // split: partials in bf16 (fp32 for an fp32 output), tt-metal's RS, then the output's dtype
         const prim::Dt pdt = odt_t == DataType::FLOAT32 ? prim::Dt::FP32 : prim::Dt::BF16;
-        Tensor p = matmul(x, W, w.layout, std::nullopt, pdt, std::nullopt, std::nullopt, std::nullopt, kernel_dir, true,
-                          o.bias);
+        // GCL4: through matmul_io (a bias the picked plan cannot fuse is added after; was matmul(): dropped)
+        Tensor p = matmul_io(x, W, w.layout, std::nullopt, pdt == prim::Dt::FP32 ? DataType::FLOAT32 : DataType::BFLOAT16,
+                             std::nullopt, std::nullopt, o.bias, false, split_mm_plan(), kernel_dir, true);
         Tensor y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring, place.mc);
         p.deallocate(true);
         if (y.dtype() != odt_t) {
@@ -1280,7 +1287,8 @@ Tensor matmul_reduce_scatter(
         w.calls[key] = ent;
     }
     if (ent->program == "split") {
-        Tensor p = matmul(x, w.W, w.layout, std::nullopt, prim::Dt::BF16, std::nullopt, std::nullopt, std::nullopt, kernel_dir, true);
+        Tensor p = matmul_io(x, w.W, w.layout, std::nullopt, DataType::BFLOAT16, std::nullopt, std::nullopt, std::nullopt,
+                             false, split_mm_plan(), kernel_dir, true);
         Tensor y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring);
         p.deallocate(true);
         if (user_out) {

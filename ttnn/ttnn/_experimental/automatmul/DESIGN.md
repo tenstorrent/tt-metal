@@ -12193,6 +12193,37 @@ platforms).**
 - Not priced here: a 2D il_starve (S overtaken by F's newer blocks until the slot window closes, per block in
   max-plus) for the stock and read-ahead in1 senders, and the same for the in0 senders over shards (R2D-1's transient).
 
+### 2.58 The collectives' split paths through matmul_io; matmul() never drops a bias (GCL4, 2026-12-18)
+
+(Number: the next free one at the time of writing; renumber at merge.)
+
+**The bug (REL side finding 1; confirmed offline here, the device evidence at the end of this section).** `all_gather_matmul`'s split path and
+`matmul_reduce_scatter`'s split path (every non-"plain" call: a bias, a ttnn weight read in place, a dtype or
+memory_config, a 2D fabric) called the native `matmul()` with the caller's bias and activation. `launch()` runs a plan
+that does not fuse a bias (ROWS before NAT5, the L1S conversion route, SwiGLU) without the bias and without the
+activation, and only `matmul_io` re-applied them (through `last_bias_fused`). So a split call whose matmul picked such
+a plan returned `x W` for `act(x W + b)`, with no error. Offline (pharn on the split matmul's own shape, bias on):
+every in-place bf8 weight with N' = 256 and K = 2048 at a gathered S of 4096 / 8192 prices to ROWS on QB2 and Galaxy,
+and prepared narrow weights (N' 32-256, K 1024-8192) at S >= 4096 do too (scratchpad gcl4/h/grid.txt: 22 of 96 QB2
+points, the same on Galaxy); every Qwen / Llama collective shape of the GCL benches prices to 2D / BANDS / 1D, so the
+benched shapes were not affected.
+
+**The fix.** The three split-path matmuls (AG split; RS split with options; RS "split" program) call `matmul_io`, the
+entry `amm.matmul` uses, with the call's dtype, memory_config, persistent output and bias. Every matmul-side route and
+fix therefore applies to them too: a bias the plan cannot fuse is added after with the activation (one ttnn.add, as
+`amm.matmul`; recorded in the weight's `last_info()["io"]`), and NAT5's ROWS bias fusion / NAT6's L1S bias fusion make
+it fused there as well when they land, with no change here. Side effects: the AG split path's DRAM-sharded
+memory_config, refused by `matmul()` before, is converted by matmul_io's R11a route (tt-metal refuses a DRAM-sharded
+matmul output: beyond tt); a persistent output with a bias is filled by matmul_io's copy (R12a, NAT6's item) where the
+fused bias wrote it in place before.
+
+**The guard.** `matmul()` takes a bias its plan cannot fuse only inside a `BiasAfterScope`, which `matmul_io` opens
+around its call (it adds the bias after). Any other caller gets a TT_FATAL before anything runs, so a bias and its
+activation can never be dropped silently again. (The plan check runs per launch, so it covers a re-planned call too.)
+
+**Test hook.** `CCL_MM_PLAN=ROWS|2D|BANDS|1D` forces the split matmul's plan (through matmul_io's `plan=`), so every
+plan kind is checked with a bias and an activation (`test_automatmul_ccl_bias.py`, QB2 and Galaxy).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
