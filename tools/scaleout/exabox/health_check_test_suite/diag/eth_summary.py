@@ -231,7 +231,7 @@ def _cabling(cabling: dict) -> list[str]:
     lines = [
         "",
         "  CABLING FOUND (QSFP ports linked inside this host: described, not judged)",
-        f"    built-in links (board traces, linking boards)   {d.get('builtin')} of {d.get('builtin_total')} linked",
+        f"    built-in links (board traces, CC links)   {d.get('builtin')} of {d.get('builtin_total')} linked",
     ]
     for ports, role in QSFP_GROUPS:
         states = [_qsfp_state(lanes.get(str(p), {}), len(UBB_ETH_PORTS["QSFP_DD", p])) for p in ports]

@@ -293,7 +293,7 @@ class TestTopology(unittest.TestCase):
 
     def test_linking_board(self):
         rows = galaxy_rows(drop={(4, 8, 4)})
-        self.assertIn("(linking board)", judge(rows, rows)["eth_status_builtin_links"].details)
+        self.assertIn("(cable cartridge (CC))", judge(rows, rows)["eth_status_builtin_links"].details)
 
     def test_cable_linked_in_part_warns_unless_the_descriptor_cables_it(self):
         rows = galaxy_rows(drop={(3, 2, 1)})

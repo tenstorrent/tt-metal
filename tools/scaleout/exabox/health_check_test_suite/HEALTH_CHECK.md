@@ -412,7 +412,7 @@ After the bus-bar stage, `daily`, `weekly` and `full` run `diag/links.py`:
   all-gather (`galaxy/fabric_repro.py`, `PAIR_S` 10 s, data checked bit for bit), the pairs in rounds with no chip in two
   pairs of a round. A pair that exits non-zero or outlasts its seconds plus 90 s is a FAIL naming the pair, its link ends
   and both chips (`data mismatch`, `hung`, `rc N`); a chip with no tt-kmd node is a FAIL for its pairs (F12).
-  What a failed pair is judged as follows the port it is wired to. A built-in link (trace, linking board) is in the
+  What a failed pair is judged as follows the port it is wired to. A built-in link (board trace, cable cartridge (CC)) is in the
   node type's fixed map: it FAILs, and when the same pair fails on every tray the advice names a layout or test-setup
   cause, not one tray's board. A built-in link down on a tray FAILs too, also when it is down on every tray (with all 32
   chips there; the advice then names a setup, firmware or layout cause). A QSFP-DD
@@ -674,7 +674,7 @@ chip was reset between the reads, and its link is not rated.
 
 The topology checks use `UBB_ETH_PORTS` in `diag/galaxy.py`, the UBB_BLACKHOLE
 port map from tt-metal's `tools/scaleout/board/board.cpp`. Its **built-in**
-links (20 board traces and 6 linking-board ports per UBB, 208 eth cores on a
+links (20 board traces and 6 cable cartridge (CC) ports per UBB, 208 eth cores on a
 Galaxy) exist whatever the cabling, so one that is not linked, or down, is a
 FAIL. A QSFP port carries one cable, so a port with only one of its two lanes
 linked points at a dead cable. QSFP-DD links (and channels with no port name,
@@ -1200,7 +1200,7 @@ for how they are taken and the thresholds. Links are named
 | `eth_status_crc_errors` | CRC errors per link between the reads | **WARN** ≥ 1/s. **SKIP** on one read. |
 | `eth_status_retrains` | No link retrained during the check | **FAIL** when one did; **WARN** at ≥ 3 since the last reset |
 | `eth_status_err_stat` | No latched ETH_CTRL error | **WARN** |
-| `eth_status_builtin_links` | All 208 built-in eth cores (board traces, linking boards) linked | **FAIL**, naming port and lane, and whether it is a trace or a linking board |
+| `eth_status_builtin_links` | All 208 built-in eth cores (board traces, cable cartridges (CC)) linked | **FAIL**, naming port and lane, and whether it is a trace or a linking board |
 | `eth_status_cable_lanes` | No QSFP port with only part of its lanes linked | **FAIL** — the cable is there and part of it is dead |
 | `eth_status_cable_trays_alike` | No QSFP port linked on some UBBs and not on the others | **WARN** |
 | `eth_status_cabling` | Describes the QSFP ports linked on all 4 UBBs and the link counts | never alerts. The four topology checks **SKIP** when a chip is missing or the chips cannot be placed on 4 UBBs × 8 ASICs. |

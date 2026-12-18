@@ -5,7 +5,7 @@
 """How a finding names a chip: its BDF, its tray (1-4) and its ASIC location (1-8)."""
 from __future__ import annotations
 
-from .galaxy import UBB_ETH_PORT_OF, parse_bdf_physical
+from .galaxy import UBB_ETH_PORT_OF, cc_name, parse_bdf_physical
 
 
 def chip(bdf: str) -> dict:
@@ -20,8 +20,8 @@ def blamed(bdfs) -> list[dict]:
 
 
 def port_name(ptype: str, pid: int) -> str:
-    """'QSFP P3' for the cage ports, 'TRACE P9' and the like for the built-in ones."""
-    return f"{'QSFP' if ptype == 'QSFP_DD' else ptype} P{pid}"
+    """'QSFP P3' for the cage ports, 'TRACE P9', 'CC2 P1' and the like for the built-in ones."""
+    return f"{'QSFP' if ptype == 'QSFP_DD' else cc_name(ptype)} P{pid}"
 
 
 def link_end(bdf: str, channel: int) -> dict:

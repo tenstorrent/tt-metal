@@ -12,7 +12,7 @@ UBB port map (``galaxy.UBB_ETH_PORTS``):
   that went away between the reads;
 * error counters rising between the reads (uncorrected FEC, CRC) and links that
   retrained during the check;
-* built-in links (board traces, linking boards) that are not linked, a fault on
+* built-in links (board traces, cable cartridges (CC)) that are not linked, a fault on
   any Galaxy, and QSFP ports with only part of their lanes linked.
 
 The QSFP cabling is described, never judged: it differs from host to host, and a
@@ -92,7 +92,7 @@ TT_PCI_VENDOR = "0x1e52"
 PCI_COMMAND_MEMORY = 0x2  # Command register bit: memory space decoding on
 
 # What a built-in port is, for the operator deciding what to reseat. Every
-# non-QSFP port that is not a trace is a linking board.
+# non-QSFP port that is not a trace is a cable cartridge (CC), board.cpp's LINKING_BOARD.
 BUILTIN_KIND = {"TRACE": "on-board trace, nothing to reseat"}
 
 # Names for the QSFP cabling found, keyed by the ports linked on all 4 UBBs.
@@ -770,7 +770,7 @@ def _topology_checks(
                 bi_total += len(lanes)
                 bi_have += len(lanes) - len(off)
                 if off:
-                    kind = BUILTIN_KIND.get(ptype, "linking board")
+                    kind = BUILTIN_KIND.get(ptype, "cable cartridge (CC)")
                     builtin_off.append(f"{port}: {lanes_txt} ({kind})")
                     builtin_findings.append(f"{port}: {lanes_txt} not linked ({kind})")
 
@@ -810,7 +810,7 @@ def _topology_checks(
                 f"{bi_total - bi_have} of {bi_total} built-in links not linked, a fault on any Galaxy: "
                 f"{_listing(builtin_off)}"
                 if builtin_off
-                else f"{bi_have}/{bi_total} built-in links linked (board traces and linking boards, 4 UBBs)"
+                else f"{bi_have}/{bi_total} built-in links linked (board traces and cable cartridges (CC), 4 UBBs)"
             ),
             data={
                 "linked": bi_have,
@@ -891,7 +891,7 @@ def judge_eth_status(
 ) -> list[Check]:
     """The ETH checks from one or two reads. Pure: no hardware, so stored reads are judged the same.
 
-    A link down on a board trace or linking board is a FAIL. One on a QSFP-DD cage or a channel with no port name
+    A link down on a board trace or cable cartridge (CC) is a FAIL. One on a QSFP-DD cage or a channel with no port name
     (off-host) is a WARN: valid cablings differ by deployment, so only *cabled* (the lanes a cabling descriptor
     cables, see links.load_cabling) makes it a FAIL."""
     now = second or first

@@ -421,8 +421,8 @@ NOT_DETECTED = {
 DO_BY_IP = {
     "pcie": _PCIE,
     "eth": (
-        "a QSFP port: reseat or replace its cable; a trace or linking-board port still down after a reset: the tray "
-        "board or the linking board; the same ports on every tray: a setup, firmware or layout cause, not a cable"
+        "a QSFP port: reseat or replace its cable; a trace or cable cartridge (CC) port still down after a reset: "
+        "the tray board or the CC; the same ports on every tray: a setup, firmware or layout cause, not a cable"
     ),
     "gddr": _BOARD,
     "fw": "flash the same firmware bundle to every chip",

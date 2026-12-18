@@ -12,7 +12,7 @@ sweep  after a link or CCL failure or a hang (in the pair test or a bus-bar step
        reset ends it
 
 What fails and what only warns follows the port a link is wired to (galaxy.UBB_ETH_PORTS):
-  built-in link (board trace, linking board)  a failure under load is a FAIL; a lane that did not train on a tray is a
+  built-in link (board trace, cable cartridge)  a failure under load is a FAIL; a lane that did not train on a tray is a
                                               FAIL, also when on no tray (judged with all 32 chips there)
   QSFP-DD link  a failure under load is a FAIL only when the cabling descriptor the caller passes in (an FSD, the
                 --qsfp-descriptor file) cables that link; with none, or one that does not list it, it is a WARN saying so
@@ -101,7 +101,7 @@ def load_cabling(path: Path | None, hostname: str | None = None) -> tuple[frozen
 
 
 def _builtin(port: str | None) -> bool:
-    """A link end that is not on a QSFP-DD cage: a board trace, a linking board or a channel the map does not name."""
+    """A link end not on a QSFP-DD cage: a board trace, a cable cartridge (CC) or a channel the map does not name."""
     return "QSFP" not in (port or "")
 
 
@@ -412,7 +412,7 @@ def pair_test(
         elif _builtin(ends["a"]["port"]) and alike(f):
             how = f"on-board link {ports} fails alike on every tray: a layout or test-setup cause, not one tray's board"
         elif _builtin(ends["a"]["port"]):
-            how = f"on-board link {ports}: that tray's board (reseat the linking board where there is one)"
+            how = f"on-board link {ports}: that tray's board (reseat the cable cartridge (CC) where there is one)"
         else:
             how = f"reseat, then replace, the QSFP-DD cable {ports}"
         return f"{kind} {f['pair']} (channels {','.join(map(str, f['channels']))}): {f['why']}; fix: {how}"

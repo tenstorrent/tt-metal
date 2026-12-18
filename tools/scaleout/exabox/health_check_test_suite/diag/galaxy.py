@@ -99,7 +99,7 @@ ETH_EXAMAX_BY_ASIC: dict[int, int] = {
 # its lanes as (ASIC_LOCATION, eth channel). tt-metal's tools/scaleout/board/board.cpp,
 # UBB_BLACKHOLE. The channel is the logical one triage reports (the N of an eth core's
 # "(e0,N)"), not an ETH_* index of the tables above. QSFP_DD ports take a cable; the
-# board traces and linking boards are built in, so every Galaxy has those links
+# board traces and cable cartridges (CC, board.cpp's LINKING_BOARD) are built in, so every Galaxy has those links
 # whatever its cabling.
 UBB_ETH_PORTS: dict[tuple[str, int], tuple[tuple[int, int], ...]] = {
     ("QSFP_DD", 1): ((5, 2), (5, 3)),
@@ -150,8 +150,13 @@ QSFP_PORT_IDS: tuple[int, ...] = tuple(sorted(pid for ptype, pid in UBB_ETH_PORT
 
 
 def format_port(ptype: str, pid: int) -> str:
-    """('QSFP_DD', 5) -> 'QSFP-DD port 5'; ('TRACE', 9) -> 'TRACE port 9'."""
-    return f"{'QSFP-DD' if ptype == 'QSFP_DD' else ptype} port {pid}"
+    """('QSFP_DD', 5) -> 'QSFP-DD port 5'; ('TRACE', 9) -> 'TRACE port 9'; ('LINKING_BOARD_2', 1) -> 'CC2 port 1'."""
+    return f"{'QSFP-DD' if ptype == 'QSFP_DD' else cc_name(ptype)} port {pid}"
+
+
+def cc_name(ptype: str) -> str:
+    """Blackhole calls board.cpp's LINKING_BOARD_<n> connectors cable cartridges: 'CC<n>'."""
+    return ptype.replace("LINKING_BOARD_", "CC")
 
 
 def format_link_end(bdf: str, channel: int) -> str:
