@@ -25,6 +25,8 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
+[Device job ledger](DEVICE_RUNS.md) · 248 completed jobs through 2026-12-18 20:47:59 UTC. Total 4.7162 device hours.
+
 <!-- measured-costs -->
 
 ## Run cost at 2026-12-18 21:30:39 UTC
@@ -1811,3 +1813,7 @@ At 0dc28d9332a (0.037 h through hooks) the intermediate timing client and exact 
 | 16 | 2.99 | 6.97 | 4017 | 4733 | 6524 |
 
 B16 here scales only by 128-token rates and is at risk of exceeding the 3000 s agent limit even for a trial like the short pair. Choose the highest measured bucket with sufficient margin on the candidate stack, leaving a full re-run in the budget. Use `tools/eval_budget.py` with the original and candidate served logs to recompute.
+
+### Device accounting
+
+Estimate 0.025 h for a reproducible schedule and command-duration ledger. Indexed all 248 jobs before the full HTTP replay, 4.7162 device h, with 187 normal zero exits, 55 nonzero exits and 6 signal exits. Include every failed or incomplete attempt. The other elapsed time includes board resets, preparation and CPU-only work. The per-item cost table includes queue time.
