@@ -137,6 +137,8 @@ ones this package applies (the ops' arguments):
                       global CB consumer on NoC1): the race test's second arm
   GCB_PLANT=1         C++ (GCB): the planted race: every global CB page acked to the prefetcher before compute has read
                       it (the race test must fail with it; never for use)
+  GCB_KCB2=1          C++ (GCBFIX, DESIGN.md 2.64 "KCB"): the old spill pair pick (two GCB pages per partials pass),
+                      which reads past the ring when a pair starts on its last page (the A/B test; never for use)
   PIPE_SWAP=1         C++ (GCB3, DESIGN.md 2.65): the prefetcher_pipes program's RISCs swapped (activation reads on NoC0,
                       the pipe consumer and output writer on NoC1): the race test's second arm
   PIPE_PLANT=1        C++ (GCB3): the planted race: compute pops each weight block (its pipe entry handed back) before
@@ -162,7 +164,7 @@ KNOWN = frozenset({"SP_FORCE", "ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "A
                    "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "BANDS_GSND", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_TRAOV", "2D_TRAOV", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
-                   "GCB_PLANT", "GCB_SWAP", "PIPE_PLANT", "PIPE_SWAP"})
+                   "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "PIPE_PLANT", "PIPE_SWAP"})
 
 
 def _check(names, where):
