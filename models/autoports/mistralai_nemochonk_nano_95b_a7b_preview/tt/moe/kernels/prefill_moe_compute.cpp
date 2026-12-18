@@ -191,6 +191,8 @@ void kernel_main() {
         for (uint32_t i = 0; i < 8; ++i) {
             o[i] = tk[i];
         }
+        mailbox_write(ckernel::ThreadId::PackThreadId, 1);  // the pack thread pushes only after these stores
     }));
+    PACK(({ const uint32_t ok = mailbox_read(ckernel::ThreadId::UnpackThreadId); (void)ok; }));
     cb_push_back(cb_tk, 1);
 }
