@@ -498,6 +498,15 @@ RM_CASES = {  # (M, K, N, plan, weight in place (raw ttnn tensor: permuted outpu
     "default_m32": (32, 2048, 2048, None, False),
     "default_m1024": (1024, 2048, 2048, None, False),
     "2d_raw": (256, 2048, 4160, "2D", True),
+    # NAT17 (NAT13-2): BANDS / ROWS write row pages (compute.cpp's untilize pass, astream_out)
+    "bands": (32, 2048, 2048, "BANDS", False),
+    "bands_raw": (64, 2048, 4160, "BANDS", True),
+    "bands_ragged": (40, 1024, 1000, "BANDS", False),
+    "bands_p2": (96, 2048, 2048, "P2", False),
+    "bands_ks2": (32, 4096, 1024, "P1c1k2", False),
+    "bands_spill": (64, 2560, 4160, "P1c1k1", False),
+    "rows": (4096, 2560, 256, "ROWS", False),
+    "rows_ragged": (4000, 1024, 200, "ROWS", False),
 }
 
 
