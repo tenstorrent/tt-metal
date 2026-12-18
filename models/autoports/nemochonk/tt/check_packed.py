@@ -44,18 +44,16 @@ def layers(g, chunks, lanes, table, *, packed):
     view = {k: p.exchange.scratch("moe/" + k, rows, w) for k, w in [("selected", 64), ("x", 3072), ("update", 3072)]}
     trace = {}
 
-    def observe(i):
+    def observe(i, indices):
         for key, value in {**view, "output": p.residuals[(i + 1) % 3]}.items():
             multiplier = 3 if key == "output" else 1
             host = ttnn.to_torch(ttnn.get_device_tensors(value)[0])
             if key == "selected":
                 host = host.view(torch.int32)[:, :10]
-            for index in range(len(chunks)):
+            for index in indices:
                 n = len(chunks[index])
                 start = index * group.segment * multiplier if packed else 0
                 trace[i, key, index] = host[start : start + n * multiplier].clone()
-                if not packed:
-                    break
 
     if packed:
         group.inputs(chunks, lanes, table)
@@ -64,9 +62,8 @@ def layers(g, chunks, lanes, table, *, packed):
             for op in group.ops[cursor : group.boundaries[i]]:
                 op()
             cursor = group.boundaries[i]
-            observe(i)
+            observe(i, range(len(chunks)))
     else:
-        result = {}
         for j, chunk in enumerate(chunks):
             p.inputs(chunk, 0, lanes[j])
             p.rt.put(p.table, table[j : j + 1])
@@ -75,10 +72,9 @@ def layers(g, chunks, lanes, table, *, packed):
                 for op in p.bindings[128].programs[cursor : i + 2]:
                     op()
                 cursor = i + 2
-                observe(i)
-                for key in [*view, "output"]:
-                    result[i, key, j] = trace[i, key, 0][: len(chunk) * (3 if key == "output" else 1)].clone()
-        return result
+                # Serial input lives at row zero even when it belongs
+                # to a later, longer segment in the packed result.
+                observe(i, (j,))
     return trace
 
 
@@ -172,7 +168,7 @@ def trial(model, data, trials):
         print("last tokens", expected.argmax(-1).flatten().tolist(), actual.argmax(-1).flatten().tolist(), flush=True)
         # Layer-local checks drive only the 128-row segmented program.
         # Mixed schedules are checked above with full logits and caches.
-        if lengths[1] == 128 and short == count:
+        if short == count:
             baseline = layers(g, chunks, lanes, full, packed=False)
             result = layers(g, chunks, lanes, full, packed=True)
             for key, value in baseline.items():
