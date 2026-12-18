@@ -291,10 +291,12 @@ def candidate_tensors(mesh, B):
 
 # ---------------------------------------------------------------------------------------------- sampler
 class Sampler:
-    """Device sampler over the two chips' fp32 logits: per chip fp32 top-64 over its 131072 columns, gather to
-    [32, 128] on both chips, subtract the row max (so the bf16 values ttnn.sampling takes are exact near the top),
-    then ttnn.sampling (per-user top-k <= 64, top-p, temperature, seed). Stock ops: a sampler stage is a
-    reduction across both chips' vocab that has no overlap with the LM head stream it follows."""
+    """Device sampler over the two chips' LM-head candidates: per chip the exact top-64 of its 131072 columns (fused
+    in the LM head as 24 per-worker top-64 lists, merged here by ttnn.topk over 2048), gathered to [32, 128] on both
+    chips; the row max is subtracted (so the bf16 values ttnn.sampling takes are exact near the top), then
+    ttnn.sampling (per-user top-k <= 64, top-p, temperature) with per-slot seeds that advance once per sample.
+    Stock ops after the fused LM head: a merge across both chips' vocab that cannot overlap the LM head stream.
+    Parameter tensors are persistent (updated in place), so a captured trace keeps reading the current values."""
 
     K = 64
 
@@ -302,32 +304,56 @@ class Sampler:
         self.mesh = mesh
         cfg = cfg or Gemma4Config()
         self.vc = cfg.vocab // cfg.tp
-        off = torch.stack([torch.full((1, 1, 32, self.K), c * self.vc, dtype=torch.int32) for c in range(cfg.tp)])
+        off = torch.stack([torch.full((1, 32, self.K), c * self.vc, dtype=torch.int32) for c in range(cfg.tp)])
         self.off = ttnn.from_torch(
-            off.reshape(cfg.tp, 1, 32, self.K),
-            dtype=ttnn.int32,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+            off, dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0)
         )
-        self.set_params(torch.ones(32, dtype=torch.int32), torch.zeros(32), torch.ones(32), None)
-
-    def set_params(self, k, p, temp, seed):
-        """Per user (32 rows): k int (<1 or >64 = 64), p, temperature T (0 = greedy), seed int or None.
-        ttnn.sampling multiplies the values by its temp input, so it gets 1/T; greedy is (k=1, 1/T=1)."""
-        k = torch.as_tensor(k).to(torch.int64).reshape(32)
-        temp = torch.as_tensor(temp, dtype=torch.float32).reshape(32)
-        k = torch.where((k < 1) | (k > self.K), torch.full_like(k, self.K), k)
-        k = torch.where(temp == 0, torch.ones_like(k), k)
-        inv = torch.where(temp == 0, torch.ones_like(temp), 1.0 / temp.clamp(min=1e-6))
-        rep = ttnn.ReplicateTensorToMesh(self.mesh)
-        mk = lambda t, dt: ttnn.from_torch(t, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh, mesh_mapper=rep)
-        self.k = mk(k.to(torch.int32), ttnn.uint32)
-        self.p = mk(torch.as_tensor(p, dtype=torch.float32).reshape(32), ttnn.bfloat16)
-        self.t = mk(inv, ttnn.bfloat16)
-        seeds = torch.as_tensor(seed if seed is not None else torch.arange(32)).to(torch.int64).reshape(32) & 0x7FFFFFFF
-        self.seeds = mk(seeds.to(torch.int32), ttnn.uint32)
+        rep = ttnn.ReplicateTensorToMesh(mesh)
+        mk = lambda t, dt: ttnn.from_torch(
+            t,
+            dtype=dt,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            mesh_mapper=rep,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.k = mk(torch.ones(32, dtype=torch.int32), ttnn.uint32)
+        self.p = mk(torch.zeros(32), ttnn.bfloat16)
+        self.t = mk(torch.ones(32), ttnn.bfloat16)
+        self.seeds = mk(torch.arange(32, dtype=torch.int32), ttnn.uint32)
         self.uids = mk(torch.arange(32, dtype=torch.int32), ttnn.uint32)
+
+    @staticmethod
+    def host_params(k, p, temp):
+        """vLLM-style per-row (k, p, temperature) -> the op's (k, p, 1/T) with greedy = (k=1, 1/T=1)."""
+        n = 32
+        k = torch.as_tensor(k).to(torch.int64).reshape(-1)
+        p = torch.as_tensor(p, dtype=torch.float32).reshape(-1)
+        temp = torch.as_tensor(temp, dtype=torch.float32).reshape(-1)
+        kk, pp, tt = torch.ones(n, dtype=torch.int64), torch.zeros(n), torch.zeros(n)
+        kk[: len(k)], pp[: len(p)], tt[: len(temp)] = k, p, temp
+        kk = torch.where((kk < 1) | (kk > Sampler.K), torch.full_like(kk, Sampler.K), kk)
+        greedy = tt <= 0
+        kk = torch.where(greedy, torch.ones_like(kk), kk)
+        pp = torch.where(greedy | (pp <= 0) | (pp > 1), torch.ones_like(pp), pp)
+        inv = torch.where(greedy, torch.ones_like(tt), 1.0 / tt.clamp(min=1e-4))
+        return kk.to(torch.int32), pp, inv
+
+    def set_params(self, k, p, temp, seeds=None):
+        """Per row k (<1 or >64 -> 64), top-p, temperature (0 = greedy); seeds: per-row uint31 stream starts."""
+        kk, pp, inv = self.host_params(k, p, temp)
+        rep = ttnn.ReplicateTensorToMesh(self.mesh)
+        cp = lambda t, dt, dst: ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(t, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep), dst
+        )
+        cp(kk, ttnn.uint32, self.k)
+        cp(pp, ttnn.bfloat16, self.p)
+        cp(inv, ttnn.bfloat16, self.t)
+        if seeds is not None:
+            sd = torch.zeros(32, dtype=torch.int64)
+            s = torch.as_tensor(seeds).to(torch.int64).reshape(-1)
+            sd[: len(s)] = s
+            cp((sd & 0x7FFFFFFF).to(torch.int32), ttnn.uint32, self.seeds)
 
     def candidates(self, cand):
         """cand: (values, labels, B) written by the LM head -> (values fp32 [1,1,32,128], global ids int32), gathered
@@ -350,6 +376,7 @@ class Sampler:
         gi_rm = ttnn.to_layout(gi, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.manual_seed(seeds=self.seeds, user_ids=self.uids)
         tok = ttnn.sampling(relb, gi_rm, k=self.k, p=self.p, temp=self.t, output_tensor=out)
+        ttnn.plus_one(self.seeds)
         for t in (gv, gi, mx, rel, relb, gi_rm):
             ttnn.deallocate(t)
         return tok

@@ -100,7 +100,7 @@ void kernel_main() {
         const uint32_t c0 = get_write_ptr(cb_cos);
         const uint32_t s0 = get_write_ptr(cb_sin);
         for (uint32_t b = 0; b < B; ++b) {
-            const uint64_t row = rope.get_noc_addr((uint32_t)pos[b]);
+            const uint64_t row = rope.get_noc_addr(pos[b] < 0 ? 0u : (uint32_t)pos[b]);  // -1: inactive slot
             for (uint32_t u = 0; u < U; ++u) {
                 // a [TH, 32] fp32 tile: face 0 (TH rows x 16) then face 1; row b of each face is 64 bytes
                 const uint32_t col = pair[u] * 128;  // 32 fp32 frequencies per tile

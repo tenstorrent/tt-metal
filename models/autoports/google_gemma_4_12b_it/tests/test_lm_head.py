@@ -113,7 +113,7 @@ def main():
             print(f"  cand row {b}: chip0 top64 exact {exp == got} values match {okv}", flush=True)
         # ---- sampler
         S = lm.Sampler(mesh, cfg)
-        S.set_params(torch.ones(32), torch.zeros(32), torch.zeros(32), None)
+        S.set_params(torch.ones(32), torch.zeros(32), torch.zeros(32))
         tok = S(cand)
         tk = ttnn.to_torch(ttnn.get_device_tensors(tok)[0]).reshape(-1)[:B]
         print(

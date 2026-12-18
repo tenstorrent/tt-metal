@@ -116,7 +116,15 @@ class PrefillModel:
         for i in self.layers:
             self.w[i] = self._load_layer(i)
         self._load_rope()
-        self.emb = self._load_embedding() if load_embedding else None
+        # embedding: the decode model's raw bf16 table (shared object when given) times the exact scale sqrt(H)
+        # (the fp32 reference's scale; HF's bf16 checkpoint rounds it to 62.0, see REPORT.md)
+        if isinstance(load_embedding, ttnn.Tensor):
+            self.emb = load_embedding
+        else:
+            from .fused.lm_head import load_embedding as _le
+
+            self.emb = _le(mesh) if load_embedding else None
+        self.embed_scale = math.sqrt(cfg.hidden)
         self._mask_cache = {}
 
     # ------------------------------------------------------------------ weights
@@ -240,6 +248,10 @@ class PrefillModel:
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
         )
         x = ttnn.embedding(t, self.emb, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+        xf = ttnn.typecast(x, ttnn.float32)
+        ttnn.deallocate(x)
+        x = ttnn.multiply(xf, self.embed_scale, dtype=self.res_dt)  # fp32 product, rounded once to the residual dtype
+        ttnn.deallocate(xf)
         return ttnn.reshape(x, (1, 1, ids.numel(), self.cfg.hidden))
 
     def _bf(self, x):
