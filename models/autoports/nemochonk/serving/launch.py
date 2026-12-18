@@ -36,6 +36,7 @@ def options(argv=None):
     parser.add_argument("--chunk", type=int, default=2048)
     ring_option(parser)
     prefix_features(parser, served=True)
+    parser.add_argument("--no-prefix-prompt-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--audit-prefix-pages", type=Path, help="Write diagnostic KV ownership and final logit hashes")
     service_options(parser)
     parser.add_argument(
@@ -61,12 +62,19 @@ def options(argv=None):
         parser.error("KV pool must fit at least one complete sequence")
     if args.prefix_prompt_only and args.prefix_generated:
         parser.error("Generated snapshots require generated KV pages")
+    if args.no_prefix_prompt_only and (
+        not args.dev_mode or not args.audit_prefix_pages or args.prefix_prompt_only or args.prefix_generated
+    ):
+        parser.error("Use --no-prefix-prompt-only only for the audited development control")
     if args.audit_prefix_pages and not args.dev_mode:
         parser.error("Page diagnostics require --dev-mode")
     if (
         args.prefix_tail or args.prefix_generated or args.prefix_prompt_only or args.audit_prefix_pages
     ) and not args.prefix_slots:
         parser.error("Select a nonzero --prefix-slots count for prefix features")
+    # A generated diagnostic explicitly opts into the original publication
+    # policy. Otherwise every enabled snapshot must come from prefill KV.
+    args.prefix_prompt_only = bool(args.prefix_slots and not args.prefix_generated and not args.no_prefix_prompt_only)
     if args.device_penalties and args.standin:
         parser.error("Device penalties require the full model")
     if args.prefix_slots and args.standin:

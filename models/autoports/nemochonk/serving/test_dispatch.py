@@ -32,6 +32,7 @@ class TestDispatch(unittest.TestCase):
                 self.assertEqual(int(env["NEMO_KV_TOKENS"]), budget)
                 pack = 4 if args.users >= 4 and not args.prefix_slots else 0
                 self.assertEqual(env["NEMO_PACK_PREFILL"], str(pack))
+                self.assertEqual(env["NEMO_PREFIX_PROMPT_ONLY"], str(int(bool(args.prefix_slots))))
                 self.assertEqual(args.trace_bytes, 96000000 if pack else 64000000)
                 tt = json.loads(argv[argv.index("--additional-config") + 1])["tt"]
                 self.assertEqual(tt["trace_region_size"], args.trace_bytes)
@@ -110,6 +111,7 @@ class TestDispatch(unittest.TestCase):
                     args = resolve(module, *argv, "--users", "16", "--context", "73728")
                     self.assertEqual((args.kv_tokens, args.pack_prefill, args.trace_bytes), (524288, 0, 64000000))
                     self.assertEqual(args.prefix_slots, slots)
+                    self.assertTrue(args.prefix_prompt_only)
 
     def test_model_direct_budget(self):
         from . import check_model

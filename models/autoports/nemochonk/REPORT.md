@@ -1,4 +1,4 @@
-Current item: Reuse unpacked activation tiles across expert output columns | Started 2026-12-18T08:59:59Z | Next: Verify multi-turn replay and measure HTTP on the improved kernels | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Publish only prompt KV pages and repeat the generation control on one revision | Started 2026-12-18T09:02:39Z | Next: Benchmark reader placements and the shorter prefill tail | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1028,3 +1028,7 @@ Estimate 0.2 h to reserve the fastest NoC0 DRAM reader positions for heavy strip
 08:59 UTC. 1797584266 dc818e7a3f HTTP, B16 at 32896 context. 16/16 first tokens matched fp32 on prompts of 31–469 tokens. 384/384 concurrent greedy and 384/384 seeded outputs identical to solo. 46/541 host-sampled calls (8.50%) including deliberate host-path probes. Prefix publication qualification pending.
 
 Estimate 0.16 h. The base Blackhole LLK supports setting a strided in1 column step without changing the weight layout. Use four columns of W1 or three of W2 in one block, so each group unpacks 24 or 32 activation tiles instead of 96. At 64 B/cycle and 1.35 GHz, save up to 1.71/1.52 µs L1 per group per worker before overlap. FPU floor remains 4.55 µs per worker-group. 1797577066 removing most dots exposed 290 µs/layer, target 100–200 µs. Require identical routed contributions and final outputs in addition to the teacher checks.
+
+09:02 UTC. 1797584368 2bdaa9aaf2 published and reused zero generated pages. All five warm requests agreed with cold on 262144-logit hashes and every one of their 256 generated tokens. Enable only prefill page publication with prefix snapshots. Guard the negative control with development and audit flags. Retest using one frozen build (0.08 h estimate). No change to stateless serving.
+
+B16 filter vs bins DSA 1797584476, 329.50→312.65 µs at 32768, 224.81→213.56 at 4096, 197.47→192.12 at 2048. Estimated C32768 whole step gain 135 µs. 1797584484 B8 dual schedule 0→2 713→512 µs at C32768. 1797584498 B4 dual vs filter 296→170. 1797584510 B16 tiled readout + rotated gather L0/L70 156.06/155.90. 1797584525 batched expert reads at B16 L27/5/61, baseline 608.22/634.20/591.12 vs 595.21/620.73/581.81 µs with 8-tile reads. Static VC 3 588.47/626.34/590.17. Prefer larger requests with dynamic VC if the improvement repeats on real trajectories (~0.33 ms/step).

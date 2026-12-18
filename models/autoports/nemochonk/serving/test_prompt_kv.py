@@ -88,10 +88,24 @@ class Publication(unittest.TestCase):
             check_prompt_kv.extend(before, dict(prompt=[1, 2, 8, 9]), [1, 2], [6])
 
     def test_gate_configuration(self):
-        self.assertFalse(options(["--prefix-slots", "16"]).prefix_prompt_only)
+        self.assertFalse(options([]).prefix_prompt_only)
+        self.assertTrue(options(["--prefix-slots", "16"]).prefix_prompt_only)
+        self.assertFalse(options(["--prefix-slots", "16", "--prefix-generated"]).prefix_prompt_only)
+        self.assertTrue(options(["--prefix-slots", "16", "--prefix-tail"]).prefix_prompt_only)
         self.assertTrue(options(["--prefix-slots", "16", "--prefix-prompt-only"]).prefix_prompt_only)
         for flags in (
             ["--prefix-prompt-only"],
+            ["--prefix-slots", "16", "--no-prefix-prompt-only"],
+            ["--dev-mode", "--prefix-slots", "16", "--no-prefix-prompt-only"],
+            [
+                "--dev-mode",
+                "--prefix-slots",
+                "16",
+                "--no-prefix-prompt-only",
+                "--prefix-prompt-only",
+                "--audit-prefix-pages",
+                "log",
+            ],
             ["--prefix-slots", "16", "--prefix-prompt-only", "--prefix-generated"],
             ["--prefix-slots", "16", "--audit-prefix-pages", "log"],
         ):

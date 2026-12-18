@@ -118,7 +118,11 @@ def main():
     p.add_argument("--task-id")
     p.add_argument("--tokens", type=int, default=256)
     p.add_argument("--timeout", type=int, default=600)
-    p.add_argument("--negative-control", action="store_true", help="Observe the original publication policy")
+    compare = p.add_mutually_exclusive_group()
+    compare.add_argument(
+        "--paired", action="store_true", help="Run the negative control then the default on the same build"
+    )
+    compare.add_argument("--negative-control", action="store_true", help="Observe the original publication policy")
     p.add_argument(
         "--recorded", action="store_true", help="Use all three recorded inputs without substituting generated actions"
     )
@@ -126,11 +130,14 @@ def main():
     turns = load_turns(args.load_log, args.task_id, 3)
     if len(turns) != 3 or args.tokens < 64:
         p.error("Need three turns and enough generated tokens to finish a page")
-    audit = Path("page-audit.jsonl")
-    extra = [] if args.negative_control else ["--prefix-prompt-only"]
-    opts = [*flags(args), "--dev-mode", "--prefix-slots", "16", "--audit-prefix-pages", str(audit), *extra]
-    with server(opts, ready_timeout=args.ready_timeout, stats=Path("steps.jsonl")) as base:
-        probe(base, args, turns, audit, Path("page-replay.json"))
+    for control in (True, False) if args.paired else (args.negative_control,):
+        label = "negative-" if args.paired and control else ""
+        args.negative_control = control
+        audit = Path(label + "page-audit.jsonl")
+        extra = ["--no-prefix-prompt-only"] if control else []
+        opts = [*flags(args), "--dev-mode", "--prefix-slots", "16", "--audit-prefix-pages", str(audit), *extra]
+        with server(opts, ready_timeout=args.ready_timeout, stats=Path(label + "steps.jsonl")) as base:
+            probe(base, args, turns, audit, Path(label + "page-replay.json"))
 
 
 if __name__ == "__main__":

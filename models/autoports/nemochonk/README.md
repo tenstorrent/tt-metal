@@ -136,11 +136,16 @@ the standard 16-user profile explicitly requests 526,336 KV tokens
 to fit sixteen 32,768-token prompts and 128 output tokens per user.
 
 For multi-turn sessions, `--prefix-slots 16` enables automatic prefix
-caching together with recurrent snapshots. Keep `--prefix-generated`
-and `--prefix-tail` off for exact replay. These experiments retain
-completed decode pages or a shorter aligned prompt boundary. Replaying
-generated tokens through prefill can change logits and selected tokens.
-Both options require snapshots and the [prefix memory budget](tt/prefix/notes.md).
+caching together with recurrent snapshots. This is also the flag for
+multi-turn SWE evaluations. Only complete pages written during prefill
+are published for reuse. The next request computes any previous actions
+and tool observations as part of its prompt. This keeps the recurrent
+snapshot and attention cache on the same numerical path.
+
+Keep the experimental `--prefix-generated` and `--prefix-tail` off for
+exact replay. The former allows generated pages and can change logits
+and selected tokens. The latter tries a shorter aligned prompt boundary.
+See the [memory budget and validation](tt/prefix/notes.md).
 Only the reset probes opt into `--dev-mode` for `/reset_prefix_cache`.
 Ordinary clients can use the API and metrics with development routes off.
 `--log-replies` and `--log-token-ids` store sensitive request data in the

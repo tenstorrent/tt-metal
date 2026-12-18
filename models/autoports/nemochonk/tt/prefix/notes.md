@@ -259,3 +259,41 @@ are this run's exact greedy outputs. Add `--recorded` for the unchanged
 original inputs. Each run audits page IDs and owners, hashes the full
 final logit vector, and compares all greedy IDs with cold controls.
 At 08:40 UTC initial implementation and 36 CPU tests used 0.07 agent h.
+
+## Default prompt publication
+
+Estimate 0.10 agent h at 08:52 UTC for resolving the default and
+auditing existing pin, cancellation and preemption handling.
+
+The 1797583808 control at 07b51a73df used the first three turns and recorded
+tool observations from 1797567445 with 256 actual greedy outputs per
+turn. Neither generated snapshots nor the earlier tail option was on.
+The cache published eight pages containing decode rows on every call,
+including the three cold controls. The 32 reused decode pages below
+all came from physical blocks observed in that request stream.
+
+| Request | Prompt | Cached | Decode pages reused | Cold logit hash matched | First differing greedy index |
+| --- | ---: | ---: | ---: | --- | ---: |
+| First | 1,167 | 0 | 0 | yes | — |
+| Second | 4,171 | 1,152 | 0 | yes | — |
+| Repeat second | 4,171 | 4,160 | 8 | no | 125 |
+| Third | 14,320 | 4,160 | 8 | no | 115 |
+| Repeat third | 14,320 | 14,304 | 16 | no | 97 |
+
+The control demonstrated that disabling generated recurrent snapshots
+alone does not prevent later use of decode KV. An explicit
+`--negative-control` requests the old behavior from the diagnostic
+server. The diagnostic opt-out requires development mode and the
+page audit. Generated snapshots remain an explicit experiment that
+also allows generated KV. Ordinary launchers with snapshots select
+prompt-only publication. Without snapshots there is no cross-request
+cache. Active decode still writes every page needed for generation.
+
+Job 1797584368 at 2bdaa9aaf2 used the same request construction and
+prompt lengths. Cached counts remained 0, 1,152, 4,160, 4,160 and
+14,304. It published and reused zero generated pages. Each of five
+full-vocabulary logit hashes and all five 256-token greedy outputs
+matched that job's cold controls. Compare within each job because the
+builds differed. EngineCore closed all devices before the API client's
+shutdown-side EngineDeadError and the server reported exit status 0.
+The resolution changes and 36 CPU checks took 0.05 active agent h.

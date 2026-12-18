@@ -200,7 +200,7 @@ def run(mesh, args):
                 }
                 assert len(modes) == 1
                 mode = modes.pop()
-                heads = mode in ("heads", "heads_filter")
+                heads = mode in ("heads", "heads_filter", "heads_bins")
                 partitioned = (
                     heads or mode in ("owners", "owners_filter") or (mode.startswith("tp") and context >= 65535)
                 )
@@ -283,7 +283,7 @@ def main():
     p.add_argument("--schedule", type=int, choices=(0, 1, 2), help="Batched DSA projection schedule override")
     p.add_argument(
         "--index-mode",
-        choices=("dual", "owners", "owners_filter", "heads", "heads_filter"),
+        choices=("dual", "owners", "owners_filter", "heads", "heads_filter", "heads_bins"),
         help="Override DSA query ownership",
     )
     p.add_argument("--single-depth", type=int, choices=range(3, 16), help="B1 GDP weight buffer depth")
