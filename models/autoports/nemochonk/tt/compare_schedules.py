@@ -31,6 +31,8 @@ def plan(mode, batch, contexts):
             ("tags", {"E.batch_unpack": 3, "*.histogram": 4}),
             ("lookup", {"E.batch_unpack": 3, "*.batch_digits": 2}),
             ("combined", {"E.batch_unpack": 3, "*.batch_digits": 2, "*.histogram": 4}),
+            ("down_digits", {"E.batch_unpack": 2, "*.batch_digits": 1}),
+            ("down_compact", {"E.batch_unpack": 2, "*.batch_digits": 1, "*.histogram": 1}),
             ("digits", {"E.batch_unpack": 3, "*.batch_digits": 1}),
             ("bins", {"E.batch_unpack": 3, "*.histogram": 1}),
             ("compact", {"E.batch_unpack": 3, "*.batch_digits": 1, "*.histogram": 1}),

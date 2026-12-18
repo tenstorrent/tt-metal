@@ -21,9 +21,11 @@ void kernel_main() {
 #ifdef PHASE_TAGS
 #ifdef NEMO_BATCH_TAGS
     static_assert(batch == 16 && HEADS == 16 && GROUPS == 4);
-    // The final tie-count exchange also uses semaphore 8. Its goal
-    // must include the row handshake in initialize_histograms().
+    // Initial row and column handshakes already contribute SIDE
+    // increments to semaphores 8 and 9. The count barrier and the
+    // selected-ID barrier must each wait for N *additional* senders.
     epoch.row = SIDE;
+    epoch.column = SIDE;
 #else
     static_assert(batch == 1);
 #endif
