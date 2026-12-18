@@ -100,6 +100,11 @@ class Gemma4Prefill:
         mm_fidelity = mm_fidelity or fid[os.environ.get("GEMMA4_PREFILL_MM_FID", "hifi2")]
         sdpa_fidelity = sdpa_fidelity or fid[os.environ.get("GEMMA4_PREFILL_SDPA_FID", "hifi2")]
         self.mm_fidelity = mm_fidelity
+        if sdpa_fp32_acc is None:
+            sdpa_fp32_acc = os.environ.get("GEMMA4_PREFILL_SDPA_ACC", "1") == "1"
+        if gelu_approx is None:
+            gelu_approx = os.environ.get("GEMMA4_PREFILL_GELU_APPROX", "1") == "1"
+        self.gelu_approx = gelu_approx
         arch = dev.arch()
         self.mm_cfg = ttnn.init_device_compute_kernel_config(
             arch, math_fidelity=mm_fidelity, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True

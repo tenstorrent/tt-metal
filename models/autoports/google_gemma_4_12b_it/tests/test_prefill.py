@@ -89,52 +89,79 @@ def load_gold(text, name):
 
 
 # ------------------------------------------------------------------ layers
+VARIANTS = {
+    "base": {},
+    "sdpa4": dict(sdpa_fidelity=ttnn.MathFidelity.HiFi4, sdpa_fp32_acc=True),
+    "sdpa2acc": dict(sdpa_fp32_acc=True),
+    "sdpa2noacc": dict(sdpa_fp32_acc=False),
+    "mm4": dict(mm_fidelity=ttnn.MathFidelity.HiFi4),
+    "mm4sdpa4": dict(mm_fidelity=ttnn.MathFidelity.HiFi4, sdpa_fidelity=ttnn.MathFidelity.HiFi4, sdpa_fp32_acc=True),
+    "lofi": dict(mm_fidelity=ttnn.MathFidelity.LoFi),
+    "gelu_exact": dict(gelu_approx=False),
+    "res16": dict(residual_fp32=False),
+}
+
+
 def run_layers(args):
     dev = open_dev()
     cfg = Gemma4Config.from_snapshot()
     layers = [int(x) for x in args.layers.split(",")] if args.layers else list(range(args.n))
     nl = max(layers) + 1
     w = Gemma4Weights(dev, cfg, n_layers=nl, load_lm_head=False)
-    pre = Gemma4Prefill(dev, w, cfg)
     text = args.text
     ids = load_gold(text, "ids.pt")
     n = ids.shape[0]
     P = -(-n // 128) * 128
     layout, tables, kv, _ = make_kv(dev, cfg, nl, P)
     seg = Segment(row=0, c0=0, P=P, start=0, end=n, off=0, last=True)
-    res = {}
-    for i in layers:
-        g = load_gold(text, f"layer_{i:02d}.pt")
-        x = torch.zeros(1, 1, P, cfg.hidden)
-        x[0, 0, :n] = g["input"]
-        x_tt = ttnn.from_torch(
-            x, dtype=pre.res_dtype, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
-        )
-        y = pre.run_pass(None, [seg], tables, kv, layout, layers=[i], x_in=x_tt)
-        yt = ttnn.to_torch(y).float()[0, 0, :n]
-        ttnn.deallocate(y)
-        ref = g["output"]
-        hd, nkv = cfg.head_dim(i), cfg.kv_heads(i)
-        grp = layout.layer_group[i]
-        kc = read_kv(kv[i][0], tables[grp][0], n, nkv, hd)
-        vc = read_kv(kv[i][1], tables[grp][0], n, nkv, hd)
-        r = dict(
-            pcc=pcc(yt, ref),
-            gain=gain(yt, ref),
-            k_pcc=pcc(kc, g["k"]),
-            k_gain=gain(kc, g["k"]),
-            v_pcc=pcc(vc, g["v"]),
-            v_gain=gain(vc, g["v"]),
-            max_abs=float((yt - ref).abs().max()),
-            ref_absmax=float(ref.abs().max()),
-        )
-        res[i] = r
+    allres = {}
+    golds = {i: load_gold(text, f"layer_{i:02d}.pt") for i in layers}
+    for var in args.variants.split(","):
+        pre = Gemma4Prefill(dev, w, cfg, **VARIANTS[var])
+        res = {}
+        for i in layers:
+            g = golds[i]
+            x = torch.zeros(1, 1, P, cfg.hidden)
+            x[0, 0, :n] = g["input"]
+            x_tt = ttnn.from_torch(
+                x, dtype=pre.res_dtype, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+            y = pre.run_pass(None, [seg], tables, kv, layout, layers=[i], x_in=x_tt)
+            yt = ttnn.to_torch(y).float()[0, 0, :n]
+            ttnn.deallocate(y)
+            ref = g["output"]
+            hd, nkv = cfg.head_dim(i), cfg.kv_heads(i)
+            grp = layout.layer_group[i]
+            kc = read_kv(kv[i][0], tables[grp][0], n, nkv, hd)
+            vc = read_kv(kv[i][1], tables[grp][0], n, nkv, hd)
+            # error relative to what the layer adds (output - input), not to the residual magnitude
+            dref = ref - g["input"] * g["layer_scalar"]
+            dtt = yt - g["input"] * g["layer_scalar"]
+            r = dict(
+                pcc=pcc(yt, ref),
+                gain=gain(yt, ref),
+                delta_pcc=pcc(dtt, dref),
+                delta_gain=gain(dtt, dref),
+                k_pcc=pcc(kc, g["k"]),
+                k_gain=gain(kc, g["k"]),
+                v_pcc=pcc(vc, g["v"]),
+                v_gain=gain(vc, g["v"]),
+            )
+            res[i] = r
+            log(
+                f"[{var}] layer {i:2d} {cfg.layer_types[i][:4]}: out pcc {r['pcc']:.6f} gain {r['gain']:.5f} | "
+                f"delta pcc {r['delta_pcc']:.6f} gain {r['delta_gain']:.5f} | "
+                f"K pcc {r['k_pcc']:.6f} gain {r['k_gain']:.5f} | V pcc {r['v_pcc']:.6f} gain {r['v_gain']:.5f}"
+            )
+        allres[var] = res
+        worst = min(res.items(), key=lambda kv_: kv_[1]["delta_pcc"])
         log(
-            f"layer {i:2d} {cfg.layer_types[i][:4]}: out pcc {r['pcc']:.6f} gain {r['gain']:.5f} | "
-            f"K pcc {r['k_pcc']:.6f} gain {r['k_gain']:.5f} | V pcc {r['v_pcc']:.6f} gain {r['v_gain']:.5f}"
+            f"[{var}] SUMMARY mean out pcc {sum(r['pcc'] for r in res.values()) / len(res):.6f} "
+            f"min delta pcc {worst[1]['delta_pcc']:.5f} (layer {worst[0]}) mean delta pcc "
+            f"{sum(r['delta_pcc'] for r in res.values()) / len(res):.6f}"
         )
     os.makedirs(OUT, exist_ok=True)
-    json.dump(res, open(os.path.join(OUT, f"layers_{text}{args.tag}.json"), "w"), indent=1)
+    json.dump(allres, open(os.path.join(OUT, f"layers_{text}{args.tag}.json"), "w"), indent=1)
     ttnn.close_device(dev)
 
 
@@ -446,6 +473,7 @@ def main():
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--ops", action="store_true")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--variants", default="base")
     args = ap.parse_args()
     if args.mode == "layers" and not args.n and not args.layers:
         args.n = 6
