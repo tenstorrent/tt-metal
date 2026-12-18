@@ -45,9 +45,11 @@ namespace rocc_separator {
 // gets nothing from the compiler, so these rules are what catches it:
 //   1. A value-returning address generator instruction (peek, pop, pop_x, pop_both, rd_reg, either generator) needs a
 //      RoCC no-op after the most recent of: a function entry, a call return, or an address generator instruction
-//      other than a push (write, reset, reset_counters or a value-returning one, either generator). Pushes and every
-//      instruction of other RoCC units (command buffers, simple command buffer, MISC), value-returning or not, neither
-//      require nor provide the no-op.
+//      other than a push (write, reset, reset_counters or a value-returning one, either generator), or a
+//      value-returning instruction of another RoCC unit (command buffers, simple command buffer, MISC): those fill
+//      the same response FIFO. Pushes and the other units' instructions that return nothing neither require nor
+//      provide the no-op. The compiler does not place a no-op for the other units' reads; the code checked here has
+//      none in front of an address generator read.
 //   2. A RoCC no-op between a push (src, dest or both, with or without pop_x) to address generator N and the next
 //      instruction to address generator N. The other generator or a command buffer instruction may follow a push.
 //   3. A call or a return is presumed to run a value-returning address generator instruction, so no push may be
@@ -191,6 +193,7 @@ struct State {
     bool reached = false;
     bool unseen_setter = false;  // rule 1 needs a separator because of an entry, a call return or unreached code
     std::set<uint64_t> setters;  // per path, the latest instruction that makes rule 1 need a separator
+    std::set<uint64_t> other_reads;  // value-returning instructions of other RoCC units since the last separator
     bool unknown_push[2] = {false, false};
     std::set<uint64_t> pushes[2];  // addresses of pushes not yet separated, per address generator
 
@@ -206,13 +209,15 @@ struct State {
         reached = true;
         unseen_setter |= o.unseen_setter;
         setters.insert(o.setters.begin(), o.setters.end());
+        other_reads.insert(o.other_reads.begin(), o.other_reads.end());
         for (int g = 0; g < 2; ++g) {
             unknown_push[g] |= o.unknown_push[g];
             pushes[g].insert(o.pushes[g].begin(), o.pushes[g].end());
         }
         return !before.reached || before.unseen_setter != unseen_setter || before.setters != setters ||
-               before.unknown_push[0] != unknown_push[0] || before.unknown_push[1] != unknown_push[1] ||
-               before.pushes[0] != pushes[0] || before.pushes[1] != pushes[1];
+               before.other_reads != other_reads || before.unknown_push[0] != unknown_push[0] ||
+               before.unknown_push[1] != unknown_push[1] || before.pushes[0] != pushes[0] ||
+               before.pushes[1] != pushes[1];
     }
 };
 
@@ -224,6 +229,9 @@ State transfer(const Insn& insn, State s) {
         return State{.reached = true};
     }
     if (!is_addrgen(insn.word)) {
+        if (rocc_returns_value(insn.word)) {
+            s.other_reads.insert(insn.addr);
+        }
         return s;
     }
     if (is_addrgen_push(insn.word)) {
@@ -411,6 +419,16 @@ void check_group(
                     elf,
                     name,
                     first,
+                    where(insn.addr)));
+            }
+            // Rule 1, other RoCC units: their value-returning instructions fill the same response FIFO.
+            if (rocc_returns_value(insn.word) && !s.other_reads.empty()) {
+                report.violations.push_back(fmt::format(
+                    "{}: {}: {} -> {}: value-returning address generator instruction with no RoCC no-op "
+                    "(tt.rocc.nop) since a value-returning instruction of another RoCC unit",
+                    elf,
+                    name,
+                    where(nearest({s.other_reads.begin(), s.other_reads.end()}, insn.addr)),
                     where(insn.addr)));
             }
             // Rule 2.
@@ -906,17 +924,22 @@ TEST(RoccSeparatorChecker, NarrowRuleAihwe6506) {
         {"push, ret", {ag_push_src(0), kRet}, {1}},
         {"push, call", {ag_push_src(0), kCallRa}, {1}},
         {"loop: push, issue, back edge", {ag_push_src(0), kCmdbufIssue, bne_a0_zero(-8), kRoccNop, kRet}, {0}},
+        // A value-returning instruction of another RoCC unit, then an address generator read.
+        {"nop, cmdbuf read, peek", {kRoccNop, kCmdbufRead, ag_peek_src(0)}, {2}},
+        {"nop, cmdbuf read, cmdbuf read, peek", {kRoccNop, kCmdbufRead, kCmdbufRead, ag_peek_src(0)}, {3}},
+        {"nop, get_vc_space, peek", {kRoccNop, kGetVcSpace, ag_peek_src(0)}, {2}},
+        {"nop, simple cmdbuf read, peek", {kRoccNop, kSimpleCmdbufRead, ag_peek_src(0)}, {2}},
+        {"nop, MISC read, peek", {kRoccNop, kLlkRead, ag_peek_src(0)}, {2}},
+        {"join: issue on one path, cmdbuf read on the other, then peek",
+         {kRoccNop, bne_a0_zero(12), kCmdbufIssue, kJumpPlus8, kCmdbufRead, ag_peek_src(0)},
+         {5}},
         // Not reported.
         {"nop, peek, nop, peek", {kRoccNop, ag_peek_src(0), kRoccNop, ag_peek_src(0)}, {}},
         {"nop, peek, wr_reg", {kRoccNop, ag_peek_src(0), ag_wr_reg(0, 3)}, {}},
         {"nop, peek, reset", {kRoccNop, ag_peek_src(0), ag_reset(0)}, {}},
         {"nop, issue, rd_reg", {kRoccNop, kCmdbufIssue, ag_rd_reg(1, 5)}, {}},
-        {"nop, cmdbuf read, peek", {kRoccNop, kCmdbufRead, ag_peek_src(0)}, {}},
-        {"nop, cmdbuf read, cmdbuf read, peek", {kRoccNop, kCmdbufRead, kCmdbufRead, ag_peek_src(0)}, {}},
         {"nop, cmdbuf write, peek", {kRoccNop, kCmdbufWrite, ag_peek_src(0)}, {}},
-        {"nop, get_vc_space, peek", {kRoccNop, kGetVcSpace, ag_peek_src(0)}, {}},
-        {"nop, simple cmdbuf read, peek", {kRoccNop, kSimpleCmdbufRead, ag_peek_src(0)}, {}},
-        {"nop, MISC read, peek", {kRoccNop, kLlkRead, ag_peek_src(0)}, {}},
+        {"nop, cmdbuf read, nop, peek", {kRoccNop, kCmdbufRead, kRoccNop, ag_peek_src(0)}, {}},
         {"nop, push 1, pop 0", {kRoccNop, ag_push_src(1), ag_pop_x_dest(0), kRoccNop, kRet}, {}},
         {"nop, push_pop_x 1, peek 0", {kRoccNop, ag_push_src_pop_x(1), ag_peek_src(0), kRoccNop, kRet}, {}},
         {"nop, push 0, peek 1", {kRoccNop, ag_push_src(0), ag_peek_src(1), kRoccNop, kRet}, {}},
@@ -930,9 +953,6 @@ TEST(RoccSeparatorChecker, NarrowRuleAihwe6506) {
         {"call, nop, peek", {kCallRa, kRoccNop, ag_peek_src(0)}, {}},
         {"peek, call", {kRoccNop, ag_peek_src(0), kCallRa}, {}},
         {"write, reset, push at entry", {ag_wr_reg(0, 3), ag_reset(1), ag_push_src(1), kRoccNop, kRet}, {}},
-        {"join: issue on one path, cmdbuf read on the other, then peek",
-         {kRoccNop, bne_a0_zero(12), kCmdbufIssue, kJumpPlus8, kCmdbufRead, ag_peek_src(0)},
-         {}},
         {"loop: peek, nop, back edge", {kRoccNop, ag_peek_src(0), kRoccNop, bne_a0_zero(-8), kRet}, {}},
         {"loop with a nop at its head", {kRoccNop, ag_push_src(0), kCmdbufIssue, bne_a0_zero(-12), kRoccNop, kRet}, {}},
     };

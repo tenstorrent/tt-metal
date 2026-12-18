@@ -74,12 +74,14 @@ enum bank_order_e { BANK_INNER = 0, BANK_MIDDLE, BANK_OUTER };
 
 /* AIHWE-6506: the overlay can drop an address generator command. The workaround (tt-metal #59836) is a RoCC
  * instruction that returns nothing, rocc_nop() (tt.rocc.nop), issued:
- *  - before a value-returning address generator instruction whenever an address generator instruction other than a
- *    push, a function entry or a call return has occurred since the last one;
+ *  - before a value-returning address generator instruction whenever any of these has occurred since the last one:
+ *    an address generator instruction other than a push, a value-returning instruction of another RoCC unit (command
+ *    buffers, simple command buffer, MISC: they fill the same response FIFO), a function entry or a call return;
  *  - after a push, before the next instruction to the same address generator and before a call or return.
- * Command buffer instructions and pushes do not create the need. The compiler (-mtt-fix-qsrrocc, default for
- * -mcpu=tt-qsr64-rocc) inserts it for builtins. Inline asm is invisible to the compiler: its author writes
- * rocc_nop(). */
+ * Pushes and the other units' instructions that return nothing do not create the need. The compiler
+ * (-mtt-fix-qsrrocc, default for -mcpu=tt-qsr64-rocc) inserts it for builtins, except after another unit's
+ * value-returning instruction: there the author writes rocc_nop(). Inline asm is invisible to the compiler: its
+ * author writes rocc_nop() in every case. */
 inline __attribute__((always_inline)) void rocc_nop() { __builtin_riscv_ttrocc_nop(); }
 
 /*
