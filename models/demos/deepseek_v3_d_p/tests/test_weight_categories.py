@@ -36,8 +36,6 @@ def test_checkpoint_available_needs_a_safetensors_index(tmp_path):
 
 
 _OPT_OUT = (
-    "deepseek_v4_pro",
-    "deepseek_v4_flash",
     "glm_5_4",
     "kimi_k3",
     "kimi_k3_1",

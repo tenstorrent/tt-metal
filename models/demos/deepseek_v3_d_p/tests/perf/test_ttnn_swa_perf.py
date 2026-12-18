@@ -20,7 +20,7 @@ from loguru import logger
 import ttnn
 from models.common.ci_failure import assert_perf_gate
 from models.common.utility_functions import is_blackhole
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_flash_config import DeepSeekV4FlashConfig
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape
 from models.demos.deepseek_v3_d_p.tests.pcc.test_ttnn_swa import _MESH_CONFIGS, _SEED, _build_reference, _config
 from models.demos.deepseek_v3_d_p.tt.mla.sliding_window_attention import TtSWA
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
@@ -34,7 +34,7 @@ _MARGIN = 0.05
 
 # Measured on the gated high-power host.
 _BASELINES = [
-    pytest.param("flash", DeepSeekV4FlashConfig, 4_800_000, id="flash"),
+    pytest.param("flash", FlashShape, 4_800_000, id="flash"),
 ]
 
 # Perf is gated on the 14kW hosts. Set this to run anywhere for bring-up.

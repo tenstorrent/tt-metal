@@ -19,17 +19,14 @@ from tracy import signpost
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_flash_config import DeepSeekV4FlashConfig
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.gpt_oss_20b_config import GptOss20BConfig
 from models.demos.deepseek_v3_d_p.reference.gpt_oss_120b_config import GptOss120BConfig
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
-from models.demos.deepseek_v3_d_p.reference.minimax_m2_7_config import MiniMaxM27Config
 from models.demos.deepseek_v3_d_p.reference.minimax_m3_config import MiniMaxM3Config
 from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.combine import TorchCombineModule
 from models.demos.deepseek_v3_d_p.reference.tt.moe.dispatch import TorchDispatchModule
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape, Moe3072x1536, Moe7168x2048, ProShape
 from models.demos.deepseek_v3_d_p.tests.pcc.mesh_configs import fabric_to_device_params
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     ExpertMapping,
@@ -354,10 +351,10 @@ ONLY_PROXY_QB_MESH = _Test_Mesh(
 COMBINE_MODELS = [
     ("dsv3", DeepSeekV3Config, SINGLE_GLX_AND_PROXY_MESHES),
     ("glm_53", GLM53Config, ONLY_PROXY_QB_MESH),
-    ("kimi_k2_7", KimiK27Config, ONLY_PROXY_QB_MESH),
-    ("minimax_m27", MiniMaxM27Config, ONLY_PROXY_QB_MESH),
-    ("dsv4_pro", DeepSeekV4ProConfig, ONLY_PROXY_QB_MESH),
-    ("dsv4_flash", DeepSeekV4FlashConfig, ONLY_PROXY_QB_MESH),
+    ("moe_7168x2048", Moe7168x2048, ONLY_PROXY_QB_MESH),
+    ("moe_3072x1536", Moe3072x1536, ONLY_PROXY_QB_MESH),
+    ("dsv4_pro", ProShape, ONLY_PROXY_QB_MESH),
+    ("dsv4_flash", FlashShape, ONLY_PROXY_QB_MESH),
     ("gptoss_120b", GptOss120BConfig, ONLY_PROXY_QB_MESH),
     # Mistral-Small-4-119B: 128 experts top-4 over a 4096 emb, the same expert/topk pair as
     # gptoss_120b, so _model_scaledown_for_combine hits its max() floors on the smaller proxy
