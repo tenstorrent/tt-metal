@@ -25,6 +25,7 @@ def main():
     parser.add_argument("--depth", type=int, default=4)
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--early-gate", action="store_true")
+    parser.add_argument("--inflight", type=int, choices=(2, 3, 4), default=2)
     parser.add_argument("--profile", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(4)
@@ -42,6 +43,8 @@ def main():
 
             layer.stage.compact = args.compact or args.early_gate
             layer.stage.early_gate = args.early_gate
+            assert args.inflight == 2 or args.early_gate and args.depth >= args.inflight
+            layer.stage.inflight = args.inflight
             if args.profile:
                 timer = flat(mesh, 2)
                 layer.wide.substep = timer.buffer_address()

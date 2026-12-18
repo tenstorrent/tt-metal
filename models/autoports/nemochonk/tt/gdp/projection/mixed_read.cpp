@@ -32,10 +32,27 @@ void stream() {
     // while retiring the first. The stream spans every prompt panel.
     reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
     noc_async_read_one_packet_set_state<true>(up, packet, vc);
+#ifdef NEMO_GDP_INFLIGHT
+    // A tag is also the destination slot plus one. Acknowledge in
+    // issue order and include all unacknowledged slots in reserve_back.
+    static_assert(NEMO_GDP_INFLIGHT <= depth);
+    uint32_t next = 1, first = 1, held = 0;
+    auto retire = [&]() {
+        noc_async_read_barrier_with_trid(first);
+        cb_push_back(cb, chunk);
+        first = first == depth ? 1 : first + 1;
+        --held;
+    };
+#else
     uint32_t next = 1, previous = 0;
+#endif
     for (uint32_t panel = 0; panel < panels; ++panel) {
         for (uint32_t tile = 0; tile < stride; tile += chunk) {
+#ifdef NEMO_GDP_INFLIGHT
+            cb_reserve_back(cb, (held + 1) * chunk);
+#else
             cb_reserve_back(cb, previous ? 2 * chunk : chunk);
+#endif
             noc_async_read_set_trid(next);
             uint32_t position = tile;
 #ifdef NEMO_EARLY_GATE
@@ -50,16 +67,28 @@ void stream() {
             for (uint32_t off = 0; off < bytes; off += packet) {
                 noc_async_read_one_packet_with_state_with_trid(up, src + off, base + (next - 1) * bytes + off, next);
             }
+#ifdef NEMO_GDP_INFLIGHT
+            if (++held == NEMO_GDP_INFLIGHT) {
+                retire();
+            }
+#else
             if (previous) {
                 noc_async_read_barrier_with_trid(previous);
                 cb_push_back(cb, chunk);
             }
             previous = next;
+#endif
             next = next == depth ? 1 : next + 1;
         }
     }
+#ifdef NEMO_GDP_INFLIGHT
+    while (held) {
+        retire();
+    }
+#else
     noc_async_read_barrier_with_trid(previous);
     cb_push_back(cb, chunk);
+#endif
     noc_async_read_set_trid(0);
 #ifndef NEMO_SHARED_WEIGHT_CB
     // The whole down matrix fits in a single 72 KiB CB. Republish it for

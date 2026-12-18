@@ -36,6 +36,7 @@ def bind(
     paired=False,
     full_stripe=False,
     direct=False,
+    probe=None,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -139,6 +140,10 @@ def bind(
     tensors = [projected, pos, table, kv, ik_cache, out]
     if own_queries:
         cache_options.append(("OWN_QUERIES", "1"))
+    if probe is not None:
+        row, trace = probe
+        assert 0 <= row < tokens and trace.shape[-1] == 128
+        cache_options.append(("PROBE_INDEX", str(row)))
     if direct:
         assert own_queries and queries == 4 and shards == 2 and not (prune or compact)
         cache_options.append(("DIRECT_MERGE", "1"))
@@ -207,6 +212,7 @@ def bind(
                 rank,
                 exchange.xy if exchange else 0,
                 row_offset,
+                *([trace.buffer_address()] if probe is not None else []),
             ]
             cr[c.x][c.y] = [i, rank]
         kernels = [kernel("compute.cpp", cr, cfg)]
@@ -227,6 +233,8 @@ def bind(
         return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
 
     program = exchange.program(ct, build, projected if own_queries else None) if exchange else build(0)
+    if probe is not None:
+        tensors.insert(-1, trace)
     if selected is not None:
         tensors.insert(-1, selected)
     if timing is not None:

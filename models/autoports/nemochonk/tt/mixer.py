@@ -30,6 +30,7 @@ class GDP:
     bfp8_from = None
     protect_v = False
     early_gate = False
+    inflight = 2
     excluded = gdp.WORKERS
     out_k = 12
     in_width = 6 * 784
@@ -163,6 +164,11 @@ class Mixer(stream._BankStreamOp):
                 runtime_args=rt,
                 defines=([("NEMO_PROTECT_V", "1")] if self.protect_v else [])
                 + ([("NEMO_EARLY_GATE", "1")] if early is not None else [])
+                + (
+                    [("NEMO_GDP_INFLIGHT", str(self.stage.inflight))]
+                    if early is not None and self.stage.inflight > 2
+                    else []
+                )
                 + ([("NEMO_SHARED_WEIGHT_CB", "1")] if early is not None and not self.bfp8 else []),
                 config=ttnn.ReaderConfigDescriptor(),
             ),

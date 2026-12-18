@@ -274,6 +274,22 @@ inline void exchange_scores(uint32_t id, uint32_t first, uint32_t local) {
 }
 #endif
 
+#ifdef PROBE_INDEX
+inline void probe(uint32_t origin, uint32_t k, uint32_t row) {
+    if (row >= QUERIES) {
+        return;
+    }
+    const auto trace = TensorAccessor(pa, get_arg_val<uint32_t>(13 + WORKERS), 512);
+    const auto dst = trace.get_noc_addr((origin + k) / 32);
+    for (uint32_t h = 0; h < 4; ++h) {
+        const auto src = get_read_ptr(LOGITS) + (4 * h + row) * 64;
+        noc_async_write(src, dst + h * 128, 64);
+        noc_async_write(src + 1024, dst + h * 128 + 64, 64);
+    }
+    noc_async_write_barrier();
+}
+#endif
+
 inline void index(
     uint32_t origin,
     uint32_t first,
@@ -281,7 +297,8 @@ inline void index(
     uint32_t nr,
     uint32_t positions,
     Counters& perf,
-    bool direct = false) {
+    bool direct = false,
+    uint32_t dump_row = QUERIES) {
     constexpr uint32_t bytes = (CHUNK + TOP) * 4;
     // Place the first half of the score rows in SORT (128 KiB), the
     // second half at the high end of CUTOFF (256 KiB). Histograms, the
@@ -393,6 +410,10 @@ inline void index(
             }
             sizes[r] = size;
         }
+
+#ifdef PROBE_INDEX
+        probe(origin, k, dump_row);
+#endif
         cb_pop_front(LOGITS, 1);
     }
     perf.gather += stamp() - begin - (perf.selection - previous);
@@ -444,6 +465,10 @@ inline void index(
                 }
                 sizes[r] += n;
             }
+
+#ifdef PROBE_INDEX
+            probe(origin, k, dump_row);
+#endif
             cb_pop_front(LOGITS, 1);
         }
         const auto done = stamp();
@@ -622,7 +647,11 @@ void kernel_main() {
 #else
                 constexpr bool direct = false;
 #endif
-                index(lo, start + mine - lo, hi - lo, owned, SHARDS > 1 ? dst_id : local, perf, direct);
+                uint32_t dump_row = QUERIES;
+#ifdef PROBE_INDEX
+                dump_row = uint32_t(PROBE_INDEX) - mine;
+#endif
+                index(lo, start + mine - lo, hi - lo, owned, SHARDS > 1 ? dst_id : local, perf, direct, dump_row);
 #ifdef DIRECT_MERGE
                 if (direct) {
                     exchange_scores(id, start + mine, local);

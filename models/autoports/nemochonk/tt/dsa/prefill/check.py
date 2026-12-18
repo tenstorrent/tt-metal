@@ -40,6 +40,7 @@ def run(
     paired,
     full_stripe,
     direct,
+    dump_row,
 ):
     q, kv, iq, ik, mix = data
     if ties:
@@ -90,6 +91,10 @@ def run(
     state = [upload(x) for x in (pos, table, pack_cache(cache) if compressed else cache, keys)]
     selected = upload(torch.full((capacity, 2048), -1, dtype=torch.int32))
     timing = upload(torch.zeros(capacity, 16, dtype=torch.int32)) if profile else None
+    probe = None
+    if dump_row is not None:
+        assert 0 <= dump_row < tokens and prefix + dump_row >= 2048
+        probe = (dump_row, upload(torch.zeros((end + 31) // 32, 128, dtype=torch.int32)))
     op = bind(
         mesh,
         inputs,
@@ -108,6 +113,7 @@ def run(
         paired=paired,
         full_stripe=full_stripe,
         direct=direct,
+        probe=probe,
         canonical=canonical,
         metadata=state[0] if pad_to else None,
     )
@@ -154,6 +160,8 @@ def run(
             ]
         )
     )
+    if dump_row is not None and dump_row not in checks:
+        checks.append(dump_row)
     ok = True
     for i in checks:
         p = prefix + i
@@ -169,6 +177,42 @@ def run(
             overlap = int(torch.isin(loc, best).sum())
             print("position", p, "index overlap", overlap, "selected head", loc[:5].tolist())
             ok &= overlap >= (2048 if ties else 2044)
+            if i == dump_row:
+                rank = i // queries % 4 if fabric else 0
+                raw = ttnn.to_torch(ttnn.get_device_tensors(probe[1])[rank]).view(torch.float32).reshape(-1, 4, 32)
+                if block % 32 == 0:
+                    packed = (prefix + min(tokens, (i // queries + 1) * queries)) // 32
+                    idx = torch.arange(32)
+                    raw[:packed] = raw[:packed, :, (idx % 8) * 4 + idx // 8].clone()
+                device = raw.permute(1, 0, 2).reshape(4, -1)[:, : p + 1]
+                dots = iq[row].bfloat16().float() @ ik[: p + 1].bfloat16().float().T
+                mixed = mix[row].bfloat16().float() @ torch.cat((dots[:1], device[1:])).relu()
+                ref = torch.cat((scores[None], dots[1:]))
+                error = (device - ref).abs()
+                winners = device[0].argsort(descending=True, stable=True)[:2048]
+                print(
+                    "probe raw error median/max",
+                    error.median(1).values.tolist(),
+                    error.max(1).values.tolist(),
+                    "with 3 device heads",
+                    (device[0] - mixed).abs().max().item(),
+                )
+                print(
+                    "probe device sort overlap",
+                    int(torch.isin(loc, winners).sum()),
+                    "raw samples",
+                    device[:, :4].tolist(),
+                    ref[:, :4].tolist(),
+                )
+                for changed in [best[~torch.isin(best, loc)], loc[~torch.isin(loc, best)]]:
+                    print(
+                        "changed",
+                        changed[:10].tolist(),
+                        "device/reference",
+                        device[0, changed[:10]].tolist(),
+                        scores[changed[:10]].tolist(),
+                    )
+                assert torch.equal(loc.sort().values, winners.sort().values)
             context = kv[best]
         k, v = context.bfloat16().float().chunk(2, -1)
         expected = ((q[row].bfloat16().float() @ k.T) / 16).softmax(-1) @ v
@@ -226,6 +270,7 @@ def main():
     parser.add_argument("--prune", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--own-queries", action="store_true")
+    parser.add_argument("--dump-row", type=int)
     parser.add_argument("--direct", action="store_true")
     parser.add_argument("--paired", action="store_true")
     parser.add_argument("--full-stripe", action="store_true")
@@ -274,6 +319,7 @@ def main():
                 a.paired,
                 a.full_stripe,
                 a.direct,
+                a.dump_row,
             )
     finally:
         ttnn.close_mesh_device(mesh)

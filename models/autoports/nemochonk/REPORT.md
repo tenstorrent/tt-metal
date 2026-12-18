@@ -1,4 +1,4 @@
-Current item: Trace full-model time and routing with in-batch expert reuse | Started 2026-12-18T04:27:43Z | Next: Combine prefill overlap experiments and run harder SWE task | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Multicast expert inputs and isolate the million-token index error | Started 2026-12-18T04:31:46Z | Next: Consolidate exact schedules, serve SWE hard | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -315,3 +315,9 @@ Agent 284.42 s (286.03 s including preparation), verifier 33.46 s. Full serving 
 Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting any caching. Bound 3.18 ms sampled at 32K. B16 teacher assembly must also stay exact. The 998ee5ef41 fast projection experiment saved 399 µs at T2048 (target 200–400), panels another 426 µs (target 300–500). Total 18.695 ms per layer with both. At 512 a lead of four bursts cuts the isolated M16 block from 4.334 to 2.815 ms. Evaluate the combination with fast projection and overlapping fabric.
 
 8676e9f323 lead sweep at 2048 with the standalone route and debug scatter, M16/1456 blocks vs M32/852. M16 12.892/11.034/7.858/7.829 ms at 0/1/4/8 bursts vs M32 12.281/11.527/9.183/9.031 ms. Bit identical. M16 saves 5.063 ms at 8 vs the 5 ms estimate, try this in the full layer. 649b6c0273 L1 panel path passed 512/513/2048. Planner at 2.679 ms, saving 1.140 vs expected 0.250 ms. Whole layer 17.526. T512 shared-worker profile markers 0–5 invalid on all recent configurations, investigating separately. Do not use those markers.
+
+### 2048 cold prefill and group transfer model
+
+649b6c0273, 1797568138 with prompt buckets 128/512/2048, BF16 GDP, mode 2043 on the unchanged release path. Last logits match the synchronized pass exactly. T128 0.08395 s 2.893%, T4096 1.84070 s 4.293%, T32768 16.1278 s 3.980%. T32768 M/DSA/dense/E/head measured 2128.8/4147.4/504.2/9558.4/0.93 ms vs 212.5/55.1/32.5/341.6/0.003 ms. T4096 M/DSA/dense/E 265.8/335.9/63.4/1197.5 ms. T4096 saved 289 ms relative to 512. 1797568102 512 synthetic query rows at 1048064 with compressed KV failed the minimum index overlap, 2042/2048 vs required 2044 at 1048095. Exact cache checks and attention max relative error 0.00224. Investigate score rounding, preserve test.
+
+9b83f4aadc rotation 1/7 slowed the M32 group test at T2048 by 0.46/0.13 ms instead of saving 0.4–1.0. Two groups per barrier slower by 2.38 ms. Leave both off. Estimate 0.4 h to test multicast. For M16 T2048, 1456 groups, each column travels to 32 up workers. Source traffic in one direction 1.145 GB. Multicast brings it to 35.8 MB. A saturated source worker would spend 1.104 ms on unicasts vs 0.035 ms launching multicasts at 43.2 GB/s. Try 0.7 ms savings on the measured 7.83 ms standalone path. Use a two-burst input ring, ensuring every member of the multicast group has unpacked the original before overwrite.
