@@ -130,15 +130,17 @@ class Head(stream._BankStreamOp):
             ]
 
         cbs, kernels = self.readout.program(res, x, self.peers, batch, rows)
+        # Four 32-tile windows leave room for the persistent batched residuals.
+        chunk, depth = 32, 4
         cbs += [
             self._cb(0, BF16, 64 * rows, 96 * groups, tiny=True, rows=rows),
-            self._cb(1, BF16, 2048, 96 * 3),
+            self._cb(1, BF16, 2048, chunk * depth),
             self._cb(16, ttnn.float32, 128 * rows, 4 * groups, tiny=True, rows=rows),
         ]
         reader = ttnn.KernelDescriptor(
             kernel_source=str(stream.KERNEL_DIR / "stream_linear_reader.cpp"),
             core_ranges=self.cores,
-            compile_time_args=[1, 96, cols, 2048, stream._page_bytes(96, 2048), 3],
+            compile_time_args=[1, chunk, cols * (96 // chunk), 2048, stream._page_bytes(chunk, 2048), depth],
             runtime_args=read_rt,
             config=ttnn.ReaderConfigDescriptor(),
         )
@@ -152,7 +154,7 @@ class Head(stream._BankStreamOp):
         project = ttnn.KernelDescriptor(
             kernel_source=str(HERE / "project.cpp"),
             core_ranges=self.cores,
-            compile_time_args=[cols, groups],
+            compile_time_args=[cols, groups, chunk],
             runtime_args=[],
             config=compute(),
         )

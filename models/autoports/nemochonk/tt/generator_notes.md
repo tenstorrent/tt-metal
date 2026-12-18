@@ -50,3 +50,21 @@ Increasing --users adds staggered greedy comparisons against solo runs.
 The HTTP probe itself passed a CPU harness with synthetic replies. Actual
 server results require the full-model device job. This is an initial smoke
 probe and does not replace the long-context, API or task evaluations.
+
+## 02:12 UTC
+
+At 0af0159a35 the direct model probe passed, but vLLM rejected 32-token
+chunks at its default 128-token scheduling alignment. Explicit zero
+alignment matches the model's unrestricted chunk boundaries. At
+ca10b2e98d the allocation tracker found four live buffers after prefill
+capture. Capturing prefill after the eager decode warmup fixed the issue.
+
+The B1 HTTP smoke test at 0c66a4e20d passed with --chunk 32 and the
+direct.json above. All five first tokens matched FP32 and all 60 greedy
+completion tokens matched the direct run. Repeats and a cold prefill
+continuation at length 37 matched. Seeded top-k and min-p runs repeated
+exactly. Of 115 decode calls, 84 reused resident inputs and 4 uploaded
+only the page table. The host sampled 22 calls (19.13%). The server
+handled eight resumed prefill rows and exited cleanly. See
+.work/1797559849-0c66a4e20d/output.log. Longer contexts, concurrent
+users and API and task suites still need their respective probes.
