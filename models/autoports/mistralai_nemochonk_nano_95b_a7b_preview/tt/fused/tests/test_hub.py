@@ -184,7 +184,9 @@ def pre_main(B, H):
 
 
 if __name__ == "__main__":
+    from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.tests.test_streamer import exit_on_fail
+
     if len(sys.argv) > 3 and sys.argv[3] == "pre":
-        pre_main(int(sys.argv[1]), int(sys.argv[2]))
+        exit_on_fail(pre_main, int(sys.argv[1]), int(sys.argv[2]))
     else:
-        main()
+        exit_on_fail(main)

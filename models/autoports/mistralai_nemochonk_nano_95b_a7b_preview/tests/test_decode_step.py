@@ -279,4 +279,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    from ..tt.fused.tests.test_streamer import exit_on_fail
+
+    exit_on_fail(main)  # a RES ... FAIL line (inactive rows) fails the job

@@ -20,6 +20,30 @@ from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.streamer
 K1, N1 = 3072, 3072  # per chip: w1 slice [3072 -> 3072], w2 slice [3072 -> 3072]
 
 
+def exit_on_fail(main, *args):
+    """Run a test's main and exit 1 if it printed a `RES ... FAIL` / `RES ... ERROR` line or returned False (the
+    tests print verdicts and catch exceptions to close the mesh: without this a FAIL ended with rc 0)."""
+    import builtins
+    import re
+
+    bad, orig = [False], builtins.print
+
+    def p(*a, **k):
+        line = " ".join(str(x) for x in a)
+        if line.startswith("RES") and re.search(r"\b(FAIL|ERROR)\b", line):
+            bad[0] = True
+        orig(*a, **k)
+
+    builtins.print = p
+    try:
+        r = main(*args)
+    finally:
+        builtins.print = orig
+    if bad[0] or r is False:
+        orig("RES verdict FAIL (exit 1)", flush=True)
+        sys.exit(1)
+
+
 def rows_for(B):
     R = 1
     while R < min(B, 8):
@@ -326,4 +350,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    exit_on_fail(main)

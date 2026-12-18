@@ -73,6 +73,11 @@ class Ref:
         return X.double() * ret.view(1, 3, 1) + u.unsqueeze(1) * wr.view(1, 3, 1)
 
 
+# update rel err vs the device model (bfp8 weights, device-rounded activations): good runs <= 1.4e-3; a defect
+# (wrong conv rows, gdp_convrows) passed the gain / pcc checks at 2e-2
+REL_TOL = 5e-3
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--batch", type=int, default=1)
@@ -131,10 +136,12 @@ def main():
                 Y = state.read_x(chip).double()
                 ud, uq, uf = Y - Xin, gq - Xin, gf - Xin
                 g_q, g_f = gain(ud, uq), gain(ud, uf)
-                ok = abs(g_q - 1) <= GAIN_TOL and abs(g_f - 1) <= GAIN_TOL and pcc(ud, uq) > 0.999
+                rel = float((ud - uq).norm() / uq.norm())
+                ok = (abs(g_q - 1) <= GAIN_TOL and abs(g_f - 1) <= GAIN_TOL and pcc(ud, uq) > 0.999
+                      and rel <= REL_TOL)
                 ok_all &= ok
                 print(f"RES step{t} chip{chip} update pcc(dev model)={pcc(ud, uq):.6f} pcc(fp32)={pcc(ud, uf):.6f}"
-                      f" rel err(dev model) {float((ud - uq).norm() / uq.norm()):.3e}"
+                      f" rel err(dev model) {rel:.3e}"
                       f" gain(dev model) {g_q:.5f} gain(fp32) {g_f:.5f} {'PASS' if ok else 'FAIL'}", flush=True)
         print(f"RES gdp_block {'PASS' if ok_all else 'FAIL'}", flush=True)
         summarize_trace(m1.prog, None)
@@ -145,7 +152,10 @@ def main():
         print(f"RES TIME B={B} upc={upc} us/program={us:.2f} floor_ratio={us / (wb / 512e3):.3f}", flush=True)
     finally:
         fmesh.close_mesh(mesh)
+    return ok_all
 
 
 if __name__ == "__main__":
-    main()
+    from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.tests.test_streamer import exit_on_fail
+
+    exit_on_fail(main)

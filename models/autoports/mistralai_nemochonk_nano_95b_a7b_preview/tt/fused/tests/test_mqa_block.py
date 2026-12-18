@@ -249,4 +249,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.tests.test_streamer import exit_on_fail
+
+    exit_on_fail(main)
