@@ -259,7 +259,6 @@ Tensor io_impl(
         // (GCL4 F22, held: the 2D program's bias before the SwiGLU fold is wrong on the transposed grid, QB2 293572)
         refuse("a bias with activation='swiglu' is not supported (the bias would have to precede the pair's fold)");
     }
-    }
     // NAT6 (F7): the activation a bias added after the call carries (act(x W + b)), resolved before any device work, so
     // a call is refused before its matmul runs, never after (it leaked the result before)
     std::vector<operations::unary::EltwiseUnaryWithParam> post_acts;
@@ -616,9 +615,7 @@ Tensor io_impl(
     std::optional<Tensor> yc;
     try {
         const BiasAfterScope bias_after_scope;  // GCL4: an unfused bias is added below (bias_after), with the activation
-        // (GCL4 F22: a bias with SwiGLU is planned on the 2D program, the only one that fuses it before the fold)
-        const auto& force_c = force;
-        yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force_c, kernel_dir, arg_tables,
+        yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force, kernel_dir, arg_tables,
                     bias_try ? bias : std::nullopt, tra_native, coff);
     } catch (const std::invalid_argument&) {
         if (th == 32 || !allow_tiny || force.has_value()) {
