@@ -8,8 +8,8 @@
 //     pass 2: the resident band re-pushed (credit only: capacity == band, so the ring wraps onto the same pages),
 //             weights_proj K-blocks by multicast
 //     rope_hadamard: the block's fin-k rows' cos / sin table rows (on-device positions)
-//   once, after block 0's rounds, for a cell with fin-k rows: gamma, beta, a bf16 identity tile; rope_hadamard: the
-//   multicast rotation + trans_matrix (received by every cell, kept by fin-k cells)
+//   once, after block 0's rounds, for a cell with fin-k rows: gamma, beta, a bf16 identity tile; the
+//   optional multicast rotation and RoPE transform (received by every cell, kept by fin-k cells)
 // An idle cell (no rows) only acknowledges the multicast rounds.
 #include <cstdint>
 
@@ -65,6 +65,7 @@ void kernel_main() {
     constexpr auto pos_args = TensorAccessorArgs<beta_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto cos_args = TensorAccessorArgs<pos_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto sin_args = TensorAccessorArgs<cos_args.next_compile_time_args_offset()>();
+    constexpr uint32_t const_rounds = get_compile_time_arg_val(ct::CONST_ROUNDS);
     constexpr auto mc =
         McastArgs<get_named_compile_time_arg_val("kw_ct_offset"), get_named_compile_time_arg_val("kw_rt_offset")>();
     constexpr uint32_t num_k_blocks = Kt_a / kb_a;
@@ -85,7 +86,7 @@ void kernel_main() {
     Noc noc;
     auto pipe = mc.receiver(noc);
     if (rows == 0) {
-        for (uint32_t round = 0; round < kw_rounds(row_blocks, num_k_blocks, rope); ++round) {
+        for (uint32_t round = 0; round < kw_block_base(row_blocks, num_k_blocks, const_rounds); ++round) {
             pipe.receive(round);
         }
         return;
@@ -117,7 +118,7 @@ void kernel_main() {
     for (uint32_t b = 0; b < row_blocks; ++b) {
         const uint32_t rb0 = r0 + b * Rp;
         const uint32_t rows_b = block_rows(rows, Rp, b);
-        const uint32_t base = kw_block_base(b, num_k_blocks, rope);
+        const uint32_t base = kw_block_base(b, num_k_blocks, const_rounds);
         {
             // Pass 1: hidden band + wk.
             DeviceZoneScopedN("a_rd");
@@ -146,7 +147,7 @@ void kernel_main() {
             }
         }
         if (b == 0) {
-            if constexpr (rope) {
+            if constexpr (const_rounds > 0) {
                 uint32_t round = 2 * num_k_blocks;
                 auto receive_const = [&](uint32_t cb, uint32_t n) {
                     if (fin_k > 0) {
@@ -158,7 +159,9 @@ void kernel_main() {
                     }
                 };
                 receive_const(cb_rot, kRopeTiles);
-                receive_const(cb_trans, 1);
+                if constexpr (rope) {
+                    receive_const(cb_trans, 1);
+                }
             }
             if (fin_k > 0) {
                 const auto gamma = TensorAccessor(gamma_args, gamma_addr, affine_tile_bytes);

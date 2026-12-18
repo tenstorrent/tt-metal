@@ -163,7 +163,8 @@ inline DataMovementConfigDescriptor data_movement(DataMovementProcessor risc, NO
 
 // A define: only what no named arg can carry - the per-chip values (chip_values turns them into reads of the chip's
 // DRAM table block), the list-valued ROUTE_WORDS_*_INIT, ROUTER_SQRTSOFTPLUS with the LLK's INP_FLOAT32,
-// WATCHER_ROUTING_ARGS_OFFSET (also a per-chip value: it selects the fabric headers the watcher includes)
+// ROUTER_SOFTMAX, WATCHER_ROUTING_ARGS_OFFSET (also a per-chip value: it selects the fabric headers the watcher
+// includes)
 inline void define(KernelDescriptor& kernel_descriptor, const std::string& name, const std::string& value = "") {
     kernel_descriptor.defines.emplace_back(name, value);
 }
