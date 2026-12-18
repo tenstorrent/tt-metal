@@ -114,7 +114,22 @@ void kernel_main() {
         // Count acknowledgements separately per slot. A fast consumer
         // releasing slot 1 cannot mask a missing release of slot 0.
         if (pair >= PAIRS) {
-            noc_semaphore_wait(words(get_semaphore(credit_base(other) + slot)), (pair / PAIRS) * READERS);
+            const auto credits = words(get_semaphore(credit_base(other) + slot));
+#ifdef DETACH_AT
+            // The next larger field always exceeds a pending wait.
+            // Re-evaluate after any change in the number of readers.
+            invalidate_l1_cache();
+            for (;;) {
+                const auto state = credits[0];
+                const auto next = credit_goal(state, pair / PAIRS);
+                if (state >= next) {
+                    break;
+                }
+                noc_semaphore_wait_min(credits, next);
+            }
+#else
+            noc_semaphore_wait(credits, (pair / PAIRS) * READERS);
+#endif
         }
         send(src, target + (slot + 1) * PAIR_BYTES, false);
         noc_async_write_barrier();

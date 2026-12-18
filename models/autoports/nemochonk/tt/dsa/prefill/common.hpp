@@ -117,6 +117,20 @@ constexpr uint32_t READERS = 16;
 #endif
 constexpr bool other_stream(uint32_t) { return false; }
 #endif
+#ifdef DETACH_AT
+// Count completed copies for active readers in the low 15 bits. Each
+// departure retires that reader's previous credits for the slot and
+// increments the upper field. Every atomic change remains positive.
+// Even a 1M-token scan has at most 912 copies per slot per reader.
+constexpr uint32_t DEPARTED = 32768;
+constexpr uint32_t BUSY_FLAGS = 1280;
+static_assert(SHARDS == 6 && QUERIES == 8 && 912 * READERS < DEPARTED);
+constexpr uint32_t depart_after(uint32_t pair, uint32_t slot) { return DEPARTED - (pair + PAIRS - slot) / PAIRS; }
+constexpr uint32_t credit_goal(uint32_t state, uint32_t cycle) {
+    const auto retired = state / DEPARTED;
+    return retired * DEPARTED + (READERS - retired) * cycle;
+}
+#endif
 constexpr uint32_t credit_base(bool other) { return other ? 0 : CREDIT; }
 constexpr uint32_t registered(bool other) { return other ? 4 : REGISTER; }
 static_assert(TOKENS == EPOCH && WORKERS == 96);

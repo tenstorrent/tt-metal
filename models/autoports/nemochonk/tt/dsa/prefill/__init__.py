@@ -114,6 +114,7 @@ def bind(
     multicast_halves=False,
     multicast_tiles=False,
     multicast_after=0,
+    detach_at=0,
     screen_rows=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
@@ -232,15 +233,17 @@ def bind(
         for i in range(
             13
             if multicast_index
-            else 9
-            if peer_index
-            else 8
-            if share_cutoff
-            else 7
-            if parallel_select
-            else 6
-            if shards > 1
-            else (5 if fabric else 2)
+            else (
+                9
+                if peer_index
+                else 8
+                if share_cutoff
+                else 7
+                if parallel_select
+                else 6
+                if shards > 1
+                else (5 if fabric else 2)
+            )
         )
     ]
 
@@ -377,6 +380,11 @@ def bind(
         cache_options.append(("DENSE_GROUPS", "1"))
     if multicast_index:
         cache_options.extend([("MULTICAST_INDEX", "1"), ("MULTICAST_AFTER", str(multicast_after))])
+    if detach_at:
+        assert 1024 <= detach_at <= 4000
+        assert global_cutoff and align_cutoff and multicast_after and not multicast_tiles
+        assert block_size * table.shape[-1] <= 1048576
+        cache_options.append(("DETACH_AT", str(detach_at)))
     if multicast_quarters:
         cache_options.append(("MULTICAST_QUARTERS", "1"))
     if multicast_halves:

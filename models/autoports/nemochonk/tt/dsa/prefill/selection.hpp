@@ -591,6 +591,13 @@ inline void consume(
             append(j, scores[(c / 16) * 256 + r * 16 + c % 16], false);
         }
     }
+#ifdef DETACH_AT
+    // The two data movers have separate, sticky flags. Only report
+    // pressure in the shared tail. No effect on the selection itself.
+    if (size >= DETACH_AT && k >= MULTICAST_AFTER) {
+        words(get_read_ptr(INFO) + BUSY_FLAGS)[r / 4] = 1;
+    }
+#endif
     const bool last = k + 32 >= end;
     if (size > capacity - 32 || last) {
         const auto selection = stamp();

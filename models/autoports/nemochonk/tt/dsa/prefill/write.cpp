@@ -628,6 +628,11 @@ void kernel_main() {
             timing[6] = perf.attention - perf.entry;
 #ifdef SCAN_PROFILE
             invalidate_l1_cache();
+#ifdef DETACH_AT
+            // The low range is still the worker ID. Mark direct tails
+            // in the second range for the per-owner timing diagnostic.
+            timing[0] += WORKERS * words(get_read_ptr(INFO) + BUSY_FLAGS)[2];
+#endif
             for (uint32_t j = 0; j < 8; ++j) {
                 timing[7 + j] = sparse && !s.early ? words(get_read_ptr(INFO) + 1024)[j] : 0;
             }

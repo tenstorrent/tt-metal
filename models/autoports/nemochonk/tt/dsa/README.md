@@ -1092,3 +1092,27 @@ all activation offsets, dimensions and output slots for all QK/PV
 row counts through 2048 and each shard length through 8192. The same
 DRAM and L1 buffers are used. Only a device run can verify the LLK's
 arithmetic and unpack reconfiguration.
+
+Estimate 0.2h for detaching skewed consumers from the shared credit
+stream. In 1797590044 at 1048064, per-token issue time including
+shared-K waits rose to 38.9 µs on the slowest processor versus 9.3 µs
+median. The 16-reader stream cannot advance more than six pages
+past any one consumer. Let data movers with long lists after the
+third global cutoff fetch the remaining shared range independently,
+without stalling other groups. At 174752 keys per shard with 32768
+already read, a fallback adds at most 34.7 MiB, a 0.139 µs/token
+DRAM floor. Sixteen such fallbacks per chip cost 2.22 µs. Retain
+the shared signals through the last broadcast to avoid slot reuse
+races. Target 5–10 µs at 1M without changing score order.
+
+The opt-in `--detach-at 3456` acts once a list reaches 3456
+candidates during the shared portion. A reader leaves only after
+releasing both 32-token pages. Each departing reader subtracts its
+completed credits for each of three slots and adds 32768 instead.
+The remaining readers must all release a slot before it can wrap,
+since none can acknowledge a future payload. The low field stays
+below 16 × 912 credits. The final broadcast must land before scratch
+reuse even when the worker switches to a direct read. A host check
+of the same credit functions passed 4800 randomized schedules with
+4, 8 or 16 readers, 3589720 pair publications and 38502 departures.
+Actual effort 0.11h before hardware verification.

@@ -80,6 +80,7 @@ def check(mesh, ckpt, args):
             pair.stage.multicast_halves = False
             pair.stage.multicast_tiles = False
             pair.stage.multicast_after = 0
+            pair.stage.detach_at = 0
             pair.stage.screen_rows = False
             pair.stage.ordered_bits = False
             pair.stage.hybrid = False

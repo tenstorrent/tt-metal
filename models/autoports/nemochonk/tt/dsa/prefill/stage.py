@@ -63,6 +63,7 @@ class DSA:
     multicast_halves = False
     multicast_tiles = False
     multicast_after = 0
+    detach_at = 0
     screen_rows = False
     paired = False
     burst = False
@@ -186,6 +187,7 @@ class DSA:
                     multicast_halves=self.multicast_halves,
                     multicast_tiles=self.multicast_tiles,
                     multicast_after=self.multicast_after,
+                    detach_at=self.detach_at,
                     four_head_refine=self.four_head_refine,
                     local_refine=self.local_refine,
                     ordered_bits=self.ordered_bits or self.local_refine,

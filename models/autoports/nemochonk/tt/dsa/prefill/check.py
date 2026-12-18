@@ -86,6 +86,7 @@ def run(
     multicast_halves,
     multicast_tiles,
     multicast_after,
+    detach_at,
     check_transport,
     screen_rows,
     regions,
@@ -250,6 +251,7 @@ def run(
         multicast_halves=multicast_halves,
         multicast_tiles=multicast_tiles,
         multicast_after=multicast_after,
+        detach_at=detach_at,
         screen_rows=screen_rows,
         **options,
     )
@@ -280,6 +282,8 @@ def run(
                 print("microseconds per core per query, K credit / V credit / issue / barrier / K elapsed")
                 print("gather p50", breakdown.median(dim=0).values.tolist(), "max", breakdown.amax(dim=0).tolist())
         if scan_profile:
+            if detach_at:
+                print("detached row owners", int((data[:, 0] >= 96).sum()), "of", len(data))
             detail = data[:, 7:16] / data[:, 1:2] / 1350
             print("microseconds per core per query, concurrent counters")
             print(
@@ -611,6 +615,7 @@ def check_case(mesh, args, ckpt, path):
                 a.multicast_halves,
                 a.multicast_tiles,
                 a.multicast_after,
+                a.detach_at,
                 a.check_transport,
                 a.screen_rows,
                 regions,
@@ -664,6 +669,7 @@ def main():
     parser.add_argument("--multicast-halves", action="store_true")
     parser.add_argument("--multicast-tiles", action="store_true")
     parser.add_argument("--multicast-after", type=int, default=0)
+    parser.add_argument("--detach-at", type=int, default=0)
     parser.add_argument("--screen-rows", action="store_true")
     parser.add_argument("--check-transport", action="store_true")
     parser.add_argument("--workers", type=int, default=110)

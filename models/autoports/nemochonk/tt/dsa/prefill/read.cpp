@@ -68,6 +68,12 @@ void kernel_main() {
     const uint32_t count = meta[2];
     meta[2] = count > row_offset ? count - row_offset : 0;
 #endif
+#ifdef DETACH_AT
+    auto busy = words(get_write_ptr(INFO) + BUSY_FLAGS);
+    busy[0] = 0;
+    busy[1] = 0;
+    busy[2] = 0;
+#endif
     const auto live = valid_rows(get_write_ptr(INFO));
     cb_push_back(INFO, 1);
     const uint32_t needed = live ? (((start + live - 1) / block + 1) * 4 + 63) & ~63u : 0;
@@ -185,6 +191,9 @@ void kernel_main() {
             const auto lo = s.lo;
             const auto hi = s.hi;
 #ifdef MULTICAST_INDEX
+#ifdef DETACH_AT
+            bool detached = false;
+#endif
             const auto begin_shared = shared_begin(start, id % SHARDS);
             const auto end_shared = shared_end(start, live, id % SHARDS);
             const auto loader = get_arg_val<uint32_t>(SENDER_ARG + 2);
@@ -429,7 +438,11 @@ void kernel_main() {
 #endif
                 const auto dst = get_write_ptr(IK_RM);
 #ifdef MULTICAST_INDEX
+#ifdef DETACH_AT
+                const bool shared = !detached && begin_shared <= k && k < end_shared;
+#else
                 const bool shared = begin_shared <= k && k < end_shared;
+#endif
                 const auto pair = (k - begin_shared) / 64;
                 const auto slot = pair % PAIRS;
                 const bool odd = ((k - begin_shared) & 32) != 0;
@@ -481,6 +494,19 @@ void kernel_main() {
                 // both pages. No acknowledgement for the final send.
                 if (shared && odd && k + 64 * PAIRS < end_shared) {
                     credit(credit_base(other_stream(id)) + slot);
+#ifdef DETACH_AT
+                    // This pair has been copied and credited. No later
+                    // consumer access to the shared slots is possible.
+                    if ((pair & 3u) == 0 && (busy[0] || busy[1])) {
+                        detached = true;
+                        busy[2] = 1;
+                        for (uint32_t j = 0; j < PAIRS; ++j) {
+                            const auto sem = get_semaphore(credit_base(other_stream(id)) + j);
+                            noc_semaphore_inc(get_noc_addr(loader >> 16, loader & 65535, sem), depart_after(pair, j));
+                        }
+                        noc_async_atomic_barrier();
+                    }
+#endif
                 }
 #endif
 #ifdef SCAN_PROFILE
@@ -526,6 +552,14 @@ void kernel_main() {
                 for (; next < hi; next += 32) {
                     ingest(next);
                 }
+#ifdef DETACH_AT
+                if (detached) {
+                    // The multicast rectangle still covers our slots.
+                    // Wait until the final payload has landed before
+                    // releasing those addresses for attention.
+                    noc_semaphore_wait_min(words(get_semaphore(ARRIVED)), (end_shared - begin_shared) / 64);
+                }
+#endif
 #ifdef SCAN_PROFILE
                 profile_data[0] = reserve;
                 profile_data[1] = issue;

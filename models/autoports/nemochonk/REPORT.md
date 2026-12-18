@@ -1,4 +1,4 @@
-Current item: Qualify B16 preemption and B1 combined weight and quotient timing | Started 2026-12-18T11:10:22Z | Next: Run the short GPQA checkpoint and consolidated error analysis | B1 32768 decode DRAM utilization: 65.523% forward, 65.325% with sampling (seeded KV)
+Current item: Long DSA multicast completion and GPQA regression | Started 2026-12-18T11:12:18Z | Next: B1 DRAM schedule and mixed sampling | B1 32768 decode DRAM utilization: 65.523% forward, 65.325% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1428,3 +1428,5 @@ Real 512-token fp32 route sets repeated to compare group occupancy, 28 layers at
 11:09 UTC. Rank 0 semaphore dump from 1797591908. Planner received 40/56 helper notifications, while 16 gate consumers had only 8/16 ready increments and 16 tilers received only 32/40 acknowledgements. Another two workers received 24 gate increments. This matches the 16-entry argument offset. GDP B16 readout probe estimate 0.16 h. Last readout 104.2 µs, W2 start 111.1. Replace 12 collectors with direct sends from 48 producers, preserve half-tile placement and final semaphore. Aim 2–4 µs after 128 small writes per producer.
 
 11:10 UTC. Board resumed cleanly at 11:09:56. CPU checks passed, 93 adapter/model/HTTP tests under the device import guard and 7 evaluation environment checks. Combined B1 schedule 7/1114119/3211271 L5 124.602/119.933/117.625, L27 123.532/118.910/116.925, L61 124.370/120.087/117.857 µs with byte equality. Estimate −188 µs/step for the combination. 1797592196 at c4e62ee1dc. New B16 pressure gate 0.12 h estimate. With 2048 KV tokens plus guards, 16 ragged prompts of 49–127 tokens and four-way packing, require real eviction, resumed requests and cold equality in both greedy and seeded cases.
+
+11:12 UTC. Current GPQA10 c4e62ee1dc. DSA long multicast early receiver release estimate 0.25 h, bound 5–10 µs/token on long scans from less coupling to late senders. Credit simulation checked 4800 randomized schedules covering 3.59M sends and 38502 departures. Probe with transport and L48 regional cutoffs.
