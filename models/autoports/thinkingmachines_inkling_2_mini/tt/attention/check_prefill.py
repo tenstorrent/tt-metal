@@ -1,0 +1,110 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Contiguous prefill test at short, unaligned, and long local-window positions."""
+
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+
+import ttnn
+
+from ...reference.model import self_attention
+from ...reference.weights import Checkpoint
+from ..platform_probe import traced_us
+from .packing import coefficients, history, injected_projections, paged_kv, relative_bank
+from .prefill import run
+
+
+def upload(mesh, data, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT):
+    if isinstance(data, list):
+        mapper = ttnn.ShardTensorToMesh(mesh, dim=0)
+        data = torch.cat(data)
+    else:
+        mapper = ttnn.ReplicateTensorToMesh(mesh)
+    host = ttnn.from_torch(data.contiguous(), dtype=dtype, layout=layout, mesh_mapper=mapper)
+    return ttnn.to_device(host, mesh)
+
+
+def host(t):
+    return torch.stack([ttnn.to_torch(a).float() for a in ttnn.get_device_tensors(t)])
+
+
+def check(mesh, checkpoint, g, visit, start, valid):
+    print("wide prefill", visit, start, valid, flush=True)
+    full = visit % 6 == 5
+    w = checkpoint.layer(visit, experts=None)
+    length = start + valid
+    ids = torch.arange(length) % len(g["q"])
+    if length > len(g["q"]):
+        # Use a repeated input to the layer only. Recompute all convolutions, causal masks and logits.
+        inputs = [g[k + "_input"][ids] for k in "qkv"]
+        g = {}
+        self_attention(inputs, w, SimpleNamespace(**checkpoint.config), not full, g)
+
+    def columns(rank):
+        tiles = []
+        for row in range(start, length, 32):
+            rows = list(range(row, min(length, row + 32)))
+            tiles.append(injected_projections(g, w, rank, rows).transpose(0, 1).reshape(32, -1))
+        return torch.cat(tiles, dim=0)
+
+    rows = ((valid + 31) // 32) * 32
+    n_pages = (length + 1023) // 1024 * 8
+    page_ids = torch.arange(n_pages, dtype=torch.int32).flip(0)[None]
+    x = upload(mesh, [columns(r) for r in range(4)], ttnn.float32, ttnn.TILE_LAYOUT)
+    coeff = upload(mesh, [coefficients(w, r) for r in range(4)])
+    raw = upload(mesh, [history(g, r, [start], page_ids, n_pages) for r in range(4)])
+    table = upload(mesh, page_ids, ttnn.int32)
+    kv = upload(mesh, [paged_kv(g, r, [start], page_ids, n_pages) for r in range(4)], layout=ttnn.TILE_LAYOUT)
+    profiles = upload(mesh, relative_bank(w["attn.rel_logits_proj.proj"]), layout=ttnn.TILE_LAYOUT)
+    out = upload(mesh, torch.zeros(rows, 768, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
+
+    def launch():
+        return run(mesh, x, coeff, raw, table, kv, profiles, out, start=start, valid_rows=valid, full=full)
+
+    launch()
+    ttnn.synchronize_device(mesh)
+    result = host(out).transpose(0, 1).reshape(rows, -1)
+    ref = g["context"][start:length].flatten(1) * g["gate"][start:length]
+    rel = (result[:valid] - ref).norm(dim=-1) / ref.norm(dim=-1)
+    gain = (result[:valid] * ref).sum() / ref.square().sum()
+    print("relative mean", rel.mean().item(), "max", rel.max().item(), "gain", gain.item(), flush=True)
+    assert rel.max() < 0.04 and abs(gain - 1) < 0.015
+    assert torch.count_nonzero(result[valid:]) == 0
+    cached = host(kv).reshape(4, n_pages, 4, 128, 128)
+    ring = host(raw).reshape(4, n_pages, 4, 3, 128)
+    for pos in range(start, length):
+        physical = int(page_ids[0, pos // 128])
+        for first, key in ((0, "k"), (2, "v")):
+            v = cached[:, physical, first : first + 2, pos % 128].reshape(-1)
+            ideal = g[key][pos].flatten()
+            assert (v - ideal).norm() / ideal.norm() < 0.015
+            if pos + 3 >= length or pos // 128 != (pos + 3) // 128:
+                v = ring[:, physical, first : first + 2, (pos % 128) % 3].reshape(-1)
+                ideal = g[key + "_raw"][pos].flatten()
+                assert (v - ideal).norm() / ideal.norm() < 0.005
+    if start == 0:
+        print("traced prefill", visit, start, valid, traced_us(mesh, launch, repeats=8), "us", flush=True)
+
+
+def main():
+    torch.set_num_threads(2)
+    root = Path(os.environ["TT_METAL_HOME"])
+    ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
+    directory = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/short"
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=33554432)
+    try:
+        for visit in (0, 5):
+            g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True)
+            for start, valid in ((0, 128), (125, 47), (1015, 512), (0, 512), (0, 2048)):
+                check(mesh, ckpt, g, visit, start, valid)
+    finally:
+        ttnn.close_mesh_device(mesh)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+
+
+if __name__ == "__main__":
+    main()

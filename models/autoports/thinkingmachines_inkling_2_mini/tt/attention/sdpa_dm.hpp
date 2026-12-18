@@ -36,6 +36,10 @@ inline void read_combination(const Grid& grid, unsigned batch) {
     const unsigned parts = DataflowBuffer(28).get_read_ptr();
     const unsigned gate = DataflowBuffer(result_cb).get_read_ptr();
     const unsigned sink = DataflowBuffer(16).get_read_ptr();
+    noc_async_read(
+        grid.remote(16 + h, gate + __builtin_offsetof(Output, positions)),
+        reinterpret_cast<uint32_t>(&a->positions[0]),
+        64);
     for (unsigned u = 0; u < batch; ++u) {
         noc_async_read(grid.remote(16 + h, gate + u * 256), reinterpret_cast<uint32_t>(&a->gates[u][0]), 256);
         noc_async_read(grid.remote(51, sink + tile_offset(u, 0) * 4), reinterpret_cast<uint32_t>(&a->sinks[u][0]), 64);
@@ -73,7 +77,7 @@ inline void sdpa_read(
     DataflowBuffer meta(20);
     meta.reserve_back(9);
     auto address = meta.get_write_ptr();
-    noc_async_read(positions.get_noc_addr(0), address, batch > 8 ? 64 : 32);
+    stage_positions(positions, address, batch);
     noc_async_read_barrier();
     unsigned pos = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address)[user];
     Schedule plan(pos, worker, batch, full);

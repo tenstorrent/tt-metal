@@ -45,6 +45,21 @@ struct Grid {
     }
 };
 
+struct ChunkPositions {
+    unsigned start, valid;
+    inline void store(uint32_t address) const {
+        auto row = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address);
+        for (unsigned u = 0; u < 16; ++u) {
+            row[u] = u < valid ? start + u : UINT32_MAX;
+        }
+    }
+};
+inline void stage_positions(ChunkPositions chunk, uint32_t address, unsigned batch) { chunk.store(address); }
+template <typename Index>
+inline void stage_positions(const Index& positions, uint32_t address, unsigned batch) {
+    noc_async_read(positions.get_noc_addr(0), address, batch > 8 ? 64 : 32);
+}
+
 // 1 + 0.1 log((pos + 1)/8192) in Q15, using log(m)=2 atanh((m-1)/(m+1)).
 // Series argument lies in [0,1/3]. Convert to FP32 via its mantissa for 1 <= tau < 2.
 inline uint32_t tau_bits(uint32_t pos) {
@@ -89,7 +104,7 @@ inline void prologue_read(
                             : relative ? 48 + (worker - 6) / 2
                             : kv       ? (role < 2 ? 52 : 61) + 4 * (role % 2)
                                        : 24 + 4 * (worker - 16);
-    noc_async_read(positions.get_noc_addr(0), reinterpret_cast<uint32_t>(&a->positions[0]), batch > 8 ? 64 : 32);
+    stage_positions(positions, reinterpret_cast<uint32_t>(&a->positions[0]), batch);
     if (worker < 16) {
         for (unsigned j = 0; j < (kv ? 4 : 1); ++j) {
             noc_async_read(coeff.get_noc_addr(worker * 4 + j), reinterpret_cast<uint32_t>(&a->scale[j][0]), 256);

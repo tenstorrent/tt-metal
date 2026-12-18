@@ -40,6 +40,7 @@ struct alignas(32) Combination {
     Partial parts[32];  // laid out by user, then by split
     uint16_t gates[16][128];
     float sinks[16][16];
+    uint32_t positions[16];
 };
 static_assert(sizeof(Combination) <= 7 * 4096);
 }  // namespace ink::attn

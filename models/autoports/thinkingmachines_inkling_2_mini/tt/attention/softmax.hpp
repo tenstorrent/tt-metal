@@ -76,6 +76,12 @@ inline void accumulate(PartialSet& state, const float* current) {
 inline void combine(Combination& input, uint16_t* out, unsigned head, unsigned batch) {
     unsigned splits = 32 / batch;
     for (unsigned u = 0; u < batch; ++u) {
+        if (input.positions[u] == UINT32_MAX) {
+            for (unsigned j = 0; j < 128; j += lanes) {
+                __riscv_vse16_v_u16m2(out + offset(u, j), __riscv_vmv_v_x_u16m2(0, lanes), lanes);
+            }
+            continue;
+        }
         Partial* rows = input.parts + u * splits;
         auto sink = lane(read(input.sinks[u]), head);
         auto m = sink;
