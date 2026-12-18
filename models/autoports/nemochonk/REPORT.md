@@ -1,4 +1,4 @@
-Current item: Bound chronological merge cost and validate sparse prompt blocking | Started 2026-12-18T16:40:32Z | Next: Compare B1 and B16 expert memory traffic | B1 32768 decode DRAM utilization: 68.943% forward, 68.578% with sampling (split routed weights, seeded KV)
+Current item: Compare even expert assignment and fixed read channel on split M32 prefill | Started 2026-12-18T16:43:29Z | Next: Resolve remaining projected B1 sparse attention gap | B1 32768 decode DRAM utilization: 68.943% forward, 68.578% with sampling (split routed weights, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1482,3 +1482,5 @@ B16 direct receive estimate 0.10 h. For L70 schedule 97, readout/W2 complete at 
 16:42 UTC. In the rank merge, a worker gets 128 candidates in time order. CPU replay of the first P811008 query from eight distinct layers in 1797603235 found 110–125 winners on the busiest worker. At nine cycles per comparison, seven per shift and eight to copy each winner the worst sort per layer was 5318–9508 cycles. Budgeting 24 cycles per emitted winner and 64 fixed for a 128-bit packet mask predicts 2–5 µs saved per DSA. Built tp_ordinal retaining exact keys and masking only the final packet order. 64-thread CPU simulations of both paths matched all 65536 selected positions and independent stable top-k for 6488064 scores. Actual preparation 0.04 h. Also prepared the opt-in BF16 replay, paced protected GDP test and split-expert packed checker.
 
 1797612064 expert group reuse at 256 slots saved 106/223/198 µs at L5/27/61 T4096 (mean 175 vs 236 predicted), ahead of 128 slots. Pending uninstrumented trials. 1797611894 split phases two vs four exact in T4096 and T2048, large advantage for two phases at both sizes.
+
+16:43 UTC. Even assignment in 1797611894 saved 347/661 µs at L5/27 T4096 and 243/265 µs T2048 vs the 20% extra groups assigned to lane 0 with BFP8_B. Alternating the source format alone saved 29 µs on the old assignment in 1797608368. Estimate 0.10 h to test both together at fixed VC1. Prediction 0.10–0.11 s saved at T32768 beyond the channel effect, plus ~0.2–0.4 s from VC1 if the two-plane payload has the same sensitivity as BFP8_B. Compare exact outputs before enabling. Also 1797612117 exact non-expert B1 wide updates, 4.71 µs vs 6.15 across 44 layers for 63 µs projected per step, budget 0.03 h for full test.
