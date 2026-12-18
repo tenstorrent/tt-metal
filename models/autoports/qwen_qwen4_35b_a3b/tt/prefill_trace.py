@@ -139,6 +139,7 @@ class PrefillTrace:
                 self.stats["captures"] += 1
         finally:
             P._tin = None
+            P._fresh = False
 
     def release(self):
         for tid, _, _ in self.tr.values():
