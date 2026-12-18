@@ -1,0 +1,48 @@
+diff --git a/server/TracyEvent.hpp b/server/TracyEvent.hpp
+index 812d1e29..2529aa1a 100644
+--- a/server/TracyEvent.hpp
++++ b/server/TracyEvent.hpp
+@@ -74,13 +74,13 @@ public:
+     tracy_force_inline void SetIdx( uint32_t idx )
+     {
+         idx++;
+-        memcpy( m_idx, &idx, 3 );
++        memcpy( m_idx, &idx, sizeof( m_idx ) );
+     }
+ 
+     tracy_force_inline uint32_t Idx() const
+     {
+         uint32_t idx = 0;
+-        memcpy( &idx, m_idx, 3 );
++        memcpy( &idx, m_idx, sizeof( m_idx ) );
+         assert( idx != 0 );
+         return idx - 1;
+     }
+@@ -88,20 +88,23 @@ public:
+     tracy_force_inline uint32_t Raw() const
+     {
+         uint32_t raw = 0;
+-        memcpy( &raw, m_idx, 3 );
++        memcpy( &raw, m_idx, sizeof( m_idx ) );
+         return raw;
+     }
+ 
+     tracy_force_inline bool Active() const
+     {
+         uint32_t zero = 0;
+-        return memcmp( m_idx, &zero, 3 ) != 0;
++        return memcmp( m_idx, &zero, sizeof( m_idx ) ) != 0;
+     }
+ 
+-    tracy_force_inline bool operator==( const StringIdx& rhs ) const { return memcmp( m_idx, rhs.m_idx, 3 ) == 0; }
++    tracy_force_inline bool operator==( const StringIdx& rhs ) const { return memcmp( m_idx, rhs.m_idx, sizeof( m_idx ) ) == 0; }
+ 
+ private:
+-    uint8_t m_idx[3];
++    // 4 bytes, not 3: a 3-byte index wraps after 2^24 strings, and every op on every chip interns
++    // two unique strings (zone text + op message), so a 32-chip capture past ~8M op dispatches
++    // silently pointed zones at other ops' text.
++    uint8_t m_idx[sizeof( uint32_t )];
+ };
+ 
+ struct StringIdxHasher

@@ -21,6 +21,50 @@ endif()
 # Avoid hard failures on hosts without invariant TSC.
 set(TRACY_TIMER_FALLBACK ON)
 
+# Patches carried on top of the tracy submodule, applied at configure time (rather than committed
+# inside the submodule) because this repo has no push access to the submodule's own remote.
+# Idempotent: a reverse-apply --check tells us whether each is already in place so re-configuring
+# doesn't re-apply or fail.
+#  - tracy_srcloc_fix.patch removes opID from a device-marker source-location field (upstream issue
+#    tenstorrent-metal/tracy#14847): embedding opID there registers every op instance as a distinct
+#    Tracy source location, exhausting Tracy's 32K-entry cap on long/MoE runs.
+#  - tracy_stringidx_32bit.patch widens the server's interned-string index from 3 to 4 bytes. Every
+#    op dispatched to every chip interns two unique strings (its "id:" zone text and its op message),
+#    so a 32-chip capture past ~8M op dispatches wrapped the index and silently tagged zones with other
+#    ops' text, which the ops report then fails to parse. Changes the in-memory/.tracy layout of the
+#    server-side structs: captures from these tools open only in a viewer built from the same patched
+#    source (tracy_profiler_wasm below is).
+foreach(_tt_tracy_patch_name IN ITEMS tracy_srcloc_fix.patch tracy_stringidx_32bit.patch)
+    set(_tt_tracy_patch "${CMAKE_CURRENT_SOURCE_DIR}/${_tt_tracy_patch_name}")
+    execute_process(
+        COMMAND
+            git apply --check --reverse ${_tt_tracy_patch}
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/tracy
+        RESULT_VARIABLE _tt_tracy_patch_already_applied
+        OUTPUT_QUIET
+        ERROR_QUIET
+    )
+    if(NOT _tt_tracy_patch_already_applied EQUAL 0)
+        execute_process(
+            COMMAND
+                git apply ${_tt_tracy_patch}
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/tracy
+            RESULT_VARIABLE _tt_tracy_patch_apply_result
+        )
+        if(NOT _tt_tracy_patch_apply_result EQUAL 0)
+            message(
+                FATAL_ERROR
+                "Failed to apply ${_tt_tracy_patch} to tt_metal/third_party/tracy -- "
+                "the submodule may have diverged from what this patch expects."
+            )
+        endif()
+    endif()
+endforeach()
+unset(_tt_tracy_patch_name)
+unset(_tt_tracy_patch)
+unset(_tt_tracy_patch_already_applied)
+unset(_tt_tracy_patch_apply_result)
+
 add_subdirectory(tracy)
 
 # TracyClient is linked unconditionally by libtt_metal and several installed tools. With
