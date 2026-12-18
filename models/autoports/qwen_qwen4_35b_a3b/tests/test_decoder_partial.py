@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Decode chain of the first NL layers (embedding, GDN attention halves, PLE, MoE halves) vs the fp32 reference.
+
+B users, each decoding STEPS tokens from a fresh state; after every step the hyper state after layer NL-1 is
+compared with the reference run of the same layers (reference/qwen4_ref.py components). Env: B, NL, STEPS, TRACE."""
+import os
+import sys
+import time
+
+import torch
+
+import ttnn
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MODEL = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(MODEL, "reference"))
+sys.path.insert(0, MODEL)
+from qwen4_ref import Qwen4Ref  # noqa: E402
+from tt.fused.decoder import Qwen4Decoder  # noqa: E402
+from tt.fused.ple import PleHost, write_emb  # noqa: E402
+from tt.prefill import Qwen4State  # noqa: E402
+from tt.weights import WeightLoader  # noqa: E402
+
+
+def pcc(a, b):
+    a, b = a.flatten().double(), b.flatten().double()
+    return torch.corrcoef(torch.stack([a, b]))[0, 1].item()
+
+
+def ref_steps(ref, NL, toks):
+    """toks [B, STEPS] -> list over steps of [B, 8192] hyper state after layer NL-1 (fp32 reference)."""
+    c = ref.cfg
+    B, T = toks.shape
+    outs = [torch.zeros(B, 8192) for _ in range(T)]
+    for b in range(B):
+        st = ref.new_state()
+        for t in range(T):
+            tk = toks[b, t : t + 1]
+            with torch.no_grad():
+                h = ref.embed(tk).repeat(1, c.hc)
+                for li in range(NL):
+                    if li in st.ple:
+                        h = ref.ple(li, h, tk, st.ple[li])
+                    xa, inj = ref.hc_mix(f"layers.{li}.attn_hyper_connection.", h)
+                    assert c.layer_types[li] == "linear_attention"
+                    ya = ref.gdn(li, xa, st.layers[li])
+                    h = ref.hc_combine(h, ya, inj)
+                    xm, inj = ref.hc_mix(f"layers.{li}.mlp_hyper_connection.", h)
+                    h = ref.hc_combine(h, ref.moe(li, xm), inj)
+            outs[t][b] = h[0]
+    return outs
+
+
+def main():
+    B = int(os.environ.get("B", "1"))
+    NL = int(os.environ.get("NL", "3"))
+    T = int(os.environ.get("STEPS", "3"))
+    torch.manual_seed(0)
+    toks = torch.randint(0, 248000, (B, T))
+    ref = Qwen4Ref(cache_dense=False)
+    t0 = time.time()
+    gold = ref_steps(ref, NL, toks)
+    print(f"reference {time.time()-t0:.1f} s")
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=256 << 20)
+    try:
+        L = WeightLoader(md)
+        state = Qwen4State(md, L.cfg, num_blocks=8, max_blocks_per_user=1)
+        t0 = time.time()
+        dec = Qwen4Decoder(md, L, state, B=B, n_layers=NL, lm_head=False)
+        print(f"build {time.time()-t0:.1f} s, programs: A {len(dec.prog_a)} B {len(dec.prog_b)}")
+        ph = PleHost(ref, li=1)
+        for s in range(32):
+            ph.fresh(s)
+        ok = True
+        for t in range(T):
+            tk = torch.zeros(32, dtype=torch.long)
+            tk[:B] = toks[:, t]
+            dec.write_tokens(tk)
+            slots, ids = ph.ids({s: int(tk[s]) for s in range(32)})
+            rows = ph.gather(ids)
+            emb = torch.zeros(32, 2048)
+            emb[torch.as_tensor(slots)] = rows
+            write_emb(dec.ple_emb, emb, md)
+            dec.run_a()
+            dec.run_b()
+            h = dec.hyper()
+            p = [pcc(h[b], gold[t][b]) for b in range(B)]
+            err = (h[:B] - gold[t]).abs().max().item()
+            print(f"step {t}: hyper after L{NL-1}: pcc min {min(p):.6f} mean {sum(p)/len(p):.6f} maxabs {err:.4f}")
+            ok &= min(p) > 0.999
+        if os.environ.get("TRACE", "0") == "1":
+            dec.capture()
+            n = 10
+            t0 = time.time()
+            for _ in range(n):
+                dec.exec_a()
+                dec.exec_b()
+            ttnn.synchronize_device(md)
+            dt = (time.time() - t0) / n
+            print(f"traced step of {NL} layers: {dt*1e6:.0f} us ({dt/NL*1e6:.0f} us/layer)")
+            dec.release()
+        print("PASS" if ok else "FAIL")
+    finally:
+        ttnn.close_mesh_device(md)
+
+
+if __name__ == "__main__":
+    main()

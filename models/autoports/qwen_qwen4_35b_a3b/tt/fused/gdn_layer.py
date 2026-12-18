@@ -322,8 +322,18 @@ def build(md, L, li, t, B, p0, par=0):
     return mpd, la
 
 
+_PACKED_MEMO = {}
+
+
 def packed_weights(L, li, md):
-    """Device tensors {hw, wp, wo} and first pages per core, cached on disk."""
+    """Device tensors {hw, wp, wo, wba} and first pages per core (disk cache; one device copy per mesh and layer)."""
+    k = (id(md), li)
+    if k not in _PACKED_MEMO:
+        _PACKED_MEMO[k] = _packed_weights(L, li, md)
+    return _PACKED_MEMO[k]
+
+
+def _packed_weights(L, li, md):
     out, meta = {}, None
     hosts = {}
 

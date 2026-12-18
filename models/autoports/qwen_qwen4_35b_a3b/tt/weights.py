@@ -88,6 +88,10 @@ class WeightLoader:
     def put(self, key, build, dtype, shard: bool, layout=ttnn.TILE_LAYOUT):
         """build() -> torch tensor: per-chip shape when replicated, [chip0 ; chip1] on dim 0 when shard."""
         path = os.path.join(self.cache_dir, f"{key}.{_DT_NAME[dtype]}.{'sh' if shard else 'rep'}.tensorbin")
+        # one device copy per weight: several programs (decode buckets, layer variants) share it
+        memo = self.__dict__.setdefault("_dev_memo", {})
+        if path in memo:
+            return memo[path]
         t0 = time.time()
         if os.path.exists(path):
             host = ttnn.load_tensor(path)
@@ -104,6 +108,7 @@ class WeightLoader:
         t1 = time.time()
         dev = ttnn.to_device(host, self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         self.stats["load_s"] += time.time() - t1
+        memo[path] = dev
         return dev
 
 
