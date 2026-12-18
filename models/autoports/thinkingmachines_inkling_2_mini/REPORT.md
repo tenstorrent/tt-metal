@@ -1,4 +1,4 @@
-Current item: profile 512K allocation and stages of corrected arithmetic through 32K | started 2026-12-18 23:14:35 UTC | next: measure the first changed choice at each calculation stage | latest B1 32768 DRAM utilization: 51.03% repeated pages at e4d7090b4e7 with early release, 50.92% real text at a92f48f87c6
+Current item: isolate activation tail precision after the expert sum failure | started 2026-12-18 23:15:06 UTC | next: attribute the short and long history differences | latest B1 32768 DRAM utilization: 51.03% repeated pages at e4d7090b4e7 with early release, 50.92% real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2503,3 +2503,7 @@ At b52c14e47dd (.0403 device h) every first segment retained exactly the routes 
 | short | 48 | 0.95845 | 1 | 0.00000409 | 0.00000828 | 100.000 |
 
 At 7a51c055251 (.0133 h) distributed row changes matched all 24 rank and trace comparisons. Grouped coefficients, face operations and gate scheduling lowered the 2048-row visit 18 front / post mix from 3886.19 / 1203.67 to 3210.65 / 1017.53 µs. Scope is about 20 ms across 24 controlled visits. Use the dynamic traced measurement to choose further work. For the 512K allocation measure all stages at 128, 4K and 32K now with the same arithmetic and expert schedule as 250b908cb56. This also tests the actual timing ceiling of a run of the full length. Estimate .09 device h, including a second instrumentation pass and B16 branches.
+
+### Activation correction independent of partial sums
+
+At 55e2fca9511 (.0056 h) the isolated expert partial sum variant failed its first B1 result with relative error 63.43, gain 62.66 vs 1.0 and routing error 1.19 × 10⁻⁷. The control with ordinary accumulation passed. At that point the integrated arithmetic probe was already running. Reject this implementation of short expert sums. Keep the same accuracy limits. Run the activation correction separately on the original accumulation order, keeping earlier QKV and router improvements. Estimate .012 h submission and .045 device h. The post-activation BF16 pair contributes about two ppm of input error, of interest against errors of a few ppm from prior projections.
