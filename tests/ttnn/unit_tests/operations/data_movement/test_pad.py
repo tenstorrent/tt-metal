@@ -15,7 +15,7 @@ from tests.ttnn.unit_tests.operations.test_utils import (
 )
 from tests.ttnn.utils_for_testing import assert_with_pcc, assert_allclose
 from tests.ttnn.utils_for_testing import assert_equal as assert_tensors_equal
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
@@ -2423,6 +2423,18 @@ def test_pad_codegen_auto_keeps_execution_controls_on_native(device, controls):
     assert torch.equal(output, expected)
     msg = "auto routed a pad with an execution control to codegen"
     assert device.num_program_cache_entries() == entries_before, msg
+
+
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+def test_pad_without_padding_honours_memory_config(device, layout):
+    torch_input = torch.randn(1, 1, 64, 64, dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(torch_input, layout=layout, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    output = ttnn.pad(
+        input_tensor, padding=((0, 0), (0, 0), (0, 0), (0, 0)), value=0, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+
+    assert output.memory_config().buffer_type == ttnn.BufferType.L1
+    assert torch.equal(ttnn.to_torch(output), torch_input)
 
 
 def test_pad_rank1_nd_sharded_input(device):

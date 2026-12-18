@@ -44,8 +44,16 @@ class GdnLayoutError(ValueError):
 
 
 def kv_cache_bf8_enabled():
-    """QWEN_SDPA_BF8=1 makes Qwen36Model allocate the paged K and V caches as bfloat8_b."""
-    return os.environ.get("QWEN_SDPA_BF8", "0") == "1"
+    """The paged K and V caches are bfloat8_b by default. Set QWEN_SDPA_BF8=0 for a bfloat16 cache.
+
+    Q stays bfloat16 in both cases.
+    """
+    return os.environ.get("QWEN_SDPA_BF8", "1") == "1"
+
+
+def paged_kv_dtype_bytes():
+    """Bytes per element of the paged KV cache: bfloat8_b is 1088 bytes per 1024-element tile, bfloat16 is 2."""
+    return 1088 / 1024 if kv_cache_bf8_enabled() else 2
 
 
 def _cfg(tc, name, default=None):

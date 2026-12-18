@@ -111,24 +111,28 @@ std::vector<CBInfo> get_cb_info(
     const uint32_t padded_in_channels = weights_shape[2] / (kernel_size[0] * kernel_size[1]);
     const uint32_t num_blocks_act_h = per_core_out_matrix_height_ntiles / block_config.act_block_h_ntiles;
 
+    // is_split_reader_viable is only called when force_split_reader is unset: its tilize-cycle table has no
+    // entries for some output types (e.g. MX formats) and throws for them.
     const bool split_reader_enabled =
         is_split_reader_supported(sharding_scheme, is_1d_depthwise_conv, block_config.act_block_h_ntiles) &&
-        conv_config.force_split_reader.value_or(is_split_reader_viable(
-            sharding_scheme,
-            block_config.act_block_h_ntiles,
-            input_channels_padded,
-            kernel_size[1],
-            arch,
-            device_props.node_local_mem_alignment(),
-            input_datatype,
-            per_core_out_matrix_width_ntiles * block_config.act_block_w_ntiles,
-            weights_tile_size,
-            dilation[1],
-            num_blocks_act_h,
-            block_config.act_block_w_ntiles,
-            fp32_dest_acc_en,
-            output_datatype,
-            conv_config.enable_activation_reuse));
+        (conv_config.force_split_reader.has_value()
+             ? *conv_config.force_split_reader
+             : is_split_reader_viable(
+                   sharding_scheme,
+                   block_config.act_block_h_ntiles,
+                   input_channels_padded,
+                   kernel_size[1],
+                   arch,
+                   device_props.node_local_mem_alignment(),
+                   input_datatype,
+                   per_core_out_matrix_width_ntiles * block_config.act_block_w_ntiles,
+                   weights_tile_size,
+                   dilation[1],
+                   num_blocks_act_h,
+                   block_config.act_block_w_ntiles,
+                   fp32_dest_acc_en,
+                   output_datatype,
+                   conv_config.enable_activation_reuse));
 
     // Block dims
     if (!split_reader_enabled || is_1d_depthwise_conv) {
