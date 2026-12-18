@@ -286,7 +286,12 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
             noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC,
         )
         kr = ukd.get_kernel_descriptors()
-        sem_d = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(n_sems)]
+        # the mix hub uses ids 0, 1, 5..8 only: the others stay free there for the 2 fabric connections (2 each)
+        nomhub = crs([core(i) for i in allc if i != MHUB])
+        sem_d = [
+            ttnn.SemaphoreDescriptor(id=i, core_ranges=cores if i in (0, 1, 5, 6, 7, 8) else nomhub, initial_value=0)
+            for i in range(n_sems)
+        ]
         prog = ttnn.ProgramDescriptor(kernels=kr.kernels, cbs=la.descs, semaphores=sem_d)
         g = kr.get_group_by_arg("is_mhub", 1)
         src, dst = md.get_fabric_node_id(coord), md.get_fabric_node_id(other)
