@@ -414,10 +414,8 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
                     ("QSA_KV_SPLIT", os.environ.get("QSA_KV_SPLIT", "0")),  # K/V row reads on both NOCs (exp.)
                     ("QSA_GRP_MCAST", os.environ.get("QSA_GRP_MCAST", "1")),  # leader -> group: rows by multicast
                     ("QSA_GSEL", os.environ.get("QSA_GSEL", "1")),  # gather keys + quickselect (nb <= 1024, G > 8)
-                    (
-                        "QSA_COAL",
-                        os.environ.get("QSA_COAL", "1"),
-                    ),  # K/V block runs: one read per face half (r48: B=32 4K -106 us)
+                    ("QSA_COAL", os.environ.get("QSA_COAL", "1")),  # K/V block runs (r48: B=32 4K -106 us)
+                    ("QSA_LSEL", os.environ.get("QSA_LSEL", "1")),  # G == 1: histogram + bin quickselect
                     ("QSA_XNOREAD", os.environ.get("QSA_XNOREAD", "0")),  # bound experiments only (wrong results)
                     ("QSA_XNOCOMP", os.environ.get("QSA_XNOCOMP", "0")),
                     ("QSA_XREAD640", os.environ.get("QSA_XREAD640", "0")),

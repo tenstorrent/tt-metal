@@ -373,6 +373,18 @@ def main():
         W = QW(L, li)
         t0 = time.time()
         ctx = make_context(W, Lc)
+        if os.environ.get("CTXPT"):  # prefill-written caches (layer LI): K both chips from the fp32 reference dump
+            # (CTXREF), raw / compressed indexer keys from the device dump; V stays synthetic
+            K, V, R, C = ctx
+            dv, rf = torch.load(os.environ["CTXPT"]), torch.load(os.environ["CTXREF"])
+            n = min(Lc, dv["k"].shape[0])
+            for c in range(2):
+                K[c, :n] = rf["k"][:n, c].bfloat16()
+            K[0, :n] = dv["k"][:n]
+            R[:n] = dv["idx_raw"][:n]
+            C[: n // 4] = dv["idx_comp"][: n // 4]
+            ctx = (K, V, R, C)
+            print(f"CTXPT: context rows [0, {n}) from {os.environ['CTXPT']}")
         K, V, R, C = ctx
         print(f"context {Lc} tokens built in {time.time()-t0:.1f} s")
         if GQ:  # emulate the device formats in the golden: bfp8 projection / out-proj weights ([K, N] tiles), bf16 x
