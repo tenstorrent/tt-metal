@@ -50,6 +50,7 @@ class DSA:
     dual_sender = False
     fast_scatter = False
     share_short = False
+    shared_strips = False
     down128 = False
     prefetch_panels = False
     row_max = False

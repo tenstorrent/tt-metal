@@ -859,3 +859,25 @@ keys in 5000 distributions and the stable winner sets matched 1000
 full host sorts. The dual sender probe 1797588081 matched at prefixes
 0, 2027, 16384 and 32384. Time on the slowest worker dropped from
 1228 to 1162 µs at 16K and from 1685 to 1625 µs at 32K.
+
+### Share tiled prompt activations across W1 workers
+
+Estimate 0.20 h. W1 took ~1.10 µs/token in 1797587931 at 384
+rows before adjusting for replay overhead. Its math and DRAM floors
+are both 0.43 µs/token. A 64-row panel consumes 384 KiB of BF16 X
+on each of 24 W1 workers. Use 16 free workers, a pair per three W1
+workers, to prepare the two 32-row strips concurrently. The resulting
+lower bound per producer is 3 × 192 KiB / (32 B/cycle × 1.35 GHz),
+13.7 µs per panel if unicast. Two independent strip rings let each
+producer prepare the next strip while consumers read this one. W1
+overlaps current math with that preparation but still has to gather
+the pair into a contiguous 384 KiB activation slot. Target 0.1–0.2
+µs/token on both dense and sparse windows. Retain the 700416-byte
+high water and the same accumulation order.
+
+Actual 0.05 h through host checking. Tested 4096 random physical
+layouts and 110592 strip reads with consumer progress randomized.
+The earlier 1797588273 prefetched-panel trial saved about 0.1 µs on
+input projection while output was effectively unchanged at T384.
+The 1797588289 shared IK read trial passed all four prefixes but
+time to score at 32K fell only from 620 to 609 µs on a 384-row window.

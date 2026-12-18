@@ -13,13 +13,19 @@ void kernel_main() {
     constexpr uint32_t cols = pass ? get_compile_time_arg_val(3) : get_compile_time_arg_val(2);
     constexpr uint32_t m = get_compile_time_arg_val(0);
     static_assert(kt % chunk == 0 && (m == 2 || (pass && m == 4)));
+#ifdef DSA_SHARED_STRIPS
+    static_assert(!pass && kt == 96 && m == 2);
+    compute_kernel_hw_startup<SrcOrder::Reverse>(2, 1, 16);
+#else
 #ifdef NEMO_L1_X
     constexpr uint32_t activation = 52;
 #else
     constexpr uint32_t activation = 0;
 #endif
     compute_kernel_hw_startup<SrcOrder::Reverse>(activation, 1, 2);
+#endif
     for (uint32_t start = 0; start < get_arg_val<uint32_t>(0); start += m * 32) {
+#ifndef DSA_SHARED_STRIPS
         fast_tilize_init<true>(activation, kt, 2);
         for (uint32_t i = 0; i < m; ++i) {
             cb_wait_front(activation, kt);
@@ -29,6 +35,7 @@ void kernel_main() {
             cb_pop_front(activation, kt);
         }
         fast_tilize_uninit<true>(activation, 2, kt);
+#endif
         cb_wait_front(2, m * kt);
         matmul_block_init<true>(2, 1, 0, 1, m, kt);
         pack_reconfig_data_format(16);
@@ -49,6 +56,8 @@ void kernel_main() {
         cb_push_back(16, m * cols);
         cb_pop_front(2, m * kt);
         pack_untilize_uninit(16);
+#ifndef DSA_SHARED_STRIPS
         pack_reconfig_data_format(2);
+#endif
     }
 }

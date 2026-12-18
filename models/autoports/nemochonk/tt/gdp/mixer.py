@@ -8,6 +8,7 @@ import ttnn
 from ..attention import Attention
 from ..dense import BF16, coords, stream
 from ..dsa.prefill.stage import DSA
+from ..dsa.prefill.strips import Strips
 from . import prefill_op
 from .op import HERE
 from .prefill_op import cb, core_set
@@ -163,6 +164,7 @@ class ProjectionPair:
         row_offset=0,
         helper_outputs=None,
         norm_helpers=None,
+        strips=None,
         up_layout=None,
     ):
         pair = self.decode
@@ -247,6 +249,9 @@ class ProjectionPair:
         elif fast_dsa:
             kt, cols = (k, down) if first else (96, pair.cols)
             sizes = [(1, 4 * chunk), (2, kt * m), (16, cols * m)]
+            if strips:
+                assert helpers and first == 0 and m == 2 and kt == 96
+                sizes.remove((2, kt * m))
             if not helpers:
                 sizes.insert(0, (0, kt))
             cbs = [cb(grid, [i], n, BF16) for i, n in sizes]
@@ -307,6 +312,8 @@ class ProjectionPair:
                 deps[0] = int(src is x)
                 if src is not x and norm_xy:
                     deps = [1, *norm_xy]
+            if strips:
+                deps = strips.peers[index].copy()
             deps.extend(gate_xy)
             if share:
                 deps.append(peer_xy[index ^ 1])
@@ -352,7 +359,8 @@ class ProjectionPair:
                 )
                 + ([("NEMO_GDP_PANELS", "1")] if sync.peers and name in ("io", "dsa_io") else [])
                 + ([("NEMO_GDP_STREAM", "1")] if sync.streaming and name == "io" else [])
-                + ([("DSA_PREFETCH", "1")] if name == "dsa_io" and self.stage.prefetch_panels else [])
+                + ([("DSA_SHARED_STRIPS", "1")] if strips else [])
+                + ([("DSA_PREFETCH", "1")] if name == "dsa_io" and self.stage.prefetch_panels and not strips else [])
                 + ([("NEMO_GDP_EDGES", "1")] if "entry" in sync.peers and name in ("io", "dsa_io") else [])
                 + ([("NEMO_L1_GATE", "1")] if local_gate else [])
                 + ([("NEMO_L1_X", "1")] if helpers else [])
@@ -515,7 +523,10 @@ class ProjectionPair:
                 stage.cache = (metadata, table, *cache)
             stage.normalized_x = temp("indexer_input", 3072)
             norm = [ttnn.CoreCoord(*xy) for xy in stage.norm_cores]
-            sync.link("qnorm", norm, "up", self.workers, 0)
+            strips = None
+            shared = fast_dsa and stage.shared_strips and rows % 64 == 0 and self.dsa_mode >= 3 and len(norm) == 32
+            if not shared:
+                sync.link("qnorm", norm, "up", self.workers, 0)
             blank = Sync(self.mesh, counters=counter_words)
             if wide is not None:
                 entry = exchange.plan(
@@ -525,6 +536,9 @@ class ProjectionPair:
                     weights, res, None, partial, update, out, rows, grid, blank, last=("down", self.workers)
                 )
                 entry.row_offset = exit.row_offset = row_offset
+                if shared:
+                    strips = Strips(self, entry.helpers, norm)
+                    sync.link("qnorm", norm, "up", strips.workers, 0)
                 if fast_dsa:
                     assert len(entry.helpers) == len(exit.helpers) == 32
                     entry.panels = exit.panels = exit.rowwise = True
@@ -541,11 +555,22 @@ class ProjectionPair:
                 entry.depth = 32
             local_norm = helpers and self.dsa_mode >= 3 and len(norm) == 32
             if local_norm:
-                entry.local_x = grid.merge(core_set(norm))
+                entry.local_x = grid.merge(core_set(norm + (strips.workers if strips else [])))
             parts = [
                 stage.qnorm(x, rows, sync, **extra, **({"helpers": helpers} if local_norm else {})),
-                self.fragment(*args, 0, 1, sync, helpers=helpers, norm_helpers=norm if local_norm else None, **extra),
+                self.fragment(
+                    *args,
+                    0,
+                    1,
+                    sync,
+                    helpers=helpers,
+                    norm_helpers=norm if local_norm else None,
+                    strips=strips,
+                    **extra,
+                ),
             ]
+            if strips:
+                parts.insert(0, strips.fragment(rows, sync))
             up = entry.bind(parts, [projected]) if wide is not None else assembled(parts, sync, [x, projected])
             # Packed prompts read disjoint residual windows but each has its
             # own KV table. The normal windowed path retains its logical offset.

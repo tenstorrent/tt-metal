@@ -66,6 +66,9 @@ def check(mesh, ckpt, args):
             pair.stage.parallel_select = False
             pair.stage.dual_sender = False
             pair.stage.fast_scatter = False
+            pair.stage.shared_strips = False
+            pair.stage.down128 = False
+            pair.stage.prefetch_panels = False
             pair.stage.share_short = False
             pair.stage.row_max = False
             pair.stage.multicast_halves = False

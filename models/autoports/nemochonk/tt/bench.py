@@ -55,6 +55,8 @@ def run(mesh, args):
                 layer.stage.readout_mode = args.gdp_readout
             if args.defer_w2:
                 layer.stage.defer_w2 = True
+            if args.batch_readout is not None:
+                layer.stage.batch_readout_mode = args.batch_readout
             if args.batch_rebalance:
                 layer.stage.batch_rebalance = True
             if args.gdp_gather is not None:
@@ -309,6 +311,7 @@ def main():
     p.add_argument("--wide-retain", type=int, choices=(0, 1, 2), help="B1 residual update schedule")
     p.add_argument("--defer-w2", action="store_true", help="Delay B1 GDP W2 reads until W1 completes per bank")
     p.add_argument("--gdp-readout", type=int, choices=range(4), help="B1 compact readout mode")
+    p.add_argument("--batch-readout", type=int, choices=range(4), help="Batched compact readout mode")
     p.add_argument("--single-depth", type=int, choices=range(3, 16), help="B1 GDP weight buffer depth")
     p.add_argument("--batch-rebalance", action="store_true", help="Read GDP replica columns once at B2–16")
     p.add_argument("--gdp-gather", type=int, choices=range(8), help="Batched GDP gather mode")

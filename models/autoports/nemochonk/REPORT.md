@@ -1,4 +1,4 @@
-Current item: Shorten the wait between router panels and the expert plan | Started 2026-12-18T10:04:34Z | Next: Inspect the full-context admission and qualify served BFP8 performance | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
+Current item: Verify faster B16 recurrence and compare shared input tiling with direct reads | Started 2026-12-18T10:06:18Z | Next: Inspect the live server and time the one-million-token run | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -341,27 +341,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 09:41:29 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 638 completed attempts, including 88 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 10:06:18 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 672 completed attempts, including 89 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$816.1360 API-equivalent · 1,506,900,812 tokens
+$856.3034 API-equivalent · 1,580,282,547 tokens
 
-8.4952 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+8.9087 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1501237203 | 1488558987 | 0 | 2967270 | 1504204473 | 815.5401 | 42.2704 |
+| gpt-6.3-astra | 1574482587 | 1561091836 | 0 | 3103621 | 1577586208 | 855.7076 | 44.3169 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 1503914762 | 1491162719 | 0 | 2986050 | 1506900812 | 816.1360 | 8.4952 |
+| Total (elapsed) | 1577160146 | 1563695568 | 0 | 3122401 | 1580282547 | 856.3034 | 8.9087 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 518956104 | 514824646 | 0 | 816282 | 519772386 | 271.6328 | 8.4952 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 307611861 | 304913252 | 0 | 692774 | 308304635 | 171.2651 | 8.4798 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 344246610 | 341316185 | 0 | 724457 | 344971067 | 188.9482 | 8.4836 |
+| main | 546251226 | 541891593 | 0 | 857957 | 547109183 | 285.9520 | 8.9087 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 322411530 | 319519321 | 0 | 720533 | 323132063 | 179.7667 | 8.8981 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 357085448 | 354064606 | 0 | 743594 | 357829042 | 195.5363 | 8.8689 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 330422628 | 327504904 | 0 | 733757 | 331156385 | 183.6940 | 8.3430 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 8.4688 |
-| Total (elapsed) | 1503914762 | 1491162719 | 0 | 2986050 | 1506900812 | 816.1360 | 8.4952 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 348734383 | 345616316 | 0 | 781537 | 349515920 | 194.4525 | 8.7588 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 8.8824 |
+| Total (elapsed) | 1577160146 | 1563695568 | 0 | 3122401 | 1580282547 | 856.3034 | 8.9087 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -543,8 +543,26 @@ $816.1360 API-equivalent · 1,506,900,812 tokens
 | Use all 32 idle workers for the shortcut then the shared prompt projection | 4127189 | 4107216 | 0 | 5277 | 4132466 | 2.0138 | 0.0157 |
 | Measure cutoff alignment in four-reader groups and audit terminal sampling | 4356488 | 4330846 | 0 | 6991 | 4363479 | 2.2171 | 0.0174 |
 | Enable dual sampler with 128-value regions and pair HTTP prefill sampling against host control | 5711896 | 5687569 | 0 | 8236 | 5720132 | 2.7991 | 0.0248 |
-| Stream attention tiles from paired readers and compare row maxima | 3597336 | 3580943 | 0 | 3503 | 3600839 | 1.7036 | 0.0094 |
-| Total (elapsed) | 1503914762 | 1491162719 | 0 | 2986050 | 1506900812 | 816.1360 | 8.4952 |
+| Stream attention tiles from paired readers and compare row maxima | 3597336 | 3580943 | 0 | 3503 | 3600839 | 1.7036 | 0.0095 |
+| Combine B1 expert placement, deferred W2 and larger dispatch ring on fixed trajectories | 3267360 | 3251612 | 0 | 5786 | 3273146 | 1.6581 | 0.0165 |
+| Activate the validated 12-block GDP input buffer for single-user decode | 5255373 | 5223926 | 0 | 5901 | 5261274 | 2.5772 | 0.0231 |
+| Adopt B16 paired GDP reads and the verified 149 KiB configuration ring | 3341835 | 3323903 | 0 | 5182 | 3347017 | 1.6803 | 0.0209 |
+| Recheck BFP8_B vocabulary projection with precise routing and unchanged BF16 GDP | 5839345 | 5810171 | 0 | 9370 | 5848715 | 2.9323 | 0.0347 |
+| Stream 24- and 48-tile sections of the gate and latent input | 3700965 | 3687500 | 0 | 4061 | 3705026 | 1.7452 | 0.0143 |
+| Split sparse selection over both reader processors and verify exact top-2048 behavior | 9541838 | 9398006 | 0 | 14410 | 9556248 | 5.4863 | 0.0435 |
+| Combine single-user GDP readout and residual reuse and bound expert prompt work | 521637 | 514668 | 0 | 1444 | 523081 | 0.3194 | 0.0052 |
+| Time both prompt attention projections and overlap the next input | 2459819 | 2427779 | 0 | 6881 | 2466700 | 1.5027 | 0.0177 |
+| Use the validated single-stream reader and deferred GDP reads and test helper waves | 3995184 | 3955136 | 0 | 10745 | 4005929 | 2.3322 | 0.0316 |
+| Overlap standard attention traffic and recurrent activation reads | 2566746 | 2542543 | 0 | 5254 | 2572000 | 1.4208 | 0.0141 |
+| Release MoE W1 outputs behind the next one to three input gathers | 6305511 | 6256043 | 0 | 11740 | 6317251 | 3.3678 | 0.0279 |
+| Diagnose invalid retention mode 2 and exercise tied parallel selection | 6870449 | 6785280 | 0 | 10443 | 6880892 | 3.8132 | 0.0358 |
+| Trial short GDP readouts for sixteen users and bound more expert reuse | 2407447 | 2338424 | 0 | 5066 | 2412513 | 1.6902 | 0.0197 |
+| Retain single-user residuals, activate compact readout and test shared prompt keys | 2358050 | 2327763 | 0 | 9720 | 2367770 | 1.5622 | 0.0139 |
+| Check larger expert reuse buffers on all ranks, including peak L1 | 5428834 | 5377106 | 0 | 10874 | 5439708 | 2.9996 | 0.0320 |
+| Qualify the BFP8 vocabulary with compressed KV, greedy HTTP and seeded sampling | 1952186 | 1934437 | 0 | 4929 | 1957115 | 1.1129 | 0.0220 |
+| Time the first complete 1048576-token admission with compressed KV | 929746 | 923852 | 0 | 3314 | 933060 | 0.5493 | 0.0116 |
+| Shorten the wait between router panels and the expert plan | 6503059 | 6454700 | 0 | 11231 | 6514290 | 3.4180 | 0.0290 |
+| Total (elapsed) | 1577160146 | 1563695568 | 0 | 3122401 | 1580282547 | 856.3034 | 8.9087 |
 <!-- cost-end -->
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
@@ -1261,3 +1279,5 @@ Estimate 0.09 h to test B16 short GDP rows and late masking (target 6 µs per la
 1797588100 6bfd8fb30a W1 lag 0/1/2/3 identical with CB audit. L5 T2048 6580/6565/6558/6563 µs and L27 6306/6296/6307/6291. Reject given ≤22 µs measured vs 100–300 estimated. 1797588081 exact two sender links at 2027/2048/16384/32384. Next try combining the coarse scatter and next histogram in this schedule (estimate 0.13 h). Timing bound and CPU checks in tt/dsa/README.md.
 
 10:04 UTC. 1797588209 at cc2177e7a6 confirms full FP32 destination sync fixes retention 2, all checks exact. L0/L70 90.212/90.152 µs, slower than retention 1. Retain mode 1. 1797588221 at the same commit standalone T2048 full 4504 µs. Omitting weights 4374, gather 4485, math 4499, all three 2742. W2 scatter omission 4382, activation 4535. No isolated improvement on any of those arithmetic paths can give the ~1 ms sought at this point. Target the serial projection and plan instead. 1797588100, T2048, first router panel 275 µs, all W1 projection writes through 1155, planner 1394. Halve the 224-row gate publication interval to 112 or reduce to 168. The first 112 rows and their routes could advance ~105 µs with similar gains available at the tail. Estimate 0.16 h. Require exact outputs with partial panels including two final publications on the last tile.
+
+10:06 UTC. 1797588249 cc2177e7a6 active GDP readout rows at B16 exact. 152.699/153.044→145.424/146.802 µs on L0/L70, mode 3 146.229/147.046. Select mode 1 only for B16 with overlapped GDP, expect ~0.21 ms. 1797588273 at 6c330805b7 prompt parallel selection and projection prefetch passed, T384 at prefixes 0/2048/16384/32384 2.132/3.983/5.190/6.536 vs 2.181/4.339/5.723/7.230 µs/token. Larger output panel unchanged within 0.01. 1797588289 shared keys unchanged, drop. Verify in T4096 windows with two sender links. Separately try shared input tiling (~0.1–0.2 µs/token, 0.2 h). 1797588307 T2048 GDP 2410/2351/2392 µs vs 2397 control. Best cadence 121 µs W1 vs scan 123. Test grouped gate with first activation preload and shorter waves, estimate 0.07 h, aiming for 20 µs per 128 rows on scan if not limited by W1.
