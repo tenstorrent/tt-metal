@@ -2,12 +2,44 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "../terminal/readout.hpp"
+#if defined(NEMO_RETAIN) && NEMO_RETAIN == 2
+#include "api/compute/copy_dest_values.h"
+#define NEMO_RESIDUAL_DST
+#endif
 
 void kernel_main() {
     constexpr uint32_t cb_res = 3, cb_recv = 4, cb_gamma = 5, cb_scaler = 6;
     constexpr uint32_t tiles = 3, slots = 4;
     constexpr uint32_t eps = 0x3727c5ac;
     normalize_residual<1, true>();
+#ifdef NEMO_RETAIN
+    // These products depend only on the incoming residual. Prepare all
+    // three retained streams while the projection workers are active.
+    constexpr uint32_t retained = 18;
+    compute_kernel_hw_startup(cb_res, cb_res, retained);
+    cb_reserve_back(retained, 9);
+    for (uint32_t j = 0; j < 3; ++j) {
+        tile_regs_acquire();
+        copy_init(cb_res);
+        for (uint32_t t = 0; t < tiles; ++t) {
+            copy_tile(cb_res, j * tiles + t, t);
+        }
+        binop_with_scalar_tile_init();
+        for (uint32_t t = 0; t < tiles; ++t) {
+            mul_unary_tile(t, get_arg_val<uint32_t>(3 + j));
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t t = 0; t < tiles; ++t) {
+            pack_tile(t, retained);
+        }
+        tile_regs_release();
+    }
+    cb_push_back(retained, 9);
+    cb_wait_front(retained, 9);
+#else
+    constexpr uint32_t retained = cb_res;
+#endif
 #ifdef MOE
     constexpr uint32_t stride = 4;
     cb_wait_front(cb_recv, slots * stride);
@@ -87,6 +119,7 @@ void kernel_main() {
     compute_kernel_hw_startup(cb_recv, cb_res, 13);
     cb_reserve_back(12, 9);
     cb_reserve_back(13, tiles);
+#ifndef NEMO_RESIDUAL_DST
 #ifdef NEMO_ACCUM_UPDATE
     // CB11 held y during normalization. Retain the full TP sum there
     // for the three writes. CB13 remains the BF16 diagnostic view.
@@ -95,8 +128,12 @@ void kernel_main() {
 #else
     constexpr uint32_t update = 13;
 #endif
+#endif
     for (uint32_t t = 0; t < tiles; ++t) {
         tile_regs_acquire();
+#ifdef NEMO_RESIDUAL_DST
+        reconfig_data_format_srca(cb_recv);
+#endif
         copy_init(cb_recv);
         for (uint32_t r = 0; r < slots; ++r) {
             copy_tile(cb_recv, r * stride + t, r);
@@ -111,10 +148,37 @@ void kernel_main() {
         add_binary_tile_init();
         add_binary_tile(0, 1, 0);
 #endif
+#ifdef NEMO_RESIDUAL_DST
+        // DST0 keeps the unscaled diagnostic sum. Three independent copies
+        // get the original gain multiplies and retain-first additions.
+        copy_dest_values_init();
+        for (uint32_t j = 0; j < 3; ++j) {
+            copy_dest_values<DataFormat::Float32>(0, 1 + j);
+        }
+        binop_with_scalar_tile_init();
+        for (uint32_t j = 0; j < 3; ++j) {
+            mul_unary_tile(1 + j, get_arg_val<uint32_t>(6 + j));
+        }
+        reconfig_data_format_srca(retained);
+        copy_init(retained);
+        for (uint32_t j = 0; j < 3; ++j) {
+            copy_tile(retained, j * tiles + t, 4 + j);
+        }
+        add_binary_tile_init();
+        for (uint32_t j = 0; j < 3; ++j) {
+            add_binary_tile(4 + j, 1 + j, 4 + j);
+        }
+#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, 13);
-#ifdef NEMO_ACCUM_UPDATE
+#ifdef NEMO_RESIDUAL_DST
+        pack_reconfig_data_format(12);
+        for (uint32_t j = 0; j < 3; ++j) {
+            pack_tile<true>(4 + j, 12, j * tiles + t);
+        }
+        pack_reconfig_data_format(13);
+#elif defined(NEMO_ACCUM_UPDATE)
         pack_reconfig_data_format(update);
         pack_tile(0, update);
         pack_reconfig_data_format(13);
@@ -123,6 +187,7 @@ void kernel_main() {
     }
     cb_push_back(13, tiles);
     cb_wait_front(13, tiles);
+#ifndef NEMO_RESIDUAL_DST
 #ifdef NEMO_ACCUM_UPDATE
     cb_push_back(update, tiles);
     cb_wait_front(update, tiles);
@@ -133,16 +198,18 @@ void kernel_main() {
     for (uint32_t j = 0; j < 3; ++j) {
         tile_regs_acquire();
 #if defined(NEMO_FP32_IN) || defined(NEMO_ACCUM_UPDATE)
-        reconfig_data_format_srca(cb_res);
+        reconfig_data_format_srca(retained);
 #endif
-        copy_init(cb_res);
+        copy_init(retained);
         for (uint32_t t = 0; t < tiles; ++t) {
-            copy_tile(cb_res, j * tiles + t, t);
+            copy_tile(retained, j * tiles + t, t);
         }
+#ifndef NEMO_RETAIN
         binop_with_scalar_tile_init();
         for (uint32_t t = 0; t < tiles; ++t) {
             mul_unary_tile(t, get_arg_val<uint32_t>(3 + j));
         }
+#endif
         for (uint32_t t = 0; t < tiles; ++t) {
 #if defined(NEMO_FP32_IN) || defined(NEMO_ACCUM_UPDATE)
             if (t == 0) {
@@ -163,10 +230,14 @@ void kernel_main() {
         }
         tile_regs_release();
     }
+#endif
     cb_push_back(12, 9);
     cb_pop_front(13, tiles);
-#ifdef NEMO_ACCUM_UPDATE
+#if defined(NEMO_ACCUM_UPDATE) && !defined(NEMO_RESIDUAL_DST)
     cb_pop_front(update, tiles);
+#endif
+#ifdef NEMO_RETAIN
+    cb_pop_front(retained, 9);
 #endif
     cb_pop_front(cb_res, 9);
     cb_pop_front(cb_recv, slots * stride);

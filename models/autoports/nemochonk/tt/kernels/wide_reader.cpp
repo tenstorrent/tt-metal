@@ -85,4 +85,9 @@ void kernel_main() {
 #endif
     cb_pop_front(10, 3);
     clock.mark(7);
+#if defined(NEMO_SUBSTEP) && !defined(MOE)
+    // Marker 7 precedes the compute tail. CB12 is the final packed output.
+    cb_wait_front(12, 9);
+    clock.mark(5);
+#endif
 }

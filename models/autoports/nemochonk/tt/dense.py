@@ -57,11 +57,12 @@ class Wide:
 
     precise = True
     accum_update = True
+    retain_mode = 0
 
     direct_unpack = True
 
     @classmethod
-    def compute(cls, res, *, moe=False, precise=None, correction=False):
+    def compute(cls, res, *, moe=False, precise=None, correction=False, retain=False):
         if not cls.direct_unpack:
             return ttnn.ComputeConfigDescriptor(
                 math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
@@ -79,6 +80,8 @@ class Wide:
                 exact.append(8)
             if correction:
                 exact.append(13)
+        if retain:
+            exact.append(18)
         return compute_config(exact)
 
     def formats(self, res, out):
@@ -121,6 +124,10 @@ class Wide:
             cb(12, 9 * (4096 if out.dtype == ttnn.float32 else 2048), out.dtype, tensor=out),
             cb(13, 3 * 2048, tensor=update),
         ]
+        retain = self.retain_mode if not moe else 0
+        if retain:
+            assert self.direct_unpack and self.accum_update
+            cbs.append(cb(18, 9 * 4096, ttnn.float32))
         variant = [("MOE", "1")] if moe else []
         if moe:
             routed, latent, gamma = moe
@@ -154,8 +161,10 @@ class Wide:
             core_ranges=b.cores,
             compile_time_args=[],
             runtime_args=args(b.core, self.scalars),
-            defines=self.formats(res, out) + ([("MOE", "1")] if moe else []),
-            config=self.compute(res, moe=bool(moe)),
+            defines=self.formats(res, out)
+            + ([("MOE", "1")] if moe else [])
+            + ([("NEMO_RETAIN", str(retain))] if retain else []),
+            config=self.compute(res, moe=bool(moe), retain=bool(retain)),
         )
         return cbs, [reader, compute]
 

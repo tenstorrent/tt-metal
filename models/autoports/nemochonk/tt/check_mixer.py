@@ -39,6 +39,9 @@ def main():
     parser.add_argument("--positions", type=int, nargs="+", default=[0, 17, 235, 511])
     parser.add_argument("--readers", type=int, default=4)
     parser.add_argument("--depth", type=int, default=4)
+    parser.add_argument("--wide-fp32", action="store_true")
+    parser.add_argument("--wide-retain", type=int, choices=(0, 1, 2), default=0)
+    parser.add_argument("--defer-w2", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--early-gate", action="store_true")
     parser.add_argument("--pipelined", action="store_true")
@@ -53,7 +56,9 @@ def main():
         "--control", action="store_true", help="Require bitwise agreement with compact GDP before early gates"
     )
     args = parser.parse_args()
+    args.rebalance |= args.defer_w2
     GDP.rebalance = args.rebalance
+    dtype = ttnn.float32 if args.wide_fp32 else ttnn.bfloat16
     args.pipelined |= args.rebalance
     args.profile |= args.bank_profile
     args.pipelined |= args.pace_output or args.split_values or args.near_values or args.bank_profile
@@ -93,10 +98,12 @@ def main():
             for j, pos in enumerate(args.positions):
                 print("mixer", i, "position", pos)
                 layer.stage.reset(h[j], s[j])
-                res = flat(mesh, 9, gold["input"][pos])
-                out = flat(mesh, 9)
+                res = flat(mesh, 9, gold["input"][pos], dtype=dtype)
+                out = flat(mesh, 9, dtype=dtype)
                 if args.control:
                     assert layer.stage.compact
+                    layer.wide.retain_mode = 0
+                    layer.stage.defer_w2 = False
                     layer.stage.early_gate = layer.stage.pipelined = False
                     base, x0, y0 = layer.bind(b, 0, res, out)
                     base()
@@ -104,6 +111,8 @@ def main():
                     layer.stage.reset(h[j], s[j])
                     layer.stage.early_gate = args.early_gate
                     layer.stage.pipelined = args.pipelined
+                layer.wide.retain_mode = args.wide_retain
+                layer.stage.defer_w2 = args.defer_w2
                 op, x, update = layer.bind(b, 0, res, out)
                 op()
                 good &= bool(check("normalized", x, gold["attention_input"][pos]))
@@ -134,6 +143,7 @@ def main():
                         "cumulative entry up GDP TP us",
                         [round(x, 3) for x in ((a[1:5] - a[0]).float() / 1350).tolist()],
                     )
+                    print("rank", rank, "TP receipt to residual us", round(float(a[5] - a[4]) / 1350, 3))
                     if args.bank_profile:
                         n = 4 + int(args.split_values)
                         finishes = ((a[16 : 16 * (8 * n + 1) : 16] - a[0]).float() / 1350).view(8, n)

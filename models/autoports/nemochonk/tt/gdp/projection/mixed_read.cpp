@@ -61,6 +61,29 @@ void stream() {
 #endif
     for (uint32_t panel = 0; panel < panels; ++panel) {
         for (uint32_t tile = 0; tile < input_tiles; tile += chunk) {
+#ifdef NEMO_DEFER_W2
+            if (tile == active_up) {
+                // The last W1 reads can retire without waiting for W2.
+#ifdef NEMO_GDP_INFLIGHT
+                while (held) {
+                    retire();
+                }
+#else
+                noc_async_read_barrier_with_trid(previous);
+                cb_push_back(cb, chunk);
+                previous = 0;
+#endif
+                // All readers on this bank must finish their W1 columns
+                // before a short reader can use its bandwidth for W2.
+                const uint32_t sem = get_semaphore(6);
+                for (uint32_t i = 0; i < 3; ++i) {
+                    const uint32_t xy = get_arg_val<uint32_t>(9 + i);
+                    noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, sem), 1);
+                }
+                noc_async_atomic_barrier();
+                noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), 3);
+            }
+#endif
 #ifdef NEMO_GDP_INFLIGHT
             cb_reserve_back(cb, (held + 1) * chunk);
 #else

@@ -47,6 +47,7 @@ class GDP:
     head_waves = False
     rebalance = False
     single_depth = None
+    defer_w2 = False
     batch_rebalance = True
     batch_gather = 0
     tiled_readout = False
@@ -182,7 +183,7 @@ class Mixer(stream._BankStreamOp):
         return args
 
     def weight_reader(
-        self, workers, depth, panels=1, early=None, split=False, pace=False, rebalance=False, waves=False
+        self, workers, depth, panels=1, early=None, split=False, pace=False, rebalance=False, waves=False, defer=False
     ):
         """Share decode weights and bank-local reads across both decode and prefill."""
         up_tiles = 96 * self.cols
@@ -204,6 +205,8 @@ class Mixer(stream._BankStreamOp):
             assert panels == 1
             source = gdp.HERE / "projection" / "mixed_read.cpp"
             args = [up_tiles, down_tiles, chunk, depth, panels]
+        if defer:
+            assert rebalance and early is not None and not self.bfp8 and self.readers == 4
         if pace:
             low_cores = [
                 coords(
@@ -230,6 +233,10 @@ class Mixer(stream._BankStreamOp):
                 tail.append(96 * ((column + 3) % self.cols if aux else column))
                 if rebalance:
                     tail.append(96 * input_columns(bank, r, split, rebalance))
+                if defer:
+                    others = [peer for peer, b, s, _ in workers.assignments if b == bank and s != r]
+                    assert len(others) == 3
+                    tail.extend(coords(self.mesh_device, others))
                 if pace and high:
                     tail.extend(low_cores[bank])
             rt[c.x][c.y] = [base, bank, vc, *tail]
@@ -241,6 +248,7 @@ class Mixer(stream._BankStreamOp):
                 runtime_args=rt,
                 defines=([("NEMO_PROTECT_V", "1")] if self.protect_v else [])
                 + ([("NEMO_EARLY_GATE", "1")] if early is not None else [])
+                + ([("NEMO_DEFER_W2", "1")] if defer else [])
                 + ([("NEMO_REBALANCE", "1")] if rebalance else [])
                 + ([("NEMO_SPLIT_VALUE", "1")] if split else [])
                 + ([("NEMO_PACE_OUTPUT", "2" if split else "1")] if pace else [])
@@ -279,6 +287,7 @@ class Mixer(stream._BankStreamOp):
                 owner, column = divmod((h * 784 + 704) // 32, self.cols)
                 early[owner] = (column, xy)
         rebalance = self.rebalance and early is not None
+        defer = rebalance and not self.bfp8 and self.stage.defer_w2
         split = self.protect_v and early is not None and self.stage.split_values
         pace = self.protect_v and early is not None and self.stage.pace_output
         layout = (
@@ -339,7 +348,9 @@ class Mixer(stream._BankStreamOp):
 
         def build():
             cb = layout._cb
-            reader, wcbs = self.weight_reader(layout, depth, early=early, split=split, pace=pace, rebalance=rebalance)
+            reader, wcbs = self.weight_reader(
+                layout, depth, early=early, split=split, pace=pace, rebalance=rebalance, defer=defer
+            )
             cbs = [
                 cb(0, BF16, 64, 96, tiny=True),
                 *wcbs,
@@ -375,7 +386,7 @@ class Mixer(stream._BankStreamOp):
             sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, peers, 0) for i in (1, 2)]
             if early is not None:
                 sems.append(ttnn.SemaphoreDescriptor(5, ttnn.CoreType.WORKER, gate_cores, 0))
-            if pace:
+            if pace or defer:
                 sems.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, layout.cores, 0))
             return ttnn.ProgramDescriptor(
                 kernels=[reader, writer, compute, *kernels, *fragment], semaphores=sems + signals, cbs=cbs + extra + mem

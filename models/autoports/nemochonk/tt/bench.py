@@ -40,6 +40,8 @@ def run(mesh, args):
     batch = args.batch
     model = Model(mesh, ckpt, batch, size, cache_dir=args.cache)
     for kind, layer in zip(model.pattern, model.layers):
+        if kind != "E" and args.wide_retain is not None:
+            layer.wide.retain_mode = args.wide_retain
         if kind == "*":
             if args.schedule is not None:
                 layer.stage.batch_mode = args.schedule
@@ -49,6 +51,8 @@ def run(mesh, args):
             layer.stage.compact = args.compact
             if args.single_depth is not None:
                 layer.stage.single_depth = args.single_depth
+            if args.defer_w2:
+                layer.stage.defer_w2 = True
             if args.batch_rebalance:
                 layer.stage.batch_rebalance = True
             if args.gdp_gather is not None:
@@ -179,7 +183,7 @@ def run(mesh, args):
                         rt.sync()
                         assert torch.equal(read(tokens), expected), label
                         assert torch.equal(read(pos), end), label
-                    report_substeps(label, model.pattern, torch.stack(samples))
+                    report_substeps(label, model.pattern, torch.stack(samples), residual=batch == 1)
                 if args.legacy_tail and name == "feedback":
                     for _ in range(args.legacy_tail):
                         rt.replay(traces[0])
@@ -251,12 +255,22 @@ def substeps(timeline, layers):
     return torch.stack(times)
 
 
-def report_substeps(label, pattern, samples):
+def report_substeps(label, pattern, samples, *, residual=False):
     """Mean start-to-start intervals. Final layer ends on its reader's last event."""
     torch.save(samples, label + "_events.pt")
     times = samples.mean((0, 1))
     for key in "M*-E":
         rows = times[[i for i, k in enumerate(pattern) if k == key]]
+        if residual and key != "E":
+            # Marker 5 follows the residual pack. Last layer lacks a next launch.
+            interior = times[[i for i, k in enumerate(pattern[:-1]) if k == key]]
+            print(
+                label,
+                key,
+                "mean TP receipt to residual and residual to next program us",
+                round(float((rows[:, 5] - rows[:, 4]).mean()), 3),
+                round(float((interior[:, 0] - interior[:, 5]).mean()), 3),
+            )
         events = [0, 1, 4, 7]
         if key in "M*":
             events = [0, 1, 2, 3, 4, 7]
@@ -290,6 +304,8 @@ def main():
         choices=("dual", "owners", "owners_filter", "heads", "heads_filter", "heads_bins"),
         help="Override DSA query ownership",
     )
+    p.add_argument("--wide-retain", type=int, choices=(0, 1, 2), help="B1 residual update schedule")
+    p.add_argument("--defer-w2", action="store_true", help="Delay B1 GDP W2 reads until W1 completes per bank")
     p.add_argument("--single-depth", type=int, choices=range(3, 16), help="B1 GDP weight buffer depth")
     p.add_argument("--batch-rebalance", action="store_true", help="Read GDP replica columns once at B2–16")
     p.add_argument("--gdp-gather", type=int, choices=range(8), help="Batched GDP gather mode")
