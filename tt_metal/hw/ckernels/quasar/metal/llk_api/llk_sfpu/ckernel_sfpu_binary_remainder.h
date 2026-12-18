@@ -7,6 +7,7 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_div_int32_floor.h"
+#include "ckernel_trisc_common.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_rounding_ops.h"
@@ -147,8 +148,8 @@ sfpi_inline sfpi::vInt compute_unsigned_remainder_int32(const sfpi::vInt& a_sign
 // Remainder = a - floor(a / b) * b
 sfpi_inline void calculate_remainder_int32_body(
     const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
-    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr uint dst_tile_size_sfpi = 32;
+    // Dest tile stride in sfpi::dst_reg units, at the tile shape the last math init recorded
+    const uint dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
 
     // Read inputs
     sfpi::vInt a_signed = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
@@ -179,8 +180,8 @@ sfpi_inline void calculate_remainder_int32_body(
 // (there x < b, so the remainder is x).
 sfpi_inline void calculate_remainder_uint32_body(
     const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
-    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr uint dst_tile_size_sfpi = 32;
+    // Dest tile stride in sfpi::dst_reg units, at the tile shape the last math init recorded
+    const uint dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
 
     // Load raw 32-bit patterns (interpreted as unsigned)
     sfpi::vInt a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
@@ -285,8 +286,8 @@ sfpi_inline void calculate_remainder_uint32(
 template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
 inline void calculate_sfpu_binary_remainder(
     const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
-    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr uint dst_tile_size_sfpi = 32;
+    // Dest tile stride in sfpi::dst_reg units, at the tile shape the last math init recorded
+    const uint dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
         sfpi::vFloat in1 = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];

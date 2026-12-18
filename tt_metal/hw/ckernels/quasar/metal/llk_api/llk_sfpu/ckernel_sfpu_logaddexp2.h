@@ -6,6 +6,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_trisc_common.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_exp2.h"
@@ -45,7 +46,7 @@ namespace ckernel::sfpu {
 // not accurate enough here.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_sfpu_logaddexp2(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
-    constexpr uint dst_tile_size_sfpi = 32;
+    const uint dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
     // log2(e), the correctly rounded float32 nearest value.
     constexpr float LOG2_E = 1.442695041f;
     // The first two of exp2's fractional-part coefficients, loaded once for the whole loop, as

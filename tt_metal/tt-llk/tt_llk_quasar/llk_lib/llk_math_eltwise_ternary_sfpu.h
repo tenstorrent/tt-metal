@@ -46,7 +46,8 @@ inline void _llk_math_eltwise_ternary_sfpu_init_()
  *
  * A kernel that takes @c VectorMode for any other reason is treated as face-walking.
  *
- * @tparam TILE_SHAPE: Dest tile shape used when setting the tile-zero destination base.
+ * @tparam TILE_SHAPE: Dest tile shape that sizes a tile. The default, DstTileShape::Recorded, is the stride the last math
+ *         init recorded. The kernel must turn its indices into offsets with the same shape.
  * @tparam Callable: Callable type matching one of the two kernel contracts above.
  * @tparam Args: Any extra arguments forwarded verbatim to @p sfpu_func.
  *
@@ -55,11 +56,11 @@ inline void _llk_math_eltwise_ternary_sfpu_init_()
  * @param dst_index_in1: DEST tile index for the second input operand (e.g. true_val).
  * @param dst_index_in2: DEST tile index for the third input operand (e.g. false_val).
  * @param dst_index_out: DEST tile index that receives the result.
- * @param vector_mode: Faces to process: R (0-1), C (0,2), RC (all 4, default), or scalar (once).
+ * @param vector_mode: Faces to process, see @ref _llk_math_eltwise_sfpu_apply_vector_mode_ (RC is the default).
  *                     Forwarded to the kernel only when it is face-walking.
  * @param args: Extra arguments forwarded to @p sfpu_func after the tile indices (and @c VectorMode).
  */
-template <ckernel::trisc::DstTileShape TILE_SHAPE = ckernel::trisc::DstTileShape::Tile32x32, typename Callable, typename... Args>
+template <ckernel::trisc::DstTileShape TILE_SHAPE = ckernel::trisc::DstTileShape::Recorded, typename Callable, typename... Args>
 inline void _llk_math_eltwise_ternary_sfpu_params_(
     Callable&& sfpu_func,
     std::uint32_t dst_index_in0,
@@ -77,7 +78,7 @@ inline void _llk_math_eltwise_ternary_sfpu_params_(
     }
     else
     {
-        _llk_math_eltwise_sfpu_apply_vector_mode_(
+        _llk_math_eltwise_sfpu_apply_vector_mode_<TILE_SHAPE>(
             std::forward<Callable>(sfpu_func), vector_mode, dst_index_in0, dst_index_in1, dst_index_in2, dst_index_out, std::forward<Args>(args)...);
     }
     _llk_math_eltwise_sfpu_done_();

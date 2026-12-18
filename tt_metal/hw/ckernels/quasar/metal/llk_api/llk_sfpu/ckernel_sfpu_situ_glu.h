@@ -6,6 +6,7 @@
 
 #include <cstdint>
 
+#include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_softcap.h"
@@ -74,7 +75,7 @@ inline void calculate_situ_glu(const uint gate_tile_idx, const uint up_tile_idx,
     constexpr float inv_beta_gate = 1.0f / Config::beta_gate;
     constexpr float beta_up = Config::beta_up;
     constexpr float inv_beta_up = 1.0f / Config::beta_up;
-    constexpr uint dst_tile_size = 32;  // 32 rows per tile in SFPU addressing
+    const uint dst_tile_size = trisc::get_dest_tile_size_sfp_rows();
 
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat gate = sfpi::dst_reg[gate_tile_idx * dst_tile_size];

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 
+#include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
 
@@ -26,7 +27,7 @@ template <bool is_fp32_dest_acc_en, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_geglu_tanh(
     const std::uint32_t gate_tile_idx, const std::uint32_t up_tile_idx, const std::uint32_t out_tile_idx) {
     using namespace sfpi;
-    constexpr std::uint32_t dst_tile_size = 32;  // 32 rows per tile in SFPU addressing
+    const std::uint32_t dst_tile_size = trisc::get_dest_tile_size_sfp_rows();
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         vFloat gate_x = dst_reg[gate_tile_idx * dst_tile_size];

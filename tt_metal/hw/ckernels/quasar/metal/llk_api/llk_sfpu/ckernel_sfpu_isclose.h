@@ -6,6 +6,7 @@
 
 #include "ckernel_sfpu_binary_comp.h"
 #include "ckernel_sfpu_converter.h"
+#include "ckernel_trisc_common.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
@@ -30,7 +31,7 @@ inline void calculate_sfpu_isclose(
     const uint32_t dst_index_out,
     uint32_t rtol_bits,
     uint32_t atol_bits) {
-    constexpr uint32_t dst_tile_size_sfpi = 32;
+    const uint32_t dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
     // IEEE-754 abs(+inf). abs_bits == inf_bits -> +-Inf; abs_bits > inf_bits -> NaN
     // (NaN has exp == 0xFF and a non-zero mantissa, irrespective of sign or
     // quiet/signaling bit). One comparison classifies both special cases.

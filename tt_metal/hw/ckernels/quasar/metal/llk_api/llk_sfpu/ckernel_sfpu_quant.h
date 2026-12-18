@@ -360,7 +360,7 @@ template <
     QuantVariant OP,
     int ITERATIONS = SFPU_ITERATIONS,
     bool SIGN_MAGNITUDE_FORMAT = false,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32,
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded,
     DataFormat OUTPUT_FORMAT = DataFormat::Int32,
     bool INT8_INPUT = false>
 inline void quant_family(
@@ -378,7 +378,7 @@ inline void quant_family(
                                                           : p_sfpu::sfpmem::INT32;
     constexpr auto OUT_FORMAT = (OP == QuantVariant::Dequant) ? p_sfpu::sfpmem::FP32 : p_sfpu::sfpmem::INT32;
 
-    constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
+    const std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
     const std::uint32_t in0_offset = dst_index_in0 * tile_stride;
     const std::uint32_t in1_offset = dst_index_in1 * tile_stride;
     const std::uint32_t out_offset = dst_index_out * tile_stride;
@@ -486,7 +486,7 @@ template <
     bool APPROXIMATION_MODE /*unused*/,
     int ITERATIONS = SFPU_ITERATIONS,
     bool SIGN_MAGNITUDE_FORMAT = false,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded>
 inline void calculate_quant_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // UInt8 output records the same body length as Int32, so this one call serves both inits.
@@ -514,7 +514,7 @@ template <
     int ITERATIONS = SFPU_ITERATIONS,
     bool SIGN_MAGNITUDE_FORMAT = false,
     bool INT8_INPUT = false,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded>
 inline void calculate_requant_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     static_assert(
@@ -541,7 +541,7 @@ template <
     int ITERATIONS = SFPU_ITERATIONS,
     bool SIGN_MAGNITUDE_FORMAT = false,
     bool INT8_INPUT = false,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded>
 inline void calculate_dequant_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     quant_family<QuantVariant::Dequant, ITERATIONS, SIGN_MAGNITUDE_FORMAT, TILE_SHAPE, DataFormat::Int32, INT8_INPUT>(
@@ -563,7 +563,7 @@ inline void calculate_quant_int32_int8_pack(
         QuantVariant::Quant,
         ITERATIONS,
         false /*SIGN_MAGNITUDE_FORMAT*/,
-        trisc::DstTileShape::Tile32x32,
+        trisc::DstTileShape::Recorded,
         DataFormat::Int8>(dst_index_in0, dst_index_in1, dst_index_out);
 }
 
@@ -583,7 +583,7 @@ inline void calculate_requant_int32_int8_pack(
         QuantVariant::Requant,
         ITERATIONS,
         false /*SIGN_MAGNITUDE_FORMAT*/,
-        trisc::DstTileShape::Tile32x32,
+        trisc::DstTileShape::Recorded,
         DataFormat::Int8,
         INT8_INPUT>(dst_index_in0, dst_index_in1, dst_index_out);
 }

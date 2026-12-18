@@ -9,6 +9,7 @@
 #include "ckernel_sfpu_converter.h"
 #include "ckernel_sfpu_polyval.h"
 #include "ckernel_sfpu_exp.h"
+#include "ckernel_trisc_common.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -42,9 +43,8 @@ inline void calculate_logsigmoid(
     sfpi::vFloat d4 = LOGSIGMOID_D4;
     sfpi::vFloat d5 = LOGSIGMOID_D5;
 
+    const uint dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
     for (int d = 0; d < ITERATIONS; d++) {
-        constexpr uint dst_tile_size_sfpi = 32;
-
         // Read inputs from destination registers
         sfpi::vFloat x = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
         sfpi::vFloat exp_neg_x = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];

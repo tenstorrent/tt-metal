@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include "ckernel_trisc_common.h"
 #include "llk_defs.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_converter.h"
@@ -24,7 +25,7 @@ inline void calculate_addcmul(
         "Unsupported data format for calculate_addcmul(). Only Float32 and Float16_b (BFloat16) are allowed.");
     static_assert(ITERATIONS % 2 == 0, "calculate_addcmul() processes dest rows in interleaved pairs.");
 
-    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+    const std::uint32_t dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
     const sfpi::vFloat value_float = Converter::as_float(value);
 
     const std::uint32_t off_in0 = dst_index_in0 * dst_tile_size_sfpi;
