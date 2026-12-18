@@ -4,9 +4,6 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/tilize.h"
 #include "layout.hpp"
-#if defined(INK_MOE_PAIRED) && defined(INK_MOE_LOW_X)
-#include "residual.hpp"
-#endif
 
 #ifdef TRISC_PACK
 #include <riscv_vector.h>
@@ -72,20 +69,6 @@ inline void scatter_add(const volatile Plan* plan, const float* partial, float* 
 }
 #endif
 #endif
-#ifdef INK_MOE_PAIRED
-template <uint32_t Dest>
-inline void project_pair() {
-    DataflowBuffer weights(1);
-    for (uint32_t k = 0; k < 72; k += 8) {
-        weights.wait_front(8);
-        for (uint32_t j = 0; j < 8; ++j) {
-            matmul_block(0, 1, k + j, j, Dest, 0, 1, 1, 1);
-            matmul_block(0, 1, k + j + 72, j, Dest + 1, 0, 1, 1, 1);
-        }
-        weights.pop_front(8);
-    }
-}
-#endif
 }  // namespace ink::moe::prefill
 
 void kernel_main() {
@@ -129,28 +112,12 @@ void kernel_main() {
     result.reserve_back(terms * tiles);
     for (uint32_t wave = 0; wave < waves; ++wave) {
         tilize_rows<7>();
-#ifdef INK_MOE_PAIRED
-#ifdef INK_MOE_STAGED
-        tilize_rows<55>();
-#else
-        tilize_rows<7>();
-#endif
-        x.wait_front(144);
-#endif
         reconfig_data_format<SrcOrder::Reverse>(0, 1);
         matmul_block_init(0, 1);
         tile_regs_acquire();
-#ifdef INK_MOE_PAIRED
-        project_pair<0>();
-        project_pair<2>();
-#else
         project_into<0, 1, 8>(0);
         project_into<0, 1, 8>(1);
-#endif
-#if defined(INK_MOE_LOW_X) && defined(INK_MOE_PAIRED)
-        ink_full_residual_tile<false>(0);
-        ink_full_residual_tile<false>(2);
-#elif defined(INK_MOE_LOW_X)
+#if defined(INK_MOE_LOW_X)
         ink_residual_tile<false>(0);
         ink_residual_tile<false>(1);
 #endif
@@ -158,42 +125,19 @@ void kernel_main() {
         const auto gate_factor = factors.read_tile_value<uint32_t>(0, 2 * wave);
         binop_with_scalar_tile_init();
         mul_unary_tile(0, gate_factor);
-#if defined(INK_MOE_PAIRED) && defined(INK_MOE_LOW_X)
-        mul_unary_tile(2, gate_factor);
-#else
         mul_unary_tile(1, gate_factor);
-#ifdef INK_MOE_PAIRED
-        mul_unary_tile(2, gate_factor);
-        mul_unary_tile(3, gate_factor);
-#endif
-#endif
 #endif
         situ_glu_tile_init();
-#if defined(INK_MOE_PAIRED) && !defined(INK_MOE_LOW_X)
-        situ_glu_tile(0, 2, 0);
-        situ_glu_tile(1, 3, 1);
-        load_scalar_tile<45>(2);
-        load_scalar_tile<45>(3);
-        mul_binary_tile_init();
-        mul_binary_tile(0, 2, 0);
-        mul_binary_tile(1, 3, 1);
-#else
         situ_glu_tile(0, input_tiles, 0);
         load_scalar_tile<45>(2);
         mul_binary_tile_init();
         mul_binary_tile(0, 2, 0);
-#endif
 #ifdef INK_MOE_OUTER
         const auto down_factor = factors.read_tile_value<uint32_t>(0, 2 * wave + 1);
         binop_with_scalar_tile_init();
         mul_unary_tile(0, down_factor);
-#if defined(INK_MOE_PAIRED) && !defined(INK_MOE_LOW_X)
-        mul_unary_tile(1, down_factor);
 #endif
-#endif
-#if defined(INK_MOE_LOW_A) && defined(INK_MOE_PAIRED)
-        ink_full_residual_tile<true>(0);
-#elif defined(INK_MOE_LOW_A)
+#if defined(INK_MOE_LOW_A)
         ink_residual_tile<true>(0);
 #endif
         store_tiles<46, activation_tiles>();

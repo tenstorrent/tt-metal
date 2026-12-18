@@ -25,9 +25,6 @@ def program(
     spread=False,
     exchange="full",
     parallel=False,
-    pipeline=False,
-    paired=False,
-    staged=False,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -77,11 +74,6 @@ def program(
         sem_ids.append(5)
     if pair:
         sem_ids.extend((3, 4))
-    if pipeline:
-        if not pair:
-            raise ValueError("Overlapped broadcasts require gate/up reuse")
-        sem_ids.extend((0, 1))
-        flags.append(("INK_MOE_PIPELINE", "1"))
     times = records is not None and tuple(records.shape) == (blocks + 72, 32, 32)
     if times:
         flags.append(("INK_MOE_TIMES", "1"))
@@ -110,38 +102,6 @@ def program(
             gate_pages, down_pages = (144, 108) if blocks * (2 if low_a else 1) <= 16 else (96, 72)
         else:
             gate_pages, down_pages = (96, 90) if blocks <= 16 else (32, 72)
-    if staged:
-        if not paired or low_x is None or rows > 1024:
-            raise ValueError("Staging separate inputs requires at most 1024 two-term assignments")
-        flags.append(("INK_MOE_STAGED", "1"))
-    if paired:
-        if (low_a and low_x is None) or not (
-            dual
-            and share
-            and scaled
-            and exact
-            and reuse == "both"
-            and exchange == "columns"
-            and parallel
-            and not spread
-        ):
-            raise ValueError(
-                "Paired blocks require scaled high or two-term inputs, dual shared weights and column relays"
-            )
-        flags.append(("INK_MOE_PAIRED", "1"))
-        sem_ids.append(2)
-        gate_pages, down_pages = 48, 72
-        # These tiles have disjoint lifetimes. CB54 is the router input,
-        # CB0 the paired expert input and CB47 the paired activations.
-        inputs = ttnn.CBDescriptor(
-            total_size=144 * 2048,
-            core_ranges=cores,
-            format_descriptors=[
-                ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048) for i in (0, 47, 54)
-            ],
-        )
-    else:
-        inputs = buffer(cores, 0, ttnn.bfloat16, 72)
     return ttnn.ProgramDescriptor(
         kernels=[
             kernel(
@@ -170,28 +130,25 @@ def program(
             ),
         ],
         cbs=[
-            inputs,
+            buffer(cores, 0, ttnn.bfloat16, 72),
             buffer(cores, 1, ttnn.bfloat16, gate_pages),
             *(
                 [] if split or share else [buffer(cores, 6, ttnn.bfloat16, 72)]
             ),  # persistent 32-token row-major X stripe
-            *([buffer(cores, 55, ttnn.bfloat16, 72)] if staged else []),
             buffer(cores, 7, ttnn.bfloat16, 72),  # gathered 32 expert inputs
             buffer(cores, 16, ttnn.float32, blocks * (2 if low_a else 1)),
             buffer(cores, 42, ttnn.float32, 1),
             buffer(cores, 43, ttnn.float32, 1),
-            buffer(cores, 44, ttnn.float32, 16 if paired else 8),
-            buffer(cores, 45, ttnn.float32, 2 if paired else 1),
-            buffer(cores, 46, ttnn.bfloat16, 4 if paired else 2),
-            *([] if paired else [buffer(cores, 47, ttnn.bfloat16, 72)]),  # router records then activation tiles
+            buffer(cores, 44, ttnn.float32, 8),
+            buffer(cores, 45, ttnn.float32, 1),
+            buffer(cores, 46, ttnn.bfloat16, 2),
+            buffer(cores, 47, ttnn.bfloat16, 72),  # router records then activation tiles
             buffer(cores, 48, ttnn.bfloat16, down_pages),
             buffer(cores, 49, ttnn.float32, 1 if exact else 8),
             *([buffer(cores, 51, ttnn.float32, 1)] if exact else []),
             *([buffer(cores, 52, ttnn.float32, 1)] if scaled else []),
             *([buffer(cores, 53, ttnn.uint32, 1)] if times else []),
-            buffer(
-                cores, 50, ttnn.float32, 25 if staged else 49 if paired and not split else 42
-            ),  # expert assignments and valid counts
+            buffer(cores, 50, ttnn.float32, 42),  # expert assignments and valid counts
         ],
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in sem_ids],
     )

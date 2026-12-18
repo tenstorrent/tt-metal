@@ -13,11 +13,7 @@ inline void shared_pair(
     constexpr uint32_t chunk = 16;
     const uint32_t peers = last - first;
     const Noc noc;
-#ifdef INK_MOE_PIPELINE
-    Semaphore<> ready((wave & 1) ? 0 : 3), sent((wave & 1) ? 1 : 4);
-#else
     Semaphore<> ready(3), sent(4);
-#endif
     DataflowBuffer buf(1);
     for (uint32_t offset = 0; offset < 144; offset += chunk) {
         buf.reserve_back(chunk);
@@ -139,13 +135,7 @@ void kernel_main() {
 #ifdef INK_MOE_REUSE_PAIR
         // The previous activation barrier retires all previous column
         // groups before a new group can post to a reused semaphore.
-#ifdef INK_MOE_PIPELINE
-        // Consecutive waves use different semaphore pairs. Wait for the
-        // previous use of this pair before staging next-wave weights.
-        Semaphore<>(6).wait_min(1 + wave);
-#else
         Semaphore<>(6).wait_min(2 + wave);
-#endif
         uint32_t first = slot, last = slot;
         while (first > wave * 8 && plan->expert[first - 1] == expert) {
             --first;

@@ -39,9 +39,11 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 18:06 | Overlap next-wave broadcasts | 0.15 | 0.13 | 58a807007ef gives even and odd waves different semaphore pairs. Passed all eight cases but regressed 128-token S to 1.32–1.44 ms. |
 | 18:09 | Two 32-token groups | 0.20 | 0.14 | 9e1cfefca6b halved repeated gate/up loads but blocked on the second input tile. Exact in all cases, slower at 2048 with 6.48–6.59 ms. |
 | 18:12 | Second direct launcher | 0.15 | 0.14 | f101f252744 passed all 42 cases. The original fast=True choice remains available. |
-| 18:14 | Dual streams with low input | 0.16 | active | 68397bf4ca6 overlaps down weights with gate and up loads and distributes router choices for groups of 16 tokens. |
-| 18:17 | Full high and low tiles | 0.18 | active | 18bf2a02791 computes 32 input rows at a time, merging and splitting residuals in adjacent destination tiles. |
-| 18:19 | Stage low terms concurrently | 0.18 | active | e5b796d5f44 reclaims schedule storage on prompts up to 1024 tokens for an independent second input buffer. |
+| 18:14 | Dual streams with low input | 0.16 | 0.19 | 68397bf4ca6 overlaps down weights with gate and up loads and distributes router choices for groups of 16 tokens. |
+| 18:17 | Full high and low tiles | 0.18 | 0.14 | 18bf2a02791 computes 32 input rows at a time, merging and splitting residuals in adjacent destination tiles. |
+| 18:19 | Stage low terms concurrently | 0.18 | 0.12 | e5b796d5f44 reclaims schedule storage on prompts up to 1024 tokens for an independent second input buffer. |
+| 18:26 | Third direct launcher | 0.14 | active | 6eb81381f06 selects dual reads and distributed routing on X and XA through 1024 rows and retains the second setting on larger X and XA prompts. |
+| 18:28 | Remove unsuccessful experiments | 0.06 | 0.03 | Preserved the active preprocessed C++ across 60 file and macro combinations. Compared all 200 launcher descriptor configurations on the CPU and retained all accuracy assertions. |
 
 ### Device results on 8f3296e606b
 
@@ -138,3 +140,10 @@ The second setting fast=2 uses shared input and parallel assignment writes on lo
 | 2048 | 4.961–4.990 | 8.756–8.816 | 9.631–9.698 |
 
 The 2048-row S time at visit 0 dropped from 6.86 to 4.99 ms. Using the same CPU selected-set denominator as above, this is 18.6% of peak useful DRAM throughput. Visit 5 reaches 19.8%. The remaining gap includes repeating blocks for busy experts, row-local input broadcasts, activation exchanges and ordered FP32 accumulator gathering.
+
+
+### Two-term experiments
+
+On 68397bf4ca6 distributing top-eight selection and issuing down weights on the writer passed all 24 comparisons at 32, 64, 128, 256, 512 and 1024 rows. XA at 128 rows ran in 1.283 and 1.360 ms on visits 0 and 5. The router completed in 55 µs on visit 0, versus 245 µs with serial selection on each 32-row stripe.
+
+The paired full-tile attempts 18bf2a02791 and e5b796d5f44 both failed numerical comparison on all elements at 128 rows on visit 0. The former took 2.11 ms and the latter 1.92 ms, both slower than the passing two-term path. The second buffer reduced input wait from 43 to 20 µs per wave but did not restore accuracy. These experiments, the slower S variant on two tiles and the alternate semaphore pipeline were removed from the current code. The commit IDs above retain the investigation and its original assertions.
