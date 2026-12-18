@@ -1,4 +1,4 @@
-Current item: isolate full precision K and V convolution history | started 2026-12-18 19:40:36 UTC | next: check paired attention on 32K then time the new variants | latest B1 32768 DRAM utilization: 43.49% at 0e88ac4ee6e two-term KV
+Current item: measure Blackhole matmul error on identical BF16 operands | started 2026-12-18 19:44:28 UTC | next: identify dominant error after paired FP32 history and verify HTTP teacher replay | latest B1 32768 DRAM utilization: 43.49% at 0e88ac4ee6e two-term KV
 
 # Inkling 2 Mini on QB2
 
@@ -13,30 +13,31 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 19:30:37 UTC
+## Run cost at 2026-12-18 19:45:16 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$378.3552 API-equivalent · 707,606,818 tokens
+$405.4106 API-equivalent · 761,356,500 tokens
 
-4.1352 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+4.3793 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 699943003 | 694236431 | 0 | 1343642 | 701286645 | 377.0928 | 19.2508 |
+| gpt-6.3-astra | 753615200 | 747581366 | 0 | 1421127 | 755036327 | 404.1483 | 20.4705 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 706226869 | 700377724 | 0 | 1379949 | 707606818 | 378.3552 | 4.1352 |
+| Total (elapsed) | 759899066 | 753722659 | 0 | 1457434 | 761356500 | 405.4106 | 4.3793 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 269254892 | 266865130 | 0 | 499745 | 269754637 | 145.8539 | 4.1352 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 169731575 | 168357415 | 0 | 353696 | 170085271 | 92.4841 | 4.1285 |
+| main | 294064235 | 291582489 | 0 | 526038 | 294590273 | 157.5285 | 4.3793 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 180160753 | 178748900 | 0 | 365487 | 180526240 | 97.4139 | 4.3636 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 147112671 | 146016677 | 0 | 298745 | 147411416 | 79.1244 | 3.9133 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 156638329 | 155490488 | 0 | 313678 | 156952007 | 83.9260 | 4.1840 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 4.1049 |
-| Total (elapsed) | 706226869 | 700377724 | 0 | 1379949 | 707606818 | 378.3552 | 4.1352 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 8908018 | 8762280 | 0 | 24468 | 8932486 | 5.6495 | 0.2105 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 4.3642 |
+| Total (elapsed) | 759899066 | 753722659 | 0 | 1457434 | 761356500 | 405.4106 | 4.3793 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -138,8 +139,13 @@ $378.3552 API-equivalent · 707,606,818 tokens
 | implement server-side teacher forcing for recorded SWE turns | 8896205 | 8749975 | 0 | 25737 | 8921942 | 5.5046 | 0.0916 |
 | time cached suffixes with real expert unions | 2339485 | 2289738 | 0 | 7833 | 2347318 | 1.5335 | 0.0598 |
 | shard prefill residual and controller rows across four chips | 6216084 | 6164023 | 0 | 14457 | 6230541 | 3.3097 | 0.0843 |
-| reduce decode TP exchange latency with independent phase storage | 3213965 | 3192974 | 0 | 7316 | 3221281 | 1.4999 | 0.0368 |
-| Total (elapsed) | 706226869 | 700377724 | 0 | 1379949 | 707606818 | 378.3552 | 4.1352 |
+| reduce decode TP exchange latency with independent phase storage | 3213965 | 3192974 | 0 | 7316 | 3221281 | 1.4999 | 0.0369 |
+| check relative queries and SiTU on 32K continuation | 14898553 | 14770521 | 0 | 17228 | 14915781 | 7.6216 | 0.0746 |
+| combine distributed controller and SFPU attention in prefill | 7764025 | 7709424 | 0 | 13034 | 7777059 | 4.0419 | 0.0411 |
+| multicast distributed activation tiles within 24-worker groups | 15535272 | 15470951 | 0 | 19030 | 15554302 | 7.4641 | 0.0620 |
+| isolate full precision K and V convolution history | 14317014 | 14247511 | 0 | 23979 | 14340993 | 7.2142 | 0.0637 |
+| measure Blackhole matmul error on identical BF16 operands | 1157333 | 1146528 | 0 | 4214 | 1161547 | 0.7136 | 0.0027 |
+| Total (elapsed) | 759899066 | 753722659 | 0 | 1457434 | 761356500 | 405.4106 | 4.3793 |
 
 <!-- /measured-costs -->
 
@@ -1304,3 +1310,21 @@ ba360544e92 took 0.037 h through precommit for the integration. Estimate 0.10 h 
 At 0e88ac4ee6e paired first twelve visits cost 0.0162 device h. Short KL 0.008079 / 0.032887 / 96.93% top-1, first 128 0.019511 / 0.085102 / 91.41% and matched tail 0.004833 / 0.017960 / 98.39%. Mean KL improved relative to the unpaired relative+SiTU test, but p95 and top-1 regressed. B1 32768 took 13.2308 ms against 5.7539 ms (43.49%), 0.266 ms extra vs the estimated additional 0.152 ms DRAM floor. B16 took 63.1407 ms against 27.8153 ms (44.05%). At 128 positions, B1 and B16 took 12.0504 and 46.6395 ms.
 
 One remaining independent rounding site is the history of three raw K and V vectors. These values are later multiplied by learned convolution coefficients before the KV stored for attention is even computed. CPU simulation of removing this cast with the paired relative query gave 0.007112 / 0.028063 vs 0.006956 / 0.020669 with E6M9. First 128 p95 improved from 0.09392 to 0.06695. Test in conjunction with the other changes because early error can change expert selection. Estimate 0.30 h kernel and 0.08 h host integration. Per device add 12 × 128 × 2 × 9232 × 8 = 216.375 MiB of storage. Extra traffic for 48 visits at B1 is 147,456 bytes, 0.288 µs at peak before accounting for the larger CB allocations.
+
+### Precision and transfer checkpoints at 19:44 UTC
+
+At ba360544e92, 0.0309 device h, the paired first twelve visits, distributed rows, combined coefficients, streamed SFPU gates and wide cast and shift gave 0.1246 / 2.5357 / 22.3057 s at 128/4096/32768 (1.58 / 2.64 / 2.76% useful FPU). The teacher continuation matched the resumed suffix exactly. KL mean 0.020332, p95 0.068309, 94.72% agreement overall after 32K, and 0.055765 / 0.239046 / 89.84% in the first full bucket. The isolated history rounding contribution to visit 5 attention fell from 0.000275 to 0.0000016. Context with actual TT history still differed by 0.000208 on that visit and by 0.011617 at visit 11. The visit 0 output error rose to 0.005148 with three changed expert sets. Visit 47 output error 0.160436, changed expert sets 32.32%. Keep the paired-cache option experimental. At f6ec2744f07 and c2b3edeb509 both sides of the FP32 raw-ring experiment compiled. Host integration including queue ~0.034 h. Six CPU tests passed.
+
+At 4becb24b9b2 all 168 transport checks had zero maximum absolute difference after fresh inputs, trace timing and 12 changed-input replays per case. Device time 0.0053 h.
+
+| Rows | Two phases µs | Separate storage | Bursts | Both | Saving across 48 visits |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 20.831 | 20.064 | 19.631 | 19.125 | 81.9 µs |
+| 16 | 65.168 | 64.387 | 49.079 | 48.055 | 821.4 µs |
+| 32 | 117.114 | 115.610 | 82.855 | 82.017 | 1684.7 µs |
+
+At 6a4f0cc23a3 (0.0124 device h), multicast was exact in 40/40 cases. At visit 18, 2048-row front projection took 21.180 ms vs 12.183 ms replicated with the same controller options, worse than the original unicast distributed time even before adding faster gates. Visit 23 cost 21.318 vs 12.482 ms. At 128, 1.418 vs 0.904 ms on visit 18. Reject multicast. Every peer had to receive even unused columns and wait for all senders. The independent MLP at 2048 benefited from the gate changes, 1.681 vs 3.568 ms for replication. The combined decode test will include the 30/30 exact split-stripe cases from ac317cf13d6 which saved 45.84 µs median at B16, plus the two TP changes.
+
+### Matrix rounding sensitivity
+
+The first QKV projection probe found relative error 0.000158–0.000221 even when the FP32 reference multiplied the exact same BF16 operands. This is about 60 times the input error from two-term rounding. Estimate 0.09 h to isolate. Probe one active product, sparse and dense K reductions, and the real layer with the same sum in several orders, complementary partial sums and reduced input mantissas. Compare total error and the gain component. Splitting K across two independent accumulators costs one extra FP32 tile addition and at least one extra pack on a full tile. Retain a more expensive reduction only if it materially reduces error under actual activations.
