@@ -17,17 +17,18 @@
  * @brief Quasar hardware tile-counter flow control (WAIT_TILES, WAIT_FREE, PUSH_TILES, POP_TILES)
  *        and TRISC MMIO tile-counter access (`TILE_COUNTERS_BASE`).
  *
- * Quasar provides 32 hardware 16-bit tile counters (`counter<0>()..counter<31>()`, or
- * runtime-selected via `counter(id)`). Counters `0..15` also connect to the overlay channel;
- * `16..31` are local-only on the overlay channel. Circular-buffer / dataflow-buffer allocation and
- * multi-counter scheduling live above HAL.
+ * Quasar provides 32 hardware 16-bit tile counters, selected by index with `counter(id)`. Counters
+ * `0..15` also connect to the overlay channel; `16..31` are local-only on the overlay channel.
+ * Circular-buffer / dataflow-buffer allocation and multi-counter scheduling live above HAL. The
+ * index is a runtime value: the Metal runtime assigns counters to dataflow buffers and passes them
+ * to the kernel in L1, and each thread of a buffer may round-robin over several of them.
  *
  * @code
  * auto tc = hal::tiles::counter(tc_id);
  * tc.wait_tiles<hal::sync::StallTarget::Unpack>(num_tiles);
  * tc.pop<hal::tiles::UnpackerMask::Unpacker01>(num_tiles);
  * const std::uint16_t avail = tc.mmio().tiles_available();
- * constexpr hal::Operation op = hal::tiles::counter<0>().operation().wait_tiles<hal::sync::StallTarget::Unpack>(4u);
+ * const hal::Operation op = tc.operation().wait_tiles<hal::sync::StallTarget::Unpack>(4u);
  * @endcode
  *
  * @note Posted waits: @ref TileCounter::wait_tiles (WAIT_TILES) and @ref TileCounter::wait_free
@@ -143,17 +144,14 @@ constexpr bool is_valid(const UnpackerMask mask)
 {
     return hal::to_underlying(mask) <= hal::to_underlying(UnpackerMask::All);
 }
-
-constexpr TileCounter make_counter(std::uint32_t id);
 } // namespace detail
 
 /**
- * @brief Lightweight handle to one of Quasar's 32 hardware tile counters (`counter<0..31>()`).
+ * @brief Lightweight handle to one of Quasar's 32 hardware tile counters (`counter(0..31)`).
  *
- * Holds only a 32-bit counter index so runtime handles pass in one RISC-V register without
- * narrowing overhead, while compile-time handles (@ref C0 .. @ref C31) fold to immediate `TTI_*`
- * instructions. Use @ref operation for `constexpr` instruction encoding and @ref mmio for direct
- * RISC MMIO access at `TILE_COUNTERS_BASE`.
+ * Holds only a 32-bit counter index so a handle passes in one RISC-V register without narrowing
+ * overhead; a constant index still folds to immediate `TTI_*` instructions. Use @ref operation for
+ * `constexpr` instruction encoding and @ref mmio for direct RISC MMIO access at `TILE_COUNTERS_BASE`.
  */
 class TileCounter
 {
@@ -395,31 +393,14 @@ private:
 
     std::uint32_t id_;
 
-    friend constexpr TileCounter detail::make_counter(std::uint32_t id);
     friend constexpr TileCounter counter(std::uint32_t index);
 };
 
-namespace detail
-{
-constexpr TileCounter make_counter(const std::uint32_t id)
-{
-    return TileCounter {id};
-}
-} // namespace detail
-
-/** @brief Construct a checked @ref TileCounter handle from a runtime or compile-time index in `[0, 31]`. */
+/** @brief Construct a checked @ref TileCounter handle from an index in `[0, 31]`. */
 constexpr __attribute__((always_inline)) TileCounter counter(const std::uint32_t index)
 {
     hal::detail::require(index < COUNTER_COUNT, "Tile counter index must be in [0, 31]");
     return TileCounter {index};
-}
-
-/** @brief Construct a compile-time-checked @ref TileCounter handle `counter<0..31>()`. */
-template <std::uint32_t Index>
-inline constexpr __attribute__((always_inline)) TileCounter counter()
-{
-    static_assert(Index < COUNTER_COUNT, "Tile counter index must be in [0, 31]");
-    return detail::make_counter(Index);
 }
 
 } // namespace hal::tiles

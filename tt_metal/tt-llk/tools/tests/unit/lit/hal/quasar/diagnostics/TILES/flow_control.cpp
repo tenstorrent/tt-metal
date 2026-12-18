@@ -29,6 +29,7 @@
 //
 // Constexpr encoder rejection:
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/constexpr-wait-tiles-oob.cpp 2>&1 | FileCheck %s --check-prefix=CONSTEXPR_WAIT_TILES_OOB
+// RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/constexpr-counter-oob.cpp 2>&1 | FileCheck %s --check-prefix=CONSTEXPR_COUNTER_OOB
 
 // INVALID_WAIT_TILES_TARGET: error: static assertion failed: Quasar WAIT_TILES target mask must be non-zero and fit in nine bits (bit 4 valid only in StallTarget::All)
 // INVALID_WAIT_FREE_TARGET: error: static assertion failed: Quasar WAIT_FREE target mask must be non-zero and fit in nine bits (bit 4 valid only in StallTarget::All)
@@ -37,6 +38,8 @@
 // COMPILE_TIME_REQUIRE: error: call to '{{.*}}fail_compile_time{{.*}}' declared with attribute error: HAL requirement violated by a compile-time constant
 // CONSTEXPR_WAIT_TILES_OOB: in 'constexpr' expansion of 'hal::detail::require({{.*}}"WAIT_TILES num_tiles must fit in 10 bits (<= INSTRN_TILES_MAX)"{{.*}})'
 // CONSTEXPR_WAIT_TILES_OOB: error: '__builtin_trap()' is not a constant expression
+// CONSTEXPR_COUNTER_OOB: in 'constexpr' expansion of 'hal::detail::require({{.*}}"Tile counter index must be in [0, 31]"{{.*}})'
+// CONSTEXPR_COUNTER_OOB: error: '__builtin_trap()' is not a constant expression
 // clang-format on
 
 //--- positive.cpp
@@ -63,12 +66,12 @@ static_assert(tiles::INSTRN_TILES_MAX == 0x3ffu);
 static_assert(tiles::MMIO_TILES_MAX == 0xffffu);
 static_assert(tiles::MMIO_AVAIL_MAX == 0x7fffu);
 
-static_assert(tiles::counter(0u) == tiles::counter<0>());
-static_assert(tiles::counter(15u) == tiles::counter<15>());
-static_assert(tiles::counter(16u) == tiles::counter<16>());
-static_assert(tiles::counter(31u) == tiles::counter<31>());
-static_assert(tiles::counter<0>() != tiles::counter<1>());
-static_assert(tiles::counter<31>().id() == 31u);
+static_assert(tiles::counter(0u).id() == 0u);
+static_assert(tiles::counter(15u).id() == 15u);
+static_assert(tiles::counter(16u).id() == 16u);
+static_assert(tiles::counter(31u).id() == 31u);
+static_assert(tiles::counter(0u) == tiles::counter(0u));
+static_assert(tiles::counter(0u) != tiles::counter(1u));
 
 static_assert((tiles::PackerMask::Packer0 | tiles::PackerMask::Packer1) == tiles::PackerMask::All);
 static_assert((tiles::PackerMask::All & tiles::PackerMask::Packer1) == tiles::PackerMask::Packer1);
@@ -77,40 +80,40 @@ static_assert((tiles::UnpackerMask::Unpacker01 | tiles::UnpackerMask::Unpacker2)
 static_assert((tiles::UnpackerMask::All & tiles::UnpackerMask::Unpacker2) == tiles::UnpackerMask::Unpacker2);
 
 // WAIT_TILES (0xa9)
-static_assert(static_cast<std::uint32_t>(tiles::counter<0>().operation().wait_tiles<Target::Unpack>(0u)) == expected_word(0xa9u, 0x008u, 0u, 0u));
+static_assert(static_cast<std::uint32_t>(tiles::counter(0u).operation().wait_tiles<Target::Unpack>(0u)) == expected_word(0xa9u, 0x008u, 0u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(tiles::counter<15>().operation().wait_tiles < Target::Unpack | Target::Sync > (0x3ffu)) ==
+    static_cast<std::uint32_t>(tiles::counter(15u).operation().wait_tiles < Target::Unpack | Target::Sync > (0x3ffu)) ==
     expected_word(0xa9u, 0x00au, 0x3ffu, 15u));
-static_assert(static_cast<std::uint32_t>(tiles::counter<31>().operation().wait_tiles<Target::All>(1u)) == expected_word(0xa9u, 0x1ffu, 1u, 31u));
+static_assert(static_cast<std::uint32_t>(tiles::counter(31u).operation().wait_tiles<Target::All>(1u)) == expected_word(0xa9u, 0x1ffu, 1u, 31u));
 
 // WAIT_FREE (0xab)
-static_assert(static_cast<std::uint32_t>(tiles::counter<0>().operation().wait_free<Target::Pack>(0u)) == expected_word(0xabu, 0x004u, 0u, 0u));
+static_assert(static_cast<std::uint32_t>(tiles::counter(0u).operation().wait_free<Target::Pack>(0u)) == expected_word(0xabu, 0x004u, 0u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(tiles::counter<16>().operation().wait_free < Target::Pack | Target::Tdma > (0x3ffu)) ==
+    static_cast<std::uint32_t>(tiles::counter(16u).operation().wait_free < Target::Pack | Target::Tdma > (0x3ffu)) ==
     expected_word(0xabu, 0x005u, 0x3ffu, 16u));
-static_assert(static_cast<std::uint32_t>(tiles::counter<31>().operation().wait_free<Target::All>(7u)) == expected_word(0xabu, 0x1ffu, 7u, 31u));
+static_assert(static_cast<std::uint32_t>(tiles::counter(31u).operation().wait_free<Target::All>(7u)) == expected_word(0xabu, 0x1ffu, 7u, 31u));
 
 // PUSH_TILES (0x3d)
-static_assert(static_cast<std::uint32_t>(tiles::counter<0>().operation().push<tiles::PackerMask::None>(0u)) == expected_word(0x3du, 0x0u, 0u, 0u));
-static_assert(static_cast<std::uint32_t>(tiles::counter<5>().operation().push<tiles::PackerMask::Packer0>(4u)) == expected_word(0x3du, 0x1u, 4u, 5u));
-static_assert(static_cast<std::uint32_t>(tiles::counter<15>().operation().push<tiles::PackerMask::Packer1>(0x3ffu)) == expected_word(0x3du, 0x2u, 0x3ffu, 15u));
-static_assert(static_cast<std::uint32_t>(tiles::counter<31>().operation().push<tiles::PackerMask::All>(12u)) == expected_word(0x3du, 0x3u, 12u, 31u));
+static_assert(static_cast<std::uint32_t>(tiles::counter(0u).operation().push<tiles::PackerMask::None>(0u)) == expected_word(0x3du, 0x0u, 0u, 0u));
+static_assert(static_cast<std::uint32_t>(tiles::counter(5u).operation().push<tiles::PackerMask::Packer0>(4u)) == expected_word(0x3du, 0x1u, 4u, 5u));
+static_assert(static_cast<std::uint32_t>(tiles::counter(15u).operation().push<tiles::PackerMask::Packer1>(0x3ffu)) == expected_word(0x3du, 0x2u, 0x3ffu, 15u));
+static_assert(static_cast<std::uint32_t>(tiles::counter(31u).operation().push<tiles::PackerMask::All>(12u)) == expected_word(0x3du, 0x3u, 12u, 31u));
 
 // POP_TILES (0x3e)
-static_assert(static_cast<std::uint32_t>(tiles::counter<0>().operation().pop<tiles::UnpackerMask::None>(0u)) == expected_word(0x3eu, 0x0u, 0u, 0u));
-static_assert(static_cast<std::uint32_t>(tiles::counter<1>().operation().pop<tiles::UnpackerMask::Unpacker0>(2u)) == expected_word(0x3eu, 0x1u, 2u, 1u));
-static_assert(static_cast<std::uint32_t>(tiles::counter<2>().operation().pop<tiles::UnpackerMask::Unpacker1>(3u)) == expected_word(0x3eu, 0x2u, 3u, 2u));
-static_assert(static_cast<std::uint32_t>(tiles::counter<15>().operation().pop<tiles::UnpackerMask::Unpacker01>(4u)) == expected_word(0x3eu, 0x3u, 4u, 15u));
+static_assert(static_cast<std::uint32_t>(tiles::counter(0u).operation().pop<tiles::UnpackerMask::None>(0u)) == expected_word(0x3eu, 0x0u, 0u, 0u));
+static_assert(static_cast<std::uint32_t>(tiles::counter(1u).operation().pop<tiles::UnpackerMask::Unpacker0>(2u)) == expected_word(0x3eu, 0x1u, 2u, 1u));
+static_assert(static_cast<std::uint32_t>(tiles::counter(2u).operation().pop<tiles::UnpackerMask::Unpacker1>(3u)) == expected_word(0x3eu, 0x2u, 3u, 2u));
+static_assert(static_cast<std::uint32_t>(tiles::counter(15u).operation().pop<tiles::UnpackerMask::Unpacker01>(4u)) == expected_word(0x3eu, 0x3u, 4u, 15u));
 static_assert(
-    static_cast<std::uint32_t>(tiles::counter<16>().operation().pop<tiles::UnpackerMask::Unpacker2>(0x3ffu)) == expected_word(0x3eu, 0x4u, 0x3ffu, 16u));
-static_assert(static_cast<std::uint32_t>(tiles::counter<31>().operation().pop<tiles::UnpackerMask::All>(9u)) == expected_word(0x3eu, 0x7u, 9u, 31u));
+    static_cast<std::uint32_t>(tiles::counter(16u).operation().pop<tiles::UnpackerMask::Unpacker2>(0x3ffu)) == expected_word(0x3eu, 0x4u, 0x3ffu, 16u));
+static_assert(static_cast<std::uint32_t>(tiles::counter(31u).operation().pop<tiles::UnpackerMask::All>(9u)) == expected_word(0x3eu, 0x7u, 9u, 31u));
 
 //--- invalid-stall-zero.cpp
 #include "hal/tiles.h"
 
 void probe()
 {
-    hal::tiles::counter<0>().wait_tiles<static_cast<hal::sync::StallTarget>(0u)>(1u);
+    hal::tiles::counter(0u).wait_tiles<static_cast<hal::sync::StallTarget>(0u)>(1u);
 }
 
 //--- invalid-stall-bit4.cpp
@@ -118,7 +121,7 @@ void probe()
 
 void probe()
 {
-    hal::tiles::counter<0>().wait_free<static_cast<hal::sync::StallTarget>(1u << 4)>(1u);
+    hal::tiles::counter(0u).wait_free<static_cast<hal::sync::StallTarget>(1u << 4)>(1u);
 }
 
 //--- invalid-stall-wide.cpp
@@ -126,7 +129,7 @@ void probe()
 
 void probe()
 {
-    hal::tiles::counter<0>().wait_tiles<static_cast<hal::sync::StallTarget>(0x200u)>(1u);
+    hal::tiles::counter(0u).wait_tiles<static_cast<hal::sync::StallTarget>(0x200u)>(1u);
 }
 
 //--- forged-packer-mask.cpp
@@ -134,7 +137,7 @@ void probe()
 
 void probe()
 {
-    hal::tiles::counter<0>().push<static_cast<hal::tiles::PackerMask>(4u)>(1u);
+    hal::tiles::counter(0u).push<static_cast<hal::tiles::PackerMask>(4u)>(1u);
 }
 
 //--- forged-unpacker-mask.cpp
@@ -142,7 +145,7 @@ void probe()
 
 void probe()
 {
-    hal::tiles::counter<0>().pop<static_cast<hal::tiles::UnpackerMask>(8u)>(1u);
+    hal::tiles::counter(0u).pop<static_cast<hal::tiles::UnpackerMask>(8u)>(1u);
 }
 
 //--- counter-factory-oob.cpp
@@ -158,7 +161,7 @@ extern "C" hal::tiles::TileCounter probe()
 
 extern "C" void probe()
 {
-    hal::tiles::counter<0>().wait_tiles<hal::sync::StallTarget::Unpack>(0x400u);
+    hal::tiles::counter(0u).wait_tiles<hal::sync::StallTarget::Unpack>(0x400u);
 }
 
 //--- wait-free-oob.cpp
@@ -166,7 +169,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tiles::counter<0>().wait_free<hal::sync::StallTarget::Pack>(0x400u);
+    hal::tiles::counter(0u).wait_free<hal::sync::StallTarget::Pack>(0x400u);
 }
 
 //--- push-oob.cpp
@@ -174,7 +177,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tiles::counter<0>().push<hal::tiles::PackerMask::Packer0>(0x400u);
+    hal::tiles::counter(0u).push<hal::tiles::PackerMask::Packer0>(0x400u);
 }
 
 //--- pop-oob.cpp
@@ -182,7 +185,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tiles::counter<0>().pop<hal::tiles::UnpackerMask::Unpacker0>(0x400u);
+    hal::tiles::counter(0u).pop<hal::tiles::UnpackerMask::Unpacker0>(0x400u);
 }
 
 //--- mmio-capacity-oob.cpp
@@ -190,7 +193,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tiles::counter<0>().mmio().set_capacity(0x8000u);
+    hal::tiles::counter(0u).mmio().set_capacity(0x8000u);
 }
 
 //--- mmio-post-oob.cpp
@@ -198,7 +201,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tiles::counter<0>().mmio().post(0x10000u);
+    hal::tiles::counter(0u).mmio().post(0x10000u);
 }
 
 //--- mmio-ack-oob.cpp
@@ -206,7 +209,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tiles::counter<0>().mmio().ack(0x10000u);
+    hal::tiles::counter(0u).mmio().ack(0x10000u);
 }
 
 //--- mmio-wait-tiles-oob.cpp
@@ -214,7 +217,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tiles::counter<0>().mmio().wait_tiles(0x8000u);
+    hal::tiles::counter(0u).mmio().wait_tiles(0x8000u);
 }
 
 //--- mmio-wait-free-oob.cpp
@@ -222,10 +225,15 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tiles::counter<0>().mmio().wait_free(0x8000u);
+    hal::tiles::counter(0u).mmio().wait_free(0x8000u);
 }
 
 //--- constexpr-wait-tiles-oob.cpp
 #include "hal/tiles.h"
 
-constexpr auto bad = hal::tiles::counter<0>().operation().wait_tiles<hal::sync::StallTarget::Unpack>(0x400u);
+constexpr auto bad = hal::tiles::counter(0u).operation().wait_tiles<hal::sync::StallTarget::Unpack>(0x400u);
+
+//--- constexpr-counter-oob.cpp
+#include "hal/tiles.h"
+
+constexpr auto bad = hal::tiles::counter(32u);
