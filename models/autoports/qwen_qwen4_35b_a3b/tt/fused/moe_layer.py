@@ -25,6 +25,7 @@ EPS = 1e-6
 HC = list(range(64))
 LEAD = [8 * g + 2 for g in range(8)]  # group leaders: not expert cores (leader CBs + expert CBs do not fit L1)
 MHUB = 109  # HC-mix + all-reduce hub (10, 9)
+RED = list(range(99, 108))  # down-proj reducers (row 9, x 0..8): one per N tile of the HC down projection
 RHUB = 108  # MoE routing hub (9, 9)
 HCR = list(range(66))  # rectangle (0,0)-(10,5)
 XFR = list(range(99))  # rectangle (0,0)-(10,8): xm multicast (routers + experts + HC)
@@ -100,7 +101,7 @@ def layout(EXP, RT, EXPR, R, KB, NBLK):
         ("r", "bf16", 4, HCR + [MHUB]),
         ("h", "bf16", 8, HCR + [MHUB]),
         ("inj", "bf16", 4, HCR + [MHUB]),
-        ("hcst", "bf16", 12, HC + [MHUB]),
+        ("hcst", "bf16", 12, HCR + [MHUB] + RED),
         ("cst", "bf16", 33, EXPR + [RHUB]),
         ("W", "fp32", 9, EXPR + [RHUB]),
         ("rt", "bf16", 1, EXPR + [RHUB]),
@@ -137,10 +138,13 @@ def layout(EXP, RT, EXPR, R, KB, NBLK):
         ("tks", "bf16", 1, RT),
         # leaders, hubs
         ("ssr", "fp32", 8, LEAD + [MHUB]),
-        ("dpr", "fp32", 72, LEAD + [MHUB]),
+        ("dpr", "fp32", 72, LEAD),
         ("ssl", "fp32", 1, LEAD),
         ("dl", "fp32", 9, LEAD),
         ("hs", "fp32", 16, [MHUB]),
+        ("rdp", "fp32", 8, RED),
+        ("rh", "bf16", 4, RED),
+        ("rt1", "fp32", 1, RED),
         ("gg", "bf16", 64, [MHUB]),
         ("sel", "fp32", 1, [RHUB]),
         ("ws", "fp32", 1, [RHUB]),
@@ -228,6 +232,8 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
     for j in range(64):
         common += [noc(j).x, noc(j).y]
     assert len(common) == 50 + 128
+    for i in RED:
+        common += [noc(i).x, noc(i).y]
     inv_exp = {lin(*v): k for k, v in exp.items()}
     inv_rt = {lin(*v): k for k, v in router.items()}
     rt_args, tr_args = [], []
@@ -249,7 +255,7 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
         a = [i, lead.x, lead.y, p0[i] if i in HC else 0, ridx, b_, r_] + peers + hct
         assert len(a) == NPA
         rt_args.append((core(i), a))
-        tr_args.append((core(i), [ridx, r_]))
+        tr_args.append((core(i), [ridx, r_, i]))
     cfg = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
     )
@@ -264,6 +270,7 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
         UnifiedCompileTimeCoreDescriptor("is_router", crs([core(i) for i in RT]), 1, 0),
         UnifiedCompileTimeCoreDescriptor("is_hub", crs([core(RHUB)]), 1, 0),
         UnifiedCompileTimeCoreDescriptor("is_exp", crs([core(i) for i in EXP]), 1, 0),
+        UnifiedCompileTimeCoreDescriptor("is_red", crs([core(i) for i in RED]), 1, 0),
     ]
     mpd = ttnn.MeshProgramDescriptor()
     for col in range(2):
@@ -276,7 +283,7 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
             trisc_named_compile_time_args=named,
             ncrisc_common_runtime_args=common,
             brisc_common_runtime_args=common,
-            trisc_common_runtime_args=[f32_bits(EPS), R],
+            trisc_common_runtime_args=[f32_bits(EPS), R, B],
             trisc_compute_config=cfg,
             unified_compile_time_core_descriptors=role_d,
             per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(

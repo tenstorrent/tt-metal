@@ -173,6 +173,100 @@ ALWI void hc_up_gate() {
     cb_push_back(cb_bin, 1);
 }
 
+// Same as hc_up_gate; for B <= 16 the sigmoid runs on the top two faces only (rows 0..15; other rows unused).
+template <uint32_t cb_h, uint32_t cb_wu, uint32_t cb_g, uint32_t cb_xn, uint32_t cb_bin>
+ALWI void hc_up_gate_b(uint32_t B) {
+    cb_wait_front(cb_h, NT_H);
+    cb_wait_front(cb_wu, 4 * NT_H);
+    cb_reserve_back(cb_g, 4);
+    cfg_mm(cb_h, cb_wu, cb_g);
+    for (uint32_t s = 0; s < 4; s++) {
+        matmul_init(cb_h, cb_wu);
+        tile_regs_acquire();
+        for (uint32_t k = 0; k < NT_H; k++) {
+            matmul_tiles(cb_h, cb_wu, k, s * NT_H + k, 0);
+        }
+        sigmoid_tile_init();
+        if (B <= 16) {
+            sigmoid_tile<ckernel::VectorMode::R>(0);
+        } else {
+            sigmoid_tile(0);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, cb_g, s);
+        tile_regs_release();
+    }
+    cb_push_back(cb_g, 4);
+    cb_wait_front(cb_g, 4);
+    cb_reserve_back(cb_bin, 1);
+    cfg_bin(cb_g, cb_xn, cb_bin);
+    mul_init(cb_g, cb_xn, true);
+    tile_regs_acquire();
+    for (uint32_t s = 0; s < 4; s++) {
+        mul_tiles(cb_g, cb_xn, s, s, 0);  // acc_to_dest
+    }
+    binop_with_scalar_tile_init();
+    mul_unary_tile(0, 0x3e800000u);  // 0.25f
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_to(0, cb_bin, 0);
+    tile_regs_release();
+    cb_push_back(cb_bin, 1);
+}
+
+// Parallel down-proj reducer n (one of NT_D cores): d_n = sum of `nin` partial tiles of cb_in (fp32).
+// n < NT_H: h_n = silu(d_n / 4) -> cb_out[0] (bf16). n == NT_H: t = 2 sigmoid(d_n / 4); inj_s = t @ P_s -> cb_out[0..3]
+// (needs cb_cst = the 12 HC const tiles, and cb_tmp: one scratch tile).
+template <uint32_t cb_in, uint32_t cb_cst, uint32_t cb_tmp, uint32_t cb_out>
+ALWI void red_down(uint32_t n, uint32_t nin) {
+    cb_wait_front(cb_in, nin);
+    const bool inj = n == NT_H;
+    const uint32_t dst_cb = inj ? cb_tmp : cb_out;
+    cb_reserve_back(dst_cb, 1);
+    cfg_un(cb_in, dst_cb);
+    copy_init(cb_in);
+    tile_regs_acquire();
+    copy_tile(cb_in, 0, 0);
+    reconfig_data_format(cb_in, cb_in);
+    add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_in);
+    for (uint32_t i = 1; i < nin; i++) {
+        add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_in, i, 0);
+    }
+    binop_with_scalar_tile_init();
+    mul_unary_tile(0, 0x3e800000u);  // /4
+    if (!inj) {
+        silu_tile_init();
+        silu_tile(0);
+    } else {
+        sigmoid_tile_init();
+        sigmoid_tile(0);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, 0x40000000u);  // *2
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_to(0, dst_cb, 0);
+    tile_regs_release();
+    cb_push_back(dst_cb, 1);
+    if (inj) {
+        cb_wait_front(cb_tmp, 1);
+        cb_wait_front(cb_cst, 12);
+        cb_reserve_back(cb_out, 4);
+        cfg_mm(cb_tmp, cb_cst, cb_out);
+        matmul_init(cb_tmp, cb_cst);
+        for (uint32_t s = 0; s < 4; s++) {
+            tile_regs_acquire();
+            matmul_tiles(cb_tmp, cb_cst, 0, 4 /*P_0*/ + s, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_to(0, cb_out, s);
+            tile_regs_release();
+        }
+        cb_push_back(cb_out, 4);
+    }
+}
+
 // ---------------------------------------------------------------- hub compute
 // R = rsqrt(sum/2048 + eps) [cols 0..3]; r_s = R @ P_s -> cb_r[s]
 template <uint32_t cb_ssr, uint32_t cb_hs, uint32_t cb_cst, uint32_t cb_r>

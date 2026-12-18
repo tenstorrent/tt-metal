@@ -9,6 +9,7 @@ TICK_US = 1 / 1350.0
 HC = list(range(64))
 LEAD = [8 * g + 2 for g in range(8)]
 MHUB = 109
+RED = list(range(99, 108))
 NC, BR = 0, 1
 
 
@@ -32,6 +33,7 @@ def main(path):
             ("leaders ssl done (T5)", LEAD, BR, 105),
             ("hub ssr in (NC10)", [MHUB], NC, 10),
             ("hub norm done (T7)", [MHUB], BR, 107),
+            ("hub const mcast (NC15)", [MHUB], NC, 15),
             ("hub r mcast (BR10)", [MHUB], BR, 10),
             ("HC r in (NC11)", HC, NC, 11),
             ("HC normalize done (T2)", HC, BR, 102),
@@ -39,13 +41,16 @@ def main(path):
             ("HC dp sent (BR11)", HC, BR, 11),
             ("leaders dpr in (NC12)", LEAD, NC, 12),
             ("leaders dl done (T6)", LEAD, BR, 106),
-            ("hub dpr in (NC12)", [MHUB], NC, 12),
-            ("hub down/silu done (T8)", [MHUB], BR, 108),
-            ("hub h mcast (BR1)", [MHUB], BR, 1),
+            ("leaders dl sent (BR12)", LEAD, BR, 12),
+            ("reducers dp in (NC12)", RED, NC, 12),
+            ("reducers silu done (T8)", RED, BR, 108),
+            ("reducers h mcast (BR1)", RED, BR, 1),
             ("HC h in (NC13)", HC, NC, 13),
             ("HC up/gate done (T4)", HC, BR, 104),
             ("HC bin sent (BR1)", HC, BR, 1),
-            ("hub xm mcast (BR3)", [MHUB], BR, 3),
+            ("hub xm mcast NC half (NC16)", [MHUB], NC, 16),
+            ("hub xm mcast BR half (BR3)", [MHUB], BR, 3),
+            ("xm ready (NC20)", list(range(99)), NC, 20),
         ]
         print(f"chip{c}: stage (us from program start)       min     max")
         for n, cs, r, s in rows:
