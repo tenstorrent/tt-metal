@@ -44,8 +44,11 @@ from . import layout as L
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 REC = 192  # candidate record bytes (router_stage.hpp CAND_WORDS * 4)
 NSUB_MAX = 4  # sub-routers per token (router K-split; moe_router_role.cpp)
-# SFPU passes only over the rows an [R,32] operand occupies (moe_sfpu.h it_for); opt-in until verified on device
-SFPU_DEFINES = [("MOE_SFPU_ROWS", "1")] if os.environ.get("NEMO_MOE_SFPU_ROWS") == "1" else []
+# SFPU passes only over the rows an [R,32] operand occupies (moe_sfpu.h it_for). Default on after jobs moe_rows2
+# (eda7944: test_moe_ffn B=1 PASS 93.1 -> 89.4 us/program, test_moe_role B=1/2/4 routes exact) and moe_stepab (b404fa1:
+# test_decode_step B=1 and B=16 accuracy identical to the flag off; with the all-gather tail B=1 5.469 -> 5.309 ms/step,
+# B=16 20.92 / 20.94 ms, unchanged). NEMO_MOE_SFPU_ROWS=0 turns it off.
+SFPU_DEFINES = [("MOE_SFPU_ROWS", "1")] if os.environ.get("NEMO_MOE_SFPU_ROWS", "1") == "1" else []
 # Tail as ONE all-gather (B = 1 only): every chip multicasts its whole 24-tile partial; each RED core sums the TP
 # planes for all 24 tiles (3 SFPU passes over [8,32] views of the [1,32] tiles), takes the row sum of squares itself
 # and norms its slice: no reduce-scatter + stats all-gather (two fabric rounds -> one). Opt-in until verified.
