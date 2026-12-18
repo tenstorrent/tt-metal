@@ -62,6 +62,17 @@ def test_refusals(mesh_device, expect_error):
             api.swa_halo_attention(*case.args(), **wrong)
 
 
+def test_scale_refusals(mesh_device, expect_error):
+    """The source packs scale and its reciprocal as float32 before dispatch."""
+    case = golden.Case(mesh_device, seed=44, slot=0, start=0, end=5120)
+    for scale in (0.0, -0.0):
+        with expect_error(ZeroDivisionError, "division by zero"):
+            api.swa_halo_attention(*case.args(), scale=scale)
+    for scale in (1e39, -1e39, 1e-39, -1e-39):
+        with expect_error(OverflowError, "too large to pack"):
+            api.swa_halo_attention(*case.args(), scale=scale)
+
+
 def test_replay_changed_chunks(mesh_device):
     """Four checked replays change q, kv, slot, start and end without changing the input buffers."""
     regression.test_trace_replay_follows_staged_chunks(mesh_device)
