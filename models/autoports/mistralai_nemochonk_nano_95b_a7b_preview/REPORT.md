@@ -30,6 +30,12 @@ Run started 2026-12-18T02:20:57Z, budget 60 h. Spec: [run_spec.json](run_spec.js
 Total 31.46 GiB free at open; all 40 blocks + embedding + LM head loaded: 25.56 GiB/chip, 5.90 GiB left for KV,
 GDP state, traces and prefill workspace. Load time with warm disk caches: 191 s.
 
+## Whole-model prefill (ttnn-op path, 07:40Z, job model_prefill5)
+All 40 blocks on the 1x4 mesh, plain-text prompt (prose + start of a Python function), T=77: warm 0.11 s (first call
+36 s with kernel compiles). Repeat bit-identical; chunked [0,64)+[64,77) vs one-shot: same top-1, KL 2.0e-5.
+Greedy continuation by 1-token prefill steps: '        s = s + x\n    return s\n\nThis' (correct code). No fp32
+golden (denied, see log).
+
 ## Measured hardware facts (QB2, this host; tools/probe/RESULTS.md, stage READMEs)
 - AICLK 1350 MHz under mesh open and DRAM-streaming decode; ~950 MHz (900-1093) under full-grid compute-bound matmul
   -> prefill FPU floors use 0.95 GHz, decode 1.35 GHz.

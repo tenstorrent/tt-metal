@@ -12,6 +12,7 @@ Two traces: the model step (DecodeStep + position advance) and the sampler step 
 from __future__ import annotations
 
 import math
+import os
 import time
 from collections import Counter
 from contextlib import contextmanager
@@ -27,6 +28,7 @@ from . import ckpt
 from .model import NemoChonk
 
 VOCAB = ckpt.VOCAB
+INTERIM = os.environ.get("NEMOCHONK_INTERIM_DECODE") == "1"
 SAMPLE_ROWS = 32
 
 
@@ -70,6 +72,9 @@ class NemoGenerator:
         self.positions = self._dev(torch.full((max_batch,), -1, dtype=torch.int32), ttnn.int32)
         self.page_table_host = torch.zeros(max_batch, self.W, dtype=torch.int32)
         self.page_table = self._dev(self.page_table_host, ttnn.int32)
+        self.h_table = self.page_table_host
+        self.h_tokens = torch.zeros(max_batch, dtype=torch.int32)
+        self.h_pos = torch.full((max_batch,), -1, dtype=torch.int32)
         self.logits = ttnn.empty((1, 1, SAMPLE_ROWS, self.vshard), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                  device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         self.token_read_view = ttnn.get_device_tensors(self.tokens)[0]
@@ -114,9 +119,12 @@ class NemoGenerator:
     def allocate_caches(self, num_kv_blocks: int):
         self.release_traces()
         caches = self.model.allocate_caches(num_kv_blocks, self.block_size)
-        from .decode import DecodeStep  # fused block programs (tt/fused + stage roles)
+        if INTERIM:
+            self.step = None  # interim serving-path test vehicle: decode by 1-token prefill rows (not traced)
+        else:
+            from .decode import DecodeStep  # fused block programs (tt/fused + stage roles)
 
-        self.step = DecodeStep(self.mesh, self.model, caches, self.B, page_table_width=self.W)
+            self.step = DecodeStep(self.mesh, self.model, caches, self.B, page_table_width=self.W)
         return caches
 
     # ------------------------------------------------------------------ inputs
@@ -127,6 +135,7 @@ class NemoGenerator:
         if not torch.equal(padded, self.page_table_host):
             self._copy(padded, self.page_table, "page_table_refreshes")
             self.page_table_host = padded
+        self.h_table = self.page_table_host
 
     def refresh_inputs(self, tokens, positions, page_table=None):
         ids = torch.as_tensor(tokens, dtype=torch.int32).reshape(-1)
@@ -139,6 +148,7 @@ class NemoGenerator:
             raise ValueError("decode position outside the supported context")
         self._copy(v, self.tokens, "token_refreshes")
         self._copy(p, self.positions, "position_refreshes")
+        self.h_tokens, self.h_pos = v.flatten()[: self.B].clone(), p.clone()
         if page_table is not None:
             self.refresh_page_table(page_table)
 
@@ -209,7 +219,7 @@ class NemoGenerator:
         return tid
 
     def prepare_traces(self):
-        if self.model_trace is not None:
+        if INTERIM or self.model_trace is not None:
             return
         if self.step is None:
             raise RuntimeError("allocate_caches first")
@@ -239,7 +249,35 @@ class NemoGenerator:
                 ttnn.release_trace(self.mesh, tid)
                 setattr(self, name, None)
 
+    def decode_interim(self, *, sample: bool):
+        """Serving-path test vehicle only (NEMOCHONK_INTERIM_DECODE=1): each active row runs a 1-token prefill at its
+        position (ttnn-op path, ~0.13 s per row). Not the product decode; not traced."""
+        rows = {}
+        for i in range(self.B):
+            pos = int(self.h_pos[i])
+            if pos < 0:
+                continue
+            ids = torch.zeros(pos + 1, dtype=torch.int64)
+            ids[pos] = int(self.h_tokens[i])
+            rows[i] = self.model.prefill_row(ids, pos, i, self.h_table[i])
+        if rows:
+            self.model.logits_rows(rows, SAMPLE_ROWS, out=self.logits)
+        self.stats["decode_steps"] += 1
+        active = self.h_pos >= 0
+        self.h_pos = torch.where(active, self.h_pos + 1, self.h_pos)
+        self._copy(self.h_pos, self.positions, "interim_positions")
+        if sample:
+            self.sampler(self.logits, tt_out_tok=self.tokens)
+            ttnn.plus_one(self.sampler.seeds_tt_tensor)
+            self.h_tokens = self._read0(self.tokens).flatten()[: self.B].clone()
+            self.stats["device_sampled_steps"] += 1
+            return self.tokens
+        self.stats["host_sampled_steps"] += 1
+        return self.logits
+
     def decode(self, *, sample: bool):
+        if INTERIM:
+            return self.decode_interim(sample=sample)
         self.prepare_traces()
         ttnn.execute_trace(self.mesh, self.model_trace, cq_id=0, blocking=False)
         self.stats["decode_steps"] += 1
