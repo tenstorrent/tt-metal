@@ -32,6 +32,8 @@ inline void transform(Inputs& a, Output& result, unsigned i, unsigned worker, bo
         if (worker >= 12) {
             bf16_store(result.raw[i] + j, x);
             Vec conv = splat(0);
+            // Keep one lag live at a time. Unrolling spills the vector norm accumulator to the pack stack.
+#pragma GCC unroll 1
             for (unsigned lag = 0; lag < 4; ++lag) {
                 Vec c = bf16_load(a.scale[lag] + j);
                 if (full) {
