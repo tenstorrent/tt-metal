@@ -84,11 +84,47 @@ def exercise(net, cache, opts, fixture):
         assert torch.isfinite(v).all()
         return v
 
+    diagnostic = opts.layers if fixture == "agent_first" else root
+    gold = []
+    observed = []
+
+    def observe(visit, residual, out):
+        assert len(observed) == visit
+
+        def relative(tensor, name):
+            actual = ttnn.to_torch(ttnn.get_device_tensors(tensor)[0])[:n]
+            target = gold[visit][name]
+            assert torch.isfinite(actual).all() and actual.shape == target.shape
+            difference = actual - target
+            scale = target.norm(dim=1).clamp_min(1e-12)
+            gain = (target * difference).sum(1) / scale.square()
+            return torch.stack((difference.norm(dim=1) / scale, gain), dim=1)
+
+        observed.append(torch.cat((relative(residual, "residual"), relative(out, "output")), dim=1))
+
     try:
+        if diagnostic:
+            gold = [load(diagnostic / f"layer_{v:02d}.pt") for v in range(len(VISITS))]
         print("warm", fixture, flush=True)
         wide.update(ids.int(), 0, table)
-        wide.run(exact=True, project_last=False, records=records)
+        wide.run(exact=True, project_last=False, records=records, observe=observe if gold else None)
         expected = read_records(records, n).long().sort().values
+        if gold:
+            control = torch.stack([layer["router_ids"].long().sort().values for layer in gold])
+            changed = (expected != control).any(-1)
+            print("route drift", fixture, int(changed.sum()), changed.nonzero()[:5].tolist(), flush=True)
+            for v, err in enumerate(observed):
+                print(
+                    "layer error",
+                    fixture,
+                    v,
+                    int(changed[v].sum()),
+                    "ppm",
+                    [round(1e6 * float(x), 3) for x in err.median(0).values],
+                    "peak",
+                    round(float(err[:, 2].max()), 7),
+                    flush=True,
+                )
         logits = []
         for i in range(0, n, 32):
             k = min(32, n - i)
@@ -171,6 +207,7 @@ if __name__ == "__main__":
     for name in ("qkv", "route", "dense"):
         p.add_argument(f"--{name}-planes", type=int, default=1, choices=(1, 2, 4, 8))
     p.add_argument("--datasets", nargs="+", choices=("short", "agent_first"), default=["short", "agent_first"])
+    p.add_argument("--layers", type=Path, help="First SWE request layer records from tests.agent_drift")
     opts = p.parse_args()
     logging.basicConfig(level=logging.INFO)
     torch.set_num_threads(4)

@@ -1,4 +1,4 @@
-Current item: bound precision by visit on reasoning and SWE texts | started 2026-12-18 23:04:53 UTC | next: evaluate the short and long errors of the first accurate schedule | latest B1 32768 DRAM utilization: 51.03% repeated pages at e4d7090b4e7 with early release, 50.92% real text at a92f48f87c6
+Current item: test short FP32 expert sums and corrected activation tails | started 2026-12-18 23:08:21 UTC | next: attribute the traced 32K gap at the best measured precision | latest B1 32768 DRAM utilization: 51.03% repeated pages at e4d7090b4e7 with early release, 50.92% real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -25,7 +25,7 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
-[Device job ledger](DEVICE_RUNS.md) · 304 completed jobs through 2026-12-18 23:02:42 UTC. Total 6.8394 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 308 completed jobs through 2026-12-18 23:07:34 UTC. Total 6.9200 device hours.
 
 <!-- measured-costs -->
 
@@ -2438,3 +2438,14 @@ At 52eaec8459c (.0398 h device) the router partials alone left 4641 changed sets
 | 36 | 0 | 0.0000048 | 0.0000176 | 100.00 | 100.00 | 100.00 |
 | 42 | 0 | 0.0000048 | 0.0000172 | 100.00 | 100.00 | 100.00 |
 | 48 | 0 | 0.0000049 | 0.0000174 | 100.00 | 100.00 | 100.00 |
+
+### Independent branches after memory correction
+
+At b7f509c53d0 (.0363 h), both fixtures passed wide vs narrow on every logit and all 48 expert sets per token. All 16 separately writable branches also matched B1, including a nontrivial common prefix. Capture and warmup use the production trace allocation guard. Measured medians include vocabulary projection. Useful B1 DRAM floors count both terms of KV, the FP32 convolution history, and exclude multiply-read operands.
+
+| Fixture | Scored | Mean KL | p95 | Top-1 | Prompt length / padded | Prompt ms | Decode prefix | B1 ms / floor ms | B16 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Short | 553 | .00000409 | .00000828 | 100% | 579 / 608 | 1543.60 | 512 | 49.8291 / 5.0949 | 180.5520 |
+| SWE first | 1066 | .134326 | .402894 | 92.31% | 1066 / 1088 | 2460.44 | 1024 | 49.9323 / 5.1930 | 191.0545 |
+
+The projection fix helps ordinary reasoning and leaves the unstable SWE choices. Next reduce the 72 K tile expert inputs in groups of eight (W13) and nine (W2). Each merge costs a tile add and clear, up to 18 such pairs for W13 and eight for W2, vs 1728 main matrix tile products at one wave. Preserve 15 additional activation tail bits in transport. Include explicit first changed expert positions and measure per-visit errors and gain on the wide replay. Estimate .05 h implementation, .045 h device.
