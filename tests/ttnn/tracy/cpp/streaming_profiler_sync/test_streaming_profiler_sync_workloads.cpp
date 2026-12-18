@@ -31,19 +31,19 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/experimental/streaming_profiler.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/system_mesh.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <internal/mesh_device.hpp>
 #include <tt_stl/assert.hpp>
 
@@ -196,7 +196,7 @@ int run() {
     SetRuntimeArgs(program, kernel, core, {worker_l1.flag(), kRounds});
     distributed::MeshWorkload workload;
     workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
 
     // ReadFromDeviceL1 barriers every core on the chip first, which takes about 0.5 ms and would widen each window by
@@ -438,7 +438,7 @@ void run(distributed::MeshDevice& mesh, uint32_t runtime_id) {
     }
     clear_flags(worker_l1, flag_cores);
     distributed::MeshWorkload workload = make_multicast(mesh, worker_l1, runtime_id);
-    run_once(mesh.mesh_command_queue(), workload);
+    run_once(mesh.mesh_command_queue(0), workload);
     std::printf(
         "[multicast] %zux%zu Tensix cores x %u rounds (%u per NoC) on %zu chips\n",
         cores.grid_size().x,
@@ -669,7 +669,7 @@ Run run(distributed::MeshDevice& mesh_device, uint32_t runtime_id) {
     }
     const WorkerL1 worker_l1 = reserve_worker_l1(mesh_device);
     distributed::MeshWorkload workload = build_workload(mesh_device, worker_l1, result.pairs, chips, runtime_id);
-    distributed::MeshCommandQueue& cq = mesh_device.mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device.mesh_command_queue(0);
     const auto start = Clock::now();
     do {
         clear_flags(worker_l1, flag_cores);

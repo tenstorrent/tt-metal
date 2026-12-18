@@ -28,11 +28,15 @@ using fold_common::tile_native_fold_scratch_bytes;
 // logical channels; the kernel copies only the channels.
 bool is_fast_path_input(const Tensor& t);
 
-// Fresh shard-spec for specless sharded outputs, sized to the populated shard count (not the
-// full compute grid): H/W → num_cores_to_corerangeset over used cores; B → rectangular CoreRange.
+// Fresh shard-spec for specless sharded outputs, sized to the populated shard count over the
+// DRAM-bank grid for DRAM else the compute grid; H/W → num_cores_to_corerangeset, B → CoreRange.
 // Shared by compute_output_specs and derive_effective_override_memory_config.
 tt::tt_metal::ShardSpec synthesize_fold_output_shard_spec(
-    const Tensor& input_tensor, tt::tt_metal::TensorMemoryLayout layout, uint32_t rows, uint32_t cols);
+    const Tensor& input_tensor,
+    tt::tt_metal::TensorMemoryLayout layout,
+    uint32_t rows,
+    uint32_t cols,
+    tt::tt_metal::BufferType buffer_type);
 
 struct Fold {
     struct operation_attributes_t {

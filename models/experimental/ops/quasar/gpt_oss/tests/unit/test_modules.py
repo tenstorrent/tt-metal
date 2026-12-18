@@ -2,18 +2,23 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+import gc
+import os
+
 import pytest
 import torch
 from loguru import logger
 
 import ttnn
-from models.common.utility_functions import is_blackhole
+from models.common.utility_functions import is_blackhole, is_quasar
 from models.tt_transformers.tt.common import gather_cos_sin, precompute_freqs, rope_scaling_model_factory
 from models.tt_transformers.tt.load_checkpoints import convert_hf_qkv_to_meta_format
 from models.tt_transformers.tt.rope import RotarySetup
 
+from ...tt import prefetch
 from ...tt.layer import DecoderLayer
-from ...utils.general_utils import throughput_experts_supported_on_arch
+from ...utils import pcc_log
+from ...utils.general_utils import get_compute_grid_size, throughput_experts_supported_on_arch
 from ..test_factory import TestFactory, compare_tensors, parametrize_batch_seq, parametrize_mesh_with_fabric
 
 
@@ -673,9 +678,10 @@ def setup_decoder_layer(setup, reference_layer, local_batch_size, seq_len, layer
 @pytest.mark.parametrize(
     # We want to test the first two layers so we capture both sliding and global attention layers
     "layer_idx",
-    [0],
+    [0, 1],
     ids=[
         "layer_0",
+        "layer_1",
     ],
 )
 @pytest.mark.parametrize(
@@ -786,261 +792,268 @@ def test_decoder(
 
     # Create reference model
     reference_layer = setup_reference_layer(setup, layer_idx=layer_idx)
-    decoder_layer = setup_decoder_layer(
-        setup,
-        reference_layer,
-        local_batch_size,
-        seq_len,
-        layer_idx=layer_idx,
-        paged_attention_config=paged_attention_config,
-    )
-
-    # Create input
-    hidden_states = torch.randn(batch_size, seq_len, config.hidden_size)
-
-    # Create position IDs first
-    position_ids = torch.concat([torch.arange(seq_len, dtype=torch.long) for _ in range(batch_size)])
-
-    # Create attention mask like the working attention test
-    mask = torch.triu(torch.full((1, 1, seq_len, seq_len), -float("inf")), diagonal=1)
-    # Newer transformers expose layer type via ``config.layer_types[i]`` rather than
-    # a ``GptOssDecoderLayer.attention_type`` attribute. Probe both.
-    layer_attn_type = (
-        getattr(reference_layer, "attention_type", None)
-        or getattr(config, "layer_types", [None] * (layer_idx + 1))[layer_idx]
-    )
-    if layer_attn_type == "sliding_attention":
-        mask += torch.tril(torch.full((1, 1, seq_len, seq_len), -float("inf")), diagonal=-config.sliding_window)
-
-    # Handle decode mode for TT model like original
-    if seq_len == 1:  # decode
-        mask = None
-
-    # Create RoPE embeddings using Meta format (matching tt-transformers test)
-    max_seq_len = seq_len
-
-    # For TTNN: use precompute_freqs and gather_cos_sin to get cos/sin tensors
-    # TODO: To test longer sequences we will need to change this so we can apply rope scaling using Yarn implementation
-    # Newer GptOssConfig drops the top-level ``rope_theta`` attribute (it's now bundled
-    # in ``rope_parameters``); the class still exposes ``default_theta`` as the
-    # canonical base.
-    rope_theta = getattr(config, "rope_theta", None) or getattr(config, "default_theta", 150000.0)
-    cos_full, sin_full = precompute_freqs(
-        dim=config.head_dim,
-        end=max_seq_len * 2,
-        theta=rope_theta,
-        scale_factor=None,
-        orig_context_len=131072,
-    )
-
-    from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRotaryEmbedding
-
-    rope_embeddings_ref = GptOssRotaryEmbedding(config)
-    cos_hf_ref, sin_hf_ref = rope_embeddings_ref(hidden_states, position_ids.unsqueeze(1 if is_decode else 0))
-    position_embeddings_ref = (cos_hf_ref, sin_hf_ref)
-
-    # Create TTNN RoPE embeddings in Meta format using gather_cos_sin
-    cos_meta, sin_meta = gather_cos_sin(position_ids, cos_full, sin_full)
-    cos_meta = cos_meta.reshape(1, batch_size, seq_len, config.head_dim)
-    sin_meta = sin_meta.reshape(1, batch_size, seq_len, config.head_dim)
-
-    mesh_mapper = (
-        ttnn.ShardTensor2dMesh(dims=(-3, None), mesh_shape=setup["mesh_device"].shape, mesh_device=setup["mesh_device"])
-        if is_row_sharded
-        else None
-    )
-    tt_cos = ttnn.from_torch(
-        cos_meta, device=setup["mesh_device"], mesh_mapper=mesh_mapper, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16
-    )
-    tt_sin = ttnn.from_torch(
-        sin_meta, device=setup["mesh_device"], mesh_mapper=mesh_mapper, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16
-    )
-
-    # For decode mode, convert cos/sin to HEIGHT_SHARDED to match Q/K/V from nlp_create_qkv_heads_decode
-    if mode == "decode":
-        grid_size = ttnn.CoreCoord(8, 8)  # Safe limit: max 8 per dimension to avoid Galaxy hangs
-        batch_grid = ttnn.num_cores_to_corerangeset(local_batch_size, grid_size, row_wise=True)
-        mem_config = ttnn.create_sharded_memory_config(
-            shape=(ttnn.TILE_SIZE, config.head_dim),
-            core_grid=batch_grid,
-            strategy=ttnn.ShardStrategy.HEIGHT,
-            orientation=ttnn.ShardOrientation.ROW_MAJOR,
-            use_height_and_width_as_shard_shape=True,
-        )
-
-        tt_cos = ttnn.interleaved_to_sharded(tt_cos, mem_config)
-        tt_sin = ttnn.interleaved_to_sharded(tt_sin, mem_config)
-
-    # rope_mats is now [cos, sin] in Meta format
-    rope_mats = [tt_cos, tt_sin]
-
-    # Create position index for TTNN
-    mesh_mapper = (
-        ttnn.ShardTensor2dMesh(dims=(0, None), mesh_shape=setup["mesh_device"].shape, mesh_device=setup["mesh_device"])
-        if is_row_sharded
-        else None
-    )
-    tt_position_idx = ttnn.from_torch(
-        position_ids.squeeze(),
-        device=setup["mesh_device"],
-        mesh_mapper=mesh_mapper,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        dtype=ttnn.int32,
-    )
-
-    logger.info(f"Running tests: {test_modules} (paged={paged})")
-
-    # Helper to check if a module should be tested. Non-kv components only run on
-    # the unpaged variant (their behavior is independent of paged kv-cache state).
-    def should_test(module_name):
-        if paged and module_name not in KV_USING_MODULES:
-            return False
-        return run_all or module_name in modules_to_test
-
-    if should_test("router"):
-        # Only run router test in decode mode
-        if seq_len == 1:
-            logger.info("Testing TopK Router...")
-            run_topk_router_component(
-                setup["mesh_device"],
-                hidden_states.shape,
-                reference_layer,
-                decoder_layer,
-                is_decode=is_decode,
-                is_row_sharded=is_row_sharded,
-                pcc_threshold=pcc_thresholds["router"],
-            )
-        else:
-            logger.info("Router test only runs in decode mode (seq_len=1). Skipping...")
-
-    if should_test("fused_experts"):
-        if decoder_layer.mlp.use_throughput_experts and is_decode and is_row_sharded:
-            logger.info(f"Testing Fused Throughput Experts for mesh shape {tuple(mesh_device.shape)}...")
-            hidden_states_throughput_experts = hidden_states.reshape(1, 1, batch_size * seq_len, -1)
-            run_fused_throughput_experts_component(
-                setup["mesh_device"],
-                hidden_states_throughput_experts.shape,
-                config,
-                reference_layer,
-                decoder_layer,
-                is_row_sharded=is_row_sharded,
-            )
-        else:
-            logger.info("Fused experts test requires throughput experts + decode mode + row-sharded. Skipping...")
-
-    if should_test("experts"):
-        if decoder_layer.mlp.use_throughput_experts:
-            logger.info(f"Testing High Throughput Experts (EP=32) for mesh shape {mesh_shape}...")
-            ttnn.synchronize_device(setup["mesh_device"])
-            hidden_states_throughput_experts = hidden_states.reshape(1, 1, batch_size * seq_len, -1)
-            run_throughput_experts_component(
-                setup["mesh_device"],
-                hidden_states_throughput_experts.shape,
-                config,
-                reference_layer,
-                decoder_layer,
-                is_decode=is_decode,
-                is_row_sharded=is_row_sharded,
-                pcc_threshold=pcc_thresholds["experts"],
-            )
-        else:
-            logger.info(f"Testing Low Throughput Experts (EP=4) for mesh shape {tuple(mesh_device.shape)}...")
-            run_experts_component(
-                setup["mesh_device"],
-                hidden_states.shape,
-                config,
-                reference_layer,
-                decoder_layer,
-                is_decode=is_decode,
-                pcc_threshold=pcc_thresholds["experts"],
-            )
-
-    if should_test("attention"):
-        logger.info("Testing Attention (paged={})...", paged)
-        run_attention_component(
-            setup["mesh_device"],
-            hidden_states.shape,
-            mask,
-            position_embeddings_ref,
-            rope_mats,
-            tt_position_idx,
+    try:
+        decoder_layer = setup_decoder_layer(
+            setup,
             reference_layer,
-            decoder_layer,
-            is_decode=is_decode,
-            is_row_sharded=is_row_sharded,
-            pcc_threshold=pcc_thresholds["attention"],
-            page_table=page_table_tt,
+            local_batch_size,
+            seq_len,
+            layer_idx=layer_idx,
+            paged_attention_config=paged_attention_config,
         )
 
-    if should_test("rms_norm"):
-        logger.info("Testing RMS Norm...")
-        run_rms_norm_component(
-            setup["mesh_device"],
-            hidden_states.shape,
-            reference_layer,
-            decoder_layer,
-            is_decode=is_decode,
-            is_row_sharded=is_row_sharded,
-            pcc_threshold=pcc_thresholds["rms_norm"],
+        # Create input
+        hidden_states = torch.randn(batch_size, seq_len, config.hidden_size)
+
+        # Create position IDs first
+        position_ids = torch.concat([torch.arange(seq_len, dtype=torch.long) for _ in range(batch_size)])
+
+        # Create attention mask like the working attention test
+        mask = torch.triu(torch.full((1, 1, seq_len, seq_len), -float("inf")), diagonal=1)
+        # Newer transformers expose layer type via ``config.layer_types[i]`` rather than
+        # a ``GptOssDecoderLayer.attention_type`` attribute. Probe both.
+        layer_attn_type = (
+            getattr(reference_layer, "attention_type", None)
+            or getattr(config, "layer_types", [None] * (layer_idx + 1))[layer_idx]
+        )
+        if layer_attn_type == "sliding_attention":
+            mask += torch.tril(torch.full((1, 1, seq_len, seq_len), -float("inf")), diagonal=-config.sliding_window)
+
+        # Handle decode mode for TT model like original
+        if seq_len == 1:  # decode
+            mask = None
+
+        # Create RoPE embeddings using Meta format (matching tt-transformers test)
+        max_seq_len = seq_len
+
+        # For TTNN: use precompute_freqs and gather_cos_sin to get cos/sin tensors
+        # TODO: To test longer sequences we will need to change this so we can apply rope scaling using Yarn
+        # Newer GptOssConfig drops the top-level ``rope_theta`` attribute (it's now bundled
+        # in ``rope_parameters``); the class still exposes ``default_theta`` as the
+        # canonical base.
+        rope_theta = getattr(config, "rope_theta", None) or getattr(config, "default_theta", 150000.0)
+        cos_full, sin_full = precompute_freqs(
+            dim=config.head_dim,
+            end=max_seq_len * 2,
+            theta=rope_theta,
+            scale_factor=None,
+            orig_context_len=131072,
         )
 
-    if should_test("mlp"):
-        logger.info("Testing Full MLP Pipeline...")
-        run_full_mlp_pipeline(
-            setup["mesh_device"],
-            hidden_states.shape,
-            reference_layer,
-            decoder_layer,
-            is_decode=is_decode,
-            is_row_sharded=is_row_sharded,
-            pcc_threshold=pcc_thresholds["mlp"],
-        )
+        from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRotaryEmbedding
 
-    if should_test("decoder"):
-        logger.info("Testing Full Decoder Layer...")
-        # Create TTNN tensors for decoder layer test
-        if is_row_sharded:
-            mesh_mapper = ttnn.ShardTensor2dMesh(
-                dims=(-2, None), mesh_shape=setup["mesh_device"].shape, mesh_device=setup["mesh_device"]
+        rope_embeddings_ref = GptOssRotaryEmbedding(config)
+        cos_hf_ref, sin_hf_ref = rope_embeddings_ref(hidden_states, position_ids.unsqueeze(1 if is_decode else 0))
+        position_embeddings_ref = (cos_hf_ref, sin_hf_ref)
+
+        # Create TTNN RoPE embeddings in Meta format using gather_cos_sin
+        cos_meta, sin_meta = gather_cos_sin(position_ids, cos_full, sin_full)
+        cos_meta = cos_meta.reshape(1, batch_size, seq_len, config.head_dim)
+        sin_meta = sin_meta.reshape(1, batch_size, seq_len, config.head_dim)
+
+        mesh_mapper = (
+            ttnn.ShardTensor2dMesh(
+                dims=(-3, None), mesh_shape=setup["mesh_device"].shape, mesh_device=setup["mesh_device"]
             )
-        else:
-            mesh_mapper = None
-        tt_hidden_states = ttnn.from_torch(
-            hidden_states.reshape(1, 1, batch_size * seq_len, -1),
+            if is_row_sharded
+            else None
+        )
+        tt_cos = ttnn.from_torch(
+            cos_meta, device=setup["mesh_device"], mesh_mapper=mesh_mapper, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16
+        )
+        tt_sin = ttnn.from_torch(
+            sin_meta, device=setup["mesh_device"], mesh_mapper=mesh_mapper, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16
+        )
+
+        # For decode mode, convert cos/sin to HEIGHT_SHARDED to match Q/K/V from nlp_create_qkv_heads_decode
+        if mode == "decode":
+            grid_size = ttnn.CoreCoord(8, 8)  # Safe limit: max 8 per dimension to avoid Galaxy hangs
+            batch_grid = ttnn.num_cores_to_corerangeset(local_batch_size, grid_size, row_wise=True)
+            mem_config = ttnn.create_sharded_memory_config(
+                shape=(ttnn.TILE_SIZE, config.head_dim),
+                core_grid=batch_grid,
+                strategy=ttnn.ShardStrategy.HEIGHT,
+                orientation=ttnn.ShardOrientation.ROW_MAJOR,
+                use_height_and_width_as_shard_shape=True,
+            )
+
+            tt_cos = ttnn.interleaved_to_sharded(tt_cos, mem_config)
+            tt_sin = ttnn.interleaved_to_sharded(tt_sin, mem_config)
+
+        # rope_mats is now [cos, sin] in Meta format
+        rope_mats = [tt_cos, tt_sin]
+
+        # Create position index for TTNN
+        mesh_mapper = (
+            ttnn.ShardTensor2dMesh(
+                dims=(0, None), mesh_shape=setup["mesh_device"].shape, mesh_device=setup["mesh_device"]
+            )
+            if is_row_sharded
+            else None
+        )
+        tt_position_idx = ttnn.from_torch(
+            position_ids.squeeze(),
             device=setup["mesh_device"],
             mesh_mapper=mesh_mapper,
-            layout=ttnn.TILE_LAYOUT,
-            dtype=ttnn.bfloat8_b,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            dtype=ttnn.int32,
         )
 
-        # Test full decoder layer integration
-        with torch.no_grad():
-            reference_output = reference_layer(hidden_states, position_embeddings=position_embeddings_ref)
+        logger.info(f"Running tests: {test_modules} (paged={paged})")
 
-        tt_output = decoder_layer(
-            tt_hidden_states,
-            position_embeddings=rope_mats,
-            position_idx=tt_position_idx,
-            page_table=page_table_tt,
-            is_decode=is_decode,
-        )
+        # Helper to check if a module should be tested. Non-kv components only run on
+        # the unpaged variant (their behavior is independent of paged kv-cache state).
+        def should_test(module_name):
+            if paged and module_name not in KV_USING_MODULES:
+                return False
+            return run_all or module_name in modules_to_test
 
-        # Compare outputs
-        pcc_threshold = pcc_thresholds["decoder"]
-        mesh_composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=(-2, -1), mesh_shape=tuple(mesh_device.shape))
-        tt_output_torch = ttnn.to_torch(tt_output, mesh_composer=mesh_composer)[
-            ..., : batch_size * seq_len, : config.hidden_size
-        ]
-        passing, output = compare_tensors(
-            tt_output_torch.squeeze(), reference_output.squeeze(), mesh_device, pcc_threshold=pcc_threshold
-        )
-        if passing:
-            logger.info(f"Decoder Layer test passed. Output: {output}")
-        else:
-            assert passing, f"Decoder Layer test failed. Output: {output}"
+        if should_test("router"):
+            # Only run router test in decode mode
+            if seq_len == 1:
+                logger.info("Testing TopK Router...")
+                run_topk_router_component(
+                    setup["mesh_device"],
+                    hidden_states.shape,
+                    reference_layer,
+                    decoder_layer,
+                    is_decode=is_decode,
+                    is_row_sharded=is_row_sharded,
+                    pcc_threshold=pcc_thresholds["router"],
+                )
+            else:
+                logger.info("Router test only runs in decode mode (seq_len=1). Skipping...")
 
-    tested_modules = [m for m in modules_to_test if m != "router" or seq_len == 1]
-    logger.info(f"✓ Tests completed successfully: {', '.join(tested_modules)}")
+        if should_test("fused_experts"):
+            if decoder_layer.mlp.use_throughput_experts and is_decode and is_row_sharded:
+                logger.info(f"Testing Fused Throughput Experts for mesh shape {tuple(mesh_device.shape)}...")
+                hidden_states_throughput_experts = hidden_states.reshape(1, 1, batch_size * seq_len, -1)
+                run_fused_throughput_experts_component(
+                    setup["mesh_device"],
+                    hidden_states_throughput_experts.shape,
+                    config,
+                    reference_layer,
+                    decoder_layer,
+                    is_row_sharded=is_row_sharded,
+                )
+            else:
+                logger.info("Fused experts test requires throughput experts + decode mode + row-sharded. Skipping...")
+
+        if should_test("experts"):
+            if decoder_layer.mlp.use_throughput_experts:
+                logger.info(f"Testing High Throughput Experts (EP=32) for mesh shape {mesh_shape}...")
+                ttnn.synchronize_device(setup["mesh_device"])
+                hidden_states_throughput_experts = hidden_states.reshape(1, 1, batch_size * seq_len, -1)
+                run_throughput_experts_component(
+                    setup["mesh_device"],
+                    hidden_states_throughput_experts.shape,
+                    config,
+                    reference_layer,
+                    decoder_layer,
+                    is_decode=is_decode,
+                    is_row_sharded=is_row_sharded,
+                    pcc_threshold=pcc_thresholds["experts"],
+                )
+            else:
+                logger.info(f"Testing Low Throughput Experts (EP=4) for mesh shape {tuple(mesh_device.shape)}...")
+                run_experts_component(
+                    setup["mesh_device"],
+                    hidden_states.shape,
+                    config,
+                    reference_layer,
+                    decoder_layer,
+                    is_decode=is_decode,
+                    pcc_threshold=pcc_thresholds["experts"],
+                )
+
+        if should_test("attention"):
+            logger.info("Testing Attention (paged={})...", paged)
+            run_attention_component(
+                setup["mesh_device"],
+                hidden_states.shape,
+                mask,
+                position_embeddings_ref,
+                rope_mats,
+                tt_position_idx,
+                reference_layer,
+                decoder_layer,
+                is_decode=is_decode,
+                is_row_sharded=is_row_sharded,
+                pcc_threshold=pcc_thresholds["attention"],
+                page_table=page_table_tt,
+            )
+
+        if should_test("rms_norm"):
+            logger.info("Testing RMS Norm...")
+            run_rms_norm_component(
+                setup["mesh_device"],
+                hidden_states.shape,
+                reference_layer,
+                decoder_layer,
+                is_decode=is_decode,
+                is_row_sharded=is_row_sharded,
+                pcc_threshold=pcc_thresholds["rms_norm"],
+            )
+
+        if should_test("mlp"):
+            logger.info("Testing Full MLP Pipeline...")
+            run_full_mlp_pipeline(
+                setup["mesh_device"],
+                hidden_states.shape,
+                reference_layer,
+                decoder_layer,
+                is_decode=is_decode,
+                is_row_sharded=is_row_sharded,
+                pcc_threshold=pcc_thresholds["mlp"],
+            )
+
+        if should_test("decoder"):
+            logger.info("Testing Full Decoder Layer...")
+            # Create TTNN tensors for decoder layer test
+            if is_row_sharded:
+                mesh_mapper = ttnn.ShardTensor2dMesh(
+                    dims=(-2, None), mesh_shape=setup["mesh_device"].shape, mesh_device=setup["mesh_device"]
+                )
+            else:
+                mesh_mapper = None
+            tt_hidden_states = ttnn.from_torch(
+                hidden_states.reshape(1, 1, batch_size * seq_len, -1),
+                device=setup["mesh_device"],
+                mesh_mapper=mesh_mapper,
+                layout=ttnn.TILE_LAYOUT,
+                dtype=ttnn.bfloat8_b,
+            )
+
+            # Test full decoder layer integration
+            with torch.no_grad():
+                reference_output = reference_layer(hidden_states, position_embeddings=position_embeddings_ref)
+
+            tt_output = decoder_layer(
+                tt_hidden_states,
+                position_embeddings=rope_mats,
+                position_idx=tt_position_idx,
+                page_table=page_table_tt,
+                is_decode=is_decode,
+            )
+
+            # Compare outputs
+            pcc_threshold = pcc_thresholds["decoder"]
+            mesh_composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=(-2, -1), mesh_shape=tuple(mesh_device.shape))
+            tt_output_torch = ttnn.to_torch(tt_output, mesh_composer=mesh_composer)[
+                ..., : batch_size * seq_len, : config.hidden_size
+            ]
+            passing, output = compare_tensors(
+                tt_output_torch.squeeze(), reference_output.squeeze(), mesh_device, pcc_threshold=pcc_threshold
+            )
+            if passing:
+                logger.info(f"Decoder Layer test passed. Output: {output}")
+            else:
+                assert passing, f"Decoder Layer test failed. Output: {output}"
+
+        tested_modules = [m for m in modules_to_test if m != "router" or seq_len == 1]
+        logger.info(f"✓ Tests completed successfully: {', '.join(tested_modules)}")
+    finally:
+        prefetch.stop(mesh_device)
 
 
 def run_model_forward_test(
@@ -1109,7 +1122,11 @@ def run_model_forward_test(
     # Create position IDs
     position_ids = torch.arange(seq_len, dtype=torch.long).unsqueeze(0).expand(batch_size, -1)
 
-    # Run reference forward pass
+    # Run reference forward pass. With GPT_OSS_PCC_LOG=1, record the reference output of each step, so the
+    # device run logs the PCC of each step against it ([GOLDENPCC] lines).
+    golden_handles = []
+    if pcc_log.is_enabled():
+        golden, golden_handles = pcc_log.capture_golden_intermediates(reference_model)
     with torch.no_grad():
         reference_output = reference_model(
             input_ids=input_ids,
@@ -1118,6 +1135,10 @@ def run_model_forward_test(
             use_cache=False,
         )
         reference_logits = reference_output.logits  # [batch_size, seq_len, vocab_size]
+    for handle in golden_handles:
+        handle.remove()
+    if golden_handles:
+        pcc_log.set_golden_intermediates(golden)
 
     # Prepare inputs for TT model
     if is_decode:
@@ -1192,26 +1213,29 @@ def run_model_forward_test(
     "batch_size, seq_len, mode",
     [
         (1, 128, "prefill"),
+        (1, 1, "decode"),
         (128, 1, "decode"),
     ],
     ids=[
         "prefill_b1_s128",
+        "decode_b1_s1",
         "decode_b128_s1",
     ],
 )
 @pytest.mark.parametrize(
     "num_layers",
-    [1],
-    ids=["1_layer"],
+    [1, 2],
+    ids=["1_layer", "2_layers"],
 )
-def test_model(mesh_device, device_params, batch_size, seq_len, mode, num_layers, reset_seeds):
+@pytest.mark.parametrize("weights", ["random", "trained"])
+def test_model(mesh_device, device_params, batch_size, seq_len, mode, num_layers, weights, reset_seeds):
     """
     Test full model forward pass comparing TT implementation to HuggingFace reference.
 
     This test:
     1. Loads model config and overrides num_hidden_layers
     2. Creates both TT model and reference model with real weights
-    3. Runs prefill (batch=1, seq=128) or decode (batch=128, seq=1) forward pass
+    3. Runs prefill (batch=1, seq=128) or decode (batch=1, seq=1 / batch=128, seq=1) forward pass
     4. Compares outputs using PCC
 
     Args:
@@ -1221,6 +1245,8 @@ def test_model(mesh_device, device_params, batch_size, seq_len, mode, num_layers
         seq_len: Sequence length for the test
         mode: "prefill" or "decode"
         num_layers: Number of layers to use (overrides config.num_hidden_layers)
+        weights: "random" for random-init weights, "trained" for the first num_layers layers of the
+            checkpoint in HF_MODEL
         reset_seeds: Fixture to reset random seeds
     """
     from transformers.models.gpt_oss.modeling_gpt_oss import GptOssForCausalLM
@@ -1258,35 +1284,342 @@ def test_model(mesh_device, device_params, batch_size, seq_len, mode, num_layers
     mesh_shape = tuple(mesh_device.shape)
     mesh_config = MeshConfig(mesh_shape, decode=ModeConfig(tp=mesh_shape[1], ep=mesh_shape[0]))
 
-    # Build a small random-init reference. ``setup_test`` already pulled the
-    # HF config (a tiny JSON) so we have the correct architecture; we don't
-    # download or load any actual checkpoint. Accuracy testing against real
-    # weights lives in ``tests/accuracy/test_model.py`` — keep this unit test
-    # cheap so it can run anywhere the HF config resolves (offline or via
-    # cache).
+    # The "random" case builds a small random-init reference from the HF config that ``setup_test``
+    # already pulled (a tiny JSON), so it runs anywhere the HF config resolves (offline or via cache).
+    # The "trained" case loads the first num_layers layers of the checkpoint in HF_MODEL; the
+    # checkpoint's MXFP4 experts are dequantized on load. Token-level accuracy against the full
+    # trained model lives in ``tests/accuracy/test_model.py``.
     tensor_cache_path = None
-    reference_model_hf = GptOssForCausalLM(config)
+    if weights == "trained":
+        model_path = os.getenv("HF_MODEL")
+        if model_path is None:
+            pytest.skip("trained weights need HF_MODEL (a local gpt-oss checkpoint)")
+        reference_model_hf = GptOssForCausalLM.from_pretrained(
+            model_path, config=config, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True
+        ).float()
+    else:
+        reference_model_hf = GptOssForCausalLM(config)
     reference_model_hf.eval()
     state_dict_hf = reference_model_hf.state_dict()
     state_dict_meta = convert_hf_qkv_to_meta_format(state_dict_hf, config.head_dim)
 
     logger.info(f"Running {mode} test with batch_size={batch_size}, seq_len={seq_len}, num_layers={num_layers}")
 
-    # Run the forward test
-    passing, output = run_model_forward_test(
-        mesh_device=mesh_device,
-        config=config,
-        state_dict_meta=state_dict_meta,
-        reference_model=reference_model_hf,
-        mesh_config=mesh_config,
-        batch_size=batch_size,
-        seq_len=seq_len,
-        is_decode=is_decode,
-        pcc_threshold=0.95 if num_layers == 1 else 0.85,
-        tensor_cache_path=tensor_cache_path,
-    )
+    # Run the forward test. The golden outputs that it installs for GPT_OSS_PCC_LOG are removed afterwards, so
+    # that a later test in the same session does not compare against them.
+    try:
+        passing, output = run_model_forward_test(
+            mesh_device=mesh_device,
+            config=config,
+            state_dict_meta=state_dict_meta,
+            reference_model=reference_model_hf,
+            mesh_config=mesh_config,
+            batch_size=batch_size,
+            seq_len=seq_len,
+            is_decode=is_decode,
+            pcc_threshold=0.95 if num_layers == 1 else 0.85,
+            tensor_cache_path=tensor_cache_path,
+        )
+    finally:
+        pcc_log.set_golden_intermediates({})
+        prefetch.stop(mesh_device)
 
     if passing:
         logger.info(f"✓ Model {mode} test passed. PCC: {output}")
     else:
         assert passing, f"Model {mode} test failed. PCC: {output}"
+
+
+def _require_quasar_prefetcher(device):
+    if not is_quasar():
+        pytest.skip("Quasar prefetcher parity test requires Quasar")
+    if not (
+        hasattr(ttnn.experimental, "is_tensor_prefetcher_supported")
+        and ttnn.experimental.is_tensor_prefetcher_supported(device)
+    ):
+        pytest.skip("tensor prefetcher is not available on this device")
+    grid = get_compute_grid_size(device)
+    if grid.x < prefetch.NUM_PREFETCH_NODES and grid.y < prefetch.NUM_PREFETCH_NODES:
+        pytest.skip(f"prefetch needs {prefetch.NUM_PREFETCH_NODES} compute nodes; grid is {grid.x}x{grid.y}")
+
+
+def _verify_prefetch_parity(
+    prefetch_output: torch.Tensor,
+    baseline_output: torch.Tensor,
+    prefetch_router_indices: torch.Tensor | None = None,
+    baseline_router_indices: torch.Tensor | None = None,
+    pcc_threshold: float = 0.9998,
+    token_pcc_threshold: float = 0.9995,
+    whole_pcc_threshold: float = 0.999,
+    max_router_flip_frac: float = 0.05,
+) -> dict:
+    """Assert PREFETCH=1 matches PREFETCH=0 with zero NaN/Inf and strict parity on non-flipped tokens.
+
+    When router top-k indices are provided, tokens whose routed expert set matched between
+    PREFETCH=0 and PREFETCH=1 are checked strictly (every non-flipped token >= token_pcc_threshold
+    and combined non-flipped PCC >= pcc_threshold). At most ``max_router_flip_frac`` of tokens
+    (0 for single-token decode) may differ in routed experts due to BF16 tie-boundary rounding,
+    and the whole-tensor output must still satisfy ``whole_pcc_threshold``.
+    """
+    assert prefetch_output.shape == baseline_output.shape, (
+        f"Shape mismatch between PREFETCH=1 {tuple(prefetch_output.shape)} "
+        f"and PREFETCH=0 {tuple(baseline_output.shape)}"
+    )
+    pref_flat = prefetch_output.float().reshape(-1)
+    base_flat = baseline_output.float().reshape(-1)
+    pref_nan = int(torch.isnan(pref_flat).sum())
+    pref_inf = int(torch.isinf(pref_flat).sum())
+    base_nan = int(torch.isnan(base_flat).sum())
+    base_inf = int(torch.isinf(base_flat).sum())
+    assert pref_nan == 0 and pref_inf == 0, f"Non-finite values in PREFETCH=1 output: nan={pref_nan}, inf={pref_inf}"
+    assert base_nan == 0 and base_inf == 0, f"Non-finite values in PREFETCH=0 output: nan={base_nan}, inf={base_inf}"
+
+    whole_pcc, finite_frac = pcc_log._pcc(prefetch_output, baseline_output)
+    assert finite_frac == 1.0, f"Expected finite_frac == 1.0, got {finite_frac:.6f}"
+
+    pref_2d = prefetch_output.float().reshape(-1, prefetch_output.shape[-1])
+    base_2d = baseline_output.float().reshape(-1, baseline_output.shape[-1])
+    num_tokens = pref_2d.shape[0]
+
+    flipped_tokens = []
+    if prefetch_router_indices is not None and baseline_router_indices is not None:
+        assert prefetch_router_indices.shape == baseline_router_indices.shape, (
+            f"Router index shape mismatch: PREFETCH=1 {tuple(prefetch_router_indices.shape)} "
+            f"vs PREFETCH=0 {tuple(baseline_router_indices.shape)}"
+        )
+        pref_sorted = torch.sort(prefetch_router_indices.reshape(num_tokens, -1), dim=-1).values
+        base_sorted = torch.sort(baseline_router_indices.reshape(num_tokens, -1), dim=-1).values
+        same_route = (pref_sorted == base_sorted).all(dim=-1)
+        flipped_tokens = [i for i in range(num_tokens) if not bool(same_route[i])]
+        max_flips = int(num_tokens * max_router_flip_frac)
+        assert len(flipped_tokens) <= max_flips, (
+            f"Too many MoE router flips between PREFETCH=1 and PREFETCH=0: "
+            f"{len(flipped_tokens)}/{num_tokens} tokens flipped (max allowed {max_flips}): {flipped_tokens}"
+        )
+        non_flipped_indices = [i for i in range(num_tokens) if bool(same_route[i])]
+    else:
+        non_flipped_indices = list(range(num_tokens))
+
+    assert non_flipped_indices, "No non-flipped tokens available to verify prefetcher parity"
+
+    non_flipped_token_pccs = []
+    for tok_idx in non_flipped_indices:
+        tok_pcc, tok_finite = pcc_log._pcc(pref_2d[tok_idx : tok_idx + 1], base_2d[tok_idx : tok_idx + 1])
+        assert tok_finite == 1.0, f"Non-finite values at token {tok_idx}: finite_frac={tok_finite:.6f}"
+        non_flipped_token_pccs.append((tok_idx, tok_pcc))
+
+    worst_tok_idx, min_non_flipped_pcc = min(non_flipped_token_pccs, key=lambda item: item[1])
+    assert min_non_flipped_pcc >= token_pcc_threshold, (
+        f"Non-flipped token {worst_tok_idx} failed strict prefetcher parity: "
+        f"PCC={min_non_flipped_pcc:.6f} < {token_pcc_threshold} (flipped_tokens={flipped_tokens})"
+    )
+
+    if len(non_flipped_indices) == num_tokens:
+        non_flipped_pcc = whole_pcc
+    else:
+        non_flipped_pcc, _ = pcc_log._pcc(pref_2d[non_flipped_indices], base_2d[non_flipped_indices])
+
+    assert non_flipped_pcc >= pcc_threshold, (
+        f"PREFETCH=1 vs PREFETCH=0 non-flipped parity failed: "
+        f"PCC={non_flipped_pcc:.6f} < {pcc_threshold} (flipped_tokens={flipped_tokens})"
+    )
+
+    effective_whole_bar = pcc_threshold if num_tokens == 1 else whole_pcc_threshold
+    assert whole_pcc >= effective_whole_bar, (
+        f"PREFETCH=1 vs PREFETCH=0 whole-tensor parity failed: "
+        f"PCC={whole_pcc:.6f} < {effective_whole_bar} (flipped_tokens={flipped_tokens})"
+    )
+
+    return {
+        "whole_pcc": whole_pcc,
+        "non_flipped_pcc": non_flipped_pcc,
+        "min_non_flipped_pcc": min_non_flipped_pcc,
+        "flipped_tokens": flipped_tokens,
+    }
+
+
+def _run_single_device_decoder_pass(
+    setup,
+    reference_layer,
+    hidden_states,
+    cos_meta,
+    sin_meta,
+    position_ids,
+    layer_idx,
+    is_decode,
+    enable_prefetch,
+    monkeypatch,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run one single-device DecoderLayer forward pass with prefetch switches either on or off."""
+    mesh_device = setup["mesh_device"]
+    config = setup["config"]
+    batch_size, seq_len, hidden_size = hidden_states.shape
+    num_tokens = batch_size * seq_len
+    flag = "1" if enable_prefetch else "0"
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", flag)
+    monkeypatch.setenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", flag)
+
+    if pcc_log.is_enabled():
+        pcc_log.reset_op_log()
+
+    decoder_layer = None
+    orig_router = None
+    tt_output = None
+    try:
+        decoder_layer = setup_decoder_layer(
+            setup,
+            reference_layer,
+            local_batch_size=batch_size,
+            seq_len=seq_len,
+            layer_idx=layer_idx,
+            paged_attention_config=None,
+        )
+        orig_router = decoder_layer.mlp.router
+        captured_router_indices = []
+
+        def _capturing_router(router_hidden_states, use_throughput_experts):
+            expert_indices, expert_weights = orig_router(router_hidden_states, use_throughput_experts)
+            idx_torch = ttnn.to_torch(
+                expert_indices,
+                mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(0, 1), mesh_shape=tuple(mesh_device.shape)),
+            )
+            idx_torch = idx_torch.reshape(-1, idx_torch.shape[-1])[:num_tokens, : config.num_experts_per_tok]
+            captured_router_indices.append(idx_torch.to(torch.long).clone())
+            return expert_indices, expert_weights
+
+        decoder_layer.mlp.router = _capturing_router
+
+        tt_cos = ttnn.from_torch(cos_meta, device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+        tt_sin = ttnn.from_torch(sin_meta, device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+        if is_decode:
+            batch_grid = ttnn.num_cores_to_corerangeset(batch_size, ttnn.CoreCoord(8, 8), row_wise=True)
+            mem_config = ttnn.create_sharded_memory_config(
+                shape=(ttnn.TILE_SIZE, config.head_dim),
+                core_grid=batch_grid,
+                strategy=ttnn.ShardStrategy.HEIGHT,
+                orientation=ttnn.ShardOrientation.ROW_MAJOR,
+                use_height_and_width_as_shard_shape=True,
+            )
+            tt_cos = ttnn.interleaved_to_sharded(tt_cos, mem_config)
+            tt_sin = ttnn.interleaved_to_sharded(tt_sin, mem_config)
+        rope_mats = [tt_cos, tt_sin]
+        tt_position_idx = ttnn.from_torch(
+            position_ids.squeeze(),
+            device=mesh_device,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            dtype=ttnn.int32,
+        )
+        tt_hidden_states = ttnn.from_torch(
+            hidden_states.reshape(1, 1, num_tokens, -1),
+            device=mesh_device,
+            layout=ttnn.TILE_LAYOUT,
+            dtype=ttnn.bfloat8_b,
+        )
+        tt_output = decoder_layer(
+            tt_hidden_states,
+            position_embeddings=rope_mats,
+            position_idx=tt_position_idx,
+            page_table=None,
+            is_decode=is_decode,
+        )
+        assert len(captured_router_indices) == 1, f"Expected 1 router call, got {len(captured_router_indices)}"
+        if enable_prefetch:
+            session = prefetch._sessions.get(id(mesh_device))
+            assert (
+                session is not None and session.started and session.pipes is not None
+            ), "Expected tensor prefetcher session and pipes to be active during PREFETCH=1 pass"
+        mesh_composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=(-2, -1), mesh_shape=tuple(mesh_device.shape))
+        output_torch = ttnn.to_torch(tt_output, mesh_composer=mesh_composer)[..., :num_tokens, :hidden_size].float()
+        return output_torch.reshape(batch_size, seq_len, hidden_size).clone(), captured_router_indices[0]
+    finally:
+        if decoder_layer is not None and orig_router is not None:
+            decoder_layer.mlp.router = orig_router
+        if tt_output is not None and tt_output.is_allocated():
+            tt_output.deallocate(True)
+        prefetch.stop(mesh_device)
+        del decoder_layer
+        gc.collect()
+        ttnn.synchronize_device(mesh_device)
+
+
+@pytest.mark.skipif(not is_quasar(), reason="Quasar prefetcher parity test requires Quasar")
+@parametrize_mesh_with_fabric([(1, 1)])
+@parametrize_batch_seq(
+    [
+        (1, 1),
+        (1, 128),
+    ],
+    ids=[
+        "decode_b1_s1",
+        "prefill_b1_s128",
+    ],
+)
+@pytest.mark.parametrize(
+    "layer_idx",
+    [0, 1],
+    ids=["layer_0", "layer_1"],
+)
+def test_decoder_prefetch_parity(mesh_device, device_params, batch_size, seq_len, layer_idx, monkeypatch, reset_seeds):
+    """Verify PREFETCH=1 matches PREFETCH=0 on a Quasar DecoderLayer with router-aware per-token parity."""
+    _require_quasar_prefetcher(mesh_device)
+
+    is_decode = seq_len == 1
+    setup = TestFactory.setup_test(mesh_device, use_real_weights=False)
+    config = setup["config"]
+    config._attn_implementation = "eager"
+    config._experts_implementation = "eager"
+
+    reference_layer = setup_reference_layer(setup, layer_idx=layer_idx)
+    hidden_states = torch.randn(batch_size, seq_len, config.hidden_size)
+    position_ids = torch.concat([torch.arange(seq_len, dtype=torch.long) for _ in range(batch_size)])
+
+    rope_theta = getattr(config, "rope_theta", None) or getattr(config, "default_theta", 150000.0)
+    cos_full, sin_full = precompute_freqs(
+        dim=config.head_dim,
+        end=seq_len * 2,
+        theta=rope_theta,
+        scale_factor=None,
+        orig_context_len=131072,
+    )
+    cos_meta, sin_meta = gather_cos_sin(position_ids, cos_full, sin_full)
+    cos_meta = cos_meta.reshape(1, batch_size, seq_len, config.head_dim)
+    sin_meta = sin_meta.reshape(1, batch_size, seq_len, config.head_dim)
+
+    baseline_output, baseline_router_indices = _run_single_device_decoder_pass(
+        setup,
+        reference_layer,
+        hidden_states,
+        cos_meta,
+        sin_meta,
+        position_ids,
+        layer_idx=layer_idx,
+        is_decode=is_decode,
+        enable_prefetch=False,
+        monkeypatch=monkeypatch,
+    )
+    prefetch_output, prefetch_router_indices = _run_single_device_decoder_pass(
+        setup,
+        reference_layer,
+        hidden_states,
+        cos_meta,
+        sin_meta,
+        position_ids,
+        layer_idx=layer_idx,
+        is_decode=is_decode,
+        enable_prefetch=True,
+        monkeypatch=monkeypatch,
+    )
+
+    stats = _verify_prefetch_parity(
+        prefetch_output,
+        baseline_output,
+        prefetch_router_indices=prefetch_router_indices,
+        baseline_router_indices=baseline_router_indices,
+    )
+    mode = "decode" if is_decode else "prefill"
+    logger.info(
+        f"Prefetch parity passed for layer_{layer_idx} ({mode}, b={batch_size}, s={seq_len}): "
+        f"whole_pcc={stats['whole_pcc']:.6f}, non_flipped_pcc={stats['non_flipped_pcc']:.6f}, "
+        f"min_non_flipped_pcc={stats['min_non_flipped_pcc']:.6f}, "
+        f"router_flips={len(stats['flipped_tokens'])}/{batch_size * seq_len} ({stats['flipped_tokens']})"
+    )

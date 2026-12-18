@@ -18,8 +18,6 @@ from tracy import signpost
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import TorchExpert
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
@@ -27,6 +25,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import Moe7168x2048, ProShape
 from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import (
     ACTIVATION_CLAMPED_SILU_GLU,
     ACTIVATION_SILU,
@@ -66,8 +65,8 @@ def shared_expert_sub_device(mesh_device):
         # way prefill builds them.
         (
             PREFILL_CHUNK_TOKENS_PER_CHIP,
-            KimiK27Config.EMB_SIZE,
-            KimiK27Config.MOE_INTERMEDIATE_SIZE,
+            Moe7168x2048.EMB_SIZE,
+            Moe7168x2048.MOE_INTERMEDIATE_SIZE,
             ACTIVATION_SILU,
         ),
         # Kimi-K3: one shared-expert MLP at moe_intermediate_size * num_shared_experts = 3072 * 2.
@@ -93,15 +92,15 @@ def shared_expert_sub_device(mesh_device):
         # v4_pro variant, which leaves this the only cover for that branch.
         (
             PREFILL_CHUNK_TOKENS_PER_CHIP,
-            DeepSeekV4ProConfig.EMB_SIZE,
-            DeepSeekV4ProConfig.MOE_INTERMEDIATE_SIZE,
+            ProShape.EMB_SIZE,
+            ProShape.MOE_INTERMEDIATE_SIZE,
             ACTIVATION_SILU,
         ),
         # ...and the same shape on the activation the V4 checkpoints actually use.
         (
             PREFILL_CHUNK_TOKENS_PER_CHIP,
-            DeepSeekV4ProConfig.EMB_SIZE,
-            DeepSeekV4ProConfig.MOE_INTERMEDIATE_SIZE,
+            ProShape.EMB_SIZE,
+            ProShape.MOE_INTERMEDIATE_SIZE,
             ACTIVATION_CLAMPED_SILU_GLU,
         ),
     ],
@@ -128,15 +127,6 @@ def shared_expert_sub_device(mesh_device):
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
             id="fabric2d-2x4",
         ),
-        # The same LoudBox, transposed: TP=4 on mesh axis 0, as when SP moves to axis 1.
-        pytest.param(
-            (4, 2),
-            fabric2d_device_params(),
-            1,
-            0,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 2), topology="mesh-4x2"),
-            id="fabric2d-4x2-tp0",
-        ),
         # BH Galaxy. A Blackhole box accepts no mesh smaller than all 32 devices, so this is the
         # only param where the SiTU cases can run at all -- SiTU needs ttnn.softcap, Blackhole-only.
         pytest.param(
@@ -147,23 +137,22 @@ def shared_expert_sub_device(mesh_device):
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
         ),
-        # The same Galaxy with TP=8 on mesh axis 0, as when SP moves to axis 1.
-        pytest.param(
-            (8, 4),
-            torus_xy_device_params(fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE),
-            2,
-            0,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4-tp0",
-        ),
-        # One 4x4 prefill stage (a Galaxy tray half): TP=4 on the axis-0 line, SP's ring on axis 1.
+        # One 4x4 prefill stage (a Galaxy tray half): TP=4 on the axis-1 ring, SP on the axis-0 line.
         pytest.param(
             (4, 4),
             torus_x_device_params(fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE),
             2,
-            0,
+            1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-tp0",
+            id="torus-x-4x4",
+        ),
+        pytest.param(
+            (4, 4),
+            torus_xy_device_params(fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE),
+            2,
+            1,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -204,7 +193,7 @@ def test_shared_expert_pcc(
     # Only read on the clamped path. The reference's default weight init leaves the projections
     # far short of the clamp, so the gate and up weights are scaled up to reach it.
     is_clamped = activation == ACTIVATION_CLAMPED_SILU_GLU
-    clamp_limit = DeepSeekV4ProConfig.SWIGLU_LIMIT
+    clamp_limit = ProShape.SWIGLU_LIMIT
     gate_up_scale = 4.5 if is_clamped else 1.0
 
     num_devices = mesh_device.get_num_devices()

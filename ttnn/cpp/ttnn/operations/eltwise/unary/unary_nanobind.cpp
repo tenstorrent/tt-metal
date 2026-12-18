@@ -15,6 +15,7 @@
 #include <nanobind/stl/variant.h>
 
 #include "ttnn-nanobind/bind_function.hpp"
+#include "ttnn-nanobind/deprecation.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/eltwise/unary/unary_composite.hpp"
 #include "ttnn/types.hpp"
@@ -860,12 +861,28 @@ void bind_tanh_like(nb::module_& mod) {
             nb::arg("sub_core_grids") = nb::none()});
 }
 
+// Warn Python callers, then call the deprecated C++ ttnn::sigmoid_accurate until its removal.
+Tensor sigmoid_accurate_with_deprecation_warning(
+    const Tensor& input,
+    bool fast_and_approximate_mode,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& optional_output_tensor,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
+    ttnn::warn_deprecated(
+        "ttnn.sigmoid_accurate",
+        "ttnn.sigmoid (with mode=ttnn.SigmoidMode.AccurateWithFastExp for fast_and_approximate_mode=True)");
+    return ttnn::sigmoid_accurate(
+        input, fast_and_approximate_mode, memory_config, optional_output_tensor, sub_core_grids);
+}
+
 void bind_sigmoid_accurate(nb::module_& mod) {
     auto doc = fmt::format(
         R"doc(
-        Deprecated in favor of ttnn.sigmoid.
-
         Applies {0} to :attr:`input_tensor` element-wise.
+
+        .. deprecated:: 0.84
+           Use ``ttnn.sigmoid`` instead. Callers that passed ``fast_and_approximate_mode=True``
+           use ``ttnn.sigmoid`` with ``mode=ttnn.SigmoidMode.AccurateWithFastExp``.
 
         .. math::
             \mathrm{{output\_tensor}}_i = \verb|{0}|(\mathrm{{input\_tensor}}_i)
@@ -899,7 +916,7 @@ void bind_sigmoid_accurate(nb::module_& mod) {
     ttnn::bind_function<"sigmoid_accurate">(
         mod,
         doc.c_str(),
-        &ttnn::sigmoid_accurate,
+        &sigmoid_accurate_with_deprecation_warning,
         nb::arg("input_tensor"),
         nb::arg("fast_and_approximate_mode") = false,
         nb::kw_only(),
@@ -1120,7 +1137,8 @@ void bind_unary_chain(nb::module_& mod) {
 
         Args:
             input_tensor (ttnn.Tensor): the input tensor.
-            ops_chain (list[ttnn.UnaryWithParam]): list of unary ops to be chained.
+            ops_chain (list[ttnn.UnaryWithParam]): list of unary ops to be chained. Integer parameters, given as
+                ``ttnn.UnaryWithParam(op, int)`` or as an ``(op, int)`` tuple, reach INT32 and UINT32 kernels exactly.
 
         Keyword Args:
             memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
@@ -1140,6 +1158,8 @@ void bind_unary_chain(nb::module_& mod) {
                  - Layouts
                * - BFLOAT16, BFLOAT8_B, FLOAT32
                  - TILE, ROW_MAJOR
+               * - INT32, UINT32 (for ops in the chain that support them)
+                 - TILE
         )doc",
         "unary_chain",
         "ttnn.unary_chain");
@@ -1996,8 +2016,8 @@ void py_module(nb::module_& mod) {
             input_tensor (ttnn.Tensor): the input tensor.
 
         Keyword args:
-            scale (float, optional): Scale value. Defaults to `1.0507`.
-            alpha (float, optional): Alpha value. Defaults to `1.67326`.
+            scale (float, optional): Scale value. Defaults to `1.0507009873554805`.
+            alpha (float, optional): Alpha value. Defaults to `1.6732632423543772`.
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
             sub_core_grids (ttnn.CoreRangeSet, optional): Sub-core grids. Defaults to `None`.
@@ -2011,8 +2031,8 @@ void py_module(nb::module_& mod) {
             &ttnn::selu,
             nb::arg("input_tensor"),
             nb::kw_only(),
-            nb::arg("scale") = 1.0507f,
-            nb::arg("alpha") = 1.67326f,
+            nb::arg("scale") = 1.050700987f,
+            nb::arg("alpha") = 1.673263242f,
             nb::arg("memory_config") = nb::none(),
             nb::arg("output_tensor") = nb::none(),
             nb::arg("sub_core_grids") = nb::none());
@@ -2156,7 +2176,7 @@ void py_module(nb::module_& mod) {
 
         Args:
             input_tensor (ttnn.Tensor): the input tensor.
-            dtype (ttnn.DataType): output data type. Must have the same bit size as input dtype. Supported pairs: UINT16 <-> BFLOAT16 (both 16 bits), UINT32 <-> FLOAT32 (both 32 bits), UINT32 <-> INT32 (both 32 bits).
+            dtype (ttnn.DataType): output data type. Must have the same bit size as input dtype. Supported pairs: UINT16 <-> BFLOAT16 (both 16 bits), UINT32 <-> FLOAT32 (both 32 bits), INT32 <-> FLOAT32 (both 32 bits), UINT32 <-> INT32 (both 32 bits).
 
         Keyword args:
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.

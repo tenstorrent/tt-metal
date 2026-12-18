@@ -72,8 +72,10 @@ def clear_tt_ccl_cache():
     """Release registered sparse-MLA managers, then clear the cache (for testing)."""
     for tt_ccl in _tt_ccl_cache.values():
         tt_ccl.release_sparse_mla_overlap_manager()
-        if tt_ccl.sparse_kv_push_planner is not None:
-            tt_ccl.sparse_kv_push_planner.release()
+        tt_ccl.release_all_to_all_matmul_resources()
+        tt_ccl.indexer_fused_semaphore = None
+        if tt_ccl.sparse_kv_dispatch_planner is not None:
+            tt_ccl.sparse_kv_dispatch_planner.release()
     _tt_ccl_cache.clear()
 
 
@@ -163,9 +165,12 @@ class TT_CCL:
         # MLA, keyed by shape signature. See get_mla_chunked_kv_buffer.
         self.mla_chunked_kv_buffers: dict[tuple, "ttnn.Tensor"] = {}
 
-        # Persistent full-capacity sparse-MLA KV-prefix gather buffers shared by every layer's MLA.
-        # See get_mla_sparse_kv_gather_buffer.
+        # Persistent sparse-MLA KV-prefix gather buffers shared by every layer's MLA, and the rows each must hold (the
+        # most any layer reserved). See get_mla_sparse_kv_gather_buffer.
         self.mla_sparse_kv_gather_buffers: dict[tuple, "ttnn.Tensor"] = {}
+        self.mla_sparse_kv_gather_rows: dict[tuple, int] = {}
+        # Gather buffers a larger reservation replaced, kept for the traces captured with them.
+        self.mla_sparse_kv_gather_outgrown: list["ttnn.Tensor"] = []
 
         # Persistent TP high-bandwidth all-gather outputs shared by MLA layers.  Their sequence
         # capacity is the fixed prefill chunk length, not the growing KV-cache length.
@@ -190,7 +195,8 @@ class TT_CCL:
         # each model built on the mesh would leave the previous one pinned in L1_SMALL beside it.
         self.sparse_mla_overlap_semaphores: dict[str, tuple] = {}
 
-        self.sparse_kv_push_planner = None  # SparseKvPushPlanner, created on first use
+        self.sparse_kv_dispatch_planner = None  # SparseKvDispatchPlanner, created on first use
+        self.layer_shared = {}  # objects a model variant's layers share on this mesh; see get_layer_shared
 
         # The routed expert / combine_fabric2d overlap's fwd_arrived, final_arrived and expert_go, then its channel
         # counters, shared by every MoE layer; one set per combine axis. Created on first use; see
@@ -200,8 +206,13 @@ class TT_CCL:
         self.combine_forwarding_buffers = {}
         # dispatch_fabric2d's forwarding and staging buffers, one pair per shape; see get_dispatch_fabric2d_buffers.
         self.dispatch_fabric2d_buffers = {}
-        # ready/data_valid pair for MLA's TP high_bw_all_gather calls; see get_mla_high_bw_gather_semaphores.
+        # ready/data_valid pair for the model's serial high_bw_all_gather calls; see get_mla_high_bw_gather_semaphores.
         self.mla_high_bw_gather_semaphores = None
+        # ttnn.experimental.all_to_all_matmul's resources (its global semaphores), one per call signature; see
+        # get_all_to_all_matmul_resources.
+        self.all_to_all_matmul_resources = {}
+        # ttnn.experimental.indexer_fused's ready_semaphore; see get_indexer_fused_semaphore.
+        self.indexer_fused_semaphore = None
 
     def get_fused_rmsnorm_resources(self, x, weight, cluster_axis, num_links, memo=None):
         """The next (semaphores, stats) pair for this input. A caller that always passes the same axis and links can
@@ -249,6 +260,42 @@ class TT_CCL:
             resources = {"pairs": pairs, "next": 0}
             self.fused_rmsnorm_resources[key] = resources
         return resources
+
+    def get_all_to_all_matmul_resources(self, key, x, weight, **kwargs):
+        """ttnn.experimental.all_to_all_matmul_resources for a call site (`key`: the site and its input and weight
+        shapes), made on its first use and shared by every layer: their calls run one after another, and the op's
+        semaphores are counters whose values carry from one call to the next. They hold only those global semaphores (in
+        L1, the op's default); its landing ring is a circular buffer of each call's program."""
+        resources = self.all_to_all_matmul_resources.get(key)
+        if resources is None:
+            resources = self.all_to_all_matmul_resources[key] = ttnn.experimental.all_to_all_matmul_resources(
+                x, weight, **kwargs
+            )
+        return resources
+
+    def get_indexer_fused_semaphore(self):
+        """ttnn.experimental.indexer_fused's ready_semaphore for this mesh, made on first use (when the first indexer
+        layer is built) and shared by every layer: their calls run one after another and each returns it to zero. In
+        L1_SMALL when the mesh has one, like the other model-wide semaphores.
+
+        Dedicated to indexer_fused: do not hand indexer_fused_semaphore to any other op. The op relies on it being back
+        at zero after every call, and a neighbour's ready may land while this chip still runs an earlier op.
+        It lives on sub_device_crs, which must cover the worker grid's row 0 (the op's ports); the op refuses it
+        otherwise, so keep that in mind when changing the sub-device layout. One semaphore serves one (sp_axis,
+        num_links): every indexer layer of a model uses the same."""
+        if self.indexer_fused_semaphore is None:
+            l1_small_view = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.L1_SMALL)
+            buffer_type = ttnn.BufferType.L1_SMALL if l1_small_view.total_bytes_per_bank > 0 else ttnn.BufferType.L1
+            self.indexer_fused_semaphore = ttnn.create_global_semaphore(
+                self.mesh_device, self.sub_device_crs, 0, buffer_type
+            )
+            # Every chip must have zeroed its copy before any neighbour bumps it.
+            ttnn.synchronize_device(self.mesh_device)
+        return self.indexer_fused_semaphore
+
+    def release_all_to_all_matmul_resources(self):
+        """Drops every all_to_all_matmul resources object; the next call of each signature makes its resources again."""
+        self.all_to_all_matmul_resources.clear()
 
     def get_combine_overlap_semaphores(self, combine_axis: int):
         """fwd_arrived, final_arrived and expert_go, then combine's channel counters, for
@@ -522,33 +569,62 @@ class TT_CCL:
             )
         return self.mla_chunked_kv_buffers[key]
 
-    def get_sparse_kv_push_planner(self, links: int):
-        """The sparse KVPE push planner; layers run serially and share it."""
-        if self.sparse_kv_push_planner is None:
-            # Imported here: the tt.mla package imports this module.
-            from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_push import SparseKvPushPlanner
+    def get_layer_shared(self, key, build):
+        """The object ``build()`` made for ``key`` on this mesh, built on first use: state a model variant's layers
+        share (they run serially). ``key`` names the owner and every input ``build`` depends on."""
+        if key not in self.layer_shared:
+            self.layer_shared[key] = build()
+        return self.layer_shared[key]
 
-            self.sparse_kv_push_planner = SparseKvPushPlanner(self.mesh_device, links)
-        if self.sparse_kv_push_planner.links != links:
+    def get_sparse_kv_dispatch_planner(self, links: int):
+        """The sparse KVPE dispatch planner; layers run serially and share it."""
+        if self.sparse_kv_dispatch_planner is None:
+            # Imported here: the tt.mla package imports this module.
+            from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPlanner
+
+            self.sparse_kv_dispatch_planner = SparseKvDispatchPlanner(self.mesh_device, links)
+        if self.sparse_kv_dispatch_planner.links != links:
             raise ValueError(
-                f"every MLA layer must use one push link count: {self.sparse_kv_push_planner.links}, then {links}"
+                "every MLA layer must use one dispatch link count: "
+                f"{self.sparse_kv_dispatch_planner.links}, then {links}"
             )
-        return self.sparse_kv_push_planner
+        return self.sparse_kv_dispatch_planner
+
+    @staticmethod
+    def sparse_kv_gather_key(*, seq_len, row_width, dtype, layout):
+        """The sparse KV gather buffer's key: its cache representation."""
+        return (seq_len, row_width, dtype, layout)
+
+    def reserve_mla_sparse_kv_gather_rows(self, *, rows, **spec):
+        """Reserve `rows` rows of the sparse KV gather buffer for the cache representation `spec` (seq_len = the cache's
+        rows, row_width, dtype, layout). Every layer reserves its worst case at construction and the buffer holds the
+        most any of them reserved. A larger reservation after the buffer is allocated makes the next get allocate a
+        larger one; the smaller one stays allocated, since a trace captured with it keeps its address."""
+        key = self.sparse_kv_gather_key(**spec)
+        assert 0 < rows <= key[0], f"a gather buffer of {rows} rows for a cache of {key[0]}"
+        if rows <= self.mla_sparse_kv_gather_rows.get(key, 0):
+            return
+        self.mla_sparse_kv_gather_rows[key] = rows
+        buffer = self.mla_sparse_kv_gather_buffers.pop(key, None)
+        if buffer is not None:
+            self.mla_sparse_kv_gather_outgrown.append(buffer)
 
     def get_mla_sparse_kv_gather_buffer(self, *, seq_len, row_width, dtype, layout):
-        """Return the full-capacity output scratch for sparse MLA's SP KV-prefix gather.
+        """Return the output scratch for sparse MLA's SP KV-prefix gather, allocated on first use with the rows
+        reserved for it (reserve_mla_sparse_kv_gather_rows).
 
-        The sparse cache has a fixed maximum sequence length. Each layer gathers one selected cache slot
-        into this replicated batch-1 scratch, overwriting it before sparse SDPA consumes the selected
-        indices. Layers run serially, so one stable-address buffer per cache representation is sufficient
-        for the model and avoids per-prefix allocations.
+        Each layer gathers one selected cache slot's prefix into this replicated batch-1 scratch (or dispatches
+        compact rows into it), overwriting it before sparse SDPA consumes it. Layers run serially, so one
+        stable-address buffer per cache representation is sufficient for the model.
         """
         import torch
 
-        key = (seq_len, row_width, dtype, layout)
+        key = self.sparse_kv_gather_key(seq_len=seq_len, row_width=row_width, dtype=dtype, layout=layout)
         if key not in self.mla_sparse_kv_gather_buffers:
+            rows = self.mla_sparse_kv_gather_rows.get(key)
+            assert rows is not None, f"no layer reserved a sparse KV gather buffer for {key}"
             self.mla_sparse_kv_gather_buffers[key] = ttnn.from_torch(
-                torch.zeros(1, 1, seq_len, row_width),
+                torch.zeros(1, 1, rows, row_width),
                 device=self.mesh_device,
                 layout=layout,
                 dtype=dtype,
@@ -558,7 +634,7 @@ class TT_CCL:
         return self.mla_sparse_kv_gather_buffers[key]
 
     def get_mla_high_bw_all_gather_buffer(self, *, name, shape, dtype, layout):
-        """Return an MLA TP all-gather output allocated during model construction.
+        """Return a cached high_bw_all_gather DRAM output (MLA's TP gathers, MTP's gathers), made on first use.
 
         Layers execute serially, so one buffer for each fixed activation shape can be shared across the
         model.  ``shape`` is the maximum (fixed) prefill chunk shape seen by the corresponding gather.
@@ -574,8 +650,28 @@ class TT_CCL:
             )
         return self.mla_high_bw_all_gather_buffers[key]
 
+    def high_bw_all_gather_borrowed(self, t, *, name, dim, cluster_axis):
+        """``t`` gathered along ``dim`` over ``cluster_axis``, in mesh order.
+
+        high_bw_all_gather into a persistent DRAM buffer (one per ``name`` and shape) with MLA's shared counters, so
+        a gather adds no L1_SMALL of its own. The result is borrowed: it holds until the next gather into the same
+        buffer; callers consume it and do not deallocate it (nor a view of it).
+        """
+        shape = list(t.shape)
+        shape[dim] *= self.mesh_device.shape[cluster_axis]
+        output = self.get_mla_high_bw_all_gather_buffer(name=name, shape=shape, dtype=t.dtype, layout=t.layout)
+        ready_semaphore, data_valid_semaphore = self.get_mla_high_bw_gather_semaphores()
+        return ttnn.experimental.high_bw_all_gather(
+            t,
+            dim=dim,
+            output_tensor=output,
+            cluster_axis=cluster_axis,
+            ready_semaphore=ready_semaphore,
+            data_valid_semaphore=data_valid_semaphore,
+        )
+
     def get_mla_high_bw_gather_semaphores(self):
-        """ready and data_valid counters shared by MLA's TP high_bw_all_gather calls.
+        """ready and data_valid counters shared by the model's serial high_bw_all_gather calls (MLA, MTP).
 
         Without them each gather program allocates its own pair on its first (cache-miss) call, mid-forward, under
         whatever L1 activation is live at that moment; that pair outlives the activation and can land inside a later
@@ -849,25 +945,51 @@ def get_num_links(mesh_device: ttnn.MeshDevice, cluster_axis: int | None = None)
     return min(device_links)
 
 
+def _fabric_wraps_axis(fabric_config, cluster_axis: int) -> bool:
+    """Whether `fabric_config` closes mesh axis `cluster_axis` into a ring (axis 0 is Y, axis 1 is X)."""
+    wrapped = {
+        ttnn.FabricConfig.FABRIC_2D_TORUS_X: (1,),
+        ttnn.FabricConfig.FABRIC_2D_TORUS_Y: (0,),
+        ttnn.FabricConfig.FABRIC_2D_TORUS_XY: (0, 1),
+    }
+    return cluster_axis in wrapped.get(fabric_config, ())
+
+
 def _live_links_on_axis(mesh_device: ttnn.MeshDevice, cluster_axis: int) -> int | None:
     """The fewest fabric links any hop along `cluster_axis` forwards on, or None where the
-    fabric is not up to ask."""
+    fabric is not up to ask. On an axis the fabric wraps, the last-to-first hop counts when
+    the two chips are physical neighbours (a submesh of a longer ring has no such hop). A hop
+    with no live link counts as 0."""
     shape = tuple(mesh_device.shape)
     if len(shape) != 2 or shape[cluster_axis] < 2:
         return None
+    wrapped = shape[cluster_axis] > 2 and _fabric_wraps_axis(ttnn.get_fabric_config(mesh_device), cluster_axis)
     try:
         fewest = None
         for row in range(shape[0]):
             for col in range(shape[1]):
                 src = [row, col]
-                if src[cluster_axis] + 1 == shape[cluster_axis]:
-                    continue
                 dst = list(src)
                 dst[cluster_axis] += 1
+                if dst[cluster_axis] == shape[cluster_axis]:
+                    if not wrapped:
+                        continue
+                    dst[cluster_axis] = 0
+                    # Across a physical wrap the first hop keeps the direction of the line's own forward hop.
+                    after_dst = list(dst)
+                    after_dst[cluster_axis] = 1
+                    src_node, dst_node, after_node = (
+                        mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(coord)) for coord in (src, dst, after_dst)
+                    )
+                    wrap_direction = ttnn.get_eth_forwarding_direction(mesh_device, src_node, dst_node)
+                    if wrap_direction is None or wrap_direction != ttnn.get_eth_forwarding_direction(
+                        mesh_device, dst_node, after_node
+                    ):
+                        continue
                 src_node = mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(src))
                 dst_node = mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(dst))
                 count = len(ttnn.get_forwarding_link_indices(mesh_device, src_node, dst_node))
                 fewest = count if fewest is None else min(fewest, count)
-        return fewest or None
+        return fewest
     except RuntimeError:
         return None

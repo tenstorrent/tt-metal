@@ -17,18 +17,18 @@
 #include <gtest/gtest.h>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/span.hpp>
@@ -310,6 +310,17 @@ double output_ulp(tt::DataFormat format, double value) {
     return std::ldexp(1.0, std::ilogb(value) - mantissa_bits);
 }
 
+// Smallest normal magnitude of the output format. The device flushes a subnormal result to zero.
+double smallest_normal(tt::DataFormat format) {
+    if (format == tt::DataFormat::Float16) {
+        return 0x1p-14;
+    }
+    if (format == tt::DataFormat::Float16_b || format == tt::DataFormat::Float32) {
+        return std::numeric_limits<float>::min();
+    }
+    return 0.0;
+}
+
 // Allowed |device - golden| per element. MAX/MIN and the integer pools are exact. SUM/AVG fold in
 // fp32 and round once at the final store, so they get one ulp of the result plus fp32 fold headroom
 // (~1e-6 real error; the bound stays well below a result rounded to bf16 or tf32 precision).
@@ -327,7 +338,7 @@ double reduce_tolerance(const SfpuReduceConfig& config, std::uint32_t cols, doub
 
 void run_single_core_sfpu_reduce(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, const SfpuReduceConfig& config) {
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     const NodeCoord node{0, 0};
 
     const std::uint32_t elem_bytes = datum_bytes(config.format);
@@ -501,7 +512,10 @@ void run_single_core_sfpu_reduce(
 
     for (size_t i = 0; i < golden.size(); ++i) {
         const double diff = std::abs(golden[i] - device[i]);
-        const double tolerance = reduce_tolerance(config, cols, golden[i]);
+        // A zero from the device also matches any golden whose result could have landed in the
+        // subnormal range and been flushed. A column AVG of Float16 can be that small.
+        const double flush_band = (device[i] == 0.0) ? smallest_normal(config.format) : 0.0;
+        const double tolerance = reduce_tolerance(config, cols, golden[i]) + flush_band;
         ASSERT_LE(diff, tolerance) << fmt::format(
             "mismatch at {}: golden={} device={} (tolerance={} seed={})", i, golden[i], device[i], tolerance, seed);
     }
@@ -513,8 +527,7 @@ using namespace unit_tests::compute::sfpu_reduce;
 
 // Column reduce: every pool. Width is swept two ways: num_blocks streams tiles through Dest one at
 // a time, and block_ct_dim = 2 holds a two-tile block in Dest and reduces each tile in place.
-// Disabled due to hang: tenstorrent/tt-metal#59923
-TEST_F(LLKQuasarMeshDeviceSingleCardFixture, DISABLED_TensixComputeSfpuReduceColumn) {
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeSfpuReduceColumn) {
     for (auto format : {tt::DataFormat::Float16_b, tt::DataFormat::Float16, tt::DataFormat::Float32}) {
         for (auto pool : {ReducePool::Sum, ReducePool::Avg, ReducePool::Max, ReducePool::Min}) {
             for (std::uint32_t num_blocks : {1u, 4u}) {
@@ -549,8 +562,7 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, DISABLED_TensixComputeSfpuReduceCol
 
 // Row reduce: SUM, MAX and MIN. sfpu_reduce's static_assert rejects AVG on REDUCE_ROW for every
 // format.
-// Disabled due to hang: tenstorrent/tt-metal#59923
-TEST_F(LLKQuasarMeshDeviceSingleCardFixture, DISABLED_TensixComputeSfpuReduceRow) {
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeSfpuReduceRow) {
     struct BlockShape {
         std::uint32_t ct;
         std::uint32_t rt;
@@ -572,8 +584,7 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, DISABLED_TensixComputeSfpuReduceRow
     }
 }
 
-// Disabled due to hang: tenstorrent/tt-metal#59923
-TEST_F(LLKQuasarMeshDeviceSingleCardFixture, DISABLED_TensixComputeSfpuReduceInt32) {
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeSfpuReduceInt32) {
     for (auto pool : {ReducePool::Sum, ReducePool::Avg, ReducePool::Max, ReducePool::Min}) {
         for (std::uint32_t num_blocks : {1u, 4u}) {
             run_single_core_sfpu_reduce(
@@ -601,8 +612,7 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, DISABLED_TensixComputeSfpuReduceInt
 }
 
 // A 16-bit format staged in a 32-bit Dest
-// Disabled due to hang: tenstorrent/tt-metal#59923
-TEST_F(LLKQuasarMeshDeviceSingleCardFixture, DISABLED_TensixComputeSfpuReduceWideDest) {
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeSfpuReduceWideDest) {
     for (auto pool : {ReducePool::Sum, ReducePool::Avg, ReducePool::Max, ReducePool::Min}) {
         run_single_core_sfpu_reduce(
             this->devices_.at(0),
