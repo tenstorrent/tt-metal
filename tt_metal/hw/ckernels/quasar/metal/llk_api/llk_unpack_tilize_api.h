@@ -161,6 +161,7 @@ inline void llk_unpack_tilizeA_B_init(
     [[maybe_unused]] constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP0;
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP1>(operandB_id);
     [[maybe_unused]] constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
+    llk_unpack_set_unp1_format(operandB_id);
 
 #if defined(REDUCE_OP)
     _llk_unpack_reduce_col_tilizeA_strided_init_<REDUCE_OP>(bfd_a, bfd_b, ct_dim, tensor_shape_A);

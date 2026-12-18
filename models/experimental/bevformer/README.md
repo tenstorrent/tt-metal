@@ -74,6 +74,15 @@ tt-perf-report <ops_perf_results.csv> --start-signpost start --end-signpost stop
   `test_head_perf.py`) capture a trace and replay it once; add `--tracing-mode` to `tt-perf-report`.
   `test_encoder_perf.py`, `test_encoder_layer_perf.py` and `test_fused_msda_perf.py` run live.
 
+### Minimum requirements
+
+| | Value |
+|---|---|
+| Chips | 1 (Blackhole P100) |
+| Tensix cores | 2 worker cores (2x1, `TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0`), dispatch cores not counted, for tiny, small and base |
+| Peak DRAM | 158.1 / 431.0 / 828.5 MiB (tiny / small / base), one frame of six camera images at the variant's size with a previous BEV |
+| Layers | full depth: the 2 cores run the whole model, `BEVFORMER_NUM_LAYERS` is not needed |
+
 ## Testing
 
 - Use the following command to run every PCC test:
@@ -116,8 +125,7 @@ pytest --disable-warnings models/experimental/bevformer/tests/pcc/test_bevformer
 - `tests/e2e/test_bevformer_trace.py`: the demo's pipelined path, two command queues with host
   inputs prepared ahead, against the same detector run live, frame by frame: replays at changing
   counts, a frame no camera sees, and the plan grown both within a frame and between frames, each
-  followed by a recapture. It runs the selected variant and is not part of `tests/pcc/`, as its
-  cold run compiles every kernel again for the two-queue grid:
+  followed by a recapture. It runs the selected variant and is not part of `tests/pcc/`:
 
 ```sh
 pytest models/experimental/bevformer/tests/e2e/test_bevformer_trace.py
@@ -153,7 +161,7 @@ TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0 pytest models/experimental/bevformer
 ```
 
 The override is the inclusive end coordinate of the worker grid, so `1,0` is a 2x1 grid. Every grid
-below the full one takes the same DRAM plan, so small and base give the same outputs on all four. With a cold kernel cache a run takes 7 to 14 minutes per grid and variant.
+below the full one takes the same DRAM plan, so small and base give the same outputs on all four.
 
 What blocked the smaller grids, each now resolved as described above:
 
@@ -178,11 +186,12 @@ On the full grid (11x10, P100), one frame with a previous BEV:
 | Ops per frame | 1279 | 1778 | 1942 |
 | Most Tensix cores of one op | 110 | 110 | 110 |
 | Device time on all 110 cores | 41 % | 70 % | 88 % |
-| DRAM resident before the frame (weights, caches) | 96.6 MiB | 336.9 MiB | 474.4 MiB |
-| Peak DRAM during the frame | 166.9 MiB | 477.1 MiB | 945.7 MiB |
+| DRAM resident before the frame (weights, caches) | 74.6 MiB | 236.9 MiB | 306.2 MiB |
+| Peak DRAM during the frame | 83.5 MiB | 194.1 MiB | 522.3 MiB |
 
 The core counts are from Tracy (`tests/perf/test_bevformer_perf.py[live]`), the DRAM peak from a graph
-capture of the frame's buffer allocations on top of what was allocated before it.
+capture of the frame's buffer allocations on top of what was allocated before it. The two DRAM rows
+add up to the peak DRAM under [Minimum requirements](#minimum-requirements).
 
 The grid-specific choices are the full grid's L1 plan in `model_config.py` (`FP32_ACC_STAGES`,
 `DRAM_ACTIVATION_STAGES` and `DRAM_ACTIVATION_LEVELS`, `DRAM_CONV_SLICES`, `CAMERA_GROUPS`,

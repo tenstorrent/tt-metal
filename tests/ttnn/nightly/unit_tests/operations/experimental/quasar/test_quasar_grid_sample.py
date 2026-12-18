@@ -343,13 +343,6 @@ def test_grid_sample_wide_reduction(device, input_shape, grid_shape, align_corne
 @pytest.mark.parametrize("align_corners", [False, True])
 @pytest.mark.parametrize("channels", [32, 384])
 def test_grid_sample_bilinear_weight_format(device, input_dtype, grid_kind, sharded_grid, align_corners, channels):
-    if input_dtype == torch.float32 and ttnn.get_arch_name() == "quasar":
-        # Decided before anything runs: the simulator aborts the whole process on this pack.
-        pytest.xfail(
-            "ttsim does not model packing a 16-bit Dest into a Float32 output "
-            "(UnimplementedFunctionality: tensix_pack_op in_data_format=5 tile_format=0); "
-            "test_grid_sample_float32_input_fp32_dest_acc covers Float32 input with a 32-bit Dest"
-        )
     torch.manual_seed(42)
     input_tensor = torch.randn(1, 8, 16, channels).to(input_dtype)
     # Dyadic coordinates keep weights exactly representable while covering image boundaries.
@@ -392,7 +385,7 @@ def test_grid_sample_bilinear_weight_format(device, input_dtype, grid_kind, shar
 
 # A float32 input under fp32_dest_acc_en=True is unpacked to Tf32 for the fused tilize+reduce, a
 # combination the other bilinear tests leave out (fp32 acc is swept with a bfloat16 input only; the
-# float32-input weight-format test runs with fp32 acc off).
+# float32-input weight-format test runs with the default config, which turns fp32 acc on only on Quasar).
 @pytest.mark.parametrize("grid_kind", ["float32", "bfloat16"])
 @pytest.mark.parametrize("align_corners", [False, True])
 @pytest.mark.parametrize("channels", [32, 384])
@@ -420,6 +413,21 @@ def test_grid_sample_float32_input_fp32_dest_acc(device, grid_kind, align_corner
         compute_kernel_config=compute_kernel_config,
     )
     torch.testing.assert_close(ttnn.to_torch(output), expected, atol=0.02, rtol=0.02)
+
+
+def test_grid_sample_float32_input_without_fp32_dest_acc_rejected_on_quasar(device, expect_error):
+    if ttnn.get_arch_name() != "quasar":
+        pytest.skip("Only Quasar's packer cannot pack a 16-bit Dest into a Float32 output")
+    grid = torch.zeros(1, 2, 32, 2)
+    grid_device = ttnn.from_torch(grid, dtype=ttnn.bfloat16, device=device)
+    input_device = ttnn.from_torch(
+        torch.randn(1, 8, 16, 32, dtype=torch.float32), device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(device.arch(), fp32_dest_acc_en=False)
+    with expect_error(RuntimeError, "fp32_dest_acc_en=True"):
+        ttnn.experimental.quasar.grid_sample(
+            input_device, grid_device, mode="bilinear", compute_kernel_config=compute_kernel_config
+        )
 
 
 @pytest.mark.parametrize("input_dtype", [torch.float32, torch.bfloat16])
