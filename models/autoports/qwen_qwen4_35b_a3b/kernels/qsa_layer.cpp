@@ -1023,6 +1023,7 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
     // count chunks (dry run)
     const uint32_t nch =
         pl.run([](uint32_t, uint32_t) {}, [](uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}, [](uint32_t) {});
+    stamp<cb_ts>(27);
     cb_reserve_back(cb_ctl, 1);
     p32(get_write_ptr(cb_ctl))[0] = nch;
     cb_push_back(cb_ctl, 1);
@@ -1350,12 +1351,15 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         // them). Fallbacks on the leader: fewer than TOPK collected -> round 3 with T0 = 0 (all valid keys); more
         // than 1024 collected -> 128-bin histogram passes over the mailboxes narrow the key range until the keys in
         // it fit local memory. res[0]: 3 = send the keys >= res[1], 1 = final, 2 = final with ties to cap.
-        const bool sgsel = QSA_SGSEL && QSA_LDM && QSA_LDMSEL && c.G > RS && !gsel && c.nb > 1024 && c.nown * 16 <= 271;
+        // local memory: up to SG_CAP keys at lbuf, the 128 histogram bins at lbuf + SG_CAP (lbuf stays 1024 words:
+        // the BRISC stack margin, see lbuf)
+        constexpr uint32_t SG_CAP = 896;
+        const bool sgsel = QSA_SGSEL && QSA_LDM && c.G > RS && !gsel && c.nb > 1024 && c.nown * 16 <= 271;
         if (sgsel) {
             const uint32_t* const kp = reinterpret_cast<const uint32_t*>(keys);
             const uint32_t nkeys = c.nown * 16;
             uint32_t lst = 0;
-            while (((c.nb - 1) >> lst) >= 1024) {  // ceil(nb / 2^lst) <= 1024 samples
+            while (((c.nb - 1) >> lst) >= SG_CAP) {  // ceil(nb / 2^lst) <= SG_CAP samples
                 lst++;
             }
             const uint32_t smask = (1u << lst) - 1;
@@ -1387,11 +1391,11 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                     }
                     // k-th largest over the mailbox lists; gt / eq as qsa_select_ldm
                     auto sel_lists = [&](uint32_t k, uint32_t& gt, uint32_t& eq) -> uint32_t {
-                        uint32_t* const h = lbuf + 1024;
+                        uint32_t* const h = lbuf + SG_CAP;
                         uint32_t lo = 0, hi = 0x7FFFFFFFu, nin = tot;
                         gt = 0;
                         eq = 0;
-                        while (nin > 1024 && hi > lo) {
+                        while (nin > SG_CAP && hi > lo) {
                             uint32_t sh = 0;
                             while (((hi - lo) >> sh) >= 128) {
                                 sh++;
@@ -1456,7 +1460,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                             }
                         }
                         uint32_t g2 = 0, e2 = 0;
-                        const uint32_t Tq = qsa_select_ldm(lbuf, m, k, lbuf + 1024, g2, e2);
+                        const uint32_t Tq = qsa_select_ldm(lbuf, m, k, lbuf + SG_CAP, g2, e2);
                         gt += g2;
                         eq = e2;
                         return Tq;
