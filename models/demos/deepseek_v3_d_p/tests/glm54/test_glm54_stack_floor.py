@@ -291,6 +291,7 @@ NOT_REFERENCE_SOURCES = (
     f"{_DSP}/utils/chunk_config.py",
     f"{_DSP}/utils/fast_cache_checker.py",
     f"{_DSP}/utils/kv_cache_utils.py",
+    f"{_DSP}/utils/kv_sharing.py",
     f"{_DSP}/utils/weight_cache_dump.py",
     f"{_DSP}/tests/glm54/accuracy.py",
     f"{_DSP}/tests/measure/__init__.py",

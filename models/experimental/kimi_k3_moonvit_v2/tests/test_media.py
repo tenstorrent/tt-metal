@@ -25,6 +25,8 @@ from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision_processing 
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
 from models.experimental.kimi_k3_moonvit_v2.service.media import (
     TOKENIZER_FILES,
+    K3Image,
+    K3VideoItem,
     KimiK3Media,
     _stub_rows,
     tokenizer_source,
@@ -33,9 +35,12 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     MEDIA_CONFIG,
     MEDIA_PAD,
     random_array,
+    video_segments,
+    video_info,
     write_synthetic_tokenizer,
 )
 from models.experimental.kimi_k3_moonvit_v2.tests.test_image_prep import NON_RGB, NON_RGB_IDS, mode_image
+from models.experimental.kimi_k3_moonvit_v2.tt import video_prep
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import pixels_to_patches
 from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import check_output_rows
 
@@ -153,8 +158,11 @@ def test_constructor_takes_the_checkpoint_folder(monkeypatch, media_args):
     config, folder = media_args
     monkeypatch.delenv(CHECKPOINT_ENV, raising=False)
     media = KimiK3Media(config, weights_path=folder)
-    assert media.placeholder_token_ids == {"image": config["media_placeholder_token_id"]}
-    assert media.tokenizer.special_tokens["<|media_pad|>"] == media.placeholder_token_ids["image"]
+    pad = config["media_placeholder_token_id"]
+    content = media.tokenizer.special_tokens["<|media_content|>"]
+    assert media.tokenizer.special_tokens["<|media_pad|>"] == pad != content
+    assert media.placeholder_token_ids == {"image": pad, "video": content}
+    assert media.embedding_token_ids == {"image": pad, "video": pad}
 
 
 def test_constructor_loads_the_tokenizer(monkeypatch, media_args, expect_error):
@@ -171,7 +179,8 @@ def test_constructor_loads_the_tokenizer(monkeypatch, media_args, expect_error):
 @pytest.mark.parametrize(
     "kind,array,message",
     [
-        ("video", random_array(28, 28), "does not accept video"),
+        ("audio", random_array(28, 28), "does not accept audio"),
+        ("video", np.zeros((2, 28, 28, 3), np.uint8), "a segment at a time"),
         ("image", np.zeros((28, 28, 4), np.uint8), "RGB"),
         ("image", np.zeros((28, 28, 3), np.float32), "uint8"),
         ("image", np.zeros((28, 28), np.uint8), "uint8"),
@@ -181,6 +190,87 @@ def test_constructor_loads_the_tokenizer(monkeypatch, media_args, expect_error):
 def test_prepare_rejects(media, expect_error, kind, array, message):
     with expect_error(ValueError, message):
         media.prepare(kind, array)
+
+
+@pytest.mark.parametrize(
+    "info,message",
+    [
+        (video_info(0, 30.0, 224, 168), "got 0 frames at 30.0 fps"),
+        (video_info(8, 0.0, 224, 168), "got 8 frames at 0.0 fps"),
+        (video_info(8, 8.0, 168, 168), "36 tokens a chunk, under the minimum"),
+    ],
+)
+def test_plan_video_rejects(media, expect_error, info, message):
+    """The plan comes from the frame count and rate the service measured: a video with neither has none, and frames
+    under the minimum size are the model's to refuse."""
+    with expect_error(ValueError, message):
+        media.plan_video(info)
+
+
+def test_plan_video_and_prepare_video_segment(media, expect_error):
+    """A video is planned from its `VideoInfo` into segments (video_prep.plan_segments), each naming the source
+    frames to decode; each segment's decoded frames become one item, resized at the per-frame limit
+    (video_prep.segment_frames), with a stored value of its own."""
+    frames = np.stack([random_array(200, 300, seed=s) for s in range(10)])
+    segments = media.plan_video(video_info(10, 10.0, 300, 200))
+    assert segments == video_prep.plan_segments(10, 10.0, 300, 200, media.config)
+    assert [segment.frame_indices for segment in segments] == [(0, 1, 3, 4), (5, 6, 8, 9)]
+    prepared = video_segments(media, frames, 10.0)
+    assert [segment for segment, _ in prepared] == segments
+    for segment, item in prepared:
+        assert isinstance(item, K3VideoItem)
+        want = video_prep.segment_frames([frames[i] for i in segment.frame_indices], segment, media.config)
+        assert np.array_equal(item.frames, want)
+        assert item.frames.shape[1:3] == (item.grid_h * 28, item.grid_w * 28) == segment.size[::-1]
+        assert item.n_tokens == segment.n_tokens
+        assert media.stored_nbytes(item) == 16 + item.n_tokens * TEXT_HIDDEN * 2
+    with expect_error(ValueError, "the segment has 4 frames, got 0"):
+        media.prepare_video_segment([], segments[0])
+
+
+def test_prepare_video_segment_converts_with_the_frames_own_format(media):
+    """Frames arrive in the format they were decoded to: a yuv420p frame is converted by PyAV with its own colour
+    metadata, and the item is that RGB, resized."""
+    import av
+
+    rgb = random_array(168, 224)
+    frame = av.VideoFrame.from_ndarray(rgb, format="rgb24").reformat(format="yuv420p")
+    (segment,) = media.plan_video(video_info(1, 8.0, 224, 168))
+    item = media.prepare_video_segment([frame], segment)
+    want = video_prep.segment_frames([frame.to_ndarray(format="rgb24")], segment, media.config)
+    assert np.array_equal(item.frames, want)
+    assert (segment.first, segment.last) == (True, True)
+
+
+def test_same_picture_as_image_and_as_video_frame(media):
+    """The kind decides the resize: a 4K picture as an image keeps 4x the patches it has as a video frame."""
+    picture = np.zeros((2160, 3840, 3), np.uint8)
+    image = media.prepare("image", picture)
+    ((_, video),) = video_segments(media, picture[None], 30.0)
+    assert isinstance(image, K3Image) and isinstance(video, K3VideoItem)
+    assert (image.grid_h, image.grid_w) == (78, 138)
+    assert (video.grid_h, video.grid_w) == (49, 86)
+
+
+def test_video_expansion(media):
+    """Each segment's expansion is its start time and its pads; the first opens the video with
+    <|media_begin|>video WxH<|media_content|> and the last closes it with <|media_end|>. In order they make the
+    video's whole prompt, and each segment has one run of pads, its item's embeddings."""
+    segments = media.plan_video(video_info(10, 10.0, 300, 200))
+    runs = [media.expansion(segment) for segment in segments]
+    pad = media.embedding_token_ids["video"]
+    for segment, segment_runs in zip(segments, runs):
+        assert [n for token, n in segment_runs if token == pad] == [segment.n_tokens]
+        assert all(n == 1 for token, n in segment_runs if token != pad)
+    texts = [media.tokenizer.decode([token for token, _ in segment_runs]) for segment_runs in runs]
+    assert texts == [
+        "<|media_begin|>video 300x200<|media_content|>00:00:00.000<|media_pad|>",
+        "00:00:00.500<|media_pad|><|media_end|>",
+    ]
+    # The pieces are tokenized on their own; here that is the same as the whole prompt tokenized at once.
+    assert [token for segment_runs in runs for token, _ in segment_runs] == media.tokenizer.encode("".join(texts))
+    slot = media.placeholder_token_ids["video"]
+    assert [token for token, _ in runs[0]].count(slot) == 1 and slot != pad
 
 
 @pytest.mark.parametrize("size", [(100, 57), (8000, 300)], ids=["100x57", "8000x300_resized"])
@@ -224,6 +314,18 @@ def test_prepare_takes_read_only_and_flipped_images(media):
         assert np.array_equal(media.prepare("image", view).pixels, media.prepare("image", view.copy()).pixels)
 
 
+def test_video_segment_and_item_pickle(media):
+    """The service sends a segment's item to a runner: its frames go out of band, and the segment is plain fields."""
+    frames = np.stack([random_array(224, 280, seed=s) for s in range(6)])
+    for segment, item in video_segments(media, frames, 8.0):
+        buffers = []
+        stream = pickle.dumps(item, protocol=5, buffer_callback=buffers.append)
+        assert len(stream) < 4096 and len(buffers) == 1
+        back = pickle.loads(stream, buffers=buffers)
+        assert (back.grid_h, back.grid_w) == (item.grid_h, item.grid_w) and np.array_equal(back.frames, item.frames)
+        assert pickle.loads(pickle.dumps(segment)) == segment
+
+
 def test_image_pickles_out_of_band(media):
     """The service sends items between processes: the pixels go out of band, so the stream stays small."""
     item = media.prepare("image", random_array(672, 896))
@@ -236,16 +338,25 @@ def test_image_pickles_out_of_band(media):
 
 
 def test_prepare_does_not_import_ttnn(media_args):
-    """The constructor, prepare and stored_nbytes run where the service prepares images, which may have no ttnn
-    (expansion too; the constructor imports only tiktoken). A fresh interpreter, since this one
-    has ttnn imported already."""
+    """The constructor, prepare, plan_video, prepare_video_segment and stored_nbytes run where the service prepares
+    media, which may have no ttnn (expansion too; the constructor imports only tiktoken), and none of them imports
+    PyAV: they read what the service hands them. A fresh interpreter, since this one has ttnn imported already."""
     code = (
         "import sys, numpy as np\n"
+        "from fractions import Fraction\n"
+        "from types import SimpleNamespace as NS\n"
+        "from models.common.video_info import VideoInfo\n"
         "from models.experimental.kimi_k3_moonvit_v2.service.media import KimiK3Media\n"
         f"media = KimiK3Media(*{media_args!r})\n"
         "item = media.prepare('image', np.zeros((30, 40, 3), np.uint8))\n"
         "media.stored_nbytes(item)\n"
+        "segments = media.plan_video(VideoInfo(5, Fraction(8), 224, 168))\n"
+        "frame = NS(to_ndarray=lambda format: np.zeros((168, 224, 3), np.uint8))\n"
+        "for segment in segments:\n"
+        "    media.expansion(segment)\n"
+        "    media.stored_nbytes(media.prepare_video_segment([frame] * len(segment.frame_indices), segment))\n"
         "assert 'ttnn' not in sys.modules, 'ttnn imported'\n"
+        "assert 'av' not in sys.modules, 'PyAV imported'\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True, cwd=Path(__file__).parents[4])
 
@@ -404,8 +515,8 @@ def test_load_rejects_before_ttnn(media, expect_error, weights_path, mesh, optio
     """Bad inputs raise before load touches ttnn or the chips."""
     with expect_error(ValueError, message):
         media.load(mesh, weights_path, "image", options)
-    with expect_error(ValueError, "does not accept video"):
-        media.load(mesh, weights_path, "video", options)
+    with expect_error(ValueError, "does not accept audio"):
+        media.load(mesh, weights_path, "audio", options)
 
 
 @pytest.mark.parametrize(
@@ -458,7 +569,13 @@ def test_stub_does_not_import_ttnn(media_args):
         f"media = KimiK3Media(*{media_args!r})\n"
         "media.load(None, '', 'image', {'stub_embeddings': True})\n"
         "item = media.prepare('image', np.zeros((30, 40, 3), np.uint8))\n"
-        "media.encode([item], [memoryview(bytearray(media.stored_nbytes(item)))])\n"
+        "from fractions import Fraction\n"
+        "from types import SimpleNamespace as NS\n"
+        "from models.common.video_info import VideoInfo\n"
+        "(segment,) = media.plan_video(VideoInfo(3, Fraction(8), 224, 168))\n"
+        "frame = NS(to_ndarray=lambda format: np.zeros((168, 224, 3), np.uint8))\n"
+        "video = media.prepare_video_segment([frame] * 3, segment)\n"
+        "media.encode([item, video], [memoryview(bytearray(media.stored_nbytes(i))) for i in (item, video)])\n"
         "media.close()\n"
         "assert 'ttnn' not in sys.modules, 'ttnn imported'\n"
     )
@@ -495,3 +612,24 @@ def test_stub_encode_writes_a_value_prefill_reads(stub_media):
     (pads,) = [n for token, n in media.expansion(item) if token == media.placeholder_token_ids["image"]]
     assert rows.shape == (pads, TEXT_HIDDEN) == (item.n_tokens, TEXT_HIDDEN)
     assert np.array_equal(rows, _stub_rows(item, TEXT_HIDDEN))
+
+
+@pytest.mark.parametrize("num_frames", [1, 5, 9])
+def test_stub_encode_writes_a_video_segment_value_prefill_reads(media, num_frames):
+    """Each segment of a video is encoded into a stored value of its own, kind "video", with one row per <|media_pad|>
+    of that segment's expansion: what one media ref of the prefill names."""
+    frames = np.stack([random_array(168, 224, seed=s) for s in range(num_frames)])
+    prepared = video_segments(media, frames, 8.0)
+    assert [len(segment.frame_indices) for segment, _ in prepared] == [4] * (num_frames // 4) + [num_frames % 4]
+    items = [item for _, item in prepared]
+    media.load(None, "", "video", {"stub_embeddings": True})
+    bufs = [memoryview(bytearray(media.stored_nbytes(item))) for item in items]
+    media.encode(items, bufs)
+    media.close()
+    for (segment, item), buf in zip(prepared, bufs):
+        fetched = memoryview(bytes(buf))
+        assert media_format.Header.read(fetched).kind == "video" and bytes(fetched[:16]) == bytes([1]) + bytes(15)
+        (pads,) = [n for token, n in media.expansion(segment) if token == media.embedding_token_ids["video"]]
+        rows = media_format.embeddings(fetched, TEXT_HIDDEN)
+        assert rows.shape == (pads, TEXT_HIDDEN) == (48, TEXT_HIDDEN)
+        np.testing.assert_array_equal(rows, _stub_rows(item, TEXT_HIDDEN))

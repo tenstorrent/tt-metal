@@ -7,7 +7,7 @@
 This is the validation of the *validator* — it compares the device's context-KV build to the
 ground truth produced by the actual HF drafter's forward.
 
-    DFLASH_HF_MODEL=/path/to/Kimi-K2.x-DFlash MESH_DEVICE=8x4 \
+    DFLASH_HF_MODEL=/path/to/Kimi-K3-DSpark MESH_DEVICE=8x4 \
     pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash.py -svv
 
 ``test_dflash_golden_pcc`` instead feeds a GPU trace's own taps and compares against the context K/V the GPU
