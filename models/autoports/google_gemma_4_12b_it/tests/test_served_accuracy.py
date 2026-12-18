@@ -92,7 +92,7 @@ def main():
     replay = [t for t in os.environ.get("SA_REPLAY", "").split(",") if t]  # goldens/replay/<name> (replay_ref.py)
     max_len = int(os.environ.get("SA_MAXLEN", 33280 if (do_long or replay) else 4096))
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=256 << 20)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=512 << 20)
     report = {"p0": p0, "chunk": chunk}
     try:
         M = Gemma4ForCausalLM.initialize_vllm_model(None, mesh, 1, max_len)
