@@ -65,6 +65,10 @@ ALWI void copy_init(LLKOperand<Format, Shape> src) {
 template <bool direct, DataFormat Format, TensorShape Shape>
 ALWI void copy_tile(LLKOperand<Format, Shape> src, std::uint32_t itile, std::uint32_t dst_tile_index) {
     copy_check<direct, Format, Shape>();
+#ifdef ARCH_QUASAR
+    UNPACK((ckernel::experimental::llk_detail::tdma_guard_check_base<ckernel::experimental::llk_detail::UNP0>(
+        src.l1_address)));
+#endif
     constexpr auto DESC = LLKOperand<Format, Shape>::descriptor;
     if constexpr (direct) {
         UNPACK((llk_unpack_A_to_dest<DESC, DST_ACCUM_MODE>(detail::tile_address(src, itile), dst_tile_index)));
@@ -149,8 +153,9 @@ ALWI void copy_direct_to_dest_init(LLKOperand<Format, Shape> src) {
 /**
  * Id-free datacopy, Src path. Copies tile `itile` of `src` through SrcA into DST. Blackhole: the unpack address is
  * `tile_address(src, itile)` (src.l1_address is the buffer base). Quasar: L1 tile src.entry_idx + itile *
- * src.stride_tiles, relative to the init's buffer-descriptor base. Requires copy_src_to_dest_init, and the DST
- * register to be acquired (tile_regs_acquire) before this call.
+ * src.stride_tiles, relative to the init's buffer-descriptor base, so `src` must be based where the last init
+ * programmed: re-init before copying from another buffer (an LLK-assert build checks this). Requires
+ * copy_src_to_dest_init, and the DST register to be acquired (tile_regs_acquire) before this call.
  *
  * | Param Type | Name | Description | Type | Valid Range | Required |
  * |------------|------|-------------|------|-------------|----------|
@@ -171,7 +176,8 @@ ALWI void copy_src_to_dest_tile(LLKOperand<Format, Shape> src, std::uint32_t iti
  * Id-free datacopy, direct path. Unpacks tile `itile` of `src` straight into DST. Requires copy_direct_to_dest_init,
  * and the DST register to be acquired (tile_regs_acquire). The copy itself does not borrow: the caller must wrap the
  * copies in ONE experimental::tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>() /
- * experimental::tile_regs_return<DstClient::MATH, DstClient::UNPACK>() pair (a no-op on Blackhole).
+ * experimental::tile_regs_return<DstClient::MATH, DstClient::UNPACK>() pair (a no-op on Blackhole). Quasar: as
+ * copy_src_to_dest_tile, re-init before copying from another buffer (an LLK-assert build checks this).
  *
  * | Param Type | Name | Description | Type | Valid Range | Required |
  * |------------|------|-------------|------|-------------|----------|
