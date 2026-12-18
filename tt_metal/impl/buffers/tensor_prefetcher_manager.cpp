@@ -32,6 +32,7 @@
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/data_formats/tile.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
@@ -73,16 +74,6 @@ constexpr std::string_view kBenchmarkTimerName = "TENSOR_PREFETCHER_MPFE_ACTIVE_
 constexpr const char* kKernelPath = "tt_metal/impl/buffers/kernels/tensor_prefetcher.cpp";
 
 inline uint32_t align_up(uint32_t a, uint32_t align) { return (a + align - 1) & ~(align - 1); }
-
-uint32_t get_mpfe_port(const metal_SocDescriptor& soc_desc, const CoreCoord& sender_logical_core) {
-    const CoreCoord sender_physical = soc_desc.get_physical_dram_core_from_logical(sender_logical_core);
-    const tt::umd::CoreCoord sender_subchannel = soc_desc.translate_coord_to(
-        tt::umd::CoreCoord(sender_physical.x, sender_physical.y, tt::CoreType::DRAM, tt::CoordSystem::TRANSLATED),
-        tt::CoordSystem::LOGICAL);
-    // MPFE P0 is tied off. Blackhole DRAM tiles D0..D2 (logical subchannels 0..2)
-    // enter through the register-map ports P1..P3.
-    return sender_subchannel.y + 1;
-}
 
 // Look up a Tensor Prefetcher benchmark environment variable by suffix.
 const char* benchmark_mpfe_env(std::string_view suffix, std::string& name) {
@@ -245,6 +236,13 @@ TensorPrefetcherTensorLayout compute_tensor_layout_krow_major(
     const auto* ref_buffer = t.mesh_buffer().get_reference_buffer();
     const auto shard_shape = ref_buffer->shard_spec().shape();
     const uint32_t tile_bytes = tt::tile_size(datatype_to_dataformat_converter(t.dtype()));
+    const uint32_t dram_tile_stride = static_cast<uint32_t>(ref_buffer->aligned_page_size());
+    TT_FATAL(
+        dram_tile_stride == tile_bytes,
+        "Tensor prefetcher (K-row-major): DRAM-padded tiles (aligned_page_size {} B != tile_size {} B, e.g. MX "
+        "formats) require receiver-contiguous NdShardSpec weights on a dispatch-engine prefetcher.",
+        dram_tile_stride,
+        tile_bytes);
     TT_FATAL(
         shard_shape[0] % tt::constants::TILE_HEIGHT == 0 && shard_shape[1] % tt::constants::TILE_WIDTH == 0,
         "Tensor prefetcher requires tile-aligned shards; got shard_shape=({}, {}), tile=({}, {})",
@@ -391,10 +389,18 @@ TensorPrefetcherTensorLayout compute_tensor_layout_recv_contig(
         n_per_recv);
 
     const uint32_t tile_bytes = tt::tile_size(datatype_to_dataformat_converter(t.dtype()));
+    const uint32_t dram_tile_stride =
+        static_cast<uint32_t>(t.mesh_buffer().get_reference_buffer()->aligned_page_size());
+    TT_FATAL(
+        dram_tile_stride >= tile_bytes,
+        "Receiver-contiguous Tensor prefetcher: DRAM aligned_page_size ({} B) < tile_size ({} B)",
+        dram_tile_stride,
+        tile_bytes);
+    const bool dram_tiles_padded = dram_tile_stride != tile_bytes;
     TT_FATAL(block_count > 0, "Tensor prefetcher block_count must be > 0");
     // K must divide evenly into block_count K-blocks. A ceil here would make the kernel push
     // block_count * ceil(K_tiles/block_count) K-rows per receiver — more than the slab
-    // (recv_stride = K_tiles * n_per_recv * tile_bytes) holds — so the last block over-reads
+    // (recv_stride = K_tiles * n_per_recv * dram_tile_stride) holds — so the last block over-reads
     // into the next receiver's slab (or past the buffer for the last slab). For a matmul-fed
     // weight, compute block_count via tensor_prefetcher_block_count_for_matmul_1d(), which
     // also pins block_count == ring_size.
@@ -406,6 +412,7 @@ TensorPrefetcherTensorLayout compute_tensor_layout_recv_contig(
         block_count,
         k_tiles_raw % block_count);
     const uint32_t k_block_w_tiles = k_tiles_raw / block_count;
+    const uint32_t tiles_per_block = k_block_w_tiles * n_per_recv;
 
     const uint32_t noc_max_burst = MetalContext::instance(context_id).hal().get_noc_max_burst_size_bytes();
     const auto [coalesced_page_size, coalesced_num_pages] = pick_page_size(noc_max_burst, n_per_recv, tile_bytes);
@@ -415,8 +422,9 @@ TensorPrefetcherTensorLayout compute_tensor_layout_recv_contig(
         coalesced_page_size,
         noc_max_burst);
 
-    const uint32_t bytes_per_recv_per_block = k_block_w_tiles * n_per_recv * tile_bytes;
-    const uint32_t group_bytes = k_tiles_raw * n_per_recv * tile_bytes;
+    const uint32_t bytes_per_recv_per_block = tiles_per_block * tile_bytes;
+    const uint32_t dram_block_stride = tiles_per_block * dram_tile_stride;
+    const uint32_t group_bytes = k_tiles_raw * n_per_recv * dram_tile_stride;
     const uint32_t recv_stride_bytes = num_groups * group_bytes;
 
     // Fit ladder. Rung 1: full block fits in one stage-third (the kernel uses
@@ -473,11 +481,16 @@ TensorPrefetcherTensorLayout compute_tensor_layout_recv_contig(
     g.num_sub = num_sub;
     g.M = 1;  // unused in recv-contig (no N-chunking)
     g.rows_per_sub = rows_per_sub;
-    g.coalesced_page_size = coalesced_page_size;
-    g.coalesced_num_pages = coalesced_num_pages;
+    // When DRAM pages carry per-tile alignment padding (e.g. Quasar MX formats: 544 B MXFP4 tile at
+    // 576 B DRAM stride, 1056 B MXFP8 tile at 1088 B DRAM stride), block_stride_bytes > page_bytes_per_recv
+    // signals the dispatch-engine reader (tensor_prefetcher_reader.cpp) to unpack one tile at a time from
+    // DRAM stride (sub_stride_bytes) into tightly packed L1 tiles (coalesced_page_size, coalesced_num_pages
+    // tiles per block). Non-padded formats keep coalesced_* and sub_stride_bytes unchanged.
+    g.coalesced_page_size = dram_tiles_padded ? tile_bytes : coalesced_page_size;
+    g.coalesced_num_pages = dram_tiles_padded ? tiles_per_block : coalesced_num_pages;
     g.sub_chunk_bytes = sub_chunk_bytes;
-    g.sub_stride_bytes = rows_per_sub * n_per_recv * tile_bytes;
-    g.block_stride_bytes = k_block_w_tiles * n_per_recv * tile_bytes;  // within-slab K-block stride
+    g.sub_stride_bytes = dram_tiles_padded ? dram_tile_stride : rows_per_sub * n_per_recv * tile_bytes;
+    g.block_stride_bytes = dram_block_stride;  // within-slab K-block DRAM stride
     g.page_bytes_per_recv = page_bytes_per_recv;
     g.layout_mode = static_cast<uint32_t>(LayoutMode::ReceiverContiguous);
     g.target_per_visit_pages = target_per_visit_pages;
@@ -534,42 +547,72 @@ struct SelectorLocation {
 // page names its core's virtual coordinates. The address is mesh-uniform. One page serves every device, so
 // the devices must agree on the endpoint, which is resolved per device because DRAM harvesting may move it;
 // bank 0 is the same on every device.
+//
+// A NONZERO_MASK selector holds one word per group; an INDEX_LIST selector holds one per group id it lists, in
+// order, and may also be a TILE row no wider than a tile face, whose ids then sit in face 0's first row at the
+// same offsets a ROW_MAJOR stick has. `num_words` is how many words the kernel reads: the weight's group count
+// for a mask, the list length for a list.
 SelectorLocation resolve_group_selector(
     const MeshDevice& mesh_device,
     const std::vector<IDevice*>& devices,
-    const MeshTensor& mask,
-    uint32_t num_groups,
+    const experimental::TensorPrefetcherGroupSelector& selector,
+    uint32_t num_words,
     uint32_t tensor_idx) {
-    TT_FATAL(
-        num_groups <= kTensorPrefetcherSelectorMaxEntries,
-        "Tensor prefetcher input {}: a group selector reads one mask word per group into a {}-entry scratch, but the "
-        "weight has {} groups",
-        tensor_idx,
-        kTensorPrefetcherSelectorMaxEntries,
-        num_groups);
+    const MeshTensor& mask = selector.mask.get();
+    const bool index_list = selector.mode == experimental::TensorPrefetcherGroupSelectorMode::IndexList;
+    const std::string_view word_kind = index_list ? "listed group id" : "group";
     TT_FATAL(
         &mask.device() == &mesh_device,
-        "Tensor prefetcher input {}: the group selector mask must live on the prefetcher's mesh device",
+        "Tensor prefetcher input {}: the group selector must live on the prefetcher's mesh device",
         tensor_idx);
-    TT_FATAL(
-        mask.layout() == Layout::ROW_MAJOR,
-        "Tensor prefetcher input {}: the group selector mask must be ROW_MAJOR, got {}",
-        tensor_idx,
-        mask.layout());
-    TT_FATAL(
-        mask.dtype() == DataType::BFLOAT16 || mask.dtype() == DataType::UINT16,
-        "Tensor prefetcher input {}: the group selector mask holds one 16-bit word per group, so it must be BFLOAT16 "
-        "or UINT16, got {}",
-        tensor_idx,
-        mask.dtype());
     const auto& mask_shape = mask.logical_shape();
     TT_FATAL(
-        mask.logical_volume() == mask_shape[-1] && mask_shape[-1] == num_groups,
-        "Tensor prefetcher input {}: the group selector mask must be a single row of one entry per group ({}), got "
-        "shape {}",
+        mask.logical_volume() == mask_shape[-1] && mask_shape[-1] == num_words,
+        "Tensor prefetcher input {}: the group selector must be a single row of one entry per {} ({}), every dim but "
+        "the last 1, got shape {}",
         tensor_idx,
-        num_groups,
+        word_kind,
+        num_words,
         mask_shape);
+    TT_FATAL(
+        num_words >= 1 && num_words <= kTensorPrefetcherSelectorMaxEntries,
+        "Tensor prefetcher input {}: the kernel reads one group selector word per {} into a {}-entry scratch, so it "
+        "takes 1 to {} of them, got {}",
+        tensor_idx,
+        word_kind,
+        kTensorPrefetcherSelectorMaxEntries,
+        kTensorPrefetcherSelectorMaxEntries,
+        num_words);
+    TT_FATAL(
+        mask.dtype() == DataType::UINT16 || (!index_list && mask.dtype() == DataType::BFLOAT16),
+        "Tensor prefetcher input {}: the group selector holds 16-bit words: UINT16 ids for an index list, BFLOAT16 or "
+        "UINT16 for a mask; got {}",
+        tensor_idx,
+        mask.dtype());
+    const bool tile_list = index_list && mask.layout() == Layout::TILE;
+    TT_FATAL(
+        mask.layout() == Layout::ROW_MAJOR || tile_list,
+        "Tensor prefetcher input {}: the group selector must be ROW_MAJOR (an index list may also be TILE), got {}",
+        tensor_idx,
+        mask.layout());
+    if (tile_list) {
+        const Tile& tile = mask.tensor_spec().tile();
+        // Transposed within its faces, a tile stores face 0's first row down its first column, face height words
+        // apart, so the ids are no longer at a stick's offsets.
+        TT_FATAL(
+            !tile.get_transpose_within_face(),
+            "Tensor prefetcher input {}: a TILE index-list group selector must not transpose within its faces, which "
+            "would spread its ids a face height apart; use an untransposed tile or ROW_MAJOR",
+            tensor_idx);
+        const uint32_t face_width = tile.get_face_shape()[1];
+        TT_FATAL(
+            num_words <= face_width,
+            "Tensor prefetcher input {}: a TILE index-list group selector keeps its ids in the first row of tile face "
+            "0, so it holds at most {} ids, got {}; untilize it to name more",
+            tensor_idx,
+            face_width,
+            num_words);
+    }
 
     const MemoryConfig& memory_config = mask.memory_config();
     auto& cluster = mesh_device.impl().metal_env().get_cluster();
@@ -589,12 +632,19 @@ SelectorLocation resolve_group_selector(
                                      .get_preferred_worker_core_for_dram_view(static_cast<int>(channel), /*noc=*/0);
             here.noc_xy = pack_virtual_xy(xy);
             here.addr = static_cast<uint32_t>(mask.mesh_buffer().get_reference_buffer()->page_address(0, 0));
+        } else if (memory_config.buffer_type() == BufferType::L1 && !memory_config.is_sharded()) {
+            // Page 0 of an interleaved buffer sits in bank 0, here the L1 bank of one worker core.
+            const Buffer* reference = mask.mesh_buffer().get_reference_buffer();
+            const CoreCoord xy =
+                device->worker_core_from_logical_core(reference->allocator()->get_logical_core_from_bank_id(0));
+            here.noc_xy = pack_virtual_xy(xy);
+            here.addr = static_cast<uint32_t>(reference->page_address(0, 0));
         } else {
             TT_FATAL(
                 memory_config.buffer_type() == BufferType::L1 && mask.shard_spec().has_value() &&
                     mask.shard_spec()->grid.num_cores() == 1,
-                "Tensor prefetcher input {}: the group selector mask must be DRAM interleaved or sharded onto a single "
-                "L1 core, got {}",
+                "Tensor prefetcher input {}: the group selector must be DRAM interleaved, L1 interleaved or sharded "
+                "onto a single L1 core, got {}",
                 tensor_idx,
                 memory_config);
             const CoreCoord xy =
@@ -849,17 +899,18 @@ void TensorPrefetcherManager::build_and_launch_programs(
             uint32_t ordinary_mpfe_weight = 0;
             bool dynamic_mpfe_weighting = false;
             if (mpfe_policy.has_value()) {
-                const uint32_t free_sender_port = get_mpfe_port(soc_desc, sender_logical_cores_[bank_sender_base]);
-                const uint32_t noc1_sender_port = get_mpfe_port(soc_desc, sender_logical_cores_[bank_sender_base + 1]);
+                const uint32_t free_sender_port = soc_desc.get_gddr_mpfe_port(sender_logical_cores_[bank_sender_base]);
+                const uint32_t noc1_sender_port =
+                    soc_desc.get_gddr_mpfe_port(sender_logical_cores_[bank_sender_base + 1]);
                 own_mpfe_port = controls_ordinary_mpfe ? free_sender_port : noc1_sender_port;
                 own_active_mpfe_weight =
                     controls_ordinary_mpfe ? mpfe_policy->active.free_sender : mpfe_policy->active.noc1_sender;
                 ordinary_mpfe_weight = mpfe_policy->active.ordinary;
                 dynamic_mpfe_weighting = mpfe_policy->dynamic;
                 // Logical DRAM y=0 is the harvest-stable NOC0 worker-endpoint role, not raw
-                // hardware subchannel 0. get_mpfe_port resolves that role through this device's
-                // physical subchannel and maps hardware subchannels 0..2 to MPFE P1..P3.
-                ordinary_mpfe_port = get_mpfe_port(soc_desc, CoreCoord{bank_id, 0});
+                // hardware subchannel 0. get_gddr_mpfe_port resolves that role through this device's
+                // physical subchannel and then to that subchannel's MPFE port.
+                ordinary_mpfe_port = soc_desc.get_gddr_mpfe_port(CoreCoord{bank_id, 0});
             }
 
             std::vector<uint32_t> compile_args = {
@@ -1250,6 +1301,14 @@ std::vector<std::vector<std::vector<uint8_t>>> TensorPrefetcherManager::serializ
         // rotation participates in dedup (slot_equal), so tensors that differ only in rotation get
         // distinct slots.
         layout.streaming = streaming ? 1u : 0u;
+        TT_FATAL(
+            layout.layout_mode != static_cast<uint32_t>(LayoutMode::ReceiverContiguous) ||
+                layout.block_stride_bytes == layout.page_bytes_per_recv || on_dispatch_engine(),
+            "Tensor prefetcher: DRAM-padded tiles (block_stride {} B != payload {} B, e.g. MX formats) for input "
+            "tensor {} are only supported on dispatch-engine prefetcher readers.",
+            layout.block_stride_bytes,
+            layout.page_bytes_per_recv,
+            tensor_idx);
         // One read of a K-row-major bank shard feeds every receiver of that bank, so its sender has to
         // own them all, and every bank's shard is sliced by the same receiver count.
         TT_FATAL(
@@ -1326,9 +1385,18 @@ std::vector<std::vector<std::vector<uint8_t>>> TensorPrefetcherManager::serializ
                 "Tensor prefetcher input {} has a group selector but is not a grouped weight: give it a "
                 "receiver-contiguous NdShardSpec shard of (num_groups, K, N / ring_size)",
                 tensor_idx);
-            entry.selector_mode = TENSOR_PREFETCHER_SELECTOR_NONZERO_MASK;
-            entry.selector = resolve_group_selector(
-                *mesh_device_, devices_, input.group_selector->mask.get(), entry.num_groups, tensor_idx);
+            const bool index_list =
+                input.group_selector->mode == experimental::TensorPrefetcherGroupSelectorMode::IndexList;
+            entry.selector_mode =
+                index_list ? TENSOR_PREFETCHER_SELECTOR_INDEX_LIST : TENSOR_PREFETCHER_SELECTOR_NONZERO_MASK;
+            // For a list, num_groups becomes the list length: the kernel reads that many ids and bounds each one by
+            // the layout (index_list_group_in_range).
+            const uint32_t num_words = index_list
+                                           ? static_cast<uint32_t>(input.group_selector->mask.get().logical_shape()[-1])
+                                           : entry.num_groups;
+            entry.selector =
+                resolve_group_selector(*mesh_device_, devices_, *input.group_selector, num_words, tensor_idx);
+            entry.num_groups = static_cast<uint16_t>(num_words);
         }
         plan->entries.push_back(entry);
     }
@@ -1621,8 +1689,89 @@ void TensorPrefetcherManager::capture(
         "AddTensorPrefetcherRequest: the builder holds requests from a Tensor prefetcher that "
         "has since been stopped. Call clear() on the builder after StopTensorPrefetcher.");
     std::vector<std::shared_ptr<const Request>> requests = build_requests(target, device_subset, tensors);
+    CapturedRequests::Group group{
+        .mapping = target.mapping,
+        .recv_index_base_per_sender = target.recv_index_base_per_sender,
+        .first_request = captured.requests.size(),
+        .num_requests = requests.size()};
+    for (const experimental::PrefetcherPipe& pipe : prefetcher_pipes) {
+        group.pipes.push_back(pipe.impl().identity());
+    }
     captured.run_id = run_id_;
     captured.requests.insert(captured.requests.end(), requests.begin(), requests.end());
+    captured.groups.push_back(std::move(group));
+}
+
+TensorPrefetcherManager::CapturedRequests TensorPrefetcherManager::retarget_captured(
+    const CapturedRequests& captured,
+    const std::map<experimental::PrefetcherPipeIdentity, const experimental::PrefetcherPipe*>& replacements) {
+    struct Retarget {
+        size_t group;
+        std::vector<std::reference_wrapper<const experimental::PrefetcherPipe>> pipes;
+        RequestTarget target;
+    };
+    std::vector<Retarget> retargets;
+    for (size_t g = 0; g < captured.groups.size(); ++g) {
+        const auto& group = captured.groups[g];
+        Retarget retarget{.group = g};
+        for (const auto identity : group.pipes) {
+            const auto it = replacements.find(identity);
+            if (it == replacements.end()) {
+                continue;
+            }
+            TT_FATAL(
+                it->second != nullptr,
+                "A PrefetcherPipe of a recorded Tensor prefetcher request is replaced by two different pipes in one "
+                "update_args() call");
+            retarget.pipes.emplace_back(*it->second);
+        }
+        if (retarget.pipes.empty()) {
+            continue;
+        }
+        TT_FATAL(
+            retarget.pipes.size() == group.pipes.size(),
+            "A recorded Tensor prefetcher request uses {} PrefetcherPipes, but update_args() replaces only {} of them. "
+            "Replace all of them in one call.",
+            group.pipes.size(),
+            retarget.pipes.size());
+        retarget.target = target_for(retarget.pipes);
+        TT_FATAL(
+            retarget.target.mapping == group.mapping &&
+                retarget.target.recv_index_base_per_sender == group.recv_index_base_per_sender,
+            "The pipes that replace those of a recorded Tensor prefetcher request must have the same senders, "
+            "receivers and slab bases, in the same order");
+        retargets.push_back(std::move(retarget));
+    }
+
+    CapturedRequests retargeted = captured;
+    if (retargets.empty()) {
+        return retargeted;
+    }
+    auto lock = lock_api_function_();
+    TT_FATAL(
+        active_ && captured.run_id == run_id_,
+        "This command list records Tensor prefetcher requests, but the Tensor prefetcher they were recorded for "
+        "is no longer running. Rebuild the command list after StartTensorPrefetcher.");
+    for (const auto& [g, pipes, target] : retargets) {
+        auto& group = retargeted.groups[g];
+        for (size_t r = group.first_request; r < group.first_request + group.num_requests; ++r) {
+            auto request = std::make_shared<Request>(*captured.requests[r]);
+            for (size_t s = 0; s < request->sender_pages.size(); ++s) {
+                auto* header = reinterpret_cast<TensorPrefetcherRequestHeader*>(request->sender_pages[s].data());
+                header->prefetch.target_config_page_addr = target.config_page_addr_per_sender[s];
+            }
+            retargeted.requests[r] = std::move(request);
+        }
+        const std::vector<uint32_t> sender_indices = sender_indices_for_target(target);
+        for (size_t s = 0; s < sender_indices.size(); ++s) {
+            record_drain_target(
+                sender_indices[s], target.config_page_addr_per_sender[s], target.config_page_alloc_per_sender[s]);
+        }
+        for (size_t p = 0; p < pipes.size(); ++p) {
+            group.pipes[p] = pipes[p].get().impl().identity();
+        }
+    }
+    return retargeted;
 }
 
 void TensorPrefetcherManager::replay_captured_nolock(const CapturedRequests& captured) {

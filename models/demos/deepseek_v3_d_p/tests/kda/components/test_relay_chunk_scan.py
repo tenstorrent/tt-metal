@@ -14,11 +14,7 @@ from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kda.ops import sigmoid_gated_rms_norm_reference
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
-    make_actual_start,
-)
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     assert_device_time,
     closed_form_tensor,
@@ -27,6 +23,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     median_device_us,
     pack_complement,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.kda.config import kimi_k3_program_config
@@ -50,7 +47,7 @@ _PROGRAM_CONFIG = kimi_k3_program_config(active_seq_len_local=_ROWS, tp_ccl_topo
 _MATH_FIDELITY = _PROGRAM_CONFIG.affine_prefix_math_fidelity
 
 
-# SP takes mesh axis 0, except on a 4x4 stage, whose SP ring is its X-wrapped axis 1 (run_4x4_stage_tests.sh).
+# SP takes mesh axis 0.
 _MESH = pytest.mark.parametrize(
     "mesh_device,device_params",
     [
@@ -72,7 +69,7 @@ _MESH = pytest.mark.parametrize(
 
 
 def _sp_axis(mesh_device) -> int:
-    return 1 if tuple(mesh_device.shape) == (4, 4) else 0
+    return 0
 
 
 def _sp_tp(mesh_device) -> tuple[int, int]:
@@ -235,7 +232,13 @@ class _Transforms:
                 nrmse_threshold=0.01,
             )
             got_carry = ttnn.to_torch(local_carry).double()
-            assert_accurate(expected_carry.float(), got_carry.float(), name=f"carry {name}", nrmse_threshold=0.03)
+            assert_accurate(
+                expected_carry.float(),
+                got_carry.float(),
+                name=f"carry {name}",
+                nrmse_threshold=0.03,
+                pcc_threshold=0.999,
+            )
             if chained_final is not None:
                 relay_error = torch.linalg.vector_norm(got_carry - expected_carry).item()
                 chain_error = torch.linalg.vector_norm(chained_final - expected_carry).item()
@@ -502,6 +505,7 @@ def test_relay_chunk_scan_applies_the_final_transition_of_a_separated_tail(mesh_
             ttnn.to_torch(local_carry),
             name=f"carry start={start} end={end} rank={rank} tp={tp}",
             nrmse_threshold=0.03,
+            pcc_threshold=0.999,
         )
     for tensor in (output, carry, final_e_tt, final_b_tt, actual_start, actual_end):
         if tensor is not None:
@@ -609,7 +613,7 @@ def _perf_case(shape: tuple[int, int], topology: str, case_id: str, reference_us
 
 
 # Device-time references in us, with K3's payload and its output gate, two-sided (faster fails too: re-centre it):
-# Galaxy on TorusXY and a 4x4 stage on its X ring. LoudBox and QuietBox (TorusY) report until a CI run gives their
+# Galaxy on TorusXY and a 4x4 stage (SP on its axis-0 line; the X ring is TP's). LoudBox and QuietBox (TorusY) report until a CI run gives their
 # references.
 _PERF_CASES = [
     _perf_case((8, 4), "mesh-8x4", "SP8xTP4", 203.0, 0.05),
@@ -711,7 +715,9 @@ class _ShardedSlab:
     def assert_matches_host(self, name: str) -> None:
         for index, stored in enumerate(ttnn.get_device_tensors(self.slab)):
             rank = _rank_tp(self.mesh_device, index)[0]
-            assert_bit_identical(self.rank_heads(rank), ttnn.to_torch(stored), name=f"{name} slab, device {index}")
+            assert_equal(
+                self.rank_heads(rank), ttnn.to_torch(stored), name=f"{name} slab, device {index}", bitwise=True
+            )
 
 
 def _tensor_state_call(relay, transforms, initial: torch.Tensor, start: int, end: int | None):
@@ -750,7 +756,9 @@ def _assert_outputs(
     chunks = _rank_chunks(_sp_tp(mesh_device)[0], start, end)
     for index, (reference, local) in enumerate(zip(expected, ttnn.get_device_tensors(output), strict=True)):
         rows = 32 * chunks[_rank_tp(mesh_device, index)[0]][0]
-        assert_bit_identical(reference[:, :rows], ttnn.to_torch(local)[:, :rows], name=f"{name} output, device {index}")
+        assert_equal(
+            reference[:, :rows], ttnn.to_torch(local)[:, :rows], name=f"{name} output, device {index}", bitwise=True
+        )
 
 
 def _sharded_cases(sp_size: int) -> list[tuple[int, int, int, int | None]]:

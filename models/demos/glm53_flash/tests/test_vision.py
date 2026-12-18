@@ -19,7 +19,9 @@ HF fp32 as HF's own bf16 run is, minus a margin.
 
 Tests: (1) patch embed, every block on the HF block input (real activations) and the post-norm +
 downsample + merger tail; (2) the full tower on device vs the HF per-image features, parametrized
-over the weight dtype (bf16 default, bfp8_b option).
+over the weight dtype (bf16 default, bfp8_b option) and the mesh (1x1; 8x4 on a Galaxy: ``-k 8x4``), and
+with bf16 weights the traced tower (``multimodal.TowerTraces``: one replay per patch bucket, one image per
+chip) bit-exact against the eager per-image calls.
 """
 
 from __future__ import annotations
@@ -79,9 +81,13 @@ def build_hf_vision(snapshot, weights, dtype=torch.float32):
     hf = hf.to_empty(device="cpu")
     missing, unexpected = hf.load_state_dict(weights, strict=False)
     assert not missing and not unexpected, (missing, unexpected)
-    inv_freq, _ = Glm5NextVisionRotaryEmbedding.compute_axial_rope_parameters(vcfg)
-    hf.rotary_pos_emb.inv_freq = inv_freq.clone()
-    hf.rotary_pos_emb.original_inv_freq = inv_freq.clone()
+    rot = hf.rotary_pos_emb
+    if hasattr(Glm5NextVisionRotaryEmbedding, "compute_axial_rope_parameters"):
+        inv_freq, _ = Glm5NextVisionRotaryEmbedding.compute_axial_rope_parameters(vcfg)
+        rot.original_inv_freq = inv_freq.clone()
+    else:  # transformers 5.16: the module's own dim / theta (the meta init left the buffer unset)
+        inv_freq = 1.0 / (rot.theta ** (torch.arange(0, rot.dim, 2, dtype=torch.float) / rot.dim))
+    rot.inv_freq = inv_freq.clone()
     return hf.to(dtype).eval()
 
 
@@ -97,6 +103,10 @@ def ref():
     images = synthetic_images()
     feats = proc(images=[images[n] for n in IMAGE_NAMES], return_tensors="pt")
     pv, grid = feats["pixel_values"], feats["image_grid_thw"]
+    extra = []  # (pixel_values, grid) of a 336x336 and a 672x448 image: 576 and 1536 patches (the traced tower test)
+    for name, size in (("stripes", (336, 336)), ("textured_shapes", (672, 448))):
+        f = proc(images=[images[name].resize(size)], return_tensors="pt")
+        extra.append((f["pixel_values"], f["image_grid_thw"]))
     logger.info(f"processor {type(proc).__name__}: pixel_values {tuple(pv.shape)} grid_thw {grid.tolist()}")
 
     block_io: list[tuple[torch.Tensor, torch.Tensor]] = [None] * cfg.depth
@@ -132,6 +142,7 @@ def ref():
         features=features,
         floor=floor,
         split=split,
+        extra=extra,
     )
 
 
@@ -179,11 +190,17 @@ def test_vision_blocks(mesh_device, ref):
     assert min(ps.values()) >= PCC_BAR
 
 
-@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 64 << 20}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(1, 1), (8, 4)], ids=["1x1", "8x4"], indirect=True)
 @pytest.mark.parametrize("weight_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["bf16", "bfp8"])
 def test_vision_tower(mesh_device, ref, weight_dtype):
     """Full tower on device vs HF ``get_image_features`` (fp32), per image; bf16 weights (default) at the
-    0.995 bar, bfp8_b weights (option) at their documented bar."""
+    0.995 bar, bfp8_b weights (option) at their documented bar. bf16: the traced tower (``TowerTraces`` at the 1024
+    and 2048-patch buckets: one replay holds one image per chip) equals the eager per-image calls bit for bit -- the
+    four images with a 576-patch and a 1536-patch one (other window bounds, two buckets), one image alone (written to
+    every chip), one window more than the chips, and the 1536-patch image as row bands of <= 1024 patches -- in the
+    replays the chips need, with no program built after the captures -- for the default tower and for the stack
+    encoder's L1-bounded one (which also meets the PCC bars)."""
     cfg = ref["cfg"]
     tower = TtVisionTower(mesh_device, cfg, ref["weights"], weight_dtype=weight_dtype)
     inputs = tower.prepare_inputs(ref["pv"], ref["grid"])
@@ -201,3 +218,59 @@ def test_vision_tower(mesh_device, ref, weight_dtype):
         f"image_start {cfg.image_start_token_id} / image_end {cfg.image_end_token_id}"
     )
     _check_images(ps, ref["floor"], PCC_BAR if weight_dtype == ttnn.bfloat16 else BFP8_BAR)
+    if weight_dtype != ttnn.bfloat16:
+        return
+    from models.demos.glm53_flash.tt.mm_inputs import MMItem
+    from models.demos.glm53_flash.tt.multimodal import TowerTraces, vision_features
+
+    def item(p, g):
+        g = g.reshape(1, 3)
+        return MMItem("image", p.float(), g, offset=0, length=int(g.prod()) // cfg.merge_group)
+
+    sizes = [int(g.prod()) for g in ref["grid"]]
+    base = [item(p, g) for p, g in zip(torch.split(ref["pv"], sizes), ref["grid"])]
+    extra = [item(p, g) for p, g in ref["extra"]]
+    assert extra[0].n_patches < 1024 < extra[1].n_patches <= 2048, [it.n_patches for it in extra]
+    n = int(mesh_device.get_num_devices())
+    many = [base[k % len(base)] for k in range(n + 1)]
+
+    def traced_check(tw, label):
+        eager = dict(zip(map(id, base + extra), vision_features(tw, base + extra, max_patches=2048)))
+        banded = vision_features(tw, extra[1:], max_patches=1024)
+        traces = TowerTraces(tw, mesh_device, [1024, 2048])
+        traces.prepare()
+        programs = mesh_device.num_program_cache_entries()
+        mesh_device.set_program_cache_misses_allowed(False)  # as served: no program after the captures
+        try:
+            traces.capture()
+            runs = {
+                "4 + 576 + 1536 patches": (vision_features(tw, base + extra, max_patches=2048, traces=traces),
+                                           [eager[id(it)] for it in base + extra]),
+                "one image": (vision_features(tw, extra[:1], max_patches=2048, traces=traces), [eager[id(extra[0])]]),
+                f"{n + 1} windows": (vision_features(tw, many, max_patches=2048, traces=traces),
+                                     [eager[id(it)] for it in many]),
+                "row bands": (vision_features(tw, extra[1:], max_patches=1024, traces=traces), banded),
+            }  # fmt: skip
+        finally:
+            mesh_device.set_program_cache_misses_allowed(True)
+        replays = traces.replays
+        traces.release()
+        exact = {
+            k: len(got) == len(want) and all(torch.equal(x, y) for x, y in zip(got, want))
+            for k, (got, want) in runs.items()
+        }
+        want_replays = -(-5 // n) + 1 + 1 + -(-(n + 1) // n) + -(-2 // n)
+        logger.info(f"{label}: traced on {n} chip(s), {replays} replays (expected {want_replays}), bit-exact {exact}")
+        assert all(exact.values()) and replays == want_replays
+        assert mesh_device.num_program_cache_entries() == programs
+        return [eager[id(it)] for it in base]
+
+    traced_check(tower, "default tower")
+    # the stack encoder's L1-bounded tower (DeviceVisionEncoder's tower_kw: explicit matmul configs within 512 KiB of
+    # CBs per core, a 32-row SDPA q chunk, the SwiGLU gate / up as two weights)
+    served = TtVisionTower(mesh_device, cfg, ref["weights"], mm_l1_budget=512 * 1024, sdpa_chunks=(32, 1024),
+                           split_swiglu=True)  # fmt: skip
+    feats = traced_check(served, "served tower")
+    ps = {k: pcc(a, b) for k, a, b in zip(IMAGE_NAMES, feats, ref["features"])}
+    logger.info(f"served tower PCC vs HF fp32: {ps}")
+    _check_images(ps, ref["floor"])

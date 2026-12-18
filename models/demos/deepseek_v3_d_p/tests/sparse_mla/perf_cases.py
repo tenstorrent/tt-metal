@@ -7,7 +7,8 @@
 Boxes, from the device count and TT_MESH_GRAPH_DESC_PATH:
   * Galaxy: 8x4, SP=8 on mesh axis 0, torus XY, 5k chunks.
   * Galaxy 4x4: one 4x4 prefill stage on a tray half (tests/run_4x4_stage_tests.sh; [LINE, RING] descriptor): SP=4
-    on the axis-1 ring, TP=4 on the axis-0 line, torus X, 2.5k chunks over the same 50k / 500k contexts.
+    on mesh axis 0, TP=4 on the axis-1 ring (as the models' 4x4 stages), torus X, 2.5k chunks over the same 50k / 500k
+    contexts.
   * Galaxy 4x4 subtorus: the same stage on the 16-chip subtorus (single_bh_galaxy_subtorus_xy4 descriptor; its header
     names the chips to make visible): rings on both axes, torus XY.
   * LoudBox: 2x4, SP on axis 0, Fabric2D (QuietBox 2x2 for the exploration matrix).
@@ -30,6 +31,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import random_mla_weights
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.reference import pretrained_mla_weights
 from models.demos.deepseek_v3_d_p.reference.glm_5_3.block import rms_norm
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     STAGE_4X4_TOPOLOGY,
     fabric2d_device_params,
@@ -44,6 +46,7 @@ from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
+from models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3_1 import KimiK31Adapter
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     MlaKvCache,
     MlaKvCacheFormat,
@@ -52,6 +55,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
 )
 from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows
 
+CI_RUN = os.environ.get("CI") == "true"
 GALAXY_SP = 8
 # Galaxy-global scenario sizes: a 5k chunk over a 50k (warm) or 500k (long) cache. A 4x4 stage runs 2.5k chunks.
 CHUNK_TOKENS = 5120
@@ -60,25 +64,47 @@ WARM_CACHE_TOKENS = 51200
 LONG_CACHE_TOKENS = 512000
 SCENARIO_CACHE_TOKENS = {"warm": WARM_CACHE_TOKENS, "long": LONG_CACHE_TOKENS}
 # Gate cases: (variant, shared_layer). GLM-5.3 also gates a shared layer, which reuses a full layer's top-k and runs
-# no indexer.
+# no indexer. Mistral Large 4 gates one full-indexer RoPE layer, on its own stage only (ML4_GATE_BOXES).
 GATE_CASES = {
     "kimi_k3_1": ("kimi_k3_1", False),
     "glm_5_3": ("glm_5_3", False),
     "glm_5_3-no_indexer": ("glm_5_3", True),
+    "mistral_large_4": ("mistral_large_4", False),
 }
+# Mistral Large 4 runs prefill on a 4x4 [LINE, RING] tray half with SP on the axis-0 line and TP on the ring
+# (manifests/mistral_large_4_4x4.json), not the box's SP axis; its stage opens L1_SMALL at the model's size (sparse
+# SDPA plans its KV staging from the free L1). ML4_PERF_LAYER: a full-indexer RoPE layer that owns its KV, followed by
+# shared layers (16 -> 17, the indexer test's ML4 window), in a stage from the previous full layer (15), as GLM-5.3's.
+ML4_GATE_BOXES = ("Galaxy 4x4",)
+ML4_SP_AXIS = 0
+ML4_PERF_LAYER = 16
 
-# Real-data cases: GLM-5.3 full layers on a real prompt (the 1M golden trace's), from a Galaxy prefill's
-# LayerOutputCapture (test_prefill_transformer_chunked.py) of rows [0, 517120). Shorter caches read a prefix.
+
+def case_sp_axis(case_name: str) -> int:
+    """The SP axis a gate case runs at on this box."""
+    return ML4_SP_AXIS if GATE_CASES[case_name][0] == "mistral_large_4" else BOX.sp_axis
+
+
+# Real-data cases: GLM-5.3 full layers and Kimi-K3.1 DSA layers on a real prompt (the 1M golden trace's), rows
+# [0, 517120); shorter caches read a prefix. GLM-5.3: from a Galaxy prefill's LayerOutputCapture
+# (test_prefill_transformer_chunked.py).
 REAL_DATA_TRACE = Path(
     os.environ.get(
         "GLM53_MLA_REAL_DATA_TRACE", Path(GLM53Adapter.prefill_trace_default).parent / "glm53-real-prompt-517k"
     )
 )
+# Order of the captured depths in Galaxy timing target tuples.
+REAL_GATED = ("64k", "512k")
 # name -> cache tokens; the timed chunk follows the cache.
 REAL_DATA_CASES = {"64k": 61440, "128k": 128000, "256k": 256000, "512k": LONG_CACHE_TOKENS}
 # The full layers whose top-k picks the median and the most distinct rows on this prompt. (The fewest, L2's, times like
 # the median: its dispatch hides under sparse SDPA at every length.)
 REAL_DATA_LAYERS = {"L58-median": 58, "L42-max": 42}
+# Kimi-K3.1 DSA layers on the same prompt (InfiniteBench code_debug, rows [0, 517120)): each layer's attention input
+# (the AttnRes output its attn_norm reads), from a Galaxy 8x4 prefill of the whole model (#67993). L11 selects the most
+# distinct rows from 256K on; L31 sits at the middle rank at both 256K and 512K.
+K31_REAL_DATA_TRACE = Path(KimiK31Adapter.prefill_trace_default).parents[1] / "k31-real-prompt-517k"
+K31_REAL_DATA_LAYERS = {"L31-median": 31, "L11-max": 11}
 
 
 def _glm53_checkpoint() -> Path:
@@ -135,6 +161,57 @@ class RealData:
 
 
 @dataclass(frozen=True)
+class K31RealData:
+    """A Kimi-K3.1 DSA layer on the real prompt: its pretrained weights, and its input (the captured attention input,
+    normalized by the layer's attn_norm)."""
+
+    layer: int
+    trace_dir: Path = K31_REAL_DATA_TRACE
+    checkpoint: Path = field(default_factory=lambda: KimiK31Adapter().moe_block_checkpoint())
+
+    @property
+    def captured(self) -> Path:
+        return self.trace_dir / "decoder_io" / f"mla_attn_input_layer_{self.layer}"
+
+    def missing(self) -> str | None:
+        """Why this machine can't run it, or None."""
+        if not self.captured.exists():
+            return f"real-data capture {self.captured} not found"
+        if not (self.checkpoint / "model.safetensors.index.json").exists():
+            return f"Kimi-K3.1 checkpoint {self.checkpoint} not found"
+        return None
+
+    def weights(self, config) -> dict:
+        from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
+        from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import load_attention_weights
+
+        return load_attention_weights(self.checkpoint, self.layer, model_cfg=KimiK31Config)["mla_weights"]
+
+    def layer_input(self, config, start: int, end: int) -> torch.Tensor:
+        """Rows [start, end) of the layer's attention input, [1, 1, end - start, hidden] bf16."""
+        h = read_sharded_rows(self.captured, self.captured.name, start, end)
+        assert h.shape[0] == end - start, f"{self.captured} holds rows up to {start + h.shape[0]}, need {end}"
+        return rms_norm(h, self._attn_norm, config.rms_norm_eps).to(torch.bfloat16).reshape(1, 1, end - start, -1)
+
+    @functools.cached_property
+    def _attn_norm(self) -> torch.Tensor:
+        from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import layer_prefix, load_tensors
+
+        key = layer_prefix(self.checkpoint, self.layer) + "input_layernorm.weight"
+        return load_tensors(self.checkpoint, {"w": key})["w"]
+
+
+# Per model variant: its captured layers' loader and their names.
+REAL_DATA = {"glm_5_3": (RealData, REAL_DATA_LAYERS), "kimi_k3_1": (K31RealData, K31_REAL_DATA_LAYERS)}
+
+
+def real_data_for(variant_name: str, layer_name: str):
+    """The real-data layer `layer_name` of a gate case's model."""
+    loader, layers = REAL_DATA[variant_name]
+    return loader(layers[layer_name])
+
+
+@dataclass(frozen=True)
 class PerfBox:
     """Where the gate runs: `name` keys the targets; meshes are (rows, cols), with SP on `sp_axis`."""
 
@@ -167,9 +244,9 @@ def _galaxy_box() -> PerfBox:
     descriptor = os.environ.get("TT_MESH_GRAPH_DESC_PATH")
     topologies = set(mesh_descriptor_topologies(descriptor)) if descriptor else set()
     if topologies == {STAGE_4X4_TOPOLOGY}:
-        return PerfBox("Galaxy 4x4", (4, 4), torus_x_device_params, 1, STAGE_4X4_CHUNK_TOKENS, Fraction(1))
+        return PerfBox("Galaxy 4x4", (4, 4), torus_x_device_params, 0, STAGE_4X4_CHUNK_TOKENS, Fraction(1))
     if topologies == {("4", "4", "RING", "RING")}:
-        return PerfBox("Galaxy 4x4 subtorus", (4, 4), torus_xy_device_params, 1, STAGE_4X4_CHUNK_TOKENS, Fraction(1))
+        return PerfBox("Galaxy 4x4 subtorus", (4, 4), torus_xy_device_params, 0, STAGE_4X4_CHUNK_TOKENS, Fraction(1))
     assert not any(t[:2] == ("4", "4") for t in topologies), f"{descriptor}: unsupported 4x4 layout {topologies}"
     return PerfBox("Galaxy", (8, 4), torus_xy_device_params, 0, CHUNK_TOKENS, Fraction(1))
 
@@ -201,6 +278,8 @@ class SparsePerfCase:
     # The previous layer's record of the prefix it sent for this layer (timed in the full-layer case).
     prefix_entry: tuple | None = None
     distinct_historical_rows_chip0: int | None = None
+    # The trace-safe path's (slot, chunk start, chunk end) device scalars, when set (forwards read them on device).
+    metadata: tuple | None = None
 
     def forward(self, start: int) -> ttnn.Tensor:
         """One chunk forward at `start`; the caller owns (and deallocates) the output."""
@@ -214,7 +293,75 @@ class SparsePerfCase:
             cache_layer_idx=self.cache_layer_idx,
             index_kv_cache=self.index_kv_cache,
             indexer_indices=self.indexer_indices,
+            metadata=self.metadata,
         )
+
+
+def chunk_to_device(mesh_device, hidden: torch.Tensor, shard_dims) -> ttnn.Tensor:
+    """Upload a bf16 chunk with sequence sharded over SP and hidden size over TP."""
+    return ttnn.from_torch(
+        hidden,
+        device=mesh_device,
+        dtype=ttnn.bfloat16,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        layout=ttnn.TILE_LAYOUT,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
+    )
+
+
+def prefix_chunk_input(
+    mesh_device,
+    config,
+    start: int,
+    *,
+    chunk: int,
+    shard_dims,
+    real_data: "RealData | K31RealData | None" = None,
+    prompt_direction: torch.Tensor | None = None,
+) -> ttnn.Tensor:
+    """Load normalized captured input or mix a shared prompt direction with seeded token noise."""
+    if real_data is not None:
+        return chunk_to_device(mesh_device, real_data.layer_input(config, start, start + chunk), shard_dims)
+    generator = torch.Generator().manual_seed(1000 + start // chunk)
+    hidden = torch.randn(1, 1, chunk, config.hidden_size, generator=generator)
+    return chunk_to_device(
+        mesh_device, hidden.add_(prompt_direction, alpha=2).mul_(5**-0.5).to(torch.bfloat16), shard_dims
+    )
+
+
+def fill_prefix(
+    layer, kv_cache, slot, index_cache=None, *, rope, cache: int, chunk: int, chunk_input, force_kv_only=False
+):
+    """Fill the KV and index caches one chunk at a time. Synthetic runs can stop after the KV write."""
+    for start in range(0, cache, chunk):
+        hidden = chunk_input(start)
+        out = layer.forward(
+            hidden,
+            rope,
+            kv_cache,
+            actual_start=start,
+            cache_layer_idx=slot,
+            index_kv_cache=index_cache,
+            force_kv_only=force_kv_only,
+        )
+        if out is not None:
+            ttnn.deallocate(out)
+        ttnn.deallocate(hidden)
+
+
+def chunk_topk(mla, x, rope, kv_cache, *, start: int, cache_layer_idx: int, index_kv_cache) -> ttnn.Tensor:
+    """Run the full layer and free its output. The caller owns the returned top-k indices."""
+    out, indices = mla.forward(
+        x,
+        rope,
+        kv_cache,
+        actual_start=start,
+        cache_layer_idx=cache_layer_idx,
+        index_kv_cache=index_kv_cache,
+        return_indexer_indices=True,
+    )
+    ttnn.deallocate(out)
+    return indices
 
 
 def build_sparse_perf_case(
@@ -230,7 +377,7 @@ def build_sparse_perf_case(
     tp_shard_kv: bool = True,
     shared_layer: bool = False,
     sp_axis: int = 0,
-    real_data: RealData | None = None,
+    real_data: RealData | K31RealData | None = None,
     fill_synthetic_prefix: bool = False,
 ) -> SparsePerfCase:
     """ttMLA, its caches and one chunk of input for forwards over a `cache + chunk` prefix.
@@ -241,9 +388,9 @@ def build_sparse_perf_case(
     next layer's prefix beside its sparse SDPA.
     shared_layer (GLM-5.3, sparse): the shared layer after it; it reuses the full layer's top-k, sends only the rest of
     its KV and sends the next layer's prefix beside its sparse SDPA.
-    real_data (GLM-5.3, sparse): that full layer, with its pretrained weights on the real prompt, one forward per earlier
-    chunk filling its caches, so its top-k (which the shared layer reuses) is the model's. The shared layer keeps random
-    weights: it runs no indexer, so they don't change which rows it reads.
+    real_data (GLM-5.3 or Kimi-K3.1, sparse): that full (DSA) layer, with its pretrained weights on the real prompt, one
+    forward per earlier chunk filling its caches, so its top-k (which a GLM-5.3 shared layer reuses) is the model's. The
+    shared layer keeps random weights: it runs no indexer, so they don't change which rows it reads.
     fill_synthetic_prefix: fill the measured layer's KV and the full layer's index keys from seeded chunks before timing.
     """
     has_indexer = attn_mode == "sparse"
@@ -269,7 +416,7 @@ def build_sparse_perf_case(
     full_indexer_layers = num_full_indexer_layers(config) if has_indexer else None
     index_cache_layers = 1
     mla_layer_idx, mla_layer_num, cache_layer_idx, first_layer_idx = 0, 1, 0, None
-    assert real_data is None or full_indexer_layers, f"real_data needs a GLM-5.3 sparse layer, got {variant.name}"
+    assert real_data is None or has_indexer, f"real_data needs a sparse layer, got {variant.name} {attn_mode}"
     assert not fill_synthetic_prefix or (has_indexer and real_data is None)
     assert not shared_layer or full_indexer_layers, f"{variant.name} has no shared (indexer-reuse) layers"
     if full_indexer_layers:
@@ -277,21 +424,37 @@ def build_sparse_perf_case(
         assert len(full_layer_indices) == full_indexer_layers
         # GLM-5.3: a full layer (real_data's, else the last) in a stage from the previous full layer to its successor,
         # so the ring score reads a real index-K slot (1 of 2) and the layer sends its successor's prefix.
-        pos = full_layer_indices.index(real_data.layer) if real_data else len(full_layer_indices) - 1
+        if real_data:
+            pos = full_layer_indices.index(real_data.layer)
+        elif variant.name == "mistral_large_4":
+            pos = full_layer_indices.index(ML4_PERF_LAYER)
+        else:
+            pos = len(full_layer_indices) - 1
         assert pos > 0, f"full layer {full_layer_indices[pos]} has no earlier full layer to start its stage"
         first_layer_idx, mla_layer_idx = full_layer_indices[pos - 1 : pos + 1]
         cache_layer_idx = mla_layer_idx - first_layer_idx
         mla_layer_num, index_cache_layers = cache_layer_idx + 2, 2
-    # Kimi-K3.1: the last DSA layer's slot of a 24-slot cache.
+    # Kimi-K3.1: the last DSA layer's (real_data's) slot of a 24-slot cache.
     if variant.name == "kimi_k3_1" and has_indexer:
         mla_layer_ids = variant.model_config.mla_layer_ids()
-        mla_layer_num, mla_layer_idx = len(mla_layer_ids), mla_layer_ids[-1]
+        mla_layer_num, mla_layer_idx = len(mla_layer_ids), real_data.layer if real_data else mla_layer_ids[-1]
         cache_layer_idx = variant.model_config.mla_kv_slot(mla_layer_idx)
         index_cache_layers = mla_layer_num
 
+    if variant.name == "mistral_large_4":
+        assert not shared_layer and real_data is None and not fill_synthetic_prefix, "ML4: the full layer only"
+        # ML4's attention at the model's width with synthetic weights (test_mistral_large_4_indexer's ML4 case);
+        # imported here so that importing this module does not import a test module.
+        from models.demos.deepseek_v3_d_p.tests.ml4_cases import ml4_layer_config_weights
+
+        ml4_config, weights = ml4_layer_config_weights(mla_layer_idx)
+        ml4_config.max_seq_len = total
+        config = ml4_config
+    else:
+        weights = real_data.weights(config) if real_data else random_mla_weights(config)
     mla = ttMLA(
         config,
-        dict(real_data.weights(config) if real_data else random_mla_weights(config)),
+        dict(weights),
         mesh_device,
         topology=topology,
         layer_idx=mla_layer_idx,
@@ -333,64 +496,38 @@ def build_sparse_perf_case(
     shard_dims = [None, None]
     shard_dims[tp_axis], shard_dims[sp_axis] = -1, -2
 
-    def to_device(hidden):
-        return ttnn.from_torch(
-            hidden,
-            device=mesh_device,
-            dtype=ttnn.bfloat16,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            layout=ttnn.TILE_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
-        )
-
     # A shared prompt direction mixed 2:1 with per-token noise reproduces the overlapping
     # top-k sets seen on the captured GLM prompt (#67278). Seed by chunk so shared layers see identical inputs.
     prompt_direction = (
         torch.randn(config.hidden_size, generator=torch.Generator().manual_seed(999)) if fill_synthetic_prefix else None
     )
-
-    def prefix_chunk(start):
-        if real_data is not None:
-            return to_device(real_data.layer_input(config, start, start + chunk))
-        generator = torch.Generator().manual_seed(1000 + start // chunk)
-        hidden = torch.randn(1, 1, chunk, config.hidden_size, generator=generator)
-        return to_device(hidden.add_(prompt_direction, alpha=2).mul_(5**-0.5).to(torch.bfloat16))
-
-    def fill_prefix(layer, kv_cache, slot, index_cache=None):
-        for start in range(0, cache, chunk):
-            hidden = prefix_chunk(start)
-            out = layer.forward(
-                hidden,
-                rope,
-                kv_cache,
-                actual_start=start,
-                cache_layer_idx=slot,
-                index_kv_cache=index_cache,
-                force_kv_only=fill_synthetic_prefix,
-            )
-            if out is not None:
-                ttnn.deallocate(out)
-            ttnn.deallocate(hidden)
+    prefix_chunk = functools.partial(
+        prefix_chunk_input,
+        mesh_device,
+        config,
+        chunk=chunk,
+        shard_dims=shard_dims,
+        real_data=real_data,
+        prompt_direction=prompt_direction,
+    )
+    fill = functools.partial(
+        fill_prefix, rope=rope, cache=cache, chunk=chunk, chunk_input=prefix_chunk, force_kv_only=fill_synthetic_prefix
+    )
 
     if fill_synthetic_prefix or real_data is not None:
-        fill_prefix(mla, kvpe_cache, cache_layer_idx, index_kv_cache)
+        fill(mla, kvpe_cache, cache_layer_idx, index_kv_cache)
         x = prefix_chunk(cache)
     else:
-        x = to_device(make_hidden(chunk, config.hidden_size, seed=42)[:, :chunk].unsqueeze(0))
+        x = chunk_to_device(
+            mesh_device, make_hidden(chunk, config.hidden_size, seed=42)[:, :chunk].unsqueeze(0), shard_dims
+        )
     case = SparsePerfCase(mla, x, rope, kvpe_cache, index_kv_cache, cache_layer_idx, tuple(shard_dims))
     if not (shared_layer or fill_synthetic_prefix):
         return case
 
-    out, indices = mla.forward(
-        x,
-        rope,
-        kvpe_cache,
-        actual_start=cache,
-        cache_layer_idx=cache_layer_idx,
-        index_kv_cache=index_kv_cache,
-        return_indexer_indices=True,
+    indices = chunk_topk(
+        mla, x, rope, kvpe_cache, start=cache, cache_layer_idx=cache_layer_idx, index_kv_cache=index_kv_cache
     )
-    ttnn.deallocate(out)
     historical_rows = None
     if fill_synthetic_prefix:
         # Sample one chip outside timing. A tied, zero-filled prefix collapses the 160 top-k lists
@@ -441,7 +578,7 @@ def build_sparse_perf_case(
         tp_axis=kv_tp_axis,
     )
     if fill_synthetic_prefix:
-        fill_prefix(shared, shared_kvpe_cache, cache_layer_idx + 1)
+        fill(shared, shared_kvpe_cache, cache_layer_idx + 1)
     return SparsePerfCase(
         shared,
         x,
@@ -470,12 +607,22 @@ def gate_params():
                 marks=pytest.mark.skip(reason="sparse MLA perf gate runs on Blackhole Galaxy and LoudBox only"),
             )
         ]
+    # The model's L1_SMALL: ops keep their carried semaphores there, else they pin general L1 below the layer's tensors.
+    l1_small = {
+        "kimi_k3_1": KimiK31Adapter.l1_small_size,
+        "glm_5_3": GLM53Adapter.l1_small_size,
+        "mistral_large_4": MistralLarge4Config.L1_SMALL_SIZE,
+    }
     params = []
     for case, (variant, _) in GATE_CASES.items():
+        ml4 = variant == "mistral_large_4"
+        if ml4 and BOX.name not in ML4_GATE_BOXES:
+            continue
         dp = BOX.device_params(
             fabric_payload_size=model_fabric_payload(variant),
             worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
             trace_region_size=16 * 1024 * 1024,
+            l1_small_size=l1_small[variant],
         )
         params.append(pytest.param(BOX.mesh, dp, variant, case, id=f"{BOX.id}-{case}"))
     return params
@@ -483,7 +630,7 @@ def gate_params():
 
 def real_data_params():
     """Read captured rows at their original token positions, re-sharded to the box by build_sparse_perf_case."""
-    if BOX is None or BOX.name not in ("Galaxy", "LoudBox"):
+    if BOX is None or BOX.name not in ("Galaxy", "Galaxy 4x4 subtorus", "LoudBox"):
         return [
             pytest.param(
                 (8, 4),
@@ -493,7 +640,7 @@ def real_data_params():
                 next(iter(REAL_DATA_LAYERS)),
                 next(iter(REAL_DATA_CASES)),
                 marks=pytest.mark.skip(
-                    reason="real-data sparse MLA perf requires a Blackhole Galaxy 8x4 or LoudBox 2x4"
+                    reason="real-data sparse MLA perf requires a Blackhole Galaxy 8x4, its 4x4 subtorus or a LoudBox 2x4"
                 ),
             )
         ]
@@ -502,7 +649,6 @@ def real_data_params():
     return [
         pytest.param(*p.values, layer, data, id=f"{p.id}-{layer}-{data}")
         for p in gate_params()
-        if GATE_CASES[p.values[3]][0] == "glm_5_3"
-        for layer in REAL_DATA_LAYERS
+        for layer in REAL_DATA[GATE_CASES[p.values[3]][0]][1]
         for data in depths
     ]

@@ -15,7 +15,10 @@ namespace ttnn::ring_attention_all_gather {
 constexpr uint32_t kReaderFixedCompileTimeArgCount = 23;
 constexpr uint32_t kWriterFixedCompileTimeArgCount = 24;
 // Runtime args of sparse_ring_sdpa's load-balancing block on the writer (ring_attention_balance.hpp).
-constexpr uint32_t kBalanceWriterArgCount = 34;
+constexpr uint32_t kBalanceWriterArgCount = 35;
+// The block's row-derived words, rewritten per call by sparse_ring_sdpa under dynamic_local_n.
+constexpr uint32_t kBalanceWriterQBlocksArg = 22;
+constexpr uint32_t kBalanceWriterQRowTilesArg = 23;
 
 // Values of the kernels' full-mesh rank-mapping compile-time arg. An axis ring keeps its transport order;
 // a full-mesh snake numbers tensor ranks row-major over the mesh, or column-major when the split-KV
