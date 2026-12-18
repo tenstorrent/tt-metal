@@ -432,7 +432,8 @@ class DecodeLayerM:
             cbs.append(self._cbd(CB_LOG, crs, 8))
         else:
             cbs += [
-                self._cbd(CB_ATTN, crs, n_attn, tensor=b.big),
+                # same CB layout for sliding and full layers (a layout change costs ~20 us between programs)
+                self._cbd(CB_ATTN, crs, 256, tensor=b.big),
                 self._cbd(CB_ACT, crs, 8 * ACT_PB, tensor=b.big),
                 self._cbd(CB_QKV, crs, 16),
                 self._cbd(CB_SL, crs, NSL),
