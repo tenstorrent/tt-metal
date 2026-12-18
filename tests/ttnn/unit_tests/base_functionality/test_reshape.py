@@ -1841,8 +1841,19 @@ def test_reshape_host_tile_after_explicit_padded_shape(op_name):
         (ttnn.int32, -3.0),
         (ttnn.uint16, 5),
         (ttnn.uint8, 5),
+        (ttnn.uint32, 16777217),
+        (ttnn.int32, 16777217),
     ],
-    ids=["bfloat16", "float32", "uint32", "int32", "uint16", "uint8"],
+    ids=[
+        "bfloat16",
+        "float32",
+        "uint32",
+        "int32",
+        "uint16",
+        "uint8",
+        "uint32-exact",
+        "int32-exact",
+    ],
 )
 def test_reshape_host_tile_pad_value(op_name, dtype, pad_value):
     """A host reshape that moves values between tiles fills the new tile padding with pad_value, as the device path
@@ -1853,6 +1864,13 @@ def test_reshape_host_tile_pad_value(op_name, dtype, pad_value):
     assert list(output.padded_shape) == [1, 1, 32, 128]
     assert_exact(ttnn.to_torch(input_tensor).reshape(1, 1, 16, 128), ttnn.to_torch(output))
     assert (output.to_torch_with_padded_shape()[..., 16:, :] == pad_value).all()
+
+
+def test_reshape_host_tile_negative_int_pad_value_exact():
+    input_tensor = _host_tile_input((1, 1, 32, 64), ttnn.int32)
+    output = ttnn.reshape(input_tensor, (1, 1, 16, 128), pad_value=-16777217)
+
+    assert (output.to_torch_with_padded_shape()[..., 16:, :] == -16777217).all()
 
 
 @pytest.mark.parametrize("op_name", list(_HOST_RESHAPE_OPS))

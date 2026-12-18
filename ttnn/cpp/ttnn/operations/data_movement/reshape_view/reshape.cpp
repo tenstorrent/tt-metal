@@ -82,9 +82,13 @@ static PadValue pad_value_for_fill(const PadValue& pad_value, DataType dtype) {
     return pad_value;
 }
 
+static float fill_as_float(const PadValue& fill_value) {
+    return std::visit([](auto v) { return static_cast<float>(v); }, fill_value);
+}
+
 // fill_implicit_tile_padding for an interleaved rank-3 tensor. fill_pad has no UINT8 kernel, so UINT8 is filled
 // in BFLOAT16 (every value 0..255 is exact there) and cast back, which leaves the logical data untouched.
-static ttnn::Tensor fill_tile_padding_interleaved(const ttnn::Tensor& tensor, float fill_value) {
+static ttnn::Tensor fill_tile_padding_interleaved(const ttnn::Tensor& tensor, const PadValue& fill_value) {
     // typecast needs interleaved tensors, so callers with a sharded tensor convert it first.
     TT_FATAL(!tensor.memory_config().is_sharded(), "fill_tile_padding_interleaved requires an interleaved tensor");
     if (tensor.dtype() != DataType::UINT8) {
@@ -92,7 +96,8 @@ static ttnn::Tensor fill_tile_padding_interleaved(const ttnn::Tensor& tensor, fl
     }
     // Normalize first so a fractional or out-of-range pad_value ends up as the same uint8 every other
     // data-movement op writes (truncated, saturated), not whatever BFLOAT16 rounds it to.
-    const float uint8_fill_value = static_cast<float>(pack_scalar_into_uint32(DataType::UINT8, fill_value) & 0xFFu);
+    const float uint8_fill_value =
+        static_cast<float>(pack_scalar_into_uint32(DataType::UINT8, fill_as_float(fill_value)) & 0xFFu);
     auto as_bf16 = ttnn::typecast(tensor, DataType::BFLOAT16);
     as_bf16 = ttnn::fill_implicit_tile_padding(as_bf16, uint8_fill_value, std::nullopt);
     return ttnn::typecast(as_bf16, DataType::UINT8);
@@ -602,9 +607,15 @@ namespace ttnn::operations::data_movement::detail {
 namespace {
 
 // The fill value as the decode type T, converted as the device fills convert it: integers are truncated and
-// saturated (pack_scalar_into_uint32).
+// saturated (pack_scalar_into_uint32). The uint32 arm is already the exact INT32 or UINT32 word.
 template <typename T>
-T host_pad_value(float fill, tt::tt_metal::DataType dtype) {
+T host_pad_value(const PadValue& fill_value, tt::tt_metal::DataType dtype) {
+    if constexpr (std::is_same_v<T, int32_t> || std::is_same_v<T, uint32_t>) {
+        if (const auto* word = std::get_if<uint32_t>(&fill_value)) {
+            return std::bit_cast<T>(*word);
+        }
+    }
+    const float fill = detail::fill_as_float(fill_value);
     if constexpr (std::is_same_v<T, float>) {
         return fill;
     } else if constexpr (std::is_same_v<T, bfloat16>) {
@@ -625,7 +636,7 @@ ttnn::Tensor host_encode(
     const tt::tt_metal::HostTensor& host,
     const tt::tt_metal::TensorSpec& spec,
     tt::tt_metal::DataType decode_dtype,
-    std::optional<float> fill) {
+    const std::optional<PadValue>& fill) {
     if (!fill.has_value()) {
         return ttnn::Tensor(tt::tt_metal::to_tensor_spec<T>(host, spec));
     }
@@ -635,7 +646,9 @@ ttnn::Tensor host_encode(
 
 // to_tensor_spec decodes the host data as T: FLOAT32 when a block format is on either side, else the source dtype.
 ttnn::Tensor host_tensor_to_spec(
-    const ttnn::Tensor& tensor, const tt::tt_metal::TensorSpec& spec, std::optional<float> fill = std::nullopt) {
+    const ttnn::Tensor& tensor,
+    const tt::tt_metal::TensorSpec& spec,
+    const std::optional<PadValue>& fill = std::nullopt) {
     using tt::tt_metal::DataType;
     const DataType decode_dtype =
         tt::tt_metal::is_block_float(tensor.dtype()) || tt::tt_metal::is_block_float(spec.data_type())
@@ -686,7 +699,7 @@ bool host_tile_view_keeps_order(const ttnn::Tensor& tensor, const ttnn::Shape& l
 // shape. So the row-major copy is interleaved, and a sharded output gets a shard spec derived for the new shape, as
 // the device reshape derives an inherited one.
 ttnn::Tensor retile_host_tensor(
-    const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape, std::optional<float> fill) {
+    const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape, const std::optional<PadValue>& fill) {
     using tt::tt_metal::DataType;
     using tt::tt_metal::PageConfig;
     using tt::tt_metal::TensorLayout;
@@ -731,9 +744,9 @@ std::optional<ttnn::Tensor> retile_host_reshape(
         tensor.dtype(),
         tensor.logical_shape(),
         logical_shape);
-    std::optional<float> fill;
+    std::optional<PadValue> fill;
     if (pad_value.has_value() && (!skip_padding_fill || tt::tt_metal::is_block_float(tensor.dtype()))) {
-        fill = pad_value_as_float(*pad_value, tensor.dtype());
+        fill = detail::pad_value_for_fill(*pad_value, tensor.dtype());
     }
     return retile_host_tensor(tensor, logical_shape, fill);
 }
