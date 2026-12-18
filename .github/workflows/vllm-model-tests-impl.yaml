@@ -264,6 +264,9 @@ jobs:
               google/gemma-4-*) uv pip install -r models/demos/gemma4/requirements.txt ;;
             esac
 
+      - name: Install QB2 LM head without replacing the TTNN wheel
+        run: uv pip install --no-deps -r models/demos/llama31_8b_qb2/requirements.txt
+
       - name: ⬇️ Checkout vLLM benchmark sources
         # The structured-output benchmark is a script under benchmarks/, which the
         # published vLLM distribution does not install. Fetch the tree at exactly
