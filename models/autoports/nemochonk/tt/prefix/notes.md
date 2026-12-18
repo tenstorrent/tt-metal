@@ -180,3 +180,14 @@ usage and model counters. The trace issued 776 decode steps, including
 pages with no dropped or skipped snapshots. These sequential checks
 reached one active user. They establish greedy token agreement on the
 listed cases, leaving distribution and concurrent checks separate.
+
+Job 1797569521-012c28aa3b repeated a 32,768-token prompt with both
+options and BF16 KV. The 32,729-token prime generated the next seven
+recorded IDs, so the first extension restored 32,736 tokens. A cold
+control, same-prompt hit, changed first token, seeded cold call and
+four concurrent seeded hits all passed their cache and token checks.
+Six hits of 32,736 matched both counters at 196,416 total tokens.
+The maximum difference in the extension and cold token log probabilities
+was 0.0406294. The logits need separate distribution checks even when
+all generated IDs match. Host sampling accounted for 115 of 161 decode
+steps in this explicit logprob probe. No save was skipped.

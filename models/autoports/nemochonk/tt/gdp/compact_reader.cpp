@@ -54,9 +54,17 @@ void kernel_main() {
         uint32_t item = 6 * (u + get_arg_val<uint32_t>(7)) + head;
         const auto lane = lane_for<40>(item / 6, head);
         cb_reserve_back(22, 4);
-        cb_reserve_back(24, 10);
-        cb_reserve_back(39, 10);
-        cb_reserve_back(25, 6);
+#ifdef NEMO_PIPELINED
+        // A second user can reuse the history and state slots as soon as
+        // convolution finishes. The vectors are still in use by the solve.
+        if (!u) {
+#endif
+            cb_reserve_back(24, 10);
+            cb_reserve_back(39, 10);
+            cb_reserve_back(25, 6);
+#ifdef NEMO_PIPELINED
+        }
+#endif
         cb_reserve_back(27, 8);
         uint32_t src = get_write_ptr(22);
         uint32_t vec = get_write_ptr(24);
@@ -101,6 +109,13 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         cb_push_back(27, 8);
+#ifdef NEMO_PIPELINED
+        if (u) {
+            cb_reserve_back(24, 10);
+            cb_reserve_back(39, 10);
+            cb_reserve_back(25, 6);
+        }
+#endif
         auto publish_gates = [&]() {
             auto x = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src + 3 * 2048);
             // beta[3] = 1 for the query. Fill two BF16 values per store.

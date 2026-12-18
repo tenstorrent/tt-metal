@@ -1,0 +1,129 @@
+# NemoChonk Nano on QB2
+
+This port serves the text model from
+`mistralai/NemoChonk-Nano-95B-A7B-Preview` through the vLLM OpenAI-compatible
+API. It uses one 1×4 Blackhole mesh on a QB2 host, tensor parallelism across
+all four chips and one vLLM worker. Image and audio inputs are outside the
+supported interface. See [REPORT.md](REPORT.md) for measured performance,
+accuracy, validation and remaining limitations.
+
+## Requirements
+
+- Use the patched `agentic-models` stack recorded in [run_spec.json](run_spec.json)
+  with its built tt-metal checkout, Python 3.12 environment and adjacent
+  editable vllm-tt-plugin checkout. The plugin includes commits `40de5ec` and
+  `d398268` for full-vocabulary sampling and asynchronous decode with min_p.
+  The stack uses vLLM 0.32.0, mistral-common 1.13.1, Transformers 5.16.1
+  and CPU PyTorch 2.11.0.
+- Use the original checkpoint at revision
+  `734979ee6f2e51b194a223139ce58b00f7a6dde2`. The local snapshot needs
+  `params.json`, `tekken.json`, `consolidated.safetensors.index.json` and
+  all four weight shards. The launcher uses offline mode. Set `HF_HOME`
+  to the local Hugging Face cache, or use `--path` for the snapshot directory.
+- Allow about 90 GiB of additional local storage for packed weights, plus
+  space for kernel caches and logs. Use a separate packed cache per checkpoint.
+  Without `--cache` the model writes to `$HF_HOME/tt-nemochonk/<revision>`.
+
+Start in the tt-metal repository root with the prepared stack.
+
+```bash
+source python_env/bin/activate
+export TT_METAL_HOME="$PWD"
+export HF_HOME="${HF_HOME:-$PWD/../hf}"
+MODEL_DIR="$PWD/models/autoports/nemochonk"
+CACHE="$MODEL_DIR/.work/cache"
+```
+
+## CPU checks
+
+The dry run checks snapshot paths and prints the generated arguments. The
+temporary tokenizer directory belongs to the launcher and disappears at exit.
+Use the launcher itself for a live server. The stack check disables automatic
+plugin discovery and prevents device imports while resolving the tokenizer,
+TT model registration and scheduler options.
+
+```bash
+python -B -m models.autoports.nemochonk.serving.launch --dry-run --cache "$CACHE"
+python -B -m models.autoports.nemochonk.serving.check_stack
+OMP_NUM_THREADS=1 python -B -m unittest \
+  models.autoports.nemochonk.tt.{test_cache_size,test_generator,prefix.test_cache,prefix.test_generated} \
+  models.autoports.nemochonk.serving.{test_dispatch,test_adapter,test_sweep,test_grading,test_review}
+```
+
+## Launch and send a request
+
+Reserve the entire QB2 mesh before starting a device job. Confirm that the
+devices are idle and use the host's job supervisor with a timeout and hang
+watchdog. Only one process group may own the boards at a time. Importing
+ttnn and running the scheduler stand-in also require the boards.
+
+For an automated HTTP smoke check, run this from the checkout root. The
+runner uses committed sources, checks board availability and writes the
+job log and outputs under `.work/`.
+
+```bash
+python "$MODEL_DIR/job.py" --timeout 2400 --stall 600 \
+  serving.evaluate probe --cache "$CACHE" --users 4 --context 4096 --chunk 2048
+```
+
+For interactive requests, run the launcher as a separate supervised job
+after the smoke check has exited. It binds to loopback and keeps the original
+Tekken vocabulary alongside a temporary view of [the text scheduler
+configuration](serving/text/config.json).
+
+```bash
+python -m models.autoports.nemochonk.serving.launch \
+  --cache "$CACHE" --users 16 --context 32768 --chunk 2048 --port 8187
+```
+
+Once the server is ready, use a second shell on the same host.
+
+```bash
+curl --fail --silent --show-error http://127.0.0.1:8187/health
+curl --fail --silent --show-error http://127.0.0.1:8187/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mistralai/NemoChonk-Nano-95B-A7B-Preview",
+       "messages":[{"role":"user","content":"What is five plus three?"}],
+       "reasoning_effort":"low","temperature":0,"max_tokens":512}'
+```
+
+The launcher also supports `/v1/completions`, streaming and automatic tool
+selection. Reasoning uses the native top-level `reasoning_effort` field with
+`low` as the default, plus `high` and `max`. Use `max` for the evaluation
+recipe. Reasoning consumes output tokens and can precede visible content.
+The default sampling values are temperature 1, top_p 1 and min_p 0.005.
+Greedy and full-vocabulary decode use device sampling. Penalties,
+logprobs and structured requests can require host sampling.
+
+## Memory and request state
+
+| Option | Default | Meaning |
+| --- | ---: | --- |
+| `--users` | 16 | Concurrent slots, from 1 to 16 |
+| `--context` | 32,768 | Per-request prompt plus generation limit, up to 1,048,576 |
+| `--kv-tokens` | automatic | Shared KV pool before rounding and output guards |
+| `--chunk` | 2,048 | Scheduler token budget per iteration |
+| `--trace-bytes` | 64,000,000 | Per-chip trace reserve |
+| `--ring-kib` | 133 | Kernel configuration ring size |
+| `--prefix-slots` | 0 | Optional recurrent-state snapshots, up to 32 |
+
+Automatic KV sizing uses `max(context, min(users * context, 524288))`.
+The plugin rounds up to 32-token pages and reserves an additional page per
+user. The pool must fit at least one full request. Large contexts can
+exhaust the shared pool before all slots reach their individual limit.
+Above 589,824 physical tokens the attention cache uses BFP8_B KV with a
+BF16 indexer. The configured context limit alone does not guarantee enough
+free memory for a particular launch.
+
+For multi-turn sessions, `--prefix-slots 16` enables automatic prefix
+caching together with recurrent snapshots. `--prefix-generated` adds
+completed decode pages and `--prefix-tail` retains a reusable boundary on
+aligned prompts of 32K or longer. Both require a nonzero snapshot count
+and the [prefix memory budget](tt/prefix/notes.md).
+Only the reset probes opt into `--dev-mode` for `/reset_prefix_cache`.
+Ordinary clients can use the API and metrics with development routes off.
+`--log-replies` and `--log-token-ids` store sensitive request data in the
+current working directory. Enable them only in a private job directory.
+
+See [the generator interface](tt/README.md), [CPU reference](reference/notes.md)
+and [evaluation setup](eval/notes.md) for implementation and tooling details.

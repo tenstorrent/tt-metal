@@ -19,7 +19,7 @@ from .mixer import bind_mixer
 from .wide import Boundary
 
 
-def run(b, ckpt, index, folder, batches, depth, striped, flush_cols):
+def run(b, ckpt, index, folder, batches, depth, striped, flush_cols, overlap, control):
     mesh = b.mesh_device
     sparse = ckpt.config["hybrid_layer_pattern"][index] == "*"
     layer = Mixer(mesh, ckpt, index, Attention if sparse else GDP, 3 if sparse else 4)
@@ -53,12 +53,38 @@ def run(b, ckpt, index, folder, batches, depth, striped, flush_cols):
         layer.stage.striped = striped
         layer.stage.flush_cols = flush_cols
         layer.stage.routing = (upload(mesh, lanes), upload(mesh, positions))
+
+    def readback(x, update, batch):
+        return [
+            ttnn.to_torch(part)[..., :limit].contiguous().view(torch.uint8).clone()
+            for t, limit in [
+                (x, 96 * batch),
+                (update, 96 * batch),
+                (out, 288 * batch),
+                (layer.stage.history, None),
+                (layer.stage.state, None),
+            ]
+            for part in ttnn.get_device_tensors(t)
+        ]
+
     for batch in batches:
         print("testing", index, "batch", batch, flush=True)
+        expected = None
         if not sparse:
+            if control:
+                layer.stage.reset(history.flip(0), state.flip(0))
+                layer.stage.batch_overlap = False
+                baseline, x, update = bind_mixer(layer, b, 0, res, out, batch)
+                baseline()
+                expected = readback(x, update, batch)
+            layer.stage.batch_overlap = overlap
             layer.stage.reset(history.flip(0), state.flip(0))
         op, x, update = bind_mixer(layer, b, 0, res, out, batch)
         op()
+        if expected is not None:
+            for i, (a, actual) in enumerate(zip(expected, readback(x, update, batch))):
+                assert torch.equal(a, actual), (batch, i)
+            print("identical", batch, flush=True)
         subset = pos[:batch]
         good = bool(check("normalized", x, gold["attention_input"][subset]))
         good &= bool(check("update", update, gold["attention_output"][subset]))
@@ -77,7 +103,11 @@ def main():
     p.add_argument("--depth", type=int, nargs="+", default=[4])
     p.add_argument("--striped", action="store_true")
     p.add_argument("--flush-cols", action="store_true")
+    p.add_argument("--overlap", action="store_true")
+    p.add_argument("--control", action="store_true")
     a = p.parse_args()
+    if a.overlap:
+        a.striped = a.flush_cols = True
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -87,7 +117,7 @@ def main():
         for i in a.layers:
             for depth in a.depth:
                 print("depth", depth, "striped", a.striped, flush=True)
-                run(b, ckpt, i, a.folder, a.batches, depth, a.striped, a.flush_cols)
+                run(b, ckpt, i, a.folder, a.batches, depth, a.striped, a.flush_cols, a.overlap, a.control)
     finally:
         ttnn.close_mesh_device(mesh)
 

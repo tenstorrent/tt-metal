@@ -21,7 +21,9 @@ def bind_mixer(layer, b, site, res, out, batch):
     sparse = isinstance(stage, Attention)
     excluded = stage.excluded_batch if sparse else ()
     striped = not sparse and stage.striped
-    flush = [("NEMO_FLUSH_COLS", "1")] if striped and getattr(stage, "flush_cols", False) else []
+    overlap = striped and getattr(stage, "batch_overlap", False)
+    flush = [("NEMO_FLUSH_COLS", "1")] if overlap or striped and getattr(stage, "flush_cols", False) else []
+    early = None
     depth = 4 if sparse else stage.depth
     assert 3 <= depth <= 15
     workers = stream._BankStreamOp(mesh, layer.readers, exclude=(*b.exclude, *excluded))
@@ -45,6 +47,20 @@ def bind_mixer(layer, b, site, res, out, batch):
         )
         ready = coords(mesh, [ttnn.CoreCoord(*xy) for xy in gdp.worker_coords(mesh, batch, involved)])
         done = len(ready)
+        if overlap:
+            early = {}
+            for h in range(6):
+                owner, col = divmod((h * 784 + 704) // 32, layer.cols)
+                early[owner] = (col, ready[h::6])
+            for kernel in fragment:
+                kernel.defines = [*kernel.defines, ("NEMO_EARLY_GATE", "1"), ("NEMO_PIPELINED", "1")]
+            grid = ttnn.CoreRangeSet(
+                [
+                    ttnn.CoreRange(ttnn.CoreCoord(*xy), ttnn.CoreCoord(*xy))
+                    for xy in gdp.worker_coords(mesh, batch, involved)
+                ]
+            )
+            signals.append(ttnn.SemaphoreDescriptor(5, ttnn.CoreType.WORKER, grid.merge(workers.cores), 0))
     rows = min(batch, 8)
     groups = batch // rows
     up = layer.cols
@@ -55,6 +71,10 @@ def bind_mixer(layer, b, site, res, out, batch):
     for c, bank, r, vc in workers.assignments:
         idx = bank * layer.readers + r
         src = normalized if sparse and 16 <= idx < 22 else b.x
+        gates = []
+        if overlap:
+            column, recipients = early.get(idx, (0, ()))
+            gates = [column, len(recipients), *recipients]
         wt[c.x][c.y] = [
             idx,
             src.buffer_address(),
@@ -64,13 +84,14 @@ def bind_mixer(layer, b, site, res, out, batch):
             *(stage.xy if sparse else (0, 0)),
             *b.rows[:batch],
             *(peers if striped else []),
+            *gates,
         ]
 
     def build():
         def activation(index, count):
             return workers._cb(index, BF16, 64 * rows, count * groups, tiny=True, rows=rows)
 
-        reader, wcbs = layer.weight_reader(workers, depth)
+        reader, wcbs = layer.weight_reader(workers, depth, early=early)
         cbs = [
             activation(0, 96),
             *wcbs,
@@ -85,7 +106,7 @@ def bind_mixer(layer, b, site, res, out, batch):
             core_ranges=workers.cores,
             compile_time_args=[up, down, dk, rows, batch, stage.in_width],
             runtime_args=wt,
-            defines=[("INDEXER", "1")] if sparse else flush,
+            defines=[("INDEXER", "1")] if sparse else flush + ([("NEMO_EARLY_GATE", "1")] if overlap else []),
             config=ttnn.WriterConfigDescriptor(),
         )
         project = ttnn.KernelDescriptor(

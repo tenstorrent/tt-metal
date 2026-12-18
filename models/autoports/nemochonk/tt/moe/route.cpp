@@ -35,11 +35,16 @@ void kernel_main() {
     noc_async_read_barrier();
     cb_push_back(3, 9);
     cb_push_back(5, 3);
-    cb_wait_front(10, 3);
+#ifdef NEMO_GATE_CORRECTION
+    constexpr uint32_t cols = 6;
+#else
+    constexpr uint32_t cols = 3;
+#endif
+    cb_wait_front(10, cols);
     tape.mark(1);
-    noc_async_write(get_read_ptr(10), addr(3), 6144);
+    noc_async_write(get_read_ptr(10), addr(3), cols * 2048);
     noc_async_write_barrier();
-    cb_pop_front(10, 3);
+    cb_pop_front(10, cols);
     for (uint32_t i = 0; i < 40; ++i) {
         notify(i, 1);
     }

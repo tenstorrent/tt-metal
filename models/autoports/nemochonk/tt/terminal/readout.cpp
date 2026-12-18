@@ -177,7 +177,14 @@ void kernel_main() {
         // 4. x = y * rs (FPU scalar broadcast).
         cb_wait_front(cb_rs, 1);
         cb_wait_front(cb_y, tiles);
+#ifdef NEMO_GATE_CORRECTION
+        constexpr uint32_t high = 12, value = 13;
+        cb_reserve_back(high, tiles);
+        cb_reserve_back(value, tiles);
+        cb_reserve_back(cb_x, 2 * tiles);
+#else
         cb_reserve_back(cb_x, tiles);
+#endif
         {
             DeviceZoneScopedN("BND_C4_X");
             compute_kernel_hw_startup(cb_y, cb_rs, cb_x);
@@ -203,13 +210,51 @@ void kernel_main() {
 #endif
             tile_regs_commit();
             tile_regs_wait();
+#ifdef NEMO_GATE_CORRECTION
+            pack_reconfig_data_format(value);
+            for (uint32_t t = 0; t < tiles; ++t) {
+                pack_tile(t, value);
+            }
+            pack_reconfig_data_format(high);
+            for (uint32_t t = 0; t < tiles; ++t) {
+                pack_tile(t, high);
+            }
+#endif
             pack_reconfig_data_format(cb_x);
             for (uint32_t t = 0; t < tiles; ++t) {
                 pack_tile(t, cb_x);
             }
             tile_regs_release();
         }
+#ifdef NEMO_GATE_CORRECTION
+        cb_push_back(high, tiles);
+        cb_push_back(value, tiles);
+        cb_wait_front(high, tiles);
+        cb_wait_front(value, tiles);
+        // x_hi is already packed in the first three CB10 pages. Recover
+        // x-x_hi with SFPU subtraction and append its rounded residual.
+        compute_kernel_hw_startup(value, high, cb_x);
+        for (uint32_t t = 0; t < tiles; ++t) {
+            tile_regs_acquire();
+            reconfig_data_format_srca(value);
+            copy_init(value);
+            copy_tile(value, t, 0);
+            reconfig_data_format_srca(high);
+            copy_init(high);
+            copy_tile(high, t, 1);
+            sub_binary_tile_init();
+            sub_binary_tile(0, 1, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_x);
+            tile_regs_release();
+        }
+        cb_push_back(cb_x, 2 * tiles);
+        cb_pop_front(high, tiles);
+        cb_pop_front(value, tiles);
+#else
         cb_push_back(cb_x, tiles);
+#endif
         cb_pop_front(cb_y, tiles);
         cb_pop_front(cb_rs, 1);
 

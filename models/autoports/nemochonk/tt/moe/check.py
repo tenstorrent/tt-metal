@@ -52,6 +52,15 @@ def validate(view, gold, pos, ckpt, index):
         "gain",
         float(torch.dot(cpu, x) / cpu.square().sum()),
     )
+    if MoE.correction:
+        xx = ring.tile_rows_to_flat(ttnn.to_torch(ttnn.get_device_tensors(view["shortcut"])[0]), 6144).float()
+        x = xx[:3072] + xx[3072:]
+        print(
+            "corrected input relative",
+            float((x - gold["shortcut"][pos]).norm() / gold["shortcut"][pos].norm()),
+            "low",
+            float(xx[3072:].norm()),
+        )
     logits = (gate @ x).sigmoid()
     device = unpack(view["scores"]).view(torch.float32)
     ref = (gate @ gold["shortcut"][pos]).sigmoid() + bias
@@ -81,9 +90,11 @@ def main():
     p.add_argument("--schedules", nargs="+", type=int, default=[MoE.schedule])
     p.add_argument("--precise", action="store_true", default=MoE.precise)
     p.add_argument("--wide-fp32", action="store_true")
+    p.add_argument("--correction", action="store_true")
     a = p.parse_args()
     dtype = ttnn.float32 if a.wide_fp32 else ttnn.bfloat16
     MoE.precise = a.precise
+    MoE.correction = a.correction
     MoE.profile_workers = a.profile_workers
     a.profile |= a.profile_workers
     torch.set_num_threads(8)

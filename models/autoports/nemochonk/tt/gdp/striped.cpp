@@ -63,16 +63,33 @@ void kernel_main() {
         // tiles resident until the final NoC write barrier.
         for (uint32_t c = 0; c < cols; ++c) {
             cb_wait_front(y, (c + 1) * groups);
-            if (!pass && (slot * cols + c) * 32 >= width) {
+#ifdef NEMO_EARLY_GATE
+            constexpr uint32_t args = first + peers;
+            const uint32_t column = pass ? c : (c + get_arg_val<uint32_t>(args)) % up;
+#else
+            const uint32_t column = c;
+#endif
+            if (!pass && (slot * cols + column) * 32 >= width) {
                 continue;
             }
             for (uint32_t u = 0; u < users; ++u) {
                 const uint32_t tile = get_read_ptr(y) + c * users * 64 + (u / rows) * rows * 64 + (u % rows) * 32;
-                const uint32_t off = dst + (slot * cols + c) * 64;
+                const uint32_t off = dst + (slot * cols + column) * 64;
                 const uint64_t base = pass ? remote(7 + u, off) : remote(7, off + 2 * u * width);
                 noc_async_write(tile, base, 32);
                 noc_async_write(tile + 32 * rows, base + 32, 32);
             }
+#ifdef NEMO_EARLY_GATE
+            if (!pass && c == 0 && get_arg_val<uint32_t>(args + 1)) {
+                // One completion per local head group after the scalar
+                // column has reached the shared projection workspace.
+                noc_async_write_barrier();
+                for (uint32_t i = 0; i < get_arg_val<uint32_t>(args + 1); ++i) {
+                    noc_semaphore_inc(remote(args + 2 + i, get_semaphore(5)), 1);
+                }
+                noc_async_atomic_barrier();
+            }
+#endif
         }
 #else
         cb_wait_front(y, cols * groups);

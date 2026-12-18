@@ -34,6 +34,13 @@ void dot() {
     for (uint32_t k = 0; k < kt; ++k) {
         matmul_tiles(x, w, k, k, 0);
     }
+#ifdef NEMO_GATE_CORRECTION
+    if constexpr (role == gate) {
+        for (uint32_t k = 0; k < kt; ++k) {
+            matmul_tiles(x, w, k + kt, k, 0);
+        }
+    }
+#endif
     cb_pop_front(w, kt);
 }
 
@@ -66,7 +73,12 @@ void kernel_main() {
     } else {
         compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
         matmul_init(0, 1);
-        cb_wait_front(0, 96);
+#ifdef NEMO_GATE_CORRECTION
+        constexpr uint32_t cols = role == gate ? 192 : 96;
+#else
+        constexpr uint32_t cols = 96;
+#endif
+        cb_wait_front(0, cols);
         tile_regs_acquire();
         dot<0, 1, 96>();
         if constexpr (role == shared) {
@@ -77,7 +89,7 @@ void kernel_main() {
             sigmoid_tile(0);
         }
         emit<16>();
-        cb_pop_front(0, 96);
+        cb_pop_front(0, cols);
         if constexpr (role == shared) {
             matmul_init(2, 3);
             cb_wait_front(2, 32);

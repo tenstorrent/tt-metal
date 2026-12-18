@@ -43,7 +43,11 @@ void kernel_main() {
     const uint32_t activations = get_arg_val<uint32_t>(6);
     if constexpr (role != expert) {
         wait_for(1, 1);
+#ifdef NEMO_GATE_CORRECTION
+        get<0, role == gate ? 192 : 96>(input);
+#else
         get<0, 96>(input);
+#endif
         tape.mark(1);
     }
     if constexpr (role == shared) {
