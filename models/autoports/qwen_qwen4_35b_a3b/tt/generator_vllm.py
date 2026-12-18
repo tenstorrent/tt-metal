@@ -420,7 +420,7 @@ class ScaffoldDecodeBackend(DecodeBackend):
 
 class FusedDecodeBackend(DecodeBackend):
     """Traced, device-sampled decode through tt.fused.decoder.Qwen4Decoder (buckets QWEN4_DECODE_BUCKETS, default
-    1,2,4,8,16,32).
+    1,2,4,8,32).
 
     Decoder API used (existing): Qwen4Decoder(md, L, state, B), .tokens/.params/.ple_emb,
     write_tokens(toks[32]), read_tokens() -> [32], capture(), exec_a(), exec_b(), run_a(), run_b(), release().
@@ -470,7 +470,10 @@ class FusedDecodeBackend(DecodeBackend):
             # packed weights). A step runs the smallest bucket >= its batch: QSA splits a user's keys over 43 // B
             # cores, so a 2-user step on B=32 runs each user on one core (1 active: B=1 11.7, B=4 13.1, B=8 14.9,
             # B=32 28.9 ms). Rows are slots 0..B-1 (decode_forward's slot_remap), which every bucket >= B covers.
-            want = sorted({int(v) for v in os.environ.get("QWEN4_DECODE_BUCKETS", "1,2,4,8,16,32").split(",")} | {1})
+            # Each decoder instance also takes ~12.8 KB of L1 below the CBs (lowest L1 buffer -0x3200 per instance):
+            # with 6 instances the GDN layer's CBs (end 0x1727c0) overlap it by 64 B (logs/val11.log), so 16 is left
+            # out by default (5 instances, 12.7 KB margin).
+            want = sorted({int(v) for v in os.environ.get("QWEN4_DECODE_BUCKETS", "1,2,4,8,32").split(",")} | {1})
             if want[-1] != SLOTS:
                 raise ValueError(f"QWEN4_DECODE_BUCKETS {want} must include {SLOTS}")
             for Bk in want[1:]:
