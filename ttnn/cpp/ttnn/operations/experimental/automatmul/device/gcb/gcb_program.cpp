@@ -14,6 +14,7 @@
 #include "../amm_hw.hpp"
 #include "../model/clock.hpp"
 #include "../model/cost_bands_internal.hpp"
+#include "../model/dispatch.hpp"
 #include "../model/noc.hpp"
 
 namespace ttnn::experimental::prim::automatmul::gcb {
@@ -123,18 +124,33 @@ GcbPlan plan_gcb(const GcbShape& s) {
     // rt + (R - 1) step + every block's compute + the pack, or rt + R step + the last block + the pack when compute
     // outruns the reads
     const double res_cyc = rt + std::max((s.R - 1) * step + comp, s.R * step + c_block) + pack;
-    // the prefetcher's delivery of this weight: each sender reads its bank's K block (rpb receivers' columns) at the
-    // GDDR channel's rate (CH_GBPS on the GDDR clock: CH_GBPS / f bytes per AICLK cycle) and writes it to its rpb
-    // receivers through its NIU (LINK_B); per receiver the R blocks arrive one sender block apart, the last block's
-    // compute and the pack follow the last arrival
-    const double sender_block_b = double(s.KB) * s.W * s.rpb * s.w_tb;
-    const double rate = std::min(noc::CH_GBPS / f, noc::LINK_B);
-    const double stream_cyc = s.R * (sender_block_b / rate) + c_block + pack + rt;
+    // the prefetcher's delivery of this weight (GCB-1, DESIGN.md 2.64 "GCB-1"; QB2 293806 zones of tt-metal's
+    // dram_prefetcher, every 8th block, 12 shapes, rpb 8, KB 1-4, W 1-4). Its writer (writer_l1.cpp) binds: per block it
+    // waits for the staged block and flushes after its writes (PF_BLK: 32 + 43), reserves every receiver's slot
+    // (PF_RES_RCV per receiver: one poll of that receiver's acked count), then per receiver programs the NoC target and
+    // issues the credit atomic after its rows (PF_WR_RCV) and one write per block row of its slice (PF_WR_ROW: KB rows,
+    // the slice's W tiles coalesced into one page; the NIU's own time for a row, W x tile bytes / LINK_B, stays under
+    // the issue at these sizes). Writer period = PF_BLK + rpb (PF_RES_RCV + PF_WR_RCV + KB PF_WR_ROW): 1530 / 1757 /
+    // 2211 cycles for KB 1 / 2 / 4 against 1498 / 1771 / 2179-2310 measured. The reader (3 staging slots, it reserves
+    // two ahead) waits on the writer (PF_R_RES 1.0-1.7 k cycles per block), so its DRAM issue and the channel (rpb x
+    // the slice per block, CH_GBPS) are bounds, not the pace, here. The GCB holds the whole layer (gcb_pages >= R
+    // blocks), so no credit loop within it; the layer-end barrier (the last receiver's last ack) is one block's
+    // compute and an ack after the last arrival. Per receiver the R blocks arrive one writer period apart.
+    constexpr double PF_BLK = 75.0, PF_RES_RCV = 25.3, PF_WR_RCV = 128.0, PF_WR_ROW = 28.5;  // Measured: QB2 293806
+    const double rpb = double(std::max(1u, s.rpb));
+    const double sender_block_b = double(s.KB) * s.W * rpb * s.w_tb;
+    const double w_period = PF_BLK + rpb * (PF_RES_RCV + PF_WR_RCV + double(s.KB) * PF_WR_ROW);
+    const double period = std::max({w_period, sender_block_b / (noc::CH_GBPS / f), sender_block_b / noc::LINK_B});
+    const double stream_cyc = s.R * period + c_block + pack + rt;
     p.t_gather_us = (rt + s.R * step) / (f * 1e3);
     p.t_compute_us = (comp + pack) / (f * 1e3);
     p.t_resident_us = res_cyc / (f * 1e3);
     p.t_stream_us = stream_cyc / (f * 1e3);
-    p.price_us = std::max(p.t_resident_us, p.t_stream_us);
+    // the launch's dispatch (GCB5; dispatch.hpp): one kernel group per ring rectangle, one more config destination;
+    // a floor of the period (it overlaps the previous program)
+    const int64_t n_kg = std::max<int64_t>(1, s.n_rects);
+    p.t_disp_us = dispatch::terms(n_kg + 1, n_kg, f).disp;
+    p.price_us = std::max({p.t_resident_us, p.t_stream_us, p.t_disp_us});
     return p;
 }
 
@@ -147,7 +163,9 @@ ProgramDescriptor build_gcb_program(const GcbShape& s, const GcbPlan& p, const G
     for (const auto& c : io.ring) {
         rr.emplace_back(c, c);
     }
-    const CoreRangeSet ring(rr);
+    // GCB5 (DESIGN.md 2.74 "Dispatch"): merged into rectangles; one range per core made R kernel groups and config
+    // destinations per launch
+    const CoreRangeSet ring = CoreRangeSet(rr).merge_ranges();
     ProgramDescriptor pd;
     const uint32_t shard_tiles = s.MR * s.KB;
     const uint32_t wblk = s.KB * s.W;

@@ -145,14 +145,16 @@ def test_w16_io_dtypes(device, idt, odt):
     pages at the DRAM-aligned 576 / 320 B stride in the banks, amm_out_r1.h PS; exabox 292041 before: wrong)"""
     w, wq = w16(device, 1024, 1024, "bf16")
     a, aq = act_in(device, (1, 1, 96, 1024), dt=idt)
-    if odt in (ttnn.bfloat8_b, ttnn.bfloat4_b):  # flaky on device (exabox 292436 Galaxy): refused, DESIGN.md 2.73
-        with pytest.raises(ValueError):
-            amm.matmul(a, w, dtype=odt)
-        return
-    y = amm.matmul(a, w, dtype=odt)
-    assert y.dtype == odt
+    # NAT15 (DESIGN.md 2.75): bf8 / bf4 outputs served again (the fence's 64 B-aligned reads, AMM_OW_A64); each call
+    # repeated: a landing 32 B off clobbered other tiles' exponents depending on timing (Galaxy 292436, QB2 292611)
+    ys = [amm.matmul(a, w, dtype=odt) for _ in range(4)]
+    assert all(y.dtype == odt for y in ys)
     floor = 0.98 if odt == ttnn.bfloat4_b else 0.999  # (bf4 rounding: tt-metal's own result 0.9844, 292611)
-    check16(f"io_{idt}_{odt}", y, aq @ wq, w, floor)
+    yt = ttnn.matmul(a, w, dtype=odt)
+    for y in ys:
+        check16(f"io_{idt}_{odt}", y, aq @ wq, w, floor, yt)
+    y0 = ttnn.to_torch(ys[0]).float()
+    assert all(torch.equal(y0, ttnn.to_torch(y).float()) for y in ys[1:]), "repeated calls differ"
 
 
 @pytest.mark.parametrize("act", ["relu", "silu", "gelu", "selu"])
@@ -187,14 +189,21 @@ def test_w16_output_tensor_in_place(device):
         amm.matmul(a, w, optional_output_tensor=bad)
 
 
-def test_w16_batch_fold_transpose_a_coff(device):
-    """input batches folded into M; in0_column_offset; transpose_a refused (DESIGN.md 2.73)"""
+@pytest.mark.parametrize("plan", [None, "1D", "2D"])
+def test_w16_batch_fold_transpose_a_coff(device, plan):
+    """input batches folded into M; in0_column_offset; transpose_a (NAT15, DESIGN.md 2.75: the in0 transpose pass
+    reprograms the pack MOP between its 4-face in0 tiles and the 2-face partials, AMM_TR_TDIM)"""
     w, wq = w16(device, 512, 768, "bf16")
     a, aq = act_in(device, (3, 64, 512))
     check16("fold", amm.matmul(a, w), aq @ wq, w, 0.9995)
-    at, atq = act_in(device, (1, 1, 512, 96))
-    with pytest.raises(ValueError):  # transpose_a: wrong on device with 32x16 weight tiles (292611), refused
-        amm.matmul(at, w, transpose_a=True)
+    kw = {"plan": plan} if plan else {}
+    for M in (96, 256):
+        at, atq = act_in(device, (1, 1, 512, M))
+        try:
+            yt = amm.matmul(at, w, transpose_a=True, **kw)
+        except ValueError as e:  # no configuration of this family
+            pytest.skip(f"no {plan} config: {e}")
+        check16(f"tra_m{M}_{plan}", yt, atq.transpose(-1, -2) @ wq, w, 0.9995, modes=(plan,) if plan else ("1D", "2D"))
     ac, acq = act_in(device, (1, 1, 64, 512 + 256))
     check16("coff", amm.linear(ac, w, in0_column_offset=128), acq[..., 128:640] @ wq, w, 0.9995)
 
@@ -226,12 +235,30 @@ def test_w16_forced(device, plan, M, K, N):
 
 @pytest.mark.parametrize("plan", ["1D", "2D"])
 @pytest.mark.parametrize("odt", [ttnn.bfloat8_b, ttnn.bfloat4_b])
-def test_w16_bfp_out_forced(device, plan, odt):
-    """block-float outputs with 32x16 weight tiles: refused through both programs (DESIGN.md 2.73, section 4 NAT8-2)"""
-    w, wq = w16(device, 2048, 1040, "bf8")
-    a, aq = act_in(device, (1, 1, 128, 2048))
-    with pytest.raises(ValueError):  # refused (exabox 292436: wrong / die-dependent on some calls), DESIGN.md 2.73
-        amm.matmul(a, w, dtype=odt, plan=plan)
+@pytest.mark.parametrize("idt", [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32])
+@pytest.mark.parametrize("fence", ["pick", "0"])
+@pytest.mark.parametrize("M", [96, 128])
+def test_w16_bfp_out_forced(device, plan, odt, idt, fence, M):
+    """block-float outputs in [32, 16] tiles through both programs and both 1D fences (fence-early lands its reads in the
+    out CB's 544 / 288 B slots; FENCE_EARLY=0 the flush-first finish()), repeated: each call vs torch and tt-metal, all
+    calls identical (NAT15, DESIGN.md 2.75, section 4 NAT8-2)"""
+    from ttnn._experimental.automatmul import _debug
+    import contextlib
+
+    w, wq = w16(device, 1024 if M == 96 else 2048, 1024 if M == 96 else 1040, "bf16" if M == 96 else "bf8")
+    a, aq = act_in(device, (1, 1, M, w.shape[-2]), dt=idt)
+    ctx = _debug.force(FENCE_EARLY="0") if fence == "0" else contextlib.nullcontext()
+    with ctx:
+        try:
+            ys = [amm.matmul(a, w, dtype=odt, plan=plan) for _ in range(6)]
+        except ValueError as e:
+            pytest.skip(f"no {plan} config: {e}")
+    yt = ttnn.matmul(a, w, dtype=odt)
+    floor = 0.98 if odt == ttnn.bfloat4_b else 0.999
+    for y in ys:
+        check16(f"bfp_{plan}_{odt}_{idt}_{fence}_m{M}", y, aq @ wq, w, floor, yt, modes=(plan,))
+    y0 = ttnn.to_torch(ys[0]).float()
+    assert all(torch.equal(y0, ttnn.to_torch(y).float()) for y in ys[1:]), "repeated calls differ"
 
 
 def test_w16_planning(device):

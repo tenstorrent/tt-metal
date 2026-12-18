@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// automatmul native unary epilogue (GCB4, DESIGN.md 2.69 "Native epilogue"): an activation automatmul's own pack-thread
+// automatmul native unary epilogue (GCB4, DESIGN.md 2.74 "Native epilogue"): an activation automatmul's own pack-thread
 // epilogue does not implement (ttnn.linear runs it as a ttnn.unary_chain after its matmul) is fused by tt-metal's own
 // SFPU defines (unary_op_utils get_defines, id ACTIVATION, idst i_) on the math thread over the final Dst tiles:
 // compute.cpp AMM_MATH_ACT. The package's key: op "UNARY", p0 = UnaryOpType | (parameter count << 16), p1 / p2 = the

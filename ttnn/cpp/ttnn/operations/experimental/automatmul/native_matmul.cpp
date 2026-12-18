@@ -649,9 +649,6 @@ Tensor matmul(
     if ((idt == prim::Dt::BF8 || idt == prim::Dt::BF4) && th == 8) {
         refuse("block-float inputs are read in 16x32 / 32x32 tiles only (tt-metal refuses 8x32 too)");
     }
-    if ((odt == prim::Dt::BF8 || odt == prim::Dt::BF4) && layout->tw != 32) {  // NAT8 (DESIGN §2.73, exabox 292436)
-        refuse("a bfloat8_b / bfloat4_b output with a weight in 32x16 tiles is not supported; use bfloat16 / float32");
-    }
     if ((odt == prim::Dt::BF8 || odt == prim::Dt::BF4) && th == 8) {
         refuse("block-float outputs are written in 16x32 / 32x32 tiles only");
     }

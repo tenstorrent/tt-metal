@@ -74,6 +74,16 @@
 #ifdef AMM_IN0_TR
 #include "api/compute/transpose.h"
 #define AMM_IN0_TR_ON 1
+// NAT15 (DESIGN.md 2.75, §4 NAT8-3): AMM_TR_TDIM (host: a weight in 32x16 tiles) switches the packer between the 4-face
+// in0 tiles of the transpose pass and the 2-face [32, 16] partials / output tiles with its tile-dimension reconfig
+// (pack_reconfig_data_format<true>: llk_pack_init reprograms the pack MOP for the CB's face count). The plain reconfig
+// sets formats and the face-count registers but keeps the MOP that mm_block_init built for 2-face tiles, so the pass
+// packed half of each transposed in0 tile (exabox 292611 QB2: transpose_a PCC -0.005)
+#ifdef AMM_TR_TDIM
+#define AMM_TR_PRC(cb) pack_reconfig_data_format<true>(cb)
+#else
+#define AMM_TR_PRC(cb) pack_reconfig_data_format(cb)
+#endif
 #else
 #define AMM_IN0_TR_ON 0
 #endif
@@ -200,7 +210,7 @@ void kernel_main() {
             DeviceZoneScopedN("C_TR0");
             reconfig_data_format_srca(in1_cb, in0_raw_cb);
             transpose_init(in0_raw_cb);
-            pack_reconfig_data_format(in0_cb);
+            AMM_TR_PRC(in0_cb);
 #ifdef PACKER_L1_ACC
             pack_reconfig_l1_acc(0);
 #endif
@@ -211,7 +221,7 @@ void kernel_main() {
                 MATH((amm::row_mop_init<MATH_FIDELITY, true>(out_subblock_w)));
             }
             cur_w = out_subblock_w;
-            pack_reconfig_data_format(part_cb);
+            AMM_TR_PRC(part_cb);
         }
 #endif
         {

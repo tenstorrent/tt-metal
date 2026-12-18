@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
-// automatmul native output epilogue, shared by the compute kernels (GCB4, DESIGN.md 2.69 "Native epilogue"; compute.cpp
+// automatmul native output epilogue, shared by the compute kernels (GCB4, DESIGN.md 2.74 "Native epilogue"; compute.cpp
 // today, mm2d_compute.cpp / mlp_compute.cpp by NAT12):
 // - AMM_MATH_ACT (host defines from hw::unary_act_defines): a ttnn unary op automatmul's pack-thread epilogue (amm_act.h)
 //   does not implement, by tt-metal's own SFPU defines (unary_op_utils get_defines, id ACTIVATION, idst i_). Call

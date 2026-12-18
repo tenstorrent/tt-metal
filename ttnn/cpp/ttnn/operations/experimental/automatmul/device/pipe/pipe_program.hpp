@@ -1,0 +1,89 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// automatmul PIPE (GCB3, DESIGN.md 2.74): a matmul whose weight arrives over tt-metal PrefetcherPipes (the transport
+// ttnn.dram_prefetcher(prefetcher_pipes=...) and the tensor prefetcher write into: worker- or DRAM-sender pipes, one
+// pipe entry = one K block of a receiver's columns). The call semantics are tt-metal's matmul with prefetcher_pipes, a
+// MatmulMultiCoreReuseMultiCast1DProgramConfig and either form:
+// - gather_in0: ring core i (the i-th core of the activation's shard grid, row-major) holds activation shard i (K block
+//   i, [MR][KB] tiles) and computes output shard i ([MR][W]) from the K blocks its pipe delivers: K order
+//   (stream_in1=False) or ring order, its own first (stream_in1=True);
+// - mcast_in0: worker i (the i-th core of the config's grid, row-major) computes output column block i ([MR][W], all of
+//   M) from its pipe's K blocks (in0_block_w deep, K order); the activation is L1 width-sharded or interleaved.
+// automatmul's program on those cores (Metal 2.0, the only host API a pipe binds through): the activation read
+// directly by every core into a resident in0 DFB (kernels/gcb_in0.cpp for gather_in0, pipe_in0.cpp for mcast_in0),
+// the pipe consumed entry by entry through its relay DFB with each entry handed back as soon as compute has drained it
+// (pipe_in1.cpp), compute.cpp (the BANDS compute: the whole output block in Dst across K when MR x W <= 8, AMM_KV /
+// AMM_KROT for padded / rotated K), the output in place (sharded) or written by pipe_in1.cpp (interleaved).
+
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+
+#include "../automatmul_weight_layout.hpp"
+
+namespace ttnn::experimental::prim::automatmul::pipe {
+
+enum class PipeForm : uint8_t { Gather = 0, Mcast = 1 };
+// where the mcast_in0 form's activation comes from (pipe_in0.cpp MODE): L1 width-sharded shards, or interleaved pages
+enum class In0Src : uint8_t { Shards = 0, Interleaved = 1 };
+
+// The call as the planner sees it (no device handles): R workers (receivers), the activation [MR][NB x KB] tiles (KV
+// real K tiles; gather_in0: KB = the shard width, NB = R), W output (and pipe-entry) columns per worker, the dtypes and
+// tile bytes, the pipe ring's whole entries (ring_blocks), whether the producer streams ring order.
+struct PipeShape {
+    PipeForm form = PipeForm::Gather;
+    uint32_t R = 0, MR = 1, KB = 1, NB = 1, KV = 1, W = 1;
+    uint32_t a_tb = 2048, w_tb = 1088, o_tb = 2048;
+    tt::DataFormat w_fmt = tt::DataFormat::Bfp8_b;
+    uint32_t ring_blocks = 0;  // whole entries the pipe's ring holds
+    uint32_t rpb = 1;          // GCB5: receivers of the busiest pipe (its sender writes each block to all of them)
+    uint32_t n_rects = 1;      // GCB5: the workers' core rectangles (one kernel group each: the dispatch's launches)
+    bool ring_order = false;   // gather_in0 + stream_in1: block b of worker i is K block (i + b) % NB
+    bool dram_sender = false;  // the pipes' senders are DRAM cores (the tensor prefetcher)
+    In0Src in0 = In0Src::Shards;
+    bool in0_dram = false;      // Interleaved: DRAM (else L1)
+    uint32_t in0_shards = 0;    // Shards (mcast_in0): shard cores
+    uint32_t in0_sw = 0;        // Shards: shard width in tiles
+    bool out_sharded = true;    // the output in place (L1 width-sharded on the workers); else interleaved pages
+    bool out_dram = false;
+    uint32_t Nt = 0;            // the output's columns in tiles (interleaved writer: row pitch, real columns)
+    bool in0_tr = false;        // GCB4 transpose_a: [K, M] tiles read in place, transposed by compute per block
+    bool in0_stream = false;    // GCB4: mcast_in0's M x K does not fit L1: a two-block ring, each worker reads every block
+    bool untilize = false;      // GCB4: tt-metal's untilize_out (a row-major output, compute.cpp AMM_UNTILIZE)
+    uint32_t o_row_b = 0;       // untilize, interleaved: the output's aligned page (row) bytes
+    uint32_t m_rows = 0;        // untilize, interleaved: the output's rows (pages); padded tile rows past it are not written
+    bool bias = false;          // mcast_in0's fused bias (row tile 0 of an interleaved [.., N] bias)
+    bool bias_dram = false;
+    uint32_t b_tb = 2048;
+    tt::DataFormat b_fmt = tt::DataFormat::Float16_b;
+    Fidelity fid = Fidelity::HiFi2;
+    bool dst32 = true;
+    Epilogue epi;
+};
+
+// The plan and its price (closed form; DESIGN.md 2.74 "Price").
+struct PipePlan {
+    uint32_t spill = 0, sbh = 1, sbw = 1, win = 2;
+    uint32_t in0_direct = 0;  // GCB5: mcast_in0 interleaved: every worker reads every block from the banks (pipe_in0 DIRECT)
+    // GCB5: the producer's credit loop per block (ack to the sender, its writes, the credit back), the stream's period
+    // per block with the chosen window, cycles at the price clock
+    double turn_cyc = 0, period_cyc = 0;
+    double f_ghz = 1.35;
+    // us at the price clock: the activation resident on the slowest worker, compute (every block's tile pairs + the
+    // final pack and epilogue), the matmul with the weight already in the ring, the consumer's share of the stream
+    // (blocks arriving one entry time apart), the output writes (interleaved), the price
+    double t_in0_us = 0, t_compute_us = 0, t_resident_us = 0, t_stream_us = 0, t_out_us = 0, price_us = 0;
+    double t_disp_us = 0;  // GCB5: the launch's dispatch (dispatch.hpp: a floor of the period, overlapping the previous program)
+};
+
+PipePlan plan_pipe(const PipeShape& s);
+
+}  // namespace ttnn::experimental::prim::automatmul::pipe

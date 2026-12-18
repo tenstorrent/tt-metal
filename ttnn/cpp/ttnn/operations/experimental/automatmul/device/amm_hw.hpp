@@ -55,6 +55,9 @@ uint32_t act_fast(const ActKey& key);
 bool act_fastable(const ActKey& key);
 // act_half: 0, or the rows every output tile's epilogue covers
 uint32_t act_half(const std::optional<ActKey>& key, uint32_t M, uint32_t th);
+// NAT15 (DESIGN.md 2.75): the rows of a [32, 16] output tile's epilogue (16: faces 0-1): act_half(key, 16, 16) for the
+// bf16-grade forms, and 16 for tt-metal's exact silu too (amm_act.h runs its calculate_silu with VectorMode::R there)
+uint32_t act_half_t16(const std::optional<ActKey>& key);
 using Defines = std::vector<std::pair<std::string, std::string>>;
 // odt (NAT12): the output dtype, for a UNARY key's tt-metal defines (get_defines' input dtype)
 Defines act_defines(const std::optional<ActKey>& key, uint32_t half, Dt odt = Dt::BF16);
