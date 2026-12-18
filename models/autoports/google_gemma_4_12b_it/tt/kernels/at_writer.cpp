@@ -13,7 +13,6 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
-#include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "api/debug/kernel_profiler.hpp"
 #include "at_geom.hpp"
 
@@ -99,8 +98,20 @@ void kernel_main() {
     const uint32_t im_base = get_write_ptr(cb_im);
     const uint32_t il_base = get_write_ptr(cb_il);
 
-    dataflow_kernel_lib::
-        calculate_and_prepare_reduce_scaler<cb_scale, ckernel::PoolType::MAX, ckernel::ReduceDim::REDUCE_ROW>();
+    // reduce scaler ([TH, 32]: 1.0 in row 0 of each face, zeros elsewhere; the kernel-lib helper wants 16-row faces)
+    cb_reserve_back(cb_scale, 1);
+    {
+        volatile tt_l1_ptr uint32_t* sp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scale));
+        for (uint32_t i = 0; i < TILE / 4; ++i) {
+            sp[i] = 0;
+        }
+        for (uint32_t f = 0; f < 2; ++f) {
+            for (uint32_t c2 = 0; c2 < 8; ++c2) {
+                sp[f * TH * 8 + c2] = 0x3F803F80u;
+            }
+        }
+    }
+    cb_push_back(cb_scale, 1);
 
     const uint32_t scr = get_write_ptr(cb_wscr);
     noc_async_read(pos_t.get_noc_addr(0), scr, 64);
