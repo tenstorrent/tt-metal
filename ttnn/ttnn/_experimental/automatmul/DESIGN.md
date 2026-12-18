@@ -13701,6 +13701,38 @@ transaction id per read).** Class H for the quantities each part isolates.
   the wait away in the model.
 - Open: hol_waits under-prices deep same-door blocks (q36 pcn 1 ibw 16: core term 158 us against 200-217 measured).
   - Probe 291878 (above) measured the law. Pricing φ into plan_sparse is SPM4's step (§4 GDDR-1).
+### 2.74 Row-major output native in 1D / 2D; the row-major call priced on both routes (NAT12b / NAT13, 2026-12-18)
+
+**The gap.** `program_config.untilize_out` (ttnn.matmul; ttnn.linear builds its MatmulParams with untilize_out false
+and ignores it, and so does amm.linear) and a ROW_MAJOR `output_tensor` ran as the tiled call plus ttnn.to_layout
+(inventory P3 / P3o). tt-metal's own untilize_out (its 1D program, pack_untilize per subblock) returns wrong data on BH
+(SUPPORT_MATRIX tt defect T-8: NAT12B_TT_DEFECT), so its correct reference is its interleaved output plus to_layout.
+
+**Change (NAT12b).** The 1D and 2D programs write it: after the K loop mm2d_compute packs the final tiles in subblock
+order, then an untilize pass (amm_rm.h: copy_tile back, pack_untilize_dest into CB 11, the BH math Dst remap restored
+for the next matmul) turns each tile row into 32 row segments; the writers (2D sender / receiver, the 1D NoC1 writer)
+write one request per row segment and run of consecutive output columns, posted with the AmmOwFence read-back fence on
+DRAM (the last 64 B aligned down), plain on L1. Restrictions (planner, CandKw rm): 1D / 2D only (tiles_only), one output
+block per core (nob 1), no remainder subblocks, no AMM_OUT_R1, no half32 view. Served on interleaved 32x32-tile I/O,
+one weight matrix, bf16 / fp32 out (no block-float row-major), a fused bias; everything else keeps to_layout (listed in
+SUPPORT_MATRIX; tt-metal's 1D program refuses or is wrong on each). Price: cost2d::rm_tail_cycles (the untilize pass
+as the reload of the block's tiles, plus 32 x rows row-write issues at C_ISS1_REQ each), added to the 1D / 2D span.
+
+**Both routes priced (NAT13; coordinator 2026-12-18: nothing may get slower than the head).** The 1D / 2D restriction
+costs where another family wins: on the 332 set (offline pharn, row-major on every case) the restricted pick is priced
++5.5 % median on raw weights, worst q27_qkvg_p128 1.26 (BANDS 33.4 -> 2D 42.0 us) and notra_m32 1.17 (BANDS -> 1D), and
+on prepared weights il_head_m32 1.64 (BANDS 678 -> 2D 1114 us: no 1D config for a prepared weight at that N). So a
+row-major call has two routes in one planning entry (call_path plan_call): the tiled walk (any family, its pick plus
+`rm_after_us`, ttnn's to_layout as one conversion op over the bytes it reads and writes, cost::conversion_us), then the
+native walk bounded by that price (Planner::bound0: only a cheaper row-major 1D / 2D plan is priced in full; none ->
+the tiled route). The cheaper runs (CallPlan::rm_tiled; a tie keeps the native one, no op after the call) and
+last_info io names the tiled route ("row-major by the tiled plan + to_layout (priced cheaper ...)"). Planning: 3-10 ms
+standalone for the dearest rm signatures (q27_*_p128 prep on Galaxy), 0.102 s max over the 332 set under the gate's
+8-way parallel load (tiled alone there: 0.073 s). The real fix for the cases where the tiled route wins: row-major page
+writers for BANDS (astream_out) and ROWS (§4 NAT13-2).
+
+**Device.** NAT12B_DEVICE.
+
 ### 2.73 Every ttnn unary activation in the compute epilogue (NAT12, 2026-12-18)
 
 **The gap.** An activation outside the pack-thread epilogue's list (relu + the ten KernelActivations of §2.13 / round
@@ -16265,6 +16297,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   so it has no one-tile SFPU form; ttnn.linear runs it (as every activation) by unary_chain too, so this is parity, not
   a loss. Native form (coordinator, 2026-12-18): a plan with 1-tile final subblocks, leaving 4 Dst tiles of scratch for
   tt-metal's LLK sequence per output tile (planner flag like tiles_only; priced by the probe on that sequence).
+- **NAT13-2 (2026-12-18, §2.74): row-major output from BANDS and ROWS.** A row-major call whose best plan is BANDS / ROWS
+  runs that plan and ttnn.to_layout (priced cheaper than the 1D / 2D row-major plan): one op after the call. Native:
+  row-major page writers in astream_out (BANDS) and the ROWS writer, the untilize pass in compute.cpp (GCB's
+  amm_epi::untilize_rows), priced by the same rm tail.
 
 ## 5. Contradictions between sources (latest state)
 
