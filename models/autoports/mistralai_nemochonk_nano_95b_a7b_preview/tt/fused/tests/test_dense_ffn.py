@@ -105,6 +105,10 @@ def main():
         print(f"RES weight MB/chip {wb / 1e6:.2f} floor_us@512 {wb / 512e3:.2f}", flush=True)
         state.write_x(X0)
         Wq = dict(W, w1=bfp8_roundtrip(W["w1"]), w2=bfp8_roundtrip(W["w2"]))
+        for k in ("w1", "w2"):
+            e = (Wq[k] - W[k]).norm() / W[k].norm()
+            print(f"RES {k} bfp8 vs deployed: rel fro err {float(e):.3g} exact share "
+                  f"{float((Wq[k] == W[k]).float().mean()):.4f}", flush=True)
         Xin = state.read_x(0)
         print(f"RES x roundtrip max err {float((Xin - X0).abs().max()):.3g}", flush=True)
         for step, f in enumerate((f0, f1)):
