@@ -31,6 +31,8 @@ CASES = {
     "base": (1, 0, 1, 1),
     "g8": (8, 0, 1, 1),
     "g110": (110, 0, 1, 1),
+    "g8_rows": (-8, 0, 1, 1),
+    "g2": (2, 0, 1, 1),
     "pad8k": (1, 2048, 1, 1),
     "g8_pad8k": (8, 2048, 1, 1),
     "g8_pad12k": (8, 3072, 1, 1),
@@ -39,21 +41,37 @@ CASES = {
     "rta200": (1, 0, 1, 200),
     "gdn_like": (8, 3072, 60, 60),
     "fused_like": (14, 5600, 64, 120),
+    "rows_one_range": (0, 0, 1, 1),
 }
 
 
 def build(md, t_ts, groups, padw, ncb, nrta, salt):
     cores = [core(i) for i in range(110)]
     cr = crs(cores)
+    if groups == 0:  # the whole grid as one rectangle (the other cases list 110 single-core ranges, as the layers do)
+        cr = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(10, 9))])
+        groups = 1
     cb = CBAlloc(cr)
     cb.add("ts", "bf16", 2)
     for i in range(ncb - 1):
         cb.add(f"x{i}", "bf16", 2)
     named = [("cb_ts", 0), ("padw", padw), ("salt", salt)]
-    grp_d = [
-        UnifiedCompileTimeCoreDescriptor("grp", crs([c for i, c in enumerate(cores) if i % groups == g]), g, 0)
-        for g in range(1, groups)
-    ]
+    if groups < 0:  # -n: n groups of whole rows, each one rectangle
+        groups = -groups
+        grp_d = [
+            UnifiedCompileTimeCoreDescriptor(
+                "grp",
+                ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, g), ttnn.CoreCoord(10, g))]),
+                g,
+                0,
+            )
+            for g in range(1, groups)
+        ]
+    else:
+        grp_d = [
+            UnifiedCompileTimeCoreDescriptor("grp", crs([c for i, c in enumerate(cores) if i % groups == g]), g, 0)
+            for g in range(1, groups)
+        ]
     if groups == 1:
         grp_d = [UnifiedCompileTimeCoreDescriptor("grp", crs(cores[:1]), 0, 0)]
     rt = [(c, [i] + [0] * (nrta - 1)) for i, c in enumerate(cores)]
