@@ -71,7 +71,7 @@ def mm_program(M, K, N, gx_max, gy_max, grid=None):
     scripts/probe/prefill_mm_small.py). Larger M: 2D multicast over (gx, gy)."""
     Mt, Kt, Nt = -(-M // TILE), K // TILE, -(-N // TILE)
     bw = MM_IN0_BLOCK_W
-    if Kt % bw:
+    if Kt % bw or Nt > 512:  # LM head (one 32-row tile, never part of a resumed pass): auto config
         return None
     if Mt <= 4 or (Mt <= 12 and Nt in (120, 128, 256)):
         pn = {120: 2, 128: 2, 64: 1, 16: 1, 480: 5, 256: 3}.get(Nt) or -(-Nt // (gx_max * gy_max))
