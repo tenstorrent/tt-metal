@@ -62,6 +62,23 @@ def test_live_outputs_and_hits(mesh_device):
 
 
 @native_only
+def test_query_needs_a_device(mesh_device, expect_error):
+    """The public mesh checks run before the framework sees the input tensors."""
+    case = golden.Case(mesh_device, seed=68, slot=0, start=0, end=5120)
+    shape = case.q_tt.shape
+    host = ttnn.from_torch(torch.zeros(tuple(shape), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
+    released = ttnn.allocate_tensor_on_device(
+        shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    ttnn.deallocate(released)
+    for invalid in (host, released):
+        before = ttnn._ttnn.get_device_operation_id()
+        with expect_error((RuntimeError, ValueError), "allocated device tensor"):
+            api.swa_halo_attention(invalid, *case.args()[1:])
+        assert ttnn._ttnn.get_device_operation_id() == before
+
+
+@native_only
 def test_wrong_output(mesh_device, expect_error):
     case = golden.Case(mesh_device, seed=63, slot=0, start=0, end=5120)
     for wrong in (
