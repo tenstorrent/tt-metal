@@ -159,7 +159,7 @@ class Sampler:
             )
         program = ttnn.ProgramDescriptor(
             kernels=desc,
-            cbs=[fp32_cb(0, 196 if raw else 3, cores), *[fp32_cb(i, cores=cores) for i in (1, 2, 3, 16)]],
+            cbs=[fp32_cb(0, 196 if raw else 5, cores), *[fp32_cb(i, cores=cores) for i in (1, 2, 3, 16)]],
             semaphores=[ttnn.SemaphoreDescriptor(id=0, core_ranges=cores, initial_value=0)],
         )
         ttnn.generic_op([source, self.params, positions, ids], program)

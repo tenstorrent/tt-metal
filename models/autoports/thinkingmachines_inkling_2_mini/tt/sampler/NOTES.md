@@ -10,3 +10,5 @@ The checkpoint specifies temperature 1.0 and no truncation. The pinned card supp
 - Verify active vocabulary masking, exact greedy ties, reference draws from an independent CPU implementation, mixed temperatures, signed seeds above 2²⁴, fresh unseeded requests, row movement, replay invariance across batch sizes and top-k/p edge cases. Time the two modes separately.
 
 Initial estimate 0.6 agent hours from 16:09:30 UTC, including the design and first probes.
+
+At 31fee0bef9, the B1 greedy and initial stochastic draws matched but replay at position 72004 returned token 65804 in place of 122402. Elapsed 0.17 h. Estimate 0.10 h for the per-stripe diagnostics. At 2d5f1ec3ba the CPU matched all 288 TP4 candidates within 1e-3. The winning nine scores were in odd-indexed slots and the tenth was the first even slot. The destination stride of 32 bytes put every other slot out of alignment with the source DRAM page. Elapsed 0.37 h, including 20 min of queued time behind the baseline server tests and other probes. Estimate 0.10 h to align each destination to 64 bytes and recheck all modes.

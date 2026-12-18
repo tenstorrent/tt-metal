@@ -44,14 +44,15 @@ void kernel_main() {
 #ifdef RAW
     result.wait_front(1);
 #else
-    x.reserve_back(3);
+    // Match the DRAM alignment of the source on every destination slot.
+    x.reserve_back(5);
     for (uint32_t j = 0; j < parts * 4; ++j) {
-        noc.async_read(input, x, 32, {.page_id = j, .offset_bytes = row * 128}, {.offset_bytes = j * 32});
+        noc.async_read(input, x, 64, {.page_id = j, .offset_bytes = row * 128}, {.offset_bytes = j * 64});
     }
     noc.async_read_barrier();
     Winner choice{0, inactive};
     for (uint32_t j = 0; j < parts * 4; ++j) {
-        const auto* w = reinterpret_cast<const volatile uint32_t*>(x.get_write_ptr() + j * 32);
+        const auto* w = reinterpret_cast<const volatile uint32_t*>(x.get_write_ptr() + j * 64);
         choice.update(w[0], w[1]);
     }
     result.reserve_back(1);
@@ -65,7 +66,7 @@ void kernel_main() {
         UnicastEndpoint{},
         32,
         {},
-        {.noc_x = owner_x, .noc_y = owner_y, .addr = mail.get_write_ptr() + row * 32});
+        {.noc_x = owner_x, .noc_y = owner_y, .addr = mail.get_write_ptr() + row * 64});
     noc.async_write_barrier();
     result.pop_front(1);
     done.up(noc, owner_x, owner_y, 1);
@@ -81,7 +82,7 @@ void kernel_main() {
         auto pos = reinterpret_cast<volatile int32_t*>(out.get_write_ptr() + 128);
         for (uint32_t j = 0; j < rows; ++j) {
             if (pos[j] >= 0) {
-                tokens[j] = reinterpret_cast<volatile uint32_t*>(mail.get_write_ptr() + j * 32)[1];
+                tokens[j] = reinterpret_cast<volatile uint32_t*>(mail.get_write_ptr() + j * 64)[1];
                 pos[j] = pos[j] + 1;
             }
         }
