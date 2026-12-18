@@ -56,7 +56,8 @@ problems, checked = [], set()
 for cap in (base, new):
     if cap.get("_unreadable"):
         problems.append(f"capture has unreadable values: {cap['_unreadable']}")
-for tag in [t for t in base if not t.startswith("_")]:
+cases = [t for t in base if not t.startswith("_")]
+for tag in cases:
     if tag not in new:
         problems.append(f"{tag}: missing in new")
         continue
@@ -108,6 +109,6 @@ for tag in [t for t in base if not t.startswith("_")]:
                         problems.append(f"{w}: {f} with this launch's index defines differs from the old source")
 print(
     "\n".join(problems[:60])
-    or f"identical: {len(base)} cases, {sum(len(v['launches']) for v in base.values())} launches, {len(checked)} kernel/define pairs checked"
+    or f"identical: {len(cases)} cases, {sum(len(base[t]['launches']) for t in cases)} launches, {len(checked)} kernel/define pairs checked"
 )
 sys.exit(1 if problems else 0)

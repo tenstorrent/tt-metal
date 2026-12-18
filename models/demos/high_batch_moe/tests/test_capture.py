@@ -89,14 +89,23 @@ def data_format(f):
         return None
 
 
+GRID = 16  # (core coordinates probed in x and y: covers Blackhole's logical worker grid)
+
+
 def runtime_args(view):
     """{"x,y": args} of a RuntimeArgsView (only __len__ and [x][y]), hashed: the lists are big and only equality
     matters."""
-    if hasattr(view, "to_list"):
-        rows = view.to_list()
-    else:
-        rows = [[list(view[x][y]) for y in range(len(view[x]))] for x in range(len(view))]
-    used = {f"{x},{y}": [int(a) for a in args] for x, col in enumerate(rows) for y, args in enumerate(col) if len(args)}
+    # (the view lists (core, args) pairs but can only be read by coordinate: probe the grid, and check that every
+    # entry was found)
+    used = {}
+    for x in range(GRID):
+        col = view[x]
+        for y in range(GRID):
+            try:
+                used[f"{x},{y}"] = [int(a) for a in col[y]]
+            except IndexError:
+                pass
+    assert len(used) == len(view), f"found {len(used)} of {len(view)} runtime-arg entries"
     text = json.dumps(used, sort_keys=True)
     return dict(cores=len(used), words=sum(map(len, used.values())), sha1=hashlib.sha1(text.encode()).hexdigest())
 
