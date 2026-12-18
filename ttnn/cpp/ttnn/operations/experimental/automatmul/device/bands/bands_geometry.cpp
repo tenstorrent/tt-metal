@@ -40,6 +40,17 @@ TinySpill tiny_spill_mode() {
     return m;
 }
 
+// TINY2: tiny tiles in P > 1 bands (TINY2 experiment hook TINY_P=1; default: one band, as before)
+bool tiny_multi_band() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("TINY_P", "") == "1";
+        gen = g;
+    }
+    return on;
+}
+
 }  // namespace
 
 std::optional<std::vector<Strip>> strip_set(const WeightLayout& w, uint32_t cs) {
@@ -355,7 +366,7 @@ std::optional<Shape5> shape5(
     uint32_t t;
     if (!th.has_value()) {
         t = P == 1 ? tile_h_for(M) : 32;
-    } else if (P > 1 && *th != 32) {
+    } else if (P > 1 && *th != 32 && !tiny_multi_band()) {
         return std::nullopt;
     } else {
         t = *th;
