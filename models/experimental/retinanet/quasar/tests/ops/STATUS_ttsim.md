@@ -1,7 +1,7 @@
 # RetinaNet Quasar per-op tests on ttsim
 
 All 263 cases: 227 passed, 3 xfail, 33 failed, 0 skipped, 0 not run.
-Last run: 2026-12-18, commit a912d3d0404 + uncommitted changes in quasar/, ttsim 989ca645 (libttsim.so built 2026-12-18 10:31 UTC), grid end 3,2, `-k test_to_layout or test_reallocate or test_upsample or (test_topk and (tt_postprocess_157 or tt_postprocess_150_4 or tt_postprocess_150_5))`, 30 cases; the others keep their result from an earlier run.
+Last run: 2026-12-18, commit 9d4392f6b0e, ttsim 989ca645 (libttsim.so built 2026-12-18 10:31 UTC), grid end 3,2, `-k test_to_layout or test_reallocate or test_upsample or (test_topk and (tt_postprocess_157 or tt_postprocess_150_4 or tt_postprocess_150_5))`, 30 cases; the others keep their result from an earlier run.
 
 - passed: the device output matches the host output.
 - xfail: the device op raised the error it raised in the recorded run, a known Quasar gap.

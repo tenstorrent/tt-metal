@@ -1,7 +1,7 @@
 # RetinaNet Quasar per-op tests on blackhole
 
 All 263 cases: 227 passed, 8 xfail, 0 failed, 28 skipped, 0 not run.
-Last run: 2026-12-18, commit a912d3d0404 + uncommitted changes in quasar/, grid end 1,0, all 263 cases.
+Last run: 2026-12-18, commit 9d4392f6b0e, grid end 1,0, all 263 cases.
 
 - passed: the device output matches the host output.
 - xfail: the device op raised the error it raised in the recorded run, a known Quasar gap.
