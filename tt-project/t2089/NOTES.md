@@ -97,3 +97,14 @@ First-pass line: a wording holds when likeness >= 0.45 on at least 2 of 3 seeds,
 - Next: when `sound2089-arms.rc` exists (0): table with both folders (`.../sound/stop .../sound/arms`),
   notes FIRST and ROWS, `ttp obligation receipt o1133 "<evidence>" --milestone flash-wording-rows`,
   result.json. If its log says `READ rc=255`: wait for the remote reader, then the same call collects.
+
+## 19:06 PST: arms read at 6 of 12 (6th compaction, state saved)
+
+- WORDINGS.md holds the wordings verbatim (K, W1, W2, W3, J, JW) and the source of the `<Audio 1>` label.
+- Arms read `sound2089-arms` (run 8519, detached) is still reading on yyz2-c31u02: 6 of 12 rows at 19:05 PST.
+  Whole-clip likeness so far (pitch and level come when the read ends): JW 0.24 / 0.21 / 0.21 (seeds 42/43/44),
+  W1 0.31 / 0.01 / 0.05. W2 and W3 not read yet. No clip at 0.45 so far. Nobody listened.
+- Next: when `tt-project/state/runs/8519/sound2089-arms.rc` is 0, run
+  `python3 tt-project/t2089/scratch/table2089.py /home/smarton/fasth3/data/t2089/out/w1/rows.jsonl /home/smarton/fasth3/data/t2089/sound/stop /home/smarton/fasth3/data/t2089/sound/arms`,
+  save it as tt-project/t2089/ROWS-table.txt, post FIRST and ROWS notes, the obligation receipt, result.json.
+  If the log says `READ rc=255`: wait for 12 lines in the remote rows file, then run the same sound2089.sh call again detached.
