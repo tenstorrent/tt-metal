@@ -347,7 +347,7 @@ bool dram_strips_layout(const MemoryConfig& mc, uint32_t K, uint32_t N, uint32_t
     return widths.size() <= 2;
 }
 
-LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed, bool sparse) {
+LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed, bool sparse, bool natural) {
     auto w = std::make_shared<prim::WeightLayout>();
     const auto mc = t.memory_config();
     auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul: " + m); };
@@ -584,8 +584,9 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed, bool
         probe_geometry(t.device(), *w);
         return w;
     }
-    if (mc.memory_layout() == TensorMemoryLayout::INTERLEAVED && (transposed || (Np / 32) % NB != 0)) {
-        // NAT: read tile by tile through the TensorAccessor (1D / 2D), natural column order, no strips
+    if (mc.memory_layout() == TensorMemoryLayout::INTERLEAVED && (transposed || natural || (Np / 32) % NB != 0)) {
+        // NAT: read tile by tile through the TensorAccessor (1D / 2D), natural column order, no strips (GCL4 F22:
+        // natural: always, for SwiGLU tile pairs; the strips' bank-major columns c = b Wb + j split every pair)
         w->Nt = Np / 32;
         w->il = true;
         w->trb = transposed;

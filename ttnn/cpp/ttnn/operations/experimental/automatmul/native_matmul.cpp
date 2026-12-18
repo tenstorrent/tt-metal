@@ -673,6 +673,10 @@ Tensor matmul(
         refuse("a weight in 32x16 tiles takes an interleaved input in 32x32 tiles, an interleaved output and a bias in "
                "32x16 tiles (DESIGN 2.73)");
     }
+    // GCL4 (F22): SwiGLU folds adjacent computed columns; an in-place weight read as permuted strips (out_perm) would
+    // pair two gates or two ups (wrap_ag_weight reads a SwiGLU weight in natural order; checked here, before planning)
+    TT_FATAL(!(activation.has_value() && prim::hw::is_pair(prim::hw::act_key(activation)) && layout->out_perm),
+             "automatmul: internal: a SwiGLU weight read with permuted output columns (out_perm {})", layout->out_perm);
     std::string out_sig;
     if (output.has_value()) {  // FIX-5: a preallocated output must be the default output's spec
         const uint32_t out_N = activation.has_value() && prim::hw::is_pair(prim::hw::act_key(activation)) ? layout->n_half
