@@ -346,8 +346,8 @@ inline __attribute__((always_inline)) void configure_gathering() {
 #endif
 }
 
-// Turns the TRISC instruction cache off for the kernel about to run. Call at kernel entry: a kernel can turn the
-// cache back on (the LLK runtime-length replay load does). No effect when ENABLE_GATHERING is defined.
+// Turns the TRISC instruction cache off for the kernel about to run. Call at kernel entry: the cache is on out of
+// reset, and an earlier kernel can leave it on. No effect when ENABLE_GATHERING is defined.
 inline __attribute__((always_inline)) void disable_trisc_instrn_cache() {
 #if defined(ARCH_QUASAR) && defined(COMPILE_FOR_TRISC) && !defined(ENABLE_GATHERING)
     // AIHWE-8776: the TRISC instruction cache can store a stale bundle after a dropped write and then gives Tensix
