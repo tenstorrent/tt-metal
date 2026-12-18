@@ -11,3 +11,17 @@
 Start 15:49:40 UTC. Estimate 1.0 agent hour for the initial implementation and probe, including shared hardware wait.
 
 The first probe, 4c3c376c20, hit the 45 s watchdog while loading the two large weights before executing any kernels. Elapsed 0.13 h through triage. Estimate 0.12 h to bound each transfer to around 75 MB per chip, time sections and rerun. The projection splits each shard into three groups of 521 tiles. The embedding uses 16,384 rows per section.
+
+The second probe, 3e5639a665, loaded all weights in under 6 s, and the B1 embedding matched exactly. A C++20 expression in the shared multicast header failed to compile with the C++17 device toolchain. Elapsed 0.084 h, including cooldown for the earlier timeout and queue wait. Estimate 0.06 h for the C++17 fix and rerun.
+
+## Successful isolated probe
+
+At 150bd0480ce, the C++17-compatible header from e0564fceb57 built successfully. Elapsed 0.045 h after the previous failure, including reset and waiting. Run under `tools/job.py` using module `models.autoports.thinkingmachines_inkling_2_mini.tt.tail.probe` with default options and the 32-token FP32 reference. Timings are medians of three sets of 64 launches in a trace, after warmup. Projection includes diagnostic hidden output. Host logit readback is outside the timing loop.
+
+| Rows | Embedding (µs) | Projection (µs) | Weight GB/s | Max abs embedding | Max abs hidden | Max abs logits | KL mean | KL p95 | Top-1 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 17.173 | 649.717 | 354.73 | 0 | 7.63e-6 | 0.02812 | 2.22e-6 | 2.22e-6 | 1.00 |
+| 16 | 19.460 | 737.456 | 312.53 | 7.63e-6 | 3.05e-5 | 0.03674 | 1.11e-6 | 2.28e-6 | 1.00 |
+| 32 | 22.193 | 814.914 | 282.82 | 7.63e-6 | 3.05e-5 | 0.03773 | 6.38e-7 | 2.11e-6 | 1.00 |
+
+Logits were bitwise equal across batch sizes on the shared prefix and on eager versus replay. A CPU control rounding only the golden hidden tensor to BF16 before FP32 projection measured KL mean 5.92e-7, p95 2.01e-6 and 100% top-1 over all 32 rows. The injected layer states isolate the output program from any decoder errors.
