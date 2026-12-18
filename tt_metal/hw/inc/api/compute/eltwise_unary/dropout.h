@@ -50,18 +50,22 @@ ALWI void dropout_kernel_init(uint32_t seed = 0) {
 /**
  * Counter-based variant of dropout_tile: zeroes each element of the tile in DST register at index
  * idst, or scales it by scale_factor, based on a draw that is a pure function of (seed, tile_index,
- * position in the tile). The mask does not depend on which core computes the tile, on what ran
- * before, or on the SFPU PRNG state, so re-running with the same seed and tile indices rebuilds it
- * exactly, and Wormhole and Blackhole give identical masks. An element is dropped when the top 31
- * bits of its draw, as an integer, are below probability. rand_keyed_tile with the same seed and
- * tile_index rounds that integer to FP32 before scaling it, so its value is below probability / 2^31
- * for the same elements except those whose draw rounds across probability. Call
+ * position in the tile). The mask does not depend on which core computes the tile or on the SFPU
+ * PRNG state, so re-running with the same seed and tile indices rebuilds it exactly, and Wormhole and
+ * Blackhole give identical masks. An element is dropped when the top 31 bits of its draw, as an
+ * integer, are below probability; probability INT_MAX (p = 1) or above drops every element.
+ * rand_keyed_tile with the same seed and tile_index rounds that integer to FP32 before scaling it, so
+ * its value is below probability / 2^31 for the same elements except those whose draw rounds across
+ * probability. Call
  * dropout_keyed_tile_init() once before the first call. Every 32-bit tile_index gives a distinct
  * mask. On Quasar this waits for the thread's earlier Tensix work, reseeds the SFPU PRNG per tile and
  * calls dropout_tile, so masks are deterministic per tile but differ from Wormhole and Blackhole;
- * each tile there pays that drain and the reseed's settle time. On Wormhole, this operation records replay slots 0-15,
- * programs LREG12-LREG14 and overwrites ADDR_MOD_6 (dest incr 2). Callers sharing that state with
- * other SFPU operations must re-run their inits after it.
+ * each tile there pays that drain and the reseed's settle time. On Wormhole, this operation records
+ * replay slots 0-15 and programs LREG12-LREG14; callers sharing that state with other SFPU operations
+ * must re-run their inits after it. On Wormhole and Blackhole it relies on the ADDR_MOD_6 (dest incr 2)
+ * invariant and on the SFPU control register state that dropout_keyed_tile_init leaves: after an
+ * init that changes it, such as topk_tile_init, run dropout_keyed_tile_init (or any generic SFPU
+ * *_tile_init) again before dropout_keyed_tile.
  *
  * The DST register buffer must be in acquired state via *acquire_dst* call. This call is blocking
  * and is only available on the compute engine.
@@ -83,9 +87,11 @@ ALWI void dropout_keyed_tile(
     // The seed is a RISC write to config: wait for the previous tile's SFPU work so it can't draw from it.
     MATH(tensix_sync());
     dropout_kernel_init(detail::keyed_fallback_tile_seed(seed, tile_index));
-    dropout_tile(idst, probability, scale_factor);
+    dropout_tile(idst, probability < 0x7FFFFFFFu ? probability : 0x7FFFFFFFu, scale_factor);
 #else
     MATH(uint32_t face_index = tile_index * 4);
+    // The kernels drop on the sign of draw31 - threshold, and draw31 can be INT_MAX, so p = 1 takes 2^31.
+    MATH(const uint32_t threshold = probability < 0x7FFFFFFFu ? probability : 0x80000000u);
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
@@ -93,7 +99,7 @@ ALWI void dropout_keyed_tile(
         (APPROX),
         idst,
         VectorMode::RC,
-        probability,
+        threshold,
         scale_factor,
         sfpu::keyed_rand_tile_key(seed, tile_index),
         face_index));
