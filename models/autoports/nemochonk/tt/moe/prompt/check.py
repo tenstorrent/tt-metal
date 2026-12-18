@@ -17,6 +17,7 @@ from ...probe import traced_us
 from ...runtime import Runtime
 from .. import MoE
 from .front import Prompt, bind_prompt
+from .grouped import Pipeline, placement
 
 
 def host(t):
@@ -40,7 +41,7 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
     old = upload(mesh, gold["input"][:n].reshape(-1, 3072))
     res = upload(mesh, gold["post_attention"][:n].reshape(-1, 3072))
     out = allocate(mesh, n * 3, 3072)
-    timeline = allocate(mesh, 8, 512) if profile else None
+    timeline = allocate(mesh, 8, 2048) if profile else None
     op, view = bind_prompt(layer, b, old, res, out, n, timeline)
     # Seed inactive rows on every rank and check that the program leaves them alone.
     rt = Runtime(mesh, sampler=False)
@@ -109,7 +110,7 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
     us = traced_us(mesh, op, group=2)
     if profile:
         ticks = torch.stack(
-            [ttnn.to_torch(t)[0].view(torch.int32).reshape(8, 32) for t in ttnn.get_device_tensors(timeline)]
+            [ttnn.to_torch(t)[0].view(torch.int32).reshape(32, 32) for t in ttnn.get_device_tensors(timeline)]
         )
         if Prompt.guard_projection:
             for rank, g in enumerate(ticks[:, 4]):
@@ -133,6 +134,14 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                 print("events", n, "sum tiler start/first/last", times[5, 3:6].tolist(), flush=True)
             print("events", n, name, " ".join(f"{x:.2f}" for x in times[i, :count]), flush=True)
         if Prompt.overlap_sum and n > 512 and not Prompt.guard_projection:
+            if Pipeline.partition:
+                down = placement(mesh)[1]
+                print("W2 placement", [(c.x, c.y) for c in down])
+                for lane in range(3):
+                    lane_times = times[8 + lane :: 3, 8 : 8 + (n + 127) // 128]
+                    print("W2 panels earliest", lane, lane_times.amin(0).round().tolist())
+                    print("W2 panels latest", lane, lane_times.amax(0).round().tolist())
+                    print("W2 finish by bank", lane, lane_times[:, -1].round().tolist(), flush=True)
             # One representative worker per stage. Additional clock reads
             # on helpers 1 and 2 avoid any new CB allocations.
             for idx, label in [

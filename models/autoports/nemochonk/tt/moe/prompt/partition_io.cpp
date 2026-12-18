@@ -243,6 +243,9 @@ void kernel_main() {
     if constexpr (k == 32) {
 #ifdef NEMO_STREAM_TAIL
         ready(records[0]);
+#ifdef NEMO_PROMPT_EVENTS
+        events::flush(8 + slot);
+#endif
 #else
         projection::signal(projection::workers, projection::helpers, 6);
 #endif

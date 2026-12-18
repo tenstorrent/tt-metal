@@ -1,4 +1,4 @@
-Current item: Measure packed prompt projections and eight-row fabric reads through vLLM | Started 2026-12-18T06:48:52Z | Next: Compare actual fp32 deltas and isolate bottlenecks | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Profile per-lane stalls in the fused prompt expert program | Started 2026-12-18T06:49:44Z | Next: Rebalance the slowest lane and verify through vLLM | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -660,3 +660,5 @@ At 06:44 UTC, 1797576068-2e438dd497 B16 with pipeline, row activation, exact tai
 1797576269 mixed head, protected V and ordered GDP only at layer 0, 32K prefix 7.1415 s. KL mean/p95 and top-1 short 0.002202/0.004356/98.13%, long 0.002771/0.006810/98.13%, agent 0.002143/0.008375/99.41%. Near mean bound on long and ~50% above best teacher KL, keep separate from schedule defaults until isolated gain. 1797576396 at 6adbf3b054 T2048 gate panels plus row pack 8186/8235/8044 µs at L5/14/27 vs 9105/9143/8908, ~0.40 s T32K if retained.
 
 06:48 UTC. 8fcf20e6c4 1797576493 helper pull bursts 1/4/8/16 gave 8163.0/7765.5/7601.7/7602.5 µs on T2048 L5. Identical tensors incl. T513, choose eight (699392 vs 786432 B max static CB and tied). Savings 561 µs vs ~450 µs prediction, 0.25 s projected 32K. T513 3573–3584 µs. About 0.11 h elapsed including queue. Enable packed writes on partitioned M32 and eight-row reads for T>256, measure HTTP cold latency. 1797576411 6adbf3b054 with prompt FP32 wide boundary short 0.002231/0.005557/99.17%, long 0.002764/0.008810/99.17% at 7.077 s. Testing BF16 prompt boundary on same schedule for comparison.
+
+06:49 UTC. Probe each W2 lane (~0.05 h). On 1797576493 L5 T2048, W2 bank 0 lane 0 finishes 6290 µs in, yet the weighted output is ready at 7044 µs. 8 tilers must each read, multiply and sum 16 rows × 10 contributions × 1024 BF16 values per panel. At ~140 µs between adjacent completions a 600 µs gap may be sender imbalance. Measure the other 23 lanes to separate arrival skew and summation cost. The weight floor is 2781 µs for 852 groups.
