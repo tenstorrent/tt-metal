@@ -355,15 +355,11 @@ Tensor io_impl(
     // NAT5 (DESIGN 2.59): fp32 16x32 tiles up to 256 rows are read natively by the tiny-tile BANDS plans (a Float32 in0
     // CB of 16 x 32 tiles, 2048 B pages; QB2 291539: correct for bf8 / bf4 / bf16 / fp32 weights, K 1024 .. 4096, every
     // forced plan, LoFi .. HiFi4). The route before NAT5 (ttnn::typecast to bf16) was wrong on Blackhole (typecast and
-    // untilize of fp32 tiny tiles corrupt every tile row but the first). fp32 8x32 tiles stay refused until the 8-row
-    // tile K-split bug (TINY) is fixed; above 256 rows: NAT7's tiny-tile 1D / 2D (R3, NAT9, the tile check above).
-    // Debug hook FP32_TINY=native keeps the 8x32 native read (diagnosis only).
-    if (a.dtype() == DataType::FLOAT32 && a.tensor_spec().tile().get_height() == 8 &&
-        prim::debug::get_or("FP32_TINY", "") != "native") {
-        refuse("a float32 activation in 8x32 tiles is not served yet (open, DESIGN 2.59: ttnn's typecast / untilize "
-               "of these tiles is wrong on Blackhole, and the 8-row native read waits for the K-split fix); pass "
-               "16x32 / 32x32 tiles, or fallback=True (ttnn.matmul reads them correctly)");
-    }
+    // untilize of fp32 tiny tiles corrupt every tile row but the first). NAT9: fp32 8x32 tiles too (1024 B pages, a
+    // Float32 in0 CB of 8 x 32 tiles), up to 128 rows on the BANDS plans now that TINY's fix keeps the 8-row tile height
+    // through their spill and K split (QB2 291068's 8x32 failures hit bf16 the same way; TINY traced them to shape5's
+    // 16-row promotion), and on NAT7's 2D / 1D where BANDS has no plan (a bf16 / fp32 weight). fp32 16x32 above 256
+    // rows: NAT7's 1D / 2D (R3, NAT9, the tile check above).
     // NAT-4: transpose_a is read in place by the 1D / 2D programs (the tt in0 sender's swapped tile strides, the tiles
     // transposed in compute, as tt-metal's 1D / 2D) for a [K, M] input in 32x32 tiles. NAT7 (R5): also L1-sharded
     // inputs and sharded outputs (the 2D program on the shards: the tt in0 sender's TensorAccessor) and a batched
