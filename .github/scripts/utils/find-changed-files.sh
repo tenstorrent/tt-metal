@@ -173,6 +173,11 @@ while IFS= read -r FILE; do
             TTNN_CHANGED=true
             ANY_CODE_CHANGED=true
             ;;
+        setup.py)
+            # Builds the ttnn wheel and decides which kernel sources/headers it ships; wheel tests compile against them.
+            TTNN_CHANGED=true
+            ANY_CODE_CHANGED=true
+            ;;
         tests/tt_metal/**/*.@(h|hpp|c|cpp|py))
             TTMETALIUM_TESTS_CHANGED=true
             ANY_CODE_CHANGED=true
