@@ -47,12 +47,13 @@ def project(x, w):
         fused_activation=None,
         mcast_in0=True,
     )
-    kernel = ttnn.BlackholeComputeKernelConfig(
+    kernel = ttnn.types.BlackholeComputeKernelConfig(
         math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
     )
     return ttnn.matmul(x, w, program_config=cfg, compute_kernel_config=kernel, dtype=ttnn.bfloat16)
 
 
+@pytest.mark.timeout(5400)
 @pytest.mark.skipif("ENGRAM51_RUN" not in os.environ, reason="Requires locally prepared Flash 1017 fixtures")
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
 @pytest.mark.parametrize(
@@ -70,7 +71,14 @@ def test_galaxy(mesh_device, monkeypatch):
     for i, count in ((1, 384006168), (14, 384016682)):
         table = tables[i] = ed.DeviceTable(mesh, count, i)
         packed = np.memmap(cache / f"1017-L{i}.bin", mode="r", dtype=np.uint8, shape=(count, 272))
-        seconds = table.load(ed.resident_source(packed))
+        source = ed.resident_source(packed)
+
+        def fill(lo, hi, out):
+            if lo < table.nc:
+                print(f"Uploading layer {i} shard row {lo} of {table.nc}", flush=True)
+            source(lo, hi, out)
+
+        seconds = table.load(fill)
         emit("setup", layer=i, upload_s=seconds)
     if os.environ.get("ENGRAM51_PROBE"):
         from .probe import instrument

@@ -13,6 +13,7 @@ T=models/demos/deepseek_v41_flash_d_p/tests/engram51
 MOCK=$PWD/tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml
 TT_METAL_MOCK_CLUSTER_DESC_PATH=$MOCK python "$T/cache.py"
 TT_METAL_MOCK_CLUSTER_DESC_PATH=$MOCK python "$T/oracle.py"
+TT_METAL_MOCK_CLUSTER_DESC_PATH=$MOCK python -m pytest "$T/test_offline.py" -vv -s
 TT_METAL_MOCK_CLUSTER_DESC_PATH=$MOCK python -m pytest --collect-only -q "$T/test_galaxy.py"
 scripts/run_safe_pytest.sh --mesh --run-all --no-precompile "$T/test_galaxy.py::test_galaxy" -vv -s --durations=0
 ```
