@@ -761,3 +761,14 @@ SWE prompts exceed 2048 tokens. Without d7f8ddb0e24 (`seq_shard_axes=[0]` in ind
 - Stacks (logs/val8.log, `TT_METAL_TRACE_ALLOC_TRACEBACKS=1`): both from `prefill.py:449 write_slot_rows`, the per-request slot mask (`ttnn.eq`) kept in `_req_masks`. One comes from GDN, one from PLE. New with 6eeea0571cd (the prefill state-row mask).
 - Sent to the prefill agent, who owns the fix.
 - d7f8ddb0e24 itself is no fallback: its `QSA_LDMSEL` default is 1, the r64/r65 hang setting.
+- **Fixed by the prefill agent:** de07a3e4d38 (frees `_req_masks` at the end of `prefill()`) and a0d2b53c443 (cached constants kept only for fresh chunks).
+- **HEAD 2bb5d16cddd validated, frozen as a whole** (logs/val9.log, 20:10–20:19Z, tracker on). It includes d7f8ddb0e24, a0d2b53c443 and 34ab8826a8d (the decoder links the resident HC blob).
+  - time_decoder, no hang and no NaN:
+    - B=1: traced 11.66 ms, HOST=300 loop 11.95 ms/step;
+    - B=32: traced 40.83 ms, HOST=300 loop 37.45 ms/step.
+  - Served:
+    - 128/128 TTFT 0.1729 / 0.1718 / 0.1719 s and 11.77 ms/token = **85.0 tok/s per user**: decode at COMPLETE (≥ 84.8), TTFT FUNCTIONAL (≤ 0.625; COMPLETE ≤ 0.125);
+    - cold TTFT: 2048 → 0.863 s, 8192 → 3.26 s;
+    - tokenization parity 0 mismatches; the tracker raised nothing.
+  - Host: quiet (CPU reference jobs off).
+  - **deepswe-short runs on this root** (logs/served_ds1.log).
