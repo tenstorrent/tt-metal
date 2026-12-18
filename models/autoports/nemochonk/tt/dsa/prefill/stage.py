@@ -62,6 +62,7 @@ class DSA:
     prefetch_panels = False
     row_max = False
     screen_bands = False
+    screen_octets = False
     fast_tail = False
     multicast_halves = False
     overlap_loader = False
@@ -190,6 +191,7 @@ class DSA:
                     adaptive_compact=self.adaptive_compact,
                     row_max=self.row_max,
                     screen_bands=self.screen_bands,
+                    screen_octets=self.screen_octets,
                     fast_tail=self.fast_tail,
                     multicast_halves=self.multicast_halves,
                     overlap_loader=self.overlap_loader,

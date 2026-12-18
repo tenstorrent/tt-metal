@@ -224,7 +224,7 @@ inline void index(
                 defer_tile<0>(k, lag, get_read_ptr(LOGITS)) ? 0u :
 #endif
                 k + 32 < end && k + 32 <= first + 1 ? screen<0>(get_read_ptr(LOGITS), threshold)
-                                                    : 255u;
+                                                    : ~0u;
 #endif
             for (uint32_t r = 0; r < nr && (!SPLIT_INDEX_ROWS || r < 4); ++r) {
 #ifdef SCREEN_ROWS
@@ -233,7 +233,7 @@ inline void index(
                     continue;
                 }
 #else
-                constexpr auto bands = 17u;
+                constexpr auto bands = ~0u;
 #endif
                 consume(
                     r,

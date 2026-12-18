@@ -1,4 +1,4 @@
-Current item: Validate a larger expert cache against all B16 routes | Started 2026-12-18T12:13:39Z | Next: Inspect prompt occupancy and collision tests | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
+Current item: Screen eight consecutive sparse attention candidates and measure cache admission room | Started 2026-12-18T12:14:08Z | Next: Validate standalone 4096 and B16 trace | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -652,3 +652,5 @@ Host startup 1797595610/5381/5097/4850/0650 reached layer 71 after 46/69/95/37/3
 12:13 UTC. 1797595875 plugin 6b5d58c companion policy, 96 sampled IDs. Zero differences vs solo on scored, joined, staggered (89,89,75 without), exact companion and logprobs. Host sampler steps solo 0/95, scored 95/95, companion 31/31, joined 97/97, staggered 31/95. Activate for compatible device-prefill and automatic seeds. Estimate 0.04 h to wire defaults.
 
 1797595960 B16 alias cache levels 2/3/4 L5 599/591/584, L27 557/550/547, L61 574/569/559 µs. Audited high water declined 730368→721152. At 13 µs × 28 layers expect ~0.37 ms saved. Check every recorded selection against 1797590741 in forward and sampled decode, estimate 0.06 h.
+
+12:14 UTC. Eight adjacent scores share the same bound to avoid a third rotation and screen contiguous runs in both ingestion paths. CPU 8.59M scores, 20916 partial skips vs 5063. At the peak 22.37 µs per token for candidate ingestion in 1797595805 expect ~1–2 µs before overlap. Estimate 0.2 h. At B16, the measured HTTP union of 110.57 vs estimated ~118 W2 reads at 19 slots leaves ~0.34 ms/step ideally for just W2. Estimate 0.07 h to price adaptive admission and a fixed gap sweep on captured routes.

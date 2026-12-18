@@ -79,6 +79,7 @@ def check(mesh, ckpt, args):
             pair.stage.half_attention = False
             pair.stage.row_max = False
             pair.stage.screen_bands = False
+            pair.stage.screen_octets = False
             pair.stage.fast_tail = False
             pair.stage.multicast_halves = False
             pair.stage.overlap_loader = False

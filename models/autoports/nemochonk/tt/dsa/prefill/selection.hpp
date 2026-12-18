@@ -478,6 +478,21 @@ inline uint32_t screen(uint32_t input, const uint32_t* threshold) {
 #pragma GCC unroll 4
     for (uint32_t j = 0; j < 4; ++j) {
         auto p = words(input) + (PITCH + First + j) * 16;
+#ifdef SCREEN_OCTETS
+        // Up to four live chronological groups of eight per row.
+        // Packed key j lands at a column congruent to j/8 modulo four.
+        static_assert(PACKED_KEYS);
+        const auto a = p[0], b = p[1], c = p[2], d = p[3];
+        const auto lo = threshold[j];
+        const int32_t floor = lo ^ 0x80000000u;
+        auto bit = [](bool x, uint32_t pos) { return uint32_t(x) << pos; };
+        const auto mask =
+            floor < 0
+                ? bit(ordered(a) > lo, 0) | bit(ordered(b) > lo, 1) | bit(ordered(c) > lo, 2) | bit(ordered(d) > lo, 3)
+                : bit(static_cast<int32_t>(a) > floor, 0) | bit(static_cast<int32_t>(b) > floor, 1) |
+                      bit(static_cast<int32_t>(c) > floor, 2) | bit(static_cast<int32_t>(d) > floor, 3);
+        rows |= mask << (4 * j);
+#else
 #ifdef SCREEN_BANDS
         // SFPLOAD takes even and odd columns of each face separately.
         // The reduction includes the other face, so either bound covers
@@ -506,11 +521,14 @@ inline uint32_t screen(uint32_t input, const uint32_t* threshold) {
 #endif
 #endif
         rows |= any << j;
+#endif
     }
     return rows;
 }
 constexpr uint32_t screened_bands(uint32_t mask, uint32_t row) {
-#ifdef SCREEN_BANDS
+#ifdef SCREEN_OCTETS
+    return (mask >> (4 * row)) & 15u;
+#elif defined(SCREEN_BANDS)
     return (mask >> row) & 17u;
 #else
     return (mask >> row) & 1u;
@@ -530,7 +548,7 @@ inline void consume(
     uint32_t& used,
     uint32_t& threshold,
     Counters& perf,
-    [[maybe_unused]] uint32_t bands = 17u) {
+    [[maybe_unused]] uint32_t bands = ~0u) {
     const auto scores = words(input);
     constexpr uint32_t capacity = (CHUNK + TOP) / 2;
     static_assert(capacity > TOP && capacity % 32 == 0);
@@ -580,7 +598,11 @@ inline void consume(
     if (PACKED_KEYS && n == 32) {
         auto scan = [&](bool positive) {
             for (uint32_t row = 0; row < 4; ++row) {
-#ifdef SCREEN_BANDS
+#ifdef SCREEN_OCTETS
+                if (!(bands & (1u << row))) {
+                    continue;
+                }
+#elif defined(SCREEN_BANDS)
                 if (!(bands & ((row & 1) ? 16u : 1u))) {
                     continue;
                 }

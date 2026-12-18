@@ -85,6 +85,7 @@ def run(
     half_attention,
     row_max,
     screen_bands,
+    screen_octets,
     fast_tail,
     multicast_halves,
     overlap_loader,
@@ -254,6 +255,7 @@ def run(
         half_attention=half_attention,
         row_max=row_max,
         screen_bands=screen_bands,
+        screen_octets=screen_octets,
         fast_tail=fast_tail,
         multicast_halves=multicast_halves,
         overlap_loader=overlap_loader,
@@ -358,7 +360,12 @@ def run(
                 raw = ttnn.to_torch(ttnn.get_device_tensors(probe[1])[rank]).view(torch.float32).reshape(-1, 4, 32)
                 if max_scores or screen_rows:
                     tiles = raw[: (p + 32) // 32]
-                    summary = tiles[:, 1, [0, 1, 8, 9]].amax(1)
+                    summary = tiles[:, 1, :4].amax(1) if screen_octets else tiles[:, 1, [0, 1, 8, 9]].amax(1)
+                    if screen_octets:
+                        for span in range(4):
+                            bound = tiles[:, 0, span::4].amax(1)
+                            assert torch.equal(tiles[:, 1, span:16:4], bound[:, None].expand(-1, 4))
+                        print("verified eight-key maxima", len(tiles))
                     assert torch.equal(summary, tiles[:, 0].amax(1))
                     if screen_bands:
                         for parity in range(2):
@@ -628,6 +635,7 @@ def check_case(mesh, args, ckpt, path):
                 a.half_attention,
                 a.row_max,
                 a.screen_bands,
+                a.screen_octets,
                 a.fast_tail,
                 a.multicast_halves,
                 a.overlap_loader,
@@ -686,6 +694,7 @@ def main():
     parser.add_argument("--half-attention", action="store_true")
     parser.add_argument("--row-max", action="store_true")
     parser.add_argument("--screen-bands", action="store_true")
+    parser.add_argument("--screen-octets", action="store_true")
     parser.add_argument("--fast-tail", action="store_true")
     parser.add_argument("--multicast-halves", action="store_true")
     parser.add_argument("--overlap-loader", action="store_true")

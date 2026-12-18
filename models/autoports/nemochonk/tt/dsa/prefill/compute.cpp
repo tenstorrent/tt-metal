@@ -134,7 +134,10 @@ inline void score_maxima() {
 #pragma GCC unroll 4
     for (uint32_t r = 0; r < PITCH / 2; ++r) {
         auto m = sfpi::max(sfpi::vFloat(sfpi::dst_reg[0]), sfpi::vFloat(sfpi::dst_reg[8]));
+#ifndef SCREEN_OCTETS
         m = compare_shift<1>(m);
+#endif
+        // A two-instance stride preserves the second column bit.
         m = compare_shift<2>(m);
         sfpi::dst_reg[PITCH / 2] = compare_shift<4>(m);
         sfpi::dst_reg++;

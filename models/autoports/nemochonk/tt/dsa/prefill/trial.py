@@ -51,6 +51,7 @@ def main():
         "prefetch_panels",
         "row_max",
         "screen_bands",
+        "screen_octets",
         "fast_tail",
         "multicast_halves",
         "overlap_loader",

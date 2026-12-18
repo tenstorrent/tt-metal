@@ -1219,3 +1219,24 @@ at 3456 candidates in 1797594342 took 32.29 and 45.39, with 6/64 and
 checkpoint on its own in 1797594454 took 32.02 and 54.52. In all cases
 the exact ID and output comparisons passed. Job 1797594508 verified
 every even and odd bound on 4097 complete tiles at prefix 131072.
+
+### Eight-key blocks within a score row
+
+Estimate 0.07 h. After allowing readers to depart in 1797595805, the
+slowest processor still spent 22.37 µs/token on selection and ingestion
+at prefix 1048064. Dropping the one-instance rotation from score
+reduction keeps parity and separates the remaining four-element
+lanes by their second column bit. Across the two faces this yields
+four bounds over eight contiguous chronological keys apiece. Check
+four maxima per row, same as ungrouped screening. A single live key
+requires eight scalar score loads instead of sixteen (parity test) or
+thirty-two (full test). The 32 B/cycle read floor per such group is
+1, 2 or 4 cycles respectively. No extra L1, synchronization or DRAM.
+Aim for 1–3 µs per token on long skewed inputs.
+
+Implementation and checks took 0.035 h. The simulated Blackhole
+register mapping matched all 16 output bound words over 320000 rows.
+The two ingestion paths each matched 8,586,667 scalar comparisons,
+including 35,555 fully skipped and 20,916 partially skipped rows.
+Use `--screen-octets --screen-rows --dump-row 31` to check each bound
+word on hardware. Do not combine with the one- or two-bound modes.
