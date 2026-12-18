@@ -156,6 +156,29 @@ def from_rtiles(flat, R, RT, K, B):
     return torch.stack([t[b // R, :, :, b % R, :].reshape(K) for b in range(B)])
 
 
+# L1 objects shared by MQADecode instances: key -> [object, users]
+_SHARED = {}
+
+
+def _shared(key, make):
+    if key not in _SHARED:
+        _SHARED[key] = [make(), 0]
+    _SHARED[key][1] += 1
+    return _SHARED[key][0]
+
+
+def _unshare(key):
+    """Drop one user; returns the object when it was the last one (the caller frees it), else None."""
+    e = _SHARED.get(key)
+    if e is None:
+        return None
+    e[1] -= 1
+    if e[1] > 0:
+        return None
+    del _SHARED[key]
+    return e[0]
+
+
 class MQADecode:
     """Decode stage program of one MQA layer (one cache) for a fixed batch. Inputs/outputs are persistent tensors
     (attributes q, qi, wi, kvnew, kinew, pos, pt, out); write them (ttnn.copy / copy_host_to_device) and call run()."""
@@ -332,10 +355,15 @@ class MQADecode:
         rows = -(-stg_bytes // 1024)
         shard = ttnn.ShardSpec(crs([cc]), [rows, 256], ttnn.ShardOrientation.ROW_MAJOR)
         mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
-        self.stg = ttnn.allocate_tensor_on_device(ttnn.Shape([rows, 256]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT,
-                                                  mesh, mc)
+        # shared by every instance with the same CCL core / group cores (the model's MQA blocks run one after
+        # another, and each global semaphore is reset by its waiter after use): one copy in L1, not one per block
+        self._skey = (id(mesh), cc.x, cc.y, rows)
+        self._gkey = (id(mesh), tuple(sorted((c.x, c.y) for c in cores)))
+        self.stg = _shared(self._skey, lambda: ttnn.allocate_tensor_on_device(
+            ttnn.Shape([rows, 256]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, mc))
         stg = self.stg.buffer_address()
-        self.gsem_handles = [ttnn.create_global_semaphore(mesh, crs(cores), 0) for _ in range(4)]
+        self.gsem_handles = _shared(self._gkey, lambda: [ttnn.create_global_semaphore(mesh, crs(cores), 0)
+                                                        for _ in range(4)])
         GQ, GH0, GH1, GP = [int(ttnn.get_global_semaphore_address(h)) for h in self.gsem_handles]
 
         addr = lambda t: t.buffer_address()  # noqa: E731
@@ -439,9 +467,15 @@ class MQADecode:
     def release(self):
         """Free the program's device buffers (L1 staging, trace, debug); the io tensors stay (they may be shared)."""
         own_lands = list(self.lands.values()) if self.lands else []  # land="self": this instance's landings
-        for t in [self.stg, getattr(self.prog, "trace_tensor", None), self.dbg, self.dbgk] + own_lands:
+        for t in [getattr(self.prog, "trace_tensor", None), self.dbg, self.dbgk] + own_lands:
             if t is not None:
                 ttnn.deallocate(t)
+        if self.stg is not None:
+            stg = _unshare(self._skey)
+            if stg is not None:
+                ttnn.deallocate(stg)
+            _unshare(self._gkey)
+            self.stg = None
         self.lands = None
         self.gsem_handles = []
         self.prog = self._desc = None
