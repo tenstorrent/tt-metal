@@ -56,7 +56,7 @@ def test_unpack_tilize_uninit_descriptor(
     # not a tile (e.g. 8x16, or 16x32 of 8-row faces), and tilize asserts it.
     if face_r_dim < MAX_FACE_R_DIM and num_faces != 2:
         pytest.skip(
-            "Asserted: tilize supports face_r_dim < 16 only on 1/2/4/8x32 tiles; on BH the TensorShape coverage assert fires first"
+            "Asserted: tilize supports face_r_dim < 16 only on 1/2/4/8x32 tiles"
         )
 
     TestConfig(
