@@ -104,8 +104,8 @@ CallPlan plan_call(
         tiled->rm_tiled = true;
         return *tiled;
     }
-    if (epi.act && epi.act->op == "UNARY" && !epi.rm && th == 32 && w.tw == 32 &&
-        std::holds_alternative<std::monostate>(force)) {
+    if (epi.act && epi.act->op == "UNARY" && !epi.rm && th == 32 && w.tw == 32 && !epi.tern &&
+        std::holds_alternative<std::monostate>(force)) {  // (NAT17: not with GCL5's fused addcmul, applied after the op)
         // (ttnn's unary takes 32x32 tiles: not tiny-tile inputs, nor a weight in 32x16 tiles, whose output is in
         // [32, 16] tiles (NAT8, exabox 292041): fused only)
         // NAT13: the fused plan against the plan without the op plus ttnn.unary_chain after it (the head's route for
@@ -149,7 +149,7 @@ CallPlan plan_call_one(
     // only; a block-float tile keeps its exponents apart from its mantissas)
     // (a fused bias needs 32-row tiles: its bias CB holds 32-row bf16 tiles)
     const bool half_ok = epi.idt == Dt::BF16 && (epi.odt == Dt::BF16 || epi.odt == Dt::FP32) && !epi.bias && !w.il &&
-                         !epi.tra && !epi.coff && !w.subdev && !epi.rm;  // (NAT-4, NAT12b: 1D / 2D only)
+                         !epi.tra && !epi.coff && !w.subdev && !epi.rm && !epi.tern;  // (NAT-4, NAT12b, GCL5)
     if (std::holds_alternative<std::monostate>(force) && th == 32 && M <= 16 && half_ok) {
         CostEpi e16 = epi;
         e16.half32 = true;
@@ -180,6 +180,17 @@ L1sChoice l1s_choice(
         }
         return in_sharded ? pl.plan2d_sharded(M, out_l1, in_mh, in_kw) : pl.plan2d(M, in_l1, out_l1, std::nullopt);
     };
+    // GCL5 (C9, DESIGN.md 2.76): the fused addcmul: the native 2D plan only (no GATHER, no conversion route)
+    if (epi.tern) {
+        auto pn = native2d();
+        if (!pn || in_sharded || (force.has_value() && *force != "2D") || !ov.empty()) {
+            throw std::invalid_argument("the fused addcmul runs in the native 2D plan only (interleaved input, "
+                                        "32-row tiles; no other plan forced)");
+        }
+        out.interleaved = pn;
+        out.native2d = true;
+        return out;
+    }
     if (force_2d) {
         if (auto pn = native2d()) {
             out.interleaved = pn;

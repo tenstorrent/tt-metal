@@ -31,6 +31,11 @@
 // sender after the K loop, tt-metal's FUSE_BIAS data movement). In the last K block each subblock's fp32 result is
 // packed to the scratch CB, added to the bias row (add_tiles_bcast_rows, row 0 broadcast) back into Dst, then the
 // epilogue and the pack; the matmul configuration is restored for the next subblock.
+// AMM_TERN (= 1: b [M, N], 2: b one row [1, N]; GCL5 C9, DESIGN.md 2.76): tt-metal's fused addcmul, out = a + s (y +
+// bias) b (tt-metal's add_bias_and_addcmul_block order). The in0 RISC reads this core's block of a (cb_ta) and b (cb_tb)
+// (amm_tern.h). In the last K block each subblock's result is packed to the scratch CB AMM_TERN_TMP (+ the bias row and
+// packed again with AMM_BIAS), then Dst = scratch x b (bcast rows / eltwise), x s (SFPU, AMM_TERN_SC = the fp32 bits),
+// + a (dest reuse: Dst -> SrcA), packed to the output; the matmul's configuration is restored for the next subblock.
 // AMM_RESID (X2, the fused matmul + reduce-scatter's steps 2-4): out = a @ W + R, R (bf16, cb_resid, the whole output
 // block in subblock order) packed onto the fp32 partials with L1 accumulation at the end of block nb - 2.
 #include <cstdint>
@@ -41,8 +46,12 @@
 #include "api/compute/pack.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "mm_fast.h"
-#ifdef AMM_BIAS
+#if defined(AMM_BIAS) || defined(AMM_TERN)
 #include "api/compute/bcast.h"
+#endif
+#ifdef AMM_TERN
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #endif
 // AMM_IN1_TR (NAT): the weight is stored [N, K] (transpose_b read in place): each in1 tile is transposed in the unpacker
 // (matmul_block's transpose argument, tt-metal's transpose_b); the row loop (AMM_FAST_MM) does not transpose
@@ -321,7 +330,102 @@ void kernel_main() {
 #endif
                 tile_regs_commit();
                 DeviceZoneScopedN("C_PACK");
+#ifdef AMM_TERN
+                if (last_out) {
+                    // GCL5 (C9): out = a + s (y + bias) b on this subblock
+                    constexpr uint32_t ttmp_cb = AMM_TERN_TMP;
+                    constexpr uint32_t ta_cb = get_named_compile_time_arg_val("cb_ta");
+                    constexpr uint32_t tb_cb = get_named_compile_time_arg_val("cb_tb");
+                    constexpr uint32_t TPCN = AMM_TERN_PCN;
+                    // the subblock's sum -> the scratch CB (the Dst's format)
+                    cb_reserve_back(ttmp_cb, nt_);
+                    tile_regs_wait();
+                    pack_reconfig_data_format(ttmp_cb);
+#ifdef PACKER_L1_ACC
+                    pack_reconfig_l1_acc(0);
+#endif
+                    for (uint32_t i = 0; i < nt_; ++i) {
+                        pack_tile(i, ttmp_cb);
+                    }
+                    tile_regs_release();
+                    cb_push_back(ttmp_cb, nt_);
+                    if (sbr == 0 && sbc == 0) {
+                        cb_wait_front(ta_cb, AMM_TERN_PCM * TPCN);
+                        cb_wait_front(tb_cb, AMM_TERN == 2 ? TPCN : AMM_TERN_PCM * TPCN);
+                    }
 #ifdef AMM_BIAS
+                    constexpr uint32_t bias_cb = get_named_compile_time_arg_val("cb_bias");
+                    // + the bias row of each column, packed back to the scratch CB
+                    if (sbr == 0 && sbc == 0) {
+                        cb_wait_front(bias_cb, in1_block_w);
+                    }
+                    reconfig_data_format(in1_cb, ttmp_cb, in0_cb, bias_cb);
+                    add_bcast_rows_init(ttmp_cb, bias_cb);
+                    cb_wait_front(ttmp_cb, nt_);
+                    tile_regs_acquire();
+                    for (uint32_t i = 0; i < nt_; ++i) {
+                        add_tiles_bcast_rows(ttmp_cb, bias_cb, i, in1_off + i % sw_, i);
+                    }
+                    tile_regs_commit();
+                    cb_pop_front(ttmp_cb, nt_);
+                    cb_reserve_back(ttmp_cb, nt_);
+                    tile_regs_wait();
+                    for (uint32_t i = 0; i < nt_; ++i) {
+                        pack_tile(i, ttmp_cb);
+                    }
+                    tile_regs_release();
+                    cb_push_back(ttmp_cb, nt_);
+                    reconfig_data_format_srcb(bias_cb, tb_cb);
+#else
+                    reconfig_data_format(in1_cb, ttmp_cb, in0_cb, tb_cb);
+#endif
+                    // x b
+#if AMM_TERN == 2
+                    mul_bcast_rows_init(ttmp_cb, tb_cb);
+#else
+                    mul_init(ttmp_cb, tb_cb);
+#endif
+                    cb_wait_front(ttmp_cb, nt_);
+                    tile_regs_acquire();
+                    for (uint32_t i = 0; i < nt_; ++i) {
+#if AMM_TERN == 2
+                        mul_tiles_bcast_rows(ttmp_cb, tb_cb, i, in1_off + i % sw_, i);
+#else
+                        mul_tiles(ttmp_cb, tb_cb, i, (sbr * out_subblock_h + i / sw_) * TPCN + in1_off + i % sw_, i);
+#endif
+                    }
+                    // x s (SFPU, in Dst; nothing for s = 1)
+                    if constexpr (uint32_t(AMM_TERN_SC) != 0x3f800000u) {
+                        binop_with_scalar_tile_init();
+                        for (uint32_t i = 0; i < nt_; ++i) {
+                            mul_unary_tile(i, AMM_TERN_SC);
+                        }
+                    }
+                    // + a (Dst -> SrcA, a -> SrcB)
+                    reconfig_data_format_srcb(tb_cb, ta_cb);
+                    add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(ta_cb);
+                    for (uint32_t i = 0; i < nt_; ++i) {
+                        add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                            ta_cb, (sbr * out_subblock_h + i / sw_) * TPCN + in1_off + i % sw_, i);
+                    }
+                    tile_regs_commit();
+                    cb_pop_front(ttmp_cb, nt_);
+                    cb_reserve_back(out_cb, out_sub_tiles);
+                    pack_reconfig_data_format(ttmp_cb, out_cb);
+                    tile_regs_wait();
+                    pack_block(0, out_cb, nt_);
+                    tile_regs_release();
+                    cb_push_back(out_cb, out_sub_tiles);
+                    // the matmul's configuration for the next subblock
+                    reconfig_data_format(ttmp_cb, in1_cb, ta_cb, in0_cb);
+                    matmul_block_init(in0_cb, in1_cb, AMM_IN1_TR, sw_, out_subblock_h, in0_block_w);
+                    if constexpr (FAST) {
+                        MATH((amm::row_mop_init<MATH_FIDELITY, true>(sw_)));
+                    }
+                    cur_w = sw_;
+                } else
+#endif
+#if defined(AMM_BIAS) && !defined(AMM_TERN)
                 if (last_out) {
                     constexpr uint32_t bias_cb = get_named_compile_time_arg_val("cb_bias");
                     constexpr uint32_t btmp_cb = AMM_BIAS;
@@ -501,6 +605,10 @@ void kernel_main() {
     }  // phases
 #if defined(AMM_BIAS) && !defined(AMM_BIAS_PH)
     cb_pop_front(get_named_compile_time_arg_val("cb_bias"), in1_block_w);
+#endif
+#ifdef AMM_TERN
+    cb_pop_front(get_named_compile_time_arg_val("cb_ta"), AMM_TERN_PCM * AMM_TERN_PCN);
+    cb_pop_front(get_named_compile_time_arg_val("cb_tb"), AMM_TERN == 2 ? AMM_TERN_PCN : AMM_TERN_PCM * AMM_TERN_PCN);
 #endif
 #ifdef AMM_PACK_RELU
     pack_relu_config(ReluConfig::none());

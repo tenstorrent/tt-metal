@@ -184,6 +184,12 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
         kw.rem = false;
         kw.rm = true;
     }
+    if (epi_.tern) {       // GCL5 (C9): 2D applies the fused addcmul in its kernels (no activation with it, as tt-metal)
+        kw.tern = epi_.tern;
+        kw.ta_tb = hw::dt_tile_bytes(epi_.tadt, 32);
+        kw.tbb = hw::dt_tile_bytes(epi_.tbdt, 32);
+        kw.tern_s1 = epi_.tern_s1;
+    }
     return kw;
 }
 
@@ -445,6 +451,19 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     if (tiles_only && th && *th != 32) {
         throw std::invalid_argument("a weight read tile by tile needs 32-row activation tiles");
     }
+    // GCL5 (C9, DESIGN.md 2.76): the fused addcmul is applied by the 2D program's kernels only, and the native bar
+    // allows no ttnn.addcmul after another family's call: with one, the 2D plan is the only candidate (priced as
+    // usual); no 2D plan (or another family forced) refuses the call
+    if (epi_.tern) {
+        if (!(fnone || (fs && *fs == "2D"))) {
+            throw std::invalid_argument("the fused addcmul runs in the 2D plans only (another plan family was forced)");
+        }
+        auto p = (th && *th != 32) ? std::nullopt : plan2d(M, in_l1, out_l1, std::nullopt);
+        if (!p) {
+            throw std::invalid_argument("no 2D plan fits this call with the fused addcmul (its operands' CBs)");
+        }
+        return {*p, {*p}};
+    }
     if (fs && *fs == "1D") {
         auto p = plan1d(M, in_l1, out_l1, std::nullopt);
         if (!p || (th && *th != 32)) {
@@ -582,7 +601,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         if (j.lb >= best * (1 + TIE)) {
             break;
         }
-        const auto [t, det] = estimate_plan(w_, epi_, j.pl);
+        auto [t, det] = estimate_plan(w_, epi_, j.pl);
         // PRV-1 (DESIGN §2.42): the walk's stop is exact only if no bound exceeds its estimate (debug builds)
         TT_ASSERT(j.lb <= t * (1 + 1e-9), "BANDS lower_bound {} above its estimate {}", j.lb, t);
         const auto key = std::make_tuple(j.P, j.cs, j.ks);

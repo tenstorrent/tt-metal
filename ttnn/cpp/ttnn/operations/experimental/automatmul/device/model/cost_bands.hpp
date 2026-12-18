@@ -100,6 +100,11 @@ struct CostEpi {
     bool tra = false;   // NAT-4: transpose_a (the activation stored [K, M]; 1D / 2D with the tt in0 sender, C++ only)
     bool coff = false;  // NAT5: in0_column_offset (a K-column window of a wider activation; 1D / 2D, tt in0 sender)
     bool rm = false;    // NAT12b: a row-major output (1D / 2D, one output block per core, no remainder subblock)
+    // GCL5 (C9, DESIGN.md 2.76): tt-metal's fused addcmul out = a + s (y + bias) b (0 none; 1 b [M, N]; 2 b one row):
+    // only the 2D plan applies it (in its kernels): with one, the planners offer 2D plans only; the operands' dtypes
+    uint32_t tern = 0;
+    Dt tadt = Dt::BF16, tbdt = Dt::BF16;
+    bool tern_s1 = true;
     bool fp32_out() const { return odt == Dt::FP32; }
     std::optional<OutGeo> out_geo;  // ISR-5: set for an L1-sharded output (native_matmul plan_entry)
     uint32_t ochunk = 0;  // GCL4 (C8): the output written as column chunks of ochunk tiles (2D only; 0: one output)
