@@ -9,7 +9,8 @@ Keep WideReduce alive through the last replay of its captured programs. Each exc
 | 16:08 | 0.35 | 0.17 | 1a416048a3d was exact for all elements on all four devices on first launch, after timing and on four fresh-input trace replays. Latencies 117.01, 451.15, 902.13 and 1800.67 µs for 128, 512, 1024 and 2048 rows. |
 | 16:18 | 0.13 | 0.40 | cb4872ea63f overlapped worker reads and batched eight independent 4 KiB packet headers. Exact across eight trace replays with changing inputs. 32/128/512/608/1024/2048 rows took 25.76/69.11/259.23/307.41/518.97/1033.18 µs. Includes 20 minutes in device queue. |
 | 16:31 | 0.25 | 0.20 | af1422bd6bf passed rows 128 offset 0 and short offsets 1, 2 and 125. At offset 2047 the 579-row test detected mismatched history slots. |
-| 16:43 | 0.10 | active | Inspect history and output stripes to isolate the mismatches. |
+| 16:43 | 0.10 | 0.02 | 4af7e29c8d4 found all history unchanged, valid uploads and errors on the first block only. The page table was fetched at a 32-byte offset into a 64-byte aligned destination. |
+| 16:44 | 0.10 | active | Align page-table reads to Blackhole DRAM read granularity and recheck page transitions. |
 
 ### Fused convolution
 

@@ -10,7 +10,7 @@ namespace ink::wide {
 struct Window {
     float taps[4][32];
     float prior[3][32];
-    uint32_t pages[32];
+    uint32_t pages[48];
 };
 struct Result {
     float raw[32][32];
@@ -99,9 +99,10 @@ inline void write_rows(const Out& out, uint32_t worker, uint32_t blocks) {
     DataflowBuffer inputs(19), meta(20), result(21);
     meta.reserve_back(1);
     auto* window = reinterpret_cast<volatile tt_l1_ptr Window*>(meta.get_write_ptr());
-    // Up to 2048 new tokens and three lagged tokens. Round the containing
-    // range to whole 32-byte DMA spans without reading another user's row.
-    const uint32_t first = ((start > 3 ? start - 3 : 0) / 128) & ~7u;
+    // For a Blackhole DRAM read the source and L1 destination offsets must
+    // agree modulo 64. Start at an aligned group of 16 page IDs. The 2048
+    // new tokens and three prior ones can span up to three such groups.
+    const uint32_t first = ((start > 3 ? start - 3 : 0) / 128) & ~15u;
     const uint32_t end = ((start + valid - 1) / 128 + 8) & ~7u;
     noc.async_read(taps, meta, 512, {.page_id = worker}, {});
     noc.async_read(pages, meta, (end - first) * 4, {.page_id = 0, .offset_bytes = first * 4}, {.offset_bytes = 896});
