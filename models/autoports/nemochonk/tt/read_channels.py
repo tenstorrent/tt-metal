@@ -22,3 +22,33 @@ def channel(mode, k, bank, lane):
     if k == 32 and lane == 1 and bank in (1, 3, 6):
         return down
     return normal
+
+
+def local_schedules():
+    """Vary the two 2048-row latent-column halves and the W2 lane counts."""
+    return {
+        "first_half": dict(dram_reorder=1),
+        "second_half": dict(dram_reorder=2),
+        "all": dict(dram_reorder=3),
+        "all_bias7": dict(dram_reorder=3, lane_bias=7),
+        "all_bias12": dict(dram_reorder=3, lane_bias=12),
+        "bias7": dict(lane_bias=7),
+    }
+
+
+def channel_schedules():
+    """Select the response channel and T4096 placement independently."""
+    return {
+        "late2": dict(expert_channel="late2"),
+        "late20": dict(expert_channel="late20"),
+        "all_late2": dict(expert_channel="late2", dram_reorder=3),
+        "all_late20": dict(expert_channel="late20", dram_reorder=3),
+        "all_late02": dict(expert_channel="late02", dram_reorder=3),
+        "all_bias7_late20": dict(expert_channel="late20", dram_reorder=3, lane_bias=7),
+        "all_bias12_late20": dict(expert_channel="late20", dram_reorder=3, lane_bias=12),
+        "all": local_schedules()["all"],
+    }
+
+
+def available():
+    return {**local_schedules(), **channel_schedules()}

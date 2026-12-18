@@ -304,6 +304,7 @@ def main():
         default=[],
         help="Save the final 512 rows at these chunk ends in a BF16 million-token profile",
     )
+    p.add_argument("--compare-channels", action="store_true", help="Include targeted response channels on T4096")
     p.add_argument("--compare-experts", action="store_true", help="Compare exact T4096 split expert programs in place")
     p.add_argument("--suffix", type=int, nargs="+", default=[])
     p.add_argument("--suffix-at", type=int, nargs="+", default=[4096, 32768, 1048576])
@@ -336,6 +337,8 @@ def main():
         p.error(
             "--record-dsa requires full 4096-row chunk boundaries on a single BF16 million-context profile with --parts"
         )
+    if a.compare_channels and not (a.compare_experts and os.getenv("NEMO_LOCAL_PLANS") == "1"):
+        p.error("--compare-channels needs --compare-experts and --local-plans")
     if a.compare_experts and not (
         a.parts
         and not a.suffix
@@ -403,7 +406,7 @@ def main():
             if a.compare_experts:
                 from .compare_prompt import prepare_experts
 
-                prepare_experts(model.prompt, model)
+                prepare_experts(model.prompt, model, channels=a.compare_channels)
             adapter.generator.runtime.sync()
 
         model = initialize(

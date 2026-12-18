@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from ..tt import dispatch, million_scan
+from ..tt import dispatch, million_scan, read_channels
 from ..tt.cache_size import prefix_features, service_pool
 from ..tt.dispatch import resolve_service, ring_option, service_options, shared_environment, worker_l1_size
 from ..tt.page_order import check_order
@@ -61,7 +61,7 @@ def interleave_options(parser):
     )
     parser.add_argument(
         "--expert-read",
-        choices=("first_half", "second_half", "all", "all_bias7", "all_bias12", "bias7"),
+        choices=tuple(read_channels.available()),
         help="Reorder local 4096-row expert activations before DRAM reads",
     )
     parser.add_argument(

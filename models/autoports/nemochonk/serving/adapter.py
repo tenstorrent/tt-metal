@@ -107,9 +107,9 @@ def configure_weights():
         Prompt.short_fourth = 3 if os.getenv("NEMO_SHORT_FOURTH") == "1" else 0
         Prompt.local_reads = {}
         if read := os.getenv("NEMO_EXPERT_READ"):
-            from ..tt.compare_prompt import local_schedules
+            from ..tt.read_channels import available
 
-            Prompt.local_reads = local_schedules()[read]
+            Prompt.local_reads = available()[read]
         MoE.batch_unpack = 3 if os.getenv("NEMO_BATCH_UNPACK") == "1" else 0
         if route := os.getenv("NEMO_BATCH_ROUTE"):
             from ..tt.attention import Attention

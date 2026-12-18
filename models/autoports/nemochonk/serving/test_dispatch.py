@@ -100,10 +100,10 @@ class TestDispatch(unittest.TestCase):
             self.assertEqual(env["NEMO_" + key[2:].upper().replace("-", "_")], "1")
 
     def test_expert_read(self):
-        from ..tt.compare_prompt import local_schedules
+        from ..tt.read_channels import available
 
         base = "--dual --prefill-4096 --local-plans --expert-read".split()
-        for name in local_schedules():
+        for name in available():
             config = options([*base, name])
             self.assertEqual(options(flags(config)).expert_read, name)
             with TemporaryDirectory() as tmp:

@@ -212,7 +212,7 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                             before, current, after, expected = ticks[:, first + lane : first + 24 : 3, 20:24].unbind(-1)
                             channels = (current >> 13) & 3
                             m = Pipeline.small_groups if n <= 512 else Pipeline.group_rows
-                            vc = Pipeline.channel_mode(n, m, True)
+                            vc = prompt.expert_channel or Pipeline.channel_mode(n, m, True)
                             if vc != "inherit":
                                 assert torch.equal(channels, expected) and torch.equal(before, after)
                                 if vc == "one":

@@ -44,6 +44,7 @@ class Prompt:
     planner = None
     local_plans = False
     local_reads = None
+    expert_channel = None
     lane_bias = 0
     lane_plan = 0
     feed = 0
@@ -99,6 +100,7 @@ class Prompt:
             if rows == 4096 and self.local_reads:
                 self.dram_reorder = self.local_reads.get("dram_reorder", 0)
                 self.lane_bias = self.local_reads.get("lane_bias", 0)
+                self.expert_channel = self.local_reads.get("expert_channel")
             self.lane_plan, self.planner, self.shared_ahead = 3, 4, 1
             self.w2_quarters, self.publish_rows = True, 4
         if self.gate_readers is None:

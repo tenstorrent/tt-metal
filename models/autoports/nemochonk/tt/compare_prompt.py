@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 import torch
 
+from .read_channels import channel_schedules, local_schedules
+
 
 def schedules():
     reuse = dict(slot_reuse=256, shared_ahead=1)
@@ -18,18 +20,6 @@ def schedules():
         "publish": dict(**reuse, **publish),
         "planner": dict(**reuse, **publish, planner=4),
         "lag": dict(lane_plan=3, planner=4, shared_ahead=1, **publish),
-    }
-
-
-def local_schedules():
-    """Vary the two 2048-row latent-column halves and the W2 lane counts."""
-    return {
-        "first_half": dict(dram_reorder=1),
-        "second_half": dict(dram_reorder=2),
-        "all": dict(dram_reorder=3),
-        "all_bias7": dict(dram_reorder=3, lane_bias=7),
-        "all_bias12": dict(dram_reorder=3, lane_bias=12),
-        "bias7": dict(lane_bias=7),
     }
 
 
@@ -78,8 +68,9 @@ def bind_schedule(prompt, p, layer, index, settings):
         return op
 
 
-def prepare_experts(p, model):
+def prepare_experts(p, model, *, channels=False):
     from .moe.prompt.front import Prompt
+    from .moe.prompt.grouped import Pipeline
 
     if p.sizes[-1] != 4096:
         raise ValueError("Comparisons require T4096")
@@ -89,6 +80,9 @@ def prepare_experts(p, model):
     # Slot reuse uses the original global plan and is incompatible
     # with the lane-local records. Compare against the active control.
     p.expert_schedules = local_schedules() if Prompt.local_plans else schedules()
+    if channels:
+        assert Prompt.local_plans and Pipeline.expert_vc == "one"
+        p.expert_schedules = channel_schedules()
     if Prompt.local_plans:
         assert Prompt.dram_reorder == 0 and Prompt.lane_bias == 0 and not Prompt.local_reads
     p.inputs([1], 0, 0)

@@ -1,4 +1,4 @@
-Current item: Verify the fourth T128 expert stream and GDP projection together on every block | Started 2026-12-18T23:04:42Z | Next: Recheck slow T4096 DRAM readers and B16 schedules | B1 32768 decode DRAM utilization: 67.153% forward, 66.916% sampled (1797634904, split, full shared W1)
+Current item: Measure four remapped response channels with activation reordering on 28 expert layers | Started 2026-12-18T23:05:22Z | Next: Verify baseline precision and worker speed | B1 32768 decode DRAM utilization: 67.153% forward, 66.916% sampled (1797634904, split, full shared W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1456,3 +1456,7 @@ serving.release combines all prescribed measurements and evaluations with three 
 23:04 UTC. Delayed GDP start options 0.010 h. 1797634951 at 3582da2a69 T4096 GDP with sender markers, 60 s, exact on five windows per mode. Control/pull4/pull8/batch4/batch8/direct/direct4/direct8 µs 3923.5/3887.0/3903.3/3932.2/3944.9/3892.8/3933.8/3894.1. Rank 0 link 0 direct4 publication barrier cost per 128 rows fell 21.26 to 5.77 µs, but heartbeat and credit rose from 23.06 to 44.15 µs, more than absorbing the gain. Verify the three fastest without profiling. B1 M replay analysis in parallel estimated 0.30 h, gap 30.8 µs/layer at 1797634904. Target 5–10 µs with the same V precision.
 
 23:04 UTC. 1797635011 at 5d0a4efc9f T128 fourth stream exact L5/27, 15 s. Two-phase control 2035.56/1237.08 µs. Adding a fourth stream at group 3, 24, 48 or 96 yielded 1856.31/1200.18, 1871.71/1207.80, 1885.60/1216.09, 1910.98/1233.88, respectively. The earliest cut saved 108.07 µs/layer on average. Project 3.03 ms over all layers before accounting for the lower active expert count on natural text. Estimate 0.05 h integration. Compare combined with depth 8, validating all 60 changed outputs, logits and state on every rank.
+
+23:05 UTC. T128 pairing and service integration 0.017 h through 243+7 CPU tests. 1797635027 at 5d0a4efc9f (71 s). All channels and outputs exact on first and second layers tested. L5/L27 T4096 µs, VC1 control 9323/9337, late0 9196/9260, late2 9181/9244, late3 9181/9286, late02 9169/9266, late20 9187/9233, up2 9373/9327, down2 9227/9227. Uniform VC0/2/3 9342/9374, 9342/9346, 9332/9334. The targeted change to W2 alone gives most of the gain. Upper estimate 120 µs × 28 × 8 = 27 ms saved on 32768, may overlap the 30 ms attributed to activation placement. Test the two changes together, exact four-rank residuals, original control brackets. Estimated 0.05 h engineering and 0.03 h board.
+
+23:06 UTC. Response channel comparisons took 0.014 h through 244+7 CPU checks. Same whole-model warmup, 28 measured layers in alternating orders and four independent rank comparisons on every schedule.

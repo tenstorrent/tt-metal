@@ -78,6 +78,19 @@ class ComparePrompt(unittest.TestCase):
         self.assertEqual({v.get("dram_reorder", 0) for v in seen}, {0, 1, 2, 3})
         self.assertEqual({v.get("lane_bias", 0) for v in seen}, {0, 7, 12})
 
+    def test_channels(self):
+        from .read_channels import CHANNELS, available, channel_schedules, local_schedules
+
+        joint = channel_schedules()
+        self.assertEqual(joint["all"], local_schedules()["all"])
+        self.assertTrue(all(available()[k] == v for k, v in joint.items()))
+        for k, v in joint.items():
+            if k == "all":
+                continue
+            self.assertIn(v["expert_channel"], CHANNELS)
+            self.assertEqual(v.get("dram_reorder", 0), 3 if k.startswith("all_") else 0)
+            self.assertIn(v.get("lane_bias", 0), (0, 7, 12))
+
     def test_order(self):
         plan = list(schedules())
         self.assertEqual(self.trial(5), ["first", *plan, "last"])
