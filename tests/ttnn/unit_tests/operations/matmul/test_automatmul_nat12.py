@@ -44,6 +44,9 @@ OTHER = {
     "erf": (lambda: ttnn.UnaryWithParam(U.ERF), torch.erf, False),
     "exp2": (lambda: ttnn.UnaryWithParam(U.EXP2), torch.exp2, False),
     "expm1": (lambda: ttnn.UnaryWithParam(U.EXPM1), torch.expm1, False),
+    # NAT13: tt-metal runs these with dedicated kernels; fused as one-tile SFPU chains (hw::unary_act_defines)
+    "logsigmoid": (lambda: ttnn.UnaryWithParam(U.LOGSIGMOID), F.logsigmoid, False),
+    "mac_tss": (lambda: ttnn.UnaryWithParam(U.MAC_TSS, 1.5, 0.25), lambda x: x * 1.5 + 0.25, False),
 }
 # (M, K, N, plan, tile height, expected mode)
 PLANS = {
@@ -92,6 +95,8 @@ def act_of(name):
 
 
 def run(device, name, plan_case, odt="bf16", mc=ttnn.DRAM_MEMORY_CONFIG, bias=False):
+    if name in ("logsigmoid", "mac_tss") and not hasattr(amm, "_UNARY_AFTER"):
+        pytest.skip("a tree before NAT13's dedicated-kernel ops")
     act, golden, pos = act_of(name)
     M, K, N, plan, th, mode = PLANS[plan_case]
     w_t, w = weight(device, K, N, pos)
@@ -253,15 +258,86 @@ def probe(device, defines, R):
     return (hi << 32) | lo
 
 
+# NAT13: ops tt-metal's get_defines takes only with parameters (get_op_init_and_func_parameterized; float input), with
+# one representative parameter set each (hw::unary_cycles prices another set of the same op at its dearest measured
+# set), and the dedicated-kernel ops with parameters (unary_op_utils get_compute_kernel_path)
+PARAM_OPS = {
+    "FILL": (1.5,), "ROUND": (2.0,), "RELU_MAX": (1.0,), "RELU_MIN": (0.5,), "POWER": (2.5,), "POWER_ITERATIVE": (3.0,),
+    "HEAVISIDE": (0.5,), "REMAINDER": (1.5,), "FMOD": (1.5,), "RDIV": (2.0, 0.0), "RSUB": (1.0,), "RPOW": (2.0,),
+    "SUB_UNARY_SFPU": (1.5,), "ADD_UNARY_SFPU": (1.5,), "MUL_UNARY_SFPU": (1.5,), "DIV_UNARY_SFPU": (1.5,),
+    "UNARY_NE": (0.5,), "UNARY_EQ": (0.5,), "UNARY_GT": (0.5,), "UNARY_LT": (0.5,), "UNARY_GE": (0.5,),
+    "UNARY_LE": (0.5,), "PRELU_SFPU": (0.25,), "MAXIMUM": (0.5,), "MINIMUM": (0.5,), "CELU": (1.0,),
+    "SOFTCAP": (30.0,), "POLYGAMMA": (1.0, 1.0), "HARDSHRINK": (0.5,), "SOFTSHRINK": (0.5,), "CLAMP_TSS": (-1.0, 1.0),
+    "THRESHOLD": (0.5, 0.0), "ERFC": (0.0,), "ERF": (1.0,), "EXP": (0.0,), "LOG": (0.0,), "TANH": (1.0,),
+    "WHERE_TSS": (2.0, -1.0), "MAC_TSS": (1.5, 0.25), "LOGIT": (1e-3,),
+}
+
+# NAT13: the dedicated-kernel ops' one-tile defines, mirrored from amm_unary.cpp dedicated_defines (used by the probe
+# on a tree whose C++ predates them; test_dedicated_defines_mirror checks the mirror against the C++ builder)
+_HARDSWISH_FUNC = (
+    "MATH((_llk_math_eltwise_unary_sfpu_params_([]() { for (int d_ = 0; d_ < 8; d_++) { sfpi::vFloat x_ = "
+    "sfpi::dst_reg[0]; sfpi::vFloat h_ = (x_ * sfpi::vConstFloatPrgm0) + sfpi::vConstFloatPrgm1; sfpi::dst_reg[0] = "
+    "x_ * ckernel::sfpu::_relu_max_body_(h_, 1.0f); sfpi::dst_reg++; } }, i_, VectorMode::RC)));")
+
+
+def _f32(x):
+    return float(torch.tensor(x, dtype=torch.float32))
+
+
+def _ded_chain(name, p):
+    if name == "IDENTITY":
+        return []
+    if name == "MAC_TSS":
+        return [("MUL_UNARY_SFPU", [p[0]]), ("ADD_UNARY_SFPU", [p[1]])]
+    if name == "WHERE_TSS":
+        d = float(torch.tensor(p[0], dtype=torch.float32) - torch.tensor(p[1], dtype=torch.float32))
+        return [("UNARY_NE", [0.0]), ("MUL_UNARY_SFPU", [d]), ("ADD_UNARY_SFPU", [p[1]])]
+    if name == "LOGSIGMOID":
+        return [("NEG", []), ("SOFTPLUS", [1.0, 20.0]), ("NEG", [])]
+    if name == "LOGIT":
+        c = []
+        if p and p[0] >= 0:
+            e = torch.tensor(p[0], dtype=torch.float32)
+            om = torch.tensor(1.0, dtype=torch.float32) - e
+            c.append(("CLAMP_TSS", [float(torch.minimum(e, om)), float(torch.maximum(e, om))]))
+        return c + [("RECIP", []), ("ADD_UNARY_SFPU", [-1.0]), ("LOG", []), ("NEG", [])]
+    return None
+
+
+def mirror_defines(op, u):
+    """amm_unary.cpp's defines for a dedicated-kernel op u (None for any other op), from the C++ defines of its parts"""
+    name = str(u.op_type).split(".")[-1]
+    p = [_f32(x) for x in (getattr(u, "params", ()) or ())]
+    if name == "HARDSWISH":
+        d = {k: v for k, v in op.automatmul_act_defines(amm._unary_key(ttnn.UnaryWithParam(U.HARDSIGMOID)))}
+        d["SFPU_OP_FUNC_ACTIVATION"] = _HARDSWISH_FUNC
+        return d
+    chain = _ded_chain(name, p)
+    if chain is None:
+        return None
+    m, func = {}, ""
+    for sub, sp in chain:
+        d = {k: v for k, v in op.automatmul_act_defines(amm._unary_key(ttnn.UnaryWithParam(getattr(U, sub), *sp)))}
+        func += d.pop("SFPU_OP_INIT_ACTIVATION") + " " + d.pop("SFPU_OP_FUNC_ACTIVATION") + " "
+        m.update(d)
+    m["SFPU_OP_INIT_ACTIVATION"] = ""
+    m["SFPU_OP_FUNC_ACTIVATION"] = func
+    m["AMM_MATH_ACT"] = "1"
+    return m
+
+
 def unary_ops():
-    """every UnaryWithParam the probe takes: ttnn.linear's strings, the OTHER list, and every UnaryOpType without a
-    parameter that tt-metal's get_defines accepts"""
+    """every UnaryWithParam the probe takes: ttnn.linear's strings, the OTHER list, every UnaryOpType without a
+    parameter that tt-metal's get_defines accepts, and PARAM_OPS (NAT13)"""
     ops = {}
     for s, (op, params) in amm.TRAIL_STRINGS.items():
         ops[op + ("" if not params else "_" + "_".join(str(p) for p in params))] = ttnn.UnaryWithParam(
             getattr(U, op), *params)
     for n, (mk, _, _) in OTHER.items():
         ops[n.upper()] = mk()
+    for n, prm in PARAM_OPS.items():
+        if hasattr(U, n):
+            ops[n + "_" + "_".join(str(x) for x in prm)] = ttnn.UnaryWithParam(getattr(U, n), *prm)
     for n in dir(U):
         if n.startswith("_") or n in ops:
             continue
@@ -278,9 +354,14 @@ def test_unary_cycles(device):
     from R = 8 and R = 264 passes differenced"""
     op = amm._op()
     n_ok = 0
+    new_cpp = hasattr(amm, "_UNARY_AFTER")  # (NAT13's C++ builds the dedicated-kernel ops' defines itself)
     for name, u in sorted(unary_ops().items()):
+        if str(u.op_type).split(".")[-1] in getattr(amm, "_UNARY_AFTER", ("LGAMMA",)):
+            print(f"UNARY_SKIP {name}: runs after the call (ttnn.unary_chain)")
+            continue
         try:
-            d = [tuple(x) for x in op.automatmul_act_defines(amm._unary_key(u))]
+            md = None if new_cpp else mirror_defines(op, u)
+            d = list(md.items()) if md is not None else [tuple(x) for x in op.automatmul_act_defines(amm._unary_key(u))]
         except Exception as e:  # noqa: BLE001 (no SFPU form in tt-metal: get_defines throws; tt's unary_chain too)
             print(f"UNARY_SKIP {name}: {str(e).splitlines()[0][:120]}")
             continue
@@ -299,3 +380,118 @@ def test_unary_cycles(device):
         assert 0 < tile < 20000, (name, tile)
         n_ok += 1
     assert n_ok >= len(TRAIL)
+
+
+# ---- NAT13: the dedicated-kernel ops (one-tile chains / HARDSWISH's pass / LGAMMA after the call) on controlled values
+def _identity_weight(device, K=1024):
+    key = (id(device), "I", K)
+    if key not in _W:
+        _W[key] = (torch.eye(K), amm.prepare_weight(device, torch.eye(K), dtype=ttnn.bfloat16, math_fidelity="HiFi4"))
+    return _W[key]
+
+
+def _values(lo, hi, M=256, K=1024, zeros=0.0, seed=11):
+    torch.manual_seed(seed)
+    x = (torch.rand(1, 1, M, K) * (hi - lo) + lo).bfloat16().float()
+    if zeros:
+        x[torch.rand_like(x) < zeros] = 0.0
+    return x
+
+
+def _ours_and_tt(device, u, x, odt, tt_dt=ttnn.float32):
+    """automatmul with u fused on the values x (identity weight: the fp32 Dst holds x exactly) and tt-metal's own
+    ttnn.unary_chain of u on the same values (tt_dt: float32, or the output dtype for an op that runs after the call
+    on our output), both as float tensors"""
+    _, w = _identity_weight(device, x.shape[-1])
+    a = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    y = amm.linear(a, w, activation=u, dtype=DT[odt], plan="2D")
+    info = dict(amm.last_info(w) or {})
+    x32 = ttnn.from_torch(x, dtype=tt_dt, layout=ttnn.TILE_LAYOUT, device=device)
+    t = ttnn.unary_chain(x32, [u])
+    got, ref = ttnn.to_torch(y).float().reshape(x.shape), ttnn.to_torch(t).float().reshape(x.shape)
+    for z in (y, a, x32, t):
+        ttnn.deallocate(z)
+    return got, ref, info
+
+
+DED = {  # name: (UnaryWithParam, torch golden, value range, zero fraction)
+    "hardswish": (lambda: ttnn.UnaryWithParam(U.HARDSWISH), F.hardswish, (-6.0, 6.0), 0.0),
+    "logsigmoid": (lambda: ttnn.UnaryWithParam(U.LOGSIGMOID), F.logsigmoid, (-30.0, 30.0), 0.0),
+    "mac_tss": (lambda: ttnn.UnaryWithParam(U.MAC_TSS, 1.5, 0.25), lambda x: x * 1.5 + 0.25, (-4.0, 4.0), 0.0),
+    "where_tss": (lambda: ttnn.UnaryWithParam(U.WHERE_TSS, 2.0, -1.0),
+                  lambda x: torch.where(x != 0, torch.tensor(2.0), torch.tensor(-1.0)), (-4.0, 4.0), 0.3),
+    "logit_eps": (lambda: ttnn.UnaryWithParam(U.LOGIT, 1e-3), lambda x: torch.logit(x, 1e-3), (0.0, 1.0), 0.0),
+    "logit": (lambda: ttnn.UnaryWithParam(U.LOGIT), torch.logit, (0.002, 0.998), 0.0),
+    "identity": (lambda: ttnn.UnaryWithParam(U.IDENTITY), lambda x: x, (-4.0, 4.0), 0.0),
+    "lgamma": (lambda: ttnn.UnaryWithParam(U.LGAMMA), torch.lgamma, (0.1, 8.0), 0.0),
+}
+
+
+@pytest.mark.parametrize("odt", ["bf16", "fp32"])
+@pytest.mark.parametrize("name", list(DED))
+def test_dedicated_ops(device, name, odt):
+    """tt-metal's dedicated-kernel unary ops: fused (LGAMMA: after the call); ours vs torch no worse than tt-metal's own
+    ttnn.unary_chain on the same values (max abs error, 1 % + one output rounding of slack); prints DED lines"""
+    if not hasattr(amm, "_UNARY_AFTER"):
+        pytest.skip("a tree before NAT13's dedicated-kernel ops")
+    mk, golden, (lo, hi), zeros = DED[name]
+    u = mk()
+    x = _values(lo, hi, zeros=zeros)
+    got, ref_tt, info = _ours_and_tt(device, u, x, odt, DT[odt] if name == "lgamma" else ttnn.float32)
+    io = info.get("io") or []
+    if name == "lgamma":
+        assert any("unary_chain" in s for s in io), io
+    else:
+        assert not any("unary_chain" in s for s in io), io
+    g = golden(x.double()).float()
+    ok = torch.isfinite(g)
+    e_ours = float((got - g)[ok].abs().max())
+    e_tt = float((ref_tt - g)[ok].abs().max())
+    ulp = float(g[ok].abs().max()) * (2.0 ** -8 if odt == "bf16" else 2.0 ** -20)
+    print(f"DED {name} {odt} max_err ours {e_ours:.3e} tt {e_tt:.3e} pcc ours {pcc(got, g):.6f} tt {pcc(ref_tt, g):.6f}")
+    assert e_ours <= 1.01 * e_tt + ulp, (name, odt, e_ours, e_tt)
+
+
+def test_dedicated_defines_mirror(device):
+    """the test's mirror of the dedicated-kernel ops' defines equals the C++ builder (the probe used it on job 292986)"""
+    if not hasattr(amm, "_UNARY_AFTER"):
+        pytest.skip("a tree before NAT13's dedicated-kernel ops")
+    op = amm._op()
+    for name, (mk, *_rest) in DED.items():
+        u = mk()
+        if name == "lgamma":
+            with pytest.raises(Exception):
+                op.automatmul_act_defines(amm._unary_key(u))
+            continue
+        m = mirror_defines(op, u)
+        c = {k: v for k, v in op.automatmul_act_defines(amm._unary_key(u))}
+        assert m == c, (name, m, c)
+
+
+# ---- NAT13 (task 5): the in-kernel sin against tt-metal's own ttnn.sin on the same values
+@pytest.mark.parametrize("odt", ["bf16", "fp32"])
+@pytest.mark.parametrize("rng", [1.0, 10.0, 30.0, 100.0, 1000.0])
+def test_sin_vs_ttnn_sin(device, rng, odt):
+    """values uniform in [-rng, rng] (bf16), identity weight: automatmul's fused sin vs ttnn.sin (float32 input, the
+    same values) vs torch (float64); prints SIN_CMP lines; parity: ours no worse than ttnn.sin (max abs error, 1 % +
+    one output rounding)"""
+    x = _values(-rng, rng, seed=int(rng))
+    _, w = _identity_weight(device, x.shape[-1])
+    a = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    y = amm.linear(a, w, activation="sin", dtype=DT[odt], plan="2D")
+    x32 = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    t32 = ttnn.sin(x32)
+    tbf = ttnn.sin(a)
+    g = torch.sin(x.double()).float()
+    got = ttnn.to_torch(y).float().reshape(x.shape)
+    r32 = ttnn.to_torch(t32).float().reshape(x.shape)
+    rbf = ttnn.to_torch(tbf).float().reshape(x.shape)
+    e = {k: float((v - g).abs().max()) for k, v in (("ours", got), ("tt32", r32), ("ttbf", rbf))}
+    m = {k: float((v - g).abs().mean()) for k, v in (("ours", got), ("tt32", r32), ("ttbf", rbf))}
+    print(f"SIN_CMP rng {rng:g} {odt} max_err ours {e['ours']:.3e} tt_fp32 {e['tt32']:.3e} tt_bf16 {e['ttbf']:.3e} "
+          f"mean_err ours {m['ours']:.3e} tt_fp32 {m['tt32']:.3e} tt_bf16 {m['ttbf']:.3e} "
+          f"pcc ours {pcc(got, g):.6f} tt_fp32 {pcc(r32, g):.6f}")
+    for z in (y, a, x32, t32, tbf):
+        ttnn.deallocate(z)
+    ulp = 2.0 ** -8 if odt == "bf16" else 2.0 ** -20
+    assert e["ours"] <= 1.01 * e["tt32"] + ulp, (rng, odt, e)
