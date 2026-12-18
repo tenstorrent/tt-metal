@@ -337,6 +337,7 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* gs = L1W(carg(A_GQ));
             noc_semaphore_wait_min(gs, ND - 1);
             noc_semaphore_set(gs, 0);
+            tr.mark(0x30);
         }
         group_put(dm(o_lq), dm(o_lq), ND * 2048, s_const);  // s_const: 2nd increment
     } else {
@@ -495,6 +496,7 @@ void kernel_main() {
             noc_async_write_barrier();
             group_inc(s_in);
             noc_semaphore_wait_min(L1W(get_semaphore(s_in)), G * (rnd + 1));
+            tr.mark(0x20 + rnd);
             volatile tt_l1_ptr uint32_t* in = L1W(inbox);
             volatile tt_l1_ptr uint32_t* ms = X + X_MS;
             for (uint32_t b = 0; b < SS; ++b) {
@@ -518,8 +520,10 @@ void kernel_main() {
                     noc_async_write_barrier();
                     noc_semaphore_inc(ccl_addr(get_semaphore(rnd ? s_ch1 : s_ch0)), 1);
                     noc_async_atomic_barrier();
+                    tr.mark(0x22 + rnd);
                     volatile tt_l1_ptr uint32_t* gs = L1W(carg(rnd ? A_GH1 : A_GH0));
                     noc_semaphore_wait_min(gs, ND - 1);
+                    tr.mark(0x24 + rnd);
                     noc_semaphore_set(gs, 0);
                     for (uint32_t c = 0; c < ND; ++c) {
                         if (c == rank) continue;

@@ -10,6 +10,7 @@ caches with the history 0..t-1 (golden projections), run one decode step at posi
 Mode "time": per-step time over context and batch (traced replay), random cache contents.
 Run: python tests/test_mqa_decode.py [correct|time]  (through tools/devjob.sh)
 """
+import gc
 import os
 import sys
 import time
@@ -244,7 +245,10 @@ def main_time():
                 for chip, trc in sorted(trs.items()):
                     t0c = min(tt for c in trc.values() for evs in c.values() for _, tt in evs)
                     for core in sorted(trc):
-                        if core in [(dec.ccl_core.x, dec.ccl_core.y), (0, 0), (1, 0)]:
+                        evs_all = [e for evs in trc[core].values() for e, _ in evs]
+                        # read_trace's core labels follow the role order, not the shard order: pick cores by events
+                        # (CCL 0x6x; the user-0 leader marks brisc 9 and ncrisc 0x30)
+                        if any(e >= 0x60 for e in evs_all) or 0x30 in evs_all:
                             for risc, evs in sorted(trc[core].items()):
                                 print(f"  DETAIL chip{chip} core{core} {risc}: "
                                       + " ".join(f"{e:x}@{(tt - t0c) & 0xFFFFFFFF}" for e, tt in evs), flush=True)
@@ -269,6 +273,9 @@ def main_time():
             rows.append((batch, ctx, us, floor_us))
             ttnn.deallocate(kv)
             ttnn.deallocate(idx)
+            dec.release()  # L1 tensors (trace, CCL staging) of this case's program
+            del dec, cache
+            gc.collect()
     finally:
         CM.close_mesh(mesh)
     for r in rows:

@@ -290,6 +290,14 @@ class MQADecode:
         self.extra = ([cache.idx, cache.kv, self.stg] + list(io.values())
                       + ([self.dbg, self.dbgk] if self.dbg is not None else []))
 
+    def release(self):
+        """Free the program's device buffers (L1 staging, trace, debug); the io tensors stay (they may be shared)."""
+        for t in [self.stg, getattr(self.prog, "trace_tensor", None), self.dbg, self.dbgk]:
+            if t is not None:
+                ttnn.deallocate(t)
+        self.gsem_handles = []
+        self.prog = self._desc = None
+
     def run(self):
         if self._desc is None:
             self._desc = self.prog.descriptor()
