@@ -1202,7 +1202,6 @@ void kernel_main() {
             if (i < live) {
                 const auto exp = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(rb);
                 const auto data = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rb + 16);
-                #pragma GCC unroll 8
                 for (uint32_t k = 0; k < 8; ++k) {
                     const uint32_t tb = tiles + k * 1088;
                     auto dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tb + dr);
@@ -1658,7 +1657,7 @@ class EngramLookup:
             if self.parallel
             else [ttnn.CoreCoord(i % 8, 1 + HASH_CORES // 8 + i // 8) for i in range(CONVERT_CORES)]
         )
-        self.cores = 1 + len(hash_cores) + len(conv_cores) + len(send_cores)
+        self.cores = 0
         hash_xy = [_xy(mesh, c) for c in hash_cores]
         conv_xy = [_xy(mesh, c) for c in conv_cores]
         hub_xy = _xy(mesh, hub)
@@ -1713,6 +1712,7 @@ class EngramLookup:
                 max_peers = max(map(len, assigned))
                 prog = ttnn.ProgramDescriptor()
                 used = [hub] + hash_cores + conv_cores + send_cores[: len(dirs)]
+                self.cores = max(self.cores, len(used))  # Active workers on the busiest chip.
                 all_crs = _crs(used)
                 prog.semaphores = [
                     ttnn.SemaphoreDescriptor(id=i, core_ranges=all_crs, initial_value=0)

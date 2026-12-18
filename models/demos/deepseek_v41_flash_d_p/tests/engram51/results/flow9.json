@@ -1,0 +1,154 @@
+{
+  "flow9": {
+    "revision": "2ccf7bd6dcaee64187dcfe71ec9d7acbf7c6871f",
+    "setup": [
+      {
+        "kind": "setup",
+        "layer": 1,
+        "upload_s": 2.4005189900053665,
+        "fixture": "touched_pages"
+      },
+      {
+        "kind": "setup",
+        "layer": 14,
+        "upload_s": 2.3888726379955187,
+        "fixture": "touched_pages"
+      }
+    ],
+    "probe": true,
+    "measurements": {
+      "direct_flow_lookup_1": {
+        "eager": {
+          "mean_request_us": 24.488,
+          "mean_overlap_window_us": 27.67,
+          "mean_critical_stages_us": [
+            98.466,
+            44.868,
+            108.801,
+            0.04,
+            27.379
+          ],
+          "link_pct": 22.39,
+          "link_exchange_pct": 58.391,
+          "p10_p50_p90_us": [
+            266.818,
+            281.32,
+            293.165
+          ],
+          "samples_us": [
+            257.631,
+            293.279,
+            266.773,
+            285.681,
+            267.229,
+            300.29,
+            278.204,
+            286.71,
+            269.639,
+            292.133,
+            272.641,
+            284.436
+          ]
+        },
+        "trace": {
+          "mean_request_us": 13.157,
+          "mean_overlap_window_us": 25.746,
+          "mean_critical_stages_us": [
+            21.274,
+            42.63,
+            94.19,
+            0.04,
+            30.062
+          ],
+          "link_pct": 33.492,
+          "link_exchange_pct": 66.468,
+          "p10_p50_p90_us": [
+            187.199,
+            188.073,
+            189.745
+          ],
+          "samples_us": [
+            188.146,
+            188.045,
+            190.001,
+            187.792,
+            187.156,
+            188.188,
+            188.1,
+            187.136,
+            189.904,
+            187.996,
+            188.313,
+            187.581
+          ]
+        }
+      },
+      "direct_pipeline_lookup_1": {
+        "eager": {
+          "mean_request_us": 43.219,
+          "mean_overlap_window_us": 46.395,
+          "mean_critical_stages_us": [
+            81.998,
+            42.579,
+            176.181,
+            0.04,
+            37.613
+          ],
+          "link_pct": 18.657,
+          "link_exchange_pct": 35.651,
+          "p10_p50_p90_us": [
+            328.412,
+            337.617,
+            352.778
+          ],
+          "samples_us": [
+            311.797,
+            351.607,
+            335.355,
+            339.879,
+            330.701,
+            354.293,
+            334.588,
+            352.908,
+            333.759,
+            343.311,
+            328.158,
+            344.573
+          ]
+        },
+        "trace": {
+          "mean_request_us": 13.703,
+          "mean_overlap_window_us": 45.021,
+          "mean_critical_stages_us": [
+            5.345,
+            42.795,
+            146.493,
+            0.04,
+            39.043
+          ],
+          "link_pct": 26.962,
+          "link_exchange_pct": 42.324,
+          "p10_p50_p90_us": [
+            231.361,
+            233.623,
+            235.926
+          ],
+          "samples_us": [
+            231.942,
+            237.52,
+            232.601,
+            231.836,
+            234.681,
+            235.83,
+            231.281,
+            235.937,
+            234.644,
+            235.099,
+            231.913,
+            231.308
+          ]
+        }
+      }
+    }
+  }
+}
