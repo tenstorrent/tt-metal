@@ -12,6 +12,7 @@ from .mesh import line
 from .program import KERNEL_DIR, Role, Variant, crs
 from .streamer import Dest, noc_xy
 from .kernels_layout import PACKET_WORDS
+from .resident import LANDING_MODE
 
 
 
@@ -56,15 +57,22 @@ class LineAllGather:
         p = hub.plan
         self.plan = p
         self.slot_bytes = p.RT * p.F * 4096  # one hub core's share of the partial
-        self.buf = scratch(self.mesh, p.H * p.RT * p.F * 4096)  # this chip's partial, on the CCL core
-        prog.io_tensors.append(self.buf)
+        # this chip's partial, on the CCL core: written by this chip's producers, read by the CCL core, inside this
+        # program only (remote chips write their partials to the hub Z resident, not here) -> a program landing
+        nb = p.H * p.RT * p.F * 4096
+        if LANDING_MODE == "cb":
+            self.buf_base = prog.landing("ccl.stage", ttnn.uint32, nb // 4096, page=4096)[1]
+        else:
+            self.buf = scratch(self.mesh, nb)
+            prog.io_tensors.append(self.buf)
+            self.buf_base = self.buf.buffer_address()
         self.sem = prog.sem("ccl.ready", [core])
         self.ready_count = None  # set by the block builder: producer signals expected
         self.tile = 4096
         self.per_packet = max(1, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // self.tile)
 
     def buf_addr(self, h, rt=0, byte_off=0):
-        return self.buf.buffer_address() + h * self.slot_bytes + rt * self.plan.F * 4096 + byte_off
+        return self.buf_base + h * self.slot_bytes + rt * self.plan.F * 4096 + byte_off
 
     def packets(self, rank):
         """[(src, bytes, x, y, dst, sem)] for this chip: every hub core's share, chunked by the payload limit."""

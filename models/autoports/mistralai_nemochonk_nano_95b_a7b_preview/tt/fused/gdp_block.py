@@ -177,10 +177,16 @@ class GdpMixer:
             from .ccl import scratch
 
             # in the shared scratch region: on the relay core, which no other staging of this program uses
+            from .resident import LANDING_MODE
+
             gb = RT * gd.H_LOCAL * HB
-            self.gather_buf = scratch(mesh, gb)
-            prog.io_tensors.append(self.gather_buf)
-            g_addr = lambda rt, hh, slot: (self.gather_buf.buffer_address()  # noqa: E731
+            if LANDING_MODE == "cb":  # intra-program (streamers -> relay core): a program landing
+                g_base = prog.landing("gdp.gather", ttnn.uint32, -(-gb // 4096), page=4096)[1]
+            else:
+                self.gather_buf = scratch(mesh, gb)
+                prog.io_tensors.append(self.gather_buf)
+                g_base = self.gather_buf.buffer_address()
+            g_addr = lambda rt, hh, slot: (g_base  # noqa: E731
                                            + (rt * gd.H_LOCAL + hh) * HB + slot * tb_act)
 
         def proj_entries(ci):

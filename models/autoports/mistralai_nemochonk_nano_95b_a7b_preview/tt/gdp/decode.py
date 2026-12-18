@@ -268,11 +268,17 @@ class GdpDecode:
         self.hcf = _shard0(mesh, list(hf), FP32)
         self.ccb = _shard0(mesh, [const_tiles_bf16()] * nchips(mesh), BF16)
         self.ccf = _shard0(mesh, [const_tiles_fp32()] * nchips(mesh), FP32)
-        self.out = ttnn.from_torch(
-            torch.zeros(1, 1, 32, H_LOCAL * V), dtype=BF16, layout=ttnn.TILE_LAYOUT, device=mesh,
-            memory_config=ttnn.L1_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-        )
+        self._out = None  # standalone program's output (L1): allocated on its first use, not by fused decode
         self._prog = {}
+
+    @property
+    def out(self):
+        if self._out is None:
+            self._out = ttnn.from_torch(
+                torch.zeros(1, 1, 32, H_LOCAL * V), dtype=BF16, layout=ttnn.TILE_LAYOUT, device=self.mesh,
+                memory_config=ttnn.L1_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
+        return self._out
 
     # host <-> device state (ARCH layouts) for tests and the prefill hand-off
     def set_state(self, slot, S, conv_hist):

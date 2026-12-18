@@ -258,7 +258,9 @@ class DecodeStep:
         from ttnn._ttnn import reports
 
         info = reports.get_device_info(self.mesh)
-        top = int(info.address_at_first_l1_bank) + int(info.l1_bank_size)
+        # L1 banks start at the allocator base (address_at_first_l1_bank is bank 0's offset from it, 0) and end
+        # below L1_SMALL: top = base + bank size (1548288 with the +64 KB kernel-config ring and 24 KB L1_SMALL)
+        top = int(info.address_at_first_l1_cb_buffer) + int(info.address_at_first_l1_bank) + int(info.l1_bank_size)
         seen, lows, where = set(), [], {}
 
         def visit(o, depth, path):
@@ -305,7 +307,14 @@ class DecodeStep:
                 and "SMALL" not in str(b.buffer_type)]
         if allb:
             print(f"[decode] all L1 buffers in the process: lowest {min(allb)} ({(top - min(allb)) / 1024:.1f} KB "
-                  f"below the top)", flush=True)
+                  f"below the top), highest {max(allb)}", flush=True)
+            assert max(allb) < top, f"an L1 buffer at {max(allb)} lies above the computed L1 top {top}"
+        fps = []
+        for q in progs:
+            fps += [getattr(q, n_) for n_ in ("p1", "p2", "p3", "prog") if hasattr(q, n_)] or [q]
+        land = max((getattr(fp, "_land_end", 0), fp.name) for fp in fps if hasattr(fp, "name"))
+        print(f"[decode] program landings (static CBs at the CB base): largest {land[0] / 1024:.1f} KB ({land[1]})",
+              flush=True)
         print(f"[decode] L1 residents: lowest {low} (top {top}): {self.l1_reserved / 1024:.1f} KB of "
               f"{L1_RESERVE // 1024} KB", flush=True)
         assert low >= top - L1_RESERVE or self.step_trace is not None, (
