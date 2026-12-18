@@ -14222,6 +14222,45 @@ one in1 K block of one receiver's columns. The matmul takes them only with a `Ma
     scratchpad/gcb5/krn/stub (returns the same ranges; the audit does not depend on the rectangle split).
 
 
+### 2.75 32x16 weights: bf8 / bf4 outputs, transpose_a, the silu epilogue on faces 0-1 (NAT15, 2026-12-18)
+
+Branch `tcheda/automatmul-nat15` (head 136a073784a). Closes §4 NAT8-2 and NAT8-3. Tools: `scratchpad/nat8/n15/`
+(job/scripts: nat15_bfp_dies.py per-die repro with the A / B hooks, nat15_tiny_bfp.py, p_race.py bf8o / bf4o / tra / tg
+cases, nat15_cmp.py forced-config ABBA and stamp mode, nat15_zsum.py zone summary).
+- **NAT8-2 cause: the posted-write fence's read-back was not 64 B-aligned on [32, 16] block-float pages.** A Blackhole
+  NoC read from DRAM needs its L1 address equal to its DRAM address modulo 64 (noc_parameters.h
+  NOC_DRAM_READ_ALIGNMENT_BYTES 64; the watcher's DebugSanitizeNocAlignment check compares exactly that).
+  amm_ow_fence.h read the last 64 B of each bank's last write, `dst + bytes - 64`: 32 mod 64 for the 544 / 288 B bf8 /
+  bf4 pages ([32, 16] tiles; the DRAM pages are 64 B-aligned at a 576 / 320 B stride). 1D's fence-early (a per-program
+  planner pick, §2.41 KRN7, so clock- and platform-dependent) landed it on `src + bytes - 64` in the out CB, whose slots
+  step by 544 / 288 B from a 64 B-aligned base (tt-metal allocates CBs at the DRAM alignment): on every odd slot the
+  two addresses differ by 32 mod 64 and the 64 B response lands 32 B off, over the next slot's first 32 B, which are the
+  bf8 / bf4 tile's shared exponents. Wrong tiles, depending on which tiles were still to be written when the response
+  landed: QB2 exabox 293403 with the fix off (AMM_DEBUG OW_A64=0), float32-in / bf4-out on the 1D plan: PCC down to
+  0.017 with 2-4 distinct results over 12 calls on dies 0, 1, 3 (die 2 clean); the Galaxy bf16-in / bf8-out of 292436.
+  **Fix (AMM_OW_A64, host: out tile bytes not a multiple of 64):** the read takes the last 64 B-aligned 64 B holding
+  written bytes, `dst + ((bytes - 1) & ~63)` (the write's tail and the page's padding: same bank, door and VC, so the
+  fence's ordering argument holds), and lands on the last 64 B-aligned window inside the source slot (fence-early) or
+  on finish()'s scratch rounded up to 64 B. 32x32 tiles (multiples of 64 B) compile as before. With it: every call on
+  4 QB2 dies right (0.98457, tt-metal's own) and identical. bf8 / bf4 outputs with 32x16 weights are served again.
+- **NAT8-3 cause: the in0 transpose pass packed 4-face tiles with the 2-face pack MOP.** transpose_a runs an in0
+  transpose pass per K block (mm2d_compute AMM_IN0_TR) that switched the packer with pack_reconfig_data_format(cb):
+  registers only; the pack MOP stays the one mm_block_init built for the [32, 16] partials (2 faces), so half of each
+  transposed in0 tile was packed. Fix (AMM_TR_TDIM, host: tw 16 with transpose_a): pack_reconfig_data_format<true>
+  (llk_pack_init: the MOP for the CB's face count) on the way in and out. QB2 293403: off NaN (1D) / -0.0009 (2D), on
+  0.99999.
+- **Exact silu on [32, 16] tiles: faces 0-1 only.** math_approx_mode=False silu ran tt-metal's whole-tile form
+  (silu_tile_pack, VectorMode::RC) also on Dst faces 2-3, which hold no output. amm_act.h now runs the same
+  calculate_silu with VectorMode::R there (AMM_ACT_HALF, host hw::act_half_t16), priced at act_ab's measured 16-row
+  stamp (862.87 vs 1714.06 cycles per tile; NAT13 confirms the table, its UNARY path is separate).
+- **Head bug found on the way (GATHER, 16x32 block-float outputs).** l1s_astream.cpp stepped its out CB by
+  get_tile_size (the raw 544 / 288 B) while the CB's pages are 64 B-rounded (bands_program otb; the packer steps by
+  the page: llk_pack_common_api get_output_tile_address), so every tile after the first was read from the wrong place
+  (QB2 293403: PCC NaN, DRAM and L1 WIDTH_SHARDED outputs, M 16 / 48); its DRAM fence also read 32 B off. Hotfix
+  (host only, tcheda/automatmul-nat15g): no GATHER for these calls (the conversion route). Kernel fix
+  (tcheda/automatmul-nat15h): l1s_astream under AMM_OUT_DSTRIDE (tiles read from their 64 B slots, DRAM pages written
+  as whole slots, as BANDS).
+- A / B hooks (wrong data, measurement only): AMM_DEBUG OW_A64=0, TR_TDIM=0.
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -16588,13 +16627,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **NAT6-2: weight tiles 32x16 (closed by NAT8, §2.73).** Native in the 1D / 2D programs (output in [32, 16] tiles).
   Left: the configurations §2.73 refuses (bias, transpose_b / transposed tiles, tiny-tile or L1-sharded I/O,
   batched / sparse / collective weights), each with tt-metal's behaviour from the NAT8 probe.
-- **NAT8-2: block-float outputs with 32x16 weight tiles (refused, §2.73).** tt-metal serves them (bf8 0.99994, bf4
-  0.98437). Fix: output CB pages DRAM-aligned (576 / 320 B) and every writer's L1 offset by the page size; then the
-  race and a die-to-die check under the fabric bit.
-- **NAT8-3: transpose_a and float32-in / bfloat4_b-out with 32x16 weight tiles (refused, §2.73 (f) / (g)).** Wrong
-  data on device (292611). Suspects: the in0 transpose pass's unpacker / packer reconfiguration back to 2-face tiles
-  (transpose_init / pack_reconfig_data_format on the 4-face in0 CB), and the bf4 pack after a tf32 SrcB. Not probed on
-  tt-metal yet.
+- **NAT8-2: block-float outputs with 32x16 weight tiles: CLOSED by NAT15 (§2.75).** The fence read-back's 64 B
+  misalignment on 544 / 288 B pages; fixed (AMM_OW_A64), served.
+- **NAT8-3: transpose_a and float32-in / bfloat4_b-out with 32x16 weight tiles: CLOSED by NAT15 (§2.75).**
+  transpose_a: the pack MOP (AMM_TR_TDIM); float32-in / bf4-out was NAT8-2's fence.
 - **NAT8-4: 32x16 prices against the device (QB2 exabox 292611, tree 3d16f62fd0d; ABBA, forced 1D / 2D, us priced /
   measured).** decode M 32 K = N = 4096 bf8: 1D 58.3 / 65.0, 2D 133.4 / 102.6; M 128 N 1040 bf16: 1D 20.8 / 21.7,
   2D 27.9 / 24.5; M 512 K = N = 4096 bf8: 1D (4 x 1) 159.5 / 200.0, 2D 186.3 / 188.8; M 1024 K 8192 N 1536 bf8 LoFi:
