@@ -5,7 +5,7 @@
 import unittest
 from types import SimpleNamespace
 
-from ..tt.decoder.variants import paired_cache, paired_visits
+from ..tt.decoder.variants import float_history, paired_cache, paired_visits
 from ..tt.roofline import decode
 
 
@@ -29,6 +29,14 @@ class TestPairedCache(unittest.TestCase):
         for f in [("INK_PAIR_TWO",), self.base + ("INK_PAIR_TWO", "INK_PAIR_FIRST")]:
             with self.assertRaises(ValueError):
                 paired_visits(f)
+
+    def test_history(self):
+        self.assertFalse(float_history(self.base))
+        with self.assertRaises(ValueError):
+            float_history(("INK_FLOAT_RING",))
+        self.assertTrue(float_history(("INK_FLOAT_RING", "INK_PRECISE_HISTORY")))
+        for n in (0, 1, 2, 3, 4096):
+            self.assertEqual(decode(1, n, float_ring=True).total() - decode(1, n).total(), 48 * min(n, 3) * 1024)
 
     def test_traffic(self):
         baseline = decode(1, 32768).total()

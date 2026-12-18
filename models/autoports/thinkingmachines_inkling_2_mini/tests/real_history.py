@@ -71,7 +71,7 @@ def measure(profile, plan, tokens, pos, table):
     return expected
 
 
-def suffix(plan, start, elapsed, result, paired_visits):
+def suffix(plan, start, elapsed, result, decoder):
     """Replay at a page boundary for route recording, outside the timed interval."""
     mesh = plan.net.mesh
     n = plan.valid
@@ -93,7 +93,9 @@ def suffix(plan, start, elapsed, result, paired_visits):
         .reshape(len(VISITS), -1, 64, 16)[:, :, :32, :8]
         .reshape(len(VISITS), n, 8)
     )
-    counts = suffix_bytes(routes, start, scaled=plan.net.scaled, paired_visits=paired_visits)
+    counts = suffix_bytes(
+        routes, start, scaled=plan.net.scaled, paired_visits=decoder.paired_visits, float_ring=decoder.float_ring
+    )
     unions = [layer.unique().numel() for layer in routes]
     read = counts.total() / GBPS / 1e9
     fpu = fpu_s(prefill_macs(n, start).total(), 1350, 4)
@@ -167,7 +169,7 @@ def run(mesh, options):
         assert torch.isfinite(result).all()
         print("prefix", start, start + n, elapsed, flush=True)
         if start in (4096, 32768, CONTEXT - CHUNK):
-            suffix(seq.prompts[n], start, elapsed, result, plans[1][0].paired_visits)
+            suffix(seq.prompts[n], start, elapsed, result, plans[1][0])
         return elapsed
 
     def point(n, duration):

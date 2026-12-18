@@ -32,7 +32,7 @@ def weights(index, messages, expert_count, expert_bytes=2):
     )
 
 
-def decode(batch, context, routes=None, expert_bytes=2, *, scaled=False, paired_visits=0):
+def decode(batch, context, routes=None, expert_bytes=2, *, scaled=False, paired_visits=0, float_ring=False):
     if batch < 1 or context < 0:
         raise ValueError("Invalid decode shape")
     if routes is None and batch != 1:
@@ -51,11 +51,11 @@ def decode(batch, context, routes=None, expert_bytes=2, *, scaled=False, paired_
         counts["global_kv" if full else "local_kv"] += batch * cached * 2 * K * 2
         if visit < paired_visits:
             counts["low_kv"] += batch * cached * 2 * K * 2
-        counts["conv_history"] += batch * min(3, context) * (2 * K * 2 + 2 * H * 4)
+        counts["conv_history"] += batch * min(3, context) * (2 * K * (4 if float_ring else 2) + 2 * H * 4)
     return counts
 
 
-def suffix_bytes(routes, start, *, scaled=False, paired_visits=0):
+def suffix_bytes(routes, start, *, scaled=False, paired_visits=0, float_ring=False):
     """One prefix read, one entry per prompt token and one copy per active expert.
 
     A sequence of rows in the same request shares the preceding KV, unlike
@@ -66,7 +66,7 @@ def suffix_bytes(routes, start, *, scaled=False, paired_visits=0):
     rows = routes.shape[1]
     if rows < 1 or routes.min() < 0 or routes.max() >= 128 or (routes.sort().values.diff(dim=-1) == 0).any():
         raise ValueError("Invalid suffix routes")
-    count = decode(1, start, scaled=scaled, paired_visits=paired_visits)
+    count = decode(1, start, scaled=scaled, paired_visits=paired_visits, float_ring=float_ring)
     count["embed"] += (rows - 1) * H * 2
     extra = sum(layer.unique().numel() - 8 for layer in routes)
     count["gate_up"] += extra * H * FF * 4

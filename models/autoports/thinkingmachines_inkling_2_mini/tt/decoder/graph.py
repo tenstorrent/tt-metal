@@ -14,7 +14,7 @@ from ..hybrid_layout import GROUPS
 from ..roofline import VISITS
 from ..tail import LOCAL, Tail
 from .program import descriptor
-from .variants import paired_visits
+from .variants import float_history, paired_visits
 from .weights import load
 
 log = logging.getLogger(__name__)
@@ -40,7 +40,7 @@ def cache_pages(mesh, count, *, variant=(), visit=0):
     if count < 1:
         raise ValueError(count)
     return (
-        allocate([count * 12, 128], ttnn.bfloat16),
+        allocate([count * 12, 128], ttnn.float32 if float_history(variant) else ttnn.bfloat16),
         allocate([count * (8 if visit < paired_visits(variant) else 4), 128, 128], ttnn.bfloat16, ttnn.TILE_LAYOUT),
         allocate([count * 3, 2304]),
         allocate([count * 3, 2304]),
@@ -55,6 +55,7 @@ class Plan:
             raise ValueError("Two-term inputs require direct stripes and scaled experts")
         self.backbone = backbone
         self.paired_visits = paired_visits(variant)
+        self.float_ring = float_history(variant)
         self.mesh = backbone.mesh
         self.fabric = Fabric(self.mesh, rows)
         self.rows = rows

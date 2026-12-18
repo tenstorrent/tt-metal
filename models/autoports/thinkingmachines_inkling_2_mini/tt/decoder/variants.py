@@ -71,6 +71,7 @@ VARIANTS = (
     "INKLING_LOW_GATE",
     "INKLING_FP16_KV",
     "INK_PRECISE_HISTORY",
+    "INK_FLOAT_RING",
     "INK_STRIPE_RATIONAL",
     "INK_RESIDENT",
     "INK_MOE_OUTER",
@@ -93,6 +94,14 @@ def schedule(variant, rows):
         if "INK_CORRECT_CTRL" not in variant:
             skip.add("INK_TILED_PAIR")
     return tuple(k for k in variant if k not in skip)
+
+
+def float_history(variant):
+    """The raw FP32 ring stores identity taps separately from the convolution."""
+    active = "INK_FLOAT_RING" in variant
+    if active and "INK_PRECISE_HISTORY" not in variant:
+        raise ValueError("FP32 history requires unfolded K and V coefficients")
+    return active
 
 
 def paired_visits(variant):

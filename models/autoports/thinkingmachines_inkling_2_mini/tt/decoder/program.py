@@ -13,10 +13,10 @@ from ..moe.program import buffers as moe_buffers
 from ..moe.program import semaphores
 from ..rectangles import front_routes
 from ..roofline import VISITS
-from .variants import paired_cache
+from .variants import float_history, paired_cache
 
 
-def buffers(cores, stripe=False, fixed=False, dual=False, resident=False, paired=False):
+def buffers(cores, stripe=False, fixed=False, dual=False, resident=False, paired=False, float_ring=False):
     if stripe:
         from ..stripe.program import buffers as front_buffers
     else:
@@ -41,7 +41,10 @@ def buffers(cores, stripe=False, fixed=False, dual=False, resident=False, paired
             ],
         )
     front = front_buffers(cores)
-    attention = attention_buffers(cores, fixed=fixed, **({"paired": True} if paired else {}))
+    options = {"paired": True} if paired else {}
+    if float_ring:
+        options["float_ring"] = True
+    attention = attention_buffers(cores, fixed=fixed, **options)
     if resident:
         if not stripe:
             raise ValueError("Resident projections require the striped input layout")
@@ -91,6 +94,9 @@ def descriptor(
     assert len(prior) == (2 if ctrl else 0) and len(states) == 1 + (index + 5) // 6
     assert 1 <= len(states) + int(save) <= 5
     raw, kv, attn_history, mlp_history = cache
+    float_ring = float_history(variant)
+    if raw.dtype != (ttnn.float32 if float_ring else ttnn.bfloat16):
+        raise ValueError("Raw cache dtype and attention history mode disagree")
     paired = paired_cache(variant, visit, raw, kv)
     if paired:
         variant = (*variant, "INK_PAIRED_ATTN")
@@ -215,6 +221,7 @@ def descriptor(
             dual=dual,
             resident="INK_RESIDENT" in variant,
             paired=paired,
+            float_ring=float_ring,
         ),
         sem,
         extra_semaphores=semaphores(cores),

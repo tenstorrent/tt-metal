@@ -1,4 +1,4 @@
-Current item: multicast distributed activation tiles within 24-worker groups | started 2026-12-18 19:37:34 UTC | next: measure paired context and bounded fabric changes | latest B1 32768 DRAM utilization: 43.49% at 0e88ac4ee6e two-term KV
+Current item: isolate full precision K and V convolution history | started 2026-12-18 19:40:36 UTC | next: check paired attention on 32K then time the new variants | latest B1 32768 DRAM utilization: 43.49% at 0e88ac4ee6e two-term KV
 
 # Inkling 2 Mini on QB2
 
@@ -1296,3 +1296,11 @@ At 32a3c87bc37 the real prefix with the new relative query and SiTU, plus SFPU e
 46834662622 and 0f5e99558cc each matched in 25/25 narrow comparisons. Each took ~0.0095 device h. Medians over visits 0, 5, 18, 23 and 41 for 1/2/4/8/16 rows were −1.85 / −0.06 / 10.09 / 34.46 / 78.10 µs saved for SFPU alone and −0.70 / 0.64 / −6.10 / −2.64 / 6.91 µs saved for combining the coefficients alone. Avoid SFPU under four rows. There is little evidence for keeping the combined coefficients in narrow decode.
 
 ba360544e92 took 0.037 h through precommit for the integration. Estimate 0.10 h for distributed multicast and 0.02 h device. For a 2048-token controlled front at aa4ffc3bc4c each worker processed 48 projected groups. Of each three, one sends to 24 peers and two to 9 each, with twelve 1 KiB transfers per peer. This amounts to 8064 sends per worker. At 32 bytes/cycle and 1350 MHz, injection alone needs 191 µs per worker, plus command overhead. The last replicated front group used ~15–23 µs per half for distribution. Rearrange the 96 workers into three 8×3 rectangles and one 3×8, split only at physical coordinate gaps. Multicast to every peer, keeping idle columns in the synchronization. Target 0.5–1.0 ms saved per controlled front. Compare the whole result again against replication.
+
+### Raw projection history
+
+6a4f0cc23a3 took 0.035 h through offline compilation and precommit. It selects SFPU only for ≥4-row scheduled calls if requested, with multicast disabled unless explicitly selected.
+
+At 0e88ac4ee6e paired first twelve visits cost 0.0162 device h. Short KL 0.008079 / 0.032887 / 96.93% top-1, first 128 0.019511 / 0.085102 / 91.41% and matched tail 0.004833 / 0.017960 / 98.39%. Mean KL improved relative to the unpaired relative+SiTU test, but p95 and top-1 regressed. B1 32768 took 13.2308 ms against 5.7539 ms (43.49%), 0.266 ms extra vs the estimated additional 0.152 ms DRAM floor. B16 took 63.1407 ms against 27.8153 ms (44.05%). At 128 positions, B1 and B16 took 12.0504 and 46.6395 ms.
+
+One remaining independent rounding site is the history of three raw K and V vectors. These values are later multiplied by learned convolution coefficients before the KV stored for attention is even computed. CPU simulation of removing this cast with the paired relative query gave 0.007112 / 0.028063 vs 0.006956 / 0.020669 with E6M9. First 128 p95 improved from 0.09392 to 0.06695. Test in conjunction with the other changes because early error can change expert selection. Estimate 0.30 h kernel and 0.08 h host integration. Per device add 12 × 128 × 2 × 9232 × 8 = 216.375 MiB of storage. Extra traffic for 48 visits at B1 is 147,456 bytes, 0.288 µs at peak before accounting for the larger CB allocations.

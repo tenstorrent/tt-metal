@@ -15,7 +15,7 @@ from ..fabric import Fabric
 from ..platform_probe import traced_us
 from ..roofline import VISITS
 from .program import descriptor
-from .variants import paired_visits
+from .variants import float_history, paired_visits
 from .weights import load, put
 
 
@@ -64,7 +64,7 @@ def check(fabric, weights, golden, visit, variant=(), *, stripe_profile=False):
     positions = put(mesh, pos)
     pages = put(mesh, torch.zeros(1, 16, dtype=torch.int32))
     cache = [
-        allocate(mesh, [12, 128], ttnn.bfloat16),
+        allocate(mesh, [12, 128], ttnn.float32 if float_history(variant) else ttnn.bfloat16),
         allocate(mesh, [8 if visit < paired_visits(variant) else 4, 128, 128], ttnn.bfloat16, True),
         allocate(mesh, [3, 2304]),
         allocate(mesh, [3, 2304]),
