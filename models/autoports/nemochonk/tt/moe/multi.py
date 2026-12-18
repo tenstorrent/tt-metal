@@ -262,11 +262,16 @@ class Group:
                 ]
             )
         if role == SHARED:
+            # The three W2 stripes retire in order. With space for all
+            # three, the reader can also fill the expansion CB before
+            # the expert paths begin their selected reads.
+            down_depth = layer.shared_depth if rows == 16 else 1
+            assert 1 <= down_depth <= 3
             cbs.extend(
                 [
                     cb(1, layout.BFP, 1088, 96) if native else cb(1, BF16, 2048, 96),
                     vec(2, rows * 32),
-                    cb(3, BF16, 2048, 32),
+                    cb(3, BF16, 2048, 32 * down_depth),
                     cb(4, BF16, 512, rows // 8 * 24, tiny=True, rows=8) if tile_out else vec(4, rows * 24),
                     cb(5, BF16, 2048, 72 if tile_out else 24),
                     vec(17, rows),

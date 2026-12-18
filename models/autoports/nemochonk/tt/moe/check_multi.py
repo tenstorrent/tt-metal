@@ -118,6 +118,8 @@ def main():
     p.add_argument("--parallel-shortcut", type=int, nargs="+", choices=(0, 1), default=[int(MoE.parallel_shortcut)])
     p.add_argument("--row-activation", type=int, nargs="+", choices=(0, 1), default=[int(MoE.row_activation)])
     p.add_argument("--compare-native-w1", action="store_true")
+    p.add_argument("--shared-depth", type=int, nargs="+", choices=(1, 2, 3), default=[1])
+    p.add_argument("--stride", type=int, help="Select 16 equally-spaced reference rows")
     p.add_argument(
         "--batch-networks",
         type=int,
@@ -138,6 +140,8 @@ def main():
         p.error("Comparing BFP8_B phases requires single-stream full-row input groups")
     if a.dual_phases != [4] and not MoE.dual:
         p.error("Reducing phases requires split expert operands")
+    if a.shared_depth[0] != 1 or (max(a.shared_depth) > 1 and a.batches != [16]):
+        p.error("Compare --shared-depth 1 N at --batches 16")
     if any(a.batch_networks) and (
         a.batch_networks[0] or a.batches != [16] or not MoE.dual or a.striped != [1] or a.pipeline != [1]
     ):
@@ -180,6 +184,10 @@ def main():
             bias = ckpt(f"layers.{index}.router_biases")
             gold = torch.load(a.folder / f"layer_{index:02d}.pt", weights_only=True, mmap=True)
             pos = torch.tensor([0, 17, 235, 511, *range(119, 131)])
+            if a.stride is not None:
+                if not 0 < a.stride or a.stride * 15 >= len(gold["input"]):
+                    raise ValueError("Stride needs sixteen valid source rows")
+                pos = torch.arange(16) * a.stride
             old = b.alloc(9, gold["input"][pos], dtype=dtype)
             res = b.alloc(9, gold["post_attention"][pos], dtype=dtype)
             for batch in a.batches:
@@ -208,6 +216,7 @@ def main():
                         phases,
                         plane_reads,
                         networks,
+                        shared_depth,
                         steady_up,
                         publish,
                         native_w1,
@@ -232,6 +241,7 @@ def main():
                         ([4, 2] if a.compare_input_passes else a.dual_phases),
                         a.plane_reads,
                         a.batch_networks,
+                        a.shared_depth,
                         a.steady_up,
                         a.publish_activation,
                         (False, True) if a.compare_native_w1 else (False,),
@@ -239,6 +249,9 @@ def main():
                         model.batch_native_w1 = native_w1
                         print("native W1", native_w1, flush=True)
                         model.batch_networks = networks
+                        model.shared_depth = shared_depth
+                        if max(a.shared_depth) > 1:
+                            print("shared depth", shared_depth, flush=True)
                         if any(a.batch_networks):
                             print("B16 networks", networks, flush=True)
                         model.plane_reads = plane_reads
