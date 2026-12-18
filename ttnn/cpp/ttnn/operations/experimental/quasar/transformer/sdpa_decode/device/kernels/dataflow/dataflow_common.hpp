@@ -214,7 +214,8 @@ uint32_t read_mask_chunk(
 }
 
 template <uint32_t dfb_mask_in, uint32_t PNHt, typename MaskDFB>
-void generate_mask(MaskDFB& dfb_mask, uint32_t k_num_chunks, uint32_t Sk_chunk_t, uint32_t cur_pos) {
+void generate_mask(
+    MaskDFB& dfb_mask, uint32_t k_num_chunks, uint32_t Sk_chunk_t, uint32_t cur_pos, uint32_t num_gen_tiles = 0) {
     Noc noc;
     /*
     example 1: 64 seqlen at cur_pos 40, 2 cores, 32 chunk size
@@ -262,7 +263,9 @@ void generate_mask(MaskDFB& dfb_mask, uint32_t k_num_chunks, uint32_t Sk_chunk_t
     uint32_t q_write_ptr_base = dfb_mask.get_read_ptr();
     constexpr uint32_t tile_bytes = get_tile_size(dfb_mask_in);
 
-    for (uint32_t i = 0; i < Sk_chunk_t; ++i) {
+    // Only the first num_gen_tiles columns are read when compute shortens the last chunk (PNHt == 1).
+    const uint32_t gen_tiles = num_gen_tiles ? num_gen_tiles : Sk_chunk_t;
+    for (uint32_t i = 0; i < gen_tiles; ++i) {
         if (i < cur_pos_in_chunk_t) {
             // fill with zero
             if (i == 0) {
@@ -301,6 +304,7 @@ void generate_mask(MaskDFB& dfb_mask, uint32_t k_num_chunks, uint32_t Sk_chunk_t
             }
         }
     }
+    noc.async_read_barrier();
 
     dfb_mask.push_back(total_read_tiles);
 }
@@ -581,11 +585,11 @@ void read_q(
 
 // Multicast parameters for K streaming (vertical multicast along y, same x)
 struct KMcastParams {
-    bool do_mcast;          // true = sender, false = receiver
-    uint32_t mcast_x;       // x coordinate for multicast (fixed for vertical)
-    uint32_t mcast_y0;      // y start for multicast range
-    uint32_t mcast_y1;      // y end for multicast range
-    uint32_t num_dests;     // number of multicast destinations
+    bool do_mcast;       // true = sender, false = receiver
+    uint32_t mcast_x;    // x coordinate for multicast (fixed for vertical)
+    uint32_t mcast_y0;   // y start for multicast range
+    uint32_t mcast_y1;   // y end for multicast range
+    uint32_t num_dests;  // number of multicast destinations
 };
 
 template <
@@ -830,14 +834,20 @@ void read_kv_mask_chunks(
     const MaskReaderType& mask_reader,
     uint32_t k_tile_bytes,
     uint32_t v_tile_bytes,
-    uint32_t PSt) {
+    uint32_t PSt,
+    uint32_t tail_chunk = UINT32_MAX,
+    uint32_t Sk_tail_t = 0) {
     Noc noc;
     const uint8_t noc_id = noc.get_noc_id();
     const uint32_t my_noc_x = my_x[noc_id];
     const uint32_t my_noc_y = my_y[noc_id];
 
     uint32_t barrier_count = 0;
+    const uint32_t Sk_full_t = Sk_chunk_t;
     for (uint32_t k_chunk = k_chunk_start; k_chunk < k_chunk_end; ++k_chunk) {
+        Sk_chunk_t = k_chunk == tail_chunk ? Sk_tail_t : Sk_full_t;
+        k_chunk_tiles = Sk_chunk_t * DHt;
+        v_chunk_tiles = Sk_chunk_t * vDHt;
         // Read K chunk transposed
         dfb_k.reserve_back(k_chunk_tiles);
         uint32_t k_write_ptr = dfb_k.get_write_ptr();
