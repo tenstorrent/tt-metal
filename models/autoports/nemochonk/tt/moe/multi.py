@@ -122,6 +122,9 @@ class Group:
         if alias:
             assert striped and reuse
         dual = layer.dual and role != SHARED
+        if layer.steady_up:
+            assert layer.row_activation and (not dual or layer.fast_dual)
+            assert layer.steady_up in (1, 2)
         if dual:
             assert reuse and not layer.half_row and layer.bank_mode in (None, 0, 1)
         if reuse and role != SHARED:
@@ -161,6 +164,7 @@ class Group:
                     else []
                 )
                 + ([("NEMO_INPUT_GROUPS", "1")] if name == "compute" and layer.input_groups else [])
+                + ([("NEMO_STEADY_UP", str(layer.steady_up))] if up and layer.steady_up and name == "compute" else [])
                 + ([("NEMO_SPLIT_EXPERT", "1")] if dual else [])
                 + (
                     [("NEMO_EXPERT_PHASES", str(layer.dual_phases))]

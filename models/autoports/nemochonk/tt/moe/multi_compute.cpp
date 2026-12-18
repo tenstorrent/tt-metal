@@ -180,6 +180,14 @@ void kernel_main() {
         const uint32_t idle = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId);
 #endif
         if constexpr (routed) {
+#ifdef NEMO_STEADY_UP
+            // Blackhole tanh operates on ADDR_MOD_7. The row matmul
+            // configuration uses only modifiers 0..6 and remains live.
+#if NEMO_STEADY_UP == 2
+            tanh_tile_init();
+#endif
+            expert_init(2, 3, NEMO_INPUT_GROUPS);
+#endif
             for (uint32_t u = 0; u < batch; ++u) {
                 cb_wait_front(2, 24);
                 for (uint32_t e = 0; e < 10; ++e) {
@@ -191,7 +199,9 @@ void kernel_main() {
                         continue;
                     }
 #endif
+#ifndef NEMO_STEADY_UP
                     expert_init(2, 3, NEMO_INPUT_GROUPS);
+#endif
                     tile_regs_acquire();
                     dot<2, 3, 24>();
                     activate_expert();

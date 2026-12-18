@@ -333,6 +333,7 @@ class MoE:
     skip_inactive = os.environ.get("NEMO_SKIP_INACTIVE", "1") == "1"
     padded_route = os.environ.get("NEMO_PADDED_ROUTE", "1") == "1"
     row_activation = True
+    steady_up = 0
     tagged_reads = 0
     bank_mode = None
     reader_mode = None

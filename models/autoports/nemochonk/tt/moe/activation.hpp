@@ -16,7 +16,9 @@ inline void row_activation(uint32_t score) {
 }
 #endif
 inline void activate(uint32_t score = 0x3f800000) {
+#if !defined(NEMO_STEADY_UP) || NEMO_STEADY_UP != 2
     tanh_tile_init();
+#endif
     MATH((_llk_math_eltwise_unary_sfpu_params_(row_activation, 0, VectorMode::R, score)));
 }
 #else

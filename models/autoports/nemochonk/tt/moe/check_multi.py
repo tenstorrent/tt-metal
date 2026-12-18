@@ -116,6 +116,7 @@ def main():
     p.add_argument("--tail-tiles", nargs="+", type=int, choices=(0, 1), default=[int(MoE.tail_tiles)])
     p.add_argument("--parallel-shortcut", type=int, nargs="+", choices=(0, 1), default=[int(MoE.parallel_shortcut)])
     p.add_argument("--row-activation", type=int, nargs="+", choices=(0, 1), default=[int(MoE.row_activation)])
+    p.add_argument("--steady-up", nargs="+", type=int, choices=(0, 1, 2), default=[MoE.steady_up])
     p.add_argument("--fast-dual", nargs="+", type=int, choices=(0, 1), default=[int(MoE.fast_dual)])
     p.add_argument("--dual-phases", nargs="+", type=int, choices=(2, 3, 4), default=[MoE.dual_phases])
     a = p.parse_args()
@@ -167,6 +168,7 @@ def main():
                         routing,
                         fast_dual,
                         phases,
+                        steady_up,
                     ) in product(
                         a.pipeline,
                         a.reuse,
@@ -184,7 +186,10 @@ def main():
                         a.routing,
                         a.fast_dual,
                         a.dual_phases,
+                        a.steady_up,
                     ):
+                        model.steady_up = steady_up
+                        print("steady up", steady_up, flush=True)
                         model.dual_phases = phases
                         print("dual phases", phases, flush=True)
                         model.fast_dual = bool(fast_dual)
