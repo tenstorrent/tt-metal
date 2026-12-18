@@ -284,7 +284,7 @@ void kernel_main() {
     };
 
     // ---------------- chunk role: Q rows in, partials out ----------------
-    constexpr bool DYN = get_compile_time_arg_val(CT_DYN) == 1;
+    constexpr bool DYN = get_compile_time_arg_val(CT_DYN) >= 1;
     const uint32_t np = DYN ? 0 : core_pieces(P, C, pcs, MAXP, get_compile_time_arg_val(CT_SNAKE) == 1);
     // DYN: pieces arrive from the reader's claims (CB_WPC); pcs is a ring indexed by piece count
     uint32_t ngot = 0;

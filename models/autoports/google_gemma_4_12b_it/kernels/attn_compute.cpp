@@ -205,7 +205,7 @@ void h_phase(uint32_t kind) {
 // ---------------- chunk: flash decode over this core's pieces ----------------
 void red_block();
 void chunk_phase(uint32_t np) {
-    constexpr bool DYN = get_compile_time_arg_val(CT_DYN) == 1;
+    constexpr bool DYN = get_compile_time_arg_val(CT_DYN) >= 1;
     uint32_t nr_prev = 0, nch = 0, mfirst = 0, mlast = 0;
     for (uint32_t pi = 0; pi < np; ++pi) {
         uint32_t nr_use = 0;

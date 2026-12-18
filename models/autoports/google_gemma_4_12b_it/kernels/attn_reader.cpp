@@ -47,8 +47,11 @@ void kernel_main() {
         get_compile_time_arg_val(CT_NPU),
         get_compile_time_arg_val(CT_PSMIN),
         reinterpret_cast<const volatile uint32_t*>(get_common_arg_addr(N_XY)));
-    constexpr bool DYN = get_compile_time_arg_val(CT_DYN) == 1;
+    constexpr bool DYN = get_compile_time_arg_val(CT_DYN) >= 1;
+    // 2 (test only): the DYN hand-over to compute and writer, but each core takes its static pieces (no claims)
+    constexpr bool FAKE = get_compile_time_arg_val(CT_DYN) == 2;
     const uint32_t np = DYN ? 0 : core_pieces(P, C, pcs, MAXP, get_compile_time_arg_val(CT_SNAKE) == 1);
+    const uint32_t np_fake = FAKE ? core_pieces(P, C, pcs, MAXP, get_compile_time_arg_val(CT_SNAKE) == 1) : 0;
 
     // plan for compute
     cb_reserve_back(CB_PLAN, 1);
@@ -119,6 +122,36 @@ void kernel_main() {
         }
         while (!claims_done && nclaimed <= i) {
             uint32_t n = 0xFFFFFFFFu;
+            if constexpr (FAKE) {
+                const bool ok = nclaimed < np_fake;
+                Piece p = ok ? pcs[nclaimed] : Piece{};
+                if (ok) {
+                    nchk += p.k1 - p.k0;
+                }
+                cb_reserve_back(CB_PIECE, 1);
+                volatile uint32_t* w = reinterpret_cast<volatile uint32_t*>(get_write_ptr(CB_PIECE));
+                w[0] = ok ? p.k1 - p.k0 : 0;
+                w[1] = ok && p.k0 == 0 && P.mask_first(p.b) ? 1 : 0;
+                w[2] = ok && p.k1 == P.nch[p.b] && P.mask_last(p.b) ? 1 : 0;
+                w[3] = ok && red != NONE ? P.blocks_before(P.need(p.b, p.i, get_compile_time_arg_val(CT_RBS)), next_blk)
+                                         : 0;
+                cb_push_back(CB_PIECE, 1);
+                cb_reserve_back(CB_WPC, 1);
+                volatile uint32_t* v = reinterpret_cast<volatile uint32_t*>(get_write_ptr(CB_WPC));
+                v[0] = ok ? 1 : 0;
+                v[1] = p.b;
+                v[2] = p.g;
+                v[3] = p.i;
+                v[4] = p.k0;
+                v[5] = p.k1;
+                cb_push_back(CB_WPC, 1);
+                if (ok) {
+                    ++nclaimed;
+                } else {
+                    claims_done = true;
+                }
+                continue;
+            }
             if (P.ntot) {
                 // the return address register persists past this kernel: restore it, or later atomics on this
                 // core (other programs' semaphore increments) would write their old values into this L1 word
