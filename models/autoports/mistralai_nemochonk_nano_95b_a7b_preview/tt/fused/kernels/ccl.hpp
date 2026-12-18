@@ -65,6 +65,36 @@ FORCE_INLINE void line_send(ArgCursor pc, Tracer& tr) {
     connection.close();
     tr.mark(0x51);
 }
+
+// ---- entry handshake (README "Entry handshake"): cross-chip writes into a program landing.
+// The core that owns a landing peers write into announces, once its program has started, that it entered: one
+// line-multicast atomic increment (range = chips in this direction) into the ENTRY global semaphore of the writer
+// core on every peer of that direction. Call on each RISC that holds a fabric connection (BRISC: forward ranks,
+// NCRISC: backward ranks), before that RISC's first send of the program; `connection` must be open.
+FORCE_INLINE void entry_announce(
+    tt::tt_fabric::WorkerToFabricEdmSender& connection, volatile PACKET_HEADER_TYPE* header, uint32_t range,
+    uint32_t writer_x, uint32_t writer_y, uint32_t entry_sem) {
+    using namespace tt::tt_fabric::linear::experimental;
+    if (range == 0) {
+        return;
+    }
+    fabric_multicast_noc_unicast_atomic_inc(
+        &connection, header,
+        tt::tt_fabric::NocUnicastAtomicIncCommandHeader{safe_get_noc_addr(writer_x, writer_y, entry_sem, 0), 1, true},
+        1, static_cast<uint8_t>(range));
+}
+#endif
+
+#if NC_DM
+// Writer side: before the first remote write of this program into the peers' landings, wait for the entries of the
+// `npeers` chips it writes to, then consume them (atomic decrement: entries of a peer's next program may already be
+// arriving). Call on one RISC of the writer core; other RISCs of that core wait on a local program semaphore.
+FORCE_INLINE void entry_wait(uint32_t entry_sem, uint32_t npeers) {
+    volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(entry_sem);
+    noc_semaphore_wait_min(s, npeers);
+    noc_semaphore_inc(get_noc_addr(entry_sem), static_cast<uint32_t>(-static_cast<int32_t>(npeers)));
+    noc_async_atomic_barrier();
+}
 #endif
 
 }  // namespace ncf::ccl

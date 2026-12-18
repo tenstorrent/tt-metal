@@ -51,6 +51,15 @@ Kernels read them through `ncf::ArgCursor{index, common}`. Fabric connections: `
 * Semaphore fields: `< 1024` = program semaphore id (`prog.sem`, same address on every core), else an L1 address
   (global semaphore). `NO_SEM = 0xFFFFFFFF`. Program semaphores reset at each launch; global ones do not (the
   consumer resets after its wait).
+* **Program landings** (`prog.landing(name, dtype, pages, tile, consumers=cores)`, `resident.Landings.cb/raw`): data
+  produced and consumed inside one program (activations, partial stagings, gathers) lives in static CBs of that
+  program, not in residents (L1 contract, doc/DESIGN.md). Landings are emitted before every other CB and cover every
+  kernel core of the program, so landing k sits at `cb_base(mesh) + sum of the sizes before it` (64 B aligned, as
+  tt-metal's `allocate_dfb` places static CBs): the host knows the address and passes it to remote writers like a
+  resident's. Consumer cores get a CB id < 32 (counted down from 31); the program's other kernel cores get a
+  padding CB of the same size with an id >= 32 (Blackhole has 64), so a multicast over any rectangle of kernel
+  cores lands in bounds. `NCF_LANDINGS=resident` restores the grid-wide resident tensors (A/B checks).
+  Only same-chip writers, or cross-chip writers under the entry handshake below: a peer may run one program ahead.
 * `ncf::Dest` (11 words): `kind` (0 unicast, 1 multicast), x0 y0 x1 y1 (virtual NoC coords, NOC0 orientation;
   swapped for NOC1 in the kernel), addr, sem, `ndest | loopback << 16`, first, count, row_stride. A producer writes
   output tiles `[first, first+count)` of its slice to `addr + (t - first) * tile + rt * row_stride`, then raises
@@ -195,6 +204,37 @@ alternately. Dense FFN pair, B=1, card, us per program by blocks per core: 0: 86
 (GDP and dense programs; MoE streamers sit on other bank positions). L1 contract (doc/DESIGN.md): every decode
 resident lies in the top 320 KB of each core (asserted in DecodeStep), so the two rings must fit next to the
 landings in that share.
+
+## Entry handshake (cross-chip writes into a program landing)
+
+A chip can be one program ahead of a peer (it leaves program N as soon as its own inputs are complete). A remote
+write into a *program landing* (a static CB: valid only while the destination core runs that program) must
+therefore wait until the destination core has entered the program. Buffers that receive cross-chip writes for the
+*next* program (hub Z) stay resident; buffers written and read inside one program (MQA staging, MoE
+cand/x/acc/stats/logits) become program landings under this protocol:
+
+1. **Semaphore.** `resident.entry_sem(mesh, writer_cores)` -> L1 address of one global semaphore on the writer
+   core set (created once per core set, zero, shared by every program using the protocol on those cores). Global
+   (not a program semaphore): an announcement may arrive before the writer's own program has launched, and a launch
+   would reset a program semaphore.
+2. **Announce (receiver).** Each core that owns a landing peers write into, at the start of its program (its CBs
+   are then live), sends one fabric atomic increment of 1 to `entry_sem` on the writer core of every peer chip that
+   writes to it: `ncf::ccl::entry_announce(connection, header, range, writer_x, writer_y, entry_sem)` (kernels/
+   ccl.hpp), a line multicast over `range` chips, once per direction (BRISC forward, NCRISC backward) on a core that
+   holds the fabric connections. If the landing owner is not the fabric core, the fabric core announces after a
+   local program-semaphore signal from the owner (sent by the owner at kernel start): same chip, same program, safe.
+3. **Wait (writer).** Before its first remote write of the program, the writer waits for one announcement per
+   destination chip and consumes them: `ncf::ccl::entry_wait(entry_sem, npeers)` (wait >= npeers, then atomic
+   decrement by npeers; a peer's announcement for the next program may already be in flight and is kept). One RISC
+   per writer core waits; others on that core follow a local program semaphore.
+4. **Data semaphores.** After the handshake the destination is inside the program, so the data-arrival semaphores
+   may be program semaphores (`prog.sem`, reset at launch); existing global data semaphores still work.
+5. **Leaving.** No exit handshake: a receiver leaves the program only after all writes it expects have arrived
+   (it waits for them), and a writer's writes are flushed before its semaphore increments.
+
+Cost: one fabric hop (~2-3 us), issued at program start and overlapped with the work before the first remote write
+(projections, router), so ~0 on the critical path. Every program that writes into a peer's landing must use it;
+mixing protocols on one `entry_sem` breaks the counts.
 
 ## Write chain (decode)
 

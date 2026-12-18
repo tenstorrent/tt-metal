@@ -93,3 +93,22 @@ class Rings:
 
     def __getitem__(self, i):
         return self.t[i % 2]
+
+
+_ENTRY = {}
+
+
+def entry_sem(mesh, cores):
+    """Entry handshake (README "Entry handshake"): the global semaphore (one word, the same address on every core of
+    `cores`, zero at creation) into which peers announce that they entered the program whose landing this core's
+    sender writes. One per writer core set, shared by every program using the protocol on those cores (counts are
+    consumed by entry_wait, so consecutive programs reuse it). Returns its L1 address."""
+    import ttnn as _t
+
+    from .program import crs
+
+    key = (id(mesh), tuple(sorted((c.x, c.y) for c in cores)))
+    if key not in _ENTRY:
+        h = _t.create_global_semaphore(mesh, crs(cores), 0)
+        _ENTRY[key] = (h, int(_t.get_global_semaphore_address(h)))
+    return _ENTRY[key][1]
