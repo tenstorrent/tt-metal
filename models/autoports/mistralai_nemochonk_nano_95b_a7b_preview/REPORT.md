@@ -214,6 +214,29 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
 - ttnn.all_reduce (linear, 1 link) [1,1,32,3072] bf16: 28.9 us; 9216 wide: 48.7 us -> one stock all-reduce per
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
+## Versions
+- Claude Code 2.1.353; model claude-opus-5-5 (lead and stage agents), sonnet for a few survey/support agents.
+- Stack as in run_spec.json (agentic-models@d1ec68c6b15c): tt-metal 37178622051a (+21 patches, base tag
+  bringup-base 46e245aa0950), vllm-tt-plugin f6fe76b63366 (+11 patches, base 67e1fac9e105), vLLM 0.32.0.
+- This branch: tt-metal `bringup` (local commits after bringup-base, never pushed); plugin checkout at dde6333 (two
+  local commits, below).
+- Host qb2-120-p05t03, kernel 7.0.0-44-generic; QB2 4x Blackhole, firmware bundle 19.15.0.0 on all 4 chips.
+
+## What changed outside the model folder
+- tt-metal `models/common/sampling/tt_sampling.py` (+211/-5, all opt-in hooks or card-setup fixes used by this
+  model's device sampler): 5a7f4920cf5 device min_p (fp32 cut, per-row offsets); cde5f67830e / bcad671f5b9 unset
+  top_k + min_p on device (64 candidates per shard, bound watch); cccbc600de1 / 8a898443583 / 4785088b504 top_p >= 1
+  sent as 2.0 (no nucleus cut; the shared sampler cut tokens at top_p = 1.0, a defect: rank-32 draws 0/6400 before);
+  61fb9a03bc9 candidate_stage hook; 863a9f2563b local_topk hook; ad17c3d884f draw hook (opt-in).
+- vllm-tt-plugin (local commits on its checkout): 8b578be device min_p capability and deferred structured prefill
+  sampling (supports_device_grammar_prefill); dde6333 supports_device_min_p_unset_top_k.
+- Python packages: the plugin and vLLM installed as the stack names them (no other versions).
+
+## Hours and API-equivalent cost (bringup/run_cost.py, 21:3xZ)
+- $710 over 19.2 h wall (8,655 model calls; output 8.4M tokens, cache read 1,801.5M, input + cache write 37.4M);
+  opus $700, sonnet $10. Lead $61; stage agents: fused framework $147, MQA decode+prefill $176, GDP $117, MoE $111,
+  sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
+
 ## Log of notable events
 - 21:3xZ MQA decode: small-t gain defect localized to the leader's mesh combine (core partials and in-chip combine
   within 1-2e-3 of fp32); fix next (mqa_meshdbg). Fused MQA at B=16 (G=2 rects) runs with no hang. Indexer
