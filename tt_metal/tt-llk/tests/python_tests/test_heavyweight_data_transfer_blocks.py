@@ -1249,3 +1249,79 @@ def test_only_quasar_schedules_phases_by_format(blocks):
             MathFidelity.HiFi4, DataFormat.Float16_b, DataFormat.Float16_b
         )
     ) == list(range(4))
+
+
+# ----------------------------------------------------------------------
+# SFPU
+# ----------------------------------------------------------------------
+
+
+def test_an_sfpu_store_to_float16_b_keeps_the_top_16_bits():
+    """1 + 2^-7 + 2^-8 + 2^-20 is above the tie, so rounding would go up. The
+    store truncates and keeps 1 + 2^-7."""
+    lreg = torch.tensor([1.0 + 2**-7 + 2**-8 + 2**-20], dtype=torch.float32)
+    stored = QUASAR.sfpu_store(lreg, DataFormat.Float16_b)
+    assert stored.dtype == torch.bfloat16
+    assert stored.float().item() == 1.0 + 2**-7
+
+
+def test_an_sfpu_store_refuses_an_integer_its_format_cannot_hold():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="round"
+    ):  # allow-pytest.raises: host-only test
+        QUASAR.sfpu_store(torch.tensor([128]), DataFormat.Int8)
+
+
+@pytest.mark.parametrize(
+    "value, target, expected",
+    [
+        (0.5, DataFormat.UInt16, 0),
+        (3.5, DataFormat.UInt16, 4),
+        (100.5, DataFormat.UInt16, 100),
+        (2.503, DataFormat.UInt16, 3),
+        (65535.5, DataFormat.UInt16, 65535),
+        (float("inf"), DataFormat.UInt16, 65535),
+        (-200.0, DataFormat.Int8, -127),
+        (-2.5, DataFormat.Int16, -2),
+        (32767.5, DataFormat.Int32, 32768),
+    ],
+)
+def test_an_sfpu_round_from_float_goes_to_nearest_even_and_saturates(
+    value, target, expected
+):
+    """The ties and saturations the Quasar edge-case tests pin on the device,
+    with Int8 sign-magnitude, so -127 and not -128."""
+    lreg = QUASAR.sfpu_load(torch.tensor([value], dtype=torch.float32))
+    assert QUASAR.sfpu_round(lreg, target).tolist() == [expected]
+
+
+def test_an_sfpu_round_narrows_an_integer_only_to_8_bits():
+    lreg = QUASAR.sfpu_load(torch.tensor([200, -200], dtype=torch.int32))
+    assert QUASAR.sfpu_round(lreg, DataFormat.Int8).tolist() == [127, -127]
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="8-bit"
+    ):  # allow-pytest.raises: host-only test
+        QUASAR.sfpu_round(lreg, DataFormat.Int16)
+
+
+def test_an_sfpu_round_to_float16_b_goes_to_nearest_even():
+    """257 and 259 are ties in bf16 and go to the even neighbours 256 and 260."""
+    lreg = QUASAR.sfpu_cast_int_to_float(
+        QUASAR.sfpu_load(torch.tensor([257, 259, -257], dtype=torch.int32))
+    )
+    rounded = QUASAR.sfpu_round(lreg, DataFormat.Float16_b)
+    assert rounded.tolist() == [256.0, 260.0, -256.0]
+
+
+def test_an_sfpu_cast_of_a_wide_integer_rounds_to_nearest_even():
+    """2^24 + 1 is a tie in fp32 and goes to 2^24. 2^24 + 3 goes up to 2^24 + 4."""
+    lreg = QUASAR.sfpu_load(torch.tensor([2**24 + 1, 2**24 + 3], dtype=torch.int32))
+    assert QUASAR.sfpu_cast_int_to_float(lreg).tolist() == [2.0**24, 2.0**24 + 4]
+
+
+@pytest.mark.parametrize("blocks", [WORMHOLE, BLACKHOLE], ids=_arch_id)
+def test_only_quasar_models_the_sfpu(blocks):
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="SFPU is not modelled"
+    ):  # allow-pytest.raises: host-only test
+        blocks.sfpu_load(torch.zeros(1))

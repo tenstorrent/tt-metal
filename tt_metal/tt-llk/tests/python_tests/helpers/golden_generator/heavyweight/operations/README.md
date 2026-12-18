@@ -33,6 +33,7 @@ that runs them.
 | `golden.py` | `Golden`, `OpConfig` — turns blocks into chainable steps, and runs them. |
 | `arch.py` | `ArchProfile`, the three architectures, and the per-architecture factories |
 | `specs.py` | `Op`, and one frozen spec per operation naming its arguments |
+| `sfpu.py` | SFPU ops, each a kernel's sequence of `blocks.sfpu_*` calls. Today only `Typecast` |
 | `pipelines/datacopy.py` | `DataCopyGolden` |
 | `pipelines/matmul.py` | `MatmulGolden` |
 | `pipelines/eltwise.py` | `EltwiseBinaryGolden` |
@@ -268,6 +269,7 @@ read), `into` (slot written), `index` (which entry of `cfg.in_formats` applies).
 | `dest_to_srcA(cfg, source=Dest(), into=Reg.SRC_A, src_format=None)` | `dest` → `srcA` | Re-quantizes to a 19-bit datum. Conversion is driven by the **Dest** format. |
 | `dest_to_srcB(cfg, source=Dest(), into=Reg.SRC_B, src_format=None)` | `dest` → `srcB` | |
 | `dest_to_l1(cfg, into=Out(), source=Dest())` | `dest` → `out` | Applies Dest precision, ReLU, edge mask, then really packs. |
+| `sfpu_on_dest(cfg, op, slot=Dest())` | `dest` → `dest` | Runs the SFPU op `op` in place. Dest then holds `op.dest_format_after(cfg.dest_format)`, so the pack after it is built from a config carrying that format. |
 
 ### `src_to_dest(cfg, fn, *, reads=(Reg.SRC_A,), into=Dest(), accumulate=False, mov=False, name=None)`
 
@@ -425,6 +427,27 @@ sets it itself, as the unary broadcast test does for Float16_b.
 `DataCopySpec(..., acc_to_dest=A)` takes two operands: the first is copied into
 Dest, then the second overwrites it (`False`) or adds onto it (`True`), as the
 kernel's `ACC_TO_DEST` pass does with an ELWADD that accumulates.
+
+**SFPU op.** `DataCopySpec(..., sfpu=Typecast(src, dst))` runs
+`calculate_typecast<src, dst>` on each tile in Dest after the copy and before
+the pack, as the unary SFPU test kernel does. `src` is what the kernel loads
+Dest as, and `dst` what it converts to. The op transcribes the kernel's four
+branches:
+
+| Branch | Sequence |
+|---|---|
+| float to float | Round to Float16_b if that is the destination. The two pairs the kernel copies without an SFPU pass, Float16_b to Float32 and back, add no step, and the packer converts. |
+| float to int | ReLU for an unsigned destination, then one round that saturates. The kernel takes two converts for Int32, split at 32767.5, which together round every fp32 to nearest even, so one round models both. |
+| int to float | SFPCAST, then a round to Float16_b if that is the destination. |
+| int to int | Negatives clamp to 0 for a signed source and an unsigned destination, then a round to an 8-bit destination. A 16-bit destination narrows in the store. |
+
+A 32-bit Dest stores a Float16_b result as fp32 and an 8-bit result as a whole
+Int32 word, which the packer narrows. Every other result is stored in its own
+format. Run it with `dest_format` set to the format the SFPU loads.
+
+It matches the Quasar simulator bit for bit on all 132 typecast variants the
+simulator runs. The 12 it skips cast to Int8 through a rounding mode the
+simulator lacks, so those are checked on silicon only.
 
 ## `MatmulGolden` — `pipelines/matmul.py`
 

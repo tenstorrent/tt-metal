@@ -29,6 +29,7 @@ heavyweight/
 │   ├── golden.py               Golden · OpConfig — blocks into chainable steps
 │   ├── arch.py                 ArchProfile + the per-architecture factories
 │   ├── specs.py                Op + one typed argument spec per operation
+│   ├── sfpu.py                 SFPU ops (Typecast), each a kernel's sequence
 │   └── pipelines/              one module per operation
 │       ├── datacopy.py · eltwise.py · matmul.py · reuse_dest.py
 │
@@ -39,7 +40,7 @@ heavyweight/
 │   ├── storage.py              the precision rules, as pure functions
 │   ├── l1_codec.py             bytes ↔ values
 │   └── units/                  one module per hardware stage
-│       ├── unpack.py · fpu.py · pack.py
+│       ├── unpack.py · fpu.py · pack.py · sfpu.py
 │       ├── fidelity.py         the multiplier's phases, split and flush
 │       └── pack_effects.py     ReLU, edge masking, stochastic rounding
 │
@@ -444,7 +445,7 @@ Known gaps, each raising an explicit error rather than guessing:
 | Gap | Behaviour |
 |---|---|
 | No L1 codec for `Tf32` (all) or `Bfp8` (WH/BH) | `supports()` is False; the error says it is a model gap, not a hardware limit |
-| No SFPU unit | Nothing models the SFPU yet |
+| SFPU beyond typecast | `Sfpu` models only the load, store, cast, round and ReLU that typecast uses, and only on Quasar. Wormhole and Blackhole raise |
 | Stochastic rounding | Device-seeded; the golden returns round-to-nearest and warns. Compare with PCC |
 | Multi-tile sub-1024-datum layout | Refused for tensors unless `dense_layout=True`, since the golden cannot tell which stimuli writer was used. An L1 image states its own layout, so it is accepted |
 

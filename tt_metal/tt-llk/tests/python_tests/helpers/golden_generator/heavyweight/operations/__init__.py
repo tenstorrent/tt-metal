@@ -28,6 +28,7 @@ from .pipelines.eltwise import EltwiseBinaryGolden
 from .pipelines.matmul import MatmulGolden, MatmulLayout
 from .pipelines.reduce import ReduceGolden
 from .pipelines.reuse_dest import EltwiseBinaryReuseDestGolden, ReuseDestLayout
+from .sfpu import Typecast
 from .specs import (
     OP_SPECS,
     DataCopySpec,
@@ -74,5 +75,6 @@ __all__ = [
     "Op",
     "StageRecord",
     "Step",
+    "Typecast",
     "get_golden",
 ]

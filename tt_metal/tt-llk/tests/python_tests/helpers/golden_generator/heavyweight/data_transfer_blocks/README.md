@@ -35,11 +35,12 @@ overrides a transfer. See [Where an architecture plugs in](#where-an-architectur
 | `units/fidelity.py` | The multiplier's fidelity decomposition: phase tables, the mantissa split, the pre-carry denormal flush. Applied by `Fpu` and touched by no other unit. |
 | `units/pack.py` | `Pack`: Dest into L1, the pack legality table and the edge-mask polarity. |
 | `units/pack_effects.py` | ReLU, edge masking, and what stochastic rounding costs us. Applied by `Pack` and touched by no other unit. |
+| `units/sfpu.py` | `Sfpu`: Dest into an LREG and back, and the SFPU instructions the ported ops use. Quasar only. |
 | `units/warn.py` | `UnmodelledHardwareWarning` and `caller_stacklevel`. Imports nothing from this package, so the three units that raise the warning need not import one another. |
 
-There is no `units/sfpu.py`. Nothing here models the SFPU, so the class would be
-empty and every architecture would have to supply a no-op. It arrives with the
-first real SFPU block.
+`units/sfpu.py` is the one optional unit. Only Quasar's SFPU is modelled, so
+`ArchGolden.sfpu` defaults to None and a `sfpu_*` call raises on Wormhole and
+Blackhole. See [`units/sfpu.py`](#unitssfpupy).
 
 **Each module has a chapter below.** The code is the reference for *what*
 happens: read it first. A docstring is a summary line and, where a reader
@@ -55,6 +56,7 @@ file.
 [`units/unpack.py`](#unitsunpackpy) ·
 [`units/pack.py`](#unitspackpy) ·
 [`units/pack_effects.py`](#unitspack_effectspy) ·
+[`units/sfpu.py`](#unitssfpupy) ·
 [`l1_codec.py`](#l1_codecpy) ·
 [`arch.py`](#where-an-architecture-plugs-in)
 
@@ -472,9 +474,7 @@ An empty table means **unmodelled at that level of detail**, and a weaker check
 applies instead. It is not a claim that every pair is legal. Wormhole and
 Blackhole leave the unpacker's tables empty today.
 
-There is no `Sfpu` unit. Nothing in this golden models the SFPU, so the class
-would be empty and every architecture would have to supply a no-op. It is added
-with the first real SFPU block.
+`Sfpu()` takes no data yet. It is optional, and only `QuasarArch` supplies one.
 
 ### Adding an architecture
 
@@ -952,6 +952,26 @@ randomises, which is what `dest_to_l1` puts in its warning.
 4. **Check the other architectures still construct.** The units are shared and
    only the data they are built with differs, so a change to a unit can break
    Wormhole or Blackhole without touching a Quasar test.
+
+## `units/sfpu.py`
+
+The SFPU works in place on Dest. It loads a Dest datum into a 32-bit LREG,
+computes there, and stores the LREG back. An LREG is modelled a whole tile at a
+time, as a float32 tensor for fp32 or as an int64 tensor holding the signed
+value of a sign-magnitude int32. The 2-row pass the hardware walks Dest in does
+not change an element-wise result, so it is not modelled.
+
+| Method | Instruction | Rule |
+|---|---|---|
+| `sfpu_load(dest_values)` | SFPLOAD | A float widens to fp32 and an integer becomes its signed value, both exactly. Int32 is two's complement in Dest and sign-magnitude in an LREG, but both hold the same value. |
+| `sfpu_store(lreg, dest_format)` | SFPSTORE | An fp32 LREG stored as Float16_b **keeps the top 16 bits**, which truncates. An integer the format cannot hold is refused, since no store mode it could take has been measured. |
+| `sfpu_cast_int_to_float(lreg)` | SFPCAST | Signed integer to fp32, to nearest even. |
+| `sfpu_round(lreg, target)` | SFP_STOCH_RND, deterministic | To Float16_b, to nearest even. To an integer format, to nearest even, then saturating to `INT_FORMAT_RANGE`, so Int8 holds [-127, 127]. An integer narrows only to Int8 or UInt8. |
+| `sfpu_relu(lreg)` | ReLU | Negative lanes become zero, as an unsigned conversion needs first. |
+
+The rounding and saturation rules are the ones the Quasar typecast edge-case
+tests pin on the device, and `test_heavyweight_data_transfer_blocks.py` checks
+each against those values.
 
 ## What this package does not model
 
