@@ -44,12 +44,14 @@ def plan(B, G, S, nw=NW):
     return items, ipw, W, R, rounds, nlev
 
 
-def worker_cores(mesh, W):
-    """W cores spread evenly over the grid (row-major): the KV reads come from all 8 banks, and readers packed into a
-    few grid rows contend on the NoC (measured: 32 workers in rows 0-2 read 5.6 GB/s each)."""
+def worker_cores(mesh, W, exclude=()):
+    """W cores spread evenly over the grid (row-major) minus exclude: the KV reads come from all 8 banks, and readers
+    packed into a few grid rows contend on the NoC (measured: 32 workers in rows 0-2 read 5.6 GB/s each)."""
     g = mesh.compute_with_storage_grid_size()
-    n = g.x * g.y
-    return [((i * n // W) % g.x, (i * n // W) // g.x) for i in range(W)]
+    ex = set(exclude)
+    allowed = [(i % g.x, i // g.x) for i in range(g.x * g.y) if (i % g.x, i // g.x) not in ex]
+    n = len(allowed)
+    return [allowed[i * n // W] for i in range(W)]
 
 
 def build_program(
@@ -73,10 +75,14 @@ def build_program(
     th=16,
     k_new=None,
     v_new=None,
+    pre=None,
 ):
     """k_new / v_new: the step's new K / V rows as P1's bfp8 copies (pre_attn.kv8_tensors: [16, 32] tiles, page
     head * DHt + d, row = user). Given, the program also writes them into the cache (AT_KV_UPDATE, replaces
-    paged_update_cache): needs V on the writer."""
+    paged_update_cache): needs V on the writer.
+    pre: (W4, tag, k, tag_block): on the next P4's 24 weight-streaming cores (not P2 workers then) read the first k
+    blocks of that P4's weight stream (post_attn weights W4) into its ring's L1, tag at block tag_block (at_reader.cpp
+    AT_PRE, p4_reader.cpp PRE_IN): P2 leaves DRAM mostly idle at small B."""
     glob = kind == "global"
     hd = cfg.g_head_dim if glob else cfg.s_head_dim
     DHt = hd // 32
@@ -97,7 +103,10 @@ def build_program(
     nw = min(nw, gx.x * gx.y)
     items, ipw, W, R, rounds, nlev = plan(B, G, S, nw)
     assert rounds <= MAXROUNDS and nlev <= MAXLEV and ipw <= S, (items, ipw, S)
-    workers = worker_cores(mesh, W)
+    from . import post_attn as p4
+
+    p4ws, p4banks = p4.workers()
+    workers = worker_cores(mesh, W, exclude=p4ws if pre is not None else ())
     # The program spans the whole grid: one rectangle lets dispatch multicast binaries and config (a range per spread
     # worker made it unicast them to every core at each launch: +14 us per layer at B=1, measured); cores that are not
     # workers get w = IDLE and return at once.
@@ -127,6 +136,10 @@ def build_program(
             fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=df, page_size=pg)
         cbs.append(ttnn.CBDescriptor(total_size=pg * ntiles, core_ranges=wcrs, format_descriptors=[fmt]))
 
+    if pre is not None:  # first: the L1 address of P4's weight ring
+        p4tb, p4bt, _, p4page, _ = p4.ring_geometry(pre[0].wdtype)
+        pre_tag_off = pre[3] * p4bt * p4tb
+        cb("pre", (pre_tag_off + 64) // 64, ttnn.uint32, page=64)
     cb("q", DHt)  # one (user, kv head) per worker: q is read once
     cb("k", 2 * CK * DHt, kv_df, tiny=False)
     cb("v", 2 * CK * DHt, kv_df, tiny=False)
@@ -201,6 +214,19 @@ def build_program(
                 rd_rt[x][y] = [IDLE]
                 wr_rt[x][y] = [IDLE]
                 cp_rt[x][y] = [IDLE]
+    if pre is not None:
+        W4, tag, kpre, tag_block = pre
+        assert 0 < kpre <= tag_block
+        blk = p4bt * p4tb
+        for i, c in enumerate(p4ws):
+            segs, left = [], kpre
+            for addr, nb in p4.weight_segments(W4, i, p4tb, p4bt):
+                if left == 0:
+                    break
+                n = min(nb, left)
+                segs += [addr, n * blk]
+                left -= n
+            rd_rt[c[0]][c[1]] = [0xFFFFFFFE, p4banks[i], pre_tag_off, tag, kpre, p4page, len(segs) // 2] + segs
     for w, c in enumerate(workers):
         rd_rt[c[0]][c[1]] = [
             w,
@@ -229,6 +255,8 @@ def build_program(
         cp_rt[c[0]][c[1]] = [w]
 
     dm_defs = [("AT_V_WRITER", "1")] if v_on_writer else []
+    if pre is not None:
+        dm_defs.append(("AT_PRE", "1"))
     if upd:
         dm_defs.append(("AT_KV_UPDATE", "1"))
     kernels = [

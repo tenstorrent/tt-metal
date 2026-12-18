@@ -447,7 +447,7 @@ def build_program(
             kernel_source=f"{KDIR}/p4_reader.cpp",
             source_type=FILE,
             core_ranges=wcrs,
-            compile_time_args=[CB_W, bt, tb, page_bytes, pages, nbuf, CB_POS, ring_blocks],
+            compile_time_args=[CB_W, bt, tb, page_bytes, pages, nbuf, CB_POS, ring_blocks, ring_blocks - 1],
             runtime_args=rd_rt,
             defines=[("PRE_IN", "1")],
             config=DM(processor=P1, noc=N0),

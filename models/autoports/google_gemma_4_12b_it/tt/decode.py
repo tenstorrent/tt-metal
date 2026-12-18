@@ -119,6 +119,12 @@ PRELOAD_K = int(os.environ.get("GEMMA4_PRELOAD_K", "8"))
 # weight ring sizes in 20-tile blocks (11 reads in flight either way): deep rings keep DRAM streaming through
 # P4's O -> gate/up exchange and P1's wait for x
 P4_RING = int(os.environ.get("GEMMA4_P4_RING", "28"))
+# P2 of a sliding layer at B <= PRE2_MAXB reads the first PRE2_K blocks of the same layer's P4 weights into P4's ring
+# on its 24 cores (P2 workers avoid them then): P2 leaves DRAM mostly idle there (window-bounded KV reads)
+PRE2_K = int(os.environ.get("GEMMA4_PRE2_K", "20"))
+PRE2_MAXB = int(os.environ.get("GEMMA4_PRE2_MAXB", "4"))
+PRE2_TAG_BLOCK = 24  # P4 ring block whose start holds P2's tag (>= PRE2_K, < P4_RING)
+PRE_TAG2 = 0x60000
 P1_RING = int(os.environ.get("GEMMA4_P1_RING", "28"))
 PRE_TAG0 = 0x50000
 
@@ -173,6 +179,11 @@ class DecodeLayer:
         # between), and whether this layer's P1 runs right after another layer's P4
         self.next_layer = None
         self.has_prev = False
+
+    def pre2(self, B):
+        """Does this layer's P2 preload its P4's first weight blocks at batch B?"""
+        assert PRE2_K <= PRE2_TAG_BLOCK < P4_RING and P4_BLOCK == 20, "P2 -> P4 preload: ring geometry"
+        return FUSED_ATTN and PRE2_K > 0 and not self.glob and B <= PRE2_MAXB and not ({"sdpa", "p4"} & ABLATE)
 
     def build(self, bk: Bucket, ready_sem, parity):
         """Programs for this layer in bucket bk; reads x[parity], writes x[1 - parity]."""
@@ -231,6 +242,7 @@ class DecodeLayer:
             prof=prof,
             pre=(nx.pre, PRE_TAG0 + nx.i, PRELOAD_K, P1_RING) if (pre_on and nx is not None) else None,
             ring_blocks=P4_RING,
+            pre_in=(PRE_TAG2 + self.i, PRE2_TAG_BLOCK) if self.pre2(bk.B) else None,
         )
         io4 = [attn, xres, xo, xob, self.post.w["o"], self.post.w["gu"], self.post.w["d"], self.post.gam(bk.th)]
         io4 += [nx.pre.w] if (pre_on and nx is not None) else []
@@ -247,6 +259,7 @@ class DecodeLayer:
         key = (
             bk.B,
             kv_fused(bk.B),
+            self.pre2(bk.B),
             q.buffer_address(),
             kn.buffer_address(),
             vn.buffer_address(),
@@ -275,8 +288,11 @@ class DecodeLayer:
                 tensor_cores(q),
                 k_new=k8 if upd else None,
                 v_new=v8 if upd else None,
+                pre=(self.post, PRE_TAG2 + self.i, PRE2_K, PRE2_TAG_BLOCK) if self.pre2(bk.B) else None,
             )
             hit = (prog, [q, k_cache, v_cache, page_table, bk.pos, out] + ([k8, v8] if upd else []))
+            if self.pre2(bk.B):
+                hit[1].extend([self.post.w["o"], self.post.w["gu"]])
             self.p2[key] = hit
         return hit
 

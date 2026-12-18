@@ -196,6 +196,18 @@ class PostAttnWeights:
         return self._gam[th]
 
 
+def weight_segments(W, i, tb, bt, full=True):
+    """Worker i's weight stream as (byte address inside its bank, blocks of bt tiles) segments: O, gate/up, down."""
+    kto = W.kto
+    segs = [(W.w["o"].buffer_address() + W.offs["o"][i] * tb, NC * kto // bt)]
+    if full:
+        segs += [
+            (W.w["gu"].buffer_address() + W.offs["gu"][i] * tb, 2 * NP * KTX // bt),
+            (W.w["d"].buffer_address() + W.offs["d"][i] * tb, NC * KTH // bt),
+        ]
+    return segs
+
+
 def ring_geometry(wdtype, block_tiles=20, num_bufs=12):
     tb = TILE_BYTES[wdtype]
     block_bytes = block_tiles * tb
@@ -223,13 +235,16 @@ def build_program(
     th=32,
     pre=None,
     ring_blocks=None,
+    pre_in=None,
 ):
     """th: activation tile height (rows per tile, >= batch): 1, 2, 4, 8, 16 or 32.
     ring_blocks: weight ring size in blocks (default num_bufs); num_bufs - 1 reads stay in flight.
     pre: (W1, tag, k, p1_ring): preload the first k blocks of the next layer's P1 weight stream (pre_attn weights
     W1, same block geometry, a ring of p1_ring blocks) into this program's ring once its own weights are consumed
     (the ring is the first CB here and in P1: same L1 address; p4_reader.cpp PRE_OUT); the next P1 takes them
-    only if it finds tag there."""
+    only if it finds tag there.
+    pre_in: (want, tag_block): the previous program (P2, fused.attn build_program pre) left the first blocks of
+    this program's weight stream in its ring under tag want, the tag at block tag_block (p4_reader.cpp PRE_IN)."""
     ring_blocks = ring_blocks or num_bufs
     assert th in (1, 2, 4, 8, 16, 32) and 1 <= batch <= min(th, 16)
     ws, banks = workers()
@@ -308,17 +323,12 @@ def build_program(
     for c in wv:
         wcoords += [c.x, c.y]
     for i, c in enumerate(ws):
-        segs = [
-            (W.w["o"].buffer_address() + W.offs["o"][i] * tb, tiles_o // bt),
-        ]
-        if full:
-            segs += [
-                (W.w["gu"].buffer_address() + W.offs["gu"][i] * tb, tiles_gu // bt),
-                (W.w["d"].buffer_address() + W.offs["d"][i] * tb, tiles_d // bt),
-            ]
+        segs = weight_segments(W, i, tb, bt, full)
         rd = [banks[i], (banks[i] + i) & 3, len(segs)]
         for addr, nb in segs:
             rd += [addr, nb]
+        if pre_in is not None:
+            rd += [pre_in[0]]
         if pre is not None:
             W1, tag, k, _ = pre
             addr1, nb1 = W1.stream(i, tb)
@@ -388,7 +398,7 @@ def build_program(
     pdef = [("P4_PROF", "1")] if prof is not None else []
     if os.environ.get("GEMMA4_P4_ABL"):  # timing ablations only, e.g. GELU (p4_compute.cpp P4_ABL_GELU)
         pdef += [("P4_ABL_" + a, "1") for a in os.environ["GEMMA4_P4_ABL"].split(",")]
-    rdef = pdef + ([("PRE_OUT", "1")] if pre is not None else [])
+    rdef = pdef + ([("PRE_OUT", "1")] if pre is not None else []) + ([("PRE_IN", "1")] if pre_in is not None else [])
     cp_ct = [
         CB_A,
         CB_W,
@@ -472,7 +482,7 @@ def build_program(
                 source_type=FILE,
                 core_ranges=wcrs,
                 compile_time_args=[CB_W, bt, tb, page_bytes, pages, nbuf, CB_PROF, ring_blocks]
-                + ([pre[3]] if pre is not None else []),
+                + [pre_in[1] if pre_in is not None else 0, pre[3] if pre is not None else 0],
                 runtime_args=rd_rt,
                 defines=rdef,
                 config=DM(processor=P1, noc=N0),

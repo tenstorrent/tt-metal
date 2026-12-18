@@ -6,7 +6,8 @@
 //
 // Compile-time args: cb_w, block_tiles, tile_bytes, page_bytes, pages_per_block, num_bufs (reads in flight + 1,
 // one NoC transaction id each, <= 15), cb_prof, ring_blocks (ring size in blocks, >= num_bufs: a deeper ring keeps
-// DRAM streaming through the stage waits with the same reads in flight), next_ring_blocks (PRE_OUT)
+// DRAM streaming through the stage waits with the same reads in flight), in_tag_block (PRE_IN: the block whose
+// start holds the tag), next_ring_blocks (PRE_OUT)
 // Runtime args: bank_id, vc, then nseg, then per segment: addr (byte address inside the bank), num_blocks
 //
 // Ring preload across programs (P4 of layer i -> P1 of layer i + 1, which runs right after it on the same cores):
@@ -14,9 +15,10 @@
 //     weight stream into its own ring's L1 (P1's ring is at the same address: both are their program's first CB)
 //     and writes a tag {PRE_MAGIC, pre_tag, pre_k} into the last block of P1's ring. RT after the segments:
 //     pre_addr, pre_k, pre_tag.
-//   PRE_IN (P1): if the tag in its ring's last block is {PRE_MAGIC, want, k}, the first k blocks are already in
-//     place: it clears the tag, pushes them and streams the rest. Any other tag (P1 of the first layer, a P4 that
-//     did not preload, a different L1 placement) reads everything from DRAM. RT after the segments: want (0 = off).
+//   PRE_IN (P1, and P4 after P2): if the tag at block in_tag_block of its ring is {PRE_MAGIC, want, k}, the first
+//     k blocks of its stream (possibly across segments) are already in place: it clears the tag, pushes them and
+//     streams the rest. Any other tag (P1 of the first layer, a program that did not preload, a different L1
+//     placement) reads everything from DRAM. RT after the segments: want (0 = off).
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 
@@ -58,23 +60,39 @@ void kernel_main() {
 #ifdef PRE_IN
     {
         const uint32_t want = get_arg_val<uint32_t>(a++);
+        constexpr uint32_t in_tag_block = get_compile_time_arg_val(8);
+        static_assert(in_tag_block < ring_blocks, "tag inside the ring");
         volatile tt_l1_ptr uint32_t* tag =
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_base + (ring_blocks - 1) * block_bytes);
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_base + in_tag_block * block_bytes);
         if (want != 0 && tag[0] == PRE_MAGIC && tag[1] == want) {
             const uint32_t k = tag[2];
             tag[0] = 0;
             tag[1] = 0;
-            if (k > 0 && k < ring_blocks && k <= seg_blocks[0]) {
+            if (k > 0 && k <= in_tag_block && k <= total) {
                 cb_reserve_back(cb_w, block_tiles * k);
                 cb_push_back(cb_w, block_tiles * k);
-                issued = pushed = seg_issued = k;
-                src_off = k * block_bytes;
+                issued = pushed = k;
+                for (uint32_t rem = k; rem > 0;) {  // advance the stream position over the preloaded blocks
+                    const uint32_t room = seg_blocks[seg] - seg_issued;
+                    if (rem < room) {
+                        seg_issued += rem;
+                        rem = 0;
+                    } else {
+                        rem -= room;
+                        seg_issued = seg_blocks[seg];
+                        if (rem > 0) {
+                            ++seg;
+                            seg_issued = 0;
+                        }
+                    }
+                }
+                src_off = seg_issued * block_bytes;
                 wr = cb_base + k * block_bytes;
             }
         }
     }
 #endif
-    uint64_t base = get_noc_addr_from_bank_id<true>(bank_id, seg_addr[0]);
+    uint64_t base = get_noc_addr_from_bank_id<true>(bank_id, seg_addr[seg]);
     noc_async_read_one_packet_set_state<true>(base, page_bytes, vc);
 
 #ifdef P4_PROF
@@ -133,7 +151,7 @@ void kernel_main() {
     }
 #ifdef PRE_OUT
     {
-        constexpr uint32_t pre_bufs = get_compile_time_arg_val(8);
+        constexpr uint32_t pre_bufs = get_compile_time_arg_val(9);
         static_assert(pre_bufs <= ring_blocks, "the next ring fits in this one");
         const uint32_t pre_addr = get_arg_val<uint32_t>(a++);
         const uint32_t pre_k = get_arg_val<uint32_t>(a++);

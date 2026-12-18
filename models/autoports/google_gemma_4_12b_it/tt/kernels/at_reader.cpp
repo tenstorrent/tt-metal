@@ -10,6 +10,10 @@
 // AT_KV_UPDATE: the worker of the split that holds the current position writes the step's new K row (P1's bfp8
 // copy, pre_attn.kv8_tensors) into its L1 copy of that cache tile before compute sees it, and writes the
 // tile back to DRAM (replaces paged_update_cache for K; the writer does the same for V).
+// AT_PRE: on the next program's (P4's) weight-streaming cores, which are not P2 workers, this kernel instead reads
+// the first blocks of that core's P4 weight stream into CB 0 (the first CB here and P4's ring there: same L1
+// address) and leaves the tag {PRE_MAGIC, tag, k} at tag_off (p4_reader.cpp PRE_IN). Runtime args then:
+// 0xFFFFFFFE, bank_id, tag_off, tag, k, page_bytes, nseg, nseg x (addr, bytes).
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
@@ -44,6 +48,34 @@ void kernel_main() {
     if (w == 0xFFFFFFFFu) {
         return;  // not a worker (the program spans the grid so its binaries go out by multicast)
     }
+#ifdef AT_PRE
+    if (w == 0xFFFFFFFEu) {
+        const uint32_t bank_id = get_arg_val<uint32_t>(a++);
+        const uint32_t tag_off = get_arg_val<uint32_t>(a++);
+        const uint32_t tag_val = get_arg_val<uint32_t>(a++);
+        const uint32_t k = get_arg_val<uint32_t>(a++);
+        const uint32_t page = get_arg_val<uint32_t>(a++);
+        const uint32_t nseg = get_arg_val<uint32_t>(a++);
+        auto& pi = get_local_cb_interface(0);
+        const uint32_t dst0 = pi.fifo_limit - pi.fifo_size;
+        uint32_t dst = dst0;
+        for (uint32_t s = 0; s < nseg; ++s) {
+            const uint32_t addr = get_arg_val<uint32_t>(a++);
+            const uint32_t bytes = get_arg_val<uint32_t>(a++);
+            const uint64_t src = get_noc_addr_from_bank_id<true>(bank_id, addr);
+            for (uint32_t off = 0; off < bytes; off += page) {
+                noc_async_read(src + off, dst, page);
+                dst += page;
+            }
+        }
+        noc_async_read_barrier();
+        volatile tt_l1_ptr uint32_t* tag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst0 + tag_off);
+        tag[1] = tag_val;
+        tag[2] = k;
+        tag[0] = 0x9E3779B9u;
+        return;
+    }
+#endif
     const uint32_t q_addr = get_arg_val<uint32_t>(a++);
     const uint32_t k_addr = get_arg_val<uint32_t>(a++);
     const uint32_t v_addr = get_arg_val<uint32_t>(a++);
