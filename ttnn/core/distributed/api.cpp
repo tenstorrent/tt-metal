@@ -19,6 +19,7 @@
 #include <ttnn/distributed/host_ccl.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
+#include <ttnn/compiled_program.hpp>
 #include <ttnn/distributed/types.hpp>
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
 
@@ -64,7 +65,11 @@ std::shared_ptr<MeshDevice> open_mesh_device(
         worker_l1_size);
 }
 
-void close_mesh_device(const std::shared_ptr<MeshDevice>& mesh_device) { mesh_device->close(); }
+void close_mesh_device(const std::shared_ptr<MeshDevice>& mesh_device) {
+    const int device_id = mesh_device->id();
+    mesh_device->close();
+    ttnn::device_operation::detail::clear_compiled_workloads(device_id);
+}
 
 std::vector<Tensor> get_device_tensors(const Tensor& tensor) {
     if (is_cpu_tensor(tensor)) {

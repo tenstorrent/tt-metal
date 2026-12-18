@@ -26,6 +26,7 @@
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-umd/firmware/firmware_info_provider.hpp>
 #include <tt-umd/tt_device/protocol/pcie_interface.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
@@ -104,8 +105,10 @@ void for_each_worker_core(const CoreRangeSet& worker_cores, Func func) {
 
 std::optional<std::string> smc_runtime_telemetry_unavailable_reason(tt::umd::TTDevice& tt_device) {
     try {
-        // Throws when the device has no device firmware (ex: simulators)
-        auto* firmware = tt_device.get_device_firmware();
+        auto* firmware = tt_device.get_firmware_info_provider();
+        if (firmware == nullptr) {
+            return "Device has no firmware info provider";
+        }
         if (!firmware->get_runtime_telemetry_buffer_size().has_value()) {
             return "SMC runtime telemetry buffer is unavailable";
         }
@@ -114,7 +117,7 @@ std::optional<std::string> smc_runtime_telemetry_unavailable_reason(tt::umd::TTD
         }
         return std::nullopt;
     } catch (const std::exception& e) {
-        return std::string("DeviceFirmware is unavailable: ") + e.what();
+        return std::string("Firmware info provider is unavailable: ") + e.what();
     }
 }
 
