@@ -199,7 +199,7 @@ class Router:
         self.bias = upload(offsets.int(), ttnn.int32)
         self.bias_words = [v & 0xFFFFFFFF for v in offsets.int().flatten().tolist()]
 
-    def fragment(self, b, old, shortcut, scores, selected, peers, precise, correction):
+    def fragment(self, b, old, shortcut, scores, selected, peers, precise, correction, bisect=False):
         cb = self._cb
         cbs = [
             cb(3, 36864 if old.dtype == ttnn.float32 else 18432, old.dtype),
@@ -238,6 +238,16 @@ class Router:
             runtime_args=args(self.core, self.scalars),
             config=Wide.compute(old, precise=precise, correction=correction),
         )
+        if bisect:
+            cbs.extend([cb(15, 2048), cb(16, 2048)])
+            upper = ttnn.KernelDescriptor(
+                kernel_source=str(HERE / "route_upper.cpp"),
+                core_ranges=self.cores,
+                compile_time_args=[],
+                runtime_args=[],
+                config=ttnn.WriterConfigDescriptor(),
+            )
+            return cbs, [rd, mix, upper]
         return cbs, [rd, mix]
 
 
@@ -356,6 +366,7 @@ class MoE:
                     + ([acts.buffer_address()] if self.schedule & 12288 else []),
                     self.precise,
                     self.correction,
+                    bool(self.schedule & (1 << 31)),
                 )
             )
             tree = (self.schedule >> 25) & 3
@@ -403,6 +414,9 @@ class MoE:
             for kernel in kernels:
                 if Path(kernel.kernel_source).parent == HERE and Path(kernel.kernel_source).name != "worker.cpp":
                     kernel.defines = defines
+                if self.schedule & (1 << 31) and Path(kernel.kernel_source).name in {"route.cpp", "route_upper.cpp"}:
+                    assert ((self.schedule >> 12) & 3) < 2
+                    kernel.defines = [*kernel.defines, ("NEMO_BISECT", "1")]
                 if self.dual and Path(kernel.kernel_source).name in {"weights.cpp", "worker.cpp"}:
                     kernel.defines = [*kernel.defines, ("NEMO_SPLIT_EXPERT", "1")]
                 if self.input_groups and Path(kernel.kernel_source).name == "worker.cpp":

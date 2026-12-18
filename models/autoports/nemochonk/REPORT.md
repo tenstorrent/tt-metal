@@ -1,4 +1,4 @@
-Current item: Compare split expert operands across five prompt buckets | Started 2026-12-18T14:42:35Z | Next: Split B1 top-k across both router data movers | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
+Current item: Split B1 expert ranking over both router data movers | Started 2026-12-18T14:43:14Z | Next: Qualify the combined compact precision candidate | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1170,3 +1170,9 @@ Correction to the 14:18 bound. HiFi4 has 64 peak cycles/tile, 256 for all four m
 14:41 UTC. Estimate 0.08 h for fused index score blend and screening. Q8 loads two faces of 4 SFPU registers each, writes the mixed values, reconfigures the SFPU and reloads all eight values for maxima. Preserve products and accumulation order but consume both mixed registers directly, eliminating eight loads and a function setup, skip the four face bumps. At 5459 pages per 512-token epoch every 50 cycles/page saved is worth up to 0.395 µs/token near 1M, ~1.66 s over the whole prompt if critical. Test on resident pages first, including bitwise output.
 
 14:42 UTC. Prompt split estimate 0.20–0.30 h. At 1500 groups/rank the W1/W2 overlap DRAM floor falls 4.896→4.032 ms and HiFi4 rises 2.276→4.551 ms. The expected ~10–12 ms per layer compares to ~10.3 ms at 4096 rows. Host C++ simulation and bank readback preparation in tt/moe/prompt/dual.md. Keep experimental awaiting numerical and timing comparison.
+
+14:43 UTC. 1797604825 9e062d7efc BFP8_B shared W1 emulation passed accuracy. Short/after 128/32K/agent mean KL 0.002420/0.001888/0.002858/0.001911, p95 0.006005/0.003874/0.005777/0.008659, top1 98.96/98.87/99.17/98.63%. At 32K mean KL has only 0.000142 margin. No speed claim until actual lower-width storage and combined precision qualification.
+
+Ranking estimate 0.12 h. In 1797604400 the B1 coordinator waited for final gate scores at 36.2 µs, then took 13.6 µs to select and weight experts. A second data mover there has no assigned work. Have it independently rank the upper half of IDs in shared L1. At best half the selection time, less unchanged final weighting and merge. Target 3–4 µs per layer (~0.1 ms per step) with unchanged tie order. Compare both direct and prepared scores.
+
+14:44 UTC. 1797604976 60d2b3ebb8 parallel gate preparation, same exact layer outputs and weights. L5/27/61 129040391 117.047/113.803/115.211 µs and 103882759 113.977/112.687/112.715 µs. Compare each of the two best inner loops with and without separate score preparation on both halves. Uses two separate single-entry L1 queues and idle RISC on (1,1). The donor passes top ten from IDs 256–511 in descending score, ascending ID. Equal scores from the first 256 IDs always take precedence.

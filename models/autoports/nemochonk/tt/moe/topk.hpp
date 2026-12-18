@@ -140,12 +140,47 @@ struct BestTen {
     }
 };
 
+#ifdef NEMO_BISECT
+template <uint32_t prepared, uint32_t lo>
+inline void scan_half(uint32_t buffer, BestTen& list) {
+    static_assert(prepared < 2);
+    invalidate_l1_cache();
+    auto offsets = reinterpret_cast<volatile tt_l1_ptr int32_t*>(buffer);
+    auto scores = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buffer + 2048);
+#if NEMO_RANK_MODE & 2
+#pragma GCC unroll 4
+#endif
+    for (uint32_t i = lo; i < lo + 256; ++i) {
+        auto score = scores[i];
+        const int32_t key = static_cast<int32_t>(prepared ? score : fixed(score) + offsets[i]);
+        list.insert(i, key);
+    }
+}
+#endif
+
 template <uint32_t prepared, typename F>
 inline void select_experts(uint32_t buffer, F on_selected) {
     invalidate_l1_cache();
     auto offsets = reinterpret_cast<volatile tt_l1_ptr int32_t*>(buffer);
     auto scores = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buffer + 2048);
     auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buffer + 4096);
+#ifdef NEMO_BISECT
+    BestTen list;
+    cb_reserve_back(15, 1);
+    cb_push_back(15, 1);
+    scan_half<prepared, 0>(buffer, list);
+    cb_wait_front(16, 1);
+    invalidate_l1_cache();
+    const auto upper = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_read_ptr(16));
+    // Strict comparison favors all lower IDs on ties, including a
+    // complete tie at the boundary. Both lists arrive in stable order.
+    for (uint32_t j = 0; j < 10; ++j) {
+        if (!list.insert(upper[16 + j], upper[j])) {
+            break;
+        }
+    }
+    cb_pop_front(16, 1);
+#else
     if constexpr (!prepared) {
         select_experts(buffer, on_selected);
         return;
@@ -168,6 +203,7 @@ inline void select_experts(uint32_t buffer, F on_selected) {
             list.insert(i, value);
         }
     }
+#endif
     auto original = [&](uint32_t i) { return static_cast<uint32_t>(list.best[i] - offsets[list.top[i]]); };
     uint32_t sum = 0;
     for (uint32_t i = 0; i < 10; ++i) {
