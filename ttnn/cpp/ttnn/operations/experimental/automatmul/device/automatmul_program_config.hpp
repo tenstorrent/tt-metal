@@ -128,14 +128,17 @@ struct Automatmul2DChunk {
     // tile through its TensorAccessor (the il read), so each writer's columns are consecutive output columns (no
     // AMM_OUT_PERM_WB scatter over an L1-sharded output's shard cores). Only with out_perm; planned behind 2D_NATW.
     bool natw = false;
+    // GCL5 (C9, DESIGN.md 2.73): the fused addcmul's operands streamed in subblock rows through two-row CBs
+    // (cost2d Cfg::tern_st: planned where the whole block's CBs do not fit)
+    bool tern_st = false;
 
     static constexpr auto attribute_names = std::forward_as_tuple(
         "Mt", "Nt", "mt0", "nt0", "ibw", "sub_h", "sub_w", "rem", "pcm", "pcn", "l1acc", "read_ahead", "cb_budget",
-        "in0_amm", "tr", "nob", "nobw", "bq", "bg", "bl1", "sparse", "natw");
+        "in0_amm", "tr", "nob", "nobw", "bq", "bg", "bl1", "sparse", "natw", "tern_st");
     auto attribute_values() const {
         return std::forward_as_tuple(
             Mt, Nt, mt0, nt0, ibw, sub_h, sub_w, rem, pcm, pcn, l1acc, read_ahead, cb_budget, in0_amm, tr, nob, nobw,
-            bq, bg, bl1, sparse, natw);
+            bq, bg, bl1, sparse, natw, tern_st);
     }
 };
 

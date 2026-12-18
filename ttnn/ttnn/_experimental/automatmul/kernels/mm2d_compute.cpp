@@ -312,10 +312,26 @@ void kernel_main() {
                     }
                     tile_regs_release();
                     cb_push_back(ttmp_cb, nt_);
+#ifdef AMM_TERN_SH
+                    // streamed operands (AMM_TERN_SH): this subblock row's group of a (and of b unless it is one row)
+                    constexpr uint32_t TROW0 = 0;  // a / b index base: the group's first row
+                    if (sbc == 0) {
+                        cb_wait_front(ta_cb, out_subblock_h * TPCN);
+#if AMM_TERN == 2
+                        if (sbr == 0) {
+                            cb_wait_front(tb_cb, TPCN);
+                        }
+#else
+                        cb_wait_front(tb_cb, out_subblock_h * TPCN);
+#endif
+                    }
+#else
+                    const uint32_t TROW0 = sbr * out_subblock_h;  // a / b index base: the block's row of this subblock
                     if (sbr == 0 && sbc == 0) {
                         cb_wait_front(ta_cb, AMM_TERN_PCM * TPCN);
                         cb_wait_front(tb_cb, AMM_TERN == 2 ? TPCN : AMM_TERN_PCM * TPCN);
                     }
+#endif
 #ifdef AMM_BIAS
                     constexpr uint32_t bias_cb = get_named_compile_time_arg_val("cb_bias");
                     // + the bias row of each column, packed back to the scratch CB
@@ -354,7 +370,7 @@ void kernel_main() {
 #if AMM_TERN == 2
                         mul_tiles_bcast_rows(ttmp_cb, tb_cb, i, in1_off + i % sw_, i);
 #else
-                        mul_tiles(ttmp_cb, tb_cb, i, (sbr * out_subblock_h + i / sw_) * TPCN + in1_off + i % sw_, i);
+                        mul_tiles(ttmp_cb, tb_cb, i, (TROW0 + i / sw_) * TPCN + in1_off + i % sw_, i);
 #endif
                     }
                     // x s (SFPU, in Dst; nothing for s = 1)
@@ -369,7 +385,7 @@ void kernel_main() {
                     add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(ta_cb);
                     for (uint32_t i = 0; i < nt_; ++i) {
                         add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
-                            ta_cb, (sbr * out_subblock_h + i / sw_) * TPCN + in1_off + i % sw_, i);
+                            ta_cb, (TROW0 + i / sw_) * TPCN + in1_off + i % sw_, i);
                     }
                     tile_regs_commit();
                     cb_pop_front(ttmp_cb, nt_);
@@ -379,6 +395,14 @@ void kernel_main() {
                     pack_block(0, out_cb, nt_);
                     tile_regs_release();
                     cb_push_back(out_cb, out_sub_tiles);
+#ifdef AMM_TERN_SH
+                    if (sbc == in1_num_subblocks - 1) {  // the row group done: its slots to the reader
+                        cb_pop_front(ta_cb, out_subblock_h * TPCN);
+#if AMM_TERN != 2
+                        cb_pop_front(tb_cb, out_subblock_h * TPCN);
+#endif
+                    }
+#endif
                     // the matmul's configuration for the next subblock
                     reconfig_data_format(ttmp_cb, in1_cb, ta_cb, in0_cb);
                     matmul_block_init(in0_cb, in1_cb, AMM_IN1_TR, sw_, out_subblock_h, in0_block_w);
@@ -565,7 +589,12 @@ void kernel_main() {
 #if defined(AMM_BIAS) && !defined(AMM_BIAS_PH)
     cb_pop_front(get_named_compile_time_arg_val("cb_bias"), in1_block_w);
 #endif
-#ifdef AMM_TERN
+#if defined(AMM_TERN) && defined(AMM_TERN_SH)
+    // (streamed: a's groups (and b's) were popped row by row; b's row is popped here)
+#if AMM_TERN == 2
+    cb_pop_front(get_named_compile_time_arg_val("cb_tb"), AMM_TERN_PCN);
+#endif
+#elif defined(AMM_TERN)
     cb_pop_front(get_named_compile_time_arg_val("cb_ta"), AMM_TERN_PCM * AMM_TERN_PCN);
     cb_pop_front(get_named_compile_time_arg_val("cb_tb"), AMM_TERN == 2 ? AMM_TERN_PCN : AMM_TERN_PCM * AMM_TERN_PCN);
 #endif

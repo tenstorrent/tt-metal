@@ -325,6 +325,7 @@ Prog2D program_2d(
     k.tr = false;
     k.nob = 1;
     k.nobw = 1;
+    k.tern_st = c.tern_st;  // GCL5 (C9)
     CallIo io;
     io.M = ch.Mt * 32;
     io.in_tile_h = 32;

@@ -59,7 +59,7 @@ template <class F>
 void fields(cost2d::Cfg& c, F&& fn) {
     auto& [grid_x, grid_y, pcm, pcn, ibw, sh, sw, pad, read_ahead, in0_amm, Mt, Nt, budget, cores, l1acc, oscale, ocb,
            rem, tr, nob, nobw, Nt_full, nt0, out_px, out_perm, dst16, atb, bias, il, trb, bias_tb, l1b, l1shr, l1shc,
-           tra, mmb, bl1, sp_res, sp_s1, sp_mc, sp_vc, sp_frd, natw, bq, bg, tern, ta_tb, tbb, tern_s1] = c;
+           tra, mmb, bl1, sp_res, sp_s1, sp_mc, sp_vc, sp_frd, natw, bq, bg, tern, ta_tb, tbb, tern_s1, tern_st] = c;
     fn("grid_x", grid_x);
     fn("grid_y", grid_y);
     fn("pcm", pcm);
@@ -109,6 +109,7 @@ void fields(cost2d::Cfg& c, F&& fn) {
     fn("ta_tb", ta_tb);
     fn("tbb", tbb);
     fn("tern_s1", tern_s1);
+    fn("tern_st", tern_st);
 }
 
 template <class F>
@@ -346,6 +347,12 @@ void dec(const json& j, T& v, const std::string& at) {
             if (it == j.end()) {
                 if (std::string_view(n) == "snd") {  // R2D5: a plan exported before BandsVariant::snd (default 0)
                     return;
+                }
+                // GCL5 (C9): a plan exported before the addcmul fields (the defaults: no addcmul)
+                for (const char* t : {"tern", "ta_tb", "tbb", "tern_s1", "tern_st"}) {
+                    if (std::string_view(n) == t) {
+                        return;
+                    }
                 }
                 bad(at + "." + n);
             }

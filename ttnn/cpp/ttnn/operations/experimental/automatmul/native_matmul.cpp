@@ -394,6 +394,7 @@ std::vector<prim::Automatmul2DChunk> chunks_of(const cost::PlanC& p) {
         k.bg = c.bg;
         k.bl1 = c.bl1;  // NWT-3
         k.natw = c.natw;  // R2D: the in-place weight read in natural column order
+        k.tern_st = c.tern_st;  // GCL5 (C9): the streamed addcmul operands
         chunks.push_back(k);
     }
     return chunks;

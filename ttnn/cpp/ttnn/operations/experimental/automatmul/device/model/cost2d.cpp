@@ -1658,6 +1658,7 @@ struct Blk {
     // GCL5 (C9, DESIGN.md 2.73): the fused addcmul's reads in in0 pages (atb bytes): the row's per piece (after each K
     // block but the last) and one core's last piece; the pass's cycles per subblock; the operands' DRAM bytes
     double tern_pg = 0, tern_core_pg = 0, tern_cyc = 0, tern_bytes = 0;
+    double tern_grp_pg = 0, tern_late = 0, tern_nsc = 0;  // GCL5 (tern_st): a row group's pages, rows read late
 };
 
 // P6: blk_consts split into its AICLK-independent part (BlkPre: the shapes, the cycle counts, the in1 strip shape and
@@ -1731,13 +1732,23 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     // after each K block but the last; all after the only one when nb = 1) into the DRAM channels the in0 rows read
     // from: per piece the row's bytes are more of the row's stream (in in0 pages, priced at the stream's page time);
     // one core's last piece is read before the last block's passes. The pass itself per subblock (tern_sub_cycles).
+    // Streamed (tern_st): only the first two subblock rows (and b's row) are read so; each later row group is read
+    // by the in0 RISC once the row two before it is consumed, during the last block's passes (the tail below).
     if (cfg.tern) {
-        const double core_b = double(pcm * pcn) * cfg.ta_tb + double(cfg.tern == 2 ? pcn : pcm * pcn) * cfg.tbb;
+        const double row_b = double(pcn) * cfg.ta_tb + (cfg.tern == 2 ? 0.0 : double(pcn) * cfg.tbb);  // per row
+        const double brow_b = cfg.tern == 2 ? double(pcn) * cfg.tbb : 0.0;
+        const double core_b = double(pcm) * row_b + brow_b;
+        const double pref_b = double(cfg.tern_rows()) * row_b + brow_b;
         const double pieces = double(std::max<int64_t>(1, nb - 1));
-        b.tern_pg = double(nbx) * core_b / pieces / double(cfg.atbv());
-        b.tern_core_pg = core_b / pieces / double(cfg.atbv());
+        b.tern_pg = double(nbx) * pref_b / pieces / double(cfg.atbv());
+        b.tern_core_pg = pref_b / pieces / double(cfg.atbv());
         b.tern_cyc = tern_sub_cycles(double(sh * sw), !cfg.tern_s1);
         b.tern_bytes = core_b * double(cores);
+        if (cfg.tern_st) {
+            b.tern_grp_pg = double(sh) * row_b / double(cfg.atbv());
+            b.tern_late = double(std::max<int64_t>(0, pcm / sh - 2));
+            b.tern_nsc = double(cdiv(pcn, sw));
+        }
     }
     // PLN (DESIGN §2.50; FAB's open item, §2.41 item 4): the fused bias read under the fabric bit. The in1 sender reads
     // its pcn bias tiles after the K loop (mm2d_in1_sender_writer FUSE_BIAS: once per program, or once per output block
@@ -3590,7 +3601,14 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
     // The routed output (ISR-7) ends at its door / link phase from the first packed subblock.
     const double last_start = c_last - tb - b.reload;
     const double ns = double(b.nsub), per_sub = (tb + b.reload) / ns;
-    const double pa = b.tiles * act_cyc / fk + (cfg.bias ? bias_sub_cycles(b.tiles) / fk : 0.0) + b.tern_cyc / fk;
+    double pa = b.tiles * act_cyc / fk + (cfg.bias ? bias_sub_cycles(b.tiles) / fk : 0.0) + b.tern_cyc / fk;
+    // GCL5 (C9, tern_st): a late row group's read (one request round trip L0 and its pages at the stream's page time)
+    // overlaps the passes of the row before it (tern_nsc subblocks); what it exceeds them by stalls the passes, once per
+    // late row, spread over the block's subblocks
+    if (b.tern_late > 0.0) {
+        const double rd = L0 + b.tern_grp_pg * tp;
+        pa += b.tern_late * std::max(0.0, rd - b.tern_nsc * pa) / double(b.nsub);
+    }
     // PLN2 (DESIGN.md 2.54, PLN-2): the bias tiles reach the cores bias_lat (blk_at) after the in1 sender's last block:
     // that block's delivery on the in1 chain, or after its slot frees (block nbt - 1 - nslot1 computed: at most
     // last_start - (nslot1 - 1) t_blk) and one read, multicast and flag; not after the last block's compute starts
@@ -4386,16 +4404,22 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
                     // the output CB keeps one full sw-wide slot per subblock (program_2d pcno_cb, VOC)
                     const int64_t pcn_o = cdiv(pcn, sw_) * sw_;
                     const double bias_b = (kw.bias ? double(pcn * kw.bias_tb + sh_ * sw_ * 4096) : 0.0) +
-                                          (kw.tra ? double(pcm * ibw * 2 * kw.atb) : 0.0) +  // NAT-4
-                                          // GCL5 (C9): the addcmul operands' CBs (Cfg::tern_cb)
-                                          (kw.tern ? double(pcm * pcn) * kw.ta_tb +
-                                                         double(kw.tern == 2 ? pcn : pcm * pcn) * kw.tbb +
-                                                         (kw.bias ? 0.0 : double(sh_ * sw_ * 4096))
-                                                   : 0.0);
-                    if (double(pcm * ibw * 2 * kw.atb + s1 * pcn * ibw * w_tb) + double(pcm * pcn) * out_l1(kw.ocb) +
-                            double(pcm * (pcn_o - pcn) * kw.ocb) + bias_b >
-                        double(budget)) {
-                        continue;
+                                          (kw.tra ? double(pcm * ibw * 2 * kw.atb) : 0.0);  // NAT-4
+                    // GCL5 (C9): the addcmul operands' CBs (Cfg::tern_cb): the whole block where it fits, else two
+                    // subblock rows (tern_st, the streamed operands)
+                    auto tern_b = [&](int64_t rows) {
+                        return kw.tern ? double(rows * pcn) * kw.ta_tb + double(kw.tern == 2 ? pcn : rows * pcn) * kw.tbb +
+                                             (kw.bias ? 0.0 : double(sh_ * sw_ * 4096))
+                                       : 0.0;
+                    };
+                    const double base_b = double(pcm * ibw * 2 * kw.atb + s1 * pcn * ibw * w_tb) +
+                                          double(pcm * pcn) * out_l1(kw.ocb) + double(pcm * (pcn_o - pcn) * kw.ocb) + bias_b;
+                    bool tern_st = false;
+                    if (base_b + tern_b(pcm) > double(budget)) {
+                        if (!kw.tern || base_b + tern_b(std::min<int64_t>(2, pcm / sh_) * sh_) > double(budget)) {
+                            continue;
+                        }
+                        tern_st = true;
                     }
                     Cfg c;
                     c.grid_x = tr ? gy : gx;
@@ -4435,6 +4459,7 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
                     c.ta_tb = kw.ta_tb;
                     c.tbb = kw.tbb;
                     c.tern_s1 = kw.tern_s1;
+                    c.tern_st = tern_st;
                     c.rem = rw;
                     c.tr = tr;
                     c.nob = nob;

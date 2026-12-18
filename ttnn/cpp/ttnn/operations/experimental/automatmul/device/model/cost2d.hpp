@@ -80,9 +80,16 @@ struct Cfg {
     // pass; ta_tb / tbb the operands' tile bytes; tern_s1: s = 1 (no SFPU multiply)
     uint32_t tern = 0, ta_tb = 2048, tbb = 2048;
     bool tern_s1 = true;
-    // the operands' CB bytes (a's block, b's block or row, the scratch unless the bias pass has one)
+    // GCL5 (C9, DESIGN.md 2.73, the streamed operands): tern_st: a (and a full b) in subblock rows through two-row
+    // CBs (the first two rows read with the K blocks, the rest during the last block's passes, each after the row two
+    // before it is consumed); offered only where the whole block's CBs do not fit (grid_cfgs)
+    bool tern_st = false;
+    // the operands' row groups held at once: the whole block, or two subblock rows (one when the block has one)
+    int64_t tern_rows() const { return tern_st ? std::min<int64_t>(2, pcm / sh) * sh : pcm; }
+    // the operands' CB bytes (a's block or two rows, b's likewise or its row, the scratch unless the bias pass has one)
     double tern_cb() const {
-        return tern ? double(pcm * pcn) * ta_tb + double(tern == 2 ? pcn : pcm * pcn) * tbb + (bias ? 0.0 : double(sh * sw) * 4096)
+        return tern ? double(tern_rows() * pcn) * ta_tb + double(tern == 2 ? pcn : tern_rows() * pcn) * tbb +
+                          (bias ? 0.0 : double(sh * sw) * 4096)
                     : 0.0;
     }
 };

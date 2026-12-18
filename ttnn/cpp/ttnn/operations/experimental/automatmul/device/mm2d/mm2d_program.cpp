@@ -692,8 +692,11 @@ Mm2dProgram build_mm2d_program(
     const uint32_t bias_cb_b = bias ? pcn * hw::dt_tile_bytes(epi.bdt, 32) + sh * sw * 4096 : 0;  // (NAT: the bias and the bias pass's CBs)
     // GCL5 (C9): the operands' CBs (the whole block of a; b's block or row) and the scratch (shared with the bias pass)
     const uint32_t ta_tb = hw::dt_tile_bytes(epi.tadt, 32), tb_tb = hw::dt_tile_bytes(epi.tbdt, 32);
-    const uint32_t tb_tiles = epi.tern_brow ? pcn : pcm * pcn;
-    const uint32_t tern_cb_b = tern ? pcm * pcn * ta_tb + tb_tiles * tb_tb + (bias ? 0 : sh * sw * 4096) : 0;
+    // (c.tern_st, the streamed operands: two subblock rows of a, and of b unless it is one row; cost2d Cfg::tern_rows)
+    const bool tern_st = tern && c.tern_st;
+    const uint32_t ta_rows = tern_st ? std::min<uint32_t>(2, pcm / sh) * sh : pcm;
+    const uint32_t tb_tiles = epi.tern_brow ? pcn : ta_rows * pcn;
+    const uint32_t tern_cb_b = tern ? ta_rows * pcn * ta_tb + tb_tiles * tb_tb + (bias ? 0 : sh * sw * 4096) : 0;
     if (nslot0 > dbuf && (pcm * ibw * nslot0 * in0_tb + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb / q + 4096) +
                               pcm * (nsw * sw - pcn) * (out_tb / q) + bias_cb_b + tern_cb_b >
                           c.cb_budget)) {  // + the output CB's padded slots (VOC)
@@ -1132,6 +1135,9 @@ Mm2dProgram build_mm2d_program(
         if (w.out_perm && !natw) {  // the writers' AMM_OUT_PERM_WB column map
             k.defines.emplace_back("AMM_TERN_PERM", std::to_string(w.out_perm));
         }
+        if (tern_st) {  // the streamed operands: subblock rows of sh
+            k.defines.emplace_back("AMM_TERN_SH", std::to_string(sh));
+        }
     };
     auto& pd = out.program;
     {
@@ -1288,6 +1294,9 @@ Mm2dProgram build_mm2d_program(
                                                {"AMM_TERN_PCM", std::to_string(pcm)},
                                                {"AMM_TERN_PCN", std::to_string(pcn)},
                                                {"AMM_TERN_TMP", std::to_string(CB_BTMP)}});
+            if (tern_st) {
+                k.defines.emplace_back("AMM_TERN_SH", std::to_string(sh));
+            }
         }
         k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
                                      {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};
@@ -1313,7 +1322,7 @@ Mm2dProgram build_mm2d_program(
         pd.cbs.push_back(cb(sh * sw * int_tb, all_cores, CB_BTMP, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb));
     }
     if (tern) {  // GCL5 (C9): a's block, b's block or row, and the scratch (the bias pass's when there is one)
-        pd.cbs.push_back(cb(pcm * pcn * ta_tb, all_cores, CB_TA, hw::dt_format(epi.tadt), ta_tb));
+        pd.cbs.push_back(cb(ta_rows * pcn * ta_tb, all_cores, CB_TA, hw::dt_format(epi.tadt), ta_tb));
         pd.cbs.push_back(cb(tb_tiles * tb_tb, all_cores, CB_TB, hw::dt_format(epi.tbdt), tb_tb));
         if (!bias) {
             pd.cbs.push_back(cb(sh * sw * int_tb, all_cores, CB_BTMP, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb));

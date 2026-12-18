@@ -20,6 +20,11 @@
 // address, b address, first row tile, first column tile, valid rows, valid columns), AMM_TERN_PCM / PCN (the block),
 // AMM_TERN_NF (the operands' tile columns), AMM_TERN_NB (K blocks), AMM_TERN_PERM (= Wb: an in-place interleaved
 // weight's output column permutation, computed column c is output column (c % Wb) 8 + c / Wb; absent: none).
+// AMM_TERN_SH (= the subblock height; the streamed operands, planned where the whole block's CBs do not fit): a (and a
+// full b) pass through CBs of two subblock rows (row groups of SH rows): the first two groups are read as above (in
+// pieces after the K blocks, pushed after the last); each later group g after the compute has popped group g - 2
+// (cb_reserve_back), read whole, then pushed. Groups past the valid rows are pushed unread (their outputs are not
+// written). b's row (AMM_TERN == 2) stays whole.
 #pragma once
 #include <stdint.h>
 #include <type_traits>
@@ -31,8 +36,15 @@ namespace amm_tern {
 constexpr uint32_t CB_A = 14, CB_B = 15;
 constexpr uint32_t PCM = AMM_TERN_PCM, PCN = AMM_TERN_PCN, NF = AMM_TERN_NF;
 constexpr bool BROW = AMM_TERN == 2;
-constexpr uint32_t B_TILES = BROW ? PCN : PCM * PCN;
 constexpr uint32_t PIECES = AMM_TERN_NB > 1 ? AMM_TERN_NB - 1 : 1;
+#ifdef AMM_TERN_SH
+constexpr uint32_t SH = AMM_TERN_SH, NG = PCM / SH, PRE = NG < 2 ? NG : 2;
+static_assert(PCM % SH == 0, "amm_tern: the block's rows are whole subblock rows");
+constexpr uint32_t A_ROWS = PRE * SH;  // the rows the CBs hold (read with the K blocks)
+#else
+constexpr uint32_t A_ROWS = PCM;
+#endif
+constexpr uint32_t B_HELD = BROW ? PCN : A_ROWS * PCN;  // b's tiles held at once
 
 FORCE_INLINE uint32_t ocol(uint32_t c) {
 #ifdef AMM_TERN_PERM
@@ -63,12 +75,13 @@ struct Reader {
         sa(a), sb(b), row0(r0), col0(c0), vr(rows), vc(cols) {
         tba = get_tile_size(CB_A);
         tbb = get_tile_size(CB_B);
-        cb_reserve_back(CB_A, PCM * PCN);  // (empty at the start: does not block)
-        cb_reserve_back(CB_B, B_TILES);
+        cb_reserve_back(CB_A, A_ROWS * PCN);  // (empty at the start: does not block)
+        cb_reserve_back(CB_B, B_HELD);
         base_a = get_write_ptr(CB_A);
         base_b = get_write_ptr(CB_B);
-        na = vr * vc;
-        tot = na + (BROW ? vc : vr * vc);
+        const uint32_t vr0 = vr < A_ROWS ? vr : A_ROWS;  // the valid rows read with the K blocks
+        na = vr0 * vc;
+        tot = na + (BROW ? vc : vr0 * vc);
     }
     // issue the reads of tiles [i, upto) (a's tiles first, then b's)
     FORCE_INLINE void issue_to(uint32_t upto) {
@@ -94,12 +107,41 @@ struct Reader {
         const uint32_t k = blk + 1 < PIECES ? blk + 1 : PIECES;
         issue_to(uint64_t(tot) * k / PIECES);
     }
-    // after the last block: the rest, then both CBs to compute
+    // after the last block: the rest, then both CBs to compute; streamed: then each later row group
     FORCE_INLINE void finish() {
         issue_to(tot);
         noc_async_read_barrier();
-        cb_push_back(CB_A, PCM * PCN);
-        cb_push_back(CB_B, B_TILES);
+        cb_push_back(CB_A, A_ROWS * PCN);
+        cb_push_back(CB_B, B_HELD);
+#ifdef AMM_TERN_SH
+        for (uint32_t g = PRE; g < NG; ++g) {
+            cb_reserve_back(CB_A, SH * PCN);  // (the compute has popped group g - 2)
+            const uint32_t da = get_write_ptr(CB_A);
+            uint32_t db = 0;
+            if constexpr (!BROW) {
+                cb_reserve_back(CB_B, SH * PCN);
+                db = get_write_ptr(CB_B);
+            }
+            for (uint32_t r = 0; r < SH; ++r) {
+                const uint32_t hh = g * SH + r;
+                if (hh >= vr) {
+                    break;
+                }
+                for (uint32_t ww = 0; ww < vc; ++ww) {
+                    const uint32_t page = (row0 + hh) * NF + ocol(col0 + ww);
+                    rd(sa, page, da + (r * PCN + ww) * tba, tba);
+                    if constexpr (!BROW) {
+                        rd(sb, page, db + (r * PCN + ww) * tbb, tbb);
+                    }
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(CB_A, SH * PCN);
+            if constexpr (!BROW) {
+                cb_push_back(CB_B, SH * PCN);
+            }
+        }
+#endif
     }
 };
 

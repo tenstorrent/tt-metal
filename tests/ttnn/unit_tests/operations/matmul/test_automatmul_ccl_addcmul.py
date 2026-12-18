@@ -135,6 +135,29 @@ def test_ag_split_addcmul_plans(mesh_device, device_params, axis, plan, brow):
 @pytest.mark.timeout(TIMEOUT)
 @pytest.mark.parametrize("path", ["fused", "split"])
 @pytest.mark.parametrize("brow", [True, False], ids=["brow", "bfull"])
+def test_ag_addcmul_streamed(mesh_device, device_params, axis, path, brow):
+    """S 8192 with a bf8_b weight: the whole block's a / b CBs do not fit, so the plan streams the operands in subblock
+    rows (AMM_TERN_SH; DESIGN.md 2.73) instead of splitting the call into chunks"""
+    n = ngroups(axis)[1]
+    S, K, Nn = 8192, 5120, 1280
+    torch.manual_seed(0)
+    Ws = [torch.randn(K, Nn) / math.sqrt(K) for _ in range(n)]
+    wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
+    Wr = {rank_of(axis, e): t.reshape(K, Nn) for e, t in enumerate(device_rounded(wt))}
+    x, xs = group_x(mesh_device, axis, S, K // n)
+    a, b, ar, br = _operands(mesh_device, axis, S, Nn, brow)
+    with forced(AG_PATH=path):
+        y = amm().all_gather_matmul(x, wt, cluster_axis=axis, addcmul_input_tensor1=a, addcmul_input_tensor2=b,
+                                    scalar=0.5)
+    check(y, lambda d: ar[d] + 0.5 * ag_ref(axis, xs, Wr, d) * br[d], 0.997, f"ag streamed {path} brow={brow}")
+
+
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("path", ["fused", "split"])
+@pytest.mark.parametrize("brow", [True, False], ids=["brow", "bfull"])
 def test_ag_addcmul_l1_width_out(mesh_device, device_params, axis, path, brow):
     """an L1 width-sharded output: the split path's L1S native 2D plan applies the addcmul (no ttnn.addcmul after)"""
     n = ngroups(axis)[1]
