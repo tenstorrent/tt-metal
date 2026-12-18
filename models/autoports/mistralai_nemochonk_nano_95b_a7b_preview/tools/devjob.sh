@@ -1,5 +1,8 @@
 #!/bin/bash
 # devjob.sh NAME TIMEOUT_S STALL_S -- CMD...
+# LANE env: all (default: the whole QB2, both cards), a (card A = chips 0,1), b (card B = chips 2,3), card (whichever
+# card is free first). Lanes a/b/card export TT_VISIBLE_DEVICES and NEMOCHONK_MESH=1x2 so a test opens only that card
+# (tt/common.open_mesh honours NEMOCHONK_MESH); two card jobs run at once, an "all" job waits for both cards.
 # Runs one device job at a time on the QB2 (global flock), with a timeout and a hang watchdog
 # (no new output for STALL_S seconds -> tt-triage dump, kill). After an unclean exit
 # (signal, timeout, stall, or TT_THROW/TT_FATAL in the log) resets the boards (tt-smi -r) and waits 60 s.
@@ -8,21 +11,37 @@
 set -u
 NAME=$1; TMO=$2; STALL=$3; shift 3; [ "${1:-}" = "--" ] && shift
 RUNDIR=/home/ttuser/bringup-nemochonk-claude/runs/nemochonk-claude
-LOCK=$RUNDIR/devjob.lock
+LOCKA=$RUNDIR/devjob.cardA.lock
+LOCKB=$RUNDIR/devjob.cardB.lock
+LANE=${LANE:-all}
 JOBLOG=${JOBLOG:-$RUNDIR/devjobs.log}
 LOGDIR=${LOGDIR:-$RUNDIR/joblogs}
 mkdir -p "$LOGDIR"
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 LOG=$LOGDIR/$NAME.$TS.log
 COMMIT=$(git -C /home/ttuser/bringup-nemochonk-claude/tt-metal rev-parse --short HEAD 2>/dev/null)
-exec 9>"$LOCK"
-echo "[devjob] waiting for device lock ($NAME)" >&2
-flock 9
+exec 8>"$LOCKA"; exec 9>"$LOCKB"
+echo "[devjob] waiting for device lock ($NAME, lane $LANE)" >&2
+case $LANE in
+  all) flock 8; flock 9; DEVS="0 1 2 3";;
+  a) flock 8; DEVS="0 1";;
+  b) flock 9; DEVS="2 3";;
+  card) while :; do
+          if flock -n 8; then LANE=a; DEVS="0 1"; break; fi
+          if flock -n 9; then LANE=b; DEVS="2 3"; break; fi
+          sleep 5
+        done;;
+  *) echo "bad LANE $LANE" >&2; exit 2;;
+esac
+NODES=$(for d in $DEVS; do echo /dev/tenstorrent/$d; done)
+if [ "$LANE" != all ]; then
+  export TT_VISIBLE_DEVICES=$(echo $DEVS | tr ' ' ','); export NEMOCHONK_MESH=1x2
+fi
 START=$(date -u +%FT%TZ)
-echo "[devjob] start $NAME at $START commit $COMMIT log $LOG" >&2
+echo "[devjob] start $NAME at $START commit $COMMIT lane $LANE log $LOG" >&2
 # never start on busy boards (someone else's process)
-if lsof /dev/tenstorrent/* >/dev/null 2>&1; then
-  echo "[devjob] boards busy:" >&2; lsof /dev/tenstorrent/* >&2
+if lsof $NODES >/dev/null 2>&1; then
+  echo "[devjob] boards busy:" >&2; lsof $NODES >&2
   echo "$NAME $COMMIT $START $(date -u +%FT%TZ) rc=BUSY $LOG" >> "$JOBLOG"; exit 75
 fi
 PYTHONUNBUFFERED=1 setsid bash -c "$(printf '%q ' "$@")" > "$LOG" 2>&1 &
@@ -52,13 +71,14 @@ UNCLEAN=0
 grep -q "TT_THROW\|TT_FATAL\|Segmentation fault\|core dumped" "$LOG" && UNCLEAN=1
 if [ "$UNCLEAN" = 1 ]; then
   # wait for our processes to release the boards
-  for i in $(seq 1 30); do lsof -u "$USER" /dev/tenstorrent/* >/dev/null 2>&1 || break; sleep 2; done
+  for i in $(seq 1 30); do lsof -u "$USER" $NODES >/dev/null 2>&1 || break; sleep 2; done
   if [ "$RC" != "0" ] || grep -q "TT_THROW\|TT_FATAL" "$LOG"; then
     echo "[devjob] unclean exit (rc=$RC): tt-smi -r, wait 60 s" | tee -a "$LOG" >&2
-    tt-smi -r >> "$LOG" 2>&1; sleep 60
+    if [ "$LANE" = all ]; then tt-smi -r >> "$LOG" 2>&1; else TT_VISIBLE_DEVICES=$TT_VISIBLE_DEVICES tt-smi -r >> "$LOG" 2>&1; fi
+    sleep 60
   fi
 fi
 END=$(date -u +%FT%TZ)
-echo "$NAME $COMMIT $START $END rc=$RC $LOG" >> "$JOBLOG"
+echo "$NAME $COMMIT $START $END rc=$RC lane=$LANE $LOG" >> "$JOBLOG"
 echo "[devjob] end $NAME rc=$RC" >&2
 [ "$RC" = "0" ] && exit 0 || exit 1

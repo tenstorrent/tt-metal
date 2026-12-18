@@ -19,11 +19,14 @@ def fabric_router_config(payload_bytes=8192):
 
 def open_mesh(trace_region_size=400_000_000, l1_small_size=0, worker_l1_size=None):
     """Open the 1x4 mesh with a 1D ring fabric (QB2 supports a ring over its 4 chips)."""
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING, router_config=fabric_router_config())
+    ring = os.environ.get("NEMOCHONK_MESH", "1x4") == "1x4"
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D,
+                           router_config=fabric_router_config())
     kw = dict(trace_region_size=trace_region_size, l1_small_size=l1_small_size)
     if worker_l1_size is not None:
         kw["worker_l1_size"] = worker_l1_size
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(*MESH_SHAPE), **kw)
+    shape = tuple(int(v) for v in os.environ.get("NEMOCHONK_MESH", "1x4").split("x"))
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(*shape), **kw)
     return mesh
 
 
