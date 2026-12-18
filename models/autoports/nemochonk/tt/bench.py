@@ -62,6 +62,9 @@ def run(mesh, args):
             if args.dsa_pull is not None:
                 assert batch == 1
                 layer.stage.pull_exchange = args.dsa_pull
+            if args.projection_vc is not None:
+                assert batch == 1
+                layer.stage.projection_vc = args.projection_vc
             if args.dsa_projection is not None:
                 assert batch == 1
                 layer.stage.single_projection = args.dsa_projection
@@ -386,6 +389,7 @@ def main():
     p.add_argument(
         "--dsa-pull", action=argparse.BooleanOptionalAction, help="B1 probability reads and six projection buffers"
     )
+    p.add_argument("--projection-vc", type=int, choices=range(13), help="B1 DSA projection VC override")
     p.add_argument("--dsa-projection", type=int, choices=(0, 1, 2, 3), help="B1 DSA projection schedule override")
     p.add_argument("--schedule", type=int, choices=(0, 1, 2), help="Batched DSA projection schedule override")
     p.add_argument(

@@ -10,6 +10,25 @@ from ..dense import coords
 TT = Path(__file__).resolve().parents[1]
 
 
+def channel(mode, bank, slot, current):
+    # Hold physical placement, weight order and credits fixed. The output
+    # projection starts only after all three W1 readers on a bank retire.
+    assert 0 <= mode <= 12 and 0 <= current < 4
+    if mode < 4:
+        return (current + mode) % 4
+    if mode < 8:
+        return mode - 4
+    if mode == 8:
+        return bank % 4
+    if mode == 9:
+        return slot
+    if mode == 10:
+        return (bank + slot) % 4
+    if mode == 11:
+        return (bank - slot) % 4
+    return (slot + 2 * (bank // 4)) % 4
+
+
 def configure(layer, reader, writer, compute, cbs, sems, fragment):
     stage = layer.stage
     profile = stage.index_timing
@@ -42,6 +61,7 @@ def configure(layer, reader, writer, compute, cbs, sems, fragment):
             kernel.defines = [*kernel.defines, flag]
     depth = reader.compile_time_args[5]
     for core, bank, slot, vc in layer.assignments:
+        vc = channel(stage.projection_vc, bank, slot, vc)
         idx = bank * 3 + slot
         cols = {21: 1, 23: 2}.get(idx, 3)
         active[core.x][core.y] = [0, cols, 1]

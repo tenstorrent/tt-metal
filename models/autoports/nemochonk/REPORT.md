@@ -1,4 +1,4 @@
-Current item: Check full 4096-row layer under skew, two-phase weights and overlapping normalization | Started 2026-12-18T18:31:46Z | Next: Size gains on the long prompt and update defaults | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Reduce single-user DSA projection skew across 24 readers | Started 2026-12-18T18:33:33Z | Next: Measure isolated QKV channels and the full sampled trace | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1728,3 +1728,9 @@ Guard GPQA198 against preemption stalls with a 1800 s read timeout. No change to
 18:31 UTC. f5bfdc0059f all 171 CPU tests and 7 SWE image tests passed. The staggered lane can run hundreds of groups while the rank with the latest W2 scatter varies. Use vector clocks to check wraparound hazards and the distinct normalization counters for every valid ordering, estimate 0.10 h.
 
 18:32 UTC. reference/check_tail.py verified 163712 ordered read and overwrite pairs across 13 lane lengths and 141312 ordered notifications (2048/4096, 32/64 release rows). Negative test catches three slots at lead four. Time 0.012 h. These are protocol checks, with device checks still required. 1797618499 shared tile path, eight exact layers at 811008, 28.55 µs/query. Does not beat the striped tail.
+
+### B1 attention input projection
+
+18:33 UTC. Job 1797610940: at 32768 with four pending reads, W1 last raw projection 45.16 µs vs median 29.33 and last normalized 33.16. The densest bank streams 9 × 96 × 2048 bytes or 27.65 µs at peak. Closing the raw projection gap to the next group could save 12 µs × 8 layers ≈96 µs/step. Earlier release in 1797602518 moved 136.08 to 142.10 µs, so instead test addressing the slow reader itself via DRAM VC and reader placement. Estimate 0.13 h to identify the critical workers and test VC offsets, 0.08 h to compare a second layer and sampled step. Measure transition through attention and TP output too, since dedicated read state persists.
+
+18:34 UTC. Implemented 13 VC choices with 1248 host checks, 0.018 h. Each trial retains a leading unmodified control with mandatory KV checks, identical updates and residuals across schedules. Log per-reader W1 and W2 completion across all four chips. 1797618662 four GDP variants exact at 4021.87/4039.88/4042.38/4002.99 µs T4096, 19 µs at best, within typical variance.

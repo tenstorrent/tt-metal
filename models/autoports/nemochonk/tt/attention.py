@@ -30,6 +30,7 @@ class Attention:
     index_mode = None
     index_timing = None
     single_projection = None
+    projection_vc = 0
     single_depth = 4
     single_credits = 0
     histogram = 0

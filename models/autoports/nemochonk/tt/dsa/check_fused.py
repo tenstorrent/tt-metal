@@ -22,6 +22,7 @@ from ..page_order import LAYOUTS, index_pages
 from ..probe import traced_us
 from . import cache as kv_format
 from .check import cache_rows, extend, pack_cache, projections, unpack_rows
+from .projection import channel
 
 
 def checked_rows(host, expected, touched, packed):
@@ -135,7 +136,7 @@ def run(mesh, args, order=None):
                 expected_rows = [cache_rows(poisoned[0]), poisoned[1]]
             else:
                 expected_rows = poisoned
-        for mode, tiled, schedule, projection, queue, histogram, probability, network, prefetch, burst in product(
+        for mode, tiled, schedule, projection, queue, histogram, probability, network, prefetch, burst, pv in product(
             args.modes,
             indices,
             args.schedules,
@@ -146,7 +147,16 @@ def run(mesh, args, order=None):
             args.key_networks,
             args.ahead_pages if args.batch == 1 else args.prefetch_keys,
             args.key_bursts,
+            args.projection_vc,
         ):
+            layer.stage.projection_vc = pv
+            if any(args.projection_vc):
+                print(
+                    "projection VC",
+                    pv,
+                    [(c.x, c.y, channel(pv, b, r, vc)) for c, b, r, vc in layer.assignments],
+                    flush=True,
+                )
             layer.stage.key_burst = burst
             print("key burst KiB", burst, flush=True)
             layer.stage.prefetch_keys = prefetch
@@ -230,6 +240,11 @@ def run(mesh, args, order=None):
                     intervals = marks[:, region, :11].diff(dim=2) % (1 << 32)
                     show(f"{label} projection us: 2x(wait, norm, gather, matmul, output)", intervals)
                     show(f"{label} time to W1 and W2 completion", intervals.cumsum(dim=2)[:, :, [4, 9]])
+                if any(args.projection_vc):
+                    intervals = marks[:, 64:88, :11].diff(dim=2) % (1 << 32)
+                    totals = intervals.cumsum(dim=2)[:, :, [4, 9]].float() / 1350
+                    print("projection W1 us rank and reader", totals[:, :, 0].round().int().tolist())
+                    print("projection W2 us rank and reader", totals[:, :, 1].round().int().tolist())
             assert check("normalized", x, gold["attention_input"][row])
             if p < len(q):
                 assert check("update", update, gold["attention_output"][row[:active]])
@@ -318,6 +333,7 @@ def main():
     )
     parser.add_argument("--batch", type=int, choices=(1, 2, 4, 8, 16), default=1)
     parser.add_argument("--schedules", nargs="+", type=int, choices=(0, 1, 2), default=[Attention.batch_mode])
+    parser.add_argument("--projection-vc", nargs="+", type=int, choices=range(13), default=[0])
     parser.add_argument("--dsa-projection", nargs="+", type=int, choices=(0, 1, 2, 3))
     parser.add_argument(
         "--weight-queues",
@@ -341,6 +357,14 @@ def main():
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
+    if any(args.projection_vc) and (
+        args.batch != 1
+        or args.dsa_projection != [2]
+        or args.projection_vc[0]
+        or not args.profile
+        or not (args.check_cache or args.check_packed_cache)
+    ):
+        parser.error("Use --projection-vc 0 N with --dsa-projection 2 --profile and KV checks for B1")
     if args.key_bursts != [1] and (
         args.key_bursts[0] != 1 or args.batch != 1 or not (args.check_cache or args.check_packed_cache)
     ):
