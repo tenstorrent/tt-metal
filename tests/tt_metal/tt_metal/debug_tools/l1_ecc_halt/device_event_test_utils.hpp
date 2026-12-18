@@ -25,11 +25,9 @@ inline bool arc_handles_pmm(ChipId chip) {
     if (!cluster.get_cluster_desc()->get_noc_translation_table_en().at(chip)) {
         return false;
     }
-    return cluster.get_driver()
-        ->get_tt_device(chip)
-        ->get_firmware_info_provider()
-        ->is_capability_enabled(tt::umd::FirmwareCapability::DEVICE_EVENTS)
-        .value_or(false);
+    auto* firmware = cluster.get_driver()->get_tt_device(chip)->get_firmware_info_provider();
+    return firmware != nullptr &&
+           firmware->is_capability_enabled(tt::umd::FirmwareCapability::DEVICE_EVENTS).value_or(false);
 }
 
 // A reader of chip's device events, or null when KMD does not deliver the events ARC firmware publishes. A reader sees
