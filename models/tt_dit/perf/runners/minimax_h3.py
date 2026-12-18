@@ -17,6 +17,8 @@ accuracy_mode keys (tt side), each passed to `MiniMaxH3Pipeline.create_pipeline`
   "bfloat8_b"; lossy below bf16).
 - `ff1_output_dtype`: the DiT feed-forward's ff1 -> ff2 intermediate dtype, a ttnn name (lossy below bf16).
 - `dit_math_fidelity`: those four matmuls' fidelity, a MathFidelity name ("HiFi2", "LoFi"; lossy below HiFi2).
+- `dit_sdpa_fidelity`: the blocks' ring SDPA QK^T / softmax @ V fidelity, a MathFidelity name (lossy below HiFi2).
+- `dit_sdpa_exp_approx`: true / false, the blocks' ring SDPA approximate exp (lossy).
 - `dit_fsdp`: true / false, the DiT weights sharded on the SP axis and gathered per layer (default: the preset's).
 """
 
@@ -35,6 +37,8 @@ TASKS = ("t2va",)
 DTYPE_KEYS = ("dit_weight_dtype", "ff1_output_dtype")
 DTYPE_NAMES = ("bfloat16", "bfloat8_b", "bfloat4_b")
 FIDELITY_NAMES = ("LoFi", "HiFi2", "HiFi3", "HiFi4")
+FIDELITY_KEYS = ("dit_math_fidelity", "dit_sdpa_fidelity")
+BOOL_KEYS = ("dit_fsdp", "dit_sdpa_exp_approx")
 
 
 def _pipeline_kwargs(accuracy_mode: dict[str, Any]) -> dict[str, Any]:
@@ -42,10 +46,12 @@ def _pipeline_kwargs(accuracy_mode: dict[str, Any]) -> dict[str, Any]:
     import ttnn
 
     kwargs = {key: getattr(ttnn, accuracy_mode[key]) for key in DTYPE_KEYS if key in accuracy_mode}
-    if "dit_math_fidelity" in accuracy_mode:
-        kwargs["dit_math_fidelity"] = getattr(ttnn.MathFidelity, accuracy_mode["dit_math_fidelity"])
-    if "dit_fsdp" in accuracy_mode:
-        kwargs["dit_fsdp"] = accuracy_mode["dit_fsdp"]
+    for key in FIDELITY_KEYS:
+        if key in accuracy_mode:
+            kwargs[key] = getattr(ttnn.MathFidelity, accuracy_mode[key])
+    for key in BOOL_KEYS:
+        if key in accuracy_mode:
+            kwargs[key] = accuracy_mode[key]
     return kwargs
 
 # Device parameters per machine, as `tests/models/minimax_h3/common.py` opens each mesh. The pipeline takes
@@ -84,7 +90,7 @@ class MiniMaxH3PipelineRunner(Runner):
     INPUT_KEYS = frozenset(
         {"task", "prompt", "prompts", "seeds", "width", "height", "num_frames", "num_inference_steps"}
     )
-    TT_ACCURACY_KEYS = frozenset({*DTYPE_KEYS, "dit_math_fidelity", "dit_fsdp"})
+    TT_ACCURACY_KEYS = frozenset({*DTYPE_KEYS, *FIDELITY_KEYS, *BOOL_KEYS})
 
     def validate(self) -> None:
         super().validate()
@@ -93,10 +99,12 @@ class MiniMaxH3PipelineRunner(Runner):
         for key in DTYPE_KEYS:
             if key in mode and mode[key] not in DTYPE_NAMES:
                 raise SpecError(f"{where}: accuracy_mode.{key} must be one of {list(DTYPE_NAMES)}")
-        if "dit_math_fidelity" in mode and mode["dit_math_fidelity"] not in FIDELITY_NAMES:
-            raise SpecError(f"{where}: accuracy_mode.dit_math_fidelity must be one of {list(FIDELITY_NAMES)}")
-        if "dit_fsdp" in mode and not isinstance(mode["dit_fsdp"], bool):
-            raise SpecError(f"{where}: accuracy_mode.dit_fsdp must be true or false")
+        for key in FIDELITY_KEYS:
+            if key in mode and mode[key] not in FIDELITY_NAMES:
+                raise SpecError(f"{where}: accuracy_mode.{key} must be one of {list(FIDELITY_NAMES)}")
+        for key in BOOL_KEYS:
+            if key in mode and not isinstance(mode[key], bool):
+                raise SpecError(f"{where}: accuracy_mode.{key} must be true or false")
         inputs = self.spec.input_spec
         for key in ("task", "seeds", "width", "height", "num_frames", "num_inference_steps"):
             if key not in inputs:
@@ -193,6 +201,8 @@ class MiniMaxH3PipelineRunner(Runner):
                 "ff1_output_dtype": getattr(pipeline.ff1_output_dtype, "name", pipeline.ff1_output_dtype),
                 "dit_weight_dtype": getattr(pipeline.dit_weight_dtype, "name", pipeline.dit_weight_dtype),
                 "dit_math_fidelity": getattr(pipeline.dit_math_fidelity, "name", pipeline.dit_math_fidelity),
+                "dit_sdpa_fidelity": getattr(pipeline.dit_sdpa_fidelity, "name", pipeline.dit_sdpa_fidelity),
+                "dit_sdpa_exp_approx": pipeline.dit_sdpa_exp_approx,
                 "low_precision": pipeline.low_precision,
             }
         return out
