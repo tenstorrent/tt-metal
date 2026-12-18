@@ -23,12 +23,14 @@ def compare(name, actual, expected, limit):
     assert error < limit, (name, error)
 
 
-def check(mesh, ckpt, gold, index, capacity, links, mode):
+def check(mesh, ckpt, gold, index, capacity, links, mode, *, depth=0, record=False):
     assert 32 <= capacity <= 256
     rt = Runtime(mesh, sampler=False)
     exchange = Exchange(mesh, links=links).reserve(capacity)
     layer = Mixer(mesh, ckpt, index)
     pair = ProjectionPair(layer, mode=mode)
+    pair.short_w1_depth = depth
+    snapshots = []
     ports = 4
     layer.stage.reset(torch.full((ports, 24, 3, 704), 0.25), torch.full((ports, 24, 128, 64), -0.125))
     cache = (layer.stage.history, layer.stage.state)
@@ -38,17 +40,20 @@ def check(mesh, ckpt, gold, index, capacity, links, mode):
     sizes = sorted({32, capacity})
     ops = {}
     for n in sizes:
-        op, _, _ = pair.bind_wide(exchange, res, out, n, metadata=meta, cache=cache)
+        op, _, update = pair.bind_wide(exchange, res, out, n, metadata=meta, cache=cache)
         op()
-        ops[n] = op
+        ops[n] = op, update
     rt.sync()
     traces = {}
 
     def slots():
-        return [
-            torch.stack([ttnn.to_torch(t).float().view(ports, -1) for t in ttnn.get_device_tensors(buf)], dim=1)
-            for buf in cache
-        ]
+        values = []
+        for buf in cache:
+            raw = torch.stack([ttnn.to_torch(t).view(ports, -1) for t in ttnn.get_device_tensors(buf)], dim=1)
+            if record:
+                snapshots.append(raw.view(torch.uint8))
+            values.append(raw.float())
+        return values
 
     def w(key):
         return ckpt(f"layers.{index}.attention." + key)
@@ -67,7 +72,7 @@ def check(mesh, ckpt, gold, index, capacity, links, mode):
         (capacity, 2, 7, 1),
     ]
     try:
-        for n, op in ops.items():
+        for n, (op, _) in ops.items():
             traces[n] = rt.capture(op)
         for n, lane, start, count in sequence:
             print("capacity", n, "lane", lane, "start", start, "count", count, flush=True)
@@ -90,12 +95,19 @@ def check(mesh, ckpt, gold, index, capacity, links, mode):
                 compare("history", after[0][lane].flatten(), h.flatten(), 0.02)
                 compare("state", after[1][lane].flatten(), state_tiles(s).flatten(), 0.03)
                 expected = gold["post_attention"][start : start + count]
+                if record:
+                    for t in ttnn.get_device_tensors(ops[n][1]):
+                        snapshots.append(ttnn.to_torch(t)[:count].contiguous().view(torch.uint8).clone())
                 for t in ttnn.get_device_tensors(out):
-                    compare("output", ttnn.to_torch(t).float().reshape(capacity, 3, 3072)[:count], expected, 0.025)
+                    actual = ttnn.to_torch(t).reshape(capacity, 3, 3072)[:count]
+                    if record:
+                        snapshots.append(actual.contiguous().view(torch.uint8).clone())
+                    compare("output", actual.float(), expected, 0.025)
             print("OK", flush=True)
     finally:
         for trace in traces.values():
             rt.release(trace)
+    return snapshots
 
 
 def main():
@@ -105,6 +117,9 @@ def main():
     parser.add_argument("--links", type=int, default=1)
     parser.add_argument("--mode", type=int, default=0)
     args = parser.parse_args()
+    depth = ProjectionPair.short_w1_depth
+    if depth and args.capacity != 128:
+        parser.error("Short W1 comparison requires --capacity 128")
     torch.set_num_threads(2)
     ckpt = Checkpoint(snapshot_path())
     goldens = Path(os.environ["TT_METAL_HOME"]) / "models/autoports/nemochonk/reference/_local/short"
@@ -114,7 +129,14 @@ def main():
         for i in args.layers:
             print("GDP mixer", i, flush=True)
             gold = torch.load(goldens / f"layer_{i:02d}.pt", mmap=True, weights_only=True)
-            check(mesh, ckpt, gold, i, args.capacity, args.links, args.mode)
+            run = (mesh, ckpt, gold, i, args.capacity, args.links, args.mode)
+            reference = check(*run, record=bool(depth))
+            if depth:
+                trial = check(*run, depth=depth, record=True)
+                assert len(reference) == len(trial)
+                for step, (a, b) in enumerate(zip(reference, trial)):
+                    assert torch.equal(a, b), ("short W1 byte mismatch", i, depth, step)
+                print("T128 history, state and live update/output bytes match depth 0", i, depth, flush=True)
     finally:
         ttnn.close_mesh_device(mesh)
 

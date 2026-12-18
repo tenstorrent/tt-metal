@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
 
-// Fetch all local output columns over a K slice, in the decode tensor's
-// column-major layout. The 10-slot ring holds two slices.
+// Stream W1 from the decode tensor's column-major layout. Each ring
+// slot holds one contiguous K chunk for one output column.
 template <bool protect>
 void stream() {
     constexpr uint32_t dk = get_compile_time_arg_val(1), up = get_compile_time_arg_val(2);
     constexpr uint32_t down = get_compile_time_arg_val(3), chunk = get_compile_time_arg_val(6);
-#ifdef NEMO_MIXED_W1
+#ifdef NEMO_SHORT_W1
+    constexpr uint32_t depth = NEMO_SHORT_W1;
+    static_assert(up == 4 && depth >= 3 && depth <= 15);
+#elif defined(NEMO_MIXED_W1)
     // Three slots per stream keep two reads outstanding and one
     // complete K chunk available to UNPACK on either worker type.
     constexpr uint32_t depth = 3;
@@ -17,7 +20,7 @@ void stream() {
     constexpr uint32_t depth = protect && NEMO_GDP_K_BLOCK == 4 ? 4 : 2 * up;
 #endif
     constexpr uint32_t cb = protect ? 19 : 1;
-#if defined(NEMO_CACHE_X)
+#if defined(NEMO_CACHE_X) || defined(NEMO_SHORT_W1)
     static_assert(chunk == 12 && (up == 4 || up == 5));
 #else
     static_assert(chunk == 12 && up == 5);
@@ -86,6 +89,10 @@ void stream() {
 #endif
                 uint32_t address;
 #ifdef NEMO_ORDERED_K
+#ifdef NEMO_SHORT_W1
+                // Keep four output columns live across every activation slice.
+                const uint32_t column = c, group = k / chunk;
+#else
                 constexpr uint32_t steps = 96 / chunk;
                 const uint32_t i = k / chunk * up + c;
 #ifdef NEMO_PAIR_X
@@ -95,6 +102,7 @@ void stream() {
                 const uint32_t group = i < 4 * steps ? i / 2 % steps : i - 4 * steps;
 #else
                 const uint32_t column = i / steps, group = i % steps;
+#endif
 #endif
                 if constexpr (up == 4) {
 #ifdef NEMO_MIXED_W1

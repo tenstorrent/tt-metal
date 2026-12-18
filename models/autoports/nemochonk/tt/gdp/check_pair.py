@@ -33,40 +33,40 @@ def report(tape, n, rows, helper_down):
     for rank, tensor in enumerate(ttnn.get_device_tensors(tape)):
         raw = ttnn.to_torch(tensor).long()
         us = ((raw - raw[0, 0] + 2**31) % 2**32 - 2**31).double() / 1350
-        p = us[:n].clone()
+        up = us[:n]
+        down = us[96:128] if helper_down else up
         if helper_down:
-            p[:, 7:] = us[96 : 96 + n, 7:]
-            print("overlap between up and down us", round(float(p[:, 5].max() - p[:, 7].max()), 2))
+            print("last W1 end minus last W2 start us", round(float(up[:, 5].max() - down[:, 7].max()), 2))
         w = us[48 : 48 + min(32, rows)]
         end = torch.stack(
             (
                 w[:, 0].min(),
-                p[:, 1].max(),
-                p[:, 5].max(),
-                torch.maximum(p[:, 5].max(), p[:, 7].max()),
-                p[:, 11].max(),
+                up[:, 1].max(),
+                up[:, 5].max(),
+                torch.maximum(up[:, 5].max(), down[:, 7].max()),
+                down[:, 11].max(),
                 w[:, 2].max(),
                 w[:, 3].max(),
             )
         )
         print(
-            f"rank {rank} critical intervals us [input,up,GDP,down,TP,output]",
+            f"rank {rank} intervals us [first entry,W1,wait for W2,W2 incl. scan tail,TP,output]",
             (end.diff() * 100).round().div(100).tolist(),
         )
         clear = us[88:94, : min(16, (rows + 7) // 8)].amax(0)
-        gaps = torch.cat([clear[:1] - p[:, 4].max(), clear.diff()])
-        print("scan completion gaps after first up panel us", gaps.mul(10).round().div(10).tolist())
-        for tag, offset in (("up", 1), ("down", 7)):
+        gaps = torch.cat([clear[:1] - up[:, 4].max(), clear.diff()])
+        print("scan completion gaps after first W1 writes us", gaps.mul(10).round().div(10).tolist())
+        for tag, p, offset in (("W1", up, 1), ("W2", down, 7)):
             panel = p[:, offset + 1 : offset + 4] - p[:, offset : offset + 3]
             print(
                 tag,
-                "first panel [input,first column,rest] us median/max",
+                "first panel [input issued,wait for first packed stripe,remaining writes] us median/max",
                 (panel.median(0).values * 100).round().div(100).tolist(),
                 (panel.amax(0) * 100).round().div(100).tolist(),
             )
 
 
-def check(layer, gold, w, start, rows, timing, exchange, lane, mode, profile):
+def check(layer, gold, w, start, rows, timing, exchange, lane, mode, profile, short_depth=0):
     mesh = layer.mesh_device
     print("GDP prefill start", start, "rows", rows, flush=True)
     inputs = gold["attention_input"]
@@ -93,6 +93,7 @@ def check(layer, gold, w, start, rows, timing, exchange, lane, mode, profile):
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
     pair = ProjectionPair(layer, mode=mode, profile=tape)
+    pair.short_w1_depth = short_depth
     if exchange is None:
         x = upload(mesh, inputs[start : start + rows])
         op, projected, mixed, partial = pair.bind(x, rows, start=start, lane=lane)
@@ -132,7 +133,10 @@ def check(layer, gold, w, start, rows, timing, exchange, lane, mode, profile):
         us = traced_us(mesh, op, group=2)
         print(f"prefill pair {rows} rows {us:.3f} us, {us/rows:.3f} us/token")
     if profile:
-        report(tape, len(pair.workers), rows, 64 < rows <= 512 and mode & 8184 == 8184)
+        layout, _ = pair.up_plan(rows)
+        n = len(layout.assignments) if layout else len(pair.workers)
+        helper_down = rows > 64 and (rows <= 512 or mode & 65536) and not mode & 4 and mode & 8184 == 8184
+        report(tape, n, rows, helper_down)
     return good
 
 
@@ -147,7 +151,16 @@ def main():
     parser.add_argument("--links", type=int, default=1)
     parser.add_argument("--mode", nargs="+", type=int, default=[0])
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument(
+        "--short-w1-depths",
+        type=int,
+        nargs="+",
+        choices=ProjectionPair.short_w1_choices,
+        default=[ProjectionPair.short_w1_depth],
+    )
     args = parser.parse_args()
+    if any(args.short_w1_depths) and (not args.wide or args.rows != [128]):
+        parser.error("Short W1 sweeps require --wide --rows 128")
     torch.set_num_threads(2)
     ckpt = Checkpoint(snapshot_path())
     goldens = Path(os.environ["TT_METAL_HOME"]) / "models/autoports/nemochonk/reference/_local/short"
@@ -165,8 +178,10 @@ def main():
 
             for rows in args.rows:
                 for mode in args.mode:
-                    print("projection mode", mode, flush=True)
-                    assert check(layer, gold, w, args.start, rows, args.timing, exchange, args.lane, mode, args.profile)
+                    case = layer, gold, w, args.start, rows, args.timing, exchange, args.lane, mode, args.profile
+                    for depth in args.short_w1_depths:
+                        print("projection mode", mode, "short W1 depth", depth, flush=True)
+                        assert check(*case, short_depth=depth)
     finally:
         ttnn.close_mesh_device(mesh)
 

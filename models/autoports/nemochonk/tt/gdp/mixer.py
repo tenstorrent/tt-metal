@@ -149,6 +149,8 @@ class ProjectionPair:
     """Bind one GDP or DSA projection pair to buffers holding contiguous prompt rows."""
 
     dsa_mode = 3
+    short_w1_depth = 0
+    short_w1_choices = (0, 4, 8, 12)
 
     def __init__(self, decode, stage=None, groups=8, mode=0, profile=None):
         self.profile = profile
@@ -183,6 +185,24 @@ class ProjectionPair:
                     active += active % 2
                 self.up_layout._keep(lambda b, r: readers * b + r < active)
 
+    def up_plan(self, rows):
+        """W1 layout and optional weight ring depth for a wide GDP launch."""
+        if rows != 128 or not self.short_w1_depth:
+            return self.up_layout if rows >= 512 else None, 0
+        if self.short_w1_depth not in self.short_w1_choices:
+            raise ValueError(f"Unsupported short W1 depth {self.short_w1_depth}")
+        # Four columns per reader, ordered K, helper W2, byte credits,
+        # and a direct destination on the preparation workers.
+        if (
+            self.up_layout is None
+            or len(self.up_layout.assignments) != 38
+            or self.mode & 8184 != 8184
+            or self.mode & 4
+            or not self.mode & (1 << 43)
+        ):
+            raise ValueError("Short W1 requires 38 ordered readers, panel helpers and direct GDP input")
+        return self.up_layout, self.short_w1_depth
+
     def fragment(
         self,
         x,
@@ -201,6 +221,7 @@ class ProjectionPair:
         norm_helpers=None,
         strips=None,
         up_layout=None,
+        short_depth=0,
     ):
         pair = self.decode
         m = 4 if tiled is not None else 1 if rows <= 32 else 2
@@ -227,7 +248,9 @@ class ProjectionPair:
         shadow = ordered and pair.shadow_v and stop == 1
         dedicated = ordered and (not pair.bfp8 or shadow) and stop == 1
         cached = dedicated and rows >= 512 and bool(self.mode & 262144)
-        assert up_layout is None or cached
+        assert up_layout is None or cached or short_depth
+        if short_depth:
+            assert rows == 128 and dedicated and not cached and up_cols == 4 and sync.direct_groups
         paired = bool(cached and self.mode & 1048576)
         share = (self.mode >> 27) & 3 if sync.streaming and paired else 0
         rotate = bool(share and self.mode & 536870912 and math.ceil(rows / 128) <= len(layout.assignments))
@@ -273,14 +296,15 @@ class ProjectionPair:
             cbs = [cb(grid, [i], n, BF16) for i, n in [(15, 24), (17, 6), (19, 36)]]
         elif dedicated:
             # The helper cores own all of the down-projection storage.
+            depth = short_depth or (3 if shadow else 4)
             cbs = [
                 *(
-                    [layout._cb(1, ttnn.bfloat8_b, 1088, 3 * chunk), cb(grid, [19], 3 * chunk, BF16)]
+                    [layout._cb(1, ttnn.bfloat8_b, 1088, depth * chunk), cb(grid, [19], depth * chunk, BF16)]
                     if shadow
-                    else [cb(grid, [1], 4 * chunk, BF16)]
+                    else [cb(grid, [1], depth * chunk, BF16)]
                 ),
-                cb(grid, [2], 2 * block_m * chunk if cached else 2 * 96, BF16),
-                cb(grid, [16], block_m * up_cols, BF16),
+                cb(grid, [2], 2 * block_m * chunk if cached or short_depth else 2 * 96, BF16),
+                cb(grid, [16], block_m * up_cols * (2 if short_depth else 1), BF16),
             ]
             if cached:
                 # First 12 K tiles of the 48-tile cache use local CB52.
@@ -438,7 +462,9 @@ class ProjectionPair:
                 + ([("NEMO_GDP_EDGES", "1")] if "entry" in sync.peers and name in ("io", "dsa_io") else [])
                 + ([("NEMO_L1_GATE", "1")] if local_gate else [])
                 + ([("NEMO_L1_X", "1")] if helpers else [])
-                + ([("NEMO_ORDERED_K", "1")] if ordered else [])
+                # Short W1 reuses the sliced activation reader in io.cpp.
+                + ([("NEMO_ORDERED_K", "1")] if ordered and not (short_depth and name == "io") else [])
+                + ([("NEMO_SHORT_W1", str(short_depth))] if short_depth and name == "block_read" else [])
                 + ([("NEMO_CACHE_X", "1")] if cached else [])
                 + (
                     [("NEMO_PANEL_DETAIL", str(rows // 128))]
@@ -477,7 +503,7 @@ class ProjectionPair:
                 )
                 + (
                     [("NEMO_DIRECT_W1", str(sync.direct_groups))]
-                    if name == "io" and cached and sync.direct_groups
+                    if name == "io" and (cached or short_depth) and sync.direct_groups
                     else []
                 )
                 + ([("NEMO_DIRECT_CACHE", "1")] if name == "io" and cache_xy and sync.direct_groups else [])
@@ -527,6 +553,7 @@ class ProjectionPair:
             cbs[1:2] = wcbs
         else:
             reader = kernel("read", ttnn.ReaderConfigDescriptor(), rt)
+        compute = "dsa_compute" if fast_dsa else "ordered" if ordered else "block_compute" if blocked else "compute"
         kernels = [
             reader,
             kernel(
@@ -536,7 +563,7 @@ class ProjectionPair:
                 ttnn.TensorAccessorArgs(x).get_compile_time_args(),
             ),
             kernel(
-                "dsa_compute" if fast_dsa else "ordered" if ordered else "block_compute" if blocked else "compute",
+                "short" if short_depth else compute,
                 (
                     prefill_op.compute_config([18])
                     if blocked and not ordered
@@ -544,7 +571,7 @@ class ProjectionPair:
                         math_fidelity=ttnn.MathFidelity.HiFi4,
                         fp32_dest_acc_en=True,
                         math_approx_mode=False,
-                        dst_full_sync_en=paired,
+                        dst_full_sync_en=paired or bool(short_depth),
                     )
                 ),
                 ct,
@@ -752,7 +779,7 @@ class ProjectionPair:
             tiled = None
             helpers = None
             helper_outputs = None
-            up_layout = self.up_layout if wide is not None and rows >= 512 else None
+            up_layout, short_depth = self.up_plan(rows) if wide is not None else (None, 0)
             up_workers = self.workers
             if up_layout:
                 grid = up_layout.cores
@@ -835,7 +862,7 @@ class ProjectionPair:
                 down_workers=helper_outputs,
                 batch_gate=local_gate is not None and panels and bool(self.mode & 16384),
                 round_sources=bool(self.mode & 67108864),
-                direct=direct,
+                direct=direct or bool(short_depth),
                 cache_weights=streaming and bool(self.mode & 2147483648),
                 overlap_prepare=bool(self.mode & (1 << 32)),
                 reuse_tail=bool(self.mode & (1 << 33)),
@@ -844,7 +871,7 @@ class ProjectionPair:
                 half_decay=direct and bool(self.mode & (1 << 62)),
                 grouped_state=bool(self.mode & (1 << 40)),
                 column_norm=bool(self.mode & (1 << 41)),
-                pipeline_scan=streaming and bool(self.mode & (1 << 44)),
+                pipeline_scan=(streaming or bool(short_depth)) and bool(self.mode & (1 << 44)),
                 packed_gdp=packed_gdp,
                 lane=lane,
                 start=start,
@@ -870,6 +897,7 @@ class ProjectionPair:
                     local_gate=local_gate,
                     row_offset=row_offset,
                     up_layout=up_layout,
+                    short_depth=short_depth,
                 ),
             ]
             if helper_outputs:

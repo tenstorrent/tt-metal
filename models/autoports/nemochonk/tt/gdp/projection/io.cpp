@@ -521,10 +521,9 @@ void kernel_main() {
 #ifdef NEMO_PAIR_PUBLISH
             static_assert(first == 0 && stop == 1 && NEMO_GDP_K_BLOCK == 4);
             cb_wait_front(stripe, m * cols);
-#ifndef NEMO_DIRECT_W1
             const uint32_t line_stride = 32 * bytes;
-#endif
 #else
+            // Pop each tile row separately, so the read pointer advances.
             constexpr uint32_t line_stride = 0;
 #endif
             for (uint32_t i = 0; i < m; ++i) {
@@ -545,7 +544,7 @@ void kernel_main() {
                     const uint32_t slot = row / 8;
                     const uint32_t receiver = sync + 4 + slot % NEMO_DIRECT_W1 * 6 + page;
                     const uint32_t dst = get_write_ptr(52) + w1_offset(slot);
-                    const uint32_t src = get_read_ptr(stripe) + (i * 32 + j) * bytes;
+                    const uint32_t src = get_read_ptr(stripe) + i * line_stride + j * bytes;
 #ifdef NEMO_W1_PACKETS
                     static_assert(up == 4);
                     // Seven 8x256 B stripes cover one 1568 B head. The two

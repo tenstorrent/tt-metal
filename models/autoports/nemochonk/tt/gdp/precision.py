@@ -8,6 +8,7 @@ import sys
 from ..mixer import GDP
 from ..model import Model
 from ..terminal.plan import PRECISIONS
+from .mixer import ProjectionPair
 
 
 def main():
@@ -20,6 +21,13 @@ def main():
         "--pace-output", action="store_true", help="Delay B1 GDP W2 reads until the protected W1 reader finishes"
     )
     parser.add_argument("--head", choices=PRECISIONS, default=Model.head_precision)
+    parser.add_argument(
+        "--short-w1-depth",
+        type=int,
+        choices=ProjectionPair.short_w1_choices,
+        default=ProjectionPair.short_w1_depth,
+        help="weight ring depth for the wide 128-row GDP projection trial (0 disables)",
+    )
     parser.add_argument(
         "--short-compact", action="store_true", help="round only active rows of compact GDP with overlapped input"
     )
@@ -49,6 +57,9 @@ def main():
     args = parser.parse_args()
     if args.pace_output and not (args.protect_v or args.shadow_v):
         parser.error("--pace-output requires --protect-v or --shadow-v")
+    ProjectionPair.short_w1_depth = args.short_w1_depth
+    if args.short_w1_depth:
+        print("GDP 128-row W1 ring depth", args.short_w1_depth, flush=True)
     GDP.short_compact = args.short_compact
     GDP.round_compact = args.round_compact or args.short_compact
     if GDP.round_compact:
