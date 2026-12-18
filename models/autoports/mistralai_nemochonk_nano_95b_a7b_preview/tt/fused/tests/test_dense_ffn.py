@@ -101,56 +101,76 @@ def time_pair(mesh, progs, reps=10, iters=10):
     return dt * 1e6
 
 
+def run_config(mesh, B, W, Wq, X0, per_bank, H, tune, check=True, trace_summary=True):
+    placement, hub_cores, ccl = default_cores(mesh, per_bank, H)
+    print("RES cores streamers", [(b, c.x, c.y) for b, c in placement], "hub", [(c.x, c.y) for c in hub_cores],
+          "ccl", (ccl.x, ccl.y), flush=True)
+    plan = HubPlan(mesh, B, hub_cores)
+    state = ResidualState(plan)
+    kw = dict(gamma=W["gamma"], read_logits=W["read"].tolist(), write_logits=W["write"].tolist(),
+              retention_logits=W["ret"].tolist(), placement=placement, ccl_core=ccl, **tune)
+    f0 = DenseFFN(mesh, state, W["w1"], W["w2"], parity=0, **kw)
+    f1 = DenseFFN(mesh, state, W["w1"], W["w2"], parity=1, weight_tensor=f0.weights, **kw)
+    wb = f0.floor_bytes
+    tag = f"B={B} per_bank={per_bank} H={H} {tune}"
+    print(f"RES {tag} weight MB/chip {wb / 1e6:.2f} floor_us@512 {wb / 512e3:.2f}", flush=True)
+    state.write_x(X0)
+    Xin = state.read_x(0)
+    print(f"RES x roundtrip max err {float((Xin - X0).abs().max()):.3g}", flush=True)
+    for step, f in enumerate((f0, f1)):
+        f.run()
+        ttnn.synchronize_device(mesh)
+        if not check:
+            continue
+        gq = sublayer(Xin, Wq, True)  # device model: bfp8 weights, bf16 activations, fp32 elsewhere
+        gf = sublayer(Xin, W, False)  # fp32
+        for chip in range(4):
+            Y = state.read_x(chip)
+            ud, uq, uf = Y - Xin, gq - Xin, gf - Xin
+            gain = float((ud * uq).sum() / (uq * uq).sum())
+            print(f"RES step{step} chip{chip} update pcc(dev model)={pcc(ud, uq):.6f} pcc(fp32)={pcc(ud, uf):.6f}"
+                  f" max|err| {float((ud - uq).abs().max()):.3g} / max|u| {float(uq.abs().max()):.3g}"
+                  f" gain {gain:.5f} | x pcc(fp32) {pcc(Y, gf):.7f}", flush=True)
+        Xin = state.read_x(0)
+    if trace_summary:
+        summarize_trace(f1.prog, None)
+    us = time_pair(mesh, [f0.prog, f1.prog])
+    print(f"RES TIME {tag} us/program={us:.2f} GB/s={wb / us / 1e3:.1f} floor_ratio={us / (wb / 512e3):.3f}",
+          flush=True)
+    ttnn.deallocate(f0.weights[0])
+
+
 def main():
+    """argv: B per_bank H [ckpt_block]; NCF_SWEEP="pb:H:ring:inflight:block:noc1,..." runs several configs."""
+    import os
+
     B = int(sys.argv[1]) if len(sys.argv) > 1 else 1
     per_bank = int(sys.argv[2]) if len(sys.argv) > 2 else 4
     H = int(sys.argv[3]) if len(sys.argv) > 3 else 3
     block = int(sys.argv[4]) if len(sys.argv) > 4 else None
     W = weights(block)
+    Wq = dict(W, w1=bfp8_roundtrip(W["w1"]), w2=bfp8_roundtrip(W["w2"]))
+    for k in ("w1", "w2"):
+        e = (Wq[k] - W[k]).norm() / W[k].norm()
+        print(f"RES {k} bfp8 vs deployed: rel fro err {float(e):.3g} exact share "
+              f"{float((Wq[k] == W[k]).float().mean()):.4f}", flush=True)
     torch.manual_seed(1)
     X0 = torch.randn(B, 3, D)
+    configs = [(per_bank, H, tuning())]
+    if os.environ.get("NCF_SWEEP"):
+        configs = []
+        for item in os.environ["NCF_SWEEP"].split(","):
+            pb, h, ring, infl, blk, noc1 = item.split(":")
+            configs.append((int(pb), int(h), dict(ring_blocks=int(ring), max_inflight=int(infl),
+                                                  block_tiles=int(blk), noc1_share=float(noc1))))
     mesh = fmesh.open_mesh()
     try:
-        placement, hub_cores, ccl = default_cores(mesh, per_bank, H)
-        print("RES cores streamers", [(b, c.x, c.y) for b, c in placement], "hub", [(c.x, c.y) for c in hub_cores],
-              "ccl", (ccl.x, ccl.y), flush=True)
-        plan = HubPlan(mesh, B, hub_cores)
-        state = ResidualState(plan)
-        kw = dict(gamma=W["gamma"], read_logits=W["read"].tolist(), write_logits=W["write"].tolist(),
-                  retention_logits=W["ret"].tolist(), placement=placement, ccl_core=ccl, **tuning())
-        print("RES tuning", tuning(), flush=True)
-        f0 = DenseFFN(mesh, state, W["w1"], W["w2"], parity=0, **kw)
-        f1 = DenseFFN(mesh, state, W["w1"], W["w2"], parity=1, weight_tensor=f0.weights, **kw)
-        wb = f0.floor_bytes
-        print(f"RES weight MB/chip {wb / 1e6:.2f} floor_us@512 {wb / 512e3:.2f}", flush=True)
-        state.write_x(X0)
-        Wq = dict(W, w1=bfp8_roundtrip(W["w1"]), w2=bfp8_roundtrip(W["w2"]))
-        for k in ("w1", "w2"):
-            e = (Wq[k] - W[k]).norm() / W[k].norm()
-            print(f"RES {k} bfp8 vs deployed: rel fro err {float(e):.3g} exact share "
-                  f"{float((Wq[k] == W[k]).float().mean()):.4f}", flush=True)
-        Xin = state.read_x(0)
-        print(f"RES x roundtrip max err {float((Xin - X0).abs().max()):.3g}", flush=True)
-        for step, f in enumerate((f0, f1)):
-            f.run()
-            ttnn.synchronize_device(mesh)
-            gq = sublayer(Xin, Wq, True)  # device model: bfp8 weights, bf16 activations, fp32 elsewhere
-            gf = sublayer(Xin, W, False)  # fp32
-            for chip in range(4):
-                Y = state.read_x(chip)
-                ud, uq, uf = Y - Xin, gq - Xin, gf - Xin
-                gain = float((ud * uq).sum() / (uq * uq).sum())
-                print(f"RES step{step} chip{chip} update pcc(dev model)={pcc(ud, uq):.6f} pcc(fp32)={pcc(ud, uf):.6f}"
-                      f" max|err| {float((ud - uq).abs().max()):.3g} / max|u| {float(uq.abs().max()):.3g}"
-                      f" gain {gain:.5f} | x pcc(fp32) {pcc(Y, gf):.7f}", flush=True)
-            Xin = state.read_x(0)
-        summarize_trace(f1.prog, None)
-        us = time_pair(mesh, [f0.prog, f1.prog])
-        print(f"RES B={B} time us/program={us:.2f} GB/s={wb / us / 1e3:.1f} floor_ratio={us / (wb / 512e3):.3f}",
-              flush=True)
-    except Exception:
-        traceback.print_exc()
-        print("RES ERROR", flush=True)
+        for i, (pb, h, tune) in enumerate(configs):
+            try:
+                run_config(mesh, B, W, Wq, X0, pb, h, tune, check=True, trace_summary=(i == 0))
+            except Exception:
+                traceback.print_exc()
+                print(f"RES ERROR config {pb} {h} {tune}", flush=True)
     finally:
         fmesh.close_mesh(mesh)
 
