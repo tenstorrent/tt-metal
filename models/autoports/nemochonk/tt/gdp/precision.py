@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run a stock check with optional BFP8_B GDP input and LM output stripes."""
+"""Run a stock check with optional nearest source rounding and GDP/LM projection precision controls."""
 
 import argparse
 import runpy
@@ -14,13 +14,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--protect-v", action="store_true", help="keep one stripe of V columns per bank in BF16")
     parser.add_argument("--head", choices=PRECISIONS, default=Model.head_precision)
-    parser.add_argument("--first", type=int, default=0, help="first layer eligible for BFP8_B")
+    parser.add_argument("--round-compact", action="store_true", help="round compact GDP FPU sources to nearest")
+    parser.add_argument(
+        "--first",
+        type=int,
+        help="first BFP8_B layer (default 0, disabled with --round-compact unless explicitly specified)",
+    )
     parser.add_argument(
         "check",
         choices=(
             "tt.check_mixer",
             "tt.batch.check_mixer",
             "tt.gdp.check_pair",
+            "tt.gdp.check_alignment",
             "tt.gdp.check_dynamic",
             "tt.gdp.check_windows",
             "tt.gdp.check_drift",
@@ -32,7 +38,13 @@ def main():
     )
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    print(f"GDP input projections in BFP8_B from layer {args.first}", flush=True)
+    GDP.round_compact = args.round_compact
+    if GDP.round_compact:
+        print("Compact GDP with nearest TF32 FPU sources", flush=True)
+    elif args.first is None:
+        args.first = 0
+    if args.first is not None:
+        print(f"GDP input projections in BFP8_B from layer {args.first}", flush=True)
     Model.head_precision = args.head
     print(f"LM head {args.head}", flush=True)
     GDP.bfp8_from = args.first

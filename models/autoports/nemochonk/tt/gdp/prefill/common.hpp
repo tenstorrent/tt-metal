@@ -19,27 +19,7 @@
 
 using namespace ckernel;
 
-#if defined(NEMO_ROUND_SOURCES) && defined(TRISC_MATH)
-// As in ckernel_sfpu_conversions.h, round ties to even before the
-// next unpack. FPU source registers retain 10 fraction bits.
-inline void nearest_face() {
-    for (uint32_t row = 0; row < 8; ++row) {
-        sfpi::vFloat val = sfpi::dst_reg[0];
-        sfpi::vUInt bits = sfpi::as<sfpi::vUInt>(val);
-        sfpi::vUInt odd = (bits >> 13) & 1;
-        bits = (bits + 0x0fffU + odd) & 0xffffe000U;
-        sfpi::dst_reg[0] = sfpi::as<sfpi::vFloat>(bits);
-        sfpi::dst_reg++;
-    }
-}
-#endif
-
-ALWI void round_source([[maybe_unused]] uint32_t dst) {
-#ifdef NEMO_ROUND_SOURCES
-    binop_with_scalar_tile_init();
-    MATH((_llk_math_eltwise_unary_sfpu_params_(nearest_face, dst, VectorMode::RC)));
-#endif
-}
+#include "../round_source.hpp"
 
 ALWI void emit(uint32_t dest, uint32_t count, uint32_t first = 0) {
     tile_regs_commit();

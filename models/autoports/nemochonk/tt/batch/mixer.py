@@ -63,6 +63,7 @@ def bind_mixer(layer, b, site, res, out, batch):
             rows=batch,
             compact=True,
             head_waves=waves,
+            round_sources=stage.round_compact,
             excluded=involved,
             routing=stage.routing,
         )

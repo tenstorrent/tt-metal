@@ -19,6 +19,8 @@
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 
 using namespace ckernel;
+#include "round_source.hpp"
+
 namespace {
 constexpr uint32_t taps = 21, data = 22, activated = 23, vector_exact = 24, logits = 25, factors = 26;
 constexpr uint32_t initial = 27, state = 28, exact = 29, final_state = 30, unit = 31, column = 32, delta = 33;
@@ -58,6 +60,8 @@ ALWI void conv() {
     add_binary_tile(0, 2, 0);
     silu_tile_init();
     silu_tile(0);
+    // Q and K occupy the upper two faces. Keep V exact for the innovation subtraction.
+    round_source(0, true);
     emit(activated, 1);
     cb_push_back(activated, 1);
     cb_pop_front(data, 4);
@@ -72,6 +76,7 @@ ALWI void gates() {
     copy_tile(logits, 0, 0);
     sigmoid_tile_init<false>();
     sigmoid_tile<VectorMode::RC, false>(0);
+    round_source(0, true);
     emit(factors, 1);
     tile_regs_acquire();
     unary_bcast_init<BroadcastType::SCALAR>(logits);
@@ -124,6 +129,7 @@ ALWI void inverse_norm(uint32_t source, uint32_t first) {
     add_unary_tile(0, rms ? 0x3727c5ac : 0x358637bd);
     rsqrt_tile_init();
     rsqrt_tile(0);
+    round_source(0, true);
     emit(statistic, 1);
     reduce_uninit(squares);
     cb_pop_front(squares, 1);
@@ -179,6 +185,9 @@ ALWI void system_matrices() {
     for (uint32_t i = 0; i < 4; ++i) {
         mul_tiles_bcast_cols(vectors, statistic, i, 0, i);
     }
+    for (uint32_t i = 0; i < 4; ++i) {
+        round_source(i, true);
+    }
     emit(unit, 4);
     cb_push_back(unit, 4);
     cb_pop_front(statistic, 1);
@@ -211,6 +220,7 @@ ALWI void system_matrices() {
     mul_binary_tile_init();
     mul_binary_tile(0, 1, 0);
     mul_binary_tile(0, 2, 0);
+    round_source(0, true);
     emit(squares, 1);
     cb_push_back(squares, 1);
 
@@ -236,6 +246,8 @@ ALWI void system_matrices() {
     mul_binary_tile_init();
     mul_binary_tile(2, 0, 2);
     mul_binary_tile(3, 0, 3);
+    round_source(2, true);
+    round_source(3, true);
     emit(delta, 2, 2);
     cb_push_back(delta, 2);
 #ifndef NEMO_PIPELINED
@@ -262,6 +274,8 @@ ALWI void solve() {
         for (uint32_t j = 0; j < 2; ++j) {
             matmul_tiles(squares, src, 0, j, j);
         }
+        round_source(0, true);
+        round_source(1, true);
         emit(gated, 2);
         if (step) {
             cb_pop_front(gated, 2);
@@ -293,6 +307,8 @@ ALWI void solve() {
     for (uint32_t j = 0; j < 2; ++j) {
         mul_unary_tile(j, 0xbdb504f3);
     }
+    round_source(0, true);
+    round_source(1, true);
     emit(gated, 2);
     cb_pop_front(gated, 2);
     cb_push_back(gated, 2);

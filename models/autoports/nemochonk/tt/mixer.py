@@ -42,6 +42,7 @@ def input_columns(bank, slot, split, rebalance):
 
 
 class GDP:
+    round_compact = False
     head_waves = False
     rebalance = False
     bfp8_from = None
@@ -85,7 +86,15 @@ class GDP:
     def fragment(self, excluded, projected, mixed):
         tensors = [self.packed, self.history, self.state]
         return (
-            *gdp.stage(self.mesh, *tensors, projected, mixed, compact=self.compact, routing=self.routing),
+            *gdp.stage(
+                self.mesh,
+                *tensors,
+                projected,
+                mixed,
+                compact=self.compact,
+                round_sources=self.round_compact,
+                routing=self.routing,
+            ),
             [*tensors, *self.routing],
         )
 
