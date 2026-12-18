@@ -120,3 +120,54 @@ def test_vpre_raises_like_stock(monkeypatch):
         except RuntimeError as e:
             errs.append(str(e))
     assert len(errs) == 2 and errs[0] == errs[1] and "never prefilled" in errs[0]
+
+
+@pytest.mark.parametrize("B,seed", [(16, 5), (8, 6)])
+def test_prefeed_reference_equals_host_fill(monkeypatch, B, seed):
+    """The device-side draft copy of the prefeed (DESIGN 7), as its torch reference ``hostloop.prefeed_ref`` per mesh row, turns the block
+    uploaded before the drafter ended (plugin tokens, placeholder draft columns) plus the drafter's read-back pack into exactly the block the
+    host path verifies today (drafts filled by the host after the read-back), round after round, k = 3 / 5, cut offers included.
+    """
+    from models.demos.blackhole.deepseek_v41_flash.tt import generator_vllm as GV
+    from models.demos.blackhole.deepseek_v41_flash.tt import lazy_draft as LZ
+
+    for k in FLAGS:
+        monkeypatch.setitem(HLP._ENV, k, False)
+    seen = []
+    real_fill = LZ.fill_block
+
+    def fill(X, rows, spec_drafts, nv_eff, n):
+        before = X.clone()
+        real_fill(X, rows, spec_drafts, nv_eff, n)
+        seen.append(dict(before=before, after=X.clone(), rows=list(rows), nv=list(nv_eff), n=n))
+
+    monkeypatch.setattr(GV.LZ, "fill_block", fill)
+    gen, ad = H.make_gen(B)
+    rng = torch.Generator().manual_seed(seed)
+    pos = torch.randint(1000, 900000, (B,), generator=rng)
+    rows_mesh = 4
+    prev = None  # (runner, its local row of each user) of the round whose drafter feeds the next block
+    checked = 0
+    for i in range(30):
+        cut = (1, 6) if i % 3 == 1 else ()
+        if prev is not None:
+            r_prev = prev
+            pk = [h.to_torch() for h in r_prev._tail[0]]  # (the pack rows the drafter of the previous round left)
+        H.one_round(gen, ad, pos, rng, sp=H.sampling(B, seed=i), cut=cut)
+        s = seen[-1]
+        if prev is not None:
+            n = s["n"]
+            U = B // rows_mesh
+            for r in range(rows_mesh):
+                live = [(p_, rr_, int(s["nv"][i_])) for i_, p_, _pos, rr_ in s["rows"] if rr_ // U == r]
+                params = HLP.prefeed_params(
+                    [p_ % U for p_, _, _ in live], [rr_ % U for _, rr_, _ in live], [m for *_, m in live], U, U
+                )
+                ctrl_pre = torch.zeros(U * n, 32, dtype=torch.int32)
+                ctrl_pre[:, 0] = s["before"][r * U : (r + 1) * U].reshape(-1).to(torch.int32)
+                got = HLP.prefeed_ref(ctrl_pre, pk[r], params, n, U)
+                assert torch.equal(got[:, 0], s["after"][r * U : (r + 1) * U].reshape(-1).to(torch.int32)), (i, r)
+                checked += 1
+        prev = [ad.runners[3], ad.runners[5]][int(s["n"] == 6)]
+        pos.add_(3)
+    assert checked == 29 * rows_mesh

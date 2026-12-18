@@ -100,3 +100,31 @@ def prewait_ensure(gen, tokens, start_pos):
     n = int(tokens.shape[1])
     m.pool.ensure(full + n, lookahead=n + 16)
     return True
+
+
+def prefeed_params(rows_src, rows_dst, m, U_src, U_dst):
+    """Per target user of one mesh row, what the device-side draft copy of the prefeed (DESIGN 7) needs: [U_dst, 2] int32 = (index of the
+    user in the drafter's pack row, drafts to copy); m = 0 leaves the row's token columns as uploaded. ``rows_src`` / ``rows_dst``: the
+    local user of each live user in the previous round's runner / this round's runner (same order), ``m``: its valid drafts.
+    """
+    import torch
+
+    p = torch.zeros(U_dst, 2, dtype=torch.int32)
+    for s_, d_, k_ in zip(rows_src, rows_dst, m):
+        if not (0 <= int(s_) < U_src and 0 <= int(d_) < U_dst):
+            raise ValueError(f"prefeed row ({s_}, {d_}) outside the runners ({U_src}, {U_dst})")
+        p[int(d_)] = torch.tensor([int(s_), int(k_)], dtype=torch.int32)
+    return p
+
+
+def prefeed_ref(ctrl, pack, params, n, U_src, block=5):
+    """Torch reference of the device-side draft copy of ONE mesh row: ``ctrl`` [U_dst * n, cols] int32 (as uploaded before the drafter
+    ended: column 0 = the plugin's tokens, clamped, placeholders in the draft columns), ``pack`` [1, >= block * U_src] int32 = the drafter's
+    read-back row (draft j of user u at j * U_src + u), ``params`` [U_dst, 2] (prefeed_params). -> the ctrl the host path uploads today:
+    ctrl[u * n + j, 0] = pack[(j - 1) * U_src + src(u)] for 1 <= j <= min(m(u), n - 1)."""
+    out = ctrl.clone()
+    for u in range(params.shape[0]):
+        src, m = int(params[u, 0]), int(params[u, 1])
+        for j in range(1, min(m, n - 1) + 1):
+            out[u * n + j, 0] = pack[0, (j - 1) * U_src + src]
+    return out
