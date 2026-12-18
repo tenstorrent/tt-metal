@@ -855,7 +855,7 @@ def _remove(bdf: str, d: Path, args) -> str:
         if cmd[0] == "sudo":
             rc, _, err, _ = run_with_timeout(cmd, 30, input="1")
             if rc:
-                return f"not removed: sudo -n tee: {err.strip() or f'rc {rc}'}"
+                return f"not removed: sudo -n tee: {'timed out' if rc == 124 else err.strip() or f'rc {rc}'}"
         else:
             (PCI / bdf / "remove").write_text("1")
         with open(d / "removed.txt", "a") as f:

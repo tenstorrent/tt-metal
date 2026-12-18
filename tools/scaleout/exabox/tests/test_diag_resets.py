@@ -148,15 +148,18 @@ class TestResetLoop(unittest.TestCase):
         self.assertIn("(root-port rescan needs root (32 port(s) skipped))", check.details)
         self.assertNotIn("Permission denied", check.details)
 
-    def test_without_root_the_rescan_goes_through_sudo_tee_and_stops_after_a_sudo_timeout(self):
+    def test_without_root_the_rescan_goes_through_sudo_tee_and_stops_after_a_sudo_failure(self):
         denied = mock.patch.object(Path, "write_text", side_effect=PermissionError(13, "Permission denied"))
         sudo = mock.patch.object(
             resets, "root_cmd", side_effect=lambda c: (["sudo", "-n", *c] if c[0] == "tee" else c, "")
         )
-        for rc, note, calls in ((0, None, 32), (124, "(32 port(s) skipped, sudo -n tee timed out)", 1)):
-            with denied, sudo, mock.patch.object(
-                resets, "run_with_timeout", return_value=(rc, "", "", rc == 124)
-            ) as tee:
+        for rc, note, calls in (
+            (0, None, 32),
+            (124, "(32 port(s) skipped, sudo -n tee: timed out)", 1),
+            (1, "(32 port(s) skipped, sudo -n tee: sudo: a password is required)", 1),
+        ):
+            said = (rc, "", "sudo: a password is required\n" if rc == 1 else "", rc == 124)
+            with denied, sudo, mock.patch.object(resets, "run_with_timeout", return_value=said) as tee:
                 (check,) = self._loop(("-glx_reset",)).checks
             self.assertEqual(tee.call_count, calls)
             self.assertEqual(tee.call_args.args[0][:3], ["sudo", "-n", "tee"])
