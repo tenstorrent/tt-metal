@@ -517,7 +517,10 @@ class NemoChonkReference:
             p = pos[dense_rows, None].to(torch.int32)
             top[dense_rows] = torch.where(ar[None] <= p, ar[None].expand(len(dense_rows), -1), torch.full_like(p, -1))
         first = int(dense_rows.numel())  # rows [first, T) select by score
+        scores = None  # the per-key scores the top-k ranked ([T, end], -inf where masked and on dense rows): the
+        # component gate uses them to treat keys tied with the k-th score as interchangeable (ReLU'd scores tie at 0)
         if first < T:
+            scores = torch.full((T, end), float("-inf"))
             xs = x[first:]
             qn = layer_norm(xs, w[a + "q_input_norm.weight"], w[a + "q_input_norm.bias"], self.ix_eps)
             qi = lin(qn, w[a + "wq_b.weight"]).float().reshape(-1, self.ix_heads, self.ix_dim)
@@ -530,8 +533,11 @@ class NemoChonkReference:
                 sc = sc.view(b, self.ix_heads, p1).relu_().mul_(wi[r0:r1, :, None]).sum(1)  # [b, p1]
                 causal = torch.arange(p1)[None, :] <= torch.arange(p0, p1)[:, None]
                 sc = sc.masked_fill_(~causal, float("-inf"))
+                scores[first + r0 : first + r1, :p1] = sc
                 idx = sc.topk(self.topk, dim=-1).indices.sort(-1).values
                 top[first + r0 : first + r1] = idx.to(torch.int32)
+        if scores is not None:
+            ctx.extra["index_scores"] = scores
         return top
 
     def _mqa(self, w: dict, ctx: Ctx, x: torch.Tensor, top: torch.Tensor) -> torch.Tensor:
