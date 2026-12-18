@@ -70,6 +70,12 @@ def test_galaxy(mesh_device, monkeypatch):
     tables = {}
     for i, count in ((1, 384006168), (14, 384016682)):
         table = tables[i] = ed.DeviceTable(mesh, count, i)
+        if os.environ.get("ENGRAM51_PAGES"):
+            from .pages import upload
+
+            seconds = upload(cache, table, monkeypatch)
+            emit("setup", layer=i, upload_s=seconds, fixture="touched_pages")
+            continue
         packed = np.memmap(cache / f"1017-L{i}.bin", mode="r", dtype=np.uint8, shape=(count, 272))
         source = ed.resident_source(packed)
 
@@ -99,6 +105,34 @@ def exercise(mesh, h, tables, load, method):
         tokens = ed.engine_ids(mesh, data["ids"], start, N)
         tail = ed.new_tail(mesh, data["tail"] if name == "resume" else None)
         inputs.append((tokens, hist, start, valid, tail))
+
+    def weight(i):
+        return ttnn.from_torch(
+            load(f"w{i}").reshape(1, 1, 6144, 25600),
+            device=mesh,
+            dtype=ttnn.bfloat8_b,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+
+    if os.environ.get("ENGRAM51_TIMELINE"):
+        # Diagnostic only. Keep device-to-host tensor reads out of the
+        # profiled process. Validate identical code separately.
+        for _ in range(12):
+            outputs, _ = lookup(*inputs[0])
+            ttnn.synchronize_device(mesh)
+        ttnn.ReadDeviceProfiler(mesh)
+        for i in tables:
+            w = weight(i)
+            for _ in range(12):
+                result = project(outputs[i], w)
+                ttnn.synchronize_device(mesh)
+                del result
+            ttnn.ReadDeviceProfiler(mesh)
+        emit("timeline_only", strategy=method)
+        return
+
     hashes = {}
     for k in (0, 0, 1, 2, 3, 0):
         name, start, valid = CASES[k]
@@ -149,14 +183,7 @@ def exercise(mesh, h, tables, load, method):
             emit("cycles", chips=[[(b - a) % 2**32 for a, b in zip(x[8:13], x[9:14])] for x in clocks])
     weights = {}
     for i in tables:
-        weights[i] = ttnn.from_torch(
-            load(f"w{i}").reshape(1, 1, 6144, 25600),
-            device=mesh,
-            dtype=ttnn.bfloat8_b,
-            layout=ttnn.TILE_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-        )
+        weights[i] = weight(i)
         y = collect(project(outputs[i], weights[i]))
         assert torch.equal(y, collect(project(outputs[i], weights[i])))
         got = y.double().flatten()

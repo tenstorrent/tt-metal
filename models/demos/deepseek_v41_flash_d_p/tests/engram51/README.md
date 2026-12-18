@@ -29,3 +29,9 @@ Select `ENGRAM51_METHOD=baseline,direct` to run both implementations with identi
 For each run create a new log. The first line should be `git rev-parse HEAD` and the final line `wrapper_rc=<exit status>`. Keep the full pytest output between them. Use `python "$T/evidence.py" --out /tmp/engram-results.json <log> ...` to reject missing cases, pytest failures masked by Tracy, bad projection scores and disagreeing output digests. Never commit raw checkpoint data, token sequences or profiler traces.
 
 The original result at ad236c5f921 predates the double-precision comparator. Its single-precision reductions produced impossible correlations. Retain its timing samples and bitwise digests only. Accept its projection outputs only when a rerun with the corrected comparator has identical digests.
+
+## Diagnostic loading and profiler isolation
+
+For fast iterations on these four cases only, first run `TT_METAL_MOCK_CLUSTER_DESC_PATH=$MOCK python "$T/pages.py"` outside the lock, after the two original fixture steps. `ENGRAM51_PAGES=1` then allocates the same full-size device tables but initializes only the union of addressed 64-row pages at their original owner and address. Regenerate after any change of cases, checkpoint or sharding. Leave this unset for final clean comparisons.
+
+With `--profile` or device profiling enabled, `ENGRAM51_TIMELINE=1` runs 12 synchronized lookups then 12 projections per layer without device-to-host tensor reads. Use for profiler attribution only. No correctness claim can be made from this mode. The independent tests with the flag unset must pass.

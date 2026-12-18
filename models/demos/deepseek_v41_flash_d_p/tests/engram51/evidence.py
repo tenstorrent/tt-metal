@@ -30,6 +30,8 @@ def parse(path: Path) -> dict:
         event = json.loads(line.split("ENGRAM51 ")[-1])
         kind = event["kind"]
         if kind == "setup":
+            if "fixture" in event:
+                data["fixture"] = event["fixture"]
             data["upload_s"][str(event["layer"])] = event["upload_s"]
             continue
         if kind == "method":
