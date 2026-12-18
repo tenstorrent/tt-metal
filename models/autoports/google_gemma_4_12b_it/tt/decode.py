@@ -48,7 +48,14 @@ class Bucket:
     pos: ttnn.Tensor  # int32 [B]
 
 
-BUCKET_START = {1: 0, 2: 1, 4: 3, 8: 7, 16: 15, 32: 31}  # first user core of each batch bucket
+BUCKET_START = {
+    1: 0,
+    2: 0,
+    4: 0,
+    8: 0,
+    16: 0,
+    32: 0,
+}  # first user core per bucket (stock SDPA decode reads q from cores 0..B-1)
 
 
 def make_bucket(mesh, cfg: Gemma4Config, B, th):
