@@ -140,6 +140,9 @@ struct AgIo {
     uint32_t bias = 0;   // GCL2: the fused bias's address (Epilogue::bias; CclEnv::bias_accessor_ct)
     bool out_l1 = false; // GCL2: an L1 interleaved output
     bool out_sharded = false;  // GCL4 (C3): an L1-sharded output (2D shard spec), written through its accessor
+    // GCL5 (C9): the fused addcmul's a / b (Epilogue::tern): addresses (patched per call: io kIoTern / + 1) and accessors
+    uint32_t tern_a = 0, tern_b = 0;
+    std::vector<uint32_t> tern_a_ct, tern_b_ct;
 };
 std::vector<CclLaunch> build_fused_ag(
     const WeightLayout& w, const Epilogue& epi, uint32_t Ktl, uint32_t kbw, uint32_t ilv, uint32_t S,

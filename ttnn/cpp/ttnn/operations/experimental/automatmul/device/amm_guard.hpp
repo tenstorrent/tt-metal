@@ -508,8 +508,9 @@ inline std::optional<Violation> handshake_violation(const tt::tt_metal::ProgramD
                                            "in0s_wr.cpp",            "xfu_in0_sender.cpp", "in0d_mc.cpp"};
     // (SPM4: amm_sp_in0r.cpp, sparse_matmul's multicast receivers: runtime args 0 / 1 = their group's sender, as the
     // others; without it every sparse multicast program failed this check: 292594)
+    // (GCL5: amm_in0_rcv.cpp, the 2D receivers with the fused addcmul's reads: runtime args 0 / 1 = the sender)
     static const std::set<std::string> rcv{"tt_mm2d_in0_receiver.cpp", "in0r_wr.cpp", "in0r_il.cpp",
-                                           "xrs_in0_receiver.cpp", "amm_sp_in0r.cpp"};
+                                           "xrs_in0_receiver.cpp", "amm_sp_in0r.cpp", "amm_in0_rcv.cpp"};
     std::multiset<uint32_t> want;
     std::map<std::pair<uint32_t, uint32_t>, std::set<std::pair<uint32_t, uint32_t>>> groups;
     bool any_rcv = false;
