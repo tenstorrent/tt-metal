@@ -20,9 +20,11 @@
 //
 // Steps 1 and 7 (complex_mul_safe) use a 1024-element chunked path when
 // P = N > 1024.  If P%1024 ≠ 0, the function falls back to ttnn::pad (Case B),
-// which allocates CB ≈ 17 × P_pad × elem_bytes.  This is safe for P < ~16 K
-// (fp32) or ~32 K (bf16), but overflows L1 for larger non-1024-aligned N.
-// Callers must restrict to P%1024==0 when P*elem_bytes > 64 KB.
+// which now runs the single-core pad_rm_reader_writer factory
+// (use_multicore=false).  That factory clamps its CB page count to the L1
+// budget, so Case B works for any P_pad whose row itself fits in roughly
+// half of L1 — ~128 K (fp32) or ~256 K (bf16).  Larger non-aligned N still
+// needs the proper streaming kernel (tracked as future work).
 //
 // Step 3 / 5 each lower to either the SingleTileStockham factory
 // (M ≤ 1024) or fft_two_pass (1024 < M ≤ 1M).  Chirp_n, chirp_k, and
@@ -80,7 +82,7 @@ ttnn::Tensor shrink_reshape(const ttnn::Tensor& t, uint32_t new_cols) {
             total *= static_cast<uint32_t>(dim);
         }
         const uint32_t new_rows = total / new_cols;
-        return ttnn::reshape(t, ttnn::Shape{ttsl::SmallVector<uint32_t>{new_rows, new_cols}});
+        return ttnn::reshape(t, ttnn::Shape{ttnn::SmallVector<uint32_t>{new_rows, new_cols}});
     }
 
     // Large source page: prefer rebank_rm (DRAM-to-DRAM, CB = 8 KB).
@@ -119,7 +121,7 @@ ttnn::Tensor shrink_reshape(const ttnn::Tensor& t, uint32_t new_cols) {
     // Append (B_total, src_pow2 - src_cols) zeros via concat along dim=1.
     // CB = 2 × src_pow2 × elem_bytes ≤ 1 MB (for src_pow2 ≤ 131072 fp32).
     auto zeros_tail = ttnn::zeros(
-        ttnn::Shape{ttsl::SmallVector<uint32_t>{B_total, src_pow2 - src_cols}},
+        ttnn::Shape{ttnn::SmallVector<uint32_t>{B_total, src_pow2 - src_cols}},
         t.dtype(),
         t.layout(),
         std::ref(*dev),
@@ -134,9 +136,9 @@ ttnn::Tensor shrink_reshape(const ttnn::Tensor& t, uint32_t new_cols) {
     const uint32_t n_want = B_total * (src_cols / new_cols);
     const uint32_t n_have = B_total * (src_pow2 / new_cols);
     if (n_have > n_want) {
-        const ttsl::SmallVector<uint32_t> beg = {0u, 0u};
-        const ttsl::SmallVector<uint32_t> end = {n_want, new_cols};
-        const ttsl::SmallVector<uint32_t> stp = {1u, 1u};
+        const ttnn::SmallVector<uint32_t> beg = {0u, 0u};
+        const ttnn::SmallVector<uint32_t> end = {n_want, new_cols};
+        const ttnn::SmallVector<uint32_t> stp = {1u, 1u};
         rebankd = ttnn::slice(rebankd, beg, end, stp, mc);
     }
     return rebankd;
@@ -189,7 +191,7 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> complex_mul_chunked(
     if (total_rows <= b_safe) {
         // Small enough: one complex_mul call.
         auto [cr, ci] = complex_mul(ar_f, ai_f, br_f, bi_f);
-        const auto orig = ttnn::Shape{ttsl::SmallVector<uint32_t>{B, P_col}};
+        const auto orig = ttnn::Shape{ttnn::SmallVector<uint32_t>{B, P_col}};
         return {ttnn::reshape(cr, orig), ttnn::reshape(ci, orig)};
     }
 
@@ -200,9 +202,9 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> complex_mul_chunked(
 
     for (uint32_t start = 0u; start < total_rows; start += b_safe) {
         const uint32_t end_r = std::min(start + b_safe, total_rows);
-        const ttsl::SmallVector<uint32_t> beg_idx = {start, 0u};
-        const ttsl::SmallVector<uint32_t> end_idx = {end_r, 1024u};
-        const ttsl::SmallVector<uint32_t> step_idx = {1u, 1u};
+        const ttnn::SmallVector<uint32_t> beg_idx = {start, 0u};
+        const ttnn::SmallVector<uint32_t> end_idx = {end_r, 1024u};
+        const ttnn::SmallVector<uint32_t> step_idx = {1u, 1u};
         auto arc = ttnn::slice(ar_f, beg_idx, end_idx, step_idx, mc);
         auto aic = ttnn::slice(ai_f, beg_idx, end_idx, step_idx, mc);
         auto brc = ttnn::slice(br_f, beg_idx, end_idx, step_idx, mc);
@@ -223,7 +225,7 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> complex_mul_chunked(
     if ((uint64_t)P_col * elem_bytes > kBluesteinRebankThreshold) {
         return {ttnn::prim::rebank_rm_merge(cr_f, nchunks), ttnn::prim::rebank_rm_merge(ci_f, nchunks)};
     }
-    const auto orig = ttnn::Shape{ttsl::SmallVector<uint32_t>{B, P_col}};
+    const auto orig = ttnn::Shape{ttnn::SmallVector<uint32_t>{B, P_col}};
     return {ttnn::reshape(cr_f, orig), ttnn::reshape(ci_f, orig)};
 }
 
@@ -248,44 +250,50 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> complex_mul_safe(
 
     // Case B: P not divisible by 1024 — pad to P_pad, multiply, slice back.
     //
-    // L1 capacity constraint: ttnn::pad allocates CB ≈ 17 × output_page_bytes.
-    // For large P (P_pad × elem_bytes > kBluesteinRebankThreshold), this
-    // overflows the 1.5 MB L1 limit.  The concat-based alternative also
-    // overflows (CB = 2 × P_pad × elem_bytes).
+    // Previous implementation used ttnn::pad with use_multicore=true, whose
+    // async kernel allocates CB ≈ 17 × output_page_bytes and overflows L1
+    // once the padded row exceeds ~64 KB.  Switching to use_multicore=false
+    // routes to pad_rm_reader_writer, which clamps its page count to
+    // clamp(l1_budget / page_bytes, 1, 16) — so CB_total ≤ l1_budget and
+    // the operation succeeds for any padded row that itself fits in L1
+    // (roughly ≤ 512 KB per row to leave headroom for complex_mul state).
     //
-    // Callers must ensure P × elem_bytes ≤ kBluesteinRebankThreshold when
-    // using this function.  In Bluestein, steps 1 and 7 multiply (B, N)
-    // tensors; for large N the Bluestein planner must only schedule this path
-    // for N < ~16 K (fp32) or ~32 K (bf16).  Larger non-1024-aligned N
-    // requires a new streaming kernel (tracked as a future enhancement).
+    // That lifts the non-1024-aligned N cap from ~16 K (fp32) / ~32 K (bf16)
+    // up to ~128 K (fp32) / ~256 K (bf16), covering common audio lengths
+    // (44100, 48000, 22050) without a new kernel.
     const uint32_t P_pad = (P + 1023u) & ~1023u;
     const uint32_t pad_len = P_pad - P;
 
     const uint32_t elem_bytes = (ar.dtype() == tt::tt_metal::DataType::BFLOAT16) ? 2u : 4u;
+    // Single-core pad lays out one output row per CB page; keep headroom for
+    // the downstream complex_mul_chunked state (~1 MB of CBs) by capping the
+    // padded row at ~512 KB.  Larger non-aligned N needs the proper streaming
+    // kernel (future work).
+    constexpr uint64_t kCaseBPaddedRowCapBytes = 512ull * 1024ull;
     TT_FATAL(
-        (uint64_t)P_pad * elem_bytes <= kBluesteinRebankThreshold,
-        "complex_mul_safe Case B: P_pad×elem_bytes = {} exceeds L1 rebank threshold {} "
-        "(would overflow the 1.5 MB L1 via the ~17× ttnn::pad CB). "
-        "Restrict non-1024-aligned N to N×elem_bytes ≤ {} bytes.",
+        (uint64_t)P_pad * elem_bytes <= kCaseBPaddedRowCapBytes,
+        "complex_mul_safe Case B: P_pad×elem_bytes = {} exceeds the single-core "
+        "pad row cap of {} bytes.  Restrict non-1024-aligned N so the row fits.",
         (uint64_t)P_pad * elem_bytes,
-        kBluesteinRebankThreshold,
-        kBluesteinRebankThreshold);
+        kCaseBPaddedRowCapBytes);
 
-    const ttsl::SmallVector<std::array<uint32_t, 2>> padding = {
+    const ttnn::SmallVector<std::array<uint32_t, 2>> padding = {
         {{0u, 0u}},
         {{0u, pad_len}},
     };
-    auto ar_p = ttnn::pad(ar, padding, 0.0f, /*use_multicore=*/true, mc);
-    auto ai_p = ttnn::pad(ai, padding, 0.0f, /*use_multicore=*/true, mc);
-    auto br_p = ttnn::pad(br, padding, 0.0f, /*use_multicore=*/true, mc);
-    auto bi_p = ttnn::pad(bi, padding, 0.0f, /*use_multicore=*/true, mc);
+    // use_multicore=false → pad_rm_reader_writer, which caps CB pages to the
+    // L1 budget (see pad_rm_reader_writer_program_factory.cpp).
+    auto ar_p = ttnn::pad(ar, padding, 0.0f, /*use_multicore=*/false, mc);
+    auto ai_p = ttnn::pad(ai, padding, 0.0f, /*use_multicore=*/false, mc);
+    auto br_p = ttnn::pad(br, padding, 0.0f, /*use_multicore=*/false, mc);
+    auto bi_p = ttnn::pad(bi, padding, 0.0f, /*use_multicore=*/false, mc);
 
     auto [cr_p, ci_p] = complex_mul_chunked(ar_p, ai_p, br_p, bi_p, B, P_pad);
 
     // Slice result back to (B, P) — zero-padded positions are 0 × anything = 0.
-    const ttsl::SmallVector<uint32_t> begins = {0u, 0u};
-    const ttsl::SmallVector<uint32_t> ends = {B, P};
-    const ttsl::SmallVector<uint32_t> step = {1u, 1u};
+    const ttnn::SmallVector<uint32_t> begins = {0u, 0u};
+    const ttnn::SmallVector<uint32_t> ends = {B, P};
+    const ttnn::SmallVector<uint32_t> step = {1u, 1u};
     auto cr = ttnn::slice(cr_p, begins, ends, step, mc);
     auto ci = ttnn::slice(ci_p, begins, ends, step, mc);
     return {std::move(cr), std::move(ci)};
@@ -340,16 +348,44 @@ ttnn::Tensor zero_pad_to_m(const ttnn::Tensor& t, uint32_t M) {
 
         auto rebankd = ttnn::prim::rebank_rm(t, 1024u);
         auto zeros_r = ttnn::zeros(
-            ttnn::Shape{ttsl::SmallVector<uint32_t>{pad_chunks, 1024u}}, t.dtype(), t.layout(), std::ref(*dev), mc);
+            ttnn::Shape{ttnn::SmallVector<uint32_t>{pad_chunks, 1024u}}, t.dtype(), t.layout(), std::ref(*dev), mc);
         auto stacked = ttnn::concat({rebankd, zeros_r}, /*dim=*/0);
         return ttnn::prim::rebank_rm_merge(stacked, M / 1024u);
+    }
+
+    // Non-aligned N with large M: the rebank fast path above needs
+    // N % 1024 == 0, and plain column-concat with (B, M-N) zeros would
+    // allocate CB = 2 × M × elem_bytes which overflows L1 for M ≥ 131072.
+    //
+    // Two-step path: first pad (B, N) → (B, N_up) using single-core ttnn::pad
+    // (CB ≈ one row at a time, fits for N_up × elem ≤ ~512 KB), then recurse
+    // into the fast path which handles the much larger M via rebank chunks.
+    if ((uint64_t)M * elem_bytes > kBluesteinRebankThreshold && N % 1024u != 0u) {
+        const uint32_t N_up = (N + 1023u) & ~1023u;
+        constexpr uint64_t kSingleCorePadRowCapBytes = 512ull * 1024ull;
+        TT_FATAL(
+            (uint64_t)N_up * elem_bytes <= kSingleCorePadRowCapBytes,
+            "zero_pad_to_m: N_up×elem_bytes = {} exceeds single-core pad row cap of {} B "
+            "(N={}, M={}).",
+            (uint64_t)N_up * elem_bytes,
+            kSingleCorePadRowCapBytes,
+            N,
+            M);
+        const ttnn::SmallVector<std::array<uint32_t, 2>> pad_up = {
+            {{0u, 0u}},
+            {{0u, N_up - N}},
+        };
+        // use_multicore=false → pad_rm_reader_writer (clamped CB).
+        auto t_up = ttnn::pad(t, pad_up, 0.0f, /*use_multicore=*/false, mc);
+        // Recurse with N_up (1024-aligned), which hits the rebank fast path.
+        return zero_pad_to_m(t_up, M);
     }
 
     // Fallback: (B, M-N) zeros, column-concatenated.  CB = 2 × M × elem_bytes.
     // Only reached when M × elem_bytes ≤ kBluesteinRebankThreshold (≤ 64 KB),
     // so CB ≤ 128 KB — well within the 1.5 MB L1 limit.
     auto zeros_tail =
-        ttnn::zeros(ttnn::Shape{ttsl::SmallVector<uint32_t>{B, M - N}}, t.dtype(), t.layout(), std::ref(*dev), mc);
+        ttnn::zeros(ttnn::Shape{ttnn::SmallVector<uint32_t>{B, M - N}}, t.dtype(), t.layout(), std::ref(*dev), mc);
     return ttnn::concat({t, zeros_tail}, /*dim=*/1);
 }
 
@@ -393,9 +429,9 @@ ttnn::Tensor trim_to_n(const ttnn::Tensor& t, uint32_t N) {
 
     // Row-slice: keep first B·n_chunks rows.
     // page = 4 KB → CB = 32 × 2 × 4 KB = 256 KB.
-    const ttsl::SmallVector<uint32_t> beg = {0u, 0u};
-    const ttsl::SmallVector<uint32_t> end = {B * n_chunks, 1024u};
-    const ttsl::SmallVector<uint32_t> stp = {1u, 1u};
+    const ttnn::SmallVector<uint32_t> beg = {0u, 0u};
+    const ttnn::SmallVector<uint32_t> end = {B * n_chunks, 1024u};
+    const ttnn::SmallVector<uint32_t> stp = {1u, 1u};
     auto flat_n = ttnn::slice(flat_m, beg, end, stp, mc);
 
     // Reassemble (B·n_chunks, 1024) → (B, N).
@@ -404,7 +440,7 @@ ttnn::Tensor trim_to_n(const ttnn::Tensor& t, uint32_t N) {
         return ttnn::prim::rebank_rm_merge(flat_n, n_chunks);
     }
     // Small N: page-growing reshape, CB = 2 × N × elem_bytes ≤ 1 MB.
-    return ttnn::reshape(flat_n, ttnn::Shape{ttsl::SmallVector<uint32_t>{B, N}});
+    return ttnn::reshape(flat_n, ttnn::Shape{ttnn::SmallVector<uint32_t>{B, N}});
 }
 
 // Build a (1, N) zeros tensor matching `like` for the implicit zero-imag
@@ -479,7 +515,7 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> bluestein_fft(
         a_pad_re = zero_pad_to_m(a_re, M);
         a_pad_im = zero_pad_to_m(a_im, M);
     } else {
-        ttsl::SmallVector<std::array<uint32_t, 2>> padding = {
+        ttnn::SmallVector<std::array<uint32_t, 2>> padding = {
             {{0u, 0u}},
             {{0u, M - N}},
         };
@@ -521,9 +557,9 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> bluestein_fft(
         c_re_n = trim_to_n(c_re, N);
         c_im_n = trim_to_n(c_im, N);
     } else {
-        ttsl::SmallVector<uint32_t> begins = {0u, 0u};
-        ttsl::SmallVector<uint32_t> ends = {B, N};
-        ttsl::SmallVector<uint32_t> step = {1u, 1u};
+        ttnn::SmallVector<uint32_t> begins = {0u, 0u};
+        ttnn::SmallVector<uint32_t> ends = {B, N};
+        ttnn::SmallVector<uint32_t> step = {1u, 1u};
         c_re_n = ttnn::slice(c_re, begins, ends, step, c_re.memory_config());
         c_im_n = ttnn::slice(c_im, begins, ends, step, c_im.memory_config());
     }

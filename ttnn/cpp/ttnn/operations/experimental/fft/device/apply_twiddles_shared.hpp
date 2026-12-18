@@ -23,14 +23,15 @@
 #include <cstdint>
 #include <utility>
 
-#include <tt-metalium/workload/specification/compute_hardware_config.hpp>
-#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/experimental/metal2_host_api/compute_hardware_config.hpp>
+#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::experimental::prim::apply_tw_shared {
 
 using namespace tt::tt_metal;
+using namespace tt::tt_metal::experimental;
 
 inline constexpr uint32_t kTileElems = 32u * 32u;
 inline constexpr uint32_t kTileBytesFp32 = kTileElems * 4u;  // 4096
@@ -131,7 +132,7 @@ inline KernelSpec::CompilerOptions::Defines reader_defines(bool is_bf16) {
 // `row_len` is the number of valid elements per row (N1 for apply_twiddles,
 // P for the xl and complex_mul variants); the writer emits exactly that many
 // so the tile's padding lanes never reach DRAM.
-inline KernelSpec make_writer(uint32_t row_len, bool is_bf16) {
+inline KernelSpec make_writer(tt::ARCH arch, uint32_t row_len, bool is_bf16) {
     Group<DFBBinding> bindings = {
         DFBBinding{.dfb_spec_name = B_R, .accessor_name = "b_r", .endpoint_type = DFBEndpointType::CONSUMER},
         DFBBinding{.dfb_spec_name = B_I, .accessor_name = "b_i", .endpoint_type = DFBEndpointType::CONSUMER},
@@ -159,7 +160,7 @@ inline KernelSpec make_writer(uint32_t row_len, bool is_bf16) {
              TensorBinding{.tensor_parameter_name = OUT_I, .accessor_name = "out_i"}},
         .compile_time_args = {{"n1", row_len}},
         .runtime_arg_schema = {.runtime_arg_names = {"base_row", "num_rows"}},
-        .hw_config = ttnn::create_writer_datamovement_config(),
+        .hw_config = ttnn::create_writer_datamovement_config(arch),
     };
 }
 
@@ -170,7 +171,7 @@ inline KernelSpec make_writer(uint32_t row_len, bool is_bf16) {
 // outright; the legacy descriptor asked for unpack-to-dest on every fp32
 // buffer, which for the consumed ones is UnpackToDest.
 inline KernelSpec make_compute() {
-    ComputeHardwareConfig gen1{
+    ComputeGen1Config gen1{
         .fpu_math_fidelity = MathFidelity::HiFi4,
         .enable_32_bit_dest = true,
     };

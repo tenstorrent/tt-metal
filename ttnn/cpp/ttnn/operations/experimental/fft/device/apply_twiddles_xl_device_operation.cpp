@@ -95,7 +95,7 @@ ApplyTwiddlesXlDeviceOperation::tensor_return_value_t ApplyTwiddlesXlDeviceOpera
     return {make_like(args.input_real), make_like(args.input_real)};
 }
 
-ttsl::hash::hash_t ApplyTwiddlesXlDeviceOperation::compute_program_hash(
+tt::stl::hash::hash_t ApplyTwiddlesXlDeviceOperation::compute_program_hash(
     const operation_attributes_t& attrs, const tensor_args_t& args) {
     return tt::tt_metal::operation::hash_operation<ApplyTwiddlesXlDeviceOperation>(
         attrs.P,
@@ -103,6 +103,7 @@ ttsl::hash::hash_t ApplyTwiddlesXlDeviceOperation::compute_program_hash(
         attrs.full_N,
         args.input_real.dtype(),
         args.input_real.memory_config(),
+        args.input_imag.memory_config(),
         args.input_real.padded_shape());
 }
 
