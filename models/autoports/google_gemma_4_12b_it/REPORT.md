@@ -103,6 +103,7 @@ with card sampling (temperature/top_p/top_k 64, seeds) ran 100% on device.
 |---|---|---|---|---|---|---|
 | GPQA-10 (checkpoint 1) | e0f78535f0c-era tree (attention 3111396516b, KV bfp8, carry on), thinking on, card sampling, max_tokens 65536, concurrency 16 | 7/10 = 70% [39.7, 89.2] | 78.8 (GPQA Diamond) | 904 s | ~23 tok/s per user at 10 concurrent; mean 12.8K output tokens per question (3.0K–24.7K), none capped | 0% |
 | GPQA-10 (checkpoint 2) | snapshot e3628f8a1b8 (bf16 KV, ATTN_M_EXACT on, carry 1024, page-table fast path), same pins | 9/10 = 90% [59.6, 98.2] | 78.8 | 1056 s | ~27–32 tok/s per user while ≤ 2 requests remained; mean 12.9K output tokens (p90 28.2K), all `stop` | 0% (device-sampled) |
+| SWE short (checkpoint 1: psf__requests-1142, pydata__xarray-3993) | snapshot e3628f8a1b8, mini-SWE-agent 2.4.6 pins (CARD_SETUP.md), concurrency 2, run alongside GPQA-10 ckpt 2 | 1/2 resolved (requests-1142 yes in 59 calls; xarray-3993 no, 48 calls; audit clean) | none on card | 1199 s | 2 concurrent agents | see server stats below |
 
 ## Attempts log (estimated vs actual agent-hours)
 
@@ -178,6 +179,11 @@ Prefill now (commit 0de3bda9314): 128 tok 69.6 ms, 4096 0.95 s (FPU util 0.36), 
 | A12 | Full layers up to 90 pieces per user, min piece 4 chunks (sweep 64/90/128 × 1/2/4) (est 0.5 h, act 0.5 h) | b1 32K full 176 → 152 µs (bf16; floor 131); min 2 chunks: b1 4K −19 µs but staggered b16 4K +70 µs, kept 4 |
 | A13 | Users with ≤ 16 pieces in 16-row half blocks (same sums at rows 0/16) (est 1 h, act 1 h) | exp: no ring credit waits for sliding b16; meas bf16 b16 4K sliding 343 → 316 µs, full 343 → 315 µs (floor 278) |
 | A14 | Sliding/full binary identity (runtime geometry) — deferred | worth ~0.86 ms/step at b1; blocked: 69 KB kernel config per core rules out H+R or both geometries in one binary, role split H 0..23 / R 24..87 needs sliding K+V on one core, and max-size static CBs need +48 KB on H cores (no L1 left) |
+| A15 | Precision flags: P in fp32 (ATTN_P_FP32), O/partials in fp32 (ATTN_O_FP32), m rounded to bf16 before use + fp32 combine weights (ATTN_M_EXACT) (est 1.5 h, act 2.5 h) | M_EXACT: fixes reducer weight exp(m_bf16 − M) vs O, l scaled by exact m (KL at pos 142 with bf16 weights 16.7 → 0.027); agentic KL mean 0.0267 → 0.0248, p95 0.125 → 0.108; cost within noise (±2 µs/layer): default on. P_FP32, O_FP32: no measurable gain, O_FP32 +15..25 µs/layer at b16: off. Found a srcA format bug (l fp32 then m bf16 copied with srcA set for l) |
+| A16 | Eager reducer blocks (ATTN_EAGER): the writer also pushes later blocks whose rows are all in (est 1 h, act 1.5 h) | exp −50..100 µs full b16 32K; meas within noise (2747 → 2678..2784 µs): off by default (lead rule: defaults change only after 16:{4K,32K} decode sweep + test_decode_rows) |
+| A17 | Snake deal (ATTN_SNAKE): odd rounds dealt from the last core (est 0.3 h, act 0.3 h) | full b16 32K 2678..2784 → 2654 µs (one run, ±30 noise): off by default (same rule) |
+| A18 | Dynamic piece claiming (ATTN_DYN): readers fetch-add a counter on the hub for their next piece (location-dependent read rates: rows 3-5 up to 2.5× slower) (est 2 h, act 2.5 h) | exp −250 µs full b16 32K; meas layer bench 2630 → 2380 µs (floor 2237), sliding b16 4K 314 → 292 (floor 280), b1 unchanged, invariance pass; B=16 decode sweep hung twice with DYN+EAGER+SNAKE: off by default, diagnosis in progress |
+| A19 | tests/test_decode_rows.py: batched decode rows vs solo runs, bitwise over 300 steps (est 0.5 h, act 0.5 h) | 2 rows same text, offset rows, agentic+code, 4 texts, all-bf16 layers: all bitwise equal. Showed a reported batch defect was two builds (M_EXACT off vs on), not a defect |
 
 ## Changes outside the model folder (commits after bringup-base 59554af9)
 | repo | commit | files | why |
