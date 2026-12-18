@@ -102,20 +102,20 @@ constexpr double kSnakeRate = 18.9;
 // kHeadMaxShares, conv2d_codegen_plan.hpp).
 constexpr i64 kHeadShareTiles = 32;
 constexpr i64 kHeadReadersPart = 6;
-// When a share of the head-first wave has landed at its injector, on one timeline from the readers' first read: share
-// 0's multicast (Go), a tile's time on the stream, DRAM's latency, and a tile page's landing at an injector whose
-// interface also takes in its cluster's band.
+// When a share of the head-first wave has landed at its injector, in the rule's relative weights (the rule takes
+// the order of the landings from them): share 0's multicast (Go), a tile on the stream, a read's wait at DRAM, and
+// a tile page's landing at an injector whose interface also takes in its cluster's band.
 constexpr double kHeadGo = 2000.0;
 constexpr double kHeadStream = 33.0;
 constexpr double kHeadLanding = 250.0;
 constexpr double kHeadIssue = 85.0;
-// NEO_CHANNELS's head-first wave (kNeoChannelsHead*), on one timeline from the readers' first read: a tile page's DRAM
-// issue and what a share's send waits for beside its issue (Landing: DRAM's latency and the injector's own send); a
-// tile's multicast stream where the next multicast follows at once (the receivers' L1 takes the tiles in), or its time
-// on the link and a multicast's fixed cost where the next injector first has to see the landing word (a short
-// share); a bias tile's rows read and what the bias costs beside its tiles; the most shares read from DRAM at once; a
-// last share of more tiles is halved where a reader is free; the first pass group goes out in two halves where a
-// member is free.
+// NEO_CHANNELS's head-first wave (kNeoChannelsHead*), in the rule's relative weights: a tile page's DRAM issue and
+// what a share's send waits for beside its issue (Landing: the read's wait at DRAM and the injector's own send); a
+// tile of a multicast where the next multicast follows at once (the receivers' L1 takes the tiles in), or a tile on
+// the link and a multicast's fixed weight where the next injector first has to see the landing word (a short
+// share); a bias tile's rows read and what the bias weighs beside its tiles; the most shares read from DRAM at
+// once; a last share of more tiles is halved where a reader is free; the first pass group goes out in two halves
+// where a member is free.
 constexpr double kNeoChannelsHeadIssue = 53.0;
 constexpr double kNeoChannelsHeadLanding = 500.0;
 constexpr double kNeoChannelsHeadStream = 33.0;
