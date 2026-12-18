@@ -439,6 +439,9 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         throw std::invalid_argument(w_.il ? "this weight is read tile by tile in place (1D / 2D plans only)"
                                           : "transpose_a / in0_column_offset / a sub-device: 1D / 2D plans only");
     }
+    if (epi_.rm && th && *th != 32) {  // NAT17: the row-major pass and row writers take 32-row tiles (matmul_io)
+        throw std::invalid_argument("a row-major output needs 32-row activation tiles");
+    }
     if (tiles_only && th && *th != 32) {
         throw std::invalid_argument("a weight read tile by tile needs 32-row activation tiles");
     }
@@ -524,7 +527,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
                         continue;
                     }
                     const auto sh = bands::shape5(w_, e, M, P, th, cs, ks, std::nullopt, cb_room_);
-                    if (!sh || (th && sh->th != *th)) {
+                    if (!sh || (th && sh->th != *th) || (epi_.rm && sh->th != 32)) {  // (NAT17: rm 32-row tiles)
                         continue;
                     }
                     for (const auto& v : bp_.variants(P, cs, ks, M, th)) {
