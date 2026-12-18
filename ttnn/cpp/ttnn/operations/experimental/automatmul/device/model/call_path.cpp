@@ -37,6 +37,7 @@
 #include <tt-metalium/mesh_device.hpp>
 #endif
 
+#include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
 #include "../bands/bands_geometry.hpp"
 
