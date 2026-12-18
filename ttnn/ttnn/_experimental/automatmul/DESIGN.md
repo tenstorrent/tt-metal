@@ -13240,8 +13240,9 @@ program (`build_ring_strided_reduce_scatter_async_program_artifacts` with `fused
 / 2`: FUSE_RS_ADDCMUL in its reduction kernel, a / b read by its reader), the program tt-metal's fused MMRS runs, as a
 standalone device operation on automatmul's p (tt's standalone `strided_reduce_scatter_async` passes no ternary). Its
 unit block (the strided order; MMRS passes its matmul's blocks) is up to 8 x 8 tiles, N a divisor of the slice. Served
-natively on a closed ring with a / b in p's dtype, the output placed as asked (interleaved or sharded: the RS writer's
-accessor, as tt-metal's MMRS; the interleaved-only condition is gone). Off a closed ring: the RS as before then one
+natively on a closed ring with a / b in p's dtype into an interleaved output (DRAM / L1). A sharded memory_config:
+written interleaved, then one to_memory_config, beyond tt-metal: its strided RS writer does not build with a sharded
+output (`output_addrgen` undeclared under its sharded define; QB2 291966, SUPPORT_MATRIX defect T-5). Off a closed ring: the RS as before then one
 ttnn.addcmul (in the RS weight's `last_info()["io"]`), beyond tt-metal (its MMRS refuses every topology but Ring).
 Operands in another dtype than p: tt-metal's MMRS accepts them (its validation checks each dtype alone) but its RS
 step reads them with p's page size into CBs of p's format (`strided_reduce_scatter_async_program.cpp` CBs c_in5 / c_in6
@@ -13260,7 +13261,12 @@ and Galaxy rings / lines): 32 runs, 118 programs, doors OK, RVL SAFE, fabric off
 planning <= 57 ms. Mock JIT (sandbox, mock Blackhole Galaxy / 4 x P150, kernels built, results not checked):
 mm2d_compute with AMM_TERN 1 / 2 and s 1 / 0.5 / 0.75, the in0 readers, the fused AG and the split 2D calls ran; the RS
 addcmul built tt-metal's strided RS kernels with FUSE_RS_ADDCMUL on the 4-chip ring and took the route on the
-Galaxy mock's line axis. Device: exabox 291966 (QB2) / 291967 (Galaxy), queued; results to be added.
+Galaxy mock's line axis. Device, first run (QB2 291966, tree c5242e8d697, stopped after phase 2): the mixed-dtype
+measurement above (T-4); every addcmul 2D program refused by the launch guard's K18 (the in0 credit balance: the
+addcmul receivers `amm_in0_rcv.cpp` were missing from its receiver set; their runtime args 0 / 1 name the sender as
+xrs_in0_receiver's; fixed, offline `grd=1` on the 32 addcmul cases: 118 programs GRD OK); the RS addcmul with a sharded
+output hit T-5. Confirmation runs on 6c74077edd8 (head 61db5279539 merged): QB2 293300, Galaxy 291967; results to be
+added.
 
 ### 2.64 The DRAM prefetcher's global circular buffer, served natively (GCB, 2026-12-17)
 
