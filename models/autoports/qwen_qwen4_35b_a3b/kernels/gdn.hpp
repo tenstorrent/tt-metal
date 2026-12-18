@@ -16,6 +16,11 @@
 #pragma once
 #include "common.hpp"
 
+// Optional compute-side timestamps: the including kernel defines Q4_TS(i) (see gdn_layer.cpp); no-op otherwise.
+#ifndef Q4_TS
+#define Q4_TS(i)
+#endif
+
 namespace q4::gdn {
 
 constexpr uint32_t NX = 17;  // x tiles: q4 k4 v4 z4 ba1
@@ -233,11 +238,17 @@ template <
     uint32_t cb_o0,
     uint32_t cb_O>
 ALWI void user_step(uint32_t b, bool first) {
+    if (b == 0) {
+        Q4_TS(21);
+    }
     // 1. row extraction q0,k0 (from qk) and v0 (from y[8..11])
     cb_reserve_back(cb_qkv0, 12);
     mm_row(cb_cst, C_Q32 + b, cb_qk, 0, 8, cb_qkv0, 0);
     mm_row(cb_cst, C_Q32 + b, cb_y, 8, 4, cb_qkv0, 8);
     cb_push_back(cb_qkv0, 12);
+    if (b == 0) {
+        Q4_TS(22);
+    }
     // 2. scalars: t1 = Q32_b @ gb (row 0 = [g_b, beta_b, ...] in cols 0 of slots), then dec = exp(E0 @ t1[g])
     cb_reserve_back(cb_t1, 2);
     mm_row(cb_cst, C_Q32 + b, cb_gb, 0, 2, cb_t1, 0);
@@ -269,6 +280,9 @@ ALWI void user_step(uint32_t b, bool first) {
     cb_wait_front(cb_sc, 2);
     cb_wait_front(cb_qkv0, 12);
 
+    if (b == 0) {
+        Q4_TS(23);
+    }
     // 3. state view
     cb_wait_front(cb_S, 16);
     cb_reserve_back(cb_sv, 16);
@@ -289,6 +303,9 @@ ALWI void user_step(uint32_t b, bool first) {
     cb_push_back(cb_sv, 16);
     cb_wait_front(cb_sv, 16);
 
+    if (b == 0) {
+        Q4_TS(24);
+    }
     // 4. vr = dec * (k0 . S)    k0 = qkv0[4..7]
     cb_reserve_back(cb_vr, 4);
     for (uint32_t n = 0; n < 4; n++) {
@@ -312,6 +329,9 @@ ALWI void user_step(uint32_t b, bool first) {
     cb_pop_front(cb_sv, 16);
     cb_wait_front(cb_vr, 4);
 
+    if (b == 0) {
+        Q4_TS(25);
+    }
     // 5. u = (v0 - vr) * beta   (beta at [0,0]; only row 0 matters)
     cb_reserve_back(cb_u, 4);
     for (uint32_t n = 0; n < 4; n++) {
@@ -333,6 +353,9 @@ ALWI void user_step(uint32_t b, bool first) {
     cb_pop_front(cb_vr, 4);
     cb_wait_front(cb_u, 4);
 
+    if (b == 0) {
+        Q4_TS(26);
+    }
     // 6. kc = transpose(k0)
     cb_reserve_back(cb_kc, 4);
     cfg_un(cb_qkv0, cb_kc);
@@ -348,6 +371,9 @@ ALWI void user_step(uint32_t b, bool first) {
     cb_push_back(cb_kc, 4);
     cb_wait_front(cb_kc, 4);
 
+    if (b == 0) {
+        Q4_TS(27);
+    }
     // 7. S' = dec * S + kc (x) u   (3 state tiles + dec per DST batch)
     cb_reserve_back(cb_sn, 16);
     cb_reserve_back(cb_snv, 16);
@@ -389,6 +415,9 @@ ALWI void user_step(uint32_t b, bool first) {
     cb_pop_front(cb_sc, 2);
     cb_wait_front(cb_snv, 16);
 
+    if (b == 0) {
+        Q4_TS(28);
+    }
     // 8. o0 = q0 . S'
     cb_reserve_back(cb_o0, 4);
     cfg_mm(cb_qkv0, cb_snv, cb_o0);
@@ -409,6 +438,9 @@ ALWI void user_step(uint32_t b, bool first) {
     cb_wait_front(cb_o0, 4);
     // cb_sn (exact copy) is consumed and popped by BRISC (state write-back)
 
+    if (b == 0) {
+        Q4_TS(29);
+    }
     // 9. O += P32_b @ o0
     if (!first) {
         cb_wait_front(cb_O, 4);

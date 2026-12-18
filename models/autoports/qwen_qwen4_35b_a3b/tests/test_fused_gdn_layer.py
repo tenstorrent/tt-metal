@@ -503,6 +503,12 @@ def main():
                     f"hub of mcast {r(st[HUB,1,4])}, hub go {r(st[HUB,0,14])}, gdn out ready {r(st[GDN,1,4].max())}, hub xf mcast {r(st[HUB,1,3])}, proj-only w ready {r(st[64:93,0,2].max())}, gdn consts {r(st[GDN,0,1].max())}; "
                     f"core starts min/max {r(st[:,0,0].min())}/{r(st[:,0,0].max())}"
                 )
+            g0 = GDN[0]
+            tt_ = ts[0, g0, 1, 100:130].astype("int64")
+            base_ = tt_[0]
+            names = {0: "start", 1: "conv", 2: "qknorm", 3: "gates", 4: "users", 5: "outnorm"}
+            print("GDN core 0 TRISC (ticks from conv start):", {names[i]: int(tt_[i] - base_) for i in range(6)})
+            print("  user 0 phases:", [int(tt_[20 + k] - base_) for k in range(1, 10)])
     finally:
         ttnn.close_mesh_device(md)
 

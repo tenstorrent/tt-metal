@@ -5,6 +5,16 @@
 //   GDN output multicast to HC cores -> out-proj (HC core j: column tile j) -> 2-chip all-reduce (gather to the
 //   hub, fabric to the other chip's HC cores) -> HC combine h + y * inj -> hyper state out.
 // CB placement is per role; remote CB addresses = base (cb_ts) + host-computed offsets (LayoutAlloc).
+#include "common.hpp"
+#if defined(TRISC)
+// compute timestamps (UNPACK thread) into the BRISC half of cb_ts, slots 100+ (BRISC flushes last on GDN cores)
+#define Q4_TS(i)                                                                                                       \
+    UNPACK(                                                                                                            \
+        (reinterpret_cast<volatile tt_l1_ptr uint64_t*>(get_tile_l1_byte_address(NCT("cb_ts"), 0) + 2048)[100 + (i)] = \
+             get_timestamp()))
+#else
+#define Q4_TS(i)
+#endif
 #include "hc_mix.hpp"
 #include "gdn.hpp"
 #if defined(DM)
@@ -631,9 +641,13 @@ void kernel_main() {
     }
     if constexpr (Role::gdn) {
         const uint32_t h = idx - GDN0;
+        Q4_TS(0);
         gdn::conv<cb_gx, cb_cs, cb_cw, cb_y>();
+        Q4_TS(1);
         gdn::qk_norm<cb_y, cb_cst, cb_gsq, cb_rn, cb_qk>(eps_bits);
+        Q4_TS(2);
         gdn::gates<cb_gx, cb_adt, cb_cst, cb_t, cb_gb>(h);
+        Q4_TS(3);
         cb_wait_front(cb_qk, 8);
         cb_wait_front(cb_y, gdn::NC);
         cb_wait_front(cb_gb, 2);
@@ -656,7 +670,9 @@ void kernel_main() {
                 cb_o0,
                 cb_O>(b, b == 0);
         }
+        Q4_TS(4);
         gdn::out_norm<cb_O, cb_gx, cb_cst, cb_gsq, cb_rn, cb_gnw, cb_gtmp, cb_out>(eps_bits);
+        Q4_TS(5);
     }
     if constexpr (Role::hc) {
         mm_cols<cb_of, cb_wo, cb_yp>(1);
