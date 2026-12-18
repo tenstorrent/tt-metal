@@ -76,7 +76,7 @@ Rows: rail | reel, each: peaks on 17k of 14, lag-17, 2nd difference at 17k / els
   17-frame rows on rail and reel: added to driveS2082.py (ARMS "N", voice None; its sound is kept when the
   pipeline returns one, never required) and to jobS2082.sh's completeness check; (3) the low-files finding is
   posted in chat already: carry it as one line in the ROWS note. Voice rows announced as likely 18:30 PST.
-- Job s2 (spec job-s2.spec, 16 clips: K,P,L,E,Kp,Kl,Ke,V,J on seed 42, P,L,E on 43 and 44, N:42 last) is in the
+- Job s2 = blx04 job 489, submitted 17:01 PST (spec job-s2.spec, 16 clips: K,P,L,E,Kp,Kl,Ke,V,J on seed 42, P,L,E on 43 and 44, N:42 last) is in the
   detached chain `chain2082-s2`: rc tt-project/state/runs/8494/chain2082-s2.rc, chain log
   /home/smarton/fasth3/data/t2082/kit/chain2082.log, output /home/smarton/fasth3/data/t2082/out/s2
   (frames/hf8-swap-<arm>-s<seed>.yuv, sound/...-raw.wav, rows.jsonl, done). Task 2083's job 487 was on the device
@@ -90,3 +90,9 @@ Next steps:
    listening copies hf8-swap-<arm>-s<seed>-raw.wav) and the 17-frame rows
    (`python tt-project/t2080/scratch/phase17.py --brief <yuv>` per clip), a look at the frames, then the FIRST note.
 2. Flash job f1 with the restoring swap, its rows, the ROWS note, the obligation receipt, result.json.
+- Sound and step rows: `bash tt-project/t2082/scratch/sound2082.sh s2 hf8-swap` (then `f1 flash-swap`): listening
+  copies, flac to yyz2-c31u02:/mnt/raid/smarton/fasth3-t1735/t2082 (change ledger #11636, remove by the
+  message-5106 rule at the end), reader rows, signal rows, phase17 rows, table
+  /home/smarton/fasth3/data/t2080/sound/t2082/<name>/ROWS.txt (scratch/rows2082.py). The reader's per-line fields
+  are against job 432's two lines; for arms with task 1785's one-speaker prompt (K, P, Kl, Ke) the table also
+  counts the words of task 1785's line in the recognizer's text.
