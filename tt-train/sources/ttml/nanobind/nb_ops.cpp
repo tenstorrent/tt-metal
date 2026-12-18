@@ -305,6 +305,32 @@ void py_module(nb::module_& m) {
             "does the same for the activation's grad and reduce-scatters the weight's grad back to stripes, averaged "
             "over the ring. If the weight tensor holds the gathered value by then, it is the plain linear backward.");
         py_linear.def(
+            "sharded_input_linear",
+            [](const autograd::TensorPtr& tensor,
+               const autograd::TensorPtr& weight,
+               std::optional<const autograd::TensorPtr> bias,
+               std::optional<uint32_t> cluster_axis) -> autograd::TensorPtr {
+                return ttml::ops::sharded_input_linear_op(tensor, weight, bias.value_or(nullptr), cluster_axis);
+            },
+            nb::arg("tensor"),
+            nb::arg("weight"),
+            nb::arg("bias") = nb::none(),
+            nb::arg("cluster_axis") = nb::none(),
+            "Linear on a tensor that every device holds only its stripe of along the rows (the sequence): the rows "
+            "are gathered over fabric while the matmul runs. The backward sums the activation's grad over the axis "
+            "and scatters it back along the rows inside its matmul. Where the fused ops cannot run it is the plain "
+            "linear on all_gather.");
+        py_linear.def(
+            "sharded_output_linear",
+            &ttml::ops::sharded_output_linear_op,
+            nb::arg("tensor"),
+            nb::arg("weight"),
+            nb::arg("cluster_axis") = nb::none(),
+            "Linear whose partial products are summed over the axis, every device keeping its stripe "
+            "of the rows (the sequence): the reduce-scatter runs while the matmul does. The backward gathers the "
+            "output's grad inside the matmul of the activation's grad and reads it again for the weight's grad. "
+            "Where the fused ops cannot run it is reduce_scatter on the plain linear.");
+        py_linear.def(
             "ttnn_linear_backward",
             &ttml::ops::ttnn_linear_backward,
             nb::arg("tensor"),

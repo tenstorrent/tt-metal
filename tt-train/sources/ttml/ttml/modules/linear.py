@@ -79,13 +79,18 @@ def gather_features(x, cluster_axis: int):
     return ttml.ops.distributed.all_gather(x, feature_dim, cluster_axis, ttml.ops.distributed.GradOutputType.REPLICATED)
 
 
+def _fsdp_gathers_in_matmul(weight: Parameter) -> bool:
+    """Whether ``weight`` is still the shard FSDP left for the layer's matmul to gather (``fused_linear``)."""
+    return getattr(weight, "_fsdp_fused_forward", False) and not getattr(weight, "_fsdp_gathered", False)
+
+
 def _linear(x, weight: Parameter, bias_t):
     """``x @ weight^T + bias`` for a layer's weight.
 
     Under ``ttml.fsdp.fully_shard(fused_linear=True)`` the weight may still be this device's shard along the FSDP
     axis here, of its output features or of its input features: gather it over fabric while the matmul runs.
     """
-    if getattr(weight, "_fsdp_fused_forward", False) and not getattr(weight, "_fsdp_gathered", False):
+    if _fsdp_gathers_in_matmul(weight):
         return ttml.ops.linear.sharded_weight_linear(
             x, weight.peek_tensor(), bias_t, weight._fsdp_axis, weight._fsdp_fused_dim
         )
@@ -201,6 +206,7 @@ class ColumnParallelLinear(AbstractModuleBase):
         self.gather_output = gather_output
         self.sequence_parallel = sequence_parallel
         self.replicate_input = replicate_input
+        self.fused_sequence_parallel = False  # set by ttml.parallel.fuse_sequence_parallel
         self.axis_name = axis_name
         self.cluster_axis = ttml.mesh().axis_index(axis_name)
         # The declaration is only recorded here; ttml.distributed_checkpointing checks it when a checkpoint is planned.
@@ -230,10 +236,16 @@ class ColumnParallelLinear(AbstractModuleBase):
             self.bias = None
 
     def forward(self, x):
-        if self.replicate_input:
-            x = replicate_for_tp(x, self.cluster_axis, self.sequence_parallel)
         bias_t = self.bias.tensor if self.bias is not None else None
-        x = _linear(x, self.weight, bias_t)
+        # A matmul gathers one operand: where FSDP has it gather the weight, the sequence collective stays separate.
+        if self.fused_sequence_parallel and not _fsdp_gathers_in_matmul(self.weight):
+            if ttml.sharding.shard_dim(x, self.cluster_axis) != SEQUENCE_DIM:
+                raise _input_layout_error("A column-parallel layer", x, "sharded along the sequence", self.cluster_axis)
+            x = ttml.ops.linear.sharded_input_linear(x, self.weight.tensor, bias_t, self.cluster_axis)
+        else:
+            if self.replicate_input:
+                x = replicate_for_tp(x, self.cluster_axis, self.sequence_parallel)
+            x = _linear(x, self.weight, bias_t)
         if self.gather_output:
             x = gather_features(x, self.cluster_axis)
         return x
@@ -273,6 +285,7 @@ class RowParallelLinear(AbstractModuleBase):
         self.in_features = in_features
         self.out_features = out_features
         self.sequence_parallel = sequence_parallel
+        self.fused_sequence_parallel = False  # set by ttml.parallel.fuse_sequence_parallel
         self.axis_name = axis_name
         self.cluster_axis = ttml.mesh().axis_index(axis_name)
 
@@ -298,8 +311,11 @@ class RowParallelLinear(AbstractModuleBase):
 
     def forward(self, x):
         x = shard_features(x, self.cluster_axis)
-        x = _linear(x, self.weight, None)
-        x = sum_tp_partials(x, self.cluster_axis, self.sequence_parallel)
+        if self.fused_sequence_parallel and not _fsdp_gathers_in_matmul(self.weight):
+            x = ttml.ops.linear.sharded_output_linear(x, self.weight.tensor, self.cluster_axis)
+        else:
+            x = _linear(x, self.weight, None)
+            x = sum_tp_partials(x, self.cluster_axis, self.sequence_parallel)
         if self.bias is not None:
             x = ttml.ops.binary.add(x, self.bias.tensor)
         return x

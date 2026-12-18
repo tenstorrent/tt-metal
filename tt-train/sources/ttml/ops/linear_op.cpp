@@ -10,10 +10,12 @@
 #include "autograd/graph_utils.hpp"
 #include "core/compute_kernel_config.hpp"
 #include "core/distributed/distributed.hpp"
+#include "ops/distributed/comm_ops.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/data_movement/fill_pad/fill_pad.hpp"
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
+#include "ttnn/operations/experimental/minimal_matmul/minimal_matmul.hpp"
 #include "ttnn/operations/matmul/matmul.hpp"
 #include "ttnn/operations/moreh/moreh_linear_backward/moreh_linear_backward.hpp"
 #include "ttnn/types.hpp"
@@ -233,6 +235,164 @@ autograd::TensorPtr sharded_weight_linear_op(
     };
 
     out->set_node(autograd::add_backward_node(std::move(grad), out, weight, tensor, bias));
+    return out;
+}
+
+namespace {
+
+// a^T @ b for two matrices with the same rows, a [R, A] and b [R, B]: [A, B]. Batch entries of both are more rows.
+// a is transposed first for ttnn's minimal matmul; an a whose width does not fill whole tiles goes to ttnn's matmul.
+ttnn::Tensor transposed_matmul(const ttnn::Tensor& a, const ttnn::Tensor& b) {
+    const uint32_t a_width = a.logical_shape()[-1];
+    const uint32_t b_width = b.logical_shape()[-1];
+    const uint32_t rows = a.logical_volume() / a_width;
+    const auto a_matrix = ttnn::reshape(a, ttnn::Shape({rows, a_width}));
+    const auto b_matrix = ttnn::reshape(b, ttnn::Shape({rows, b_width}));
+    if (a_width % tt::constants::TILE_HEIGHT != 0U) {
+        return ttnn_fixed::matmul(a_matrix, b_matrix, /* transpose_a */ true, /* transpose_b */ false);
+    }
+    // Subblocks of 4 x 1 tiles: the fastest shape that fits the fp32 accumulation, measured on these products.
+    const ttnn::experimental::prim::MinimalMatmulConfig config{
+        /* M_block_size */ 8U,
+        /* K_block_size */ 8U,
+        /* N_block_size */ 8U,
+        /* subblock_h */ 4U,
+        /* subblock_w */ 1U,
+        a.device()->compute_with_storage_grid_size()};
+    return ttnn::experimental::minimal_matmul(
+        ttnn::transpose(a_matrix, -2, -1),
+        b_matrix,
+        /* bias_tensor */ std::nullopt,
+        /* fused_activation */ std::nullopt,
+        config,
+        /* memory_config */ std::nullopt,
+        /* dtype */ std::nullopt,
+        core::ComputeKernelConfig::matmul());
+}
+
+}  // namespace
+
+autograd::TensorPtr sharded_input_linear_op(
+    const autograd::TensorPtr& tensor,
+    const autograd::TensorPtr& weight,
+    const autograd::TensorPtr& bias,
+    const std::optional<uint32_t> cluster_axis) {
+    const auto& stripe_shape = tensor->get_value().logical_shape();
+    const int rows_dim = static_cast<int>(stripe_shape.rank()) - 2;
+    // Fused only where the backward is fused too: its activation's grad is a matmul + reduce-scatter of the whole rows.
+    const uint32_t whole_rows = stripe_shape[-2] * ttnn_fixed::distributed::cluster_axis_size(cluster_axis);
+    if (!ttnn_fixed::distributed::supports_matmul_reduce_scatter(whole_rows, stripe_shape[-1], cluster_axis)) {
+        return linear_op(
+            distributed::all_gather(tensor, rows_dim, cluster_axis, distributed::GradOutputType::SHARDED),
+            weight,
+            bias);
+    }
+    auto out = autograd::create_tensor();
+    // The weight's grad needs the gathered input again, so with a backward to come the op keeps it in its buffer.
+    std::shared_ptr<const ttnn::Tensor> whole;
+    const bool keep = weight->get_requires_grad() && autograd::ctx().get_gradient_mode() == autograd::GradMode::ENABLED;
+    auto value = ttnn_fixed::distributed::all_gather_rows_matmul(
+        tensor->get_value(), weight->get_value(), cluster_axis, /* transpose_b */ true, keep ? &whole : nullptr);
+    if (bias != nullptr) {
+        value = ttnn::add(value, bias->get_value());
+    }
+    out->set_value(value);
+
+    autograd::GradFunction grad = [weight, bias, tensor, out, cluster_axis, rows_dim, whole]() {
+        const auto& out_grad = out->get_grad();
+        const auto& stripe = tensor->get_value();
+        const auto& weight_value = weight->get_value();
+        const uint32_t out_features = out_grad.logical_shape()[-1];
+        // The rows of all batch entries (dims before the last two).
+        const uint32_t all_rows = out_grad.logical_volume() / out_features;
+
+        // The activation's grad, out_grad @ weight, is a partial sum on every device: summed over the axis, every
+        // device keeps the rows of its own stripe.
+        if (tensor->get_requires_grad()) {
+            const auto tensor_grad = ttnn_fixed::distributed::matmul_reduce_scatter(
+                out_grad, weight_value, cluster_axis, /* transpose_a */ false, /* transpose_b */ false);
+            tensor->add_grad(ttnn::reshape(tensor_grad, stripe.logical_shape()));
+        }
+
+        // The weight's grad, out_grad^T @ all_gather(tensor).
+        if (weight->get_requires_grad()) {
+            // The forward kept the gathered tensor, unless the weight was frozen then.
+            const auto gathered =
+                whole != nullptr ? *whole : ttnn_fixed::distributed::all_gather(stripe, rows_dim, cluster_axis);
+            auto weight_grad = ttnn::reshape(transposed_matmul(out_grad, gathered), weight_value.logical_shape());
+            core::distributed::label_grad_like_parameter_shards(weight_value, weight_grad);
+            weight->add_grad(weight_grad);
+        }
+
+        if (bias && bias->get_requires_grad()) {
+            auto reshaped_bias_grad =
+                ttnn_fixed::sum_over_dim(ttnn::reshape(out_grad, ttnn::Shape({all_rows, out_features})), /* axis */ 0);
+            auto bias_grad = ttnn::reshape(reshaped_bias_grad, bias->get_value().logical_shape());
+            core::distributed::label_grad_like_parameter_shards(bias->get_value(), bias_grad);
+            bias->add_grad(bias_grad);
+        }
+    };
+
+    out->set_node(autograd::add_backward_node(std::move(grad), out, weight, tensor, bias));
+    return out;
+}
+
+autograd::TensorPtr sharded_output_linear_op(
+    const autograd::TensorPtr& tensor, const autograd::TensorPtr& weight, const std::optional<uint32_t> cluster_axis) {
+    const auto& input_shape = tensor->get_value().logical_shape();
+    const int rows_dim = static_cast<int>(input_shape.rank()) - 2;
+    const uint32_t rows = input_shape[-2];
+    const uint32_t out_features = weight->get_value().logical_shape()[-2];
+    if (!ttnn_fixed::distributed::supports_matmul_reduce_scatter(rows, out_features, cluster_axis)) {
+        return distributed::reduce_scatter(linear_op(tensor, weight, nullptr), rows_dim, cluster_axis);
+    }
+    auto out = autograd::create_tensor();
+    out->set_value(ttnn_fixed::distributed::matmul_reduce_scatter(
+        tensor->get_value(), weight->get_value(), cluster_axis, /* transpose_a */ false, /* transpose_b */ true));
+
+    autograd::GradFunction grad = [weight, tensor, out, cluster_axis, rows_dim]() {
+        const auto& out_grad = out->get_grad();
+        const auto& tensor_value = tensor->get_value();
+        const auto& weight_value = weight->get_value();
+
+        const bool weight_needs_grad = weight->get_requires_grad();
+        if (!weight_needs_grad && !tensor->get_requires_grad()) {
+            return;
+        }
+        // Every device holds its stripe of the output's grad along the rows. The activation's grad,
+        // all_gather(out_grad) @ weight, gathers the stripes inside its matmul.
+        std::shared_ptr<const ttnn::Tensor> whole_grad;
+        if (tensor->get_requires_grad()) {
+            auto tensor_grad = ttnn_fixed::distributed::all_gather_rows_matmul(
+                out_grad,
+                weight_value,
+                cluster_axis,
+                /* transpose_b */ false,
+                weight_needs_grad ? &whole_grad : nullptr);
+            tensor->add_grad(ttnn::reshape(tensor_grad, tensor_value.logical_shape()));
+        }
+
+        // The weight's grad, all_gather(out_grad)^T @ tensor, needs no second gather: that op left the gathered grad
+        // in its buffer. Without an activation's grad to compute there is no such op, and the grad is gathered alone.
+        if (weight_needs_grad) {
+            const auto gathered = whole_grad != nullptr
+                                      ? *whole_grad
+                                      : ttnn_fixed::distributed::all_gather(out_grad, rows_dim, cluster_axis);
+            // The forward is tensor @ weight^T: the weight is that matmul's second operand.
+            auto weight_grad = *ttnn_fixed::matmul_backward(
+                                    tensor_value,
+                                    weight_value,
+                                    gathered,
+                                    /* transpose_a */ false,
+                                    /* transpose_b */ true,
+                                    {.a = false, .b = true})
+                                    .second;
+            core::distributed::label_grad_like_parameter_shards(weight_value, weight_grad);
+            weight->add_grad(weight_grad);
+        }
+    };
+
+    out->set_node(autograd::add_backward_node(std::move(grad), out, weight, tensor));
     return out;
 }
 
