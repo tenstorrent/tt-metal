@@ -71,7 +71,10 @@ class NemoChonkForCausalLM:
         env = os.environ.get("NEMOCHONK_KV_TOKENS")
         if env:
             return int(env)
-        return int(max_model_len or 1048576) + 65536
+        # measured (job model_prefill5): 5.86 GiB free per chip after weights; MQA KV + indexer keys are sequence-
+        # sharded at 2.32 KB/token/chip; ~2.5 GiB kept for prefill workspace (8192-token chunks) and traces
+        # -> 9216 blocks of 128 = 1,179,648 tokens (covers one 1M-token request)
+        return 9216 * 128
 
     def __init__(self, generator: NemoGenerator, vllm_config=None):
         self.gen = generator

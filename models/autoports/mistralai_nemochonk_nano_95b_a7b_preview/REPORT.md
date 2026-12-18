@@ -36,6 +36,13 @@ All 40 blocks on the 1x4 mesh, plain-text prompt (prose + start of a Python func
 Greedy continuation by 1-token prefill steps: '        s = s + x\n    return s\n\nThis' (correct code). No fp32
 golden (denied, see log).
 
+## Served path smoke (07:20Z, job smoke1; real adapter, interim decode vehicle = 1-token prefill rows)
+vLLM 0.32.0 + plugin with the mistral reasoning and tool parsers: a chat request with reasoning_effort "low" returned
+separate reasoning ("I need respond to user: ... traditional RYB ... vs additive RGB ...") and content ("Red, yellow,
+and blue (in the traditional RYB color model).") with reasoning_tokens counted (107 of 125). Every decode step was
+host-sampled (125/125, the parsers' grammar; work item for the serving-sampling agent). reasoning_effort "none" is
+rejected with 400 (not a valid value in mistral_common). Interim decode ~0.33 s/token: not a speed number.
+
 ## Measured hardware facts (QB2, this host; tools/probe/RESULTS.md, stage READMEs)
 - AICLK 1350 MHz under mesh open and DRAM-streaming decode; ~950 MHz (900-1093) under full-grid compute-bound matmul
   -> prefill FPU floors use 0.95 GHz, decode 1.35 GHz.
