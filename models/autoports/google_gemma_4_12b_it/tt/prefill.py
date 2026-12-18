@@ -158,10 +158,10 @@ class Gemma4Prefill:
         # every K chunk up to the diagonal; the streaming one narrows to the window itself)
         self.sliding_shift = os.environ.get("GEMMA4_PREFILL_SL_SHIFT", "1") == "1"
         self.sliding_qsplit = int(os.environ.get("GEMMA4_PREFILL_SL_QSPLIT", "1024"))
-        assert self.sliding_qsplit % self.align == 0
         # segment start alignment: SDPA needs chunk_start % q_chunk == chunk_start % k_chunk == 0
         self.align = max([ALIGN] + [c for qk in self.sdpa_chunks.values() for c in qk])
         assert all(self.align % c == 0 for qk in self.sdpa_chunks.values() for c in qk)
+        assert self.sliding_qsplit % self.align == 0
         self.sdpa_prog = {
             full: ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=self.grid,
