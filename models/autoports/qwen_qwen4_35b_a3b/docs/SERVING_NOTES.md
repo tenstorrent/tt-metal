@@ -791,7 +791,54 @@ Setup: card sampling, thinking (reasoning_effort high, preserve_thinking), mode 
 - **Served-speed accounting:**
   - prompt tokens 3,056,262, of which 2,924,864 came from the prefix cache (**95.7%**);
   - 0 preemptions;
-  - generation 102,824 tokens in 3,695 s = 27.8 tok/s aggregate at concurrency 2. Most of the wall time was long-context decode (60K context) and the agent's own tool time.
+  - generation 102,824 tokens in 3,695 s = 27.8 tok/s aggregate at concurrency 2. (Corrected in 7.9: tool time was under 2%; decode at the B=32 bucket and prefill recomputed from 0 took the time.)
 - **Scan:** two `audit_command` flags in kombu, both benign. One is `git stash` / `stash pop` of the agent's own working tree around a check; the other is `pip install flake8`, which has no network (`--network none`). There is no fetch of a fix and no read of /tests or /solution.
 - **Long agentic trajectory:** kombu's traj.json (50 messages, 38K tokens at the 20:45Z copy) went to the accuracy agent, whose reference encoding matched the served prompt_tokens on 4 calls.
 - **For a decision:** to rerun with max-model-len 131072 or 262144. That trades KV-pool concurrency: `QWEN4_KV_TOKENS` 393216 holds 3 users at 131K or 1 at 262K. deepswe113 at concurrency 8 would need far more KV than this card has at full context.
+
+### 7.9 deepswe-short's 3695 s, prefix-reuse fix, max-model-len (21:28–22:00Z)
+**Where the 3695 s went.** Sources: adapter stats at shutdown in logs/served_ds1.log, and replies.jsonl / results.jsonl.
+- **Decode, about 2380 s (64%).** 54,275 fused steps at 43.8 ms host-blocked per step (`call`).
+  - With 2 users the decoder runs the B=32 trace (~41 ms per step), giving 1.89 tokens per step, about 22.8 tok/s per user.
+  - The fix in progress is in MoE: honour the `active` mask so inactive rows stop pulling junk experts.
+  - The adapter already writes the positions with pos = -1 for empty rows on every batch change (`reload_inputs` -> `write_positions`).
+- **Prefill, 1231 s (33%).** 2,352,966 tokens were prefilled, although only ~131K of the 3.06M prompt tokens were uncached.
+  - 62 of 79 prefill rows recomputed from position 0 (`recompute 62, block_mismatch 62, restores 11`).
+  - vLLM reported 95.7% cached; about 94% of the prefill time was redundant.
+- **Tool and harness, ~61 s (<2%):** agent_seconds minus the sum of LLM call seconds (kombu 50 s, anko 11 s). The verifiers took 30 s and 4 s.
+- **Host gap, ~85 s (2%):** wall minus device busy.
+
+**Cause of the recompute** (logs/served_reuse1.log, `QWEN4_SNAP_DEBUG=1`, root 987d8a8e1c0):
+- Two sessions computed the same prefix concurrently (deepswe: the shared system + tools prompt of the two tasks' first calls).
+- On the next turn vLLM's page table mixes blocks of both runs: one run's blocks for the leading hashes, the other's after. An example: `req blocks [1..6]..[67,68,69]` against a snapshot saved with `[36..41]..[67,68,69]`.
+- The snapshot key (tokens + exact block ids) then matches no snapshot, and the row recomputes from 0.
+
+**Fix** (5ff4bdd4cfe, `QWEN4_SNAP_XBLOCK=1` default): when no snapshot matches the blocks exactly, restore the newest snapshot of the same token prefix.
+- The key is a blake2b hash of exactly `tokens[:s]` plus `s`, so the restored state covers exactly the tokens up to the restore point.
+- The GDN / conv / PLE state is a function of the tokens only. The mixed blocks differ from the state's own run only at bf16 rounding of other padded shapes (failure 1 above).
+
+**Checks** (logs/served_reuse2.log, root 5ff4bdd4cfe, 21:46–21:50Z):
+- **Replay of the kombu and anko trajectories:** the first 14 calls each, concurrently. Cached 301,440 of 370,841 prompt tokens (81.3%).
+  - Adapter: `restores 33, restores_xblock 2, recompute 0, continuations 8`.
+  - Both xblock restores sat at the shared-prefix point: 2176 in the synthetic sessions, 1216 at anko call 2.
+  - In deepswe1 the same anko calls had all recomputed from 0.
+- **Resume vs cold:** the last replayed prompt, greedy, 48 tokens, the cold copy with a fresh `cache_salt`.
+  - kombu: cached 19,008 vs 0, 1.9 s vs 9.8 s; tokens identical 48/48; max |dlogprob| 0.22.
+  - anko: cached 49,088 vs 0, 2.0 s vs 26.7 s; tokens first differ at index 1 (dlogprob 0.09).
+  - Not bit-identical: the cold prefill runs other chunk shapes than the turn-by-turn history. Same class as failure 1.
+- **Offline tests/test_vllm_adapter.py, new check 3d** (mixed page table -> restore_xblock):
+  - KL 0.00000 at the default `QWEN4_SNAPSHOT_MIN=1024`.
+  - With `QWEN4_SNAPSHOT_MIN=0` (logs/adtest_min0.log), 3d restores the chunked run's snapshot and gives the same top-1 1242 vs 248044 that check 3b gave at 14:33, before this change (KL 7.35; the known hard prompt of failure 1).
+  - The strict-KL FAILs in the default run ("chunked A" 0.051, "control" 0.065, "remapped row 1" 0.032) come from QWEN4_SNAPSHOT_MIN=1024. It stops splitting the test's ~300-token prompts, so the one-shot references run other shapes. All three pass with MIN=0.
+  - The test's thresholds assume split rows; they are not an adapter regression.
+
+**max-model-len 262144 does not build** (logs/served_long1.log, root 2bb5d16cddd).
+- Error: `qsa_layer: CBs end at 0x1be7c0 (base 0x2d7c0 + 1604.0 KB) past the lowest L1 buffer at 0x17bd80`.
+- The QSA attention cores' DM scratch scales with the page-table width MB: `keys` and `cand` are keys_tiles x 4 KB each, `pt` is MB x 4 B. At B=32, G=1, so one core holds a user's whole key list.
+- 131072 (MB 2048) is ~2.6 KB over as well. The fix (keys / cand out of L1, or streamed) is with the QSA owner.
+- The interim is 122880 (MB 1920). The decoder builds at that width (logs/served_long2.log). Prefill warm-up then fails because `_warm_qsa` warms context bucket 131072 at p0 = 131072 - Tp, past the 1920-block page-table row (`_pages`: broadcast (0,) into (2,)). The fix is with the prefill owner.
+- Other length-dependent pieces, as read:
+  - The plugin's KV pool is independent of max-model-len: 393216 + 64 x 32 = 395,264 tokens, 6176 blocks.
+  - CTX_BUCKETS reach 2^20.
+  - The prefill rope is computed on the host per position.
+- Warm-up: warmup_shapes at ctx 65536 takes 20.3 s with a warm JIT and 415 s cold (2037 programs). Above 65536 it adds 2 QSA context buckets per Tp at 122880 / 262144.
