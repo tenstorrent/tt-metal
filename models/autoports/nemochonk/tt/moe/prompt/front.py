@@ -34,7 +34,7 @@ class Prompt:
     pull_rows = 8
     gate_panels = True
     share_tiles = False
-    paired_shared = False
+    paired_shared = None
     overlap_sum = True
     half_sum = None  # choose the panel length from the physical prompt bucket
     stream_tail = True
@@ -79,6 +79,12 @@ class Prompt:
         self.side = self.side_shortcut and self.l1
         if self.side:
             assert self.precise_read and not self.share_tiles and Pipeline.shared_network < 2
+        if self.paired_shared is None:
+            self.paired_shared = int(
+                self.partitioned
+                and self.l1
+                and not (self.share_tiles or self.side or Pipeline.shared_network or self.guard_projection)
+            )
         self.spares = []
         if self.paired_shared:
             assert self.partitioned and self.l1 and not (self.share_tiles or self.side or Pipeline.shared_network)

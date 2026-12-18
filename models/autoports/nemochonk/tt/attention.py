@@ -89,8 +89,11 @@ class Attention:
         if mode is None:
             if batch == 1 and long_table:
                 mode = "tp_filter_dual"
-            elif batch == 16 and groups == 4 and block % 32 == 0 and capacity >= 4096:
-                mode = "heads_bins" if kv.shape[-1] == 512 else "owners"
+            elif groups == 4 and block % 32 == 0 and capacity >= 4096:
+                if batch == 16:
+                    mode = "heads_bins" if kv.shape[-1] == 512 else "owners"
+                elif batch in (4, 8) and kv.shape[-1] == 512:
+                    mode = "heads_filter"
         lanes = None
         if batch > 1 and self.batch_mode >= 2:
             lanes = self.params, rows, x.buffer_address(), normalized.buffer_address(), peers[16:22]

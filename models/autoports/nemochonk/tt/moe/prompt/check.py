@@ -225,7 +225,7 @@ def main():
     p.add_argument("--block", type=int, nargs="+", choices=range(16), default=[Pipeline.block])
     p.add_argument("--reader-mode", type=int, nargs="+", choices=range(8), default=[Pipeline.reader_mode])
     p.add_argument("--half-sum", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.half_sum])
-    p.add_argument("--paired-shared", type=int, nargs="+", choices=(0, 1, 2), default=[int(Prompt.paired_shared)])
+    p.add_argument("--paired-shared", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.paired_shared])
     p.add_argument("--shared-network", type=int, nargs="+", choices=range(4), default=[Pipeline.shared_network])
     p.add_argument("--packet-tiles", type=int, nargs="+", choices=(2, 3, 4, 6, 8, 12), default=[Pipeline.packet_tiles])
     p.add_argument("--projection-ahead", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.projection_ahead)])
