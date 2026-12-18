@@ -121,6 +121,24 @@ def main():
             )
             if min(res.values()) < 0.999:
                 ok = False
+                hd = d[:, qkv_cols + 128 * 32 : qkv_cols + 128 * 32 + 3840]
+                dh, rh = (hd - x), (h - x)
+                bad = []
+                for n in range(120):
+                    sl = slice(32 * n, 32 * n + 32)
+                    e = ((dh[:, sl] - rh[:, sl]).norm() / rh[:, sl].norm()).item()
+                    if e > 0.02:
+                        bad.append((n, n % 8, n // 8, round(e, 3)))
+                print(f"  h-x bad tiles (n, bank, jj, rel): {bad[:40]} (count {len(bad)})")
+                print(
+                    "  h-x rel err by row:",
+                    [round(((dh[r] - rh[r]).norm() / rh[r].norm()).item(), 3) for r in range(TH)],
+                )
+                w = hw["post_attn"]
+                print(
+                    f"  post_attn |w| max {w.abs().max():.2f} mean {w.abs().mean():.3f}; |x| {x.abs().max():.1f};"
+                    f" |rms(o)*w| max {rh.abs().max():.2f}; |h| max {h.abs().max():.2f}"
+                )
                 # per-stage localisation
                 print("  q rows pcc:", [round(pcc(d[r, : q.shape[1]], q[r]), 4) for r in range(4)])
             # timing (no trace; includes enqueue)
