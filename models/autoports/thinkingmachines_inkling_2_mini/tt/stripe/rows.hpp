@@ -124,7 +124,7 @@ static __attribute__((noinline)) void finish_rows(
                 }
 #ifdef INK_CORRECT_CTRL
                 if (controlled) {
-                    save_activation(out + z * 3072 + j / 32 * 1024 + j % 32 / 16 * 256, y, true, true);
+                    save_pair(out, z, j, y);
                     continue;
                 }
 #endif

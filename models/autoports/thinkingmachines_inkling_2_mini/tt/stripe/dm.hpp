@@ -204,7 +204,12 @@ inline void writer(
     bool retain = false,
     unsigned first_row = 0) {
     const Noc noc;
-    DataflowBuffer scratch(8), x(9), gather(10), norms(12), down(16);
+    DataflowBuffer scratch(8), x(9), gather(10), norms(12);
+#ifdef INK_TINY_DOWN
+    DataflowBuffer down(52);
+#else
+    DataflowBuffer down(16);
+#endif
     stamp(0);
 #ifndef INK_WIDE_PIPE
     fetch<Separate>(local, blocks, controlled, branch, states, params, count, retain, first_row, group.arg);
@@ -242,7 +247,10 @@ inline void writer(
     stamp(6);
     for (unsigned k = 0; k < 4; ++k) {
         auto peer = (k / 2) * 4 + (local / 12) * 2 + k % 2;
-#if defined(INK_CTRL_PACKET) && defined(INK_CORRECT_CTRL)
+#ifdef INK_TINY_DOWN
+        // Aligned contiguous tiles include the two terms and any padding.
+        group.send(pair, (k / 2) * 1536, peer, x.get_write_ptr() + (local % 12) * 1536, 1536);
+#elif defined(INK_CTRL_PACKET) && defined(INK_CORRECT_CTRL)
         // A peer always receives three adjacent tiles. Keep the destination
         // coordinate and the live fragment length in the packet registers.
         auto xy = group.coord(peer);
@@ -311,7 +319,7 @@ inline void writer(
         stamp(8);
 #ifdef INK_CTRL_PULL
         // The eight producers publish readiness. The 24 consumers pull
-        // in staggered order, before the next norm exchange retires CB16.
+        // in staggered order, before the next norm exchange retires the tile.
     }
 #ifdef INK_STRIPE_TREE
     ready(group, local, 7, 8);
@@ -325,6 +333,9 @@ inline void writer(
         unsigned peer = (local + p) % 8;
         auto xy = group.coord(peer);
         auto src = down.get_read_ptr();
+#ifdef INK_TINY_DOWN
+        noc_async_read<1024>(get_noc_addr(xy & 255, xy >> 8, src), gather.get_write_ptr() + peer * 1024, 1024);
+#else
         auto dst = gather.get_write_ptr() + peer * 4096;
 #ifdef INK_CORRECT_CTRL
         constexpr unsigned faces = 4;
@@ -340,10 +351,14 @@ inline void writer(
                 noc_async_read_one_packet_with_state(src + j * 1024, dst + j * 1024);
             }
         }
+#endif
     }
     noc_async_read_barrier();
 #else
         for (unsigned p = 0; p < 24; ++p) {
+#ifdef INK_TINY_DOWN
+            group.send(down, 0, p, gather.get_write_ptr() + local * 1024, 1024);
+#else
 #ifdef INK_CORRECT_CTRL
             if (count == 16) {
                 group.send(down, 0, p, gather.get_write_ptr() + local * 4096, 4096);
@@ -355,6 +370,7 @@ inline void writer(
 #endif
                 group.send(down, off, p, gather.get_write_ptr() + local * 4096 + off, count * 64);
             }
+#endif
         }
         group.notify(24, 7);
         down.pop_front(1);

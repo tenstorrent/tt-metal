@@ -93,24 +93,34 @@ inline vuint16m2_t round_bf16(Vec value) {
     // to infinity, but cannot saturate this integer representation.
     return __riscv_vnclipu_wx_u16m2(__riscv_vreinterpret_v_f32m4_u32m4(value), 16, __RISCV_VXRM_RNE, lanes);
 }
-inline void save_activation(uint16_t* ptr, Vec v, bool low, bool tile) {
+inline void save_activation(uint16_t* ptr, Vec v, bool low, bool tile, unsigned correction = 512) {
     auto upper = round_bf16(v);
     __riscv_vse16_v_u16m2(ptr, upper, lanes);
     if (low) {
         auto hi =
             __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vsll_vx_u32m4(__riscv_vzext_vf2_u32m4(upper, lanes), 16, lanes));
-        __riscv_vse16_v_u16m2(ptr + (tile ? 512 : width), round_bf16(sub(v, hi)), lanes);
+        __riscv_vse16_v_u16m2(ptr + (tile ? correction : width), round_bf16(sub(v, hi)), lanes);
     }
 }
 #else
-inline void save_activation(uint16_t* ptr, Vec v, bool low, bool tile) {
+inline void save_activation(uint16_t* ptr, Vec v, bool low, bool tile, unsigned correction = 512) {
     bf16_store(ptr, v);
 #if defined(INK_MOE_LOW_X) || defined(INK_LOW_QKV) || defined(INK_CORRECT_CTRL)
     if (low) {
         // Row zero is contiguous on the single-user path. Put its
         // residual after 96 BF16 values for a second 192-byte DMA.
-        bf16_store(ptr + (tile ? 512 : width), sub(v, bf16_load(ptr)));
+        bf16_store(ptr + (tile ? correction : width), sub(v, bf16_load(ptr)));
     }
+#endif
+}
+#endif
+#ifdef INK_CORRECT_CTRL
+inline void save_pair(uint16_t* out, unsigned z, unsigned j, Vec value) {
+#ifdef INK_TINY_DOWN
+    // Two 8x16 faces. Rows 0..3 hold high terms, rows 4..7 their corrections.
+    save_activation(out + z * 768 + j / 32 * 256 + (j % 32) / 16 * 128, value, true, true, 64);
+#else
+    save_activation(out + z * 3072 + j / 32 * 1024 + (j % 32) / 16 * 256, value, true, true);
 #endif
 }
 #endif
@@ -188,7 +198,7 @@ static __attribute__((noinline)) void normalize(
 #ifdef INK_CORRECT_CTRL
             if (controlled) {
                 // Separate groups of three tiles for state and message.
-                save_activation(dst + z * 3072 + j / 32 * 1024 + j % 32 / 16 * 256, y, true, true);
+                save_pair(dst, z, j, y);
                 continue;
             }
 #endif
@@ -201,12 +211,21 @@ static __attribute__((noinline)) void reduce_low(uint32_t input, uint32_t output
     auto dst = reinterpret_cast<uint16_t*>(output);
     for (unsigned j = 0; j < 4; ++j) {
         unsigned k = (j / 2) * 1024 + (j % 2) * 256;
-        auto a = add(read(src + k), read(src + k + 2048));
-        auto b = add(read(src + k + 4096), read(src + k + 6144));
+#ifdef INK_TINY_DOWN
+        constexpr unsigned step = 512;
+        auto base = src + (j / 2) * 256 + (j % 2) * 128;
+        constexpr unsigned correction = 64;
+#else
+        constexpr unsigned step = 2048;
+        auto base = src + k;
+        [[maybe_unused]] constexpr unsigned correction = 512;
+#endif
+        auto a = add(read(base), read(base + step));
+        auto b = add(read(base + 2 * step), read(base + 3 * step));
 #ifdef INK_CORRECT_CTRL
         auto hi = add(a, b);
-        auto c = add(read(src + k + 512), read(src + k + 2560));
-        auto d = add(read(src + k + 4608), read(src + k + 6656));
+        auto c = add(read(base + correction), read(base + step + correction));
+        auto d = add(read(base + 2 * step + correction), read(base + 3 * step + correction));
         save_activation(dst + k, add(hi, add(c, d)), true, true);
 #else
         bf16_store(dst + k, add(a, b));
@@ -416,7 +435,11 @@ inline void compute(
         pair.push_back(pages);
         norms.pop_front(6);
         if (local < 8) {
-#ifdef INK_TILED_PAIR
+#ifdef INK_TINY_DOWN
+            reconfig_full_operand<SrcOrder::Reverse>(9, 15);
+            pack_reconfig_data_format<true>(52);
+            project<9, 15, 52, 36, 6>();
+#elif defined(INK_TILED_PAIR)
             reconfig_data_format<SrcOrder::Reverse>(9, 15);
             pack_reconfig_data_format(16);
             project<9, 15, 16, 36, 6>();
@@ -446,8 +469,13 @@ inline void compute(
         gather.pop_front(8);
         low.wait_front(2);
         weights.wait_front(12);
+#ifdef INK_TINY_DOWN
+        reconfig_full_operand<SrcOrder::Reverse>(14, 15);
+        pack_reconfig_data_format<true>(11);
+#else
         reconfig_data_format<SrcOrder::Reverse>(14, 15);
         pack_reconfig_data_format(11);
+#endif
         matmul_block_init(14, 15);
         for (unsigned half = 0; half < 2; ++half) {
             up.reserve_back(3);

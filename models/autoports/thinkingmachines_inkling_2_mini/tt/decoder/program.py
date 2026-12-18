@@ -16,7 +16,7 @@ from ..roofline import VISITS
 from .variants import float_history, paired_cache
 
 
-def buffers(cores, stripe=False, fixed=False, dual=False, resident=False, paired=False, float_ring=False):
+def buffers(cores, stripe=False, fixed=False, dual=False, resident=False, paired=False, float_ring=False, tiny=False):
     if stripe:
         from ..stripe.program import buffers as front_buffers
     else:
@@ -40,7 +40,7 @@ def buffers(cores, stripe=False, fixed=False, dual=False, resident=False, paired
                 ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048) for i in (1, 51)
             ],
         )
-    front = front_buffers(cores)
+    front = front_buffers(cores, tiny=True) if tiny else front_buffers(cores)
     if float_ring:
         # Corrected inputs already occupy three high/low tiles per branch.
         # The 36-tile legacy row conversion never runs on this path.
@@ -180,6 +180,11 @@ def descriptor(
         raise ValueError("Stripe reuse requires the row-vector reductions")
     dual = "INK_MOE_DUAL" in variant
     compute_flags = [(name, "1") for name in variant]
+    tiny = "INK_CTRL_TINY" in variant and batch <= 4
+    if tiny:
+        if not {"INK_STRIPE", "INK_TILED_PAIR", "INK_CORRECT_CTRL"}.issubset(variant):
+            raise ValueError("Eight-row down tiles require two-term controller stripes")
+        compute_flags.append(("INK_TINY_DOWN", "1"))
     if scaled and "INK_MOE_OUTER" not in variant:
         compute_flags.append(("INK_MOE_OUTER", "1"))
     if dual:
@@ -228,6 +233,7 @@ def descriptor(
             resident="INK_RESIDENT" in variant,
             paired=paired,
             float_ring=float_ring,
+            tiny=tiny,
         ),
         sem,
         extra_semaphores=semaphores(cores),

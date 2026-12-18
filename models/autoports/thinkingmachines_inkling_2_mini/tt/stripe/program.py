@@ -8,7 +8,7 @@ from ..controller.program import buffers as ctrl_buffers
 from ..layer import buffer, kernel, workers
 
 
-def buffers(cores):
+def buffers(cores, *, tiny=False):
     cbs = ctrl_buffers(cores)
     # Ten FP32 strips per row, 16 rows. Leave CB28 space for fixed-order attention.
     cbs[0] = ttnn.CBDescriptor(
@@ -17,6 +17,20 @@ def buffers(cores):
         format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=6, data_format=ttnn.float32, page_size=6144)],
     )
     cbs[6] = buffer(cores, 12, ttnn.float32, 6)
+    if tiny:
+        # Only the controller down projection changes shape. Keep CB16
+        # at 32x32 for the remaining projections in the fused layer.
+        tile = ttnn.TileDescriptor(ttnn.Tile((8, 32)))
+        cbs[3:4] = [
+            ttnn.CBDescriptor(
+                total_size=pages * size,
+                core_ranges=cores,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(buffer_index=i, data_format=fmt, page_size=size, tile=tile)
+                ],
+            )
+            for i, pages, size, fmt in ((9, 36, 512, ttnn.bfloat16), (52, 1, 1024, ttnn.float32))
+        ]
     return cbs
 
 

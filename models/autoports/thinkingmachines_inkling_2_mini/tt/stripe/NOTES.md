@@ -159,3 +159,22 @@ Transfer bytes and face order at projection are unchanged. This cuts issue
 count from 48 to 24 on each receiver. The useful receive bound is 0.21 µs on
 the 1.56/1.53 µs QKV/MLP paths. Expect 0.4–0.7 µs per branch, 38–67 µs
 per decode step across all 48 visits.
+
+2af2f382c8e passed full offline PACK, reader, writer and MATH builds. PACK had
+no whole-vector register spills. Agent time 0.05 h including the build and hooks.
+The 6801132df88 whole-graph trial with row groups and several other changes averaged
+46.29/34.63 µs per controlled B1 visit, 169.96/85.90 µs per controlled B16 visit
+for front/MLP at 32K. This trial omitted both new options.
+
+## 8×32 controller down projection, INK_CTRL_TINY
+
+Estimate 0.12 agent h and 0.02 device h. At B1 through B4 keep the exact same
+HiFi4 K order, allocating rows 0–3 to the high part and 4–7 to its correction.
+Use 36 BF16 input tiles in CB9 and a single FP32 output tile in CB52. This saves
+53 KiB per worker after accounting for CB52. Restore 32×32 operand and pack
+geometry before the up projection. No extra DRAM. The down FPU floor falls
+from 1.71 to 0.43 µs, subject to operand reconfiguration. Send one 1536-byte
+burst to each down worker and pull one 1024-byte tile per producer. This reduces
+the producer pair issue count from 48 to 4, consumer partial reads from 32 to 8,
+while increasing the B1 partial injection floor from 0.14 to 0.57 µs. Aim to
+save 1–3 µs per controlled branch beyond the earlier packet and pull options.
