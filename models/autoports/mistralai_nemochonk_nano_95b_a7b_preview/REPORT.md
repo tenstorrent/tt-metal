@@ -83,6 +83,11 @@ restored from the snapshot at 1152); the same turn with another cache_salt (cold
 compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on the speed runs.)
 
 ## Measured hardware facts (QB2, this host; tools/probe/RESULTS.md, stage READMEs)
+- Kernel trace timestamps (risc wall clock) count AICLK cycles at 1.35 GHz, not ns (GDP agent, 09:00Z): earlier
+  stage readings that took them as ns were 1.35x too high.
+- Large fused programs in a trace: host-measured time per program exceeds the device span by 16-19 us (GDP mixer
+  B=1: 72.1 vs 53-58 us; same at TP=4) — ~1 ms per decode step at ~64 programs; being attributed and cut
+  (framework agent), and halved by one program per block.
 - AICLK 1350 MHz under mesh open and DRAM-streaming decode; ~950 MHz (900-1093) under full-grid compute-bound matmul
   -> prefill FPU floors use 0.95 GHz, decode 1.35 GHz.
 - ttnn DRAM-sharded matmul (stock op): bf16 up to 471 GB/s (92% of 512); bfp8 <= 348 GB/s, bfp4 <= 329 GB/s
