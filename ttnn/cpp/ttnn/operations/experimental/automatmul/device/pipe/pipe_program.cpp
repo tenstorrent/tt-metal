@@ -139,8 +139,10 @@ PipePlan plan_pipe(const PipeShape& s) {
         const double own_b = own_tiles * s.a_tb;
         double ph1 = std::max(own_tiles * noc::C_ISS_FLOOR, own_b / noc::LINK_B + own_tiles);
         if (s.in0_dram) {
+            // (GCB5: the first response of a 2 KB activation page under the weight's load, L_PAGE_DRAM_US: the
+            // prefetcher's reads share the banks; DOOR_LAT_CYC is the idle door's latency)
             const double ch_b = a_bytes + double(s.R - 1) * blk0_tiles * s.a_tb;
-            ph1 = std::max(ph1, ch_b / (8.0 * noc::CH_GBPS / f)) + noc::DOOR_LAT_CYC;
+            ph1 = std::max(ph1, ch_b / (8.0 * noc::CH_GBPS / f)) + cost::C::L_PAGE_DRAM_US * f * 1e3;
         } else {
             ph1 += rt;
         }
@@ -148,7 +150,10 @@ PipePlan plan_pipe(const PipeShape& s) {
         const double other_reads = std::max(0.0, double(s.NB) - own_blocks - (blk0_tiles > 0 ? 1.0 : 0.0));
         // (GCB5: and each owner's NIU sends its blocks to the R - 1 others: every reader takes the owners in K order,
         // so each owner serves all of them at once, one copy after another)
-        const double owner_out = own_blocks * double(s.R - 1) * double(s.MR) * s.KB * s.a_tb / noc::LINK_B;
+        // in waves of IN0_WIN (8) owners: a reader holds 8 owners' reads in flight
+        const double waves = std::ceil(double(s.R - 1) / 8.0);
+        const double owner_out =
+            waves * own_blocks * double(s.R - 1) * double(s.MR) * s.KB * s.a_tb / noc::LINK_B;
         const double ph2 =
             std::max({other_reads * noc::C_ISS_FLOOR, std::max(0.0, a_bytes - own_b) / noc::LINK_B + other_reads,
                       owner_out}) +
@@ -162,8 +167,8 @@ PipePlan plan_pipe(const PipeShape& s) {
         double dir = std::max(tiles * noc::C_ISS_FLOOR, a_bytes / noc::LINK_B + tiles);
         double dir0 = double(s.MR) * s.KB * noc::C_ISS_FLOOR;
         if (s.in0_dram) {
-            dir = std::max(dir, double(s.R) * a_bytes / (8.0 * noc::CH_GBPS / f)) + noc::DOOR_LAT_CYC;
-            dir0 += noc::DOOR_LAT_CYC;
+            dir = std::max(dir, double(s.R) * a_bytes / (8.0 * noc::CH_GBPS / f)) + cost::C::L_PAGE_DRAM_US * f * 1e3;
+            dir0 += cost::C::L_PAGE_DRAM_US * f * 1e3;
         } else {
             dir += rt;
             dir0 += rt;
