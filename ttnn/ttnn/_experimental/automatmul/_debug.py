@@ -117,8 +117,13 @@ ones this package applies (the ops' arguments):
                       it over-prices the read-ahead fill against the device)
   TINY2D=0            C++ (NAT7): the 1D / 2D programs on tiny tiles only where BANDS / GATHER have no plan, as before
                       2026-12-18 (default: priced beside them; A / B)
-  TINY12D=1           C++ (NAT7): bf16 / fp32 16x32 inputs at any row count passed to the planner as they are (no
-                      retile / typecast in matmul_io), for device checks of the 1D / 2D tiny-tile programs
+  TINY12D=1           C++ (NAT7): fp32 16x32 inputs at any row count passed to the planner as they are (no
+                      retile / typecast in matmul_io), for device checks of the 1D / 2D tiny-tile programs (bf16: by
+                      default since TINY2, DESIGN.md 2.70)
+  TINY_P=1            C++ (TINY2, DESIGN.md 2.70): BANDS shapes of tiny tiles in P > 1 bands (default: one band); the
+                      device check of those programs
+  TINY8_BFPW=1        C++ (TINY2): the 1D / 2D tiny-tile programs offered on 8-row tiles with a block-float weight
+                      (tt-metal's 1D / 2D refuse those); the device check of those programs
   2D_NATW=0           C++: an in-place interleaved weight with an L1-sharded output planned with its strips only, as
                       before R2D3 (default on: also planned read in natural column order, the il read with no output
                       permutation, the cheaper plan wins; it moves no pick without 2D_OWL1; DESIGN.md 2.49, 2.60; A / B)
