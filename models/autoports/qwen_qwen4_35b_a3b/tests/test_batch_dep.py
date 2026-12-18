@@ -108,19 +108,18 @@ def main():
                 toks[s], pos[s] = res[s]
             out[cfg] = step(ad, d, toks, pos, 5)
         for other in ("A2", "B"):
-            first = None
+            # program 0 (L0.attn) also shows the other hyper buffer, still holding the previous step's final state
+            # (different between configs by construction): skipped
+            seq = []
             for i, ((name, ra), (_, rb)) in enumerate(zip(out["A"][0], out[other][0])):
-                dmax = max(float((x - y).abs().max()) for x, y in zip(ra, rb))
-                if dmax > 0 and first is None:
-                    first = (i, name, dmax)
-                if i < 12 or dmax > 0 and i < first[0] + 6:
-                    print(f"[{other}] {i:3d} {name:12s} slot-5 row max|d| {dmax:.4g}", flush=True)
+                if i == 0:
+                    continue
+                seq.append((name, max(float((x - y).abs().max()) for x, y in zip(ra, rb))))
+            first = next(((n, v) for n, v in seq if v > 0), None)
+            print(f"[{other} vs A] first differing program {first}", flush=True)
+            print(f"[{other} vs A] per program: " + " ".join(f"{n}={v:.2g}" for n, v in seq), flush=True)
             idd = [li for li in out["A"][1] if out["A"][1][li] != out[other][1][li]]
-            print(
-                f"[{other} vs A] first differing program: {first}; MoE layers with different expert ids for slot 5: "
-                f"{idd[:10]} ({len(idd)})",
-                flush=True,
-            )
+            print(f"[{other} vs A] MoE layers with different expert ids for slot 5: {idd}", flush=True)
     finally:
         ttnn.close_mesh_device(mesh)
 
