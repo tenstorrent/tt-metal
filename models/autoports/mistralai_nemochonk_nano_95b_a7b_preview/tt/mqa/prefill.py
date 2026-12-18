@@ -43,6 +43,13 @@ def _rep(mesh, t, dtype, layout=ttnn.TILE_LAYOUT, cache_name=None):
 
 def prepare_mqa_weights(mesh, block: ckpt.Block, deployed: bool = True) -> dict:
     """Prefill weights of one MQA block, replicated on every chip (cached on disk under ckpt.CACHE/mqa)."""
+    from ..common import heartbeat
+
+    with heartbeat(f"mqa weights b{block.idx}", every=20):
+        return _prepare(mesh, block, deployed)
+
+
+def _prepare(mesh, block, deployed):
     W = G.load_weights(block, deployed)
     tag = f"b{block.idx}_{'dep' if deployed else 'bf16'}"
     os.makedirs(os.path.join(ckpt.CACHE, "mqa"), exist_ok=True)
