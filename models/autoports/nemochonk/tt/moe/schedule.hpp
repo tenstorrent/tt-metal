@@ -19,3 +19,9 @@ static_assert(gate_reduce < 3);
 // Bit 14 prioritizes the gate. Bit 15 lets it read the original
 // activation on the shortcut worker. With both set split the readers.
 constexpr uint32_t gate_input = (NEMO_MOE_SCHEDULE >> 14) & 3;
+
+// Bits 16-19 specify independent single-token weight lookahead for
+// W1 and W2. Bit 20 selects the wider packet on both projections.
+constexpr uint32_t up_ahead = (NEMO_MOE_SCHEDULE >> 16) & 3;
+constexpr uint32_t down_ahead = (NEMO_MOE_SCHEDULE >> 18) & 3;
+constexpr uint32_t expert_packet = (NEMO_MOE_SCHEDULE & (1 << 20) ? 8 : 4) * 1088;

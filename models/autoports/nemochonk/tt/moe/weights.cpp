@@ -7,7 +7,7 @@ constexpr uint32_t shared = 0, gate = 1, latent = 2, expert = 3;
 constexpr uint32_t role = get_compile_time_arg_val(0);
 template <uint32_t cb, uint32_t tiles, uint32_t bytes>
 void pull(uint64_t src) {
-    constexpr uint32_t packet = bytes == 2048 ? 4 * 2048 : 4 * 1088;
+    constexpr uint32_t packet = bytes == 2048 ? 4 * 2048 : expert_packet;
     cb_reserve_back(cb, tiles);
     const uint32_t dest = get_write_ptr(cb);
     uint32_t vc = (get_arg_val<uint32_t>(0) + get_arg_val<uint32_t>(1) + role) & 3;
@@ -71,11 +71,44 @@ void kernel_main() {
         invalidate_l1_cache();
         auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(6));
         tape.mark(3);
-        for (uint32_t i = 0; i < 10; ++i) {
-            auto base = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(7 + ids[i] / 64));
-            uint64_t src = base + (n * (ids[i] % 64) + offset) * kt * 1088;
-            pull<role == expert ? 1 : 3, kt, 1088>(src);
-            tape.mark(4 + i);
+        constexpr uint32_t weights = role == expert ? 1 : 3;
+        auto address = [&](uint32_t i) {
+            const uint32_t id = ids[i];
+            auto base = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(7 + id / 64));
+            return base + (n * (id % 64) + offset) * kt * 1088;
+        };
+        constexpr uint32_t ahead = role == expert ? up_ahead : down_ahead;
+        if constexpr (ahead == 0) {
+            for (uint32_t i = 0; i < 10; ++i) {
+                pull<weights, kt, 1088>(address(i));
+                tape.mark(4 + i);
+            }
+        } else {
+            // The CB has exactly ten stripes and is unused at launch.
+            // Reserve it once. Publish in order, before tag reuse.
+            constexpr uint32_t bytes = kt * 1088;
+            static_assert(bytes % expert_packet == 0);
+            cb_reserve_back(weights, 10 * kt);
+            const uint32_t begin = get_write_ptr(weights);
+            reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+            auto tag = [](uint32_t i) { return 1 + (i & 3); };
+            for (uint32_t i = 0; i < 10 + ahead; ++i) {
+                if (i < 10) {
+                    const auto src = address(i);
+                    const uint32_t dst = begin + i * bytes;
+                    noc_async_read_set_trid(tag(i));
+                    for (uint32_t off = 0; off < bytes; off += expert_packet) {
+                        noc_async_read_one_packet(src + off, dst + off, expert_packet);
+                    }
+                }
+                if (i >= ahead) {
+                    noc_async_read_barrier_with_trid(tag(i - ahead));
+                    cb_push_back(weights, kt);
+                    tape.mark(4 + i - ahead);
+                }
+            }
+            noc_async_read_set_trid(0);
+            noc_async_read_barrier();
         }
     }
     tape.mark(15);

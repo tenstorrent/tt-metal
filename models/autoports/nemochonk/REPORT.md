@@ -1,4 +1,4 @@
-Current item: Compare prefill scheduling for concurrent long prompts | Started 2026-12-18T10:25:16Z | Next: Qualify B16 deeper reuse and test real six-shard score cutoff | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
+Current item: Stream multiple expert weights concurrently for one user | Started 2026-12-18T10:26:27Z | Next: Review first post-reset jobs and long index cutoffs | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1315,3 +1315,5 @@ Estimate 0.09 h to test B16 short GDP rows and late masking (target 6 µs per la
 10:25 UTC. The initial 1M trial 1797588487 at d4abe0283d crossed the 950 s job watchdog at 10:23:57. Last logged progress 1032192 tokens in 867.95 s after ~64 s of loading and trace capture. Exit -9 at 10:24:21 with automatic reset. No full timing or output credited. At 131072-token intervals through 917504, elapsed differences 34.04/50.26/77.32/105.87/130.82/148.37/164.59 s vs incremental FPU floors 2.656/2.887/3.119/3.350/3.582/3.813/4.044 s. Last complete 16384-token interval 23.82 s vs 0.544 s floor, 2.28%. Next trial allow 2000 s for one run including initialization, same stall protection. Full prompt FPU floor 27.7266 s.
 
 Admission trial. Added opt-in --interleave PREFILL DECODE to forward existing plugin controls. CPU tests 35/35 including malformed steps. 2/4 estimated 6.04 tok/s/user at 16×32K and 1/4 estimated 10.58 vs 2.70, with longer elapsed (2/4 +3 s, 1/4 +9 s). Measure both on the same checkpoint as default before selecting.
+
+10:26 UTC. B1 expert DRAM approach. 1797587870 at 4096 MoE took 3.355 ms vs 2.291 floor or 38 µs gap per layer. Each reader blocks between ten expert stripes from the same bank. Each of the nine intermediate waits can expose some of the ~0.6–1.0 µs transfer time for 26 or 35 KiB through a single NoC port. Reuse the existing ten-stripe allocation, issue 2–4 expert requests ahead on separate transaction IDs and publish each one in order. Compare 4352 and 8704 byte packets. Estimate 0.14 h, goal 3–6 µs per layer (84–168 µs/step) if not masked by shared output. Include independent W1/W2 controls, verify exact logits on subsequent trajectories for promising schedules.

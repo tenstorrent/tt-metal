@@ -37,6 +37,7 @@ def main():
     p.add_argument("--striped", action=argparse.BooleanOptionalAction, default=MoE.striped)
     p.add_argument("--precise", action=argparse.BooleanOptionalAction, default=MoE.precise)
     p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
+    p.add_argument("--schedule", type=int, default=MoE.schedule)
     p.add_argument("--single-readers", type=int, choices=range(32), default=MoE.single_readers)
     p.add_argument("--reader-mode", type=int, choices=range(8), default=MoE.reader_mode)
     p.add_argument("--prompt-readers", type=int, choices=range(8), default=Pipeline.reader_mode)
@@ -105,6 +106,7 @@ def main():
     Wide.direct_unpack = a.direct_unpack
     Wide.precise, Wide.accum_update = a.precise_mix, a.accum_update
     Model.wide_fp32 = a.wide_fp32
+    MoE.schedule = a.schedule
     MoE.reuse, MoE.striped, MoE.precise = a.reuse, a.striped, a.precise
     Model.overlap_gdp = a.overlap_gdp
     MoE.tagged_reads = a.tagged_reads
