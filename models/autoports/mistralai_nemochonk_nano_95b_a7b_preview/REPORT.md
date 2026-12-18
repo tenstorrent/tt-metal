@@ -215,6 +215,13 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 19:29Z rule break (GDP agent, self-reported): imported ttnn on the host outside the job queue (a CPU input generator
+  in tests/test_gdp_chunked) while decode_w12 ran; no device opened. If decode_w12 misbehaves, this is a candidate.
+- 19:3xZ gdp_def_p3db (4c98039): one-wave default GDP decode role PASS (B=1 56.8 us, B=16 112.7 us/program, rel err
+  <= 1.4e-3). P3 double-buffering: no gain (P3 is total-byte bound), stays off. gdp_rt2 failed before its first
+  check (requeued with full output as gdp_rt3); RT_HIST and SNAP_RTCOPY stay off until EntryCopy passes.
+- 19:3xZ MQA p0 buckets (p0b_card): 0 new programs in 9 continuations after warm-up, caches bit-identical, +10-14 %
+  per warm MQA layer; opt-in until the fp32-golden and whole-model checks pass.
 - 19:23Z short eval GPQA-10 (served, 2460bb7d6cd, batch 1 server, card recipe: effort max, T 1.0, top_p 1.0,
   min_p 0.005, cap 131072): 10/10, 95% Wilson [72.2, 100]; no errors, no missing answers; 125,843 completion tokens
   (median 4,569, max 56,508); wall 999 s, 125.9 tok/s aggregate; host-sampled share 0.0 (90.8K+ steps, all on device,
