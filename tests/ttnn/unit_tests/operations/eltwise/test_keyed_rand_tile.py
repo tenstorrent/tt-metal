@@ -229,6 +229,37 @@ def test_dropout_keyed_matches_host_reference(device, probability):
 
 
 @counter_hash_only
+def test_dropout_keyed_probability_one_drops_everything(device):
+    """p = 1 maps to INT_MAX, which draw31 can equal: every element is dropped, so an infinite 1 / (1 - p) scale never
+    reaches a survivor (inf, or NaN on a zero input)."""
+    num_tiles = 32
+    data = torch.rand([1, 1, 32 * num_tiles, 32])
+    data.view(-1)[::7] = 0.0
+    input_tensor = ttnn.from_torch(data, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    result = run_keyed(device, num_tiles, 4, 42, INT_MAX, f2u(float("inf")), input_tensor=input_tensor)
+    assert torch.equal(result, torch.zeros_like(result))
+
+
+@counter_hash_only
+def test_dropout_keyed_bfloat16_matches_host_reference(device):
+    """bf16 input and DEST: the SFPLOAD of the input before the multiply reads bf16."""
+    num_tiles, probability = 32, 0.3
+    scale = 1.0 / (1.0 - probability)
+    int_probability = int(INT_MAX * probability)
+    torch.manual_seed(0)
+    data = (torch.rand([1, 1, 32 * num_tiles, 32]) + 0.5).bfloat16()
+    input_tensor = ttnn.from_torch(data, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    result = run_keyed(
+        device, num_tiles, 4, 42, int_probability, f2u(scale), dtype=ttnn.bfloat16, input_tensor=input_tensor
+    )
+
+    dropped = torch.from_numpy(reference_draw31(42, range(num_tiles)) < int_probability)
+    assert torch.equal(result == 0, dropped)
+    expected = data.float().reshape(num_tiles, 32, 32) * scale
+    torch.testing.assert_close(result[~dropped], expected[~dropped], rtol=1e-2, atol=0)
+
+
+@counter_hash_only
 def test_dropout_keyed_drops_neighbours_independently(device):
     # With the SFPU PRNG, an element below a dropped one was dropped about half the time at p = 0.1.
     num_tiles, probability = 256, 0.1
