@@ -136,7 +136,7 @@ FORCE_INLINE void fabric_send_tiles(uint32_t t0, uint32_t t1, size_t arg_idx) {
     const uint32_t src0 = get_read_ptr(cb_gg);
     const uint32_t rb = CA(A_RB), gsem = CA(A_GSEM);
     for (uint32_t j = t0; j < t1; j++) {
-        const uint32_t x = CA(A_HCT + 2 * j), y = CA(A_HCT + 2 * j + 1);
+        const uint32_t x = core_x(j), y = core_y(j);
         hdr->to_noc_fused_unicast_write_atomic_inc(
             tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
                 get_noc_addr(x, y, rb), get_noc_addr(x, y, gsem), 1, false},
