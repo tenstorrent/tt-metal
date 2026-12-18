@@ -1,0 +1,441 @@
+"""MoE decode stage as roles of a fused block program (tt/fused/program.py FusedProgram; kernels/moe_*_role.cpp).
+
+Dataflow per chip (rank r of TP; R rows per [R,32] tile, RT row tiles, B tokens; EPC = 512/TP experts and
+S = 24/TP latent tiles per chip):
+
+  J_gate (framework streamer, HiFi) -> logits landing on the ROUTER cores ([RT][EPC/32] fp32, program sem)
+  ROUTER core t (token t): sigmoid + bias, top-10 of the chip's EPC keys -> candidate record -> RED cand[r][t]
+  RED: line all-gather of the B records -> relay (one multicast of the [TP][B] table) -> ROUTER: k-way merge of the
+       TP records -> route record {ids, n, wts} -> multicast to the EXPERT cores' routes landing [t]
+  J_down (framework) -> RED x landing, this chip's S tiles of each row tile; RED: line all-gather -> relay (one
+       multicast of x [RT][24] bf16) -> EXPERT cores
+  EXPERT worker (2 per DRAM bank): union U of the routes, streams its 2 hidden tiles of every expert in U,
+       y += (act(x W1^T) * w) W2^T -> PART landing of the COMBINE cores (3 latent tiles each)
+  COMBINE core k: sum of the 16 worker partials -> RED (acc landing [r] for this chip's slice, else the send buffer
+       for the owning chip)
+  RED: reduce-scatter (fabric unicast of the other chips' slices) -> s = sum; stats = rowsum(round(s^2)) ->
+       line all-gather of the stats tiles -> rn = round(s * rsqrt(sum stats / 768 + eps) * gamma) -> J_up input
+       landing (the framework's Dest)
+
+Landings that other cores or chips write are model-lifetime grid L1 tensors (MoEResident; README tt/fused
+resident.py); only MoE programs write them, and an all-reducing program always runs between two MoE programs, so
+there is one copy (no parity). Cross-chip arrivals count on global semaphores on the RED core (reset by it).
+"""
+from __future__ import annotations
+
+import os
+import struct
+
+import torch
+
+import ttnn
+
+from ..fused.hub import rows_for
+from ..fused.program import Role, Variant, cb_addr, crs, rects, tile_bytes
+from ..fused.streamer import Dest, noc_xy
+from . import layout as L
+
+KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
+REC = 192  # candidate record bytes (router_stage.hpp CAND_WORDS * 4)
+ROUTE = 128  # route record bytes
+NW = 16  # expert workers (2 per DRAM bank)
+NC = 8  # combine cores (3 latent tiles each)
+W_RING = 2 * 96  # cb_w tiles: 2 experts of 96 bfp8 tiles
+
+
+def f32_bits(v):
+    return struct.unpack("<I", struct.pack("<f", float(v)))[0]
+
+
+def grid_cores(mesh):
+    g = mesh.compute_with_storage_grid_size()
+    return [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
+
+
+class MoEResident:
+    """Model-lifetime L1 landings (one shard on every grid core, same address everywhere) and global semaphores of
+    the MoE decode roles, for one batch size and one RED core. Allocate once per mesh, before any program."""
+
+    NAMES = ("logits", "x", "cand", "routes", "acc", "stats")
+
+    def __init__(self, mesh, batch, red_core):
+        self.mesh, self.B, self.red = mesh, batch, red_core
+        self.R, self.RT = rows_for(batch)
+        self.TP = int(mesh.shape[1])
+        self.EPC, self.S = L.E // self.TP, 24 // self.TP
+        self.LT = self.EPC // 32
+        self.tb32, self.tb16 = tile_bytes(ttnn.float32, self.R), tile_bytes(ttnn.bfloat16, self.R)
+        R, RT, TP, B = self.R, self.RT, self.TP, batch
+        sizes = {"logits": RT * self.LT * self.tb32, "x": RT * 24 * self.tb16, "cand": TP * B * REC,
+                 "routes": B * ROUTE, "acc": TP * RT * self.S * self.tb32, "stats": TP * RT * self.tb32}
+        self.cores = grid_cores(mesh)
+        self.t, self.rows = {}, {}
+        for n in self.NAMES:
+            rows = (sizes[n] + 127) // 128
+            shard = ttnn.ShardSpec(crs(self.cores), [rows, 32], ttnn.ShardOrientation.ROW_MAJOR)
+            mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
+            self.t[n] = ttnn.allocate_tensor_on_device(ttnn.Shape([rows * len(self.cores), 32]), ttnn.uint32,
+                                                       ttnn.ROW_MAJOR_LAYOUT, mesh, mc)
+            self.rows[n] = rows
+        self.gsem_h = {n: ttnn.create_global_semaphore(mesh, crs([red_core]), 0) for n in ("cand", "x", "acc", "stats")}
+        self.gsem = {n: int(ttnn.get_global_semaphore_address(s)) for n, s in self.gsem_h.items()}
+
+    def addr(self, name):
+        return self.t[name].buffer_address()
+
+    # ---- producer geometry for the framework's Dests
+    def logits_off(self, n, rt):
+        """J_gate output tile n (0..LT-1, this chip's experts) of row tile rt -> byte offset in the logits landing."""
+        return (rt * self.LT + n) * self.tb32
+
+    def x_off(self, rank, n, rt):
+        """J_down output tile n (0..S-1) of chip `rank`, row tile rt -> byte offset in the x landing."""
+        return (rt * 24 + rank * self.S + n) * self.tb16
+
+    # ---- host access (tests)
+    def write(self, name, per_chip):
+        """per_chip: list (one per chip) of uint8 tensors (<= landing bytes): written to every core's shard."""
+        nc, rows = len(self.cores), self.rows[name]
+        parts = []
+        for b in per_chip:
+            buf = torch.zeros(rows * 128, dtype=torch.uint8)
+            buf[: b.numel()] = b.reshape(-1)
+            parts.append(buf.view(torch.int32).reshape(rows, 32).repeat(nc, 1))
+        host = ttnn.from_torch(torch.cat(parts), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                               mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0))
+        ttnn.copy_host_to_device_tensor(host, self.t[name])
+
+    def read(self, name, core):
+        """uint8 bytes of `core`'s shard, per chip."""
+        g = self.mesh.compute_with_storage_grid_size()
+        k = core.y * g.x + core.x
+        rows = self.rows[name]
+        out = []
+        for t in ttnn.get_device_tensors(self.t[name]):
+            a = ttnn.to_torch(t).to(torch.int32)
+            out.append(a[k * rows:(k + 1) * rows].contiguous().view(torch.uint8).reshape(-1))
+        return out
+
+
+class MoEDecodeWeights:
+    """Per-block device data of the decode stage: the routed experts (layout.py, one DRAM copy per chip, shared with
+    prefill) and a small per-chip constants page (router bias of the chip's experts | routed_expert_norm gamma slice)."""
+
+    def __init__(self, mesh, block, experts=None, fmt="bfp8"):
+        from .. import ckpt
+        from ..common import heartbeat
+
+        TP = int(mesh.shape[1])
+        self.fmt = fmt
+        if experts is None:
+            with heartbeat(f"upload experts b{block.idx}", every=30):
+                rows = torch.cat([L.load_chip_rows(block.idx, c, fmt) for c in range(TP)], dim=0)
+                experts = ttnn.from_torch(rows.view(torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                          mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))
+                experts = ttnn.to_device(experts, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        self.experts = experts
+        pre = ckpt.sub(block, "ffn")
+        self.bias = ckpt.vec(pre + "router_biases").float()
+        self.gamma = ckpt.vec(pre + "routed_expert_norm.weight").float()
+        EPC, S = L.E // TP, 24 // TP
+        self.gamma_off = EPC * 4
+        n = EPC + S * 32
+        n = (n + 15) // 16 * 16
+        rows = []
+        for c in range(TP):
+            v = torch.zeros(n)
+            v[:EPC] = self.bias[c * EPC:(c + 1) * EPC]
+            v[EPC:EPC + S * 32] = self.gamma[c * S * 32:(c + 1) * S * 32]
+            rows.append(v.reshape(1, n))
+        self.consts = ttnn.from_torch(torch.cat(rows), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                                      memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                      mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))
+
+
+def rect_dests(mesh, cores, addr, sem):
+    """Dests covering `cores` with few rectangles (one multicast each; single cores unicast)."""
+    out = []
+    for x0, x1, y0, y1 in rects(cores):
+        ax, ay = noc_xy(mesh, ttnn.CoreCoord(x0, y0))
+        bx, by = noc_xy(mesh, ttnn.CoreCoord(x1, y1))
+        n = (x1 - x0 + 1) * (y1 - y0 + 1)
+        out.append(Dest(1 if n > 1 else 0, ax, ay, bx, by, addr, sem, n))
+    return out
+
+
+OP_END, OP_WAIT, OP_GWAIT, OP_SEND, OP_DEST, OP_PUSH, OP_WAITCB, OP_CONST = range(8)
+
+
+class MoEDecode:
+    """The MoE decode stage of one block on its cores (adds its roles to `prog`).
+
+    router_cores: B cores (core t <-> token t; best as one rectangle); expert_cores: [(bank, core)] x 16 (2 per bank,
+    tt/fused/streamer.py dram_bank_cores(mesh, 2)); combine_cores: 8; red core: res.red.
+    logits_count(chip, core) / x_count(chip, core): semaphore increments the framework's J_gate / J_down Dests make
+    on a router core / the red core. up_act_dest(chip) -> Dest: the J_up input landing (rn slice [RT][S] bf16, written
+    row tile by row tile at Dest.row_stride, then one increment). pos_addr: DRAM int32 [B] (pos < 0 = inactive), 0 =
+    all active. sem_logits / sem_x: the semaphore ids the framework's Dests must raise.
+    """
+
+    def __init__(self, prog, res: MoEResident, w: MoEDecodeWeights, *, router_cores, expert_cores, combine_cores,
+                 logits_count, x_count, up_act_dest, pos_addr=0, link=0, name="moe"):
+        mesh = prog.mesh
+        self.prog, self.res, self.w = prog, res, w
+        R, RT, B, TP, S, EPC, LT = res.R, res.RT, res.B, res.TP, res.S, res.EPC, res.LT
+        tb32, tb16 = res.tb32, res.tb16
+        assert len(router_cores) == B and len(expert_cores) == NW and len(combine_cores) == NC
+        red = res.red
+        self.router_cores, self.combine_cores = list(router_cores), list(combine_cores)
+        self.expert_cores = [c for _, c in expert_cores]
+        allc = self.router_cores + self.expert_cores + self.combine_cores + [red]
+        assert len({(c.x, c.y) for c in allc}) == len(allc), "MoE role cores overlap"
+        rx, ry = noc_xy(mesh, red)
+        ex, rt_c, cc = self.expert_cores, self.router_cores, self.combine_cores
+        n = name
+
+        # ---- semaphores
+        self.sem_logits = s_logits = prog.sem(f"{n}.logits", rt_c)
+        s_cand = prog.sem(f"{n}.cand", rt_c)
+        s_cand_red = prog.sem(f"{n}.cand_red", [red])
+        s_routes = prog.sem(f"{n}.routes", ex)
+        self.sem_x = s_x_red = prog.sem(f"{n}.x_red", [red])
+        s_x = prog.sem(f"{n}.x", ex)
+        s_part = prog.sem(f"{n}.part", cc)
+        s_acc_local = prog.sem(f"{n}.acc_local", [red])
+        s_accout = prog.sem(f"{n}.accout", [red])
+
+        # ---- CBs
+        f32, bf16, u32 = ttnn.float32, ttnn.bfloat16, ttnn.uint32
+        T = (R, 32)
+        cb_logit = prog.cb(f"{n}.logit", rt_c, f32, RT * LT, tile=T, tensor=res.t["logits"])
+        cb_bias = prog.cb(f"{n}.bias", rt_c, f32, LT, tile=T)
+        cb_p = prog.cb(f"{n}.p", rt_c, f32, LT, tile=T)
+        cb_key = prog.cb(f"{n}.key", rt_c, f32, LT, tile=T)
+        cb_rscr = prog.cb(f"{n}.rscr", rt_c, u32, 1, page=4096)
+        cb_part = prog.cb(f"{n}.part", ex + cc, f32, NW * RT * 3, tile=T)
+        cb_x = prog.cb(f"{n}.x", ex, bf16, RT * 24, tile=T, tensor=res.t["x"])
+        cb_w = prog.cb(f"{n}.w", ex, ttnn.bfloat8_b, W_RING)
+        cb_wt = prog.cb(f"{n}.wt", ex, f32, 2 * RT)
+        cb_a = prog.cb(f"{n}.a", ex, bf16, 2 * 2 * RT, tile=T)
+        cb_y = prog.cb(f"{n}.y", ex, f32, RT * 24, tile=T)
+        cb_ctl = prog.cb(f"{n}.ctl", ex, u32, 4, page=128)
+        cb_escr = prog.cb(f"{n}.escr", ex, u32, 1, page=4096)
+        cb_out = prog.cb(f"{n}.cout", cc, f32, RT * 3, tile=T)
+        cb_accout = prog.cb(f"{n}.accout", [red] + cc, f32, TP * RT * S, tile=T)
+        cb_acc = prog.cb(f"{n}.acc", [red], f32, TP * RT * S, tile=T, tensor=res.t["acc"])
+        cb_stats = prog.cb(f"{n}.stats", [red], f32, TP * RT, tile=T, tensor=res.t["stats"])
+        cb_gamma = prog.cb(f"{n}.gamma", [red], f32, S, tile=T)
+        cb_j = prog.cb(f"{n}.j", [red], bf16, 1)
+        cb_s = prog.cb(f"{n}.s", [red], f32, RT * S, tile=T)
+        cb_sq = prog.cb(f"{n}.sq", [red], bf16, RT * S, tile=T)
+        cb_rs = prog.cb(f"{n}.rs", [red], f32, RT, tile=T)
+        cb_rn = prog.cb(f"{n}.rn", [red], bf16, RT * S, tile=T)
+        cb_go = prog.cb(f"{n}.go", [red], u32, 1, page=128)
+        cb_dscr = prog.cb(f"{n}.dscr", [red], u32, 1, page=8192)
+        prog.io_tensors += [w.experts, w.consts]
+
+        consts = w.consts.buffer_address()
+        routes = res.addr("routes")
+        route_dests = rect_dests(mesh, ex, routes, s_routes)
+
+        # ---- ROUTER
+        def r_ncrisc(chip, core):
+            return [s_logits, logits_count(chip, core), consts]
+
+        def r_brisc(chip, core):
+            t = self._tok(core)
+            rank = chip[1]
+            a = [t, pos_addr, rank * EPC, res.addr("cand"), rank, rx, ry, s_cand_red, s_cand, routes,
+                 len(route_dests)]
+            for d in route_dests:
+                a += d.words()
+            return a
+
+        prog.add_role(Role(
+            f"{n}.router", f"{KDIR}/moe_router_role.cpp",
+            {"moe_R": R, "moe_RT": RT, "moe_B": B, "moe_TP": TP, "moe_LT": LT, "moe_cb_logit": cb_logit,
+             "moe_cb_bias": cb_bias, "moe_cb_p": cb_p, "moe_cb_key": cb_key, "moe_cb_scr": cb_rscr},
+            [Variant(rt_c)], unpack_fp32_cbs=(cb_logit, cb_bias),
+            per_core={"ncrisc": r_ncrisc, "brisc": r_brisc, "trisc": lambda chip, core: [self._tok(core) // R]}))
+
+        # ---- EXPERT workers
+        per_bank = {}
+        widx = {}
+        unit = {}
+        for i, (b, c) in enumerate(expert_cores):
+            j = per_bank.get(b, 0)
+            per_bank[b] = j + 1
+            widx[(c.x, c.y)] = (i, b, j)
+        assert all(v == 2 for v in per_bank.values()) and len(per_bank) == L.BANKS, "2 workers per DRAM bank"
+        stride = L.expert_stride(w.fmt)
+        ubytes = L.unit_bytes(w.fmt)
+        cxy = [noc_xy(mesh, c) for c in cc]
+
+        def e_ncrisc(chip, core):
+            i, b, j = widx[(core.x, core.y)]
+            return [routes, s_routes, b, w.experts.buffer_address(), 2 * j * ubytes, stride]
+
+        def e_brisc(chip, core):
+            i, b, j = widx[(core.x, core.y)]
+            a = [routes, s_routes, s_x, i, cb_addr(cb_part), s_part]
+            for x, y in cxy:
+                a += [x, y]
+            return a
+
+        prog.add_role(Role(
+            f"{n}.expert", f"{KDIR}/moe_expert_role.cpp",
+            {"moe_R": R, "moe_RT": RT, "moe_B": B, "moe_NC": NC, "moe_cb_x": cb_x, "moe_cb_w": cb_w,
+             "moe_cb_wt": cb_wt, "moe_cb_a": cb_a, "moe_cb_y": cb_y, "moe_cb_ctl": cb_ctl, "moe_cb_scr": cb_escr,
+             "moe_w_ring": W_RING},
+            [Variant(ex)], unpack_fp32_cbs=(cb_wt,),
+            per_core={"ncrisc": e_ncrisc, "brisc": e_brisc}))
+
+        # ---- COMBINE
+        cidx = {(c.x, c.y): k for k, c in enumerate(cc)}
+
+        def c_brisc(chip, core):
+            k = cidx[(core.x, core.y)]
+            rank = chip[1]
+            owner, off = (3 * k) // S, (3 * k) % S
+            if owner == rank:
+                dst, sem = res.addr("acc") + ((rank * RT) * S + off) * tb32, s_acc_local
+            else:
+                dst, sem = cb_addr(cb_accout, ((owner * RT) * S + off) * tb32), s_accout
+            return [dst, S * tb32, rx, ry, sem]
+
+        prog.add_role(Role(
+            f"{n}.combine", f"{KDIR}/moe_combine_role.cpp",
+            {"moe_R": R, "moe_RT": RT, "moe_NW": NW, "moe_cb_part": cb_part, "moe_cb_out": cb_out},
+            [Variant(cc)], unpack_fp32_cbs=(cb_part,),
+            per_core={"ncrisc": lambda chip, core: [s_part], "brisc": c_brisc}))
+
+        # ---- RED
+        P = int(ttnn.get_tt_fabric_max_payload_size_bytes())
+        g = res.gsem
+        local_k = sum(1 for k in range(NC) if (3 * k) // S == 0)  # combine cores per chip slice
+
+        def chunks(src, dst, nbytes):
+            out = []
+            for o in range(0, nbytes, P):
+                out.append((src + o, min(P, nbytes - o), dst + o))
+            return out
+
+        def send_op(pk, sem, hops_fn, rng):
+            a = [OP_SEND, len(pk)]
+            for src, nb, dst, c in pk:
+                a += [src, nb, dst, sem, hops_fn(c), rng]
+            return a
+
+        cand_b = B * REC
+        n_cand = len(chunks(0, 0, cand_b))
+        x_b = S * tb16
+        n_x = RT * len(chunks(0, 0, x_b))
+        acc_b = S * tb32
+        n_acc = RT * len(chunks(0, 0, acc_b))
+        st_b = RT * tb32
+        n_st = len(chunks(0, 0, st_b))
+
+        def red_ops(chip, risc):
+            rank = chip[1]
+            fwd = risc == "brisc"
+            rng = (TP - 1 - rank) if fwd else rank
+            peers = list(range(rank + 1, TP)) if fwd else list(range(0, rank))
+            mc = lambda c: 0  # noqa: E731  (line multicast)
+            cand = [(s, nb, d, None) for s, nb, d in chunks(res.addr("cand") + rank * cand_b,
+                                                            res.addr("cand") + rank * cand_b, cand_b)]
+            xs = []
+            for rt in range(RT):
+                o = res.addr("x") + (rt * 24 + rank * S) * tb16
+                xs += [(s, nb, d, None) for s, nb, d in chunks(o, o, x_b)]
+            accs = []
+            for c in peers:
+                for rt in range(RT):
+                    src = cb_addr(cb_accout, ((c * RT + rt) * S) * tb32)
+                    dst = res.addr("acc") + ((rank * RT + rt) * S) * tb32
+                    accs += [(s, nb, d, c) for s, nb, d in chunks(src, dst, acc_b)]
+            so = res.addr("stats") + rank * RT * tb32
+            sts = [(s, nb, d, None) for s, nb, d in chunks(so, so, st_b)]
+            hop = lambda c: abs(c - rank)  # noqa: E731
+            ops = []
+            if not fwd:
+                ops += [OP_CONST, consts, w.gamma_off]
+            ops += [OP_WAIT, s_cand_red, B]
+            if rng:
+                ops += send_op(cand, g["cand"], mc, rng)
+            if not fwd:
+                if TP > 1:
+                    ops += [OP_GWAIT, g["cand"], (TP - 1) * n_cand]
+                ds = rect_dests(mesh, rt_c, res.addr("cand"), s_cand)
+                ops += [OP_DEST, res.addr("cand"), 1, TP * cand_b, len(ds)]
+                for d in ds:
+                    ops += d.words()
+            ops += [OP_WAIT, s_x_red, x_count(chip, red)]
+            if rng:
+                ops += send_op(xs, g["x"], mc, rng)
+            if not fwd:
+                if TP > 1:
+                    ops += [OP_GWAIT, g["x"], (TP - 1) * n_x]
+                ds = rect_dests(mesh, ex, res.addr("x"), s_x)
+                ops += [OP_DEST, res.addr("x"), 1, RT * 24 * tb16, len(ds)]
+                for d in ds:
+                    ops += d.words()
+            if TP > 1:
+                ops += [OP_WAIT, s_accout, NC - local_k]
+            if accs:
+                ops += send_op(accs, g["acc"], hop, 0)
+            if not fwd:
+                ops += [OP_WAIT, s_acc_local, local_k]
+                if TP > 1:
+                    ops += [OP_GWAIT, g["acc"], (TP - 1) * n_acc]
+                ops += [OP_PUSH, cb_acc, TP * RT * S]
+            ops += [OP_WAITCB, cb_stats, TP * RT]
+            if rng:
+                ops += send_op(sts, g["stats"], mc, rng)
+            if not fwd:
+                if TP > 1:
+                    ops += [OP_GWAIT, g["stats"], (TP - 1) * n_st]
+                ops += [OP_PUSH, cb_go, 1]
+            else:
+                d = up_act_dest(chip)
+                ops += [OP_WAITCB, cb_rn, RT * S, OP_DEST, cb_addr(cb_rn), RT, S * tb16, 1] + d.words()
+            ops += [OP_END]
+            hdr = [0, rx, ry]
+            if rng:
+                hdr[0] = len(hdr) + len(ops)
+            return hdr + ops
+
+        from ..fused.mesh import line
+
+        def fabric(chip, seed):
+            r = chip[1]
+            out = {"ncrisc": {}, "brisc": {}}
+            if TP < 2:
+                return out
+            geo = line(mesh)
+            key = (red.x, red.y)
+            if r + 1 < TP:
+                out["brisc"][key] = ttnn.setup_fabric_connection(mesh, geo.nodes[r], geo.nodes[r + 1], link, seed, red)
+            if r > 0:
+                out["ncrisc"][key] = ttnn.setup_fabric_connection(mesh, geo.nodes[r], geo.nodes[r - 1], link, seed, red)
+            return out
+
+        from .. import ckpt
+
+        prog.add_role(Role(
+            f"{n}.red", f"{KDIR}/moe_red_role.cpp",
+            {"moe_R": R, "moe_RT": RT, "moe_TP": TP, "moe_S": S, "moe_cb_acc": cb_acc, "moe_cb_stats": cb_stats,
+             "moe_cb_gamma": cb_gamma, "moe_cb_j": cb_j, "moe_cb_s": cb_s, "moe_cb_sq": cb_sq, "moe_cb_rs": cb_rs,
+             "moe_cb_rn": cb_rn, "moe_cb_go": cb_go, "moe_cb_scr": cb_dscr},
+            [Variant([red])], unpack_fp32_cbs=(cb_acc, cb_stats, cb_s, cb_rs, cb_gamma),
+            per_core={"ncrisc": lambda chip, core: red_ops(chip, "ncrisc"),
+                      "brisc": lambda chip, core: red_ops(chip, "brisc"),
+                      "trisc": lambda chip, core: [chip[1], f32_bits(1.0 / L.LATENT), f32_bits(ckpt.EPS)]},
+            fabric=fabric))
+        for k in ("logits", "x", "cand", "routes", "acc", "stats"):
+            prog.io_tensors.append(res.t[k])
+
+    def _tok(self, core):
+        for t, c in enumerate(self.router_cores):
+            if (c.x, c.y) == (core.x, core.y):
+                return t
+        raise KeyError(core)

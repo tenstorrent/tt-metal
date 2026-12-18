@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: Apache-2.0
+// MoE decode, EXPERT role (tt/moe/role.py): worker w (2 per DRAM bank) owns hidden tiles 4b+2j, 4b+2j+1 of every
+// routed expert on this chip (layout.py: 2 consecutive units = 96 bfp8 tiles, one contiguous 104 KB read per expert).
+//
+// Both DM cores read the B route records (routes landing, after the routers' semaphore) and derive the same expert
+// set U = union of the active tokens' top-10, ascending.
+//   NCRISC  streams the U experts' units into cb_w (expert_stage.hpp expert_reader, 2 reads in flight)
+//   BRISC   zeroes the fp32 partial y (cb_y, L1-accumulated), pushes ctl {|U|}; waits x (red relay) -> cb_x;
+//           per expert: ctl {row-tile mask} + weight tile per row tile (cb_wt, 32x32 fp32: row r of the [R,32] data
+//           = the expert's routing weight for token rt*R + r, 0 if not routed); at the end sends y's 3-tile column
+//           slices to the combine cores' part landing (+ their semaphore).
+//   TRISC   per expert, per row tile in the mask:  h = x W1^T (2 tiles), a = relu(16 tanh(h/16))^2 * w, rounded to
+//           1+6 bits -> cb_a (bf16);  y += a W2^T (custom_mm, packer L1 accumulation, fp32)
+#include "../../fused/kernels/fused_common.hpp"
+#include "expert_stage.hpp"
+
+#if defined(COMPILE_FOR_TRISC)
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#ifdef TRISC_MATH
+#include "moe_sfpu.h"
+#endif
+#endif
+
+namespace {
+constexpr uint32_t R = get_named_compile_time_arg_val("moe_R");
+constexpr uint32_t RT = get_named_compile_time_arg_val("moe_RT");
+constexpr uint32_t B = get_named_compile_time_arg_val("moe_B");
+constexpr uint32_t NC = get_named_compile_time_arg_val("moe_NC");  // combine cores (3 latent tiles each)
+constexpr uint32_t cb_x = get_named_compile_time_arg_val("moe_cb_x");
+constexpr uint32_t cb_w = get_named_compile_time_arg_val("moe_cb_w");
+constexpr uint32_t cb_wt = get_named_compile_time_arg_val("moe_cb_wt");
+constexpr uint32_t cb_a = get_named_compile_time_arg_val("moe_cb_a");
+constexpr uint32_t cb_y = get_named_compile_time_arg_val("moe_cb_y");
+constexpr uint32_t cb_ctl = get_named_compile_time_arg_val("moe_cb_ctl");
+constexpr uint32_t cb_scr = get_named_compile_time_arg_val("moe_cb_scr");
+constexpr uint32_t W_RING = get_named_compile_time_arg_val("moe_w_ring");  // cb_w tiles (multiple of 96)
+constexpr uint32_t U = 2;                                                    // units per worker
+constexpr uint32_t BLK = U * nemo_moe::UNIT_TILES;                          // 96 tiles per expert
+constexpr uint32_t K = nemo_moe::K_TILES;                                    // 24
+constexpr uint32_t TB32 = R * 32 * 4;                                        // fp32 [R,32] tile
+constexpr uint32_t E_MAX = 512;
+}  // namespace
+
+#if defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_BRISC)
+// U (ascending) from the B route records {ids[0..9], n at 15, wts[16..25]}; returns |U|.
+FORCE_INLINE uint32_t build_union(volatile tt_l1_ptr uint32_t* rec, volatile tt_l1_ptr uint32_t* list) {
+    uint32_t bm[E_MAX / 32];
+    for (uint32_t i = 0; i < E_MAX / 32; ++i) {
+        bm[i] = 0;
+    }
+    for (uint32_t t = 0; t < B; ++t) {
+        const uint32_t n = rec[t * 32 + 15];
+        for (uint32_t s = 0; s < n; ++s) {
+            const uint32_t e = rec[t * 32 + s] & (E_MAX - 1);
+            bm[e >> 5] |= 1u << (e & 31);
+        }
+    }
+    uint32_t nu = 0;
+    for (uint32_t i = 0; i < E_MAX / 32; ++i) {
+        uint32_t v = bm[i];
+        while (v) {
+            const uint32_t b = __builtin_ctz(v);
+            list[nu++] = i * 32 + b;
+            v &= v - 1;
+        }
+    }
+    return nu;
+}
+#endif
+
+void kernel_main() {
+    ncf::Tracer tr;
+    tr.init(get_named_compile_time_arg_val("trace_addr"));
+#if defined(COMPILE_FOR_NCRISC)
+    ncf::ArgCursor a{0, false};
+    const uint32_t routes = a.next();
+    const uint32_t s_routes = a.next();
+    const uint32_t bank = a.next();
+    const uint32_t w_base = a.next();
+    const uint32_t unit_off = a.next();
+    const uint32_t stride = a.next();
+    noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_routes)), B);
+    invalidate_l1_cache();
+    tr.mark(0x101);
+    volatile tt_l1_ptr uint32_t* list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scr));
+    const uint32_t nu = build_union(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(routes), list);
+    tr.mark(0x102);
+    nemo_moe::expert_reader<cb_w, 1088, 12, W_RING, U>(bank, w_base, unit_off, stride, list, nu);
+    tr.mark(0x103);
+#elif defined(COMPILE_FOR_BRISC)
+    ncf::ArgCursor a{0, false};
+    const uint32_t routes = a.next();
+    const uint32_t s_routes = a.next();
+    const uint32_t s_x = a.next();
+    const uint32_t widx = a.next();
+    const uint32_t part = ncf::resolve_addr(a.next());  // part landing base on the combine cores (same address here)
+    const uint32_t s_part = a.next();
+    // y <- 0 (TRISC accumulates every expert into it)
+    {
+        volatile tt_l1_ptr uint32_t* y = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_y));
+        for (uint32_t i = 0; i < RT * K * R * 32; ++i) {
+            y[i] = 0;
+        }
+    }
+    noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_routes)), B);
+    invalidate_l1_cache();
+    volatile tt_l1_ptr uint32_t* rec = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(routes);
+    volatile tt_l1_ptr uint32_t* list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scr) + 2048);
+    const uint32_t nu = build_union(rec, list);
+    cb_reserve_back(cb_ctl, 1);
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctl))[0] = nu;
+    cb_push_back(cb_ctl, 1);
+    noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_x)), 1);
+    cb_reserve_back(cb_x, RT * K);
+    cb_push_back(cb_x, RT * K);
+    tr.mark(0x201);
+    for (uint32_t k = 0; k < nu; ++k) {
+        const uint32_t e = list[k];
+        cb_reserve_back(cb_wt, RT);
+        cb_reserve_back(cb_ctl, 1);
+        volatile tt_l1_ptr uint32_t* wt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_wt));
+        for (uint32_t i = 0; i < RT * 1024; ++i) {
+            wt[i] = 0;
+        }
+        uint32_t mask = 0;
+        for (uint32_t t = 0; t < B; ++t) {
+            const uint32_t n = rec[t * 32 + 15];
+            for (uint32_t s = 0; s < n; ++s) {
+                if (rec[t * 32 + s] == e) {
+                    const uint32_t w = rec[t * 32 + 16 + s];
+                    const uint32_t rt = t / R, r = t % R;
+                    mask |= 1u << rt;
+                    // 32x32 fp32 tile: faces of 16x16, face f at f*256. The [R,32] data in DEST is either face-aligned
+                    // (face1 at rows 16..) or compact (face1 at rows R..): fill both (face0 rows r and R + r, face1
+                    // row r), R <= 8.
+                    volatile tt_l1_ptr uint32_t* tl = wt + rt * 1024;
+                    for (uint32_t c = 0; c < 16; ++c) {
+                        tl[r * 16 + c] = w;
+                        tl[(R + r) * 16 + c] = w;
+                        tl[256 + r * 16 + c] = w;
+                    }
+                }
+            }
+        }
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctl))[0] = mask;
+        cb_push_back(cb_ctl, 1);
+        cb_push_back(cb_wt, RT);
+    }
+    tr.mark(0x202);
+    cb_wait_front(cb_y, RT * K);
+    tr.mark(0x203);
+    const uint32_t y = get_read_ptr(cb_y);
+    for (uint32_t k = 0; k < NC; ++k) {
+        const uint32_t cx = a.next();
+        const uint32_t cy = a.next();
+        for (uint32_t rt = 0; rt < RT; ++rt) {
+            noc_async_write(y + (rt * K + 3 * k) * TB32, get_noc_addr(cx, cy, part + ((widx * RT + rt) * 3) * TB32),
+                            3 * TB32);
+        }
+    }
+    noc_async_write_barrier();
+    ncf::ArgCursor b{a.i - 2 * NC, false};
+    for (uint32_t k = 0; k < NC; ++k) {
+        const uint32_t cx = b.next();
+        const uint32_t cy = b.next();
+        noc_semaphore_inc(get_noc_addr(cx, cy, ncf::resolve_sem(s_part)), 1);
+    }
+    noc_async_atomic_barrier();
+    tr.mark(0x204);
+#elif defined(COMPILE_FOR_TRISC)
+    constexpr auto DEF = CustomMmDestLayout::Default;
+    constexpr auto CMP = CustomMmDestLayout::Compact;
+    constexpr uint32_t HALF = K / 2;  // 12 fp32 [R,32] output tiles per DEST half (compact)
+    custom_mm_block_init<true, DEF>(cb_x, cb_w, cb_a, 1);
+    cb_wait_front(cb_ctl, 1);
+    const uint32_t nu = read_tile_value(cb_ctl, 0, 0);
+    cb_pop_front(cb_ctl, 1);
+    cb_wait_front(cb_x, RT * K);
+    cb_reserve_back(cb_y, RT * K);
+    tr.mark(0x301);
+    for (uint32_t k = 0; k < nu; ++k) {
+        cb_wait_front(cb_ctl, 1);
+        const uint32_t mask = read_tile_value(cb_ctl, 0, 0);
+        cb_pop_front(cb_ctl, 1);
+        cb_wait_front(cb_wt, RT);
+        cb_wait_front(cb_w, BLK);
+        // ---- a = act(x W1^T) * w  (per row tile, both units)
+        cb_reserve_back(cb_a, U * RT);
+        pack_reconfig_data_format(cb_a);
+        for (uint32_t rt = 0; rt < RT; ++rt) {
+            if (!((mask >> rt) & 1)) {
+                continue;
+            }
+            reconfig_data_format(cb_w, cb_x);
+            custom_mm_block_init_short<true, DEF>(cb_x, cb_w, cb_a, 1);
+            tile_regs_acquire();
+            for (uint32_t u = 0; u < U; ++u) {
+                custom_mm_block<DEF>(cb_x, cb_w, rt * K, u * nemo_moe::UNIT_TILES, u, K, 1);
+            }
+            reconfig_data_format_srca(cb_wt);
+            copy_init(cb_wt);
+            copy_tile(cb_wt, rt, U);
+            MATH(SFPU_UNARY_INIT(softcap));
+            for (uint32_t u = 0; u < U; ++u) {
+                MATH(moe_sfpu::act_tile(u));
+            }
+            mul_binary_tile_init();
+            for (uint32_t u = 0; u < U; ++u) {
+                mul_binary_tile(u, U, u);
+            }
+            MATH(moe_sfpu::init());
+            for (uint32_t u = 0; u < U; ++u) {
+                MATH(moe_sfpu::round_tile(u));
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t u = 0; u < U; ++u) {
+                pack_tile<true>(u, cb_a, rt * U + u);
+            }
+            tile_regs_release();
+        }
+        cb_push_back(cb_a, U * RT);
+        cb_wait_front(cb_a, U * RT);
+        // ---- y += a W2^T
+        pack_reconfig_data_format(cb_y);
+        for (uint32_t rt = 0; rt < RT; ++rt) {
+            if (!((mask >> rt) & 1)) {
+                continue;
+            }
+            reconfig_data_format(cb_w, cb_a);
+            custom_mm_block_init_short<true, CMP>(cb_a, cb_w, cb_y, HALF);
+            pack_reconfig_l1_acc(1);
+            for (uint32_t hf = 0; hf < 2; ++hf) {
+                tile_regs_acquire();
+                for (uint32_t u = 0; u < U; ++u) {
+                    custom_mm_block<CMP>(cb_a, cb_w, rt * U + u, u * nemo_moe::UNIT_TILES + K + hf * HALF, 0, 1, HALF);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t t = 0; t < HALF; ++t) {
+                    pack_tile<true>(t, cb_y, rt * K + hf * HALF + t);
+                }
+                tile_regs_release();
+            }
+            pack_reconfig_l1_acc(0);
+            custom_mm_block_uninit<CMP>(cb_y);
+        }
+        cb_pop_front(cb_a, U * RT);
+        cb_pop_front(cb_wt, RT);
+        cb_pop_front(cb_w, BLK);
+    }
+    cb_push_back(cb_y, RT * K);
+    tr.mark(0x302);
+#endif
+}

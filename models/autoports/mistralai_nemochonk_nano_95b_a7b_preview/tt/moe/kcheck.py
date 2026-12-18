@@ -1,7 +1,7 @@
 """Offline compile check of tt-metal kernels (no device): replays the JIT compiler command (compile only, no link)
 for compute (3 TRISCs) or data-movement kernels, so a typo does not cost a device job and a board reset.
 
-python -m ...tt.moe.kcheck compute KERNEL.cpp --ct 0,1,2 [--define NAME=VAL]
+python -m ...tt.moe.kcheck compute KERNEL.cpp --ct 0,1,2 [--define NAME=VAL] [--named a=1,b=2]
 python -m ...tt.moe.kcheck ncrisc|brisc KERNEL.cpp --ct ... ; for a TensorAccessorArgs of an interleaved DRAM tensor
 pass the two words 2,PAGE_BYTES.
 The command template is the JIT's trisc command line (tt_metal/jit_build), saved in kcheck_cmd.txt next to this file.
@@ -54,7 +54,7 @@ def descriptors(src_dir: Path):
     return DESC
 
 
-def run(kind, src, ct, defines):
+def run(kind, src, ct, defines, named=()):
     src = str(Path(src).resolve())
     cmd0 = base_cmd()
     out = []
@@ -63,6 +63,10 @@ def run(kind, src, ct, defines):
         (d / "defines_generated.h").write_text("#pragma once\n" + "".join(f"#define {k} {v}\n" for k, v in defines))
         (d / "chlkc_descriptors.h").write_text(descriptors(d))
         common = [f"-DKERNEL_COMPILE_TIME_ARGS={ct}", '-DFULL_KERNEL_NAME="kcheck/0/"']
+        if named:  # named compile-time args: the JIT force-includes a header defining the map
+            m = ",".join('{"%s",%s}' % (k, v) for k, v in named)
+            (d / "named_ct.h").write_text(f"#pragma once\n#define KERNEL_COMPILE_TIME_ARG_MAP {m}\n")
+            common += ["-include", str(d / "named_ct.h")]
         if kind == "compute":
             for i, (u, f) in enumerate([("UNPACK", "unpack"), ("MATH", "math"), ("PACK", "pack")]):
                 (d / f"chlkc_{f}.cpp").write_text(
@@ -102,9 +106,11 @@ def main():
     ap.add_argument("src")
     ap.add_argument("--ct", default="")
     ap.add_argument("--define", action="append", default=[])
+    ap.add_argument("--named", default="", help="name=val,name=val (get_named_compile_time_arg_val)")
     a = ap.parse_args()
     defs = [tuple(x.split("=", 1)) if "=" in x else (x, "1") for x in a.define]
-    sys.exit(0 if run(a.kind, a.src, a.ct, defs) else 1)
+    named = [tuple(x.split("=", 1)) for x in a.named.split(",") if x]
+    sys.exit(0 if run(a.kind, a.src, a.ct, defs, named) else 1)
 
 
 if __name__ == "__main__":
