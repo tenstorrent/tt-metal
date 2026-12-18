@@ -5,11 +5,24 @@
 #pragma once
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer.hpp>
 #include <cstdint>
 
 namespace tt::tt_metal {
+
+// What a cache-hit rebind needs to know about a buffer, read once for all the circular buffers bound to it.
+struct BufferPlacement {
+    explicit BufferPlacement(const Buffer& buffer);
+
+    const Buffer* buffer = nullptr;
+    // L1 and not per-core: address() is the address on every core.
+    bool lockstep_l1 = false;
+    DeviceAddr address = 0;
+    DeviceAddr aligned_size = 0;
+    DeviceAddr aligned_size_per_bank = 0;
+};
 
 class CircularBufferImpl {
 public:
@@ -30,6 +43,9 @@ public:
     void set_total_size(uint32_t total_size);
     void set_page_size(uint8_t buffer_index, uint32_t page_size);
     void set_global_buffer(const Buffer& buffer, uint32_t total_size, uint32_t address_offset);
+    // Binds `placement.buffer` on a program-cache hit. A lockstep L1 buffer at the CB's address, with the sizes of the
+    // buffer the CB is bound to, leaves the CB as it is: no validation and no rewrite of its dispatch config.
+    void rebind_global_buffer_on_cache_hit(const BufferPlacement& placement, uint32_t address_offset);
 
     const std::unordered_set<uint8_t>& buffer_indices() const { return config_.buffer_indices(); }
     const std::unordered_set<uint8_t>& local_buffer_indices() const { return config_.local_buffer_indices(); }
