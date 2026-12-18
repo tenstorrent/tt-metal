@@ -187,6 +187,9 @@ _CHUNKED = {}
 # runtime; replaces the tail slice, which also untilized all of proj when n_valid % 32 != 0), and the chunked
 # kernels zero g / beta of tokens >= n_valid themselves (replaces the host-built row mask and its multiplies).
 RT_HIST = os.environ.get("NEMO_GDP_RT_HIST", "1") == "1"
+# NEMO_GDP_CONV_CHUNK: channel_chunk_size of the prefill conv (qkv_causal_conv1d_silu; must divide 4224 = 132 tiles).
+# Outputs bit-identical for every chunk (gdp_convchunk); 192 vs 384: 0.545 vs 0.565 ms at 8192, 0.154 vs 0.173 at 2048
+CONV_CHUNK = int(os.environ.get("NEMO_GDP_CONV_CHUNK", "384"))
 
 
 def _chunked(mesh):
@@ -220,7 +223,7 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
         hist = ttnn.slice(state.conv, (slot, 0, 0), (slot + 1, 3, gd.QKV_W))
     q, k, v = ttnn.experimental.kda.qkv_causal_conv1d_silu(
         proj3, hist, *w.taps, QW, KW, VW,
-        program_config=ttnn.QkvCausalConv1dSiluProgramConfig(channel_chunk_size=384),
+        program_config=ttnn.QkvCausalConv1dSiluProgramConfig(channel_chunk_size=CONV_CHUNK),
         actual_start=w.start0, predecessor_carry=hist, memory_config=dram,
     )
     mark("conv")
