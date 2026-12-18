@@ -110,7 +110,7 @@ def program(
         else:
             gate_pages, down_pages = (96, 90) if blocks <= 16 else (32, 72)
     if paired:
-        if split or not (
+        if (low_a and low_x is None) or not (
             dual
             and share
             and scaled
@@ -121,7 +121,7 @@ def program(
             and not spread
         ):
             raise ValueError(
-                "Paired blocks are tested on single-term scaled inputs, dual shared weights and column relays"
+                "Paired blocks require scaled high or two-term inputs, dual shared weights and column relays"
             )
         flags.append(("INK_MOE_PAIRED", "1"))
         sem_ids.append(2)
@@ -183,7 +183,7 @@ def program(
             *([buffer(cores, 51, ttnn.float32, 1)] if exact else []),
             *([buffer(cores, 52, ttnn.float32, 1)] if scaled else []),
             *([buffer(cores, 53, ttnn.uint32, 1)] if times else []),
-            buffer(cores, 50, ttnn.float32, 49 if paired else 42),  # expert assignments and valid counts
+            buffer(cores, 50, ttnn.float32, 49 if paired and not split else 42),  # expert assignments and valid counts
         ],
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in sem_ids],
     )

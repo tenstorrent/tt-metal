@@ -88,9 +88,9 @@ void kernel_main() {
     const uint32_t worker = get_arg_val<uint32_t>(4);
     const uint32_t rows = get_arg_val<uint32_t>(5);
     const Noc noc;
-    using ink::moe::prefill::group_size;
     using ink::moe::prefill::router_rows;
-    for (uint32_t part = 0; part < router_rows && worker * router_rows + part < rows; part += group_size) {
+    using ink::moe::prefill::router_step;
+    for (uint32_t part = 0; part < router_rows && worker * router_rows + part < rows; part += router_step) {
         DataflowBuffer bias_tile(43);
         for (uint32_t col = 0; col < 4; ++col) {
             bias_tile.reserve_back(1);

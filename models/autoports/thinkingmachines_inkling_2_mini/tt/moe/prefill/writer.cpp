@@ -216,7 +216,7 @@ void kernel_main() {
 #endif
     if (worker < blocks) {
         const uint32_t remaining = rows - worker * 32;
-        for (uint32_t part = 0; part < 32 && part < remaining; part += group_size) {
+        for (uint32_t part = 0; part < 32 && part < remaining; part += router_step) {
 #if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A)
             dense.reserve_back(72);
             for (uint32_t row = 0; row < 16; ++row) {
@@ -231,7 +231,7 @@ void kernel_main() {
 #endif
             scores.wait_front(8);
             const auto logits = reinterpret_cast<Words>(scores.get_read_ptr());
-            for (uint32_t i = 0; i < active_rows && part + i < remaining; ++i) {
+            for (uint32_t i = 0; i < router_step && part + i < remaining; ++i) {
                 for (uint32_t col = 0; col < 4; ++col) {
                     for (uint32_t half = 0; half < 2; ++half) {
                         const uint32_t src = col * 2048 + (i / 16) * 512 + half * 256 + (i % 16) * 16;
@@ -389,13 +389,13 @@ void kernel_main() {
     for (uint32_t wave = 0; wave < waves; ++wave) {
         const uint32_t slot = wave * 8 + worker / 9;
         const uint32_t total = plan->length[slot];
-        for (uint32_t part = 0; part < row_tiles; ++part) {
-            const uint32_t left = total > part * 32 ? total - part * 32 : 0;
+        for (uint32_t part = 0; part < input_tiles; ++part) {
+            const uint32_t left = total > (part % row_tiles) * 32 ? total - (part % row_tiles) * 32 : 0;
             const uint32_t length = left < active_rows ? left : active_rows;
             dense.reserve_back(72);
             if (length < active_rows) {
                 noc.async_write_zeros(dense, (active_rows - length) * 4608, {.offset_bytes = length * 4608});
-#ifdef INK_MOE_LOW_X
+#if defined(INK_MOE_LOW_X) && !defined(INK_MOE_PAIRED)
                 noc.async_write_zeros(dense, (active_rows - length) * 4608, {.offset_bytes = (16 + length) * 4608});
 #endif
                 noc.write_zeros_l1_barrier();
@@ -411,11 +411,15 @@ void kernel_main() {
             const uint32_t last = length;
 #endif
             for (uint32_t i = first; i < last; ++i) {
-                const uint32_t token = plan->items[slot][part * 32 + i].token;
+                const uint32_t token = plan->items[slot][(part % row_tiles) * 32 + i].token;
 #if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A) || defined(INK_MOE_SHARE_INPUT)
                 // The old stripe memory can hold more weight tiles or a second FP32 accumulator.
+#if defined(INK_MOE_LOW_X) && defined(INK_MOE_PAIRED)
+                noc.async_read(part ? low : x, dense, 4608, {.page_id = token}, {.offset_bytes = i * 4608});
+#else
                 noc.async_read(x, dense, 4608, {.page_id = token}, {.offset_bytes = i * 4608});
-#ifdef INK_MOE_LOW_X
+#endif
+#if defined(INK_MOE_LOW_X) && !defined(INK_MOE_PAIRED)
                 noc.async_read(low, dense, 4608, {.page_id = token}, {.offset_bytes = (16 + i) * 4608});
 #endif
 #else
@@ -477,7 +481,7 @@ void kernel_main() {
                     }
                 };
                 share(first);
-#ifdef INK_MOE_LOW_X
+#if defined(INK_MOE_LOW_X) && !defined(INK_MOE_PAIRED)
                 share(16 + first);
 #endif
                 noc.async_write_barrier();
@@ -487,7 +491,7 @@ void kernel_main() {
                     ready.up(noc, x0 + column(j), y, 1);
                 }
             }
-            ready.wait_min(8 * (wave * row_tiles + part + 1));
+            ready.wait_min(8 * (wave * input_tiles + part + 1));
 #endif
             dense.push_back(72);
         }
@@ -529,25 +533,25 @@ void kernel_main() {
         }
         mark(18 + wave * 7);
 #endif
-        source.wait_front(row_tiles);
+        source.wait_front(activation_tiles);
         mark(20 + wave * 7);
-        gathered.reserve_back(72 * row_tiles);
+        gathered.reserve_back(72 * activation_tiles);
 #ifdef INK_MOE_COLUMNS
         // The retired router score CB has room for two complete columns.
         // A one-wave skew between workers is safe until the next barrier.
-        const uint32_t column_addr = relay_addr + (wave % 2) * 16384 * row_tiles;
+        const uint32_t column_addr = relay_addr + (wave % 2) * 16384 * activation_tiles;
         const uint32_t x_peer = x0 + column(worker);
         noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
             source,
             MulticastEndpoint{},
-            2048 * row_tiles,
+            2048 * activation_tiles,
             8,
             {},
             {.noc_x_start = x_peer,
              .noc_y_start = sy,
              .noc_x_end = x_peer,
              .noc_y_end = ey,
-             .addr = column_addr + (worker / 9) * 2048 * row_tiles});
+             .addr = column_addr + (worker / 9) * 2048 * activation_tiles});
         noc.async_write_barrier();
 #endif
         arrivals.up(noc, x0, y0, 1);
@@ -564,9 +568,9 @@ void kernel_main() {
             noc.async_read(
                 UnicastEndpoint{},
                 gathered,
-                16384 * row_tiles,
+                16384 * activation_tiles,
                 {.noc_x = x0 + column(peer), .noc_y = y0 + worker / 9, .addr = column_addr},
-                {.offset_bytes = peer * 16384 * row_tiles});
+                {.offset_bytes = peer * 16384 * activation_tiles});
         }
 #else
         for (uint32_t j = 0; j < 72; ++j) {
@@ -601,9 +605,9 @@ void kernel_main() {
         }
 #endif
         noc.async_read_barrier();
-        gathered.push_back(72 * row_tiles);
+        gathered.push_back(72 * activation_tiles);
         mark(22 + wave * 7);
-        source.pop_front(row_tiles);
+        source.pop_front(activation_tiles);
     }
     output.wait_front(terms * blocks);
     mark(5);

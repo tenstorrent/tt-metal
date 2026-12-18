@@ -4,6 +4,9 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/tilize.h"
 #include "layout.hpp"
+#if defined(INK_MOE_PAIRED) && defined(INK_MOE_LOW_X)
+#include "residual.hpp"
+#endif
 
 #ifdef TRISC_PACK
 #include <riscv_vector.h>
@@ -31,11 +34,13 @@ template <bool Restore>
 inline void copy_partial(
     const volatile Plan* plan, uint32_t block, float* tile, float* dense, uint32_t tiles, uint32_t part) {
     const uint32_t length = plan->length[block];
+    dense += (part / row_tiles) * tiles * 1024;
+    part %= row_tiles;
     for (uint32_t i = 0; i < 32 && part * 32 + i < length; ++i) {
         const uint32_t pos = plan->items[block][part * 32 + i].token;
         auto* slot = tile + (i / 16) * 512 + (i % 16) * 16;
         auto* row = dense + (pos / 16) * 512 + (pos % 16) * 16;
-        for (uint32_t term = 0; term < terms; ++term) {
+        for (uint32_t term = 0; term < terms * row_tiles / activation_tiles; ++term) {
             for (uint32_t f = 0; f < 2; ++f) {
                 auto* src = (Restore ? row : slot) + f * 256;
                 auto* dst = (Restore ? slot : row) + f * 256;
@@ -90,7 +95,7 @@ void kernel_main() {
     const uint32_t rows = get_arg_val<uint32_t>(1);
     DataflowBuffer x(0), meta(50), activation(47), weights(48), partial(49), result(16);
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
-    for (uint32_t part = 0; part < router_rows && worker * router_rows + part < rows; part += group_size) {
+    for (uint32_t part = 0; part < router_rows && worker * router_rows + part < rows; part += router_step) {
 #if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A) || defined(INK_MOE_SHARE_INPUT)
         tilize_rows<7, router_input>();
 #else
@@ -138,7 +143,10 @@ void kernel_main() {
         project_into<0, 1, 8>(0);
         project_into<0, 1, 8>(1);
 #endif
-#ifdef INK_MOE_LOW_X
+#if defined(INK_MOE_LOW_X) && defined(INK_MOE_PAIRED)
+        ink_full_residual_tile<false>(0);
+        ink_full_residual_tile<false>(2);
+#elif defined(INK_MOE_LOW_X)
         ink_residual_tile<false>(0);
         ink_residual_tile<false>(1);
 #endif
@@ -146,14 +154,18 @@ void kernel_main() {
         const auto gate_factor = factors.read_tile_value<uint32_t>(0, 2 * wave);
         binop_with_scalar_tile_init();
         mul_unary_tile(0, gate_factor);
+#if defined(INK_MOE_PAIRED) && defined(INK_MOE_LOW_X)
+        mul_unary_tile(2, gate_factor);
+#else
         mul_unary_tile(1, gate_factor);
 #ifdef INK_MOE_PAIRED
         mul_unary_tile(2, gate_factor);
         mul_unary_tile(3, gate_factor);
 #endif
 #endif
+#endif
         situ_glu_tile_init();
-#ifdef INK_MOE_PAIRED
+#if defined(INK_MOE_PAIRED) && !defined(INK_MOE_LOW_X)
         situ_glu_tile(0, 2, 0);
         situ_glu_tile(1, 3, 1);
         load_scalar_tile<45>(2);
@@ -162,7 +174,7 @@ void kernel_main() {
         mul_binary_tile(0, 2, 0);
         mul_binary_tile(1, 3, 1);
 #else
-        situ_glu_tile(0, 1, 0);
+        situ_glu_tile(0, input_tiles, 0);
         load_scalar_tile<45>(2);
         mul_binary_tile_init();
         mul_binary_tile(0, 2, 0);
@@ -171,17 +183,19 @@ void kernel_main() {
         const auto down_factor = factors.read_tile_value<uint32_t>(0, 2 * wave + 1);
         binop_with_scalar_tile_init();
         mul_unary_tile(0, down_factor);
-#ifdef INK_MOE_PAIRED
+#if defined(INK_MOE_PAIRED) && !defined(INK_MOE_LOW_X)
         mul_unary_tile(1, down_factor);
 #endif
 #endif
-#ifdef INK_MOE_LOW_A
+#if defined(INK_MOE_LOW_A) && defined(INK_MOE_PAIRED)
+        ink_full_residual_tile<true>(0);
+#elif defined(INK_MOE_LOW_A)
         ink_residual_tile<true>(0);
 #endif
-        store_tiles<46, row_tiles>();
-        x.pop_front(72 * row_tiles);
+        store_tiles<46, activation_tiles>();
+        x.pop_front(72 * input_tiles);
 
-        activation.wait_front(72 * row_tiles);
+        activation.wait_front(72 * activation_tiles);
 #ifdef INK_MOE_REUSE_DOWN
         const uint32_t retire = factors.read_tile_value<uint32_t>(0, 768 + wave);
 #endif
@@ -190,7 +204,7 @@ void kernel_main() {
         matmul_block_init(47, 48);
 #endif
         for (uint32_t slot = 0; slot < 8; ++slot) {
-            for (uint32_t part = 0; part < row_tiles; ++part) {
+            for (uint32_t part = 0; part < activation_tiles; ++part) {
 #ifdef INK_MOE_EXACT
                 // Restore each token's accumulator before its first dot product
                 // for this expert. This preserves the decoder's FP32 sum order.
@@ -213,14 +227,14 @@ void kernel_main() {
                 weights.wait_front(9);
                 for (uint32_t j = 0; j < 9; ++j) {
 #ifdef INK_MOE_COLUMNS
-                    const uint32_t tile = (j * 8 + slot) * row_tiles + part;
+                    const uint32_t tile = (j * 8 + slot) * activation_tiles + part;
 #else
                     const uint32_t tile = slot * 9 + j;
 #endif
                     matmul_block(47, 48, tile, j, 0, 0, 1, 1, 1);
                 }
 #ifdef INK_MOE_REUSE_DOWN
-                if (part + 1 == row_tiles && (retire & (1u << slot)))
+                if (part + 1 == activation_tiles && (retire & (1u << slot)))
 #endif
                 {
                     weights.pop_front(9);
@@ -236,7 +250,7 @@ void kernel_main() {
 #endif
             }
         }
-        activation.pop_front(72 * row_tiles);
+        activation.pop_front(72 * activation_tiles);
 #ifndef INK_MOE_EXACT
         // UNPACK waits for all eight packs to retire before sending the
         // address to PACK. Only PACK reuses this memory on the next wave.
