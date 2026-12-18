@@ -27,6 +27,7 @@ from models.demos.blackhole.qwen36.tt.spec_mask import (
     normalise_rows,
     shard_bitplanes,
     shard_words,
+    unconstrained,
 )
 from models.demos.blackhole.qwen36.tt.spec_sample import SKIP_SEED, sampling_plan
 
@@ -73,11 +74,17 @@ def test_the_device_chain_over_bit_planes_is_the_host_mask(shards):
 
 def test_mask_rows_are_padded_and_cut_to_the_vocabulary(expect_error):
     V = 100  # 4 words, the last holding 4 tokens
-    m = normalise_rows(torch.full((2, 3), -1, dtype=torch.int32), V)
-    assert m.shape == (2, 4) and m[0, :3].tolist() == [-1] * 3
-    assert m[0, 3].item() == 0, "words past the plugin's mask are disallowed"
-    m = normalise_rows(torch.full((1, 4), -1, dtype=torch.int32), V)
-    assert allowed_tokens(m, 128).sum().item() == V, "bits past the vocabulary are cleared"
+    rows = torch.full((2, 3), -1, dtype=torch.int32)
+    rows[0, 0] = 0b101
+    m = normalise_rows(rows, V)
+    assert m.shape == (2, 4) and m[0].tolist() == [0b101, -1, -1, 0], "words past a constrained row are disallowed"
+    assert m[1].tolist() == [-1] * 4, "a row that allows every token still allows every token"
+    rows = torch.full((2, 4), -1, dtype=torch.int32)
+    rows[0, 0] = 0b101
+    m = normalise_rows(rows, V)
+    assert allowed_tokens(m[:1], 128).sum().item() == 2 + 64 + 4, "bits past the vocabulary are cleared"
+    for m in (normalise_rows(rows[:, :3], V), normalise_rows(rows, V), normalise_rows(rows[:, :1], 64)):
+        assert unconstrained(m).tolist() == [False, True], "the unconstrained row stays unconstrained"
     with expect_error(ValueError, "wider"):
         normalise_rows(torch.zeros(1, 5, dtype=torch.int32), V)
     with expect_error(ValueError, "whole 32-bit words"):
@@ -177,6 +184,28 @@ def test_a_deferred_verify_enqueues_its_forward_only_and_one_payload_at_a_time(d
         _forward(eng)
     with expect_error(RuntimeError, "deferred sampling is still to come"):
         eng.prefill_over_pending([0])
+
+
+def test_a_verify_behind_a_pending_deferred_one_changes_no_slot_state(deferred_engine, expect_error):
+    eng, calls = deferred_engine
+    eng._rope_deltas = [3, 7]
+    payload = _forward(eng)
+    before = (list(eng._rope_deltas), set(eng._active), set(eng._no_draft), set(eng._speculated))
+    B, T = eng.B, eng.T
+    common = dict(
+        num_valid_drafts=torch.tensor([3, 1], dtype=torch.int32),
+        accepted_counts=torch.ones(B, dtype=torch.int32),
+        page_table=torch.arange(1, B * eng.nb + 1, dtype=torch.int32).reshape(B, eng.nb),
+        spec_mode="argmax_ids",
+        mamba_state=SimpleNamespace(),
+    )
+    start = torch.tensor([[100 + j for j in range(T)], [200 + j for j in range(T)]])
+    with expect_error(RuntimeError, "deferred sampling is still to come"):
+        eng.decode_forward(torch.ones(B, T, dtype=torch.int32), start, slot_remap=[1, 0], **common)
+    with expect_error(RuntimeError, "deferred sampling is still to come"):
+        eng.decode_forward(torch.ones(B, T, dtype=torch.int32), start, defer=True, predecessor=payload.step, **common)
+    assert (list(eng._rope_deltas), set(eng._active), set(eng._no_draft), set(eng._speculated)) == before
+    assert eng._deferred is payload and [c[0] for c in calls] == ["forward"]
 
 
 def test_sample_deferred_validates_before_it_changes_anything(deferred_engine, expect_error):
