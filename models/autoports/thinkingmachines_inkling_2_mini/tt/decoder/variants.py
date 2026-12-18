@@ -28,6 +28,7 @@ VARIANTS = (
     "INK_WIDE_PARALLEL",
     "INK_WIDE_OVERLAP",
     "INK_DISTRIBUTE_ROWS",
+    "INK_ROW_CAST",
     "INK_STRIPE",
     "INK_TILED_PAIR",
     "INK_CORRECT_CTRL",
@@ -84,6 +85,7 @@ def schedule(variant, rows):
             ("INK_PULL_STRIPES", "INK_FAST_RELEASE", "INK_MOE_SINGLE", "INK_MOE_PUSH", "INK_MOE_SIX", "INK_MOE_SPLIT")
         )
     if rows < 4:
+        skip.update(("INK_CTRL_SFPU", "INK_CTRL_STREAM"))
         skip.update(("INK_STRIPE_REUSE", "INK_SHARED_COEFF", "INK_KEEP_STRIPES"))
         if "INK_CORRECT_CTRL" not in variant:
             skip.add("INK_TILED_PAIR")

@@ -30,7 +30,11 @@ class Workspace:
         self.rows = rows
         self.mesh = mesh
         self.reduce = WideReduce(mesh)
-        self.exchange = RowExchange(mesh) if rows >= 128 and "INK_DISTRIBUTE_ROWS" in variant else None
+        self.exchange = (
+            RowExchange(mesh, multicast="INK_ROW_CAST" in variant)
+            if rows >= 128 and "INK_DISTRIBUTE_ROWS" in variant
+            else None
+        )
         self.qkv = self.allocate(2240, tile=True)
         self.gated = self.allocate(768, ttnn.bfloat16, tile=True)
         self.low_wo = self.allocate(768, ttnn.bfloat16, tile=True) if "INKLING_LOW_WO" in variant else None

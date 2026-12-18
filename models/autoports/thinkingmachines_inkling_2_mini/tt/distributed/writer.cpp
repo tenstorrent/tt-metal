@@ -70,6 +70,36 @@ void kernel_main() {
         }
         raw.reserve_back(144);
         distributed::barrier(group, p.local);
+#ifdef INK_ROW_CAST
+        // Send every face to the full group, including any idle columns.
+        // They reserve the same scratch as the projection owners.
+        const auto count = get_arg_val<uint32_t>(47);
+        for (unsigned rect = 0; rect < count; ++rect) {
+            auto bounds = get_arg_val<uint32_t>(48 + rect);
+            unsigned l = bounds & 255, t = bounds >> 8 & 255, r = bounds >> 16 & 255, b = bounds >> 24;
+            unsigned n = (r - l + 1) * (b - t + 1);
+            bool self = my_x[0] >= l && my_x[0] <= r && my_y[0] >= t && my_y[0] <= b;
+            constexpr bool reverse = noc_index != 0;
+            auto route = get_noc_multicast_addr(reverse ? r : l, reverse ? b : t, reverse ? l : r, reverse ? t : b, 0);
+            auto send = [&](unsigned src, unsigned dst) {
+                if (n == 1) {
+                    noc_async_write(src, get_noc_addr(l, t, dst), 1024);
+                } else if (self) {
+                    noc_async_write_multicast_loopback_src(src, route + dst, 1024, n);
+                } else {
+                    noc_async_write_multicast<1024>(src, route + dst, 1024, n);
+                }
+            };
+            for (unsigned j = 0; j < 3; ++j) {
+                unsigned target = raw.get_write_ptr() + (p.local * 3 + j) * 2048;
+                for (unsigned half = 0; half < 2; ++half) {
+                    auto source = base + slot * 12288 + half * 6144 + j * 2048;
+                    send(source, target + half * 1024);
+                    send(source + 1024, target + 72 * 2048 + half * 1024);
+                }
+            }
+        }
+#else
         for (unsigned peer = 0; peer < 24; ++peer) {
             unsigned owner = (peer + p.local) % 24;
             if (!(p.projects(slot, owner) || p.projects(slot, owner + 24) || p.projects(slot, owner + 48))) {
@@ -84,6 +114,7 @@ void kernel_main() {
                 }
             }
         }
+#endif
         noc_async_write_barrier();
         distributed::barrier(group, p.local);
         raw.push_back(144);

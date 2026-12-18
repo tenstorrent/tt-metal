@@ -6,6 +6,7 @@ import ttnn
 
 from ..fabric import LINKS, TRANSPORT, TRANSPORT_SET, Fabric, fp32_cb
 from ..layer import buffer, kernel
+from ..rectangles import cover
 from ..roofline import VISITS
 from ..stripe.program import buffers
 
@@ -44,15 +45,27 @@ def _banks(cores, participants):
 class RowExchange:
     """Hold the two arrival and payload counters for all traced calls."""
 
-    def __init__(self, mesh):
+    def __init__(self, mesh, *, multicast=False):
         if ttnn.get_tt_fabric_max_payload_size_bytes() < 4096:
             raise ValueError("Need 4096-byte packets")
         self.fabric = Fabric(mesh, valid_rows=32, phases=1)
-        self.coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
+        self.multicast = multicast
+        if multicast:
+            self.coords = [ttnn.CoreCoord(x, y) for y in range(9) for x in range(8)]
+            self.coords.extend(ttnn.CoreCoord(x, y) for y in range(8) for x in range(8, 11))
+            ranges = ((0, 71), (72, 95))
+        else:
+            self.coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
+            ranges = ((0, 87), (88, 95))
         self.physical = [mesh.worker_core_from_logical_core(c) for c in self.coords]
         self.xy = [c.x | (c.y << 8) for c in self.physical]
-        self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(self.coords[a], self.coords[b]) for a, b in ((0, 87), (88, 95))])
+        self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(self.coords[a], self.coords[b]) for a, b in ranges])
         self.participants = ttnn.CoreRangeSet([*self.cores.ranges(), *TRANSPORT_SET.ranges()])
+        self.regions = []
+        for g in range(4):
+            group = self.physical[g * 24 : g * 24 + 24]
+            rectangles = cover([(c.x, c.y) for c in group]) if multicast else []
+            self.regions.append([len(rectangles), *(int.from_bytes(bytes(r), "little") for r in rectangles)])
         self.counters = [ttnn.create_global_semaphore(mesh, self.cores, 0) for _ in range(2)]
         self.addresses = [int(ttnn.get_global_semaphore_address(t)) for t in self.counters]
 
@@ -69,6 +82,8 @@ class RowExchange:
         )
 
     def front(self, visit, w, states, prior, out, *, mlp, variant, low_x=None):
+        if ("INK_ROW_CAST" in variant) != self.multicast:
+            raise ValueError("Inconsistent multicast topology")
         index = VISITS[visit]
         controlled = 18 <= visit < 42
         groups = 3 if not mlp and (controlled or index % 6 == 5) else 1
@@ -126,6 +141,7 @@ class RowExchange:
                                 port.x,
                                 port.y,
                                 *self.addresses,
+                                *self.regions[group],
                             ],
                         )
                     )

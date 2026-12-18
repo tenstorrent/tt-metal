@@ -115,7 +115,7 @@ if __name__ == "__main__":
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
     )
     try:
-        exchange = RowExchange(mesh)
+        exchange = RowExchange(mesh, multicast="INK_ROW_CAST" in args.extra)
         for visit in args.visits:
             w = load(mesh, ckpt, VISITS[visit])
             for rows in args.rows:
