@@ -485,7 +485,14 @@ class MqaMixerFused:
         relay_args += [s_relay, n_idx, a_idx, 1, RT * 21 * tb32, len(d_idx)] + [x for d in d_idx for x in d.words()]
         relay_args += ([s_relay, n_idx + n_qkv, a_qkv, 1, RT * 48 * tb, len(d_qkv)]
                        + [x for d in d_qkv for x in d.words()])
-        relay_args += [s_out, B, a_o, 1, RT * 32 * tb, 1] + g_dest(a_o, s_o).words()
+        # output increments per user on s_out: 1, or min(G, 8) with NEMO_MQA_EXP=mcomb (one per combiner; the MQA
+        # role checks land['out_incs'] against its own G)
+        import os
+
+        r0 = [rects_u[0]] if isinstance(rects_u[0][0], int) else rects_u[0]
+        G_u = sum((q[2] - q[0] + 1) * (q[3] - q[1] + 1) for q in r0)
+        out_incs = min(G_u, 8) if "mcomb" in os.environ.get("NEMO_MQA_EXP", "").split(",") else 1
+        relay_args += [s_out, B * out_incs, a_o, 1, RT * 32 * tb, 1] + g_dest(a_o, s_o).words()
         prog.add_role(Role("relay", f"{KERNEL_DIR}/feeder_role.cpp", {}, [Variant([relay_core])],
                            per_core={"brisc": lambda chip, c: relay_args, "ncrisc": lambda chip, c: [0]}))
 
@@ -493,7 +500,7 @@ class MqaMixerFused:
         self.stage = MD.MQADecode(
             mesh, cache, B, max_ctx, rects=rects_u, ccl_core=tuple(mccl), prog=prog,
             land=dict(act=(a_act, s_act, 1), idx=(a_idx, s_lidx, 1), qkv=(a_qkv, s_lqkv, 1),
-                      out=(a_o, s_out, (relay_core.x, relay_core.y))),
+                      out=(a_o, s_out, (relay_core.x, relay_core.y)), out_incs=out_incs),
             ln=MD.ln_consts(w, wqi=self.wqi_dep), io=io)
         self.extra = list(self.stage.extra) + [t for t in (L_act, L_idx, L_qkv, L_o) if t is not None]
 
