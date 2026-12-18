@@ -4171,7 +4171,7 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     const uint32_t budget = cb_room ? std::min(L1_CB_BUDGET, *cb_room) : L1_CB_BUDGET;  // cb_budget2d
     return choose(Mt, w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity), Io{!in_l1, !out_l1},
                   {w.gx, w.gy}, budget, w.tb, bound,
-                  hw::act_cycles(epi.act, w.tw == 32 ? 0 : hw::act_half(epi.act, 16, 16)), kw);  // (NAT8: faces 0-1)
+                  hw::act_cycles(epi.act, w.tw == 32 ? 0 : hw::act_half_t16(epi.act)), kw);  // (NAT8: faces 0-1)
 }
 
 }  // namespace ttnn::experimental::prim::automatmul::cost1d

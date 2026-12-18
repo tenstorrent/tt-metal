@@ -39,6 +39,7 @@ struct GcbShape {
     tt::DataFormat w_fmt = tt::DataFormat::Bfp8_b;  // the weight's (the GCB's) tile format
     uint32_t gcb_pages = 0;                          // whole K-block pages the GCB holds per receiver
     uint32_t rpb = 1;
+    uint32_t n_rects = 1;  // GCB5: the ring's core rectangles (one kernel group each: the dispatch's launches)
     Fidelity fid = Fidelity::HiFi2;
     bool dst32 = true;
     Epilogue epi;
@@ -53,6 +54,7 @@ struct GcbPlan {
     // streams: DRAM channel or the sender's NoC egress, whichever binds), and the price: the slower of the two paths
     double f_ghz = 1.35;
     double t_gather_us = 0, t_compute_us = 0, t_resident_us = 0, t_stream_us = 0, price_us = 0;
+    double t_disp_us = 0;  // GCB5: the launch's dispatch (dispatch.hpp; a floor of the period)
 };
 
 GcbPlan plan_gcb(const GcbShape& s);

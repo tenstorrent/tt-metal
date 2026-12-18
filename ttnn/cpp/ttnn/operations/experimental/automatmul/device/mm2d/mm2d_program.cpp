@@ -952,6 +952,9 @@ Mm2dProgram build_mm2d_program(
     const bool posted = !io.out_l1 && !io.out_sharded && extra.posted && out_posted();
     if (posted) {
         perm_def.emplace_back("AMM_OUT_POSTED", "1");
+        if (out_tb % 64 != 0 && debug::get_or("OW_A64", "1") != "0") {  // NAT15 (DESIGN.md 2.75): [32, 16] bf8 / bf4 pages: the fence's reads 64 B-aligned
+            perm_def.emplace_back("AMM_OW_A64", "1");
+        }
     }
     in1_s_def.insert(in1_s_def.end(), perm_def.begin(), perm_def.end());
     if (nslot1 > 2 && !il) {  // AMM_2D_IN1_EARLY default: block k + 1 issued before block k's barrier when its slot is free
@@ -1223,11 +1226,14 @@ Mm2dProgram build_mm2d_program(
         }
         if (tra) {
             k.defines.emplace_back("AMM_IN0_TR", "1");  // NAT-4: the in0 transpose pass (cb 0 -> cb 10)
+            if (tw != 32 && debug::get_or("TR_TDIM", "1") != "0") {  // NAT15 (DESIGN.md 2.75): the pass packs 4-face in0 tiles between 2-face partials packs
+                k.defines.emplace_back("AMM_TR_TDIM", "1");
+            }
         }
         // NAT8: a [32, 16] output tile is Dst faces 0-1 (rows 0-31 of the tile's slot: the in1 32x16 MOP's DEST rows),
         // the region act_half's 16-row form covers (VectorMode::R, 16 SFPU rows per tile), so the bf16-grade forms run
         // on it alone; tt-metal's own forms (whole tile) run on all four faces, as tt-metal does (faces 2-3 unpacked)
-        const auto ad = hw::act_defines(epi.act, tw == 32 ? 0 : hw::act_half(epi.act, 16, 16));
+        const auto ad = hw::act_defines(epi.act, tw == 32 ? 0 : hw::act_half_t16(epi.act));
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.defines.insert(k.defines.end(), nob_def1.begin(), nob_def1.end());
         if (rem) {
