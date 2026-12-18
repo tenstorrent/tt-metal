@@ -298,7 +298,7 @@ def test_ml4_ssmax_traced_positions(mesh_device, device_params, monkeypatch):
         runtime.model = SimpleNamespace(
             rope_setup=RotarySetup(runtime.hf_config, mesh_device),
             set_trace_controller=lambda controller: None,
-            forward=lambda *args, metadata, **kwargs: metadata.llama4_scale,
+            forward=lambda *args, metadata, **kwargs: metadata.ssmax_terms,
         )
         runtime.model_built = True
 

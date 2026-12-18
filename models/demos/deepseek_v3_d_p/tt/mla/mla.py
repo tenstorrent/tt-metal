@@ -653,7 +653,7 @@ class ttMLA:
         sparse_kv_cache_format: MlaKvCacheFormat = MlaKvCacheFormat.BF16_RM,
         active_seq_len: Optional[int] = None,
         first_layer_idx: Optional[int] = None,
-        llama4_scale_cache: Optional[dict] = None,
+        ssmax_terms_cache: Optional[dict] = None,
         sparse_mla_overlap_profile: Optional[str] = None,
         tp_shard_kv: Optional[bool] = None,
         use_fused_rmsnorm: bool = False,
@@ -779,8 +779,8 @@ class ttMLA:
         )
 
         # Shared across layers when the caller threads one dict down (TtPrefillTransformer does);
-        # a bare ttMLA keeps its own. Contents are layer-invariant -- see _llama4_scale.
-        self._llama4_cache: dict = llama4_scale_cache if llama4_scale_cache is not None else {}
+        # a bare ttMLA keeps its own. Contents are layer-invariant -- see _ssmax_terms.
+        self._ssmax_terms_cache: dict = ssmax_terms_cache if ssmax_terms_cache is not None else {}
         # SSMax (Mistral Large 4): Q rows times the per-head scale * ln(pos + 1) + bias (_ssmax_scale).
         self._ssmax = has_ssmax(config)
         assert not (self._ssmax and is_balanced), "SSMax positions are not derived for the balanced row order"
@@ -1955,14 +1955,14 @@ class ttMLA:
         with both, and these rows are the narrowest form of Q (and the one the sparse stem also starts from).
 
         Two ops. The chunk's position terms [S/sp, 2] = [ln(pos + 1), 1] are the same for every layer
-        (_llama4_scale: one buffer per chunk, or the trace's metadata buffer); this layer's weight [2, H/tp * qk]
+        (_ssmax_terms: one buffer per chunk, or the trace's metadata buffer); this layer's weight [2, H/tp * qk]
         holds each column's head scale and bias, so their matmul is the multiplier for every (row, column). HiFi4
         with an fp32 accumulator, so the sum is formed before the result is rounded to bf16; HF's bf16 arithmetic
         rounds the product and then the sum. The two differ where a head's factor nearly cancels (a negative
         scale at ln(pos + 1) near bias / -scale): there HF's bf16 result is itself far from the exact sum.
         """
         multiplier = ttnn.matmul(
-            self._llama4_scale(kv_actual_isl, seq_len_local, metadata),
+            self._ssmax_terms(kv_actual_isl, seq_len_local, metadata),
             self.ssmax_weight,
             compute_kernel_config=self._ssmax_compute_kernel_config,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -2171,19 +2171,19 @@ class ttMLA:
         for tensor in frees:
             ttnn.deallocate(tensor)
 
-    def _llama4_scale(self, kv_actual_isl: Optional[int], seq_len_local: int, metadata) -> ttnn.Tensor:
+    def _ssmax_terms(self, kv_actual_isl: Optional[int], seq_len_local: int, metadata) -> ttnn.Tensor:
         """Read SSMax position terms from trace metadata or the shared eager cache."""
         if metadata is not None:
-            buf = getattr(metadata, "llama4_scale", None)
+            buf = getattr(metadata, "ssmax_terms", None)
             assert buf is not None, (
-                "llama4 query scale on the metadata path needs ChunkMetadata.llama4_scale (allocate "
-                "with RotarySetup.make_llama4_scale_buffer, refresh via write_chunk_metadata)"
+                "SSMax on the metadata path requires ChunkMetadata.ssmax_terms (allocate "
+                "with RotarySetup.make_ssmax_terms_buffer, refresh via write_chunk_metadata)"
             )
             return buf
 
         start = kv_actual_isl or 0
         key = (start, seq_len_local)
-        cached = self._llama4_cache.get(key)
+        cached = self._ssmax_terms_cache.get(key)
         if cached is not None:
             return cached
 
@@ -2200,7 +2200,7 @@ class ttMLA:
                 self.mesh_device, mesh_shape=tuple(self.mesh_device.shape), dims=shard_dims
             ),
         )
-        self._llama4_cache[key] = tensor
+        self._ssmax_terms_cache[key] = tensor
         return tensor
 
     def _kv_a_proj(self, hidden_states: ttnn.Tensor, seq_len_local: int) -> ttnn.Tensor:
@@ -2779,7 +2779,7 @@ class ttMLA:
         indexer_qr, indexer_qr_kwargs = qr, {}
         if self._ssmax and indexer_indices is None:
             # The indexer's SSMax reads the same per-chunk position terms as this layer's (_ssmax_scale).
-            indexer_qr_kwargs["query_scale_terms"] = self._llama4_scale(kv_actual_isl, seq_len_local, metadata)
+            indexer_qr_kwargs["query_scale_terms"] = self._ssmax_terms(kv_actual_isl, seq_len_local, metadata)
         if qr_rows is not None:
             # RMSNorm is per row, so each rank normalizes only its own rows: the indexer (if it runs) reads them, and the
             # same tensor is gathered for _q_stem afterwards instead of gathering raw rows and normalizing all of them.

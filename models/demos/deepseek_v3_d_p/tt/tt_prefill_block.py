@@ -356,7 +356,7 @@ class TtPrefillBlock(LightweightModule):
         sparse_kv_cache_format: MlaKvCacheFormat = MlaKvCacheFormat.BF16_RM,
         overlap_shared_expert_with_dispatch: bool = True,
         first_layer_idx: Optional[int] = None,
-        llama4_scale_cache: Optional[dict] = None,
+        ssmax_terms_cache: Optional[dict] = None,
         use_fused_rmsnorm: Optional[bool] = None,
         forward_chunks: int = 1,
         moe_impl: Optional[str] = None,
@@ -464,7 +464,7 @@ class TtPrefillBlock(LightweightModule):
             indexer_key_only=indexer_key_only,
             sparse_kv_cache_format=sparse_kv_cache_format,
             first_layer_idx=first_layer_idx,
-            llama4_scale_cache=llama4_scale_cache,
+            ssmax_terms_cache=ssmax_terms_cache,
             tp_shard_kv=tp_shard_kv,
             use_fused_rmsnorm=use_fused_rmsnorm,
         )

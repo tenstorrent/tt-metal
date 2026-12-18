@@ -445,7 +445,7 @@ def _run_chunked_prefill(
         tail_slack=tight_cache,
     )
     # Persistent, refreshed per chunk; None for every variant without a query temperature.
-    llama4_scale_buf = rope_setup.make_llama4_scale_buffer(chunk_size_global)
+    ssmax_terms_buf = rope_setup.make_ssmax_terms_buffer(chunk_size_global)
     tt_kvpe_cache = init_mla_kv_cache(
         cache_format=MlaKvCacheFormat.BFP8_TILE,
         hf_config=config,
@@ -555,7 +555,7 @@ def _run_chunked_prefill(
                     )
                     for val in (u, kv_actual, valid_end)
                 )
-                kv_pad_metadata = ChunkMetadata(*scalars, llama4_scale_buf)
+                kv_pad_metadata = ChunkMetadata(*scalars, ssmax_terms_buf)
                 write_chunk_metadata(
                     kv_pad_metadata,
                     (u, kv_actual, valid_end),

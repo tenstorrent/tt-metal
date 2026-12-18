@@ -2089,8 +2089,8 @@ class TtPrefillRuntime:
         chunk, n = cfg.chunk_size, cfg.forward_chunks
         rope_setup = getattr(self.model, "rope_setup", None)
         assert (
-            rope_setup is None or rope_setup.make_llama4_scale_buffer(chunk) is None
-        ), "a traced packed forward has no per-chunk llama4 query scale yet"
+            rope_setup is None or rope_setup.make_ssmax_terms_buffer(chunk) is None
+        ), "traced packed forwards do not support per-chunk SSMax position terms"
         empty = PrefillChunk(slot_id=0, actual_start=0, actual_end=0)
         self._trace_input = self._packed_warm_input([empty] * n)
         self._trace_indices_in = self.make_placeholder_indices() if self.receives_indexer_indices else None
@@ -2194,7 +2194,7 @@ class TtPrefillRuntime:
         metadata = self._trace_metadata
         if self._ssmax_table is not None:
             # Gather once inside the capture, using the same start as RoPE and the KV writer.
-            metadata = metadata._replace(llama4_scale=self._ssmax_table.for_chunk(metadata.actual_start))
+            metadata = metadata._replace(ssmax_terms=self._ssmax_table.for_chunk(metadata.actual_start))
         out = self.model.forward(
             model_input,
             kv_caches.kvpe,  # unwrap the engine-owned container to the primary MLA cache (mirrors prefill_chunk)
