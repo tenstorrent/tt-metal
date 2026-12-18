@@ -251,6 +251,7 @@ public:
             }
         }
         std::vector<size_t> out;
+        out.reserve(best.size());
         for (const auto& [_, v] : best) {
             out.push_back(v.second);
         }
