@@ -158,6 +158,8 @@ ones this package applies (the ops' arguments):
   BANDS_GPROG=1       C++: a GATHER plan priced as program_gather runs it: the band's own rectangles multicast in turn (no
                       onerect / aside regrouping), one read per shard-row run, and the single-sender variant at P >= 3
                       (s_force 1; DESIGN.md 2.66 R2D5; held off: it exposes P = 2's own under-price)
+  TINY_K=0            C++: the 8 / 16-row matmul's TDP activity at the 32-row duty table (clk::duty_k), not its own
+                      measured points (clk::duty_k_th: TINY4, DESIGN.md 2.77 (b)); A / B only
   BANDS_SWAP=0|1      C++: only the BANDS variants with the activation on NoC1 (0, no swap) / NoC0 (1, swapped), to time
                       both on one call (TINY4, DESIGN.md 2.77; A / B only)
   IN0_PFWAIT=0        C++: the 2D in0 sender checks its own slot for the next block's prefetch at one instant (the earlier
@@ -202,7 +204,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "A
                    "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "2D_I1VC", "BANDS_GSND", "BANDS_GPROG", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_TRAOV", "2D_TRAOV", "2D_BLKMAX", "1D_BLKMAX", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY", "1D_SDOY", "CAL2",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
-                   "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "TINY2D", "TINY12D", "TINY_P", "TINY8_BFPW", "2D_DUTY", "BANDS_SWAP"})
+                   "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "TINY2D", "TINY12D", "TINY_P", "TINY8_BFPW", "2D_DUTY", "BANDS_SWAP", "TINY_K"})
 
 
 def _check(names, where):

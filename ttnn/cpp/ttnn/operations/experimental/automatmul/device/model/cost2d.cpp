@@ -321,7 +321,9 @@ double kernel_busy(const std::string& dtype, const std::string& fid, int64_t sh,
     }
     const double per_core = double(pcm * pcn * Kt) * cyc + double(nb) * cyc_blk + rl_cyc;
     const double d = double(mv_pair_cycles(fid, th, tw) * pcm * pcn * Kt) / per_core;  // (NAT8: tw 16, 8 MVMULs)
-    return double(cores) * per_core * clk::duty_k(dtype, fid, d, duty2d_il()) * clk::in0_k(atb / 1024.0);
+    // (TINY4, DESIGN.md 2.77 (b): th < 32 at the th-row pair's measured power per busy cycle, by duty and subblock class)
+    return double(cores) * per_core * clk::duty_k_th(dtype, fid, d, th, clk::sub_class(sh, sw), duty2d_il()) *
+           clk::in0_k(atb / 1024.0);
 }
 
 // Cycles per tile pair of the matmul in the K loop: max(unpack, MVMUL) + the per-subblock call spread over its pairs
@@ -396,7 +398,9 @@ double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::
     if (th < 32) {  // NAT7: tiny activation tiles (matmul_block on th-row tiles; the tiny-tile pair of BANDS / sparse)
         // (th < 32 with tw 16 is refused before planning: matmul_io / native_matmul)
         const Fidelity fe = fid == "HiFi4" ? Fidelity::HiFi4 : (fid == "HiFi2" ? Fidelity::HiFi2 : Fidelity::LoFi);
-        return hw::mm_pair_cycles(th, uint32_t(sh), uint32_t(sw), fe, w_tb, uint32_t(kdepth), false);
+        // + the 1D / 2D programs' matmul_block call (TINY4: hw::C_TINY_MMB_CALL per call of sh x sw pairs)
+        return hw::mm_pair_cycles(th, uint32_t(sh), uint32_t(sw), fe, w_tb, uint32_t(kdepth), false) +
+               hw::C_TINY_MMB_CALL / double(std::max<int64_t>(1, sh * sw));
     }
     if (mmb) {  // NWT R2: the 1x1 table below was measured on the row loop's binaries; matmul_block is priced as such
         return mm_pair_cycles(sh, sw, fid, w_tb, kdepth, true, tw);  // (NAT8: tw 16 is always matmul_block)
@@ -4600,7 +4604,8 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const 
     // busy_lo (lower_bound's busy: nob kernel_busy + the grid's byte terms)
     const double u_lo = double(pcm * pcn * Kt) * cyc + double(nb_lo) * (cblk_fb_min() + C::C_NOCW) + rl;
     const double cc = double(mv_pair_cycles(fid, kw.th, kw.tw) * pcm * pcn * Kt);  // NAT14 / NAT8: th 8 / 16 or tw 16: 8 MVMULs
-    double g = u_lo * clk::duty_k(dt, fid, cc / u_lo, duty2d_il());
+    // (TINY4: th < 32: the least over the subblock classes, the configurations' subblocks being unknown here)
+    double g = u_lo * clk::duty_k_th_min(dt, fid, cc / u_lo, kw.th, duty2d_il());
     for (size_t i = 0; i < knots.size(); ++i) {  // (P7: duty_k at the knots once per chunk shape: knot_k)
         const double d = knots[i];
         if (d > 0 && cc / d > u_lo) {
@@ -4661,10 +4666,10 @@ struct ChunkState {
         grids = grids_of(Mt, Nt, grid, kw_);
         const uint32_t perm = kw_.out_px.empty() ? 0 : kw_.out_perm;
         dt_eff = dtype.empty() ? tb_name(w_tb) : dtype;
-        const auto knots = clk::duty_k_knots(dt_eff, fid, duty2d_il());
+        const auto knots = clk::duty_k_knots_th(dt_eff, fid, kw_.th, duty2d_il());
         std::vector<double> knot_k;
         for (double d : knots) {
-            knot_k.push_back(d > 0 ? clk::duty_k(dt_eff, fid, d, duty2d_il()) : 0.0);
+            knot_k.push_back(d > 0 ? clk::duty_k_th_min(dt_eff, fid, d, kw_.th, duty2d_il()) : 0.0);
         }
         std::vector<GridLB> lbs;
         lbs.reserve(grids.size());
