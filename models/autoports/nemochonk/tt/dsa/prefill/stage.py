@@ -62,6 +62,7 @@ class DSA:
     share_short = False
     local_kv = False
     local_index = 0
+    kv_slots = 0
     fast_tiles = False
     fast_compact = False
     half_index = False
@@ -343,6 +344,7 @@ class DSA:
                 share_short=self.share_short and parallel,
                 local_kv=self.local_kv and parallel,
                 local_index=self.local_index if parallel else 0,
+                kv_slots=self.kv_slots if parallel else 0,
                 sfpu_keys=self.sfpu_keys and parallel,
                 interleave_rows=self.interleave_rows and (parallel or (queries, shards) == (8, 6)),
                 fast_tiles=self.fast_tiles and parallel,

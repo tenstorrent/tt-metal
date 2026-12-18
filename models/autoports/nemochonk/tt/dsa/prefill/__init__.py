@@ -133,6 +133,7 @@ def bind(
     share_short=False,
     local_kv=False,
     local_index=0,
+    kv_slots=0,
     fast_tiles=False,
     fast_compact=False,
     half_index=False,
@@ -526,7 +527,7 @@ def bind(
         cb(2, 4),
         cb(4, 1),
         cb(10, 8),
-        cb(12, 16),
+        cb(12, 8 * (kv_slots or 2)),
         cb(14, 1),
         cb(15, 1),
         cb(16, 64, True),
@@ -576,10 +577,15 @@ def bind(
         assert block_size % 32 == 0 and tokens == 384 and n == 96 and own_queries
         assert parallel_select and split_direct and short_direct and queries == shards == 4
         cache_options.append(("LOCAL_INDEX", str(local_index)))
+    if kv_slots:
+        assert kv_slots in (2, 4) and local_kv and not tagged_index and n // shards * cluster == tokens
+        cache_options.append(("NEMO_KV_SLOTS", str(kv_slots)))
     if local_kv:
         assert split_kv and short_direct and queries == shards == 4 and n == 96 and tokens == 384
         assert not paired and kv.shape[-1] == 512 and pt_bytes <= 32768
-        cbs.append(cb(52, 64))
+        # Pay for two additional 16 KiB queue slots from the local
+        # KV copies. Neither the CB high water nor DRAM capacity changes.
+        cbs.append(cb(52, 48 if kv_slots == 4 else 64))
         cache_options.append(("LOCAL_KV", "1"))
     if kv_pairs:
         cache_options.append(("KV_PAIRS", "1"))

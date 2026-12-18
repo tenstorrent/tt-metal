@@ -82,6 +82,7 @@ def check(mesh, ckpt, args):
             pair.stage.share_short = False
             pair.stage.local_kv = False
             pair.stage.local_index = 0
+            pair.stage.kv_slots = 0
             pair.stage.fast_tiles = False
             pair.stage.half_index = False
             pair.stage.half_attention = False

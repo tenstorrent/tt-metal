@@ -1,4 +1,4 @@
-Current item: Check masked timing counters and compare long attention schedules | Started 2026-12-18T22:47:34Z | Next: Measure shared and routed work under lane balancing | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Reduce the cost of irregular K and V reads in 32K attention | Started 2026-12-18T22:49:23Z | Next: Test the integrated long scan and precision of restored sessions | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1418,3 +1418,9 @@ serving.release combines all prescribed measurements and evaluations with three 
 1797633941 at 95bfbf9bd2 relay failed the nonnegative counter assertion in report_scan. No measurements accepted. The relay sender left two reserved words unwritten. Keep all counter checks and test complete initialization.
 
 22:47 UTC. Release standard worker at 95bfbf9bd2, 1797633960, 63 s on board plus 0.006 h CPU of 0.03 h estimated. All 1920 logits rows exactly equal to 1797631059 with the same fp32 scores, including 512 agent tokens. Local routing plans preserve accuracy in this configuration. Relay counter diagnosis and poison test took 0.016 h. All 19,888 simulated restores wrote the eight-word record completely.
+
+22:49 UTC. K/V delivery trial, estimated 0.14 h engineering and 0.05 h board. At P32384 1797594172 median issue/barrier on V and K 52.3/105.9 µs, up to 196 µs at the barrier. The DRAM floor is 393 µs for all 96 workers with no staging. The actual reads depend on which rows miss the 12288 L1 entries. At P8192, all resident, the 43.2 GB/s injection floor is 48.55 µs per worker across both halves, issue/barrier 52.3/31.3. A one-page lookahead using tagged reads can cover roughly 30–50 µs per 384-token window at 32K, 20–34 ms/prompt. Compare two 16 KiB slots with four, the latter paid from local KV (9216 resident rows), first with the unmodified schedule at each prefix. Every query, rank and chosen ID must agree with the same direct gather.
+
+1797634023 95bfbf9bd2 dual ring, P811008 BF16 8 real captures mean 16.393 µs/token vs handoff 16.953, shared stream 8.063 vs 9.532. Board 140 s. Approximate saving across the final 786432 tokens 3.52 s. Check integrated T4096 if it clears all prefix boundaries. 1797634164 eecf60950c B16 stride 32 shared depth comparison halted in the control. 15/16 fp32 route sets at L5 with relative residual error .000801. No depth changes accepted. Replay the gate on the extracted shortcut and measure the 10th and 11th score margins, estimated 0.15 h in parallel.
+
+22:53 UTC. Tagged K/V implementation and CPU checks 0.058 h. Simulated all lengths 1 through 2048 with a delayed consumer at each of two and four slots. Verified that outstanding, published and retired slots remain ordered without alias on partial last pages or K to V transitions. 240 host and seven SWE image tests pass. The standalone comparison must also verify every result against the original algorithm.

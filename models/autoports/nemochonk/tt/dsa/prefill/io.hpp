@@ -76,7 +76,12 @@ struct Source {
 // One stripe across the 96 workers is contiguous in logical token
 // order. Place the first 4096 and the most recent 8192 rows in L1.
 // At shorter lengths the two ranges join without overlap.
-constexpr uint32_t KV_ROWS = 52, RESIDENT_PREFIX = 4096, RESIDENT = 128 * WORKERS;
+constexpr uint32_t KV_ROWS = 52, RESIDENT_PREFIX = 4096;
+#if NEMO_KV_SLOTS == 4
+constexpr uint32_t RESIDENT = 96 * WORKERS;
+#else
+constexpr uint32_t RESIDENT = 128 * WORKERS;
+#endif
 static_assert(WORKERS == 96 && TOKENS == 384 && SHARDS == 4 && QUERIES == 4);
 constexpr uint32_t skip_rows(uint32_t end) { return end > RESIDENT ? end - RESIDENT : 0; }
 constexpr uint32_t staged_token(uint32_t flat, uint32_t skip) { return flat < RESIDENT_PREFIX ? flat : flat + skip; }
@@ -178,8 +183,26 @@ inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
 #endif
         }
     }
+#ifdef NEMO_KV_SLOTS
+    // Each worker gathers one query. CB12 and CB36 alias, but use
+    // independent credits. NCRISC and BRISC each own half of every
+    // slot on separate networks. Carry the slot index across K and V.
+    static_assert(QUERIES == SHARDS && LOCAL_ROWS == 1 && EPOCH == TOKENS);
+    constexpr uint32_t slots = NEMO_KV_SLOTS;
+    static_assert(slots == 2 || slots == 4);
+    reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+    const auto base = get_write_ptr(input) + Half * 8192;
+    uint32_t slot = 0;
+#endif
     for (uint32_t pass = 0; pass < 2; ++pass) {
         const auto bound = pass ? groups(count) * 256 : index_tiles(valid) * 32;
+#ifdef NEMO_KV_SLOTS
+        uint32_t pending = 0;
+        auto publish = [&]() {
+            noc_async_read_barrier_with_trid(pending);
+            cb_push_back(input, 8);
+        };
+#endif
         for (uint32_t k = 0; k < bound; k += 32) {
             const auto n = rows(k + Half * 16, 16, valid);
             // Two independent credit queues address the same pair of
@@ -190,24 +213,48 @@ inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
 #ifdef SHORT_TIMING
             const auto start = measure ? gather_stamp() : 0;
 #endif
+#ifdef NEMO_KV_SLOTS
+            // Request one page ahead, counting the previously issued
+            // but not yet visible page against the queue capacity.
+            cb_reserve_back(input, pending ? 16 : 8);
+            noc_async_read_set_trid(slot + 1);
+            const auto dst = base + slot * 16384;
+#else
             cb_reserve_back(input, 8);
+            const auto dst = get_write_ptr(input) + Half * 8192;
+#endif
 #ifdef SHORT_TIMING
             const auto ready = measure ? gather_stamp() : 0;
 #endif
-            const auto dst = get_write_ptr(input) + Half * 8192;
             for (uint32_t j = 0; j < n; ++j) {
 #ifdef LOCAL_KV
                 const uint64_t src = physical[k / 2 + j] | (uint64_t(high[k / 2 + j]) << 32);
 #else
                 const auto src = kv.get_noc_addr(physical[k / 2 + j]);
 #endif
+#ifdef NEMO_KV_SLOTS
+                noc_async_read_one_packet(src + pass * 512, dst + j * 512, 512);
+#else
                 noc_async_read(src + pass * 512, dst + j * 512, 512);
+#endif
             }
             zero(dst + n * 512, (16 - n) * 512);
 #ifdef SHORT_TIMING
             const auto sent = measure ? gather_stamp() : 0;
 #endif
+#ifdef NEMO_KV_SLOTS
+            noc_async_read_set_trid(0);
+            if (pending) {
+                publish();
+            }
+            pending = slot + 1;
+            slot = (slot + 1) % slots;
+            if (k + 32 == bound) {
+                publish();
+            }
+#else
             noc_async_read_barrier();
+#endif
 #ifdef SHORT_TIMING
             if constexpr (measure) {
                 credit[pass] += ready - start;
@@ -215,7 +262,9 @@ inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
                 barrier += gather_stamp() - sent;
             }
 #endif
+#ifndef NEMO_KV_SLOTS
             cb_push_back(input, 8);
+#endif
 #endif
         }
 #if defined(SHORT_TIMING) && !defined(BFP8_CACHE)

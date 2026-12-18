@@ -23,6 +23,45 @@ def unpack(tensor, count):
     return ring.tile_rows_to_flat(ttnn.to_torch(ttnn.get_device_tensors(tensor)[0]), 1024 * count).reshape(count, 1024)
 
 
+def diagnose_routing(index, view, gold, pos, gate, bias):
+    """Compare routing at the fp32 shortcut, captured shortcut and device sigmoid."""
+    batch = len(pos)
+    expected = gold["expert_ids"][pos]
+    ids = unpack(view["selected"], batch).view(torch.int32)[:, :10].long()
+    device = unpack(view["scores"], batch).view(torch.float32)[:, :512]
+    parts = 2 if MoE.correction else 1
+    data = ttnn.to_torch(ttnn.get_device_tensors(view["shortcut"])[0]).float()
+    x = ring.tile_rows_to_flat(data, batch * parts * 3072).reshape(batch, parts, 3072).sum(1)
+    ref = gold["shortcut"][pos]
+    fp32 = (ref @ gate.T).sigmoid() + bias
+    logits = x @ gate.T
+    replay = logits.sigmoid() + bias
+    actual = device + bias
+    margins = fp32.topk(11).values
+    rows = (ids.sort().values != expected.sort().values).any(-1)
+    rows[(margins[:, 9] - margins[:, 10]).argmin()] = True
+    for row in rows.nonzero().flatten().tolist():
+        gain = x[row].dot(ref[row]) / ref[row].dot(ref[row])
+        residue = (x[row] - ref[row] * gain).norm() / ref[row].norm()
+        cuts = fp32[row].topk(11).indices[9:].tolist()
+        changed = set(expected[row].tolist()) ^ set(ids[row].tolist())
+        print(
+            f"router L{index} row={row} pos={pos[row]} gain={gain:.9f} residual={residue:.8g}",
+            "expected",
+            expected[row].tolist(),
+            "selected",
+            ids[row].tolist(),
+            "device_topk",
+            actual[row].topk(10).indices.tolist(),
+        )
+        for expert in cuts + sorted(changed.difference(cuts)):
+            print(
+                f"expert={expert} fp32={fp32[row, expert]:.9f} replay={replay[row, expert]:.9f}"
+                f" device={actual[row, expert]:.9f} bias={bias[expert]:.9f}"
+                f" replay_logit={logits[row, expert]:.9f} device_sigmoid={device[row, expert]:.9f}"
+            )
+
+
 def validate(batch, view, gold, pos, bias):
     good = True
     selected = unpack(view["selected"], batch)
@@ -120,6 +159,7 @@ def main():
     p.add_argument("--compare-native-w1", action="store_true")
     p.add_argument("--shared-depth", type=int, nargs="+", choices=(1, 2, 3), default=[1])
     p.add_argument("--stride", type=int, help="Select 16 equally-spaced reference rows")
+    p.add_argument("--diagnose-routing", action="store_true", help="Replay the gate on the captured shortcut")
     p.add_argument(
         "--batch-networks",
         type=int,
@@ -315,6 +355,8 @@ def main():
                         selected = unpack(view["selected"], batch).view(torch.int32)
                         for key, value in (("ids", selected[:, :10]), ("weights", selected[:, 16:26])):
                             assert torch.equal(value, baseline.setdefault(key, value.clone())), key
+                        if a.diagnose_routing:
+                            diagnose_routing(index, view, gold, pos[:batch], ckpt(f"layers.{index}.gate.weight"), bias)
                         assert validate(batch, view, gold, pos[:batch], bias)
                         other, _ = bind_moe(
                             model, b, 1, *args, depth=depth, pipeline=pipeline, reuse=reuse, striped=striped

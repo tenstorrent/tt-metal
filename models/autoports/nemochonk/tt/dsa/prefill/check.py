@@ -177,6 +177,7 @@ def run(
     share_short,
     local_kv,
     local_index,
+    kv_slots,
     fast_tiles,
     fast_compact,
     half_index,
@@ -404,6 +405,7 @@ def run(
         share_short=share_short,
         local_kv=local_kv,
         local_index=local_index,
+        kv_slots=kv_slots,
         fast_tiles=fast_tiles,
         fast_compact=fast_compact,
         half_index=half_index,
@@ -769,6 +771,8 @@ def check_case(mesh, args, ckpt, path):
         or (a.paired and a.screen_rows)
     ):
         a.check_transport = True
+    if any(a.kv_slots):
+        assert not a.kv_slots[0] and a.local_kv and a.check_transport
     if a.compare_fast_tiles:
         assert a.short_direct and a.queries == a.shards == 4
         a.check_transport = True
@@ -792,12 +796,13 @@ def check_case(mesh, args, ckpt, path):
         a.check_transport = True
     policies = (False, True) if a.compare_loaders else (a.split_loaders,)
     cases = [
-        (*test, active, repeat, split, pipeline)
+        (*test, active, repeat, split, pipeline, slots)
         for test in tests
         for active in configurations
         for repeat in repeats
         for split in policies
         for pipeline in signals
+        for slots in a.kv_slots
     ]
     for p in a.prefix:
         state = torch.get_rng_state()
@@ -810,6 +815,7 @@ def check_case(mesh, args, ckpt, path):
             repeat_exit,
             split_loaders,
             pipeline_ready,
+            kv_slots,
         ) in cases:
             torch.set_rng_state(state)
             print(
@@ -831,6 +837,8 @@ def check_case(mesh, args, ckpt, path):
                 pipeline_ready,
                 "split loaders",
                 split_loaders,
+                "KV slots",
+                kv_slots,
                 "fast tiles",
                 fast_tiles,
                 flush=True,
@@ -914,6 +922,7 @@ def check_case(mesh, args, ckpt, path):
                 a.share_short,
                 a.local_kv,
                 a.local_index,
+                kv_slots,
                 fast_tiles,
                 a.fast_compact,
                 a.half_index,
@@ -1008,6 +1017,7 @@ def main():
     parser.add_argument("--fast-scatter", action="store_true")
     parser.add_argument("--share-short", action="store_true")
     parser.add_argument("--local-kv", action="store_true")
+    parser.add_argument("--kv-slots", type=int, nargs="+", choices=(0, 2, 4), default=[0])
     parser.add_argument("--local-index", type=int, choices=(0, 1, 2, 4, 8), default=0)
     parser.add_argument("--fast-tiles", action="store_true")
     parser.add_argument("--fast-compact", action="store_true")

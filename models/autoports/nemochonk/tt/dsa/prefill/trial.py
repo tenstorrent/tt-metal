@@ -24,6 +24,7 @@ def main():
     p.add_argument("--dsa-publish-rows", type=int, choices=(1, 2, 4, 8), default=DSA.publish_rows)
     p.add_argument("--dsa-exit-workers", type=int, choices=(32, 64), default=DSA.exit_workers)
     p.add_argument("--multicast-after", type=int, default=DSA.multicast_after)
+    p.add_argument("--kv-slots", type=int, choices=(0, 2, 4), default=DSA.kv_slots)
     p.add_argument("--local-index", type=int, choices=(0, 1, 2, 4, 8), default=DSA.local_index)
     p.add_argument("--detach-at", type=int, default=DSA.detach_at)
     p.add_argument("--pilot-tail", type=int, default=DSA.pilot_tail)
@@ -175,6 +176,7 @@ def main():
     DSA.publish_rows = a.dsa_publish_rows
     DSA.exit_workers = a.dsa_exit_workers
     DSA.local_index = a.local_index
+    DSA.kv_slots = a.kv_slots
     if a.split_merge and not a.long_shards:
         p.error("--split-merge requires --long-shards")
     if a.long_shards:
