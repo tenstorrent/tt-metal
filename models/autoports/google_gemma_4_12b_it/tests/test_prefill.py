@@ -172,53 +172,43 @@ def run_chain(args):
         pm = P.PrefillModel(mesh, chunk=args.chunk, mm_fidelity=FID[args.fid], weight_dtype=WDT[args.wdtype])
         from vllm_tables import VllmBlockSim
 
-        cache = allocate(mesh, 512)
-        sim = VllmBlockSim(512)
-        rows = sim.step("r", 0, S)
-        tabs = tables_for(rows)
-        row_tables = {gg: tabs[i][0] for i, (gg, _) in enumerate(vllm_layer_groups(CFG))}
-        ((a, s0, e, Sp),) = pm.plan_row(0, S)
-        cid = torch.zeros(Sp, dtype=torch.int64)
-        cid[:S] = ids
-        x = None
-        ctx = pm._chunk_ctx(cache, row_tables, 0, 0, Sp)
-        x = pm.embed(cid)
-        for i in range(48):
-            xn = pm.layer_forward(i, x, ctx)
-            ttnn.deallocate(x)
-            x = xn
-            h = to_host(x, mesh, False)[0, 0, :S]
-            r = compare_hidden(h, g[f"layer{i}.out"][:S])
-            print(
-                f"chain layer {i:2d}: pcc {r['pcc']:.6f} gain {r['gain']:.5f} relL2 {r['rel_l2']:.3e} "
-                f"rowpcc_min {r['row_pcc_min']:.5f}",
-                flush=True,
-            )
-            if args.rows:
-                ref = g[f"layer{i}.out"][:S]
-                ac, bc = h - h.mean(-1, keepdim=True), ref - ref.mean(-1, keepdim=True)
-                rp = (ac * bc).sum(-1) / (ac.norm(dim=-1) * bc.norm(dim=-1) + 1e-30)
-                worst = rp.argsort()[:6].tolist()
-                print(
-                    "    worst rows",
-                    [
-                        (
-                            j,
-                            round(rp[j].item(), 4),
-                            round(ref[j].norm().item(), 1),
-                            round(h[j].norm().item(), 1),
-                            round(ref[j].abs().max().item(), 1),
-                        )
-                        for j in worst
-                    ],
-                    "median row norm",
-                    ref.norm(dim=-1).median().item(),
-                    flush=True,
-                )
         lm = torch.cat([P.W.lm_head(CFG, 0), P.W.lm_head(CFG, 1)], 1)
-        lg = torch.cat([P.host_logits(h[j : j + 256], CFG, lm) for j in range(0, S, 256)])
-        rep = compare_logits(lg, g["logits"][:S], role=g.get("role"))
-        print(f"== {name} fid={args.fid} w={args.wdtype}\n" + format_report(rep), flush=True)
+        for kvd in args.kvdtypes.split(","):
+            print(f"--- kv cache dtype {kvd}", flush=True)
+            cache = allocate(mesh, 512, dtype=WDT[kvd])
+            sim = VllmBlockSim(512)
+            rows = sim.step("r", 0, S)
+            tabs = tables_for(rows)
+            row_tables = {gg: tabs[i][0] for i, (gg, _) in enumerate(vllm_layer_groups(CFG))}
+            ((a, s0, e, Sp),) = pm.plan_row(0, S)
+            cid = torch.zeros(Sp, dtype=torch.int64)
+            cid[:S] = ids
+            ctx = pm._chunk_ctx(cache, row_tables, 0, 0, Sp)
+            x = pm.embed(cid)
+            for i in range(48):
+                xn = pm.layer_forward(i, x, ctx)
+                ttnn.deallocate(x)
+                x = xn
+                if args.rows or i % 6 == 5 or i == 47:
+                    h = to_host(x, mesh, False)[0, 0, :S]
+                    ref = g[f"layer{i}.out"][:S]
+                    r = compare_hidden(h, ref)
+                    print(
+                        f"chain layer {i:2d}: pcc {r['pcc']:.6f} gain {r['gain']:.5f} relL2 {r['rel_l2']:.3e} "
+                        f"rowpcc_min {r['row_pcc_min']:.5f}",
+                        flush=True,
+                    )
+                    if args.rows:
+                        ac, bc = h - h.mean(-1, keepdim=True), ref - ref.mean(-1, keepdim=True)
+                        rp = (ac * bc).sum(-1) / (ac.norm(dim=-1) * bc.norm(dim=-1) + 1e-30)
+                        worst = rp.argsort()[:6].tolist()
+                        print("    worst rows", [(j, round(rp[j].item(), 4)) for j in worst], flush=True)
+            pm._free_ctx(ctx)
+            ttnn.deallocate(x)
+            lg = torch.cat([P.host_logits(h[j : j + 256], CFG, lm) for j in range(0, S, 256)])
+            rep = compare_logits(lg, g["logits"][:S], role=g.get("role"))
+            print(f"== {name} fid={args.fid} w={args.wdtype} kv={kvd}\n" + format_report(rep), flush=True)
+            cache.deallocate()
     finally:
         ttnn.close_mesh_device(mesh)
 
@@ -420,6 +410,7 @@ if __name__ == "__main__":
     ap.add_argument("--chunk", type=int, default=4096)
     ap.add_argument("--fid", default="hifi2")
     ap.add_argument("--wdtype", default="bfp8")
+    ap.add_argument("--kvdtypes", default="bfp8")
     ap.add_argument("--len", type=int, default=0)
     ap.add_argument("--lens", default="128,4096,32768")
     ap.add_argument("--parts", action="store_true")
