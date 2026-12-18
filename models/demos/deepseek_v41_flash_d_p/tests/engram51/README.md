@@ -38,7 +38,7 @@ With `--profile` or device profiling enabled, `ENGRAM51_TIMELINE=1` runs 12 sync
 
 ## Device timing, model and uncertainty
 
-The successful device profiler command used revision 9838a739cbe (same executed code as integration 76145bfb4a7). Use a fresh directory for each raw run. The first attempt with Tracy crashed in synchronization even without tensor readback. This recipe uses TT-Metal's hardware profiler directly.
+The successful device profiler command used revision 76145bfb4a7. Use a fresh directory for each raw run. The first attempt with Tracy crashed in synchronization even without tensor readback. This recipe uses TT-Metal's hardware profiler directly.
 
 ```bash
 export P="$PWD/generated/engram-native"
