@@ -12265,6 +12265,54 @@ tt-metal), tt-metal runs the same extra op itself, or "open" (tt-metal reads it 
   the L1S conversion route above M = 256 where no native 2D plan fits, and block-float outputs in 8x32 tiles.
   None of them has a call site in models/ (grep 2026-12-17).
 
+### 2.59 Bias, epilogue, output and weight layouts as tt-metal takes them (NAT6, 2026-12-18)
+
+Branch `tcheda/automatmul-nat6` on NAT5 (de0028b8b32, §2.54 NAT5: ROWS fuses a row bias, in0_column_offset read in
+place) and head 6a78eae02aa. Items from REL's audit (scratchpad/rel/conversion_routes_087797f1427.md; native_bar.md
+NAT6 row). (Section number: the next free one at merge time.)
+- **R9e: a row bias on the L1S conversion route is fused.** The route (an L1-sharded input / output whose plan is
+  neither GATHER nor the native 2D plan) ran its interleaved call without the bias and activation and matmul_io added
+  both after (on an interleaved copy of a sharded result: to_memory_config, add, to_memory_config). The interleaved
+  call now gets the bias and the activation: every interleaved family fuses a row bias (BANDS / 2D / 1D; ROWS since
+  NAT5), and the planner already priced the route's interleaved plan with the fused bias (call_path.cpp l1s_choice:
+  pl.plan under epi.bias), so the price now matches what runs. bias_fusable() is true for every L1S entry; the
+  route's inner call records its own fusion as the weight's last call (matmul()'s launch_rec keeps it). With this,
+  native matmul() fuses every row bias it is handed except with SwiGLU (refused by matmul_io and the collectives): the
+  collectives' split paths, which call matmul() with the bias (REL side finding 1), can no longer drop it.
+- **R12a: output_tensor with a bias is written in place.** matmul_io wrote in place only without a bias (a copy
+  otherwise), although the bias is fused. Now out_inplace holds whenever the bias is one the kernels fuse (bias_try);
+  if a plan ever ran without fusing it, the add goes into output_tensor in place (ttnn::add with output_tensor = the
+  same tensor and the activation as its post-op), so no copy either way.
+- **F7: an unfused bias with selu / softplus.** unary_of (the activation a bias added after the call carries) mapped
+  no selu / softplus, so such a call raised ValueError, and only after matmul() had run (the result tensor leaked).
+  unary_of now parses the activation with hw::act_key (the kernels' parser: strings and KEY:op:p0:p1:p2 alike) and maps
+  every fused activation, SELU (scale, alpha) and SOFTPLUS (beta, threshold) included, to ttnn::add's post-activation
+  (binary_ng runs it through the unary op's SFPU code: get_op_init_and_func, one op). It is resolved before any device
+  work, so no refusal can follow a launched matmul. tt-metal's linear runs the same call as ttnn::add then
+  ttnn::unary_chain (matmul.cpp bound_matmul: trailing_activation after the post-processed bias): one op fewer here.
+- **R9c: a row bias with a batched weight is parity, not a gap.** tt-metal's get_post_process_bias (matmul.cpp)
+  post-processes every bias with a batched B ("Fused matmul+bias does not support batched weights; apply bias via
+  add()"), and a row-broadcast bias on the reuse config too; automatmul adds it after the same way (one ttnn::add with
+  the activation). Device check: the call's device ops on both sides (graph capture, probe ops_r9c_*) and an ABBA
+  timing (nat6_cmp r9c_*), below. SwiGLU + bias: tt-metal has no SwiGLU-pair matmul (automatmul only); refused.
+- **P3: untilize_out recorded.** The to_layout after the call (tt-metal's own 1D untilize_out is wrong on BH, PCC 0.07)
+  is in last_info()["io"] and logged once per kind, as every other route.
+- **F15 / F16: DRAM-sharded weights outside tt-metal's DRAM-sharded layout are read in place.** Refused before (only
+  WIDTH_SHARDED over the 8 banks in order with at most two strip widths was read in place, as strips). Every other
+  single DRAM-sharded weight (an ND shard spec, HEIGHT / BLOCK_SHARDED, WIDTH_SHARDED on other banks or counts, a
+  partial last shard leaving three strip widths, an [N, K] weight under transpose_b) is read tile by tile through its
+  TensorAccessor by 1D / 2D, exactly as a float32 sharded weight was already (NAT-4), and as tt-metal's 2D program
+  reads an ND-sharded B (bound_matmul auto_config_reads_nd_dram_b: the generic TensorAccessor path). A batched weight
+  in any DRAM-sharded layout goes to the batched mode, whose reader is the same accessor. WeightLayout::dsh marks
+  these pages as not interleaved: the 1D [N, K] K-strip read (AMM_IN1_TRB8: q consecutive pages of one bank) is off
+  for them (it assumes interleaved pages), and ILNOC1's cross-bank split (page % 8) only divides the reads between
+  the two RISCs (every read still goes through the accessor to the page's true bank, on the reading NoC's own door:
+  the door table is per NoC, not per page). Pricing: as an interleaved il weight (the page map is not modelled; §4
+  NAT6-1).
+- **Offline gates (scratchpad/nat6/gates, INT's harness, base = c05d9eb8307):** 332 + 498 picks: 0 changed, both
+  runs identical (determinism), planning max 0.070 s; 551 accuracy identical (stamped -0.010 / 0.065, solved
+  +0.004 / 0.055); krn audit 0 / 830 exposed, fabric off and FABRIC_BIT=1, no diff vs base.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -14485,6 +14533,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     fabric routers' writes are).
   - GCL3 (§2.55): device checks after this section was written: QB2 290788 50 / 50 bench points at or below tt
     (geomean 0.685); Galaxy 290786 63 / 65 (geomean 0.763), two bf8 q_gdn_out points still above tt (GCL3-2).
+
+- **NAT6-1: the il price of a DRAM-sharded weight (WeightLayout::dsh).** A weight read tile by tile whose pages are
+  not interleaved (ND / HEIGHT / other WIDTH_SHARDED, batched non-HS) is priced with the interleaved page map (each K
+  row's tiles rotating over the 8 banks). Its true bank loads follow the shard map (e.g. WIDTH_SHARDED on 4 banks: half
+  the banks, twice the bytes each). Mechanism to add: the page -> bank map from the buffer's distribution spec in
+  cost1d il_col_reads / the 2D il read and plan_batched's bank count.
 
 ## 5. Contradictions between sources (latest state)
 

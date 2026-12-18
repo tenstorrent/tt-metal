@@ -79,17 +79,17 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 | bf16 / fp32 | native | **native** |
 | bf8_b / bf4_b | native | **native** in 32x32 tiles (NAT) and 16x32 tiles (64 B-aligned CB slots, NAT-4); 8x32 tiles: packed bf16, typecast |
 | dtype=None | the input's dtype | the input's dtype |
-| ROW_MAJOR (untilize_out) | accepted in 1D (ttnn.matmul only) but **wrong on BH** (PCC 0.07) [M round 3] | converted (to_layout after the call; the only correct path on BH) |
-| output_tensor of the call's own spec | native | **native** |
+| ROW_MAJOR (untilize_out) | accepted in 1D (ttnn.matmul only) but **wrong on BH** (PCC 0.07) [M round 3] | converted (to_layout after the call; the only correct path on BH); recorded in last_info()["io"] and logged (NAT6) |
+| output_tensor of the call's own spec | native (with a bias: fused, written in place) | **native**, also with a row bias (fused, written in place; NAT6: was a copy) |
 | output_tensor of another spec | refused (must match dtype / memory config) | converted (copy into it; beyond tt) |
 
 ### Epilogue and arguments
 
 | cell | tt-metal | automatmul |
 |---|---|---|
-| bias [N] / [1, N] / [M, N] | fused (FUSE_BIAS) in 2D / 1D / reuse / DS / BHS; ttnn adds it separately (ttnn::add) for MC, a batched or narrower bias, and with program_config None and a non-DRAM output (MM:164-248) | row bias: **native** (fused) in BANDS / GATHER / 2D / 1D, any float dtype (bf16 / bf8 / bf4 / fp32), interleaved or sharded, any output placement, weights prepared, in place or tile by tile (NAT); ROWS too (NAT5); SwiGLU, a full [M, N] bias: converted (ttnn::add after the call) |
+| bias [N] / [1, N] / [M, N] | fused (FUSE_BIAS) in 2D / 1D / reuse / DS / BHS; ttnn adds it separately (ttnn::add) for MC, a batched or narrower bias, and with program_config None and a non-DRAM output (MM:164-248) | row bias: **native** (fused) in BANDS / GATHER / 2D / 1D, any float dtype (bf16 / bf8 / bf4 / fp32), interleaved or sharded, any output placement, weights prepared, in place or tile by tile (NAT); ROWS too (NAT5); the L1S conversion route too (its interleaved call fuses it, NAT6); into an output_tensor in place (NAT6); a full [M, N] bias, a batched weight: ttnn::add after the call with the activation as its post-op (parity: tt-metal's get_post_process_bias post-processes a batched B's bias and a full bias in its default config, MM:164-248); SwiGLU + bias: refused (tt-metal has no SwiGLU-pair matmul) |
 | fused activation: relu, gelu, gelu_tanh, tanh, silu, relu6, sigmoid, hardsigmoid, hardtanh | fused (program_config.fused_activation, 2D / 1D / DS / BHS); `activation=` runs ttnn::unary_chain after, unless core_grid (MM:399-406) | **native** (fused in the pack) |
-| fused activation: selu, softplus | fused (program_config.fused_activation) [M round 3: accepted on BH] | **native** (round 3: tt-metal's forms in the pack; priced from measured cycles 1399 / 876 per tile, NAT-6) |
+| fused activation: selu, softplus | fused (program_config.fused_activation) [M round 3: accepted on BH]; after an unfused bias: ttnn::add, then unary_chain (MM:399-406) | **native** (round 3: tt-metal's forms in the pack; priced from measured cycles 1399 / 876 per tile, NAT-6); after a bias added after the call: the add's post-activation (one op; NAT6: was refused after the matmul had run) |
 | SwiGLU pair | not a matmul option | native (automatmul only) |
 | compute_kernel_config | honoured | fidelity and fp32_dest_acc_en honoured (False: a bf16 Dst, ISR-7); math_approx_mode honoured (False: tt-metal's fp32-accurate activation code; True / no config: form H; CLK, DESIGN §2.47); packer_l1_acc, dst_full_sync_en accepted and ignored |
 | program_config | honoured | fused_activation / untilize_out taken, tuning fields ignored (planned); a compute_with_storage_grid_size smaller than the device's worker grid refused (USE) |
