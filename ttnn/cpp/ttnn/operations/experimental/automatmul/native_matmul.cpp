@@ -568,6 +568,11 @@ Tensor launch(
 
 }  // namespace
 
+// GCL4: open BiasAfterScopes on this thread (a named variable: the unity build's anonymous namespaces collide)
+static thread_local int amm_bias_after_depth = 0;
+BiasAfterScope::BiasAfterScope() { ++amm_bias_after_depth; }
+BiasAfterScope::~BiasAfterScope() { --amm_bias_after_depth; }
+
 Tensor matmul(
     const Tensor& a,
     const Tensor& w,
@@ -581,7 +586,8 @@ Tensor matmul(
     bool arg_tables,
     const std::optional<Tensor>& bias,
     bool tra,
-    std::optional<uint32_t> in0_column_offset) {
+    std::optional<uint32_t> in0_column_offset,
+    OutChunks* out_chunks) {
     const auto& shape = a.logical_shape();
     auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul: " + m); };
     // CAL (DESIGN §2.57): every price of this call under the weight's device's clock model (its contour and pin only)
@@ -685,6 +691,19 @@ Tensor matmul(
     epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
     epi.tra = tra;  // NAT-4
     epi.coff = ktf != 0;  // NAT5
+    // GCL4 (C8): output chunks: a 2D plan whose cores' output blocks each sit inside one chunk (the planner's grids)
+    const uint32_t nch = out_chunks ? out_chunks->n : 1;
+    std::optional<std::string> force_c = force;
+    if (nch > 1) {
+        if (output.has_value() || in_sh || out_sh || th != 32 || layout->batch > 1 || tra || prim::hw::is_pair(epi.act) ||
+            nch > prim::kMaxOutChunks || layout->Nt % nch || (force && *force != "2D") || ktf != 0) {
+            refuse("output chunks are written natively by the 2D program on interleaved 32x32-tile tensors with N in "
+                   "whole tiles per chunk (no preallocated output, SwiGLU or transpose_a)");
+        }
+        epi.ochunk = layout->Nt / nch;
+        out_sig += ";oc" + std::to_string(nch);
+        force_c = std::string("2D");
+    }
     // ISR-5 (_l1s.matmul w.out_geo): the planner prices an L1-sharded output's writes on their routes to its shard
     // cores, so the geometry the output will have is part of the plan and its key
     std::string og_sig;
@@ -716,12 +735,12 @@ Tensor matmul(
     // CLK (DESIGN §2.47): the pinned clock the plan is priced at (amm.set_clock / AMM_AICLK_MHZ): a new pin re-plans
     const auto pin = prim::clk::pin();
     const Key key{Mp, th, tile.get_width(), in_l1, out_l1, in_sh, out_sh, activation.value_or(""), uint8_t(odt),
-                  force.value_or(""), out_sig, uint8_t(idt), bias.has_value(), uint8_t(epi.bdt), og_sig, tra, fab,
+                  force_c.value_or(""), out_sig, uint8_t(idt), bias.has_value(), uint8_t(epi.bdt), og_sig, tra, fab,
                   pin ? pin->f : 0.0, pin ? pin->all : true, prim::clk::model().cid, (uint64_t(koff) << 32) | ktf};
     auto plan_timed = [&]() {
         const auto t0 = std::chrono::steady_clock::now();
         auto en = std::make_shared<const Entry>(
-            plan_entry(a, *layout, epi, Mp, th, in_l1, out_l1, in_sh, out_sh, output.has_value(), force, omc));
+            plan_entry(a, *layout, epi, Mp, th, in_l1, out_l1, in_sh, out_sh, output.has_value(), force_c, omc));
         const uint64_t ns = uint64_t(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
         std::lock_guard<std::mutex> g(g_mu);
@@ -777,6 +796,26 @@ Tensor matmul(
     }
     // NAT: the call, and whether its bias was fused (recorded on the weight's last call for matmul_io)
     auto launch_rec = [&](const Entry& en) {
+        // GCL4: a bias the plan does not fuse is run without it and without the activation; only a caller that adds
+        // both after (matmul_io's BiasAfterScope) may get that (checked before anything runs)
+        TT_FATAL(!bias.has_value() || bias_fusable(en, activation) || amm_bias_after_depth > 0,
+                 "automatmul: internal: plan {} does not fuse the bias and the caller does not add it after (only "
+                 "matmul_io may pass matmul() a bias its plan cannot fuse; route the call through matmul_io)",
+                 en.l1s ? std::string("L1S") : en.call.plan.mode);
+        if (nch > 1) {  // GCL4 (C8): the 2D program writes the chunk tensors
+            TT_FATAL(!en.l1s && en.call.plan.mode == "2D", "automatmul: output chunks need a 2D plan (got {})",
+                     en.l1s ? std::string("L1S") : en.call.plan.mode);
+            Tensor y = automatmul_2d(a, w, layout, chunks_of(en.call.plan), activation, odt, omc.buffer_type(),
+                                     en.cb_room, kernel_dir, std::nullopt, arg_tables, bias, false, 0, 0, nch,
+                                     &out_chunks->outs);
+            if (bias.has_value()) {
+                std::lock_guard<std::mutex> lock(cache.mu);
+                if (cache.last) {
+                    cache.last->bias_fused = true;
+                }
+            }
+            return y;
+        }
         Tensor y = launch(en, a, w, layout, activation, odt, omc, output, kernel_dir, arg_tables, th, force, bias, tra,
                           koff, ktf);
         // (NAT6: the L1S conversion route's interleaved call recorded its own fusion as the last call: kept)
