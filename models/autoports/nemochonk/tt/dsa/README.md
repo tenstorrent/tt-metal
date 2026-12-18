@@ -1672,3 +1672,27 @@ Every owned row matched the complete contiguous scores and full
 2048-bin histogram before either selector reused its scratch.
 Use --third-direct with --early-direct --long-shards 6 in the trial
 or with --early-direct --queries 8 --shards 6 in the isolated check.
+
+### Early compact KV residency
+
+Estimate 0.14 h. For 128 local rows and 2048 selected positions in
+a 512-token window, packed K/V and exponent reads use 640 bytes per
+position or 0.64 µs/token of DRAM time at 512 GB/s. Read each pair
+once into the unused tail of TEMP, which otherwise stores the page
+table. Through P32768 only 4096 bytes of the table are live. A
+1M-slot layout leaves space for 112 pairs × 1088 bytes per worker,
+21504 positions total. Staging 11.7 MB takes at least 22.85 µs
+per 512-row window, about 0.045 µs/token. At P32768 a uniform
+selection hits 65.6% of the resident entries, for up to 0.375 µs
+net saved per query at peak rates. Keep the first 4096 and newest
+17408 rows in L1. No extra CB allocation. Do not stage anything
+after 32768 positions and leave the cache rows in their original
+BFP8_B representation even for the current window.
+
+Initial build and host validation took 0.08 h. A mock NoC address
+test checked shuffled pages of 32, 64 and 128 rows and table buffers
+of 32, 64 and 128 KiB. All 600810084 K/V addresses including their
+exponents matched the original mapping, including odd partial pairs,
+L1 cache misses and the transition at position 32768. The extra barrier
+runs only when staging and follows the existing cache write barrier.
+Long contexts pay a per-address test of the staging bit.

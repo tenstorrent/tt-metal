@@ -39,6 +39,39 @@ inline void zero(uint32_t p, uint32_t bytes) {
     }
 }
 #ifdef SPLIT_KV
+#ifdef RESIDENT_COMPACT
+// At most 32768 keys means the 32-key page table ends before byte
+// 4096. The rest of that allocation can hold packed K/V pairs.
+namespace resident {
+constexpr uint32_t offset = 4096, pair_bytes = 1088;
+constexpr uint32_t room = (TABLE_BYTES - offset) / pair_bytes;
+constexpr uint32_t capacity = WORKERS * (room < 112 ? room : 112);
+constexpr uint32_t leading = 2048;
+constexpr uint32_t tag = 0x80000000u;
+static_assert(WORKERS == 96 && get_compile_time_arg_val(5) % 32 == 0);
+static_assert(TABLE_BYTES >= 32768 && capacity > leading);
+constexpr uint32_t skip(uint32_t pairs) { return pairs <= capacity ? 0 : pairs - capacity; }
+constexpr uint32_t position(uint32_t flat, uint32_t skipped) { return flat < leading ? flat : flat + skipped; }
+constexpr uint32_t index(uint32_t pair, uint32_t skipped) {
+    return pair < leading ? pair : pair < leading + skipped ? capacity : pair - skipped;
+}
+inline uint64_t address(uint32_t table, uint32_t flat) {
+    const auto xy = get_arg_val<uint32_t>(9 + flat % WORKERS);
+    return get_noc_addr(xy >> 16, xy & 65535, table + offset + (flat / WORKERS) * pair_bytes);
+}
+template <typename Cache>
+struct Source {
+    const Cache& kv;
+    uint32_t table;
+    uint64_t get_noc_addr(uint32_t pair) const {
+        if (!(pair & (tag >> 1))) {
+            return kv.get_noc_addr(pair);
+        }
+        return address(table, pair ^ (tag >> 1));
+    }
+};
+}  // namespace resident
+#endif
 #ifdef LOCAL_KV
 // One stripe across the 96 workers is contiguous in logical token
 // order. Place the first 4096 and the most recent 8192 rows in L1.
@@ -73,6 +106,14 @@ inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
     auto physical = words(tmp + Half * 4096);
     const auto kv = TensorAccessor(ka, get_arg_val<uint32_t>(4), packed_kv::bytes);
     const auto valid = length(count);
+#ifdef RESIDENT_COMPACT
+    const auto info = get_read_ptr(INFO);
+    const auto end = words(info)[0] + valid_rows(info);
+    const auto skip = resident::skip((end + 1) / 2);
+    const resident::Source<decltype(kv)> source{kv, tmp + 8192};
+#elif defined(BFP8_CACHE)
+    const auto& source = kv;
+#endif
 #ifdef LOCAL_KV
     const auto info = get_read_ptr(INFO);
     const auto skip = skip_rows(words(info)[0] + valid_rows(info));
@@ -97,6 +138,10 @@ inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
                 flat < RESIDENT ? peer_kv(flat) : kv.get_noc_addr(table[row / block] * block + row % block);
             physical[k / 2 + j] = static_cast<uint32_t>(src);
             high[k / 2 + j] = src >> 32;
+#elif defined(RESIDENT_COMPACT)
+            const auto flat = end <= 32768 ? resident::index(row / 2, skip) : resident::capacity;
+            physical[k / 2 + j] = flat < resident::capacity ? (resident::tag | flat * 2 | (row & 1))
+                                                            : table[row / block] * block + row % block;
 #else
             physical[k / 2 + j] = table[row / block] * block + row % block;
 #endif
@@ -109,7 +154,7 @@ inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
             // Two independent credit queues address the same pair of
             // tilesets. Each producer writes only half of every set.
 #ifdef BFP8_CACHE
-            packed_kv::gather<256, 16, input>(kv, [&](uint32_t j) { return physical[k / 2 + j]; }, n, pass);
+            packed_kv::gather<256, 16, input>(source, [&](uint32_t j) { return physical[k / 2 + j]; }, n, pass);
 #else
 #ifdef SHORT_TIMING
             const auto start = measure ? gather_stamp() : 0;

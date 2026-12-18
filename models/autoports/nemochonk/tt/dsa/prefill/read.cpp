@@ -171,6 +171,22 @@ void kernel_main() {
     noc_async_read_barrier();
 #endif
     cache_barrier(id);
+#ifdef RESIDENT_COMPACT
+    // Staging includes the current K/V pages, so it follows the
+    // cache-write barrier even when a page holds a partial pair.
+    if (live && start + live <= 32768) {
+        const auto pairs = (start + live + 1) / 2;
+        const auto skipped = resident::skip(pairs);
+        auto target = pt + resident::offset;
+        for (uint32_t flat = id; flat < pairs - skipped; flat += WORKERS) {
+            const auto row = 2 * resident::position(flat, skipped);
+            noc_async_read(kv.get_noc_addr(slot(row) / 2), target, resident::pair_bytes);
+            target += resident::pair_bytes;
+        }
+        noc_async_read_barrier();
+        cache_barrier(id, 2);
+    }
+#endif
 #ifdef SPLIT_KV
     cb_push_back(TEMP, 1);
 #endif
