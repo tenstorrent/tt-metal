@@ -25,7 +25,7 @@ For detailed information about each model including performance metrics, usage i
 tt_dit/
 ├── layers/              # Core neural network layers
 ├── models/              # Model architectures and documentation
-│   ├── transformers/    # Transformer implementations (SD35, Mochi, Wan, LTX, Flux1, Flux2, Fibo, Ideogram4, MiniMax-H3, Motif, QwenImage)
+│   ├── transformers/    # Transformer implementations (SD35, Mochi, Wan, LTX, Flux1, Flux2, Flux3 Klein, Fibo, Ideogram4, MiniMax-H3, Motif, QwenImage)
 │   ├── vae/            # VAE/Autoencoder implementations
 │   ├── StableDiffusion35.md  # SD3.5 model documentation
 │   ├── Flux1.md         # Flux 1 model documentation
@@ -151,7 +151,7 @@ Rules:
 
 ## Testing
 
-The test suite is organized into two main categories:
+The test suite is organized into four categories (see [tests/README.md](tests/README.md)):
 
 1. **Unit Tests** (`tests/unit/`):
    - Layer-level testing
@@ -162,6 +162,14 @@ The test suite is organized into two main categories:
    - Smoke tests for model components
    - Performance testing
    - Pipeline validation
+
+3. **Encoder Tests** (`tests/encoders/`):
+   - Text encoder tests (CLIP, T5, UMT5, Gemma, Mistral3, Qwen2.5-VL, Qwen3-VL, SmolLM3)
+   - Not run in CI yet
+
+4. **Dataset Evaluation** (`tests/dataset_eval/`):
+   - CLIP score and FID accuracy evaluation on a prompt dataset
+   - Not run in CI; for local development and evaluation only
 
 Running tests:
 ```bash
