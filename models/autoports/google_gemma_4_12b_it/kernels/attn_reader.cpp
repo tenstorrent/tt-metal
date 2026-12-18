@@ -116,6 +116,7 @@ void kernel_main() {
     const uint32_t ret = scr + 192;                              // fetch-add return word
     const uint32_t cxy = get_common_arg_val<uint32_t>(N_XY + N + 1);  // core of the claim counter
     const uint64_t claim_addr = get_noc_addr(xy_x(cxy), xy_y(cxy), get_semaphore(SEM_FREE));
+    const uint32_t my_co = (uint32_t)(get_noc_addr(ret) >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK;  // this core
     auto have_piece = [&](uint32_t i) -> bool {  // piece i of this core exists (claims it if needed)
         if constexpr (!DYN) {
             return i < np;
@@ -153,13 +154,26 @@ void kernel_main() {
                 continue;
             }
             if (P.ntot) {
-                // the return address register persists past this kernel: restore it, or later atomics on this
-                // core (other programs' semaphore increments) would write their old values into this L1 word
-                const uint32_t saved_ret = NOC_CMD_BUF_READ_REG(noc_index, write_at_cmd_buf, NOC_RET_ADDR_LO);
+                // The old value returns to (NOC_RET_ADDR_COORDINATE, NOC_RET_ADDR_LO) of the atomic command buffer.
+                // The library sets only LO and assumes the coordinate is this core's, but a kernel that used this
+                // buffer for writes (dynamic NOC mode aliases it) leaves a remote destination there. Set both, and
+                // restore both after: the registers persist past this kernel, and later atomics on this core
+                // (other programs' semaphore increments) would otherwise return their old values into this word.
+                while (!noc_cmd_buf_ready(noc_index, write_at_cmd_buf)) {
+                }
+                const uint32_t saved_lo = NOC_CMD_BUF_READ_REG(noc_index, write_at_cmd_buf, NOC_RET_ADDR_LO);
+                const uint32_t saved_mid = NOC_CMD_BUF_READ_REG(noc_index, write_at_cmd_buf, NOC_RET_ADDR_MID);
+                const uint32_t saved_co = NOC_CMD_BUF_READ_REG(noc_index, write_at_cmd_buf, NOC_RET_ADDR_COORDINATE);
+                NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_RET_ADDR_MID, 0);
+                NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_RET_ADDR_COORDINATE, my_co);
                 noc_fast_atomic_increment<noc_mode, true>(
                     noc_index, write_at_cmd_buf, claim_addr, NOC_UNICAST_WRITE_VC, 1, 31, false, false, ret);
                 noc_async_atomic_barrier();
-                NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_RET_ADDR_LO, saved_ret);
+                while (!noc_cmd_buf_ready(noc_index, write_at_cmd_buf)) {
+                }
+                NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_RET_ADDR_LO, saved_lo);
+                NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_RET_ADDR_MID, saved_mid);
+                NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_RET_ADDR_COORDINATE, saved_co);
                 invalidate_l1_cache();
                 n = *reinterpret_cast<volatile uint32_t*>(ret);
             }
