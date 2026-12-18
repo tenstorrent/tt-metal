@@ -1,4 +1,4 @@
-Status: current item: fused decode layer v1 — M-core engine on device (test m1 queued) | started: 2026-12-18T02:40 | next: attention-stage integration, LM head program, Gemma4Core | decode DRAM util (b1, 32K): not measured yet
+Status: current item: Gemma4Core decode path (M engine done; attention stage in progress by subagent) | started: 2026-12-18T04:45 | next: attention integration, full 48-layer decode vs goldens, traced step | decode DRAM util (b1, 32K): not measured yet
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
@@ -11,4 +11,10 @@ Work in progress. Sections below are filled as items finish.
 | 1 | DRAM read-rate probe | floor input: reader count / NoC / packet size | 0.2 | 0.3 | 16 bank-adjacent NOC0 readers ~500 GB/s; 8 readers 443; spread 340–360; NOC1 190–265 |
 | 2 | Prefill matmul layout probe (interleaved vs DRAM width-sharded weights) | can prefill and decode share one weight copy | 0.2 | 0.3 | width-sharded gives wrong results (PCC 0.36) at K=3840 → interleaved, bank-strided ownership in decode |
 | 3 | Matmul compute probe (matmul_block, TH 8/16/32, LoFi/HiFi2/HiFi4, bfp8/bfp4) | M-core count | 0.2 | 0.3 | HiFi2 TH=16 ≈21 ns/tile → 16 cores ≈1.66× DRAM rate: 16 M cores suffice |
-| 4 | Fused decode layer M-core engine v1 (kernels + builder + test) | first correct version | 3 | (running) | |
+| 4 | Fused decode layer M-core engine v1 (kernels + builder + test) | first correct version | 3 | 1.6 | correct vs fp32 on real weights (all intermediates PCC ≥ 0.9998); 594 µs sliding device span (0.78 of floor) |
+| 5 | Per-core wall-clock timestamps in the M kernels | find the gap | 0.3 | 0.3 | stalls at gathers (8–16 µs each), half-1 cores ~10% slower DRAM, 45 µs tail |
+| 6 | All-gather probe (unicast/multicast × NOC0/NOC1 × 2–32 KB) | gather cost | 0.2 | 0.2 | NoC-bound: 8 KB/owner 12 µs either way; multicast pays only ≥ 16 KB |
+| 7 | gate/up split 32/28 per bank | −20 µs at act join | 0.3 | 0.2 | sliding 594 → 565 µs device |
+| 8 | Activation tile height TH = bucket (2/4/8/16) instead of 16 | gathers ∝ TH | 0.5 | 0.5 | TH 2–16 correct, TH 1 not supported by the compute path; TH 2: 538 µs |
+| 9 | DRAM probe, partners on NOC1 | +15% bank rate | 0.2 | 0.2 | 16 readers: partners NOC0 357–371 GB/s, NOC1 428–459 GB/s |
+| 10 | Half-1 cores read on NOC1 / write on NOC0 | −30 µs/layer | 0.3 | 0.2 | TH 2 device span: sliding 485 µs (floor 465, 0.96), full 526 µs (floor 502, 0.95), attention from DRAM |
