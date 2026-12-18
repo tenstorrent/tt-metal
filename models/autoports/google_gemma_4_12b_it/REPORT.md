@@ -147,6 +147,21 @@ card's sampling settings, not a served-path defect. The card's 78.8 lies
 just above our 95% interval; the card's prompt, cap and sample count are unknown (CARD_SETUP.md).
 
 
+### Decode at b16: where a sliding layer's time goes (M-core stamps, b16 4K, 14:09 run; mean of 40 sliding layers)
+| phase (M cores) | b1 µs | b16 µs | DRAM floor of its bytes, b16 µs | note |
+|---|---|---|---|---|
+| QKV: norm + q/k/v weights streamed, q/k/v sent to the attention cores | 69 | 118 | 65 (33 MB weights) | weights finish streaming at 85 µs at b16 (67 at b1); 33 µs more before q/k/v are sent |
+| attention (q/k/v sent → output back on the M cores) | 21 | 328 | 262 (134 MB bf16 KV) | the M ring holds only a sliver of the next weights during this phase |
+| O + MLP weights streamed and applied | 396 | 421 | ~395 (202 MB) | ~470 GB/s |
+| tail (residual, next-layer gathers) | 18 | 25 | — | |
+| **layer** | 502 | 892 | 727 | |
+
+The phases run one after another (each needs the previous one's output, and L1 holds far too little to prefetch
+the O/MLP weights during attention), so the layer reaches its DRAM floor only if each phase does. The b16 losses
+per sliding layer: QKV ~53 µs, attention ~66 µs (attention agent: ~2 ms per step over its KV floor), O+MLP ~25 µs,
+tail 25 µs. The QKV loss appears only at b16 (TH 16). The probe queued for after tau2 (HiFi2 at b16, M-only chain)
+tells whether it is compute or the q/k/v hand-off.
+
 ## Attempts log (estimated vs actual agent-hours)
 
 | # | Item | Expected gain / goal | Est h | Actual h | Result |
