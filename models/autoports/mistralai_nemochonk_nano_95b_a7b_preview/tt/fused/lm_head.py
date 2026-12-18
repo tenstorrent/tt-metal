@@ -2,7 +2,7 @@
 
 o = RMSNorm_{norm.weight}(sum_s sigmoid(readout_s) X[s]) on the hub cores (a read-only hub), multicast to the
 streamers, logits[:, chip's vocab slice] = o @ output.weight[slice]^T in fp32 accumulation, written by every streamer
-straight into a DRAM-interleaved TILE tensor `logits` [32, V/TP] (fp32 or bf16) per chip: user b on row b, rows
+straight into a DRAM-interleaved TILE tensor `logits` [32, V/TP] per chip (bf16 by default: the common sampler takes bf16 tile logits; fp32 accumulation, one rounding at the pack): user b on row b, rows
 >= B unused. That tensor is the interface to the sampler (persistent; allocate once, before trace capture).
 """
 from __future__ import annotations
@@ -14,7 +14,7 @@ from .program import FusedProgram, cb_addr, tile_bytes
 from .streamer import Dest, Job, Streamers, dram_tiles_dest, noc_xy
 
 
-def logits_tensor(mesh, vocab_per_chip, dtype=ttnn.float32):
+def logits_tensor(mesh, vocab_per_chip, dtype=ttnn.bfloat16):
     import torch
 
     TP = int(mesh.shape[1])
@@ -25,7 +25,7 @@ def logits_tensor(mesh, vocab_per_chip, dtype=ttnn.float32):
 
 class LMHead:
     def __init__(self, mesh, state: ResidualState, weight_slices, *, gamma, readout_logits, placement, logits,
-                 out_dtype=ttnn.float32, wdtype=ttnn.bfloat8_b, block_tiles=8, ring_blocks=36, max_inflight=2,
+                 wdtype=ttnn.bfloat8_b, block_tiles=8, ring_blocks=36, max_inflight=2,
                  trace=False):
         """weight_slices: per chip, output.weight rows of its vocab slice [V/TP, D] (torch)."""
         self.mesh = mesh
@@ -48,7 +48,7 @@ class LMHead:
         tb_act = tile_bytes(ttnn.bfloat16, R)
         act = prog.cb("act", box, ttnn.bfloat16, RT * kt, tile=(R, 32))
         s_act = prog.sem("act", box)
-        out = prog.cb("out", cores, out_dtype, 2 * RT * 2, tile=(R, 32))
+        out = prog.cb("out", cores, logits.dtype, 2 * RT * 2, tile=(R, 32))  # the logits tensor sets the dtype
         st = self.streamers = Streamers(prog, "lm", placement, rows=R, row_tiles=RT, block_tiles=block_tiles,
                                         ring_blocks=ring_blocks, max_inflight=max_inflight, wdtype=wdtype)
         ct = 2 if (nt % 2 == 0 and RT <= 2 and block_tiles % 2 == 0) else 1
@@ -59,7 +59,7 @@ class LMHead:
         def dests(chip, ci, core):
             return [dram_tiles_dest(logits, ci * nt, 0, nt, mesh)]
 
-        st.add_job(Job("lm", list(weight_slices), act, s_act, p.H, out, ct=ct, dests=dests))
+        st.add_job(Job("lm", list(weight_slices), act, s_act, p.H, out, ct=ct, dests=dests, hifi=True))  # bf16 ckpt
         nbox = len(box)
         hub.act_dests.append(
             lambda chip, h, core: [Dest(1, bx0, by0, bx1, by1, cb_addr(act, h * p.F * 2048), s_act, nbox, 1, 0, 0,

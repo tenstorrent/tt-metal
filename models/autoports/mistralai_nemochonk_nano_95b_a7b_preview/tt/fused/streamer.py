@@ -37,6 +37,7 @@ def gain(dev, ref):
     dev, ref = dev.double().flatten(), ref.double().flatten()
     return float((dev * ref).sum() / (ref * ref).sum())
 FLAG_POP_ACT = 1
+FLAG_HIFI2 = 2  # kernels/streamer.hpp: two fidelity phases (weights with more than 1+4 mantissa bits)
 
 
 @dataclass
@@ -65,7 +66,7 @@ class Dest:
 
 
 KIND_DRAM_TILES = 2
-MAX_DESTS = 8  # kernels/streamer.hpp
+MAX_DESTS = 16  # kernels/streamer.hpp
 
 
 def dram_tiles_dest(tensor, first_global_tile, first, count, mesh):
@@ -101,6 +102,9 @@ class Job:
     split: object = None
     index_sem: int = NO_SEM
     index_addr: int = 0
+    # HiFi2 (two fidelity phases): needed when the weights carry more than the 1+4 mantissa bits LoFi multiplies
+    # (BF16-checkpoint weights in bfp8 / bf16); fp8 (e4m3) and e2m1 weights are exact at LoFi
+    hifi: bool = False
 
 
 def noc_xy(mesh, core):
@@ -108,10 +112,14 @@ def noc_xy(mesh, core):
     return v.x, v.y
 
 
-def dram_bank_cores(mesh, per_bank: int, noc=ttnn.NOC.NOC_0):
+def dram_bank_cores(mesh, per_bank: int, noc=ttnn.NOC.NOC_0, skip: int = 0):
     """`per_bank` worker cores per DRAM bank, starting from the optimal core of each bank and growing to the right
     along its row (QB2 Blackhole, 11x10 grid: optimal cores at logical x 0 and 6; x 7.. sit right of the second DRAM
-    column, so both groups grow right without meeting). Returns [(bank, core)], banks interleaved."""
+    column, so both groups grow right without meeting). `skip`: leave the first `skip` cores of each bank to another
+    role (the MoE expert workers take 2). Returns [(bank, core)], banks interleaved."""
+    if skip:
+        return [(b, c) for i, (b, c) in enumerate(dram_bank_cores(mesh, per_bank + skip, noc))
+                if i >= skip * len(mesh.get_optimal_dram_bank_to_logical_worker_assignment(noc))]
     grid = mesh.compute_with_storage_grid_size()
     opt = mesh.get_optimal_dram_bank_to_logical_worker_assignment(noc)
     taken = set()
@@ -294,7 +302,7 @@ class Streamers:
         for j in self.jobs:
             kt, nt, ct, kb = self._job_shape(j, ci)
             words += [kt, nt, ct, kb, j.act_cb, j.act_sem, j.act_count, j.out_cb, j.epi,
-                      FLAG_POP_ACT if j.pop_act else 0]
+                      (FLAG_POP_ACT if j.pop_act else 0) | (FLAG_HIFI2 if self._hifi(j) else 0)]
         assert len(words) == 1 + JOB_WORDS * len(self.jobs)
         return words
 
@@ -332,6 +340,13 @@ class Streamers:
             for d in ds:
                 words += d.words()
         return words
+
+    @staticmethod
+    def _hifi(j):
+        import os
+
+        v = os.environ.get("NCF_HIFI")  # experiment override: 0 = all LoFi, 1 = all HiFi2
+        return bool(int(v)) if v is not None else j.hifi
 
     def role(self) -> Role:
         if self.weight_tensor is None:

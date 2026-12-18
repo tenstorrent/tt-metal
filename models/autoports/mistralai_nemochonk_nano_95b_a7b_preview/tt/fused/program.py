@@ -194,7 +194,8 @@ class FusedProgram:
     def enable_trace(self):
         """Per-core stage timestamps: an L1 tensor sharded over every core of the program (ncf::Tracer)."""
         cores = [c for r in self.roles for c in r.cores]
-        self.trace_cores = cores
+        # shard k sits on the k-th core of the CoreRangeSet (ranges in order, each row-major), not in role order
+        self.trace_cores = list(ttnn.corerange_to_cores(crs(cores), None, True))
         from .kernels_layout import TRACE_WORDS_PER_CORE
 
         shard = ttnn.ShardSpec(crs(cores), [1, TRACE_WORDS_PER_CORE], ttnn.ShardOrientation.ROW_MAJOR)

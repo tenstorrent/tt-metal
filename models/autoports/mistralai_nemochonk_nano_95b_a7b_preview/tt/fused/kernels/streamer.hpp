@@ -15,6 +15,7 @@
 #if defined(COMPILE_FOR_TRISC)
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/experimental/custom_mm.h"
+#include "custom_mm_hifi2.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/pack.h"
 #include "api/compute/experimental/pack_block.h"
@@ -45,6 +46,7 @@ constexpr uint32_t EPI_NONE = 0;
 constexpr uint32_t EPI_CLAMPED_SQ_RELU = 1;  // bit 0
 constexpr uint32_t EPI_ROUND = 2;            // bit 1: round to the 1+6 mantissa bits LoFi multiplies (sfpu_round.h)
 constexpr uint32_t FLAG_POP_ACT = 1;
+constexpr uint32_t FLAG_HIFI2 = 2;  // two fidelity phases (custom_mm_hifi2.h): weights with more than 1+4 mantissa bits
 
 struct Job {
     uint32_t kt, nt, ct, kb, act_cb, act_sem, act_count, out_cb, epi, flags;
@@ -67,7 +69,7 @@ struct Job {
 //   0 DRAM address (offset in the bank), 1 bank id, 2 blocks, 3 index-ready semaphore (resolve_sem; NO_SEM =
 //   static segment), 4 index L1 address (uint32 expert id), 5 bytes per index step (address += id * step)
 constexpr uint32_t SEG_WORDS = 6;
-constexpr uint32_t MAX_DESTS = 8;  // destinations per job and core
+constexpr uint32_t MAX_DESTS = 16;  // destinations per job and core
 
 #if defined(COMPILE_FOR_NCRISC)
 template <uint32_t w_cb, uint32_t block_tiles, uint32_t max_inflight, uint32_t vc>
@@ -220,10 +222,17 @@ FORCE_INLINE void compute(ArgCursor jobs, Tracer& tr) {
             pack_reconfig_data_format(job.out_cb);
             custom_mm_block_init_short<transpose_w, MM_LAYOUT>(job.act_cb, w_cb, job.out_cb, job.ct);
         }
+        const bool hifi = job.flags & FLAG_HIFI2;
+        if (hifi) {
+            MATH((ncf_mm::hifi2_init<transpose_w>(job.act_cb, job.ct)));
+        }
         if (job.epi & EPI_CLAMPED_SQ_RELU) {
             MATH((ncf_sfpu::clamped_sq_relu_init()));
         } else if (job.epi & EPI_ROUND) {
             MATH((ncf_sfpu::round_srcb_init()));
+        }
+        if (hifi && job.epi != EPI_NONE) {
+            MATH((ncf_mm::hifi2_reinit<transpose_w>()));  // the SFPU init reset ADDR_MOD_7
         }
         pack_block_contiguous_init(job.out_cb);
         if (job.act_sem != 0xFFFFFFFF) {
@@ -235,18 +244,25 @@ FORCE_INLINE void compute(ArgCursor jobs, Tracer& tr) {
         const uint32_t group_tiles = RT * job.ct;
         for (uint32_t g = 0; g < groups; ++g) {
             tile_regs_acquire();
+            if (hifi) {
+                MATH((ncf_mm::reset_fidelity()));  // SFPU instructions of the last epilogue may have advanced it
+            }
             for (uint32_t kb = 0; kb < kblocks; ++kb) {
                 cb_wait_front(w_cb, block_tiles);
                 const uint32_t k0 = kb * job.kb;
-                if (kb + 1 < kblocks) {
-                    for (uint32_t rt = 0; rt < RT; ++rt) {
-                        custom_mm_block<MM_LAYOUT, false>(
-                            job.act_cb, w_cb, rt * job.kt + k0, 0, rt * job.ct, job.kb, job.ct);
-                    }
-                } else {
-                    for (uint32_t rt = 0; rt < RT; ++rt) {
-                        custom_mm_block<MM_LAYOUT, true>(
-                            job.act_cb, w_cb, rt * job.kt + k0, 0, rt * job.ct, job.kb, job.ct);
+                const bool last = kb + 1 == kblocks;
+                for (uint32_t rt = 0; rt < RT; ++rt) {
+                    UNPACK((llk_unpack_AB_custom_mm<false>(job.act_cb, w_cb, rt * job.kt + k0, 0, job.kb, job.ct)));
+                    if (hifi) {
+                        if (last) {
+                            MATH((ncf_mm::hifi2_block<true>(job.act_cb, rt * job.ct, job.kb, job.ct)));
+                        } else {
+                            MATH((ncf_mm::hifi2_block<false>(job.act_cb, rt * job.ct, job.kb, job.ct)));
+                        }
+                    } else if (last) {
+                        MATH((llk_math_custom_mm<MM_LAYOUT, true>(job.act_cb, w_cb, rt * job.ct, job.kb, job.ct)));
+                    } else {
+                        MATH((llk_math_custom_mm<MM_LAYOUT, false>(job.act_cb, w_cb, rt * job.ct, job.kb, job.ct)));
                     }
                 }
                 cb_pop_front(w_cb, block_tiles);
