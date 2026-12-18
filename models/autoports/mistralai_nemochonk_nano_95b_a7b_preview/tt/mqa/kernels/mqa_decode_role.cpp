@@ -172,6 +172,9 @@ constexpr bool EXP_NSPLIT = NAMED("EXP_NSPLIT") != 0;
 // row 0 (M_c, M, l_c: 8 columns each), U rows 0..3 x cols 0..15 of both cb_m pages (fp32), stack tile 0 face 0 rows
 // 0..7 (bf16), out tile 0 face 0 rows 0..3 (bf16)
 constexpr bool EXP_DBGO = NAMED("EXP_DBGO") != 0;
+// (per user at run time: only from NSP_MIN owned key groups on; below it the split cost more than it saved: b16 G=2
+// 4K (16 groups per core) +7.8 us, 32K (128 groups) -32 us, mqa_times2)
+constexpr uint32_t NSP_MIN = 64;
 constexpr uint32_t s_nsp = NAMED("s_nsp");        // NCRISC -> BRISC: score tiles done (+1 once its histogram is in L1)
 constexpr uint32_t s_entry = NAMED("s_entry");    // CCL core: leaders entered the program (NB; entry handshake)
 
@@ -602,7 +605,7 @@ void kernel_main() {
         cb_push_back(cb_kold, 4);
     }
     // ---- NSPLIT: NCRISC's half of pass 1 (key columns 16..31 of every owned group), score tiles in arrival order
-    const uint32_t nsp_tiles = (EXP_NSPLIT && !dense) ? (ngroups + 31) / 32 : 0;
+    const uint32_t nsp_tiles = (EXP_NSPLIT && !dense && ngroups >= NSP_MIN) ? (ngroups + 31) / 32 : 0;
     uint32_t nsp_done = 0;
     const uint32_t nsp_a0 = nsp_tiles ? (uint16_t)reg_read((uintptr_t)get_cb_tiles_acked_ptr(cb_scores)) : 0;
     const uint32_t nsp_base = get_read_ptr(cb_scores);  // never popped here: the front at kernel start
@@ -921,11 +924,12 @@ void kernel_main() {
         }
         uint16_t* keys = (KEYCAP <= KEYS_LOCAL) ? keys_local : reinterpret_cast<uint16_t*>(dm(o_keys));
         const uint32_t ntiles = (ngroups + 31) / 32;
+        const bool nsp = EXP_NSPLIT && ngroups >= NSP_MIN;  // NCRISC takes key columns 16..31 (same test as NCRISC's)
         for (uint32_t b = 0; b < ntiles; ++b) {
             cb_wait_front(cb_scores, 1);
             cbarrier();
             const uint32_t* sp = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_scores));
-            for (uint32_t f = 0; f < 4; f += (EXP_NSPLIT ? 2 : 1)) {  // NSPLIT: NCRISC takes faces 1, 3
+            for (uint32_t f = 0; f < 4; f += (nsp ? 2 : 1)) {  // NSPLIT: NCRISC takes faces 1, 3
                 for (uint32_t r = 0; r < 16; ++r) {
                     const uint32_t i = b * 32 + (f >> 1) * 16 + r;
                     if (i >= ngroups) break;  // rows past the owned groups: no keys
@@ -962,13 +966,13 @@ void kernel_main() {
                 }
             }
             cbarrier();
-            if constexpr (EXP_NSPLIT) {
+            if (nsp) {
                 noc_semaphore_wait_min(L1W(get_semaphore(s_nsp)), b + 1);  // NCRISC read its half of this tile
             }
             cb_pop_front(cb_scores, 1);
         }
         if constexpr (EXP_NSPLIT) {  // NCRISC's histogram (X_SEND) and keys (L1 array, columns 16..31)
-            if (ntiles) {
+            if (nsp && ntiles) {
                 noc_semaphore_wait_min(L1W(get_semaphore(s_nsp)), ntiles + 1);
                 invalidate_l1_cache();
                 const uint32_t* hx = reinterpret_cast<const uint32_t*>(xb + 4 * X_SEND);
