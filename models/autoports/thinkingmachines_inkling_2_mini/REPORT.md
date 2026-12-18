@@ -1,4 +1,4 @@
-Current item: overlap wide residual fetch and controller reads with computation | started 2026-12-18 17:28:52 UTC | next: measure joint precision and stage gaps at 32K | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
+Current item: compare full scaled precision and overlapped attention at 32K | started 2026-12-18 17:30:09 UTC | next: cut short-step front and fabric overhead | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
 
 # Inkling 2 Mini on QB2
 
@@ -422,3 +422,9 @@ Estimate 0.08 h. The narrow 59f72534bd1 probe passed all ten checks in 0.006 h o
 ### Prefetch residuals and controller weights in wide prefill
 
 Estimate 0.07 h. The 96-worker QKV schedule runs 96 successive 16-row groups per worker on a 2048-token controlled visit. Each reads up to 10 × 384 bytes per row plus controller weights. The isolated 16-row initial fetch was 21.16 μs on visit 18, putting the potential saving around 2.0 ms on a QKV visit plus 0.68 ms on the MLP. Move those reads from the worker that distributes the reductions to the weight reader. Two banks for inputs and controls allow the next row group to be queued during the current computation. Expect at least 1.2 ms saved per controlled visit at 2048. Use identical arithmetic and compare all values.
+
+### Joint decoding with scaled expert weights
+
+At e7910ff757e, separate expert factors plus two-term input and activation corrections (XA), vector RMS and rational gates passed the ten checks. Device 0.0056 h. Timings in μs in visit order 0,5,18,23,47 at B1 209,212,256,263,214 and B16 1087,1074,1286,1173,1001. Median single-user increment over 59f72534bd1 ~12 μs/visit, a projected 0.58 ms per step.
+
+Estimate 0.05 h device and 0.025 h setup for an alternate using separate FP32 outer factors alone (S). Same vector RMS and rational gates. Add team attention reduction, overlap QK with softmax and use polynomial exp. The isolated f0480e816eb attention probe saved ~61 μs/local and ~195 μs/global at B16 32K, projecting a ~4 ms reduction over fixed splitting. Move the expert writer's work ahead of the last expert column, a projected 0.73 ms B16 and 0.02 ms B1 from aa6341459e. Compare both against fp32 and test bitwise equality of serial and chunked results before considering either.
