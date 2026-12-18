@@ -132,6 +132,12 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
             lo = int(dk[m].min()) if m.any() else 0
             hi = int(dk[~m].max()) if (~m).any() else 0
             valid = (n_dev == D.TOPK) and hi <= lo  # a valid top-2048 of the device keys
+            # tie-aware check against fp32: the device set is a top-2048 of the fp32 scores up to rounding
+            margin = float(sc[~m].max() - sc[m].min()) if (~m).any() else 0.0
+            nzero = int((sc == 0).sum())
+            kinfo += f" | fp32 margin(max unsel - min sel)={margin:.2e}, exact-zero scores={nzero}"
+            if margin > 1e-3:
+                valid = False
         Qb = bf(P["Q"][t])
         nh = out.shape[1] // 256  # heads covered by the mesh (4 per chip)
         o_dev = out[u].reshape(nh, 256)
@@ -145,7 +151,7 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
             print(f"    info(core0)={info[0]}{kinfo}", flush=True)
         if app_kv > 0 or app_ki > 0.02:
             fails.append((batch, u, t, "append"))
-        if not valid or ov < 0.98:
+        if not valid:
             fails.append((batch, u, t, "select"))
         if p1 < 0.999 or p2 < 0.99:
             fails.append((batch, u, t, "out"))

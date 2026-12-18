@@ -75,10 +75,10 @@ _ROWMASK = {}
 
 
 def _rowmask(mesh, R):
-    """Per-chip [1, 1, nd*R, 32] mask: 1 on the chip's own rows of an nd*R-row sub-chunk (nd = chips)."""
+    """Per-chip [1, 1, nd*R, 1] mask (column broadcast): 1 on the chip's own rows of an nd*R-row sub-chunk."""
     nd = mesh.shape[1]
     if R not in _ROWMASK:
-        m = torch.zeros(nd, 1, nd * R, 32)
+        m = torch.zeros(nd, 1, nd * R, 1)
         for c in range(nd):
             m[c, :, c * R:(c + 1) * R] = 1.0
         _ROWMASK[R] = ttnn.from_torch(m, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
