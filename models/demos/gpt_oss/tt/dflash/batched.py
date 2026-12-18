@@ -470,9 +470,6 @@ def _arrn_knobs():
                          carry 1.5 partial-halves instead of 2 forward / 1 backward; 12: every core mirrored
       DFLASH_ARRN_SNOC   NOCs of the forward / backward sender RISCs, two digits (default 01: NOC_0 / NOC_1)
       DFLASH_ARRN_SND    sender cores "x,y;x,y" (logical, one per link, outside the resnorm grid; default (GX, link))
-      DFLASH_ARRN_DIAG   diagnostic only (wrong outputs): noar = no fabric traffic (the peers' slots are not waited
-                         for: resnorm + pack + local sum only); aronly = the all-reduce only (its BF16/FP32 sum lands
-                         in the new residual; no residual add / norm / exchange, other outputs unwritten)
     Resnorm-side knobs (kernels arrn_*.cpp, resnorm_writer.cpp; unset = the default kernels, unchanged):
       DFLASH_ARRN_RN_PROG  1: progressive CB waits between the compute's phases (each phase starts on the previous
                            phase's first packed block) + unpacker reconfigs only on a format change + the writer hands
@@ -488,17 +485,15 @@ def _arrn_knobs():
     e = lambda k: os.environ.get(k, "").strip()
     hops = e("DFLASH_ARRN_HOPS") or "21"
     snoc = e("DFLASH_ARRN_SNOC") or "01"
-    diag = e("DFLASH_ARRN_DIAG")
     assert hops in ("21", "bal", "12"), hops
     assert len(snoc) == 2 and set(snoc) <= {"0", "1"}, snoc
-    assert diag in ("", "noar", "aronly"), diag
     rn_p1, rn_xch = e("DFLASH_ARRN_RN_P1"), e("DFLASH_ARRN_RN_XCH")
     assert rn_p1 in ("", "init", "acc"), rn_p1
     assert rn_xch in ("", "faces", "mcast"), rn_xch
     flag = lambda k: {"": False, "0": False, "1": True}[e(k)]
     snd = [tuple(int(v) for v in c.split(",")) for c in e("DFLASH_ARRN_SND").split(";") if c]
     return dict(links=int(e("DFLASH_ARRN_LINKS") or 0), tp=int(e("DFLASH_ARRN_TP") or 0),
-                mirror={"21": 0, "bal": 1, "12": 2}[hops], snoc=snoc, snd=snd, diag=diag,
+                mirror={"21": 0, "bal": 1, "12": 2}[hops], snoc=snoc, snd=snd,
                 rn_prog=flag("DFLASH_ARRN_RN_PROG"), rn_p1=rn_p1, rn_xch=rn_xch, rn_f32b=flag("DFLASH_ARRN_RN_F32B"),
                 rn_lsum=flag("DFLASH_ARRN_RN_LSUM"))  # fmt: skip
 
@@ -577,7 +572,6 @@ class _TPAllReduceResNorm(_ResNorm):
             self.tp = kn["tp"]
         assert self.tp >= 1, max_payload
         self.mirror = kn["mirror"]  # (0: every core forward 2 hops / backward 1; 1: alternate cores mirrored; 2: all)
-        self.diag = kn["diag"]
         grid = mesh.compute_with_storage_grid_size()
         # sender cores: outside the resnorm grid (x >= GX, else rows >= gy)
         if kn["snd"]:
@@ -676,8 +670,6 @@ class _TPAllReduceResNorm(_ResNorm):
         if self.mirror:  # (DFLASH_ARRN_HOPS: + the mirrored cores' slot, (d % 2 forward, 2 backward) swapped)
             base.append(recv.buffer_address() + (2 if fwd else d % 2) * self.slot_bytes)
             defines.append(("ARRN_MIRROR", str(self.mirror)))
-        if self.diag == "noar":
-            defines.append(("ARRN_NO_AR", "1"))
         rt[core.x][core.y] = base + self.assign_noc[link]
         noc = ttnn.NOC.NOC_1 if self.knobs["snoc"][0 if fwd else 1] == "1" else ttnn.NOC.NOC_0
         k = ttnn.KernelDescriptor(
@@ -761,15 +753,10 @@ class _TPAllReduceResNorm(_ResNorm):
                                     ("ARRN_GX", str(self.GX)), ("ARRN_SEM", str(self.SEM_READY)),
                                     ("ARRN_LINKS", str(self.links)), ("ARRN_SNDR_ARG", str(len(writer_args)))]  # fmt: skip
         writer_args = writer_args + self.snd_noc
-        # (DFLASH_ARRN_HOPS / DFLASH_ARRN_DIAG: extra defines only off the defaults, so the default kernels are unchanged)
+        # (DFLASH_ARRN_HOPS: extra defines only off the defaults, so the default kernels are unchanged)
         reader_defines, compute_defines = list(defines), list(defines)
         if self.mirror:
             compute_defines += [("ARRN_MIRROR", str(self.mirror)), ("ARRN_LINKS", str(self.links))]
-        if self.diag == "noar":
-            reader_defines.append(("ARRN_NO_AR", "1"))
-        if self.diag == "aronly":
-            for dl in (reader_defines, compute_defines, writer_defines):
-                dl.append(("ARRN_AR_ONLY", "1"))
         # (DFLASH_ARRN_RN_*: the same rule, extra defines only off the defaults)
         kn = self.knobs
         if kn["rn_prog"]:

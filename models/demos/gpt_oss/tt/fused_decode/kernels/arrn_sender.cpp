@@ -20,10 +20,9 @@
 // compile-time args: [NB, TP (tiles per packet), HOPS, SEM_READY, N_CORES, cb_snd, cb_stg (2 TP tiles), IS_FWD]
 // runtime args: [dst_base, recv_sem_addr, (ARRN_MIRROR: dst_base_mirror), noc (x << 8 | y) of this link's N_CORES cores
 //                (2 per word), <fabric connection manager args: forward-only or backward-only>]
-// defines (DFLASH_ARRN_HOPS / DFLASH_ARRN_DIAG; both absent by default):
+// defines (DFLASH_ARRN_HOPS; absent by default):
 //   ARRN_MIRROR 1 / 2: the link's q-th core (q odd / every q) is mirrored: 3 - HOPS hops into dst_base_mirror (forward
-//     1 hop into slot 2, backward 2 hops into slot d % 2), so both directions of the link carry the same load;
-//   ARRN_NO_AR: send nothing (diagnostic: the resnorm alone).
+//     1 hop into slot 2, backward 2 hops into slot d % 2), so both directions of the link carry the same load.
 
 #include <stdint.h>
 
@@ -46,9 +45,6 @@ void kernel_main() {
     constexpr uint32_t total = N_CORES * CH;
     static_assert(N_CORES > 0 && TP > 0 && HOPS > 0, "arrn sender: empty plan");
 
-#ifdef ARRN_NO_AR
-    return;
-#endif
     const uint32_t dst_base = get_arg_val<uint32_t>(0);
     const uint32_t sem_addr = get_arg_val<uint32_t>(1);
 #ifdef ARRN_MIRROR

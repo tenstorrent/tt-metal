@@ -29,7 +29,7 @@
 //
 // defines (absent by default): ARRN_MIRROR 1 / 2 + ARRN_LINKS (DFLASH_ARRN_HOPS): this core mirrored (core i = y GX + x,
 // q = i / ARRN_LINKS odd / always): source OWN - 1 in slot 2, OWN + 1 and OWN + 2 in slots s % 2 (the sum order is
-// unchanged); ARRN_AR_ONLY (DFLASH_ARRN_DIAG=aronly): the sum packed into cb_r2 (the new residual), then the end.
+// unchanged).
 //
 // resnorm-side knobs (DFLASH_ARRN_RN_*, dflash/batched.py _arrn_knobs; absent by default = the code below unchanged):
 //   ARRN_RN_PROG: progressive CB waits (each phase's unpacker starts on the previous phase's first packed block, not its
@@ -179,11 +179,7 @@ void kernel_main() {
             const uint32_t slot = s == two_src ? 2 : (s & 1);
             return slot * NB + j;
         };
-#ifdef ARRN_AR_ONLY
-        constexpr uint32_t cb_sum = cb_r2;  // (diagnostic: the sum is the output)
-#else
         constexpr uint32_t cb_sum = cb_y;
-#endif
         cb_wait_front(cb_own, NB);
         cb_wait_front(cb_recv, 3 * NB);
         reconfig_data_format(cb_recv, cb_recv);  // (cb_own: BF8 too)
@@ -263,9 +259,6 @@ void kernel_main() {
         cb_pop_front(cb_own, NB);
         cb_pop_front(cb_recv, 3 * NB);
     }
-#ifdef ARRN_AR_ONLY
-    return;
-#endif
 
     // the residual add + RMSNorm below (compute_kernel_hw_startup(cb_r, cb_y, cb_r2)'s formats)
     reconfig_data_format(cb_r, cb_y);

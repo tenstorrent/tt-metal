@@ -38,7 +38,5 @@ void kernel_main() {
     cb_reserve_back(ARRN_CB_OWN, ARRN_NB);
     cb_push_back(ARRN_CB_OWN, ARRN_NB);
 #endif
-#ifndef ARRN_AR_ONLY  // (DFLASH_ARRN_DIAG=aronly: no exchange / outputs)
     resnorm_writer_main();
-#endif
 }

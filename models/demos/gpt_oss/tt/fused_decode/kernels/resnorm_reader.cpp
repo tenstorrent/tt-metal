@@ -34,10 +34,8 @@
 // cb_g, cb_sc, RN_BIAS cb_b, RN_ROUTER cb_w / cb_lb, the exchange waits on program semaphores 0 / 1). One row tile per
 // core (RN_MPC unsupported).
 //
-// defines (DFLASH_ARRN_DIAG; absent by default): ARRN_NO_AR: the peers' slots are not waited for (no fabric traffic);
-// ARRN_AR_ONLY: no square-sum exchange (the program ends after the 4-device sum).
-// ARRN_RN_XFACES (DFLASH_ARRN_RN_XCH=faces / mcast): the row's cores send only faces 0 and 2 of their partial square-sum
-// tile (columns 0 .. 15; the packer zeroed every column but 0, resnorm_writer.cpp); faces 1 and 3 of every cb_all slot
+// defines (absent by default): ARRN_RN_XFACES (DFLASH_ARRN_RN_XCH=faces / mcast): the row's cores send only faces 0
+// and 2 of their partial square-sum tile (columns 0 .. 15; the packer zeroed every column but 0, resnorm_writer.cpp); faces 1 and 3 of every cb_all slot
 // are zeroed here (local reads of MEM_ZEROS, disjoint from the peers' writes), so the tiles the compute reduces are
 // the same bytes as before.
 //
@@ -222,20 +220,12 @@ void kernel_main() {
     {
         volatile tt_l1_ptr uint32_t* rsem =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_common_arg_val<uint32_t>(sem_arg));
-#ifdef ARRN_NO_AR
-        (void)rsem;
-        (void)EXPECTED;
-#else
         noc_semaphore_wait_min(rsem, EXPECTED);
         noc_semaphore_set(rsem, 0);
-#endif
         cb_reserve_back(cb_recv, RECV_TILES);
         cb_push_back(cb_recv, RECV_TILES);
     }
 
-#ifdef ARRN_AR_ONLY
-    return;
-#endif
     // the row tile's partial square sums (every core of the row writes slot its x and increments semaphore 0)
     volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
     cb_reserve_back(cb_all, GX);
