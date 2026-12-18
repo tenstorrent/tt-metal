@@ -34,6 +34,7 @@ from .common_av import (
     CALIBRATED_FOX_PROMPT,
     artifact_dir,
     assert_generation_ok,
+    dbcache_config_from_env,
     frames_for_export,
     is_host,
     log_pipeline_perf,
@@ -86,6 +87,7 @@ def test_t2va_performance(mesh_device, reset_seeds, aspect_ratio, duration_s):
         weights_dir=weights,
         vae_output_type="yuv420",
         sol_config=MiniMaxH3SolConfig.from_env(),
+        dbcache_config=dbcache_config_from_env(),
     )
 
     benchmark_profiler = BenchmarkProfiler()
@@ -249,6 +251,7 @@ def test_ref2va_performance(mesh_device, reset_seeds, duration_s, ref_set):
         dit_fsdp=True,
         vae_output_type="yuv420",
         sol_config=MiniMaxH3SolConfig.from_env(),
+        dbcache_config=dbcache_config_from_env(),
         **REF2VA_SERVING_FLAGS,
     )
 

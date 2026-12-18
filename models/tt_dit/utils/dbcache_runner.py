@@ -61,12 +61,15 @@ class ResidualForecaster:
         predict(t):     sum_i dY[i] * (t - t_last)^i / i!
 
     All buffers are allocated up front (``alloc``) so they never overlap trace scratch memory.
+    Without ``alloc`` (untraced use only) the entries are the tensors ``update`` receives or
+    forms, kept by reference, and each one replaced is freed.
     """
 
-    def __init__(self, order: int, alloc: Callable[[], ttnn.Tensor]) -> None:
+    def __init__(self, order: int, alloc: Callable[[], ttnn.Tensor] | None) -> None:
         self.order = order
-        self.cur = [alloc() for _ in range(order + 1)]
-        self.prev = [alloc() for _ in range(order + 1)]
+        self._by_reference = alloc is None
+        self.cur = [None if alloc is None else alloc() for _ in range(order + 1)]
+        self.prev = [None if alloc is None else alloc() for _ in range(order + 1)]
         self.reset()
 
     def reset(self) -> None:
@@ -90,7 +93,10 @@ class ResidualForecaster:
         """Record the residual of a computed step and refresh the derivative ladder."""
         self.cur, self.prev = self.prev, self.cur
         self.valid_prev = self.valid_cur
-        ttnn.copy(residual, self.cur[0])
+        if self._by_reference:
+            self._replace(0, residual)
+        else:
+            ttnn.copy(residual, self.cur[0])
         valid = 1
         window = step - self.last_step if self.last_step is not None else 0
         for i in range(self.order):
@@ -98,11 +104,19 @@ class ResidualForecaster:
             if self.valid_prev <= i or window <= 0 or step <= 1:
                 break
             d = ttnn.multiply(ttnn.subtract(self.cur[i], self.prev[i]), 1.0 / window)
-            ttnn.copy(d, self.cur[i + 1])
-            ttnn.deallocate(d)
+            if self._by_reference:
+                self._replace(i + 1, d)
+            else:
+                ttnn.copy(d, self.cur[i + 1])
+                ttnn.deallocate(d)
             valid = i + 2
         self.valid_cur = valid
         self.last_step = step
+
+    def _replace(self, i: int, value: ttnn.Tensor) -> None:
+        if self.cur[i] is not None:
+            ttnn.deallocate(self.cur[i])
+        self.cur[i] = value
 
     def apply(self, spatial: ttnn.Tensor, step: int) -> ttnn.Tensor:
         """Return ``spatial + predicted_residual(step)``."""
@@ -135,7 +149,15 @@ class DBCache:
         *,
         devices: Sequence[ttnn.MeshDevice],
         name: str = "dbcache",
+        dynamic_length: bool = False,
+        row_capacity: int | None = None,
     ) -> None:
+        """``dynamic_length`` serves every hidden-state length from one program set: the difference
+        is summed through a buffer of ``row_capacity`` rows (the most a device holds), and the
+        residuals are kept by reference instead of copied, so steps cannot be traced."""
+        if dynamic_length and row_capacity is None:
+            msg = "dynamic_length needs row_capacity"
+            raise ValueError(msg)
         if len(models) != len(devices):
             msg = f"got {len(models)} models for {len(devices)} devices"
             raise ValueError(msg)
@@ -152,7 +174,14 @@ class DBCache:
 
         self._default_config = config
         self._runners = [
-            _Runner(m, d, fn_blocks=config.Fn_compute_blocks, taylorseer_order=config.taylorseer_order)
+            _Runner(
+                m,
+                d,
+                fn_blocks=config.Fn_compute_blocks,
+                taylorseer_order=config.taylorseer_order,
+                dynamic_length=dynamic_length,
+                row_capacity=row_capacity,
+            )
             for m, d in zip(models, devices, strict=True)
         ]
         self._context = DBCacheContext(config, name=name, num_branches=1)
@@ -268,7 +297,14 @@ class _Runner:
     """One transformer on one device."""
 
     def __init__(
-        self, model: CachedTransformer[Any], device: ttnn.MeshDevice, *, fn_blocks: int, taylorseer_order: int
+        self,
+        model: CachedTransformer[Any],
+        device: ttnn.MeshDevice,
+        *,
+        fn_blocks: int,
+        taylorseer_order: int,
+        dynamic_length: bool = False,
+        row_capacity: int | None = None,
     ) -> None:
         self._model = model
         self._device = device
@@ -280,9 +316,17 @@ class _Runner:
         # trace may overwrite the outputs of another captured after it.
         self._buffers: dict[Hashable, _Buffers] = {}
         self._pending: _Pending | None = None
+        self._dynamic_length = dynamic_length
+        self._row_capacity = row_capacity
+        # The fixed-shape sum's [1, 1, width, 32] ones, and its (index, capacity_mask) per row count.
+        self._ones: ttnn.Tensor | None = None
+        self._per_rows: dict[int, tuple[ttnn.Tensor, ttnn.Tensor]] = {}
+        # The last reference the difference was taken against, and the total of its absolute value.
+        self._size_total: tuple[ttnn.Tensor, ttnn.Tensor] | None = None
 
     def reset(self) -> None:
         self._pending = None
+        self._size_total = None
         for buffers in self._buffers.values():
             buffers.forecaster.reset()
 
@@ -298,6 +342,9 @@ class _Runner:
     def start(self, *, traced: bool, measure: bool, diff_mask: ttnn.Tensor | None, inputs: dict[str, Any]) -> None:
         if self._pending is not None:
             msg = "the previous step was not finished"
+            raise RuntimeError(msg)
+        if traced and self._dynamic_length:
+            msg = "dynamic_length steps cannot be traced"
             raise RuntimeError(msg)
 
         traces = self._traces_for(inputs)
@@ -317,6 +364,9 @@ class _Runner:
         """
         assert self._pending is not None and self._pending.sums is not None
         host = ttnn.to_torch(self._pending.sums, mesh_composer=ttnn.ConcatMeshToTensor(self._device, dim=0))
+        if self._dynamic_length:
+            # [.., 64]: the change's total in column 0, the size's in column 32.
+            host = host[..., [0, ttnn.TILE_SIZE]]
         batch_size = self._pending.fn_residual.shape[0]
         change, size = host.to(torch.float64).reshape(-1, batch_size, 2).sum(dim=0).unbind(dim=-1)
         ratios = torch.where(size > 0, change / size, torch.inf)
@@ -333,7 +383,10 @@ class _Runner:
         else:
             hidden, residual = traces.body(hidden, carry, **run)
             buffers.forecaster.update(residual, step)
-            ttnn.copy(fn_residual, buffers.prev_fn_residual)
+            if self._dynamic_length:
+                self._keep_fn_residual(fn_residual, buffers)
+            else:
+                ttnn.copy(fn_residual, buffers.prev_fn_residual)
 
         return traces.tail(hidden, carry, **run)
 
@@ -354,11 +407,20 @@ class _Runner:
             if traced:
                 msg = "each input geometry must be run untraced before it is traced"
                 raise RuntimeError(msg)
+            if self._dynamic_length:
+                self._buffers[key] = _Buffers(fn_residual, ResidualForecaster(self._taylorseer_order, None))
+                return self._buffers[key]
             self._buffers[key] = _Buffers(
                 prev_fn_residual=ttnn.clone(fn_residual),
                 forecaster=ResidualForecaster(self._taylorseer_order, lambda: ttnn.clone(fn_residual)),
             )
         return self._buffers[key]
+
+    def _keep_fn_residual(self, fn_residual: ttnn.Tensor, buffers: _Buffers) -> None:
+        """Make ``fn_residual`` the reference of the next difference, freeing the one it replaces."""
+        self._buffers[_signature(fn_residual)] = buffers._replace(prev_fn_residual=fn_residual)
+        if buffers.prev_fn_residual is not fn_residual:
+            ttnn.deallocate(buffers.prev_fn_residual)
 
     def _head(self, **inputs: Any) -> tuple[ttnn.Tensor, Any, ttnn.Tensor]:
         embedded, carry = self._model.prologue(**inputs)
@@ -369,12 +431,24 @@ class _Runner:
         output, _ = self._model.run_blocks(hidden, carry, start=self._fn_blocks, end=self._model.num_blocks)
         return output, output - hidden
 
-    @staticmethod
-    def _diff_sums(fn_residual: ttnn.Tensor, prev_fn_residual: ttnn.Tensor, mask: ttnn.Tensor | None) -> ttnn.Tensor:
+    def _diff_sums(
+        self, fn_residual: ttnn.Tensor, prev_fn_residual: ttnn.Tensor, mask: ttnn.Tensor | None
+    ) -> ttnn.Tensor:
         """sum(|fn_residual - prev_fn_residual|) and sum(|prev_fn_residual|) of this device's shard.
 
-        Only the positions where ``mask`` is 1 count. The result has shape [batch_size, 1, ..., 2].
+        Only the positions where ``mask`` is 1 count. The result has shape [batch_size, 1, ..., 2], or
+        [1, 1, 64] with the two sums in columns 0 and 32 under ``dynamic_length``.
         """
+        if self._dynamic_length:
+            # abs as a binary op's fused activation: the unary op's program key holds its DRAM read flow, which
+            # changes with the pages per core, so ttnn.abs compiles once per size class of the tensor.
+            absolute = [ttnn.UnaryWithParam(ttnn.UnaryOpType.ABS)]
+            change = ttnn.subtract(fn_residual, prev_fn_residual, activations=absolute)
+            if self._size_total is None or self._size_total[0] is not prev_fn_residual:
+                # The reference changes only on computed steps; its total serves every measured step until then.
+                size = ttnn.multiply(prev_fn_residual, 1.0, activations=absolute)
+                self._size_total = (prev_fn_residual, self._total_fixed_shape(size, mask))
+            return ttnn.concat([self._total_fixed_shape(change, mask), self._size_total[1]], dim=-1)
         dims = list(range(1, len(fn_residual.shape)))
         change = ttnn.abs(fn_residual - prev_fn_residual)
         size = ttnn.abs(prev_fn_residual)
@@ -384,6 +458,43 @@ class _Runner:
         change = ttnn.sum(change, dim=dims, keepdim=True)
         size = ttnn.sum(size, dim=dims, keepdim=True)
         return ttnn.concat([change, size], dim=-1)
+
+    def _total_fixed_shape(self, x: ttnn.Tensor, mask: ttnn.Tensor | None) -> ttnn.Tensor:
+        """The sum of a [1, 1, rows, width] ``x`` over the positions where ``mask`` is 1, in every
+        column of a [1, 1, 32] result, by ops whose programs do not depend on ``rows``."""
+        rows, width = x.shape[-2], x.shape[-1]
+        ones, index, capacity_mask = self._fixed_shape_tensors(rows, width)
+        per_row = ttnn.experimental.minimal_matmul(x, ones)
+        if mask is not None:
+            per_row = per_row * mask
+        # Rows 0..rows-1, then copies of row 0 up to the capacity, which the capacity mask zeroes.
+        table = ttnn.reshape(per_row, (rows, ttnn.TILE_SIZE))
+        fixed = ttnn.embedding(index, table, layout=ttnn.TILE_LAYOUT, runtime_rows=True) * capacity_mask
+        return ttnn.sum(fixed, dim=-2, keepdim=True)
+
+    def _fixed_shape_tensors(self, rows: int, width: int) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
+        assert self._row_capacity is not None
+        tile = ttnn.TILE_SIZE
+
+        def upload(t: torch.Tensor, dtype: ttnn.DataType, layout: ttnn.Layout) -> ttnn.Tensor:
+            return ttnn.from_torch(
+                t, dtype=dtype, layout=layout, device=self._device, mesh_mapper=ttnn.ReplicateTensorToMesh(self._device)
+            )
+
+        if self._ones is None:
+            self._ones = upload(torch.ones(1, 1, width, tile), ttnn.bfloat16, ttnn.TILE_LAYOUT)
+        if rows not in self._per_rows:
+            if rows > self._row_capacity:
+                msg = f"the hidden state has {rows} rows per device, more than the row capacity {self._row_capacity}"
+                raise ValueError(msg)
+            filler = self._row_capacity - rows
+            index = torch.cat([torch.arange(rows), torch.zeros(filler, dtype=torch.int64)]).reshape(1, -1)
+            capacity_mask = torch.cat([torch.ones(rows), torch.zeros(filler)]).reshape(1, -1, 1)
+            self._per_rows[rows] = (
+                upload(index, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
+                upload(capacity_mask, ttnn.bfloat16, ttnn.TILE_LAYOUT),
+            )
+        return self._ones, *self._per_rows[rows]
 
 
 def _signature(value: Any) -> Hashable:

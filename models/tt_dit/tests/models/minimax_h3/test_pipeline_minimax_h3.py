@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 
 import pytest
+import torch
 from loguru import logger
 
 import ttnn
@@ -41,7 +42,8 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     _resolve_max_sequence_length,
     validate_bucket_ladder,
 )
-from ....pipelines.minimax_h3.policy import align_num_frames, get_num_frames
+from ....pipelines.minimax_h3.policy import MINIMAX_H3_DURATIONS_S, align_num_frames, get_num_frames
+from ....utils.dbcache import DBCacheConfig
 from ..wan2_2.common import check_output_sanity
 from .common import GALAXY_MESHES, MESH_4X8_LINE, MESH_4X8_RING, MESH_4X32_RING
 from .common_av import (
@@ -435,6 +437,54 @@ def test_t2va_dynamic_length_zero_misses_full_warm(mesh_device, reset_seeds):
     assert_generation_ok(output, align_num_frames(get_num_frames(10)))
     _assert_no_denoise_misses(pipeline, 5, 10)
     pipeline.release_traces()
+
+
+@pytest.mark.timeout(5400)
+@pytest.mark.parametrize(("mesh_device", "device_params"), [MESH_4X8_RING], indirect=["mesh_device", "device_params"])
+def test_t2va_dynamic_length_dbcache(mesh_device, reset_seeds):
+    """DBCache on the dynamic-length denoise, at the shortest served request: with a zero threshold it changes
+    nothing; the warm-up's forced config caches its second forward and compiles every cache program, so a following
+    request that caches adds no denoise program."""
+    height, width = resolve_canvas_size(1, 1)
+    request = dict(num_frames=get_num_frames(MINIMAX_H3_DURATIONS_S[0]), height=height, width=width, seed=SEED)
+    pipeline = MiniMaxH3Pipeline.create_pipeline(
+        mesh_device=mesh_device,
+        weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
+        vae_output_type="yuv420",
+        dynamic_length=True,
+        warmup=False,
+        trace_audio=False,
+    )
+    assert pipeline.dynamic_length and pipeline.dbcache_config is None
+    denoised = []
+    denoise = pipeline._denoise
+
+    def keep_denoised(*args, **kwargs):
+        video_rows, audio_rows = denoise(*args, **kwargs)
+        denoised.append((video_rows.clone(), audio_rows.clone()))
+        return video_rows, audio_rows
+
+    pipeline._denoise = keep_denoised
+
+    pipeline(PROMPT, num_inference_steps=4, **request)
+    pipeline.dbcache_config = DBCacheConfig(Fn_compute_blocks=1, residual_diff_threshold=0.0)
+    pipeline(PROMPT, num_inference_steps=4, **request)
+    assert pipeline.last_cached_steps == []
+    for modality, uncached, never_cached in zip(("video", "audio"), *denoised):
+        assert torch.equal(uncached, never_cached), f"a never-caching DBCache changed the {modality} latents"
+
+    pipeline.dbcache_config = DBCacheConfig(Fn_compute_blocks=1, residual_diff_threshold=1.0, max_warmup_steps=1)
+    pipeline._warming = True
+    try:
+        pipeline(PROMPT, num_inference_steps=3, **request)
+    finally:
+        pipeline._warming = False
+    assert pipeline.last_cached_steps == [1]
+    output = pipeline(PROMPT, num_inference_steps=4, **request)
+    logger.info(f"cached steps {pipeline.last_cached_steps}")
+    assert pipeline.last_cached_steps, "no step was cached"
+    assert_generation_ok(output, align_num_frames(request["num_frames"]))
+    _assert_no_denoise_misses(pipeline, MINIMAX_H3_DURATIONS_S[0], MINIMAX_H3_DURATIONS_S[0])
 
 
 @pytest.mark.timeout(7200)

@@ -94,6 +94,8 @@ from ...parallel.config import DiTParallelConfig, EncoderParallelConfig, Paralle
 from ...parallel.manager import CCLManager
 from ...utils import dram_probe
 from ...utils.conv3d import conv3d_blocking_hash
+from ...utils.dbcache import DBCacheConfig
+from ...utils.dbcache_runner import DBCache
 from ...utils.tensor import bf16_tensor, from_torch, local_device_to_torch, pad_single
 from ...utils.tracing import StateTensor
 from ..events import DenoiseStep, PipelineEventCallback, event_section, null_callback
@@ -102,6 +104,7 @@ from ..residency import Shard
 from .conditioning import MINIMAX_H3_PIXEL_MEAN as _MINIMAX_H3_PIXEL_MEAN
 from .conditioning import MINIMAX_H3_PIXEL_STD as _MINIMAX_H3_PIXEL_STD
 from .conditioning import encode_keyframes, keyframe_condition_noise
+from .dbcache_minimax_h3 import MiniMaxH3CachedRequest, real_rows
 from .packing import (
     MINIMAX_H3_ADALN_ROLES,
     MINIMAX_H3_AUDIO_CHANNELS,
@@ -904,6 +907,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         ff1_output_dtype: ttnn.DataType | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
         sol_config: MiniMaxH3SolConfig | None = None,
+        dbcache_config: DBCacheConfig | None = None,
     ) -> None:
         """`dynamic_length` serves every packed length up to `max_sequence_length` with one program set per
         length class (eager only). It is the 4x8 presets' default on both architectures; `_resolve_denoise_path` has
@@ -918,13 +922,17 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         `coresident` and `vae_residency_mode` override the mesh preset's `residency` (`MiniMaxH3Residency`) for this
         pipeline's task. A task that is not coresident ignores `vae_residency_mode`: loading the transformer already
-        evicts the video VAE."""
+        evicts the video VAE.
+
+        `dbcache_config` skips the trailing blocks of steps whose leading blocks barely changed (DBCache); single-host
+        eager denoise paths only."""
         self.mesh_device = mesh_device
         # VSA (video sparse attention): None leaves the dense path untouched; a config runs the
         # whole packed sequence in VSA tile order, each ref2va reference video a region of its own.
         self.vsa_config = vsa_config
         # Sol-Attn: every DiT attention runs block-sparse; eager denoise paths only (bucketed or dynamic-length).
         self.sol_config = sol_config
+        self.dbcache_config = dbcache_config
         self.weights_dir = Path(weights_dir)
         self.video_shift = VIDEO_SHIFT if video_shift is None else float(video_shift)
         self.audio_shift = AUDIO_SHIFT if audio_shift is None else float(audio_shift)
@@ -965,6 +973,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 f"Sol-Attn needs an eager denoise path, got {path.name}: its routing pre-pass uploads the request's "
                 "length as host constants. Set trace_denoise=False"
             )
+        if dbcache_config is not None:
+            hosts = int(ttnn.distributed_context_get_size()) if ttnn.using_distributed_env() else 1
+            if self.trace_denoise or hosts > 1:
+                raise ValueError(
+                    f"DBCache needs a single-host eager denoise, got {path.name} on {hosts} host(s): its steps run "
+                    "untraced and its difference readback sees only this host's shards"
+                )
         self.agmm_mode = resolve_agmm_mode(agmm_mode)
         self.precompute_adaln_modulation = precompute_adaln_modulation
         self.ff1_output_dtype = ff1_output_dtype
@@ -1136,6 +1151,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._audio_decoder = None
         self._audio_encoder = None
         self.last_seq_len: SeqLen | None = None
+        # The steps of the last denoise that DBCache skipped the trailing blocks of.
+        self.last_cached_steps: list[int] = []
         self.last_program_cache_misses: dict[str, int] = {}
 
         # Per-SP-shard gather instead of whole-then-partition: identical values, no full `[pad_to, hidden/TP]` sequence
@@ -2628,6 +2645,32 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """Per-step `[slots, width]` rows for `timestep` and `endpoint`; a None endpoint means the subclass folded it in."""
         return timestep.reshape(-1, 1), None if endpoint is None else endpoint.reshape(-1, 1)
 
+    def _dbcache_request_config(self) -> DBCacheConfig:
+        """`dbcache_config`; during `warmup`, forced to measure and cache the second forward so the difference and the
+        forecaster's programs are compiled before the first request."""
+        config = self.dbcache_config
+        if not self._warming:
+            return config
+        return config.replace(
+            max_warmup_steps=1,
+            residual_diff_threshold=float("inf"),
+            max_cached_steps=-1,
+            max_continuous_cached_steps=-1,
+            steps_computation_mask=None,
+        )
+
+    def _diff_mask(self, padded_len: int, logical_n: int, vsa_geometry: MiniMaxH3VSAGeometry | None) -> ttnn.Tensor:
+        """DBCache's `[1, 1, padded_len, 1]` difference mask, sharded on SP: 1 on real rows, 0 on pad rows, whose
+        residual is not zero (they gather source row 0)."""
+        mask = from_torch(
+            real_rows(padded_len, logical_n, vsa_geometry).reshape(1, 1, padded_len, 1),
+            device=self.mesh_device,
+            dtype=ttnn.bfloat16,
+            mesh_axes=[..., self.sp_axis, None],
+            on_host=True,
+        )
+        return ttnn.to_device(mask, self.mesh_device)
+
     def _before_step(self, transformer: MiniMaxH3Transformer3DModel, step: int) -> None:
         """Per-step model state a subclass swaps in ahead of forward `step`; nothing by default."""
 
@@ -2926,8 +2969,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             self._force_bucket = rung
         else:
             self._force_pad_to = rung
+        # Two points are one forward; DBCache needs a second, which `_dbcache_request_config` makes measure and cache.
+        num_inference_steps = 2 if self.dbcache_config is None else 3
         try:
-            self(prompt, num_inference_steps=2, **generation_kwargs)
+            self(prompt, num_inference_steps=num_inference_steps, **generation_kwargs)
         finally:
             self._force_bucket = self._force_pad_to = None
 
@@ -3280,8 +3325,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         transformer = self._transformer
         if transformer is None:
             return False
-        run_blocks = type(transformer).run_blocks
-        tracers = run_blocks._tracers_keyed.get(transformer, {})
+        traced_blocks = type(transformer)._traced_blocks
+        tracers = traced_blocks._tracers_keyed.get(transformer, {})
         return any(key[0] == rung and tracer.trace_captured for key, tracer in tracers.items())
 
     def _denoise(
@@ -3569,6 +3614,30 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 self._tt_modulation_row_indices.update(self._replicated_indices(rows), traced=False)
                 return {"modulation_row_indices": self._tt_modulation_row_indices.value}
 
+        request_inputs = dict(
+            assembly_indices=state.assembly_idx.value,
+            video_out_indices=self._tt_video_out_idx.value,
+            audio_out_indices=self._tt_audio_out_idx.value,
+            adaln_indices=state.adaln.value,
+            timestep_indices=state.tsi.value,
+            rope_cos=state.rope_cos.value,
+            rope_sin=state.rope_sin.value,
+            logical_n=self._tt_logical_n.value,
+            pad_to=rung,
+            **tilerow_kwargs,
+        )
+        dbcache = diff_mask = None
+        if self.dbcache_config is not None:
+            dbcache = DBCache(
+                [MiniMaxH3CachedRequest(transformer, **request_inputs)],
+                self._dbcache_request_config(),
+                devices=[self.mesh_device],
+                name="minimax_h3",
+                dynamic_length=self.dynamic_length,
+                row_capacity=self.kv_gather_capacity // self.sp_factor if self.dynamic_length else None,
+            )
+            diff_mask = self._diff_mask(rung, logical_n, vsa_geometry)
+
         if _is_host_rank():
             _tqdm_spacer()
         # Untraced only: a capture replays these buffers, so they must outlive it. The sync at the
@@ -3600,25 +3669,19 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 ):
                     t_step = time.time()
                     self._before_step(transformer, i)
+                    step_inputs = dict(
+                        video_1BVC=self._tt_video.value,
+                        audio_1BAC=self._tt_audio.value,
+                        timestep=self._tt_timestep.value,
+                        **({"endpoint_timestep": self._tt_endpoint_timestep.value} if has_endpoint else {}),
+                        **(modulation_row_indices(i) if precompute_adaln_modulation else {}),
+                    )
                     try:
-                        video_velocity, audio_velocity = transformer(
-                            video_1BVC=self._tt_video.value,
-                            audio_1BAC=self._tt_audio.value,
-                            assembly_indices=state.assembly_idx.value,
-                            video_out_indices=self._tt_video_out_idx.value,
-                            audio_out_indices=self._tt_audio_out_idx.value,
-                            timestep=self._tt_timestep.value,
-                            adaln_indices=state.adaln.value,
-                            timestep_indices=state.tsi.value,
-                            rope_cos=state.rope_cos.value,
-                            rope_sin=state.rope_sin.value,
-                            logical_n=self._tt_logical_n.value,
-                            pad_to=rung,
-                            traced=traced,
-                            **tilerow_kwargs,
-                            **({"endpoint_timestep": self._tt_endpoint_timestep.value} if has_endpoint else {}),
-                            **(modulation_row_indices(i) if precompute_adaln_modulation else {}),
-                        )
+                        if dbcache is None:
+                            video_velocity, audio_velocity = transformer(**request_inputs, **step_inputs, traced=traced)
+                        else:
+                            dbcache.start(0, traced=False, diff_mask=diff_mask, **step_inputs)
+                            ((video_velocity, audio_velocity),) = dbcache.finish()
                     except RuntimeError as err:
                         if "Out of Memory" in str(err):
                             # The forward's locals are gone by now; this is the resident set that remains.
@@ -3646,6 +3709,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 if precompute_adaln_modulation:
                     transformer.release_modulation()
             state.warm = True
+            if dbcache is not None:
+                self.last_cached_steps = dbcache.cached_steps
+                diffs = {step: round(diff, 4) for step, diff in dbcache.diffs.items()}
+                self._log(f"DBCache cached steps {self.last_cached_steps}; differences {diffs}")
             steady_steps = max(len(timesteps) - 1, 1)
             self._log(
                 f"denoise breakdown: preamble {t_preamble:.1f}s (rope {t_rope:.1f}s) | "

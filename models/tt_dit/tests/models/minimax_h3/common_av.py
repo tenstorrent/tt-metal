@@ -33,6 +33,7 @@ from ....pipelines.events import profiler_event_callback
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_FPS, resolve_canvas_size
 from ....pipelines.minimax_h3.policy import get_num_frames
 from ....pipelines.minimax_h3.weights_minimax_h3 import WeightsNotFoundError, resolve_weights_dir
+from ....utils.dbcache import DBCacheConfig
 
 # Truthy values for H3_LOG_QUALITY (quality logs) and ENABLE_USER_INPUT (post-perf prompt REPL).
 _QUALITY_LOG_ON = ("1", "true", "yes", "on")
@@ -606,6 +607,9 @@ def log_pipeline_perf(
     lines.append(f"Mesh Shape: {shape}")
     lines.append(f"Topology: {topology}, {pipeline.ccl_manager.num_links} links")
     lines.extend(extra_lines)
+    if getattr(pipeline, "dbcache_config", None) is not None:
+        cached = list(pipeline.last_cached_steps)
+        lines.append(f"DBCache: cached {len(cached)} of {num_forwards} steps {cached}")
     lines.append("-" * 80)
     for name, step in sections:
         if not profiler.contains_step(step, iteration):
@@ -635,6 +639,28 @@ def sol_kwargs_from_env() -> dict:
     if sol_config is None:
         return {}
     return {"sol_config": sol_config, "dynamic_length": False, "trace_denoise": False}
+
+
+def dbcache_config_from_env() -> DBCacheConfig | None:
+    """The `DBCacheConfig` the environment asks for (`MINIMAX_H3_DBCACHE=1`), else None.
+
+    Unset knobs keep the `DBCacheConfig` defaults.
+    """
+    if os.environ.get("MINIMAX_H3_DBCACHE", "").strip().lower() not in _QUALITY_LOG_ON:
+        return None
+    knobs = {
+        "MINIMAX_H3_DBCACHE_THRESHOLD": ("residual_diff_threshold", float),
+        "MINIMAX_H3_DBCACHE_WARMUP": ("max_warmup_steps", int),
+        "MINIMAX_H3_DBCACHE_MAX_CONTINUOUS": ("max_continuous_cached_steps", int),
+        "MINIMAX_H3_DBCACHE_MAX_CACHED": ("max_cached_steps", int),
+        "MINIMAX_H3_DBCACHE_FN": ("Fn_compute_blocks", int),
+        "MINIMAX_H3_DBCACHE_TAYLOR": ("taylorseer_order", int),
+    }
+    kwargs = {field: cast(os.environ[env]) for env, (field, cast) in knobs.items() if os.environ.get(env, "").strip()}
+    config = DBCacheConfig(**kwargs)
+    if is_host():
+        logger.info(f"DBCache from env: {config}")
+    return config
 
 
 def _parse_aspect(text: str, default: tuple[int, int]) -> tuple[int, int]:
