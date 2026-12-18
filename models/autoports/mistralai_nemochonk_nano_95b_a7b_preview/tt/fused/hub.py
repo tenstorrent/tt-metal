@@ -156,18 +156,24 @@ class Hub:
 
     def __init__(self, prog, state: ResidualState, *, gamma=None, read_logits=None, write_logits=None,
                  retention_logits=None, parity=0, head_write=False, tail_write=True, eps=1e-5):
+        """parity: this sublayer's; its partials land in z[parity] (z_slot_addr, zsem). The write consumes
+        z[parity] (tail_write: this sublayer's update, at the end of this program) or z[1 - parity] (head_write:
+        the previous sublayer's update, deferred to the head of this program and fused with the read; then
+        write_logits / retention_logits are the previous sublayer's)."""
+        assert not (head_write and tail_write)
         self.prog = prog
         self.state = state
         p = self.plan = state.plan
         mesh = prog.mesh
         self.parity = parity
+        self.zin = 1 - parity if head_write else parity
         self.head_write, self.tail_write = head_write, tail_write
         self.do_read = gamma is not None
         hc = p.cores
         c = prog.cb
         self.cb_x = c("hub.x", hc, ttnn.float32, 3 * p.RT * p.F, tensor=state.x)
         self.cb_xo = c("hub.xo", hc, ttnn.float32, 3 * p.RT * p.F, tensor=state.x)
-        self.cb_z = c("hub.z", hc, ttnn.float32, 4 * p.RT * p.F, tensor=state.z[parity])
+        self.cb_z = c("hub.z", hc, ttnn.float32, 4 * p.RT * p.F, tensor=state.z[self.zin])
         self.cb_gamma = c("hub.gamma", hc, ttnn.bfloat16, p.RT * p.F)
         self.cb_a = c("hub.a", hc, ttnn.float32, p.RT * p.F)
         self.cb_sq = c("hub.sq", hc, ttnn.float32, p.RT * p.F)
@@ -221,7 +227,7 @@ class Hub:
             h = cidx[(core.x, core.y)]
             zc = self.zcount[h] if self.zcount is not None else 0
             gaddr = self.gamma_t.buffer_address() if self.gamma_t is not None else 0
-            return [self.zsem, zc, self.s_parts, gaddr, nbanks, h * p.RT * p.F]
+            return [self.state.zsem[self.zin], zc, self.s_parts, gaddr, nbanks, h * p.RT * p.F]
 
         def brisc(chip, core):
             h = cidx[(core.x, core.y)]

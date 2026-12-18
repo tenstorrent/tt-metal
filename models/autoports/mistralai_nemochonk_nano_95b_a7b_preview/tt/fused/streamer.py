@@ -60,6 +60,13 @@ class Job:
     ct: int = 1
     # dests(chip, core_index, core) -> list[Dest] (first/count relative to this core's nt tiles)
     dests: object = None
+    # routed experts: `experts` weights stored back to back per core; at run time the reader takes the expert
+    # number from the L1 word `index_addr` once semaphore `index_sem` (id or address) is >= 1.
+    # expert_weight(chip, e) -> [N, K]; `weight` is then only the shape reference.
+    experts: int = 0
+    expert_weight: object = None
+    index_sem: int = NO_SEM
+    index_addr: int = 0
 
 
 def noc_xy(mesh, core):
@@ -150,8 +157,20 @@ class Streamers:
         return kt, nt, job.ct, kb
 
     # ------------------------------------------------------------------ weights
+    def _job_tiles(self, job):
+        kt, nt, _, _ = self._job_shape(job)
+        return kt * nt * max(1, job.experts)
+
     def _core_stream(self, job, chip, ci):
-        w = self._chip_weight(job, chip).float()
+        if job.experts:
+            out = []
+            for e in range(job.experts):
+                out += self._core_stream_w(job, job.expert_weight(chip, e), ci)
+            return out
+        return self._core_stream_w(job, self._chip_weight(job, chip), ci)
+
+    def _core_stream_w(self, job, w, ci):
+        w = w.float()
         kt, nt, ct, kb = self._job_shape(job)
         tiles = []
         n0 = ci * nt
@@ -177,8 +196,7 @@ class Streamers:
         for ci in range(len(self.cores)):
             cnt = 0
             for j in self.jobs:
-                kt, nt, ct, kb = self._job_shape(j)
-                cnt += kt * nt
+                cnt += self._job_tiles(j)
             counts.append(cnt)
         for ci, (b, c) in enumerate(self.placement):
             self.core_offset[ci] = bank_tiles[b]
@@ -210,6 +228,7 @@ class Streamers:
         return self.weight_tensor
 
     def weight_bytes_per_chip(self):
+        """Bytes each chip streams per program (one expert per expert job)."""
         return sum(self._job_shape(j)[0] * self._job_shape(j)[1] for j in self.jobs) * len(self.cores) * tile_bytes(
             self.wdtype
         )
@@ -225,12 +244,27 @@ class Streamers:
         return words
 
     def _segments(self, chip, core):
+        """Reader segments: consecutive static jobs merge into one; each expert job is its own indexed segment."""
         ci = self._cidx[(core.x, core.y)]
         b = self.placement[ci][0]
         tb = tile_bytes(self.wdtype)
-        nblocks = sum(self._job_shape(j)[0] * self._job_shape(j)[1] for j in self.jobs) // self.block_tiles
-        addr = self.weight_tensor.buffer_address() + self.core_offset[ci] * tb
-        return [1, addr, b, nblocks, NO_SEM, 0, 0]
+        segs = []
+        off = self.core_offset[ci]
+        for j in self.jobs:
+            kt, nt, _, _ = self._job_shape(j)
+            blocks = kt * nt // self.block_tiles
+            addr = self.weight_tensor.buffer_address() + off * tb
+            if j.experts:
+                segs.append([addr, b, blocks, j.index_sem, j.index_addr, kt * nt * tb])
+            elif segs and segs[-1][3] == NO_SEM:
+                segs[-1][2] += blocks
+            else:
+                segs.append([addr, b, blocks, NO_SEM, 0, 0])
+            off += self._job_tiles(j)
+        words = [len(segs)]
+        for sg in segs:
+            words += sg
+        return words
 
     def _dests(self, chip, core):
         ci = self._cidx[(core.x, core.y)]

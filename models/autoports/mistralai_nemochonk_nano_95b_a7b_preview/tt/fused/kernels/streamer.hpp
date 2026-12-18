@@ -98,7 +98,7 @@ FORCE_INLINE void reader(ArgCursor pc, Tracer& tr) {
         const uint32_t idx_step = pc.next();
         if (idx_sem != NO_SEM) {
             noc_semaphore_wait_min(sem_ptr(resolve_sem(idx_sem)), 1);
-            addr += *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_addr) * idx_step;
+            addr += *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(resolve_addr(idx_addr)) * idx_step;
         }
         const uint64_t base = get_noc_addr_from_bank_id<true>(bank, 0);
         noc_async_read_one_packet_set_state<true>(base, block_bytes, vc);
