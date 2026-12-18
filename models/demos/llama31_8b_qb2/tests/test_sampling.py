@@ -97,3 +97,32 @@ def test_direct_generator_seed_leaves_room_for_full_context(seed):
     uploaded = generator._copy.call_args.args[0]
     assert (uploaded >= 0).all()
     assert (uploaded.long() + generator.model.supported_context < 2**31 - 1).all()
+
+
+def test_sampler_limit_tracks_the_installed_sampler(monkeypatch):
+    from models.demos.llama31_8b_qb2.tt import generator_vllm
+
+    def make_model(mesh, **kwargs):
+        generator = make_generator(batch=32)
+        generator.model.vocab_size = 128256
+        generator.model.padded_vocab_size = 131072
+        generator.sampler.ttnn_sampler = None
+        generator.sampling_mode = "split"
+        return generator
+
+    monkeypatch.setattr(torch, "set_num_threads", Mock())
+    monkeypatch.setattr(generator_vllm, "LlamaGenerator", make_model)
+    monkeypatch.setattr(generator_vllm, "vllm_sampling_mode", lambda **kwargs: "decode_only")
+    sampler = Mock()
+    monkeypatch.setattr(generator_vllm, "FullVocabSampler", sampler)
+    config = SimpleNamespace(vocab_size=128256, hidden_size=4096)
+    mesh = object()
+    sampler.supports_layout.side_effect = [False, True, False]
+    for supported in (False, True, False):
+        adapter = LlamaForCausalLM.initialize_vllm_model(config, mesh, 32)
+        sampler.supports_layout.assert_called_with(mesh, vocab_size=128256, padded_vocab_size=131072)
+        assert adapter.generator.sampler.ttnn_sampler is (sampler.return_value if supported else None)
+        assert adapter.generator.sampling_mode == ("general" if supported else "split")
+        assert adapter.model_capabilities.get("max_device_top_k") == (None if supported else 32)
+        assert LlamaForCausalLM.model_capabilities["max_device_top_k"] == 32
+    sampler.assert_called_once_with(mesh, 128256, 131072)

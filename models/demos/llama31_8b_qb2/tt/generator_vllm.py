@@ -19,6 +19,7 @@ class LlamaForCausalLM:
         "supports_prefix_caching": False,
         "supports_async_decode": True,
         "supports_sample_on_device": True,
+        "max_device_top_k": 32,
         "supports_device_penalties": False,
         "fabric_config": {
             "config": ttnn.FabricConfig.FABRIC_1D_RING,
@@ -53,10 +54,16 @@ class LlamaForCausalLM:
         adapter = cls(generator)
         mode = vllm_sampling_mode(standalone="all")
         if mode is not None:
-            # QB2 enforces a 1x4 Blackhole mesh, 32 physical rows and a fixed Llama head.
             model = generator.model
+            if not FullVocabSampler.supports_layout(
+                mesh_device, vocab_size=model.vocab_size, padded_vocab_size=model.padded_vocab_size
+            ):
+                log_sampler_selection(adapter, mode, "bounded", "incompatible TTNN build or sampling layout")
+                return adapter
             generator.sampler.ttnn_sampler = FullVocabSampler(mesh_device, model.vocab_size, model.padded_vocab_size)
             generator.sampling_mode = "general"
+            adapter.model_capabilities = cls.model_capabilities.copy()
+            del adapter.model_capabilities["max_device_top_k"]
             log_sampler_selection(adapter, mode, "FullVocabSampler", "1x4 Blackhole mesh with 32 sampling rows")
         else:
             log_sampler_selection(adapter, mode, "host", "no device sampling mode in the active vLLM configuration")
