@@ -41,7 +41,7 @@ inline void write_read_face(const Coeffs* k) {
         sfpi::vFloat a = x0 * bits(k->c[0]) + x1 * bits(k->c[1]);
         a = a + x2 * bits(k->c[2]);
         sfpi::dst_reg[7 * T] = a;
-        sfpi::dst_reg[0 * T] = a * a;
+        sfpi::dst_reg[0 * T] = round_tf32(a * a);  // the stats matmul unpacks TF32
         sfpi::dst_reg++;
     }
 }
@@ -68,7 +68,7 @@ inline void read_face(const Coeffs* k) {
         sfpi::vFloat a = x0 * bits(k->c[0]) + x1 * bits(k->c[1]);
         a = a + sfpi::dst_reg[2 * T] * bits(k->c[2]);
         sfpi::dst_reg[3 * T] = a;
-        sfpi::dst_reg[4 * T] = a * a;
+        sfpi::dst_reg[4 * T] = round_tf32(a * a);
         sfpi::dst_reg++;
     }
 }

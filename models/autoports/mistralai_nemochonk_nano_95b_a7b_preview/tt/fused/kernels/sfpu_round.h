@@ -21,6 +21,30 @@ FORCE_INLINE sfpi::vFloat round_srcb(sfpi::vFloat v) {
     return sfpi::as<sfpi::vFloat>(u);
 }
 
+// fp32 -> nearest TF32 (1+10 mantissa bits). The unpacker truncates fp32 operands of the FPU to TF32: on the hub's
+// sum-of-squares matmuls that truncation biased the norm by +5e-4 (two truncations of -2^-11 relative each, rsqrt
+// halves them). Rounded first, the truncation is exact.
+FORCE_INLINE sfpi::vFloat round_tf32(sfpi::vFloat v) {
+    sfpi::vInt u = sfpi::as<sfpi::vInt>(v);
+    u = u + 0x1000;
+    u = u & sfpi::vInt(0xFFFFE000u);
+    return sfpi::as<sfpi::vFloat>(u);
+}
+
+inline void calculate_round_tf32() {
+#pragma GCC unroll 0
+    for (int d = 0; d < 8; d++) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::dst_reg[0] = round_tf32(x);
+        sfpi::dst_reg++;
+    }
+}
+
+// a whole 32x32 fp32 DEST tile
+inline void round_tf32_tile(uint32_t dst_index) {
+    _llk_math_eltwise_unary_sfpu_params_(calculate_round_tf32, dst_index, VectorMode::RC);
+}
+
 template <int ITERATIONS>
 inline void calculate_round_srcb() {
 #pragma GCC unroll 0

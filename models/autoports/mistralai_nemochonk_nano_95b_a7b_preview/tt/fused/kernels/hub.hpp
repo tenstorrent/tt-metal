@@ -270,12 +270,17 @@ FORCE_INLINE void compute(ArgCursor cc, Tracer& tr) {
         // compute-kernel inits do not reconfigure unpacker formats here (no sentinel): switch srcA/srcB from the
         // unpack-to-dest fp32 operands to the matmul operands explicitly, and back before the next copies
         reconfig_data_format(C::j, C::sq);
-        matmul_init(C::sq, C::j);
         for (uint32_t r = 0; r < C::RT; ++r) {
+            matmul_init(C::sq, C::j);  // per row tile: the rounding below changes math state
             tile_regs_acquire();
             for (uint32_t f = 0; f < C::F; ++f) {
                 matmul_tiles(C::sq, C::j, r * C::F + f, 0, 0);
             }
+            // the partial feeds the totals matmul, which unpacks TF32: round (truncation biased the norm)
+            MATH(({
+                ncf_sfpu::hub_sfpu_init();
+                ncf_sfpu::round_tf32_tile(0);
+            }));
             tile_regs_commit();
             tile_regs_wait();
             pack_reconfig_data_format(C::part);

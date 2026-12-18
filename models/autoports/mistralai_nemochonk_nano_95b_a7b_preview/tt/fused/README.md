@@ -14,6 +14,10 @@ buffers persistent: the programs run inside ttnn trace capture.
 | `hub.py`, `kernels/hub.hpp`, `kernels/sfpu_hub.h`, `kernels/hub_role.cpp` | HUB: wide residual (read+RMSNorm, write), persistent fp32 streams |
 | `ccl.py`, `kernels/ccl.hpp`, `kernels/ccl_role.cpp` | CCL: line all-gather of partial sums over the fabric (reduced by the hub) |
 | `dense_ffn.py` | the dense-FFN sublayer program (first complete block) |
+| `gdp_block.py` | the GDP mixer sublayer program (hub -> projection streamers -> GDP role (tt/gdp/role.py) -> relay -> wo streamers -> CCL -> hub) and its core layout search |
+| `lm_head.py`, `embed.py` | final readout+norm + LM head (bf16 logits [32, V/TP] per chip in DRAM); token embedding into the residual |
+| `resident.py` | model-lifetime grid-wide L1 landings (`Landings`): the same address on every core, for multicasts over cores whose CB ids are all taken |
+| `kernels/custom_mm_hifi2.h` | custom_mm at HiFi2 (the stock one is LoFi only) |
 | `kernels/fused_common.hpp` | `ArgCursor`, `Tracer`, `Dest`, address/semaphore encodings (shared by all stages) |
 | `kernels/send.hpp`, `kernels/feeder_role.cpp` | test feeder/sink roles |
 | `kernels_layout.py` | constants shared with the kernels (keep in sync) |
@@ -104,8 +108,11 @@ Persistent state (`ResidualState`, created once per mesh before trace capture): 
 cores; `z[parity]` fp32 `[chip][rt][f]` landings of the four chips' partial updates; one global semaphore per parity.
 Consecutive sublayer programs alternate parity (races between chips otherwise).
 
-Hub per-core args: NCRISC `zsem, zcount, parts_sem, gamma_addr, nbanks, gamma_page0`; BRISC the parts Dest, then the
-activation Dests. TRISC common args: alpha[3], beta[3], c[3] (fp32 bits: retention, 2 sigmoid(write), sigmoid(read)),
+The stats constants J and P are resident (`ResidualState.consts`). Hub per-core args: NCRISC `zsem, zcount,
+parts_sem, gamma_addr, nbanks, gamma_page0`; BRISC `H` parts Dests (unicasts to every hub core's parts slot h), then
+the activation Dests. The activation goes through a relay core (`Hub.act_via_relay`): every hub core unicasts its
+slice into the relay's copy of the landing, the relay multicasts the whole landing once. H multicasts to a large
+rectangle serialise at ~1.5-4 us each (B=16, H=12: ~50 us for the parts and ~50 us for the activation before). TRISC common args: alpha[3], beta[3], c[3] (fp32 bits: retention, 2 sigmoid(write), sigmoid(read)),
 1/D, eps.
 
 ## All-reduce
@@ -135,3 +142,18 @@ streamer reader 0x1xx, writer 0x2xx (job), hub 0x1x/0x2x/0x3x, CCL 0x5x.
 detached worktree of HEAD (`$SNAP`), so the tree can be edited while the job waits for the device: the JIT compiles
 kernels from the files on disk at run time, and an edit made while a job is queued changes what it runs.
 `KERNEL_DIR` is absolute (from `__file__`) for this reason.
+
+## Measured (card lane, TP=2, trace replay; floor = weight bytes per chip / 512 GB/s)
+
+| program | B | us | floor us | ratio | accuracy |
+|---|---|---|---|---|---|
+| streamer w1+w2 (20 MB/chip) | 1 / 16 | 42.6 / 49.5 | 39.2 | 1.09 / 1.26 | gain 1.00001 / 1.00006 (HiFi2) |
+| dense FFN sublayer (40 MB/chip at TP=2) | 1 / 16 | 86.1 / 114.6 | 78.3 | 1.10 / 1.46 | update PCC 0.99999, gain 1.0008-1.0014 (hub rsqrt bias, fixed by a Newton step) |
+| GDP mixer sublayer (16.4 MB/chip) | 1 / 16 (upc 2) | 71.9 / 187 | 32.0 | 2.24 / 5.8 | update PCC 0.999998+, gain 1.0000 +- 1e-4 over 3 steps |
+| LM head (65536 vocab/chip, bfp8) | 1 | 456.7 | 418 | 1.09 | PCC 0.999996, gain 1.0004 |
+| LM head (4096 vocab/chip) | 16 | 42.3 | 26.1 | 1.62 | |
+
+Gaps: the GDP mixer is serial (hub ~7 us, projection, GDP role ~17 us at B=1 / ~90 us at B=16, wo, CCL + write
+~5 us); at B=16 the projection outputs reach the GDP cores as ~1000 small multicasts. Per-sublayer programs leave the
+DRAM idle during the hub, GDP and tail phases: the fix is one program per block (mixer + FFN) with the streamers'
+rings deep enough to keep loading the next job's weights through those phases.
