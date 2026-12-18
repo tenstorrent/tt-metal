@@ -139,17 +139,25 @@ class Gemma4Prefill:
             packer_l1_acc=False,
         )
         self.grid = dev.compute_with_storage_grid_size()
-        self.q_chunk = int(os.environ.get("GEMMA4_PREFILL_QCHUNK", "128"))
-        self.k_chunk = int(os.environ.get("GEMMA4_PREFILL_KCHUNK", "128"))
+        # SDPA chunk sizes per layer kind (q x k), fixed (resumed == fresh prefill). Sweep (prefill_sdpa_sweep.py):
+        # sliding 256x256 beats 128x128; full (head dim 512) fits L1 only at q128.
+        self.sdpa_chunks = {
+            False: tuple(int(v) for v in os.environ.get("GEMMA4_PREFILL_SL_CHUNKS", "256x256").split("x")),
+            True: tuple(int(v) for v in os.environ.get("GEMMA4_PREFILL_FA_CHUNKS", "128x128").split("x")),
+        }
+        self.sdpa_exp_approx = os.environ.get("GEMMA4_PREFILL_EXP_APPROX", "0") == "1"
         # segment start alignment: SDPA needs chunk_start % q_chunk == chunk_start % k_chunk == 0
-        self.align = max(ALIGN, self.q_chunk, self.k_chunk)
-        assert self.align % self.q_chunk == 0 and self.align % self.k_chunk == 0
-        self.sdpa_prog = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=self.grid,
-            q_chunk_size=self.q_chunk,
-            k_chunk_size=self.k_chunk,
-            exp_approx_mode=False,
-        )
+        self.align = max([ALIGN] + [c for qk in self.sdpa_chunks.values() for c in qk])
+        assert all(self.align % c == 0 for qk in self.sdpa_chunks.values() for c in qk)
+        self.sdpa_prog = {
+            full: ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=self.grid,
+                q_chunk_size=qk[0],
+                k_chunk_size=qk[1],
+                exp_approx_mode=self.sdpa_exp_approx,
+            )
+            for full, qk in self.sdpa_chunks.items()
+        }
         # Small per-layer vectors (norm weights) as ROW_MAJOR [1, 1, n/32, 32] bf16.
         self.vec = []
         for L in self.w.layers:
@@ -180,7 +188,36 @@ class Gemma4Prefill:
         if self.timer is not None:
             self.timer(name)
 
+    def _mm_program(self, M, K, N):
+        """Explicit 2D-mcast config where the sweep (scripts/probe/prefill_mm_sweep.py) beat the auto config:
+        K=3840 x N=15360 (gate, up) at M=4096: 2.49 ms vs 2.85 ms auto (FPU util 0.64 vs 0.56)."""
+        if os.environ.get("GEMMA4_PREFILL_MM_AUTO") == "1" or M < 1024 or (K, N) != (3840, 15360):
+            return None
+        gx, gy = 11, 10
+        if self.grid.x < gx or self.grid.y < gy:
+            return None
+        pm = -(-M // TILE // gy)
+        pn = -(-N // TILE // gx)
+        return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=(gx, gy),
+            in0_block_w=8,
+            out_subblock_h=1,
+            out_subblock_w=4,
+            out_block_h=pm,
+            out_block_w=4,
+            per_core_M=pm,
+            per_core_N=pn,
+            transpose_mcast=False,
+            fused_activation=None,
+            fuse_batch=False,
+        )
+
     def _mm(self, a, b, dtype=ttnn.bfloat16):
+        pc = self._mm_program(a.shape[-2], a.shape[-1], b.shape[-1])
+        if pc is not None:
+            return ttnn.matmul(
+                a, b, memory_config=DRAM, dtype=dtype, compute_kernel_config=self.mm_cfg, program_config=pc
+            )
         return ttnn.matmul(
             a,
             b,
@@ -409,7 +446,7 @@ class Gemma4Prefill:
                 seg.c0,
                 scale=1.0,
                 sliding_window_size=None if full else cfg.window,
-                program_config=self.sdpa_prog,
+                program_config=self.sdpa_prog[full],
                 compute_kernel_config=self.sdpa_cfg,
                 memory_config=DRAM,
             )
