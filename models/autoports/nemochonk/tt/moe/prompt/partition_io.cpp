@@ -18,11 +18,15 @@ constexpr uint32_t capacity = get_compile_time_arg_val(1);
 constexpr uint32_t rows = get_compile_time_arg_val(2);
 constexpr uint32_t lead = MOE_AHEAD;
 #ifdef MOE_PAYLOAD
+// CB16 shares the projection tiles in CB27. W1 outputs use the whole
+// buffer. After projection W2 keeps one immutable column above its ring.
 constexpr uint32_t ring = 196608 / (4 * MOE_GROUP * 64), readers = 96 / k;
+constexpr uint32_t latent_ring = 65536 / (3 * MOE_GROUP * 64);
+static_assert(65536 + rows * 64 <= 196608);
 #else
-constexpr uint32_t ring = 2 * lead, readers = 3;
+constexpr uint32_t ring = 2 * lead, readers = 3, latent_ring = ring;
 #endif
-static_assert(lead < ring);
+static_assert(lead < ring && lead < latent_ring);
 constexpr uint32_t bytes = MOE_GROUP * 64, stride = (MOE_GROUP + 17) / 16 * 16;
 constexpr uint32_t row_offset(uint32_t i) { return i / 16 * 1024 + (i % 16) * 32; }
 auto count(uint32_t bank) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + bank * 16); }
@@ -84,7 +88,11 @@ void kernel_main() {
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, groups);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, groups);
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, groups);
+#ifdef MOE_PAYLOAD
+    const uint32_t column = tiles + 65536;
+#else
     const uint32_t column = k == 32 ? get_write_ptr(23) : 0;
+#endif
     auto publish = [&]() {
         for (uint32_t c = 0; c < 8; ++c) {
             noc_semaphore_inc(remote(get_arg_val<uint32_t>(4 + c), get_write_ptr(24) + 16 * bank), 1);
@@ -97,7 +105,7 @@ void kernel_main() {
         const uint32_t n = (NEMO_TIMING_MASK & 16) && g >= ring ? 0 : entry[1];
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t row = entry[2 + i] / 10;
-            const uint32_t dst = tiles + (g % ring) * 3 * bytes + row_offset(i);
+            const uint32_t dst = tiles + (g % latent_ring) * 3 * bytes + row_offset(i);
             for (uint32_t j = 0; j < 3; ++j) {
 #ifdef MOE_PAYLOAD
                 auto src = remote(get_arg_val<uint32_t>(12 + j), column + 64 * row);
@@ -162,7 +170,7 @@ void kernel_main() {
         cb_reserve_back(0, k);
         constexpr uint32_t cols = k / 8;
         uint32_t dst = get_write_ptr(0);
-        uint32_t base = tiles + (g % ring) * cols * bytes;
+        uint32_t base = tiles + (g % (k == 24 ? latent_ring : ring)) * cols * bytes;
         for (uint32_t j = 0; j < 8; ++j) {
             uint32_t c = (j + bank) % 8;
             noc_semaphore_wait_min(count(c), g + 1);

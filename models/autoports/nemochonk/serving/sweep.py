@@ -198,6 +198,7 @@ def run(base, args, stats, ids):
             info = dict(
                 users=users,
                 context=args.context,
+                stats_offset=offset,
                 kv_tokens=args.kv_tokens,
                 capacity=args.users,
                 length=length,

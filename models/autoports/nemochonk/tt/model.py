@@ -71,7 +71,19 @@ class Model:
         if self.boundary is not None:
             b = self.boundary
             # All buckets use one CQ. The leader's sharded pages also back B1.
-            self.exchange._buffers.update({(0, 3): b.x, (1, 3): b.update, (2, 3): b.partial})
+            # DSA and GDP use 3 and 5 projection pages respectively. B1
+            # occupies the first row of the same flat tiles as batched decode.
+            b.mixed = flat(mesh, b.capacity)
+            self.exchange._buffers.update(
+                {
+                    (0, 3): b.x,
+                    (1, 3): b.update,
+                    (2, 3): b.partial,
+                    (3, 3): b.projection,
+                    (3, 5): b.projection,
+                    (4, 1): b.mixed,
+                }
+            )
             shortcut_pages = 6 if MoE.correction else 3
             values = [
                 b.x,
@@ -95,7 +107,7 @@ class Model:
                 if self.boundary is not None
                 else [flat(mesh, 9, dtype=ttnn.float32) for _ in range(3)]
             )
-            self.single_io = flat(mesh, 9)
+            self.single_io = self.boundary.endpoint if self.boundary is not None else flat(mesh, 9)
         else:
             self.residuals = [flat(mesh, 9) for _ in range(3)]
         ttnn.synchronize_device(mesh)

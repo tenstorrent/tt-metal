@@ -14,10 +14,10 @@ from .. import ranges
 from .grouped import Pipeline, expert_parts, kernel, placement, raw
 
 
-def buffers(grid, k, partition=False):
+def buffers(grid, k, partition=False, l1=False):
     return [
         cb(grid, [i], n, ttnn.float32 if i == 28 and k == 24 else BF16)
-        for i, n in ((25, 32), (26, 96), (27, 192), (28, 4 if k == 0 else 2))
+        for i, n in ((25, 16 if l1 else 32), (26, 96), (27, 192), (28, 4 if k == 0 else 2))
         if (not k or i != 27) and not (partition and i == 26)
     ]
 
@@ -195,7 +195,7 @@ class Prompt:
         l = self.layer
         ks, cbs, _, _ = expert_parts(l, self.rows, v["selected"], v["latent"], v["products"], self)
         for grid, k in [(self.up, 24), (self.down, 32)]:
-            cbs.extend(buffers(ranges(grid), k, Pipeline.partition and self.rows > 512))
+            cbs.extend(buffers(ranges(grid), k, Pipeline.partition and self.rows > 512, self.l1))
         for f in (self.shared_kernels, self.wide_kernels):
             extra, buf = f()
             ks.extend(extra)

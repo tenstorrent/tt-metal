@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Two rows of tiles fit as one full K panel. Retain both destinations
-// over all 96 input tiles, including the boundaries between weight reads.
+// Retain FP32 destinations over all 96 input tiles, including the
+// boundaries between weight reads and any changes of activation buffer.
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
@@ -13,7 +13,13 @@ void kernel_main() {
     constexpr uint32_t up = get_compile_time_arg_val(2), down = get_compile_time_arg_val(3);
     constexpr uint32_t chunk = get_compile_time_arg_val(6);
     constexpr uint32_t m = NEMO_GDP_K_BLOCK;
+#ifdef NEMO_CACHE_X
+    static_assert(m == 4 && chunk == 12 && get_compile_time_arg_val(5) == 1);
+    constexpr uint32_t kt = chunk;
+#else
     static_assert(m == 2 && chunk == 12);
+    constexpr uint32_t kt = 96;
+#endif
     const uint32_t rows = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup<SrcOrder::Reverse>(2, 1, 16);
 #ifdef NEMO_PROTECT_V
@@ -22,16 +28,31 @@ void kernel_main() {
     constexpr uint32_t w = 1;
 #endif
     reconfig_data_format<SrcOrder::Reverse>(2, w);
-    matmul_block_init<true>(2, w, 0, 1, m, 96);
+    matmul_block_init<true>(2, w, 0, 1, m, kt);
     pack_untilize_dest_init<1, up>(16);
     for (uint32_t start = 0; start < rows; start += 32 * m) {
+#ifndef NEMO_CACHE_X
         cb_wait_front(2, m * 96);
+#endif
         cb_reserve_back(16, m * up);
         for (uint32_t c = 0; c < up; ++c) {
             tile_regs_acquire();
             for (uint32_t k = 0; k < 96; k += chunk) {
                 cb_wait_front(w, chunk);
-                matmul_block_k<true>(2, w, k, 0, 0, 0, 1, m, 96, chunk, 1);
+#ifdef NEMO_CACHE_X
+                const uint32_t block = k / chunk;
+                const uint32_t input = block == 0 ? 52 : block < 4 ? 18 : 2;
+                const uint32_t offset = input == 18 ? (block - 1) * m * chunk : 0;
+                if (c == 0 || input == 2) {
+                    cb_wait_front(input, offset + m * chunk);
+                }
+                matmul_block_k<true>(input, w, offset, 0, 0, 0, 1, m, kt, chunk, 1);
+                if (input == 2) {
+                    cb_pop_front(input, m * chunk);
+                }
+#else
+                matmul_block_k<true>(2, w, k, 0, 0, 0, 1, m, kt, chunk, 1);
+#endif
                 cb_pop_front(w, chunk);
             }
             tile_regs_commit();
@@ -40,7 +61,12 @@ void kernel_main() {
             tile_regs_release();
         }
         cb_push_back(16, m * up);
+#ifdef NEMO_CACHE_X
+        cb_pop_front(52, m * chunk);
+        cb_pop_front(18, 3 * m * chunk);
+#else
         cb_pop_front(2, m * 96);
+#endif
     }
     pack_untilize_uninit(16);
     if constexpr (get_compile_time_arg_val(5) == 2) {

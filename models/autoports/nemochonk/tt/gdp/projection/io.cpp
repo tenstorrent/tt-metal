@@ -100,6 +100,32 @@ void kernel_main() {
 #endif
 #ifdef NEMO_GDP_K_BLOCK
             {
+#ifdef NEMO_CACHE_X
+                // The local CB52 pointer is also the remote address of
+                // every helper's X ring. Its full-panel push wraps to base.
+                constexpr uint32_t slices = 16;
+                const auto cache_base = get_write_ptr(52);
+                for (uint32_t col = 0; col < up; ++col) {
+                    for (uint32_t block = col ? 4 : 0; block < 8; ++block) {
+                        const uint32_t cb = block == 0 ? 52 : block < 4 ? 18 : 2;
+                        cb_reserve_back(cb, 3 * slices);
+                        const auto dst = get_write_ptr(cb);
+                        for (uint32_t r = 0; r < slices; ++r) {
+                            const uint32_t i = (index + r) % slices;
+                            const uint32_t page = start / 32 + i / 4;
+                            if (page * 32 >= rows) {
+                                continue;
+                            }
+                            const uint32_t helper = (block * 4 + i % 4 + page * 8) % 32;
+                            const uint32_t xy = get_arg_val<uint32_t>(7 + helper);
+                            auto addr = get_noc_addr(xy >> 16, xy & 65535, cache_base + (page % 16) * 6144);
+                            noc_async_read(addr, dst + i * 6144, 6144);
+                        }
+                        noc_async_read_barrier();
+                        cb_push_back(cb, 3 * slices);
+                    }
+                }
+#else
 #ifdef NEMO_ORDERED_K
                 cb_reserve_back(2, 192);
 #endif
@@ -133,6 +159,7 @@ void kernel_main() {
 #ifdef NEMO_ORDERED_K
                 noc_async_read_barrier();
                 cb_push_back(2, 192);
+#endif
 #endif
             }
 #else

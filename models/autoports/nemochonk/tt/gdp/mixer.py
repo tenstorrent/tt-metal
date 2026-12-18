@@ -162,12 +162,24 @@ class ProjectionPair:
         ordered = blocked and bool(self.mode & 131072)
         if ordered:
             assert self.mode & 1024
-        block_m = 2 if ordered or self.mode & 32768 else 4
+        dedicated = ordered and not pair.bfp8 and stop == 1
+        cached = dedicated and rows >= 512 and bool(self.mode & 262144)
+        block_m = 4 if cached else 2 if ordered or self.mode & 32768 else 4
         if helper_outputs:
             assert blocked and first == 1 and stop == 2 and len(helper_outputs) == 32
             # The reader and compute kernel already serve the normalization
             # and TP reduction. Use the helper's spare writer for down I/O.
             cbs = [cb(grid, [i], n, BF16) for i, n in [(15, 24), (17, 6), (19, 36)]]
+        elif dedicated:
+            # The helper cores own all of the down-projection storage.
+            cbs = [
+                cb(grid, [1], 4 * chunk, BF16),
+                cb(grid, [2], 2 * block_m * chunk if cached else 2 * 96, BF16),
+                cb(grid, [16], block_m * pair.cols, BF16),
+            ]
+            if cached:
+                # First 12 K tiles of the 48-tile cache use local CB52.
+                cbs.append(cb(grid, [18], 3 * block_m * chunk, BF16))
         elif blocked:
             assert pair.cols == 5 and down == 3 and k == 12
             wt_type = ttnn.bfloat8_b if pair.bfp8 else BF16
@@ -284,6 +296,7 @@ class ProjectionPair:
                 + ([("NEMO_L1_GATE", "1")] if local_gate else [])
                 + ([("NEMO_L1_X", "1")] if helpers else [])
                 + ([("NEMO_ORDERED_K", "1")] if ordered else [])
+                + ([("NEMO_CACHE_X", "1")] if cached else [])
                 + ([("NEMO_GDP_K_BLOCK", str(block_m))] if blocked else [])
                 + ([("NEMO_HELPER_DOWN", "1")] if helper_outputs else [])
                 + ([("NEMO_PACK_STRIPES", "1")] if blocked and self.mode & 1024 else [])

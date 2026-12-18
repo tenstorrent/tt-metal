@@ -170,6 +170,8 @@ class NemoChonkForCausalLM:
                 reused=prefix.reused - before[0], saved=prefix.saved - before[1], skipped=prefix.skipped - before[2]
             )
         self._record(start, step="prefill", starts=starts, ends=ends, final=final, **counts)
+        if self.stats and any(a // 65536 < b // 65536 for a, b in zip(starts, ends)):
+            print("Long prefill progress", ends, flush=True)
         return logits
 
     def decode_forward(

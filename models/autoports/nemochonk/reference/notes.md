@@ -69,3 +69,21 @@ Run `python gdp_sensitivity.py` to measure one projection group at a time with f
 The V projection produces 54% of the squared update error on its own. Reducing one shared exponent step wherever it decreased weight L2 error reduced V weight error by ~0.5%, so the clipping idea was dropped. The first mixed test preserved six groups of 160 columns per device, at worker indices 3,8,13,18,23,28, reducing CPU-estimated mean KL to .00086245, p95 .00320457 and raising top-1 to 98.96%. This took 136.45 s. Preserving two more groups imposes no extra traffic on the busiest DRAM banks. Run `python precision.py --protect-v` for the corresponding eight-worker version.
 
 The eight-worker run took 134.24 s. CPU-estimated mean KL .00071707, p95 .00182194 and top-1 98.76% over 482 tokens. Relative to input-only BFP8_B, mean and p95 decreased 33% and 44%. A synthetic ordinal test restored the original 160-column slices exactly for all 128 chip/bank/worker assignments.
+
+### Local BF16 rounding costs in GDP, 05:42–05:56 UTC
+
+Run `python gdp_rounding.py` after generating the short fp32 layers. The script starts each of 32 GDP layers from its fp32 input and computes the relative L2 error of the update, isolating each BF16 rounding operation. The baseline update reproduces the corresponding fp32 golden within 2e-6 relative error on every layer. An independent repeat exactly reproduced all printed per-layer metrics in 96.55 s with two CPU threads. Estimated 0.20 h, elapsed 0.23 h including other work.
+
+| Rounded values | RMS of layer-relative errors |
+|---|---:|
+| Input | .000981 |
+| Q and K | .001182 |
+| V | .001470 |
+| Beta and decay | .000341 |
+| Gate | .001721 |
+| All input projections | .002575 |
+| Gated activation | .001821 |
+| Four local output projections | .001828 |
+| All sites | .003773 |
+
+After writing these perturbed updates into fp32 residuals, the contribution was .001214 RMS. The largest contributions were layers 0 (.00249), 34 (.00223), 32 (.00208), 70 (.00190) and 29 (.00186). Separately rounding the clean residual to BF16 gave .001659 RMS. This sensitivity test does not estimate whole-model KL or the error from device reciprocal, recurrence or sparse selection.

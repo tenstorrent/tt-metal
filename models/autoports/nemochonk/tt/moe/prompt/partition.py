@@ -25,7 +25,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     size = (capacity + 1) * 32 * ((m + 17) // 16)
     page = m * 64
     lead = Pipeline.ahead
-    assert 2 <= lead <= 16
+    assert 2 <= lead <= 16 and (not full or lead < 65536 // (3 * page))
     common = stream._BankStreamOp.__new__(stream._BankStreamOp)
     common.cores = workers
     cb = common._cb
@@ -70,7 +70,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         common.cores = active = ranges(cores)
         cbs.append(cb(0, BF16, page, 2 * k, tiny=True, rows=m))
         if k == 32:
-            cbs.extend([raw(active, 23, rows * (64 if full else 192)), cb(17, BF16, page, 6, tiny=True, rows=m)])
+            if not full:
+                cbs.append(raw(active, 23, rows * 192))
+            cbs.append(cb(17, BF16, page, 6, tiny=True, rows=m))
         rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         endpoints = coords(mesh, [c for i, c in enumerate(peers) if not full or k == 24 or i % 4 < 3])
         sources = coords(mesh, down)
