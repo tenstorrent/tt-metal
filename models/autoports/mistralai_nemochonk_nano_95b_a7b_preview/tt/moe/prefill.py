@@ -214,7 +214,8 @@ def build_expert_program(w: MoEWeights, x_g, y_g, per_core, cores):
 
 def run_experts(w: MoEWeights, x_g, plan: Plan):
     mesh = w.mesh
-    y_g = ttnn.empty([1, 1, plan.npad, L.LATENT], ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+    y_g = ttnn.empty([1, 1, plan.npad, L.LATENT], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                     memory_config=ttnn.DRAM_MEMORY_CONFIG)
     cores = expert_cores(mesh)
     per_core, _ = assign(plan.entries, len(cores))
     prog = build_expert_program(w, x_g, y_g, per_core, cores)
@@ -308,7 +309,7 @@ def _cbd(crs, idx, dt, page, n, tile=None):
 
 
 def _rm(mesh, shape, dtype):
-    return ttnn.empty(shape, dtype, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+    return ttnn.empty(shape, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
 def router_layout(T, n_cores):
@@ -316,6 +317,12 @@ def router_layout(T, n_cores):
     rpc = math.ceil(n_tr / n_cores)
     n_rc = math.ceil(n_tr / rpc)
     return rpc, n_rc
+
+
+def _cc_u2d(u2d):
+    cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    cc.unpack_to_dest_mode = u2d
+    return cc
 
 
 def router_program(logits, bias_t, route_t, bcnt, blist, T, cores, G):
@@ -345,8 +352,7 @@ def router_program(logits, bias_t, route_t, bcnt, blist, T, cores, G):
                               config=ttnn.ReaderConfigDescriptor()),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_router_compute.cpp"), core_ranges=crs,
                               compile_time_args=[CB_L, CB_B, CB_P, CB_K], runtime_args=cr,
-                              config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4,
-                                                                  fp32_dest_acc_en=True, unpack_to_dest_mode=u2d)),
+                              config=_cc_u2d(u2d)),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_router_writer.cpp"), core_ranges=crs,
                               compile_time_args=[CB_P, CB_K, CB_O, capr, G] + _tacc(route_t) + _tacc(bcnt)
                               + _tacc(blist), runtime_args=wr, config=ttnn.WriterConfigDescriptor()),
