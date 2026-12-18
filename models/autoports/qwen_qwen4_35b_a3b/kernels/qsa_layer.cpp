@@ -1143,7 +1143,9 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         // (exact: every key of the top TOPK is >= T0 whenever at least TOPK keys were collected; else all valid keys
         // are collected). Same selected set {key >= T} as the radix. r49/r50: the 11-bit histogram pass alone took
         // 209 us for 8192 keys (dependent L1 read-modify-writes), the radix 407 us.
-        const bool lsel = QSA_LSEL && c.G == 1 && !gsel;
+        // r51 (bit-identical to the radix): B=32 32K 1704 -> 1439 us (select 414 -> 160 us incl. the test's debug
+        // score dump), B=24 16K 1228 -> 1133; at nb <= 2048 (B=32 4K) no gain over the radix, which stays there.
+        const bool lsel = QSA_LSEL && c.G == 1 && !gsel && c.nown * 16 > 2048;
         if (lsel) {
             const uint32_t* const kp = reinterpret_cast<const uint32_t*>(keys);
             const uint32_t nkeys = c.nown * 16;
