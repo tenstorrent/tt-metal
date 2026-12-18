@@ -2,6 +2,7 @@
 """Check one batched shortcut MoE including per-row routing and synchronized replay."""
 
 import argparse
+from itertools import product
 from pathlib import Path
 
 import torch
@@ -51,6 +52,7 @@ def main():
     p.add_argument("--depth", nargs="+", type=int, default=[4])
     p.add_argument("--pipeline", nargs="+", type=int, choices=[0, 1], default=[0])
     p.add_argument("--precise", action="store_true", default=MoE.precise)
+    p.add_argument("--reuse", nargs="+", type=int, default=[0])
     a = p.parse_args()
     MoE.precise = a.precise
     torch.set_num_threads(4)
@@ -72,15 +74,17 @@ def main():
                 args = (old, res, b.residuals[1], batch)
                 baseline = {}
                 for depth in a.depth:
-                    for pipeline in a.pipeline:
-                        print("depth", depth, "pipeline", pipeline, flush=True)
-                        op, view = bind_moe(model, b, 0, *args, depth=depth, pipeline=pipeline, profile=a.profile)
+                    for pipeline, reuse in product(a.pipeline, a.reuse):
+                        print("depth", depth, "pipeline", pipeline, "reuse", reuse, flush=True)
+                        op, view = bind_moe(
+                            model, b, 0, *args, depth=depth, pipeline=pipeline, profile=a.profile, reuse=reuse
+                        )
                         op()
                         for rank, t in enumerate(ttnn.get_device_tensors(view["output"])):
                             actual = ttnn.to_torch(t).clone()
                             assert torch.equal(actual, baseline.setdefault(rank, actual))
                         assert validate(batch, view, gold, pos[:batch], bias)
-                        other, _ = bind_moe(model, b, 1, *args, depth=depth, pipeline=pipeline)
+                        other, _ = bind_moe(model, b, 1, *args, depth=depth, pipeline=pipeline, reuse=reuse)
                         us = traced_us(mesh, lambda: (op(), other()), group=2) / 2
                         print(f"layer {index} B{batch} {us:.3f} us depth={depth} pipeline={pipeline}")
                         assert validate(batch, view, gold, pos[:batch], bias)

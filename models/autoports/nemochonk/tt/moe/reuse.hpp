@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+// One worker owns a single output stripe. Store the current stripe directly
+// in an unused slot, and let UNPACK use an index from a small credit FIFO.
+// The DMA and matmul orders are identical to the no-reuse stream.
+template <uint32_t kt, uint32_t n>
+void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, Timeline<28, role>& tape) {
+    constexpr uint32_t span = 10 * batch, ahead = 3;
+    constexpr uint32_t slots = (routed ? 17 : 13) - ahead;
+    constexpr uint32_t bytes = kt * 1088;
+    const uint32_t base = get_write_ptr(3);
+    // Low 8 bits of the directory hold the current slot plus one. Use
+    // high bits for the backwards scan so every slot starts empty.
+    auto dir = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(9));
+    auto gap = dir + 512;
+    for (uint32_t e = 0; e < 512; ++e) {
+        dir[e] = 0;
+    }
+    for (uint32_t i = span; i != 0; --i) {
+        uint32_t pos = i - 1;
+        uint32_t id = ids[(pos / 10) * 32 + pos % 10];
+        uint32_t next = dir[id] >> 8;
+        gap[pos] = next ? next - i : 9999;
+        dir[id] = i << 8;
+    }
+    uint32_t free_slots[slots];
+    uint32_t pending[ahead] = {};
+    for (uint32_t j = 0; j < slots; ++j) {
+        free_slots[j] = j + 1;
+    }
+    uint32_t available = slots;
+    for (uint32_t u = 0; u < batch; ++u) {
+        for (uint32_t e = 0; e < 10; ++e) {
+            const uint32_t i = u * 10 + e;
+            const uint32_t credit = i % ahead;
+            const uint32_t id = ids[u * 32 + e];
+            // Reaching this point guarantees route i-ahead was fully
+            // unpacked, so a retired cache entry may now be reused.
+            cb_reserve_back(8, 1);
+            if (pending[credit]) {
+                free_slots[available++] = pending[credit];
+                pending[credit] = 0;
+            }
+            const bool keep = gap[i] <= NEMO_REUSE;
+            const uint32_t tag = dir[id] & 255;
+            uint32_t index;
+            if (tag) {
+                index = tag - 1;
+                if (!keep) {
+                    pending[credit] = tag;
+                    dir[id] = 0;
+                }
+            } else {
+                if (keep && available) {
+                    uint32_t alloc = free_slots[--available];
+                    dir[id] = alloc;
+                    index = alloc - 1;
+                } else {
+                    index = slots + credit;
+                }
+                uint64_t src = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(5 + batch + id / 64));
+                src += (n * (id % 64) + r) * bytes;
+                uint32_t dst = base + index * bytes;
+                for (uint32_t j = 0; j < bytes; j += 4352) {
+                    noc_async_read_one_packet(src + j, dst + j, 4352);
+                }
+                noc_async_read_barrier();
+            }
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(8)) = index * kt;
+            asm volatile("fence" ::: "memory");
+            cb_push_back(8, 1);
+        }
+        tape.mark(3 + u / 2);
+    }
+}

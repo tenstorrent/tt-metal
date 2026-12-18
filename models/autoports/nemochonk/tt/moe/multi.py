@@ -33,7 +33,7 @@ class Group:
         self.cores = ranges([w[0] for w in workers])
         self.peers = coords(mesh, [w[0] for w in workers])
 
-    def fragment(self, layer, b, rows, routers, storage, depth, pipeline):
+    def fragment(self, layer, b, rows, routers, storage, depth, pipeline, reuse):
         role = self.role
         n = len(routers)
         shortcut, scores, selected, latent, acts = storage
@@ -72,6 +72,7 @@ class Group:
                 kernel_source=str(HERE / ("multi_" + name + ".cpp")),
                 core_ranges=self.cores,
                 compile_time_args=[role, rows, n],
+                defines=[("NEMO_REUSE", str(reuse))] if reuse and role != SHARED else [],
                 runtime_args=values,
                 config=config,
             )
@@ -107,6 +108,9 @@ class Group:
                 ]
             )
         else:
+            if reuse:
+                depth = 17 if up else 13
+                cbs.extend([cb(8, ttnn.uint32, 32, 3), cb(9, ttnn.uint32, 32, 84)])
             cbs.extend(
                 [
                     vec(2, rows * 24 if up else (640 if pipeline else 320)),
@@ -176,7 +180,7 @@ class Routes:
         return cbs, [read, mix]
 
 
-def bind_moe(layer, b, site, old, res, out, batch, *, depth=4, pipeline=False, profile=False):
+def bind_moe(layer, b, site, old, res, out, batch, *, depth=4, pipeline=False, profile=False, reuse=0):
     assignments, routers = placement(b, min(batch, 4))
     groups = [Group(layer.mesh, i, cores) for i, cores in enumerate(assignments)]
     shared, gate, down, up = groups
@@ -194,7 +198,7 @@ def bind_moe(layer, b, site, old, res, out, batch, *, depth=4, pipeline=False, p
 
         add(router.fragment(layer, b, batch, old, storage, down.peers + gate.peers + up.peers))
         for group in groups:
-            add(group.fragment(layer, b, batch, router.peers, storage, depth, pipeline))
+            add(group.fragment(layer, b, batch, router.peers, storage, depth, pipeline, reuse))
         if profile or pipeline:
             defines = [("NEMO_MOE_PIPELINE", str(int(pipeline)))]
             if profile:
@@ -213,7 +217,7 @@ def bind_moe(layer, b, site, old, res, out, batch, *, depth=4, pipeline=False, p
                 if kernel.kernel_source in {
                     str(HERE / name) for name in ("multi_route.cpp", "multi_weight.cpp", "multi_traffic.cpp")
                 }:
-                    kernel.defines = defines
+                    kernel.defines = [*kernel.defines, *defines]
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, involved, 0) for i in range(1, 8)]
         return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 

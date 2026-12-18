@@ -29,11 +29,24 @@ void activate() {
 
 template <uint32_t x, uint32_t w, uint32_t kt>
 void dot() {
+#if NEMO_REUSE
+    cb_wait_front(8, 1);
+    uint32_t offset = 0;
+    UNPACK(({
+        const uint32_t ptr = get_local_cb_interface(8).fifo_rd_ptr << 4;
+        offset = *reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(ptr);
+    }));
+    for (uint32_t k = 0; k < kt; ++k) {
+        matmul_tiles(x, w, k, offset + k, 0);
+    }
+    cb_pop_front(8, 1);
+#else
     cb_wait_front(w, kt);
     for (uint32_t k = 0; k < kt; ++k) {
         matmul_tiles(x, w, k, k, 0);
     }
     cb_pop_front(w, kt);
+#endif
 }
 
 template <uint32_t out>

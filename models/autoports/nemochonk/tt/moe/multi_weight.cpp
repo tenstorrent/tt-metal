@@ -2,6 +2,9 @@
 #include "api/dataflow/dataflow_api.h"
 #include "timeline.hpp"
 #include "multi.hpp"
+#if NEMO_REUSE
+#include "reuse.hpp"
+#endif
 
 template <uint32_t cb, uint32_t tiles, uint32_t bytes>
 void pull(uint64_t src) {
@@ -50,6 +53,9 @@ void kernel_main() {
         noc_async_read_barrier();
         invalidate_l1_cache();
         auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf);
+#if NEMO_REUSE
+        cache_columns<kt, n>(bank, r, ids, tape);
+#else
         for (uint32_t u = 0; u < batch; ++u) {
             for (uint32_t e = 0; e < 10; ++e) {
                 uint32_t id = ids[u * 32 + e];
@@ -58,6 +64,7 @@ void kernel_main() {
             }
             tape.mark(3 + u / 2);
         }
+#endif
     }
     tape.mark(15);
     auto target_xy = get_arg_val<uint32_t>(5);
