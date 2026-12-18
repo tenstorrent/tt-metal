@@ -109,51 +109,31 @@ bool out_native(const MemoryConfig& mc, uint32_t Mt, uint32_t out_Nt, uint32_t t
     return shards_ok(mc, Mt, out_Nt, th);
 }
 
-// the activation string / key of matmul() -> the unary op ttnn::add applies after a bias (act(x W + b), as ttnn.linear)
+// the activation string / key of matmul() -> the unary op ttnn::add applies after a bias (act(x W + b), as ttnn.linear).
+// NAT6 (F7): parsed by hw::act_key (the kernels' own parser: strings and KEY:op:p0:p1:p2 alike), so every activation the
+// kernels fuse has its post-add form (selu / softplus included: binary_ng runs them as post-activations through the
+// unary op's SFPU kernels). Called before any device work: a refusal never follows a launched matmul.
 operations::unary::EltwiseUnaryWithParam unary_of(const std::string& act) {
     using operations::unary::UnaryOpType;
     using U = operations::unary::EltwiseUnaryWithParam;
-    auto bits = [](int64_t v) {
-        const uint32_t u = static_cast<uint32_t>(v);
+    auto bits = [](uint32_t u) {
         float f;
         std::memcpy(&f, &u, sizeof f);
         return f;
     };
-    std::string op = act;
-    std::vector<int64_t> p;
-    if (act.rfind("KEY:", 0) == 0) {  // KEY:op:p0:p1:p2 (the Python layer's form of a parameterised activation)
-        std::vector<std::string> parts;
-        size_t at = 4;
-        while (at <= act.size()) {
-            const auto c = act.find(':', at);
-            parts.push_back(act.substr(at, c == std::string::npos ? std::string::npos : c - at));
-            if (c == std::string::npos) {
-                break;
-            }
-            at = c + 1;
-        }
-        op = parts.at(0);
-        for (size_t i = 1; i < parts.size(); ++i) {
-            p.push_back(std::stoll(parts[i]));
-        }
-        for (auto& ch : op) {
-            ch = static_cast<char>(std::tolower(ch));
-        }
-    }
-    auto P = [&](size_t i) { return i < p.size() ? p[i] : int64_t(0); };
-    if (op == "relu") return U(UnaryOpType::RELU);
-    if (op == "silu") return U(UnaryOpType::SILU);
-    if (op == "gelu") return U(UnaryOpType::GELU, static_cast<float>(P(0)));
-    if (op == "gelu_approx") return U(UnaryOpType::GELU, 1.0f);
-    if (op == "gelu_tanh") return U(UnaryOpType::GELU_TANH);
-    if (op == "tanh") return U(UnaryOpType::TANH, static_cast<float>(P(0)));
-    if (op == "sigmoid") return U(UnaryOpType::SIGMOID, static_cast<float>(P(0)), static_cast<float>(P(1)));
-    if (op == "sigmoid_approx") return U(UnaryOpType::SIGMOID, 0.0f, 1.0f);
-    if (op == "relu6") return U(UnaryOpType::RELU6);
-    if (op == "hardsigmoid") return U(UnaryOpType::HARDSIGMOID);
-    if (op == "hardtanh") {
-        return p.empty() ? U(UnaryOpType::HARDTANH, -1.0f, 1.0f) : U(UnaryOpType::HARDTANH, bits(P(0)), bits(P(1)));
-    }
+    const auto k = prim::hw::act_key(act);  // (throws std::invalid_argument for an unknown activation)
+    const std::string& op = k->op;
+    if (op == "RELU") return U(UnaryOpType::RELU);
+    if (op == "SILU") return U(UnaryOpType::SILU);
+    if (op == "GELU") return U(UnaryOpType::GELU, static_cast<float>(k->p0));
+    if (op == "GELU_TANH") return U(UnaryOpType::GELU_TANH);
+    if (op == "TANH") return U(UnaryOpType::TANH, static_cast<float>(k->p0));
+    if (op == "SIGMOID") return U(UnaryOpType::SIGMOID, static_cast<float>(k->p0), static_cast<float>(k->p1));
+    if (op == "RELU6") return U(UnaryOpType::RELU6);
+    if (op == "HARDSIGMOID") return U(UnaryOpType::HARDSIGMOID);
+    if (op == "HARDTANH") return U(UnaryOpType::HARDTANH, bits(k->p0), bits(k->p1));
+    if (op == "SELU") return U(UnaryOpType::SELU, bits(k->p0), bits(k->p1));          // NAT6: (scale, alpha)
+    if (op == "SOFTPLUS") return U(UnaryOpType::SOFTPLUS, bits(k->p0), bits(k->p1));  // NAT6: (beta, threshold)
     refuse("activation " + act + " cannot follow a bias");
 }
 
@@ -268,6 +248,12 @@ Tensor io_impl(
     const bool pair = activation.has_value() && prim::hw::is_pair(prim::hw::act_key(activation));
     if (bias.has_value() && pair) {
         refuse("a bias with activation='swiglu' is not supported (the bias would have to precede the pair's fold)");
+    }
+    // NAT6 (F7): the activation a bias added after the call carries (act(x W + b)), resolved before any device work, so
+    // a call is refused before its matmul runs, never after (it leaked the result before)
+    std::vector<operations::unary::EltwiseUnaryWithParam> post_acts;
+    if (bias.has_value() && activation.has_value()) {
+        post_acts.push_back(unary_of(*activation));
     }
     if (coff.has_value() && (transpose_a || sharded(a_in.memory_config()) || a_in.layout() != Layout::TILE)) {
         // NAT5: as tt-metal's validate_matmul_in0_column_window (an interleaved TILE input, no transpose_a)
@@ -491,7 +477,9 @@ Tensor io_impl(
             refuse(std::string("output_tensor dtype must be a float type, got ") + dt_name(output->dtype()));
         }
         const auto ot = output->tensor_spec().tile();
-        out_inplace = !bias.has_value() && output->layout() == Layout::TILE && output->dtype() == core_dt &&
+        // NAT6 (R12a): with a bias the kernels fuse (bias_try: every plan family fuses a row bias) the call writes in
+        // place too; a bias added after (not fusable) is added into output_tensor in place (below)
+        out_inplace = (!bias.has_value() || bias_try) && output->layout() == Layout::TILE && output->dtype() == core_dt &&
                       ot.get_height() == th && ot.get_width() == 32 && mc_native && out_dt == output->dtype();
     }
     const bool post0 = !dt_native || !mc_native || (output.has_value() && !out_inplace);
@@ -550,6 +538,11 @@ Tensor io_impl(
         for (auto& t : temps) {
             t.deallocate(true);
         }
+        if (bias_after) {  // NAT6 (R12a): a plan that did not fuse the bias: added into output_tensor in place
+            ttnn::add(*output, *bias, std::nullopt, output->memory_config(), *output, post_acts);
+            io.push_back(std::string("bias: added after the matmul into output_tensor (add") +
+                         (post_acts.empty() ? ")" : " with the activation)"));
+        }
         set_last_io(*layout, io);
         return *output;
     }
@@ -567,10 +560,7 @@ Tensor io_impl(
         return y;
     }
     if (bias_after) {
-        std::vector<operations::unary::EltwiseUnaryWithParam> acts;
-        if (activation.has_value()) {
-            acts.push_back(unary_of(*activation));
-        }
+        const auto& acts = post_acts;
         // (a sharded result the plan wrote without its bias: the add on an interleaved copy, then back)
         const bool y_sh = sharded(y.memory_config());
         Tensor yi = y_sh ? ttnn::to_memory_config(y, interleaved(y.memory_config().buffer_type())) : y;

@@ -874,6 +874,10 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         out_mm = output_tensor if trail is None else None
         if trail is not None:
             py_io.append(f"activation {trail} after the call by ttnn.unary_chain (not fused, as ttnn.linear)")
+        untilize = output_tensor is None and bool(getattr(program_config, "untilize_out", False))
+        if untilize:  # NAT6 (P3): recorded and logged as every other route
+            py_io.append("out: program_config.untilize_out -> row-major by ttnn.to_layout (tt-metal's 1D untilize_out "
+                         "is wrong on BH, PCC 0.07)")
         w._py_last = w0._py_last = {"io": py_io} if py_io else None
         if py_io:
             _log_io(py_io)
@@ -892,7 +896,7 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
             _note_raw(t_raw, w)  # (NAT5: the weight that ran: a numerics copy has its own plans and last call)
     if output_tensor is not None:
         return output_tensor
-    if getattr(program_config, "untilize_out", False):  # tt-metal's 1D config with a row-major output
+    if untilize:  # tt-metal's 1D config with a row-major output (NAT6 P3: in last_info()["io"], logged)
         r = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(y)
         return r
