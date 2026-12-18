@@ -163,10 +163,7 @@ def _project(x, fn_T, norm_eps, ckc, tp_sum=None, tp_factor=1):
     """
     mixes_un = ttnn.matmul(x, fn_T, compute_kernel_config=ckc)
     ss = ttnn.sum(ttnn.multiply(x, x), dim=-1, keepdim=True)
-    return _normalize_projection(mixes_un, ss, x.shape[-1] * tp_factor, norm_eps, tp_sum)
-
-
-def _normalize_projection(mixes_un, ss, width, norm_eps, tp_sum):
+    width = x.shape[-1] * tp_factor
     if tp_sum is not None:
         mixes_un, ss = tp_sum(mixes_un), tp_sum(ss)
     ms = ttnn.multiply(ss, 1.0 / width)
@@ -297,8 +294,15 @@ class TtMHCWrap(LightweightModule):
         sums = ttnn.sum(parts, dim=1, keepdim=True, compute_kernel_config=self.ckc)
         # Only column zero holds the sum of squares. Exclude padding before broadcasting.
         ss = ttnn.reshape(sums, ttnn.Shape([1, 1, tokens, 1]), ttnn.Shape([1, 1, padded, W]))
-        tp_sum = self._tp_sum if self.tp_factor > 1 else None
-        mixes = _normalize_projection(raw, ss, width * self.tp_factor, self.norm_eps, tp_sum)
+        if self.tp_factor > 1:
+            raw, ss = self._tp_sum(raw), self._tp_sum(ss)
+        # Compute rsqrt(mean(x^2) + eps) on the broadcast operand in the final multiply.
+        inv_rms = [
+            ttnn.UnaryWithParam(ttnn.UnaryOpType.MUL_UNARY_SFPU, 1.0 / (width * self.tp_factor)),
+            ttnn.UnaryWithParam(ttnn.UnaryOpType.ADD_UNARY_SFPU, self.norm_eps),
+            ttnn.UnaryWithParam(ttnn.UnaryOpType.RSQRT),
+        ]
+        mixes = ttnn.multiply(raw, ss, input_tensor_b_activations=inv_rms)
         return self._split_sinkhorn(mixes)
 
     def _split_sinkhorn(self, mixes):
