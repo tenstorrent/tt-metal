@@ -21,7 +21,7 @@ def validate_grid(mesh, root):
 
     coords, cores = workers(72)
     physical = [mesh.worker_core_from_logical_core(c) for c in coords]
-    print("mesh mapping", [(c.x, c.y) for c in physical])
+
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([72, 32, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
@@ -36,11 +36,15 @@ def validate_grid(mesh, root):
     desc = ttnn.ProgramDescriptor(kernels=[probe], cbs=[buffer(cores, 0, ttnn.uint32, 1)], semaphores=[])
     ttnn.generic_op([out, out], desc)
     dm = torch.stack([ttnn.to_torch(t).long()[:, 0, :4] for t in ttnn.get_device_tensors(out)])
-    print("kernel mapping NoC0,NoC1", dm[0].tolist())
+    print("NoC0/1 X", dm[0, :9, 0].tolist(), "Y", dm[0, ::9, 1].tolist())
     assert torch.equal(dm, dm[0].expand_as(dm))
     origin = dm[0, 0]
+    assert torch.equal(dm[:, :, :2], dm[:, :, 2:])
+    assert torch.equal(dm[0, :, :2], torch.tensor([(c.x, c.y) for c in physical]))
     for i, observed in enumerate(dm[0]):
-        assert tuple(observed[:2]) == (origin[0] + i % 9, origin[1] + i // 9)
+        # Verify the full extent of each multicast rectangle, including the gap between them.
+        left = origin[0] + (2 if i % 9 >= 7 else 0)
+        assert tuple(observed[:2]) == (left + i % 9, origin[1] + i // 9)
 
 
 def program(tensors, rows):

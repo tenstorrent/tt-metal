@@ -60,7 +60,13 @@ inline void route(Words scores, Words record) {
 }
 
 template <bool Profile = false>
-inline void writer(uint32_t worker, uint32_t rows, uint32_t x0, uint32_t y0) {
+inline void writer(uint32_t worker, uint32_t rows) {
+    // QB2 worker columns 7 and 8 are translated past the two non-worker
+    // columns. Keep both the send and receive sides within the two
+    // rectangles checked on each mesh rank by validate_grid.
+    auto column = [](uint32_t i) { return i % 9 + (i % 9 >= 7 ? 2 : 0); };
+    const uint32_t x0 = my_x[0] - column(worker);
+    const uint32_t y0 = my_y[0] - worker / 9;
     const Noc noc;
     Semaphore<> stripe_count(5), epoch(6), arrivals(7);
     DataflowBuffer scratch(42), scores(44), scales(45), source(46), gathered(47);
@@ -75,13 +81,13 @@ inline void writer(uint32_t worker, uint32_t rows, uint32_t x0, uint32_t y0) {
     };
     mark(0);
 
-    const uint32_t sx = noc.get_noc_id() ? x0 + 8 : x0;
-    const uint32_t sy = noc.get_noc_id() ? y0 + 7 : y0;
-    const uint32_t ex = noc.get_noc_id() ? x0 : x0 + 8;
-    const uint32_t ey = noc.get_noc_id() ? y0 : y0 + 7;
+    constexpr bool reverse = noc_index != 0;
+    const uint32_t sy = reverse ? y0 + 7 : y0;
+    const uint32_t ey = reverse ? y0 : y0 + 7;
     auto release = [&](uint32_t value) {
         epoch.set(value);
-        epoch.set_multicast<NocOptions::MCAST_INCL_SRC>(noc, sx, sy, ex, ey, 72);
+        epoch.set_multicast<NocOptions::MCAST_INCL_SRC>(noc, reverse ? x0 + 6 : x0, sy, reverse ? x0 : x0 + 6, ey, 56);
+        epoch.set_multicast(noc, reverse ? x0 + 10 : x0 + 9, sy, reverse ? x0 + 9 : x0 + 10, ey, 16);
         noc.async_write_barrier();
     };
     auto barrier = [&](uint32_t count, uint32_t value) {
@@ -114,14 +120,14 @@ inline void writer(uint32_t worker, uint32_t rows, uint32_t x0, uint32_t y0) {
                         UnicastEndpoint{},
                         64,
                         {.offset_bytes = src},
-                        {.noc_x = x0 + row % 9, .noc_y = y0 + row / 9, .addr = dst});
+                        {.noc_x = x0 + column(row), .noc_y = y0 + row / 9, .addr = dst});
                 }
             }
         }
         noc.async_write_barrier();
         scores.pop_front(2);
         for (uint32_t row = 0; row < rows; ++row) {
-            stripe_count.up(noc, x0 + row % 9, y0 + row / 9, 1);
+            stripe_count.up(noc, x0 + column(row), y0 + row / 9, 1);
         }
     }
     if (worker < rows) {
@@ -171,13 +177,21 @@ inline void writer(uint32_t worker, uint32_t rows, uint32_t x0, uint32_t y0) {
             }
         }
         const uint32_t bytes = 1024 + count * 128;
-        noc.async_write_multicast(
-            scratch,
-            MulticastEndpoint{},
-            bytes,
-            71,
-            {.offset_bytes = 4096},
-            {.noc_x_start = sx, .noc_y_start = sy, .noc_x_end = ex, .noc_y_end = ey, .addr = base + 4096});
+        auto broadcast = [&](uint32_t left, uint32_t right, uint32_t peers) {
+            noc.async_write_multicast(
+                scratch,
+                MulticastEndpoint{},
+                bytes,
+                peers,
+                {.offset_bytes = 4096},
+                {.noc_x_start = reverse ? right : left,
+                 .noc_y_start = sy,
+                 .noc_x_end = reverse ? left : right,
+                 .noc_y_end = ey,
+                 .addr = base + 4096});
+        };
+        broadcast(x0, x0 + 6, 55);
+        broadcast(x0 + 9, x0 + 10, 16);
         noc.async_write_barrier();
         release(2);
     } else {
@@ -214,7 +228,7 @@ inline void writer(uint32_t worker, uint32_t rows, uint32_t x0, uint32_t y0) {
                 UnicastEndpoint{},
                 gathered,
                 2048,
-                {.noc_x = x0 + peer % 9, .noc_y = y0 + peer / 9, .addr = source.get_read_ptr()},
+                {.noc_x = x0 + column(peer), .noc_y = y0 + peer / 9, .addr = source.get_read_ptr()},
                 {.offset_bytes = peer * 2048});
         }
         noc.async_read_barrier();
