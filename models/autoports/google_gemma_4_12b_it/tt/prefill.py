@@ -422,13 +422,13 @@ class PrefillModel:
             ft[0, : seg.numel()] = seg
             ctx.fill_table[g] = self._rep_int(ft)
             if g == 5:
-                wg = self.max_pos // GLOBAL_BLOCK
+                wg = self.max_pos // GLOBAL_BLOCK  # multiple of 8 (max_pos is a multiple of 24576)
                 st = torch.zeros(1, wg, dtype=torch.int32)
                 st[0, : min(wg, row.numel())] = row[:wg]
                 ctx.sdpa_table[g] = (self._rep_int(st), self._rep_int(torch.tensor([a])))
             else:
                 shift = max(0, a - win)  # keys below a-1023 are never attended: re-base the table
-                ws = (win + self.chunk) // SLIDING_BLOCK + 2
+                ws = -(-((win + self.chunk) // SLIDING_BLOCK + 2) // 8) * 8  # SDPA: table rows of 32 B multiples
                 st = torch.zeros(1, ws, dtype=torch.int32)
                 seg = row[shift // SLIDING_BLOCK : shift // SLIDING_BLOCK + ws]
                 st[0, : seg.numel()] = seg
