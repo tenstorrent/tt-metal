@@ -104,6 +104,9 @@ constexpr double L_PAGE_DRAM = 0.43, L_PAGE_L1 = 0.37, C_PG_L1 = 34.0, C1_BCLK =
 // replaces REQ_A_NS 5 ns, MEAS_dm s2A's affine intercept, FITTED). Used by the il strip shape always, and by the strip
 // shape only under AMM_DEBUG=CMO=0 (else the door model, in1_door_us; DESIGN §2.32 CMO-3 round 4).
 constexpr double CH_PG_GBPS = 54.5, L_RD_IN1 = 0.32, C_REQ1_ALONE = 52.8, CH0_GBPS = 65.6;
+// NAT15: the il reader's issue per tile request (cost1d's IL_ISS: measured, HRV / DRM in-place reads), the 2D in1 chain
+// of a weight in 32x16 tiles (blk_at)
+constexpr double IL_ISS_REQ = 40.5;
 // H_WRONG 27 hops: the path reservation of a multicast from the wrong corner of the 17 x 12 torus (16 + 11).
 // Measured: MEAS_dm s3 (705-714 cycles / 16 KB), N1 probe P6 (wrong corner 27 hops, priced within 1 %); DESIGN §2.4,
 // §2.18 (Multicast).
@@ -1687,6 +1690,7 @@ struct BlkPre {
     double bias_rdc = -1, bias_mcc = 0, bias_nrd = 1;  // PLN2 (PLN-2): the bias read's issue and multicast (cycles)
     int64_t ovb = 0, ovr = 0;
     bool resp = false;
+    bool il16 = false;  // NAT15: a weight in 32x16 tiles read tile by tile (the il reader's per-request issue)
     std::shared_ptr<const In1Pre> in1;  // P7: the per-thread In1Pre (in1_pre_shared), not a fresh one per configuration
     In1Shape shp{};
 };
@@ -1792,6 +1796,7 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     // PRV-2 / PRV-3: the die's physical columns (cfg.out_px, set on every candidate with a known die; else the
     // default die's, noc::Die's east-anchor rule)
     static const std::vector<int> px_default = noc::Die().phys_x;
+    p.il16 = cfg.il && cfg.tw != 32 && cfg.l1b == 0;
     p.in1 = in1_pre_shared(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr, cfg.l1shc,
                            cfg.out_perm, tr, cfg.out_px.empty() ? &px_default : &cfg.out_px);
     if (!p.in1->generic) {
@@ -1945,7 +1950,12 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
         const double tb_ = p.tb_c / fk;
         in0_gbps = std::min(agg, double(n0s * nby) * B0 / (tb_ * 1e3));
     }
-    const double req1 = in1_req_us(f, in0_gbps, atb);
+    // NAT15 (DESIGN §2.75, K stamped): a 32x16 weight's in1 sender reads tile by tile, one request per 288-576 B page:
+    // its chain runs at the il reader's per-request issue (cost1d IL_ISS 40.5 cycles, measured HRV / DRM), not the
+    // strip request's C_REQ1_ALONE (52.8) plus an activation page's channel residual. Zone stamps (exabox 293403 QB2,
+    // M 256 K = N 2048 bf4 LoFi 2D, 192 pages of 320 B per sender per block): the block period 9186 cycles = 192 x 40.5
+    // + IL_ISS0 108 + the column multicast; priced before at 60-77 cycles a page
+    const double req1 = p.il16 ? C::IL_ISS_REQ / (f * 1e3) : in1_req_us(f, in0_gbps, atb);
     const In1Pre& q = *p.in1;
     b.r1 = R1Conc::of(q, f, req1, b.tr, true);  // W32B I1CONC (untransposed strips; full = In1Pre::eval)
     b.rd1 = b.r1.full;
@@ -3968,7 +3978,9 @@ struct LbGrid {
         }
         o.rd0 = q.B0 / (r0 * 1e3);
         o.mc0 = mcast_us(q.B0, nbx - 1, tr ? double(std::max<int64_t>(1, nbx - 1)) : C::H_WRONG, f);
-        o.r1 = R1Conc::of(*q.in1p, f, in1_req_us(f, 0.0, atb), tr, false);  // W32B I1CONC (full = In1Pre::eval)
+        // (NAT15: a 32x16 weight's tile requests at the il issue, as blk_at)
+        const double req1 = (g.il && g.tw != 32 && g.l1b == 0) ? C::IL_ISS_REQ / (f * 1e3) : in1_req_us(f, 0.0, atb);
+        o.r1 = R1Conc::of(*q.in1p, f, req1, tr, false);  // W32B I1CONC (full = In1Pre::eval)
         o.rd1 = o.r1.full;
         o.mc1 = tr ? mcast_us(q.B1, nby - 1, C::H_WRONG, f) : mcast_col_us(q.B1, nby - 1, f);
         return o;
