@@ -95,37 +95,63 @@ void kernel_main() {
             if (!pass) {
                 stamps.mark(13);
             }
-            auto destination = [=](uint32_t i) {
-#ifdef NEMO_ROTATE_STRIPES
-                return (slot + i) % peers;
-#else
-                return i;
-#endif
-            };
-            for (uint32_t g = 0; g < groups; ++g) {
-                uint32_t p = get_write_ptr(x) + (g * kt + slot * count) * rows * 64;
-                for (uint32_t i = 0; i < peers; ++i) {
-                    const uint32_t dest = destination(i);
-#ifdef NEMO_TILED_READOUT
-                    if (pass) {
-                        // Include a local copy into CB2 alongside peer writes.
-                        noc_async_write(get_write_ptr(57) + g * rows * 64, remote(first + dest, p), part * rows);
-                        continue;
+#ifdef NEMO_PAIRED_STRIPES
+            if (!pass) {
+                static_assert(users == 16 && peers == 32 && down == 3);
+                const uint32_t sem = get_semaphore(2);
+                auto arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem);
+                for (uint32_t n = 1; n < peers; n *= 2) {
+                    // Each worker owns n adjacent stripes in their final
+                    // positions. Exchange the whole interval with its peer.
+                    const uint32_t begin = (slot & ~(n - 1)) * down;
+                    const uint32_t peer = first + (slot ^ n);
+                    for (uint32_t g = 0; g < groups; ++g) {
+                        const uint32_t p = get_write_ptr(x) + (g * 96 + begin) * rows * 64;
+                        noc_async_write(p, remote(peer, p), n * down * rows * 64);
                     }
+                    noc_async_write_barrier();
+                    // Weights 17,8,4,2,1 sum to the usual 32 releases.
+                    // Later rounds arriving early cannot satisfy this wait.
+                    noc_semaphore_inc(remote(peer, sem), n == 1 ? 17 : 16 / n);
+                    noc_semaphore_wait_min(arrived, 33 - 16 / n);
+                }
+                noc_async_atomic_barrier();
+                stamps.mark(15);
+            } else
 #endif
-                    if (dest != slot) {
-                        noc_async_write(p, remote(first + dest, p), part * rows);
+            {
+                auto destination = [=](uint32_t i) {
+#ifdef NEMO_ROTATE_STRIPES
+                    return (slot + i) % peers;
+#else
+                    return i;
+#endif
+                };
+                for (uint32_t g = 0; g < groups; ++g) {
+                    uint32_t p = get_write_ptr(x) + (g * kt + slot * count) * rows * 64;
+                    for (uint32_t i = 0; i < peers; ++i) {
+                        const uint32_t dest = destination(i);
+#ifdef NEMO_TILED_READOUT
+                        if (pass) {
+                            // Include a local copy into CB2 alongside peer writes.
+                            noc_async_write(get_write_ptr(57) + g * rows * 64, remote(first + dest, p), part * rows);
+                            continue;
+                        }
+#endif
+                        if (dest != slot) {
+                            noc_async_write(p, remote(first + dest, p), part * rows);
+                        }
                     }
                 }
+                noc_async_write_barrier();
+                if (!pass) {
+                    stamps.mark(15);
+                }
+                for (uint32_t i = 0; i < peers; ++i) {
+                    noc_semaphore_inc(remote(first + destination(i), get_semaphore(2)), 1);
+                }
+                noc_async_atomic_barrier();
             }
-            noc_async_write_barrier();
-            if (!pass) {
-                stamps.mark(15);
-            }
-            for (uint32_t i = 0; i < peers; ++i) {
-                noc_semaphore_inc(remote(first + destination(i), get_semaphore(2)), 1);
-            }
-            noc_async_atomic_barrier();
         }
         auto complete = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
         noc_semaphore_wait_min(complete, peers + pass * dk);

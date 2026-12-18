@@ -12,12 +12,25 @@ void kernel_main() {
     const auto table = TensorAccessor(ta, get_arg_val<uint32_t>(2), TABLE_BYTES);
     const auto ik = TensorAccessor(ia, get_arg_val<uint32_t>(3), 256);
     const auto offset = get_arg_val<uint32_t>(4);
-    const auto first = get_arg_val<uint32_t>(5);
-    const auto last = get_arg_val<uint32_t>(6);
-    const auto a = noc_index == 0 ? first : last;
-    const auto b = noc_index == 0 ? last : first;
-    auto multicast = [a, b](uint32_t addr) {
-        return get_noc_multicast_addr(a >> 16, a & 65535, b >> 16, b & 65535, addr);
+    const auto packets = get_arg_val<uint32_t>(5);
+    auto send = [&](uint32_t src_addr, uint32_t dst_addr, bool signal) {
+        for (uint32_t j = 0; j < packets; ++j) {
+            const auto first = get_arg_val<uint32_t>(6 + 3 * j);
+            const auto last = get_arg_val<uint32_t>(7 + 3 * j);
+            const auto n = get_arg_val<uint32_t>(8 + 3 * j);
+            if (n == 1) {
+                noc_async_write(src_addr, get_noc_addr(first >> 16, first & 65535, dst_addr), signal ? 4 : PAIR_BYTES);
+                continue;
+            }
+            const auto a = noc_index == 0 ? first : last;
+            const auto b = noc_index == 0 ? last : first;
+            const auto dst = get_noc_multicast_addr(a >> 16, a & 65535, b >> 16, b & 65535, dst_addr);
+            if (signal) {
+                noc_semaphore_set_multicast(src_addr, dst, n);
+            } else {
+                noc_async_write_multicast(src_addr, dst, PAIR_BYTES, n);
+            }
+        }
     };
     const auto meta = get_write_ptr(INFO);
     noc_async_read(pos.get_noc_addr(0), meta, POS_BYTES);
@@ -57,10 +70,10 @@ void kernel_main() {
         if (pair >= PAIRS) {
             noc_semaphore_wait(words(get_semaphore(CREDIT + slot)), (pair / PAIRS) * READERS);
         }
-        noc_async_write_multicast(base, multicast(base + (slot + 1) * PAIR_BYTES), PAIR_BYTES, READERS);
+        send(base, base + (slot + 1) * PAIR_BYTES, false);
         noc_async_write_barrier();
         noc_semaphore_set(words(ready), pair + 1);
-        noc_semaphore_set_multicast(ready, multicast(ready), READERS);
+        send(ready, ready, true);
         noc_async_write_barrier();
     }
 }

@@ -10,6 +10,41 @@ from .. import cache
 KERNELS = Path(__file__).resolve().parent
 
 
+def _destinations(points):
+    """Cover exact physical NoC targets without crossing holes in the worker grid."""
+    pending = set(points)
+    assert len(pending) == 16
+    packets = []
+    while pending:
+        # Starting at the lower left, grow the largest complete rectangle.
+        x, y = min(pending)
+        xmax = x
+        while (xmax + 1, y) in pending:
+            xmax += 1
+        best = set()
+        v = y
+        while (x, v) in pending:
+            while any((u, v) not in pending for u in range(x, xmax + 1)):
+                xmax -= 1
+            block = {(a, b) for a in range(x, xmax + 1) for b in range(y, v + 1)}
+            if len(block) > len(best):
+                best = block
+            v += 1
+        assert best <= pending
+        hi, end = max(best)
+        packets.append(((x << 16) | y, (hi << 16) | end, len(best)))
+        pending.difference_update(best)
+    assert sum(n for _, _, n in packets) == 16
+    # Verify the encoded rectangles independently of the cover builder.
+    reached = set()
+    for lo, hi, n in packets:
+        rectangle = {(x, y) for x in range(lo >> 16, (hi >> 16) + 1) for y in range(lo & 65535, (hi & 65535) + 1)}
+        assert len(rectangle) == n and reached.isdisjoint(rectangle)
+        reached.update(rectangle)
+    assert reached == set(points)
+    return packets
+
+
 def bind(
     mesh,
     projected,
@@ -101,12 +136,24 @@ def bind(
         assert split_index and prefetch_index and lookahead and trim_merge and block_size % 32 == 0
         assert not (cache.TILED_INDEX or paired or burst or peer_index or tagged_index or probe)
         assert grid.x >= 11 and grid.y >= 10
-        # Six disjoint 16-way destinations. Group-major order keeps the
-        # original per-query reduction order and rank ownership.
-        rectangles = [[(x, y) for y in (2 * s, 2 * s + 1) for x in range(8)] for s in range(5)] + [
-            [(x, y) for y in range(8) for x in (8, 9)]
-        ]
-        workers = [ttnn.CoreCoord(*rect[g]) for g in range(16) for rect in rectangles]
+        # Each group shares a single loader and an acknowledgement
+        # counter per slot. Minimize sends across physical NoC gaps.
+        shape = [[(x, y) for y in (2 * s, 2 * s + 1) for x in range(8)] for s in range(5)]
+        shape.append([(x, y) for y in range(8) for x in (8, 9)])
+
+        def plan(transpose):
+            destinations = []
+            groups = []
+            for rect in shape:
+                members = [ttnn.CoreCoord(y, x) if transpose else ttnn.CoreCoord(x, y) for x, y in rect]
+                points = [(c.x, c.y) for c in map(mesh.worker_core_from_logical_core, members)]
+                groups.append(members)
+                destinations.append(_destinations(points))
+            cost = (max(map(len, destinations)), sum(map(len, destinations)))
+            return cost, groups, destinations
+
+        _, groups, destinations = min((plan(False), plan(True)), key=lambda layout: layout[0])
+        workers = [group[g] for g in range(16) for group in groups]
         loaders = [ttnn.CoreCoord(10, 2 * s) for s in range(5)] + [ttnn.CoreCoord(8, 8)]
         loader_cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in loaders])
         loader_xy = [(c.x << 16) | c.y for c in map(mesh.worker_core_from_logical_core, loaders)]
@@ -120,10 +167,6 @@ def bind(
     exchange = None
     staging = cores
     if multicast_index:
-        for shard in range(shards):
-            lo, hi = physical[shard], physical[n - shards + shard]
-            rectangle = {(x, y) for x in range(lo.x, hi.x + 1) for y in range(lo.y, hi.y + 1)}
-            assert rectangle == {(c.x, c.y) for c in physical[shard::shards]}
         staging = cores.merge(loader_cores)
     shared = staging
     if fabric:
@@ -424,8 +467,8 @@ def bind(
                     table.buffer_address(),
                     ik_cache.buffer_address(),
                     row_offset,
-                    peers[s],
-                    peers[n - shards + s],
+                    len(destinations[s]),
+                    *(v for packet in destinations[s] for v in packet),
                 ]
             kernels.append(kernel("multicast.cpp", loader_rt, ttnn.ReaderConfigDescriptor(), loader_cores))
         return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)

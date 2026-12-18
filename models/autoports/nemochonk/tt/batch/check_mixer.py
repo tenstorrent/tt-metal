@@ -173,7 +173,7 @@ def main():
     p.add_argument("--tile16", action="store_true")
     p.add_argument("--tiled-readout", action="store_true")
     p.add_argument("--rebalance", action="store_true")
-    p.add_argument("--gather", type=int, choices=range(4), nargs="+", default=[0])
+    p.add_argument("--gather", type=int, choices=range(8), nargs="+", default=[0])
     p.add_argument("--control", action="store_true")
     a = p.parse_args()
     GDP.head_waves = a.head_waves

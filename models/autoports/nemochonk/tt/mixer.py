@@ -48,6 +48,8 @@ class GDP:
     rebalance = False
     single_depth = None
     batch_rebalance = False
+    batch_gather = 0
+    tiled_readout = False
     bfp8_from = None
     protect_v = False
     early_gate = False

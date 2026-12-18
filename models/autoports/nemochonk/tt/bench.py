@@ -51,6 +51,10 @@ def run(mesh, args):
                 layer.stage.single_depth = args.single_depth
             if args.batch_rebalance:
                 layer.stage.batch_rebalance = True
+            if args.gdp_gather is not None:
+                layer.stage.batch_gather = args.gdp_gather
+            if args.tiled_readout:
+                layer.stage.tiled_readout = True
             if not args.compact:
                 layer.stage.early_gate = layer.stage.pipelined = False
     bfp8_gdp_columns = sum(
@@ -288,6 +292,8 @@ def main():
     )
     p.add_argument("--single-depth", type=int, choices=range(3, 16), help="B1 GDP weight buffer depth")
     p.add_argument("--batch-rebalance", action="store_true", help="Read GDP replica columns once at B2–16")
+    p.add_argument("--gdp-gather", type=int, choices=range(8), help="Batched GDP gather mode")
+    p.add_argument("--tiled-readout", action="store_true", help="Send B16 GDP readout directly to W2 workers")
     p.add_argument("--compare-routes", type=Path, help="Require identical expert IDs to a recorded batch run")
     p.add_argument("--trials", type=int, default=5)
     p.add_argument("--steps", type=int, default=8)
