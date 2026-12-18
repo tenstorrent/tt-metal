@@ -158,7 +158,7 @@ def check(
                 if fast:
 
                     def run():
-                        launch(inputs, weights, out, rows, low_x=residual, low_a="A" in mode, fast=True)
+                        launch(inputs, weights, out, rows, low_x=residual, low_a="A" in mode, fast=fast)
 
                     us = traced_us(mesh, run, repeats=8)
                     partials = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
@@ -225,6 +225,7 @@ def main():
     ap.add_argument("--exchanges", nargs="+", choices=["full", "compact", "columns"], default=["full"])
     ap.add_argument("--parallel", action="store_true")
     ap.add_argument("--fast", action="store_true")
+    ap.add_argument("--fast2", action="store_true")
     ap.add_argument("--pipeline", action="store_true")
     ap.add_argument("--paired", action="store_true")
     args = ap.parse_args()
@@ -253,7 +254,7 @@ def main():
                 args.sweep,
                 args.exchanges,
                 args.parallel,
-                args.fast,
+                2 if args.fast2 else args.fast,
                 args.pipeline,
                 args.paired,
             )

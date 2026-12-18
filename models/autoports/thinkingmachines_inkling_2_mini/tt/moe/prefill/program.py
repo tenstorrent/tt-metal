@@ -190,14 +190,16 @@ def program(
 
 
 def launch(x, weights, out, rows, *, exact=False, low_x=None, low_a=False, fast=False):
-    """Fast uses ordered accumulation, including when falling back to the base kernels."""
+    """Ordered accumulation for both fast modes. fast=2 enables additional prefill optimizations."""
     options = {}
     if fast and len(weights) == 5:
         if low_x is not None:
             options = dict(share=True, reuse="both")
         elif not low_a:
             options = dict(dual=True, spread=True, reuse="both", exchange="columns")
-    desc = program(x, weights, out, rows, exact=exact or fast, low_x=low_x, low_a=low_a, **options)
+        if fast == 2 and options:
+            options.update(exchange="columns", parallel=True, share=low_x is not None or rows >= 512)
+    desc = program(x, weights, out, rows, exact=exact or bool(fast), low_x=low_x, low_a=low_a, **options)
     extra = [] if low_x is None else [low_x]
     ttnn.generic_op([x, *weights, *extra, out], desc)
     return out
