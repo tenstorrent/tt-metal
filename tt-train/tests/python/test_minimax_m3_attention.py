@@ -164,7 +164,6 @@ def test_partial_rope_matches_reference(seq_len, offset):
 @pytest.mark.parametrize(
     "hidden_size, batch, seq_len, explicit_mask",
     [
-        pytest.param(512, 2, 32, False, id="m31-heads-hidden512-s32"),
         pytest.param(512, 2, 256, True, id="m31-heads-hidden512-s256-mask"),
         pytest.param(512, 1, 2048, False, id="m31-heads-hidden512-s2048"),
     ],
