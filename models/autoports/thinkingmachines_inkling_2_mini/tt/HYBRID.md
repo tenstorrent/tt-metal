@@ -69,3 +69,28 @@ The dual-layout comparison and replay fixture took about 0.05 h of the 0.13 h es
 At 8a0e8569d2f the check_hybrid job ran from 17:33:51 to 17:35:36 UTC on the TP4 mesh. The dual-cache fixture took 105.6 seconds. All 12 prefill comparisons were exact over 200,058 logits. The comparison included cuts at 127, 128, 129, 1,023, 1,024 and 1,025, and a suffix resumed at 2,048 produced the exact cold logits. Three resident token steps agreed through a table-only refresh. The two 16-row submissions with holes and reordered users, followed by one active user, all had exactly equal logits.
 
 Estimate 0.10 h to check memory and replay at 1,048,576 configured tokens with the static narrow plan. Use the tests.hybrid_size module via tools/job.py with INKLING_FILTER_PARALLEL=1. It requests 9,232 physical IDs, B16 capacity and a 512 MiB trace region, measures DRAM before and after loading weights, after allocating the cache, after eager warmup and after trace capture, then submits B16 using the last 96 physical IDs at position zero. This exercises the upper end of physical storage. It does not establish 1M-token numerical accuracy or long-prefill runtime.
+
+At 65826cbdb2a, tests.hybrid_size passed in 70.8 seconds (0.020 h on hardware, 0.22 h including queue). With a separate 512 MiB trace reservation the allocator exposed 33,641,860,096 DRAM bytes per chip. Weights occupied 13,851,131,904 bytes and cache plus narrow plans brought this to 27,913,910,784. Eager, captured and replayed each used 27,914,467,840, leaving 5,727,392,256 free with 715,924,032 contiguous bytes per bank. All 16 rows had finite logits using the last physical pages.
+
+## CPU scheduling costs
+
+The pinned default scheduler issues either prompt or decode rows per forward. They can interleave across forwards. On cached or resumed prompts the runner takes [num_computed, num_computed + scheduled) and clears the resident decode chain. The next decode reloads inputs. A stable resident step checks all six groups, including the local ones. A table-only refresh validates at the advanced device position. tests.host_tables asserts that a change confined to group 3 triggers refresh. Request reordering requires authoritative inputs and remapped sampling state.
+
+Use tests.host_tables --count 101 from the checkout with four Torch threads. This CPU-only test isolates the pinned runner's Python methods and uses a 32K shared prefix. Times below are medians in µs for packing the group tables, expanding to 48 visits and checking for changes. CPU allocation and host load affect the results. No device traffic is included.
+
+| Context capacity | Runner rows | One active | Four active | 16 active |
+| --- | --- | ---: | ---: | ---: |
+| 65,536 | 16 | 167 | 120 | 148 |
+| 65,536 | active | 264 | 279 | 146 |
+| 262,144 | 16 | 189 | 227 | 323 |
+| 262,144 | active | 1,613 | 3,029 | 319 |
+| 1,048,576 | 16 | 799 | 1,205 | 1,683 |
+| 1,048,576 | active | 3,490 | 5,881 | 1,617 |
+
+Keep the runner at 16 input rows while selecting device plan sizes internally. The full runner shape reuses six CPU tensors, 3 MiB total at 1M. A shorter runner shape creates 48 separately padded tensors, 24 MiB, via _block_tables_per_layer. In the full shape at 1M the additional host work to refresh six device tables, excluding copies to the device, was 357/278/1,285 µs at 1/4/16 active rows. Cloning the plugin's submitted table state took 46/29/30 µs.
+
+When host sampling is required, converting TP4 logits to the contiguous active vocabulary took 4.6/44/833 µs for 1/4/16 rows. Trimming the final shard before concatenating the four parts gave identical tensors in 21/32/192 µs. A one-row view remains cheaper. The runner's separate advanced indexing of all active rows cost another 34/144/550 µs. These are candidate optimizations for host logits. Steady device-sampled decode already avoids these copies. Estimate 0.10 h for this audit, elapsed about 0.08 h.
+
+## Full startup test
+
+Estimate 0.16 h plus queue to implement and run tests.hybrid_wide through tools/job.py with INKLING_FILTER_PARALLEL=1. It uses scaled direct weights and the S variant, seven dynamic widths from 32 to 2,048, the narrow prefill and five decode plans, and ten sampler traces. At 1M context capacity with the same static cache and trace reservation it checks DRAM and trace allocations. It then prefills 127 real input positions per user and compares async B4 and B8 outputs across a page-only refresh with three greedy host steps. The test defines its own offline generator configuration.

@@ -81,7 +81,7 @@ def run(mesh):
         model.release_persistent_capture()
 
 
-def main():
+def main(run=run):
     import ttnn
 
     logging.basicConfig(level=logging.INFO)

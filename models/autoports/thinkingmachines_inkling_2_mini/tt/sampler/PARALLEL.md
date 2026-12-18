@@ -25,3 +25,17 @@ Keep supports_device_penalties false. The pinned plugin's model_runner.py routes
 If the workload changes, first benchmark the host phase. A device version could keep one packed word per token and active row with the high bit for prompt membership and the low 31 bits for the generated count. Shard exactly like the logits for 16 × 50,016 × 4 = 3,201,024 bytes per chip. On initial decode and every transition, rebuild from the plugin's prompt_tokens and output_tokens in current active-slot order, stripping -1 padding. Include the first token sampled on the host after prefill. On resident steps update the count for each new sampled ID once on its owning rank. A page-only refresh leaves counts unchanged. A preemption, slot remap, batch change, host transition or resumed suffix requires an authoritative rebuild. Verify generated history lengths against the committed input before applying the optimization.
 
 For each vocabulary stripe, repetition applies to IDs seen in either history. Divide positive logits by the repetition factor and multiply negative ones. Then subtract frequency times generated count and finally presence for a nonzero generated count. Use FP32 in the same order as pinned vLLM. Leave neutral rows untouched. Apply before greedy comparison, top-k, top-p or the full-distribution Gumbel race. A separate preprocessing pass would read logits and counts and write logits for roughly 9.60 MB/chip at B16, at least 18.8 µs of DRAM per step at 512 GB/s. It would need a separate output or a guard against applying penalties twice on replay. Test mixed neutral rows, signed penalties, repeated prompt-only versus generated IDs, identical seeds, host/device transitions and long histories against the existing host sampler before considering a serving change.
+
+## Smaller batch validation
+
+At b245b224947 the repeated comparison with INKLING_FILTER_PARALLEL=1 passed in 25.3 seconds (0.21 h including the fix and queue). CPU comparisons, eager execution, traces, exact ties, padding, movement, mixed control values and unseeded requests passed. With 16 repeats the replay times in µs were as follows.
+
+| Active | Full | Filtered |
+| ---: | ---: | ---: |
+| 1 | 71.451 | 4,705.931 |
+| 2 | 76.578 | 4,776.213 |
+| 4 | 120.238 | 4,974.498 |
+| 8 | 252.141 | 4,092.315 |
+| 16 | 536.039 | 5,208.007 |
+
+Estimated 0.05 h for integration_probe --buckets 1 2 4 8 16. At b245b224947 it passed in 15.3 seconds (0.14 h with queue). The three delayed outputs, token feedback, page-only refresh, host transition and reseeding passed. Active counts 2, 3, 4, 5, 8, 9, 16, 7 and 1 selected the expected buckets with both k=0 and k=64. This check uses fixed logits.
