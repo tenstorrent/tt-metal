@@ -66,6 +66,8 @@ class DSA:
     half_index = False
     half_attention = False
     pull_rows = 1
+    publish_rows = 1
+    exit_workers = 32
     paired_up = False
     shared_strips = False
     down128 = False

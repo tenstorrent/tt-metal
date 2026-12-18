@@ -608,17 +608,32 @@ class ProjectionPair:
                     sync,
                     first=("qnorm", norm),
                 )
+                receivers = stage.exit_workers if fast_dsa and rows % 64 == 0 else 32
+                assert receivers in (32, 64)
                 exit = exchange.plan(
-                    weights, res, None, partial, update, out, rows, grid, blank, last=("down", self.workers)
+                    weights,
+                    res,
+                    None,
+                    partial,
+                    update,
+                    out,
+                    rows,
+                    grid,
+                    blank,
+                    last=("down", self.workers),
+                    workers=receivers,
                 )
                 entry.row_offset = exit.row_offset = row_offset
                 if shared:
                     strips = Strips(self, entry.helpers, norm)
                     sync.link("qnorm", norm, "up", strips.workers, 0)
                 if fast_dsa:
-                    assert len(entry.helpers) == len(exit.helpers) == 32
+                    assert len(entry.helpers) == 32 and len(exit.helpers) == receivers
                     entry.panels = exit.panels = exit.rowwise = True
+                    exit.dsa_exit64 = receivers == 64
                     exit.pull_rows = stage.pull_rows
+                    if rows % 64 == 0:
+                        exit.publish_rows = stage.publish_rows
                     sync.pipeline("entry", entry.helpers, "qnorm")
                     sync.pipeline("qnorm", norm, "up")
                     blank.pipeline("down", self.workers, "publish")

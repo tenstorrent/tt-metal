@@ -102,6 +102,8 @@ class Boundary:
         self.stateful_x = False
         self.wave128 = False
         self.pull_rows = 1
+        self.publish_rows = 1
+        self.dsa_exit64 = False
         self.extra_lag = 0
         self.entry_ahead = False
         assert self.entry or self.exit
@@ -182,6 +184,8 @@ class Boundary:
         if self.wave128:
             assert self.streaming and self.helper_down and self.lagged_output
             stream_flags.append(("NEMO_WAVE128", "1"))
+        if self.dsa_exit64:
+            assert n == 64 and self.exit and not self.entry and not self.streaming and self.panels
         panel_flags = [("NEMO_GDP_PANELS", "1")] if self.panels else []
         kernels = [
             ttnn.KernelDescriptor(
@@ -190,7 +194,9 @@ class Boundary:
                 compile_time_args=ct + ttnn.TensorAccessorArgs(self.io[0]).get_compile_time_args(),
                 runtime_args=rt,
                 defines=([("NEMO_TILED_X", "1")] if self.tiled is not None else [])
-                + panel_flags
+                # The entry path groups 32 workers into a 64-row panel.
+                # An exit-only receiver only needs the per-row counters.
+                + ([] if self.dsa_exit64 else panel_flags)
                 + stream_flags
                 + ([("NEMO_ROW_READY", "1")] if self.rowwise else [])
                 + ([("NEMO_GDP_K_BLOCK", "1")] if self.blocks else [])
@@ -254,6 +260,10 @@ class Boundary:
             # Keep two complete bursts on each sender without crossing a
             # 64-row panel boundary, including when two links split a panel.
             assert self.pull_rows in (1, 4, 8, 16)
+            if self.publish_rows != 1:
+                assert not self.entry and not self.streaming and self.rowwise and self.panels
+                assert self.publish_rows in (2, 4, 8) and rows % 64 == 0 and len(self.senders) == 2
+                assert self.pull_rows % self.publish_rows == 0
             cbs.append(cb(self.sender_grid, [15], max(12, 6 * self.pull_rows), BF16))
             sems.append(ttnn.SemaphoreDescriptor(id=5, core_ranges=self.reserved, initial_value=0))
             tensors.insert(0, self.partial)
@@ -306,7 +316,9 @@ class Boundary:
                         core_ranges=core_set([core]),
                         compile_time_args=[len(destinations), b.chunk, link, len(self.senders)],
                         runtime_args=args,
-                        defines=stream_flags + ([("NEMO_ROW_READY", "1")] if self.rowwise else []),
+                        defines=stream_flags
+                        + ([("NEMO_ROW_READY", "1")] if self.rowwise else [])
+                        + ([("NEMO_DSA_PUBLISH", str(self.publish_rows))] if self.publish_rows > 1 else []),
                         config=ttnn.WriterConfigDescriptor(),
                     )
                     Port(self.mesh, core)._add_sender(pos, descriptor, kernel, link)

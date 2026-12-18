@@ -30,6 +30,13 @@ void kernel_main() {
     auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sync);
     constexpr uint32_t link = get_compile_time_arg_val(2), links = get_compile_time_arg_val(3);
     const uint32_t base = get_write_ptr(4) + rank * payload_bytes;
+#ifdef NEMO_DSA_PUBLISH
+    // Consecutive rows on one link occupy contiguous slots in CB15.
+    // No batch crosses a 64-row panel, a heartbeat or the CB ring end.
+    constexpr uint32_t batch = NEMO_DSA_PUBLISH;
+    static_assert(links == 2 && 32 % batch == 0 && payload_pages == 3);
+    uint64_t local[batch];
+#endif
     for (uint32_t i = link; i < rows; i += links) {
         // Reusing peer static CBs requires every rank to have entered
         // this operation. Further heartbeats bound continuous multicast
@@ -88,8 +95,17 @@ void kernel_main() {
 #else
         uint32_t arrival = get_semaphore(5);
 #endif
+#ifdef NEMO_DSA_PUBLISH
+        const uint32_t row = (i / links) % batch;
+        if (!row) {
+            cb_wait_front(15, batch * payload_pages);
+        }
+        local[row] = get_noc_addr(x, y, arrival);
+        const uint32_t src = get_read_ptr(15) + row * payload_bytes;
+#else
         cb_wait_front(15, payload_pages);
         const uint32_t src = get_read_ptr(15);
+#endif
         noc_async_write(src, get_noc_addr(x, y, slot), payload_bytes);
         for (uint32_t offset = 0; offset < payload_bytes; offset += chunk) {
             uint32_t bytes = payload_bytes - offset < chunk ? payload_bytes - offset : chunk;
@@ -110,9 +126,19 @@ void kernel_main() {
             bwd.send_payload_without_header_non_blocking_from_address(src + offset, bytes);
             bwd.send_payload_flush_non_blocking_from_address((uint32_t)hdr[1], sizeof(PACKET_HEADER_TYPE));
         }
+#ifdef NEMO_DSA_PUBLISH
+        if (row + 1 == batch) {
+            noc_async_write_barrier();
+            for (uint32_t j = 0; j < batch; ++j) {
+                noc_semaphore_inc(local[j], 1);
+            }
+            cb_pop_front(15, batch * payload_pages);
+        }
+#else
         noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(x, y, arrival), 1);
         cb_pop_front(15, payload_pages);
+#endif
     }
     noc_async_atomic_barrier();
     fabric.close();

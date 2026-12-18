@@ -1874,3 +1874,30 @@ every active count through 1049600. Tiled and row-major score streams
 both matched 13768832 simulated scores against stable CPU ranking
 and the previous selector's exact emission order, including all
 ties, mixed signs, a concentrated 129th page and partial pages.
+
+### Group local completion of DSA output rows
+
+Estimate 0.18 h, implementation and host checks 0.04 h. With eight-row
+pulls, two links and 32 receivers, 1797605626 measured 368–381 µs per
+384-row output projection including fabric and residuals. The matrix
+floor at 24 workers is 12 × 32 × 96 × 64 / (24 × 1350) = 72.82 µs.
+Two senders each inject one local and two remote 6144-byte writes per
+assigned row. At 32 bytes/cycle this takes at least 81.92 µs. If each
+completion barrier exposes 350 cycles of latency then replacing two
+with one saves 24.9 µs per window, about 17 ms over eight 32K layers.
+
+The --dsa-publish-rows option uses groups of 2, 4 or 8 only on DSA
+exits with 64-row panels and two links. Each sender waits for a whole
+group in its existing CB15 and preserves fabric order. Its completion
+barrier precedes both the local notifications and the release of all
+source pages. The group divides the read burst, the two-burst ring
+and each 32-row heartbeat interval. No additional ring or CB alias
+is needed. --dsa-exit-workers 64 halves the per-worker depth in CB4.
+Every receiver and sender still allocate CB4 followed by CB53 with
+identical depth and addresses. A host simulation checked 165888 row
+transfers across both links, all four ranks and 64–512 rows, including
+ring wrap, local address, notification order and heartbeat spacing.
+
+GDP and MoE use the same sender but have separate stream credit and
+L1 reuse conditions. The DSA option intentionally excludes those
+windows. Keep the existing one-row sender for the diagnostic control.
