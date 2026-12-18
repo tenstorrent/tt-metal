@@ -60,7 +60,7 @@ class Gemma4Core:
     # decode scratch 0.3 GB.
     # KV cache dtype: bf16 by default (CPU bit-exact simulation: bfp8 K/V is the largest single source of KL spikes);
     # GEMMA4_KV_DTYPE=bfp8 for the compressed cache.
-    KV_DTYPE = ttnn.bfloat8_b if os.environ.get("GEMMA4_KV_DTYPE", "bfp8") == "bfp8" else ttnn.bfloat16
+    KV_DTYPE = ttnn.bfloat8_b if os.environ.get("GEMMA4_KV_DTYPE", "bf16") == "bfp8" else ttnn.bfloat16
     KV_TILE_BYTES = 1088 if KV_DTYPE == ttnn.bfloat8_b else 2048
     WEIGHT_DRAM_BYTES = int(40 * 238.1e6 + 8 * 256.9e6 + 1.0695e9 + 2.0133e9 + 0.537e9 + 0.3e9)
 
