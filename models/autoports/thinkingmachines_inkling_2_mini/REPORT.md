@@ -1,4 +1,4 @@
-Current item: verify fused WO with convolution on changing inputs and page tables | started 2026-12-18 20:48:29 UTC | next: instrument controller exchange costs during HTTP capture | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: split the row-distributed front end into controller, exchange, gather and projection costs | started 2026-12-18 20:50:03 UTC | next: measure projection issue on replicated activations | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1655,3 +1655,7 @@ At b98136ade14 the attention agent's fenced shared reads and resident scores pas
 04fbf8f5b00 (0.018 device h) measured 553 short tokens at 0.010517 mean KL, 0.036619 p95 and 97.11% top-1. Matched 436 tokens 0.004853 / 0.018393 / 98.39%. B1/B16 diagnostic 32K 13.7964/71.7847 ms. The long comparison is queued.
 
 353e91d77b3 stopped in the Python shape check after 11 s. The pinned Shape binding accepts integer indices only. Convert it to a tuple before checking the final two dimensions. Estimate 0.01 h to fix and rerun with coalesced completion.
+
+### Row-distribution timeline
+
+A controlled visit 18 front end with 2048 rows costs 6.82 ms. A plan that only overlaps gathering with projection can never save more than the smaller of the two. Add four-rank timestamps to partition the critical worker and identify any stalled transport before building it. Use 1350 ticks/µs and compute elapsed ticks modulo 2³². The last boundary at 1024 rows precedes the second launch. Retain exact agreement checks both before and after instrumentation. Estimate 0.035 h plus 0.018 device h.

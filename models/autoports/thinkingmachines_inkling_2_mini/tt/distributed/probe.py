@@ -33,7 +33,39 @@ BASE = (
 )
 
 
-def check(exchange, ckpt, visit, w, rows, mlp, variant):
+def timeline(counter, visit, rows, mlp):
+    """Split each 1024-row launch at the critical worker, in microseconds."""
+    branches = 3 if not mlp and (18 <= visit < 42 or VISITS[visit] % 6 == 5) else 1
+    devices = [ttnn.to_torch(t).long() for t in ttnn.get_device_tensors(counter)]
+    for start in range(0, rows, 1024):
+        offset = start // 1024 * 96
+        tasks = min(1024, rows - start) // 32 * branches
+        n = (tasks + 15) // 16
+        stamps = torch.cat([d[offset : offset + 96] for d in devices])
+        ticks = (stamps - stamps[:, 16:17]) % (1 << 32)
+        worker = int(ticks[:, 72].argmax())
+        t = ticks[worker]
+        slots = (tasks + 3 - worker % 96 // 24) // 4
+        # Include the one barrier before the first pull, if any.
+        transfer = sum((t[i + 1] - t[i]).item() for i in range(24, 24 + 2 * slots, 2))
+        if slots:
+            transfer += int(t[24] - t[23])
+        parts = [t[16 + n], t[23] - t[16 + n], transfer, t[72] - t[23] - transfer, t[72]]
+        assert all(0 <= x < (1 << 31) for x in parts)
+        print(
+            "row_us",
+            visit,
+            rows,
+            mlp,
+            start,
+            worker,
+            "controller/exchange/gather/project/total",
+            [round(float(x) / 1350, 2) for x in parts],
+            flush=True,
+        )
+
+
+def check(exchange, ckpt, visit, w, rows, mlp, variant, profile):
     mesh = exchange.fabric.mesh
     print("checking", visit, rows, mlp, flush=True)
 
@@ -76,8 +108,8 @@ def check(exchange, ckpt, visit, w, rows, mlp, variant):
     def base():
         front(mesh, *args, expected[0], low_x=expected[1] if mlp else None, **opts)
 
-    def candidate():
-        exchange.front(*args, actual[0], low_x=actual[1] if mlp else None, **opts)
+    def candidate(counters=None):
+        exchange.front(*args, actual[0], low_x=actual[1] if mlp else None, counters=counters, **opts)
 
     before = traced_us(mesh, base, repeats=8)
     after = traced_us(mesh, candidate, repeats=8)
@@ -99,6 +131,16 @@ def check(exchange, ckpt, visit, w, rows, mlp, variant):
         errors.append(float((data - ref).norm() / ref.norm()))
     print("distributed_us", visit, rows, mlp, round(before, 2), round(after, 2), "relative", errors, flush=True)
     assert max(errors) < 0.015
+    if profile:
+        counters = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([192, 128]), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+        candidate(counters)
+        ttnn.synchronize_device(mesh)
+        timeline(counters, visit, rows, mlp)
+        for rank in range(4):
+            for x, y in zip(actual, expected, strict=True):
+                torch.testing.assert_close(copy(x), copy(y), rtol=0, atol=0)
 
 
 if __name__ == "__main__":
@@ -106,6 +148,7 @@ if __name__ == "__main__":
     parser.add_argument("--visits", nargs="+", type=int, default=[18, 23, 0, 5, 47])
     parser.add_argument("--rows", nargs="+", type=int, default=[512, 128, 1024, 2048])
     parser.add_argument("--extra", nargs="*", default=[])
+    parser.add_argument("--profile", action="store_true")
     args = parser.parse_args()
     torch.manual_seed(718)
     torch.set_num_threads(3)
@@ -120,7 +163,7 @@ if __name__ == "__main__":
             w = load(mesh, ckpt, VISITS[visit])
             for rows in args.rows:
                 for mlp in (True, False):
-                    check(exchange, ckpt, visit, w, rows, mlp, (*BASE, *args.extra))
+                    check(exchange, ckpt, visit, w, rows, mlp, (*BASE, *args.extra), args.profile)
             del w
         del exchange
     finally:

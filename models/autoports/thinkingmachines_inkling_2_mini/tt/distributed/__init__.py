@@ -82,7 +82,7 @@ class RowExchange:
             ([("INK_ROW_STREAM", "1")] if stream else []) + ([("INK_ROW_ACK", "1")] if ack else []),
         )
 
-    def front(self, visit, w, states, prior, out, *, mlp, variant, low_x=None):
+    def front(self, visit, w, states, prior, out, *, mlp, variant, low_x=None, counters=None):
         if ("INK_ROW_CAST" in variant) != self.multicast:
             raise ValueError("Inconsistent multicast topology")
         if self.multicast and "INK_ROW_PULL" in variant:
@@ -111,6 +111,10 @@ class RowExchange:
         tensors = [qkv, ctrl, *sources, out]
         if mlp:
             tensors.append(low_x)
+        clock = [] if counters is None else [counters]
+        if clock and (tuple(counters.shape) != (192, 128) or counters.dtype != ttnn.int32):
+            raise ValueError("Expected a [192,128] int32 timeline")
+        tensors.extend(clock)
         compute = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
         )
@@ -118,6 +122,8 @@ class RowExchange:
         f = self.fabric
         paths = [(step, link) for step in range(2) for link in range(LINKS)]
         cbs = _banks(self.cores, self.participants)
+        if clock:
+            cbs.append(buffer(self.cores, 39, ttnn.uint32, 1))
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.participants, initial_value=0) for i in range(8)]
         addresses = [t.buffer_address() for t in sources]
         ack = "INK_ROW_ACK" in variant
@@ -150,6 +156,7 @@ class RowExchange:
                                 port.y,
                                 *self.addresses,
                                 *self.regions[group],
+                                *[t.buffer_address() for t in clock],
                             ],
                         )
                     )
@@ -166,10 +173,10 @@ class RowExchange:
                     kernel(
                         "../distributed/writer.cpp",
                         self.cores,
-                        [states[0], out],
+                        [states[0], out, *clock],
                         ttnn.WriterConfigDescriptor(),
                         writers,
-                        active_flags,
+                        active_flags + ([("INK_STRIPE_COUNTERS", "1")] if clock else []),
                     ),
                     kernel("../distributed/compute.cpp", self.cores, [], compute, math, active_flags),
                 ]

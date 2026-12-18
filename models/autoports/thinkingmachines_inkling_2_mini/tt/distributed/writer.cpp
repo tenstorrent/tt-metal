@@ -59,6 +59,7 @@ void kernel_main() {
     const control::Group group{19};
     DataflowBuffer raw(0), result(7), out(17), done(19), rows(20);
     const unsigned base = rows.get_write_ptr();
+    stripe::stamp(16);
     for (unsigned slot = p.first(); slot < p.first() + p.slots(); ++slot) {
         if (!p.own(slot)) {
             Noc().async_write_zeros(rows, 12288, {.offset_bytes = slot * 12288});
@@ -66,6 +67,7 @@ void kernel_main() {
 #ifdef INK_ROW_STREAM
             distributed::publish(slot - p.first());
 #endif
+            stripe::stamp(17 + slot - p.first());
             continue;
         }
         for (unsigned half = 0; half < 2; ++half) {
@@ -96,8 +98,10 @@ void kernel_main() {
 #ifdef INK_ROW_STREAM
         distributed::publish(slot - p.first());
 #endif
+        stripe::stamp(17 + slot - p.first());
     }
     distributed::exchange(p);
+    stripe::stamp(23);
 #ifdef INK_ROW_PULL
     // CB20 is now read-only for the entire projection. Each requester
     // manages its own CB0 and no writer ever touches a peer's CB0.
@@ -106,6 +110,7 @@ void kernel_main() {
     }
 #endif
     for (unsigned slot = 0; p.task(slot) < p.tasks(); ++slot) {
+        stripe::stamp(24 + 2 * slot);
         if (p.mlp) {
             auto low =
                 TensorAccessor(TensorAccessorArgs<a.next_compile_time_args_offset()>(), get_arg_val<uint32_t>(18));
@@ -115,6 +120,7 @@ void kernel_main() {
                 noc_async_write(addr + 192, low.get_noc_addr(p.row(slot) + r, p.local * 192), 192);
             }
             noc_async_write_barrier();
+            stripe::stamp(25 + 2 * slot);
             continue;
         }
         raw.reserve_back(144);
@@ -184,6 +190,7 @@ void kernel_main() {
         distributed::barrier(group, p.local);
 #endif
         raw.push_back(144);
+        stripe::stamp(25 + 2 * slot);
         for (unsigned col = p.local; col < 72; col += 24) {
             if (!p.projects(slot, col)) {
                 continue;
@@ -194,4 +201,14 @@ void kernel_main() {
             out.pop_front(1);
         }
     }
+#ifdef INK_STRIPE_COUNTERS
+    stripe::stamp(72);
+    constexpr auto b = TensorAccessorArgs<a.next_compile_time_args_offset()>();
+    constexpr auto c = TensorAccessorArgs<b.next_compile_time_args_offset()>();
+    const auto arg = 48 + get_arg_val<uint32_t>(47);
+    const auto clock = TensorAccessor(c, get_arg_val<uint32_t>(arg));
+    const auto row = p.start / 1024 * 96 + p.group * 24 + p.local;
+    noc_async_write(DataflowBuffer(39).get_write_ptr(), clock.get_noc_addr(row), 512);
+    noc_async_write_barrier();
+#endif
 }
