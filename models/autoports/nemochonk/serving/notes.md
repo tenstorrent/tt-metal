@@ -847,3 +847,50 @@ The B8 reuse trial 1797599075 reached eight simultaneous decodes.
 All 40 warm responses agreed with cold controls on 820 generated IDs.
 There were 82 saves into 32 slots, 144,640 rows restored, 98,844
 computed, zero skipped saves and zero host samples.
+
+## Cold TTFT and queue projections at 13:19 UTC
+
+The combined T4096 and width-16 trial 1797599793 used 162,242,560
+of 192,020,480 trace bytes with 1,136,986,112 DRAM bytes free per
+chip. Use the HTTP mean TTFT from sweep.jsonl. Subtract the
+before/after difference of request_prefill_time_seconds_sum and
+request_queue_time_seconds_sum divided by request count. The rest
+includes HTTP, parsing and engine overhead. The adapter span covers
+the first prefill submission through the last return for each request,
+averaged over both repeats. All durations below are ms.
+
+| B1 length | Client | Engine prefill | Adapter span | Client outside adapter |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 68.32 | 63.05 | 60.25 | 8.07 |
+| 4096 | 555.73 | 550.12 | 547.37 | 8.36 |
+| 32768 | 4765.53 | 4756.21 | 4752.96 | 12.57 |
+
+Seven inter-chunk host submission gaps per 32K request averaged
+0.90 ms and can overlap device work. At least ~153 ms must come from
+within the adapter span to reach 4.60 s. A larger scheduler budget
+than 4096 may combine two 4096 prompts in one step, delaying the first
+token of the earlier request until the second finishes. The existing
+4096 budget avoids this case. No change to interleaving.
+
+For a second GPQA estimate, use the 198 native prompt lengths in task
+order, with completion lengths independently sampled from the same
+difficulty in each short run. Use hard graduate for the one unrated
+and one post-graduate case. With seed zero, 120 replicates, and the
+same continuous-admission model as project_eval, B16 median/p90
+estimates were 1.38/1.50 h from 1797563443 and 1.13/1.21 h from
+1797592235. The respective p90 peak live KV estimates were 537,334
+and 326,909 tokens. One and zero simulated queues exceeded 589,312.
+Each difficulty has only three or four source draws. Pinned max-effort
+tokenization agreed on prompt lengths with all 20 served requests.
+
+SWE100 has 39/52/8/1 tasks from easiest to hardest. A sensitivity
+check fits output and total prompt lengths by difficulty to the eval
+skill tables. For each distribution use median times exp(0.5 ×
+(log(p90 / median) / 1.28155)^2) as a rough lognormal mean. This
+gives 1.58M output and 146.7M total prompt tokens. The B8, 32-slot
+replay projection from 1797597639 implies 368 output t/s during
+decode and 3472 new prompt t/s during prefill. At those rates, 94%,
+90% and 85% reuse take 1.90, 2.37 and 2.96 h. A stress workload
+using each difficulty's p90 for every task gives 4.87 h at 90% reuse.
+These are sensitivity checks. Tool delays and cache evictions may
+change those rates. Startup and verification are separate.

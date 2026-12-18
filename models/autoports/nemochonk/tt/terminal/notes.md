@@ -211,3 +211,15 @@ The probe also retains the serial sharded comparison.
 
 Estimate 0.03 agent h to assess the remaining head and sampler
 overlap and its bound before any further engineering.
+
+At 13:15 UTC the overlap review used 0.02 agent h. Defer fusion.
+The B16 greedy pass took 88.96 µs on 1797585951. After the TP merge
+and synchronization, local peak work may account for 55–70 µs. The
+second scan must wait for the complete vocabulary cutoff before
+applying the position-indexed Gumbel draws. An exact implementation
+could overlap the first scan by sending successive 128-column
+regions to 32 extra workers. They would still need to preserve all
+FP32 logits and pass roughly 40 KiB per chip of IDs, scores and bounds
+into the sampler. Estimated net gain after draining the last region,
+transferring the bounds and conditional penalty handling is 30–50 µs,
+or 0.13–0.22% of B16 decode.

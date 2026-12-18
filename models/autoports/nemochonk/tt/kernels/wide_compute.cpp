@@ -7,6 +7,10 @@
 #define NEMO_RESIDUAL_DST
 #endif
 
+#if defined(MOE) && defined(NEMO_RETAIN) && NEMO_RETAIN == 3
+#define NEMO_EARLY_REDUCTION
+#endif
+
 void kernel_main() {
     constexpr uint32_t cb_res = 3, cb_recv = 4, cb_gamma = 5, cb_scaler = 6;
     constexpr uint32_t tiles = 3, slots = 4;
@@ -110,7 +114,9 @@ void kernel_main() {
     cb_pop_front(9, 1);
     cb_pop_front(16, 1);
     cb_pop_front(17, 1);
+#ifndef NEMO_EARLY_REDUCTION
     cb_wait_front(14, 3);
+#endif
 #else
     constexpr uint32_t stride = tiles;
     cb_wait_front(cb_recv, slots * stride);
@@ -129,6 +135,45 @@ void kernel_main() {
     constexpr uint32_t update = 13;
 #endif
 #endif
+#ifdef NEMO_EARLY_REDUCTION
+    // The four shared results are available while the routed expansion
+    // is still running. Keep the original addition tree for each tile.
+    tile_regs_acquire();
+    copy_init(cb_recv);
+#pragma GCC unroll 3
+    for (uint32_t t = 0; t < tiles; ++t) {
+        copy_tile(cb_recv, t, t);
+        for (uint32_t r = 1; r < slots; ++r) {
+            copy_tile(cb_recv, r * stride + t, 2 + r);
+        }
+        add_binary_tile_init();
+        add_binary_tile(t, 3, t);
+        add_binary_tile(4, 5, 4);
+        add_binary_tile(t, 4, t);
+    }
+    cb_wait_front(14, 3);
+    copy_init(14);
+    for (uint32_t t = 0; t < tiles; ++t) {
+        copy_tile(14, t, 3 + t);
+    }
+    add_binary_tile_init();
+    for (uint32_t t = 0; t < tiles; ++t) {
+        add_binary_tile(t, 3 + t, t);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t t = 0; t < tiles; ++t) {
+        pack_tile(t, 13);
+    }
+#ifdef NEMO_ACCUM_UPDATE
+    pack_reconfig_data_format(update);
+    for (uint32_t t = 0; t < tiles; ++t) {
+        pack_tile(t, update);
+    }
+    pack_reconfig_data_format(13);
+#endif
+    tile_regs_release();
+#else
     for (uint32_t t = 0; t < tiles; ++t) {
         tile_regs_acquire();
 #ifdef NEMO_RESIDUAL_DST
@@ -185,6 +230,7 @@ void kernel_main() {
 #endif
         tile_regs_release();
     }
+#endif
     cb_push_back(13, tiles);
     cb_wait_front(13, tiles);
 #ifndef NEMO_RESIDUAL_DST

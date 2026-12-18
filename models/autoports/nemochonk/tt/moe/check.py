@@ -116,7 +116,7 @@ def main():
     p.add_argument("--wide-fp32", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
     p.add_argument("--row-activation", type=int, nargs="+", choices=(0, 1), default=[int(MoE.row_activation)])
-    p.add_argument("--retain", type=int, nargs="+", choices=(0, 1, 2), default=[None])
+    p.add_argument("--retain", type=int, nargs="+", choices=(0, 1, 2, 3), default=[None])
     a = p.parse_args()
     dtype = ttnn.float32 if a.wide_fp32 else ttnn.bfloat16
     MoE.precise = a.precise

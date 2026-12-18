@@ -1,8 +1,8 @@
-Current item: Overlap retained residuals with single-token expert routing | Started 2026-12-18T13:18:11Z | Next: Bound early shared exchange and check cyclic projection reads | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Reduce shared expert in DST while waiting for routed expansion | Started 2026-12-18T13:19:53Z | Next: Test paired attention weight readers and 4096-row panel streaming | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 13:04 UTC, 18 December
+## Checkpoint at 13:19 UTC, 18 December
 
 Validation is in progress on all four chips. These checkpoints span different commits. Each decoder block is one program. Prompt attention uses three programs per window as detailed below. The standard and million-token profiles have different KV budgets. The final checks must use the selected defaults for each profile.
 
@@ -10,7 +10,7 @@ Validation is in progress on all four chips. These checkpoints span different co
 |---|---|---|
 | Sampled decode on seeded KV | B1 4096/32768 took 7.739/7.986 ms (68.53/67.85%) at 03f0c61f7a. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 23.636/24.732 ms (65.46/65.69%) at 6d64bc89f6 with farthest-use eviction. | Close residual gaps, particularly long attention. |
 | Cold prompt through adapter | 3bf5a1fc48 BF16 KV with 4096 rows, T128/4096/32768 in 0.06134/0.56993/4.92490 s (3.96/13.87/13.03% FPU). | Close the 4K and 32K TTFT gaps and measure 1M. |
-| Served | f98efb14b5, 128 in and 128 out at one user, 127.67 tokens/s and TTFT 69.66 ms (COMPLETE). At 16 users 41.98 tokens/s/user and 574.92 aggregate. Zero host samples. At 9934742435 with host prefill sampling, 4096 and 32768 TTFT 0.688 and 5.848 s. | Complete sweep and API qualification. |
+| Served | 508e335423, 128 tokens out at B1 after 128/4096/32768, 131.54/128.02/124.23 tokens/s and TTFT 0.06832/0.55573/4.76553 s. Zero of 762 decode steps on host. At 16 users on f98efb14b5 with 128 in/out, 41.98 tokens/s/user and 574.92 aggregate. | Close 166 ms at 32K. Complete sweep and API qualification. |
 | FP32 comparison | At ea713c356b in the BF16 KV pool, short and 32K mean KL 0.002324 and 0.001828, top-1 agreement 98.76% for both. Agent after 33811 tokens KL 0.001987, top-1 98.83%. 5651ff8f66 in compressed KV pool passed all three. | L61 fixed and all 196 expert checks passed. Verify sessions and 1M. CPU 1M reference in progress. |
 | Served evaluations | GPQA 10/10 in 457 s (95% Wilson 72.25–100%), SWE Verified 1/2 (9.45–90.55%) in 341.80 s plus 191.38 s verification, both submitted. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
 
@@ -888,3 +888,7 @@ Estimate 0.24 h for combined W1 staging and separate W2 release. 1797598798 L5 T
 13:18 UTC. 1797599699 on 0dbf16dfc8 T4096, C73728 with 589824 physical BF16 slots. All four teacher logits tensors equal to 1797596661 (1920 × 262144 values). Prefill at 128/32768/33811 in 0.06058/4.75899/5.16262 s, including about 0.166 s gained at 32768 vs 0.17 s projected. DRAM free at B16 capture 596 MB per chip. 1M fp32 at attention layer 39, forecast 00:15 UTC Dec 19 ±2h.
 
 Estimate 0.08 h on retained B1 MoE residuals. Original B1 1797593620 W2 outputs through ~95 µs, expansion through 103.3, next layer around 116. Prepare the nine independent scale products in the idle interval after initial normalization. Upper bound 12.7 µs, expected 0.5–2 µs given stores and additions still necessary. Use the existing two dense readout variants, bitwise across each row. Try GDP directed exchanges, 0.15 h for analysis and probe. Weight stall <1 µs after first panel vs 7.35 µs on partners in 1797599631. Cyclic placement could recoup 6–10 µs per panel.
+
+13:19 UTC. 1797599793 on 508e335423 at B1 T128/4096/32768, 128 new, two repeats, step 7.6020/7.8110/8.0497 ms. User rate 131.54/128.02/124.23 tokens/s, aggregate including prompt 123.81/82.70/22.11. No replay, host samples or preemption. At 32K adapter occupied 4.75296 of 4.76553 s. Only 12.57 ms of 165.53 ms excess is outside it. The BF16 service reserved 192.0 MB with 162.24 MB trace used, 1137 MB DRAM free per rank. 1797599896 deferred state exact, slower 145.2/145.9 vs 142.5/142.2 µs. 1797599909 packed plus split shared 11182 µs L5 T4096 vs 10819 staged, keep off.
+
+Estimate 0.12 h for a B1 MoE tail alternative. Instead of a second fabric publication, the existing receive contains all four shared contributions at latent normalization. Reduce them after that normalization during the 3.3 µs wait for expert expansion (max 92 µs per step) and keep the three sums in registers until routed contribution arrives. Keep order and precision. Requires 6 DST tiles in full synchronization mode and one readout pack instead of three. Check both full output and expert decisions against unchanged mode 0.
