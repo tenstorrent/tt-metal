@@ -51,7 +51,7 @@ ALWI uint32_t in0_index(uint32_t map, uint32_t k) {
         return owner_slot(k, NSL);
     }
     if (map == MAP_ACT) {
-        return owner_slot(k, ACT_SL);
+        return (k & 7) * ACT_PB + (k >> 3);
     }
     return k;
 }
@@ -332,9 +332,9 @@ void kernel_main() {
     cb_pop_front(CB_IN, N_OWNERS * NSL);
 
     // down
-    cb_wait_front(CB_ACT, N_OWNERS * ACT_SL);
+    cb_wait_front(CB_ACT, INTER_T);
     mm_segment(ring, segs[si++], CB_ACT, MAP_ACT, CB_SL, 0, NSL);
-    cb_pop_front(CB_ACT, N_OWNERS * ACT_SL);
+    cb_pop_front(CB_ACT, INTER_T);
 
     // x_next = (h + norm(y) * w_post_ff) * layer_scalar ; xn_next = x_next * rsqrt(mean(x_next^2)+eps)
     cb_wait_front(CB_SL, NSL);

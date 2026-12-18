@@ -31,7 +31,10 @@ constexpr uint32_t CB_XIN = 21;   // residual input view of CB_X's memory (produ
 
 constexpr uint32_t N_OWNERS = 16;
 constexpr uint32_t NSL = 8;        // hidden slice tiles per owner (half-1 owners use 7 + 1 dummy)
-constexpr uint32_t ACT_SL = 30;    // act tiles per owner
+constexpr uint32_t ACT_PB = 60;    // act tiles per bank; owner-major slot of act tile n = bank * 60 + n / 8
+constexpr uint32_t ACT_H0 = 32;    // act tiles of the half-0 owner (half-1 streams ~10% slower: 32 / 28 split)
+constexpr uint32_t ACT_SL = ACT_H0;  // max act tiles per owner (CB_ACTS capacity)
+inline uint32_t act_cols(uint32_t half) { return half ? ACT_PB - ACT_H0 : ACT_H0; }
 constexpr uint32_t HID_T = 120;    // hidden tiles
 constexpr uint32_t INTER_T = 480;  // intermediate tiles
 

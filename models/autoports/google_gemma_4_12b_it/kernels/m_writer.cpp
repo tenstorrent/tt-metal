@@ -54,8 +54,7 @@ static void wait_sem(uint32_t sem_id, uint32_t count) {
 
 // Send `bytes` at local l1 to the same-offset slot of every core of both M columns by two multicasts (the 4 A cores
 // in those columns get a copy in a range reserved for this on them), then increment `sem` on every owner.
-static void all_gather_mc(uint32_t l1, uint32_t dst_base, uint32_t bytes, uint32_t sem_id) {
-    const uint32_t dst = dst_base + own * bytes;
+static void all_gather_mc(uint32_t l1, uint32_t dst, uint32_t bytes, uint32_t sem_id) {
     for (uint32_t c = 0; c < 2; ++c) {
         const uint64_t mc = get_noc_multicast_addr(mc_x[c], mc_ys[c], mc_x[c], mc_ye[c], dst);
         if (c == own_col) {
@@ -109,7 +108,7 @@ static void gather_partial(uint32_t parts_cb, uint32_t sem_id) {
 static void gather_slice(uint32_t src_cb, uint32_t n, uint32_t dst_base, uint32_t sem_id) {
     cb_wait_front(src_cb, n);
     TSNEXT();
-    all_gather_mc(get_read_ptr(src_cb), dst_base, n * ATB, sem_id);
+    all_gather_mc(get_read_ptr(src_cb), dst_base, n * ATB, sem_id);  // dst_base: this owner's exact slot
     cb_pop_front(src_cb, n);
     wait_sem(sem_id, N_OWNERS);
     TSNEXT();
@@ -159,7 +158,7 @@ void kernel_main() {
 
     if constexpr (X_FROM_DRAM) {
         gather_partial(CB_PA, SEM_P0);
-        gather_slice(CB_XS, NSL, in_base, SEM_XN0);
+        gather_slice(CB_XS, NSL, in_base + own * NSL * ATB, SEM_XN0);
     }
     cb_reserve_back(CB_IN, N_OWNERS * NSL);
     cb_push_back(CB_IN, N_OWNERS * NSL);
@@ -194,17 +193,17 @@ void kernel_main() {
 
     gather_partial(CB_PB, SEM_PO);
     gather_partial(CB_PA, SEM_PH);
-    gather_slice(CB_XS, NSL, in_base, SEM_XN);
+    gather_slice(CB_XS, NSL, in_base + own * NSL * ATB, SEM_XN);
     cb_reserve_back(CB_IN, N_OWNERS * NSL);
     cb_push_back(CB_IN, N_OWNERS * NSL);
 
-    gather_slice(CB_ACTS, ACT_SL, act_base, SEM_ACT);
-    cb_reserve_back(CB_ACT, N_OWNERS * ACT_SL);
-    cb_push_back(CB_ACT, N_OWNERS * ACT_SL);
+    gather_slice(CB_ACTS, act_cols(own & 1), act_base + ((own >> 1) * ACT_PB + (own & 1) * ACT_H0) * ATB, SEM_ACT);
+    cb_reserve_back(CB_ACT, INTER_T);
+    cb_push_back(CB_ACT, INTER_T);
 
     gather_partial(CB_PB, SEM_PY);
     gather_partial(CB_PA, SEM_PX);
-    gather_slice(CB_XS, NSL, in_base, SEM_XN2);
+    gather_slice(CB_XS, NSL, in_base + own * NSL * ATB, SEM_XN2);
 
     if constexpr (X_DBG) {
         // debug dumps to the DRAM debug tensor (logical tile pages, region base from the table):
@@ -220,9 +219,10 @@ void kernel_main() {
             noc_async_write(h_l1 + i * ATB, get_noc_addr(xb + 128 + pg, gen), ATB);
             noc_async_write(y_l1 + i * ATB, get_noc_addr(xb + 256 + pg, gen), ATB);
         }
-        for (uint32_t i = 0; i < ACT_SL; ++i) {
-            const uint32_t pg = bank + 8 * (half * ACT_SL + i);
-            noc_async_write(act_base + (own * ACT_SL + i) * ATB, get_noc_addr(xb + 384 + pg, gen), ATB);
+        for (uint32_t i = 0; i < act_cols(half); ++i) {
+            const uint32_t pg = bank + 8 * (half * ACT_H0 + i);
+            noc_async_write(
+                act_base + (bank * ACT_PB + half * ACT_H0 + i) * ATB, get_noc_addr(xb + 384 + pg, gen), ATB);
         }
         noc_async_write_barrier();
     }

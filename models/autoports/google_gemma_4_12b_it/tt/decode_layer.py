@@ -21,7 +21,8 @@ ACT_TILE = ttnn.Tile([TH, 32])
 ATB = TH * 32 * 2  # bf16 activation tile bytes
 PTB = TH * 32 * 4  # fp32 partial tile bytes
 NSL = 8
-ACT_SL = 30
+ACT_SL = 32  # max act tiles per owner (half 0: 32, half 1: 28 of 60 per bank)
+ACT_PB = 60
 N_OWNERS = 16
 WTILE_BYTES = {ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576, ttnn.bfloat16: 2048}
 
@@ -71,7 +72,7 @@ class MBuffers:
         cores = cls.columns(dev)
         return cls(
             xn=l1_sharded(dev, cores, (TH, N_OWNERS * NSL * 32)),
-            big=l1_sharded(dev, cores, (TH, N_OWNERS * ACT_SL * 32)),
+            big=l1_sharded(dev, cores, (TH, 8 * ACT_PB * 32)),
             x=l1_sharded(dev, cores, (TH, NSL * 32)),
         )
 
@@ -120,7 +121,7 @@ class DecodeLayerM:
             assert len({v.x for v in vs}) == 1 and vys == list(range(vys[0], vys[0] + g.y)), vys
             self.mc += [vs[0].x, vys[-1], vys[0], g.y]
         self.col_of = [cols.index(c.x) for c in self.cores]
-        self.ring_tiles = ring_tiles or int(os.environ.get("GEMMA4_RING_TILES", "432"))
+        self.ring_tiles = ring_tiles or int(os.environ.get("GEMMA4_RING_TILES", "560"))
         # constant tiles in DRAM
         self.ones = ttnn.from_torch(torch.ones(32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
 
@@ -142,7 +143,8 @@ class DecodeLayerM:
         n_attn = (8192 if full else 4096) // 32
         nsl = NSL if half == 0 else 7  # 15 hidden tiles per bank: halves 8 + 7
         segs.append(seg(0, L["wo"].buffer_address(), 0, 120, n_attn, half * NSL, nsl, 8))
-        segs.append(seg(1, L["wg"].buffer_address(), L["wu"].buffer_address(), 480, 120, half * ACT_SL, ACT_SL, 4))
+        acols = ACT_SL if half == 0 else ACT_PB - ACT_SL
+        segs.append(seg(1, L["wg"].buffer_address(), L["wu"].buffer_address(), 480, 120, half * ACT_SL, acols, 4))
         segs.append(seg(0, L["wd"].buffer_address(), 0, 120, 480, half * NSL, nsl, 8))
         return segs, n_attn
 
@@ -321,7 +323,7 @@ class DecodeLayerM:
         else:
             cbs += [
                 cbd(CB_ATTN, crs, n_attn, tensor=b.big),
-                cbd(CB_ACT, crs, N_OWNERS * ACT_SL, tensor=b.big),
+                cbd(CB_ACT, crs, 8 * ACT_PB, tensor=b.big),
                 cbd(CB_QKV, crs, 16),
                 cbd(CB_SL, crs, NSL),
                 cbd(CB_X, crs, NSL, tensor=b.x),
