@@ -1,4 +1,4 @@
-Current item: index all device timings including unsuccessful runs by commit | started 2026-12-18 21:33:02 UTC | next: finish teacher replay and isolate the remaining accuracy gap | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: stress partial-page padding with nonfinite KV and ring contents | started 2026-12-18 21:37:08 UTC | next: confirm the packed prefill and resumed decode match solo after clearing padding | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1817,3 +1817,13 @@ B16 here scales only by 128-token rates and is at risk of exceeding the 3000 s a
 ### Device accounting
 
 Estimate 0.025 h for a reproducible schedule and command-duration ledger. Indexed all 248 jobs before the full HTTP replay, 4.7162 device h, with 187 normal zero exits, 55 nonzero exits and 6 signal exits. Include every failed or incomplete attempt. The other elapsed time includes board resets, preparation and CPU-only work. The per-item cost table includes queue time.
+
+### Completed SWE teacher-forced HTTP control
+
+8a98e57bd17 exited normally at 21:36:01 after 0.8006 h including setup, the full 22-case API suite and shutdown. All 139 replies matched the original token sequences and lengths under teacher forcing. A second scan verified the 58,152 causal positions individually against their inputs. All logits were finite. Of 6,482,810 prompt tokens, 6,312,320 came from cache and 170,490 were processed, exactly matching the earlier SWE run. The test-only full-logit recorder forced host sampling for **58,013/58,013** decode steps. The 139 first tokens are prefill. On 51,890 positions the greedy token agreed with the recorded stochastic draw. This is distinct from the FP32 comparison. The accepted HTTP matrices are retained locally for the next candidate.
+
+d57a57593b2 reached commit after an end-of-file correction and 0.054 h of implementation and validation. The job ledger at 21783316837 took 0.025 h through hooks.
+
+### Partial-page stress
+
+Review of 601ca0035c2 exposed a read hazard. The packed writer correctly skips padded KV, but the reader cleared invalid rows only beyond the combined input. A stale NaN in one of those rows could contaminate a product even with zero attention probability. Clear invalid rows in the local attention staging buffers for each page (b348f5bdaa1). Test this with every KV, raw and convolution ring prefilled with NaNs as well as testing the original fixtures. Check invalid rows and ring slots retain their NaN bit patterns in storage. Estimate 0.025 h implementation and 0.05 device h. This option remains disabled in the serving generator.

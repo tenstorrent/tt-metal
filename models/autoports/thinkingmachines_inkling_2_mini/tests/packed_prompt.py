@@ -44,7 +44,20 @@ def tables(lengths, gen):
     return x
 
 
-def compare_pages(store, tables, lengths):
+def poison_history(mesh, store):
+    """Fill both layouts before dispatch. Cold starts must never consume these values."""
+    for bank in store:
+        for tensor in bank:
+            dtype = torch.float32 if tensor.dtype == ttnn.float32 else torch.bfloat16
+            data = torch.full(tuple(tensor.shape), torch.nan, dtype=dtype)
+            host = ttnn.from_torch(
+                data, dtype=tensor.dtype, layout=tensor.layout, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
+            )
+            ttnn.copy_host_to_device_tensor(host, tensor)
+            ttnn.synchronize_device(mesh)
+
+
+def compare_pages(store, tables, lengths, poison):
     """Compare all live cache words. Old values in inactive ring slots need not agree."""
 
     def read(tensor):
@@ -72,6 +85,13 @@ def compare_pages(store, tables, lengths):
                 else:
                     view = host.reshape(BLOCKS, -1, 3, host.shape[-1]).transpose(1, 2)
                     valid = ring
+                if poison:
+                    for ids in index:
+                        inactive = view.index_select(0, ids)[~valid]
+                        if not torch.isnan(inactive).all():
+                            raise AssertionError(("invalid history overwritten", bank, part, rank))
+                        if part == 1 and not torch.isnan(inactive.view(torch.float16)).all():
+                            raise AssertionError(("invalid FP16 padding", bank, rank))
                 if host.dtype == torch.bfloat16:
                     view = view.view(torch.int16)
                 x, y = (view.index_select(0, ids)[valid] for ids in index)
@@ -81,7 +101,7 @@ def compare_pages(store, tables, lengths):
     print("cache exact", len(active), "pages per group, all ranks and visits", flush=True)
 
 
-def trial(net, store, seq, narrow, decode, lengths, gen):
+def trial(net, store, seq, narrow, decode, lengths, gen, poison):
     mesh = net.mesh
     rows = len(lengths)
     pages = tables(lengths, gen)
@@ -89,6 +109,8 @@ def trial(net, store, seq, narrow, decode, lengths, gen):
     single = net.tail.allocate(1, LOCAL)
     multiple = net.tail.allocate(rows, LOCAL)
     print("checking lengths", lengths, flush=True)
+    if poison:
+        poison_history(mesh, store)
     ttnn.synchronize_device(mesh)
     t0 = perf_counter()
     reference = torch.cat([seq.forward(ids[i, :n], 0, pages[0, i], narrow, single) for i, n in enumerate(lengths)])
@@ -116,7 +138,7 @@ def trial(net, store, seq, narrow, decode, lengths, gen):
         float((output - reference).abs().max()),
         flush=True,
     )
-    compare_pages(store, pages, lengths)
+    compare_pages(store, pages, lengths, poison)
     assert torch.isfinite(output).all()
     torch.testing.assert_close(output, reference, atol=0, rtol=0)
     for i in range(3):
@@ -131,7 +153,7 @@ def trial(net, store, seq, narrow, decode, lengths, gen):
     print("all logits and three feedback steps exact", flush=True)
 
 
-def check(mesh, variant):
+def check(mesh, variant, poison):
     net = Backbone(mesh, Checkpoint(CHECKPOINT), scaled=True, direct=True, paired="INK_LOW_REL" in variant)
     store = [cache_pages(mesh, BLOCKS, variant=variant, visit=i * GROUPS) for i in range(BUFFER_COUNT)]
     cache = [store[i // GROUPS] for i in range(VISIT_COUNT)]
@@ -150,7 +172,7 @@ def check(mesh, variant):
         narrow.capture(project=False)
         decode.capture()
         for lengths in CASES:
-            trial(net, store, seq, narrow, decode, lengths, gen)
+            trial(net, store, seq, narrow, decode, lengths, gen, poison)
     finally:
         seq.close()
         narrow.close()
@@ -160,6 +182,7 @@ def check(mesh, variant):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--variant", nargs="+", required=True)
+    parser.add_argument("--poison", action="store_true")
     args = parser.parse_args()
     assert "INK_PACK_PROMPTS" in args.variant
     logging.basicConfig(level=logging.INFO)
@@ -169,7 +192,7 @@ if __name__ == "__main__":
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=256 << 20
     )
     try:
-        check(mesh, args.variant)
+        check(mesh, args.variant, args.poison)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
