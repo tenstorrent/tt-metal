@@ -105,6 +105,7 @@ Tensor python_group_norm(
 enum class ShardedFallback {
     PaddedSticks,  // rm_shard_sticks_padded: ROW_MAJOR shard sticks stored padded to the L1 alignment
     GroupLanes,    // planner::sharded_lanes_exceed: more than 32 groups in one statistic unit
+    SubTileShard,  // rm_shard_under_one_tile: a ROW_MAJOR shard smaller than one 32x32 tile
 };
 
 struct ResolvedCall {

@@ -55,15 +55,23 @@ void warn_once(std::string_view arg, std::string_view effect) {
 }
 
 void warn_sharded_fallback(operations::normalization::group_norm::ShardedFallback reason) {
-    const bool padded = reason == operations::normalization::group_norm::ShardedFallback::PaddedSticks;
-    if (first_warning(padded ? "sharded fallback: padded sticks" : "sharded fallback: group lanes")) {
+    using operations::normalization::group_norm::ShardedFallback;
+    const char* key = "sharded fallback: group lanes";
+    const char* why = "a shard holds more than 32 groups in one statistic unit, more than the sharded kernels support";
+    if (reason == ShardedFallback::PaddedSticks) {
+        key = "sharded fallback: padded sticks";
+        why =
+            "the input's ROW_MAJOR shard sticks are padded to the L1 alignment, which the sharded kernels cannot read";
+    } else if (reason == ShardedFallback::SubTileShard) {
+        key = "sharded fallback: sub-tile shard";
+        why = "the input's ROW_MAJOR shards hold less than one 32x32 tile, and the sharded kernels read whole tiles";
+    }
+    if (first_warning(key)) {
         log_warning(
             tt::LogOp,
             "ttnn.group_norm: {}, so the op runs on a DRAM interleaved copy of the input and moves the result back "
             "(slower: a DRAM round trip and two reshards, with intermediate allocations on every call).",
-            padded ? "the input's ROW_MAJOR shard sticks are padded to the L1 alignment, which the sharded kernels "
-                     "cannot read"
-                   : "a shard holds more than 32 groups in one statistic unit, more than the sharded kernels support");
+            why);
     }
 }
 
@@ -290,10 +298,21 @@ Tensor group_norm_impl(
         }
         if (output_tensor.has_value()) {
             TT_FATAL(
+                !in_place, "group_norm: output_tensor cannot be combined with inplace=True (the output is the input)");
+            TT_FATAL(
+                output_tensor->storage_type() == StorageType::DEVICE &&
+                    output_tensor->device() == input_tensor.device(),
+                "group_norm: output_tensor must be a tensor on the input's device");
+            TT_FATAL(
                 output_tensor->logical_shape() == shape,
                 "group_norm: output_tensor shape {} does not match {}",
                 output_tensor->logical_shape(),
                 shape);
+            TT_FATAL(
+                output_tensor->dtype() == input_tensor.dtype(),
+                "group_norm: output_tensor dtype {} does not match {}",
+                output_tensor->dtype(),
+                input_tensor.dtype());
             return *output_tensor;
         }
         return ttnn::clone(input_tensor, std::nullopt, memory_config, std::nullopt);
@@ -537,6 +556,8 @@ std::optional<ResolvedCall> resolve_attempt(
     measure_budget(call.params, tensors, capturing, rank, warmed);
     if (padded_sticks) {
         call.sharded_fallback = ShardedFallback::PaddedSticks;
+    } else if (rm_shard_under_one_tile(input)) {
+        call.sharded_fallback = ShardedFallback::SubTileShard;
     } else if (input.is_sharded() && planner::sharded_lanes_exceed(plan_inputs(call.params, tensors))) {
         call.sharded_fallback = ShardedFallback::GroupLanes;
     }

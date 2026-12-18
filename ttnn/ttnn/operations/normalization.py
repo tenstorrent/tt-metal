@@ -545,8 +545,8 @@ def get_group_norm_cores_across_channel(memory_layout, core_grid, shard_orientat
 
 def _golden_function(
     input_tensor: ttnn.Tensor,
-    *,
     num_groups,
+    *,
     epsilon=1e-05,
     weight=None,
     bias=None,

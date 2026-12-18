@@ -58,6 +58,10 @@ GroupNormParams check_support(
 // as one contiguous run.
 bool rm_shard_sticks_padded(const Tensor& input);
 
+// A ROW_MAJOR sharded input whose shard holds fewer elements than one 32x32 tile: the sharded kernels borrow the shard
+// as whole tile-sized pages, so such a shard has none.
+bool rm_shard_under_one_tile(const Tensor& input);
+
 // Whether the program cache already holds the program a launch of these arguments would run (the key the launch
 // looks up, plan included). False with the cache disabled.
 bool program_cached(const GroupNormParams& attrs, const GroupNormInputs& t);
