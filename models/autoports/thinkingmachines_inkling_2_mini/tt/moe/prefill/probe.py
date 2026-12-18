@@ -18,7 +18,7 @@ from ..program import pack
 from .program import program
 
 
-def check(mesh, root, visit, sizes):
+def check(mesh, root, visit, sizes, split_k, failures):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     g = torch.load(golden / f"layer_{visit:02d}.pt", weights_only=True)
     ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
@@ -56,7 +56,7 @@ def check(mesh, root, visit, sizes):
         records = ttnn.allocate_tensor_on_device(
             ttnn.Shape([padded // 32, 32, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
         )
-        desc = program(inputs, weights, out, rows, records=records)
+        desc = program(inputs, weights, out, rows, records=records, split_k=split_k)
         counts = ids[select].flatten().bincount(minlength=128)
         waves = int((((counts + 31) // 32).sum() + 7) // 8)
         floor = ((counts > 0).sum().item() * 3 * 288 * 2304 + 128 * 2304) * 2 / 512000
@@ -64,8 +64,14 @@ def check(mesh, root, visit, sizes):
         us = traced_us(mesh, lambda: ttnn.generic_op([inputs, *weights, records, out], desc), repeats=8)
         device = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
         routes = torch.stack([ttnn.to_torch(t).view(torch.int32) for t in ttnn.get_device_tensors(records)])
-        actual = routes.reshape(4, -1, 2, 16, 2, 16).transpose(3, 4).reshape(4, -1, 64, 16)[:, :, :32, :8]
-        actual = actual.reshape(4, -1, 8)[:, :rows].long()
+        actual = routes.reshape(4, -1, 2, 16, 2, 16).transpose(3, 4).reshape(4, -1, 64, 16)[:, :, :32]
+        actual = actual.reshape(4, -1, 16)[:, :rows]
+        assert torch.equal(actual, actual[0].expand_as(actual))
+        weights_tt = actual[0, :, 8:].view(torch.float32)
+        actual = actual[:, :, :8].long()
+        weights_cpu = scores[select].gather(1, actual[0])
+        weights_cpu = weights_cpu / weights_cpu.sum(1, keepdim=True) * 8
+        print("route weight max abs", float((weights_tt - weights_cpu).abs().max()))
         assert torch.equal(actual, actual[0].expand_as(actual))
         differences = (actual[0].sort(1).values != ids[select].sort(1).values).any(1).nonzero().flatten()
         if len(differences):
@@ -91,7 +97,11 @@ def check(mesh, root, visit, sizes):
         ok = stable[select]
         matching = stats(output[ok], g["moe"][select[ok]])
         print(f"{us:.2f} us rank rel {err:.6g} gain {gain:.7g} FP32 {full} same-route FP32 {matching}", flush=True)
-        assert err < 0.007 and abs(gain - 1) < 0.005
+        # Complete all sizes and visits, then fail the probe if any size exceeded the threshold.
+        try:
+            assert err < 0.007 and abs(gain - 1) < 0.005
+        except AssertionError:
+            failures.append((visit, rows, err, gain))
         assert matching[0] < 0.015 and abs(matching[1] - 1) < 0.005
         assert not torch.count_nonzero(device[:, rows:])
         if previous is not None:
@@ -105,6 +115,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--visits", nargs="+", type=int, default=[0])
     ap.add_argument("--rows", nargs="+", type=int, default=[32, 128, 512, 579, 2048])
+    ap.add_argument("--split-k", action="store_true")
     args = ap.parse_args()
     torch.set_num_threads(4)
     root = Path(os.environ["TT_METAL_HOME"])
@@ -114,8 +125,10 @@ def main():
     )
     try:
         validate_grid(mesh, root)
+        failures = []
         for visit in args.visits:
-            check(mesh, root, visit, args.rows)
+            check(mesh, root, visit, args.rows, args.split_k, failures)
+        assert not failures, failures
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
