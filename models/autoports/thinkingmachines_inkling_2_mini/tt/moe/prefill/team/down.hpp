@@ -114,9 +114,13 @@ inline void project_pair(
         activation.wait_front(36);
         const auto retire = factors.read_tile_value<uint32_t>(0, flags_base + g / 4);
         for (uint32_t j = 0; j < 4 && g + j < count;) {
-            // n=2 is safe only for two disjoint blocks of the same expert.
-            // Keep each pair aligned to an even index to avoid CB wrapping.
-            const uint32_t n = (j % 2 == 0 && (retire & (1u << j)) == 0) ? 2 : 1;
+            // Keep pairs at even indices to avoid wrapping the shared ring.
+#ifdef INK_MOE_DISJOINT
+            const bool distinct = (retire & (16u << j)) != 0;
+#else
+            constexpr bool distinct = false;
+#endif
+            const uint32_t n = (j % 2 == 0 && (distinct || (retire & (1u << j)) == 0)) ? 2 : 1;
             const uint32_t pages = 2 * n;
 #if defined(TRISC_PACK) && !defined(INK_MOE_RESTORE_DM)
             if (!pending) {
@@ -134,7 +138,7 @@ inline void project_pair(
             prior.pop_front(pages);
             reconfig_data_format<SrcOrder::Reverse>(56, 48);
 #ifdef INK_MOE_ROW_MOP
-            matmul_block_init<true>(56, 48, 0, 2, n, 9);
+            matmul_block_init<true>(56, 48, 0, 2, distinct ? 1 : n, 9);
 #else
             matmul_block_init(56, 48);
 #endif
@@ -142,7 +146,19 @@ inline void project_pair(
                 weights.wait_front(18);
             }
 #ifdef INK_MOE_ROW_MOP
-            matmul_block_k<true>(56, 48, j * 9, 0, 0, 0, 2, n, 9, 9, 2);
+#ifdef INK_MOE_DISJOINT
+            if (distinct) {
+                // Separate weights, independent tokens. Keep both results
+                // in DEST while the reader advances to the next expert.
+                matmul_block_k<true>(56, 48, j * 9, 0, 0, 0, 2, 1, 9, 9, 2);
+                weights.pop_front(18);
+                weights.wait_front(18);
+                matmul_block_k<true>(56, 48, (j + 1) * 9, 0, 2, 0, 2, 1, 9, 9, 2);
+            } else
+#endif
+            {
+                matmul_block_k<true>(56, 48, j * 9, 0, 0, 0, 2, n, 9, 9, 2);
+            }
 #else
             for (uint32_t i = 0; i < pages; ++i) {
                 for (uint32_t k = 0; k < 9; ++k) {
@@ -159,14 +175,21 @@ inline void project_pair(
 #ifdef INK_MOE_SCATTER_DM
             if (!load && in_flight == 0 && j + n < 4) {
 #else
-            if (!load) {
+            if (!load && !distinct) {
 #endif
                 const uint32_t next = g + j + n;
                 const auto* list = plan->list[part];
                 const bool pair =
                     (next % 2 == 0 && next + 1 < count && plan->expert[list[next]] == plan->expert[list[next + 1]]);
-                prepare(next, pair ? 2 : 1);
-                pending = true;
+                // A different expert in either pair could alias a pending
+                // token in the other. Defer that restore until after scatter.
+#ifdef INK_MOE_DISJOINT
+                if (pair || next % 2 || next + 1 == count)
+#endif
+                {
+                    prepare(next, pair ? 2 : 1);
+                    pending = true;
+                }
             }
 #endif
             // CB49 and CB51 share eight slots. Their producers advance

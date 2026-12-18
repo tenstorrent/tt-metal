@@ -72,6 +72,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 22:05 | Parallel top-eight for paired prefill | 0.13 | 0.04 | Compiled N and EHNY and verified unchanged TMXACD native instructions. Host check compared 8192 buffers to the original selection. |
 | 22:07 | Interleaved gate and up columns | 0.1 | 0.04 | Both O and OW native builds passed. Verified 54288 gate/up sequences and unchanged TMXACD instructions. |
 | 22:09 | Forward complete activation rows directly into CB47 | 0.14 | 0.04 | Native multicast and unicast builds passed. Simulated 1337 waves at 1–32 active positions. |
+| 22:12 | Batch disjoint W2 projections across expert boundaries | 0.11 | 0.04 | Native compilation and unchanged TMXACD verified. The host schedule test covered 1304 cases and 2248736 token assignments. |
 
 ### Device results on 8f3296e606b
 
@@ -427,3 +428,9 @@ In the 2c8aaec2bc B16 timing capture, the 199 full waves took 97.82 µs on avera
 Under FORWARD, each worker first reserves all 72 pages of CB47. A barrier confirms all receivers are free before the new wave. Row senders write the nine local stripes in place using ROWCAST or ROWSEND. Semaphore 5 counts the nine acknowledged writes, accounting for preceding score messages. Each row then forwards 18 KiB per column directly into the other seven workers' output slots. COLUMNSEND uses seven unicasts in place of a multicast. The next global barrier confirms every row arrived. A trimmed last wave transmits only live rows. No CB3 staging is needed.
 
 At 32 bytes per cycle and 1350 MHz, one 18 KiB message takes at least 0.43 µs and seven take 2.99 µs, excluding setup and contention. This aims to overlap most of the first six rows' transfer with the last two W13 projections and save 20–25 µs per full wave before considering the other exchange variants. The host simulation randomized row and column deliveries, checked every live destination and confirmed the original native instructions with the options disabled.
+
+### Packing disjoint W2 operations
+
+At 2048 tokens the two long inputs require 1158 and 1171 activation blocks across all three output partitions. Pairing only adjacent blocks of the same expert cuts this to 722 and 732 batches. S also permits aligned neighbors from different experts if a sorted merge proves their token sets disjoint. This leaves 588 and 596 batches. At 512 positions, the decline is from 345 and 363 to 232 and 221. Restricting the proof to nonoverlapping token ranges would leave 638 and 652 batches at 2048.
+
+A cross-expert pair holds two independent two-column products in four destination tiles, with a weight change between them. Both use the original K and expert order. No speculative restore crosses such a pair. If half the measured two milliseconds on the down projection scales with batch count, the expected saving is at most 0.19 ms before merge overhead. The host test checked all route orderings, weight loads, prefetch dependencies and ring capacities on every saved visit, both contiguous and strided token ownership and synthetic inputs through 704 tokens per partition.

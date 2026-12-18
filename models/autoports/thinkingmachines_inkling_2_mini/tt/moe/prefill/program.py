@@ -89,6 +89,8 @@ def program(
     transfer = bool(set("JK").intersection(experiment))
     if transfer and (not team or "V" not in experiment or {"J", "K"}.issubset(experiment)):
         raise ValueError("Choose one of J or K with the TV prefill experiment")
+    if "S" in experiment and (not team or "M" not in experiment or transfer):
+        raise ValueError("S requires TM and local PACK copies")
     routes = []
     if team:
         from .grid import extended_grid
@@ -126,11 +128,12 @@ def program(
         "Y": "DUAL_ROUTE",
         "O": "W13_COLUMNS",
         "W": "W13_STREAM",
+        "S": "DISJOINT",
     }
     short_flags = {"F": "COUNT8", "L": "LOOKAHEAD", "Z": "PAD_LAST", "Q": "ROUTE_QUARTERS"}
     quarters = "Q" in experiment
     if resident and set(experiment) - test_flags.keys():
-        raise ValueError("Expected resident XA diagnostics P M X A T U C D V G R B I J K E H N Y O W")
+        raise ValueError("Expected resident XA diagnostics P M X A T U C D V G R B I J K E H N Y O W S")
     if experiment and not resident:
         if set(experiment) - short_flags.keys():
             raise ValueError("Expected short XA diagnostics F, L, Z or Q")

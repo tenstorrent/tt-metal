@@ -5,6 +5,31 @@
 #include "layout.hpp"
 
 namespace ink::moe::prefill::resident {
+#ifdef INK_MOE_DISJOINT
+// Each partition's tokens are ordered by routing worker and local row.
+// Their packed addresses retain this order. The two-way merge checks
+// whether the following expert needs any partial from the current tile.
+inline bool disjoint(const volatile tt_l1_ptr Compact* plan, uint32_t a, uint32_t b) {
+    const uint32_t an = plan->length[a], bn = plan->length[b];
+    const auto* x = plan->token[a];
+    const auto* y = plan->token[b];
+    if (x[an - 1] < y[0] || y[bn - 1] < x[0]) {
+        return true;
+    }
+    uint32_t i = 0;
+    uint32_t j = 0;
+    while (i < an && j < bn) {
+        const uint32_t left = x[i], right = y[j];
+        if (left == right) {
+            return false;
+        }
+        i += left < right;
+        j += right < left;
+    }
+    return true;
+}
+#endif
+
 template <typename Pair, typename Down, typename Mark>
 inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBuffer& factors, Mark mark) {
     const Noc noc;
@@ -33,6 +58,11 @@ inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBu
         for (uint32_t j = g; j < g + 4 && j < count; ++j) {
             if (j + 1 == count || expert(j) != expert(j + 1)) {
                 mask |= 1u << (j - g);
+#ifdef INK_MOE_DISJOINT
+                if (j % 2 == 0 && j + 1 < count && disjoint(plan, plan->list[part][j], plan->list[part][j + 1])) {
+                    mask |= 16u << (j - g);
+                }
+#endif
             }
         }
         f[flags_base + g / 4] = mask;
