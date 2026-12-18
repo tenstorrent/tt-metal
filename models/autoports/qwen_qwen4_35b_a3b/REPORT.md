@@ -195,3 +195,7 @@
   Decision: test_prefill stays a gate unchanged; the new paths become default only when all checks pass (one bounded
   attempt to make the new path as stable as the base at that position, else the base stays default and the speed
   left on the table is recorded).
+- 13:24–13:35 card outage: after devjob's reset following a hung adapter job (vllm_fused_late, rc 125), the card came
+  back without the chip-to-chip ethernet link (every open: TT_FATAL control_plane.cpp:1712 connected_eth_cores).
+  Manual reset of our card only (TT_VISIBLE_DEVICES=0,1 tt-smi -r, under the devjob lock, nothing holding the
+  devices), 90 s wait, open check OK. devjob.sh now opens the mesh after every reset and re-resets at most twice.
