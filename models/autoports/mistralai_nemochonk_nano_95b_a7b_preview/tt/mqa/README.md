@@ -106,6 +106,28 @@ Core map: `MQADecode(..., rects=[(x0, y0, x1, y1) per user], ccl_core=(x, y))`, 
 core 0 the leader. Default: the 8x8 area split by `group_shape`. L1: CB region ~1.0 MB at G=64 (combiner stacks of 16 G
 rows), ~0.6 MB at G <= 16.
 
+### Role form (landing mode) for the fused mixer program
+
+`MQADecode(mesh, cache, B, max_ctx, rects=line_rects(B, free_cores, 32), ccl_core=(10, 8), prog=P, land=dict(...),
+ln=ln_consts(W, wqi_deployed), io=dict(pos=..., pt=..., const=...))` adds the stage's roles (worker cores + CCL core)
+to the host program P (names prefixed "mqa."); `extra` lists the tensors the program touches.
+
+- Placement: decode_layout leaves rows 2, 5, 8 free (33 cores); 32 workers in those rows, CCL core (10, 8). A user's
+  group is a union of up to 3 line rectangles (group multicasts go out once per rectangle).
+- Inputs (all [R,32] tiles, R = rows_for(B)): act (h, bf16, 96 tiles, relay multicast), mqa_idx (fp32: qi_raw 16 |
+  ki_raw 4 | wi 1; streamed first), mqa_qkv (bf16: this chip's q 32 | K|V 16; streamed second). One semaphore
+  (id, count) each on the worker cores.
+- q-LayerNorm: LN(h) Wqi^T = rstd (h Wqi^T - mu c1) with c1 = row sums of the deployed gamma-folded Wqi, plus
+  c2 = Wq_b beta. mu and rstd: each user's act row tile read as 3R 32x32 views (user r owns the face rows = r mod R),
+  min(G, 3R) cores sum SelR x X and SelR x X^2 on TRISC, the leader adds the partial rows (ONES x A) and takes
+  rstd on the SFPU. k-LayerNorm (128 values) on the leader too. The leader multicasts the 4 qI tiles and the kI
+  tile to its group; the owner of position t places kI into its key-tile patch.
+- Order: the indexer path only waits for act and mqa_idx; q / K|V are used after the selection (q exchange after
+  the histogram rounds on the CCL core; K|V append right before the gather), so the q / kv projection streams
+  under the selection.
+- Output: the leader writes each head's 8 d tiles as 2 face rows of 32 B into the relay's mqa_o landing
+  (tile 8h + k, row u % R), then +1 on the relay semaphore (B per chip).
+
 ### Timings (1x4 mesh, standalone program, trace replay of 10 x 5 steps)
 
 Floor = bytes each chip must read per step / 512 GB/s: indexer keys of its (t+1)/4 positions (136 B each) + K|V rows of

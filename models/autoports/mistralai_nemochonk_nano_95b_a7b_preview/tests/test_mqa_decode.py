@@ -299,10 +299,20 @@ def main_time():
             cache = C.MQACache(kv=kv, idx=idx, block_size=BS, num_blocks=nb, nd=nd)
             ncores = os.environ.get("MQA_NCORES", "64")  # cores for the whole batch (G = ncores / batch), or "rows"
             ncores = ncores if ncores == "rows" else int(ncores)
-            dec = D.MQADecode(mesh, cache, batch, ctx + 1, trace=True, **placement(batch, ncores))
+            land = bool(os.environ.get("MQA_LAND"))  # the role form (landings, LayerNorms in the stage)
             ptm = torch.arange(nb - 4, dtype=torch.int32).reshape(batch, per)
-            dec.write_inputs(q=torch.randn(batch, 4096) * 0.5, qi=torch.randn(batch, 512), wi=torch.randn(batch, 4) * 0.01,
-                             kvnew=torch.randn(batch, 512), kinew=torch.randn(batch, 128), pos=[ctx] * batch, pt=ptm)
+            if land:
+                ln = dict(c1=torch.randn(512), c2=torch.randn(512) * 0.1, kg=torch.ones(128), kb=torch.zeros(128))
+                dec = D.MQADecode(mesh, cache, batch, ctx + 1, trace=True, land="self", ln=ln,
+                                  **placement(batch, ncores))
+                dec.write_land(h=torch.randn(batch, 3072), qi_raw=torch.randn(batch, 512) * 10,
+                               ki_raw=torch.randn(batch, 128), wi=torch.randn(batch, 4) * 0.01,
+                               q=torch.randn(batch, 4096) * 0.5, kv=torch.randn(batch, 512), pos=[ctx] * batch, pt=ptm)
+            else:
+                dec = D.MQADecode(mesh, cache, batch, ctx + 1, trace=True, **placement(batch, ncores))
+                dec.write_inputs(q=torch.randn(batch, 4096) * 0.5, qi=torch.randn(batch, 512),
+                                 wi=torch.randn(batch, 4) * 0.01, kvnew=torch.randn(batch, 512),
+                                 kinew=torch.randn(batch, 128), pos=[ctx] * batch, pt=ptm)
             dec.run()
             ttnn.synchronize_device(mesh)
             tid = ttnn.begin_trace_capture(mesh, cq_id=0)
@@ -357,7 +367,7 @@ def main_time():
                 span = max(stages.values())
             floor_b = batch * (min(ctx + 1, 2048) * 1024 + (ctx + 1) * 136) / nd  # per chip (even split)
             floor_us = floor_b / 512e3
-            print(f"TIME b{batch} ctx={ctx} G={dec.G}: {us:.1f} us/step (floor {floor_us:.1f} us, {floor_b / 1e6:.2f} MB/chip)",
+            print(f"TIME b{batch} ctx={ctx} G={dec.G}{' land' if land else ''}: {us:.1f} us/step (floor {floor_us:.1f} us, {floor_b / 1e6:.2f} MB/chip)",
                   flush=True)
             print(f"  stages (max over cores, ticks since first event; span {span} ticks for one untraced run):",
                   " ".join(f"{k}={v}" for k, v in sorted(stages.items())), flush=True)
