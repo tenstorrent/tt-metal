@@ -210,7 +210,7 @@ class Model:
                     src,
                     dst,
                     batch,
-                    reuse=layer.reuse if batch >= 8 else 0,
+                    reuse=layer.reuse_window(batch),
                     striped=layer.striped,
                     pipeline=layer.pipeline and batch >= 8,
                 )

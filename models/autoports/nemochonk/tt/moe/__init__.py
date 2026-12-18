@@ -275,8 +275,13 @@ class MoE:
     half_row = False
     tail_tiles = True
     striped = True
-    reuse = 64
-    cache_level = 0
+    reuse = None
+    cache_level = 2
+
+    def reuse_window(self, batch):
+        if batch < 8:
+            return 0
+        return self.reuse if self.reuse is not None else (96 if batch == 16 else 64)
 
     def bind(self, b, site, old, res, out, profile=False):
         assert b.payload == 8192
