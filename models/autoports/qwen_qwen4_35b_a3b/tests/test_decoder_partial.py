@@ -151,6 +151,24 @@ def main():
                 dt = (time.time() - t0) / 20
                 ttnn.release_trace(md, tr)
                 print(f"traced alone {name}: {dt*1e6:.0f} us")
+        if os.environ.get("LOGITS", "0") == "1":  # serving interface: logits variant, positions, page table, rawbuf
+            dec2 = Qwen4Decoder(md, L, state, B=B, n_layers=NL, lm_head=True, logits_variant=True)
+            dec2.write_page_table(state.page_table.copy())
+            dec2.write_positions([T + 1] * B + [-1] * (32 - B))
+            dec2.load_prefill_slot(0, T + 1)
+            dec2.run_a()
+            dec2.run_b_logits()
+            ttnn.synchronize_device(md)
+            lg = dec2.read_logits()
+            tk = dec2.read_tokens()
+            for b in range(B):
+                top = lg[b].topk(20).indices.tolist()
+                inside = int(tk[b]) in top
+                ok &= inside
+                print(
+                    f"logits variant: user {b} token {int(tk[b])} in top-20 of read_logits {inside}; "
+                    f"finite {bool(torch.isfinite(lg[b]).all())}"
+                )
         print("PASS" if ok else "FAIL")
     finally:
         ttnn.close_mesh_device(md)
