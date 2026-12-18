@@ -863,8 +863,10 @@ bool owl1_enabled() {
 // R2D (DESIGN §2.49): debug hook 2D_RXLAW ("1": MC_RX_S / MC_COL_RX replaced by FIT2's receiver-port law, a
 // multicast whose receivers also take another flow's packets lands at 1 + 0.5 f of its data time; default off until
 // its pick moves are measured). Read once per debug::set generation, per thread.
-// R2D2 (DESIGN §2.56, R2D-1): debug hook 2D_I0RT ("1": the tt in0 senders' shard reads of an L1-sharded input priced on
-// their routes, in0_l1_link_cycles). Read once per debug::set generation, per thread.
+// R2D2 (DESIGN §2.56, R2D-1): the tt in0 senders' shard reads of an L1-sharded input priced on their routes
+// (in0_l1_link_cycles). R2D4 (DESIGN §2.63): default off again: its QB2 move (bs_rm_m1024 4/6/8 -> tr 3/8/8) measured
+// 0.966 in place but 1.022 prepared (exabox 291599); debug hook 2D_I0RT ("1": on; A / B only). Read once per
+// debug::set generation, per thread.
 bool i0rt_enabled() {
     thread_local uint64_t gen = ~uint64_t(0);
     thread_local bool on = false;

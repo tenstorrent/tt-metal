@@ -12268,6 +12268,94 @@ platforms).**
 - Not priced here: a 2D il_starve (S overtaken by F's newer blocks until the slot window closes, per block in
   max-plus) for the stock and read-ahead in1 senders, and the same for the in0 senders over shards (R2D-1's transient).
 
+### 2.62 2D_I0RT and 2D_NATW on by default; what still holds 2D_OWL1 and 2D_RXLAW (R2D3, 2026-12-18)
+
+Branch `tcheda/automatmul-r2d3` (from R2D2 68ef9025f32). Tools: `scratchpad/r2d3/` (`h/`: R2D2's harness, `fz.sh`
+prices one forced 2D configuration with its terms (force=2D, no GATHER), `gat.sh` GATHER and 2D at a measured clock;
+`z/zw.py` per row the compute end, the writer's W_WR span and C_WAIT totals, `z/zc.py` per row and block the compute
+waits; `py/owl.py` out_l1_link_cycles in Python with per-link detail; `krn/`: the DRAM audit with the call's input and
+output shard grids passed to l1s_choice, as the harness does, so the audited pick is the priced one; `dev/r2d3a.sh`:
+the device check).
+
+**The current-head miss: QB2 bs_rm_m1024 (untransposed 4/6/8 1x3 pad, priced 59.98 us; measured 5.0 % slower in place
+and 0.8 % slower prepared than the transposed 3/7/16, §2.56).**
+- The price misses the untransposed in0 senders' shard reads (R2D-1): 4/6/8 is priced 62.2 k cycles against 68.7 k
+  (prepared) / 75.2 k (in place) measured, the transposed 3/7/16 61.2 k against 65.1 k / 65.4 k.
+- **Fix: 2D_I0RT on by default** (R2D2's in0_l1_link_cycles, §2.56: per K block the busiest link or port of every tt
+  in0 sender's shard pages, a floor on the block read). 4/6/8 is priced 61.24 us (64.4 k cycles), and QB2 picks the
+  transposed **3/8/8 1x4** (60.78 us), in place and prepared, on all four QB2 dies. Galaxy keeps 3/7/16 (no move).
+  Debug hook `2D_I0RT=0`: the shard core's port alone (in0_shard_cap), as before (A / B only).
+- Offline (830 runs against 68ef9025f32): 8 moves, all this cell (qb2 in place / prep and d1-d3), nothing else.
+  551-set: 2D rms 0.058 -> 0.057, QB2 0.070 -> 0.069, nothing worse (PICKS n 435 -> 433: the two QB2 bs_rm_m1024
+  records leave the pick set). krn audit (830 runs, the shard grids passed): fabric off 858 programs, fabric on
+  (fabric=1) 857, doors OK, rvl SAFE, no exposure, no build failure. Determinism: two runs bit-identical. Planning max
+  warm 74 ms (12 parallel), 47 ms (2 parallel).
+- **Device (exabox 291599 QB2 p03t06 d0, 291600 Galaxy a09u14 d0, tree 68ef9025f32 with the hooks, ABBA): fails
+  prepared, so I0RT went back off (§2.63).** QB2 in place: new (tr 3/8/8) 61.74 / 62.35 us vs old (4/6/8) 64.20 / 64.14
+  (0.966, pass); forced arms prepared: tr 3/8/8 62.63 / 62.63 vs 4/6/8 61.32 / 61.25 (1.022, fail), tr 3/7/16 60.41 / 60.40
+  (the fastest prepared and in place, 61.14). Galaxy: no move (tr 3/7/16 81.50 in place, 81.19 prepared); forced 3/8/8
+  87.6 / 89.1 vs 4/6/8 93.2 / 85.8.
+
+**2D_NATW on by default.** NATW (§2.49) plans an in-place interleaved weight's natural-order read beside its strips for
+an L1-sharded output; the cheaper wins. Without 2D_OWL1 the strips' price has no output-link term, so the il read never
+wins: on the new default no pick of the 830 runs moves (0 / 332, 0 / 498), the 551-set statistics are identical,
+planning max warm 73 ms. Its one move (with 2D_OWL1: ws_p512 in place) measured 0.815 / 0.864 (QB2) and 0.948 (Galaxy)
+of the strips (§2.49, §2.56). Debug hook `2D_NATW=0`: the strips only (A / B only).
+
+**2D_OWL1 and 2D_RXLAW stay off: the moves on the new default and why each fails.** With 2D_OWL1 (and NATW, I0RT on):
+Galaxy and QB2 bs_cm_m256 prep -> GATHER, Galaxy and QB2 bs_rm_m1024 -> 4/6/16 1x3 pad, QB2 bs_cm_m1024 prep ibw 8 ->
+16 (measured 0.966, passes), ws_p512 in place -> natw (passes) and prep 1x3 pad -> 1x2 (QB2, a tie). With 2D_RXLAW:
+Galaxy bs_cm_m256 and bs_rm_m256 prep -> GATHER, nothing else (the w32 and tra_m128 moves of §2.56 are gone since FIT2).
+- **GATHER is under-priced in cycles, not only by the clock.** At its own measured clock (exabox 290919, Galaxy 1.078
+  GHz, P 2 c 1 k 1) GATHER bs_cm_m256 prep is priced 25.36 us against 32.79 measured (kernel span 34.4 k cycles); the
+  solved clock (0.88-0.91) hides part of it (29.98 us). QB2 (290920, P 3) 20.77 us at 1.344 against 23.43. The 2D ibw 8
+  plan it displaces is priced right in cycles with OWL1 (QB2 27.49 k vs 27.9-28.1 k measured; Galaxy 26.8 k vs 27.5 k).
+  Every move to GATHER measured 11 % slower (Galaxy 32.79 vs 29.54, QB2 23.43 vs 21.14).
+  - **Mechanism 1 (exact): the senders.** GATHER is priced by the interleaved-L1 BANDS model, which splits each band's
+    chunks over four senders at P <= 2, NB >= 8 (astream_out, program5). The GATHER program (bands_program.cpp
+    program_gather, l1s_astream.cpp) does that only for bank-major strips over a long K (`w.kt8 > 0`, never with K read
+    in natural order, §2.7): one sender per band at P <= 2 with 32-row tiles. Debug hook **`BANDS_GSND=1`** prices a
+    BANDS plan over an L1-sharded input (Planner::in_sg set: BuildArgs::gather_in) with the program's rule.
+  - **Mechanism 2: the lone sender's landing and multicast in turn.** Its chunks come from the band's shard cores,
+    inside the rectangles its multicast covers on the same NoC, so a chunk's pages land on links the multicast holds:
+    the period is at least the multicast plus the landing (cost_bands_sim period(), S = 1). Priced 2967 cycles a chunk
+    (multicast 1267 + landing 1699) against the zones' chunk arrivals every 2.7-3.2 k (3.0 k mean; compute's C_W0 on
+    every member, 290919 prof_s16_a).
+  - With the hook: Galaxy bs_cm_m256 P 2 at 1.078 GHz 25.36 -> 26.37 us; the first chunk still arrives ~3 k cycles
+    later than priced (zones: ~7 k vs A0 4.1 k: the four chunks issued at once share the sender's ejection port and
+    land interleaved) and the kernel ends 34.4 k against 28.4 k priced: open (§4 R2D3-2).
+  - **Held (default off)**: on the 830 runs it moves nothing (the GATHER moves under OWL1 / RXLAW vanish with it), but on
+    756 synthetic L1-sharded calls (the 830's K / N / dtypes at M 32 / 64 / 128, ws / bs / bscm in and out) it moves
+    127 picks, 123 of them GATHER variants (onerect -> aside, cs / ks) and 4 GATHER -> 2D, none measured. Those are the
+    L1-sharded decode calls the release sets do not cover; they need their own ABBA before the hook goes on.
+- **What holds 2D_OWL1 and 2D_RXLAW once GATHER is priced (BANDS_GSND=1).** OWL1's moves: Galaxy bs_cm_m256 prep ibw 8
+  -> 16 (measured 1.012, the 75 W clock solve: cycles ordered right, R2D2-3, CAL's), Galaxy and QB2 bs_rm_m1024 ->
+  untransposed 4/6/16 (Galaxy measured 85.9 vs 81.2 us: R2D-1, below), QB2 bs_cm_m1024 prep ibw 8 -> 16 (0.966, passes;
+  today's 4/6/8 pick is 1.6 % slower than the transposed 3/7/16 and 3.4 % slower than 4/6/16: its column-major output's
+  writes, rows y 6-9 6-8 k cycles past compute, the scatter OWL1 prices), ws_p512 -> natw / 1x2 (pass / tie). RXLAW's:
+  Galaxy bs_cm_m256 and bs_rm_m256 prep ibw 8 -> 16 (1.012 / 1.017, the clock), tra_m128_k4096 prep 1x3 pad -> 1x1
+  (1.011, since FIT2 piece 13). Both stay off.
+- **bs_rm_m1024's untransposed losses (R2D-1) are still unpriced.** OWL1 prices the transposed plan's write phase
+  right (Galaxy 3/7/16 prep 64.2 k priced with OWL1 against 64.9 k measured; without it 60.9 k), so with OWL1 on the
+  untransposed 4/6/16 (priced 63.7 k, measured 68.8 k) wins on both platforms; Galaxy measured 85.9 us against 81.2
+  for 3/7/16 (fail). The missing cycles (zones 290798 / 290799, identical on both platforms; `z/zc.py`, `z/zw.py`):
+  - Prepared, +4.6 k on the slowest rows: block 0 reaches the rows of senders r2-r7 at 8.7-9.9 k against 6.3-6.8 k
+    for r0 / r1 (priced fill 6.7 k with I0RT), then rows y 4, 5, 8, 9 (senders r2, r3, r6, r7) wait for in0 1.2 / 1.1 /
+    0.5 k in blocks 1-3 and 0.2-0.3 k every later block (their sender's read + multicast, 4.1-4.5 k + 1.5 k, is the
+    period). Compute ends 61.9-62.2 k (y 2, 3) vs 66.5-66.8 k (y 4, 5, 8, 9).
+  - In place, another +7 k: the permuted strips scatter each writer's columns over all 8 shard columns of its shard
+    row (the writer shard scatter of §2.49), so every NoC1 -x link of shard rows 1-3 carries 4224-8448 flits
+    (out_l1_link_cycles: 8448 busiest, 4224 prepared). The writers of rows y 6-9 then take 16.8 k from their first
+    write to their last (the east writers' first subblock waits up to 10.8 k: (13, 8) on QB2), about twice the busiest
+    link's flits, while the prepared rows' writes follow their compute (1.3 k a subblock). Prepared and in place are
+    priced alike today. NATW removes the scatter (ws_p512: the busiest writer's W_WR 21.7 k -> 10.4 k, §2.49).
+  - Also seen, common to both orientations (not a pick-flipper): the last K block runs 4-4.7 k above the steady
+    block (u 11.0 vs 6.3 k, t 14.9 vs 10.9 k: the subblock writes interleave with the pack), priced as the writer's
+    tail (0.9-2.5 k).
+- **R2D-2 (2D share starvation) not ported.** The cell it concerns ties in time: QB2 dt_dn_bf16_bf4_m1024 in place
+  tr 3/7 1x4 amm ibw 16 (today's pick) 116.10 us vs ibw 8 115.90 (289684), the depth's 6 % in cycles offset by the
+  clock (0.920 vs 0.870 GHz). Porting BLK-1b's il_starve stays §4 R2D2-2.
+
 ### 2.59 Conversion routes made native, and what is left (NAT5, 2026-12-17)
 
 Goal (release bar): every I/O tt-metal's matmul / linear accepts is read and written as given (no extra op). Each
@@ -12643,6 +12731,32 @@ M 32 pcn 8 in0 planner's / tt / amm, M 128 pcn 4; [0,0]-[7,5] pcn 8; [1,1]-[10,8
 either NoC, PCC 0.99996, 20-52 us per producer + consumer pair, no hang. K18 on every launch of the suites, 0 refusals:
 test_automatmul_1d 82, _guard 5, _io 624 (1 skipped, mesh deselected), test_automatmul 177 (2 skipped), _epi 118, _mlp 17,
 _l1s 81 (2 skipped), all passed.
+
+### 2.63 2D_I0RT back off; GATHER's first chunk with its own read-ahead; GATHER at P = 3 (R2D4, 2026-12-18)
+
+Branch `tcheda/automatmul-r2d3` (R2D3's successor). Tools: `scratchpad/r2d4/` (`z/g0.py`, `gch.py`, `gcw.py`: GATHER
+chunk arrivals per member from the compute's C_W0 / C_W1 waits; `z/zload2.py`: zload with the timestamped-data rows;
+`dev/`: the device scripts r2d4sw.sh / r2d4p3.sh / r2d4g.sh / r2d4_gz.py; `dev/alt.sh`: a pick against the best 2D
+and the GATHER plans P 1-4).
+- **2D_I0RT default off again** (debug hook `2D_I0RT=1` turns it on). Its only move (QB2 bs_rm_m1024, in place and
+  prepared, d0-d3: 4/6/8 1x3 pad -> transposed 3/8/8 1x4) measured 0.966 in place but 1.022 prepared (291599, §2.62);
+  "no pick slower" rejects it. The device's fastest on both variants is tr 3/7/16 (60.40 prepared, 61.14 in place), which
+  the price ranks third: the untransposed 4/6/8 is under-priced (R2D-1, §4 R2D3-1) and 3/8/8 vs 3/7/16 is mis-ordered.
+  With I0RT off the 830 runs are bit-identical to the head (cf6fb500acf), 551 identical. 2D_NATW stays on (0 moves).
+- **BANDS_GSND: GATHER's first chunk.** l1s_astream.cpp issues up to 4 of a sender's chunks (`in_flight < 4`; a ring:
+  only chunks whose slots are free) before its first barrier, where the model used astream_out's ACT_RA 2. Priced
+  with GATHER_AHEAD 4 (cost_bands_internal.hpp): Galaxy bs_cm_m256 P 2 A0 4.1 k -> 6.7 k cycles against 5.7-7.9 k
+  measured per group (290919 s16_a, z/g0.py), its price at the measured 1.078 GHz 26.37 -> 28.77 us (measured 32.79; the
+  rest: the first three chunk periods run 3.1-4.0 k against 2.7 k later, and compute + writes end 3 k later than priced;
+  open, §4 R2D3-2). Hook still default off: on the 830 runs it moves nothing; on the 756 synthetic L1-sharded decode
+  calls 175 moves (GATHER variants, a few GATHER -> 2D). Offline with the hook on: krn audit of those calls clean fabric
+  off / on (783 programs), deterministic, planning warm <= 90 ms. Device ABBA: §4 R2D4-1.
+- **GATHER at P = 3 (S = 4 senders per band) is priced light.** QB2 bs_cm_m256 P 3 (290920 s16_a, forced): A0 3.4-4.0 k
+  cycles priced against 7.4-8.0 k (bands of 3 rows) / 5.0-5.5 k (2 rows) measured, the chunk period 1.51 k (the next
+  sender's multicast after the valid) against 2.67 k on every band; 20.77 vs 23.43 us. No release-set pick is GATHER P
+  3 (default, GSND, OWL1); on synthetic L1-sharded calls at M 96-512 (the 830's K / N / dtypes, ws / bs / bscm) 188 of
+  1512 picks are (251 with GSND), often within a few % of the best 2D (QB2 4096 x 2048 bf8 M 256 ws: 38.89 vs 2D 39.45;
+  Galaxy 4096 x 2048 M 192: 45.08 vs 47.49). Device check and sender zones queued (§4 R2D4-2).
 
 ## 3. Rejected or removed: do not retry
 
@@ -14698,6 +14812,19 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   FIT2) measures 1.2-1.7 % (11 %) slower. CAL's activity-to-clock map; OWL1 cannot land before it.
 - **R2D2-4 (§2.56): QB2 bs_cm_m256 prep moves to ibw 16 with OWL1 too (+5.5 %, 290920)**, as on the Galaxy (R2D2-3):
   its zones (`/data/tcheda/ibwx/out_290920/f_k256`, not analysed yet) next to 290919's.
+- **R2D3-1 (§2.62): R2D-1's prices, as zoned.** (a) The untransposed in0 senders over a block-sharded input: block 0
+  reaches rows y 4-9 at 8.7-9.9 k cycles against 6.3-6.8 k for y 2-3 (priced 6.7 k with I0RT), and the senders of shard
+  rows 1 and 3 (r2, r3, r6, r7) pace their rows by 1.2 / 1.1 / 0.5 k in blocks 1-3 and 0.2-0.3 k later (read 4.1-4.5 k
+  + multicast 1.5 k): +4.6 k at the slowest row. The slow set is still not the routes' (the shard cores at y 3 and 5 are
+  compute cores like those at y 2 and 4); next: zone the shard cores' NoC1 ports. (b) In place, the permuted strips'
+  writer scatter: the writers of rows y 6-9 take about twice the busiest NoC1 -x link's flits (16.8 k vs 8448), east
+  writers first; a wormhole / ejection hold over the whole shard row ring is the candidate. Priced alike in place and
+  prepared today. Both are needed before 2D_OWL1 (it moves bs_rm_m1024 to the untransposed 4/6/16 on both platforms).
+- **R2D3-2 (§2.62): GATHER's price.** Held hook BANDS_GSND prices the GATHER program's senders (one per band at P <= 2)
+  and the lone sender's landing serial with its multicast (chunk period right on Galaxy bs_cm_m256: 2.97 vs 3.0 k).
+  Still open: the first chunk (~7 k vs 4.1 k priced: the chunks issued at once share the sender's ejection port) and
+  QB2's P 3 plan (four senders, 20.77 vs 23.43 us at 1.344 GHz); then an ABBA of the hook's 127 moves on L1-sharded
+  decode calls (GATHER variants) before it goes on.
 
 - **ICACHE-1 (§2.60): the instruction-cache layout effect.** Loops over their RISC's cache: the 1D in0 senders (NC,
   650-1100 B), the 1D in0r_il receiver (NC, 540-610 B), the writer subblock loop (NC, 1.2 KB), wstream (NC, 2.1 KB),
@@ -14705,6 +14832,13 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   wstream (BANDS prep up to +0.5 %), astream_out (ROWS +0.35 %), mm2d_in1_sender_writer (1D, +0.1-0.2 %, cold fetch). The
   systemic fix is the I$ prefetcher (kernel-scoped hook `amm_icpf.h`, off; A / B staged, user approval pending);
   without it, wstream / astream_out below their caches need the reader state machines rewritten (§2.60).
+- **R2D4-1 (§2.63): BANDS_GSND's device ABBA.** The synthetic cells it moves (17 QB2 / 19 Galaxy, moved variants), old
+  vs new vs tt's best: queued at the end of exabox 291749 / 291750 (r2d4g.sh on tree 872657ddae9). Lands on if new <= old
+  and <= tt on every cell.
+- **R2D4-2 (§2.63): GATHER P = 3 (S = 4) under-priced.** A0 and the chunk period (1.51 vs 2.67 k) both light; the pick
+  against plan="2D", plan="gather:P=2" and the S = 1 probe plan="gather:P=3,S=1", ABBA, + tt, on 4 cells per platform,
+  and per-chunk sender stamps (r2d4_gz.py: G_ISS / G_LAND / G_MCI / G_VAL) queued in 291749 / 291750 (r2d4p3.sh). Ruled
+  out: cross-band serialization of far-corner multicasts (stacked bands' far senders measured independent, MEAS_dm s9A).
 - **PIN-1 (2026-12-17, §2.47): microsecond latencies with an AICLK mechanism.** L_L1_US, L_PAGE_DRAM(_US), L_PAGE_L1,
   L_RD_IN1, L_WR_US, L_NOC_US, ROWS_FIXED_US, the launch floors (DISP_E / DISP_CB, FLOOR_A / B, OVH_A / B),
   XRD_LOOP_US, CONV_FIXED_US were measured at ~1.35 GHz and are priced as fixed times; NoC hops, L1 access, the
