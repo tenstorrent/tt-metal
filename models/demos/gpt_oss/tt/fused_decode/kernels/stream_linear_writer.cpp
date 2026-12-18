@@ -709,13 +709,23 @@ void kernel_main() {
                 invalidate_l1_cache();
                 const uint32_t* words = reinterpret_cast<const uint32_t*>(src);
 #ifdef LM_TOPK
+#ifdef LM_RR_C
+                // LM_RR_C = C, LM_RR_B = banks (the round-robin BF8 layout, dflash/lm_head.py padded_lm_head
+                // round_robin: slot n holds output column tile (n % C) banks + n / C). The scan is then not in index
+                // order, so equal keys compare their indices (ties to the lower index, as the merges).
+                const uint32_t n_out = (n % LM_RR_C) * LM_RR_B + n / LM_RR_C;
+                constexpr bool tie_idx = true;
+#else
+                const uint32_t n_out = n;
+                constexpr bool tie_idx = false;
+#endif
                 for (uint32_t r = 0; r < rows; ++r) {
                     int32_t* k_ = tk[r];
                     uint32_t* i_ = ti[r];
                     int32_t thr = k_[KT - 1];
                     auto ins = [&](int32_t key, uint32_t idx) __attribute__((always_inline)) {
                         uint32_t p = KT - 1;
-                        while (p > 0 && key > k_[p - 1]) {
+                        while (p > 0 && (key > k_[p - 1] || (tie_idx && key == k_[p - 1] && idx < i_[p - 1]))) {
                             k_[p] = k_[p - 1];
                             i_[p] = i_[p - 1];
                             --p;
@@ -730,14 +740,15 @@ void kernel_main() {
 #else
                         const uint32_t* w = words + (f * row_face + r * half_row) / 4;
 #endif
-                        const uint32_t base = n * 32 + f * 16;
+                        const uint32_t base = n_out * 32 + f * 16;
                         for (uint32_t i = 0; i < 8; ++i) {
                             const uint32_t v = w[i];
                             if (thr >= 0) {
                                 // both values' keys <= thr (>= 0) unless one is positive with magnitude bits > thr:
                                 // per 16-bit half, ((h | 0x8000) - (thr + 1)) keeps bit 15 iff (h & 0x7FFF) > thr,
-                                // and ~h's bit 15 is the sign test (no borrow crosses the halves)
-                                const uint32_t k2 = static_cast<uint32_t>(thr + 1) * 0x00010001u;
+                                // and ~h's bit 15 is the sign test (no borrow crosses the halves). (tie_idx: >= thr,
+                                // equal keys go on to the index test)
+                                const uint32_t k2 = static_cast<uint32_t>(tie_idx ? thr : thr + 1) * 0x00010001u;
                                 if ((((v | 0x80008000u) - k2) & ~v & 0x80008000u) == 0) {
                                     continue;
                                 }
@@ -746,10 +757,10 @@ void kernel_main() {
                             int32_t hi = static_cast<int32_t>(v) >> 16;
                             lo ^= (lo >> 31) & 0x7FFF;
                             hi ^= (hi >> 31) & 0x7FFF;
-                            if (lo > thr) {
+                            if (lo > thr || (tie_idx && lo == thr && base + 2 * i < i_[KT - 1])) {
                                 ins(lo, base + 2 * i);
                             }
-                            if (hi > thr) {
+                            if (hi > thr || (tie_idx && hi == thr && base + 2 * i + 1 < i_[KT - 1])) {
                                 ins(hi, base + 2 * i + 1);
                             }
                         }

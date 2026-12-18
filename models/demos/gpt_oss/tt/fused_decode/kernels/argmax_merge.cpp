@@ -176,7 +176,7 @@ void kernel_main() {
     static_assert(2 * rows <= 16, "a 64-byte slot holds [key, id] for 8 rows");
 #ifdef SAMPLE
     static_assert(kind == 1, "SAMPLE: the verify merge");
-    static_assert(n_lists * ARGMAX_RING <= 64, "SAMPLE: at most 64 candidates per row");
+    static_assert(n_lists * ARGMAX_RING <= 128, "SAMPLE: at most 128 candidates per row");
 #endif
 
     const auto s_in = TensorAccessor(in_args, get_arg_val<uint32_t>(0), in_page);
@@ -227,7 +227,7 @@ void kernel_main() {
             pl[(r * n_lists + c) * 2 + 1] = voff + l[(c * rows + r) * 2 + 1];
         }
 #ifdef SAMPLE_RUNS
-        static_assert(n_lists <= 16, "SAMPLE_RUNS: at most 16 lists");
+        static_assert(n_lists <= 32, "SAMPLE_RUNS: at most 32 candidates per device");
         sort_run(pl + r * n_lists * 2, n_lists);
 #endif
     }

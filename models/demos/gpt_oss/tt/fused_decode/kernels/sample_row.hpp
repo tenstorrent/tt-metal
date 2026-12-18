@@ -125,9 +125,9 @@ inline uint32_t row_weights_runs(volatile tt_l1_ptr uint32_t* cand, uint32_t L, 
 }
 
 // sort one row's n [key, id] pairs in place by (key desc, id asc), pads last (SAMPLE_RUNS: a device's run before the
-// exchange); insertion on the packed words, n <= 16
+// exchange); insertion on the packed words, n <= 32
 inline void sort_run(volatile tt_l1_ptr uint32_t* q, uint32_t n) {
-    uint64_t w[16];
+    uint64_t w[32];
     for (uint32_t c = 0; c < n; ++c) {
         const uint32_t id = q[2 * c + 1];
         const uint64_t x =

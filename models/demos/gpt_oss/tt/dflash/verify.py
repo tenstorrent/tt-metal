@@ -63,8 +63,9 @@ BA_SLICES = 26  # block attention slices per (kv head, tile group), capped by th
 BA_EXCLUDE = [(1, 1), (2, 1), (3, 1)]
 LM_READERS = 2  # the BF8 head's padded layout (the rescore reads it)
 # DFLASH_SAMPLE: temperature / top-k / top-p DFlash (dflash/argmax.py sample, kernels/argmax_merge.cpp SAMPLE): the
-# merge draws every verify row's token from the devices' rescored candidates, 12 per device and row (the rescore's
-# grid-width limit; the draw keeps the top min(top_k, 32) of the 48)
+# merge draws every verify row's token from the devices' candidates, each device's exact top SAMPLE_K per row (the
+# sampled verify's LM head streams the BF8 head, not the BFP4 prescreen: see FusedVerify), so the draw's top
+# min(top_k, 32) of the 4 x 32 is the row's global top min(top_k, 32) whatever the vocabulary shards hold
 SAMPLE = __import__("os").environ.get("DFLASH_SAMPLE", "0") == "1"
 # DFLASH_SAMPLE_LEV (with DFLASH_SAMPLE): the drafter merge draws its drafts from the drafter's candidates and the
 # verify merge accepts them with min(1, p / q) (Leviathan; dflash/argmax.py lev). DFLASH_SAMPLE_LEV_N: each device's
@@ -76,7 +77,8 @@ SAMPLE_LEV_N = int(__import__("os").environ.get("DFLASH_SAMPLE_LEV_N", "8"))
 # speculative sampling; kernels/argmax_merge.cpp TREE_DRAFT / TREE_VERIFY, row_attn_reader.cpp RA_TREE, ba_reader.cpp
 # BA_SPEC_TREE, stream_linear_writer.cpp QKV_TREE, kv_move.cpp). Greedy rounds never draft a tree (q one-hot).
 TREE = SAMPLE_LEV and __import__("os").environ.get("DFLASH_TREE", "0") == "1"
-LM_PRESCREEN = 12 if SAMPLE else 8  # each row's best candidates per stage-1 core (argmax.py B1_SAMPLE_PER_DEVICE)
+LM_PRESCREEN = 12 if SAMPLE else 8  # each row's best candidates per BFP4 stage-1 core (the greedy verify, the drafter)
+SAMPLE_K = 32  # (DFLASH_SAMPLE, <= 8 rows) each device's candidates per row: argmax.py MAX_SAMPLE_TOP_K
 LM_PRESCREEN_READERS = 3  # the BFP4 stage-1 head's readers per bank
 QKV_WAIT_SEM = 3  # the QKV writers -> the attention cores (Q and the block's K / V rows written)
 
@@ -324,7 +326,11 @@ class FusedVerify:
             down_bal_plan=bal_plan,
         )
         # LM head, two stages: the BFP4 head keeps each row's LM_PRESCREEN best columns per core; the device's best
-        # per row are rescored with the BF8 weights (laid out round-robin over the banks for the rescore's reads)
+        # per row are rescored with the BF8 weights (laid out round-robin over the banks for the rescore's reads).
+        # The sampled verify (DFLASH_SAMPLE, <= 8 rows: exact top-k draws) streams the BF8 head itself instead (the
+        # same round-robin weights, the same logits as the rescore's) keeping each row's SAMPLE_K best per core; the
+        # device's SAMPLE_K best per row (LMRescore select) go to the merge. A BFP4 prescreen cannot guarantee a
+        # device's true top 32: a column ranked below its prescreen cut can still rank in the BF8 top 32.
         term = model.decode_terminal
         self.vd = term.vd
         cache_dir = os.environ.get("TT_CACHE_PATH")
@@ -338,18 +344,40 @@ class FusedVerify:
         assert n4 >= self.vd and lm_n >= self.vd
         self.lm_n4 = n4
         self.lm_n = lm_n
-        self.lm_head = LinearStream(
-            mesh,
-            H // TILE,
-            n4,
-            ttnn.bfloat4_b,
-            readers=LM_PRESCREEN_READERS,
-            out_mode=6,
-            prefetch_cols=LM_HEAD_STREAM_PREFETCH,
-            rows=M,
-            out_page_bytes=8 * LM_PRESCREEN,  # the top-K lists: one page per (core, row)
-        )
-        self.rescore = LMRescore(mesh, M, LM_PRESCREEN, len(self.lm_head.assignments), H)
+        self.lm_exact = SAMPLE and M <= 8  # (the sample merge's verifies: ArgmaxGather sample below)
+        self.lm_k = SAMPLE_K if self.lm_exact else LM_PRESCREEN
+        if self.lm_exact:
+            banks = mesh.dram_grid_size().x
+            self.lm_head = LinearStream(
+                mesh,
+                H // TILE,
+                lm_n,
+                ttnn.bfloat8_b,
+                readers=LM_READERS,
+                out_mode=6,
+                prefetch_cols=LM_HEAD_STREAM_PREFETCH,
+                rows=M,
+                out_page_bytes=8 * self.lm_k,
+            )
+            # (stream_linear_writer.cpp LM_RR_C: slot n of the round-robin layout is column tile (n % C) banks + n / C)
+            self.lm_defines = [("LM_TOPK", str(self.lm_k)), ("LM_RR_C", str(lm_n // TILE // banks)),
+                               ("LM_RR_B", str(banks))]  # fmt: skip
+            self.lm_head_w = self.lm_w8
+        else:
+            self.lm_head = LinearStream(
+                mesh,
+                H // TILE,
+                n4,
+                ttnn.bfloat4_b,
+                readers=LM_PRESCREEN_READERS,
+                out_mode=6,
+                prefetch_cols=LM_HEAD_STREAM_PREFETCH,
+                rows=M,
+                out_page_bytes=8 * LM_PRESCREEN,  # the top-K lists: one page per (core, row)
+            )
+            self.lm_defines = [("LM_TOPK", str(LM_PRESCREEN))]
+            self.lm_head_w = self.lm_weights
+        self.rescore = LMRescore(mesh, M, self.lm_k, len(self.lm_head.assignments), H, select=self.lm_exact)
 
         rep = ttnn.ReplicateTensorToMesh(mesh)
         dram, l1 = ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG
@@ -380,7 +408,7 @@ class FusedVerify:
         self.union, self.weights = union_buffers(mesh, M)
         self.act = act_buffer(mesh, inter_pad, M)
         self.lists1 = ttnn.from_torch(  # the BFP4 stage's per-core top-K lists
-            torch.zeros(len(self.lm_head.assignments) * M, LM_PRESCREEN * 2, dtype=torch.int32),
+            torch.zeros(len(self.lm_head.assignments) * M, self.lm_k * 2, dtype=torch.int32),
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=mesh,
@@ -388,7 +416,7 @@ class FusedVerify:
             mesh_mapper=rep,
         )
         self.lists = ttnn.from_torch(
-            torch.zeros(1, LM_PRESCREEN * M * 2, dtype=torch.int32),
+            torch.zeros(1, self.lm_k * M * 2, dtype=torch.int32),
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=mesh,
@@ -434,7 +462,7 @@ class FusedVerify:
         self.argmax_gather = ArgmaxGather(
             mesh,
             M,
-            LM_PRESCREEN,
+            self.lm_k,
             self.vd,
             kind=1,
             sample=SAMPLE and M <= 8,
@@ -601,7 +629,7 @@ class FusedVerify:
             pending.x.deallocate(True)
             gamma = self.gamma_final if i + 1 == len(self.layers) else self.gamma_in[i + 1]
             pending = PendingBoundary(b, res, gamma, self.partial, "moe", sent=True)
-        self.lm_head(pending, self.lm_weights, self.lists1, extra_defines=[("LM_TOPK", str(LM_PRESCREEN))])
+        self.lm_head(pending, self.lm_head_w, self.lists1, extra_defines=self.lm_defines)
         self.rescore(self.lists1, pending.x, self.lm_w8, self.lists)
         self.argmax_gather(self.lists, self.tokens, self.result, accept=self.accept)
         pending.x.deallocate(True)
