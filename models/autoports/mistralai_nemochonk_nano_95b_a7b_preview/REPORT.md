@@ -117,6 +117,23 @@ gdp_mixer 32 x 54.0 us = 1.73 ms (floor 32.0/program, 1.69x); moe_ffn 28 x 96.1 
 mqa_mixer 8 x 126.9 = 1.02 ms; dense_ffn 4 x 43.2 = 0.17 ms (1.10x); lm_head ~0.46 ms (418 us floor).
 B=16 build: L1 OOM on one core (8 MQA blocks each allocate their own CCL staging) — being shared.
 
+## Served path with fused traced decode (13:16Z, job served_fused2 at the commit after 6833127436b; B=1, interim MQA)
+- Smoke: 17*23 -> '391' (reasoning then content); 'Red, yellow, and blue.'; prefix_check PASS (1152 cached, 64/64
+  identical, logprob diff 0); prefix + device grammar PASS (242 decode steps, host share 0).
+- Trace safety: the decode traces were re-captured 15 times in the run (567 ms in all, ~38 ms each) when prefill had
+  left live post-capture buffers (program-cache buffers of newly compiled prefill shapes).
+- API parameter tests (tt-inference-server 560d03f, 22 tests): 11 pass, 11 fail — every failure is an empty or
+  missing `message.content`: the model always reasons first (reasoning_effort accepts only low/high/max, absent =
+  high; vLLM rejects chat_template_kwargs for Mistral tokenizers, so the suite's thinking switch cannot apply) and
+  the tests' max_tokens (32-1024) ends inside the reasoning. Failing: test_stop[stop_seq0], verbatim_echo,
+  non_uniform_seeding, all 8 test_penalties cases (baseline and penalized replies both empty in several). Class:
+  the test asks for content the model does not produce within the budget; probe run with reasoning_effort low
+  injected (serving/api_reasoning_low.py) to show each parameter works: pending. Results per commit below.
+
+| commit | pass | fail | note |
+|---|---|---|---|
+| (served_fused2, 13:50Z) | 11 | 11 | all failures: empty content (model always reasons) |
+
 ## Prefix caching, served (07:55Z, job prefix1; serving/prefix_check.py, interim decode vehicle)
 Second chat turn extending a 1178-token first turn: 1152 of 1212 prompt tokens served from the cache (GDP state
 restored from the snapshot at 1152); the same turn with another cache_salt (cold prefill): greedy tokens identical

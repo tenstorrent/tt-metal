@@ -46,6 +46,9 @@ if [[ " $* " == *" prefix "* ]]; then
   python3 $M/serving/prefix_grammar_check.py $PORT $NEMOCHONK_STATS_PATH $POUT/prefix_grammar.json
   cat "$NEMOCHONK_STATS_PATH" 2>/dev/null; echo
 fi
+if [[ " $* " == *" apilow "* ]]; then  # probe run: reasoning_effort low injected (serving/api_reasoning_low.py)
+  PYTHONPATH=$M/serving:${PYTHONPATH:-} bash $M/tools/api_tests.sh $PORT mistralai/NemoChonk-Nano-95B-A7B-Preview $ROOT/runs/nemochonk-claude/apilow_$(date +%H%M) -p api_reasoning_low 2>&1 | tail -30
+fi
 if [[ " $* " == *" api "* ]]; then
   bash $M/tools/api_tests.sh $PORT mistralai/NemoChonk-Nano-95B-A7B-Preview $ROOT/runs/nemochonk-claude/api_$(date +%H%M) 2>&1 | tail -30
 fi

@@ -9,6 +9,6 @@ ROOT=/home/ttuser/bringup-nemochonk-claude/ext2
 mkdir -p "$OUT"
 source $ROOT/apitest-venv/bin/activate
 cd $ROOT/tt-inference-server
-PYTHONPATH=$PWD python -m pytest llm_module/test_vllm_chat_completions.py -q -p no:cacheprovider \
+PYTHONPATH=$PWD:${PYTHONPATH:-} python -m pytest llm_module/test_vllm_chat_completions.py -q -p no:cacheprovider \
   --endpoint-url http://127.0.0.1:$PORT/v1/chat/completions --model-name "$NAME" \
   --output-path "$OUT" --task-name vllm_chat_completions "$@" 2>&1 | tail -80
