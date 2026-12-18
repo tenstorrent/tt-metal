@@ -307,7 +307,9 @@ others never win or round away); 1.0 / 2.0 / -1.0 change it. DETREP reruns now r
 B=32 (r42), with the fix all 6 patterns give bit-identical outputs at B=1 4K / 32K, B=4 32K, B=32 4K / 32K (r42).
 
 Fix: zero the q, iq, k (tail owner) and gate (leader) gather tiles before the row pulls (before the projection-ready
-wait, off the critical path).
+wait, off the critical path); QSA_GQZERO=2, the default. B=32 4K went from about 865 to 892 us with it (r43); QSA_GQZERO=1
+(q tiles only: k / gate rows >= 8 never mix into rows 0..7) is the candidate to take that back, not yet measured.
+203857e817e (bisected by the harness agent) grew the DM scratch (pos area 256 -> 512 B), which moved every later CB.
 
 ## Limits and next steps
 
