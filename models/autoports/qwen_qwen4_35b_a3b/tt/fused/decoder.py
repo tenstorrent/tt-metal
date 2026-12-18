@@ -15,7 +15,7 @@ import inspect
 
 import torch
 from tt.fused.common import active_tensor, write_active
-from tt.fused.gdn_layer import GdnAttnLayer, GdnShared, dev
+from tt.fused.gdn_layer import GdnAttnLayer, GdnShared, dev, link_decoder
 from tt.fused.lmhead import LmHead, params_tensor, tokens_tensor
 from tt.fused.moe_layer import MoeLayer
 from tt.fused.ple import PleLayer, emb_tensor
@@ -112,6 +112,8 @@ class Qwen4Decoder:
         if lm_head and logits_variant:
             self.lm_l = LmHead(sh, L, B, self.h_final, self.params, self.tokens, dbg_logits=True)
             self.prog_bl = self.prog_b[:-1] + [("lmhead_logits", lambda: self.lm_l.run(0))]
+        # resident HC blob: each linked program prefetches its successor's HC-mix weights (bit-identical; docs/HC_MIX.md)
+        self.res_links = link_decoder(self)
         self.traces = None
 
     # -- untraced ------------------------------------------------------------------------------------------------
