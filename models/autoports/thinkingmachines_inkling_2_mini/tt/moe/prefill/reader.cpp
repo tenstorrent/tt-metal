@@ -4,6 +4,60 @@
 #include "api/semaphore.h"
 #include "layout.hpp"
 
+#ifdef INK_MOE_REUSE_PAIR
+// If adjacent rows of the worker grid process the same expert, load
+// each 32-channel stripe once and broadcast down that worker column.
+template <typename Tensor>
+inline void shared_pair(const Tensor& pair, uint32_t base, uint32_t x, uint32_t first, uint32_t last) {
+    constexpr uint32_t chunk = 16;
+    const uint32_t peers = last - first;
+    const Noc noc;
+    Semaphore<> ready(3), sent(4);
+    DataflowBuffer buf(1);
+    for (uint32_t offset = 0; offset < 144; offset += chunk) {
+        buf.reserve_back(chunk);
+        if (my_y[0] == first) {
+            for (uint32_t i = 0; i < chunk; ++i) {
+                noc.async_read(pair, buf, 2048, {.page_id = base + offset + i}, {.offset_bytes = i * 2048});
+            }
+            noc.async_read_barrier();
+            ready.wait_min(peers);
+            ready.set(0);
+            if (peers == 1) {
+                noc.async_write(
+                    buf, UnicastEndpoint{}, chunk * 2048, {}, {.noc_x = x, .noc_y = last, .addr = buf.get_write_ptr()});
+                noc.async_write_barrier();
+                sent.up(noc, x, last, 1);
+            } else {
+                const uint32_t y_start = noc_index == 0 ? first + 1 : last;
+                const uint32_t y_end = noc_index == 0 ? last : first + 1;
+                noc.async_write_multicast(
+                    buf,
+                    MulticastEndpoint{},
+                    chunk * 2048,
+                    peers,
+                    {},
+                    {.noc_x_start = x,
+                     .noc_y_start = y_start,
+                     .noc_x_end = x,
+                     .noc_y_end = y_end,
+                     .addr = buf.get_write_ptr()});
+                noc.async_write_barrier();
+                sent.set(1);
+                sent.set_multicast(noc, x, y_start, x, y_end, peers);
+                noc.async_write_barrier();
+                sent.set(0);
+            }
+        } else {
+            ready.up(noc, x, first, 1);
+            sent.wait_min(1);
+            sent.set(0);
+        }
+        buf.push_back(chunk);
+    }
+}
+#endif
+
 void kernel_main() {
     constexpr auto a = TensorAccessorArgs<0>();
     constexpr auto b = TensorAccessorArgs<a.next_compile_time_args_offset()>();
@@ -42,6 +96,17 @@ void kernel_main() {
         const uint32_t expert = plan->expert[i * 8 + worker / 9];
         pairs[2 * i] = pairs[512 + 2 * expert];
         pairs[2 * i + 1] = pairs[513 + 2 * expert];
+#ifdef INK_MOE_REUSE_DOWN
+        // Mark the last use of each down stripe within this wave.
+        uint32_t retire = 1u << 7;
+        for (uint32_t k = 0; k < 7; ++k) {
+            const uint32_t slot = 8 * i + k;
+            if (plan->expert[slot] != plan->expert[slot + 1]) {
+                retire |= 1u << k;
+            }
+        }
+        pairs[768 + i] = retire;
+#endif
     }
     factors.push_back(1);
 #endif
@@ -49,8 +114,32 @@ void kernel_main() {
     for (uint32_t wave = 0; wave < waves; ++wave) {
         const uint32_t slot = wave * 8 + worker / 9;
         const uint32_t expert = plan->expert[slot];
-        ink::stream<1, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
+        const uint32_t base = (expert * 9 + worker % 9) * 144;
+#ifdef INK_MOE_REUSE_PAIR
+        // The previous activation barrier retires all previous column
+        // groups before a new group can post to a reused semaphore.
+        Semaphore<>(6).wait_min(2 + wave);
+        uint32_t first = slot, last = slot;
+        while (first > wave * 8 && plan->expert[first - 1] == expert) {
+            --first;
+        }
+        while (last < wave * 8 + 7 && plan->expert[last + 1] == expert) {
+            ++last;
+        }
+        if (first != last) {
+            const uint32_t y0 = my_y[0] - worker / 9;
+            shared_pair(pair, base, my_x[0], y0 + first % 8, y0 + last % 8);
+        } else
+#endif
+        {
+            ink::stream<1, 144, 8>(pair, base);
+        }
         for (uint32_t col = wave * 8; col < wave * 8 + 8; ++col) {
+#ifdef INK_MOE_REUSE_DOWN
+            if (col != wave * 8 && plan->expert[col] == plan->expert[col - 1]) {
+                continue;
+            }
+#endif
             const uint32_t start = (plan->expert[col] * 72 + worker) * 9;
             weights.reserve_back(9);
             for (uint32_t j = 0; j < 9; ++j) {
@@ -60,4 +149,7 @@ void kernel_main() {
             weights.push_back(9);
         }
     }
+#ifdef INK_MOE_REUSE_PAIR
+    noc.async_atomic_barrier();
+#endif
 }

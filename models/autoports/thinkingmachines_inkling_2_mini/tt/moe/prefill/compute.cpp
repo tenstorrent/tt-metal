@@ -141,6 +141,9 @@ void kernel_main() {
         x.pop_front(72);
 
         activation.wait_front(72);
+#ifdef INK_MOE_REUSE_DOWN
+        const uint32_t retire = factors.read_tile_value<uint32_t>(0, 768 + wave);
+#endif
 #ifndef INK_MOE_EXACT
         reconfig_data_format<SrcOrder::Reverse>(47, 48);
         matmul_block_init(47, 48);
@@ -169,7 +172,12 @@ void kernel_main() {
             for (uint32_t j = 0; j < 9; ++j) {
                 matmul_block(47, 48, slot * 9 + j, j, 0, 0, 1, 1, 1);
             }
-            weights.pop_front(9);
+#ifdef INK_MOE_REUSE_DOWN
+            if (retire & (1u << slot))
+#endif
+            {
+                weights.pop_front(9);
+            }
             store_tiles<49>();
 #ifdef INK_MOE_EXACT
             partial.wait_front(1);

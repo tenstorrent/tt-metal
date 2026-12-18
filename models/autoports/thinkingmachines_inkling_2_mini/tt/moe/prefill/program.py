@@ -9,7 +9,7 @@ from ...layer import buffer, kernel, workers
 from ..program import FP32_COPIES
 
 
-def program(x, weights, out, rows, *, records=None, exact=False, low_x=None, low_a=False, share=False):
+def program(x, weights, out, rows, *, records=None, exact=False, low_x=None, low_a=False, share=False, reuse=""):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
     if not 1 <= rows <= 2048 or tuple(x.shape) != (32 * blocks, 2304) or tuple(out.shape) != tuple(x.shape):
@@ -40,6 +40,18 @@ def program(x, weights, out, rows, *, records=None, exact=False, low_x=None, low
         if not split:
             raise ValueError("Shared reads require 16-token groups")
         flags.append(("INK_MOE_SHARE_INPUT", "1"))
+    if reuse and (not scaled or not exact or reuse not in ("down", "pair", "both")):
+        raise ValueError("Weight reuse is tested with exact, scaled prefill")
+    pair = reuse in ("pair", "both")
+    if pair:
+        flags.append(("INK_MOE_REUSE_PAIR", "1"))
+    if reuse in ("down", "both"):
+        flags.append(("INK_MOE_REUSE_DOWN", "1"))
+    sem_ids = [6, 7]
+    if share:
+        sem_ids.append(5)
+    if pair:
+        sem_ids.extend((3, 4))
     compute = fp32_compute_config(
         math_fidelity=ttnn.MathFidelity.HiFi4,
         unpack_to_dest_fp32=FP32_COPIES + ((51,) if exact else ()),
@@ -80,7 +92,7 @@ def program(x, weights, out, rows, *, records=None, exact=False, low_x=None, low
         ],
         cbs=[
             buffer(cores, 0, ttnn.bfloat16, 72),
-            buffer(cores, 1, ttnn.bfloat16, 16),
+            buffer(cores, 1, ttnn.bfloat16, 32 if pair else 16),
             *([] if split else [buffer(cores, 6, ttnn.bfloat16, 72)]),  # persistent 32-token row-major X stripe
             buffer(cores, 7, ttnn.bfloat16, 72),  # gathered 32 expert inputs
             buffer(cores, 16, ttnn.float32, blocks * (2 if low_a else 1)),
@@ -96,9 +108,7 @@ def program(x, weights, out, rows, *, records=None, exact=False, low_x=None, low
             *([buffer(cores, 52, ttnn.float32, 1)] if scaled else []),
             buffer(cores, 50, ttnn.float32, 42),  # expert assignments and valid counts
         ],
-        semaphores=[
-            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in ((5, 6, 7) if share else (6, 7))
-        ],
+        semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in sem_ids],
     )
 
 
