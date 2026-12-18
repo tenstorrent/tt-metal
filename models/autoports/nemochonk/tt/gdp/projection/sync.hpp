@@ -82,8 +82,8 @@ template <uint32_t slot = 6>
 inline void publish_rotating(uint32_t idx, uint32_t me, uint32_t panel, uint32_t units, bool more) {
     const uint32_t peers = peer_args(idx);
     const uint32_t addr = get_semaphore(slot);
-#ifdef NEMO_ROLLING_ENTRY
-    static_assert(slot == 6);
+#if defined(NEMO_ROLLING_ENTRY) || defined(NEMO_ROLLING_DOWN)
+    static_assert(slot == 6 || slot == 7);
     const uint32_t owner = panel % 32;
 #else
     const uint32_t owner = panel;
@@ -94,9 +94,10 @@ inline void publish_rotating(uint32_t idx, uint32_t me, uint32_t panel, uint32_t
         noc_async_atomic_barrier();
         return;
     }
-#ifdef NEMO_ROLLING_ENTRY
-    // Entry n+32 requires W2 to have consumed n. Count the 31 peers
-    // and the preceding leader, except on the initial generation of 0.
+#if defined(NEMO_ROLLING_ENTRY) || defined(NEMO_ROLLING_DOWN)
+    // Entry n+32 needs W2 to have consumed n. W2 n+32 in turn needs
+    // TP results from n. Count the 31 peers and the preceding leader
+    // cumulatively, except for the first panel with no predecessor.
     const uint32_t goal = 32 * (1 + panel / 32) - (owner == 0);
     const uint32_t next = (owner + 1) % 32;
 #else

@@ -494,8 +494,12 @@ class ProjectionPair:
                 + ([("NEMO_GDP_K_BLOCK", str(block_m))] if blocked else [])
                 + ([("NEMO_HELPER_DOWN", "1")] if helper_outputs else [])
                 + (
-                    [("NEMO_ROTATE_HELPER", "1")]
-                    if name == "io" and helper_outputs and sync.streaming and rows <= 2048 and self.mode & (1 << 36)
+                    [("NEMO_ROTATE_HELPER", "1")] + ([("NEMO_ROLLING_DOWN", "1")] if rows > 2048 else [])
+                    if name == "io"
+                    and helper_outputs
+                    and sync.streaming
+                    and (rows <= 2048 or self.mode & 8192)
+                    and self.mode & (1 << 36)
                     else []
                 )
                 + ([("NEMO_PACK_STRIPES", "1")] if blocked and self.mode & 1024 else [])
