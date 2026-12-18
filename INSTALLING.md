@@ -167,10 +167,19 @@ If you plan to run models or edit code from a local source checkout instead of s
 ### Source
 Install from source if you are a developer who wants to be close to the metal and the source code. Recommended for running the demo models.
 
+Supported Ubuntu releases: 22.04 (Python 3.10) and 24.04 (Python 3.12). `create_venv.sh` in Step 3 selects the Python version from the detected Ubuntu release.
+
 #### Step 1. Clone the Repository:
 
 ```sh
 git clone https://github.com/tenstorrent/tt-metal.git --recurse-submodules
+```
+
+Install the build dependencies from the repository root:
+
+```sh
+cd tt-metal
+sudo ./install_dependencies.sh
 ```
 
 #### Step 2. Build the Library:
