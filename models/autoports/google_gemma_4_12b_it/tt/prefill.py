@@ -485,43 +485,47 @@ class PrefillModel:
                 ttnn.DRAM_MEMORY_CONFIG,
             )
         tables = {g: torch.zeros(self.max_pos // SLIDING_BLOCK, dtype=torch.int32) for g in range(6)}
+        todo = {}
         for S in sizes:
             if S > self.bucket(self.chunk):
                 continue
             for d in offsets:
                 key = self.trace_key(S, 0, d)
-                if d >= S or key in self.traces:
-                    continue
-                ids = torch.zeros(S, dtype=torch.int64)
-                # eager run first: sets every input (and checks nothing new compiles), recording their names
-                self._recording = set()
-                x = self.forward_chunk(ids, cache, tables, 0, d, e=S)
-                self._dyn_slice(x, "slab", S - 32, 2, 32, output_tensor=self.slab_out)
-                ttnn.deallocate(x)
-                eager_names, self._recording = self._recording, None
-                ttnn.synchronize_device(self.mesh)
-                self._capturing, self._touched = True, set()
-                tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
-                x = self.forward_chunk(ids, cache, tables, 0, d, e=S)
-                self._dyn_slice(x, "slab", S - 32, 2, 32, output_tensor=self.slab_out)
-                ttnn.deallocate(x)
-                ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
-                self._capturing = False
-                ttnn.synchronize_device(self.mesh)
-                # the replay path must write exactly the inputs the chunk reads
-                self._recording = set()
-                self._chunk_inputs(cache, ids, tables, 0, d, S, S, S - 1)
-                rep_names, self._recording = self._recording, None
-                if rep_names != self._touched or eager_names != self._touched:
-                    raise RuntimeError(
-                        f"trace {key}: replay inputs {sorted(rep_names ^ self._touched)} / eager "
-                        f"{sorted(eager_names ^ self._touched)} differ from the captured chunk's"
-                    )
-                self.traces[key] = tid
-                if (
-                    os.environ.get("GEMMA4_TRACE_PROBE") == "1"
-                ):  # size probe: each capture's cost via the overflow message
-                    print(f"[prefill trace] captured {key} ({len(self.traces)})", flush=True)
+                if d < S and key not in self.traces:
+                    todo.setdefault(key, (S, d))
+
+        def chunk(S, d):
+            x = self.forward_chunk(torch.zeros(S, dtype=torch.int64), cache, tables, 0, d, e=S)
+            self._dyn_slice(x, "slab", S - 32, 2, 32, output_tensor=self.slab_out)
+            ttnn.deallocate(x)
+
+        # pass 1, eager: every program of every captured sequence compiles before the first capture
+        eager = {}
+        for key, (S, d) in todo.items():
+            self._recording = set()
+            chunk(S, d)
+            eager[key], self._recording = self._recording, None
+        ttnn.synchronize_device(self.mesh)
+        # pass 2, capture
+        for key, (S, d) in todo.items():
+            self._recording = set()
+            self._chunk_inputs(cache, torch.zeros(S, dtype=torch.int64), tables, 0, d, S, S, S - 1)
+            rep_names, self._recording = self._recording, None
+            self._capturing, self._touched = True, set()
+            tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+            chunk(S, d)
+            ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
+            self._capturing = False
+            ttnn.synchronize_device(self.mesh)
+            # the replay path must write exactly the inputs the chunk reads
+            if rep_names != self._touched or eager[key] != self._touched:
+                raise RuntimeError(
+                    f"trace {key}: replay inputs {sorted(rep_names ^ self._touched)} / eager "
+                    f"{sorted(eager[key] ^ self._touched)} differ from the captured chunk's"
+                )
+            self.traces[key] = tid
+            if os.environ.get("GEMMA4_TRACE_PROBE") == "1":
+                print(f"[prefill trace] captured {key} ({len(self.traces)})", flush=True)
         return len(self.traces)
 
     def _free_ctx(self, ctx):
