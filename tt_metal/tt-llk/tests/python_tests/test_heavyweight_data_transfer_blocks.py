@@ -1369,6 +1369,33 @@ def test_sfpstore_of_a_narrow_integer_wraps_rather_than_saturating(
 
 
 @pytest.mark.parametrize(
+    "dest_format, stored",
+    [
+        (DataFormat.Float32, 1.0 + 2**-20),
+        (DataFormat.Float16_b, 1.0),
+    ],
+)
+def test_sfpstore_in_mode_srcb_takes_the_format_dest_holds(dest_format, stored):
+    """In a Float32 Dest 1 + 2**-20 survives. A Float16_b Dest keeps the top 16
+    bits."""
+    dst, vu = _vector_unit()
+    dst.write_values(torch.zeros(16), dest_format)
+    vu.lreg[1] = 1.0 + 2**-20
+    vu.sfpstore(1, Mod0.SRCB, torch.tensor([0]))
+    assert dst.read_values(dest_format, 16)[0].item() == stored
+
+
+def test_sfpstore_leaves_its_format_for_a_later_srcb_load():
+    dst, vu = _vector_unit()
+    dst.write_values(torch.zeros(16), DataFormat.Float32)
+    vu.lreg[0] = 5
+    vu.sfpstore(0, Mod0.INT8, torch.tensor([0]))
+    assert dst.format == DataFormat.Int8
+    vu.sfpload(1, Mod0.SRCB, torch.tensor([0]))
+    assert _lane0(vu, 1) == 5
+
+
+@pytest.mark.parametrize(
     "value, mode, expected",
     [
         (0.5, StochRndMod1.FP32_TO_UINT16, 0),
