@@ -265,3 +265,36 @@ B=32 (~0.4 ms per step, <1%); 0 at B=1. The GDN per-user work was the larger lev
 **Expert-tail split (not built).** At B=1 all three cores of a bank finish their last item together (9 items: the
 shared one plus 8 routed, 3 per core), so splitting the last item's down over 2 cores of the bank only moves work
 between busy cores. Only r=0 (free ~17 us early) could take a share, which is the K-split bound above (~-3.7 us).
+
+## Batch invariance (SERVING_NOTES 7.2.2): cause and the cost of a fixed order (`MOE_RT_STATIC`, default 0)
+
+**Cause.**
+- The routing list is the union of all rows' experts in id order. Item i goes to expert core r = i % R of each bank, and each core accumulates its items in list order: fp32 in DST, `dn_item`. hc_sum then adds the R core partials.
+- So which core gets one of a row's experts, and its position in that core's sum, depend on the other rows' experts.
+- The products are bf16 x bfp8, so most of these fp32 sums are exact and the association rarely changes a bit. That is why the effect appears only in some layers, e.g. L8.
+
+**Reproduced.** tests/test_fused_moe_layer.py `BATCHDEP=1`, B=32, random hidden:
+- Rows 16.. are replaced, and rows 0..15 must not change.
+- LI=8: 2/32 rows differ, max 6e-8.
+- LI=0, 17, 23: no difference. With "row 5 alone" (other rows zero) there is no difference in any layer.
+
+**Fix: `MOE_RT_STATIC=1`** (moe.hpp `union_list_static`, also used for forced routes).
+- Expert e always goes to expert core e % R of its bank, in id order. The shared expert stays item 0 of core 0. Core r's item count is at rt[448 + r].
+- A row's sum then has one fixed association. LI=8 BATCHDEP: 0/32 rows differ; LI=17 and 23 stay 0.
+- This changes numerics (a different fixed association), so outputs are not bit-identical to STATIC=0.
+
+**Cost.** A static map cannot balance the R cores of a bank for a given union: items per core go from ceil((U+1)/R) to the largest e % R class.
+
+| measurement | STATIC=0 | STATIC=1 |
+|---|---|---|
+| Whole model B=32 ROUTES=text, traced step (logs/batchdep_moe1.log) | 45.586 ms | 46.599 ms (+1.01 ms, +2.2% of the step, ~+4.5% of the MoE time) |
+| Unit B=32 end, LI=8 | 629.8 us | 672.5 us |
+| Unit B=32 end, LI=17 | 552.8 us | 582.5 us |
+| Unit B=32 end, LI=23 | 528.1 us | 523.5 us |
+| Unit B=1 end, LI=0 | 95.1 us | 99.4 us (B=1 does not need it) |
+
+That is over the 2% budget, so it stays off. Cheaper fixed orders, not built:
+- A per-layer static e -> core map balanced on measured expert popularity (acc_text routes). This removes most of the random class imbalance.
+- STATIC only for the B > 1 programs.
+
+(LI=23's PASS/FAIL is FAIL with both settings: a pre-existing golden/tie criterion at that layer, unrelated to this.)
