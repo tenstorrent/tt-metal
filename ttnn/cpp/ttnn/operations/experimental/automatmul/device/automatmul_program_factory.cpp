@@ -291,8 +291,8 @@ NativeCachedProgram native_create(
         if (s.io < kIoChunk1) {
             continue;
         }
-        TT_FATAL(s.io < addr.size(), "automatmul: io slot {} without an address", s.io);
-        for (auto& [c, v] : pd.kernels.at(s.kernel).runtime_args) {
+        TT_FATAL(s.io < addr.size() && s.kernel < pd.kernels.size(), "automatmul: io slot {} without an address", s.io);
+        for (auto& [c, v] : pd.kernels[s.kernel].runtime_args) {
             if (c.x == s.core.first && c.y == s.core.second && s.index < v.size()) {
                 v[s.index] = addr[s.io] + s.offset;
             }
