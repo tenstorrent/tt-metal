@@ -154,7 +154,7 @@ def build(md, t_ts, groups, padw, ncb, nrta, salt):
         grp_d = [UnifiedCompileTimeCoreDescriptor("grp", crs(cores[:1]), 0, 0)]
     named = named + [("grp", 0)] if isinstance(groups, str) else named
     rt = [(c, [i] + [0] * (nrta - 1)) for i, c in enumerate(cores)]
-    common = [t_ts.buffer_address(), 0, 0]
+    common = [t_ts.buffer_address(), int(float(os.environ.get("BUSY_US", "0")) * 1350), 0]
     ukd = UnifiedKernelDescriptor(
         kernel_source=KSRC,
         core_ranges=cr,

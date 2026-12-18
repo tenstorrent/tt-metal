@@ -20,6 +20,11 @@ FORCE_INLINE void pad_text() {
 void kernel_main() {
 #if defined(DM)
     stamp<cb_ts>(0);
+    {  // optional busy time (common arg 1, ticks), so dispatch of the next program can overlap this one
+        const uint64_t t0 = get_timestamp(), d = get_common_arg_val<uint32_t>(1);
+        while (get_timestamp() - t0 < d) {
+        }
+    }
     pad_text();
     stamp<cb_ts>(1);
     noc_async_full_barrier(0);
