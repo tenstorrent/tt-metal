@@ -66,7 +66,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_API_HEADERS
     deepseek_prefill/moe_fused_swiglu/moe_fused_swiglu.hpp
     deepseek_prefill/moe_grouped_topk/moe_grouped_topk.hpp
     deepseek_prefill/moe_hash_gate/moe_hash_gate.hpp
-    deepseek_prefill/moe_padding_config/moe_padding_config.hpp
     deepseek_prefill/offset_cumsum/offset_cumsum.hpp
     deepseek_prefill/outbound_socket_service_sync/outbound_socket_service_sync.hpp
     deepseek_prefill/pack_scaled_fp8_kv_cache/pack_scaled_fp8_kv_cache.hpp
@@ -351,8 +350,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_CLONED_SRCS
     deepseek_prefill/moe_hash_gate/device/moe_hash_gate_device_operation.cpp
     deepseek_prefill/moe_hash_gate/device/moe_hash_gate_program_factory.cpp
     deepseek_prefill/moe_hash_gate/moe_hash_gate.cpp
-    deepseek_prefill/moe_padding_config/device/moe_padding_config_device_operation.cpp
-    deepseek_prefill/moe_padding_config/moe_padding_config.cpp
     deepseek_prefill/offset_cumsum/device/offset_cumsum_device_operation.cpp
     deepseek_prefill/offset_cumsum/device/offset_cumsum_program_factory.cpp
     deepseek_prefill/offset_cumsum/offset_cumsum.cpp
@@ -502,7 +499,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_NANOBIND_SRCS
     deepseek_prefill/moe_fused_swiglu/moe_fused_swiglu_nanobind.cpp
     deepseek_prefill/moe_grouped_topk/moe_grouped_topk_nanobind.cpp
     deepseek_prefill/moe_hash_gate/moe_hash_gate_nanobind.cpp
-    deepseek_prefill/moe_padding_config/moe_padding_config_nanobind.cpp
     deepseek_prefill/offset_cumsum/offset_cumsum_nanobind.cpp
     deepseek_prefill/outbound_socket_service_sync/outbound_socket_service_sync_nanobind.cpp
     deepseek_prefill/pack_scaled_fp8_kv_cache/pack_scaled_fp8_kv_cache_nanobind.cpp

@@ -246,11 +246,9 @@ contract, validated on the first rank (`prefill_chunk.validate_chunks`):
   into the cache instead of moving back over its predecessor;
 - `actual_start % 32 == 0`, `actual_start < actual_end <= actual_start + chunk_size`,
   `actual_start + chunk_size <= max_seq_len`;
-- runs of different slots may come in any order, and partial chunks may sit anywhere in the forward. The MoE skips
-  every pad row: its padding config holds one leading real-row count per SP chip, which masks the pad rows after
-  a chip's last real row, and the gate sets the top-k ids of the rest (a partial chunk's, ahead of a non-empty
-  chunk) to the sentinel from a per-row real mask (`PackedPadding`, `packed_real_row_mask`). Putting partial
-  chunks last still shortens the dispatch loop, which stops at the leading count, so the producer does.
+- runs of different slots may come in any order, and partial chunks may sit anywhere in the forward. The MoE block
+  reads the bounds of each chunk from `MoEBlockPacking` and skips padding wherever it occurs. The producer puts
+  partial chunks last to shorten the dispatch loop for models that use `packed_real_rows`.
 
 Each layer completion names one chunk, on either path, so a consumer retires each chunk on its own.
 

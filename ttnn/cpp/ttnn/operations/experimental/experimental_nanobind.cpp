@@ -99,7 +99,6 @@
 #include "ttnn/operations/experimental/sparse_kv_dispatch/sparse_kv_dispatch_nanobind.hpp"
 #include "ttnn/operations/experimental/moe_block/moe_block_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/offset_cumsum/offset_cumsum_nanobind.hpp"
-#include "ttnn/operations/experimental/deepseek_prefill/moe_padding_config/moe_padding_config_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/outbound_socket_service_sync/outbound_socket_service_sync_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/mhc_split_sinkhorn/mhc_split_sinkhorn_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/per_token_cast_to_fp8/per_token_cast_to_fp8_nanobind.hpp"
@@ -186,7 +185,6 @@ void py_module(nb::module_& mod) {
     high_bw_all_gather::detail::bind_experimental_high_bw_all_gather_operation(mod);
     sparse_kv_dispatch::detail::bind_experimental_sparse_kv_dispatch_operations(mod);
     deepseek_prefill::offset_cumsum::detail::bind_experimental_offset_cumsum_operation(mod);
-    deepseek_prefill::moe_padding_config::detail::bind_moe_padding_config(mod);
     deepseek_prefill::detail::bind_outbound_socket_service_sync(mod);
     deepseek_prefill::mhc_split_sinkhorn::detail::bind_experimental_mhc_split_sinkhorn_operation(mod);
     deepseek_prefill::detail::bind_post_combine_reduce(mod);

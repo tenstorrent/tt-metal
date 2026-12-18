@@ -756,8 +756,6 @@ def _key_dispatch(r):
         "FABRIC_2D" if fdim == "2D" and not local else "fabric1d",
         "SPARSE_MCAST" if sparse else "no_sparse",
         "HAS_PADDING_CONFIG" if _present(r, "padding_config", None) else "no_pad",
-        "FP8_SCALED" if _val(r, "fp8_scaled_input", None, default=False) else "no_fp8_scaled",
-        "fp8_out" if _val(r, "fp8_output", None, default=False) else "bf16_out",
     )
 
 
@@ -781,7 +779,6 @@ def _key_combine(r):
         "AXIS" if axis is not None else "no_axis",
         "FABRIC_2D" if fdim == "2D" and not local else "fabric1d",
         "INIT_ZEROS=%d" % int(bool(_val(r, "init_zeros", None, default=True))),  # :653,918
-        "fp8_combine" if _val(r, "use_fp8_combine", None, default=False) else "bf16",
     )
 
 

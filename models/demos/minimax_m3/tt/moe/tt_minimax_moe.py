@@ -135,15 +135,12 @@ class TtMiniMaxMoE(LightweightModule):
             mesh_device, expert_dispatch_table, dispatch_axis=0
         )
         self.dispatch_module = TtDispatchModule(
-            mesh_device=mesh_device,
             dispatch_group_size=dispatch_group_size,
             experts_per_chip=experts_per_chip,
             num_routed_experts=num_routed_experts,
             num_experts_per_tok=num_experts_per_tok,
             metadata_len=metadata_len,
             max_dispatch_buffer_token_size=max_dispatch_buffer_token_size,
-            seq_len_per_chip=seq_len_per_chip,
-            emb_dim=emb_dim,
             cluster_axis=0,
             num_links=num_links,
             topology=topology,
@@ -154,9 +151,7 @@ class TtMiniMaxMoE(LightweightModule):
             max_dispatch_buffer_token_size >= worst_case_tokens
         ), f"init_zeros=False needs a drop-free dispatch buffer: {max_dispatch_buffer_token_size} < {worst_case_tokens}"
         self.combine_module = TtCombineModule(
-            mesh_device=mesh_device,
             dispatch_group_size=dispatch_group_size,
-            num_dispatch_groups=num_dispatch_groups,
             experts_per_chip=experts_per_chip,
             num_experts_per_tok=num_experts_per_tok,
             seq_len_per_chip=seq_len_per_chip,
@@ -295,7 +290,6 @@ class TtMiniMaxMoE(LightweightModule):
                 self.dispatch_module.subdevice_id = overlap.dispatch_sd_id if overlap is not None else None
                 dispatched_buffer, metadata = self.dispatch_module(
                     x,
-                    scores,
                     indices,
                     tt_expert_offsets,
                     self.tt_expert_dispatch_table,

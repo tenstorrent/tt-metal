@@ -2,9 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-only: TtPrefillRuntime._build_mtp_predictor hands the predictor the trunk's MoE (config.moe_impl).
 
-The trunk and the MTP layer must run the same MoE: a packed forward builds one kind of padding for both
-(MoEBlockPacking for the MoE block, PackedPadding for TtMoe). The device tests build their predictors directly, so
-this pins the production builder. No device: weights, the MTP config and the predictor are stand-ins.
+The device tests build predictors directly. This checks the production builder with stand-in weights and predictor.
 """
 
 from types import SimpleNamespace

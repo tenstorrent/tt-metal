@@ -2157,16 +2157,8 @@ def run_chunked_transformer_padded_trace(
     Each mode runs a single pass and asserts its per-layer KV-cache PCC (vs the golden) meets
     LAYER_PCC_THRESHOLD for the asserted layer depth.
 
-    All three modes DO exercise padding-aware MoE (they did not while the trace layer force-disabled it
-    by clearing actual_isl), and they cover both producers of the padding config:
-      * "scalar" builds it on HOST (build_padding_config, rotated branch: metadata=None with a real
-        partial actual_isl and actual_start). `splits` repeats ISLs at different starts (e.g. 5120 at
-        10240/20480/35168), so this also covers the build_padding_config memo being keyed on
-        actual_start -- keying on actual_isl alone silently reused the first chunk's rotated config.
-      * "eager"/"traced" build it ON DEVICE (moe_padding_config) from the actual_start/actual_end
-        metadata tensors. They pass actual_isl=CHUNK, which now only flags padding awareness as ON --
-        the real per-chunk bound comes from those tensors, which is what makes ONE capture replay
-        correctly across chunks."""
+    The MoE block reads the bounds from host scalars in scalar mode and from the device metadata
+    in eager and traced modes. Replay must follow the new bounds for each split."""
     # The routing family this row drives must match the one the adapter declares; crossing
     # families applies a different affinity function with no error (see the assert).
     assert_gate_mode_matches_adapter(variant, gate_fallback_mode)

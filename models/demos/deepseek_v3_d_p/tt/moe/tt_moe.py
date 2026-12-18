@@ -33,12 +33,7 @@ from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
 from models.demos.deepseek_v3_d_p.tt.moe.tt_combine import TtCombineModule
 from models.demos.deepseek_v3_d_p.tt.moe.tt_dispatch import TtDispatchModule
 from models.demos.deepseek_v3_d_p.tt.moe.tt_latent_proj import TtLatentMoeProjections
-from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import (
-    GateComputeMode,
-    PackedPadding,
-    TtMoEGateConfig,
-    TtMoEGatePrefill,
-)
+from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode, TtMoEGateConfig, TtMoEGatePrefill
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_intermediates import TtMoEIntermediates
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_routing_setup import TtMoERoutingSetup
 from models.demos.deepseek_v3_d_p.tt.moe.tt_reduce import TtReduceModule
@@ -493,15 +488,12 @@ class TtMoe(LightweightModule):
 
         # Initialize dispatch module (SP axis)
         self.dispatch_module = TtDispatchModule(
-            mesh_device=mesh_device,
             dispatch_group_size=dispatch_group_size,
             experts_per_chip=experts_per_chip,
             num_routed_experts=num_routed_experts,
             num_experts_per_tok=num_experts_per_tok,
             metadata_len=metadata_len,
             max_dispatch_buffer_token_size=max_dispatch_buffer_token_size,
-            seq_len_per_chip=seq_len_per_chip,
-            emb_dim=self.routed_emb_dim,
             cluster_axis=self.sp_axis,
             num_links=self.sp_num_links,
             topology=self.sp_topology,
@@ -510,9 +502,7 @@ class TtMoe(LightweightModule):
 
         # Initialize combine module (SP axis)
         self.combine_module = TtCombineModule(
-            mesh_device=mesh_device,
             dispatch_group_size=dispatch_group_size,
-            num_dispatch_groups=num_dispatch_groups,
             experts_per_chip=experts_per_chip,
             num_experts_per_tok=num_experts_per_tok,
             seq_len_per_chip=seq_len_per_chip,
@@ -630,17 +620,12 @@ class TtMoe(LightweightModule):
             self.mesh_device.remove_sub_device_manager(self.sd_manager_id)
             self.sd_manager_id = None
 
-    _dump_traced_warned = False  # see the traced-path branch below; warn once per process
-    _dump_packed_warned = False  # see the packed-forward branch below; warn once per process
-
     def _dump_routing(
         self,
         indices: ttnn.Tensor,
         scores: ttnn.Tensor,
         actual_start: int,
         cache_user_id: int,
-        traced: bool,
-        packed: bool = False,
     ) -> None:
         """Env-gated (PREFILL_DUMP_ROUTING_DIR) host dump of the gate's per-token top-k selection.
 
@@ -662,28 +647,6 @@ class TtMoe(LightweightModule):
         # (e.g. the ones that already have a KV dump). Unset = every MoE layer.
         wanted = os.environ.get("PREFILL_DUMP_ROUTING_LAYERS")
         if wanted and str(self.layer_idx) not in {s.strip() for s in wanted.split(",") if s.strip()}:
-            return
-        if traced:
-            # A device->host readback is illegal inside a trace capture, and a capture recorded with
-            # one would be wrong for every replay. Stay off and say so rather than corrupt the run.
-            # Once per process, not once per MoE layer per chunk -- that would be ~69 x N identical
-            # lines on Kimi-K3 and would bury everything else in the log.
-            if not TtMoe._dump_traced_warned:
-                TtMoe._dump_traced_warned = True
-                logger.warning(
-                    "[TtMoe] PREFILL_DUMP_ROUTING_DIR is set but this is the traced path; "
-                    "routing dump skipped for all layers (run with use_trace=False to collect it)"
-                )
-            return
-        if packed:
-            # A packed forward's rows belong to several slots at several starts, so no single
-            # (slot, start) file name describes them and the analysis script would un-rotate them wrongly.
-            if not TtMoe._dump_packed_warned:
-                TtMoe._dump_packed_warned = True
-                logger.warning(
-                    "[TtMoe] PREFILL_DUMP_ROUTING_DIR is set but this is a packed forward; "
-                    "routing dump skipped (run one chunk per forward to collect it)"
-                )
             return
         try:
             # The gate output is TP-replicated (the logits all-reduce), so concat on tensor dim 0 over the
@@ -722,11 +685,8 @@ class TtMoe(LightweightModule):
         actual_isl: int = None,
         padding_side: str = "right",
         actual_start: Optional[int] = None,
-        metadata: Optional[tuple] = None,
         input_ids: Optional[torch.Tensor] = None,
         cache_user_id: int = 0,
-        packed: bool = False,
-        packed_padding_config: Optional[PackedPadding] = None,
         residual: Optional[ttnn.Tensor] = None,
     ) -> tuple[ttnn.Tensor, Optional[TtMoEIntermediates]]:
         """
@@ -738,31 +698,16 @@ class TtMoe(LightweightModule):
                  (dims=(0, -1) at sp_axis=0, (-1, 0) at sp_axis=1)
                - Shape per device: (dispatch_group_size/SP, seq_len_per_chip, emb_dim/TP)
             return_intermediates: If True, return intermediate tensors for debugging
-            actual_isl: Actual ISL of the sequence (None = no padding). Doubles as the padding-config
-                GUARD: not-None enables padding awareness. On the traced path (`metadata` set) that is
-                its ONLY role — pass the full chunk, since the real per-chunk bound is read on-device
-                from the metadata tensors and this value is unused.
+            actual_isl: Actual sequence length, or None for no padding.
             padding_side: Padding side of the sequence
             actual_start: chunked-prefill absolute KV position of this chunk's first real token
                 (None/0 = single-shot, sequential SP layout). Required for correct per-chip real-token
                 counts: chunked prefill feeds the KV-pad-aware ROTATED block-cyclic layout, where a
                 chip's real rows are NOT its slice of the natural sequence. See build_padding_config.
-            metadata: the traced path's (slot_id, actual_start, actual_end) tuple of 1-element uint32
-                device tensors. When given, the padding config is built ON DEVICE from them
-                (build_padding_config_device) instead of on host — the host builder's from_torch is
-                illegal inside a trace capture, and a config baked in at capture time would be wrong
-                for every later chunk. Ignored unless padding awareness is active (actual_isl set and
-                a DEVICE_FP32 or GPT_DEVICE gate).
             input_ids: host token ids for the whole sequence, flat, one per row of x. Required by
                 the HASH_HOST / HASH_DEVICE gate modes, which select experts by tid2eid[input_ids].
                 HASH_DEVICE ships them per forward, so it is illegal inside a trace capture and
                 assumes sequential SP placement (not is_balanced).
-            packed: a packed forward (several chunks' rows back to back), whose padding comes from
-                ``packed_padding_config`` instead of actual_isl / actual_start, which describe one chunk.
-            packed_padding_config: a packed forward's PackedPadding (tt_moe_gate_prefill), caller-owned and built
-                once for every MoE layer of the forward (eager) or refreshed before every replay (traced); None when
-                every row is real. Its ``config`` masks the pad rows after each chip's last real row, its
-                ``real_rows`` the pad rows of a partial chunk ahead of a non-empty one. Used as is.
             residual: optional block residual, added to the output inside the MoE. Not allowed with
                 return_intermediates.
 
@@ -788,12 +733,6 @@ class TtMoe(LightweightModule):
         # gate modes) are dispatched first, so a shortened bound could drop real tokens.
         # Disable padding awareness for left padding and process the full (always-correct)
         # token range by clearing actual_isl for the rest of this forward.
-        #
-        # Under trace this stays ON: the captured (metadata) forward always passes the FULL chunk as
-        # actual_isl, so build_padding_config yields a single full-range config that the memoization
-        # below builds once during warm-up — the replayed command stream contains no host transfer.
-        # Only the eager/scalar paths pass a partial actual_isl, and that is the rotated-padded path
-        # #51440 fixed.
         if actual_isl is not None and padding_side != "right":
             logger.warning(
                 "[TtMoe.forward] padding-aware MoE is only supported for right padding; "
@@ -807,41 +746,12 @@ class TtMoe(LightweightModule):
         # the gate sentinel-marks padded tokens so routing_setup/combine stay consistent
         # with a shortened dispatch loop. In other gate modes padded tokens keep real
         # expert indices, so dispatch must process the full range -> padding_config=None.
-        #
-        # NOTE on `actual_isl` in this guard: it plays two DIFFERENT roles depending on the path.
-        #   * eager/scalar: it is BOTH the guard (not-None => padding awareness on) AND the actual
-        #     bound handed to the host builder below.
-        #   * traced (metadata set): it is ONLY the guard. The real per-chunk bound is read on-device
-        #     from the metadata tensors, so the caller passes the FULL chunk here (see
-        #     TtPrefillRuntime._forward_traced, actual_isl=chunk_size) purely to say "padding
-        #     awareness is ON" — its VALUE is deliberately unused. That is what keeps the guard
-        #     itself trace-safe: it is a static, capture-time decision (one captured program either
-        #     has the padding-aware ops or it does not), while the values that change per chunk stay
-        #     on-device. A caller that wanted padding awareness OFF under trace would pass
-        #     actual_isl=None and get a capture with no padding-aware path at all.
         padding_config = None
-        real_rows = None
-        gate_marks_padding = self.gate.fallback_mode in (GateComputeMode.DEVICE_FP32, GateComputeMode.GPT_DEVICE)
-        if packed:
-            assert actual_isl is None and metadata is None, "a packed forward's padding is packed_padding_config"
-            assert padding_side == "right", "a packed forward is right-padded per chunk"
-            if gate_marks_padding and packed_padding_config is not None:
-                padding = packed_padding_config
-                padding_config = padding.config
-                if padding.real_rows is None and padding.row_mask is not None:
-                    padding.real_rows = self.gate.real_rows_tensor(padding.row_mask)  # once per forward, then shared
-                real_rows = padding.real_rows
-        elif actual_isl is not None and gate_marks_padding:
-            if metadata is not None:
-                # Traced path: the per-chunk scalars live on-device in the metadata tensors, so build
-                # the config with the device op. The host builder's from_torch cannot run inside a
-                # capture, and a config baked in at capture time would be wrong for every later chunk.
-                # `actual_isl` is NOT forwarded here — only the guard above consumed it; the op derives
-                # the real bound from actual_start/actual_end itself.
-                # Raises for is_balanced=True (not expressible in the op's closed form).
-                padding_config = self.gate.build_padding_config_device(metadata, padding_side)
-            else:
-                padding_config = self.gate.build_padding_config(actual_isl, padding_side, actual_start or 0)
+        if actual_isl is not None and self.gate.fallback_mode in (
+            GateComputeMode.DEVICE_FP32,
+            GateComputeMode.GPT_DEVICE,
+        ):
+            padding_config = self.gate.build_padding_config(actual_isl, padding_side, actual_start or 0)
 
         scores, indices, gate_logits = self.gate(
             ttnn.view(x, (x.shape[0] * x.shape[1], x.shape[2])),
@@ -851,19 +761,7 @@ class TtMoe(LightweightModule):
             actual_start=actual_start or 0,
             input_ids=input_ids,
         )
-        if real_rows is not None:
-            # A packed forward's pad rows ahead of a later chunk's real rows: the padding config's one leading count per
-            # chip covers them, so the top-k left them real ids. Sentinel them like the config's trailing pad rows.
-            indices = self.gate.mask_pad_rows(indices, real_rows)
-
-        self._dump_routing(
-            indices,
-            scores,
-            actual_start or 0,
-            cache_user_id,
-            metadata is not None,
-            packed=packed,
-        )
+        self._dump_routing(indices, scores, actual_start or 0, cache_user_id)
 
         (
             tt_expert_offsets,
@@ -953,7 +851,6 @@ class TtMoe(LightweightModule):
             logger.debug(f"[TtMoe.forward] {routed_x.shape=} {routed_x.memory_config()=}")
         dispatched_buffer, metadata = self.dispatch_module(
             routed_x,
-            scores,
             indices,
             tt_expert_offsets,
             self.tt_expert_dispatch_table,

@@ -17,8 +17,7 @@ For each token and each of its top-k experts, the dispatch kernel:
   3. Writes the token embedding into the destination device's local dispatch buffer at that
      position: locally via NOC if the expert is on the same device, or remotely via fabric
      if it is on a different device in the dispatch group.
-  4. Writes a metadata entry of 3 fields alongside each token (followed by the token's fp8 scales
-     when fp8 scales are dispatched):
+  4. Writes three metadata fields alongside each token:
        [0] linearized_mesh_coord  — source device coordinate
        [1] token_idx              — original token index within the source device's sequence
        [2] topk_idx               — which top-k slot this routing corresponds to
@@ -57,19 +56,15 @@ class TtDispatchModule(LightweightModule):
 
     def __init__(
         self,
-        mesh_device: ttnn.MeshDevice,
         dispatch_group_size: int,
         experts_per_chip: int,
         num_routed_experts: int,
         num_experts_per_tok: int,
         metadata_len: int,
         max_dispatch_buffer_token_size: int,
-        seq_len_per_chip: int,
-        emb_dim: int = 7 * 1024,
         cluster_axis: int = 0,
         num_links: int = 1,
         topology: ttnn.Topology = ttnn.Topology.Linear,
-        fp8_output: bool = False,
         subdevice_id=None,
         num_workers_per_sender: int = 2,
     ):
@@ -77,7 +72,6 @@ class TtDispatchModule(LightweightModule):
         Initialize dispatch module with configuration parameters.
 
         Args:
-            mesh_device: TTNN mesh device.
             dispatch_group_size: Number of devices in each dispatch group (mesh rows for cluster_axis=0).
             experts_per_chip: Number of experts hosted on each destination device.
             num_routed_experts: Total number of routed experts across all devices.
@@ -86,29 +80,21 @@ class TtDispatchModule(LightweightModule):
             max_dispatch_buffer_token_size: Total token capacity of the flat dispatch
                 buffer per chip. Tokens that would push the total past this cap are
                 silently dropped by the kernel (prevents out-of-bounds DRAM writes).
-            seq_len_per_chip: Number of tokens on each source device.
-            emb_dim: Embedding dimension of each token.
             cluster_axis: Mesh axis along which dispatch communicates (0 = SP/dispatch axis).
             num_links: Number of fabric links for remote token writes.
             topology: Fabric topology for remote token writes.
-            fp8_output: Output dtype for the dispatched buffer.
             num_workers_per_sender: Number of worker cores per sender (any N >= 1).
         """
-        if fp8_output and "blackhole" not in ttnn.get_arch_name():
-            raise ValueError("fp8_output requires Blackhole hardware")
         super().__init__()
-        self.mesh_device = mesh_device
         self.dispatch_group_size = dispatch_group_size
         self.experts_per_chip = experts_per_chip
         self.num_routed_experts = num_routed_experts
         self.num_experts_per_tok = num_experts_per_tok
         self.metadata_len = metadata_len
         self.max_dispatch_buffer_token_size = max_dispatch_buffer_token_size
-        self.seq_len_per_chip = seq_len_per_chip
         self.cluster_axis = cluster_axis
         self.num_links = num_links
         self.topology = topology
-        self.fp8_output = fp8_output
         self.subdevice_id = subdevice_id
         # num_workers_per_sender >= 1 is validated on the device op side
         # (DispatchDeviceOperation::validate_on_program_cache_miss).
@@ -210,12 +196,10 @@ class TtDispatchModule(LightweightModule):
     def forward(
         self,
         x: ttnn.Tensor,
-        weights: ttnn.Tensor,
         indices: ttnn.Tensor,
         tt_expert_offsets: ttnn.Tensor,
         tt_expert_dispatch_table: ttnn.Tensor,
         padding_config: ttnn.Tensor = None,
-        scales: ttnn.Tensor = None,
     ):
         """
         Route input tokens to destination device dispatch buffers based on top-k expert indices.
@@ -229,10 +213,6 @@ class TtDispatchModule(LightweightModule):
         Args:
             x: Input token embeddings.
                 Shape per device: (1, seq_len_per_chip, emb_dim)
-            weights: Router weights for each token's top-k experts. Retained for call-site
-                compatibility; the dispatch op no longer consumes it (gate weighting is applied
-                downstream by the reduce op from its own weights tensor).
-                Shape per device: (1, seq_len_per_chip, num_experts_per_tok)
             indices: Top-k expert indices for each token.
                 Shape per device: (1, seq_len_per_chip, num_experts_per_tok)
             tt_expert_offsets: Starting token index per source device per expert in the
@@ -247,11 +227,6 @@ class TtDispatchModule(LightweightModule):
                 ROW_MAJOR). When provided, the dispatch kernels bound their token loop to the
                 real (unpadded) tokens. Must match the tensor the gate used to sentinel-mark
                 padded tokens. None means process the full token range.
-            scales: Optional per-token fp8 scales (ROW_MAJOR, shape
-                (1, seq_len_per_chip, emb_dim/128)) produced by per_token_cast_to_fp8 alongside
-                the fp8 input x. When provided, each token's scales are copied into the metadata
-                tail (fields 3..) so the routed buffer can be dequantized downstream. Requires
-                metadata_len == 3 + emb_dim/128 and fp8 ROW_MAJOR input. None for the bf16 path.
 
         Returns:
             dispatched_buffer: Flat expert-centric token buffer on each destination device.
@@ -262,14 +237,11 @@ class TtDispatchModule(LightweightModule):
                 Shape per device: (1, 1, max_dispatch_buffer_token_size, metadata_len=3),
                 int32, ROW_MAJOR.
                 Fields per token: [linearized_mesh_coord, token_idx, topk_idx].
-                Metadata length is 3 by default, and grows to 3 + emb_dim/128 when scales
-                are dispatched, with fields 3.. holding the per-128-block fp32 scale tail.
                 Used by TtCombineModule to route processed tokens back to their origin.
         """
         if DEBUG_LOGGING_ENABLED:
             logger.debug(f"[TtDispatchModule.forward] INPUT SHAPES:")
             logger.debug(f"  x.shape={x.shape}")
-            logger.debug(f"  weights.shape={weights.shape}")
             logger.debug(f"  indices.shape={indices.shape}")
             logger.debug(f"  tt_expert_offsets.shape={tt_expert_offsets.shape}")
             logger.debug(f"  tt_expert_dispatch_table.shape={tt_expert_dispatch_table.shape}")
@@ -283,8 +255,6 @@ class TtDispatchModule(LightweightModule):
             expert_offsets_tensor=tt_expert_offsets,
             expert_dispatch_table_tensor=tt_expert_dispatch_table,
             padding_config=padding_config,
-            scales_tensor=scales,
-            fp8_scaled_input=scales is not None,
             dispatch_group_size=self.dispatch_group_size,
             experts_per_chip=self.experts_per_chip,
             num_routed_experts=self.num_routed_experts,
@@ -294,7 +264,6 @@ class TtDispatchModule(LightweightModule):
             cluster_axis=self.cluster_axis,
             num_links=self.num_links,
             topology=self.topology,
-            fp8_output=self.fp8_output,
             subdevice_id=self.subdevice_id,
             num_workers_per_sender=self.num_workers_per_sender,
         )

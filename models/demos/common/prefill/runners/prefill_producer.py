@@ -276,9 +276,7 @@ def _forward_payload(pushes: list, pool_of) -> tuple:
 
 
 def _partial_runs_last(pushes: list) -> list:
-    """``pushes`` with the slot runs that end in a partial chunk after the others. The MoE masks every pad row wherever
-    it sits (PackedPadding), but its dispatch loop stops at each chip's last real row, so trailing pad rows cost
-    nothing and pad rows ahead of a non-empty chunk still cost a loop pass (packed_routed_pad_rows). Whole runs
+    """``pushes`` with the slot runs that end in a partial chunk after the others. Trailing padding shortens the dispatch loop on models that use packed_real_rows. Whole runs
     move, so each slot's chunks stay one run in order (validate_chunks); only a run's last chunk can be partial."""
     runs = []
     for p in pushes:

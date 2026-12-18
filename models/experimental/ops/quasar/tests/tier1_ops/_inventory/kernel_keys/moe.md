@@ -159,8 +159,8 @@ The key is `x layout (RM bf16 vs TILE bf8) | activation define (SWIGLU_OAI / SIT
 | usable topology + ring size | `is_1d_topology<topology>` `if constexpr`, `DIRECTIONS`. The ring class follows ccl (`line2` / `line3+` / `ring_even` …). | `reader_worker_dispatch.cpp:419`; `reader_combine.cpp:348` |
 | fabric 1D && hops ≤ 16 | `SPARSE_MCAST_DISPATCH` | `dispatch_program_factory.cpp:446-454,712` |
 | fabric 2D | `FABRIC_2D` | `writer_sender_dispatch.cpp:195`; `writer_combine.cpp:170` |
-| padding_config / fp8_scaled_input / fp8_output | `HAS_PADDING_CONFIG` / `FP8_SCALED` / fp32-dest compute | `:893-972` |
-| init_zeros (default True) / use_fp8_combine | `INIT_ZEROS` / fp32 dest | `combine_program_factory.cpp:653,918,1111` |
+| padding_config | `HAS_PADDING_CONFIG` | dispatch |
+| init_zeros (default True) | `INIT_ZEROS` | combine |
 
 **Minimum mesh** (along cluster_axis, other axis → 1):
 

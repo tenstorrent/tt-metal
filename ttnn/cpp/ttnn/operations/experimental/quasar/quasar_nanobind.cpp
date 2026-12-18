@@ -54,7 +54,6 @@
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/moe_fused_swiglu/moe_fused_swiglu_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/moe_grouped_topk/moe_grouped_topk_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/moe_hash_gate/moe_hash_gate_nanobind.hpp"
-#include "ttnn/operations/experimental/quasar/deepseek_prefill/moe_padding_config/moe_padding_config_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/offset_cumsum/offset_cumsum_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/outbound_socket_service_sync/outbound_socket_service_sync_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/pack_scaled_fp8_kv_cache/pack_scaled_fp8_kv_cache_nanobind.hpp"
@@ -168,7 +167,6 @@ void bind_quasar(nb::module_& mod) {
     deepseek_prefill::masked_bincount::detail::bind_experimental_masked_bincount_operation(m_quasar);
     high_bw_all_gather::detail::bind_experimental_high_bw_all_gather_operation(m_quasar);
     deepseek_prefill::offset_cumsum::detail::bind_experimental_offset_cumsum_operation(m_quasar);
-    deepseek_prefill::moe_padding_config::detail::bind_moe_padding_config(m_quasar);
     deepseek_prefill::detail::bind_outbound_socket_service_sync(m_quasar);
     deepseek_prefill::mhc_split_sinkhorn::detail::bind_experimental_mhc_split_sinkhorn_operation(m_quasar);
     deepseek_prefill::detail::bind_post_combine_reduce(m_quasar);

@@ -161,17 +161,13 @@ def test_ttnn_dispatch_combine(
     expert_token_counts = expert_token_counts[0:1].contiguous()
     expert_region_offsets = expert_region_offsets[0:1].contiguous()
 
-    # Synthesize x (random bf16) and weights (zeros bf16). Values don't drive kernel
+    # Synthesize x (random bf16). Values don't drive kernel
     # cycle count — only indices and offsets do.
     x = torch.randn(dispatch_group_size, seq_len_per_chip, emb_dim, dtype=torch.bfloat16)
-    weights = torch.zeros(dispatch_group_size, seq_len_per_chip, num_experts_per_tok, dtype=torch.bfloat16)
 
     input_mapper = get_dispatch_input_mesh_mapper(mesh_device, sp_axis)
     tt_x = ttnn.from_torch(
         x, mesh_mapper=input_mapper, layout=ttnn.TILE_LAYOUT, device=mesh_device, dtype=ttnn.bfloat16
-    )
-    tt_weights = ttnn.from_torch(
-        weights, mesh_mapper=input_mapper, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, dtype=ttnn.bfloat16
     )
     tt_indices = ttnn.from_torch(
         indices.to(torch.int16),
@@ -201,23 +197,18 @@ def test_ttnn_dispatch_combine(
     )
 
     dispatch_module = TtDispatchModule(
-        mesh_device=mesh_device,
         dispatch_group_size=dispatch_group_size,
         experts_per_chip=experts_per_chip,
         num_routed_experts=num_routed_experts,
         num_experts_per_tok=num_experts_per_tok,
         metadata_len=metadata_len,
         max_dispatch_buffer_token_size=max_dispatch_buffer_token_size,
-        seq_len_per_chip=seq_len_per_chip,
-        emb_dim=emb_dim,
         cluster_axis=sp_axis,
         num_links=num_links,
         topology=topology,
     )
     combine_module = TtCombineModule(
-        mesh_device=mesh_device,
         dispatch_group_size=dispatch_group_size,
-        num_dispatch_groups=1,
         experts_per_chip=experts_per_chip,
         num_experts_per_tok=num_experts_per_tok,
         seq_len_per_chip=seq_len_per_chip,
@@ -228,7 +219,7 @@ def test_ttnn_dispatch_combine(
     )
 
     # Dispatch → production layout transform → combine (mirrors tt_moe.py).
-    dispatched_buffer, metadata = dispatch_module(tt_x, tt_weights, tt_indices, tt_offsets, tt_table)
+    dispatched_buffer, metadata = dispatch_module(tt_x, tt_indices, tt_offsets, tt_table)
     buf_2d = ttnn.squeeze(ttnn.squeeze(dispatched_buffer, dim=0), dim=0)
     buf_tiled = ttnn.to_layout(buf_2d, ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b)
     buf_for_combine = ttnn.unsqueeze(ttnn.unsqueeze(buf_tiled, dim=0), dim=0)

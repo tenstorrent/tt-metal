@@ -60,7 +60,6 @@ def run_combine(
     use_predictable_data,
     run_pcc_check,
     dispatched_buffer_layout,
-    use_fp8_output,
     num_links=2,
     sp_axis=0,
 ):
@@ -107,9 +106,8 @@ def run_combine(
     )
 
     # Step 1: Generate initial inputs using torch
-    # For 2D mesh, generate different weights per EP rank
     if use_predictable_data:
-        x, weights, indices = initialize_predictable_test_inputs(
+        x, _, indices = initialize_predictable_test_inputs(
             dispatch_group_size,
             seq_len_per_chip,
             emb_dim,
@@ -120,7 +118,7 @@ def run_combine(
         )
         logger.debug("Using PREDICTABLE test data for debugging")
     else:
-        x, weights, indices = initialize_test_inputs(
+        x, _, indices = initialize_test_inputs(
             dispatch_group_size,
             seq_len_per_chip,
             emb_dim,
@@ -170,8 +168,7 @@ def run_combine(
         expert_dispatch_table=expert_dispatch_table,
     )
 
-    # Run dispatch for each EP rank with rank-specific weights
-    dispatched_buffer, dispatched_metadata = torch_dispatch_module(x, weights, indices, expert_offsets)
+    dispatched_buffer, dispatched_metadata = torch_dispatch_module(x, indices, expert_offsets)
 
     # Use different sharding: shard both dimensions
     mesh_mapper = get_ep_mesh_mapper(mesh_device, sp_axis)
@@ -222,17 +219,9 @@ def run_combine(
 
     torch_output = torch_combine(dispatched_buffer, dispatched_metadata, expert_token_counts, expert_region_offsets)
 
-    # Quantize the torch combine output to fp8_e4m3fn so the reference matches the dtype
-    # the TT combine produces in fp8 mode. Round-trip back to bfloat16 because downstream
-    # validation expects a real float dtype; values keep fp8 precision.
-    if use_fp8_output:
-        torch_output = torch_output.to(torch.float8_e4m3fn).to(torch.bfloat16)
-
     # Run ttnn combine
     tt_combine = TtCombineModule(
-        mesh_device=mesh_device,
         dispatch_group_size=dispatch_group_size,
-        num_dispatch_groups=num_dispatch_groups,
         experts_per_chip=experts_per_chip,
         num_experts_per_tok=num_experts_per_tok,
         seq_len_per_chip=seq_len_per_chip,
@@ -240,7 +229,6 @@ def run_combine(
         num_links=num_links,
         topology=topology,
         init_zeros=False,
-        fp8_output=use_fp8_output,
     )
 
     tt_output = tt_combine(
@@ -259,15 +247,6 @@ def run_combine(
     mesh_composer = get_ep_mesh_composer(mesh_device, sp_axis)
 
     tt_output_torch = ttnn.to_torch(tt_output, mesh_composer=mesh_composer)
-    if use_fp8_output:
-        # ttnn.to_torch returns a torch.float8_e4m3fn tensor for FP8_E4M3 device tensors
-        # (see ttnn/ttnn/operations/core.py). Widen to bfloat16 for validation, since
-        # validate_combine_output expects a regular float dtype.
-        assert (
-            tt_output_torch.dtype == torch.float8_e4m3fn
-        ), f"expected torch.float8_e4m3fn fp8 combine output, got {tt_output_torch.dtype}"
-        tt_output_torch = tt_output_torch.to(torch.bfloat16)
-
     # Step 7: Verify correctness
     assert_output_shape(tt_output_torch, num_dispatch_groups, dispatch_group_size, "combine output")
 
@@ -276,17 +255,12 @@ def run_combine(
     # Each EP rank's output only contains data for tokens that EP rank processed.
     # Output positions not written by local combine contain uninitialized garbage.
     # This comparison only checks the EP rank that actually processed each token.
-    #
-    # FP8 path: ~3-bit mantissa quantization makes allclose too tight (single-ULP rounding
-    # near magnitude 2 already produces 0.25 differences). Switch to PCC, matching what
-    # the dispatch fp8 PR does for the same reason.
     result = validate_combine_output(
         torch_output,
         tt_output_torch,
         indices,
         num_dispatch_groups,
         num_routed_experts,
-        use_pcc=use_fp8_output,
         verbose=True,
         expert_dispatch_table=expert_dispatch_table,
         expert_token_counts=expert_token_counts,
@@ -440,39 +414,15 @@ def _unsupported_param_combos(**params):
     mesh_device = params["mesh_device"]
     run_pcc_check = params["run_pcc_check"]
     use_predictable_data = params["use_predictable_data"]
-    use_fp8_output = params["use_fp8_output"]
     dispatched_buffer_layout = params["dispatched_buffer_layout"]
     is_ci_env = params["is_ci_env"]
     is_ci_v2_env = params["is_ci_v2_env"]
-    is_bh = params["is_bh"]
 
     # This function is called before test cases are fully formed, so 'mesh_device' here, unlike in the test_ttnn_combine
     # function is not fully formed device object. Rather it is the first parametrization axis argument that parametrization
     # logic itterates over (which is also named 'mesh_device') and which is a simple shape tuple.
     num_devices = mesh_device[0] * mesh_device[1]
     if num_devices >= 8 and not run_pcc_check and use_predictable_data:
-        return True
-
-    # Predictable inputs are torch.arange(...), which produces values up to ~1.8M and
-    # overflows fp8_e4m3fn's ±448 range — overflow encodes as NaN, breaking PCC.
-    # Only exercise the fp8 path with random (N(0,1)) data that fits in range.
-    if use_fp8_output and use_predictable_data:
-        return True
-
-    # fp8 perf test doesn't run PCC
-    if use_fp8_output and not run_pcc_check:
-        return True
-
-    # The fp8 output path is only wired up in combine_program_factory.cpp inside the
-    # is_tile_layout branch (the c_18 untilized_output CB swap to Fp8_e4m3). The ROW_MAJOR
-    # path has no untilize stage to retarget, so fp8 + row_major isn't a supported combo.
-    if use_fp8_output and dispatched_buffer_layout != ttnn.TILE_LAYOUT:
-        return True
-
-    # FP8_E4M3 hardware support (Fp8_e4m3 DataFormat in CBs, packer FP8 path) only exists on
-    # Blackhole. TtCombineModule already raises ValueError if fp8_output is requested on
-    # non-BH; skip cleanly here so this surfaces as "skipped" instead of an error.
-    if use_fp8_output and not is_bh:
         return True
 
     # Production combine consumes a TILE dispatched buffer, so ROW_MAJOR (pcc and perf) has no CI coverage value.
@@ -513,7 +463,6 @@ def _unsupported_param_combos(**params):
     [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
     ids=["tile", "row_major"],
 )
-@pytest.mark.parametrize("use_fp8_output", [False, True], ids=["bf16_out", "fp8_out"])
 def test_ttnn_combine(
     mesh_device,
     device_params,
@@ -525,7 +474,6 @@ def test_ttnn_combine(
     use_predictable_data,
     run_pcc_check,
     dispatched_buffer_layout,
-    use_fp8_output,
     is_ci_env,
     is_ci_v2_env,
 ):
@@ -541,7 +489,6 @@ def test_ttnn_combine(
         use_predictable_data,
         run_pcc_check,
         dispatched_buffer_layout,
-        use_fp8_output,
     )
 
 
@@ -613,6 +560,5 @@ def test_externally_owned_cases(
         use_predictable_data=False,
         run_pcc_check=True,
         dispatched_buffer_layout=ttnn.TILE_LAYOUT,
-        use_fp8_output=False,
         num_links=num_links,
     )

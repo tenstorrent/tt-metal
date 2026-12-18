@@ -366,7 +366,6 @@ QUASAR_COPY = {
         for name in (
             "masked_bincount",
             "offset_cumsum",
-            "moe_padding_config",
             "outbound_socket_service_sync",
             "inbound_socket_service_sync",
             "mhc_split_sinkhorn",

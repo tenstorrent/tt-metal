@@ -113,9 +113,8 @@ def run_dispatch_combine(
     )
 
     # Generate test inputs
-    # For 2D mesh, generate different weights per EP rank
     if use_predictable_data:
-        x, weights, indices = initialize_predictable_test_inputs(
+        x, _, indices = initialize_predictable_test_inputs(
             dispatch_group_size=dispatch_group_size,
             seq_len_per_chip=seq_len_per_chip,
             emb_dim=emb_dim,
@@ -126,7 +125,7 @@ def run_dispatch_combine(
         )
         logger.debug("Using PREDICTABLE test data for debugging")
     else:
-        x, weights, indices = initialize_test_inputs(
+        x, _, indices = initialize_test_inputs(
             dispatch_group_size=dispatch_group_size,
             seq_len_per_chip=seq_len_per_chip,
             emb_dim=emb_dim,
@@ -137,22 +136,15 @@ def run_dispatch_combine(
         )
         logger.debug("Using RANDOM test data")
 
-    logger.debug(f"Input shapes: {x.shape=}, {weights.shape=}, {indices.shape=}")
+    logger.debug(f"Input shapes: {x.shape=}, {indices.shape=}")
 
-    # x, weights, and indices: sharded across SP axis, replicated across EP ranks
+    # x and indices: sharded across SP axis, replicated across EP ranks
     mesh_mapper_dispatch_inputs = get_dispatch_input_mesh_mapper(mesh_device, sp_axis)
 
     tt_x = ttnn.from_torch(
         x,
         mesh_mapper=mesh_mapper_dispatch_inputs,
         layout=ttnn.TILE_LAYOUT,
-        device=mesh_device,
-        dtype=ttnn.bfloat16,
-    )
-    tt_weights = ttnn.from_torch(
-        weights,
-        mesh_mapper=mesh_mapper_dispatch_inputs,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
         device=mesh_device,
         dtype=ttnn.bfloat16,
     )
@@ -166,15 +158,12 @@ def run_dispatch_combine(
 
     # Initialize TTNN dispatch module
     tt_dispatch_module = TtDispatchModule(
-        mesh_device=mesh_device,
         dispatch_group_size=dispatch_group_size,
         experts_per_chip=experts_per_chip,
         num_routed_experts=num_routed_experts,
         num_experts_per_tok=num_experts_per_tok,
         metadata_len=metadata_len,
         max_dispatch_buffer_token_size=max_dispatch_buffer_token_size,
-        seq_len_per_chip=seq_len_per_chip,
-        emb_dim=emb_dim,
         cluster_axis=sp_axis,
         num_links=num_links,
         topology=topology,
@@ -255,7 +244,7 @@ def run_dispatch_combine(
     tt_expert_offsets = tt_dispatch_offsets
     tt_expert_dispatch_table = TtDispatchModule.shard_expert_dispatch_table(mesh_device, expert_dispatch_table, sp_axis)
     tt_dispatched_buffer, tt_metadata = tt_dispatch_module(
-        tt_x, tt_weights, tt_indices, tt_expert_offsets, tt_expert_dispatch_table
+        tt_x, tt_indices, tt_expert_offsets, tt_expert_dispatch_table
     )
     ttnn.synchronize_device(mesh_device)
     logger.debug("Dispatch complete!")
@@ -275,7 +264,7 @@ def run_dispatch_combine(
         expert_dispatch_table=expert_dispatch_table,
     )
 
-    torch_dispatched_buffer, torch_dispatched_metadata = torch_dispatch_module(x, weights, indices, expert_offsets)
+    torch_dispatched_buffer, torch_dispatched_metadata = torch_dispatch_module(x, indices, expert_offsets)
 
     torch_combine_module = TorchCombineModule(
         dispatch_group_size=dispatch_group_size,
@@ -291,9 +280,7 @@ def run_dispatch_combine(
 
     # Initialize TTNN combine module
     tt_combine_module = TtCombineModule(
-        mesh_device=mesh_device,
         dispatch_group_size=dispatch_group_size,
-        num_dispatch_groups=num_dispatch_groups,
         experts_per_chip=experts_per_chip,
         num_experts_per_tok=num_experts_per_tok,
         seq_len_per_chip=seq_len_per_chip,
@@ -584,8 +571,6 @@ def test_ttnn_dispatch_combine_overflow(mesh_device, device_params, num_links, o
     target_expert_b = num_routed_experts - 1
 
     x = torch.randn((dispatch_group_size, seq_len_per_chip, emb_dim), dtype=torch.bfloat16)
-    weights = torch.ones((dispatch_group_size, seq_len_per_chip, num_experts_per_tok), dtype=torch.bfloat16)
-    weights = weights / weights.sum(dim=-1, keepdim=True)
     indices = torch.empty((dispatch_group_size, seq_len_per_chip, num_experts_per_tok), dtype=torch.int32)
 
     if overflow_mode == "omit_last":
@@ -609,13 +594,6 @@ def test_ttnn_dispatch_combine_overflow(mesh_device, device_params, num_links, o
         x,
         mesh_mapper=mesh_mapper_dispatch_inputs,
         layout=ttnn.TILE_LAYOUT,
-        device=mesh_device,
-        dtype=ttnn.bfloat16,
-    )
-    tt_weights = ttnn.from_torch(
-        weights,
-        mesh_mapper=mesh_mapper_dispatch_inputs,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
         device=mesh_device,
         dtype=ttnn.bfloat16,
     )
@@ -646,15 +624,12 @@ def test_ttnn_dispatch_combine_overflow(mesh_device, device_params, num_links, o
     )
 
     tt_dispatch_module = TtDispatchModule(
-        mesh_device=mesh_device,
         dispatch_group_size=dispatch_group_size,
         experts_per_chip=experts_per_chip,
         num_routed_experts=num_routed_experts,
         num_experts_per_tok=num_experts_per_tok,
         metadata_len=metadata_len,
         max_dispatch_buffer_token_size=max_dispatch_buffer_token_size,
-        seq_len_per_chip=seq_len_per_chip,
-        emb_dim=emb_dim,
         cluster_axis=sp_axis,
         num_links=num_links,
         topology=topology,
@@ -663,15 +638,13 @@ def test_ttnn_dispatch_combine_overflow(mesh_device, device_params, num_links, o
 
     logger.info(f"[overflow test / {overflow_mode}] Running dispatch...")
     tt_dispatched_buffer, tt_metadata = tt_dispatch_module(
-        tt_x, tt_weights, tt_indices, tt_dispatch_offsets, tt_expert_dispatch_table
+        tt_x, tt_indices, tt_dispatch_offsets, tt_expert_dispatch_table
     )
     ttnn.synchronize_device(mesh_device)
     logger.info(f"[overflow test / {overflow_mode}] Dispatch completed (did not hang)")
 
     tt_combine_module = TtCombineModule(
-        mesh_device=mesh_device,
         dispatch_group_size=dispatch_group_size,
-        num_dispatch_groups=num_dispatch_groups,
         experts_per_chip=experts_per_chip,
         num_experts_per_tok=num_experts_per_tok,
         seq_len_per_chip=seq_len_per_chip,

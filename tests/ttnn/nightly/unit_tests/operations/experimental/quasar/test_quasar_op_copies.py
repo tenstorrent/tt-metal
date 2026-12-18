@@ -66,7 +66,6 @@ QUASAR_OP_COPIES = (
             "moe_fused_swiglu",
             "moe_grouped_topk",
             "moe_hash_gate",
-            "moe_padding_config",
             "offset_cumsum",
             "outbound_socket_service_sync",
             "pack_scaled_fp8_kv_cache",
