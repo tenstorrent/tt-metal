@@ -1,4 +1,4 @@
-Current item: balance the two fabric directions for prompt activation exchange | started 2026-12-18 21:15:03 UTC | next: verify three-rank arrival counts and the 128-row overlap schedule | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: share stationary QKV weight reads among four prompt groups and overlap setup | started 2026-12-18 21:18:15 UTC | next: verify projections on injected states across visit types | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1756,3 +1756,9 @@ Queued 76c122ccd66 with unchanged production flags for a hybrid adapter check th
 ### Symmetric exchange of projection inputs
 
 Each rank currently sends one quarter of the prompt work across one edge and a pair of quarters across the other. Send both local copies concurrently and let each stream forward half of the opposite neighbor's copy. On a 48-stripe port the first 24 stripes count the direct-only path on edge 1, the others count it on edge 0. Thus the direct counter gates safe forwarding while the other counter reaches twice the total. Reuse the existing payload slots. Pair consecutive stripes per NoC read barrier and per six-header flush. For 2048 rows and three projections, per-port traffic on the busiest direction falls from 14.16 MB to 10.62 MB per 1024-row launch. The ideal savings at 50 GB/s are 142 µs per visit plus up to 25% of the issue time on the busier RISC. Enable publication also for a single slot at 128 rows. Estimate 0.055 h implementation plus 0.025 device h per A/B. Check exact changing states, 1152 lane/rank/length assignments and builds for all three affected RISCs.
+
+### Sharing stationary QKV weights
+
+At 128 rows the replicated front end reads 96 × 216 BF16 tiles (42.47 MB including padding) per rank per visit. The 82.94 µs bandwidth floor falls to 20.74 µs if four workers each read one quarter of the same columns and directly write three copies. That costs 331,776 bytes sent per worker (at least 6.64 µs at 50 GB/s). Across 20 visits the ideal read saving is 1.24 ms. Independently test starting the controller before projection weight loads, with input generation overlapping the reads. Expect roughly 20 µs per visit available for overlap. In the row-partitioned program all four recipients must first retire their overlapping inputs. Distinct ready and completion semaphores protect those banks. Both reader builds passed. Estimate 0.05 h plus 0.03 device h.
+
+Interim 8a98e57bd17 SWE teacher-forced HTTP check against aebe212c809 CPU generation (1063 s for the second sample). On 512 model-written positions after 10,371 prompt tokens KL mean/p95 0.001117/0.006091 and 509/512 top-1 matches. Aligned 128-position buckets starting at 10,368 have counts 126, 128, 128, 128, 2, mean KL 0.00277/0.00096/0.00065/0.00013/0.00013, p95 0.01159/0.00539/0.00171/0.00056/0.00020, top-1 misses 2/1/0/0/0. Await full manifest validation.

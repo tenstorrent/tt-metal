@@ -38,6 +38,7 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None, co
     inputs = [*states, *prior, *([states[-1]] * (7 - len(states) - len(prior))), params, out]
     split = "INK_LOW_QKV" in variant and not mlp
     pipe = "INK_WIDE_PIPE" in variant
+    share = not mlp and participants == 4 and "INK_WIDE_SHARE_W" in variant and "qkv_planes" not in w
     extras = [t.buffer_address() for t in inputs[:8]] if pipe else []
     strips = buffers(cores)
     if pipe:
@@ -51,7 +52,10 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None, co
         group = i // 24
         members = xy[group * 24 : (group + 1) * 24]
         args = [i % 24, group, rows // 32, len(states), int(controlled), int(mlp), groups, participants]
-        a.append((c, [*args, qkv.buffer_address(), ctrl.buffer_address(), *extras]))
+        peer_args = []
+        if share:
+            peer_args = [0] * (8 - len(extras)) + [x | (y << 8) for x, y in xy[i % 24 :: 24]]
+        a.append((c, [*args, qkv.buffer_address(), ctrl.buffer_address(), *extras, *peer_args]))
         b.append(
             (
                 c,
@@ -66,6 +70,8 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None, co
         )
         cargs.append((c, args))
     flags = [(flag, "1") for flag in variant if not (flag == "INK_LOW_QKV" and mlp)]
+    if not share:
+        flags = [f for f in flags if f[0] != "INK_WIDE_SHARE_W"]
     if "qkv_planes" in w and not mlp:
         if visit >= 6 or not split or w["qkv_planes"] not in (2, 4, 8):
             raise ValueError("Expected two-term QKV in the first six visits")

@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../stripe/dm.hpp"
 #include "shape.hpp"
+#ifdef INK_WIDE_SHARE_W
+#include "../wide/share.hpp"
+#endif
 namespace ink::distributed {
 struct Input {
     unsigned base;
@@ -54,6 +57,8 @@ void kernel_main() {
             unsigned col = p.column(p.begin()) + i;
             ink::stream<1, 72, 8>(qkv, col < 70 ? col * 72 : 0);
         }
+#elif defined(INK_WIDE_SHARE_W)
+        ink::wide::share_weights(qkv, p.group, p.local, 19);
 #else
         for (unsigned col = p.local; col < 72; col += 24) {
             ink::stream<1, 72, 8>(qkv, col < 70 ? col * 72 : 0);

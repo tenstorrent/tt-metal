@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../stripe/dm.hpp"
 #include "shape.hpp"
+#ifdef INK_WIDE_SHARE_W
+#include "share.hpp"
+#endif
 #ifdef INK_WIDE_PIPE
 namespace ink::wide {
 struct Input {
@@ -62,14 +65,33 @@ void kernel_main() {
     return;
 #endif
     if (!p.mlp) {
+#ifdef INK_WIDE_HIDE_W
+        if (p.controlled) {
+            ink::control::reader(p.local, p.branch(p.first), ctrl);
+        }
+#ifdef INK_WIDE_PIPE
+        fetch(p.first, 1);
+#endif
+#endif
+#ifdef INK_WIDE_SHARE_W
+        ink::wide::share_weights(qkv, p.first, p.local, 18);
+#else
         for (unsigned col = p.local; col < 72; col += 24) {
             ink::stream<1, 72, 8>(qkv, col < 70 ? col * 72 : 0);
         }
+#endif
     }
 #ifdef INK_WIDE_PIPE
     for (unsigned task = p.first; task < p.tasks(); task += p.stride) {
         for (unsigned half = 0; half < 2; ++half) {
+#ifdef INK_WIDE_HIDE_W
+            if (!p.mlp && task == p.first && !half) {
+                continue;
+            }
+            if (task != p.first || (p.mlp && half)) {
+#else
             if (task != p.first || half) {
+#endif
                 fetch(task, half);
             }
             if (p.controlled) {
@@ -83,6 +105,11 @@ void kernel_main() {
     if (p.controlled) {
         for (unsigned task = p.first; task < p.tasks(); task += p.stride) {
             for (unsigned half = 0; half < 2; ++half) {
+#ifdef INK_WIDE_HIDE_W
+                if (!p.mlp && task == p.first && !half) {
+                    continue;
+                }
+#endif
                 ink::control::reader(p.local, p.branch(task), ctrl);
             }
         }

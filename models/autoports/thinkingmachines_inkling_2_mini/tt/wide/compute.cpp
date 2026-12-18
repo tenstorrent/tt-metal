@@ -11,7 +11,7 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 17);
     DataflowBuffer x(0), w(1), out(17);
     if (!p.mlp) {
-#ifndef INK_QKV_PLANES
+#if !defined(INK_QKV_PLANES) && !defined(INK_WIDE_HIDE_W)
         w.wait_front(216);
 #endif
     }
@@ -28,6 +28,11 @@ void kernel_main() {
         if (p.mlp) {
             continue;
         }
+#if defined(INK_WIDE_HIDE_W) && !defined(INK_QKV_PLANES)
+        if (task == p.first) {
+            w.wait_front(216);
+        }
+#endif
         x.wait_front(ink::wide::inputs);
         reconfig_data_format<SrcOrder::Reverse>(0, 1);
 #ifdef INK_LOW_QKV

@@ -154,7 +154,8 @@ class RowExchange:
                     group = i // 24
                     port = f.ports[i // PER_LINK]
                     args = [i % 24, group, tiles, len(states), int(controlled), int(mlp), groups, rank, start]
-                    readers.append((c, [*args, qkv.buffer_address(), ctrl.buffer_address(), *addresses]))
+                    peer_args = self.xy[i % 24 :: 24] if "INK_WIDE_SHARE_W" in variant and not (owner or mlp) else []
+                    readers.append((c, [*args, qkv.buffer_address(), ctrl.buffer_address(), *addresses, *peer_args]))
                     members = self.xy[group * 24 : (group + 1) * 24]
                     writers.append(
                         (
