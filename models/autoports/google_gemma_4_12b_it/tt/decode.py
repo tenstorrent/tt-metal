@@ -115,11 +115,11 @@ ABLATE = set(filter(None, os.environ.get("DM_ABLATE", "").split(",")))  # timing
 # P4 of layer i fills the first PRELOAD_K blocks of layer i + 1's P1 weight ring after its own weights (DRAM is idle
 # in P4's all-reduce / norm tail); that P1 starts with them in L1 (p4_reader.cpp PRE_OUT / PRE_IN)
 PRELOAD = os.environ.get("GEMMA4_PRELOAD", "1") == "1"
-PRELOAD_K = int(os.environ.get("GEMMA4_PRELOAD_K", "14"))
+PRELOAD_K = int(os.environ.get("GEMMA4_PRELOAD_K", "8"))
 # weight ring sizes in 20-tile blocks (11 reads in flight either way): deep rings keep DRAM streaming through
 # P4's O -> gate/up exchange and P1's wait for x
-P4_RING = int(os.environ.get("GEMMA4_P4_RING", "24"))
-P1_RING = int(os.environ.get("GEMMA4_P1_RING", "24"))
+P4_RING = int(os.environ.get("GEMMA4_P4_RING", "28"))
+P1_RING = int(os.environ.get("GEMMA4_P1_RING", "28"))
 PRE_TAG0 = 0x50000
 
 
