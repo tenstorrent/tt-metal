@@ -26,8 +26,8 @@
 // Units: per-block terms are us at f; ILCF2 and the door / NoC terms count AICLK cycles (fk = f x 1e3 cycles per us
 // converts); DRAM channel rates are fixed in GB/s (noc::CH_GBPS), so their cycle cost grows with f.
 // Clock: estimate() solves f = clk::clock(busy / T(f)) (clk::solve_clock, regula falsi, DESIGN §1.8 / §2.0), busy =
-// compute busy cycles x clk::duty_k (FPU duty; FIT2c: every 1D plan) + 0.022 per DRAM byte + 0.011 per NoC-only
-// byte. The il closed form uses clk::fixed_clock (T is a max of a + b / f terms). lower_bound prices at F_MAX (no
+// compute busy cycles x clk::duty_k (FPU duty; FIT2c: every 1D plan) x clk::in0_k (the activation's format, CAL2) +
+// clk::k_dram_b() per DRAM byte + clk::k_noc_b() per NoC-only byte (DESIGN §2.72). The il closed form uses clk::fixed_clock (T is a max of a + b / f terms). lower_bound prices at F_MAX (no
 // term grows with f).
 
 #include "cost1d.hpp"
@@ -118,9 +118,6 @@ constexpr double C_NOCW = 100.0;
 // writer's closing ack after its last subblock (span_of). Measured: DM s1 (389 + 47.4 / page, 373 + 50.1; MECH); in
 // the 1D price since N14 (DESIGN §2.18 N14 "The writer's closing barrier")
 constexpr double RTT_W_DRAM_CYC = 389.0, RTT_W_L1_CYC = 373.0, C_WPG = 48.0;
-// TDP activity per byte: busy core-cycles per DRAM byte and per NoC-only byte (traffic draws on the TDP like compute).
-// Measured: CP s3 (0.0214-0.0230; -1.2 % AICLK per 100 GB/s of DRAM reads). DESIGN §1.8
-constexpr double DRAM_CYC_PER_B = 0.022, NOC_CYC_PER_B = 0.011;
 // the amm in0 sender's compiled DRAM page issue loop, cycles per page (noc::C_ISS in0_amm 34; N11, DESIGN §2.18)
 double C_ISS0_PG() { return noc::c_iss("in0_amm"); }
 }  // namespace C
@@ -420,13 +417,15 @@ double power_ratio(const std::string& dtype, const std::string& fid, int64_t sh,
     }
     return 1.0;
 }
-// busy core-cycles of n cores at per_core cycles each with d16 MVMUL cycles per core (16 per pair per phase)
+// busy core-cycles of n cores at per_core cycles each with d16 MVMUL cycles per core (16 per pair per phase); CAL2
+// (DESIGN §2.72): x clk::in0_k of the activation's format (atb: its bytes per 32-row page)
 double busy_1d(const std::string& dtype, const std::string& fid, bool il, int64_t sh, int64_t sw, int64_t n, double per_core,
-               double d16) {
+               double d16, double atb) {
+    const double k0 = clk::in0_k(atb / 1024.0);
     if (il || duty1d_enabled()) {
-        return double(n) * per_core * clk::duty_k(dtype, fid, d16 / per_core, true);
+        return double(n) * per_core * clk::duty_k(dtype, fid, d16 / per_core, true) * k0;
     }
-    return double(n) * per_core * power_ratio(dtype, fid, sh, sw);
+    return double(n) * per_core * power_ratio(dtype, fid, sh, sw) * k0;
 }
 constexpr double PRE_1D_LINES = 25.0, L1_LINE_CYC = 8.0, NOC_REG_POLL_CYC = 7.0;
 double pre_1d_cyc() { return fit3_enabled() ? PRE_1D_LINES * L1_LINE_CYC + NOC_REG_POLL_CYC : 0.0; }
@@ -3577,15 +3576,15 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     double busy;
     {  // NTP: power per busy cycle by FPU duty, with ACT's points below the 2D range (_mode1d); FIT2c: every 1D plan
         const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc;
-        busy = busy_1d(dtype, fid, ilq, sh, sw, n, per_core, double(16 * c2::phases(fid) * Mt * pcn * Kt));
+        busy = busy_1d(dtype, fid, ilq, sh, sw, n, per_core, double(16 * c2::phases(fid) * Mt * pcn * Kt), double(atb));
     }
     const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * osc;
     const int64_t W_dram = cfg.l1b ? 0 : W_b, W_noc = cfg.l1b ? W_b : 0;  // L1W: an L1 weight's bytes are NoC energy
     // DRAM bytes: the weight, a DRAM activation, a DRAM output. NoC-only bytes: the in0 multicast (counted once, [A]
     // register), an L1 activation's read, an L1 weight, an L1 output. CP s3 per-byte constants (C)
-    busy += C::DRAM_CYC_PER_B * (double(W_dram + (din ? A_b : 0)) + (dout ? O_b : 0.0));
-    busy += C::NOC_CYC_PER_B * (double(A_b + (din ? 0 : A_b) + W_noc) + (dout ? 0.0 : O_b));
+    busy += clk::k_dram_b() * (double(W_dram + (din ? A_b : 0)) + (dout ? O_b : 0.0));
+    busy += clk::k_noc_b() * (double(A_b + (din ? 0 : A_b) + W_noc) + (dout ? 0.0 : O_b));
     Terms tm;
     tm.f = f;
     tm.cores = uint32_t(ded ? n + 1 : n);  // (FAB: + the dedicated sender core)
@@ -3883,13 +3882,14 @@ bool lb_above(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, cons
     // busy here would give a lower clock and a bound above the estimate (INT4: il candidates pruned below thr)
     const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc;
     double busy;
-    busy = busy_1d(dt, fid, il_applies(cfg), sh, sw, n, per_core, double(16 * c2::phases(fid) * Mt * pcn * Kt));
     const int64_t atb = cfg.atbv();
+    busy = busy_1d(dt, fid, il_applies(cfg), sh, sw, n, per_core, double(16 * c2::phases(fid) * Mt * pcn * Kt),
+                   double(atb));
     const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * cfg.osc();
     const int64_t W_dram = cfg.l1b ? 0 : W_b, W_noc = cfg.l1b ? W_b : 0;
-    busy += C::DRAM_CYC_PER_B * (double(W_dram + (io.din ? A_b : 0)) + (io.dout ? O_b : 0.0));
-    busy += C::NOC_CYC_PER_B * (double(A_b + (io.din ? 0 : A_b) + W_noc) + (io.dout ? 0.0 : O_b));
+    busy += clk::k_dram_b() * (double(W_dram + (io.din ? A_b : 0)) + (io.dout ? O_b : 0.0));
+    busy += clk::k_noc_b() * (double(A_b + (io.din ? 0 : A_b) + W_noc) + (io.dout ? 0.0 : O_b));
     const double f = clk::clock(dtype, fid, busy / (thr * 1e3), cfg.dst16);
     return lb_at(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype, segs, std::min(f, C::F_MAX)) > thr;
 }
