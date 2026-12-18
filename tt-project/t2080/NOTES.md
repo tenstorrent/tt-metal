@@ -56,3 +56,21 @@ Rows = peaks on 17k of 14, lag-17, 2nd difference at 17k / elsewhere; rail | ree
 - C (yyz2-d26u08 CPU; ROWS C note posted 16:05 PST, receipt chunk-vs-latents-rows filed, d26 folder removed, ledger 11577 closed): rows in /home/smarton/fasth3/data/t2080/c/rowsC.txt. Step stays on frames 17/34/51/68 under boundary +1, +2 and un-chunked; no variant is a valid decode.
 - Sound: scratch/sound2080.sh running (2nd try after a failed hop to yyz2-c31u02), rows to /home/smarton/fasth3/data/t2080/sound/rowsA-sound.txt, log /home/smarton/fasth3/data/t2080/tmp/sound-hf8.2.log. Ledger 11593 (c31u02 folder /mnt/raid/smarton/fasth3-t1735/t2080) still open.
 Next: sound rows -> note ROWS A-sound + receipt hf8-exact-request-voice; note ROWS (A and B) + receipt flicker-rawframes-rows; remove c31u02 folder, close 11593; result.json.
+
+## Final state 16:11 PST (run 8477)
+
+All measurements done; nothing of mine runs on any box.
+- HyperFlow 8 sound (job 478, job 432's exact request with voice.wav, seeds 42-44; task 2073's reader unchanged on yyz2-c31u02):
+  likeness to voice.wav whole / hedgehog / rabbit 0.04 / 0.04 / 0.04, 0.03 / 0.03 / 0.03, 0.04 / 0.00 / 0.04; hedgehog against rabbit
+  0.67 / 0.66 / 0.69; pitch whole 296 / 271 / 286 Hz (voice.wav 125 Hz); both lines read whole on all three seeds, 0 words outside;
+  LUFS -13.2 / -13.2 / -13.1; 0 samples at full scale; left against right 0.988 / 0.991 / 0.990.
+  Rows file /home/smarton/fasth3/data/t2080/sound/rowsA-sound.txt; listening copies
+  /home/smarton/fasth3/private/t2073-flash-sound/listen/hf8-j432-s4{2,3,4}-raw.wav. Nobody listened. No verdict of ours.
+- Notes posted: baseline, FIRST, ROWS C, ROWS (A and B), ROWS A-sound (text: /home/smarton/fasth3/data/t2080/tmp/noteAsound.txt).
+- Receipts on o1133: chunk-vs-latents-rows, flicker-rawframes-rows, hf8-exact-request-voice.
+- Clean-up: yyz2-d26u08 folder removed (ledger 11577 closed); yyz2-c31u02 folder /mnt/raid/smarton/fasth3-t1735/t2080 removed
+  (ledger 11593 closed).
+- Not settled (follow-ups in result.json): which part of the ref2va path raises Flash's step (weights against picture entry);
+  HyperFlow 8 first + last with no voice; why task 1785's served HyperFlow 8 file and Console's files read low on the step;
+  why HyperFlow 8's likeness is 0.04 on job 432's request against 0.7 on task 1785's.
+- Next step: none; hand-off written.
