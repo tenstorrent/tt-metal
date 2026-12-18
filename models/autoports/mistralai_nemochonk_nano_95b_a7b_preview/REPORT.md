@@ -215,6 +215,13 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 19:58Z moe_padskip (7a1a576): with padding off, MoE prefill valid rows bit-identical padded vs unpadded (1280 vs
+  1120, 8192 vs 6176). Pad skip on: still bit-identical, pad rows 0; T=8192 with 2047 pad rows 10.85 -> 10.27 ms
+  per MoE layer. Default in c600223. With GDP/dense also bit-identical (pad_diff), MQA is the only padding-dependent
+  stage (p0b_card3 scores it vs fp32).
+- 19:5xZ sampler: LocalTopK default (ca5dfc8f90f; jobs topk32, draw2): sampler step 432 -> 246 us; with fused draw
+  (opt-in until prof2) 206.5 us grammar on / 183 off. Draw bit-exact vs host emulation; seed traps pass (large seeds
+  distinct, unseeded rows independent, batch invariant). Serving-affecting: API tests rerun on the next served commit.
 - 19:54Z pad_diff (c316ee5): 1100 tokens prefilled at 1120 vs 2048 rows, per-sublayer on the valid rows: GDP and
   dense (blocks 0-2) bit-identical; first difference at block 3 MQA (rel 1.0e-2, worst row 2.0e-2), then MoE route
   flips amplify (worst row 0.24), final hidden rel 8.0e-2. (The test's "bucket" mode ran with buckets off, = 1120.)
