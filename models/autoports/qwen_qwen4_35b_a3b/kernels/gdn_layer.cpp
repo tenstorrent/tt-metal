@@ -71,7 +71,7 @@ constexpr uint32_t BA_CORE = NCT("ba_core");  // 92, or >= 110: b|a tile in bfp8
 constexpr uint32_t NBF8 = BA_CORE < 110 ? 192 : 193;
 constexpr uint32_t proj_nw(uint32_t idx) { return idx < NBF8 - 2 * NPROJ ? 3 : 2; }
 constexpr uint32_t proj_nt(uint32_t idx) { return proj_nw(idx) + (idx == BA_CORE ? 1 : 0); }
-constexpr uint32_t proj_n(uint32_t idx, uint32_t i) { return (idx == BA_CORE && i == 2) ? NBF8 : proj_n(idx, i); }
+constexpr uint32_t proj_n(uint32_t idx, uint32_t i) { return (idx == BA_CORE && i == 2) ? NBF8 : idx + NPROJ * i; }
 
 // common args (DM)
 enum : uint32_t {
