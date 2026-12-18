@@ -174,9 +174,16 @@ def run_layer(mesh, cfg, layer, batches, full, ready, iters=int(os.environ.get("
             flush=True,
         )
         # timing
+        # P4_ALT=1: alternate two program objects built alike (as consecutive layers are distinct programs)
+        progs = [prog]
+        if os.environ.get("P4_ALT") == "1":
+            progs.append(
+                pa.build_program(mesh, W, attn_d, xres_d, xo_d, xob_d, B, ready, full=full, prof=prof_d, th=th)
+            )
+            ttnn.generic_op(io, progs[1])
         tid = ttnn.begin_trace_capture(mesh, cq_id=0)
-        for _ in range(iters):
-            ttnn.generic_op(io, prog)
+        for i in range(iters):
+            ttnn.generic_op(io, progs[i % len(progs)])
         ttnn.end_trace_capture(mesh, tid, cq_id=0)
         ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
         reps = []
