@@ -73,6 +73,10 @@ def main():
             "--save-to",
             name,
             "--auto-resume",
+            # communicate-info facts by the original substring match (tau2's scorer before its semantic LLM judge,
+            # and the scorer of results recorded without one); keeps an LLM judge out of airline/telecom scoring
+            "--communicate-scorer",
+            "substring",
         ]
         if a.num_tasks:
             cmd += ["--num-tasks", str(a.num_tasks)]
@@ -91,6 +95,7 @@ def main():
             reward_mean=100 * sum(rs) / max(1, len(rs)),
             pass1=100 * sum(r >= 0.999 for r in rs) / max(1, len(rs)),
             wall_seconds=time.time() - td,
+            infra_errors=sum(1 for s in sims if s.get("termination_reason") == "infrastructure_error"),
             termination={
                 k: sum(1 for s in sims if s.get("termination_reason") == k)
                 for k in {s.get("termination_reason") for s in sims}
@@ -118,7 +123,7 @@ def main():
             ).stdout.strip(),
             split="base",
             user_simulator="same served model, thinking=" + a.user_thinking,
-            judges="NL-assertion, semantic-communication and env-interface LLMs = same served model, t=0, thinking off (tau2 defaults gpt-5.4-mini / gpt-5.5 / gpt-4.1 need an external key)",
+            judges="NL-assertion and env-interface LLMs = same served model, t=0, thinking off (tau2 defaults gpt-5.4-mini / gpt-4.1 need an external key); communicate-info by substring match (original tau2 scorer), not the semantic gpt-5.5 judge",
             agent_thinking=a.agent_thinking,
             sampling=dict(temperature=1.0, top_p=0.95, top_k=64),
             max_tokens=a.max_tokens,
