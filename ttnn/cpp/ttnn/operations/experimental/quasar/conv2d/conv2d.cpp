@@ -15,6 +15,7 @@
 #include <tt-metalium/data_formats/data_format.hpp>  // tt::tile_size (DFB ring-extent cap for no-spill conv)
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
+#include <fmt/format.h>
 
 #include "tt-metalium/utils/math.hpp"
 #include "ttnn/operations/sliding_window/op_slicing/op_slicing.hpp"
@@ -25,6 +26,8 @@
 
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/conv2d.hpp"
+#include "ttnn/operations/experimental/quasar/conv2d/conv2d_force.hpp"
+#include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_supported.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/device/conv2d_device_operation.hpp"
 #include "ttnn/operations/experimental/quasar/reshape_view/reshape.hpp"
 #include "ttnn/operations/experimental/quasar/to_layout/to_layout_op.hpp"
@@ -2063,11 +2066,7 @@ Result conv2d_DRAM(
     return {dram_output_tensor, output_height, output_width, weight_tensor_on_device, bias_tensor_on_device};
 }
 
-}  // namespace ttnn::operations::experimental::quasar::detail
-
-namespace ttnn::operations::experimental::quasar {
-
-Conv2dResultWithOptions conv2d(
+Conv2dResultWithOptions conv2d_native(
     const ttnn::Tensor& input_tensor,
     const ttnn::Tensor& weight_tensor,
     MeshDevice* device,
@@ -2089,7 +2088,6 @@ Conv2dResultWithOptions conv2d(
     const std::optional<const Conv2dSliceConfig>& slice_config_,
     bool return_output_dim,
     bool return_weights_and_bias) {
-    using namespace detail;
     using operations::conv::Conv2dExecutionPath;
     using operations::conv::determine_conv2d_execution_path;
     // Determine execution path based on configuration and input properties
@@ -2145,6 +2143,194 @@ Conv2dResultWithOptions conv2d(
             compute_config_,
             memory_config,
             slice_config_),
+        return_output_dim,
+        return_weights_and_bias);
+}
+
+Conv2dResultWithOptions conv2d_force_native(
+    const ttnn::Tensor& input_tensor,
+    const ttnn::Tensor& weight_tensor,
+    MeshDevice* device,
+    uint32_t in_channels,
+    uint32_t out_channels,
+    uint32_t batch_size,
+    uint32_t input_height,
+    uint32_t input_width,
+    std::array<uint32_t, 2> kernel_size,
+    std::array<uint32_t, 2> stride,
+    std::variant<std::array<uint32_t, 2>, std::array<uint32_t, 4>> padding,
+    std::array<uint32_t, 2> dilation,
+    uint32_t groups,
+    const std::optional<const DataType>& dtype,
+    const std::optional<const ttnn::Tensor>& bias_tensor,
+    const std::optional<const Conv2dConfig>& conv_config_,
+    const std::optional<const DeviceComputeKernelConfig>& compute_config_,
+    const std::optional<const MemoryConfig>& memory_config,
+    const std::optional<const Conv2dSliceConfig>& slice_config_,
+    bool return_output_dim,
+    bool return_weights_and_bias) {
+    return conv2d_native(
+        input_tensor,
+        weight_tensor,
+        device,
+        in_channels,
+        out_channels,
+        batch_size,
+        input_height,
+        input_width,
+        kernel_size,
+        stride,
+        padding,
+        dilation,
+        groups,
+        dtype,
+        bias_tensor,
+        conv_config_,
+        compute_config_,
+        memory_config,
+        slice_config_,
+        return_output_dim,
+        return_weights_and_bias);
+}
+
+Conv2dResultWithOptions conv2d_force_codegen(
+    const ttnn::Tensor& input_tensor,
+    const ttnn::Tensor& weight_tensor,
+    MeshDevice* device,
+    uint32_t in_channels,
+    uint32_t out_channels,
+    uint32_t batch_size,
+    uint32_t input_height,
+    uint32_t input_width,
+    std::array<uint32_t, 2> kernel_size,
+    std::array<uint32_t, 2> stride,
+    std::variant<std::array<uint32_t, 2>, std::array<uint32_t, 4>> padding,
+    std::array<uint32_t, 2> dilation,
+    uint32_t groups,
+    const std::optional<const DataType>& dtype,
+    const std::optional<const ttnn::Tensor>& bias_tensor,
+    const std::optional<const Conv2dConfig>& conv_config_,
+    const std::optional<const DeviceComputeKernelConfig>& compute_config_,
+    const std::optional<const MemoryConfig>& memory_config,
+    const std::optional<const Conv2dSliceConfig>& slice_config_,
+    bool return_output_dim,
+    bool return_weights_and_bias) {
+    const auto call = conv2d_codegen::make_call(
+        input_tensor,
+        weight_tensor,
+        device,
+        in_channels,
+        out_channels,
+        batch_size,
+        input_height,
+        input_width,
+        kernel_size,
+        stride,
+        padding,
+        dilation,
+        groups,
+        dtype,
+        bias_tensor,
+        conv_config_,
+        compute_config_,
+        memory_config,
+        slice_config_);
+    TT_FATAL(conv2d_codegen::supported_arch(call), "conv2d: the codegen path does not run on this architecture");
+    TT_FATAL(
+        conv2d_codegen::supported_execution_controls(call),
+        "conv2d: the codegen path does not take a slice_config or a conv_config that pins the sharding");
+    const std::string refusal = conv2d_codegen::scope_refusal(call);
+    TT_FATAL(refusal.empty(), "conv2d: the codegen path does not take this call: {}", refusal);
+    const auto choice = conv2d_codegen::plan_of_call(call);
+    TT_FATAL(choice.plan.has_value(), "conv2d: the codegen path has no plan for this call: {}", choice.refusal);
+    std::string no_room;
+    const auto result = conv2d_codegen::run(call, &no_room);
+    TT_FATAL(result.has_value(), "conv2d: no plan of the codegen path fits L1 as it is at this call ({})", no_room);
+    return result_to_result_with_options(*result, return_output_dim, return_weights_and_bias);
+}
+
+}  // namespace ttnn::operations::experimental::quasar::detail
+
+namespace ttnn::operations::experimental::quasar {
+
+Conv2dResultWithOptions conv2d(
+    const ttnn::Tensor& input_tensor,
+    const ttnn::Tensor& weight_tensor,
+    MeshDevice* device,
+    uint32_t in_channels,
+    uint32_t out_channels,
+    uint32_t batch_size,
+    uint32_t input_height,
+    uint32_t input_width,
+    std::array<uint32_t, 2> kernel_size,
+    std::array<uint32_t, 2> stride,
+    std::variant<std::array<uint32_t, 2>, std::array<uint32_t, 4>> padding,
+    std::array<uint32_t, 2> dilation,
+    uint32_t groups,
+    const std::optional<const DataType>& dtype,
+    const std::optional<const ttnn::Tensor>& bias_tensor,
+    const std::optional<const Conv2dConfig>& conv_config_,
+    const std::optional<const DeviceComputeKernelConfig>& compute_config_,
+    const std::optional<const MemoryConfig>& memory_config,
+    const std::optional<const Conv2dSliceConfig>& slice_config_,
+    bool return_output_dim,
+    bool return_weights_and_bias) {
+    const auto call = conv2d_codegen::make_call(
+        input_tensor,
+        weight_tensor,
+        device,
+        in_channels,
+        out_channels,
+        batch_size,
+        input_height,
+        input_width,
+        kernel_size,
+        stride,
+        padding,
+        dilation,
+        groups,
+        dtype,
+        bias_tensor,
+        conv_config_,
+        compute_config_,
+        memory_config,
+        slice_config_);
+    // Where the route took the call and none of its plans ran: what they take of L1 and what L1 had for them.
+    std::string no_room;
+    if (conv2d_codegen::routes_to_codegen(call)) {
+        // The codegen path runs the call unless L1 holds tensors that leave none of its plans room (run): the native
+        // op then takes it, as it takes a call the route refuses.
+        if (const auto result = conv2d_codegen::run(call, &no_room)) {
+            return detail::result_to_result_with_options(*result, return_output_dim, return_weights_and_bias);
+        }
+    }
+    // The native op cannot take a weight that only the codegen path reads: the one call that does not fall back.
+    TT_FATAL(
+        !conv2d_codegen::weight_in_codegen_layout_only(call),
+        "conv2d: the weight was prepared by the codegen path, in a layout the native op does not read, and this call "
+        "runs on the native op{}; pass the host weight instead{}",
+        no_room.empty() ? std::string() : fmt::format(": no plan of the codegen path fits L1 as it is ({})", no_room),
+        no_room.empty() ? "" : ", or free L1 below its tensors");
+    return detail::conv2d_native(
+        input_tensor,
+        weight_tensor,
+        device,
+        in_channels,
+        out_channels,
+        batch_size,
+        input_height,
+        input_width,
+        kernel_size,
+        stride,
+        padding,
+        dilation,
+        groups,
+        dtype,
+        bias_tensor,
+        conv_config_,
+        compute_config_,
+        memory_config,
+        slice_config_,
         return_output_dim,
         return_weights_and_bias);
 }

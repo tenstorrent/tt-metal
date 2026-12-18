@@ -38,7 +38,8 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
-def test_quasar_layer3_module1_downsample_hs_split(mesh_device, monkeypatch):
+@pytest.mark.parametrize("conv2d_path", ["conv2d", "force_native"])
+def test_quasar_layer3_module1_downsample_hs_split(mesh_device, conv2d_path, monkeypatch):
     """layer3_module1 downsample: 1x1, in=512, out=1024, stride 2, input 28x28, HEIGHT_SHARDED via the SPLIT
     plain-matmul route (force_1x1_nonmm_split). Must keep all 1024 out channels (no N-halving) and match a
     torch golden (PCC ~0.99). If this passes, the model can drop the forced-BLOCK for @28."""
@@ -47,6 +48,12 @@ def test_quasar_layer3_module1_downsample_hs_split(mesh_device, monkeypatch):
 
     device = mesh_device
     torch.manual_seed(0)
+    # Explicitly cover both native and generated paths.
+    conv2d = (
+        ttnn.experimental.quasar.conv2d
+        if conv2d_path == "conv2d"
+        else ttnn._ttnn.operations.experimental.quasar.conv2d_force_native
+    )
 
     # Required: force_1x1_nonmm_split only fires under the split env.
     monkeypatch.setenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM", "1")  # monkeypatch auto-restores after the test
@@ -98,7 +105,7 @@ def test_quasar_layer3_module1_downsample_hs_split(mesh_device, monkeypatch):
         device.arch(), math_fidelity=ttnn.MathFidelity.LoFi, packer_l1_acc=True
     )
 
-    out, [oh, ow], _wb = ttnn.experimental.quasar.conv2d(
+    out, [oh, ow], _wb = conv2d(
         input_tensor=tt_input,
         weight_tensor=tt_weight,
         bias_tensor=tt_bias,

@@ -1,0 +1,107 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstdint>
+
+#include "llk_assert.h"
+#include "llk_math_common_api.h"
+#include "experimental/llk_math_matmul_reuse.h"
+
+/*************************************************************************
+ * LLK MATMUL, ONE SOURCE REGISTER RELEASED A PRODUCT
+ *************************************************************************/
+
+/**
+ * @brief Initializes a single-tile matmul of Input 0 * Input 1 -> SrcB * SrcA whose products release the source
+ * registers one at a time.
+ *
+ * Configures the ALU data formats as llk_math_matmul_init does, then programs the matmul with a closing MVMUL that
+ * keeps both source registers.
+ *
+ * @tparam math_fidelity: 0 = LoFi, 2 = HiFi2, 3 = HiFi3, 4 = HiFi4 - controls precision of multiplication when
+ * math is in Fp32 format
+ * @param operandA: Logical dataflow buffer identifier for input 0 (-> SrcB)
+ * @param operandB: Logical dataflow buffer identifier for input 1 (-> SrcA)
+ * @note MxFp4 operands are not supported (matmul runs them in the 2x formats).
+ * @note @ref llk_math_matmul_reuse_tile runs one product.
+ */
+template <ckernel::MathFidelity math_fidelity>
+inline void llk_math_matmul_reuse_init(const std::uint32_t operandA, const std::uint32_t operandB) {
+    const std::uint32_t operandA_id = get_operand_id(operandA);
+    const std::uint32_t operandB_id = get_operand_id(operandB);
+    LLK_ASSERT(
+        static_cast<DataFormat>(get_operand_src_format(operandA_id)) != DataFormat::MxFp4 &&
+            static_cast<DataFormat>(get_operand_src_format(operandB_id)) != DataFormat::MxFp4,
+        "llk_math_matmul_reuse_init: MxFp4 operands run matmul in 2x formats, which it does not support");
+    const DataFormat srcB_format = static_cast<DataFormat>(get_operand_dst_format(operandA_id));
+    const DataFormat srcA_format = static_cast<DataFormat>(get_operand_dst_format(operandB_id));
+    LLK_ASSERT(
+        !is_2x_format(srcA_format) && !is_2x_format(srcB_format),
+        "llk_math_matmul_reuse_init: 2x source formats are not supported");
+
+    _configure_alu_cfg_<AluCfgType::DEFAULT, DST_ACCUM_MODE>(srcA_format, srcB_format);
+    _llk_math_matmul_reuse_init_<math_fidelity>(
+        srcA_format, srcB_format, get_operand_tensor_shape(operandA_id), get_operand_tensor_shape(operandB_id));
+}
+
+/**
+ * @brief Multiplies the tiles in SrcB and SrcA into DEST tile dst_index, then releases the source registers in
+ * clear_src.
+ *
+ * @param dst_index: Tile index into the destination register
+ * @param clear_src: Source registers to release, values = <p_setrwc::CLR_A (input 1) / CLR_B (input 0) / CLR_AB>
+ * @note Call @ref llk_math_matmul_reuse_init first.
+ */
+inline void llk_math_matmul_reuse_tile(const std::uint32_t dst_index, const std::uint32_t clear_src) {
+    LLK_ASSERT(
+        (dst_index < get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE>()),
+        "llk_math_matmul_reuse_tile: dst_index exceeds dest capacity");
+    _llk_math_matmul_reuse_tile_(dst_index, clear_src);
+}
+
+/**
+ * @brief Initializes the row broadcast into DEST that runs beside the matmul of @ref llk_math_matmul_reuse_init.
+ *
+ * The broadcast copies the first row of a tile of a third buffer down every row of DEST tiles
+ * (@ref llk_math_matmul_reuse_bcast_row), with the ALU formats of the matmul: the three operands must unpack to one
+ * register format.
+ *
+ * @param operandA: Logical dataflow buffer identifier for input 0 (-> SrcB)
+ * @param operandB: Logical dataflow buffer identifier for input 1 (-> SrcA)
+ * @param operand: Logical dataflow buffer identifier of the rows (tiles, -> SrcB)
+ * @note Call it once, with @ref llk_math_matmul_reuse_init in either order. 32x32 tiles only.
+ */
+inline void llk_math_matmul_reuse_bcast_row_init(
+    const std::uint32_t operandA, const std::uint32_t operandB, const std::uint32_t operand) {
+    const std::uint32_t operand_id = get_operand_id(operand);
+    LLK_ASSERT(
+        get_operand_dst_format(operand_id) == get_operand_dst_format(get_operand_id(operandA)) &&
+            get_operand_dst_format(operand_id) == get_operand_dst_format(get_operand_id(operandB)),
+        "llk_math_matmul_reuse_bcast_row_init: the rows must unpack to the register format of both matmul inputs");
+    LLK_ASSERT(
+        get_operand_tensor_shape(operand_id) == ckernel::DEFAULT_TENSOR_SHAPE,
+        "llk_math_matmul_reuse_bcast_row_init: supports only 32x32 tiles");
+    _llk_math_matmul_reuse_bcast_row_init_<DST_ACCUM_MODE>();
+}
+
+/**
+ * @brief Copies the first row of the tile in SrcB down every row of num_tiles DEST tiles, dst_step apart from
+ * dst_index on, then releases SrcB (and, with a 32-bit DEST, the zeroed SrcA).
+ *
+ * @param dst_index: Index of the first tile in the destination register
+ * @param dst_step: Distance between consecutive tiles in the destination register
+ * @param num_tiles: Number of DEST tiles the row is copied into, at least 1
+ * @note Call @ref llk_math_matmul_reuse_init and @ref llk_math_matmul_reuse_bcast_row_init first. The products of
+ *       @ref llk_math_matmul_reuse_tile follow with no init.
+ */
+inline void llk_math_matmul_reuse_bcast_row(
+    const std::uint32_t dst_index, const std::uint32_t dst_step, const std::uint32_t num_tiles) {
+    LLK_ASSERT(
+        (num_tiles >= 1 &&
+         dst_index + (num_tiles - 1) * dst_step < get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE>()),
+        "llk_math_matmul_reuse_bcast_row: the tiles exceed dest capacity");
+    _llk_math_matmul_reuse_bcast_row_<DST_ACCUM_MODE>(dst_index, dst_step, num_tiles);
+}

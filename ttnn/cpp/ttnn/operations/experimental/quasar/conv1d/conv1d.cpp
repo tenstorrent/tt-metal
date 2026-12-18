@@ -90,7 +90,7 @@ Conv1dResult conv1d(
 
     auto [output_tensor, output_dimensions, weights_and_bias] =
         std::get<static_cast<int>(ConvResultType::OUTPUT_DIM_WEIGHTS_AND_BIAS)>(
-            ttnn::operations::experimental::quasar::conv2d(
+            ttnn::operations::experimental::quasar::detail::conv2d_native(
                 input_tensor_4d,
                 weight_tensor_4d,
                 device,
