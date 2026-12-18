@@ -35,8 +35,21 @@ TABLE = {
         "chunk: per-chunk chunk_gated_delta_rule + exact matmul scan (the op's own chunk-to-chunk carry shrinks a "
         "non-decaying state ~2^-11 per chunk); row: one op call per SP row (faster, loses that state)",
     ),
+    "MLP_FIDELITY": Setting(
+        "HiFi4",
+        ("HiFi4", "HiFi3", "HiFi2", "LoFi"),
+        "ENGINEER rule 7: the dense clamped-ReLU^2 MLP's matmuls (tt/mlp.py)",
+    ),
+    "MLP_FP32_ACC": Setting(True, (True, False), "ENGINEER rule 7: fp32 accumulation in the dense MLP's matmuls"),
 }
 
-MAX_PRECISION = {"NORM_FIDELITY": "HiFi4", "NORM_FP32_ACC": True, "GDP_FIDELITY": "HiFi4", "GDP_FP32_ACC": True}
+MAX_PRECISION = {
+    "NORM_FIDELITY": "HiFi4",
+    "NORM_FP32_ACC": True,
+    "GDP_FIDELITY": "HiFi4",
+    "GDP_FP32_ACC": True,
+    "MLP_FIDELITY": "HiFi4",
+    "MLP_FP32_ACC": True,
+}
 
 settings = Settings("NEMOCHONK_FLASH_422B_A24B_PREVIEW_", TABLE, max_precision=MAX_PRECISION)

@@ -57,3 +57,17 @@
 - Gate: pcc 0.999998, rel vs CPU 0.0017 (limit 0.0048), auto_margin_min 2.91, 16 ttnn ops, host FLOPs 0,
   deterministic.
 - Re-run: `bfw job check --task C.linear_dense.attn_residual --gate-only`.
+
+## C.linear_dense.mlp (2026-12-18)
+
+- `tt/mlp.py:TtDenseMlp`: the dense clamped-ReLU^2 MLP. Its input is ffn_norm's full row [640, 5632], replicated over
+  TP. w1 [22528, 5632] is column-parallel (5632 intermediate per TP column) and w2 is row-parallel on the same slice,
+  both bfp8. The steps: linear (fp32 out), then x 1/16, accurate `ttnn.tanh`, x 16 in fp32, then typecast to bf16,
+  relu and square. The second linear gives an fp32 partial [640, 5632], which a reduce_scatter over axis 1 (fp32)
+  turns into [640, 1408], then a cast to bf16. The output is the column split that ffn_residual reads.
+- `bringup/hooks.py`: step "mlp" goes through `_RowBoundary` (full_row_to_device -> module -> col_split_to_host).
+  Weights are `layers.{fi}.ffn.ffn.w{1,2}.weight` (fi from block_sublayer_indices). The hook asserts a dense layer.
+- Settings: `MLP_FIDELITY` (HiFi4) and `MLP_FP32_ACC` (True), both in MAX_PRECISION.
+- Gate: pcc 0.99998, rel vs CPU 0.0057 (limit 0.0109), worst row 0.0087, bias -0.0002, auto_margin_min 1.92. The
+  second inputs (layer4 / mixed / small / big) are at rel 0.0057-0.0072. 10 ttnn ops, host FLOPs 0, deterministic.
+- Re-run: `bfw job check --task C.linear_dense.mlp --gate-only`.

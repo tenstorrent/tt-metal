@@ -69,6 +69,24 @@ class _WriteBoundary:
         return host
 
 
+class _RowBoundary:
+    """fn(dctx, x) for a stateless step on a norm output: the reference [T, H] full row -> device -> module -> its
+    column-split [T, H] output in chunk order."""
+
+    def __init__(self, mesh, module):
+        self.mesh, self.module = mesh, module
+
+    def __call__(self, dctx, x):
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt import layout
+
+        xd = layout.full_row_to_device(self.mesh, x, dctx.start)
+        out = self.module(xd)
+        ttnn_free(xd)
+        host = layout.col_split_to_host(self.mesh, out, dctx.start)
+        ttnn_free(out)
+        return host
+
+
 class _StatefulBoundary:
     """fn(dctx, x) for a stateful step: the reference [T, H] full row -> device; the state as of dctx's prefix (the
     zero state at start 0) -> device; the module; its [T, H] output in chunk order. The state after the chunk stays
@@ -119,6 +137,14 @@ def device_component(mesh, spec, layer, step):
         p = _sublayer_prefix(ck.config, layer, which)
         mod = TtWideRead(mesh, ck[p + logit], ck[p + weight], ck.config["rms_norm_eps"])
         return _Boundary(mesh, mod, ck.config["num_residual_streams"])
+    if step == "mlp":
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt.mlp import TtDenseMlp
+
+        ck = _checkpoint(spec)
+        assert ck.config["ffn_layer_types"][layer] == "dense", f"layer {layer}: no dense mlp"
+        p = _sublayer_prefix(ck.config, layer, "ffn") + "ffn.ffn."
+        mod = TtDenseMlp(mesh, ck[p + "w1.weight"], ck[p + "w2.weight"], ck.config["activation_tanh_clamp_scale"])
+        return _RowBoundary(mesh, mod)
     if step == "attention":
         ck = _checkpoint(spec)
         if ck.config["layer_types"][layer] == "linear_attention":
