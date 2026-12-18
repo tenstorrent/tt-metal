@@ -492,7 +492,7 @@ class AttnStage:
             )
         bf, f32, b8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
         KVD = int(os.environ.get("ATTN_KVDEPTH", "3"))
-        assert KVD <= KVD_MAX and CT * KV_TILE <= KV_CHUNK
+        assert KVD <= KVD_MAX and KB * HDT * KV_TILE <= KV_CHUNK
         # CBs used only by one role sit on that role's cores (cores of different roles reuse the same L1)
         hcrs = ttnn.CoreRangeSet(
             [ttnn.CoreRange(self.cores[i], self.cores[i]) for i in range(self.N) if role[i] == "H"]
