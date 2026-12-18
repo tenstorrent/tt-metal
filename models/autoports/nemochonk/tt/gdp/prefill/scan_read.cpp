@@ -20,14 +20,21 @@ void kernel_main() {
     for (uint32_t i = 0; i < 2048; i += MEM_ZEROS_SIZE) {
         noc_async_read(get_noc_addr(MEM_ZEROS_BASE), ones + i, MEM_ZEROS_SIZE);
     }
+    noc_async_read_barrier();
+    // DRAM and L1 offsets must match modulo 64 B. Stage all 64 values
+    // in a spare scaler row before distributing 32-byte half rows locally.
+    noc_async_read(params.get_noc_addr(head) + 2816 * 2, ones + 64, 128);
+    noc_async_read_barrier();
     // Scatter gamma to each query row only, matching gate placement.
     for (uint32_t n = 0; n < 8; ++n) {
         uint32_t row = n * 4 + 3;
         for (uint32_t i = 0; i < 4; ++i) {
             uint32_t dst = gamma + (i / 2) * 2048 + (i % 2) * 512 + (row / 16) * 1024 + (row % 16) * 32;
-            noc_async_read(params.get_noc_addr(head) + 2816 * 2 + i * 32, dst, 32);
+            noc_async_read(get_noc_addr(ones + 64 + i * 32), dst, 32);
         }
     }
+    noc_async_read_barrier();
+    noc_async_read(get_noc_addr(MEM_ZEROS_BASE), ones + 64, 128);
     noc_async_read_barrier();
     auto s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ones);
     for (uint32_t f = 0; f < 4; ++f) {
