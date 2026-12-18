@@ -53,6 +53,18 @@ def attend_set(Q, K, V, sel):
     return a.softmax(-1) @ v
 
 
+# the fused decode program's free rows (decode_layout reserves rows 2, 5, 8 for the MQA role; its CCL core at (10, 8))
+ROWS = [(x, 2) for x in range(11)] + [(x, 5) for x in range(11)] + [(x, 8) for x in range(10)]
+ROWS_CCL = (10, 8)
+
+
+def placement(batch, ncores):
+    """MQADecode kwargs: ncores = cores of the default 8x8 area, or "rows" (the fused layout, 32 cores)."""
+    if ncores == "rows":
+        return dict(rects=D.line_rects(batch, ROWS, 32), ccl_core=ROWS_CCL)
+    return dict(ncores=ncores)
+
+
 def run_case(mesh, W, batch, ts, seed=0, ncores=64):
     nd = int(mesh.shape[1])
     BS = C.block_size_for(nd)
@@ -69,7 +81,7 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
     act0 = next(u for u, t in enumerate(ts) if t >= 0)
     pts = [p if t >= 0 else pts[act0] for p, t in zip(pts, ts)]
     max_ctx = max(ts) + 1
-    dec = D.MQADecode(mesh, cache, batch, max_ctx, debug=True, ncores=ncores)
+    dec = D.MQADecode(mesh, cache, batch, max_ctx, debug=True, **placement(batch, ncores))
     ins = dict(q=[], qi=[], wi=[], kvnew=[], kinew=[])
     hist = []
     for u, t in enumerate(ts):
@@ -187,11 +199,16 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
         # attention, bound 1e-3 as for every stage
         o64, s64 = o_dev.double(), o_set.double()
         gain = float((o64 * s64).sum() / (s64 * s64).sum()) if n_dev else 1.0
+        # the same through wo (the mesh heads' columns): wo amplifies the softmax-weighted mean of V, where a bias in P
+        # or l shows twice as large as on o
+        wo = W["wo"].double()[:, : nh * 256]
+        yd, ys = wo @ o64.reshape(-1), wo @ s64.reshape(-1)
+        gain_y = float((yd * ys).sum() / (ys * ys).sum()) if n_dev else 1.0
         if t + 1 <= D.TOPK:
             valid = torch.equal(sel_dev, sel_ref)
         print(f"RES b{batch} u{u} t={t}: append kv maxdiff={app_kv:.3g} kI rel={app_ki:.4f} | sel n={n_dev} {n_chip} "
               f"overlap={ov:.4f} valid16={valid} | out vs devset pcc={p1:.5f} rel={r1:.4f} | vs fp32 (dev set) "
-              f"pcc={p2:.5f} rel={r2:.4f} | vs fp32 top-k pcc={p3:.5f} rel={r3:.4f} | gain {gain:.5f}", flush=True)
+              f"pcc={p2:.5f} rel={r2:.4f} | vs fp32 top-k pcc={p3:.5f} rel={r3:.4f} | gain {gain:.5f} wo-gain {gain_y:.5f}", flush=True)
         if t + 1 > D.TOPK:
             print(f"    info(core0)={info[0]}{kinfo}", flush=True)
         if app_kv > 0 or app_ki > 0.02:
@@ -200,8 +217,8 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
             fails.append((batch, u, t, "select"))
         if p1 < 0.999 or p2 < 0.99:
             fails.append((batch, u, t, "out"))
-        if abs(gain - 1) > 1e-3:
-            fails.append((batch, u, t, f"gain {gain:.5f}"))
+        if abs(gain - 1) > 1e-3 or abs(gain_y - 1) > 1e-3:
+            fails.append((batch, u, t, f"gain {gain:.5f} wo-gain {gain_y:.5f}"))
     ttnn.deallocate(cache.kv)
     ttnn.deallocate(cache.idx)
     return fails
@@ -214,7 +231,7 @@ def main_correct():
     fails = []
     try:
         cases = [(2, [20, 40], 64), (4, [-1, 3000, -1, 40], 64), (1, [2047], 4), (1, [5000], 64), (1, [5000], 16),
-                 (1, [7000], 32),
+                 (1, [7000], 32), (1, [9000], "rows"), (16, [i * 411 + 7 for i in range(16)], "rows"),
                  (4, [100, 3000, 70, 9001], 64), (16, [i * 613 + 5 for i in range(16)], 64)]
         if len(sys.argv) > 2:  # quick: the first n cases
             cases = cases[: int(sys.argv[2])]
@@ -251,8 +268,9 @@ def main_time():
                                       memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                       mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
             cache = C.MQACache(kv=kv, idx=idx, block_size=BS, num_blocks=nb, nd=nd)
-            ncores = int(os.environ.get("MQA_NCORES", 64))  # cores for the whole batch (G = ncores / batch)
-            dec = D.MQADecode(mesh, cache, batch, ctx + 1, trace=True, ncores=ncores)
+            ncores = os.environ.get("MQA_NCORES", "64")  # cores for the whole batch (G = ncores / batch), or "rows"
+            ncores = ncores if ncores == "rows" else int(ncores)
+            dec = D.MQADecode(mesh, cache, batch, ctx + 1, trace=True, **placement(batch, ncores))
             ptm = torch.arange(nb - 4, dtype=torch.int32).reshape(batch, per)
             dec.write_inputs(q=torch.randn(batch, 4096) * 0.5, qi=torch.randn(batch, 512), wi=torch.randn(batch, 4) * 0.01,
                              kvnew=torch.randn(batch, 512), kinew=torch.randn(batch, 128), pos=[ctx] * batch, pt=ptm)
@@ -310,7 +328,7 @@ def main_time():
                 span = max(stages.values())
             floor_b = batch * (min(ctx + 1, 2048) * 1024 + (ctx + 1) * 136) / nd  # per chip (even split)
             floor_us = floor_b / 512e3
-            print(f"TIME b{batch} ctx={ctx} G={ncores // batch}: {us:.1f} us/step (floor {floor_us:.1f} us, {floor_b / 1e6:.2f} MB/chip)",
+            print(f"TIME b{batch} ctx={ctx} G={dec.G}: {us:.1f} us/step (floor {floor_us:.1f} us, {floor_b / 1e6:.2f} MB/chip)",
                   flush=True)
             print(f"  stages (max over cores, ticks since first event; span {span} ticks for one untraced run):",
                   " ".join(f"{k}={v}" for k, v in sorted(stages.items())), flush=True)

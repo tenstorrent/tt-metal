@@ -3,7 +3,7 @@
 // holds positions [32c, 32c+32) of every block of 32*ND positions, cache.py); every chip runs all 16 heads over its own
 // positions and the chips merge: the top-2048 selection by mesh histograms, the attention flash-decoding style.
 //
-// Cores: user groups of G cores (a rectangle of GX x G/GX), one group per user of the batch; core 0 of a group is its
+// Cores: user groups of G cores (up to MAXR rectangles), one group per user of the batch; core 0 of a group is its
 // leader. Core g owns the chip's local key groups j (32 positions of block j) with j % G == g. One CCL core per chip
 // (mqa_ccl_role.cpp) carries the cross-chip traffic: the leaders and combiners write into its buffer, it sends fused
 // write + semaphore-increment packets to the leaders of the other chips.
@@ -122,8 +122,10 @@ enum : uint32_t {
     // partials [NB][ND][4 rows][LROW]; global semaphores (L1 addresses): q, hist round 1, 2, partials landed
     A_RANK, A_CCLXY, A_CQ, A_CH, A_CP, A_GQ, A_GH0, A_GH1, A_GP, A_NCOMMON
 };
-// per-core runtime args: u, g, rect x0 y0 x1 y1 (virtual, NOC0 order), then G peers (x | y << 16)
-enum : uint32_t { P_U = 0, P_G, P_RX0, P_RY0, P_RX1, P_RY1, P_PEERS };
+// per-core runtime args: u, g, number of group rectangles, the one holding this core, MAXR x (x0 y0 x1 y1 virtual NOC0
+// order, core count), then G peers (x | y << 16) in core order
+constexpr uint32_t MAXR = 3;
+enum : uint32_t { P_U = 0, P_G, P_NR, P_SR, P_R0, P_PEERS = P_R0 + 5 * MAXR };
 
 #if NC_DM
 FORCE_INLINE uint32_t carg(uint32_t i) { return get_common_arg_val<uint32_t>(i); }
@@ -141,9 +143,12 @@ FORCE_INLINE uint64_t ccl_addr(uint32_t addr) {
     return get_noc_addr(xy & 0xFFFF, xy >> 16, addr);
 }
 FORCE_INLINE uint64_t self_addr(uint32_t addr) { return get_noc_addr(my_x[noc_index], my_y[noc_index], addr); }
-FORCE_INLINE uint64_t rect_mcast(uint32_t addr) {
-    return ncf::mcast_addr(parg(P_RX0), parg(P_RY0), parg(P_RX1), parg(P_RY1), addr);
+FORCE_INLINE uint64_t rect_mcast(uint32_t r, uint32_t addr) {
+    const uint32_t a = P_R0 + 5 * r;
+    return ncf::mcast_addr(parg(a), parg(a + 1), parg(a + 2), parg(a + 3), addr);
 }
+// cores of rectangle r other than this one
+FORCE_INLINE uint32_t rect_others(uint32_t r) { return parg(P_R0 + 5 * r + 4) - (r == parg(P_SR) ? 1 : 0); }
 // face-layout byte offset of element (r, c) in a 32x32 tile of `esz`-byte elements
 FORCE_INLINE uint32_t tofs(uint32_t r, uint32_t c, uint32_t esz) {
     return ((((r >> 4) << 1) + (c >> 4)) * 256 + (r & 15) * 16 + (c & 15)) * esz;
@@ -164,18 +169,27 @@ FORCE_INLINE void put16(uint32_t dst, uint32_t src, uint32_t shift) {
 FORCE_INLINE void l1copy(uint32_t dst, uint32_t src, uint32_t bytes) { noc_async_read(self_addr(src), dst, bytes); }
 // increment a semaphore on every core of the group, this one included
 FORCE_INLINE void group_inc(uint32_t sem) {
-    if (G > 1) {
-        noc_semaphore_inc_multicast(rect_mcast(get_semaphore(sem)), 1, G - 1);
+    for (uint32_t r = 0, nr = parg(P_NR); r < nr; ++r) {
+        if (const uint32_t n = rect_others(r)) {
+            noc_semaphore_inc_multicast(rect_mcast(r, get_semaphore(sem)), 1, n);
+        }
     }
     noc_semaphore_inc(self_addr(get_semaphore(sem)), 1);
     noc_async_atomic_barrier();
 }
 // write `bytes` at `src` to the same address on every core of the group (this one included), then signal `sem`
 FORCE_INLINE void group_put(uint32_t src, uint32_t dst, uint32_t bytes, uint32_t sem) {
-    if (G > 1) {
-        noc_async_write_multicast_loopback_src(src, rect_mcast(dst), bytes, G);
-    } else if (src != dst) {
-        noc_async_write(src, self_addr(dst), bytes);
+    for (uint32_t r = 0, nr = parg(P_NR); r < nr; ++r) {
+        const uint32_t n = parg(P_R0 + 5 * r + 4);
+        if (r == parg(P_SR)) {
+            if (n > 1) {
+                noc_async_write_multicast_loopback_src(src, rect_mcast(r, dst), bytes, n);
+            } else if (src != dst) {
+                noc_async_write(src, self_addr(dst), bytes);
+            }
+        } else {
+            noc_async_write_multicast(src, rect_mcast(r, dst), bytes, n);
+        }
     }
     noc_async_write_barrier();
     group_inc(sem);
@@ -210,9 +224,17 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         if (G > 1) {
-            noc_async_write_multicast(cbase, rect_mcast(cbase), N_CONST * 2048, G - 1);
+            for (uint32_t r = 0, nr = parg(P_NR); r < nr; ++r) {
+                if (const uint32_t n = rect_others(r)) {
+                    noc_async_write_multicast(cbase, rect_mcast(r, cbase), N_CONST * 2048, n);
+                }
+            }
             noc_async_write_barrier();
-            noc_semaphore_inc_multicast(rect_mcast(get_semaphore(s_const)), 1, G - 1);
+            for (uint32_t r = 0, nr = parg(P_NR); r < nr; ++r) {
+                if (const uint32_t n = rect_others(r)) {
+                    noc_semaphore_inc_multicast(rect_mcast(r, get_semaphore(s_const)), 1, n);
+                }
+            }
             noc_async_atomic_barrier();
         }
     } else {
@@ -1124,14 +1146,21 @@ void kernel_main() {
         }
         cb_pop_front(cb_cm, 1);
         cb_wait_front(cb_m, 1);
-        // P = exp(S - m)
-        reconfig_data_format(cb_s, cb_m);
+        // P = exp(S - m) in fp32 on the SFPU: S unpacked to DST exactly (cb_s unpacks to dest), m (tf32-exact, an FPU
+        // max) replicated over the columns by ONES (x) bcast_cols(m). (S - m on the FPU truncated S to tf32 first: a
+        // per-key error of |S| 2^-10 in the exponent, visible as a 1e-3 gain scatter when few keys carry the weight.)
         pack_reconfig_data_format(cb_p);
         cb_reserve_back(cb_p, n);
         for (uint32_t i = 0; i < n; ++i) {
-            sub_bcast_cols_init(cb_s, cb_m);
             tile_regs_acquire();
-            sub_tiles_bcast_cols(cb_s, cb_m, i, 0, 0);
+            reconfig_data_format(cb_const, cb_m);
+            mul_bcast_cols_init(cb_const, cb_m);
+            mul_tiles_bcast_cols(cb_const, cb_m, K_ONES, 0, 1);
+            reconfig_data_format_srca(cb_s);
+            copy_init(cb_s);
+            copy_tile(cb_s, i, 0);
+            sub_binary_tile_init();
+            sub_binary_tile(0, 1, 0);
             exp_tile_init();
             exp_tile(0);
             tile_regs_commit();

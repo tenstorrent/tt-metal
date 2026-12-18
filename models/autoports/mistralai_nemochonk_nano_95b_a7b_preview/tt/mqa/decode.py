@@ -39,6 +39,7 @@ CCL_KERNEL = os.path.join(C.KERNEL_DIR, "mqa_ccl_role.cpp")
 COMMON_HPP = os.path.join(os.path.dirname(__file__), "kernels", "mqa_decode_common.hpp")
 TOPK = 2048
 SELCAP = 2048
+MAXR = 3  # rectangles per user group (mqa_decode_role.cpp P_R0)
 N_CONST = 17
 N_IN = 10
 N_QA = 8
@@ -97,15 +98,35 @@ def _rm(mesh, shape, dtype, data=None, shard_dim=None):
                            memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=mapper)
 
 
+def line_rects(batch, cores, ncores=32):
+    """User groups over an ordered list of free cores [(x, y)] (e.g. the fused program's free rows): the first
+    `ncores` are cut into `batch` runs of G = ncores / batch consecutive cores, each run split into rectangles of
+    consecutive x within a row (a run crosses at most MAXR rows)."""
+    G = ncores // batch
+    assert G * batch == ncores and len(cores) >= ncores
+    out = []
+    for u in range(batch):
+        run, rl = cores[u * G:(u + 1) * G], []
+        for x, y in run:
+            if rl and rl[-1][1] == y and rl[-1][2] == x - 1:
+                rl[-1] = (rl[-1][0], y, x, y)
+            else:
+                rl.append((x, y, x, y))
+        out.append(rl)
+    return out
+
+
 class MQADecode:
     """Decode stage program of one MQA layer (one cache) for a fixed batch. Inputs/outputs are persistent tensors
     (attributes q, qi, wi, kvnew, kinew, pos, pt, out); write them (ttnn.copy / copy_host_to_device) and call run()."""
 
     def __init__(self, mesh, cache: C.MQACache, batch: int, max_ctx: int, *, ncores: int = 64, debug: bool = False,
                  trace: bool = False, io=None, ccl_core=(8, 0), rects=None):
-        """rects: optional core map, one rectangle (x0, y0, x1, y1) of logical cores per user, all of G cores
-        (G a power of two, 2..64); core g of a user is (x0 + g % w, y0 + g // w), core 0 its leader. Default: the
-        8x8 area at (0, 0) split by group_shape(batch, ncores)."""
+        """rects: optional core map, per user one rectangle (x0, y0, x1, y1) of logical cores or a list of up to
+        MAXR of them (a group spread over several rectangles, e.g. core rows the fused program leaves free); every
+        user has G cores in all (G a power of two, 1..64). Core g of a user counts row-major through its rectangles
+        in order; core 0 (the first rectangle's (x0, y0)) is its leader. Default: the 8x8 area at (0, 0) split by
+        group_shape(batch, ncores)."""
         self.mesh, self.cache, self.batch = mesh, cache, batch
         nd = int(mesh.shape[1])
         assert cache.nd == nd and cache.block_size == 32 * nd, "caches must be sharded by sequence over the mesh line"
@@ -118,11 +139,14 @@ class MQADecode:
             rects = [((u % ngx) * GX, (u // ngx) * GY, (u % ngx) * GX + GX - 1, (u // ngx) * GY + GY - 1)
                      for u in range(batch)]
         assert len(rects) == batch
-        sizes = {(x1 - x0 + 1) * (y1 - y0 + 1) for x0, y0, x1, y1 in rects}
+        rects = [[tuple(r)] if isinstance(r[0], int) else [tuple(q) for q in r] for r in rects]
+        assert all(1 <= len(r) <= MAXR for r in rects), f"at most {MAXR} rectangles per user"
+        area = lambda q: (q[2] - q[0] + 1) * (q[3] - q[1] + 1)  # noqa: E731
+        sizes = {sum(area(q) for q in r) for r in rects}
         assert len(sizes) == 1, "every user group needs the same core count"
         G = sizes.pop()
         assert G & (G - 1) == 0 and 2 <= G <= 64 or G == 1, f"G={G} must be a power of two"
-        GX = rects[0][2] - rects[0][0] + 1
+        GX = rects[0][0][2] - rects[0][0][0] + 1
         self.G, self.GX, self.rects = G, GX, rects
         npt = -(-max_ctx // BLK)
         npt = -(-npt // 16) * 16
@@ -157,15 +181,17 @@ class MQADecode:
 
         # ---- cores: user u -> rectangle of the 8x8 area; one CCL core
         cores, where = [], {}
-        for u, (x0, y0, x1, y1) in enumerate(rects):
-            w = x1 - x0 + 1
-            for g in range(G):
-                c = ttnn.CoreCoord(x0 + g % w, y0 + g // w)
-                assert (c.x, c.y) not in where, f"core {c} in two groups"
-                cores.append(c)
-                where[(c.x, c.y)] = (u, g)
+        group_cores = []  # per user: [(x, y, rect index)] in core order g
+        for u, rl in enumerate(rects):
+            gc = [(x, y, ri) for ri, (x0, y0, x1, y1) in enumerate(rl)
+                  for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)]
+            for g, (x, y, _) in enumerate(gc):
+                assert (x, y) not in where, f"core {(x, y)} in two groups"
+                cores.append(ttnn.CoreCoord(x, y))
+                where[(x, y)] = (u, g)
+            group_cores.append(gc)
         self.cores = cores
-        leaders = [ttnn.CoreCoord(r[0], r[1]) for r in rects]
+        leaders = [ttnn.CoreCoord(rl[0][0], rl[0][1]) for rl in rects]
         cc = ttnn.CoreCoord(*ccl_core)
         assert (cc.x, cc.y) not in where
         self.ccl_core = cc
@@ -232,17 +258,23 @@ class MQADecode:
 
         def per_core(chip, c):
             u, g = where[(c.x, c.y)]
-            x0, y0, x1, y1 = rects[u]
-            a, b = virt(x0, y0), virt(x1, y1)
+            rw = []
+            for ri in range(MAXR):
+                if ri < len(rects[u]):
+                    x0, y0, x1, y1 = rects[u][ri]
+                    a, b = virt(x0, y0), virt(x1, y1)
+                    rw += [a.x, a.y, b.x, b.y, area(rects[u][ri])]
+                else:
+                    rw += [0, 0, 0, 0, 0]
             peers = []
-            for s in range(G):
-                v = virt(x0 + s % (x1 - x0 + 1), y0 + s // (x1 - x0 + 1))
+            for x, y, _ in group_cores[u]:
+                v = virt(x, y)
                 peers.append(v.x | (v.y << 16))
-            return [u, g, a.x, a.y, b.x, b.y] + peers
+            return [u, g, len(rects[u]), group_cores[u][g][2]] + rw + peers
 
         P.add_role(Role(
             name="mqa", source=KERNEL, named=named, variants=[Variant(cores)],
-            fidelity=ttnn.MathFidelity.HiFi4, fp32_dest=True,
+            fidelity=ttnn.MathFidelity.HiFi4, fp32_dest=True, unpack_fp32_cbs=(cb["cb_s"],),
             common={"ncrisc": common, "brisc": common, "trisc": common},
             per_core={"ncrisc": per_core, "brisc": per_core, "trisc": per_core},
         ))
