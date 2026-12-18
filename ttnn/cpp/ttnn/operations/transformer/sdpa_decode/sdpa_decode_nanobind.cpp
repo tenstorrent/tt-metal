@@ -10,6 +10,7 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 #include <nanobind/stl/variant.h>
 
@@ -121,6 +122,54 @@ void bind_sdpa_decode(nb::module_& mod) {
         // b*Tg+j attends to [0, cur_pos[b*Tg+j]] inclusive. Output is [1, B, Tg*32, DH] —
         // byte-identical to the legacy B*Tg-row output [1, B*Tg, 32, DH]. Requires causal +
         // paged + num_kv_heads==1, unsharded bf16 TILE Q, no sliding window, no MLA.
+        nb::arg("spec_multi_pos_tiles") = 0u);
+
+    const auto* const with_stats_doc =
+        R"doc(
+        paged_scaled_dot_product_attention_decode plus the softmax statistics needed to merge
+        partial attentions computed over disjoint key sets. Same arguments as
+        ``ttnn.transformer.paged_scaled_dot_product_attention_decode``; the output tensor is
+        bit-identical to that op's output for the same inputs.
+
+        Returns:
+            tuple[ttnn.Tensor, ttnn.Tensor]: ``(output, stats)``.
+
+            ``stats`` is BFLOAT16, TILE layout, DRAM interleaved, logical shape ``[1, b, nh, 64]``
+            (padded ``[1, b, pnh, 64]``). For batch row ``b`` and q head ``h``:
+
+            - ``stats[0, b, h, 0]``  = ``M`` = max_j s_j, the row max of the RAW (unscaled) logits
+              ``s_j = q . k_j`` as the kernel keeps it;
+            - ``stats[0, b, h, 32]`` = ``L`` = sum_j exp(scale * (s_j - M)).
+
+            Both are the final values after the cross-core reduction, before normalisation and
+            EXCLUDING the attention sink (when one is given). ``LSE = scale * M + ln(L)``. Only
+            columns 0 and 32 are meaningful; rows of skipped users (cur_pos == -1) and padded
+            head rows are not written. Merging two calls A, B over disjoint keys:
+            ``lse = logaddexp(lse_A, lse_B)``, ``out = exp(lse_A - lse) * out_A + exp(lse_B - lse) * out_B``.
+
+            Supported: interleaved (non-sharded) output, TILE Q, no MLA, no spec_multi_pos_tiles.
+        )doc";
+
+    ttnn::bind_function<"paged_scaled_dot_product_attention_decode_with_stats", "ttnn.transformer.">(
+        mod,
+        with_stats_doc,
+        &ttnn::transformer::paged_scaled_dot_product_attention_decode_with_stats,
+        nb::arg("input_tensor_q").noconvert(),
+        nb::arg("input_tensor_k").noconvert(),
+        nb::arg("input_tensor_v").noconvert(),
+        nb::arg("page_table_tensor").noconvert(),
+        nb::kw_only(),
+        nb::arg("is_causal") = true,
+        nb::arg("attn_mask") = nb::none(),
+        nb::arg("cur_pos_tensor") = nb::none(),
+        nb::arg("attention_sink") = nb::none(),
+        nb::arg("scale") = nb::none(),
+        nb::arg("sliding_window_size") = nb::none(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("program_config") = nb::none(),
+        nb::arg("compute_kernel_config") = nb::none(),
+        nb::arg("paged_cache_geometry") = nb::none(),
+        nb::arg("cache_position_modulo") = nb::none(),
         nb::arg("spec_multi_pos_tiles") = 0u);
 
     ttnn::bind_function<"flash_multi_latent_attention_decode", "ttnn.transformer.">(

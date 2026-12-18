@@ -48,6 +48,11 @@ void kernel_main() {
     constexpr bool spec_multi_pos = spec_multi_pos_T > 0;
 
     constexpr auto out_args = TensorAccessorArgs<23>();
+#ifdef SDPA_DECODE_RETURN_STATS
+    // Softmax-statistics output (TILE bf16 [1, B, PNHt*32, 64], DRAM interleaved): page
+    // (b * PNHt + head_tile) * 2 holds M, page + 1 holds L, value in column 0 of each head's row.
+    constexpr auto stats_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+#endif
 
     constexpr uint32_t cb_mask_in = tt::CBIndex::c_3;
     constexpr uint32_t cb_identity_scale_in = tt::CBIndex::c_5;
@@ -71,6 +76,9 @@ void kernel_main() {
 
     uint32_t arg_idx = 0;
     const uint32_t out_addr = get_arg_val<uint32_t>(arg_idx++);
+#ifdef SDPA_DECODE_RETURN_STATS
+    const uint32_t stats_addr = get_arg_val<uint32_t>(arg_idx++);
+#endif
     const bool do_output = get_arg_val<uint32_t>(arg_idx++) == 1;
     const uint32_t cur_head_group = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t cur_batch = get_arg_val<uint32_t>(arg_idx++);
@@ -267,6 +275,9 @@ void kernel_main() {
     constexpr uint32_t tile_bytes_intermed = get_tile_size(cb_intermed_out);
 
     const auto out_writer = TensorAccessor(out_args, out_addr);
+#ifdef SDPA_DECODE_RETURN_STATS
+    const auto stats_writer = TensorAccessor(stats_args, stats_addr);
+#endif
 
     volatile tt_l1_ptr uint32_t* in0_receiver_semaphore_addr_ptr =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(reducer_semaphore_addr);
@@ -422,6 +433,55 @@ void kernel_main() {
         }
 
         // ROOT CORE REMAINING WRITER WORK
+#ifdef SDPA_DECODE_RETURN_STATS
+        {
+            // Compute pushed non-popping copies of the final M (cb_out_m) and L (cb_out_l), PNHt
+            // stats tiles each (16x32 half tiles when use_half_tile, which implies <= 16 heads, so
+            // every row lives in face 0/1 at the same offset as in a full tile). Write the rows of
+            // this kv-head group's q heads with the same row scatter as write_partial_tiles_to_memory.
+            // Only the face-0 line (columns 0..15) is written: the value is in column 0.
+            constexpr uint32_t STATS_FACE_HW = 16;
+            constexpr uint32_t STATS_LINE_BYTES = STATS_FACE_HW * 2;  // bf16
+            constexpr uint32_t stats_tile_bytes = get_tile_size(cb_out_m);
+            constexpr uint32_t stats_heads_per_group = num_q_heads / num_kv_heads;
+            CircularBuffer cb_stats_m(cb_out_m);
+            CircularBuffer cb_stats_l(cb_out_l);
+            cb_stats_m.wait_front(PNHt);
+            cb_stats_l.wait_front(PNHt);
+            const uint32_t stats_m_l1_base = cb_stats_m.get_read_ptr();
+            const uint32_t stats_l_l1_base = cb_stats_l.get_read_ptr();
+            const uint32_t stats_batch_page_base = cur_batch * PNHt * 2;
+            for (uint32_t head = 0; head < stats_heads_per_group; ++head) {
+                const uint32_t row = cur_head * stats_heads_per_group + head;
+                const uint32_t tile_row = row % 32;
+                const uint32_t head_tile = row / 32;
+                const uint32_t in_tile_offset = (tile_row < STATS_FACE_HW)
+                                                    ? tile_row * STATS_LINE_BYTES
+                                                    : (tile_row + STATS_FACE_HW) * STATS_LINE_BYTES;  // skip face 1
+                const uint32_t stats_page = stats_batch_page_base + head_tile * 2;
+                noc.async_write(
+                    CoreLocalMem<uint32_t>(stats_m_l1_base + head_tile * stats_tile_bytes + in_tile_offset),
+                    stats_writer,
+                    STATS_LINE_BYTES,
+                    {},
+                    {.page_id = stats_page, .offset_bytes = in_tile_offset});
+                noc.async_write(
+                    CoreLocalMem<uint32_t>(stats_l_l1_base + head_tile * stats_tile_bytes + in_tile_offset),
+                    stats_writer,
+                    STATS_LINE_BYTES,
+                    {},
+                    {.page_id = stats_page + 1, .offset_bytes = in_tile_offset});
+                barrier_count += 2;
+                if (barrier_count >= barrier_threshold) {
+                    noc.async_writes_flushed();
+                    barrier_count = 0;
+                }
+            }
+            noc.async_write_barrier();
+            cb_stats_m.pop_front(PNHt);
+            cb_stats_l.pop_front(PNHt);
+        }
+#endif
         // Offset for current batch
         uint32_t out_tile_id = cur_batch * out_chunk_tiles;
         CircularBuffer cb_out_buf(cb_out);

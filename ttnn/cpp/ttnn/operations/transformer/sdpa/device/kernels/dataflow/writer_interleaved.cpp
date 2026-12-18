@@ -125,6 +125,15 @@ void kernel_main() {
 
     const auto out_writer = TensorAccessor(out_args, out_addr);
 
+#ifdef SDPA_RETURN_STATS_CB
+    // Softmax-statistics output: FLOAT32 TILE [B, NQH, valid_Sqt*32, 64] DRAM interleaved. Tile
+    // ((nb * NQH + nq) * valid_Sqt + row_tile) * 2 holds M, + 1 holds L (value in column 0 of each row).
+    // Accessor args follow the CB-id block; the address is runtime arg 16.
+    constexpr auto stats_args = TensorAccessorArgs<cb_arg_offset + 8>();
+    const auto stats_writer = TensorAccessor(stats_args, get_arg_val<uint32_t>(16));
+    constexpr uint32_t stats_tile_bytes = get_tile_size(SDPA_RETURN_STATS_CB);
+#endif
+
     // Packed, the output is [B, 1, gqa_pack_sqt, NQH*gqa_pack*vDH], and a Q chunk may run into the next query head of
     // its group (q chunk not dividing Sq); the drain wraps those rows (head_wrap_tile_skip).
     const auto out_tile_shape =
@@ -189,6 +198,7 @@ void kernel_main() {
         cb_cu.push_back(1);
     }
 
+#ifndef BATCHED_CHUNK_START
     if constexpr (is_chunked) {
         if (use_chunk_start_idx_tensor != 0) {
             CircularBuffer cb_chunk_start(cb_chunk_start_idx);
@@ -203,6 +213,8 @@ void kernel_main() {
             }
         }
     }
+
+#endif
 
     uint32_t chunk_start_t_in_q_chunks = 0;
     uint32_t write_offset = 0;
@@ -220,6 +232,13 @@ void kernel_main() {
             const uint32_t nb = decoded.nb;
             const uint32_t nq = decoded.nq;
             const uint32_t q_chunk = decoded.q_chunk;
+#ifdef BATCHED_CHUNK_START
+            CircularBuffer cb_chunk_start(cb_chunk_start_idx);
+            cb_chunk_start.wait_front(1);
+            auto start_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_chunk_start.get_read_ptr());
+            chunk_start_t_in_q_chunks = start_ptr[0] / (Sq_chunk_t * tt::constants::TILE_HEIGHT);
+            cb_chunk_start.pop_front(1);
+#endif
 
             // Generate masks only for legacy generated-mask variants. No-mask variants do not allocate cb_mask_in.
             if constexpr (
@@ -294,6 +313,30 @@ void kernel_main() {
             const uint32_t out_row_start_tile = std::min(q_chunk * Sq_chunk_t, valid_Sqt);
             const uint32_t out_row_end_tile = std::min(out_row_start_tile + Sq_chunk_t, valid_Sqt);
             const uint32_t out_row_tile_count = out_row_end_tile - out_row_start_tile;
+
+#ifdef SDPA_RETURN_STATS_CB
+            {
+                // Compute pushes this Q chunk's Sq_chunk_t M tiles then Sq_chunk_t L tiles, one at a time,
+                // BEFORE its output, so drain them first. Rows past out_row_tile_count are Q padding.
+                CircularBuffer cb_stats(SDPA_RETURN_STATS_CB);
+                const uint32_t stats_row_base = (nb * NQH + nq) * valid_Sqt + write_offset + out_row_start_tile;
+                for (uint32_t which = 0; which < 2; ++which) {
+                    for (uint32_t row = 0; row < Sq_chunk_t; ++row) {
+                        cb_stats.wait_front(1);
+                        if (row < out_row_tile_count) {
+                            noc.async_write(
+                                cb_stats,
+                                stats_writer,
+                                stats_tile_bytes,
+                                {.offset_bytes = 0},
+                                {.page_id = (stats_row_base + row) * 2 + which});
+                            noc.async_writes_flushed();
+                        }
+                        cb_stats.pop_front(1);
+                    }
+                }
+            }
+#endif
             uint32_t out_tile_id;
             uint32_t first_row_in_head = 0;
             if constexpr (packed_concat) {

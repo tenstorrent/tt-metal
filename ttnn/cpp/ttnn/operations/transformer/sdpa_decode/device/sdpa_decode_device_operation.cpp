@@ -583,6 +583,68 @@ void SdpaDecodeDeviceOperation::validate_on_program_cache_miss(
             "Attention sink must be in DRAM memory, but got {}",
             attention_sink.memory_config().buffer_type());
     }
+
+    // Softmax-statistics output
+    TT_FATAL(
+        operation_attributes.return_stats == tensor_args.stats_output.has_value(),
+        "return_stats ({}) requires a preallocated stats_output tensor, and stats_output requires return_stats",
+        operation_attributes.return_stats);
+    if (operation_attributes.return_stats) {
+        // The stats are written by the writer's interleaved row-scatter path on the tree-root core of
+        // each (batch, kv-head group); the paths below are the ones that write through other routes.
+        TT_FATAL(!use_mla, "return_stats is not supported with multi-latent attention");
+        TT_FATAL(!spec_multi_pos, "return_stats is not supported with spec_multi_pos_tiles");
+        TT_FATAL(
+            !operation_attributes.output_mem_config.is_sharded(),
+            "return_stats requires an interleaved (non-sharded) output memory config");
+        TT_FATAL(
+            input_tensors.at(0).layout() == Layout::TILE, "return_stats requires a TILE layout Q tensor");
+        const auto& stats = tensor_args.stats_output.value();
+        TT_FATAL(stats.storage_type() == StorageType::DEVICE, "stats_output must be on device");
+        TT_FATAL(stats.is_allocated(), "stats_output must be allocated on device");
+        const auto expected =
+            sdpa_decode_stats_spec(tensor_args.q, tensor_args.k, tensor_args.page_table_tensor);
+        TT_FATAL(
+            stats.logical_shape() == expected.logical_shape() && stats.padded_shape() == expected.padded_shape(),
+            "stats_output must have shape {} (padded {}), got {} (padded {})",
+            expected.logical_shape(),
+            expected.padded_shape(),
+            stats.logical_shape(),
+            stats.padded_shape());
+        TT_FATAL(stats.dtype() == DataType::BFLOAT16, "stats_output must be BFLOAT16, got {}", stats.dtype());
+        TT_FATAL(stats.layout() == Layout::TILE, "stats_output must be TILE layout, got {}", stats.layout());
+        TT_FATAL(
+            !stats.is_sharded() && stats.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM,
+            "stats_output must be DRAM interleaved, got layout {} in buffer type {}",
+            stats.memory_config().memory_layout(),
+            stats.memory_config().buffer_type());
+    }
+}
+
+tt::tt_metal::TensorSpec sdpa_decode_stats_spec(
+    const Tensor& input_tensor_q, const Tensor& input_tensor_k, const std::optional<const Tensor>& page_table_tensor) {
+    // Same B / num_q_heads as compute_output_specs (non-MLA path).
+    uint32_t B;
+    if (page_table_tensor.has_value()) {
+        const auto& page_table = page_table_tensor.value();
+        if (page_table.is_sharded()) {
+            const uint32_t num_cores = page_table.memory_config().shard_spec()->grid.num_cores();
+            B = page_table.padded_shape()[0] / num_cores;
+        } else {
+            B = page_table.padded_shape()[0];
+        }
+    } else {
+        B = input_tensor_k.padded_shape()[0];
+    }
+    const uint32_t num_q_heads = input_tensor_q.logical_shape()[2];
+    // Two tiles per (batch, 32-head tile): columns [0, 32) = M tile, [32, 64) = L tile.
+    const ttnn::Shape stats_shape({1u, B, num_q_heads, 2u * tt::constants::TILE_WIDTH});
+    return tt::tt_metal::TensorSpec(
+        stats_shape,
+        TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::TILE),
+            MemoryConfig{TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}));
 }
 
 tt::tt_metal::TensorSpec SdpaDecodeDeviceOperation::compute_output_specs(
@@ -661,7 +723,8 @@ Tensor sdpa_decode(
     std::optional<uint32_t> head_dim_v,
     std::optional<ttnn::operations::transformer::PagedCacheGeometryOverride> paged_cache_geometry,
     std::optional<uint32_t> cache_position_modulo,
-    uint32_t spec_multi_pos_tiles) {
+    uint32_t spec_multi_pos_tiles,
+    const std::optional<Tensor>& stats_output) {
     using OperationType = SdpaDecodeDeviceOperation;
     auto operation_attributes = OperationType::operation_attributes_t{
         .is_causal = is_causal,
@@ -680,6 +743,7 @@ Tensor sdpa_decode(
             paged_cache_geometry.value_or(ttnn::operations::transformer::PagedCacheGeometryOverride{}),
         .cache_position_modulo = cache_position_modulo,
         .spec_multi_pos_tiles = spec_multi_pos_tiles,
+        .return_stats = stats_output.has_value(),
     };
 
     auto tensor_args = OperationType::tensor_args_t{
@@ -690,6 +754,7 @@ Tensor sdpa_decode(
         .page_table_tensor = page_table_tensor,
         .attn_mask = attn_mask,
         .attention_sink = attention_sink,
+        .stats_output = stats_output,
     };
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);

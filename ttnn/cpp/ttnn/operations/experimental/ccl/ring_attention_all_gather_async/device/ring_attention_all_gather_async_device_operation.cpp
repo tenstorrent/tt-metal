@@ -20,7 +20,6 @@ void RingAttentionAllGatherAsyncDeviceOperation::validate_on_program_cache_miss(
         !input_tensors.empty(), "Error, Input tensor size should be greater than 0 but has {}", input_tensors.size());
 
     const auto& first_input_tensor = input_tensors[0];
-    const auto& dtype = first_input_tensor.dtype();
     const auto& memory_config = first_input_tensor.memory_config();
 
     // Validate all input tensors
@@ -30,13 +29,6 @@ void RingAttentionAllGatherAsyncDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(input_tensor.layout() == Layout::TILE, "Input tensor {} must be tiled", i);
         TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Input tensor {} must be on device", i);
         TT_FATAL(input_tensor.is_allocated(), "Input tensor {} must be allocated in buffers on device", i);
-
-        TT_FATAL(
-            input_tensor.dtype() == dtype,
-            "All input tensors must have the same dtype. Input tensor {} has dtype {} but expected {}",
-            i,
-            input_tensor.dtype(),
-            dtype);
 
         TT_FATAL(
             input_tensor.memory_config() == memory_config,
@@ -69,12 +61,23 @@ void RingAttentionAllGatherAsyncDeviceOperation::validate_on_program_cache_miss(
 
                 TT_FATAL(output_tensor.layout() == Layout::TILE, "Output tensor {} must be tiled", i);
                 TT_FATAL(output_tensor.storage_type() == StorageType::DEVICE, "Output tensor {} must be on device", i);
+                TT_FATAL(output_tensor.is_allocated(), "Output tensor {} must be allocated in buffers on device", i);
 
+                // Inputs may differ from each other; each output pairs with its input.
                 TT_FATAL(
-                    output_tensor.dtype() == dtype,
-                    "Output tensor {} dtype should match input tensors but has {}",
+                    output_tensor.dtype() == input_tensors[i].dtype(),
+                    "Output tensor {} dtype {} should match input tensor {} dtype {}",
                     i,
-                    output_tensor.dtype());
+                    output_tensor.dtype(),
+                    i,
+                    input_tensors[i].dtype());
+                TT_FATAL(
+                    output_tensor.buffer()->page_size() == input_tensors[i].buffer()->page_size(),
+                    "Output tensor {} page size {} should match input tensor {} page size {}",
+                    i,
+                    output_tensor.buffer()->page_size(),
+                    i,
+                    input_tensors[i].buffer()->page_size());
 
                 TT_FATAL(
                     output_tensor.memory_config() == operation_attributes.output_mem_config,
@@ -116,8 +119,6 @@ RingAttentionAllGatherAsyncDeviceOperation::spec_return_value_t
 RingAttentionAllGatherAsyncDeviceOperation::compute_output_specs(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     const auto& input_tensors = tensor_args.input_tensor;
-    const auto& input_tensor = input_tensors[0];
-    auto shape = input_tensor.logical_shape();
     std::vector<tt::tt_metal::TensorSpec> output_specs;
     output_specs.reserve(input_tensors.size());
     for (const auto& input_item : input_tensors) {
@@ -126,9 +127,7 @@ RingAttentionAllGatherAsyncDeviceOperation::compute_output_specs(
         output_specs.push_back(tt::tt_metal::TensorSpec(
             shape,
             TensorLayout(
-                input_tensor.dtype(),
-                input_tensor.tensor_spec().page_config(),
-                operation_attributes.output_mem_config)));
+                input_item.dtype(), input_item.tensor_spec().page_config(), operation_attributes.output_mem_config)));
     }
     return output_specs;
 }

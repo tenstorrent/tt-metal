@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <tuple>
 #include <variant>
 
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
@@ -82,6 +83,46 @@ ttnn::Tensor chunked_scaled_dot_product_attention(
     std::optional<operations::transformer::PagedCacheGeometryOverride> paged_cache_geometry = std::nullopt,
     std::optional<uint32_t> sliding_window_size = std::nullopt,
     const std::optional<ttnn::Tensor>& attention_sink = std::nullopt);
+
+/// Output of the *_ext / *_with_stats variants: the attention output alone, or (output, stats).
+using SdpaOutputOrWithStats = std::variant<ttnn::Tensor, std::tuple<ttnn::Tensor, ttnn::Tensor>>;
+
+/// Chunked SDPA over paged K/V (causal, one of chunk_start_idx / chunk_start_idx_tensor) with two optional
+/// extensions, both needing compute_kernel_config.fp32_dest_acc_en=True:
+///  - attn_mask: additive bf16 TILE mask [1 or B, 1 or NQH, Sq, page_table width * block_size], rows = local
+///    Q rows, columns = virtual key positions; softmax(scale * QK^T + mask) on top of the causal mask.
+///    Pre-multiplied by 1/scale on device first (as scaled_dot_product_attention does) unless
+///    attn_mask_is_prescaled, in which case the kernel uses it as given (it must then hold mask / scale).
+///  - return_stats: also returns the softmax statistics (layout: ttnn::prim::sdpa_stats_spec).
+/// Without both it is exactly chunked_scaled_dot_product_attention.
+SdpaOutputOrWithStats chunked_scaled_dot_product_attention_ext(
+    const ttnn::Tensor& input_tensor_q,
+    const ttnn::Tensor& input_tensor_k,
+    const ttnn::Tensor& input_tensor_v,
+    const ttnn::Tensor& page_table_tensor,
+    std::optional<int64_t> chunk_start_idx = std::nullopt,
+    const std::optional<ttnn::Tensor>& chunk_start_idx_tensor = std::nullopt,
+    const std::optional<ttnn::Tensor>& attn_mask = std::nullopt,
+    bool return_stats = false,
+    std::optional<float> scale = std::nullopt,
+    const std::optional<MemoryConfig>& memory_config = std::nullopt,
+    std::optional<operations::transformer::SDPAProgramConfig> program_config = std::nullopt,
+    std::optional<DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
+    bool attn_mask_is_prescaled = false);
+
+/// scaled_dot_product_attention (non-chunked) plus the softmax statistics; returns (output, stats).
+/// Needs compute_kernel_config.fp32_dest_acc_en=True. Stats layout: ttnn::prim::sdpa_stats_spec.
+std::tuple<ttnn::Tensor, ttnn::Tensor> scaled_dot_product_attention_with_stats(
+    const ttnn::Tensor& input_tensor_q,
+    const ttnn::Tensor& input_tensor_k,
+    const ttnn::Tensor& input_tensor_v,
+    const std::optional<ttnn::Tensor>& attn_mask = std::nullopt,
+    bool is_causal = true,
+    std::optional<float> scale = std::nullopt,
+    std::optional<uint32_t> sliding_window_size = std::nullopt,
+    const std::optional<MemoryConfig>& memory_config = std::nullopt,
+    std::optional<operations::transformer::SDPAProgramConfig> program_config = std::nullopt,
+    std::optional<DeviceComputeKernelConfig> compute_kernel_config = std::nullopt);
 
 std::tuple<ttnn::Tensor, ttnn::Tensor> joint_scaled_dot_product_attention(
     const ttnn::Tensor& input_tensor_q,
