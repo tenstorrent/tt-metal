@@ -269,19 +269,34 @@ def test_nat9_fp32_16x32_transpose_a_refused(device):
         amm.matmul(a, w, transpose_a=True, compute_kernel_config=ckc())
 
 
-@pytest.mark.parametrize("tile, M", [((8, 32), 8), ((8, 32), 32)])
-def test_nat5_fp32_tiny_tiles_refused(device, tile, M):
-    """float32 activations in 8x32 tiles (until the 8-row K-split fix, TINY): refused, and fallback=True gives the right
-    result (ttnn.matmul reads them correctly). Regression: before NAT5 these went through ttnn's typecast / untilize,
-    which are wrong on BH (QB2 291539: PCC 0.05 at M 288 in 16x32 tiles; 16x32 is native since NAT9)."""
-    K = 1024
-    torch.manual_seed(0)
+@pytest.mark.parametrize("K", [1024, 2048, 4096])
+@pytest.mark.parametrize("M", [8, 16, 24, 32, 64, 128])
+@pytest.mark.parametrize("wdt", ["bf8", "bf4", "bf16"])
+@pytest.mark.parametrize("plan", [None, "P1c1k1", "P1c1k2"])
+def test_nat9_fp32_8x32(device, M, K, wdt, plan):
+    """NAT9: float32 activations in 8x32 tiles up to 128 rows read natively (a Float32 in0 CB of 8 x 32 tiles) by the
+    8-row BANDS plans, incl. their K split (TINY's fix), correct vs torch and ttnn.matmul (bf16 weights: tt-metal refuses
+    block-float weights with 8-row tiles, #42927). Regression: before NAT5 a typecast that is wrong on BH (every row of
+    an 8x32 tile); NAT5 refused them until the 8-row K-split fix (QB2 291068: forced P1c1k2 PCC 0.03-0.13)."""
+    torch.manual_seed(K + M)
     w_t = torch.randn(K, K) / math.sqrt(K)
-    w = ttnn.from_torch(w_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    a, a_q = act(device, (1, 1, M, K), dtype=ttnn.float32, tile=tile)
-    with pytest.raises(ValueError, match="float32 activation in"):
-        amm.matmul(a, w, dtype=ttnn.bfloat16, compute_kernel_config=ckc())
-    y = amm.matmul(a, w, dtype=ttnn.bfloat16, compute_kernel_config=ckc(), fallback=True)
-    assert amm.last_info(w)["mode"] == "ttnn.matmul"
+    w = ttnn.from_torch(w_t, dtype=WDT[wdt], layout=ttnn.TILE_LAYOUT, device=device)
+    a, a_q = act(device, (1, 1, M, K), dtype=ttnn.float32, tile=(8, 32))
+    try:
+        y = amm.matmul(a, w, dtype=ttnn.bfloat16, compute_kernel_config=ckc(), plan=plan)
+    except ValueError as e:
+        if plan is not None and "no such BANDS plan" in str(e):
+            pytest.skip(f"{plan}: no such plan at M {M}, K {K}")
+        if wdt != "bf16" and "no plan reads 8x32" in str(e):
+            pytest.skip(f"no 8-row BANDS plan at M {M}, K {K} with a {wdt} weight (tt-metal refuses block-float weights with 8-row tiles)")
+        raise
+    li = amm.last_info(w)
+    assert no_conv(li) == [] and li["tile_h"] == 8, li
+    assert y.tile.tile_shape[0] == 8
     ref = a_q @ ttnn.to_torch(w).float()
-    assert pcc(ttnn.to_torch(y).float().reshape(ref.shape), ref) >= 0.998
+    got = ttnn.to_torch(y).float().reshape(ref.shape)
+    tol = 0.99 if wdt == "bf4" else 0.998
+    assert pcc(got, ref) >= tol, (pcc(got, ref), li)
+    if wdt == "bf16":
+        yt = ttnn.matmul(a, w, dtype=ttnn.bfloat16, compute_kernel_config=ckc())
+        assert pcc(got, ttnn.to_torch(yt).float().reshape(ref.shape)) >= tol
