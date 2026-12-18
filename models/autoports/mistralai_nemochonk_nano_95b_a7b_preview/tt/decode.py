@@ -218,6 +218,30 @@ class DecodeStep:
                 d = fp.descriptor()
                 self.steps.append(lambda fp=fp, d=d: fp.run(descriptor=d))
 
+    def profile(self, reps=20):
+        """Per-program device time: each step function captured in its own trace and replayed `reps` times back to
+        back (includes its dispatch; state and caches are clobbered: run last). Returns [(name, us)]."""
+        import time
+
+        out = []
+        for q, f in zip(self.programs, self.steps):
+            name = getattr(getattr(q, "prog", q), "name", type(q).__name__)
+            if isinstance(q, MqaMixer):
+                name = "mqa_interim"
+            f()
+            ttnn.synchronize_device(self.mesh)
+            tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+            f()
+            ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
+            ttnn.execute_trace(self.mesh, tid, cq_id=0, blocking=True)
+            t0 = time.time()
+            for _ in range(reps):
+                ttnn.execute_trace(self.mesh, tid, cq_id=0, blocking=False)
+            ttnn.synchronize_device(self.mesh)
+            out.append((name, (time.time() - t0) / reps * 1e6))
+            ttnn.release_trace(self.mesh, tid)
+        return out
+
     def _check_l1(self, progs):
         """L1 contract (doc/DESIGN.md): every decode resident (hub state, landings, shared staging, prefetch rings,
         per-program L1 tensors, global semaphores) lies in the top L1_RESERVE bytes of each core; prefill programs'
