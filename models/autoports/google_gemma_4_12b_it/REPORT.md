@@ -43,6 +43,10 @@ scripts/prefill_parts.py; logs: work/logs/ptrace/m1.log (eager and traced) and t
 | 4096 | 1.028 | 0.142 | 0.981 | 0.018 | 0.309 | 0.32 |
 | 32768 | 10.41 | 8.86 | 10.44 | 0.18 | 2.883 | 0.28 |
 
+Since then (eager wall, commit 2cfe04e3eaa, SDPA chains P18 on, logs work/logs/ptrace/p3.log and p4.log): row-local
+norms P19 off/on: 128: 0.069/0.061; 512 at 32768: 0.226/0.216; 4096: 0.948/0.901; 32768: 9.48/9.19. P19 is on by
+default.
+
 Tracing takes the host out of prefill: enqueue drops to a few ms (8.86 → 0.18 s at 32K). Wall time does not change,
 because every length is device bound, including 128 tokens. The earlier 0.093 s at 128 tokens (host 0.064 s) was
 host contention, not a host-bound pass: the device itself needs ~70 ms. Where that device time goes at 128 tokens
