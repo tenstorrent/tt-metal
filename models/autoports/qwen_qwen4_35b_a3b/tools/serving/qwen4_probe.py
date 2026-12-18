@@ -137,6 +137,7 @@ def main():
         {
             "check": "batched_eq_solo",
             "first_diff": {k: first_diff(r1[k].get("ids"), v.get("ids")) for k, v in solo.items()},
+            "run2_vs_solo": {k: first_diff(r2[k].get("ids"), v.get("ids")) for k, v in solo.items()},
             "n": {k: len(v.get("ids") or []) for k, v in solo.items()},
             "solo_s": {k: v["s"] for k, v in solo.items()},
         }
