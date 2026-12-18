@@ -151,6 +151,17 @@ def run_layer(mesh, cfg, layer, batches, full, ready, iters=int(os.environ.get("
         ref = pa.reference([a.bfloat16().float() for a in attn], x, lw, cfg, full=full)
         same = (outs[0] - outs[1]).abs().max().item()
         rel = ((outs[0] - ref).norm() / ref.norm()).item()
+        if os.environ.get("P4_DEBUG"):
+            o = outs[0][0]
+            r = ref[0]
+            xx = x[0]
+            print("    dev[:8]", [round(v, 3) for v in o[:8].tolist()])
+            print("    ref[:8]", [round(v, 3) for v in r[:8].tolist()])
+            print("    x  [:8]", [round(v, 3) for v in xx[:8].tolist()])
+            d1, d2 = o - xx, r - xx
+            print(f"    delta pcc {pcc(d1, d2):.4f} ratio {(d1.norm() / d2.norm()).item():.4f}")
+            for c in range(0, 3840, 640):
+                print(f"    cols {c}: pcc {pcc(o[c:c+640], r[c:c+640]):.4f}")
         print(
             f"  B={B} th={th} full={full}: pcc={pcc(outs[0], ref):.6f} rel_err={rel:.4e} chip0-chip1 max|d|={same:.3e}",
             flush=True,

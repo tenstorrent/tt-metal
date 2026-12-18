@@ -475,6 +475,8 @@ def build_program(
                 config=cfg_c,
             ),
         ]
+        if not full:  # no all-gathers: drop the gather hub (it would wait forever)
+            kernels = [k for k in kernels if not k.kernel_source.endswith("p4_gather.cpp")]
         prog = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
         fab_args = ttnn.setup_fabric_connection(
             mesh_device=mesh,
