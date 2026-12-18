@@ -88,6 +88,11 @@ void kernel_main() {
         static_assert(!pack_rows || MOE_GROUP == 32);
         pack_untilize_dest_init<3>(y);
     }
+#ifdef NEMO_PACK_ACT
+    static_assert(k == 24 && cols == 4 && MOE_GROUP == 32 && NEMO_PROMPT_ACTIVATION == 1);
+    static_assert(NEMO_EXPERT_PHASES == 2 && !MOE_PAIRS && !NEMO_TIMING_MASK);
+    static_assert(DST_SYNC_MODE == DstSync::SyncHalf && DST_ACCUM_MODE);
+#endif
     constexpr uint32_t banks = assignment::banks;
     for (uint32_t g = 0; g < count * banks; ++g) {
         constexpr uint32_t x = MOE_PAIRS >= 2 && k == 24 ? 17 : 0;
@@ -183,6 +188,7 @@ void kernel_main() {
             cb_pop_front(1, 96);
         }
 #endif
+#ifndef NEMO_PACK_ACT
         if constexpr (k == 24 && !(NEMO_TIMING_MASK & 256)) {
 #ifdef NEMO_PROMPT_ACTIVATION
             tanh_tile_init();
@@ -212,9 +218,25 @@ void kernel_main() {
             }
 #endif
         }
+#endif
         tile_regs_commit();
         cb_reserve_back(y, cols);
+#ifdef NEMO_PACK_ACT
+        // Like Gemma4 compute_moe_compute, block both pack and CFG
+        // until math commits this half. Only PACK uses SFPU in the loop.
+        PACK(TTI_SEMWAIT(
+            p_stall::STALL_TDMA | p_stall::STALL_CFG, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
+        PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+        if (g == 0 || NEMO_PACK_ACT == 1) {
+            tanh_tile_init_pack();
+        }
+        for (uint32_t j = 0; j < cols; ++j) {
+            PACK((_llk_math_eltwise_unary_sfpu_params_(prompt_face, j, VectorMode::RC)));
+        }
+        PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+#else
         tile_regs_wait();
+#endif
         if constexpr (pack_rows) {
             pack_untilize_dest<3>(y);
         } else {
@@ -226,10 +248,12 @@ void kernel_main() {
         cb_push_back(y, cols);
 #ifdef NEMO_FAST_DUAL
         reconfig_data_format_srca_skip_int8(1);
+#ifndef NEMO_PACK_ACT
         if constexpr (k == 24) {
             // W1 must restore matmul after its SFPU activation.
             init(x);
         }
+#endif
 #elif defined(NEMO_DUAL_EXPERT)
         reconfig_data_format<SrcOrder::Reverse>(x, 1);
         init(x);

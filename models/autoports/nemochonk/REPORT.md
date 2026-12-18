@@ -1,4 +1,4 @@
-Current item: Replay larger multicast groups in the long-prompt indexer | Started 2026-12-18T20:01:54Z | Next: Reduce time on the critical routed prompt stages | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
+Current item: Overlap prompt W1 nonlinear activation with the next matrix product | Started 2026-12-18T20:03:51Z | Next: Verify bitwise equality and compare critical group timing | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2004,3 +2004,11 @@ SWE snapshot pressure study, launcher estimate 0.06 h with 0.12 h device. The si
 20:00 UTC. Launcher plus test integration elapsed 0.021 h. 197 host tests and 7 image tests pass including pin contention, generation incompatibility and eviction order. B8 xarray replay dry-run confirmed 80 warm and cold rows, 184320 expected restores, launch with 524288 logical slots, 32 snapshots, 4096-token chunk, 1024 and 4096 prompt traces. See [trajectory simulation details](serving/validation.md). Select combined schedule for the first pressure test. Final comparison will pin the deployment settings on both sides.
 
 20:01 UTC. Prompt DSA ring, estimate 0.42 h engineering and 0.08 h replay, 0.27 h engineering actual. At P811008 across eight captures in 1797622523 the exposed ordinary index stream takes up to 11.5 µs/query vs 7.2 in the striped last shard. Larger groups can amortize the multicast acknowledgement over six pages and replace a local copy with pretilized data. The pilot and final stripe remain independent. Expect 1.5–3.4 µs saved/query. [CPU checks and liveness bounds](tt/dsa/prefill/MULTICAST.md) include 33 million checked transfers. Compare three-pair slots first with all other flags unchanged, then combined with handoff and the binned pilot.
+
+20:03 UTC. 1797623867 segmented attention packed groups 98, zero differences. At 16×128 284.22 ms vs 535.38 for width four and 977.58 unpacked. B16 projection of final states remains independent.
+
+### Run W1 activation on the pack thread
+
+Estimate 0.18 h plus 0.05 h device. In 1797621868 L5 two-phase dual weights W1 waited 10.07 µs/group for math with a 4.55 µs matmul floor, while W2 waited 0.53 µs exposed and spent 6.43 µs reordering inputs. The accurate tanh activation after each group touches four 32×32 tiles, 128 SFPU vectors, with about 40 instructions per vector or 3.79 µs at one/cycle. The W1 duration over the FPU bound is 2.79 ms over 505 groups. At 2.06 GB in routed weights the DRAM floor already consumes 4.02 ms. The previous no-activation probe and shared path limit likely net gain to 0.1–0.3 ms per layer. The Gemma4 compute_moe_compute kernel and DeepSeek V3 B1 dram_streaming_experts_matmul both use the pack thread's configuration wait and destination half to apply SFPU while math processes the other half. Use this pattern with the unchanged FP32 operation and four tiles, then wait for SFPU before packing. No changes to W2 or decode.
+
+20:04 UTC. PACK activation preparation 0.016 h. Require a half destination, 32 rows, four columns, FP32 and the two-pass exact dual matmul. Variant 1 initializes tanh on every W1 group. Variant 2 retains tanh constants after first use because math no longer uses the SFPU between groups. Compare both with the two-phase baseline and the original four-phase control on each layer. 1797624131 packed final projection independently passed all 98 group comparisons. Width 16 at 16×128 median 292.41 ms vs width four 532.84 ms and unpacked 974.03 ms.

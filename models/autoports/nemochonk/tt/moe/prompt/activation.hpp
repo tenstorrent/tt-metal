@@ -5,7 +5,7 @@
 // The precise tanh used by tanh_tile operates on FP32 destination
 // registers. Keep the two power-of-two factors on their original sides
 // of tanh and square, and touch each active face only once.
-#ifdef TRISC_MATH
+#if defined(TRISC_MATH) || (defined(NEMO_PACK_ACT) && defined(TRISC_PACK))
 #if NEMO_PROMPT_ACTIVATION == 3
 // See reference/activation_fit.py. All denominator coefficients are
 // positive on [0,9]. Beyond 9, tanh(x) is within 3.1e-8 of unity.

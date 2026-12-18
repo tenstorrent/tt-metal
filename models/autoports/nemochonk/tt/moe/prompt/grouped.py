@@ -23,6 +23,7 @@ class Pipeline:
     phases = 4
     fast_dual = False
     dual_rows = 0
+    pack_activation = 0
     assemble_up = False
     networks = 0
     lane_networks = 0

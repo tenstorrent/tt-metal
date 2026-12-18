@@ -376,6 +376,7 @@ def main():
     p.add_argument("--normalize-half", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.normalize_half)])
     p.add_argument("--expand-rows", type=int, nargs="+", choices=(0, 32, 64), default=[Prompt.expand_rows])
     p.add_argument("--pair-tail", type=int, choices=(0, 1), nargs="+", default=[int(Prompt.pair_tail)])
+    p.add_argument("--pack-activation", type=int, nargs="+", choices=range(3), default=[Pipeline.pack_activation])
     p.add_argument("--dual-rows", type=int, nargs="+", choices=range(4), default=[Pipeline.dual_rows])
     p.add_argument("--w2-quarters", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.w2_quarters)])
     p.add_argument("--publish-rows", type=int, nargs="+", choices=(1, 2, 4, 8), default=[Prompt.publish_rows])
@@ -394,6 +395,10 @@ def main():
         a.rows = [128] if a.dual or min(a.phases) < 4 else [16, 128]
     if any(a.lane_plan) and (a.lane_plan[0] or not a.dual or a.balance != [0] or a.rows != [4096]):
         p.error("Use --lane-plan 0 N with --dual --balance 0 --rows 4096")
+    if any(a.pack_activation) and (
+        a.pack_activation[0] or not a.dual or 2 not in a.phases or a.fast_dual != [1] or a.prompt_activation != [1]
+    ):
+        p.error("Use --pack-activation 0 1 2 with --dual --phases 2 --fast-dual 1 --prompt-activation 1")
     if any(a.dual_rows) and (a.dual_rows[0] or not a.dual or 2 not in a.phases or a.fast_dual != [1]):
         p.error("Use --dual-rows 0 1 2 3 with --dual --phases 2 --fast-dual 1")
     if any(a.fourth_start) and (
@@ -483,6 +488,7 @@ def main():
                     diagonals,
                     expand_rows,
                     dual_rows,
+                    pack_activation,
                     w2_quarters,
                     publish_rows,
                     tiled_hidden,
@@ -532,6 +538,7 @@ def main():
                     a.diagonals,
                     a.expand_rows,
                     a.dual_rows,
+                    a.pack_activation,
                     a.w2_quarters,
                     a.publish_rows,
                     a.tiled_hidden,
@@ -622,6 +629,9 @@ def main():
                     print("routing", routing, flush=True)
                     Prompt.diagonals = diagonals
                     print("diagonals", diagonals, flush=True)
+                    Pipeline.pack_activation = pack_activation if phases == 2 else 0
+                    if any(a.pack_activation):
+                        print("pack activation", Pipeline.pack_activation, flush=True)
                     Pipeline.dual_rows = dual_rows if phases == 2 else 0
                     if any(a.dual_rows):
                         print("dual rows", Pipeline.dual_rows, flush=True)
