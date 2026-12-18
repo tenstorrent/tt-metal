@@ -17,7 +17,20 @@ constexpr uint32_t terms = 2;
 #else
 constexpr uint32_t terms = 1;
 #endif
+#ifdef INK_MOE_ROUTE_QUARTERS
+// Each worker projects one of four columns. Stream its weights through
+// CB6 so all workers still enter shared expert reads with CB1 at zero.
+constexpr uint32_t router_parts = 4;
+constexpr uint32_t router_weights = 6;
+constexpr uint32_t router_burst = 24;
+constexpr uint32_t max_rows = 256;
+#else
+constexpr uint32_t router_parts = 1;
+constexpr uint32_t router_weights = 1;
+constexpr uint32_t router_burst = 8;
 constexpr uint32_t max_rows = 2048;
+#endif
+constexpr uint32_t router_columns = 4 / router_parts;
 constexpr uint32_t capacity = max_rows * 8 / group_size + 128;
 struct Entry {
     uint32_t token;
@@ -29,7 +42,7 @@ struct Plan {
     uint32_t length[capacity];
     Entry items[capacity][group_size];
 };
-constexpr uint32_t plan_pages = max_rows == 1024 ? 25 : group_size == 64 ? 49 : 42;
+constexpr uint32_t plan_pages = max_rows == 256 ? 9 : 42;
 constexpr uint32_t row_tiles = group_size == 64 ? 2 : 1;
 constexpr uint32_t active_rows = group_size == 16 ? 16 : 32;
 #if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A)

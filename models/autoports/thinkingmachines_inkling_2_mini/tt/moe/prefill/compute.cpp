@@ -82,17 +82,18 @@ void kernel_main() {
     const uint32_t rows = get_arg_val<uint32_t>(1);
     DataflowBuffer x(0), meta(50), activation(47), weights(48), partial(49), result(16);
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
-    for (uint32_t part = 0; part < router_rows && worker * router_rows + part < rows; part += router_step) {
+    for (uint32_t part = 0; part < router_rows && worker / router_parts * router_rows + part < rows;
+         part += router_step) {
 #if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A) || defined(INK_MOE_SHARE_INPUT)
         tilize_rows<7, router_input>();
 #else
         tilize_rows<6>();
 #endif
-        for (uint32_t col = 0; col < 4; ++col) {
-            reconfig_data_format<SrcOrder::Reverse>(router_input, 1);
-            matmul_block_init(router_input, 1);
+        for (uint32_t col = 0; col < router_columns; ++col) {
+            reconfig_data_format<SrcOrder::Reverse>(router_input, router_weights);
+            matmul_block_init(router_input, router_weights);
             tile_regs_acquire();
-            project_router<router_input, 1, 8>();
+            project_router<router_input, router_weights, router_burst>();
 #ifdef INK_MOE_LOW_X
             ink_residual_tile<false>(0);
 #endif

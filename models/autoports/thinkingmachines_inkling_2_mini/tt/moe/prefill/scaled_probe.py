@@ -309,7 +309,7 @@ def main():
         "--experiments",
         nargs="+",
         default=["base"],
-        help="Resident options P M X A T U C D, e.g. base PMXA T TMXA TU TCD",
+        help="Resident P M X A T U C D, or short XA F L Z Q without --resident",
     )
     args = ap.parse_args()
     if args.long and any(visit not in (0, 5) for visit in args.visits):

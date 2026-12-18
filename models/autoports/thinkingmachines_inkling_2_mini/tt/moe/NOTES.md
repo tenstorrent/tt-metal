@@ -63,6 +63,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 20:24 | Measure contiguous partitions and W2 sharing | 0.08 | 0.01 | d2d89cb323 passed 24 cases. |
 | 20:35 | Select opt-in schedule at five widths | 0.12 | 0.08 | d2d89cb323 passed 70 cases. Host tests compared 660 launch calls including all older modes. |
 | 20:38 | Two-stage B16 activation exchange | 0.16 | 0.05 | Six native builds and 3243 simulated waves passed. |
+| 20:41 | Overlap short prefill and parallelize router columns | 0.22 | 0.11 | 712 schedule cases, 792 launch descriptor checks, five native builds at both one and eight planes. |
 
 ### Device results on 8f3296e606b
 
@@ -347,3 +348,16 @@ The diagnostics leave the W2 K order unchanged. Add one name to the --compare co
 - ROWSEND substitutes nine individual writes for the two row multicasts.
 
 All six native BRISC builds with and without PUSH compiled. A host simulation checked 3243 waves over every active count from eight through 128, including each destination tile and wrapped row slot. Device results pending.
+
+### Short-prefill schedule
+
+Over the 48 short reference visits at 128 tokens, the mean number of distinct experts was 91.21. Chunking assignments into 16-token expert blocks yields 122.83 live blocks and 3.33 padding slots across 15.77 waves. Of the 126.17 slots, 78.31 are the only block of their expert in the wave. Reusing adjacent weights needs 96.50 reads of each expert matrix on average. The 512 GB/s lower bound for unique experts alone is 709.23 µs. With repetition, padding, router weights, biases, input and output it reaches 783.04 µs or 37.59 ms over 48 visits. On the two long reference prefixes the latter estimates are 919.1 and 996.9 µs. The earlier 68397bf4ca6 traces spent about 55 µs in routing and another 56 µs creating the global plan. Each wave took about 67 µs.
+
+The prefill.scaled_probe diagnostics use --share --dual --reuse both --spread --exchanges columns --experiments base F FL FLZ FLZQ Q --precise-situ --precise-norm --long --modes XA --visits 0 5 --rows 17 128 256. They do not change fast modes 1–5.
+
+- F loads eight counts before updating any of them. Every route has eight distinct experts, so the same transformation applies to per-expert placement cursors.
+- L waits for the previous activation barrier only before sharing W13 across workers. A singleton needs local CB availability alone. Every pass covers 144 tiles and wraps CB1 exactly.
+- Z repeats the last active expert in zero-length padding. This reduces average matrix reads from 96.50 to 95.65 and saves 6.64 µs in the byte floor.
+- Q assigns the four columns of each router tile row to four workers. This needs at most 64 workers for 256 tokens. Each independently reads that input and one column of router weights. The extra input traffic at 128 tokens costs 6.91 µs at peak DRAM throughput. A 48-tile CB6 stream leaves CB1 aligned across worker rows. Bounding the plan at 256 rows reduces it to nine FP32 pages, keeping instrumented L1 usage at 1164 KiB for 128 and 1196 KiB for 256 tokens.
+
+The goal is a 100–160 µs speedup at 128 rows, mostly from W13 lookahead. Native builds for one and eight router planes passed. On the unmodified diagnostic settings the five native instruction streams matched the earlier version. The host schedule check compiled the same C++ planner as the device and checked all live token, expert and weight entries for 712 cases. These covered each row count from one through 256 under two synthetic distributions and four prefix lengths from every short visit and two long visits. Device timing and validation remain pending.

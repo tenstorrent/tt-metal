@@ -27,7 +27,7 @@ inline void assign_blocks(Schedule plan, Words count, Words cursor) {
         }
     }
     while (blocks % 8) {
-#ifdef INK_MOE_PACKED
+#if defined(INK_MOE_PACKED) || defined(INK_MOE_PAD_LAST)
         plan->expert[blocks] = plan->expert[blocks - 1];
 #else
         plan->expert[blocks] = 0;
@@ -38,18 +38,53 @@ inline void assign_blocks(Schedule plan, Words count, Words cursor) {
 }
 
 #ifndef INK_MOE_PACKED
+#ifdef INK_MOE_COUNT8
+// One token's eight selected experts are distinct. Move all
+// independent L1 loads ahead of the dependent stores.
+inline void claim_routes(Words token, Words cursor, uint32_t (&positions)[8]) {
+    uint32_t ids[8];
+#pragma GCC unroll 8
+    for (uint32_t j = 0; j < 8; ++j) {
+        ids[j] = token[j];
+    }
+#pragma GCC unroll 8
+    for (uint32_t j = 0; j < 8; ++j) {
+        positions[j] = cursor[ids[j]];
+    }
+#pragma GCC unroll 8
+    for (uint32_t j = 0; j < 8; ++j) {
+        cursor[ids[j]] = positions[j] + 1;
+    }
+}
+#endif
+
 inline void make_plan(Words records, Schedule plan, uint32_t rows, Words count, Words cursor) {
     for (uint32_t e = 0; e < 128; ++e) {
         count[e] = 0;
     }
     for (uint32_t i = 0; i < rows; ++i) {
+#ifdef INK_MOE_COUNT8
+        uint32_t starts[8];
+        claim_routes(records + i * 16, count, starts);
+#else
         for (uint32_t j = 0; j < 8; ++j) {
             const uint32_t e = records[i * 16 + j];
             count[e] = count[e] + 1;
         }
+#endif
     }
     assign_blocks(plan, count, cursor);
     for (uint32_t i = 0; i < rows; ++i) {
+#ifdef INK_MOE_COUNT8
+        uint32_t starts[8];
+        claim_routes(records + i * 16, cursor, starts);
+#pragma GCC unroll 8
+        for (uint32_t j = 0; j < 8; ++j) {
+            auto& item = plan->items[starts[j] / group_size][starts[j] % group_size];
+            item.token = i;
+            item.weight = records[i * 16 + 8 + j];
+        }
+#else
         for (uint32_t j = 0; j < 8; ++j) {
             const uint32_t e = records[i * 16 + j];
             const uint32_t pos = cursor[e];
@@ -57,6 +92,7 @@ inline void make_plan(Words records, Schedule plan, uint32_t rows, Words count, 
             plan->items[pos / group_size][pos % group_size].weight = records[i * 16 + j + 8];
             cursor[e] = pos + 1;
         }
+#endif
     }
 }
 #endif
@@ -154,15 +190,16 @@ void kernel_main() {
     meta.reserve_back(plan_pages);
     const auto plan = reinterpret_cast<Schedule>(meta.get_write_ptr());
 #ifdef INK_MOE_ROUTE_GROUP
-    // Each worker projects one router tile. Distribute its
+    // Each router group projects one tile row. Distribute its
     // scalar top-k work over 64 workers for shorter prompts.
     constexpr uint32_t prior_arrivals = 72;
     constexpr uint32_t owned = INK_MOE_ROUTE_GROUP;
-    if (worker * router_rows < rows) {
+    const uint32_t router_group = worker / router_parts;
+    if (router_group * router_rows < rows) {
 #if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A)
         dense.reserve_back(72);
         for (uint32_t row = 0; row < 16; ++row) {
-            const uint32_t token = worker * 16 + row;
+            const uint32_t token = router_group * 16 + row;
             noc.async_read(x, dense, 4608, {.page_id = token}, {.offset_bytes = 4608 * row});
 #ifdef INK_MOE_LOW_X
             noc.async_read(low, dense, 4608, {.page_id = token}, {.offset_bytes = 4608 * (16 + row)});
@@ -171,7 +208,7 @@ void kernel_main() {
         noc.async_read_barrier();
         dense.push_back(72);
 #endif
-        scores.wait_front(8);
+        scores.wait_front(2 * router_columns);
     }
     arrivals.up(noc, x0, y0, 1);
     if (worker == 0) {
@@ -183,15 +220,23 @@ void kernel_main() {
     const uint32_t first_token = worker * owned;
     if (first_token < rows) {
         const uint32_t count = rows - first_token < owned ? rows - first_token : owned;
+#ifndef INK_MOE_ROUTE_QUARTERS
         const uint32_t sx = x0 + column(first_token / router_rows);
         const uint32_t sy_peer = y0 + first_token / (9 * router_rows);
+#endif
         for (uint32_t start = 0; start < count; start += 2) {
             for (uint32_t r = 0; r < 2; ++r) {
                 const uint32_t i = (first_token + start + r) % router_rows;
                 for (uint32_t col = 0; col < 4; ++col) {
+#ifdef INK_MOE_ROUTE_QUARTERS
+                    const uint32_t owner = first_token / router_rows * 4 + col;
+                    const uint32_t sx = x0 + column(owner);
+                    const uint32_t sy_peer = y0 + owner / 9;
+#endif
                     for (uint32_t b = 0; b < 2; ++b) {
                         for (uint32_t half = 0; half < 2; ++half) {
-                            const uint32_t src = (col * 2 + b) * 4096 + (i / 16) * 2048 + half * 1024 + (i % 16) * 64;
+                            const uint32_t src =
+                                (col % router_columns * 2 + b) * 4096 + (i / 16) * 2048 + half * 1024 + (i % 16) * 64;
                             noc.async_read(
                                 UnicastEndpoint{},
                                 scratch,
@@ -225,8 +270,8 @@ void kernel_main() {
             {.noc_x = x0, .noc_y = y0, .addr = dispatch.get_write_ptr() + first_token * 64});
         noc.async_write_barrier();
     }
-    if (worker * router_rows < rows) {
-        scores.pop_front(8);
+    if (router_group * router_rows < rows) {
+        scores.pop_front(2 * router_columns);
     }
 #else
 #ifdef INK_MOE_PARALLEL

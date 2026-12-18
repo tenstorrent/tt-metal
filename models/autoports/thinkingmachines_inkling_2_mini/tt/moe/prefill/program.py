@@ -100,8 +100,27 @@ def program(
         "D": "SHARE_W2",
         "C": "CONTIGUOUS",
     }
-    if experiment and (not resident or set(experiment) - test_flags.keys()):
+    short_flags = {"F": "COUNT8", "L": "LOOKAHEAD", "Z": "PAD_LAST", "Q": "ROUTE_QUARTERS"}
+    quarters = "Q" in experiment
+    if resident and set(experiment) - test_flags.keys():
         raise ValueError("Expected resident XA diagnostics P, M, X, A, T, U, C or D")
+    if experiment and not resident:
+        if set(experiment) - short_flags.keys():
+            raise ValueError("Expected short XA diagnostics F, L, Z or Q")
+        if not (
+            rows <= 256
+            and scaled
+            and exact
+            and low_x is not None
+            and low_a
+            and dual
+            and spread
+            and share
+            and reuse == "both"
+            and exchange == "columns"
+        ):
+            raise ValueError("Short diagnostics require XA with mode 3 settings and at most 256 rows")
+        flags.extend(("INK_MOE_" + name, "1") for key, name in short_flags.items() if key in experiment)
     if resident:
         if not (low_x is not None and low_a and exact and scaled):
             raise ValueError("The resident expert diagnostic requires exact XA")
@@ -213,6 +232,7 @@ def program(
             else [
                 buffer(cores, 0, ttnn.bfloat16, 72),
                 buffer(cores, 1, ttnn.bfloat16, gate_pages),
+                *([buffer(cores, 6, ttnn.bfloat16, 48)] if quarters else []),
                 *(
                     [] if split or share else [buffer(cores, 6, ttnn.bfloat16, 72)]
                 ),  # persistent 32-token row-major X stripe
@@ -229,7 +249,7 @@ def program(
                 *([buffer(cores, 51, ttnn.float32, 1)] if exact else []),
                 *([buffer(cores, 52, ttnn.float32, 1)] if scaled else []),
                 *([buffer(cores, 53, ttnn.uint32, 1)] if times else []),
-                buffer(cores, 50, ttnn.float32, 42),  # expert assignments and valid counts
+                buffer(cores, 50, ttnn.float32, 9 if quarters else 42),  # expert assignments and valid counts
             ]
         ),
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in sem_ids],

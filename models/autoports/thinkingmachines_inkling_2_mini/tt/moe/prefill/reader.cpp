@@ -89,19 +89,25 @@ void kernel_main() {
     const uint32_t worker = get_arg_val<uint32_t>(4);
     const uint32_t rows = get_arg_val<uint32_t>(5);
     const Noc noc;
+    using ink::moe::prefill::router_burst;
+    using ink::moe::prefill::router_columns;
+    using ink::moe::prefill::router_parts;
     using ink::moe::prefill::router_rows;
     using ink::moe::prefill::router_step;
-    for (uint32_t part = 0; part < router_rows && worker * router_rows + part < rows; part += router_step) {
+    using ink::moe::prefill::router_weights;
+    for (uint32_t part = 0; part < router_rows && worker / router_parts * router_rows + part < rows;
+         part += router_step) {
         DataflowBuffer bias_tile(43);
-        for (uint32_t col = 0; col < 4; ++col) {
+        const uint32_t first_col = (worker % router_parts) * router_columns;
+        for (uint32_t col = first_col; col < first_col + router_columns; ++col) {
             bias_tile.reserve_back(1);
             noc.async_read(bias, bias_tile, 4096, {.page_id = col}, {});
             noc.async_read_barrier();
             bias_tile.push_back(1);
 #ifdef INK_ROUTE_PLANES
-            ink::stream<1, 72 * INK_ROUTE_PLANES, 8>(router, col * 72 * INK_ROUTE_PLANES);
+            ink::stream<router_weights, 72 * INK_ROUTE_PLANES, router_burst>(router, col * 72 * INK_ROUTE_PLANES);
 #else
-            ink::stream<1, 72, 8>(router, col * 72);
+            ink::stream<router_weights, 72, router_burst>(router, col * 72);
 #endif
         }
     }
@@ -147,7 +153,9 @@ void kernel_main() {
 #ifdef INK_MOE_REUSE_PAIR
         // The previous activation barrier retires all previous column
         // groups before a new group can post to a reused semaphore.
+#ifndef INK_MOE_LOOKAHEAD
         Semaphore<>(6).wait_min(2 + wave);
+#endif
         uint32_t first = slot, last = slot;
         while (first > wave * 8 && plan->expert[first - 1] == expert) {
             --first;
@@ -156,6 +164,11 @@ void kernel_main() {
             ++last;
         }
         if (first != last) {
+#ifdef INK_MOE_LOOKAHEAD
+            // Singleton groups need only local CB space. A shared group
+            // still waits for retirement of all earlier semaphore users.
+            Semaphore<>(6).wait_min(2 + wave);
+#endif
             const uint32_t y0 = my_y[0] - worker / 9;
             shared_pair(pair, base, my_x[0], y0 + first % 8, y0 + last % 8, wave);
         } else
