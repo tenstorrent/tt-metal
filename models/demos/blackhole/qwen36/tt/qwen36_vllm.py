@@ -682,6 +682,10 @@ class Qwen36MTPContractForCausalLM(Qwen36ForCausalLM):
         # An argmax_ids verify sent spec_num_logprobs also returns, for each row and column, the raw logprob and rank
         # of its id and the top-20 ids and logprobs (spec_logprobs, from the verify's own logits on the device).
         "supports_spec_device_logprobs": True,
+        # A sampled row with top-k off and top_p < 1 draws its nucleus on the device when the nucleus lies inside the
+        # sampler's top-32, and is drawn again on the host from the step's logits otherwise (spec_top_p); on a
+        # token-masked verify both read the logits after the row's mask and penalties.
+        "supports_spec_device_top_p": True,
         "output_tokens_per_step": 1,
         "supports_sample_on_device": True,
         "spec_ids_are_sampled": True,
@@ -965,10 +969,13 @@ class Qwen36MTPContractForCausalLM(Qwen36ForCausalLM):
         if defer_sampling:
             return res  # spec_engine.DeferredVerify, the payload sample_deferred_decode takes
         logits = res.logits if spec_mode == "logits" else None
-        if logprobs and not defer:
-            # The engine returns a verify with logprobs unread; the runner asked for host ids.
+        from models.demos.blackhole.qwen36.tt.spec_engine import PendingVerify
+
+        if not defer and isinstance(res.argmax_ids, PendingVerify):
+            # The engine returns a verify with logprobs or certificate rows unread; the runner asked for host ids.
             ids, payload = self._read_verify(res.argmax_ids)
-            return VerifyOutput(spec_mode=res.spec_mode, argmax_ids=ids, hidden=None, logprobs=payload)
+            extra = {} if payload is None else {"logprobs": payload}
+            return VerifyOutput(spec_mode=res.spec_mode, argmax_ids=ids, hidden=None, **extra)
         return VerifyOutput(spec_mode=res.spec_mode, argmax_ids=res.argmax_ids, hidden=None, logits=logits)
 
     @staticmethod
@@ -1058,7 +1065,12 @@ class Qwen36MTPContractForCausalLM(Qwen36ForCausalLM):
         )
         if sampling is None:
             return res.logits[:, :1].float()
-        tokens = res.argmax_ids[:, :1].to(torch.int32)
+        from models.demos.blackhole.qwen36.tt.spec_engine import PendingVerify
+
+        ids = res.argmax_ids
+        if isinstance(ids, PendingVerify):  # a step with certificate rows is returned unread
+            ids = ids.result()
+        tokens = ids[:, :1].to(torch.int32)
         if not logprobs:
             return tokens
         return tokens, sampled_token_logprobs(res.logits[:, 0], tokens[:, 0])
