@@ -58,8 +58,8 @@ class QB2Sampling(TTSampling):
 
     def enable_device_grammar(self):
         super().enable_device_grammar()
-        # NEMOCHONK_SAMPLER_GMASK=fused: the grammar mask as one sparse in-place program (sampler_fast.GrammarMask);
-        # opt-in until its device check passes
+        # the grammar mask as one sparse in-place program (sampler_fast.GrammarMask), default since job gmask;
+        # NEMOCHONK_SAMPLER_GMASK=ttnn keeps TTSampling's ttnn ops
         from . import sampler_fast
 
         if sampler_fast.enabled() and not isinstance(self.__dict__.get("_apply_grammar_bitmask"),

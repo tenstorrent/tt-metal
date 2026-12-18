@@ -9,7 +9,8 @@ some row restricts. Exact: a logit becomes -inf where its bit is 0 and is untouc
 CandidateStage replaces the ~32 small programs after the all-gather (global indices, min_p + bound watch, greedy
 tie-break; about 150 us) with one program on 16 cores (sampler_kernels/cand.cpp).
 
-Both are opt-in (NEMOCHONK_SAMPLER_GMASK=fused, NEMOCHONK_SAMPLER_CAND=fused) until their device checks pass.
+GrammarMask is the default since job gmask (NEMOCHONK_SAMPLER_GMASK=ttnn restores the ttnn ops). CandidateStage is opt-in
+(NEMOCHONK_SAMPLER_CAND=fused) until its device check passes.
 """
 from __future__ import annotations
 
@@ -136,7 +137,8 @@ class CandidateStage:
 
 
 def enabled() -> bool:
-    return os.environ.get("NEMOCHONK_SAMPLER_GMASK", "ttnn") == "fused"
+    # default since job gmask (d6acaf703a2): bit-exact vs the ttnn path and the host on 5 masks, test_sampler_card PASS
+    return os.environ.get("NEMOCHONK_SAMPLER_GMASK", "fused") == "fused"
 
 
 def cand_enabled() -> bool:

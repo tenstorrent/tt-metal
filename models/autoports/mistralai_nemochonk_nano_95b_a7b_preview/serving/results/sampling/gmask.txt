@@ -1,0 +1,26 @@
+[devjob] start gmask at 2026-12-18T17:12:29Z commit d6acaf703a2 lane all log /home/ttuser/bringup-nemochonk-claude/runs/nemochonk-claude/joblogs/gmask.20261218T155233Z.log
+ok   all_allowed: fused == ttnn path (all 32x262144 logits)
+ok   all_allowed: fused == host masked_fill
+ok   all_allowed: -inf exactly on the disallowed tokens (0)
+ok   dense_random: fused == ttnn path (all 32x262144 logits)
+ok   dense_random: fused == host masked_fill
+ok   dense_random: -inf exactly on the disallowed tokens (2515921)
+ok   llguidance_like: fused == ttnn path (all 32x262144 logits)
+ok   llguidance_like: fused == host masked_fill
+ok   llguidance_like: -inf exactly on the disallowed tokens (205065)
+ok   one_allowed: fused == ttnn path (all 32x262144 logits)
+ok   one_allowed: fused == host masked_fill
+ok   one_allowed: -inf exactly on the disallowed tokens (8388576)
+ok   edges: fused == ttnn path (all 32x262144 logits)
+ok   edges: fused == host masked_fill
+ok   edges: -inf exactly on the disallowed tokens (352249)
+ok   kept logits keep their bf16 bits (incl. -0.0)
+TIME mask all_allowed      ttnn   1104.9 us  fused     13.7 us
+TIME mask llguidance_like  ttnn   1104.9 us  fused     28.7 us
+TIME mask dense_random     ttnn   1104.8 us  fused    136.3 us
+TIME step llguidance_like  ttnn-mask   1647.7 us  fused-mask    570.3 us  no grammar    550.4 us
+TIME step dense_random     ttnn-mask   1647.4 us  fused-mask    678.5 us  no grammar    550.0 us
+RESULT PASS (0 failures)
+[gmask] test_sampler_card with NEMOCHONK_SAMPLER_GMASK=fused
+RESULT PASS (0 failures)
+[devjob] end gmask rc=0
