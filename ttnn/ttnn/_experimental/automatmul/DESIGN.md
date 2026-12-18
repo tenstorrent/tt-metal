@@ -12878,9 +12878,16 @@ p's format, as in tt's); otherwise the RS as before then one ttnn.addcmul (in th
 RS split path is not priced against anything (the tt signatures always run it), and its programs are tt-metal's
 (outside automatmul's DRAM audit table, as `reduce_scatter_minimal_async` is).
 
-**Evidence.** Offline (INT gates.sh g5base vs g5, 2026-12-18): 332 + 498 picks unchanged, determinism 0 changed, 551
-accuracy identical, krn audit 857 programs OK fabric off and on and identical to the base; max warm plan 78 ms. Device:
-the end of this section (filled when the jobs land).
+**Evidence.** Offline (INT gates.sh, the base = this branch's parent with the same head merged, vs GCL5 b0b700eb392,
+2026-12-18): 332 + 498 picks unchanged, determinism 0 changed, 551 accuracy identical, krn audit 857 programs OK fabric
+off and on and identical to the base; max warm plan 73 ms. The addcmul's own audit (scratchpad gcl5/krn, cases_tern.txt:
+2D native on QB2 / Galaxy columns, b row / full, a bias, fp32 / bf8 operands, L1 operands, s != 1, the fused AG on QB2
+and Galaxy rings / lines): 32 runs, 118 programs, doors OK, RVL SAFE, fabric off and on; the K5-K7 guard OK; cold
+planning <= 57 ms. Mock JIT (sandbox, mock Blackhole Galaxy / 4 x P150, kernels built, results not checked):
+mm2d_compute with AMM_TERN 1 / 2 and s 1 / 0.5 / 0.75, the in0 readers, the fused AG and the split 2D calls ran; the RS
+addcmul built tt-metal's strided RS kernels with FUSE_RS_ADDCMUL on the 4-chip ring and took the route on the
+Galaxy mock's line axis. Device: exabox 291966 (QB2) / 291967 (Galaxy), tree 257c030acf8 (this code on head
+2e4a73651ec), queued; results to be added.
 
 ## 3. Rejected or removed: do not retry
 
