@@ -970,9 +970,9 @@ def _parse_reference_counts(text: str) -> tuple[int, int, int]:
 
 
 def _read_reference_spec(
-    default_aspect_ratio: tuple[int, int], default_duration_s: float, default_num_steps: int
+    default_aspect_ratio: tuple[int, int], default_duration_s: float, default_num_steps: int, default_seed: int = 0
 ) -> dict | None:
-    """Host stdin: prompt, aspect, duration, steps, a counts triple, then paths; None on `q` or EOF."""
+    """Host stdin: prompt, aspect, duration, steps, seed, a counts triple, then paths; None on `q` or EOF."""
     prompt = _read_prompt()
     if prompt is None:
         return None
@@ -1009,6 +1009,16 @@ def _read_reference_spec(
 
     while True:
         try:
+            raw = _prompt_line(f"Seed [{default_seed}]: ")
+            seed = _parse_seed(raw, default_seed)
+            break
+        except EOFError:
+            return None
+        except ValueError:
+            print("expected an integer", file=sys.stderr)
+
+    while True:
+        try:
             raw = _prompt_line("Enter counts (images:audio:video): ").strip()
         except EOFError:
             return None
@@ -1025,6 +1035,7 @@ def _read_reference_spec(
         "aspect": [int(aspect[0]), int(aspect[1])],
         "duration_s": float(duration_s),
         "num_steps": int(num_steps),
+        "seed": int(seed),
     }
     for kind, count, label in zip(("image", "audio", "video"), counts, ("Images", "Audio", "Videos")):
         spec[kind] = []
@@ -1066,15 +1077,19 @@ def _broadcast_reference_spec(spec: dict | None) -> dict | None:
 
 
 def read_user_reference_spec(
-    default_aspect_ratio: tuple[int, int], default_duration_s: float, default_num_steps: int
+    default_aspect_ratio: tuple[int, int], default_duration_s: float, default_num_steps: int, default_seed: int = 0
 ) -> dict | None:
-    """Collect a ref2va prompt, settings and reference paths from the launch TTY and broadcast to every rank.
+    """Collect a ref2va prompt, settings, seed and reference paths from the launch TTY and broadcast to every rank.
 
     Returns a spec dict, or None when input is disabled or aborted.
     """
     if not user_input_enabled():
         return None
-    spec = _read_reference_spec(default_aspect_ratio, default_duration_s, default_num_steps) if is_host() else None
+    spec = (
+        _read_reference_spec(default_aspect_ratio, default_duration_s, default_num_steps, default_seed)
+        if is_host()
+        else None
+    )
     return _broadcast_reference_spec(spec)
 
 
@@ -1169,7 +1184,8 @@ def run_user_ref_generations(
 ) -> None:
     """ref2va prompt+reference REPL after the warm measured run. No-op unless ENABLE_USER_INPUT is set.
 
-    `request_provider()` returns `(prompt, references, aspect_ratio, duration_s, num_steps)`, or None to stop.
+    `request_provider()` returns `(prompt, references, aspect_ratio, duration_s, num_steps, seed)`, or None to
+    stop. `seed` is only the fallback when a provider does not carry one.
     """
     if not user_input_enabled():
         return
@@ -1179,7 +1195,8 @@ def run_user_ref_generations(
         request = request_provider()
         if not request:
             return
-        prompt, references, aspect_ratio, duration_s, num_steps = request
+        prompt, references, aspect_ratio, duration_s, num_steps, *request_seed = request
+        request_seed = int(request_seed[0]) if request_seed else seed
         height, width = resolve_canvas_size(*aspect_ratio)
         num_frames = get_num_frames(duration_s)
         profiler = BenchmarkProfiler()
@@ -1192,7 +1209,7 @@ def run_user_ref_generations(
                     height=height,
                     width=width,
                     num_inference_steps=num_steps,
-                    seed=seed,
+                    seed=request_seed,
                     on_event=profiler_event_callback(profiler, 0),
                 )
         except ValueError as error:

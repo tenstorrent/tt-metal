@@ -20,6 +20,7 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.perf.benchmarking_utils import BenchmarkProfiler
 
+from ....models.transformers.minimax_h3.sol_attn import MiniMaxH3SolConfig
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_FPS, resolve_canvas_size
 from ....pipelines.minimax_h3.packing_ref2va import (
     MiniMaxH3Reference,
@@ -84,6 +85,7 @@ def test_t2va_performance(mesh_device, reset_seeds, aspect_ratio, duration_s):
         mesh_device=mesh_device,
         weights_dir=weights,
         vae_output_type="yuv420",
+        sol_config=MiniMaxH3SolConfig.from_env(),
     )
 
     benchmark_profiler = BenchmarkProfiler()
@@ -143,7 +145,12 @@ REF2VA_DURATION_S = REF2VA_DURATIONS_S[0]  # the REPL's default duration
 # Wormhole runs untraced and unbucketed.
 # - The Wormhole preset is non-coresident, so the pipeline drops tracing anyway.
 # - Bucketing binds the whole ladder up front; the largest bucket OOMs on Wormhole's 12 GB chips. TODO: Fix
-REF2VA_SERVING_FLAGS = dict(trace_denoise=True, bucket_denoise=True) if is_blackhole() else {}
+# The dynamic-length path (MINIMAX_H3_DYNAMIC_LENGTH=1) takes neither flag.
+REF2VA_SERVING_FLAGS = (
+    dict(trace_denoise=True, bucket_denoise=True)
+    if is_blackhole() and os.environ.get("MINIMAX_H3_DYNAMIC_LENGTH") != "1"
+    else {}
+)
 REF2VA_REFERENCE_SETS = ["image", "video_with_sound", "mixed"]
 
 # A real clip for the video reference sets; unset, they use a synthetic fractal clip.
@@ -184,13 +191,13 @@ def ref2va_references(ref_set: str, width: int, height: int, duration_s: float) 
 
 
 def read_user_input(
-    default_num_steps: int = NUM_INFERENCE_STEPS,
-) -> tuple[str, list[MiniMaxH3Reference], tuple[int, int], float, int] | None:
-    """An interactively entered `(prompt, references, aspect_ratio, duration_s, num_steps)` request.
+    default_num_steps: int = NUM_INFERENCE_STEPS, default_seed: int = SEED
+) -> tuple[str, list[MiniMaxH3Reference], tuple[int, int], float, int, int] | None:
+    """An interactively entered `(prompt, references, aspect_ratio, duration_s, num_steps, seed)` request.
 
     None when ENABLE_USER_INPUT is unset or the entry is aborted, which stops the REPL loop.
     """
-    spec = read_user_reference_spec(REF2VA_ASPECT_RATIO, REF2VA_DURATION_S, default_num_steps)
+    spec = read_user_reference_spec(REF2VA_ASPECT_RATIO, REF2VA_DURATION_S, default_num_steps, default_seed)
     if not spec:
         return None
     references: list[MiniMaxH3Reference] = []
@@ -207,6 +214,7 @@ def read_user_input(
         (int(spec["aspect"][0]), int(spec["aspect"][1])),
         float(spec["duration_s"]),
         int(spec["num_steps"]),
+        int(spec["seed"]),
     )
 
 
@@ -240,6 +248,7 @@ def test_ref2va_performance(mesh_device, reset_seeds, duration_s, ref_set):
         task="ref2va",
         dit_fsdp=True,
         vae_output_type="yuv420",
+        sol_config=MiniMaxH3SolConfig.from_env(),
         **REF2VA_SERVING_FLAGS,
     )
 

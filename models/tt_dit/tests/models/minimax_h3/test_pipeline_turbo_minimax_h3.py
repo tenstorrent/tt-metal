@@ -45,9 +45,12 @@ from .common_av import (
     check_audio_sanity,
     is_host,
     log_pipeline_perf,
+    run_user_generations,
+    run_user_ref_generations,
     run_warm_generation,
     weights_dir,
 )
+from .test_performance_minimax_h3 import read_user_input
 
 # A canvas and its shifts travel together: a wrong shift still completes, just on the wrong sigma grid.
 # No shifts: the pipeline's default for the adapter and task.
@@ -238,3 +241,22 @@ def test_turbo_end_to_end(mesh_device, reset_seeds, duration_s):
             audio=Audio(waveform=output.audio[0], sampling_rate=output.sampling_rate),
         )
         logger.info(f"wrote {mp4}")
+
+    if is_ref2va:
+        run_user_ref_generations(
+            pipeline,
+            lambda: read_user_input(default_num_steps=NUM_INFERENCE_STEPS),
+            seed=SEED,
+            label="ref2va-turbo",
+            artifact_name="h3_turbo_artifacts",
+        )
+    else:
+        run_user_generations(
+            pipeline,
+            default_aspect_ratio=(16, 9),
+            default_duration_s=duration_s,
+            num_inference_steps=NUM_INFERENCE_STEPS,
+            seed=SEED,
+            label=f"{TASK}-turbo",
+            artifact_name="h3_turbo_artifacts",
+        )
