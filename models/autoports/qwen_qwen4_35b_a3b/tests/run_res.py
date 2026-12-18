@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run another test script (default tests/time_decoder.py) with the resident HC blob linked in the decoder.
 
-Qwen4Decoder does not call gdn_layer.link_decoder yet. This wrapper calls it at the end of Qwen4Decoder.__init__
-(before any trace capture), unless QWEN4_HC_RES=0. DUMP=path saves the final hyper state and the tokens, taken when
+Qwen4Decoder links the blob itself since 34ab8826a8d (self.res_links); for older decoders this wrapper calls
+gdn_layer.link_decoder at the end of Qwen4Decoder.__init__ (before any trace capture). Prints the links per trace. DUMP=path saves the final hyper state and the tokens, taken when
 the script calls dec.hyper(), for bit-identity checks between runs
 (torch is seeded first, SEED, default 0).
 Usage: python tests/run_res.py [script.py]   (the env of the wrapped script applies)."""
@@ -24,7 +24,9 @@ _hyper = _dec.Qwen4Decoder.hyper
 
 def _init_res(self, *a, **k):
     _init(self, *a, **k)
-    print("resident HC blob links per trace:", link_decoder(self), flush=True)
+    if getattr(self, "res_links", None) is None:  # decoders before 34ab8826a8d do not link themselves
+        self.res_links = link_decoder(self)
+    print("resident HC blob links per trace:", self.res_links, flush=True)
 
 
 def _hyper_dump(self):
