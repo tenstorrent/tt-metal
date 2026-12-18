@@ -14,6 +14,7 @@ from ...reference.weights import Checkpoint
 from . import edge
 from .check_prefill import check
 from .control_speed import CONTROL
+from .control_speed import compare as compare_speed
 from .probe import check as decode
 
 
@@ -60,10 +61,25 @@ def compare(mesh, checkpoint, directory, gold, pages, options):
         print("exact", pages, batch, flush=True)
 
 
+def resumed(mesh, checkpoint, gold, visit, options):
+    # Padded tails, straddled stripes, and a second wave of queries
+    # exercise both the aligned and fallback implementations.
+    for start, valid in ((32765, 2039), (32768, 2048)):
+        args = mesh, checkpoint, gold, visit, start, valid
+        base = check(*args, **CONTROL, precise_tau=True)
+        result = check(*args, **CONTROL, precise_tau=True, float_options=options)
+        torch.testing.assert_close(result, base, atol=0, rtol=0)
+        print("exact resumed", visit, start, valid, options, flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--float-options", nargs="+", default=())
+    parser.add_argument("--tiles", nargs="+", choices=("cast", "double", "mop", "rel", "ahead"))
+    parser.add_argument("--resumed", action="store_true")
     args = parser.parse_args()
+    if args.resumed and not args.float_options:
+        parser.error("--resumed requires --float-options")
     torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
     checkpoint = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
@@ -73,12 +89,31 @@ def main():
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
     )
+    failures = []
     try:
         for pages in (64, 65, 128, 256, edge.PAGES):
-            compare(mesh, checkpoint, directory, gold, pages, args.float_options)
+            try:
+                compare(mesh, checkpoint, directory, gold, pages, args.float_options)
+            except AssertionError as exc:
+                print("failed", pages, str(exc), flush=True)
+                failures.append((pages, str(exc)))
+        if args.tiles or args.resumed:
+            long = directory.parent / "prefill_34816"
+            for visit in (5, 0):
+                data = torch.load(long / f"layer_{visit:02d}.pt", weights_only=True, mmap=True, map_location="cpu")
+                if args.tiles:
+                    compare_speed(mesh, checkpoint, data, visit, 32768, failures, None, args.tiles)
+                if args.resumed:
+                    try:
+                        resumed(mesh, checkpoint, data, visit, args.float_options)
+                    except AssertionError as exc:
+                        print("failed resumed", visit, str(exc), flush=True)
+                        failures.append(("resumed", visit, str(exc)))
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+    if failures:
+        raise AssertionError(failures)
 
 
 if __name__ == "__main__":
