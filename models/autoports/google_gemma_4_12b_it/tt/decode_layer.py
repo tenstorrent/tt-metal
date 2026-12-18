@@ -197,6 +197,16 @@ def carry_count(pos, groups, ring, limit):
     return n
 
 
+def l1_floor(dev, known_addr):
+    """Lowest allocated L1 address (the allocator is lockstep over cores). `known_addr` (an L1 buffer's address)
+    checks that the block table reports absolute addresses."""
+    view = ttnn.get_memory_view(dev, ttnn.BufferType.L1)
+    addrs = [int(b["address"]) for b in view.block_table if str(b.get("allocated")).lower() in ("true", "1")]
+    if known_addr not in addrs:
+        raise RuntimeError(f"L1 block table does not list {known_addr}: {sorted(addrs)[:8]}")
+    return min(addrs)
+
+
 def carry_tiles():
     """Tiles of the next layer's weights a layer's reader prefetches into the ring during its tail (0: off)."""
     return int(os.environ.get("GEMMA4_CARRY", "448"))
@@ -239,10 +249,17 @@ class DecodeLayerM:
         # Half-0 cores (bank workers) read on NOC0 and write on NOC1; half-1 cores (partners) the other way round:
         # partners reading on NOC0 share the bank worker's router (probe: 16 readers 357-371 GB/s), on NOC1 428-459.
         self.halves = [[c for o, c in enumerate(self.cores) if o % 2 == h] for h in (0, 1)]
-        # Weight ring: as many bfp8 tiles as fit between the static CBs and the persistent L1 buffers (floor 942080).
-        # Non-ring static CB bytes measured from the clash reports: 158144 at TH 4, 282560 at TH 16 (linear in TH).
-        auto = (942080 - 8192 - (116672 + 10368 * self.th)) // 1088 // 8 * 8
-        self.ring_tiles = ring_tiles or int(os.environ.get("GEMMA4_RING_TILES", str(auto)))
+        self.ring_fixed = ring_tiles or (
+            int(os.environ["GEMMA4_RING_TILES"]) if "GEMMA4_RING_TILES" in os.environ else 0
+        )
+        self.set_l1_floor(942080)
+
+    def set_l1_floor(self, floor):
+        """Weight ring: as many bfp8 tiles as fit between the static CBs and the lowest L1 buffer (`floor`, from
+        l1_floor() when the programs are built), 8 KB spare. Non-ring static CB bytes measured from the clash reports:
+        158144 at TH 4, 282560 at TH 16 (linear in TH)."""
+        auto = (floor - 8192 - (116672 + 10368 * self.th)) // 1088 // 8 * 8
+        self.ring_tiles = self.ring_fixed or auto
         # constant tiles in DRAM
         self.ones = ttnn.from_torch(torch.ones(32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
 

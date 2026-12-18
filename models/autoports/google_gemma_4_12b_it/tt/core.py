@@ -12,7 +12,7 @@ import torch
 
 import ttnn
 
-from .decode_layer import DecodeLayerM, MBuffers
+from .decode_layer import DecodeLayerM, MBuffers, l1_floor
 from .kv_layout import KVLayout, allocate_shared_kv
 from .weights import Gemma4Config, Gemma4Weights
 
@@ -177,6 +177,15 @@ class Gemma4Core:
 
     def _build(self, th, out):
         eng = self._engine(th)
+        if self.attn_mode != "dram" and self.attn_stage is None:
+            from .attn_stage import AttnStage
+
+            self.attn_stage = AttnStage(self.dev, self.cfg, self.w, self.bufs, self.layout, self.max_seq_len)
+        a_parts = {}
+        if self.attn_mode != "dram":
+            for i in range(self.n_layers):  # attention first: it may allocate L1 that bounds the weight ring
+                a_parts[i] = self.attn_stage.build(i, th, self.kv, self.inputs)
+        eng.set_l1_floor(l1_floor(self.dev, self.bufs.big.buffer_address()))
         progs = []
         carry = None
         for i in range(self.n_layers):
@@ -202,11 +211,7 @@ class Gemma4Core:
                     **kw,
                 )
             else:
-                if self.attn_stage is None:
-                    from .attn_stage import AttnStage
-
-                    self.attn_stage = AttnStage(self.dev, self.cfg, self.w, self.bufs, self.layout, self.max_seq_len)
-                a_kern, a_cbs, a_sems, qkv_table, units = self.attn_stage.build(i, th, self.kv, self.inputs)
+                a_kern, a_cbs, a_sems, qkv_table, units = a_parts[i]
                 kern, cbs, sems = eng.build(
                     L, i, self._wv(th, i), qkv_out=1, qkv_table=qkv_table, attn_units=units, **kw
                 )
