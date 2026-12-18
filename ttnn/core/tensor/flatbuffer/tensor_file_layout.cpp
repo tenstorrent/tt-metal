@@ -198,4 +198,16 @@ std::shared_ptr<void> map_tensor_file(int fd, size_t file_size, std::string_view
     return std::shared_ptr<void>(mapping, [file_size](void* addr) { munmap(addr, file_size); });
 }
 
+void check_tensor_header_size(uint64_t header_size, size_t file_size, std::string_view file_name) {
+    TT_FATAL(
+        sizeof(header_size) + header_size <= file_size,
+        "Tensor file \"{}\" is truncated or corrupt (header_size={}, file_size={})",
+        file_name,
+        header_size,
+        file_size);
+    TT_FATAL(
+        header_size < flatbuffers::Verifier::Options().max_size,
+        "Tensor header size is too large; this most likely indicates data corruption.");
+}
+
 }  // namespace ttnn

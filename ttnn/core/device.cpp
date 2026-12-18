@@ -9,6 +9,8 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 
+#include "ttnn/tensor/serialization.hpp"
+
 namespace ttnn {
 
 namespace device {
@@ -86,7 +88,11 @@ void enable_program_cache(MeshDevice& device) { device.enable_program_cache(); }
 
 void disable_and_clear_program_cache(MeshDevice& device) { device.disable_and_clear_program_cache(); }
 
-void close_device(MeshDevice& device) { device.close(); }
+void close_device(MeshDevice& device) {
+    // Staged tensor loads keep host buffers per device, which would otherwise outlive it.
+    release_load_staging(device);
+    device.close();
+}
 
 bool is_wormhole_or_blackhole(tt::ARCH arch) { return arch == tt::ARCH::WORMHOLE_B0 or arch == tt::ARCH::BLACKHOLE; }
 
