@@ -178,7 +178,8 @@ public:
     // Only the bank's free-tile seat accesses MC registers; the NoC1-endpoint-tile seat always reports {0, 0, 0}.
     std::array<uint32_t, num_mpfe_ports> mpfe_status() const;
 
-    // The seat's state, L1 heartbeat, MPFE status and slot words, and the control page's done_count, for error messages.
+    // The seat's state, L1 heartbeat, MPFE status and slot words, and the control page's done_count, for error
+    // messages.
     std::string describe_state() const;
 
     // Bench-branch: device-driven seat coordinates and L1 addresses (valid when attached with a device control page).
