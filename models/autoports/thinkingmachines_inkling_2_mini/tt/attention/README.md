@@ -121,3 +121,34 @@ Additional `--variants` terms for the CPU diagnostic include `kcache` and `vcach
 | Activation attribution | 0.35 | 0.34 | Nine independent branches shared one checkpoint stream. Elapsed time was 1114.86 s on a single CPU thread. |
 | Narrow WO correction | 0.12 | 0.03 | All 40 coverage cases passed, including inactive rows. Maximum relative context error was 0.003223. |
 | Wide WO correction | 0.12 | 0.04 | Ten dynamic wide cases matched the serial outputs exactly including both BF16 terms. Both trace replay checks passed. |
+| Grouped decode prologue, with WO correction | 0.15 | 0.09 | At position 32768, all B1 and B16 results matched. Local 41.93 and 153.84 µs. Global 134.10 and 1421.72 µs. |
+| Gate correction | 0.18 | 0.13 | Forty coverage cases passed on the full decode schedule. Ten wide checks were identical to serial prefill. Both replay checks passed. |
+| FP16-A source fidelity | 0.10 | 0.14 | The unmodified e5m10 diagnostic failed at the least significant fraction bit of the right operand. All subnormal identity cases produced zero. Normal random GEMM relative error was 0.00060 against FP32 products of FP16 inputs, versus 0.00237 after BF16 rounding. |
+
+### Optional scaled FP16-A attention
+
+Use `INKLING_FP16_KV=1` on decode and `fp16_kv=True` for fixed prefill. All programs sharing the cache must agree. This mode keeps the same opaque 16-bit K and V tensors, page counts and allocation sizes. The raw lagged history, gate, profile bank and relative-query computation stay BF16. Neither the profile GEMM nor its packed weights require changes. Both attention products use HiFi4 and FP32 destinations.
+
+On Blackhole, `data_format_derive.h` rejects mixed 5-bit and 8-bit exponent inputs. The 2.0 `reconfig_data_format_srca` and `reconfig_data_format_srcb` calls in `half.hpp` select FP16-A for both source registers before QK and PV. The fidelity masks in `tt_metal/tt-llk/tests/python_tests/helpers/golden_generators.py` show that SrcA consumes only nine explicit fraction bits, while SrcB consumes ten. Matmul loads K or V into SrcA. The RVV conversion therefore rounds K and V directly to nine bits, retaining all ten bits for Q and P. The `half_probe` command checks IEEE e5m10 identity behavior and is expected to report the SrcA difference. Run `half_probe --rounded-rhs` for the nine-bit right operand with the same assertions.
+
+Q, K and V use an exact factor of 512. Up to position 1048575, L2 clipping and the absolute query scale bound a Q component below 34 and a K component below 23. RMS normalization bounds a V component below 12. P is at most one and uses a factor of 16384. These values stay within normal half range except near zero. The converter maps magnitudes below 2⁻²³ for Q/K/V and 2⁻²⁸ for P to zero. Rescale QK in the score gain and PV in the final reciprocal. Causal zeros are unchanged. CPU probes reinterpret cached words as raw FP16-A before checking values.
+
+| Attempt | Estimated h | Actual h | Result |
+|---|---:|---:|---|
+| Combined CPU attribution | 0.35 | 0.33 | Eight independent variants over 579 tokens in 1197.8 seconds. FP32 control mean KL 1.89e−12 and top-1 100%. |
+| Half precision, rounded RHS | 0.20 | 0.17 | Exact normal identity including transposed RHS, subnormals flushed to zero. Random GEMM relative error reached 0.000345, exceeding the 0.0001 diagnostic threshold. |
+| Half precision on device | 0.20 | 0.12 | Forty decode coverage cases and ten serial vs wide cases passed. Mean and worst relative errors of the 38 active decode cases were 0.000970 and 0.001172 with scaled half, versus 0.002113 and 0.002904 for the matching BF16 branch. All 20 batch determinism checks passed. The repeated-prefix maximum-position test matched B1, B16 and wide prefill exactly. |
+
+With both low terms, the polynomial exponential, grouped prologue, team reduction, pipelined QK and dual K/V reads, the 32768-token local B1/B16 timings were 44.37/151.91 µs and global B1/B16 timings were 140.78/1434.30 µs. Starting at zero, 2048-token fixed dynamic prefill took 4861 µs local and 6240 µs global.
+
+The CPU combined sweep used `S+qo+ctrl+gate+raw+qrel+kv+prob` and `XA+qo+ctrl+gate2+raw+qrel+kv+prob`. The last three rows keep the same XA recipe and add a second BF16 term for the indicated cache tensors. These perturbations can change expert selections, so results from individual changes do not add linearly.
+
+| Perturbation | KL mean | KL p95 | Top-1 |
+|---|---:|---:|---:|
+| K alone | .009765 | .031407 | .97649 |
+| V alone | .010254 | .025759 | .97468 |
+| S | .022895 | .047232 | .96745 |
+| XA | .013903 | .030925 | .96745 |
+| XA plus K | .012629 | .028216 | .97107 |
+| XA plus V | .019045 | .038581 | .95479 |
+| XA plus K and V | .009164 | .032302 | .96745 |

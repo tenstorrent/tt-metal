@@ -13,6 +13,7 @@ python -m unittest "$ref.test_reference"
 python -m "$ref.goldens" "$snapshot" micro --layers
 python -m "$ref.goldens" "$snapshot" short --chat --layers
 python -m "$ref.goldens" "$snapshot" long --chat --prefill 32768
+python -m "$ref.goldens" "$snapshot" long131k --chat --prefill 131072
 python -m "$ref.metrics" long candidate_logits.pt --bucket-size 128
 ```
 
@@ -30,3 +31,27 @@ Compared the 32-token sequence with the eager text forward functions from the Tr
 |---|---:|---:|---|
 | CPU reader, model and first short reference | 1.0 | 0.11 | 100% top-1, KL 4.99e−13, but 559 logits exceeded the strict comparison tolerance. The first difference arose in SiTU evaluated on strided columns. |
 | Contiguous SiTU inputs and fresh comparison | 0.05 | 0.045 | Exact at every visit and every logit. Five unit tests passed. |
+
+## Teacher-forced runs
+
+These measurements come from the artifact manifests using eight CPU threads. The mask excludes predictions of tool messages. Scored rows include ordinary user and assistant content. Long prompts are followed by the same forced continuation.
+
+| Input | Total tokens | Saved logit rows | Scored | Elapsed seconds | Peak GiB |
+|---|---:|---:|---:|---:|---:|
+| Chat, layer snapshots | 579 | 579 | 553 | 98.18 | 4.87 |
+| 32768-token prefix | 33229 | 462 | 436 | 1210.69 | 14.57 |
+
+### Very long prompts
+
+Run the same FP32 reference with `--chunk 8192` to process attention residuals, controllers, convolution and projections in slices. The chunk length must be a positive multiple of 256 to preserve query tile boundaries. For a 524288-token prefill use the command below.
+
+```bash
+python -m "$ref.goldens" "$snapshot" long512k --chat --prefill 524288 --chunk 8192 --threads 8
+```
+
+Each physical-layer visit gets a fresh FP32 K/V cache and fresh convolution history. Queries use the absolute sequence position. Each softmax still includes the complete visible range and sink in a single FP32 operation. The score workspace covers one KV head and its query group. A 524288-token sequence uses 4 GiB of K/V and 1.5 GiB of score workspace in a global layer. The residual blocks, expert weights, routing and FFN intermediates add to this. Experts run once across the sequence so that the GEMM dimensions are unchanged. The chunked path saves final states and logits only.
+
+| Attempt | Estimated h | Actual h | Result |
+|---|---:|---:|---|
+| Chunked 579-token CPU chat, 256-row chunks | 0.20 | 0.17 | KL 6.99e−5 and 100% top-1 with expert batches split by chunk. The largest differences were in the last 67 rows. |
+| Full expert batches with chunked attention | 0.20 | 0.14 | KL mean 1.57e−12, p95 5.32e−12 and 100% top-1 against the original chat. Six CPU unit tests passed. |

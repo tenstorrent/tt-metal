@@ -64,3 +64,30 @@ class TestReference(unittest.TestCase):
         self.assertEqual(result["overall"]["top1"], 0.5)
         self.assertEqual(result["buckets"]["0-127"]["kl_mean"], 0.0)
         self.assertAlmostEqual(result["buckets"]["128-255"]["kl_mean"], 0.46211715726)
+
+    def test_chunk_boundary(self):
+        from .sequence import LayerCache
+
+        rng = torch.Generator().manual_seed(2)
+
+        def draw(*shape):
+            return torch.randn(*shape, generator=rng)
+
+        n = 19
+        q, k, v = draw(n, 6, 8), draw(n, 2, 8), draw(n, 2, 8)
+        rel, proj, sink = draw(n, 6, 3), draw(3, 7), draw(n, 6)
+        x, source = draw(n, 16), draw(n, 10)
+        taps = draw(16, 1, 4)
+        weights = {"static_w": draw(4, 16), "weight_proj": draw(8, 10)}
+        expected_conv = short_conv(x, taps)
+        expected_dyn = dynamic_conv(x, source, weights["static_w"], weights["weight_proj"])
+        for window in (None, 7):
+            expected = attention(q, k, v, rel, proj, sink, window, tile=4)
+            cache = LayerCache(n)
+            for start in range(0, n, 8):
+                sl = slice(start, start + 8)
+                cache.start = start
+                got = cache.attention(q[sl], k[sl], v[sl], rel[sl], proj, sink[sl], window, tile=4)
+                torch.testing.assert_close(got, expected[sl], rtol=1e-6, atol=1e-6)
+                torch.testing.assert_close(cache.short_conv(x[sl], taps), expected_conv[sl])
+                torch.testing.assert_close(cache.project(x[sl], source[sl], weights, "", False), expected_dyn[sl])

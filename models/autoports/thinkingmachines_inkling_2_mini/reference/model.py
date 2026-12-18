@@ -4,7 +4,7 @@
 
 """FP32 CPU adaptation of Transformers' modeling_inkling2_loop.py.
 
-Single unpadded sequence, original checkpoint names, no cache or vision model.
+Single unpadded text sequence with original checkpoint names and optional CPU chunking.
 Attention tiles the query dimension so the long-text run fits host memory.
 Positions are zero-based and the row at position p predicts token p + 1.
 """
@@ -96,7 +96,7 @@ def attention(q, k, v, rel, proj, sink, window, tile=256):
     return output
 
 
-def self_attention(inputs, w, cfg, local, save):
+def self_attention(inputs, w, cfg, local, save, cache=None):
     query, key, value = inputs
     heads = cfg.swa_num_attention_heads if local else cfg.num_attention_heads
     dim = cfg.swa_head_dim if local else cfg.head_dim
@@ -107,14 +107,17 @@ def self_attention(inputs, w, cfg, local, save):
     rel = F.linear(query, w["attn.wr_du.weight"]).view(-1, heads, cfg.d_rel)
     rel = clip(rel * w["attn.rel_l2_clip.scale"], cfg.rel_l2_clip_threshold)
     if not local:
-        position = torch.arange(1, len(q) + 1, dtype=torch.float32)
+        first = 1 if cache is None else cache.start + 1
+        position = torch.arange(first, first + len(q), dtype=torch.float32)
         tau = 1 + cfg.log_scaling_alpha * (position / cfg.log_scaling_n_floor).clamp_min(1).log()
         q, rel = q * tau[:, None, None], rel * tau[:, None, None]
 
     def project(x, kind):
         states = F.linear(x, w[f"attn.w{kind}_dv.weight"])
         prefix = f"attn.{kind}_sconv."
-        if local:
+        if cache is not None:
+            y = cache.project(states, x, w, prefix, local)
+        elif local:
             y = short_conv(states, w[prefix + "weight"])
         else:
             y = dynamic_conv(states, x, w[prefix + "static_w"], w[prefix + "weight_proj"])
@@ -127,7 +130,8 @@ def self_attention(inputs, w, cfg, local, save):
     v = rms(project(value, "v"), cfg.rms_norm_eps)
     sink = F.linear(query, w["attn.attn_sink_proj.weight"])
     gate = F.linear(query, w["attn.gate_attn.weight"]).sigmoid()
-    context = attention(q, k, v, rel, w["attn.rel_logits_proj.proj"], sink, cfg.sliding_window_size if local else None)
+    attend = attention if cache is None else cache.attention
+    context = attend(q, k, v, rel, w["attn.rel_logits_proj.proj"], sink, cfg.sliding_window_size if local else None)
     if save is not None:
         save.update(
             q_input=query, k_input=key, v_input=value, q=q, k=k, v=v, rel=rel, sink=sink, gate=gate, context=context
@@ -178,7 +182,7 @@ class Reference:
         kv = checkpoint.tensor("middle_cycle_cross_pass_kv_queries").unflatten(0, (-1, 2))
         self.message_queries = torch.cat((qm[:, :1], kv, qm[:, 1:]), dim=1)
 
-    def layer(self, index, w, x, blocks, messages=None, save=None):
+    def prepare_layer(self, index, w, x, blocks, messages=None, save=None, cache=None):
         cfg = self.cfg
         local = index in cfg.local_layer_ids
         eps = cfg.rms_norm_eps
@@ -202,8 +206,9 @@ class Reference:
             rms(y, eps, w["attn_norm.weight" if local else f"{kind}_input_norm.weight"])
             for y, kind in zip(inputs, "qkv")
         ]
-        attn = self_attention(normalized, w, cfg, local, save)
-        residual = short_conv(attn, w["attn_sconv.weight"])
+        attn = self_attention(normalized, w, cfg, local, save, cache)
+        convolve = short_conv if cache is None else cache.short_conv
+        residual = convolve(attn, w["attn_sconv.weight"])
         if save is not None:
             save.update(attn_conv=residual)
         if index % cfg.n_layers_per_attn_res_block == 0:
@@ -213,11 +218,17 @@ class Reference:
         read = read_blocks((*blocks, residual), self.ckpt.tensor(f"attn_res.mlp_queries.{index}"))[:, 0]
         if messages is not None:
             read = controller(read, messages[:, 3], w, "mlp", eps)
-        experts = moe(rms(read, eps, w["mlp_norm.weight"]), w, cfg, save)
+        if save is not None:
+            save.update(attn=attn, residual=residual)
+        return rms(read, eps, w["mlp_norm.weight"]), residual, blocks
+
+    def layer(self, index, w, x, blocks, messages=None, save=None):
+        hidden, residual, blocks = self.prepare_layer(index, w, x, blocks, messages, save)
+        experts = moe(hidden, w, self.cfg, save)
         post = short_conv(experts, w["mlp_sconv.weight"])
         output = residual + post
         if save is not None:
-            save.update(attn=attn, mlp_conv=post, residual=residual, output=output)
+            save.update(mlp_conv=post, output=output)
         return output, blocks
 
     def visits(self):
@@ -227,10 +238,16 @@ class Reference:
         yield from ((i, 0) for i in range(self.loop.core_end, self.cfg.num_hidden_layers))
 
     @torch.inference_mode()
-    def forward(self, ids, positions, *, save_layer=None, progress=None):
+    def forward(self, ids, positions, *, save_layer=None, progress=None, chunk=None, chunk_progress=None):
         cfg = self.cfg
         embedding = self.ckpt.raw("embed.weight")[ids].float()
         x = rms(embedding, cfg.rms_norm_eps, self.ckpt.tensor("embed_norm.weight"))
+        del embedding
+        if chunk is not None:
+            from .sequence import chunked_layer
+
+            if chunk <= 0 or chunk % 256 or save_layer is not None:
+                raise ValueError("Chunked mode expects a positive multiple of 256 and no layer dumps")
         blocks = ()
         previous = None
         for visit, (index, p) in enumerate(self.visits()):
@@ -240,13 +257,16 @@ class Reference:
                 else:
                     previous = (*blocks[len(pre_loop[1]) + 1 :], x)
                     x, blocks = pre_loop
-            messages = None
-            if p:
-                messages = read_blocks(previous, self.message_queries[index - self.loop.core_start])
-            save = {} if save_layer else None
-            x, blocks = self.layer(index, self.ckpt.layer(index), x, blocks, messages, save)
-            if save_layer:
-                save_layer(visit, index, p, save)
+            if chunk is not None:
+                x, blocks = chunked_layer(self, index, x, blocks, previous if p else None, chunk, chunk_progress)
+            else:
+                messages = None
+                if p:
+                    messages = read_blocks(previous, self.message_queries[index - self.loop.core_start])
+                save = {} if save_layer else None
+                x, blocks = self.layer(index, self.ckpt.layer(index), x, blocks, messages, save)
+                if save_layer:
+                    save_layer(visit, index, p, save)
             if progress:
                 progress(visit, index, p)
         states = tuple(t[positions] for t in (*blocks, x))

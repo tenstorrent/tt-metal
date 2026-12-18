@@ -17,7 +17,7 @@ from .model import Reference
 from .weights import Checkpoint
 
 
-def run(snapshot, dest, ids, positions, layers):
+def run(snapshot, dest, ids, positions, layers, chunk=None):
     start = time.monotonic()
     reference = Reference(Checkpoint(snapshot))
     dest.mkdir(parents=True, exist_ok=False)
@@ -31,12 +31,27 @@ def run(snapshot, dest, ids, positions, layers):
             f"{visit=:02d} {index=:02d} {p=} elapsed={time.monotonic()-start:.2f}s peak={rss/2**20:.2f} GiB", flush=True
         )
 
+    def chunk_progress(index, rows, length):
+        if rows % 65536 == 0 and rows < length:
+            rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            print(
+                f"{index=:02d} rows={rows}/{length} elapsed={time.monotonic()-start:.2f}s peak={rss/2**20:.2f} GiB",
+                flush=True,
+            )
+
     torch.save(ids, dest / "ids.pt")
     torch.save(positions, dest / "positions.pt")
     tokenizer = Tokenizer.from_file(str(snapshot / "tokenizer.json"))
     mask = torch.tensor(score_mask(ids.tolist(), tokenizer))[positions]
     torch.save(mask, dest / "mask.pt")
-    hidden, logits = reference.forward(ids, positions, save_layer=save_layer if layers else None, progress=progress)
+    hidden, logits = reference.forward(
+        ids,
+        positions,
+        save_layer=save_layer if layers else None,
+        progress=progress,
+        chunk=chunk,
+        chunk_progress=chunk_progress,
+    )
     if not torch.isfinite(logits).all():
         raise FloatingPointError("Nonfinite CPU logits")
     torch.save(hidden, dest / "hidden.pt")
@@ -51,6 +66,7 @@ def run(snapshot, dest, ids, positions, layers):
         scored=mask.sum().item(),
         visits=list(reference.visits()),
         saved_layers=layers,
+        chunk=chunk,
         threads=torch.get_num_threads(),
         mean_nll=nll,
         elapsed_s=time.monotonic() - start,
@@ -69,6 +85,7 @@ def main():
     group.add_argument("--ids", type=Path, help="JSON array of unpadded input token IDs")
     parser.add_argument("--layers", action="store_true")
     parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--chunk", type=int, help="Rows per CPU layer chunk, a multiple of 256")
     parser.add_argument("--start", type=int, help="First logit position, default prefill - 1 or 0")
     parser.add_argument("--prefill", type=int, default=0, help="Length of prior context to insert with --chat")
     args = parser.parse_args()
@@ -88,7 +105,7 @@ def main():
     ids = torch.tensor(ids, dtype=torch.long)
     if ids.ndim != 1 or not 0 <= args.start < len(ids):
         parser.error("Expected a nonempty 1-D sequence with start inside it")
-    run(args.snapshot, args.dest, ids, torch.arange(args.start, len(ids)), args.layers)
+    run(args.snapshot, args.dest, ids, torch.arange(args.start, len(ids)), args.layers, args.chunk)
 
 
 if __name__ == "__main__":
