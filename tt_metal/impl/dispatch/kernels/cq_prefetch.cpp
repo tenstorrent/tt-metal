@@ -151,7 +151,7 @@ static_assert(sizeof(prefetch_q_entry_type) == 4, "Cached fetch queue entries ca
 static_assert(
     prefetch_q_base % L2_CACHE_LINE_SIZE == 0 && prefetch_q_size % L2_CACHE_LINE_SIZE == 0 &&
         cmddat_q_base % L2_CACHE_LINE_SIZE == 0 && cmddat_q_base >= prefetch_q_end,
-    "Fetch queue lines are invalidated without writeback, so they must not hold anything else");
+    "Fetch queue lines are invalidated to pick up host writes, so they must not hold anything else");
 // Phase the current lap's entries carry. Slots still holding the previous lap's phase are not ready yet.
 static uint32_t prefetch_q_expected_phase = 1U;
 #endif

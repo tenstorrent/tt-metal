@@ -165,9 +165,9 @@ conv3d shrink: T/H/W reduced to the smallest volume keeping >=2 output positions
   - padding_mode zeros/replicate;
   - padded input (`input_pad_h/w`);
   - fused interior copy (`padded_output` → `np_fused_scatter_writer`, :103-163);
-  - the line class (1 / 2 / ≥3) of the H and W exchange axes. First/last device flags are runtime arguments, but only a line of 3 or more has a middle device that sends both ways (per the `ccl.md` convention).
+  - the line class (1 / ≥2) of the H and W exchange axes. First/last device flags are runtime arguments (`neighbor_pad_halo_program_factory.cpp:486-506`), so a line of 2 runs the same kernels as a longer line; a middle device only combines both send directions (and places a mux on both direction cores, :386-392), which 2 devices already exercise one each.
   - The H/W mux writers depend on worker counts (:1001, :1043), so they are not modelled.
-  - **Minimum mesh:** each mesh axis > 2 → 3, == 2 → 2. Galaxy/sc1 `[4,8]` → `[3,3]`, QB2 `[2,2]` → `[2,2]`. `num_links` is capped at 2.
+  - **Minimum mesh:** each mesh axis > 1 → 2. Galaxy/sc1 `[4,8]` → `[2,2]`, QB2 `[2,2]` → `[2,2]`. `num_links` is capped at 2.
 - **halo_scatter**: single-device local scatter (`HaloScatterProgramFactory`, `halo_scatter_writer.cpp`). Its only code-path property is `border_only` (no interior reads, :55-80). It shrinks to mesh `[1,1]`.
 
 All tier-1 records of both ops are unresolved (`expr`), so shrink only rewrites the mesh.

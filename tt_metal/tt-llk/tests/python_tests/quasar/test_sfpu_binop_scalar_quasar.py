@@ -202,6 +202,7 @@ def _run_sfpu_binop_scalar_quasar(
         "test_name": _CPP_SOURCE,
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             SFPU_BINOP_MODE(mathop),
             SFPU_UNARY_SCALAR(value_bits),
             APPROX_MODE(_APPROX_MODE),
@@ -216,7 +217,6 @@ def _run_sfpu_binop_scalar_quasar(
             NUM_FACES(MAX_NUM_FACES),
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,

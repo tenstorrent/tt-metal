@@ -236,6 +236,13 @@ TensorPrefetcherTensorLayout compute_tensor_layout_krow_major(
     const auto* ref_buffer = t.mesh_buffer().get_reference_buffer();
     const auto shard_shape = ref_buffer->shard_spec().shape();
     const uint32_t tile_bytes = tt::tile_size(datatype_to_dataformat_converter(t.dtype()));
+    const uint32_t dram_tile_stride = static_cast<uint32_t>(ref_buffer->aligned_page_size());
+    TT_FATAL(
+        dram_tile_stride == tile_bytes,
+        "Tensor prefetcher (K-row-major): DRAM-padded tiles (aligned_page_size {} B != tile_size {} B, e.g. MX "
+        "formats) require receiver-contiguous NdShardSpec weights on a dispatch-engine prefetcher.",
+        dram_tile_stride,
+        tile_bytes);
     TT_FATAL(
         shard_shape[0] % tt::constants::TILE_HEIGHT == 0 && shard_shape[1] % tt::constants::TILE_WIDTH == 0,
         "Tensor prefetcher requires tile-aligned shards; got shard_shape=({}, {}), tile=({}, {})",
@@ -382,10 +389,18 @@ TensorPrefetcherTensorLayout compute_tensor_layout_recv_contig(
         n_per_recv);
 
     const uint32_t tile_bytes = tt::tile_size(datatype_to_dataformat_converter(t.dtype()));
+    const uint32_t dram_tile_stride =
+        static_cast<uint32_t>(t.mesh_buffer().get_reference_buffer()->aligned_page_size());
+    TT_FATAL(
+        dram_tile_stride >= tile_bytes,
+        "Receiver-contiguous Tensor prefetcher: DRAM aligned_page_size ({} B) < tile_size ({} B)",
+        dram_tile_stride,
+        tile_bytes);
+    const bool dram_tiles_padded = dram_tile_stride != tile_bytes;
     TT_FATAL(block_count > 0, "Tensor prefetcher block_count must be > 0");
     // K must divide evenly into block_count K-blocks. A ceil here would make the kernel push
     // block_count * ceil(K_tiles/block_count) K-rows per receiver — more than the slab
-    // (recv_stride = K_tiles * n_per_recv * tile_bytes) holds — so the last block over-reads
+    // (recv_stride = K_tiles * n_per_recv * dram_tile_stride) holds — so the last block over-reads
     // into the next receiver's slab (or past the buffer for the last slab). For a matmul-fed
     // weight, compute block_count via tensor_prefetcher_block_count_for_matmul_1d(), which
     // also pins block_count == ring_size.
@@ -397,6 +412,7 @@ TensorPrefetcherTensorLayout compute_tensor_layout_recv_contig(
         block_count,
         k_tiles_raw % block_count);
     const uint32_t k_block_w_tiles = k_tiles_raw / block_count;
+    const uint32_t tiles_per_block = k_block_w_tiles * n_per_recv;
 
     const uint32_t noc_max_burst = MetalContext::instance(context_id).hal().get_noc_max_burst_size_bytes();
     const auto [coalesced_page_size, coalesced_num_pages] = pick_page_size(noc_max_burst, n_per_recv, tile_bytes);
@@ -406,8 +422,9 @@ TensorPrefetcherTensorLayout compute_tensor_layout_recv_contig(
         coalesced_page_size,
         noc_max_burst);
 
-    const uint32_t bytes_per_recv_per_block = k_block_w_tiles * n_per_recv * tile_bytes;
-    const uint32_t group_bytes = k_tiles_raw * n_per_recv * tile_bytes;
+    const uint32_t bytes_per_recv_per_block = tiles_per_block * tile_bytes;
+    const uint32_t dram_block_stride = tiles_per_block * dram_tile_stride;
+    const uint32_t group_bytes = k_tiles_raw * n_per_recv * dram_tile_stride;
     const uint32_t recv_stride_bytes = num_groups * group_bytes;
 
     // Fit ladder. Rung 1: full block fits in one stage-third (the kernel uses
@@ -464,11 +481,16 @@ TensorPrefetcherTensorLayout compute_tensor_layout_recv_contig(
     g.num_sub = num_sub;
     g.M = 1;  // unused in recv-contig (no N-chunking)
     g.rows_per_sub = rows_per_sub;
-    g.coalesced_page_size = coalesced_page_size;
-    g.coalesced_num_pages = coalesced_num_pages;
+    // When DRAM pages carry per-tile alignment padding (e.g. Quasar MX formats: 544 B MXFP4 tile at
+    // 576 B DRAM stride, 1056 B MXFP8 tile at 1088 B DRAM stride), block_stride_bytes > page_bytes_per_recv
+    // signals the dispatch-engine reader (tensor_prefetcher_reader.cpp) to unpack one tile at a time from
+    // DRAM stride (sub_stride_bytes) into tightly packed L1 tiles (coalesced_page_size, coalesced_num_pages
+    // tiles per block). Non-padded formats keep coalesced_* and sub_stride_bytes unchanged.
+    g.coalesced_page_size = dram_tiles_padded ? tile_bytes : coalesced_page_size;
+    g.coalesced_num_pages = dram_tiles_padded ? tiles_per_block : coalesced_num_pages;
     g.sub_chunk_bytes = sub_chunk_bytes;
-    g.sub_stride_bytes = rows_per_sub * n_per_recv * tile_bytes;
-    g.block_stride_bytes = k_block_w_tiles * n_per_recv * tile_bytes;  // within-slab K-block stride
+    g.sub_stride_bytes = dram_tiles_padded ? dram_tile_stride : rows_per_sub * n_per_recv * tile_bytes;
+    g.block_stride_bytes = dram_block_stride;  // within-slab K-block DRAM stride
     g.page_bytes_per_recv = page_bytes_per_recv;
     g.layout_mode = static_cast<uint32_t>(LayoutMode::ReceiverContiguous);
     g.target_per_visit_pages = target_per_visit_pages;
@@ -1279,6 +1301,14 @@ std::vector<std::vector<std::vector<uint8_t>>> TensorPrefetcherManager::serializ
         // rotation participates in dedup (slot_equal), so tensors that differ only in rotation get
         // distinct slots.
         layout.streaming = streaming ? 1u : 0u;
+        TT_FATAL(
+            layout.layout_mode != static_cast<uint32_t>(LayoutMode::ReceiverContiguous) ||
+                layout.block_stride_bytes == layout.page_bytes_per_recv || on_dispatch_engine(),
+            "Tensor prefetcher: DRAM-padded tiles (block_stride {} B != payload {} B, e.g. MX formats) for input "
+            "tensor {} are only supported on dispatch-engine prefetcher readers.",
+            layout.block_stride_bytes,
+            layout.page_bytes_per_recv,
+            tensor_idx);
         // One read of a K-row-major bank shard feeds every receiver of that bank, so its sender has to
         // own them all, and every bank's shard is sliced by the same receiver count.
         TT_FATAL(
@@ -1659,8 +1689,89 @@ void TensorPrefetcherManager::capture(
         "AddTensorPrefetcherRequest: the builder holds requests from a Tensor prefetcher that "
         "has since been stopped. Call clear() on the builder after StopTensorPrefetcher.");
     std::vector<std::shared_ptr<const Request>> requests = build_requests(target, device_subset, tensors);
+    CapturedRequests::Group group{
+        .mapping = target.mapping,
+        .recv_index_base_per_sender = target.recv_index_base_per_sender,
+        .first_request = captured.requests.size(),
+        .num_requests = requests.size()};
+    for (const experimental::PrefetcherPipe& pipe : prefetcher_pipes) {
+        group.pipes.push_back(pipe.impl().identity());
+    }
     captured.run_id = run_id_;
     captured.requests.insert(captured.requests.end(), requests.begin(), requests.end());
+    captured.groups.push_back(std::move(group));
+}
+
+TensorPrefetcherManager::CapturedRequests TensorPrefetcherManager::retarget_captured(
+    const CapturedRequests& captured,
+    const std::map<experimental::PrefetcherPipeIdentity, const experimental::PrefetcherPipe*>& replacements) {
+    struct Retarget {
+        size_t group;
+        std::vector<std::reference_wrapper<const experimental::PrefetcherPipe>> pipes;
+        RequestTarget target;
+    };
+    std::vector<Retarget> retargets;
+    for (size_t g = 0; g < captured.groups.size(); ++g) {
+        const auto& group = captured.groups[g];
+        Retarget retarget{.group = g};
+        for (const auto identity : group.pipes) {
+            const auto it = replacements.find(identity);
+            if (it == replacements.end()) {
+                continue;
+            }
+            TT_FATAL(
+                it->second != nullptr,
+                "A PrefetcherPipe of a recorded Tensor prefetcher request is replaced by two different pipes in one "
+                "update_args() call");
+            retarget.pipes.emplace_back(*it->second);
+        }
+        if (retarget.pipes.empty()) {
+            continue;
+        }
+        TT_FATAL(
+            retarget.pipes.size() == group.pipes.size(),
+            "A recorded Tensor prefetcher request uses {} PrefetcherPipes, but update_args() replaces only {} of them. "
+            "Replace all of them in one call.",
+            group.pipes.size(),
+            retarget.pipes.size());
+        retarget.target = target_for(retarget.pipes);
+        TT_FATAL(
+            retarget.target.mapping == group.mapping &&
+                retarget.target.recv_index_base_per_sender == group.recv_index_base_per_sender,
+            "The pipes that replace those of a recorded Tensor prefetcher request must have the same senders, "
+            "receivers and slab bases, in the same order");
+        retargets.push_back(std::move(retarget));
+    }
+
+    CapturedRequests retargeted = captured;
+    if (retargets.empty()) {
+        return retargeted;
+    }
+    auto lock = lock_api_function_();
+    TT_FATAL(
+        active_ && captured.run_id == run_id_,
+        "This command list records Tensor prefetcher requests, but the Tensor prefetcher they were recorded for "
+        "is no longer running. Rebuild the command list after StartTensorPrefetcher.");
+    for (const auto& [g, pipes, target] : retargets) {
+        auto& group = retargeted.groups[g];
+        for (size_t r = group.first_request; r < group.first_request + group.num_requests; ++r) {
+            auto request = std::make_shared<Request>(*captured.requests[r]);
+            for (size_t s = 0; s < request->sender_pages.size(); ++s) {
+                auto* header = reinterpret_cast<TensorPrefetcherRequestHeader*>(request->sender_pages[s].data());
+                header->prefetch.target_config_page_addr = target.config_page_addr_per_sender[s];
+            }
+            retargeted.requests[r] = std::move(request);
+        }
+        const std::vector<uint32_t> sender_indices = sender_indices_for_target(target);
+        for (size_t s = 0; s < sender_indices.size(); ++s) {
+            record_drain_target(
+                sender_indices[s], target.config_page_addr_per_sender[s], target.config_page_alloc_per_sender[s]);
+        }
+        for (size_t p = 0; p < pipes.size(); ++p) {
+            group.pipes[p] = pipes[p].get().impl().identity();
+        }
+    }
+    return retargeted;
 }
 
 void TensorPrefetcherManager::replay_captured_nolock(const CapturedRequests& captured) {

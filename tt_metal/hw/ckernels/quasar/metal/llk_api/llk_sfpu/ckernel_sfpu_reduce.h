@@ -101,8 +101,13 @@ constexpr bool is_supported_reduce_format(DataFormat format) {
  * @tparam SRC: LREG holding the incoming value; clobbered
  * @note MAX/MIN end in an SFPNOP: SFPSWAP takes 2 cycles and the next instruction must not read
  *       its result (SFPSWAP -> SFPSTORE auto-stall bug).
- * @note Floating-point MAX/MIN follows SFPSWAP's total order, so +NaN can win MAX and -NaN can
- *       win MIN. This differs from the NaN propagation of IEEE-style max/min helpers.
+ * @note Floating-point MAX/MIN uses SFPSWAP's fp32 compare, which never swaps when either operand
+ *       is NaN (see ckernel_sfpu_topk.h), so DST keeps its value: a NaN already in DST wins, and a
+ *       NaN arriving in SRC is dropped. A reduce therefore returns NaN only when the NaN is the
+ *       fold's first operand (row 0 for REDUCE_COL, column 0 for REDUCE_ROW). A NaN elsewhere still
+ *       discards the values folded into it while it was DST, so MAX/MIN can miss the true extreme.
+ *       This is neither IEEE propagation nor the Wormhole/Blackhole total order. Observed on the
+ *       Quasar simulator and on ZeBu; silicon confirmation is pending (#69552).
  */
 template <PoolType POOL_TYPE, bool IS_INT, std::uint32_t DST, std::uint32_t SRC>
 inline void reduce_combine() {
@@ -423,8 +428,10 @@ inline void reduce_col_tile() {
  *
  * Each of the 8 columns holds a partial total, but the columns are independent lanes and
  * SFPSHFT2's rotate is the only way to move a value between them. So: rotate a copy by 4 and fold,
- * then by 2, then by 1. After three stages every column holds the total of all eight, so the store
- * that follows is correct whichever lane the packer reads.
+ * then by 2, then by 1. After three stages every column has folded in all eight partials, and
+ * column 0 (lane 0) is the one the row result is read from. The lanes need not agree: a
+ * floating-point MAX/MIN keeps a NaN that is already in DST (see reduce_combine), so a lane whose
+ * partial is NaN keeps it while lane 0 can end finite. Only lane 0 carries the result.
  *
  * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN>
  * @tparam IS_INT: Whether operands are integers

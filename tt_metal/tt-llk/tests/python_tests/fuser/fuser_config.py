@@ -223,6 +223,10 @@ class FuserConfig(TestConfig):
         if self.BUILD_MODE == BuildMode.PRODUCE:
             return
 
+        # Once per case: the isolated runs that follow keep what L1_TO_L1 wrote and packed.
+        if run_type == PerfRunType.L1_TO_L1:
+            self.operand_registry.write_inputs_to_l1(self.TENSIX_LOCATION)
+
         logger.info("Running perf test for run type: {}", run_type.name)
         runs = []
         for run_index in range(run_count):

@@ -26,7 +26,10 @@ namespace ckernel {
  * at the very top of the kernel - by compute_kernel_hw_startup(icb, ocb), which performs the one-time
  * hardware configuration. copy_init() then reconfigures the unpacker/math pipeline for the copy op and
  * is the function to call before copy_tile() (including when switching to copy from another op). It
- * does not reconfigure the unpacker data types. Eltwise-unary / SFPU kernels use this same init:
+ * does not reconfigure the unpacker data types, with one exception on Quasar: in a kernel that unpacks
+ * to a 32-bit DEST, a copy through SrcA sets unpacker 1 to the copied operand's format, because the
+ * 32-bit DEST datacopy retags SrcB through unpacker 1. The next init that unpacks an operand into
+ * SrcB sets unpacker 1 back. Eltwise-unary / SFPU kernels use this same init:
  * compute_kernel_hw_startup(icb, ocb) once, then copy_init(icb).
  *
  * Numerics: the copy preserves bf16 -0.0 and denormal inputs (it keeps the Src zero-substitution flag

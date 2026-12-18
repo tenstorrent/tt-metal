@@ -21,6 +21,11 @@ struct FFTParams {
     // alongside the tensors because tensor_args is walked by the reflection
     // visitor, which only handles tensor-like leaves.
     bool input_imag_provided = false;
+    // Route into the single-pass-large Stockham factory (Phase 3+).  When
+    // set, N > 1024 is permitted (up to 8192 on WH) and the dispatcher
+    // picks SinglePassLargeStockhamFactory.  Default false preserves all
+    // existing behaviour.
+    bool large_single_pass = false;
 };
 
 // Tensor inputs to the device op. The public optional imaginary input is

@@ -26,7 +26,7 @@ CASES = [
         "op": "ttnn.experimental.neighbor_pad_halo",
         "models": ["ltx-2.3"],
         "phase": "unit_vae_encode",
-        "mesh": {"shape": [3, 3], "skus": ["bh_sc1", "bh_sc1_high_power"]},
+        "mesh": {"shape": [2, 2], "skus": ["bh_sc1", "bh_sc1_high_power"]},
         "multi_device": True,
         "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 2, "dim": 2, "ring_size": 4},
         "args": [
@@ -73,15 +73,15 @@ CASES = [
             "fused interior copy into padded_output | mesh normalized from [4, 8] (axis 0) | "
             "shrink: shrunk (key preserved)"
         ),
-        "id": "00_1x3x8x8x64_bf16_i-dram_mesh3x3_c0fe29",
+        "id": "00_1x3x8x8x64_bf16_i-dram_mesh2x2_3b58dc",
         "kernel_key": [
             "NpHaloProgramFactory",
             ["NpHaloProgramFactory"],
             ["padding_mode", "zeros"],
             ["padded_input", False],
             ["fused_interior_copy", True],
-            ["h_line", "line3+"],
-            ["w_line", "line3+"],
+            ["h_line", "line2+"],
+            ["w_line", "line2+"],
         ],
         "covers": {
             "models": ["ltx-2.3"],
@@ -98,7 +98,7 @@ CASES = [
         "op": "ttnn.experimental.neighbor_pad_halo",
         "models": ["ltx-2.3"],
         "phase": "unit_vae_encode",
-        "mesh": {"shape": [3, 3], "skus": ["bh_sc1", "bh_sc1_high_power"]},
+        "mesh": {"shape": [2, 2], "skus": ["bh_sc1", "bh_sc1_high_power"]},
         "multi_device": True,
         "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 2, "dim": 2, "ring_size": 4},
         "args": [
@@ -138,15 +138,15 @@ CASES = [
             "border-only (input already padded) | mesh normalized from [4, 8] (axis 0) | shri"
             "nk: shrunk (key preserved)"
         ),
-        "id": "01_1x3x6x6x256_bf16_i-dram_mesh3x3_7632a1",
+        "id": "01_1x3x6x6x256_bf16_i-dram_mesh2x2_abb578",
         "kernel_key": [
             "NpHaloProgramFactory",
             ["NpHaloProgramFactory"],
             ["padding_mode", "zeros"],
             ["padded_input", True],
             ["fused_interior_copy", False],
-            ["h_line", "line3+"],
-            ["w_line", "line3+"],
+            ["h_line", "line2+"],
+            ["w_line", "line2+"],
         ],
         "covers": {
             "models": ["ltx-2.3"],
