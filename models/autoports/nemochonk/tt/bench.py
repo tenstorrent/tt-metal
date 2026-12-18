@@ -13,6 +13,7 @@ import ttnn
 
 from ..floors import BANDWIDTH, decode
 from ..reference.fp32 import Checkpoint, snapshot_path
+from ..reference.value_columns import reduced_columns
 from ..serving.sampler.reference import VOCAB, pack
 from .dense import flat, ring
 from .dispatch import UNRESERVED, ring_option, worker_l1_size
@@ -41,6 +42,12 @@ def run(mesh, args):
     for kind, layer in zip(model.pattern, model.layers):
         if kind == "M":
             layer.stage.compact = args.compact
+    bfp8_gdp_columns = sum(
+        reduced_columns(layer.protect_v)
+        for kind, layer in zip(model.pattern, model.layers)
+        if kind == "M" and layer.bfp8
+    )
+    bfp8_vocab = 8 * 32 * sum(s.columns for s in model.head.stripes if s.bfp8)
     mem = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
     print(
         "free per bank after weights",
@@ -150,7 +157,14 @@ def run(mesh, args):
                     batch == 16 and 4096 <= capacity <= 262144
                 )
                 shards = 4 if partitioned else 1
-                parts = decode(routes, context, cache_bytes=17 / 16 if compressed else 2, index_shards=shards)
+                parts = decode(
+                    routes,
+                    context,
+                    cache_bytes=17 / 16 if compressed else 2,
+                    index_shards=shards,
+                    bfp8_gdp_columns=bfp8_gdp_columns,
+                    bfp8_vocab=bfp8_vocab,
+                )
                 floor = sum(parts.values()) * 1000 / BANDWIDTH
                 print(
                     f"{name} B{batch} {context} floor={floor:.4f}ms step={timing:.4f}ms utilization={floor/timing:.3%} end={end.tolist()} samples={series}"

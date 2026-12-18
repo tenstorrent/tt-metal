@@ -47,13 +47,17 @@ def reference_routes(directory, batch):
     return torch.stack(layers, 1)
 
 
-def decode(routes, context, expert_bytes=17 / 16, cache_bytes=2, *, index_shards=1):
+def decode(routes, context, expert_bytes=17 / 16, cache_bytes=2, *, index_shards=1, bfp8_gdp_columns=0, bfp8_vocab=0):
     steps, layers, batch, k = routes.shape
     assert steps > 0 and layers == MOE and k == 10
     assert routes.min() >= 0 and routes.max() < 512
     ids = routes.flatten(2).sort(-1).values
     hits = 1 + (ids[:, :, 1:] != ids[:, :, :-1]).sum(-1)
     parts = {name: 2 * n for name, n in PROJECTIONS.items()}
+    assert 0 <= bfp8_gdp_columns * H <= PROJECTIONS["GDP input"]
+    assert 0 <= bfp8_vocab * H <= PROJECTIONS["LM head"]
+    parts["GDP input"] -= bfp8_gdp_columns * H * (2 - 17 / 16)
+    parts["LM head"] -= bfp8_vocab * H * (2 - 17 / 16)
     parts["routed FFN"] = hits.sum(1).double().mean().item() * EXPERT * expert_bytes
     parts["GDP state"] = GDP * batch * 6 * (128 * 64 * 4 + 3 * 704 * 2)
     parts["GDP conv and norm"] = GDP * 6 * (704 * 4 + 64 + 2) * 2

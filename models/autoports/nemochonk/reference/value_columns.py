@@ -15,3 +15,8 @@ def value_slots():
 
 
 VALUE_SLOTS = value_slots()
+
+
+def reduced_columns(protect_v):
+    """Useful columns at BFP8_B precision, excluding the 12 zero channels per head."""
+    return sum(i % 784 < 772 and (not protect_v or VALUE_SLOTS[i // 640] != i // 160 % 4) for i in range(6 * 784))

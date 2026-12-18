@@ -1,4 +1,4 @@
-Current item: Overlap expert tile exchange with the next group and measure projections | Started 2026-12-18T04:10:52Z | Next: API classifications, 2048-row integration and SWE | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Account for mixed precision and test protected GDP and head accuracy | Started 2026-12-18T04:14:35Z | Next: API results and SWE smoke | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -273,3 +273,7 @@ Estimate 0.3 h for a bounded weight cache in each reader. The B16 32K forward an
 ### Expert prompt pipeline
 
 Estimate 0.2 h. At T2048 the 56-worker expert region is 9.96 ms for 852 teacher groups with M32. Weight floor 2.78 ms allowing repeated reads, 1.51 ms unique. Up and down columns each exchange ~1.34 GB per rank over NoC. Current protocol waits after every four groups and alternates sender direction. Produce several bursts ahead while down accumulates the previous group. Perfect overlap between up and down phases of similar duration would save ~5 ms per layer. The BF16 projection control measured scores ready at 3.58 ms. Try fast tilize, row blocks and 128-row panel release to cover 0.7 ms of normalization as well.
+
+### Projection precision trials
+
+Estimate 0.3 h. Exact useful GDP widths per rank are 4632 total, 3364 eligible for BFP8_B after protecting one stripe of V per bank. Ignoring padding, moves the floor by 833.76 µs or 605.52 µs per step for all 32 blocks. BFP8_B output saves 368.64 µs, mixed 311.04 µs. Test in isolation, measure full teacher KL and end-to-end timing before choosing any default.

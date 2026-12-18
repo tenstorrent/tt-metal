@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run a stock check with BFP8_B only for the GDP input projection."""
+"""Run a stock check with optional BFP8_B GDP input and LM output stripes."""
 
 import argparse
 import runpy
 import sys
 
 from ..mixer import GDP
+from ..model import Model
+from ..terminal.plan import PRECISIONS
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--protect-v", action="store_true", help="keep one stripe of V columns per bank in BF16")
+    parser.add_argument("--head", choices=PRECISIONS, default=Model.head_precision)
     parser.add_argument("--first", type=int, default=0, help="first layer eligible for BFP8_B")
     parser.add_argument(
         "check",
@@ -22,11 +25,16 @@ def main():
             "tt.gdp.check_windows",
             "tt.gdp.check_drift",
             "serving.accuracy",
+            "tt.bench",
+            "tt.teacher",
+            "tt.bench_prompt",
         ),
     )
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     print(f"GDP input projections in BFP8_B from layer {args.first}", flush=True)
+    Model.head_precision = args.head
+    print(f"LM head {args.head}", flush=True)
     GDP.bfp8_from = args.first
     GDP.protect_v = args.protect_v
     if GDP.protect_v:
