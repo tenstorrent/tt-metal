@@ -297,7 +297,7 @@ void kernel_main() {
             copy_tile(cb_wt, rt, U);
             MATH(SFPU_UNARY_INIT(softcap));
             for (uint32_t u = 0; u < U; ++u) {
-                MATH(moe_sfpu::act_w_round(u, U));
+                MATH(moe_sfpu::act_w_round<moe_sfpu::it_for<R>>(u, U));
             }
             tile_regs_commit();
             tile_regs_wait();

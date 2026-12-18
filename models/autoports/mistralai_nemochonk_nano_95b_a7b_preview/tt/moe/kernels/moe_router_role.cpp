@@ -91,7 +91,7 @@ void kernel_main() {
         }
         MATH(moe_sfpu::init());
         for (uint32_t q = 0; q < nj; ++q) {
-            MATH(moe_sfpu::add_to(q, 4 + q));
+            MATH(moe_sfpu::add_to<moe_sfpu::it_for<R>>(q, 4 + q));
         }
         tile_regs_commit();
         tile_regs_wait();

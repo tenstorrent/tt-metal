@@ -205,7 +205,7 @@ void kernel_main() {
         for (uint32_t q = 0; q < TP; ++q) {
             copy_tile(cb_acc, q * NS + i, q);
         }
-        MATH(moe_sfpu::sum_sq(0, TP, 7));
+        MATH(moe_sfpu::sum_sq<moe_sfpu::it_for<R>>(0, TP, 7));
         tile_regs_commit();
         tile_regs_wait();
         pack_tile<true>(0, cb_s, i);
@@ -247,7 +247,7 @@ void kernel_main() {
             copy_tile(cb_stats, q * RT + rt, q);
         }
         MATH(moe_sfpu::rms_init());
-        MATH(moe_sfpu::sum_rms(0, TP, inv_n, eps));
+        MATH(moe_sfpu::sum_rms<moe_sfpu::it_for<R>>(0, TP, inv_n, eps));
         tile_regs_commit();
         tile_regs_wait();
         pack_tile<true>(0, cb_rs, rt);
@@ -273,7 +273,7 @@ void kernel_main() {
             for (uint32_t q = 0; q < 3; ++q) {
                 copy_tile(cb_gamma, j0 + q, 4 + q);
             }
-            MATH(moe_sfpu::norm3(0));
+            MATH(moe_sfpu::norm3<moe_sfpu::it_for<R>>(0));
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t q = 0; q < 3; ++q) {

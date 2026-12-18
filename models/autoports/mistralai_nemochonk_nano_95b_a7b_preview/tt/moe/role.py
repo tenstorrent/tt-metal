@@ -42,6 +42,8 @@ from . import layout as L
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 REC = 192  # candidate record bytes (router_stage.hpp CAND_WORDS * 4)
 NSUB_MAX = 4  # sub-routers per token (router K-split; moe_router_role.cpp)
+# SFPU passes only over the rows an [R,32] operand occupies (moe_sfpu.h it_for); opt-in until verified on device
+SFPU_DEFINES = [("MOE_SFPU_ROWS", "1")] if os.environ.get("NEMO_MOE_SFPU_ROWS") == "1" else []
 
 
 def router_split(B, TP=4):
@@ -333,7 +335,7 @@ class MoEDecode:
             {"moe_R": R, "moe_RT": RT, "moe_B": B, "moe_TP": TP, "moe_LT": LT, "moe_NSUB": NSUB,
              "moe_cb_logit": cb_logit,
              "moe_cb_bias": cb_bias, "moe_cb_p": cb_p, "moe_cb_key": cb_key, "moe_cb_scr": cb_rscr},
-            [Variant(rt_c)], unpack_fp32_cbs=(cb_logit, cb_bias), dst_full_sync=True,
+            [Variant(rt_c)], unpack_fp32_cbs=(cb_logit, cb_bias), dst_full_sync=True, defines=list(SFPU_DEFINES),
             per_core={"ncrisc": r_ncrisc, "brisc": r_brisc,
                       "trisc": lambda chip, core: [self._tok(core) // NSUB // R, self._tok(core) % NSUB]}))
 
@@ -370,7 +372,7 @@ class MoEDecode:
              "moe_cb_w": cb_w,
              "moe_cb_wt": cb_wt, "moe_cb_a": cb_a, "moe_cb_y": cb_y, "moe_cb_ctl": cb_ctl, "moe_cb_scr": cb_escr,
              "moe_w_ring": W_RING},
-            [Variant(ex)], unpack_fp32_cbs=(cb_wt,),
+            [Variant(ex)], unpack_fp32_cbs=(cb_wt,), defines=list(SFPU_DEFINES),
             per_core={"ncrisc": e_ncrisc, "brisc": e_brisc}))
 
         # ---- COMBINE
@@ -392,7 +394,7 @@ class MoEDecode:
         prog.add_role(Role(
             f"{n}.combine", f"{KDIR}/moe_combine_role.cpp",
             {"moe_R": R, "moe_RT": RT, "moe_NW": NWc, "moe_CT": CT, "moe_cb_part": cb_part, "moe_cb_out": cb_out},
-            [Variant(cc)], unpack_fp32_cbs=(cb_part,), dst_full_sync=True,
+            [Variant(cc)], unpack_fp32_cbs=(cb_part,), dst_full_sync=True, defines=list(SFPU_DEFINES),
             per_core={"ncrisc": lambda chip, core: [s_part], "brisc": c_brisc}))
 
         # ---- RED
@@ -520,6 +522,7 @@ class MoEDecode:
              "moe_cb_gamma": cb_gamma, "moe_cb_j": cb_j, "moe_cb_s": cb_s, "moe_cb_sq": cb_sq, "moe_cb_rs": cb_rs,
              "moe_cb_rn": cb_rn, "moe_cb_go": cb_go, "moe_cb_scr": cb_dscr},
             [Variant([red])], unpack_fp32_cbs=(cb_acc, cb_stats, cb_s, cb_rs, cb_gamma), dst_full_sync=True,
+            defines=list(SFPU_DEFINES),
             per_core={"ncrisc": lambda chip, core: red_ops(chip, "ncrisc"),
                       "brisc": lambda chip, core: red_ops(chip, "brisc"),
                       "trisc": lambda chip, core: [chip[1], f32_bits(1.0 / L.LATENT), f32_bits(ckpt.EPS)]},

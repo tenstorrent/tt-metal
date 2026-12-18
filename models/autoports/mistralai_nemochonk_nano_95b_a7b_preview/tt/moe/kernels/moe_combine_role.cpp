@@ -53,7 +53,7 @@ void kernel_main() {
             for (uint32_t q = 0; q < nw; ++q) {
                 copy_tile(cb_part, (w + q) * RT * CT + i, first + q);
             }
-            MATH(moe_sfpu::sum(0, first + nw));
+            MATH(moe_sfpu::sum<moe_sfpu::it_for<R>>(0, first + nw));
             w += nw;
         }
         tile_regs_commit();

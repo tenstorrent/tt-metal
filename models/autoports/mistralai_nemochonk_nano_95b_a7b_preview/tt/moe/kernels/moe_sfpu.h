@@ -3,7 +3,10 @@
 //
 // Every operand is an [R,32] tile (R <= 8): its two faces are faces 0 and 1 of the DEST tile slot, so each pass runs
 // with VectorMode::R (2 faces, half the work of RC) and does all its arithmetic in one pass (one init, no
-// per-op passes). Offsets are in DEST tile slots relative to the pass's tile.
+// per-op passes). Offsets are in DEST tile slots relative to the pass's tile. Template IT = SFPU iterations per face
+// (2 rows each; 8 = the whole face): IT = R covers the data rows whether DEST holds the [R,32] tile face-aligned
+// (rows 0..R-1 of each face) or compact (face 1's rows right after face 0's: rows 0..2R-1 of face 0); passes on
+// small R skip the empty rows (R = 1: 1 of 8 iterations).
 //
 //   act_w_round(d, w):   d = round_srcb(relu(16 tanh(d/16))^2 * dst[w])   expert activation x routing weight, rounded
 //                                                                          to 1+6 bits for the LoFi W2 matmul
@@ -27,6 +30,16 @@ namespace moe_sfpu {
 
 constexpr int T = 32;  // DEST tile stride in sfpi rows (fp32)
 
+// SFPU iterations per face for [R,32] operands (see the header comment): R with MOE_SFPU_ROWS=1 (role.py:
+// NEMO_MOE_SFPU_ROWS), else the whole face
+#if defined(MOE_SFPU_ROWS) && MOE_SFPU_ROWS
+template <uint32_t R>
+constexpr int it_for = R < 8 ? (R < 1 ? 1 : (int)R) : 8;
+#else
+template <uint32_t R>
+constexpr int it_for = 8;
+#endif
+
 FORCE_INLINE sfpi::vFloat bits(uint32_t b) { return sfpi::vFloat(ckernel::sfpu::Converter::as_float(b)); }
 
 FORCE_INLINE sfpi::vFloat relu2c(sfpi::vFloat x) {
@@ -45,18 +58,20 @@ inline void act_face() {
     }
 }
 
+template <int IT>
 inline void act_w_round_face(int w) {
 #pragma GCC unroll 0
-    for (int d = 0; d < 8; d++) {
+    for (int d = 0; d < IT; d++) {
         sfpi::vFloat a = relu2c(sfpi::dst_reg[0]) * sfpi::dst_reg[w * T];
         sfpi::dst_reg[0] = ncf_sfpu::round_srcb(a);
         sfpi::dst_reg++;
     }
 }
 
+template <int IT>
 inline void sum_face(int n) {
 #pragma GCC unroll 0
-    for (int d = 0; d < 8; d++) {
+    for (int d = 0; d < IT; d++) {
         sfpi::vFloat s = sfpi::dst_reg[0];
         for (int q = 1; q < n; ++q) {
             s += sfpi::dst_reg[q * T];
@@ -66,9 +81,10 @@ inline void sum_face(int n) {
     }
 }
 
+template <int IT>
 inline void sum_sq_face(int n, int o) {
 #pragma GCC unroll 0
-    for (int d = 0; d < 8; d++) {
+    for (int d = 0; d < IT; d++) {
         sfpi::vFloat s = sfpi::dst_reg[0];
         for (int q = 1; q < n; ++q) {
             s += sfpi::dst_reg[q * T];
@@ -79,9 +95,10 @@ inline void sum_sq_face(int n, int o) {
     }
 }
 
+template <int IT>
 inline void sum_rms_face(int n, uint32_t k, uint32_t e) {
 #pragma GCC unroll 0
-    for (int d = 0; d < 8; d++) {
+    for (int d = 0; d < IT; d++) {
         sfpi::vFloat s = sfpi::dst_reg[0];
         for (int q = 1; q < n; ++q) {
             s += sfpi::dst_reg[q * T];
@@ -92,9 +109,10 @@ inline void sum_rms_face(int n, uint32_t k, uint32_t e) {
     }
 }
 
+template <int IT>
 inline void norm3_face() {
 #pragma GCC unroll 0
-    for (int d = 0; d < 8; d++) {
+    for (int d = 0; d < IT; d++) {
         sfpi::vFloat r = sfpi::dst_reg[3 * T];
         sfpi::dst_reg[0] = ncf_sfpu::round_srcb(sfpi::dst_reg[0] * r * sfpi::dst_reg[4 * T]);
         sfpi::dst_reg[1 * T] = ncf_sfpu::round_srcb(sfpi::dst_reg[1 * T] * r * sfpi::dst_reg[5 * T]);
@@ -103,9 +121,10 @@ inline void norm3_face() {
     }
 }
 
+template <int IT>
 inline void add_to_face(int o) {
 #pragma GCC unroll 0
-    for (int d = 0; d < 8; d++) {
+    for (int d = 0; d < IT; d++) {
         sfpi::vFloat a = sfpi::dst_reg[0];
         sfpi::dst_reg[o * T] = a + sfpi::dst_reg[o * T];
         sfpi::dst_reg++;
@@ -118,19 +137,27 @@ inline void rms_init() {
 }
 
 inline void act_tile(uint32_t d) { _llk_math_eltwise_unary_sfpu_params_(act_face<8>, d, VectorMode::RC); }
+template <int IT = 8>
 inline void act_w_round(uint32_t d, uint32_t w) {
-    _llk_math_eltwise_unary_sfpu_params_(act_w_round_face, d, VectorMode::R, (int)w - (int)d);
+    _llk_math_eltwise_unary_sfpu_params_(act_w_round_face<IT>, d, VectorMode::R, (int)w - (int)d);
 }
-inline void sum(uint32_t d, uint32_t n) { _llk_math_eltwise_unary_sfpu_params_(sum_face, d, VectorMode::R, (int)n); }
+template <int IT = 8>
+inline void sum(uint32_t d, uint32_t n) {
+    _llk_math_eltwise_unary_sfpu_params_(sum_face<IT>, d, VectorMode::R, (int)n);
+}
+template <int IT = 8>
 inline void sum_sq(uint32_t d, uint32_t n, uint32_t o) {
-    _llk_math_eltwise_unary_sfpu_params_(sum_sq_face, d, VectorMode::R, (int)n, (int)o - (int)d);
+    _llk_math_eltwise_unary_sfpu_params_(sum_sq_face<IT>, d, VectorMode::R, (int)n, (int)o - (int)d);
 }
+template <int IT = 8>
 inline void sum_rms(uint32_t d, uint32_t n, uint32_t k, uint32_t e) {
-    _llk_math_eltwise_unary_sfpu_params_(sum_rms_face, d, VectorMode::R, (int)n, k, e);
+    _llk_math_eltwise_unary_sfpu_params_(sum_rms_face<IT>, d, VectorMode::R, (int)n, k, e);
 }
-inline void norm3(uint32_t d) { _llk_math_eltwise_unary_sfpu_params_(norm3_face, d, VectorMode::R); }
+template <int IT = 8>
+inline void norm3(uint32_t d) { _llk_math_eltwise_unary_sfpu_params_(norm3_face<IT>, d, VectorMode::R); }
+template <int IT = 8>
 inline void add_to(uint32_t d, uint32_t o) {
-    _llk_math_eltwise_unary_sfpu_params_(add_to_face, d, VectorMode::R, (int)o - (int)d);
+    _llk_math_eltwise_unary_sfpu_params_(add_to_face<IT>, d, VectorMode::R, (int)o - (int)d);
 }
 
 }  // namespace moe_sfpu
