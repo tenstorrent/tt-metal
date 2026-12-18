@@ -215,6 +215,10 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 19:5xZ decode_w12 (9edcbb3, defaults, JOB_WORDS 12): PASS. B=1 32K fused MQA 6.034 ms/step, KL mean 1.9e-4 max
+  5.7e-4, top-1 4/4. B=16 (interim MQA): all-rows KL mean 7.0e-4, max 6.3e-3, top-1 61/64. Inactive-row cases (B=1
+  all inactive; B=16 all inactive, then odd rows inactive, then resume): no hang, KL mean 9.0e-4, top-1 24/24.
+  Regression: B=16 step 21.08 ms (17.22 at c37053a); being bisected. served_b16 requeued at 9edcbb3.
 - 19:29Z rule break (GDP agent, self-reported): imported ttnn on the host outside the job queue (a CPU input generator
   in tests/test_gdp_chunked) while decode_w12 ran; no device opened. If decode_w12 misbehaves, this is a candidate.
 - 19:3xZ gdp_def_p3db (4c98039): one-wave default GDP decode role PASS (B=1 56.8 us, B=16 112.7 us/program, rel err
