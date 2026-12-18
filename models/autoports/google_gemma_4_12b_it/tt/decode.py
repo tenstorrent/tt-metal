@@ -199,6 +199,7 @@ class DecodeModel:
         from .fused import lm_head as lm
 
         if B not in self.buckets:
+            assert not getattr(self, "_released", None), "bucket creation while decode L1 is released"
             th = 16 if B <= 16 else 32
             bk = make_bucket(self.mesh, self.cfg, B, th)
             bk.tok = ttnn.from_torch(
@@ -216,8 +217,64 @@ class DecodeModel:
             par = len(self.layer_ids) % 2
             bk.p_lm = lm.build_lm_program(self.mesh, self.lm, bk.xb[par], bk.logits, bk.cand, th, self.cfg)
             bk.io_lm = [bk.xb[par], self.lm.w, bk.logits, bk.cand[0], bk.cand[1]]
+            bk.order = len(self.buckets)
             self.buckets[B] = bk
         return self.buckets[B]
+
+    # ---------------------------------------------------------------- persistent L1 around prefill
+    def _l1_slots(self):
+        """(bucket, kind, index) of every persistent L1 tensor, in creation order (index None = attn)."""
+        out = []
+        for B in sorted(self.buckets, key=lambda b: self.buckets[b].order):
+            for kind in ("sliding", "global"):
+                for j in range(3):
+                    out.append((B, kind, j))
+            for kind in ("sliding", "global"):
+                out.append((B, kind, None))
+        return out
+
+    def _get(self, slot):
+        B, kind, j = slot
+        bk = self.buckets[B]
+        return bk.attn[kind] if j is None else bk.qkv[kind][j]
+
+    def _set(self, slot, t):
+        B, kind, j = slot
+        bk = self.buckets[B]
+        if j is None:
+            bk.attn[kind] = t
+        else:
+            q = list(bk.qkv[kind])
+            q[j] = t
+            bk.qkv[kind] = tuple(q)
+
+    def release_l1(self):
+        """Free the decode buckets' persistent L1 buffers (q/k/v and concat-heads outputs) so prefill programs get
+        the whole L1 (L1 allocation is lockstep over all cores: every sharded buffer reserves its shard on every
+        core, and prefill's static circular buffers need ~1.1 MB). restore_l1() puts them back at the same
+        addresses, which traces and programs have baked in."""
+        assert not getattr(self, "_released", None)
+        self._released = []
+        for slot in self._l1_slots():
+            t = self._get(slot)
+            self._released.append((slot, t.shape, t.dtype, t.layout, t.memory_config(), t.buffer_address(), t))
+            ttnn.deallocate(t)
+
+    def restore_l1(self):
+        rel, self._released = self._released, None
+        swap = {}
+        for slot, shape, dtype, layout, mem, addr, old in rel:
+            t = ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), dtype, layout, self.mesh, mem)
+            if t.buffer_address() != addr:
+                raise RuntimeError(
+                    f"decode L1 buffer {slot} came back at {t.buffer_address()} != {addr}: "
+                    "something kept L1 allocated across prefill"
+                )
+            self._set(slot, t)
+            swap[id(old)] = t
+        for L in self.layers:  # cached program io lists name the tensors
+            for key, (pr1, io1, pr4, io4) in L.progs.items():
+                L.progs[key] = (pr1, [swap.get(id(x), x) for x in io1], pr4, [swap.get(id(x), x) for x in io4])
 
     def set_inputs(self, bk, tok, pos):
         """Host -> device: tok [B] ints, pos [B] ints (-1 = inactive slot)."""

@@ -266,11 +266,17 @@ class Gemma4ForCausalLM:
         ends = [int(e) for e in prompt_lens]
         slots = list(range(B)) if empty_slots is None else [int(s) for s in empty_slots]
         tabs = page_tables_per_layer if page_tables_per_layer is not None else [page_table] * self.cfg.n_layers
-        h = self.pre.prefill_forward(tokens, starts, ends, tabs, self.cache)  # [Bpad, 3840] bf16, replicated
-        hh = ttnn.to_torch(ttnn.get_device_tensors(h)[0]).float().reshape(-1, self.cfg.hidden)[:B]
-        ttnn.deallocate(h)
-        self.prefill_rows += B
         Bb = self._bucket_of(B)
+        self.dec.bucket(Bb)  # create before releasing decode L1 (bucket buffers are part of the released set)
+        self.dec.release_l1()
+        try:
+            h = self.pre.prefill_forward(tokens, starts, ends, tabs, self.cache)  # [Bpad, 3840] bf16, replicated
+            hh = ttnn.to_torch(ttnn.get_device_tensors(h)[0]).float().reshape(-1, self.cfg.hidden)[:B]
+            ttnn.deallocate(h)
+        finally:
+            ttnn.synchronize_device(self.mesh)
+            self.dec.restore_l1()
+        self.prefill_rows += B
         bk = self.dec.bucket(Bb)
         par = len(self.dec.layer_ids) % 2
         x = torch.zeros(bk.th, self.cfg.hidden)
