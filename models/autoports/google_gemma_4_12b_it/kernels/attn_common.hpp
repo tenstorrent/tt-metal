@@ -28,13 +28,14 @@ constexpr uint32_t CT_NRT = 5;      // rotated tiles per half (4 sliding, 2 full
 constexpr uint32_t CT_SLIDING = 6;  // 1 sliding, 0 full
 constexpr uint32_t CT_N = 7;        // chunk cores
 constexpr uint32_t CT_PMAX = 8;     // reducer stack rows
-constexpr uint32_t CT_NKVH = 9;     // kv H cores (SEM_KV target)
+constexpr uint32_t CT_NKVH = 9;     // kv H cores (k and v H cores signalling the hub)
+constexpr uint32_t CT_RPH = 10;     // reducers per q head (each owns HDT / RPH output tiles)
 
-// runtime args
+// runtime args (per core); common runtime args: virtual xy (x<<16|y) of every chunk core, by chunk index
 constexpr uint32_t RA_C = 0;
 constexpr uint32_t RA_HKIND = 1;  // 0 none, 1 q, 2 k, 3 v, 4 kv (full layer: K and V from raw k)
 constexpr uint32_t RA_HHEAD = 2;
-constexpr uint32_t RA_RHEAD = 3;  // reducer head, NONE if not a reducer
+constexpr uint32_t RA_RED = 3;  // reducer index r = head * RPH + part, NONE if not a reducer
 constexpr uint32_t RA_B = 4;
 constexpr uint32_t RA_POS = 5;
 constexpr uint32_t RA_PT = 6;
@@ -46,23 +47,22 @@ constexpr uint32_t RA_KVP = 11;
 constexpr uint32_t RA_OSTK = 12;
 constexpr uint32_t RA_ATTN = 13;
 constexpr uint32_t RA_HIN = 14;
-constexpr uint32_t RA_COS = 15;
-constexpr uint32_t RA_SIN = 16;
-constexpr uint32_t RA_ROPE_PAGE = 17;
-constexpr uint32_t RA_NW = 18;
-constexpr uint32_t RA_MYXY = 19;
-constexpr uint32_t RA_DBG = 20;
-constexpr uint32_t RA_NRECT = 21;  // chunk-core rectangles (x0,y0,x1,y1 virtual), up to 4
-constexpr uint32_t RA_RECTS = 22;
-constexpr uint32_t RA_NOUT = 38;  // (M columns << 8) | output cores per column; RA_OUTS: column-major x<<16|y
-constexpr uint32_t RA_OUTS = 39;
-constexpr uint32_t RA_QH = 47;   // 16 q H cores (x<<16|y)
-constexpr uint32_t RA_KH = 63;   // 8 k H cores (full: [0] = kv core)
-constexpr uint32_t RA_VH = 71;   // 8 v H cores (full: [0] = kv core)
-constexpr uint32_t RA_RED = 79;  // 16 reducer cores
-constexpr uint32_t RA_HUB = 95;  // hub core (x<<16|y): gathers "H done" and "output written" signals
-constexpr uint32_t RA_ISHUB = 96;
-constexpr uint32_t RA_COUNT = 97;
+constexpr uint32_t RA_ROPE = 15;  // fp32 [max_pos, 2*n_rot] rows: cos | sin
+constexpr uint32_t RA_ROPE_PAGE = 16;
+constexpr uint32_t RA_NW = 17;
+constexpr uint32_t RA_MYXY = 18;
+constexpr uint32_t RA_DBG = 19;
+constexpr uint32_t RA_NRECT = 20;  // chunk-core rectangles (x0,y0,x1,y1 virtual), up to 4
+constexpr uint32_t RA_RECTS = 21;
+constexpr uint32_t RA_NOUT = 37;  // (M columns << 8) | output cores per column
+constexpr uint32_t RA_OUTS = 38;  // output cores, column-major (x<<16|y), up to 8
+constexpr uint32_t RA_QB = 46;    // chunk index of the q H core of head 0 (head h at QB + h)
+constexpr uint32_t RA_KB = 47;    // k H core of group 0 (full: the kv core)
+constexpr uint32_t RA_VB = 48;    // v H core of group 0 (full: the kv core)
+constexpr uint32_t RA_RB = 49;    // reducer 0 (reducer r at RB + r)
+constexpr uint32_t RA_HUB = 50;   // hub core (x<<16|y): gathers the "H done" signals
+constexpr uint32_t RA_ISHUB = 51;
+constexpr uint32_t RA_COUNT = 52;
 
 constexpr uint32_t NONE = 0xFFFFFFFFu;
 constexpr uint32_t HK_NONE = 0, HK_Q = 1, HK_K = 2, HK_V = 3, HK_KV = 4;
