@@ -62,7 +62,9 @@ run() {
     note "$name rc=$rc $((SECONDS - start))s fabric_up=$up router_sync_throws=$sync stuck_eth=$stuck split=[$split]"
     if (( rc != 0 )); then
         note "STOP: $name failed, logs in $OUT"
-        tail -n 40 "$OUT/run.log"
+        grep -HE 'TT_THROW|TT_FATAL|terminate called|what\(\)|Failure|\[  FAILED  \]| critical | error ' "$OUT"/r?.log |
+            grep -vE 'fabric_unit_tests\(|End of error message' | head -n 60
+        tail -n 20 "$OUT/run.log"
         exit 1
     fi
 }
