@@ -1,0 +1,3 @@
+mini-swe-agent==2.4.6
+swebench==4.1.0
+litellm==1.114.0

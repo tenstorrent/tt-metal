@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Launch the pinned vLLM TT plugin. Even --standin opens the QB2 mesh."""
+
+import argparse
+import json
+import os
+import shlex
+import sys
+import tempfile
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent
+ROOT = BASE.parents[3]
+SPEC = json.loads((BASE.parent / "run_spec.json").read_text())
+NAME = SPEC["hf_model"]
+DEFAULT_PATH = ROOT.parent / "hf/hub" / ("models--" + NAME.replace("/", "--")) / "snapshots" / SPEC["hf_revision"]
+ARCH = "NemoChonkForCausalLM"
+TARGET = f"models.autoports.nemochonk.serving.adapter:{ARCH}"
+
+
+def options(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--path", type=Path, default=os.environ.get("NEMO_MODEL_PATH", DEFAULT_PATH))
+    parser.add_argument("--port", type=int, default=8187)
+    parser.add_argument("--standin", action="store_true", help="exercise TT scheduler with a CPU random model")
+    parser.add_argument("--context", type=int, default=32768)
+    parser.add_argument("--users", type=int, default=16)
+    parser.add_argument("--kv-tokens", type=int, help="shared token budget before plugin output reservation")
+    parser.add_argument("--chunk", type=int, default=2048)
+    parser.add_argument("--trace-bytes", type=int, default=50000000)
+    parser.add_argument("--stats", type=Path, help="append JSON counters to this file")
+    parser.add_argument("--dry-run", action="store_true", help="print command without importing vLLM")
+    args = parser.parse_args(argv)
+    if not 1 <= args.users <= 16 or not 32 <= args.context <= 1048576:
+        parser.error("users must be in [1,16] and context in [32,1048576]")
+    if args.chunk < args.users or args.chunk % 32:
+        parser.error("chunk must be a positive multiple of 32")
+    if args.kv_tokens is None:
+        args.kv_tokens = args.context
+    if args.kv_tokens < args.context:
+        parser.error("KV pool must fit at least one complete sequence")
+    return args
+
+
+def command(args, directory):
+    model = args.path.resolve()
+    for file in ("params.json", "tekken.json"):
+        if not (model / file).is_file():
+            raise FileNotFoundError(model / file)
+    # vLLM also probes the tokenizer directory for model configuration.
+    # Show it only the scheduler config and the unchanged Tekken vocabulary.
+    view = Path(directory).resolve()
+    (view / "tekken.json").symlink_to(model / "tekken.json")
+    (view / "config.json").symlink_to(BASE / "text/config.json")
+    env = {
+        "MESH_DEVICE": SPEC["target"]["mesh_device"],
+        "TT_METAL_TRACE_ALLOC_TRACKING": "1",
+        "TT_MODEL_CLASS_OVERRIDES": f"{ARCH}={TARGET}",
+        "VLLM_PLUGINS": "tt,tt_model_registry",
+        "VLLM_SERVER_DEV_MODE": "1",
+        "HF_HUB_OFFLINE": "1",
+        "NEMO_MODEL_PATH": str(model),
+        "NEMO_STANDIN": str(int(args.standin)),
+        "NEMO_KV_TOKENS": str(args.kv_tokens),
+        "NEMO_STATS": str(args.stats.resolve()) if args.stats else "",
+        "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT), os.getenv("PYTHONPATH")))),
+    }
+    tt = {
+        "trace_mode": "decode_only",
+        "trace_region_size": args.trace_bytes,
+        "sample_on_device_mode": "decode_only",
+        "enable_model_warmup": True,
+    }
+    # Keep the original snapshot for the tokenizer and weights. The separate
+    # config exposes only the text model dimensions needed by the scheduler.
+    argv = [
+        sys.executable,
+        "-m",
+        "vllm.entrypoints.launchers.api_server.entry",
+        "--model",
+        str(view),
+        "--tokenizer",
+        str(view),
+        "--tokenizer-mode",
+        "mistral",
+        "--config-format",
+        "hf",
+        "--served-model-name",
+        "nemochonk-standin" if args.standin else NAME,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(args.port),
+        "--max-model-len",
+        str(args.context),
+        "--max-num-seqs",
+        str(args.users),
+        "--max-num-batched-tokens",
+        str(args.chunk),
+        "--block-size",
+        "32",
+        "--enable-chunked-prefill",
+        "--no-enable-prefix-caching",
+        "--enable-prompt-tokens-details",
+        "--async-scheduling",
+        "--reasoning-parser",
+        "mistral",
+        "--tool-call-parser",
+        "mistral",
+        "--enable-auto-tool-choice",
+        "--generation-config",
+        "vllm",
+        "--override-generation-config",
+        json.dumps({"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}),
+        "--additional-config",
+        json.dumps({"tt": tt}),
+    ]
+    return env, argv
+
+
+if __name__ == "__main__":
+    opt = options()
+    with tempfile.TemporaryDirectory(prefix="nemochonk-") as directory:
+        environment, arguments = command(opt, directory)
+        print(shlex.join(["env", *(f"{key}={value}" for key, value in environment.items()), *arguments]), flush=True)
+        if not opt.dry_run:
+            os.environ.update(environment)
+            sys.argv = arguments[2:]
+            from vllm.entrypoints.launchers.api_server.entry import main
+
+            main()

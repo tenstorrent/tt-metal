@@ -1,0 +1,199 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Translate vllm-tt-plugin front-packed requests to NemoChonk generator calls."""
+
+import json
+import os
+import time
+from pathlib import Path
+
+import torch
+
+
+class NemoChonkForCausalLM:
+    decode_input_update_contract = 1
+    model_capabilities = {
+        "supports_async_decode": True,
+        "supports_chunked_prefill": True,
+        "supports_prefill_sampling_mask": True,
+        "preserve_prefill_state_slots": True,
+        "supports_prefix_caching": False,
+        "supports_sample_on_device": True,
+        "supports_device_penalties": False,
+        "max_device_top_k": 32,
+    }
+
+    # ModelRegistry probes the upstream text-generation protocol before the
+    # TT loader takes over and uses the plugin interface below.
+    def embed_input_ids(self, input_ids):
+        raise NotImplementedError("TT owns token embedding")
+
+    def forward(self, input_ids, positions):
+        raise NotImplementedError("Use prefill_forward or decode_forward")
+
+    def compute_logits(self, hidden_states):
+        raise NotImplementedError("TT owns the language model head")
+
+    @classmethod
+    def initialize_vllm_model(
+        cls, hf_config, mesh_device, max_batch_size, max_seq_len, tt_data_parallel=1, optimizations=None
+    ):
+        if tuple(mesh_device.shape) != (1, 4) or tt_data_parallel != 1:
+            raise ValueError("NemoChonk requires one 1x4 mesh")
+        if not 1 <= max_batch_size <= 16 or not 1 <= max_seq_len <= hf_config.max_position_embeddings:
+            raise ValueError("Invalid serving dimensions")
+        if os.getenv("NEMO_STANDIN") == "1":
+            from .standin import Generator
+        else:
+            from ..tt.generator import Generator
+
+        generator = Generator(
+            mesh_device=mesh_device,
+            model_path=Path(os.environ["NEMO_MODEL_PATH"]),
+            max_batch_size=max_batch_size,
+            max_seq_len=max_seq_len,
+        )
+        return cls(generator, max_batch_size, hf_config.vocab_size)
+
+    @classmethod
+    def get_max_tokens_all_users(cls, *, max_model_len, **kwargs):
+        budget = int(os.getenv("NEMO_KV_TOKENS", str(max_model_len)))
+        if budget < max_model_len:
+            raise ValueError("KV budget cannot hold one complete request")
+        return budget
+
+    def __init__(self, generator, capacity, vocab_size, *, vllm_config=None):
+        self.generator = generator
+        self.capacity = capacity
+        self.vocab_size = vocab_size
+        self.cache = None
+        self.buckets = tuple(b for b in (1, 4, 8) if b < capacity) + (capacity,)
+        self.stats = open(os.environ["NEMO_STATS"], "a", buffering=1) if os.getenv("NEMO_STATS") else None
+
+    def _record(self, start, **data):
+        if self.stats:
+            print(json.dumps({"start_ns": start, "end_ns": time.time_ns(), **data}), file=self.stats)
+
+    def allocate_kv_cache(self, shape, dtype, num_layers):
+        pages, heads, block_size, dim = shape
+        if (heads, block_size, dim) != (1, 32, 256):
+            raise ValueError(f"Unexpected KV spec {shape}")
+        # The backend allocates only DSA layers and its own recurrent state.
+        self.cache = self.generator.allocate_kv_cache(pages, block_size)
+        return self.cache
+
+    def _check(self, cache):
+        if self.cache is None or cache is not self.cache:
+            raise ValueError("Expected the KV cache allocated for this engine")
+
+    def warmup_model_prefill(self, kv_cache, can_sample_on_device, enable_trace):
+        self._check(kv_cache)
+        if enable_trace or can_sample_on_device:
+            raise ValueError("Use trace_mode and sample_on_device_mode decode_only")
+        self.generator.warmup_prefill(kv_cache)
+
+    def warmup_model_decode(self, kv_cache, max_batch_size, num_blocks, can_sample_on_device, enable_trace):
+        self._check(kv_cache)
+        if max_batch_size != self.capacity:
+            raise ValueError("Decode warmup must cover the full batch")
+        self.generator.warmup_decode(kv_cache, self.buckets, num_blocks, enable_trace)
+        self.tt_supported_decode_batch_sizes = self.buckets
+
+    def prefill_forward(
+        self,
+        *,
+        tokens,
+        start_pos,
+        prompt_lens,
+        page_table,
+        kv_cache,
+        enable_trace,
+        prefill_sampling_mask,
+        empty_slots=None,
+    ):
+        start = time.time_ns()
+        self._check(kv_cache)
+        if enable_trace:
+            raise ValueError("Prefill captures are disabled")
+        batch, width = tokens.shape
+        starts = list(map(int, start_pos))
+        ends = list(map(int, prompt_lens))
+        slots = list(range(batch)) if empty_slots is None else list(map(int, empty_slots))
+        final = prefill_sampling_mask
+        if not all(len(x) == batch for x in (starts, ends, slots, final)) or any(type(x) is not bool for x in final):
+            raise ValueError("Malformed prefill metadata")
+        if len(set(slots)) != batch or not all(0 <= x < self.capacity for x in slots):
+            raise ValueError("Invalid prefill slots")
+        if not all(0 <= s < e <= width for s, e in zip(starts, ends)):
+            raise ValueError("Invalid absolute prefill interval")
+        chunks = [tokens[i, s:e] for i, (s, e) in enumerate(zip(starts, ends))]
+        logits = self.generator.prefill(chunks, starts, page_table, slots, kv_cache, final)
+        if not any(final) and logits is None:
+            logits = torch.zeros((batch, 1, self.vocab_size))
+        if logits.shape != (batch, 1, self.vocab_size):
+            raise ValueError("Expected one row of last-token logits per request")
+        self._record(start, step="prefill", starts=starts, ends=ends, final=final)
+        return logits
+
+    def decode_forward(
+        self,
+        *,
+        tokens,
+        start_pos,
+        page_table,
+        kv_cache,
+        enable_trace,
+        read_from_device,
+        reload_inputs,
+        reload_page_table,
+        reload_sampling_params,
+        reset_sampling_state,
+        slot_remap=None,
+        sampling_params=None,
+    ):
+        start = time.time_ns()
+        self._check(kv_cache)
+        if reload_inputs and reload_page_table or reset_sampling_state and not reload_inputs:
+            raise ValueError("Invalid decode reload commands")
+        if sampling_params is None and (not reload_inputs or reload_sampling_params or reset_sampling_state):
+            raise ValueError("Host sampling requires a full input reload without sampler changes")
+        output = self.generator.decode(
+            tokens,
+            start_pos,
+            page_table,
+            kv_cache,
+            sampling_params,
+            enable_trace=enable_trace,
+            slot_remap=slot_remap,
+            reload_inputs=reload_inputs,
+            reload_page_table=reload_page_table,
+            reload_sampling_params=reload_sampling_params,
+            reset_sampling_state=reset_sampling_state,
+        )
+        self._record(
+            start,
+            step="decode",
+            host=sampling_params is None,
+            bucket=len(tokens),
+            reload=reload_inputs,
+            page_only=reload_page_table,
+        )
+        if read_from_device:
+            handles, events = self.read_decode_output(output, async_read=False)
+            if events:
+                raise RuntimeError("Blocking read returned pending events")
+            return self.process_decode_output_host(handles, is_tokens=sampling_params is not None)
+        return output
+
+    def read_decode_output(self, output, async_read):
+        return self.generator.read_decode_output(output, async_read)
+
+    def process_decode_output_host(self, handles, is_tokens):
+        return self.generator.process_decode_output_host(handles, is_tokens)
+
+    def release_request(self, slot):
+        self.generator.release_request(slot)
+
+    def release_persistent_capture(self):
+        if self.stats:
+            self.stats.close()
+        self.generator.release_persistent_capture()
