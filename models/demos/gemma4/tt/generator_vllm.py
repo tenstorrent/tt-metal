@@ -908,8 +908,10 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
             reason = "prefill requires the bounded sampler"
         elif len(self.model) != 1:
             reason = f"expected one model, got {len(self.model)}"
-        elif max_batch_size != 32:
-            reason = f"expected 32 slots, got {max_batch_size}"
+        # Gemma pads decode logits and token feedback to the sampler width. The server
+        # can expose fewer slots. can_sample_full_vocab checks the physical layout.
+        elif not 1 <= max_batch_size <= sampler.max_batch_size:
+            reason = f"server batch size {max_batch_size} outside sampler capacity {sampler.max_batch_size}"
         elif not self.model[0].sampling.can_sample_full_vocab():
             reason = "unsupported sampling layout"
         else:

@@ -880,6 +880,31 @@ def _trace_generator():
     return g
 
 
+def test_traced_chunks_reuse_the_sequential_prefill_row():
+    g = _trace_generator()
+    m = g.model[0]
+    table = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    m._active_page_tables_per_layer = [table]
+    g._install_per_layer_page_tables = lambda *args, **kwargs: None
+    for row in range(2):
+        pt = table[row : row + 1]
+        g._activate_sequential_per_layer_row(pt)
+        for start in (0, 2048):
+            g._easy_trace_prefill(
+                torch.zeros(1, 2048, dtype=torch.long),
+                page_table=pt,
+                model_id=0,
+                last_token_idx=start + 2047,
+                num_cached_tokens=start,
+                prefill_seq_len=2048,
+                force_chunk_page_table=True,
+            )
+            assert m._sequential_row_cursor == row + 1
+            assert torch.equal(m._active_page_tables_per_layer[0], pt)
+    g._clear_sequential_batch_page_tables()
+    assert m._sequential_row_cursor == 0
+
+
 @pytest.mark.usefixtures("_pad_knob")
 def test_the_traced_single_user_call_is_keyed_and_captured_at_the_gemma4_bucket():
     g = _trace_generator()
@@ -979,7 +1004,11 @@ def test_fresh_wave_releases_sampling_traces_with_decode_buffers(monkeypatch):
         (None, 32, True, 32),
         ("legacy", 32, True, 32),
         ("decode_only", 32, True, None),
-        ("decode_only", 8, True, 32),
+        ("decode_only", 1, True, None),
+        ("decode_only", 2, True, None),
+        ("decode_only", 8, True, None),
+        ("decode_only", 1, False, 32),
+        ("decode_only", 33, True, 32),
         ("decode_only", 32, False, 32),
         ("all", 32, True, 32),
     ],
@@ -997,11 +1026,12 @@ def test_plain_gemma4_sampling_bound(monkeypatch, mode, batch, eligible, expecte
     log = Mock()
     monkeypatch.setattr(vocab_sampler, "log_sampler_selection", log)
     sampler = Mock()
+    sampler.tt_sampling.max_batch_size = 32
     sampler.can_sample_full_vocab.return_value = eligible
     adapter = Gemma4ForCausalLM.__new__(Gemma4ForCausalLM)
     adapter.model = [SimpleNamespace(sampling=sampler)]
     adapter._configure_vllm_sampling(batch)
-    assert sampler.enable_full_vocab_sampling.called == (mode == "decode_only" and batch == 32 and eligible)
+    assert sampler.enable_full_vocab_sampling.called == (expected is None)
     assert adapter.model_capabilities.get("max_device_top_k") == expected
     log.assert_called_once()
     assert log.call_args.args[1] == (None if mode == "legacy" else mode)
