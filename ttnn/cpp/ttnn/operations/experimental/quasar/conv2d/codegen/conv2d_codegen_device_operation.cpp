@@ -94,8 +94,17 @@ std::vector<std::int64_t> plan_key(const cg::Plan& plan) {
         plan.lanes_local_cap,
         plan.lanes_spread,
         plan.lanes_spread_groups,
-        static_cast<std::int64_t>(plan.lanes_out_cores.size())};
+        static_cast<std::int64_t>(plan.lanes_out_cores.size()),
+        plan.spans_rows,
+        plan.spans_head,
+        plan.spans_tail,
+        plan.spans_staged,
+        static_cast<std::int64_t>(plan.spans_cores.size())};
     for (const auto& [x, y] : plan.lanes_out_cores) {
+        key.push_back(x);
+        key.push_back(y);
+    }
+    for (const auto& [x, y] : plan.spans_cores) {
         key.push_back(x);
         key.push_back(y);
     }
@@ -134,6 +143,9 @@ Conv2dCodegenDeviceOperation::program_factory_t Conv2dCodegenDeviceOperation::se
     if (params.plan.kind == cg::PlanKind::Lanes) {
         return Conv2dCodegenLanesProgramFactory{};
     }
+    if (params.plan.kind == cg::PlanKind::Spans) {
+        return Conv2dCodegenSpansProgramFactory{};
+    }
     return Conv2dCodegenProgramFactory{};
 }
 
@@ -142,14 +154,15 @@ void Conv2dCodegenDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         params.plan.kind == cg::PlanKind::Base || params.plan.kind == cg::PlanKind::Pad ||
             params.plan.kind == cg::PlanKind::Planes || params.plan.kind == cg::PlanKind::NeoChannels ||
-            params.plan.kind == cg::PlanKind::Ksplit || params.plan.kind == cg::PlanKind::Lanes,
-        "conv2d codegen: only the base plan, the PadPlan, the PlanesPlan, the NeoChannelsPlan, the KsplitPlan and the "
-        "LanesPlan have a program factory");
-    const bool store_plan = params.plan.kind == cg::PlanKind::Lanes;
+            params.plan.kind == cg::PlanKind::Ksplit || params.plan.kind == cg::PlanKind::Lanes ||
+            params.plan.kind == cg::PlanKind::Spans,
+        "conv2d codegen: only the base plan, the PadPlan, the PlanesPlan, the NeoChannelsPlan, the KsplitPlan, the "
+        "LanesPlan and the SpansPlan have a program factory");
+    const bool store_plan = params.plan.kind == cg::PlanKind::Lanes || params.plan.kind == cg::PlanKind::Spans;
     TT_FATAL(
         store_plan == inputs.store.has_value(),
-        "conv2d codegen: a LanesPlan, and no other plan, has a store: this plan is {} of them, and the call has {} "
-        "store",
+        "conv2d codegen: a LanesPlan or a SpansPlan, and no other plan, has a store: this plan is {} of them, and the "
+        "call has {} store",
         store_plan ? "one" : "none",
         inputs.store.has_value() ? "a" : "no");
     TT_FATAL(

@@ -8,10 +8,11 @@
 // every field of its plan: the base design (regimes WS2D, BAND, UNBAND, TAPS and its spans: PlanKind::Base), PADGRID
 // (PlanKind::Pad, with STAIR and BLOCKS, and its row pass for a tiled input), PLANES (PlanKind::Planes, with its wave),
 // NEO_CHANNELS (PlanKind::NeoChannels, with its head-first wave), KSPLIT (PlanKind::Ksplit: its K groups, the K slice's
-// geometry and the call's own) and LANES (PlanKind::Lanes: the weights as two lanes the engines follow). Each design's
-// program is built by its factory (conv2d_codegen_program_factory.cpp, conv2d_codegen_padgrid.cpp,
-// conv2d_codegen_planes.cpp, conv2d_codegen_neo_channels.cpp, conv2d_codegen_ksplit.cpp, conv2d_codegen_lanes.cpp and
-// at stride 2 conv2d_codegen_lanes_s2.cpp and conv2d_codegen_lanes_s2p.cpp).
+// geometry and the call's own), LANES (PlanKind::Lanes: the weights as two lanes the engines follow) and SPANS in place
+// (PlanKind::Spans). Each design's program is built by its factory (conv2d_codegen_program_factory.cpp,
+// conv2d_codegen_padgrid.cpp, conv2d_codegen_planes.cpp, conv2d_codegen_neo_channels.cpp, conv2d_codegen_ksplit.cpp,
+// conv2d_codegen_lanes.cpp and at stride 2 conv2d_codegen_lanes_s2.cpp and conv2d_codegen_lanes_s2p.cpp,
+// conv2d_codegen_spans.cpp).
 //
 // Every quantity is a function of the call's static parameters (shapes, dtypes, layouts, placements, the device's
 // grid and its static L1 sizes). The arithmetic is in double precision, term by term in a fixed order, each operation
@@ -159,6 +160,18 @@ constexpr std::array<std::pair<i64, i64>, 2> lanes_one_sender_seats(i64 grid_x, 
 // one read.
 inline constexpr i64 kLanesLocalMostRows = 16;
 inline constexpr i64 kLanesLocalReadBytes = 8192;
+// SPANS in place (PlanKind::Spans): the most tile-rows of a pass (a pass holds them x two channel tiles in half of
+// DEST); the most input rows a cluster stages ahead of its own rows, and behind them (its seam rows), where it reads
+// its own rows in place; the most reads that stage a cluster's rows; the tiles of a packet of the weights' multicast,
+// and the most packets of it (the mark rides in the last one, alone); the sticks a load may read past its input row
+// (a crossing tile-row's first half is unpacked as a whole tile, whose second half reads that far on): kept free
+// behind the staged rows, and inside the shard behind every row a cluster reads in place.
+inline constexpr i64 kSpansPassRows = 4;
+inline constexpr i64 kSpansSeamRows = 3;
+inline constexpr i64 kSpansSeamPieces = 8;
+inline constexpr i64 kSpansPacketTiles = 4;
+inline constexpr i64 kSpansMaxPackets = 7;
+inline constexpr i64 kSpansSlackSticks = 16;
 // The channel tiles of a unit of the holders' pass of every plan at stride 2, the LanesPlan's too (half of DEST:
 // device/kernels_codegen/conv2d_s2_pass.hpp).
 inline constexpr i64 kColumnsPassUnitTiles = 8;
@@ -252,7 +265,30 @@ struct Geometry {
 // the kept sticks into planes and the cores of the output's shards gather their rows of them and compute
 // (conv2d_codegen_lanes_s2.cpp), or (lanes_local, a 3x3 window) the cores of the input's shards compute and the
 // cores of the output's shards read their rows home (conv2d_codegen_lanes_s2p.cpp).
-enum class PlanKind { Base, NeoChannels, Ksplit, Planes, Pad, Lanes };
+enum class PlanKind { Base, NeoChannels, Ksplit, Planes, Pad, Lanes, Spans };
+
+// SPANS in place: a cluster's tile-rows of the output and the input rows they read (counted over the whole input,
+// image after image): in_count rows from in_first, of which local_count from local_first are the cluster's own: they
+// lie whole in its shard of the input. top_last is the last row that the first half of a crossing tile-row of the
+// cluster reads (-1: none): the tilize of that half reads kSpansSlackSticks sticks past its row, so a row up to
+// top_last is the cluster's own only with as many sticks of the shard behind it. The rows before the cluster's own
+// (head) and behind them (tail) are its seam rows, which it stages. Staged (Plan::spans_staged): no row is the
+// cluster's own, all are head rows.
+struct SpansCluster {
+    i64 first_row = 0, rows = 0;
+    i64 in_first = 0, in_count = 0;
+    i64 local_first = 0, local_count = 0;
+    i64 top_last = -1;
+    i64 head() const { return local_first - in_first; }
+    i64 tail() const { return in_first + in_count - local_first - local_count; }
+};
+
+// SPANS in place: one read that stages seam rows of a cluster: `sticks` sticks of the input from stick `first` on
+// (they lie in one shard), `to` sticks into the store's room for the seam rows. A cluster's head rows are staged from
+// the room's start on, its tail rows from the plan's spans_head rows on, a row an input row's sticks after the other.
+struct SpansPiece {
+    i64 first = 0, sticks = 0, to = 0;
+};
 
 const char* plan_kind_name(PlanKind kind);
 
@@ -349,6 +385,15 @@ struct Plan {
     i64 lanes_local_cap = 0;
     bool lanes_spread = false;
     i64 lanes_spread_groups = 0;
+    // SPANS in place (conv2d_codegen_spans.hpp): the output's shards lie on spans_cores, in their order
+    // (the native op's), spans_rows tile-rows each (the native op's even height); spans_head / spans_tail: the most
+    // seam rows any cluster stages ahead of / behind its own rows. In place, spans_cores are the cores of the input's
+    // shards, shard for shard, and a cluster reads its own rows where they lie. spans_staged: the input's shards lie
+    // elsewhere (or hold too few of their clusters' rows), so every cluster stages all the rows it reads, as head
+    // rows, and unpacks them from its store.
+    i64 spans_rows = 0, spans_head = 0, spans_tail = 0;
+    bool spans_staged = false;
+    std::vector<std::pair<i64, i64>> spans_cores;
 
     i64 C() const { return kCompute; }
     i64 n_b() const;
@@ -645,6 +690,19 @@ struct Plan {
     // band row `row` of the row parity reads: row -1 the row above the core's first; nullopt for a row of zeros)
     std::optional<i64> lanes_local_row_stick(i64 shard, const LanesLocalRows& rows, i64 row, i64 row_parity) const;
     bool lanes_local_engine_tile(i64 shard, const LanesLocalRows& rows, i64 tile, i64 row_parity) const;
+    // SPANS in place. Cluster m's tile-rows and input rows; a NEO's run of a cluster's tile-rows (NEO t takes
+    // tile-rows [t q, (t + 1) q) of the cluster, q = spans_neo_rows()); the tiles of the weights' multicast (the bias
+    // tiles and the weight's, up to whole packets); the sticks from one staged row to the next (an input row) and of
+    // the store's room for them; the store's tiles (conv2d_spans.hpp has its layout); the sticks by which the
+    // unpacker's descriptor of the input's shard lies below it, so that every stick a cluster reads has a position
+    // of zero or more (staged: none, the positions count from the store's room).
+    SpansCluster spans_cluster(i64 m) const;
+    std::vector<SpansPiece> spans_pieces(i64 m) const;
+    i64 spans_neo_rows() const;
+    i64 spans_payload_tiles() const;
+    i64 spans_seam_sticks() const;
+    i64 spans_store_tiles() const;
+    i64 spans_under_sticks() const { return spans_staged ? 0 : spans_head * geo.w; }
     // The head-first wave: its shares in K tile-rows (PLANES: its own cut of the slice), their count, its DRAM readers
     // a group, and whether the plan's wave is the head-first one for N groups of `rects` rectangles each
     std::vector<i64> head_rows() const;
@@ -687,9 +745,10 @@ struct PlanInputs {
     i64 l1_alignment = 16;
     // The call gives up its input (conv_config.deallocate_activation on an input in L1): a plan may overwrite it.
     bool input_freed = false;
-    // The LanesPlan at stride 2: the cores (x, y), in shard order, of the shards in which the native op returns the
-    // call's output and their tile-rows (empty / 0 where the native op's output is not height-sharded in L1, 0
-    // tile-rows where its shards are not whole tile-rows): the plan packs the output into exactly those.
+    // SPANS in place and the LanesPlan at stride 2: the cores (x, y), in shard order, of the shards in which the
+    // native op returns the call's output and their tile-rows (empty / 0 where the native op's output is not
+    // height-sharded in L1, 0 tile-rows where its shards are not whole tile-rows): the plan packs the output into
+    // exactly those.
     std::vector<std::pair<i64, i64>> native_out_cores;
     i64 native_out_rows = 0;
 };

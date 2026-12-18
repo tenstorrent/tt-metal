@@ -4,6 +4,7 @@
 
 #include "conv2d_nanobind.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -257,6 +258,32 @@ void bind_conv2d_route(nb::module_& mod) {
                         result["bias_rows"] = plan.lanes_bias_rows;
                         result["spread"] = plan.lanes_spread;
                         result["spread_groups"] = plan.lanes_spread_groups;
+                    }
+                    if (plan.kind == cg::PlanKind::Spans) {
+                        result["rows"] = plan.spans_rows;
+                        result["neo_rows"] = plan.spans_neo_rows();
+                        result["seam_head_rows"] = plan.spans_head;
+                        result["seam_tail_rows"] = plan.spans_tail;
+                        result["store_tiles"] = plan.spans_store_tiles();
+                        result["staged"] = plan.spans_staged;
+                        // In place: the fewest sticks of a cluster's shard behind the last row that the first
+                        // half of a crossing tile-row reads there (its load reads kSpansSlackSticks sticks past the
+                        // row); a shard's sticks where no cluster has such a row.
+                        if (!plan.spans_staged) {
+                            cg::i64 slack = plan.geo.in_shard_rows;
+                            for (cg::i64 m = 0; m < plan.g_m; ++m) {
+                                const cg::SpansCluster cluster = plan.spans_cluster(m);
+                                const cg::i64 own_last = cluster.local_first + cluster.local_count - 1;
+                                if (cluster.rows != 0 && cluster.local_count != 0 &&
+                                    cluster.top_last >= cluster.local_first) {
+                                    slack = std::min(
+                                        slack,
+                                        (m + 1) * plan.geo.in_shard_rows -
+                                            (std::min(cluster.top_last, own_last) + 1) * plan.geo.w);
+                                }
+                            }
+                            result["own_slack_sticks"] = slack;
+                        }
                     }
                     if (plan.kind == cg::PlanKind::Ksplit) {
                         result["g_k"] = plan.g_k;
