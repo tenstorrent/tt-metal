@@ -10,6 +10,9 @@
 #include "events.hpp"
 #ifdef MOE_PAYLOAD
 #include "projection_io.hpp"
+#ifdef NEMO_GATE_READERS
+#include "route_rows.hpp"
+#endif
 #ifdef NEMO_OVERLAP_SUM
 #include "weighted_io.hpp"
 #endif
@@ -43,7 +46,14 @@ uint64_t remote(uint32_t xy, uint32_t offset) { return get_noc_addr(xy >> 16, xy
 void kernel_main() {
     events::stamp(0);
 #ifdef MOE_PAYLOAD
-    projection::run();
+#ifdef NEMO_GATE_READERS
+    if (get_arg_val<uint32_t>(0) % 4 < NEMO_GATE_READERS) {
+        route_rows<17>();
+    } else
+#endif
+    {
+        projection::run();
+    }
 #endif
     events::stamp(1);
     const uint32_t slot = get_arg_val<uint32_t>(0);

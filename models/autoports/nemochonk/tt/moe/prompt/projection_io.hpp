@@ -5,6 +5,13 @@
 #include "shared_width.hpp"
 #include "events.hpp"
 namespace projection {
+inline uint32_t arg(uint32_t i) {
+#ifdef NEMO_PROJECTION_OFFSET
+    return get_arg_val<uint32_t>(NEMO_PROJECTION_OFFSET + i);
+#else
+    return get_arg_val<uint32_t>(i);
+#endif
+}
 constexpr uint32_t role = get_compile_time_arg_val(0);
 constexpr uint32_t batch = get_compile_time_arg_val(2);
 constexpr uint32_t helpers = get_compile_time_arg_val(3);
@@ -16,7 +23,7 @@ constexpr auto accessor = TensorAccessorArgs<5>();
 constexpr uint32_t workers = 41, fabric = workers + helpers, shared = fabric + links;
 void signal(uint32_t first, uint32_t n, uint32_t sem, uint32_t amount = 1) {
     for (uint32_t i = 0; i < n; ++i) {
-        uint32_t xy = get_arg_val<uint32_t>(first + i);
+        uint32_t xy = arg(first + i);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(sem)), amount);
     }
     noc_async_atomic_barrier();
@@ -49,7 +56,7 @@ void await_readers(uint32_t panel) {
     noc_semaphore_wait_min(ack, 40 * (0x01010101u & (~0u << shift)));
 }
 void distribute(uint32_t index) {
-    auto x = TensorAccessor(accessor, get_arg_val<uint32_t>(36), 6144);
+    auto x = TensorAccessor(accessor, arg(36), 6144);
     for (uint32_t start = 0; start < batch; start += 128) {
         uint32_t panel = start / 128;
         if (panel >= 4) {
@@ -93,7 +100,7 @@ void collect(uint32_t start, uint32_t index) {
         const uint32_t buf = get_write_ptr(27);
         for (uint32_t t = 0; t < lanes; ++t) {
             uint32_t lane = (t + index) % lanes;
-            uint32_t xy = get_arg_val<uint32_t>(tilers + begin + lane);
+            uint32_t xy = arg(tilers + begin + lane);
             noc_async_read_one_packet(get_noc_addr(xy >> 16, xy & 65535, src), buf + lane * 6 * 2048, 6 * 2048);
         }
         noc_async_read_barrier();
@@ -109,7 +116,7 @@ void collect(uint32_t start, uint32_t index) {
 #endif
     for (uint32_t t = 0; t < 16; ++t) {
         uint32_t lane = (t + index) % 16;
-        uint32_t xy = get_arg_val<uint32_t>(tilers + lane);
+        uint32_t xy = arg(tilers + lane);
         noc_async_read_one_packet(get_noc_addr(xy >> 16, xy & 65535, src), buf + lane * 6 * 2048, 6 * 2048);
     }
     noc_async_read_barrier();
@@ -125,12 +132,12 @@ void run() {
     if constexpr (role == 0) {
         events::stamp(0);
 #ifdef NEMO_GUARD_PROJECTION
-        if (get_arg_val<uint32_t>(0) == 0) {
+        if (arg(0) == 0) {
             events::seed();
         }
 #endif
     }
-    uint32_t index = get_arg_val<uint32_t>(0);
+    uint32_t index = arg(0);
     if constexpr (role == 24) {
         if (index % 4 >= 2) {
 #ifdef NEMO_L1_PROJECTION
@@ -147,9 +154,9 @@ void run() {
         constexpr uint32_t half = role == 24 ? 64 : 32;
 #if defined(NEMO_SHARED_TILES) || !defined(NEMO_L1_PROJECTION)
         const uint32_t stripes = pass == 0 ? 3 : 1;
-        auto x = TensorAccessor(accessor, get_arg_val<uint32_t>(offset), stripes * 2048);
+        auto x = TensorAccessor(accessor, arg(offset), stripes * 2048);
 #endif
-        auto y = TensorAccessor(accessor, get_arg_val<uint32_t>(offset + 1), page);
+        auto y = TensorAccessor(accessor, arg(offset + 1), page);
         const uint32_t sem = pass == 0 ? 0 : (pass == 1 ? 4 : 6);
 #ifndef NEMO_SHORTCUT_PANELS
 #ifdef NEMO_SHARED_PANELS
@@ -237,8 +244,8 @@ void run() {
             // Each producer has completed the previous compute step
             // before pushing its tilized slice and signalling semaphore 1.
             // CB27 has identical offsets and page order on the rectangle.
-            const auto lo = get_arg_val<uint32_t>(shared);
-            const auto hi = get_arg_val<uint32_t>(shared + 31);
+            const auto lo = arg(shared);
+            const auto hi = arg(shared + 31);
             const auto a = noc_index == 0 ? lo : hi;
             const auto b = noc_index == 0 ? hi : lo;
             const auto target = get_noc_multicast_addr(
@@ -250,7 +257,7 @@ void run() {
 #else
             for (uint32_t j = 0; j < 32; ++j) {
                 const uint32_t lane = (j + index) % 32;
-                const uint32_t xy = get_arg_val<uint32_t>(shared + lane);
+                const uint32_t xy = arg(shared + lane);
                 const uint64_t src = get_noc_addr(xy >> 16, xy & 65535, get_read_ptr(30));
                 noc_async_read_one_packet(src, get_write_ptr(27) + lane * width * 2048, width * 2048);
             }

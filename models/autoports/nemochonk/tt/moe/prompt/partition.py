@@ -162,6 +162,15 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     else ([0, 0] + own if own else [])
                 ),
             ]
+            if full and full.gate_readers and k == 24 and lane < full.gate_readers:
+                # The projection phase runs on the other network for these
+                # workers. The expert phase keeps its bank-affine placement.
+                assert not own and len(rd[c.x][c.y]) == 16
+                writer_args = list(wr[c.x][c.y])
+                reader_args = list(rd[c.x][c.y])
+                writer_args[17:22] = reader_args[11:16]
+                rd[c.x][c.y] = reader_args + writer_args
+                wr[c.x][c.y] = writer_args
             cm[c.x][c.y] = [int(k == 32 or lane < 2), int(lane == 3), (rows + 7 - bank) // 8]
         ct = [k, capacity, rows, full.h if full else 0, full.links if full else 0]
         # Keep each barrier and its requests on the same data mover.
@@ -199,6 +208,22 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     ),
                 ]
             )
+            if full and full.gate_readers and k == 24:
+                assert full.gate_readers in (1, 2) and full.gate_panels and full.stream_plan
+                assert full.projection_ahead == 4 and not Pipeline.assemble_up
+                for op in kernels[-2:]:
+                    op.defines = [*op.defines, ("NEMO_GATE_READERS", str(full.gate_readers))]
+                # The BRISC now runs the streamed router, and the NCRISC
+                # needs the same gather configuration as the other writers.
+                kernels[-1].defines = [*kernels[-1].defines, ("NEMO_STREAM_PLAN", "1")]
+                kernels[-2].defines = [
+                    *kernels[-2].defines,
+                    ("NEMO_PROJECTION_OFFSET", "16"),
+                    ("NEMO_PROJECTION_PIECES", "4"),
+                    ("NEMO_SHORTCUT_PANELS", "1"),
+                    ("NEMO_L1_PROJECTION", "1"),
+                    ("NEMO_MOE_WINDOW", str(full.window)),
+                ]
         kernels.append(
             kernel(
                 "partition_compute.cpp",

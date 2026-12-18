@@ -7,14 +7,15 @@
 #include "../topk.hpp"
 #include "events.hpp"
 
+template <uint32_t base_arg = 11>
 void route_rows() {
     constexpr auto a = TensorAccessorArgs<5>();
     constexpr uint32_t rows = get_compile_time_arg_val(2);
-    const uint32_t first = get_arg_val<uint32_t>(11);
-    const uint32_t planner = get_arg_val<uint32_t>(12);
-    auto bias = TensorAccessor(a, get_arg_val<uint32_t>(13), 2048);
-    auto scores = TensorAccessor(a, get_arg_val<uint32_t>(14), 2048);
-    auto selected = TensorAccessor(a, get_arg_val<uint32_t>(15), 128);
+    const uint32_t first = get_arg_val<uint32_t>(base_arg + 0);
+    const uint32_t planner = get_arg_val<uint32_t>(base_arg + 1);
+    auto bias = TensorAccessor(a, get_arg_val<uint32_t>(base_arg + 2), 2048);
+    auto scores = TensorAccessor(a, get_arg_val<uint32_t>(base_arg + 3), 2048);
+    auto selected = TensorAccessor(a, get_arg_val<uint32_t>(base_arg + 4), 128);
     const uint32_t scratch = get_write_ptr(22);
     noc_async_read(bias.get_noc_addr(0), scratch, 2048);
     auto record = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + 4096);

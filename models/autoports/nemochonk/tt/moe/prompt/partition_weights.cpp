@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "route_rows.hpp"
+#ifdef NEMO_GATE_READERS
+#include "projection_io.hpp"
+#endif
 
 #include "partition_probe.hpp"
 #include "assignment.hpp"
@@ -11,7 +14,14 @@ void kernel_main() {
     const auto lane = get_arg_val<uint32_t>(1);
 #ifdef MOE_PAYLOAD
     read_projection();
-    route_rows();
+#ifdef NEMO_GATE_READERS
+    if (lane < NEMO_GATE_READERS) {
+        projection::run();
+    } else
+#endif
+    {
+        route_rows();
+    }
     if (lane == 3) {
         return;
     }

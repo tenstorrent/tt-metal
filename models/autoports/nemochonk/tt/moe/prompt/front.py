@@ -34,6 +34,7 @@ class Prompt:
     pull_rows = 8
     gate_panels = True
     planner = 0
+    gate_readers = 0
     route_rows = None
     share_tiles = False
     paired_shared = None

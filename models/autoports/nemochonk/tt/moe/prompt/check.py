@@ -240,6 +240,7 @@ def main():
     p.add_argument(
         "--projection-ahead", type=int, nargs="+", choices=(0, 1, 2, 4, 6, 8), default=[int(Prompt.projection_ahead)]
     )
+    p.add_argument("--gate-readers", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.gate_readers])
     p.add_argument("--planner", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.planner])
     p.add_argument("--route-rows", type=int, nargs="+", choices=(224, 168, 112), default=[Prompt.route_rows])
     p.add_argument("--async-notify", type=int, nargs="+", choices=range(4), default=[Pipeline.async_notify])
@@ -309,6 +310,7 @@ def main():
                     lag,
                     notify,
                     route_rows,
+                    gate_readers,
                     planner,
                     packet_tiles,
                     mode,
@@ -327,6 +329,7 @@ def main():
                     a.w1_lag,
                     a.async_notify,
                     a.route_rows,
+                    a.gate_readers,
                     a.planner,
                     a.packet_tiles,
                     a.read_mode,
@@ -359,6 +362,8 @@ def main():
                     print("packet tiles", packet_tiles, flush=True)
                     Prompt.projection_ahead = ahead
                     Prompt.route_rows = route_rows
+                    Prompt.gate_readers = gate_readers
+                    print("gate readers", gate_readers, flush=True)
                     Prompt.planner = planner
                     print("planner", planner, flush=True)
                     print("route rows", route_rows, flush=True)
