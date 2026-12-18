@@ -13,6 +13,27 @@ inline void barrier(control::Group group, unsigned local) {
     }
     group.await(4, 1);
 }
+#ifdef INK_ROW_STREAM
+inline void publish(unsigned n) {
+    // Signal n says local slot n is complete (unless n == slots)
+    // and all packets for the peer's slot n-1 have been received.
+    // Both transport RISCs consume this event without resetting it.
+    if (n) {
+        auto* count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(45));
+        noc_semaphore_wait_min(count, n * 3);
+    }
+    Semaphore<>(n).up(Noc(), get_arg_val<uint32_t>(43), get_arg_val<uint32_t>(44), 1);
+}
+inline void exchange(const Job& p) {
+    publish(p.slots());
+    auto* first = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(45));
+    auto* second = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(46));
+    noc_semaphore_wait_min(second, 6 * p.slots());
+    noc_semaphore_set(first, 0);
+    noc_semaphore_set(second, 0);
+    Noc().async_atomic_barrier();
+}
+#else
 inline void exchange(const Job& p) {
     const auto px = get_arg_val<uint32_t>(43), py = get_arg_val<uint32_t>(44);
     const Noc noc;
@@ -27,6 +48,7 @@ inline void exchange(const Job& p) {
     step(0, 3 * p.slots());
     step(1, 6 * p.slots());
 }
+#endif
 }  // namespace ink::distributed
 void kernel_main() {
     using namespace ink;
@@ -41,6 +63,9 @@ void kernel_main() {
         if (!p.own(slot)) {
             Noc().async_write_zeros(rows, 12288, {.offset_bytes = slot * 12288});
             Noc().write_zeros_l1_barrier();
+#ifdef INK_ROW_STREAM
+            distributed::publish(slot - p.first());
+#endif
             continue;
         }
         for (unsigned half = 0; half < 2; ++half) {
@@ -68,6 +93,9 @@ void kernel_main() {
             noc_async_write_barrier();
             result.pop_front(3);
         }
+#ifdef INK_ROW_STREAM
+        distributed::publish(slot - p.first());
+#endif
     }
     distributed::exchange(p);
 #ifdef INK_ROW_PULL

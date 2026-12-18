@@ -18,23 +18,76 @@ void kernel_main() {
 #else
     constexpr uint32_t stage = 1;
 #endif
+#ifndef INK_ROW_STREAM
     const uint32_t blocks = chunk << stage;
     // Exchange disjoint quarters, then the complete contiguous pairs.
     // The destination on every chip uses the origin's rank, not the
     // receiver's rank. Neither phase changes the local source slots.
     const uint32_t source = DataflowBuffer(20).get_read_ptr() + (rank >> stage) * blocks * 4096;
     const uint32_t destination = source;
+#endif
     line.open<2>(stage, connection_arg);
     line.arrive(barrier_addr);
     auto* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_addr);
     noc_semaphore_wait_min(arrived, 1);
     noc_semaphore_set(arrived, 0);
+#ifndef INK_ROW_STREAM
     Semaphore<>(stage).wait(stripes);
+#endif
     DataflowBuffer staging(21 + stage);
     volatile PACKET_HEADER_TYPE* headers[burst];
     for (uint32_t j = 0; j < burst; ++j) {
         headers[j] = PacketHeaderPool::allocate_header();
     }
+#ifdef INK_ROW_STREAM
+    // The worker address is identical on each rank. Stage zero sends
+    // only this rank's quarter. Stage one sends that same quarter over
+    // the second edge and forwards the first edge's previous slot.
+    const unsigned slots = chunk / 3;
+    auto send = [&](unsigned owner, unsigned part) {
+        const auto offset = (owner * chunk + part * 3) * 4096;
+        const auto addr = DataflowBuffer(20).get_read_ptr() + offset;
+        auto fetch = [&](unsigned s) {
+            const uint32_t xy = get_arg_val<uint32_t>(4 + s);
+            noc.async_read(
+                UnicastEndpoint{},
+                staging,
+                3 * 4096,
+                {.noc_x = xy & 255, .noc_y = xy >> 8, .addr = addr},
+                {.offset_bytes = (s & 1) * burst * 4096});
+        };
+        fetch(0);
+        for (unsigned s = 0; s < stripes; ++s) {
+            noc.async_read_barrier();
+            if (s + 1 < stripes) {
+                fetch(s + 1);
+            }
+            const uint32_t xy = get_arg_val<uint32_t>(4 + s);
+            const uint32_t x = xy & 255, y = xy >> 8;
+            for (unsigned j = 0; j < 3; ++j) {
+                fabric_multicast_noc_fused_unicast_with_atomic_inc(
+                    &line.connection,
+                    headers[j],
+                    staging.get_write_ptr() + ((s & 1) * burst + j) * 4096,
+                    4096,
+                    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                        safe_get_noc_addr(x, y, addr + j * 4096, 0), safe_get_noc_addr(x, y, counter_addr, 0), 1, true},
+                    1,
+                    line.range);
+            }
+            noc.async_writes_flushed();
+        }
+    };
+    for (unsigned n = 0; n < slots + stage; ++n) {
+        Semaphore<>(n).wait(stripes);
+        if (n < slots) {
+            send(rank, n);
+        }
+        if (stage && n) {
+            send(rank ^ 1, n - 1);
+        }
+    }
+#else
     for (uint32_t s = 0; s < stripes; ++s) {
         const uint32_t xy = get_arg_val<uint32_t>(4 + s);
         const uint32_t x = xy & 255, y = xy >> 8;
@@ -69,6 +122,7 @@ void kernel_main() {
             noc.async_writes_flushed();
         }
     }
+#endif
     line.close();
     noc.async_full_barrier();
 }

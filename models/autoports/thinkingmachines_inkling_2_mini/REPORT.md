@@ -1,4 +1,4 @@
-Current item: overlap TP4 prompt row communication and controller computation | started 2026-12-18 20:10:08 UTC | next: verify all API outcomes then time the streamed row kernels | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
+Current item: handle repeated scheduling of one replay request after a passing API suite | started 2026-12-18 20:11:45 UTC | next: rerun all 22 API tests and both recorded trajectories | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
 
 # Inkling 2 Mini on QB2
 
@@ -1441,3 +1441,7 @@ At aa4ffc3bc4c the 2048-row controlled front was 9.20–9.28 ms, before SFPU con
 ### Ordered overlap for distributed prefill
 
 574048901fb built the contiguous gather in 0.017 h. The new math, pack, unpack and writer kernels compiled independently. For a controlled front over 2048 rows, the first and second exchanges transfer respectively 7.08 and 14.16 MB per link across two launches, or ≥142 and ≥283 µs at 50 GB/s. Using the 9.1 GB/s realized by the standalone FP32 reduction as a guide, sequential exchanges can take ~2.33 ms per visit. Send both directions the locally finished stripes and forward the opposite quarter one slot later. Use one semaphore per slot plus a final acknowledgement to bound scattering across the 48 workers on each link. Target 1–1.6 ms less time per controlled visit (24–38 ms per 2048 tokens), estimated 0.12 h implementation plus 0.02 device h.
+
+### HTTP diagnostic at 32a3c87bc37
+
+The second launch using a TTI-local output directory passed **22/22** unique parameter tests in 590.09 s. No parameter failures. Host 8698/8698, full and filtered device draws both zero, 3464 new prefill positions. The injected diagnostic logits processor forces host sampling. Keep this separate from the measured production server. Immediately afterwards the first replay produced HTTP 500 when the runner called update_state with an active replay turn. Its memory-mapped output contained exactly one completed score vector of 67. The pinned TT runner removes temporarily unscheduled rows and can later add their cached state in _update_states. Implement and check reattachment of the same active stream with exact prefix agreement before continuing. Estimated 0.06 h plus a fresh 22-test run and replay.
