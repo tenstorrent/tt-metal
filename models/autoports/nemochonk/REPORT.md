@@ -1,4 +1,4 @@
-Current item: Use the 16 idle workers in 128-row expert programs | Started 2026-12-18T21:47:03Z | Next: Compare four-lane fp32 snapshots and inspect projection overlap timings | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Bind rotating GDP output work and half-panel decay for 4096-row prompts | Started 2026-12-18T21:50:08Z | Next: Profile handoff across DSA query blocks and inspect service precision | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1246,3 +1246,7 @@ T8192 integration estimate 0.18 h after separate binding work, opt-in for the st
 21:49 UTC. Four-stream T128 candidate 0.033 h. Keep the T128 planner layout (48 halfwords, 51552 B) including both 64-row watermarks. Matched credit counters with the eight existing sum workers. Verified ownership of 143136 expert assignments per schedule with cuts after 3, 24, 48 or 96 groups, every possible readiness watermark, offsets and order under UBSan plus 759416 assignments for the original T4096 case. Host checks 227+7 passed.
 
 1797630433 b333e6960e, T4096 through B16, weights with shadow V, split experts and full shared W1. Extra GDP mode bits 36 and 62 produced identical final logits and all 28409856 recurrent bytes (history and state). Paired breakdown GDP 127.697→124.711 ms, whole prompt synchronized 497.527→493.772 ms. The 2.986 ms GDP gain is close to 3.37 ms projected. Original uninterrupted 485.197 ms. Estimate 0.05 h to test the candidate through the adapter on T4096 before carrying through to HTTP.
+
+T128 GDP feasibility 0.047 h engineering, 0.16 h estimated. Old 1797570069 measured about 73 µs entry, 113 µs W1, 100 µs until first gate panel, 53 µs W2 tail, 56 µs TP and residual and 53 µs unmarked. With 38 workers a 12-tile K slice and two 64-row panels use eight FP32 destination tiles. Compute bound 91.0→72.8 µs, BF16 bank bound unchanged at 122.88 µs, mixed 79.68→88.32 µs. Prefetch during entry can cover 23.04 or 16.56 µs, recurrence overlaps the second panel. Estimated total gain 50–90 µs/BF16 layer, less on mixed. Authorizing an isolated 0.30 h implementation and a 0.03 h device profile.
+
+21:50 UTC. Added --rolling-gdp (0.015 h), with 228+7 host checks. Restrict to 4096-row GDP launches on the tested split and shadow V combination. Retain the earlier schedule on every smaller and larger bucket. Reject overlapping overrides in the paired comparison. Compare 1797630433 and the local plans control, then time with HTTP if still faster.

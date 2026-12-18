@@ -6,7 +6,7 @@ import os
 import torch
 
 from . import million_scan
-from .dispatch import prompt_buckets
+from .dispatch import prompt_buckets, prompt_gdp_mode
 from .gdp.connection import Exchange
 from .gdp.mixer import ProjectionPair, allocate
 from .moe.prompt.front import bind_prompt
@@ -51,6 +51,7 @@ class Prefill:
     standard_dsa = True
     later_gdp_mode = None
     ordered_layers = 0
+    rolling_gdp = False
 
     def __init__(self, model, cache, sizes=None):
         self.rt = rt = Runtime(model.mesh, sampler=False)
@@ -82,7 +83,7 @@ class Prefill:
                 mode = self.gdp_mode
                 if self.later_gdp_mode is not None and i >= self.ordered_layers:
                     mode = self.later_gdp_mode
-                pair = ProjectionPair(layer, mode=mode if kind == "M" else 0)
+                pair = ProjectionPair(layer, mode=prompt_gdp_mode(mode, rows, self.rolling_gdp) if kind == "M" else 0)
                 if kind == "*" and 32768 <= self.table.shape[-1] * 32 < 262144:
                     pair.stage.parallel_select = True
                     pair.stage.dual_sender = True

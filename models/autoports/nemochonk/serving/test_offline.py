@@ -100,6 +100,29 @@ class Offline(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Rolling projection"):
                 offline.resolve([f for f in opts if f != flag])
 
+    def test_rolling_trace(self):
+        import contextlib
+        import io
+
+        from ..tt.dispatch import prompt_gdp_mode
+        from .shadow import MODE
+        from .sweep import flags
+
+        opts = "--users 16 --context 73728 --prefill-4096 --chunk 4096 --shadow-v --dual --rolling-gdp -- data --parts --lengths 4096".split()
+        profile, _ = offline.resolve(["prompt", *opts])
+        self.assertEqual(launch.weight_environment(profile)["NEMO_ROLLING_GDP"], "1")
+        self.assertIn("--rolling-gdp", flags(profile))
+        for n in (128, 256, 512, 1024, 2048, 4096, 8192):
+            self.assertEqual(prompt_gdp_mode(MODE, n, True), 4617344928039534587 if n == 4096 else MODE)
+            self.assertEqual(prompt_gdp_mode(MODE, n, False), MODE)
+        with self.assertRaises(ValueError):
+            prompt_gdp_mode(0, 4096, True)
+        with self.assertRaisesRegex(ValueError, "unmodified control"):
+            offline.resolve(["gdp", *opts])
+        for flag in ("--dual", "--shadow-v", "--prefill-4096"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                offline.resolve(["prompt", *["--no-" + flag[2:] if f == flag else f for f in opts]])
+
     def test_conversation(self):
         import contextlib
         import io

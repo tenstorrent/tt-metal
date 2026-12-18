@@ -76,6 +76,8 @@ def resolve(argv):
         ring_kib=opt.ring_kib,
     )
     if kind == "gdp":
+        if opt.rolling_gdp:
+            raise ValueError("Rolling projection comparison requires an unmodified control")
         from .shadow import MODE
 
         if not (opt.shadow_v and opt.dual and opt.prefill_4096 and opt.chunk == 4096 and "--parts" in rest):

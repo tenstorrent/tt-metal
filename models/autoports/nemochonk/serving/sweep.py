@@ -92,6 +92,7 @@ def flags(args):
         "pack_mixed",
         "pack_dsa",
         "pack_head",
+        "rolling_gdp",
         "local_plans",
         "batch_unpack",
         "stripe_decode",
@@ -318,6 +319,7 @@ def run(base, args, stats, ids):
                 "pack_mixed",
                 "pack_dsa",
                 "pack_head",
+                "rolling_gdp",
                 "local_plans",
                 "batch_unpack",
                 "stripe_decode",
@@ -331,6 +333,10 @@ def run(base, args, stats, ids):
                     info[key] = getattr(args, key)
             if getattr(args, "shadow_v", False):
                 info.update(gdp_mode=shadow.MODE, bfp8_gdp_columns=shadow.columns(), chunk=args.chunk)
+                if getattr(args, "rolling_gdp", False):
+                    from ..tt.dispatch import prompt_gdp_mode
+
+                    info["gdp_mode_4096"] = prompt_gdp_mode(shadow.MODE, 4096, True)
                 if users == 1:
                     info["prompt_bfp8_gdp_columns"] = shadow.columns(
                         min(length, args.chunk), prefill_256=getattr(args, "prefill_256", False)

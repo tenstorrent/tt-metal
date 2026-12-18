@@ -31,6 +31,14 @@ WIDE_TRACE_BYTES = 160_000_000
 TRACE_BYTES_4096 = {0: 96_000_000, 4: 128_000_000, 8: 160_000_000, 16: 192_000_000}
 
 
+def prompt_gdp_mode(mode, rows, rolling):
+    if rolling and rows == 4096:
+        if mode != 5658840892669947:
+            raise ValueError("Rotating output helpers require ordered GDP input and direct groups")
+        return mode | (1 << 36) | (1 << 62)
+    return mode
+
+
 def protected_w1(extended):
     return CONTEXT_W1 if extended else SENSITIVE_W1
 
