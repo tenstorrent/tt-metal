@@ -174,10 +174,33 @@ class DecodeLayer:
         io1 = [bk.xb[parity], rope, bk.pos, q, k, v, self.pre.w, self.pre.gam(bk.th)] + (list(kv8) if kv8 else [])
         attn = bk.attn[self.kind]
         xres, xo, xob = bk.xf[parity], bk.xf[1 - parity], bk.xb[1 - parity]
+        # GEMMA4_P4_PROF_LAYER=i: layer i's P4 writes its stage stamps (tests/test_post_attn.py show_prof) to self.p4prof
+        prof = None
+        if os.environ.get("GEMMA4_P4_PROF_LAYER") == str(self.i):
+            prof = self.p4prof = ttnn.from_torch(
+                torch.zeros(p4.NW + 3, 64, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
         pr4 = p4.build_program(
-            self.mesh, self.post, attn, xres, xo, xob, bk.B, ready_sem, th=bk.th, num_bufs=P4_NBUF, block_tiles=P4_BLOCK
+            self.mesh,
+            self.post,
+            attn,
+            xres,
+            xo,
+            xob,
+            bk.B,
+            ready_sem,
+            th=bk.th,
+            num_bufs=P4_NBUF,
+            block_tiles=P4_BLOCK,
+            prof=prof,
         )
         io4 = [attn, xres, xo, xob, self.post.w["o"], self.post.w["gu"], self.post.w["d"], self.post.gam(bk.th)]
+        io4 += [prof] if prof is not None else []
         self.progs[key] = (pr1, io1, pr4, io4)
         return self.progs[key]
 

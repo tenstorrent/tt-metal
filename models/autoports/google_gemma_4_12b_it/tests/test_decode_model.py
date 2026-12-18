@@ -131,6 +131,13 @@ def main():
                 ts.append((time.perf_counter() - t) / n)
                 M.set_inputs(bk, [1] * B, [ctx - n - 1] * B)
             ttnn.release_trace(mesh, tid)
+            pl = os.environ.get("GEMMA4_P4_PROF_LAYER")
+            if pl:
+                from models.autoports.google_gemma_4_12b_it.tests.test_post_attn import show_prof
+
+                for di, pt in enumerate(ttnn.get_device_tensors(M.layers[int(pl)].p4prof)):
+                    print(f"  P4 stamps layer {pl} chip {di}:")
+                    show_prof(ttnn.to_torch(pt).to(torch.int64) & 0xFFFFFFFF, 221e-6)
             ms = sorted(ts)[1] * 1e3
             print(f"TIME B={B} ctx={ctx}: {ms:.2f} ms/step  {B/ms*1e3:.1f} tok/s total", flush=True)
             cache.deallocate()
