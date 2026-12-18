@@ -126,10 +126,10 @@ Tensor unary_impl(
                       input_tensor.logical_shape(),
                       tt::tt_metal::TensorLayout(
                           output_dtype, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), sharded_memory_config));
-        const uint32_t l1_alignment =
-            tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
+        const auto device_properties = tt::tt_metal::experimental::get_device_properties(*input_tensor.device());
+        const uint32_t l1_alignment = device_properties.node_local_mem_alignment();
         if (!get_shard_specs(input_tensor.tensor_spec(), output_spec, l1_alignment).has_value() &&
-            !get_rm_page_units(input_tensor.tensor_spec(), output_spec).aligned) {
+            !get_rm_page_units(input_tensor.tensor_spec(), output_spec, device_properties).aligned) {
             const auto input_interleaved =
                 input_tensor.memory_config().is_sharded()
                     ? ttnn::to_memory_config(

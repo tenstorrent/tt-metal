@@ -11,6 +11,10 @@
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/types.hpp"
 
+namespace tt::tt_metal {
+class MetalDeviceProperties;
+}  // namespace tt::tt_metal
+
 namespace ttnn::operations::data_movement::indexed_fill {
 
 // Byte alignment of the ROW_MAJOR data DFB slots on the native and shard-local paths. The reader kernel's
@@ -36,7 +40,8 @@ bool is_native_indexed_fill_sharding(
     const tt::tt_metal::TensorSpec& input_a_spec,
     const tt::tt_metal::TensorSpec& input_b_spec,
     const tt::tt_metal::TensorSpec& batch_id_spec,
-    const tt::tt_metal::MemoryConfig& output_memory_config);
+    const tt::tt_metal::MemoryConfig& output_memory_config,
+    const tt::tt_metal::MetalDeviceProperties& device_properties);
 
 // Worker-grid selection priority:
 //   1. explicit output shard grid (memory_config has a shard_spec) -> that grid
@@ -66,7 +71,8 @@ tt::tt_metal::CoreRangeSet get_indexed_fill_worker_grid(
 bool is_shard_local_indexed_fill(
     const tt::tt_metal::TensorSpec& input_a_spec,
     const tt::tt_metal::TensorSpec& input_b_spec,
-    const tt::tt_metal::MemoryConfig& output_memory_config);
+    const tt::tt_metal::MemoryConfig& output_memory_config,
+    const tt::tt_metal::MetalDeviceProperties& device_properties);
 
 // Bytes in one shard row of a ROW_MAJOR sharded input_a.
 uint32_t row_major_shard_row_bytes(const tt::tt_metal::TensorSpec& input_a_spec);
@@ -74,13 +80,17 @@ uint32_t row_major_shard_row_bytes(const tt::tt_metal::TensorSpec& input_a_spec)
 // The native and shard-local paths borrow the data DFB from the output, whose shard stores ROW_MAJOR
 // rows packed, and read straight into it. True if rows of `row_bytes` allow that: each row starts on
 // the L1 alignment, and on the DRAM alignment too when input_b is in DRAM.
-bool packed_shard_rows_readable(uint32_t row_bytes, const tt::tt_metal::TensorSpec& input_b_spec);
+bool packed_shard_rows_readable(
+    uint32_t row_bytes,
+    const tt::tt_metal::TensorSpec& input_b_spec,
+    const tt::tt_metal::MetalDeviceProperties& device_properties);
 
-// The two halves of packed_shard_rows_readable(), and the alignments they use, for validation messages.
-uint32_t packed_rows_l1_alignment();
-uint32_t packed_rows_dram_alignment();
-bool packed_rows_l1_aligned(uint32_t row_bytes);
-bool packed_rows_dram_readable(uint32_t row_bytes, const tt::tt_metal::TensorSpec& input_b_spec);
+// The two halves of packed_shard_rows_readable(), for validation messages.
+bool packed_rows_l1_aligned(uint32_t row_bytes, const tt::tt_metal::MetalDeviceProperties& device_properties);
+bool packed_rows_dram_readable(
+    uint32_t row_bytes,
+    const tt::tt_metal::TensorSpec& input_b_spec,
+    const tt::tt_metal::MetalDeviceProperties& device_properties);
 
 // True iff the tensor is sharded and the shard shape does not evenly divide the padded shape.
 bool is_uneven(const tt::tt_metal::TensorSpec& t);

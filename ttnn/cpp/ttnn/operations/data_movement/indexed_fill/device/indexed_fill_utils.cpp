@@ -9,7 +9,7 @@
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/discovery/metal_device_properties.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 
@@ -36,21 +36,26 @@ uint32_t row_major_shard_row_bytes(const tt::tt_metal::TensorSpec& input_a_spec)
     return shard.shape[1] * tt::datum_size(tt::tt_metal::datatype_to_dataformat_converter(input_a_spec.data_type()));
 }
 
-uint32_t packed_rows_l1_alignment() { return tt::tt_metal::hal::get_l1_alignment(); }
+bool packed_rows_l1_aligned(uint32_t row_bytes, const tt::tt_metal::MetalDeviceProperties& device_properties) {
+    return row_bytes % device_properties.node_local_mem_alignment() == 0;
+}
 
-uint32_t packed_rows_dram_alignment() { return tt::tt_metal::hal::get_dram_alignment(); }
-
-bool packed_rows_l1_aligned(uint32_t row_bytes) { return row_bytes % packed_rows_l1_alignment() == 0; }
-
-bool packed_rows_dram_readable(uint32_t row_bytes, const tt::tt_metal::TensorSpec& input_b_spec) {
+bool packed_rows_dram_readable(
+    uint32_t row_bytes,
+    const tt::tt_metal::TensorSpec& input_b_spec,
+    const tt::tt_metal::MetalDeviceProperties& device_properties) {
     // A DRAM input_b page lands in the packed rows at an offset that is congruent with its source
     // address only when the row is a multiple of the DRAM alignment, which the NoC requires.
     return input_b_spec.memory_config().buffer_type() != tt::tt_metal::BufferType::DRAM ||
-           row_bytes % packed_rows_dram_alignment() == 0;
+           row_bytes % device_properties.dram_alignment() == 0;
 }
 
-bool packed_shard_rows_readable(uint32_t row_bytes, const tt::tt_metal::TensorSpec& input_b_spec) {
-    return packed_rows_l1_aligned(row_bytes) && packed_rows_dram_readable(row_bytes, input_b_spec);
+bool packed_shard_rows_readable(
+    uint32_t row_bytes,
+    const tt::tt_metal::TensorSpec& input_b_spec,
+    const tt::tt_metal::MetalDeviceProperties& device_properties) {
+    return packed_rows_l1_aligned(row_bytes, device_properties) &&
+           packed_rows_dram_readable(row_bytes, input_b_spec, device_properties);
 }
 
 bool is_uneven(const tt::tt_metal::TensorSpec& t) {
@@ -81,7 +86,8 @@ bool is_native_indexed_fill_sharding(
     const tt::tt_metal::TensorSpec& input_a_spec,
     const tt::tt_metal::TensorSpec& input_b_spec,
     const tt::tt_metal::TensorSpec& batch_id_spec,
-    const tt::tt_metal::MemoryConfig& output_memory_config) {
+    const tt::tt_metal::MemoryConfig& output_memory_config,
+    const tt::tt_metal::MetalDeviceProperties& device_properties) {
     using tt::tt_metal::BufferType;
     using tt::tt_metal::TensorMemoryLayout;
 
@@ -150,7 +156,7 @@ bool is_native_indexed_fill_sharding(
 
     // The data DFB is borrowed from the output, whose shard stores rows packed.
     if (input_a_spec.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
-        !packed_shard_rows_readable(row_major_row_bytes(input_a_spec), input_b_spec)) {
+        !packed_shard_rows_readable(row_major_row_bytes(input_a_spec), input_b_spec, device_properties)) {
         return false;
     }
 
@@ -160,7 +166,8 @@ bool is_native_indexed_fill_sharding(
 bool is_shard_local_indexed_fill(
     const tt::tt_metal::TensorSpec& input_a_spec,
     const tt::tt_metal::TensorSpec& input_b_spec,
-    const tt::tt_metal::MemoryConfig& output_memory_config) {
+    const tt::tt_metal::MemoryConfig& output_memory_config,
+    const tt::tt_metal::MetalDeviceProperties& device_properties) {
     using tt::tt_metal::BufferType;
     using tt::tt_metal::TensorMemoryLayout;
 
@@ -209,7 +216,7 @@ bool is_shard_local_indexed_fill(
 
     // The data DFB is borrowed from the output, whose shard stores rows packed.
     if (input_a_spec.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
-        !packed_shard_rows_readable(row_major_shard_row_bytes(input_a_spec), input_b_spec)) {
+        !packed_shard_rows_readable(row_major_shard_row_bytes(input_a_spec), input_b_spec, device_properties)) {
         return false;
     }
 

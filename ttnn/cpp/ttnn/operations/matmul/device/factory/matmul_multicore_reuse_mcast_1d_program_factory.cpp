@@ -11,7 +11,6 @@
 #include <utility>
 
 #include "hostdevcommon/common_values.hpp"
-#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
@@ -3854,7 +3853,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
         // RawUInt16 but not UInt16). Two entries let an in0 kernel run a batch ahead of compute.
         dataflow_buffers.push_back(DataflowBufferSpec{
             .unique_id = BATCH_VALID_DFB,
-            .entry_size = tt::tt_metal::hal::get_l1_alignment(),
+            .entry_size = tt::tt_metal::experimental::get_device_properties(device).node_local_mem_alignment(),
             .num_entries = 2,
             .data_format_metadata = tt::DataFormat::RawUInt16,
         });

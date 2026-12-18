@@ -13,7 +13,6 @@
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
-#include <tt-metalium/discovery/hal.hpp>
 
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
@@ -197,10 +196,9 @@ void enumerate_core_rt_args(
 
     const auto& input = tensor_args.input;
     const bool is_row_major = input.layout() == Layout::ROW_MAJOR;
-    const auto shard_specs = get_shard_specs(
-        input.tensor_spec(),
-        output.tensor_spec(),
-        tt::tt_metal::experimental::get_device_properties(*input.device()).node_local_mem_alignment());
+    const auto device_properties = tt::tt_metal::experimental::get_device_properties(*input.device());
+    const auto shard_specs =
+        get_shard_specs(input.tensor_spec(), output.tensor_spec(), device_properties.node_local_mem_alignment());
     const bool has_sharding = shard_specs.has_value();
     const bool rm_interleaved = is_row_major && !has_sharding;
     const auto& all_device_cores = operation_attributes.worker_grid;
@@ -238,7 +236,8 @@ void enumerate_core_rt_args(
     const uint32_t input_tile_bytes = tile_size(input_df);
     const uint32_t output_tile_bytes = tile_size(output_df);
 
-    const auto units = rm_interleaved ? get_rm_page_units(input.tensor_spec(), output.tensor_spec()) : RmPageUnits{};
+    const auto units = rm_interleaved ? get_rm_page_units(input.tensor_spec(), output.tensor_spec(), device_properties)
+                                      : RmPageUnits{};
     const bool split_pages = units.input_units_per_page > 1 || units.output_units_per_page > 1;
     const uint32_t input_page_bytes =
         !rm_interleaved
@@ -266,7 +265,7 @@ void enumerate_core_rt_args(
     if (rm_interleaved && input_page_bytes > 0 && input_page_bytes < input_tile_bytes) {
         const uint32_t input_element_size = datum_size(input_df);
         const uint32_t row_width_elements = input_page_bytes / input_element_size;
-        const uint32_t l1_alignment = hal::get_l1_alignment();
+        const uint32_t l1_alignment = device_properties.node_local_mem_alignment();
         const bool unpadded = split_pages
                                   ? input_page_bytes % l1_alignment == 0 && output_page_bytes % l1_alignment == 0
                                   : input_page_bytes == static_cast<uint32_t>(input.mesh_buffer().aligned_page_size());
@@ -539,10 +538,9 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     DataFormat dfb_data_format_output = cb_dataformat_for(output.dtype());
     uint32_t single_tile_size_output = tile_size(dfb_data_format_output);
 
-    const auto shard_specs = get_shard_specs(
-        input.tensor_spec(),
-        output.tensor_spec(),
-        tt::tt_metal::experimental::get_device_properties(*input.device()).node_local_mem_alignment());
+    const auto device_properties = tt::tt_metal::experimental::get_device_properties(*input.device());
+    const auto shard_specs =
+        get_shard_specs(input.tensor_spec(), output.tensor_spec(), device_properties.node_local_mem_alignment());
     const bool has_sharding = shard_specs.has_value();
     const bool src_sharded = has_sharding && input.is_sharded();
     const bool dst_sharded = has_sharding && output.is_sharded();
@@ -737,7 +735,9 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         dm_common_runtime_arg_names.push_back(name);
     }
 
-    const auto rm_units = rm_interleaved ? get_rm_page_units(input.tensor_spec(), output.tensor_spec()) : RmPageUnits{};
+    const auto rm_units = rm_interleaved
+                              ? get_rm_page_units(input.tensor_spec(), output.tensor_spec(), device_properties)
+                              : RmPageUnits{};
     KernelSpec reader{
         .unique_id = READER,
         .source = "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/reader_unary.cpp",

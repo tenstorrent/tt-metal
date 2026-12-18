@@ -13,6 +13,7 @@
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/data_movement/indexed_fill/device/indexed_fill_utils.hpp"
@@ -172,14 +173,19 @@ ttnn::device_operation::ProgramArtifacts IndexedFillProgramFactory::create_progr
     // validate_on_program_cache_miss() resolves the same way, so this keeps path selection here
     // consistent with the preconditions checked there.
     const bool is_dim_0 = (dim == 0);
+    const auto device_properties = tt::tt_metal::experimental::get_device_properties(*input_a.device());
 
-    const bool is_native =
-        is_dim_0 && ttnn::operations::data_movement::indexed_fill::is_native_indexed_fill_sharding(
-                        input_a.tensor_spec(), input_b.tensor_spec(), batch_ids.tensor_spec(), output.memory_config());
+    const bool is_native = is_dim_0 && ttnn::operations::data_movement::indexed_fill::is_native_indexed_fill_sharding(
+                                           input_a.tensor_spec(),
+                                           input_b.tensor_spec(),
+                                           batch_ids.tensor_spec(),
+                                           output.memory_config(),
+                                           device_properties);
 
-    const bool is_shard_local = is_dim_0 && !is_native &&
-                                ttnn::operations::data_movement::indexed_fill::is_shard_local_indexed_fill(
-                                    input_a.tensor_spec(), input_b.tensor_spec(), output.memory_config());
+    const bool is_shard_local =
+        is_dim_0 && !is_native &&
+        ttnn::operations::data_movement::indexed_fill::is_shard_local_indexed_fill(
+            input_a.tensor_spec(), input_b.tensor_spec(), output.memory_config(), device_properties);
 
     const bool b_same_sharded =
         is_shard_local && input_b.is_sharded() && input_b.memory_config().shard_spec().has_value() &&
