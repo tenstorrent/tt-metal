@@ -27,7 +27,7 @@ HUB = 109
 NPROJ = 56
 PROJ = list(range(NPROJ))
 ATT0, NATT = 66, 43
-STREAM = os.environ.get("QSA_STREAM", "1") == "1"  # QSA_STREAM (kernel define and the DM scratch layout)
+STREAM = os.environ.get("QSA_STREAM", "0") == "1"  # QSA_STREAM (kernel define and the DM scratch layout)
 ATT = list(range(ATT0, ATT0 + NATT))
 HCR = list(range(66))  # rectangle (0,0)-(10,5)
 XFR = list(range(66))  # rectangle (0,0)-(10,5)

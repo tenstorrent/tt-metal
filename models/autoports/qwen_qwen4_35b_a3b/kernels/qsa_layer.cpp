@@ -485,7 +485,7 @@ enum : uint32_t { F_T = 0, F_ALL = 1, F_ROUNDS = 2, F_NL = 3 };
 // earliest keys equal to it, in index order): a superset of every key the group selection keeps from this core
 // (it keeps at most TOPK, ties by core / block order), so T, the tie quotas and the selected set are unchanged.
 #ifndef QSA_STREAM
-#define QSA_STREAM 1
+#define QSA_STREAM 0
 #endif
 constexpr uint32_t SCAP = 1024;
 static_assert(
