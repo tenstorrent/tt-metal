@@ -13,7 +13,7 @@ from .attention import Attention
 from .batch.dense import bind_dense
 from .batch.mixer import bind_mixer
 from .batch.wide import Boundary
-from .cache_size import BF16_SLOTS, ConversationPool
+from .cache_size import BF16_SLOTS, conversation_pool
 from .dense import BF16, Dense, Exchange, flat
 from .dispatch import HEAD_PRECISION
 from .dsa import cache as dsa_cache
@@ -142,7 +142,7 @@ class Model:
         if self.conversation_pool:
             assert not self.bf16_million and block_size == 32
             assert all(layer.dual for kind, layer in zip(self.pattern, self.layers, strict=True) if kind == "E")
-            pool = ConversationPool(int(os.environ["NEMO_KV_TOKENS"]), self.capacity, self.max_seq_len)
+            pool = conversation_pool(int(os.environ["NEMO_KV_TOKENS"]), self.capacity, self.max_seq_len)
             info = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
             free = info.total_bytes_free_per_bank
             largest = info.largest_contiguous_bytes_free_per_bank

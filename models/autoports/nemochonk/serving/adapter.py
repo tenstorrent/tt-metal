@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 
 from .. import floors
-from ..tt.cache_size import CacheSize, ConversationPool, default_tokens
+from ..tt.cache_size import CacheSize, conversation_pool, default_tokens
 from ..tt.dispatch import protected_w1
 
 # Match the split expert trials. VC overrides only apply at 512 rows and above.
@@ -230,7 +230,7 @@ class NemoChonkForCausalLM:
         if os.getenv("NEMO_DUAL") == "1":
             tokens = int(os.environ["NEMO_KV_TOKENS"])
             if self.generator.model.conversation_pool:
-                arena = ConversationPool(tokens, self.capacity, self.generator.max_seq_len)
+                arena = conversation_pool(tokens, self.capacity, self.generator.max_seq_len)
                 arena.check_prefix(self.prefix_slots, int(os.environ["NEMO_PREFILL_CHUNK"]))
             else:
                 arena = CacheSize(tokens, self.capacity, bf16_million=os.getenv("NEMO_BF16_MILLION") == "1")

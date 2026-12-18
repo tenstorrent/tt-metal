@@ -65,3 +65,36 @@ class TestCacheSize(unittest.TestCase):
         ]:
             with self.assertRaises(ValueError):
                 arena.check_memory(slots, free, largest)
+
+    def test_large_conversation(self):
+        from .cache_size import ConversationPool, LargeConversationPool, conversation_pool
+
+        pool = conversation_pool(983040, 16, 131072)
+        self.assertIsInstance(pool, LargeConversationPool)
+        self.assertEqual(pool.slots, 983552)
+        self.assertEqual(pool.kv_bytes, 983552 * 10240)
+        self.assertFalse(pool.compact)
+        pool.check_memory(pool.slots, 1465001728, 1449728384)
+        for cls, count in (
+            (ConversationPool, 983040),
+            (LargeConversationPool, 884736),
+            (conversation_pool, 983072),
+            (conversation_pool, 983008),
+        ):
+            with self.assertRaises(ValueError):
+                cls(count, 16, 131072)
+        for n, b in ((8, 131072), (16, 65536)):
+            with self.assertRaises(ValueError):
+                conversation_pool(983040, n, b)
+        least = (pool.kv_bytes + 32 * SNAPSHOT_BYTES + (1 << 30)) // 8
+        contiguous = pool.slots * 1024 // 8
+        pool.check_memory(pool.slots, least, contiguous)
+        for args in [
+            (pool.slots - 32, least, contiguous),
+            (pool.slots, least - 1, contiguous),
+            (pool.slots, least, contiguous - 1),
+        ]:
+            with self.assertRaises(ValueError):
+                pool.check_memory(*args)
+        with self.assertRaises(ValueError):
+            pool.check_prefix(31, 4096)

@@ -109,13 +109,14 @@ class ConversationPool:
     requested: int
     users: int
     context: int
+    token_count = 884736
     compact = False
     bytes_per_token = 10240
     prefix_allowed = True
 
     def __post_init__(self):
-        if (self.requested, self.users, self.context) != (884736, 16, 131072):
-            raise ValueError("Conversation pool requires 884736 KV tokens, B16 and a 131072-token context")
+        if (self.requested, self.users, self.context) != (self.token_count, 16, 131072):
+            raise ValueError(f"Conversation pool requires {self.token_count} KV tokens, B16 and a 131072-token context")
 
     @property
     def slots(self):
@@ -140,7 +141,18 @@ class ConversationPool:
             raise ValueError(f"Conversation pool cannot fit in {free} bytes per bank, largest range {largest}")
 
 
+class LargeConversationPool(ConversationPool):
+    """Same layout and memory guards, with another 3072 physical pages."""
+
+    token_count = 983040
+
+
+def conversation_pool(requested, users, context):
+    layout = LargeConversationPool if requested == LargeConversationPool.token_count else ConversationPool
+    return layout(requested, users, context)
+
+
 def service_pool(args):
     if getattr(args, "conversation_pool", False):
-        return ConversationPool(args.kv_tokens, args.users, args.context)
+        return conversation_pool(args.kv_tokens, args.users, args.context)
     return CacheSize(args.kv_tokens, args.users, bf16_million=bool(getattr(args, "bf16_million", False)))
