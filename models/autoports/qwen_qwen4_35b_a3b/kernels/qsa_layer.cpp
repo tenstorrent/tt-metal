@@ -1213,13 +1213,14 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
     uint32_t rounds = 0;
     uint32_t all = 1, T = 0;
     uint32_t plist_n = 0;                 // QSA_PLIST entries (0: the plans scan the keys)
+    uint32_t ncomp_dbg = 0;               // QSA_STREAM compactions (debug print)
     uint32_t ld_radix = 0, cr_radix = 0;  // radix-select increments of s_ld (leader) / s_cr (all) this step
     if (c.sparse) {
         // QSA_STREAM candidate buffer: keys at ck, indices (k * 16 + i) at ci, nk entries; after the first
         // compaction only keys > tau enter
         uint32_t* const ck = reinterpret_cast<uint32_t*>(keys);
         uint32_t* const ci = reinterpret_cast<uint32_t*>(keys + SCAP * 4);
-        uint32_t nk = 0, tau = 0;
+        uint32_t nk = 0, tau = 0, ncomp = 0;
         bool strict = false;
         // in-order compaction of the buffer to its top TOPK (needs nk > TOPK); q: quickselect array (local memory)
         auto compact = [&](uint32_t* qa) {
@@ -1247,6 +1248,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
             }
             nk = m;
             strict = true;
+            ncomp++;
         };
         // scores -> keys (fp32 bits, >= 0 -> order-preserving as uint32); blocks >= nb invalid
         for (uint32_t q = 0; q < c.npairs; q++) {
@@ -1278,7 +1280,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                     if (CA(A_DBGS)) {  // debug: raw scores per (user, block), straight from the score tile row
                         const InterleavedAddrGen<true> gd{.bank_base_address = CA(A_DBGS), .page_size = CA(A_DBGSW)};
                         noc_async_write(st + h * 1024, gd.get_noc_addr(c.u) + p * 64, 64);
-                        noc_async_write_barrier();
+                        noc_async_writes_flushed();  // the score tile is popped below
                     }
                 } else {
                     for (uint32_t i = 0; i < 16; i++) {
@@ -1292,6 +1294,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         }
         stamp<cb_ts>(20);
         // candidate keys for the selection paths below: the buffer (QSA_STREAM) or the whole key array
+        ncomp_dbg = ncomp;
         uint32_t* const KP = QSA_STREAM ? ck : reinterpret_cast<uint32_t*>(keys);
         const uint32_t NK = QSA_STREAM ? nk : c.nown * 16;
         if (!QSA_STREAM && CA(A_DBGS)) {  // debug: scores per (user, block)
@@ -1941,15 +1944,19 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
             if (CA(A_DBGM)) {  // debug: selected-block mask rows of the owned pages
                 const InterleavedAddrGen<true> gd{.bank_base_address = CA(A_DBGM), .page_size = CA(A_DBGSW)};
                 uint32_t e = 0;
-                for (uint32_t k = 0; k < c.nown; k++) {
+                for (uint32_t k = 0; k < c.nown; k++) {  // 64 B rows through 32 slots of msg (2 KB), one barrier per 32
+                    const uint32_t row = msg + (k % 32) * 64;
                     for (uint32_t i = 0; i < 16; i++) {
                         const bool on = e < n && sl[e] == k * 16 + i;
-                        p32(msg)[i] = on ? 1 : 0;
+                        p32(row)[i] = on ? 1 : 0;
                         e += on ? 1 : 0;
                     }
-                    noc_async_write(msg, gd.get_noc_addr(c.u) + (c.j + k * c.G) * 64, 64);
-                    noc_async_write_barrier();
+                    noc_async_write(row, gd.get_noc_addr(c.u) + (c.j + k * c.G) * 64, 64);
+                    if (k % 32 == 31) {
+                        noc_async_write_barrier();
+                    }
                 }
+                noc_async_write_barrier();
             }
         } else if (QSA_PLIST && lsel && nidx) {
             const uint32_t* const ix = reinterpret_cast<const uint32_t*>(hist);
@@ -1970,6 +1977,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
             p32(msg)[0] = T;
             p32(msg)[1] = rounds;
             p32(msg)[2] = QSA_STREAM;  // the test reads the selection from the A_DBGM mask
+            p32(msg)[3] = ncomp_dbg;   // candidate-buffer compactions (the leader's)
             const InterleavedAddrGen<true> gd{.bank_base_address = CA(A_DBGT), .page_size = 64};
             noc_async_write(msg, gd.get_noc_addr(c.u), 64);
             noc_async_write_barrier();

@@ -582,7 +582,7 @@ def main():
                 if c == 0 and u < 4:
                     print(
                         f"   user {u}: selected {len(dsel)} (ref {len(rsel)}), differ {len(diff)} "
-                        f"(near-ties {len(ties)}, rel gaps {[round(g, 5) for g in gaps[:8]]}), score pcc {pcc(dscore[kval], sc[kval]):.6f}, rounds {int(dbgt[c, u, 1])}"
+                        f"(near-ties {len(ties)}, rel gaps {[round(g, 5) for g in gaps[:8]]}), score pcc {pcc(dscore[kval], sc[kval]):.6f}, rounds {int(dbgt[c, u, 1])}, compactions {int(dbgt[c, u, 3])}"
                     )
                 nmis += len(diff) - len(ties)
                 nties += len(ties)
