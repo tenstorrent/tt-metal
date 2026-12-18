@@ -37,6 +37,7 @@ def run(
     sfpu_exp=False,
     sfpu_cast=False,
     sfpu_shift=False,
+    low_rel=False,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -113,6 +114,7 @@ def run(
             sfpu_exp,
             sfpu_cast,
             sfpu_shift,
+            low_rel,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
@@ -142,6 +144,7 @@ def run(
             + ([("INKLING_POLY_EXP", "1")] if poly_exp else [])
             + ([("INKLING_LOW_WO", "1")] if low_wo is not None else [])
             + ([("INKLING_LOW_GATE", "1")] if low_gate else [])
+            + ([("INK_LOW_REL", "1")] if low_rel else [])
             + ([("INKLING_FP16_KV", "1")] if fp16_kv else [])
             + ([("INK_PRECISE_HISTORY", "1")] if precise_history else []),
         )

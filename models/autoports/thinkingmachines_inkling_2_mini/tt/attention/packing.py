@@ -24,7 +24,7 @@ def coefficients(weights, rank, *, fold=True):
     return c.view(-1, 128).bfloat16()
 
 
-def relative_bank(proj):
+def relative_bank(proj, *, paired=False):
     """One transposed 32-key profile per integer offset, indexed by p - tile_start."""
     if tuple(proj.shape) != (16, 1024):
         raise ValueError(proj.shape)
@@ -32,6 +32,10 @@ def relative_bank(proj):
     distances = torch.arange(1056)[:, None] - torch.arange(32)[None, :]
     values = proj.T[distances.clamp(0, 1023)]
     values[(distances < 0) | (distances >= 1024)] = 0
+    # A relative head is only half a tile. Pair its low term with the
+    # same 16 coefficients, preserving both terms in a single dot product.
+    if paired:
+        return torch.cat((values, values), dim=-1).bfloat16()
     return pad(values, (0, 16)).bfloat16()
 
 

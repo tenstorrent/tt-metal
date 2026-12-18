@@ -106,7 +106,7 @@ def descriptor(
         positions,
         pages,
         kv,
-        w["profiles"],
+        w["paired_profiles" if "INK_LOW_REL" in variant else "profiles"],
         w["o"],
         w["router"],
         w["bias"],

@@ -122,7 +122,7 @@ def run(mesh, opts):
     target = load("logits")
     positions = load("positions")
     mask = load("mask")
-    net = Backbone(mesh, Checkpoint(CHECKPOINT), scaled=True, direct=True)
+    net = Backbone(mesh, Checkpoint(CHECKPOINT), scaled=True, direct=True, paired="INK_LOW_REL" in opts.variant)
     cache = [cache_pages(mesh, 17) for _ in VISITS]
     table = torch.randperm(17, generator=torch.Generator().manual_seed(972)).int()[None, :5].contiguous()
     base = None

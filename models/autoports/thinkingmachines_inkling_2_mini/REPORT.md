@@ -1,4 +1,4 @@
-Current item: evaluate SFPU controller gates offline while the parameter suite runs | started 2026-12-18 18:50:31 UTC | next: inspect all API tests and measure serving on the frozen hybrid build | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
+Current item: trace early route divergence and recover low relative logits | started 2026-12-18 18:54:04 UTC | next: inspect API suite and verify cache drift at all visits | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
 
 # Inkling 2 Mini on QB2
 
@@ -1099,3 +1099,9 @@ The 22-test runner launched at 18:47:45 UTC and stopped in worker initialization
 ### Message activation on the SFPU
 
 Estimate 0.10 h plus 0.02 device h. Each 16-row paired controller used 57.62 µs from the down reduction to ready-to-exchange normalized squared sums. Moving the rational gate evaluations off the vector processor is bounded by 2.77 ms per 16-row decode or 177 ms per 2048-row prompt with four groups. Six 16×32 half tiles on a single SFPU require 96 groups of 32 lanes, roughly 50 instructions per group, ~3.6 µs at one instruction per 1350 MHz cycle before overhead. Preserve the rounding between each reciprocal product and subtraction. A helper forcing non-LTO compilation hit an internal error in rvtt_immvar_expand on both unchanged and trial inputs. Using the checkout's one-partition LTO and a native relocatable link generated the expected separate multiply and subtraction.
+
+### Early divergence and relative attention
+
+The partial 32K diagnostic reached visit 32. Keeping all current-interval inputs in FP32, the error induced by the device history exceeded the contribution from casting the ideal history into the storage format by over two orders of magnitude at late global visits. The statistic is relative L2 on every eighth query. At visits 5 / 11 / 17 / 23 / 29 the measured errors were 0.001031 / 0.016412 / 0.044212 / 0.054193 / 0.075445. Rounding the CPU history alone gave 0.000275 / 0.000196 / 0.000204 / 0.000187 / 0.000215. This implicates the projections and propagated earlier activations. There is little return in widening only storage. Continue to isolate early errors.
+
+Estimate 0.08 agent h and 0.06 device h. A remaining BF16 activation is the 16-component query for the learned 1024-position bias. Duplicate each profile inside its existing 32-column alignment and use the other 16 columns for the low component of the query. Same weight bytes, same number of matrix tiles. Up to 6 × 32 extra query bytes per three-head group, replacing explicit zero stores in decode. The BF16 rounding bound on each query component drops from 2^-8 to 2^-16. Also expose the previously isolated SFPU exponent schedule to the offline full prompt graph. Neither trial changes the running server.

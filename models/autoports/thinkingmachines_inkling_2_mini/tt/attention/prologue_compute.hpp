@@ -168,6 +168,11 @@ inline void transform(Inputs& a, Output& result, unsigned i, unsigned worker, bo
 #endif
         {
             bf16_store(result.y[i] + j, y);
+#ifdef INK_LOW_REL
+            if (relative) {
+                bf16_store(result.y[i] + 16, sub(y, bf16_load(result.y[i])));
+            }
+#endif
         }
     }
 }

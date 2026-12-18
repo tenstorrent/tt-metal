@@ -23,7 +23,9 @@ from .graph import Prompt
 def check(mesh, variant):
     root = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/short"
     ids = torch.load(root / "ids.pt", map_location="cpu", weights_only=True)
-    net = Backbone(mesh, Checkpoint(CHECKPOINT), scaled="INK_MOE_OUTER" in variant, direct=True)
+    net = Backbone(
+        mesh, Checkpoint(CHECKPOINT), scaled="INK_MOE_OUTER" in variant, direct=True, paired="INK_LOW_REL" in variant
+    )
     pages = (len(ids) + 127) // 128
     cache = [cache_pages(mesh, 2 * pages) for _ in VISITS]
     tables = torch.randperm(2 * pages, generator=torch.Generator().manual_seed(719)).int().view(2, pages)

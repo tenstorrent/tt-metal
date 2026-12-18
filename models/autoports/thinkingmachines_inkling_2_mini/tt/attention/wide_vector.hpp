@@ -33,8 +33,13 @@ inline void normalize(QueryData& a, uint16_t* q, uint16_t* rel, const QueryTask&
         auto r = mul(read(a.rel + tile_offset(i, t.head % 2)), bf16_load(a.rel_scale));
         auto rnorm = mul(query_sum(mul(r, r)), splat(1.f / 64));
         auto rgain = mul(tau, rinv(__riscv_vfmax_vv_f32m4(rnorm, splat(1), lanes)));
-        bf16_store(rel + tile_offset(i, 0), mul(r, rgain));
+        auto y = mul(r, rgain);
+        bf16_store(rel + tile_offset(i, 0), y);
+#ifdef INK_LOW_REL
+        bf16_store(rel + tile_offset(i, 1), sub(y, bf16_load(rel + tile_offset(i, 0))));
+#else
         bf16_store(rel + tile_offset(i, 1), splat(0));
+#endif
         Vec squares = splat(0);
 #pragma GCC unroll 1
         for (unsigned j = 0; j < 8; ++j) {

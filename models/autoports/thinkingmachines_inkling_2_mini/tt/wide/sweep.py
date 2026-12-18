@@ -34,7 +34,13 @@ def check(mesh, args, record=None):
     labels = read("positions").long()
     length = int(labels[0]) + 1
     assert torch.equal(labels, torch.arange(length - 1, len(ids)))
-    net = Backbone(mesh, Checkpoint(CHECKPOINT), scaled="INK_MOE_OUTER" in args.variant, direct=True)
+    net = Backbone(
+        mesh,
+        Checkpoint(CHECKPOINT),
+        scaled="INK_MOE_OUTER" in args.variant,
+        direct=True,
+        paired="INK_LOW_REL" in args.variant,
+    )
     pages = (args.context + BLOCK - 1) // BLOCK
     # In each sliding group, recycle only past the first query's local
     # window. The five rings and absolute global pages have disjoint IDs.

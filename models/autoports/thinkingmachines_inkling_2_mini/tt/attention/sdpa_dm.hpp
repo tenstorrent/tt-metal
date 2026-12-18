@@ -19,13 +19,17 @@ inline void read_query(const Grid& grid, unsigned user, unsigned group, bool sin
         for (unsigned j = 0; j < 8; ++j) {
             noc_async_read(grid.remote(head, row + j * 32), base + (j / 2) * 2048 + tile_offset(h, j % 2) * 2, 32);
         }
-        // Relative state has only 16 columns. The second half of the tile must be zero.
+        // High and low terms occupy matching rows in two 16-column faces.
         unsigned r = base + 4 * 2048;
         noc_async_read(grid.remote(head + 6, row), r + tile_offset(h, 0) * 2, 32);
+#ifdef INK_LOW_REL
+        noc_async_read(grid.remote(head + 6, row + 32), r + tile_offset(h, 1) * 2, 32);
+#else
         auto t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(r + tile_offset(h, 1) * 2);
         for (unsigned j = 0; j < 8; ++j) {
             t[j] = 0;
         }
+#endif
     }
     noc_async_read_barrier();
     query.push_back(5);

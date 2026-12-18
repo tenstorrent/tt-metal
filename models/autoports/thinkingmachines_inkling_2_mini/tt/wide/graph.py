@@ -94,7 +94,7 @@ class Workspace:
             raw,
             pages,
             kv,
-            w["profiles"],
+            w["paired_profiles" if "INK_LOW_REL" in self.variant else "profiles"],
             self.gated,
             start=start,
             valid_rows=valid,
@@ -107,6 +107,8 @@ class Workspace:
             low_gate="INKLING_LOW_GATE" in self.variant,
             fp16_kv="INKLING_FP16_KV" in self.variant,
             dense="INK_DENSE_PAGES" in self.variant,
+            sfpu_exp="INK_WIDE_SFEXP" in self.variant,
+            low_rel="INK_LOW_REL" in self.variant,
             precise_history="INK_PRECISE_HISTORY" in self.variant,
             poly_exp="INKLING_POLY_EXP" in self.variant,
         )

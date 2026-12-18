@@ -74,7 +74,13 @@ def measure(profile, plan, tokens, pos, table):
 def run(mesh, options):
     root = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts"
     text = torch.load(root / "long" / "ids.pt", weights_only=True, map_location="cpu").int()
-    net = Backbone(mesh, Checkpoint(CHECKPOINT), scaled="INK_MOE_OUTER" in options.variant, direct=True)
+    net = Backbone(
+        mesh,
+        Checkpoint(CHECKPOINT),
+        scaled="INK_MOE_OUTER" in options.variant,
+        direct=True,
+        paired="INK_LOW_REL" in options.variant,
+    )
     history = History(CONTEXT, CHUNK, hybrid=True)
     # Every global page is unique. Five independently leased window
     # groups rotate on the same interval as in the adapter checks.

@@ -28,7 +28,7 @@ def put(mesh, data, *, tile=False):
     return ttnn.to_device(host, mesh)
 
 
-def load(mesh, ckpt, index, *, scaled=False, direct=False):
+def load(mesh, ckpt, index, *, scaled=False, direct=False, paired=False):
     w = ckpt.layer(index, experts=None)
 
     def tile(x):
@@ -39,7 +39,9 @@ def load(mesh, ckpt, index, *, scaled=False, direct=False):
     params["o"] = tile([packing.output(w, r).bfloat16() for r in range(4)])
     params["coeff"] = put(mesh, [coefficients(w, r) for r in range(4)])
     params["unfolded"] = put(mesh, [coefficients(w, r, fold=False) for r in range(4)])
-    params["profiles"] = tile(relative_bank(w["attn.rel_logits_proj.proj"]))
+    params["paired_profiles" if paired else "profiles"] = tile(
+        relative_bank(w["attn.rel_logits_proj.proj"], paired=paired)
+    )
     for k in ("attn", "mlp"):
         params[k + "_taps"] = put(mesh, conv.pack(w[k + "_sconv.weight"]))
     queries = ckpt.tensor(f"attn_res.attn_queries.{index-1}").reshape(-1, 2304) if index else torch.zeros(1, 2304)
