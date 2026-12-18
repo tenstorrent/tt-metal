@@ -12897,6 +12897,87 @@ scratchpad/gcb/scripts_gcb, jobs scratchpad/gcb/jobs.txt).
   pipe's entry window, prefetcher_pipe_in1_window.hpp), so it is follow-up GCB-2, not part of this SHA.
 - io: test_automatmul_io 610 passed, 2 skipped on QB2 (290141) and Galaxy (290777).
 
+### 2.66 GATHER priced as its program runs; R2D-1's block 0; R2D-2 and BANDS_GSND by evidence (R2D5, 2026-12-18)
+
+Branch `tcheda/automatmul-r2d3` (R2D4's successor). Tools: `scratchpad/r2d5/` (`gvx.py`: per band and chunk every
+member's G_VAL after the owner's landing, by (x, y); `gval.py`: the model's price of both measured plans of each GSND
+ABBA cell against the measured ratio; `s0rate.py` / `i0srv.py`: the served-response counters of the R2D-1 zones;
+`gdiff.py`: pick moves with GATHER's act variant ignored; `dbg.sh` / `mdbg.py`: a debug harness copy with per-rectangle
+multicast, chain and per-variant prints, `PH_GP=<P>` forces a BANDS P). Everything new is behind hooks, default off: the
+830 runs and the 756 synthetic L1-sharded calls are bit-identical to the head (8b5c27895a1).
+
+**GATHER's program, priced as it runs (debug hook `BANDS_GPROG=1`, held).** Three exact mismatches between the BANDS
+model of a GATHER plan and program_gather / l1s_astream.cpp:
+- (a) **The band's own rectangles, multicast in turn.** program_gather keeps one group per band over the band's own
+  rectangles ("no aside / onerect regrouping"); for each rectangle l1s_astream issues the chunk's data multicast and its
+  valid word in turn. The model regrouped by the act variant (onerect: one bounding-box multicast). On QB2 a band of the
+  12-column die has two rectangles (x 1-7, x 11-16): the zones (291749 p3, 4096 x 2048 M 256 P 3, `gvx.py`) show every
+  chunk in two waves, the left rectangle's members 1.4-1.9 k cycles after the owner's landing, the right's 1.4-1.9 k
+  later, for S = 4 and S = 1 alike. Priced per rectangle (mc_cost sums them) the S = 4 chain period is 2.97-3.0 k against
+  3.05-3.24 k measured (was 1.69-1.80 k).
+- (b) **One read per shard-row run.** A GATHER sender reads each activation row's kb tiles of a block with one read per
+  contiguous run of a shard (read_run, IN_MODE 2, KT8 = 0); the model issued one per tile (act_reqs_row). Per block the
+  runs are the shards [b kb, (b + 1) kb) spans (shard width = Planner::in_sg's kw, BuildArgs::in_kw), the mean over the
+  NB blocks. The S = 1 loop (issue, landing, both waves' issue) drops from 4.5 k to ~3.5 k a chunk on that cell (measured
+  3.5 k mean, G_LAND to G_LAND).
+- (c) **S = 1 a candidate at P >= 3.** plan_bands variants() adds BandsVariant::snd = 1 (BuildArgs::s_force: the sender
+  count capped, Plan::s_forced; call_path sets Choice::s_force, so plan="gather:S=1"'s program runs); ties prefer the
+  program's own rule (vpref). On the four P 3 cells of 291749 it moves only QB2 4096 x 1024 M 192 ws in place to S = 1
+  (priced 20.94 us; measured S = 1 24.63 vs the pick's 25.83, 2D 25.51).
+- **The far sender (x 1) is the previous sender's second wave, not the weight responses.** The weights stream on the
+  other NoC (noc_w = 0 with the activation on NoC1), so they share no link with the multicasts. Sender x 1's left-rectangle
+  wave (route 1 -> 0 -> 16 -> ... -> 7 along the band's bottom row, through the right rectangle) starts while sender x 7's
+  right-rectangle wave (route 7 -> ... -> 1 -> 0 -> 16, then that rectangle) still holds those links: it took 2.94-3.04 k
+  against 1.43-1.82 k, by about the overlap (1.3 k, both rounds). Not priced separately: with (a) the chain's period is the
+  whole multicast (both waves) per chunk, which this overlap does not exceed on average.
+- **Why it is held.** On the GSND ABBA cells (291749, QB2 at 1.35 GHz, `gval.py`) GPROG brings P = 1 GATHER to -8 .. +4 %
+  of the measured cycles (2880 x 4096 M 128 bs P1 cs2 49.5 k priced vs 47.8 k; 5120 x 3584 M 64 ws 39.5 vs 40.0 k;
+  4096 x 1024 M 32 ws 18.4 vs 18.3 k) where they were -20 .. -25 %, and orders 7 of the 8 measured GATHER pairs right
+  (3 of 8 without it). The eighth: P = 2 is priced 6-14 % light on every measured cell (2880 x 4096 M 128 bs P 2 43.5 k vs
+  50.5 k; 1536 x 5120 M 128 24.4 vs 27.9 k; 4096 x 1024 M 64 / M 128 -6 %), weight / compute bound in the model (its
+  activation chain is not the binding term with S = 4 or S = 1), so with P = 1 priced right GPROG moves 2880 x 4096 M 128
+  bs P1 cs2 -> P 2, measured 1.040-1.058 slower. On the 756 synthetic calls it moves 132 picks (69 QB2, 63 Galaxy; many
+  to P 2), on the 1512 at M 96-512 215; none on the 830. Open: P 2's own miss (§4 R2D5-2).
+
+**R2D-1's block 0, priced (inside 2D_I0RT, default off).** The R2D-1 zones with the other NoC's served-response stamps
+(291750 Galaxy a09u08, 291749 QB2; `i0srv.py`, `s0rate.py`) give the untransposed in0 senders' mechanism:
+- Block 0's shard column is the sender column itself (x 1): every sender's 32 pages travel north (NoC1 -y, the
+  documented direction) along column x 1, so the seven non-local senders' responses all cross (1, 2 -> 1), (1, 1 -> 0),
+  ...: 7 x 1056 = 7392 flits. The shard cores of that column serve at 0.48 / 0.37 / 0.27 flits a cycle (rows y 3 / 4 / 5,
+  the farther upstream the slower, a parking-lot merge), and the last block-0 read ends at 8.3-8.6 k (0.9 k start + the
+  7.4 k link). in0_l1_link_cycles now routes block 0's responses north along the sender column when the shard is in it
+  (k = 0, X = sender x): u 4/6/8 is priced 67.6 k cycles prepared (measured 68.7 k; I0RT alone 64.4 k), 4/6/16 67.4 k
+  (68.8 k); the transposed plans are unchanged (NoC0 east / south).
+- Later blocks: the senders' reads are staggered by block 0's completion order and form groups; once settled
+  (block 3 on) the senders that read together are r2, r3, r6, r7 (rows y 4, 5, 8, 9; their four streams share the north
+  links of the block's shard column: 4224 flits, the slow pairs' 4.3-4.5 k), r4 / r5 and r0 / r1 read alone (2.1-2.4 k).
+  The existing "later" floor (4224) is that steady group. Blocks 1-3 are the transient (6, 5 then 4 senders together:
+  6.0 / 5.4 / 4.9 k reads): +1.1-1.5 k on the slowest rows, unpriced (no closed form for the group formation yet).
+- Consequence: with 2D_OWL1 and 2D_I0RT on, Galaxy bs_rm_m1024 keeps tr 3/7/16 (the Galaxy blocker is gone); QB2 moves
+  4/6/8 -> u 4/6/16 (priced 62.70 us at 1.0745 GHz vs tr 3/7/16 63.37 at 1.0203), not to 3/7/16: in cycles t wins by
+  2.8 k priced (5.8 k measured), but the solved clocks differ by 5.3 % (measured 4.1 %), and the transient plus the
+  in-place writer scatter (R2D-1 (b), +7 k in place, unpriced) are still missing. OWL1's other moves are unchanged:
+  Galaxy bs_cm_m256 prep ibw 8 -> 16 (measured 1.012, the clock), QB2 bs_cm_m1024 prep -> 4/6/16 (0.966), ws_p512
+  (natw / 1x2: pass / tie); without GPROG also bs_cm_m256 prep -> GATHER P 2 on both platforms (measured 11 % slower).
+  So 2D_OWL1 stays off.
+
+**R2D-2 measured on both platforms (QB2 291749 p03t06, Galaxy 291750 a09u08; dt_dn M 1024, tree 68ef9025f32, ibw 16
+picks against forced ibw 8, ABBA, in place and prepared).** QB2: ibw 16 <= ibw 8 on every cell within noise (closed;
+numbers in the R2D4 handoff). **Galaxy (0.80 GHz, the 75 W floor): R2D-2 is a pick-flipper.** Today's Galaxy picks
+(tr 3/7 1x4, ibw 16; the head 8b5c27895a1 picks the same) against ibw 8, us a / b:
+  - bf16 x bf8 weight: in place 133.58 / 133.55 vs 126.77 / 126.77 (1.054), prepared 130.44 / 130.46 vs 126.18 / 126.14
+    (1.034); bf8 x bf8: in place 133.35 / 133.30 vs 126.40 / 126.39 (1.055), prepared 130.02 / 129.97 vs 126.12 / 126.12
+    (1.031);
+  - bf16 x bf16, bf4 x bf16, bf8 x bf16 in place: 136.74 / 136.79 vs 135.95 / 135.89 (1.006), 136.37 vs 135.77 (1.004),
+    136.42 vs 135.72 (1.005); prepared ibw 16 faster (133.8 vs 137.4, 133.5 vs 137.3, 133.6 vs 137.5);
+  - fp32 x bf16: ibw 16 faster (137.0 vs 140.5 in place, 135.9 vs 140.4 prepared). (bf16 x bf4 picks ibw 8 already.)
+  The ibw 16 depth's starvation (BLK-1b's il_starve, §4 R2D2-2) costs more than its fewer blocks save on Galaxy's bf8
+  weights; not ported yet (§4 R2D5-3). Whether these picks are over tt-metal on Galaxy is the release sets' check.
+
+**BANDS_GSND stays off.** Its 7 QB2 losses (291749) are the P 2 / ks 2 moves; GSND's own sender rule is exact (program_gather
+gives one sender at P <= 2 with natural K order), but with it the P 1 plans keep onerect's single multicast (priced
+20-25 % light) while P 2 is light for its own reason, so the comparisons it flips are not priced from the same footing.
+GPROG (above) is the footing; GSND is re-evaluated after P 2 (§4 R2D5-2).
 
 ## 3. Rejected or removed: do not retry
 
@@ -14979,6 +15060,16 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   against plan="2D", plan="gather:P=2" and the S = 1 probe plan="gather:P=3,S=1", ABBA, + tt, on 4 cells per platform,
   and per-chunk sender stamps (r2d4_gz.py: G_ISS / G_LAND / G_MCI / G_VAL) queued in 291749 / 291750 (r2d4p3.sh). Ruled
   out: cross-band serialization of far-corner multicasts (stacked bands' far senders measured independent, MEAS_dm s9A).
+- **R2D5-1 (§2.66): R2D-1's transient and in-place scatter.** Block 0 is priced (all senders' block-0 responses north
+  along the sender column, inside 2D_I0RT). Open: blocks 1-3 (the senders' read groups forming: 6, 5, 4 together,
+  +1.1-1.5 k on the slowest rows) and the in-place writer scatter (+7 k). Both are needed for QB2 bs_rm_m1024 to pick
+  tr 3/7/16 with 2D_OWL1; Galaxy bs_cm_m256 prep ibw 8 -> 16 (1.012, the 75 W clock solve) also holds 2D_OWL1.
+- **R2D5-3 (§2.66): R2D-2 on Galaxy.** dt_dn M 1024 with a bf8 weight: today's ibw 16 pick measured 3.1-5.5 % slower than
+  ibw 8 (in place and prepared), bf16 weights in place 0.4-0.6 % (291750). Port BLK-1b's il_starve (R2D2-2) so the
+  depth's starvation is priced; then ABBA the moves on Galaxy and QB2 (QB2 measured ibw 16 <= ibw 8 everywhere).
+- **R2D5-2 (§2.66): GATHER P = 2 priced 6-14 % light.** On every measured cell (291749 GSND ABBA, 1.35 GHz), weight /
+  compute bound in the model. It holds BANDS_GPROG (which prices P 1 right and so moves picks to P 2) and BANDS_GSND. Next:
+  zones of a P 2 plan (2880 x 4096 M 128 bs in place) against its P 1 cs 2 twin.
 - **PIN-1 (2026-12-17, §2.47): microsecond latencies with an AICLK mechanism.** L_L1_US, L_PAGE_DRAM(_US), L_PAGE_L1,
   L_RD_IN1, L_WR_US, L_NOC_US, ROWS_FIXED_US, the launch floors (DISP_E / DISP_CB, FLOOR_A / B, OVH_A / B),
   XRD_LOOP_US, CONV_FIXED_US were measured at ~1.35 GHz and are priced as fixed times; NoC hops, L1 access, the
