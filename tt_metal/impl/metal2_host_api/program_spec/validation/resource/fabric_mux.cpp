@@ -19,9 +19,6 @@ namespace tt::tt_metal {
 
 namespace {
 
-// The most clients that a V1 fabric mux has: one stream register of the mux node per channel.
-constexpr size_t kMaxV1FabricMuxClients = 64;
-
 // The most clients that a V2 fabric mux has: one stream register of the mux node per channel.
 constexpr size_t kMaxV2FabricMuxClients = 64;
 
@@ -101,8 +98,8 @@ void ValidateFabricMuxesUsed(const ValidationContext& ctx) {
             ctx.collected.fabric_mux_binders.contains(mux.unique_id),
             "FabricMuxSpec '{}' is defined but not bound by any kernel",
             mux.unique_id);
-        const size_t num_clients = NumFabricMuxClients(ctx, mux);
         if (std::holds_alternative<experimental::FabricMuxSpecV2Config>(mux.version_specific_config)) {
+            const size_t num_clients = NumFabricMuxClients(ctx, mux);
             TT_FATAL(
                 num_clients <= kMaxV2FabricMuxClients,
                 "FabricMuxSpec '{}' has {} clients, but a V2 fabric mux has at most {}. Each node of each kernel that "
@@ -113,13 +110,6 @@ void ValidateFabricMuxesUsed(const ValidationContext& ctx) {
         } else {
             ValidateFabricMuxTerminationMaster(
                 ctx, mux, std::get<experimental::FabricMuxSpecV1Config>(mux.version_specific_config));
-            TT_FATAL(
-                num_clients <= kMaxV1FabricMuxClients,
-                "FabricMuxSpec '{}' has {} clients, but a V1 fabric mux has at most {}. Each node of each kernel that "
-                "binds the mux is one client",
-                mux.unique_id,
-                num_clients,
-                kMaxV1FabricMuxClients);
         }
     }
 }

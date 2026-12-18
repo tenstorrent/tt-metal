@@ -178,34 +178,6 @@ TEST_F(ProgramSpecFabric1DTest, CPU_V2FabricMuxWith64ClientsIsAccepted) {
     EXPECT_NO_THROW(distributed::MeshWorkload(fixture_device(), spec));
 }
 
-TEST_F(ProgramSpecFabric1DTest, CPU_V1FabricMuxWith65ClientsFails) {
-    // A V1 mux has at most 64 clients; each node of each client kernel is one client.
-    ProgramSpec spec = MakeSpecWithFabricMuxForTest(MakeFabricMuxForTest(fixture_neighbour_direction()));
-    KernelSpec second_client = test_helpers::MakeMinimalGen1DMKernel("second_client", DataMovementProcessor::RISCV_1);
-    second_client.advanced_options.fabric_mux_bindings = spec.kernels[0].advanced_options.fabric_mux_bindings;
-    spec.kernels.push_back(second_client);
-    spec.work_units = {
-        test_helpers::MakeMinimalWorkUnit("work_unit", NodeRange({0, 1}, {7, 4}), {"client", "second_client"}),
-        test_helpers::MakeMinimalWorkUnit("extra_client", NodeCoord{1, 0}, {"client"})};
-    EXPECT_THAT(
-        [&] { distributed::MeshWorkload(fixture_device(), spec); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("FabricMuxSpec 'mux' has 65 clients, but a V1 fabric mux")));
-}
-
-TEST_F(ProgramSpecFabric1DTest, CPU_V1FabricMuxWith64ClientsIsAccepted) {
-    // A V1 mux accepts 64 clients, its maximum.
-    const NodeRange client_nodes({0, 1}, {7, 4});
-    const experimental::FabricMuxSpecV1Config config{
-        .termination_master = {.kernel = KernelSpecName{"client"}, .node = NodeCoord{0, 1}}};
-    ProgramSpec spec =
-        MakeSpecWithFabricMuxForTest(MakeFabricMuxForTest(fixture_neighbour_direction(), config), client_nodes);
-    KernelSpec second_client = test_helpers::MakeMinimalGen1DMKernel("second_client", DataMovementProcessor::RISCV_1);
-    second_client.advanced_options.fabric_mux_bindings = spec.kernels[0].advanced_options.fabric_mux_bindings;
-    spec.kernels.push_back(second_client);
-    spec.work_units = {test_helpers::MakeMinimalWorkUnit("work_unit", client_nodes, {"client", "second_client"})};
-    EXPECT_NO_THROW(distributed::MeshWorkload(fixture_device(), spec));
-}
-
 TEST_F(ProgramSpecFabric1DTest, CPU_FabricMuxWithZeroBuffersPerClientFails) {
     // A fabric mux has at least one buffer per client.
     experimental::FabricMuxSpec mux = MakeFabricMuxForTest(fixture_neighbour_direction());
