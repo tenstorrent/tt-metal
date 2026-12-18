@@ -104,7 +104,8 @@ class Group:
             ]
             wt[core.x][core.y] = [
                 bank * (3 if role == LATENT else 4) + r,
-                (b.x if role == SHARED else shortcut).buffer_address(),
+                (b.x if role == SHARED else shortcut).buffer_address()
+                + (6144 if role == GATE and layer.gate_fraction else 0),
                 b.partial.buffer_address(),
                 scores.buffer_address(),
                 selected.buffer_address(),
@@ -221,6 +222,7 @@ class Group:
                 )
                 + ([("NEMO_MOE_TILED_OUT", "1")] if tile_out else [])
                 + ([("NEMO_GATE_CORRECTION", "1")] if correction or parallel else [])
+                + ([("NEMO_GATE_FRACTION", str(layer.gate_fraction))] if parallel and layer.gate_fraction else [])
                 + (
                     [("NEMO_GATE_CAPTURE", str(capture.buffer_address()))]
                     if capture is not None and name in ("traffic", "compute")
@@ -399,13 +401,14 @@ class Routes:
             cb(7, 12288, ttnn.float32) if layer.precise else cb(7, 6144),
             cb(8, 4096, ttnn.float32),
             cb(9, 4096, ttnn.float32),
-            cb(10, 12288 if layer.correction else 6144),
+            cb(10, 18432 if layer.gate_fraction else 12288 if layer.correction else 6144),
             cb(11, 12288, ttnn.float32),
             cb(14, 6144),
         ]
         if layer.correction:
             assert layer.precise
-            cbs.extend([cb(12, 6144), cb(13, 12288, ttnn.float32)])
+            if not layer.gate_fraction:
+                cbs.extend([cb(12, 6144), cb(13, 12288, ttnn.float32)])
         rd, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for i, c in enumerate(self.workers):
             rd[c.x][c.y] = [
@@ -421,6 +424,8 @@ class Routes:
         wide = [("NEMO_FP32_IN", "1")] if old.dtype == ttnn.float32 else []
         if layer.correction:
             wide.append(("NEMO_GATE_CORRECTION", "1"))
+            if layer.gate_fraction:
+                wide.append(("NEMO_GATE_FRACTION", str(layer.gate_fraction)))
         read = ttnn.KernelDescriptor(
             kernel_source=str(HERE / "multi_route.cpp"),
             defines=wide,
@@ -481,7 +486,7 @@ def bind_moe(
         b.scratch(k, p)
         for k, p in zip(
             ("shortcut", "scores", "selection", "latent", "acts"),
-            (6 if layer.correction else 3, 1, selection_pages, 1, 10),
+            (9 if layer.gate_fraction else 6 if layer.correction else 3, 1, selection_pages, 1, 10),
         )
     ]
 

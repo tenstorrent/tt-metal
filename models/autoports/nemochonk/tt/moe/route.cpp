@@ -35,7 +35,9 @@ void kernel_main() {
     noc_async_read_barrier();
     cb_push_back(3, 9);
     cb_push_back(5, 3);
-#ifdef NEMO_GATE_CORRECTION
+#ifdef NEMO_GATE_FRACTION
+    constexpr uint32_t cols = 9;
+#elif defined(NEMO_GATE_CORRECTION)
     constexpr uint32_t cols = 6;
 #else
     constexpr uint32_t cols = 3;

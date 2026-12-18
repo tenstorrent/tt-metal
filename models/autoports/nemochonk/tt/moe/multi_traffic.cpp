@@ -131,10 +131,15 @@ void shortcut(uint32_t u, uint32_t src, uint32_t scores, uint32_t selected) {
     noc_async_read_barrier();
     cb_push_back(res, 9);
     cb_push_back(norm, 3);
-    cb_wait_front(x, 6);
-    noc_async_write(get_read_ptr(x), row(u, src), 12288);
+#ifdef NEMO_GATE_FRACTION
+    constexpr uint32_t pages = 9;
+#else
+    constexpr uint32_t pages = 6;
+#endif
+    cb_wait_front(x, pages);
+    noc_async_write(get_read_ptr(x), row(u, src), pages * 2048);
     noc_async_write_barrier();
-    cb_pop_front(x, 6);
+    cb_pop_front(x, pages);
     signal(coord, 1);
     noc_async_atomic_barrier();
     wait(2, 1);

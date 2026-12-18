@@ -70,6 +70,36 @@ inline void shortcut_face(uint32_t a, uint32_t b, uint32_t c) {
 }
 #endif
 
+#ifdef NEMO_GATE_FRACTION
+#if !defined(EXACT_MIX) || !defined(NEMO_GATE_CORRECTION)
+#error Rebalanced gate requires the full precision shortcut
+#endif
+#ifdef TRISC_MATH
+inline void split_gate_face() {
+    // Keep tile 0 unchanged for the latent projection. Reduce the
+    // primary significand to leave room for product alignment on the
+    // matrix unit. Tile 2 recovers the remainder from the original FP32.
+    constexpr uint32_t shift = 23 - NEMO_GATE_FRACTION;
+    static_assert(shift >= 16 && shift <= 21);
+#pragma GCC unroll 2
+    for (uint32_t i = 0; i < 8; ++i) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::vUInt bits = sfpi::as<sfpi::vUInt>(x);
+#if NEMO_GATE_FRACTION == 7
+        sfpi::vUInt odd = (bits >> shift) & 1;
+        bits = bits + ((1U << (shift - 1)) - 1) + odd;
+#else
+        bits = bits + (1U << (shift - 1));
+#endif
+        sfpi::vFloat hi = sfpi::as<sfpi::vFloat>(bits & (0xffffffffU << shift));
+        sfpi::dst_reg[32] = hi;
+        sfpi::dst_reg[64] = x - hi;
+        sfpi::dst_reg++;
+    }
+}
+#endif
+#endif
+
 // Prompt helpers call once per row, keeping gamma and the scalar for
 // later rows. A router read can use a second set of residual scalars.
 template <uint32_t batch, bool retain, uint32_t base = 0, bool reuse = false, uint32_t offset = 0>
@@ -228,6 +258,29 @@ ALWI void normalize_residual() {
         // 4. x = y * rs (FPU scalar broadcast).
         cb_wait_front(cb_rs, 1);
         cb_wait_front(cb_y, tiles);
+#ifdef NEMO_GATE_FRACTION
+        cb_reserve_back(cb_x, 3 * tiles);
+        compute_kernel_hw_startup(cb_y, cb_rs, cb_x);
+        for (uint32_t t = 0; t < tiles; ++t) {
+            tile_regs_acquire();
+            unary_bcast_init<BroadcastType::SCALAR>(cb_rs);
+            unary_bcast<BroadcastType::SCALAR>(cb_rs, 0, 3);
+            copy_init(cb_y);
+            copy_tile(cb_y, t, 0);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 3, 0);
+            binop_with_scalar_tile_init();
+            MATH((_llk_math_eltwise_unary_sfpu_params_(split_gate_face, 0, VectorMode::RC)));
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(cb_x);
+            pack_tile<true>(0, cb_x, t);
+            pack_tile<true>(1, cb_x, tiles + t);
+            pack_tile<true>(2, cb_x, 2 * tiles + t);
+            tile_regs_release();
+        }
+        cb_push_back(cb_x, 3 * tiles);
+#else
 #ifdef NEMO_GATE_CORRECTION
         constexpr uint32_t high = offset + 12, value = offset + 13;
         cb_reserve_back(high, tiles);
@@ -305,6 +358,7 @@ ALWI void normalize_residual() {
         cb_pop_front(value, tiles);
 #else
         cb_push_back(cb_x, tiles);
+#endif
 #endif
         cb_pop_front(cb_y, tiles);
         cb_pop_front(cb_rs, 1);

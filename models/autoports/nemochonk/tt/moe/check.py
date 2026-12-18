@@ -93,7 +93,9 @@ def validate(view, gold, pos, ckpt, index):
         float(torch.dot(cpu, x) / cpu.square().sum()),
     )
     if MoE.correction:
-        xx = ring.tile_rows_to_flat(ttnn.to_torch(ttnn.get_device_tensors(view["shortcut"])[0]), 6144).float()
+        xx = ring.tile_rows_to_flat(
+            ttnn.to_torch(ttnn.get_device_tensors(view["shortcut"])[0]), 9216 if MoE.gate_fraction else 6144
+        ).float()[-6144:]
         x = xx[:3072] + xx[3072:]
         print(
             "corrected input relative",

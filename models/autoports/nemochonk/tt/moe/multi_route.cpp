@@ -49,7 +49,9 @@ void kernel_main() {
     cb_push_back(3, 9 * rows);
     cb_push_back(5, 3);
     tape.mark(1);
-#ifdef NEMO_GATE_CORRECTION
+#ifdef NEMO_GATE_FRACTION
+    constexpr uint32_t columns = 9;
+#elif defined(NEMO_GATE_CORRECTION)
     constexpr uint32_t columns = 6;
 #else
     constexpr uint32_t columns = 3;

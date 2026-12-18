@@ -205,7 +205,7 @@ class Router:
         self.bias = upload(offsets.int(), ttnn.int32)
         self.bias_words = [v & 0xFFFFFFFF for v in offsets.int().flatten().tolist()]
 
-    def fragment(self, b, old, shortcut, scores, selected, peers, precise, correction, bisect=False):
+    def fragment(self, b, old, shortcut, scores, selected, peers, precise, correction, bisect=False, fraction=0):
         cb = self._cb
         cbs = [
             cb(3, 36864 if old.dtype == ttnn.float32 else 18432, old.dtype),
@@ -214,13 +214,14 @@ class Router:
             cb(7, 12288, ttnn.float32) if precise else cb(7, 6144),
             cb(8, 4096, ttnn.float32),
             cb(9, 4096, ttnn.float32),
-            cb(10, 12288 if correction else 6144),
+            cb(10, 18432 if fraction else 12288 if correction else 6144),
             cb(11, 12288, ttnn.float32),
             cb(14, 6144),
         ]
         if correction:
             assert precise
-            cbs.extend([cb(12, 6144), cb(13, 12288, ttnn.float32)])
+            if not fraction:
+                cbs.extend([cb(12, 6144), cb(13, 12288, ttnn.float32)])
         params = [
             *b.noc_xy,
             *[t.buffer_address() for t in [old, shortcut, scores, selected, self.gamma, self.bias]],
@@ -370,6 +371,7 @@ class MoE:
     precise = True
     correction = True
     gate_accumulators = 1
+    gate_fraction = 0
     pipeline = True
     parallel_shortcut = True
     skip_inactive = os.environ.get("NEMO_SKIP_INACTIVE", "1") == "1"
@@ -401,7 +403,7 @@ class MoE:
         assert b.payload == 8192
         shared, gate, latent, expert = self.workers
         x, shortcut, routed, update, scores, selected, projected, normed, acts, partial = b.scratch(
-            3, 6 if self.correction else 3, 3, 3, 1, 1, 1, 1, 10, -4
+            3, 9 if self.gate_fraction else 6 if self.correction else 3, 3, 3, 1, 1, 1, 1, 10, -4
         )
         if profile and self.profile_workers:
             selected = flat(self.mesh, 10)
@@ -431,6 +433,7 @@ class MoE:
                     self.precise,
                     self.correction,
                     bool(self.schedule & (1 << 31)),
+                    self.gate_fraction,
                 )
             )
             tree = (self.schedule >> 25) & 3
@@ -522,6 +525,8 @@ class MoE:
                     "traffic.cpp",
                 }:
                     kernel.defines = [*kernel.defines, ("NEMO_GATE_CORRECTION", "1")]
+                    if self.gate_fraction and Path(kernel.kernel_source).name != "worker.cpp":
+                        kernel.defines = [*kernel.defines, ("NEMO_GATE_FRACTION", str(self.gate_fraction))]
                 if (
                     self.gate_accumulators != 1
                     and Path(kernel.kernel_source).name == "worker.cpp"

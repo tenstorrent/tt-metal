@@ -29,9 +29,9 @@ def diagnose_routing(index, view, gold, pos, gate, bias):
     expected = gold["expert_ids"][pos]
     ids = unpack(view["selected"], batch).view(torch.int32)[:, :10].long()
     device = unpack(view["scores"], batch).view(torch.float32)[:, :512]
-    parts = 2 if MoE.correction else 1
+    parts = 3 if MoE.gate_fraction else 2 if MoE.correction else 1
     data = ttnn.to_torch(ttnn.get_device_tensors(view["shortcut"])[0]).float()
-    x = ring.tile_rows_to_flat(data, batch * parts * 3072).reshape(batch, parts, 3072).sum(1)
+    x = ring.tile_rows_to_flat(data, batch * parts * 3072).reshape(batch, parts, 3072)[:, -2:].sum(1)
     ref = gold["shortcut"][pos]
     fp32 = (ref @ gate.T).sigmoid() + bias
     logits = x @ gate.T
@@ -44,7 +44,16 @@ def diagnose_routing(index, view, gold, pos, gate, bias):
         for key, diff in (("projection", raw - logits), ("activation", device - raw.sigmoid())):
             print("gate stage", key, "mean_abs", diff.abs().mean().item(), "max_abs", diff.abs().max().item())
         torch.save(
-            dict(x=parts_x, gate=gate, projected=raw, sigmoid=device, fp32=ref, bias=bias, positions=pos),
+            dict(
+                x=parts_x[:, -2:],
+                latent=parts_x[:, 0],
+                gate=gate,
+                projected=raw,
+                sigmoid=device,
+                fp32=ref,
+                bias=bias,
+                positions=pos,
+            ),
             f"gate_{index}_b{batch}.pt",
         )
     error = (device - sigmoid).abs()
@@ -93,7 +102,15 @@ def validate(batch, view, gold, pos, bias):
         raw = probs.gather(-1, ids)
         good &= torch.allclose(weights, raw / raw.sum(-1, keepdim=True) * 3.16, rtol=0.0005, atol=0.0001)
     for name in ("shortcut", "ffn_input", "routed_output", "ffn_output", "output"):
-        good &= bool(check(name, view[name], gold[name][pos], halves=MoE.correction and name == "shortcut"))
+        good &= bool(
+            check(
+                name,
+                view[name],
+                gold[name][pos],
+                halves=MoE.correction and name == "shortcut",
+                separate=bool(MoE.gate_fraction and name == "shortcut"),
+            )
+        )
     return good
 
 
@@ -370,7 +387,7 @@ def main():
                             striped=striped,
                         )
                         op()
-                        if model.gate_accumulators != 1:
+                        if model.gate_accumulators != 1 or model.gate_fraction:
                             # Check all 512 raw gate scores bitwise on every rank
                             # and all overlapping rows of the requested buckets.
                             for rank, tensor in enumerate(ttnn.get_device_tensors(view["scores"])):

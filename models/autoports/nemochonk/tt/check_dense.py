@@ -13,9 +13,14 @@ from .dense import Dense, Exchange, flat, ring
 from .probe import traced_us
 
 
-def check(name, tensor, ref, *, halves=False):
+def check(name, tensor, ref, *, halves=False, separate=False):
     def read(t):
-        data = ring.tile_rows_to_flat(ttnn.to_torch(t).float(), ref.numel() * (2 if halves else 1))
+        data = ring.tile_rows_to_flat(ttnn.to_torch(t).float(), ref.numel() * (3 if separate else 2 if halves else 1))
+        if separate:
+            assert halves
+            all_parts = data.reshape(-1, 3, 3072)
+            assert torch.allclose(all_parts[:, 0], all_parts[:, 1:].sum(1), rtol=0.005, atol=1e-8)
+            data = all_parts[:, 1:]
         return data.reshape(-1, 2, 3072).sum(1).flatten() if halves else data
 
     actual = [read(t) for t in ttnn.get_device_tensors(tensor)]

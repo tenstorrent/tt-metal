@@ -42,6 +42,13 @@ def main():
     p.add_argument("--precise", action=argparse.BooleanOptionalAction, default=MoE.precise)
     p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
     p.add_argument(
+        "--gate-fraction",
+        type=int,
+        choices=(0, 2, 3, 4, 7),
+        default=MoE.gate_fraction,
+        help="Use a separate latent and split-FP32 gate, with this many high fraction bits",
+    )
+    p.add_argument(
         "--gate-accumulators",
         type=int,
         choices=(1, 2, 4),
@@ -233,6 +240,9 @@ def main():
     MoE.row_activation = a.row_activation
     MoE.tail_tiles = a.tail_tiles
     MoE.correction = a.correction
+    if a.gate_fraction and not a.correction:
+        p.error("--gate-fraction requires gate correction")
+    MoE.gate_fraction = a.gate_fraction
     MoE.gate_accumulators = a.gate_accumulators
     Pipeline.prompt_activation = a.prompt_activation
     Pipeline.assemble_up = a.assemble_up
