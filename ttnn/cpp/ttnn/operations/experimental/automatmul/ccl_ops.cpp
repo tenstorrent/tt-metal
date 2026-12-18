@@ -853,6 +853,17 @@ OutPlace out_place(const CclOpts& o) {
     }
     return p;
 }
+// GCL4 (C3): a 2D shard spec in the call key (its grid, shape and orientation: the accessor's compile-time args)
+std::string shard_sig(const MemoryConfig& mc) {
+    const auto& ss = *mc.shard_spec();
+    std::string r = std::to_string(ss.shape[0]) + "x" + std::to_string(ss.shape[1]) + "o" +
+                    std::to_string(int(ss.orientation));
+    for (const auto& cr : ss.grid.ranges()) {
+        r += ":" + std::to_string(cr.start_coord.x) + "," + std::to_string(cr.start_coord.y) + "-" +
+             std::to_string(cr.end_coord.x) + "," + std::to_string(cr.end_coord.y);
+    }
+    return r;
+}
 std::string mc_sig(const MemoryConfig& mc) {
     return std::to_string(int(mc.buffer_type())) + "/" + std::to_string(int(mc.memory_layout()));
 }
@@ -1053,7 +1064,16 @@ Tensor all_gather_matmul(
         check_gbuf(*o.gather_buffer, S, gw, x.dtype());
     }
     const auto place = out_place(o);
-    const bool out_l1 = place.mc.buffer_type() == BufferType::L1;
+    // GCL4 (C3): an L1 output sharded by a 2D shard spec (x not folded) is written by the fused program's writers
+    // through its TensorAccessor (as the split path's matmul writes it), not converted after
+    uint64_t lead = 1;
+    for (auto v : f.lead) {
+        lead *= v;
+    }
+    const bool sh_out = place.convert_to && place.convert_to->buffer_type() == BufferType::L1 &&
+                        place.convert_to->shard_spec().has_value() && lead == 1 && !o.output && nch == 1;
+    const MemoryConfig out_mc = sh_out ? *place.convert_to : place.mc;
+    const bool out_l1 = out_mc.buffer_type() == BufferType::L1;
     const auto epi = ccl::ccl_epi(activation, idt, odt, o.bias.has_value(),
                                   o.bias ? dt_of(o.bias->dtype()) : prim::Dt::BF16);
     uint32_t out_pb = 0;  // an L1 interleaved output about to be allocated lowers every bank
@@ -1066,7 +1086,8 @@ Tensor all_gather_matmul(
     // the call key: shape, forced path, hooks, x placement, then GCL2's dtypes, bias, output placement and the
     // caller's gather buffer (its address is baked into the fused programs)
     const auto key = call_key("ag", S, activation, path, x) + ":" + std::to_string(int(x.dtype())) + "/" +
-                     std::to_string(int(odt_t)) + "/" + mc_sig(place.mc) + "/" +
+                     std::to_string(int(odt_t)) + "/" + mc_sig(out_mc) + "/" +
+                     (sh_out ? shard_sig(out_mc) + "/" : std::string()) +
                      (o.bias ? std::to_string(addr_of(*o.bias)) + "." + std::to_string(int(o.bias->dtype())) : "-") +
                      "/" + (o.gather_buffer ? std::to_string(addr_of(*o.gather_buffer)) : "-") + "/" + room_sig(room);
     std::shared_ptr<CclCall> ent;
@@ -1086,7 +1107,7 @@ Tensor all_gather_matmul(
         ent->path = kind;
         ent->out_spec = tt::tt_metal::TensorSpec(
             ttnn::Shape({1, 1, S, outN}),
-            tt::tt_metal::TensorLayout(odt_t, tt::tt_metal::PageConfig(Layout::TILE), place.mc));
+            tt::tt_metal::TensorLayout(odt_t, tt::tt_metal::PageConfig(Layout::TILE), out_mc));
         if (kind == "fused") {
             ent->program = "FusedAG";
             ent->ag = ccl::plan_fused_ag(L, epi, w.kbw, S, ring.geo, cost::geometry(L), out_l1, w.ilv);
@@ -1126,7 +1147,7 @@ Tensor all_gather_matmul(
         if (nch > 1) {
             return slice_chunks(y);
         }
-        if (place.convert_to) {
+        if (place.convert_to && !sh_out) {
             Tensor z = ttnn::to_memory_config(y, *place.convert_to);
             y.deallocate(true);
             y = z;
@@ -1149,6 +1170,7 @@ Tensor all_gather_matmul(
             io.nat = w.natural;
             io.bias = o.bias ? addr_of(*o.bias) : 0;
             io.out_l1 = out_l1;
+            io.out_sharded = sh_out;  // GCL4 (C3)
             const auto ls = per_group(
                 mesh, ring, kernel_dir, G, out, W,
                 [&](const ccl::CclEnv& env) { return ccl::build_fused_ag(L, e, w.Ktl, w.kbw, w.ilv, S, *ent->ag, env, io); },

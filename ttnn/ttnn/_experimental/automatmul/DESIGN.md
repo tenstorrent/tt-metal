@@ -13566,6 +13566,15 @@ the split path's 2D program writes the chunk tensors itself:
   a sharded memory_config or unequal `chunk_sizes`; each slice is recorded in the weight's `last_info()["io"]`.
 - Test: `test_automatmul_ccl_chunks.py`; race: `p_race_och.py` (the crossing writes, both consumer NoCs).
 
+**F21, (a) / L1 weight, (b) / C3 (GCL4, after the landing; tt-metal acceptance from GCL4's probes, Galaxy 291832).**
+- F21: tt-metal's MMRS signatures' `fused_activation` runs as the split path's matmul activation (bias included),
+  before the reduction, as tt-metal applies it (probe rs_relu, PCC 1.0 against the per-partial activation).
+- An all-gather weight in L1 (tt-metal's fused AG takes it, probe ag_w_l1) runs the split path, which reads it in
+  place; a forced fused path is refused (the fused programs read DRAM strips).
+- C3: an L1 output with a 2D shard spec is written by the fused AG program's 2D writers through its TensorAccessor
+  (io.out_sharded), not converted after; priced as an L1 output (the writes' routes to the shard cores are not priced
+  apart: open). DRAM-sharded outputs, folded x and chunked calls keep the conversion.
+
 **C4 (the RS split path is two ops: automatmul's matmul, then tt-metal's RS): does not count against the bar.** The
 bar's condition is "tt-metal's fused op is one program and faster"; it is one program but slower on every benched RS
 shape. GCL3's ABBA (exabox 290786 Galaxy 8 x 4 ring, 290788 QB2 (1, 4); `scratchpad/gcl3/exa`, gcl3_an.py), the split
