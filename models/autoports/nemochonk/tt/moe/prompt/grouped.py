@@ -84,7 +84,7 @@ def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
             )
         )
     else:
-        cbs.append(common._cb(16, BF16, page, 96 if streaming else groups, tiny=True, rows=m))
+        cbs.append(common._cb(16, BF16, page, 196608 // page if streaming else groups, tiny=True, rows=m))
     kernels = [
         kernel(
             "plan.cpp",
@@ -104,7 +104,7 @@ def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
         depth = 2 if full else 4
         cbs.extend([cb(0, BF16, page, k * depth, tiny=True, rows=m), cb(1, ttnn.bfloat8_b, 1088, k * depth)])
         if k == 32:
-            if not (streaming and full):
+            if not full:
                 cbs.append(raw(cores, 23, rows * 64))
             cbs.append(cb(17, BF16, page, 4, tiny=True, rows=m))
         address = coords(mesh, [plan])[0]

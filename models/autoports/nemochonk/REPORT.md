@@ -1,4 +1,4 @@
-Current item: Stream expert activations for larger prompt chunks | Started 2026-12-18T03:43:11Z | Next: Measure 512–2048 rows and check prefix consistency | B1 32768 decode DRAM utilization: 53.875% forward, 53.683% with sampling (seeded KV)
+Current item: Validate 133 KiB dispatch capacity and larger prompt windows | Started 2026-12-18T03:48:40Z | Next: Server prefix and API tests, short SWE | B1 32768 decode DRAM utilization: 57.935% forward, 57.684% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -234,3 +234,7 @@ e5a57cea66 first upstream API suite failed all 22 tests before inference. All 79
 2ac0347ef7 at one million compressed rows produced bitwise identical DSA updates and residuals in all modes. 1373.111 µs window, 1274.183 shared, 640.649 TP scan and 562.539 TP shared. Enable TP shared at B1 for tables covering at least 262144 tokens and 65536 keys, expected 6.485 ms step savings, divide index key traffic by 4 in this case. Also try distributing B16 index queries by rank to save 300–400 µs/layer (~2.7 ms per step) on the 1353 µs layer. Estimate 0.2 h.
 
 1797565468, 695cc7f280, 101 KiB ring. Seeded 1048576 context, compressed KV, B1 forward 21.3564 ms (9.8346 ms floor, 46.05%), feedback 21.3983 ms (45.96%). Components in ms GDP 3.685, DSA 12.111, dense 0.366, MoE 4.169. 1797565576 2048-row GDP 5.9804 ms exact residual and state across segmentation. 1797565590 mode 2043 for 128/256/512 rows 470.44/621.52/1041.51 µs after CB fix vs 498.53/772.47/1461.31 µs at mode 507. Check integrated mode 2043 and schedule 7 next.
+
+0a72f689b2, 1797565629 at 133 KiB (schedule 0). The extra 32 KiB cuts 0.753 ms of the projected 0.88 ms remaining gap. B1 4096 forward/feedback 9.6948/9.7227 ms, utilization 58.506/58.338%. 32768 forward/feedback 9.9883/10.0318 ms, 57.935/57.684%. Forward breakdown 3.310/1.234/0.366/4.151 ms GDP/DSA/dense/MoE, embedding/head 9.12/897.39 µs. Test resident memory with all decode buckets and prompt windows before switching the server default. Schedule 7 committed a722c222dd, test against the schedule 0 measurement. 0.2 h planned.
+
+1797565672 fixed-route M8 1742.7 µs at T128. M16 standalone output failed relative error 1.1434 because CB16 was allocated with 96 slots but wraps by bytes at 192 slots. Use identical byte capacity to the fused path. Reuse projection weights buffer for the latent column in all fused schedules, saving 16 KiB for T256 to accommodate 133 KiB dispatch.

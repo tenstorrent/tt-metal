@@ -60,7 +60,7 @@ void kernel_main() {
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, groups);
     auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
     const uint32_t tiles = get_write_ptr(16);
-#if MOE_GROUP > 8 && defined(MOE_PAYLOAD)
+#ifdef MOE_PAYLOAD
     // CB26 is idle once the latent projection has completed.
     const uint32_t column = get_write_ptr(26);
 #else

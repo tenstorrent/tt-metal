@@ -44,7 +44,7 @@ def test(mesh, args):
         if args.profile:
             profile(m, rt, data, table, args.profile)
         cold = {}
-        for lengths in ((128, 128, 128, 128), (17, 111, 1, 127), (256, 256)):
+        for lengths in ((128, 128, 128, 128), (17, 111, 1, 127), (256, 256), (512,)):
             start = 0
             for n in lengths:
                 begin = time.perf_counter_ns()
@@ -83,7 +83,7 @@ def test(mesh, args):
                     print(
                         "repeat logits", end, torch.equal(y, cold[end]), (y - cold[end]).abs().max().item(), flush=True
                     )
-                    if n == 256:
+                    if n in (256, 512):
                         assert torch.equal(y, cold[end])
                 else:
                     cold[end] = y
