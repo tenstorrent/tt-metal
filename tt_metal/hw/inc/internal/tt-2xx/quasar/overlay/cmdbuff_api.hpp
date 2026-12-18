@@ -465,7 +465,7 @@ constexpr bool resp_vc_range_ok(bool is_read, uint32_t first, uint32_t last) {
 template <CmdBuf CMDBUF>
 inline __attribute__((always_inline)) void setup_wrapping_vcs_cmdbuf(const VcRange& req, const VcRange& resp = {}) {
 #if WATCHER_ASSERT_ENABLED
-    // Quasar-only: NIU write-path deadlock; the response VC range must follow the buffer's direction.
+    // AIHWE-6383: NIU write-path deadlock; the response VC range must follow the buffer's direction.
     // Reads MISC, so program the buffer's direction (write_trans / atomic_trans) before calling this.
     TT_ROCC_CMD_BUF_MISC_reg_u misc;
     misc.val = __builtin_riscv_ttrocc_cmdbuf_rd_reg(CMDBUF, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_MISC_REG_OFFSET / 8);

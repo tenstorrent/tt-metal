@@ -155,7 +155,7 @@ inline __attribute__((always_inline)) uint64_t NOC_CMD_BUF_READ_OVERLAY_REG(uint
     return __builtin_riscv_ttrocc_cmdbuf_rd_reg(buf, reg_offset / 8);
 }
 
-// Quasar-only: NIU write-path deadlock; a buffer armed for stateful reads must answer on the read-data VC.
+// AIHWE-6383: NIU write-path deadlock; a buffer armed for stateful reads must answer on the read-data VC.
 inline __attribute__((always_inline)) void noc_cmd_buf_assert_rd_resp_vc(uint32_t cmd_buf) {
 #if WATCHER_ASSERT_ENABLED
     ASSERT(

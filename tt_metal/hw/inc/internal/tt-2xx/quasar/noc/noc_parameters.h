@@ -274,7 +274,7 @@
 #define INVALID_FENCE_END_ADDR_LO_2 0x1e
 #define INVALID_FENCE_END_ADDR_HI_2 0x1f
 #define FLEX_PORT_ADDR_FN0 0x24
-// Quasar-only: the per-VC initiator throttler desynchronises the router state machine for that VC, so it stays at
+// AIHWE-6386: the per-VC initiator throttler desynchronises the router state machine for that VC, so it stays at
 // reset (0); DM0 checks it at boot.
 #define VC_THROTTLER_HANDSHAKES_PER_WINDOW_0 0x2C
 #define VC_THROTTLER_HANDSHAKES_PER_WINDOW_1 0x2D
