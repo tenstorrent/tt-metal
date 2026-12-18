@@ -3,9 +3,12 @@
 
 import pytest
 import test_eltwise_binary_sfpu as _func
+from conftest import skip_for_quasar, skip_for_wormhole
 from helpers.constraints import distinct_dest_accumulation_modes
 from helpers.format_config import DataFormat
 from helpers.llk_params import (
+    DEST_ACC_MODES,
+    PERF_LOOP_FACTOR_QUASAR,
     ApproximationMode,
 )
 from helpers.llk_params import BroadcastType as LlkBroadcastType
@@ -19,7 +22,8 @@ from helpers.perf.core import ALL_PERF_RUN_TYPES
 
 _PERF_AXES = dict(
     run_types=[ALL_PERF_RUN_TYPES],
-    loop_factor=[16],
+    # The Quasar twin's loop factor, so the two architectures time the same repetition count.
+    loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     iterations=[32],
     approx_mode=[ApproximationMode.No],
     is_perf=[True],
@@ -31,9 +35,6 @@ _ATAN2_PERF_AXES = {
 }
 
 
-_BOTH_DEST_ACC = [DestAccumulation.No, DestAccumulation.Yes]
-
-
 def _distinct_dest_acc(sweep):
     """Drop dest_acc modes that TestConfig promotes onto the same kernel.
 
@@ -41,12 +42,12 @@ def _distinct_dest_acc(sweep):
     sweep would publish two rows with one measurement. Functional tests still
     ask for both; only the perf copy narrows the axis.
     """
-    if sweep.get("dest_acc") != _BOTH_DEST_ACC:
+    if sweep.get("dest_acc") != DEST_ACC_MODES:
         return sweep
     return {
         **sweep,
         "dest_acc": lambda formats: distinct_dest_accumulation_modes(
-            formats, list(_BOTH_DEST_ACC)
+            formats, list(DEST_ACC_MODES)
         ),
     }
 
@@ -72,7 +73,7 @@ def test_perf_eltwise_binary_sfpu_float(
     formats,
     dest_acc,
     mathop,
-    bcast_dim,
+    broadcast_type,
     run_types,
     loop_factor,
     iterations,
@@ -83,7 +84,7 @@ def test_perf_eltwise_binary_sfpu_float(
         formats,
         dest_acc,
         mathop,
-        bcast_dim,
+        broadcast_type,
         **_perf_kwargs(
             perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
         ),
@@ -93,7 +94,7 @@ def test_perf_eltwise_binary_sfpu_float(
 # NearestEven only. Default is already the float sweep, and a second Default row duplicates its key.
 _BF16_RNE_SWEEP = dict(
     formats=input_output_formats([DataFormat.Float16_b], same=True),
-    bcast_dim=[LlkBroadcastType.None_],
+    broadcast_type=[LlkBroadcastType.None_],
     mathop=[
         MathOperation.SfpuElwadd,
         MathOperation.SfpuElwsub,
@@ -114,7 +115,7 @@ def test_perf_eltwise_binary_sfpu_bf16_rne(
     formats,
     dest_acc,
     mathop,
-    bcast_dim,
+    broadcast_type,
     dst_rounding,
     run_types,
     loop_factor,
@@ -126,7 +127,7 @@ def test_perf_eltwise_binary_sfpu_bf16_rne(
         formats,
         dest_acc,
         mathop,
-        bcast_dim,
+        broadcast_type,
         dst_rounding_mode=dst_rounding,
         **_perf_kwargs(
             perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
@@ -134,23 +135,9 @@ def test_perf_eltwise_binary_sfpu_bf16_rne(
     )
 
 
-# [64, 32] is one in0/in1 pair: one result tile, production depth 1.
-# [128, 32] is two pairs: sharded depth 2. Add and mul only.
-_SHALLOW_SWEEP = dict(
-    formats=input_output_formats(
-        [DataFormat.Float16_b, DataFormat.Float32],
-        same=True,
-    ),
-    bcast_dim=[LlkBroadcastType.None_],
-    mathop=[MathOperation.SfpuElwadd, MathOperation.SfpuElwmul],
-    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
-    input_dimensions=[[64, 32], [128, 32]],
-)
-
-
 @pytest.mark.perf
 @parametrize(
-    **_distinct_dest_acc(_SHALLOW_SWEEP),
+    **_distinct_dest_acc(_func.FLOAT_SHALLOW_SWEEP),
     **_PERF_AXES,
 )
 def test_perf_eltwise_binary_sfpu_float_shallow(
@@ -158,7 +145,7 @@ def test_perf_eltwise_binary_sfpu_float_shallow(
     formats,
     dest_acc,
     mathop,
-    bcast_dim,
+    broadcast_type,
     input_dimensions,
     run_types,
     loop_factor,
@@ -166,12 +153,12 @@ def test_perf_eltwise_binary_sfpu_float_shallow(
     approx_mode,
     is_perf,
 ):
-    _func.test_eltwise_binary_sfpu_float(
+    _func.test_eltwise_binary_sfpu_float_shallow(
         formats,
         dest_acc,
         mathop,
-        bcast_dim,
-        input_dimensions=input_dimensions,
+        broadcast_type,
+        input_dimensions,
         **_perf_kwargs(
             perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
         ),
@@ -411,6 +398,62 @@ def test_perf_eltwise_binary_sfpu_logsigmoid(
 
 
 @pytest.mark.perf
+@skip_for_quasar
+@skip_for_wormhole
+@parametrize(
+    **_distinct_dest_acc(_func.GEGLU_TANH_SWEEP),
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_geglu_tanh(
+    perf_report,
+    formats,
+    dest_acc,
+    mathop,
+    run_types,
+    loop_factor,
+    iterations,
+    approx_mode,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_geglu_tanh(
+        formats,
+        dest_acc,
+        mathop,
+        **_perf_kwargs(
+            perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
+        ),
+    )
+
+
+@pytest.mark.perf
+@skip_for_quasar
+@skip_for_wormhole
+@parametrize(
+    **_distinct_dest_acc(_func.SILU_GLU_SWEEP),
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_silu_glu(
+    perf_report,
+    formats,
+    dest_acc,
+    mathop,
+    run_types,
+    loop_factor,
+    iterations,
+    approx_mode,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_silu_glu(
+        formats,
+        dest_acc,
+        mathop,
+        **_perf_kwargs(
+            perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
+        ),
+    )
+
+
+@pytest.mark.perf
 @parametrize(
     **_func.INT_SWEEP,
     **_PERF_AXES,
@@ -572,7 +615,7 @@ def test_perf_eltwise_binary_sfpu_add_top_row(
 def test_perf_eltwise_binary_sfpu_bcast(
     perf_report,
     formats,
-    bcast_dim,
+    sfpu_bcast_dim,
     mathop,
     dest_acc,
     run_types,
@@ -583,7 +626,7 @@ def test_perf_eltwise_binary_sfpu_bcast(
 ):
     _func.test_eltwise_binary_sfpu_bcast(
         formats,
-        bcast_dim,
+        sfpu_bcast_dim,
         mathop,
         dest_acc,
         **_perf_kwargs(
@@ -610,6 +653,138 @@ def test_perf_eltwise_binary_sfpu_quant(
     _func.test_eltwise_binary_sfpu_quant(
         mathop,
         sign_magnitude,
+        **_perf_kwargs(
+            perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
+        ),
+    )
+
+
+@pytest.mark.perf
+@parametrize(
+    **_func.QUANT_BYTE_SWEEP,
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_quant_byte(
+    perf_report,
+    mathop,
+    run_types,
+    loop_factor,
+    iterations,
+    approx_mode,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_quant_byte(
+        mathop,
+        **_perf_kwargs(
+            perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
+        ),
+    )
+
+
+@pytest.mark.perf
+@parametrize(
+    **_distinct_dest_acc(_func.DIV_SHALLOW_SWEEP),
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_div_shallow(
+    perf_report,
+    formats,
+    dest_acc,
+    input_dimensions,
+    run_types,
+    loop_factor,
+    iterations,
+    approx_mode,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_div_shallow(
+        formats,
+        dest_acc,
+        input_dimensions,
+        **_perf_kwargs(
+            perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
+        ),
+    )
+
+
+@pytest.mark.perf
+@parametrize(
+    **_distinct_dest_acc(_func.ATAN2_SHALLOW_SWEEP),
+    **_ATAN2_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_atan2_shallow(
+    perf_report,
+    formats,
+    dest_acc,
+    mathop,
+    input_dimensions,
+    run_types,
+    loop_factor,
+    iterations,
+    approx_mode,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_atan2_shallow(
+        formats,
+        dest_acc,
+        mathop,
+        input_dimensions,
+        **_perf_kwargs(
+            perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
+        ),
+    )
+
+
+@pytest.mark.perf
+@parametrize(
+    **_distinct_dest_acc(_func.MAX_MIN_SHALLOW_SWEEP),
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_max_min_shallow(
+    perf_report,
+    formats,
+    dest_acc,
+    mathop,
+    input_dimensions,
+    run_types,
+    loop_factor,
+    iterations,
+    approx_mode,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_max_min_shallow(
+        formats,
+        dest_acc,
+        mathop,
+        input_dimensions,
+        **_perf_kwargs(
+            perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
+        ),
+    )
+
+
+@pytest.mark.perf
+@parametrize(
+    **_func.INT_SHALLOW_SWEEP,
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_int_shallow(
+    perf_report,
+    formats,
+    dest_acc,
+    mathop,
+    input_dimensions,
+    run_types,
+    loop_factor,
+    iterations,
+    approx_mode,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_int_shallow(
+        formats,
+        dest_acc,
+        mathop,
+        input_dimensions,
         **_perf_kwargs(
             perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
         ),

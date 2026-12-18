@@ -42,26 +42,27 @@
 #include <gtest/gtest.h>
 
 #include "device_fixture.hpp"
+#include "impl/context/metal_context.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include "tt_metal/llrt/hal/tt-2xx/quasar/qa_att_windows.hpp"
 #include "tt_metal/tt_metal/api/metal2_host_api/test_helpers.hpp"
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
-#include <tt-metalium/tensor/spec/layout/page_config.hpp>
-#include <tt-metalium/tensor/spec/layout/tensor_layout.hpp>
-#include <tt-metalium/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 
 namespace tt::tt_metal {
 
 namespace unit_tests::dm::ta_addrgen {
 
-namespace m2 = experimental;
+namespace m2 = tt::tt_metal;
 
 constexpr auto kReaderKernel =
     "tests/tt_metal/tt_metal/data_movement/quasar_examples/quasar_addrgen/kernels/ta_reader_to_dfb.cpp";
@@ -114,6 +115,15 @@ std::string iter_mode_name(IterMode m) {
 // The HW AddrGen transfer path is compiled in only for ATT builds (qa_hal.cpp defines NOC_ATT_ENABLED iff
 // TT_METAL_NOC_ATT is set); without it every transfer address is software.
 bool att_enabled() { return std::getenv("TT_METAL_NOC_ATT") != nullptr; }
+
+// Whether the active ATT map (MetalEnvImpl may switch the one TT_METAL_NOC_ATT names) gives DRAM the workers' bank
+// shift. Only then can an L1 tensor and a DRAM tensor share an address generator.
+bool dram_shares_worker_shift() {
+    const auto map_name = MetalContext::instance().rtoptions().get_noc_att_map();
+    const quasar_att::MapInfo* map_info = map_name.has_value() ? quasar_att::find_map(*map_name) : nullptr;
+    return map_info == nullptr || noc_att::map_window(map_info->map, noc_att::WindowClass::Dram).endpoint_shift ==
+                                      noc_att::map_window(map_info->map, noc_att::WindowClass::Worker).endpoint_shift;
+}
 
 // Host check: does the HW AddrGen serve this device's interleaved `type` banks? Needs no per-bank offset, and for L1
 // bank i's ATT selector == bank 0's + i (the same check the JIT build makes;
@@ -539,7 +549,7 @@ void run_case(
         spec.tensor_parameters.push_back({.unique_id = m2::TensorParamName{"src"}, .spec = tensor_spec});
     }
 
-    Program program = m2::MakeProgramFromSpec(device, spec);
+    Program program(device, spec);
 
     // Transfer-stats reports: producer's words at +0, consumer's at +kStatsStride.
     auto stats_region = make_l1_region(device, 2 * kStatsStride);
@@ -563,7 +573,7 @@ void run_case(
     if (in_tensor) {
         params.tensor_args.emplace(m2::TensorParamName{"src"}, std::cref(*in_tensor));
     }
-    m2::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
 
     // Zero the destination so a skipped page cannot pass by leftover data.
     std::vector<uint32_t> zeros(pages * words_per_page, 0);
@@ -1365,7 +1375,7 @@ TEST_P(TensorAccessorAddrgenContention, ThreeTensorsTwoAddrgens) {
              .access_pattern = m2::DFBAccessPattern::STRIDED}};
         for (uint32_t t = 0; t < contention::kNumTensors; ++t) {
             const std::string tensor = tensor_prefix + std::to_string(t);
-            m2::test_helpers::BindTensorParameterToKernel(kernel, tensor, tensor);
+            test_helpers::BindTensorParameterToKernel(kernel, tensor, tensor);
         }
         kernel.compiler_options.defines.emplace(kAddrgenStatsDefine, "1");
         if (!p.spill) {
@@ -1376,13 +1386,13 @@ TEST_P(TensorAccessorAddrgenContention, ThreeTensorsTwoAddrgens) {
     m2::KernelSpec producer = make("producer", contention::kMultiReader, "out", m2::DFBEndpointType::PRODUCER, "src");
     m2::KernelSpec consumer = make("consumer", contention::kMultiWriter, "in", m2::DFBEndpointType::CONSUMER, "dst");
 
-    auto dfb = m2::test_helpers::MakeMinimalDFB("staging", page_size, kNumDfbEntries);
+    auto dfb = test_helpers::MakeMinimalDFB("staging", page_size, kNumDfbEntries);
     dfb.data_format_metadata = to_data_format(lc.dtype);
     m2::ProgramSpec spec{
         .name = "ta_addrgen_contention_" + lc.name,
         .kernels = {producer, consumer},
         .dataflow_buffers = {dfb},
-        .work_units = {m2::test_helpers::MakeMinimalWorkUnit("wu", node, {"producer", "consumer"})},
+        .work_units = {test_helpers::MakeMinimalWorkUnit("wu", node, {"producer", "consumer"})},
     };
     for (uint32_t t = 0; t < contention::kNumTensors; ++t) {
         spec.tensor_parameters.push_back(
@@ -1390,7 +1400,7 @@ TEST_P(TensorAccessorAddrgenContention, ThreeTensorsTwoAddrgens) {
         spec.tensor_parameters.push_back(
             {.unique_id = m2::TensorParamName{"dst" + std::to_string(t)}, .spec = tensor_spec});
     }
-    Program program = m2::MakeProgramFromSpec(device, spec);
+    Program program(device, spec);
 
     auto stats_region = make_l1_region(device, 2 * kStatsStride);
     const uint32_t producer_report = static_cast<uint32_t>(stats_region->address());
@@ -1411,7 +1421,7 @@ TEST_P(TensorAccessorAddrgenContention, ThreeTensorsTwoAddrgens) {
         params.tensor_args.emplace(m2::TensorParamName{"src" + std::to_string(t)}, std::cref(ins[t]));
         params.tensor_args.emplace(m2::TensorParamName{"dst" + std::to_string(t)}, std::cref(outs[t]));
     }
-    m2::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
 
     std::vector<std::vector<uint32_t>> expected(contention::kNumTensors);
     std::vector<uint32_t> zeros(pages * words_per_page, 0);
@@ -1487,8 +1497,9 @@ INSTANTIATE_TEST_SUITE_P(
 //     a parked sequence (spilling the least recently used one);
 //   - the write sequence has a destination side to itself: seeked once and never spilled, however the reads behave.
 // Sources and destinations may have different layouts (even different memories: an L1-sharded source with a DRAM
-// destination walks two different ATT windows on the two sides of one address generator). The copied page size and
-// page count must match.
+// destination walks two different ATT windows on the two sides of one address generator). On a map whose DRAM bank
+// shift differs from the workers', an L1 and a DRAM tensor cannot share a generator, so the reads hold
+// both generators and every write goes to software. The copied page size and page count must match.
 struct MixedParam {
     std::string src_layout;
     std::string dst_layout;
@@ -1547,10 +1558,10 @@ TEST_P(TensorAccessorAddrgenMixed, ReadsAndWritesDoNotCompete) {
     m2::ProgramSpec spec{
         .name = "ta_addrgen_mixed_" + lc.name,
         .kernels = {kernel},
-        .work_units = {m2::test_helpers::MakeMinimalWorkUnit("wu", node, {"mixed"})},
+        .work_units = {test_helpers::MakeMinimalWorkUnit("wu", node, {"mixed"})},
     };
     auto add_tensor = [&](const std::string& name, const TensorSpec& tensor_spec_for) {
-        m2::test_helpers::BindTensorParameterToKernel(spec.kernels[0], name, name);
+        test_helpers::BindTensorParameterToKernel(spec.kernels[0], name, name);
         spec.tensor_parameters.push_back({.unique_id = m2::TensorParamName{name}, .spec = tensor_spec_for});
     };
     for (uint32_t t = 0; t < kNumSrc; ++t) {
@@ -1560,7 +1571,7 @@ TEST_P(TensorAccessorAddrgenMixed, ReadsAndWritesDoNotCompete) {
         add_tensor("dst" + std::to_string(t), dst_tensor_spec);
     }
     spec.kernels[0].compiler_options.defines.emplace(kAddrgenStatsDefine, "1");
-    Program program = m2::MakeProgramFromSpec(device, spec);
+    Program program(device, spec);
 
     auto scratch = make_l1_region(device, kNumSrc * page_size);
     auto stats_region = make_l1_region(device, kStatsStride);
@@ -1581,7 +1592,7 @@ TEST_P(TensorAccessorAddrgenMixed, ReadsAndWritesDoNotCompete) {
     for (uint32_t t = 0; t < kNumDst; ++t) {
         params.tensor_args.emplace(m2::TensorParamName{"dst" + std::to_string(t)}, std::cref(outs[t]));
     }
-    m2::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
 
     std::vector<std::vector<uint32_t>> expected(kNumSrc);
     std::vector<uint32_t> zeros(pages * words_per_page, 0);
@@ -1611,13 +1622,16 @@ TEST_P(TensorAccessorAddrgenMixed, ReadsAndWritesDoNotCompete) {
     std::vector<uint32_t> stats;
     slow_dispatch::ReadFromL1(device, node, stats_region->address(), kNumStatsWords * sizeof(uint32_t), stats);
     const uint32_t transfers = (kNumSrc + kNumDst) * pages;
+    // Several tensors per direction: the reads share their sides by reloading. When L1 and DRAM bank shifts
+    // differ, the reads hold both generators and every write goes to software.
+    const bool shifts_differ = lc.buffer_type != lc_dst.buffer_type && !dram_shares_worker_shift();
     expect_transfer_stats(
         "mixed",
         stats,
         transfers,
         IterMode::PageIdLoop,
         /*addrgen_allowed=*/true,
-        /*expected_sw=*/0u);  // several tensors per direction: the reads share their sides by reloading
+        /*expected_sw=*/shifts_differ ? kNumDst * pages : 0u);
 
     // Every tensor is a distinct record, reads and writes separate (dst0/dst1 never appear as read).
     const ll_api::BufRwInfo rw = query_buf_rw(workload, device, "mixed");
@@ -1740,19 +1754,19 @@ TEST_P(TensorAccessorAddrgenApi, CopiesThroughWalker) {
     };
     kernel.scratchpad_bindings.push_back(m2::KernelSpec::ScratchpadBinding{
         .scratchpad_spec_name = m2::ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
-    m2::test_helpers::BindTensorParameterToKernel(kernel, "src", "src");
-    m2::test_helpers::BindTensorParameterToKernel(kernel, "dst", "dst");
+    test_helpers::BindTensorParameterToKernel(kernel, "src", "src");
+    test_helpers::BindTensorParameterToKernel(kernel, "dst", "dst");
     kernel.compiler_options.defines.emplace(kAddrgenStatsDefine, "1");
     m2::ProgramSpec spec{
         .name = "ta_api_copy",
         .kernels = {kernel},
         .scratchpads = {m2::ScratchpadSpec{
             .unique_id = m2::ScratchpadSpecName{"pad"}, .size_per_node = pages * page_size}},
-        .work_units = {m2::test_helpers::MakeMinimalWorkUnit("wu", node, {"api"})},
+        .work_units = {test_helpers::MakeMinimalWorkUnit("wu", node, {"api"})},
     };
     spec.tensor_parameters.push_back({.unique_id = m2::TensorParamName{"src"}, .spec = tensor_spec});
     spec.tensor_parameters.push_back({.unique_id = m2::TensorParamName{"dst"}, .spec = tensor_spec});
-    Program program = m2::MakeProgramFromSpec(device, spec);
+    Program program(device, spec);
 
     auto report = make_l1_region(device, api_cov::kReportStride);
     const uint32_t report_addr = static_cast<uint32_t>(report->address());
@@ -1765,7 +1779,7 @@ TEST_P(TensorAccessorAddrgenApi, CopiesThroughWalker) {
          .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(node, {{"report_addr", report_addr}})}};
     run_args.tensor_args.emplace(m2::TensorParamName{"src"}, std::cref(src_tensor));
     run_args.tensor_args.emplace(m2::TensorParamName{"dst"}, std::cref(dst_tensor));
-    m2::SetProgramRunArgs(program, run_args);
+    program.set_program_run_args(run_args);
 
     std::vector<uint32_t> src_data(pages * words_per_page);
     for (uint32_t i = 0; i < src_data.size(); ++i) {
@@ -2012,18 +2026,18 @@ TEST_P(TensorAccessorAddrgenThreads, CopiesThroughDfb) {
 
     // A whole number of strided rounds on both sides.
     const uint32_t lcm = std::lcm(p.producers, p.consumers);
-    auto dfb = m2::test_helpers::MakeMinimalDFB("staging", page_size, lcm * ceil_div(kNumDfbEntries, lcm));
+    auto dfb = test_helpers::MakeMinimalDFB("staging", page_size, lcm * ceil_div(kNumDfbEntries, lcm));
     dfb.data_format_metadata = to_data_format(lc.dtype);
 
     m2::ProgramSpec spec{
         .name = "ta_addrgen_threads_" + lc.name,
         .kernels = {producer, consumer},
         .dataflow_buffers = {dfb},
-        .work_units = {m2::test_helpers::MakeMinimalWorkUnit("wu", node, {"producer", "consumer"})},
+        .work_units = {test_helpers::MakeMinimalWorkUnit("wu", node, {"producer", "consumer"})},
     };
     spec.tensor_parameters.push_back({.unique_id = m2::TensorParamName{"src"}, .spec = tensor_spec});
     spec.tensor_parameters.push_back({.unique_id = m2::TensorParamName{"dst"}, .spec = tensor_spec});
-    Program program = m2::MakeProgramFromSpec(device, spec);
+    Program program(device, spec);
 
     // Producer threads' reports first, then the consumers'.
     const uint32_t producer_bytes = p.producers * threads::kReportStride;
@@ -2042,7 +2056,7 @@ TEST_P(TensorAccessorAddrgenThreads, CopiesThroughDfb) {
          .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(node, {{"report_addr", consumer_report}})}};
     run_args.tensor_args.emplace(m2::TensorParamName{"src"}, std::cref(src_tensor));
     run_args.tensor_args.emplace(m2::TensorParamName{"dst"}, std::cref(dst_tensor));
-    m2::SetProgramRunArgs(program, run_args);
+    program.set_program_run_args(run_args);
 
     std::vector<uint32_t> src_data(pages * words_per_page);
     for (uint32_t i = 0; i < src_data.size(); ++i) {
@@ -2278,7 +2292,7 @@ class AddrgenLoopProbe : public QuasarMeshDeviceSingleCardFixture,
                          public ::testing::WithParamInterface<loop_probe::Config> {};
 
 TEST_P(AddrgenLoopProbe, MatchesLoopModel) {
-    namespace m2 = experimental;
+    namespace m2 = tt::tt_metal;
     const auto& c = GetParam();
     auto& device = *devices_.at(0);
     const m2::NodeCoord node{0, 0};
@@ -2315,13 +2329,13 @@ TEST_P(AddrgenLoopProbe, MatchesLoopModel) {
         .kernels = {probe},
         .work_units = {m2::test_helpers::MakeMinimalWorkUnit("wu", node, {"probe"})},
     };
-    Program program = m2::MakeProgramFromSpec(device, spec);
+    Program program(device, spec);
     m2::ProgramRunArgs params;
     params.kernel_run_args = {
         {.kernel = m2::KernelSpecName{"probe"},
          .runtime_arg_values =
              m2::MakeRuntimeArgsForSingleNode(node, {{"report_addr", static_cast<uint32_t>(report->address())}})}};
-    m2::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
     LaunchProgram(device, std::move(program));
 
     std::vector<uint32_t> raw;
@@ -2509,7 +2523,7 @@ TEST_P(TensorAccessorAddrgenPerf, CyclesPerTransfer) {
         .scratchpad_spec_name = m2::ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
     for (uint32_t t = 0; t < perf::kMaxTensors; ++t) {
         const std::string name = "src" + std::to_string(t);
-        m2::test_helpers::BindTensorParameterToKernel(kernel, name, name);
+        test_helpers::BindTensorParameterToKernel(kernel, name, name);
     }
     if (p.path == perf::Path::Sw) {
         kernel.compiler_options.defines.emplace(kDisableAddrgenDefine, "1");
@@ -2522,13 +2536,13 @@ TEST_P(TensorAccessorAddrgenPerf, CyclesPerTransfer) {
         .name = "ta_addrgen_perf",
         .kernels = {kernel},
         .scratchpads = {m2::ScratchpadSpec{.unique_id = m2::ScratchpadSpecName{"pad"}, .size_per_node = p.page_bytes}},
-        .work_units = {m2::test_helpers::MakeMinimalWorkUnit("wu", node, {"perf"})},
+        .work_units = {test_helpers::MakeMinimalWorkUnit("wu", node, {"perf"})},
     };
     for (uint32_t t = 0; t < perf::kMaxTensors; ++t) {
         spec.tensor_parameters.push_back(
             {.unique_id = m2::TensorParamName{"src" + std::to_string(t)}, .spec = tensor_spec});
     }
-    Program program = m2::MakeProgramFromSpec(device, spec);
+    Program program(device, spec);
 
     constexpr uint32_t kReportBytes = perf::kReportWords * sizeof(uint32_t);
     auto report = make_l1_region(device, kReportBytes);
@@ -2543,7 +2557,7 @@ TEST_P(TensorAccessorAddrgenPerf, CyclesPerTransfer) {
     for (uint32_t t = 0; t < perf::kMaxTensors; ++t) {
         params.tensor_args.emplace(m2::TensorParamName{"src" + std::to_string(t)}, std::cref(tensors[t]));
     }
-    m2::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
     auto workload = LaunchProgram(device, std::move(program));
 
     std::vector<uint32_t> r;
@@ -2761,7 +2775,7 @@ TEST_P(TensorAccessorAddrgenShardedPerf, CyclesPerTransfer) {
     };
     kernel.scratchpad_bindings.push_back(m2::KernelSpec::ScratchpadBinding{
         .scratchpad_spec_name = m2::ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
-    m2::test_helpers::BindTensorParameterToKernel(kernel, "src", "src");
+    test_helpers::BindTensorParameterToKernel(kernel, "src", "src");
     if (p.path == sharded_perf::Path::Sw) {
         kernel.compiler_options.defines.emplace(kDisableAddrgenDefine, "1");
     }
@@ -2772,10 +2786,10 @@ TEST_P(TensorAccessorAddrgenShardedPerf, CyclesPerTransfer) {
         .name = "ta_addrgen_sharded_perf",
         .kernels = {kernel},
         .scratchpads = {m2::ScratchpadSpec{.unique_id = m2::ScratchpadSpecName{"pad"}, .size_per_node = page_size}},
-        .work_units = {m2::test_helpers::MakeMinimalWorkUnit("wu", node, {"perf"})},
+        .work_units = {test_helpers::MakeMinimalWorkUnit("wu", node, {"perf"})},
     };
     spec.tensor_parameters.push_back({.unique_id = m2::TensorParamName{"src"}, .spec = tensor_spec});
-    Program program = m2::MakeProgramFromSpec(device, spec);
+    Program program(device, spec);
 
     constexpr uint32_t kReportBytes = sharded_perf::kReportWords * sizeof(uint32_t);
     auto report = make_l1_region(device, kReportBytes);
@@ -2787,7 +2801,7 @@ TEST_P(TensorAccessorAddrgenShardedPerf, CyclesPerTransfer) {
         {.kernel = m2::KernelSpecName{"perf"},
          .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(node, {{"report_addr", report_addr}})}};
     params.tensor_args.emplace(m2::TensorParamName{"src"}, std::cref(tensor));
-    m2::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
     auto workload = LaunchProgram(device, std::move(program));
 
     std::vector<uint32_t> r;
@@ -2917,16 +2931,16 @@ TEST_P(AddrgenRawPerf, Breakdown) {
     };
     kernel.scratchpad_bindings.push_back(m2::KernelSpec::ScratchpadBinding{
         .scratchpad_spec_name = m2::ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
-    m2::test_helpers::BindTensorParameterToKernel(kernel, "src0", "src0");
+    test_helpers::BindTensorParameterToKernel(kernel, "src0", "src0");
     m2::ProgramSpec spec{
         .name = "addrgen_raw_perf",
         .kernels = {kernel},
         .scratchpads = {m2::ScratchpadSpec{
             .unique_id = m2::ScratchpadSpecName{"pad"}, .size_per_node = raw_perf::kNumPages * p.page_bytes}},
-        .work_units = {m2::test_helpers::MakeMinimalWorkUnit("wu", node, {"raw"})},
+        .work_units = {test_helpers::MakeMinimalWorkUnit("wu", node, {"raw"})},
     };
     spec.tensor_parameters.push_back({.unique_id = m2::TensorParamName{"src0"}, .spec = tensor_spec});
-    Program program = m2::MakeProgramFromSpec(device, spec);
+    Program program(device, spec);
 
     constexpr uint32_t kReportBytes = raw_perf::kReportWords * sizeof(uint32_t);
     auto report = make_l1_region(device, kReportBytes);
@@ -2939,7 +2953,7 @@ TEST_P(AddrgenRawPerf, Breakdown) {
         {.kernel = m2::KernelSpecName{"raw"},
          .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(node, {{"report_addr", report_addr}})}};
     params.tensor_args.emplace(m2::TensorParamName{"src0"}, std::cref(tensor));
-    m2::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
     auto workload = LaunchProgram(device, std::move(program));
 
     std::vector<uint32_t> r;

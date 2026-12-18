@@ -3,74 +3,61 @@
 
 
 import pytest
-from helpers.format_config import DataFormat
-from helpers.llk_params import (
-    ApproximationMode,
-    DestAccumulation,
-    PerfRunType,
-    ReducePool,
+from helpers.golden_generators import ELEMENTS_PER_TILE
+from helpers.param_config import parametrize
+from helpers.perf.core import ALL_PERF_RUN_TYPES
+from test_sfpu_reduce import (
+    SFPU_REDUCE_PERF_LOOP_FACTOR,
+    SFPU_REDUCE_PERF_POOLS,
+    SFPU_REDUCE_PERF_SWEEP,
+    SfpuReduceDispatch,
+    _run_sfpu_reduce,
+    _sfpu_reduce_config_kwargs,
+    sfpu_reduce_perf_input_dimensions,
+    use_int32_twos_complement,
 )
-from helpers.param_config import input_output_formats, parametrize
-from helpers.perf.core import PerfConfig
-from helpers.stimuli_config import StimuliConfig
-from helpers.test_variant_parameters import (
-    APPROX_MODE,
-    LOOP_FACTOR,
-    MATH_OP,
-    TILE_COUNT,
-    generate_input_dim,
-)
-from test_sfpu_reduce import get_supported_reduce_axioms
 
 
+# Direct dispatch, every stage. perf_sfpu_reduce_dispatch times the compute-API dispatch paths.
 @pytest.mark.perf
 @parametrize(
-    # Float32 and Int32 are the formats ttnn routes to the SFPU reduce.
-    formats=input_output_formats(
-        [DataFormat.Float32, DataFormat.Int32],
-        same=True,
-    ),
-    dest_acc=[DestAccumulation.Yes],
-    reduce_pool=[ReducePool.Max, ReducePool.Sum, ReducePool.Average],
-    # The same axes as the correctness sweep: integer row AVG is not supported (integer AVG is column-only).
-    mathop=get_supported_reduce_axioms,
-    loop_factor=list(range(10, 201, 10)),
+    **{**SFPU_REDUCE_PERF_SWEEP, "pool_type": SFPU_REDUCE_PERF_POOLS},
+    input_dimensions=sfpu_reduce_perf_input_dimensions,
+    sfpu_reduce_dispatch=[SfpuReduceDispatch.Direct],
+    run_types=[ALL_PERF_RUN_TYPES],
+    loop_factor=[SFPU_REDUCE_PERF_LOOP_FACTOR],
+    is_perf=[True],
 )
 def test_perf_sfpu_reduce(
-    perf_report, formats, dest_acc, mathop, reduce_pool, loop_factor
+    perf_report,
+    formats,
+    dest_acc,
+    mathop,
+    pool_type,
+    input_dimensions,
+    sfpu_reduce_dispatch,
+    run_types,
+    loop_factor,
+    is_perf,
 ):
-    input_dimensions = [32, 32]
-    tile_count = 1
+    tile_count = input_dimensions[0] * input_dimensions[1] // ELEMENTS_PER_TILE
 
-    configuration = PerfConfig(
-        "sources/sfpu_reduce_row_max_perf.cpp",
-        formats,
-        run_types=[
-            PerfRunType.MATH_ISOLATE,
-        ],
-        templates=[
-            MATH_OP(mathop=mathop, pool_type=reduce_pool),
-            APPROX_MODE(ApproximationMode.No),
-            generate_input_dim(input_dimensions, input_dimensions),
-        ],
-        runtimes=[
-            TILE_COUNT(tile_count),
-            LOOP_FACTOR(loop_factor),
-        ],
-        variant_stimuli=StimuliConfig(
-            None,
-            formats.input_format,
-            None,
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=tile_count,
-            tile_count_B=tile_count,
-            tile_count_res=tile_count,
+    _run_sfpu_reduce(
+        _sfpu_reduce_config_kwargs(
+            formats,
+            dest_acc,
+            mathop,
+            pool_type,
+            input_dimensions,
+            tile_count,
+            src_A=None,
+            src_B=None,
+            is_perf=is_perf,
+            loop_factor=loop_factor,
+            twos_complement=use_int32_twos_complement(formats, pool_type, mathop),
+            sfpu_reduce_dispatch=sfpu_reduce_dispatch,
         ),
-        unpack_to_dest=True,
-        dest_acc=dest_acc,
-        disable_format_inference=True,
-        compile_time_formats=True,
+        is_perf=is_perf,
+        perf_report=perf_report,
+        run_types=run_types,
     )
-
-    configuration.run(perf_report)

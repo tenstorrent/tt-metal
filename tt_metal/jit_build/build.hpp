@@ -14,7 +14,7 @@
 #include <string_view>
 #include <vector>
 
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "jit_build/types.hpp"
 #include "jit_build_options.hpp"
 #include <tt-umd/types/arch.hpp>
@@ -77,6 +77,8 @@ public:
         return out_firmware_root_;
     }  // Path to the firmware directory for this device
     uint64_t get_build_key() const { return build_key_; }
+    // The "-DNAME[=VALUE] " flags every kernel build gets (debug tools, profiler, device defines).
+    const std::string& get_defines() const { return defines_; }
 
     // Where firmware binaries are loaded/linked from. Defaults to out_firmware_root_.
     // May differ when binaries are provided from an external source.
@@ -116,6 +118,7 @@ protected:
     const JitBuildEnv& env_;
 
     bool is_fw_;
+    bool is_xip_{};
     bool process_defines_at_compile_{};
     bool firmware_is_kernel_object_{};
 
@@ -136,12 +139,11 @@ protected:
     std::string extra_link_objs_;
     std::string weakened_firmware_name_;
 
-    // True for the TENSIX compute pack state (TRISC2) — the only state where the per-kernel
-    // RVV opt-in (JitBuildSettings::get_trisc2_rvv_enabled) may apply.
-    bool is_compute_pack_{};
+    // True for every TENSIX compute (TRISC) state; the replay opt-out applies to all three.
+    bool is_compute_{};
     // HAL-provided compile flags enabling RVV codegen on this state; empty when the arch or
     // processor does not support it. Appended to a kernel's recipe cflags only when that
-    // kernel opted in, so default builds are unchanged.
+    // kernel opted in (JitBuildSettings::get_rvv_enabled), so default builds are unchanged.
     std::string rvv_cflags_;
 
     // Default compiler optimization setting
@@ -170,6 +172,7 @@ protected:
     bool need_link(const std::string& out_dir) const;
     void link(const std::string& out_dir, const JitBuildSettings* settings, const std::string& link_objs) const;
     void weaken(const std::string& out_dir) const;
+    void xipify(const std::string& out_dir) const;
     void extract_zone_src_locations(const std::string& out_dir) const;
 
 public:
@@ -209,6 +212,11 @@ public:
     void write_reuse_cache(std::string_view kernel_name) const;
     const std::string& get_weakened_firmware_name() const { return weakened_firmware_name_; }
     bool get_firmware_is_kernel_object() const { return firmware_is_kernel_object_; }
+    bool is_xip() const { return is_xip_; }
+
+    // Produce <elf_path>.xip.elf from <elf_path> via temp file + atomic rename.
+    // Used at build time (local and remote JIT) so loads never write to the cache.
+    static void write_xip_elf(const std::string& elf_path);
 };
 
 // Extracts a slice of builds from JitBuildStates

@@ -14,11 +14,8 @@ from tests.ttnn.nightly.unit_tests.operations.matmul.test_matmul_1d_gather_in0 i
     num_cores_to_rectangle_grid,
     round_up,
 )
-from models.demos.llama3_70b_galaxy.tt.model_config import (
-    PREFETCHER_NOC1_GRID,
-)
+from tests.ttnn.unit_tests.operations.llama_galaxy_fixtures import PREFETCHER_NOC1_GRID
 from tracy import signpost
-
 
 SUB_DEVICE_CRS = ttnn.CoreRangeSet(
     [
@@ -368,6 +365,15 @@ def run_llama_all_gather_matmul_impl(
                     dtype=output_dtype,
                     global_cb=global_cb,
                 )
+                # Output TensorTopology of the matmul (the only tensor the host entry returns): the union of the
+                # gathered activation's label (input0's [Shard(0), Shard(1)] with the cluster axis Replicate) and
+                # input1's [Shard(0), Shard(1)] is [Shard(0), Shard(1)] on the cluster shape; the test pins the label so
+                # a later change in either operand shows up.
+                assert [repr(p) for p in out.tensor_topology().placements()] == [
+                    "PlacementShard(0)",
+                    "PlacementShard(1)",
+                ]
+                assert tuple(int(d) for d in out.tensor_topology().distribution_shape()) == tuple(cluster_shape)
 
                 # TODO: Change when actual output is integrated
                 # out = tt_intermediate_tensors[i % num_buffers]

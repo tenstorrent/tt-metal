@@ -37,12 +37,11 @@ import ttnn
 from conftest import is_galaxy
 from models.common.utility_functions import is_blackhole, profiler
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
 from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
-from models.demos.deepseek_v3_d_p.tests.conftest import FABRIC_2D_PREFILL_BLOCK_MESH_PARAMS
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
     moe_fabric_payload,
+    torus_x_device_params,
     torus_xy_device_params,
 )
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank, resolve_has_indexer
@@ -51,12 +50,15 @@ from models.demos.deepseek_v3_d_p.tt.mla.utils import (
     reorder_tensor_chunks,
     reverse_reorder_tensor_chunks,
 )
+from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import get_sp_mesh_composer
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode, assert_gate_mode_matches_adapter
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
+from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import mesh_cache_key
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
 from models.demos.deepseek_v3_d_p.utils.pcc_plot_utils import generate_pcc_plots, write_pcc_summary
+from models.demos.deepseek_v3_d_p.utils.stage_4x4_params import is_4x4
 from models.demos.deepseek_v3_d_p.utils.test_utils import token_normalized
 from models.demos.deepseek_v3_d_p.utils.transformer_helpers import (
     PROMPT_1K_PATH,
@@ -80,7 +82,7 @@ from models.demos.deepseek_v3_d_p.utils.transformer_helpers import (
     tokenize_prompt_to_isl,
     trace_first_token_id,
 )
-from tests.ttnn.utils_for_testing import comp_pcc
+from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 
 @dataclass(frozen=True)
@@ -179,6 +181,7 @@ def run_model(
     tokenizer,
     request,
     thresholds: PrefillTransformerThresholds | None = None,
+    sp_axis: int = 0,
 ):
     # The routing family this row drives must match the one the adapter declares; crossing
     # families applies a different affinity function with no error (see the assert).
@@ -192,8 +195,7 @@ def run_model(
     profiler.start("total_test_time")
     config.max_seq_len = isl_total
 
-    sp_axis = 0
-    tp_axis = 1
+    tp_axis = 1 - sp_axis
     mesh_shape = list(mesh_device.shape)
     sp_factor = mesh_shape[sp_axis]
     tp_factor = mesh_shape[tp_axis]
@@ -203,8 +205,7 @@ def run_model(
 
     # Only enable weight caching for pretrained runs
     if use_pretrained and weight_cache_path is not None:
-        rows, cols = mesh_shape
-        effective_cache_path = weight_cache_path / f"{rows}x{cols}"
+        effective_cache_path = weight_cache_path / mesh_cache_key(mesh_shape, sp_axis)
         effective_cache_path.mkdir(parents=True, exist_ok=True)
     else:
         effective_cache_path = None
@@ -232,6 +233,7 @@ def run_model(
             num_layers,
             experts_per_chip,
             first_k_dense=variant.model_config.NUM_DENSE_LAYERS,
+            model_cfg=variant.model_config,
         )
         if effective_cache_path
         else False
@@ -414,6 +416,7 @@ def run_model(
 
     profiler.start("tt_transformer_creation")
     transformer = TtPrefillTransformer(
+        moe_impl="ttmoe",  # (TtMoe: tt/moe_impl.py)
         mesh_device=mesh_device,
         config=config,
         model_cfg=variant.model_config,
@@ -454,6 +457,8 @@ def run_model(
         seq_len=isl_total,
         mesh_shape=mesh_shape,
         sp_axis=sp_axis,
+        # The sparse (DSA) path always dedups KV over TP, so its caches are SP*TP-striped like the write op.
+        tp_axis=tp_axis if has_indexer else None,
         num_kvpe_cache_layers=num_layers,
     )
 
@@ -472,6 +477,7 @@ def run_model(
             seq_len=isl_total,
             mesh_shape=mesh_shape,
             sp_axis=sp_axis,
+            tp_axis=tp_axis,
             num_kvpe_cache_layers=index_cache_layers,
             num_users=1,
             dtype=ttnn.bfloat8_b,
@@ -493,7 +499,10 @@ def run_model(
         dtype=ttnn.uint32,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         layout=ttnn.ROW_MAJOR_LAYOUT,
-        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=(0, None)),
+        # dim 0 is the SP shard; the TP axis replicates.
+        mesh_mapper=ttnn.ShardTensor2dMesh(
+            mesh_device, mesh_shape=tuple(mesh_device.shape), dims=(0, None) if sp_axis == 0 else (None, 0)
+        ),
     )
 
     # --- Determinism check (isolated from the pcc_validation path below) ---
@@ -634,12 +643,18 @@ def run_model(
 
         # Per-layer KVPE PCC comparison — read back from external cache
         if do_return_kv and ref_kvpe_list is not None:
-            tt_kvpe_all = ttnn.to_torch(
-                tt_kvpe_cache.storage,
-                mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(2, 1), mesh_shape=mesh_device.shape),
+            # A TP-deduped (sparse) cache holds a different 1/tp of each SP row per chip, in block-cyclic
+            # order; reading one column as a replica would compare the wrong rows. GLM rows score KV
+            # against the golden trace instead, so nothing reaches here with one today.
+            assert not has_indexer, (
+                "the per-layer KVPE check reads a TP-replicated cache; a sparse (TP-deduped) cache needs "
+                "test_utils.gather_cache_natural and a block-cyclic un-rotation"
+            )
+            # SP shards concatenate on the sequence dim; only one TP replica is read back.
+            # Shape: [num_layers, 1, seq_total, head_dim]
+            tt_kvpe_all_layers = ttnn.to_torch(
+                tt_kvpe_cache.storage, mesh_composer=get_sp_mesh_composer(mesh_device, sp_axis, concat_dim=2)
             ).to(torch.bfloat16)
-            # Shape: [num_layers, tp_factor, seq_total, head_dim] — take first TP replica
-            tt_kvpe_all_layers = tt_kvpe_all[:, :1, :, :]
             if is_balanced:
                 tt_kvpe_all_layers = reverse_reorder_tensor_chunks(tt_kvpe_all_layers, chunk_order, seq_dim=2)
             kv_lora_rank = config.kv_lora_rank
@@ -820,242 +835,6 @@ def run_model(
         pytest.fail(f"PCC below its stage bar ({th}) at: {pcc_failure_msg}")
 
 
-def _ci_unsupported_param_combos_ds_transformer(**params):
-    on_ci = params["is_ci_env"] or params["is_ci_v2_env"]
-    gate_fallback_mode = params["gate_fallback_mode"]
-    if not on_ci:
-        return False
-    if gate_fallback_mode != GateComputeMode.DEVICE_FP32:
-        return True
-    return False
-
-
-@pytest.mark.uncollect_if(pred=_ci_unsupported_param_combos_ds_transformer)
-@pytest.mark.skipif(not is_blackhole(), reason="Requires Blackhole.")
-@pytest.mark.parametrize("tokenizer", ["right", "left"], indirect=True, ids=["right_pad", "left_pad"])
-@pytest.mark.parametrize("return_kv_cache", [True], ids=["kv_cache"])
-@pytest.mark.parametrize(
-    "input_source, pcc_validation, use_pretrained",
-    [
-        # The golden was captured from the pretrained model
-        ("longbook_qa_eng", True, True),
-        ("longbook_qa_eng", False, True),
-        ("longbook_qa_eng", False, False),
-        ("json_prompts", False, True),
-        ("json_prompts", False, False),
-        ("random", False, True),
-        ("random", False, False),
-    ],
-    ids=[
-        "pcc-longbook_qa_eng-pretrained",
-        "smoke-longbook_qa_eng-pretrained",
-        "smoke-longbook_qa_eng-random",
-        "smoke-json_prompts-pretrained",
-        "smoke-json_prompts-random",
-        "smoke-random-pretrained",
-        "smoke-random-random",
-    ],
-)
-@pytest.mark.parametrize("is_balanced", [True, False], ids=["balanced", "regular"])
-@pytest.mark.parametrize(
-    "isl_total, dispatch_buffer_capacity_factor",
-    [(PREFILL_CHUNK_TOKENS, 8)],
-    ids=["isl_5k"],
-)
-@pytest.mark.parametrize(
-    "num_layers",
-    [
-        5,
-        12,
-        pytest.param(61, marks=pytest.mark.skipif(not is_galaxy(), reason="Testing entire-prefill only on Galaxy")),
-    ],
-    ids=["5_layers", "12_layers", "61_layers"],
-)
-@pytest.mark.parametrize(
-    "n_routed_experts, gate_fallback_mode",
-    [
-        (64, GateComputeMode.HOST_ALL),
-        (256, GateComputeMode.HOST_ALL),
-        (256, GateComputeMode.DEVICE_FP32),
-    ],
-    ids=["e64_host", "e256_host", "e256_device_fp32"],
-)
-# iter2000 is the long-running stability soak (program-cache growth, semaphore
-# desync, leaks). Kept opt-in via -k iter2000; CI selectors normally pick iter1.
-@pytest.mark.parametrize("determinism_check", [False, True], ids=["no_determinism", "with_determinism"])
-@pytest.mark.parametrize("num_iterations", [1, 2, 5, 25, 2000], ids=["iter1", "iter2", "iter5", "iter25", "iter2000"])
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        # FABRIC_2D variants — shared list defined in conftest.py (also used by
-        # test_prefill_block_loop.py). Covers (4,2) BH LoudBox, (2,4) asymmetric, (8,4) BH Galaxy.
-        *FABRIC_2D_PREFILL_BLOCK_MESH_PARAMS,
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.parametrize("variant", ["deepseek_v3_d_p"], indirect=True, ids=["deepseek_v3"])
-@pytest.mark.timeout(0)
-def test_ds_prefill_transformer(
-    variant,
-    config_only,
-    mesh_device,
-    device_params,
-    is_balanced,
-    isl_total,
-    dispatch_buffer_capacity_factor,
-    num_layers,
-    n_routed_experts,
-    gate_fallback_mode,
-    num_links,
-    pcc_validation,
-    determinism_check,
-    num_iterations,
-    input_source,
-    use_pretrained,
-    return_kv_cache,
-    weight_cache_path,
-    is_ci_env,
-    is_ci_v2_env,
-    tokenizer,
-    request,
-):
-    topology = per_axis_topology(device_params["fabric_config"])
-    run_model(
-        variant,
-        config_only,
-        mesh_device,
-        device_params,
-        is_balanced,
-        isl_total,
-        dispatch_buffer_capacity_factor,
-        num_layers,
-        n_routed_experts,
-        gate_fallback_mode,
-        num_links,
-        topology,
-        pcc_validation,
-        determinism_check,
-        num_iterations,
-        input_source,
-        use_pretrained,
-        return_kv_cache,
-        weight_cache_path,
-        is_ci_env,
-        is_ci_v2_env,
-        tokenizer,
-        request,
-    )
-
-
-@pytest.mark.skipif(not is_blackhole(), reason="Kimi requires Blackhole")
-@pytest.mark.parametrize("tokenizer", ["right", "left"], indirect=True, ids=["right_pad", "left_pad"])
-@pytest.mark.parametrize("return_kv_cache", [True], ids=["kv_cache"])
-@pytest.mark.parametrize(
-    "input_source, pcc_validation, use_pretrained",
-    [
-        (VARIANT_DEFAULT_TRACE, True, True),
-        ("json_prompts", False, True),
-        ("json_prompts", False, False),
-        ("random", False, True),
-        ("random", False, False),
-    ],
-    ids=[
-        "pcc-variant_default-pretrained",
-        "smoke-json_prompts-pretrained",
-        "smoke-json_prompts-random",
-        "smoke-random-pretrained",
-        "smoke-random-random",
-    ],
-)
-@pytest.mark.parametrize("is_balanced", [False], ids=["non_balanced"])
-@pytest.mark.parametrize(
-    "isl_total, dispatch_buffer_capacity_factor",
-    [(PREFILL_CHUNK_TOKENS, 8)],
-    ids=["isl_5k"],
-)
-@pytest.mark.parametrize(
-    "num_layers",
-    [
-        5,
-        12,
-        pytest.param(61, marks=pytest.mark.skipif(not is_galaxy(), reason="Testing entire-prefill only on Galaxy")),
-    ],
-    ids=["5_layers", "12_layers", "61_layers"],
-)
-@pytest.mark.parametrize(
-    "n_routed_experts, gate_fallback_mode",
-    [(384, GateComputeMode.DEVICE_FP32)],
-    ids=["e384_device_fp32"],
-)
-@pytest.mark.parametrize("determinism_check", [False, True], ids=["no_determinism", "with_determinism"])
-@pytest.mark.parametrize("num_iterations", [1, 2, 5, 25, 2000], ids=["iter1", "iter2", "iter5", "iter25", "iter2000"])
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        pytest.param(
-            (8, 4),
-            torus_xy_device_params(fabric_payload_size=moe_fabric_payload(KimiK27Config)),
-            2,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4",
-        ),
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.parametrize("variant", ["kimi_k2_7"], indirect=True, ids=["kimi_k2_7"])
-@pytest.mark.timeout(0)
-def test_kimi_prefill_transformer(
-    variant,
-    config_only,
-    mesh_device,
-    device_params,
-    is_balanced,
-    isl_total,
-    dispatch_buffer_capacity_factor,
-    num_layers,
-    n_routed_experts,
-    gate_fallback_mode,
-    num_links,
-    pcc_validation,
-    determinism_check,
-    num_iterations,
-    input_source,
-    use_pretrained,
-    return_kv_cache,
-    weight_cache_path,
-    is_ci_env,
-    is_ci_v2_env,
-    tokenizer,
-    request,
-):
-    topology = per_axis_topology(device_params["fabric_config"])
-    run_model(
-        variant,
-        config_only,
-        mesh_device,
-        device_params,
-        is_balanced,
-        isl_total,
-        dispatch_buffer_capacity_factor,
-        num_layers,
-        n_routed_experts,
-        gate_fallback_mode,
-        num_links,
-        topology,
-        pcc_validation,
-        determinism_check,
-        num_iterations,
-        input_source,
-        use_pretrained,
-        return_kv_cache,
-        weight_cache_path,
-        is_ci_env,
-        is_ci_v2_env,
-        tokenizer,
-        request,
-    )
-
-
 @pytest.mark.skipif(not is_blackhole(), reason="GLM-5.3 requires Blackhole")
 @pytest.mark.parametrize("tokenizer", ["right", "left"], indirect=True, ids=["right_pad", "left_pad"])
 @pytest.mark.parametrize("return_kv_cache", [True], ids=["kv_cache"])
@@ -1079,7 +858,14 @@ def test_kimi_prefill_transformer(
     [
         5,
         12,
-        pytest.param(78, marks=pytest.mark.skipif(not is_galaxy(), reason="Full 78-layer prefill only on Galaxy")),
+        # The whole model, which a 4x4 stage never holds (a stage is ~10 layers).
+        pytest.param(
+            78,
+            marks=[
+                pytest.mark.skipif(not is_galaxy(), reason="Full 78-layer prefill only on Galaxy"),
+                pytest.mark.uncollect_if(pred=is_4x4),
+            ],
+        ),
     ],
     ids=["5_layers", "12_layers", "78_layers"],
 )
@@ -1091,14 +877,33 @@ def test_kimi_prefill_transformer(
 @pytest.mark.parametrize("determinism_check", [False], ids=["no_determinism"])
 @pytest.mark.parametrize("num_iterations", [1], ids=["iter1"])
 @pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
+    "mesh_device, device_params, num_links, sp_axis",
     [
         pytest.param(
             (8, 4),
             torus_xy_device_params(fabric_payload_size=moe_fabric_payload(GLM53Config)),
             2,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
+        ),
+        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-0 line, TP=4
+        # on the axis-1 ring.
+        pytest.param(
+            (4, 4),
+            torus_x_device_params(fabric_payload_size=moe_fabric_payload(GLM53Config)),
+            2,
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-x-4x4",
+        ),
+        pytest.param(
+            (4, 4),
+            torus_xy_device_params(fabric_payload_size=moe_fabric_payload(GLM53Config)),
+            2,
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -1117,6 +922,7 @@ def test_glm_prefill_transformer(
     n_routed_experts,
     gate_fallback_mode,
     num_links,
+    sp_axis,
     pcc_validation,
     determinism_check,
     num_iterations,
@@ -1156,6 +962,7 @@ def test_glm_prefill_transformer(
         is_ci_v2_env,
         tokenizer,
         request,
+        sp_axis=sp_axis,
     )
 
 
@@ -1176,22 +983,46 @@ def test_glm_prefill_transformer(
     "num_layers",
     [
         5,
-        pytest.param(78, marks=pytest.mark.skipif(not is_galaxy(), reason="Full 78-layer cache only on Galaxy")),
+        12,
+        pytest.param(
+            78,
+            # Collects on 4x4 as well: a build runs no forward, so the whole model's cache fits
+            # one stage, and the runner's stages each read their layers from it.
+            marks=pytest.mark.skipif(not is_galaxy(), reason="Full 78-layer cache only on Galaxy"),
+        ),
     ],
-    ids=["5_layers", "78_layers"],
+    ids=["5_layers", "12_layers", "78_layers"],
 )
 @pytest.mark.parametrize(
     "n_routed_experts, gate_fallback_mode", [(256, GateComputeMode.DEVICE_FP32)], ids=["e256_device"]
 )
 @pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
+    "mesh_device, device_params, num_links, sp_axis",
     [
         pytest.param(
             (8, 4),
             torus_xy_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
             2,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
+        ),
+        # A 4x4 stage's cache (SP on axis 0), at the path the 4x4 runner reads (mesh_cache_key).
+        pytest.param(
+            (4, 4),
+            torus_x_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
+            2,
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-x-4x4",
+        ),
+        pytest.param(
+            (4, 4),
+            torus_xy_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
+            2,
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -1208,6 +1039,7 @@ def test_glm_build_ttnn_cache(
     n_routed_experts,
     gate_fallback_mode,
     num_links,
+    sp_axis,
     weight_cache_path,
     request,
 ):
@@ -1220,7 +1052,7 @@ def test_glm_build_ttnn_cache(
     config.max_seq_len = isl_total
 
     rows, cols = list(mesh_device.shape)
-    effective_cache_path = weight_cache_path / f"{rows}x{cols}"
+    effective_cache_path = weight_cache_path / mesh_cache_key((rows, cols), sp_axis)
     effective_cache_path.mkdir(parents=True, exist_ok=True)
     experts_per_chip = n_routed_experts // (rows * cols)
 
@@ -1230,6 +1062,7 @@ def test_glm_build_ttnn_cache(
             num_layers,
             experts_per_chip,
             first_k_dense=variant.model_config.NUM_DENSE_LAYERS,
+            model_cfg=variant.model_config,
         )
 
     if _cache_complete():
@@ -1257,8 +1090,8 @@ def test_glm_build_ttnn_cache(
         seq_len=isl_total,
         num_links=num_links,
         topology=topology,
-        sp_axis=0,
-        tp_axis=1,
+        sp_axis=sp_axis,
+        tp_axis=1 - sp_axis,
         gate_fallback_mode=gate_fallback_mode,
     )
 

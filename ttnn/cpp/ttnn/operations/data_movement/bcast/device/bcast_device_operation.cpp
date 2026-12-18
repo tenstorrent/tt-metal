@@ -10,6 +10,7 @@
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/shape/shape.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 namespace ttnn::prim {
 
@@ -58,7 +59,7 @@ void BcastDeviceOperation::validate_on_program_cache_miss(
     const Tensor& input_tensor_b = tensor_args.input_b;
 
     TT_FATAL(
-        input_tensor_a.buffer() != nullptr and input_tensor_b.buffer() != nullptr,
+        input_tensor_a.is_allocated() and input_tensor_b.is_allocated(),
         "Operands to bcast need to be allocated in buffers on device!");
     TT_FATAL(
         input_tensor_a.device() != nullptr and input_tensor_b.device() != nullptr,
@@ -77,6 +78,7 @@ void BcastDeviceOperation::validate_on_program_cache_miss(
         "Input tensor B layout must be TILE but got {}",
         input_tensor_b.layout());
     TT_FATAL(is_floating_point(input_tensor_a.dtype()), "Unsupported data format");
+    TT_FATAL(is_floating_point(input_tensor_b.dtype()), "Unsupported data format for input tensor B");
     if (tensor_args.preallocated_output.has_value()) {
         TT_FATAL(is_floating_point(tensor_args.preallocated_output->dtype()), "Unsupported data format");
         const auto output_spec_required = compute_output_specs(operation_attributes, tensor_args);
@@ -198,7 +200,7 @@ tt::tt_metal::TensorSpec BcastDeviceOperation::compute_output_specs(
             shard_spec);
         return tt::tt_metal::TensorSpec(
             input_tensor.logical_shape(),
-            TensorLayout::fromPaddedShape(
+            tt::tt_metal::experimental::tensor_layout_from_padded_shape(
                 input_tensor.dtype(),
                 PageConfig(Layout::TILE),
                 mem_config,
@@ -208,7 +210,7 @@ tt::tt_metal::TensorSpec BcastDeviceOperation::compute_output_specs(
 
     return tt::tt_metal::TensorSpec(
         input_tensor.logical_shape(),
-        TensorLayout::fromPaddedShape(
+        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
             input_tensor.dtype(),
             PageConfig(Layout::TILE),
             operation_attributes.output_mem_config,
@@ -235,9 +237,9 @@ tt::tt_metal::operation::OpPerformanceModelGeneral<Tensor> BcastDeviceOperation:
     const Tensor& input_tensor0 = tensor_args.input_a;
     const Tensor& input_tensor1 = tensor_args.input_b;
     const Tensor& output_tensor = tensor_return_value;
-    const bool output_is_dram = output_tensor.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM;
+    const bool output_is_dram = output_tensor.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM;
     const bool output_is_sharded = output_tensor.memory_config().is_sharded();
-    const bool input_is_dram = input_tensor0.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM;
+    const bool input_is_dram = input_tensor0.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM;
     const bool input_is_sharded = input_tensor0.memory_config().is_sharded();
     const bool is_local = input_is_sharded && !input_is_dram && output_is_sharded && !output_is_dram &&
                           (output_tensor.memory_config().shard_spec().value().grid ==

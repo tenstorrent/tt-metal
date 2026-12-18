@@ -7,9 +7,10 @@
 #include <string>
 #include <vector>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/observability/profiler/device_profiler.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 
 using namespace tt;
 using namespace tt::tt_metal;
@@ -28,7 +29,7 @@ void RunFillUpAllBuffers(
     // Mesh workload + device range span the mesh; program encapsulates kernels
     distributed::MeshWorkload workload;
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
-    tt_metal::Program program = tt_metal::CreateProgram();
+    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
 
     constexpr int loop_size = 200;
     std::map<std::string, std::string> kernel_defines = {
@@ -61,10 +62,10 @@ void RunFillUpAllBuffers(
     if (fast_dispatch) {
         for (int i = 0; i < DRAM_MARKER_COUNT / FULL_L1_MARKER_COUNT; i++) {
             // Enqueue the same mesh workload multiple times to generate profiler traffic
-            distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, false);
+            distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
         }
     } else {
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, false);
+        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
     }
 }
 

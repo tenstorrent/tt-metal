@@ -6,6 +6,7 @@
 
 #include <cstdint>
 
+#include "../../utils/helpers.h"
 #include "../access_types.h"
 #include "register_layout.h"
 #include "state_bank.h"
@@ -13,8 +14,7 @@
 namespace hal::cfg::detail
 {
 
-// These duplicate ckernel::reg_read, reg_write, and wait.
-// TODO(njokovic) issue #58443: Remove ckernel:: implementations when HAL is applied to all kernels.
+// TODO: #58443 Remove the duplicate ckernel::reg_read, reg_write, and wait.
 /**
  * @brief Read a 32-bit register through RISC MMIO.
  *
@@ -77,7 +77,7 @@ inline constexpr std::uint32_t compute_thread_index()
     }
     else
     {
-        return static_cast<std::uint32_t>(Target) - static_cast<std::uint32_t>(ThreadTarget::T0);
+        return hal::to_underlying(Target) - hal::to_underlying(ThreadTarget::T0);
     }
 }
 

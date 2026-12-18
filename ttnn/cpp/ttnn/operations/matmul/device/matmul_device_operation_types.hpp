@@ -8,9 +8,24 @@
 #include "tt-metalium/experimental/prefetcher_pipe.hpp"
 #include "ttnn/prefetcher_pipe.hpp"
 #include "ttnn/tensor/tensor.hpp"
-#include "tt-metalium/global_circular_buffer.hpp"
+#include "tt-metalium/memory/cross_program/global_circular_buffer.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operation.hpp"  // for DEFAULT_OUTPUT_MEMORY_CONFIG
+
+namespace ttnn::operations::matmul {
+// Matmul writes DEST (float) via the packer; an integer output_dtype reinterprets the float bits as
+// the integer value. Each matmul-style device op that accepts output_dtype must call this from its
+// validate: MatmulDeviceOperation, MinimalMatmulDeviceOperation, SparseMatmulDeviceOperation,
+// MatmulDecodeDeviceOperation, AttnMatmulDeviceOperation, GroupAttnMatmulDeviceOperation, and the
+// Quasar matmul twins. Fused CCL ops delegate to one of these.
+inline void validate_matmul_output_dtype(tt::tt_metal::DataType output_dtype) {
+    TT_FATAL(
+        tt::tt_metal::is_floating_point(output_dtype),
+        "Matmul: integer output dtype {} would reinterpret float result bits; run matmul with a float dtype and "
+        "cast with ttnn.typecast.",
+        output_dtype);
+}
+}  // namespace ttnn::operations::matmul
 
 namespace ttnn::prim {
 
@@ -33,12 +48,17 @@ struct MatmulParams {
     // and that deliver receiver i the in1 K-blocks of output column block i, in K order. Either every
     // pipe of one create_prefetcher_pipes_for_tensor_prefetcher call (DRAM senders), or worker-sender
     // pipes fed by the caller's own producer. Empty means none; at most one of the two transports may
-    // be set. Keep the pipes alive for as long as the program cache may hold a program built against
-    // them: the Program binds each pipe, and cb_in1 is laid over its ring.
+    // be set. The Program binds each pipe and lays cb_in1 over its ring; pipes re-carved in place of these,
+    // at the same addresses with the same geometry, reuse it, and the cache hit rebinds it to them.
     ttnn::PrefetcherPipeList prefetcher_pipes;
     // Read A's K columns from this tile-aligned column of a wider interleaved A, instead of all of A's columns.
     // Set through ttnn::linear; only the 2D multicast program config (its Metal 2.0 spec factory) supports it.
     std::optional<uint32_t> in0_column_offset = std::nullopt;
+    // Set by ttnn::prim::matmul for a gather_in0 matmul over prefetcher_pipes: the device's active
+    // sub-device manager. The ring's kernels run on boxes around it within its sub-device's cores, so the
+    // manager that lays those out is part of the program-cache key, and a program built under one manager
+    // is not reused under another that may split its boxes. Manager ids are never reused.
+    std::optional<tt::tt_metal::SubDeviceManagerId> gather_in0_sub_device_manager_id = std::nullopt;
 };
 
 struct MatmulInputs {

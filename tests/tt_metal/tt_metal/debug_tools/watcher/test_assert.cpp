@@ -4,7 +4,9 @@
 
 #include <fmt/base.h>
 #include <gtest/gtest.h>
+#include <atomic>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <regex>
 #include <string>
@@ -14,25 +16,29 @@
 #include <thread>
 #include <chrono>
 
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt_stl/assert.hpp>
 #include "debug_tools_fixture.hpp"
-#include "hal_types.hpp"
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include "internal/tt-2xx/quasar/tensix_neo_reg.h"
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
 #include "impl/kernels/kernel.hpp"
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include "internal/tt-2xx/quasar/error_handling.h"
 #include "impl/debug/debug_helpers.hpp"
 #include "impl/dispatch/dispatch_engine_cores.hpp"
 #include "host_api/temp_quasar_api.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
 #include "distributed/mesh_device_impl.hpp"
+#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // A test for checking watcher asserts.
@@ -63,7 +69,7 @@ static void RunTest(
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    Program program = Program();
+    Program program = CreateProgram(*mesh_device);
     auto* device = mesh_device->impl().get_devices()[0];
     const auto& hal = tt::tt_metal::MetalContext::instance().hal();
     bool is_quasar = hal.get_arch() == tt::ARCH::QUASAR;
@@ -77,7 +83,7 @@ static void RunTest(
     CoreCoord logical_core, virtual_core;
     // Set up the kernel on the correct risc
     KernelHandle assert_kernel = 0;
-    const experimental::KernelSpecName ASSERT_KERNEL_NAME{"assert_kernel"};
+    const KernelSpecName ASSERT_KERNEL_NAME{"assert_kernel"};
     auto processor_idx =
         hal.get_processor_index(processor.core_type, processor.processor_class, processor.processor_type);
     std::string risc = hal.get_processor_class_name(processor.core_type, processor_idx, false);
@@ -85,7 +91,7 @@ static void RunTest(
         case HalProgrammableCoreType::TENSIX: {
             logical_core = {0, 0};
             virtual_core = mesh_device->worker_core_from_logical_core(logical_core);
-            experimental::KernelSpec assert_kernel_spec{
+            KernelSpec assert_kernel_spec{
                 .unique_id = ASSERT_KERNEL_NAME,
                 .source = kernel,
                 .runtime_arg_schema = {.runtime_arg_names = {"a", "b", "assert_type", "hw_assert_cause"}},
@@ -110,12 +116,12 @@ static void RunTest(
                         uint32_t target_thread_id = static_cast<uint32_t>(processor.processor_type) - kFirstUserDm;
                         assert_kernel_spec.num_threads = 6;
                         assert_kernel_spec.compile_time_args = {{"target_thread_id", target_thread_id}};
-                        assert_kernel_spec.hw_config = experimental::DataMovementHardwareConfig{};
+                        assert_kernel_spec.hw_config = DataMovementHardwareConfig{};
                     } else {
                         assert_kernel_spec.num_threads = 1;
-                        assert_kernel_spec.hw_config = experimental::DataMovementHardwareConfig{
+                        assert_kernel_spec.hw_config = DataMovementHardwareConfig{
                             .config_1xx =
-                                experimental::DataMovementHardwareConfig::DataMovement1XXConfig{
+                                DataMovementHardwareConfig::DataMovement1XXConfig{
                                     .processor = gen1_processor,
                                     .noc = gen1_noc,
                                 },
@@ -131,22 +137,22 @@ static void RunTest(
                     // Bind trisc_id so the kernel can early-return on TRISCs that aren't the target
                     // of a Quasar compute HW-fault test.
                     assert_kernel_spec.compile_time_args = {{"trisc_id", trisc_id}};
-                    assert_kernel_spec.hw_config = experimental::ComputeHardwareConfig{};
+                    assert_kernel_spec.hw_config = ComputeHardwareConfig{};
                     break;
                 }
                 default: TT_THROW("Unsupported processor class type for TENSIX");
             }
-            experimental::WorkUnitSpec wu{
+            WorkUnitSpec wu{
                 .name = "main",
                 .kernels = {ASSERT_KERNEL_NAME},
-                .target_nodes = experimental::NodeCoord{logical_core},
+                .target_nodes = NodeCoord{logical_core},
             };
-            experimental::ProgramSpec spec{
+            ProgramSpec spec{
                 .name = "watcher_assert",
                 .kernels = {assert_kernel_spec},
                 .work_units = {wu},
             };
-            program = experimental::MakeProgramFromSpec(*mesh_device, spec);
+            program = tt_metal::Program(*mesh_device, spec);
             break;
         }
         case HalProgrammableCoreType::ACTIVE_ETH:
@@ -219,11 +225,11 @@ static void RunTest(
         if (use_legacy_api) {
             SetRuntimeArgs(prog, assert_kernel, logical_core, args);
         } else {
-            experimental::ProgramRunArgs params;
-            params.kernel_run_args = {experimental::ProgramRunArgs::KernelRunArgs{
+            ProgramRunArgs params;
+            params.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
                 .kernel = ASSERT_KERNEL_NAME,
-                .runtime_arg_values = experimental::MakeRuntimeArgsForSingleNode(
-                    experimental::NodeCoord{logical_core},
+                .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                    NodeCoord{logical_core},
                     {
                         {"a", args[0]},
                         {"b", args[1]},
@@ -231,7 +237,7 @@ static void RunTest(
                         {"hw_assert_cause", args[3]},
                     }),
             }};
-            experimental::SetProgramRunArgs(prog, params);
+            prog.set_program_run_args(params);
         }
     };
 
@@ -268,6 +274,17 @@ static void RunTest(
     ASSERT_FALSE(exception.empty()) << "Timeout (" << timeout.count() << "ms) waiting for watcher exception.\n"
                                     << "Expected assert type: " << static_cast<int>(assert_type) << " on " << risc;
 
+    // The semaphore fault leaves the unsafe SEMPOST/SEMGET chicken bit set on NEO 0, and nothing resets it.
+    // TRISC0 is parked in its fault handler by now, so clearing it cannot race the faulting SEMGET.
+    if (processor.processor_class == HalProcessorClassType::COMPUTE && hw_assert_cause == 9) {
+        const auto& cluster = MetalContext::instance().get_cluster();
+        const tt_cxy_pair target(device_id, virtual_core);
+        uint32_t chicken_bits = 0;
+        cluster.read_reg(&chicken_bits, target, NEO_REGS_0__LOCAL_REGS_DEBUG_REGS_CHICKEN_BITS_REG_ADDR);
+        chicken_bits &= ~T6_DEBUG_REGS_CHICKEN_BITS_ALLOW_UNSAFE_SEMPOST_SEMGET_MASK;
+        cluster.write_reg(&chicken_bits, target, NEO_REGS_0__LOCAL_REGS_DEBUG_REGS_CHICKEN_BITS_REG_ADDR);
+    }
+
     // We should be able to find the expected watcher error in the log as well,
     // expected error message depends on the risc we're running on and the assert type.
     // TODO: replace below code snippet with helper after unifying all tests + watcher_device_reader
@@ -303,7 +320,7 @@ static void RunTest(
             // Neo level, so the same code on every TRISC.
             case 9:
                 hw_assert_cause = (static_cast<uint32_t>(TriscErrors::NEO_SEMAPHORES) << 8) |
-                                  static_cast<uint32_t>(SemaphoreErrors::GET_ON_UNINITIALIZED);
+                                  static_cast<uint32_t>(SemaphoreErrors::GET_UNDERFLOW);
                 break;
             default: hw_assert_cause = 0; break;
         }
@@ -442,6 +459,10 @@ TEST_P(WatcherAssertTest, TestWatcherAssert) {
     if (!is_quasar && params.assert_type == dev_msgs::DebugAssertHwFault) {
         GTEST_SKIP() << "HW Fault tests only run on Quasar";
     }
+    if (params.assert_type == dev_msgs::DebugAssertHwFault &&
+        MetalContext::instance().rtoptions().is_ttsim_simulator()) {
+        GTEST_SKIP() << "ttsim stops at the first hardware fault by design";
+    }
     this->RunTestOnDevice(
         [&params](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             RunTest(fixture, mesh_device, params.processor, params.assert_type, params.hw_assert_cause);
@@ -538,6 +559,65 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<WatcherTestParams>& info) { return info.param.test_name; });
 
 }  // namespace
+
+// The watcher publishes its error before it reaches the catch that checks test mode, so a test can see the error and
+// restore test mode (as teardown does) in between. The watcher must still stop quietly instead of rethrowing, which
+// would terminate the process after the test has passed.
+TEST_F(MeshWatcherFixture, TensixTestWatcherAssertTestModeOffAfterTrip) {
+    using namespace CMAKE_UNIQUE_NAMESPACE;
+
+    const bool is_quasar = MetalContext::instance().hal().get_arch() == tt::ARCH::QUASAR;
+    if (this->IsSlowDispatch() && !is_quasar) {
+        GTEST_SKIP() << "Slow Dispatch tests only run on Quasar for TENSIX cores";
+    }
+    // DM0/DM1 are reserved on Quasar.
+    const HalProcessorIdentifier processor{
+        HalProgrammableCoreType::TENSIX, HalProcessorClassType::DM, is_quasar ? 2 : 0};
+
+    auto& rtoptions = MetalContext::instance().rtoptions();
+    auto& watcher = *MetalContext::instance().watcher_server();
+    this->RunTestOnDevice(
+        [&](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
+            // RunTest waits for the program until the watcher trips, so run it beside the check below.
+            // An exception escaping a std::thread would terminate the process, so carry it back to this thread.
+            std::atomic<bool> runner_done = false;
+            std::exception_ptr runner_error;
+            std::thread runner([&] {
+                try {
+                    RunTest(fixture, mesh_device, processor);
+                } catch (...) {
+                    runner_error = std::current_exception();
+                }
+                runner_done = true;
+            });
+
+            // Spin without sleeping: test mode has to go off in the short gap before the watcher's catch.
+            const auto trip_deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+            while (watcher.exception_message().empty() && !runner_done &&
+                   std::chrono::steady_clock::now() < trip_deadline) {
+            }
+            const bool tripped = !watcher.exception_message().empty();
+            if (tripped) {
+                rtoptions.set_test_mode_enabled(false);
+
+                // Give the watcher thread time to reach its catch. On the error path it stops the server.
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                while (!watcher.killed_due_to_error() && std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+
+                // Test mode lets RunTest's wait give up on the hung core.
+                rtoptions.set_test_mode_enabled(true);
+            }
+            runner.join();
+            if (runner_error) {
+                std::rethrow_exception(runner_error);
+            }
+            ASSERT_TRUE(tripped) << "Watcher did not report the assert";
+            EXPECT_TRUE(watcher.killed_due_to_error());
+        },
+        this->devices_[0]);
+}
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Decoding of the Quasar hw fault error codes. No device needed here, so we can cover the
@@ -718,3 +798,83 @@ TEST(WatcherHwFaultMessage, NeverEmptyForAnyErrorCode) {
 }
 
 }  // namespace
+
+namespace {
+
+// A DM and a TRISC claim the same word many times, as two asserting cores would. Exactly one must win each round.
+void RunAssertClaimRaceTest(MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
+    constexpr uint32_t scratch_bytes = 256;
+    // ttsim advances one cycle per host read, so 1000 rounds take over 20 minutes there.
+    const uint32_t iterations = MetalContext::instance().rtoptions().is_ttsim_simulator() ? 100 : 1000;
+    const NodeCoord node{0, 0};
+
+    distributed::DeviceLocalBufferConfig local_cfg{.page_size = scratch_bytes, .buffer_type = BufferType::L1};
+    distributed::ReplicatedBufferConfig global_cfg{.size = scratch_bytes};
+    auto buffer = distributed::MeshBuffer::create(global_cfg, local_cfg, mesh_device.get());
+    const uint32_t scratch = buffer->address();
+    ASSERT_EQ(scratch % 64, 0u);
+    std::vector<uint32_t> zeros(scratch_bytes / sizeof(uint32_t), 0);
+    slow_dispatch::WriteToL1(*mesh_device, node, scratch, zeros);
+
+    const std::filesystem::path source = "tests/tt_metal/tt_metal/test_kernels/misc/watcher_assert_claim_race.cpp";
+    const KernelSpecName dm{"dm"};
+    const KernelSpecName trisc{"trisc"};
+    const KernelSpec::RuntimeArgSchema schema{.runtime_arg_names = {"scratch", "iterations"}};
+    KernelSpec dm_spec{
+        .unique_id = dm,
+        .source = source,
+        .num_threads = 1,
+        .runtime_arg_schema = schema,
+        .hw_config = DataMovementHardwareConfig{}};
+    KernelSpec trisc_spec{
+        .unique_id = trisc,
+        .source = source,
+        .num_threads = 1,
+        .runtime_arg_schema = schema,
+        .hw_config = ComputeHardwareConfig{}};
+    WorkUnitSpec work_unit{.name = "main", .kernels = {dm, trisc}, .target_nodes = node};
+    ProgramSpec spec{.name = "assert_claim_race", .kernels = {dm_spec, trisc_spec}, .work_units = {work_unit}};
+    Program program(*mesh_device, spec);
+    ProgramRunArgs params;
+    for (const auto& kernel : {dm, trisc}) {
+        params.kernel_run_args.push_back(ProgramRunArgs::KernelRunArgs{
+            .kernel = kernel,
+            .runtime_arg_values =
+                MakeRuntimeArgsForSingleNode(node, {{"scratch", scratch}, {"iterations", iterations}}),
+        });
+    }
+    program.set_program_run_args(params);
+    distributed::MeshWorkload workload;
+    workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
+    fixture->RunProgram(mesh_device, workload);
+
+    std::vector<uint32_t> results;
+    slow_dispatch::ReadFromL1(*mesh_device, node, scratch, 5 * sizeof(uint32_t), results);
+    log_info(
+        LogTest,
+        "assert claim race: {} rounds, both won {}, none won {}, DM won {}, TRISC won {}",
+        results[2],
+        results[0],
+        results[1],
+        results[3],
+        results[4]);
+    EXPECT_EQ(results[2], iterations);
+    EXPECT_EQ(results[0], 0u) << "rounds in which both the DM and the TRISC won the claim";
+    EXPECT_EQ(results[1], 0u) << "rounds in which neither won the claim";
+    // If one side always won, the claims never overlapped and the test proves nothing.
+    EXPECT_GT(results[3], 0u) << "rounds the DM won";
+    EXPECT_GT(results[4], 0u) << "rounds the TRISC won";
+}
+
+}  // namespace
+
+TEST_F(MeshWatcherFixture, QuasarAssertClaimDmTriscRace) {
+    if (MetalContext::instance().hal().get_arch() != tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Quasar only";
+    }
+    const auto& rtoptions = MetalContext::instance().rtoptions();
+    if (!rtoptions.get_noc_att_map().has_value() && rtoptions.get_quasar_noc_api_version() < 2) {
+        GTEST_SKIP() << "The DM claim needs the NoC CAS, which NoC API v1 lacks";
+    }
+    this->RunTestOnDevice(RunAssertClaimRaceTest, this->devices_[0]);
+}

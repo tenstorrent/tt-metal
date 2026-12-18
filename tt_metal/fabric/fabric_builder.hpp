@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <map>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -33,8 +32,10 @@ class FabricBuilderContext;
  *   1. Construct with device, program, and contexts
  *   2. Call build phases in order:
  *      discover_channels() -> create_routers() -> connect_routers() ->
- *      compile_ancillary_kernels() -> create_kernels()
+ *      compile_ancillary_kernels() -> choose_master_router() -> create_kernels()
  *   3. FabricBuilder is destroyed, router builders are destroyed
+ *
+ * A subclass builds routers another way through make_router() and wires them through connect_routers().
  */
 class FabricBuilder {
 public:
@@ -43,6 +44,7 @@ public:
         tt::tt_metal::Program& program,
         FabricContext& fabric_context,
         CoreType dispatch_core_type);
+    virtual ~FabricBuilder() = default;
 
     /**
      * Discover active ethernet channels and neighbors for this device.
@@ -51,14 +53,14 @@ public:
     void discover_channels();
 
     /**
-     * Create all router builders for this device.
+     * Create all router builders for this device, one per live eth channel (see make_router()).
      */
     void create_routers();
 
     /**
      * Connect routers using topology-appropriate connections.
      */
-    void connect_routers();
+    virtual void connect_routers();
 
     /**
      * Compile ancillary kernels (e.g., tensix mux) for each router.
@@ -66,9 +68,23 @@ public:
     void compile_ancillary_kernels();
 
     /**
+     * Choose the router that leads the chip's local handshake. A heuristic finds the optimal router, which is a router
+     * that already has a small kernel (master router kernel has extra code to handle the handshake).
+     * Must be called after connect_routers(), as the heuristic needs to know the router's downstream connections,
+     * and before create_kernels(), as the kernel creation process needs to know the master router.
+     */
+    void choose_master_router();
+
+    /**
      * Create the main ERISC router kernels.
      */
     void create_kernels();
+
+    /**
+     * Describe this chip for the manifest (manifest::describe_local_chip) and publish it to the builder context,
+     * which outlives this FabricBuilder. Must be called after create_kernels().
+     */
+    void publish_manifest_chip() const;
 
     /**
      * Check if any routers were created.
@@ -80,7 +96,31 @@ public:
      */
     size_t get_num_routers() const { return routers_.size(); }
 
-private:
+    /**
+     * The chip's fabric node, its routers by Ethernet channel, and the facts every router on it was built with.
+     */
+    FabricNodeId get_local_fabric_node_id() const { return local_node_; }
+    const std::unordered_map<chan_id_t, std::unique_ptr<FabricRouterBuilder>>& get_routers() const { return routers_; }
+    const ChipRoutingFacts& get_chip_facts() const { return chip_facts_; }
+
+    /**
+     * What every router kernel on the chip is told about the chip's routers.
+     */
+    virtual KernelCreationContext kernel_creation_context() const;
+
+protected:
+    /**
+     * The router for one live eth channel.
+     */
+    virtual std::unique_ptr<FabricRouterBuilder> make_router(const RouterLocation& location);
+
+    virtual std::vector<RouterLocation> perimeter_router_locations() const { return {}; }
+
+    /**
+     * The chip's handshake master router, once its routers exist. Stock takes the first in routers_.
+     */
+    virtual chan_id_t pick_master_router_chan() const;
+
     /**
      * RouterConnectionPair - Internal struct for router connection info
      */
@@ -133,8 +173,42 @@ private:
     // ControlPlane queries downstream.
     ChipRoutingFacts chip_facts_;
 
-    // Master router channel (first in map)
+    // Master router channel, set by choose_master_router()
     chan_id_t master_router_chan_ = 0;
+
+    // The connections the chip's routers make to each other. Only created, and so only filled, when fabric manifest
+    // generation is on for now.
+    std::shared_ptr<ConnectionRegistry> connection_registry_;
 };
+
+// ============ Build Sessions ============
+
+/**
+ * FabricBuildSession
+ *
+ * Holds a builder's state for one fabric launch. Fabric init creates one session per launch,
+ * once and on one thread, before it builds any device, and destroys it when fabric is torn
+ * down. A builder that needs a whole-system view (e.g. lowering a topology graph before any
+ * router is built) does that work when its session is created; the per-device builders then
+ * only read it.
+ *
+ * make_device_builder() is called once per device, concurrently from the per-device build
+ * tasks, so it must be safe to call from several threads at once.
+ */
+class FabricBuildSession {
+public:
+    virtual ~FabricBuildSession() = default;
+
+    virtual std::unique_ptr<FabricBuilder> make_device_builder(
+        tt::tt_metal::IDevice* device,
+        tt::tt_metal::Program& program,
+        FabricContext& fabric_context,
+        CoreType dispatch_core_type) const;
+};
+
+/**
+ * The build session for one fabric launch.
+ */
+std::unique_ptr<FabricBuildSession> create_fabric_build_session(FabricContext& fabric_context);
 
 }  // namespace tt::tt_fabric

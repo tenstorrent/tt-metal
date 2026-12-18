@@ -80,8 +80,9 @@ Optional:
                                             (required for non-Blackhole systems)
     --no-send-traffic                       Disable --send-traffic in cluster validation
     --check                                 Dry run: verify MPI can reach all hosts via hostname, then exit
-    --mpi-if <interface>                    Network interface for MPI TCP transport
-                                            (auto-detected if not specified)
+    --mpi-if <interface>                    Network interface for MPI TCP transport. If not specified,
+                                            none is pinned and Open MPI picks one (auto-detected
+                                            with --use-docker, since mpi-docker must pin one)
     --mpi-args <args>                       Extra arguments passed directly to mpirun (quoted string)
                                             e.g. --mpi-args "--tag-output"
     --docker-args <args>                    Extra arguments passed verbatim to 'docker run' (quoted string).
@@ -138,9 +139,8 @@ Optional:
     --help                                  Display this help message and exit
 
 Environment:
-    OMPI_MCA_btl_tcp_if_exclude             When set and --use-docker is not, the MPI interface
-                                            is left to it: no auto-detection, and no
-                                            btl_tcp_if_include. --mpi-if or --use-docker pins
+    OMPI_MCA_btl_tcp_if_exclude             Without --mpi-if or --use-docker, Open MPI honours it
+                                            when picking the interface. --mpi-if or --use-docker pins
                                             an interface instead, and it is dropped
 
 ================================================================================
@@ -569,8 +569,9 @@ if [[ "$MPI_IF_EXPLICIT" == "true" || -n "$DOCKER_IMAGE" ]]; then
 fi
 if [[ "$MPI_IF_EXPLICIT" == "true" ]]; then
     validate_mpi_interface "$MPI_IF" "true" "$FIRST_HOST"
-elif [[ -z "$DOCKER_IMAGE" ]] && mpi_if_set_by_env; then
-    # mpi-docker always pins an interface, so only plain mpirun leaves it to the environment.
+elif [[ -z "$DOCKER_IMAGE" ]]; then
+    # Without --mpi-if, plain mpirun pins nothing and Open MPI picks the interface.
+    # mpi-docker always pins one, so only the docker path auto-detects.
     MPI_IF=""
 else
     MPI_IF=$(validate_mpi_interface "" "false" "$FIRST_HOST")
@@ -621,7 +622,7 @@ if [[ "$CHECK" == true ]]; then
     echo "=========================================="
     echo "MPI connectivity check"
     echo "Using hosts: $HOSTS"
-    echo "MPI interface: ${MPI_IF:-set by the MPI environment}"
+    echo "MPI interface: ${MPI_IF:-not pinned (Open MPI picks)}"
     echo "=========================================="
     mpirun --host "$HOSTS" \
         "${MPI_IF_ARGS[@]}" \
@@ -675,7 +676,8 @@ run_cross_host_port_down() {
             "${MPI_EXTRA_ARGS[@]}" \
             --host "$HOSTS" \
             --timeout "$CROSS_HOST_PORT_DOWN_TIMEOUT_S" \
-            ./build/tools/scaleout/run_cluster_validation \
+            --mca mpi_ft_enable 1 \
+            ./build/tools/scaleout/tt-run-rank -- ./build/tools/scaleout/run_cluster_validation \
             "${DESCRIPTOR_ARGS[@]}" \
             --cross-host-port-down
     else
@@ -683,10 +685,10 @@ run_cross_host_port_down() {
         _bin_cmd=$(printf '%q ' ./build/tools/scaleout/run_cluster_validation \
             "${DESCRIPTOR_ARGS[@]}" \
             --cross-host-port-down)
-        timeout --signal=TERM --kill-after=30s "$CROSS_HOST_PORT_DOWN_TIMEOUT_S" mpirun --host "$HOSTS" \
+        timeout --signal=TERM --kill-after=30s "$CROSS_HOST_PORT_DOWN_TIMEOUT_S" mpirun --host "$HOSTS" --mca mpi_ft_enable 1 \
             "${MPI_IF_ARGS[@]}" \
             "${MPI_EXTRA_ARGS[@]}" \
-            bash -c "set -o pipefail; h=\$(hostname); $_bin_cmd 2>&1 | while IFS= read -r l; do printf '[%s] %s\n' \"\$h\" \"\$l\"; done"
+            ./build/tools/scaleout/tt-run-rank -- bash -c "h=\$(hostname); exec $_bin_cmd > >(while IFS= read -r l; do printf '[%s] %s\n' \"\$h\" \"\$l\"; done) 2>&1"
     fi
 }
 
@@ -725,7 +727,7 @@ echo "Cluster recovery"
 echo "Using hosts: $HOSTS"
 echo "Configuration: $CONFIG"
 echo "Reset command: $GLX_RESET_CMD"
-echo "MPI interface: ${MPI_IF:-set by the MPI environment}"
+echo "MPI interface: ${MPI_IF:-not pinned (Open MPI picks)}"
 if [[ "${#MPI_EXTRA_ARGS[@]}" -gt 0 ]]; then
     echo "MPI extra args: ${MPI_EXTRA_ARGS[*]}"
 fi
@@ -1220,17 +1222,18 @@ elif [[ "$SKIP_VALIDATION" == false ]]; then
                 "${DOCKER_ARG_FLAGS[@]}" \
                 "${MPI_EXTRA_ARGS[@]}" \
                 --host "$HOSTS" \
-                ./build/tools/scaleout/run_cluster_validation \
+                --mca mpi_ft_enable 1 \
+                ./build/tools/scaleout/tt-run-rank -- ./build/tools/scaleout/run_cluster_validation \
                 "${round_args[@]}"
         else
             # Bare [host] tag on the rank (only the rank knows its hostname); tag_stream
-            # adds the time. pipefail keeps run_cluster_validation's real exit code.
+            # adds the time. exec keeps the binary's exit code; tt-run-rank stops every rank when one fails.
             local _bin_cmd
             _bin_cmd=$(printf '%q ' ./build/tools/scaleout/run_cluster_validation "${round_args[@]}")
-            mpirun --host "$HOSTS" \
+            mpirun --host "$HOSTS" --mca mpi_ft_enable 1 \
                 "${MPI_IF_ARGS[@]}" \
                 "${MPI_EXTRA_ARGS[@]}" \
-                bash -c "set -o pipefail; h=\$(hostname); $_bin_cmd 2>&1 | while IFS= read -r l; do printf '[%s] %s\n' \"\$h\" \"\$l\"; done"
+                ./build/tools/scaleout/tt-run-rank -- bash -c "h=\$(hostname); exec $_bin_cmd > >(while IFS= read -r l; do printf '[%s] %s\n' \"\$h\" \"\$l\"; done) 2>&1"
         fi
     }
 

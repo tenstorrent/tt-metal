@@ -10,9 +10,10 @@
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 using namespace tt::tt_metal;
 using namespace tt::constants;
@@ -98,12 +99,12 @@ void RMSAllGatherDeviceOperation::validate_on_program_cache_miss(
         "Input tensor dtype must be FLOAT32, BFLOAT16, or BFLOAT8_B but got {}",
         a.dtype());
     TT_FATAL(a.storage_type() == StorageType::DEVICE, "Operands to frmsnorm need to be on device!");
-    TT_FATAL(a.buffer() != nullptr, "Operands to frmsnorm need to be allocated in buffers on device!");
+    TT_FATAL(a.is_allocated(), "Operands to frmsnorm need to be allocated in buffers on device!");
 
     if (b.has_value()) {
         TT_FATAL(b.value().layout() == Layout::TILE, "layout is not tile!");
         TT_FATAL(a.padded_shape() == b.value().padded_shape(), "shape is not same!");
-        TT_FATAL(b.value().buffer() != nullptr, "Operands to frmsnorm need to be allocated in buffers on device!");
+        TT_FATAL(b.value().is_allocated(), "Operands to frmsnorm need to be allocated in buffers on device!");
         TT_FATAL(a.device() == b.value().device(), "device is not same!");
     }
     TT_FATAL(
@@ -117,8 +118,7 @@ void RMSAllGatherDeviceOperation::validate_on_program_cache_miss(
                 "{} != {}",
                 a.padded_shape()[-1],
                 gamma.value().padded_shape()[-1]);
-            TT_FATAL(
-                gamma.value().buffer() != nullptr, "Operands to frmsnorm need to be allocated in buffers on device!");
+            TT_FATAL(gamma.value().is_allocated(), "Operands to frmsnorm need to be allocated in buffers on device!");
             TT_FATAL(a.device() == gamma.value().device(), "Input tensor device must match gamma tensor device");
             TT_FATAL(
                 gamma.value().padded_shape()[-2] == input_height,
@@ -136,8 +136,7 @@ void RMSAllGatherDeviceOperation::validate_on_program_cache_miss(
                 "Gamma tensor width ({}) must equal input width ({}) and physical volume / width must match",
                 gamma.value().padded_shape()[-1],
                 input_width);
-            TT_FATAL(
-                gamma.value().buffer() != nullptr, "Operands to frmsnorm need to be allocated in buffers on device!");
+            TT_FATAL(gamma.value().is_allocated(), "Operands to frmsnorm need to be allocated in buffers on device!");
             TT_FATAL(a.device() == gamma.value().device(), "Input tensor device must match gamma tensor device");
             TT_FATAL(
                 gamma.value().dtype() == DataType::FLOAT32 or gamma.value().dtype() == DataType::BFLOAT16,
@@ -242,17 +241,16 @@ tt::tt_metal::TensorSpec RMSAllGatherDeviceOperation::compute_output_specs(
         args.output_mem_config.shard_spec().has_value(),
         "fused_rms_minimal requires a sharded output memory config (width-sharded in L1); an interleaved output "
         "memory config is not supported.");
-    auto output_shard_spec = args.output_mem_config.shard_spec().value();
-    auto input_shard_spec = input_tensor.shard_spec().value();
-    if (output_shard_spec != input_shard_spec) {
-        output_padded_shape[3] = output_shard_spec.shape[1] * output_shard_spec.num_cores();
-    }
+    // Keep the input's padded width even when the output shard grid is wider than the tensor (e.g. 24 x 96 over
+    // 2048): that grid padding is not tensor padding, and consumers such as the gather_in0 ring matmul derive it from
+    // the shard spec. Since tensor_layout_from_padded_shape keeps a 2D-sharded TILE tensor's given width padding,
+    // padding to shard width x cores here would make the output's padded K (2304) disagree with the weight's (2048).
 
     auto mem_config = args.output_mem_config;
 
     return tt::tt_metal::TensorSpec(
         output_shape,
-        TensorLayout::fromPaddedShape(
+        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
             args.dtype.value_or(input_tensor.dtype()),
             PageConfig(Layout::TILE),
             mem_config,

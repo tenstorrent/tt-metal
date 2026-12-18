@@ -16,19 +16,15 @@ inputs:
   enable-watcher:
     description: 'Enable watcher'
     default: false
-    type: boolean
   enable-lightweight-kernel-asserts:
     description: 'Enable lightweight kernel asserts'
     default: false
-    type: boolean
   enable-llk-asserts:
     description: 'Enable LLK asserts'
     default: false
-    type: boolean
   enable-kernel-ccache:
     description: 'Enable kernel ccache for JIT compilation at runtime'
     default: false
-    type: boolean
   redis-ccache-storage:
     description: 'Redis storage for kernel ccache (runtime JIT compilation). Uses separate Redis instance from build ccache (REDIS_USER/REDIS_PASSWORD) to allow different retention/performance policies. Format: redis://user:password@host:port|read-only=false'
     required: false
@@ -36,22 +32,18 @@ inputs:
   use-evaluation-image:
     description: 'Skip download and installation of build artifacts and wheel as theyre pre-installed in evaluation image'
     default: false
-    type: boolean
   env-from-image:
     description: >-
       The job takes its source tree and build output from a prebuilt image at
       /work, so skip fetching them. Also moves the triage script paths to /work,
       since the workspace checkout is then sparse.
     default: false
-    type: boolean
   auto-triage:
     description: 'Enable detection of timeout on fast dispatch and automatically call tt-triage'
     default: true
-    type: boolean
   hang-detection-timeout:
     description: 'Timeout in seconds when dispatcher is not making progress before tt-triage is called automatically'
     default: 5.0
-    type: float
 runs:
   using: "composite"
   steps:
@@ -167,7 +159,7 @@ runs:
         # then sparse and carries no tools/ directory.
         SRC_ROOT=$([ "${{ inputs.env-from-image }}" = "true" ] && echo /work || pwd)
         HANG_REPORT="/opt/venv/bin/python3 $SRC_ROOT/.github/scripts/utils/hang_report.py"
-        TRIAGE="/opt/venv/bin/python3 $SRC_ROOT/tools/tt-triage.py --disable-progress --path=$TT_TRIAGE_DUMP_RISC_DEBUG_SIGNALS_PATH --triage-summary-path=$TT_TRIAGE_SUMMARY_PATH --llm-output-path=$TT_TRIAGE_LLM_OUTPUT_PATH --sqlite-output-path=$TT_TRIAGE_SQLITE_OUTPUT_PATH"
+        TRIAGE="/opt/venv/bin/python3 $SRC_ROOT/tools/tt-triage.py --disable-progress --dump-mismatch --path=$TT_TRIAGE_DUMP_RISC_DEBUG_SIGNALS_PATH --triage-summary-path=$TT_TRIAGE_SUMMARY_PATH --llm-output-path=$TT_TRIAGE_LLM_OUTPUT_PATH --sqlite-output-path=$TT_TRIAGE_SQLITE_OUTPUT_PATH"
         # Only run triage on the first hang of a job: the device isn't reset between
         # tests, so subsequent tests and hangs are on a poisoned device and produce unreliable triage.
         TRIAGE_SENTINEL=generated/.tt_triage_already_ran

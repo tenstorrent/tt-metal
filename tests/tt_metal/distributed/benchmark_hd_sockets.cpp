@@ -227,7 +227,7 @@ std::pair<double, double> run_d2h_throughput(
     auto sender_data_buffer = make_l1_mesh_buffer(mesh_device.get(), sender_core.core_coord, page_size);
     auto measurement_buffer = make_l1_mesh_buffer(mesh_device.get(), sender_core.core_coord, sizeof(uint64_t));
 
-    auto send_program = CreateProgram();
+    auto send_program = CreateProgram(*mesh_device);
     CreateKernel(
         send_program,
         "tests/tt_metal/tt_metal/test_kernels/misc/socket/pcie_socket_sender_benchmark.cpp",
@@ -247,14 +247,14 @@ std::pair<double, double> run_d2h_throughput(
     std::vector<uint32_t> src_vec(page_size / sizeof(uint32_t));
     std::vector<uint32_t> dst_vec(page_size / sizeof(uint32_t));
     std::iota(src_vec.begin(), src_vec.end(), 0);
-    WriteShard(mesh_device->mesh_command_queue(), sender_data_buffer, src_vec, sender_core.device_coord, true);
+    WriteShard(mesh_device->mesh_command_queue(0), sender_data_buffer, src_vec, sender_core.device_coord, true);
     execute_program_on_device(*mesh_device, sender_core.device_coord, std::move(send_program));
 
     for (uint32_t i = 0; i < num_iterations; i++) {
         output_socket.read(dst_vec.data(), 1);
     }
     output_socket.barrier();
-    Finish(mesh_device->mesh_command_queue());
+    Finish(mesh_device->mesh_command_queue(0));
 
     uint64_t total_cycles = read_l1_uint64(*mesh_device, sender_core, measurement_buffer->address());
     double per_page_cycles = static_cast<double>(total_cycles) / num_iterations;
@@ -275,7 +275,7 @@ std::vector<uint64_t> run_d2h_latency(
     std::size_t measurement_buffer_size = num_iterations * sizeof(uint64_t);
     auto measurement_buffer = make_l1_mesh_buffer(mesh_device.get(), sender_core.core_coord, measurement_buffer_size);
 
-    auto send_program = CreateProgram();
+    auto send_program = CreateProgram(*mesh_device);
     CreateKernel(
         send_program,
         "tests/tt_metal/tt_metal/test_kernels/misc/socket/d2h_socket_loopback_latency.cpp",
@@ -303,7 +303,7 @@ std::vector<uint64_t> run_d2h_latency(
         output_socket.read(dst_vec.data(), 1);
     }
     output_socket.barrier();
-    Finish(mesh_device->mesh_command_queue());
+    Finish(mesh_device->mesh_command_queue(0));
 
     std::vector<uint64_t> cycles(num_iterations);
     read_l1_uint64s(*mesh_device, sender_core, measurement_buffer->address(), cycles);
@@ -323,7 +323,7 @@ std::vector<uint64_t> measure_d2h_handshake_overhead(
     std::size_t measurement_buffer_size = num_iterations * sizeof(uint64_t);
     auto measurement_buffer = make_l1_mesh_buffer(mesh_device.get(), sender_core.core_coord, measurement_buffer_size);
 
-    auto send_program = CreateProgram();
+    auto send_program = CreateProgram(*mesh_device);
     CreateKernel(
         send_program,
         "tests/tt_metal/tt_metal/test_kernels/misc/socket/d2h_socket_handshake_overhead.cpp",
@@ -351,7 +351,7 @@ std::vector<uint64_t> measure_d2h_handshake_overhead(
         output_socket.read(dst_vec.data(), 1);
     }
     output_socket.barrier();
-    Finish(mesh_device->mesh_command_queue());
+    Finish(mesh_device->mesh_command_queue(0));
 
     std::vector<uint64_t> cycles(num_iterations);
     read_l1_uint64s(*mesh_device, sender_core, measurement_buffer->address(), cycles);
@@ -376,7 +376,7 @@ std::pair<double, double> run_h2d_throughput(
                                   ? "tests/tt_metal/tt_metal/test_kernels/misc/socket/h2d_throughput_device_pull.cpp"
                                   : "tests/tt_metal/tt_metal/test_kernels/misc/socket/h2d_throughput_host_push.cpp";
 
-    auto recv_program = CreateProgram();
+    auto recv_program = CreateProgram(*mesh_device);
     CreateKernel(
         recv_program,
         kernel_path,
@@ -430,7 +430,7 @@ std::vector<double> run_h2d_latency_us(
         (h2d_mode == H2DMode::DEVICE_PULL)
             ? "tests/tt_metal/tt_metal/test_kernels/misc/socket/h2d_socket_latency_device_pull.cpp"
             : "tests/tt_metal/tt_metal/test_kernels/misc/socket/h2d_socket_latency_host_push.cpp";
-    auto recv_program = CreateProgram();
+    auto recv_program = CreateProgram(*mesh_device);
     CreateKernel(
         recv_program,
         kernel_path,
@@ -481,7 +481,7 @@ std::vector<double> measure_h2d_handshake_overhead(
     std::size_t measurement_buffer_size = num_iterations * sizeof(uint64_t);
     auto measurement_buffer = make_l1_mesh_buffer(mesh_device.get(), recv_core.core_coord, measurement_buffer_size);
 
-    auto recv_program = CreateProgram();
+    auto recv_program = CreateProgram(*mesh_device);
     CreateKernel(
         recv_program,
         "tests/tt_metal/tt_metal/test_kernels/misc/socket/h2d_socket_ping.cpp",

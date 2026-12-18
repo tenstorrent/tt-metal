@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <limits>
 #include <map>
 #include <numeric>
 #include <set>
@@ -20,7 +19,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "topology_solver_sat_solver.hpp"
-#include <tt-metalium/experimental/fabric/topology_solver.hpp>
+#include "tt_metal/fabric/topology_solver.hpp"
 
 namespace tt::tt_fabric::detail {
 

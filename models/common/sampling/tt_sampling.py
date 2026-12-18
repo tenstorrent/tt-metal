@@ -17,6 +17,13 @@ from models.common.sampling._utils import (
     topk_would_route_to_large_indices,
     upper_power_of_2,
 )
+from models.common.sampling.full_vocab import (
+    FULL_VOCAB,
+    batch_route,
+    classify_rows,
+    noise_weights,
+    unsupported_mesh_reason,
+)
 from models.common.sampling.tt_log_probs import LogProbsCalculator, LogProbsResult
 from models.common.sampling.vocab_padding import (
     build_invalid_vocab_mask,
@@ -137,11 +144,23 @@ class TTSampling(LightweightModule):
         num_gather_links: Number of links to use for all-gather operations (optional)
         sampling_memory_config: Memory configuration for sampling tensors (optional)
         k, p, temp: Initial sampling parameters (tensors of size max_batch_size)
+        full_vocab_device_sampling (args, optional, default False): build the exact full-vocabulary path
+            (tt_gumbel.GumbelSampler), which reset_params selects for batches of greedy rows and rows without a
+            top-k / top-p filter (see full_vocab.py). Optional companions: full_vocab_sampling_cores (noise cores
+            per device, default 32) and full_vocab_sampling_seed (base seed of the noise, default fresh entropy).
+            Validated on Blackhole meshes of 1x1, 1x2 and 1x4; raises ValueError elsewhere
+            (full_vocab.unsupported_mesh_reason).
 
     Note:
         Uses persistent buffers when CCL supports line_all_gather (llama3_70b_galaxy),
         otherwise uses standard all_gather where the CCL API handles memory allocation (tt-transformers).
     """
+
+    # Full-vocab path off unless __init__ builds it: objects made without __init__ (unit tests that set only the
+    # top-k fields) keep the top-k behaviour.
+    full_vocab_sampler = None
+    _full_vocab_sampling = False
+    _full_vocab_fallback_warned = False
 
     @classmethod
     def num_single_device_vocab_splits(cls, padded_vocab_size):
@@ -378,6 +397,7 @@ class TTSampling(LightweightModule):
         if temp is None:
             temp = torch.ones(total_param_size)
 
+        raw_k = k
         k, temp = self._normalize_device_params(k, temp)
         self._force_argmax_sampling = self._is_force_argmax_sampling(k, p, temp)
 
@@ -427,6 +447,15 @@ class TTSampling(LightweightModule):
                 self.mesh_device, dims=self._greedy_col_dims(), mesh_shape=self.cluster_shape
             ),
         )
+        self._scale_logprobs = ttnn.from_torch(
+            torch.ones_like(temp).reshape(1, 1, -1, 1).to(torch.bfloat16),
+            device=self.mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(
+                self.mesh_device, dims=self._greedy_col_dims(), mesh_shape=self.cluster_shape
+            ),
+        )
 
         # Create device offset indices for global indexing
         self._create_indices_tensors()
@@ -468,6 +497,107 @@ class TTSampling(LightweightModule):
         self.grammar_bitmask_tensor = None
         # Constant [0...31] shift vector used to unpack every int32 word in parallel.
         self.grammar_bitmask_arange = None
+
+        # Exact full-vocabulary sampling (Gumbel-max), opt-in. Selected per batch, here for the constructor's k / p /
+        # temp and then by reset_params.
+        self._full_vocab_fallback_warned = False
+        self.full_vocab_sampler = (
+            self._create_full_vocab_sampler(args) if getattr(args, "full_vocab_device_sampling", False) else None
+        )
+        self._full_vocab_sampling = not self._force_argmax_sampling and self._select_full_vocab(
+            raw_k, k, p, temp, request_seeded=False
+        )
+
+    def _create_full_vocab_sampler(self, args):
+        """GumbelSampler on this mesh, on cores disjoint from ttnn.sampling's lane cores (the top-k path relies on
+        their PRNG state being identical across devices; the full-vocab noise is seeded per vocab shard)."""
+        from models.common.sampling.tt_gumbel import DEFAULT_NUM_CORES, GumbelSampler
+
+        reason = unsupported_mesh_reason(ttnn.get_arch_name(), self.cluster_shape)
+        if reason is not None:
+            # Fail loudly: a model that advertises supports_device_full_vocab_sampling without this path would have
+            # its unbounded rows clamped to max_top_k, i.e. sampled inexactly without any error.
+            raise ValueError(f"full_vocab_device_sampling: {reason}; leave it off on this mesh")
+        for name in ("forward", "reset_params"):
+            if getattr(type(self), name) is not getattr(TTSampling, name):
+                # e.g. a fused sampler with its own forward would never take the path but would get unclamped top-k
+                raise ValueError(
+                    f"full_vocab_device_sampling: {type(self).__name__} overrides TTSampling.{name}, where the path "
+                    "is selected and run; leave it off for this sampler"
+                )
+        if self.max_batch_size != 32:
+            raise ValueError(
+                f"full-vocab device sampling samples 32 rows per sampling group, got max_batch_size={self.max_batch_size}"
+            )
+        if self._sampling_sub_core_grids is not None:
+            lane_cores = self._sampling_sub_core_grids
+        else:
+            lane_cores = ttnn.num_cores_to_corerangeset(
+                self.max_batch_size, self.mesh_device.compute_with_storage_grid_size(), row_wise=True
+            )
+        cluster_axis = self._get_sampling_cluster_axis()
+
+        def gather(tensor):
+            return self._perform_all_gather(
+                tensor,
+                dim=3,
+                cluster_axis=cluster_axis,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                num_links=self.num_gather_links,
+            )
+
+        return GumbelSampler(
+            self.mesh_device,
+            vocab_size=self.vocab_size,
+            padded_vocab_size=self.padded_vocab_size,
+            cluster_shape=self.cluster_shape,
+            sampling_all_gather_axis=self.sampling_all_gather_axis,
+            sampling_dp=self._sampling_dp,
+            param_dims=self._greedy_col_dims(),
+            core_pool=self.sub_core_grids,
+            exclude_cores=lane_cores,
+            num_cores=getattr(args, "full_vocab_sampling_cores", DEFAULT_NUM_CORES),
+            all_gather=gather,
+            seed=getattr(args, "full_vocab_sampling_seed", None),
+        )
+
+    @property
+    def full_vocab_enabled(self) -> bool:
+        """The model built the exact full-vocabulary path (args.full_vocab_device_sampling)."""
+        return self.full_vocab_sampler is not None
+
+    @property
+    def full_vocab_sampling(self) -> bool:
+        """The current batch samples on the exact full-vocabulary path. Changing it between decode steps invalidates
+        captured traces, so SamplingGenerator keys its trace slots on it."""
+        return self._full_vocab_sampling
+
+    def _select_full_vocab(self, raw_k, k, p, temp, request_seeded: bool) -> bool:
+        """Whether the full-vocab path takes this batch; uploads its per-row noise weights when it does.
+
+        raw_k: top-k as the caller passed it (format_sampling_params(clamp_top_k=False) keeps "no top-k" as 0
+        and k > max_top_k as is); k, temp: after _normalize_device_params.
+        """
+        if self.full_vocab_sampler is None:
+            return False
+        raw_k = torch.as_tensor(raw_k).reshape(-1).tolist()
+        k = torch.as_tensor(k).reshape(-1).tolist()
+        p = torch.as_tensor(p, dtype=torch.float32).reshape(-1).tolist()
+        temp = torch.as_tensor(temp, dtype=torch.float32).reshape(-1).tolist()
+        # Rows the normalization made greedy (temp == 0) are greedy whatever top-k they asked for.
+        k_rows = [1 if kn == 1 else kr for kr, kn in zip(raw_k, k)]
+        kinds = classify_rows(k_rows, p, temp, self.vocab_size)
+        if not batch_route(kinds, request_seeded=request_seeded, log_probs=self.log_probs_calculator.enable_log_probs):
+            if FULL_VOCAB in kinds and not self._full_vocab_fallback_warned:
+                logger.warning(
+                    "A batch mixes rows without a top-k filter with top-k / top-p rows, temperatures outside "
+                    "[2^-64, 2^64], request seeds or log-probs: "
+                    f"it samples from the top {self.max_top_k} candidates. Route such batches to host sampling."
+                )
+                self._full_vocab_fallback_warned = True
+            return False
+        self.full_vocab_sampler.set_weights(noise_weights(kinds, temp))
+        return True
 
     def enable_device_grammar(self) -> None:
         """Allocate persistent packed-mask inputs before any trace is captured."""
@@ -711,6 +841,14 @@ class TTSampling(LightweightModule):
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
+    def _raw_log_prob_logits(self, logits):
+        calculator = self.log_probs_calculator
+        if logits is None or not calculator.enable_log_probs or calculator._use_topk_logprobs:
+            return None
+        if logits.dtype != ttnn.bfloat16:
+            logits = ttnn.typecast(logits, dtype=ttnn.bfloat16, sub_core_grids=self.sub_core_grids)
+        return self._mask_invalid_vocab_logits(logits)
+
     def _mask_invalid_vocab_logits(self, logits):
         if self.tt_invalid_vocab_tail_mask is not None:
             return self._mask_invalid_vocab_tail_logits(logits)
@@ -853,16 +991,38 @@ class TTSampling(LightweightModule):
         enable_log_probs: bool | list[bool] = None,
         num_logprobs: int | list[int] = None,
         empty_slots: list[int] | None = None,
+        log_probs_enable_temperature: list[bool] | None = None,
+        request_seeded: bool = False,
     ):
-        """Update sampling parameters (k, p, temperature, logprobs) dynamically."""
+        """Update sampling parameters (k, p, temperature, logprobs) dynamically.
+
+        ``request_seeded``: some row carries an explicit request seed, which the full-vocab path does not follow.
+        """
+        raw_k = k
         k, temp = self._normalize_device_params(k, temp)
+        if log_probs_enable_temperature is None:
+            enable_temperature = torch.zeros_like(temp, dtype=torch.bool)
+        else:
+            enable_temperature = torch.as_tensor(log_probs_enable_temperature, dtype=torch.bool)
+            if enable_temperature.ndim == 0:
+                enable_temperature = torch.full_like(temp, bool(enable_temperature.item()), dtype=torch.bool)
+            elif enable_temperature.shape != temp.shape:
+                raise ValueError(
+                    f"log_probs_enable_temperature has shape {tuple(enable_temperature.shape)}, "
+                    f"expected {tuple(temp.shape)}"
+                )
+        if enable_temperature.any() and self.log_probs_calculator._use_topk_logprobs:
+            raise ValueError("log_probs_enable_temperature is not supported with top-k log-probs (use_topk_logprobs)")
         # Top-k reporting needs the candidate pipeline, even for greedy tokens.
         # Resolve reporting before choosing the path so its parameters update too.
         self.log_probs_calculator.set_log_probs_mode(
             enable_log_probs, num_logprobs=num_logprobs, empty_slots=empty_slots
         )
         self._force_argmax_sampling = self._is_force_argmax_sampling(k, p, temp)
-        if not self._force_argmax_sampling:
+        self._full_vocab_sampling = not self._force_argmax_sampling and self._select_full_vocab(
+            raw_k, k, p, temp, request_seeded
+        )
+        if not self._force_argmax_sampling and not self._full_vocab_sampling:
             # When _sampling_dp > 1, create multi-device host tensors so
             # copy_host_to_device_tensor writes per-row shards correctly.
             if self._sampling_dp > 1:
@@ -896,21 +1056,32 @@ class TTSampling(LightweightModule):
             ttnn.copy_host_to_device_tensor(self.p_tensor_new, self.p_tensor)
             ttnn.copy_host_to_device_tensor(self.temp_tensor_new, self.temp_tensor)
 
+            col_mapper = (
+                ttnn.ShardTensor2dMesh(self.mesh_device, dims=self._greedy_col_dims(), mesh_shape=self.cluster_shape)
+                if self._sampling_dp > 1
+                else None
+            )
+
             # Keep the greedy tie-break mask (1.0 where k==1) in sync with k, distributed like k_tensor.
             self._greedy_col_new = ttnn.from_torch(
                 (k.reshape(1, 1, -1, 1) == 1).to(torch.bfloat16),
                 device=None,
                 dtype=ttnn.bfloat16,
                 layout=ttnn.TILE_LAYOUT,
-                mesh_mapper=(
-                    ttnn.ShardTensor2dMesh(
-                        self.mesh_device, dims=self._greedy_col_dims(), mesh_shape=self.cluster_shape
-                    )
-                    if self._sampling_dp > 1
-                    else None
-                ),
+                mesh_mapper=col_mapper,
             )
             ttnn.copy_host_to_device_tensor(self._greedy_col_new, self._greedy_col)
+
+            # bf16 like temp_tensor (1/0.7 -> 1.4296875); log-probs differ from the trainer's fp32 1/T by ~1e-3.
+            scale_logprobs = torch.where(enable_temperature, temp, torch.ones_like(temp))
+            self._scale_logprobs_new = ttnn.from_torch(
+                scale_logprobs.reshape(1, 1, -1, 1).to(torch.bfloat16),
+                device=None,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=col_mapper,
+            )
+            ttnn.copy_host_to_device_tensor(self._scale_logprobs_new, self._scale_logprobs)
 
     def _greedy_col_dims(self):
         """Map the 1-D k_tensor shard dims (self._param_dims, batch on dim0) to the [1,1,N,1] greedy
@@ -946,7 +1117,7 @@ class TTSampling(LightweightModule):
 
         The value half runs in bfloat16 and the index half in int32, and neither dtype is incidental --
         see the comments on each block. Validated on a restricted active sub-device by
-        tests/ttnn/unit_tests/operations/reduce/test_tiebreak_input_adjust.py.
+        tests/ttnn/integration_tests/sampling/test_tiebreak_input_adjust.py.
         """
         scg = self.sub_core_grids
         # Every intermediate is deallocated as soon as its last reader is issued: this runs once per
@@ -1061,6 +1232,7 @@ class TTSampling(LightweightModule):
         x: ttnn.Tensor,
         tt_out_tok: ttnn.Tensor = None,
         apply_grammar: bool = False,
+        log_prob_logits: ttnn.Tensor | None = None,
     ) -> tuple[ttnn.Tensor, ttnn.Tensor | LogProbsResult | None]:
         """
         Perform on-device sampling on logits tensor.
@@ -1074,6 +1246,8 @@ class TTSampling(LightweightModule):
             tt_out_tok: Optional output tensor to write results to
             apply_grammar: Apply the packed mask previously staged with
                 ``update_grammar_bitmask`` before token selection.
+            log_prob_logits: Logits the single-token logprob is reported from
+                instead of ``x`` (the logits before sampling penalties).
 
         Returns:
             Sampled token indices and optional logprob output.
@@ -1090,10 +1264,17 @@ class TTSampling(LightweightModule):
             )
             x = self._apply_grammar_bitmask(x)
 
+        if self._full_vocab_sampling:
+            # Exact draw over the whole vocabulary (padded ids are never read, so no invalid-vocab mask). Greedy
+            # rows of the batch take the plain argmax. No log-probs: such batches stay on the top-k path.
+            self.tt_log_probs = None
+            return self.full_vocab_sampler(x, tt_out_tok), None
+
         if self._force_argmax_sampling:
             logger.info("Forcing argmax sampling")
             # Logprobs consume the vocabulary shards before argmax's gather/slice,
             # masked below. Keep token selection identical when reporting toggles.
+            raw_log_prob_logits = self._raw_log_prob_logits(log_prob_logits)
             logits_for_log_probs = x
             # BH galaxy prefetcher (unfused-CCL) keeps a split senders/worker sub-device manager
             # loaded during decode. The vocab-trim ttnn.slice auto-grids a 32-core block from origin
@@ -1108,11 +1289,13 @@ class TTSampling(LightweightModule):
             if not slice_valid_vocab:
                 x = self._mask_invalid_vocab_logits(x)
                 logits_for_log_probs = x
-            elif self.log_probs_calculator.enable_log_probs:
+            elif self.log_probs_calculator.enable_log_probs and raw_log_prob_logits is None:
                 # The valid-vocab slice only trims the gathered tensor; the shards the
                 # calculator normalizes over would otherwise keep the padded tail in sum(exp).
                 logits_for_log_probs = self._mask_invalid_vocab_logits(x)
-            owns_log_prob_logits = logits_for_log_probs is not x
+            if raw_log_prob_logits is not None:
+                logits_for_log_probs = raw_log_prob_logits
+            owns_log_prob_logits = logits_for_log_probs is not x and logits_for_log_probs is not log_prob_logits
             # Gather the output across all devices and untilize the tensor (for argmax)
             num_devices = self.mesh_device.get_num_devices()
             if num_devices > 1:
@@ -1205,7 +1388,8 @@ class TTSampling(LightweightModule):
         # The calculator derives per-shard width from its logits, which must match the
         # padded_vocab_size // num_shards offsets in tt_indices_device_offsets, so keep the
         # masked logits from before any power-of-2 pad below.
-        logits_for_log_probs = x_bf16
+        raw_log_prob_logits = self._raw_log_prob_logits(log_prob_logits)
+        logits_for_log_probs = x_bf16 if raw_log_prob_logits is None else raw_log_prob_logits
 
         # The single-device split below exists only because the stock top-k factories cap
         # out near 64K columns. When ttnn.topk would take the Blackhole topk_large_indices
@@ -1439,7 +1623,9 @@ class TTSampling(LightweightModule):
             )
         elif self.log_probs_calculator.enable_log_probs:
             # Old path: single sampled-token logprob
-            self.tt_log_probs = self.log_probs_calculator.calculate_log_probs(logits_for_log_probs, tt_out_tok)
+            self.tt_log_probs = self.log_probs_calculator.calculate_log_probs(
+                logits_for_log_probs, tt_out_tok, scale_logprobs=self._scale_logprobs
+            )
         else:
             self.tt_log_probs = None
 

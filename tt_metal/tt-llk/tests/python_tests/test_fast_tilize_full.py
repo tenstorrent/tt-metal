@@ -9,25 +9,28 @@ Expected output: standard tilized tiles (4 faces of 16x16 per tile).
 Uses TilizeGolden from the existing test infrastructure.
 """
 
-import pytest
 import torch
-from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
+from conftest import blackhole_only
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import TilizeGolden, get_golden_generator
-from helpers.llk_params import DestAccumulation, PerfRunType, format_dict
+from helpers.llk_params import DestAccumulation, PerfRunType
 from helpers.param_config import input_output_formats, parametrize
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
+    CONFIGURE_REMAP,
     LOOP_FACTOR,
     NUM_FACES,
     NUM_GUARD_TILES,
     PERF_RUN_TYPE,
+    REINIT_PER_ROW,
     TILE_COUNT,
     generate_input_dim,
 )
-from helpers.utils import passed_test
+from helpers.utils import passed_test, result_tensor
+
+pytestmark = blackhole_only
 
 # Warm reset is no longer needed per-test: _llk_pack_fast_tilize_uninit_ now
 # restores all modified config (strides, addr_mods, X counter, MOP, replay buf).
@@ -36,33 +39,63 @@ from helpers.utils import passed_test
 TILE_R = 32
 TILE_C = 32
 
+# Shared with perf_fast_tilize_full.py so the two sweeps stay aligned. The kernel
+# is row-only (rt_dim=1); ct_dim reaches 64, the most its MAX_UNITS_PER_ROW=16
+# four-tile units cover.
+FAST_TILIZE_FORMATS = [
+    *input_output_formats([DataFormat.Float16_b, DataFormat.Float32], same=True),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp8_b),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp4_b),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Bfp8_b),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Bfp4_b),
+]
+FAST_TILIZE_DEST_ACC = [DestAccumulation.No, DestAccumulation.Yes]
+FAST_TILIZE_CT_DIMS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 32, 64]
+
+# Shared with perf_fast_tilize_full.py: init -> one tile row -> uninit inside
+# TILE_LOOP, the cycle pool2d runs per tile row, with the default and the
+# skip-remap math init. ct 5 is the unit_dim 2 + 3 row (chunk state reset by
+# the per-row init).
+FAST_TILIZE_REINIT_PER_ROW_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Float16_b, DataFormat.Float32], same=True),
+    dest_acc=FAST_TILIZE_DEST_ACC,
+    ct_dim=[2, 4, 5, 8],
+    configure_remap=[True, False],
+)
+# Two rows in the functional run, so the second row re-inits after an uninit.
+FAST_TILIZE_REINIT_PER_ROW_LOOP_FACTOR = 2
+
 
 @parametrize(
-    formats=[
-        *input_output_formats([DataFormat.Float16_b], same=True),
-        InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp8_b),
-        InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp4_b),
-        InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
-        InputOutputFormat(DataFormat.Float32, DataFormat.Bfp8_b),
-        InputOutputFormat(DataFormat.Float32, DataFormat.Bfp4_b),
-    ],
-    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
-    dimensions=[
-        (1, 1),
-        (1, 2),
-        (1, 3),
-        (1, 4),
-        (1, 5),
-        (1, 6),
-        (1, 7),
-        (1, 8),
-        (1, 9),
-    ],
+    formats=FAST_TILIZE_FORMATS,
+    dest_acc=FAST_TILIZE_DEST_ACC,
+    dimensions=[(1, ct_dim) for ct_dim in FAST_TILIZE_CT_DIMS],
 )
 def test_fast_tilize_full(formats, dest_acc, dimensions):
-    if get_chip_architecture() != ChipArchitecture.BLACKHOLE:
-        pytest.skip("BH only")
+    _run_fast_tilize_full(formats, dest_acc, dimensions)
 
+
+@parametrize(**FAST_TILIZE_REINIT_PER_ROW_SWEEP)
+def test_fast_tilize_reinit_per_row(formats, dest_acc, ct_dim, configure_remap):
+    _run_fast_tilize_full(
+        formats,
+        dest_acc,
+        (1, ct_dim),
+        reinit_per_row=True,
+        configure_remap=configure_remap,
+        loop_factor=FAST_TILIZE_REINIT_PER_ROW_LOOP_FACTOR,
+    )
+
+
+def _run_fast_tilize_full(
+    formats,
+    dest_acc,
+    dimensions,
+    reinit_per_row=False,
+    configure_remap=True,
+    loop_factor=1,
+):
     input_height_tiles, input_width_tiles = dimensions
     assert input_width_tiles >= 1, "ct_dim must be >= 1"
 
@@ -83,11 +116,15 @@ def test_fast_tilize_full(formats, dest_acc, dimensions):
     configuration = TestConfig(
         "sources/fast_tilize_bh_test.cpp",
         formats,
-        templates=[PERF_RUN_TYPE(PerfRunType.L1_TO_L1)],
+        templates=[
+            LOOP_FACTOR(loop_factor),
+            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
+            REINIT_PER_ROW(reinit_per_row),
+            CONFIGURE_REMAP(configure_remap),
+        ],
         runtimes=[
             generate_input_dim(input_dimensions, input_dimensions),
             TILE_COUNT(tile_count),
-            LOOP_FACTOR(1),
             NUM_FACES(4),
             NUM_GUARD_TILES(0),
         ],
@@ -107,11 +144,7 @@ def test_fast_tilize_full(formats, dest_acc, dimensions):
 
     res_from_L1 = configuration.run().result
 
-    assert len(res_from_L1) == len(
-        golden_tensor
-    ), f"Result length {len(res_from_L1)} != golden length {len(golden_tensor)}"
-
-    res_tensor = torch.tensor(res_from_L1, dtype=format_dict[formats.output_format])
+    res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
     # For Bfp4_b, _bfp_block_aware_compare inside passed_test tilizes its
     # inputs to align BFP blocks, but our golden/result are already tilized.
@@ -172,9 +205,6 @@ def test_fast_tilize_full(formats, dest_acc, dimensions):
     ],
 )
 def test_fast_tilize_large(formats, dest_acc, dimensions):
-    if get_chip_architecture() != ChipArchitecture.BLACKHOLE:
-        pytest.skip("BH only")
-
     input_height_tiles, input_width_tiles = dimensions
     input_dimensions = [input_height_tiles * TILE_R, input_width_tiles * TILE_C]
     tile_count = input_height_tiles * input_width_tiles
@@ -192,11 +222,15 @@ def test_fast_tilize_large(formats, dest_acc, dimensions):
     configuration = TestConfig(
         "sources/fast_tilize_bh_test.cpp",
         formats,
-        templates=[PERF_RUN_TYPE(PerfRunType.L1_TO_L1)],
+        templates=[
+            LOOP_FACTOR(1),
+            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
+            REINIT_PER_ROW(False),
+            CONFIGURE_REMAP(True),
+        ],
         runtimes=[
             generate_input_dim(input_dimensions, input_dimensions),
             TILE_COUNT(tile_count),
-            LOOP_FACTOR(1),
             NUM_FACES(4),
             NUM_GUARD_TILES(0),
         ],
@@ -215,10 +249,7 @@ def test_fast_tilize_large(formats, dest_acc, dimensions):
     )
 
     res_from_L1 = configuration.run().result
-    assert len(res_from_L1) == len(
-        golden_tensor
-    ), f"Result length {len(res_from_L1)} != golden length {len(golden_tensor)}"
-    res_tensor = torch.tensor(res_from_L1, dtype=format_dict[formats.output_format])
+    res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), f"Output doesn't match TilizeGolden for {dimensions}"
@@ -247,9 +278,6 @@ def test_fast_tilize_large(formats, dest_acc, dimensions):
     ],
 )
 def test_fast_tilize_overflow_guard(formats, dest_acc, dimensions):
-    if get_chip_architecture() != ChipArchitecture.BLACKHOLE:
-        pytest.skip("BH only")
-
     input_height_tiles, input_width_tiles = dimensions
     input_dimensions = [input_height_tiles * TILE_R, input_width_tiles * TILE_C]
     tile_count = input_height_tiles * input_width_tiles
@@ -271,11 +299,15 @@ def test_fast_tilize_overflow_guard(formats, dest_acc, dimensions):
     configuration = TestConfig(
         "sources/fast_tilize_bh_test.cpp",
         formats,
-        templates=[PERF_RUN_TYPE(PerfRunType.L1_TO_L1)],
+        templates=[
+            LOOP_FACTOR(1),
+            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
+            REINIT_PER_ROW(False),
+            CONFIGURE_REMAP(True),
+        ],
         runtimes=[
             generate_input_dim(input_dimensions, input_dimensions),
             TILE_COUNT(tile_count),
-            LOOP_FACTOR(1),
             NUM_FACES(4),
             NUM_GUARD_TILES(guard_tiles),
         ],
@@ -303,7 +335,7 @@ def test_fast_tilize_overflow_guard(formats, dest_acc, dimensions):
     #   word[0] = 0x4680 (marker), word[1..4] = corrupted count per guard tile.
     import struct
 
-    from helpers.device_io import read_from_device
+    from ttexalens.tt_exalens_lib import read_from_device
 
     stim = configuration.variant_stimuli
     last_g_addr = (

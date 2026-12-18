@@ -118,7 +118,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // Plain datacopy: puts PACK_NUM_TILES known tiles at the standard 64-row DEST
     // spacing. The packer state -- not the math -- is what this test varies.
     _llk_math_eltwise_unary_datacopy_init_wrapper_<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, false /* is_int_fpu_en */, PackMode::Default>(
-        TILE_NUM_FACES, formats.math);
+        ckernel::DEFAULT_TENSOR_SHAPE, formats.math);
 
     _llk_math_wait_for_dest_available_<DST_SYNC>();
 
@@ -175,7 +175,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_packer_wait_for_math_done_();
 
     // run 0: pack through the block MOP. Output intentionally not asserted.
-    _llk_pack_block_contiguous_<DST_SYNC, is_fp32_dest_acc_en>(0 /* tile_index */, L1_ADDRESS(buffer_run0_scratch), PACK_NUM_TILES);
+    // The sweep packs Float16_b and Float32 only, never BFP.
+    _llk_pack_block_contiguous_<DST_SYNC, is_fp32_dest_acc_en, false /* bfp_output */>(
+        0 /* tile_index */,
+        L1_ADDRESS(buffer_run0_scratch),
+        PACK_NUM_TILES,
+        GET_L1_HEADERLESS_TILE_SIZE(formats.pack_dst) * BLOCK_MOP_NUM_FACES / TILE_NUM_FACES);
 
     // ---- the function under test ----
     if constexpr (!UNINIT_SKIP)

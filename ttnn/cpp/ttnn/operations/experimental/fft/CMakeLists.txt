@@ -26,7 +26,12 @@ set_target_properties(
 # device/*_factory.cpp via canonical paths
 # `ttnn/cpp/ttnn/operations/experimental/fft/device/kernels/...`.
 # See device/kernels/README.md for the full file → backend mapping.
-file(GLOB_RECURSE kernels device/kernels/*)
+file(
+    GLOB_RECURSE kernels
+    device/kernels/*.cpp
+    device/kernels/*.h
+    device/kernels/*.hpp
+)
 
 target_sources(
     ttnn_op_experimental_fft
@@ -43,6 +48,11 @@ target_sources(
         device/fft_device_operation.cpp
         device/single_tile_stockham_factory.cpp
         device/batched_stockham_factory.cpp
+        device/single_pass_large_stockham_factory.cpp
+        device/single_pass_large_r4_factory.cpp
+        device/single_pass_large_rfft_factory.cpp
+        device/single_pass_large_rfft_r4_factory.cpp
+        device/rfft_device_operation.cpp
         device/apply_twiddles_device_operation.cpp
         device/apply_twiddles_factory.cpp
         device/apply_twiddles_xl_device_operation.cpp

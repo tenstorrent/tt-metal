@@ -7,8 +7,9 @@
 #include "ttnn/operations/data_movement/common/common.hpp"  // common_tm_bw_model
 #include "ttnn/tensor/tensor_ops.hpp"
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/tt_align.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 namespace ttnn::prim {
 
@@ -35,7 +36,7 @@ bool can_use_specialized_factory(const CopyParams& operation_attributes, const C
         input_unit_size = input_tensor.memory_config().shard_spec()->shape[1] * input_tensor.element_size();
     }
 
-    const uint32_t input_alignment = input_tensor.buffer()->alignment();
+    const uint32_t input_alignment = input_tensor.mesh_buffer().alignment();
     const uint32_t aligned_input_unit_size = tt::align(input_unit_size, input_alignment);
     constexpr uint32_t num_input_units = 2;
     uint32_t total_cb_size = num_input_units * aligned_input_unit_size;
@@ -78,28 +79,38 @@ void CopyDeviceOperation::validate_on_program_cache_miss(
     using namespace tt::constants;
 
     const Tensor& input_tensor_a = tensor_args.input;
+    const auto is_supported_dtype = [](DataType dtype) {
+        return dtype == DataType::BFLOAT16 or dtype == DataType::BFLOAT8_B or dtype == DataType::FLOAT32 or
+               dtype == DataType::BFLOAT4_B or dtype == DataType::UINT32 or dtype == DataType::INT32 or
+               dtype == DataType::UINT16 or dtype == DataType::UINT8 or dtype == DataType::FP8_E4M3 or
+               tt::tt_metal::is_mx(dtype);
+    };
     TT_FATAL(
-        input_tensor_a.dtype() == DataType::BFLOAT16 or input_tensor_a.dtype() == DataType::BFLOAT8_B or
-            input_tensor_a.dtype() == DataType::FLOAT32 or input_tensor_a.dtype() == DataType::BFLOAT4_B or
-            input_tensor_a.dtype() == DataType::UINT32 or input_tensor_a.dtype() == DataType::INT32 or
-            input_tensor_a.dtype() == DataType::UINT16 or input_tensor_a.dtype() == DataType::UINT8 or
-            input_tensor_a.dtype() == DataType::FP8_E4M3,
-        "ttnn.copy only supports float, bfloat, fp8_e4m3, int32, uint32, uint16 and uint8 inputs but got {}",
+        is_supported_dtype(input_tensor_a.dtype()),
+        "ttnn.copy only supports float, bfloat, fp8_e4m3, MX, int32, uint32, uint16 and uint8 inputs but got {}",
         input_tensor_a.dtype());
     TT_FATAL(
-        operation_attributes.output_dtype == DataType::BFLOAT16 or
-            operation_attributes.output_dtype == DataType::BFLOAT8_B or
-            operation_attributes.output_dtype == DataType::FLOAT32 or
-            operation_attributes.output_dtype == DataType::BFLOAT4_B or
-            operation_attributes.output_dtype == DataType::UINT32 or
-            operation_attributes.output_dtype == DataType::INT32 or
-            operation_attributes.output_dtype == DataType::UINT16 or
-            operation_attributes.output_dtype == DataType::UINT8 or
-            operation_attributes.output_dtype == DataType::FP8_E4M3,
-        "ttnn.copy only supports float, bfloat, fp8_e4m3, int32, uint32, uint16 and uint8 output tensors but got {}",
+        is_supported_dtype(operation_attributes.output_dtype),
+        "ttnn.copy only supports float, bfloat, fp8_e4m3, MX, int32, uint32, uint16 and uint8 outputs but got {}",
+        operation_attributes.output_dtype);
+    // An MX copy of the same dtype moves whole tiles from reader to writer. A change to or from MX would go through
+    // the compute kernel, which has no MX support here.
+    TT_FATAL(
+        input_tensor_a.dtype() == operation_attributes.output_dtype or
+            (not tt::tt_metal::is_mx(input_tensor_a.dtype()) and
+             not tt::tt_metal::is_mx(operation_attributes.output_dtype)),
+        "ttnn.copy cannot change the dtype to or from an MX dtype ({} -> {}); an MX tensor can only be copied into one "
+        "of the same dtype. Use ttnn.typecast to convert it.",
+        input_tensor_a.dtype(),
+        operation_attributes.output_dtype);
+    TT_FATAL(
+        ttnn::operations::data_movement::is_datacopy_safe_dtype_conversion(
+            input_tensor_a.dtype(), operation_attributes.output_dtype),
+        "ttnn.copy: datacopy cannot convert {} -> {} (reinterprets bits); use ttnn.typecast.",
+        input_tensor_a.dtype(),
         operation_attributes.output_dtype);
     TT_FATAL(input_tensor_a.storage_type() == StorageType::DEVICE, "Operands to copy need to be on device!");
-    TT_FATAL(input_tensor_a.buffer() != nullptr, "Operands to copy need to be allocated in buffers on device!");
+    TT_FATAL(input_tensor_a.is_allocated(), "Operands to copy need to be allocated in buffers on device!");
 
     // Determine the actual output dtype based on preallocated output if present
     DataType output_dtype = operation_attributes.output_dtype;
@@ -122,7 +133,7 @@ void CopyDeviceOperation::validate_on_program_cache_miss(
             "spec than the one specified in the passed-in memory config.");
         TT_FATAL(out_tensor.dtype() == operation_attributes.output_dtype, "Mismatched output dtype");
         TT_FATAL(out_tensor.storage_type() == StorageType::DEVICE, "Output tensor needs to be on device!");
-        TT_FATAL(out_tensor.buffer() != nullptr, "Output tensor needs to be allocated in buffers on device!");
+        TT_FATAL(out_tensor.is_allocated(), "Output tensor needs to be allocated in buffers on device!");
         TT_FATAL(
             out_tensor.device() == input_tensor_a.device(),
             "Output tensor needs to be on the same device as the input tensor!");
@@ -167,7 +178,7 @@ CopyDeviceOperation::spec_return_value_t CopyDeviceOperation::compute_output_spe
                                         // padded_shape due to having a different shard_spec.
     return {tt::tt_metal::TensorSpec(
         input_tensor.logical_shape(),
-        tt::tt_metal::TensorLayout::fromPaddedShape(
+        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
             operation_attributes.output_dtype,
             tt::tt_metal::PageConfig(input_tensor.layout()),
             operation_attributes.output_mem_config,

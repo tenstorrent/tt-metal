@@ -4,11 +4,10 @@
 
 """
 Sweep for the generalized Metal 2.0 / DataflowBuffer (DFB) no-broadcast slice of the experimental
-quasar binary ops. The DFB factory (binary_ng_metal_v2_factory.cpp) is a generic port of the
-descriptor factory's SubtileBroadcastType::NONE tiled path; matches_metal_v2_slice routes the whole
-no-broadcast tensor-tensor TILE slice to it — FPU and SFPU, interleaved and sharded, every dtype,
-full lhs/rhs/post activations. On Quasar the native gate goes first and takes the cases it admits,
-unless TTNN_QSR_NATIVE=0, so this sweep runs both factories there.
+quasar binary ops. matches_metal_v2_slice routes the whole no-broadcast tensor-tensor TILE slice to the
+DFB factory (binary_ng_metal_v2_factory.cpp) — FPU and SFPU, interleaved and sharded, every dtype but
+int32 with matching a and b dtypes, full lhs/rhs/post activations. On Quasar the native factory runs every case,
+and a case its gate refuses raises; TTNN_QSR_NATIVE=0 runs the deprecated Metal 2.0 factory instead.
 
 This sweep exercises the capabilities the ResNet residual-add canary (test_binary_ng_resnet_add.py)
 does not: the interleaved/DRAM path (TensorAccessor NoC reads + split_work_to_cores placement +
@@ -24,28 +23,35 @@ Run on Wormhole:
 
 Run on the Quasar simulator (the full bf16 FPU/SFPU matrix incl. lhs/rhs activations runs, plus fp32
 add/sub/mul/div — fp32 add/sub now route the ported SFPU primitives, see _run):
-    TT_METAL_SIMULATOR=<path>/libttsim.so TT_SIMULATOR_LOCALHOST=1 ARCH_NAME=quasar CHIP_ARCH=quasar \
-        TT_METAL_SLOW_DISPATCH_MODE=1 \
+    TT_METAL_SIMULATOR=<path>/libttsim.so TT_SIMULATOR_LOCALHOST=1 TT_METAL_SLOW_DISPATCH_MODE=1 \
         pytest tests/ttnn/nightly/unit_tests/operations/experimental/quasar/test_binary_ng_no_bcast.py
 """
 
 import itertools
 
 import pytest
+import torch
 
 import ttnn
 from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quasar_test_utils import (
     _DIVIDE_NOT_NAN,
+    _OPS,
     _SPECIAL,
-    _on_quasar,
+    _fpu_add_bf16,
+    _matches_none,
     _run,
     _run_special,
     _run_mixed,
-    _act,
     _height_sharded_config,
     _block_sharded_config,
     _width_sharded_config,
 )
+from tt_py_test_utils_common.utility_functions import is_quasar
+
+# Every test in this module takes the function-scoped `device` fixture without
+# parametrizing device_params, so the device is opened once per module rather than
+# once per test.
+pytestmark = pytest.mark.use_module_device
 
 # Interleaved tensor: 32x40 tiles (1280 tiles) so split_work_to_cores spreads many tiles per core on
 # both an 8x8 (Wormhole) and an 8x4 (Quasar sim) worker grid -- ~20 tiles/core on 8x8, ~40/core on 8x4,
@@ -268,7 +274,7 @@ def test_no_bcast_activation_supported(device, act, position, layout):
 # Special values: every pair of 1.5, -2, +0, -0, +inf, -inf and NaN, as production's test_div_fp32 checks them, so inf
 # and NaN must sit where torch puts them. Quasar only: Wormhole's bf16 has no NaN (a NaN operand comes out as inf or a
 # finite number), and its fp32 divide gives NaN for the pairs that Quasar's does not.
-_SPECIAL_SKIP = pytest.mark.skipif(not _on_quasar(), reason="Quasar's special values; Wormhole's bf16 has no NaN")
+_SPECIAL_SKIP = pytest.mark.skipif(not is_quasar(), reason="Quasar's special values; Wormhole's bf16 has no NaN")
 
 
 @_SPECIAL_SKIP
@@ -303,6 +309,24 @@ def test_no_bcast_sfpu_divide(device, dtype_tt, layout):
         mem_config = _height_sharded_config(_HEIGHT_SHARD, _HEIGHT_GRID)
         shape = _HEIGHT_SHAPE
     _run(device, "divide", mem_config, dtype_tt, shape, pcc=0.99)
+
+
+@pytest.mark.parametrize("layout", ["interleaved", "height"])
+def test_no_bcast_sfpu_rsub_fp32(device, layout):
+    # fp32 rsub routes the SFPU compute kernel (rsub_binary_tile, b - a), on interleaved and sharded. Exact: the
+    # golden is torch's fp32 b - a on the device's operands, with a 0 ULP bound.
+    if layout == "interleaved":
+        mem_config = ttnn.DRAM_MEMORY_CONFIG
+        shape = _INTERLEAVED_SHAPE
+    else:
+        # Shard over the device's whole compute grid rather than a fixed one: a small emulator grid (two L1 banks
+        # on emu-quasar 2x3_DISPATCH) has no bank on the cores a fixed four-core column would ask for.
+        grid = device.compute_with_storage_grid_size()
+        num_cores = grid.x * grid.y
+        core_grid = ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (grid.x - 1, grid.y - 1))})
+        mem_config = _height_sharded_config(_HEIGHT_SHARD, core_grid)
+        shape = (num_cores * _HEIGHT_SHARD[0], _HEIGHT_SHARD[1])
+    _run(device, "rsub", mem_config, ttnn.float32, shape)
 
 
 # (a_mem, b_mem, out_mem) permutations beyond the uniform III / SSS already covered by
@@ -402,9 +426,8 @@ _GENERALITY_CASES = [
 def test_no_bcast_mixed_strategy_and_grid(device, op_name, a_mem, b_mem, out_mem):
     # Prove the factory has NO restriction on the non-borrowed operands: different shard STRATEGIES per
     # operand (Height/Width/Block) and DIFFERENT core grids per operand both route through the NoC
-    # (TensorAccessor) path. bf16 add => FPU compute kernel; bf16 multiply => SFPU kernel. On Quasar this
-    # passing is itself proof of v2 routing (the descriptor path cannot run on Quasar); on Wormhole the
-    # descriptor path would also pass, so there it checks numerical correctness rather than v2 selection.
+    # (TensorAccessor) path. bf16 add => FPU compute kernel; bf16 multiply => SFPU kernel. Passing is itself
+    # proof of DFB routing, because an op outside the factories' slices throws.
     pcc = 0.99 if op_name == "multiply" else None
     _run_mixed(device, op_name, a_mem, b_mem, out_mem, ttnn.bfloat16, pcc=pcc)
 
@@ -441,3 +464,151 @@ def test_no_bcast_mixed_interleaved_out(device, op_name, a_mem, b_mem, out_mem, 
     # count grows. bf16 add => FPU compute kernel; bf16 multiply => SFPU kernel. Grids fit the Quasar 8x4.
     pcc = 0.99 if op_name == "multiply" else None
     _run_mixed(device, op_name, a_mem, b_mem, out_mem, ttnn.bfloat16, shape=shape, pcc=pcc)
+
+
+def test_no_bcast_op_outside_the_slices_is_refused(device, expect_error):
+    # A float32 and bfloat16 pair outside add, subtract, multiply, divide, maximum and minimum is outside the
+    # Quasar-native and the Metal 2.0 slice on every arch, so the op throws.
+    a = ttnn.from_torch(torch.randn(32, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    b = ttnn.from_torch(torch.randn(32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "is not supported for"):
+        ttnn.experimental.quasar.rsub(a, b)
+
+
+@pytest.mark.skipif(is_quasar(), reason="Quasar has no UInt32 data format")
+@pytest.mark.parametrize(
+    "op_type, scalar", [(ttnn.UnaryOpType.MUL_UNARY_SFPU, 2.5), (ttnn.UnaryOpType.ADD_UNARY_SFPU, 3.0)]
+)
+def test_no_bcast_post_activations_after_typecast_use_cast_dtype(device, op_type, scalar):
+    # Between TYPECAST(UINT32 -> FLOAT32) and TYPECAST(FLOAT32 -> UINT32) DST holds fp32, so the scalar op must take
+    # its float kernel: the uint32 kernel would misread the fp32 bits, and its scalar check rejects 2.5. The inputs are
+    # even, so (a + b) * 2.5 is an integer and the cast back is exact.
+    torch.manual_seed(0)
+    a = torch.randint(0, 500, (64, 128), dtype=torch.int64) * 2
+    b = torch.randint(0, 500, (64, 128), dtype=torch.int64) * 2
+    a_tt = ttnn.from_torch(a.to(torch.uint32), dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=device)
+    b_tt = ttnn.from_torch(b.to(torch.uint32), dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=device)
+    activations = [
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.UINT32.value, ttnn.DataType.FLOAT32.value),
+        ttnn.UnaryWithParam(op_type, scalar),
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.FLOAT32.value, ttnn.DataType.UINT32.value),
+    ]
+
+    out = ttnn.experimental.quasar.add(a_tt, b_tt, activations=activations)
+
+    expected = (a + b) * 5 // 2 if op_type == ttnn.UnaryOpType.MUL_UNARY_SFPU else a + b + 3
+    assert out.dtype == ttnn.uint32
+    assert torch.equal(ttnn.to_torch(out, dtype=torch.uint32).to(torch.int64), expected)
+
+
+# Row-major operands go through tilize, the TILE op and untilize: the device op takes TILE operands only. These run on
+# Quasar only: on Wormhole and Blackhole this op runs the Metal 2.0 factory, and _rm_oracle models Quasar's FPU
+# rounding.
+_QUASAR_ONLY = pytest.mark.skipif(not is_quasar(), reason="Quasar only")
+
+# name -> (op, a's shape, b's shape or a Python scalar, dtype, memory config). The widths 2 and 100 are not multiples
+# of 32, so the result must drop the tile padding; (64, 128) is whole tiles. (1, 1, 2) broadcasts b's row.
+_RM_CASES = {
+    "add-fp32-vad": ("add", (1, 300, 2), (1, 300, 2), ttnn.float32, ttnn.DRAM_MEMORY_CONFIG),
+    "add-bf16-l1": ("add", (2, 64, 100), (2, 64, 100), ttnn.bfloat16, ttnn.L1_MEMORY_CONFIG),
+    "multiply-fp32-whole-tiles": ("multiply", (64, 128), (64, 128), ttnn.float32, ttnn.DRAM_MEMORY_CONFIG),
+    "add-bf16-row-broadcast": ("add", (1, 300, 2), (1, 1, 2), ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG),
+    "multiply-scalar-fp32-vad": ("multiply", (1, 300, 2), 2.0, ttnn.float32, ttnn.DRAM_MEMORY_CONFIG),
+    "add-scalar-bf16-l1": ("add", (2, 64, 100), 0.5, ttnn.bfloat16, ttnn.L1_MEMORY_CONFIG),
+}
+
+
+def _rm_oracle(op, dtype, a, b):
+    """The kernel's result on the device operands: fp32 add and multiply run on the SFPU and are exact; the bf16 add
+    runs on the FPU, which rounds twice."""
+    if dtype == ttnn.bfloat16:
+        assert op == "add", f"no bf16 model for {op}"
+        return _fpu_add_bf16(a, b)
+    return _OPS[op][1](a, b)
+
+
+@_QUASAR_ONLY
+@pytest.mark.parametrize("name", list(_RM_CASES))
+def test_row_major_runs_through_the_tile_path(device, name):
+    op, a_shape, b, dtype, mem = _RM_CASES[name]
+    torch.manual_seed(0)
+    cfg = dict(dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=mem)
+    ta = ttnn.from_torch(torch.randn(a_shape), **cfg)
+    tb = ttnn.from_torch(torch.randn(b), **cfg) if isinstance(b, tuple) else b
+    out = _OPS[op][0]()(ta, tb)
+
+    assert out.layout == ttnn.ROW_MAJOR_LAYOUT, f"output layout {out.layout}"
+    assert out.dtype == dtype, f"output dtype {out.dtype}"
+    a_dev = ttnn.to_torch(ta).float()
+    b_dev = ttnn.to_torch(tb).float() if isinstance(b, tuple) else torch.full_like(a_dev, b)
+    golden = _rm_oracle(op, dtype, a_dev, b_dev)
+    got = ttnn.to_torch(out)
+    assert tuple(got.shape) == tuple(golden.shape), f"output shape {tuple(got.shape)}, expected {tuple(golden.shape)}"
+    wrong = _matches_none(got, [golden.to(got.dtype)], 0)
+    assert not wrong.any(), f"{int(wrong.sum())} of {wrong.numel()} elements differ from the oracle"
+
+
+@_QUASAR_ONLY
+def test_row_major_with_an_output_tensor_is_refused(device, expect_error):
+    # Control: the same row-major add with no output tensor runs.
+    rm = dict(dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    a = ttnn.from_torch(torch.randn(1, 300, 2), **rm)
+    b = ttnn.from_torch(torch.randn(1, 300, 2), **rm)
+    control = ttnn.experimental.quasar.add(a, b)
+    assert control.layout == ttnn.ROW_MAJOR_LAYOUT, f"the control add returned layout {control.layout}, not row-major"
+    out = ttnn.from_torch(torch.zeros(1, 300, 2), **rm)
+    with expect_error(RuntimeError, "Optional output tensor with Row Major input"):
+        ttnn.experimental.quasar.add(a, b, output_tensor=out)
+
+
+# MX and block-float tensors exist in TILE layout only. Two row-major operands give a row-major result (a scalar b
+# counts as row-major), so such an output dtype is refused, not returned as bfloat16. With one TILE operand the result
+# is TILE, so an MX dtype runs (Quasar has no block-float kernel path, so that control runs for MX only).
+_TILE_ONLY_DTYPES = {
+    "mxint8": ttnn.mxint8,
+    "mxfp8_e4m3": ttnn.mxfp8_e4m3,
+    "mxfp4": ttnn.mxfp4,
+    "bfloat8_b": ttnn.bfloat8_b,
+    "bfloat4_b": ttnn.bfloat4_b,
+}
+_MX_DTYPE_NAMES = ("mxint8", "mxfp8_e4m3", "mxfp4")
+
+
+@_QUASAR_ONLY
+@pytest.mark.parametrize("b_kind", ["tensor", "scalar"])
+@pytest.mark.parametrize("dtype_name", list(_TILE_ONLY_DTYPES))
+def test_row_major_with_a_tile_only_dtype_is_refused(device, expect_error, dtype_name, b_kind):
+    dtype = _TILE_ONLY_DTYPES[dtype_name]
+    place = dict(dtype=ttnn.bfloat16, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    ta, tb = torch.randn(1, 64, 64), torch.randn(1, 64, 64)
+    a = ttnn.from_torch(ta, layout=ttnn.ROW_MAJOR_LAYOUT, **place)
+    b = ttnn.from_torch(tb, layout=ttnn.ROW_MAJOR_LAYOUT, **place) if b_kind == "tensor" else 2.0
+    # Control: the same add into bfloat16 runs and returns a row-major result.
+    control = ttnn.experimental.quasar.add(a, b, dtype=ttnn.bfloat16)
+    assert control.layout == ttnn.ROW_MAJOR_LAYOUT, f"the control add returned layout {control.layout}, not row-major"
+    if dtype_name in _MX_DTYPE_NAMES:
+        # Control: with one TILE operand (b, or a beside a scalar b) the result is TILE and keeps the MX dtype.
+        if b_kind == "tensor":
+            mixed = ttnn.experimental.quasar.add(a, ttnn.from_torch(tb, layout=ttnn.TILE_LAYOUT, **place), dtype=dtype)
+        else:
+            mixed = ttnn.experimental.quasar.add(ttnn.from_torch(ta, layout=ttnn.TILE_LAYOUT, **place), b, dtype=dtype)
+        assert (mixed.layout, mixed.dtype) == (
+            ttnn.TILE_LAYOUT,
+            dtype,
+        ), f"one TILE operand gave {mixed.layout} {mixed.dtype}, not TILE {dtype}"
+    with expect_error(RuntimeError, "a row-major output cannot have the dtype"):
+        ttnn.experimental.quasar.add(a, b, dtype=dtype)
+
+
+@_QUASAR_ONLY
+def test_row_major_tall_result_on_a_sub_core_grid_is_refused(device, expect_error):
+    # The untilize takes a sub-core grid only for a result one tile row high, as production's does. A tile-aligned
+    # row-major result 32 tile rows high on a grid is refused, as in production; without the grid it runs.
+    rm = dict(dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    a = ttnn.from_torch(torch.randn(32 * 32, 4 * 32), **rm)
+    b = ttnn.from_torch(torch.randn(32 * 32, 4 * 32), **rm)
+    control = ttnn.experimental.quasar.add(a, b)
+    assert control.layout == ttnn.ROW_MAJOR_LAYOUT, f"the control add returned layout {control.layout}, not row-major"
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 3))})
+    with expect_error(RuntimeError, "sub_core_grids untilize only supports tensors with a single tile-row height"):
+        ttnn.experimental.quasar.add(a, b, sub_core_grids=grid)

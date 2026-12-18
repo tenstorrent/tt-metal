@@ -14,11 +14,12 @@
 #include <string>
 
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include "ttnn/tensor/tensor_utils.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -118,6 +119,11 @@ ProgramDescriptor build_ring_distributed_sdpa_program_descriptor(
             ? (program_config->exp_approx_mode.has_value() ? program_config->exp_approx_mode.value() : true)
             : true;
 
+    TT_FATAL(
+        grid_size.x > 0 && grid_size.y > 0,
+        "compute_with_storage_grid_size must be non-zero, got ({}, {})",
+        grid_size.x,
+        grid_size.y);
     auto core_grid = CoreRangeSet(CoreRange({0, 0}, {grid_size.x - 1, grid_size.y - 1}));
     uint32_t num_cores = grid_size.x * grid_size.y;
 
@@ -153,7 +159,7 @@ ProgramDescriptor build_ring_distributed_sdpa_program_descriptor(
         const auto& page_table_tensor = page_table.value();
         block_size = k_shape[2];  // K's sequence dimension represents block size
         block_size_t = block_size / TILE_HEIGHT;
-        page_table_stick_size = page_table_tensor.buffer()->aligned_page_size();
+        page_table_stick_size = page_table_tensor.mesh_buffer().aligned_page_size();
         TT_FATAL(
             page_table_stick_size % 32 == 0,
             "page table page size in bytes must be a multiple of 32 due to address alignment");
@@ -302,12 +308,11 @@ ProgramDescriptor build_ring_distributed_sdpa_program_descriptor(
         0,                                            // arg 38: K/V retention, off on ring
     };
 
-    TensorAccessorArgs(input_tensor_q.buffer()).append_to(reader_compile_time_args);
-    TensorAccessorArgs(input_tensor_k.buffer()).append_to(reader_compile_time_args);
-    TensorAccessorArgs(input_tensor_v.buffer()).append_to(reader_compile_time_args);
+    TensorAccessorArgs(input_tensor_q.mesh_tensor()).append_to(reader_compile_time_args);
+    TensorAccessorArgs(input_tensor_k.mesh_tensor()).append_to(reader_compile_time_args);
+    TensorAccessorArgs(input_tensor_v.mesh_tensor()).append_to(reader_compile_time_args);
     TensorAccessorArgs().append_to(reader_compile_time_args);  // mask tensor (not used in ring)
-    TensorAccessorArgs(page_table.has_value() ? page_table->buffer() : nullptr)
-        .append_to(reader_compile_time_args);                  // page table
+    TensorAccessorArgs(ttnn::as_optional_mesh_tensor(page_table)).append_to(reader_compile_time_args);  // page table
     TensorAccessorArgs().append_to(reader_compile_time_args);  // attention sink (not used in ring)
     TensorAccessorArgs().append_to(reader_compile_time_args);  // chunk_start_idx_tensor (ring has no flexible chunked)
     TensorAccessorArgs().append_to(reader_compile_time_args);  // cu_window_seqlens (ring is never windowed)
@@ -349,7 +354,7 @@ ProgramDescriptor build_ring_distributed_sdpa_program_descriptor(
     };
     // out accessor, then the cu_window and Q-offset accessors chained right after it (mirrors the regular
     // factory so the writer's accessor offset chain stays intact). Ring is never windowed → placeholders.
-    TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_time_args);
+    TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_compile_time_args);
     TensorAccessorArgs().append_to(writer_compile_time_args);
     TensorAccessorArgs().append_to(writer_compile_time_args);
 
@@ -481,7 +486,7 @@ ProgramDescriptor build_ring_distributed_sdpa_program_descriptor(
         writer_compile_time_args.end(), writer_cb_compile_time_args.begin(), writer_cb_compile_time_args.end());
     compute_compile_time_args.insert(
         compute_compile_time_args.end(), compute_cb_compile_time_args.begin(), compute_cb_compile_time_args.end());
-    TensorAccessorArgs(output_tensor.buffer()).append_to(compute_compile_time_args);
+    TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(compute_compile_time_args);
 
     // ---- Kernels ----
 

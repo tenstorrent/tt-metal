@@ -105,11 +105,10 @@ class MTPSplitChipLookahead:
             next_rows = tile_at(window_len)
         else:
             own_head = tile_at(0)
-            all_heads = self.all_gather_sp(own_head)
+            all_heads = self.all_gather_sp(own_head)  # (borrowed)
             ttnn.deallocate(own_head)
             first = tile * self.next_chip
             next_rows = ttnn.slice(all_heads, [0, 0, first, 0], [s[0], s[1], first + tile, s[3]])
-            ttnn.deallocate(all_heads)
         own_rows = tile_at(self.split_row)
         from_next = ttnn.multiply(next_rows, self.split_chip_mask)
         from_own = ttnn.multiply(own_rows, self.other_chips_mask)
@@ -227,10 +226,9 @@ class MTPUnionEmbedding:
         head = ttnn.slice(union, [0, 0, 0, 0], [s[0], s[1], tile, s[3]])
         if temp:
             ttnn.deallocate(union)
-        heads = all_gather_sp(head)
+        heads = all_gather_sp(head)  # (borrowed)
         ttnn.deallocate(head)
         next_head = ttnn.matmul(geometry.next_select, heads, compute_kernel_config=compute_kernel_config)
-        ttnn.deallocate(heads)
         from_tail = ttnn.multiply(tail, geometry.take_tail)
         from_next = ttnn.multiply(next_head, geometry.take_next)
         ttnn.deallocate(tail)
@@ -408,7 +406,6 @@ class MTPDeviceEmbedSource:
             self._next_level += 1
             if k == self.provided_levels:
                 self.union.clear_rows(self.generation.keep_mask)
-            gathered = self.generation.embed_fn(prev_normed)
-            self.union.add_patch(self.generation.selects[k], gathered)
-            ttnn.deallocate(gathered)
+            # (borrowed with SP)
+            self.union.add_patch(self.generation.selects[k], self.generation.embed_fn(prev_normed))
         return self.union.window(k + 1)
