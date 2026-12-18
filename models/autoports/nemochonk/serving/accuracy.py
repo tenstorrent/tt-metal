@@ -131,6 +131,7 @@ def main():
     p.add_argument(
         "--carry-dir", type=Path, help="Optional GDP diagnostics from reference/carry.py on one teacher prompt"
     )
+    p.add_argument("--concurrent", type=Path, help="Replay all teachers simultaneously against this solo log directory")
     p.add_argument("--capacity", type=int, default=16)
     p.add_argument("--context", type=int, default=33792)
     p.add_argument("--limit", type=int, default=512)
@@ -147,6 +148,8 @@ def main():
         p.error("Use --session for trajectory, comparison and snapshot options")
     if a.carry_dir is not None and (a.session or len(a.directories) != 1):
         p.error("--carry-dir needs a single teacher prompt without --session")
+    if a.concurrent and (a.session or a.carry_dir):
+        p.error("Concurrent replay uses ordinary cold teacher windows")
     if a.limit < 1 or a.chunk < 1:
         p.error("Use positive chunk and score lengths")
     if any(n not in (128, 256, 512, 1024, 2048, 4096) for n in a.sizes):
@@ -190,6 +193,11 @@ def main():
     try:
         model = initialize(mesh, a.capacity, a.context, a.cache, pool=pool)
         try:
+            if a.concurrent:
+                from .concurrent import replay
+
+                replay(model, a.directories, a.concurrent, a.chunk)
+                return
             if a.session:
                 import vllm_tt_plugin
 

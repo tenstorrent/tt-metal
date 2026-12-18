@@ -1,4 +1,4 @@
-Current item: Check simultaneous short and long teacher rows across slots | Started 2026-12-18T12:45:36Z | Next: Probe phase-tagged histogram delivery and audit SWE output | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Audit the two SWE short task trajectories and patches | Started 2026-12-18T12:47:04Z | Next: Verify solver results and inspect TTFT accounting | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -751,3 +751,5 @@ SWE replay estimate 0.17 h. CPU measurements from two tasks repeated with indepe
 12:44 UTC. Estimate 0.11 h for asymmetric expert traffic. Six 104448-byte reads per bank and round take ≥9.79 µs DRAM. At a 32-byte 1.35 GHz port the six transfers in one direction would take 14.51 µs if serialized. Actual T2048 ≈15.86 µs/round (1797585927). Moving a W1 and W2 together slowed this by at least 1.38 µs. Test moving one W1 or W2 stream instead, avoiding a full lane switch and splitting the busiest link up to 12.09 µs for five readers. Also rotate this load by bank to avoid concentrating it on one lane. Target 0.20–0.40 ms over 284 rounds. The directional link value is a hypothesis, not the reported floor.
 
 12:45 UTC. Estimate 0.19 h. Existing teacher recordings use single-request decode after capturing all buckets at 16 slots. Compare the actual 16-row decode trace to its one-row counterpart across all 262144 scores for four teacher windows, with heterogeneous prompt lengths, pages and slots. Every fixed text replays with the same chunk boundaries. Separate opt-in B1 tagged histogram trial 0.15 h. Avoid waiting for all 24 writes and 24 increments per round by publishing a phase in the high count bits. Prior histogram stage 16.9 µs at 32768. Aim to hide 3–6 µs, requiring exact sets even for all ties.
+
+12:47 UTC. Four independent host tests passed on page allocation and permutation coverage. Queue simultaneous teacher comparison to 1797596661 at 2048, 16 slots, 73728 context and 589312 requested KV. Score four eligible windows across physical slot moves at phases 31, 0 and 1 of every page. Diagnostic path samples no tokens. Estimate 0.17 h for the SWE short audit including verifier and served measurements.
