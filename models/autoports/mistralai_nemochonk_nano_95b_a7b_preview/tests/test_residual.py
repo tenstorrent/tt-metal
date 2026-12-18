@@ -138,6 +138,17 @@ def main():
                 print(f"TUNE per_bank {pb} chunk {ch} nbuf {nbuf} read noc {noc} abl {abl} wlag {kk.wlag} ({len(kk.cores)} cores): " + "; ".join(line), flush=True)
             return
         K = kernels(mesh)
+        from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.residual import DECODE_RESERVED, L1_TOP
+        lim = L1_TOP - DECODE_RESERVED
+        for nr in (0, 1, 2):
+            for wr in (False, True):
+                for uf in ((False, True) if wr else (False,)):
+                    if nr == 0 and not wr:
+                        continue
+                    end = K.cb_end(nr, wr, uf)
+                    check(f"L1 nr={nr} write={int(wr)} u_fp32={int(uf)}", end <= lim,
+                          f"static CBs end at {end} B ({end / 1024:.0f} KB), limit L1_top - 320 KB = {lim} B "
+                          f"(margin {(lim - end) / 1024:.0f} KB)")
         print(f"kernels: {len(K.cores)} cores, {K.NG} groups x {K.G} banks, {K.ncol} column tiles per core, "
               f"chunk {K.B} x {K.nbuf}", flush=True)
         cases = {

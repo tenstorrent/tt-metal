@@ -27,6 +27,11 @@ D = ckpt.D
 WT = D // 32
 FP, BF = ttnn.float32, ttnn.bfloat16
 TB = {FP: 4096, BF: 2048}
+# L1 contract (doc/DESIGN.md): prefill programs keep their static CBs below L1_top - 320 KB on every core (the decode
+# step's resident buffers live above, same process in serving). Blackhole Tensix L1 = 1536 KB (blackhole_140_arch.yaml
+# worker_l1_size); static CBs are placed from the allocator's L1 base upwards.
+L1_TOP = 1536 * 1024
+DECODE_RESERVED = 320 * 1024
 CB_X, CB_U, CB_XO, CB_A, CB_SQ, CB_TMP, CB_PART, CB_LAND, CB_RS, CB_G, CB_H = range(11)
 
 
@@ -93,6 +98,14 @@ class ResidualKernels:
         self.cores = [self.slots[k][m] for m in range(per_bank) for k in range(self.G)]
         self.noc = {(c.x, c.y): mesh.worker_core_from_logical_core(c) for c in self.cores}
         self._desc = {}
+
+    def cb_end(self, nr: int, write: bool, ufp32: bool = False) -> int:
+        """End address (exclusive) of the program's static CBs on every core: allocator L1 base + their sizes."""
+        if (nr, write, ufp32) not in self._desc:
+            self._desc[(nr, write, ufp32)] = self._build(nr, write, ufp32)
+        cbs = self._desc[(nr, write, ufp32)][1]
+        base = ttnn._ttnn.device.GetAllocatorBaseAddress(self.mesh, ttnn.BufferType.L1)
+        return base + sum(-(-c.total_size // 32) * 32 for c in cbs)
 
     # ------------------------------------------------------------------ program descriptors
     def _build(self, nr: int, write: bool, ufp32: bool):
@@ -183,6 +196,10 @@ class ResidualKernels:
         key = (nr, u is not None, ufp32)
         if key not in self._desc:
             self._desc[key] = self._build(*key)
+            end = self.cb_end(*key)
+            assert end <= L1_TOP - DECODE_RESERVED, (
+                f"residual program {key}: static CBs end at {end} B > L1_top - 320 KB = {L1_TOP - DECODE_RESERVED} B "
+                "(L1 contract, doc/DESIGN.md)")
         (krs, kws, kc), cbs, sems = self._desc[key]
         outs = [ttnn.allocate_tensor_on_device(x0.shape, BF, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
                 for _ in range(nr)]
