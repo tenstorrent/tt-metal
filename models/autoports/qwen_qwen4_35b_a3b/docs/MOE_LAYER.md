@@ -293,8 +293,23 @@ between busy cores. Only r=0 (free ~17 us early) could take a share, which is th
 | Unit B=32 end, LI=23 | 528.1 us | 523.5 us |
 | Unit B=1 end, LI=0 | 95.1 us | 99.4 us (B=1 does not need it) |
 
-That is over the 2% budget, so it stays off. Cheaper fixed orders, not built:
-- A per-layer static e -> core map balanced on measured expert popularity (acc_text routes). This removes most of the random class imbalance.
-- STATIC only for the B > 1 programs.
+That is over the 2% budget, so it stays off.
 
-(LI=23's PASS/FAIL is FAIL with both settings: a pre-existing golden/tie criterion at that layer, unrelated to this.)
+**Balanced map (job 11, `MOE_RT_MAP=bal`, default when STATIC=1; `mod` gives e % R).**
+- moe_layer.py `rt_map(li, R)` builds the map per layer from the acc_text fp32 routes. It leaves out the 32 positions that time_decoder ROUTES=text times.
+- Each expert gets the weight w_e = 1 - (1 - p_e)^32. Experts go largest first onto the least-loaded core, and core 0 starts with the shared expert.
+- The map is packed 2 bits per expert into 16 common args (A_RMAP = 199). The kernel's `union_list_static` takes it as `core_of(e)`.
+- Offline, the summed max items per core over the 40 layers is +9.5% over the batch-dependent list with e % R, and +7.0% with the balanced map.
+- Device results (logs/job11b.log):
+
+| measurement | STATIC=0 | STATIC=1, bal |
+|---|---|---|
+| Whole model B=32 ROUTES=text, traced step (two runs each) | 45.569 / 45.568 ms | 46.431 / 46.428 ms (+0.86 ms, +1.9%) |
+| Whole model B=32, random tokens (not text routes) | 40.182 ms | 41.277 ms (+1.10 ms, +2.7%) |
+| BATCHDEP LI=8 and LI=0 (rows 16.. replaced / row 5 alone) | | 0/32 and 0/2 rows differ |
+
+The balanced map saves only 0.15 ms of the 1.01 ms. Most of the cost is not class imbalance: a balanced list is already +7% items on the busiest core, since with U around 125 experts the random variance stays. The 1% target is not met.
+
+(LI=23 FAIL baseline: the same numbers at 9ed65ee9e1a. One non-tie golden routing mismatch (TIE 3e-3), so hyper delta pcc is 0.99508 against the 0.999 bound. Not new.)
+
+(LI=23 is FAIL with both settings, see above.)
