@@ -245,7 +245,7 @@ def run_full(mesh, gold, split):
     return res
 
 
-def run_long(mesh, gold, layers):
+def run_long(mesh, gold, layers, cuts=(1000, 2100)):
     """QSA layers teacher-forced on a prompt that reaches the sparse positions (>= 2051)."""
     dump = gold["dump"]
     toks = gold["tokens"].tolist()
@@ -255,7 +255,8 @@ def run_long(mesh, gold, layers):
         if W.layers[li].kind != "qsa":
             continue
         for mode in ("oneshot", "chunked"):
-            spans = [(0, len(toks))] if mode == "oneshot" else [(0, 1000), (1000, 2100), (2100, len(toks))]
+            b = [0, *cuts, len(toks)]
+            spans = [(0, len(toks))] if mode == "oneshot" else list(zip(b[:-1], b[1:]))
             slot = 0 if mode == "oneshot" else 1
             outs = []
             for s0, s1 in spans:
@@ -288,6 +289,7 @@ def main():
     ap.add_argument("--layers", default="0-39")
     ap.add_argument("--golden", default=None)
     ap.add_argument("--split", type=int, default=77)
+    ap.add_argument("--cuts", default="1000,2100", help="long mode: chunk boundaries of the chunked run")
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
     gname = a.golden or ("long2304" if a.mode == "long" else "short")
@@ -299,7 +301,7 @@ def main():
         elif a.mode == "full":
             res = run_full(mesh, gold, a.split)
         else:
-            res = run_long(mesh, gold, parse(a.layers))
+            res = run_long(mesh, gold, parse(a.layers), tuple(int(x) for x in a.cuts.split(",")))
     finally:
         ttnn.close_mesh_device(mesh)
     if a.out:
