@@ -27,6 +27,8 @@ class DSA:
     in_width = 2304
     out_k = 32
     sharing = "auto"
+    own_queries = False
+    compact = False
 
     def __init__(self, mesh, w):
         self.mesh = mesh
@@ -75,7 +77,10 @@ class DSA:
                     sharing = (4, 1)
         if sharing is not None:
             queries, shards = sharing
-            options = dict(fabric=True, queries=queries, shards=shards)
+            owned = self.own_queries and rows in (128, 256, 512)
+            if owned and shards > queries:
+                queries, shards = 2, 2
+            options = dict(fabric=True, queries=queries, shards=shards, own_queries=owned, compact=self.compact)
         return bind(
             self.mesh,
             projected,

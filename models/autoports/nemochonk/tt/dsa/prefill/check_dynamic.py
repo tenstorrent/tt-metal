@@ -20,7 +20,7 @@ from .check_pair import ranks
 from .stage import allocate
 
 
-def check(mesh, ckpt, gold, layer, capacity, table_width, prefix, sharing, compressed):
+def check(mesh, ckpt, gold, layer, capacity, table_width, prefix, sharing, compressed, own_queries, compact):
     assert 32 <= capacity <= 2048 and table_width >= 16
     rt = Runtime(mesh, sampler=False)
     exchange = Exchange(mesh).reserve(capacity)
@@ -28,6 +28,8 @@ def check(mesh, ckpt, gold, layer, capacity, table_width, prefix, sharing, compr
     pair = ProjectionPair(decode)
 
     pair.stage.sharing = sharing
+    pair.stage.own_queries = own_queries
+    pair.stage.compact = compact
     residual = allocate(mesh, capacity * 3, 3072)
     out = allocate(mesh, capacity * 3, 3072)
     meta = rt.zeros(1, 32)
@@ -163,6 +165,8 @@ def main():
     flags.add_argument("--share", type=int, nargs=2, metavar=("QUERIES", "SHARDS"))
     flags.add_argument("--local", action="store_true")
     p.add_argument("--compressed", action="store_true")
+    p.add_argument("--own-queries", action="store_true")
+    p.add_argument("--compact", action="store_true")
     a = p.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(71)
@@ -182,6 +186,8 @@ def main():
                 a.prefix,
                 None if a.local else (a.share or "auto"),
                 a.compressed,
+                a.own_queries,
+                a.compact,
             )
     finally:
         ttnn.close_mesh_device(mesh)

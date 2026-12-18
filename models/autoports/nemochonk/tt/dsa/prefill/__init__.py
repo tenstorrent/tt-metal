@@ -51,7 +51,7 @@ def bind(
     assert shards in (1, 2, 4, 8) and shards <= 2 * queries
     if shards > 1:
         assert fabric
-    else:
+    elif not own_queries:
         queries = min(queries, 2 if tokens < 440 or (fabric and pt_bytes > 65536) else 4)
     ranks = 4 if fabric else 1
     group_size = ranks * queries // shards

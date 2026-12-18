@@ -35,6 +35,7 @@ def run(
     compact,
     own_queries,
     ties,
+    check_baseline,
 ):
     q, kv, iq, ik, mix = data
     if ties:
@@ -104,8 +105,8 @@ def run(
     )
     op()
 
-    def read():
-        y = torch.cat([ttnn.to_torch(t).float().reshape(capacity, 4, 256) for t in ttnn.get_device_tensors(out)], 1)
+    def read(tensor=out):
+        y = torch.cat([ttnn.to_torch(t).float().reshape(capacity, 4, 256) for t in ttnn.get_device_tensors(tensor)], 1)
         assert torch.count_nonzero(y[tokens:]) == 0
         return y[:tokens]
 
@@ -175,6 +176,27 @@ def run(
         dt = (time.perf_counter() - before) / repeats
         print(f"prefill DSA {dt*1e3:.4f} ms, {dt*1e6/tokens:.4f} us/token with index readback enabled")
         torch.testing.assert_close(read(), got, rtol=0, atol=0)
+    if check_baseline:
+        control = upload(torch.full((capacity, 1024), torch.nan, dtype=torch.bfloat16))
+        control_ids = upload(torch.full((capacity, 2048), -1, dtype=torch.int32))
+        baseline = bind(
+            mesh,
+            inputs,
+            control,
+            *state,
+            block,
+            selected=control_ids,
+            worker_limit=workers,
+            queries=queries,
+            fabric=fabric,
+            shards=shards,
+            metadata=state[0] if pad_to else None,
+        )
+        baseline()
+        torch.testing.assert_close(read(control), got, rtol=0, atol=0)
+        for rank in ttnn.get_device_tensors(control_ids):
+            assert torch.equal(ttnn.to_torch(rank).long(), ids[0])
+        print("all heads and index positions match the unpruned four-head path exactly")
 
 
 def main():
@@ -192,6 +214,7 @@ def main():
     parser.add_argument("--prune", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--own-queries", action="store_true")
+    parser.add_argument("--check-baseline", action="store_true")
     parser.add_argument("--ties", action="store_true")
     parser.add_argument("--shards", type=int, default=1)
     parser.add_argument("--compressed", action="store_true")
@@ -230,6 +253,7 @@ def main():
                 a.compact,
                 a.own_queries,
                 a.ties,
+                a.check_baseline,
             )
     finally:
         ttnn.close_mesh_device(mesh)
