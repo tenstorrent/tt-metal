@@ -40,10 +40,13 @@ L1LOG = []
 STATE = {"on": False, "mesh": None, "depth": 0}
 
 
+_MV, _BASE = ttnn.get_memory_view, ttnn.get_allocator_base_address  # unwrapped (install() wraps ttnn.*)
+
+
 def l1_state(mesh):
     """(lowest occupied worker-L1 address, bytes allocated per bank): allocations are taken from the top of L1."""
-    mv = ttnn.get_memory_view(mesh, ttnn.BufferType.L1)
-    base = ttnn.get_allocator_base_address(mesh, ttnn.BufferType.L1)
+    mv = _MV(mesh, ttnn.BufferType.L1)
+    base = _BASE(mesh, ttnn.BufferType.L1)
     return base + mv.largest_contiguous_bytes_free_per_bank, mv.total_bytes_allocated_per_bank
 
 
