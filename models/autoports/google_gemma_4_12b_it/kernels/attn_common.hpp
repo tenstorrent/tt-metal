@@ -35,6 +35,7 @@ constexpr uint32_t CT_PSMIN = 13;   // fewest chunks per piece
 constexpr uint32_t CT_KVBF = 16;    // K/V cache dtype: 1 bf16 (2048 B tiles), 0 bfp8_b (1088 B)
 constexpr uint32_t CT_RB = 14;      // reducer stack ring blocks (32 slots each)
 constexpr uint32_t CT_RBS = 15;     // ring blocks the credit schedule assumes (<= CT_RB; < CT_RB only to test)
+constexpr uint32_t CT_EAGER = 18;   // 1: reducers take every ready block at each piece boundary (tokens in CB_RTOK)
 constexpr uint32_t CT_OF32 = 17;    // 1: partial rows (O, l, m) in fp32 on the reducer stack (ATTN_O_FP32), 0: bf16
 constexpr uint32_t CT_NPU =
     12;  // most pieces (partial softmaxes) per user and kv group: fixes the batch-invariant split
@@ -140,6 +141,7 @@ constexpr uint32_t CB_RSCR = 42;
 constexpr uint32_t CB_OSTG = 43;
 // reader: -max mask tile (rows 0..15)
 constexpr uint32_t CB_NEG = 44;
+constexpr uint32_t CB_RTOK = 45;  // EAGER: writer -> compute, one word per token: 1 = take a reducer block, 0 = done
 
 // plan words (reader -> compute, in CB_PLAN)
 constexpr uint32_t PL_NPIECES = 0;

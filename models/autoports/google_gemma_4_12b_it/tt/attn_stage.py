@@ -68,6 +68,7 @@ CB_WSCR = 41
 CB_RSCR = 42
 CB_OSTG = 43
 CB_NEG = 44
+CB_RTOK = 45
 RA_COUNT = 54
 N_XY = 90  # common runtime args: xy of the chunk cores, then the plan weights
 # per-core K/V read weights (rows y = 0..9, columns x = 1..6, 8..10): calibrated on full-layer B=16 32K with the
@@ -545,6 +546,7 @@ class AttnStage:
             int(os.environ.get("ATTN_RING_SCHED", RING)),
             int(kvdt == ttnn.bfloat16),
             int(O_FP32),
+            int(os.environ.get("ATTN_EAGER", "1") == "1"),
         ]
         src = lambda n: os.path.join(KDIR, n)
         crs = self.crs
@@ -667,7 +669,7 @@ class AttnStage:
                 _cb(CB_V, rc, d * CT, kvdt, tensor=self.arena, offset=start + d * CT * KV_TILE, page=KV_TILE),
             ]
         W = HDTR + 2  # reducer stack tiles per 32-slot block
-        m_exact = os.environ.get("ATTN_M_EXACT", "0") == "1"
+        m_exact = os.environ.get("ATTN_M_EXACT", "1") == "1"
         mdt = ttnn.bfloat16 if m_exact else f32
         odt = f32 if O_FP32 else ttnn.bfloat16  # partial rows and reducer stack
         WF = HDT + 2 * RPH  # finalized partial (all reducer segments)
@@ -722,6 +724,7 @@ class AttnStage:
             _cb(CB_RSCR, crs, 2),
             _cb(CB_OSTG, rcrs, HDTR, page=1024),
             _cb(CB_NEG, crs, 1),
+            _cb(CB_RTOK, rcrs, 2, page=1024),
         ] + kvcbs
         sems = [
             ttnn.SemaphoreDescriptor(id=i, core_ranges=crs, initial_value=0)

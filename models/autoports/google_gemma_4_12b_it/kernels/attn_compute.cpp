@@ -207,9 +207,21 @@ void red_block();
 void chunk_phase(uint32_t np) {
     for (uint32_t pi = 0; pi < np; ++pi) {
         if (ROLE_R && pi > 0) {  // reducer blocks the plan puts after the previous piece
-            const uint32_t nr = read_tile_value(CB_PLAN, 0, PL_PIECES + PL_W * (pi - 1) + 3);
-            for (uint32_t r = 0; r < nr; ++r) {
-                red_block();
+            if constexpr (get_compile_time_arg_val(CT_EAGER) == 1) {  // as many as the writer found ready
+                while (true) {
+                    cb_wait_front(CB_RTOK, 1);
+                    const uint32_t t = read_tile_value(CB_RTOK, 0, 0);
+                    cb_pop_front(CB_RTOK, 1);
+                    if (t == 0) {
+                        break;
+                    }
+                    red_block();
+                }
+            } else {
+                const uint32_t nr = read_tile_value(CB_PLAN, 0, PL_PIECES + PL_W * (pi - 1) + 3);
+                for (uint32_t r = 0; r < nr; ++r) {
+                    red_block();
+                }
             }
         }
         const uint32_t nch = read_tile_value(CB_PLAN, 0, PL_PIECES + PL_W * pi);

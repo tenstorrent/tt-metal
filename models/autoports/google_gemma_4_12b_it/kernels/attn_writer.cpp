@@ -243,6 +243,38 @@ void kernel_main() {
             cn[BMAX] = upto;  // chunk cores poll it (wait_freed)
         }
     };
+    // EAGER: a block is ready once every user with rows in it has all its pieces
+    auto block_ready = [&](uint32_t k) -> bool {
+        invalidate_l1_cache();
+        for (uint32_t b = 0; b < BMAX; ++b) {
+            if (P.npc[b] != 0 && P.first_block(b) <= k && k <= P.last_block(b) && cn[b] < P.npieces(b)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    auto token = [&](uint32_t v) {
+        cb_reserve_back(CB_RTOK, 1);
+        *reinterpret_cast<volatile uint32_t*>(get_write_ptr(CB_RTOK)) = v;
+        cb_push_back(CB_RTOK, 1);
+    };
+    // the blocks the schedule needs before piece nd, then every further ready block; one token per block, then 0
+    auto push_blocks_eager = [&](uint32_t nd) {
+        const uint32_t e = nd < P.nblk ? nd : P.nblk;
+        for (; red_next < P.nblk; ++red_next) {
+            if (red_next >= e) {
+                if (!block_ready(red_next)) {
+                    break;
+                }
+                // ready: its rows are all in, so no chunk core waits on a free this batch would give
+            } else {
+                free_pushed();  // this block's users may need blocks pushed earlier in this batch
+            }
+            push_block(red_next);
+            token(1);
+        }
+        token(0);  // freed at the next free_pushed (after the next piece's rows arrive from compute)
+    };
     auto push_blocks_before = [&](uint32_t nd) {
         const uint32_t e = nd < P.nblk ? nd : P.nblk;
         for (; red_next < e; ++red_next) {
@@ -362,7 +394,11 @@ void kernel_main() {
                 }
             }
             if (i < np && is_red) {  // compute takes these after piece i
-                push_blocks_before(P.need(pcs[i].b, pcs[i].i, RBS));
+                if (get_compile_time_arg_val(CT_EAGER) == 1 && i + 1 < np) {
+                    push_blocks_eager(P.need(pcs[i].b, pcs[i].i, RBS));
+                } else {
+                    push_blocks_before(P.need(pcs[i].b, pcs[i].i, RBS));
+                }
             }
         }
         stamp(dbg, DBG_W_PART);
