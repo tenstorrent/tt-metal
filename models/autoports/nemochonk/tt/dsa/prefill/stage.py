@@ -48,6 +48,7 @@ class DSA:
     align_cutoff = False
     global_cutoff = False
     spaced_cutoff = False
+    adaptive_compact = False
     parallel_select = False
     dual_sender = False
     fast_scatter = False
@@ -177,6 +178,7 @@ class DSA:
                     align_cutoff=self.align_cutoff,
                     global_cutoff=self.global_cutoff,
                     spaced_cutoff=self.spaced_cutoff,
+                    adaptive_compact=self.adaptive_compact,
                     row_max=self.row_max,
                     multicast_halves=self.multicast_halves,
                     multicast_tiles=self.multicast_tiles,

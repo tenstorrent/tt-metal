@@ -36,6 +36,7 @@ def main():
         "align_cutoff",
         "global_cutoff",
         "spaced_cutoff",
+        "adaptive_compact",
         "parallel_select",
         "dual_sender",
         "fast_scatter",

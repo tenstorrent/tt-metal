@@ -305,7 +305,16 @@ def main():
     p.add_argument("--schedule", type=int, choices=(0, 1, 2), help="Batched DSA projection schedule override")
     p.add_argument(
         "--index-mode",
-        choices=("dual", "owners", "owners_filter", "heads", "heads_filter", "heads_bins"),
+        choices=(
+            "dual",
+            "dual_filter",
+            "dual_prefix",
+            "owners",
+            "owners_filter",
+            "heads",
+            "heads_filter",
+            "heads_bins",
+        ),
         help="Override DSA query ownership",
     )
     p.add_argument("--wide-retain", type=int, choices=(0, 1, 2), help="B1 residual update schedule")

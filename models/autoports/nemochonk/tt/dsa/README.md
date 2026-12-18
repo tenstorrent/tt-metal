@@ -986,3 +986,51 @@ on 7,127,775 scores and 2048 thresholds. The multicast progression
 test checked 40,976 schedules and address bounds for every position
 through 1M. The replay CLI preserves identical RNG state between
 candidates for individual files, directories and globs.
+
+### Adaptive exact fallback at a full intermediate list
+
+Estimate 0.18 h. Above 4064 candidates the coarse histogram normally
+drops at least 1024 entries and leaves the rest in order. A concentrated
+score distribution can require an exact selection of 2048 from up to
+4096. In a monotonically rising stream one worker with four query
+rows per data mover and 174784 keys per row sees up to 85 full sorts
+per row when every fallback retains exactly 2048. Each sort can scan
+all 4096 keys six times after histogram formation, then copy scores
+and IDs and look up the minimum threshold. With a conservative 10
+cycles per entry in six passes that is 182 µs per full list at
+1.35 GHz or 121 µs/token over 340 lists. Bound the exact path with
+two histogram passes, one scatter and two 8 KiB local NoC reads.
+At 32 B/cycle the reads alone take 0.38 µs per list. With 10–20
+cycles per entry per pass, aim to recover 50–90 µs on a long hot
+shard, up to 0.18 µs/token per eliminated full list on a critical
+worker. No extra memory, synchronization or arithmetic approximation.
+
+Implementation and host verification took 0.08 h. The replacement
+uses an 11-bit digit and a 10-bit digit, recovering the original
+eight-bit digit boundaries for the output order. That order matters
+if two scores become equal after correction. When all scores tie
+the first 2048 already have the required order. The opt-in flags are
+--adaptive-compact and, for paired runs, --compare-compaction.
+
+Native host checks preserved every ordered key, ID and threshold
+across 17,560 forced fallback lists containing 71,654,472 keys.
+A replay of FP32 scores computed from the eight recorded layers
+at prefix 262144 checked all 4096 query rows and 6335 exact
+fallbacks, including chronological shard boundaries. In the table,
+the last column sums each layer's maximum across its data movers.
+
+| Bound | Full intermediate lists | Exact fallbacks | Sum of maxima |
+| --- | ---: | ---: | ---: |
+| Original | 43718 | 5699 | 52 |
+| Global | 1146 | 316 | 11 |
+| Global, earlier | 616 | 320 | 9 |
+
+Layer 5 accounts for 313 of the 320 earlier-global fallbacks.
+At the optimistic saving of 90 µs per list, a critical path through
+seven such lists saves 1.23 µs/token in layer 5. Across the eight
+layers a maximum of 9 lists gives about 0.20 µs/token per layer,
+assuming one critical worker throughout each layer. Gains may be
+larger if the slowest worker changes at each synchronization point.
+At 1M, monotonically increasing synthetic scores triggered 84 exact
+fallbacks in a single row on the busiest shard across all three
+schedules. All ordered keys, positions and thresholds still matched.

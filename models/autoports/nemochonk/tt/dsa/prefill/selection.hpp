@@ -312,17 +312,128 @@ inline void select_direct(uint32_t id, uint32_t first, uint32_t count, uint32_t 
 #endif
 
 #ifdef COMPACT_INDEX
+#ifdef ADAPTIVE_COMPACT
+// A full intermediate list can have nearly all keys in one coarse
+// bucket. Determine the exact cutoff with two histograms, then emit
+// winners once. Reproduce select()'s order even among distinct scores:
+// refinement can later turn two different scores into a tie.
+inline void adaptive_compact(
+    uint32_t scores,
+    uint32_t positions,
+    uint32_t hist,
+    uint32_t scratch,
+    uint32_t n,
+    uint32_t high,
+    uint32_t above,
+    uint32_t& threshold) {
+    auto counts = words(hist);
+    auto keys = words(scores);
+    auto ids = words(positions);
+    auto tmp = words(scratch);
+    const bool single = counts[high] == n;
+    const auto first = keys[0];
+    uint32_t different = 0, m = 0;
+    clear(hist);
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto key = keys[i];
+        if (coarse(key) == high) {
+            const auto d = (key >> 10) & 2047;
+            counts[d] = counts[d] + 1;
+            tmp[m++] = key;
+            different |= key ^ first;
+        }
+    }
+    if (single && !different) {
+        // All ties. The first TOP positions are already in place.
+        threshold = first;
+        return;
+    }
+
+    // The original pass after the high eleven bits consumes eight
+    // bits. Its terminal case retains the whole crossing bucket in
+    // input order, interleaved with every higher digit in this pass.
+    uint32_t mid = 2047, ahead = above;
+    while (ahead + counts[mid] < TOP) {
+        ahead += counts[mid--];
+    }
+    uint32_t before_mid = ahead, through_mid = ahead;
+    for (uint32_t i = mid + 1; i <= (mid | 7); ++i) {
+        before_mid -= counts[i];
+    }
+    for (uint32_t i = mid & ~7u; i <= mid; ++i) {
+        through_mid += counts[i];
+    }
+
+    clear(hist, 1024);
+    for (uint32_t i = 0; i < m; ++i) {
+        const auto key = tmp[i];
+        if (((key >> 10) & 2047) == mid) {
+            const auto d = key & 1023;
+            counts[d] = counts[d] + 1;
+        }
+    }
+    uint32_t low = 1023;
+    while (ahead + counts[low] < TOP) {
+        ahead += counts[low--];
+    }
+    // The next original eight-bit digit ends at bit five.
+    uint32_t before_low = ahead, through_low = ahead;
+    for (uint32_t i = low + 1; i <= (low | 31); ++i) {
+        before_low -= counts[i];
+    }
+    for (uint32_t i = low & ~31u; i <= low; ++i) {
+        through_low += counts[i];
+    }
+
+    const auto cutoff = (high << 21) | (mid << 10) | low;
+    const auto first_limit = cutoff | 0x1fffff;
+    const auto second_limit = through_mid == TOP ? 0u : cutoff | 8191;
+    const auto third_limit = through_low == TOP ? 0u : cutoff | 31;
+    uint32_t quota = TOP - ahead, head = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto key = keys[i];
+        if (key < cutoff || (key == cutoff && !quota)) {
+            continue;
+        }
+        quota -= key == cutoff;
+        const auto slot = key > first_limit    ? head++
+                          : key > second_limit ? above++
+                          : key > third_limit  ? before_mid++
+                                               : before_low++;
+        tmp[slot] = key;
+        tmp[TOP + slot] = ids[i];
+    }
+    noc_async_read(get_noc_addr(scratch), scores, TOP * 4);
+    noc_async_read(get_noc_addr(scratch + TOP * 4), positions, TOP * 4);
+    noc_async_read_barrier();
+    threshold = cutoff;
+}
+#endif
+
 // Only the final pass needs an exact top-k set. In earlier passes keep
 // every candidate at or above the crossing bucket, preserving order.
 // If a bucket is too large (including an all-tie row), fall back to the
 // exact selector and its chronological tie resolution.
-inline bool compact(uint32_t scores, uint32_t positions, uint32_t hist, uint32_t& n, uint32_t& threshold) {
+inline bool compact(
+    uint32_t scores,
+    uint32_t positions,
+    uint32_t hist,
+    uint32_t& n,
+    uint32_t& threshold,
+    [[maybe_unused]] uint32_t scratch) {
     auto counts = words(hist);
     uint32_t bin = 2047, kept = 0;
     while (kept + counts[bin] < TOP) {
         kept += counts[bin--];
     }
     if (kept + counts[bin] + 1024 > n || !bin) {
+#ifdef ADAPTIVE_COMPACT
+        if (bin) {
+            adaptive_compact(scores, positions, hist, scratch, n, bin, kept, threshold);
+            n = TOP;
+            return true;
+        }
+#endif
         return false;
     }
     const auto lo = bin << 21;
@@ -489,7 +600,7 @@ inline void consume(
             add(hist, words(keys)[j]);
         }
 #ifdef COMPACT_INDEX
-        if (!last && compact(keys, ids, hist, size, threshold)) {
+        if (!last && compact(keys, ids, hist, size, threshold, scratch)) {
             used = size;
             perf.selection += stamp() - selection;
             return;
