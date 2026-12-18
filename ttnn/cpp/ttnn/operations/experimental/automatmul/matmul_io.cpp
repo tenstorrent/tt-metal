@@ -256,12 +256,13 @@ Tensor io_impl(
     }
     const bool pair = activation.has_value() && prim::hw::is_pair(prim::hw::act_key(activation));
     if (bias.has_value() && pair) {
+        // (GCL4 F22, held: the 2D program's bias before the SwiGLU fold is wrong on the transposed grid, QB2 293572)
         refuse("a bias with activation='swiglu' is not supported (the bias would have to precede the pair's fold)");
     }
     // NAT6 (F7): the activation a bias added after the call carries (act(x W + b)), resolved before any device work, so
     // a call is refused before its matmul runs, never after (it leaked the result before)
     std::vector<operations::unary::EltwiseUnaryWithParam> post_acts;
-    if (bias.has_value() && activation.has_value()) {
+    if (bias.has_value() && activation.has_value() && !pair) {  // (GCL4 F22: SwiGLU's bias is fused before the fold)
         post_acts.push_back(unary_of(*activation));
     }
     if (coff.has_value() && (transpose_a || sharded(a_in.memory_config()) || a_in.layout() != Layout::TILE)) {
@@ -633,6 +634,8 @@ Tensor io_impl(
     Tensor y = *yc;
     // NAT: the bias still to add (none when the kernels fused it)
     const bool bias_after = bias.has_value() && !(bias_try && last_bias_fused(*layout));
+    // GCL4 (F22): with SwiGLU the bias is fused before the fold or not at all (a bias added after the fold is wrong)
+    TT_FATAL(!(pair && bias_after), "automatmul: internal: a bias with SwiGLU was not fused by the 2D plan");
     const bool post = post0 || bias_after;
     if (out_inplace) {
         for (auto& t : temps) {

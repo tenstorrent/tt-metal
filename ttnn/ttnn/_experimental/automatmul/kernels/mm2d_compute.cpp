@@ -323,6 +323,9 @@ void kernel_main() {
 #endif
 #if defined(AMM_SFPU_ACT)
                     amm_act::epi_pack<1>(nt_, out_cb);
+#elif defined(AMM_SWIGLU)
+                    // GCL4 (F22): the bias, then each gate / up pair folded (tt-metal's fused SwiGLU adds the bias first)
+                    amm_act::epi_pack<2>(nt_, out_cb);
 #else
                     tile_regs_wait();
                     pack_block(0, out_cb, nt_);

@@ -13598,6 +13598,31 @@ the split path's 2D program writes the chunk tensors itself:
 - The fused path (the gather fused with the 2D program) still slices, as does a call without a 2D plan, SwiGLU,
   a sharded memory_config or unequal `chunk_sizes`; each slice is recorded in the weight's `last_info()["io"]`.
 - Test: `test_automatmul_ccl_chunks.py`; race: `p_race_och.py` (the crossing writes, both consumer NoCs).
+- Device (2026-12-18): the first build wrote every chunk into chunk 0 (QB2 291947: mm2d wrote the output's address as
+  each chunk slot's value and the arg-table conversion derives a fixup's offset from the value). Fixed: the program
+  factory (and the collective launches) set each chunk slot's value to its chunk's address first; QB2 293172: the split
+  path's chunks 16 / 16, race 4 x 100k clean. Native chunks stay off by default (CCL_OCHUNK=1 for the split path,
+  CCL_OCHUNK_FUSED=1 for the fused program's, unchecked) until the chunked bench's process kill (291947 / 293572, the
+  first S 2048 arm after native chunk calls) is explained; chunked calls slice.
+
+**F21, (a) / L1 weight, (b) / C3 (GCL4, after the landing; tt-metal acceptance from GCL4's probes, Galaxy 291832).**
+- F21: tt-metal's MMRS signatures' `fused_activation` runs as the split path's matmul activation (bias included),
+  before the reduction, as tt-metal applies it (probe rs_relu, PCC 1.0 against the per-partial activation).
+- An all-gather weight in L1 (tt-metal's fused AG takes it, probe ag_w_l1): HELD, still refused. Served by the split
+  path it ran 1.12 / 1.07 x tt's fused AG (QB2 293572, q4_gdn_out S 512 / 2048); it is served when the fused AG reads
+  it (open).
+- C3: an L1 output with a 2D shard spec is written by the fused AG program's 2D writers through its TensorAccessor
+  (io.out_sharded), not converted after; priced as an L1 output (the writes' routes to the shard cores are not priced
+  apart: open). DRAM-sharded outputs, folded x and chunked calls keep the conversion.
+
+**F22: SwiGLU with a bias.** tt-metal's fused AG takes `fuse_swiglu` with a `bias_tensor` and adds the bias before
+the gate / up fold (Galaxy 293045 probe: PCC 1.0 against that order). automatmul refused it. Now the 2D program fuses
+the row bias of the paired width before the fold (mm2d_compute: the bias pass, then `epi_pack<2>`), so matmul_io plans
+a SwiGLU + bias call on the 2D program (forced; any other plan or bias shape is refused before anything runs, and a
+TT_FATAL guards the unfused case, whose bias after the fold would be wrong). all_gather_matmul serves it on the split
+path (the fused AG keeps refusing it: a forced fused path raises). HELD (not on the head): the 100k race returned NaN on the transposed 2D grid (QB2 293572, S 1024, N' 4352,
+tr 1; S 512 tr 0 clean): a bias with SwiGLU stays refused until the transposed program's bias pass is fixed. The
+compute change (the bias pass's `epi_pack<2>`) stays in mm2d_compute; no host path builds it.
 
 **C4 (the RS split path is two ops: automatmul's matmul, then tt-metal's RS): does not count against the bar.** The
 bar's condition is "tt-metal's fused op is one program and faster"; it is one program but slower on every benched RS

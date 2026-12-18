@@ -156,21 +156,9 @@ L1sChoice l1s_choice(
             }
         }
     }
-    // NAT15 hotfix (DESIGN.md 2.75): no GATHER for block-float outputs in th < 32 tiles. l1s_astream.cpp steps its out
-    // CB by the raw 544 / 288 B tile while the slots are 64 B pages (the packer's step), so every tile after the first
-    // was read from the wrong place, and its DRAM fence read was 32 B off its landing. These calls take the conversion
-    // route (the input to interleaved, BANDS / the interleaved planner's pick, the output back) until the kernel fix
-    // (tcheda/automatmul-nat15h) is device-checked; a forced gather plan is refused
-    if (p && p->mode == "BANDS" && th < 32 && (epi.odt == Dt::BF8 || epi.odt == Dt::BF4)) {
-        if (gather_asked) {
-            throw std::invalid_argument(
-                "automatmul: a gather plan with a bfloat8_b / bfloat4_b output in tiles below 32 rows is disabled "
-                "(DESIGN.md 2.75)");
-        }
-        out.gather = false;
-        out.interleaved = p;
-        return out;
-    }
+    // NAT15 (DESIGN.md 2.75): block-float outputs in th < 32 tiles run GATHER again: l1s_astream.cpp reads each tile
+    // from its 64 B CB slot (AMM_OUT_DSTRIDE) since tcheda/automatmul-nat15h (exabox 293725 QB2: right on 4 dies, race
+    // clean); the conversion route the head hotfix sent them to fails in ttnn's copy (16x32 sharded -> interleaved)
     if (!p || p->mode != "BANDS") {
         out.gather = false;
         out.interleaved = p;

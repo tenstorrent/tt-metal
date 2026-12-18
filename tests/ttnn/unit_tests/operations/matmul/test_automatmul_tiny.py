@@ -153,10 +153,9 @@ def test_tiny_sparse_long_k(device, th):
 @pytest.mark.parametrize("M", [16, 48])
 @pytest.mark.parametrize("odt", ["bf8", "bf4"])
 @pytest.mark.parametrize("out", ["dram", "l1ws"])
-def test_tiny_sharded_bfp_out_no_gather(device, M, odt, out):
-    """NAT15 hotfix (DESIGN.md 2.75): a 16x32 L1-sharded activation with a block-float output skips GATHER (its writer
-    misread 64 B-slotted block-float tiles) and takes the conversion route; repeated calls right and identical; a
-    forced gather plan is refused"""
+def test_tiny_gather_bfp_out(device, M, odt, out):
+    """NAT15 hotfix (DESIGN.md 2.75): GATHER (l1s_astream.cpp) with block-float outputs in 16x32 tiles (544 / 288 B in
+    64 B CB slots, AMM_OUT_DSTRIDE): every tile from its slot, the DRAM fence 64 B-aligned; repeated calls identical"""
     g = device.compute_with_storage_grid_size()
     K, N, C = 4096, 2048, 16
     crs = ttnn.num_cores_to_corerangeset(C, g, True)
@@ -171,10 +170,7 @@ def test_tiny_sharded_bfp_out_no_gather(device, M, odt, out):
     omc = ttnn.DRAM_MEMORY_CONFIG if out == "dram" else ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG
     dt = ttnn.bfloat8_b if odt == "bf8" else ttnn.bfloat4_b
     ys = [ttnn.to_torch(amm.matmul(a, w, memory_config=omc, dtype=dt)).float().reshape(M, N) for _ in range(4)]
-    assert (w.last_info or {}).get("mode") != "GATHER", w.last_info
     for y in ys:
         p = pcc(y, ref)
         assert p >= (0.998 if odt == "bf8" else 0.98), (p, w.last_info)
     assert all(torch.equal(ys[0], y) for y in ys[1:]), "repeated calls differ"
-    with pytest.raises((ValueError, RuntimeError)):
-        amm.matmul(a, w, memory_config=omc, dtype=dt, plan="gather")
