@@ -29,6 +29,18 @@ constexpr uint32_t SEM_AV0 = 3, SEM_AC = 2, SEM_W0 = 8, S_MAX_AST = 4;
 constexpr uint32_t ROWS_N1 = 2;
 constexpr uint32_t cb_in0 = 0, cb_in1 = 1, cb_out = 16, cb_part = 24, cb_recv = 25, cb_cnt = 30;
 constexpr uint32_t cb_bias = 5;  // NAT5: the fused row bias (Nt tiles, every computing core; as BANDS's)
+// NAT17 (NAT13-2, DESIGN.md "Row-major output"): a row-major output: compute.cpp untilizes cb_out into CB_RM (two tile
+// rows of the core's width) after the last pack; astream_out writes its rows as row pages (amm_rm.h; posted through the
+// fence on DRAM, never fence-early)
+constexpr uint32_t CB_RM = 11;
+hw::Defines rm_defines(const CallIo& io, Dt odt) {
+    return {{"AMM_OUT_RM", std::to_string(CB_RM)},
+            {"AMM_RM_M", std::to_string(io.M) + "u"},
+            {"AMM_RM_N", std::to_string(io.out_n) + "u"},
+            {"AMM_RM_E", odt == Dt::FP32 ? "4u" : "2u"},
+            {"AMM_RM_ROWB", std::to_string(io.out_rowb) + "u"},
+            {"AMM_RM_DRAM", io.out_l1 ? "0" : "1"}};
+}
 
 }  // namespace
 
@@ -149,7 +161,9 @@ std::optional<RowsShape> shape(const WeightLayout& w, const Epilogue& epi, uint3
                 }
             }
         }
-        const uint32_t need = w_b + Da * kb * mr * act_tb + out_b + part_b + bias_b + NB * 16;
+        // (NAT17: + a row-major output's CB, two tile rows of Nt tiles)
+        const uint32_t rm_b = epi.rm ? std::min<uint32_t>(2, mr) * Nt * th * 64 * uint32_t(hw::out_scale(epi.act, epi.odt)) : 0;
+        const uint32_t need = w_b + Da * kb * mr * act_tb + out_b + part_b + bias_b + NB * 16 + rm_b;
         if (need <= budget) {
             if (Da < NB) {
                 return std::nullopt;  // resident activation only
@@ -214,6 +228,11 @@ RowsProgram build_rows_program(
     pd.cbs.push_back(cb(NB * kb * mr * act_tb, everyone, cb_in0, hw::dt_format(epi.idt), act_tb, th));
     pd.cbs.push_back(cb(mr * out_Nt * otb, everyone, cb_out,
                         hw::dt_format(epi.odt), otb, th));
+    if (epi.rm) {  // NAT17 (NAT13-2): two tile rows of the row-major block
+        TT_FATAL(th == 32 && !pair && io.out_rowb != 0 && !io.out_sharded,
+                 "automatmul ROWS: a row-major output needs 32-row tiles, an interleaved output, no SwiGLU");
+        pd.cbs.push_back(cb(std::min<uint32_t>(2, mr) * out_Nt * otb, everyone, CB_RM, hw::dt_format(epi.odt), otb, th));
+    }
     const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out());  // ISR-7: the partials in the Dst's format
     const uint32_t ptb = hw::part_tile_bytes(th, d32);
     const bool bias = epi.bias;
@@ -369,9 +388,13 @@ RowsProgram build_rows_program(
         }
         if (!io.out_l1 && !io.out_sharded && out_posted()) {  // KRN (DESIGN.md 2.41): posted output, own fence
             k.defines.emplace_back("AMM_OUT_POSTED", "1");
-            if (fence_early_astream()) {  // KRN7: ROWS keeps the flush-first fence by default (DESIGN.md 2.41)
+            if (fence_early_astream() && !epi.rm) {  // KRN7: ROWS keeps the flush-first fence by default (DESIGN.md 2.41)
                 k.defines.emplace_back("AMM_FENCE_EARLY", "1");
             }
+        }
+        if (epi.rm) {  // NAT17 (NAT13-2)
+            const auto rd = rm_defines(io, epi.odt);
+            k.defines.insert(k.defines.end(), rd.begin(), rd.end());
         }
         k.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = p.anoc};
         pd.kernels.push_back(std::move(k));
@@ -420,6 +443,9 @@ RowsProgram build_rows_program(
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         if (bias) {
             k.defines.emplace_back("AMM_BIAS", std::to_string(cb_bias));
+        }
+        if (epi.rm) {
+            k.defines.emplace_back("AMM_OUT_RM", std::to_string(CB_RM));  // NAT17: the untilize pass after the last pack
         }
         for (const auto& c : cs) {
             k.runtime_args.emplace_back(CoreCoord{c.first, c.second}, std::vector<uint32_t>{1, 0, 0, 0});

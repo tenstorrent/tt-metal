@@ -92,7 +92,8 @@ Tensor automatmul_bands(
     bool arg_tables = true,
     const std::optional<Tensor>& bias = std::nullopt,  // NAT: a fused bias (io 3)
     uint32_t koff = 0,                                 // NAT5: in0_column_offset in tiles, of a ktf-tile-wide input
-    uint32_t ktf = 0);
+    uint32_t ktf = 0,
+    bool rm = false);  // NAT17 (NAT13-2): a row-major output
 
 // A 2D multicast call: its chunks (consecutive programs, one output) built by the C++ factory.
 Tensor automatmul_2d(
@@ -132,7 +133,8 @@ Tensor automatmul_rows(
     bool arg_tables = true,
     const std::optional<Tensor>& bias = std::nullopt,  // NAT5: a fused row bias (wdist / compute.cpp AMM_BIAS)
     uint32_t koff = 0,                                 // NAT5: in0_column_offset in tiles, of a ktf-tile-wide input
-    uint32_t ktf = 0);
+    uint32_t ktf = 0,
+    bool rm = false);  // NAT17 (NAT13-2): a row-major output
 
 // An L1S GATHER call (sharded L1 input and / or sharded output) built by the C++ factory. A sharded output config
 // without a shard spec gets tt-metal's DRAM-sharded matmul output layout (l1s::default_out_mc).

@@ -57,6 +57,15 @@
 #if defined(AMM_SFPU_ACT) || defined(AMM_SWIGLU)
 #include "amm_act.h"
 #endif
+#ifdef AMM_OUT_RM
+// NAT17 (NAT13-2, DESIGN.md "Row-major output"): BANDS / ROWS write a row-major output: cb_out (MR x W tiles,
+// row-major, epilogue applied) is untilized after the last pack into the row-major CB AMM_OUT_RM (amm_rm.h, one
+// subblock row of W tiles per tile row), which astream_out writes as row pages
+#if defined(AMM_SWIGLU) || defined(AMM_UNTILIZE)
+#error "AMM_OUT_RM: no SwiGLU pairs, not with the GCB untilize"
+#endif
+#include "amm_rm.h"
+#endif
 #include "amm_epi.h"  // AMM_MATH_EPI / AMM_MATH_EPI_INIT (AMM_MATH_ACT), amm_epi::untilize_rows (AMM_UNTILIZE)
 #if defined(AMM_SWIGLU)
 // the pack thread waits for the math thread's Dst, folds every gate / up pair into its gate tile, packs those
@@ -372,6 +381,11 @@ inline void body() {
     }
 #ifdef AMM_UNTILIZE
     amm_epi::untilize_rows<AMM_UNT_B, W>(cb_out, AMM_UNTILIZE, MR);
+#endif
+#ifdef AMM_OUT_RM
+    // (K split: only band 0 gets here, the others returned above; the untilize init reprograms the BH math thread's
+    // Dst remap, so nothing packs tiles after it)
+    amm_rm::untilize_block<W, 1, W>(cb_out, AMM_OUT_RM, MR);
 #endif
     if constexpr (W_RES) {
         cb_pop_front(cb_in1, NB * wblk);

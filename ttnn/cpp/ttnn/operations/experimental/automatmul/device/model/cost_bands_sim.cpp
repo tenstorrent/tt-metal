@@ -38,6 +38,7 @@
 
 #include "cost_bands.hpp"
 #include "cost1d.hpp"  // n_rects
+#include "cost2d.hpp"  // rm_tail_cycles (NAT17)
 #include "cost_bands_internal.hpp"
 
 #pragma STDC FP_CONTRACT OFF
@@ -2243,6 +2244,9 @@ std::tuple<double, double, Detail> Sim::run() {
             cy = ntile * (C::C_COPY + (epi.bias ? C::C_BIAS_UNPACK : 0.0)) + C::C_COPY_PASS;
         }
         t += us(cy + hw::act_tail_cycles(epi.act, ntile, pl.M, th));
+        if (epi.rm) {  // NAT17 (NAT13-2): compute.cpp's untilize pass and astream_out's row writes, as 1D / 2D's
+            t += us(cost2d::rm_tail_cycles(m_r, wd, epi.odt == Dt::FP32));
+        }
         busy += cy;
         epi_end[m] = t;
         t = std::max(t, act_chunk(member_grp.at(m), nchunk - 1));

@@ -520,11 +520,13 @@ Tensor launch(
         return yi;
     }
     const auto& p = e.call.plan;
-    // NAT12b: a row-major output is planned on 1D / 2D only (CostEpi::rm)
-    TT_FATAL(!rm || p.mode == "2D" || (p.mode == "1D" && p.cfg1d), "automatmul: a row-major output planned as {}", p.mode);
+    // NAT12b / NAT17: a row-major output is planned on 1D / 2D / BANDS / ROWS (CostEpi::rm; 32-row tiles)
+    TT_FATAL(!rm || p.mode == "2D" || (p.mode == "1D" && p.cfg1d) || (p.mode == "BANDS" && p.tile_h == 32) ||
+                 p.mode == "ROWS",
+             "automatmul: a row-major output planned as {}", p.mode);
     if (p.mode == "BANDS") {
         return automatmul_bands(a, w, layout, bands_cfg(p.P, p.cs, p.ks, p.tile_h, *p.variant), activation, odt,
-                                bt, e.cb_room, kernel_dir, output, arg_tables, bias, koff, ktf);
+                                bt, e.cb_room, kernel_dir, output, arg_tables, bias, koff, ktf, rm);
     }
     if (p.mode == "2D") {
         return automatmul_2d(a, w, layout, chunks_of(p), activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables,
@@ -561,7 +563,7 @@ Tensor launch(
     }
     if (p.mode == "ROWS") {
         return automatmul_rows(a, w, layout, prim::AutomatmulRowsProgramConfig{}, activation, odt, bt, e.cb_room,
-                               kernel_dir, output, arg_tables, bias, koff, ktf);
+                               kernel_dir, output, arg_tables, bias, koff, ktf, rm);
     }
     // USE2: a forced plan that left no program this path builds (user input: std::invalid_argument)
     throw std::invalid_argument("automatmul: plan " + (force ? "'" + *force + "'" : std::string("(priced)")) +

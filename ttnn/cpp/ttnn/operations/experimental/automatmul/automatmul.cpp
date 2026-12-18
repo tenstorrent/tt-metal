@@ -148,12 +148,14 @@ Tensor automatmul_bands(
     bool arg_tables,
     const std::optional<Tensor>& bias,
     uint32_t koff,
-    uint32_t ktf) {
+    uint32_t ktf,
+    bool rm) {
     namespace prim = ttnn::experimental::prim::automatmul;
     prim::NativeLaunch L;
     L.config = config;
     L.weight = layout;
     L.weight_hash = layout->content_hash();
+    L.epi.rm = rm;  // NAT17 (NAT13-2): a row-major output (compute.cpp's untilize pass, astream_out's row pages)
     L.epi.koff = koff;  // NAT5: in0_column_offset (astream_out's Kt_in / AMM_IN_KOFF)
     L.epi.ktf = ktf;
     L.epi.odt = odt;
@@ -167,7 +169,7 @@ Tensor automatmul_bands(
     L.fabric = fabric_enabled(a.device());  // FAB: the fabric bit (DESIGN.md 2.41 item 4)
     Tensor out = output.has_value()
                      ? *output
-                     : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, config.tile_h, out_buffer), a.device());
+                     : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, config.tile_h, out_buffer, rm), a.device());
     return ttnn::prim::automatmul_native_launch(a, w, out, L, std::nullopt, std::nullopt, bias);
 }
 
@@ -346,10 +348,12 @@ Tensor automatmul_rows(
     bool arg_tables,
     const std::optional<Tensor>& bias,
     uint32_t koff,
-    uint32_t ktf) {
+    uint32_t ktf,
+    bool rm) {
     namespace prim = ttnn::experimental::prim::automatmul;
     prim::NativeLaunch L;
     L.config = config;
+    L.epi.rm = rm;  // NAT17 (NAT13-2)
     L.epi.koff = koff;  // NAT5: in0_column_offset (astream_out's Kt_in / AMM_IN_KOFF)
     L.epi.ktf = ktf;
     L.epi.bias = bias.has_value();  // NAT5: ROWS fuses a row bias
@@ -365,7 +369,7 @@ Tensor automatmul_rows(
     L.fabric = fabric_enabled(a.device());  // FAB: the fabric bit (DESIGN.md 2.41 item 4)
     Tensor out = output.has_value()
                      ? *output
-                     : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, 32, out_buffer), a.device());
+                     : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, 32, out_buffer, rm), a.device());
     return ttnn::prim::automatmul_native_launch(a, w, out, L, std::nullopt, std::nullopt, bias);
 }
 

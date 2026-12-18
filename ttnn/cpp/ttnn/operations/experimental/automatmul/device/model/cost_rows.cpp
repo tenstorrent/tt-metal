@@ -30,6 +30,7 @@
 #include "../amm_lock_scheme.hpp"
 #include "../rows/rows_program.hpp"
 #include "clock.hpp"
+#include "cost2d.hpp"  // rm_tail_cycles (NAT17)
 
 namespace ttnn::experimental::prim::automatmul::cost {
 
@@ -67,6 +68,7 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
     e.idt = epi.idt;
     e.bias = epi.bias;  // NAT5: ROWS fuses a row bias (its CBs count in the shape's L1)
     e.bdt = epi.bdt;
+    e.rm = epi.rm;  // NAT17: the row-major CB in the shape's L1
     const auto sh = rows::shape(w, e, M, cb_room);
     // NAT5: the fused bias (not with SwiGLU): wdist's sender reads its Nt tiles after the weight and multicasts them as
     // one more block; every core adds it to its partials after all of K (compute.cpp bias_copy_out)
@@ -354,6 +356,9 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
                 busy += bc;
                 t = std::max(t, t_wb) + us(bc);
             }
+            if (epi.rm) {  // NAT17 (NAT13-2): the untilize pass and the row writes (their issues: rm_tail_cycles)
+                t += us(cost2d::rm_tail_cycles(uint32_t(n), uint32_t(Nt), epi.odt == Dt::FP32));
+            }
             ends.emplace_back(cc, std::max(t, us(cyc)));
             tot_out += double(n * Nt * 2048) * hw::out_scale(epi.act, epi.odt);
         }
@@ -367,7 +372,8 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
         double end = 0;
         bool first = true;
         for (const auto& [cc, t] : ends) {
-            const double v = std::max(t + us(double(rows[cc] * Nt) * C::C_WPAGE), t_first + t_out);
+            // (NAT17: a row-major output's row issues are in rm_tail_cycles, not per tile page)
+            const double v = std::max(t + (epi.rm ? 0.0 : us(double(rows[cc] * Nt) * C::C_WPAGE)), t_first + t_out);
             end = first ? v : std::max(end, v);
             first = false;
         }

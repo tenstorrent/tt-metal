@@ -355,6 +355,7 @@ std::optional<PlanC> Planner::rows(uint32_t M, bool in_l1, bool out_l1) {
     e.idt = epi_.idt;
     e.bias = epi_.bias;
     e.bdt = epi_.bdt;
+    e.rm = epi_.rm;  // NAT17: the row-major CB in the shapes' L1
     const auto sh = rows::shape(w_, e, M, cb_room_);
     if (!sh) {
         return std::nullopt;
@@ -397,7 +398,8 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
         }
     }
     // (NAT-4: not with transpose_a / a sub-device; NAT5: in0_column_offset only on a natural-K-order weight)
-    if ((!th || *th == 32) && !(w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev || epi_.rm)) {
+    // (NAT17: a row-major output too: astream_out's row pages, NAT13-2)
+    if ((!th || *th == 32) && !(w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev)) {
         auto pr = rows(M, in_l1, out_l1);
         if (pr) {
             out.push_back(*pr);
@@ -428,7 +430,8 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     // NAT-4: so do transpose_a (the tt in0 sender's swapped strides) and a sub-device (no bank-anchored placement)
     // (NAT5: in0_column_offset: BANDS / ROWS read the window through astream_out's Kt_in / AMM_IN_KOFF on a natural-K-order
     // weight; a bank-major one (kt8) keeps 1D / 2D)
-    const bool tiles_only = w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev || epi_.rm;  // (NAT12b: rm)
+    // (NAT17, NAT13-2: a row-major output is planned on every interleaved family: BANDS / ROWS write row pages too)
+    const bool tiles_only = w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev;
     if (w_.tw != 32 && (fP || (fs && *fs != "1D" && *fs != "2D"))) {  // NAT8 (DESIGN §2.73)
         throw std::invalid_argument("a weight in 32x16 tiles is planned 1D / 2D only");
     }
@@ -496,6 +499,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     e.idt = epi_.idt;
     e.bias = epi_.bias;
     e.bdt = epi_.bdt;
+    e.rm = epi_.rm;  // NAT17: the row-major CB in the shapes' L1
     if ((!fnone || M <= BANDS_MAX_M) && !tiles_only) {
         const auto G = w_.live();
         for (uint32_t P = 1; P <= w_.gy; ++P) {

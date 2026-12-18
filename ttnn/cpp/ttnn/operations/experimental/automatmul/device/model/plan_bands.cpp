@@ -39,6 +39,7 @@ Epilogue epilogue(const CostEpi& e) {
     x.idt = e.idt;
     x.bias = e.bias;
     x.bdt = e.bdt;
+    x.rm = e.rm;  // NAT17: the row-major CB in shape5's L1
     return x;
 }
 }  // namespace
