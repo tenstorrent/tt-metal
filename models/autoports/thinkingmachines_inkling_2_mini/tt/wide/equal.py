@@ -43,7 +43,6 @@ def check(mesh):
         wide.update(ids[:128], 0, tables[1])
         wide.run(exact=True, project_last=False)
         probe = net.tail.project(wide.final, 32, last_indices=list(range(32)))
-        del probe
         ttnn.synchronize_device(mesh)
         small.capture()
         wide.capture(exact=True, project_last=False)
@@ -90,8 +89,8 @@ def check(mesh):
             logits = []
             for offset in range(0, n, 32):
                 count = min(32, n - offset)
-                out = net.tail.project(wide.final, count, last_indices=range(offset, offset + count))
-                logits.append(net.tail.to_host(out))
+                out = net.tail.project(wide.final, 32, out=probe, last_indices=range(offset, offset + 32))
+                logits.append(net.tail.to_host(out)[:count])
             x = torch.cat(logits)
             y = narrow[at:stop]
             bad = (x != y).any(-1).nonzero().flatten()

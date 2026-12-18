@@ -1,4 +1,4 @@
-Current item: overlap controller work and QKV weight reads | started 2026-12-18 17:08:06 UTC | next: time integrated low-latency layer | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
+Current item: allocate comparison logits before capture and repeat dynamic replays | started 2026-12-18 17:09:01 UTC | next: recover low activation bits for the experts | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
 
 # Inkling 2 Mini on QB2
 
@@ -295,3 +295,5 @@ At a3082b363e2 software cast of weights alone caused 4,495 token-visit expert se
 ### QKV read overlap
 
 Estimate 0.09 h. QKV costs 1.088 ms at B1 including a useful transfer floor of 0.930 ms. The 72-tile expert down block can hold the entire QKV column. The first controller transfer currently stalls after 12 of 48 tiles until the residual paths produce the activation. Share the 48-tile control buffer with the key stream after the KV publish barrier. Expect to hide 0.4–0.6 ms of the 1.088, leaving the 72-tile FPU time and the end of the weight read on shorter visits. Also probe dual NoC experts (expected 0.46 ms at B1 based on isolated medians) and overlapping attention page lookup (~0.08 ms).
+
+At 965f4e14116 the initial 16 rows agreed after each of the 48 layer applications. All 111 first-chunk logits agreed with narrow. The allocation tracker stopped the second replay because the diagnostic projection retained a device output allocated after capture. Keep the tracker enabled and project into a persistent 32-row workspace allocated before capture. Diagnostic adjustment estimate 0.02 h, first test 0.025 h device.
