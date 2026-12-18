@@ -36,6 +36,15 @@ All 40 blocks on the 1x4 mesh, plain-text prompt (prose + start of a Python func
 Greedy continuation by 1-token prefill steps: '        s = s + x\n    return s\n\nThis' (correct code). No fp32
 golden (denied, see log).
 
+## Prefill speed, baseline (07:40Z, job bench_prefill1; ttnn-op prefill, 8192-token chunks, warm)
+| length | seconds | tokens/s | floor (s) | FPU util |
+|---|---|---|---|---|
+| 128 | 0.100 | 1278 | 0.049 (weight read: every expert touched) | 0.49 of the weight-read floor |
+| 4096 | 1.020 | 4015 | 0.057 (FPU, HiFi2 @ 950 MHz) | 0.056 |
+| 32768 | 8.373 | 3914 | 0.478 | 0.057 |
+| 1048576 | not run yet | | 35.7 | |
+Per-part breakdown and the stage work behind it: next section once measured.
+
 ## Served path smoke (07:20Z, job smoke1; real adapter, interim decode vehicle = 1-token prefill rows)
 vLLM 0.32.0 + plugin with the mistral reasoning and tool parsers: a chat request with reasoning_effort "low" returned
 separate reasoning ("I need respond to user: ... traditional RYB ... vs additive RGB ...") and content ("Red, yellow,
