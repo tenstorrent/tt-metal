@@ -1,6 +1,6 @@
 # Qwen/Qwen4-35B-A3B on p300 (1×2 Blackhole, TP=2)
 
-**Status:** current: B=1 decode latency — HC-mix chain (MoE/GDN agent), QSA B=1 stages (QSA agent); prefill persistent-L1 fix + fusion gating (prefill agent); served validation at 122880 + deepswe-short (adapter) | started 2026-12-18T23:05Z | next: long-eval server (262144, buckets 1,2,8,32) validation, long evals gpqa198 / deepswe113 from ~04:46Z | decode DRAM util @ b1/32K: 0.341 (12.12 ms)
+**Status:** current: QSA select-deadlock fix verification (QSA agent), then served root + deepswe-short rerun at 122880 (adapter); B=1 decode latency (MoE/GDN, QSA agents); prefill L1 semaphore fix (prefill agent) | started 2026-12-19T00:10Z | next: long evals gpqa198 / deepswe113 on the validated root | decode DRAM util @ b1/32K: 0.341 (12.12 ms)
 
 (Full report is filled in as the run progresses; outcome sections below are current, running notes at the end.)
 
