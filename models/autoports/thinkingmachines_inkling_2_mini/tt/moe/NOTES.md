@@ -42,7 +42,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 18:14 | Dual streams with low input | 0.16 | 0.19 | 68397bf4ca6 overlaps down weights with gate and up loads and distributes router choices for groups of 16 tokens. |
 | 18:17 | Full high and low tiles | 0.18 | 0.14 | 18bf2a02791 computes 32 input rows at a time, merging and splitting residuals in adjacent destination tiles. |
 | 18:19 | Stage low terms concurrently | 0.18 | 0.12 | e5b796d5f44 reclaims schedule storage on prompts up to 1024 tokens for an independent second input buffer. |
-| 18:26 | Third direct launcher | 0.14 | active | 6eb81381f06 selects dual reads and distributed routing on X and XA through 1024 rows and retains the second setting on larger X and XA prompts. |
+| 18:26 | Third direct launcher | 0.14 | 0.10 | 6eb81381f06 selects dual reads and distributed routing on X and XA through 1024 rows and retains the second setting on larger X and XA prompts. |
 | 18:28 | Remove unsuccessful experiments | 0.06 | 0.03 | Preserved the active preprocessed C++ across 60 file and macro combinations. Compared all 200 launcher descriptor configurations on the CPU and retained all accuracy assertions. |
 
 ### Device results on 8f3296e606b
@@ -147,3 +147,19 @@ The 2048-row S time at visit 0 dropped from 6.86 to 4.99 ms. Using the same CPU 
 On 68397bf4ca6 distributing top-eight selection and issuing down weights on the writer passed all 24 comparisons at 32, 64, 128, 256, 512 and 1024 rows. XA at 128 rows ran in 1.283 and 1.360 ms on visits 0 and 5. The router completed in 55 µs on visit 0, versus 245 µs with serial selection on each 32-row stripe.
 
 The paired full-tile attempts 18bf2a02791 and e5b796d5f44 both failed numerical comparison on all elements at 128 rows on visit 0. The former took 2.11 ms and the latter 1.92 ms, both slower than the passing two-term path. The second buffer reduced input wait from 43 to 20 µs per wave but did not restore accuracy. These experiments, the slower S variant on two tiles and the alternate semaphore pipeline were removed from the current code. The commit IDs above retain the investigation and its original assertions.
+
+
+### Third launcher comparison
+
+6eb81381f06 passed all 42 direct-launch checks at visits 0 and 5 on the long prompt. All four TP ranks were identical to narrow decode on live rows. Every padded row was zero. The third mode applies distributed routing and dual weight reads when the low input is present and the prompt has at most 1024 rows. Longer prompts and all S calls take the same path as fast=2. Timings are milliseconds.
+
+| Rows | X fast=3 | XA fast=3 |
+|---:|---:|---:|
+| 128 | 1.287–1.357 | 1.295–1.361 |
+| 512 | 2.560–2.624 | 2.594–2.679 |
+| 1024 | 4.401–4.497 | 4.701–4.768 |
+| 2048 | 8.825–8.913 | 9.596–9.747 |
+
+The same compiled settings can exhibit timing variation. For example, at 128 positions on visit 0, S was 1.197 ms in the second test and 1.458 ms in the third despite selecting the same options. The 75% useful weight bandwidth goal is still unmet. The largest remaining performance gap is the long prompt. On the 2048-token XA input at visit 0, 136 waves each needed about 15 µs gathering inputs, 33 µs to finish SiTU after inputs, 6 µs at the activation barrier and 9 µs gathering activations. These are overlapping measurements on individual cores, so the component medians do not sum to the overall timing.
+
+CPU comparison after f02c09b384d also matched the post-format files against 6eb81381f06. It compared four kernel files across five precision settings and three flag combinations with C preprocessing and checked 200 launcher configurations through inert Python descriptor records. This is separate from the direct-launch device checks on 6eb81381f06.
