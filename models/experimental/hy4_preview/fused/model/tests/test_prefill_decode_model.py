@@ -111,8 +111,8 @@ def test_append_follows_the_stacks_pack(expect_error):
             assert ck.latent_scale == LATENT_SCALE == 1.0430 and append_form([], ck) == append_form([])
 
 
-def test_append_form_follows_hy4_kv_fp8_rounding_for_decode_only(monkeypatch):
-    """Finding 3: decode-only builds (no prefill stacks) follow HY4_KV_FP8_ROUNDING just like Hy4Adapter,
+def test_append_form_follows_hy4_kv_fp8_rounding_for_decode_only(monkeypatch, expect_error):
+    """Decode-only builds (no prefill stacks) follow HY4_KV_FP8_ROUNDING just like Hy4Adapter,
     and reject contradictions between explicit fp8_rounding and HY4_KV_FP8_ROUNDING or prefill caches."""
     cache = lambda **said: type("Cache", (), said)()
     today = ("truncate", LATENT_SCALE)
