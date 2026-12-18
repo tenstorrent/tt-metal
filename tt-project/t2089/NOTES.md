@@ -1,0 +1,39 @@
+# Task 2089: Flash voice on a cartoon-speaker prompt, wording arms (one blx04 job, seeds 42-44)
+
+Nobody listened. All times PST (2026-12-17).
+
+## State (18:47 PST)
+- Kit made from task 2086's kit by `scratch/mk2089.py`: `drive2089.py`, `job2089.sh`, `chain2089.sh`, `blx04-submit.sh`,
+  `env2089.yaml`, `job-w1.spec`. Copy on blx04: `/home/smarton/fasth3/data/t2089/kit` (ledger entry 11716, ends 12-24).
+- Prompt files: `/home/smarton/fasth3/data/t2089/in/prompt-{W1,W2,W3,JW}.txt`.
+- Dry run off the device passed (`scratch/dry2089.py ../drive2089.py`, made by `scratch/mkdry2089.py`): warm clip + 14 clips,
+  each call gets its arm's prompt and job 432's pictures and voice; stop on time and resend work.
+- One job only: phase `w1`, 14 clips, budget 570 s, TIMEOUT 600. Estimate 45 s warm + 14 x 18 s = about 300-350 s.
+
+## Arms (all first + last + voice, job 432's pictures and voice)
+- J s42: job 432's request as is. K s42: task 1785's cartoon one-speaker prompt (job 491's arm P).
+- W1 s42-44: K with `says clearly, in a calm voice, speaking with the voice of <Audio 1>: "The quick delivery ...`
+- W2 s42-44: K with `says clearly, in an adult man's calm low voice: "The quick delivery ...`
+- W3 s42-44: K with `says clearly, in an adult man's calm low voice, speaking with the voice of <Audio 1>: "The quick delivery ...`
+- JW s42-44: job 432's prompt with `and says cheerfully, in an adult man's calm low voice, speaking with the voice of <Audio 1>: "Welcome to Greenfield! ...`
+- In K, W1-W3 the speaker of the line is the rabbit (task 1785's prompt); in JW the wording is on the hedgehog's line.
+
+## Stop check (before any arm is read)
+- J: likeness within 0.10 of 0.02, frames sha256 3531904d5342147f... (job 432).
+- K: likeness within 0.10 of 0.02-0.06, frames sha256 starts b58d33c380e7b7e6 (job 491 `flash-swap-P-s42`,
+  full sha in `/home/smarton/fasth3/data/t2082/out/f1/rows.jsonl`).
+
+## Saved result to cite
+- Packet `/home/smarton/fasth3/data/flash-fl-voice-packet/` arm p6 (task 1870): job 432's case with the tagged prompt
+  ("<Audio 1> is the voice-timbre reference for <Subject 1>"), Flash 6, seed 42: likeness 0.04 (v6 0.02).
+
+## Next steps
+1. `ttp detach chain2089-w1 --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t2089/kit/chain2089.sh w1`
+   Done marker: `/home/smarton/fasth3/data/t2089/kit/chain2089-w1.done` (exit code); rows `/home/smarton/fasth3/data/t2089/out/w1/rows.jsonl`.
+2. Sound read on yyz2-c31u02 (copy of `t2086/scratch/sound2086.sh`, reader folder `/mnt/raid/smarton/fasth3-t1735/t2089` + ledger entry),
+   rows by a copy of `rows2086.py`, frames sheet by a copy of `look2086.py` (frames 0, 17, 120, 242; look at them).
+3. Listening files `flash-word-<arm>-s<seed>-raw.wav` in `/home/smarton/fasth3/private/t2073-flash-sound/listen/`.
+4. Notes FIRST then ROWS (baseline / look / verdict lines, wordings verbatim, 'nobody listened').
+5. `ttp obligation progress o1133 ...`, `ttp obligation receipt o1133 "<evidence>" --milestone flash-wording-rows`.
+6. result.json in this run's folder: `no_push`, `cells` (14), `message` for chat say-8f053ed8.
+First-pass line: a wording holds when likeness >= 0.45 on at least 2 of 3 seeds, pitch 100-135 Hz, line >= 9 of 11 words, scene still the cartoon scene.
