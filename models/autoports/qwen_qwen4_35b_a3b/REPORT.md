@@ -113,3 +113,11 @@
   rewrote proj_n's own body into infinite recursion; every RISC overflowed its stack. Bisect runs (b|a path off, L1
   margin measured at 184 KB, unpack-to-dest off, bf16 hyper state) excluded the other suspects before a diff review
   found it. Lesson applied: review the full diff of scripted edits before the device run.
+- 11:00 GDN attention half after the hang fix (fp32 hyper state, bf16 b|a, embedding on layer 0), all PASS on both chips:
+  | config | state PCC worst user | gdn out | hyper delta | device ticks (≈1.35 GHz) |
+  |---|---|---|---|---|
+  | B=1 | 0.9999995 | 0.99998 | 0.999913 | 222k (≈165 µs) |
+  | B=1 + emb | 0.9999957 | 0.99998 | 0.999954 | 270k (emb path, ≈200 µs) |
+  | B=32 | 0.9999978 | 0.99996 | 0.999895 | 976k (≈723 µs) |
+  | B=32 + emb | 0.9999917 (was 0.9999898 with bfp8 W_a) | 0.99998 | 0.999837 | 1028k |
+  The embedding path adds ~45k ticks at B=1 before the HC mix (row gathers); to move off the critical path later.
