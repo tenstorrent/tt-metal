@@ -315,6 +315,9 @@ FORCE_INLINE Att att_ctx(uint32_t idx, uint32_t pl) {
 #ifndef QSA_GRP_MCAST
 #define QSA_GRP_MCAST 1
 #endif
+#ifndef QSA_LDM
+#define QSA_LDM 1
+#endif
 #ifndef QSA_TIECAP
 #define QSA_TIECAP 1
 #endif
@@ -1054,12 +1057,17 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         // Merge of the per-core histograms: G == 1 local (no messages); G <= RS one level (members -> leader);
         // G > RS two levels (members -> sub-leader j % RS == 0, dense merge -> leader), so that no RISC merges
         // more than max(RS, G / RS) sparse lists per round.
-        const uint32_t hist = DMA("hist"), acc = hist + 1024, msg = hist + 2048, rmsg = hist + 4096, msg2 = hist + 5120;
+        // QSA_LDM: the selection's random-access arrays (radix histograms, small candidate lists, the gather-select
+        // and local-select quickselect arrays) live in BRISC local data memory (4 KB of .bss), not in L1
+        static uint32_t lbuf[QSA_LDM ? 1024 : 1];
+        const uint32_t hist = DMA("hist"), msg = hist + 2048, rmsg = hist + 4096, msg2 = hist + 5120;
+        uint32_t* const lb = QSA_LDM ? lbuf : reinterpret_cast<uint32_t*>(hist);  // hist area: 8 KB, same layout
+        const uint32_t acc = reinterpret_cast<uint32_t>(lb + 256);
         const uint32_t mb = raddr(XOOFF("mb")), res = DMA("res");
         const uint32_t smb_l = DMA("smb"), smb_r = raddr(NCT("off_dm") + NCT("doff_smb"));
         const uint32_t s_sub = get_semaphore(SEM_SUB);
-        uint32_t* const cand = reinterpret_cast<uint32_t*>(DMA("cand"));
-        uint32_t* const hp = reinterpret_cast<uint32_t*>(hist);
+        uint32_t* const cand = (QSA_LDM && c.nown * 16 <= 512) ? lb + 512 : reinterpret_cast<uint32_t*>(DMA("cand"));
+        uint32_t* const hp = lb;
         const bool two = c.G > RS;
         const uint32_t nsub = (c.G + RS - 1) / RS, q = c.j / RS, sl_j = q * RS;
         const uint32_t nmem = c.G - sl_j < RS ? c.G - sl_j : RS;
@@ -1120,7 +1128,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 wait_sem(s_ld, c.G);
                 invalidate_l1_cache();
                 stamp<cb_ts>(29);
-                uint32_t* const a = reinterpret_cast<uint32_t*>(hist);  // 8 KB: up to 2048 keys
+                uint32_t* const a = QSA_LDM ? lb : reinterpret_cast<uint32_t*>(hist);  // up to 1024 keys (nb <= 1024)
                 uint32_t tot = 0;
                 for (uint32_t s2 = 0; s2 < c.G; s2++) {
                     const uint32_t* const lp = reinterpret_cast<const uint32_t*>(XOA("mb") + s2 * 1088);
@@ -1164,17 +1172,18 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
             const uint32_t nkeys = c.nown * 16;
             uint32_t T0 = 0;
             if (nkeys > 2048) {
-                const uint32_t st = nkeys / 1024;
+                const uint32_t st = (nkeys + 1023) / 1024;  // <= 1024 samples
+                uint32_t* const sp = QSA_LDM ? lb : cand;
                 uint32_t ns = 0;
                 for (uint32_t i = 0; i < nkeys; i += st) {
                     const uint32_t key = kp[i];
                     if (key != INVALID_KEY) {
-                        cand[ns++] = key;
+                        sp[ns++] = key;
                     }
                 }
                 const uint32_t rk = (TOPK * 3 / 2) / st + 1;
                 if (ns > rk) {
-                    T0 = qsa_kth_largest(cand, ns, rk);
+                    T0 = qsa_kth_largest(sp, ns, rk);
                 }
             }
             stamp<cb_ts>(28);
@@ -1209,13 +1218,20 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                     }
                 }
             }
+            uint32_t* qa = cand;
+            if (QSA_LDM && ncand <= 1024) {
+                for (uint32_t e = 0; e < ncand; e++) {
+                    lb[e] = cand[e];
+                }
+                qa = lb;
+            }
             stamp<cb_ts>(29);
-            T = ncand >= need ? qsa_kth_largest(cand, ncand, need) : 0;
+            T = ncand >= need ? qsa_kth_largest(qa, ncand, need) : 0;
             if (QSA_TIECAP && ncand >= need) {
                 uint32_t gt = 0, eq = 0;
                 for (uint32_t e = 0; e < ncand; e++) {
-                    gt += cand[e] > T ? 1 : 0;
-                    eq += cand[e] == T ? 1 : 0;
+                    gt += qa[e] > T ? 1 : 0;
+                    eq += qa[e] == T ? 1 : 0;
                 }
                 tie = gt + eq > TOPK;
                 allowed = TOPK - gt;
@@ -1250,9 +1266,10 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 ncand = n2;
             }
             uint32_t dn = 1, Tn = 0;
-            uint32_t a_hist = hist;  // dense group histogram on the deciding core (the leader)
+            uint32_t a_hist =
+                reinterpret_cast<uint32_t>(hp);  // dense group histogram on the deciding core (the leader)
             if (c.G > 1) {
-                const uint32_t nbytes = compress(hist, mask + 1, msg);
+                const uint32_t nbytes = compress(reinterpret_cast<uint32_t>(hp), mask + 1, msg);
                 if (two) {
                     send_to(msg, nbytes, att_x(sl_a), att_y(sl_a), smb_r + (c.j - sl_j) * 1088, s_sub);
                     if (c.j == sl_j) {  // sub-leader: dense merge of its members, sparse list -> leader
