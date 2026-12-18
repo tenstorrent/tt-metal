@@ -1,4 +1,4 @@
-Current item: Pipeline routed expert sums using alternate input and result slots | Started 2026-12-18T12:18:53Z | Next: Measure the 4096 integration and raw overlaps | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
+Current item: Fix the shared staging panel name collision and rerun the exact checks | Started 2026-12-18T12:19:35Z | Next: Screen the full timeline of 4096 routing | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -666,3 +666,5 @@ On all 3556 layer-steps of HTTP 1797594523, level 4 W2 (19) cache at horizons 80
 1797596132 at a447febe31 after local KV and early release. Two prompt trials 128/4096/32768 averaged 60.741 ms/0.63959 s/5.50049 s (previous 61.31 ms/0.65928 s/5.62928 s), 129 ms gained at 32K. Audited layouts and complete prompt comparisons passed. Still 0.9 s over 32K served TTFT target even before service overhead.
 
 12:18 UTC. 1797596074 T4096 L5 final W2 scatter at 9245 µs, weighted sum completes at 10720. Sixteen weighted rows per worker per 128 rows, >10 µs each at the tail. Overlap the next row of 10×1536 bytes with current sum and retire the previous 2KiB output during the next sum. The 62.9 MB input costs at least 123 µs/chip, amid other traffic, barriers currently serialized. Ceiling ~1475 µs at the sum, ~0.3–0.6 ms at the layer after W2 overlap. Estimate 0.15 h. 1797596217 B8/16 selectors 0,1,9,13 exact. B16 times L5 597/597/595/596, L27 558/557/557/556, L61 578/576/575/576 µs. Only ~50 µs per full step, retest alongside capacity gains.
+
+12:19 UTC. 1797596241 intentionally disabled the resume cap. Single eviction twice, then two evictions twice, same first discrepancy on generated index 180 all four times. Replayed [448,545) on single vs [352,545) with the cap. Keep cap on. 1797596343 failed to compile the optional staged W1 path following a successful baseline. Two panel constants in one scope. Board wrapper initiated its post-unclean-exit reset. Rename only the staging constant and retest, estimate 0.03 h.

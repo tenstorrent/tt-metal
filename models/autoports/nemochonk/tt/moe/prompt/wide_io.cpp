@@ -139,20 +139,20 @@ void kernel_main() {
     // All shortcut workers have identical local CB addresses. Publish
     // the start of the 512-row ring before the first ready count.
     static_assert(shared_workers == 16);
-    constexpr uint32_t panel = rows > 2048 ? 256 : 128;
+    constexpr uint32_t shared_panel = rows > 2048 ? 256 : 128;
     const auto x = TensorAccessor(a, get_arg_val<uint32_t>(4), 6144);
     if (!first) {
         notify(shared, shared_workers, 3, get_write_ptr(27));
     }
     wait(0, 16);
-    for (uint32_t base = 0; base < rows; base += panel) {
-        const uint32_t p = base / panel;
+    for (uint32_t base = 0; base < rows; base += shared_panel) {
+        const uint32_t p = base / shared_panel;
         if (base >= 512) {
-            const uint32_t done = p - 512 / panel;
+            const uint32_t done = p - 512 / shared_panel;
             const uint32_t mask = 0x10101010u & (~0u << (8 * (3 - done % 4)));
             noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + done / 4)), mask);
         }
-        const auto end = base + panel < rows ? base + panel : rows;
+        const auto end = base + shared_panel < rows ? base + shared_panel : rows;
         for (uint32_t row = base; row < end; row += 32) {
             cb_reserve_back(25, 6);
             const auto dst = get_write_ptr(25);
