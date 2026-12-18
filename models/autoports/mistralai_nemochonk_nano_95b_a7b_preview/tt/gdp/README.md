@@ -231,7 +231,8 @@ so P1's ~170 tile-mm per item are ~12 us of matrix engine time; the scan is 32 t
 | op path: expand + recurrence + select (ms) | 1.96 | 6.82 |
 | chunked P1 + P2 + P3 (ms) | 0.68 + 0.37 + 0.43 = 1.48 | 1.74 + 1.34 + 1.07 = 4.15 |
 | GDP prefill layer, op -> chunked (ms) | 2.97 -> 2.45 | 11.31 -> 8.29 |
-| layer y relerr vs fp64 host (128 tokens), op -> chunked | 6.0e-3 -> 5.5e-3 | |
+| + gate / RMSNorm in P3's output stage (ms) | 2.27 | 7.45 |
+| layer y relerr vs fp64 host (128 tokens), op -> chunked -> + fused norm | 6.0e-3 -> 5.5e-3 -> 5.7e-3 | |
 | o relerr vs fp64 sequential (random, decay spikes, T=512 / 2048) | 2.0e-3 / 2.0e-3 | |
 | final state relerr | 1.6e-3 | |
 
@@ -240,4 +241,9 @@ against ~12 us of matrix-engine time: the rest is SFPU passes (exp, rounding), p
 Expected at design time: recurrence + layout 6.8 -> ~1.5-2 ms at 8192; reached 4.15 ms.
 What is left, by measured cost at 8192: P1 1.74 ms (per-item overheads above), the scan 1.34 ms (each of the 12
 cores reads its 64 KB A per chunk: per-core NoC inbound bound; splitting A's rows over 4 cores per head would cut
-it ~2x), P3 1.07 ms; and the gate / RMSNorm (0.95 ms, ttnn ops) can be fused into P3's output stage.
+it ~2x), P3 1.07 ms.
+**Gate / RMSNorm fused** (`GDP_FUSE_NORM`, commit 78cdcbe): P3 reads z from the projection and the o_norm tiles,
+computes p = o silu(z), the 64-sums of p^2 by one matmul with the ones tile, rsqrt, o_norm, and writes p in bf16
+(the wo input). Expected: the 0.95 ms of ttnn ops at 8192 -> ~0.1 ms more in P3; measured layer 8.29 -> 7.45 ms at
+8192 (P3 1.07 -> 1.19), 2.45 -> 2.27 ms at 2048.
+Prefill layer at 8192 now: proj 2.64 (ttnn matmul, HiFi4), conv 0.64, gates 0.30, P1 1.88, P2 1.45, P3 1.19, wo 0.42.
