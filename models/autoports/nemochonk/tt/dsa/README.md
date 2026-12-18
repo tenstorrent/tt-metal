@@ -1164,3 +1164,28 @@ skipped groups. Unscreened and deferred tiles examine both halves.
 In device probes with `--screen-rows --screen-bands --dump-row 31`,
 check every even and odd maximum against the raw score tile before
 checking winners.
+
+### Small-list finalization and narrower final merge
+
+Estimate 0.14 h. At the 262144 capture, 84.5% of layer-5 and 98.1%
+of layer-48 shard rows on the CPU had at most 2048 candidates at
+finalization. Bypass the 2048 histogram clears and send their IDs
+unchanged. An 8192-byte local NoC copy takes at least 0.19 µs per
+worker. Even four full rows per processor would cost 0.0015 µs per
+input token at T512. At 1797590044 prefix 1048064, the combined
+exchange, final selection, rescoring and stalls took 7.89 µs per token.
+Most winners are close in exponent, so the 11 highest bits offer
+little separation in a merge. For the final chronological path only,
+center 2048 bins on the middle incoming score and saturate both tails.
+On a crossing tail keep the original full selector. Otherwise rank
+the exact 16 remaining bits in two byte passes, retaining input order
+on ties. No additional L1 or DRAM. Aim for 0.5–1 µs per token saved.
+
+Implementation and initial tests took 0.035 h. Host differential tests
+matched chronologically ordered IDs across 4000 lists with 28,564,469
+total keys, including 731 fallbacks, ties, exact bin crossings and both
+saturated tails. Checked 67,371,008 forwarded ID bytes including padding
+in all eight positions, for each list length from 0 to 2048. The host
+mock used the simulated L1 address translation for both widths, with
+a second run under the address and undefined-behavior sanitizers.
+`--fast-tail` requires split merge and chronological output.

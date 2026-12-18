@@ -1,4 +1,4 @@
-Current item: Guard resumed prefix hits and seeded companion requests | Started 2026-12-18T11:21:29Z | Next: Concurrent HTTP floor accounting and expert schedule | B1 32768 decode DRAM utilization: 65.523% forward, 65.325% with sampling (seeded KV)
+Current item: Test compact sparse merge and B1 rank scheduling | Started 2026-12-18T11:23:15Z | Next: Probe expert prefill synchronization | B1 32768 decode DRAM utilization: 65.523% forward, 65.325% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1446,3 +1446,5 @@ Projection experiment estimate 0.14 h. Four pieces reduce latency to first dot p
 B1 expert 1797592839 exact. For schedule 3211271 + n × 4194304, n=0…7 mean µs 117.735/118.176/117.672/118.109/116.489/116.582/116.409/116.528. Prefer n=6 for full comparison, ceiling 37 µs vs 3211271. The six assignments include two positions per layer, timing one at each of three layers.
 
 External plugin 9042cc6 after GPQA shutdown. Optional device_seeded_companions handles seeded full-vocab rows next to host logprobs, bounded distribution and penalty rows. Host still receives logits. Unsupported masks and processors keep the prior sampling path. No extra weight read. Expect one extra sampler launch and token read only on mixed steps. Estimate 0.5–0.8 h. Isolated 307 plugin checks passed. Three structured-lane test failures in broader suite reproduced on e57671b with unexpected kernel_block_sizes. Isolated 51 guarded model tests include resumed-hit cap, estimate 0.20 h. A generated prefix may equal an unrelated user's cached prompt. Limit restoration at original prompt length upon preemption, preserving prompt-only GDP snapshots. Additional replay only on a collision.
+
+11:23 UTC. Cumulative per-request DRAM floor accounting in report_http.py verifies every sequence counter, every active ID, the TP replicas in the recorder, every scheduler bucket and exact number of generated intervals. Three synthetic CPU checks passed, including deliberate counter and ID corruption. Combined mixed sampling and resume changes 101 guarded CPU checks plus 7 environment checks passed. DSA fast tail estimate 0.12 h, aim 0.5–1 µs/token using small-list histogram bypass and narrow merge. CPU checked 28564469 keys, 4000 merges and 731 fallbacks including padding under ASan/UBSan.

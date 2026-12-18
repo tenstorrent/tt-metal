@@ -85,6 +85,7 @@ def run(
     half_attention,
     row_max,
     screen_bands,
+    fast_tail,
     multicast_halves,
     multicast_tiles,
     multicast_after,
@@ -252,6 +253,7 @@ def run(
         half_attention=half_attention,
         row_max=row_max,
         screen_bands=screen_bands,
+        fast_tail=fast_tail,
         multicast_halves=multicast_halves,
         multicast_tiles=multicast_tiles,
         multicast_after=multicast_after,
@@ -436,6 +438,7 @@ def run(
             or multicast_halves
             or multicast_tiles
             or multicast_after
+            or fast_tail
             or screen_rows
         )
         control = upload(torch.full((capacity, 1024), torch.nan, dtype=torch.bfloat16))
@@ -623,6 +626,7 @@ def check_case(mesh, args, ckpt, path):
                 a.half_attention,
                 a.row_max,
                 a.screen_bands,
+                a.fast_tail,
                 a.multicast_halves,
                 a.multicast_tiles,
                 a.multicast_after,
@@ -679,6 +683,7 @@ def main():
     parser.add_argument("--half-attention", action="store_true")
     parser.add_argument("--row-max", action="store_true")
     parser.add_argument("--screen-bands", action="store_true")
+    parser.add_argument("--fast-tail", action="store_true")
     parser.add_argument("--multicast-halves", action="store_true")
     parser.add_argument("--multicast-tiles", action="store_true")
     parser.add_argument("--multicast-after", type=int, default=0)

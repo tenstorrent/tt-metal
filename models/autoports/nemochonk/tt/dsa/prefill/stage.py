@@ -62,6 +62,7 @@ class DSA:
     prefetch_panels = False
     row_max = False
     screen_bands = False
+    fast_tail = False
     multicast_halves = False
     multicast_tiles = False
     multicast_after = 0
@@ -188,6 +189,7 @@ class DSA:
                     adaptive_compact=self.adaptive_compact,
                     row_max=self.row_max,
                     screen_bands=self.screen_bands,
+                    fast_tail=self.fast_tail,
                     multicast_halves=self.multicast_halves,
                     multicast_tiles=self.multicast_tiles,
                     multicast_after=self.multicast_after,
