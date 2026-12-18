@@ -212,7 +212,10 @@ def wide_min_p(h, label, traced=False):
     xb = x.to(torch.bfloat16).float()
     h.s.update_grammar_bitmask(pack(torch.ones(ROWS, V, dtype=torch.bool)))
     h.set_params([kinds[r // 4][2] for r in range(ROWS)], [kinds[r // 4][3] for r in range(ROWS)],
-                 [kinds[r // 4][1] for r in range(ROWS)], [0.005] * ROWS, [777 + 13 * r for r in range(ROWS)])
+                 [kinds[r // 4][1] for r in range(ROWS)], [0.005] * ROWS,
+                 # seeds far apart: each row's seed advances by 1 per draw, and rows whose seed ranges overlap repeat each
+                 # other's draws (the first version, 777 + 13 r, made 4 rows of a group correlated and failed at 5-7 sigma)
+                 [777 + 100003 * r for r in range(ROWS)])
     draws = [[] for _ in range(ROWS)]
     for _ in range(96):
         t = h.sample(grammar=True, traced=traced)
