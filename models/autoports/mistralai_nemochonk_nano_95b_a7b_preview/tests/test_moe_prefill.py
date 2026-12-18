@@ -174,10 +174,6 @@ def main():
                     print(f"RES T={T} router writer ticks (us; max / median over {rt.shape[0]} ranges): "
                           + ", ".join(f"{nm} {rt[:, i].max():.0f}/{rt[:, i].median():.0f}" for i, nm in enumerate(rn)),
                           flush=True)
-                cn = ["ctl idle", "tilize", "W1 phase", "W1 wait", "W2 phase", "W2 wait", "total"]
-                print(f"RES T={T} experts compute ticks (us; max / median over cores with work): "
-                      + ", ".join(f"{nm} {tk[busy, 16 + i].max():.0f}/{tk[busy, 16 + i].median():.0f}"
-                                  for i, nm in enumerate(cn)), flush=True)
                 print(f"RES T={T} stages (ms, synced): " + ", ".join(f"{k} {v:.3f}" for k, v in prof.items())
                       + f"; sum {sum(prof.values()):.3f}", flush=True)
                 touched = int(torch.unique(dbg["ids"]).numel())
