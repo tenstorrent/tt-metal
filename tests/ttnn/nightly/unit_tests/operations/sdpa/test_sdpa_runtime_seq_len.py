@@ -183,3 +183,41 @@ def test_sdpa_runtime_seq_len_rejects_streaming(device, expect_error) -> None:
         ttnn.transformer.scaled_dot_product_attention(
             t, t, t, is_causal=False, compute_kernel_config=compute_kernel_config, runtime_seq_len=True
         )
+
+
+# An unset k_chunk_size is stored as 0. The program hash runs before validate and
+# divides by the chunk sizes, so such a config must reach validate's error.
+def test_sdpa_runtime_seq_len_rejects_unset_k_chunk(device, expect_error) -> None:
+    t = ttnn.from_torch(torch.randn(1, 1, 64, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(), q_chunk_size=32
+    )
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(device.arch(), fp32_dest_acc_en=True)
+    with expect_error(RuntimeError, "k_chunk_size"):
+        ttnn.transformer.scaled_dot_product_attention(
+            t,
+            t,
+            t,
+            is_causal=False,
+            program_config=program_config,
+            compute_kernel_config=compute_kernel_config,
+            runtime_seq_len=True,
+        )
+
+
+def test_sdpa_runtime_seq_len_rejects_empty_grid(device, expect_error) -> None:
+    t = ttnn.from_torch(torch.randn(1, 1, 64, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(0, 0), q_chunk_size=32, k_chunk_size=32
+    )
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(device.arch(), fp32_dest_acc_en=True)
+    with expect_error(RuntimeError, "non-empty core grid"):
+        ttnn.transformer.scaled_dot_product_attention(
+            t,
+            t,
+            t,
+            is_causal=False,
+            program_config=program_config,
+            compute_kernel_config=compute_kernel_config,
+            runtime_seq_len=True,
+        )
