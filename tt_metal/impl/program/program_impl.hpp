@@ -239,7 +239,8 @@ struct BoundTensorFootprint {
     std::optional<size_t> buffer_id;
     // Sub-device whose local allocator owns this buffer, when allocated on a sub-device local allocator.
     std::optional<SubDeviceId> sub_device_id;
-    // Sharded L1/L1_SMALL cores, if the buffer is sharded (nullopt for interleaved).
+    // Narrowed L1/L1_SMALL core scope for per-core or range-lockstep allocations (nullopt for full-lockstep /
+    // interleaved access).
     std::optional<CoreRangeSet> cores;
     // Mesh coordinates that access this buffer (nullopt means all local devices in the mesh).
     std::optional<distributed::MeshCoordinateRangeSet> device_ranges;

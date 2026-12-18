@@ -92,8 +92,11 @@ public:
     // in address order. Scans every allocation.
     std::vector<std::pair<DeviceAddr, DeviceAddr>> get_allocated_ranges(BufferType buffer_type) const;
     // Live lockstep L1 allocations in address order with core scopes (nullopt for full-lockstep; populated for
-    // range-lockstep allocations).
-    std::vector<ScopedL1Allocation> get_lockstep_l1_allocations() const;
+    // range-lockstep allocations). When include_unowned is false, omits ranges not backed by a lockstep L1 Buffer in
+    // this allocator (such as HYBRID mirrored reservations from a mesh or sub-device allocator).
+    std::vector<ScopedL1Allocation> get_lockstep_l1_allocations(bool include_unowned = true) const;
+    // Whether this allocator directly owns any live lockstep L1 Buffer (excluding per-core and mirrored reservations).
+    bool has_owned_lockstep_l1_allocations() const;
     // Live DRAM allocations as disjoint per-bank [begin, end) ranges in address order. Scans every allocation.
     std::vector<std::pair<DeviceAddr, DeviceAddr>> get_dram_allocations() const;
     // Live per-core L1 allocations on bank_id (HYBRID mode) as uncoalesced disjoint [begin, end) ranges in address

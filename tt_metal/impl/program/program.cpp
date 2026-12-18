@@ -1089,11 +1089,13 @@ detail::BoundTensorFootprint detail::make_bound_buffer_footprint(
             owned->backing_buffer->impl().allocator_->get_allocation_size(local_cfg.buffer_type, mesh_buffer.address());
     }
     if (ref_buffer->buffer_type() == BufferType::L1 || ref_buffer->buffer_type() == BufferType::L1_SMALL) {
-        if (ref_buffer->buffer_distribution_spec().has_value()) {
-            const auto dist_cores = ref_buffer->buffer_distribution_spec()->cores_with_data();
-            footprint.cores = CoreRangeSet(ttsl::Span<const CoreCoord>(dist_cores));
-        } else if (ref_buffer->has_shard_spec()) {
-            footprint.cores = ref_buffer->shard_spec().grid();
+        if (ref_buffer->impl().per_core_allocation_ || ref_buffer->impl().range_lockstep_allocation_) {
+            if (ref_buffer->buffer_distribution_spec().has_value()) {
+                const auto dist_cores = ref_buffer->buffer_distribution_spec()->cores_with_data();
+                footprint.cores = CoreRangeSet(ttsl::Span<const CoreCoord>(dist_cores));
+            } else if (ref_buffer->has_shard_spec()) {
+                footprint.cores = ref_buffer->shard_spec().grid();
+            }
         }
         if (ref_buffer->impl().per_core_allocation_) {
             auto in_device_ranges = [&](const distributed::MeshCoordinate& coord) {
@@ -1126,6 +1128,32 @@ detail::BoundTensorFootprint detail::make_bound_buffer_footprint(
                 for (const auto& [core, addr] : dev_buf->impl().per_core_addresses_) {
                     footprint.per_core_ranges.push_back({.device_coord = coord, .core = core, .address = addr});
                 }
+            }
+        }
+    }
+    if (!footprint.allocated_size_per_bank.has_value() &&
+        (local_cfg.buffer_type == BufferType::DRAM || local_cfg.buffer_type == BufferType::L1 ||
+         local_cfg.buffer_type == BufferType::L1_SMALL)) {
+        const AllocatorImpl* target_alloc = nullptr;
+        if (distributed::MeshDevice* mesh_dev = mesh_buffer.device(); mesh_dev != nullptr) {
+            target_alloc = local_cfg.sub_device_id.has_value()
+                               ? mesh_dev->impl().find_allocator_impl(*local_cfg.sub_device_id)
+                               : mesh_dev->allocator_impl().get();
+        }
+        if (target_alloc == nullptr) {
+            target_alloc = ref_buffer->impl().allocator_;
+        }
+        if (target_alloc != nullptr) {
+            const auto& alloc_cfg = target_alloc->get_config();
+            if (local_cfg.buffer_type == BufferType::L1 &&
+                (alloc_cfg.allocator_mode == AllocatorMode::HYBRID || ref_buffer->impl().per_core_allocation_)) {
+                const uint32_t num_banks = is_sharded(ref_buffer->buffer_layout())
+                                               ? ref_buffer->num_cores().value()
+                                               : target_alloc->get_num_banks(BufferType::L1);
+                footprint.allocated_size_per_bank = calculate_bank_size_spread(
+                    ref_buffer->aligned_size(), ref_buffer->aligned_page_size(), num_banks, alloc_cfg.dram_alignment);
+            } else {
+                footprint.allocated_size_per_bank = tt::align(footprint.size_per_bank, alloc_cfg.dram_alignment);
             }
         }
     }

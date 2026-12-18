@@ -416,29 +416,43 @@ std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_allocated_rang
     }
 }
 
-std::vector<ScopedL1Allocation> AllocatorImpl::get_lockstep_l1_allocations() const {
+std::vector<ScopedL1Allocation> AllocatorImpl::get_lockstep_l1_allocations(bool include_unowned) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto ranges = l1_manager_->get_allocated_ranges();
-    std::unordered_map<DeviceAddr, CoreRangeSet> range_lockstep_cores;
+    std::unordered_map<DeviceAddr, std::optional<CoreRangeSet>> owned_lockstep_cores;
     for (const Buffer* buffer : allocated_buffers_) {
-        if (buffer->buffer_type() != BufferType::L1 || buffer->impl().per_core_allocation_ ||
-            !experimental::range_lockstep_allocation::is_range_lockstep_allocation(*buffer)) {
+        if (buffer->buffer_type() != BufferType::L1 || buffer->impl().per_core_allocation_) {
             continue;
         }
-        const std::vector<CoreCoord> cores =
-            allocator::range_lockstep_allocation_nodes(buffer->buffer_distribution_spec(), buffer->impl().shard_spec_);
-        range_lockstep_cores.emplace(buffer->address(), CoreRangeSet(ttsl::Span<const CoreCoord>(cores)));
+        std::optional<CoreRangeSet> cores;
+        if (experimental::range_lockstep_allocation::is_range_lockstep_allocation(*buffer)) {
+            const std::vector<CoreCoord> nodes = allocator::range_lockstep_allocation_nodes(
+                buffer->buffer_distribution_spec(), buffer->impl().shard_spec_);
+            cores = CoreRangeSet(ttsl::Span<const CoreCoord>(nodes));
+        }
+        owned_lockstep_cores.emplace(buffer->address(), std::move(cores));
     }
     std::vector<ScopedL1Allocation> result;
     result.reserve(ranges.size());
     for (const auto& [begin, end] : ranges) {
-        const auto it = range_lockstep_cores.find(begin);
-        result.push_back(ScopedL1Allocation{
-            .begin = begin,
-            .end = end,
-            .cores = it != range_lockstep_cores.end() ? std::optional<CoreRangeSet>(it->second) : std::nullopt});
+        const auto it = owned_lockstep_cores.find(begin);
+        if (it == owned_lockstep_cores.end()) {
+            if (!include_unowned) {
+                continue;
+            }
+            result.push_back(ScopedL1Allocation{.begin = begin, .end = end, .cores = std::nullopt});
+            continue;
+        }
+        result.push_back(ScopedL1Allocation{.begin = begin, .end = end, .cores = it->second});
     }
     return result;
+}
+
+bool AllocatorImpl::has_owned_lockstep_l1_allocations() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return std::any_of(allocated_buffers_.begin(), allocated_buffers_.end(), [](const Buffer* buffer) {
+        return buffer->buffer_type() == BufferType::L1 && !buffer->impl().per_core_allocation_;
+    });
 }
 
 std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_dram_allocations() const {

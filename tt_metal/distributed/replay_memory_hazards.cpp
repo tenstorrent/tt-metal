@@ -52,6 +52,52 @@ std::optional<std::pair<DeviceAddr, DeviceAddr>> find_first_scoped_l1_overlap(
     return std::nullopt;
 }
 
+RangeList filter_scoped_l1_allocations(
+    const std::vector<ScopedL1Allocation>& sorted_allocs, const std::optional<CoreRangeSet>& cores) {
+    RangeList result;
+    result.reserve(sorted_allocs.size());
+    for (const auto& alloc : sorted_allocs) {
+        if (!cores.has_value() || !alloc.cores.has_value() || alloc.cores->intersects(*cores)) {
+            result.emplace_back(alloc.begin, alloc.end);
+        }
+    }
+    return result;
+}
+
+RangeList filter_scoped_l1_allocations_for_core(
+    const std::vector<ScopedL1Allocation>& sorted_allocs, const CoreCoord& core) {
+    RangeList result;
+    result.reserve(sorted_allocs.size());
+    for (const auto& alloc : sorted_allocs) {
+        if (!alloc.cores.has_value() || alloc.cores->intersects(core)) {
+            result.emplace_back(alloc.begin, alloc.end);
+        }
+    }
+    return result;
+}
+
+struct ActiveSubDeviceAllocator {
+    SubDeviceId id;
+    const AllocatorImpl* allocator = nullptr;
+    CoreRangeSet cores;
+};
+
+std::vector<ActiveSubDeviceAllocator> collect_active_sub_device_allocators(
+    const distributed::MeshDevice& mesh_device, const AllocatorImpl* mesh_allocator) {
+    std::vector<ActiveSubDeviceAllocator> result;
+    for (const SubDeviceId sd_id : mesh_device.get_sub_device_ids()) {
+        const AllocatorImpl* sub_alloc = mesh_device.impl().find_allocator_impl(sd_id);
+        if (sub_alloc == nullptr || sub_alloc == mesh_allocator) {
+            continue;
+        }
+        result.push_back(ActiveSubDeviceAllocator{
+            .id = sd_id,
+            .allocator = sub_alloc,
+            .cores = mesh_device.worker_cores(HalProgrammableCoreType::TENSIX, sd_id)});
+    }
+    return result;
+}
+
 std::string_view buffer_type_name(BufferType buffer_type) {
     if (buffer_type == BufferType::DRAM) {
         return "DRAM";
@@ -220,6 +266,29 @@ RecordedCoreUsage make_recorded_core_usage(
     for (const auto& per_type : program.logical_cores()) {
         usage.logical_cores.insert(usage.logical_cores.end(), per_type.begin(), per_type.end());
     }
+    for (const auto& range : program.circular_buffers_unique_coreranges()) {
+        for (const auto& core : range) {
+            usage.logical_cores.push_back(core);
+        }
+    }
+    for (const auto& range : program.dataflow_buffers_unique_coreranges()) {
+        for (const auto& core : range) {
+            usage.logical_cores.push_back(core);
+        }
+    }
+    for (const auto& semaphore : program.semaphores()) {
+        if (semaphore.core_type() != CoreType::WORKER) {
+            continue;
+        }
+        for (const auto& range : semaphore.core_range_set().ranges()) {
+            for (const auto& core : range) {
+                usage.logical_cores.push_back(core);
+            }
+        }
+    }
+    std::sort(usage.logical_cores.begin(), usage.logical_cores.end());
+    usage.logical_cores.erase(
+        std::unique(usage.logical_cores.begin(), usage.logical_cores.end()), usage.logical_cores.end());
     return usage;
 }
 
@@ -234,18 +303,47 @@ void verify_ephemeral_l1_footprints(
     const auto& persistent_l1 = mesh_allocator->persistent_l1();
     const auto persistent_all = persistent_l1.occupied_ranges();
 
-    // Fast path for lockstep mode with no persistent L1 allocations: an O(1) frontier check.
-    if (!is_hybrid && persistent_all.empty()) {
-        const auto lowest = mesh_device.lowest_occupied_compute_l1_address(footprints.sub_device_ids);
+    bool any_phys_lockstep_l1 = false;
+    for (IDevice* dev : mesh_device.impl().get_devices()) {
+        if (dev->allocator_impl()->has_owned_lockstep_l1_allocations()) {
+            any_phys_lockstep_l1 = true;
+            break;
+        }
+    }
+
+    // Fast path for lockstep mode with no persistent L1 or direct physical-device lockstep allocations: an O(1)
+    // frontier check across global and all active sub-device local allocators.
+    if (!is_hybrid && persistent_all.empty() && !any_phys_lockstep_l1) {
+        const auto lowest = mesh_device.lowest_occupied_compute_l1_address(mesh_device.get_sub_device_ids());
         if (!lowest.has_value() || footprints.max_end <= *lowest) {
             return;
         }
     }
 
     const auto mesh_l1_allocs = mesh_allocator->get_lockstep_l1_allocations();
-    std::unordered_map<SubDeviceId, RangeList> sub_device_l1_ranges;
+    const auto active_sub_devices = collect_active_sub_device_allocators(mesh_device, mesh_allocator.get());
+    std::unordered_map<SubDeviceId, std::vector<ScopedL1Allocation>> sub_device_l1_allocs;
+    std::unordered_map<ChipId, std::vector<ScopedL1Allocation>> phys_lockstep_l1_by_dev;
     std::unordered_map<CoreCoord, RangeList> persistent_l1_by_core;
     std::map<std::pair<ChipId, uint32_t>, RangeList> per_core_l1_by_bank;
+
+    auto get_sub_device_l1 = [&](SubDeviceId sd_id,
+                                 const AllocatorImpl& sub_alloc) -> const std::vector<ScopedL1Allocation>& {
+        auto [it, inserted] = sub_device_l1_allocs.try_emplace(sd_id);
+        if (inserted) {
+            it->second = sub_alloc.get_lockstep_l1_allocations();
+        }
+        return it->second;
+    };
+
+    auto get_phys_lockstep_l1 = [&](ChipId dev_id,
+                                    const AllocatorImpl& phys_alloc) -> const std::vector<ScopedL1Allocation>& {
+        auto [it, inserted] = phys_lockstep_l1_by_dev.try_emplace(dev_id);
+        if (inserted) {
+            it->second = phys_alloc.get_lockstep_l1_allocations(/*include_unowned=*/false);
+        }
+        return it->second;
+    };
 
     auto get_per_core_l1 = [&](ChipId dev_id, const AllocatorImpl& phys_alloc, uint32_t bank_id) -> const RangeList& {
         auto [it, inserted] = per_core_l1_by_bank.try_emplace(std::pair{dev_id, bank_id});
@@ -270,13 +368,13 @@ void verify_ephemeral_l1_footprints(
                 overlap->second);
         }
 
-        const AllocatorImpl* sub_dev_allocator = mesh_device.impl().find_allocator_impl(region.sub_device_id);
-        if (sub_dev_allocator != nullptr && sub_dev_allocator != mesh_allocator.get()) {
-            auto [it, inserted] = sub_device_l1_ranges.try_emplace(region.sub_device_id);
-            if (inserted) {
-                it->second = sub_dev_allocator->get_allocated_ranges(BufferType::L1);
+        for (const auto& sub_dev : active_sub_devices) {
+            if (!sub_dev.cores.intersects(region.core_range)) {
+                continue;
             }
-            if (const auto overlap = find_first_overlap(it->second, region.begin, region.end)) {
+            const auto& sub_allocs = get_sub_device_l1(sub_dev.id, *sub_dev.allocator);
+            if (const auto overlap =
+                    find_first_scoped_l1_overlap(sub_allocs, region.core_range, region.begin, region.end)) {
                 TT_FATAL(
                     false,
                     "{} static CB/DFB/scratchpad region [{:#x}, {:#x}) on core range {} overlaps a live sub-device {} "
@@ -285,39 +383,55 @@ void verify_ephemeral_l1_footprints(
                     region.begin,
                     region.end,
                     region.core_range.str(),
-                    *region.sub_device_id,
+                    *sub_dev.id,
                     overlap->first,
                     overlap->second);
             }
         }
 
-        if (is_hybrid) {
-            for (const auto& coord : region.device_range) {
-                if (!mesh_device.impl().is_local(coord)) {
+        for (const auto& coord : region.device_range) {
+            if (!mesh_device.impl().is_local(coord)) {
+                continue;
+            }
+            auto* dev = mesh_device.impl().get_device(coord);
+            TT_FATAL(dev != nullptr, "Expected local device at mesh coordinate {} to be non-null", coord);
+            const auto& phys_alloc = dev->allocator_impl();
+            const auto& phys_lockstep_allocs = get_phys_lockstep_l1(dev->id(), *phys_alloc);
+            if (const auto overlap =
+                    find_first_scoped_l1_overlap(phys_lockstep_allocs, region.core_range, region.begin, region.end)) {
+                TT_FATAL(
+                    false,
+                    "{} static CB/DFB/scratchpad region [{:#x}, {:#x}) on core range {} (device {}) overlaps a live "
+                    "device lockstep L1 allocation at [{:#x}, {:#x})",
+                    caller,
+                    region.begin,
+                    region.end,
+                    region.core_range.str(),
+                    dev->id(),
+                    overlap->first,
+                    overlap->second);
+            }
+            if (!is_hybrid) {
+                continue;
+            }
+            for (const CoreCoord& core : region.core_range) {
+                const auto* bank_ids = phys_alloc->find_bank_ids(BufferType::L1, core);
+                if (bank_ids == nullptr || bank_ids->empty()) {
                     continue;
                 }
-                auto* dev = mesh_device.impl().get_device(coord);
-                TT_FATAL(dev != nullptr, "Expected local device at mesh coordinate {} to be non-null", coord);
-                const auto& phys_alloc = dev->allocator_impl();
-                for (const CoreCoord& core : region.core_range) {
-                    const auto* bank_ids = phys_alloc->find_bank_ids(BufferType::L1, core);
-                    if (bank_ids == nullptr || bank_ids->empty()) {
-                        continue;
-                    }
-                    const auto& per_core_ranges = get_per_core_l1(dev->id(), *phys_alloc, bank_ids->front());
-                    if (const auto overlap = find_first_overlap(per_core_ranges, region.begin, region.end)) {
-                        TT_FATAL(
-                            false,
-                            "{} static CB/DFB/scratchpad region [{:#x}, {:#x}) on core {} (device {}) overlaps a live "
-                            "per-core L1 allocation at [{:#x}, {:#x})",
-                            caller,
-                            region.begin,
-                            region.end,
-                            core.str(),
-                            dev->id(),
-                            overlap->first,
-                            overlap->second);
-                    }
+                const auto& per_core_ranges = get_per_core_l1(dev->id(), *phys_alloc, bank_ids->front());
+                if (const auto overlap = find_first_overlap(per_core_ranges, region.begin, region.end)) {
+                    TT_FATAL(
+                        false,
+                        "{} static CB/DFB/scratchpad region [{:#x}, {:#x}) on core {} (device {}) overlaps a live "
+                        "per-core L1 allocation at [{:#x}, {:#x})",
+                        caller,
+                        region.begin,
+                        region.end,
+                        core.str(),
+                        dev->id(),
+                        overlap->first,
+                        overlap->second);
                 }
             }
         }
@@ -383,28 +497,58 @@ void verify_bound_tensor_footprints(
     const auto& mesh_allocator = mesh_device.allocator_impl();
     const bool is_hybrid = mesh_allocator->get_config().allocator_mode == AllocatorMode::HYBRID;
     const auto& persistent_l1 = mesh_allocator->persistent_l1();
+    const auto active_sub_devices = collect_active_sub_device_allocators(mesh_device, mesh_allocator.get());
 
     std::optional<RangeList> dram_ranges;
-    std::optional<RangeList> l1_ranges;
     std::optional<RangeList> l1_small_ranges;
-    std::optional<std::vector<ScopedL1Allocation>> scoped_lockstep_l1;
-    std::unordered_map<CoreCoord, RangeList> lockstep_l1_by_core;
+    std::optional<std::vector<ScopedL1Allocation>> scoped_mesh_l1;
+    std::unordered_map<CoreCoord, RangeList> mesh_l1_by_core;
+    std::unordered_map<SubDeviceId, std::vector<ScopedL1Allocation>> sub_device_scoped_l1;
     std::unordered_map<uint32_t, RangeList> sub_device_ranges;
+    std::unordered_map<ChipId, std::vector<ScopedL1Allocation>> phys_lockstep_l1_by_dev;
+    std::map<std::pair<ChipId, BufferType>, RangeList> phys_ranges_by_dev_and_type;
     std::optional<RangeList> persistent_all_cache;
     std::unordered_map<CoreCoord, RangeList> persistent_by_core_cache;
     std::map<std::pair<ChipId, uint32_t>, RangeList> per_core_l1_by_bank;
 
-    auto get_lockstep_l1_for_core = [&](const CoreCoord& core) -> const RangeList& {
-        if (!scoped_lockstep_l1.has_value()) {
-            scoped_lockstep_l1 = mesh_allocator->get_lockstep_l1_allocations();
+    auto get_mesh_scoped_l1 = [&]() -> const std::vector<ScopedL1Allocation>& {
+        if (!scoped_mesh_l1.has_value()) {
+            scoped_mesh_l1 = mesh_allocator->get_lockstep_l1_allocations();
         }
-        auto [it, inserted] = lockstep_l1_by_core.try_emplace(core);
+        return *scoped_mesh_l1;
+    };
+
+    auto get_mesh_l1_for_core = [&](const CoreCoord& core) -> const RangeList& {
+        auto [it, inserted] = mesh_l1_by_core.try_emplace(core);
         if (inserted) {
-            for (const auto& alloc : *scoped_lockstep_l1) {
-                if (!alloc.cores.has_value() || alloc.cores->intersects(core)) {
-                    it->second.emplace_back(alloc.begin, alloc.end);
-                }
-            }
+            it->second = filter_scoped_l1_allocations_for_core(get_mesh_scoped_l1(), core);
+        }
+        return it->second;
+    };
+
+    auto get_sub_device_scoped_l1 = [&](SubDeviceId sd_id,
+                                        const AllocatorImpl& sub_alloc) -> const std::vector<ScopedL1Allocation>& {
+        auto [it, inserted] = sub_device_scoped_l1.try_emplace(sd_id);
+        if (inserted) {
+            it->second = sub_alloc.get_lockstep_l1_allocations();
+        }
+        return it->second;
+    };
+
+    auto get_phys_lockstep_l1 = [&](ChipId dev_id,
+                                    const AllocatorImpl& phys_alloc) -> const std::vector<ScopedL1Allocation>& {
+        auto [it, inserted] = phys_lockstep_l1_by_dev.try_emplace(dev_id);
+        if (inserted) {
+            it->second = phys_alloc.get_lockstep_l1_allocations(/*include_unowned=*/false);
+        }
+        return it->second;
+    };
+
+    auto get_phys_ranges =
+        [&](ChipId dev_id, const AllocatorImpl& phys_alloc, BufferType buffer_type) -> const RangeList& {
+        auto [it, inserted] = phys_ranges_by_dev_and_type.try_emplace(std::pair{dev_id, buffer_type});
+        if (inserted) {
+            it->second = phys_alloc.get_allocated_ranges(buffer_type);
         }
         return it->second;
     };
@@ -417,9 +561,9 @@ void verify_bound_tensor_footprints(
         return it->second;
     };
 
-    auto get_lockstep_ranges = [&](const AllocatorImpl& allocator,
-                                   BufferType buffer_type,
-                                   std::optional<SubDeviceId> sub_device_id) -> const RangeList& {
+    auto get_non_l1_ranges = [&](const AllocatorImpl& allocator,
+                                 BufferType buffer_type,
+                                 std::optional<SubDeviceId> sub_device_id) -> const RangeList& {
         if (sub_device_id.has_value() && &allocator != mesh_allocator.get()) {
             const uint32_t key = (static_cast<uint32_t>(**sub_device_id) << 8) | static_cast<uint32_t>(buffer_type);
             auto [it, inserted] = sub_device_ranges.try_emplace(key);
@@ -434,17 +578,29 @@ void verify_bound_tensor_footprints(
             }
             return *dram_ranges;
         }
-        if (buffer_type == BufferType::L1) {
-            if (!l1_ranges.has_value()) {
-                l1_ranges = allocator.get_allocated_ranges(BufferType::L1);
-            }
-            return *l1_ranges;
-        }
         TT_ASSERT(buffer_type == BufferType::L1_SMALL);
         if (!l1_small_ranges.has_value()) {
             l1_small_ranges = allocator.get_allocated_ranges(BufferType::L1_SMALL);
         }
         return *l1_small_ranges;
+    };
+
+    auto for_each_local_device = [&](const std::optional<distributed::MeshCoordinateRangeSet>& device_ranges,
+                                     auto&& fn) {
+        if (device_ranges.has_value()) {
+            for (const auto& coord : device_ranges->coords()) {
+                if (!mesh_device.impl().is_local(coord)) {
+                    continue;
+                }
+                auto* dev = mesh_device.impl().get_device(coord);
+                TT_FATAL(dev != nullptr, "Expected local device at mesh coordinate {} to be non-null", coord);
+                fn(dev);
+            }
+            return;
+        }
+        for (IDevice* dev : mesh_device.impl().get_devices()) {
+            fn(dev);
+        }
     };
 
     for (const auto& region : footprints) {
@@ -497,10 +653,39 @@ void verify_bound_tensor_footprints(
                     "per-core L1",
                     label);
                 check_overwrite_range(
-                    get_lockstep_l1_for_core(entry.core),
+                    get_mesh_l1_for_core(entry.core),
                     entry.address,
                     region.size_per_bank,
                     expected_lockstep_alloc_size,
+                    std::nullopt,
+                    nullptr,
+                    std::nullopt,
+                    "L1",
+                    label);
+                for (const auto& sub_dev : active_sub_devices) {
+                    if (!sub_dev.cores.intersects(entry.core)) {
+                        continue;
+                    }
+                    const auto sub_ranges = filter_scoped_l1_allocations_for_core(
+                        get_sub_device_scoped_l1(sub_dev.id, *sub_dev.allocator), entry.core);
+                    check_overwrite_range(
+                        sub_ranges,
+                        entry.address,
+                        region.size_per_bank,
+                        expected_lockstep_alloc_size,
+                        std::nullopt,
+                        nullptr,
+                        std::nullopt,
+                        "L1",
+                        label);
+                }
+                const auto phys_lockstep_ranges =
+                    filter_scoped_l1_allocations_for_core(get_phys_lockstep_l1(dev->id(), *phys_alloc), entry.core);
+                check_overwrite_range(
+                    phys_lockstep_ranges,
+                    entry.address,
+                    region.size_per_bank,
+                    expected_per_core_alloc_size,
                     std::nullopt,
                     nullptr,
                     std::nullopt,
@@ -518,87 +703,170 @@ void verify_bound_tensor_footprints(
             continue;
         }
 
-        const auto& target_allocator =
-            region.sub_device_id.has_value() ? mesh_device.allocator_impl(*region.sub_device_id) : mesh_allocator;
+        const AllocatorImpl* target_allocator = region.sub_device_id.has_value()
+                                                    ? mesh_device.impl().find_allocator_impl(*region.sub_device_id)
+                                                    : mesh_allocator.get();
+        const AllocatorImpl* sizing_allocator = target_allocator != nullptr ? target_allocator : mesh_allocator.get();
         const DeviceAddr expected_alloc_size = region.allocated_size_per_bank.value_or(
-            tt::align(region.size_per_bank, target_allocator->get_config().dram_alignment));
-        const auto& allocations = get_lockstep_ranges(*target_allocator, region.buffer_type, region.sub_device_id);
-        check_overwrite_range(
-            allocations,
-            region.address,
-            region.size_per_bank,
-            expected_alloc_size,
-            region.buffer_id,
-            target_allocator.get(),
-            std::nullopt,
-            space_name,
-            label);
+            tt::align(region.size_per_bank, sizing_allocator->get_config().dram_alignment));
 
-        if (region.buffer_type == BufferType::L1 && target_allocator.get() == mesh_allocator.get()) {
-            if (is_hybrid) {
-                auto check_device_per_core = [&](IDevice* dev) {
-                    const auto& phys_alloc = dev->allocator_impl();
-                    const DeviceAddr expected_per_core_alloc_size = region.allocated_size_per_bank.value_or(
-                        tt::align(region.size_per_bank, phys_alloc->get_config().dram_alignment));
-                    if (region.cores.has_value()) {
-                        for (const CoreCoord& core : corerange_to_cores(*region.cores)) {
-                            const auto* bank_ids = phys_alloc->find_bank_ids(BufferType::L1, core);
-                            if (bank_ids == nullptr || bank_ids->empty()) {
-                                continue;
-                            }
-                            const auto& per_core_allocs = get_per_core_l1(dev->id(), *phys_alloc, bank_ids->front());
-                            check_overwrite_range(
-                                per_core_allocs,
-                                region.address,
-                                region.size_per_bank,
-                                expected_per_core_alloc_size,
-                                std::nullopt,
-                                nullptr,
-                                std::nullopt,
-                                "per-core L1",
-                                label);
-                        }
-                    } else {
-                        const uint32_t num_banks = phys_alloc->get_num_banks(BufferType::L1);
-                        for (uint32_t bank_id = 0; bank_id < num_banks; ++bank_id) {
-                            const auto& per_core_allocs = get_per_core_l1(dev->id(), *phys_alloc, bank_id);
-                            check_overwrite_range(
-                                per_core_allocs,
-                                region.address,
-                                region.size_per_bank,
-                                expected_per_core_alloc_size,
-                                std::nullopt,
-                                nullptr,
-                                std::nullopt,
-                                "per-core L1",
-                                label);
-                        }
-                    }
-                };
-                if (region.device_ranges.has_value()) {
-                    for (const auto& coord : region.device_ranges->coords()) {
-                        if (!mesh_device.impl().is_local(coord)) {
-                            continue;
-                        }
-                        auto* dev = mesh_device.impl().get_device(coord);
-                        TT_FATAL(dev != nullptr, "Expected local device at mesh coordinate {} to be non-null", coord);
-                        check_device_per_core(dev);
-                    }
-                } else {
-                    for (IDevice* dev : mesh_device.impl().get_devices()) {
-                        check_device_per_core(dev);
-                    }
-                }
+        if (region.buffer_type != BufferType::L1) {
+            if (target_allocator != nullptr) {
+                const auto& allocations =
+                    get_non_l1_ranges(*target_allocator, region.buffer_type, region.sub_device_id);
+                check_overwrite_range(
+                    allocations,
+                    region.address,
+                    region.size_per_bank,
+                    expected_alloc_size,
+                    region.buffer_id,
+                    target_allocator,
+                    std::nullopt,
+                    space_name,
+                    label);
             }
-            check_no_persistent_l1_overlap(
-                persistent_l1,
-                persistent_all_cache,
-                persistent_by_core_cache,
-                region.cores,
+            for_each_local_device(region.device_ranges, [&](IDevice* dev) {
+                const auto& phys_alloc = dev->allocator_impl();
+                const auto& phys_ranges = get_phys_ranges(dev->id(), *phys_alloc, region.buffer_type);
+                if (!phys_ranges.empty()) {
+                    check_overwrite_range(
+                        phys_ranges,
+                        region.address,
+                        region.size_per_bank,
+                        expected_alloc_size,
+                        std::nullopt,
+                        nullptr,
+                        std::nullopt,
+                        space_name,
+                        label);
+                }
+            });
+            continue;
+        }
+
+        std::optional<CoreRangeSet> effective_cores = region.cores;
+        if (!effective_cores.has_value() && region.sub_device_id.has_value()) {
+            const auto& active_ids = mesh_device.get_sub_device_ids();
+            if (std::find(active_ids.begin(), active_ids.end(), *region.sub_device_id) != active_ids.end()) {
+                effective_cores = mesh_device.worker_cores(HalProgrammableCoreType::TENSIX, *region.sub_device_id);
+            }
+        }
+
+        if (target_allocator != nullptr) {
+            const auto& target_scoped = (target_allocator == mesh_allocator.get())
+                                            ? get_mesh_scoped_l1()
+                                            : get_sub_device_scoped_l1(*region.sub_device_id, *target_allocator);
+            const auto target_ranges = filter_scoped_l1_allocations(target_scoped, effective_cores);
+            check_overwrite_range(
+                target_ranges,
                 region.address,
-                region.address + region.size_per_bank,
+                region.size_per_bank,
+                expected_alloc_size,
+                region.buffer_id,
+                target_allocator,
+                std::nullopt,
+                space_name,
                 label);
         }
+
+        if (target_allocator != mesh_allocator.get()) {
+            const auto mesh_ranges = filter_scoped_l1_allocations(get_mesh_scoped_l1(), effective_cores);
+            check_overwrite_range(
+                mesh_ranges,
+                region.address,
+                region.size_per_bank,
+                expected_alloc_size,
+                std::nullopt,
+                nullptr,
+                std::nullopt,
+                space_name,
+                label);
+        }
+
+        for (const auto& sub_dev : active_sub_devices) {
+            if (sub_dev.allocator == target_allocator) {
+                continue;
+            }
+            if (effective_cores.has_value() && !sub_dev.cores.intersects(*effective_cores)) {
+                continue;
+            }
+            const auto sub_ranges =
+                filter_scoped_l1_allocations(get_sub_device_scoped_l1(sub_dev.id, *sub_dev.allocator), effective_cores);
+            check_overwrite_range(
+                sub_ranges,
+                region.address,
+                region.size_per_bank,
+                expected_alloc_size,
+                std::nullopt,
+                nullptr,
+                std::nullopt,
+                space_name,
+                label);
+        }
+
+        for_each_local_device(region.device_ranges, [&](IDevice* dev) {
+            const auto& phys_alloc = dev->allocator_impl();
+            const DeviceAddr expected_phys_alloc_size = region.allocated_size_per_bank.value_or(
+                tt::align(region.size_per_bank, phys_alloc->get_config().dram_alignment));
+            const auto phys_lockstep_ranges =
+                filter_scoped_l1_allocations(get_phys_lockstep_l1(dev->id(), *phys_alloc), effective_cores);
+            check_overwrite_range(
+                phys_lockstep_ranges,
+                region.address,
+                region.size_per_bank,
+                expected_phys_alloc_size,
+                std::nullopt,
+                nullptr,
+                std::nullopt,
+                space_name,
+                label);
+            if (!is_hybrid) {
+                return;
+            }
+            if (effective_cores.has_value()) {
+                for (const CoreCoord& core : corerange_to_cores(*effective_cores)) {
+                    const auto* bank_ids = phys_alloc->find_bank_ids(BufferType::L1, core);
+                    if (bank_ids == nullptr || bank_ids->empty()) {
+                        continue;
+                    }
+                    const auto& per_core_allocs = get_per_core_l1(dev->id(), *phys_alloc, bank_ids->front());
+                    check_overwrite_range(
+                        per_core_allocs,
+                        region.address,
+                        region.size_per_bank,
+                        expected_phys_alloc_size,
+                        std::nullopt,
+                        nullptr,
+                        std::nullopt,
+                        "per-core L1",
+                        label);
+                }
+            } else {
+                const uint32_t num_banks = phys_alloc->get_num_banks(BufferType::L1);
+                for (uint32_t bank_id = 0; bank_id < num_banks; ++bank_id) {
+                    const auto& per_core_allocs = get_per_core_l1(dev->id(), *phys_alloc, bank_id);
+                    check_overwrite_range(
+                        per_core_allocs,
+                        region.address,
+                        region.size_per_bank,
+                        expected_phys_alloc_size,
+                        std::nullopt,
+                        nullptr,
+                        std::nullopt,
+                        "per-core L1",
+                        label);
+                }
+            }
+        });
+
+        check_no_persistent_l1_overlap(
+            persistent_l1,
+            persistent_all_cache,
+            persistent_by_core_cache,
+            effective_cores,
+            region.address,
+            region.address + region.size_per_bank,
+            label);
     }
 }
 
