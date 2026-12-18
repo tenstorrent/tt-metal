@@ -79,6 +79,8 @@ public:
     // PRVB2 (DESIGN §2.45): the call's L1-sharded output geometry (cost2d::out_sg_pack; 0: none), set by l1s_choice for
     // its 2D plans' Io (one Planner per call)
     uint64_t out_sg = 0;
+    // R2D2 (DESIGN §2.56): the call's L1-sharded input's shard grid (cost2d::Io::in_sg; 0: none), set by l1s_choice
+    uint64_t in_sg = 0;
     // NWT R1: sparse_matmul (the weight [E, K, N]; cost2d::plan_sparse): nullopt where no configuration fits
     std::optional<PlanC> plan_sparse(uint32_t M, const cost2d::SparseShape& sp, bool in_l1, bool out_l1);
 
