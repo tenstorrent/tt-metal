@@ -196,7 +196,10 @@ class DecodeLayerM:
         # Half-0 cores (bank workers) read on NOC0 and write on NOC1; half-1 cores (partners) the other way round:
         # partners reading on NOC0 share the bank worker's router (probe: 16 readers 357-371 GB/s), on NOC1 428-459.
         self.halves = [[c for o, c in enumerate(self.cores) if o % 2 == h] for h in (0, 1)]
-        self.ring_tiles = ring_tiles or int(os.environ.get("GEMMA4_RING_TILES", "560"))
+        # Weight ring: as many bfp8 tiles as fit between the static CBs and the persistent L1 buffers (floor 942080).
+        # Non-ring static CB bytes measured from the clash reports: 158144 at TH 4, 282560 at TH 16 (linear in TH).
+        auto = (942080 - 8192 - (116672 + 10368 * self.th)) // 1088 // 8 * 8
+        self.ring_tiles = ring_tiles or int(os.environ.get("GEMMA4_RING_TILES", str(auto)))
         # constant tiles in DRAM
         self.ones = ttnn.from_torch(torch.ones(32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
 
