@@ -1,0 +1,51 @@
+# Hybrid KV plan for 1,048,576 tokens
+
+This is a design and a CPU planner check. Device allocation and live serving are unverified. The proposal keeps the pinned plugin and all KV precision, convolution precision, context and attention masks unchanged.
+
+## Physical allocation
+
+The loop produces 48 logical visits from 24 layers. Global visits are 5, 11, 17, 23, 29, 35, 41 and 47. The remaining 40 use a 1,024-token causal window. Checkpoint layer numbers repeat, but each visit needs independent history. The current homogeneous adapter allocates one complete buffer set per visit. Each 128-token page uses the following device storage per chip and per visit.
+
+| State in decoder/graph.py cache_pages | Bytes |
+|---|---:|
+| K and V, each two BF16 heads of width 128 | 131,072 |
+| Last three raw K and V vectors for two heads | 3,072 |
+| Two FP32 post-reduction histories, each three rows of 2,304 | 55,296 |
+| Total | 189,440 |
+
+vLLM groups visits of equal attention type with eight layers per group. It gives each group its own logical-to-physical block table and leases page IDs from one common pool. The groups can share the same eight buffer sets because physical block IDs used concurrently by different groups are disjoint. For each group, block ID b belongs to all eight layers in that group, one page at offset b in each buffer set. The entire history tuple uses the same block ID. Convolution touches at most three previous tokens, already inside the 1,024-token local window.
+
+The CPU probe uses pinned vLLM's LBNHC planner and reconstructs the plugin's layer-to-buffer map from tensor offsets and layer strides. With ascending logical names, visits 0, 6, …, 42 use the first group table, 1, 7, …, 43 use the second and so on. The sixth table is global. Visits 0 through 5 share buffer set 0, visits 6 through 11 share set 1 and so on. Assert this layout at startup and validate the allocation triples. Avoid treating a repeated physical weight index, or a shared buffer index, as a group index.
+
+## Sizing
+
+For an explicit context C and pool P ≥ C, async scheduling at PP1 and chunk size K reserves at most 2K in-flight tokens. Each sliding group has an upstream admission bound of ceil(min(C,1023+2K)/128)+1 blocks. For K=2048 that is 41. The floor for one full-length request plus B output reservations is ceil(C/128)+5×41+1+B, including the null page. With the plugin hybrid sizing flag and sliding_window=1024 the heuristic is ceil((P+B×(128+8×1024))/128). The plugin uses the larger of the two. Headroom is a scheduling bound for one maximum-length request plus output reservations. Sixteen simultaneous maximum-length prompts would need a much larger pool.
+
+The following planner cases passed at B16, K=2048, P=C. Device values include both tap histories but exclude allocator rounding, model weights, trace reservation and workspaces.
+
+| C | Floor | Planned blocks | Hybrid GiB/chip | Homogeneous GiB/chip |
+|---:|---:|---:|---:|---:|
+| 65,536 | 734 | 1,552 | 2.19 | 4.47 |
+| 131,072 | 1,246 | 2,064 | 2.91 | 8.81 |
+| 262,144 | 2,270 | 3,088 | 4.36 | 17.48 |
+| 524,288 | 4,318 | 5,136 | 7.25 | 34.82 |
+| 1,048,576 | 8,414 | 9,232 | 13.03 | 69.51 |
+
+At B1 and C=P=1,048,576 the admission floor dominates and gives 8,399 blocks. For B16 the raw model estimate of 12.84 GiB and 13.03 GiB of pages leave about 6 GiB of nominal DRAM for everything else. Measure free bytes per bank with ttnn.get_memory_view after loading weights, then again after allocation and warmup. The plugin computes a synthetic byte budget and never measures available TT memory.
+
+## Hook and graph changes
+
+1. Keep stand-in and offline uniform callers on the single-table path. For hybrid serving, expose a class-callable get_kv_cache_spec(vllm_config) keyed by model.layers.i.self_attn for all 48 logical visits. Use torch.bfloat16, block_size 128, **eight** KV heads and head_size 128, with FullAttentionSpec globally and SlidingWindowSpec(sliding_window=1024) locally. The plugin divides the head count by TP4. Set _HYBRID_KV_CACHE_GROUPS_ENABLED on the hybrid adapter. Check get_sliding_window() resolves to 1024 via InklingTextConfig's alias. Expand local_layer_ids in the scheduling overlay to all 40 logical indices so derived layer_types reflect the loop. Reject disabled hybrid management on this path before allocating.
+2. Implement allocate_kv_cache_per_layer(per_layer_specs). Validate 48 triples of ((N,2,128,128), dtype, tensor_idx), eight distinct indices with the sharing pattern above. Call cache_pages once per index and construct a 48-entry list of aliases. Preserve the list's identity throughout warmup and execution. A single-group layout would return 48 distinct indices, so fail early on that discrepancy for long contexts.
+3. Accept page_tables_per_layer on both forwards. Use the plugin's per-layer list in visit order, slice to the token rows, check membership in each expected group and upload one table per group. Group zero's page_table covers only one set of local visits. Keep six persistent page tensors in every decoder Plan and wide Prompt. Bind each descriptor and all its attention and post-reduction convolution kernels to its own visit's table. Include the dynamic prompt's trailing start and valid fields in every wide table. A 1M-token context needs 8,192 absolute columns and 32 KiB per row. Six B16 tables total 3 MiB per refresh. Pad columns to multiples of 16 as today. Verify the additional dynamic header space stays separate from the wide attention's 8,192-entry array.
+4. Warmup can assign six distinct scratch IDs, one per group, for a single active row. For real requests validate required entries in [1,N). Keep absolute columns, including null or stale evicted IDs before the window. Global pages must be present from zero. Local pages must cover max(0,start−1023) through end−1 for each prefill slice, or max(0,pos−1023) through pos on decode. Check only the IDs used by computation. Never compact columns, apply a modulo to the absolute position, or read old local pages. Decoder Schedule and wide Task already start their local reads at pos−1023. The 3-tap history must cross 128-token boundaries via the preceding physical page.
+5. Update AsyncDecode on both reload_inputs and reload_page_table. The pinned plugin's _page_tables_changed compares every group. On table-only refresh use initial_positions+advanced and the saved active rows, leave persistent token and position buffers untouched, and preserve sampler seed state. Repack all groups on request movement. On a stable resident step no upload is needed. The CPU plugin may create new padded objects for visits in the same group, so identity is insufficient to determine membership.
+6. A prefix hit can include null entries before the local window. SlidingWindowManager requires eight consecutive cached blocks per local group at a full-page resume boundary. The prior three convolution rows therefore survive. Always resume from the scheduler's exact hit length, which can shrink if a local page has been recycled.
+
+## Validation order
+
+- Run the CPU sizing check from the checkout using `VLLM_PLUGINS="" VLLM_NO_USAGE_STATS=1 HF_HUB_OFFLINE=1 python_env/bin/python -m models.autoports.thinkingmachines_inkling_2_mini.tests.hybrid_plan --context 1048576`. The test imports the upstream planner only and applies the pinned worker's sizing formulas. It asserts the six groups and all 48 aliases.
+- Compare homogeneous and shared-page logits at equal precision with scattered, disjoint physical IDs across all six groups. Exercise 127/128/129 and 1023/1024/1025, an unaligned multi-page prefill, page-only refresh, a cold/resumed suffix, active masks and row movement. Poison old pages, reassign them to a different group and check its contents after the original request advances. Test early eviction under pressure.
+- Check actual memory and traced warmup at 1M context. Exercise the final absolute page with synthetic sparse fixtures, then measure real prompt lengths as required by the accuracy suite. Synthetic indexing checks establish address coverage only. Repeat the live comparisons in tests/SERVED.md, TTI, eval scans and accepted trajectory replay with async scheduling and prefix caching enabled.
+
+The standalone investigation and CPU probe took about 0.06 h. Estimate 0.35 h for the first adapter and graph experiment plus 0.20 h for device and serving checks, excluding queue time and true long-prefill runtime.
