@@ -17,7 +17,7 @@ Keep WideReduce alive through the last replay of its captured programs. Each exc
 
 Append 16 entries to the decoder's 16-padded int32 table. With `dynamic=True`, the first row's final two entries hold the absolute start and valid length. The host must provide `padded_rows - 32 < valid_rows <= padded_rows` and page IDs covering the three prior tokens and every new token. The writer reads this metadata on every replay before requesting a page table span.
 
-The dynamic replay trial started at 16:56 UTC with a 0.12 h estimate. Validation pending.
+The dynamic replay trial started at 16:56 UTC with a 0.12 h estimate. It took 0.10 h including queue time. bfbd6e8c18b passed 13 static and dynamic cases plus a captured replay with start changed from 0 to 5 and length from 128 to 119. Dynamic 128/2048 took 111.14/1573.37 µs.
 
 ### Fused convolution
 

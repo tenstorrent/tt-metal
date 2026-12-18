@@ -48,7 +48,7 @@ def validate_grid(mesh, root):
         assert tuple(observed[:2]) == (left + i % 9, origin[1] + i // 9)
 
 
-def program(tensors, rows, writer_rows=0):
+def program(tensors, rows, writer_rows=0, *, precision=None):
     import ttnn
 
     from ..fabric import fp32_compute_config
@@ -60,10 +60,17 @@ def program(tensors, rows, writer_rows=0):
     compute = fp32_compute_config(
         math_fidelity=ttnn.MathFidelity.HiFi4, unpack_to_dest_fp32=FP32_COPIES, math_approx_mode=False
     )
+    factor = []
+    if precision is not None:
+        assert rows <= 16
+        factor = [weights.pop().buffer_address()]
     addresses = [w.buffer_address() for w in weights]
     flags = [("INK_MOE_WRITER_ROWS", str(writer_rows))] if writer_rows else []
     if writer_rows:
         flags.append(("INK_MOE_TRIM", "1"))
+    if precision is not None:
+        flags.append(("INK_MOE_OUTER", "1"))
+        flags.extend(("INK_MOE_LOW_" + term, "1") for term in precision)
     extra = [addresses[2]] if writer_rows else []
     scratch = [buffer(cores, 51, ttnn.bfloat16, 16)] if writer_rows else []
     return ttnn.ProgramDescriptor(
@@ -73,7 +80,7 @@ def program(tensors, rows, writer_rows=0):
                 cores,
                 weights,
                 ttnn.ReaderConfigDescriptor(),
-                [(c, [*addresses, i]) for i, c in enumerate(coords)],
+                [(c, [*addresses, i, *factor]) for i, c in enumerate(coords)],
                 flags,
             ),
             kernel(
@@ -106,7 +113,7 @@ def upload(mesh, host, shard=False):
     return ttnn.to_device(values, mesh)
 
 
-def cpu_packed(packed, x, ids, scale):
+def cpu_packed(packed, x, ids, scale, *, factors=None, low_a=False):
     """Run the same TP partition and BF16 round points in torch using the kernel layouts."""
     result = []
     for _, _, pair, down in packed:
@@ -115,8 +122,16 @@ def cpu_packed(packed, x, ids, scale):
             rows, slots = torch.where(ids == expert)
             a = pair.view(128, 9, 2, 2304, 32)[expert].float()
             gate, up = (x[rows] @ a).permute(1, 2, 0, 3).flatten(2).unbind()
+            if factors is not None:
+                gate = gate * factors[expert, 0]
+                up = up * factors[expert, 0]
             act = (gate / 4).tanh() * gate.sigmoid() * (up / 25).tanh() * 100
-            weighted = (act * scale[rows, slots, None]).bfloat16().float()
+            scaled = act * scale[rows, slots, None]
+            if factors is not None:
+                scaled *= factors[expert, 1]
+            weighted = scaled.bfloat16().float()
+            if low_a:
+                weighted += (scaled - weighted).bfloat16().float()
             b = down.view(128, 72, 288, 32)[expert].float()
             y[rows] += (weighted @ b).transpose(0, 1).flatten(1)
         result.append(y)

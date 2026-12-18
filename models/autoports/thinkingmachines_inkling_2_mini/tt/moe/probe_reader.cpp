@@ -12,5 +12,10 @@ void kernel_main() {
         TensorAccessor(a, get_arg_val<uint32_t>(0)),
         TensorAccessor(b, get_arg_val<uint32_t>(1)),
         TensorAccessor(c, get_arg_val<uint32_t>(2)),
+#ifdef INK_MOE_OUTER
+        TensorAccessor(d, get_arg_val<uint32_t>(3)),
+        TensorAccessor(b, get_arg_val<uint32_t>(5)));
+#else
         TensorAccessor(d, get_arg_val<uint32_t>(3)));
+#endif
 }

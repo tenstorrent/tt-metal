@@ -9,8 +9,20 @@ namespace ink::moe {
 // A wave has eight expert slots. Column c of row e in the 9x8 worker array
 // owns channels 32*c..32*c+31 of the e-th expert. All 72 workers participate
 // in the down projection, each owning one 32-channel output stripe.
-template <bool Profile = false, typename Router, typename Bias, typename Pair, typename Down>
-inline void reader(uint32_t worker, const Router& router, const Bias& bias, const Pair& pair, const Down& down) {
+template <
+    bool Profile = false,
+    typename Router,
+    typename Bias,
+    typename Pair,
+    typename Down,
+    typename Factors = uint32_t>
+inline void reader(
+    uint32_t worker,
+    const Router& router,
+    const Bias& bias,
+    const Pair& pair,
+    const Down& down,
+    [[maybe_unused]] const Factors& factors = {}) {
     const Noc noc;
     if (worker < 4) {
         DataflowBuffer b(43);
@@ -20,6 +32,14 @@ inline void reader(uint32_t worker, const Router& router, const Bias& bias, cons
         b.push_back(1);
         ink::stream<1, 72, 8>(router, worker * 72);
     }
+    DataflowBuffer meta(50), weights(48);
+#ifdef INK_MOE_OUTER
+    meta.reserve_back(1);
+    // The top-left face carries interleaved gate/up and down factors,
+    // 128 FP32 pairs. Leave room below for wave-local metadata.
+    noc.async_read(factors, meta, 1024, {.page_id = 0}, {.offset_bytes = 2048});
+    noc.async_read_barrier();
+#endif
     Semaphore<>(6).wait_min(2);
     const auto schedule = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(DataflowBuffer(42).get_read_ptr() + 4096);
     const uint32_t waves = schedule[0];
@@ -28,8 +48,16 @@ inline void reader(uint32_t worker, const Router& router, const Bias& bias, cons
             (schedule - 256)[64 + index] = get_timestamp_32b();
         }
     };
-    DataflowBuffer meta(50), weights(48);
+#ifdef INK_MOE_OUTER
+    auto* records = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta.get_write_ptr());
+    for (uint32_t i = 0; i < waves; ++i) {
+        const uint32_t expert = schedule[1 + i * 8 + worker / 9];
+        records[2 + i * 2] = records[512 + expert * 2];
+        records[3 + i * 2] = records[513 + expert * 2];
+    }
+#else
     meta.reserve_back(1);
+#endif
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta.get_write_ptr()) = waves;
 #ifdef INK_MOE_TRIM
     const uint32_t tail = schedule[129];

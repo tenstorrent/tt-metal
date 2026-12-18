@@ -248,7 +248,11 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
         mark(6 + wave * 3);
         barrier(72 + rows + 72 * (wave + 1), 3 + wave);
         mark(7 + wave * 3);
+#ifdef INK_MOE_LOW_A
+        const uint32_t bytes = rows == 1 ? 32 : 2048;
+#else
         const uint32_t bytes = rows == 1 ? 32 : rows <= 16 ? 1024 : 2048;
+#endif
         for (uint32_t j = 0; j < 72; ++j) {
             const uint32_t peer = (j + worker) % 72;
 #ifdef INK_MOE_TRIM
@@ -267,6 +271,10 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
             read(0);
             if (rows == 1) {
                 read(512);
+#ifdef INK_MOE_LOW_A
+                read(1024);
+                read(1536);
+#endif
             }
         }
         noc.async_read_barrier();
