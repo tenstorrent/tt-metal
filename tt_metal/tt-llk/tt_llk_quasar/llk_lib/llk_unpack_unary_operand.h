@@ -235,7 +235,8 @@ inline void _llk_unpack_unary_operand_transpose_mop_config_(const std::uint32_t 
  * For DEST_TO_SRCB with a 16-bit Dest and ELWADD: SrcB is zeroed with its dvalid set and SrcA is unpacked from CB, through Unpacker0 and the SrcA format as for
  * any DEST_TO_SRCB op. ELWADD accumulates SrcA into Dest on that zero SrcB with no move (addition commutes). ELWSUB and ELWMUL keep the dummy dvalid NOP and
  * their move.
- * A one row unpack on Unpacker1 (@ref retag_insn_for_cleared_srcb) comes before every clear, so a SrcB last written packed reads as zero once cleared.
+ * A one row unpack on Unpacker1 (@ref retag_insn_for_cleared_srcb) comes before every clear, that is once per face, so a SrcB last written packed reads as
+ * zero once cleared.
  * For DEST_TO_SRCB with a 32-bit Dest: SrcB is filled by MOVD2B (gets dummy dvalid NOP), SrcA is unpacked from CB.
  * MOP inner loop iterates over NUM_FACES, END_OP advances the tile counter.
  * @tparam UNP_SEL: The original unpack selector (not used directly for reuse_dest dispatch)
@@ -315,7 +316,8 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
                                                                             buf_desc_id,
                                                                             1 /*SetDatValid*/);
         // MOP: outer=num_tiles, inner=num_faces
-        // Each inner iteration: NOP (dvalid for dummy src) + FACE_INC (unpack face + inc src face)
+        // Each inner iteration: face_nop_op (the dummy dvalid NOP, the zero-clear NOP, or for ELWADD with DEST_TO_SRCB the retag and the clear NOP) + FACE_INC
+        // (unpack face + inc src face)
         // END_OP: increment CB tile counter after all faces of a tile are processed
         ckernel_template temp(num_tiles, tensor_shape.total_num_faces(), face_nop_op, face_inc_op);
         temp.set_end_op(TT_OP_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, CB_UNP, 1 /*Value*/));
@@ -327,7 +329,8 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
                                               ? TT_OP_UNPACR0_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/)
                                               : TT_OP_UNPACR1_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/);
         // MOP: outer=num_tiles, inner=num_faces
-        // Each inner iteration: NOP (dvalid for dummy src) + FACE_INC (unpack face + inc src face)
+        // Each inner iteration: face_nop_op (the dummy dvalid NOP, the zero-clear NOP, or for ELWADD with DEST_TO_SRCB the retag and the clear NOP) + FACE_INC
+        // (unpack face + inc src face)
         ckernel_template temp(num_tiles, tensor_shape.total_num_faces(), face_nop_op, face_inc_op);
         temp.program_bank0_sw_cntl(instrn_buffer);
     }
