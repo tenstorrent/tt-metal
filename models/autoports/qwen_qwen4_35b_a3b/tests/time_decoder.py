@@ -5,7 +5,8 @@ The caches are zero (timing only; accuracy lives in tests/acc_decode.py). Every 
 layers read their full KV / indexer span (sparse top-512 path above 2048 tokens). Two traces per step as served
 (trace A = layer 0, then the PLE upload, then trace B); the PLE upload itself is left out here.
 Env: B (users, default 1), CTX (default 4096), N (timed steps, default 20), PROG=1 (per-program traced time),
-HOST=n (n steps of the served loop: token read + PLE upload between the two traces, no sync).
+HOST=n (n steps of the served loop: token read + PLE upload between the two traces, no sync),
+ROUTES=text (MoE routes forced to fp32 routes of B random acc_text positions: realistic expert union at B=32).
 Prints ms/step and the DRAM utilization against tools/roofline.py's floor."""
 import os
 import subprocess
@@ -53,7 +54,18 @@ def main():
         for u in range(32):
             state.page_table[u, :] = [(u % B) * mbu + j for j in range(mbu)]
         t0 = time.time()
-        dec = Qwen4Decoder(md, L, state, B=B)
+        routes = os.environ.get("ROUTES", "")  # "text": MoE routes forced to fp32 routes of B random acc_text positions
+        dec = Qwen4Decoder(md, L, state, B=B, forced=bool(routes))
+        if routes:
+            r = torch.load(
+                "/home/vkovacevic/bringup-qwen4-p300/cache/qwen4_goldens/acc_text_router_ids.pt", weights_only=False
+            )
+            g = torch.Generator().manual_seed(0)
+            sel = torch.randperm(next(iter(r.values())).shape[0], generator=g)[:B]
+            for li in dec.moe:
+                dec.set_forced(li, r[li][sel])
+            un = [len(set(r[li][sel].flatten().tolist())) for li in dec.moe]
+            print(f"ROUTES text: experts per layer mean {sum(un)/len(un):.1f} (fp32 routes of {B} random positions)")
         print(f"build {time.time()-t0:.1f} s: programs A {len(dec.prog_a)}, B {len(dec.prog_b)}")
         pos = torch.zeros(1, 32, dtype=torch.int32)
         pos[0, :B] = CTX - 1
