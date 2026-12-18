@@ -28,6 +28,7 @@ class Attention:
     in_width = 2304
     done = 8
     index_mode = None
+    index_timing = None
     index_groups = 4
     chronological = False
 
@@ -101,6 +102,7 @@ class Attention:
             block,
             input_stride=self.in_width,
             index_mode=mode,
+            timing=self.index_timing,
             chronological=self.chronological or long_table,
             groups=groups,
             batch=batch,
