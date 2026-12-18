@@ -23,7 +23,6 @@ Arrays keep the rank and dtype the tensor has in ttml (a linear weight is ``[1, 
 from __future__ import annotations
 
 import json
-import operator
 import os
 import zlib
 from collections.abc import Callable, Iterable, Iterator, KeysView, Mapping, Sequence, Set as AbstractSet
@@ -32,9 +31,17 @@ from dataclasses import dataclass
 from math import prod
 from typing import Any
 
-import ml_dtypes
 import numpy as np
 import ttnn
+
+from ttml.common.utils import (
+    BF16_DTYPE as _BF16_DTYPE,
+    finite_range,
+    iter_bounded_chunks as _iter_bounded_chunks,
+    native_dtype,
+    range_fits_dtype,
+    validate_int_arg,
+)
 
 from ._boxes import Box
 from ._coordinator import Group, LoopbackTransport, checked_payload, current_group, state_hash
@@ -79,8 +86,6 @@ from ._state_dict import (
 )
 from ._topology import Chunk, chunk_boxes
 
-_BF16_DTYPE = np.dtype(ml_dtypes.bfloat16)
-_BF16_RANGE_BLOCK = 2 * 1024 * 1024  # 2M elements (8 MiB float32 temporary)
 _CHUNK_BLOCK_ELEMS = 1024 * 1024  # 1M elements (bounded temporary for F16 scan & non-contiguous CRC)
 _FLOAT_DTYPES = frozenset({"BF16", "F32"})
 _FLOAT_INPUT_DTYPES = frozenset({_BF16_DTYPE, np.dtype(np.float16), np.dtype(np.float32)})
@@ -141,12 +146,7 @@ def _validate_ranks(ranks: Sequence[int], rank: int, size: int) -> tuple[int, ..
         raise TypeError(f"ranks must be a sequence of rank ints or None, got {type(ranks).__name__}")
     members: list[int] = []
     for item in ranks:
-        if isinstance(item, (bool, np.bool_)):
-            raise TypeError("ranks elements must be int, not bool")
-        try:
-            idx = operator.index(item)
-        except TypeError:
-            raise TypeError(f"ranks elements must be int, got {type(item).__name__}") from None
+        idx = validate_int_arg(item, "ranks elements")
         if idx < 0 or idx >= size:
             raise ValueError(f"rank {idx} is out of range for world size {size}")
         if members and idx <= members[-1]:
@@ -442,51 +442,6 @@ def from_canonical(canonical: np.ndarray, transform, global_shape) -> np.ndarray
     return out
 
 
-def _bf16_range(arr: np.ndarray) -> tuple[np.float32, np.float32]:
-    """Min and max of a non-empty bfloat16 array via float32 blocks, short-circuiting on NaN/Inf.
-
-    NumPy's min/max on ``ml_dtypes.bfloat16`` is unvectorised; widening to float32 is exact and keeps the temporary
-    bounded to ``_BF16_RANGE_BLOCK`` elements.
-    """
-    flat = arr.ravel(order="K") if (arr.flags.c_contiguous or arr.flags.f_contiguous) else arr.flat
-    lo = hi = None
-    for s in range(0, arr.size, _BF16_RANGE_BLOCK):
-        blk = flat[s : s + _BF16_RANGE_BLOCK].astype(np.float32)
-        blo, bhi = blk.min(), blk.max()
-        if not (np.isfinite(blo) and np.isfinite(bhi)):
-            return blo, bhi
-        if lo is None or blo < lo:
-            lo = blo
-        if hi is None or bhi > hi:
-            hi = bhi
-    assert lo is not None and hi is not None
-    return lo, hi
-
-
-def _iter_bounded_chunks(arr: np.ndarray, block_elems: int) -> Iterator[np.ndarray]:
-    """Yield C-order slices of *arr* each bounded to ~*block_elems* elements.
-
-    Slices along the first axis with extent > 1 (recursing inward if one slice still exceeds *block_elems*) so
-    non-contiguous 4-D ``(1, 1, R, C)`` tensors and 1-D strided views stay within the block memory budget.
-    """
-    if arr.size <= block_elems:
-        yield arr
-        return
-    for axis, dim in enumerate(arr.shape):
-        if dim <= 1:
-            continue
-        stride_elems = arr.size // dim
-        prefix = (slice(None),) * axis
-        if stride_elems <= block_elems:
-            step = max(1, block_elems // stride_elems)
-            for s in range(0, dim, step):
-                yield arr[prefix + (slice(s, s + step),)]
-            return
-        for idx in range(dim):
-            yield from _iter_bounded_chunks(arr[prefix + (slice(idx, idx + 1),)], block_elems)
-        return
-
-
 def _has_nonfinite_f16(arr: np.ndarray) -> bool:
     """Fast NaN/Inf check for float16 via uint16 exponent-all-ones test in bounded blocks.
 
@@ -515,7 +470,7 @@ def _check_assign_dtype(name: str, arr: np.ndarray, target_dtype: str, *, op_nam
         supported = ", ".join(sorted(LOGICAL_DTYPES))
         raise DtypeMismatchError(f"{name}: {op_name} supports {supported} parameters, not {target_dtype}")
     target = np.dtype(LOGICAL_DTYPES[target_dtype])
-    native = arr.dtype if arr.dtype.byteorder in ("=", "|") else arr.dtype.newbyteorder("=")
+    native = native_dtype(arr.dtype)
     if target_dtype in _FLOAT_DTYPES:
         if native not in _FLOAT_INPUT_DTYPES:
             if np.issubdtype(native, np.floating):
@@ -531,12 +486,14 @@ def _check_assign_dtype(name: str, arr: np.ndarray, target_dtype: str, *, op_nam
                     raise CheckpointError(f"{name}: array contains non-finite values (NaN or Inf)")
                 return
             with np.errstate(over="ignore", invalid="ignore"):
-                lo, hi = _bf16_range(arr) if native == _BF16_DTYPE else (arr.min(), arr.max())
+                lo, hi = (
+                    finite_range(arr, widen_f32=True, stop_on_nonfinite=True)
+                    if native == _BF16_DTYPE
+                    else (arr.min(), arr.max())
+                )
                 if not (np.isfinite(lo) and np.isfinite(hi)):
                     raise CheckpointError(f"{name}: array contains non-finite values (NaN or Inf)")
-                if native != target and not (
-                    np.isfinite(np.asarray(lo).astype(target)) and np.isfinite(np.asarray(hi).astype(target))
-                ):
+                if native != target and not range_fits_dtype(lo, hi, target):
                     raise DtypeMismatchError(
                         f"{name}: converting {arr.dtype} array to {target_dtype} overflows to non-finite values"
                     )

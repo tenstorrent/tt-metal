@@ -819,7 +819,9 @@ def test_assign_canonical_converts_one_parameter_at_a_time(monkeypatch):
 def test_bf16_range_blocks_handles_extremes_non_finite_and_strided(expect_error, monkeypatch):
     """Blocked float32 range checks for bfloat16 match direct min/max across block boundaries, extremes,
     ``-0.0``, NaN/Inf in any block, and non-contiguous views."""
-    monkeypatch.setattr(canonical_module, "_BF16_RANGE_BLOCK", 5)
+    from ttml.common import utils as common_utils
+
+    monkeypatch.setattr(common_utils, "FINITE_RANGE_BLOCK", 5)
     bf16_max = ml_dtypes.finfo(ml_dtypes.bfloat16).max
 
     # 13 elements -> blocks of 5, 5, 3; includes -0.0 and +/- bf16 max across blocks.
@@ -827,7 +829,7 @@ def test_bf16_range_blocks_handles_extremes_non_finite_and_strided(expect_error,
         [-0.0, 1.0, -2.5, 0.5, 3.0, -bf16_max, 0.25, 4.0, -1.0, 2.0, 0.0, bf16_max, -0.5],
         dtype=ml_dtypes.bfloat16,
     )
-    lo, hi = canonical_module._bf16_range(vals)
+    lo, hi = common_utils.finite_range(vals, widen_f32=True, stop_on_nonfinite=True)
     assert lo == np.float32(-bf16_max) and hi == np.float32(bf16_max)
     canonical_module._check_assign_dtype("w", vals, "BF16")
     canonical_module._check_assign_dtype("w", vals, "F32")
@@ -844,11 +846,17 @@ def test_bf16_range_blocks_handles_extremes_non_finite_and_strided(expect_error,
     grid = np.arange(-12, 12, dtype=ml_dtypes.bfloat16).reshape(4, 6)
     f_contig = np.asfortranarray(grid)
     assert f_contig.flags.f_contiguous and not f_contig.flags.c_contiguous
-    assert canonical_module._bf16_range(f_contig) == (np.float32(-12.0), np.float32(11.0))
+    assert common_utils.finite_range(f_contig, widen_f32=True, stop_on_nonfinite=True) == (
+        np.float32(-12.0),
+        np.float32(11.0),
+    )
 
     strided = np.arange(-24, 24, dtype=ml_dtypes.bfloat16).reshape(6, 8)[::2, ::2]
     assert not strided.flags.c_contiguous and not strided.flags.f_contiguous
-    assert canonical_module._bf16_range(strided) == (np.float32(-24.0), np.float32(14.0))
+    assert common_utils.finite_range(strided, widen_f32=True, stop_on_nonfinite=True) == (
+        np.float32(-24.0),
+        np.float32(14.0),
+    )
     canonical_module._check_assign_dtype("w", strided, "BF16")
 
     strided_bad = np.arange(48, dtype=ml_dtypes.bfloat16).reshape(6, 8)
