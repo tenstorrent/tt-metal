@@ -14,6 +14,10 @@ void kernel_main() {
     constexpr auto args = TensorAccessorArgs<9>();
     const uint32_t index = get_arg_val<uint32_t>(0), rows = get_arg_val<uint32_t>(1);
     uint32_t sync = 6;
+#ifdef NEMO_L1_X
+    const uint32_t helpers = get_arg_val<uint32_t>(6);
+    sync += 1 + helpers;
+#endif
     for (uint32_t pass = first; pass < stop; ++pass) {
         const uint32_t kgroups = pass ? groups : 1;
         const uint32_t ngroups = pass ? 1 : groups;
@@ -40,13 +44,28 @@ void kernel_main() {
                 for (uint32_t i = 0; i < m; ++i) {
                     cb_reserve_back(0, ktiles);
                     uint32_t p = get_write_ptr(0);
-                    for (uint32_t t = 0; t < 32 && start + i * 32 + t < rows; ++t) {
-                        for (uint32_t g = 0; g < kgroups; ++g) {
-                            auto address = src.get_noc_addr((start + i * 32 + t) * kgroups + g);
-                            noc_async_read(address, p, src_page);
-                            p += src_page;
+#ifdef NEMO_L1_X
+                    if (pass == 0) {
+                        // Rotate source order to spread simultaneous reads over all helpers.
+                        for (uint32_t j = 0; j < 32; ++j) {
+                            uint32_t t = (index + j) % 32;
+                            uint32_t row = start + i * 32 + t;
+                            if (row >= rows) {
+                                continue;
+                            }
+                            uint32_t xy = get_arg_val<uint32_t>(7 + row % helpers);
+                            auto addr = get_noc_addr(xy >> 16, xy & 65535, get_write_ptr(52) + (row / helpers) * 6144);
+                            noc_async_read(addr, p + t * 6144, 6144);
                         }
-                    }
+                    } else
+#endif
+                        for (uint32_t t = 0; t < 32 && start + i * 32 + t < rows; ++t) {
+                            for (uint32_t g = 0; g < kgroups; ++g) {
+                                auto address = src.get_noc_addr((start + i * 32 + t) * kgroups + g);
+                                noc_async_read(address, p, src_page);
+                                p += src_page;
+                            }
+                        }
                     // Padded rows are independent GEMM rows and never published.
                     noc_async_read_barrier();
                     cb_push_back(0, ktiles);

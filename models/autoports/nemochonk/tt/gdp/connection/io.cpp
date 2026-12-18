@@ -47,6 +47,9 @@ void kernel_main() {
             read_res(i);
             cb_wait_front(10, 3);
             noc_async_write(get_read_ptr(10), x.get_noc_addr(i), 6144);
+#ifdef NEMO_L1_X
+            noc_async_write(get_read_ptr(10), get_noc_addr(get_write_ptr(52) + (i / workers) * 6144), 6144);
+#endif
 #ifdef NEMO_TILED_X
             // Three consecutive K tiles share one 6144-byte DRAM page.
             // Each producer owns one complete row of every K tile.

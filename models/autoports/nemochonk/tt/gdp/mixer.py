@@ -81,12 +81,13 @@ class ProjectionPair:
         self.layout = stream._BankStreamOp(self.mesh, decode.readers, exclude=(*avoid, (0, 1), (0, 2)))
         self.workers = [a[0] for a in self.layout.assignments]
 
-    def fragment(self, x, projected, mixed, partial, rows, first, stop, sync, tiled=None):
+    def fragment(self, x, projected, mixed, partial, rows, first, stop, sync, tiled=None, helpers=None):
         pair = self.decode
         m = 4 if tiled is not None else 1 if rows <= 32 else 2
         k = self.stage.out_k
         down = 12 // pair.readers
         chunk = 6 if tiled is not None else math.gcd(96, k)
+        tagged = bool(self.mode & 16) and not self.dsa and tiled is None
         tiles = 96 * pair.cols + down * k
         grid = self.layout.cores
         if tiled is not None:
@@ -100,12 +101,16 @@ class ProjectionPair:
                 cb(grid, [16], m, BF16),
             ]
         else:
-            cbs = [cb(grid, [i], n, BF16) for i, n in [(0, 96), (1, chunk * 2), (2, 96 * m), (16, m * 2)]]
+            cbs = [
+                cb(grid, [i], n, BF16)
+                for i, n in [(0, 96), (1, chunk * (4 if tagged else 2)), (2, 96 * m), (16, m * 2)]
+            ]
         if self.profile is not None:
             assert not self.dsa and len(self.workers) <= 48
             cbs.append(cb(grid, [51], 1, BF16))
         rt, wt, ct = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        for c, b, r, _ in self.layout.assignments:
+        helper_xy = coords(self.mesh, helpers) if helpers else []
+        for c, b, r, vc in self.layout.assignments:
             index = b * pair.readers + r
             src = x if tiled is None else tiled
             if self.dsa:
@@ -113,8 +118,8 @@ class ProjectionPair:
                 assert lower % (32 * pair.cols) == upper % (32 * pair.cols) == 0
                 if lower <= index * pair.cols * 32 < upper:
                     src = self.stage.normalized_x
-            rt[c.x][c.y] = [pair.weights.buffer_address(), b, r * tiles * 2048, rows]
-            deps = []
+            rt[c.x][c.y] = [pair.weights.buffer_address(), b, r * tiles * 2048, rows, vc]
+            deps = [len(helper_xy), *helper_xy] if helpers else []
             for i in range(first, stop):
                 deps.extend(sync(c, ("up", "down")[i]))
             wt[c.x][c.y] = [
@@ -145,6 +150,8 @@ class ProjectionPair:
                     if name == "compute"
                     else []
                 )
+                + ([("NEMO_L1_X", "1")] if helpers else [])
+                + ([("NEMO_TAGGED", "1")] if tagged else [])
                 + ([("NEMO_TILED_X", "1")] if tiled is not None else [])
                 + (
                     [("NEMO_PROFILE", str(self.profile.buffer_address()))]
@@ -233,6 +240,7 @@ class ProjectionPair:
 
         else:
             tiled = None
+            helpers = None
             if wide is not None:
                 if self.mode & 4:
                     tiled = exchange.scratch("tiled_norm", math.ceil(max(rows, exchange.capacity) / 128) * 128, 3072)
@@ -251,6 +259,11 @@ class ProjectionPair:
                     last=("down", self.workers),
                 )
                 edge.profile = self.profile
+                if self.mode & 8:
+                    assert tiled is None
+                    if rows <= 512:
+                        edge.local_x = grid
+                        helpers = edge.helpers
                 grid = grid.merge(edge.reserved)
             history, memory = (stage.history, stage.state) if cache is None else cache
             state = [stage.packed, history, memory]
@@ -271,7 +284,7 @@ class ProjectionPair:
             )
             if metadata is not None:
                 state.append(metadata)
-            parts = [(*body, [*state, self.mask]), self.fragment(*args, 0, 2, sync, tiled=tiled)]
+            parts = [(*body, [*state, self.mask]), self.fragment(*args, 0, 2, sync, tiled=tiled, helpers=helpers)]
             run = (
                 edge.bind(parts, [projected, mixed])
                 if wide is not None

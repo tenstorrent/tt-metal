@@ -11,7 +11,10 @@ uint64_t remote(uint32_t xy, uint32_t addr) { return get_noc_addr(xy >> 16, xy &
 void publish() {
     for (uint32_t i = 0; i < k; ++i) {
         uint32_t xy = get_arg_val<uint32_t>(4 + i);
-        noc_semaphore_inc(remote(xy, get_semaphore(3)), 1);
+        // A fast column may complete the next burst before peers finish
+        // this one. Keep a monotonically increasing count per producer.
+        uint32_t address = k == 24 ? get_write_ptr(24) + 16 * get_arg_val<uint32_t>(0) : get_semaphore(3);
+        noc_semaphore_inc(remote(xy, address), 1);
     }
     noc_async_atomic_barrier();
 }
@@ -35,6 +38,9 @@ void kernel_main() {
     auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
     const uint32_t tiles = get_write_ptr(16);
     if constexpr (k == 32) {
+        for (uint32_t c = 0; c < 32; ++c) {
+            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + 16 * c), 0);
+        }
         constexpr uint32_t rows = get_compile_time_arg_val(2);
         const uint32_t column = get_write_ptr(23);
         for (uint32_t i = 0; i < rows; ++i) {
@@ -62,7 +68,10 @@ void kernel_main() {
     }
     for (uint32_t start = 0; start < groups; start += burst) {
         if constexpr (k == 32) {
-            noc_semaphore_wait_min(ready, 32 * (1 + start / burst));
+            for (uint32_t c = 0; c < 32; ++c) {
+                noc_semaphore_wait_min(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + 16 * c), 1 + start / burst);
+            }
         }
         const uint32_t count = groups - start < burst ? groups - start : burst;
         for (uint32_t i = 0; i < count; ++i) {

@@ -85,6 +85,7 @@ class Boundary:
         self.partial = partial
         self.tiled = tiled
         self.profile = None
+        self.local_x = None
         assert self.entry or self.exit
         assert 0 < rows <= 1024
         self.senders = b.senders[:rows]
@@ -139,6 +140,7 @@ class Boundary:
                 compile_time_args=ct + ttnn.TensorAccessorArgs(self.io[0]).get_compile_time_args(),
                 runtime_args=rt,
                 defines=([("NEMO_TILED_X", "1")] if self.tiled is not None else [])
+                + ([("NEMO_L1_X", "1")] if self.local_x is not None else [])
                 + ([("NEMO_PROFILE", str(self.profile.buffer_address()))] if self.profile is not None else []),
                 config=ttnn.ReaderConfigDescriptor(),
             ),
@@ -179,6 +181,9 @@ class Boundary:
             cbs.append(cb(self.sender_grid, [15], 12, BF16))
             sems.append(ttnn.SemaphoreDescriptor(id=5, core_ranges=self.reserved, initial_value=0))
             tensors.insert(0, self.partial)
+        if self.local_x is not None:
+            # Allocate before any per-role buffers to give both roles the same address.
+            cbs.insert(0, cb(self.reserved.merge(self.local_x), [52], 3 * self.depth, BF16))
         if self.tiled is not None:
             tensors.insert(0, self.tiled)
         if self.profile is not None:

@@ -55,6 +55,7 @@ def expert_parts(layer, rows, ids, latent, out):
     cbs = [raw(grid, 20, (groups + 1) * 32), raw(planner, 22, 128 * rows + 2048)]
     common = stream._BankStreamOp.__new__(stream._BankStreamOp)
     common.cores = workers
+    cbs.append(raw(workers, 24, 32 * 16))
     cbs.append(common._cb(16, BF16, 512, groups, tiny=True, rows=8))
     kernels = [
         kernel(
