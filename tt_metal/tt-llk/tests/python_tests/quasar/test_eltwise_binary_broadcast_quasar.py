@@ -11,10 +11,11 @@ from helpers.constraints import (
     get_valid_math_fidelities,
 )
 from helpers.format_config import DataFormat, InputOutputFormat
-from helpers.golden_generators import (
-    BroadcastGolden,
-    EltwiseBinaryGolden,
-    get_golden_generator,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    EltwiseBinarySpec,
+    FoldLayout,
+    get_golden,
 )
 from helpers.llk_params import (
     BroadcastType,
@@ -38,7 +39,11 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
-from helpers.test_config import BootMode
+from helpers.test_config import (
+    BootMode,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     ACC_TO_DEST,
     BROADCAST_TYPE,
@@ -226,37 +231,35 @@ def test_eltwise_binary_broadcast_quasar(
     )
     tile_cnt_res = tile_cnt_A // num_tiles_per_accumulation
 
-    generate_broadcast_golden = get_golden_generator(BroadcastGolden)
-    bcast_src_B_tensor = generate_broadcast_golden(
-        broadcast_type,
-        src_B,
-        formats.output_format,
-        num_faces=num_faces,
-        tile_cnt=tile_cnt_A,
-        face_r_dim=tile_shape.face_r_dim,
-        input_format=formats.input_format,
-    )
-
-    generate_golden = get_golden_generator(EltwiseBinaryGolden)
-    input_format = formats.input_format
-    input_format_B = (
-        DataFormat.Float16_b
-        if formats.input_format.is_mx_format()
-        else formats.input_format
-    )
-    golden_tensor = generate_golden(
-        mathop,
-        src_A,
-        bcast_src_B_tensor,
-        formats.output_format,
-        math_fidelity,
-        input_format=input_format,
-        input_format_B=input_format_B,
-        acc_to_dest=acc_to_dest,
-        tile_shape=tile_shape,
-        num_tiles_per_accumulation=num_tiles_per_accumulation,
-        dest_acc=dest_acc,
-    )
+    # What the StimuliConfig below writes to L1: the tensors, unless the golden
+    # has already packed them.
+    stimuli_A, stimuli_B = src_A, src_B
+    # Bound either way, so a run mode that reaches the comparison without a
+    # golden fails on the assert instead of a NameError.
+    golden_tensor = None
+    if not is_perf:
+        skip_if_direct_golden_unsupported("the heavyweight eltwise golden")
+    if not is_perf and should_compute_direct_golden():
+        golden = get_golden(
+            EltwiseBinarySpec(mathop, math_fidelity, broadcast=broadcast_type),
+            QUASAR,
+        )
+        stimuli_A, stimuli_B = golden.pack_stimuli(
+            [src_A, src_B],
+            formats.input_format,
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+        )
+        golden_tensor = golden.run(
+            [stimuli_A, stimuli_B],
+            formats.input_format,
+            formats.output_format,
+            dest_acc=(dest_acc == DestAccumulation.Yes),
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+            num_faces_r_dim=tile_shape.num_faces_r_dim,
+            layout=FoldLayout(num_tiles_per_output=num_tiles_per_accumulation),
+        )
 
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -296,9 +299,9 @@ def test_eltwise_binary_broadcast_quasar(
             TEST_FACE_DIMS(tile_shape.face_r_dim),
         ],
         "variant_stimuli": StimuliConfig(
-            src_A,
+            stimuli_A,
             formats.input_format,
-            src_B,
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt_A,
