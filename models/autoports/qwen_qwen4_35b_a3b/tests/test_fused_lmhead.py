@@ -235,6 +235,8 @@ class Plan:
         self.R, self.W, self.NBUF, self.rnoc = R, W, NBUF, rnoc
         self.dfl = int(os.environ.get("DFL", "2"))
         self.gate = int(os.environ.get("GATE", "1"))
+        if not os.environ.get("BANKROWS"):
+            os.environ["BANKROWS"] = "0:2,4:5"
         self.kc = int(os.environ.get("KC", "16"))
         nbank = md.dram_grid_size().x
         assert NT % nbank == 0
