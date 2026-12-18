@@ -33,24 +33,49 @@ GdpState = gd.GdpState
 
 
 class GdpPrefillWeights:
+    """Device weights of one GDP block for prefill (cached on disk under ckpt.CACHE/ttnn/gdp/b<idx>/)."""
+
     def __init__(self, mesh, block: ckpt.Block, wdtype=ttnn.bfloat16, host: gd.GdpWeights | None = None):
-        w = host or gd.GdpWeights(block)
+        from ..common import cached
+
         self.mesh = mesh
         TP = gd.TP
-        self.wp = gd._shard0(mesh, [gd.projection_weight(w, c) for c in range(TP)], wdtype)  # [3072, 4640]/chip
-        taps = [gd.conv_taps(w, c) for c in range(TP)]  # [4, 4224]
-        self.taps = [gd._shard0(mesh, [t[i].view(1, 1, -1) for t in taps], gd.BF16) for i in range(4)]
-        # wo rows of the chip's heads (p columns 64h + d of local head h)
-        wo = [w.wo[:, c * H6 * V : (c + 1) * H6 * V].T.contiguous() for c in range(TP)]  # [384, 3072]
-        self.wo = gd._shard0(mesh, wo, wdtype)
-        self.onorm = gd._shard0(mesh, [w.o_norm[c * H6 * V : (c + 1) * H6 * V].view(1, -1) for c in range(TP)], gd.FP32)
-        dtb = torch.zeros(TP, 1, 32)
-        nea = torch.zeros(TP, 1, 32)
-        for c in range(TP):
-            dtb[c, 0, :H6] = w.dt_bias[c * H6 : (c + 1) * H6]
-            nea[c, 0, :H6] = -torch.exp(w.A_log[c * H6 : (c + 1) * H6].double()).float()
-        self.dtb = gd._shard0(mesh, list(dtb), gd.FP32)
-        self.nea = gd._shard0(mesh, list(nea), gd.FP32)
+        hw = {"w": host}
+
+        def W():
+            if hw["w"] is None:
+                hw["w"] = gd.GdpWeights(block)
+            return hw["w"]
+
+        sh = ttnn.ShardTensorToMesh(mesh, dim=0)
+        tag = {ttnn.bfloat16: "bf16", ttnn.bfloat8_b: "bfp8"}[wdtype]
+        name = lambda n: f"gdp/b{block.idx}/{n}"  # noqa: E731
+        # fused input projection, j-major columns: [3072, 4640] per chip
+        self.wp = cached(mesh, name(f"wp_{tag}"), lambda: torch.cat([gd.projection_weight(W(), c) for c in range(TP)]),
+                         sh, wdtype)
+        self.taps = [
+            cached(mesh, name(f"tap{i}"), lambda i=i: torch.cat([gd.conv_taps(W(), c)[i].view(1, 1, -1) for c in range(TP)]),
+                   sh, gd.BF16)
+            for i in range(4)
+        ]
+        # wo rows of the chip's heads (p column 64h + d of local head h): [384, 3072] per chip
+        self.wo = cached(mesh, name(f"wo_{tag}"),
+                         lambda: torch.cat([W().wo[:, c * H6 * V : (c + 1) * H6 * V].T for c in range(TP)]), sh, wdtype)
+        self.onorm = cached(mesh, name("onorm"),
+                            lambda: torch.cat([W().o_norm[c * H6 * V : (c + 1) * H6 * V].view(1, -1) for c in range(TP)]),
+                            sh, gd.FP32)
+
+        def gate_consts():
+            dtb = torch.zeros(TP, 1, 32)
+            nea = torch.zeros(TP, 1, 32)
+            for c in range(TP):
+                dtb[c, 0, :H6] = W().dt_bias[c * H6 : (c + 1) * H6]
+                nea[c, 0, :H6] = -torch.exp(W().A_log[c * H6 : (c + 1) * H6].double()).float()
+            return torch.cat([dtb, nea], 1)  # [TP, 2, 32]
+
+        gc = cached(mesh, name("gate_consts"), gate_consts, sh, gd.FP32)
+        self.dtb = ttnn.slice(gc, (0, 0, 0), (1, 1, 32))
+        self.nea = ttnn.slice(gc, (0, 1, 0), (1, 2, 32))
         gsum = torch.block_diag(*[torch.ones(V, V)] * H6)  # [384, 384] group-of-64 sums
         self.gsum = gd._shard0(mesh, [gsum] * TP, gd.BF16)
         self.zero_hist = gd._shard0(mesh, [torch.zeros(1, 3, gd.QKV_W)] * TP, gd.BF16, layout=ttnn.ROW_MAJOR_LAYOUT)
