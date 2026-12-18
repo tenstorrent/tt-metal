@@ -82,6 +82,8 @@ def placement(batch, ncores):
     """MQADecode kwargs: ncores = cores of the default 8x8 area, or "rows" (the fused layout, 32 cores)."""
     if ncores == "rows":
         return dict(rects=D.line_rects(batch, ROWS, 32), ccl_core=ROWS_CCL)
+    if isinstance(ncores, dict):  # explicit placement: {"rects": per-user rect lists, "ccl": (x, y)}
+        return dict(rects=ncores["rects"], ccl_core=tuple(ncores["ccl"]))
     return dict(ncores=ncores)
 
 
