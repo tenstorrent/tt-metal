@@ -415,6 +415,21 @@ def _snap_outside(start: int, run_end: int, chunk: int) -> bool:
 _WINDOW = _SNAP = 128  # attention.WINDOW / attention.SNAP (no ttnn import here)
 
 
+def _short_cap(start: int, run_end: int, chunk: int):
+    """DSV41_PFSHORT_TRACE (p_trace_set.pfshort_trace_on): the cap of a COLD partial chunk whose served snapshot starts below position 0
+    (``_snap_outside`` at start 0), else None. The snapshot blocks below 0 are zeros at every end with that cap, so a capture of the class
+    holds for its replays; a chunk at start > 0 whose snapshot reaches before it reads rows another chunk wrote and stays eager.
+    """
+    from ..p_trace_set import pfshort_trace_on
+
+    if int(start) != 0 or not _snap_outside(start, run_end, chunk) or not pfshort_trace_on():
+        return None
+    from ..settings import settings
+
+    kv = int(settings.get("KV_BLOCK_SIZE"))
+    return int(run_end) // kv * kv
+
+
 def _keeps_out(kind) -> bool:
     """a trace key's kind keeps the final chunk's last output ('+out', p_trace_set.chunk_key), whatever suffix follows it ('+pin')"""
     return "out" in str(kind).split("+")[1:]
@@ -678,6 +693,7 @@ class DS41PrefillRuntime:
             bsel = _bsel_at(model, st, start)
         except Exception:  # noqa: BLE001 (a cache layout the helper does not know: eager)
             bsel = None
+        short = _short_cap(start, run_end, self.config.chunk_size)
         key, why = chunk_key(
             self.config.chunk_size,
             self.geo.n,
@@ -702,7 +718,8 @@ class DS41PrefillRuntime:
             win_sig=_win_sig(st, start),
             ring_carry=_ring_carry_blocked() and bool(_ring_reads(st, start)),
             pin_write=_pin_writes(st, start, run_end, self.config.chunk_size),
-            snap_outside=_snap_outside(start, run_end, self.config.chunk_size),
+            snap_outside=_snap_outside(start, run_end, self.config.chunk_size) and short is None,
+            short_cap=short,
         )
         if key is None:
             self.ptrace_why[why] = self.ptrace_why.get(why, 0) + 1

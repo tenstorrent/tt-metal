@@ -55,6 +55,24 @@ def trace_b_on() -> bool:
     return os.environ.get("PONE_P_TRACE_B", "0") == "1"
 
 
+def pfshort_trace_on() -> bool:
+    """DSV41_PFSHORT_TRACE=1 (default off): a cold partial chunk whose served snapshot would start before position 0 (cap < 128) gets a key of
+    its own per cap (kind suffix "+s<cap>"; cap in {0, 64} at KV_BLOCK_SIZE 64). Positions below 0 do not exist, so those snapshot blocks are
+    zeros at every end of the class: what a capture bakes holds for every replay of the same cap. DSV41_PFSHORT_TRACE_FILE: a file holding
+    0 / 1, read at every chunk (a live switch for in-boot A/B; the keys are captured only when the flag is on at boot).
+    """
+    if os.environ.get("DSV41_PFSHORT_TRACE", "0") != "1":
+        return False
+    f = os.environ.get("DSV41_PFSHORT_TRACE_FILE")
+    if f:
+        try:
+            with open(f) as fh:
+                return fh.read().strip() == "1"
+        except OSError:
+            return True
+    return True
+
+
 def start_class_on(chunk: int | None = None) -> bool:
     """PONE_P_TRACE_START_CLASS=1 (TEST ONLY until its device check: audit_trace.md §15.6; with PONE_P_TRACE_B): chunks at an OFF-grid start
     on the 512 grid get keys too, one per (start mod chunk, start mod 192): the server-order row (srv_row) and the stripe owners follow
@@ -125,6 +143,7 @@ def chunk_key(
     ring_carry=False,
     pin_write=False,
     snap_outside=False,
+    short_cap=None,
 ):
     """(key, None) for a chunk the runtime replays from a trace (tt/runners/adapter.py ``_run``), else (None, reason):
     every per-chunk input of the traced path must be device data written by the host half (ChunkScalars, the load-time
@@ -139,6 +158,8 @@ def chunk_key(
     take host offsets: not traceable (full or partial), unless PONE_P_TRACE_PIN=1 (tt/pin_ind.py: indirect copies; kind "+pin").
     ``snap_outside`` (runners/adapter._snap_outside, §15.8): a partial chunk whose
     served snapshot starts before it (the snapshot send's codes are host-baked there): not traceable.
+    ``short_cap`` (runners/adapter._short_cap, DSV41_PFSHORT_TRACE): a cold partial chunk whose snapshot starts below 0, its cap: the key
+    gets kind suffix "+s<cap>" (the caller passes snap_outside False for it).
     """
     for bad, why in (
         (acks, "acks (per-layer sink / d2h)"),
@@ -174,6 +195,8 @@ def chunk_key(
         pin_write
     ):  # (PONE_P_TRACE_PIN, tt/pin_ind.py: the pin's copies indirect; a chunk that writes the pin has its own trace)
         key = replace(key, kind=key.kind + "+pin")
+    if short_cap is not None:  # (DSV41_PFSHORT_TRACE: the snapshot's zero blocks below 0 are baked per cap)
+        key = replace(key, kind=key.kind + f"+s{int(short_cap)}")
     if store_plan and os.environ.get("PONE_P_TRACE_STORE_KEY", "1") != "0":  # (=0: TEST ONLY, the pre-§11 key)
         key = replace(key, store=tuple(store_plan))
     if win_sig and os.environ.get("PONE_P_TRACE_WIN_KEY", "1") != "0":  # (=0: TEST ONLY, the key without the pattern)

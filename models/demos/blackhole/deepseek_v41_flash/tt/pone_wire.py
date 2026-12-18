@@ -1913,6 +1913,9 @@ class PoneBackend:
     #  partial chunk whose snapshot starts before it) and a short one (eager under trace B: its snapshot starts before the chunk). Under trace
     #  B the partial one also declares P's ring_rep words (PONE_P_TRACE_RING_REP) before the freeze.)
     LANE_REQUESTS = (1024, 724, 100)
+    # (DSV41_PFSHORT_TRACE: a cold lane request whose cap is 0 (n < 64); LANE_REQUESTS' 100 is the cap-64 one. Under trace B both are
+    #  captured as their "+s<cap>" keys; the boot warm builds their programs before rel7's captures)
+    SHORT_REQUESTS = (40,)
 
     def _warm_pieces(self, user, ids, start, n, want_logits, halos, park_warm=False):
         """a junk request's chunks [start, n) at its ONE size (begun by the caller): the APC's halo path as ApcBackend._one runs it (a tap armed
@@ -2123,7 +2126,9 @@ class PoneBackend:
         """the 1024 lane's junk request lengths (LANE_REQUESTS) when P serves a lane and the lane is on; () otherwise"""
         from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
 
-        return tuple(self.LANE_REQUESTS) if len(self.sizes) > 1 and PD.lane_on() else ()
+        if not (len(self.sizes) > 1 and PD.lane_on()):
+            return ()
+        return tuple(self.LANE_REQUESTS) + (self.SHORT_REQUESTS if pfshort_trace_boot() else ())
 
     def capture_store_traces(self):
         """store lever 1, late capture (g4e trackgate): the views' rebuild pieces warmed eagerly in build_backend are captured here, once, AFTER
@@ -2409,6 +2414,12 @@ class PoneBackend:
         finally:
             self.engram = eng
         return time.perf_counter() - t0
+
+
+def pfshort_trace_boot(environ=None) -> bool:
+    """DSV41_PFSHORT_TRACE=1 at boot: the short cold keys are warmed and captured (p_trace_set.pfshort_trace_on decides per chunk)"""
+    env = os.environ if environ is None else environ
+    return env.get("DSV41_PFSHORT_TRACE", "0") == "1"
 
 
 def hit_traces_on(environ=None) -> bool:

@@ -1334,7 +1334,84 @@ def _claim_new(gen, slot, avoid, new_len=0, ctx=None):
     return gen.slots.claim([slot], avoid)[0]
 
 
-def prefill_forward(
+class _CallProf:
+    """DSV41_PFSHORT_PROF=<dir> (default off; diagnostics): a file ``<dir>/start`` holding "<N> <tag>" profiles (cProfile) the next N
+    prefill_forward calls, one profile per population ("short": one piece whose part P computes is < 128 tokens; "other"), dumped as
+    ``<dir>/pfprof_<tag>_<population>.pstats``, then ``<dir>/done_<tag>`` is written. A new tag in ``start`` starts another round. Checked
+    once per call (one stat while idle)."""
+
+    def __init__(self, d):
+        self.dir, self.left, self.tag, self.profs, self.mtime = d, 0, None, {}, None
+
+    def _arm(self):
+        f = os.path.join(self.dir, "start")
+        try:
+            mt = os.stat(f).st_mtime_ns
+        except OSError:
+            return False
+        if mt == self.mtime:
+            return False
+        self.mtime = mt
+        try:
+            with open(f) as fh:
+                n, tag = (fh.read().split() + ["0", "x"])[:2]
+            n = int(n)
+        except (OSError, ValueError):
+            return False
+        if n <= 0 or os.path.exists(os.path.join(self.dir, f"done_{tag}")):
+            return False
+        self.left, self.tag, self.profs = n, tag, {}
+        return True
+
+    def run(self, pop, fn):
+        if self.left <= 0 and not self._arm():
+            return fn()
+        import cProfile
+
+        pr = self.profs.get(pop)
+        if pr is None:
+            pr = self.profs[pop] = cProfile.Profile()
+        pr.enable()
+        try:
+            return fn()
+        finally:
+            pr.disable()
+            self.left -= 1
+            if self.left <= 0:
+                for k, v in self.profs.items():
+                    v.dump_stats(os.path.join(self.dir, f"pfprof_{self.tag}_{k}.pstats"))
+                with open(os.path.join(self.dir, f"done_{self.tag}"), "w") as fh:
+                    fh.write(f"{sorted(self.profs)}\n")
+                gen_log(f"DSV4.1 pfshort prof {self.tag}: dumped to {self.dir} ({sorted(self.profs)})")
+                self.profs = {}
+
+
+_PROF = [None, False]
+
+
+def _call_prof():
+    if not _PROF[1]:
+        _PROF[1] = True
+        d = os.environ.get("DSV41_PFSHORT_PROF", "")
+        _PROF[0] = _CallProf(d) if d else None
+    return _PROF[0]
+
+
+def prefill_forward(gen, tokens, ends, empty_slots, start_pos, *args, **kw):
+    """``_prefill_forward`` (below), under DSV41_PFSHORT_PROF's profiler when it is set"""
+    prof = _call_prof()
+    if prof is None:
+        return _prefill_forward(gen, tokens, ends, empty_slots, start_pos, *args, **kw)
+    st = (
+        start_pos.tolist()
+        if hasattr(start_pos, "tolist")
+        else (start_pos if start_pos is not None else [0] * len(ends))
+    )
+    pop = "short" if len(ends) == 1 and int(ends[0]) - int(st[0]) < 128 else "other"
+    return prof.run(pop, lambda: _prefill_forward(gen, tokens, ends, empty_slots, start_pos, *args, **kw))
+
+
+def _prefill_forward(
     gen,
     tokens,
     ends,
