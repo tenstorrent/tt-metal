@@ -90,7 +90,7 @@ def main():
             if args.profile:
                 timer = flat(mesh, 2)
                 layer.wide.substep = timer.buffer_address()
-            layer.stage.depth = args.depth
+            layer.stage.single_depth = args.depth
 
             def w(key):
                 return ckpt(f"layers.{i}.attention." + key)

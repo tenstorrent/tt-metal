@@ -1,4 +1,4 @@
-Current item: Combine B1 expert placement, deferred W2 and larger dispatch ring on fixed trajectories | Started 2026-12-18T09:41:29Z | Next: Check tagged output columns in complete experts and update the accuracy checkpoint | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
+Current item: Activate the validated 12-block GDP input buffer for single-user decode | Started 2026-12-18T09:42:28Z | Next: Profile the 149 KiB prompt path and compare next B1 schedules | B1 32768 decode DRAM utilization: 63.593% forward, 63.349% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1170,3 +1170,5 @@ At C1048064 in 1797586221 ~7.03 µs/token spent on cutoff. Align the final updat
 09:41 UTC. B1 layout 31 across L5/14/27/61 at 0/17/235/511 on 1797586824, bitwise down to the mixture coefficients. 131.72/131.85/132.10/132.44→125.43/125.17/124.13/124.70 µs. GDP jobs 1797586265→1797586808 layer 0/70 93.58/93.78→91.08/91.10 µs by delaying W2. Combined projected saving ~0.284 ms vs the depth 12 control. Estimate 0.05 h.
 
 1797586840 standalone grouped E L5 T2048 exact. Column releases 0/1/2/3/5/6/7 4513/4995/4677/4495/4596/4548/4413 µs. Mask 7 (both projections, two transaction IDs) saves 100 µs. Try in L5/27 with partial panels and physical short bucket. Expected at most 45 ms saved per 32768 prompt, estimate 0.05 h.
+
+09:42 UTC. B1 1797586867 6078df93b1 with depth 12 and dual sampling compared with 1797585869. All 44800 route IDs exact. At 4096/32768 forward 8.784/9.100 vs 8.881/9.202 ms, feedback 8.803/9.135 vs 8.915/9.257. 32K GDP time 92.22 µs per layer. Enable depth 12 for single-user GDP. The isolated GDP check explicitly assigns the requested depth for standalone controls. Batched depth remains 4. Estimate 0.03 h.

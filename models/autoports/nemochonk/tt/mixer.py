@@ -46,7 +46,7 @@ class GDP:
     short_compact = False
     head_waves = False
     rebalance = False
-    single_depth = None
+    single_depth = 12
     defer_w2 = False
     readout_mode = 0
     batch_rebalance = True
