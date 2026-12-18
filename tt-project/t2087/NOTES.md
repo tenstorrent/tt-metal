@@ -55,3 +55,11 @@ Continues task 2082 (its kit, driver and reader; tt-project/t2082/NOTES.md). One
   8. result.json with `message` (the chat answer), `cells` j, p, q1..q5, `no_push`.
 - Arm Q4's per-line likeness is not split by the reader (it splits only job 432's two lines); the table counts the
   words of Q4's added line in both recognizers' texts.
+
+## State at 18:15 PST 12-17 (run 8510): DONE
+- Job 494 read: 15 of 17 clips (Q2-s44, Q5-s44 out of time). Stop check passes: J 0.04, P 0.75, J frames = job 478/489.
+- Likeness s42/43/44: Q1 0.29/0.22/0.57 (hedgehog line alone 0.12/0.10/0.07), Q2 0.15/0.29, Q3 0.06/0.04/0.13, Q4 0.64/0.36/0.64, Q5 0.03/0.10.
+- Reading: 'cheerfully' alone (Q5) loses the voice on task 1785's short one-speaker scene; calm style does not save job 432's long scene + two lines (Q3);
+  a second speaker and line in the short scene with calm style mostly keeps it (Q4). Not separated: 432's long scene text vs word count vs who speaks first.
+- Notes FIRST + ROWS posted, receipt hf8-prompt-part-rows recorded, ledger #11669 closed, reader folder removed, box hours booked (544 s).
+- Nobody listened; a recognizer's text judges no word.
