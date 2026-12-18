@@ -111,6 +111,23 @@ The routed-latent all-reduce happens inside `moe_prefill`. Steps:
    - multiply by the row-split W_up.
 6. **Shared expert:** W1s column-split, then relu(16tanh)^2, then W2s row-split, both bfp8 as in `glue.DenseFFN`.
 
+## Tools
+
+`kcheck.py` compile-checks a kernel offline with the JIT's compiler command (compute: 3 TRISCs; ncrisc/brisc), no
+device: `python tt/moe/kcheck.py compute K.cpp --ct 0,1,2`. A TensorAccessorArgs of an interleaved DRAM tensor is
+`2,PAGE_BYTES`. A kernel compile error on device is a TT_THROW, which makes devjob.sh reset the boards.
+
 ## Results
 
-(filled from device runs; see HOURS.md for the log)
+Decode expert stage, block 3, 10 random experts, real weights, standalone generic_op, trace of 200 ops:
+
+| variant | us/op | GB/s per chip | floor (16.71 MB / 512 GB/s) |
+|---|---|---|---|
+| NOC0, 4 workers/bank (U=1) | 51.4-51.8 | 325 | 32.6 us |
+| NOC1, 4 workers/bank | 59.1 | 283 | |
+| NOC0, 2 workers/bank (U=2) | 54.5 | 307 | |
+| NOC0, 1 worker/bank (U=4) | 55.9 | 299 | |
+| NOC0, 4/bank, standard [E,N,K] tensor access pattern (timing only) | 56.7 | 295 | |
+
+Accuracy vs fp64 golden of the same bf16 x (sum over 32 workers and 4 chips): PCC 0.999996, rel 9.5e-3,
+gain 0.991 (identical for all worker splits).

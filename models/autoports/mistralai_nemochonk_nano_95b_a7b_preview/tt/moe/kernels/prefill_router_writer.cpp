@@ -47,47 +47,26 @@ void kernel_main() {
         auto* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_p));
         auto* key = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_key));
         noc_async_write_barrier();  // previous tile row's route records left L1
+        asm volatile("" ::: "memory");
+        const uint32_t* pp = const_cast<const uint32_t*>(p);
+        const uint32_t* kk = const_cast<const uint32_t*>(key);
         for (uint32_t r = 0; r < 32; ++r) {
-            uint32_t ord[K], id[K], pb[K];
-            uint32_t cnt = 0;
+            nemo_moe::TopK tk;
             const uint32_t roff = (r >> 4) * 512 + (r & 15) * 16;  // face row offset (faces 0/1 or 2/3)
             for (uint32_t j = 0; j < NT; ++j) {
-                for (uint32_t f = 0; f < 2; ++f) {
-                    const uint32_t base = j * 1024 + roff + f * 256;
-                    const uint32_t e0 = j * 32 + f * 16;
-                    for (uint32_t c = 0; c < 16; ++c) {
-                        const uint32_t o = nemo_moe::f32_order(key[base + c]);
-                        if (cnt == K && o <= ord[K - 1]) {
-                            continue;  // ids increase, so an equal key loses
-                        }
-                        cnt = nemo_moe::topk_insert(ord, id, pb, cnt, K, o, e0 + c, p[base + c]);
-                    }
-                }
-            }
-            nemo_moe::F32U s;
-            s.f = 0.0f;
-            for (uint32_t k = 0; k < K; ++k) {
-                nemo_moe::F32U v;
-                v.u = pb[k];
-                s.f += v.f;
+                const uint32_t base = j * 1024 + roff;
+                tk.scan(kk + base, pp + base, 16, j * 32);
+                tk.scan(kk + base + 256, pp + base + 256, 16, j * 32 + 16);
             }
             const uint32_t t = tr * 32 + r;
             volatile tt_l1_ptr uint32_t* rr = rec + r * 32;
-            for (uint32_t k = 0; k < 16; ++k) {
-                nemo_moe::F32U w;
-                w.f = 0.0f;
-                if (k < K) {
-                    nemo_moe::F32U v;
-                    v.u = pb[k];
-                    w.f = v.f / s.f * nemo_moe::ROUTED_SCALE;
-                    const uint32_t e = id[k];
-                    const uint32_t n = counts[e];
-                    lists[(e * CAPR + n) * 2] = (t << 4) | k;
-                    lists[(e * CAPR + n) * 2 + 1] = w.u;
-                    counts[e] = n + 1;
-                }
-                rr[k] = k < K ? id[k] : 0;
-                rr[16 + k] = w.u;
+            nemo_moe::route_weights(tk, rr);
+            for (uint32_t k = 0; k < K; ++k) {
+                const uint32_t e = rr[k];
+                const uint32_t n = counts[e];
+                lists[(e * CAPR + n) * 2] = (t << 4) | k;
+                lists[(e * CAPR + n) * 2 + 1] = rr[16 + k];
+                counts[e] = n + 1;
             }
         }
         cb_pop_front(cb_p, NT);

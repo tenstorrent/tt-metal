@@ -24,12 +24,10 @@ constexpr float ROUTED_SCALE = 3.16f;
 
 #if defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_BRISC)
 
-// fp32 bits -> unsigned key with the same order as the float value; NaN -> +inf.
+// fp32 bits -> unsigned key with the same order as the float value; NaN -> +inf. Branch-free; never 0.
 FORCE_INLINE uint32_t f32_order(uint32_t b) {
-    if ((b & 0x7fffffffu) > 0x7f800000u) {
-        b = 0x7f800000u;
-    }
-    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+    b = ((b & 0x7fffffffu) > 0x7f800000u) ? 0x7f800000u : b;
+    return b ^ ((uint32_t)((int32_t)b >> 31) | 0x80000000u);
 }
 
 // Keeps the k best (ord desc, id asc) in ord[0..k-1]/id/pb, sorted best first. Returns the new count.
@@ -55,24 +53,45 @@ FORCE_INLINE uint32_t topk_insert(
     return cnt + 1;
 }
 
+// Top-k state of one token: running threshold = order key of the current k-th (0 until k are held; keys are never
+// 0). Elements must be offered in increasing id order: then an element equal to the threshold loses the tie.
+struct TopK {
+    uint32_t ord[TOPK], id[TOPK], pb[TOPK];
+    uint32_t cnt = 0, thr = 0;
+    // n consecutive elements, ids id0.. (keys/p plain L1 pointers, read after the producing CB was waited on)
+    FORCE_INLINE void scan(const uint32_t* keys, const uint32_t* p, uint32_t n, uint32_t id0) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t o = f32_order(keys[i]);
+            if (o > thr) {
+                cnt = topk_insert(ord, id, pb, cnt, TOPK, o, id0 + i, p[i]);
+                thr = cnt == TOPK ? ord[TOPK - 1] : 0;
+            }
+        }
+    }
+    // already-ordered candidate (from another record): full tie rule
+    FORCE_INLINE void offer(uint32_t o, uint32_t i, uint32_t pbits) {
+        cnt = topk_insert(ord, id, pb, cnt, TOPK, o, i, pbits);
+        thr = cnt == TOPK ? ord[TOPK - 1] : 0;
+    }
+};
+
 // keys/p: n fp32 values in L1 (contiguous, e.g. [1,32] fp32 tiles back to back). Writes a candidate record
 // (ord[16] | id[16] | pbits[16], entries >= TOPK zero) to cand. Expert ids are id_base + index.
 FORCE_INLINE void router_local_topk(
     volatile tt_l1_ptr uint32_t* keys, volatile tt_l1_ptr uint32_t* p, uint32_t n, uint32_t id_base,
     volatile tt_l1_ptr uint32_t* cand) {
-    uint32_t ord[TOPK], id[TOPK], pb[TOPK];
-    uint32_t cnt = 0;
-    for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t o = f32_order(keys[i]);
-        if (cnt == TOPK && o < ord[TOPK - 1]) {
-            continue;  // fast reject (ids increase, so equal keys also lose)
-        }
-        cnt = topk_insert(ord, id, pb, cnt, TOPK, o, id_base + i, p[i]);
+    asm volatile("" ::: "memory");
+    TopK t;
+    t.scan(const_cast<const uint32_t*>(keys), const_cast<const uint32_t*>(p), n, id_base);
+    for (uint32_t j = 0; j < TOPK; ++j) {
+        cand[j] = j < t.cnt ? t.ord[j] : 0;
+        cand[16 + j] = j < t.cnt ? t.id[j] : 0;
+        cand[32 + j] = j < t.cnt ? t.pb[j] : 0;
     }
-    for (uint32_t j = 0; j < 16; ++j) {
-        cand[j] = j < cnt ? ord[j] : 0;
-        cand[16 + j] = j < cnt ? id[j] : 0;
-        cand[32 + j] = j < cnt ? pb[j] : 0;
+    for (uint32_t j = TOPK; j < 16; ++j) {
+        cand[j] = 0;
+        cand[16 + j] = 0;
+        cand[32 + j] = 0;
     }
 }
 
@@ -81,36 +100,47 @@ union F32U {
     uint32_t u;
 };
 
+// route record {ids[16], wts[16]} from a finished top-k: wts = p / sum(p) * 3.16 (softfloat; one division)
+FORCE_INLINE void route_weights(const TopK& t, volatile tt_l1_ptr uint32_t* route) {
+    F32U s;
+    s.f = 0.0f;
+    for (uint32_t j = 0; j < t.cnt; ++j) {
+        F32U v;
+        v.u = t.pb[j];
+        s.f += v.f;
+    }
+    const float scale = ROUTED_SCALE / s.f;
+    for (uint32_t j = 0; j < TOPK; ++j) {
+        F32U w;
+        w.f = 0.0f;
+        if (j < t.cnt) {
+            F32U v;
+            v.u = t.pb[j];
+            w.f = v.f * scale;
+        }
+        route[j] = j < t.cnt ? t.id[j] : 0;
+        route[16 + j] = w.u;
+    }
+    for (uint32_t j = TOPK; j < 16; ++j) {
+        route[j] = 0;
+        route[16 + j] = 0;
+    }
+}
+
 // cands: n_rec candidate records back to back (CAND_WORDS each). Writes the route record
 // {uint32 ids[16], fp32 wts[16]} (entries >= TOPK zero).
 FORCE_INLINE void router_finalize(
     volatile tt_l1_ptr uint32_t* cands, uint32_t n_rec, volatile tt_l1_ptr uint32_t* route) {
-    uint32_t ord[TOPK], id[TOPK], pb[TOPK];
-    uint32_t cnt = 0;
+    TopK t;
     for (uint32_t r = 0; r < n_rec; ++r) {
         volatile tt_l1_ptr uint32_t* c = cands + r * CAND_WORDS;
         for (uint32_t j = 0; j < TOPK; ++j) {
-            cnt = topk_insert(ord, id, pb, cnt, TOPK, c[j], c[16 + j], c[32 + j]);
+            if (c[j] != 0) {
+                t.offer(c[j], c[16 + j], c[32 + j]);
+            }
         }
     }
-    F32U s;
-    s.f = 0.0f;
-    for (uint32_t j = 0; j < cnt; ++j) {
-        F32U v;
-        v.u = pb[j];
-        s.f += v.f;
-    }
-    for (uint32_t j = 0; j < 16; ++j) {
-        F32U w;
-        w.f = 0.0f;
-        if (j < cnt) {
-            F32U v;
-            v.u = pb[j];
-            w.f = v.f / s.f * ROUTED_SCALE;
-        }
-        route[j] = j < cnt ? id[j] : 0;
-        route[16 + j] = w.u;
-    }
+    route_weights(t, route);
 }
 
 #endif  // NCRISC / BRISC
