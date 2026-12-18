@@ -16,7 +16,9 @@ accuracy, validation and remaining limitations.
   Plugin commit `ed420ec` preserves host penalty and bad-word history on resumed prefill.
   Plugin commit `e57671b` supports min_p for full-vocabulary device prefill.
   Commits `9042cc6` and `6b5d58c` add compatible mixed-batch device
-  draws and explicit output score IDs respectively.
+  draws and explicit output score IDs respectively. The tested plugin
+  revision is `6b5d58cb06a4207866c5af700f62704afd10b6eb`. The original
+  stack alone predates these changes.
   The stack uses vLLM 0.32.0, mistral-common 1.13.1, Transformers 5.16.1
   and CPU PyTorch 2.11.0.
 - Use the original checkpoint at revision
@@ -40,18 +42,26 @@ CACHE="$MODEL_DIR/.work/cache"
 
 ## CPU checks
 
-The dry run checks snapshot paths and prints the generated arguments. The
-temporary tokenizer directory belongs to the launcher and disappears at exit.
-Use the launcher itself for a live server. The stack check disables automatic
-plugin discovery and prevents device imports while resolving the tokenizer,
-TT model registration and scheduler options.
+The optional preflight checks the pinned configuration, tokenizer, weight
+index, four safetensors headers and file sizes. Add `--full` to hash all
+63 GB of shard contents. Pass the same `--path` as the launcher or set
+`NEMO_MODEL_PATH` for a local snapshot outside the default cache. It
+also checks the installed plugin's capability calls and runs its seeded
+sampling decision on the CPU, including scheduled row order and min_p.
+
+The dry run checks the configuration and tokenizer paths and prints the
+generated arguments. Its temporary tokenizer directory disappears at exit.
+Use the launcher itself for a live server. The stack check resolves the
+tokenizer, TT model registration and scheduler options. Both plugin checks
+disable automatic discovery and prevent device imports.
 
 ```bash
+python -B -m models.autoports.nemochonk.serving.preflight
 python -B -m models.autoports.nemochonk.serving.launch --dry-run --cache "$CACHE"
 python -B -m models.autoports.nemochonk.serving.check_stack
 OMP_NUM_THREADS=1 python -B -m unittest \
   models.autoports.nemochonk.tt.{test_cache_size,test_generator,prefix.test_cache,prefix.test_generated} \
-  models.autoports.nemochonk.serving.{test_dispatch,test_adapter,test_sweep,test_grading,test_review,test_spec_sweep,sampler.test_penalties}
+  models.autoports.nemochonk.serving.{test_dispatch,test_adapter,test_sweep,test_grading,test_review,test_spec_sweep,test_proxy,test_preflight,sampler.test_penalties}
 ```
 
 ## Launch and send a request
@@ -129,7 +139,8 @@ only when the server can reuse a prefix with the matching recurrent state.
 | `--kv-tokens` | automatic | Shared KV pool before rounding and output guards |
 | `--chunk` | automatic | Scheduler budget per iteration, normally 4,096 or 2,048 |
 | `--prefill-4096` | automatic | Force the 4,096-row trace, or disable with `--no-prefill-4096` |
-| `--trace-bytes` | automatic | Per-chip trace reserve, 64–192 MB |
+| `--prefill-1024` | off | Add an intermediate bucket for 513–1,024 rows and reserve an extra 16 MB |
+| `--trace-bytes` | automatic | Per-chip trace reserve, 64–192 MB before any intermediate bucket |
 | `--pack-prefill` | automatic | Select 4, 8 (experimental) or 16 lanes, or 0 for serial prefill |
 | `--coalesce-ms` | automatic | Allow up to 8 ms for concurrent short requests at idle with 16 packed lanes and a chunk of at least 2,048 tokens. Set 0 to disable. |
 | `--ring-kib` | 149 | Kernel configuration ring size |
@@ -150,7 +161,17 @@ a scheduler budget of at least 1,792, groups of 14–16 can run together.
 Smaller groups use a four-lane trace for three or four requests when
 available. Each request has distinct state, page table and attention
 history. Long prompts, partial prompts and prefix-enabled sessions
-take the serial path. No request waits for a group to fill.
+take the serial path. At an idle server, the scheduler can wait briefly
+when it sees more than one outstanding short request. A lone request
+starts immediately. Set `--coalesce-ms 0` to disable the wait.
+
+The optional `--pack-gdp` shares GDP projection work across the selected
+packing width while keeping recurrent histories separate. The four-lane
+fallback of a wider trace retains the serial GDP schedule. The separate
+`--pack-mixed` switch gathers eligible rows around longer inputs. Together
+with `--pack-gdp --pack-prefill 16` it lowers the occupancy threshold to
+nine short prompts. Leave these experimental switches off for the
+standard service profile.
 
 | Maximum physical rows | Serial | Four lanes | Eight lanes | Sixteen lanes |
 | --- | ---: | ---: | ---: | ---: |
@@ -169,16 +190,31 @@ Above 589,824 physical tokens the attention cache uses BFP8_B KV with a
 BF16 indexer. The configured context limit alone does not guarantee enough
 free memory for a particular launch.
 
-Evaluation, API checks and `serving.check_model` use the launcher’s
-automatic KV and trace budgets unless overridden. The direct B1
+Experimental `--dual` stores routed experts as paired BFP4_B and BFP2_B
+tiles. Adding `--bf16-million` keeps BF16 KV for a one-user million-token
+pool. For example, use `--users 1 --context 1048576 --kv-tokens 1048576
+--dual --bf16-million`. The separate `--shadow-v` option selects mixed
+GDP projection weights with BF16 value stripes from layer 1 onward.
+See the report for the precision settings of each measured result.
+
+API checks and `serving.check_model` use automatic KV and trace budgets
+unless overridden. The direct B1
 comparison in `check_model --direct` uses its own 64 MB default.
 Throughput sweeps reserve the full requested concurrency. For example,
 the standard 16-user profile explicitly requests 526,336 KV tokens
 to fit sixteen 32,768-token prompts and 128 output tokens per user.
 
-For multi-turn sessions, `--prefix-slots 16` enables automatic prefix
-caching together with recurrent snapshots. This is also the flag for
-multi-turn SWE evaluations. Only complete pages written during prefill
+The `serving.evaluate` wrapper supplies task defaults for its standard
+invocations. Explicit options can change these settings.
+
+| Task | Users | Context | KV tokens | Chunk | Prefix snapshots |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GPQA | 16 | 73,728 | 589,312 | 4,096 | 0 |
+| SWE | 8 | 131,072 | 524,288 | 2,048 | 32 |
+
+SWE also enables the intermediate 1,024-row trace. For multi-turn
+sessions on the ordinary launcher, `--prefix-slots 16` enables automatic
+prefix caching with 16 recurrent snapshots. Only complete pages written during prefill
 are published for reuse. The next request computes any previous actions
 and tool observations as part of its prompt. This keeps the recurrent
 snapshot and attention cache on the same numerical path.

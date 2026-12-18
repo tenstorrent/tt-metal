@@ -1,4 +1,4 @@
-Current item: Bound first expert projection stalls and test high-precision alternatives for the activation | Started 2026-12-18T17:28:56Z | Next: Reconcile split store and scan measurements, repeat served checks | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Re-test shared W2 lookahead under even split routing and compare long decode NoC maps | Started 2026-12-18T17:33:43Z | Next: Reduce split cold-start time and measure merged precision candidates | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 

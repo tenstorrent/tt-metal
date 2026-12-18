@@ -1243,3 +1243,21 @@ example is hypothetical. A 326 ms adapter prefill and unchanged B16
 submission rate imply a 354.34 ms client TTFT and 652.44 aggregate
 tokens/s over the wave. Only an actual HTTP run qualifies for reporting.
 109 CPU checks passed including malformed, interrupted and partial waves.
+
+### Optional release check
+
+Estimate and actual 0.06 agent hours for a CPU-only preflight. The pinned
+snapshot manifest records SHA-256 digests of the three small metadata
+files and four safetensors headers. The optional full digests come from
+the pinned Hugging Face cache's content-addressed blobs. The quick
+check passed on 63,290,582,542 bytes of declared shard storage. It reads
+only metadata and headers. The full hashing path was tested on small
+fixtures including a same-length payload corruption. A full scan of the
+large shards was deferred to avoid competing with reference checkpoints.
+
+The check also verified that the installed launcher dependencies consume
+the five patched plugin capabilities. It ran the actual CPU sampling
+planner for a reordered pair of requests with seed 7 and min_p 0.005,
+checking that top-k restrictions exclude the second request and that
+a partial prompt excludes the first. It disables plugin discovery and
+blocks device imports. The launcher never calls it automatically.

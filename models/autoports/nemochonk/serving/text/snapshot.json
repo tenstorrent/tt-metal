@@ -1,0 +1,31 @@
+{
+  "model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+  "revision": "734979ee6f2e51b194a223139ce58b00f7a6dde2",
+  "metadata": {
+    "params.json": "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297",
+    "tekken.json": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c",
+    "consolidated.safetensors.index.json": "9e0350894488e0523c593261ce9a952fb89ef2c8b086ad75cba7943c848bd36c"
+  },
+  "shards": {
+    "consolidated-00001-of-00004.safetensors": {
+      "bytes": 19998636842,
+      "header_sha256": "294835d52c07ff0d6f98b59b47ed1b9a83899048ca2800d9830600a9b5b5b59c",
+      "sha256": "383243a6b4305f1e22d0128afccda76fb8a9bc3023aa0ddfd8bacfc0b5a3b8ef"
+    },
+    "consolidated-00002-of-00004.safetensors": {
+      "bytes": 19978548978,
+      "header_sha256": "edb63be07468271b18bb98690ad589c74384faf588eaad40767ca3eea9059b8e",
+      "sha256": "f9fd84b7c317bd1ccbda4327754292a4f5cf346210864eeea74250a4453bc315"
+    },
+    "consolidated-00003-of-00004.safetensors": {
+      "bytes": 19998712196,
+      "header_sha256": "14e096243cf97296b75c08a84d4ebfdd1bb084d8282d7a1ee3b679182a3abdd6",
+      "sha256": "8baba8fc7ca63c46e333876a9d3f6541f8569498060109c66328506e497219e6"
+    },
+    "consolidated-00004-of-00004.safetensors": {
+      "bytes": 3314684526,
+      "header_sha256": "4a2243e470db928bec741fd5b3a4eb62a53a5416ecf1a7b762ea4e0e2c75abd7",
+      "sha256": "6e305897bd4cb4bfa385021c7fa51d353aebdf7d50bcc521b6eb3178ff6dfe9d"
+    }
+  }
+}
