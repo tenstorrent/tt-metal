@@ -431,3 +431,35 @@ path also avoided an LMUL8 spill when both options were compiled together.
 The narrow, wide QKV, wide MLP and distributed builds passed all five
 offline RISC builds with no whole-vector PACK spills. About 0.06 agent h
 through the CPU checks. Strict device comparison remains pending.
+
+## SFPU products for wide 16-row groups
+
+Start 21:50 UTC. Estimate 0.16 agent h and 0.009 device h. The 32a3c87bc3
+wide MLP spent 19 µs per controlled mix on the initial squared norms and
+query dots at visits 18 and 23. INK_STRIPE_PLANES with INK_WIDE_PIPE
+reads each state into six faces of 16 rows × 16 channels. The SFPU reads
+six faces plus the query and performs the same six ordered FP32 FMAs per
+lane for each product. Four copies of each query segment fill two 4×8
+slots. The vector core retains the horizontal reductions with a shared
+zero initializer. The last three CB6 pages hold the two mixed inputs and
+the channel weights. CB11 alternates between the dot products, optional
+normalization and the up projection. Buffer sizes and ownership stay fixed.
+
+On seven states this turns 112 reads of 384 bytes into 672 reads of 64
+bytes, with another 48 of 64 bytes for the two queries. At 25 issue cycles
+per read, the estimate is 13.3 µs of reader work. Across 96 workers these
+state and parameter requests total 4.46 MB or 8.7 µs of DRAM transfer.
+The reader can fetch into the second bank while PACK consumes the first.
+The 21 FP32 tile reads and seven writes have a combined 2.65 µs floor at
+32 bytes per cycle. Six pairs of loads and FMAs plus two stores for each
+of 56 SFPU groups take at least 1.08 µs. PACK must also read 14 KiB and
+perform 224 horizontal sums. Target 6–10 µs savings per controller after
+synchronization, about 4.6–7.7 ms per 2048 distributed prompt rows.
+
+The query layout, all lane products, coefficient indexing, mixed-state
+destinations, gamma and bounds passed CPU checks with two through five
+current states and both prior modes. Wide QKV, wide MLP and distributed
+kernels built on all five RISCs with and without the other SFPU stages
+as applicable. MATH disassembly shows ordered SFPMAD pairs and PACK has
+no whole-vector spills. About 0.10 agent h so far. Device timing and
+strict comparisons pending.

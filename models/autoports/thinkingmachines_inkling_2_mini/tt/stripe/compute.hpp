@@ -2,6 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "../controller/compute.hpp"
+#if defined(INK_STRIPE_PLANES) && defined(INK_WIDE_PIPE) && defined(INK_SHARED_COEFF) && defined(INK_STRIPE_REUSE) && \
+    defined(INK_STRIPE_VECTOR)
+#define INK_TILED_PRODUCTS
+#include "plane.hpp"
+#include "products_sfpu.hpp"
+#endif
+
 #if defined(INK_CTRL_NORM) && defined(INK_CORRECT_CTRL) && defined(INK_STRIPE_VECTOR) && defined(INK_STRIPE_REUSE) && \
     !defined(INK_TINY_DOWN)
 #define INK_PAIR_SFPU
@@ -441,24 +448,32 @@ inline void compute(
     if (!early) {
         scratch.reserve_back(1);
     }
-#if defined(TRISC_PACK) && defined(__riscv_vector)
-#ifdef INK_STRIPE_REUSE
-    if (blocks == 1 && !controlled) {
-        first_rows(input, scratch.get_write_ptr() << 4, count);
+#ifdef INK_TILED_PRODUCTS
+    const bool planar = plane::active(count, blocks);
+    if (planar) {
+        tiled_products(blocks, controlled);
     } else
 #endif
     {
-        unsigned r = early;
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+#ifdef INK_STRIPE_REUSE
+        if (blocks == 1 && !controlled) {
+            first_rows(input, scratch.get_write_ptr() << 4, count);
+        } else
+#endif
+        {
+            unsigned r = early;
 #ifdef INK_PAIRED_PRODUCTS
-        for (; r + 1 < count; r += 2) {
-            paired_products(input + r * 3840, (scratch.get_write_ptr() << 4) + r * 64, blocks, controlled, input);
+            for (; r + 1 < count; r += 2) {
+                paired_products(input + r * 3840, (scratch.get_write_ptr() << 4) + r * 64, blocks, controlled, input);
+            }
+#endif
+            for (; r < count; ++r) {
+                products(input + r * 3840, (scratch.get_write_ptr() << 4) + r * 64, blocks, controlled, input);
+            }
         }
 #endif
-        for (; r < count; ++r) {
-            products(input + r * 3840, (scratch.get_write_ptr() << 4) + r * 64, blocks, controlled, input);
-        }
     }
-#endif
     pack_mark(1);
     scratch.push_back(1);
     gather.wait_front(8);
@@ -503,6 +518,11 @@ inline void compute(
                     controlled,
                     count);
             }
+#endif
+#ifdef INK_TILED_PRODUCTS
+        if (planar) {
+            input = plane::mixed(input, 0);
+        }
 #endif
         pack_mark(4);
         scratch.push_back(1);
@@ -677,7 +697,11 @@ inline void compute(
 #if defined(TRISC_PACK) && defined(__riscv_vector)
         for (unsigned r = 0; r < count; ++r) {
 #ifdef INK_STRIPE_VECTOR
+#ifdef INK_TILED_PRODUCTS
+            apply(input + r * (planar ? plane::stride : 3840), gates + r * 64, (scratch.get_write_ptr() << 4) + r * 4);
+#else
             apply(input + r * 3840, gates + r * 64, (scratch.get_write_ptr() << 4) + r * 4);
+#endif
 #else
             apply(input + r * 3840, gates + r * 64, (scratch.get_write_ptr() << 4) + r * 64);
 #endif

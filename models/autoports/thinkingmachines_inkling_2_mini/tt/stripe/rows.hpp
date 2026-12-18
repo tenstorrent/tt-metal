@@ -77,7 +77,11 @@ static __attribute__((noinline)) void weighted(
     for (unsigned z = 0; z < (controlled ? 2u : 1u); ++z) {
         auto n = z ? 2 : blocks;
         for (unsigned r = 0; r < count; ++r) {
+#ifdef INK_TILED_PRODUCTS
+            auto src = reinterpret_cast<float*>(count == 16 ? plane::mixed(input, r) : input + 3840 * r);
+#else
             auto src = reinterpret_cast<float*>(input + 3840 * r);
+#endif
             auto weight = read(reinterpret_cast<const float*>(rows + 2048 + 64 * r));
             auto sq = splat(0);
 #ifdef INK_STRIPE_REUSE
@@ -86,11 +90,22 @@ static __attribute__((noinline)) void weighted(
             for (unsigned j = 0; j < width; j += 3 * lanes) {
                 auto a = splat(0), b = splat(0), c = splat(0);
                 for (unsigned k = 0; k < n; ++k) {
+#ifdef INK_TILED_PRODUCTS
+                    auto index = (z ? 5 : 0) + k;
+                    auto v = count == 16 ? reinterpret_cast<float*>(input + plane::state(index, r, j / 16))
+                                         : src + index * width + j;
+                    auto step = count == 16 ? 256u : lanes;
+                    auto f = lane(weight, (z ? 8 : 0) + k);
+                    a = madd(read(v), f, a);
+                    b = madd(read(v + step), f, b);
+                    c = madd(read(v + 2 * step), f, c);
+#else
                     auto v = src + ((z ? 5 : 0) + k) * width + j;
                     auto f = lane(weight, (z ? 8 : 0) + k);
                     a = madd(read(v), f, a);
                     b = madd(read(v + lanes), f, b);
                     c = madd(read(v + 2 * lanes), f, c);
+#endif
                 }
                 auto out = src + (7 + z) * width + j;
                 save(out, a);
@@ -165,7 +180,11 @@ static __attribute__((noinline)) void finish_rows(
     for (unsigned z = 0; z < stride; ++z) {
         auto inv = rms_inv(combine(rows + 64 * z, stride));
         for (unsigned r = 0; r < count; ++r) {
+#ifdef INK_TILED_PRODUCTS
+            auto src = reinterpret_cast<const float*>(input + (!first && count == 16 ? plane::stride : 3840) * r);
+#else
             auto src = reinterpret_cast<const float*>(input + 3840 * r);
+#endif
             auto out = reinterpret_cast<uint16_t*>(result + r * (tile ? 32 : stripe_bytes(low, stride)));
 #if defined(INK_WIDE_PAIR) && defined(INK_STRIPE_WIDE_RNE) && defined(INK_SHARED_COEFF)
             if (controlled ? tile : low) {

@@ -2,6 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "../controller/dm.hpp"
+#if defined(INK_STRIPE_PLANES) && defined(INK_WIDE_PIPE) && defined(INK_SHARED_COEFF) && defined(INK_STRIPE_REUSE) && \
+    defined(INK_STRIPE_VECTOR)
+#define INK_TILED_PRODUCTS
+#include "plane.hpp"
+#endif
 
 #if defined(INK_CTRL_FACES) && defined(INK_CORRECT_CTRL) && !defined(INK_TINY_DOWN)
 #include "fragments.hpp"
@@ -164,6 +169,35 @@ inline void fetch(
 #endif
     in.reserve_back(pipe ? 5 : 11);
     auto base = in.get_write_ptr();
+#ifdef INK_TILED_PRODUCTS
+    if constexpr (Separate) {
+        if (plane::active(count, blocks)) {
+            for (unsigned r = 0; r < count; ++r) {
+                for (unsigned b = 0; b < blocks + (controlled ? 2u : 0u); ++b) {
+                    unsigned index = b < blocks ? b : 5 + b - blocks;
+#pragma GCC unroll 6
+                    for (unsigned j = 0; j < 6; ++j) {
+                        states.read(b, r, base + plane::state(index, r, j), local * 384 + j * 64, 64);
+                    }
+                }
+            }
+            unsigned page = controlled ? branch * 3 : branch * 2;
+            for (unsigned z = 0; z < (controlled ? 2u : 1u); ++z) {
+                for (unsigned j = 0; j < 6; ++j) {
+                    auto src = params.get_noc_addr(page + z, local * 384 + j * 64);
+#pragma GCC unroll 4
+                    for (unsigned r = 0; r < 4; ++r) {
+                        noc_async_read(src, base + plane::query(z, r, j), 64);
+                    }
+                }
+            }
+            noc_async_read(params.get_noc_addr(page + (controlled ? 2 : 1), local * 384), base + plane::gamma, 384);
+            noc.async_read_barrier();
+            in.push_back(11);
+            return;
+        }
+    }
+#endif
 #if defined(INK_STRIPE_SHARE) && defined(INK_NARROW_WRITER)
     // Each QKV worker is responsible for one third of the state reads.
     // The parameters belong to each branch separately.
