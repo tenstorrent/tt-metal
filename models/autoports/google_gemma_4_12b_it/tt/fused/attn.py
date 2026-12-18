@@ -1,0 +1,218 @@
+"""Fused decode attention (P2): paged SDPA decode for every user and kv head of a layer plus the head concat, in one
+generic_op program. Replaces stock paged_scaled_dot_product_attention_decode + to_memory_config +
+nlp_concat_heads_decode (the KV cache update stays the stock paged_update_cache for now).
+
+Work: items (user u, kv head g, split j), j < S. A user's keys [lo, pos] (lo = pos - window + 1 on sliding layers,
+0 on global ones) are cut into S splits of c key tiles each, c = ceil(n / (S * CK)) * CK (n = key tiles of the
+range), so split boundaries depend on pos only. Each split is an independent flash-attention partial (row max m,
+row sum l, unnormalized O) over all 32 rows of the user's q tile (rows = q heads). The partials of (u, g) are merged
+by a fixed binary tree over j (an empty right child passes the left one through), so the result is the same
+whichever core computes which node: batch invariant (the core count and assignment depend on B, the arithmetic does
+not). Worker w holds items [w * ipw, (w + 1) * ipw) (ipw a power of two): it folds its leaves with a binary counter
+(one level CB per tree level), then, when a reduction spans several workers, the block results meet in log2(R)
+rounds over the NoC (block b sends to b - 2^l at the round of its lowest set bit). The root normalizes (O / l) and
+writes the rows of the group's q heads straight into the concat-heads layout P4 reads: [32, 8 * hd] width-sharded
+over 8 cores, core n = q head n, row u = user u.
+
+Masks: only split 0's first chunk (lo not tile aligned) and the last active split's last chunk (keys past pos, and
+chunk padding: a chunk is always CK tiles; slots past the range re-read the last valid tile and are masked).
+"""
+import ttnn
+
+from .smm import crs
+
+KDIR = "models/autoports/google_gemma_4_12b_it/tt/kernels"
+TB = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088}
+
+SPLITS = {"sliding": 8, "global": 32}  # splits per (user, kv head): fixed, so the reduction tree is too
+CHUNK = {"sliding": 2, "global": 2}  # key tiles per flash chunk (QK subblock <= 4 fp32 DEST tiles)
+NW = 64  # max worker cores
+MAXLEV = 5  # binary-counter levels (ipw <= 16)
+MAXROUNDS = 6  # cross-worker rounds (R <= 64)
+SCALE_ONE = 0x3F800000  # sdpa scale 1.0 (fp32 bits)
+
+
+def plan(B, G, S, nw=NW):
+    items = B * G * S
+    ipw = 1
+    while items // ipw > nw:
+        ipw *= 2
+    assert items % ipw == 0
+    W = items // ipw
+    R = max(1, S // ipw)  # workers per reduction
+    rounds = R.bit_length() - 1
+    nlev = ipw.bit_length()  # levels 0..log2(ipw)
+    return items, ipw, W, R, rounds, nlev
+
+
+def worker_cores(mesh, W):
+    g = mesh.compute_with_storage_grid_size()
+    return [(i % g.x, i // g.x) for i in range(W)]
+
+
+def build_program(
+    mesh,
+    kind,
+    B,
+    cfg,
+    q,
+    k_cache,
+    v_cache,
+    page_table,
+    pos,
+    out,
+    user_cores,
+    nw=NW,
+    fidelity=ttnn.MathFidelity.HiFi4,
+    splits=None,
+    chunk=None,
+):
+    glob = kind == "global"
+    hd = cfg.g_head_dim if glob else cfg.s_head_dim
+    DHt = hd // 32
+    G = 1 if glob else cfg.s_kv_heads // cfg.tp  # kv heads per chip
+    NQ = 8  # q heads per chip
+    HPG = NQ // G
+    S = splits or SPLITS[kind]
+    CK = chunk or CHUNK[kind]
+    BT = k_cache.shape[2] // 32  # key tiles per cache block
+    NKV = k_cache.shape[1]
+    WIN = 0 if glob else cfg.window
+    items, ipw, W, R, rounds, nlev = plan(B, G, S, nw)
+    assert rounds <= MAXROUNDS and nlev <= MAXLEV and ipw <= S, (items, ipw, S)
+    workers = worker_cores(mesh, W)
+    wcrs = crs(workers)
+    v = lambda c: mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c))
+    kv_df = k_cache.dtype
+    ktb = TB[kv_df]
+    MAXE = 256  # page-table scratch (int32 entries, incl. 64 B alignment slack)
+
+    # ---- circular buffers
+    bf = ttnn.bfloat16
+    ids = {}
+    cbs = []
+
+    def cb(name, ntiles, df=bf, page=None):
+        i = len(ids)
+        ids[name] = i
+        pg = page or TB[df]
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=pg * ntiles,
+                core_ranges=wcrs,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=df, page_size=pg)],
+            )
+        )
+
+    cb("q", DHt)  # one (user, kv head) per worker: q is read once
+    cb("k", 2 * CK * DHt, kv_df)
+    cb("v", 2 * CK * DHt, kv_df)
+    cb("mask", 2 * CK)
+    cb("scale", 1)
+    cb("ctrl", 2, ttnn.uint32, page=64)
+    cb("scr", 1, ttnn.uint32, page=MAXE * 4)  # reader: pos + page-table window
+    cb("wscr", 1, ttnn.uint32, page=256)  # writer: pos
+    cb("qk", CK)
+    cb("oim", DHt)
+    cb("acc", DHt)
+    cb("cmax", 1)
+    cb("pmax", 1)
+    cb("csum", 1)
+    cb("psum", 1)
+    cb("ed1", 1)
+    cb("ed2", 1)
+    for L in range(nlev):
+        cb(f"lo{L}", DHt)
+        cb(f"lm{L}", 1)
+        cb(f"ll{L}", 1)
+    nr = max(1, rounds)
+    cb("io", nr * DHt)
+    cb("im", nr)
+    cb("il", nr)
+    cb("so", DHt)
+    cb("sm", 1)
+    cb("sl", 1)
+    cb("fin", DHt)
+    assert len(ids) <= 64
+
+    sems = [ttnn.SemaphoreDescriptor(id=r, core_ranges=wcrs, initial_value=0) for r in range(nr)]
+
+    ta = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
+    common = [B, G, S, DHt, BT, NKV, WIN, CK, ipw, R, rounds, nlev, HPG]
+
+    rd_ct = [ids[n] for n in ("q", "k", "v", "ctrl", "scr")] + common + [ktb, MAXE]
+    rd_ct += ta(k_cache) + ta(v_cache) + ta(page_table) + ta(pos)
+    wr_ct = [ids[n] for n in ("scale", "mask", "wscr", "io", "im", "il", "so", "sm", "sl", "fin")] + common
+    wr_ct += ta(pos)
+    cp_names = ["q", "k", "v", "mask", "scale", "ctrl", "qk", "oim", "acc", "cmax", "pmax", "csum", "psum"]
+    cp_names += ["ed1", "ed2", "io", "im", "il", "so", "sm", "sl", "fin"]
+    lev = []
+    for L in range(MAXLEV):
+        n = min(L, nlev - 1)
+        lev += [ids[f"lo{n}"], ids[f"lm{n}"], ids[f"ll{n}"]]
+    cp_ct = [ids[n] for n in cp_names] + lev + common + [SCALE_ONE]
+
+    rd_rt, wr_rt, cp_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    ucs = []
+    for c in user_cores:
+        vc = v(c)
+        ucs += [vc.x, vc.y]
+    wxy = []
+    for c in workers:
+        vc = v(c)
+        wxy += [vc.x, vc.y]
+    g = mesh.compute_with_storage_grid_size()
+    outc = []
+    for n in range(NQ):
+        vc = v((n % g.x, n // g.x))
+        outc += [vc.x, vc.y]
+    for w, c in enumerate(workers):
+        rd_rt[c[0]][c[1]] = [
+            w,
+            q.buffer_address(),
+            k_cache.buffer_address(),
+            v_cache.buffer_address(),
+            page_table.buffer_address(),
+            pos.buffer_address(),
+            page_table.shape[-1] * 4,
+        ] + ucs
+        wr_rt[c[0]][c[1]] = [w, pos.buffer_address(), out.buffer_address()] + outc + wxy
+        cp_rt[c[0]][c[1]] = [w]
+
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KDIR}/at_reader.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=wcrs,
+            compile_time_args=rd_ct,
+            runtime_args=rd_rt,
+            config=ttnn.DataMovementConfigDescriptor(
+                processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default
+            ),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KDIR}/at_writer.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=wcrs,
+            compile_time_args=wr_ct,
+            runtime_args=wr_rt,
+            config=ttnn.DataMovementConfigDescriptor(
+                processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
+            ),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KDIR}/at_compute.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=wcrs,
+            compile_time_args=cp_ct,
+            runtime_args=cp_rt,
+            defines=[
+                ("EXP_APPROX_MODE", "0"),
+                ("DHT_GRANULARITY", "4"),
+                ("SUB_EXP_GRANULARITY", str(min(CK, 4))),
+                ("STATS_GRANULARITY", "1"),
+            ],
+            config=ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True, math_approx_mode=False),
+        ),
+    ]
+    return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)

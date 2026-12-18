@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0
+// Fused decode attention (P2) reader (NCRISC): the user's position (to compute as a control word), its q tile row
+// from the user core's L1 shard, then per split and chunk the K tiles (placed d-major: slot d*CK + t, the layout
+// matmul_blocks wants for Q K^T) and the V tiles (slot t*DHt + d) through the page table.
+//
+// Compile-time args: cb_q, cb_k, cb_v, cb_ctrl, cb_scr, B, G, S, DHt, BT, NKV, WIN, CK, ipw, R, rounds, nlev, HPG,
+//                    ktb, MAXE, then TensorAccessor args: k, v, page_table, pos
+// Runtime args: w, q_addr, k_addr, v_addr, pt_addr, pos_addr, pt_page_bytes, then B user cores (x, y)
+#include <stdint.h>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+#include "api/debug/assert.h"
+#include "at_geom.hpp"
+
+constexpr uint32_t cb_q = get_compile_time_arg_val(0);
+constexpr uint32_t cb_k = get_compile_time_arg_val(1);
+constexpr uint32_t cb_v = get_compile_time_arg_val(2);
+constexpr uint32_t cb_ctrl = get_compile_time_arg_val(3);
+constexpr uint32_t cb_scr = get_compile_time_arg_val(4);
+constexpr uint32_t B = get_compile_time_arg_val(5);
+constexpr uint32_t G = get_compile_time_arg_val(6);
+constexpr uint32_t S = get_compile_time_arg_val(7);
+constexpr uint32_t DHt = get_compile_time_arg_val(8);
+constexpr uint32_t BT = get_compile_time_arg_val(9);
+constexpr uint32_t NKV = get_compile_time_arg_val(10);
+constexpr uint32_t WIN = get_compile_time_arg_val(11);
+constexpr uint32_t CK = get_compile_time_arg_val(12);
+constexpr uint32_t ipw = get_compile_time_arg_val(13);
+constexpr uint32_t ktb = get_compile_time_arg_val(18);
+constexpr uint32_t MAXE = get_compile_time_arg_val(19);
+constexpr uint32_t TA0 = 20;
+
+void kernel_main() {
+    uint32_t a = 0;
+    const uint32_t w = get_arg_val<uint32_t>(a++);
+    const uint32_t q_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t k_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t v_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t pt_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t pos_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t pt_page = get_arg_val<uint32_t>(a++);
+    const uint32_t uc0 = a;
+
+    constexpr auto k_args = TensorAccessorArgs<TA0>();
+    constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
+    constexpr auto pt_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
+    constexpr auto pos_args = TensorAccessorArgs<pt_args.next_compile_time_args_offset()>();
+    const auto kc = TensorAccessor(k_args, k_addr, ktb);
+    const auto vc = TensorAccessor(v_args, v_addr, ktb);
+    const auto pt = TensorAccessor(pt_args, pt_addr, pt_page);
+    const auto pos_t = TensorAccessor(pos_args, pos_addr, B * 4);
+
+    const uint32_t item0 = w * ipw;
+    const uint32_t u = item0 / (G * S);
+    const uint32_t g = (item0 / S) % G;
+    const uint32_t j0 = item0 % S;
+
+    // position -> control word for compute
+    const uint32_t scr = get_write_ptr(cb_scr);
+    noc_async_read(pos_t.get_noc_addr(0), scr, 64);
+    noc_async_read_barrier();
+    const int32_t pos = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr)[u];
+    cb_reserve_back(cb_ctrl, 1);
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctrl))[0] = (uint32_t)pos;
+    cb_push_back(cb_ctrl, 1);
+    const AtGeom gm = at_geom(pos, WIN, S, CK);
+
+    // q: the user's [32, hd] shard (rows = this chip's q heads)
+    cb_reserve_back(cb_q, DHt);
+    {
+        const uint32_t ux = get_arg_val<uint32_t>(uc0 + 2 * u);
+        const uint32_t uy = get_arg_val<uint32_t>(uc0 + 2 * u + 1);
+        noc_async_read(get_noc_addr(ux, uy, q_addr), get_write_ptr(cb_q), DHt * 2048);
+        noc_async_read_barrier();
+    }
+    cb_push_back(cb_q, DHt);
+
+    volatile tt_l1_ptr int32_t* ent = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr);
+    for (uint32_t i = 0; i < ipw; ++i) {
+        const uint32_t j = j0 + i;
+        if (j >= gm.nne) {
+            break;
+        }
+        const uint32_t start = at_split_start(gm, j);
+        const uint32_t end = at_split_end(gm, j);
+        const uint32_t nch = (end - start + CK - 1) / CK;
+        // page-table entries of the split's blocks (64-byte aligned read of the user's row)
+        const uint32_t b0 = start / BT;
+        const uint32_t b1 = (end - 1) / BT;
+        const uint32_t a0 = (b0 * 4) & ~63u;
+        const uint32_t nb = ((b1 * 4 + 4 - a0) + 63) & ~63u;
+        ASSERT(nb <= MAXE * 4);
+        noc_async_read(pt.get_noc_addr(u, a0), scr, nb);
+        noc_async_read_barrier();
+        const uint32_t e0 = a0 / 4;
+        for (uint32_t k = 0; k < nch; ++k) {
+            cb_reserve_back(cb_k, CK * DHt);
+            cb_reserve_back(cb_v, CK * DHt);
+            const uint32_t kw = get_write_ptr(cb_k);
+            const uint32_t vw = get_write_ptr(cb_v);
+            for (uint32_t t = 0; t < CK; ++t) {
+                uint32_t tile = start + k * CK + t;
+                if (tile >= end) {
+                    tile = end - 1;  // padding slot: any valid tile, masked
+                }
+                const uint32_t phys = (uint32_t)ent[tile / BT - e0];
+                const uint32_t id0 = ((phys * NKV + g) * BT + tile % BT) * DHt;
+                for (uint32_t d = 0; d < DHt; ++d) {
+                    noc_async_read(kc.get_noc_addr(id0 + d), kw + (d * CK + t) * ktb, ktb);
+                    noc_async_read(vc.get_noc_addr(id0 + d), vw + (t * DHt + d) * ktb, ktb);
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_k, CK * DHt);
+            cb_push_back(cb_v, CK * DHt);
+        }
+    }
+}
