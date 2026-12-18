@@ -1,6 +1,6 @@
 # Qwen/Qwen4-35B-A3B on p300 (1×2 Blackhole, TP=2)
 
-**Status:** current: decode generator (state, embedding, layer chain, trace) | started 2026-12-18T10:10Z | next: MoE layer half (subagent), QSA layer (subagent), vLLM adapter | decode DRAM util @ b1/32K: n/a
+**Status:** current: decode generator (state, embedding, layer chain, trace) | started 2026-12-18T09:07Z | next: MoE layer half (subagent), QSA layer (subagent), vLLM adapter | decode DRAM util @ b1/32K: n/a
 
 (Full report is filled in as the run progresses.)
 
@@ -66,7 +66,7 @@
   computes ids and gathers rows between steps (breaks pure token-in/token-out tracing; costs a host round trip per
   step). Planned: overlap the gather with layer 0 via a second command queue. Moving the table to device (bfp8 ≈22 GB)
   would not leave room for the 1M context.
-- 10:10 GDN user step v2: A = [q_b; k_b] in rows 0/1 of one tile, so one A·S pass gives q·S and k·S;
+- 09:05 GDN user step v2: A = [q_b; k_b] in rows 0/1 of one tile, so one A·S pass gives q·S and k·S;
   o = dec·q·S + (q·k)·u via a Gram tile (identical math). Removed the S' view pack and the q·S' matmul and moved the
   S→matmul-view copy to NCRISC (local L1 NOC copy). PCC unchanged (gdn out 0.99998, state 0.999998). Gain
   −2k of 26k ticks per user (expected −7k). Stamps show the state update (11k/user) is unpack-bound: fp32
