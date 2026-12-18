@@ -8,8 +8,8 @@ source "${CHAINLIB:-/home/smarton/fasth3/tt-metal/tt-project/harness/templates/c
 M=$D/chain2082-$p.done; rm -f "$M"
 CHAIN_STATE=$D/chain2082.state; CHAIN_LOG=$D/chain2082.log
 CHAIN_SSH=
-# Task and promised time by spec name: task 2082 for its own jobs; s3 is task 2087 (due 19:00).
-case $p in s3) CT=2087; DUE=19:00 ;; *) CT=2082; DUE=18:15 ;; esac
+# Task and promised time by spec name: task 2082 for its own jobs; s3 is task 2087 (due 19:00), s4 task 2088 (due 20:45).
+case $p in s3) CT=2087; DUE=19:00 ;; s4) CT=2088; DUE=20:45 ;; *) CT=2082; DUE=18:15 ;; esac
 CHAIN_BOX=blx04 CHAIN_TASK=$CT CHAIN_SUBMIT_WAIT=90 CHAIN_SUBMIT_TRIES=60
 export FASTH3_BLX04_REASON="the HyperFlow 8 and Flash ref2va weights, job 432's inputs and task 2073's reader are on blx04 only; yyz2-c21u08 holds only Flash fl2va weights and takes no weight copy from the project host"
 export FASTH3_BLX04_DUE=$DUE FASTH3_BLX04_TASK=$CT

@@ -96,6 +96,11 @@ ARMS = {  # one request input changed at a time, from each side
     "Q3": ({**J432, "prompt": IN / "prompt-432-calm.txt"}, "job 432's request, its prompt with both lines said 'clearly, in a calm voice'"),
     "Q4": ({**J432, "prompt": IN / "prompt-1785-two.txt"}, "job 432's request, task 1785's prompt with a second speaker added"),
     "Q5": ({**J432, "prompt": IN / "prompt-1785-cheerful.txt"}, "job 432's request, task 1785's prompt said 'cheerfully'"),
+    # task 2088: one thing of arm Q4's prompt changed toward arm Q3's (../t2088/scratch/mkprompts2088.py)
+    "R1": ({**J432, "prompt": IN / "prompt-split-scene.txt"}, "arm Q4 with job 432's long scene description"),
+    "R1m": ({**J432, "prompt": IN / "prompt-split-scene-nomusic.txt"}, "arm R1 with arm Q4's closing sentence kept ('no music')"),
+    "R2": ({**J432, "prompt": IN / "prompt-split-words.txt"}, "arm Q4 with both spoken lines longer (13 and 10 words)"),
+    "R3": ({**J432, "prompt": IN / "prompt-split-order.txt"}, "arm Q4 with the two speakers in the other order"),
 }
 # a clip is (arm, seed); T2082_CLIPS = "K:42,P:42,..."
 SEEDS = [(c.split(":")[0], int(c.split(":")[1])) for c in os.environ.get("T2082_CLIPS", "K:42").split(",") if c]
