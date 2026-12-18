@@ -134,8 +134,7 @@ void kernel_main() {
             events::stamp(sum_panels::stamp(p));
 #if defined(NEMO_HALF_SUM) || defined(NEMO_MOE_LARGE)
             // Eight arrivals fit in a nibble. Pack eight panels per semaphore.
-            projection::signal(
-                projection::fabric, projection::links, sum_panels::credit + p / 8, 1u << (4 * (7 - p % 8)));
+            projection::signal(projection::fabric, projection::links, sum_panels::credit(p), 1u << (4 * (7 - p % 8)));
 #else
             projection::signal(projection::fabric, projection::links, p / 4, 2u << shift);
 #endif

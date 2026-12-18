@@ -1,4 +1,4 @@
-Current item: Enable split expert ranking on BF16 W1 and verify HTTP timing | Started 2026-12-18T16:09:30Z | Next: Read release counters at 4096 rows and check ordered protected-V weights | B1 32768 decode DRAM utilization: 69.833% forward, 69.705% with sampling (BF16 W1, seeded KV)
+Current item: Reserve the fabric connection semaphores for early reductions | Started 2026-12-18T16:10:41Z | Next: Profile W2 reorder and per-lane DRAM waits | B1 32768 decode DRAM utilization: 69.833% forward, 69.705% with sampling (BF16 W1, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1420,3 +1420,5 @@ Server shared W1 precision experiment estimate 0.13 h. 28×3072×1024×15/16 byt
 16:08 UTC. 1797610058 exact T2048 paired projections, split suffix on standard tables at prefixes 0/30720/31744/32768/65536/131072 taking 1.945/5.134/7.610/9.585/12.509/17.742 µs/token. 1797609969 passed also at 1046528 in 34.295 µs/token. Preparing combined 32K run on the existing GDP layout. Keep its same 11 reference logits for comparison.
 
 16:10 UTC. 1797610097 9bef8c9b66 split B1 ranking compared with 1797604347. All 44800 route IDs identical. C4096/32768 forward 7.5534/7.7586 ms, sampled 7.5672/7.7729 ms, gains 80.6/66.9 µs vs 33 predicted. Combined controls from 1797607296 include exact mixture weights and outputs on 12 layer/position combinations. Enable in BF16-W1 path and measure vs 1797605836 at HTTP boundary. Estimate 0.05 h. Keep separate native W1 control. Channel probe builds 0.02 h through 0c3ada1dea. Paired DSA and GDP trials pending.
+
+16:10 UTC. 1797610175 0c3ada1dea full 128-row control 10197 µs L5. The 64-row candidate hit TT_FATAL in fabric.cpp:182 during program creation before execution. Job watchdog initiated the required reset. Each of the two sender connections needs two free semaphore IDs. Use 0–3 and 8–11 for sum arrivals, leave 4–7 for the existing local and shared protocols, 12–15 for teardown and buffer indices. Fix estimate 0.04 h.

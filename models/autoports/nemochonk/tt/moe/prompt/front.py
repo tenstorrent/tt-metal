@@ -696,12 +696,17 @@ class Prompt:
                 + self.down
                 + self.helpers
                 + self.spares
-                + (self.senders if self.subpanels else [])
                 + ([self.plan] if early else [])
                 + (self.shared if self.stage_mix & 1 or self.stage_shared else [])
             )
             sems.extend(
-                ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, participants, 0)
+                # Sender slots 12..15 belong to the two fabric connections.
+                ttnn.SemaphoreDescriptor(
+                    i,
+                    ttnn.CoreType.WORKER,
+                    participants.merge(ranges(self.senders)) if self.subpanels and i < 12 else participants,
+                    0,
+                )
                 for i in range(8, 16 if self.l1 else 12)
             )
         program = ttnn.MeshProgramDescriptor()

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../projection/sync.hpp"
+#ifdef MOE_PAYLOAD
+#include "../../moe/prompt/sum_panels.hpp"
+#endif
 
 void kernel_main() {
 #ifdef MOE_PAYLOAD
@@ -37,17 +40,11 @@ void kernel_main() {
         }
 #endif
 #if defined(NEMO_HALF_SUM) || defined(NEMO_MOE_LARGE)
-#ifdef NEMO_SUM_SUBPANELS
-        constexpr uint32_t credit = 8, panel = 64;
-#elif defined(NEMO_MOE_LARGE)
-        constexpr uint32_t credit = 0, panel = 128;
-#else
-        constexpr uint32_t credit = 0, panel = 64;
-#endif
+        constexpr uint32_t panel = sum_panels::rows;
         if (i % panel < links) {
             const uint32_t p = i / panel;
             const uint32_t shift = 4 * (7 - p % 8);
-            auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(credit + p / 8));
+            auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sum_panels::credit(p)));
             noc_semaphore_wait_min(flag, 0x88888888u & (~0u << shift));
         }
 #elif defined(NEMO_STREAM_TAIL)
