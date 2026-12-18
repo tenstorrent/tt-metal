@@ -34,8 +34,8 @@ def settings(parser, *, users=1, context=None):
 
 def flags(args):
     result = []
-    if getattr(args, "device_prefill", False):
-        result.append("--device-prefill")
+    if getattr(args, "device_prefill", None) is not None:
+        result.append("--device-prefill" if args.device_prefill else "--no-device-prefill")
     if getattr(args, "seeded_sampling_policy", "auto") != "auto":
         result.extend(["--seeded-sampling-policy", args.seeded_sampling_policy])
     for key in ("context", "users", "cache", "kv_tokens", "chunk", "trace_bytes", "ring_kib"):
@@ -51,6 +51,7 @@ def step_counts(path, offset=0):
     """Return iteration counts, avoiding assumptions about overlapping CQ submissions."""
     # A long agent run can log millions of steps. Retain only counters.
     buckets = Counter()
+    device_first = host_first = 0
     decode = sampled = resident = page_only = chunks = continued = prompt = reused = saved = skipped = 0
     with path.open() as f:
         f.seek(offset)
@@ -64,6 +65,14 @@ def step_counts(path, offset=0):
                 page_only += row["page_only"]
             elif row["step"] == "prefill":
                 chunks += 1
+                # One row per request, including packed groups. Only completed
+                # prompts produce a first token. Earlier host-only logs omit the device count.
+                final = sum(row.get("final", ()))
+                device = row.get("device_first_tokens", 0)
+                if not 0 <= device <= final:
+                    raise ValueError("First-token count exceeds completed prefill rows")
+                device_first += device
+                host_first += final - device
                 for start, end in zip(row["starts"], row["ends"], strict=True):
                     continued += start > 0
                     prompt += end - start
@@ -78,6 +87,8 @@ def step_counts(path, offset=0):
         resident_steps=resident,
         page_only_steps=page_only,
         prefill_steps=chunks,
+        device_first_tokens=device_first,
+        host_first_tokens=host_first,
         continued_rows=continued,
         computed_prompt_tokens=prompt,
         restored_prompt_tokens=reused,

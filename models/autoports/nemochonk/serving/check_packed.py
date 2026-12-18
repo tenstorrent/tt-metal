@@ -12,6 +12,7 @@ import torch
 from ..tt.dispatch import ring_option
 from .check_model import GREEDY, complete
 from .check_server import server
+from .launch import sampling_options
 from .spec_sweep import intervals, memory, plan
 from .sweep import flags, make_prompt, run, step_counts
 
@@ -73,6 +74,7 @@ def main():
     p.add_argument("--ready-timeout", type=int, default=1800)
     p.add_argument("--dry-run", action="store_true")
     ring_option(p)
+    sampling_options(p)
     args = p.parse_args()
     profile = plan("standard")
     profile["points"] = [point for point in profile["points"] if point["length"] == 128]

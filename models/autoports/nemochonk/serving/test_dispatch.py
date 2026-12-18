@@ -49,13 +49,11 @@ class TestDispatch(unittest.TestCase):
                     )
 
     def test_prefill_sampling_policy(self):
-        for active in (False, True):
+        for switch, active in (([], True), (["--device-prefill"], True), (["--no-device-prefill"], False)):
             for policy in ("host", "auto"):
                 p = argparse.ArgumentParser()
                 settings(p, users=4, context=4096)
-                args = options(
-                    flags(p.parse_args(["--seeded-sampling-policy", policy] + (["--device-prefill"] if active else [])))
-                )
+                args = options(flags(p.parse_args(["--seeded-sampling-policy", policy, *switch])))
                 with TemporaryDirectory() as temp:
                     env, argv = command(args, temp)
                 self.assertEqual(env["NEMO_DEVICE_PREFILL"], str(int(active)))
@@ -68,6 +66,8 @@ class TestDispatch(unittest.TestCase):
                 ["--device-penalties"],
                 ["--dev-mode", "--audit-prefix-pages", "dummy", "--prefix-slots", "2"],
             ):
+                self.assertFalse(options(flags_in).device_prefill)
+                self.assertFalse(options(["--no-device-prefill", *flags_in]).device_prefill)
                 with self.assertRaises(SystemExit):
                     options(["--device-prefill", *flags_in])
 
@@ -119,6 +119,10 @@ class TestDispatch(unittest.TestCase):
                 with self.subTest(module=module.__name__, args=argv):
                     args = resolve(module, *argv, "--users", "16", "--context", "73728")
                     self.assertEqual((args.kv_tokens, args.pack_prefill, args.trace_bytes), (524288, 4, 96000000))
+                    self.assertEqual(args.device_prefill, module is not check_penalty_server)
+                    self.assertFalse(resolve(module, *argv, "--no-device-prefill").device_prefill)
+                    if module is not check_penalty_server:
+                        self.assertTrue(resolve(module, *argv, "--device-prefill").device_prefill)
                     explicit = resolve(
                         module, *argv, "--users", "16", "--kv-tokens", "526336", "--trace-bytes", "64000000"
                     )
@@ -133,8 +137,30 @@ class TestDispatch(unittest.TestCase):
                 with self.subTest(module=module.__name__):
                     args = resolve(module, *argv, "--users", "16", "--context", "73728")
                     self.assertEqual((args.kv_tokens, args.pack_prefill, args.trace_bytes), (524288, 0, 64000000))
+                    self.assertTrue(args.device_prefill)
+                    self.assertTrue(resolve(module, *argv, "--device-prefill").device_prefill)
+                    self.assertFalse(resolve(module, *argv, "--no-device-prefill").device_prefill)
                     self.assertEqual(args.prefix_slots, slots)
                     self.assertTrue(args.prefix_prompt_only)
+
+    def test_profile_sampling_overrides(self):
+        from . import check_packed, spec_sweep
+
+        for module in (check_packed, spec_sweep):
+            for extra, device in (([], True), (["--device-prefill"], True), (["--no-device-prefill"], False)):
+                with (
+                    self.subTest(module=module.__name__, args=extra),
+                    patch(
+                        "sys.argv",
+                        [module.__name__, "goldens", "--dry-run", *extra, "--seeded-sampling-policy", "host"],
+                    ),
+                    patch("builtins.print") as output,
+                ):
+                    module.main()
+                    profile = json.loads(output.call_args.args[0])
+                    launch = options(profile["flags"])
+                    self.assertEqual(launch.device_prefill, device)
+                    self.assertEqual(launch.seeded_sampling_policy, "host")
 
     def test_model_direct_budget(self):
         from . import check_model

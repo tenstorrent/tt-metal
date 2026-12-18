@@ -11,7 +11,7 @@ import torch
 from ..tt.cache_size import BLOCK, SNAPSHOT_BYTES, CacheSize
 from ..tt.dispatch import ring_option, service_options
 from .check_server import server
-from .launch import SPEC
+from .launch import SPEC, sampling_options
 from .sweep import flags, run
 
 OUTPUTS = 128
@@ -123,6 +123,7 @@ def main():
     p.add_argument("--chunk", type=int, default=2048)
     p.add_argument("--timeout", type=int, default=7200, help="HTTP inactivity limit in seconds")
     p.add_argument("--ready-timeout", type=int, default=1800)
+    sampling_options(p)
     service_options(p)
     p.add_argument("--dry-run", action="store_true")
     ring_option(p)

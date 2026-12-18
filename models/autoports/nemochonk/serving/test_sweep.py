@@ -61,6 +61,30 @@ class TestSweep(unittest.TestCase):
             self.assertEqual(counts["host_fraction"], 0.5)
             self.assertEqual(counts["page_only_steps"], 1)
 
+    def test_first_token_counts(self):
+        with TemporaryDirectory() as temp:
+            target = Path(temp) / "steps"
+
+            def prefill(final, **extra):
+                fields = dict(step="prefill", starts=[0] * len(final), ends=[128] * len(final), final=final)
+                return json.dumps(dict(fields, **extra)) + "\n"
+
+            prior = prefill([True], device_first_tokens=1)
+            target.write_text(
+                prior
+                + prefill([False])
+                + prefill([True, True, True, True, False], device_first_tokens=4, packed_groups=1, packed_rows=4)
+                + prefill([False, True], device_first_tokens=0)
+                + prefill([True])
+            )
+            counts = sweep.step_counts(target, len(prior))
+            self.assertEqual(counts["device_first_tokens"], 4)
+            self.assertEqual(counts["host_first_tokens"], 2)
+            self.assertEqual(counts["prefill_steps"], 4)
+            target.write_text(prefill([True, False], device_first_tokens=2))
+            with self.assertRaises(ValueError):
+                sweep.step_counts(target)
+
     def test_stream_recording(self):
         with TemporaryDirectory() as temp, patch.dict(os.environ, NEMO_REPLY_DIR=temp):
             received = []

@@ -23,7 +23,12 @@ TARGET = f"models.autoports.nemochonk.serving.adapter:{ARCH}"
 
 
 def sampling_options(parser):
-    parser.add_argument("--device-prefill", action="store_true", help="Sample eligible first tokens on device")
+    parser.add_argument(
+        "--device-prefill",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Sample eligible first tokens on device by default, except for stand-in, device penalties and page audit",
+    )
     parser.add_argument(
         "--seeded-sampling-policy",
         choices=("auto", "host"),
@@ -88,7 +93,10 @@ def options(argv=None):
     args.prefix_prompt_only = bool(args.prefix_slots and not args.prefix_generated and not args.no_prefix_prompt_only)
     if args.prefix_retire and (args.users < 12 or not args.prefix_prompt_only):
         parser.error("Single-reader retirement requires 12 to 16 users and prompt-only snapshot caching")
-    if args.device_prefill and (args.standin or args.device_penalties or args.audit_prefix_pages):
+    compatible = not (args.standin or args.device_penalties or args.audit_prefix_pages)
+    if args.device_prefill is None:
+        args.device_prefill = compatible
+    if args.device_prefill and not compatible:
         parser.error("Device prefill requires the full model, host penalties and disabled logit auditing")
     if args.device_penalties and args.standin:
         parser.error("Device penalties require the full model")

@@ -14,7 +14,7 @@ accuracy, validation and remaining limitations.
   editable vllm-tt-plugin checkout. The plugin includes commits `40de5ec` and
   `d398268` for full-vocabulary sampling and asynchronous decode with min_p.
   Plugin commit `ed420ec` preserves host penalty and bad-word history on resumed prefill.
-  Plugin commit `e57671b` supports min_p on opt-in full-vocabulary device prefill.
+  Plugin commit `e57671b` supports min_p for full-vocabulary device prefill.
   The stack uses vLLM 0.32.0, mistral-common 1.13.1, Transformers 5.16.1
   and CPU PyTorch 2.11.0.
 - Use the original checkpoint at revision
@@ -94,11 +94,16 @@ selection. Reasoning uses the native top-level `reasoning_effort` field with
 `low` as the default, plus `high` and `max`. Use `max` for the evaluation
 recipe. Reasoning consumes output tokens and can precede visible content.
 The default sampling values are temperature 1, top_p 1 and min_p 0.005.
-Greedy and full-vocabulary decode use device sampling. Penalties,
+Eligible greedy and full-vocabulary requests use device sampling for
+the first token and decode. Use `--no-device-prefill` for host first-token
+sampling. The stand-in, device penalty mode and page-logit audit
+automatically use host first-token sampling. Penalties,
 logprobs and structured requests can require host sampling. The experimental
 `--device-penalties` option enables resident repetition, frequency and
 presence penalties. A single host-only request can move an entire batch
-to the CPU sampler, changing seeded draws for other users.
+to the CPU sampler, changing seeded draws for other users. Use
+`--seeded-sampling-policy host` to keep seeded requests on the CPU
+across both prefill and decode.
 
 ## Memory and request state
 

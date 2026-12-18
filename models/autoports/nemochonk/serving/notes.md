@@ -330,11 +330,11 @@ steps to serve already-started requests. Turning that off can stall a
 client for almost the duration of 15 further prompts. Leave it on.
 The audit took 0.09 agent h, estimated 0.12.
 
-### First-token sampling trial
+### First-token sampling
 
-The optional `--device-prefill` needs the paired plugin capability
-`device_prefill_min_p`. The launcher keeps the CPU first-token path
-by default. The plugin snapshots per-row min-p in the same scheduled
+The launcher enables `--device-prefill` for compatible modes using
+plugin capability `device_prefill_min_p`. Use `--no-device-prefill`
+to select the CPU first-token path. The plugin snapshots per-row min-p in the same scheduled
 order as temperature and seed. Device sampling runs only for final
 prefill rows, with a draw indexed by absolute position end − 1.
 Each sampled row uses the B1 sampler, a separate resident policy,
@@ -359,4 +359,23 @@ a switch to CPU RNG. For controlled CPU seed ownership use
 The 0.25 agent h estimate covers the paired trial. Staging, CPU control
 and implementation took 0.11 agent h. The plugin host-stub suite passed
 56 focused tests. Model checks passed 57 tests with device and vLLM
-imports blocked. Hardware qualification remains separate.
+imports blocked.
+
+
+In the HTTP qualification, runs 1797586634 and 1797588378 both
+matched their own solo and concurrent generations at 16 users with
+52 device and two host first tokens. On 128 input tokens, run
+1797587615 averaged 71.3 ms B1 and 641.9 ms B16 TTFT, compared with
+75.3 and 690.2 ms in 1797587191. These measurements use different
+reader placements. Step counts show 52 device first tokens and zero
+host in the first case and the reverse in the control. Each final
+row counts once, including requests served inside packed prefill.
+A resumed prompt contributes once after its final chunk.
+
+At 10:16 UTC, estimate 0.10 agent h to enable the automatic launcher
+default, expose both overrides through the sweeps and verify counters.
+Implementation and 34 CPU tests took 0.04 agent h. The default excludes
+the stand-in, page audit and resident penalty experiments. Explicitly
+requesting device prefill for any of these still raises an error.
+Prefix caching alone is compatible. The API and evaluation wrappers
+pass both overrides through the same launcher.
