@@ -58,6 +58,7 @@ class DSA:
     local_index = 0
     half_index = False
     half_attention = False
+    paired_up = False
     shared_strips = False
     down128 = False
     prefetch_panels = False
@@ -263,13 +264,13 @@ class DSA:
             **options,
         )
 
-    def qnorm(self, x, rows, sync, row_offset=0, helpers=None):
+    def qnorm(self, x, rows, sync, row_offset=0, helpers=None, workers=None):
         assert row_offset >= 0 and row_offset % 8 == 0 and rows + row_offset <= x.shape[-2]
-        cores = [ttnn.CoreCoord(*xy) for xy in self.norm_cores]
+        cores = workers or [ttnn.CoreCoord(*xy) for xy in self.norm_cores]
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
         n = len(cores)
         if helpers is not None:
-            assert len(helpers) == n == 32 and rows <= 512 and "qnorm" in sync.peers
+            assert len(helpers) == 32 and n in (24, 32) and rows <= 512 and "qnorm" in sync.peers
             sources = coords(self.mesh, helpers)
         else:
             sources = [x.buffer_address() + row_offset // 8 * 6144] * n
@@ -281,6 +282,7 @@ class DSA:
                 self.params.buffer_address(),
                 sources[i],
                 self.normalized_x.buffer_address(),
+                *(sources if helpers and n == 24 else []),
                 *extra,
             ]
             ct[c.x][c.y] = [(rows + n - 1 - i) // n]

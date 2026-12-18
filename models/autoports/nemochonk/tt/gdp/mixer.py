@@ -7,6 +7,7 @@ import ttnn
 
 from ..attention import Attention
 from ..dense import BF16, coords, stream
+from ..dsa.prefill.paired_up import PairedUp
 from ..dsa.prefill.stage import DSA
 from ..dsa.prefill.strips import Strips
 from . import prefill_op
@@ -577,14 +578,28 @@ class ProjectionPair:
                 stage.cache = (metadata, table, *cache)
             stage.normalized_x = temp("indexer_input", 3072)
             norm = [ttnn.CoreCoord(*xy) for xy in stage.norm_cores]
+            twin = None
+            if fast_dsa and stage.paired_up and rows % 128 == 0:
+                assert self.dsa_mode >= 3 and len(norm) == 32 and not stage.shared_strips
+                norm = norm[:24]
+                twin = PairedUp(self, norm)
             strips = None
             shared = fast_dsa and stage.shared_strips and rows % 64 == 0 and self.dsa_mode >= 3 and len(norm) == 32
             if not shared:
-                sync.link("qnorm", norm, "up", self.workers, 0)
+                sync.link("qnorm", norm, "up", twin.workers if twin else self.workers, 0)
             blank = Sync(self.mesh, counters=counter_words)
             if wide is not None:
                 entry = exchange.plan(
-                    weights, res, x, None, None, None, rows, grid.merge(core_set(norm)), sync, first=("qnorm", norm)
+                    weights,
+                    res,
+                    x,
+                    None,
+                    None,
+                    None,
+                    rows,
+                    (twin.grid if twin else grid).merge(core_set(norm)),
+                    sync,
+                    first=("qnorm", norm),
                 )
                 exit = exchange.plan(
                     weights, res, None, partial, update, out, rows, grid, blank, last=("down", self.workers)
@@ -608,19 +623,26 @@ class ProjectionPair:
                 # one full 32-row tilize input (32 pages of 6144 bytes).
                 entry.depth = 32
             local_norm = helpers and self.dsa_mode >= 3 and len(norm) == 32
-            if local_norm:
+            if twin:
+                entry.local_x = twin.grid.merge(core_set(norm))
+                extra.update(workers=norm, helpers=helpers)
+            elif local_norm:
                 entry.local_x = grid.merge(core_set(norm + (strips.workers if strips else [])))
             parts = [
                 stage.qnorm(x, rows, sync, **extra, **({"helpers": helpers} if local_norm else {})),
-                self.fragment(
-                    *args,
-                    0,
-                    1,
-                    sync,
-                    helpers=helpers,
-                    norm_helpers=norm if local_norm else None,
-                    strips=strips,
-                    **extra,
+                (
+                    twin.fragment(rows, helpers, projected, sync)
+                    if twin
+                    else self.fragment(
+                        *args,
+                        0,
+                        1,
+                        sync,
+                        helpers=helpers,
+                        norm_helpers=norm if local_norm else None,
+                        strips=strips,
+                        **extra,
+                    )
                 ),
             ]
             if strips:

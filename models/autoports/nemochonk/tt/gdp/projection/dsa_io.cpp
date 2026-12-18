@@ -24,6 +24,13 @@ void kernel_main() {
     const uint32_t worker = get_arg_val<uint32_t>(0), rows = get_arg_val<uint32_t>(1);
     constexpr uint32_t m = get_compile_time_arg_val(0);
     constexpr uint32_t panel = m * 32;
+#ifdef DSA_PAIRED_UP
+    constexpr uint32_t stride = 2 * panel;
+    const uint32_t initial = get_arg_val<uint32_t>(4) * panel;
+    const uint32_t workers = get_arg_val<uint32_t>(5);
+#else
+    constexpr uint32_t initial = 0, stride = panel;
+#endif
 #ifdef DSA_SHARED_STRIPS
     // One producer per 32-row half, alternating two CB2 slots.
     // All readers and producers use the same CB2 base.
@@ -63,8 +70,14 @@ void kernel_main() {
                 uint64_t address;
 #ifdef NEMO_L1_X
                 if (local) {
+#ifdef DSA_PAIRED_UP
+                    const uint32_t xy = get_arg_val<uint32_t>(7 + row % workers);
+                    const uint32_t index = row / workers;
+#else
                     const uint32_t xy = get_arg_val<uint32_t>(7 + t);
-                    address = get_noc_addr(xy >> 16, xy & 65535, get_write_ptr(activation) + (row / 32) * 6144);
+                    const uint32_t index = row / 32;
+#endif
+                    address = get_noc_addr(xy >> 16, xy & 65535, get_write_ptr(activation) + index * 6144);
                 } else
 #endif
                 {
@@ -78,18 +91,18 @@ void kernel_main() {
     };
 #ifdef DSA_PREFETCH
     // Reuse the single 32-row ring as soon as the last tilize is done.
-    load_rows(0);
+    load_rows(initial);
 #endif
 #endif
-    for (uint32_t start = 0; start < rows; start += panel) {
+    for (uint32_t start = initial; start < rows; start += stride) {
 #ifdef DSA_SHARED_STRIPS
         load_panel(start / panel);
 #elif defined(DSA_PREFETCH)
         for (uint32_t i = 1; i < m; ++i) {
             load_rows(start + i * 32);
         }
-        if (start + panel < rows) {
-            load_rows(start + panel);
+        if (start + stride < rows) {
+            load_rows(start + stride);
         }
 #else
         for (uint32_t i = 0; i < m; ++i) {

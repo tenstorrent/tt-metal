@@ -47,6 +47,7 @@ def main():
         "local_kv",
         "half_index",
         "half_attention",
+        "paired_up",
         "shared_strips",
         "down128",
         "prefetch_panels",

@@ -108,7 +108,7 @@ class Prompt:
                 self.paired_shared = 2
         if self.expand_rows is None:
             early = self.paired_shared and self.overlap_sum and self.stream_tail and self.parallel
-            self.expand_rows = 64 if early and rows == 2048 and self.window == 128 and not self.pair_tail else 0
+            self.expand_rows = 64 if early and rows in (2048, 4096) and self.window == 128 and not self.pair_tail else 0
         self.spares = []
         if self.paired_shared:
             assert self.partitioned and self.l1 and not (self.share_tiles or self.side or Pipeline.shared_network)
@@ -383,7 +383,7 @@ class Prompt:
                 space.extend([raw(grid, 20, size), cb(grid, [25], 6, BF16), cb(grid, [27], 6, BF16)])
                 balance = Pipeline.balance
                 if balance is None:
-                    balance = 5 if n == 2048 else (9 if n == 512 else 0)
+                    balance = 5 if n in (2048, 4096) else (9 if n == 512 else 0)
                 for k in ks:
                     k.defines = [
                         *k.defines,

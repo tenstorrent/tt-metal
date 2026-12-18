@@ -1430,3 +1430,27 @@ Job 1797599288 passed all fused checks on 2047, 2048, 32768 and
 96.99/109.61/143.29/177.11 µs, compared with 97.01/113.92/148.41/184.33
 for the original selector. At 32768 the median histogram duration
 fell from 13.19 to 7.87 µs.
+
+### Share BF16 input-projection weights between two panels
+
+Estimate 0.2 h for a paired W1 experiment. At T384, 1797588273
+took ~1.0 µs/token for BF16 up and ~1.0 µs/token for down in
+separate trace replays. At 24 workers, the 3072×2304 up projection
+costs at least 0.427 µs/token at 512 MAC/cycle and 1.35 GHz, plus
+a DRAM bound of 0.432 µs/token at one BF16 copy per 64 rows and
+512 GB/s. Run independent pairs of workers, one per 64-row panel.
+Read each DRAM stripe once per pair of panels, then forward locally.
+New floors are 0.214 and 0.216 µs/token. At 32 B/cycle forwarding
+576 KiB per 128 rows costs at least 0.107 µs/token. Keep 32 entry
+workers, 24 qnorm workers and 48 up workers for 104 total. Preserve
+the exact matmul and output order within each panel. Target
+0.15–0.30 µs/token, or 39–79 ms over 32K in eight layers.
+
+Implementation and host checks took 0.06 h. A four-thread host mock
+ran the new weight reader and credited every packet over 72000
+24-KiB copies, preserving both readers' addresses and release order.
+A second mock ran paired activation reads and writes for 128, 256,
+384 and 512 rows and compared 61440 input and output strip addresses
+with and without prefetching. The 24-way LayerNorm ring occupies at
+most 22 of its 32 allocated rows. Both W1 workers keep their original
+700416-byte L1 footprint. Use --paired-up in the prefill trial.

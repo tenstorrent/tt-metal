@@ -154,7 +154,7 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
     if balance is None:
         # Only the integrated 3-lane assignment has measured skew.
         rows = ct[2] if moe and name.startswith("partition_") and not Pipeline.pairs else 0
-        balance = 5 if rows == 2048 else (9 if rows == 512 else 0)
+        balance = 5 if rows in (2048, 4096) else (9 if rows == 512 else 0)
     return ttnn.KernelDescriptor(
         kernel_source=str((HERE / name).resolve()),
         defines=([("MOE_PAYLOAD", "1")] if moe else [])
