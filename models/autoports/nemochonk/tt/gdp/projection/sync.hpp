@@ -13,7 +13,7 @@ inline void await_input(uint32_t idx) {
     }
 }
 
-inline void signal_next(uint32_t idx) {
+inline void signal_next(uint32_t idx, uint32_t amount = 1) {
     const uint32_t n = get_arg_val<uint32_t>(idx + 3);
     if (!n) {
         return;
@@ -21,7 +21,7 @@ inline void signal_next(uint32_t idx) {
     const uint32_t addr = get_semaphore(get_arg_val<uint32_t>(idx + 2));
     for (uint32_t k = 0; k < n; ++k) {
         const uint32_t xy = get_arg_val<uint32_t>(idx + 4 + k);
-        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, addr), 1);
+        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, addr), amount);
     }
     noc_async_atomic_barrier();
 }
@@ -33,10 +33,17 @@ inline void signal_next(uint32_t idx) {
 // and may observe multiple completed panels before starting.
 inline uint32_t peer_args(uint32_t idx) { return idx + 4 + get_arg_val<uint32_t>(idx + 3); }
 
-inline void publish_panel(uint32_t idx, uint32_t panel) {
+inline void publish_panel(uint32_t idx, uint32_t panel, uint32_t prior = 0) {
     const uint32_t peers = peer_args(idx);
     const bool leader = get_arg_val<uint32_t>(peers);
     const uint32_t count = get_arg_val<uint32_t>(peers + 1);
+    if (count == 0) {
+        // For up to four panels, arrival counts fit into separate bytes.
+        // The first panel is the most significant byte.
+        signal_next(idx, 1u << (8 * (4 - panel)));
+        return;
+    }
+    panel += prior;
     const uint32_t addr = get_semaphore(6);
     auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
     if (leader) {
@@ -57,6 +64,12 @@ inline void publish_panel(uint32_t idx, uint32_t panel) {
 
 inline void await_panel(uint32_t idx, uint32_t panel) {
     uint32_t addr = get_semaphore(get_arg_val<uint32_t>(idx));
+    const uint32_t producers = get_arg_val<uint32_t>(idx + 1);
+    if (producers > 1) {
+        // All earlier bytes must be full. Later panels cannot carry into
+        // those bytes, even when producers run at different speeds.
+        panel = producers * (0x01010101u & (~0u << (8 * (4 - panel))));
+    }
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr), panel);
 }
 #endif

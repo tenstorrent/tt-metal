@@ -135,7 +135,7 @@ void kernel_main() {
             }
 #ifdef NEMO_GDP_EDGES
             // The same workers and semaphore span both projections.
-            publish_panel(sync, pass * ((rows + 63) / 64) + 1 + start / 64);
+            publish_panel(sync, 1 + start / 64, pass * ((rows + 63) / 64));
 #elif defined(NEMO_GDP_PANELS)
             if (!pass) {
                 publish_panel(sync, 1 + start / 64);

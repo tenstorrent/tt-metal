@@ -26,7 +26,8 @@ def allocate(mesh, rows, width):
 class Sync:
     """Disjoint phase dependencies within one program."""
 
-    def __init__(self, mesh):
+    def __init__(self, mesh, counters=False):
+        self.counters = counters
         self.mesh = mesh
         self.needs = {}
         self.signals = {}
@@ -42,9 +43,15 @@ class Sync:
             self.pipeline(source, producers, target)
 
     def pipeline(self, source, producers, target):
-        self.needs[target][1] = 1
-        self.peers[source] = producers[0], coords(self.mesh, producers)
-        self.cores.setdefault(6, {}).update({(c.x, c.y): c for c in producers})
+        if self.counters:
+            # Byte counters use the actual number of producers. A zero
+            # peer count selects this mode for each sender.
+            assert 1 < len(producers) < 256
+            self.peers[source] = producers[0], []
+        else:
+            self.needs[target][1] = 1
+            self.peers[source] = producers[0], coords(self.mesh, producers)
+            self.cores.setdefault(6, {}).update({(c.x, c.y): c for c in producers})
 
     def __call__(self, core, tag):
         deps = self.needs.get(tag, [0, 0]) + self.signals.get(tag, [0, 0])
@@ -226,7 +233,7 @@ class ProjectionPair:
         mixed = temp("mixed", 32 * stage.out_k // self.pages, self.pages)
         partial = temp("mixer_partial", 3072)
         args = x, projected, mixed, partial, rows
-        sync = Sync(self.mesh)
+        sync = Sync(self.mesh, counters=bool(self.mode & 256) and rows <= 256)
         grid = self.layout.cores
         if wide is not None:
             exchange, res, update, out = wide
