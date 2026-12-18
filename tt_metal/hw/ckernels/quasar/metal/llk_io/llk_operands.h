@@ -19,8 +19,9 @@ inline const std::uint32_t get_operand_dst_format(const std::uint32_t operand_id
 }
 
 // UNP_DEST does not widen or narrow (see is_quasar_unpack_reconfig_pair_supported), so the operand width must match the
-// DEST width, else SrcA / SrcB. Int8 / UInt8 / Int16 copies keep the dest route on 32-bit DEST (typecast needs it);
-// their broadcasts stay on SrcB, since the to-dest broadcast needs the widths to match.
+// DEST width, else SrcA / SrcB. Int8 / UInt8 / Int16 copies keep the dest route on 32-bit DEST (typecast needs it).
+// Int8 / UInt8 broadcasts stay on SrcB, since the to-dest broadcast needs the widths to match. Int16 broadcasts on a
+// 32-bit DEST are unsupported: Int16 cannot use SrcB there.
 // constexpr so compile-time callers (kernel_lib chain.inl) use this same rule instead of a copy.
 template <bool is_broadcast = false>
 constexpr bool operand_fits_unpack_to_dest(const std::uint32_t operand_id) {
