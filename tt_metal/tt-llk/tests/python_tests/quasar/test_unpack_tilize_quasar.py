@@ -5,8 +5,9 @@ from typing import List
 
 import pytest
 import torch
+from helpers.constraints import is_valid_quasar_dest_mode_conversion
 from helpers.data_format_inference import unpacks_to_dest
-from helpers.format_config import DataFormat, FormatConfig
+from helpers.format_config import DataFormat, FormatConfig, InputOutputFormat
 from helpers.golden_generators import (
     DataCopyGolden,
     TilizeGolden,
@@ -112,6 +113,8 @@ def generate_unpack_tilize_combinations(
         )
 
         for dest_acc in dest_acc_modes:
+            if not is_valid_quasar_dest_mode_conversion(in_fmt, out_fmt, dest_acc):
+                continue
             for dest_sync in dest_sync_modes:
                 for unpacker_sel in unpacker_engines:
                     # Strided tilize supports dest accumulation only on UNP_A,
@@ -198,8 +201,19 @@ UNPACK_TILIZE_FORMATS = input_output_formats(
         DataFormat.MxInt4,
         DataFormat.MxInt2,
     ],
-    same=True,  # Input format and output format are the same
-)
+    same=True,
+) + [
+    # Tilize with a pack-side conversion: Float16_b widened to Float32 from a 32-bit Dest,
+    # and Float32 (unpacked to Dest) narrowed to Float16_b.
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+]
+# The pairs above compare exactly: widening is lossless, and the default Float16_b tolerance
+# would also pass a packer that truncates Float32 to Float16_b instead of rounding it.
+EXACT_CONVERSION_PAIRS = {
+    (DataFormat.Float16_b, DataFormat.Float32),
+    (DataFormat.Float32, DataFormat.Float16_b),
+}
 # Column names of the tuples ``generate_unpack_tilize_combinations`` returns.
 UNPACK_TILIZE_FLAT_NAMES = (
     "formats",
@@ -268,6 +282,7 @@ def run_unpack_tilize(
         "test_name": "sources/quasar/unpack_tilize_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(
                 input_dimensions,
                 input_dimensions,
@@ -288,7 +303,6 @@ def run_unpack_tilize(
             NUM_FACES(num_faces),
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,
@@ -322,11 +336,16 @@ def run_unpack_tilize(
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
+    exact = (
+        formats.input_format,
+        formats.output_format,
+    ) in EXACT_CONVERSION_PAIRS
     assert passed_test(
         golden_tensor,
         res_tensor,
         formats.output_format,
         tile_shape=tile_shape,
+        max_ulp=0 if exact else None,
     ), "Assert against golden failed"
 
 

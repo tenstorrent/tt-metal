@@ -78,7 +78,7 @@ void MoveDeviceOperation::validate_on_program_cache_miss(
 }
 
 void MoveDeviceOperation::validate_on_program_cache_hit(
-    const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& tensor_args) {
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     const Tensor& input_tensor = tensor_args.input_tensor;
     const Tensor& output_tensor = tensor_args.output_tensor;
 
@@ -96,6 +96,27 @@ void MoveDeviceOperation::validate_on_program_cache_hit(
         output_tensor.storage_type());
 
     TT_FATAL(output_tensor.is_allocated(), "ttnn.move: output tensor buffer must be allocated on cache hit");
+
+    if (operation_attributes.move_op_parallelization_strategy == MoveOpParallelizationStrategy::MULTI_CORE_SHARDED) {
+        // The kernel copies in chunks of dst - src taken from the bound buffers, so a cache hit with new buffers needs
+        // the check too; a zero chunk would never finish.
+        const auto* src_buffer = input_tensor.buffer();
+        const auto* dst_buffer = output_tensor.buffer();
+        const uint32_t move_chunk_size_bytes = dst_buffer->address() - src_buffer->address();
+        TT_FATAL(
+            move_chunk_size_bytes != 0,
+            "ttnn.move: MULTI_CORE_SHARDED input and output share address {}",
+            src_buffer->address());
+        TT_FATAL(
+            src_buffer->alignment() == dst_buffer->alignment(),
+            "Expected input buffer alignment ({} B) and output buffer alignment ({} B) to be equal",
+            src_buffer->alignment(),
+            dst_buffer->alignment());
+        TT_FATAL(
+            move_chunk_size_bytes % src_buffer->alignment() == 0,
+            "Expected chunk size bytes to move to be {} byte aligned.",
+            src_buffer->alignment());
+    }
 }
 
 MoveDeviceOperation::spec_return_value_t MoveDeviceOperation::compute_output_specs(

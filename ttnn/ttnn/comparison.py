@@ -44,6 +44,11 @@ def _comp_nonfinite(golden, calculated):
 
     import torch
 
+    # torch has no isinf for the FP8 dtypes.
+    fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e5m2)
+    golden = golden.to(torch.float32) if golden.dtype in fp8_dtypes else golden
+    calculated = calculated.to(torch.float32) if calculated.dtype in fp8_dtypes else calculated
+
     # torch.equal(['nan'], ['nan']] => False
     # For this reason, we check for nan and inf separately
     if torch.not_equal(torch.isnan(golden), torch.isnan(calculated)).any():

@@ -9,6 +9,7 @@ correlating, so an output whose non-finite values sat at different positions tha
 golden could still pass with a PCC near 1.0.
 """
 
+import pytest
 import torch
 
 from tt_py_test_utils_common.utility_functions import comp_pcc
@@ -61,6 +62,17 @@ class TestCompPccNonFinitePositions:
 
         assert passing
         assert pcc_val == 1.0
+
+    @pytest.mark.parametrize("dtype", (torch.float8_e4m3fn, torch.float8_e5m2))
+    def test_fp8_nan_positions(self, dtype):
+        golden = torch.arange(1, 9, dtype=torch.float32)
+        golden[0] = float("nan")
+        golden = golden.to(dtype)
+        moved = torch.arange(1, 9, dtype=torch.float32)
+        moved[1] = float("nan")
+
+        assert comp_pcc(golden, golden.clone()) == (True, 1.0)
+        assert comp_pcc(golden, moved.to(dtype)) == (False, 0.0)
 
     def test_matching_inf_positions_pass(self):
         golden = _ramp()

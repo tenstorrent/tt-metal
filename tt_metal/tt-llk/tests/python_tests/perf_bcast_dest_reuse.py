@@ -8,10 +8,10 @@ from helpers.param_config import parametrize
 from helpers.perf.blaze import PERF_MEASUREMENT_AXES
 from test_bcast_dest_reuse import (
     FORMATS,
-    NUM_TILES,
     OPS,
     _clear_dest_values,
     _fidelities,
+    _num_tiles,
     _run,
     _skip_unsupported,
 )
@@ -34,7 +34,7 @@ def _perf_kwargs(perf_report, run_types, loop_factor, is_perf):
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
     mathop=OPS,
     math_fidelity=lambda mathop: _fidelities(mathop),
-    num_tiles=NUM_TILES,
+    num_tiles=lambda dest_acc: _num_tiles(dest_acc),
     clear_dest=lambda mathop: _clear_dest_values(mathop),
     **PERF_MEASUREMENT_AXES,
 )

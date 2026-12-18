@@ -26,6 +26,32 @@ def test_shared_helper_runs_both_suites_that_import_it():
     assert runner.tests_for(["scripts/precommit_common.py"]) == [BOOL_TEST, HELPERS_TEST]
 
 
+def test_python_import_loader_runs_each_suite_that_uses_it():
+    assert runner.tests_for(["scripts/python_imports.py"]) == [
+        "scripts/test_python_imports.py",
+        "scripts/test_validate_no_global_torch_imports.py",
+        "scripts/test_check_ttnn_test_imports.py",
+        "scripts/test_check_import_layering.py",
+        "scripts/test_check_unit_tests_do_not_import_models.py",
+        "scripts/test_check_ttnn_tests_do_not_import_shared_helpers.py",
+    ]
+
+
+def test_torch_checker_runs_its_own_suite():
+    assert runner.tests_for(["scripts/validate_no_global_torch_imports.py"]) == [
+        "scripts/test_run_checker_tests.py",
+        "scripts/test_validate_no_global_torch_imports.py",
+    ]
+
+
+def test_model_package_checker_runs_its_suite():
+    assert runner.tests_for(["scripts/check_unit_tests_do_not_import_models.py"]) == [
+        "scripts/test_python_imports.py",
+        "scripts/test_check_ttnn_test_imports.py",
+        "scripts/test_check_unit_tests_do_not_import_models.py",
+    ]
+
+
 def test_runner_change_runs_every_suite():
     assert runner.tests_for([runner.RUNNER]) == [test for test, _triggers in runner.CHECKS]
 
@@ -36,6 +62,37 @@ def test_no_paths_runs_every_suite():
 
 def test_unrelated_path_runs_nothing():
     assert runner.tests_for(["tt_metal/tt-llk/tt_llk_blackhole/common/inc/ckernel.h"]) == []
+
+
+def test_pre_commit_config_runs_the_runner_and_layering_suites():
+    assert runner.tests_for([".pre-commit-config.yaml"]) == [
+        "scripts/test_run_checker_tests.py",
+        "scripts/test_check_import_layering.py",
+    ]
+
+
+def test_layering_suite_runs_for_its_helper_and_tracer_notebook():
+    suite = "scripts/test_check_import_layering.py"
+    selected = runner.tests_for(["scripts/test_run_checker_tests.py"])
+    assert "scripts/test_run_checker_tests.py" in selected
+    assert suite in selected
+    assert runner.tests_for(["ttnn/tutorials/ttnn_tracer_model.ipynb"]) == [suite]
+
+
+def test_in_scope_symlink_runs_the_layering_suite():
+    link = "models/demos/deepseek_v3_d_p/tests/didt/test_deepseek_v3_128k_matmul.py"
+    assert os.path.islink(os.path.join(runner.REPO_ROOT, link))
+    assert runner.tests_for([link]) == ["scripts/test_check_import_layering.py"]
+    assert runner.tests_for(["models/demos/example.py"]) == []
+    assert runner.tests_for(["ttnn/ttnn/device.py"]) == []
+    pattern = _files_regex()
+    assert pattern.search(link)
+    assert pattern.search(".pre-commit-config.yaml")
+    assert pattern.search("ttnn/new_link.py")
+    assert pattern.search("models/new_link.ipynb")
+    body = _hook_body()
+    assert "types: []" in body
+    assert "types_or: [file, symlink]" in body
 
 
 def test_absolute_path_is_repo_relative():
@@ -116,10 +173,65 @@ def test_hook_receives_every_trigger_path():
     assert not pattern.search("scripts/check_format_field_mask.py")
 
 
+def test_forbidden_imports_job_files_run_that_suite():
+    suite = "scripts/test_check_forbidden_imports_job.py"
+    for path in (
+        suite,
+        ".github/workflows/all-static-checks.yaml",
+        ".torrentci/jobs/Lint/static-checks.yaml",
+        ".torrentci/jobs/Gates/shadow-merge-gate.yaml",
+    ):
+        assert runner.tests_for([path]) == [suite]
+
+
+def test_import_hooks_leave_tt_metal_tests_to_the_count_job():
+    sample = "tests/tt_metal/tt_metal/test_example.py"
+    for hook_id in (
+        "check-ttnn-test-imports",
+        "check-torch-imports-in-ttnn",
+    ):
+        assert not _files_regex(hook_id).search(sample), hook_id
+    # A target-only edit can live anywhere, so the layering hook still receives this path.
+    assert _files_regex("check-import-layering").search(sample)
+
+
+def test_import_checkers_watch_the_shared_loader():
+    for hook_id in (
+        "check-import-layering",
+        "check-ttnn-test-imports",
+        "check-torch-imports-in-ttnn",
+    ):
+        assert _files_regex(hook_id).search("scripts/python_imports.py"), hook_id
+
+
+def test_ttnn_test_imports_use_one_hook():
+    text = open(CONFIG).read()
+    assert text.count("\n    - id: check-ttnn-test-imports\n") == 1
+    assert "\n    - id: check-unit-tests-do-not-import-models\n" not in text
+    assert "\n    - id: check-ttnn-tests-do-not-import-shared-helpers\n" not in text
+    body = _hook_body("check-ttnn-test-imports")
+    assert "entry: python3 scripts/check_ttnn_test_imports.py" in body
+    assert "pass_filenames: true" in body
+    assert "pass_filenames: false" not in body
+    pattern = _files_regex("check-ttnn-test-imports")
+    for path in (
+        "tests/ttnn/unit_tests/foo.py",
+        "tests/ttnn/integration.py",
+        "scripts/check_ttnn_test_imports.py",
+        "scripts/check_unit_tests_do_not_import_models.py",
+        "scripts/check_ttnn_tests_do_not_import_shared_helpers.py",
+        "scripts/python_imports.py",
+    ):
+        assert pattern.search(path), path
+    assert not pattern.search("ttnn/ttnn/device.py")
+    assert not pattern.search("models/demos/bert/bert.py")
+
+
 def test_torch_imports_hook_matches_ttnn_python_and_checker():
-    """The torch-import hook's `files` filter matches ttnn/ttnn/*.py and its own script."""
+    """The torch-import hook matches ttnn/ttnn/*.py, its own script, and the shared loader."""
     body = _hook_body("check-torch-imports-in-ttnn")
     assert "entry: python3 scripts/validate_no_global_torch_imports.py" in body
+    assert "pass_filenames: true" in body
     assert "pass_filenames: false" not in body
     pattern = _files_regex("check-torch-imports-in-ttnn")
     for path in (
@@ -127,12 +239,15 @@ def test_torch_imports_hook_matches_ttnn_python_and_checker():
         "ttnn/ttnn/device.py",
         "ttnn/ttnn/operations/unary.py",
         "scripts/validate_no_global_torch_imports.py",
+        "scripts/python_imports.py",
     ):
         assert pattern.search(path), path
     for path in (
         "ttnn/cpp/ttnn/device.cpp",
         "ttnn/tutorials/basic_python/ttnn_intro.ipynb",
         "models/demos/bert/bert.py",
+        "tests/ttnn/unit_tests/foo.py",
+        "scripts/check_ttnn_test_imports.py",
         "scripts/check_redefined_helpers.py",
     ):
         assert not pattern.search(path), path
