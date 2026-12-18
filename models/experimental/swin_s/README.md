@@ -18,29 +18,26 @@ https://arxiv.org/abs/2103.14030
 - Cloned [tt-metal repository](https://github.com/tenstorrent/tt-metal) for source code
 - Installed: [TT-Metalium™ / TT-NN™](https://github.com/tenstorrent/tt-metal/blob/main/INSTALLING.md)
 
-The tests take the reference model and its pretrained weights from Hugging Face,
-[`microsoft/swin-small-patch4-window7-224`](https://huggingface.co/microsoft/swin-small-patch4-window7-224),
-and download them on first use.
-
-The demo and the evaluation download their images from Hugging Face: log in with a read token
-(`hf auth login`) or set `HF_TOKEN=<token>`. If `HF_HOME` is set when you log in, set it to the same
-folder when you run the demo.
-
 ## Demo
 
-From the repository root, classify 100 validation images with trace and two command queues:
+From the repository root, classify images with trace and two command queues:
 
 ```sh
 pytest models/experimental/swin_s/demo/demo.py::test_swin_s_demo
 ```
 
-For each image, the demo logs the expected and the predicted label. It then logs the top-1
-accuracy over the 100 images: 0.81 on Blackhole P100, against 0.80 for the PyTorch reference on the
-same images.
+By default the demo runs 100 random 512x512 images, which only shows that the model runs end to end.
 
-`test_swin_s_demo_dp` runs the same demo on every device of a mesh, one image per device. With
-`SWIN_NUM_LAYERS` (see [Reduced layer count](#reduced-layer-count)) the labels are not predictions,
-since the reduced model is not the trained one.
+To see the predictions, set `SWIN_IMAGE_DIR` to a labelled image folder: one subfolder per class,
+named by the classifier's class index (`0` to `999`), holding that class's images. The demo then
+classifies the first 100 images, taking one class after another, logs the expected and the predicted
+label of each, and the top-1 accuracy over them:
+
+```sh
+SWIN_IMAGE_DIR=<folder> pytest models/experimental/swin_s/demo/demo.py::test_swin_s_demo
+```
+
+`test_swin_s_demo_dp` runs the same demo on every device of a mesh, one image per device.
 
 ## Performance
 
@@ -55,12 +52,6 @@ pytest models/experimental/swin_s/tests/perf/test_e2e_performant.py::test_e2e_pe
 
 ```sh
 pytest models/experimental/swin_s/tests/perf/test_perf.py::test_perf_device_bare_metal_swin_s
-```
-- Top-1 accuracy over 512 validation images, for the TT model and the PyTorch reference
-  (81.64% and 81.84% on Blackhole P100):
-
-```sh
-pytest models/demos/vision/classification/classification_eval/classification_eval.py::test_swin_s_image_classification_eval
 ```
 
 ### Minimum requirements
