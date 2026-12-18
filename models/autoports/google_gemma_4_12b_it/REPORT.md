@@ -1,4 +1,4 @@
-Status: current item: accuracy (bf16 KV default done; bf16 attention weights in layers 12–23 being evaluated; device-specific attention precision ablation) | started: 2026-12-18T10:20 | next: b16 attention throughput (attention agent), prefill tracing + SDPA chains (prefill agents), gpqa10 checkpoint 2 | decode DRAM util (b1, 32K): 0.910 (29.04 ms, bf16 KV)
+Status: current item: precision choice (device = CPU sim on reasoning; measuring all-bf16 weights on device to set bounds) | started: 2026-12-18T12:00 | next: long evals (gpqa198, tau2) on the chosen setup; b16 attention throughput (attention agent); prefill norms (prefill agent) | decode DRAM util b1 32K: 0.910
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
