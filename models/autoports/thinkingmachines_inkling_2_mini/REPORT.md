@@ -1,4 +1,4 @@
-Current item: check fused attention output projection and row distribution timelines | started 2026-12-18 21:46:23 UTC | next: compare wide block issue and complete prompt traces | latest B1 32768 DRAM utilization: 43.09% unscheduled precision control, 50.15% latest scheduled real text at b1cc009daea
+Current item: close the prefill gap measured in activation gathering | started 2026-12-18 21:47:11 UTC | next: test overlapped distribution and projection | latest B1 32768 DRAM utilization: 43.09% unscheduled precision control, 50.15% latest scheduled real text at b1cc009daea
 
 # Inkling 2 Mini on QB2
 
@@ -1859,3 +1859,11 @@ Currently each of 36 workers sharing a transport core rereads its own output thr
 ### Full paired KV results
 
 04fbf8f5b00 (0.0332 board h) keeps two-term keys and values plus fp32 convolution history across all visits. Teacher, cold and resumed outputs agree exactly. At 32K the 436 scored rows give KL mean .021612, p95 .070253, top-1 95.18%, with .052399/.196701/88.28% on the first 128. Matched short .004853/.018393/98.39%. Prefill 128/4096/32768 takes .12596/2.54425/24.12028 s (2.55% at 32K), up from 20.837 s at 32K. Reject for cost and long-context accuracy.
+
+### Row distribution and K grouping
+
+At 858892ece65 (0.0139 board h), first-half 2048 attention critical workers at visits 18/23 spent 1265/1343 µs on controller work, 248/141 on exchange, 1670/1757 on gathering and only 224/218 on projection. At visits 5/47 gathering stayed at 1710/1708 µs while controller work fell to 395/611. Thus ~81 ms per 2048 is in repeated activation transfer even before the MLP side. Multiple read issuers, pipelining and balancing traffic across all projection workers have more leverage than grouping the final matmul loop.
+
+At f27dc2edda2 (0.0115 board h) the separate replicated front's K grouping passed exact comparison. At 2048, the two times were 12246/12253 and 12583/12570 µs for visits 18 and 23. Even visit 47 was 7178/7117 µs. No material gain. Keep off.
+
+At aab428c3280 the first fused projection passed its initial equality check. Both timing loops then needed a repeat count divisible by eight, as for the earlier TP probe. 0.0037 board h. Retired my still-queued a9cbdee90ef block variant before it reached the same guard. Use 16 in both places and retain the checks, 0.016 h estimate including edits.

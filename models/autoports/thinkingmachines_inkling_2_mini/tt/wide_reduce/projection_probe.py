@@ -72,8 +72,8 @@ def check(mesh, groups, rows, index, weights, tensors):
 
     fused()
     verify()
-    separate_us = traced_us(mesh, previous, repeats=12)
-    fused_us = traced_us(mesh, fused, repeats=12)
+    separate_us = traced_us(mesh, previous, repeats=16)
+    fused_us = traced_us(mesh, fused, repeats=16)
     verify()
     print("projection sum us", rows, index, round(separate_us, 2), round(fused_us, 2), flush=True)
     trace = ttnn.begin_trace_capture(mesh, cq_id=0)
