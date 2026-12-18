@@ -74,6 +74,7 @@ volatile sig_atomic_t g_child = -1;       // the program while it runs; -1 once 
 volatile sig_atomic_t g_stop_signal = 0;  // a stop (SIGTERM, SIGINT, SIGHUP) delivered to the program
 volatile sig_atomic_t g_reported = 0;     // this wrapper reported its program's failure
 volatile sig_atomic_t g_own_stop = 0;     // the job-wide SIGTERM this wrapper sent, still to come back to it
+volatile sig_atomic_t g_daemon_lost = 0;  // the PMIx connection to the daemon dropped
 
 void forward(int signal_number) {
     const int saved_errno = errno;                    // the main loop reads errno right after waitpid
@@ -510,6 +511,22 @@ void peer_event(
         done(PMIX_EVENT_ACTION_COMPLETE, nullptr, 0, nullptr, nullptr, cbdata);
     }
 }
+
+void lost_event(
+    size_t,
+    pmix_status_t,
+    const pmix_proc_t*,
+    pmix_info_t*,
+    size_t,
+    pmix_info_t*,
+    size_t,
+    pmix_event_notification_cbfunc_fn_t done,
+    void* cbdata) {
+    g_daemon_lost = 1;
+    if (done != nullptr) {
+        done(PMIX_EVENT_ACTION_COMPLETE, nullptr, 0, nullptr, nullptr, cbdata);
+    }
+}
 #endif
 
 // Connect to the PMIx server that started this rank (its daemon) as a tool, through the server's rendezvous file.
@@ -521,7 +538,17 @@ void connect_tool(pid_t daemon) {
     if (dir == nullptr || host == nullptr || ns == nullptr) {
         return;  // not launched by PMIx (tt-run's offline mode)
     }
-    const std::string file = std::string(dir) + "/pmix." + host + ".tool." + std::to_string(daemon);
+    std::string file = std::string(dir) + "/pmix." + host + ".tool." + std::to_string(daemon);
+    if (::access(file.c_str(), F_OK) != 0) {
+        // Not the daemon's child (a container's init in between, e.g. mpi-docker): PMIX_SERVER_TMPDIR is the daemon's
+        // own directory, with its one tool file.
+        glob_t found{};
+        const std::string pattern = std::string(dir) + "/pmix." + host + ".tool.[0-9]*";
+        if (::glob(pattern.c_str(), 0, nullptr, &found) == 0 && found.gl_pathc == 1) {
+            file = found.gl_pathv[0];
+        }
+        ::globfree(&found);
+    }
     std::string uri;
     if (FILE* f = owned(file.c_str()) ? std::fopen(file.c_str(), "r") : nullptr) {
         char line[1024] = {};
@@ -559,6 +586,12 @@ void connect_tool(pid_t daemon) {
     if (rc == PMIX_SUCCESS) {
         rc = PMIx_Register_event_handler(&code, 1, nullptr, 0, peer_event, nullptr, nullptr);
         rc = rc < 0 ? rc : PMIX_SUCCESS;  // the blocking form returns the handler's reference
+        // The daemon is gone when its connection is: the only sign of it in a container, where the parent never
+        // changes.
+        pmix_status_t lost = PMIX_ERR_LOST_CONNECTION;
+        if (rc == PMIX_SUCCESS && PMIx_Register_event_handler(&lost, 1, nullptr, 0, lost_event, nullptr, nullptr) < 0) {
+            rc = PMIX_ERROR;
+        }
         if (rc != PMIX_SUCCESS) {
             PMIx_tool_finalize();
         }
@@ -842,7 +875,7 @@ int main(int argc, char** argv) {
             break;
         }
         read_words(status_pipe[0], said, child);
-        if (orphaned_ticks < 0 && ::getppid() != daemon) {
+        if (orphaned_ticks < 0 && (::getppid() != daemon || g_daemon_lost != 0)) {
             orphaned_ticks = 0;
             std::fprintf(
                 stderr,

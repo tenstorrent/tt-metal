@@ -31,26 +31,26 @@ from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import OutputNorm
 pytestmark = run_for_blackhole()
 
 _ON_4X4_STAGE = pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4")
-# The distributed recurrence on LoudBox with TP on either axis, and on one 4x4 prefill stage (a Galaxy
-# tray half) with its deployed layout: TP=4 on the axis-0 line, SP=4 on the axis-1 ring.
+# The distributed recurrence on LoudBox, and on one 4x4 prefill stage (a Galaxy tray half) with its deployed
+# layout: SP=4 on the axis-0 line, TP=4 on the axis-1 ring.
 _ON_DISTRIBUTED_MESHES = pytest.mark.parametrize(
     "mesh_device,device_params,tensor_parallel_axis",
     [
-        pytest.param((2, 4), kda_device_params((2, 4)), 0, id="2x4-tp0"),
         pytest.param((2, 4), kda_device_params((2, 4)), 1, id="2x4-tp1"),
+        pytest.param((4, 2), kda_device_params((4, 2)), 1, id="4x2-tp1"),
         pytest.param(
             (4, 4),
             kda_device_params((4, 4)),
-            0,
+            1,
             marks=_ON_4X4_STAGE,
-            id="4x4-torus-x-tp0",
+            id="4x4-torus-x",
         ),
         pytest.param(
             (4, 4),
             kda_device_params((4, 4), wrap_both_axes=True),
-            0,
+            1,
             marks=_ON_4X4_STAGE,
-            id="4x4-torus-xy-tp0",
+            id="4x4-torus-xy",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -467,17 +467,13 @@ def test_distributed_recurrence_trace_replay_matches_eager(
 _STRADDLE_RANKS, _STRADDLE_LOCAL_ROWS = 4, 128
 
 
-# SP4 along mesh axis 1, on 2x4 and on 8x4 (one head per chip over 8 TP ranks).
+# SP4 along mesh axis 0, on 4x2 (four heads per chip) and on one 4x4 prefill stage (two heads per chip).
 @pytest.mark.parametrize(
     "mesh_device,device_params",
     [
-        pytest.param((2, 4), kda_device_params((2, 4)), id="mesh-2x4"),
-        pytest.param(
-            (8, 4),
-            kda_device_params((8, 4)),
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="galaxy-8x4",
-        ),
+        pytest.param((4, 2), kda_device_params((4, 2)), id="mesh-4x2"),
+        pytest.param((4, 4), kda_device_params((4, 4)), marks=_ON_4X4_STAGE, id="4x4-torus-x"),
+        pytest.param((4, 4), kda_device_params((4, 4), wrap_both_axes=True), marks=_ON_4X4_STAGE, id="4x4-torus-xy"),
     ],
     indirect=True,
 )
@@ -509,7 +505,7 @@ def test_distributed_recurrence_split_interval_matches_reference(
 ) -> None:
     """A start inside a rank splits it into the chronological head and the wrapped tail; every chronological
     segment's output, and the final state, must match the fp32 reference."""
-    sp_axis, tp_axis = 1, 0
+    sp_axis, tp_axis = 0, 1
     sequence, heads, dim = _STRADDLE_RANKS * _STRADDLE_LOCAL_ROWS, 8, 32
     length = sequence if length is None else length
     generator = torch.Generator().manual_seed(7301 + start + length)

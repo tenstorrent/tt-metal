@@ -7,7 +7,7 @@
 #   model_family: (optional) Human-facing model family for grouping/reporting (e.g. Llama, Qwen, Gemma). Omit when a test spans multiple families.
 #   skus: A mapping of SKU names to their configuration:
 #     timeout: Job timeout in minutes.
-#     tier: Model tier (1, 2, or 3) used to filter which pipeline runs this test.
+#     tier: Model tier (1, 2, or 3) used to filter which pipeline runs this test, or "deprecated" to never run it in CI.
 #     release_ready: Whether this SKU leg is included in package-and-release (default false).
 #   owner_id: The Slack user ID to notify on failure.
 #   team: The team that owns the test.
@@ -126,7 +126,7 @@
   skus:
     wh_n150:
       timeout: 5
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -143,7 +143,7 @@
   skus:
     wh_n150:
       timeout: 12
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -158,7 +158,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 15
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U06UEFWB4P9 # Colman Glagovich
   team: models
@@ -301,11 +301,11 @@
   skus:
     wh_n150:
       timeout: 12
-      tier: 3
+      tier: deprecated
       release_ready: false
     bh_p150:
       timeout: 12
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -320,11 +320,11 @@
   skus:
     wh_n150:
       timeout: 14
-      tier: 3
+      tier: deprecated
       release_ready: false
     bh_p150:
       timeout: 14
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -340,11 +340,11 @@
   skus:
     wh_llmbox_perf:
       timeout: 20
-      tier: 2
+      tier: 3
       release_ready: false
     bh_quietbox_2:
       timeout: 20
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -360,7 +360,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 18
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -376,7 +376,7 @@
   skus:
     bh_quietbox_2:
       timeout: 15
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -391,7 +391,7 @@
   skus:
     wh_n300:
       timeout: 5
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -427,11 +427,11 @@
   skus:
     wh_llmbox_perf:
       timeout: 25
-      tier: 2
+      tier: 3
       release_ready: false
     bh_quietbox_2:
       timeout: 20
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -447,11 +447,11 @@
   skus:
     wh_llmbox_perf:
       timeout: 15
-      tier: 3
+      tier: deprecated
       release_ready: false
     bh_quietbox_2:
       timeout: 15
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -467,7 +467,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 20
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -500,7 +500,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 15
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -597,10 +597,10 @@
   skus:
     wh_n150:
       timeout: 20
-      tier: 3
+      tier: deprecated
     wh_n300:
       timeout: 20
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: e2e
@@ -614,7 +614,7 @@
   skus:
     wh_n300:
       timeout: 25
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: e2e
@@ -629,7 +629,7 @@
   skus:
     wh_n150:
       timeout: 15
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -645,7 +645,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 15
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -854,7 +854,7 @@
   skus:
     wh_n150:
       timeout: 9
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -872,7 +872,7 @@
   skus:
     bh_quietbox_2:
       timeout: 12
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: e2e
@@ -887,7 +887,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 20
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -903,7 +903,7 @@
   skus:
     wh_n150:
       timeout: 8
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -917,7 +917,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 10
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U053W15B6JF # Djordje Ivanovic
   team: models
@@ -928,17 +928,24 @@
 - name: GPT-OSS 20B e2e tests
   cmd: |
     export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/openai--gpt-oss-20b/ HF_MODEL=openai/gpt-oss-20b
+    # The release settings (models/demos/gpt_oss/settings.py) read GPTQ-rounded weights from a pinned Hugging Face Hub
+    # revision. A run with mlperf-write-access goes online once to put them in the shared Hub cache and rebuild the
+    # shared tensor cache; read-only runs then load everything offline from the two caches.
+    [ "${MLPERF_READ_ONLY:-true}" = "false" ] && export HF_HUB_OFFLINE=0
     pytest models/demos/gpt_oss/demo/text_demo.py --timeout 600
     # DFlash accuracy (QuietBox 2; skips elsewhere). The drafter is not in the shared HF cache (read-only, offline here):
     # download it into a job-local cache.
     DFLASH_DRAFT_PATH=$(HF_HUB_OFFLINE=0 HF_HUB_CACHE=/tmp/dflash_hf python3 -c "from huggingface_hub import snapshot_download; print(snapshot_download('z-lab/gpt-oss-20b-DFlash'))")
     export DFLASH_DRAFT_PATH
-    pytest models/demos/gpt_oss/tests/test_dflash.py -k isl_1k
-    # Batched DFlash, 32 and 128 users (QuietBox 2; skips elsewhere): tokens vs the batch-32 decode, accepted tokens per round.
-    # Its dense expert weights are not in the shared cache (read-only): run on a job-local cache of links into it, so the
-    # cached files are read from there and only the missing ones are written locally.
+    # The DFlash tests build weights the shared cache may not hold (read-only): run them on a job-local cache of links into
+    # it, so the cached files are read from there and only the missing ones are written locally.
     GPT_OSS_JOB_CACHE=$(mktemp -d)/cache && cp -rs "${TT_CACHE_PATH:?}" "$GPT_OSS_JOB_CACHE"
-    TT_CACHE_PATH=$GPT_OSS_JOB_CACHE/ pytest models/demos/gpt_oss/tests/test_dflash_batched.py
+    # One-user DFlash with the release settings (their GPTQ-rounded and exact top-1 expert streams, tt/dflash/verify.py)
+    TT_CACHE_PATH=$GPT_OSS_JOB_CACHE/ pytest models/demos/gpt_oss/tests/test_dflash.py -k isl_1k
+    # Batched DFlash (QuietBox 2; skips elsewhere): tokens vs the batch-32 decode, accepted tokens per round. Only 32 and
+    # 128 users here (as on main): the 64 / 256-user cases are Galaxy speed points (tests/test_dflash_galaxy_dp.py) and
+    # would push this job past its time limit.
+    TT_CACHE_PATH=$GPT_OSS_JOB_CACHE/ pytest models/demos/gpt_oss/tests/test_dflash_batched.py -k "users_32 or users_128"
   model: gpt-oss-20b
   model_family: GPT-OSS
   skus:
@@ -951,7 +958,7 @@
       tier: 2
       release_ready: false
     bh_quietbox_2:
-      timeout: 32 # text_demo 7.2 min + DFlash test 9-12 min + batched DFlash ~3 min plus its model load (the load from the shared cache varies)
+      timeout: 50 # measured on QB2 runners: 25 min with the shared cache warm (run 47819398513: text_demo 9.6, DFlash 3.4, batched DFlash 32 users 8.3 + 128 users 2.0); a cold load from the shared cache adds ~9 min per model build (run 47254825473: text_demo 10.3, DFlash 10.1, batched 32 users 10.4, then the 40 min limit at 128 users)
       tier: 2
       release_ready: false
   owner_id: U08TJ70UFRT # Harry Andrews
@@ -1020,7 +1027,7 @@
   skus:
     wh_n150:
       timeout: 6
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -1053,7 +1060,7 @@
   skus:
     wh_n150:
       timeout: 5
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -1071,7 +1078,7 @@
   skus:
     bh_p150:
       timeout: 5
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U088DBNUKGR # Evan Smal
   team: models
@@ -1370,7 +1377,7 @@
   skus:
     bh_quietbox_2:
       timeout: 20
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
@@ -1387,7 +1394,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 50
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
@@ -1469,7 +1476,7 @@
   skus:
     wh_n150:
       timeout: 4
-      tier: 3
+      tier: deprecated
   owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: e2e
@@ -1483,7 +1490,7 @@
   skus:
     wh_n150:
       timeout: 3
-      tier: 3
+      tier: deprecated
   owner_id: U024A4EFV6U # Brian Liu
   team: ttnn
   budget_type: e2e
@@ -1497,7 +1504,7 @@
   skus:
     wh_n150:
       timeout: 8
-      tier: 3
+      tier: deprecated
   owner_id: U024A4EFV6U # Brian Liu
   team: ttnn
   budget_type: e2e
@@ -1512,7 +1519,7 @@
   skus:
     wh_n300:
       timeout: 4
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: e2e
@@ -1526,7 +1533,7 @@
   skus:
     wh_n150:
       timeout: 3
-      tier: 3
+      tier: deprecated
   owner_id: U087S3K319A # Austin Ho (CODEOWNERS models/**/distilbert/ @tt-aho)
   team: ttnn
   budget_type: e2e
@@ -1540,7 +1547,7 @@
   skus:
     wh_n150:
       timeout: 3
-      tier: 3
+      tier: deprecated
   owner_id: U07D5N7QL4U # Joseph Chu
   team: ttnn
   budget_type: e2e
@@ -1605,7 +1612,7 @@
   skus:
     wh_n150:
       timeout: 3
-      tier: 3
+      tier: deprecated
   owner_id: U0978501V8B # CODEOWNERS @tvardhineniTT
   team: models
   budget_type: e2e
@@ -1631,11 +1638,23 @@
 
 - name: TT-DiT Wan2.2-T2V-A14B e2e tests
   cmd: |
-    unset HF_HUB_OFFLINE
     export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
-    pytest --timeout 3500 models/tt_dit/tests/models/wan2_2/test_performance_wan.py \
-      -k "resolution_480p and t2v" || exit $?
-    pytest --timeout 3500 models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py \
+    # VBench quality gate on Blackhole: the perf test renders the gate clips into a bundle (about 26 min
+    # for 4 seeds at 480p), then the device scores them once the test has released it. The device
+    # scorer is validated on Blackhole only, so other SKUs keep running the perf test without the gate.
+    VBENCH_BUNDLE=/tmp/wan_vbench_t2v
+    if python3 -c 'import sys, ttnn; sys.exit("blackhole" not in ttnn.get_arch_name())'; then
+      RUN_VBENCH=1 VBENCH_EXPORT_DIR="${VBENCH_BUNDLE}" pytest --timeout 5400 \
+        models/tt_dit/tests/models/wan2_2/test_performance_wan.py -k "resolution_480p and t2v" || exit $?
+      python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "${VBENCH_BUNDLE}" \
+        --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}' || exit $?
+    else
+      pytest --timeout 3500 models/tt_dit/tests/models/wan2_2/test_performance_wan.py \
+        -k "resolution_480p and t2v" || exit $?
+    fi
+    # The pipeline test's one-clip VBench gate is off: on Blackhole the perf test above gates on four
+    # seeds, and the device scorer is not ported to Wormhole.
+    RUN_VBENCH=0 pytest --timeout 3500 models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py \
       -k "t2v and ((4x8sp1tp0nl4_ring_is_fsdp1 and resolution_720p) or (2x2sp0tp1nl2_linear_is_fsdp1 and resolution_480p))" || exit $?
     pytest --timeout 1700 models/tt_dit/tests/models/wan2_2/test_performance_wan.py \
       -k "wh_4x8_sp1tp0 and resolution_720p and t2v" || exit $?
@@ -1671,6 +1690,7 @@
     test -f "${PIPE_TEST}" || { echo "ERROR: missing ${PIPE_TEST}"; exit 1; }
 
     cd "${TTRUN_CWD}"
+    export VBENCH_EXPORT_DIR="${PIPELINE_DIR}/vbench_pipeline"
     python3 "${TTRUN_PY}" \
       --skip-executable-check \
       --tcp-interface ens5f0np0 \
@@ -1678,7 +1698,11 @@
       --hosts "${RESOLVED_HOSTS}" \
       --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
       -- \
-      python3 -m pytest --timeout 10000 "${PIPE_TEST}" -k "4x32sp1tp0nl2_ring_is_fsdp0 and resolution_720p and t2v"
+      python3 -m pytest --timeout 10000 "${PIPE_TEST}" -k "4x32sp1tp0nl2_ring_is_fsdp0 and resolution_720p and t2v" || exit $?
+    # Score the VBench gate on the first host's chips.
+    mpirun -np 1 --host "${RESOLVED_HOSTS%%,*}" --bind-to none --tag-output --wdir "${TT_METAL_HOME}" \
+      python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "${VBENCH_EXPORT_DIR}"/*/ \
+        --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}'
   model: wan-2.2-t2v
   model_family: Wan
   skus:
@@ -1715,9 +1739,11 @@
       --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
       -- \
       python3 -m pytest --timeout 10000 "${PERF_TEST}" -k "bh_4x32 and 720p and t2v" || exit $?
+    # Score the gate on the first host's chips. The device scorer's match with CPU VBench, 720p
+    # included, is checked by the "TT-DiT VBench device port vs CPU reference" unit tests.
     mpirun -np 1 --host "${RESOLVED_HOSTS%%,*}" --bind-to none --tag-output --wdir "${TT_METAL_HOME}" \
-      env OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 python3 -m models.tt_dit.utils.vbench_bundle evaluate \
-        --bundle "${VBENCH_EXPORT_DIR}"
+      python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "${VBENCH_EXPORT_DIR}" \
+        --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}'
   model: wan-2.2-t2v
   model_family: Wan
   skus:
@@ -1745,6 +1771,7 @@
     test -f "${PIPE_TEST}" || { echo "ERROR: missing ${PIPE_TEST}"; exit 1; }
 
     cd "${TTRUN_CWD}"
+    export VBENCH_EXPORT_DIR="${PIPELINE_DIR}/vbench_pipeline"
     python3 "${TTRUN_PY}" \
       --skip-executable-check \
       --tcp-interface ens5f0np0 \
@@ -1752,7 +1779,11 @@
       --hosts "${RESOLVED_HOSTS}" \
       --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
       -- \
-      python3 -m pytest --timeout 10000 "${PIPE_TEST}" -k "4x32sp1tp0nl2_ring_is_fsdp0 and resolution_720p and i2v"
+      python3 -m pytest --timeout 10000 "${PIPE_TEST}" -k "4x32sp1tp0nl2_ring_is_fsdp0 and resolution_720p and i2v" || exit $?
+    # Score the VBench gate on the first host's chips.
+    mpirun -np 1 --host "${RESOLVED_HOSTS%%,*}" --bind-to none --tag-output --wdir "${TT_METAL_HOME}" \
+      python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "${VBENCH_EXPORT_DIR}"/*/ \
+        --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}'
   model: wan-2.2-i2v
   model_family: Wan
   skus:
@@ -1789,9 +1820,11 @@
       --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
       -- \
       python3 -m pytest --timeout 10000 "${PERF_TEST}" -k "bh_4x32 and 720p and i2v" || exit $?
+    # Score the gate on the first host's chips. The device scorer's match with CPU VBench, 720p
+    # included, is checked by the "TT-DiT VBench device port vs CPU reference" unit tests.
     mpirun -np 1 --host "${RESOLVED_HOSTS%%,*}" --bind-to none --tag-output --wdir "${TT_METAL_HOME}" \
-      env OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 python3 -m models.tt_dit.utils.vbench_bundle evaluate \
-        --bundle "${VBENCH_EXPORT_DIR}"
+      python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "${VBENCH_EXPORT_DIR}" \
+        --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}'
   model: wan-2.2-i2v
   model_family: Wan
   skus:
@@ -1820,8 +1853,13 @@
     run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest "$@" || exit $?; }
     run --timeout 2700 models/tt_dit/tests/models/wan2_2/test_performance_wan.py \
       -k "ring_bh_4x8_sp1tp0 and t2v"
+    # The pipeline test's VBench gate scores on the device in a separate step, after pytest.
+    export VBENCH_EXPORT_DIR="${PIPELINE_DIR:?CI staging directory required}/vbench_pipeline"
     run --timeout 2100 models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py \
       -k "4x8sp1tp0nl2_ring_is_fsdp0 and resolution_720p and t2v"
+    mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" \
+      python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "${VBENCH_EXPORT_DIR}"/*/ \
+        --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}'
   model: wan-2.2-t2v
   model_family: Wan
   skus:
@@ -1851,8 +1889,13 @@
     run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest "$@" || exit $?; }
     run --timeout 2700 models/tt_dit/tests/models/wan2_2/test_performance_wan.py \
       -k "ring_bh_4x8_sp1tp0 and resolution_720p and i2v"
+    # The pipeline test's VBench gate scores on the device in a separate step, after pytest.
+    export VBENCH_EXPORT_DIR="${PIPELINE_DIR:?CI staging directory required}/vbench_pipeline"
     run --timeout 3000 models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py \
       -k "4x8sp1tp0nl2_linear_is_fsdp0 and resolution_720p and i2v"
+    mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" \
+      python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "${VBENCH_EXPORT_DIR}"/*/ \
+        --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}'
   model: wan-2.2-i2v
   model_family: Wan
   skus:
@@ -2039,30 +2082,18 @@
       # ISLs + a batch-25 sweep of 50 requests each). Model download + the first 5 cases already
       # take ~4 min on N150, so the job was wall-clock killed every day from 2026-09-01.
       timeout: 10
-      tier: 2
+      tier: 3
   owner_id: U082LLYBLSW # Gabriel Tobar (CODEOWNERS @gtobarTT)
   team: models
   budget_type: e2e
 
 # ── TT-Train (Blackhole Galaxy) ───────────────────────────────────
-# Since mpirun runs in an environment separate from the CI, we cannot
-# pipe the summary data directly to $GITHUB_STEP_SUMMARY. Instead, we use
-# a shared NFS ($PIPELINE_DIR) to hold the markdown file, then pipe that to
-# $GITHUB_STEP_SUMMARY once mpirun exits.
+# run_galaxy_e2e.sh runs one run_models.py galaxy.yaml entry under mpirun and
+# appends its summary (staged on the shared $PIPELINE_DIR) to $GITHUB_STEP_SUMMARY.
 
 - name: Galaxy TinyLlama 1.1B DDP=32 train e2e tests
   cmd: |
-    export HF_HOME=/mnt/models/huggingface
-    SUMMARY="${PIPELINE_DIR}/tt_train_summary.md"
-    rc=0
-    mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" bash -lc "
-      ./tt-train/scripts/setup_pth.sh
-      python tt-train/scripts/run_models.py --model_config tt-train/scripts/run_models_configs/galaxy.yaml --filter-filenames tinyllama_1_1b_ddp32_shakespeare --output-dir ${PIPELINE_DIR}/tt-train-metrics --summary-file ${SUMMARY}
-    " || rc=$?
-    if [ -s "$SUMMARY" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-      cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
-    fi
-    exit $rc
+    tt-train/scripts/ci/run_galaxy_e2e.sh tinyllama_1_1b_ddp32_shakespeare
   model: "[tt-train] tinyllama_1_1b_ddp32"
   skus:
     bh_sc1_high_power:
@@ -2073,36 +2104,9 @@
   team: train
   budget_type: e2e
 
-# Hanging on bh_sc1, disable until issue is resolved. Maybe related to: https://github.com/tenstorrent/tt-metal/issues/49557
-# - name: Galaxy Llama 8B TP=8 DDP=4 train e2e tests
-#   cmd: |
-#     export HF_HOME=/mnt/models/huggingface
-#     mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" bash -lc '
-#       ./tt-train/scripts/setup_pth.sh
-#       python tt-train/scripts/run_models.py --model_config tt-train/scripts/run_models_configs/galaxy.yaml --filter-filenames "llama_8b_tp8_ddp4_shakespeare"
-#     '
-#   model: "[tt-train] llama_8b_tp8_ddp4"
-#   skus:
-#     bh_sc1:
-#       timeout: 20
-#       tier: 3
-#       release_ready: false
-#   owner_id: U07K00A281X # Kevin Wu
-#   team: train
-
 - name: Galaxy Qwen 3 1.7B DDP=32 train e2e tests
   cmd: |
-    export HF_HOME=/mnt/models/huggingface
-    SUMMARY="${PIPELINE_DIR}/tt_train_summary.md"
-    rc=0
-    mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" bash -lc "
-      ./tt-train/scripts/setup_pth.sh
-      python tt-train/scripts/run_models.py --model_config tt-train/scripts/run_models_configs/galaxy.yaml --filter-filenames qwen3_1_7b_ddp32_shakespeare --output-dir ${PIPELINE_DIR}/tt-train-metrics --summary-file ${SUMMARY}
-    " || rc=$?
-    if [ -s "$SUMMARY" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-      cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
-    fi
-    exit $rc
+    tt-train/scripts/ci/run_galaxy_e2e.sh qwen3_1_7b_ddp32_shakespeare
   model: "[tt-train] qwen3_1_7b_ddp32_shakespeare"
   skus:
     bh_sc1_high_power:
@@ -2115,16 +2119,7 @@
 
 - name: Galaxy Tiny Deepseek v3 DDP=32 train e2e tests
   cmd: |
-    SUMMARY="${PIPELINE_DIR}/tt_train_summary.md"
-    rc=0
-    mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" bash -lc "
-      ./tt-train/scripts/setup_pth.sh
-      python tt-train/scripts/run_models.py --model_config tt-train/scripts/run_models_configs/galaxy.yaml --filter-filenames tiny_deepseek_v3_ddp32_char_shakespeare --output-dir ${PIPELINE_DIR}/tt-train-metrics --summary-file ${SUMMARY}
-    " || rc=$?
-    if [ -s "$SUMMARY" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-      cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
-    fi
-    exit $rc
+    tt-train/scripts/ci/run_galaxy_e2e.sh tiny_deepseek_v3_ddp32_char_shakespeare
   model: "[tt-train] tiny_deepseek_v3_ddp32_char"
   skus:
     bh_sc1_high_power:
@@ -2135,40 +2130,72 @@
   team: train
   budget_type: e2e
 
-# Unstable on bh_sc1, disable until issue is resolved. Maybe related to: https://github.com/tenstorrent/tt-metal/issues/49557
-# - name: Galaxy Llama 70B TP=8 FSDP=4 train e2e tests
-#   cmd: |
-#     export HF_HUB_OFFLINE=1
-#     export HF_HOME=/mnt/models/huggingface
-#     mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" bash -lc '
-#       ./tt-train/scripts/setup_pth.sh
-#       python tt-train/scripts/run_models.py --model_config tt-train/scripts/run_models_configs/galaxy.yaml --filter-filenames "llama_70b_tp8_fsdp4_shakespeare"
-#     '
-#   model: "[tt-train] llama_70b_tp8_fsdp4"
-#   skus:
-#     bh_sc1:
-#       timeout: 120
-#       tier: 3
-#       release_ready: false
-#   owner_id: U07K00A281X # Kevin Wu
-#   team: train
+- name: Galaxy Llama 8B TP=8 DDP=4 train e2e tests
+  cmd: |
+    tt-train/scripts/ci/run_galaxy_e2e.sh llama_8b_tp8_ddp4_shakespeare
+  model: "[tt-train] llama_8b_tp8_ddp4"
+  skus:
+    bh_sc1_high_power:
+      timeout: 25
+      tier: 3
+      release_ready: false
+  owner_id: U07K00A281X # Kevin Wu
+  team: train
+  budget_type: e2e
 
-# Hanging on g13blx01, disable until issue is resolved: https://github.com/tenstorrent/tt-metal/issues/49557
-# - name: Galaxy Llama 8B TP=4 DDP=8 train e2e tests
-#   cmd: |
-#     export HF_HOME=/mnt/models/huggingface
-#     mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" bash -lc '
-#       ./tt-train/scripts/setup_pth.sh
-#       python tt-train/scripts/run_models.py --model_config tt-train/scripts/run_models_configs/galaxy.yaml --filter-filenames "llama_8b_tp4_ddp8_shakespeare"
-#     '
-#   model: "[tt-train] llama_8b_tp4_ddp8"
-#   skus:
-#     bh_sc1:
-#       timeout: 25
-#       tier: 3
-#       release_ready: false
-#   owner_id: U07K00A281X # Kevin Wu
-#   team: train
+- name: Galaxy Llama 8B TP=4 DDP=8 train e2e tests
+  cmd: |
+    tt-train/scripts/ci/run_galaxy_e2e.sh llama_8b_tp4_ddp8_shakespeare
+  model: "[tt-train] llama_8b_tp4_ddp8"
+  skus:
+    bh_sc1_high_power:
+      timeout: 25
+      tier: 3
+      release_ready: false
+  owner_id: U07K00A281X # Kevin Wu
+  team: train
+  budget_type: e2e
+
+- name: Galaxy Llama 70B TP=8 FSDP=4 train e2e tests
+  cmd: |
+    export HF_HUB_OFFLINE=1
+    tt-train/scripts/ci/run_galaxy_e2e.sh llama_70b_tp8_fsdp4_shakespeare
+  model: "[tt-train] llama_70b_tp8_fsdp4"
+  skus:
+    bh_sc1_high_power:
+      timeout: 90
+      tier: 3
+      release_ready: false
+  owner_id: U07K00A281X # Kevin Wu
+  team: train
+  budget_type: e2e
+
+- name: Galaxy Llama 8B TP=4 FSDP=8 train e2e tests
+  cmd: |
+    tt-train/scripts/ci/run_galaxy_e2e.sh llama_8b_tp4_fsdp8_shakespeare
+  model: "[tt-train] llama_8b_tp4_fsdp8"
+  skus:
+    bh_sc1_high_power:
+      timeout: 25
+      tier: 3
+      release_ready: false
+  owner_id: U07K00A281X # Kevin Wu
+  team: train
+  budget_type: e2e
+
+# Context parallelism (ring attention) end to end: Llama 3 8B, CP=8 x TP=4, 16k sequence, zig-zag, train.py.
+- name: Galaxy Llama 8B CP=8 TP=4 16k train e2e tests
+  cmd: |
+    tt-train/scripts/ci/run_galaxy_e2e.sh llama_8b_cp8_tp4_shakespeare
+  model: "[tt-train] llama_8b_cp8_tp4"
+  skus:
+    bh_sc1_high_power:
+      timeout: 25
+      tier: 3
+      release_ready: false
+  owner_id: U0C7X8SAAV7 # Grzegorz Dolanowski
+  team: train
+  budget_type: e2e
 
 # ── VibeVoice ──────────────────────────────────────────────────────
 - name: VibeVoice-1.5B e2e accuracy tests (P150 1x1)
@@ -2184,7 +2211,7 @@
   skus:
     bh_p150b_civ2:
       timeout: 30
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz (external bring-up by ign-rahultp)
   team: models

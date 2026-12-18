@@ -8,7 +8,8 @@
 //
 // Outlining shared code enlarges this kernel rather than shrinking it: the topk_xl MOP and replay-buffer
 // programming folds constants hard at each call site, so one generic copy is bigger than several specialised
-// ones. Delete a path with a compile-time argument instead.
+// ones. Delete a path with a compile-time argument instead. The exception is arm_untilize_pack, out of line in
+// two-level programs: every call site passes the same constants, so one copy folds them as well.
 
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
@@ -19,15 +20,16 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose_dest.h"
+#include "topk_large_indices_two_level.hpp"
 #include "api/dataflow/circular_buffer.h"
 #include "topk_large_indices_compute_body_mode.hpp"
 #include "topk_large_indices_metadata.hpp"
 #include "topk_large_indices_runtime_args.hpp"
 
-namespace {
-
 // The input's rows span two or more chunks; a program of one-chunk rows compiles neither the split nor the short init.
 constexpr bool multi_chunk_rows = get_compile_time_arg_val(8) != 0;
+// The two-level args follow this kernel's own eleven (see topk_two_level::CompileArg).
+using tl_args = topk_two_level::CompileArgs<11>;
 
 using ComputeBodyMode = ttnn::operations::experimental::topk_large_indices::program::ComputeBodyMode;
 // Shared host/device constant (topk_large_indices_compute_body_mode.hpp), re-declared locally so the kernel
@@ -125,12 +127,13 @@ FORCE_INLINE void math_segment(CircularBuffer& input, uint32_t seg_chunks, uint3
     });
 }
 
-// PACK's share of one segment. `block` is the segment's 32-chunk block of the row, which decodes the
-// segment-local stamps; `mirror` ends the segment ascending, which a later segment needs for its unfused merge
-// and the last segment needs when the row's survivor leaves this core. `keep_fused` leaves the survivor fused for a
-// fused cross-core join; only a single-segment row may ask for it.
+// PACK's share of one segment. `block` is the segment's 32-chunk block of the row, which decodes the stamps, and
+// `first_chunk` the segment's first chunk within it; `mirror` ends the segment ascending, which a later segment needs
+// for its unfused merge and the last segment needs when the row's survivor leaves this core. `keep_fused` leaves the
+// survivor fused for a fused cross-core join; only a single-segment row may ask for it.
 template <uint32_t K>
-FORCE_INLINE void sfpu_segment(uint32_t seg_chunks, bool later, uint32_t block, bool mirror, bool keep_fused) {
+FORCE_INLINE void sfpu_segment(
+    uint32_t seg_chunks, bool later, uint32_t block, uint32_t first_chunk, bool mirror, bool keep_fused) {
     constexpr uint32_t accumulator_slot = 0;
     auto epilogue = [block, later, keep_fused] {
         if (keep_fused) {
@@ -141,7 +144,7 @@ FORCE_INLINE void sfpu_segment(uint32_t seg_chunks, bool later, uint32_t block, 
             topk_large_indices_move_segment_result_at_split<K>();
         }
     };
-    topk_xl_split_pack_row<K>(seg_chunks, mirror, epilogue);
+    topk_xl_split_pack_row<K>(seg_chunks, mirror, epilogue, first_chunk);
 }
 
 // MATH hands Dst over and PACK spills the unfused accumulator to L1, so the next segment can use all eight tiles.
@@ -328,20 +331,21 @@ FORCE_INLINE void reduce_segmented_row(
         const uint32_t chunk_slot = base + tiles_per_sequence<K>;
         const bool mirror_final_survivor = segment != 0 || (last_segment && final_ascending);
 
-        const uint32_t first_elements = segment_first + 1 == end_chunk_total ? tail_elements : K;
-        if (segment == 0) {
-            sort_fused_chunk<K, true>(input, base, first_elements, false, segment_first & fused_chunk_id_mask);
-        } else {
-            sort_fused_chunk<K, false>(input, base, first_elements, false, segment_first & fused_chunk_id_mask);
-        }
-
-        if (segment_first == last_chunk) {
-            topk_xl_rebuild<K, true>(base, mirror_final_survivor);
-        } else {
-            for (uint32_t chunk = segment_first + 1; chunk <= last_chunk; ++chunk) {
-                const uint32_t active_elements = chunk + 1 == end_chunk_total ? tail_elements : K;
-                sort_fused_chunk<K, false>(input, chunk_slot, active_elements, true, chunk & fused_chunk_id_mask);
+        // The segment's first chunk sorts descending into the base, every later one ascending into the chunk slot and
+        // merges in. One loop, so each sort_fused_chunk form has a single call site.
+        for (uint32_t chunk = segment_first; chunk <= last_chunk; ++chunk) {
+            const bool head = chunk == segment_first;
+            const uint32_t active_elements = chunk + 1 == end_chunk_total ? tail_elements : K;
+            if (head && segment == 0) {
+                sort_fused_chunk<K, true>(input, base, active_elements, false, chunk & fused_chunk_id_mask);
+            } else {
+                sort_fused_chunk<K, false>(
+                    input, head ? base : chunk_slot, active_elements, !head, chunk & fused_chunk_id_mask);
+            }
+            if (!head) {
                 topk_xl_merge<K, true>(base);
+            }
+            if (!head || segment_first == last_chunk) {
                 topk_xl_rebuild<K, true>(base, mirror_final_survivor && chunk == last_chunk);
             }
         }
@@ -475,9 +479,8 @@ FORCE_INLINE void reduce_split_segmented_row(
     const uint32_t input_cb = input.get_cb_id();
     const uint32_t end_chunk_total = row_first_chunk + num_chunks;
     CircularBuffer acc(acc_cb);
-    // Segments follow the row's 32-chunk blocks. The split body stamps chunks segment-locally and decodes with
-    // the block base, so a segment must start on a block boundary -- kernel_main only sends a half here when its
-    // first chunk is one.
+    // Segments follow the row's 32-chunk blocks: the split body stamps a chunk with its id within its block and
+    // decodes with the block base. Only the first segment can start inside a block (a two-level half).
     uint32_t segment_first = row_first_chunk;
     for (uint32_t segment = 0; segment_first < end_chunk_total; ++segment) {
         const uint32_t block_end = (segment_first / max_fused_chunks + 1) * max_fused_chunks;
@@ -502,7 +505,7 @@ FORCE_INLINE void reduce_split_segmented_row(
             }
             feed_segment<K>(input, seg_chunks, seg_tail);
             math_segment<K>(input, seg_chunks, seg_tail);
-            sfpu_segment<K>(seg_chunks, later, block, mirror, keep_fused);
+            sfpu_segment<K>(seg_chunks, later, block, segment_first - block * max_fused_chunks, mirror, keep_fused);
         }
 
         if (later) {
@@ -538,6 +541,23 @@ FORCE_INLINE void reduce_split_segmented_row(
     }
 }
 
+// Arms the untilize pack of a row's indices. Out of line in two-level programs: every call site passes the same
+// constant CB, so the one copy loses no folding. Each passes its own line on to the compute-kernel sentinel's
+// diagnostics.
+template <uint32_t K>
+__attribute__((noinline)) void arm_untilize_pack_outlined(uint32_t indices_cb, uint32_t call_line) {
+    pack_untilize_dest_init<tiles_per_sequence<K>, tiles_per_sequence<K>>(indices_cb, call_line);
+}
+
+template <uint32_t K>
+FORCE_INLINE void arm_untilize_pack(uint32_t indices_cb, uint32_t call_line = __builtin_LINE()) {
+    if constexpr (tl_args::two_level) {
+        arm_untilize_pack_outlined<K>(indices_cb, call_line);
+    } else {
+        pack_untilize_dest_init<tiles_per_sequence<K>, tiles_per_sequence<K>>(indices_cb, call_line);
+    }
+}
+
 // A raw pack and unpack round trip can leave unpacker state a later program's init does not reset; one discarded
 // copy resets it. The copy deliberately reads whatever the input CB's read pointer happens to address -- the value
 // is thrown away, and the address is always inside the CB's own L1 allocation.
@@ -551,7 +571,15 @@ FORCE_INLINE void settle_next_program(uint32_t input_cb) {
     tile_regs_release();
 }
 
-}  // namespace
+// The next item the reader announces (see topk_two_level::item_maxima): a stage of one of this core's rows, its half
+// of a stage of its split row, the split row's join, or the end.
+FORCE_INLINE uint32_t two_level_next_item() {
+    CircularBuffer header(tl_args::cb_header);
+    header.wait_front(1);
+    const uint32_t code = read_tile_value(tl_args::cb_header, 0, 0);
+    header.pop_front(1);
+    return code;
+}
 
 void kernel_main() {
     const uint32_t num_rows = get_arg_val<uint32_t>(topk_core_args::compute_num_rows);
@@ -585,7 +613,7 @@ void kernel_main() {
     constexpr uint32_t final_survivor = 0;
 
     compute_kernel_hw_startup(input_cb, indices_cb);
-    pack_untilize_dest_init<tiles_per_sequence<K>, tiles_per_sequence<K>>(indices_cb);
+    arm_untilize_pack<K>(indices_cb);
 
     uint32_t num_chunks;
     uint32_t tail_elements;
@@ -593,6 +621,13 @@ void kernel_main() {
     uint32_t split_tail_elements;
     // Clipped like the reader's: an empty half would otherwise stamp chunk ids past the end of the row.
     uint32_t split_first_chunk;
+    // A two-level program (see topk_large_indices_two_level.hpp) learns its mode and search length from the mailbox.
+    bool two_level_mode = false;
+    uint32_t two_level_search_length = 0;
+    static_assert(
+        !tl_args::two_level || valid_length_from_metadata, "a two-level program reads its bounds from the mailbox");
+    static_assert(
+        !tl_args::two_level || split_whole_rows, "a two-level program runs its stages on the whole-row split body");
     if constexpr (valid_length_from_metadata) {
         // The reader already clipped the rows and the split half against the metadata length.
         CircularBuffer meta_cb_obj(meta_cb);
@@ -610,6 +645,10 @@ void kernel_main() {
         // A split core's mailbox whole-row count is the row's own, so half_bounds places the cut exactly as
         // the reader did. Deriving it with the same helper is what keeps the two from drifting apart.
         split_first_chunk = half_bounds({num_chunks, tail_elements}, K, second_half).first_chunk;
+        if constexpr (tl_args::two_level) {
+            two_level_mode = mailbox_word(meta_cb, topk_two_level::mailbox_mode_word) != 0;
+            two_level_search_length = mailbox_word(meta_cb, topk_two_level::mailbox_search_length_word);
+        }
         meta_cb_obj.pop_front(1);
     } else if constexpr (!row_split) {
         const auto bounds = calculate_topk_bounds(search_len, K);
@@ -633,6 +672,23 @@ void kernel_main() {
     CircularBuffer indices(indices_cb);
     CircularBuffer landing(landing_cb);
     CircularBuffer send(send_cb);
+    // The survivor in DEST, raw to the send CB, so the partner (or this core's own join) unpacks it straight back.
+    const auto pack_survivor = [&]() {
+        send.reserve_back(survivor_tiles);
+        pack_untilize_uninit(send_cb);
+        pack_reconfig_data_format(send_cb);
+        for (uint32_t tile = 0; tile < survivor_tiles; ++tile) {
+            pack_tile(final_survivor + tile, send_cb);
+        }
+        send.push_back(survivor_tiles);
+    };
+    // A row's indices, untilized from DEST.
+    const auto pack_indices = [&]() {
+        indices.reserve_back(1);
+        pack_untilize_dest<tiles_per_sequence<K>, tiles_per_sequence<K>>(
+            indices_cb, 1, 0, final_survivor + tiles_per_sequence<K>);
+        indices.push_back(1);
+    };
 
     // The physical width decides which split body a program needs, so only that one is built. A shorter
     // valid_length can still drop the row below a segment at runtime; the segmented body handles that as a
@@ -641,57 +697,193 @@ void kernel_main() {
     constexpr bool segmented_split = split_segments && long_rows;
     // Shorter rows run on one thread: the set-up costs more than the overlap saves.
     constexpr uint32_t min_split_chunks = K == 2048 ? 2 : 3;
+    static_assert(!tl_args::two_level || segmented_split, "a two-level program's rows are long: segmented split body");
 
     const uint32_t num_whole_rows = has_split ? num_rows - 1 : num_rows;
     uint32_t first_row = 0;
+    // A split-row half runs on the split body like a whole row, when it starts on a 32-chunk block; the body keeps one
+    // call site. As the loop's last item its survivor stays in DEST for the split-row path.
+    bool half_done = false;
     if constexpr (split_whole_rows) {
-        if (num_whole_rows > 0 && num_chunks >= min_split_chunks &&
-            (num_chunks <= max_fused_chunks || segmented_split)) {
-            begin_thread_split();
-            const bool prefetch =
-                !segmented_split && num_chunks <= max_fused_chunks && topk_xl_split_can_prefetch<K>(num_chunks);
-            for (uint32_t row = 0; row < num_whole_rows; ++row) {
-                const bool prefetch_next = prefetch && row + 1 < num_whole_rows;
-                tile_regs_acquire();
-                if constexpr (segmented_split) {
-                    reduce_split_segmented_row<K>(
-                        input,
-                        acc_cb,
-                        indices_cb,
-                        0 /*row_first_chunk*/,
-                        num_chunks,
-                        tail_elements,
-                        false /*final_ascending*/,
-                        true /*emit_indices*/,
-                        false /*keep_fused*/);
-                } else {
-                    reduce_split_row<K>(
-                        input, indices_cb, num_chunks, tail_elements, prefetch && row > 0, prefetch_next);
+        const bool half_in_split = segmented_split && has_split && split_num_chunks >= min_split_chunks &&
+                                   (split_first_chunk & fused_chunk_id_mask) == 0;
+        // A two-level core runs the reader's items (see topk_two_level::item_maxima) until its end item, each on this
+        // loop's split body, read from input_cb. One call site keeps a single copy of the body in the binary.
+        const uint32_t items = two_level_mode ? 0xFFFFFFFFu : num_whole_rows + (half_in_split ? 1 : 0);
+        bool split_on = false;
+        if (two_level_mode || half_in_split ||
+            (num_whole_rows > 0 && num_chunks >= min_split_chunks &&
+             (num_chunks <= max_fused_chunks || segmented_split))) {
+            if (!two_level_mode) {
+                begin_thread_split();
+                split_on = true;
+            }
+            const bool prefetch = !two_level_mode && !segmented_split && num_chunks <= max_fused_chunks &&
+                                  topk_xl_split_can_prefetch<K>(num_chunks);
+            for (uint32_t row = 0; row < items; ++row) {
+                bool half_item = !two_level_mode && row == num_whole_rows;
+                uint32_t item = topk_two_level::item_candidates;
+                if constexpr (tl_args::two_level) {
+                    if (two_level_mode) {
+                        using namespace topk_two_level;
+                        item = two_level_next_item();
+                        if (item == item_end) {
+                            break;
+                        }
+                        // A half is a row of half the chunks whose stamps start at the half's first chunk: the stamps
+                        // are the row's, so the halves join fused (ties ordered as on one core) and decode to the
+                        // row's positions.
+                        static_assert(candidate_chunks / 2 >= min_split_chunks && candidate_chunks <= max_fused_chunks);
+                        // Every stage is one fused segment, so a half's survivor is one fused sequence and no stage
+                        // spills into acc_cb, which holds the parked halves.
+                        static_assert(max_stage2_chunks <= max_fused_chunks);
+                        half_item = item == item_maxima_half || item == item_candidate_half;
+                        const bool maxima = item == item_maxima || item == item_maxima_half;
+                        num_chunks = !maxima ? candidate_chunks
+                                             : (half_item ? split_stage2_chunks(two_level_search_length)
+                                                          : stage2_chunks(two_level_search_length));
+                        tail_elements = K;
+                        const auto half = half_bounds({num_chunks, tail_elements}, K, second_half);
+                        split_num_chunks = half.num_chunks;
+                        split_tail_elements = half.tail_elements;
+                        split_first_chunk = half.first_chunk;
+                        if (!split_on && item != item_join) {
+                            begin_thread_split();
+                            split_on = true;
+                        }
+                    }
                 }
-                tile_regs_commit();
-                tile_regs_wait();
+                bool join = item == topk_two_level::item_join;
+                if (!join) {
+                    const bool fused_join = num_chunks <= max_fused_chunks;
+                    const uint32_t item_chunks = half_item ? split_num_chunks : num_chunks;
+                    const uint32_t item_tail = half_item ? split_tail_elements : tail_elements;
+                    const bool prefetch_next = prefetch && row + 1 < num_whole_rows;
+                    tile_regs_acquire();
+                    if constexpr (segmented_split) {
+                        // A half ends ascending when its survivor leaves this core, and stays fused for a fused join.
+                        reduce_split_segmented_row<K>(
+                            input,
+                            acc_cb,
+                            indices_cb,
+                            /*row_first_chunk*/ half_item ? split_first_chunk : 0,
+                            item_chunks,
+                            item_tail,
+                            /*final_ascending*/ half_item && sends_survivor,
+                            /*emit_indices*/ !half_item,
+                            /*keep_fused*/ half_item && fused_join);
+                        if (half_item && !two_level_mode) {
+                            half_done = true;
+                            break;
+                        }
+                    } else {
+                        reduce_split_row<K>(
+                            input, indices_cb, item_chunks, item_tail, prefetch && row > 0, prefetch_next);
+                    }
+                    if (!half_item) {
+                        tile_regs_commit();
+                        tile_regs_wait();
 
-                // The pack thread's SFPU work has reprogrammed its ADDR_MODs and MOP, so the untilize pack
-                // below must re-init rather than inherit them.
-                pack_untilize_dest_init<tiles_per_sequence<K>, tiles_per_sequence<K>>(indices_cb);
-                indices.reserve_back(1);
-                pack_untilize_dest<tiles_per_sequence<K>, tiles_per_sequence<K>>(
-                    indices_cb, 1, 0, final_survivor + tiles_per_sequence<K>);
-                indices.push_back(1);
+                        // The pack thread's SFPU work has reprogrammed its ADDR_MODs and MOP, so the untilize pack
+                        // below must re-init rather than inherit them.
+                        arm_untilize_pack<K>(indices_cb);
+                        pack_indices();
 
-                if (prefetch_next) {
-                    topk_xl_split_release_dest_bank0<DST_ACCUM_MODE>();
-                } else {
+                        if (prefetch_next) {
+                            topk_xl_split_release_dest_bank0<DST_ACCUM_MODE>();
+                        } else {
+                            tile_regs_release();
+                        }
+                        continue;
+                    }
+                    if constexpr (tl_args::two_level) {
+                        // A two-level half's survivor leaves DEST raw: to the partner (the second core's halves, the
+                        // first core's maxima half), and parked in acc_cb for this core's own join (the first core's
+                        // halves, the second core's maxima half).
+                        topk_xl_split_end();
+                        split_on = false;
+                        arm_untilize_pack<K>(indices_cb);
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        const bool maxima_half = item == topk_two_level::item_maxima_half;
+                        if (second_half || maxima_half) {
+                            pack_survivor();
+                        }
+                        if (!second_half || maxima_half) {
+                            CircularBuffer acc(acc_cb);
+                            acc.reserve_back(tiles_per_sequence<K>);
+                            pack_untilize_uninit(acc_cb);
+                            pack_reconfig_data_format(acc_cb);
+                            for (uint32_t tile = 0; tile < tiles_per_sequence<K>; ++tile) {
+                                pack_tile(final_survivor + tile, acc_cb);
+                            }
+                            acc.push_back(tiles_per_sequence<K>);
+                        }
+                        tile_regs_release();
+                        arm_untilize_pack<K>(indices_cb);
+                        // The maxima halves join at once, on both cores: each builds the split row's table.
+                        join = maxima_half;
+                    }
+                    if (!join) {
+                        continue;
+                    }
+                }
+                if constexpr (tl_args::two_level) {
+                    // The fused join of a split row's halves (a fused survivor is one sequence): the first core's
+                    // descending one into slot 0, the second core's ascending one beside it. Each core has its own
+                    // parked and the partner's landed.
+                    if (split_on) {
+                        topk_xl_split_end();
+                        split_on = false;
+                        arm_untilize_pack<K>(indices_cb);
+                    }
+                    CircularBuffer acc(acc_cb);
+                    const uint32_t landed_slot = second_half ? final_survivor : tiles_per_sequence<K>;
+                    const uint32_t parked_slot = second_half ? tiles_per_sequence<K> : final_survivor;
+                    tile_regs_acquire();
+                    landing.wait_front(survivor_tiles);
+                    acc.wait_front(tiles_per_sequence<K>);
+                    reconfig_data_format_srca(input_cb, landing_cb);
+                    copy_init(landing_cb);
+                    for (uint32_t tile = 0; tile < tiles_per_sequence<K>; ++tile) {
+                        copy_tile(landing_cb, tile, landed_slot + tile);
+                    }
+                    reconfig_data_format_srca(landing_cb, acc_cb);
+                    copy_init(acc_cb);
+                    for (uint32_t tile = 0; tile < tiles_per_sequence<K>; ++tile) {
+                        copy_tile(acc_cb, tile, parked_slot + tile);
+                    }
+                    landing.pop_front(survivor_tiles);
+                    acc.pop_front(tiles_per_sequence<K>);
+                    // The integer formats leave the FPU in int math; the rebuild transposes need the float path.
+                    reconfig_data_format_srca(acc_cb, input_cb);
+                    topk_xl_init<K, true>();
+                    topk_xl_merge<K, true>(final_survivor);
+                    topk_xl_rebuild<K, true>(final_survivor, false);
+                    topk_xl_separate_indices_row_major_global_init();
+                    topk_xl_separate_indices_row_major_global<K>(final_survivor);
+                    mark_neginf_indices<K>(final_survivor);
+                    materialize_index_rank_order<K>(final_survivor, indices_cb);
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    pack_indices();
                     tile_regs_release();
                 }
             }
             // Pairs with the begin_thread_split() above, on both ways out of this block. Leaving the two
             // semaphores at max 15 is invisible to this op and breaks the next one.
-            topk_xl_split_end();
-            if constexpr (segmented_split) {
+            // A two-level core may end on a join, which closed its split.
+            if (!tl_args::two_level || split_on) {
+                topk_xl_split_end();
+            }
+            if (half_done) {
+                // The split body leaves the packer in its last segment's mode; both output forms of the split-row
+                // path start from the untilize one. No settle: DEST holds the half's survivor.
+                arm_untilize_pack<K>(indices_cb);
+            } else if (segmented_split || two_level_mode) {
                 settle_next_program(input_cb);
             }
-            if (!has_split) {
+            if (two_level_mode || !has_split) {
                 return;
             }
             first_row = num_whole_rows;
@@ -710,26 +902,14 @@ void kernel_main() {
         // chunks; both partners derive this from the same whole-row chunk count, so they agree on the format.
         const bool fused_join = split_row && num_chunks <= max_fused_chunks;
 
-        tile_regs_acquire();
-
-        // A half long enough, and starting on a 32-chunk block so the split body's segment-local stamps
-        // decode, runs across MATH and PACK like the whole rows do. The output below is shared with every
-        // other row.
-        bool half_on_both_threads = false;
-        if constexpr (segmented_split) {
-            if (split_row && row_chunks >= min_split_chunks && (first_chunk & fused_chunk_id_mask) == 0) {
-                begin_thread_split();
-                reduce_split_segmented_row<K>(
-                    input, acc_cb, indices_cb, first_chunk, row_chunks, row_tail, row_sends, false, fused_join);
-                topk_xl_split_end();
-                // The split body leaves the packer in its last segment's mode; both output forms below start
-                // from the untilize one.
-                pack_untilize_dest_init<tiles_per_sequence<K>, tiles_per_sequence<K>>(indices_cb);
-                half_on_both_threads = true;
-            }
+        // A half that ran as the split-body loop's last item (see half_done) left its survivor in tile 0 with DEST
+        // held, across MATH and PACK.
+        const bool half_on_both_threads = split_row && half_done;
+        if (!half_on_both_threads) {
+            tile_regs_acquire();
         }
         if (half_on_both_threads) {
-            // The split body already left the survivor in tile 0; nothing more to reduce.
+            // Nothing more to reduce.
         } else if constexpr (body_mode == ComputeBodyMode::FusedSegmented) {
             reduce_segmented_row<K>(input, first_chunk, row_chunks, row_tail, row_sends, fused_join);
         } else if constexpr (body_mode == ComputeBodyMode::FusedEndToEnd) {
@@ -752,32 +932,21 @@ void kernel_main() {
             tile_regs_commit();
             tile_regs_wait();
 
-            // Raw tile pack so the partner can unpack the survivor straight back into DST.
-            send.reserve_back(survivor_tiles);
-            pack_untilize_uninit(send_cb);
-            pack_reconfig_data_format(send_cb);
-            for (uint32_t tile = 0; tile < survivor_tiles; ++tile) {
-                pack_tile(final_survivor + tile, send_cb);
-            }
-            send.push_back(survivor_tiles);
+            pack_survivor();
         } else {
             mark_neginf_indices<K>(final_survivor);
             materialize_index_rank_order<K>(final_survivor, indices_cb);
 
             tile_regs_commit();
             tile_regs_wait();
-
-            indices.reserve_back(1);
-            pack_untilize_dest<tiles_per_sequence<K>, tiles_per_sequence<K>>(
-                indices_cb, 1, 0, final_survivor + tiles_per_sequence<K>);
-            indices.push_back(1);
+            pack_indices();
         }
 
         tile_regs_release();
 
         if (row_sends) {
             // Re-arm the untilize pack the row output path expects.
-            pack_untilize_dest_init<tiles_per_sequence<K>, tiles_per_sequence<K>>(indices_cb);
+            arm_untilize_pack<K>(indices_cb);
         }
     }
     if (receives_survivor || sends_survivor) {

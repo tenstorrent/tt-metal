@@ -78,22 +78,39 @@ the tile shape. Do not match `PERF_INPUT_DIMENSIONS` element sizes such as
 `[256, 32]` against a non-32×32 tile; they assume 32×32 and drop the wide
 orientation. Do not copy the 50-way `generate_unary_input_dimensions` grid,
 and skip Dest index and SFPU `tile_indices`: those are register offsets, not
-distinct MOPs.
+distinct MOPs. Where Blackhole measures only the tall matrix (`[:1]`, as in
+`perf_bcast.py`), take `[:1]` on Quasar too so the two measure the same tile
+count, and add that matrix to the functional input set so it is
+golden-checked (`quasar/test_unary_broadcast_quasar.py`).
 
-**Matmul.** Dest-full tall and wide output grids (`mt,nt` =
-`(1, max_tiles)` and `(max_tiles, 1)`) × `kt={1, 4}` cover both `ct>=rt` and
-`ct<rt` addr_mod branches and unpack-heavy versus math-heavy K. MX,
-Float16_b, and Int8 inputs are LoFi-only; Float16 still sweeps LoFi–HiFi4.
-`matmul_tile_dimensions()` in `quasar/test_matmul_quasar.py` sizes the grid
-from `max_dest_tiles(dest_acc, dest_sync)`, which halves when `dest_acc=Yes`, so the
-`dest_acc=No` grid is 8 tiles and `dest_acc=Yes` is 4: geometry is linked to
-`dest_acc` (see `perf-parameter-impact`).
+**Matmul.** `quasar/test_matmul_quasar.py` owns three shared case sets:
+`QUASAR_PERF_LONG_MATMUL_CASES` (`kt=32`), `QUASAR_PERF_MATH_MATMUL_CASES`
+(`kt={1,4}`, full and tiny tiles), and `QUASAR_DEST_HANDOFF_CASES` (four
+independent repeated outputs). The perf module selects those sets unchanged;
+do not reconstruct a second sweep there.
+
+`NUM_BLOCKS` is repeated independent outputs and multiplies `tile_cnt`; the
+kernel's `dest_blocks` only splits one tall output over Dest sections and does
+not. Compare normalized `TILE_LOOP` only when format, fidelity, Dest mode, tile
+shape, `rt/ct/kt`, transpose and `NUM_BLOCKS` agree.
 
 ## Kernel
 
 - Use the target Quasar correctness kernel for current LLK signatures and
   `TensorShape` APIs. Generic and older-architecture perf kernels use other
   APIs; do not copy their calls.
+- `INIT` holds the op's init only. What production runs in
+  `compute_kernel_hw_startup` runs in its own `HW_STARTUP` zone just before the
+  `INIT` zone: unpack `_llk_unpack_configure_binary_` (and
+  `_llk_unpack_dest_init_`), math `_llk_math_srcAB_hw_configure_` and
+  `_llk_sfpu_hw_configure_`, pack `_llk_pack_hw_configure_` and, unless
+  the op's own init reprograms the packer (`pack_untilize_init`,
+  `tilize_init`), the PACK0 `program_bfd` and `_llk_pack_init_`.
+- `HW_STARTUP` is a bare `ZONE_SCOPED`, opened once on every thread. A kernel
+  that includes `sfpu_stub.h` defines `LLK_PERF_HW_STARTUP_ZONE` before the
+  include, so the SFPU stub opens its empty zone too; a kernel with a real
+  SFPU thread opens the zone there itself. Every zone must be on all four
+  threads, or the report rejects the run.
 - Quasar Dest dvalid handshakes are configured per thread, and CFG state can
   persist between run types. `quasar_test_common.h` has the helpers:
   - the chains `set_up_fpu_to_pack_dest_dvalid_chain<thread>()`,

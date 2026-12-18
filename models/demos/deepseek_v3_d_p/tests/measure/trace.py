@@ -83,9 +83,28 @@ def time_traced(traced):
     return [(time.perf_counter() - t0) * 1e3]
 
 
-def measure_host(mesh_device, step, *, attach=None, detach=None):
+def segmented_traced_us(mesh_device, fn, n=20):
+    """Mean host time in microseconds over back-to-back segmented replays of fn(controller)."""
+
+    def capture_step():
+        # Dispatch may return a borrowed buffer. Keep it out of TracedStep's output cleanup.
+        fn(controller)
+
+    with TracedStep(mesh_device, capture_step, compile_runs=0) as traced:
+        controller = traced.controller
+        fn(None)  # Compile eagerly before attaching a controller to the captured call.
+        traced.capture()
+        controller.replay()
+        t0 = time.perf_counter()
+        for _ in range(n):
+            controller.replay(sync=False)
+        ttnn.synchronize_device(mesh_device)
+        return (time.perf_counter() - t0) / n * 1e6
+
+
+def measure_host(mesh_device, step, *, attach=None, detach=None, check_output=None):
     """Untraced and traced host ms of `step` (time_untraced, then one replay) and the minimum per-device PCC of the
-    traced output against the last timed eager output."""
+    traced output against the last timed eager output. An optional per-chip assertion runs before PCC."""
     from models.common.utility_functions import comp_pcc
 
     def per_device(t):
@@ -100,4 +119,7 @@ def measure_host(mesh_device, step, *, attach=None, detach=None):
         traced.capture()
         traced_ms = time_traced(traced)
         replayed = per_device(traced.output)
-    return untraced, traced_ms, min(comp_pcc(a, b)[1] for a, b in zip(eager, replayed))
+    if check_output is not None:
+        for chip, (expected, actual) in enumerate(zip(eager, replayed, strict=True)):
+            check_output(expected, actual, name=f"traced vs eager on chip {chip}")
+    return untraced, traced_ms, min(comp_pcc(a, b)[1] for a, b in zip(eager, replayed, strict=True))

@@ -160,6 +160,16 @@ has no ND, no core and no sweep; `util_throttle` reruns it at `MAX_UTIL_FPU_UTIL
 It needs `TT_METAL_SLOW_DISPATCH_MODE=1` (fast dispatch to active ETH is unsupported), so the dispatch-timeout
 triage hook does not fire: a hang ends as `timeout after 1200 s` (FAIL), not HANG.
 
+`nd:mla-soak` (weekly and install) runs gwdt's `mla-soak`: Kimi K2.7 MLA chunked prefill of one 5k chunk after a 200k
+prefix on the full 8x4 torus (`test_mla_chunked_prefill[...-deep-200k+5k-func-torus-xy-8x4]`, random weights), the
+forward repeated `--mla-determinism-reps=2500` times and compared on device against the first run, then 10 trace
+replays. Check `mla_determinism`: it passes only on the test's pass line with those 2500 eager runs; a failure names
+each device whose output differed in `devices[]` (`differs`: eager runs, replays, traced vs eager), from the device ids
+the test prints. A run that differs once and then matches again shows in the marker but not in the per-element diff,
+which compares only the last run: syncing after every run to keep each diff would change the load. It is a
+gate step: the MLA path has no OpTestBase ND lines, so no core attribution, sweep or rerun, and a hang is reported
+as is. Its DRAM check is the GDDR EDC read from tt-smi after the step, as for every step.
+
 ### Env knobs
 
 All opt-in: unset, the test runs as before. The runner passes your shell environment to every step (except

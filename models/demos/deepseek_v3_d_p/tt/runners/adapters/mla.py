@@ -62,6 +62,9 @@ class MLAPrefillAdapter(PrefillModelAdapter):
     # Missing TTNN cache pieces are converted from the HF checkpoint (PREFILL_HF_MODEL) at start-up, which needs the
     # DeepSeek-V3 HF key layout (see tt/runners/weight_categories.py). A model whose checkpoint differs sets False.
     builds_missing_weight_cache = True
+    # Model name the TTNN weight-cache directory is named after; None = ``name``. A variant that reads another
+    # model's cache unchanged (GLM-5.4 reads GLM-5.3's) names that model, so no directory of its own is created.
+    weight_cache_model: Optional[str] = None
 
     def fabric_payload_size(self) -> int:
         from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import moe_fabric_payload_size
@@ -101,7 +104,8 @@ class MLAPrefillAdapter(PrefillModelAdapter):
             # A [RING,RING] seam stage's mesh spans two hosts, so this process sees only its own half of the
             # chips; the cache is keyed by the stage mesh, which every stage of the run shares.
             num_devices = int(mesh_shape[0]) * int(mesh_shape[1])
-        path = Path(env_cache) / f"{self.name}_{arch}_{num_devices}dev" / self.weight_cache_key(mesh_shape, sp_axis)
+        model = self.weight_cache_model or self.name
+        path = Path(env_cache) / f"{model}_{arch}_{num_devices}dev" / self.weight_cache_key(mesh_shape, sp_axis)
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -161,7 +165,7 @@ class MLAPrefillAdapter(PrefillModelAdapter):
         passes it into each runtime call; the runtime knows the layout to read/write it."""
         from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
         from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
-        from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
+        from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfig
 
         # Per-axis CCL topology derived from the opened fabric: Ring on a physically-wrapped axis
         # (FABRIC_2D_TORUS_{X,Y,XY}), Linear otherwise. Querying the active fabric keeps topology
@@ -204,6 +208,15 @@ class MLAPrefillAdapter(PrefillModelAdapter):
             build_missing_cache=self.builds_missing_weight_cache,
             hf_model_path=self.hf_model_path,
         )
+        return self._new_runtime(
+            mesh_device=mesh_device, hf_config=hf_config, params=params, runtime_config=runtime_config
+        )
+
+    def _new_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams, runtime_config):
+        """The runtime over ``runtime_config`` (cache-only: empty state_dict). A model with its own runtime class
+        (GLM-5.4) overrides this."""
+        from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
         return TtPrefillRuntime(
             mesh_device=mesh_device,
             hf_config=hf_config,

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import dataclasses
 import json
@@ -557,6 +558,17 @@ MEDIA_CONFIG = {
     **json.loads((Path(__file__).parents[1] / "reference" / "config.json").read_text()),
     "media_placeholder_token_id": MEDIA_PAD,
 }
+
+
+def write_synthetic_tokenizer(directory: Path) -> dict:
+    """Write a byte-only tokenizer with one named special token and return the matching service config."""
+    ranks = [f"{base64.b64encode(bytes([i])).decode('ascii')} {i}\n" for i in range(256)]
+    (directory / "tiktoken.model").write_text("".join(ranks))
+    pad = len(ranks)
+    (directory / "tokenizer_config.json").write_text(
+        json.dumps({"added_tokens_decoder": {pad: {"content": "<|media_pad|>"}}})
+    )
+    return {**MEDIA_CONFIG, "media_placeholder_token_id": pad}
 
 
 def random_array(height: int, width: int, seed: int = 0) -> np.ndarray:

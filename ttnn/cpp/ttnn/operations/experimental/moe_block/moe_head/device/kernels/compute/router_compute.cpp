@@ -25,6 +25,9 @@
 #include "api/compute/eltwise_unary/softplus.h"
 #include "api/compute/eltwise_unary/sqrt.h"
 #endif
+#ifdef ROUTER_SOFTMAX
+#include "api/compute/eltwise_unary/exp.h"
+#endif
 #include "api/debug/kernel_profiler.hpp"
 
 // Named compile-time args (head_router_program.cpp, the router's compute kernel)
@@ -258,13 +261,18 @@ void process_row_block(const RouterComputeArgs& args) {
                     add_binary_tile_init();
                     add_binary_tile(0, 2, 0);
                 }
-                {  // the owner: scores = sigmoid(logits) (ROUTER_SQRTSOFTPLUS: sqrt(softplus)), biased = scores + bias
+                {  // the owner: scores = sigmoid(logits) (ROUTER_SQRTSOFTPLUS: sqrt(softplus), ROUTER_SOFTMAX: exp), biased = scores + bias
                    // (bias^T: per row)
 #ifdef ROUTER_SQRTSOFTPLUS
                     softplus_tile_init();  // (INP_FLOAT32: the fp32 polynomial, as stock ttnn.softplus on fp32)
                     softplus_tile(0, kSoftplusBetaBits, kSoftplusBetaReciprocalBits, kSoftplusThresholdBits);
                     sqrt_tile_init();
                     sqrt_tile(0);
+#elif defined(ROUTER_SOFTMAX)
+                    // (exp(logits): the top-k weights, score / their sum, are the softmax over the top-k; the
+                    // selection is the logits' top-k)
+                    exp_tile_init();
+                    exp_tile(0);
 #else
                     sigmoid_tile_init();
                     sigmoid_tile(0);

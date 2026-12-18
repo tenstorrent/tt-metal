@@ -11,6 +11,7 @@
 
 #include "ttnn-nanobind/bind_function.hpp"
 #include "update_padded_kv_cache.hpp"
+#include "read_padded_kv_cache.hpp"
 
 namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache::detail {
 
@@ -82,15 +83,16 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
                     input is TILE BF16 latent and cache is ROW_MAJOR BF16, with width equal to
                     the sum of the two input widths. Packing and untilization are fused into
                     the cache write; both inputs must be interleaved, single-batch, single-head.
-                scales (ttnn.Tensor, optional): Select scaled-FP8 packing. Input is ROW_MAJOR
-                    FP8_E4M3 latent (512 values), scales is ROW_MAJOR FP32 (4 values), and rope
-                    is BF16 (64 values), ROW_MAJOR or TILE. Tiled RoPE is untilized inside this
-                    operation using LLK. Cache is ROW_MAJOR FP8_E4M3 with 656-byte
-                    rows containing the three fields. All fields share leading shapes.
+                    With a scaled-FP8 cache (ROW_MAJOR FP8_E4M3, 656-byte rows), the op quantizes
+                    the TILE BF16 latent (512 values) itself, per token and 128-value block with
+                    power-of-two scales, as ``per_token_cast_to_fp8(round_scale_to_power_of_two=True)``
+                    does.
                 input_row_offset (int, optional, tensor form): first input row (token, multiple of 32)
                     to write; with ``input_rows``, write rows ``[input_row_offset, input_row_offset +
                     input_rows)`` of every head as if that slice were the input. Plain page copy only.
                 input_rows (int, optional, tensor form): rows in the window (multiple of 32).
+                sub_core_grids (ttnn.CoreRangeSet, optional): the cores the program may run on, e.g. one sub-device's
+                    (default: every worker core).
 
             Returns:
                 ttnn.Tensor: handle to `cache` with the new slab written in place.
@@ -108,7 +110,7 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
                 std::optional<uint32_t>,
                 std::optional<uint32_t>,
                 const std::optional<Tensor>&,
-                const std::optional<Tensor>&>(&update_padded_kv_cache),
+                const std::optional<tt::tt_metal::CoreRangeSet>&>(&update_padded_kv_cache),
             nb::arg("cache").noconvert(),
             nb::arg("input").noconvert(),
             nb::arg("slot_idx"),
@@ -119,7 +121,7 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
             nb::arg("valid_global") = nb::none(),
             nb::arg("tp_axis") = nb::none(),
             nb::arg("rope").noconvert() = nb::none(),
-            nb::arg("scales").noconvert() = nb::none()),
+            nb::arg("sub_core_grids") = nb::none()),
         // Per-element-tensor form (traceable).
         ttnn::overload_t(
             nb::overload_cast<
@@ -133,9 +135,9 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
                 const std::optional<Tensor>&,
                 std::optional<uint32_t>,
                 const std::optional<Tensor>&,
-                const std::optional<Tensor>&,
                 uint32_t,
-                std::optional<uint32_t>>(&update_padded_kv_cache),
+                std::optional<uint32_t>,
+                const std::optional<tt::tt_metal::CoreRangeSet>&>(&update_padded_kv_cache),
             nb::arg("cache").noconvert(),
             nb::arg("input").noconvert(),
             nb::arg("slot_idx").noconvert(),
@@ -146,9 +148,57 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
             nb::arg("valid_global").noconvert() = nb::none(),
             nb::arg("tp_axis") = nb::none(),
             nb::arg("rope").noconvert() = nb::none(),
-            nb::arg("scales").noconvert() = nb::none(),
             nb::arg("input_row_offset") = 0,
-            nb::arg("input_rows") = nb::none()));
+            nb::arg("input_rows") = nb::none(),
+            nb::arg("sub_core_grids") = nb::none()));
+}
+
+void bind_read_padded_kv_cache(nb::module_& mod) {
+    using ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache::read_padded_kv_cache;
+    ttnn::bind_function<"read_padded_kv_cache", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        R"doc(
+            Read back the rows ``update_padded_kv_cache`` stored for one chunk: the read mirror of the write.
+
+            Each chip copies the page-rows it wrote for the chunk starting at ``kv_actual_global`` (same per-chip
+            offset, same block-cyclic math as the write) for layers ``[first_layer, first_layer +
+            num_read_layers)`` of user ``slot_idx`` into ``[1, 1, num_read_layers * chunk_local, width]``,
+            layer-major, with ``chunk_local = chunk_size_global / (sp * tp)``. Writing those rows back with
+            ``update_padded_kv_cache(cluster_axis=None, input_row_offset=l * chunk_local, input_rows=chunk_local)``
+            at the same slot / kv_actual_global / valid_global reproduces the cache bit for bit on a mesh of the same
+            shape when the source was written with SP on mesh axis 0 (``cluster_axis=0``): only then is its sp*tp chip
+            order the complete-mesh row-major order. Rows past the cache end are not read and stay unwritten in ``output``. An FP8_E4M3 cache is read
+            as UINT8 rows of the same width (its bytes; FP8 has no D2D stream or host-mapper path), which
+            ``update_padded_kv_cache`` accepts as the input of a plain copy into an FP8 cache.
+
+            Args:
+                cache (ttnn.Tensor): ROW_MAJOR KV cache ``[num_slots * num_layers, 1, rows, width]``.
+                slot_idx (ttnn.Tensor): 1-element uint32 DRAM tensor, the user slot; read on device.
+                kv_actual_global (ttnn.Tensor): 1-element uint32 DRAM tensor, the chunk start in tokens (the
+                    ``kv_actual_global`` its write was given); read on device, so the read is trace-safe.
+                first_layer (int): first cache layer read.
+                num_read_layers (int): number of consecutive layers read.
+                num_layers (int): layers per slot in the cache.
+                chunk_size_global (int): tokens one chunk spans across the mesh.
+                cluster_axis (Optional[int]): SP axis the cache was written with, or None for complete-mesh.
+                tp_axis (Optional[int]): TP dedup axis the cache was written with.
+                output (ttnn.Tensor, optional): preallocated destination with the read's spec.
+
+            Returns:
+                ttnn.Tensor: the rows, distributed like the cache's sequence dim.
+        )doc",
+        &read_padded_kv_cache,
+        nb::arg("cache").noconvert(),
+        nb::arg("slot_idx").noconvert(),
+        nb::arg("kv_actual_global").noconvert(),
+        nb::kw_only(),
+        nb::arg("first_layer"),
+        nb::arg("num_read_layers"),
+        nb::arg("num_layers"),
+        nb::arg("chunk_size_global"),
+        nb::arg("cluster_axis"),
+        nb::arg("tp_axis") = nb::none(),
+        nb::arg("output").noconvert() = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache::detail
@@ -157,6 +207,7 @@ namespace ttnn::operations::experimental::deepseek_prefill::detail {
 
 void bind_update_padded_kv_cache(::nanobind::module_& mod) {
     update_padded_kv_cache::detail::bind_update_padded_kv_cache(mod);
+    update_padded_kv_cache::detail::bind_read_padded_kv_cache(mod);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::detail

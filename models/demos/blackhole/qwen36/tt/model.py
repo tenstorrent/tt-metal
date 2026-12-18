@@ -699,7 +699,10 @@ class Qwen36Model:
         layer_indices=None,
         hf_model=None,
         enable_mtp=None,
+        prefill_profile=None,
     ):
+        # prefill_profile: None (stock prefill) or "column" (Qwen36ModelArgs.set_column_prefill_profile: Qwen3.5-9B on
+        # one (1, 4) column). Applied before the layers are built (it selects converted weights).
         # HF_MODEL env var (hub or local path) is canonical; hf_model sets it for back-compat.
         if hf_model is not None:
             import os
@@ -738,6 +741,10 @@ class Qwen36Model:
         # feeds those layers garbage while the HF load is skipped. This is the same failure that made
         # the vision demo emit token soup, on the text path. Re-enabling needs those conv weights either
         # cache-backed or captured to the sidecar via an is_host_weight predicate. (#45400 review)
+        if prefill_profile == "column":
+            args.set_column_prefill_profile()
+        else:
+            assert prefill_profile is None, f"unknown prefill_profile {prefill_profile!r}"
         cache_path = args.weight_cache_path()
         logger.info("Loading + remapping weights via Qwen36ModelArgs.load_state_dict()...")
         state_dict = args.load_state_dict()

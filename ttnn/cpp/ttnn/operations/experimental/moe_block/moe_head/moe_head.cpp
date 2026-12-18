@@ -49,6 +49,9 @@ HeadShape head_shape_of(
     const auto& topology = resources.topology();
     const auto& first_hops = resources.first_hops();
     const auto grid = resources.mesh_device().compute_with_storage_grid_size();
+    // (the port senders' packet-header budget is Blackhole's, moe_head_port_headers::kHeadersPerRisc: Wormhole has 8
+    // a RISC)
+    TT_FATAL(resources.mesh_device().arch() == tt::ARCH::BLACKHOLE, "moe_head: Blackhole only (fabric packet headers)");
     HeadShape shape;
     shape.rows = config.split_tokens() / topology.R / row_blocks;
     shape.row_blocks = row_blocks;
@@ -62,6 +65,8 @@ HeadShape head_shape_of(
     shape.top_k = dims.top_k;
     shape.latent = dims.latent_dim;
     shape.fold = dims.router.fold;
+    shape.gate_up_holds_dest =
+        dims.shared_expert_activation.value_or(ExpertActivation{}).kind == ExpertActivationKind::Situ;
     shape.links = config.num_links;
     shape.ring = topology.wrap_x;
     shape.grid = {uint32_t(grid.x), uint32_t(grid.y)};
@@ -352,6 +357,7 @@ const MoEHeadSetup& setup_moe_head(
         program_config.w_dtype = dtypes.shared_weights;
         program_config.route_scale = dims.router.route_scale;
         program_config.sqrt_softplus = dims.router.score_func == RouterScoreFunc::SqrtSoftplus;
+        program_config.softmax = dims.router.score_func == RouterScoreFunc::Softmax;
         program_config.handoff_bytes = block_config.handoff_bytes();
         program_config.l1_free = free_l1;
         program_config.cb_floor = floor;

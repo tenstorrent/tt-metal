@@ -20,6 +20,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     (void)params;
     // Stub: SFPU TRISC not used in this test; trisc.cpp will signal completion. It still opens INIT and TILE_LOOP,
     // because every zone boundary is a four-thread rendezvous.
+#ifdef LLK_PERF_HW_STARTUP_ZONE
+    // A kernel that times its hw startup defines LLK_PERF_HW_STARTUP_ZONE before including this header. The SFPU thread
+    // has no startup work here, so its zone is empty; it is there because the report pairs every zone across the threads.
+    {
+        ZONE_SCOPED("HW_STARTUP")
+    }
+#endif
     {
         START_PERF_MEASURE("INIT")
     }

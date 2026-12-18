@@ -22,6 +22,7 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_router/test_topology_sat_encoder.cpp
     fabric_router/test_custom_routing_tables.cpp
     fabric_router/test_multi_host.cpp
+    fabric_router/test_fec_decoder_bypass.cpp
     fabric_router/test_connection_registry.cpp
     fabric_router/test_express_connection_wiring.cpp
     fabric_router/test_protected_domain_effects.cpp
@@ -37,6 +38,7 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_router/test_channel_trimming_capture.cpp
     fabric_router/test_channel_trimming_replay.cpp
     fabric_router/test_static_sized_channels_allocator.cpp
+    fabric_router/test_named_compile_time_args.cpp
     fabric_router/test_router_channel_layouts.cpp
     fabric_router/test_router_layouts_mock.cpp
     fabric_router/test_fabric_slot_and_trid_allocators.cpp
@@ -48,9 +50,12 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_data_movement/test_basic_fabric_mux.cpp
     fabric_data_movement/test_basic_fabric_mux_v2.cpp
     fabric_data_movement/test_host_rdma.cpp
+    fabric_data_movement/test_host_rdma_completions.cpp
     fabric_data_movement/test_fabric_traffic_generator_kernel.cpp
     fabric_data_movement/test_global_semaphore_fabric.cpp
     fabric_data_movement/test_metal2_fabric_connection.cpp
+    fabric_data_movement/test_metal2_mesh_socket.cpp
+    fabric_data_movement/test_fabric_connection_rt_args.cpp
     fabric_router/test_physical_descriptor_builder.cpp
     fabric_router/test_control_plane_link_health.cpp
     fabric_router/test_fsd_host_filter.cpp
@@ -59,6 +64,7 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_router/test_link_health.cpp
     graph/test_logical_graph_lowering.cpp
     graph/test_graph_fabric_mock_compile.cpp
+    inter_domain/test_domain_protocol.cpp
     inter_domain/test_inter_domain.cpp
 )
 

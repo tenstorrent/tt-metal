@@ -17,7 +17,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import model_trace_tests as trace_tests
 import verify_time_budget
-from prepare_test_matrix import build_test_matrix, collect_skus_from_tests, load_sku_config, load_tests
+from prepare_test_matrix import (
+    DEPRECATED_TIER,
+    build_test_matrix,
+    collect_skus_from_tests,
+    load_sku_config,
+    load_tests,
+)
 
 
 @pytest.fixture
@@ -37,7 +43,10 @@ def test_monthly_audit_covers_configured_entries_without_mutating_source(registr
     source = build_test_matrix(llms, collect_skus_from_tests(llms), sku_config)
     audit = trace_tests.audit_matrix(registry, sku_config)
     assert len(audit) == len(source)
-    assert {entry["tier"] for entry in audit} == {1, 2, 3}
+    active_tiers = {
+        settings["tier"] for entry in llms for settings in entry["skus"].values() if settings["tier"] != DEPRECATED_TIER
+    }
+    assert {entry["tier"] for entry in audit} == active_tiers
     for before, after in zip(source, audit):
         assert after["cmd"] == trace_tests.tracked_command(before["cmd"])
         assert after["timeout"] == before["timeout"] * 2
@@ -137,10 +146,14 @@ def test_focused_sweeps_preserve_source_tier_and_sku(registry, sku_config):
             assert settings["timeout"] == source["skus"][sku]["timeout"] * 2
             for key in ("model", "model_family", "owner_id", "team"):
                 assert sweep[key] == source[key]
-            assert not build_test_matrix([source], [sku], sku_config)[0][
+            covered.add((sweep["model"], sku))
+            matrix = build_test_matrix([source], [sku], sku_config)
+            if settings["tier"] == DEPRECATED_TIER:
+                assert not matrix
+                continue
+            assert not matrix[0][
                 "multihost"
             ], "The focused sweep workflow supports single-host SKUs; use the monthly audit for multihost tests"
-            covered.add((sweep["model"], sku))
     assert covered == {(model, sku) for model, skus in config["sweeps"].items() for sku in skus}
 
 
@@ -169,6 +182,28 @@ def test_new_family_and_model_need_only_configuration(registry, sku_config):
     assert {entry["sku"] for entry in monthly} == {"wh_n150", "bh_p150"}
     assert {entry["tier"] for entry in monthly} == {2, 3}
     assert tests == original
+
+
+def test_deprecated_legs_stay_out_of_trace_runs(registry, sku_config, monkeypatch, capsys):
+    llm = copy.deepcopy(next(test for test in registry if test["model"] == "llama3.1-8b"))
+    llm.update(name="New model's tests", model="new-llm", model_family="NewFamily")
+    llm["skus"] = {"wh_n150": {"timeout": 12, "tier": 2}, "bh_p150": {"timeout": 30, "tier": DEPRECATED_TIER}}
+    config = {"families": ["NewFamily"], "exclude_models": [], "sweeps": {"new-llm": ["wh_n150", "bh_p150"]}}
+    # The generated sweep mirrors the e2e tier, so prepare_test_matrix.py drops the deprecated leg.
+    (sweep,) = trace_tests.focused_tests([llm], config)
+    assert sweep["skus"]["bh_p150"]["tier"] == DEPRECATED_TIER
+    assert [entry["sku"] for entry in build_test_matrix([sweep], ["wh_n150", "bh_p150"], sku_config)] == ["wh_n150"]
+    # The monthly audit drops the leg too, even when it was the only leg of its tier.
+    assert {entry["tier"] for entry in trace_tests.audit_matrix([llm], sku_config, config=config)} == {2}
+    with pytest.raises(ValueError, match="No e2e tests match"):  # allow-pytest.raises: empty audits must fail visibly
+        trace_tests.audit_matrix([llm], sku_config, skus="bh_p150", config=config)
+    monkeypatch.setattr(trace_tests, "load_tests", lambda _: [llm])
+    monkeypatch.setattr(trace_tests, "load_trace_config", lambda: config)
+    argv = ["model_trace_tests.py", "run", "--test-name", llm["name"], "--sku", "bh_p150", "--dry-run"]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit):  # allow-pytest.raises: argparse reports the error and exits
+        trace_tests.main()
+    assert "is deprecated on SKU 'bh_p150'" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("skus", [[], "wh_n150", ["wh_n150", "wh_n150"], ["unknown"]])

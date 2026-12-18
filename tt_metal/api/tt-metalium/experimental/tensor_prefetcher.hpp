@@ -38,10 +38,7 @@ namespace experimental {
 struct BlackholeTensorPrefetcherConfig {
     // GDDR Memory Controller Multi-Port Front End (MPFE) weighted round-robin service levels.
     // Higher relative values receive more arbitration service; valid weights are 0 through 7.
-    //
-    // The controller register names use slots P1/P2/P3, which correspond to the Blackhole
-    // DRAM tile names D0/D1/D2, respectively. These config fields name traffic roles rather
-    // than fixed D tiles because each DRAM bank's SoC descriptor assigns those roles:
+    // Each field weights one traffic role, and Metal applies it to that role's DRAM tile in every bank:
     //   - free_sender_mpfe_weight: the unreserved D tile selected for the first prefetch sender.
     //   - noc1_sender_mpfe_weight: the D tile named by worker_endpoint[1].
     //   - ordinary_mpfe_weight: the D tile named by worker_endpoint[0].
@@ -189,8 +186,8 @@ void StartTensorPrefetcher(distributed::MeshDevice& mesh_device, const TensorPre
 //     request is captured into the trace instead of being sent, and is (re)sent on
 //     every replay of that trace (ReplayTrace / ttnn.execute_trace). Otherwise — a
 //     non-capturing queue, or null (the default) — the request is sent immediately,
-//     whatever any command queue is doing. Pass `&mesh_device.mesh_command_queue()`
-//     to opt into capture on the calling thread's current queue. To record a request
+//     whatever any command queue is doing. Pass `&mesh_device.mesh_command_queue(cq_id)`
+//     to opt into capture on that queue. To record a request
 //     into a CommandList, use AddTensorPrefetcherRequest.
 //
 // Further preconditions, all TT_FATAL with the offending values:

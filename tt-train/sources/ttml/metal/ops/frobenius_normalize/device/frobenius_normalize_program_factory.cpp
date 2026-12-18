@@ -14,6 +14,7 @@
 #include "frobenius_normalize_device_operation.hpp"
 #include "frobenius_normalize_device_operation_types.hpp"
 #include "metal/common/program_utils.hpp"
+#include "metal/common/tensor_validation.hpp"
 
 namespace {
 
@@ -116,14 +117,7 @@ tt::tt_metal::ProgramDescriptor FrobeniusNormalizeProgramFactory::create_descrip
 
     // The compute kernels count 32x32 tiles (total_tiles), the reader and writer the input's own
     // (compute_tile_work_split): they agree only on 32x32 tiles.
-    const auto& input_tile = input.tensor_spec().tile();
-    TT_FATAL(
-        input_tile.get_height() == tt::constants::TILE_HEIGHT && input_tile.get_width() == tt::constants::TILE_WIDTH,
-        "Input tiles must be {}x{}, got {}x{}",
-        tt::constants::TILE_HEIGHT,
-        tt::constants::TILE_WIDTH,
-        input_tile.get_height(),
-        input_tile.get_width());
+    check_default_tile(input, "FrobeniusNormalize", "input");
 
     uint32_t total_tiles = input.physical_volume() / tt::constants::TILE_HW;
 

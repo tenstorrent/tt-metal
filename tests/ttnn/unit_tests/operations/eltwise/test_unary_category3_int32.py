@@ -306,6 +306,36 @@ def test_unary_chain(device, chain_name):
     assert_equal(golden, result)
 
 
+# UnaryWithParam stores its scalar as a float, so the scalars are integers float32 holds exactly.
+SCALAR_CHAINS = {
+    "mul": ([U(T.MUL_UNARY_SFPU, 3.0)], lambda x: x * 3),
+    "mul_int_min": ([U(T.MUL_UNARY_SFPU, float(INT32_MIN))], lambda x: x * INT32_MIN),
+    "add_mul": ([U(T.ADD_UNARY_SFPU, -5.0), U(T.MUL_UNARY_SFPU, -7.0)], lambda x: (x - 5) * -7),
+    "mul_sub": ([U(T.MUL_UNARY_SFPU, 65537.0), U(T.SUB_UNARY_SFPU, 2.0**30)], lambda x: x * 65537 - 2**30),
+}
+
+
+@pytest.mark.parametrize("chain_name", list(SCALAR_CHAINS))
+def test_unary_chain_scalar_ops_golden(device, chain_name):
+    """unary_chain of the scalar add, sub and mul ops, against ttnn's unary_chain golden.
+
+    | Input range | Check | Reason                                          |
+    |-------------|-------|-------------------------------------------------|
+    | all         | exact | each step wraps mod 2^32; the golden must too,  |
+    |             |       | not promote to float32                          |
+    """
+    ops_chain, reference = SCALAR_CHAINS[chain_name]
+    input_tensor = generate_int32_values()
+
+    golden = ttnn.get_golden_function(ttnn.unary_chain)(input_tensor, ops_chain)
+    assert golden.dtype == torch.int32, f"expected an int32 golden, got {golden.dtype}"
+    assert_equal(wrap_int32(reference(input_tensor.to(torch.int64))), golden)
+
+    result = ttnn.to_torch(ttnn.unary_chain(to_int32_tt_tensor(input_tensor, device), ops_chain))
+    assert result.dtype == torch.int32, f"expected an int32 result, got {result.dtype}"
+    assert_equal(golden, result)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # bitcast — bit-exact
 # ─────────────────────────────────────────────────────────────────────────────

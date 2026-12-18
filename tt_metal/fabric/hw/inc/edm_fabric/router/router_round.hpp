@@ -113,6 +113,15 @@ FORCE_INLINE void follow_context_switch() {
     }
 }
 
+// We need to check for context switch within the middle of our inner loop to avoid long stalls while erisc0 waits for
+// erisc1.
+constexpr size_t FOLLOW_POLL_PASSES = 32;
+constexpr bool follows_within_round = !is_context_switch_master && NUM_ACTIVE_ERISCS > 1;
+
+FORCE_INLINE bool context_switch_requested() {
+    return context_switch_state() == static_cast<uint32_t>(ContextSwitchState::RETRAIN_INTENT);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Rounds
 // ---------------------------------------------------------------------------------------------------------------------
@@ -143,9 +152,9 @@ __attribute__((noinline)) bool end_round(RoundCounters& counters, bool send_atte
     }
 #if defined(PROFILE_STREAMING) && defined(ARCH_BLACKHOLE)
     // The streaming profiler's clock sync port on this link (link_sync.hpp): the host gives one ERISC of a synced link
-    // a role (ERISC 0, whatever router program it runs) and every other ERISC a hook that does nothing. The port sends
-    // on a TX queue of its own; it serves a round of stamped frames when one is due, checked every few rounds.
-    link_sync::RouterHook::step(counters.heartbeat);
+    // a role (the one that runs the receiver's passes) and every other ERISC a hook that does nothing. The port sends
+    // on a TX queue of its own; it serves a round of stamped frames when one is due, polled here and in the loops.
+    link_sync::RouterHook::poll();
 #endif
     if constexpr (is_context_switch_master) {
         if (IDLE_CONTEXT_SWITCHING && send_attempted) {

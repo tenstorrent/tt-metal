@@ -1,0 +1,104 @@
+{
+  "mcpu_map": {
+    "tt-wh": {
+      "target": "riscv32-unknown-elf",
+      "march": "rv32im",
+      "mabi": "ilp32",
+      "multilib": "wh-ilp32"
+    },
+    "tt-wh-tensix": {
+      "target": "riscv32-unknown-elf",
+      "march": "rv32im",
+      "mabi": "ilp32",
+      "multilib": "wh-ilp32"
+    },
+    "tt-bh": {
+      "target": "riscv32-unknown-elf",
+      "march": "rv32im",
+      "mabi": "ilp32",
+      "multilib": "bh-ilp32"
+    },
+    "tt-bh-tensix": {
+      "target": "riscv32-unknown-elf",
+      "march": "rv32im",
+      "mabi": "ilp32",
+      "multilib": "bh-ilp32"
+    },
+    "tt-bh-vector": {
+      "target": "riscv32-unknown-elf",
+      "march": "rv32imf_zve32f",
+      "mabi": "ilp32",
+      "multilib": "bh-ilp32"
+    },
+    "tt-bh-vector-tensix": {
+      "target": "riscv32-unknown-elf",
+      "march": "rv32imf_zve32f",
+      "mabi": "ilp32",
+      "multilib": "bh-ilp32"
+    },
+    "tt-qsr32": {
+      "target": "riscv32-unknown-elf",
+      "march": "rv32im",
+      "mabi": "ilp32",
+      "multilib": "qsr32-ilp32"
+    },
+    "tt-qsr32-tensix": {
+      "target": "riscv32-unknown-elf",
+      "march": "rv32im",
+      "mabi": "ilp32",
+      "multilib": "qsr32-ilp32"
+    },
+    "tt-qsr32-vector": {
+      "target": "riscv32-unknown-elf",
+      "march": "rv32imf_zve32f_zvl128b",
+      "mabi": "ilp32",
+      "multilib": "qsr32-ilp32"
+    },
+    "tt-qsr32-vector-tensix": {
+      "target": "riscv32-unknown-elf",
+      "march": "rv32imf_zve32f_zvl128b",
+      "mabi": "ilp32",
+      "multilib": "qsr32-ilp32"
+    },
+    "tt-qsr64": {
+      "target": "riscv64-unknown-elf",
+      "march": "rv64im",
+      "mabi": "lp64",
+      "multilib": "qsr64-lp64"
+    },
+    "tt-qsr64-rocc": {
+      "target": "riscv64-unknown-elf",
+      "march": "rv64im",
+      "mabi": "lp64",
+      "multilib": "qsr64-lp64"
+    }
+  },
+  "ilp32_type_overrides": [
+    "-U__INT32_TYPE__",
+    "-D__INT32_TYPE__=long int",
+    "-U__UINT32_TYPE__",
+    "-D__UINT32_TYPE__=long unsigned int",
+    "-U__INT_LEAST32_TYPE__",
+    "-D__INT_LEAST32_TYPE__=long int",
+    "-U__UINT_LEAST32_TYPE__",
+    "-D__UINT_LEAST32_TYPE__=long unsigned int"
+  ],
+  "common_noise_suppressions": [
+    "-Wno-unknown-attributes",
+    "-Wno-missing-template-arg-list-after-template-kw"
+  ],
+  "clangd_extra_flags": [
+    "-std=c++20",
+    "-fno-exceptions",
+    "-fno-rtti",
+    "-fno-use-cxa-atexit",
+    "-ferror-limit=0",
+    "-Wno-error",
+    "-Wno-cpp",
+    "-Wno-pragma-once-outside-header",
+    "-Wno-unknown-pragmas",
+    "-Wno-deprecated-declarations",
+    "-Wno-unused-variable",
+    "-Wno-unused-function"
+  ]
+}
