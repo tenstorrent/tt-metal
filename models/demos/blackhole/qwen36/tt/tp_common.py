@@ -685,7 +685,10 @@ def sdpa_prefill_exp_approx():
     QK tile. Single-chip chunked SDPA (3 Q heads, 1 KV head, head_dim 256, bfloat8_b K/V, 2048 rows at depth 131072):
     63.7 -> 29.5 ms, PCC against fp32 0.99900 -> 0.99883. Decode and spec verify SDPAs do not come here and keep the
     accurate exponential."""
-    return os.environ.get(SDPA_PREFILL_EXP_APPROX_ENV, "1") == "1"
+    value = os.environ.get(SDPA_PREFILL_EXP_APPROX_ENV, "1")
+    if value not in ("0", "1"):
+        raise ValueError(f"{SDPA_PREFILL_EXP_APPROX_ENV} must be 0 or 1, got {value!r}")
+    return value == "1"
 
 
 def prefill_sdpa_chunks(args, S, default_chunk, max_chunk=None):

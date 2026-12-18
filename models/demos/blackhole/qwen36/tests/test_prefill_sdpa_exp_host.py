@@ -21,9 +21,13 @@ def test_the_default_prefill_sdpa_takes_the_approximate_exponential(monkeypatch,
     assert tpc.prefill_sdpa_chunks(SimpleNamespace(), S, 64) == (64, 64, True)
 
 
-def test_the_environment_variable_keeps_the_accurate_exponential(monkeypatch):
+def test_the_environment_variable_keeps_the_accurate_exponential(monkeypatch, expect_error):
     monkeypatch.setenv(tpc.SDPA_PREFILL_EXP_APPROX_ENV, "0")
     assert tpc.prefill_sdpa_chunks(SimpleNamespace(), 2048, 128) == (128, 128, False)
+    for value in ("true", "yes", ""):
+        monkeypatch.setenv(tpc.SDPA_PREFILL_EXP_APPROX_ENV, value)
+        with expect_error(ValueError, "must be 0 or 1"):
+            tpc.prefill_sdpa_chunks(SimpleNamespace(), 2048, 128)
 
 
 @pytest.mark.parametrize("env", [None, "0", "1"])
