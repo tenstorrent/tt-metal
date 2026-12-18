@@ -1,0 +1,114 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+// CPU-only property checks for the device's page and reducer assignments.
+#ifdef NDEBUG
+#error "These schedule checks require assertions"
+#endif
+#define INKLING_FIXED_SPLITS 1
+#define INKLING_TEAM_REDUCE 1
+#include "sdpa.hpp"
+#include "wide.hpp"
+#include <algorithm>
+#include <cassert>
+#include <cstdio>
+
+namespace {
+using namespace ink::attn;
+constexpr unsigned limit = 1u << 20;
+
+void reducers() {
+    for (unsigned batch = 1; batch <= max_users; ++batch) {
+        unsigned writes[max_users][6]{};
+        for (unsigned worker = 0; worker < workers; ++worker) {
+            Reduction task(worker, batch);
+            if (!task.stop) {
+                continue;
+            }
+            assert(task.stop <= batch && task.head < 6 && task.first % 2 == 0);
+            if (worker < 64) {
+                assert(task.stop == task.first + 2 && task.stop < batch && worker / 32 == task.head / 3);
+            } else {
+                assert(task.stop == batch && task.head == worker - 64);
+            }
+            for (unsigned user = task.first; user < task.stop; ++user) {
+                ++writes[user][task.head];
+            }
+        }
+        for (unsigned user = 0; user < batch; ++user) {
+            for (auto count : writes[user]) {
+                assert(count == 1);
+            }
+        }
+    }
+}
+
+void stripes() {
+    // The five possible physical fan-outs cover every batch. Each local
+    // accumulator handles the same logical stripe on every subsequent pass.
+    for (unsigned batch = 1; batch <= max_users; batch *= 2) {
+        unsigned n = physical_splits(batch);
+        assert(n * batch == 32);
+        for (bool full : {false, true}) {
+            for (unsigned index = 0; index <= limit; ++index) {
+                unsigned pos = index == limit ? UINT32_MAX : index;
+                unsigned first = (!full && pos >= 1024 ? pos - 1023 : 0) / page_tokens;
+                unsigned count = pos == UINT32_MAX ? 0 : pos / page_tokens + 1 - first;
+                unsigned splits = std::min(count, 32u);
+                assert(active_splits(pos, full) == splits);
+                for (unsigned worker = 0; worker < n; ++worker) {
+                    Schedule plan(pos, worker, batch, full);
+                    assert(plan.count == (count + n - 1 - worker) / n);
+                    if (!plan.count) {
+                        continue;
+                    }
+                    assert(plan.page(0) == pos / page_tokens - worker);
+                    assert(plan.page(plan.count - 1) >= first && plan.page(plan.count - 1) < first + n);
+                    assert(plan.step == n);
+                    if (plan.count > 32 / n) {
+                        assert(plan.page(0) - plan.page(32 / n) == 32);
+                    }
+                    unsigned last = (std::min(plan.count, 32 / n) - 1) * n + worker;
+                    assert(last < splits && last + n >= splits);
+                }
+            }
+        }
+    }
+}
+
+void chunks(unsigned start, unsigned length, bool full) {
+    wide::Parameters p{0, start, length, full};
+    unsigned seen[4096]{};
+    assert(length <= 4096 && length + start <= limit);
+    for (unsigned task = 0; task < p.q_count(); task += 6) {
+        wide::QueryTask block(p, task);
+        for (unsigned row = 0; row < block.rows; ++row) {
+            unsigned i = block.offset + row;
+            assert(i < length);
+            ++seen[i];
+            unsigned pos = start + i;
+            unsigned first = (!full && pos >= 1024 ? pos - 1023 : 0) / page_tokens;
+            assert(block.first <= first && block.last >= pos / page_tokens);
+            for (unsigned page = block.first; page <= block.last; ++page) {
+                bool selected = pos >= page * page_tokens && (full || pos - page * page_tokens < 1151);
+                assert(selected == (page >= first && page <= pos / page_tokens));
+            }
+        }
+    }
+    for (unsigned i = 0; i < length; ++i) {
+        assert(seen[i] == 1);
+    }
+}
+}  // namespace
+int main() {
+    reducers();
+    stripes();
+    for (unsigned base : {0u, 128u, 1024u, 32768u, limit - 8192}) {
+        for (unsigned start = base; start < base + 128; ++start) {
+            for (unsigned length : {1, 2, 3, 7, 8, 15, 16, 31, 32, 33, 63, 64, 127, 128, 129, 256, 512, 2048, 4096}) {
+                chunks(start, length, false);
+                chunks(start, length, true);
+            }
+        }
+    }
+    std::puts("Passed reducer coverage, all decode positions and unaligned prefill schedules");
+}

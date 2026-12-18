@@ -70,3 +70,11 @@ Pass `--determinism` to the probe to compare solo and batched outputs, and `--wi
 | Ordered wide prefill | 0.25 | 0.11 | Sixteen short and extended cases matched ordered 16-row prefill exactly. Local/global 4096 rows took 10.14/22.50 ms. A 2048-row suffix at position 32768 took 5.18/93.30 ms. The ordered RVV softmax dominates global cost. |
 | Overlap lookup and broadcast | 0.10 | 0.05 | `probe --determinism --fast` preserved all equalities. B1 local/global 43.89/159.64 µs, B16 257.49/2159.62 µs. Uses `INKLING_FAST_DECODE` on the three kernels. |
 | Dynamic prefill | 0.10 | 0.05 | Ten cases matched the serial schedule exactly, including 47 valid rows after 125 and 512 after 1015. Replaying a captured 128-row launch with 113 valid rows retained every live output and zeroed the other 15 rows. |
+
+### Boundary checks
+
+From the attention directory, build `check_schedule_test.cpp` using `g++ -std=c++17 -O3 -I. check_schedule_test.cpp -o <scratch-path>`. It checks the reducer assignments, every position from 0 to 1048575 including inactive rows, and wide query blocks across all page offsets. This is CPU-only.
+
+The device probe `check_prefill --wide --fixed --dynamic --edge` supplies a full 8192-entry page table followed by metadata and requests the last valid position. It aliases 8191 read-only logical pages to one repeated KV page and keeps the final page distinct. The FP32 calculation in `edge.py` represents identical older keys by adding the logarithm of the repetition count to their scores. The entire relative range remains explicit. This isolates indexing, the sequence-length scale and the maximum page count. It does not exercise a full 1048576-token model forward.
+
+The CPU calculation was compared at 10, 75 and 149 pages against expanded K and V. A strided softmax over keys accumulated enough FP32 error to exceed the initial 5e−6 comparison at 75 pages. Using a contiguous key dimension in both implementations brought maximum relative error to 2.02e−6. Compared with an expanded FP64 softmax and value sum, the maximum relative error was 2.06e−7.

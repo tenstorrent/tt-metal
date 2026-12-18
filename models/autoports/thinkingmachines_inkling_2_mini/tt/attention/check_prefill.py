@@ -14,6 +14,7 @@ import ttnn
 from ...reference.model import clip, self_attention
 from ...reference.weights import Checkpoint
 from ..platform_probe import traced_us
+from . import edge
 from .packing import coefficients, history, injected_projections, paged_kv, relative_bank
 from .prefill import run
 from .work import costs
@@ -48,10 +49,14 @@ def check(
     fixed=False,
     dynamic=False,
     poly_exp=False,
+    last_position=False,
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
     full = visit % 6 == 5
     w = checkpoint.layer(visit, experts=None)
+    if last_position:
+        assert dynamic and start == edge.ROW and valid == 1
+        g = edge.reference(g, w, full)
     length = start + valid
     ids = torch.arange(length) % len(g["q"])
     if length > len(g["q"]):
@@ -75,8 +80,9 @@ def check(
     raw = upload(mesh, [history(g, r, [start], page_ids, n_pages) for r in range(4)])
     controls = page_ids
     if dynamic:
-        controls = torch.nn.functional.pad(page_ids, (0, 16))
-        controls[0, -2:] = torch.tensor([start, valid])
+        logical = edge.page_table(page_ids) if last_position else page_ids
+        controls = torch.nn.functional.pad(logical, (0, 16))
+        controls[0, -2:] = torch.tensor([edge.POSITION if last_position else start, valid])
     table = upload(mesh, controls, ttnn.int32)
     kv = upload(mesh, [paged_kv(g, r, [start], page_ids, n_pages) for r in range(4)], layout=ttnn.TILE_LAYOUT)
     profiles = upload(mesh, relative_bank(w["attn.rel_logits_proj.proj"]), layout=ttnn.TILE_LAYOUT)
@@ -218,17 +224,22 @@ def main():
     parser.add_argument("--dynamic", action="store_true")
     parser.add_argument("--poly-exp", action="store_true")
     parser.add_argument("--orders", action="store_true")
+    parser.add_argument("--edge", action="store_true")
     parser.add_argument("--repeats", type=int, choices=(8, 16, 32, 64, 128), default=8)
     args = parser.parse_args()
     if (args.compare or args.audit or args.grouped or args.profile or args.orders) and not args.wide:
         parser.error("These options require --wide")
     if args.dynamic and (not args.fixed or not args.wide or args.compare or args.grouped):
         parser.error("--dynamic requires --fixed --wide without grouping")
+    if args.edge and (not args.dynamic or args.long or args.orders):
+        parser.error("--edge runs its own decode comparison and requires --dynamic without --long or --orders")
     torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
     ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
     directory = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/short"
     cases = ((0, 128), (125, 47), (1015, 512), (0, 512), (0, 2048))
+    if args.edge:
+        cases = ((edge.ROW, 1),)
     if args.long:
         directory = directory.parent / "prefill_34816"
         cases = ((0, 4096), (4096, 2048), (32768, 2048))
@@ -247,9 +258,27 @@ def main():
                     repeats=args.repeats,
                     fixed=args.fixed,
                     dynamic=args.dynamic,
+                    last_position=args.edge,
                     poly_exp=args.poly_exp,
                 )
                 result = check(mesh, ckpt, g, visit, start, valid, grouped=args.grouped and not args.compare, **opts)
+                if args.edge:
+                    from .probe import check as decode_check
+
+                    for n in (1, 16):
+                        _, decoded = decode_check(
+                            mesh,
+                            ckpt,
+                            directory,
+                            visit,
+                            [edge.ROW] * n,
+                            True,
+                            fixed=True,
+                            poly_exp=args.poly_exp,
+                            last_position=True,
+                        )
+                        torch.testing.assert_close(decoded, result[:1].expand_as(decoded), rtol=0, atol=0)
+                        print("identical last-position attention", visit, n, edge.POSITION, flush=True)
                 if args.compare:
                     grouped = check(mesh, ckpt, g, visit, start, valid, grouped=True, **opts)
                     torch.testing.assert_close(grouped, result, atol=0, rtol=0)

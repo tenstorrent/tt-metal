@@ -14,6 +14,7 @@ from ...reference.weights import Checkpoint
 from ..layer import buffer, kernel, workers
 from ..platform_probe import traced_us
 from ..rectangles import cover
+from . import edge
 from .buffers import attention_buffers
 from .packing import coefficients, history, injected_projections, paged_kv, relative_bank
 
@@ -123,6 +124,7 @@ def check(
     teams=False,
     pipeline=False,
     dual=False,
+    last_position=False,
 ):
     g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, map_location="cpu")
     w = checkpoint.layer(g["layer"], experts=None)
@@ -162,14 +164,29 @@ def check(
             ttnn.from_torch(values.contiguous(), dtype=dtype, layout=layout, mesh_mapper=mapper), mesh
         )
 
+    if last_position:
+        assert not synthetic and not contiguous and tokens == [edge.ROW] * batch
+        g = edge.reference(g, w, full)
+        positions[0, :batch] = edge.POSITION
+        print("physical row", edge.ROW, "at", edge.POSITION, flush=True)
     projection_rows = [tokens[0]] * 16 if repeated else padded
-    x = upload([injected_projections(g, w, r, projection_rows) for r in range(4)], ttnn.float32, ttnn.TILE_LAYOUT)
+
+    def projection(rank):
+        if last_position:
+            # Use the same one-row CPU GEMV as the wide probe. Batch-dependent
+            # BLAS rounding must not contaminate comparisons between workers.
+            tile = injected_projections(g, w, rank, [edge.ROW])
+            tile[:, :batch] = tile[:, :1].clone().expand(-1, batch, -1)
+            return tile
+        return injected_projections(g, w, rank, projection_rows)
+
+    x = upload([projection(r) for r in range(4)], ttnn.float32, ttnn.TILE_LAYOUT)
     coeff = upload([coefficients(w, r) for r in range(4)])
     prefix = tokens[:1] if contiguous else padded
     rings = [history(g, r, prefix, pages, n_pages) for r in range(4)]
     raw = upload(rings)
     pos = upload(positions, ttnn.int32)
-    table = upload(pages, ttnn.int32)
+    table = upload(edge.page_table(pages) if last_position else pages, ttnn.int32)
     kv = upload([paged_kv(g, r, prefix, pages, n_pages) for r in range(4)], layout=ttnn.TILE_LAYOUT)
     profiles = upload(relative_bank(w["attn.rel_logits_proj.proj"]), layout=ttnn.TILE_LAYOUT)
     gated = upload(torch.zeros(72 * 24, 32, 32, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
