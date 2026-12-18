@@ -42,7 +42,11 @@ def main():
     ap.add_argument("--t2", type=int, default=96)
     ap.add_argument("--decode", type=int, default=32)
     ap.add_argument("--time", default="")
+    ap.add_argument("--recurrence", default=None, help="op | chunked (default: prefill.RECURRENCE)")
     a = ap.parse_args()
+    if a.recurrence:
+        gp.RECURRENCE = a.recurrence
+    print(f"[gdp-prefill] recurrence {gp.RECURRENCE}", flush=True)
     sys.path.insert(0, REFDIR)
     import model as ref
 
@@ -129,7 +133,8 @@ def main():
             S_host.append(S)
         variants = {"horner": dict(wy_inverse=ttnn.ChunkGdnWyInverse.HORNER),
                     "phased": dict(program_config=ttnn.ChunkGdnPhasedProgramConfig()),
-                    "fused-noexact": dict(exact_state=False)}
+                    "fused-noexact": dict(exact_state=False),
+                    "op": dict(recurrence="op"), "chunked": dict(recurrence="chunked")}
         for name, kw in variants.items():
             try:
                 gp.gdp_prefill(pw, ht, state, slot, 0, n_valid=T1, gdr_kwargs=kw)

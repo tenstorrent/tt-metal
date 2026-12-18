@@ -100,6 +100,18 @@ def _rowmask(mesh, T, n_valid):
 
 
 KX_ROW_MAJOR_FROM = 4096  # T from which k's step expansion goes through ROW_MAJOR
+# "chunked": the dedicated chunked kernel (chunked.py; token layout, no step expansion); "op": the in-tree
+# chunk_gated_delta_rule on the 3T expanded steps
+RECURRENCE = "op"
+_CHUNKED = {}
+
+
+def _chunked(mesh):
+    if id(mesh) not in _CHUNKED:
+        from .chunked import ChunkedGdr
+
+        _CHUNKED[id(mesh)] = ChunkedGdr(mesh)
+    return _CHUNKED[id(mesh)]
 
 
 def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: int, n_valid: int | None = None,
@@ -144,6 +156,11 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
         m = _rowmask(mesh, T, n_valid)
         g = ttnn.multiply(g, m)
         beta = ttnn.multiply(beta, m)
+    gdr_kwargs = dict(gdr_kwargs or {})
+    if gdr_kwargs.pop("recurrence", RECURRENCE) == "chunked":
+        mark("gates")
+        o = _chunked(mesh)(q, k, v, g, beta, state, slot, start_pos, timer=mark)
+        return _finish(w, proj, o, new_hist, state, slot, T, mark)
     g = ttnn.reshape(ttnn.slice(g, (0, 0, 0, 0), (1, 1, T, 18)), (1, 3 * T, H6))
     beta = ttnn.reshape(ttnn.slice(beta, (0, 0, 0, 8), (1, 1, T, 26)), (1, 3 * T, H6))
     mark("gates")
@@ -165,7 +182,7 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
         s0 = ttnn.slice(state.rec, (slot, 0, 0, 0), (slot + 1, H6, K, V))
     o, s1 = ttnn.transformer.chunk_gated_delta_rule(
         qx, kx, vx, g, beta, scale=K**-0.5, initial_state=s0, output_final_state=True, chunk_size=32,
-        num_key_heads=H6, **{"exact_state": True, **(gdr_kwargs or {})},
+        num_key_heads=H6, **{"exact_state": True, **gdr_kwargs},
     )
     mark("recurrence")
     # o [1, 3T, 6, 64] fp32 ROW_MAJOR -> the q steps
@@ -173,6 +190,11 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
     o = ttnn.slice(o, (0, 0, 2 * H6 * V), (1, T, 3 * H6 * V))
     o = ttnn.to_layout(ttnn.reshape(o, (1, 1, T, H6 * V)), ttnn.TILE_LAYOUT)
     mark("o-select")
+    return _finish(w, proj, o, new_hist, state, slot, T, mark, s1)
+
+
+def _finish(w, proj, o, new_hist, state, slot, T, mark, s1=None):
+    """o [1, 1, T, 384] fp32 TILE -> o * silu(z) -> group RMSNorm * o_norm -> wo; state hand-off."""
     z = ttnn.slice(proj, (0, 0, 0, gd.Z_COL0), (1, 1, T, gd.GATE_COL0))
     p = ttnn.multiply(o, ttnn.silu(ttnn.typecast(z, ttnn.float32)))
     ss = ttnn.matmul(ttnn.multiply(p, p), w.gsum, compute_kernel_config=_cfg())  # group sums of p^2
@@ -184,6 +206,7 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
     mark("wo")
     # state hand-off (in place, decode layouts)
     ttnn.experimental.slice_write(new_hist, state.conv, (slot, 0, 0), (slot + 1, 3, gd.QKV_W), (1, 1, 1))
-    ttnn.experimental.slice_write(s1, state.rec, (slot, 0, 0, 0), (slot + 1, H6, K, V), (1, 1, 1, 1))
+    if s1 is not None:  # (the chunked kernel writes the final state in place itself)
+        ttnn.experimental.slice_write(s1, state.rec, (slot, 0, 0, 0), (slot + 1, H6, K, V), (1, 1, 1, 1))
     mark("handoff")
     return y
