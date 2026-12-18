@@ -344,8 +344,10 @@ e.g. <cite>unix:/tmp/inspector_socket</cite>.</p>
 </h2>
 <p>To add new RPC functionality, review the <code class="docutils literal notranslate"><span class="pre">Inspector</span></code> interface in the <code class="docutils literal notranslate"><span class="pre">tt_metal/impl/debug/inspector/rpc.capnp</span></code> file.
 Add your new method to this interface.
-This will generate a corresponding callback that you can attach by calling <code class="docutils literal notranslate"><span class="pre">Inspector::get_rpc_server().setYourNewMethodCallback(...)</span></code>.
-Next, implement your callback to handle the request and send a response to the client.</p>
+This will generate a corresponding callback setter, <code class="docutils literal notranslate"><span class="pre">setYourNewMethodCallback(...)</span></code>, on the RPC server.
+Each <code class="docutils literal notranslate"><span class="pre">MetalContext</span></code> that runs on hardware owns an inspector session (<code class="docutils literal notranslate"><span class="pre">inspector::Data</span></code>), and the session owns the RPC server.
+Attach your callback in the session constructor in <code class="docutils literal notranslate"><span class="pre">tt_metal/impl/debug/inspector/data.cpp</span></code>, next to the existing ones,
+then implement it to handle the request and send a response to the client.</p>
 <section id="examples">
 <h3>Examples<a class="headerlink" href="#examples" title="Permalink to this heading"></a>
 </h3>
@@ -360,20 +362,22 @@ Next, implement your callback to handle the request and send a response to the c
 }
 </pre></div>
 </div>
-<p>Example changes in your Metal host runtime code:</p>
+<p>Example changes in <code class="docutils literal notranslate"><span class="pre">tt_metal/impl/debug/inspector/data.cpp</span></code>:</p>
 <div class="highlight-cpp notranslate">
-<div class="highlight"><pre><span></span><span class="cp">#include</span><span class="w"> </span><span class="cpf">"tt_metal/impl/debug/inspector/inspector.hpp"</span>
-<span class="cp">#include</span><span class="w"> </span><span class="cpf">"impl/debug/inspector/rpc_server_generated.hpp"</span>
-
-<span class="c1">// In your initialization code</span>
-<span class="n">Inspector</span><span class="o">::</span><span class="n">get_rpc_server</span><span class="p">().</span><span class="n">setGetHelloWorldCallback</span><span class="p">(</span>
-<span class="w">    </span><span class="p">[](</span><span class="k">auto</span><span class="w"> </span><span class="n">result</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
-<span class="w">        </span><span class="n">result</span><span class="p">.</span><span class="n">setMessage</span><span class="p">(</span><span class="s">"Hello, World!"</span><span class="p">);</span>
-<span class="w">    </span><span class="p">});</span>
-<span class="n">Inspector</span><span class="o">::</span><span class="n">get_rpc_server</span><span class="p">().</span><span class="n">setSumTwoNumbersCallback</span><span class="p">(</span>
-<span class="w">    </span><span class="p">[](</span><span class="k">auto</span><span class="w"> </span><span class="n">params</span><span class="p">,</span><span class="w"> </span><span class="k">auto</span><span class="w"> </span><span class="n">result</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
-<span class="w">        </span><span class="n">result</span><span class="p">.</span><span class="n">setResult</span><span class="p">(</span><span class="n">params</span><span class="p">.</span><span class="n">getA</span><span class="p">()</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">params</span><span class="p">.</span><span class="n">getB</span><span class="p">());</span>
-<span class="w">    </span><span class="p">});</span>
+<div class="highlight"><pre><span></span><span class="n">Data</span><span class="o">::</span><span class="n">Data</span><span class="p">(</span><span class="n">MetalContext</span><span class="o">&amp;</span><span class="w"> </span><span class="n">context</span><span class="p">,</span><span class="w"> </span><span class="n">std</span><span class="o">::</span><span class="n">optional</span><span class="o">&lt;</span><span class="kt">int</span><span class="o">&gt;</span><span class="w"> </span><span class="n">rank</span><span class="p">,</span><span class="w"> </span><span class="kt">uint64_t</span><span class="w"> </span><span class="n">fw_hash</span><span class="p">)</span><span class="w"> </span><span class="o">:</span><span class="w"> </span><span class="p">...</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="p">...</span>
+<span class="w">        </span><span class="c1">// Connect callbacks that we want to respond to</span>
+<span class="w">        </span><span class="p">...</span>
+<span class="w">        </span><span class="n">get_rpc_server</span><span class="p">().</span><span class="n">setGetHelloWorldCallback</span><span class="p">(</span>
+<span class="w">            </span><span class="p">[](</span><span class="k">auto</span><span class="w"> </span><span class="n">result</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">                </span><span class="n">result</span><span class="p">.</span><span class="n">setMessage</span><span class="p">(</span><span class="s">"Hello, World!"</span><span class="p">);</span>
+<span class="w">            </span><span class="p">});</span>
+<span class="w">        </span><span class="n">get_rpc_server</span><span class="p">().</span><span class="n">setSumTwoNumbersCallback</span><span class="p">(</span>
+<span class="w">            </span><span class="p">[](</span><span class="k">auto</span><span class="w"> </span><span class="n">params</span><span class="p">,</span><span class="w"> </span><span class="k">auto</span><span class="w"> </span><span class="n">result</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">                </span><span class="n">result</span><span class="p">.</span><span class="n">setResult</span><span class="p">(</span><span class="n">params</span><span class="p">.</span><span class="n">getA</span><span class="p">()</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">params</span><span class="p">.</span><span class="n">getB</span><span class="p">());</span>
+<span class="w">            </span><span class="p">});</span>
+<span class="w">    </span><span class="p">...</span>
+<span class="p">}</span>
 </pre></div>
 </div>
 </section>

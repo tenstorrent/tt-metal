@@ -328,7 +328,8 @@ parameter is recorded with <code class="docutils literal notranslate"><span clas
 </dt>
 <dd class="field-odd">
 <ul class="simple">
-<li><p><span class="tt-api-param-name"><strong>default</strong> (<em>ttnn.Tensor</em><em> | </em><em>float</em><em> | </em><em>int</em>)</span><span class="tt-api-param-desc">Value the op is called and recorded with.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>default</strong> (<em>ttnn.Tensor</em><em> | </em><em>float</em><em> | </em><em>int</em><em> | </em><em>list</em><em>[</em><em>ttnn.experimental.PrefetcherPipe</em><em>]</em>)</span><span class="tt-api-param-desc">Value the op is called and
+recorded with.</span></p></li>
 <li><p><span class="tt-api-param-name"><strong>name</strong> (<em>str</em>)</span><span class="tt-api-param-desc">Key for <code class="docutils literal notranslate"><span class="pre">ttnn.CommandList.update_args</span></code>. Ops passed the same name share one
 parameter.</span></p></li>
 </ul>

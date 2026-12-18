@@ -323,8 +323,9 @@
 Outputs are allocated but hold stale data until a built list replays. Host reads and writes, and other calls
 that are not device operations, such as global semaphore resets, still run immediately and are not recorded.
 Calls whose meaning depends on recorded work raise: <code class="docutils literal notranslate"><span class="pre">ttnn.record_event</span></code>, <code class="docutils literal notranslate"><span class="pre">ttnn.wait_for_event</span></code>,
-<code class="docutils literal notranslate"><span class="pre">CommandList.enqueue()</span></code>, <code class="docutils literal notranslate"><span class="pre">ttnn.experimental.queue_tensor_prefetcher_request</span></code> and
-<code class="docutils literal notranslate"><span class="pre">ttnn.experimental.queue_tensor_prefetcher_wait_for_signal</span></code>. Ops on other threads run normally.</p>
+<code class="docutils literal notranslate"><span class="pre">CommandList.enqueue()</span></code> and <code class="docutils literal notranslate"><span class="pre">ttnn.experimental.queue_tensor_prefetcher_wait_for_signal</span></code>.
+<code class="docutils literal notranslate"><span class="pre">ttnn.experimental.queue_tensor_prefetcher_request</span></code> is recorded, and every replay re-sends it. Ops on other
+threads run normally.</p>
 <p>Only Metal 2.0 (ProgramSpec) operations can be recorded; any other operation raises, naming the operation.
 No warm-up run is needed: recording compiles each workload and uploads its kernel binaries.</p>
 <p>Only one builder may exist per mesh device, and no trace can be captured while a builder or command list

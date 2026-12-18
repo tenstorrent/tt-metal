@@ -381,8 +381,13 @@
 </dt>
 <dd>
 <p>Changes the layout of the input tensor from TILE to ROW_MAJOR.</p>
-<p>The output has the input’s logical shape: the tile padding of a tensor whose last two dimensions are not
-multiples of 32 is left out.</p>
+<p>The output has the input’s logical shape. Tile padding, present when the last two dimensions are not
+multiples of 32, is handled as follows:</p>
+<ul class="simple">
+<li><p>Interleaved input: the padding is removed.</p></li>
+<li><p>Sharded input: the padding is kept, so the output’s shards must cover the padded shape. To remove it,
+use <code class="docutils literal notranslate"><span class="pre">ttnn.untilize_with_unpadding</span></code>.</p></li>
+</ul>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span>
 </dt>

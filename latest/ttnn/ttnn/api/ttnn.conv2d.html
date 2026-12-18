@@ -342,209 +342,170 @@
 </h1>
 <span class="target" id="id1"></span><dl class="py function">
 <dt class="sig sig-object py" id="ttnn.conv2d">
-<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">conv2d</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">weight_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">device</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.MeshDevice</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">in_channels</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">out_channels</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">batch_size</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">input_height</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">input_width</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">kernel_size</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">int</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">int</span><span class="p"><span class="pre">]</span></span></span></em>, <em class="sig-param"><span class="n"><span class="pre">stride</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">int</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">int</span><span class="p"><span class="pre">]</span></span></span></em>, <em class="sig-param"><span class="n"><span class="pre">padding</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">tuple[int,</span> <span class="pre">int]</span> <span class="pre">or</span> <span class="pre">tuple[int,</span> <span class="pre">int,</span> <span class="pre">int,</span> <span class="pre">int]</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dilation</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">int</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">int</span><span class="p"><span class="pre">]</span></span></span></em>, <em class="sig-param"><span class="n"><span class="pre">groups</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dtype</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.DataType</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">bias_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">conv_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference internal" href="ttnn.Conv2dConfig.html#ttnn.Conv2dConfig" title="ttnn.Conv2dConfig"><span class="pre">ttnn.Conv2dConfig</span></a><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">compute_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.DeviceComputeKernelConfig</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">memory_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.MemoryConfig</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">slice_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Conv2dSliceConfig</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">return_output_dim</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">return_weights_and_bias</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">The</span> <span class="pre">output</span> <span class="pre">tensor,</span> <span class="pre">output</span> <span class="pre">height</span> <span class="pre">and</span> <span class="pre">width,</span> <span class="pre">and</span> <span class="pre">the</span> <span class="pre">preprocessed</span> <span class="pre">weights</span> <span class="pre">and</span> <span class="pre">bias.</span></span></span><a class="headerlink" href="#ttnn.conv2d" title="Permalink to this definition"></a>
+<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">conv2d</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">input_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">weight_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">device</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.MeshDevice</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">in_channels</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">out_channels</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">batch_size</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">input_height</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">input_width</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">kernel_size</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">int</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">int</span><span class="p"><span class="pre">]</span></span></span></em>, <em class="sig-param"><span class="n"><span class="pre">stride</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">int</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">int</span><span class="p"><span class="pre">]</span></span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">(1,</span> <span class="pre">1)</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">padding</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">tuple[int,</span> <span class="pre">int]</span> <span class="pre">or</span> <span class="pre">tuple[int,</span> <span class="pre">int,</span> <span class="pre">int,</span> <span class="pre">int]</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">(0,</span> <span class="pre">0)</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dilation</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">int</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">int</span><span class="p"><span class="pre">]</span></span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">(1,</span> <span class="pre">1)</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">groups</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">1</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dtype</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.DataType</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">bias_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">conv_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference internal" href="ttnn.Conv2dConfig.html#ttnn.Conv2dConfig" title="ttnn.Conv2dConfig"><span class="pre">ttnn.Conv2dConfig</span></a></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">compute_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.DeviceComputeKernelConfig</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">memory_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.MemoryConfig</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">slice_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Conv2dSliceConfig</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">return_output_dim</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">return_weights_and_bias</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">ttnn.Tensor</span> <span class="pre">or</span> <span class="pre">tuple</span></span></span><a class="headerlink" href="#ttnn.conv2d" title="Permalink to this definition"></a>
 </dt>
 <dd>
-<p>Applies a 2D convolution over an input signal composed of several input planes.</p>
-<p>Performs a 2D convolution between the input tensor and weight tensor. A 2D kernel (weights tensor) traverses the image (4D input tensor) and a dot product is computed over the overlapping region. For more information, refer to <a class="reference external" href="https://github.com/tenstorrent/tt-metal/blob/main/tech_reports/CNNs/ttcnn.md">CNNs on Tenstorrent Architectures</a> tech report.</p>
+<p>Applies a 2D convolution over an input made of several input planes, with the input in [N, H, W, C] order. For
+more information, see the <a class="reference external" href="https://github.com/tenstorrent/tt-metal/blob/main/tech_reports/CNNs/ttcnn.md">CNNs on Tenstorrent Architectures</a> tech report.</p>
+<p>With <cite>slice_config</cite> <code class="docutils literal notranslate"><span class="pre">ttnn.Conv2dL1FullSliceConfig</span></code>, or with no <cite>slice_config</cite> and an input in L1, the
+convolution runs in L1. With a DRAM slice config, or with no <cite>slice_config</cite> and an input on the host or in DRAM,
+it slices the input and the output through DRAM; a DRAM slice config needs an input on the host or in DRAM. A
+1x1 convolution with stride 1, no padding and dilation 1 runs as a matmul instead, whatever the slice config,
+unless <cite>conv_config.shard_layout</cite> is WIDTH_SHARDED.</p>
 <dl class="field-list simple">
-<dt class="field-odd">Parameters<span class="colon">:</span>
+<dt class="field-odd">Keyword Arguments<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
 <ul class="simple">
-<li><p><span class="tt-api-param-name"><strong>input_tensor</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">The input tensor in [N, H, W, C] format. The tensor can be on either the host or the device.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>weight_tensor</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">The convolution weights, typically in [out_channels, in_channels // groups, kernel_height, kernel_width] format.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>device</strong> (<em>ttnn.MeshDevice</em>)</span><span class="tt-api-param-desc">This is a Tenstorrent-specific parameter. The device which will run the operation.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>in_channels</strong> (<em>int</em>)</span><span class="tt-api-param-desc">Number of channels in the input tensor.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>out_channels</strong> (<em>int</em>)</span><span class="tt-api-param-desc">Number of channels produced by the convolution.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>batch_size</strong> (<em>int</em>)</span><span class="tt-api-param-desc">The batch size of the input tensor.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>input_height</strong> (<em>int</em>)</span><span class="tt-api-param-desc">This is a Tenstorrent-specific parameter. The height of the input tensor.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>input_width</strong> (<em>int</em>)</span><span class="tt-api-param-desc">This is a Tenstorrent-specific parameter. The width of the input tensor.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>kernel_size</strong> (<em>tuple</em><em>[</em><em>int</em><em>, </em><em>int</em><em>]</em>)</span><span class="tt-api-param-desc">The size of the convolving kernel.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>stride</strong> (<em>tuple</em><em>[</em><em>int</em><em>, </em><em>int</em><em>]</em>)</span><span class="tt-api-param-desc">The stride of the convolution. Default: (1, 1).</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>padding</strong> (<em>tuple</em><em>[</em><em>int</em><em>, </em><em>int</em><em>] or </em><em>tuple</em><em>[</em><em>int</em><em>, </em><em>int</em><em>, </em><em>int</em><em>, </em><em>int</em><em>]</em>)</span><span class="tt-api-param-desc">Zero-padding added to both sides of the input. Default: (0, 0). [pad_height, pad_width] or [pad_top, pad_bottom, pad_left, pad_right].</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>dilation</strong> (<em>tuple</em><em>[</em><em>int</em><em>, </em><em>int</em><em>]</em>)</span><span class="tt-api-param-desc">The spacing between kernel elements. Default: (1, 1).</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>groups</strong> (<em>int</em>)</span><span class="tt-api-param-desc">Number of blocked connections from input channels to output channels. Default: 1.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>input_tensor</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the input, in [N, H, W, C] or [1, 1, N * H * W, C] format, on the host or on the device.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>weight_tensor</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the weights, in [out_channels, in_channels // groups, kernel_height, kernel_width] format on the host in ROW_MAJOR layout; or weights already prepared on the device by <code class="docutils literal notranslate"><span class="pre">ttnn.prepare_conv_weights</span></code>, or returned by an earlier call with <cite>return_weights_and_bias</cite>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>device</strong> (<em>ttnn.MeshDevice</em>)</span><span class="tt-api-param-desc">the device that runs the convolution.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>in_channels</strong> (<em>int</em>)</span><span class="tt-api-param-desc">the number of input channels.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>out_channels</strong> (<em>int</em>)</span><span class="tt-api-param-desc">the number of output channels.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>batch_size</strong> (<em>int</em>)</span><span class="tt-api-param-desc">the batch size N.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>input_height</strong> (<em>int</em>)</span><span class="tt-api-param-desc">the input height H.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>input_width</strong> (<em>int</em>)</span><span class="tt-api-param-desc">the input width W.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>kernel_size</strong> (<em>tuple</em><em>[</em><em>int</em><em>, </em><em>int</em><em>]</em>)</span><span class="tt-api-param-desc">the kernel height and width.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>stride</strong> (<em>tuple</em><em>[</em><em>int</em><em>, </em><em>int</em><em>]</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the stride along the height and width. Defaults to <cite>(1, 1)</cite>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>padding</strong> (<em>tuple</em><em>[</em><em>int</em><em>, </em><em>int</em><em>] or </em><em>tuple</em><em>[</em><em>int</em><em>, </em><em>int</em><em>, </em><em>int</em><em>, </em><em>int</em><em>]</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">[pad_height, pad_width], added on both sides, or [pad_top, pad_bottom, pad_left, pad_right]. Defaults to <cite>(0, 0)</cite>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>dilation</strong> (<em>tuple</em><em>[</em><em>int</em><em>, </em><em>int</em><em>]</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the spacing between kernel elements along the height and width. Defaults to <cite>(1, 1)</cite>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>groups</strong> (<em>int</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the number of groups the input and output channels are split into. Defaults to <cite>1</cite>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>dtype</strong> (<em>ttnn.DataType</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the data type of the output. Defaults to <cite>None</cite>, which uses the input’s data type.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>bias_tensor</strong> (<em>ttnn.Tensor</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the bias, in [1, 1, 1, out_channels] format on the host in ROW_MAJOR layout, or a bias already prepared on the device by <code class="docutils literal notranslate"><span class="pre">ttnn.prepare_conv_bias</span></code>. Defaults to <cite>None</cite>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>conv_config</strong> (<a class="reference internal" href="ttnn.Conv2dConfig.html#ttnn.Conv2dConfig" title="ttnn.Conv2dConfig"><em>ttnn.Conv2dConfig</em></a><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the sharding, blocking, weights data type and output layout of the convolution. Defaults to <cite>None</cite>, which uses <code class="docutils literal notranslate"><span class="pre">ttnn.Conv2dConfig()</span></code>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>compute_config</strong> (<em>ttnn.DeviceComputeKernelConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the compute kernel configuration. Defaults to <cite>None</cite>, which picks one from the device and the input and weights data types.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the memory configuration of the output when the convolution runs in L1 or as a matmul. Defaults to <cite>None</cite>, which keeps the output where the convolution puts it.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>slice_config</strong> (<a class="reference internal" href="ttnn.Conv2dSliceConfig.html#ttnn.Conv2dSliceConfig" title="ttnn.Conv2dSliceConfig"><em>ttnn.Conv2dSliceConfig</em></a><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">where the convolution runs: <code class="docutils literal notranslate"><span class="pre">ttnn.Conv2dL1FullSliceConfig</span></code> runs it in L1, and <code class="docutils literal notranslate"><span class="pre">ttnn.Conv2dSliceConfig(slice_type=ttnn.Conv2dDRAMSliceHeight,</span> <span class="pre">num_slices=n)</span></code> or <code class="docutils literal notranslate"><span class="pre">ttnn.Conv2dDRAMSliceWidth</span></code> slices it through DRAM in <cite>n</cite> slices, with 0 choosing the count. Defaults to <cite>None</cite>, which runs in L1 for an input in L1, and otherwise slices through DRAM with an automatically chosen slice type and count.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>return_output_dim</strong> (<em>bool</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">whether to also return the output height and width. Defaults to <cite>False</cite>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>return_weights_and_bias</strong> (<em>bool</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">whether to also return the weights and bias as prepared on the device, to pass to later calls with the same arguments. Defaults to <cite>False</cite>.</span></p></li>
 </ul>
 </dd>
-<dt class="field-even">Keyword Arguments<span class="colon">:</span>
+<dt class="field-even">Returns<span class="colon">:</span>
 </dt>
 <dd class="field-even">
-<ul class="simple">
-<li><p><span class="tt-api-param-name"><strong>dtype</strong> (<em>ttnn.DataType</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">The data type of the output tensor. If not provided, it is inferred from the input tensor.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>bias_tensor</strong> (<em>ttnn.Tensor</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">The bias tensor to be added. Default: None.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>conv_config</strong> (<a class="reference internal" href="ttnn.Conv2dConfig.html#ttnn.Conv2dConfig" title="ttnn.Conv2dConfig"><em>ttnn.Conv2dConfig</em></a><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Configuration for convolution. Default: None.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>compute_config</strong> (<em>ttnn.DeviceComputeKernelConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Configuration for compute kernel. Default: None</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Output Tensor’s Memory Configuration. Default: None.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>slice_config</strong> (<a class="reference internal" href="ttnn.Conv2dSliceConfig.html#ttnn.Conv2dSliceConfig" title="ttnn.Conv2dSliceConfig"><em>ttnn.Conv2dSliceConfig</em></a><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Configuration for slicing input &amp; output tensors in DRAM. If set to None and input is in DRAM, DRAM slicing is automatically enabled. Default: None.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>return_output_dim</strong> (<em>bool</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">If true, the op also returns the height and width of the output tensor in [N, H, W, C] format. Default: False</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>return_weights_and_bias</strong> (<em>bool</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">If true, the op also returns the preprocessed weight and bias on device. Default: False</span></p></li>
-</ul>
-</dd>
-<dt class="field-odd">Returns<span class="colon">:</span>
-</dt>
-<dd class="field-odd">
 <p></p>
-<p>The output tensor, output height and width, and the preprocessed weights and bias.</p>
+<p><em>ttnn.Tensor or tuple</em> – the output tensor, in [1, 1, N * output_height * output_width, out_channels] format, followed by the output height and width with <cite>return_output_dim</cite>, and by the prepared weights and bias with <cite>return_weights_and_bias</cite>:</p>
 <ul class="simple">
-<li><p>ttnn.Tensor: Default. The output tensor, when return_output_dim = False and return_weights_and_bias = False</p></li>
-<li><p>tuple[ttnn.Tensor, tuple[int, int]]: The output tensor, and its height and width, if return_output_dim = True</p></li>
-<li><p>tuple[ttnn.Tensor, tuple[ttnn.Tensor, ttnn.Tensor]]: The output tensor, and its height and width, if return_weights_and_bias = True</p></li>
-<li><p>tuple[ttnn.Tensor, tuple[int, int], tuple[ttnn.Tensor, ttnn.Tensor]]: The output tensor, and its height and width, if return_output_dim = True and return_weights_and_bias = True</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ttnn.Tensor</span></code>: neither option.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">tuple[ttnn.Tensor,</span> <span class="pre">tuple[int,</span> <span class="pre">int]]</span></code>: <cite>return_output_dim</cite> only.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">tuple[ttnn.Tensor,</span> <span class="pre">tuple[ttnn.Tensor,</span> <span class="pre">ttnn.Tensor</span> <span class="pre">|</span> <span class="pre">None]]</span></code>: <cite>return_weights_and_bias</cite> only. The bias is <code class="docutils literal notranslate"><span class="pre">None</span></code> without <cite>bias_tensor</cite>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">tuple[ttnn.Tensor,</span> <span class="pre">tuple[int,</span> <span class="pre">int],</span> <span class="pre">tuple[ttnn.Tensor,</span> <span class="pre">ttnn.Tensor</span> <span class="pre">|</span> <span class="pre">None]]</span></code>: both options.</p></li>
 </ul>
 
 </dd>
 </dl>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>The <cite>input_tensor</cite> supports the following data type and layout:</p>
-<table class="docutils align-default" id="id2">
-<caption>
-<span class="caption-text">input_tensor</span><a class="headerlink" href="#id2" title="Permalink to this table"></a>
-</caption>
+<p>Supported input dtypes and layouts:</p>
+<table class="docutils align-default">
 <thead>
 <tr class="row-odd">
-<th class="head"><p>dtype</p></th>
-<th class="head"><p>layout</p></th>
+<th class="head"><p>Dtypes</p></th>
+<th class="head"><p>Layouts</p></th>
 </tr>
 </thead>
 <tbody>
 <tr class="row-even">
-<td><p>FLOAT32</p></td>
+<td><p>BFLOAT16, FLOAT32</p></td>
 <td><p>ROW_MAJOR, TILE</p></td>
 </tr>
 <tr class="row-odd">
-<td><p>BFLOAT16</p></td>
-<td><p>ROW_MAJOR, TILE</p></td>
-</tr>
-<tr class="row-even">
 <td><p>BFLOAT8_B</p></td>
 <td><p>TILE</p></td>
 </tr>
 </tbody>
 </table>
-<p>The <cite>output_tensor</cite> supports the following data type and layout:</p>
-<table class="docutils align-default" id="id3">
-<caption>
-<span class="caption-text">output_tensor</span><a class="headerlink" href="#id3" title="Permalink to this table"></a>
-</caption>
+<p>Supported output dtypes and layouts:</p>
+<table class="docutils align-default">
 <thead>
 <tr class="row-odd">
-<th class="head"><p>dtype</p></th>
-<th class="head"><p>layout</p></th>
+<th class="head"><p>Dtypes</p></th>
+<th class="head"><p>Layouts</p></th>
 </tr>
 </thead>
 <tbody>
 <tr class="row-even">
-<td><p>FLOAT32</p></td>
+<td><p>BFLOAT16, FLOAT32</p></td>
 <td><p>ROW_MAJOR, TILE</p></td>
 </tr>
 <tr class="row-odd">
-<td><p>BFLOAT16</p></td>
-<td><p>ROW_MAJOR, TILE</p></td>
-</tr>
-<tr class="row-even">
 <td><p>BFLOAT8_B</p></td>
 <td><p>TILE</p></td>
 </tr>
 </tbody>
 </table>
-<p>The <cite>weights_tensor</cite> on the host, supports the following data type and layout:</p>
-<table class="docutils align-default" id="id4">
-<caption>
-<span class="caption-text">weights_tensor (host)</span><a class="headerlink" href="#id4" title="Permalink to this table"></a>
-</caption>
+<p>The output layout is <cite>conv_config.output_layout</cite>, TILE by default. A ROW_MAJOR output needs the convolution
+not to run as a matmul, and to run in L1 or in two or more DRAM slices.</p>
+<p>Supported weight dtypes and layouts, on the host:</p>
+<table class="docutils align-default">
 <thead>
 <tr class="row-odd">
-<th class="head"><p>dtype</p></th>
-<th class="head"><p>layout</p></th>
+<th class="head"><p>Dtypes</p></th>
+<th class="head"><p>Layouts</p></th>
 </tr>
 </thead>
 <tbody>
 <tr class="row-even">
-<td><p>FLOAT32</p></td>
-<td><p>ROW_MAJOR</p></td>
-</tr>
-<tr class="row-odd">
-<td><p>BFLOAT16</p></td>
+<td><p>BFLOAT16, FLOAT32</p></td>
 <td><p>ROW_MAJOR</p></td>
 </tr>
 </tbody>
 </table>
-<p>The <cite>weights_tensor</cite> prepared on device, supports the following data type and layout:</p>
-<table class="docutils align-default" id="id5">
-<caption>
-<span class="caption-text">weights_tensor (prepared on device)</span><a class="headerlink" href="#id5" title="Permalink to this table"></a>
-</caption>
+<p>Supported prepared weight dtypes and layouts, in <cite>conv_config.weights_dtype</cite>:</p>
+<table class="docutils align-default">
 <thead>
 <tr class="row-odd">
-<th class="head"><p>dtype</p></th>
-<th class="head"><p>layout</p></th>
+<th class="head"><p>Dtypes</p></th>
+<th class="head"><p>Layouts</p></th>
 </tr>
 </thead>
 <tbody>
 <tr class="row-even">
-<td><p>FLOAT32</p></td>
-<td><p>TILE</p></td>
-</tr>
-<tr class="row-odd">
-<td><p>BFLOAT16</p></td>
-<td><p>TILE</p></td>
-</tr>
-<tr class="row-even">
-<td><p>BFLOAT8_B</p></td>
+<td><p>BFLOAT16, FLOAT32, BFLOAT8_B</p></td>
 <td><p>TILE</p></td>
 </tr>
 </tbody>
 </table>
-<p>The <cite>bias_tensor</cite> on the host, supports the following data type and layout:</p>
-<table class="docutils align-default" id="id6">
-<caption>
-<span class="caption-text">bias_tensor (host)</span><a class="headerlink" href="#id6" title="Permalink to this table"></a>
-</caption>
-<thead>
-<tr class="row-odd">
-<th class="head"><p>dtype</p></th>
-<th class="head"><p>layout</p></th>
-</tr>
-</thead>
-<tbody>
-<tr class="row-even">
-<td><p>FLOAT32</p></td>
-<td><p>ROW_MAJOR</p></td>
-</tr>
-<tr class="row-odd">
-<td><p>BFLOAT16</p></td>
-<td><p>ROW_MAJOR</p></td>
-</tr>
-</tbody>
-</table>
-<p>The <cite>bias_tensor</cite> prepared on device, supports the following data type and layout:</p>
-<table class="docutils align-default" id="id7">
-<caption>
-<span class="caption-text">bias_tensor (prepared on device)</span><a class="headerlink" href="#id7" title="Permalink to this table"></a>
-</caption>
-<thead>
-<tr class="row-odd">
-<th class="head"><p>dtype</p></th>
-<th class="head"><p>layout</p></th>
-</tr>
-</thead>
-<tbody>
-<tr class="row-even">
-<td><p>FLOAT32</p></td>
-<td><p>TILE</p></td>
-</tr>
-<tr class="row-odd">
-<td><p>BFLOAT16</p></td>
-<td><p>TILE</p></td>
-</tr>
-<tr class="row-even">
-<td><p>BFLOAT8_B</p></td>
-<td><p>TILE</p></td>
-</tr>
-</tbody>
-</table>
+<p>Without <cite>conv_config.weights_dtype</cite>, the weights keep the data type of <cite>weight_tensor</cite>. A host bias takes
+the same dtypes as the host weights and is prepared in the weights’ data type.</p>
+</div>
+<dl class="simple">
+<dt>Memory Support:</dt>
+<dd>
+<ul class="simple">
+<li><p>Interleaved: DRAM and L1</p></li>
+<li><p>Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1</p></li>
+<li><p>Output: L1 sharded when the convolution runs in L1, DRAM interleaved otherwise; <cite>memory_config</cite> sets it when the convolution runs in L1 or as a matmul</p></li>
+</ul>
+</dd>
+</dl>
+<div class="admonition-example admonition">
+<p class="admonition-title">Example</p>
+<div class="highlight-python notranslate">
+<div class="highlight"><pre><span></span><span class="c1"># An [N, H, W, C] input and [out_channels, in_channels, kernel_height, kernel_width] weights</span>
+<span class="n">batch_size</span><span class="p">,</span> <span class="n">in_channels</span><span class="p">,</span> <span class="n">out_channels</span><span class="p">,</span> <span class="n">input_height</span><span class="p">,</span> <span class="n">input_width</span> <span class="o">=</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">32</span><span class="p">,</span> <span class="mi">64</span><span class="p">,</span> <span class="mi">16</span><span class="p">,</span> <span class="mi">16</span>
+<span class="n">input_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">from_torch</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">input_height</span><span class="p">,</span> <span class="n">input_width</span><span class="p">,</span> <span class="n">in_channels</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
+<span class="n">weight_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">from_torch</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="n">out_channels</span><span class="p">,</span> <span class="n">in_channels</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="mi">3</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
+<span class="n">bias_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">from_torch</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="n">out_channels</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
+
+<span class="n">output</span><span class="p">,</span> <span class="p">(</span><span class="n">output_height</span><span class="p">,</span> <span class="n">output_width</span><span class="p">)</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">conv2d</span><span class="p">(</span>
+    <span class="n">input_tensor</span><span class="o">=</span><span class="n">input_tensor</span><span class="p">,</span>
+    <span class="n">weight_tensor</span><span class="o">=</span><span class="n">weight_tensor</span><span class="p">,</span>
+    <span class="n">bias_tensor</span><span class="o">=</span><span class="n">bias_tensor</span><span class="p">,</span>
+    <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span>
+    <span class="n">in_channels</span><span class="o">=</span><span class="n">in_channels</span><span class="p">,</span>
+    <span class="n">out_channels</span><span class="o">=</span><span class="n">out_channels</span><span class="p">,</span>
+    <span class="n">batch_size</span><span class="o">=</span><span class="n">batch_size</span><span class="p">,</span>
+    <span class="n">input_height</span><span class="o">=</span><span class="n">input_height</span><span class="p">,</span>
+    <span class="n">input_width</span><span class="o">=</span><span class="n">input_width</span><span class="p">,</span>
+    <span class="n">kernel_size</span><span class="o">=</span><span class="p">(</span><span class="mi">3</span><span class="p">,</span> <span class="mi">3</span><span class="p">),</span>
+    <span class="n">stride</span><span class="o">=</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">),</span>
+    <span class="n">padding</span><span class="o">=</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">),</span>
+    <span class="n">return_output_dim</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Output shape: </span><span class="si">{</span><span class="n">output</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">, output height and width: </span><span class="si">{</span><span class="n">output_height</span><span class="si">}</span><span class="s2">, </span><span class="si">{</span><span class="n">output_width</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+</pre></div>
+</div>
 </div>
 </dd>
 </dl>

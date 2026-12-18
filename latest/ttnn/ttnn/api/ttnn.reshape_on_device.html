@@ -396,12 +396,12 @@
 <dt class="field-even">Keyword Arguments<span class="colon">:</span>
 </dt>
 <dd class="field-even">
-<p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Memory configuration of the output. It must be interleaved. When <cite>X</cite> equals the last dimension of the input, it must be <cite>None</cite> or the input’s memory configuration. Defaults to <cite>None</cite>, which uses the input’s memory configuration.</span></p>
+<p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Memory configuration of the output. Defaults to <cite>None</cite>, which uses the input’s memory configuration. When <cite>X</cite> differs from the last dimension of the input, it must be interleaved.</span></p>
 </dd>
 <dt class="field-odd">Returns<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
-<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">the output tensor, of shape <code class="docutils literal notranslate"><span class="pre">[W,</span> <span class="pre">Z,</span> <span class="pre">Y,</span> <span class="pre">X]</span></code>, with the input’s dtype and layout. When <cite>X</cite> equals the last dimension of the input, the output is a view that shares the input’s device buffer.</span></p>
+<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">the output tensor, of shape <code class="docutils literal notranslate"><span class="pre">[W,</span> <span class="pre">Z,</span> <span class="pre">Y,</span> <span class="pre">X]</span></code>, with the input’s dtype and layout. When <cite>X</cite> equals the last dimension of the input, the output is a view that shares the input’s device buffer if <cite>memory_config</cite> is <cite>None</cite> or equal to the input’s memory configuration, and a copy using the provided <cite>memory_config</cite> otherwise.</span></p>
 </dd>
 </dl>
 <div class="admonition note">
@@ -437,6 +437,7 @@ dimension that is a multiple of 16 or 32 for <code class="docutils literal notra
 <dd>
 <ul class="simple">
 <li><p>Interleaved: DRAM and L1</p></li>
+<li><p>Sharded output: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1; HEIGHT_SHARDED and WIDTH_SHARDED in DRAM</p></li>
 </ul>
 </dd>
 </dl>

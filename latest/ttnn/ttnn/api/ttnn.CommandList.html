@@ -371,15 +371,19 @@ development; scans every live allocation. Defaults to <code class="docutils lite
 </dt>
 <dd>
 <p>Sets the values later replays use for TTNN command-list parameters.</p>
-<p>Raises before writing anything if a name is unknown, a value has the wrong kind (tensor or scalar),
-or a value cannot be encoded for its kernel argument. A replacement tensor must match the recorded
-tensor’s spec.</p>
+<p>Raises before writing anything if a name is unknown, a value has the wrong kind (tensor, scalar, or
+PrefetcherPipe list), or a value cannot be encoded for its kernel argument. A replacement tensor must
+match the recorded tensor’s spec. A replacement PrefetcherPipe list must be as long as the recorded
+one, and each pipe must have its recorded pipe’s geometry. The recorded Tensor prefetcher requests on
+the old pipes move with them. A call is rejected if it leaves a recorded sender on a pipe with no
+receiver in the list, or a receiver on a pipe with no sender, when it had one before the call. Senders
+and receivers do not have to keep the partner they were recorded with. Pipes are not retained.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
 <p><span class="tt-api-param-name"><strong>values</strong> (<em>dict</em>)</span><span class="tt-api-param-desc">New values keyed by <code class="docutils literal notranslate"><span class="pre">ttnn.CmdListParam</span></code> or its name. Each value is
-a <code class="docutils literal notranslate"><span class="pre">ttnn.Tensor</span></code>, <code class="docutils literal notranslate"><span class="pre">float</span></code>, or <code class="docutils literal notranslate"><span class="pre">int</span></code>.</span></p>
+a <code class="docutils literal notranslate"><span class="pre">ttnn.Tensor</span></code>, <code class="docutils literal notranslate"><span class="pre">float</span></code>, <code class="docutils literal notranslate"><span class="pre">int</span></code>, or list of <code class="docutils literal notranslate"><span class="pre">ttnn.experimental.PrefetcherPipe</span></code>.</span></p>
 </dd>
 <dt class="field-even">Keyword Arguments<span class="colon">:</span>
 </dt>

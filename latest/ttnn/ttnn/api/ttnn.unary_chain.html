@@ -466,7 +466,8 @@
 <dd class="field-odd">
 <ul class="simple">
 <li><p><span class="tt-api-param-name"><strong>input_tensor</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the input tensor.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>ops_chain</strong> (<em>list</em><em>[</em><em>ttnn.UnaryWithParam</em><em>]</em>)</span><span class="tt-api-param-desc">list of unary ops to be chained.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>ops_chain</strong> (<em>list</em><em>[</em><em>ttnn.UnaryWithParam</em><em>]</em>)</span><span class="tt-api-param-desc">list of unary ops to be chained. Integer parameters, given as
+<code class="docutils literal notranslate"><span class="pre">ttnn.UnaryWithParam(op,</span> <span class="pre">int)</span></code> or as an <code class="docutils literal notranslate"><span class="pre">(op,</span> <span class="pre">int)</span></code> tuple, reach INT32 and UINT32 kernels exactly.</span></p></li>
 </ul>
 </dd>
 <dt class="field-even">Keyword Arguments<span class="colon">:</span>
@@ -498,6 +499,10 @@
 <tr class="row-even">
 <td><p>BFLOAT16, BFLOAT8_B, FLOAT32</p></td>
 <td><p>TILE, ROW_MAJOR</p></td>
+</tr>
+<tr class="row-odd">
+<td><p>INT32, UINT32 (for ops in the chain that support them)</p></td>
+<td><p>TILE</p></td>
 </tr>
 </tbody>
 </table>
