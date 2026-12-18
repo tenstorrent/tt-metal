@@ -1,0 +1,7 @@
+# Filtered sampler parallelization
+
+At 16:48 UTC the serial filter spent 60.76/67.73 ms with one row per pack RISC, iterating over all 200,058 logits for each radix digit. Estimate 0.25 h for the first distributed implementation and test.
+
+Keep the existing gather of 704 logits per stripe so every chip sees all active vocabulary entries. The B1 kernel splits one row across 72 workers. At B16 each rank handles four rows, with 18 workers per row. The maximum per-worker stripe length falls from 200,064 to 2,816 (B1) or 11,136 (B16). Ideal arithmetic scaling from the serial measurement suggests 0.84 ms or 3.76 ms respectively, plus the gather and synchronization. Separate maximum and cutoff messages avoid transmitting any float reductions out of order. At most nine exchanges of 2,048 bytes per worker feed a leader that accumulates integer histograms and returns a shared threshold. At B1 full histogram traffic into one leader is at most 1.33 MB.
+
+First exchange the per-stripe maxima. Run four count passes if k is bounded, then compute relative masses once and run four mass passes for p below one. The leader picks one byte of the ordered FP32 key per pass. On the last pass it divides the remaining count or mass among stripes in increasing token order so exact ties retain the lowest IDs. Apply the same per-token random draw to the survivors. The final TP4 exchange and last-token write reuse the unfiltered path.

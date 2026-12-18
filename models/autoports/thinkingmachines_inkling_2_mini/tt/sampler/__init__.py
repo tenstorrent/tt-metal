@@ -17,6 +17,7 @@ from ..tail import LOCAL, VOCAB
 
 MAX_DEVICE_TOP_K = VOCAB
 EXCHANGE = Path(__file__).with_name("exchange.cpp")
+PARALLEL = Path(__file__).with_name("parallel.cpp")
 FINISH = Path(__file__).with_name("finish.cpp")
 
 
@@ -100,12 +101,16 @@ class Sampler:
         self.mode = mode
         return mode
 
-    def _exchange(self, logits, positions, row):
+    def _exchange(self, logits, positions, row, *, filtered=False):
         coords, cores = workers(72)
         raw = row is not None
         flags = [("RAW", "1")] if raw else []
         fabric = self.wide if raw else self.compact
         result = self.raw if raw else self.votes
+        path = PARALLEL if filtered else EXCHANGE
+        group = 72 if self.rows == 1 else 18
+        packed = [coord.x | (coord.y << 8) for coord in fabric.workers]
+        routes = [packed[i // group * group : i // group * group + group] if filtered else [] for i in range(72)]
         shared = [
             row if raw else self.rows,
             logits.buffer_address(),
@@ -115,18 +120,22 @@ class Sampler:
         ]
 
         def kernels(rank):
-            runtime = [(c, [i, *shared, *fabric.worker_args(rank, i)]) for i, c in enumerate(coords)]
+            runtime = [(c, [i, *shared, *fabric.worker_args(rank, i), *routes[i]]) for i, c in enumerate(coords)]
             tensors = [logits, self.params, positions]
             desc = [
-                kernel(EXCHANGE, cores, tensors, ttnn.ReaderConfigDescriptor(), runtime, flags),
-                kernel(EXCHANGE, cores, [result, logits], ttnn.WriterConfigDescriptor(), runtime, flags),
+                kernel(path, cores, tensors, ttnn.ReaderConfigDescriptor(), runtime, flags),
+                kernel(path, cores, [result, logits], ttnn.WriterConfigDescriptor(), runtime, flags),
             ]
             if not raw:
-                desc.append(kernel(EXCHANGE, cores, [], _compute(), runtime))
+                desc.append(kernel(path, cores, [], _compute(), runtime))
             return desc
 
         cbs = [fp32_cb(16)]
-        if not raw:
+        if filtered:
+            cbs.extend(
+                [fp32_cb(0, 11), fp32_cb(1), fp32_cb(6, 22), fp32_cb(18), fp32_cb(19), fp32_cb(20, 36), fp32_cb(21)]
+            )
+        elif not raw:
             cbs.extend([fp32_cb(0, 12), fp32_cb(1)])
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(3)]
         desc = fabric.program(kernels, cbs, sems)
@@ -176,7 +185,8 @@ class Sampler:
         if raw:
             for i in range(self.rows):
                 self._exchange(logits, positions, i)
+            self._exchange(self.raw, positions, None, filtered=True)
         else:
             self._exchange(logits, positions, None)
-        self._finish(positions, ids, raw, advance)
+        self._finish(positions, ids, False, advance)
         return ids

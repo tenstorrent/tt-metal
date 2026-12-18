@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "race.hpp"
-#if defined(TRISC_PACK) && defined(__riscv_vector)
 namespace ink::sample {
 // 44 fractional bits keep the sum over vocab within a uint64_t. The discarded
 // mass is below 200058 * 2^-44, relative to the largest retained token.
@@ -30,6 +29,7 @@ inline uint64_t cumulative(uint64_t total, uint32_t p) {
     return (hi << (32 - shift)) + (low >> shift) + ((low & ((1u << shift) - 1)) != 0);
 }
 
+#if defined(TRISC_PACK) && defined(__riscv_vector)
 inline void probabilities(uint32_t* scratch, const uint32_t* data, Vec maximum, Vec inv) {
     auto x = __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vle32_v_u32m4(data, lanes));
     auto value = exp_negative(mul(sub(x, maximum), inv));
@@ -118,5 +118,5 @@ inline Winner filtered(uint32_t* data, const Params& p, int32_t pos, uint64_t* h
     }
     return race(reinterpret_cast<const float*>(data), 0, vocab, p, pos);
 }
-}  // namespace ink::sample
 #endif
+}  // namespace ink::sample
