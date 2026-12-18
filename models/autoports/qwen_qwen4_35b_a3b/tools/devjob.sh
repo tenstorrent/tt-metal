@@ -23,7 +23,7 @@ while kill -0 $PID 2>/dev/null; do
   if (( NOW - LAST > HANG )); then echo "[devjob] HANG: no log output for ${HANG}s" >> "$LOG"; RC=125; break; fi
 done
 if [ -n "$RC" ]; then
-  (timeout 180 python tools/tt-triage.py >> "$LOG.triage" 2>&1 || true)
+  (timeout 180 python tools/tt-triage.py > "$LOG.triage" 2>&1 || true)
   pkill -TERM -P $PID 2>/dev/null; kill -TERM $PID 2>/dev/null; sleep 5
   pkill -KILL -P $PID 2>/dev/null; kill -KILL $PID 2>/dev/null
   wait $PID 2>/dev/null
