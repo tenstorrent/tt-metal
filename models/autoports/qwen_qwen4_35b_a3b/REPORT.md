@@ -342,3 +342,10 @@
   pass). Determinism classified: no slot-state leak (bit-exact under slot reuse); a row's MoE output depends on its
   batch neighbours at ~1e-8 (accumulation order), which then flips near-tie routes → batched ≠ solo token-for-token.
   Known limit for now; a fixed-order MoE accumulation is being bounded.
+- 19:00 prefill defect found and fixed (prefill agent, d7f8ddb0e24): ttnn.experimental.indexer_score_dsa treats the
+  1×2 mesh as a sequence-parallel ring unless seq_shard_axes is given, so chip 1 masked its (replicated) queries as
+  if they started Sq later — no -inf for future/incomplete compressed groups on chip 1 and its top-k admitted future
+  groups (non-causal sparse attention on chip 1's heads above 2048 positions in prefill; decode uses its own
+  kernels). Fix: seq_shard_axes=[0]; verification and a sparse-length causal check queued. Prefill T=128 device path:
+  279 → 166 ms untraced (MoE kernel, combine kernel, device routing, fused HC combine, fused RoPE; all bit-identical
+  or gated), 150 ms traced; traced fresh prefill per Tp bucket (128/256/512) implemented, verification queued.
