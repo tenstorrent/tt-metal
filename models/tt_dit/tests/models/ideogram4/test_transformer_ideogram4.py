@@ -532,6 +532,9 @@ def test_transformer_model(
     ],
     indirect=["mesh_device", "device_params"],
 )
+@pytest.mark.parametrize(
+    "weights", ["random", pytest.param("real", marks=_NEEDS_WEIGHTS)]  # real: llm_cond_norm's weight is not all ones
+)
 def test_transformer_model_row_capacity(
     *,
     mesh_device: ttnn.MeshDevice,
@@ -540,12 +543,15 @@ def test_transformer_model_row_capacity(
     tp_axis: int,
     num_links: int,
     topology: ttnn.Topology,
+    weights: str,
 ) -> None:
     """Runs one model with a row_capacity at several sequence lengths. Checks that each matches the
     reference and that the lengths after the first build no program."""
     torch.manual_seed(0)
     torch_dtype = torch.bfloat16
-    cases = [(64, 256), (64, 576)]  # (llm_len, image_len)
+    # (llm_len, image_len, padded length). The last case pads the text region to a fixed length, as
+    # the pipeline does, so that the last devices hold only rows beyond the logical length.
+    cases = [(64, 256, None), (64, 576, None), (64, 256, 1024)]
 
     submesh_device = mesh_device.create_submesh(ttnn.MeshShape(*submesh_shape))
     sp_factor = tuple(submesh_device.shape)[sp_axis]
@@ -553,6 +559,9 @@ def test_transformer_model_row_capacity(
 
     config = modeling_ideogram4.Ideogram4Config(num_layers=2)
     torch_model = modeling_ideogram4.Ideogram4Transformer(config).to(dtype=torch_dtype).eval()
+    if weights == "real":
+        load = torch_model.load_state_dict(_real_transformer_sd(config.num_layers), strict=False)
+        assert not load.unexpected_keys and not load.missing_keys
 
     parallel_config = DiTParallelConfig(
         cfg_parallel=ParallelFactor(factor=1, mesh_axis=0),
@@ -564,7 +573,7 @@ def test_transformer_model_row_capacity(
         if config.num_heads % tp_factor != 0
         else None
     )
-    row_capacity = max(_sp_padded_len(llm + img, sp_factor) for llm, img in cases) // sp_factor
+    row_capacity = max(pad or _sp_padded_len(llm + img, sp_factor) for llm, img, pad in cases) // sp_factor
     tt_model = Ideogram4Transformer(
         emb_dim=config.emb_dim,
         num_layers=config.num_layers,
@@ -584,7 +593,7 @@ def test_transformer_model_row_capacity(
 
     dev = submesh_device
     entries = []
-    for llm_len, image_len in cases:
+    for llm_len, image_len, pad in cases:
         seq_len = llm_len + image_len
         llm_features, x, t, position_ids, segment_ids, indicator = _build_model_inputs(config, 1, llm_len, image_len)
         llm_features, x = llm_features.to(torch_dtype), x.to(torch_dtype)
@@ -605,7 +614,7 @@ def test_transformer_model_row_capacity(
         llm_token_mask = (indicator == LLM_TOKEN_INDICATOR).to(torch.float32).unsqueeze(-1)
         output_image_mask = (indicator == OUTPUT_IMAGE_INDICATOR).to(torch.float32).unsqueeze(-1)
         image_idx = (indicator == OUTPUT_IMAGE_INDICATOR).to(torch.int32)
-        padded_len = _sp_padded_len(seq_len, sp_factor)
+        padded_len = pad or _sp_padded_len(seq_len, sp_factor)
         inputs = dict(
             x=_seq_shard(x, 1, padded_len, sp_factor, sp_axis, dev, dtype=ttnn.bfloat16),
             llm_features=_seq_shard(
@@ -641,4 +650,4 @@ def test_transformer_model_row_capacity(
         logger.info(f"ideogram4 row_capacity={row_capacity}: seq={seq_len} padded_len={padded_len}")
         image_mask = (indicator == OUTPUT_IMAGE_INDICATOR)[0]
         assert_quality(torch_out[:, image_mask], tt_out_torch[:, image_mask], pcc=0.99, relative_rmse=0.05)
-    assert entries[1] == 0, f"the second length built {entries[1]} programs"
+    assert entries[1:] == [0, 0], f"the later lengths built {entries[1:]} programs"
