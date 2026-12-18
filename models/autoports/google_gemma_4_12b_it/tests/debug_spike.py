@@ -68,6 +68,7 @@ def main():
     ap.add_argument("--all", action="store_true", help="per-layer readback at every position (x only, bf16)")
     ap.add_argument("--max-steps", type=int, default=100000)
     ap.add_argument("--kv", action="store_true", help="also read every layer's K/V rows at the debug positions")
+    ap.add_argument("--kv-layers", type=int, nargs="*", default=[], help="at --pos: these layers' K/V rows 0..pos")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     ids = torch.load(f"{G}/{args.text}/ids.pt").long()
@@ -133,6 +134,14 @@ def main():
                         kk = ttnn.to_torch(k).float()[blk, :, p % grp.block_size].clone()
                         vv = ttnn.to_torch(v).float()[blk, :, p % grp.block_size].clone()
                         kvs.append((kk, vv))
+                    if li in args.kv_layers and p in args.pos:
+                        k, v = kv[li]
+                        grp = layout.group_of(li)
+                        j = torch.arange(p + 1)
+                        blk = tables[layout.layer_group[li]][0, j // grp.block_size].long()
+                        kk = ttnn.to_torch(k).float()[blk, :, j % grp.block_size].clone()  # [p+1, H, hd]
+                        vv = ttnn.to_torch(v).float()[blk, :, j % grp.block_size].clone()
+                        res.setdefault("kv_full", {})[(p, li)] = (kk.bfloat16(), vv.bfloat16())
             lg = ttnn.to_torch(out)[0, 0, 0].float()
             lp = torch.log_softmax(lg, -1)
             rf = ref[p].float()
