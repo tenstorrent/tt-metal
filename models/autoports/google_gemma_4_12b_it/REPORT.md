@@ -22,3 +22,30 @@ Work in progress. Sections below are filled as items finish.
 | 12 | Math fidelity HiFi2 → HiFi3 | remove gain bias | 0.2 | 0.2 | HiFi2 q/k/v gains 0.992; HiFi3 0.9998 at +4 µs/layer; HiFi4 +80 µs/layer. Default HiFi3 |
 | 13 | Norm scale and residual in fp32 on the SFPU (was FPU eltwise) | remove −0.6% row-scale bias | 0.5 | 0.4 | device row scale was below even bf16-truncated rsqrt; now x_next gain 0.9992–1.0001 (was 0.9936–0.996), +4–8 µs/layer at TH 2 |
 | 14 | Attention stage integrated (subagent kernels), L1 arena shared with the M engine | full decode | 2 | 0.5 (lead) | b1 4K 28.79 ms (0.873), b1 32K 29.66 ms (0.864), b16 4K 42.08 ms (0.746), b16 32K 55.55 ms (0.706); teacher-forced decode KL vs fp32: agentic mean 0.039 p95 0.20 top-1 92.7%, code 0.016/0.029/98.3%, reasoning 0.064/0.085/96.4% (300 positions) — spikes at isolated positions, same as prefill |
+
+### Prefill attempts (prefill subagent; ttnn ops, model folder only)
+| # | Attempt | Expected | Est. h | Actual h | Result |
+|---|---|---|---|---|---|
+| P1 | Exact GELU (ttnn approximate mode was used) | fix accuracy | 0.5 | 0.5 | agentic KL 0.25 → 0.037 |
+| P2 | K/V to bfp8 through fp32 (bf16→bfp8 typecast biased magnitudes up) | unbiased cache | 0.5 | 0.5 | K gain 1.0028 → 0.9988 |
+| P3 | SDPA fp32 accumulation off (streaming kernel) | −6 s at 32K | 1.5 | 1.5 | 8.9 → 2.1 s SDPA but agentic KL 0.039 → 0.095: reverted |
+| P4 | Sliding SDPA table one window back, 1024-row q parts | −0.7 s | 1 | 1 | no measurable gain; kept (identical output) |
+| P5 | Explicit gate/up matmul config | util 0.56 → 0.65 | 1 | 1 | util 0.63–0.70 in model |
+| P6 | bf16 q/k/v | −0.5 s at 32K | 0.3 | 0.3 | rope 624 → 303 ms, heads 370 → 236 ms, norms 290 → 188 ms; KL no worse |
+| P7 | Full attention via causal SDPA with shared GQA K/V | faster | 0.7 | 0.7 | no gain |
+| P8 | Fixed K blocking (8 tiles) for every matmul | bit-exact resume | 1.5 | 0.7 | resume bit-exact for all splits (cache and logits max\|d\| = 0) |
+| P9 | Short prompts: final piece rounds to 128 rows; 1D configs for small M | −35 ms at 128 | 1.5 | 1.5 | 128 tokens 112 → 69.6 ms (floor 24.7 ms) |
+| P10 | SDPA q chunk per call to fill the grid | −20 ms at 512@32K | 0.4 | 0.4 | 311 → 256 ms |
+| P11 | GELU fused into the gate matmul | −1 ms at 128 | 0.3 | 0.3 | none; kept (accuracy unchanged) |
+| P12 | Sharded RMSNorm probe | −5 ms per prompt | 0.3 | 0.3 | rejected: different reduction order breaks bit-exact resume |
+
+Prefill now (commit 0de3bda9314): 128 tok 69.6 ms, 4096 0.95 s (FPU util 0.36), 32768 9.4 s (0.30), 262144 201.7 s (0.24, earlier build). Cached-prefix chunks: 512@4K 158 ms, 2048@4K 528 ms, 512@32K 259 ms, 2048@32K 803 ms.
+
+### Attention-stage attempts (attention subagent)
+| # | Attempt | Result |
+|---|---|---|
+| A1 | Fused attention stage (H cores: q/k norm + RoPE + KV row write; chunk cores: QK/softmax/PV; reducers) | correct vs fp32 and goldens, pcc ≥ 0.9999 |
+| A2 | Output multicast split over NOC0/NOC1, TH tiles | sliding b1 26.4 → 22.9 µs |
+| A3 | Two K/V chunks in flight per reader; no dummy reducer slot; q gather on hub for full B ≤ 2 | full b1 4K 46 → 37.7 µs, 32K 130 → 107 µs |
+| A4 | HiFi2, approximate exp, NOC1 reader, fewer readers, fused norm in H | no gain (HiFi2 fails accuracy at 32K): not used |
+| A5 | Persistent L1 moved into the M engine's arena | fixes L1 clash with the M engine's CBs |
