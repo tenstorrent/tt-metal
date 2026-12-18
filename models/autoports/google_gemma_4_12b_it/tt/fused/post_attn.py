@@ -411,7 +411,7 @@ def build_program(
                 compile_time_args=hub_ct,
                 runtime_args=hub_rt,
                 defines=pdef,
-                config=DM(processor=P0, noc=N0),
+                config=DM(processor=P0, noc=N1),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=f"{KDIR}/p4_fabric.cpp",
@@ -420,7 +420,7 @@ def build_program(
                 compile_time_args=fab_ct,
                 runtime_args=fab_rt,
                 defines=pdef,
-                config=DM(processor=P1, noc=N1),
+                config=DM(processor=P1, noc=N0),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=f"{KDIR}/p4_gather.cpp",
@@ -428,7 +428,7 @@ def build_program(
                 core_ranges=gcrs,
                 compile_time_args=g_ct,
                 runtime_args=g_rt,
-                config=DM(processor=P0, noc=N0),
+                config=DM(processor=P0, noc=N1),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=f"{KDIR}/p4_red_dm.cpp",
@@ -436,7 +436,7 @@ def build_program(
                 core_ranges=rcrs,
                 compile_time_args=red_ct,
                 runtime_args=red_rt,
-                config=DM(processor=P0, noc=N0),
+                config=DM(processor=P0, noc=N1),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=f"{KDIR}/p4_red_compute.cpp",

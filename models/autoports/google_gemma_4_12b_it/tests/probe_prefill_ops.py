@@ -226,7 +226,7 @@ def main():
         ttnn.close_mesh_device(mesh)
 
 
-if __name__ == "__main__" and (len(sys.argv) < 2 or sys.argv[1] not in ("window", "sdpa2", "sdpa3")):
+if __name__ == "__main__" and (len(sys.argv) < 2 or sys.argv[1] not in ("window", "sdpa2", "sdpa3", "sdpa4")):
     main()
 
 
@@ -338,5 +338,21 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "sdpa3":
         ]:
             probe_sdpa(mesh, "sliding", 1024, 4096, 128, 256, nblocks=200, approx=approx, acc=acc, fid=fid)
             probe_sdpa(mesh, "global", 28672, 4096, 128, 128, nblocks=140, approx=approx, acc=acc, fid=fid)
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "sdpa4":
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), l1_small_size=24576)
+    try:
+        for qc, kc in [(256, 128), (512, 128), (256, 256), (512, 64), (1024, 64), (512, 256)]:
+            for approx in (False, True):
+                print("CFG global", qc, kc, "approx", approx, flush=True)
+                probe_sdpa(mesh, "global", 28672, 4096, qc, kc, nblocks=140, approx=approx, acc=False)
+        for qc, kc in [(256, 256), (512, 256), (256, 512), (512, 128)]:
+            for approx in (False, True):
+                print("CFG sliding", qc, kc, "approx", approx, flush=True)
+                probe_sdpa(mesh, "sliding", 1024, 4096, qc, kc, nblocks=200, approx=approx, acc=False)
     finally:
         ttnn.close_mesh_device(mesh)
