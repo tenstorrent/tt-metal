@@ -109,7 +109,7 @@ def run_layers(args):
     print(f"text {args.text or 'selfref'} S={S} layers {layers}", flush=True)
     mesh = open_mesh()
     try:
-        pm = P.PrefillModel(mesh, layers=layers, chunk=args.chunk, load_embedding=False, mm_fidelity=FID[args.fid])
+        pm = P.PrefillModel(mesh, layers=layers, load_embedding=False, **pm_kwargs(args))
         from vllm_tables import VllmBlockSim
 
         res = {}
@@ -169,7 +169,7 @@ def run_chain(args):
     S = len(ids)
     mesh = open_mesh()
     try:
-        pm = P.PrefillModel(mesh, chunk=args.chunk, mm_fidelity=FID[args.fid], weight_dtype=WDT[args.wdtype])
+        pm = P.PrefillModel(mesh, **pm_kwargs(args))
         from vllm_tables import VllmBlockSim
 
         lm = torch.cat([P.W.lm_head(CFG, 0), P.W.lm_head(CFG, 1)], 1)
@@ -213,6 +213,17 @@ def run_chain(args):
         ttnn.close_mesh_device(mesh)
 
 
+def pm_kwargs(args):
+    kw = dict(chunk=args.chunk, mm_fidelity=FID[args.fid], weight_dtype=WDT[args.wdtype])
+    if args.sdpa_acc:
+        kw["sdpa_fp32_acc"] = {k: bool(int(v)) for k, v in (x.split("=") for x in args.sdpa_acc.split(","))}
+    if args.sdpa_chunks:  # sliding=256x256,global=128x128
+        kw["sdpa_chunks"] = {
+            k: tuple(int(t) for t in v.split("x")) for k, v in (x.split("=") for x in args.sdpa_chunks.split(","))
+        }
+    return kw
+
+
 WDT = {"bfp8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16}
 
 
@@ -247,7 +258,7 @@ def run_logits(args):
     names = args.text.split(",")
     mesh = open_mesh()
     try:
-        pm = P.PrefillModel(mesh, chunk=args.chunk, mm_fidelity=FID[args.fid])
+        pm = P.PrefillModel(mesh, **pm_kwargs(args))
         from vllm_tables import VllmBlockSim
 
         lm = torch.cat([P.W.lm_head(CFG, 0), P.W.lm_head(CFG, 1)], 1)
@@ -276,7 +287,7 @@ def run_chunked(args):
     ids = selfref_text(S)
     mesh = open_mesh()
     try:
-        pm = P.PrefillModel(mesh, chunk=args.chunk, mm_fidelity=FID[args.fid])
+        pm = P.PrefillModel(mesh, **pm_kwargs(args))
         from vllm_tables import VllmBlockSim
 
         cache = allocate(mesh, 1024)
@@ -339,7 +350,7 @@ def run_timing(args):
     step = args.step
     mesh = open_mesh()
     try:
-        pm = P.PrefillModel(mesh, chunk=args.chunk, mm_fidelity=FID[args.fid])
+        pm = P.PrefillModel(mesh, **pm_kwargs(args))
         from vllm_tables import VllmBlockSim
 
         L = max(lens)
@@ -411,6 +422,8 @@ if __name__ == "__main__":
     ap.add_argument("--fid", default="hifi2")
     ap.add_argument("--wdtype", default="bfp8")
     ap.add_argument("--kvdtypes", default="bfp8")
+    ap.add_argument("--sdpa-acc", default="")
+    ap.add_argument("--sdpa-chunks", default="")
     ap.add_argument("--len", type=int, default=0)
     ap.add_argument("--lens", default="128,4096,32768")
     ap.add_argument("--parts", action="store_true")

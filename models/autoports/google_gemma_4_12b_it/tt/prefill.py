@@ -31,7 +31,7 @@ from .model_config import Gemma4Config
 
 CACHE_ROOT = "/home/ttuser/bringup-gemma4-12b-p300/ttcache/prefill"
 ALIGN = 256  # chunk start alignment (global block size; multiple of SDPA q/k chunk sizes and of the sliding block)
-BUCKETS = (128, 256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192)
+BUCKETS = (256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192)
 
 
 def _ck(fid, fp32=True, l1acc=False, approx=False):
@@ -80,6 +80,7 @@ class PrefillModel:
         load_embedding=True,
         sdpa_chunks=None,
         weight_dtype=ttnn.bfloat8_b,
+        sdpa_fp32_acc=None,
     ):
         self.mesh = mesh
         self.cfg = cfg = cfg or Gemma4Config()
@@ -91,9 +92,12 @@ class PrefillModel:
         self.wdt = weight_dtype
         self.mm_ck = _ck(mm_fidelity, fp32=True, l1acc=True)
         self.norm_ck = _ck(ttnn.MathFidelity.HiFi4, fp32=True)
-        self.sdpa_ck = _ck(ttnn.MathFidelity.HiFi2, fp32=True)
+        # fp32_dest_acc_en=False selects the streaming SDPA kernel (K-range narrowed to the window, larger chunks fit):
+        # sliding 4096-token chunk 0.57 ms vs 2.4-3.4 ms with fp32 dest (tests/probe_prefill_ops.py sdpa3/sdpa4)
+        acc = sdpa_fp32_acc or {"sliding": False, "global": False}
+        self.sdpa_ck = {k: _ck(ttnn.MathFidelity.HiFi2, fp32=v) for k, v in acc.items()}
         grid = mesh.compute_with_storage_grid_size()
-        sc = sdpa_chunks or {"sliding": (128, 128), "global": (128, 128)}
+        sc = sdpa_chunks or {"sliding": (256, 256), "global": (128, 128)}
         self.sdpa_pc = {
             k: ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=grid, q_chunk_size=q, k_chunk_size=kk, exp_approx_mode=False
@@ -286,7 +290,7 @@ class PrefillModel:
             start,
             scale=1.0,
             program_config=self.sdpa_pc[kind],
-            compute_kernel_config=self.sdpa_ck,
+            compute_kernel_config=self.sdpa_ck[kind],
             sliding_window_size=None if glob else cfg.window,
         )
         ttnn.deallocate(q)
