@@ -5,6 +5,7 @@ import re
 import sys
 
 LINE_1785 = "the quick delivery arrives on tuesday morning before the market opens".split()
+LINE_Q4 = "then we open the shop early on tuesday".split()  # task 2087: the second speaker's line added in arm Q4
 
 
 def in_order(words, text):  # words of a line that the recognizer's text holds in order
@@ -52,6 +53,8 @@ for lab in sorted(set(read) | set(p17)):
               f"words outside the lines {r.get('n_extra')}  doubtful {len(r.get('doubtful_words') or [])}")
         print(f"   job 432's two lines: {per}")
         print(f"   task 1785's line: {in_order(LINE_1785, r.get('text', ''))}/{len(LINE_1785)} words in order")
+        if "-Q4-" in lab:
+            print(f"   arm Q4's added line: {in_order(LINE_Q4, r.get('text', ''))}/{len(LINE_Q4)} words in order")
         print(f"   recognizer text: {r.get('text', '')[:230]}")
     if g:
         st = g.get("stereo") or {}
