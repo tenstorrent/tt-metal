@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <tuple>
@@ -60,11 +61,13 @@ struct AutomatmulSparse {
     bool zero_fill = false;   // an expanded output: the inactive slots written as zeros
     uint32_t cap = 0;         // a compact output [1, nnz, M, N]: nnz slots, item j of group g at slot g + j G
     bool res = false;         // SPM: the resident activation (the in0 CB holds the row block; same-row items replay)
+    uint32_t in1_slots = 0;   // SPM2: the weight's read-ahead slots (plan_sparse; 0: sparse_in1_slots' default)
+    bool mc = false;          // SPM2: the activation multicast along each group's row segment (one reader per group)
 
-    static constexpr auto attribute_names =
-        std::forward_as_tuple("T", "E", "D0", "pages", "page_bytes", "k", "a_sparse", "zero_fill", "cap", "res");
+    static constexpr auto attribute_names = std::forward_as_tuple(
+        "T", "E", "D0", "pages", "page_bytes", "k", "a_sparse", "zero_fill", "cap", "res", "in1_slots", "mc");
     auto attribute_values() const {
-        return std::forward_as_tuple(T, E, D0, pages, page_bytes, k, a_sparse, zero_fill, cap, res);
+        return std::forward_as_tuple(T, E, D0, pages, page_bytes, k, a_sparse, zero_fill, cap, res, in1_slots, mc);
     }
 };
 // the scratch layout of kernels/amm_sparse.h build_list (build_sparse_program's CBs 6 / 7, cost2d::plan_sparse's L1):
@@ -75,6 +78,11 @@ inline uint32_t sparse_scratch_bytes(uint32_t pages, uint32_t page_bytes, uint32
     return (pages * sparse_stride(page_bytes) + T * (in1rw ? 6u : 4u) + 64 + 63) / 64 * 64;
 }
 inline uint32_t sparse_stride(const AutomatmulSparse& sp) { return sparse_stride(sp.page_bytes); }
+// SPM2: the in1 reader-writer's weight slots (amm_sp_in1rw.cpp keeps up to max(1, slots - 1) blocks in flight): 3 (one
+// block ahead), 1 when a core reads a single block. Deeper read-ahead (up to 15, AutomatmulSparse::in1_slots, debug
+// hook SP_FORCE) measured no gain on the decode cells it was meant for and up to +19 % on others (QB2 290513 vs 289656):
+// not the default.
+inline uint32_t sparse_in1_slots(uint32_t nblocks_total, uint32_t /*blk_tiles*/) { return nblocks_total <= 1 ? 1 : 3; }
 inline uint32_t sparse_scratch_bytes(const AutomatmulSparse& sp, bool in1rw) {
     return sparse_scratch_bytes(sp.pages, sp.page_bytes, sp.T, in1rw);
 }
@@ -84,13 +92,12 @@ inline uint32_t sparse_scratch_bytes(const AutomatmulSparse& sp, bool in1rw) {
 // that row's links (a row-shaped shard grid: P V's 8 heads on one row; exabox 286127 I0_READ 1572 cycles = the row
 // link's 1221 flits + latency). Priced per assignment (cost2d l1_link_flits).
 inline constexpr uint32_t BL1_N0 = 16;
-// L1SAT (DESIGN 2.43 L1SAT): the batched program's cores on the grid's diagonals instead of row-major: core i at
-// (x, y) = ((i mod gy + i / gy) mod gx, i mod gy), a bijection onto the gx x gy grid, so n cores take at most
-// ceil(n / gy) cores of a row and about n / gx of a column. The L1-to-L1 streams converge on the readers' rows (NoC1:
-// Y then X) or columns (NoC0: X then Y); row-major placement packs 32 readers into three rows. Not with INPLACE (the
-// shard cores). Priced per placement (cost2d l1_link_flits).
-inline constexpr uint32_t BL1_DIAG = 32;
-// L1SAT: the batched program's cores strided over the rows: core i = j gx + x at (x, (st j + x) mod gy), st =
+// L1SAT (DESIGN 2.43 L1SAT): the batched program's cores column-major, as tt-metal's reuse program places them
+// (split_work_to_cores, row_wise false): core i at (i / gy, i mod gy). Row-major packs 32 readers into three rows, whose
+// links every response to them then shares; column-major spreads a row's readers over gy rows. A few rectangles (one
+// dispatch core range per column). Not with INPLACE (the shard cores). Priced per placement (cost2d l1_link_flits).
+inline constexpr uint32_t BL1_COL = 32;
+// L1SAT (probe only, not planned): the batched program's cores strided over the rows: core i = j gx + x at (x, (st j + x) mod gy), st =
 // gy / ceil(n / gx) for n cores, so a column's readers sit st rows apart (NoC0 brings responses down the reader's
 // column) and a row's readers spread over the columns (NoC1 along the reader's row). Not with INPLACE.
 inline constexpr uint32_t BL1_STRIDE = 64;

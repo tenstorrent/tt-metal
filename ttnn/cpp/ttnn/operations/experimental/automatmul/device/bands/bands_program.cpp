@@ -127,7 +127,7 @@ BandsProgram build_bands_program(
     TT_FATAL(layp.has_value(), "automatmul BANDS: no layout");
     const Layout& lay = *layp;
     const uint32_t th = sh.th, m_r = sh.m_r, kb = sh.kb, NB = sh.NB, D = sh.D, Da = sh.Da, act_tb = sh.act_tb;
-    // TINY (DESIGN.md 2.60): the program reads the input's own pages: its tile height is the input's, or the 16-row
+    // TINY (DESIGN.md 2.69): the program reads the input's own pages: its tile height is the input's, or the 16-row
     // half view of a 32-row input (interleaved only, half_defines below). Anything else reads the pages wrong.
     TT_FATAL(
         th == io.in_tile_h || (th == 16 && io.in_tile_h == 32 && !gather),
@@ -193,8 +193,9 @@ BandsProgram build_bands_program(
     const tt::DataFormat pfmt = d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     pd.cbs.push_back(cb(((sh.spill || epi.bias) ? m_r * wmax : 1) * ptb, everyone, cb_part, pfmt, ptb, th));
     if (epi.bias) {
-        TT_FATAL(th == 32 && !pair, "automatmul BANDS: a fused bias needs 32-row tiles and no SwiGLU");
-        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);  // NAT: the bias's dtype
+        TT_FATAL(!pair, "automatmul BANDS: a fused bias needs no SwiGLU");
+        // NAT: the bias's dtype; NAT6 (R9b): in the input's th x 32 tiles (th < 32: tiny-tile input, as tt-metal's bias)
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, th);
         pd.cbs.push_back(cb(wmax * btb, everyone, cb_bias, hw::dt_format(epi.bdt), btb, th));
     }
     pd.cbs.push_back(cb(in1_tiles * w.tb, everyone, cb_in1, weight_format(w.wdtype), w.tb, std::nullopt));

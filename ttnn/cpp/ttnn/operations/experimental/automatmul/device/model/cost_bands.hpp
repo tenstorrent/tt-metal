@@ -146,6 +146,9 @@ struct Plan {
     std::vector<AGroup> agroups;
     uint32_t Ga = 1, nchunk = 1, ks = 1, P = 1, cs = 1, th = 32, m_r = 1, kb = 1, NB = 1, Da = 1, act_tb = 0, M = 0;
     bool in_l1 = false, out_l1 = false, spill = false, compact = false;
+    bool gather_in = false;  // R2D3: BuildArgs::gather_in (the GATHER program over an L1-sharded input)
+    bool s_forced = false;   // R2D5: the GATHER program with its senders forced (BuildArgs::s_force)
+    uint32_t g_ikw = 0;      // R2D5: GATHER's input shard width in tiles (one read per run of a shard row); 0: per tile
     std::string act = "onerect";
     std::vector<Core> bbox;
     // carried between clock iterations
@@ -182,9 +185,18 @@ struct BuildArgs {
     std::string act = "onerect";
     bool compact = false;
     std::optional<uint32_t> l1b_kb, cb_room;
+    // R2D3 (DESIGN.md 2.62): an L1-sharded input, i.e. the GATHER program (bands_program's gather variant,
+    // l1s_astream.cpp): its own sender rule (no four-sender L1 split outside bank-major strips)
+    bool gather_in = false;
+    // R2D5 (DESIGN.md 2.66): GATHER's senders per band forced (s_force, plan="gather:S=n"); 0: the program's rule
+    uint32_t s_force = 0;
+    // R2D5 (DESIGN.md 2.66): the L1-sharded input's shard width in tiles (Planner::in_sg; GATHER's read runs)
+    uint32_t in_kw = 0;
 };
 
 std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const BuildArgs& a);
+// R2D5 (DESIGN.md 2.66): debug hook BANDS_GPROG ("1": GATHER priced as program_gather runs it; default off)
+bool gather_prog_enabled();
 
 struct Detail {
     double t_bank = 0, t_link = 0, act_end = 0, w_end = 0, comp_end = 0, t_w = 0, end = 0, wr_delay = 0, busy_cyc = 0;
