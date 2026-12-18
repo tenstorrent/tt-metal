@@ -50,7 +50,8 @@ def tables_for(mesh, B, ctx, cfg, share=False):
         )
         for g, t in host.items()
     }
-    return nxt, dev
+    # the stock paged_update_cache requires table width <= pool blocks (a served 262144 pool has >= 4100 blocks)
+    return max(nxt, max(t.shape[1] for t in host.values()) + 1), dev
 
 
 def main():
