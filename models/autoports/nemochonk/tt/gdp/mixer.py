@@ -568,6 +568,7 @@ class ProjectionPair:
                     helper_outputs = edge.helpers
                     edge.helper_down = True
                     edge.pair_entry = streaming and bool(self.mode & 16777216)
+                    edge.combine_pipeline = streaming and bool(self.mode & 1073741824)
                     edge.lagged_output = bool(self.mode & 8192)
                     sync.link("down", helper_outputs, "publish", edge.senders, 2)
                 edge.row_offset = row_offset

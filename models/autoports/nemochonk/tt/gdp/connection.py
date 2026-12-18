@@ -96,6 +96,7 @@ class Boundary:
         self.helper_down = False
         self.lagged_output = False
         self.pair_entry = False
+        self.combine_pipeline = False
         assert self.entry or self.exit
         self.streaming = sync.streaming
         assert 0 < rows and (self.streaming or rows <= 1024)
@@ -175,6 +176,7 @@ class Boundary:
                 + ([("NEMO_ROW_READY", "1")] if self.rowwise else [])
                 + ([("NEMO_GDP_K_BLOCK", "1")] if self.blocks else [])
                 + ([("NEMO_PAIR_ENTRY", "1")] if self.pair_entry else [])
+                + ([("NEMO_COMBINE_PIPELINE", "1")] if self.combine_pipeline else [])
                 + ([("NEMO_L1_X", "1")] if self.local_x is not None else [])
                 + ([("NEMO_PROFILE", str(self.profile.buffer_address()))] if self.profile is not None else []),
                 config=ttnn.ReaderConfigDescriptor(),
@@ -195,10 +197,15 @@ class Boundary:
         if self.rowwise:
             assert self.exit and self.depth <= 32
             cbs.append(cb(self.reserved, [53], 1, BF16))
-        cbs.extend(
-            cb(grid, [i], size, FP32 if i in fp32 else BF16)
-            for i, size in [(3, 9), (5, 3), (6, 1), (7, 3), (8, 1), (9, 1), (10, 3), (11, 3), (12, 9), (13, 3)]
-        )
+        sizes = {3: 9, 5: 3, 6: 1, 7: 3, 8: 1, 9: 1, 10: 3, 11: 3, 12: 9, 13: 3}
+        if self.combine_pipeline:
+            assert self.streaming and self.rowwise and self.helper_down
+            # The reciprocal in CB9 is packed only after reducing all
+            # of CB8. Both hold one F32 tile and wrap after each row.
+            cbs.append(cb(grid, [8, 9], 1))
+            del sizes[8], sizes[9]
+            sizes[12], sizes[13] = 18, 6
+        cbs.extend(cb(grid, [i], size, FP32 if i in fp32 else BF16) for i, size in sizes.items())
         sems = []
         tensors = [t for t in self.io if t is not None]
         if self.exit:

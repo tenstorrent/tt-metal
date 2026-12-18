@@ -1,4 +1,4 @@
-Current item: Compare selected prompt schedules across all 28 expert layers | Started 2026-12-18T07:32:37Z | Next: Profile B16 cold admission over HTTP with serial and concurrent replay | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Overlap expert row assembly with first projection math | Started 2026-12-18T07:33:57Z | Next: Profile first projection stalls and merged shared residual readout | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -775,3 +775,7 @@ Estimate 0.06 h to rotate GDP W1 release duties, reducing panel barrier stalls w
 07:32 UTC. 1797578970 stage 1 with control, front pipelining, combine pipelining, both. L5 T2048 7643/7750/7479/7619 µs. Combine alone saved 165 µs of 200–290 predicted, exact at T513 and T2048. 1797579057 one SFPU pass exact. L5 T128 M16 2199→2166, M32 2326→2175, T512 M16 3919→3866, M32 3546→3428. T2048 7604→7611. 1797579013 GDP alternative layouts 2698/2623/2775 vs 2392, decline all three. 1797578868 and 1797579001 B1 shortened rounding reduced L0/70 95.903→93.089 and 96.085→92.954 µs, exact, only ~0.36 µs overhead vs original.
 
 Estimate 0.13 h for paired comparison of expert bucket schedules on all layers. T128 try M16/M32 single pass, T512 M32 single pass, T2048 baseline plus residual transfer overlap. Check intermediates and output bitwise, routing against biased top-k, replay and layer reference. Expected ~5–8 ms saving at T128, ~70 ms at 32K from T2048. HTTP at 128 expected ~0.4 s reduction in B16 admission wall time. Estimate 0.14 h for serial/parallel seeded and greedy comparison and paired timing.
+
+07:34 UTC. 1797579101 short table lookahead with compressed data at prefixes 0, 2027, 30720, 31744, 126976 exactly matches T128. 1797579138 synthetic 1048064 37.660 µs/token vs 39.046 with analytic refinement. 1797579191 rotating panel release 2383 µs vs 2392, exact. Estimate 0.15 h for two-slot GDP residual pipeline, ~83 µs maximum at measured MoE savings per panel adjusted to actual payload. 1797579178 compact B16 L0/70 160.618/161.378 µs with short rounding, exact vs 168.090/167.386.
+
+W1 workers now wait 11–12 µs for results while W2 workers assemble the next latent group in ~6 µs. Transfer assembly into that W1 wait. The W1 source ring needs twice the lead to protect from different worker speeds. W2 returns credit on gathering W1. Estimate 0.23 h. Target a 2–3 µs reduction across 284 groups per lane or 0.57–0.85 ms before interference with shared work. Compare against standalone and fused controls at identical weights, activations and routes.

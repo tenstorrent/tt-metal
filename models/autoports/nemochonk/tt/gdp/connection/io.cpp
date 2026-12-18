@@ -40,7 +40,7 @@ void kernel_main() {
 #ifdef NEMO_TILED_X
     const auto tiled = TensorAccessor(a, get_arg_val<uint32_t>(8 + links), 6144);
 #endif
-    auto reduce_row = [&](uint32_t i) {
+    auto load_reduction = [&](uint32_t i) {
 #ifdef NEMO_ROW_READY
 #ifdef NEMO_GDP_STREAM
         const uint32_t index = i / workers % 16, generation = i / 512;
@@ -56,10 +56,18 @@ void kernel_main() {
         cb_reserve_back(4, 12);
         cb_push_back(4, 12);
         read_res(i);
+    };
+    auto reduce_row = [&](uint32_t i) {
+#ifdef NEMO_COMBINE_PIPELINE
+        // The rank bundle for row i+2*workers is released only after
+        // this row's writes finish. Slot phase is global across panels.
+        const uint32_t offset = ((i / workers) & 1) * 6144;
+#else
+        load_reduction(i);
+        constexpr uint32_t offset = 0;
+#endif
         cb_wait_front(12, 9);
-        // CB13 is a single three-tile slot. The next combine waits for
-        // this reader to release the next 12-tile rank bundle.
-        noc_async_write(get_write_ptr(13), update.get_noc_addr(i), 6144);
+        noc_async_write(get_write_ptr(13) + offset, update.get_noc_addr(i), 6144);
         for (uint32_t j = 0; j < 3; ++j) {
             noc_async_write(get_read_ptr(12) + j * 6144, out.get_noc_addr(i * 3 + j), 6144);
         }
@@ -170,7 +178,17 @@ void kernel_main() {
                 emit_panel(start + 384);
             }
             const uint32_t end = start + 64 >= rows ? rows : start;
+#ifdef NEMO_COMBINE_PIPELINE
+            if (next < end) {
+                load_reduction(next);
+            }
+#endif
             for (; next < end; next += workers) {
+#ifdef NEMO_COMBINE_PIPELINE
+                if (next + workers < end) {
+                    load_reduction(next + workers);
+                }
+#endif
                 reduce_row(next);
             }
         }
