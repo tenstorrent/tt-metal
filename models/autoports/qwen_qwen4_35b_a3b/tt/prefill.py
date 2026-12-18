@@ -1279,7 +1279,11 @@ class Qwen4Prefill:
         gate = z([1, 1, Tp, nq * c.head_dim])
         k, v = z([1, 1, Tp, c.head_dim]), z([1, 1, Tp, c.head_dim])
         iq, ik = z([1, c.idx_heads, Tp, c.idx_dim]), z([1, 1, Tp, c.idx_dim])
-        pt_row = np.full(self.S.page_table.shape[1], self.S.scratch_block, dtype=np.int32)
+        # all scratch, as long as the largest context bucket: the warm-up starts p0 = Lb - Tp can lie past the page
+        # table's width when max_ctx is not a power of two (122880 -> bucket 131072); the program shapes depend on
+        # Tp and Lb only
+        npt = max(self.S.page_table.shape[1], self.ctx_len(max_ctx) // BLOCK)
+        pt_row = np.full(npt, self.S.scratch_block, dtype=np.int32)
         n = 0
         for Lb in self.CTX_BUCKETS:
             if Lb < self.ctx_len(Tp) or Lb > self.ctx_len(max_ctx):
