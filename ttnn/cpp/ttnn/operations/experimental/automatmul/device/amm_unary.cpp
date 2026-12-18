@@ -110,8 +110,10 @@ Defines dedicated_defines(UnaryOpType op, const std::vector<float>& prm, tt::tt_
         init = m["SFPU_OP_INIT_ACTIVATION"];
         func = HARDSWISH_FUNC;
     } else {
+        // (the chain runs on the fp32 value in Dst whatever the output dtype: its scalars as fp32, so LOGIT's clamp
+        // to 1 - eps is not rounded to a bf16 1.0, whose logit is inf; QB2 293039)
         for (const auto& s : dedicated_chain(op, prm)) {
-            auto d = tt_defines(s.op, s.p, dt);
+            auto d = tt_defines(s.op, s.p, tt::tt_metal::DataType::FLOAT32);
             func += d["SFPU_OP_INIT_ACTIVATION"] + " " + d["SFPU_OP_FUNC_ACTIVATION"] + " ";
             d.erase("SFPU_OP_INIT_ACTIVATION");
             d.erase("SFPU_OP_FUNC_ACTIVATION");
