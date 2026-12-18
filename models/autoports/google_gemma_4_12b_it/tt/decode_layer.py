@@ -377,6 +377,10 @@ class DecodeLayerM:
                     config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=wnoc),
                 ),
             ]
+        ccfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=fidelity, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
+        )
+        ccfg.unpack_to_dest_mode = self._unpack_modes(named)
         kernels.append(
             ttnn.KernelDescriptor(
                 kernel_source=src("m_compute.cpp"),
@@ -384,13 +388,7 @@ class DecodeLayerM:
                 core_ranges=crs,
                 named_compile_time_args=named,
                 runtime_args=cp.to_ttnn(self.cores),
-                config=ttnn.ComputeConfigDescriptor(
-                    math_fidelity=fidelity,
-                    fp32_dest_acc_en=True,
-                    dst_full_sync_en=True,
-                    math_approx_mode=False,
-                    unpack_to_dest_mode=self._unpack_modes(named),
-                ),
+                config=ccfg,
             )
         )
         T32 = ttnn.Tile([32, 32])
