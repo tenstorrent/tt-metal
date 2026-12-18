@@ -671,3 +671,26 @@ Measurements:
 - Tier at 128/128: **FUNCTIONAL** (TTFT 0.271 s = 4.3× its ceiling; decode 49% of its ceiling).
 - **TTFT must be measured on a quiet host** (no CPU reference jobs running; the coordinator keeps them off during speed points). Record the load average next to any TTFT number. The prefill agent owns the 0.27 s itself; floor at 128 tokens = 39.8 ms.
 - Not observed offline: `tests/test_ttft_offline.py` with a busy thread and a short switch interval. The job (logs/ttft_offline2.log) hung in decode warm-up on a snapshot with the newer decoder kernels (48619d0c380 era), and devjob reset the card. Owner: the main agent, if it reproduces.
+
+### 7.4 Served evals on the fused decoder (decoder pinned at 9ed65ee9e1a, adapter at 91ff90417ea)
+**gpqa10_fused2** (evals/runs/gpqa10_fused2, logs/served3.log, 18:23:41–18:32:55Z). Card setup:
+- thinking with reasoning_effort high and preserve_thinking, sent as `chat_template_kwargs`. The server's prompt length equals the reference encoder's with these kwargs (291 and 194 tokens checked);
+- T 1.0, top_p 0.95, top_k 20, min_p 0, presence 0. The server log's SamplingParams show exactly these;
+- concurrency 10, 1 attempt.
+
+**Score: 10/10 = 100% (95% Wilson 72.2–100%).**
+
+| item | value |
+|---|---|
+| eval wall time | 553 s |
+| finish reasons | all `stop`, 0 unparsable |
+| completion tokens | 54,310: median 2,358, p90 and max 25,088 |
+| served aggregate rate | 98.2 tok/s (54,310 / 553 s) |
+| preemptions | 0 |
+| cached prompt tokens | 0 of 4,887. Prompts are unique past the first 64-token block; with 64-token blocks, the shared system and instruction prefix is shorter than one block |
+| session device time | 11.9 min (18:21:18–18:33:09Z, including a 1-min TTFT server) |
+
+- **Reasoning budget:** the card's 262,144-token budget is capped by max-model-len 65536. The runner's clamp (835d23ea6bf; prompt length via `/tokenize`, which exists on this server) set max_tokens to 65,244–65,358 on all 10 requests.
+- **Answers at the cap: 0.** The longest reply was 25,088 tokens (recZt4x514UQNnsgy). GPQA traces here stay far below ~60K, so max-model-len 65536 is not limiting gpqa10.
+- **Scan:** one `loop` flag (recZWeueB7lSPR6wN). A false positive: the reasoning quotes the answer option lines (one line 18 times in 29K characters while it compares options). The content is clean and correct.
+- The first attempt, gpqa10_fused1, is an infrastructure failure, not a score: all 10 requests got HTTP 400 (max_tokens 262144 > max_model_len) before the clamp fix. Kept as evals/runs/x_gpqa10_fused1_infra400.
