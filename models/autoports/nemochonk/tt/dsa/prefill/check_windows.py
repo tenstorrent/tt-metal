@@ -61,6 +61,7 @@ def check(mesh, ckpt, args):
             pair.stage.four_head_refine = False
             pair.stage.local_refine = False
             pair.stage.multicast_index = False
+            pair.stage.multicast_quarters = False
             pair.stage.multicast_after = 0
             pair.stage.screen_rows = False
             pair.stage.ordered_bits = False

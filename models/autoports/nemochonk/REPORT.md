@@ -1,4 +1,4 @@
-Current item: Enable opt-in device sampling of first tokens with request-specific min-p | Started 2026-12-18T09:29:13Z | Next: Verify first-token determinism and all HTTP controls | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
+Current item: Reduce attention index wait with four-reader multicast groups | Started 2026-12-18T09:29:54Z | Next: Run the first-token API probe with opted-in plugin | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1110,3 +1110,5 @@ Estimate 0.27 h of the four-lane budget for a paired shared worker. Each of 16 c
 09:27 UTC. 1797585951 9934742435 dual scan with 128-value regional maxima, B1/4/8/16 card policy 19.59/34.49/60.05/106.11 µs. All tokens and positions exact for greedy, min-p, mixed and unbounded. Additional 54.96 µs improvement at B16, greedy variation +4.13 µs. Run the full trajectory against 1797582989. Expected gain ≤177 µs with full logits, estimate 0.05 h.
 
 09:29 UTC. Preliminary cold HTTP 1797585963 B1 128/4096/32768 TTFT 76.95/687.97/5847.90 ms, saving ~66 and 620 ms on the longer points vs 1797576757. TTFT now 14.7% and 27.1% over the respective targets. Estimate 0.25 h for on-device sampling of first tokens with eligible min-p. Current GPQA/SWE first token is sampled on host with the stock MinPLogitsProcessor and subsequent eligible steps use device min-p. Expected 8–12 ms saved per request at 128. Preserve host behavior with unsupported controls. Model changes are local to this model. The companion plugin capability is opt-in only and applies min-p to the actual prefill request rows.
+
+09:30 UTC. New probe of multicast groups of four. With compressed KV at C1048064, a 16-way broadcast and screening consumed ~12.7 µs per token on source wait and cutoff. Four-way broadcast increases the index DRAM floor from ~1.0 to ~4.1 µs/token, permitting a net gain below ~9.6. Estimate 0.15 h. CPU verification for 2000 layouts and 98,340 schedules.

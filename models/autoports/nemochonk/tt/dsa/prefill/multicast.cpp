@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "io.hpp"
 
-// One core per index shard streams full pairs of 32-key pages. Its
+// Each stream sends pairs of 32-key pages to a single index shard. Its
 // consumers use the normal read path on both edges of the shared range.
 void kernel_main() {
     using namespace pf;
     static_assert(PACKED_KEYS);
     constexpr uint32_t block = get_compile_time_arg_val(5);
-    const auto shard = get_arg_val<uint32_t>(0);
+    const auto stream = get_arg_val<uint32_t>(0);
+    const auto shard = stream % SHARDS;
+    const bool other = stream >= SHARDS;
     const auto pos = TensorAccessor(pa, get_arg_val<uint32_t>(1), POS_BYTES);
     const auto table = TensorAccessor(ta, get_arg_val<uint32_t>(2), TABLE_BYTES);
     const auto ik = TensorAccessor(ia, get_arg_val<uint32_t>(3), 256);
@@ -33,27 +35,42 @@ void kernel_main() {
         }
     };
     const auto meta = get_write_ptr(INFO);
-    noc_async_read(pos.get_noc_addr(0), meta, POS_BYTES);
-    noc_async_read_barrier();
+    const auto pt = get_write_ptr(TEMP) + 8192;
+    if (!other) {
+        noc_async_read(pos.get_noc_addr(0), meta, POS_BYTES);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+#ifdef DYNAMIC_ROWS
+        const uint32_t count = words(meta)[2];
+        words(meta)[2] = count > offset ? count - offset : 0;
+#endif
+        const auto start = words(meta)[0] + offset;
+        const auto lo = shared_begin(start, shard);
+        const auto hi = shared_end(start, valid_rows(meta), shard);
+        if (lo < hi) {
+            const auto bytes = (((hi - 1) / block + 1) * 4 + 63) & ~63u;
+            noc_async_read(table.get_noc_addr(0), pt, bytes < TABLE_BYTES ? bytes : TABLE_BYTES);
+            noc_async_read_barrier();
+        }
+#ifdef MULTICAST_QUARTERS
+        noc_semaphore_set(words(get_semaphore(METADATA_READY)), 1);
+#endif
+    } else {
+        noc_semaphore_wait(words(get_semaphore(METADATA_READY)), 1);
+    }
     invalidate_l1_cache();
     const auto start = words(meta)[0] + offset;
-#ifdef DYNAMIC_ROWS
-    const uint32_t count = words(meta)[2];
-    words(meta)[2] = count > offset ? count - offset : 0;
-#endif
     const auto lo = shared_begin(start, shard);
     const auto hi = shared_end(start, valid_rows(meta), shard);
     if (lo == hi) {
         return;
     }
-    const auto pt = get_write_ptr(TEMP) + 8192;
-    const auto bytes = (((hi - 1) / block + 1) * 4 + 63) & ~63u;
-    noc_async_read(table.get_noc_addr(0), pt, bytes < TABLE_BYTES ? bytes : TABLE_BYTES);
-    noc_async_read_barrier();
-    invalidate_l1_cache();
-    const auto base = get_write_ptr(SUMS);
-    const auto ready = get_semaphore(ARRIVED);
-    noc_semaphore_wait(words(get_semaphore(REGISTER)), READERS);
+    const auto target = get_write_ptr(SUMS);
+    const auto base = target + other * PAIR_BYTES;
+    // Each source has a separate signal word, both aligned like ARRIVED.
+    const auto ready = get_semaphore(other ? 3 : ARRIVED);
+    const auto arrived = get_semaphore(ARRIVED);
+    noc_semaphore_wait(words(get_semaphore(registered(other))), READERS);
     for (uint32_t pair = 0; pair < (hi - lo) / 64; ++pair) {
         const auto slot = pair % PAIRS;
         for (uint32_t page = 0; page < 2; ++page) {
@@ -68,12 +85,12 @@ void kernel_main() {
         // Count acknowledgements separately per slot. A fast consumer
         // releasing slot 1 cannot mask a missing release of slot 0.
         if (pair >= PAIRS) {
-            noc_semaphore_wait(words(get_semaphore(CREDIT + slot)), (pair / PAIRS) * READERS);
+            noc_semaphore_wait(words(get_semaphore(credit_base(other) + slot)), (pair / PAIRS) * READERS);
         }
-        send(base, base + (slot + 1) * PAIR_BYTES, false);
+        send(base, target + (slot + 1) * PAIR_BYTES, false);
         noc_async_write_barrier();
         noc_semaphore_set(words(ready), pair + 1);
-        send(ready, ready, true);
+        send(ready, arrived, true);
         noc_async_write_barrier();
     }
 }

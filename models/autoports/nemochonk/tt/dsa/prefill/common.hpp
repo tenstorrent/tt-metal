@@ -101,8 +101,20 @@ constexpr uint32_t boundary(uint32_t count, uint32_t index) {
 }
 #ifdef MULTICAST_INDEX
 constexpr uint32_t CREDIT = 8, ARRIVED = 11, REGISTER = 12;
-constexpr uint32_t READERS = WORKERS / SHARDS, PAIRS = 3, PAIR_BYTES = 16384;
-static_assert(TOKENS == EPOCH && READERS == 16 && SHARDS == 6 && QUERIES == 8);
+// Each loader reserves 0–4 for its second stream and 5 for metadata.
+// The reader cores keep using their own 0–7 for the original stages.
+constexpr uint32_t METADATA_READY = 5;
+constexpr uint32_t PAIRS = 3, PAIR_BYTES = 16384;
+#ifdef MULTICAST_QUARTERS
+constexpr uint32_t READERS = 4;
+constexpr bool other_stream(uint32_t id) { return id >= WORKERS / 2; }
+#else
+constexpr uint32_t READERS = 16;
+constexpr bool other_stream(uint32_t) { return false; }
+#endif
+constexpr uint32_t credit_base(bool other) { return other ? 0 : CREDIT; }
+constexpr uint32_t registered(bool other) { return other ? 4 : REGISTER; }
+static_assert(TOKENS == EPOCH && WORKERS == 96 && SHARDS == 6 && QUERIES == 8);
 // All 16 query groups on a shard cover this aligned interior. Leave
 // ragged edges, current cache writes and partial windows to direct reads.
 constexpr uint32_t shared_begin(uint32_t start, uint32_t shard) {

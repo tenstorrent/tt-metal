@@ -174,7 +174,7 @@ void kernel_main() {
             };
             // Cache insertion and its normalization alias are now drained.
             if (begin_shared < end_shared) {
-                credit(REGISTER);
+                credit(registered(other_stream(id)));
             }
 #endif
 #ifdef SPLIT_INDEX
@@ -451,7 +451,7 @@ void kernel_main() {
                 // The source can only wrap after every reader released
                 // both pages. No acknowledgement for the final send.
                 if (shared && odd && k + 64 * PAIRS < end_shared) {
-                    credit(CREDIT + slot);
+                    credit(credit_base(other_stream(id)) + slot);
                 }
 #endif
 #ifdef SCAN_PROFILE

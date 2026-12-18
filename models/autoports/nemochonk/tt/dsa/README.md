@@ -647,3 +647,28 @@ touched and untouched cache and index bytes on each rank. At 1797585318
 the B16 default matched all 179,200 routing decisions in each of four
 32K and 4K trajectory and forward comparisons. The eight DSA layers
 cost 2.498 ms per feedback step at 32K.
+
+### Reducing synchronization across index consumers
+
+Job 1797585819 with 16-way multicast and row screening matched every
+output and rank-local ID at 524288 and 1048064, taking 28.08 and
+39.10 µs per token. At the latter the median worker spent 5.91 µs
+issuing reads including waiting for shared keys, 6.79 µs at cutoffs,
+6.89 µs consuming scores and 1.65 µs waiting for the FPU. Moving the
+tilization off the scoring workers would recover at most that 1.65 µs
+under perfect overlap, so leave that experiment on the host.
+
+Estimate 0.20 h for four-way groups. Two independent streams per
+loader on 12 workers raise the DRAM floor from 1.024 to 4.096 µs per
+token at 1M, but limit the lockstep to four groups of queries. Each
+loader sends one stream on each NoC, with distinct credit and ready
+counters. Use only semaphores 0–12 already present on the local
+sources. Target 3 µs savings from the combined 12.7 µs issue and
+cutoff time. Keep the direct fallback for all partial windows and the
+full shared-range edges, with no new static buffers.
+
+Implementation and host validation took 0.04 h. On 2000 synthetic
+worker layouts, the physical packet coverage, source channel and credit
+destination matched for every reader. Three progression runs with
+direct spans 0 and 32768, including the original 16-reader mode, passed
+98,340 rank/offset schedules and all key starts through 1M.

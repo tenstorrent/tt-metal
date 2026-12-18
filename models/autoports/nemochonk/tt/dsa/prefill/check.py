@@ -69,6 +69,7 @@ def run(
     prefetch_index,
     scan_profile,
     multicast_index,
+    multicast_quarters,
     multicast_after,
     check_transport,
     screen_rows,
@@ -177,6 +178,7 @@ def run(
         scan_profile=scan_profile,
         local_refine=local_refine,
         multicast_index=multicast_index,
+        multicast_quarters=multicast_quarters,
         multicast_after=multicast_after,
         screen_rows=screen_rows,
         **options,
@@ -313,7 +315,9 @@ def run(
         print(f"prefill DSA {dt*1e3:.4f} ms, {dt*1e6/tokens:.4f} us/token with index readback enabled")
         torch.testing.assert_close(read(), got, rtol=0, atol=0)
     if check_transport:
-        assert local_refine or four_head_refine or multicast_index or multicast_after or screen_rows
+        assert (
+            local_refine or four_head_refine or multicast_index or multicast_quarters or multicast_after or screen_rows
+        )
         control = upload(torch.full((capacity, 1024), torch.nan, dtype=torch.bfloat16))
         control_ids = upload(torch.full((capacity, 2048), -1, dtype=torch.int32))
         reference = bind(
@@ -369,6 +373,7 @@ def main():
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--scan-profile", action="store_true")
     parser.add_argument("--multicast-index", action="store_true")
+    parser.add_argument("--multicast-quarters", action="store_true")
     parser.add_argument("--multicast-after", type=int, default=0)
     parser.add_argument("--screen-rows", action="store_true")
     parser.add_argument("--check-transport", action="store_true")
@@ -483,6 +488,7 @@ def main():
                 a.prefetch_index,
                 a.scan_profile,
                 a.multicast_index,
+                a.multicast_quarters,
                 a.multicast_after,
                 a.check_transport,
                 a.screen_rows,

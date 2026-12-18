@@ -44,6 +44,7 @@ class DSA:
     four_head_refine = False
     local_refine = False
     multicast_index = False
+    multicast_quarters = False
     multicast_after = 0
     screen_rows = False
     paired = False
@@ -156,6 +157,7 @@ class DSA:
                     split_merge=self.split_merge,
                     screen_rows=self.screen_rows,
                     multicast_index=self.multicast_index,
+                    multicast_quarters=self.multicast_quarters,
                     multicast_after=self.multicast_after,
                     four_head_refine=self.four_head_refine,
                     local_refine=self.local_refine,

@@ -13,7 +13,7 @@ KERNELS = Path(__file__).resolve().parent
 def _destinations(points):
     """Cover exact physical NoC targets without crossing holes in the worker grid."""
     pending = set(points)
-    assert len(pending) == 16
+    assert len(pending) == len(points) and len(points) in (4, 16)
     packets = []
     while pending:
         # Starting at the lower left, grow the largest complete rectangle.
@@ -34,7 +34,7 @@ def _destinations(points):
         hi, end = max(best)
         packets.append(((x << 16) | y, (hi << 16) | end, len(best)))
         pending.difference_update(best)
-    assert sum(n for _, _, n in packets) == 16
+    assert sum(n for _, _, n in packets) == len(points)
     # Verify the encoded rectangles independently of the cover builder.
     reached = set()
     for lo, hi, n in packets:
@@ -98,6 +98,7 @@ def bind(
     prefetch_index=False,
     scan_profile=False,
     multicast_index=False,
+    multicast_quarters=False,
     multicast_after=0,
     screen_rows=False,
 ):
@@ -133,6 +134,7 @@ def bind(
     if own_queries:
         assert fabric and n // shards * cluster == tokens
         assert tokens <= 512
+    multicast_index |= multicast_quarters
     if multicast_after:
         assert 0 < multicast_after <= 131072 and multicast_after % 64 == 0
         multicast_index = True
@@ -146,22 +148,34 @@ def bind(
         shape = [[(x, y) for y in (2 * s, 2 * s + 1) for x in range(8)] for s in range(5)]
         shape.append([(x, y) for y in range(8) for x in (8, 9)])
 
+        readers = 4 if multicast_quarters else 16
+
         def plan(transpose):
             destinations = []
             groups = []
             for rect in shape:
                 members = [ttnn.CoreCoord(y, x) if transpose else ttnn.CoreCoord(x, y) for x, y in rect]
-                points = [(c.x, c.y) for c in map(mesh.worker_core_from_logical_core, members)]
                 groups.append(members)
-                destinations.append(_destinations(points))
+            for start in range(0, 16, readers):
+                for group in groups:
+                    points = [
+                        (c.x, c.y) for c in map(mesh.worker_core_from_logical_core, group[start : start + readers])
+                    ]
+                    destinations.append(_destinations(points))
             cost = (max(map(len, destinations)), sum(map(len, destinations)))
             return cost, groups, destinations
 
         _, groups, destinations = min((plan(False), plan(True)), key=lambda layout: layout[0])
         workers = [group[g] for g in range(16) for group in groups]
         loaders = [ttnn.CoreCoord(10, 2 * s) for s in range(5)] + [ttnn.CoreCoord(8, 8)]
+        if multicast_quarters:
+            loaders.extend([ttnn.CoreCoord(10, 2 * s + 1) for s in range(4)])
+            loaders.extend([ttnn.CoreCoord(8, 9), ttnn.CoreCoord(9, 8)])
         loader_cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in loaders])
         loader_xy = [(c.x << 16) | c.y for c in map(mesh.worker_core_from_logical_core, loaders)]
+        # Each stream handles one shard for a consecutive set of query groups.
+        # A second pass through the loaders uses their opposite data mover.
+        sources = [loader_xy[(i % shards + (i // (shards * readers)) * shards) % len(loaders)] for i in range(n)]
         sender = ttnn.CoreCoord(10, 9)
     else:
         workers = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
@@ -304,6 +318,8 @@ def bind(
         cache_options.append(("DENSE_GROUPS", "1"))
     if multicast_index:
         cache_options.extend([("MULTICAST_INDEX", "1"), ("MULTICAST_AFTER", str(multicast_after))])
+    if multicast_quarters:
+        cache_options.append(("MULTICAST_QUARTERS", "1"))
     if scan_profile:
         assert timing is not None and own_queries and queries == 8 and pos.shape[-1] <= 256
         assert split_merge and share_cutoff and prefetch_index and not (peer_index or tagged_index or split_direct)
@@ -449,7 +465,7 @@ def bind(
                 rank,
                 exchange.xy if exchange else 0,
                 row_offset,
-                *([loader_xy[i % shards]] if multicast_index else []),
+                *([sources[i]] if multicast_index else []),
                 *([trace.buffer_address()] if probe is not None else []),
             ]
             cr[c.x][c.y] = [i, rank]
@@ -469,18 +485,24 @@ def bind(
                 ]
             )
         if multicast_index:
-            loader_rt = ttnn.RuntimeArgs()
-            for s, c in enumerate(loaders):
-                loader_rt[c.x][c.y] = [
-                    s,
-                    pos.buffer_address(),
-                    table.buffer_address(),
-                    ik_cache.buffer_address(),
-                    row_offset,
-                    len(destinations[s]),
-                    *(v for packet in destinations[s] for v in packet),
-                ]
-            kernels.append(kernel("multicast.cpp", loader_rt, ttnn.ReaderConfigDescriptor(), loader_cores))
+            streams = [ttnn.ReaderConfigDescriptor()]
+            if multicast_quarters:
+                streams.append(ttnn.WriterConfigDescriptor())
+            assert len(destinations) == len(streams) * len(loaders)
+            for channel, config in enumerate(streams):
+                loader_rt = ttnn.RuntimeArgs()
+                for j, c in enumerate(loaders):
+                    packets = destinations[j + len(loaders) * channel]
+                    loader_rt[c.x][c.y] = [
+                        channel * shards + j % shards,
+                        pos.buffer_address(),
+                        table.buffer_address(),
+                        ik_cache.buffer_address(),
+                        row_offset,
+                        len(packets),
+                        *(v for packet in packets for v in packet),
+                    ]
+                kernels.append(kernel("multicast.cpp", loader_rt, config, loader_cores))
         return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
 
     program = exchange.program(ct, build, projected if own_queries else None, dense_groups) if exchange else build(0)

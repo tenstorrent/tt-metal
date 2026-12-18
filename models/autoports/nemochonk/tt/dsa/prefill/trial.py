@@ -32,6 +32,7 @@ def main():
         "four_head_refine",
         "local_refine",
         "multicast_index",
+        "multicast_quarters",
         "screen_rows",
         "paired",
         "burst",
