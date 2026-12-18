@@ -109,3 +109,89 @@ Copy the HC-mix sections of moe_layer.cpp (marked "HC mix") and the matching par
   hub: hub_norm only (no hub_down). Reducers: `red_down`.
 - **Accuracy.** fp32 partials and an fp32 reduction. h/inj are bf16 as before. The test result is unchanged:
   hyper-delta PCC vs the fp32 golden is 0.999824 (B=1) and 0.999835 (B=32); mixed x PCC is 0.99992.
+
+## GDN port (gdn_layer.cpp / gdn_layer.py, done)
+
+**What was ported**
+- Reducers on GDN cores 99..107. They are idle during the mix, and the GDN cores had ~230 KB of L1 below the HC-core
+  peak. `rdp` / `rh` / `rt1` are allocated last on RED; `rcs` (the 12 const tiles) sits on core 107 only.
+- The reducer NCRISC takes its dp partials **before** the GDN const reads. Those reads queue behind the GO-time DRAM
+  traffic until ~70 us, and with them first the h multicast slipped to 58 us.
+- Rows-limited ss / ssl / dp sends, hcst multicast (SEM_R 1 = consts, 2 = r), and GO polled together with the leaders'
+  sums of squares on the hub. HC NCRISC polls the mix semaphores while it waits for GO.
+- `hc_up_gate_b(B)`. The hub runs `hub_norm` only.
+
+**GDN-specific changes (measured)**
+1. **HC proj/out weight reads are chunked.** They go out in 8-tile chunks with at most `rd_cap` = 8 chunks in flight
+   (dynamic-NOC read counters), polling the mix in between. One big `noc_async_read` stalled the HC NCRISC: HC r was
+   pushed at 37-41 us instead of 23. With caps of 8 / 16 / 32, xf was ready at 52 / 55-59 / 63-69 us.
+2. **dp goes on BRISC's own NOC (`dp_noc` = 0), unlike moe_layer.** Here NCRISC's NOC carries the projection-weight
+   reads. Measured dp sent: B=1 32 us on NOC0 vs 67-72 on NOC1; B=32 51 us vs 69.
+
+**Result** (chip0, `tests/test_fused_gdn_layer.py`, all four configs PASS). Worst per-user state PCC is 0.9999996 /
+0.999998 / 0.9999956 / 0.9999915 for EMB0 B1 / EMB0 B32 / EMB1 B1 / EMB1 B32; chips are identical. CB end 0x171fc0
+against the lowest L1 buffer at 0x17ef80 with open_q4_mesh (+72 KB), so 52 KB is left.
+
+| config | xf multicast before -> after (us) | hn written (end) before -> after (us) |
+|---|---|---|
+| EMB0 B=1 | 84.5 -> 52.6 | 166.8 -> 150.4 |
+| EMB0 B=32 | 80.3 -> 74.1 | 725.4 -> 729.7 (noise; the GDN S update dominates) |
+| EMB1 B=1 | 125.0 -> 98.0 | 202.1 -> 194.3 |
+| EMB1 B=32 | 116.1 -> 108.6 | 763.8 -> 761.3 |
+
+Weights-in to xf at B=1 is now ~33 us, down from 60.6 (the ~25 us expected was against xf at ~45).
+
+**Why the end-to-end gain is smaller than the mix gain.** The projection now waits for its weights, not for xf.
+Proj weights are ready at 86 us on the HC cores and 62 us on the proj-only cores. The 13.4 MB wp + 4.5 MB wo per chip
+stream from GO (~21 us) at ~270 GB/s.
+
+Next steps:
+- Have the HC cores issue their wp read right after their own HC blob, not after GO.
+- Move proj N tiles off the HC cores.
+- Raise the DRAM efficiency of the 157 concurrent weight streams (see the bank-map note below and docs/MOE_LAYER.md).
+- EMB1 additionally spends ~62 us on the embedding gather before the mix starts. Not touched here.
+
+## Packed all-reduce at B <= 16 (allreduce.hpp, used by gdn_layer and moe_layer)
+
+**Bound.** The fabric step cost 7.7-10.5 us: 32 packets of 2 KB per link at ~250-300 ns each. The link time per packet
+is 41 ns, so per-packet overhead dominates. The fabric slot payload is 2 KB max. At B <= 8 only rows 0..7 of each bf16
+partial tile are live (512 B), so 4 tiles fit in one packet, giving 8 packets per link. Expected: ~2 us plus a ~0.7 us
+NOC forward, i.e. -5..7 us. At B <= 16 it is 2 tiles per packet (-3..4 us). At B > 16 it is unchanged.
+
+**Design.**
+- `ar::hc_push_packed`: HC core j writes rows < r8 of faces 0 and 1 into the gather buffer at `j * piece`, so the
+  packed layout is built by the gather itself.
+- `ar::fabric_send_packed`: link 0 / link 1 each send half of the 64 / g packets, each to the group's first HC core
+  (the carrier), as a fused write into rb plus an increment of its global semaphore.
+- `ar::hc_recv_packed`:
+  - The carrier forwards the other g - 1 pieces to its neighbours' rb slots and increments their global semaphores.
+  - Each core zero-fills its rr tile from MEM_ZEROS and copies its piece in. Rows >= r8 are zero; they belong to
+    inactive users.
+- It reuses the persistent rb and global semaphores, so no new L1 buffers were added. A neighbour's rb (par) is
+  written only by its carrier in the current program.
+
+**Measured** (yp sent -> fabric done, chip0):
+
+| layer | before | after |
+|---|---|---|
+| MoE B=1 | 7.7-10.5 us | 2.9-4.6 us |
+| GDN B=1 | 7.3 us | 3.0 us |
+
+MoE B=1 end: 105.7-109.4 -> 101.9-103.4 us. Accuracy unchanged: MoE hyper delta 0.999824; GDN all four configs PASS.
+
+## Bank map per chip (tools/bank_map.py)
+
+`get_optimal_dram_bank_to_logical_worker_assignment` on each chip as a 1x1 submesh:
+
+| | NOC1 (banks 0..7) | NOC0 (banks 0..7) |
+|---|---|---|
+| chip0 | (0,0) (0,8) (0,2) (0,5) (6,0) (6,8) (6,2) (6,5) | (0,9) (0,0) (0,7) (0,3) (6,9) (6,1) (6,6) (6,4) |
+| chip1 | (0,0) (0,8) (0,2) (0,5) **(5,0) (5,8) (5,2) (5,5)** | (0,9) (0,0) (0,7) (0,3) **(5,9) (5,1) (5,6) (5,4)** |
+
+Virtual NOC coordinates of the logical grid are identical on both chips (translated). The mesh-level call returns
+chip0's map.
+
+Consequence: on chip1 the right-hand banks 4..7 are nearest to logical column 5, not 6, because the harvested columns
+differ. Every placement that uses the mesh map puts chip1's right-side readers one column off: the MoE experts
+(columns 6,7) and `near_banks`. This explains the chip0 / chip1 split in the near-bank A/B (chip1 -2.5 us, chip0 +3 us).
+Per-chip placement would need per-chip runtime args (the programs are already built per mesh coordinate).
