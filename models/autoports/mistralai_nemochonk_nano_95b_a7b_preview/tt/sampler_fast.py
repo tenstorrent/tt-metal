@@ -212,8 +212,9 @@ class LocalTopK:
 
         rd = kd("topk_reader.cpp", [(c, [i * n]) for i, c in enumerate(cores)], 2,
                 dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0))
-        # NEMOCHONK_SAMPLER_TOPK_WRITER=2: the faster merge (topk_writer2.cpp), opt-in until its device check passes
-        writer = "topk_writer2.cpp" if os.environ.get("NEMOCHONK_SAMPLER_TOPK_WRITER", "1") == "2" else "topk_writer.cpp"
+        # the faster merge (topk_writer2.cpp) by default since job topk2 (a00619cfb0b: exact vs torch.topk, test_sampler_card
+        # and test_draw PASS, LocalTopK 143 -> 76.8 us); NEMOCHONK_SAMPLER_TOPK_WRITER=1 keeps topk_writer.cpp
+        writer = "topk_writer2.cpp" if os.environ.get("NEMOCHONK_SAMPLER_TOPK_WRITER", "2") == "2" else "topk_writer.cpp"
         wr = kd(writer, [(c, [i] + merge) for i, c in enumerate(cores)], 5,
                 dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1))
         cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False,
