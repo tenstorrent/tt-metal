@@ -14,7 +14,8 @@ void kernel_main() {
     const uint32_t items = get_arg_val<uint32_t>(a++);
     read_tiles(cst, cb_c, 0, gc_n_const, FP);
     cb_reserve_back(cb_ga, 2);
-    const uint32_t raw = get_write_ptr(cb_ga);  // scratch (never pushed)
+    cb_reserve_back(cb_kraw, 12);
+    const uint32_t raw = get_write_ptr(cb_ga), kraw = get_write_ptr(cb_kraw);  // scratch (never pushed)
     for (uint32_t it = first; it < first + items; ++it) {
         const uint32_t h = it / nch, c = it % nch;
         noc_async_read_page(c, g, raw);
@@ -26,7 +27,7 @@ void kernel_main() {
         cb_reserve_back(cb_b, 3);
         beta_tiles(raw + FP, h, get_write_ptr(cb_b));
         cb_push_back(cb_b, 3);
-        read_rows_t(k, K_TILES_ROW, 4, h, c, 0, cb_k);
-        read_rows_t(v, V_TILES_ROW, 2, h, c, 0, cb_v);
+        read_rows_t(k, K_TILES_ROW, 4, h, c, kraw, cb_k);
+        read_rows_t(v, V_TILES_ROW, 2, h, c, kraw, cb_v);
     }
 }

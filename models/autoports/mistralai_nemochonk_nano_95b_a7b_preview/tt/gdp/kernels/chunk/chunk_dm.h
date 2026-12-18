@@ -32,27 +32,38 @@ FORCE_INLINE void write_tiles(const A& acc, uint32_t cb, uint32_t first, uint32_
     noc_async_write_barrier();
     cb_pop_front(cb, n);
 }
-// rows of (head h, chunk c) in t-major order (row r = 3 t + j of row tile r / 32): each 32 B face row of the j-major
-// source tiles (col tile (6 j + h) * per + ct of chunk row c) read from DRAM straight into its place (the RISC-V
-// word copy through a staging tile took ~70 us per item). per = column tiles per (j, h): 4 for K, 2 for V.
+// rows of (head h, chunk c) in t-major order (row r = 3 t + j of row tile r / 32): the j-major source tiles
+// (col tile (6 j + h) * per + ct of chunk row c) read into the scratch, then each 32 B face row copied into place by
+// the RISC-V (plain loads / stores, so they pipeline; 32 B DRAM reads straight into place are not 64 B aligned).
+// per = column tiles per (j, h): 4 for K, 2 for V.
 template <typename A>
-FORCE_INLINE void read_rows_t(const A& acc, uint32_t tiles_row, uint32_t per, uint32_t h, uint32_t c, uint32_t,
+FORCE_INLINE void read_rows_t(const A& acc, uint32_t tiles_row, uint32_t per, uint32_t h, uint32_t c, uint32_t scratch,
                               uint32_t cb) {
-    cb_reserve_back(cb, 3 * per);
-    const uint32_t out = get_write_ptr(cb);
     for (uint32_t j = 0; j < 3; ++j) {
         for (uint32_t ct = 0; ct < per; ++ct) {
-            const uint64_t src = get_noc_addr(c * tiles_row + (6 * j + h) * per + ct, acc);
+            noc_async_read_page(c * tiles_row + (6 * j + h) * per + ct, acc, scratch + (j * per + ct) * BF);
+        }
+    }
+    cb_reserve_back(cb, 3 * per);
+    const uint32_t out = get_write_ptr(cb);
+    noc_async_read_barrier();
+    for (uint32_t j = 0; j < 3; ++j) {
+        for (uint32_t ct = 0; ct < per; ++ct) {
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(scratch + (j * per + ct) * BF);
             for (uint32_t t = 0, r = j; t < 32; ++t, r += 3) {  // row r = 3 t + j
                 const uint32_t ri = r & 31;
-                const uint32_t dst = out + ((r >> 5) * per + ct) * BF + ((ri >> 4) * 512 + (ri & 15) * 16) * 2;
-                const uint32_t so = ((t >> 4) * 512 + (t & 15) * 16) * 2;
-                noc_async_read(src + so, dst, 32);              // columns 0..15 (face 0 / 2)
-                noc_async_read(src + so + 512, dst + 512, 32);  // columns 16..31 (face 1 / 3)
+                uint32_t* d = reinterpret_cast<uint32_t*>(out + ((r >> 5) * per + ct) * BF) + (ri >> 4) * 256 +
+                              (ri & 15) * 8;
+                const uint32_t* sp = src + (t >> 4) * 256 + (t & 15) * 8;
+#pragma GCC unroll 8
+                for (uint32_t w = 0; w < 8; ++w) {
+                    d[w] = sp[w];        // columns 0..15 (face 0 / 2)
+                    d[128 + w] = sp[128 + w];  // columns 16..31 (face 1 / 3)
+                }
             }
         }
     }
-    noc_async_read_barrier();
+    __asm__ volatile("" ::: "memory");
     cb_push_back(cb, 3 * per);
 }
 // ---- gates on the reader (RISC-V, double precision): exact fp32 log-decay tiles for the compute's SFPU passes.
