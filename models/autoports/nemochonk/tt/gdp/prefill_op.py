@@ -93,7 +93,7 @@ def stage(
     """
     assert rows > 0 and groups >= 1 and lane >= 0 and start >= 0
     if packed_gdp:
-        assert rows == 2048 and panels and metadata is not None and start == 0
+        assert rows in (512, 1024, 2048) and panels and metadata is not None and start == 0
         assert diagnostic is None and profile is None and sync is not None
     if batch_masks:
         assert direct and cache_weights and reuse_tail

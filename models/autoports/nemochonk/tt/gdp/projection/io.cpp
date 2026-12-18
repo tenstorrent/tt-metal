@@ -53,10 +53,16 @@ void kernel_main() {
 #else
     const uint64_t notify = get_noc_addr(peer >> 16, peer & 65535, arrival);
 #endif
-#ifdef NEMO_HEAD_READY
+#if defined(NEMO_PUBLISH_X) || defined(NEMO_HEAD_READY)
+#ifdef NEMO_PUBLISH_X
+    // An early publication from the predecessor must never substitute
+    // for the successor acknowledging its final read of our first slot.
+    const uint32_t retired = get_semaphore(2);
+#else
     // Without a global barrier, even the last cached slice must remain
     // available to the successor. Keep that credit separate from arrivals.
     const uint32_t retired = get_semaphore(6);
+#endif
     auto released = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(retired);
     const uint64_t ack = get_noc_addr(peer >> 16, peer & 65535, retired);
     constexpr uint32_t posted = 1;
@@ -75,11 +81,15 @@ void kernel_main() {
 #ifdef NEMO_JOINT_X
     reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
 #endif
+#ifdef NEMO_PUBLISH_X
+    uint32_t prefetched = 0;
+#else
     bool prefetched = false;
+#endif
     const auto entry_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(get_arg_val<uint32_t>(sync)));
 #endif
 #endif
-#if defined(NEMO_ROTATE_W1) || (defined(NEMO_AHEAD_X) && !defined(NEMO_HEAD_READY))
+#if defined(NEMO_ROTATE_W1) || (defined(NEMO_AHEAD_X) && !defined(NEMO_HEAD_READY) && !defined(NEMO_PUBLISH_X))
     constexpr uint32_t notifications = 4 * posted + 1;  // four X blocks and a final read acknowledgment
 #else
     [[maybe_unused]] constexpr uint32_t notifications = 4;
@@ -227,6 +237,10 @@ void kernel_main() {
                             // The previous panel has already filled both K0 and K1.
                             continue;
                         }
+#elif defined(NEMO_PUBLISH_X)
+                        if (!col && step < prefetched) {
+                            continue;
+                        }
 #elif defined(NEMO_AHEAD_X)
                         if (!col && !step && prefetched) {
                             // This is the normal publication point. Never let
@@ -371,6 +385,32 @@ void kernel_main() {
                     noc_async_read(get_noc_addr(peer >> 16, peer & 65535, cache_base), get_write_ptr(2), slices * 6144);
                     noc_async_read_barrier();
                     cb_push_back(2, 3 * slices);
+                }
+#elif defined(NEMO_PUBLISH_X)
+                // Skip any speculative operation that would delay the normal
+                // release. Step 0 is our owned slice on both cache parities.
+                prefetched = 0;
+                if (next < rows && *entry_ready >= required && *released >= next / 128 &&
+                    cb_pages_reservable_at_back(52, 3 * slices)) {
+                    cb_reserve_back(52, 3 * slices);
+                    W1_TIMER(1, fetch_x(next, index % 2, cache_base));
+                    cb_push_back(52, 3 * slices);
+                    W1_TIMER(4, {
+                        noc_semaphore_inc(notify, posted);
+                        noc_async_atomic_barrier();
+                    });
+                    prefetched = 1;
+                    if (NEMO_PUBLISH_X == 3 && *peer_ready >= next / 128 * notifications + posted &&
+                        cb_pages_reservable_at_back(2, 3 * slices)) {
+                        cb_reserve_back(2, 3 * slices);
+                        W1_TIMER(3, {
+                            noc_async_read(
+                                get_noc_addr(peer >> 16, peer & 65535, cache_base), get_write_ptr(2), slices * 6144);
+                            noc_async_read_barrier();
+                        });
+                        cb_push_back(2, 3 * slices);
+                        prefetched = 2;
+                    }
                 }
 #else
 #ifdef NEMO_HEAD_READY

@@ -372,3 +372,39 @@ including the direct W1 schedule's five preparer groups. The direct probe
 adds the 9–13 range and interleaved lengths up to 255, while preserving
 the original examples, slot checks and assertions. In an HTTP sweep
 the same pair of switches enables the optional paths.
+
+## Narrow segmented GDP validation
+
+At 17:00 UTC the estimate was 0.08 agent hours for the standalone
+occupancy experiment. Through CPU checks the work took 0.05 hours.
+Job 1797612997 used mode 5658840892669947 with one T2048 segmented GDP
+program per layer. Its 16 by 128-token time was 326.00 ms against
+562.89 ms for four width-four groups on the same reservation and
+989.41 ms for independent prompts. The captured B16 traces used
+96,509,952 bytes. The first four complete cases, including padding and
+ragged lengths, matched logits, full cache bytes and sampled expert
+layer observations. The last ragged case matched logits and state but
+hit a test error. The serial expert observer trimmed every request to
+the first request's length before comparison. It now takes each
+request's own length, and all short-only cases check each expert
+observation regardless of the second request's length.
+
+Sharing GDP weights over four 128-row prompts instead of four separate
+reads reduces the input bandwidth floor by about 5.8 ms per chip. The
+corresponding eight-way saving is 13.5 ms. Using observed short
+projection costs and the T2048 rate gives larger estimated wall
+reductions of 25–35 ms over four requests and 58–75 ms over eight.
+These remain projections until measured. The four-prompt trace uses
+the 512-row panel path, while 8 and 16 stream 1024 and 2048 rows.
+The width-four fallback inside a wider trace still uses independent GDP
+programs for timing and exactness controls.
+
+Run `tt.check_packed --pack-prefill 4 --pack-gdp --mode 5658840892669947
+--trials 2` with short goldens and the usual weight cache, then repeat
+at 8 and 16. Each width checks permuted active slots, unused slots,
+full cache tensors, all logits, the complete lane metadata page on
+all ranks and the first and last expert layer outputs, inputs, updates
+and selected routes. The CPU test suite passed 105 checks. Isolated C++
+checks also exercised 563,472 scan-writer segment schedules including
+empty suffixes, all 128 valid lengths and both gate configurations.
+The segmented path remains optional.

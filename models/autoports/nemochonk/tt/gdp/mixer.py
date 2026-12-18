@@ -240,6 +240,9 @@ class ProjectionPair:
         head_ready = sync.head_ready and stop == 1
         if head_ready:
             assert len(layout.assignments) == 38 and up_cols == 4 and rows <= 4096
+        publish_x = ((self.mode >> 60) & 3) if ahead else 0
+        if publish_x:
+            assert publish_x in (1, 3) and directed and not joint and not head_ready and sync.direct_groups
         if directed or joint or head_ready:
             assert share == 2 and ahead and not self.mode & (1 << 42)
         if share:
@@ -249,6 +252,10 @@ class ProjectionPair:
             peers = {b * layout.readers + r: c for c, b, r, _ in layout.assignments}
             assert len(peers) % 2 == 0
             sync.cores.setdefault(1, {}).update({(c.x, c.y): c for c in peers.values()})
+            if publish_x:
+                # W2 uses this slot only on the disjoint helper and sender grids.
+                assert not set(sync.cores.get(2, {})).intersection((c.x, c.y) for c in peers.values())
+                sync.cores.setdefault(2, {}).update({(c.x, c.y): c for c in peers.values()})
             peer_xy = coords(self.mesh, [peers[i] for i in range(len(peers))])
             if directed:
                 sources, targets = cache_routes(peers, directed)
@@ -453,6 +460,7 @@ class ProjectionPair:
                 + ([("NEMO_JOINT_X", str(joint))] if joint and name == "io" else [])
                 + ([("NEMO_ROTATE_W1", "1")] if rotate and name == "io" else [])
                 + ([("NEMO_AHEAD_X", "1")] if ahead and name in ("io", "ordered") else [])
+                + ([("NEMO_PUBLISH_X", str(publish_x))] if publish_x and name in ("io", "ordered") else [])
                 + ([("NEMO_OVERLAP_X", "1")] if ahead and self.mode & (1 << 42) and name in ("io", "ordered") else [])
                 + (
                     [("NEMO_PAIR_PUBLISH", "1")]
@@ -588,7 +596,7 @@ class ProjectionPair:
     ):
         stage = self.stage
         if packed_gdp:
-            assert not self.dsa and rows == 2048 and not (start or row_offset or lane)
+            assert not self.dsa and rows in (512, 1024, 2048) and not (start or row_offset or lane)
             assert self.mode & 65536 and wide is not None and cache is not None and metadata is not None
 
         def temp(tag, width, pages=1):

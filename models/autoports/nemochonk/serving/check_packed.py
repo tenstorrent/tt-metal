@@ -159,6 +159,8 @@ def main():
     args.coalesce_ms = resolved.coalesce_ms
     args.trace_bytes = resolved.trace_bytes
     if args.pack_gdp and args.pack_mixed:
+        if args.pack_prefill != 16:
+            p.error("The mixed length probe requires --pack-prefill 16")
         if args.chunk < max(map(sum, MIXED)):
             p.error("Mixed HTTP validation needs --chunk 2048 or larger")
         profile["mixed_prompt_lengths"] = MIXED

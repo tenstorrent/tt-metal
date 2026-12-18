@@ -11,7 +11,7 @@ class Packed:
     pack_gdp = os.getenv("NEMO_PACK_GDP") == "1"
     pack_mixed = os.getenv("NEMO_PACK_MIXED") == "1"
 
-    def __init__(self, model, cache, width):
+    def __init__(self, model, cache, width, *, fallback=False):
         from .gdp.mixer import ProjectionPair
 
         prompt = model.prompt
@@ -19,14 +19,14 @@ class Packed:
         if width not in (4, 8, 16) or rows > prompt.sizes[-1] or width > model.capacity:
             raise ValueError("Packing needs 4, 8 or 16 lanes within the allocated prompt workspace")
         self.width = width
-        self.fallback = Packed(model, cache, 4) if width > 4 else None
+        self.fallback = Packed(model, cache, 4, fallback=True) if width > 4 else None
         self.rt = rt = prompt.rt
         self.tokens = prompt.tokens
         self.host = prompt.host_tokens
         self.trace = None
         # One (state slot, valid rows) pair per 128-token segment. The
         # four-user fallback stays on the original serial mixer schedule.
-        self.gdp = rt.zeros(1, 32) if self.pack_gdp and width == 16 else None
+        self.gdp = rt.zeros(1, 32) if self.pack_gdp and not fallback else None
         self.metadata = [rt.zeros(1, 32) for _ in range(width)]
         self.tables = [rt.zeros(*prompt.table.shape) for _ in range(width)]
         self.final = [rt.zeros(1, 32) for _ in range(width)]

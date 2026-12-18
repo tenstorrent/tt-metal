@@ -176,6 +176,8 @@ class BurstTests(unittest.TestCase):
             (["--pack-gdp", "--pack-mixed"], ("1", "1")),
             (["--no-pack-gdp", "--pack-mixed", "--pack-prefill", "4"], ("0", "1")),
             (["--pack-gdp", "--no-pack-mixed"], ("1", "0")),
+            (["--pack-gdp", "--pack-prefill", "4"], ("1", "0")),
+            (["--pack-gdp", "--pack-prefill", "8"], ("1", "0")),
         ):
             with (
                 patch.object(sys, "argv", ["spec_sweep", str(self.root), "--dry-run", *flags]),
@@ -184,11 +186,11 @@ class BurstTests(unittest.TestCase):
                 spec_sweep.main()
             effective = json.loads(handle.getvalue())["flags"]
             settings = launch.options(["--path", str(self.root), *effective])
-            directory = self.root / "".join(expected)
+            directory = self.root / ("".join(expected) + str(settings.pack_prefill))
             directory.mkdir()
             env, _ = launch.command(settings, directory)
             self.assertEqual((env["NEMO_PACK_GDP"], env["NEMO_PACK_MIXED"]), expected)
-        for bad in (["--pack-gdp", "--pack-prefill", "4"], ["--pack-mixed", "--pack-prefill", "0"]):
+        for bad in (["--pack-gdp", "--pack-prefill", "0"], ["--pack-mixed", "--pack-prefill", "0"]):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 launch.options(bad)
 

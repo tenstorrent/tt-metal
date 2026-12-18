@@ -404,25 +404,31 @@ class GeneratorTest(unittest.TestCase):
         # copies just the last three live rows, possibly across two chunks
         # owned by different workers. Their global addresses must agree
         # with the scan writer, including unaligned tails.
+        for width, minimum in ((4, 3), (8, 6), (16, 9)):
+            with self.subTest(width=width):
+                self._gdp_segments(width, minimum)
+
+    def _gdp_segments(self, width, minimum):
         seen = set()
-        for active in (14, 15, 16):
-            for start in range(0, 128, 14):
+        for active in range(minimum, width + 1):
+            for start in range(0, 128, min(minimum, 14)):
                 chunks = [range((start + i) % 128 + 1) for i in range(active)]
                 lanes = [(i * 7 + start) % 16 for i in range(active)]
                 pairs = Packed.segment_table(chunks, lanes).reshape(16, 2).tolist()
+                self.assertEqual(pairs[active:], [[0, 0]] * (16 - active))
                 seen.update(map(len, chunks))
                 for groups in (5, 6):
                     writes = set()
                     credits = []
                     for owner in range(groups):
-                        for chunk in range(owner, 256, groups):
+                        for chunk in range(owner, width * 16, groups):
                             credits.append(chunk)
                             base = 8 * chunk
                             segment, offset = divmod(base, 128)
                             left = max(0, pairs[segment][1] - offset)
                             if left < 11:
                                 writes.update(range(base + max(0, left - 3), base + min(left, 8)))
-                    self.assertEqual(sorted(credits), list(range(256)))
+                    self.assertEqual(sorted(credits), list(range(width * 16)))
                     state = {}
                     for segment, (lane, count) in enumerate(pairs):
                         if count:
@@ -442,14 +448,14 @@ class GeneratorTest(unittest.TestCase):
         model, gen, runtime, backend = engine(16, 128)
         calls = []
 
-        def bind(width):
+        def bind(width, *, fallback=False):
             group = Packed.__new__(Packed)
             group.width = width
-            group.fallback = None if width == 4 else bind(4)
+            group.fallback = None if width == 4 else bind(4, fallback=True)
             group.rt = runtime
             group.host = runtime.zeros(64, 32)
             group.tokens = group.host.clone()
-            group.gdp = runtime.zeros(1, 32) if width == 16 else None
+            group.gdp = runtime.zeros(1, 32) if not fallback else None
             group.metadata = [runtime.zeros(1, 32) for _ in range(width)]
             group.tables = [runtime.zeros(1, 32) for _ in range(width)]
             group.final = [runtime.zeros(1, 32) for _ in range(width)]
@@ -479,6 +485,7 @@ class GeneratorTest(unittest.TestCase):
             return group
 
         for width, cases in [
+            (4, [(8, [4, 4]), (7, [4, 4]), (4, [4]), (3, [4]), (2, [])]),
             (16, [(16, [16]), (15, [16]), (14, [16]), (13, [4] * 3), (8, [4] * 2), (2, [])]),
             (8, [(16, [8, 8]), (12, [8, 4]), (8, [8]), (7, [8]), (6, [8]), (5, [4]), (2, [])]),
         ]:
@@ -486,7 +493,7 @@ class GeneratorTest(unittest.TestCase):
             before = runtime.traces.copy()
             group.capture()
             group.capture()
-            self.assertEqual(len(runtime.traces), len(before) + 2)
+            self.assertEqual(len(runtime.traces), len(before) + (1 if width == 4 else 2))
             for count, expected_calls in cases:
                 lanes = list(reversed(range(16)))[:count]
                 table = torch.arange(64, 0, -1).view(16, 4)[:count]

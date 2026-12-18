@@ -39,7 +39,7 @@ def interleave_options(parser):
     parser.add_argument(
         "--pack-gdp",
         action=argparse.BooleanOptionalAction,
-        help="Share GDP projections across sixteen independent cold segments",
+        help="Share GDP projections across independent cold segments at the selected packing width",
     )
     parser.add_argument(
         "--pack-mixed",
@@ -141,8 +141,8 @@ def options(argv=None):
         parser.error("--dual requires the real model")
     if args.bf16_million and not args.dual:
         parser.error("--bf16-million requires --dual")
-    if args.pack_gdp and args.pack_prefill != 16:
-        parser.error("--pack-gdp needs --pack-prefill 16")
+    if args.pack_gdp and not args.pack_prefill:
+        parser.error("--pack-gdp needs short prompt packing")
     if args.pack_mixed and not args.pack_prefill:
         parser.error("--pack-mixed needs short prompt packing")
     if args.coalesce_ms is None:

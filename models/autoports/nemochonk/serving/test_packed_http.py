@@ -47,6 +47,17 @@ class PackedHTTP(unittest.TestCase):
             probe.main()
         self.assertEqual(json.loads(out.getvalue())["mixed_prompt_lengths"], list(probe.MIXED))
 
+    def test_narrow_segmented(self):
+        for width in (4, 8):
+            argv = ["check_packed", "unused", "--dry-run", "--pack-prefill", str(width), "--pack-gdp"]
+            with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as out:
+                probe.main()
+            profile = json.loads(out.getvalue())
+            self.assertIn("--pack-gdp", profile["flags"])
+            self.assertEqual(profile["flags"][profile["flags"].index("--pack-prefill") + 1], str(width))
+            self.assertNotIn("mixed_prompt_lengths", profile)
+            self.assertIn(width if width == 8 else 16, {p["users"] for p in profile["points"]})
+
     def test_mixed_seeded(self):
         args = SimpleNamespace(pack_prefill=16, users=16, generate=128, timeout=30)
         ids = list(range(1000))

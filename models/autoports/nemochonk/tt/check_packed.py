@@ -83,6 +83,16 @@ def trial(model, data, trials):
     group = g.model.packed
     assert group is not None
     width = group.width
+    assert width in (4, 8, 16) and group.segment == 128
+    assert group.pack_gdp == (group.gdp is not None)
+    if group.pack_gdp:
+        assert tuple(group.gdp.shape) == (1, 32) and group.gdp.dtype == ttnn.int32
+        # One call per GDP layer spans the complete physical bucket.
+        # Every DSA layer still owns one independent call per user.
+        prev = 1
+        for kind, end in zip(g.model.pattern, group.boundaries, strict=True):
+            assert end - prev == (width if kind == "*" else 1)
+            prev = end
     random = torch.Generator().manual_seed(123)
     blocks = 8 if group.pack_mixed else 4
     all_tables = (1 + torch.randperm(blocks * width, generator=random, dtype=torch.int32)).reshape(width, blocks)
@@ -93,8 +103,11 @@ def trial(model, data, trials):
     if width == 16:
         cases = ([128] * 16, [128] * 15, [128] * 14, [127, 5, 33, 83, 117, 49, 23] * 2)
     if group.gdp is not None:
-        assert width == 16 and group.fallback.gdp is None
-        cases += ([5, 128, 7, 8, 9, 10, 15, 16, 17, 119, 120, 121, 122, 123, 126, 127],)
+        assert group.fallback is None or group.fallback.gdp is None
+        edges = [5, 128, 7, 8, 9, 10, 15, 16, 17, 119, 120, 121, 122, 123, 126, 127]
+        cases += tuple(edges[i : i + width] for i in range(0, len(edges), width))
+        if width < 16:
+            cases += ([5, 128, 6, 127, 7, 126, 8][: width - 1],)
     if group.pack_mixed:
         assert width == 16 and group.gdp is not None
         cases += tuple([128] * n for n in range(9, 14))
@@ -160,6 +173,12 @@ def trial(model, data, trials):
         finally:
             g.model.packed = save
         actual, new_state = measure(group)
+        if group.pack_gdp:
+            page = torch.zeros(16, 2, dtype=torch.int32)
+            requests = [[lane, n] for lane, n in zip(lanes, lengths, strict=True) if 4 < n <= group.segment]
+            page[:short] = torch.tensor(requests, dtype=torch.int32)
+            for shard in ttnn.get_device_tensors(group.gdp):
+                assert torch.equal(ttnn.to_torch(shard).reshape(16, 2), page)
         expected_groups += 1
         expected_rows += short
         issues = compare("logits", expected, actual)
@@ -183,7 +202,7 @@ def main():
     p.add_argument("folder", type=Path)
     p.add_argument("--cache", type=Path)
     p.add_argument("--pack-prefill", type=int, choices=(4, 8, 16), default=4)
-    p.add_argument("--pack-gdp", action="store_true", help="Run one segmented GDP program at width 16")
+    p.add_argument("--pack-gdp", action="store_true", help="Run a segmented GDP program at the selected width")
     p.add_argument("--pack-mixed", action="store_true", help="Test padded groups and mixed long/short requests")
     p.add_argument("--mode", type=int, help="GDP mode for both serial and packed checks")
     p.add_argument("--trace-bytes", type=int)
@@ -194,10 +213,8 @@ def main():
     from .prefill import Prefill
 
     width = args.pack_prefill
-    if args.pack_gdp and width != 16:
-        p.error("--pack-gdp requires --pack-prefill 16")
-    if args.pack_mixed and not args.pack_gdp:
-        p.error("The mixed direct probe requires --pack-gdp")
+    if args.pack_mixed and (not args.pack_gdp or width != 16):
+        p.error("The mixed direct probe requires --pack-gdp --pack-prefill 16")
     Packed.pack_gdp = args.pack_gdp
     Packed.pack_mixed = args.pack_mixed
     if args.mode is not None:
