@@ -23,11 +23,13 @@ from ....utils.device_constants import (
     WORMHOLE_COMPUTE_GRID,
     compute_grid_key,
 )
+from ....utils.matmul import get_matmul_core_grid
 from ....utils.mochi import get_rot_transformation_mat
 from ....utils.substate import pop_substate, rename_substate
 from ....utils.tensor import bf16_tensor
 from .agmm_config import AgmmMode, agmm_kwargs, agmm_pins
 from .length_classes import LENGTH_CLASSES, length_class
+from .mm_config import unfused_mm_config
 from .vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 
 # Ring SDPA chunk pair of the dynamic-length path per device compute grid and length class, one program each.
@@ -253,6 +255,14 @@ class MiniMaxH3Attention(Module):
             packer_l1_acc=True,
         )
         self._qkv_pins = self._out_pins = self._ring_sdpa_configs = None
+        # The unfused path's frozen minimal_matmul blockings, keyed on the layer's per-device (K, N).
+        self._unfused_mm_configs: dict[tuple[int, int], ttnn.MinimalMatmulConfig] = {}
+        if not self.use_fused_agmm:
+            mm_grid = get_matmul_core_grid(mesh_device)
+            for kn in ((hidden_size, 3 * self.inner_dim // tp_factor), (self.inner_dim, hidden_size // tp_factor)):
+                config = unfused_mm_config(*kn, mm_grid)
+                if config is not None:
+                    self._unfused_mm_configs[kn] = config
         if dynamic_length and self.use_fused_agmm:
             pin_kwargs = dict(
                 full_grid=full_grid,
@@ -817,10 +827,13 @@ class MiniMaxH3Attention(Module):
 
     def _agmm_kwargs(self, pins: dict | None, k: int, n: int, x: ttnn.Tensor) -> dict:
         """The fused all-gather matmul's blocking and compute kwargs at `x`'s per-device rows (class pin or swept
-        table); only the compute config on the unfused path, whose matmul overruns L1 with the swept blockings at
-        long sequence lengths."""
+        table); on the unfused path the compute config plus the layer's frozen minimal_matmul blocking
+        (`mm_config.UNFUSED_MM_PINS`) when it has one."""
         if not self.use_fused_agmm:
-            return {"compute_kernel_config": self.mm_compute_kernel_config}
+            kwargs = {"compute_kernel_config": self.mm_compute_kernel_config}
+            if (k, n) in self._unfused_mm_configs:
+                kwargs["matmul_config"] = self._unfused_mm_configs[(k, n)]
+            return kwargs
         return agmm_kwargs(pins, k, n, x.padded_shape[-2], self.mm_compute_kernel_config)
 
     def _ring_sdpa_program_config(self, seq_local: int) -> ttnn.SDPAProgramConfig:
