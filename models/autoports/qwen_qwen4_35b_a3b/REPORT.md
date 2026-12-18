@@ -4,6 +4,106 @@
 
 (Full report is filled in as the run progresses; outcome sections below are current, running notes at the end.)
 
+## 1. Decode: ms/step and DRAM utilization (traced, per chip; tools/roofline.py)
+Floor = bytes each chip reads per step ÷ 512 GB/s: every dense weight at its stored dtype, the experts the batch
+touches (B=32: the measured union on real text, 124.5 per layer), LM head, KV/state at the context.
+
+| batch | context | ms/step | floor ms | DRAM util | setup |
+|---|---|---|---|---|---|
+| 1 | 4096 | 11.69 | 4.093 | 0.350 | 23:00Z, top-k merge + resident HC blob |
+| 1 | 32768 | 12.12 | 4.129 | **0.341** | PLIST check, r74/td |
+| 1 | 262000 | 13.15 | — | — | QSA_STREAM build, r77 |
+| 32 | 4096 | 45.74 | 24.55 | 0.537 | ROUTES=text (real-route union), r75 |
+| 32 | 32768 | 49.21 | 25.69 | 0.523 | ROUTES=text, aliased pages (32 × 32K exceeds the pool), r75 |
+| 32 | 1048576 | not run | 71.4 | — | needs > 1M KV tokens per user vs a 395K-token pool |
+
+Since r75, stateful K/V reads (QSA_KVSTATE, B ≥ 22) and the distributed top-k merge each cut the B=32 step
+(−0.85 and −0.31 ms measured per part / per step); a combined re-measure is pending. Target dram_util 0.4 at B=1
+32K (≈ 10.3 ms) is **not reached** (0.341).
+
+Per part, B=1 32K (traced per-program times summed by type, job17; floors = that part's bytes ÷ 512 GB/s):
+
+| part (programs/step) | measured | floor | gap | what bounds it |
+|---|---|---|---|---|
+| GDN attention half (30) | 153 µs × 29 + 196 = 4.63 ms | 1.45 ms | 3.18 ms | projection weight stream ~396 GB/s, then the GDN core chain |
+| MoE half (40) | 117 µs × 40 = 4.68 ms | 1.64 ms | 3.04 ms | serial HC-mix → router → top-k chain (~40 µs) before expert reads; ~20 µs program overhead |
+| QSA attention half (10) | 230–262 µs × 10 = 2.5 ms | 0.49 ms | 2.0 ms | serial selection (47 µs), leader fold (27), M exchange (12), mix (56) |
+| LM head + sampler (1) | 0.62 ms | 0.54 ms | 0.08 ms | |
+| PLE (1) | 0.12 ms | 0.02 ms | 0.10 ms | |
+| between programs | ~0 (trace) | | | ~20 µs per program is inside each program's time: dispatch ~4, chip start skew ~8, remote all-reduce tail ~7 |
+
+Per part, B=32 32K (unit/trace program times; floors with the 124.5-expert union): MoE 619 µs vs 422 (expert
+stream itself at ~483 GB/s; gap = the pre-stream chain ~82 µs + tail ~26 µs); QSA 1024 µs (with KVSTATE) vs 302
+(K/V reads bound by request count, not bytes; selection on one core per user); GDN 493 µs vs 175.
+
+## 2. Prefill: seconds and FPU utilization (FPU floor = busiest chip's tile matmuls ÷ cores × clock; roofline --prefill)
+
+| length | seconds | FPU floor | FPU util | tokens/s |
+|---|---|---|---|---|
+| 128 | 0.159 (traced device ≈ 0.150) | 35.8 ms | 0.225 | 805 |
+| 4096 | 1.269 | 71.6 ms | 0.056 | 3228 |
+| 32768 | 12.77 | 588 ms | 0.046 | 2566 |
+| 1048576 | not run | — | — | above max-model-len (KV pool 395K tokens) |
+
+Per part at 4096 (before the GDN prologue program; ms measured / floor): hc_mix 573 / 14, gdn_proj 312 / 21,
+moe_routed 249 / 33, all-reduce 71, qsa_indexer 65 / 0.2, qsa_proj 51 / 6, moe_router 43 / 4, qsa_attention 42 / 3.
+At 128 the cost is op count (~22 µs per op). Separate ttnn ops that remain and why: docs/PREFILL.md (fusing the HC mix
+was built and is off: less precise than the op chain, see notes 21:59Z / 23:45Z).
+
+## 3. Served speed (vLLM 0.32 + plugin, fused decoder, device sampling)
+- 128 in / 128 out, 1 user: **TTFT 0.17 s, 11.83 ms/token = 84.5 tok/s** (decode ceiling from the floor 4.13 ms;
+  tier FUNCTIONAL: decode meets COMPLETE, TTFT needs ≤ 125 ms for COMPLETE). Cold TTFT 2048 → 0.84 s, 8192 → 3.41 s,
+  100K → 67.3 s; cached resume at 99.7K → 0.55 s.
+- During evals: gpqa10 553 s wall, 98.2 tok/s aggregate, 0 preemptions. deepswe-short: see section 5.
+- Share of decode steps sampled on the host: **0** in evals (deepswe-short #1: 0 of 54,275); host sampling only when
+  a request asks for logprobs (~33 ms/step, no overlap).
+
+## 4. Accuracy vs fp32 (CPU fp32 reference of the checkpoint; KL of next-token distributions, top-1 agreement)
+| path | text | KL mean | KL p95 | top-1 |
+|---|---|---|---|---|
+| decode B=1, teacher-forced after a 128-token prefill | acc_text (reasoning/code) | 0.043 | 0.106 | 95.4 % |
+| decode B=1, forced routes | acc_text | 0.0025 | | |
+| decode B=32 pooled, free / forced | acc_text | 0.028 / 0.0029 | | |
+| decode at 32768, 300 steps | served agentic trajectory (38K tokens) | 0.0031 | 0.013 | 97.3 % |
+| prefill one-shot | acc_text | 0.0637 | 0.254 | 93.9 % |
+| prefill at long positions (assistant tokens) | agentic trajectory | 0.0090 | 0.030 | 97.5 % |
+Served path: tokenization equals the reference encoder (0 mismatches), resumed prefill equals cold within the
+chunk-shape numerics class, session reuse restores exactly the token prefix. Hard case kept documented: a 32K
+table-heavy text in one open user turn, where fp32 itself predicts end-of-text mid-document (decode top-1 71 %).
+
+## 5. Evals vs the model card (card settings: thinking, temp 1.0, top_p 0.95, top_k 20, min_p 0)
+| eval | score | 95 % interval | card | notes |
+|---|---|---|---|---|
+| gpqa10 (short) | 10 / 10 | 72–100 % | — | 553 s wall |
+| deepswe-short | 0 / 2 at max-model-len 65536 (context cap) | | — | rerun at 122880 running |
+| gpqa198 (long) | pending | | 86.9 | |
+| deepswe113 (long) | pending | | 61.8 | |
+
+## API parameter tests: 21 / 22 pass; test_non_uniform_seeding fails, class: batch-composition numerics (see limits).
+
+## Not done (with estimates)
+- One fused program per decoder layer (attention + MoE): saves 0.5–0.6 ms/step for an estimated 25–29 h.
+- Token-contiguous K/V layout: −3.3 ms per B=32 32K step before tilize give-back; 16–20 h.
+- Extra QSA cores per user at B=32 (chunk helpers): −3.5 ms per B=32 step; 20–26 h.
+- Batch-invariant MoE (fixed expert→core map, built): +1.9 % B=32 step; off.
+- A B=16 decode bucket: needs per-layer global semaphores shared across decoder instances (L1); ~2 h + proof.
+- Fused HC-mix prefill program: built, fails the precision rule; rounding source being located.
+- Decode at 1M context: KV pool holds 395K tokens.
+
+## Choices and why
+- Two programs per decoder layer (attention half, MoE half) instead of one: see note 17:40.
+- PLE tables (41 GB) stay on the host; one row upload per step between the two traces.
+- Decode buckets 1, 2, 32 at 122880 (4 instances fit only at ≤ 117760 or with QSA_STREAM); inactive slots skip
+  GDN/MoE work.
+- `--enable-prompt-embeds` so chat prompts are tokenized by the reference encoder.
+- Keep/drop by served speed and accuracy, not eval score (e.g. MOE_RT_STATIC off).
+
+## Known limits
+- Served outputs depend on which requests share a batch (MoE summation order; flips near-tie routes).
+- Prefill with a different padded length is not bit-identical (bf16 rounding, near-tie routes).
+- max-model-len 122880 by default (262144 needs QSA_STREAM, +0.6 ms per B=32 32K step).
+- MoE unit test at layer 23 fails one routing row outside the test's tie margin (pre-existing).
+
 ## Versions
 - tt-metal: branch `bringup` on tag bringup-base (4a606397227 = tt_metal 37178622 + 21 agentic-models patches);
   the run's setup commit 53a3801f0b9 (removes same-family in-tree ports) precedes this work. All our commits are
