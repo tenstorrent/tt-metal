@@ -65,6 +65,19 @@ def main():
 
         dec.write_tokens(torch.randint(0, 248000, (32,)))
         set_pos()
+        if os.environ.get("DIAG", "0") == "1":  # magnitude of the hyper state after each program, first steps
+            for step in range(3):
+                for name, f in dec.prog_a + dec.prog_b:
+                    f()
+                    if name == "lmhead":
+                        continue
+                    hx = [
+                        ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(md, dim=0))[:32].float() for t in dec.hx
+                    ]
+                    m = max(x[:B].abs().max().item() for x in hx)
+                    print(f"DIAG step {step} after {name}: max|hx| {m:.3g}")
+                print(f"DIAG step {step} tokens {dec.read_tokens()[:4].tolist()}")
+            return
         t0 = time.time()
         dec.run_a()
         dec.run_b()
