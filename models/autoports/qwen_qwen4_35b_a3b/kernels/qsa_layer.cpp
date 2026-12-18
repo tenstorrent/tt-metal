@@ -9,6 +9,9 @@
 // CB placement is per role; remote CB addresses = base (cb_ts) + host-computed offsets (LayoutAlloc).
 #include "hc_mix.hpp"
 #include "qsa.hpp"
+#ifndef QSA_TAILLATE
+#define QSA_TAILLATE 1  // tail core: scan before its cache rmw (DM); compressed key before the scores (TRISC)
+#endif
 #if defined(DM)
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
@@ -1706,6 +1709,20 @@ ALWI void att_trisc(uint32_t eps_bits) {
     constexpr uint32_t M256 = 0x3b800000u, M128 = 0x3c000000u, P16 = 0x3d800000u, PI = 0x3db504f3u;
     norm_rope(cb_gq, 8, cb_anw, 0, cb_cs, 0, cb_qc, cb_asq, cb_w2, cb_atmp, cb_q, M256, eps_bits, P16);
     norm_rope(cb_gq, 4, cb_anw, 16, cb_cs, 0, cb_qc, cb_asq, cb_w2, cb_atmp, cb_iq, M128, eps_bits, PI);
+#if QSA_TAILLATE
+    // tail: the compressed key first (the scan buffer waits for it), the K row after the scores (only the late K rmw
+    // and the tail chunk need it)
+    if (tail && comp) {
+        comp_mean(cb_raw4, cb_qc, cb_ct);
+        norm_rope(cb_ct, 4, cb_anw, 20, cb_cs, 4, cb_qc, cb_asq, cb_w2, cb_atmp, cb_cn, M128, eps_bits, 0);
+    }
+    if (sparse) {
+        scores(cb_iq, cb_c, cb_qc, cb_w1, cb_sc, npairs);
+    }
+    if (tail) {
+        norm_rope(cb_gq, 8, cb_anw, 8, cb_cs, 0, cb_qc, cb_asq, cb_w2, cb_atmp, cb_kn, M256, eps_bits, 0);
+    }
+#else
     if (tail) {
         norm_rope(cb_gq, 8, cb_anw, 8, cb_cs, 0, cb_qc, cb_asq, cb_w2, cb_atmp, cb_kn, M256, eps_bits, 0);
         if (comp) {
@@ -1716,6 +1733,7 @@ ALWI void att_trisc(uint32_t eps_bits) {
     if (sparse) {
         scores(cb_iq, cb_c, cb_qc, cb_w1, cb_sc, npairs);
     }
+#endif
     cb_wait_front(cb_ctl, 2);
     const uint32_t nch = read_tile_value(cb_ctl, 1, 0);
     // running-max staging in a TRISC-only CB (cb_w2, idle during attn): cb_mloc carries only the final m to BRISC,
