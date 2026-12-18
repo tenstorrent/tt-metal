@@ -35,8 +35,10 @@ def _hifi(fid="hifi2", fp32=True):
 
 def _fid(part: str) -> str:
     """Math fidelity of the prefill's q / qI / wo projections (PROJ) and of the SDPA (SDPA); env
-    NEMOCHONK_MQA_PF_<part>_FID (accuracy A/B: gain vs fp32), default hifi2."""
-    return os.environ.get(f"NEMOCHONK_MQA_PF_{part}_FID", "hifi2")
+    NEMOCHONK_MQA_PF_<part>_FID. Default hifi4: HiFi2 truncates operand mantissas, y gain vs fp32 was 0.985 at a
+    fresh 1100-token prompt (hifi4 on both: 1.00034, PCC 0.999982; job mqa_fid); cost +11 % per layer (mqa_fid_bench2,
+    card: fresh 8K 23.7 -> 26.3 ms, 32K in one call 232.5 -> 258.1 ms)."""
+    return os.environ.get(f"NEMOCHONK_MQA_PF_{part}_FID", "hifi4")
 
 
 def _idx_cfg():
