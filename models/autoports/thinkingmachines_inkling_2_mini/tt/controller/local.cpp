@@ -6,13 +6,18 @@
 #include "../kernels/stream.hpp"
 #endif
 
-constexpr unsigned rows = INK_WO_ROWS, depth = 24, block = 8;
-constexpr bool local = INK_WO_LOCAL, quad = INK_WO_QUAD, single = INK_WO_SINGLE;
+constexpr unsigned rows = INK_MASK_ROWS, depth = INK_MASK_DEPTH;
+constexpr unsigned columns = depth == 2 ? 6 : 1;
+constexpr unsigned block = depth == 24 ? 8 : 6;
+constexpr unsigned inputs = rows * depth, weights = columns * depth, outputs = rows * columns;
+constexpr bool local = INK_MASK_LOCAL, quad = INK_MASK_QUAD, single = INK_MASK_SINGLE;
 
 void kernel_main() {
 #ifdef COMPILE_FOR_TRISC
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, single ? 1 : 2, 16);
-    if constexpr (single) {
+    if constexpr (columns == 6) {
+        ink::control::local_up<0, 1, 2, 16, local, single>();
+    } else if constexpr (single) {
         DataflowBuffer x(0), w(1), y(16);
         matmul_block_init(0, 1);
         tile_regs_acquire();
@@ -44,22 +49,22 @@ void kernel_main() {
     const auto source = TensorAccessor(args, get_arg_val<uint32_t>(1));
 #ifdef COMPILE_FOR_NCRISC
     if constexpr (single || local) {
-        ink::stream<1, depth, block>(source, worker * depth);
+        ink::stream<1, weights, block>(source, worker * weights);
     } else {
-        ink::stream<2, depth * 8, 8>(source, worker * depth * 8);
+        ink::stream<2, weights * 8, 8>(source, worker * weights * 8);
     }
 #else
     constexpr auto out_args = TensorAccessorArgs<args.next_compile_time_args_offset()>();
     const auto out = TensorAccessor(out_args, get_arg_val<uint32_t>(2));
-    ink::stream<0, depth * rows, block * rows>(source, 0);
+    ink::stream<0, inputs, depth == 2 ? 2 : block * rows>(source, depth == 24 ? 0 : worker * inputs);
     DataflowBuffer y(16);
     const Noc noc;
-    y.wait_front(rows);
-    for (unsigned r = 0; r < rows; ++r) {
-        noc.async_write(y, out, 4096, {.offset_bytes = r * 4096}, {.page_id = worker * rows + r});
+    y.wait_front(outputs);
+    for (unsigned r = 0; r < outputs; ++r) {
+        noc.async_write(y, out, 4096, {.offset_bytes = r * 4096}, {.page_id = worker * outputs + r});
     }
     noc.async_write_barrier();
-    y.pop_front(rows);
+    y.pop_front(outputs);
 #endif
 #endif
 }

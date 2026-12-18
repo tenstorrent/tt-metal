@@ -672,3 +672,58 @@ Checkpoint checks on visits 0, 5, 18, 23 and 47 covered the masks
 and both input layouts on each rank. All forty native builds passed,
 including both destination schedules, with no whole-vector PACK
 spills. About 0.055 agent h to the offline check. Hardware pending.
+
+## Eight-pass dense visit checks
+
+Log 7a51c05525-1797634561, 22:56 UTC, 0.0112 device h after 19
+minutes in queue. About 0.25 agent h for the dense implementation,
+combined probe and review. Enable all eight masks on QKV, WO and
+the two controller matrices. All four visits passed the existing
+wide prefill and narrow decoder checks. At B1 and B16 the first
+row matched exactly on every returned tensor.
+
+Each row compares the full TP rank output of wide WO against
+the unrounded FP32 context and gate product times the original
+checkpoint shard in FP64. Report the maximum relative norm over
+ranks. Times in µs include the corrected WO projection with both
+input terms over 128 prompt rows. B1 and B16 are complete visit
+times with the three expansions.
+
+| Visit | WO baseline µs | WO n=8 µs | Baseline error | n=8 error | B1 µs | B16 µs |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 18 | 90.20 | 232.87 | 3.52e-4 | 3.40e-6 | 596.45 | 1425.96 |
+| 23 | 86.07 | 217.69 | 4.67e-4 | 4.62e-6 | 591.74 | 1330.72 |
+| 0 | 85.98 | 219.84 | 3.44e-4 | 4.23e-6 | 459.85 | 1225.61 |
+| 47 | 88.83 | 219.24 | 5.33e-4 | 5.85e-6 | 465.88 | 1166.83 |
+
+The 132–143 µs WO increase exceeds the 48.4 µs incremental read floor.
+At 18/23 the replicated QKV front took 1755/1786 µs with worst relative
+norm below 1.4e-5. The corrected MLP input had 4.29e-6/9.56e-6 error.
+At B16 the full output errors were 2.11e-4/1.25e-2. The larger error
+survived the dense correction. This probe does not isolate the cause or
+measure end-to-end logit divergence.
+
+## Controller mask reuse in L1
+
+Start 22:55 UTC. Estimate 0.09 agent h and 0.018 device h. Add the
+--controller option to tt.controller.local_probe. Use the reference
+block reads, current and prior-pass norms, and the unmodified down
+projection for the two linear inputs at each visit. Rotate the four
+branches across ranks with three active groups per rank. Compare
+each 36-tile down shard and each group of six up columns, before
+the shard sums or gate activation. Preserve the orders and checks
+of the WO probe, using four destinations only for down.
+
+The single-tile down projection has a 13.65 µs FPU floor and 8.34 µs
+PACK floor with mask reuse. For the six up columns these are 4.55
+and 3.79 µs. At 24 down workers local/expanded DRAM floors are
+7.10/31.30 µs including activations and outputs. For 72 up workers
+they are 7.49/31.68 µs. This omits concurrent work by other phases
+but includes the probe inputs and outputs in DRAM. Aim to save more
+than 20 µs on each projection compared with expanded K-major masks.
+
+At visits 18, 23, 30, 35 and 41 all 36-tile shards and both up
+groups matched checkpoint indices and FP64 host products, with and
+without lane masks. Checked all five RISC builds per projection,
+including both WO schedules. No whole-vector PACK spills. About
+0.09 agent h through the offline tests. Hardware pending.
