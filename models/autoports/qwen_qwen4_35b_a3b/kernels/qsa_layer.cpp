@@ -660,6 +660,10 @@ struct KvProf {
 #ifndef QSA_KVSTATE
 #define QSA_KVSTATE 0
 #endif
+// QSA_HUBZLATE: the hub zeroes its of gather buffer after sending GO instead of before
+#ifndef QSA_HUBZLATE
+#define QSA_HUBZLATE 1
+#endif
 FORCE_INLINE void gather_full(uint32_t cache, uint32_t pg, uint32_t tr, uint32_t dst) {
     const InterleavedAddrGenFast<true> g{
         .bank_base_address = cache, .page_size = 2048, .data_format = DataFormat::Float16_b};
@@ -2522,9 +2526,11 @@ void kernel_main() {
             CA(A_HCR + 4),
             get_semaphore(SEM_R));
         stamp<cb_ts>(15);
-        // the of gather buffer: rows of absent users stay zero
-        qsa::zero_l1(raddr(NCT("off_of")), 64 * 2048);
-        noc_async_read_barrier();
+        if constexpr (!QSA_HUBZLATE) {
+            // the of gather buffer: rows of absent users stay zero
+            qsa::zero_l1(raddr(NCT("off_of")), 64 * 2048);
+            noc_async_read_barrier();
+        }
     }
     if constexpr (Role::proj && !Role::hc) {
         wait_sem(get_semaphore(SEM_GO), 1);
@@ -2599,6 +2605,12 @@ void kernel_main() {
                 stamp<cb_ts>(10);
                 ss = true;
             }
+        }
+        if constexpr (QSA_HUBZLATE) {
+            // the of gather buffer (rows of absent users stay zero), after GO: 128 KB of zero reads no longer hold the
+            // GO back. The rows arrive after the attention, far later.
+            qsa::zero_l1(raddr(NCT("off_of")), 64 * 2048);
+            noc_async_read_barrier();
         }
     }
     if constexpr (Role::hc) {
