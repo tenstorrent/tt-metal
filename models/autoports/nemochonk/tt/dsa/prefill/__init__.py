@@ -102,6 +102,7 @@ def bind(
     align_cutoff=False,
     parallel_select=False,
     dual_sender=False,
+    share_short=False,
     row_max=False,
     multicast_halves=False,
     multicast_tiles=False,
@@ -140,14 +141,19 @@ def bind(
     if own_queries:
         assert fabric and n // shards * cluster == tokens
         assert tokens <= 512
+    if share_short:
+        assert short_direct and split_direct and tokens == 384 and queries == shards == 4
+        assert not multicast_after
+        multicast_halves = True
     assert not (multicast_quarters and (multicast_halves or multicast_tiles))
     multicast_index |= multicast_quarters or multicast_halves or multicast_tiles
     if multicast_after:
         assert 0 < multicast_after <= 131072 and multicast_after % 64 == 0
         multicast_index = True
     if multicast_index:
-        assert tokens == 512 and n == 96 and queries == 8 and shards == 6 and own_queries
-        assert split_index and prefetch_index and lookahead and trim_merge and block_size % 32 == 0
+        if not share_short:
+            assert tokens == 512 and queries == 8 and shards == 6 and split_index and prefetch_index and trim_merge
+        assert n == 96 and own_queries and lookahead and block_size % 32 == 0
         assert not (cache.TILED_INDEX or paired or burst or peer_index or tagged_index or probe)
         assert grid.x >= 11 and grid.y >= 10
         # Each group shares a single loader and an acknowledgement
@@ -155,7 +161,13 @@ def bind(
         shape = [[(x, y) for y in (2 * s, 2 * s + 1) for x in range(8)] for s in range(5)]
         shape.append([(x, y) for y in range(8) for x in (8, 9)])
 
+        if share_short:
+            # Reshape the same 12 eight-worker strips for 24 query
+            # groups on each of four context shards.
+            strips = [rect[start : start + 8] for start in (0, 8) for rect in shape]
+            shape = [[point for strip in strips[s::4] for point in strip] for s in range(4)]
         readers = 4 if multicast_quarters else 8 if multicast_halves else 16
+        lanes = n // shards
 
         def plan(transpose):
             destinations = []
@@ -163,7 +175,7 @@ def bind(
             for rect in shape:
                 members = [ttnn.CoreCoord(y, x) if transpose else ttnn.CoreCoord(x, y) for x, y in rect]
                 groups.append(members)
-            for start in range(0, 16, readers):
+            for start in range(0, lanes, readers):
                 for group in groups:
                     points = [
                         (c.x, c.y) for c in map(mesh.worker_core_from_logical_core, group[start : start + readers])
@@ -173,7 +185,7 @@ def bind(
             return cost, groups, destinations
 
         _, groups, destinations = min((plan(False), plan(True)), key=lambda layout: layout[0])
-        workers = [group[g] for g in range(16) for group in groups]
+        workers = [group[g] for g in range(lanes) for group in groups]
         loaders = [ttnn.CoreCoord(10, 2 * s) for s in range(5)] + [ttnn.CoreCoord(8, 8)]
         if multicast_quarters or multicast_halves:
             loaders.extend([ttnn.CoreCoord(10, 2 * s + 1) for s in range(4)])
@@ -202,7 +214,8 @@ def bind(
         if dual_sender:
             assert own_queries and short_direct and queries == shards == 4 and n == 96
             assert n + 2 <= grid.x * grid.y and not peer_index
-            second = ttnn.CoreCoord((n + 1) % grid.x, (n + 1) // grid.x)
+            second = ttnn.CoreCoord(9, 9) if share_short else ttnn.CoreCoord((n + 1) % grid.x, (n + 1) // grid.x)
+            assert not staging.contains(second)
         exchange = Exchange(mesh, sender, peers, second)
         shared = staging.merge(exchange.cores)
     # Both fabric directions need private semaphores on the sender.

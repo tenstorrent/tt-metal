@@ -48,6 +48,7 @@ class DSA:
     align_cutoff = False
     parallel_select = False
     dual_sender = False
+    share_short = False
     down128 = False
     prefetch_panels = False
     row_max = False
@@ -182,6 +183,8 @@ class DSA:
             queries, shards = sharing
             parallel = self.windows384 and rows == 384 and queries == shards == 4
             owned = parallel or ((self.own_queries or hybrid) and rows in (128, 256, 512))
+            if parallel and self.share_short:
+                options.update(multicast_tiles=self.multicast_tiles)
             direct = (self.direct or hybrid) and owned and (queries, shards) == (4, 2)
             compact = self.compact or (hybrid and context > 32768)
             options.update(
@@ -196,6 +199,7 @@ class DSA:
                 split_direct=self.split_direct and (direct or parallel),
                 parallel_select=self.parallel_select and parallel,
                 dual_sender=self.dual_sender and parallel,
+                share_short=self.share_short and parallel,
                 short_direct=parallel or (self.short_direct and owned and queries == 2 and shards in (2, 4)),
                 compact=compact,
                 paired=self.paired and rows in (128, 256, 384, 512),

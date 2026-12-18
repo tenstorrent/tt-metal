@@ -428,7 +428,7 @@ void kernel_main() {
 #ifdef MULTICAST_TILES
             const auto lo = shared_begin(start, id % SHARDS);
             const auto hi = shared_end(start, live, id % SHARDS);
-            rank_scores(s.hi - s.lo, true, lo - s.lo, hi - s.lo);
+            rank_scores(s.hi - s.lo, SPLIT_INDEX_ROWS || split_direct(end, s.count), lo - s.lo, hi - s.lo);
 #else
             rank_scores(s.hi - s.lo, SPLIT_INDEX_ROWS || split_direct(end, s.count));
 #endif

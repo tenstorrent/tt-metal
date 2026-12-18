@@ -808,3 +808,28 @@ Implementation and host scheduling checks took 0.03 h, covering
 1,774,080 messages over 770 complete or partially filled launches.
 Every source and receiver agreed on the worker-to-link mapping and
 message counts. Each active output row arrived exactly once per rank.
+
+### Short-window score sharing
+
+Estimate 0.18 h. The standard 384-row, four-shard schedule reads 24
+copies of the BF16 index at a floor of 0.512/1.024 µs per token at
+16384/32768. The score stage took 0.84/1.61 at 16384/32384 in
+1797581999. At 32K, sharing eight groups per reader lowers index DRAM
+traffic from 192 MiB to 24 MiB per 384-row launch, a 0.128 µs per
+token floor. Four shard workers process the same page positions for
+all but the direct edges. This path has no periodic cutoff and uses full
+raw scores. Test pre-tilization and aim to save 0.2–0.5 µs per token,
+bounded by the 0.77 and 1.48 µs gaps to the new memory floors.
+
+Host validation and implementation took 0.025 h. The original and
+new grouping passed 4000 synthetic physical layouts, including both
+sender locations. Shared page bounds and the actual score-consumer
+mode matched on 11,649,408 legal short schedules. A shortened or
+out-of-range window, including any crossing 2048 or 32768, takes
+only the standard direct reads.
+
+At 1797587725 the two-processor selection matched all IDs and full
+head outputs at 2027/2048/16384/32384. Selection alone dropped from
+1.08 to 0.61 µs per token at 16384 and from 1.55 to 0.88 µs at 32384.
+KV gather took about 1.20 µs, the final wait and unpack 0.03 µs
+together, and the TP return 0.38–0.48 µs.

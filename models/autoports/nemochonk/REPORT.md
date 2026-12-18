@@ -1,4 +1,4 @@
-Current item: Trial short GDP readouts for sixteen users and bound more expert reuse | Started 2026-12-18T09:58:36Z | Next: Qualify long-context default and measure 1M | B1 32768 decode DRAM utilization: 65.811% forward, 65.614% with sampling (seeded KV)
+Current item: Retain single-user residuals, activate compact readout and test shared prompt keys | Started 2026-12-18T09:59:47Z | Next: Stage B16 expert cache and one-million-token timing | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1247,3 +1247,5 @@ Trial independent sender links for alternating query owners (0.20 h, target 0.10
 09:58 UTC. 1797587815 at 20b947917f column release modes 0/3/7 for T2048 6579/6686/6686 µs L5, 6306/6442/6433 L27 in the four-piece layer. Reject despite prior standalone savings. 1797587742 at 9d8d10ddb3 three replayed prompts of each size reached exact logits, T128 unions of 6676/6467/6480 (31.670 ms TTFT floor with BF16 head), T2048 11440/11450/11532. Mean T2048 per-layer tile count 881.7, of which 479.6 complete. A 32-row expert group reads 1.671 MB on one chip, physical floor 2.878 ms per layer. A single full-tile gather stream from each bank must fit within 9.8 µs for three lanes to hit that bandwidth.
 
 Estimate 0.09 h to test B16 short GDP rows and late masking (target 6 µs per layer from B1 single-row result ×2). Also bound gains from extra B16 expert cache entries on 716800 saved route choices, estimate 0.05 h.
+
+09:59 UTC. 1797587870 at 20b947917f single-user depth 12, mode 31 readers, W2 deferral, retention 1, readout 3. All 44800 routes matched 1797585869. Forward 8.3164/8.6444 ms and feedback 8.3453/8.6628 ms at 4096/32768, saving 153/157 µs vs 138 expected. Enable retention 1 and readout 3 for pipelined single-user GDP. Retention applies to all non-MoE single-user residuals. 1797587931 standard T384 prefix 32384 7.230 µs/token. Input/output isolated 1.096/0.996, attention 5.580. Trial 8-way key sharing. 32K bandwidth floor reduced from 1.024 µs to 0.128 per token if perfectly shared. Estimate 0.15 h, see tt/dsa/README.md.

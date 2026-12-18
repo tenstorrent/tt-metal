@@ -36,6 +36,7 @@ def main():
         "align_cutoff",
         "parallel_select",
         "dual_sender",
+        "share_short",
         "down128",
         "prefetch_panels",
         "row_max",

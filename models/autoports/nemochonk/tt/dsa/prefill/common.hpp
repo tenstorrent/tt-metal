@@ -119,8 +119,9 @@ constexpr bool other_stream(uint32_t) { return false; }
 #endif
 constexpr uint32_t credit_base(bool other) { return other ? 0 : CREDIT; }
 constexpr uint32_t registered(bool other) { return other ? 4 : REGISTER; }
-static_assert(TOKENS == EPOCH && WORKERS == 96 && SHARDS == 6 && QUERIES == 8);
-// All 16 query groups on a shard cover this aligned interior. Leave
+static_assert(TOKENS == EPOCH && WORKERS == 96);
+static_assert((SHARDS == 6 && QUERIES == 8) || (SHARDS == 4 && QUERIES == 4 && READERS == 8));
+// All query groups on a shard cover this aligned interior. Leave
 // ragged edges, current cache writes and partial windows to direct reads.
 constexpr uint32_t shared_begin(uint32_t start, uint32_t shard) {
     // When deferring the shared stream, the reader must already have
@@ -131,7 +132,8 @@ constexpr uint32_t shared_begin(uint32_t start, uint32_t shard) {
 constexpr uint32_t shared_end(uint32_t start, uint32_t live, uint32_t shard) {
     const auto lo = shared_begin(start, shard);
     const auto hi = boundary(start, shard + 1);
-    return live != TOKENS || start < 32768 || hi <= lo ? lo : lo + (hi - lo) / 64 * 64;
+    const bool enabled = QUERIES == 4 ? start >= TOP && start + TOKENS <= 32768 : start >= 32768;
+    return live != TOKENS || !enabled || hi <= lo ? lo : lo + (hi - lo) / 64 * 64;
 }
 #endif
 // A six-worker group owns four pairs of output rows, in the same
