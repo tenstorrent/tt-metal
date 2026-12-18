@@ -20,7 +20,7 @@ TT_METAL=$(cd "$MODEL_DIR/../../.." && pwd)
 WORK=/home/ttuser/bringup-gemma4-12b-p150/work
 PY=$TT_METAL/python_env/bin/python
 CMD=${1:-}; shift || true
-NAME=main; STANDIN=0; MAX_SEQS=16; MAX_LEN=262144; TIMEOUT=14400; THINK=default; PTRACE=0; SNAP=
+NAME=main; STANDIN=0; MAX_SEQS=16; MAX_LEN=262144; TIMEOUT=14400; THINK=default; PTRACE=0; SNAP=; STALL=
 while [ $# -gt 0 ]; do
   case $1 in
     --standin) STANDIN=1 ;;
@@ -30,6 +30,7 @@ while [ $# -gt 0 ]; do
     --timeout) TIMEOUT=$2; shift ;;
     --no-thinking) THINK=off ;;
     --prefill-trace) PTRACE=1 ;;
+    --stall) STALL=$2; shift ;;  # watchdog silence limit (s); default = --timeout (idle servers log nothing)
     --snapshot) SNAP=$2; shift ;;  # commit: serve the model folder exported at it (frozen against tree edits)
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
@@ -119,7 +120,7 @@ cat > "$LOGDIR/flags.json" <<EOF
 EOF
 
 # Idle servers log nothing: the watchdog's silence limit is the server's timeout; client-side timeouts catch hangs.
-STALL_S=$TIMEOUT setsid "$HERE/devjob.sh" "$TIMEOUT" "$LOGDIR/server.log" -- env \
+STALL_S=${STALL:-$TIMEOUT} setsid "$HERE/devjob.sh" "$TIMEOUT" "$LOGDIR/server.log" -- env \
   MESH_DEVICE=P150 \
   HF_HOME=/home/ttuser/bringup-gemma4-12b-p150/hf HF_HUB_OFFLINE=1 \
   TT_METAL_TRACE_ALLOC_TRACKING=1 \
