@@ -173,6 +173,7 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
     RT = sorted(lin(*v) for v in router.values())
     EXPR = [lin(x, y) for x in (0, 1, 6, 7) for y in range(9)]
     la = layout(EXP, RT, EXPR, R, KB, NBLK)
+    la.check_l1(md, [t["rb"].buffer_address()] + list(t["gsem_addr"]), "moe_layer")
     sems = dict(
         sem_ss=0,
         sem_dp=1,

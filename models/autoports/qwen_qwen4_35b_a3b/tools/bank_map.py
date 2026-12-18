@@ -3,7 +3,12 @@
 Opens the 1x2 mesh, then each chip as a 1x1 submesh, and prints for NOC0 / NOC1 the optimal logical worker per
 DRAM bank, plus the virtual NOC coords of a few logical cores (translated coordinates hide harvesting).
 Usage: python tools/bank_map.py"""
+import os
+import sys
+
 import ttnn
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def show(tag, d):
@@ -22,8 +27,9 @@ def show(tag, d):
 
 
 def main():
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2))
+    from tt.fused.common import open_q4_mesh
+
+    md = open_q4_mesh()
     try:
         show("mesh", md)
         for col in range(2):

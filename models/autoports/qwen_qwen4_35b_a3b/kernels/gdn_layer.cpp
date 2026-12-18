@@ -269,14 +269,14 @@ FORCE_INLINE void read_blob_poll(uint32_t base_addr, uint32_t cb, uint32_t p0, u
     const uint32_t tsz = get_tile_size(cb);
     const InterleavedAddrGenFast<true> g{
         .bank_base_address = base_addr, .page_size = tsz, .data_format = get_dataformat(cb)};
-    // at most 8 chunks in flight on this NOC (dynamic NOC mode counters), so the issue never blocks: poll instead
+    // at most rd_cap chunks in flight on this NOC (dynamic NOC mode counters), so the issue never blocks: poll instead
     auto inflight = [] {
         return get_noc_counter_val<proc_type, NocBarrierType::READS_NUM_ISSUED>(noc_index) +
                get_noc_counter_val<1 - proc_type, NocBarrierType::READS_NUM_ISSUED>(noc_index) -
                NOC_STATUS_READ_REG(noc_index, NIU_MST_RD_RESP_RECEIVED);
     };
     for (uint32_t i = 0; i < n; i += 8) {
-        while (inflight() >= 8) {
+        while (inflight() >= NCT("rd_cap")) {
             mp.poll();
         }
         const uint32_t m = n - i < 8 ? n - i : 8;
@@ -652,7 +652,9 @@ void kernel_main() {
         {  // down partial tile n -> reducer n, slot j (rows < B), on the other NOC: the 64 x 9 incast into row 9
            // is 3-4x faster on NOC1 than on NOC0 (docs/HC_MIX.md)
             const uint32_t src = get_read_ptr(cb_dp), dst = raddr(NCT("off_rdp")) + j * 4096;
-            const uint8_t nc = NCT("dp_noc") ? 1 - noc_index : noc_index;
+            // dp_noc 2 (default): own NOC at B <= 16 (NCRISC's NOC carries the weight reads), the other NOC above
+            // (full tiles: the NOC0 incast into row 9 is ~4x slower)
+            const uint8_t nc = (NCT("dp_noc") == 1 || (NCT("dp_noc") == 2 && B > 16)) ? 1 - noc_index : noc_index;
             for (uint32_t k = 0; k < hc::NT_D; k++) {
                 const uint32_t n = (j + k) % hc::NT_D;
                 write_rows_f32(src + n * 4096, CA(A_RED + 2 * n), CA(A_RED + 2 * n + 1), dst, 1, B, nc);

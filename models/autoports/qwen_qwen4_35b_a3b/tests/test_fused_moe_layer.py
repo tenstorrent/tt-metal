@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(MODEL, "reference"))
 sys.path.insert(0, MODEL)
 sys.path.insert(0, HERE)
 from test_fused_moe import torch_moe  # noqa: E402
-from tt.fused.common import ts_read  # noqa: E402
+from tt.fused.common import open_q4_mesh, ts_read  # noqa: E402
 from tt.fused.gdn_layer import GdnShared, dev  # noqa: E402
 from tt.fused.moe_layer import HC, LEAD, MHUB, RHUB, MoeLayer  # noqa: E402
 from tt.weights import WeightLoader  # noqa: E402
@@ -63,8 +63,7 @@ def main():
     h[:B] = torch.randn(B, 8192) * torch.linspace(0.2, 3.0, 8192)
     # hyper state is fp32 (hin/hout [64, 8192] fp32 TILE, sharded)
 
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2))
+    md = open_q4_mesh()  # fabric 1D, enlarged kernel-config ring (CB base +72 KB)
     try:
         L = WeightLoader(md)
         xa, inj = hc_mix(L, li, h[:B])
