@@ -75,17 +75,22 @@ def _hc_blob_host(L, li, banks=None):
     return pack_blobs(hb, banks if banks is not None else balanced_banks([x.shape[0] for x in hb]))
 
 
+def blob_noc():
+    """NOC of the HC blob read (BRISC, dynamic NOC mode)."""
+    return int(os.environ.get("MOE_BLOB_NOC", "1"))
+
+
 def hc_banks(md):
-    """HC core j reads its blob (BRISC, NOC0) from a bank near it (MOE_HC_NEAR=0: the old balanced assignment)."""
+    """HC core j reads its blob from a bank near it on the blob NOC (MOE_HC_NEAR=0: the old balanced assignment)."""
     if os.environ.get("MOE_HC_NEAR", "1") != "1":
         return None
-    opt = md.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
+    opt = md.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_1 if blob_noc() else ttnn.NOC.NOC_0)
     return near_banks([(core(j).x, core(j).y) for j in HC], [(c.x, c.y) for c in opt])
 
 
 def hc_blob(L, li, md):
     banks = hc_banks(md)
-    key = f"L{li}.moe_hc.hw" + ("" if banks is None else ".near")
+    key = f"L{li}.moe_hc.hw" + ("" if banks is None else f".near{blob_noc()}")
     pt, pm = os.path.join(PACK_CACHE, key + ".tensorbin"), os.path.join(PACK_CACHE, key + ".meta.pt")
     if os.path.exists(pt) and os.path.exists(pm):
         host, p0 = ttnn.load_tensor(pt), torch.load(pm)
@@ -195,11 +200,12 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
     # dp_noc (dynamic NOC mode only): NOC of the HC down-partial sends, 0 own, 1 other (default), 2 by direction.
     # B=32: the 64 x 9 dp tiles into the row-9 reducers take 23 us on NOC0, 7 us on NOC1 (docs/HC_MIX.md)
     DP_NOC = int(os.environ.get("MOE_DP_NOC", "1"))
+    BLOB_NOC = blob_noc()
     assert DP_NOC == 0 or os.environ.get("MOE_DYN_NOC", "1") == "1"
     named = (
         la.named_args()
         + list(sems.items())
-        + [("gu_kb", KB), ("gu_nblk", NBLK), ("gu_depth", DEPTH), ("dp_noc", DP_NOC)]
+        + [("gu_kb", KB), ("gu_nblk", NBLK), ("gu_depth", DEPTH), ("dp_noc", DP_NOC), ("blob_noc", BLOB_NOC)]
     )
     allc = list(range(110))
     cores = crs([core(i) for i in allc])

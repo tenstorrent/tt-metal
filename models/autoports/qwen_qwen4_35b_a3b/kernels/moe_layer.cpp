@@ -145,24 +145,21 @@ FORCE_INLINE void fabric_send_tiles(uint32_t t0, uint32_t t1, size_t arg_idx) {
     arg_idx += 2;  // dst_mesh, dst_chip (1D fabric, one hop: unused)
     auto conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(arg_idx);
     conn.open();
-    // one header per packet (in the mix hub's idle hub-norm scratch cb_hs, 16 tiles: NCRISC from tile 4, BRISC from
-    // tile 8; 32 x 160 B each), so the packets go out non-blocking instead of one flushed header write per packet
-    constexpr uint32_t HSTRIDE = (sizeof(PACKET_HEADER_TYPE) + 15) & ~15u;
-    const uint32_t hbase = get_write_ptr(cb_hs) + (t0 == 0 ? 4 : 8) * 4096;
+    auto rid = PacketHeaderPool::allocate_header_n(1);
+    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::header_table[rid].first;
+    fabric_set_unicast_route<false>(hdr, 1);
     const uint32_t tsz = get_tile_size(cb_gg);
     const uint32_t src0 = get_read_ptr(cb_gg);
     const uint32_t rb = CA(A_RB), gsem = CA(A_GSEM);
     for (uint32_t j = t0; j < t1; j++) {
         const uint32_t x = CA(A_HCT + 2 * j), y = CA(A_HCT + 2 * j + 1);
-        const uint32_t ha = hbase + (j - t0) * HSTRIDE;
-        volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(ha);
-        fabric_set_unicast_route<false>(hdr, 1);
         hdr->to_noc_fused_unicast_write_atomic_inc(
             tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
                 get_noc_addr(x, y, rb), get_noc_addr(x, y, gsem), 1, false},
             tsz);
         conn.wait_for_empty_write_slot();
-        conn.send_current_slot_non_blocking(src0 + j * tsz, tsz, ha);
+        conn.send_payload_without_header_non_blocking_from_address(src0 + j * tsz, tsz);
+        conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
     }
     conn.close();
     noc_async_full_barrier();
@@ -571,9 +568,10 @@ void kernel_main() {
         const InterleavedAddrGenFast<true> g{
             .bank_base_address = CA(A_HW), .page_size = get_tile_size(cb_wd), .data_format = get_dataformat(cb_wd)};
         cb_reserve_back(cb_wd, 36);
-        noc_async_read(g.get_noc_addr(p0), get_write_ptr(cb_wd), 36 * get_tile_size(cb_wd));
+        constexpr uint8_t bn = NCT("blob_noc");  // dynamic NOC mode: either NOC from BRISC
+        noc_async_read(g.get_noc_addr(p0, 0, bn), get_write_ptr(cb_wd), 36 * get_tile_size(cb_wd), bn);
         cb_reserve_back(cb_wu, 32);
-        noc_async_read(g.get_noc_addr(p0 + 36 * 8), get_write_ptr(cb_wu), 32 * get_tile_size(cb_wu));
+        noc_async_read(g.get_noc_addr(p0 + 36 * 8, 0, bn), get_write_ptr(cb_wu), 32 * get_tile_size(cb_wu), bn);
         cb_wait_front(cb_ss, 1);
         send_rows(get_read_ptr(cb_ss), 1, lx, ly, raddr(NCT("off_ssr")) + (j % 8) * 4096, s_ss, B);
         stamp<cb_ts>(10);
@@ -581,7 +579,7 @@ void kernel_main() {
             cb_wait_front(cb_ssl, 1);
             send_rows(get_read_ptr(cb_ssl), 1, mhub_x, mhub_y, raddr(NCT("off_ssr")) + (j / 8) * 4096, s_ss, B);
         }
-        noc_async_read_barrier();
+        noc_async_read_barrier(bn);
         cb_push_back(cb_wd, 36);
         cb_push_back(cb_wu, 32);
         stamp<cb_ts>(4);
