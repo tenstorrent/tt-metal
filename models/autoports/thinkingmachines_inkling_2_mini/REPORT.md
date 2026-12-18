@@ -1,4 +1,4 @@
-Current item: test two-term matrix formats and route sensitivity during API checks | started 2026-12-18 20:01:59 UTC | next: verify transport groups on real residuals after replay | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
+Current item: measure continuation sensitivity to local and global cache history | started 2026-12-18 20:03:10 UTC | next: validate replayed API responses then profile precision and scheduling | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
 
 # Inkling 2 Mini on QB2
 
@@ -1423,3 +1423,7 @@ The first HTTP replay test at 32a3c87bc37 stopped before API collection (0.044 h
 ### Mixed format sensitivity
 
 The precision screen takes 0.07 h implementation and about 0.006 device h. At 0a0129c2f2b the eight-term sum error survived BF16 source correction at 0.000194 relative on visit zero. Probe FP16-A after exact binary scaling with the same FP32 destination, and split the K groups by local magnitudes. If FP16-A preserves more partial-product bits, a two-term FP16-A input can fit the same storage and use the same FLOP count as two-term BF16 on early dense and router projections. Also measure changed top-eight sets with identical expert-normalization inputs. Eight full input passes would be four times as much math and are a diagnostic bound. Pipelined residual kernel 42d30a1583f passed independent RVV PACK, MATH, UNPACK, BRISC and NCRISC compilation. Dummy compile-time arguments were corrected from sharded to interleaved DRAM.
+
+### Diagnostic prefix substitution
+
+Estimate 0.08 h implementation and 0.05 device h. Earlier FP32 attention measurements showed up to 0.04 relative context error from history propagated through preceding visits. To measure the logit contribution, keep the same TT graph, freshly computed convolution rings, decoder positions and actual 32K prefix, and overwrite only the visible KV from per-visit FP32 captures. Compare local only, global only and all visits. Preserve and score the unaltered boundary logit. Check that restoring the original pages reproduces every original logit. These diagnostic results never count as served accuracy.
