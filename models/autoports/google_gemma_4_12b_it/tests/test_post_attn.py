@@ -190,8 +190,22 @@ def run_layer(mesh, cfg, layer, batches, full, ready, iters=int(os.environ.get("
                 [attn_d, xi, xo2, xob2, W2.w["o"], W2.w["gu"], W2.w["d"], W2.gam(th)] + ([prof_d] if prof_d else [])
             )
             ttnn.generic_op(ios[1], progs[1])
+        # P4_AG=k: a small ttnn.all_gather (as the decode sampler runs once per step) before every k-th iteration
+        ag = int(os.environ.get("P4_AG", "0"))
+        agt = None
+        if ag:
+            agt = ttnn.from_torch(
+                torch.zeros(1, 1, 32, 64),
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+            )
+            ttnn.deallocate(ttnn.all_gather(agt, dim=3, cluster_axis=1, topology=ttnn.Topology.Linear))
         tid = ttnn.begin_trace_capture(mesh, cq_id=0)
         for i in range(iters):
+            if ag and i % ag == 0:
+                ttnn.all_gather(agt, dim=3, cluster_axis=1, topology=ttnn.Topology.Linear)
             ttnn.generic_op(ios[i % len(progs)], progs[i % len(progs)])
         ttnn.end_trace_capture(mesh, tid, cq_id=0)
         ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
