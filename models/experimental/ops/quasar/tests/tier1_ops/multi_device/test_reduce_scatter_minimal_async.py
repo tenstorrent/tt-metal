@@ -228,7 +228,12 @@ CASES = [
             "dim": {"k": "lit", "v": 3},
             "num_links": {"k": "lit", "v": 2},
             "topology": {"k": "lit", "v": "Linear"},
-            "memory_config": {"layout": "WIDTH_SHARDED", "buffer": "L1", "shard": None, "k": "mem"},
+            "memory_config": {
+                "layout": "WIDTH_SHARDED",
+                "buffer": "L1",
+                "shard": {"grid": [[0, 0, 0, 0]], "shape": [32, 32], "orientation": "ROW_MAJOR"},
+                "k": "mem",
+            },
             "chunks_per_sync": {"k": "lit", "v": 10},
             "num_workers_per_link": {"k": "lit", "v": 2},
             "num_buffers_per_channel": {"k": "lit", "v": 2},
@@ -249,7 +254,8 @@ CASES = [
         "notes": (
             "tt_all_reduce cluster_axis 0 on 1x2 submesh -> reduce_scatter (dtype ccl bf8 ass"
             "umed not applied) | mesh normalized from [1, 2] (axis 0) | shrink: mesh [2, 1]->"
-            "[1, 2] ring 2->2"
+            "[1, 2] ring 2->2 | shrink: memory_config shard spec taken from the recorded outp"
+            "ut ([32, 32])"
         ),
         "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 2, "dim": 3, "ring_size": 2, "wraps": False},
         "id": "03_1x1x32x64_bf16_ws-l1_mesh1x2_cfa24b",
@@ -294,7 +300,12 @@ CASES = [
             "dim": {"k": "lit", "v": 3},
             "num_links": {"k": "lit", "v": 2},
             "topology": {"k": "lit", "v": "Linear"},
-            "memory_config": {"layout": "WIDTH_SHARDED", "buffer": "L1", "shard": None, "k": "mem"},
+            "memory_config": {
+                "layout": "WIDTH_SHARDED",
+                "buffer": "L1",
+                "shard": {"grid": [[0, 0, 0, 0]], "shape": [32, 32], "orientation": "ROW_MAJOR"},
+                "k": "mem",
+            },
             "intermediate_memory_config": {"layout": "INTERLEAVED", "buffer": "L1", "shard": None, "k": "mem"},
             "chunks_per_sync": {"k": "lit", "v": 1},
             "num_workers_per_link": {"k": "lit", "v": 1},
@@ -316,7 +327,8 @@ CASES = [
         "notes": (
             "MLP tt_all_reduce -> reduce_scatter; galaxy-cluster mlp_rs 4/1/1, rs_memory_conf"
             "ig L1 | mesh normalized from [1, 2] (axis 0) | shrink: mesh [2, 1]->[1, 2] ring "
-            "2->2"
+            "2->2 | shrink: memory_config shard spec taken from the recorded output ([32, 32]"
+            ")"
         ),
         "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 2, "dim": 3, "ring_size": 2, "wraps": False},
         "id": "04_1x1x32x64_bf16_ws-l1_mesh1x2_e6b4b6",
@@ -625,7 +637,12 @@ CASES = [
             "dim": {"k": "lit", "v": 3},
             "num_links": {"k": "lit", "v": 1},
             "cluster_axis": {"k": "lit", "v": 1},
-            "memory_config": {"layout": "WIDTH_SHARDED", "buffer": "L1", "shard": None, "k": "mem"},
+            "memory_config": {
+                "layout": "WIDTH_SHARDED",
+                "buffer": "L1",
+                "shard": {"grid": [[0, 0, 0, 0]], "shape": [32, 32], "orientation": "ROW_MAJOR"},
+                "k": "mem",
+            },
             "intermediate_memory_config": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None, "k": "mem"},
             "topology": {"k": "lit", "v": "Linear"},
             "chunks_per_sync": {"k": "lit", "v": 10},
@@ -649,7 +666,8 @@ CASES = [
             "MLP2D Llama-3.1-8B; w1/w3 [dim/C, hidden/R], w2 [hidden/R, dim/C]; default (None"
             ") program configs; _all_reduce_tg axis 0 (RS+AG) | mesh normalized from [4, 8] ("
             "axis 0) | shrink: mesh [8, 4]->[1, 3] ring 4->3; bfp->MXFP8_E4M3 (MX acceptance "
-            "of this op not verified on device)"
+            "of this op not verified on device) | shrink: memory_config shard spec taken from"
+            " the recorded output ([32, 32])"
         ),
         "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 1, "dim": 3, "ring_size": 3, "wraps": True},
         "id": "09_1x1x32x96_mxfp8_ws-l1_mesh1x3_83fd21",
@@ -1045,7 +1063,12 @@ CASES = [
             "dim": {"k": "lit", "v": 3},
             "num_links": {"k": "lit", "v": 2},
             "topology": {"k": "lit", "v": "Ring"},
-            "memory_config": {"layout": "WIDTH_SHARDED", "buffer": "L1", "shard": None, "k": "mem"},
+            "memory_config": {
+                "layout": "WIDTH_SHARDED",
+                "buffer": "L1",
+                "shard": {"grid": [[0, 0, 0, 0]], "shape": [32, 32], "orientation": "ROW_MAJOR"},
+                "k": "mem",
+            },
             "intermediate_memory_config": {"layout": "INTERLEAVED", "buffer": "L1", "shard": None, "k": "mem"},
             "chunks_per_sync": {"k": "lit", "v": 1},
             "num_workers_per_link": {"k": "lit", "v": 1},
@@ -1067,7 +1090,8 @@ CASES = [
         "notes": (
             "MLP tt_all_reduce -> reduce_scatter; galaxy-cluster mlp_rs 4/1/1, rs_memory_conf"
             "ig L1 | mesh normalized from [1, 8] (axis 0) | shrink: mesh [8, 1]->[1, 4] ring "
-            "8->4"
+            "8->4 | shrink: memory_config shard spec taken from the recorded output ([32, 32]"
+            ")"
         ),
         "ccl": {"cluster_axis": 1, "topology": "Ring", "num_links": 2, "dim": 3, "ring_size": 4, "wraps": True},
         "id": "15_1x1x32x128_bf16_ws-l1_mesh1x4_b164d0",

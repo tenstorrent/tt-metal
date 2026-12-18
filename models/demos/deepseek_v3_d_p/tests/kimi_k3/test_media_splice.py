@@ -17,12 +17,12 @@ import torch
 
 import ttnn
 from models.demos.common.prefill.media.stub_keys import stub_media_key
+from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, validate_media_refs
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import assert_placeholder_positions, chip_major_ids
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_stub_reader import StubEmbeddingReader
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
-from models.experimental.kimi_k3_moonvit_v2.service.format import embeddings
+from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
 
 VOCAB, HIDDEN, CHUNK = 128, 96, 64
 PLACEHOLDER = 17
@@ -41,7 +41,7 @@ def _device_tokens(mesh_device, tokens: torch.Tensor) -> ttnn.Tensor:
 
 
 def _bf16_rows(reader, key: bytes) -> torch.Tensor:
-    bits = np.copy(embeddings(reader.fetch(key), HIDDEN))
+    bits = np.copy(media_format.embeddings(reader.fetch(key), HIDDEN))
     return torch.from_numpy(bits.view(np.int16)).view(torch.bfloat16)
 
 
@@ -77,7 +77,7 @@ def test_kimi_embed_splice_matches_torch(mesh_device):
     torch.manual_seed(0)
     assert HIDDEN != VOCAB
     table = (torch.randn(VOCAB, HIDDEN) * 0.02).to(torch.bfloat16)
-    reader = StubEmbeddingReader(HIDDEN)
+    reader = StubEmbeddingReader(media_format, HIDDEN)
     embed = TtParallelEmbedding(mesh_device, vocab_size=VOCAB, emb_dim=HIDDEN, torch_weight=table, sp_axis=0, tp_axis=1)
     g = torch.Generator().manual_seed(1)
 

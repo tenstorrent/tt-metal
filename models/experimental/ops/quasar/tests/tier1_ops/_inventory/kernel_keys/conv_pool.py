@@ -138,6 +138,11 @@ def _has_expr(x):
     return False
 
 
+def _auto_slice(rec):
+    """The slice type conv picks when none is given: conv1d rejects DRAM_HEIGHT (height is always 1, conv1d.cpp:81)."""
+    return "DRAM_WIDTH" if _family(rec["op"]) == "conv1d" else "DRAM_HEIGHT"
+
+
 def _family(op):
     for fam, lst in (
         ("conv2d", CONV2D_OPS),
@@ -557,7 +562,7 @@ def _conv_key(rec, aux=None):
             n = 1 if est <= USABLE_L1 else max(2, _cdiv(est, USABLE_L1))
         sliced = n > 1
         if sliced:
-            stype = sl["type"] if sl is not None and sl["type"] in ("DRAM_HEIGHT", "DRAM_WIDTH") else "DRAM_HEIGHT"
+            stype = sl["type"] if sl is not None and sl["type"] in ("DRAM_HEIGHT", "DRAM_WIDTH") else _auto_slice(rec)
             if stype == "DRAM_HEIGHT":
                 n = min(n, oh)
                 H_s = _cdiv(H, n) + (k[0] - 1) * d[0]
@@ -1048,7 +1053,9 @@ def _line_class(rec, axis_name):
     except _Unresolved:
         raise
     n = mesh[a] if a < len(mesh) else 1
-    return "line1" if n <= 1 else ("line2" if n == 2 else "line3+")
+    # First/last device are runtime args (neighbor_pad_halo_program_factory.cpp:486-506): 2 devices exercise both
+    # send directions with the same kernels, so a longer line is not a separate class.
+    return "line1" if n <= 1 else "line2+"
 
 
 def _halo_scatter_key(rec, aux=None):
@@ -1298,7 +1305,7 @@ def _pin_auto(rec, key):
             cc["fields"]["shard_layout"] = lay
         if key[-1] == "DRAM:sliced":
             sl = _slice_cfg(c)
-            typ = sl["type"] if sl and sl["type"] in ("DRAM_HEIGHT", "DRAM_WIDTH") else "DRAM_HEIGHT"
+            typ = sl["type"] if sl and sl["type"] in ("DRAM_HEIGHT", "DRAM_WIDTH") else _auto_slice(c)
             kw["slice_config"] = {
                 "k": "cfg",
                 "kind": "Conv2dSliceConfig",
@@ -1308,10 +1315,24 @@ def _pin_auto(rec, key):
             kw["slice_config"] = {
                 "k": "cfg",
                 "kind": "Conv2dSliceConfig",
-                "fields": {"slice_type": "DRAM_HEIGHT", "num_slices": 1},
+                "fields": {"slice_type": _auto_slice(c), "num_slices": 1},
             }
     del st
     return c
+
+
+def _act_reuse_ok(P, aux, cores):
+    """conv2d_utils.cpp:503: HEIGHT_SHARDED activation reuse needs act_block_h_ntiles > output width in tiles.
+
+    act_block_h is the per-core output height (in tiles), or the override when that is smaller (approximate: the
+    op snaps the override to a divisor of the per-core height)."""
+    if aux.get("layout") != "HEIGHT_SHARDED" or not _bool(_cc(P, "enable_activation_reuse", False)):
+        return True
+    oh, ow = _out_hw(P["H"], P["W"], P["k"], P["s"], P["p"], P["d"])
+    per_core = _cdiv(_cdiv(P["B"] * oh * ow, max(1, cores)), TILE)
+    override = int(_cc(P, "act_block_h_override", 0) or 0) // TILE
+    act_block_h = min(override, per_core) if override else per_core
+    return act_block_h > _cdiv(ow, TILE)
 
 
 def _shrink_conv(rec):
@@ -1336,6 +1357,8 @@ def _shrink_conv(rec):
         if cores > GRID_X * GRID_Y:
             continue
         P = _conv_params(c)
+        if not _act_reuse_ok(P, aux, cores):
+            continue
         vol = P["B"] * P["H"] * P["W"] * (P["cin"] + P["cout"])
         score = (0 if cores <= 2 else 1, cores, vol)
         if best is None or score < best_score:
@@ -1414,6 +1437,12 @@ def _shrink_fold(rec):
     c = copy.deepcopy(rec)
     nt = copy.deepcopy(t)
     H, W = sh * 2, sw * 2
+    if s[1] <= 8 and t.get("layout") == "ROW_MAJOR":
+        # W is the row-major page: its bytes must be L1 aligned (16 B; quasar pad_device_operation.cpp:215, the
+        # first stage of fold_with_transpose_sharded_ pads the input as is)
+        per = max(1, 16 // {"FLOAT32": 4, "INT32": 4, "UINT32": 4}.get(t.get("dtype"), 2))
+        while W % per:
+            W += sw
     nt["shape"] = [1, s[1] if s[1] <= 4 else 4, H, W] if False else [1, s[1], H, W] if s[1] <= 8 else [1, H, W, s[3]]
     m = _mem(nt)
     if _sharded(m):
@@ -1496,10 +1525,10 @@ def _shrink_conv3d(rec):
 
 
 def _shrink_mesh(rec):
-    """neighbor_pad_halo: keep each exchange axis' line class (1 / 2 / >=3, ccl.md conventions)."""
+    """neighbor_pad_halo: keep each exchange axis' line class (1 / >=2): every axis > 1 shrinks to 2."""
     c = copy.deepcopy(rec)
     mesh = list((rec.get("mesh") or {}).get("shape") or [1, 1])
-    new = [1 if x <= 1 else (2 if x == 2 else 3) for x in mesh]
+    new = [1 if x <= 1 else 2 for x in mesh]
     c.setdefault("mesh", {})["shape"] = new
     if c.get("ccl"):
         if (c["ccl"].get("num_links") or 1) > 2:
