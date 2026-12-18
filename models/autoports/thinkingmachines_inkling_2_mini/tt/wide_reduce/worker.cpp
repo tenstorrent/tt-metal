@@ -1,0 +1,105 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#ifdef COMPILE_FOR_TRISC
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/common.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/pack.h"
+#include "api/compute/reg_api.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/tile_move_copy.h"
+#else
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/endpoints.h"
+#include "api/semaphore.h"
+#include "api/tensor/noc_traits.h"
+#endif
+#include "api/dataflow/dataflow_buffer.h"
+
+#ifdef COMPILE_FOR_TRISC
+using namespace ckernel;
+
+template <uint32_t Local, uint32_t Other, uint32_t Dest>
+inline void pair_sum(uint32_t n, uint32_t reverse) {
+    DataflowBuffer local(Local), other(Other), out(Dest);
+    local.wait_front(n);
+    other.wait_front(n);
+    copy_init(Local);
+    add_binary_tile_init();
+    for (uint32_t i = 0; i < n; ++i) {
+        tile_regs_acquire();
+        copy_tile(Local, i, reverse);
+        copy_tile(Other, i, 1 - reverse);
+        add_binary_tile(0, 1, 0);
+        tile_regs_commit();
+        out.reserve_back(1);
+        tile_regs_wait();
+        pack_tile(0, Dest);
+        tile_regs_release();
+        out.push_back(1);
+    }
+    local.pop_front(n);
+    other.pop_front(n);
+}
+#endif
+
+void kernel_main() {
+#ifdef COMPILE_FOR_TRISC
+    const uint32_t rank = get_arg_val<uint32_t>(0);
+    const uint32_t blocks = get_arg_val<uint32_t>(1);
+    compute_kernel_hw_startup(0, 0, 16);
+    pair_sum<0, 1, 16>(blocks, rank & 1);
+    // The paired stripe remains intact until both the local reducer and
+    // the second transport RISC have consumed it. No CB16 slot is reused.
+    DataflowBuffer signal(18);
+    signal.reserve_back(1);
+    signal.push_back(1);
+    pair_sum<16, 2, 17>(blocks, rank >> 1);
+#else
+    constexpr auto args = TensorAccessorArgs<0>();
+    const auto tensor = TensorAccessor(args, get_arg_val<uint32_t>(0));
+    const uint32_t worker = get_arg_val<uint32_t>(1);
+    const uint32_t blocks = get_arg_val<uint32_t>(2);
+    const Noc noc;
+#ifdef COMPILE_FOR_NCRISC
+    const uint32_t slot = get_arg_val<uint32_t>(3);
+    const uint32_t px = get_arg_val<uint32_t>(4), py = get_arg_val<uint32_t>(5);
+    DataflowBuffer x(0), other(1), pair(2), scratch(3), signal(18);
+    x.reserve_back(blocks);
+    other.reserve_back(blocks);
+    pair.reserve_back(blocks);
+    for (uint32_t i = 0; i < blocks; ++i) {
+        noc.async_read(tensor, x, 4096, {.page_id = i * 72 + worker}, {.offset_bytes = 4096 * i});
+    }
+    noc.async_read_barrier();
+    x.push_back(blocks);
+    Semaphore<>(0).up(noc, px, py, 1);
+    auto receive = [&](uint32_t arg) {
+        auto* count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(arg));
+        noc_semaphore_wait_min(count, blocks * 2);
+        noc_semaphore_set(count, 0);
+    };
+    receive(6);
+    other.push_back(blocks);
+    signal.wait_front(1);
+    signal.pop_front(1);
+    auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch.get_write_ptr());
+    ready[0] = 1;
+    noc.async_write(
+        scratch, UnicastEndpoint{}, 16, {}, {.noc_x = px, .noc_y = py, .addr = scratch.get_write_ptr() + slot * 16});
+    noc.async_write_barrier();
+    receive(7);
+    pair.push_back(blocks);
+    noc.async_atomic_barrier();
+#else
+    DataflowBuffer result(17);
+    for (uint32_t i = 0; i < blocks; ++i) {
+        result.wait_front(1);
+        noc.async_write(result, tensor, 4096, {}, {.page_id = i * 72 + worker});
+        noc.async_write_barrier();
+        result.pop_front(1);
+    }
+#endif
+#endif
+}

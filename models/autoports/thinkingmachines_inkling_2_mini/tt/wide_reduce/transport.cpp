@@ -1,0 +1,70 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+#include "models/demos/blackhole/qwen38_flash_next/ttnn/fused/gr_fold/kernels/transport_phase.h"
+#include "api/dataflow/endpoints.h"
+
+void kernel_main() {
+    constexpr uint32_t stripes = 36, burst = 8;
+    const uint32_t blocks = get_arg_val<uint32_t>(0);
+    const uint32_t barrier_addr = get_arg_val<uint32_t>(1);
+    const uint32_t counter_addr = get_arg_val<uint32_t>(2);
+    size_t connection_arg = 3 + stripes;
+    LineSender line;
+    const Noc noc;
+    Semaphore<> initialized(1);
+    DataflowBuffer markers(3);
+#if defined(COMPILE_FOR_BRISC)
+    constexpr uint32_t stage = 0, src = 0, dst = 1;
+#else
+    constexpr uint32_t stage = 1, src = 16, dst = 2;
+    noc.async_write_zeros(markers, 4096);
+    noc.write_zeros_l1_barrier();
+    initialized.set(1);
+#endif
+    // The first peer cannot send until this device has cleared its array
+    // of pair-ready flags, including if the opposite edge starts early.
+    line.open<2>(stage, connection_arg);
+    if constexpr (stage == 0) {
+        initialized.wait(1);
+    }
+    line.arrive(barrier_addr);
+    auto* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_addr);
+    noc_semaphore_wait_min(arrived, 1);
+    noc_semaphore_set(arrived, 0);
+    if constexpr (stage == 0) {
+        Semaphore<>(0).wait(stripes);
+    }
+    DataflowBuffer staging(5 + stage);
+    const uint32_t source = DataflowBuffer(src).get_read_ptr();
+    const uint32_t destination = DataflowBuffer(dst).get_write_ptr();
+    for (uint32_t s = 0; s < stripes; ++s) {
+        const uint32_t xy = get_arg_val<uint32_t>(3 + s);
+        const uint32_t x = xy & 255, y = xy >> 8;
+        if constexpr (stage == 1) {
+            auto* marker = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(markers.get_write_ptr() + s * 16);
+            noc_semaphore_wait_min(marker, 1);
+        }
+        for (uint32_t i = 0; i < blocks; i += burst) {
+            const uint32_t bytes = (blocks - i < burst ? blocks - i : burst) * 4096;
+            noc.async_read(UnicastEndpoint{}, staging, bytes, {.noc_x = x, .noc_y = y, .addr = source + i * 4096}, {});
+            noc.async_read_barrier();
+            for (uint32_t offset = 0; offset < bytes; offset += 2048) {
+                const uint32_t addr = destination + i * 4096 + offset;
+                noc.async_writes_flushed();
+                fabric_multicast_noc_fused_unicast_with_atomic_inc(
+                    &line.connection,
+                    line.header,
+                    staging.get_write_ptr() + offset,
+                    2048,
+                    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                        safe_get_noc_addr(x, y, addr, 0), safe_get_noc_addr(x, y, counter_addr, 0), 1, true},
+                    1,
+                    line.range);
+            }
+            noc.async_writes_flushed();
+        }
+    }
+    line.close();
+    noc.async_full_barrier();
+}
