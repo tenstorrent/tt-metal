@@ -646,9 +646,13 @@ class Selector:
             if team == API_OWNERS_TEAM:
                 files_under_api = any(f.lstrip("./").startswith("tt_metal/api/") for f in team_files.split(",") if f)
                 if files_under_api and API_REQUIRED_REVIEWER in unapproved:
-                    selected_owners.append(API_REQUIRED_REVIEWER)
                     unapproved = [u for u in unapproved if u != API_REQUIRED_REVIEWER]
-                    log(f"Added {API_REQUIRED_REVIEWER} as required reviewer (tt_metal/api/)")
+                    # pick_two skips deactivated accounts; the required reviewer must not bypass that.
+                    if self.directory.deactivated(API_REQUIRED_REVIEWER):
+                        log(f"Not adding {API_REQUIRED_REVIEWER} as required reviewer (Slack account deactivated)")
+                    else:
+                        selected_owners.append(API_REQUIRED_REVIEWER)
+                        log(f"Added {API_REQUIRED_REVIEWER} as required reviewer (tt_metal/api/)")
 
             selected_owners.extend(self.pick_two(unapproved))
             if len(selected_owners) == picked_before:

@@ -1718,32 +1718,36 @@ jobs:
             local ALL_USERS="$3"  # Pre-fetched user list passed as parameter
 
             # Hardcoded mappings for users where fuzzy matching fails
+            local MAPPED_ID=""
             case "$github_username" in
               "mradosavljevicTT")
-                echo "U0837MYG788"
-                return 0
+                MAPPED_ID="U0837MYG788"
                 ;;
               "nsextonTT")
-                echo "U08TVGQGGAE"
-                return 0
+                MAPPED_ID="U08TVGQGGAE"
                 ;;
               "ncvetkovicTT")
-                echo "U07AUABTEP6"
-                return 0
+                MAPPED_ID="U07AUABTEP6"
                 ;;
               "jvegaTT")
-                echo "U07M7QZ0BQA"
-                return 0
+                MAPPED_ID="U07M7QZ0BQA"
                 ;;
               "jyuanTT")
-                echo "U0A1JMYFVNV"
-                return 0
+                MAPPED_ID="U0A1JMYFVNV"
                 ;;
               "blozano-tt")
-                echo "U07J3K6KS1K"
-                return 0
+                MAPPED_ID="U07J3K6KS1K"
                 ;;
             esac
+            if [ -n "$MAPPED_ID" ]; then
+              if echo "${DEACTIVATED_SLACK_USERS:-[]}" | jq -e --arg id "$MAPPED_ID" 'any(.[]; .id == $id)' >/dev/null; then
+                echo "⚠️  Mapped Slack ID $MAPPED_ID for $github_username is deactivated; not pinging" >&2
+                echo ""
+                return 0
+              fi
+              echo "$MAPPED_ID"
+              return 0
+            fi
 
             # Try exact matching first
             USER_ID=$(echo "$ALL_USERS" | jq -r --arg name "$full_name" '.[] | select(.real_name == $name or .profile.real_name == $name) | .id' | head -n1)
@@ -2261,6 +2265,8 @@ jobs:
           # Deactivated accounts stay in users.list; drop them so a name that
           # matches both an old and a current account resolves to the live one.
           ALL_SLACK_USERS=$(jq -c '[.[] | select(.deleted != true)]' "${RUNNER_TEMP}/slack_users.json")
+          # Kept so an exact match on a deactivated account is rejected rather than fuzzy-matched to a live one.
+          DEACTIVATED_SLACK_USERS=$(jq -c '[.[] | select(.deleted == true)]' "${RUNNER_TEMP}/slack_users.json")
           USER_COUNT=$(echo "$ALL_SLACK_USERS" | jq '. | length')
           PINGED_SLACK_IDS=""
 
@@ -2321,32 +2327,36 @@ jobs:
               local ALL_USERS="$3"  # Pre-fetched user list passed as parameter
 
               # Hardcoded mappings for users where fuzzy matching fails
+              local MAPPED_ID=""
               case "$github_username" in
                 "mradosavljevicTT")
-                  echo "U0837MYG788"
-                  return 0
+                  MAPPED_ID="U0837MYG788"
                   ;;
                 "nsextonTT")
-                  echo "U08TVGQGGAE"
-                  return 0
+                  MAPPED_ID="U08TVGQGGAE"
                   ;;
                 "ncvetkovicTT")
-                  echo "U07AUABTEP6"
-                  return 0
+                  MAPPED_ID="U07AUABTEP6"
                   ;;
                 "jvegaTT")
-                  echo "U07M7QZ0BQA"
-                  return 0
+                  MAPPED_ID="U07M7QZ0BQA"
                   ;;
                 "jyuanTT")
-                  echo "U0A1JMYFVNV"
-                  return 0
+                  MAPPED_ID="U0A1JMYFVNV"
                   ;;
                 "blozano-tt")
-                  echo "U07J3K6KS1K"
-                  return 0
+                  MAPPED_ID="U07J3K6KS1K"
                   ;;
               esac
+              if [ -n "$MAPPED_ID" ]; then
+                if echo "${DEACTIVATED_SLACK_USERS:-[]}" | jq -e --arg id "$MAPPED_ID" 'any(.[]; .id == $id)' >/dev/null; then
+                  echo "⚠️  Mapped Slack ID $MAPPED_ID for $github_username is deactivated; not pinging" >&2
+                  echo ""
+                  return 0
+                fi
+                echo "$MAPPED_ID"
+                return 0
+              fi
 
               # Try exact matching first
               USER_ID=$(echo "$ALL_USERS" | jq -r --arg name "$full_name" '.[] | select(.real_name == $name or .profile.real_name == $name) | .id' | head -n1)
@@ -2357,6 +2367,17 @@ jobs:
 
               if [ -z "$USER_ID" ] || [ "$USER_ID" = "null" ]; then
                 USER_ID=$(echo "$ALL_USERS" | jq -r --arg username "$github_username" '.[] | select(.name == $username or .profile.display_name == $username) | .id' | head -n1)
+              fi
+
+              # An exact match on a deactivated account names someone who has left: reject it instead of letting the
+              # word matcher below substitute a live colleague who shares part of the name.
+              if [ -z "$USER_ID" ] || [ "$USER_ID" = "null" ]; then
+                DEACTIVATED_ID=$(echo "${DEACTIVATED_SLACK_USERS:-[]}" | jq -r --arg name "$full_name" --arg username "$github_username" '.[] | select(.real_name == $name or .profile.real_name == $name or .profile.display_name == $name or .name == $username or .profile.display_name == $username) | .id' | head -n1)
+                if [ -n "$DEACTIVATED_ID" ] && [ "$DEACTIVATED_ID" != "null" ]; then
+                  echo "⚠️  $full_name ($github_username) matches only a deactivated Slack account; not pinging" >&2
+                  echo ""
+                  return 0
+                fi
               fi
 
               # Smart word-by-word fuzzy matching if still not found
