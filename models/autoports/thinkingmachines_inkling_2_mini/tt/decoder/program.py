@@ -41,6 +41,10 @@ def buffers(cores, stripe=False, fixed=False, dual=False, resident=False, paired
             ],
         )
     front = front_buffers(cores)
+    if float_ring:
+        # Corrected inputs already occupy three high/low tiles per branch.
+        # The 36-tile legacy row conversion never runs on this path.
+        front[-3] = buffer(cores, 13, ttnn.bfloat16, 6)
     options = {"paired": True} if paired else {}
     if float_ring:
         options["float_ring"] = True
@@ -95,6 +99,8 @@ def descriptor(
     assert 1 <= len(states) + int(save) <= 5
     raw, kv, attn_history, mlp_history = cache
     float_ring = float_history(variant)
+    if float_ring and not {"INK_CORRECT_CTRL", "INK_TILED_PAIR", "INK_STRIPE"}.issubset(variant):
+        raise ValueError("Full history needs the compact two-term controller bank")
     if raw.dtype != (ttnn.float32 if float_ring else ttnn.bfloat16):
         raise ValueError("Raw cache dtype and attention history mode disagree")
     paired = paired_cache(variant, visit, raw, kv)

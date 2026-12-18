@@ -1,4 +1,4 @@
-Current item: warm all instrumentation before trace capture | started 2026-12-18 19:46:09 UTC | next: retime real suffixes, inspect matrix arithmetic and run recorded SWE turns | latest B1 32768 DRAM utilization: 43.49% at 0e88ac4ee6e two-term KV
+Current item: fit FP32 raw history beside paired KV in decoder scratch | started 2026-12-18 19:48:45 UTC | next: compare matmul error and replay both audited trajectories | latest B1 32768 DRAM utilization: 47.41% at 6ab2e8aa291 scheduled repeated prefix
 
 # Inkling 2 Mini on QB2
 
@@ -1332,3 +1332,22 @@ The first QKV projection probe found relative error 0.000158–0.000221 even whe
 ### Suffix instrumentation warmup
 
 At 6a4f0cc23a3 the unpaired graph with row distribution, streamed SFPU gates at ≥4 rows, wide cast and shift and the corrected expert optimizations reached B1/B16 10.8938 / 43.7205 ms at 128 and 11.3224 / 48.0267 ms at 4096. The first 2048-token suffix after 4096 took 1.2725 s with 4711 visit-expert pairs. Last-token logits exactly matched the ordinary trace. DRAM 38.81 ms and FPU 34.72 ms, 3.05% utilization of the larger bound. On the next step the allocation checker caught a new persistent GenericOp program-cache buffer, number 3868, created by the extra route recorder. The run ended cleanly on exception after 0.019 h. Preallocate the records and run the instrumented shape once before capturing any trace. Keep tracking enabled. Estimate 0.025 h and 0.03 device h.
+
+### Scheduled decode comparison
+
+6ab2e8aa291, 0.0236 device h, synthetic shared prefix. The baseline uses the two-term relative query, high-accuracy SiTU and normalization, single-row SiTU, overlapped expert scheduling, fresh attention partials, early padding and SFPU controller gates for rows ≥4. The second schedule adds both fabric changes and independent stripe row groups. The third also uses query workers for short contexts, combines four channel groups per reduction weight and uses RNE narrowing for the attended context. All comparisons were exact across all logits at both batch sizes and all five lengths. The first transfer change at B1 32K saved 90.7 µs vs 81.9 µs projected from the standalone TP probe. At B16 the transfer and split-row changes saved 3.457 ms vs 3.022 ms from the sum of the two isolated estimates. The third schedule saved another 38.5 µs at B1 32K and 216.5 µs at 128. At B1 32K, 11.8158 ms vs 5.6024 ms gave 47.41%. The remaining gap to 50% is 0.611 ms.
+
+| Batch | Context | Baseline ms | Two-stage exchange and split rows ms | Also adaptive heads and reduction ms |
+|---:|---:|---:|---:|---:|
+| 1 | 32768 | 11.9450 | 11.8543 | 11.8158 |
+| 1 | 4096 | 11.3221 | 11.2267 | 11.1748 |
+| 1 | 384 | 11.0018 | 10.8946 | 10.8482 |
+| 1 | 256 | 10.9449 | 10.8523 | 10.7226 |
+| 1 | 128 | 10.9298 | 10.8549 | 10.6384 |
+| 16 | 32768 | 58.4682 | 55.0112 | 54.8092 |
+| 16 | 4096 | 49.1430 | 45.6652 | 45.5914 |
+| 16 | 384 | 45.1226 | 41.6679 | 41.6121 |
+| 16 | 256 | 45.0209 | 41.5561 | 41.5036 |
+| 16 | 128 | 44.5784 | 41.1022 | 41.0372 |
+
+At c2b3edeb509 the combined paired-cache and FP32-history program hit the L1 guard before execution (0.0083 device h). Its static boundary 1,551,360 exceeded the live limit 1,547,904 by 3456 bytes. The watchdog reset the chips after TT_THROW. I retired the queued duplicate before launch. The two-term controller writes six tiles directly, so CB13's 36-tile legacy conversion area can shrink by 60 KiB on this diagnostic path. Require the tiled two-term controller at descriptor construction. Estimate 0.02 h and 0.025 device h.
