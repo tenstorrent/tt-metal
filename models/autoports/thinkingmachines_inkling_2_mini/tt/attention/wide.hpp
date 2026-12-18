@@ -66,6 +66,19 @@ struct QueryTask {
         last = (pos + rows - 1) / 128;
     }
 };
+// If the block straddles two logical pages, the newer rows' stripe 0
+// appears one step before the older rows' stripe 0. For a long global
+// prefix, store both in traversal order so a single PV tile always
+// updates one physical slot. Undo the rotation at final reduction.
+inline unsigned stripe_shift(
+    [[maybe_unused]] const Parameters& p, [[maybe_unused]] const QueryTask& t, [[maybe_unused]] unsigned i) {
+#ifdef INK_RESIDENT_ATTN
+    if (p.full && t.last >= 33) {
+        return t.last - (p.start + t.offset + i) / 128;
+    }
+#endif
+    return 0;
+}
 struct alignas(64) QueryData {
     float q[4][1024];
     float gate[4][1024];

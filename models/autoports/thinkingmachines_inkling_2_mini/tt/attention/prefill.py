@@ -41,6 +41,8 @@ def run(
     paired=False,
     sfpu_accum=False,
     sfpu_masked=False,
+    resident=False,
+    shared_pages=False,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -74,6 +76,10 @@ def run(
         raise ValueError(pages.shape)
     if paired and (not fixed or not fp16_kv or sfpu_cast or sfpu_shift or sfpu_masked):
         raise ValueError("Paired QK/PV requires fixed FP16-KV mode without SFPU shifting, casting or masked pages")
+    if resident and not (sfpu_accum and sfpu_cast and sfpu_shift):
+        raise ValueError("Resident scores require SFPU accumulation, shifting and casting")
+    if shared_pages and not (wide and fixed and dynamic and not paired and not grouped):
+        raise ValueError("Shared pages require the dynamic, unpaired fixed wide schedule")
     if sfpu_accum and not sfpu_shift:
         raise ValueError("SFPU accumulation requires SFPU score shifting")
     if sfpu_masked and not sfpu_exp:
@@ -136,6 +142,8 @@ def run(
             paired,
             sfpu_accum,
             sfpu_masked,
+            resident,
+            shared_pages,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]

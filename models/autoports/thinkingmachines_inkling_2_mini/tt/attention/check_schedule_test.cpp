@@ -4,6 +4,7 @@
 #ifdef NDEBUG
 #error "These schedule checks require assertions"
 #endif
+#define INK_RESIDENT_ATTN 1
 #define INKLING_FIXED_SPLITS 1
 #define INKLING_TEAM_REDUCE 1
 #define INKLING_PROLOGUE_GROUPS 1
@@ -115,6 +116,22 @@ void chunks(unsigned start, unsigned length, bool full) {
             unsigned pos = start + i;
             unsigned first = (!full && pos >= 1024 ? pos - 1023 : 0) / page_tokens;
             assert(block.first <= first && block.last >= pos / page_tokens);
+            unsigned rotation = wide::stripe_shift(p, block, row);
+            assert(rotation <= 1);
+            if (rotation) {
+                assert(full && pos / page_tokens >= 32 && block.last == 1 + pos / page_tokens);
+            }
+            if (full && (start + block.offset) / page_tokens >= 32) {
+                // Each eligible page has a previous value in the same slot
+                // 32 steps earlier. One or two query pages can participate.
+                unsigned oldest_dense = (start + block.offset) / page_tokens - 32;
+                assert(oldest_dense + 32 <= pos / page_tokens);
+                assert(pos / page_tokens + rotation == block.last);
+                for (unsigned s = 0; s < 32; ++s) {
+                    unsigned previous = pos / page_tokens - s;
+                    assert((s + rotation) % 32 == (block.last - previous) % 32);
+                }
+            }
             for (unsigned page = block.first; page <= block.last; ++page) {
                 bool selected = pos >= page * page_tokens && (full || pos - page * page_tokens < 1151);
                 assert(selected == (page >= first && page <= pos / page_tokens));
@@ -130,7 +147,7 @@ int main() {
     prologue_owners();
     reducers();
     stripes();
-    for (unsigned base : {0u, 128u, 1024u, 32768u, limit - 8192}) {
+    for (unsigned base : {0u, 128u, 1024u, 3968u, 4096u, 32768u, limit - 8192}) {
         for (unsigned start = base; start < base + 128; ++start) {
             for (unsigned length : {1, 2, 3, 7, 8, 15, 16, 31, 32, 33, 63, 64, 127, 128, 129, 256, 512, 2048, 4096}) {
                 chunks(start, length, false);

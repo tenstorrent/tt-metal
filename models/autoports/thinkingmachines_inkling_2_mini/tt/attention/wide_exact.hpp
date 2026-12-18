@@ -195,7 +195,7 @@ inline void probabilities_ordered(
         }
         unsigned gap = p.start + t.offset + i - page * 128;
         unsigned distance = gap / 128;
-        unsigned s = distance % 32;
+        unsigned s = (distance + stripe_shift(p, t, i)) % 32;
         unsigned begin = p.full || gap < 1024 ? 0 : gap - 1023;
         unsigned end = gap < 128 ? gap + 1 : 128;
         float* row = state.bias_row + 16;
@@ -286,7 +286,7 @@ __attribute__((noinline)) inline void masked_finish(
             continue;
         }
         unsigned distance = (p.start + t.offset + i) / 128 - page;
-        unsigned s = distance % 32;
+        unsigned s = (distance + stripe_shift(p, t, i)) % 32;
         if (distance >= 32) {
             den = madd(expand_bits(state.mass[i][s]), expand_bits(state.scale[i]), den);
         }
@@ -309,7 +309,7 @@ inline void accumulate_ordered(
         unsigned distance = (p.start + t.offset + i) / 128 - page;
         auto scale = expand_bits(state.scale[i]);
         for (unsigned j = 0; j < 128; j += lanes) {
-            auto y = ordered_vector(state, i, distance % 32, j);
+            auto y = ordered_vector(state, i, (distance + stripe_shift(p, t, i)) % 32, j);
             auto v = read(current + offset(i, j));
             save(y, distance < 32 ? v : madd(read(y), scale, v));
         }
@@ -325,6 +325,20 @@ inline void combine_ordered(
             continue;
         }
         unsigned splits = active_splits(p.start + t.offset + i, p.full);
+        unsigned shift = stripe_shift(p, t, i);
+#ifdef INK_RESIDENT_ATTN
+        if (shift) {
+            // Every stripe has a valid value because t.last >= 33.
+            auto peak = state.peak[i][0];
+            auto mass = state.mass[i][0];
+            for (unsigned s = 0; s < 31; ++s) {
+                state.peak[i][s] = state.peak[i][s + 1];
+                state.mass[i][s] = state.mass[i][s + 1];
+            }
+            state.peak[i][31] = peak;
+            state.mass[i][31] = mass;
+        }
+#endif
         auto sink = lane(read(input.sinks + tile_offset(i, 0)), t.head);
         auto top = sink;
         for (unsigned s = 0; s < splits; ++s) {
@@ -356,7 +370,7 @@ inline void combine_ordered(
         for (unsigned j = 0; j < 128; j += lanes) {
             Vec acc = splat(0);
             for (unsigned s = 0; s < splits; ++s) {
-                acc = madd(read(ordered_vector(state, i, s, j)), expand_bits(state.peak[i][s]), acc);
+                acc = madd(read(ordered_vector(state, i, (s + shift) % 32, j)), expand_bits(state.peak[i][s]), acc);
             }
             auto g = gate(read(input.gate[j / 32] + tile_offset(i, (j % 32) / 16)));
             bf16_store(state.gates + j, g);

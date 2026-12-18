@@ -216,3 +216,28 @@ Use `--precise-history` on both standalone probes for the unfolded tap with E6M9
 | Paired decode coverage at 711fbfcd81b | 0.02 | 0.008 device | Passed 40 cases including inactive slots. Mean relative context error .000565 and max .000635 over the 38 active cases with folded taps. |
 | Paired prefill comparison at 711fbfcd81b | 0.02 | 0.003 device | Host trace assertion indexed a reused temporary. 701bd7cad49 gives the KV remainder its own variable, preserving the WO comparison. |
 | FP32 history implementation | 0.30 | 0.05 | Offline DMA and compute checks passed, including paired and unpaired variants. |
+| Paired prefill comparison at 701bd7cad49 | 0.02 | 0.013 device | All ten E6M9 cases matched 16-row prefill bitwise, including residuals and dynamic replay. For 2048 tokens local/global took 5.829/7.594 ms with relative gated errors .000488/.000437. |
+
+### Long global attention experiments
+
+Use `--resident` with `check_prefill --wide --long --dynamic --fixed --poly-exp --fp16-kv --low-wo --low-gate --low-rel --dense --sfpu-exp --sfpu-cast --sfpu-shift --sfpu-accum --profile`. For old global pages the four score tiles stay in destination registers through scaling, row maximum, exponential and scaled FP16 conversion. The maximum travels to RVV in the unused face next to the 16 partial sums. Stripe storage follows page traversal order and rotates back to logical order for final reduction when a 32-row query straddles two pages. The 32 most recent pages of every row still use the masked or dense routines.
+
+Add `--shared-pages` for one KV reader per group of three heads. The reader waits for credits before filling the other two workers' slots and releases them only after write completion. The control row occupies one extra reader argument before the three peer addresses. This fixed, dynamic, unpaired variant keeps the original page layout. The two features correspond to the optional `resident` and `shared_pages` arguments of `prefill.run`. Each test also compares against the independent original path, including an unaligned 2039-row suffix at 32765.
+
+| Per-chip floor for 2048 queries in one full visit | After 32768 tokens | Ending at 1048576 |
+|---|---:|---:|
+| 96 readers, DRAM | 13.106 ms | 402.396 ms |
+| 32 readers sharing KV, DRAM | 4.439 ms | 134.206 ms |
+| 96 workers, HiFi4 FPU | 1.611 ms | 49.671 ms |
+
+These estimates use `work.costs`, 512 GB/s and a 1350 MHz clock. Shared reads move 68.657 GB through DRAM for the final chunk, then copy the same payload to each of two peers. NoC transfer, SFPU operations, pack/unpack and reductions can make the measured wall time considerably longer.
+
+Use `probe --long-latency` to compare the baseline, `INK_DENSE_DECODE` with `INK_HALF_RNE`, and an additional `INK_ROTATE_KV` variant on global solo decode. The second keeps older logits unchanged in L1 and scales only the maximum and the inputs to the exponential. The third changes the K and V bank traversal while preserving the tile order in L1. A full layer needs 1024 KV bytes per prior token per chip, giving 65.536 µs for 32768 and 2096.896 µs for 1048448 tokens.
+
+The last decode position in this timing test and the final 512-token prefill selected with `--tail` in place of `--long` traverse all 8192 logical pages. Both repeat a single immutable physical page before the suffix. The CPU comparison collapses identical past keys outside the relative bank into a log multiplicity. These fixtures measure kernel work and address handling. A real 1M prompt has different DRAM locality.
+
+| Attempt | Estimated h | Actual h | Result |
+|---|---:|---:|---|
+| Resident scores, ragged row mapping and shared KV | 0.35 | 0.10 | Offline compilation and the expanded schedule test passed. Board checks pending. |
+| Dense B1 and bank order | 0.10 | 0.04 | The initial zero vector spilled. Materializing the zero before the reduction eliminated spills in all seven offline configurations. |
+| Aliased prefix references and timing | 0.10 | 0.04 | CPU comparisons with explicit repeats passed, maximum relative error below 3e-7. |

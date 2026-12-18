@@ -62,7 +62,10 @@ def check(
     sfpu_shift=False,
     sfpu_accum=False,
     sfpu_masked=False,
+    resident=False,
+    shared_pages=False,
     last_position=False,
+    tail=False,
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
     full = visit % 6 == 5
@@ -77,6 +80,13 @@ def check(
         inputs = [g[k + "_input"][ids] for k in "qkv"]
         g = {}
         self_attention(inputs, w, SimpleNamespace(**checkpoint.config), not full, g)
+
+    measured_start = edge.POSITION if last_position else start
+    if tail:
+        assert dynamic and full and start == 128 and not last_position
+        measured_start = edge.PAGES * 128 - valid
+        g = edge.suffix_reference(g, w, valid)
+        print("aliased prefix at", measured_start, flush=True)
 
     def columns(rank):
         tiles = []
@@ -99,8 +109,10 @@ def check(
     controls = page_ids
     if dynamic:
         logical = edge.page_table(page_ids) if last_position else page_ids
+        if tail:
+            logical = edge.page_table(page_ids, valid // 128)
         controls = torch.nn.functional.pad(logical, (0, 16))
-        controls[0, -2:] = torch.tensor([edge.POSITION if last_position else start, valid])
+        controls[0, -2:] = torch.tensor([measured_start, valid])
     table = upload(mesh, controls, ttnn.int32)
     kv = upload(
         mesh, [paged_kv(g, r, [start], page_ids, n_pages, fp16_kv, paired) for r in range(4)], layout=ttnn.TILE_LAYOUT
@@ -142,6 +154,8 @@ def check(
             sfpu_shift=sfpu_shift,
             sfpu_accum=sfpu_accum,
             sfpu_masked=sfpu_masked,
+            resident=resident,
+            shared_pages=shared_pages,
             full=full,
             wide=wide,
             audit=audit,
@@ -244,8 +258,10 @@ def check(
     assert rel.max() < 0.04 and abs(gain - 1) < 0.015
     if start % 128 == 0:
         if wide:
-            print("wide costs", costs(start, valid, full, grouped), flush=True)
-        print("traced prefill", visit, start, valid, traced_us(mesh, launch, repeats=repeats), "us", flush=True)
+            print("wide costs", costs(measured_start, valid, full, grouped or shared_pages), flush=True)
+        print(
+            "traced prefill", visit, measured_start, valid, traced_us(mesh, launch, repeats=repeats), "us", flush=True
+        )
     if dynamic and start == 0 and valid == 128:
         # Change the live tail after capture and require exact zeros on newly padded rows.
         trace = ttnn.begin_trace_capture(mesh, cq_id=0)
@@ -297,14 +313,19 @@ def main():
     parser.add_argument("--sfpu-shift", action="store_true")
     parser.add_argument("--sfpu-accum", action="store_true")
     parser.add_argument("--sfpu-masked", action="store_true")
+    parser.add_argument("--resident", action="store_true")
+    parser.add_argument("--shared-pages", action="store_true")
     parser.add_argument("--orders", action="store_true")
     parser.add_argument("--edge", action="store_true")
+    parser.add_argument("--tail", action="store_true")
     parser.add_argument("--repeats", type=int, choices=(8, 16, 32, 64, 128), default=8)
     args = parser.parse_args()
     if (args.compare or args.audit or args.grouped or args.profile or args.orders) and not args.wide:
         parser.error("These options require --wide")
     if args.dynamic and (not args.fixed or not args.wide or args.compare or args.grouped):
         parser.error("--dynamic requires --fixed --wide without grouping")
+    if args.tail and (not args.dynamic or args.edge or args.long or args.orders or args.audit):
+        parser.error("--tail requires --dynamic without --edge, --long, --orders or --audit")
     if args.edge and (not args.dynamic or args.long or args.orders):
         parser.error("--edge runs its own decode comparison and requires --dynamic without --long or --orders")
     torch.set_num_threads(1)
@@ -312,17 +333,21 @@ def main():
     ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
     directory = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/short"
     cases = ((0, 128), (125, 47), (1015, 512), (0, 512), (0, 2048))
+    if args.tail:
+        cases = ((128, 512),)
     if args.edge:
         cases = ((edge.ROW, 1),)
     if args.long:
         directory = directory.parent / "prefill_34816"
         cases = ((0, 4096), (4096, 2048), (32768, 2048))
+        if args.resident or args.shared_pages:
+            cases += ((32765, 2039),)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
     )
     try:
-        for visit in (0, 5):
+        for visit in (5,) if args.tail else (0, 5):
             g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True)
             for start, valid in cases:
                 opts = dict(
@@ -333,6 +358,7 @@ def main():
                     fixed=args.fixed,
                     dynamic=args.dynamic,
                     last_position=args.edge,
+                    tail=args.tail,
                     poly_exp=args.poly_exp,
                     low_wo=args.low_wo,
                     low_gate=args.low_gate,
@@ -356,9 +382,16 @@ def main():
                     sfpu_shift=args.sfpu_shift,
                     sfpu_accum=args.sfpu_accum,
                     sfpu_masked=args.sfpu_masked,
+                    resident=args.resident,
+                    shared_pages=args.shared_pages,
                     **opts,
                 )
-                if args.sfpu_masked or (args.dense and visit == 5 and start + valid > 4096):
+                if (
+                    args.tail
+                    or args.shared_pages
+                    or args.sfpu_masked
+                    or (args.dense and visit == 5 and start + valid > 4096)
+                ):
                     original = check(
                         mesh, ckpt, g, visit, start, valid, grouped=args.grouped and not args.compare, **opts
                     )

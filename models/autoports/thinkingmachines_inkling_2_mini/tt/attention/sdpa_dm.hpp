@@ -139,7 +139,13 @@ inline void read_page_values(
         unsigned whole_tiles = (valid / 32) * 4;
         for (unsigned idx = 0; idx < whole_tiles; ++idx) {
 #ifdef INKLING_DUAL_KV
+#ifdef INK_ROTATE_KV
+            // V walks banks in reverse, counter to K. Rotate once per
+            // 32-page epoch so short queue stalls do not persist.
+            unsigned j = whole_tiles == 16 ? (worker + 20 + absolute_page / 32 - idx) % 16 : idx;
+#else
             unsigned j = whole_tiles == 16 ? (idx + worker + 4) % 16 : idx;
+#endif
 #else
             unsigned j = idx;
 #endif
@@ -302,7 +308,11 @@ inline void sdpa_read(
             unsigned k = keys.get_write_ptr();
             for (unsigned idx = 0; idx < 16; ++idx) {
 #ifdef INKLING_DUAL_KV
+#ifdef INK_ROTATE_KV
+                unsigned j = (idx + worker + absolute_page / 32) % 16;
+#else
                 unsigned j = (idx + worker) % 16;
+#endif
 #else
                 unsigned j = idx;
 #endif

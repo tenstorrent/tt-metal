@@ -16,11 +16,35 @@
 #include "sdpa_compute.hpp"
 #ifdef INKLING_SFPU_ACCUM
 #include "ordered_pv.hpp"
+#ifdef INK_RESIDENT_ATTN
+#include "resident.hpp"
+#endif
 #endif
 #endif
 #endif
 
 namespace ink::attn::wide {
+#ifdef INKLING_SFPU_ACCUM
+inline void stripe_pv(unsigned distance, [[maybe_unused]] unsigned state_address) {
+    DataflowBuffer pr(masks);
+    if (distance >= 32) {
+        DataflowBuffer scale(max_a);
+        scale.reserve_back(1);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+        auto& context = *reinterpret_cast<Ordered*>(state_address);
+        auto column = reinterpret_cast<uint32_t*>(scale.get_write_ptr() << 4);
+        for (unsigned i = 0; i < 32; ++i) {
+            column[tile_offset(i, 0)] = context.scale[i];
+            column[tile_offset(i, 1)] = context.scale[i];
+        }
+#endif
+        scale.push_back(1);
+    }
+    pr.wait_front(4);
+    ordered_pv(distance);
+    pr.pop_front(4);
+}
+#endif
 // The pack RISC reads the received inputs directly in L1. Do not release
 // these slots on unpack until pack has finished the RVV stores.
 inline void finish_vectors() {
@@ -78,9 +102,36 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
     storage.reserve_back(ordered_pages);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
     auto& context = *reinterpret_cast<Ordered*>(storage.get_write_ptr() << 4);
+#ifdef INK_RESIDENT_ATTN
+    // Incomplete query blocks still use full FP32 accumulator tiles.
+    // Initialize only the padding skipped by the masked page routine.
+    if (p.full && (p.start + t.offset) / 128 >= 32) {
+        for (unsigned i = t.rows; i < 32; ++i) {
+            for (unsigned s = 0; s < 32; ++s) {
+                context.mass[i][s] = 0;
+                context.peak[i][s] = 0;
+                for (unsigned j = 0; j < 128; j += lanes) {
+                    save(ordered_vector(context, i, s, j), splat(0));
+                }
+            }
+        }
+    }
+#endif
 #endif
     for (unsigned step = 0; step <= t.last - t.first; ++step) {
         unsigned page = t.last - step;
+#ifdef INK_RESIDENT_ATTN
+        // Even the oldest row has already initialized this stripe.
+        const bool resident = p.full && (p.start + t.offset) / 128 >= page + 32;
+        if (resident) {
+            q.wait_front(vector_tiles);
+            resident_probability(step % 32, storage.get_write_ptr() << 4);
+            meter.lap(6);
+            stripe_pv(step, storage.get_write_ptr() << 4);
+            meter.lap(7);
+            continue;
+        }
+#endif
 #ifdef INKLING_FP16_KV
         q.wait_front(vector_tiles);
         matmul_four<query, keys, scores, 4, true>();
@@ -215,21 +266,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
         unsigned first = p.start + t.offset;
         if (p.full && t.rows == 32 && first % 128 <= 96) {
             unsigned distance = first / 128 - page;
-            if (distance >= 32) {
-                DataflowBuffer scale(max_a);
-                scale.reserve_back(1);
-#if defined(TRISC_PACK) && defined(__riscv_vector)
-                auto column = reinterpret_cast<uint32_t*>(scale.get_write_ptr() << 4);
-                for (unsigned i = 0; i < 32; ++i) {
-                    column[tile_offset(i, 0)] = context.scale[i];
-                    column[tile_offset(i, 1)] = context.scale[i];
-                }
-#endif
-                scale.push_back(1);
-            }
-            pr.wait_front(4);
-            ordered_pv(distance);
-            pr.pop_front(4);
+            stripe_pv(distance, storage.get_write_ptr() << 4);
             meter.lap(7);
             continue;
         }

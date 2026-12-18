@@ -38,7 +38,10 @@ def launch(
     paired=False,
     sfpu_accum=False,
     sfpu_masked=False,
+    resident=False,
+    shared_pages=False,
 ):
+    grouped = grouped or shared_pages
     coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(coords[0], coords[87]), ttnn.CoreRange(coords[88], coords[95])])
     xy = [(p.x, p.y) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
@@ -82,6 +85,10 @@ def launch(
             flags.append(("INKLING_FIXED_SPLITS", "1"))
         if low_wo is not None:
             flags.append(("INKLING_LOW_WO", "1"))
+        if resident:
+            flags.append(("INK_RESIDENT_ATTN", "1"))
+        if shared_pages:
+            flags.append(("INK_SHARED_PAGES", "1"))
         if sfpu_cast:
             flags.append(("INKLING_SFPU_CAST", "1"))
         if sfpu_masked:

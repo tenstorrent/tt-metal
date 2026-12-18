@@ -26,6 +26,47 @@ inline Vec row_max(Vec x) {
 
 inline unsigned offset(unsigned h, unsigned j) { return (j / 32) * 1024 + tile_offset(h, (j / 16) % 2); }
 
+#if defined(INK_DENSE_DECODE) && defined(INKLING_FP16_KV) && !defined(INK_PAIRED_ATTN)
+// All keys are visible and outside the relative bank. Max commutes with
+// the positive scale. Keep the dot products untouched, avoiding one 128x3
+// writeback and repeated per-face endpoint and bias tests.
+inline void unmasked_heads(PartialSet& state, const float* logits, uint16_t* prob, bool fresh) {
+    for (unsigned h = 0; h < 3; ++h) {
+        auto& row = state.h[h];
+        auto a = read(logits + offset(h, 0));
+        auto b = read(logits + offset(h, 16));
+#pragma GCC unroll 3
+        for (unsigned j = 32; j < 128; j += 32) {
+            a = maximum(a, read(logits + offset(h, j)));
+            b = maximum(b, read(logits + offset(h, j + 16)));
+        }
+        auto m = mul(row_max(maximum(a, b)), splat(qk_scale));
+        if (!fresh) {
+            const auto previous = read(row.maximum);
+            m = maximum(previous, m);
+            save(state.rescale[h], attention_exp(sub(previous, m)));
+        }
+        save(row.maximum, m);
+        Vec den = splat(0);
+#pragma GCC unroll 1
+        for (unsigned j = 0; j < 128; j += lanes) {
+            const auto idx = offset(h, j);
+            auto p = attention_exp(sub(mul(read(logits + idx), splat(qk_scale)), m));
+            store_probability(prob + idx, p);
+            den = add(den, p);
+        }
+        unsigned bits = 0;
+        asm volatile("" : "+r"(bits));
+        auto zero = __riscv_vreinterpret_v_u32m1_f32m1(__riscv_vmv_v_x_u32m1(bits, 1));
+        auto mass = broadcast(__riscv_vfredusum_vs_f32m4_f32m1(den, zero, lanes));
+        if (!fresh) {
+            mass = madd(read(row.denominator), read(state.rescale[h]), mass);
+        }
+        save(row.denominator, mass);
+    }
+}
+#endif
+
 // One group of three query heads. Four QK tiles followed by four bias tiles
 // if the page overlaps the learned relative extent.
 inline void probabilities(
@@ -38,6 +79,12 @@ inline void probabilities(
     unsigned first_head,
     unsigned end_head,
     bool fresh) {
+#if defined(INK_DENSE_DECODE) && defined(INKLING_FP16_KV) && !defined(INK_PAIRED_ATTN)
+    if (!relative && begin == 0 && end == 128 && first_head == 0 && end_head == 3) {
+        unmasked_heads(state, logits, prob, fresh);
+        return;
+    }
+#endif
     for (unsigned h = first_head; h < end_head; ++h) {
         Partial& row = state.h[h];
         auto max_score = fresh ? splat(-1.e30f) : read(row.maximum);

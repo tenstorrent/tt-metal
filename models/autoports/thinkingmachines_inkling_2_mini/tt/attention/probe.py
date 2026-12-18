@@ -156,6 +156,7 @@ def check(
     extra=(),
     clocks=False,
     last_position=False,
+    final_page_start=False,
 ):
     g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, map_location="cpu")
     w = checkpoint.layer(g["layer"], experts=None)
@@ -170,7 +171,14 @@ def check(
     tokens = [tokens[u] for u in rows]
     active = len(rows)
     synthetic = timing or max(padded) >= len(g["q"])
-    if synthetic:
+    measured_position = tokens[0] if tokens else 0
+    if final_page_start:
+        assert timing and tokens == [128] and full and not last_position and not contiguous
+        measured_position = (edge.PAGES - 1) * 128
+        g = edge.reference(g, w, full, row=128)
+        positions[0, 0] = measured_position
+        print("aliased prefix at", measured_position, flush=True)
+    elif synthetic:
         stretch(g, w, tokens[0], full)
     width = (max(padded) // 128 // 8 + 1) * 8
     # Identical benchmark sequences may share the immutable prefix. Keep their last pages distinct.
@@ -218,7 +226,7 @@ def check(
     rings = [history(g, r, prefix, pages, n_pages, precise_history, float_ring) for r in range(4)]
     raw = upload(rings, ttnn.float32 if float_ring else ttnn.bfloat16)
     pos = upload(positions, ttnn.int32)
-    table = upload(edge.page_table(pages) if last_position else pages, ttnn.int32)
+    table = upload(edge.page_table(pages) if last_position or final_page_start else pages, ttnn.int32)
     kv = upload([paged_kv(g, r, prefix, pages, n_pages, fp16_kv, paired) for r in range(4)], layout=ttnn.TILE_LAYOUT)
     profiles = upload(relative_bank(w["attn.rel_logits_proj.proj"], paired=low_rel), layout=ttnn.TILE_LAYOUT)
     gated = upload(torch.zeros(72 * 24, 32, 32, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
@@ -359,8 +367,8 @@ def check(
         )
         timed = build(mesh, batch, full, *tensors, sdpa, **timed_options)
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, timed), repeats=16)
-        floor = batch * (tokens[0] if full else min(tokens[0], 1023)) * 1024 / 512000
-        print("timing", visit, batch, tokens[0], us, "us", floor, "us useful KV floor", flush=True)
+        floor = batch * (measured_position if full else min(measured_position, 1023)) * 1024 / 512000
+        print("timing", visit, batch, measured_position, us, "us", floor, "us useful KV floor", flush=True)
         if clocks:
             clocked = build(mesh, batch, full, *tensors, sdpa, clocks=True, **timed_options)
             ttnn.generic_op(tensors, clocked)
@@ -453,6 +461,46 @@ def latency(mesh, checkpoint, directory):
         print("identical local schedules", pos, flush=True)
 
 
+def long_latency(mesh, checkpoint, directory):
+    """Compare global B1 timing at 32K separately allocated tokens and a repeated prefix at 1M-128."""
+    shared = ("INK_NEW_PARTIAL", "INK_COMBINE_FOUR", "INK_CONTEXT_RNE", "INK_EARLY_PAD")
+    dense = ("INK_HALF_RNE", "INK_DENSE_DECODE")
+    for pos, aliased in ((32768, False), (128, True)):
+        control = None
+        for mode in ((), dense, dense + ("INK_ROTATE_KV",)):
+            print("global schedule", pos, aliased, mode, flush=True)
+            observed = check(
+                mesh,
+                checkpoint,
+                directory,
+                5,
+                [pos],
+                True,
+                timing=True,
+                repeated=True,
+                fixed=True,
+                fast=True,
+                poly_exp=True,
+                teams=True,
+                pipeline=True,
+                dual=True,
+                low_wo=True,
+                grouped_prologue=True,
+                low_gate=True,
+                fp16_kv=True,
+                low_rel=True,
+                extra=shared + mode,
+                clocks=True,
+                final_page_start=aliased,
+            )
+            if control is None:
+                control = observed
+            else:
+                for value, golden in zip(observed, control, strict=True):
+                    torch.testing.assert_close(value, golden, rtol=0, atol=0)
+        print("identical global schedules", pos, aliased, flush=True)
+
+
 def deterministic(
     mesh,
     checkpoint,
@@ -521,6 +569,7 @@ def main():
     p.add_argument("--sdpa", action="store_true")
     p.add_argument("--determinism", action="store_true")
     p.add_argument("--latency", action="store_true")
+    p.add_argument("--long-latency", action="store_true")
     p.add_argument("--fixed", action="store_true")
     p.add_argument("--fast", action="store_true")
     p.add_argument("--poly-exp", action="store_true")
@@ -549,6 +598,9 @@ def main():
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
     )
     try:
+        if args.long_latency:
+            long_latency(mesh, checkpoint, directory)
+            return
         if args.latency:
             latency(mesh, checkpoint, directory)
             return

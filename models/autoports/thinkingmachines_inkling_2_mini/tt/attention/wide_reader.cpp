@@ -115,7 +115,12 @@ void kernel_main() {
     // All workers in a triple process the same page range, including boundary pages,
     // and reserve the same slot in their double-buffered K and V streams.
     auto remote = [](unsigned i, unsigned addr) {
-        unsigned xy = get_arg_val<uint32_t>(10 + i);
+#ifdef INKLING_DYNAMIC
+        constexpr unsigned first_peer = 11;
+#else
+        constexpr unsigned first_peer = 10;
+#endif
+        unsigned xy = get_arg_val<uint32_t>(first_peer + i);
         return get_noc_addr(xy & 255, xy >> 8, addr);
     };
     unsigned epoch = 0;
@@ -171,7 +176,13 @@ void kernel_main() {
                     continue;
                 }
 #endif
-                for (unsigned j = 0; j < 16; ++j) {
+                for (unsigned tile = 0; tile < 16; ++tile) {
+#ifdef INK_SHARED_PAGES
+                    // One reader per three workers. Stagger the starting bank.
+                    unsigned j = (tile + p.worker / 3) % 16;
+#else
+                    unsigned j = tile;
+#endif
                     noc_async_read(
                         kv.get_noc_addr(kv_tile(physical, head, 0, term) + j),
                         k.get_write_ptr() + (j % 4 * 4 + j / 4) * 2048,
