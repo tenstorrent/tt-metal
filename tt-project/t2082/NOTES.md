@@ -96,3 +96,20 @@ Next steps:
   /home/smarton/fasth3/data/t2080/sound/t2082/<name>/ROWS.txt (scratch/rows2082.py). The reader's per-line fields
   are against job 432's two lines; for arms with task 1785's one-speaker prompt (K, P, Kl, Ke) the table also
   counts the words of task 1785's line in the recognizer's text.
+
+## State at 17:12 PST
+
+- Job 489 (blx04, spec s2, HyperFlow 8) ended 17:10 PST: completed, exit 0, 16 rows in
+  /home/smarton/fasth3/data/t2082/out/s2/rows.jsonl (arm N ran).
+- Arm K (task 1785's request, seed 42): frames sha256 ada344c95bac3452... = task 1785's seed-42
+  frames byte for byte; likeness 0.7593, pitch 106.0 Hz, -23.3 LUFS, 0 samples at full scale,
+  left against right 0.9775. The tree and the route did not change. 17-frame rows of K's raw
+  frames: rail 14/14, lag-17 0.949, 2.251 / 0.976; reel 13/14, 0.908, 3.241 / 1.393.
+- Sound reads: sound2082-b (9 clips, seed 42) ended 17:11 PST; next: sound2082-c for the other 7
+  clips (same command, new detach name), then read
+  /home/smarton/fasth3/data/t2080/sound/t2082/s2/ROWS.txt per arm.
+- Next: contact sheets (scratch/look2082.py), FIRST note, set job-f1.spec's clip list to the
+  restoring swap on seeds 42-44 plus J:42, copy to the kit, chain2082.sh f1, sound2082.sh f1
+  flash-swap, ROWS note, receipt of milestone voice-factor-rows, remove the yyz2-c31u02 folder
+  (ledger 11636), result.json.
+- Jobs used: 485 (failed in 0.5 s, no device use), 489. Left: the Flash job and one spare.
