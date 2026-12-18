@@ -8,8 +8,13 @@ import torch
 from helpers.constraints import is_valid_quasar_dest_mode_conversion
 from helpers.data_format_inference import unpacks_to_dest
 from helpers.format_config import DataFormat, FormatConfig, InputOutputFormat
-from helpers.golden_generators import UntilizeGolden, get_golden_generator
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    DataCopySpec,
+    get_golden,
+)
 from helpers.llk_params import (
+    DataCopyType,
     DestAccumulation,
     PerfRunType,
 )
@@ -25,6 +30,10 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
+from helpers.test_config import (
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
@@ -264,17 +273,42 @@ def test_pack_untilize_quasar(
         spec_B=spec,
     )
 
-    generate_golden = get_golden_generator(UntilizeGolden)
-    if not is_perf:
-        golden_tensor = generate_golden(
-            src_A,
-            formats.output_format,
-            input_dimensions,
-            input_format=formats.input_format,
-            tile_dimensions=tile_dimensions,
-        )
-
     num_faces = tile_shape.total_num_faces()
+    unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
+
+    # What the StimuliConfig below writes to L1: the tensors, unless the golden
+    # has already packed them.
+    stimuli_A, stimuli_B = src_A, src_B
+    # Bound either way, so a run mode that reaches the comparison without a
+    # golden fails on the assert instead of a NameError.
+    golden_tensor = None
+    if not is_perf:
+        skip_if_direct_golden_unsupported("the heavyweight datacopy golden")
+    if not is_perf and should_compute_direct_golden():
+        golden = get_golden(
+            DataCopySpec(
+                None if unpack_to_dest else DataCopyType.A2D,
+                untilize_ct_dim=input_dimensions[1] // tile_shape.total_col_dim(),
+            ),
+            QUASAR,
+        )
+        stimuli_A, stimuli_B = golden.pack_stimuli(
+            [src_A, src_B],
+            formats.input_format,
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+        )
+        # The golden derives Dest from the input format. That matches the
+        # harness, which only labels a UInt16 Dest Int16 because Quasar has no
+        # UInt16 encoding.
+        golden_tensor = golden.run(
+            stimuli_A,
+            formats.input_format,
+            formats.output_format,
+            dest_acc=(dest_acc == DestAccumulation.Yes),
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+        )
 
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -298,9 +332,9 @@ def test_pack_untilize_quasar(
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
         ],
         "variant_stimuli": StimuliConfig(
-            src_A,
+            stimuli_A,
             formats.input_format,
-            src_B,
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt_A,
@@ -311,7 +345,7 @@ def test_pack_untilize_quasar(
             tile_dimensions=tile_dimensions,
             use_dense_tile_dimensions=True,
         ),
-        "unpack_to_dest": unpacks_to_dest(formats.input_format, dest_acc),
+        "unpack_to_dest": unpack_to_dest,
         "dest_acc": dest_acc,
     }
 
