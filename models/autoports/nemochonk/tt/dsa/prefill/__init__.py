@@ -56,6 +56,7 @@ def bind(
     dense_groups=False,
     block_qk=False,
     split_kv=False,
+    kv_pairs=False,
     split_direct=False,
     prefetch_index=False,
 ):
@@ -120,6 +121,9 @@ def bind(
         assert own_queries
         if kv.shape[-1] == 512:
             aliases[12] = [36]
+    if kv_pairs:
+        assert split_kv and kv.shape[-1] == 272
+        block_qk = True
     if block_qk:
         assert own_queries
         aliases[18].append(35)
@@ -202,6 +206,8 @@ def bind(
         cache_options.append(("SPLIT_DIRECT", "1"))
     if split_kv:
         cache_options.append(("SPLIT_KV", "1"))
+    if kv_pairs:
+        cache_options.append(("KV_PAIRS", "1"))
     if block_qk:
         cache_options.append(("BLOCK_QK", "1"))
     if dense_groups:

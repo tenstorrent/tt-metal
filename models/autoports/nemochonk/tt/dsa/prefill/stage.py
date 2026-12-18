@@ -53,6 +53,7 @@ class DSA:
     dense_groups = True
     block_qk = False
     split_kv = True
+    kv_pairs = False
     split_direct = True
     short_direct = True
     windows384 = True
@@ -163,6 +164,7 @@ class DSA:
                 dense_groups=self.dense_groups and owned,
                 block_qk=self.block_qk and owned,
                 split_kv=self.split_kv and owned,
+                kv_pairs=self.kv_pairs and owned and self.cache[2].shape[-1] == 272,
                 split_direct=self.split_direct and (direct or parallel),
                 short_direct=parallel or (self.short_direct and owned and queries == 2 and shards in (2, 4)),
                 compact=compact,

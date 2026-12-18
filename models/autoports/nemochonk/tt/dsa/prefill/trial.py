@@ -41,6 +41,7 @@ def main():
         "dense_groups",
         "block_qk",
         "split_kv",
+        "kv_pairs",
         "split_direct",
         "short_direct",
         "windows384",

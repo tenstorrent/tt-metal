@@ -60,6 +60,7 @@ def run(
     dense_groups,
     block_qk,
     split_kv,
+    kv_pairs,
     split_direct,
     short_direct,
     prefetch_index,
@@ -155,6 +156,7 @@ def run(
         dense_groups=dense_groups,
         block_qk=block_qk,
         split_kv=split_kv,
+        kv_pairs=kv_pairs,
         split_direct=split_direct,
         short_direct=short_direct,
         prefetch_index=prefetch_index,
@@ -333,6 +335,7 @@ def main():
     parser.add_argument("--split-merge", action="store_true")
     parser.add_argument("--dense-groups", action="store_true")
     parser.add_argument("--block-qk", action="store_true")
+    parser.add_argument("--kv-pairs", action="store_true")
     parser.add_argument("--split-kv", action="store_true")
     parser.add_argument("--split-direct", action="store_true")
     parser.add_argument("--short-direct", action="store_true")
@@ -416,6 +419,7 @@ def main():
                 a.dense_groups,
                 a.block_qk,
                 a.split_kv,
+                a.kv_pairs,
                 a.split_direct,
                 a.short_direct,
                 a.prefetch_index,
