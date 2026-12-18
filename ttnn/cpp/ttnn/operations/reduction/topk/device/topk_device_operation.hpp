@@ -21,12 +21,12 @@ struct TopKDeviceOperation {
     using operation_attributes_t = TopkParams;
     using tensor_args_t = TopkInputs;
     using spec_return_value_t = std::tuple<tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec>;
-    // Values, indices, then the multi-core factory's gathered values and gathered indices: L1 tensors sharded on
-    // its final core (see TopKMultiCoreProgramFactory::create_gather_tensors), absent for the single-core factory
+    // Values, indices, then the W-split factory's gathered values and gathered indices: L1 tensors sharded on
+    // its final core (see TopKWSplitProgramFactory::create_gather_tensors), absent for the H-split factory
     // and the indices one in fused-key mode. ttnn::prim::topk returns the first two.
     using tensor_return_value_t = std::tuple<Tensor, Tensor, std::optional<Tensor>, std::optional<Tensor>>;
 
-    struct TopKSingleCoreProgramFactory {
+    struct TopKHSplitProgramFactory {
         static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
@@ -38,7 +38,7 @@ struct TopKDeviceOperation {
             const tt::tt_metal::ProgramRunArgs&);
     };
 
-    struct TopKMultiCoreProgramFactory {
+    struct TopKWSplitProgramFactory {
         static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
@@ -49,7 +49,7 @@ struct TopKDeviceOperation {
             const Tensor& index_tensor);
     };
 
-    using program_factory_t = std::variant<TopKSingleCoreProgramFactory, TopKMultiCoreProgramFactory>;
+    using program_factory_t = std::variant<TopKHSplitProgramFactory, TopKWSplitProgramFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);

@@ -504,7 +504,7 @@ def test_topk_indices_tensor_on_non_last_dim_raise(device, expect_error):
 def test_topk_indices_tensor_payload_is_used(W, device):
     # Column i is labelled i + label_offset. A label below the offset means the payload was ignored;
     # subtracting it recovers the column, so a wrong column is caught too.
-    # W=64 takes the single-core factory, W=16384 the multi-core one.
+    # W=64 takes the H-split factory, W=16384 the W-split one.
     torch.manual_seed(0)
     k = 32
     label_offset = 20000
@@ -691,10 +691,10 @@ def test_topk_row_major_tensor_raises(tensor_under_test, device, expect_error):
 
 
 @pytest.mark.parametrize("largest", [True, False])
-def test_topk_multicore_local_write_correctness(largest, device):
+def test_topk_w_split_local_write_correctness(largest, device):
     """
-    Correctness guard for the multi-core topk local-writer path: an input width >= multi_core_min_width
-    (8192) routes to TopKMultiCoreProgramFactory + writer_local_topk, which NoC-writes each local-topk
+    Correctness guard for the W-split topk local-writer path: an input width >= w_split_min_width
+    (8192) routes to TopKWSplitProgramFactory + writer_local_topk, which NoC-writes each local-topk
     tile from its CB slot to the final core and then cb_pop_front releases the slot back to the compute
     producer. Correct aggregation at the final core relies on each write being drained before its slot is
     reused; a regression there -- e.g. a WAR hazard where the producer's next pack_tile overwrites the
@@ -705,7 +705,7 @@ def test_topk_multicore_local_write_correctness(largest, device):
     by compute-pack latency), so it would not necessarily surface on every run.
     """
     torch.manual_seed(2005)
-    W, k = 8192, 32  # W >= 8192 -> multi-core path; k=32 -> Kt=1
+    W, k = 8192, 32  # W >= 8192 -> W-split path; k=32 -> Kt=1
     t = torch.randn((1, 1, 32, W), dtype=torch.bfloat16)
     x = ttnn.from_torch(t, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     v, i = ttnn.topk(x, k, dim=-1, largest=largest, sorted=True)
@@ -718,7 +718,7 @@ def test_topk_multicore_local_write_correctness(largest, device):
     ref_s = ref.sort(dim=-1, descending=True).values
     assert torch.allclose(
         got_s, ref_s, atol=1e-2
-    ), f"multi-core topk values mismatch (WAR regression?): max_diff={(got_s - ref_s).abs().max():.4f}"
+    ), f"W-split topk values mismatch (WAR regression?): max_diff={(got_s - ref_s).abs().max():.4f}"
 
 
 @pytest.mark.parametrize(
@@ -733,12 +733,12 @@ def test_topk_multicore_local_write_correctness(largest, device):
     ),
 )
 @pytest.mark.parametrize("largest", (True, False))
-def test_topk_low_tile_row_multicore(H, W, k, largest, device):
+def test_topk_low_tile_row_w_split(H, W, k, largest, device):
     """
-    Device coverage for the Ht-aware multi-core eligibility domain: pow2 widths in
-    [multi_core_low_ht_min_width=1024, multi_core_min_width=8192) with <= 2 tile rows route to
-    TopKMultiCoreProgramFactory (select_program_factory requirement #1's low-tile-row arm). Before
-    the eligibility change these shapes ran single-core; W=1024 additionally used to crash inside
+    Device coverage for the Ht-aware W-split eligibility domain: pow2 widths in
+    [w_split_low_ht_min_width=1024, w_split_min_width=8192) with <= 2 tile rows route to
+    TopKWSplitProgramFactory (select_program_factory requirement #1's low-tile-row arm). Before
+    the eligibility change these shapes ran H-split; W=1024 additionally used to crash inside
     find_topk_core_config on grids where largest_power_of_two(max_cores) > W/32 truncated the
     starting split size to zero (e.g. Blackhole 13x10). Checks both the top-k value set per row and
     that the returned indices really address the returned values in the input.
@@ -747,7 +747,7 @@ def test_topk_low_tile_row_multicore(H, W, k, largest, device):
     default) is passed to decline the Blackhole composite router: at pow2 W in [4096, 8192) with
     largest=True the router otherwise takes the cell (the composite measured faster there — see
     should_route_to_topk_large_indices in topk.cpp), and this test targets the stock
-    multi-core factory specifically.
+    W-split factory specifically.
     """
     torch.manual_seed(2005)
     grid = device.compute_with_storage_grid_size()
@@ -766,11 +766,11 @@ def test_topk_low_tile_row_multicore(H, W, k, largest, device):
     ref_s = ref_v.sort(dim=-1, descending=True).values
     assert torch.allclose(
         got_s, ref_s, atol=1e-2
-    ), f"low-Ht multicore topk values mismatch: max_diff={(got_s - ref_s).abs().max():.4f}"
+    ), f"low-Ht W-split topk values mismatch: max_diff={(got_s - ref_s).abs().max():.4f}"
 
     # Indices must address the returned values exactly (both come from the input untouched).
     gathered = torch.gather(t.float(), -1, got_i)
-    assert torch.equal(gathered, got_v), "low-Ht multicore topk indices do not point at returned values"
+    assert torch.equal(gathered, got_v), "low-Ht W-split topk indices do not point at returned values"
 
 
 @pytest.mark.parametrize(
@@ -782,11 +782,11 @@ def test_topk_low_tile_row_multicore(H, W, k, largest, device):
 )
 def test_topk_w4096_low_ht_default_routes_to_composite(H, W, k, device):
     """
-    Correctness lock for the pow2 [small_k_route_min_padded_width=4096, multi_core_min_width=8192)
+    Correctness lock for the pow2 [small_k_route_min_padded_width=4096, w_split_min_width=8192)
     low-tile-row cell with DEFAULT args on Blackhole: the composite router takes it (measured faster
-    than the stock multi-core bitonic — see should_route_to_topk_large_indices in topk.cpp), even
-    though the cell is structurally eligible for stock multi-core since the Ht-aware gate. On
-    non-Blackhole archs the same call exercises the stock multi-core path instead; the assertions
+    than the stock W-split bitonic — see should_route_to_topk_large_indices in topk.cpp), even
+    though the cell is structurally eligible for stock W-split since the Ht-aware gate. On
+    non-Blackhole archs the same call exercises the stock W-split path instead; the assertions
     hold either way.
     """
     torch.manual_seed(2005)
@@ -817,10 +817,10 @@ def test_topk_w4096_low_ht_default_routes_to_composite(H, W, k, device):
             "largest": (True, False),
             "index_dtype": (ttnn.int32, ttnn.uint32),
             "N, C, H, W, dim, k": (
-                (1, 1, 32, 64, 3, 32),  # small dim -> single-core path
-                (1, 1, 32, 4224, 3, 32),  # larger dim, non-pow2 -> genuinely single-core
-                (1, 1, 32, 4096, 3, 32),  # pow2 low-tile-row dim -> multi-core path (Ht-aware gate)
-                (1, 1, 32, 8192, 3, 50),  # power-of-2 dim, k<=64 -> multi-core path (32-bit indices)
+                (1, 1, 32, 64, 3, 32),  # small dim -> H-split path
+                (1, 1, 32, 4224, 3, 32),  # larger dim, non-pow2 -> genuinely H-split
+                (1, 1, 32, 4096, 3, 32),  # pow2 low-tile-row dim -> W-split path (Ht-aware gate)
+                (1, 1, 32, 8192, 3, 50),  # power-of-2 dim, k<=64 -> W-split path (32-bit indices)
             ),
         },
         keep=lambda largest, index_dtype, W, k, **_: (largest and W == 4224)
@@ -828,7 +828,7 @@ def test_topk_w4096_low_ht_default_routes_to_composite(H, W, k, device):
     )
 )
 def test_topk_int32_indices(N, C, H, W, dim, k, index_dtype, largest, device):
-    # Exercises 32-bit (UINT32/INT32) index outputs on both the single-core and multi-core paths.
+    # Exercises 32-bit (UINT32/INT32) index outputs on both the H-split and W-split paths.
     torch.manual_seed(2005)
     shape = [N, C, H, W]
 
@@ -869,16 +869,16 @@ def test_topk_int32_indices(N, C, H, W, dim, k, index_dtype, largest, device):
 
 @pytest.mark.parametrize("num_rows", [64, 96])
 @pytest.mark.parametrize("largest", [True, False])
-def test_topk_multicore_values_beyond_first_tile_row(num_rows, largest, device):
+def test_topk_w_split_values_beyond_first_tile_row(num_rows, largest, device):
     """
-    Regression test for the multi-core final-gather values corruption: topk_final.cpp's values gather
+    Regression test for the W-split final-gather values corruption: topk_final.cpp's values gather
     ran without re-establishing datacopy unpack state at ht >= 1, so the state left by the previous
     iteration's index transpose (TRANSPOSE mode, UInt16/UInt32 SRCA format) made the bare copy_tile
     unpack the bf16 gathered values as garbage. Observable as fabricated ~1e38 values in EVERY row past
-    the first 32 flattened rows (indices unaffected) on any multi-core call with > 32 flattened rows.
+    the first 32 flattened rows (indices unaffected) on any W-split call with > 32 flattened rows.
     """
     torch.manual_seed(2006)
-    W, k = 8192, 32  # multi-core path; > 32 flattened rows => ht >= 1 iterations in the final gather
+    W, k = 8192, 32  # W-split path; > 32 flattened rows => ht >= 1 iterations in the final gather
     t = torch.randn((1, 1, num_rows, W), dtype=torch.bfloat16)
     x = ttnn.from_torch(t, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     v, i = ttnn.topk(x, k, dim=-1, largest=largest, sorted=True)
@@ -903,7 +903,7 @@ def test_topk_multicore_values_beyond_first_tile_row(num_rows, largest, device):
 # TILE source + TILE assembly of both outputs + index dtype emit — the
 # private topk_route_finish device op, also exercised by EVERY routed call;
 # a slice pair only when k is not a multiple of 16), bypassing the
-# single-core cliff (the device op's own multi-core path is gated at
+# H-split cliff (the device op's own W-split path is gated at
 # k <= 64 + pow2 width + width < 65536).
 #
 # Tie semantics on the routed path: the returned index SET is a correct top-k
@@ -953,7 +953,7 @@ def run_topk_large_k_routed_test(N, C, H, W, k, device):
 
 
 @pytest.mark.skipif(
-    not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
+    not is_blackhole(), reason="large-k routing is Blackhole-only; stock H-split takes minutes at these shapes"
 )
 @pytest.mark.parametrize("k", [96, 128, 256, 512, 1024, 2048])
 @pytest.mark.parametrize("W", [8192, 32768, 65536, 131072])
@@ -964,17 +964,17 @@ def test_topk_large_k_routed(k, W, device):
 
 
 @pytest.mark.skipif(
-    not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
+    not is_blackhole(), reason="large-k routing is Blackhole-only; stock H-split takes minutes at these shapes"
 )
 @pytest.mark.parametrize("k", [512, 2048])
 def test_topk_large_k_routed_non_pow2_width(k, device):
-    # W=100000: neither a power of two nor 16-bit -- the old multi-core gates
+    # W=100000: neither a power of two nor 16-bit -- the old W-split gates
     # excluded it entirely; the routed path supports it natively.
     run_topk_large_k_routed_test(1, 1, 32, 100000, k, device)
 
 
 @pytest.mark.skipif(
-    not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
+    not is_blackhole(), reason="large-k routing is Blackhole-only; stock H-split takes minutes at these shapes"
 )
 @pytest.mark.parametrize("W", [262144, 524288])
 @pytest.mark.parametrize("k", [1536, 2048])
@@ -988,7 +988,7 @@ def test_topk_large_k_routed_wide(k, W, device):
 
 
 @pytest.mark.skipif(
-    not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
+    not is_blackhole(), reason="large-k routing is Blackhole-only; stock H-split takes minutes at these shapes"
 )
 def test_topk_large_k_routed_ragged_shape(device):
     # H=30 and W=4999, neither a multiple of 32: the fused topk_route_prep
@@ -1000,7 +1000,7 @@ def test_topk_large_k_routed_ragged_shape(device):
 
 
 @pytest.mark.skipif(
-    not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
+    not is_blackhole(), reason="large-k routing is Blackhole-only; stock H-split takes minutes at these shapes"
 )
 def test_topk_large_k_routed_ragged_tall(device):
     # TALL ragged: enough tile-rows that cores own MULTIPLE prep blocks
@@ -1012,7 +1012,7 @@ def test_topk_large_k_routed_ragged_tall(device):
 
 
 @pytest.mark.skipif(
-    not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
+    not is_blackhole(), reason="large-k routing is Blackhole-only; stock H-split takes minutes at these shapes"
 )
 def test_topk_large_k_routed_single_row(device):
     # A single logical row engages topk_large_indices' column-parallel
@@ -1021,7 +1021,7 @@ def test_topk_large_k_routed_single_row(device):
 
 
 @pytest.mark.skipif(
-    not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
+    not is_blackhole(), reason="large-k routing is Blackhole-only; stock H-split takes minutes at these shapes"
 )
 @pytest.mark.parametrize("W", (UINT16_MAX + 1, W_NEEDS_UINT32), ids=("w65536_u16", "w65568_u32"))
 def test_topk_large_k_routed_neginf_lanes(W, device):
@@ -1069,7 +1069,7 @@ def test_topk_large_k_routed_neginf_lanes(W, device):
 def test_topk_large_k_routing_fallbacks(device):
     # Shapes/args just OUTSIDE the routing predicate must keep the stock
     # (device-op) path and stay correct. Kept at W=8192 so the stock
-    # single-core runs are fast.
+    # H-split runs are fast.
     W = 8192
 
     # k=2049 exceeds the topk_large_indices ceiling (2048) -> stock path.
@@ -1093,7 +1093,7 @@ def test_topk_large_k_routing_fallbacks(device):
 
 
 @pytest.mark.skipif(
-    not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
+    not is_blackhole(), reason="large-k routing is Blackhole-only; stock H-split takes minutes at these shapes"
 )
 def test_topk_routed_k_not_multiple_of_16(device):
     # k=100 exercises the routed k % 16 != 0 tail: topk_large_indices
@@ -1105,7 +1105,7 @@ def test_topk_routed_k_not_multiple_of_16(device):
 
 
 @pytest.mark.skipif(
-    not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
+    not is_blackhole(), reason="large-k routing is Blackhole-only; stock H-split takes minutes at these shapes"
 )
 def test_topk_large_k_routed_multi_tile_rows(device):
     # H=96 (3 row-tiles) x C=2 batches: topk_route_finish decomposes its work
@@ -1136,7 +1136,7 @@ def test_topk_large_k_routing_engages(device):
     ttnn.topk(ttnn_input, 96, dim=-1, largest=True, sorted=True)
     assert ran_large_indices(ttnn.graph.end_graph_capture())
 
-    # Stock shape (k=32, pow2 width >= 8192 -> multi-core bitonic eligible):
+    # Stock shape (k=32, pow2 width >= 8192 -> W-split bitonic eligible):
     # the routed op must NOT appear.
     ttnn.graph.begin_graph_capture()
     ttnn.topk(ttnn_input, 32, dim=-1, largest=True, sorted=True)
@@ -1151,7 +1151,7 @@ def test_topk_large_k_routing_engages(device):
         pytest.param(64, 16, marks=pytest.mark.merge_gate),
         (64, 32),
         (64, 64),
-        (8192, 32),  # W >= 8192 -> multi-core path
+        (8192, 32),  # W >= 8192 -> W-split path
         pytest.param(8192, 64, marks=pytest.mark.merge_gate),
     ),
 )
@@ -1201,12 +1201,12 @@ def test_topk_stable_single_row_sigmoid_ties(logit_scale, device):
     assert_equal(order, ttnn.to_torch(ttnn_indices).to(torch.int64))
 
 
-@pytest.mark.parametrize("W, k", ((8192, 32),))  # multi-core band, 32-bit index CBs
+@pytest.mark.parametrize("W, k", ((8192, 32),))  # W-split band, 32-bit index CBs
 @pytest.mark.parametrize("index_dtype", (ttnn.uint32, ttnn.int32))
 @pytest.mark.parametrize("largest", (True, False))
 def test_topk_stable_index_parity_32bit_preallocated(W, k, index_dtype, largest, device):
     """stable=True with preallocated 32-bit index outputs must keep the torch-stable
-    tie order. Routes 32-bit index CBs through the multi-core band (W in [8192, 65535),
+    tie order. Routes 32-bit index CBs through the W-split band (W in [8192, 65535),
     pow2, k <= 64), i.e. the comparator-stable network with UInt32 index transport."""
     torch.manual_seed(1)
     shape = [1, 1, 32, W]
@@ -1238,15 +1238,15 @@ def test_topk_stable_index_parity_32bit_preallocated(W, k, index_dtype, largest,
 
 @pytest.mark.parametrize("k", (32, 64))
 @pytest.mark.parametrize("largest", (True, False))
-def test_topk_stable_multicore_prealloc_ties(k, largest, device):
+def test_topk_stable_w_split_prealloc_ties(k, largest, device):
     """Tie-heavy MULTICORE stable coverage (W=8192, preallocated UINT32 indices force 32-bit
-    index CBs through the multicore band, i.e. the index-aware comparator engine): rows
+    index CBs through the W-split band, i.e. the index-aware comparator engine): rows
     dominated by the two middle tie levels (+-0.5) with the k cut inside the dominant group,
     plus scattered +-2.0/+-1.0 spikes. The width chunk is split across local cores whose sort
     directions ALTERNATE, so ties must keep ascending-original-index order through every
     direction-flipped core's merges/rebuilds and the final core's gather merge — the tie class
     a rank-stamped engine would need mirrored range stamps for (implemented and silicon-
-    validated, then dropped: measured +10..16% vs the comparator at every multicore width —
+    validated, then dropped: measured +10..16% vs the comparator at every W-split width —
     the band is DM-bound and the Float32 tag transport costs more than the comparator saves).
     k=64 exercises the two-tile split merge calls. Strict torch-stable parity."""
     torch.manual_seed(11)
@@ -1282,8 +1282,8 @@ def test_topk_stable_multicore_prealloc_ties(k, largest, device):
 
 
 @pytest.mark.parametrize("largest", (True, False))
-def test_topk_stable_multicore_prealloc_signed_zero(largest, device):
-    """bf16 +-0.0 tie class on the multicore comparator engine (W=8192, preallocated UINT32
+def test_topk_stable_w_split_prealloc_signed_zero(largest, device):
+    """bf16 +-0.0 tie class on the W-split comparator engine (W=8192, preallocated UINT32
     indices): torch treats +-0 as ONE tie class broken by index, across the per-core chunks
     and the final core's gather merges."""
     torch.manual_seed(12)
@@ -1313,8 +1313,8 @@ def test_topk_stable_multicore_prealloc_signed_zero(largest, device):
 
 
 @pytest.mark.parametrize("largest", (True, False))
-def test_topk_stable_multicore_fused_signed_zero(largest, device):
-    """bf16 +-0.0 tie class on the multicore FUSED-KEY engine (W=8192, default UINT16 indices): the
+def test_topk_stable_w_split_fused_signed_zero(largest, device):
+    """bf16 +-0.0 tie class on the W-split FUSED-KEY engine (W=8192, default UINT16 indices): the
     bf16 -> 32-bit-DEST widening datacopy folds -0.0 into +0.0 before the keys are fused, so both
     zeros form ONE tie class broken by index, like torch. Zeros straddle the k cut for smallest."""
     torch.manual_seed(12)
@@ -1328,7 +1328,7 @@ def test_topk_stable_multicore_fused_signed_zero(largest, device):
 
     ttnn_input = ttnn.from_torch(input, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
     ttnn_values, ttnn_indices = ttnn.topk(ttnn_input, k, dim=-1, largest=largest, sorted=True, stable=True)
-    # u16 indices + bf16 values in the multicore band is exactly the fused-key engine's gate.
+    # u16 indices + bf16 values in the W-split band is exactly the fused-key engine's gate.
     assert ttnn_indices.dtype == ttnn.uint16
 
     assert_equal(golden_values, ttnn.to_torch(ttnn_values))
@@ -1340,8 +1340,8 @@ def test_topk_stable_multicore_fused_signed_zero(largest, device):
 def test_topk_stable_index_parity_float32(W, k, largest, device):
     """stable=True with FLOAT32 values must keep the torch-stable tie order. FLOAT32
     forces 32-bit index CBs and fp32 dest, exercising the INT32 index load/store arms
-    of the comparator-stable network (single-core at W=64; W=8192 takes whatever the
-    factory selects for fp32 in the multi-core band)."""
+    of the comparator-stable network (H-split at W=64; W=8192 takes whatever the
+    factory selects for fp32 in the W-split band)."""
     torch.manual_seed(2)
     shape = [1, 1, 32, W]
     # Small integers, exactly representable in fp32 -> exact ties, both signs.
@@ -1362,7 +1362,7 @@ def test_topk_stable_index_parity_float32(W, k, largest, device):
 @pytest.mark.parametrize("largest", (True, False))
 def test_topk_stable_index_parity_wide_u32(W, k, largest, device):
     """stable=True at W > 65536: indices no longer fit 16 bits, so the auto-selected
-    index dtype is UINT32 and the single-core path runs the RANK-STAMPED fast engine
+    index dtype is UINT32 and the H-split path runs the RANK-STAMPED fast engine
     (sign-conditioned local-rank tags on the unstable network, true u32 indices riding
     index tracking) — bf16-family only; fp32 keeps the comparator. k > 32 runs the
     chain-rank stamped insertion cascade."""
