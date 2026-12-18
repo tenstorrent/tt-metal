@@ -27,7 +27,8 @@ struct Coeffs {
 inline void write_read_face(const Coeffs* k) {
 #pragma GCC unroll 0
     for (int d = 0; d < 8; d++) {
-        sfpi::vFloat u = sfpi::dst_reg[0 * T] + sfpi::dst_reg[1 * T];
+        sfpi::vFloat u = sfpi::dst_reg[0 * T];
+        u = u + sfpi::dst_reg[1 * T];
         u = u + sfpi::dst_reg[2 * T];
         u = u + sfpi::dst_reg[3 * T];
         sfpi::vFloat x0 = sfpi::dst_reg[4 * T] * bits(k->alpha[0]) + u * bits(k->beta[0]);
@@ -47,7 +48,8 @@ inline void write_read_face(const Coeffs* k) {
 inline void write_face(const Coeffs* k) {
 #pragma GCC unroll 0
     for (int d = 0; d < 8; d++) {
-        sfpi::vFloat u = sfpi::dst_reg[0 * T] + sfpi::dst_reg[1 * T];
+        sfpi::vFloat u = sfpi::dst_reg[0 * T];
+        u = u + sfpi::dst_reg[1 * T];
         u = u + sfpi::dst_reg[2 * T];
         u = u + sfpi::dst_reg[3 * T];
         sfpi::dst_reg[4 * T] = sfpi::dst_reg[4 * T] * bits(k->alpha[0]) + u * bits(k->beta[0]);
@@ -60,7 +62,9 @@ inline void write_face(const Coeffs* k) {
 inline void read_face(const Coeffs* k) {
 #pragma GCC unroll 0
     for (int d = 0; d < 8; d++) {
-        sfpi::vFloat a = sfpi::dst_reg[0 * T] * bits(k->c[0]) + sfpi::dst_reg[1 * T] * bits(k->c[1]);
+        sfpi::vFloat x0 = sfpi::dst_reg[0 * T];
+        sfpi::vFloat x1 = sfpi::dst_reg[1 * T];
+        sfpi::vFloat a = x0 * bits(k->c[0]) + x1 * bits(k->c[1]);
         a = a + sfpi::dst_reg[2 * T] * bits(k->c[2]);
         sfpi::dst_reg[3 * T] = a;
         sfpi::dst_reg[4 * T] = a * a;
@@ -71,7 +75,10 @@ inline void read_face(const Coeffs* k) {
 inline void scale2_face() {
 #pragma GCC unroll 0
     for (int d = 0; d < 8; d++) {
-        sfpi::dst_reg[0] = sfpi::dst_reg[0] * sfpi::dst_reg[1 * T] * sfpi::dst_reg[2 * T];
+        sfpi::vFloat a = sfpi::dst_reg[0];
+        sfpi::vFloat r = sfpi::dst_reg[1 * T];
+        sfpi::vFloat g = sfpi::dst_reg[2 * T];
+        sfpi::dst_reg[0] = a * r * g;
         sfpi::dst_reg++;
     }
 }

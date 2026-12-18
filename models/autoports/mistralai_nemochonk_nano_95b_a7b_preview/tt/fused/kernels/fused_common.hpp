@@ -16,6 +16,7 @@
 #endif
 
 #if defined(COMPILE_FOR_TRISC)
+#include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
 #endif
 
