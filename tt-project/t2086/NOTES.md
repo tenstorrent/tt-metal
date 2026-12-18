@@ -23,3 +23,9 @@ The title is too wide: Flash holds the voice on the man scene in job 432's exact
 2. FIRST note.
 3. One blx04 job (kit copy of /home/smarton/fasth3/data/t2082/kit -> tt-project/t2086/, names 2086): seed 42, 2x2 on the authors' supported form (plain picture + voice): man or hedgehog picture x man or hedgehog one-speaker prompt; plus control J (job 432's request, frames sha 3531904d5342147f) and man first + last + voice.
 4. Read with tt-project/t2082/scratch/sound2082.sh pattern (reader on yyz2-c31u02), ROWS note, obligation receipt, result.json.
+
+## 17:56 PST add
+- Man-scene floor (no voice reference, read against voice.wav): first + last no voice 0.130 / -0.081 / 0.042 (task 1793); prompt only -0.129 / 0.026 / -0.027, prompt + start picture 0.028 / -0.042 / 0.032 (task 1808); text only -0.13 / -0.04 (task 2003). So 0.5-0.65 on the man scene is a real hold.
+- Job 491 timing: 17.1-17.2 s a clip, warm 45 s, about 198 s for 5 clips + warm.
+- Updates: o1133 milestones flash-voice-route-first (19:15 PST) and flash-voice-route-rows (20:30 PST); blx04 reason text given at 17:45 PST (in chain2082.sh already).
+- Next: FIRST note + obligation receipt; then kit copy -> tt-project/t2086/ and one job (arms J, M-fl, PM-m, PH-k, PM-k, PH-m).
