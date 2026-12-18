@@ -371,3 +371,174 @@ The maximum and total packet count improved lexicographically on
 four right columns, loading at x = 6 brings the count from six to five.
 All five multicast streams then need just one packet per page pair.
 Add `--aligned-loaders` to 1797617615 for replay.
+
+## Million-token timing and long scan options
+
+The eight DSA layers in the 1048576-token profile 1797600720 took
+261.4 s of 395.86 s. Their costs by successive 262144-token intervals
+were 32.89, 59.76, 81.99 and 86.76 s. The useful HiFi4 work at
+512 MAC/cycle on each of 110 workers at 1.35 GHz amounts to 7.404 s
+for index scores, 0.462 s for sparse QK and PV and 1.086 s for the
+projections. The causal index calculation uses four 128-wide heads
+on each query beyond token 2048, distributed across four ranks.
+At 96 active workers the 7.404 s becomes 8.48 s. Applying the
+637 and 1199 cycles/page from 1797605006 to all main score pages
+gives 21.1 s for tiled keys and 39.7 s for raw keys. These estimates
+exclude scoring the extra pilot and doing selection.
+
+At 512 GB/s per rank, full 512-token windows, six shards and four
+pilot blocks, the early-stream geometry needs approximately 3.74 s
+of DRAM reads for shared keys, 8.90 s for private keys and 5.13 s
+for the pilot. This estimate uses 256 B per key, 96 private readers,
+six shared readers and no detachment. A single read of every required
+key per rank and window would take 4.29 s. Two 320 B compact KV reads
+per selected position on the owning rank take another 5.36 s across
+the full prompt. Compute and transfer overlap.
+
+### Measured real-input replay at prefix 811008
+
+The same eight layers were captured in 1797603235. Times in the
+table are means in µs/query. The scan components use the last scan
+worker. The index column uses the last result over the mesh. Wall
+includes the standalone replay overhead. Different KV kernels and
+the profiling overhead limit comparisons of wall times.
+
+| Job | Scan variant | Private and pilot | Shared tail | Index | Wall |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1797605044 | Earlier pilot | 11.86 | 24.93 | 38.81 | 45.38 |
+| 1797617615 | Striped tail | 3.59 | 12.64 | 18.04 | 24.11 |
+| 1797618499 | Shared tiles alone | 3.57 | 17.18 | 22.57 | 28.55 |
+| 1797619104 | Raw multicast | 3.57 | 16.63 | 22.00 | 28.56 |
+| 1797619104 | Deferred signal barrier | 3.56 | 16.50 | 21.90 | 29.00 |
+| 1797619220 | Per-key masks alone | 3.56 | 15.98 | 21.36 | 26.40 |
+
+All recorded outputs, IDs and updated cache checks passed. Between
+1797605044 and 1797617615, time spent consuming candidates fell
+from 18.57 to 6.74, waiting for scores from 8.85 to 0.82 and
+exchanging cutoffs from 4.53 to 2.38. In the striped shared tail,
+1.99 went to cutoffs and about 1.87 to final selection, leaving
+8.78 for the stream of 3968 pages, about 1529 cycles/page. The
+merge after the scan took 1.65. Shard 5 finished last in seven
+of eight layers.
+
+To estimate the full prompt, retain the first quarter from
+1797600720 and linearly interpolate the following three integrated
+DSA costs at positions 262144, 811008 and 1048576. A range from
+(16, 21, 25) to (20, 26, 31) µs/query per layer gives 158–188 s
+for DSA, or 292–323 s overall assuming unchanged costs elsewhere.
+These are forecasts pending an integrated run.
+
+### How much index math could exact screening skip?
+
+A CPU proxy sampled 2048 full 32-key pages per layer in 1797603235
+and four groups of eight queries at offsets 0, 128, 256 and 384.
+It used the sample quantile corresponding to the top 2048 out of
+811008 keys as an optimistic threshold. Only 3.7–12.2% of 8×32
+tiles contained a winner, depending on layer. A centroid and maximum
+radius per key page rejected zero tiles. Giving each layer a PCA
+basis and bounding the residual dot product by its Cauchy bound
+left 99.99%, 96.8% and 74.3% of tiles active at 32, 64 and 96
+dimensions respectively. Computing only positively weighted heads
+for an upper bound still left about 73% active. Near-zero or
+negative cutoffs defeat this shortcut. These results favor computing
+all four scores and reducing subsequent scalar work.
+
+### Eight versus sixteen queries per key page
+
+Eight queries and four heads already fill all 32 output rows of a
+HiFi4 tile. Sixteen queries require two output tiles. At fixed T512
+and six logical shards this would reduce active workers from 96 to
+48, doubling the main score floor to 16.97 s. Twelve physical shards
+would restore utilization, but the existing 4096 key and ID pairs for
+each of sixteen rows alone need 512 KiB. SORT and CUTOFF together
+have 384 KiB including histogram and selector scratch. Changing
+the partition also affects tie handling, near-cutoff rescoring and
+the order of merging winners.
+
+An alternative pairs adjacent Q8 workers within each logical shard.
+Each consumes two of four common pages and computes both Q8 output
+tiles per page. Each sends the first two faces of its peer's output
+for both pages, 4096 B of FP32 scores and summaries. Each selector
+then consumes all four pages in original order. Transmitting the
+payload alone takes at least 128 cycles at 32 B/cycle. The workers
+must also exchange readiness and credits, wait for both rows of
+thresholds and handle private and deferred pages at the boundaries.
+The shared loaders already issue one copy per key on each rank, so
+the pair saves destination traffic but no common DRAM reads.
+
+A CPU event model used candidate counts for 1024 queries, the
+maximum of the two movers on each worker, per-slot credits from all
+readers and the last arrival at each checkpoint. It assumes a
+45-cycle masked hit, 42 cycles per nonempty row, 220000 cycles per
+compaction, 1500 cycles per 16 KiB multicast and 1100 cycles of
+credit latency. Under an optimistic 620 cycles per Q8 tile in Q16
+and 750 cycles in Q8 with four slots, the shared stream costs are
+as follows. These times exclude the checkpoints and final selection.
+
+| Geometry | Exposed overhead per four pages | µs/query |
+| --- | ---: | ---: |
+| Q8 | 100 cycles | 5.37 |
+| Q16 | 350 cycles | 5.26 |
+| Q16 | 600 cycles | 5.61 |
+| Q16 | 900 cycles | 6.04 |
+
+Q16 needs to keep the entire exposed overhead below about 430 cycles
+to beat the Q8 model. At 0.8–1.3 h estimated implementation effort,
+the small potential gain favors retaining Q8.
+
+### Next tests with Q8
+
+1. Check shared tilization, masks and local pilot together. The
+   calibrated model estimated 9.03 µs/query in the striped stream,
+   8.85 with masks alone, 7.67 with masks and shared tilization,
+   then 6.99 with the local pilot. Test before extending the design.
+2. If this combination helps, process two tiled pages per dispatch
+   and use four multicast slots in place. Keep raw direct inputs
+   and use DATA for a 16-tile striped reader ring during indexing.
+   Budget an extra 8192 B for IQ and verify the resulting 757824 B
+   high water at 32768 pages. Increase the mask lag allowance before
+   extending lookahead to 96 keys. A 640-key delay covers 448 keys of
+   alignment plus this lookahead. A projected 750–850 cycles/page and
+   1500–1750 cycles per multicast pair give about 5.6–6.5 µs/query
+   in the shared stream. Estimate 0.4–0.7 h plus replay.
+3. To reduce duplicate reads, share the interior of the pilot and
+   first 8192 private positions in full windows starting at or beyond
+   262144. For each shard start 64 keys after the latest possible
+   first key of that phase and share 7552 keys. Enumerating all
+   302186880 combinations of start, 8-query group and shard up to
+   capacity 1049600 gave at least 64 private keys at each end in both
+   phases. Every shared key precedes the window. Use a single sequence
+   of credits across both phases and the main interval, including
+   releases on phase boundaries. Keep the edges private and preserve
+   the existing cutoff and replay order. This would save at most
+   8.35 s of DRAM time, or 1.33 µs/query over the final three quarters.
+   Expected exposed gain 0.3–0.85 µs/query, subject to pilot histogram
+   and multicast delays. Estimate 0.45–0.8 h plus replay.
+
+### Combined replay arguments
+
+Use these repository-relative module arguments with the normal
+device-job launcher and the recorded inputs from 1797603235. They
+match 1797617615 with `--detach-at 3456` removed for the shared tilizer
+and the four additional flags on the last line. For a same-process
+comparison of the ready signal policy, append `--compare-ready`.
+
+```text
+-m models.autoports.nemochonk.tt.dsa.prefill.check \
+  models/autoports/nemochonk/reference/_local/gold_32768 \
+  --fabric --own-queries --tokens 512 --queries 8 --shards 6 --trim-merge \
+  --compact --canonical --refine --scan-profile --split-index --compressed \
+  --share-cutoff --fine-cutoff --prefetch-index --split-merge --ordered-bits \
+  --split-kv --lookahead --fast-refine --four-head-refine --local-refine \
+  --check-transport --screen-rows --multicast-after 32768 --align-cutoff \
+  --global-cutoff --replay models/autoports/nemochonk/.work/1797603235-a1a634d6b3 \
+  --repeats 1 --overlap-loader --adaptive-compact --screen-bands --scan-epochs \
+  --sample-blocks 4 --fast-cutoff --paired-counts 1 --blend-and-screen \
+  --fast-compact --kv-pairs --dual-sender --pilot-carry --pilot-tail 81920 \
+  --early-stream --striped-tail \
+  --shared-tiles --key-masks --aligned-loaders --local-pilot
+```
+
+The budget for this assessment and CPU experiments was 0.30 agent
+hours. Analysis, modeling and documentation took 0.23 h. No new
+device run is included in those hours.

@@ -1,4 +1,4 @@
-Current item: Group shared neurons by scale to reduce rounding loss | Started 2026-12-18T18:41:41Z | Next: Compare activation error and whole-model drift on fixed short inputs | B1 32768 decode DRAM utilization: 67.781% forward, 67.595% sampled (GDP shadow V + native W1, off for KL)
+Current item: Minimize shared projection error per BFP8 block | Started 2026-12-18T18:44:50Z | Next: Test exponent selection and inspect full-model logits | B1 32768 decode DRAM utilization: 67.781% forward, 67.595% sampled (GDP shadow V + native W1, off for KL)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -468,27 +468,27 @@ The two DRAM times assume maximum and minimum overlap among previously cached KV
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 18:16:31 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1096 completed attempts, including 118 nonzero exits. See entries [1–800](device_jobs.csv), 801–1096 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 18:45:25 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1116 completed attempts, including 121 nonzero exits. See entries [1–800](device_jobs.csv), 801–1116 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$1,623.1681 API-equivalent · 3,024,790,791 tokens
+$1,671.0468 API-equivalent · 3,113,834,866 tokens
 
-17.0789 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+17.5607 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 3016532478 | 2991074537 | 0 | 5561974 | 3022094452 | 1622.5723 | 85.2020 |
+| gpt-6.3-astra | 3105416817 | 3079177887 | 0 | 5721710 | 3111138527 | 1670.4510 | 87.3069 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 3019210037 | 2993678269 | 0 | 5580754 | 3024790791 | 1623.1681 | 17.0789 |
+| Total (elapsed) | 3108094376 | 3081781619 | 0 | 5740490 | 3113834866 | 1671.0468 | 17.5607 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1135232144 | 1126190894 | 0 | 1717096 | 1136949240 | 591.4902 | 17.0789 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 502837380 | 498251944 | 0 | 1020402 | 503857782 | 276.8003 | 17.0689 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 673055056 | 667392745 | 0 | 1335704 | 674390760 | 365.6837 | 17.0675 |
+| main | 1170769718 | 1161387618 | 0 | 1766996 | 1172536714 | 610.2917 | 17.5607 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 504348701 | 499756622 | 0 | 1022545 | 505371246 | 277.5411 | 17.2889 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 699897646 | 693993308 | 0 | 1390233 | 701287879 | 380.4413 | 17.5492 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 705407898 | 699238954 | 0 | 1488772 | 706896670 | 388.5980 | 16.9284 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 17.0582 |
-| Total (elapsed) | 3019210037 | 2993678269 | 0 | 5580754 | 3024790791 | 1623.1681 | 17.0789 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 730400752 | 724040339 | 0 | 1541936 | 731942688 | 402.1769 | 17.3833 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 17.5247 |
+| Total (elapsed) | 3108094376 | 3081781619 | 0 | 5740490 | 3113834866 | 1671.0468 | 17.5607 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -980,8 +980,20 @@ $1,623.1681 API-equivalent · 3,024,790,791 tokens
 | Retain W2 in L1 while adjacent sparse-attention windows overlap | 4723359 | 4681961 | 0 | 10314 | 4733673 | 2.6165 | 0.0281 |
 | Use LayerNorm spare memory to retain adjacent attention input stripes | 6808866 | 6751382 | 0 | 11913 | 6820779 | 3.6369 | 0.0326 |
 | Serialize TP4 split expert buffers and check physical upload contents | 8691840 | 8638455 | 0 | 14170 | 8706010 | 4.4493 | 0.0270 |
-| Qualify eight-row GDP transfers and refresh the served checkpoint | 414467 | 412480 | 0 | 1075 | 415542 | 0.2239 | 0.0006 |
-| Total (elapsed) | 3019210037 | 2993678269 | 0 | 5580754 | 3024790791 | 1623.1681 | 17.0789 |
+| Qualify eight-row GDP transfers and refresh the served checkpoint | 9282515 | 9225698 | 0 | 13319 | 9295834 | 4.6776 | 0.0326 |
+| Use 16 staging workers for an additional routed expert pipeline | 17808405 | 17593880 | 0 | 35939 | 17844344 | 10.1913 | 0.1170 |
+| Repair row matmul compilation and audit fourth-lane L1 addresses | 5283581 | 5228292 | 0 | 9206 | 5292787 | 2.9019 | 0.0305 |
+| Measure all four expert lanes and their shared buffer offsets | 4807337 | 4766926 | 0 | 9386 | 4816723 | 2.6055 | 0.0257 |
+| Overlap latent normalization with the first half of expansion | 7901278 | 7845407 | 0 | 10160 | 7911438 | 3.9915 | 0.0369 |
+| Prove the two rolling buffers and half-window dependencies safe under skew | 1894970 | 1878848 | 0 | 5102 | 1900072 | 1.0846 | 0.0124 |
+| Check full 4096-row layer under skew, two-phase weights and overlapping normalization | 5622265 | 5574308 | 0 | 11038 | 5633303 | 3.0549 | 0.0295 |
+| Reduce single-user DSA projection skew across 24 readers | 7672308 | 7621761 | 0 | 14116 | 7686424 | 4.0177 | 0.0363 |
+| Qualify XOR page placement at full context and bound index scan batching | 6550395 | 6520954 | 0 | 10953 | 6561348 | 3.2820 | 0.0276 |
+| Batch two or four index pages per read barrier at 1M | 10660121 | 10556117 | 0 | 17521 | 10677642 | 5.7553 | 0.0547 |
+| Qualify protected shared W1 plus GDP on eight HTTP points | 4365543 | 4336930 | 0 | 6533 | 4372076 | 2.2250 | 0.0171 |
+| Group shared neurons by scale to reduce rounding loss | 6847186 | 6770283 | 0 | 14489 | 6861675 | 3.9029 | 0.0525 |
+| Minimize shared projection error per BFP8 block | 602902 | 596426 | 0 | 3049 | 605951 | 0.4123 | 0.0096 |
+| Total (elapsed) | 3108094376 | 3081781619 | 0 | 5740490 | 3113834866 | 1671.0468 | 17.5607 |
 <!-- cost-end -->
 
 ## Experiments from 11:30 UTC
@@ -1785,3 +1797,7 @@ Guard GPQA198 against preemption stalls with a 1800 s read timeout. No change to
 18:41 UTC. W1 BFP8_B shares one exponent per 16 adjacent neurons. Sorting each TP shard by W1 scale may avoid saturating small neurons beside outliers. Apply the same permutation to the columns of W2, preserving which chip contributes each output and the original nonlinearity. No extra operations at runtime. With GDP shadow V and unprotected W1 the p95 KL of 0.011289 was too high on agent text. Restoring all four protected layers to BFP8_B could save ~31 µs B1 based on 1797612308. Estimate 0.15 h CPU study. Measure residuals on unmodified short references, and use only weight statistics to choose permutations.
 
 The interval for 1797597639 includes 65/67 continued prompts. A 100-task projection with B8 and 32 snapshots yielded 37–62 misses over three simulations without retirement vs 0 with it. Estimate saving 61–93 s. Measure with a separate, fixed-geometry diagnostic adapter, preserving ordinary launcher restrictions. See serving/validation.md. Estimate 0.20 h preparation and 0.2 h for served checks. An overlapping file publication after staging interrupted a commit hook (0 API errors). Include the coordinated changes together.
+
+18:44 UTC. W1 comparison 0.05 h CPU implementation and first test. For each layer, measured the squared relative residual error, including the original residual update, then summed over all 28. Sum 8.82122e-5 vs 5.19090e-5 for four protected layers. Sorting by W1 L2 norm / max / (norm² × W2 norm) / (norm ÷ W2 norm) yielded 91.17/96.34/92.62/92.31% of the unsorted error, respectively. Norm-only full-model fp32 comparison started. Estimate 0.08 h to test selecting one smaller exponent when its error after saturating to ±127 is lower, for the same 31 µs ceiling. Only input blocks with maximum in [128,~132] in the finer scale can benefit appreciably, each such block saving up to 75% noise power. Keep both prompt and decode copies consistent.
+
+1797619392. Summing in triplets or reserving three tiles ahead had little effect. Mean phases-2 L5/27 times over four configurations stayed in 9.63–9.67 ms. Leave both off. 1797619220 P811008 key masks 26.40 µs/query with 24 exact checks. See tt/dsa/prefill/MULTICAST.md. Combining stripes and masks with split, aligned loading estimated 0.08 h and 4 µs/query versus 27.76. Retest C1048576 xor mapping with key-network 4 to lower the 194 µs reader maximum toward the 113 µs opposite network, upper bound 648 µs for eight DSA layers (estimate 0.06 h).
