@@ -146,6 +146,7 @@ DitFusedDistributedGroupnormSizing compute_sizing(const DitFusedDistributedGroup
     const uint32_t channels = input.logical_shape()[3];
     const uint32_t grid_x = input.device()->compute_with_storage_grid_size().x;
     std::vector<uint32_t> ring_sizes;
+    ring_sizes.reserve(args.gathers.size());
     for (const auto& gather : args.gathers) {
         ring_sizes.push_back(gather.ring_size);
     }
