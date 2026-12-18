@@ -158,55 +158,69 @@ ALWI void wait_constants() {
 // Conv + SiLU -> cb_n (the item tile; q / k rows are not normalized here: their l2 norms come from the diagonal of
 // the Gram matrix in recurrence_read); row extraction -> cb_v (v rows), cb_k4 (raw k0, k1, k2, q rows).
 // k: the item's position among the items whose state update is still pending (their n stays in cb_n).
+// c = silu(sum_i w_i x_i) of the x tile at the front of cb_x with history tiles h0 .. h0+2 of cb_h -> cb_out (pops
+// cb_x): FPU products (bf16 x bf16, exact in fp32 DST), SFPU fp32 sum
+ALWI void conv_silu(uint32_t h0, uint32_t cb_o) {
+    cb_wait_front(cb_h, h0 + 3);
+    cb_wait_front(cb_hc, 6);
+    cb_wait_front(cb_x, 1);
+    begin();
+    reconfig_data_format(cb_h, cb_hc);
+    mul_init(cb_h, cb_hc, false);
+    mul_tiles(cb_h, cb_hc, h0 + 0, 0, 0);
+    mul_tiles(cb_h, cb_hc, h0 + 1, 1, 1);
+    mul_tiles(cb_h, cb_hc, h0 + 2, 2, 2);
+    reconfig_data_format(cb_x, cb_hc);
+    mul_init(cb_x, cb_hc, false);
+    mul_tiles(cb_x, cb_hc, 0, 3, 3);
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);
+    add_binary_tile(2, 3, 2);
+    add_binary_tile(0, 2, 0);
+    silu_tile_init();
+    silu_tile(0);
+    rnd_v<VectorMode::RC>(0);  // n is read through srcB only
+    to_pack();
+    cb_reserve_back(cb_o, 1);
+    pack_to(0, cb_o);
+    cb_push_back(cb_o, 1);
+    end();
+    cb_pop_front(cb_x, 1);
+}
+// Vr_vt = Fsel_vt @ n (tile i of cb_nn) -> cb_v (selections of tf32 values: exact, no rounding needed)
+ALWI void v_rows(uint32_t cb_nn, uint32_t i) {
+    cb_wait_front(cb_nn, i + 1);
+    begin();
+    mm_init(cb_cb, cb_nn);
+    matmul_tiles(cb_cb, cb_nn, c_FSEL + 0, i, 1);
+    matmul_tiles(cb_cb, cb_nn, c_FSEL + 1, i, 2);
+    to_pack();
+    cb_reserve_back(cb_v, 2);
+    pack_reconfig_data_format(cb_v);
+    pack_tile(1, cb_v);
+    pack_tile(2, cb_v);
+    cb_push_back(cb_v, 2);
+    end();
+}
+// Two-wave landing (GDP_WAVES): wave 1 (q, k, gates) -> dense_stage<false> (conv of the q / k rows; the history stays
+// for the second conv, items k .. in cb_h) and recurrence_read<false> (up to M) for every item; wave 2 (v, z: a
+// second x tile with the v rows) -> v_stage, u4_stage, output_stage per item.
+template <bool V_NOW = true>
 GDP_STAGE void dense_stage(uint32_t k = 0) {
     {
-        DeviceZoneScopedN("gdp-in");
-        cb_wait_front(cb_h, 3);
-        cb_wait_front(cb_hc, 6);
-        cb_wait_front(cb_x, 1);
-    }
-    {
         DeviceZoneScopedN("d-conv");
-        // c = silu(sum_i w_i x_i): FPU products (bf16 x bf16, exact in fp32 DST), SFPU fp32 sum
-        begin();
-        reconfig_data_format(cb_h, cb_hc);
-        mul_init(cb_h, cb_hc, false);
-        mul_tiles(cb_h, cb_hc, 0, 0, 0);
-        mul_tiles(cb_h, cb_hc, 1, 1, 1);
-        mul_tiles(cb_h, cb_hc, 2, 2, 2);
-        reconfig_data_format(cb_x, cb_hc);
-        mul_init(cb_x, cb_hc, false);
-        mul_tiles(cb_x, cb_hc, 0, 3, 3);
-        add_binary_tile_init();
-        add_binary_tile(0, 1, 0);
-        add_binary_tile(2, 3, 2);
-        add_binary_tile(0, 2, 0);
-        silu_tile_init();
-        silu_tile(0);
-        rnd_v<VectorMode::RC>(0);  // n is read through srcB only
-        to_pack();
-        cb_reserve_back(cb_n, 1);
-        pack_to(0, cb_n);
-        cb_push_back(cb_n, 1);
-        end();
-        cb_pop_front(cb_h, 3);
-        cb_pop_front(cb_x, 1);
+        conv_silu(V_NOW ? 0 : 3 * k, cb_n);
+        if constexpr (V_NOW) {
+            cb_pop_front(cb_h, 3);
+        }
     }
     {
         DeviceZoneScopedN("d-sel");
         // Vr_vt = Fsel_vt @ n (dst 1, 2); then K4_kt = Esel_kt @ n. n stays for the state update's K3 (k_columns).
+        if constexpr (V_NOW) {
+            v_rows(cb_n, k);
+        }
         cb_wait_front(cb_n, k + 1);
-        begin();
-        mm_init(cb_cb, cb_n);
-        matmul_tiles(cb_cb, cb_n, c_FSEL + 0, k, 1);
-        matmul_tiles(cb_cb, cb_n, c_FSEL + 1, k, 2);
-        to_pack();  // (selections of tf32 values: exact, no rounding needed)
-        cb_reserve_back(cb_v, 2);
-        pack_reconfig_data_format(cb_v);
-        pack_tile(1, cb_v);
-        pack_tile(2, cb_v);
-        cb_push_back(cb_v, 2);
-        end();
         begin();
         mm_init(cb_cb, cb_n);
         for (uint32_t kt = 0; kt < 4; ++kt) {
@@ -302,6 +316,8 @@ GDP_STAGE void gate_stage() {
 // k0, k1, k2, q, times 128^-0.5 for q): |k_i|^2 = Graw_ii, G = diag(rk) Graw diag(rk), and R = diag(rk) Rraw enters
 // U4 only through M2 R = (M2 diag(rk)) Rraw. k: as in dense_stage (cb_s, cb_gb and cb_t1 hold the pending items'
 // pages in front of this item's).
+GDP_STAGE void u4_stage();
+template <bool U4_NOW = true>
 GDP_STAGE void recurrence_read(uint32_t k = 0) {
     const uint32_t sb = k * state_tiles, gb = k * 4;
     cb_wait_front(cb_k4, 4);
@@ -426,8 +442,21 @@ GDP_STAGE void recurrence_read(uint32_t k = 0) {
     cb_pop_front(cb_x1, 1);
     cb_pop_front(cb_x2, 1);
     cb_pop_front(cb_na, 1);
+    if constexpr (U4_NOW) {
+        u4_stage();
+    }
+}
 
-    // U4 = M1 @ Vr + M2 @ R
+// the second x tile (v rows) of the item at the front: conv -> cb_nt (free until the state updates) -> Vr -> cb_v
+GDP_STAGE void v_stage() {
+    conv_silu(0, cb_nt);
+    cb_pop_front(cb_h, 3);
+    v_rows(cb_nt, 0);
+    cb_pop_front(cb_nt, 1);
+}
+
+// U4 = M1 @ Vr + M2 @ R (the item at the front of cb_m, cb_v, cb_r)
+GDP_STAGE void u4_stage() {
     cb_wait_front(cb_m, 2);
     cb_wait_front(cb_v, 2);
     cb_wait_front(cb_r, 2);
@@ -608,6 +637,39 @@ ALWI void item_front(Tr& tr, uint32_t k, uint32_t pending) {
     {
         DeviceZoneScopedN("gdp-out");
         output_stage(pending);
+    }
+    tr.mark(0x643 + 8 * k);
+}
+// two-wave landing: the wave-1 part of item k (k items in front still pending), then the wave-2 part
+template <class Tr>
+ALWI void item_wave1(Tr& tr, uint32_t k) {
+    {
+        DeviceZoneScopedN("gdp-gate");
+        gate_stage();
+    }
+    tr.mark(0x641 + 8 * k);
+    {
+        DeviceZoneScopedN("gdp-dense");
+        dense_stage<false>(k);
+    }
+    tr.mark(0x640 + 8 * k);
+    {
+        DeviceZoneScopedN("gdp-recur");
+        recurrence_read<false>(k);
+    }
+    tr.mark(0x642 + 8 * k);
+}
+template <class Tr>
+ALWI void item_wave2(Tr& tr, uint32_t k) {
+    {
+        DeviceZoneScopedN("gdp-v");
+        v_stage();
+        u4_stage();
+    }
+    tr.mark(0x645 + 8 * k);
+    {
+        DeviceZoneScopedN("gdp-out");
+        output_stage(k);
     }
     tr.mark(0x643 + 8 * k);
 }

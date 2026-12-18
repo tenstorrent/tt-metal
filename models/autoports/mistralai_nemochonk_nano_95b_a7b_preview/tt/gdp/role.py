@@ -37,6 +37,10 @@ KERNEL = gd._rel("gdp_role.cpp")
 _RING_EXTRA_KB = int(os.environ.get("NEMOCHONK_KCFG_EXTRA_KB", common.KCFG_EXTRA_KB))
 OS_MASK = int(os.environ.get("NEMO_GDP_OS", "0" if _RING_EXTRA_KB > 0 else "7"))
 LAND_SLOTS, LAND_Z, LAND_GATE = 25, 22, 24
+# the two landing waves in projection tiles (gdp_role.cpp): the role runs every item's gate, conv, K4 and the
+# recurrence up to M on wave 1 while wave 2 streams; v enters only at U4 = M1 Vr + M2 R, z at the output
+WAVE1_TILES = tuple(range(0, 96)) + (gd.GATE_COL0 // 32,)  # q 0..23, k 24..95, gates 144
+WAVE2_TILES = tuple(range(96, 144))  # v 96..131, z 132..143
 ROW_TILE_TILES = gd.H_LOCAL * gd.V // 32  # 12 tiles of the wo activation per row tile
 
 
@@ -175,11 +179,13 @@ class GdpRole:
 
     # CBS entries (first id) whose pages scale with the items per core (12 rk, 13 n, 18 gb, 25 U4: kept until the deferred
     # state updates)
-    PER_ITEM = {0: 1, 1: 3, 4: 2, 5: 3, 6: 8, 12: 2, 13: 1, 18: 4, 25: 2}
+    # 19 R, 24 M: kept from an item's wave-1 part until its wave-2 part (every item's wave 1 runs first)
+    PER_ITEM = {0: 1, 1: 3, 4: 2, 5: 3, 6: 8, 12: 2, 13: 1, 18: 4, 19: 2, 24: 2, 25: 2}
 
     def __init__(self, prog, consts: "gd.GdpDecode", slot_tab, *, batch: int, origin=(0, 0), users_per_core=1,
                  placement: dict | None = None,
-                 wo_dest=None, land_count=None, name="gdp", cb_base=0, resident: GdpResident | None = None):
+                 wo_dest=None, land_count=None, land_count2=None, name="gdp", cb_base=0,
+                 resident: GdpResident | None = None):
         mesh = prog.mesh
         self.prog, self.c, self.slot_tab, self.name = prog, consts, slot_tab, name
         self.B, self.upc = batch, users_per_core
@@ -214,7 +220,12 @@ class GdpRole:
             prog.io_tensors.append(self.landing)
         prog.io_tensors += [self.res.ccb_at[0], self.res.ccf_at[0], consts.st.conv, consts.st.rec, consts.hcb,
                             consts.hcf, slot_tab]
+        # two landing waves (WAVE1_TILES / WAVE2_TILES): the producer signals land_sem per wave-1 write and land_sem2
+        # per wave-2 write; without land_count2 it is a one-wave producer (every write on land_sem, land_count the
+        # total) and the role's second wait is on land_sem again (passes at once)
+        self.two_wave = land_count2 is not None
         self.land_sem = prog.sem(f"{name}.land", self.cores)
+        self.land_sem2 = prog.sem(f"{name}.land2", self.cores) if self.two_wave else self.land_sem
 
         # CBs (ids gdp_cbs.h + cb_base), item-scaled pages for the reader-filled inputs and the state
         resident_cb = {8: self.res.ccb_at, 9: self.res.ccf_at}  # gdp_cbs.h cb_cb, cb_cf: (tensor, offset)
@@ -234,6 +245,7 @@ class GdpRole:
                                   ids=(gd.CB_PRJ + cb_base,))
 
         land_count = land_count or (lambda chip, core: 1)
+        land_count2 = land_count2 or land_count
         wo_dest = wo_dest or (lambda chip: None)
         c, st = consts, consts.st
         rd_addr = [st.conv.buffer_address(), st.rec.buffer_address(), c.hcb.buffer_address(), c.hcf.buffer_address(),
@@ -243,7 +255,8 @@ class GdpRole:
 
         def ncrisc(chip, core):
             h, g = hg[(core.x, core.y)]
-            return [*rd_addr, land, self.land_sem, land_count(chip, core), h, *self.users[(h, g)]]
+            return [*rd_addr, land, self.land_sem, land_count(chip, core), self.land_sem2, land_count2(chip, core), h,
+                    *self.users[(h, g)]]
 
         def brisc(chip, core):
             h, g = hg[(core.x, core.y)]

@@ -7,8 +7,9 @@
 // writes the new state back.
 //
 // Named CT args: gdp_R (rows per activation tile), gdp_items (users on the core, same on every core).
-// NCRISC per-core: conv, state, hcb, hcf, slots (DRAM addresses), land_addr, land_sem, land_count, h,
-//                  users[gdp_items]
+// NCRISC per-core: conv, state, hcb, hcf, slots (DRAM addresses), land_addr, land_sem, land_count, land_sem2,
+//                  land_count2, h, users[gdp_items]. Two landing waves (role.py WAVE1_TILES): wave 1 (q, k, gates)
+//                  signals land_sem, wave 2 (v, z) land_sem2 (= land_sem with the total count for a one-wave producer)
 // BRISC per-core:  state, slots, h, row_tile_bytes, users[gdp_items], wo Dest (DEST_WORDS; addr = landing base)
 // TRISC: none.
 // Binary size: two back-to-back programs' kernels must fit the 69 KB kernel-config ring of a core. GDP_OS (bit 0
@@ -41,6 +42,8 @@ void kernel_main() {
     const uint32_t land = a.next();
     const uint32_t land_sem = ncf::resolve_sem(a.next());
     const uint32_t land_count = a.next();
+    const uint32_t land_sem2 = ncf::resolve_sem(a.next());
+    const uint32_t land_count2 = a.next();
     const uint32_t h = a.next();
     uint32_t users[NI];
     for (uint32_t k = 0; k < NI; ++k) {
@@ -98,31 +101,49 @@ void kernel_main() {
     cb_push_back(cb_sc, NI * state_tiles);
     tr.mark(0x602);
 
-    // the projection
+    // the projection, wave 1 (q, k, gates): the gates first (the compute's gate stage runs while x is built), then
+    // the q / k rows of x (the v rows of this tile are don't-care: the compute selects q / k from its conv)
     noc_semaphore_wait_min(ncf::sem_ptr(land_sem), land_count);
     tr.mark(0x603);
-    // gates and z first: the compute runs its gate stage and silu(z) while the item tiles are built
-    cb_reserve_back(cb_z, NI * 2);
     cb_reserve_back(cb_gt, NI * 3);
-    const uint32_t z_l1 = get_write_ptr(cb_z), gt_l1 = get_write_ptr(cb_gt);
+    const uint32_t gt_l1 = get_write_ptr(cb_gt);
     for (uint32_t k = 0; k < NI; ++k) {
-        build_item_zg(land, R, users[k] % R, h, z_l1 + k * 2 * BF16_TILE, gt_l1 + k * 3 * BF16_TILE);
+        build_item_g(land, R, users[k] % R, h, gt_l1 + k * 3 * BF16_TILE);
     }
     noc_async_read_barrier();
     cb_push_back(cb_gt, NI * 3);
-    cb_push_back(cb_z, NI * 2);
     cb_reserve_back(cb_x, NI);
-    const uint32_t x_l1 = get_write_ptr(cb_x);
+    uint32_t x_l1 = get_write_ptr(cb_x);
     for (uint32_t k = 0; k < NI; ++k) {
-        build_item_x(land, R, users[k] % R, x_l1 + k * BF16_TILE);
+        build_item_x(land, R, users[k] % R, x_l1 + k * BF16_TILE, 0, ROWS_W1);
     }
     noc_async_read_barrier();
     cb_push_back(cb_x, NI);
+    for (uint32_t k = 0; k < NI; ++k) {  // conv history row of x_t, q / k part
+        tile_to_stage_noc(stage0 + (k * 4 + 3) * STAGE_ROW, x_l1 + k * BF16_TILE, 0, ROWS_W1);
+    }
     tr.mark(0x604);
+    // wave 2 (v, z): z, then a second x tile per item with the v rows (the compute's v stage)
+    noc_semaphore_wait_min(ncf::sem_ptr(land_sem2), land_count2);
+    tr.mark(0x606);
+    cb_reserve_back(cb_z, NI * 2);
+    const uint32_t z_l1 = get_write_ptr(cb_z);
+    for (uint32_t k = 0; k < NI; ++k) {
+        build_item_z(land, R, users[k] % R, z_l1 + k * 2 * BF16_TILE);
+    }
+    cb_reserve_back(cb_x, NI);  // the wave-1 tiles are popped (their conv is done)
+    x_l1 = get_write_ptr(cb_x);
+    for (uint32_t k = 0; k < NI; ++k) {
+        build_item_x(land, R, users[k] % R, x_l1 + k * BF16_TILE, ROWS_W1, ITEM_ROWS);
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb_x, NI);
+    cb_push_back(cb_z, NI * 2);
+    tr.mark(0x607);
 
     // conv history <- [x_{t-2}, x_{t-1}, x_t]
     for (uint32_t k = 0; k < NI; ++k) {
-        tile_to_stage_noc(stage0 + (k * 4 + 3) * STAGE_ROW, x_l1 + k * BF16_TILE);
+        tile_to_stage_noc(stage0 + (k * 4 + 3) * STAGE_ROW, x_l1 + k * BF16_TILE, ROWS_W1, ITEM_ROWS);
     }
     noc_async_read_barrier();
     for (uint32_t k = 0; k < NI; ++k) {
@@ -201,9 +222,13 @@ void kernel_main() {
     compute_kernel_hw_startup(gdp::cb_h, gdp::cb_hc, gdp::cb_c);
     gdp::wait_constants();
     tr.mark(0x620);
-    // every item's p first; the state updates (off the p path) after them
+    // every item's p first; the state updates (off the p path) after them. Two waves: every item's wave-1 part (q, k,
+    // gates) before any wave-2 part (v, z)
     for (uint32_t it = 0; it < NI; ++it) {
-        gdp::item_front(tr, it, it);
+        gdp::item_wave1(tr, it);
+    }
+    for (uint32_t it = 0; it < NI; ++it) {
+        gdp::item_wave2(tr, it);
     }
     for (uint32_t it = 0; it < NI; ++it) {
         gdp::state_update();

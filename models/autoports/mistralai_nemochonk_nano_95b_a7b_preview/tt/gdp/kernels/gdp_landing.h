@@ -23,19 +23,24 @@ FORCE_INLINE uint16_t land_bf16(uint32_t gate_tile, uint32_t R, uint32_t row, ui
 // cb_x / cb_z / cb_gt item tiles (L1 addresses x, z, gt; zero outside the written rows) for batch row `row` of the
 // landing tiles, local head h. Issues NoC copies (caller barriers) and writes the gate rows directly.
 // Two parts: z and the gates first (the compute's gate stage and silu(z) run while the item tile is built), then x.
-FORCE_INLINE void build_item_x(uint32_t land, uint32_t R, uint32_t row, uint32_t x) {
-    for (uint32_t r = 0; r < ITEM_ROWS; ++r) {
+// item-tile rows of the two landing waves: q, k rows 0..15 (wave 1, with the gates), v rows 16..21 (wave 2, with z)
+constexpr uint32_t ROWS_W1 = 16;
+FORCE_INLINE void build_item_x(uint32_t land, uint32_t R, uint32_t row, uint32_t x, uint32_t r0 = 0,
+                               uint32_t r1 = ITEM_ROWS) {
+    for (uint32_t r = r0; r < r1; ++r) {
         const uint32_t s = land_slot(land, R, r);
         l1_copy(x + row_off(r, 0), s + rrow_off(R, row, 0), HALF_ROW);
         l1_copy(x + row_off(r, 1), s + rrow_off(R, row, 1), HALF_ROW);
     }
 }
-FORCE_INLINE void build_item_zg(uint32_t land, uint32_t R, uint32_t row, uint32_t h, uint32_t z, uint32_t gt) {
+FORCE_INLINE void build_item_z(uint32_t land, uint32_t R, uint32_t row, uint32_t z) {
     for (uint32_t t = 0; t < 2; ++t) {
         const uint32_t s = land_slot(land, R, LAND_Z + t);
         l1_copy(z + t * BF16_TILE + row_off(3, 0), s + rrow_off(R, row, 0), HALF_ROW);
         l1_copy(z + t * BF16_TILE + row_off(3, 1), s + rrow_off(R, row, 1), HALF_ROW);
     }
+}
+FORCE_INLINE void build_item_g(uint32_t land, uint32_t R, uint32_t row, uint32_t h, uint32_t gt) {
     const uint32_t g = land_slot(land, R, LAND_GATE);
     expand_gates4(
         gt,
@@ -43,6 +48,10 @@ FORCE_INLINE void build_item_zg(uint32_t land, uint32_t R, uint32_t row, uint32_
         land_bf16(g, R, row, 8 + h),
         land_bf16(g, R, row, 14 + h),
         land_bf16(g, R, row, 20 + h));
+}
+FORCE_INLINE void build_item_zg(uint32_t land, uint32_t R, uint32_t row, uint32_t h, uint32_t z, uint32_t gt) {
+    build_item_z(land, R, row, z);
+    build_item_g(land, R, row, h, gt);
 }
 FORCE_INLINE void build_item_from_landing(
     uint32_t land, uint32_t R, uint32_t row, uint32_t h, uint32_t x, uint32_t z, uint32_t gt) {
@@ -57,8 +66,8 @@ FORCE_INLINE void stage_to_tile_noc(uint32_t tile, uint32_t srow) {
         l1_copy(tile + row_off(r, 1), srow + r * 64 + 32, HALF_ROW);
     }
 }
-FORCE_INLINE void tile_to_stage_noc(uint32_t srow, uint32_t tile) {
-    for (uint32_t r = 0; r < ITEM_ROWS; ++r) {
+FORCE_INLINE void tile_to_stage_noc(uint32_t srow, uint32_t tile, uint32_t r0 = 0, uint32_t r1 = ITEM_ROWS) {
+    for (uint32_t r = r0; r < r1; ++r) {
         l1_copy(srow + r * 64, tile + row_off(r, 0), HALF_ROW);
         l1_copy(srow + r * 64 + 32, tile + row_off(r, 1), HALF_ROW);
     }
