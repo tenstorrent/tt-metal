@@ -1326,6 +1326,28 @@ void kernel_main() {
         // (row form: the mesh weights come out as the row the U broadcast reads, no transpose)
         cb_reserve_back(cb_M, 3);
         const uint32_t fb = get_write_ptr(cb_M);
+        if constexpr (EXP_OUTW) {  // 4 ND columns by stores (head maxima once), the rest by NoC copies of zeros
+            uint32_t mc[32], lc[32], hm[4] = {0, 0, 0, 0};
+            for (uint32_t r = 0; r < 4 * ND; ++r) {
+                mc[r] = L1W(land + r * LROW + 512)[0];
+                lc[r] = L1W(land + r * LROW + 516)[0];
+                const uint32_t k = okey(mc[r]);
+                hm[r % 4] = k > hm[r % 4] ? k : hm[r % 4];
+            }
+            for (uint32_t i = 0; i < 4; ++i) hm[i] = okey_inv(hm[i]);
+            for (uint32_t r = 0; r < 4 * ND; ++r) {
+                L1W(fb + tofs(0, r, 4))[0] = mc[r];
+                L1W(fb + 4096 + tofs(0, r, 4))[0] = hm[r % 4];
+                L1W(fb + 8192 + tofs(0, r, 4))[0] = lc[r];
+            }
+            for (uint32_t r0 = 4 * ND; r0 < 32; r0 = (r0 < 16) ? 16 : 32) {  // cols r0 .. end of their face, row 0
+                const uint32_t n = ((r0 < 16) ? 16 - r0 : 32 - r0) * 4;
+                for (uint32_t t = 0; t < 3; ++t) {
+                    l1copy(fb + t * 4096 + tofs(0, r0, 4), zero_tile, n);
+                }
+            }
+            noc_async_read_barrier();
+        } else
         for (uint32_t r = 0; r < 32; ++r) {
             uint32_t mc = 0, mm = 0, lc = 0;
             if (r < 4 * ND) {
