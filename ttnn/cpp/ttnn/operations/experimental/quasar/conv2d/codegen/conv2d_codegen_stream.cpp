@@ -129,8 +129,7 @@ ColumnStreamKernels column_stream_kernels(
         kernels.relay_run.kernel = KernelSpecName{kColumnStreamRelay};
         kernels.relay_run.common_runtime_arg_values["nonce"] = nonce;
     }
-    for (std::size_t j = 0; j < columns.size(); ++j) {
-        const Column& column = columns[j];
+    for (const Column& column : columns) {
         kernels.read_run.runtime_arg_values["stream"][column.injector] = 0;
         kernels.read_run.runtime_arg_values["bank_tile"][column.injector] = u32_arg(column.bank_tile);
         kernels.send_run.runtime_arg_values["stream"][column.injector] = 0;

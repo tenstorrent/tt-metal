@@ -154,11 +154,11 @@ constexpr PieceKind piece_kind(const CellSet& set) {
         }
     }
     uint32_t odd_rows = 0, odd_cols = 0;
-    for (uint32_t r = 0; r < kRows; ++r) {
-        odd_rows += static_cast<uint32_t>(__builtin_popcount(row_cols[r])) & 1u;
+    for (const uint32_t cols : row_cols) {
+        odd_rows += static_cast<uint32_t>(__builtin_popcount(cols)) & 1u;
     }
-    for (uint32_t c = 0; c < kMaxColumns; ++c) {
-        odd_cols += col_cells[c] & 1u;
+    for (const uint32_t cells : col_cells) {
+        odd_cols += cells & 1u;
     }
     if (!((odd_rows == 0 && odd_cols == 0) || (odd_rows == 1 && odd_cols == 1))) {
         return PieceKind::None;

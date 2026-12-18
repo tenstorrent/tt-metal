@@ -328,30 +328,29 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenLanesS2ProgramFactory::cre
             "LANES at stride 2: the sticks of a core lie in the shards {} to {}",
             h.first_shard,
             h.last_shard);
-        holder_at[holders[m]] = std::move(h);
+        holder_at[holders[m]] = h;
     }
 
     // The compute kernel: on every source and every holder.
     for (std::size_t y = 0; y < grid.y; ++y) {
         for (std::size_t x = 0; x < grid.x; ++x) {
             const CoreCoord core(x, y);
-            if (!holder_at.count(core) && !in_rows_at.count(core)) {
+            if (!holder_at.contains(core) && !in_rows_at.contains(core)) {
                 continue;
             }
             kernels_at[core].push_back(kS2Compute);
             runs[kS2Compute].runtime_arg_values["rows"][core] =
-                u32_arg(holder_at.count(core) ? holder_at.at(core).rows : 0);
+                u32_arg(holder_at.contains(core) ? holder_at.at(core).rows : 0);
             runs[kS2Compute].runtime_arg_values["own_lane"][core] =
                 u32_arg(map.single ? 0 : map.own_lane(static_cast<i64>(core.y)));
             runs[kS2Compute].runtime_arg_values["in_rows"][core] =
-                u32_arg(in_rows_at.count(core) ? in_rows_at.at(core) : 0);
+                u32_arg(in_rows_at.contains(core) ? in_rows_at.at(core) : 0);
         }
     }
 
     // The gather kernel: on every holder, with its positions and the sources its sticks lie in, in the order of
     // their shards.
-    for (i64 m = 0; m < static_cast<i64>(holders.size()); ++m) {
-        const CoreCoord& core = holders[m];
+    for (const CoreCoord& core : holders) {
         const Holder& h = holder_at.at(core);
         kernels_at[core].push_back(kS2Gather);
         const i64 n_sources = h.last_shard - h.first_shard + 1;

@@ -1032,9 +1032,11 @@ i64 Plan::out_entries() const {
             const i64 units = stair ? stair_passes() : rounds_per_group;
             return std::min(kPadgridOutDepthUnits, units) * C() * out_block();
         }
-        case PlanKind::Lanes: return 0;  // no ring: the output is packed into its shard
-        case PlanKind::Spans: return 0;  // no ring: the output is packed into its shard
-        case PlanKind::Columns: return 0;  // no ring: the output is packed into the store and brought home
+        // No ring: the output is packed into its shard (the LanesPlan, the SpansPlan), or into the store and
+        // brought home (the ColumnsPlan).
+        case PlanKind::Lanes:
+        case PlanKind::Spans:
+        case PlanKind::Columns: return 0;
     }
     return 0;
 }
@@ -1761,7 +1763,8 @@ double Plan::move() const {
     if (out_through_writer()) {
         // The plan's own writers send it, inside its program. A core that holds a native shard and is one of the
         // plan's clusters takes that shard in and sends its cluster's tiles out through one interface: a copy each.
-        return static_cast<double>(geo.native_out_rows * geo.n_t() + out_shard_rows() / kTile * n_b()) * kWCopy;
+        const i64 tiles = geo.native_out_rows * geo.n_t() + out_shard_rows() / kTile * n_b();
+        return static_cast<double>(tiles) * kWCopy;
     }
     return kWMoveFixed + static_cast<double>(geo.m_t() * geo.n_t()) * kWMoveTile;
 }
