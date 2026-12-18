@@ -520,3 +520,125 @@ def test_transformer_model(
     # image-latent input at llm positions; their output is unused conditioning noise).
     image_mask = (indicator == OUTPUT_IMAGE_INDICATOR)[0]  # (L,), same across batch
     assert_quality(torch_out[:, image_mask], tt_out_torch[:, image_mask], pcc=0.99, relative_rmse=0.05)
+
+
+@pytest.mark.parametrize(
+    ("mesh_device", "submesh_shape", "sp_axis", "tp_axis", "num_links", "device_params", "topology"),
+    [
+        pytest.param((2, 4), (2, 2), 0, 1, 1, line_params, ttnn.Topology.Linear, id="sp2tp2"),
+        # The 2x4 preset's layout, TP2 on axis 0 and SP4 on axis 1, with one link (see notes on loud).
+        pytest.param((2, 4), (2, 4), 1, 0, 1, line_params, ttnn.Topology.Linear, id="sp4tp2"),
+        pytest.param((4, 8), (4, 8), 1, 0, 2, ring_params, ttnn.Topology.Ring, id="bh_galaxy_sp8tp4"),
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+def test_transformer_model_row_capacity(
+    *,
+    mesh_device: ttnn.MeshDevice,
+    submesh_shape: tuple[int, int],
+    sp_axis: int,
+    tp_axis: int,
+    num_links: int,
+    topology: ttnn.Topology,
+) -> None:
+    """One model with a row_capacity at two sequence lengths: both match the reference, and the
+    second builds no program."""
+    torch.manual_seed(0)
+    torch_dtype = torch.bfloat16
+    cases = [(64, 256), (64, 576)]  # (llm_len, image_len)
+
+    submesh_device = mesh_device.create_submesh(ttnn.MeshShape(*submesh_shape))
+    sp_factor = tuple(submesh_device.shape)[sp_axis]
+    tp_factor = tuple(submesh_device.shape)[tp_axis]
+
+    config = modeling_ideogram4.Ideogram4Config(num_layers=2)
+    torch_model = modeling_ideogram4.Ideogram4Transformer(config).to(dtype=torch_dtype).eval()
+
+    parallel_config = DiTParallelConfig(
+        cfg_parallel=ParallelFactor(factor=1, mesh_axis=0),
+        tensor_parallel=ParallelFactor(factor=tp_factor, mesh_axis=tp_axis),
+        sequence_parallel=ParallelFactor(factor=sp_factor, mesh_axis=sp_axis),
+    )
+    padding_config = (
+        PaddingConfig.from_tensor_parallel_factor(config.num_heads, config.emb_dim // config.num_heads, tp_factor)
+        if config.num_heads % tp_factor != 0
+        else None
+    )
+    row_capacity = max(_sp_padded_len(llm + img, sp_factor) for llm, img in cases) // sp_factor
+    tt_model = Ideogram4Transformer(
+        emb_dim=config.emb_dim,
+        num_layers=config.num_layers,
+        num_heads=config.num_heads,
+        intermediate_size=config.intermediate_size,
+        adaln_dim=config.adanln_dim,
+        in_channels=config.in_channels,
+        llm_features_dim=config.llm_features_dim,
+        norm_eps=config.norm_eps,
+        mesh_device=submesh_device,
+        ccl_manager=CCLManager(submesh_device, num_links=num_links, topology=topology),
+        parallel_config=parallel_config,
+        padding_config=padding_config,
+        row_capacity=row_capacity,
+    )
+    tt_model.load_torch_state_dict(torch_model.state_dict())
+
+    dev = submesh_device
+    entries = []
+    for llm_len, image_len in cases:
+        seq_len = llm_len + image_len
+        llm_features, x, t, position_ids, segment_ids, indicator = _build_model_inputs(config, 1, llm_len, image_len)
+        llm_features, x = llm_features.to(torch_dtype), x.to(torch_dtype)
+        with torch.no_grad():
+            torch_out = torch_model(
+                llm_features=llm_features,
+                x=x,
+                t=t,
+                position_ids=position_ids,
+                segment_ids=segment_ids,
+                indicator=indicator,
+            )
+
+        cos, sin = torch_model.rotary_emb(position_ids)
+        cos_il, sin_il = rope_halfsplit_to_interleaved(
+            cos.unsqueeze(1), sin.unsqueeze(1), config.emb_dim // config.num_heads
+        )
+        llm_token_mask = (indicator == LLM_TOKEN_INDICATOR).to(torch.float32).unsqueeze(-1)
+        output_image_mask = (indicator == OUTPUT_IMAGE_INDICATOR).to(torch.float32).unsqueeze(-1)
+        image_idx = (indicator == OUTPUT_IMAGE_INDICATOR).to(torch.int32)
+        padded_len = _sp_padded_len(seq_len, sp_factor)
+        inputs = dict(
+            x=_seq_shard(x, 1, padded_len, sp_factor, sp_axis, dev, dtype=ttnn.bfloat16),
+            llm_features=_seq_shard(
+                tt_model.llm_cond_norm_host(llm_features * llm_token_mask),
+                1,
+                padded_len,
+                sp_factor,
+                sp_axis,
+                dev,
+                dtype=ttnn.bfloat16,
+            ),
+            t_sin=bf16_tensor(Ideogram4Transformer.sinusoidal_embedding(t, config.emb_dim).unsqueeze(1), device=dev),
+            cos=_seq_shard(cos_il, 2, padded_len, sp_factor, sp_axis, dev, dtype=ttnn.bfloat16),
+            sin=_seq_shard(sin_il, 2, padded_len, sp_factor, sp_axis, dev, dtype=ttnn.bfloat16),
+            image_indicator_index=_seq_shard(image_idx, 1, padded_len, sp_factor, sp_axis, dev, dtype=ttnn.uint32),
+            llm_token_mask=_seq_shard(llm_token_mask, 1, padded_len, sp_factor, sp_axis, dev, dtype=ttnn.bfloat16),
+            output_image_mask=_seq_shard(
+                output_image_mask, 1, padded_len, sp_factor, sp_axis, dev, dtype=ttnn.bfloat16
+            ),
+            spatial_sequence_length=tensor.from_torch(
+                torch.tensor([seq_len]).reshape(1, 1, 1, 1),
+                device=dev,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_axes=[None] * 4,
+            ),
+        )
+        before = dev.num_program_cache_entries()
+        tt_out = tt_model(**inputs, attn_mask=None, llm_features_normed=True)
+        entries.append(dev.num_program_cache_entries() - before)
+        tt_out_torch = tensor.to_torch(tt_out, mesh_axes=[None, sp_axis, None])[:, :seq_len]
+
+        logger.info(f"ideogram4 row_capacity={row_capacity}: seq={seq_len} padded_len={padded_len}")
+        image_mask = (indicator == OUTPUT_IMAGE_INDICATOR)[0]
+        assert_quality(torch_out[:, image_mask], tt_out_torch[:, image_mask], pcc=0.99, relative_rmse=0.05)
+    assert entries[1] == 0, f"the second length built {entries[1]} programs"
