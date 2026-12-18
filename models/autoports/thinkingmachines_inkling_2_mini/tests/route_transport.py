@@ -72,6 +72,17 @@ def run(mesh, args):
         ttnn.copy_host_to_device_tensor(h, t)
         torch.testing.assert_close(host(t), x.float(), rtol=0, atol=0)
 
+    if args.details:
+        args.details.mkdir(exist_ok=False)
+
+    def save_stage(v, name, *tensors):
+        def gather(t):
+            copies = [ttnn.to_torch(r).float()[:n].clone() for r in ttnn.get_device_tensors(t)]
+            assert len(copies) == 4 and all(torch.isfinite(a).all() for a in copies)
+            return torch.stack(copies)
+
+        torch.save([gather(t) for t in tensors], args.details / f"{v:02d}_{name}.pt")
+
     def measure(mode):
         # 0: normal. 1: restore input. 2: also restore attention residual.
         # 3: also restore both router and expert input terms.
@@ -87,6 +98,19 @@ def run(mesh, args):
             if v > target:
                 return
             g = gold[v]
+            if args.details and mode == 1:
+                if name == "front_qkv":
+                    save_stage(v, name, ws.qkv)
+                if name == "attention":
+                    save_stage(v, name, ws.gated, ws.low_wo)
+                if name == "project":
+                    save_stage(v, name, ws.partial)
+                if name == "attn_tp_conv":
+                    save_stage(v, name, ws.residual)
+                if name == "mlp_mix":
+                    save_stage(v, name, ws.router, ws.low_x)
+            if args.details and mode == 3 and name == "experts" and v < target:
+                save_stage(v, name, ws.partial)
             if name in ("project_tp_conv", "attn_tp_conv"):
                 delta = host(ws.residual) - g["residual"]
                 if mode == 1:
@@ -109,6 +133,8 @@ def run(mesh, args):
         def observe(v, residual, out):
             if v >= target:
                 return
+            if args.details and mode == 3:
+                save_stage(v, "mlp_tp_conv", out)
             total[v] = influence(host(out) - gold[v]["output"], grad[v]["output"])
             if mode:
                 upload(gold[v]["output"], out)
@@ -169,6 +195,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("root", "layers", "gradient"):
         p.add_argument("--" + name, type=Path, required=True)
+    p.add_argument("--details", type=Path)
     p.add_argument("--variant", nargs="+", choices=VARIANTS, required=True)
     opts = p.parse_args()
     torch.set_num_threads(5)

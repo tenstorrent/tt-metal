@@ -1,4 +1,4 @@
-Current item: compare attention schedules at both ends of a 32K trace | started 2026-12-18 23:34:39 UTC | next: attribute first divergent selections and improve activation precision | latest B1 32768 DRAM utilization: 22.47% corrected arithmetic at 546afce8913, 50.92% fast real text at a92f48f87c6
+Current item: attribute the gap to projections, attention, TP and convolutions | started 2026-12-18 23:37:01 UTC | next: identify and address coherent arithmetic error | latest B1 32768 DRAM utilization: 22.47% corrected arithmetic at 546afce8913, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2647,3 +2647,24 @@ Integrate the scaled projection as an explicit test option on the original local
 ### Paired attention schedule
 
 Native checks on the scaled QKV change at 0abc7809b6e passed all six wide and narrow TRISCs after supplying the full polynomial and low relative projection flags to the standalone compiler. Keep the hardware test queued. At 895c4e8b9bc (.0394 device h) nine scheduling choices retained identical attention outputs on both local and global visits after 32K with 512 new queries. Best enabled cached operand masks, pipelined loads and stores, register conversion and exponential, hardware loops, double buffering and relative profile reuse. Measured local 2.300 → 1.348 ms, global 43.366 → 16.968 ms. Applying .586–.391 time ratios to the previous 17.14 s total for attention gives 7.1–10.4 s potential savings for the 32K prefill. Add dynamic prefill checks at the first and last 2048 rows, all ranks and block outputs, assignments and final logit, with the original scheduling and Q28. Estimate .045 h tooling, .07 h hardware.
+
+### Error propagation on the first SWE request
+
+At ca69da43d6f (.0216 h), replaying FP32 routing on the actual normalized input at visit 9 position 300 changed the margin from +1.02818 to −1.28150 millionths. At that input the linearized margin was −1.32967, and with each layer independently restored the sum predicted −.84746. The router itself retained the FP32 expert when the layer started from the original input. The error has built up by then. The complete final state and all assignments were bitwise reproduced after removing the interventions. Separate the contributions from just rounding normalized Q, K and V inputs, the gated context and expert input in the FP32 reference. Use the same derivative and correct normalization, testing paired BF16 and scaled binary16 without the device matrix products. Estimate .04 h tool and .02 h CPU.
+
+All numbers in millionths of the score gap. The last column of terms includes only MLP input rounding at the target visit, and the expert branch including activation rounding on previous visits. Contributions are first-order estimates around identical FP32 inputs.
+
+| Visit | Attention branch | MLP mix | Experts or rounding | Total |
+|---:|---:|---:|---:|---:|
+| 0 | -0.10517 | -0.00522 | -0.10030 | -0.21068 |
+| 1 | -0.11878 | +0.00465 | -0.14931 | -0.26344 |
+| 2 | -0.18844 | -0.01505 | -0.08874 | -0.29223 |
+| 3 | -0.14076 | -0.00270 | -0.09920 | -0.24266 |
+| 4 | -0.13699 | +0.01218 | -0.17719 | -0.30200 |
+| 5 | -0.09314 | -0.00196 | -0.03092 | -0.12603 |
+| 6 | -0.04176 | -0.01586 | -0.12726 | -0.18488 |
+| 7 | -0.42172 | +0.07698 | -0.16373 | -0.50847 |
+| 8 | +0.10728 | -0.09550 | +0.21334 | +0.22511 |
+| 9 | +0.21213 | -0.43716 | +0.25381 | +0.02877 |
+
+Rounding paired BF16 activations at the unperturbed values gives shifts of −.20458, +.00810, +.10484, +.26505 and +.29932 millionths for Q, K, V, gated context and expert input respectively. The sum is **+.47272**, opposite the measured shift. Scaled binary16 reduces the combined rounding estimate to +.00824. CPU .00762 h. The negative contributions from both branches in the first eight visits merit checking each operation, in particular shared operations such as TP and residual convolution. Save projections, gated context, both rank sums before exchange and both residuals, with inputs restored at exactly the same sites. Require all original checks and all rank tensors finite. Estimate .04 h tooling, .035 h device, .03 h CPU.
