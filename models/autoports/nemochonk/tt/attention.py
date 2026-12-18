@@ -42,7 +42,11 @@ class Attention:
     def use_pull(self, mode):
         if self.pull_exchange is not None:
             return self.pull_exchange
-        return self.index_mode is None and self.single_projection is None and mode == "all_digits"
+        if self.index_mode is not None or self.single_projection is not None:
+            return False
+        # The long selector also runs with full BF16 KV on split weights.
+        # Use the measured six-buffer queue for compact KV only here.
+        return mode == "all_digits" or (mode == "tp_bitmap_pad" and self.cache[2].shape[-1] == 272)
 
     @property
     def weight_queue(self):

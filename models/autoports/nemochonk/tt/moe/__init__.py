@@ -335,7 +335,7 @@ class MoE:
         self.workers = [Workers(self.mesh, i, cores) for i, cores in enumerate(groups)]
 
     single_readers = 31
-    weight_vc = 2 if BFP8_W1 else 0
+    weight_vc = None
     # Two RISCs each rank 256 expert scores for the standard W1.
     # The native W1 experiment uses a separately timed gate schedule.
     schedule = 103882759 if BFP8_W1 else 129040391 | (1 << 31)
@@ -440,6 +440,11 @@ class MoE:
                         self.short_w1 if worker is shared else None,
                     )
                 )
+            # Stripe each single-plane stream by bank and reader. Keep
+            # split experts on inherited channels unless forced explicitly.
+            vc = self.weight_vc
+            if vc is None:
+                vc = 0 if self.dual and self.short_w1 is None else 2
             defines = [("NEMO_MOE_SCHEDULE", str(self.schedule))]
             if profile:
                 defines.append(("NEMO_MOE_PROFILE", str(selected.buffer_address())))
@@ -451,9 +456,9 @@ class MoE:
                 if self.schedule & (1 << 31) and Path(kernel.kernel_source).name in {"route.cpp", "route_upper.cpp"}:
                     assert ((self.schedule >> 12) & 3) < 2
                     kernel.defines = [*kernel.defines, ("NEMO_BISECT", "1")]
-                if self.weight_vc and Path(kernel.kernel_source).name == "weights.cpp":
-                    assert self.weight_vc in range(1, 10)
-                    kernel.defines = [*kernel.defines, ("NEMO_WEIGHT_VC", str(self.weight_vc))]
+                if vc and Path(kernel.kernel_source).name == "weights.cpp":
+                    assert vc in range(1, 10)
+                    kernel.defines = [*kernel.defines, ("NEMO_WEIGHT_VC", str(vc))]
                 if self.short_w1 is not None and Path(kernel.kernel_source).name in {"weights.cpp", "worker.cpp"}:
                     kernel.defines = [*kernel.defines, ("NEMO_SHARED_W1_BFP", "1")]
                 if self.dual and Path(kernel.kernel_source).name in {"weights.cpp", "worker.cpp"}:
