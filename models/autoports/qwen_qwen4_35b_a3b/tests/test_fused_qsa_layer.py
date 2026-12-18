@@ -373,6 +373,9 @@ def main():
         W = QW(L, li)
         t0 = time.time()
         ctx = make_context(W, Lc)
+        if os.environ.get("ZEROCTX"):  # timing of the whole-model setup with zero caches (all indexer scores tie)
+            ctx = tuple(torch.zeros_like(x) for x in ctx)
+            print("ZEROCTX: zero K / V / raw / compressed keys")
         if os.environ.get("CTXPT"):  # prefill-written caches (layer LI): K both chips from the fp32 reference dump
             # (CTXREF), raw / compressed indexer keys from the device dump; V stays synthetic
             K, V, R, C = ctx
@@ -728,6 +731,12 @@ def main():
                     f"reducers in {r(st[RD,0,12].max())}, h sent {r(st[RD,1,5].max())}, hub h mcast {r(st[HUB,1,1])}, "
                     f"HC h in {r(st[HC,0,13].max())}"
                 )
+                if G == 1:  # per-core selection split (local select stamps 28 hist, 29 bin collected, 31 done), us
+                    sel_us = lambda a, b: round(float((st[A, 1, b] - st[A, 1, a]).max()) / 1350, 1)  # noqa: E731
+                    print(
+                        f"chip{c} selection per core (max over cores) us: total {sel_us(20, 21)}, hist {sel_us(20, 28)}, "
+                        f"collect {sel_us(28, 29)}, quickselect {sel_us(29, 31)}"
+                    )
                 if B == 1:  # radix rounds (BRISC stamps 28 + 4 r: sent, leader all in, merged, result back), us
                     ld, k0 = LDR[0], st[A, 1, 20].max()
                     us = lambda v: round(float(v - k0) / 1350, 1)  # noqa: E731
