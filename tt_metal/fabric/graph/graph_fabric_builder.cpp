@@ -44,6 +44,12 @@ RouterVcShape GraphFabricBuilder::shape_of(RouterIndex router) const {
     for (size_t vc = 0; vc < shape.receiver_counts.size(); ++vc) {
         shape.receiver_counts[vc] = graph_.layouts[router].receivers[vc].empty() ? 0 : 1;
     }
+    const auto& g = graph_.logical;
+    for (ChannelIndex c : g.channels_of(router, ChannelKind::Sender)) {
+        if (g.channels[c].host_rdma) {
+            shape.host_rdma_channel = graph_.index_in_vc[c];
+        }
+    }
     finalize_vc_shape_bases(shape);
     return shape;
 }

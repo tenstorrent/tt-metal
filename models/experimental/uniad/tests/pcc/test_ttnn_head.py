@@ -16,7 +16,7 @@ from models.experimental.uniad.tt.model_preprocessing_perception_transformer imp
 )
 
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
-from models.experimental.uniad.tests.common import load_torch_model
+from models.experimental.uniad.tests.common import load_torch_model, random_bev
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 4 * 8192}], indirect=True)
@@ -87,7 +87,7 @@ def test_head_get_detections(device, reset_seeds, model_location_generator):
         },
     )
 
-    bev_embed = torch.randn(2500, 1, 256)
+    bev_embed = random_bev()
     object_query_embeds = torch.randn(901, 512)
     ref_points = torch.randn(901, 3)
     img_metas = None
