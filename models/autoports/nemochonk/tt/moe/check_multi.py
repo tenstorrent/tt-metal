@@ -116,7 +116,10 @@ def main():
     p.add_argument("--tail-tiles", nargs="+", type=int, choices=(0, 1), default=[int(MoE.tail_tiles)])
     p.add_argument("--parallel-shortcut", type=int, nargs="+", choices=(0, 1), default=[int(MoE.parallel_shortcut)])
     p.add_argument("--row-activation", type=int, nargs="+", choices=(0, 1), default=[int(MoE.row_activation)])
+    p.add_argument("--fast-dual", nargs="+", type=int, choices=(0, 1), default=[int(MoE.fast_dual)])
     a = p.parse_args()
+    if any(a.fast_dual) and not MoE.dual:
+        p.error("Source-only changes require split expert operands")
     MoE.skip_inactive = a.skip_inactive
     MoE.precise, MoE.correction = a.precise, a.correction
     dtype = ttnn.float32 if a.wide_fp32 else ttnn.bfloat16
@@ -159,6 +162,7 @@ def main():
                         level,
                         credits,
                         routing,
+                        fast_dual,
                     ) in product(
                         a.pipeline,
                         a.reuse,
@@ -174,7 +178,10 @@ def main():
                         a.cache_level,
                         a.credits,
                         a.routing,
+                        a.fast_dual,
                     ):
+                        model.fast_dual = bool(fast_dual)
+                        print("fast_dual", fast_dual, flush=True)
                         MoE.batch_routing = routing
                         print("routing", routing, flush=True)
                         MoE.reader_mode = readers

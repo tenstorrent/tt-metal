@@ -122,7 +122,10 @@ def main():
     p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
     p.add_argument("--row-activation", type=int, nargs="+", choices=(0, 1), default=[int(MoE.row_activation)])
     p.add_argument("--retain", type=int, nargs="+", choices=(0, 1, 2, 3), default=[None])
+    p.add_argument("--fast-dual", nargs="+", type=int, choices=(0, 1), default=[int(MoE.fast_dual)])
     a = p.parse_args()
+    if any(a.fast_dual) and not MoE.dual:
+        p.error("Source-only changes require split expert operands")
     dtype = ttnn.float32 if a.wide_fp32 else ttnn.bfloat16
     MoE.precise = a.precise
     MoE.correction = a.correction
@@ -144,15 +147,19 @@ def main():
             if a.verify_expert_storage:
                 verify_expert_storage(layer, ckpt, index)
             baseline = {}
-            for schedule, activation, readers, retain in product(
-                a.schedules, a.row_activation, a.single_readers, a.retain
+            for schedule, activation, readers, retain, fast_dual in product(
+                a.schedules, a.row_activation, a.single_readers, a.retain, a.fast_dual
             ):
                 if retain is not None:
                     layer.wide.moe_retain_mode = retain
                 print("MoE retain", layer.wide.moe_retain_mode, flush=True)
+                layer.fast_dual = bool(fast_dual)
+                print("fast_dual", fast_dual, flush=True)
                 layer.assign_readers(readers)
                 print("single readers", readers, flush=True)
                 suffix = f"_r{readers}" if len(a.single_readers) > 1 else ""
+                if len(a.fast_dual) > 1:
+                    suffix += f"_d{fast_dual}"
                 if len(a.retain) > 1:
                     suffix += f"_t{retain}"
                 layer.row_activation = bool(activation)

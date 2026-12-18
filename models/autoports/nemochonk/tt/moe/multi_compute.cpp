@@ -37,15 +37,24 @@ void dot() {
         matmul_tiles(x, w, k, offset + k, 0);
     }
 #ifdef NEMO_SPLIT_EXPERT
+    // Both tiles unpack to the same exponent family, transpose and geometry.
+#ifdef NEMO_FAST_DUAL
+    reconfig_data_format_srca_skip_int8(14);
+#else
     reconfig_data_format<SrcOrder::Reverse>(x, 14);
     matmul_init(x, 14, 1);
+#endif
     for (uint32_t k = 0; k < tiles; ++k) {
         matmul_tiles(x, 14, k, offset + k, 0);
     }
+#ifdef NEMO_FAST_DUAL
+    reconfig_data_format_srca_skip_int8(w);
+#else
     reconfig_data_format<SrcOrder::Reverse>(x, w);
     if constexpr (!routed) {
         matmul_init(x, w, 1);
     }
+#endif
 #endif
     cb_pop_front(8, 1);
 #else

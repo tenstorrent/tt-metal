@@ -54,15 +54,23 @@ void kernel_main() {
         for (uint32_t e = 0; e < 10; ++e) {
 #ifdef NEMO_SPLIT_EXPERT
             if (e) {
+#ifdef NEMO_FAST_DUAL
+                reconfig_data_format_srca_skip_int8(1);
+#else
                 reconfig_data_format<SrcOrder::Reverse>(0, 1);
+#endif
             }
 #endif
             matmul_init(0, 1, NEMO_INPUT_GROUPS);
             tile_regs_acquire();
             dot<0, 1, 24>();
 #ifdef NEMO_SPLIT_EXPERT
+#ifdef NEMO_FAST_DUAL
+            reconfig_data_format_srca_skip_int8(10);
+#else
             reconfig_data_format<SrcOrder::Reverse>(0, 10);
             matmul_init(0, 10, 1);
+#endif
             dot<0, 10, 24>();
 #endif
             activate_expert();
@@ -117,14 +125,22 @@ void kernel_main() {
                 cb_wait_front(2, 32);
 #ifdef NEMO_SPLIT_EXPERT
                 if (e) {
+#ifdef NEMO_FAST_DUAL
+                    reconfig_data_format_srca_skip_int8(3);
+#else
                     reconfig_data_format<SrcOrder::Reverse>(2, 3);
                     matmul_init(2, 3, 1);
+#endif
                 }
 #endif
                 dot<2, 3, 32>();
 #ifdef NEMO_SPLIT_EXPERT
+#ifdef NEMO_FAST_DUAL
+                reconfig_data_format_srca_skip_int8(10);
+#else
                 reconfig_data_format<SrcOrder::Reverse>(2, 10);
                 matmul_init(2, 10, 1);
+#endif
                 dot<2, 10, 32>();
 #endif
                 cb_pop_front(2, 32);

@@ -259,6 +259,7 @@ class Router:
 class MoE:
     input_groups = False
     dual = False
+    fast_dual = False
     emulate_shared = None
     test_w1 = False
 
@@ -431,6 +432,8 @@ class MoE:
                     kernel.defines = [*kernel.defines, ("NEMO_SHARED_W1_BFP", "1")]
                 if self.dual and Path(kernel.kernel_source).name in {"weights.cpp", "worker.cpp"}:
                     kernel.defines = [*kernel.defines, ("NEMO_SPLIT_EXPERT", "1")]
+                if self.dual and self.fast_dual and Path(kernel.kernel_source).name == "worker.cpp":
+                    kernel.defines = [*kernel.defines, ("NEMO_FAST_DUAL", "1")]
                 if self.input_groups and Path(kernel.kernel_source).name == "worker.cpp":
                     kernel.defines = [*kernel.defines, ("NEMO_INPUT_GROUPS", "1")]
                 if self.row_activation and Path(kernel.kernel_source).name == "worker.cpp":

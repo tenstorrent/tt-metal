@@ -1,4 +1,4 @@
-Current item: Measure BFP8_B shared W1 on the active decode path | Started 2026-12-18T15:00:33Z | Next: Resolve routed precision and speed tradeoffs | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
+Current item: Remove redundant split expert math initialization and measure per-role stalls | Started 2026-12-18T15:01:44Z | Next: Compare standalone and full sampled decode | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1204,3 +1204,5 @@ Two-pass estimate 0.09 h study, 0.8 h integration if justified. A maximum per 32
 15:00 UTC. 1797605836 8873dd49dd HTTP at 128/4096/32768 in, 128 out. TTFT 0.066864/0.559056/4.777459 s, decode 133.2655/130.1225/126.3474 tokens/s/user, no preemptions and 0/762 host steps. Improvement vs 1797599793 +1.73/+2.10/+2.12 tokens/s/user with TTFT change −1.46/+3.33/+11.93 ms. Keep the B1 schedule through the precision experiments. Still 177 ms over the 32K TTFT request.
 
 Shared W1 test estimate 0.10 h. A shadow tensor solely for layer testing saves 32 × 96 × 960 / 512000 = 5.76 µs/layer of reads. The 113–114 µs step has <20 µs of remaining overlap-free time by the stage report, so test whether the saved bytes reduce critical-path duration before changing prefill or batched readers. If hardware unpack differs from the CPU rounding model, require new served accuracy checks.
+
+15:01 UTC. 1797606010 b3e079942f split experts B16 audited exact active rows, finite inactive rows, passes all fp32 layer checks. Full L5/27/61 620.100/612.962/603.329 µs vs 584/547/559 at level 4 with BFP8_B in 1797595960. Hold off on integrated B16 until this gap is resolved. Estimate 0.12 h. Only the weight (SrcA) format changes between BFP4_B and BFP2_B. Tile shape, transpose, unpack output, pipeline and math state remain the same. Saving two full operand and two matmul initializations per pair at an assumed 150–300 cycles each of 160 pairs saves at most 71 µs/layer. Compare full reinit vs source-only changes on the same rows in one process, bitwise. Include event profiling for the slower role.

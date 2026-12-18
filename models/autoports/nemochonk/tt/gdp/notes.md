@@ -720,3 +720,17 @@ On the faster directed W1 path the scan now takes 107.47 µs per panel including
 Bit 57 expands CB38 from one FP32 tile to five and reduces CB34 to one tile, a net 12288 B. One initial Gram tile always suffices, and its storage can hold the final weighted inverse after the solve. The resulting maximum preparation footprint is 747520 B, 2048 B below budget with metadata.
 
 The CPU guard checked 2880 intermediate triangular updates and the five coefficient tiles bit for bit over all live suffix sizes 0–8, including intentionally correlated keys. Counting the actual descriptor sizes on all eight combinations of five or six groups, single or dual credits and present or absent metadata gave a maximum 747520 B on preparation workers.
+
+### 15:01 UTC, T4096 directed launch results
+
+Both jobs used b3e079942f with the static L1 audit. Each case matched 512-row mode 2899390185467 bit for bit on the replay controls.
+
+| Job | 4096-row mode | Directed 38-worker options | Layer µs |
+| --- | --- | --- | ---: |
+| 1797605967 | 4515348799782907 | Standard release | 4101.682 |
+| 1797605967 | 5641248706625531 | Rolling release | 4140.151 |
+| 1797605967 | 5658840892669947 | Rolling release and dual scan credits | 4048.084 |
+| 1797606035 | 149756436782481403 | Rolling release and batched masks | 4064.578 |
+| 1797606035 | 149774028968525819 | Rolling release, dual scan credits and batched masks | 4045.434 |
+
+Dual credits plus rolling release reduce layer time by 333.526 µs vs the 4381.610 µs of 1797604274, an estimated 85.38 ms across the 256 GDP invocations of a 32K prompt. Adding the batched masks to that path saves just 2.65 µs at the cost of 12288 B per preparation worker. Prefer 5658840892669947 for integration testing.

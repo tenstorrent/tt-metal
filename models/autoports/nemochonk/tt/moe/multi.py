@@ -162,6 +162,7 @@ class Group:
                 )
                 + ([("NEMO_INPUT_GROUPS", "1")] if name == "compute" and layer.input_groups else [])
                 + ([("NEMO_SPLIT_EXPERT", "1")] if dual else [])
+                + ([("NEMO_FAST_DUAL", "1")] if dual and layer.fast_dual else [])
                 + ([("NEMO_MOE_ALIAS_INPUT", "1")] if alias and not dual else [])
                 + ([("NEMO_MOE_STRIPE", "1")] if striped else [])
                 + (
