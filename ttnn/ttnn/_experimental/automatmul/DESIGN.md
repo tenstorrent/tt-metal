@@ -15308,8 +15308,13 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   contour, right on a09u20's; the die and the 10 x 8 cycle price, no measured role term.
 - **CAL2-6: padded subblocks' power (QB2 dt_dn_bf8_bf8_m1024 4/6 1x3 pad, 291890).** The 88-core 1x3-pad arm runs
   at 1.078 GHz, priced 1.045 with CAL2 (busy / T 86.2 vs 80.5 at its clock) while the 1x4 110-core arm prices within
-  1.4 %. The pad column's MACs multiply zero weights: a role probe with a zero-padded weight column (the in0_k
-  mechanism on the in1 side) would price it.
+  1.4 %. The pad covers 2 of 66 columns (3 %): role probe `wzero:<n>` (zero weight columns, 638bdd9861b) bounds that
+  part. The rest follows the grid's orientation: on the 1307 records the clock residual (CAL2=1) reads QB2 tr0 -4.4 % vs
+  tr1 +2.5 %, Galaxy tr0 -3.7 % vs tr1 -0.3 % (diagnostic, not fitted); the old arm is tr0, the new tr1. Needs a probe
+  of the 2D data movement in both orientations.
+- **q27_qkvg_p2k d1 (291890) is a lock-band artifact:** every arm ran at 250.1-250.3 us = 1000.8 / 4 (q = 4) except the
+  new arm on d1, which fell out of lock (windows 253.6 -> 263.3 us); burst periods put new ~+1.2 % in cycles on both
+  dies; the model's 0.15 % flip is a near-tie the device does not rank in that band.
 - **CAL2-5: per-K-block activity (R2D5's QB2 pair, dt_dn_bf16_bf8_m1024 3/7 1x4 amm ibw 16 vs 8, exabox 291749).**
   Device 0.931-0.940 vs 0.874-0.876 GHz; priced 0.928 vs 0.923 before and after CAL2 (same activation format and
   bytes). Model busy / measured period: ibw 16 97.5 vs the contour's 97.0 at its clock; ibw 8 96.9 vs 102.7: twice the
