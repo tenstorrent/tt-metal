@@ -55,7 +55,10 @@ class MoE:
                 (8, 4),
                 fk_fixed_reads=True,
                 slots="any,any" if eight else "any,any,any,any",
-                CHT=5 if eight else 10,
+                # The same chunk as the other methods (bfp8_stream: 10, StreamConfig: 20), so all four read one weight
+                # layout. Half-size chunks were measured on b09u02 (130 W, 2026-12-18): within 0.6% of these, 728-3488
+                # tokens a chip, both precisions.
+                CHT=10 if eight else 20,
                 fk_t4_reads=32,
                 **kw,
             )
