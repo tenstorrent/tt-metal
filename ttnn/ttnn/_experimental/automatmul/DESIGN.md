@@ -15661,10 +15661,13 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     the doors with the credit window as the slot count (a closed form in the window, not a queue test).
 - **FIT2-2 (2026-12-17, §2.48 FIT2 piece 5): C_REM_SWITCH -> 0 and C_BLK_FB from 289682.** Measured; 48 + 66 and 33 +
   39 pick moves offline: land with their own device ABBA.
-- **FIT2-3 (2026-12-17, §2.48 290747): the harvest margin over-prices the Galaxy's blind sub-device reads.** sub86o_m32
-  prep on chip 6: blind 2/8 amm 12.676 / tt 12.784 us, the near pick 13.087 (about 3 % behind). The 7-west variant the
-  margin charges does not exist on the Galaxy's dies; a per-platform variant set would be planning by platform (the
-  Galaxy's column model is known harvest-free); open, not release-blocking (0.909 of tt).
+- **FIT2-3 (CLOSED 2026-12-18, FIT4): the harvest margin on the Galaxy is right, not an over-price.** About half the
+  Galaxy's chips have 7 west columns (masks 0x37ff / 0x1fff / 0x3fdf / 0x3ffd / ...: 13-15 of 32 in 290747 / 291392; every
+  chip of bh-glx-110-a08u20 is 0x1fff), so the margin's 7-west variant is a real Galaxy die. Exabox 292059
+  (bh-glx-110-a09u20, cmp4r ABBA, sub86o_m32 prep pcn 2 ibw 8 1 x 2, sustained us): 7-west chip 2 near tt 13.312, blind tt
+  17.118, blind amm 17.495 (blind 29-31 % slower, as QB2's 7-west d0, 289930); 6-west chip 0 near tt 13.093, blind tt
+  12.830, blind amm 12.675 (blind 2-3 % faster, as chip 6 in 290747). Harvest-free planning picks near (0.92 of tt).
+
 - **FIT2-4 (2026-12-17, §2.48 FIT2 piece 10): Galaxy tra_m32 prep, the 1D in1 wait / fill over-price of pcn 1 ibw 16.**
   FIT4 (2026-12-18, §2.48 FIT4 piece 1): the compute chain's transpose pass is found (landed in 2D, held in 1D); PLN3's
   1D_KGRID picks pcn 1 on the Galaxy. Open: pcn 1's late readers (in1 landing per reader 0.8-4.5 k cycles a block at 8
@@ -15685,7 +15688,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   |---|---|---|
   | ws_p512 in place / prep (QB2 -0.41 -> -0.43, -0.12 -> -0.14; Galaxy -0.37 -> -0.39, -0.14 -> -0.17) | the L1-sharded output's write links (2D_OWL1; with OWL1 + CAL2 the pair orders either way) | R2D5 (OWL1) |
   | bs_cm / bs_rm m1024 (QB2 -0.06 .. -0.19 -> -0.09 .. -0.21; Galaxy tr 3/7 -0.03 .. -0.07 -> -0.05 .. -0.08), bs_* m256 (-0.06 .. -0.15, -0.01 more) | the sharded input's transient and the 2D read starvation (R2D-1, il_starve) | R2D5 |
-  | tra_m128_k4096 in place (Galaxy -0.02 -> -0.08, QB2 -0.01 -> -0.06) and prep (-0.03 more) | transpose_a's pass, C_TR_TILE / C_TR_BLK [A], unstamped on a pack-bound shape; with FIT4 piece 1 the pass overlaps the in1 wait | FIT4 |
+  | tra_m128_k4096 in place (Galaxy -0.02 -> -0.08, QB2 -0.01 -> -0.06) and prep (-0.03 more) | open, not the transpose pass: its constants match the unpack thread's C_TR0 zones (291308 tra_m32: 0.53-0.67 k for 8 tiles vs 592 priced, 0.91-1.07 k for 16 vs 1064); next: zones of the 2D in-place cell | FIT4 |
   | the m1024 / p512-p4k 2D cells (dt_dn / dt_up, notra, wl1, bias, trb, g31, l8, l70, q27, ttt8: -0.5 .. -2 % more, about the removed block work) | (a) the hidden block work's power (the clock: BLKMAX gives QB2 dt_dn 0.922 / 0.913 GHz vs 0.931 / 0.876 measured; CAL2's blk:<ibw> probe 27ca4754f77); (b) the fills: the slowest in1 reader's block 0 (R: 10.5 k vs 7.07 k priced) | (a) CAL2; (b) FIT4 (FIT2-2) |
   | 1D cells with 1D_BLKMAX (il_q27_inproj m128, wl1ws_m32, sub84_m32, tra_m32, notra_m128, trb_m32, t5120_m128: 0.3-3 % more under) | the strip / il door rates and late readers (PLN3-1, PLN-4) and the il tail (FIT-2) | PLN3 (PLN3-1); FIT4 (FIT-2) |
 
