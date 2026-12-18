@@ -1121,7 +1121,7 @@ class TestOnceAndFlags(unittest.TestCase):
         (f.d / "hung.tsv").unlink(missing_ok=True)
         with mock.patch.object(captures, "PCI", f.pci), mock.patch.object(captures, "log") as log, mock.patch.object(
             captures.os, "geteuid", lambda: 0 if root else 1000
-        ), mock.patch.object(captures, "HANG_CONFIRM_S", 0), mock.patch.object(common, "sudo_rules", lambda: rules):
+        ), mock.patch.object(captures, "HANG_CONFIRM_S", 0), mock.patch.object(sudo, "sudo_rules", lambda: rules):
             self.warned = captures._guard({"stage": {"chips": ["0000:03:00.0"]}}, f.d, "mix", _args(**kw))
         return " ".join(c.args[0] for c in log.call_args_list)
 
@@ -1222,7 +1222,7 @@ class TestOnceAndFlags(unittest.TestCase):
         f.run("stage-start")
         with mock.patch.object(captures.os, "geteuid", lambda: 1000), mock.patch.object(
             captures, "log"
-        ), mock.patch.object(common, "sudo_rules", lambda: ()):
+        ), mock.patch.object(sudo, "sudo_rules", lambda: ()):
             lines = f.run("after", "mix", "pass")
         self.assertEqual(len([ln for ln in lines if ln.startswith("WARN hang guard skipped for 0000:03:00.0")]), 1)
 
