@@ -42,7 +42,9 @@ def qchunk(rows):  # tt/prefill.py _sdpa_prog
 
 
 cases = [tuple(int(v) for v in c.split("@")) for c in CASES]
-maxlen = max(r + s for r, s in cases)
+# fixed cache size, so every CASES subset sees the same K/V (the default list needs 34816)
+maxlen = int(os.environ.get("MAXLEN", "34816"))
+assert all(r + s <= maxlen for r, s in cases)
 nb = -(-maxlen // BS) + 8
 g = torch.Generator().manual_seed(1234)
 perm = torch.randperm(nb, generator=g)  # logical block i lives in physical block perm[i]

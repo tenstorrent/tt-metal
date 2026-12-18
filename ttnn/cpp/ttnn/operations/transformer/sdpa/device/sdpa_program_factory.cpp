@@ -265,6 +265,16 @@ bool chunked_kv_chains_all_q() {
     const char* v = sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS_ALLQ");
     return v == nullptr || std::string_view(v) != "0";
 }
+// TTNN_SDPA_CHUNKED_KV_CHAINS_MODE=2 / 3: forward in the reader / the writer at every Q chunk size up to 4 tiles
+// (unset: the unchunked rule, reader up to 2 Q tiles, writer at 4).
+uint32_t chunked_kv_chains_mode(uint32_t mode) {
+    const char* v = sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS_MODE");
+    if (mode < 2 || v == nullptr) {
+        return mode;
+    }
+    const std::string_view m(v);
+    return m == "2" ? 2u : m == "3" ? 3u : mode;
+}
 
 uint32_t kv_chain_mode_for(
     bool is_causal,
@@ -1469,7 +1479,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     // 0: no K/V chains, 1: the non causal lock step chain, 2 and 3: causal prefix chains (see build_causal_chains).
     const bool block_float_kv =
         input_tensor_k.dtype() == DataType::BFLOAT8_B || input_tensor_k.dtype() == DataType::BFLOAT4_B;
-    const uint32_t kv_chain_mode = kv_chain_mode_for(
+    const uint32_t kv_chain_mode_default = kv_chain_mode_for(
         use_causal_kernel,
         device->arch() == tt::ARCH::BLACKHOLE,
         causal_chains_pay(num_cores, DHt, input_tensor_k.dtype() == DataType::BFLOAT16, fp32_dest_acc_en),
@@ -1482,6 +1492,8 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         Sk_chunk_t,
         Skt,
         chunked_kv_chains && is_chunked_legacy ? chunked_q_chunk_offset : 0u);
+    const uint32_t kv_chain_mode =
+        chunked_kv_chains ? chunked_kv_chains_mode(kv_chain_mode_default) : kv_chain_mode_default;
     const bool kv_chains_possible = kv_chain_mode != 0;
     const bool remainder_on_last_cores = remainder_goes_to_last_cores(
         use_causal_kernel,
