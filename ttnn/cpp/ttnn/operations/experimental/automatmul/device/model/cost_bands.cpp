@@ -336,7 +336,15 @@ std::map<uint32_t, uint32_t> door_vcs(const WeightLayout& w, const std::vector<s
 std::string dtype_name(const WeightLayout& w) {
     // NAT-4: a float32 weight (4096 B tiles) unpacks to tf32 in SrcA like bf16: the bf16 math tables (fidelity phases);
     // its bytes are priced through w.tb
-    return w.tb >= 2048 ? "bf16" : (w.tb == 576 ? "bf4" : "bf8");
+    // NAT16 (DESIGN.md 2.76): by the weight's dtype, not its tile bytes: a 32x16 bf8 tile is 576 B, a 32x32 bf4 tile's
+    // bytes, and a 32x16 bf4 tile 288 B (named bf8 by bytes): every dtype-keyed table (clock contour, DUTY_K, the 1x1
+    // table) read the other format for 32x16 weights. 32x32 tiles map as before (576 B only for bf4)
+    if (w.tw == 32) {
+        return w.tb >= 2048 ? "bf16" : (w.tb == 576 ? "bf4" : "bf8");
+    }
+    return (w.wdtype == WeightDtype::BF16 || w.wdtype == WeightDtype::FP32) ? "bf16"
+           : w.wdtype == WeightDtype::BF4                                  ? "bf4"
+                                                                           : "bf8";
 }
 
 std::string fid_name(Fidelity f) {

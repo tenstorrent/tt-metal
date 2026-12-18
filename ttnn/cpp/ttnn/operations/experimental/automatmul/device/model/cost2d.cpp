@@ -227,7 +227,16 @@ int phases(const std::string& fid) {
 // 219387; bf16 HiFi4 7980), linear between; DESIGN §2.4 Cost model. Beyond 48 tiles the last measured segment
 // extended (210 per tile), as the clock contour's end segments: an assumption until a point above 48 is measured. PRV
 // (DESIGN §2.42): was 148 per tile beyond 32, an extrapolation the 48-tile point refutes (7093 vs 8086 measured).
-double reload_cycles(int64_t tiles, bool dst16) {
+// NAT16 (DESIGN.md 2.76): tw, the partials tile's width. The reload is UnpackToDest of the partials' bytes: ISR-7
+// measured a bf16 32x32 partials tile (2 KB) RELOAD_D16_SAVE cycles faster than an fp32 one (4 KB), the per-byte part
+// of the measured fp32 points. A 32x16 partials tile (fp32: 2 KB, bf16: 1 KB) saves that rate on its missing bytes:
+// RELOAD_D16_SAVE x (4096 - its bytes) / 2048 per tile (QB2 294088: M 4096 K 4096 N 2048 bf8 HiFi2 13 x 12 1 x 4, 156
+// tiles of 2 KB, priced 638.9 us with the 4 KB reload vs 627.1 measured; 623.8 with it)
+double reload_cycles(int64_t tiles, bool dst16, int64_t tw) {
+    const int64_t pb = (dst16 ? 2048 : 4096) * tw / 32;  // the partials tile's bytes
+    if (tw != 32) {
+        return std::max(0.0, reload_cycles(tiles, false) - C::RELOAD_D16_SAVE * double(4096 - pb) / 2048.0 * double(tiles));
+    }
     if (dst16) {  // ISR-7 (_cost2d RELOAD_D16_SAVE): bf16 partials reload 113 cycles per tile faster [M] exabox 257781
         return std::max(0.0, reload_cycles(tiles, false) - C::RELOAD_D16_SAVE * double(tiles));
     }
@@ -385,12 +394,25 @@ double blk_compute_cycles(const std::string& dtype, int64_t pairs, double cyc, i
 // (register: the normalisation, [D]). Other shapes: mm_pair_cycles.
 double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
                    int64_t kdepth, bool mmb, int64_t tw) {
-    if (mmb) {  // NWT R2: the 1x1 table below was measured on the row loop's binaries; matmul_block is priced as such
-        return mm_pair_cycles(sh, sw, fid, w_tb, kdepth, true, tw);  // (NAT8: tw 16 is always matmul_block)
-    }
     static const std::map<std::pair<std::string, std::string>, double> m1x1{
         {{"bf8", "LoFi"}, 10.69}, {{"bf4", "LoFi"}, 6.26},   {{"bf8", "HiFi2"}, 3.46},
         {{"bf16", "HiFi2"}, 3.32}, {{"bf16", "HiFi4"}, 3.14}, {{"bf8", "HiFi4"}, 3.27}};
+    if (mmb) {  // NWT R2: the 1x1 table below was measured on the row loop's binaries; matmul_block is priced as such
+        const double mm = mm_pair_cycles(sh, sw, fid, w_tb, kdepth, true, tw);  // (NAT8: tw 16 is always matmul_block)
+        if (tw != 32 && sh * sw == 1) {
+            // NAT16 (DESIGN.md 2.76): a one-tile subblock's measured excess over its pair formula (the table: the row
+            // loop's in-place 1x1, MEAS_cp s2 MB-1a, against mm_pair_cycles(1, 1) of the same loop) on the 32x16
+            // matmul_block too: its one pair per call re-unpacks both tiles and runs one MOP per pair, as the row
+            // loop's 1x1. Device check (QB2 293403 / 293725 / 294088, 1D M 512 K = N 4096 bf8 HiFi2, forced
+            // subblocks): 1 x 1 208.1-210.0 us vs 1 x 3 192.7-194.7, +3.05 cycles per pair, priced +0.33 before
+            if (auto it = m1x1.find({dtype, fid}); it != m1x1.end()) {
+                const double row11 = mm_pair_cycles(1, 4, fid, w_tb, kdepth) + c_blk(4, 0) / double(32 * kdepth) +
+                                     it->second - c_blk(1, 0) / double(32 * kdepth);
+                return std::max(mm, mm + row11 - mm_pair_cycles(1, 1, fid, w_tb, kdepth));
+            }
+        }
+        return mm;
+    }
     if (sh * sw == 1) {  // P7: the table looked up only for 1x1 subblocks, the last (dtype, fid) kept per thread
         thread_local std::string last_dt, last_fid;
         thread_local const double* last = nullptr;
@@ -1862,7 +1884,7 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
                 (cfg.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0);  // NAT-4: transpose_a
     p.tra_cyc = cfg.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0;
     b.nsub = n_subblocks(cfg);
-    b.rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, cfg.dst16) : 0.0;
+    b.rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, cfg.dst16, cfg.tw) : 0.0;
     b.nbt = nob * nb;
     b.tiles = double(sh * sw);
     b.osc = cfg.osc();
@@ -4030,7 +4052,7 @@ struct LbGrid {
         s.blk_cyc = blk_compute_cycles(dtype, pcm * pcn * ibw, s.cyc, sh, sw, *fid, w_tb, ibw, g.dst16, g.mmb,
                                        c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0), blkmax_enabled(), g.tw) +
                     (g.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0);  // NAT-4: transpose_a
-        s.rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, g.dst16) : 0.0;
+        s.rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, g.dst16, g.tw) : 0.0;
         const int64_t nsub = n_subblocks(c);
         // NAT: the bias passes of the last block. PRV-2 (DESIGN §2.42): as the estimate's writer tail (simple_span's
         // avail: subblock j's pass runs once it is packed, so the passes overlap the last block's compute), the last
@@ -4566,7 +4588,7 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const 
     const double nocw = blkmax_enabled() ? 0.0 : (cores > 1 ? C::C_NOCW : 0.0);  // (FIT4: may hide in the unpack's slack)
     const double fbm = blkmax_enabled() ? 0.0 : cblk_fb_min();
     const double tra = kw.tra ? tra_pass_cycles(double(pcm)) : 0.0;
-    const double rl = nb_lo >= 2 ? reload_cycles(pcm * pcn, dst16) : 0.0;
+    const double rl = nb_lo >= 2 ? reload_cycles(pcm * pcn, dst16, kw.tw) : 0.0;
     b.comp = double(nob) * (double(Kt * pcm * pcn) * cyc + double(nb_lo) * (fbm + nocw + tra) + rl);
     b.blk = double(pcm * pcn) * cyc + fbm + nocw + tra;
     b.atb = double(kw.atb);
