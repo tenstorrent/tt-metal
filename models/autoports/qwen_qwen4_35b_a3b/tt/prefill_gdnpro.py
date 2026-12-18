@@ -105,6 +105,7 @@ class PrefillGdnPro:
             if dt == FP32:
                 modes[ids[n]] = ttnn.UnpackToDestMode.UnpackToDestFp32
         ccfg.unpack_to_dest_mode = modes
+        ccfg.dst_full_sync_en = True  # gate units use 5 fp32 DEST tiles (half sync holds 4)
         ukd = UnifiedKernelDescriptor(
             kernel_source=KSRC,
             core_ranges=crs,

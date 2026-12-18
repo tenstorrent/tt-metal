@@ -42,3 +42,16 @@ noted below. Per-layer op counts are at T=128 (snapshot 40 profile, `prof128_b.j
   concat, embedding): ~10 ops per GDN/PLE layer. They could become one state program (planned with the GDN prologue).
 - PLE gate chain (per stream: slice, 3 norms, multiply, sum, sqrt, clamp, abs, sign, sigmoid): ~50 ops, once per
   model (layer 1).
+
+## Fused HC mix (QWEN4_PF_HC, tt/prefill_hc.py): floor and expected gain (written before the gate runs)
+Per mix at Tp rows, one chip (replicated HC): the norm program reads h (Tp x 8192 fp32) and, fused with the previous
+combine, y (Tp x 2048 fp32) and writes h' and xn; the Wd' matmul and the prod program each read xn. Then prod writes
+`mixed` (Tp x 2048 bf16). Bytes per mix ~ Tp x (32 + 8 + 32 + 2*s + 2*2*s + 4) KiB/32, with s = 2 (bf16 xn) or
+4 (XN32):
+- Tp = 4096: ~500 MiB (bf16 xn) / ~690 MiB (fp32 xn) -> 1.0 / 1.4 ms per mix at 512 GB/s; x 81 mixes = 83 / 113 ms.
+  The FPU part (Wd', Wu: tools/roofline.py) is 14.5 ms in all, so the HC mix is DRAM-bound and its floor is the
+  DRAM time.
+- Tp = 128: ~16 / 22 MiB per mix (0.03 / 0.04 ms); the time is op count: 4 programs per mix instead of ~24 ttnn ops.
+Measured: the default ttnn chain is 573 ms at 4096 (synchronized). The fused path measured 280 ms on snapshot 18
+(pf_time_hc.json).
+Expected gain: ~290 ms at 4096 (1.50 -> ~1.2 s); at 128, ~81 x 20 ops x 22 us = ~35 ms (166 -> ~130 ms).
