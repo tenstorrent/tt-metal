@@ -1,4 +1,4 @@
-STATUS: current item: prefill compile fix verification (prefill_len2) + served B=16 (served_b16) | started 2026-12-18T19:00Z | next: short evals (gpqa10, swe-short) on a verified commit, then long evals at B=16 | decode DRAM util (b1, 32K): 0.652 (6.023 ms/step, fused MQA, decode_loc); served 128/128: 152 tok/s, TTFT 100 ms
+STATUS: current item: prefill compile fix verification (prefill_len2) + served B=16 (served_b16) | started 2026-12-18T19:00Z | next: short evals (gpqa10, swe-short) on a verified commit, then long evals at B=16 | decode DRAM util (b1, 32K): 0.674 (5.826 ms/step, decode_combo at 9edcbb3) 
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -215,6 +215,10 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 20:0xZ decode_combo (9edcbb3, local landings + GDP two waves): PASS, both default in 336feac. B=1 32K fused MQA
+  5.826 ms/step (6.034 off), KL mean 1.9e-4, top-1 4/4; B=16 20.946 ms (21.079 off), accuracy identical to
+  decode_w12; largest program landing 334 KB (was 526). 336feac gets its own short whole step (B=1, B=16, inactive)
+  before it becomes the serving snapshot.
 - 19:5xZ decode_w12 (9edcbb3, defaults, JOB_WORDS 12): PASS. B=1 32K fused MQA 6.034 ms/step, KL mean 1.9e-4 max
   5.7e-4, top-1 4/4. B=16 (interim MQA): all-rows KL mean 7.0e-4, max 6.3e-3, top-1 61/64. Inactive-row cases (B=1
   all inactive; B=16 all inactive, then odd rows inactive, then resume): no hang, KL mean 9.0e-4, top-1 24/24.
