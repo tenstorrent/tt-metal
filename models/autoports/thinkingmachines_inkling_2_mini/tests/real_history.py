@@ -71,17 +71,10 @@ def measure(profile, plan, tokens, pos, table):
     return expected
 
 
-def suffix(plan, start, elapsed, result, decoder):
+def suffix(plan, start, elapsed, result, decoder, records):
     """Replay at a page boundary for route recording, outside the timed interval."""
-    mesh = plan.net.mesh
     n = plan.valid
     assert n == CHUNK and start == plan.start and start % BLOCK == 0
-    records = [
-        ttnn.allocate_tensor_on_device(
-            ttnn.Shape([n // 32, 32, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
-        )
-        for _ in VISITS
-    ]
     logits = plan.run(exact=True, records=records)
     torch.testing.assert_close(plan.net.tail.to_host(logits), result, rtol=0, atol=0)
     # One 32-bit tile per 32 tokens. Restore face order for the
@@ -157,6 +150,12 @@ def run(mesh, options):
     }
     seq = Sequence(net, cache, CONTEXT, variant(16), hybrid=True, widths=(128, 2048))
     out = net.tail.allocate(1, LOCAL)
+    records = [
+        ttnn.allocate_tensor_on_device(
+            ttnn.Shape([CHUNK // 32, 32, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+        for _ in VISITS
+    ]
 
     def prompt(start, n):
         # Longest prefill explicitly cycles the fixed text stream.
@@ -169,7 +168,7 @@ def run(mesh, options):
         assert torch.isfinite(result).all()
         print("prefix", start, start + n, elapsed, flush=True)
         if start in (4096, 32768, CONTEXT - CHUNK):
-            suffix(seq.prompts[n], start, elapsed, result, plans[1][0])
+            suffix(seq.prompts[n], start, elapsed, result, plans[1][0], records)
         return elapsed
 
     def point(n, duration):
@@ -195,6 +194,9 @@ def run(mesh, options):
                 p.update(text[:b], torch.zeros(b, dtype=torch.int32), fork(0)[:b])
                 p.eager()
         seq.warm(POOL)
+        # Recording routes adds a separate MoE program-cache entry.
+        # Materialize that allocation before capturing any replay.
+        seq.prompts[CHUNK].run(exact=True, records=records)
         net.tail.project(seq.prompts[128].final, 1, out=out, last_indices=[127])
         ttnn.synchronize_device(mesh)
         for pair in plans.values():

@@ -1,4 +1,4 @@
-Current item: measure Blackhole matmul error on identical BF16 operands | started 2026-12-18 19:44:28 UTC | next: identify dominant error after paired FP32 history and verify HTTP teacher replay | latest B1 32768 DRAM utilization: 43.49% at 0e88ac4ee6e two-term KV
+Current item: warm all instrumentation before trace capture | started 2026-12-18 19:46:09 UTC | next: retime real suffixes, inspect matrix arithmetic and run recorded SWE turns | latest B1 32768 DRAM utilization: 43.49% at 0e88ac4ee6e two-term KV
 
 # Inkling 2 Mini on QB2
 
@@ -1328,3 +1328,7 @@ At 6a4f0cc23a3 (0.0124 device h), multicast was exact in 40/40 cases. At visit 1
 ### Matrix rounding sensitivity
 
 The first QKV projection probe found relative error 0.000158–0.000221 even when the FP32 reference multiplied the exact same BF16 operands. This is about 60 times the input error from two-term rounding. Estimate 0.09 h to isolate. Probe one active product, sparse and dense K reductions, and the real layer with the same sum in several orders, complementary partial sums and reduced input mantissas. Compare total error and the gain component. Splitting K across two independent accumulators costs one extra FP32 tile addition and at least one extra pack on a full tile. Retain a more expensive reduction only if it materially reduces error under actual activations.
+
+### Suffix instrumentation warmup
+
+At 6a4f0cc23a3 the unpaired graph with row distribution, streamed SFPU gates at ≥4 rows, wide cast and shift and the corrected expert optimizations reached B1/B16 10.8938 / 43.7205 ms at 128 and 11.3224 / 48.0267 ms at 4096. The first 2048-token suffix after 4096 took 1.2725 s with 4711 visit-expert pairs. Last-token logits exactly matched the ordinary trace. DRAM 38.81 ms and FPU 34.72 ms, 3.05% utilization of the larger bound. On the next step the allocation checker caught a new persistent GenericOp program-cache buffer, number 3868, created by the extra route recorder. The run ended cleanly on exception after 0.019 h. Preallocate the records and run the instrumented shape once before capturing any trace. Keep tracking enabled. Estimate 0.025 h and 0.03 device h.
