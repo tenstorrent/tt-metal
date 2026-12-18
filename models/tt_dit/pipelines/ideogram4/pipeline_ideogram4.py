@@ -427,9 +427,13 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         up to it run untraced with a single set of programs and buffers, and the VAE decode uses
         FLUX.2's size-independent decoder of the same autoencoder. If None, programs and buffers are
         created per size."""
-        if run_warmup and config.resolutions:
+        if run_warmup and config.resolutions and max_tokens is None:
             # Before loading the weights, so a server with too small a trace region fails fast.
             _check_trace_region(device, device.shape, config.resolutions)
+        if run_warmup and max_tokens is not None and (config.width // 16) * (config.height // 16) > max_tokens:
+            # The warm-up runs at the configured size; fail before loading the weights.
+            msg = f"the warm-up size {config.width}x{config.height} has more image tokens than max_tokens={max_tokens}"
+            raise ValueError(msg)
         self._config = config
         dit_pc = config.dit_parallel_config
         # Single full-mesh submesh (cfg-parallel factor 1): both the conditional and
@@ -594,7 +598,10 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         del vae_sd
         _gc.collect()
 
-        if run_warmup and config.resolutions:
+        if run_warmup and max_tokens is not None:
+            # One request at the configured size warms up all sizes up to max_tokens.
+            self.warmup(sizes=[(config.width, config.height)])
+        elif run_warmup and config.resolutions:
             self.warmup(sizes=config.resolutions)
 
     def _size_free_decode_stage(self, vae_sd: dict[str, torch.Tensor]) -> Ideogram4SizeFreeDecodeStage:
@@ -1055,11 +1062,12 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         for w, h in sizes:
             self._check_size(w, h)
         if self._max_tokens is not None:
-            # With max_tokens there are no traces or per-size buffers: one untraced request builds every
-            # program and buffer that a request of any size up to max_tokens uses.
-            for w, h in sizes:
-                _dq_log.info(f"Ideogram4 warmup: untraced run at {w}x{h} with max_tokens={self._max_tokens}")
-                self(prompts=["warmup"], traced=False, width=w, height=h)
+            # With max_tokens there are no traces or per-size buffers. One untraced request at any size
+            # builds all programs and buffers that requests of any size up to max_tokens use, except
+            # the VAE's SDPA past one Q chunk per core, which _size_free_decode_stage warms.
+            w, h = sizes[0]
+            _dq_log.info(f"Ideogram4 warmup: one untraced request at {w}x{h} with max_tokens={self._max_tokens}")
+            self(prompts=["warmup"], traced=False, width=w, height=h)
             return
         # Every warmed size's trace is re-captured, not only the new ones.
         _check_trace_region(self.mesh_device, self.mesh_device.shape, [*self._sizes, *sizes])
