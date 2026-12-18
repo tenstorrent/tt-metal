@@ -14,7 +14,7 @@
 void kernel_main() {
     constexpr uint32_t m = get_compile_time_arg_val(0);
     constexpr bool down = get_compile_time_arg_val(1);
-    constexpr uint32_t chunk = 12 / m, output = down ? 16 : 52;
+    constexpr uint32_t chunk = get_compile_time_arg_val(3), output = down ? 16 : 52;
     constexpr uint32_t rows = get_compile_time_arg_val(2);
     compute_kernel_hw_startup<SrcOrder::Reverse>(2, 1, output);
     matmul_block_init<true>(2, 1, 0, 1, m, chunk);
@@ -26,11 +26,16 @@ void kernel_main() {
         cb_reserve_back(output, m * 3);
         tile_regs_acquire();
         for (uint32_t k = 0; k < 96; k += chunk) {
-            cb_wait_front(2, m * chunk);
+#ifdef NEMO_DENSE_DUAL
+            const uint32_t input = 2 + ((k / chunk) & 1);
+#else
+            constexpr uint32_t input = 2;
+#endif
+            cb_wait_front(input, m * chunk);
             for (uint32_t c = 0; c < 3; ++c) {
-                matmul_block_k<true>(2, 1, 0, c * 96 + k, m * c, 0, 1, m, chunk, chunk, 1);
+                matmul_block_k<true>(input, 1, 0, c * 96 + k, m * c, 0, 1, m, chunk, chunk, 1);
             }
-            cb_pop_front(2, m * chunk);
+            cb_pop_front(input, m * chunk);
         }
         if constexpr (!down) {
             for (uint32_t i = 0; i < 3 * m; ++i) {

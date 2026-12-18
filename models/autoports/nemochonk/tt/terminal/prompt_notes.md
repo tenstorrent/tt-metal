@@ -174,3 +174,28 @@ connection remains opt-in through `tt.terminal.check_prompt --part
 embedding --links 2 --rows 128 512 1024 2048 4096`. This compares
 against the single connection using identical timed token IDs and
 checks all output elements and padding for both executions.
+
+## Alternating activation prefetch at 13:24 UTC
+
+Estimate 0.14 agent h. At 4096 rows, recent 32K runs measured
+128.5 ms over four layers and eight launches each. With 32 up workers
+and 32 down workers active concurrently the HiFi4 floor is 55.9 ms.
+A synchronized burst to one tile group requests 196,608 bytes from a
+single helper. At 32 bytes per cycle and 1.35 GHz this costs 4.55 µs
+compared with 1.71 µs for 12 K tiles x 3 output columns. A worker
+resumes its second data-movement processor after the single weight
+load to read alternating K groups through the second NoC. Split the
+existing 24 tile activation CB into two 12 tile CBs. No change to
+weight format, tile accumulation order, destinations or persistent
+storage. Estimate a 16–28 ms saving if the bursts really are limiting
+throughput and the warmup and tail costs stay small.
+
+At 13:26 UTC the prototype took 0.05 agent h. Modes 1–4 retain a
+single activation reader. Modes 5 and 6 split alternating 12-tile
+activation groups across the data-movement processors for M1 and M2.
+Modes 7 and 8 use 6-tile groups and double-buffer both streams.
+The C++ CPU mock of the fetch helper verified exact page and K order
+at all 32 worker indices, both projections, every physical panel
+through 4096 rows, all four M/K settings and both stream counts.
+The device check compares normalized inputs, updates and residuals
+on all ranks against the ordered control before timing replay.

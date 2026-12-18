@@ -206,9 +206,13 @@ def bind_blocked(dense, exchange, res, out, rows, offset, x, update, partial, re
 def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
     """Pipeline three consecutive columns on each of two disjoint grids."""
     mesh = dense.mesh_device
-    assert 1 <= m <= 4 and rows >= 64 and rows % 64 == 0
-    groups = 1 if m <= 2 else 2
+    assert 1 <= m <= 8 and rows >= 64 and rows % 64 == 0
+    dual = m >= 5
+    groups = 2 if m in (3, 4) else 1
+    tiles = 6 if m in (7, 8) else 12
     m = 1 + (m - 1) % 2
+    chunk = tiles // m
+    variant = [("NEMO_DENSE_DUAL", "1")] if dual else []
     assert dense.readers in (3, 4)
     used = {(0, 1), (0, 2)}
     shape = mesh.compute_with_storage_grid_size()
@@ -247,13 +251,12 @@ def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
             group, local = divmod(column, decode_cols)
             offsets.append(((2 * group + phase) * decode_cols + local) * 96 * 2048)
         which = worker % groups
-        rt[which][c.x][c.y] = [dense.weights.buffer_address(), bank, vc, *offsets]
-        wt[phase][which][c.x][c.y] = [
-            partial.buffer_address(),
-            4 * bank + worker,
-            *sources[phase],
-            *sync(c, "down" if phase else "up"),
-        ]
+        wait = sync(c, "down" if phase else "up")
+        read = [dense.weights.buffer_address(), bank, vc, *offsets]
+        if dual:
+            read.extend([phase, 4 * bank + worker, *sources[phase], *wait[:2]])
+        rt[which][c.x][c.y] = read
+        wt[phase][which][c.x][c.y] = [partial.buffer_address(), 4 * bank + worker, *sources[phase], *wait]
     kernels = []
     noc = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1)
     dm = ttnn.DataMovementConfigDescriptor
@@ -269,17 +272,19 @@ def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
                 kernel_source=str(HERE / "prompt_dense_pipeline_read.cpp"),
                 core_ranges=grid,
                 runtime_args=rt[which],
+                compile_time_args=[m, chunk, rows] if dual else [],
+                defines=variant + [("NEMO_GDP_PANELS", "1")] if dual else [],
                 config=config,
             )
         )
     for phase, cores in enumerate((up, down)):
-        defs = [("NEMO_GDP_PANELS", "1")]
+        defs = [*variant, ("NEMO_GDP_PANELS", "1")]
         if long:
             defs.append(("NEMO_GDP_STREAM", "1"))
             if phase:
                 # Only the down stage uses peer counter 7.
                 defs.append(("NEMO_HELPER_DOWN", "1"))
-        args = [m, phase, rows]
+        args = [m, phase, rows, chunk]
         grid = core_set(cores)
         for which in range(groups):
             config = (
@@ -302,6 +307,7 @@ def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
                 kernel_source=str(HERE / "prompt_dense_pipeline.cpp"),
                 core_ranges=grid,
                 compile_time_args=args,
+                defines=variant,
                 runtime_args=[],
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -311,5 +317,8 @@ def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
                 ),
             )
         )
-    cbs = [cb(layout.cores, [1], 288, BF16), cb(layout.cores, [2], 24, BF16), cb(core_set(down), [16], 6, BF16)]
+    cbs = [cb(layout.cores, [1], 288, BF16), cb(layout.cores, [2], 12 if dual else 24, BF16)]
+    if dual:
+        cbs.append(cb(layout.cores, [3], 12, BF16))
+    cbs.append(cb(core_set(down), [16], 6, BF16))
     return edge.bind([(kernels, cbs, [], [dense.weights])], [])
