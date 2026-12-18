@@ -12360,8 +12360,11 @@ censored f, or bandwidth-starved (u < 0.97, or f above the stock point: the read
   (258194). Not forced (no fitted term); open, §4 CAL2-4.
 - Case 2, ws_p512 in place vs prep: the in-place gap is the L1-sharded output's write links (§2.45 PRVB2 zones; the
   2D_OWL1 term, held by R2D2 / R2D3 §2.56 / §2.57 R2D3), not the in-place read: with `2D_OWL1=1` and CAL2's terms the
-  pair comes out ordered (in place 52.36 us at 0.838 GHz vs prepared 45.49 at 0.800; device 52.4 at 1.00 vs 50.0 at
-  0.817), without it both price 45.07 at the floor. CAL2 does not land OWL1 (R2D3's item).
+  pair comes out ordered (in place 52.87 us at 0.829 GHz vs prepared 45.49 at 0.800; device 52.4 at 1.00 vs 50.0 at
+  0.817), without it both price 45.07 at the floor. With FIT4's 2D_BLKMAX variant (fit4/var/e_bmax.py: the per-block
+  fixed work hidden in the unpack slack) the same: OWL1 on 52.35 at 0.823 vs 44.58 at 0.800 (ordered), off 43.92 both
+  (tie). CAL2 does not land OWL1 (R2D3's item); the joint landing (OWL1, BLKMAX, R2D5's il_starve) re-checks this pair.
+  R2D5's pair (case 5) with BLKMAX: 0.922 vs 0.913 GHz (device 0.931 vs 0.876): BLKMAX does not price the gap either.
 - Case 3, tra_m32: unchanged (13.82 vs 13.75, the 1D cycle price, FIT4's FIT2-4); recheck when FIT4 lands.
 - Case 5 (R2D5, added 2026-12-18): QB2 dt_dn_bf16_bf8_m1024 3/7 ibw 16 vs 8: the cycle order is right (112.9 vs
   114.3 us) but the clock gap is not priced (0.928 vs 0.923 GHz; device 0.931 vs 0.876): not a CAL2 term, §4 CAL2-5.
