@@ -71,12 +71,6 @@ UNPACK_TO_DEST_REMAINDER_RUNS = {
     DestSync.Half: [(1, 3, 2), (1, 4, 3)],
     DestSync.Full: [(1, 5, 4), (1, 6, 4), (1, 7, 4), (1, 7, 5), (1, 8, 3), (2, 3, 2)],
 }
-# Perf subset (Float32 only): single-row runs of the above, plus a Full-sync row of two full runs (8 tiles, block 4) as
-# the control that has no shorter last run.
-PERF_UNPACK_TO_DEST_REMAINDER_RUNS = {
-    DestSync.Half: [(1, 3, 2), (1, 4, 3)],
-    DestSync.Full: [(1, 5, 4), (1, 6, 4), (1, 7, 4), (1, 8, 4)],
-}
 
 
 def generate_unpack_tilize_combinations(
@@ -196,19 +190,16 @@ def generate_unpack_tilize_combinations(
                                         )
                                     )
 
-    # Unpack-to-dest rows that end with a shorter run (Float32 for perf, every 32-bit format otherwise). They are listed
-    # per sync mode, so perf also gets Full-sync rows here.
-    remainder_runs = (
-        PERF_UNPACK_TO_DEST_REMAINDER_RUNS if is_perf else UNPACK_TO_DEST_REMAINDER_RUNS
-    )
+    # Unpack-to-dest rows that end with a shorter run (Float32 for perf, every 32-bit format otherwise), for the sync
+    # modes of the sweep, so perf gets the Half rows only.
     tile_dims = (32, 32)
     tile_shape = construct_tile_shape(tile_dims)
     for fmt in formats_list:
         in_fmt = fmt.input_format
         if not in_fmt.is_32_bit() or (is_perf and in_fmt != DataFormat.Float32):
             continue
-        for dest_sync, runs in remainder_runs.items():
-            for rows, cols, block in runs:
+        for dest_sync in dest_sync_modes:
+            for rows, cols, block in UNPACK_TO_DEST_REMAINDER_RUNS[dest_sync]:
                 combinations.append(
                     (
                         fmt,

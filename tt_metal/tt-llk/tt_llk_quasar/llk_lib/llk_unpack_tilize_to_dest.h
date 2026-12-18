@@ -26,6 +26,44 @@ using namespace ckernel::trisc;
  */
 
 /**
+ * @brief Instruction that unpack-tilizes one tile into DEST and steps the source and DEST Z counters by one tile.
+ *
+ * The MOP loop body and the first tiles of @ref _llk_unpack_tilize_to_dest_partial_ both use it.
+ *
+ * @param buf_desc_id: Buffer descriptor id, the fixed per-engine BFD id (ckernel_buf_desc.h)
+ */
+inline std::uint32_t _llk_unpack_tilize_to_dest_tile_instrn_(const std::uint32_t buf_desc_id)
+{
+    return TT_OP_UNPACR_TILIZE(
+        0 /*Reserved*/,
+        0 /*Cntr_Reset_mask*/,
+        1 /*Dst_Z_Cntr_inc*/,
+        1 /*Src_Z_Cntr_inc*/,
+        p_unpacr::UNP_DEST,
+        buf_desc_id,
+        0 /*SetDatValid*/);
+}
+
+/**
+ * @brief Instruction that unpack-tilizes the last tile of a run into DEST and resets the source and DEST Z counters.
+ *
+ * The MOP's last-iteration instruction and the last tile of @ref _llk_unpack_tilize_to_dest_partial_ both use it.
+ *
+ * @param buf_desc_id: Buffer descriptor id, the fixed per-engine BFD id (ckernel_buf_desc.h)
+ */
+inline std::uint32_t _llk_unpack_tilize_to_dest_last_tile_instrn_(const std::uint32_t buf_desc_id)
+{
+    return TT_OP_UNPACR_TILIZE(
+        0 /*Reserved*/,
+        1 /*Cntr_Reset_mask*/,
+        0 /*Dst_Z_Cntr_inc*/,
+        0 /*Src_Z_Cntr_inc*/,
+        p_unpacr::UNP_DEST,
+        buf_desc_id,
+        0 /*SetDatValid*/);
+}
+
+/**
  * @brief MOP for unpack-tilize into DEST: one UNPACR_TILIZE per tile, num_tiles tiles per run.
  *
  * The source Z counter steps one tile in L1 and the DEST Z counter one tile in DEST (DST_Z_STRIDE, see
@@ -42,12 +80,8 @@ inline void _llk_unpack_tilize_to_dest_mop_config_(const std::uint32_t buf_desc_
     constexpr std::uint32_t MOP_OUTER_LOOP = 1;
     const std::uint32_t MOP_INNER_LOOP     = num_tiles;
 
-    const std::uint32_t unpack_tile_instrn = TT_OP_UNPACR_TILIZE(0, 0, 1 /*dst Z inc*/, 1 /*src Z inc*/, p_unpacr::UNP_DEST, buf_desc_id, 0 /*no dvalid*/);
-    const std::uint32_t reset_cntr_instrn =
-        TT_OP_UNPACR_TILIZE(0, 1 /*Cntr_Reset_Mask*/, 0 /*dst Z inc*/, 0 /*src Z inc*/, p_unpacr::UNP_DEST, buf_desc_id, 0 /*no dvalid*/);
-
-    ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, unpack_tile_instrn);
-    temp.set_last_outer_loop_instr(reset_cntr_instrn);
+    ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, _llk_unpack_tilize_to_dest_tile_instrn_(buf_desc_id));
+    temp.set_last_outer_loop_instr(_llk_unpack_tilize_to_dest_last_tile_instrn_(buf_desc_id));
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
 
@@ -168,10 +202,10 @@ inline void _llk_unpack_tilize_to_dest_partial_(
     _llk_unpack_tilize_to_dest_set_counters_(l1_tile_idx, dst_tile_idx);
     for (std::uint32_t i = 1; i < num_tiles; i++)
     {
-        TT_UNPACR_TILIZE(0, 0, 1 /*dst Z inc*/, 1 /*src Z inc*/, p_unpacr::UNP_DEST, buf_desc_id, 0 /*no dvalid*/);
+        TT_INSN(_llk_unpack_tilize_to_dest_tile_instrn_(buf_desc_id));
     }
     // The last tile resets the counters, as the last MOP iteration does.
-    TT_UNPACR_TILIZE(0, 1 /*Cntr_Reset_Mask*/, 0 /*dst Z inc*/, 0 /*src Z inc*/, p_unpacr::UNP_DEST, buf_desc_id, 0 /*no dvalid*/);
+    TT_INSN(_llk_unpack_tilize_to_dest_last_tile_instrn_(buf_desc_id));
     // Clear the face index the run addressed through (see @ref _llk_unpack_tilize_to_dest_).
     TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_unpacr::UNP_A, 0 /*Value*/);
     TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_unpacr::UNP_A, 0 /*Value*/);

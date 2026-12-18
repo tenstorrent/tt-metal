@@ -16,6 +16,20 @@
  *************************************************************************/
 
 /**
+ * @brief Tiles one unpack-to-dest MOP run covers: the row, or the DEST section capacity if the row is longer.
+ *
+ * llk_unpack_tilize_init sizes the MOP loop with it and llk_unpack_tilize_block compares each chunk against it, so a
+ * chunk of this length takes the MOP and a shorter one is issued directly.
+ *
+ * @param row_tiles Number of tiles in a full row of the input tensor.
+ */
+inline std::uint32_t llk_unpack_tilize_to_dest_mop_tiles(const std::uint32_t row_tiles) {
+    constexpr std::uint32_t dest_section_tiles = ckernel::trisc::
+        get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>();
+    return row_tiles < dest_section_tiles ? row_tiles : dest_section_tiles;
+}
+
+/**
  * @brief Initializes the unpacker for tilize operations on Quasar.
  *
  * Configures UNP_A stride registers and programs the MOP to tilize a full row of full_ct_dim tiles from
@@ -23,6 +37,10 @@
  * dvalid per tile, so math still consumes tile by tile and the unpacker back-pressures on the SrcA banks;
  * batching only takes the per-tile issue off the unpack RISC. A row longer than the MOP loop length runs one
  * tile per MOP.
+ *
+ * With UnpackToDestEn the unpacker tilizes into DEST instead, and the MOP is sized to one chunk: full_ct_dim tiles, or
+ * the DEST section capacity if the row is longer (llk_unpack_tilize_to_dest_mop_tiles). A full chunk is one MOP run; a
+ * shorter last chunk bypasses the MOP, which stays programmed for the full chunk (see llk_unpack_tilize_block).
  *
  * The operand's table entry on Unp0 / UNPACR0 is programmed here; the DFB id is used only to
  * fetch buffer info, never as the BFD id. Re-init before re-execute whenever the operand changes.
@@ -40,12 +58,9 @@ inline void llk_unpack_tilize_init(const std::uint32_t operand, const std::uint3
             tensor_shape.total_num_faces() == NUM_FACES, "unpack-to-dest tilize supports only 32x32 tiles on Quasar");
         llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0>(operand_id);
         constexpr std::uint8_t bfd_id = ckernel::trisc::BFD_ID_UNP0;
-        // One MOP run unpacks a full chunk: the row, or a section's worth of it if the row is longer. A shorter last
-        // chunk bypasses the MOP.
-        constexpr std::uint32_t dest_section_tiles = ckernel::trisc::
-            get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>();
-        const std::uint32_t chunk_tiles = full_ct_dim < dest_section_tiles ? full_ct_dim : dest_section_tiles;
-        _llk_unpack_tilize_to_dest_init_(bfd_id, full_ct_dim, chunk_tiles /*block_ct_dim*/, tensor_shape);
+        // One MOP run unpacks a full chunk. A shorter last chunk bypasses the MOP.
+        _llk_unpack_tilize_to_dest_init_(
+            bfd_id, full_ct_dim, llk_unpack_tilize_to_dest_mop_tiles(full_ct_dim) /*block_ct_dim*/, tensor_shape);
     } else {
         // Tiles other than 32x32 need a strided buffer descriptor.
         if (_llk_unpack_tilize_is_strided_(tensor_shape)) {
@@ -124,8 +139,8 @@ inline void llk_unpack_tilize_block(
         LLK_ASSERT(
             chunk_first_tile + dest_chunk_tiles <= block_c_tiles,
             "unpack tilize to dest: the chunk must lie within the block row");
-        // The MOP loop length the init set: the whole row, or a section's worth of it.
-        const std::uint32_t mop_tiles = block_c_tiles < dest_section_tiles ? block_c_tiles : dest_section_tiles;
+        // The MOP loop length the init set.
+        const std::uint32_t mop_tiles = llk_unpack_tilize_to_dest_mop_tiles(block_c_tiles);
         _llk_unpack_tilize_to_dest_set_src_offset_(tensor_shape, l1_base_idx);
         if (dest_chunk_tiles == mop_tiles) {
             _llk_unpack_tilize_to_dest_(chunk_first_tile + offset, 0 /*dst_tile_idx*/);
@@ -141,9 +156,9 @@ inline void llk_unpack_tilize_block(
 /**
  * @brief Tilizes one row of block_c_tiles tiles from L1 row-major layout into SrcA (2- and 3-argument form).
  *
- * Not available with UnpackToDestEn: a static_assert fails the build. On main this call under UnpackToDestEn unpacked
- * the whole row and borrowed Dest once per tile; here the unpacker takes one chunk per call and the caller borrows, so
- * pass dest_chunk_tiles (and chunk_first_tile) to the form above, as tilize_block does.
+ * Not available with UnpackToDestEn: a static_assert fails the build. With UnpackToDestEn the unpacker takes one chunk
+ * per call, under a Dest loan the caller holds, so use the form above with dest_chunk_tiles (and chunk_first_tile), as
+ * tilize_block does.
  *
  * @tparam kUnpackToDest Do not set; it only defers the static_assert to the call.
  * @param operand          The input dataflow buffer identifier.
@@ -157,7 +172,8 @@ inline void llk_unpack_tilize_block(
         !kUnpackToDest,
         "llk_unpack_tilize_block with UnpackToDestEn unpacks one chunk per call and does not borrow Dest: use the "
         "form with dest_chunk_tiles (and chunk_first_tile), inside tile_regs_borrow / tile_regs_return");
-    llk_unpack_tilize_block(operand, block_c_tiles, input_tile_index, 1 /*dest_chunk_tiles, unused*/, 0);
+    // dest_chunk_tiles and chunk_first_tile are unused with SrcA.
+    llk_unpack_tilize_block(operand, block_c_tiles, input_tile_index, 1 /*dest_chunk_tiles*/, 0 /*chunk_first_tile*/);
 }
 
 /**
