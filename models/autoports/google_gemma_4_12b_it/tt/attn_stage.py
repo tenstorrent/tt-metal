@@ -141,6 +141,9 @@ class AttnStage:
         # chunk cores: all cores of the columns without M cores (column-major)
         self.cores = [ttnn.CoreCoord(x, y) for x in range(g.x) if x not in mcols for y in range(g.y)]
         self.N = len(self.cores)
+        swap = os.environ.get("ATTN_NOC_SWAP") == "1"
+        self.rd_noc = ttnn.NOC.NOC_1 if swap else ttnn.NOC.NOC_0
+        self.wr_noc = ttnn.NOC.NOC_0 if swap else ttnn.NOC.NOC_1
         self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in self.cores])
         self.rects = _rects(dev, self.cores)
         assert len(self.rects) <= 4
@@ -339,14 +342,14 @@ class AttnStage:
                 ttnn.KernelDescriptor(
                     kernel_source=src("attn_reader.cpp"),
                     config=ttnn.DataMovementConfigDescriptor(
-                        processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0
+                        processor=ttnn.DataMovementProcessor.RISCV_1, noc=self.rd_noc
                     ),
                     **common,
                 ),
                 ttnn.KernelDescriptor(
                     kernel_source=src("attn_writer.cpp"),
                     config=ttnn.DataMovementConfigDescriptor(
-                        processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1
+                        processor=ttnn.DataMovementProcessor.RISCV_0, noc=self.wr_noc
                     ),
                     **common,
                 ),

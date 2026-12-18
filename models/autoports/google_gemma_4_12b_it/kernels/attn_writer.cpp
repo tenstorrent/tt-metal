@@ -103,6 +103,7 @@ void kernel_main() {
         }
         stamp(dbg, DBG_W_HOUT);
         mcast_inc_rects(sem_addr, nrect, RA_RECTS, my_x, my_y);
+        stamp(dbg, 7);
     }
 
     // ---------------- chunk role: Q rows in, partials out ----------------
@@ -212,6 +213,9 @@ void kernel_main() {
         const uint32_t nm = get_arg_val<uint32_t>(RA_NMRECT);
         for (uint32_t dt = 0; dt < HDT; ++dt) {
             cb_wait_front(CB_ROUT, 1);
+            if (dt == 0) {
+                stamp(dbg, 11);
+            }
             const uint32_t rd = get_read_ptr(CB_ROUT);
             const uint32_t dst = attn + (rhead * HDT + dt) * 1024;
             for (uint32_t r = 0; r < nm; ++r) {
@@ -221,6 +225,9 @@ void kernel_main() {
                 noc_async_write_multicast(rd, mc_addr(x0, y0, x1, y1, dst), 1024, (x1 - x0 + 1) * (y1 - y0 + 1));
             }
             noc_async_write_barrier();
+            if (dt == 0) {
+                stamp(dbg, 12);
+            }
             cb_pop_front(CB_ROUT, 1);
         }
         const uint32_t sem_attn = get_semaphore(SEM_ATTN);
