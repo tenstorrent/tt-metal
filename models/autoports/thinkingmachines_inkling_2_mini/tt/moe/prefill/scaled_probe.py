@@ -41,7 +41,7 @@ def decode(mesh, weights, hi, lo, mode):
     return torch.cat(all_partials, 1), torch.cat(all_records, 1)
 
 
-def check(mesh, root, visit, sizes, modes):
+def check(mesh, root, visit, sizes, modes, share):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     g = torch.load(golden / f"layer_{visit:02d}.pt", weights_only=True)
     ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
@@ -84,7 +84,9 @@ def check(mesh, root, visit, sizes, modes):
             )
             residual = input_rows(lo) if "X" in mode else None
             extra = [] if residual is None else [residual]
-            desc = program(inputs, weights, out, rows, records=records, exact=True, low_x=residual, low_a="A" in mode)
+            desc = program(
+                inputs, weights, out, rows, records=records, exact=True, low_x=residual, low_a="A" in mode, share=share
+            )
             tensors = [inputs, *weights, *extra, records, out]
             us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=4)
             partials = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
@@ -116,6 +118,7 @@ def main():
     ap.add_argument("--visits", nargs="+", type=int, default=[0, 5, 18, 23, 47])
     ap.add_argument("--rows", nargs="+", type=int, default=[17, 128, 512, 579, 2048])
     ap.add_argument("--modes", nargs="+", choices=["S", "X", "A", "XA"], default=["S"])
+    ap.add_argument("--share", action="store_true")
     args = ap.parse_args()
     torch.set_num_threads(4)
     root = Path(os.environ["TT_METAL_HOME"])
@@ -126,7 +129,7 @@ def main():
     try:
         validate_grid(mesh, root)
         for visit in args.visits:
-            check(mesh, root, visit, args.rows, args.modes)
+            check(mesh, root, visit, args.rows, args.modes, args.share)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

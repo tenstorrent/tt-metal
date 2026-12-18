@@ -182,7 +182,17 @@ void kernel_main() {
 #endif
             noc.write_zeros_l1_barrier();
         }
-        for (uint32_t i = 0; i < length; ++i) {
+#ifdef INK_MOE_SHARE_INPUT
+        // Each row's nine workers use the same tokens. Partition those
+        // tokens, then broadcast to both contiguous pieces of the row.
+        const uint32_t col = worker % 9;
+        const uint32_t first = length * col / 9;
+        const uint32_t last = length * (col + 1) / 9;
+#else
+        const uint32_t first = 0;
+        const uint32_t last = length;
+#endif
+        for (uint32_t i = first; i < last; ++i) {
             const uint32_t token = plan->items[slot][i].token;
 #if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A)
             // Reuse the persistent stripe's L1 for the second FP32 accumulator.
@@ -202,6 +212,52 @@ void kernel_main() {
 #endif
         }
         noc.async_read_barrier();
+#ifdef INK_MOE_SHARE_INPUT
+        // The preceding global barrier guarantees every peer completed
+        // tilizing this buffer before it was reused in the present wave.
+        Semaphore<> ready(5);
+        const uint32_t y = y0 + worker / 9;
+        if (first < last) {
+            auto share = [&](uint32_t start) {
+                const uint32_t local = 4608 * start;
+                auto send = [&](uint32_t left, uint32_t right, uint32_t n) {
+                    noc.async_write_multicast(
+                        dense,
+                        MulticastEndpoint{},
+                        4608 * (last - first),
+                        n,
+                        {.offset_bytes = local},
+                        {.noc_x_start = reverse ? right : left,
+                         .noc_y_start = y,
+                         .noc_x_end = reverse ? left : right,
+                         .noc_y_end = y,
+                         .addr = dense.get_write_ptr() + local});
+                };
+                send(x0, x0 + 6, col < 7 ? 6 : 7);
+                if (col < 7) {
+                    send(x0 + 9, x0 + 10, 2);
+                } else {
+                    noc.async_write(
+                        dense,
+                        UnicastEndpoint{},
+                        4608 * (last - first),
+                        {.offset_bytes = local},
+                        {.noc_x = x0 + (col == 7 ? 10u : 9u), .noc_y = y, .addr = dense.get_write_ptr() + local});
+                }
+            };
+            share(first);
+#ifdef INK_MOE_LOW_X
+            share(16 + first);
+#endif
+            noc.async_write_barrier();
+        }
+        for (uint32_t j = 0; j < 9; ++j) {
+            if (j != col) {
+                ready.up(noc, x0 + column(j), y, 1);
+            }
+        }
+        ready.wait_min(8 * (wave + 1));
+#endif
         dense.push_back(72);
         scales.reserve_back(1);
         const auto tile = reinterpret_cast<Words>(scales.get_write_ptr());

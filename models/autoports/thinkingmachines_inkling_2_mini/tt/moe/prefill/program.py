@@ -9,7 +9,7 @@ from ...layer import buffer, kernel, workers
 from ..program import FP32_COPIES
 
 
-def program(x, weights, out, rows, *, records=None, exact=False, low_x=None, low_a=False):
+def program(x, weights, out, rows, *, records=None, exact=False, low_x=None, low_a=False, share=False):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
     if not 1 <= rows <= 2048 or tuple(x.shape) != (32 * blocks, 2304) or tuple(out.shape) != tuple(x.shape):
@@ -36,6 +36,10 @@ def program(x, weights, out, rows, *, records=None, exact=False, low_x=None, low
         flags.append(("INK_MOE_LOW_X", "1"))
     if low_a:
         flags.append(("INK_MOE_LOW_A", "1"))
+    if share:
+        if not split:
+            raise ValueError("Shared reads require 16-token groups")
+        flags.append(("INK_MOE_SHARE_INPUT", "1"))
     compute = fp32_compute_config(
         math_fidelity=ttnn.MathFidelity.HiFi4,
         unpack_to_dest_fp32=FP32_COPIES + ((51,) if exact else ()),
@@ -92,7 +96,9 @@ def program(x, weights, out, rows, *, records=None, exact=False, low_x=None, low
             *([buffer(cores, 52, ttnn.float32, 1)] if scaled else []),
             buffer(cores, 50, ttnn.float32, 42),  # expert assignments and valid counts
         ],
-        semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in (6, 7)],
+        semaphores=[
+            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in ((5, 6, 7) if share else (6, 7))
+        ],
     )
 
 
