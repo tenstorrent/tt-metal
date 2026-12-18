@@ -82,6 +82,10 @@ struct WeightLayout {
     // HEIGHT / BLOCK_SHARDED, a WIDTH_SHARDED layout other than tt-metal's 8 in-order banks, [N, K]): read through its
     // TensorAccessor only (no K-strip read: AMM_IN1_TRB8 assumes interleaved pages); priced as interleaved (DESIGN §4)
     bool dsh = false;
+    // NAT8 (NAT6-2, DESIGN §2.73): the weight's tile width: 32, or 16 for a weight in 32x16 tiles (ttnn.Tile((32, 16)),
+    // as tt-metal's matmul takes it): Nt = N / 16 pages of 32x16 tiles (tb their bytes, DRAM-aligned), read tile by
+    // tile (il) by the 1D / 2D programs only; the output comes out in [th, 16] tiles (tt-metal's get_output_tile)
+    uint32_t tw = 32;
     // NAT-4: a weight in L1 (interleaved or sharded; il, read tile by tile through its TensorAccessor): the number of
     // L1 banks its interleaved pages rotate over (the planner prices their serving instead of the DRAM channels);
     // 0: in DRAM
@@ -156,6 +160,14 @@ struct ActKey {
 // outputs packed by the kernels; DESIGN.md §2.24).
 enum class Dt : uint8_t { BF16, FP32, BF8, BF4 };
 
+// GCL4 (C8): the most output chunks one call writes (Epilogue::ochunk), and the io index of chunk 1 (chunk c >= 1 at
+// kIoChunk1 + c - 1; chunk 0 is the output, io 2). The io indices after the chunks start at kIoAfterChunks (GCL5's
+// fused addcmul a / b go there)
+inline constexpr uint32_t kMaxOutChunks = 8;
+inline constexpr uint32_t kIoChunk1 = 5;
+inline constexpr uint32_t kIoAfterChunks = kIoChunk1 + kMaxOutChunks - 1;
+inline constexpr uint32_t io_of_chunk(uint32_t c) { return c == 0 ? 2u : kIoChunk1 + c - 1; }
+
 struct Epilogue {
     std::optional<ActKey> act;
     Dt odt = Dt::BF16;  // the output's dtype (packed from the fp32 Dst)
@@ -169,6 +181,9 @@ struct Epilogue {
     // NAT5: in0_column_offset (ttnn.linear's wider-input read): the activation is [.., M, ktf tiles] and its K columns
     // start at tile koff (the 1D / 2D tt in0 sender's row stride ktf, start tile + koff); ktf 0: a is [.., M, K]
     uint32_t koff = 0, ktf = 0;
+    // GCL4 (C8): the output is written as equal column chunks of ochunk tiles, each its own tensor (tt-metal's
+    // chunks): chunk c of a 2D program at io_of_chunk(c); 0: one output
+    uint32_t ochunk = 0;
     bool fp32_out() const { return odt == Dt::FP32; }
 };
 

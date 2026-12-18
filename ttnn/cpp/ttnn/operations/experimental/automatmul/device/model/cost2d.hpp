@@ -17,7 +17,7 @@
 // - Units: per-block terms and the span are in us at a given AICLK f (GHz); cycle constants are AICLK cycles and are
 //   turned into us by / (f 1e3). The price is in us.
 // - The clock: f solves f = clk::clock(dtype, fid, busy / (T(f) 1e3)) (clock.hpp, DESIGN §1.8, §2.10), busy = the
-//   kernel's busy core-cycles x DUTY_K + DRAM_CYC_PER_B x DRAM bytes + NOC_CYC_PER_B x NoC-only bytes.
+//   kernel's busy core-cycles x DUTY_K x in0_k + k_dram_b x DRAM bytes + k_noc_b x NoC-only bytes (§2.72).
 // - lower_bound() / the grid bounds feed choose()'s branch and bound (DESIGN §2.0, §2.38): every bound term is
 //   a + b / f with a, b >= 0, so a bound at F_MAX holds at any clock.
 
@@ -69,10 +69,15 @@ struct Cfg {
     bool sp_res = false;      // SPM: sparse_matmul's resident activation (AutomatmulSparse::res)
     uint32_t sp_s1 = 0;       // SPM2: sparse_matmul's weight read-ahead slots (AutomatmulSparse::in1_slots)
     bool sp_mc = false;       // SPM2: sparse_matmul's activation multicast (AutomatmulSparse::mc)
+    uint32_t sp_vc = 0;       // SPM4: sparse_matmul's weight read VCs: 0 VC 1, 1 bank & 3, 2 crossing-free (AutomatmulSparse::vc)
+    bool sp_frd = false;      // SPM4: sparse_matmul's grouped stateful weight reads (AutomatmulSparse::frd)
     // R2D (DESIGN 2.49): an in-place interleaved weight read in natural column order (il read, out_perm 0); planned
     // only behind 2D_NATW for an L1-sharded output (Planner::plan2d_kw), carried to Automatmul2DChunk::natw
     bool natw = false;
     uint32_t bq = 0, bg = 1;  // NAT round 3: the batched mode (bq batches per core, bg batch groups; 0: not batched)  // NAT: the fused bias's tile bytes (its dtype)
+    // NAT8 (DESIGN §2.73): the weight's (and output's) tile width: 32, or 16 (32x16 weight tiles: the in1 32x16 MOP's
+    // 8 MVMULs and half the SrcA datums per pair, [32, 16] output and partials tiles)
+    uint32_t tw = 32;
 };
 
 // The price's reported terms (us unless noted): f the solved AICLK (GHz); rho the in0 rows' read duty (IN0_CONC);
@@ -142,6 +147,10 @@ struct CandKw {
     // GCL3 (DESIGN.md 2.55): one chunk only (no M / N chunking, no uneven split): the fused all-gather prices a
     // one-program plan against the chunked one (a later chunk's program starts only after the whole gather)
     bool one_chunk = false;
+    uint32_t tw = 32;  // NAT8: WeightLayout::tw (Cfg::tw)
+    // GCL4 (C8): output chunks of ochunk tiles (tt-metal's chunks): one output block per core no wider than a chunk
+    // (its writes then reach at most two chunks, amm_och.h), one N part (0: none)
+    uint32_t ochunk = 0;
 };
 // ISR-7 (_cost2d.out_write_pages): pages of the busiest link or DRAM door of one 2D program's DRAM output writes
 int64_t out_write_pages(
@@ -181,7 +190,7 @@ std::pair<double, Terms> estimate(
 // TRC: (config destination rectangles, kernel-group rectangles) of program_2d and its dispatch terms at AICLK f
 std::pair<int64_t, int64_t> dispatch_rects_2d(uint32_t Mt, uint32_t Nt, const Cfg& cfg);
 dispatch::Terms dispatch_terms_2d(uint32_t Mt, uint32_t Nt, const Cfg& cfg, double f, int64_t calls = 10);
-// busy core-cycle equivalents per DRAM / NoC-only byte (C["DRAM_CYC_PER_B"], C["NOC_CYC_PER_B"]): the TDP activity
+// busy core-cycle equivalents per DRAM / NoC-only byte (clk::k_dram_b / k_noc_b, DESIGN §2.72): the TDP activity
 // of data movement. Measured: MEAS_cp s3 (-1.2 % AICLK per 100 GB/s of DRAM reads), DESIGN §1.8.
 double dram_cyc_per_b();
 double noc_cyc_per_b();
