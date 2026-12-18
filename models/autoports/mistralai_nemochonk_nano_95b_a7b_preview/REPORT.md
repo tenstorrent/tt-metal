@@ -215,6 +215,12 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 20:1xZ B=16 "regression" explained (framework agent, decode_b16diag at 9edcbb3, 17 slots): a test change, not a
+  regression. Before 39eaaa1 the test cycled 4 prompts over 16 rows (4 route sets, few distinct experts); now 16
+  distinct prompts, the realistic served case. B=16 ctx 21 step 21.29 ms, per kind (us per program x count):
+  MoE 437.6 x28 = 12.25 ms (123 distinct experts; 1.004x its real-route floor 435.7) | interim MQA 552 x8 = 4.42 ms
+  (fix: fused MQA at B=16, in progress) | GDP 122.7 x32 = 3.93 ms (DRAM floor ~32 us; ~2.9 ms gap) | dense 92.3 x4
+  = 0.37 ms | embed 41 us. Row 0 at 32K: 23.02 ms (mqa_pre 611.9 us). Confirming run b16bisect (4 vs 16 prompts).
 - 20:0xZ decode_combo (9edcbb3, local landings + GDP two waves): PASS, both default in 336feac. B=1 32K fused MQA
   5.826 ms/step (6.034 off), KL mean 1.9e-4, top-1 4/4; B=16 20.946 ms (21.079 off), accuracy identical to
   decode_w12; largest program landing 334 KB (was 526). 336feac gets its own short whole step (B=1, B=16, inactive)
