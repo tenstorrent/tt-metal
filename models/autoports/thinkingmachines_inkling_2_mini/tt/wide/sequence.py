@@ -9,6 +9,7 @@ import torch
 import ttnn
 
 from ..hybrid_layout import GROUPS
+from ..tail import LOCAL
 from .graph import Prompt
 
 log = logging.getLogger(__name__)
@@ -33,6 +34,11 @@ class Sequence:
         self.widths = tuple(n for n in sorted(set(widths)) if n <= context)
         if not set(self.widths).issubset(WIDTHS):
             raise ValueError(widths)
+        # Every live replay output must predate the first capture.
+        # Allocate one exact shape per possible packed tail projection.
+        self.packed_logits = {}
+        if "INK_PACK_PROMPTS" in variant:
+            self.packed_logits = {b: backbone.tail.allocate(b, LOCAL) for b in range(1, 17)}
         self.prompts = {
             width: Prompt(backbone, cache, width, context, dynamic=True, variant=variant, hybrid=hybrid)
             for width in self.widths
@@ -84,10 +90,11 @@ class Sequence:
         self.net.tail.project(plan.final, 1, out=output, last_indices=[n - 1])
         return self.net.tail.to_host(output)
 
-    def forward_packed(self, tokens, lengths, pages, out=None):
+    def forward_packed(self, tokens, lengths, pages):
         """Run independent fresh requests in one trace and project each last row."""
         from .segments import concatenate
 
+        out = self.packed_logits[len(lengths)]
         ids, table, indices = concatenate(tokens, lengths, pages)
         plan = self.prompts[len(ids)]
         plan.update(ids, 0, table, segments=lengths)

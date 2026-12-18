@@ -15,7 +15,6 @@ from ..serving.launch import CHECKPOINT
 from ..tt.decoder.graph import Backbone, Plan, cache_pages
 from ..tt.decoder.variants import schedule
 from ..tt.hybrid_layout import BUFFER_COUNT, GROUPS, VISIT_COUNT
-from ..tt.tail import LOCAL
 from ..tt.wide.segments import capacity
 from ..tt.wide.sequence import Sequence
 
@@ -106,8 +105,7 @@ def trial(net, store, seq, narrow, decode, lengths, gen, poison):
     rows = len(lengths)
     pages = tables(lengths, gen)
     ids = torch.randint(0, 150000, (rows, max(lengths)), dtype=torch.int32, generator=gen)
-    single = net.tail.allocate(1, LOCAL)
-    multiple = net.tail.allocate(rows, LOCAL)
+    single = seq.packed_logits[1]
     print("checking lengths", lengths, flush=True)
     if poison:
         poison_history(mesh, store)
@@ -116,7 +114,7 @@ def trial(net, store, seq, narrow, decode, lengths, gen, poison):
     reference = torch.cat([seq.forward(ids[i, :n], 0, pages[0, i], narrow, single) for i, n in enumerate(lengths)])
     solo = perf_counter() - t0
     t1 = perf_counter()
-    output = seq.forward_packed(ids, lengths, pages[1], multiple)
+    output = seq.forward_packed(ids, lengths, pages[1])
     joint = perf_counter() - t1
     print(
         "packed",
@@ -153,7 +151,7 @@ def mixed(net, store, seq, narrow, gen, poison):
     starts = [0] * 7 + [128] + [0] * 8
     pages = tables(lengths, gen)
     tokens = torch.randint(0, 150000, (16, 256), dtype=torch.int32, generator=gen)
-    single = net.tail.allocate(1, LOCAL)
+    single = seq.packed_logits[1]
     if poison:
         poison_history(net.mesh, store)
     expected = torch.cat([seq.forward(tokens[i, :n], 0, pages[0, i], narrow, single) for i, n in enumerate(lengths)])

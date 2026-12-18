@@ -1,4 +1,4 @@
-Current item: measure sensitivity to history depth and the first SWE prompt | started 2026-12-18 22:13:40 UTC | next: validate independent projection consumers and packed activation histories | latest B1 32768 DRAM utilization: 50.32% repeated pages at 2c8aaec2bcf, 50.15% latest scheduled real text at b1cc009daea
+Current item: reserve packed logits before trace capture | started 2026-12-18 22:16:27 UTC | next: verify agentic fp32 sensitivity and four-rank packed cache equality | latest B1 32768 DRAM utilization: 50.32% repeated pages at 2c8aaec2bcf, 50.15% latest scheduled real text at b1cc009daea
 
 # Inkling 2 Mini on QB2
 
@@ -1988,3 +1988,33 @@ Offline exercise of the producer and consumer schedules covers 1–8 slots, all 
 ### HTTP replay of model-written SWE tokens
 
 The five-thread CPU reference at 33611 prompt tokens + 512 model tokens took 3182.89 s (0.8841 h), 14.77 GiB peak. 8a98e57bd17 HTTP on 501/512 matching top choices gave **97.85%**, KL mean .001731, p95 .009831. The two shorter replies were 67/67 and 509/512. These HTTP scores are isolated to model-written tokens. Retain the separate full request result, including the poor agreement inside the first prompt.
+
+### Which cached tokens influence the 32K errors
+
+db6db974623, .0964 board h. Restored the original TT cache after the first-to-last and last-to-first sweeps. The original distributions and the two full substitutions matched their respective controls bitwise. Values below are diagnostic only, no FP32 history is available to production.
+
+| KV replaced from FP32 at 32K | Mean KL | p95 | Top-1 % | First full bucket p95 |
+|---|---:|---:|---:|---:|
+| None | .012456 | .055976 | 95.64 | .098938 |
+| Visits 0–5 | .017171 | .056689 | 95.87 | .111022 |
+| 0–17 | .015172 | .045392 | 96.79 | .112729 |
+| 0–41 | .010047 | .025563 | 97.25 | .038390 |
+| 42–47 | .010573 | .050835 | 95.18 | .097403 |
+| 30–47 | .008023 | .032627 | 95.87 | .052666 |
+| 18–47 | .009475 | .027966 | 97.25 | .031637 |
+| 6–47 | .010664 | .017153 | 97.02 | .018433 |
+| 0–47 | .008602 | .016727 | 97.71 | .018802 |
+| Most recent 128 | .008005 | .032038 | 95.87 | .068701 |
+| 256 | .011611 | .028535 | 96.56 | .082594 |
+| 512 | .007752 | .025046 | 96.79 | .061865 |
+| 1024 | .005688 | .019923 | 96.10 | .037547 |
+| 4096 | .006292 | .024913 | 95.87 | .043494 |
+| 16384 | .005679 | .024153 | 96.33 | .043121 |
+
+Recent history matters at all depths, particularly deep layers. More precise storage alone cannot fix an already divergent hidden state. The short SWE per-visit FP32 run reproduced all logits and hidden states bitwise in 323.7 s plus projection. FP32 score margin analysis found 84/51168 positions within 2e-4 relative RMS and 449 within 1e-3. The eight-class router alone cannot repair divergent inputs at these layers.
+
+The TT projection pipeline is queued at 5c0e6236d8c. Retired my stale queue entry pointing to 28fe2e04665 before hardware launch.
+
+### Protect all output buffers across trace replays
+
+The first packed-prompt probe at 601ca0035c2 (0.0207 h device) failed before the first comparison. TT_METAL_TRACE_ALLOC_TRACKING correctly rejected both logits buffers created after capture, IDs 3809 and 3811. Allocate the exact per-batch result shapes for rows 1–16 in Sequence when the packed option is active, before any capture. Cost 136 × 50016 × 4 B = 25.95 MiB/chip. Retired the still-queued 52b308ed35a test with the same lifetime error. Retain the allocation guard, poisoned padding check, all-rank comparisons, feedback and mixed resume checks. Estimate .02 h to fix, .04 h device.
