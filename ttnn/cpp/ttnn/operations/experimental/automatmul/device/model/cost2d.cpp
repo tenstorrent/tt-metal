@@ -6192,7 +6192,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     // (SPM: the indexed bias, two items' bias rows and the bias pass's fp32 scratch)
                     const double cb_rest = double(Mt * ibw * s0) * atb + double(Mt * pcn) * (ocb + ptb) + sp_cb +
                                            (sp.zero_fill ? ocb : 0.0) +
-                                           (kw.bias ? double(2 * pcn * kw.bias_tb + sh * sw * 4096) : 0.0);
+                                           (kw.bias ? double(2 * pcn * kw.bias_tb) + double(sh * sw) * ptb : 0.0);  // (SPM4: th-row scratch)
                     const double slot_b = double(pcn * ibw * w_tb);
                     const int64_t s1_fit = slot_b > 0 ? int64_t((double(budget) - cb_rest) / slot_b) : s1_want;
                     const int64_t s1 = std::min<int64_t>(s1_want, s1_fit);

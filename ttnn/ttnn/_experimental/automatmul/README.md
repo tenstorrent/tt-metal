@@ -84,7 +84,7 @@ one where tt-metal runs the same extra op itself, or one marked "open" (tt-metal
 
 | call | error | instead |
 |---|---|---|
-| `amm.sparse_matmul` with `core_grid` (ttnn.sparse_matmul refuses it with the program config it requires), `prefetcher_pipes`, or the indexed bias with input tiles below 32 rows (`global_cb` is accepted and ignored, as ttnn.sparse_matmul ignores it) | ValueError naming it (`fallback=True` runs `ttnn.sparse_matmul`) | `fallback=True`, or ttnn.sparse_matmul |
+| `amm.sparse_matmul` with `core_grid` (ttnn.sparse_matmul refuses it with the program config it requires) or `prefetcher_pipes` (`global_cb` is accepted and ignored, as ttnn.sparse_matmul ignores it) | ValueError naming it (`fallback=True` runs `ttnn.sparse_matmul`) | `fallback=True`, or ttnn.sparse_matmul |
 | `core_grid` | ValueError: `automatmul: core_grid is not supported: automatmul plans its own grid over the whole device. ...` | a rectangular `sub_device_id`, or ttnn.matmul |
 | `program_config` with `compute_with_storage_grid_size` smaller than the device's worker grid (tt_transformers' 8 x 8 on 11 x 10) | ValueError: `automatmul: program_config.compute_with_storage_grid_size (x, y) is smaller than the device's X x Y worker grid: ...` (not checked with a `sub_device_id`) | drop the config, give it the whole grid, or pass a `sub_device_id` |
 | `global_cb`; a non-empty `prefetcher_pipes` | ValueError: `automatmul: global_cb (the DRAM prefetcher's global circular buffer) is not supported; ...` / `automatmul: prefetcher_pipes (the DRAM prefetcher) is not supported; ...` | drop the prefetcher for this call |

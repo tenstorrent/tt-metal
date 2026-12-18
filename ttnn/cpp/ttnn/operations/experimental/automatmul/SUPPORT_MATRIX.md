@@ -471,7 +471,7 @@ The conversion ops alone (traced, us):
 
 | configuration | why |
 |---|---|
-| sparse_matmul with core_grid, prefetcher_pipes, or the indexed bias with input tiles below 32 rows | ValueError (`fallback=True` runs ttnn.sparse_matmul). core_grid: tt-metal refuses it with the required program config; prefetcher: agent GCB; global_cb is accepted and ignored, as by ttnn.sparse_matmul (its program never reads it). Every other sparse_matmul call is native, incl. tiny input tiles, transposed-tile / L1-sharded experts and DRAM-sharded outputs (SPM2, DESIGN §2.43 R1) |
+| sparse_matmul with core_grid or prefetcher_pipes | ValueError (`fallback=True` runs ttnn.sparse_matmul). core_grid: tt-metal refuses it with the required program config; prefetcher: agent GCB; global_cb is accepted and ignored, as by ttnn.sparse_matmul (its program never reads it). Every other sparse_matmul call is native, incl. tiny input tiles (with the indexed bias too: SPM4), transposed-tile / L1-sharded experts and DRAM-sharded outputs (SPM2, DESIGN §2.43 R1) |
 | core_grid | automatmul plans its own grid (USE); a rectangular sub_device_id or ttnn.matmul |
 | global_cb | the prefetcher's ring is another program shape; tt-metal refuses a worker-sender global CB on BH (sub_device_id is native since NAT-4) |
 | a plain ttnn weight not readable in place (L1 HEIGHT_SHARDED, row-major, height-sharded / ND in DRAM, another tile) | no hidden weight copy (DESIGN §2.2 / §2.22): `prepare_weight(device, w)` converts it once, the message says so; an L1 HEIGHT_SHARDED weight is refused by tt-metal too (and its tile read gave wrong data) |
@@ -484,6 +484,18 @@ The conversion ops alone (traced, us):
 | bias with activation="swiglu" | the bias would have to precede the pair fold |
 | a preallocated output whose shape is not `[..., M, N]` |  |
 | bf8 / bf4 activations in 8x32 tiles; in 16x32 tiles above 256 rows | 8x32: tt-metal refuses them too; 16x32 above 256 rows: the 1D / 2D programs read 32-row tiles only and the retile's typecast returns wrong data on BH (NAT-5) |
+
+## ttnn.sparse_matmul defects on BH (automatmul is right in each; SPM2 / SPM4, DESIGN §2.43 R1)
+
+Found by comparing both ops with torch on the device-quantized operands (exabox QB2 289366 / 289656, Galaxy 289675).
+Not filed upstream.
+
+| call | ttnn.sparse_matmul | amm.sparse_matmul |
+|---|---|---|
+| indexed (`indices`) with more than one outer batch of a, e.g. a [1, 2, 32, K], 3 ids | hangs: the in0 sender multicasts batchA x k batches, the compute consumes k | native: every outer batch takes the k slots |
+| experts in transposed 32 x 32 tiles (`ttnn.Tile((32, 32), transpose_tile=True)`), bf8 / bf4, any mode | runs, wrong result (PCC 0.03-0.04) | PCC >= 0.998 |
+| block-float output in 16 x 32 tiles (bf8 activation in 16 x 32 tiles, or a bf8 output) | some inactive slots not zero; a bf4 16 x 32 output fails in the zero fill's host copy ("Host tensor has different page config") | inactive slots exactly zero |
+| `output_tile` | an override of a's tile height and a width that is a multiple of 32 (wider than 32 only with a sharded output and th <= 16); anything else TT_FATAL | `[th, 32]` (the output's tiles); any other override: ValueError (`fallback=True` runs ttnn.sparse_matmul) |
 
 ## Collective entry points (owned by the GCL agent)
 

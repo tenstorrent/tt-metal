@@ -124,6 +124,9 @@ ones this package applies (the ops' arguments):
   SKIPMM=1            C++: the 1D compute without the matmul (data movement and packing only; an experiment)
   TOUT=raw|reconf     C++: BANDS output slots unaligned / the packer reconfigured before the final pack (the
                       block-float tiny-output probe)
+  SP_FORCE=pcn:G:ibw:res:mc:s1:vc  C++: sparse_matmul's plan_sparse keeps only the candidates matching each given
+                      field ("*" or empty: any): column parts' width, groups, K block, resident activation, activation
+                      multicast, weight read-ahead slots, static VC bank & 3 for the weight reads (SPM2 / SPM4 sweeps)
 (The hooks only the removed Python planner read, MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA,
 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP, MLP_*, XRD_ACCT / _*_DELAY / _DEPTH / _NSP / _DBG*, XRS_*, are refused as
 unknown since DESIGN.md §2.34.)

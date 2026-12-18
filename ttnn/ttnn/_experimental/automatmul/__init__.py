@@ -982,8 +982,9 @@ def sparse_matmul(input_tensor_a, input_tensor_b, *, sparsity=None, program_conf
        math_approx_mode: accepted; the program accumulates in an fp32 Dst (as accurate or more).
     bias: the indexed mode's per-group bias (TILE bf16 interleaved, padded [E, 32, N]; tile row ids[j] added to slot j),
        fused as ttnn.sparse_matmul's.
-    output_tile: None or [th, 32] (the input's tile height). core_grid (ttnn.sparse_matmul refuses it with the program
-       config it requires), prefetcher_pipes and the per-group bias with tiles below 32 rows are refused (ValueError).
+    output_tile: None or [th, 32] (the input's tile height; the output's tiles). core_grid (ttnn.sparse_matmul refuses it
+       with the program config it requires) and prefetcher_pipes are refused (ValueError). The per-group bias works with
+       any input tile height (SPM4).
     global_cb: accepted and ignored, as by ttnn.sparse_matmul (its program never reads it; logged once).
     fallback: True runs a refused call (ValueError / TypeError / NotImplementedError) as ttnn.sparse_matmul with the
        same arguments (last_info(input_tensor_b) says why; logged once). None: the AMM_FALLBACK environment switch."""

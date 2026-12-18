@@ -349,7 +349,6 @@ static Mm2dProgram build_sparse_program(
     // the readers / writer then move whole aligned pages (AMM_IN0_TB / AMM_OUT_TB)
     const uint32_t th = io.in_tile_h;
     TT_FATAL(th == 1 || th == 2 || th == 4 || th == 8 || th == 16 || th == 32, "automatmul sparse: tile height {}", th);
-    TT_FATAL(th == 32 || !epi.bias, "automatmul sparse: the per-group bias needs 32-row tiles");
     const uint32_t in0_raw = hw::dt_tile_bytes(epi.idt, th), out_raw = hw::out_tile_bytes(th, epi.odt);
     const uint32_t in0_tb = (in0_raw + 63) / 64 * 64, out_tb = (out_raw + 63) / 64 * 64, in1_tb = w.tb;
     const uint32_t part_tb = th * 32 * 4;
@@ -587,7 +586,9 @@ static Mm2dProgram build_sparse_program(
     if (bias) {  // SPM: two items' bias rows (the next item's read while this one's is in use), the pass's fp32 scratch
         const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);
         pd.cbs.push_back(cb(2 * pcn * btb, all, 3, hw::dt_format(epi.bdt), btb));
-        pd.cbs.push_back(cb(sh * sw * 4096, all, 9, tt::DataFormat::Float32, 4096));
+        // (SPM4, F18: the bias pass's fp32 scratch in the partials' th x 32 tiles; the bias tiles stay 32 x 32 and
+        // add_tiles_bcast_rows broadcasts their row 0 over the th rows, as tt-metal's sparse factory does)
+        pd.cbs.push_back(cb(sh * sw * part_tb, all, 9, tt::DataFormat::Float32, part_tb, tdesc));
     }
     for (const auto& c2 : pd.cbs) {
         out.cb_bytes += c2.total_size;

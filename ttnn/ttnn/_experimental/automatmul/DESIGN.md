@@ -7903,7 +7903,7 @@ program config keeps NWT-3's `bl1` and R1's `sparse`; `Planner::cand_kw` takes H
 | core_grid | refused together with the program config sparse_matmul requires (matmul_device_operation.cpp "Cannot use both user core grid/coordinates and a program config") | refused (user decision, 2026-12-17) |
 | global_cb | accepted (validated against prefetcher_pipes: at most one), never read by its program factory | accepted and ignored, logged once (SPM2, GCB's inventory) |
 | prefetcher_pipes | accepted | refused (ValueError) until agent GCB's prefetcher support (all of automatmul); `fallback=True` runs ttnn.sparse_matmul. Model calls: Quasar gpt-oss only |
-| indexed bias with tiles below 32 rows | accepted | refused (ValueError; mm2d_compute's bias pass adds a 32-row bias tile row). No model call |
+| indexed bias with tiles below 32 rows | accepted | native (SPM4, F18: the bias pass's fp32 scratch in th x 32 tiles; add_tiles_bcast_rows broadcasts the 32-row bias tile's row 0 over th rows). No model call |
 
 *Model call sites (origin/main 2e81da46e58, survey):* gpt-oss (decode gate / up b-sparse M 1, down a-sparse; prefill
 grouped [1, G, 32, H] and down M <= 1024, bf4), Quasar gpt-oss (prefetcher_pipes: fallback), qwen36 (BH P150x4: gate|up
@@ -8074,6 +8074,39 @@ over 2 outer batches, a and b); compact output; dtypes (bf8 / fp32 / bf4 activat
 mask, output and weight; 1024 items; a dense 512-row chunk; the indexed per-group bias (b, a and b); the fallback
 (core_grid: ValueError, and with fallback=True ttnn.sparse_matmul's result). Each against torch on the quantized operands (PCC) and against
 ttnn.sparse_matmul (PCC), every inactive slot exactly zero.
+
+*SPM4 (2026-12-18): status, decisions and the tt-metal defects.*
+- **Landing spm3 (coordinator, 2026-12-18 ~01:40Z).** The head before spm3 (the landed code, res 0 picks) was over
+  ttnn.sparse_matmul on five cells: Galaxy 289675 g4q_idx_gu 1.505, g4_gu_dec 1.310, kol_idx_gu 1.370, q36_gu_b8 1.132,
+  g4_gu_pd512 1.016; QB2 289656 1.419 / 1.227 / 1.295. spm3 (ad649a821ee) takes that to one: the Galaxy indexed gate_up
+  at 1.024 (291165). It lands as a priority item. **Coordinator-accepted regression (temporary):** glm_gu (glm53 _block
+  gate_up) runs 475.4 -> 561.8 us on Galaxy (0.657 -> 0.779 of tt's 723) and 482.7 -> 563.4 on QB2 (0.670 -> 0.779):
+  the pick moved from pcn 2, G 3, ibw 8, res 1, mc 0 (priced 391.2 us) to the multicast candidate pcn 2, G 3, ibw 16, res 1,
+  mc 1 (priced 378.9), a 3 % price gain measured 18 % slower; still <= tt. SPM4 owns the fix (below).
+- **ttnn.sparse_matmul defects on BH (automatmul is correct in each; not filed upstream, the user decides):**
+  1. indexed mode with more than one outer batch of a (a [1, 2, 32, K], 3 ids) hangs: its in0 sender multicasts
+     batchA x k batches, its compute consumes k (exabox 289366; write-up scratchpad spm/tt_sparse_hang.md);
+  2. transposed-tile experts (ttnn.Tile((32, 32), transpose_tile=True), bf8 / bf4, b-sparse, a-sparse and indexed):
+     PCC 0.03-0.04 against torch (289656; the ABBA cell gpt_gate_ttr: tt PCC 0.042);
+  3. block-float 16 x 32 outputs (bf8 activation in 16 x 32 tiles, or a bf8 output): some inactive slots not zero; a
+     bf4 16 x 32 output fails in the zero fill's host copy ("Host tensor has different page config", tensor_apis.cpp).
+  SUPPORT_MATRIX "ttnn.sparse_matmul defects" lists them; the tests compare with ttnn.sparse_matmul only where it
+  matches torch.
+- **F18 (native-I/O bar): the indexed per-group bias with input tiles below 32 rows** is native: the refusals
+  (sparse_matmul.cpp, build_sparse_program's TT_FATAL) are gone; the bias pass's fp32 scratch (CB 9) is in th x 32
+  tiles, the bias tiles stay 32 x 32 and add_tiles_bcast_rows broadcasts their row 0 over the th rows, as tt-metal's
+  sparse factory does (its partials CB in the output's th-row tiles). plan_sparse's CB room takes the th-row scratch.
+  Test: test_sparse_indexed_bias over th 32 / 16 / 8 / 4 / 1 against torch (tt as a second reference where it matches
+  torch).
+- **F19: output_tile.** tt-metal's get_output_tile (matmul_utilities.cpp:311-358) takes an override whose height is a's
+  tile height and whose width is a multiple of in1's (32), wider than 32 only for a sharded output with th <= 16
+  (anything else TT_FATAL). automatmul writes {th, 32} tiles: output_tile = [th, 32] runs, any other is a ValueError
+  (fallback=True runs ttnn.sparse_matmul). test_sparse_output_tile. Whether tt's wider sharded tiles are right on BH:
+  sp_ttprobe.py (exabox 291826 / 291827).
+- **Static request VC per bank (AutomatmulSparse::vc, AMM_SP_VCMAP):** the in1 reader-writer's weight reads (a
+  DRAM-interleaved weight, page t in bank t % 8) on static VC bank & 3 as the strips (mode1d strip_vcmap), instead of
+  the one default read VC every door shares (agent GDDR's request-side head-of-line lead). A plan field forced by
+  SP_FORCE's 7th field only, until measured; DRAM rules unchanged (static VCs, the same doors; reads only).
 
 #### R3 (first part): the raw-weight cache keyed on the spec, not the address
 
