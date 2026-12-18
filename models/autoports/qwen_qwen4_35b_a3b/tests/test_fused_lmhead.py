@@ -677,6 +677,7 @@ def report_ts(st, plan, B):
         lm_done = nc[lm, 3].max()
         t_end = br[xc, 5]
         print(f"chip{c} timeline (us from first core start):")
+        print(f"  mixer inputs read (hc NCRISC) min/max {rel(nc[hc,1].min()):.1f}/{rel(nc[hc,1].max()):.1f}")
         print(
             f"  start spread {rel(nc[:, 0].max()):.1f}; mixer: hc r recv max {rel(br[hc,1].max()):.1f}, h recv max {rel(br[hc,2].max()):.1f}, bin sent max {rel(br[hc,3].max()):.1f}; hub hs gathered {rel(br[hub,3]):.1f}, hs mcast done {rel(br[hub,4]):.1f}"
         )
