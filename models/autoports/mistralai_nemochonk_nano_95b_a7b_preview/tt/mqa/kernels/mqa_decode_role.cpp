@@ -1351,6 +1351,7 @@ void kernel_main() {
             NL_round_bf16(2);
             NL_tile_regs_commit();
             NL_tile_regs_wait();
+            NL_pack_reconfig_data_format(cb_cout);  // the packer was last set for cb_p (fp32): kI went out as fp32
             NL_pack_tile(2, cb_cout, 4);
             NL_tile_regs_release();
             NL_cb_pop_front(cb_p, 2);
@@ -1796,14 +1797,19 @@ void kernel_main() {
             // weighted selection tile rt = Sel16 (x) bcast(row 2 rt of W)
             NL_reconfig_data_format(cb_const, cb_relu);
             NL_pack_reconfig_data_format(cb_wsc);
-            mul_bcast_rows_init(cb_const, cb_relu);
+            // W is rounded to the nearest bf16 before the bf16 pack: truncated, every weight below the max (1) came
+            // out up to 2^-7 low, shifting the mix toward the dominant cores (gain +1e-3 at t = 40)
             NL_cb_reserve_back(cb_wsc, RT);
             for (uint32_t r0 = 0; r0 < RT; r0 += 4) {  // 4 tiles per DST round
                 const uint32_t nr = (RT - r0) < 4 ? (RT - r0) : 4;
+                mul_bcast_rows_init(cb_const, cb_relu);
                 NL_tile_regs_acquire();
                 for (uint32_t j = 0; j < nr; ++j) {
                     const uint32_t rt = r0 + j;
                     mul_tiles_bcast_rows(cb_const, cb_relu, K_SEL16, (2 * rt) >> 5, j, (2 * rt) & 31);
+                }
+                for (uint32_t j = 0; j < nr; ++j) {
+                    NL_round_bf16(j);
                 }
                 NL_tile_regs_commit();
                 NL_tile_regs_wait();

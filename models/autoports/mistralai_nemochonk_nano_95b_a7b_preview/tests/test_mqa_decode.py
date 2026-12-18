@@ -192,6 +192,14 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
         kid = ttnn.to_torch(ttnn.get_device_tensors(C.gather_idx(mesh, cache, pt_dev, tp))[0]).float()[0, 0, : t + 1]
         app_kv = float((kvd[t] - bf(ins["kvnew"][u])).abs().max())
         app_ki = rel(kid[t], P["kI"][t])
+        if app_ki > 0.02:  # diagnose the appended indexer key
+            kr = P["kI_raw"][t]
+            ln0 = (kr - kr.mean()) / (kr.var(unbiased=False) + 1e-6).sqrt()
+            print(f"    DIAG kI dev[:6]={kid[t][:6].tolist()} ref[:6]={P['kI'][t][:6].tolist()} "
+                  f"pcc ref={pcc(kid[t], P['kI'][t]):.4f} pcc LN(no affine)={pcc(kid[t], ln0):.4f} "
+                  f"pcc raw={pcc(kid[t], kr):.4f} |dev|={float(kid[t].norm()):.3g} |ref|={float(P['kI'][t].norm()):.3g} "
+                  f"rows: " + " ".join(f"{pcc(kid[t][32*k:32*k+32], P['kI'][t][32*k:32*k+32]):.3f}" for k in range(4)),
+                  flush=True)
         Kq, Vq = kvd[:, :256], kvd[:, 256:]
         sc = G.index_scores(bf(P["qI"][t : t + 1]), bf(P["wI"][t : t + 1]), kid)[0]  # [t+1]
         sel_dev = torch.sort(torch.cat([d[u][0] for d in dbgs])).values
