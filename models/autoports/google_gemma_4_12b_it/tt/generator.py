@@ -19,10 +19,11 @@ layout of its persistent decode inputs; this generator owns everything around th
 * Prefill of rows at absolute positions; only last-token logits leave the core. Host sampling reads back the rows'
   logits; device sampling samples on device and reads back token ids.
 * Traced prefill (``GEMMA4_PREFILL_TRACE=1``, tt/prefill_trace.py): one-row prefill passes replay per-length traces
-  captured in ``warmup`` (before the decode traces) or at a length's first use; their inputs and outputs are
-  allocated with the core, before any capture.
+  captured at a length's first use (``warmup`` compiles them); their inputs and outputs are allocated with the core,
+  before any capture.
 * Trace safety: every program is compiled before the first capture (``warmup``). A prefill that still needs a new
-  program after capture is caught (program-cache misses are forbidden while traces live), the traces are released,
+  program after capture is caught (program-cache misses are forbidden while decode or prefill traces live), all
+  traces are released,
   the prefill runs again with compilation allowed, and the decode traces are captured again before the next decode.
 """
 
@@ -308,9 +309,14 @@ class Gemma4Generator:
         return x.view(-1, x.shape[-1])[:rows, :VOCAB].float()  # view, then convert only the live rows
 
     # -------------------------------------------------------------- prefill
+    def _prefill_tracer(self):
+        return getattr(getattr(self.core, "prefill_engine", None), "tracer", None)
+
     def _guarded(self, fn):
-        """Run eager work after capture; a program-cache miss releases the traces and reruns with compilation."""
-        if not self.traces:
+        """Run eager work after capture; a program-cache miss releases the traces (decode and traced prefill) and
+        reruns with compilation."""
+        tracer = self._prefill_tracer()
+        if not self.traces and not (tracer is not None and tracer.has_traces()):
             return fn()
         set_misses_allowed(self.mesh, False)  # through the helper: traced prefill captures restore this state
         try:
@@ -322,6 +328,8 @@ class Gemma4Generator:
             set_misses_allowed(self.mesh, True)
         self.stats["prefill_cache_misses"] += 1
         self.release_traces()
+        if tracer is not None:
+            tracer.release()
         gc.collect()  # the failed attempt's tensors are held by the exception's frames until collected
         return fn()
 
@@ -358,7 +366,7 @@ class Gemma4Generator:
             return torch.where(torch.tensor(emit), ids, torch.zeros_like(ids)).reshape(rows, 1)
 
         out = self._guarded(run)
-        tracer = getattr(getattr(self.core, "prefill_engine", None), "tracer", None)
+        tracer = self._prefill_tracer()
         if tracer is not None:
             for k, v in tracer.stats.items():
                 self.stats["prefill_" + k] = v

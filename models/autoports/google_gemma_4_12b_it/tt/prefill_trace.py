@@ -28,7 +28,8 @@ persistent allocations.
 Only one-row calls run traced (vLLM's batched prefill of several rows runs eagerly), through
 ``Gemma4Prefill.forward`` with a KV layout. A pass whose length has no slot, or whose tables cannot be expressed (a
 row owning block 0), runs the eager pass. A pass whose length has no trace yet runs eagerly on the device inputs
-(compiling its programs) and is captured right after, so the next pass of that length replays. Traced and eager
+(compiling its programs) and is captured at the end of the call, after every eager pass (no program is compiled
+after a capture), so the next pass of that length replays. Traced and eager
 passes give the same bits (tests/test_prefill.py trace), so a row's chunks may take either.
 """
 
@@ -349,16 +350,28 @@ class PrefillTracer:
         return tuple(int(k.buffer_address()) for kv_i in kv if kv_i is not None for k in kv_i)
 
     # ------------------------------------------------------------------------------------------------ forward
-    def _ensure_trace(self, slot, kv, layout, key):
-        """Run the pass eagerly on slot's inputs (compiling its programs), then capture it for the next call."""
+    def has_traces(self) -> bool:
+        return self.head_tid is not None or any(s.tid is not None for s in self.slots.values())
+
+    def _eager_slot(self, slot, kv, layout):
+        """Run the pass eagerly on slot's inputs (compiling its programs); its trace is captured by _capture_pending."""
         if slot.tid is not None:
             ttnn.release_trace(self.dev, slot.tid)
             slot.tid = None
         self._body(slot, kv, layout)
         self.stats["eager_dev_passes"] += 1
-        slot.tid = capture(self.dev, lambda: self._body(slot, kv, layout))
-        slot.key = key
-        self.stats["captures"] += 1
+
+    def _capture_pending(self, slots, kv, layout, key, head):
+        """Capture after every eager pass of the call: a program compiled after a capture holds its first tensors in
+        the program cache, which the trace allocation tracker reports as live buffers at that trace's replay.
+        A capture only records commands, so the slots' current inputs do not matter."""
+        for slot in slots:
+            slot.tid = capture(self.dev, lambda: self._body(slot, kv, layout))
+            slot.key = key
+            self.stats["captures"] += 1
+        if head:
+            self.head_tid = capture(self.dev, self._head_body)
+            self.stats["captures"] += 1
 
     def forward(self, tokens, starts, ends, page_tables, kv, layout):
         """Logits [1, 1, 32, vocab] (a fresh copy) of the call's one row, or None if the call must run eagerly."""
@@ -369,6 +382,7 @@ class PrefillTracer:
         if tokens.dim() == 1:
             tokens = tokens[None]
         key = self._kv_key(kv)
+        pending = []
         for segs in passes:
             seg = segs[0]
             slot = self.slots.get(seg.P) if len(segs) == 1 else None
@@ -384,18 +398,21 @@ class PrefillTracer:
                 self.stats["eager_passes"] += 1
                 continue
             self.write(slot, host, layout)
-            if slot.tid is not None and slot.key == key:
+            if slot.tid is not None and slot.key == key and slot not in pending:
                 ttnn.execute_trace(self.dev, slot.tid, cq_id=0, blocking=False)
                 self.stats["traced_passes"] += 1
             else:
-                self._ensure_trace(slot, kv, layout, key)
-        if self.head_tid is not None:
-            ttnn.execute_trace(self.dev, self.head_tid, cq_id=0, blocking=False)
-        else:
+                self._eager_slot(slot, kv, layout)
+                if slot not in pending:
+                    pending.append(slot)
+        head = self.head_tid is None
+        if head:
             self._head_body()
-            self.head_tid = capture(self.dev, self._head_body)
-            self.stats["captures"] += 1
-        return ttnn.clone(self.logits_buf, memory_config=DRAM)
+        else:
+            ttnn.execute_trace(self.dev, self.head_tid, cq_id=0, blocking=False)
+        out = ttnn.clone(self.logits_buf, memory_config=DRAM)
+        self._capture_pending(pending, kv, layout, key, head)
+        return out
 
     def warmup(self, kv, layout, capture_now=False):
         """Compile every pass length and the head on dummy inputs (all tables name block 0, the null block).
@@ -406,19 +423,17 @@ class PrefillTracer:
         if not self.layout_ok(layout):
             return
         key = self._kv_key(kv)
+        pending = []
         for slot in self.slots.values():
             if slot.tid is not None and slot.key == key:
                 continue
             self.reset(slot)
-            if capture_now:
-                self._ensure_trace(slot, kv, layout, key)
-            else:
-                self._body(slot, kv, layout)
-                self.stats["eager_dev_passes"] += 1
+            self._eager_slot(slot, kv, layout)
+            pending.append(slot)
         self._head_body()
-        if capture_now and self.head_tid is None:
-            self.head_tid = capture(self.dev, self._head_body)
-            self.stats["captures"] += 1
+        ttnn.deallocate(ttnn.clone(self.logits_buf, memory_config=DRAM))  # compiles forward's output copy
+        if capture_now:
+            self._capture_pending(pending, kv, layout, key, self.head_tid is None)
         ttnn.synchronize_device(self.dev)
 
     def release(self):
