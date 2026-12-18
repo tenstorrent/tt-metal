@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Prefill router compute: p = sigmoid(logit), key = p + bias, fp32 (unpack-to-dest fp32 on cb_logit and cb_bias).
 #include <cstdint>
+#include "api/compute/cb_api.h"
+#include "api/compute/reg_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/tile_move_copy.h"

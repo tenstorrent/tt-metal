@@ -4,6 +4,8 @@
 //   Y[:, n] = H W2[n, :]^T                         (n = 0..23 latent tiles)                 -> cb_y (mt tiles per n)
 // Weights are [N, K] tiles (in1 transpose). fp32 DEST, 4 tiles per acquire.
 #include <cstdint>
+#include "api/compute/cb_api.h"
+#include "api/compute/reg_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"

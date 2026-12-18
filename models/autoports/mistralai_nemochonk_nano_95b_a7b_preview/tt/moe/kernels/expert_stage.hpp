@@ -90,6 +90,7 @@ FORCE_INLINE void expert_reader(
 #if defined(COMPILE_FOR_TRISC)
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/cb_api.h"
+#include "api/compute/reg_api.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/experimental/custom_mm.h"

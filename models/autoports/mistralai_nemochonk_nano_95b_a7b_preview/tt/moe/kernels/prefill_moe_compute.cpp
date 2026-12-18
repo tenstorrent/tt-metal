@@ -6,6 +6,8 @@
 //                                                          -> cb_yrm (32 rows x 128 bf16 per (nb, m))
 // Weights are [N, K] tiles (in1 transpose). fp32 DEST (4 tiles per half).
 #include <cstdint>
+#include "api/compute/cb_api.h"
+#include "api/compute/reg_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
 #include "api/compute/tilize.h"

@@ -23,6 +23,8 @@
 
 #if defined(COMPILE_FOR_TRISC)
 #include "api/compute/compute_kernel_api.h"
+#include "api/compute/cb_api.h"
+#include "api/compute/reg_api.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/bcast.h"
 #include "api/compute/reduce.h"
