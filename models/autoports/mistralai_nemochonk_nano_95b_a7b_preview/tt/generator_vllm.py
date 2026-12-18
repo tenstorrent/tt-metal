@@ -131,7 +131,9 @@ class NemoChonkForCausalLM:
         self.gen = generator
         self.mesh_device = generator.mesh
         self.max_batch_size = generator.B
-        self.tt_supported_decode_batch_sizes = [generator.B]
+        # decode buckets with a captured trace each (generator.buckets; NEMOCHONK_DECODE_BUCKETS, default [B]): the plugin
+        # pads decode to the smallest one >= the active rows
+        self.tt_supported_decode_batch_sizes = list(generator.buckets)
         self.model_capabilities = dict(type(self).model_capabilities)
         self.kv_cache = None
         self.stats_path = os.environ.get("NEMOCHONK_STATS_PATH")

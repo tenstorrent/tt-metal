@@ -163,6 +163,9 @@ def dram_bank_cores(mesh, per_bank: int, noc=ttnn.NOC.NOC_0, skip: int = 0):
     return out
 
 
+_SHARED_WEIGHTS = {}  # (mesh id, cache name, layout key) -> DRAM weight tensor (Streamers.build_weights)
+
+
 class Streamers:
     """A STREAMER role: cores, ring, job table; builds the weight tensor and runtime args."""
 
@@ -304,8 +307,14 @@ class Streamers:
                         [(j.name, self._chip_weight(j, 0).shape, j.ct, self.nts(j), j.experts)
                          + ((self.rt, "kmajor") if j.kmajor else ()) for j in self.jobs]))
             key = hashlib.sha1(sig.encode()).hexdigest()[:12]
-            self.weight_tensor = cached(self.mesh, f"fused/{cache_name}_{key}", lambda: self._full(chips, nbanks, T),
-                                        ttnn.ShardTensorToMesh(self.mesh, dim=0), self.wdtype, mem=mc)
+            # one device copy per stream layout in the process (decode buckets: programs of the same layout share it;
+            # weights are read-only)
+            mk = (id(self.mesh), cache_name, key)
+            if mk not in _SHARED_WEIGHTS:
+                _SHARED_WEIGHTS[mk] = cached(self.mesh, f"fused/{cache_name}_{key}",
+                                             lambda: self._full(chips, nbanks, T),
+                                             ttnn.ShardTensorToMesh(self.mesh, dim=0), self.wdtype, mem=mc)
+            self.weight_tensor = _SHARED_WEIGHTS[mk]
             self.prog.io_tensors.append(self.weight_tensor)
             return self.weight_tensor
         full = self._full(chips, nbanks, T)

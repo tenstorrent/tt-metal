@@ -51,6 +51,15 @@ DEVICE_GRAMMAR = os.environ.get("NEMOCHONK_DEVICE_GRAMMAR", "1") == "1"
 # 64 (ttnn.sampling's 64-candidate variant) passes tests/test_sampler_card.py but costs +35 us per sampler step, so it is
 # opt-in (serving/README.md "64 candidates").
 SAMPLER_CANDIDATES = int(os.environ.get("NEMOCHONK_SAMPLER_CANDIDATES", "32"))
+# Decode buckets (opt-in until the bucket-switching check passes): NEMOCHONK_DECODE_BUCKETS="1,16" builds one DecodeStep
+# and one model trace per bucket; a step runs the smallest bucket that holds every active row (rows are compact: the
+# plugin condenses them, slot = row). The largest bucket is always max_batch. Default: max_batch only.
+DECODE_BUCKETS = os.environ.get("NEMOCHONK_DECODE_BUCKETS", "")
+
+
+def decode_buckets(max_batch):
+    got = {int(v) for v in DECODE_BUCKETS.replace(" ", "").split(",") if v} if DECODE_BUCKETS else set()
+    return sorted({b for b in got if 1 <= b < max_batch} | {max_batch})
 
 
 class QB2Sampling(TTSampling):
@@ -146,8 +155,12 @@ class NemoGenerator:
         if DEVICE_GRAMMAR:
             self.sampler.enable_device_grammar()
             self.grammar_enabled = True
-        self.step = None  # DecodeStep, built in allocate_caches
-        self.model_trace = None
+        self.buckets = decode_buckets(max_batch)
+        self.bucket = self.buckets[-1]  # bucket of the next decode step (refresh_inputs)
+        self.steps = {}  # bucket -> DecodeStep, built in allocate_caches
+        self.step = None  # the largest bucket's DecodeStep
+        self.model_traces = {}  # bucket -> model trace id
+        self.model_trace = None  # the current bucket's (None: not captured)
         self.sample_trace = None
         self.sample_trace_grammar = None
         self._caches_sig = None
@@ -184,7 +197,11 @@ class NemoGenerator:
         else:
             from .decode import DecodeStep  # fused block programs (tt/fused + stage roles)
 
-            self.step = DecodeStep(self.mesh, self.model, caches, self.B, page_table_width=self.W)
+            # one step per bucket over the same inputs (tokens / positions / page table / logits of max_batch rows:
+            # a bucket-b step reads rows < b); residents of all buckets side by side (L1 contract checked per build)
+            self.steps = {b: DecodeStep(self.mesh, self.model, caches, b, page_table_width=self.W)
+                          for b in reversed(self.buckets)}
+            self.step = self.steps[self.B]
         return caches
 
     def warm_prefill(self, max_tokens: int, num_kv_blocks: int):
@@ -250,6 +267,10 @@ class NemoGenerator:
         self._copy(v, self.tokens, "token_refreshes")
         self._copy(p, self.positions, "position_refreshes")
         self.h_tokens, self.h_pos = v.flatten()[: self.B].clone(), p.clone()
+        act = (p >= 0).nonzero()
+        need = int(act.max()) + 1 if act.numel() else 1
+        self.bucket = next(b for b in self.buckets if b >= need)
+        self.model_trace = self.model_traces.get(self.bucket)
         if page_table is not None:
             self.refresh_page_table(page_table)
 
@@ -330,9 +351,14 @@ class NemoGenerator:
         return full.reshape(SAMPLE_ROWS, VOCAB)[list(rows)]
 
     # ------------------------------------------------------------------ decode
-    def _model_step(self):
-        self.step(self.tokens, self.positions, self.page_table, self.logits)
+    def _model_step(self, bucket=None):
+        self.steps[bucket or self.bucket](self.tokens, self.positions, self.page_table, self.logits)
         ttnn.plus_one(self.positions, skip_negative_entries=True)
+
+    def _capture_models(self):
+        for b in self.buckets:
+            self.model_traces[b] = self._capture(lambda b=b: self._model_step(b))
+        self.model_trace = self.model_traces[self.bucket]
 
     def _sample_step(self, grammar=False):
         self.sampler(self.logits, tt_out_tok=self.tokens, apply_grammar=grammar)
@@ -351,7 +377,7 @@ class NemoGenerator:
         return tid
 
     def prepare_traces(self):
-        if INTERIM or self.model_trace is not None:
+        if INTERIM or self.model_traces:
             return
         if self.step is None:
             raise RuntimeError("allocate_caches first")
@@ -359,14 +385,15 @@ class NemoGenerator:
         saved = [self._read0(t).clone() for t in (self.tokens, self.positions, self.sampler.seeds_tt_tensor)]
         self._copy(torch.full((self.B,), -1, dtype=torch.int32), self.positions, "warmup")
         saved_logits = ttnn.clone(self.logits)
-        self._model_step()
+        for b in self.buckets:
+            self._model_step(b)
         self._sample_step()
         if self.grammar_enabled:
             self._sample_step_grammar()  # compile the grammar-on variant (staged mask: all-allowed unless updated)
         ttnn.synchronize_device(self.mesh)
         for host, t in zip(saved, (self.tokens, self.positions, self.sampler.seeds_tt_tensor)):
             self._copy(host, t, "warmup_restore")
-        self.model_trace = self._capture(self._model_step)
+        self._capture_models()
         self.sample_trace = self._capture(self._sample_step)
         if self.grammar_enabled:
             self.sample_trace_grammar = self._capture(self._sample_step_grammar)
@@ -375,7 +402,8 @@ class NemoGenerator:
         self.stats["trace_captures"] += 1
 
     def _traces(self):
-        return [t for t in (self.model_trace, self.sample_trace, self.sample_trace_grammar) if t is not None]
+        return [t for t in (*self.model_traces.values(), self.sample_trace, self.sample_trace_grammar)
+                if t is not None]
 
     def _traces_unsafe(self):
         if not TRACKING:
@@ -389,13 +417,13 @@ class NemoGenerator:
         """Capture on first use; re-capture when a buffer allocated after the capture is still alive (see TRACKING)."""
         if INTERIM:
             return
-        if self.model_trace is None:
+        if not self.model_traces:
             self.prepare_traces()
         elif self._traces_unsafe():
             t = time.perf_counter()
             grammar = self.sample_trace_grammar is not None
             self.release_traces()
-            self.model_trace = self._capture(self._model_step)
+            self._capture_models()
             self.sample_trace = self._capture(self._sample_step)
             if grammar:
                 self.sample_trace_grammar = self._capture(self._sample_step_grammar)
@@ -408,7 +436,11 @@ class NemoGenerator:
         Traces own no allocations here (all persistent), so they are kept."""
 
     def release_traces(self):
-        for name in ("model_trace", "sample_trace", "sample_trace_grammar"):
+        for tid in self.model_traces.values():
+            ttnn.release_trace(self.mesh, tid)
+        self.model_traces = {}
+        self.model_trace = None
+        for name in ("sample_trace", "sample_trace_grammar"):
             tid = getattr(self, name)
             if tid is not None:
                 ttnn.release_trace(self.mesh, tid)
@@ -437,8 +469,9 @@ class NemoGenerator:
         if INTERIM:
             return self._forward_interim()
         self.ensure_traces()
-        ttnn.execute_trace(self.mesh, self.model_trace, cq_id=0, blocking=False)
+        ttnn.execute_trace(self.mesh, self.model_traces[self.bucket], cq_id=0, blocking=False)
         self.stats["decode_steps"] += 1
+        self.stats[f"decode_steps_b{self.bucket}"] += 1
 
     def sample_decode(self, *, grammar: bool = False):
         """Sampler step on self.logits -> self.tokens (the next decode input) and seed advance. grammar=True applies
