@@ -50,6 +50,12 @@ class Prefill:
                 if self.later_gdp_mode is not None and i >= self.ordered_layers:
                     mode = self.later_gdp_mode
                 pair = ProjectionPair(layer, mode=mode if kind == "M" else 0)
+                if kind == "*" and self.table.shape[-1] * 32 >= 262144 and pair.stage.long_shards is None:
+                    # Keep the same canonical merge order on all suffix
+                    # buckets. Only the 512-row window uses six shards.
+                    pair.stage.hybrid, pair.stage.hybrid_native = True, False
+                    pair.stage.long_shards = 6
+                    pair.stage.split_merge = True
                 op, _, _ = pair.bind_wide(
                     self.exchange, src, dst, rows, metadata=self.metadata, cache=cache[i], table=self.table
                 )

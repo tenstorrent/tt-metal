@@ -1,4 +1,4 @@
-Current item: Balance assignment across the three prompt expert pipelines | Started 2026-12-18T06:58:28Z | Next: Compare pair and weighted schedules, then retime 32K | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Integrate six-shard long context attention and verify full KV capacity | Started 2026-12-18T07:00:43Z | Next: Diagnose paired expert routing and quantify schedule savings | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -693,3 +693,5 @@ At full concurrency the scheduler dispatched B16 steps at 29.94, 30.11 and 26.94
 06:58 UTC. 1797577047 ecc1925d15 T2048, last W2 panels finish on the three pipelines at 6315/6866/7017 µs L5, 6437/7000/7116 µs L14, 6008/6634/6738 µs L27. Last L5 sum follows at 7087, only 70 µs after actual slowest. Distribute one extra group to the first lane every 6, 7 or 8 rounds, aiming for a 0.22 ms gain per E from 5.31 ms to 5.09 with inverse-latency assignment. Estimate 0.10 h. 1797577066 packed standalone 4793 µs, omitting weight reads 4790, gather 4437, math except first k 4503, reorder 4802, scatter 4793, W1 activation 4534, all 1340. 1797577000 all dense layers exact at all sizes, dual-NoC slower at T2048. Keep pipeline 1.
 
 1797577110 16663fdf7a pair prototype fails T513 fp32 projected error 0.950 vs 0.00204 control. Add a diagnostic copy of 32 pre-W1 and 32 post-W1 elements into unused standalone-check output padding, localize first mismatch. Budget 0.10 h. No paired path active in the server.
+
+07:00 UTC. 1797577158 16663fdf7a six-shard canonical long-table schedule with split merge, L1 norm and split direct KV exact through synthetic 131072 prefix, T2048 elapsed 2.438/8.818/13.745 µs/token at prefixes 0/31744/131072 vs 2.905/9.567/15.405 without L1 norm and split KV/direct. Use throughout long tables from 262144. Verify all traces, 128 through 32768 with million capacity, estimate 0.09 h incl. queue. 1797577133 normal table 384-row attention passed exact output and cache, 2.338/4.267/5.715/7.084/9.745 µs/token at 0/2048/16384/30720/31744. Investigate further before enabling as scheduling overhead may offset ~0.07 s gain.
