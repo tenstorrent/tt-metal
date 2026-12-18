@@ -73,7 +73,7 @@ def check_bounds(stats, routing):
 
 
 class Harness:
-    def __init__(self, md, forced, nl=None):
+    def __init__(self, md, forced, nl=None, B=1):
         from qwen4_ref import Qwen4Ref
         from tt.fused.decoder import Qwen4Decoder
         from tt.fused.lmhead import LmHead
@@ -89,17 +89,19 @@ class Harness:
         W = Qwen4Weights(md)
         W.load_all(verbose=False)
         self.W, self.cfg = W, W.cfg
-        nb = 32  # 2048 positions for slot 0
-        self.st = Qwen4State(md, W.cfg, num_blocks=nb, max_blocks_per_user=nb)
-        self.st.page_table[0] = np.arange(nb)
+        nb = 32  # 2048 positions per slot
+        self.B = B
+        self.st = Qwen4State(md, W.cfg, num_blocks=nb * B, max_blocks_per_user=nb)
+        for s in range(B):  # slot s: blocks in a slot-specific scrambled order
+            self.st.page_table[s] = s * nb + (np.arange(nb) if s == 0 else np.random.default_rng(s).permutation(nb))
         self.P = Qwen4Prefill(md, W, self.st, ref=self.ref, max_chunk=4096)
         t1 = time.time()
         # one decoder per process (each owns its shared L1 receive slots); the decoder's own LM head is replaced by
         # one that also writes the full logits (dbg_logits), on the same final hyper state / params / tokens
         self.is_forced = forced
-        self.dec = Qwen4Decoder(md, W.L, self.st, B=1, n_layers=nl, lm_head=False, forced=forced)
+        self.dec = Qwen4Decoder(md, W.L, self.st, B=B, n_layers=nl, lm_head=False, forced=forced)
         d = self.dec
-        self.lm = LmHead(d.sh, W.L, 1, d.h_final, d.params, d.tokens, dbg_logits=True) if nl is None else None
+        self.lm = LmHead(d.sh, W.L, B, d.h_final, d.params, d.tokens, dbg_logits=True) if nl is None else None
         self.ple = PleHost(self.ref, li=self.cfg.ple_layers[0], ctx=self.st.ple_ctx)
         used, tot = dram_used_per_chip(md)
         print(
@@ -181,6 +183,51 @@ class Harness:
         )
         return out
 
+    def run_batch(self, toks, routing, p0s, gl, routes=None):
+        """B slots in lockstep, slot s prefilled to p0s[s], then teacher-forced; KL / top-1 computed per step on the
+        host (all 32 logits rows of the LM head). Returns {slot: (kl [T], agree [T], scored [T])}."""
+        ttnn = self.ttnn
+        forced = routing == "forced"
+        assert forced == self.is_forced
+        d, T, B = self.dec, len(toks), self.B
+        t0 = time.time()
+        for s in range(B):
+            self.P.prefill(toks[: p0s[s]], s, 0)
+            self.P.decode_handoff(s, p0s[s])
+        ttnn.synchronize_device(self.md)
+        t_pf = time.time() - t0
+        kl = torch.full((B, T), float("nan"))
+        agree = torch.zeros(B, T, dtype=torch.bool)
+        scored = torch.zeros(B, T, dtype=torch.bool)
+        nsteps = T - 1 - min(p0s)
+        t0 = time.time()
+        for i in range(nsteps):
+            ps = [min(p0s[s] + i, T - 1) for s in range(B)]  # finished slots keep decoding the last token (unscored)
+            tk = torch.zeros(32, dtype=torch.long)
+            tk[:B] = toks[torch.as_tensor(ps)]
+            d.write_tokens(tk)
+            if forced:
+                for li in d.moe:
+                    d.set_forced(li, torch.stack([routes[li][p] for p in ps]))
+            d.run_a()
+            self.ttnn_write_emb(d, {s: int(tk[s]) for s in range(B)})
+            d.run_b()
+            self.lm.run(0)
+            lg = ttnn.to_torch(self.lm.lg, mesh_composer=ttnn.ConcatMeshToTensor(self.md, dim=0))
+            lg = torch.cat([lg[:B], lg[32 : 32 + B]], dim=1).double()
+            live = [s for s in range(B) if p0s[s] + i < T - 1]
+            ref = gl[torch.as_tensor([ps[s] for s in live])].double()
+            lp, lq = torch.log_softmax(ref, -1), torch.log_softmax(lg[live], -1)
+            k = (lp.exp() * (lp - lq)).sum(-1)
+            a = ref.argmax(-1) == lg[live].argmax(-1)
+            for j, s in enumerate(live):
+                kl[s, ps[s]], agree[s, ps[s]], scored[s, ps[s]] = float(k[j]), bool(a[j]), True
+            if i % 200 == 0:
+                print(f"  [{routing}:B{B}] step {i} ({time.time() - t0:.0f} s)", flush=True)
+        dt = time.time() - t0
+        print(f"  [{routing}:B{B}] prefill {t_pf:.0f} s; {nsteps} steps {dt:.0f} s ({dt / nsteps * 1e3:.0f} ms/step)")
+        return kl, agree, scored
+
     def ttnn_write_emb(self, d, tokens):
         from tt.fused.ple import write_emb
 
@@ -192,6 +239,8 @@ def main():
     ap.add_argument("--runs", default="free:128,free:1024")
     ap.add_argument("--steps", type=int, default=None)
     ap.add_argument("--tag", default="")
+    ap.add_argument("--B", type=int, default=1, help="B > 1: one lockstep run, slot s prefilled to P + s * stride")
+    ap.add_argument("--stride", type=int, default=16)
     a = ap.parse_args()
     from host_acc_study import all_stats
     from tt.fused.common import open_q4_mesh
@@ -210,7 +259,44 @@ def main():
     dev_lg = {}
     try:
         assert len({r for r, _ in runs}) == 1, "one routing per process (one decoder)"
-        H = Harness(md, runs[0][0] == "forced", nl)
+        H = Harness(md, runs[0][0] == "forced", nl, B=a.B)
+        if a.B > 1:
+            routing, p0 = runs[0]
+            p0s = [p0 + s * a.stride for s in range(a.B)]
+            kl, agree, scored = H.run_batch(toks, routing, p0s, gl, routes)
+            per = []
+            for s in range(a.B):
+                r = role.clone()
+                r[1:][~scored[s, :-1]] = -1
+                st = all_stats(torch.nan_to_num(kl[s], nan=0.0), agree[s], r, section)
+                per.append(dict(p0=p0s[s], stats=st, bounds=check_bounds(st, routing)))
+                h = st["headline"]
+                nout = sum(not b["ok"] for b in per[-1]["bounds"])
+                print(
+                    f"[{routing}:B{a.B} slot {s} P={p0s[s]}] headline KL {h['kl_mean']:.4f} p95 {h['kl_p95']:.4f} "
+                    f"top1 {h['top1']:.4f} n={h['n']} | b512p {st['b512p']['kl_mean']:.4f} assistant "
+                    f"{st['assistant']['kl_mean']:.4f}/{100 * st['assistant']['top1']:.1f}% | out of bounds: {nout}",
+                    flush=True,
+                )
+            # pooled over slots (every (slot, position) pair once)
+            m = scored.flatten()
+            pooled_kl, pooled_ag = kl.flatten()[m], agree.flatten()[m]
+            res[f"{routing}:B{a.B}"] = dict(
+                per_slot=per,
+                pooled=dict(
+                    n=int(m.sum()),
+                    kl_mean=float(pooled_kl.mean()),
+                    kl_p95=float(pooled_kl.quantile(0.95)),
+                    top1=float(pooled_ag.float().mean()),
+                ),
+                slots_out_of_bounds=[s for s in range(a.B) if any(not b["ok"] for b in per[s]["bounds"])],
+            )
+            print(f"[{routing}:B{a.B}] pooled (all roles) {json.dumps(res[f'{routing}:B{a.B}']['pooled'])}")
+            print(f"[{routing}:B{a.B}] slots out of bounds: {res[f'{routing}:B{a.B}']['slots_out_of_bounds']}")
+            torch.save(
+                dict(kl=kl, agree=agree, scored=scored, p0s=p0s), os.path.join(OUT, f"{routing}_B{a.B}{a.tag}.pt")
+            )
+            runs = []
         for routing, p0 in runs:
             name = f"{routing}:{p0}"
             lg = H.run(toks, routing, p0, a.steps, routes)
