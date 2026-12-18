@@ -16,10 +16,15 @@ from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.tests.te
 SRC = f"{KERNEL_DIR}/nop_role.cpp"
 
 
-def build(mesh, name, *, cores, groups=1, rt_words=0, common_words=0, cbs=0, sems=0, wait_us=0.0):
+def build(mesh, name, *, cores, groups=1, rt_words=0, common_words=0, cbs=0, sems=0, wait_us=0.0, tag=0,
+          contiguous=False, cb_cores=None):
     p = FusedProgram(mesh, name)
-    chunks = [cores[i::groups] for i in range(groups)] if groups > 1 else [cores]
-    defines = ["NOP_WAIT"] if wait_us else []
+    if groups > 1 and contiguous:
+        n = (len(cores) + groups - 1) // groups
+        chunks = [cores[i * n:(i + 1) * n] for i in range(groups)]
+    else:
+        chunks = [cores[i::groups] for i in range(groups)] if groups > 1 else [cores]
+    defines = (["NOP_WAIT"] if wait_us else []) + [f"PROBE_CFG_{tag}"]  # distinct program-cache entries
     com = [int(wait_us * 1350)] + [7] * max(0, common_words - 1) if (wait_us or common_words) else []
     for gi, ch in enumerate(chunks):
         per = {r: (lambda chip, c, gi=gi: [(c.x * 131 + c.y * 17 + k + gi) & 0xFFFF for k in range(rt_words)])
@@ -27,7 +32,7 @@ def build(mesh, name, *, cores, groups=1, rt_words=0, common_words=0, cbs=0, sem
         p.add_role(Role(f"nop{gi}", SRC, {}, [Variant(ch)], defines=defines,
                         common={r: com for r in ("ncrisc", "brisc", "trisc")} if com else {}, per_core=per))
     for i in range(cbs):
-        p.cb(f"cb{i}", cores, ttnn.bfloat16, 2)
+        p.cb(f"cb{i}", cb_cores or cores, ttnn.bfloat16, 2)
     for i in range(sems):
         p.sem(f"s{i}", cores)
     p.io_tensors += _dummies(mesh)
@@ -54,9 +59,14 @@ def main():
         g = mesh.compute_with_storage_grid_size()
         grid = [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
         one = grid[:1]
+        checker = [c for c in grid if (c.x + c.y) % 2 == 0]  # 55 cores, 55 single-core ranges
         configs = [
             ("1 core", dict(cores=one)),
             ("grid, 1 range", dict(cores=grid)),
+            ("grid, 8 contiguous groups", dict(cores=grid, groups=8, contiguous=True)),
+            ("checker 55 cores (55 ranges), 1 group", dict(cores=checker)),
+            ("checker 55 cores, 30 CBs", dict(cores=checker, cbs=30)),
+            ("grid 1 range, 30 CBs on checker cores", dict(cores=grid, cbs=30, cb_cores=checker)),
             ("grid, 8 groups", dict(cores=grid, groups=8)),
             ("grid, 32 groups", dict(cores=grid, groups=32)),
             ("grid, 110 groups", dict(cores=grid, groups=len(grid))),
@@ -71,8 +81,8 @@ def main():
             ("grid, 32 groups, rt 64, 30 CBs, 15 sems, kernel 20 us",
              dict(cores=grid, groups=32, rt_words=64, cbs=30, sems=15, wait_us=20.0)),
         ]
-        for name, kw in configs:
-            a, b = build(mesh, name + " a", **kw), build(mesh, name + " b", **kw)
+        for i, (name, kw) in enumerate(configs):
+            a, b = build(mesh, name + " a", tag=i, **kw), build(mesh, name + " b", tag=i, **kw)
             a.run()
             b.run()
             ttnn.synchronize_device(mesh)
