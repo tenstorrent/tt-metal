@@ -98,6 +98,8 @@ VARIANTS = {
     "mm4sdpa4": dict(mm_fidelity=ttnn.MathFidelity.HiFi4, sdpa_fidelity=ttnn.MathFidelity.HiFi4, sdpa_fp32_acc=True),
     "lofi": dict(mm_fidelity=ttnn.MathFidelity.LoFi),
     "gelu_exact": dict(gelu_approx=False),
+    "gelu_approx": dict(gelu_approx=True),
+    "qkv16": dict(qkv_fp32=False),
     "res16": dict(residual_fp32=False),
 }
 

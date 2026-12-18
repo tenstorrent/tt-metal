@@ -84,6 +84,7 @@ class Gemma4Prefill:
         sdpa_fidelity=None,
         sdpa_fp32_acc=None,
         gelu_approx=None,
+        qkv_fp32=None,
     ):
         self.dev = dev
         self.w = weights
@@ -105,8 +106,13 @@ class Gemma4Prefill:
         if sdpa_fp32_acc is None:
             sdpa_fp32_acc = os.environ.get("GEMMA4_PREFILL_SDPA_ACC", "1") == "1"
         if gelu_approx is None:
-            gelu_approx = os.environ.get("GEMMA4_PREFILL_GELU_APPROX", "1") == "1"
+            gelu_approx = os.environ.get("GEMMA4_PREFILL_GELU_APPROX", "0") == "1"
         self.gelu_approx = gelu_approx
+        if qkv_fp32 is None:
+            qkv_fp32 = os.environ.get("GEMMA4_PREFILL_QKV_FP32", "1") == "1"
+        # q/k/v projections, heads, norms and RoPE in fp32: K/V then round once, fp32 -> bfp8 (unbiased; bf16-valued
+        # inputs hit rounding ties that the device breaks away from zero: +0.3% K/V gain)
+        self.qkv_dtype = ttnn.float32 if qkv_fp32 else ttnn.bfloat16
         arch = dev.arch()
         self.mm_cfg = ttnn.init_device_compute_kernel_config(
             arch, math_fidelity=mm_fidelity, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
@@ -185,6 +191,8 @@ class Gemma4Prefill:
         """bf16 -> bfloat8_b without the device's bias: a direct bf16->bfp8 typecast (and any packer bfp8 output)
         rounds magnitudes up (+0.28% least-squares gain measured, scripts/probe/bfp8_conv_probe.py); fp32->bfp8 is
         unbiased, and bf16->fp32 is exact."""
+        if t.dtype == ttnn.float32:
+            return ttnn.typecast(t, ttnn.bfloat8_b)
         t32 = ttnn.typecast(t, ttnn.float32)
         out = ttnn.typecast(t32, ttnn.bfloat8_b)
         ttnn.deallocate(t32)
@@ -302,7 +310,7 @@ class Gemma4Prefill:
                 sin = torch.cat([sin, torch.zeros(sin.shape[0], pad)], 1)
             cos = torch.cat([cos, cos], 1)[None, None]
             sin = torch.cat([sin, sin], 1)[None, None]
-            kw = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=DRAM)
+            kw = dict(dtype=self.qkv_dtype, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=DRAM)
             out[full] = (ttnn.from_torch(cos, **kw), ttnn.from_torch(sin, **kw))
         return out
 
@@ -322,8 +330,8 @@ class Gemma4Prefill:
         if xn.dtype != ttnn.bfloat16:
             xn = ttnn.typecast(xn, ttnn.bfloat16)
         self._t("norm_in")
-        q = self._mm(xn, L["wq"])
-        k = self._mm(xn, L["wk"])
+        q = self._mm(xn, L["wq"], dtype=self.qkv_dtype)
+        k = self._mm(xn, L["wk"], dtype=self.qkv_dtype)
         if full:
             self._t("qkv_mm")
             ttnn.deallocate(xn)
@@ -332,7 +340,7 @@ class Gemma4Prefill:
             )
             ttnn.deallocate(k)
         else:
-            v = self._mm(xn, L["wv"])
+            v = self._mm(xn, L["wv"], dtype=self.qkv_dtype)
             self._t("qkv_mm")
             ttnn.deallocate(xn)
             kvc = ttnn.concat([k, v], dim=-1, memory_config=DRAM)
@@ -354,6 +362,10 @@ class Gemma4Prefill:
         cos, sin = rope[full]
         qr = ttnn.experimental.rotary_embedding_hf(qn, cos, sin, memory_config=DRAM)
         ttnn.deallocate(qn)
+        if qr.dtype != ttnn.bfloat16:
+            q16 = ttnn.typecast(qr, ttnn.bfloat16)
+            ttnn.deallocate(qr)
+            qr = q16
         kr = ttnn.experimental.rotary_embedding_hf(kn, cos, sin, memory_config=DRAM)
         ttnn.deallocate(kn)
         self._t("rope")
@@ -361,6 +373,7 @@ class Gemma4Prefill:
         ttnn.deallocate(kr)
         v8 = self._to_bfp8(vn)
         ttnn.deallocate(vn)
+        self._t("kv_cast")
 
         kc, vc, fk, fv, bs = self._views_for(kv_i, full)
         multi = len(segs) > 1
