@@ -266,6 +266,16 @@ class Gemma4ForCausalLM:
         page_tables_per_layer=None,
         **kwargs,
     ):
+        for key in (
+            "pixel_values",
+            "image_grid_thw",
+            "mm_placeholder_offsets",
+            "mm_placeholder_lengths",
+            "mm_identifiers",
+        ):  # the checkpoint is multimodal; text-only serving gets these empty
+            v = kwargs.pop(key, None)
+            if v is not None and any(x is not None for x in (v if isinstance(v, (list, tuple)) else [v])):
+                raise ValueError(f"multimodal input ({key}) is not supported: text-only serving")
         if kwargs:
             raise TypeError(f"Unsupported prefill options: {list(kwargs)}")
         if kv_cache is not self.cache:
