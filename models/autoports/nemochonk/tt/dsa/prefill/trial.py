@@ -88,6 +88,7 @@ def main():
         "shared_tiles",
         "share_startup",
         "pilot_bins",
+        "balance_tail",
         "handoff_tail",
         "local_pilot",
         "aligned_loaders",

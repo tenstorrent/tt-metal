@@ -98,6 +98,7 @@ class DSA:
     share_startup = False
     ring_pairs = 0
     pilot_bins = False
+    balance_tail = False
     handoff_tail = False
     local_pilot = False
     aligned_loaders = False
@@ -284,6 +285,7 @@ class DSA:
                     share_startup=self.share_startup,
                     ring_pairs=self.ring_pairs,
                     pilot_bins=self.pilot_bins,
+                    balance_tail=self.balance_tail,
                     handoff_tail=self.handoff_tail,
                     local_pilot=self.local_pilot,
                     aligned_loaders=self.aligned_loaders,

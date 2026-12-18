@@ -141,6 +141,11 @@ class Prefill:
                         assert cache[i][0].shape[-1] == 512
                         pair.stage.block_qk = True
                         pair.stage.early_stream = True
+                        # Above 32K, seven additional workers read the last
+                        # shard of the BF16 million-token scan. Only the
+                        # 512-row, six-shard shape binds the extra workers.
+                        if model.bf16_million:
+                            pair.stage.striped_tail = True
                 op, _, _ = pair.bind_wide(
                     self.exchange, src, dst, rows, metadata=self.metadata, cache=cache[i], table=self.table
                 )

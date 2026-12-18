@@ -107,6 +107,7 @@ def check(mesh, ckpt, args):
             pair.stage.share_startup = False
             pair.stage.ring_pairs = 0
             pair.stage.pilot_bins = False
+            pair.stage.balance_tail = False
             pair.stage.handoff_tail = False
             pair.stage.local_pilot = False
             pair.stage.aligned_loaders = False
