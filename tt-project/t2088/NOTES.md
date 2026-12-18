@@ -4,7 +4,7 @@ Order o1133 (message id 7193). One blx04 broker job (folder `/home/smarton/fasth
 `tt-project/t2088/job-s4.spec`), no code change, nothing lands. Nobody listened to any clip: every row below is a
 machine read. A recognizer's text judges no word right or wrong.
 
-## Written before the job (18:20 PST 12-17), not rewritten after
+## Written before the job (18:16 PST 12-17), not rewritten after
 
 ### Baseline block
 - Local controls, from job 494 (task 2087, same request, same start noise of job 478, seed 42): J (job 432's own
@@ -144,4 +144,20 @@ blx04 reason: the HyperFlow 8 weights, job 432's inputs, job 494's controls and 
 `/home/smarton/fasth3/private/t2073-flash-sound/listen/hf8-split-<arm>-s<seed>-raw.wav`.
 
 ## State
-- 18:22 PST: kit ready, nothing sent yet.
+- 18:17 PST: blx04 broker job 499 submitted and running (chain `chain2082.sh s4`, detached as chain2082-s4 of run 8514;
+  done marker `/home/smarton/fasth3/data/t2082/kit/chain2082-s4.done`). The job's exit is 0 (all 15 clips) or 7 (time
+  ran out before the last clips: fine, the extras are last). Do not resend for missing extras.
+- The after-job read is detached too (after2088 of run 8514, rc file
+  `tt-project/state/runs/8514/after2088.rc`): it waits for the done marker and writes
+  `/home/smarton/fasth3/data/t2080/sound/t2082/s4/` (ROWS.txt, SUM.txt, rows-s4.jsonl, rows-s4-lines.jsonl, look/).
+- Change ledger #11699 on yyz2-c31u02 (reader folder `/mnt/raid/smarton/fasth3-t1735/t2088`), open.
+
+## Next steps (after after2088.rc exists)
+1. `cat /home/smarton/fasth3/data/t2080/sound/t2082/s4/SUM.txt`: the stop check first. If it fails: report that, read no arm.
+2. Look at the contact sheets `.../s4/look/hf8-swap-sheet-*.png` (frames 0, 17, 120, 242 of every clip) with my own eyes.
+3. `ttp note "FIRST: ..."` (stop check and seed 42), `ttp note "ROWS ..."` (all rows, files, one sentence per arm against
+   the reading rule). Each says: nobody listened; a recognizer's text judges no word.
+4. `ttp obligation receipt o1133 "<evidence>" --milestone hf8-prompt-split-rows`.
+5. Box hours: check `bin/fasth3-box-hours` has job 499 (chainlib may book it), else add it.
+6. Remove the reader folder (the ledger's undo), `ttp machines change close 11699`.
+7. State here, tp-commit, `tp-commit --check`, result.json: `message` (the chat answer), `cells`, `no_push`.
