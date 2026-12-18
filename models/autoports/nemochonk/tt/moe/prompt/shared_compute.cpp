@@ -20,16 +20,16 @@ void kernel_main() {
     cb_pop_front(5, 3);
     cb_pop_front(6, 1);
 #ifdef NEMO_STREAM_SHARED
-    compute_kernel_hw_startup(25, 25, 27);
-    fast_tilize_init_with_dt<true>(25, 6, 27);
+    compute_kernel_hw_startup(25, 25, 24);
+    fast_tilize_init_with_dt<true>(25, 6, 24);
     for (uint32_t row = 0; row < NEMO_STREAM_SHARED; row += 32) {
         cb_wait_front(25, 8);
-        cb_reserve_back(27, 6);
-        fast_tilize_block<true>(25, 6, 27);
-        cb_push_back(27, 6);
+        cb_reserve_back(24, 6);
+        fast_tilize_block<true>(25, 6, 24);
+        cb_push_back(24, 6);
         cb_pop_front(25, 8);
     }
-    fast_tilize_uninit<true>(25, 27, 6);
+    fast_tilize_uninit<true>(25, 24, 6);
 #endif
 #endif
     projection::run();

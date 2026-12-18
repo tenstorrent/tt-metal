@@ -68,7 +68,7 @@ void kernel_main() {
     const auto x = TensorAccessor(accessor, arg(36), 6144);
     const auto first = arg(0);
     if (!first) {
-        signal(shared, 16, 3, get_write_ptr(27));
+        signal(shared, 16, 3, get_write_ptr(24));
     }
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0)), 16);
     constexpr uint32_t step = batch > 2048 ? 256 : 128;
@@ -91,9 +91,9 @@ void kernel_main() {
             cb_push_back(25, 8);
         }
         constexpr uint32_t tiles = step / 32 * 6;
-        cb_wait_front(27, tiles);
+        cb_wait_front(24, tiles);
         signal(shared, 16, 8 + p / 4, 1u << (8 * (3 - p % 4)));
-        cb_pop_front(27, tiles);
+        cb_pop_front(24, tiles);
     }
     // W1 acknowledges each panel after all of its outputs have landed.
     for (uint32_t p = (batch - 512) / step; p < batch / step; ++p) {

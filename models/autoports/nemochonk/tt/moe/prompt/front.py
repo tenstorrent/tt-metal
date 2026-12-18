@@ -261,10 +261,15 @@ class Prompt:
             # CBs 25–28 hold the shared expert projection. CBs 3–11
             # implement the same precise shortcut read as on the helpers.
             sizes = ((3, 18 if self.split_shared == 2 else 9), (5, 3), (6, 1), (7, 3), (8, 1), (9, 1), (10, 3), (11, 3))
+            # The tiler and W2 share storage, with a separate counter
+            # for each consumer. BRISC retires CB24, unpack retires CB27.
+            staged = self.split_shared == 2
             projection = (
                 [
-                    cb(grid, [i], n, BF16)
-                    for i, n in ((25, 32), (26, 192), (27, 96 if self.split_shared == 2 else 32), (28, 4))
+                    cb(grid, [25], 32, BF16),
+                    cb(grid, [26], 192, BF16),
+                    cb(grid, [24, 27] if staged else [27], 96 if staged else 32, BF16),
+                    cb(grid, [28], 4, BF16),
                 ]
                 if down
                 else buffers(grid, 0)
