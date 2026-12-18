@@ -44,7 +44,13 @@ def default_cores(mesh, per_bank, hubs):
 class DenseFFN:
     def __init__(self, mesh, state: ResidualState, w1, w2, *, gamma, read_logits, write_logits, retention_logits,
                  placement, ccl_core, relay_core, parity=0, block_tiles=8, ring_blocks=24, max_inflight=2, noc1_share=0.0,
-                 trace=True, weight_tensor=None):
+                 trace=True, weight_tensor=None, head=None):
+        """
+        head: None = this program writes its own update at its tail (tail_write). Or (prev_write_logits,
+        prev_retention_logits, zcount_prev): the hub writes the previous sublayer's update at its head and this
+        program's update is left in z[parity] for the next program's head (zcount_out: its entry count per hub core;
+        zcount_prev None = 0, host-written).
+        """
         self.mesh = mesh
         self.state = state
         p = self.plan = state.plan
@@ -80,8 +86,13 @@ class DenseFFN:
         nt1 = (FF // TP) // 32 // S
         nt2 = D // 32 // S
         ct1 = 2 if (nt1 % 2 == 0 and RT <= 2 and block_tiles % 2 == 0) else 1
-        hub = self.hub = Hub(prog, state, gamma=gamma, read_logits=read_logits, write_logits=write_logits,
-                             retention_logits=retention_logits, parity=parity, head_write=False, tail_write=True)
+        if head is None:
+            hub = Hub(prog, state, gamma=gamma, read_logits=read_logits, write_logits=write_logits,
+                      retention_logits=retention_logits, parity=parity, head_write=False, tail_write=True)
+        else:
+            hub = Hub(prog, state, gamma=gamma, read_logits=read_logits, write_logits=list(head[0]),
+                      retention_logits=list(head[1]), parity=parity, head_write=True, tail_write=False)
+        self.hub = hub
         self.ccl = cc = LineAllGather(prog, ccl, hub)
         P = p.rtiles_per_hub  # [R,32] tiles of a row tile per hub core
         ct2 = 1
@@ -133,7 +144,11 @@ class DenseFFN:
                       + [s_relay, S, cb_addr(act2), RT, kt2 * tb_act, 1] + relay_dest.words())
         prog.add_role(Role("relay", f"{KERNEL_DIR}/feeder_role.cpp", {}, [Variant([relay_core])],
                            per_core={"brisc": lambda chip, c: relay_args, "ncrisc": lambda chip, c: [0]}))
-        hub.zcount = [local_entries[h] + (TP - 1) * cc.packets_per_hub() for h in range(p.H)]
+        self.zcount_out = [local_entries[h] + (TP - 1) * cc.packets_per_hub() for h in range(p.H)]
+        if head is None:
+            hub.zcount = self.zcount_out
+        else:
+            hub.zcount = list(head[2]) if head[2] is not None else [0] * p.H
         cc.ready_count = ccl_entries
         if weight_tensor is not None:  # (tensor, core_offset) of another parity's program over the same weights
             st.weight_tensor, st.core_offset = weight_tensor

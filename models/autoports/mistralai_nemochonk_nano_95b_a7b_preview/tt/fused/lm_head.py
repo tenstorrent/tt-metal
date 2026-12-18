@@ -26,8 +26,10 @@ def logits_tensor(mesh, vocab_per_chip, dtype=ttnn.bfloat16):
 class LMHead:
     def __init__(self, mesh, state: ResidualState, weight_slices, *, gamma, readout_logits, placement, logits,
                  wdtype=ttnn.bfloat8_b, block_tiles=8, ring_blocks=36, max_inflight=2,
-                 trace=False):
-        """weight_slices: per chip, output.weight rows of its vocab slice [V/TP, D] (torch)."""
+                 trace=False, head=None, parity=0):
+        """weight_slices: per chip, output.weight rows of its vocab slice [V/TP, D] (torch).
+        head: None, or (prev_write_logits, prev_retention_logits, zcount_prev): write the last sublayer's update
+        (z[1 - parity]) at the head, then the readout."""
         self.mesh = mesh
         self.state = state
         p = self.plan = state.plan
@@ -52,9 +54,15 @@ class LMHead:
         st = self.streamers = Streamers(prog, "lm", placement, rows=R, row_tiles=RT, block_tiles=block_tiles,
                                         ring_blocks=ring_blocks, max_inflight=max_inflight, wdtype=wdtype)
         ct = 2 if (nt % 2 == 0 and RT <= 2 and block_tiles % 2 == 0) else 1
-        hub = self.hub = Hub(prog, state, gamma=gamma, read_logits=readout_logits, parity=0, head_write=False,
-                             tail_write=False)
-        hub.zcount = [0] * p.H
+        if head is None:
+            hub = Hub(prog, state, gamma=gamma, read_logits=readout_logits, parity=parity, head_write=False,
+                      tail_write=False)
+            hub.zcount = [0] * p.H
+        else:
+            hub = Hub(prog, state, gamma=gamma, read_logits=readout_logits, write_logits=list(head[0]),
+                      retention_logits=list(head[1]), parity=parity, head_write=True, tail_write=False)
+            hub.zcount = list(head[2]) if head[2] is not None else [0] * p.H
+        self.hub = hub
 
         def dests(chip, ci, core):
             return [dram_tiles_dest(logits, ci * nt, 0, nt, mesh)]
