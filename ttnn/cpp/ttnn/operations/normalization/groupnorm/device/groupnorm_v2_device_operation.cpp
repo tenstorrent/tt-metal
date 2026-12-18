@@ -175,6 +175,14 @@ bool rm_shard_sticks_padded(const Tensor& input) {
     return stick_bytes % input.buffer()->alignment() != 0;
 }
 
+bool rm_shard_under_one_tile(const Tensor& input) {
+    if (input.layout() != Layout::ROW_MAJOR || !input.is_sharded() || !input.memory_config().shard_spec().has_value()) {
+        return false;
+    }
+    const auto& shape = input.memory_config().shard_spec()->shape;
+    return uint64_t{shape[0]} * shape[1] < uint64_t{tt::constants::TILE_HW};
+}
+
 GroupNormParams check_support(
     const Tensor& input,
     int64_t num_groups,
