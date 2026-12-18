@@ -35,7 +35,6 @@ from helpers.stimuli_generator import generate_stimuli
 from helpers.test_variant_parameters import (
     ACC_TO_DEST,
     BROADCAST_TYPE,
-    DISABLE_SRC_ZERO_FLAG,
     LOOP_FACTOR,
     NUM_BLOCKS,
     NUM_FACES,
@@ -190,7 +189,6 @@ def test_eltwise_unary_datacopy_tensor_shape(
                 BROADCAST_TYPE(broadcast_type),
                 ACC_TO_DEST(False),
                 REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
-                DISABLE_SRC_ZERO_FLAG(False),
                 LOOP_FACTOR(1),
             ],
             runtimes=[
