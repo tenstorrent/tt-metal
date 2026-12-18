@@ -29,6 +29,7 @@ import numpy as np
 
 from ttml.common.utils import (
     BF16_DTYPE as _BF16,
+    NON_SEQ_ITERABLES as _NON_SEQ_ITERABLES,
     native_dtype as _native_dtype,
     permute_proj_rows,
     unpermute_proj_rows,
@@ -40,7 +41,6 @@ PathLike = str | os.PathLike[str]
 CombineKind = Literal["single", "concat_rows", "concat_cols", "stack_dim0"]
 _COMBINE_KINDS: frozenset[str] = frozenset({"single", "concat_rows", "concat_cols", "stack_dim0"})
 _FLOAT_DTYPES = frozenset({np.dtype(np.float32), _BF16, np.dtype(np.float16)})
-_NON_SEQ_ITERABLES = (str, bytes, bytearray, memoryview, Mapping)
 
 
 def _require_iterable(values: Any, *, what: str) -> None:

@@ -36,6 +36,7 @@ import ttnn
 
 from ttml.common.utils import (
     BF16_DTYPE as _BF16_DTYPE,
+    NON_SEQ_ITERABLES as _NON_SEQ_ITERABLES,
     finite_range,
     iter_bounded_chunks as _iter_bounded_chunks,
     native_dtype,
@@ -91,7 +92,6 @@ _FLOAT_DTYPES = frozenset({"BF16", "F32"})
 _FLOAT_INPUT_DTYPES = frozenset({_BF16_DTYPE, np.dtype(np.float16), np.dtype(np.float32)})
 _VALID_ROLES = frozenset({"param", "buffer", "optimizer_state"})
 _MODEL_ROLES = frozenset({"param", "buffer"})
-_NON_SEQ_ITERABLES = (str, bytes, bytearray, memoryview, Mapping)
 
 
 def _require_non_empty_str(value: Any, *, what: str) -> str:

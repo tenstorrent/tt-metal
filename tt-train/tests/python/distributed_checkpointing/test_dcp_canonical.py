@@ -864,6 +864,42 @@ def test_bf16_range_blocks_handles_extremes_non_finite_and_strided(expect_error,
     with expect_error(CheckpointError, "non-finite"):
         canonical_module._check_assign_dtype("w", strided_bad[::2, ::2], "BF16")
 
+    # Direct helper boundaries: iter_bounded_chunks chunk sizes & C-order reconstruction, explicit block_elems,
+    # invalid block_elems <= 0 / bool, all-NaN non-contiguous skip vs stop_on_nonfinite short-circuit, and
+    # range_fits_dtype warning-free overflow check outside np.errstate.
+    import warnings
+
+    nc_4d = np.arange(96, dtype=np.float32).reshape(1, 1, 8, 12)[:, :, ::2, ::3]
+    chunks = list(common_utils.iter_bounded_chunks(nc_4d, 5))
+    assert chunks and all(chunk.size <= 5 for chunk in chunks)
+    np.testing.assert_array_equal(
+        np.concatenate([np.ascontiguousarray(c).reshape(-1) for c in chunks]),
+        np.ascontiguousarray(nc_4d).reshape(-1),
+    )
+    for bad_blk in (0, -1):
+        with expect_error(ValueError, "block_elems must be positive"):
+            common_utils.iter_bounded_chunks(nc_4d, bad_blk)
+        with expect_error(ValueError, "block_elems must be positive"):
+            common_utils.finite_range(nc_4d, block_elems=bad_blk)
+    with expect_error(TypeError, "block_elems must be int"):
+        common_utils.iter_bounded_chunks(nc_4d, True)
+
+    assert common_utils.finite_range(nc_4d, block_elems=5) == (np.float32(0.0), np.float32(81.0))
+    all_nan_nc = np.full((6, 6), np.nan, dtype=ml_dtypes.bfloat16)[::2, ::2]
+    assert common_utils.finite_range(all_nan_nc, widen_f32=True, stop_on_nonfinite=False, block_elems=3) == (None, None)
+    lo_stop, hi_stop = common_utils.finite_range(
+        np.array([np.nan, 1.0, 2.0, 3.0, 4.0, 5.0], dtype=ml_dtypes.bfloat16),
+        widen_f32=True,
+        stop_on_nonfinite=True,
+        block_elems=2,
+    )
+    assert not (np.isfinite(lo_stop) and np.isfinite(hi_stop))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert common_utils.range_fits_dtype(np.float32(-1e5), np.float32(1e5), np.dtype(np.float16)) is False
+        assert common_utils.range_fits_dtype(np.float32(-100.0), np.float32(100.0), np.dtype(np.float16)) is True
+    assert not caught, f"range_fits_dtype emitted unexpected warnings: {caught}"
+
 
 def test_yield_aliases_releases_array_reference_before_next_yield():
     import weakref
