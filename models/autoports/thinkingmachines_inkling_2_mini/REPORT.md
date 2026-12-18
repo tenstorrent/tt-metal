@@ -1,4 +1,4 @@
-Current item: replay recorded SWE sessions through the served baseline | started 2026-12-18 19:57:06 UTC | next: bound TP4 prefill exchange and design a faster residual path | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
+Current item: pipeline TP4 sums and causal convolution during HTTP replay | started 2026-12-18 19:58:44 UTC | next: check baseline API results and reversal sensitivity | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
 
 # Inkling 2 Mini on QB2
 
@@ -1413,3 +1413,7 @@ At 6801132df88 (0.028 device h) against 2643dc0ba64, both TP phases with burst t
 | 16 | 128 | 8947 / 1157 / 7790 | 3635 / 539 / 3096 | 4092 / 88 / 4005 | 22726 / 13244 / 9483 | 808 / 450 / 358 |
 | 16 | 4,096 | 8937 / 1157 / 7780 | 8269 / 2700 / 5568 | 3998 / 88 / 3911 | 22336 / 13010 / 9326 | 921 / 450 / 470 |
 | 16 | 32,768 | 8929 / 1157 / 7772 | 17511 / 10040 / 7470 | 4008 / 88 / 3920 | 19562 / 11268 / 8294 | 884 / 450 / 434 |
+
+### Pipelined wide TP4 residual exchange
+
+Prior dynamic wide-reduce timings at bfbd6e8c18b were 111.14/1573.37 µs for 128/2048 rows. The two-link per-direction payload minimum is 11.80/188.74 µs. The 2048-row stand-alone sum without convolution took 1033 µs. The last channel stripe waits for 64 FP32 tiles before receiving either pair and executing its convolution. Partition each stripe into bursts of 8, 16 or 32 tiles and exchange the same burst from all stripes before advancing. That allows earlier convolution and overlaps the final worker tail with communication. With unchanged transport throughput the removable tail is at most about 540 µs. Target 250–400 µs per reduction, 24–38 ms per 2048 chunk. Estimate 0.15 h implementation plus 0.04 h for the device comparison. Guarded experimental path only.
