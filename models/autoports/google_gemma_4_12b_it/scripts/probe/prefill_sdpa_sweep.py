@@ -48,10 +48,20 @@ for kind in os.environ.get("KINDS", "sliding,full").split(","):
             keys = sum(p + 1 for p in range(c0, c0 + S))
         tiles = 2 * 16 * keys * hd / 32768
         floor = tiles * 32 / (110 * AICLK * 1e6)
+        base = 0
+        if win and os.environ.get("SHIFT", "1") == "1":
+            base = max(0, (c0 - win) // 256 * 256)
+        need = -(-(c0 + S - base) // bs)
+        width = 1 << (need - 1).bit_length()
+        ids = torch.arange(base // bs, base // bs + width).clamp(max=nb - 1)
+        pts = ttnn.from_torch(
+            ids.to(torch.int32)[None], dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=D
+        )
+        ref = {}
         res = []
         combos = [tuple(int(v) for v in c.split("x")) for c in os.environ.get("COMBOS", "128x128,256x256").split(",")]
         for qc, kc in combos:
-            if c0 % qc or c0 % kc:
+            if (c0 - base) % qc or (c0 - base) % kc:
                 continue
             fids = [
                 (f.split(":")[0], f.endswith(":approx"))
@@ -62,7 +72,7 @@ for kind in os.environ.get("KINDS", "sliding,full").split(","):
                     dev.arch(),
                     math_fidelity=fid(fname),
                     math_approx_mode=False,
-                    fp32_dest_acc_en=False,
+                    fp32_dest_acc_en=os.environ.get("ACC", "0") == "1",
                     packer_l1_acc=False,
                 )
                 pc = ttnn.SDPAProgramConfig(
@@ -72,8 +82,8 @@ for kind in os.environ.get("KINDS", "sliding,full").split(","):
                     q,
                     K,
                     V,
-                    pt,
-                    c0,
+                    pts,
+                    c0 - base,
                     scale=1.0,
                     sliding_window_size=win,
                     program_config=pc,
@@ -90,13 +100,22 @@ for kind in os.environ.get("KINDS", "sliding,full").split(","):
                         o.deallocate()
                     ttnn.synchronize_device(dev)
                     dt = (time.perf_counter() - t) / 3
-                    res.append((dt, f"q{qc} k{kc} {fname} approx={approx}"))
+                    o = run()
+                    out = ttnn.to_torch(o).float()
+                    o.deallocate()
+                    key = (kc, fname, approx)
+                    same = (
+                        "" if key not in ref else f" max|d| vs q{ref[key][0]} {float((out - ref[key][1]).abs().max())}"
+                    )
+                    ref.setdefault(key, (qc, out))
+                    res.append((dt, f"q{qc} k{kc} {fname} approx={approx}{same}"))
                 except Exception as e:
                     print(f"  {kind} c0={c0} q{qc} k{kc} {fname}: FAIL {str(e).splitlines()[0][:150]}", flush=True)
         res.sort()
         print(f"{kind} S={S} c0={c0}: floor(HiFi2) {floor * 1e3:.2f} ms", flush=True)
         for dt, name in res:
             print(f"   {dt * 1e3:8.2f} ms util {floor / dt:.3f}  {name}", flush=True)
+        pts.deallocate()
     for t in (K, V, pt, q):
         t.deallocate()
 ttnn.close_device(dev)
