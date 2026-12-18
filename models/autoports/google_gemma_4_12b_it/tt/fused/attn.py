@@ -71,7 +71,11 @@ def build_program(
     v_on_writer=True,
     rb=None,
     th=16,
+    k_new=None,
+    v_new=None,
 ):
+    """k_new / v_new: the step's new K / V rows (P1's k, v user-core shards, rows = kv heads). Given, the program also
+    writes them into the cache (AT_KV_UPDATE, replaces paged_update_cache): needs V on the writer."""
     glob = kind == "global"
     hd = cfg.g_head_dim if glob else cfg.s_head_dim
     DHt = hd // 32
@@ -128,8 +132,10 @@ def build_program(
     cb("mask", 2 * CK)
     cb("scale", 1)
     cb("ctrl", 2, ttnn.uint32, page=64)
-    cb("scr", 1, ttnn.uint32, page=MAXE * 4)  # reader: pos + page-table window
-    cb("wscr", 1, ttnn.uint32, page=MAXE * 4)  # writer: pos + page-table window
+    upd = k_new is not None
+    assert not upd or (v_new is not None and v_on_writer)
+    cb("scr", 1, ttnn.uint32, page=MAXE * 4 + 64 * DHt)  # reader: pos + page-table window (+ new K row)
+    cb("wscr", 1, ttnn.uint32, page=MAXE * 4 + 64 * DHt)  # writer: pos + page-table window (+ new V row)
     cb("qk", CK)
     cb("oim", DHt)
     cb("acc", DHt)
@@ -202,6 +208,7 @@ def build_program(
             page_table.buffer_address(),
             pos.buffer_address(),
             page_table.shape[-1] * 4,
+            k_new.buffer_address() if upd else 0,
         ] + ucs
         wr_rt[c[0]][c[1]] = (
             [
@@ -211,13 +218,17 @@ def build_program(
                 v_cache.buffer_address(),
                 page_table.buffer_address(),
                 page_table.shape[-1] * 4,
+                v_new.buffer_address() if upd else 0,
             ]
             + outc
             + wxy
+            + ucs
         )
         cp_rt[c[0]][c[1]] = [w]
 
     dm_defs = [("AT_V_WRITER", "1")] if v_on_writer else []
+    if upd:
+        dm_defs.append(("AT_KV_UPDATE", "1"))
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=f"{KDIR}/at_reader.cpp",

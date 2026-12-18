@@ -47,8 +47,8 @@ constexpr uint32_t BT = get_compile_time_arg_val(19);  // ring block tiles
 constexpr uint32_t FULL = get_compile_time_arg_val(20);
 constexpr uint32_t S_BITS = get_compile_time_arg_val(21);  // layer_scalar (fp32 bits)
 
-constexpr uint32_t NC = 5;     // output columns per worker (O and down)
-constexpr uint32_t NP = 10;    // gate/up pairs per worker
+constexpr uint32_t NC = get_compile_time_arg_val(22);  // output columns per worker (O and down)
+constexpr uint32_t NP = get_compile_time_arg_val(23);  // gate/up pairs per worker
 constexpr uint32_t KTX = 120;  // hidden tiles
 constexpr uint32_t KTH = 240;  // intermediate tiles per chip
 

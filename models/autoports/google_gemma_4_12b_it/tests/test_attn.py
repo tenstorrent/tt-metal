@@ -4,7 +4,8 @@ whatever the batch); traced timing of both.
 
 Usage: python tests/test_attn.py   env: AT_B ("1,4,16"), AT_KIND ("sliding,global"), AT_MAXPOS (per kind, default
        "5000,40000"), AT_TIME (traced iterations, 0 = skip), AT_SPLITS / AT_CHUNK (override the kind's defaults), AT_KSCALE (key std, default 0.3),
-       AT_NW (max workers), AT_VW (0: V read by the reader too), AT_RB (reads per barrier), AT_TH (q-row tile height), AT_UNIFORM=1 (all users near maxpos), AT_PROF=1 (2 eager calls per case, read by the device profiler: run under python -m tracy)
+       AT_NW (max workers), AT_VW (0: V read by the reader too), AT_RB (reads per barrier), AT_TH (q-row tile height), AT_UNIFORM=1 (all users near maxpos), AT_UPD (1: P2 also writes the step's new K/V rows; checked
+       bitwise against paged_update_cache), AT_PROF=1 (2 eager calls per case, read by the device profiler: run under python -m tracy)
 """
 import os
 import time
@@ -15,7 +16,7 @@ import ttnn
 from models.autoports.google_gemma_4_12b_it.tt import decode as dec
 from models.autoports.google_gemma_4_12b_it.tt.fused import attn as p2
 from models.autoports.google_gemma_4_12b_it.tt.fused import pre_attn as p1
-from models.autoports.google_gemma_4_12b_it.tt.model_config import Gemma4Config
+from models.autoports.google_gemma_4_12b_it.tt.model_config import WORKER_L1_SIZE, Gemma4Config
 
 
 def pcc(a, b):
@@ -73,6 +74,9 @@ def run_kind(mesh, cfg, kind, batches, maxpos, iters):
     vd = ttnn.to_torch(v_d, mesh_composer=comp)[:N].float()
     perm = torch.randperm(N)[: Bmax * nblk].reshape(Bmax, nblk).to(torch.int32)
     qall = torch.randn(Bmax, 8, hd).bfloat16()
+    upd = os.environ.get("AT_UPD", "1") == "1"
+    knew = (torch.randn(Bmax, nkv, hd) * float(os.environ.get("AT_KSCALE", "0.3"))).bfloat16()
+    vnew = torch.randn(Bmax, nkv, hd).bfloat16()
     posall = positions(Bmax, maxpos, win, 11)
     rows0 = {}
     for B in batches:
@@ -99,6 +103,26 @@ def run_kind(mesh, cfg, kind, batches, maxpos, iters):
             memory_config=mem,
             mesh_mapper=rep,
         )
+        kn_d = vn_d = None
+        if upd:
+
+            def shard(x):
+                return ttnn.from_torch(
+                    x[:B].reshape(1, B, nkv, hd),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=mesh,
+                    memory_config=mem,
+                    mesh_mapper=rep,
+                )
+
+            kn_d, vn_d = shard(knew), shard(vnew)
+            # stock update on copies (the fused program updates k_d / v_d in place)
+            k_s, v_s = ttnn.clone(k_d), ttnn.clone(v_d)
+            ttnn.experimental.paged_update_cache(k_s, kn_d, update_idxs_tensor=pos_d, page_table=pt_d)
+            ttnn.experimental.paged_update_cache(v_s, vn_d, update_idxs_tensor=pos_d, page_table=pt_d)
+        else:
+            k_s, v_s = k_d, v_d
         out = dec.concat_out_tensor(mesh, B, 8, hd)
         splits = int(os.environ["AT_SPLITS"]) if os.environ.get("AT_SPLITS") else None
         chunk = int(os.environ["AT_CHUNK"]) if os.environ.get("AT_CHUNK") else None
@@ -120,8 +144,10 @@ def run_kind(mesh, cfg, kind, batches, maxpos, iters):
             v_on_writer=os.environ.get("AT_VW", "1") == "1",
             rb=int(os.environ["AT_RB"]) if os.environ.get("AT_RB") else None,
             th=int(os.environ.get("AT_TH", "16")),
+            k_new=kn_d,
+            v_new=vn_d,
         )
-        io = [q_d, k_d, v_d, pt_d, pos_d, out]
+        io = [q_d, k_d, v_d, pt_d, pos_d, out] + ([kn_d, vn_d] if upd else [])
         t0 = time.time()
         ttnn.generic_op(io, prog)
         ttnn.synchronize_device(mesh)
@@ -129,6 +155,15 @@ def run_kind(mesh, cfg, kind, batches, maxpos, iters):
         got = ttnn.to_torch(out, mesh_composer=comp)
         got0 = got[0, 0, :B].reshape(B, 8, hd).float()
         got1 = got[1, 0, :B].reshape(B, 8, hd).float()
+        if upd:
+            kf, ks = (ttnn.to_torch(t, mesh_composer=comp)[:N] for t in (k_d, k_s))
+            vf, vs = (ttnn.to_torch(t, mesh_composer=comp)[:N] for t in (v_d, v_s))
+            nk, nv = (kf != ks).sum().item(), (vf != vs).sum().item()
+            print(
+                f"{kind} B={B}: cache after P2 update vs paged_update_cache: K {nk} / V {nv} values differ", flush=True
+            )
+            assert nk == 0 and nv == 0, "P2 cache update differs from paged_update_cache"
+            kd, vd = kf.float(), vf.float()
         ref = reference(q.float(), kd, vd, pt.long(), pos, block, win, hpg)
 
         # stock ops on the same inputs
@@ -138,8 +173,8 @@ def run_kind(mesh, cfg, kind, batches, maxpos, iters):
             g = mesh.compute_with_storage_grid_size()
             y = ttnn.transformer.paged_scaled_dot_product_attention_decode(
                 q_d,
-                k_d,
-                v_d,
+                k_s,
+                v_s,
                 pt_d,
                 cur_pos_tensor=pos_d,
                 scale=1.0,
@@ -199,6 +234,9 @@ def run_kind(mesh, cfg, kind, batches, maxpos, iters):
                 print(f"  {kind} B={B} {name}: {dt*1e6:.1f} us/call (traced, {iters} calls)", flush=True)
         for t in (pt_d, pos_d, q_d, out, out_s):
             ttnn.deallocate(t)
+        if upd:
+            for t in (kn_d, vn_d, k_s, v_s):
+                ttnn.deallocate(t)
     if len(rows0) > 1:
         r = list(rows0.values())
         same = all(torch.equal(r[0], x) for x in r[1:])
@@ -213,7 +251,7 @@ def main():
     kinds = os.environ.get("AT_KIND", "sliding,global").split(",")
     mp = [int(x) for x in os.environ.get("AT_MAXPOS", "5000,40000").split(",")]
     iters = int(os.environ.get("AT_TIME", "0"))
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=64 << 20)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=64 << 20, worker_l1_size=WORKER_L1_SIZE)
     try:
         cfg = Gemma4Config()
         for kind in kinds:

@@ -82,10 +82,12 @@ def make_bucket(mesh, cfg: Gemma4Config, B, th):
 
 
 FUSED_ATTN = os.environ.get("GEMMA4_FUSED_ATTN", "1") == "1"  # P2 (fused/attn.py); 0: stock SDPA + concat ops
+# P2 also writes the step's new K/V rows into the paged cache (replaces the two paged_update_cache ops)
+P2_KVUPD = os.environ.get("GEMMA4_P2_KVUPD", "1") == "1"
 # P4 weight ring depth in blocks per worker (at most 12: one NoC transaction id each): deep enough to keep DRAM streaming through the all-reduce /
 # all-gather waits between its matmul stages
 P4_NBUF = int(os.environ.get("GEMMA4_P4_NBUF", "12"))
-P4_BLOCK = int(os.environ.get("GEMMA4_P4_BLOCK", "20"))  # tiles per ring block (divides every stage's tiles)
+P4_BLOCK = int(os.environ.get("GEMMA4_P4_BLOCK", "0"))  # tiles per ring block (0: largest that divides every stage)
 ABLATE = set(filter(None, os.environ.get("DM_ABLATE", "").split(",")))  # timing ablations (test_decode_model)
 
 
@@ -157,11 +159,13 @@ class DecodeLayer:
         """P2 for this bucket and these cache / page-table buffers (cached by their addresses)."""
         from .fused import attn as p2
 
-        q = bk.qkv[self.kind][0]
+        q, kn, vn = bk.qkv[self.kind]
         out = bk.attn[self.kind]
         key = (
             bk.B,
             q.buffer_address(),
+            kn.buffer_address(),
+            vn.buffer_address(),
             out.buffer_address(),
             k_cache.buffer_address(),
             v_cache.buffer_address(),
@@ -171,10 +175,24 @@ class DecodeLayer:
         if hit is None:
             g = self.mesh.compute_with_storage_grid_size()
             assert tensor_cores(out)[:8] == [(n % g.x, n // g.x) for n in range(8)], "P2 writes head n to core n"
+            upd = P2_KVUPD
+            assert not upd or tensor_cores(kn) == tensor_cores(q) == tensor_cores(vn)
             prog = p2.build_program(
-                self.mesh, self.kind, bk.B, self.cfg, q, k_cache, v_cache, page_table, bk.pos, out, tensor_cores(q)
+                self.mesh,
+                self.kind,
+                bk.B,
+                self.cfg,
+                q,
+                k_cache,
+                v_cache,
+                page_table,
+                bk.pos,
+                out,
+                tensor_cores(q),
+                k_new=kn if upd else None,
+                v_new=vn if upd else None,
             )
-            hit = (prog, [q, k_cache, v_cache, page_table, bk.pos, out])
+            hit = (prog, [q, k_cache, v_cache, page_table, bk.pos, out] + ([kn, vn] if upd else []))
             self.p2[key] = hit
         return hit
 
@@ -182,7 +200,7 @@ class DecodeLayer:
         pr1, io1, pr4, io4 = self.build(bk, rope, ready_sem, parity)
         q, k, v = bk.qkv[self.kind]
         ttnn.generic_op(io1, pr1)
-        if "upd" not in ABLATE:
+        if "upd" not in ABLATE and not (FUSED_ATTN and P2_KVUPD and "sdpa" not in ABLATE):
             ttnn.experimental.paged_update_cache(k_cache, k, update_idxs_tensor=bk.pos, page_table=page_table)
             ttnn.experimental.paged_update_cache(v_cache, v, update_idxs_tensor=bk.pos, page_table=page_table)
         if FUSED_ATTN and "sdpa" not in ABLATE:

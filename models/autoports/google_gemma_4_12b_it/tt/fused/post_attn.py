@@ -21,6 +21,7 @@ Ordering facts the kernels rely on (all CB/semaphore state is program-local and 
 - the peer chip writes into this chip's F cb_a only after this F incremented the peer's global ready semaphore,
   which happens after F's multicast from cb_a completed.
 """
+import os
 import struct
 
 import torch
@@ -31,7 +32,13 @@ from .smm import TILE_BYTES, bank_workers, crs
 
 KDIR = "models/autoports/google_gemma_4_12b_it/tt/kernels"
 
-NW, NC, NP, KTX, KTH = 24, 5, 10, 120, 240
+# Workers per DRAM bank (5: 40 workers own 3 hidden columns and 6 gate/up pairs each; 3: 24 workers, 5 and 10). One
+# core unpacks a bfp8 weight tile in ~64 cycles (~23 GB/s), so 24 workers consume weights only as fast as DRAM
+# delivers them and every exchange wait between stages is lost; 40 leave compute headroom for the ring to fill.
+PER_BANK = int(os.environ.get("GEMMA4_PER_BANK", "3"))
+NW, KTX, KTH = 8 * PER_BANK, 120, 240
+NC, NP = KTX // NW, KTH // NW
+assert NC * NW == KTX and NP * NW == KTH
 RECT = ((0, 0), (9, 9))
 F_CORE = (10, 4)
 R_CORE = (10, 5)
@@ -66,7 +73,7 @@ def f32_bits(v):
 
 
 def workers():
-    bw = bank_workers(3, mode="row")
+    bw = bank_workers(PER_BANK, mode="row", xmax=RECT[1][0])
     ws, banks = [], []
     for b in range(8):
         for c in bw[b]:
@@ -204,10 +211,12 @@ def build_program(
     s = W.layer_scalar if layer_scalar is None else layer_scalar
     s_bits = f32_bits(s if full else 1.0)
 
-    tb, bt, nbuf, page_bytes, pages = ring_geometry(W.wdtype, block_tiles, num_bufs)
-    for key in ("o", "gu", "d"):
-        pass
     tiles_o, tiles_gu, tiles_d = NC * kto, 2 * NP * KTX, NC * KTH
+    if not block_tiles:
+        block_tiles = next(
+            b for b in (48, 40, 24, 20, 16, 12, 8) if all(t % b == 0 for t in (tiles_o, tiles_gu, tiles_d))
+        )
+    tb, bt, nbuf, page_bytes, pages = ring_geometry(W.wdtype, block_tiles, num_bufs)
     for t in (tiles_o, tiles_gu, tiles_d):
         assert t % bt == 0, (t, bt)
 
@@ -331,6 +340,8 @@ def build_program(
         SEM_XG,
         SEM_HG,
         SEM_SF,
+        NC,
+        NP,
     ]
     wr_ct += ta(xres) + ta(gam) + ta(xo) + ta(xob) + (ta(prof) if prof is not None else [])
     pdef = [("P4_PROF", "1")] if prof is not None else []
@@ -357,6 +368,8 @@ def build_program(
         bt,
         int(full),
         s_bits,
+        NC,
+        NP,
     ]
     hub_ct = [CB_A, kto, SEM_IN0, SEM_RD, SEM_REM, SEM_GO, npk, nrounds_ar, CB_PROF, th] + ta(attn)
     hub_ct += ta(prof) if prof is not None else []

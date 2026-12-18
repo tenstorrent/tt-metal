@@ -14,21 +14,23 @@ TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576}
 BANK_ANCHORS_NOC0 = [(0, 9), (0, 0), (0, 7), (0, 3), (7, 9), (7, 1), (7, 6), (7, 4)]
 
 
-def bank_workers(per_bank, exclude=(), mode="row"):
+def bank_workers(per_bank, exclude=(), mode="row", xmax=10):
     """Pick `per_bank` cores per DRAM bank. mode "row": the bank's NOC0-optimal core and the next cores east in the
     same row (DRAM responses then travel one row link, no column sharing). mode "near": nearest cores in the
     columns next to the DRAM column (measured slower: responses share column links)."""
     taken = set(exclude)
     out = [[] for _ in range(8)]
     if mode == "row":
+        # east of the anchor up to xmax, then west of it (same row either way)
         for b, (ax, ay) in enumerate(BANK_ANCHORS_NOC0):
-            x = ax
-            while len(out[b]) < per_bank:
-                assert x <= 10, "row full"
+            xs = list(range(ax, xmax + 1)) + list(range(ax - 1, -1, -1))
+            for x in xs:
+                if len(out[b]) == per_bank:
+                    break
                 if (x, ay) not in taken:
                     out[b].append((x, ay))
                     taken.add((x, ay))
-                x += 1
+            assert len(out[b]) == per_bank, "row full"
         return out
     for rnd in range(per_bank):
         for b, (ax, ay) in enumerate(BANK_ANCHORS_NOC0):

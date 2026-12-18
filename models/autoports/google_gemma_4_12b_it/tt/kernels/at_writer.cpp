@@ -9,12 +9,14 @@
 // Compile-time args: cb_scale, cb_mask, cb_wscr, cb_io, cb_im, cb_il, cb_so, cb_sm, cb_sl, cb_fin, cb_v,
 //                    B, G, S, DHt, BT, NKV, WIN, CK, ipw, R, rounds, nlev, HPG, TH, ktb, MAXE, RB,
 //                    then TensorAccessor args: pos, v, page_table
-// Runtime args: w, pos_addr, out_addr, v_addr, pt_addr, pt_page_bytes, 8 output cores (x, y), W worker cores (x, y)
+// Runtime args: w, pos_addr, out_addr, v_addr, pt_addr, pt_page_bytes, vnew_addr, 8 output cores (x, y),
+//               W worker cores (x, y), B user cores (x, y)
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "at_geom.hpp"
+#include "at_bfp.hpp"
 
 constexpr uint32_t cb_scale = get_compile_time_arg_val(0);
 constexpr uint32_t cb_mask = get_compile_time_arg_val(1);
@@ -80,8 +82,10 @@ void kernel_main() {
     const uint32_t v_addr = get_arg_val<uint32_t>(a++);
     const uint32_t pt_addr = get_arg_val<uint32_t>(a++);
     const uint32_t pt_page = get_arg_val<uint32_t>(a++);
+    const uint32_t vnew_addr = get_arg_val<uint32_t>(a++);
     const uint32_t oc0 = a;
     const uint32_t wc0 = oc0 + 16;
+    const uint32_t uc0 = wc0 + 2 * (B * G * S / ipw);
 
     constexpr auto pos_args = TensorAccessorArgs<TA0>();
     const auto pos_t = TensorAccessor(pos_args, pos_addr, B * 4);
@@ -118,6 +122,18 @@ void kernel_main() {
 
     const uint32_t scr = get_write_ptr(cb_wscr);
     noc_async_read(pos_t.get_noc_addr(0), scr, 64);
+#ifdef AT_KV_UPDATE
+    {
+        const uint32_t ux = get_arg_val<uint32_t>(uc0 + 2 * u);
+        const uint32_t uy = get_arg_val<uint32_t>(uc0 + 2 * u + 1);
+        const uint32_t gg = (item0 / S) % G;
+        for (uint32_t d = 0; d < DHt; ++d) {
+            const uint64_t src = get_noc_addr(ux, uy, vnew_addr + d * 2048 + gg * 32);
+            noc_async_read(src, scr + MAXE * 4 + d * 64, 32);
+            noc_async_read(src + 512, scr + MAXE * 4 + d * 64 + 32, 32);
+        }
+    }
+#endif
     noc_async_read_barrier();
     const int32_t pos = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr)[u];
     const AtGeom gm = at_geom(pos, WIN, S, CK);
@@ -172,6 +188,20 @@ void kernel_main() {
                 }
             }
             noc_async_read_barrier();
+#ifdef AT_KV_UPDATE
+            if (pos >= 0 && j == gm.nne - 1 && k == nch - 1) {
+                const uint32_t th = gm.t_hi;
+                const uint32_t t = th - start - k * CK;
+                const int32_t pe = ent[th / BT - e0];
+                const uint32_t phys = pe < 0 ? 0u : (uint32_t)pe;
+                const uint32_t id0 = ((phys * NKV + g0) * BT + th % BT) * DHt;
+                for (uint32_t d = 0; d < DHt; ++d) {
+                    const uint32_t slot = vw + (t * DHt + d) * ktb;
+                    bfp8_put_row(slot, scr + MAXE * 4 + d * 64, gm.p & 31);
+                    noc_async_write(slot, vc.get_noc_addr(id0 + d), ktb);
+                }
+            }
+#endif
             cb_push_back(cb_v, CK * DHt);
 #endif
         }

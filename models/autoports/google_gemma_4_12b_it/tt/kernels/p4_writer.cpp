@@ -44,7 +44,9 @@ constexpr uint32_t cb_prof = get_compile_time_arg_val(25);
 constexpr uint32_t sem_xg_id = get_compile_time_arg_val(26);
 constexpr uint32_t sem_hg_id = get_compile_time_arg_val(27);
 constexpr uint32_t sem_sf_id = get_compile_time_arg_val(28);
-constexpr uint32_t TA0 = 29;
+constexpr uint32_t NC = get_compile_time_arg_val(29);  // output columns per worker (O and down)
+constexpr uint32_t NP = get_compile_time_arg_val(30);  // gate/up pairs per worker
+constexpr uint32_t TA0 = 31;
 
 #ifdef P4_PROF
 static volatile tt_l1_ptr uint32_t* prof;
@@ -53,7 +55,7 @@ static volatile tt_l1_ptr uint32_t* prof;
 #define STAMP(i)
 #endif
 
-constexpr uint32_t NC = 5, NP = 10, KTX = 120, KTH = 240;
+constexpr uint32_t KTX = 120, KTH = 240;
 constexpr uint32_t T16 = TH * 64, T32 = TH * 128, ONES_BYTES = 2048;
 constexpr uint32_t AR_BYTES = KTX * T16;  // one all-reduce payload (120 bf16 tiles)
 
