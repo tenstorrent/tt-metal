@@ -85,7 +85,11 @@ NoC debug dump (experimental, no kernel change):
 TT_METAL_NOC_DEBUG_DUMP=1 ./build/<your_app>
 ```
 
-It cannot run together with watcher, profiler or DPRINT.
+It cannot run together with watcher, profiler or DPRINT
+(`docs/source/tt-metalium/tools/noc_debug_dump.rst`). It needs a
+Tracy-enabled build (`ENABLE_TRACY=ON`); otherwise the variable is ignored
+with a warning. It cannot be combined with `TT_METAL_TRACE_PROFILER` or
+`TT_METAL_PROFILER_ACCUMULATE` (`tt_metal/llrt/rtoptions.cpp`).
 
 ## Capture (LLK)
 

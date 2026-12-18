@@ -148,12 +148,12 @@ metrics (full catalogue: `hardware_reference.md`, "Derived Metrics Reference"):
 | FPU Util `fpu_utilization_pct` | FPU_COUNTER / fpu cycles | FPU busy share |
 | MATH Util `compute_utilization_pct` | MATH_COUNTER / fpu cycles | FPU or SFPU busy |
 | SFPU Util `sfpu_utilization_pct` | SFPU_COUNTER / fpu cycles | SFPU busy share |
-| `math_pipeline_util_pct` | MATH_INSTRN_STARTED / MATH_INSTRN_AVAILABLE | low: math instructions wait |
+| Math Pipeline Utilization `math_pipeline_util_pct` | MATH_INSTRN_STARTED / MATH_INSTRN_AVAILABLE | low: math instructions wait |
 | `data_hazard_stall_pct` | 1 - MATH_NOT_D2S_STALLED / MATH_INSTRN_AVAILABLE | Dest-to-source hazard |
 | `math_scoreboard_stall_pct` | 1 - MATH_NOT_SCOREBOARD_STALLED / MATH_INSTRN_AVAILABLE | needs the pack group |
 | `pack_utilization_pct` | PACKER_BUSY / pack cycles | packer busy share |
-| Compute-to-Unpack `compute_to_unpack_ratio` | MATH_COUNTER / (UNPACK0 + UNPACK1 busy, thread 0) | above 1 compute-bound, below 1 unpack-bound |
-| Math-to-Pack Handoff `math_to_pack_handoff_ratio` | MATH_NOT_SCOREBOARD_STALLED / PACKER_BUSY | above 1: packer is the handoff bottleneck |
+| Compute-to-Unpack Ratio `compute_to_unpack_ratio` | MATH_COUNTER / (UNPACK0 + UNPACK1 busy, thread 0) | above 1 compute-bound, below 1 unpack-bound |
+| Math-to-Pack Handoff Efficiency `math_to_pack_handoff_ratio` | MATH_NOT_SCOREBOARD_STALLED / PACKER_BUSY | above 1: packer is the handoff bottleneck |
 | `unpack/math/pack_thread_stall_pct` | THREAD_STALLS_{0,1,2} / instrn cycles | stall share per thread |
 | `math_wait_srca_pct`, `math_wait_srcb_pct` | WAITING_FOR_SRCA/SRCB_VALID / instrn cycles | math waits for unpack |
 | `stall_overlap_t{n}_ratio` | sum of nine WAITING_FOR_* / instrn cycles | above 1: overlapping waits |
@@ -169,16 +169,20 @@ metrics (full catalogue: `hardware_reference.md`, "Derived Metrics Reference"):
 - `L1_*_NOC_RING*_INCOMING` counts requests other cores make to this L1. The
   data of a DRAM read this core issued returns on the OUTGOING interface, so
   INCOMING stays 0 when each core reads its own data.
-- Older "Unpacker Write Efficiency" labels are retired; they divided different
-  counters in two report paths.
+- The older labels `Unpacker0 Write Efficiency (%)`, `Unpacker1 Write
+  Efficiency (%)` and `Unpacker Write Efficiency (%)` are gone from the
+  catalogue: the two older report paths divided different counters. Each old
+  column is the product of `Unpacker-to-Math Data Flow (srcA)` / `(srcB)` and
+  the SrcA / SrcB Write Actual Efficiency, the third their mean
+  (`hardware_reference.md`, older label table).
 
 ## What you can do with it
 
-- Compute-to-Unpack below 1 with high unpacker busy: the kernel is
+- Compute-to-Unpack Ratio below 1 with high unpacker busy: the kernel is
   unpack-bound, so unpack is where cycles can be won. Above 1: math is the
   limit.
-- Math-to-Pack Handoff above 1: the packer is the handoff bottleneck.
-- Low Math Pipeline Util: split the cause into data hazard, scoreboard and
+- Math-to-Pack Handoff Efficiency above 1: the packer is the handoff bottleneck.
+- Low Math Pipeline Utilization: split the cause into data hazard, scoreboard and
   SrcA / SrcB valid waits, then fix that wait.
 - High SrcA / SrcB overwrite-blocked rate on Blackhole: unpacker-to-source
   register stalls.

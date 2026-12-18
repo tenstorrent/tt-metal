@@ -3,7 +3,8 @@
 Each recipe says what to capture, what to read and what the numbers mean.
 Metric formulas are in `tt_metal/tt-llk/tools/python/tt_llk_perf/metrics.py`
 and the catalogue in `tt_metal/tt-llk/docs/performance_counters/hardware_reference.md`;
-the ops report columns in `docs/source/ttnn/ttnn/profiling_ttnn_operations.rst`.
+the ops report columns in `docs/source/ttnn/ttnn/profiling_ttnn_operations.rst`
+and, for the `PM` columns, `tools/tracy/process_ops_logs.py`.
 
 General rules:
 
@@ -113,16 +114,17 @@ Counters do not show a hang; core state does. In order:
 1. Where: `export TT_METAL_WATCHER=<seconds>` and rerun. The watcher log shows
    the last waypoint per RISC-V core, asserts, sanitized NoC addresses, CB and
    stack state (`docs/source/tt-metalium/tools/watcher.rst`).
-2. What: run tt-triage (`python tools/triage/triage.py`, Inspector on,
+2. What: run tt-triage (`python tools/tt-triage.py`, Inspector on,
    Python 3.10 or newer): call stacks, running ops, circular buffers
    (`dump_circular_buffers`), semaphores (`dump_semaphores`), watcher ring
    buffer.
 3. Did a NoC transfer finish: `check_noc_status` compares the transaction
    counts kept in firmware with the NoC status registers; they must match when
    the NoC is idle.
-4. Missing barrier: `TT_METAL_NOC_DEBUG_DUMP=1` (no kernel change; not with
-   watcher, profiler or DPRINT).
-5. Multi-chip or system: `check_eth_status`, `check_arc`, `check_dram_health`,
+4. Missing barrier: `TT_METAL_NOC_DEBUG_DUMP=1` (no kernel change; needs a
+   Tracy-enabled build; not with watcher, profiler, DPRINT,
+   `TT_METAL_TRACE_PROFILER` or `TT_METAL_PROFILER_ACCUMULATE`).
+5. Multi-chip or system: `check_eth_status`, `check_arc`, `check_dram_health` (Blackhole),
    `device_telemetry`, and fabric router telemetry.
 6. In the LLK harness, after `TENSIX TIMED OUT` or a runtime assert, reset with
    `tt-smi -r`. Do not reset for compile errors (`tt_metal/tt-llk/.claude/CLAUDE.md`).

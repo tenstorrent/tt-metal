@@ -22,8 +22,7 @@ Counters are reached at two levels:
   (`INIT`, `TILE_LOOP`) and per run type, so one thread can be measured alone.
   Run these commands from `tt_metal/tt-llk`.
 
-The documentation on main is the source of truth; if a flag or name here
-disagrees with it, the files win:
+Sources of truth on main (if a flag or name here disagrees, the files win):
 
 - `tt_metal/tt-llk/docs/performance_counters/`: `performance_counters.md`
   (LLK harness), `hardware_reference.md` (Tensix banks, derived metrics) and one
@@ -31,6 +30,7 @@ disagrees with it, the files win:
   `dram_counters.md`, `eth_counters.md`).
 - `tech_reports/PerfCounters/perf-counters.md` (Tensix counters in tt-metal),
   `docs/source/ttnn/ttnn/profiling_ttnn_operations.rst` (ops report),
+  `tools/tracy/process_ops_logs.py` (ops report column list, including `PM *`),
   `docs/source/tt-metalium/tools/` (profiler, tracy, watcher, DPRINT, tt-triage).
 - Shared counter headers: `tt_metal/tt-llk/tools/include/perf_counters/`;
   decoders and metric formulas: `tt_metal/tt-llk/tools/python/tt_llk_perf/`.
@@ -45,10 +45,9 @@ disagrees with it, the files win:
 - **req / grant**: each Tensix counter has a request count (the event signal
   was high) and a grant count (the grant or ready signal was high).
 - **L1 mux group**: the L1 bank sees one group of eight L1 client ports per run.
-- **Thread**: a Tensix coprocessor thread. Thread 0 = unpack, 1 = math,
-  2 = pack, 3 = SFPU on Quasar.
-- **Launch**: one kernel launch on a core. **Zone**: a named region of a
-  kernel with its own timing (and, in the harness, its own counters).
+- **Thread**: a Tensix coprocessor thread: 0 unpack, 1 math, 2 pack, 3 SFPU
+  (Quasar). **Launch**: one kernel launch on a core. **Zone**: a named kernel
+  region with its own timing (in the harness, its own counters).
 - **NC / WC build**: LLK harness build without / with counters; different programs.
 - **Marker**: one record in `profile_log_device.csv`; counters travel as
   `TS_DATA` markers with fixed ids.
@@ -67,19 +66,19 @@ disagrees with it, the files win:
 | DRAM tile | data words each DRAM channel tile served, per program | WH, BH | `TT_METAL_PROFILE_DRAM_COUNTERS` (slow dispatch) | none | [dram](references/dram.md) |
 | Ethernet link | queue words, packets, resends, drops; firmware bytes, CRC, codewords, retrains | WH, BH | `TT_METAL_PROFILE_ETH_COUNTERS` | none | [ethernet](references/ethernet.md) |
 | Fabric router telemetry | router state, active and elapsed cycles, words and packets sent, heartbeats | WH, BH | `TT_METAL_FABRIC_TELEMETRY` | none | [telemetry](references/telemetry.md) |
-| ARC, board, dispatch telemetry | AICLK, temperatures, DRAM health, ARC heartbeat; command queue utilisation | see reference | tt-triage scripts, C++ APIs | none | [telemetry](references/telemetry.md) |
+| ARC, board, dispatch telemetry | AICLK, temperatures, DRAM health (BH), ARC heartbeat; command queue utilisation | see reference | tt-triage scripts, C++ APIs | none | [telemetry](references/telemetry.md) |
 | Profiler zones (time, not counters) | cycle timestamps of kernels and named zones | WH, BH, QSR | `TT_METAL_DEVICE_PROFILER=1`, `python -m tracy -r` | `START_PERF_MEASURE`, `.post.csv` | [metal-profiler](references/metal-profiler.md), [llk-harness](references/llk-harness.md) |
 
 ## Question -> family -> capture -> read
 
 | Question | Family | Capture | Read |
 |---|---|---|---|
-| Which engine bounds my compute kernel? | Tensix fpu, unpack, pack, instrn; LLK run types | metal `--profiler-capture-perf-counters=fpu,unpack,pack,instrn`; LLK `--perf --perf-counters` | Compute-to-Unpack Ratio, Math-to-Pack Handoff, FPU / MATH Util, isolate vs `L1_TO_L1` |
-| Why does math stall? | Tensix unpack, pack, instrn | same | Math Pipeline Util, data hazard, scoreboard stall, SrcA / SrcB valid waits |
+| Which engine bounds my compute kernel? | Tensix fpu, unpack, pack, instrn; LLK run types | metal `--profiler-capture-perf-counters=fpu,unpack,pack,instrn`; LLK `--perf --perf-counters` | Compute-to-Unpack Ratio, Math-to-Pack Handoff Efficiency, FPU / MATH Util, isolate vs `L1_TO_L1` |
+| Why does math stall? | Tensix unpack, pack, instrn | same | Math Pipeline Utilization, data hazard, scoreboard stall, SrcA / SrcB valid waits |
 | Is a thread waiting on a semaphore or another engine? | Tensix instrn | `instrn` group | `THREAD_STALLS_n`, `WAITING_FOR_*` |
 | Is L1 contended, and by which port? | Tensix L1 group, or `l1_client` on QSR | one group per run | L1 contention index, backpressure per port, NoC vs compute balance |
 | Is a core waiting on a CB or a barrier? | profiler zones | `DeviceZoneScopedN` around the wait; ops report CB columns | zone time; the Tensix counters cannot see it |
-| Is a TRISC held back by the Tensix? | RISC-V PMC | `0x10110111,0xA0000000` | IPC, stall %, `MEM_STALL_ANY` per `MEM_INS_BUF_WRITE` |
+| Is a TRISC held back by the Tensix? | RISC-V PMC | `0x10000000,0xA0000000` | `riscv_mem_stall_per_tti_push_ratio` (`MEM_STALL_ANY` per `MEM_INS_BUF_WRITE`), IPC |
 | How many NoC bytes did a core move, in how many requests? | NIU | `TT_METAL_PROFILE_NOC_COUNTERS=3` | `noc_bytes_in`, `noc_bytes_out`, bytes per request |
 | How busy are the NoC links? | event trace + tt-npe | `--collect-noc-traces` | `NOC UTIL (%)`, `NPE CONG IMPACT (%)` |
 | Which port and channel did traffic leave on? | router | `TT_METAL_PROFILE_ROUTER_COUNTERS=on` | `router_out_count` per port |
@@ -191,8 +190,9 @@ Details: [llk-harness](references/llk-harness.md).
   Ethernet capture count each other's host reads. Capture them in separate
   runs when it matters.
 - **Debug tools exclude each other.** Profiler, watcher and DPRINT cannot run
-  together; the NoC debug dump excludes all three; the streaming profiler
-  excludes the device profiler and the RISC-V, NoC and router counters.
+  together. The NoC debug dump excludes all three, needs a Tracy build and
+  refuses trace-only or accumulate profiling (`rtoptions.cpp`). The streaming
+  profiler excludes the device profiler and the RISC-V, NoC and router counters.
 - **Short windows mislead.** Keep LLK windows above about 1k cycles with
   `LOOP_FACTOR` (`performance_counters.md`).
 - **Bistable tests.** `pack_l1_acc` and `pack_untilize` land on one of two
@@ -205,9 +205,7 @@ Details: [llk-harness](references/llk-harness.md).
 - [tensix.md](references/tensix.md): Tensix banks, L1 mux, Quasar `l1_client`, metrics.
 - [riscv-pmc.md](references/riscv-pmc.md): RISC-V performance monitor.
 - [noc.md](references/noc.md): NoC interface counters, event trace, tt-npe, NoC debug dump.
-- [router.md](references/router.md): NoC router counters.
-- [dram.md](references/dram.md): DRAM tile counters.
-- [ethernet.md](references/ethernet.md): Ethernet link counters.
+- [router.md](references/router.md), [dram.md](references/dram.md), [ethernet.md](references/ethernet.md): NoC router, DRAM tile and Ethernet link counters.
 - [telemetry.md](references/telemetry.md): fabric, ARC / board, dispatch and JIT telemetry.
 - [metal-profiler.md](references/metal-profiler.md): device profiler, tracy, ops report, kernel zones.
 - [llk-harness.md](references/llk-harness.md): LLK perf harness capture and outputs.
@@ -215,10 +213,8 @@ Details: [llk-harness](references/llk-harness.md).
 
 ## Related skills
 
-- `perf-test`: create or repair the perf test the harness measures.
-- `run-test`: run it (`--perf`, `--perf-counters`, `--dump-perf-counters`).
+- `perf-test` creates or repairs the perf test the harness measures; `run-test` runs it (`--perf`, `--perf-counters`, `--dump-perf-counters`).
 - `perf-report`: produce and validate a report.
 - `perf-regression-check`: compare a perf test between two commits.
 - `perf-parameter-impact`, `perf-optimization-audit`, `instruction-latency-audit`: further perf skills in this folder.
-- `debug-kernel`: WH / BH compile and runtime failures.
-- `llk-wave-debug`: Quasar waveform diagnosis on a simulator only; not for silicon.
+- `debug-kernel` for WH / BH compile and runtime failures; `llk-wave-debug` for Quasar waveform diagnosis on a simulator only, not for silicon.

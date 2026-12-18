@@ -35,7 +35,7 @@ a Tracy-enabled build `TT_METAL_DEVICE_PROFILER` fails.
 
 ```bash
 # any app: device zones only
-TT_METAL_DEVICE_PROFILER=1 ./build/programming_examples/profiler/test_full_buffer
+TT_METAL_DEVICE_PROFILER=1 ./build/<your_app>
 
 # a ttnn test or model: ops report
 ./tools/tracy/profile_this.py -n <short_name> -c "pytest path/to/test.py::test_name"
@@ -126,7 +126,9 @@ The LLK harness has its own zones and counter capture: [llk-harness.md](llk-harn
     `DEVICE KERNEL FIRST TO LAST START [ns]`, per-RISC kernel durations.
   - `DEVICE COMPUTE CB WAIT FRONT [ns]` (average total `cb_wait_front` time on
     TRISC0) and `DEVICE COMPUTE CB RESERVE BACK [ns]` (TRISC2).
-  - `PM IDEAL [ns]`, `PM COMPUTE [ns]`, `PM BANDWIDTH [ns]`, `PM FPU UTIL (%)`.
+  - `PM IDEAL [ns]`, `PM COMPUTE [ns]`, `PM BANDWIDTH [ns]`, `PM REQ I BW`,
+    `PM REQ O BW`, `PM FPU UTIL (%)` (column list in
+    `tools/tracy/process_ops_logs.py`; the rst does not describe them).
   - tt-npe: `NOC UTIL (%)`, `MULTICAST NOC UTIL (%)`, `DRAM BW UTIL (%)`,
     `DRAM BW UTIL PER CTRL (%)`, `ETH BW UTIL (%)`, `NPE CONG IMPACT (%)`.
   - Host: `HOST DURATION [ns]`; op metadata: `OP CODE`, `OP TYPE`,

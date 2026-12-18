@@ -38,8 +38,8 @@ questions around a measurement.
   (the bandwidth stat is a coarse time with unsent and in-flight packets,
   `rtoptions.hpp`), are the routers alive (heartbeats).
 - ARC: is the chip clock what you assumed, is ARC alive, is DRAM healthy
-  (corrected vs uncorrected errors, training, BIST), Ethernet retrain, CRC and
-  FEC state.
+  (Blackhole only: corrected vs uncorrected errors, training, BIST), Ethernet
+  retrain, CRC and FEC state.
 - Dispatch: is the host feeding the device fast enough.
 - JIT: how large the built program configuration is.
 
@@ -68,11 +68,11 @@ export TT_METAL_FABRIC_BW_TELEMETRY=1     # coarse software bandwidth telemetry
 ARC and board:
 
 - tt-triage scripts in `tools/triage/` (run through tt-triage,
-  `python tools/triage/triage.py`; see `docs/source/tt-metalium/tools/triage.rst`):
+  `python tools/tt-triage.py`; see `docs/source/tt-metalium/tools/triage.rst`):
   - `device_telemetry.py`: AICLK, ASIC and board temperature, DDR status and
     speed, ARC uptime from the heartbeat.
   - `check_arc.py`: the heartbeat must increase over a 0.1 s sample.
-  - `check_dram_health.py`: per-GDDR corrected and uncorrected error counts,
+  - `check_dram_health.py` (Blackhole only): per-GDDR corrected and uncorrected error counts,
     training, BIST, from ARC telemetry only.
   - `check_eth_status.py`: port and link state, retrains, CRC, FEC, firmware
     heartbeat compared after a 100 ms wait.
@@ -139,7 +139,7 @@ tt-metal build. The fabric router firmware has its own telemetry code under
 
 | Source | Wormhole | Blackhole | Quasar |
 |---|---|---|---|
-| Fabric router telemetry | telemetry address defined | telemetry address defined | not stated on main |
-| ARC telemetry, tt-triage | not stated on main; DRAM BIST check is Blackhole only | yes | not stated on main |
+| Fabric router telemetry | telemetry address defined | telemetry address defined | telemetry address defined; firmware use not stated on main |
+| ARC telemetry, tt-triage | not stated on main; `check_dram_health.py` is Blackhole only | yes | not stated on main; `check_dram_health.py` is Blackhole only |
 | Dispatch telemetry | not stated on main | not stated on main | not stated on main |
 | JIT build telemetry | host side | host side | host side |

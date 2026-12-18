@@ -163,6 +163,6 @@ code, drain, sample. Metal wraps it in `RiscvPmcBegin()` / `RiscvPmcEnd()`.
 |---|---|---|
 | Wormhole | none | no counter CSRs; option fails, harness refuses, header `#error` |
 | Blackhole | BRISC, NCRISC, TRISC0-2, active and idle ERISC0 | ERISC1 and DRAM-tile DRISC have counters but are not captured |
-| Quasar | TRISC0-3 per NEO, DM0 (launch window), DM2-DM7 | DM1 not captured; silicon capture not covered on main |
+| Quasar | TRISC0-3 per NEO, DM0 (launch window), DM2-DM7 | DM1 not captured; silicon capture not covered (`riscv_pmc.md`, "Known limitations") |
 
 Source: `riscv_pmc.md`, "Support matrix".
