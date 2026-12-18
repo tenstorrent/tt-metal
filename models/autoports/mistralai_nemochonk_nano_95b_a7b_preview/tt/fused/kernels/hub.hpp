@@ -11,8 +11,8 @@
 //   tail    [write]   (TAIL_WRITE: wait the partials, update X in place)
 //
 // CBs (named compile-time args): x / xo (X in / out, same L1 tensor, fp32 [3][RT][F]), z (partials landing, L1
-// tensor fp32 [4][RT][F], slot = source chip rank), gamma (bf16 [RT][F]), a, sq (fp32 [RT][F]), part (fp32 [RT]),
-// parts (landing fp32 [H][RT]), j, p (bf16 1 tile), rs (fp32 [RT]), act (bf16 [RT][F]).
+// tensor fp32 [4][RT][F], slot = source chip rank), gamma (fp32 [RT][F]), a, sq (fp32 [RT][F]), part (fp32 [RT]),
+// parts (landing fp32 [H][RT]), j, p (fp32 1 tile), rs (fp32 [RT]), act (bf16 [RT][F]).
 #pragma once
 
 #include "fused_common.hpp"
@@ -59,15 +59,16 @@ struct Cfg {
 
 // ---------------------------------------------------------------- NCRISC
 // Per-core runtime args: z semaphore, z count, parts semaphore, gamma DRAM address, number of DRAM banks,
-// first gamma page (interleaved pages of 2048 B: page q in bank q % banks at address + (q / banks) * 2048).
+// first gamma page (fp32, interleaved pages of 4096 B: page q in bank q % banks at address + (q / banks) * 4096).
 #if defined(COMPILE_FOR_NCRISC)
-FORCE_INLINE void fill_bf16_tile(uint32_t cb, uint32_t R, bool ones) {
+// fp32 constant tiles (bf16 inputs next to fp32 unpack-to-dest operands unpacked wrongly: every other element)
+FORCE_INLINE void fill_f32_tile(uint32_t cb, uint32_t R, bool ones) {
     cb_reserve_back(cb, 1);
-    volatile tt_l1_ptr uint16_t* t = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb));
+    volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb));
     for (uint32_t i = 0; i < 32; ++i) {
         for (uint32_t jj = 0; jj < 32; ++jj) {
             const uint32_t off = ((i >> 4) * 2 + (jj >> 4)) * 256 + (i & 15) * 16 + (jj & 15);
-            t[off] = (ones || (i % R) == (jj % R)) ? 0x3F80 : 0;
+            t[off] = (ones || (i % R) == (jj % R)) ? 0x3F800000u : 0u;
         }
     }
     cb_push_back(cb, 1);
@@ -85,14 +86,14 @@ FORCE_INLINE void reader(ArgCursor pc, Tracer& tr) {
     cb_reserve_back(C::x, C::NX);
     cb_push_back(C::x, C::NX);
     if constexpr (C::do_read) {
-        fill_bf16_tile(C::j, C::R, true);
-        fill_bf16_tile(C::p, C::R, false);
+        fill_f32_tile(C::j, C::R, true);
+        fill_f32_tile(C::p, C::R, false);
         cb_reserve_back(C::gamma, C::NA);
         uint32_t dst = get_write_ptr(C::gamma);
         for (uint32_t q = 0; q < C::NA; ++q) {
             const uint32_t page = gpage + q;
-            noc_async_read(get_noc_addr_from_bank_id<true>(page % nbanks, gaddr + (page / nbanks) * 2048), dst, 2048);
-            dst += 2048;
+            noc_async_read(get_noc_addr_from_bank_id<true>(page % nbanks, gaddr + (page / nbanks) * 4096), dst, 4096);
+            dst += 4096;
         }
         noc_async_read_barrier();
         cb_push_back(C::gamma, C::NA);

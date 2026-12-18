@@ -134,15 +134,15 @@ class ResidualState:
 
 
 def gamma_tensor(mesh, plan: HubPlan, gamma):
-    """Norm weight [D] -> DRAM interleaved bf16 pages (2048 B = one flat tile) in [h][rt][f] order."""
+    """Norm weight [D] -> DRAM interleaved fp32 pages (4096 B = one flat tile) in [h][rt][f] order."""
     p = plan
     g = to_rtiles(gamma.float().reshape(1, D).expand(p.R, D).contiguous(), p.R, 1).reshape(p.flat, 1024)
     pages = []
     for h in range(p.H):
         for rt in range(p.RT):
             pages.append(g[h * p.F:(h + 1) * p.F])
-    t = torch.cat(pages).to(torch.bfloat16)
-    return ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+    t = torch.cat(pages).float()
+    return ttnn.from_torch(t, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
                            memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
 
 
@@ -180,13 +180,13 @@ class Hub:
         self.cb_x = c("hub.x", hc, ttnn.float32, 3 * p.RT * p.F, tensor=state.x)
         self.cb_xo = c("hub.xo", hc, ttnn.float32, 3 * p.RT * p.F, tensor=state.x)
         self.cb_z = c("hub.z", hc, ttnn.float32, 4 * p.RT * p.F, tensor=state.z[self.zin])
-        self.cb_gamma = c("hub.gamma", hc, ttnn.bfloat16, p.RT * p.F)
+        self.cb_gamma = c("hub.gamma", hc, ttnn.float32, p.RT * p.F)
         self.cb_a = c("hub.a", hc, ttnn.float32, p.RT * p.F)
         self.cb_sq = c("hub.sq", hc, ttnn.float32, p.RT * p.F)
         self.cb_part = c("hub.part", hc, ttnn.float32, p.RT)
         self.cb_parts = c("hub.parts", hc, ttnn.float32, p.H * p.RT)
-        self.cb_j = c("hub.j", hc, ttnn.bfloat16, 1)
-        self.cb_p = c("hub.p", hc, ttnn.bfloat16, 1)
+        self.cb_j = c("hub.j", hc, ttnn.float32, 1)
+        self.cb_p = c("hub.p", hc, ttnn.float32, 1)
         self.cb_rs = c("hub.rs", hc, ttnn.float32, p.RT)
         self.cb_act = c("hub.act", hc, ttnn.bfloat16, p.RT * p.F)
         self.s_parts = prog.sem("hub.parts", hc)
@@ -258,7 +258,7 @@ class Hub:
             fidelity=ttnn.MathFidelity.HiFi4,
             fp32_dest=True,
             dst_full_sync=True,
-            unpack_fp32_cbs=(self.cb_x, self.cb_z, self.cb_a, self.cb_rs),
+            unpack_fp32_cbs=(self.cb_x, self.cb_z, self.cb_a, self.cb_rs, self.cb_gamma),
             common={"trisc": self.coeff_words},
             per_core={"ncrisc": ncrisc, "brisc": brisc},
         )
