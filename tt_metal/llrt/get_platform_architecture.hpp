@@ -59,7 +59,13 @@ inline tt::ARCH get_physical_architecture() {
         // Issue tt_umd#361: ClusterDescriptor::create() won't work here.
         // UMD's device queries list every locally attached device, whichever kernel driver it is behind.
         for (int device_number : umd::enumerate_tt_devices()) {
-            tt::ARCH detected_arch = umd::get_tt_device_arch(device_number);
+            tt::ARCH detected_arch = tt::ARCH::Invalid;
+            try {
+                detected_arch = umd::get_tt_device_arch(device_number);
+            } catch (...) {
+                // An unreadable device is skipped so it doesn't hide the architecture of the others.
+                continue;
+            }
             if (current_arch == tt::ARCH::Invalid) {
                 current_arch = detected_arch;
             }
