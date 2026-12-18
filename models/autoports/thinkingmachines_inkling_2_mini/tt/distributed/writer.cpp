@@ -205,7 +205,15 @@ void kernel_main() {
 #ifdef INK_ROW_PULL
         if (p.projects(slot, p.local) || p.projects(slot, p.local + 24) || p.projects(slot, p.local + 48)) {
             const Noc noc;
-            for (unsigned j = 0; j < 24; ++j) {
+#ifdef INK_ROW_SPLIT
+            DataflowBuffer free_slot(23), ready(24);
+            free_slot.reserve_back(1);
+            free_slot.push_back(1);
+            constexpr unsigned sources = 12;
+#else
+            constexpr unsigned sources = 24;
+#endif
+            for (unsigned j = 0; j < sources; ++j) {
                 unsigned peer = (p.local + j) % 24;
                 const unsigned xy = group.coord(peer);
                 noc.async_read(
@@ -216,6 +224,10 @@ void kernel_main() {
                     {.offset_bytes = peer * 12288});
             }
             noc.async_read_barrier();
+#ifdef INK_ROW_SPLIT
+            ready.wait_front(1);
+            ready.pop_front(1);
+#endif
         }
 #else
         distributed::barrier(group, p.local);

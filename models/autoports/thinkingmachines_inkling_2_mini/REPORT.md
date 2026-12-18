@@ -1,4 +1,4 @@
-Current item: close the prefill gap measured in activation gathering | started 2026-12-18 21:47:11 UTC | next: test overlapped distribution and projection | latest B1 32768 DRAM utilization: 43.09% unscheduled precision control, 50.15% latest scheduled real text at b1cc009daea
+Current item: group cold prompt rows using the existing trace widths | started 2026-12-18 21:51:19 UTC | next: verify the TP stage breakdown and long-context intervention | latest B1 32768 DRAM utilization: 43.09% unscheduled precision control, 50.15% latest scheduled real text at b1cc009daea
 
 # Inkling 2 Mini on QB2
 
@@ -1867,3 +1867,13 @@ At 858892ece65 (0.0139 board h), first-half 2048 attention critical workers at v
 At f27dc2edda2 (0.0115 board h) the separate replicated front's K grouping passed exact comparison. At 2048, the two times were 12246/12253 and 12583/12570 µs for visits 18 and 23. Even visit 47 was 7178/7117 µs. No material gain. Keep off.
 
 At aab428c3280 the first fused projection passed its initial equality check. Both timing loops then needed a repeat count divisible by eight, as for the earlier TP probe. 0.0037 board h. Retired my still-queued a9cbdee90ef block variant before it reached the same guard. Use 16 in both places and retain the checks, 0.016 h estimate including edits.
+
+### Combined prompt stage trace
+
+At ed3931ed4ec (0.0363 board h), 128 and 2048 traced medians fell to 116.384/829.752 ms (1.69/3.97% useful FPU). 2048 saved 366.43 ms vs 1196.18. Incremental duration by duplicating stages in a trace, in ms at 128/2048, was 25.360/232.528 for QKV and front, 16.231/174.287 for attention, 4.082/45.690 WO, 3.892/36.553 attention TP and convolution, 9.597/51.744 MLP mixing, 54.723/236.158 experts and 3.665/37.896 final TP and convolution. The sum is 117.55/814.856, leaving −1.166/14.896 ms for trace variation and other work. 128 text rows here gave .035908/.063628/92.97% KL mean, p95 and top-1. Do not treat it as the matched accuracy set.
+
+### Dual-network activation pull
+
+A critical worker at 2048 sees up to 32 active 288 KiB gathers in two 1024-row controlled launches. A 32 B/cycle link at 1350 MHz has a 218 µs lower bound before contention, versus up to 3.4 ms measured in the distribution phase. Split at 12 sources per network with two CB handoffs for exclusive leases. Ideal ceiling on savings from splitting a 3.4 ms transfer is 1.7 ms/visit, expect ~0.5 ms on 28 visits. Estimate .05 h implementation, .025 h validation.
+
+At 58a49a49c88, 0.0142 and 0.0154 h of device time. Global ownership of projection columns passed all 30 exact comparisons each, including 128/512/2048. Controlled visits 18/23 at 2048 took 10550/9235 µs for a single buffer and 10057/10422 µs for double buffering. Visit 0 plain was 6226 and 6562 µs versus 1753 replicated. Both increase activation traffic by independently fetching an input per output. Reject. Split-network code and native check took 0.028 h elapsed including commit-lock waits.

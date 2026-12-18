@@ -131,8 +131,15 @@ class RowExchange:
             flags.append(("INK_ROW_PULL", "1"))
         if mlp:
             flags = [f for f in flags if f[0] not in ("INK_ROW_OWNER", "INK_ROW_PREFETCH")]
+        split = not mlp and "INK_ROW_SPLIT" in variant
+        if split and (owner or self.multicast or "INK_ROW_PULL" not in variant):
+            raise ValueError("Split-network reads require single-buffer group pulls")
+        if mlp:
+            flags = [f for f in flags if f[0] != "INK_ROW_SPLIT"]
         chunk = 512 if prefetch else 1024
         cbs = _banks(self.cores, self.participants, owner, prefetch)
+        if split:
+            cbs.extend(buffer(self.cores, i, ttnn.bfloat16, 1) for i in (23, 24))
         if clock:
             cbs.append(buffer(self.cores, 39, ttnn.uint32, 1))
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.participants, initial_value=0) for i in range(8)]
@@ -155,8 +162,20 @@ class RowExchange:
                     port = f.ports[i // PER_LINK]
                     args = [i % 24, group, tiles, len(states), int(controlled), int(mlp), groups, rank, start]
                     peer_args = self.xy[i % 24 :: 24] if "INK_WIDE_SHARE_W" in variant and not (owner or mlp) else []
-                    readers.append((c, [*args, qkv.buffer_address(), ctrl.buffer_address(), *addresses, *peer_args]))
                     members = self.xy[group * 24 : (group + 1) * 24]
+                    readers.append(
+                        (
+                            c,
+                            [
+                                *args,
+                                qkv.buffer_address(),
+                                ctrl.buffer_address(),
+                                *addresses,
+                                *(members if split else []),
+                                *peer_args,
+                            ],
+                        )
+                    )
                     writers.append(
                         (
                             c,
