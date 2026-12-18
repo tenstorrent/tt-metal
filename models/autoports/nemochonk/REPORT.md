@@ -1,4 +1,4 @@
-Current item: Overlap GDP projection handoff and quantify router arithmetic cost | Started 2026-12-18T10:34:21Z | Next: Validate standard 16-user accuracy and repeat GPQA-10 | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
+Current item: Compare exact ten-way quotient sharing on B1 expert routes | Started 2026-12-18T10:35:38Z | Next: Audit resident prefill results and individual projection timing | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1335,3 +1335,5 @@ Planner profiling, estimate 0.13 h. L5 T2048 router in 1797589565 receives first
 10:34 UTC. Capture job 1797589892 repeated the first 262144 tokens in 84.179 s vs 84.296 in 1797588487. Isolated synchronized full DSA programs on the next 512 rows (including dispatch and projections) measured 62.04/40.92/39.58/42.71/40.04/54.02/39.92/47.21 µs/token for L5/12/21/30/39/48/57/64 respectively. Saved all eight captures with index and KV rows in actual page order restored to chronological order. Compare the two selection paths on each. GDP projection trial bit 42, next K0/K1 panel preparation upfront to overlap output write, maximum 136.5 µs and target 70–110 µs for 2048. See tt/gdp/notes.md for dependency analysis, estimate 0.08 h.
 
 Router quotient bound. B1 previously about 17 µs for selecting ten of 512 and calculating probabilities. The 10×23 restoring division iterations at about 8–12 instructions per bit would cost 1.36–2.04 µs at one clock per instruction, 38–57 µs per step. Amortize one reciprocal across the ten scores with integer correction for exact equality. Estimate 0.14 h including host differential and B1 timing. No active precision change.
+
+10:35 UTC. 1797590044 global cutoff at L48 across heterogeneous synthetic key regions, 23.35/38.93/71.81 µs/token at 262144/524288/1048064, exact selected rows. Captured 64-query CPU checks over all 8 layers (134.18M scores) preserved all IDs and reduced examined tiles from 3.24M to 1.29M. Await matched timings. The CPU reciprocal test reference/check_quotient.cpp verified 335544320 remainders across every one of 83886080 reachable nonzero denominators, including zero, half and highest remainders. Compare schedule 7 and 2097159. Retain original restoring division unless faster.

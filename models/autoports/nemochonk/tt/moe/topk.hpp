@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "api/dataflow/dataflow_api.h"
+#include "quotient.hpp"
 // Convert a sigmoid in [0,1] to Q25. Compare in signed Q25 after applying
 // the load-balancing offset, but use the original sigmoid for weighting.
 uint32_t fixed(uint32_t fp) {
@@ -12,7 +13,7 @@ uint32_t fixed(uint32_t fp) {
 }
 
 // Integer fraction to FP32 without a software FP runtime on the reader RISC.
-uint32_t probability(uint32_t x, uint32_t sum) {
+inline uint32_t probability(uint32_t x, uint32_t sum, const ExpertQuotient* divider = nullptr) {
     if (!x || !sum) {
         return 0;
     }
@@ -32,6 +33,9 @@ uint32_t probability(uint32_t x, uint32_t sum) {
         ++exponent;
     }
     a -= b;
+    if (divider) {
+        return (exponent << 23) | divider->fraction(a);
+    }
     uint32_t mantissa = 0;
     for (uint32_t bit = 0; bit < 23; ++bit) {
         a <<= 1;
@@ -75,8 +79,14 @@ inline void select_experts(uint32_t buffer, F on_selected) {
         sum += fixed(scores[top[i]]);
     }
     on_selected();
+#if defined(NEMO_MOE_SCHEDULE) && (NEMO_MOE_SCHEDULE & (1 << 21))
+    const ExpertQuotient quotient(sum);
+    const auto* divider = &quotient;
+#else
+    constexpr const ExpertQuotient* divider = nullptr;
+#endif
     for (uint32_t i = 0; i < 10; ++i) {
-        ids[i + 16] = probability(fixed(scores[top[i]]), sum);
+        ids[i + 16] = probability(fixed(scores[top[i]]), sum, divider);
     }
     asm volatile("fence" ::: "memory");
 }
