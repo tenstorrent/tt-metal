@@ -8,6 +8,13 @@ namespace {
 constexpr uint32_t latent = 17, gamma_latent = 16, normed = 15, expanded = 14;
 
 void normalize_latent(uint32_t row) {
+#ifdef NEMO_DISTINCT_RMS
+    // CB8 is configured for SFPU reduction in the shortcut. The
+    // 768-element latent reduction feeds SrcA instead.
+    constexpr uint32_t latent_sq = 22;
+#else
+    constexpr uint32_t latent_sq = squares;
+#endif
     compute_kernel_hw_startup(received, received, latent);
     cb_reserve_back(latent, 1);
     tile_regs_acquire();
@@ -22,19 +29,19 @@ void normalize_latent(uint32_t row) {
     emit(latent, 1);
     cb_push_back(latent, 1);
     cb_wait_front(latent, 1);
-    cb_reserve_back(squares, 1);
+    cb_reserve_back(latent_sq, 1);
     tile_regs_acquire();
     mul_init(latent, latent);
     mul_tiles(latent, latent, 0, 0, 0);
-    emit(squares, 1);
-    cb_push_back(squares, 1);
-    cb_wait_front(squares, 1);
+    emit(latent_sq, 1);
+    cb_push_back(latent_sq, 1);
+    cb_wait_front(latent_sq, 1);
     cb_reserve_back(inv, 1);
-    compute_kernel_hw_startup(squares, scaler, inv);
+    compute_kernel_hw_startup(latent_sq, scaler, inv);
     tile_regs_acquire();
-    reduce_init<PoolType::SUM, ReduceDim::REDUCE_SCALAR>(squares, scaler, inv);
-    reduce_tile<PoolType::SUM, ReduceDim::REDUCE_SCALAR>(squares, scaler, 0, 0, 0);
-    reduce_uninit(squares);
+    reduce_init<PoolType::SUM, ReduceDim::REDUCE_SCALAR>(latent_sq, scaler, inv);
+    reduce_tile<PoolType::SUM, ReduceDim::REDUCE_SCALAR>(latent_sq, scaler, 0, 0, 0);
+    reduce_uninit(latent_sq);
     binop_with_scalar_tile_init();
     mul_unary_tile(0, 0x3aaaaaab);
     add_unary_tile(0, 0x3727c5ac);
@@ -42,7 +49,7 @@ void normalize_latent(uint32_t row) {
     rsqrt_tile(0);
     emit(inv, 1);
     cb_push_back(inv, 1);
-    cb_pop_front(squares, 1);
+    cb_pop_front(latent_sq, 1);
     cb_wait_front(inv, 1);
     cb_reserve_back(normed, 1);
     compute_kernel_hw_startup(latent, inv, normed);

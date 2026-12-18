@@ -25,6 +25,7 @@ def buffers(grid, k, partition=False, l1=False):
 class Prompt:
     # Preserve the router and shared wide sums through normalization.
     precise_read = True
+    precise_stat = False
     side_shortcut = False
     projection_ahead = False
     stage_mix = 4  # overlap expanded and residual transfers at readout
@@ -123,7 +124,13 @@ class Prompt:
         ks = [
             kernel("shared_reader.cpp", grid, ttnn.ReaderConfigDescriptor(), ct, rd),
             kernel("shared_io.cpp", grid, ttnn.WriterConfigDescriptor(), ct, wr),
-            kernel("shared_compute.cpp", grid, compute_config([7, 11]) if self.side else compute(), ct, cm),
+            kernel(
+                "shared_compute.cpp",
+                grid,
+                compute_config([7, 8, 11] if self.precise_stat else [7, 11]) if self.side else compute(),
+                ct,
+                cm,
+            ),
         ]
         if self.side:
             ks[2].defines = [*ks[2].defines, ("EXACT_MIX", "1")]
@@ -182,13 +189,16 @@ class Prompt:
         read_fp32 = b.precise or self.precise_read
         # CB8 also feeds the latent scalar reduction via SrcA. Direct
         # unpack to DST there breaks the sum of squares on Blackhole.
-        exact = [7, 11]
+        exact = [7, 8, 11] if self.precise_stat else [7, 11]
         ks = [
             kernel("wide_io.cpp", grid, ttnn.WriterConfigDescriptor(), ct, rd),
             kernel("wide.cpp", grid, compute_config(exact) if read_fp32 else compute(), ct, cm),
         ]
         if read_fp32:
             ks[1].defines = [*ks[1].defines, ("EXACT_MIX", "1")]
+        if self.precise_stat:
+            assert read_fp32
+            ks[1].defines = [*ks[1].defines, ("NEMO_DISTINCT_RMS", "1")]
         if b.precise:
             ks[1].defines = [*ks[1].defines, ("NEMO_ACCUM_UPDATE", "1")]
         fp32 = (7, 8, 9, 11) if read_fp32 else (8, 9, 11)
@@ -213,6 +223,8 @@ class Prompt:
             (21, 3),
         ]
         cbs = [recv] + [cb(grid, [i], count, ttnn.float32 if i in fp32 else BF16) for i, count in sizes]
+        if self.precise_stat:
+            cbs.append(cb(grid, [22], 1, ttnn.float32))
         partial = v["partial"]
         senders = ranges(self.senders)
         pr = ttnn.RuntimeArgs()

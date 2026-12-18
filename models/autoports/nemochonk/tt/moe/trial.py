@@ -56,6 +56,7 @@ def main():
     p.add_argument("--window", type=int, choices=(64, 128, 256), default=Prompt.window)
     for option in (
         "precise_read",
+        "precise_stat",
         "projection_ahead",
         "pair_tail",
         "gate_panels",
@@ -117,6 +118,7 @@ def main():
     Pipeline.ahead, Pipeline.rotate, Pipeline.issue = a.ahead, a.rotate, a.issue
     Prompt.stage_mix = a.stage_mix
     Prompt.precise_read = a.precise_read
+    Prompt.precise_stat = a.precise_stat
     Prompt.projection_ahead = a.projection_ahead
     Prompt.pair_tail = a.pair_tail
     Prompt.pull_rows = a.pull_rows
