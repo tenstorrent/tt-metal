@@ -412,6 +412,14 @@ After the bus-bar stage, `daily`, `weekly` and `full` run `diag/links.py`:
   all-gather (`galaxy/fabric_repro.py`, `PAIR_S` 10 s, data checked bit for bit), the pairs in rounds with no chip in two
   pairs of a round. A pair that exits non-zero or outlasts its seconds plus 90 s is a FAIL naming the pair, its link ends
   and both chips (`data mismatch`, `hung`, `rc N`); a chip with no tt-kmd node is a FAIL for its pairs (F12).
+  What a failed pair is judged as follows the port it is wired to. A built-in link (trace, linking board) is in the
+  node type's fixed map: it FAILs, and when the same pair fails on every tray the advice names a layout or test-setup
+  cause, not one tray's board. A built-in link up on some trays and not on others FAILs too (that tray's board). A QSFP-DD
+  link FAILs only when the cabling descriptor given (`--qsfp-descriptor`, the factory system descriptor) lists it as
+  cabled in this host; with none, or not listed, it is a WARN saying so (there is no one set of valid QSFP-DD cablings,
+  only per-deployment descriptors). The stage prints the layout it found (trays, built-in links, QSFP-DD ports with a
+  lane up, ports with no partner on any tray: not cabled in this layout, a note, never a FAIL); the layout is in the
+  check's `layout` and `layout_line` data.
 - `links_sweep`: after a failed pair, a failed or hung bus-bar step (`busbar_link_fault`, `busbar_hang`), the stage runs
   `tt-smi -glx_reset` (check `reset_links_glx`) with its root-port rescan and recount, reads the links again, then runs
   the pair test again, no new round past `sweep_s` (default 300 s; the rest are reported not reached, a SKIP). With no
@@ -1058,7 +1066,7 @@ per core) and `erisc_debug.log` (command, exit code and stderr), so
 | `--skip-eth-status` | off | Skip the ETH status read entirely |
 | `--skip-qsfp-tests` | off | Skip the QSFP tests entirely. Named for the phase, not the collector's own `--skip-qsfp`, which drops the cage sweep but still collects ETH. |
 | `--qsfp-tool-path PATH` | `tt-bh-glx-cluster-debug` on PATH | Override the collector binary. A path that doesn't resolve is reported as its own SKIP rather than silently ignored. |
-| `--qsfp-descriptor PATH` | — | `factory_system_descriptor.textproto`, which gives the cage-attached links an expected partner. Without it only the soldered internal links are compared against a topology. |
+| `--qsfp-descriptor PATH` | — | `factory_system_descriptor.textproto`, which gives the cage-attached links an expected partner and tells the links stage which QSFP-DD links are cabled (a failed one FAILs only then). Without it only the soldered internal links are compared against a topology. |
 | `--qsfp-gating` | off | Report QSFP findings at their real severity and let them gate the run. Off records every finding in `details`/`data` but holds the status at PASS. |
 | `--skip-sys-triage` | off | Skip the sys-triage bundle entirely |
 | `--sys-triage-path PATH` | `sys-triage` on PATH | Override the sys-triage binary. A path that doesn't resolve is reported as its own SKIP. |
@@ -1126,8 +1134,8 @@ The detected rev is also recorded at the top of the JSON report as `detected_boa
 | Check | Rule | On fail |
 |---|---|---|
 | `busbar_<step>` (`burst`, `chunk1m`, `ccl`, `pcie_bw`, or a stage config's steps) | The step's load exits 0 with right output and no hang, tray trip or lost chip; a `part` step also prints no `<WORD> FAIL` line | **FAIL** with the first FAIL line, or the exit code or hang and the last line of the log. **SKIP** on a dry run. |
-| `links_pair` | Every linked chip pair passes a 2-chip all-gather, data checked bit for bit | **FAIL** naming the pairs and channels; each link end, by tray, ASIC, port and BDF, in `link_ends`; or when UMD discovery fails. **SKIP** when UMD finds no linked pair (no link was tested). |
-| `links_sweep` | After a pair failure or hang, or a bus-bar hang or CCL failure (also when the `links_pair` discovery failed): a `tt-smi -glx_reset` (none under `--skip-reset`), then the pair test again at 10 s per pair, no new round started after 300 s in total, on the links UMD finds after the reset | **FAIL** as `links_pair`, or when UMD discovery after the reset fails. **SKIP** when the reset failed, when UMD finds no linked pair, or when the cap left pairs not reached (listed in `not_reached`). |
+| `links_pair` | Every linked chip pair passes a 2-chip all-gather, data checked bit for bit | **FAIL** naming the pairs and channels of a failed built-in link, or of a QSFP-DD link the descriptor lists as cabled, or a built-in link up on some trays and missing on others; each link end, by tray, ASIC, port and BDF, in `link_ends`; or when UMD discovery fails. **WARN** for a failed QSFP-DD link with no descriptor, or one it does not list. **SKIP** when UMD finds no linked pair (no link was tested). |
+| `links_sweep` | After a pair failure or hang, or a bus-bar hang or CCL failure (also when the `links_pair` discovery failed): a `tt-smi -glx_reset` (none under `--skip-reset`), then the pair test again at 10 s per pair, no new round started after 300 s in total, on the links UMD finds after the reset | **FAIL** and **WARN** as `links_pair`, or when UMD discovery after the reset fails. **SKIP** when the reset failed, when UMD finds no linked pair, or when the cap left pairs not reached (listed in `not_reached`). |
 | `end_fabric` | In the end stage, after the end reset (none under `--skip-reset`, or `--skip-triage` without `--stage-order`): one whole-box fabric open, CCLs, walls and close ([The end open](#the-end-open)) | **FAIL** on a non-zero exit, a FAIL line or a hang |
 
 ### GDDR
