@@ -152,8 +152,13 @@ struct ActKey {
 // outputs packed by the kernels; DESIGN.md §2.24).
 enum class Dt : uint8_t { BF16, FP32, BF8, BF4 };
 
-// GCL4 (C8): the most output chunks one call writes (Epilogue::ochunk)
+// GCL4 (C8): the most output chunks one call writes (Epilogue::ochunk), and the io index of chunk 1 (chunk c >= 1 at
+// kIoChunk1 + c - 1; chunk 0 is the output, io 2). The io indices after the chunks start at kIoAfterChunks (GCL5's
+// fused addcmul a / b go there)
 inline constexpr uint32_t kMaxOutChunks = 8;
+inline constexpr uint32_t kIoChunk1 = 5;
+inline constexpr uint32_t kIoAfterChunks = kIoChunk1 + kMaxOutChunks - 1;
+inline constexpr uint32_t io_of_chunk(uint32_t c) { return c == 0 ? 2u : kIoChunk1 + c - 1; }
 
 struct Epilogue {
     std::optional<ActKey> act;

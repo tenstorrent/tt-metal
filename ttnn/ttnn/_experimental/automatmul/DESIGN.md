@@ -12247,9 +12247,10 @@ the gather kernels read DRAM pages (GCL3's kernels).
 **C8: output chunks written natively (tt-metal's `chunks` / `chunk_sizes`).** tt-metal's fused all-gather returns its
 output as equal column chunks, each its own tensor; automatmul sliced its one output (one ttnn.slice per chunk). Now
 the split path's 2D program writes the chunk tensors itself:
-- `Epilogue::ochunk` (tiles per chunk) reaches the 2D program; chunk 0 is the output (io 2), chunk c >= 1 io 4 + c
-  (`kNumIo` 12, `kMaxOutChunks` 8); the device op's tensor args carry the further chunks (`AutomatmulInputs::outs`),
-  so a program-cache hit patches every chunk's address.
+- `Epilogue::ochunk` (tiles per chunk) reaches the 2D program; chunk 0 is the output (io 2), chunk c >= 1 io
+  `io_of_chunk(c)` = `kIoChunk1` (5) + c - 1, up to `kMaxOutChunks` 8; io indices after the chunks start at
+  `kIoAfterChunks` (12; GCL5's fused addcmul a / b go there). The device op's tensor args carry the further chunks
+  (`AutomatmulInputs::outs`), so a program-cache hit patches every chunk's address.
 - The writers (mm2d_in1_sender_writer, mm2d_in1_receiver_writer; tt-metal's own receiver writer stays byte-identical
   and is not used for chunked programs) keep their page ids in the core's first chunk: row width the chunk's, start
   tile the block's first in it. A block may cross into the next chunk (one output block per core, no wider than a

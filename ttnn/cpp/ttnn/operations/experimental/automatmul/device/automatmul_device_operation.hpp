@@ -64,5 +64,5 @@ Tensor automatmul_native_launch(
     const std::optional<Tensor>& hidden = std::nullopt,
     const std::optional<Tensor>& bias = std::nullopt,
     const std::optional<Tensor>& sparsity = std::nullopt,  // NWT R1: sparse_matmul's mask / index row
-    const std::vector<Tensor>& outs = {});                  // GCL4 (C8): output chunks 1.. (io 5..)
+    const std::vector<Tensor>& outs = {});                  // GCL4 (C8): output chunks 1.. (io_of_chunk(1)..)
 }  // namespace ttnn::prim

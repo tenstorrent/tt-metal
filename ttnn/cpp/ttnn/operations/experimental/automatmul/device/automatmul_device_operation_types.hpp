@@ -33,9 +33,9 @@ namespace ttnn::experimental::prim::automatmul {
 
 // The io tensors of an automatmul program, in order: activation, weight, output; the fused MLP: activation, gate / up
 // weight, down weight, hidden, output (_mlp's [x, W_gu, W_down, hidden, y]). The output is always the last.
-// the most io tensors a program has (slot indices are checked against it). GCL4 (C8): io 5.. are a 2D program's further
-// output chunks (chunk c >= 1 at io 4 + c; chunk 0 is the output, io 2)
-inline constexpr uint32_t kNumIo = 5 + kMaxOutChunks - 1;
+// the most io tensors a program has (slot indices are checked against it). GCL4 (C8): io kIoChunk1.. are a 2D
+// program's further output chunks (io_of_chunk, automatmul_weight_layout.hpp); the next io index is kIoAfterChunks
+inline constexpr uint32_t kNumIo = kIoAfterChunks;
 
 // A common runtime arg of kernel `kernel` that holds io tensor `io`'s address (+ offset). The arg-table kernels
 // (kernels/amm_args.h) carry [.., row address, io0, io1, io2] as common args: three such slots each.
@@ -123,7 +123,7 @@ struct AutomatmulInputs {
     std::optional<Tensor> hidden;  // the fused MLP's hidden activation (L1, allocated per call by automatmul_mlp)
     std::optional<Tensor> bias;    // NAT: a fused bias (io index 3, after the output)
     std::optional<Tensor> sparsity;  // NWT R1: sparse_matmul's mask or index row (io index 4)
-    std::vector<Tensor> outs;        // GCL4 (C8): output chunks 1.. (io 5..; chunk 0 is `output`)
+    std::vector<Tensor> outs;        // GCL4 (C8): output chunks 1.. (io_of_chunk(1)..; chunk 0 is `output`)
 };
 
 }  // namespace ttnn::experimental::prim::automatmul

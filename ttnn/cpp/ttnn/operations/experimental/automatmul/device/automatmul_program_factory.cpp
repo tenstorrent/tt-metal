@@ -39,15 +39,17 @@ namespace ttnn::experimental::prim::automatmul {
 
 namespace {
 
-// [a, w, output], or the fused MLP's [a, w_gu, w_down, hidden, output]; GCL4 (C8): output chunks 1.. at io 5..
+// [a, w, output], or the fused MLP's [a, w_gu, w_down, hidden, output]; GCL4 (C8): output chunks 1.. at
+// io_of_chunk(1).. (the slots up to kIoAfterChunks; the io indices after the chunks start there)
 std::vector<uint32_t> io_addresses(const AutomatmulInputs& t, const Tensor& output) {
     auto ad = [](const Tensor& x) { return static_cast<uint32_t>(x.mesh_buffer().address()); };
     if (!t.outs.empty()) {
         TT_FATAL(!t.w2.has_value() && t.outs.size() < kMaxOutChunks, "automatmul: {} output chunks", t.outs.size() + 1);
         std::vector<uint32_t> v{ad(t.a), ad(t.w), ad(output), t.bias.has_value() ? ad(*t.bias) : 0u,
                                 t.sparsity.has_value() ? ad(*t.sparsity) : 0u};
-        for (const auto& o : t.outs) {
-            v.push_back(ad(o));
+        v.resize(kIoAfterChunks, 0u);
+        for (size_t c = 0; c < t.outs.size(); ++c) {
+            v[io_of_chunk(uint32_t(c + 1))] = ad(t.outs[c]);
         }
         return v;
     }

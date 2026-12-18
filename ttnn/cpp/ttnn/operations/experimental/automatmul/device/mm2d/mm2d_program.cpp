@@ -632,7 +632,7 @@ Mm2dProgram build_mm2d_program(
     const uint32_t skip_sub_addr = out_tb * (sw - last_sb_w) / q;
     const uint32_t skip_w = (sw * sh) * (nsw - last_nz_sb_w) / q;
     const uint32_t skip_h = (pcm / sh - last_nz_sb_h) * (pcn * sh) / q;
-    // GCL4 (C8): output chunks of och tiles, each its own tensor (io 2 for chunk 0, 4 + c after): one output block per
+    // GCL4 (C8): output chunks of och tiles, each its own tensor (io_of_chunk): one output block per
     // core no wider than a chunk, so it reaches at most two; the writers' row width is the chunk's, their output address
     // and start tile the block's first chunk's, the next chunk's address their last runtime arg (amm_och.h)
     const uint32_t och = epi.ochunk;
@@ -849,8 +849,8 @@ Mm2dProgram build_mm2d_program(
             if (och) {  // GCL4 (C8): the block's first chunk, its place in it, and the next chunk when it crosses
                 const uint32_t col = nt0 + x * pcn, ck = col / och;
                 out_start = (col - ck * och) + (mt0 + y * nob * pcm) * och;
-                out_io = ck ? 4 + ck : 2;
-                out_io2 = (col - ck * och) + pcn > och ? 4 + ck + 1 : out_io;
+                out_io = io_of_chunk(ck);
+                out_io2 = (col - ck * och) + pcn > och ? io_of_chunk(ck + 1) : out_io;
             }
             // (amm_och.h: the next chunk's address, the last runtime arg of every writer)
             auto och_arg = [&](std::vector<uint32_t>& a, const std::string& role) {
