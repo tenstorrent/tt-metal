@@ -119,6 +119,10 @@ def main():
                 + f" x_next max-rel={rel:.4f}",
                 flush=True,
             )
+            torch.save(
+                {"d": d, "x": x, "attn": attn, "qkv_cols": qkv_cols, "layer": li},
+                f"/home/ttuser/bringup-gemma4-12b-p150/work/logs/decode/mdump_l{li}.pt",
+            )
             if min(res.values()) < 0.999:
                 ok = False
                 hd = d[:, qkv_cols + 128 * 32 : qkv_cols + 128 * 32 + 3840]
