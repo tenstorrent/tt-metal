@@ -30,7 +30,22 @@ def build(mesh, name, *, cores, groups=1, rt_words=0, common_words=0, cbs=0, sem
         p.cb(f"cb{i}", cores, ttnn.bfloat16, 2)
     for i in range(sems):
         p.sem(f"s{i}", cores)
+    p.io_tensors += _dummies(mesh)
     return p
+
+
+_D = []
+
+
+def _dummies(mesh):
+    if not _D:
+        import torch
+
+        for _ in range(2):
+            _D.append(ttnn.from_torch(torch.zeros(32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                      memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                      mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)))
+    return list(_D)
 
 
 def main():
