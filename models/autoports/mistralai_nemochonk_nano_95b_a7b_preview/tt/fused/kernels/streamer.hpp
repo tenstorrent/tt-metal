@@ -28,7 +28,7 @@ namespace ncf::streamer {
 
 // ---------------------------------------------------------------- job table (common runtime args, all RISCs)
 //   [0] num_jobs, then JOB_WORDS per job:
-constexpr uint32_t JOB_WORDS = 10;
+constexpr uint32_t JOB_WORDS = 12;
 enum : uint32_t {
     J_KT = 0,       // K tiles
     J_NT = 1,       // N tiles on this core (every streamer core of the role has the same count)
@@ -41,6 +41,9 @@ enum : uint32_t {
     J_OUT_CB = 7,     // output CB ([R,32] tiles; data format = output dtype)
     J_EPI = 8,        // epilogue bits: 1 clamped squared ReLU relu(16 tanh(x/16))^2, 2 round for LoFi (sfpu_round.h)
     J_FLAGS = 9,      // bit0: last job using this activation (compute pops it)
+    J_STAGE = 10,     // k1 | count1 << 16: K tiles [0, k1) of every row tile valid at act_sem >= count1 (0: none)
+    J_KRANGE = 11,    // k_off | act_kt << 16: this job reads act tiles [k_off, k_off + kt) of rows of act_kt tiles
+                      // (a K slice of a wider activation; 0: k_off 0, act_kt = kt)
 };
 constexpr uint32_t EPI_NONE = 0;
 constexpr uint32_t EPI_CLAMPED_SQ_RELU = 1;  // bit 0
@@ -49,9 +52,14 @@ constexpr uint32_t EPI_RNE16 = 4;            // bit 2: round to nearest bf16 (bf
 constexpr uint32_t FLAG_POP_ACT = 1;
 constexpr uint32_t FLAG_HIFI2 = 2;  // two fidelity phases (custom_mm_hifi2.h): weights with more than 1+4 mantissa bits
 constexpr uint32_t FLAG_HIFI2_PAIR = 4;  // experiment: the phase-pair variant instead of the phase-major one
+constexpr uint32_t FLAG_KMAJOR = 8;  // K-block-major over chunks of 4 / (RT ct) output groups held in DEST
+constexpr uint32_t DEST_TILES = 4;   // fp32 custom_mm tiles in one DEST half
 
 struct Job {
-    uint32_t kt, nt, ct, kb, act_cb, act_sem, act_count, out_cb, epi, flags;
+    uint32_t kt, nt, ct, kb, act_cb, act_sem, act_count, out_cb, epi, flags, stage, krange;
+    // activation tiles of this job's activation CB (RT rows of act_kt tiles; act_kt >= kt with a K slice)
+    FORCE_INLINE uint32_t act_kt() const { return (krange >> 16) ? (krange >> 16) : kt; }
+    FORCE_INLINE uint32_t k_off() const { return krange & 0xFFFF; }
     FORCE_INLINE void load(ArgCursor& c) {
         kt = c.next();
         nt = c.next();
@@ -63,6 +71,8 @@ struct Job {
         out_cb = c.next();
         epi = c.next();
         flags = c.next();
+        stage = c.next();
+        krange = c.next();
     }
 };
 
@@ -174,9 +184,18 @@ FORCE_INLINE void writer(ArgCursor jobs, ArgCursor pc, Tracer& tr) {
         job.load(jobs);
         if (job.act_sem != NO_SEM) {
             // landing CB filled by remote producers: wait for all of them, then hand it to compute
-            cb_reserve_back(job.act_cb, RT * job.kt);
-            noc_semaphore_wait_min(sem_ptr(resolve_sem(job.act_sem)), job.act_count);
-            cb_push_back(job.act_cb, RT * job.kt);
+            const uint32_t na = RT * job.act_kt();
+            cb_reserve_back(job.act_cb, na);
+            if (job.stage) {  // two-step hand-off: 1 tile at count1 (K tiles [0, k1) valid), the rest at act_count
+                noc_semaphore_wait_min(sem_ptr(resolve_sem(job.act_sem)), job.stage >> 16);
+                cb_push_back(job.act_cb, 1);
+                tr.mark(0x240 + j);
+                noc_semaphore_wait_min(sem_ptr(resolve_sem(job.act_sem)), job.act_count);
+                cb_push_back(job.act_cb, na - 1);
+            } else {
+                noc_semaphore_wait_min(sem_ptr(resolve_sem(job.act_sem)), job.act_count);
+                cb_push_back(job.act_cb, na);
+            }
             tr.mark(0x200 + j);
         }
         const uint32_t ndest = pc.next();
@@ -273,13 +292,85 @@ FORCE_INLINE void compute(ArgCursor jobs, Tracer& tr) {
             MATH((ncf_mm::pm_reinit<transpose_w>()));
         }
         pack_block_contiguous_init(job.out_cb);
+        const uint32_t k1 = job.stage & 0xFFFF;
+        const uint32_t akt = job.act_kt(), koff = job.k_off();
         if (job.act_sem != 0xFFFFFFFF) {
-            cb_wait_front(job.act_cb, RT * job.kt);
+            cb_wait_front(job.act_cb, k1 ? 1 : RT * akt);
         }
         tr.mark(0x300 + j);
         const uint32_t groups = job.nt / job.ct;
         const uint32_t kblocks = job.kt / job.kb;
         const uint32_t group_tiles = RT * job.ct;
+        if (job.flags & FLAG_KMAJOR) {
+            // chunks of cg groups accumulate together in DEST (group gi of the chunk at DEST tiles gi * group_tiles);
+            // K blocks outer so the blocks below k1 run before the activation is complete (stage)
+            const uint32_t cg = DEST_TILES / group_tiles ? DEST_TILES / group_tiles : 1;
+            bool full = k1 == 0;
+            for (uint32_t c0 = 0; c0 < groups; c0 += cg) {
+                const uint32_t ng = groups - c0 < cg ? groups - c0 : cg;
+                tile_regs_acquire();
+                if (hifi) {
+                    MATH((ncf_mm::reset_fidelity()));
+                }
+                for (uint32_t kb = 0; kb < kblocks; ++kb) {
+                    const uint32_t k0 = kb * job.kb;
+                    if (!full && k0 >= k1) {
+                        cb_wait_front(job.act_cb, RT * akt);
+                        tr.mark(0x340 + j);
+                        full = true;
+                    }
+                    const bool last = kb + 1 == kblocks;
+                    for (uint32_t gi = 0; gi < ng; ++gi) {
+                        cb_wait_front(w_cb, block_tiles);
+                        for (uint32_t rt = 0; rt < RT; ++rt) {
+                            const uint32_t d = gi * group_tiles + rt * job.ct;
+                            UNPACK((llk_unpack_AB_custom_mm<false>(job.act_cb, w_cb, rt * akt + koff + k0, 0, job.kb,
+                                                                   job.ct)));
+                            if (hifi) {
+                                MATH((ncf_mm::pm_block(d, job.kb)));
+                            } else if (last) {
+                                MATH((llk_math_custom_mm<MM_LAYOUT, true>(job.act_cb, w_cb, d, job.kb, job.ct)));
+                            } else {
+                                MATH((llk_math_custom_mm<MM_LAYOUT, false>(job.act_cb, w_cb, d, job.kb, job.ct)));
+                            }
+                        }
+                        cb_pop_front(w_cb, block_tiles);
+                    }
+                }
+                const uint32_t n = ng * group_tiles;
+                if (job.epi == (EPI_CLAMPED_SQ_RELU | EPI_ROUND)) {
+                    for (uint32_t t = 0; t < n; ++t) {
+                        MATH((ncf_sfpu::clamped_sq_relu_tile<true>(t)));
+                    }
+                } else if (job.epi == EPI_CLAMPED_SQ_RELU) {
+                    for (uint32_t t = 0; t < n; ++t) {
+                        MATH((ncf_sfpu::clamped_sq_relu_tile<false>(t)));
+                    }
+                } else if (job.epi == EPI_ROUND) {
+                    for (uint32_t t = 0; t < n; ++t) {
+                        MATH((ncf_sfpu::round_srcb_tile(t)));
+                    }
+                } else if (job.epi == EPI_RNE16) {
+                    for (uint32_t t = 0; t < n; ++t) {
+                        MATH((ncf_sfpu::round_bf16_tile(t)));
+                    }
+                }
+                tile_regs_commit();
+                cb_reserve_back(job.out_cb, n);
+                tile_regs_wait();
+                pack_block_contiguous(0, job.out_cb, n);
+                cb_push_back(job.out_cb, n);
+                tile_regs_release();
+            }
+            if (!full) {
+                cb_wait_front(job.act_cb, RT * akt);  // k1 past every block: still take the whole activation
+            }
+            if (job.flags & FLAG_POP_ACT) {
+                cb_pop_front(job.act_cb, RT * akt);
+            }
+            tr.mark(0x380 + j);
+            continue;
+        }
         for (uint32_t g = 0; g < groups; ++g) {
             tile_regs_acquire();
             if (hifi) {
@@ -290,7 +381,7 @@ FORCE_INLINE void compute(ArgCursor jobs, Tracer& tr) {
                 const uint32_t k0 = kb * job.kb;
                 const bool last = kb + 1 == kblocks;
                 for (uint32_t rt = 0; rt < RT; ++rt) {
-                    UNPACK((llk_unpack_AB_custom_mm<false>(job.act_cb, w_cb, rt * job.kt + k0, 0, job.kb, job.ct)));
+                    UNPACK((llk_unpack_AB_custom_mm<false>(job.act_cb, w_cb, rt * akt + koff + k0, 0, job.kb, job.ct)));
                     if (hifi && !pair) {
                         MATH((ncf_mm::pm_block(rt * job.ct, job.kb)));
                     } else if (pair) {
@@ -332,7 +423,7 @@ FORCE_INLINE void compute(ArgCursor jobs, Tracer& tr) {
             tile_regs_release();
         }
         if (job.flags & FLAG_POP_ACT) {
-            cb_pop_front(job.act_cb, RT * job.kt);
+            cb_pop_front(job.act_cb, RT * akt);
         }
         tr.mark(0x380 + j);
     }

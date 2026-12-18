@@ -172,11 +172,18 @@ class MoEFFN:
         hub.act_via_relay(relay, lambda off: a_g + off, s_relay)
         self.ccl = cc = LineAllGather(prog, ccl, hub)
 
+        # ---- options (default off until their device checks pass): NCF_W2UP_STAGE=1 w2up accumulates the W2s K part
+        # before rn lands (kmajor + stage); NCF_GATE_KSPLIT=1 J_gate split over K on 2 x ng cores (partial planes
+        # summed by the routers, MoEDecode gate_parts=2)
+        w2up_stage = os.environ.get("NCF_W2UP_STAGE", "0") == "1"
+        GP = 2 if os.environ.get("NCF_GATE_KSPLIT", "0") == "1" else 1
+        self.options = dict(w2up_stage=w2up_stage, gate_parts=GP)
+
         # ---- job splits
         ng, nd, n1 = EPC // 32, S, KS + P
-        assert ng + nd <= SC, "gate and down tiles on distinct streamer cores"
-        split_g = [1 if i < ng else 0 for i in range(SC)]
-        split_d = [1 if ng <= i < ng + nd else 0 for i in range(SC)]
+        assert GP * ng + nd <= SC, "gate (parts) and down tiles on distinct streamer cores"
+        split_gp = [[1 if p_ * ng <= i < (p_ + 1) * ng else 0 for i in range(SC)] for p_ in range(GP)]
+        split_d = [1 if GP * ng <= i < GP * ng + nd else 0 for i in range(SC)]
         split_1 = [n1 // SC + (1 if i < n1 % SC else 0) for i in range(SC)]
         n1_cores = sum(1 for v in split_1 if v)
         nz = D // 32
@@ -190,10 +197,10 @@ class MoEFFN:
             moe_link = 1 if line(mesh).links > 1 else 0
         self.moe = moe = MR.MoEDecode(
             prog, res, mw, router_cores=layout["routers"], expert_cores=layout["experts"],
-            combine_cores=layout["combine"], logits_count=lambda chip, core: ng, x_count=lambda chip, core: nd,
+            combine_cores=layout["combine"], logits_count=lambda chip, core: GP * ng, x_count=lambda chip, core: nd,
             up_act_dest=lambda chip: Dest(1, bx0, by0, bx1, by1, a_2 + (KS + P) * tb, s_rn, len(box),
                                           int(red_in_box), 0, 0, K2 * tb),
-            pos_addr=pos_addr, link=moe_link)
+            pos_addr=pos_addr, link=moe_link, **({"gate_parts": GP} if GP > 1 else {}))
 
         # ---- weights per chip
         def chip_rows(t, c, n):
@@ -209,15 +216,18 @@ class MoEFFN:
                                         ring_blocks=ring_blocks, max_inflight=max_inflight)
         routers = layout["routers"]
 
-        def d_gate(chip, ci, core):
-            if not split_g[ci]:
-                return []
-            addr = moe.addr("logits") + res.logits_off(st.n0(jg, ci), 0)
-            out = []
-            for d in MR.rect_dests(mesh, routers, addr, moe.sem_logits):
-                d.first, d.count, d.row_stride = 0, 1, res.LT * tb32
-                out.append(d)
-            return out
+        def d_gate_p(p_):
+            def d_gate(chip, ci, core):
+                if not split_gp[p_][ci]:
+                    return []
+                addr = moe.addr("logits") + res.logits_off(st.n0(jgs[p_], ci), 0) + (p_ * moe.logits_plane if GP > 1
+                                                                                      else 0)
+                out = []
+                for d in MR.rect_dests(mesh, routers, addr, moe.sem_logits):
+                    d.first, d.count, d.row_stride = 0, 1, res.LT * tb32
+                    out.append(d)
+                return out
+            return d_gate
 
         rx, ry = noc_xy(mesh, res.red)
 
@@ -265,12 +275,21 @@ class MoEFFN:
 
         from .program import NO_SEM
 
-        jg = st.add_job(Job("gate", gate_c, cb_u, s_act, 1, out_g, ct=1, dests=d_gate, split=split_g, pop_act=False))
+        KD = D // 32
+        if GP == 1:
+            jgs = [st.add_job(Job("gate", gate_c, cb_u, s_act, 1, out_g, ct=1, dests=d_gate_p(0), split=split_gp[0],
+                                  pop_act=False))]
+        else:  # part p: K tiles [p KD / GP, (p + 1) KD / GP) of u on its own ng cores
+            kp = KD // GP
+            jgs = [st.add_job(Job(f"gate{p_}", [g[:, p_ * kp * 32:(p_ + 1) * kp * 32] for g in gate_c], cb_u,
+                                  s_act if p_ == 0 else NO_SEM, 1 if p_ == 0 else 0, out_g, ct=1, dests=d_gate_p(p_),
+                                  split=split_gp[p_], pop_act=False, k_range=(p_ * kp, KD))) for p_ in range(GP)]
         jd = st.add_job(Job("down", down_c, cb_u, NO_SEM, 0, out_b, epi=EPI_ROUND, ct=1, dests=d_down,
                             split=split_d))
         j1 = st.add_job(Job("w1s", w1_c, cb_g, s_act, 2, out_b, epi=EPI_CLAMPED_SQ_RELU | EPI_ROUND, ct=1,
                             dests=d_w1, split=split_1))
-        st.add_job(Job("w2up", w2up_c, cb_2, s_rn, RT + 1, out_z, ct=1, dests=d_z))
+        st.add_job(Job("w2up", w2up_c, cb_2, s_rn, RT + 1, out_z, ct=1, dests=d_z,
+                       **(dict(kmajor=True, stage=(KS, RT)) if w2up_stage else {})))
 
         # ---- relay: u, g, act2 (one multicast each)
         def mc(addr):

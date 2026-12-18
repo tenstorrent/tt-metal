@@ -40,6 +40,7 @@ def gain(dev, ref):
 FLAG_POP_ACT = 1
 FLAG_HIFI2 = 2  # kernels/streamer.hpp: two fidelity phases (weights with more than 1+4 mantissa bits)
 FLAG_HIFI2_PAIR = 4  # experiment: phase-pair variant
+FLAG_KMAJOR = 8  # kernels/streamer.hpp: K-block-major over chunks of output groups held in DEST (Job.kmajor)
 
 
 @dataclass
@@ -109,6 +110,16 @@ class Job:
     # biases fp8 weights (dense FFN chain 0.997); HiFi2 measured gain 1.00001 at the same time (DRAM-bound), so it is
     # the default
     hifi: bool = True
+    # K-block-major: the core's output groups in chunks of 4 // (rt * ct) groups (fp32 DEST), each chunk
+    # accumulating every K block over all its groups (weights streamed in that order); with `stage` the K blocks
+    # below k1 run before the activation is complete
+    kmajor: bool = False
+    # (k1, count1): the K tiles [0, k1) of every row tile are valid once act_sem >= count1 (< act_count); the writer
+    # hands the activation to compute in two steps. Needs kmajor (the early blocks of every group of a chunk)
+    stage: object = None
+    # (k_off, act_kt): the weight is the K slice [k_off, k_off + K/32) tiles of an activation of act_kt tiles per row
+    # tile (a K split over cores: two jobs on disjoint cores, partial outputs summed by the consumer)
+    k_range: object = None
 
 
 def noc_xy(mesh, core):
@@ -208,6 +219,9 @@ class Streamers:
         w = self._chip_weight(job, 0)
         N, K = w.shape
         kt, nt = K // 32, self.nts(job)[ci]
+        if job.stage is not None:
+            if not job.kmajor or job.act_sem == NO_SEM or not 0 < job.stage[1] < job.act_count:
+                raise ValueError(f"{job.name}: stage needs kmajor, an act semaphore and count1 < act_count")
         if any(n % job.ct for n in self.nts(job)):
             raise ValueError(f"{job.name}: ct {job.ct} does not divide every core's tiles {self.nts(job)}")
         if self.block_tiles % job.ct:
@@ -217,7 +231,26 @@ class Streamers:
             raise ValueError(f"{job.name}: kb {kb} does not divide kt {kt}")
         if self.rt * job.ct > 4:
             raise ValueError("fp32 DEST holds 4 custom_mm tiles: rt * ct <= 4")
+        if job.kmajor and self._hifi(job) == FLAG_HIFI2_PAIR:
+            raise ValueError(f"{job.name}: kmajor runs the phase-major HiFi2 (pm_block) only")
+        if job.k_range is not None and job.k_range[0] + kt > job.k_range[1]:
+            raise ValueError(f"{job.name}: K slice {job.k_range} past the activation")
+        if job.stage is not None and job.stage[0] % kb:
+            raise ValueError(f"{job.name}: stage k1 {job.stage[0]} not a multiple of kb {kb}")
         return kt, nt, job.ct, kb
+
+    def chunk_groups(self, job):
+        """Output groups per DEST chunk of a kmajor job (kernels/streamer.hpp, the same formula)."""
+        return max(1, 4 // (self.rt * job.ct))
+
+    def _order(self, job, ci):
+        """[(g, kblk)] in stream order: group-major, or K-block-major per chunk of groups (kmajor)."""
+        kt, nt, ct, kb = self._job_shape(job, ci)
+        G, KB = nt // ct, kt // kb
+        if not job.kmajor:
+            return [(g, k) for g in range(G) for k in range(KB)]
+        cg = self.chunk_groups(job)
+        return [(g, k) for c0 in range(0, G, cg) for k in range(KB) for g in range(c0, min(G, c0 + cg))]
 
     # ------------------------------------------------------------------ weights
     def _job_tiles(self, job, ci=0):
@@ -238,6 +271,8 @@ class Streamers:
         t = wc.reshape(nt // ct, ct, 32, kt // kb, kb, 32).permute(0, 3, 4, 1, 2, 5)
         if not self.transposed:
             t = t.transpose(-1, -2)
+        if job.kmajor:  # blocks (g, kblk) in _order
+            t = torch.stack([t[g, k] for g, k in self._order(job, ci)])
         return t.reshape(-1, 32)
 
     def build_weights(self, cache_name=None):
@@ -265,7 +300,8 @@ class Streamers:
 
             sig = repr((chips, nbanks, T, self.block_tiles, self.transposed, str(self.wdtype),
                         [(b, c.x, c.y) for b, c in self.placement],
-                        [(j.name, self._chip_weight(j, 0).shape, j.ct, self.nts(j), j.experts) for j in self.jobs]))
+                        [(j.name, self._chip_weight(j, 0).shape, j.ct, self.nts(j), j.experts)
+                         + ((self.rt, "kmajor") if j.kmajor else ()) for j in self.jobs]))
             key = hashlib.sha1(sig.encode()).hexdigest()[:12]
             self.weight_tensor = cached(self.mesh, f"fused/{cache_name}_{key}", lambda: self._full(chips, nbanks, T),
                                         ttnn.ShardTensorToMesh(self.mesh, dim=0), self.wdtype, mem=mc)
@@ -312,12 +348,11 @@ class Streamers:
                     break
                 base += self._job_tiles(j, ci)
             i = base
-            for g in range(nt // ct):
-                for kblk in range(kt // kb):
-                    for kk in range(kb):
-                        for cc in range(ct):
-                            out[n0 + g * ct + cc, kblk * kb + kk] = torch.tensor([b, i])
-                            i += 1
+            for g, kblk in self._order(job, ci):
+                for kk in range(kb):
+                    for cc in range(ct):
+                        out[n0 + g * ct + cc, kblk * kb + kk] = torch.tensor([b, i])
+                        i += 1
         return out
 
     def weight_bytes_per_chip(self):
@@ -331,7 +366,9 @@ class Streamers:
         for j in self.jobs:
             kt, nt, ct, kb = self._job_shape(j, ci)
             words += [kt, nt, ct, kb, j.act_cb, j.act_sem, j.act_count, j.out_cb, j.epi,
-                      (FLAG_POP_ACT if j.pop_act else 0) | self._hifi(j)]
+                      (FLAG_POP_ACT if j.pop_act else 0) | self._hifi(j) | (FLAG_KMAJOR if j.kmajor else 0),
+                      (j.stage[0] | j.stage[1] << 16) if j.stage is not None else 0,
+                      (j.k_range[0] | j.k_range[1] << 16) if j.k_range is not None else 0]
         assert len(words) == 1 + JOB_WORDS * len(self.jobs)
         return words
 
