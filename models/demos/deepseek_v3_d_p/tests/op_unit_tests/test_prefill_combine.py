@@ -19,17 +19,14 @@ from tracy import signpost
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_flash_config import DeepSeekV4FlashConfig
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.gpt_oss_20b_config import GptOss20BConfig
 from models.demos.deepseek_v3_d_p.reference.gpt_oss_120b_config import GptOss120BConfig
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
-from models.demos.deepseek_v3_d_p.reference.minimax_m2_7_config import MiniMaxM27Config
 from models.demos.deepseek_v3_d_p.reference.minimax_m3_config import MiniMaxM3Config
 from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.combine import TorchCombineModule
 from models.demos.deepseek_v3_d_p.reference.tt.moe.dispatch import TorchDispatchModule
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape, Moe3072x1536, Moe7168x2048, ProShape
 from models.demos.deepseek_v3_d_p.tests.pcc.mesh_configs import fabric_to_device_params
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     ExpertMapping,
@@ -188,8 +185,7 @@ def run_combine(
         dtype=ttnn.bfloat16,
     )
 
-    # The combine kernel reads each token's source as a row-major mesh index; at sp1 the reference's
-    # encoding would send tokens off the SP ring and hang the op. The torch combine keeps the original.
+    # The combine kernel reads each token's source as a row-major mesh index.
     device_metadata = ExpertMapping.metadata_source_for_sp_axis(
         dispatched_metadata, num_dispatch_groups, dispatch_group_size, sp_axis
     )
@@ -333,7 +329,7 @@ SINGLE_GLX_AND_PROXY_MESHES = _Test_Mesh(
         (4, 1): ttnn.FabricConfig.FABRIC_2D_TORUS_Y,
         (4, 2): ttnn.FabricConfig.FABRIC_2D,
         (2, 2): ttnn.FabricConfig.FABRIC_2D,
-        # One 4x4 prefill stage (a Galaxy tray half): only the axis-1 ring survives.
+        # One 4x4 prefill stage (a Galaxy tray half): SP on the axis-0 line; only the axis-1 ring survives.
         (4, 4): ttnn.FabricConfig.FABRIC_2D_TORUS_X,
     },
 )
@@ -355,10 +351,10 @@ ONLY_PROXY_QB_MESH = _Test_Mesh(
 COMBINE_MODELS = [
     ("dsv3", DeepSeekV3Config, SINGLE_GLX_AND_PROXY_MESHES),
     ("glm_53", GLM53Config, ONLY_PROXY_QB_MESH),
-    ("kimi_k2_7", KimiK27Config, ONLY_PROXY_QB_MESH),
-    ("minimax_m27", MiniMaxM27Config, ONLY_PROXY_QB_MESH),
-    ("dsv4_pro", DeepSeekV4ProConfig, ONLY_PROXY_QB_MESH),
-    ("dsv4_flash", DeepSeekV4FlashConfig, ONLY_PROXY_QB_MESH),
+    ("moe_7168x2048", Moe7168x2048, ONLY_PROXY_QB_MESH),
+    ("moe_3072x1536", Moe3072x1536, ONLY_PROXY_QB_MESH),
+    ("dsv4_pro", ProShape, ONLY_PROXY_QB_MESH),
+    ("dsv4_flash", FlashShape, ONLY_PROXY_QB_MESH),
     ("gptoss_120b", GptOss120BConfig, ONLY_PROXY_QB_MESH),
     # Mistral-Small-4-119B: 128 experts top-4 over a 4096 emb, the same expert/topk pair as
     # gptoss_120b, so _model_scaledown_for_combine hits its max() floors on the smaller proxy
@@ -523,12 +519,9 @@ def _unsupported_param_combos(**params):
     ids=["tile", "row_major"],
 )
 @pytest.mark.parametrize("use_fp8_output", [False, True], ids=["bf16_out", "fp8_out"])
-# The SP (dispatch) axis. sp1 is the 4x4-stage layout, where the SP ring runs along mesh axis 1.
-@pytest.mark.parametrize("sp_axis", [0, 1], ids=["sp0", "sp1"])
 def test_ttnn_combine(
     mesh_device,
     device_params,
-    sp_axis,
     seq_len_per_chip,
     emb_dim,
     num_routed_experts,
@@ -541,9 +534,7 @@ def test_ttnn_combine(
     is_ci_env,
     is_ci_v2_env,
 ):
-    if mesh_device.shape[sp_axis] == 1:
-        pytest.skip(f"mesh {tuple(mesh_device.shape)} has no extent along sp_axis={sp_axis}")
-    topology = per_axis_topology(device_params["fabric_config"])[sp_axis]
+    topology = per_axis_topology(device_params["fabric_config"])[0]
     run_combine(
         mesh_device,
         seq_len_per_chip,
@@ -556,7 +547,6 @@ def test_ttnn_combine(
         run_pcc_check,
         dispatched_buffer_layout,
         use_fp8_output,
-        sp_axis=sp_axis,
     )
 
 

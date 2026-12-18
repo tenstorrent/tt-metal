@@ -59,6 +59,8 @@ void bind_reduction_topk_operation(nb::module_& mod) {
                 indices_tensor (ttnn.Tensor, optional): Input tensor containing pre-computed index values. When provided, the operation returns the labels held in this tensor for the selected elements instead of generating positional indices. It must have the same logical shape as :attr:`input_tensor`, be in TILE layout, and be UINT16, UINT32, or INT32. Its width must match the resolved output index dtype: a UINT16 tensor is rejected when 32-bit indices are required (tile-padded reduced dimension above 65536, or a `float32` :attr:`input_tensor`), and a UINT32/INT32 tensor widens the output indices to 32-bit. Cannot be combined with :attr:`stable` = `True` (tie-breaking against caller-supplied labels is not defined; the combination is rejected). Defaults to `None`.
                 stable (bool, optional): when `True`, exact-value ties are solved by the lowest original index. Supported on Wormhole B0 and Blackhole; other architectures raise. Cost depends on the selected engine: multicore-eligible `bfloat16` inputs with 16-bit indices sort packed value+index keys on the plain network at roughly unstable cost; 32-bit-index shapes (tile-padded reduced dimension above 65536, or 32-bit index outputs) and `float32` inputs use slower networks costing up to roughly 2-3x on the SFPU sort stage. Every stable engine canonicalizes `-0.0` to `+0.0` in the returned values (the two zeros form one tie class, ordered by index as in PyTorch), so bit-exact consumers of signed zeros (`copysign`, `1/x`, `signbit`) see `+0.0`; with `stable=False` signed zeros are returned as given. Defaults to `False`.
 
+                prefetcher_signal_id (int, optional): raise Tensor prefetcher op signal `prefetcher_signal_id` (in [0, 8)) once per call, from the kernel that writes the outputs, after the indices have landed, so a prefetch request can read them, e.g. ``sparse_matmul(..., indices=indices, prefetcher_pipes=...)`` or an INDEX_LIST selector. Pair each call with one ``ttnn.experimental.queue_tensor_prefetcher_wait_for_signal`` on the same id ahead of that request (``capture_into_trace=True`` when topk is captured into a trace). Requires a running Tensor prefetcher (``ttnn.experimental.start_tensor_prefetcher``), an input of rank 2 to 4 reduced along its last dimension with k > 0, and one core writing the outputs: a single tile row (at most 32 rows before the last dimension) or a one-core :attr:`sub_core_grids` unless the multi-core path is selected, and not the Blackhole large-k composite route. Other calls raise. Defaults to `None` (no signal).
+
             Returns:
                 tuple[ttnn.Tensor, ttnn.Tensor]: a tuple of (values_tensor, indices_tensor).
 
@@ -117,7 +119,8 @@ void bind_reduction_topk_operation(nb::module_& mod) {
         nb::arg("sub_core_grids") = nb::none(),
         nb::arg("indices_tensor") = nb::none(),
         nb::arg("output_tensor") = nb::none(),
-        nb::arg("stable") = false);
+        nb::arg("stable") = false,
+        nb::arg("prefetcher_signal_id") = nb::none());
 }
 
 }  // namespace ttnn::operations::reduction::detail

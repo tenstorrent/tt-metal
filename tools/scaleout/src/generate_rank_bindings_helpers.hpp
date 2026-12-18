@@ -252,8 +252,54 @@ inline void write_phase2_mock_mapping_yaml(
     out_file.close();
 }
 
+// A rank is bound to its own cores only when every rank on its host gets at least this many.
+inline constexpr std::size_t kMinCoresPerRank = 2;
+
+// Splits a host's usable cores into one contiguous run per rank, so a rank's threads stay close together. The first
+// cores.size() % rank_count ranks take one extra core. Returns nothing when a rank would get fewer than
+// kMinCoresPerRank cores.
+inline std::vector<std::vector<int>> split_cores_among_ranks(const std::vector<int>& cores, std::size_t rank_count) {
+    if (rank_count == 0 || cores.size() < rank_count * kMinCoresPerRank) {
+        return {};
+    }
+    std::vector<std::vector<int>> runs;
+    auto next = cores.begin();
+    for (std::size_t rank = 0; rank < rank_count; ++rank) {
+        const auto count = static_cast<std::ptrdiff_t>(cores.size() / rank_count + (rank < cores.size() % rank_count));
+        runs.emplace_back(next, next + count);
+        next += count;
+    }
+    return runs;
+}
+
+// Formats ascending cores as a rankfile slot list such as "0-3,8".
+inline std::string format_core_list(const std::vector<int>& cores) {
+    std::string out;
+    for (std::size_t i = 0; i < cores.size();) {
+        std::size_t last = i;
+        while (last + 1 < cores.size() && cores[last + 1] == cores[last] + 1) {
+            ++last;
+        }
+        out += (out.empty() ? "" : ",") + std::to_string(cores[i]);
+        if (last > i) {
+            out += "-" + std::to_string(cores[last]);
+        }
+        i = last + 1;
+    }
+    return out;
+}
+
+// host_cores maps a host, as gethostname() spells it, to its usable cores as hwloc logical indexes. When every host
+// in the rankfile can give each of its ranks kMinCoresPerRank cores, a rank's slot is its own run of cores and Open
+// MPI binds the rank to them. Otherwise every slot is the rank's index on its host, and tt-run leaves the ranks
+// unbound. every_host_reported is false when Phase 1 ran on the launch host alone (offline), so a rankfile host with
+// no cores is expected there; otherwise one is a bug and throws.
 inline void write_rankfile(
-    const std::vector<RankBindingConfig>& rank_bindings, const std::string& output_file, bool mock_cluster_rankfile) {
+    const std::vector<RankBindingConfig>& rank_bindings,
+    const std::string& output_file,
+    bool mock_cluster_rankfile,
+    const std::map<std::string, std::vector<int>>& host_cores = {},
+    bool every_host_reported = true) {
     std::ofstream out_file(output_file);
     if (!out_file.is_open()) {
         throw std::runtime_error("Failed to open rankfile for writing: " + output_file);
@@ -269,9 +315,50 @@ inline void write_rankfile(
     // resolving gethostname(): OpenMPI/PRRTE treats "localhost" as the local node and never launches via ssh, whereas
     // a real hostname is treated as a (possibly remote) host and triggers an ssh launch when it is not resolvable on
     // the launching machine (e.g. not in /etc/hosts or DNS), which breaks otherwise hardware-free mock runs.
+    std::vector<std::string> hostnames;
+    std::map<std::string, std::vector<std::size_t>> ranks_on_host;
     for (const auto& binding : sorted_bindings) {
-        std::string hostname = mock_cluster_rankfile ? std::string{"localhost"} : get_actual_hostname(binding.hostname);
-        out_file << "rank " << binding.rank << "=" << hostname << " slot=" << binding.slot << "\n";
+        hostnames.push_back(mock_cluster_rankfile ? std::string{"localhost"} : get_actual_hostname(binding.hostname));
+        ranks_on_host[hostnames.back()].push_back(hostnames.size() - 1);
+    }
+
+    std::vector<std::string> core_slots(sorted_bindings.size());
+    bool bind = !host_cores.empty();
+    for (auto host = ranks_on_host.begin(); bind && host != ranks_on_host.end(); ++host) {
+        const auto& [hostname, ranks] = *host;
+        const auto cores = host_cores.find(get_actual_hostname(hostname));
+        if (cores == host_cores.end()) {
+            if (every_host_reported) {
+                throw std::runtime_error("No Phase 1 process reported the cores of rankfile host " + hostname);
+            }
+            log_warning(
+                tt::LogFabric, "Rankfile leaves ranks unbound: no Phase 1 process reported host {}'s cores", hostname);
+            bind = false;
+            break;
+        }
+        const auto runs = split_cores_among_ranks(cores->second, ranks.size());
+        if (runs.empty()) {
+            log_warning(
+                tt::LogFabric,
+                "Rankfile leaves ranks unbound: host {} has {} usable cores for {} ranks, fewer than {} per rank",
+                hostname,
+                cores->second.size(),
+                ranks.size(),
+                kMinCoresPerRank);
+            bind = false;
+            break;
+        }
+        for (std::size_t i = 0; i < ranks.size(); ++i) {
+            core_slots[ranks[i]] = format_core_list(runs[i]);
+        }
+    }
+    if (bind) {
+        log_info(tt::LogFabric, "Rankfile binds each rank to its own cores");
+    }
+
+    for (std::size_t i = 0; i < sorted_bindings.size(); ++i) {
+        const std::string slot = bind ? core_slots[i] : std::to_string(sorted_bindings[i].slot);
+        out_file << "rank " << sorted_bindings[i].rank << "=" << hostnames[i] << " slot=" << slot << "\n";
     }
 
     out_file.close();

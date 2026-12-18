@@ -176,7 +176,7 @@ inline void calculate_acosh_bf16_scheduled() {
         TTI_SFPMOV(0, 2, 0, 0);
         TTI_SFPPOPC(0, 0, 0, 0);
         TTI_SFPENCC(3, 0, 0, 0xa);
-        TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
         TTI_SFPSTORE(0, 0, 3, 0);
         TTI_INCRWC(0, 2, 0, 0);
     }
