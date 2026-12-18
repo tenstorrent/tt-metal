@@ -13,6 +13,26 @@ from .terminal.prompt import bind_embedding
 from .terminal.prompt_dense import bind_dense
 
 
+class LongExchange(Exchange):
+    """Share 72 MiB across disjoint layer programs at 4096 rows.
+
+    The only values passed to a subsequent layer are the residuals, KV and
+    GDP states. The three named mixer workspaces are always distinct within
+    GDP, DSA or dense, and none is an input to the routed FFN. Each has the
+    same row stride as its corresponding FFN allocation. Use full capacity
+    even for the first window, as later programs keep bound addresses.
+    """
+
+    _roles = {"moe/x": "mixer_input", "moe/update": "mixer_update", "moe/routed": "mixer_partial"}
+
+    def scratch(self, role, rows, width, pages=1, *, limit=None):
+        role = self._roles.get(role, role)
+        if role in self._roles.values():
+            assert width == 3072 and pages == 1 and rows <= self.capacity
+            limit = None
+        return super().scratch(role, rows, width, pages, limit=limit)
+
+
 class Prefill:
     buckets = (128, 512, 2048)
     if os.environ.get("NEMO_PREFILL_CHUNK") == "4096":
@@ -35,7 +55,8 @@ class Prefill:
         self.table = rt.zeros(1, 32 * ((model.max_seq_len + 1023) // 1024))
         self.host_tokens = torch.zeros(tuple(self.tokens.shape), dtype=torch.int32)
         self.host_metadata = torch.zeros(1, 32, dtype=torch.int32)
-        self.exchange = Exchange(model.mesh, links=2).reserve(rows)
+        storage = LongExchange if rows == 4096 and model.max_seq_len >= 262144 else Exchange
+        self.exchange = storage(model.mesh, links=2).reserve(rows)
         self.residuals = [allocate(model.mesh, 3 * rows, 3072) for _ in range(3)]
         self.bindings = {n: self.bind(model, cache, n) for n in self.sizes}
         self.traces = {}

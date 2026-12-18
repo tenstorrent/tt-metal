@@ -1,4 +1,4 @@
-Current item: Study 1M compact prefill KV and staging costs | Started 2026-12-18T13:38:31Z | Next: Isolate score, gather and output projection floors | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Fit 4096-token prompt traces at million-token capacity | Started 2026-12-18T13:40:29Z | Next: Analyze sparse KV gather and output projection | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -955,3 +955,7 @@ Estimate 0.12 h for a B1 MoE tail alternative. Instead of a second fabric public
 Shared W1 (0.19 h estimate). 1797599967 L5 W1 duration 2657 µs. HiFi4 floor at 16 workers 128×2×96×64/1350 = 1165 µs. Each reads 128×196608 B of input over the NoC for ≥583 µs. Currently the input is delivered as one block before either of two columns starts. Split the input into halves of 48 tiles and hold both outputs in DST, preserving each dot order, then one activation setup and a combined 128-byte write. Overlap the second half with the first half matmul for a target of ~290 µs, up to 65 ms/32K before tail effects. Test alongside staged W2 and expansion triplet packing previously measured in isolation. The cold 1M job continues.
 
 13:38 UTC. Two-column staged W1 prototyped in 5b1d2cd742d (0.025 h, device trials queued). For long decode, test the rank-sharded tagged index selection including all-ties at 1M as detailed in tt/dsa/README.md. For cold long prefill the full FPU bound is 27.73 s of which only 7.404 s is index score matmul. Trace individual layer types on a separate pass. Estimate 0.15 h to analyze compact KV traffic and opportunities to amortize prompt expert reads.
+
+13:40 UTC. 1797600720 at 3a7444a89e reached token 1048576, 395.85946 s cold, 2648.86 tokens/s, FPU 7.004%, top ID 22296, separate synchronized replay under way. 1032192 took 387.996 versus 867.95 s previously. First 32768 consumed 3.048 s on MoE and 1.202 s on GDP. Projection and expert work is the majority at short offsets.
+
+Estimate 0.12 h for T4096 compact trial. T2048 B1 at 1M has 343058432 bytes free per chip with 112 MB traces. The measured 4K workspace increment of 320004096 leaves ~7 MB for the per-stage timing run with a 128 MB trace buffer, too little to snapshot suffix state with allocator gaps. Reuse three 4096×3072 BF16 activation matrices between sequential layer programs only at long context and physical 4096, saving 72 MiB per chip. B16 compact trial 1797598423 at ~590K slots and the T2048 B1 timing suggest ~500 µs per 2048 rows saved on MoE, 7.17 s at 1M. Check full logits and stage costs.
