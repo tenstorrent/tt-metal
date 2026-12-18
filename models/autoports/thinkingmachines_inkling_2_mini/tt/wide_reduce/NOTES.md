@@ -7,5 +7,14 @@ Keep WideReduce alive through the last replay of its captured programs. Each exc
 | Start UTC on 18 December 2026 | Estimated hours | Actual hours | Outcome |
 |---|---:|---:|---|
 | 16:08 | 0.35 | 0.17 | 1a416048a3d was exact for all elements on all four devices on first launch, after timing and on four fresh-input trace replays. Latencies 117.01, 451.15, 902.13 and 1800.67 µs for 128, 512, 1024 and 2048 rows. |
-| 16:18 | 0.13 | active | Increase useful payload from 2048 to 4096, reuse eight headers and overlap the next worker read with transmission. |
-| 16:31 | 0.25 | active | Fuse post-reduction convolution and residual into WideReduce. Compare all chips with page crossings and partial tiles. |
+| 16:18 | 0.13 | 0.40 | cb4872ea63f overlapped worker reads and batched eight independent 4 KiB packet headers. Exact across eight trace replays with changing inputs. 32/128/512/608/1024/2048 rows took 25.76/69.11/259.23/307.41/518.97/1033.18 µs. Includes 20 minutes in device queue. |
+| 16:31 | 0.25 | 0.20 | af1422bd6bf passed rows 128 offset 0 and short offsets 1, 2 and 125. At offset 2047 the 579-row test detected mismatched history slots. |
+| 16:43 | 0.10 | active | Inspect history and output stripes to isolate the mismatches. |
+
+### Fused convolution
+
+Call `WideReduce.run(x, out, base=base, history=history, taps=taps, pages=pages, start=start, valid_rows=valid, add_base=add)` with a contiguous prompt chunk. Both output and base are row-major FP32 and match the padded input shape. The ring is the decoder's replicated FP32 [3 × physical pages, 2304]. Taps have shape [72, 128] from `conv.pack`. The first row of the int32 page table covers the absolute positions, padded to eight entries. Start and valid length are scalar runtime arguments. Short tails write zeros in the padded output without modifying history beyond the last valid position.
+
+The pack RISC reads the final pair sum tile directly. It applies taps in causal order with one multiply then up to three fused multiply-adds. The raw residual and scale precede the optional base. The writer supplies the first three lagged stripes from paged memory and commits only surviving ring entries, including the last three positions of a completed page. It refills a base buffer only after the pack RISC publishes the matching result. This keeps the writer from racing the vector reads.
+
+At 2048 valid positions with base, the standalone fused kernel must read 18.87 MB of rank inputs and 18.87 MB of residuals per chip and write 18.87 MB of outputs. At 512 GB/s the DRAM minimum for those transfers is 110.59 µs, excluding taps, table and history. Fusion avoids another 37.75 MB round-trip per chip. The two 4096-byte packet streams run on independent fabric links. Each receiver issues one atomic increment per packet.

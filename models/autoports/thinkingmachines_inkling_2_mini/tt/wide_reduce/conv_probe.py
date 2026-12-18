@@ -65,7 +65,20 @@ def check(mesh, reduction, start, valid, add):
     def verify():
         for r, (y, ring) in enumerate(zip(ttnn.get_device_tensors(out), ttnn.get_device_tensors(cache))):
             actual = ttnn.to_torch(y)
-            torch.testing.assert_close(ttnn.to_torch(ring), history, rtol=0, atol=0)
+            after = ttnn.to_torch(ring)
+            if not torch.equal(after, history):
+                print("ring", table[0, first:end].tolist(), "unchanged", (after == before).all(1).tolist())
+                pool = torch.cat([raw, before])
+                indices = (after[:, None, :8] == pool[None, :, :8]).all(2)
+                print("raw indices", indices.nonzero().tolist())
+                print("raw expected", (history[:, None, :8] == pool[None, :, :8]).all(2).nonzero().tolist())
+                print("samples", after[:6, :4], history[:6, :4])
+                print("output max by block", (actual - expected).abs().reshape(-1, 32 * 2304).amax(1))
+                for tensor in (x, aux["pages"], aux["base"]):
+                    v = torch.stack([ttnn.to_torch(t) for t in ttnn.get_device_tensors(tensor)])
+                    ref = values if tensor is x else (table if tensor is aux["pages"] else base).expand_as(v)
+                    print("upload", v.shape, (v - ref).abs().max().item())
+            torch.testing.assert_close(after, history, rtol=0, atol=0)
             assert torch.count_nonzero(actual[valid:]) == 0
             print(
                 "rank",
