@@ -7,6 +7,9 @@ from .probe import ed, patch_once
 MODES = (
     "real",
     "waits",
+    "stub",
+    "sender_pack",
+    "loop_pack",
     "both",
     "short",
     "reader",
@@ -123,20 +126,36 @@ def configure(mode, patch):
     if mode == "waits":
         r, s = measure_waits(r, s)
     else:
-        # All synthetic legs consume both wakeups and signal the diagnostic hub.
-        loop = "for (uint32_t u = u0; u < u1; ++u)"
-        patch.setattr(
-            ed,
-            "_CONV",
-            patch_once(
-                ed._CONV,
-                loop,
-                """
-            if (!wait_min(go,2)) return;
-            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go), 0);
-            if constexpr (false) for (uint32_t u = u0; u < u1; ++u)""",
-            ),
-        )
+        if mode == "stub":
+            # Keep NoC input reads and tile writes. Replace the rearrangement
+            # with initialized tiles, prepared before either wave can arrive.
+            c = ed._CONV
+            key = "const uint32_t go = get_semaphore(go_sem + LANE);"
+            c = patch_once(
+                c,
+                key,
+                "for(uint32_t j=0;j<8*1088/4;++j) reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tiles)[j]=0; " + key,
+            )
+            start = c.index("// Read a row once")
+            end = c.index("\n        for (uint32_t k = 0; k < 8; ++k)", start)
+            patch.setattr(ed, "_CONV", c[:start] + c[end:])
+            return
+        if mode not in ("sender_pack", "loop_pack"):
+            # Exchange-only legs consume both wakeups and signal the diagnostic hub.
+            loop = "for (uint32_t u = u0; u < u1; ++u)"
+            patch.setattr(
+                ed,
+                "_CONV",
+                patch_once(
+                    ed._CONV,
+                    loop,
+                    """
+                if (!wait_min(go,2)) return;
+                noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go), 0);
+                if constexpr (false) for (uint32_t u = u0; u < u1; ++u)""",
+                ),
+            )
+        mode = {"sender_pack": "sender", "loop_pack": "loop_send"}.get(mode, mode)
         read = "noc_async_read<STAGE_BYTES>(src, head + 64 + j * STAGE_BYTES, STAGE_BYTES);"
         if mode in ("empty", "sender", "tiny_sender", "cheap"):
             r = patch_once(r, read, "(void)src;")
