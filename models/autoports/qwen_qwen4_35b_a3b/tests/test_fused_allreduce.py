@@ -59,7 +59,7 @@ def main():
         l1_cfg = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
             ttnn.BufferType.L1,
-            ttnn.ShardSpec(crs([snd]), [64, 2048], ttnn.ShardOrientation.ROW_MAJOR),
+            ttnn.ShardSpec(crs([snd]), [96, 2048], ttnn.ShardOrientation.ROW_MAJOR),
         )
         t_gr = ttnn.from_torch(
             torch.zeros(64, 2048, dtype=torch.bfloat16),
@@ -88,46 +88,51 @@ def main():
         m1 = md.worker_core_from_logical_core(ttnn.CoreCoord(10, 5))
         common += [m0.x, m0.y, m1.x, m1.y, 66]
         assert len(common) == 141
-        mpd = ttnn.MeshProgramDescriptor()
-        for col in range(2):
-            coord = ttnn.MeshCoordinate(0, col)
-            other = ttnn.MeshCoordinate(0, 1 - col)
-            rt = [(core(j), [j, j]) for j in range(64)] + [(snd, [0, 108])]
-            ukd = UnifiedKernelDescriptor(
-                kernel_source=KSRC,
-                core_ranges=cores,
-                ncrisc_named_compile_time_args=named,
-                brisc_named_compile_time_args=named,
-                trisc_named_compile_time_args=named,
-                ncrisc_common_runtime_args=common,
-                brisc_common_runtime_args=common,
-                trisc_common_runtime_args=[],
-                trisc_compute_config=ttnn.ComputeConfigDescriptor(
-                    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True
-                ),
-                unified_compile_time_core_descriptors=[
-                    UnifiedCompileTimeCoreDescriptor("is_hc", crs(hc), 1, 0),
-                    UnifiedCompileTimeCoreDescriptor("is_snd", crs([snd]), 1, 0),
-                ],
-                per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(ncrisc_args=rt, brisc_args=rt),
-                noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC,
-            )
-            kr = ukd.get_kernel_descriptors()
-            sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(3)]
-            prog = ttnn.ProgramDescriptor(kernels=kr.kernels, cbs=cb.descs, semaphores=sems)
-            g = kr.get_group_by_arg("is_snd", 1)
-            src = md.get_fabric_node_id(coord)
-            dst = md.get_fabric_node_id(other)
-            for kidx, link in ((g.ncrisc_kernel_index, 0), (g.brisc_kernel_index, 1)):
-                if link >= nlink:
-                    continue
-                args = prog.kernels[kidx].runtime_args[snd.x][snd.y]
-                args.extend([int(dst.mesh_id), int(dst.chip_id)])
-                args.extend(ttnn.setup_fabric_connection(md, src, dst, link, prog, snd))
-            mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+        gsems = [ttnn.create_global_semaphore(md, crs([snd]), 0) for _ in range(2)]
+        mpds = []
+        for par in range(2):
+            common_p = common + [ttnn.get_global_semaphore_address(gsems[par]), 32 + 32 * par]
+            mpd = ttnn.MeshProgramDescriptor()
+            for col in range(2):
+                coord = ttnn.MeshCoordinate(0, col)
+                other = ttnn.MeshCoordinate(0, 1 - col)
+                rt = [(core(j), [j, j]) for j in range(64)] + [(snd, [0, 108])]
+                ukd = UnifiedKernelDescriptor(
+                    kernel_source=KSRC,
+                    core_ranges=cores,
+                    ncrisc_named_compile_time_args=named,
+                    brisc_named_compile_time_args=named,
+                    trisc_named_compile_time_args=named,
+                    ncrisc_common_runtime_args=common_p,
+                    brisc_common_runtime_args=common_p,
+                    trisc_common_runtime_args=[],
+                    trisc_compute_config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True
+                    ),
+                    unified_compile_time_core_descriptors=[
+                        UnifiedCompileTimeCoreDescriptor("is_hc", crs(hc), 1, 0),
+                        UnifiedCompileTimeCoreDescriptor("is_snd", crs([snd]), 1, 0),
+                    ],
+                    per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(ncrisc_args=rt, brisc_args=rt),
+                    noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC,
+                )
+                kr = ukd.get_kernel_descriptors()
+                sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(3)]
+                prog = ttnn.ProgramDescriptor(kernels=kr.kernels, cbs=cb.descs, semaphores=sems)
+                g = kr.get_group_by_arg("is_snd", 1)
+                src = md.get_fabric_node_id(coord)
+                dst = md.get_fabric_node_id(other)
+                for kidx, link in ((g.ncrisc_kernel_index, 0), (g.brisc_kernel_index, 1)):
+                    if link >= nlink:
+                        continue
+                    args = prog.kernels[kidx].runtime_args[snd.x][snd.y]
+                    args.extend([int(dst.mesh_id), int(dst.chip_id)])
+                    args.extend(ttnn.setup_fabric_connection(md, src, dst, link, prog, snd))
+                mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+            mpds.append(mpd)
         io = [t_in, t_out, t_ts, t_gr]
         t0 = time.time()
-        ttnn.generic_op(io, mpd)
+        ttnn.generic_op(io, mpds[0])
         ttnn.synchronize_device(md)
         print(f"first run {time.time()-t0:.2f} s")
         out = ttnn.to_torch(t_out, mesh_composer=ttnn.ConcatMeshToTensor(md, dim=0)).float().view(2, 32, 2048)
@@ -136,8 +141,8 @@ def main():
         for c in range(2):
             print(f"chip{c}: maxabs {(out[c,:rows]-gold[:rows]).abs().max():.4f}")
         t0 = time.time()
-        for _ in range(nrep):
-            ttnn.generic_op(io, mpd)
+        for i in range(nrep):
+            ttnn.generic_op(io, mpds[(i + 1) % 2])
         ttnn.synchronize_device(md)
         print(f"avg wall {(time.time()-t0)/nrep*1e6:.1f} us (untraced)")
         ts = ts_read(t_ts, md)

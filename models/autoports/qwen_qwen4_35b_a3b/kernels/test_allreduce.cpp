@@ -95,7 +95,14 @@ void kernel_main() {
         stamp<cb_ts>(1);
         if constexpr (COMPACT) {
             const uint32_t gb = get_common_arg_val<uint32_t>(6);
-            ar::ar_send_rows(get_common_arg_val<uint32_t>(7), 0, NLINK, gb, gb + 32 * 4096, get_semaphore(SEM_RR), 2);
+            ar::ar_send_rows(
+                get_common_arg_val<uint32_t>(7),
+                0,
+                NLINK,
+                gb,
+                gb + get_common_arg_val<uint32_t>(142) * 4096,
+                get_common_arg_val<uint32_t>(141),
+                2);
         } else {
             fabric_send_tiles(0, NLINK == 2 ? 32 : 64, 2);
         }
@@ -129,14 +136,24 @@ void kernel_main() {
             stamp<cb_ts>(1);
             if constexpr (COMPACT) {
                 const uint32_t gb = get_common_arg_val<uint32_t>(6);
-                ar::ar_send_rows(get_common_arg_val<uint32_t>(7), 1, 2, gb, gb + 32 * 4096, get_semaphore(SEM_RR), 2);
+                ar::ar_send_rows(
+                    get_common_arg_val<uint32_t>(7),
+                    1,
+                    2,
+                    gb,
+                    gb + get_common_arg_val<uint32_t>(142) * 4096,
+                    get_common_arg_val<uint32_t>(141),
+                    2);
             } else {
                 fabric_send_tiles(32, 64, 2);
             }
             stamp<cb_ts>(2);
         }
         if constexpr (COMPACT) {
-            wait_sem(get_semaphore(SEM_RR), get_common_arg_val<uint32_t>(7));
+            // persistent (global) semaphore: the other chip may increment it before this program launches
+            const uint32_t s_rr = get_common_arg_val<uint32_t>(141);
+            wait_sem(s_rr, get_common_arg_val<uint32_t>(7));
+            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(s_rr), 0);
             stamp<cb_ts>(3);
             noc_semaphore_inc_multicast(
                 mc_addr(
