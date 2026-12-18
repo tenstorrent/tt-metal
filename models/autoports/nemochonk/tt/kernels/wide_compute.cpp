@@ -2,7 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "../terminal/readout.hpp"
-#if defined(NEMO_RETAIN) && NEMO_RETAIN == 2
+#if defined(NEMO_RETAIN) && NEMO_RETAIN == 7
+#ifdef MOE
+#error "MoE uses a separate expansion in the residual update"
+#endif
+#include "sum_gains.hpp"
+#define NEMO_RESIDUAL_DST
+#elif defined(NEMO_RETAIN) && NEMO_RETAIN == 2
 #include "api/compute/copy_dest_values.h"
 #define NEMO_RESIDUAL_DST
 #endif
@@ -192,7 +198,14 @@ void kernel_main() {
         for (uint32_t r = 0; r < slots; ++r) {
             copy_tile(cb_recv, r * stride + t, r);
         }
-#if defined(NEMO_RETAIN) && NEMO_RETAIN == 6
+#if defined(NEMO_RETAIN) && NEMO_RETAIN == 7
+        reconfig_data_format_srca(retained);
+        copy_init(retained);
+        for (uint32_t j = 0; j < 3; ++j) {
+            copy_tile(retained, j * tiles + t, 4 + j);
+        }
+        sum_gains();
+#elif defined(NEMO_RETAIN) && NEMO_RETAIN == 6
         four_sum();
 #else
         add_binary_tile_init();
@@ -206,7 +219,7 @@ void kernel_main() {
         add_binary_tile_init();
         add_binary_tile(0, 1, 0);
 #endif
-#ifdef NEMO_RESIDUAL_DST
+#if defined(NEMO_RETAIN) && NEMO_RETAIN == 2
         // DST0 keeps the unscaled diagnostic sum. Three independent copies
         // get the original gain multiplies and retain-first additions.
         copy_dest_values_init();

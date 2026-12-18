@@ -86,7 +86,8 @@ class Wide:
         config = compute_config(exact)
         # Mode 2 holds the sum, three scaled copies, and three residuals.
         # Modes 3 and 5 hold three partial reductions and three scratch tiles.
-        config.dst_full_sync_en = retain in (2, 3, 5)
+        # Mode 7 keeps all four rank outputs and three residuals.
+        config.dst_full_sync_en = retain in (2, 3, 5, 7)
         return config
 
     def formats(self, res, out):

@@ -40,6 +40,8 @@ def run(mesh, args):
     batch = args.batch
     model = Model(mesh, ckpt, batch, size, cache_dir=args.cache)
     for kind, layer in zip(model.pattern, model.layers):
+        if kind == "E" and args.moe_retain is not None:
+            layer.wide.moe_retain_mode = args.moe_retain
         if kind != "E" and args.wide_retain is not None:
             layer.wide.retain_mode = args.wide_retain
         if kind == "*":
@@ -400,7 +402,8 @@ def main():
         ),
         help="Override DSA query ownership",
     )
-    p.add_argument("--wide-retain", type=int, choices=(0, 1, 2, 4, 6), help="B1 residual update schedule")
+    p.add_argument("--moe-retain", type=int, choices=(0, 1, 2, 3, 5), help="B1 expert residual schedule")
+    p.add_argument("--wide-retain", type=int, choices=(0, 1, 2, 4, 6, 7), help="B1 residual update schedule")
     p.add_argument("--defer-w2", action="store_true", help="Delay B1 GDP W2 reads until W1 completes per bank")
     p.add_argument("--gdp-readout", type=int, choices=range(4), help="B1 compact readout mode")
     p.add_argument("--batch-readout", type=int, choices=range(4), help="Batched compact readout mode")
@@ -441,6 +444,8 @@ def main():
     a = p.parse_args()
     if a.dsa_timing and not a.profile:
         p.error("DSA timing requires --profile")
+    if a.batch != 1 and a.moe_retain is not None:
+        p.error("--moe-retain requires B1")
     if a.batch != 1 and (a.dsa_timing or a.key_vc is not None):
         p.error("Index read channel controls require B1")
     if a.batch != 16 and any(v is not None for v in (a.gdp_depth, a.gdp_state_vc, a.gdp_reset_vc, a.gdp_release)):
