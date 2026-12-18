@@ -156,6 +156,15 @@ L1 top - 320 KB; a ttnn stand-in, no device) and the offline kernel compile.
 | nsplit | (d): pass-1 keys and the round-1 histogram split between BRISC (key columns 0..15 of every group) and NCRISC (16..31); NCRISC reads the score tiles in place between its key-tile pushes, BRISC pops each after NCRISC's count (semaphore s_nsp, only with the flag) and merges NCRISC's histogram (X_SEND); matters at B=16 (4096 keys per core at 32K) | -3 us b1, more at B=16 | queued |
 | dbgo | diagnosis only (debug runs, t < 512): core 0 dumps its partial tiles O~_0, l~ and its combiner output o_0 into the debug page; the test prints per-head gains per stage | - | queued |
 
+
+Selection margins at large thresholds (mqa_g2dbg, r_b16g2 at b404fa16f8f): u15 t=14660 (DRAM form = the interim path's
+kernel) margin 1.12e-3, u12 t=7000 (land) 1.34e-3 vs the test's 1e-3 bound; overlap 0.9985, out gain within 7e-5.
+CPU (golden fp32 scores, scratchpad emu_margin.py): 2048th score 0.2005 / 0.1088, 1 ulp16 there 1.57e-3 / 8.5e-4;
+16-bit keys alone allow a worst-case margin of 8.8e-4 / 4.4e-4; the device's extra is a +-1 ulp16 bucket flip at a
+boundary (device score rounding ~1e-4 relative). The 1e-3 absolute bound bites only when the threshold score is large
+(~0.1-0.2); the interim path (same selection kernel) has the same margins. Removing it needs a 3rd radix round on the
+threshold bucket's fp32 low bits (not built).
+
 ### Timings (1x4 mesh, standalone program, trace replay of 10 x 5 steps)
 
 Floor = bytes each chip must read per step / 512 GB/s: indexer keys of its (t+1)/4 positions (136 B each) + K|V rows of
