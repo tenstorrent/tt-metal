@@ -1,4 +1,4 @@
-Current item: pair high and low QKV rows at replicated visits | started 2026-12-18 20:50:47 UTC | next: combine measured prefill schedules behind explicit graph options | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: align HTTP prompt and reply positions with real SWE FP32 references | started 2026-12-18 20:53:06 UTC | next: identify the largest B1 and B16 transfer and attention opportunities | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1663,3 +1663,13 @@ A controlled visit 18 front end with 2048 rows costs 6.82 ms. A plan that only o
 ### Replicated projection issue rate
 
 For unshared visits the three stripes of weights are stationary throughout all local tasks. Just as in the distributed program, high and low input tiles are 72 tiles apart. Test a 2×1 block with 72 K iterations in increasing order. In 2048 rows each of the 24-worker groups on a four-group grid handles 16 tiles of tokens at an unbranched visit. At up to 3 active output columns a 50 cycle saving per paired update yields up to 128 µs per visit, about 2.6 ms across 20 visits. Estimate 0.025 h setup and 0.02 device h. Check each rank including controlled and MLP paths. Preserve the separately streamed multi-plane diagnostic.
+
+### Combined wide measurement
+
+At 858892ece65 added the exact profiling comparison (0.012 h including hooks after acquiring the commit lock). The 22 API checks at 8a98e57bd17 are in progress, with no serving default changes. Optional prompt schedules now include distributed plain three-input visits at 1024+ tokens, grouped reductions with coalesced acknowledgements, and projection fusion. An independent dynamic trace profile reuses serving's separate final-token head. Keep the non-shared six-visit precision diagnostic, whose expanded QKV strides differ.
+
+Initial 2048-row estimate from stage deltas is 1.196 s minus 48×3.5 ms expert, 24×1.35 ms controller, 4×2 ms plain, 96×0.58 ms TP and at least 40×1.35 ms local attention, giving ~0.88 s before gains in global attention. Measure combined without WO fusion first. The direct WO program, if faster, removes another 48×2048×2304×4 = 906 MB of intermediate reads per chip at this length. Estimate 0.04 h integration and 0.045 device h for stage attribution including warmup.
+
+### HTTP vs FP32 on SWE prompts
+
+Score the actual captured server distributions at replies 0, 5 and 18 against the independent CPU transcripts. Offset the first reply by exactly the number of scored logits from the system and user input. Those positions are tested separately in the adapter. HTTP captures one output vector per model token, including the prefill boundary and excluding any vector after the last generated token. Verify prompt IDs, continuation, absolute positions and model-output mask first. Require a complete TTI and replay run. Estimated 0.04 h setup, 0.006 h to score 1091 positions once artifacts exist.
