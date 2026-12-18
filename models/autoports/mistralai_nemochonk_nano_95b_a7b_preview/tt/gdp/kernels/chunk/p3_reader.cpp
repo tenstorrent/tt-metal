@@ -22,7 +22,8 @@ void kernel_main() {
         const uint32_t h = it / nch, c = it % nch;
         read_rows_t(k, K_TILES_ROW, 4, h, c, kraw, cb_k);
         read_tiles(q, cb_q, c * Q_TILES_ROW + h * 4, 4, BF);
-        read_tiles(sc, cb_sc, it * SC_TILES, 8, FP);
+        read_tiles(sc, cb_n, it * SC_TILES, 8, FP);      // S^T_c hi (compute: cb_hi8)
+        read_tiles(sc, cb_inv, it * SC_TILES + 8, 8, FP);  // lo (cb_lo8)
         read_tiles(wy, cb_w, it * WY_TILES + WY_W, 12, FP);
         read_tiles(wy, cb_u, it * WY_TILES + WY_U, 6, FP);
 #ifdef GDP_FUSE_NORM

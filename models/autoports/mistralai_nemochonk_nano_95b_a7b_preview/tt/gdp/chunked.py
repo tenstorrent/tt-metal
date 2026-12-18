@@ -25,7 +25,7 @@ KDIR = Path(__file__).resolve().parent / "kernels" / "chunk"
 H6, C = 6, 32
 FP, BF = ttnn.float32, ttnn.bfloat16
 TB = {FP: 4096, BF: 2048}
-WY_TILES, SC_TILES = 42, 8
+WY_TILES, SC_TILES = 42, 16  # Sc: S^T_c per item as hi (8 tiles) and lo (8 tiles) parts
 
 # (id, dtype, pages) per phase (kernels/chunk/chunk_cbs.h)
 P1_CBS = [(0, BF, 24), (1, BF, 12), (2, FP, 2), (4, FP, 12), (6, FP, 7), (7, FP, 6), (8, FP, 6), (9, FP, 12),
@@ -33,11 +33,11 @@ P1_CBS = [(0, BF, 24), (1, BF, 12), (2, FP, 2), (4, FP, 12), (6, FP, 7), (7, FP,
           (18, FP, 6), (19, FP, 16), (20, FP, 8), (21, FP, 4), (22, FP, 4), (23, FP, 3), (24, FP, 12), (25, FP, 6),
           (26, FP, 1), (29, FP, 14), (30, BF, 12)]
 P1_FP32 = (29,)
-P2_CBS = [(0, FP, 4), (1, FP, 32), (2, FP, 8), (3, FP, 4), (4, FP, 4), (5, FP, 4), (6, FP, 4)]
+P2_CBS = [(1, FP, 32), (2, FP, 8), (3, FP, 4), (4, FP, 4), (5, FP, 8), (6, FP, 4)]
 P2_FP32 = (0, 2, 6)
 P3_CBS = [(0, BF, 24), (2, FP, 1), (4, FP, 12), (6, FP, 1), (8, FP, 3), (9, FP, 12), (10, FP, 12), (11, FP, 8),
           (12, FP, 8), (13, FP, 6), (15, FP, 3), (16, FP, 2), (17, FP, 12), (18, FP, 6), (21, FP, 4), (22, FP, 4),
-          (26, FP, 1), (27, BF, 8), (28, FP, 8), (29, FP, 8), (30, BF, 12)]
+          (26, FP, 1), (27, BF, 8), (29, FP, 8), (30, BF, 12)]
 P3_FP32 = (28, 29)
 # GDP_FUSE_NORM: + z (bf16), o_norm tiles, p / sum p^2; the output p in bf16
 P3N_CBS = [x for x in P3_CBS if x[0] != 16] + [(3, BF, 4), (5, FP, 4), (16, BF, 4), (19, FP, 3)]
@@ -61,9 +61,9 @@ def _cbs(table, cores):
         ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=TB[dt])]) for i, dt, pages in table]
 
 
-def _compute_cfg(fp32_cbs=()):
+def _compute_cfg(fp32_cbs=(), full_sync=False):
     cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
-                                      fp32_dest_acc_en=True, dst_full_sync_en=False)
+                                      fp32_dest_acc_en=True, dst_full_sync_en=full_sync)
     if fp32_cbs:
         modes = [ttnn.UnpackToDestMode.Default] * 64
         for i in fp32_cbs:
@@ -133,7 +133,7 @@ class ChunkedGdr:
                 _cbs(P1_CBS, cores)),
             p2=([_kd("p2_reader.cpp", cores2, p2rt, ttnn.ReaderConfigDescriptor()),
                  _kd("p2_writer.cpp", cores2, p2rt, ttnn.WriterConfigDescriptor()),
-                 _kd("p2_compute.cpp", cores2, [(c, [nch]) for c in cores2], _compute_cfg(P2_FP32))],
+                 _kd("p2_compute.cpp", cores2, [(c, [nch]) for c in cores2], _compute_cfg(P2_FP32, full_sync=True))],
                 _cbs(P2_CBS, cores2)),
             p3=([_kd("p3_reader.cpp", cores, [(c, [nch, f, n]) for c, f, n in sp], ttnn.ReaderConfigDescriptor(), dn),
                  _kd("p3_writer.cpp", cores, [(c, [nch, f, n]) for c, f, n in sp], ttnn.WriterConfigDescriptor(), dn),

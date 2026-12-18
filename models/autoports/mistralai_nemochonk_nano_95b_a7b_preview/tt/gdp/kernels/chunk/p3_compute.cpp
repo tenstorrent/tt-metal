@@ -37,9 +37,6 @@ void kernel_main() {
         cb_wait_front(cb_q, 4);
         l2norm_rows(cb_q, 1, cb_c, cb_tmp, cb_rs, cb_qn, F_QSCALE);
         cb_pop_front(cb_q, 4);
-        cb_wait_front(cb_sc, 8);
-        split_hi_lo(cb_sc, 8, cb_hi8, cb_lo8, 0xFF);
-        cb_pop_front(cb_sc, 8);
 
         // U = U0 - W S
         cb_wait_front(cb_w, 12);
