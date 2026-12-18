@@ -25,7 +25,7 @@ def buffers(grid, k, partition=False, l1=False):
 class Prompt:
     # Preserve the router and shared wide sums through normalization.
     precise_read = True
-    precise_stat = False
+    precise_stat = True
     side_shortcut = False
     projection_ahead = False
     stage_mix = 4  # overlap expanded and residual transfers at readout
@@ -35,6 +35,7 @@ class Prompt:
     gate_panels = True
     share_tiles = False
     overlap_sum = True
+    half_sum = False
     stream_tail = True
     stream_plan = True
     window = 128
@@ -341,6 +342,11 @@ class Prompt:
             for k in ks:
                 if role(k) in {"exchange.cpp", "experts.cpp", "wide_io.cpp", "wide.cpp", "pull.cpp"}:
                     k.defines = [*k.defines, ("NEMO_OVERLAP_SUM", "1")]
+            if self.half_sum:
+                assert (Pipeline.group_rows if self.rows > 512 else Pipeline.small_groups) == 32
+                for k in ks:
+                    if role(k) in {"plan.cpp", "exchange.cpp", "pull.cpp"}:
+                        k.defines = [*k.defines, ("NEMO_HALF_SUM", "1")]
         pair_tail = self.pair_tail and self.rows > 512
         if pair_tail:
             assert self.overlap_sum and tail

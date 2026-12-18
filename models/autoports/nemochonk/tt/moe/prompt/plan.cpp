@@ -2,6 +2,7 @@
 // Build a compact list of tiles. Each tile holds at most MOE_GROUP destinations
 // (token * 10 + route within token) for one of the 512 experts.
 #include "api/dataflow/dataflow_api.h"
+#include "sum_panels.hpp"
 #include "events.hpp"
 #ifndef NEMO_PLAN_WORKERS
 #define NEMO_PLAN_WORKERS 56
@@ -71,11 +72,12 @@ void kernel_main() {
                 table[e] = g * 64 + ((count + 1) & (MOE_GROUP - 1));
             }
 #ifdef NEMO_STREAM_TAIL
-            // Group IDs increase on first use. The first 128 rows need only
+            // Group IDs increase on first use. Each panel needs only
             // groups up to this mark, even if later rows use some of them too.
-            static_assert(stride >= 1 + (rows + 127) / 128);
-            if ((i & 127) == 127 || i + 1 == rows) {
-                records[1 + i / 128] = groups;
+            constexpr uint32_t width = sum_panels::rows;
+            static_assert(stride >= 1 + (rows + width - 1) / width);
+            if ((i + 1) % width == 0 || i + 1 == rows) {
+                records[1 + i / width] = groups;
             }
 #endif
         }

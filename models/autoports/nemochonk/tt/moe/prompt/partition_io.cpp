@@ -3,6 +3,7 @@
 // latent group g+lead only after consuming every W1 column of group g.
 // This provides backpressure in both directions without a global barrier.
 #include "api/dataflow/dataflow_api.h"
+#include "sum_panels.hpp"
 #include "ckernel.h"
 #include "ckernel_defs.h"
 
@@ -73,15 +74,27 @@ void kernel_main() {
         auto partial = TensorAccessor(a, get_arg_val<uint32_t>(16), 8192);
         weighted::zero_pad();
         events::stamp(3);
-        for (uint32_t base = 0; base < rows; base += 128) {
-            const uint32_t p = base / 128, shift = 8 * (3 - p % 4);
+        constexpr uint32_t width = sum_panels::rows;
+        for (uint32_t base = 0; base < rows; base += width) {
+            const uint32_t p = base / width, shift = 8 * (3 - p % 4);
+#ifdef NEMO_HALF_SUM
+            // CB24 is shared at identical offsets. These eight lane-3
+            // counters are idle after the shortcut projection.
+            auto flag = count(p / 4);
+#else
             auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4));
+#endif
             noc_semaphore_wait_min(flag, 24 * (0x01010101u & (~0u << shift)));
-            for (uint32_t row = base + bank; row < base + 128 && row < rows; row += 8) {
+            for (uint32_t row = base + bank; row < base + width && row < rows; row += 8) {
                 weighted::row(row, selected, out, partial, get_write_ptr(21));
             }
-            events::stamp(8 + p);
+            events::stamp(sum_panels::stamp(p));
+#ifdef NEMO_HALF_SUM
+            // Eight arrivals fit in a nibble. Pack eight panels per semaphore.
+            projection::signal(projection::fabric, projection::links, p / 8, 1u << (4 * (7 - p % 8)));
+#else
             projection::signal(projection::fabric, projection::links, p / 4, 2u << shift);
+#endif
             if (p == 0) {
                 events::stamp(4);
             }
@@ -191,19 +204,23 @@ void kernel_main() {
 #endif
 #ifdef NEMO_STREAM_TAIL
     uint32_t panel = 0;
-    constexpr uint32_t panels = (rows + 127) / 128;
+    constexpr uint32_t panels = (rows + sum_panels::rows - 1) / sum_panels::rows;
     auto ready = [&](uint32_t next) {
         while (panel < panels && records[1 + panel] <= next) {
 #ifdef NEMO_OVERLAP_SUM
             for (uint32_t j = 0; j < 8; ++j) {
                 uint32_t peer = get_arg_val<uint32_t>(projection::tilers + 2 * j + 1);
+#ifdef NEMO_HALF_SUM
+                noc_semaphore_inc(remote(peer, get_write_ptr(24) + 16 * (panel / 4)), 1u << (8 * (3 - panel % 4)));
+#else
                 noc_semaphore_inc(remote(peer, get_semaphore(8 + panel / 4)), 1u << (8 * (3 - panel % 4)));
+#endif
             }
             noc_async_atomic_barrier();
 #else
             projection::signal(projection::workers, projection::helpers, 8 + panel / 4, 1u << (8 * (3 - panel % 4)));
 #endif
-            events::stamp(8 + panel);
+            events::stamp(sum_panels::stamp(panel));
             ++panel;
         }
     };

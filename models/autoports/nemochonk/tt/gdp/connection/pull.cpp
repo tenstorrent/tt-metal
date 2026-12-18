@@ -27,7 +27,14 @@ void kernel_main() {
             await_panel(4, 1 + i / 64);
         }
 #endif
-#ifdef NEMO_STREAM_TAIL
+#ifdef NEMO_HALF_SUM
+        if (i % 64 < links) {
+            const uint32_t p = i / 64;
+            const uint32_t shift = 4 * (7 - p % 8);
+            auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(p / 8));
+            noc_semaphore_wait_min(flag, 0x88888888u & (~0u << shift));
+        }
+#elif defined(NEMO_STREAM_TAIL)
         // Shared workers publish a single completion. Routed outputs
         // arrive in 128-row windows with a private byte for each one.
         if (i % 128 < links) {
