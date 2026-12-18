@@ -21,9 +21,20 @@ void route_rows() {
         record[i] = 0;
     }
     noc_async_read_barrier();
+#ifndef NEMO_GATE_PANELS
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4)), 16);
+#endif
 #ifdef NEMO_STREAM_PLAN
     for (uint32_t base = 0; base < rows; base += 224) {
+#ifdef NEMO_GATE_PANELS
+        static_assert(rows <= 2048);
+        // Bytes fill from most significant to least. At most 16 writers
+        // increment any byte. Semaphores 4-6 are private to route panels
+        // on the input and output expert workers.
+        const uint32_t p = base / 224;
+        auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4 + p / 4));
+        noc_semaphore_wait_min(flag, 16u * (0x01010101u & (~0u << (8 * (3 - p % 4)))));
+#endif
         const uint32_t end = base + 224 < rows ? base + 224 : rows;
         for (uint32_t row = base + first; row < end; row += 56) {
 #else

@@ -204,6 +204,16 @@ void run() {
                 noc_async_write_barrier();
                 cb_pop_front(28, blocks);
             }
+#ifdef NEMO_GATE_PANELS
+            if constexpr (role == 24) {
+                // A route panel contains four rows for each of the 56
+                // consumers. The score writes above have already drained.
+                if ((start + 32) % 224 == 0 || start + 32 >= batch) {
+                    const uint32_t p = start / 224;
+                    signal(shared + 32, 56, 4 + p / 4, 1u << (8 * (3 - p % 4)));
+                }
+            }
+#endif
             if (pass == 2 && ((start + blocks * 32) % NEMO_MOE_WINDOW == 0 || start + blocks * 32 >= batch)) {
                 signal(workers, helpers, 7);
             }
@@ -218,7 +228,9 @@ void run() {
         }
 #ifdef NEMO_PARALLEL_ROUTE
         if constexpr (role == 24) {
+#ifndef NEMO_GATE_PANELS
             signal(shared + 32, 56, 4);
+#endif
         } else if constexpr (role == 32) {
             // Consumers reorder their own latent column after this returns.
 #else

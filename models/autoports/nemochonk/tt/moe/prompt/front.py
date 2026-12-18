@@ -23,6 +23,7 @@ def buffers(grid, k, partition=False, l1=False):
 
 
 class Prompt:
+    gate_panels = False
     share_tiles = False
     overlap_sum = True
     stream_tail = True
@@ -239,6 +240,11 @@ class Prompt:
             for k in ks:
                 if role(k) in {"weights.cpp", "plan.cpp"}:
                     k.defines = [*k.defines, ("NEMO_STREAM_PLAN", "1")]
+        if self.gate_panels and self.rows > 512:
+            assert Pipeline.partition and early
+            for k in ks:
+                if role(k) in {"exchange.cpp", "weights.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_GATE_PANELS", "1")]
         tail = self.stream_tail and self.rows > 256
         if tail:
             assert window == 128 and panels and self.parallel
