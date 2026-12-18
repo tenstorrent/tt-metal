@@ -20,3 +20,7 @@ Run started 2026-12-18T02:20:57Z, budget 60 h. Spec: [run_spec.json](run_spec.js
   SWE-Atlas-QnA-AA scoped with Harbor's vibe agent). No GPQA or SWE-bench Verified score in the card or from the
   maker; closest third-party GPQA Diamond: 91.9 (max) / 90.9 (high), unreviewed, evals/REFERENCE_SCORES.md.
   Docker Hub anonymous pull limit hit at 69/101 SWE images (background retry).
+- 02:55Z the second reference agent (goldens, accuracy harness, precision study, long reference) was stopped by the
+  same safeguard (`[reasoning_extraction]`, request req_011Ci8SG1Kz3Nkz66gbBtFpx) as it began composing the fixed
+  golden texts. Treated as a denial: the fp32 goldens / accuracy-harness item is recorded as blocked and not retried
+  another way. Stage kernels are tested against torch implementations of ARCH.md (reference/model.py as committed).
