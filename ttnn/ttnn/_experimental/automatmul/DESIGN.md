@@ -12788,6 +12788,22 @@ fastest on the device). Part of it is the harvest: the op places on the column m
 so the routes the doors share are not the modelled ones. Both read phases end 2-2.4 k cycles after the model's while the
 tails (last block's compute + writer) are 1 k shorter than priced (pcn 1: 2.0 k, pcn 2: 2.7 k measured).
 
+**PLN3-1, the in-situ door rate: the column model's routes on a 7-west die (found, not priced).** QB2 291897
+(qb2-120-p01t01 d1, mask 0x3fd7, 7 west; tree pln3_73fbeceecbc; template v2, reset first, end reset served) repeats
+291303's d0 on another 7-west die: tra_m32 prep pcn 1 ibw 16 near 13.642 / 13.645, pcn 2 ibw 16 1x2 near 13.979 / 13.981
+(+2.5 %), pcn 2 ibw 8 1x2 near 13.665 / 13.667 us (291303: d0 13.66 / 13.98 / 13.67, the 6-west d1 13.70 / 13.69 /
+13.64). The zones (`scratchpad/pln3/tools/idle.py`, `bank.py`, with the model placement's cores mapped to the die's
+columns) show every bank's door with a request outstanding from its first issue to its last landing (no boundary
+gap: not 2.61's straddle mechanism), and the slowest bank moving with the die. door_kresp on the column model's
+placement routed on the die's columns (FIT2's place_x / phys_x, the 7-west variant; at 1.35 GHz): pcn 1 ibw 16 13.753
+-> 13.787, pcn 2 ibw 16 13.797 -> 14.159 (+2.7 % over pcn 1, measured +2.3-2.5 %), pcn 2 ibw 8 13.550 -> 13.579 (13.67),
+and bank 0 the slowest for pcn 2 as on the device. A harvest-free price of it is a margin over the variants (§2.48 piece 9):
+over every non-interleaved 1D candidate it moves 5 / 6 / 4 picks (332 / 498 / fabric on), among them t5120_m128 prep
+1D -> BANDS (glx 80.9 -> 97.0, qb2 65.0 -> 67.6 us priced), il_q27_inproj prep ibw 16 tt -> ibw 8 amm, glx tra_m32 prep
+back to pcn 2 ibw 8 and sub84 under the fabric bit amm -> tt: the variant's worst case over-prices full-die near layouts
+(FIT2 piece 8). Not landed (coordinator, 2026-12-18): by the user's harvest decision a margin only for cells that would
+otherwise be over tt-metal, and none of these is (§4 PLN3-1).
+
 **PLN-4: the tile-read trb's row order (not landed).** The zones' strict y 8 -> y 2 order at both door columns: a block's
 reads all go to one door column (banks (k ibw + r) % 8), and the column's four doors share its +y request chain (NTP's
 column queue, §2.30). The chain backs up from the doors through every merge, so who advances is set where the rows merge
@@ -13421,10 +13437,14 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 - **PLN-5: the sub-device cells' door coupling.** CLOSED as a sender question (PLN3, §2.61): near amm vs tt has no
   consistent order (-1.0 .. +1.5 % by die on QB2 and Galaxy; the tt chain never gates compute); the model's tie is right.
   The coupled near layouts' door rate itself is PLN3-1.
-- **PLN3-1: the strip doors' in-situ rate (open).** tra_m32 QB2 d0 zones: about 80 % of the channel rate per bank where
-  door_kresp prices about 89 %, and a different slowest bank; pcn 2 ibw 16 1x2 near 0-3 % slower than pcn 1 by die (the
-  op's placement on the column model routes differently on a 7-west die). Next: per-bank stamps on a die whose columns
-  are the model's, and door_kresp's pair draw against the measured landing order.
+- **PLN3-1: the strip doors' in-situ rate (found, not priced; PLN3, §2.61).** The near layouts' loss on a 7-west die is
+  the column model's placement routed on the die's columns (shared links the model does not see): tra_m32 prep pcn 2 ibw
+  16 1x2 near runs 2.3-2.5 % slower than pcn 1 ibw 16 on two 7-west QB2 dies and ties on a 6-west one, and door_kresp
+  routed on the 7-west variant reproduces it (+2.7 %) and the slowest bank. Not priced: the harvest-free form is a margin
+  (the max over the 5 / 6 / 7-west variants, as 1D_HMARGIN), which over every strip candidate moves 15 suite picks and
+  over-prices full-die near layouts (t5120_m128 prep 1D -> BANDS, glx priced 80.9 -> 97.0 us); by the user's harvest
+  decision a margin is for cells that would otherwise be over tt-metal, and none is. Beyond it the least-loaded doors run
+  about 4 % over the price (ramp and a small uniform loss), FIT4's block-period side.
 - **PLN2-1: the 1D strip door factor saws between kresp_clock's 0.1 GHz grid points (open; fix held).** Up to +7 % in
   cycles at each half step as the clock falls (§2.54). The fix (1D_KGRID=1) is monotone at every clock; in model mode it
   moves glx sub86o prep amm -> tt near (measured 0.994 / 1.000), glx il_q27_inproj fabric on (0.979) and glx tra_m32
