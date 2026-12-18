@@ -128,7 +128,8 @@ ALWI void wait_constants() {
 }
 
 // Conv + SiLU -> cb_c; squares -> cb_c2; l2 norms -> cb_n; transpose -> cb_nt; row extraction -> cb_k4, cb_v, cb_k3.
-ALWI void dense_stage() {
+// k: the item's position among the items whose state update is still pending (their n stays in cb_n).
+ALWI void dense_stage(uint32_t k = 0) {
     {
         DeviceZoneScopedN("gdp-in");
         cb_wait_front(cb_h, 3);
@@ -208,11 +209,11 @@ ALWI void dense_stage() {
     {
         DeviceZoneScopedN("d-sel");
         // Vr_vt = Fsel_vt @ n (dst 1, 2); then K4_kt = Esel_kt @ n. n stays for the state update's K3 (k_columns).
-        cb_wait_front(cb_n, 1);
+        cb_wait_front(cb_n, k + 1);
         begin();
         mm_init(cb_cb, cb_n);
-        matmul_tiles(cb_cb, cb_n, c_FSEL + 0, 0, 1);
-        matmul_tiles(cb_cb, cb_n, c_FSEL + 1, 0, 2);
+        matmul_tiles(cb_cb, cb_n, c_FSEL + 0, k, 1);
+        matmul_tiles(cb_cb, cb_n, c_FSEL + 1, k, 2);
         to_pack();
         cb_reserve_back(cb_v, 2);
         pack_reconfig_data_format(cb_v);
@@ -223,7 +224,7 @@ ALWI void dense_stage() {
         begin();
         mm_init(cb_cb, cb_n);
         for (uint32_t kt = 0; kt < 4; ++kt) {
-            matmul_tiles(cb_cb, cb_n, c_ESEL + kt, 0, kt);
+            matmul_tiles(cb_cb, cb_n, c_ESEL + kt, k, kt);
         }
         to_pack();
         cb_reserve_back(cb_k4, 4);
@@ -311,17 +312,19 @@ ALWI void gate_stage() {
     cb_pop_front(cb_hf, 2);
 }
 
-// R = K4 S^T, G = K4 K3, NA, Winv, M, U4 -> cb_u / cb_uc
-ALWI void recurrence_read() {
+// R = K4 S^T, G = K4 K4^T, NA, Winv, M, U4 -> cb_u / cb_uc. k: as in dense_stage (cb_s and cb_gb hold the pending
+// items' pages in front of this item's).
+ALWI void recurrence_read(uint32_t k = 0) {
+    const uint32_t sb = k * state_tiles, gb = k * 4;
     cb_wait_front(cb_k4, 4);
-    cb_wait_front(cb_s, state_tiles);
-    cb_wait_front(cb_gb, 4);
+    cb_wait_front(cb_s, sb + state_tiles);
+    cb_wait_front(cb_gb, gb + 4);
     // R = K4 S^T (dst 0, 1); G = K4 K3 (dst 2) -> NA = (G * Lneg) * Br
     begin();
     mm_init(cb_k4, cb_s);
     for (uint32_t vt = 0; vt < 2; ++vt) {
         for (uint32_t kt = 0; kt < 4; ++kt) {
-            matmul_tiles(cb_k4, cb_s, kt, kt * 2 + vt, vt);
+            matmul_tiles(cb_k4, cb_s, kt, sb + kt * 2 + vt, vt);
         }
     }
     mm_init(cb_k4, cb_k4, 1);  // G = K4 K4^T (rows / cols k0, k1, k2, q'; Lneg keeps the strict lower 3 columns)
@@ -331,7 +334,7 @@ ALWI void recurrence_read() {
     cp(cb_cb, c_LNEG, 3);
     mul_binary_tile_init();
     mul_b<VectorMode::None, 2>(2, 3, 2);  // G is zero outside rows 0..3 x cols 0..2
-    cp(cb_gb, 3, 3);
+    cp(cb_gb, gb + 3, 3);
     mul_binary_tile_init();
     mul_b<VectorMode::None, 2>(2, 3, 2);
     to_pack();
@@ -371,8 +374,8 @@ ALWI void recurrence_read() {
     mm_init(cb_x1, cb_x2);
     matmul_tiles(cb_x1, cb_x2, 0, 0, 0);
     // M1 = Winv * Bc ; M2 = Winv * (-Bc g)
-    cp(cb_gb, 1, 1);
-    cp(cb_gb, 2, 2);
+    cp(cb_gb, gb + 1, 1);
+    cp(cb_gb, gb + 2, 2);
     mul_binary_tile_init();
     mul_b<VectorMode::None, 2>(1, 0, 1);
     mul_b<VectorMode::None, 2>(2, 0, 2);
@@ -542,7 +545,7 @@ struct NoTrace {
     ALWI void mark(uint32_t) {}
 };
 template <class Tr>
-ALWI void item(Tr& tr, uint32_t k) {
+ALWI void item_front(Tr& tr, uint32_t k, uint32_t pending) {
     // the gate stage and silu(z) need only the gate / z tiles, which land first: they run while x is built
     {
         DeviceZoneScopedN("gdp-gate");
@@ -552,12 +555,12 @@ ALWI void item(Tr& tr, uint32_t k) {
     tr.mark(0x641 + 8 * k);
     {
         DeviceZoneScopedN("gdp-dense");
-        dense_stage();
+        dense_stage(pending);
     }
     tr.mark(0x640 + 8 * k);
     {
         DeviceZoneScopedN("gdp-recur");
-        recurrence_read();
+        recurrence_read(pending);
     }
     tr.mark(0x642 + 8 * k);
     {
@@ -565,6 +568,10 @@ ALWI void item(Tr& tr, uint32_t k) {
         output_stage();
     }
     tr.mark(0x643 + 8 * k);
+}
+template <class Tr>
+ALWI void item(Tr& tr, uint32_t k) {
+    item_front(tr, k, 0);
     {
         DeviceZoneScopedN("gdp-supd");
         state_update();

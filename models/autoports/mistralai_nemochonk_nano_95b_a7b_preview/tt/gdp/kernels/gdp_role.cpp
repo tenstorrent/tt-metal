@@ -122,12 +122,16 @@ void kernel_main() {
     for (uint32_t k = 0; k < NI; ++k) {
         write_conv_history(conv, slot_tab[users[k]], h, stage0 + k * 4 * STAGE_ROW);
     }
-    // the head constants again for the later items (same L1, contents unchanged: one item per CB cycle)
+    // the head constants again for the later items (same L1, contents unchanged: one item per CB cycle). cb_hf
+    // first: the compute pops cb_hc only in the state updates, which come after every item's p (their head
+    // constants are the same pages)
+    for (uint32_t k = 1; k < NI; ++k) {
+        cb_reserve_back(cb_hf, 2);
+        cb_push_back(cb_hf, 2);
+    }
     for (uint32_t k = 1; k < NI; ++k) {
         cb_reserve_back(cb_hc, 6);
-        cb_reserve_back(cb_hf, 2);
         cb_push_back(cb_hc, 6);
-        cb_push_back(cb_hf, 2);
     }
     noc_async_write_barrier();
     tr.mark(0x605);
@@ -154,9 +158,9 @@ void kernel_main() {
     noc_async_read_barrier();
     volatile tt_l1_ptr uint32_t* slot_tab = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_l1);
 
+    // every item's p first (the compute defers the state updates until all p are out), then the states
     for (uint32_t k = 0; k < NI; ++k) {
         const uint32_t u = users[k];
-        const uint32_t sh = slot_tab[u] * 6 + h;
         cb_wait_front(cb_out, 2);
         tr.mark(0x610 + k);
         const uint32_t o_l1 = get_read_ptr(cb_out);
@@ -170,7 +174,9 @@ void kernel_main() {
         }
         wo.signal();
         cb_pop_front(cb_out, 2);
-
+    }
+    for (uint32_t k = 0; k < NI; ++k) {
+        const uint32_t sh = slot_tab[users[k]] * 6 + h;
         cb_wait_front(cb_sn, state_tiles);
         const uint32_t s_l1 = get_read_ptr(cb_sn);
         for (uint32_t t = 0; t < state_tiles; ++t) {
@@ -189,8 +195,13 @@ void kernel_main() {
     compute_kernel_hw_startup(gdp::cb_h, gdp::cb_hc, gdp::cb_c);
     gdp::wait_constants();
     tr.mark(0x620);
+    // every item's p first; the state updates (off the p path) after them
     for (uint32_t it = 0; it < NI; ++it) {
-        gdp::item(tr, it);
+        gdp::item_front(tr, it, it);
+    }
+    for (uint32_t it = 0; it < NI; ++it) {
+        gdp::state_update();
+        tr.mark(0x644 + 8 * it);
     }
 }
 #endif
