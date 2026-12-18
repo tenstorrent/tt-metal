@@ -215,6 +215,10 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 19:23Z short eval GPQA-10 (served, 2460bb7d6cd, batch 1 server, card recipe: effort max, T 1.0, top_p 1.0,
+  min_p 0.005, cap 131072): 10/10, 95% Wilson [72.2, 100]; no errors, no missing answers; 125,843 completion tokens
+  (median 4,569, max 56,508); wall 999 s, 125.9 tok/s aggregate; host-sampled share 0.0 (90.8K+ steps, all on device,
+  grammar mask on device). Run dir evaldata/runs/gpqa10-20261218T1906Z-4ebd9f7b62e-served.
 - 19:04Z prefill_len2 (294e9ad96be, buckets on): warm-up of 17 buckets 226 s (first start, kernels compiled);
   start-0 prompts after warm-up: 0.22-0.82 s TTFT, 0-7 new programs (GDP per-n_valid slices: gdp_rt); prefix
   continuations still 2.7-6.4 s, 14-26 new programs (MQA start dependence + GDP per-slot: in progress).
