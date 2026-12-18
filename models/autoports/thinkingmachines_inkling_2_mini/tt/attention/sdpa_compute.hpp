@@ -49,13 +49,13 @@ inline void reduce_users(unsigned worker, unsigned batch, bool full) {
             u,
             full);
 #endif
-        // The query has already been consumed. Reuse its slot to fence
-        // pack's direct RVV loads before unpack returns the partials.
-        DataflowBuffer consumed(18);
-        consumed.reserve_back(5);
-        consumed.push_back(5);
-        consumed.wait_front(5);
-        consumed.pop_front(5);
+        // Reuse the probability buffer, whose sole producer is pack.
+        // Fence RVV loads before unpack returns the partials to DMA.
+        DataflowBuffer consumed(25);
+        consumed.reserve_back(4);
+        consumed.push_back(4);
+        consumed.wait_front(4);
+        consumed.pop_front(4);
         gathered.pop_front(7);
     }
     out.push_back(4);
