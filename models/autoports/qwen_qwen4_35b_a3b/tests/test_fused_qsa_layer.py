@@ -556,7 +556,7 @@ def main():
                 sc = gold["scores"][u]
                 thr = sc.sort(descending=True).values[TOPK - 1]
                 # near-tie: reference score within TIE_REL of the 512th score (device scores use bf16 / tf32 operands)
-                gaps = sorted(abs(sc[b] - thr).item() / abs(thr).item() for b in diff)
+                gaps = sorted(abs(sc[b] - thr).item() / max(abs(thr).item(), 1e-30) for b in diff)
                 ties = [b for b in diff if abs(sc[b] - thr) <= TIE_REL * abs(thr) + 1e-6]
                 dscore = keys.to(torch.int32).view(torch.float32)
                 if c == 0 and u < 4:
@@ -731,10 +731,10 @@ def main():
                     f"reducers in {r(st[RD,0,12].max())}, h sent {r(st[RD,1,5].max())}, hub h mcast {r(st[HUB,1,1])}, "
                     f"HC h in {r(st[HC,0,13].max())}"
                 )
-                if G == 1:  # per-core selection split (local select stamps 28 hist, 29 bin collected, 31 done), us
+                if G == 1:  # per-core selection split (local select stamps 28 sample, 29 collected, 31 done), us
                     sel_us = lambda a, b: round(float((st[A, 1, b] - st[A, 1, a]).max()) / 1350, 1)  # noqa: E731
                     print(
-                        f"chip{c} selection per core (max over cores) us: total {sel_us(20, 21)}, hist {sel_us(20, 28)}, "
+                        f"chip{c} selection per core (max over cores) us: total {sel_us(20, 21)}, sample {sel_us(20, 28)}, "
                         f"collect {sel_us(28, 29)}, quickselect {sel_us(29, 31)}"
                     )
                 if B == 1:  # radix rounds (BRISC stamps 28 + 4 r: sent, leader all in, merged, result back), us

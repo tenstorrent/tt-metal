@@ -1138,51 +1138,57 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
             rounds = 1;
             stamp<cb_ts>(31);
         }
-        // local select (QSA_LSEL, G == 1, i.e. B >= 22): one 11-bit histogram pass (2048 bins: exponent + 3 mantissa
-        // bits), one pass collecting the keys of the deciding bin, quickselect among those. Two passes over the keys
-        // instead of up to four radix rounds with candidate compaction; same selected set {key >= T}.
+        // local select (QSA_LSEL, G == 1, i.e. B >= 22): a threshold T0 from a strided sample (about 1.5 TOPK keys
+        // expected above it), one pass collecting the keys >= T0, quickselect of the TOPK-th largest among those
+        // (exact: every key of the top TOPK is >= T0 whenever at least TOPK keys were collected; else all valid keys
+        // are collected). Same selected set {key >= T} as the radix. r49/r50: the 11-bit histogram pass alone took
+        // 209 us for 8192 keys (dependent L1 read-modify-writes), the radix 407 us.
         const bool lsel = QSA_LSEL && c.G == 1 && !gsel;
         if (lsel) {
             const uint32_t* const kp = reinterpret_cast<const uint32_t*>(keys);
             const uint32_t nkeys = c.nown * 16;
-            for (uint32_t i = 0; i < 2048; i++) {
-                hp[i] = 0;
-            }
-            for (uint32_t i = 0; i < nkeys; i++) {
-                const uint32_t key = kp[i];
-                if (key != INVALID_KEY) {
-                    hp[key >> 20]++;
+            uint32_t T0 = 0;
+            if (nkeys > 2048) {
+                const uint32_t st = nkeys / 1024;
+                uint32_t ns = 0;
+                for (uint32_t i = 0; i < nkeys; i += st) {
+                    const uint32_t key = kp[i];
+                    if (key != INVALID_KEY) {
+                        cand[ns++] = key;
+                    }
+                }
+                const uint32_t rk = (TOPK * 3 / 2) / st + 1;
+                if (ns > rk) {
+                    T0 = qsa_kth_largest(cand, ns, rk);
                 }
             }
             stamp<cb_ts>(28);
-            uint32_t cum = 0, bin = 2048;
-            while (bin > 0) {
-                bin--;
-                const uint32_t cnt = hp[bin];
-                if (cum + cnt >= need) {
-                    need -= cum;
-                    break;
+            for (uint32_t i = 0; i < nkeys; i += 4) {  // nkeys is a multiple of 16
+                const uint32_t k0 = kp[i], k1 = kp[i + 1], k2 = kp[i + 2], k3 = kp[i + 3];
+                // INVALID_KEY (0xFFFFFFFF) is the largest uint32: excluded by the != test
+                if (k0 >= T0 && k0 != INVALID_KEY) {
+                    cand[ncand++] = k0;
                 }
-                cum += cnt;
-                if (bin == 0) {
-                    bin = 2048;  // fewer valid keys than TOPK
-                    break;
+                if (k1 >= T0 && k1 != INVALID_KEY) {
+                    cand[ncand++] = k1;
+                }
+                if (k2 >= T0 && k2 != INVALID_KEY) {
+                    cand[ncand++] = k2;
+                }
+                if (k3 >= T0 && k3 != INVALID_KEY) {
+                    cand[ncand++] = k3;
                 }
             }
-            if (bin == 2048) {
-                T = 0;
-            } else if (hp[bin] == need) {
-                T = bin << 20;
-            } else {
+            if (ncand < need && T0 != 0) {  // sample overshot: all valid keys
+                ncand = 0;
                 for (uint32_t i = 0; i < nkeys; i++) {
-                    const uint32_t key = kp[i];
-                    if ((key >> 20) == bin) {  // INVALID_KEY >> 20 = 4095 never matches
-                        cand[ncand++] = key;
+                    if (kp[i] != INVALID_KEY) {
+                        cand[ncand++] = kp[i];
                     }
                 }
-                stamp<cb_ts>(29);
-                T = qsa_kth_largest(cand, ncand, need);
             }
+            stamp<cb_ts>(29);
+            T = ncand >= need ? qsa_kth_largest(cand, ncand, need) : 0;
             rounds = 1;
             stamp<cb_ts>(31);
         }
