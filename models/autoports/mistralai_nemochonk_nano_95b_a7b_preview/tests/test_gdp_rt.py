@@ -159,9 +159,10 @@ def main():
         yb = run_seq(b, 1, rt=True, bucket=320)
         cmp("RT bucket-padded (T=320) vs legacy 32-padded", yb, ya, 1, 0, exact=False)
 
-        # 3b. padding vs the fp32 golden: the final state after [0, 300) from zero, padded to 320 / 640 / 1280 rows,
-        # legacy (host row mask) and RT (kernels zero g / beta >= n_valid); a padded state worse than the least-padded
-        # one = pad rows reach the recurrence (a defect), no worse = rounding
+        # 3b. padding vs the fp32 golden: the final state after [0, n) from zero, unpadded (n = 288, 64: multiples of
+        # 32) and padded to 320 / 640 / 1280 rows, legacy (host row mask) and RT (kernels zero g / beta >= n_valid); a
+        # padded state worse than the unpadded one = pad rows reach the recurrence (a defect), no worse = rounding.
+        # n = 300: the least-padded shape (320) is the baseline
         sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "reference"))
         import model as ref
 
@@ -178,11 +179,11 @@ def main():
             Sd, Cd = dec.get_state(slot)
             return max(rel(Sd[h], Sg[h]) for h in range(NH)), rel(Cd[:, chans], Cg[:, chans])
 
-        for n in (300, 37):
+        for n in (288, 64, 300):
             Sg, Cg = golden(H[:n])
             errs = {}
             for rt in (False, True):
-                for Tp in (pad32(n), 320, 640, 1280):
+                for Tp in sorted({pad32(n), 320, 640, 1280}):
                     prefill(H[:n], 0, 3, Tp, rt)
                     errs[(rt, Tp)] = score(3, Sg, Cg)
                     print(f"[gdp-rt] info: [0,{n}) {'RT    ' if rt else 'legacy'} T={Tp:5d} vs fp32: state max/head "
@@ -190,7 +191,8 @@ def main():
             base = errs[(False, pad32(n))][0]
             worst = max(e[0] for e in errs.values())
             check(worst <= 1.1 * base + 1e-5,
-                  f"[0,{n}) padded state no worse than the {pad32(n)}-row state vs fp32 ({worst:.3e} vs {base:.3e})")
+                  f"[0,{n}) padded state no worse than the {pad32(n)}-row state vs fp32 ({worst:.3e} vs {base:.3e}; "
+                  f"worst at {max(errs, key=lambda k: errs[k][0])})")
 
         # 4. program cache: warm the RT path at T in {32, 64, 128}, then new n_valid / starts / slots
         for Tp in (32, 64, 128):
