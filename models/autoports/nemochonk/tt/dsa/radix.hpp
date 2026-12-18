@@ -34,6 +34,12 @@ struct Epoch {
     uint32_t next_column = 0;
 };
 
+#ifdef PHASE_TAGS
+}  // namespace dsa
+#include "tagged.hpp"
+namespace dsa {
+#endif
+
 template <bool vertical, bool split>
 inline void exchange(uint32_t id, uint32_t sem, uint32_t& epoch, uint32_t src, uint32_t dst) {
     const uint32_t offset = vertical ? id / SIDE : id % SIDE;
@@ -108,9 +114,9 @@ inline uint32_t lower_key(uint32_t bin) {
     return ((bin < 32 ? 479u : 1537u) + (bin & 31)) << 21;
 }
 #endif
-inline void clear_histogram(uint32_t buf) {
+inline void clear_histogram(uint32_t buf, uint32_t initial = 0) {
     for (uint32_t i = 0; i < 64; ++i) {
-        words(buf)[i] = 0;
+        words(buf)[i] = initial;
     }
 }
 
@@ -341,21 +347,34 @@ inline void refine(uint32_t id, uint32_t count, Epoch& epoch, uint32_t active, b
 #if (defined(DSA_OWNER_HEADS) || defined(ROW_PREFIX)) && defined(INDEX_TIMING)
         const auto hist_start = index_clock();
 #endif
+#ifdef PHASE_TAGS
+        tagged_histogram(id, buf, epoch);
+#else
         histogram(id, buf, epoch);
+#endif
 #if (defined(DSA_OWNER_HEADS) || defined(ROW_PREFIX)) && defined(INDEX_TIMING)
         const auto refine_start = index_clock();
         epoch.hist_time += refine_start - hist_start;
 #endif
         auto totals = words(buf + 768);
+#ifdef PHASE_TAGS
+        auto bucket_size = [&](uint32_t digit) { return totals[digit] & COUNT_MASK; };
+#else
+        auto bucket_size = [&](uint32_t digit) { return totals[digit]; };
+#endif
         uint32_t bin = 63;
-        while (bin > 0 && totals[bin] < take) {
-            take -= totals[bin];
+        while (bin > 0 && bucket_size(bin) < take) {
+            take -= bucket_size(bin);
             --bin;
         }
-        const bool done = shift == 0 || totals[bin] == take;
+        const bool done = shift == 0 || bucket_size(bin) == take;
         const auto bucket = bin & 31;
         const uint32_t next_shift = shift == 32 ? (bucket == 0 || bucket == 31 ? 26 : 15) : (shift > 6 ? shift - 6 : 0);
+#ifdef PHASE_TAGS
+        clear_histogram(buf, phase_bit(epoch.total));
+#else
         clear_histogram(buf);
+#endif
         uint32_t keep = 0;
         auto accept = [&](uint32_t i, uint32_t key, uint32_t digit) {
             const auto index = pairs[2 * i + 1];
@@ -444,7 +463,11 @@ inline uint32_t topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user, u
     auto hist = words(buf);
     auto pairs = words(buf + 24576);
     uint32_t active = 0;
+#ifdef PHASE_TAGS
+    clear_histogram(buf, phase_bit(0));
+#else
     clear_histogram(buf);
+#endif
 #ifdef DSA_BIN_RANGES
     static_assert(GROUPS == 4);
     const auto total = (count + 31) / 32;

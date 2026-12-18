@@ -308,6 +308,8 @@ def main():
             "dual_prefix",
             "dual_query",
             "dual_group",
+            "dual_tags",
+            "group_tags",
             "tp",
             "shared",
             "tp_shared",

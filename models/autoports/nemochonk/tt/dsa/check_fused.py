@@ -139,7 +139,7 @@ def run(mesh, args):
                         "us per core: projections + table, scores, local select, TP wait, global select, attention, total",
                         marks[:, :64, :7],
                     )
-                    if mode in ("dual_prefix", "dual_query", "dual_group"):
+                    if mode in ("dual_prefix", "dual_query", "dual_group", "dual_tags", "group_tags"):
                         show(
                             "us per core: histogram, filter, distribute, QK, logits and softmax, PV, reduce, score wait",
                             marks[:, :64, 7:15],
@@ -214,6 +214,8 @@ def main():
             "dual_prefix",
             "dual_query",
             "dual_group",
+            "dual_tags",
+            "group_tags",
             "tp",
             "shared",
             "tp_shared",
@@ -253,6 +255,8 @@ def main():
         "dual_prefix",
         "dual_query",
         "dual_group",
+        "dual_tags",
+        "group_tags",
         "tp",
         "tp_shared",
         "shared",

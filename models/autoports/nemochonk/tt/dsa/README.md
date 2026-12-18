@@ -1314,3 +1314,29 @@ received exactly one required notification. The Q, IQ, weight bytes
 and zero padding matched in all cases under randomized reader orders.
 Use `dual_prefix`, `dual_query` and `dual_group` to compare the existing
 path, early preparation and grouped query reads respectively.
+
+### In-band phase numbers for the B1 histograms
+
+Estimate 0.20 h. The C32768 local selector in 1797593454 took
+16.87 µs. Each radix digit uses three 8-way exchanges of 32 B per
+worker. The eight payloads need at least 8 cycles at 32 B/cycle.
+Three synchronization rounds currently add 24 individual atomic
+increments, 3 write barriers and 3 atomic barriers per digit, plus
+the receiver waits. Try carrying the phase in each aligned 32-bit
+counter. At capacities ≤131072 each count fits in 18 bits. Place
+one bit at 18 through 24 for the seven possible local passes. Each
+exact sum of eight shifts the tag three bits. The second sum produces
+at most bit 30. Consume a partial only when all eight words contain
+the required tag. Check every final word too. No reliance on packet
+arrival order or simultaneous arrival of different words. Clear
+mailboxes and rendezvous while projections run. Preserve the alternate
+vertical inbox and the separate prefix protocol. Target 3–6 µs/layer.
+
+Implementation and CPU verification took 0.04 h. The 64-thread C++
+host model poisoned the inboxes before each query and delivered
+each packet's words in a different order with preemption. Across 132
+cases and 5,296,013 scores, every selected position matched the
+original selector in order. The same IDs matched a stable CPU top-k,
+including the 131072-key limit, tiny scores, saturated
+digits and exact ties. Use `dual_tags` with direct input reads and
+`group_tags` with grouped reads. The established paths are unchanged.

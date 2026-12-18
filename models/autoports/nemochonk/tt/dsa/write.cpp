@@ -18,6 +18,10 @@ void kernel_main() {
 #endif
     Epoch epoch{};
     cb_reserve_back(RADIX, 1);
+#ifdef PHASE_TAGS
+    static_assert(batch == 1);
+    initialize_histograms(id, get_write_ptr(RADIX));
+#endif
 #ifdef TP_INDEX
     cb_reserve_back(TP_BUFFER, 1);
 #endif

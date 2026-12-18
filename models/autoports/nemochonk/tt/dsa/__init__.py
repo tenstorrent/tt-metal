@@ -99,8 +99,9 @@ def bind(
         index_mode = "dual" if table.shape[-1] * block_size <= 65536 else "window"
         if block_size % 32:
             index_mode = "base"
-    query_group = {"dual_query": 1, "dual_group": 8}.get(index_mode)
-    prefix = query_group is not None or index_mode == "dual_prefix"
+    tags = index_mode in ("dual_tags", "group_tags")
+    query_group = {"dual_query": 1, "dual_group": 8, "group_tags": 8}.get(index_mode)
+    prefix = tags or query_group is not None or index_mode == "dual_prefix"
     local_filter = prefix or index_mode == "dual_filter"
     if local_filter:
         assert batch == groups == 1 and block_size % 32 == 0
@@ -158,6 +159,9 @@ def bind(
         assert block_size % 32 == 0
         cache_options.append(("TILED_INDEX_CACHE", "1"))
     exchange = None
+    if tags:
+        assert table.shape[-1] * block_size <= 131072
+        cache_options.append(("PHASE_TAGS", "1"))
     if query_group is not None:
         cache_options.append(("QUERY_GROUP", str(query_group)))
     if prefix:
