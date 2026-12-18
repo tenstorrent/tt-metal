@@ -18,6 +18,42 @@ Part by part, b1 4K (scripts/roofline.py on the chain stamps): sliding layers 20
 ~490 GB/s incl. KV, tail 16 µs/layer after the stream), full layers 4.71 vs 4.08 (attention wait not hidden by the
 ring), program gaps 0.90 ms (sliding↔full binary changes 43–64 µs, same kind 1.1 µs), LM head 2.12 vs 2.09.
 
+### 2. Prefill (seconds; FPU util = tile-matmul FPU floor at HiFi2, 110 cores, 1350 MHz / wall)
+Commit b06e23eb21d, KV cache bf16 (`GEMMA4_KV_DTYPE=bf16`), pmm off, 4096-row chunks, wall time is the best of 2
+runs after a warm-up. Script: work/prefill/pparts.py; data: work/prefill/parts1.json; log:
+work/logs/prefill/parts1.log.
+
+| prompt | wall s | tok/s | FPU floor s | FPU util | host enqueue s |
+|---|---|---|---|---|---|
+| 128 | 0.093 | 1376 | 0.009 | 0.10 | 0.064 |
+| 4096 | 1.037 | 3950 | 0.309 | 0.30 | 0.169 |
+| 32768 | 10.42 | 3146 | 2.883 | 0.28 | 8.86 |
+| 512-token chunk at 32768 | 0.331 | 1547 | 0.053 | 0.16 | 0.032 |
+| 262144 | not measured at this commit (the device was held by the served eval); 201.7 s / util 0.24 with the bfp8 cache at an earlier build | | | | |
+
+Part by part. This is a separate pass with a device sync after every op, so each part includes its sync. The
+parts add up to more than the wall time: 0.157, 1.38, 11.6 and 0.423 s against the wall times above. Each cell is
+seconds (FPU util of that part):
+
+| part | 128 | 4096 | 32768 | 512@32768 |
+|---|---|---|---|---|
+| matmuls (q/k/v, o, gate/up, down) | 0.057 (0.16) | 0.575 (0.51) | 4.25 (0.55) | 0.100 (0.37) |
+| SDPA (sliding + full) | 0.008 | 0.184 (0.08) | 4.22 (0.13) | 0.210 (0.08) |
+| norms, RoPE, head reshapes, GELU-mul, residual, embed | 0.083 | 0.587 | 3.02 | 0.100 |
+| KV write (cast + paged fill) | 0.005 | 0.021 | 0.126 | 0.009 |
+| LM head + final norm (last row only) | 0.004 | 0.016 | 0.010 | 0.004 |
+
+Host: at 128 tokens, enqueue (0.064 s) is most of the 0.093 s wall, so short prompts are host bound. At 32768 the
+host enqueues 8.9 of 10.4 s. Some ops block, so the host cannot run ahead and the device waits on it between
+blocking points. Gaps against the floors:
+- At 512@32768 the full-attention SDPA re-reads the 67 MB K/V prefix per work unit: about 24 ms per full layer,
+  0.19 s of the 0.33 s. The fix is K/V chain forwarding (doc/PREFILL_SDPA_CHAINS.md), expected about −0.17 s.
+- Short prompts are bound by weight reads (24.7 ms floor) and host enqueue.
+- Long prompts are bound by SDPA (fp32 accumulation, which accuracy needs) and by unfused norm/eltwise ops.
+- These numbers are slower than the bfp8-KV ones (128: 69.6 ms, 4096: 0.95 s, 32768: 9.4 s, 512@32K: 259 ms).
+  Part of the difference is bf16 K/V doubling SDPA's K/V bytes. The 128-token difference (+23 ms) is not
+  explained by the KV dtype and was not investigated this round.
+
 ### 4. Accuracy against fp32 (device decode, teacher-forced; scoreable positions only)
 | test | KL mean | KL p95 | top-1 | bound (mean / p95 / top-1) |
 |---|---|---|---|---|
