@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from models.demos.blackhole.qwen36.tt.spec_mask import MASK_NEG
 from models.demos.blackhole.qwen36.tt.spec_penalties import (
     MAX_ADDED_TOKENS,
     PenaltyRow,
@@ -90,6 +91,10 @@ class TorchOps:
     @staticmethod
     def gt(a, b):
         return (a > b).to(a.dtype)
+
+    @staticmethod
+    def le(a, b):
+        return (a <= b).to(a.dtype)
 
     @staticmethod
     def where(c, a, b):
@@ -196,6 +201,27 @@ def test_the_reference_is_vllms_own_penalty_op():
     for r in range(3):
         got = reference_penalties(logits[r], prompts[r], histories[r], rep[r], freq[r], pres[r])
         assert torch.equal(got, want[r])
+
+
+@pytest.mark.parametrize("repetition", [1e-30, 1.0, 1e30], ids=["rep-1e-30", "rep-1", "rep-1e30"])
+def test_no_penalty_lifts_a_masked_token_over_an_allowed_one(repetition):
+    """A greedy row with an allowlist of token 10, a presence penalty and an extreme repetition penalty. Token 7 is in
+    the prompt and masked, token 10 is in the output. Scaling the finite MASK_NEG by 1e-30 would lift token 7 to
+    about -0.63, above token 10; scaling token 10 by 1e30 would drop it below the masked tokens. Every column must
+    answer token 10, and every masked token must stay below it."""
+    B, T = 1, 4
+    pen = _penalties(B, T)
+    pen.rebuild({0: (torch.tensor([7]), torch.tensor([10]))})
+    sp = step_penalties(_sampling(repetition_penalty=[repetition], presence_penalty=[1.0]), [True])
+    pen.stage(sp, [1] * T)
+    ids_out = torch.zeros(1, 1, 1, 32, dtype=torch.int64)
+    pen.bind(step=_step_buffer(torch.full((B, T), 10)), ids_out=ids_out)
+    x = torch.full((1, 1, T, V), MASK_NEG, dtype=torch.bfloat16)
+    x[..., 10] = -1.0
+    pen.apply_body(x)
+    assert ids_out[0, 0, 0, :T].tolist() == [10] * T
+    others = torch.cat([x[0, 0, :, :10], x[0, 0, :, 11:]], dim=-1).float()
+    assert bool((others < x[0, 0, :, 10:11].float()).all()), "a masked token rose above the allowed one"
 
 
 def test_a_bucket_scores_its_first_rows_only():

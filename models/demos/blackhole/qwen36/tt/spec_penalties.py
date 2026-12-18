@@ -23,6 +23,11 @@ buffer, applies the penalties in float32 to the verify's vocabulary shard of the
 
 A row with neutral penalties (repetition 1, frequency 0, presence 0) is unchanged bit for bit (x * 1 - 0 - 0).
 
+A token the verify's mask excluded (spec_mask, MASK_NEG) is set to EXCLUDED after the penalties: the penalties scale
+and shift a finite MASK_NEG like any logit, so a repetition penalty far from 1 could otherwise lift it above an allowed
+token, or push an allowed token below it. EXCLUDED is below every penalized allowed logit because the staged repetition
+penalty is clamped to [1 / REPETITION_BOUND, REPETITION_BOUND] (a clamp that changes no comparison between real logits).
+
 Who keeps the counts current:
 
   * a host-staged verify: the engine compares each penalty row with its own record (``PenaltyRow``: the prompt and
@@ -45,6 +50,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from models.demos.blackhole.qwen36.tt.spec_mask import MASK_NEG
 from models.demos.blackhole.qwen36.tt.spec_sample import _row_value
 from models.demos.blackhole.qwen36.tt.spec_step import VERIFY_TOKENS, draft_anchor
 
@@ -124,6 +130,12 @@ def reference_penalties(logits, prompt, history, repetition, frequency, presence
     x -= torch.tensor([float(frequency)], dtype=torch.float32).reshape(1, 1) * counts
     x -= torch.tensor([float(presence)], dtype=torch.float32).reshape(1, 1) * (counts > 0).to(torch.float32)
     return x.reshape(V)
+
+
+# A masked token's value after the penalties: exact in bfloat16 and float32, and below every allowed logit the
+# penalties can produce while the repetition penalty is within REPETITION_BOUND (|logit| * 2**100 plus count terms).
+EXCLUDED = -(2.0**127)
+REPETITION_BOUND = 2.0**100
 
 
 @dataclass
@@ -353,9 +365,11 @@ class VerifyPenalties:
         freq_term = ops.multiply(counts, freq)
         after_freq = ops.subtract(scaled, freq_term)
         pres_term = ops.multiply(present, pres)
-        penalized = ops.subtract(after_freq, pres_term)
+        unmasked = ops.subtract(after_freq, pres_term)
+        excluded = ops.le(xf, MASK_NEG / 2)
+        penalized = ops.where(excluded, EXCLUDED, unmasked)
         owned += [xf, present, in_prompt, either, seen, positive, scale, scale_seen, scaled, freq_term, after_freq]
-        owned += [pres_term, penalized]
+        owned += [pres_term, unmasked, excluded, penalized]
         ids = self.argmax(penalized)
         owned.append(ids)
         self._merge_ids(ids, owned)
@@ -432,7 +446,7 @@ class VerifyPenalties:
         def per_row(v):
             return torch.as_tensor(v, dtype=torch.float32).reshape(B)[user].reshape(1, 1, R, 1)
 
-        rep = penalties.repetition.to(torch.float32)
+        rep = penalties.repetition.to(torch.float32).clamp(1.0 / REPETITION_BOUND, REPETITION_BOUND)
         lanes = torch.zeros(1, 1, 1, 32)
         lanes[0, 0, 0, : len(greedy_lanes)] = torch.as_tensor(greedy_lanes, dtype=torch.float32)
         tracked = torch.zeros(B) if track is None else torch.as_tensor(track, dtype=torch.float32)
