@@ -23,9 +23,14 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 17:00 | Expert accuracy attribution on CPU | 0.12 | 0.03 | 2f89fc5949b tested 32 actual dispatched positions. Holding expert IDs fixed, inner weights were BF16-exact. Relative errors in the table below. |
 | 17:01 | Opt-in decoder and dynamic replay | 0.06 | 0.02 | c796e391aff adds dual-reader configuration to decoder with CB51 aliased onto CB1 after routing. Full-model validation is separate. |
 | 17:03 | Device precision | 0.22 | 0.14 | 92ba17f7f31 passed all 40 device tests on micro_fp32. Lower input and activation precision results below. |
-| 17:06 | Earlier scratch clear | 0.10 | active | Overlap zeroing with routing and delay scale tile expansion until gate/up streams. |
+| 17:06 | Earlier scratch clear | 0.10 | 0.33 | aa6341459e passed 30 cases. Median B1/B3/B16 time with 3 writer rows was 87.75/210.89/485.16 µs versus 88.26/222.82/500.52 µs without early clearing. |
 | 17:08 | Scaled cache and wiring | 0.16 | 0.10 | 045c652d02e and b6414b7c88b prepare and load 46 GiB across all 24 physical layers separately. Verified a saved expert per layer bitwise against FP32 reconstruction on all ranks. |
-| 17:14 | Wide scaled prefill | 0.40 | active | 83141bfadea tests scaled expert factors and 52fa920d47e adds either or both low terms. Compare all four ranks and all 579 distinct positions to decoder. |
+| 17:14 | Wide scaled prefill | 0.40 | 0.44 | 83141bfadea passed S. 52fa920d47e matched decoder on all four ranks for all 75 cases across S, X and XA. See details below. |
+| 17:27 | Share high and low inputs | 0.20 | active | c505c273449 broadcasts each expert input to all nine workers in its row. |
+| 17:30 | Long corpus and timing | 0.25 | active | cf298274388 generates 2048 normal prompt rows using reference layers 0–5 on the CPU. Visit 0 and 5 goldens include FP32 MoE inputs and outputs and the eight selected IDs. |
+| 17:31 | Reuse repeated weights | 0.25 | active | fde0a1e9238 shares gate/up along runs of adjacent rows with the same expert and retains down weights across the same run. |
+| 17:34 | Profile and separate readers | 0.25 | active | f60579606c5 adds stage timing. 2d4e1e59680 separates gate/up and down onto opposite NoCs. |
+| 17:39 | Distribute router selection | 0.18 | active | 9e3f2af4917 shares projected scores across 64 workers for short prompts. |
 
 ### Device results on 8f3296e606b
 
@@ -85,3 +90,16 @@ The table gives median worker time and relative TP-sum error over visits 0, 5, 1
 For grouped prefill, pass the factors tensor after the four original weight tensors. X takes a separate row-major BF16 input with the same padded [rows,2304] shape as the high input. With either low term enabled, use 16-token groups and exact accumulation. At 2048 rows, XA allocates 1240 KiB of CBs per worker. Reading the expert inputs from DRAM frees the L1 needed for the second FP32 accumulator.
 
 Averaged over all 48 short goldens, repeating the 579 positions when necessary, 16-token groups produce 15.77, 40.04 and 135.38 waves for 128, 512 and 2048 tokens. The XA DRAM floors, including repeated router matrices, gate/up and down blocks, repeated high and low inputs on nine workers and dense outputs, are 1.16, 3.20 and 11.26 ms. At 2048 tokens the input reads alone take 2.65 ms at 512 GB/s. S retains 32-token groups and a persistent input stripe. Its corresponding floors are 0.81, 1.58 and 4.60 ms.
+
+
+### Grouped prefill with separate factors
+
+The scaled probe at 52fa920d47e compared grouped prefill with 16-token decoder launches at each of visits 0, 5, 18, 23 and 47. For each of S, X and XA, all four rank outputs, selected IDs and FP32 route weights matched bitwise at lengths 17, 128, 512, 579 and 2048. The last length repeats the 579-token corpus. This initial test used four repeats with a timing helper that executes groups of eight, so its reported latencies are invalid. The warmup produced the numerical comparison. cf298274388 changed the timed run to eight repeats.
+
+| Mode | Changed ID sets vs FP32 over 2895 positions | Relative error on matching ID sets | Worst error including all sets |
+|---|---:|---:|---:|
+| S | 14 | 0.001756–0.002341 | 0.024393 |
+| X | 3 | 0.001467–0.001725 | 0.015253 |
+| XA | 3 | 0.000757–0.000917 | 0.015193 |
+
+The first 2048 distinct positions in the long teacher-forced corpus yielded 579 S assignment blocks and 1086 XA assignment blocks on average at visits 0 and 5. Counting one weight load for contiguous runs of one expert within an eight-slot wave gives 181.5 loads for S and 241 for XA. The traffic floor for S falls from 4.67 to 1.54 ms and for XA from 8.94 to 2.35 ms assuming the inputs are shared within each row for XA. At 128 tokens the same comparison gives 0.97 to 0.91 ms for S and 1.12 to 0.95 ms for XA. Separating the two DRAM readers and parallelizing the top-eight selection aim to shorten the 128-token case.
