@@ -463,20 +463,36 @@ def test_rm_output_tensor(device, case):
     assert p >= 0.999, (case, p)
 
 
-def test_rm_tt_untilize_defect(device):
+# (M, K, N, output dtype, output memory config: None interleaved DRAM / "l1" / "ws" L1 width-sharded): the cases tt-metal's
+# 1D program takes with untilize_out, incl. the ones automatmul converts (sharded output, block-float out) (NAT13)
+TT_RM_CASES = {"m32": (32, 1024, 2048, "bf16", None), "m256": (256, 1024, 2048, "bf16", None),
+               "m32_fp32": (32, 1024, 2048, "fp32", None), "m32_l1": (32, 1024, 2048, "bf16", "l1"),
+               "m32_ws": (32, 1024, 2048, "bf16", "ws"), "m32_bf8": (32, 1024, 2048, "bf8", None)}
+
+
+@pytest.mark.parametrize("case", list(TT_RM_CASES))
+def test_rm_tt_untilize_defect(device, case):
     """tt-metal's own untilize_out (its 1D config) on BH, for SUPPORT_MATRIX's tt defects table (printed, not gated)"""
-    M, K, N = 32, 1024, 2048
+    M, K, N, odt, mcs = TT_RM_CASES[case]
     torch.manual_seed(6)
     w_t = torch.randn(K, N) / math.sqrt(K)
     a_t = torch.randn(1, 1, M, K) * 0.5
     a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     w = ttnn.from_torch(w_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    g = device.compute_with_storage_grid_size()
+    mc = None
+    if mcs == "l1":
+        mc = ttnn.L1_MEMORY_CONFIG
+    elif mcs == "ws":
+        ncores = min(g.x * g.y, N // 32)
+        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(
+            ttnn.num_cores_to_corerangeset(ncores, g, True), (M, N // ncores), ttnn.ShardOrientation.ROW_MAJOR))
     try:
-        y = ttnn.matmul(a, w, program_config=_pc1d_untilize(device, M, N, K))
-        print(f"TT_UNTILIZE_PCC {pcc(ttnn.to_torch(y).float().reshape(1, 1, M, N), a_t.float() @ w_t.float()):.5f} "
+        y = ttnn.matmul(a, w, program_config=_pc1d_untilize(device, M, N, K), dtype=DT[odt], memory_config=mc)
+        print(f"TT_UNTILIZE_PCC {case} {pcc(ttnn.to_torch(y).float().reshape(1, 1, M, N), a_t.float() @ w_t.float()):.5f} "
               f"layout {y.layout}")
     except Exception as e:  # noqa: BLE001
-        print(f"TT_UNTILIZE_REFUSED {str(e).splitlines()[0][:160]}")
+        print(f"TT_UNTILIZE_REFUSED {case} {str(e).splitlines()[0][:160]}")
 
 
 # ---- NAT13: the dedicated-kernel ops (one-tile chains / HARDSWISH's pass / LGAMMA after the call) on controlled values
