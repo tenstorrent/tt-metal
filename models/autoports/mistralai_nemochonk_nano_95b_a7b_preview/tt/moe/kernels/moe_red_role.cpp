@@ -194,20 +194,21 @@ void kernel_main() {
     tr.mark(0x301);
     cb_reserve_back(cb_s, NS);
     cb_reserve_back(cb_sq, NS);
-    // full-sync DEST: tile i of the TP sources in 0..TP-1 -> s in 0, round(s^2) in 7 (one SFPU pass)
+    // full-sync DEST: tile i of the TP sources in 0..TP-1 -> s in 0, round(s^2) in 7 (one SFPU pass). s and sq are
+    // both fp32 CBs (sq has 1+6 mantissa bits: exact as the row-sum matmul's srcB), so the packer keeps one format
+    // and the unpack / SFPU inits are done once.
+    copy_init(cb_acc);
+    MATH(moe_sfpu::init());
+    pack_reconfig_data_format(cb_s);
     for (uint32_t i = 0; i < NS; ++i) {
         tile_regs_acquire();
-        copy_init(cb_acc);
         for (uint32_t q = 0; q < TP; ++q) {
             copy_tile(cb_acc, q * NS + i, q);
         }
-        MATH(moe_sfpu::init());
         MATH(moe_sfpu::sum_sq(0, TP, 7));
         tile_regs_commit();
         tile_regs_wait();
-        pack_reconfig_data_format(cb_s);
         pack_tile<true>(0, cb_s, i);
-        pack_reconfig_data_format(cb_sq);
         pack_tile<true>(7, cb_sq, i);
         tile_regs_release();
     }
@@ -258,21 +259,20 @@ void kernel_main() {
     cb_wait_front(cb_s, NS);
     cb_reserve_back(cb_rn, NS);
     pack_reconfig_data_format(cb_rn);
-    // 3 tiles per pass (full-sync DEST): s in 0..2, rs in 3, gamma in 4..6 -> rn in 0..2
+    // 3 tiles per pass (full-sync DEST): s in 0..2, rs in 3, gamma in 4..6 -> rn in 0..2 (s, rs, gamma: fp32 CBs
+    // of one tile shape, unpacked to DEST as fp32: one copy init serves all three)
+    copy_init(cb_s);
+    MATH(moe_sfpu::init());
     for (uint32_t rt = 0; rt < RT; ++rt) {
         for (uint32_t j0 = 0; j0 < S; j0 += 3) {
             tile_regs_acquire();
-            copy_init(cb_s);
             for (uint32_t q = 0; q < 3; ++q) {
                 copy_tile(cb_s, rt * S + j0 + q, q);
             }
-            copy_init(cb_rs);
             copy_tile(cb_rs, rt, 3);
-            copy_init(cb_gamma);
             for (uint32_t q = 0; q < 3; ++q) {
                 copy_tile(cb_gamma, j0 + q, 4 + q);
             }
-            MATH(moe_sfpu::init());
             MATH(moe_sfpu::norm3(0));
             tile_regs_commit();
             tile_regs_wait();

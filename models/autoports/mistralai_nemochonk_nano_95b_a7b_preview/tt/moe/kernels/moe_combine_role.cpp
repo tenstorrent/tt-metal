@@ -40,18 +40,19 @@ void kernel_main() {
     compute_kernel_hw_startup(cb_part, cb_part, cb_out);
     cb_wait_front(cb_part, NW * RT * CT);
     cb_reserve_back(cb_out, RT * CT);
-    // full-sync DEST (8 fp32 tiles): partials copied into 0..7 (0 = running sum), one SFPU sum pass per round
+    // full-sync DEST (8 fp32 tiles): partials copied into 0..7 (0 = running sum), one SFPU sum pass per round (unpack
+    // and SFPU inits once: only copies and the SFPU sum run in the loop)
+    copy_init(cb_part);
+    MATH(moe_sfpu::init());
     for (uint32_t i = 0; i < RT * CT; ++i) {  // i = rt * CT + j
         tile_regs_acquire();
         uint32_t w = 0;
         while (w < NW) {
             const uint32_t first = w == 0 ? 0 : 1;
             const uint32_t nw = NW - w < 8 - first ? NW - w : 8 - first;
-            copy_init(cb_part);
             for (uint32_t q = 0; q < nw; ++q) {
                 copy_tile(cb_part, (w + q) * RT * CT + i, first + q);
             }
-            MATH(moe_sfpu::init());
             MATH(moe_sfpu::sum(0, first + nw));
             w += nw;
         }

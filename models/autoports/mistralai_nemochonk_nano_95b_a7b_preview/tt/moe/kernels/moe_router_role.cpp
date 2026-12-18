@@ -214,12 +214,13 @@ void kernel_main() {
         route[15] = tk.cnt;
     }
     tr.mark(0x204);
-    // route record -> the lead combine core's routes landing slot t (it multicasts all B records once)
+    // route record -> slot t of the routes landing at the Dest: the lead combine core (it multicasts all B records
+    // once) or, at B = 1, the expert cores directly (one multicast over their bounding box)
     {
-        const uint32_t lx = a.next(), ly = a.next(), s_rlead = a.next();
-        noc_async_write(scr + 256, get_noc_addr(lx, ly, routes + t * ROUTE_BYTES), ROUTE_BYTES);
-        noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(lx, ly, ncf::resolve_sem(s_rlead)), 1);
+        ncf::Dest d;
+        d.load(a);
+        d.write(scr + 256, t * ROUTE_BYTES, ROUTE_BYTES);
+        d.signal();
         noc_async_atomic_barrier();
     }
     (void)ndest;

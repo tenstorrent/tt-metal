@@ -301,7 +301,7 @@ class MoEDecode:
         cb_gamma = prog.cb(f"{n}.gamma", [red], f32, S, tile=T)
         cb_j = prog.cb(f"{n}.j", [red], bf16, 1)
         cb_s = prog.cb(f"{n}.s", [red], f32, RT * S, tile=T)
-        cb_sq = prog.cb(f"{n}.sq", [red], bf16, RT * S, tile=T)
+        cb_sq = prog.cb(f"{n}.sq", [red], f32, RT * S, tile=T)  # 1+6-bit values: exact as fp32 srcB
         cb_rs = prog.cb(f"{n}.rs", [red], f32, RT, tile=T)
         cb_rn = prog.cb(f"{n}.rn", [red], bf16, RT * S, tile=T)
         cb_go = prog.cb(f"{n}.go", [red], u32, 1, page=128)
@@ -319,9 +319,13 @@ class MoEDecode:
         def r_brisc(chip, core):
             t, sub = divmod(self._tok(core), NSUB)
             rank = chip[1]
-            lx, ly = noc_xy(mesh, cc[0])
-            return [t, sub, pos_addr, rank * EPC, self.addr("cand"), rank, rx, ry, s_cand_red, s_cand, routes, 0,
-                    lx, ly, s_rlead]
+            if B == 1:  # the route straight to the experts (no relay hop)
+                d = bbox_dest(mesh, ex, routes, s_routes, core)
+            else:
+                lx, ly = noc_xy(mesh, cc[0])
+                d = Dest(0, lx, ly, lx, ly, routes, s_rlead, 1)
+            return [t, sub, pos_addr, rank * EPC, self.addr("cand"), rank, rx, ry, s_cand_red, s_cand, routes, 0] \
+                + d.words()
 
         prog.add_role(Role(
             f"{n}.router", f"{KDIR}/moe_router_role.cpp",
@@ -380,7 +384,7 @@ class MoEDecode:
             else:
                 dst, sem = cb_addr(cb_accout, ((owner * RT) * S + off) * tb32), s_accout
             lead = []
-            if k == 0:
+            if k == 0 and B > 1:
                 lead = [B, s_rlead, routes, B * ROUTE] + bbox_dest(mesh, ex, routes, s_routes, core).words()
             return ([B] + lead[1:] if lead else [0]) + [dst, S * tb32, rx, ry, sem]
 
