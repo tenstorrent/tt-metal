@@ -273,6 +273,68 @@ def mqa_role_cores(mesh):
     return cores[:32], cores[32]
 
 
+def mqa_placement(grid, B, taken, rows=()):
+    """(rects, ccl): the fused MQA role's cores in a program whose other roles take `taken` {(x, y)}.
+    rects: per user a list of <= MAXR rectangles (x0, y0, x1, y1), G cores each (tt/mqa/decode.py MQADecode rects=);
+    ccl: the role's CCL core, outside every group.
+    rows given (B <= 8, the checked path): the first 32 cores of those whole rows, G = 32 / B (line_rects), CCL = core
+    33. Otherwise the free cores: CCL nearest the grid centre (row grid.y // 2 first), then G = 64 / B, else 32 / B,
+    cores per user: 1 x G runs carved left to right from each row's free runs, leftovers in row-major order with at
+    most MAXR rectangles per group. RuntimeError if neither fits."""
+    from ..mqa import decode as MD
+
+    if rows:
+        cores = [(x, y) for y in rows for x in range(grid.x)]
+        if any(c in taken for c in cores[:33]):
+            raise RuntimeError(f"MQA rows {rows} overlap the program's other roles")
+        return MD.line_rects(B, cores, 32), cores[32]
+    free = [(x, y) for y in range(grid.y) for x in range(grid.x) if (x, y) not in taken]
+    if not free:
+        raise RuntimeError("no free core for the MQA role")
+    ccl = min(free, key=lambda p: (abs(p[1] - grid.y // 2), abs(p[0] - grid.x // 2), p[1], p[0]))
+    free.remove(ccl)
+    for total in (64, 32):
+        G = total // B
+        if G < 1 or G * B != total or total > len(free):
+            continue
+        groups, left = [], []
+        for y in range(grid.y):  # maximal runs of consecutive free x in each row
+            xs = [x for x, yy in free if yy == y]
+            runs, cur = [], []
+            for x in xs:
+                if cur and x != cur[-1] + 1:
+                    runs.append(cur)
+                    cur = []
+                cur.append(x)
+            if cur:
+                runs.append(cur)
+            for run in runs:
+                k = len(run) // G
+                groups += [[(run[i * G], y, run[i * G + G - 1], y)] for i in range(k)]
+                left += [(x, y) for x in run[k * G:]]
+        need = B - len(groups)
+        if need > 0:
+            more = MD.line_rects(need, left, need * G) if len(left) >= need * G else None
+            if more is None or any(len(r) > MD.MAXR for r in more):
+                continue
+            groups += more
+        return groups[:B], ccl
+    raise RuntimeError(f"fused MQA does not place at B={B}: {len(free)} free cores")
+
+
+def mqa_row_runs(rects):
+    """The MQA role's cores as maximal same-row runs (x0, y, x1, y): one multicast each (relay idx / qkv)."""
+    cores = sorted({(x, y) for rl in rects for x0, y0, x1, y1 in rl for y in range(y0, y1 + 1)
+                    for x in range(x0, x1 + 1)}, key=lambda p: (p[1], p[0]))
+    out = []
+    for x, y in cores:
+        if out and out[-1][1] == y and out[-1][2] == x - 1:
+            out[-1] = (out[-1][0], y, x, y)
+        else:
+            out.append((x, y, x, y))
+    return out
+
+
 def _rect_dests(mesh, rects, addr, sem):
     """One multicast Dest per logical rectangle (x0, y0, x1, y1)."""
     out = []
@@ -294,7 +356,8 @@ class MqaMixerFused:
 
     def __init__(self, mesh, state: ResidualState, landings, cache, w, io, *, max_ctx, gamma, read_logits, placement,
                  ccl_core, relay_core, parity=0, head="first", block_tiles=8, ring_blocks=16, weight_tensor=None,
-                 cache_name=None, ring_tensor=None, trace=True):
+                 cache_name=None, ring_tensor=None, trace=True, mqa=None):
+        """mqa: (rects, ccl) of the MQA role (mqa_placement; decode_layout's "mqa"); None = rows MQA_ROWS."""
         from ..mqa import decode as MD
         from .resident import grid_cores
         from .streamer import EPI_RNE16
@@ -320,13 +383,13 @@ class MqaMixerFused:
                       retention_logits=list(head[1]), parity=parity, head_write=True, tail_write=False)
             hub.zcount = list(head[2]) if head[2] is not None else [0] * H
         self.hub = hub
-        mcores, mccl = mqa_role_cores(mesh)
-        mq = [ttnn.CoreCoord(x, y) for x, y in mcores]
         taken = {(c.x, c.y) for c in scores + list(p.cores) + [relay_core, ccl_core]}
-        assert not taken & (set(mcores) | {mccl}), "MQA role rows overlap the streamers / hub / relay / CCL"
-        rects_u = MD.line_rects(B, mcores, 32)
-        rows = sorted({y for x, y in mcores})
-        row_rects = [(min(x for x, y in mcores if y == r), r, max(x for x, y in mcores if y == r), r) for r in rows]
+        rects_u, mccl = mqa if mqa is not None else mqa_placement(mesh.compute_with_storage_grid_size(), B, taken,
+                                                                     rows=MQA_ROWS)
+        row_rects = mqa_row_runs(rects_u)
+        mcores = [(x, y) for x0, y, x1, _ in row_rects for x in range(x0, x1 + 1)]
+        mq = [ttnn.CoreCoord(x, y) for x, y in mcores]
+        assert not taken & (set(mcores) | {tuple(mccl)}), "MQA role cores overlap the streamers / hub / relay / CCL"
 
         act, a_act, L_act = landings.cb(prog, "act", D // 32, scores)
         o_in, a_o, L_o = landings.cb(prog, "mqa_o", 32, scores, cb_name="o_in")

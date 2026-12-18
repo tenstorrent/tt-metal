@@ -23,7 +23,7 @@ from .fused.gdp_block import GdpMixer, gdp_placement
 from .fused.hub import HubPlan, ResidualState, rows_for
 from .fused.lm_head import LMHead
 from .fused.moe_ffn import MoEFFN, MoEWeights, moe_bank_cores, moe_layout
-from .fused.mqa_block import MQA_ROWS, MqaMixer, MqaMixerFused, mqa_const
+from .fused.mqa_block import MQA_ROWS, MqaMixer, MqaMixerFused, mqa_const, mqa_placement
 from .fused.program import FusedProgram
 from .fused.resident import Landings
 from .fused.streamer import dram_bank_cores
@@ -41,13 +41,24 @@ def _rects(grid, n):
                 yield [(x, y) for y in range(y0, y0 + h) for x in range(x0, x0 + w)]
 
 
-def decode_layout(mesh, B, *, upc, per_bank=4, moe_per_bank=3, hubs=None, mqa_rows=()):
+def decode_layout(mesh, B, *, upc, per_bank=4, moe_per_bank=3, hubs=None, mqa=False, _rows=None):
     """Hub cores and every program's layout: {"hub", "stream" (dense/GDP/LM head streamers), "ccl", "relay",
-    "gdp_map", "moe"}. mqa_rows: core rows the MQA role takes (fused MQA mixer): hub, CCL and relay avoid them."""
+    "gdp_map", "moe", "mqa"}. mqa: also place the fused MQA role ("mqa": (rects per user, CCL core), mqa_placement)
+    on the cores its program leaves free (streamers, hub, CCL, relay). B <= 8: whole rows MQA_ROWS, which hub, CCL,
+    relay and GDP avoid (the checked layout, "mqa_rows": True), if they place; else free cores (64 / B per user,
+    else 32 / B; "mqa_rows": False), GDP unrestricted (another program)."""
+    if mqa and _rows is None and B <= 8:
+        try:
+            return decode_layout(mesh, B, upc=upc, per_bank=per_bank, moe_per_bank=moe_per_bank, hubs=hubs, mqa=True,
+                                 _rows=MQA_ROWS)
+        except RuntimeError:
+            pass
     grid = mesh.compute_with_storage_grid_size()
     H = hubs or (3 if B <= 8 else 12)
     stream = dram_bank_cores(mesh, per_bank)
-    st_taken = {(c.x, c.y) for _, c in stream} | {(x, y) for y in mqa_rows for x in range(grid.x)}
+    rows = tuple(_rows or ())
+    st_cores = {(c.x, c.y) for _, c in stream}
+    st_taken = st_cores | {(x, y) for y in rows for x in range(grid.x)}
     moe_taken = {(c.x, c.y) for _, c in sum(moe_bank_cores(mesh, moe_per_bank), [])}
     cc = lambda p: ttnn.CoreCoord(*p)  # noqa: E731
     for run in _rects(grid, H):
@@ -64,7 +75,14 @@ def decode_layout(mesh, B, *, upc, per_bank=4, moe_per_bank=3, hubs=None, mqa_ro
             continue
         if len(moe["combine"]) < 8:
             continue
-        return dict(hub=hub, stream=stream, ccl=cc(ccl), relay=cc(relay), gdp_map=gmap, moe=moe)
+        mq = None
+        if mqa:
+            try:
+                mq = mqa_placement(grid, B, st_cores | set(run) | {ccl, relay}, rows=rows)
+            except RuntimeError:
+                continue
+        return dict(hub=hub, stream=stream, ccl=cc(ccl), relay=cc(relay), gdp_map=gmap, moe=moe, mqa=mq,
+                    mqa_rows=bool(rows))
     raise RuntimeError(f"no decode layout for B={B}")
 
 
@@ -94,18 +112,25 @@ class DecodeStep:
         forced = mqa or os.environ.get("NEMO_DECODE_MQA")
         if forced:
             self.mqa, why = forced, "forced"
-        else:
+        else:  # fused only on the checked placement (whole rows MQA_ROWS); the free-core placement (B=8, 16) is
+            # opt-in (NEMO_DECODE_MQA=fused) until test_mqa_decode on its rects and a decode step pass
             try:
-                decode_layout(mesh, batch, upc=upc or (1 if batch <= 8 else 2), mqa_rows=MQA_ROWS)
-                self.mqa, why = "fused", f"places at B={batch}"
+                rows_ok = decode_layout(mesh, batch, upc=upc or (1 if batch <= 8 else 2), mqa=True)["mqa_rows"]
             except RuntimeError:
-                self.mqa, why = "interim", f"fused MQA rows {MQA_ROWS} do not place at B={batch}"
+                rows_ok = None
+            if rows_ok:
+                self.mqa, why = "fused", f"rows {MQA_ROWS} place at B={batch}"
+            elif rows_ok is None:
+                self.mqa, why = "interim", f"fused MQA does not place at B={batch}"
+            else:
+                self.mqa, why = "interim", (f"fused MQA rows {MQA_ROWS} do not place at B={batch}; free-core "
+                                            "placement not yet validated (NEMO_DECODE_MQA=fused forces)")
         self.mqa_choice = f"{self.mqa} ({why})"
         print(f"[decode] decode MQA: {self.mqa_choice}", flush=True)
         self.prefetch = int(os.environ.get("NEMO_DECODE_PREFETCH", "0")) if prefetch is None else prefetch
         self.record_routes = bool(os.environ.get("NEMO_ROUTES_DUMP"))
         self.routes = []  # per recorded call: int array [MoE layers, B, 10] of expert ids
-        self.lay = decode_layout(mesh, batch, upc=self.upc, mqa_rows=MQA_ROWS if self.mqa == "fused" else ())
+        self.lay = decode_layout(mesh, batch, upc=self.upc, mqa=self.mqa == "fused")
         self.state = ResidualState(HubPlan(mesh, batch, self.lay["hub"]))
         self.land = Landings(mesh, batch)
         self._built_for = None
@@ -175,7 +200,8 @@ class DecodeStep:
                                      gamma=ckpt.vec(mp + "attention_norm.weight"),
                                      read_logits=ckpt.vec(mp + "attention_connection.reader.read_logit").tolist(),
                                      placement=lay["stream"], ccl_core=lay["ccl"], relay_core=lay["relay"],
-                                     parity=parity, head=head, cache_name=f"b{b.idx}_mqaf", trace=False)
+                                     parity=parity, head=head, cache_name=f"b{b.idx}_mqaf", trace=False,
+                                     mqa=lay["mqa"])
             else:
                 from .mqa import golden as mg
 
