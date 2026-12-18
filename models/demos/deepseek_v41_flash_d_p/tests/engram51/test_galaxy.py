@@ -98,6 +98,17 @@ def test_galaxy(mesh_device, monkeypatch):
         from .probe import instrument
 
         instrument(mesh, monkeypatch)
+    if os.getenv("ENGRAM51_STALLS"):
+        from .stalls import MODES, configure
+
+        assert os.getenv("ENGRAM51_PROBE") and os.getenv("ENGRAM51_TRACE")
+        modes = os.environ["ENGRAM51_STALLS"]
+        for mode in MODES if modes == "forward" else MODES[::-1] if modes == "reverse" else modes.split(","):
+            with monkeypatch.context() as patch:
+                configure(mode, patch)
+                emit("mode", mode=mode)
+                exercise(mesh, h, tables, load, "direct_flow", mode)
+        return
     if os.getenv("ENGRAM51_SENDERS"):
         from .probe import instrument_senders
 
@@ -116,7 +127,7 @@ def test_galaxy(mesh_device, monkeypatch):
         exercise(mesh, h, tables, load, method)
 
 
-def exercise(mesh, h, tables, load, method):
+def exercise(mesh, h, tables, load, method, diagnostic=None):
     lookup = ed.EngramLookup(
         mesh,
         h,
@@ -134,6 +145,11 @@ def exercise(mesh, h, tables, load, method):
         tokens = ed.engine_ids(mesh, data["ids"], start, N)
         tail = ed.new_tail(mesh, data["tail"] if name == "resume" else None)
         inputs.append((tokens, hist, start, valid, tail))
+
+    if diagnostic:
+        from .stalls import diagnose
+
+        return diagnose(mesh, lookup, inputs[0], load, diagnostic, collect, read_shards, emit)
 
     def weight(i):
         return ttnn.from_torch(
