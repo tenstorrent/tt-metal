@@ -1173,6 +1173,46 @@ void kernel_main() {
                            STAGE_BYTES);
         }
         noc_async_read_barrier();
+#if SPLIT
+        // Read a row once, placing both faces at the same time. All eight output
+        // tiles are already resident here, so keep the row address in a register.
+        for (uint32_t i = 0; i < 32; ++i) {
+            const uint32_t rb = rows + i * STAGE_BYTES + (i < live ? delta[i] : 0);
+            const uint32_t er = (i / 16) * 32 + i % 16;
+            const uint32_t dr = (i / 16) * 512 + (i % 16) * 16 + 64;
+            if (i < live) {
+                const auto exp = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(rb);
+                const auto data = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rb + 16);
+#pragma GCC unroll 8
+                for (uint32_t k = 0; k < 8; ++k) {
+                    const uint32_t tb = tiles + k * 1088;
+                    auto dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tb + dr);
+                    auto ex = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(tb + er);
+                    const uint32_t scales = exp[k];
+                    ex[0] = scales & 255;
+                    ex[16] = scales >> 8;
+                    for (uint32_t j = 0; j < 4; ++j) {
+                        dst[j] = data[k * 8 + j];
+                        dst[64 + j] = data[k * 8 + j + 4];
+                    }
+                }
+            } else {
+                for (uint32_t k = 0; k < 8; ++k) {
+                    const uint32_t tb = tiles + k * 1088;
+                    auto dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tb + dr);
+                    auto ex = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(tb + er);
+                    ex[0] = 0;
+                    ex[16] = 0;
+                    for (uint32_t j = 0; j < 4; ++j) {
+                        dst[j] = 0;
+                        dst[64+j] = 0;
+                    }
+                }
+            }
+        }
+        for (uint32_t k = 0; k < 8; ++k) {
+            const uint32_t tb = tiles + k * 1088;
+#else
         for (uint32_t k = 0; k < 8; ++k) {
             const uint32_t tb = tiles + k * 1088;
             volatile tt_l1_ptr uint8_t* ex = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(tb);
@@ -1200,6 +1240,7 @@ void kernel_main() {
                     }
                 }
             }
+#endif
             const uint32_t page = tr * TCOLS + slot * 8 + k;
             noc_async_write(tb, l ? O1.get_noc_addr(page) : O0.get_noc_addr(page), 1088);
         }
