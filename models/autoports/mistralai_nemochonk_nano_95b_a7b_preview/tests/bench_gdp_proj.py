@@ -29,10 +29,10 @@ def cfg(fid):
                                            packer_l1_acc=True)
 
 
-def pc2d(gx, gy, T, n_tiles, in0_block_w=4, sub_h=None, sub_w=None, obh=None, obw=None):
+def pc2d(gx, gy, T, n_tiles, in0_block_w=4, sub_h=None, sub_w=None, obh=None, obw=None, pm=None):
     """2D multicast: M split over gy rows, N over gx columns; out_block_h / _w (obh, obw) block each core's output."""
     m_tiles = T // 32
-    pm = (m_tiles + gy - 1) // gy
+    pm = pm or (m_tiles + gy - 1) // gy
     pn = (n_tiles + gx - 1) // gx
     bh, bw_ = obh or pm, obw or pn
     sw = sub_w or max(d for d in range(1, 5) if bw_ % d == 0)  # fp32 DST: subblock h * w <= 4
@@ -41,6 +41,50 @@ def pc2d(gx, gy, T, n_tiles, in0_block_w=4, sub_h=None, sub_w=None, obh=None, ob
     return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
         compute_with_storage_grid_size=(gx, gy), in0_block_w=in0_block_w, out_subblock_h=sh, out_subblock_w=sw,
         per_core_M=pm, per_core_N=pn, transpose_mcast=False, fused_activation=None, **kw)
+
+
+RESERVED = {  # T: [(per_core_M, in0_block_w, out_block_h, out_block_w)]
+    2048: [(7, 8, None, None), (7, 8, 7, 7), (7, 4, None, None), (8, 8, 4, None), (8, 8, 8, 7)],
+    4096: [(13, 8, None, 7), (13, 4, None, 7), (14, 8, 7, None), (14, 8, 7, 7), (14, 8, 2, None), (16, 8, 4, None),
+           (16, 8, 8, None), (16, 8, 8, 7)],
+    8192: [(26, 8, 2, None), (26, 8, 13, 7), (26, 8, 13, None), (28, 8, 4, None), (28, 8, 7, None), (28, 8, 7, 7),
+           (28, 8, 14, 7)],
+}
+
+
+def reserved(mesh, Ts):
+    """BENCH_RESERVED=1: 11x10 2D configs (unpadded N) with the top 320 KB of every core's L1 occupied (doc/DESIGN.md
+    L1 contract), HiFi3; a config whose CBs do not fit fails here as it would in serving."""
+    from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.gdp.chunked import reserve_decode_l1
+    res = reserve_decode_l1(mesh)  # noqa: F841
+    rep = ttnn.ReplicateTensorToMesh(mesh)
+    torch.manual_seed(0)
+    w = (torch.randn(K, N) * K ** -0.5).bfloat16()
+    wt = ttnn.from_torch(w, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)
+    fid = ttnn.MathFidelity.HiFi3
+    for T in Ts:
+        x = torch.randn(T, K).bfloat16()
+        ref = x.double() @ w.double()
+        xt = ttnn.from_torch(x.view(1, 1, T, K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                             mesh_mapper=rep)
+        flops = 2 * T * K * N
+        out, t = timeit(mesh, lambda: ttnn.linear(xt, wt, dtype=ttnn.bfloat16, compute_kernel_config=cfg(fid)))
+        ttnn.deallocate(out)
+        print(f"[proj] reserved T={T} auto {t:6.3f} ms", flush=True)
+        for pm, bw, obh, obw in RESERVED.get(T, []):
+            try:
+                pc = pc2d(11, 10, T, N // 32, bw, obh=obh, obw=obw, pm=pm)
+                out, t = timeit(mesh, lambda: ttnn.linear(xt, wt, dtype=ttnn.bfloat16,
+                                                          compute_kernel_config=cfg(fid), program_config=pc))
+                y = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).double().view(T, N)
+                err = ((y - ref).norm() / ref.norm()).item()
+                print(f"[proj] reserved T={T} pm {pm} bw {bw} obh {obh} obw {obw}: {t:6.3f} ms "
+                      f"({flops / t / 1e9:6.1f} TFLOP/s) relerr {err:.3e}", flush=True)
+                ttnn.deallocate(out)
+            except Exception as e:  # noqa: BLE001
+                print(f"[proj] reserved T={T} pm {pm} bw {bw} obh {obh} obw {obw}: {str(e).splitlines()[0][:120]}",
+                      flush=True)
+        ttnn.deallocate(xt)
 
 
 def blocked(mesh, Ts):
@@ -86,9 +130,9 @@ def main():
     rep = ttnn.ReplicateTensorToMesh(mesh)
     g = mesh.compute_with_storage_grid_size()
     print(f"[proj] grid {g.x}x{g.y}", flush=True)
-    if os.environ.get("BENCH_BLOCKED"):
+    if os.environ.get("BENCH_BLOCKED") or os.environ.get("BENCH_RESERVED"):
         try:
-            blocked(mesh, Ts)
+            (reserved if os.environ.get("BENCH_RESERVED") else blocked)(mesh, Ts)
         finally:
             ttnn.close_mesh_device(mesh)
         return
