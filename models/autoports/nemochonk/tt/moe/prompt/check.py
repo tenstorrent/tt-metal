@@ -292,6 +292,7 @@ def main():
     p.add_argument("--side-shortcut", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.side_shortcut)])
     p.add_argument("--block", type=int, nargs="+", choices=range(16), default=[Pipeline.block])
     p.add_argument("--reader-mode", type=int, nargs="+", choices=range(8), default=[Pipeline.reader_mode])
+    p.add_argument("--reader-store", type=int, nargs="+", choices=range(4), default=[0])
     p.add_argument("--row-gather", type=int, nargs="+", choices=range(5), default=[0])
     p.add_argument("--slot-reuse", type=int, nargs="+", choices=(0, 128, 256), default=[0])
     p.add_argument("--subpanels", type=int, nargs="+", choices=(0, 1), default=[0])
@@ -442,6 +443,7 @@ def main():
                     move_readers,
                     fast_dual,
                     phases,
+                    reader_store,
                     row_gather,
                     slot_reuse,
                     subpanels,
@@ -483,11 +485,14 @@ def main():
                     a.move_readers,
                     a.fast_dual,
                     a.phases,
+                    a.reader_store,
                     a.row_gather,
                     a.slot_reuse,
                     a.subpanels,
                     a.fused_mix,
                 ):
+                    Prompt.reader_store = reader_store
+                    print("reader store", reader_store, flush=True)
                     Prompt.row_gather = row_gather
                     print("row gather", row_gather, flush=True)
                     Prompt.slot_reuse = slot_reuse

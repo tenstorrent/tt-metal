@@ -55,6 +55,9 @@ uint64_t remote(uint32_t xy, uint32_t offset) { return get_noc_addr(xy >> 16, xy
 
 #include "partition_probe.hpp"
 #include "assignment.hpp"
+#ifdef NEMO_READER_STORE
+#include "reader_store.hpp"
+#endif
 #if NEMO_ROW_GATHER == 4
 #include "local_column.hpp"
 #endif
@@ -173,6 +176,9 @@ void kernel_main() {
     const uint32_t stream = lane;
 #endif
     const uint32_t groups = assignment::size(stream, records[0]);
+#ifdef NEMO_READER_STORE
+    noc_semaphore_set(reader_store::signal(), 0);
+#endif
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 1);
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, groups);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, groups);
@@ -634,6 +640,20 @@ void kernel_main() {
             cb_pop_front(16, 4);
         } else {
             const auto g = t - lag;
+#ifdef NEMO_READER_STORE
+            // W2 input g no longer depends on CB17. Allow one pending
+            // output, then release only groups whose stores have drained.
+            static_assert(lag == 0);
+            if (g) {
+                noc_semaphore_wait_min(reader_store::signal(), g);
+                ready(assignment::index(stream, g));
+            }
+            if (g + 1 == groups) {
+                noc_semaphore_wait_min(reader_store::signal(), groups);
+                ready(assignment::index(stream, groups));
+            }
+            stalls.charge(4);
+#else
             cb_wait_front(17, 3);
             stalls.charge(4);
             auto entry = record(g);
@@ -653,6 +673,7 @@ void kernel_main() {
             if (!pending_store || g + 1 == groups) {
                 retire(g);
             }
+#endif
         }
         stalls.charge(5);
     }

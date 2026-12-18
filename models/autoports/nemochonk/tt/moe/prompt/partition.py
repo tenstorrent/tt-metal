@@ -282,6 +282,12 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             if configure_vc:
                 channel = expert_channel(vc_mode, previous, c, bank, lane, k)
                 rd[c.x][c.y] = [*rd[c.x][c.y], channel]
+            if full and full.reader_store and k == 32:
+                assert full.reader_store in (1, 2, 3) and large and layer.dual
+                assert full.stream_tail and full.row_gather != 4 and not full.feed
+                assert Pipeline.packed(m) and not (Pipeline.stages or Pipeline.defer_scatter)
+                assert len(rd[c.x][c.y]) == 16 + int(configure_vc)
+                rd[c.x][c.y] = [*rd[c.x][c.y], out.buffer_address()]
             dest = endpoints[lane::lanes] if lane < lanes else [0] * 8
             if k == 32 and 2 <= Pipeline.latent_push <= 4:
                 # This is also W2's source list. Preserve its bank order
@@ -358,6 +364,13 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 kernels[-2].defines = [*kernels[-2].defines, ("NEMO_EXPERT_VC", "1")]
             if layer.dual:
                 kernels[-2].defines = [*kernels[-2].defines, ("NEMO_DUAL_EXPERT", "1")]
+            if full and full.reader_store and k == 32:
+                for op in kernels[-2:]:
+                    op.defines = [
+                        *op.defines,
+                        ("NEMO_READER_STORE", str(full.reader_store)),
+                        ("NEMO_STORE_ADDRESS", str(16 + int(configure_vc))),
+                    ]
             if full and full.gate_readers and k == 24:
                 assert full.gate_readers in (1, 2) and full.gate_panels and full.stream_plan
                 assert full.projection_ahead == 4 and not Pipeline.assemble_up

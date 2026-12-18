@@ -11,6 +11,9 @@
 #include "sum_panels.hpp"
 #endif
 #include "assignment.hpp"
+#ifdef NEMO_READER_STORE
+#include "reader_store.hpp"
+#endif
 #if NEMO_ROW_GATHER == 4
 #include "local_column.hpp"
 #endif
@@ -77,6 +80,17 @@ void kernel_main() {
     uint32_t last[2] = {512, 512};
 #endif
     static_assert(!MOE_READ_MODE && !MOE_COLUMN_READS && !MOE_PAIRS && MOE_GROUP == 32);
+#ifdef NEMO_READER_STORE
+    auto store_group = [&](uint32_t g) {
+        const auto index = assignment::index(first, g);
+#ifdef NEMO_SLOT_REUSE
+        const auto entry = records + order[index];
+#else
+        const auto entry = records + (index + 1) * stride;
+#endif
+        reader_store::store(entry, bank, g);
+    };
+#endif
     events::Stalls waits;
     waits.start();
     for (uint32_t i = 0; i < groups; ++i) {
@@ -108,11 +122,28 @@ void kernel_main() {
 #if NEMO_ROW_GATHER == 4
         local_column::fill(records, lane, i, groups);
 #endif
+#if NEMO_READER_STORE == 1 || NEMO_READER_STORE == 2
+        // All weights through i-1 are already published. Drain a prior
+        // result while both incoming planes are still in flight.
+        if (i >= reader_store::lag) {
+            store_group(i - reader_store::lag);
+        }
+#endif
         noc_async_read_barrier();
         cb_push_back(1, 128);
         cb_push_back(2, 96);
+#if NEMO_READER_STORE == 3
+        if (i) {
+            store_group(i - 1);
+        }
+#endif
         waits.charge(2);
     }
+#ifdef NEMO_READER_STORE
+    for (uint32_t i = groups > reader_store::lag ? groups - reader_store::lag : 0; i < groups; ++i) {
+        store_group(i);
+    }
+#endif
 #else
     // CB1 has two 96-tile groups. Publish each K stripe as soon as
     // it is complete so the unpacker can release space incrementally.

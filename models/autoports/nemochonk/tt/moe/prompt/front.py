@@ -54,6 +54,7 @@ class Prompt:
     subpanels = False
     slot_reuse = 0
     row_gather = 0
+    reader_store = 0
     half_sum = None  # choose the panel length from the physical prompt bucket
     stream_tail = True
     stream_plan = True
@@ -92,6 +93,7 @@ class Prompt:
             if self.half_sum:
                 self.window = 64
         self.slot_reuse = self.slot_reuse if rows == 4096 else 0
+        self.reader_store = self.reader_store if rows == 4096 else 0
         self.subpanels = bool(self.subpanels and rows > 2048)
         self.panels = rows > 256 or self.partitioned
         self.prefetch = self.projection_ahead == 1 and self.partitioned
