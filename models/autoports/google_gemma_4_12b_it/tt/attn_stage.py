@@ -342,6 +342,7 @@ class AttnStage:
                 kernel_source=src("attn_compute.cpp"),
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=crs,
+                opt_level=ttnn.KernelBuildOptLevel.Os,  # kernel config buffer is ~69 KB per core
                 compile_time_args=ct,
                 runtime_args=args,
                 config=ttnn.ComputeConfigDescriptor(
