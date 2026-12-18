@@ -104,7 +104,7 @@ class Gemma4Prefill:
         sdpa_fidelity = sdpa_fidelity or fid[os.environ.get("GEMMA4_PREFILL_SDPA_FID", "hifi2")]
         self.mm_fidelity = mm_fidelity
         if sdpa_fp32_acc is None:
-            sdpa_fp32_acc = os.environ.get("GEMMA4_PREFILL_SDPA_ACC", "1") == "1"
+            sdpa_fp32_acc = os.environ.get("GEMMA4_PREFILL_SDPA_ACC", "0") == "1"
         if gelu_approx is None:
             gelu_approx = os.environ.get("GEMMA4_PREFILL_GELU_APPROX", "0") == "1"
         self.gelu_approx = gelu_approx
@@ -141,7 +141,9 @@ class Gemma4Prefill:
         self.grid = dev.compute_with_storage_grid_size()
         self.q_chunk = int(os.environ.get("GEMMA4_PREFILL_QCHUNK", "128"))
         self.k_chunk = int(os.environ.get("GEMMA4_PREFILL_KCHUNK", "128"))
-        assert ALIGN % self.q_chunk == 0 and ALIGN % self.k_chunk == 0
+        # segment start alignment: SDPA needs chunk_start % q_chunk == chunk_start % k_chunk == 0
+        self.align = max(ALIGN, self.q_chunk, self.k_chunk)
+        assert self.align % self.q_chunk == 0 and self.align % self.k_chunk == 0
         self.sdpa_prog = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=self.grid,
             q_chunk_size=self.q_chunk,
@@ -228,7 +230,7 @@ class Gemma4Prefill:
             s, e = int(s), int(e)
             if e <= s:
                 continue
-            todo.append([r, s - s % ALIGN, s, e])
+            todo.append([r, s - s % self.align, s, e])
         passes = []
         while todo:
             cur, used = [], 0
@@ -236,22 +238,22 @@ class Gemma4Prefill:
             for item in todo:
                 r, c0, s, e = item
                 room = self.chunk - used
-                if room < ALIGN:
+                if room < self.align:
                     nxt.append(item)
                     continue
                 n = e - c0
-                P = _bucket(n, self.chunk)
+                P = -(-_bucket(n, self.chunk) // self.align) * self.align
                 if P > room:
                     if not cur:
                         P = room
                     elif n > room:  # take a full-room piece of a long row
-                        P = room - room % ALIGN
+                        P = room - room % self.align
                     else:
                         nxt.append(item)
                         continue
                 take = min(n, P)
                 if take < n:
-                    take = P  # a non-final piece is a whole number of ALIGN rows
+                    take = P  # a non-final piece is a whole number of self.align rows
                 seg = Segment(row=r, c0=c0, P=P, start=s, end=c0 + take, off=used, last=(c0 + take == e))
                 cur.append(seg)
                 used += P
@@ -417,7 +419,7 @@ class Gemma4Prefill:
         if multi:
             for a in outs:
                 ttnn.deallocate(a)
-        self._t("sdpa")
+        self._t("sdpa_full" if full else "sdpa_sliding")
         attn = ttnn.experimental.nlp_concat_heads(attn, memory_config=DRAM)
         self._t("concat_heads")
         o = self._mm(attn, L["wo"])

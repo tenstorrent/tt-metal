@@ -346,7 +346,9 @@ def tile_mms(cfg, L, n_layers=None):
         else:
             W = cfg.window
             keys = sum(min(p + 1, W) for p in range(0, L, 1)) if L <= 4 * W else W * (W + 1) / 2 + (L - W) * W
-        add("sdpa", 2 * nq * keys * hd / (32**3))  # QK^T and PV: sum over queries of keys*hd/32^3 tiles per head
+        add(
+            "sdpa_full" if full else "sdpa_sliding", 2 * nq * keys * hd / (32**3)
+        )  # QK^T and PV: sum over queries of keys*hd/32^3 tiles per head
     out["lm_head"] = T(32, h, cfg.vocab)
     return out
 
