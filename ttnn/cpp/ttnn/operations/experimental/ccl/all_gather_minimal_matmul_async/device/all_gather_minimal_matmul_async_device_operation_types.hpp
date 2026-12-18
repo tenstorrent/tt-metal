@@ -59,6 +59,9 @@ struct AllGatherMinimalMatmulAsyncParams {
     // constants of the compute kernel, so they key the program cache.
     std::optional<float> situ_beta;
     std::optional<float> situ_linear_beta;
+    // With fuse_swiglu: the fused GLU is GPT-OSS's clamped SwiGLU instead, g = min(gate, 7), out = g sigmoid(1.702 g)
+    // x (clamp(up, -7, 7) + 1) (minimal_matmul's SwigluMode::Oai).
+    ttnn::experimental::prim::SwigluMode swiglu_mode = ttnn::experimental::prim::SwigluMode::Off;
 
     // Core-grid orientation: nullopt keeps the legacy `force_transpose || M > N` rule (`force_transpose` alone on
     // Fabric2D), a value pins it so the program (and its cache entry) does not depend on M. Neither this nor
@@ -113,7 +116,8 @@ struct AllGatherMinimalMatmulAsyncParams {
         bool transpose_b = false,
         bool swiglu_last_chunk = false,
         std::optional<float> situ_beta = std::nullopt,
-        std::optional<float> situ_linear_beta = std::nullopt) :
+        std::optional<float> situ_linear_beta = std::nullopt,
+        ttnn::experimental::prim::SwigluMode swiglu_mode = ttnn::experimental::prim::SwigluMode::Off) :
         config(config),
         fused_activation(std::move(fused_activation)),
         output_mem_config(std::move(output_mem_config)),
@@ -141,6 +145,7 @@ struct AllGatherMinimalMatmulAsyncParams {
         fuse_swiglu(fuse_swiglu),
         situ_beta(situ_beta),
         situ_linear_beta(situ_linear_beta),
+        swiglu_mode(swiglu_mode),
         transpose_core_grid(transpose_core_grid),
         use_mcast(use_mcast),
         swiglu_last_chunk(swiglu_last_chunk),
@@ -166,6 +171,7 @@ struct AllGatherMinimalMatmulAsyncParams {
         "fuse_swiglu",
         "situ_beta",
         "situ_linear_beta",
+        "swiglu_mode",
         "use_mcast",
         "gather_in1",
         "transpose_b",
@@ -194,6 +200,7 @@ struct AllGatherMinimalMatmulAsyncParams {
             this->fuse_swiglu,
             this->situ_beta,
             this->situ_linear_beta,
+            this->swiglu_mode,
             this->use_mcast,
             this->gather_in1,
             this->transpose_b,
