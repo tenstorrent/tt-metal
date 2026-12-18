@@ -835,20 +835,20 @@
   team: models
   budget_type: vllm
 
-- name: "Llama-3.1-8B-Instruct T3K wide sampling default 65"
+- name: "Llama-3.1-8B-Instruct P150x8 wide sampling default 65"
   model: meta-llama/Llama-3.1-8B-Instruct
-  server-timeout: 20
+  server-timeout: 35
   benchmark-timeout: 10
-  mesh-device: T3K
-  arch: arch-wormhole_b0
+  mesh-device: P150x8
+  arch: arch-blackhole
   tt-config: '{"fabric_config": "FABRIC_1D", "trace_region_size": 85000000, "sample_on_device_mode": "decode_only"}'
   server-default-top-k: 65
   sampling-probe: wide
   additional-server-args: "--async-scheduling"
   multimodal: false
   skus:
-    wh_llmbox:
-      timeout: 45
+    bh_loudbox:
+      timeout: 65
       tier: 3
   owner_id: U08GELBB1AP
   team: models
