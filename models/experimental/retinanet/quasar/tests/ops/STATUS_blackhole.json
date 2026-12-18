@@ -1,0 +1,1317 @@
+{
+"models/experimental/retinanet/quasar/tests/ops/test_add.py::test_add[tt_fpn_208-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_add.py::test_add[tt_fpn_211-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_add.py::test_add[tt_postprocess_154-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op ADD is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast COL_B",
+"ttnn.experimental.quasar.add"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_add.py::test_add[tt_postprocess_154_2-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op ADD is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast COL_B",
+"ttnn.experimental.quasar.add"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_add.py::test_add[tt_postprocess_200-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_add_.py::test_add_[tt_bottleneck_312-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add_"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_add_.py::test_add_[tt_bottleneck_312_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add_"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_add_.py::test_add_[tt_bottleneck_312_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add_"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_add_.py::test_add_[tt_bottleneck_312_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add_"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_clamp.py::test_clamp[tt_postprocess_201-device_params0]": [
+"passed",
+"",
+"ttnn.clamp"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_clamp.py::test_clamp[tt_postprocess_209-device_params0]": [
+"passed",
+"",
+"ttnn.clamp"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_clone.py::test_clone[tt_backbone_133-device_params0]": [
+"passed",
+"",
+"ttnn.clone"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_clone.py::test_clone[tt_backbone_139-device_params0]": [
+"passed",
+"",
+"ttnn.clone"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_clone.py::test_clone[tt_backbone_145-device_params0]": [
+"passed",
+"",
+"ttnn.clone"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_concat.py::test_concat[tt_classification_head_200-device_params0]": [
+"passed",
+"",
+"ttnn.concat"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_concat.py::test_concat[tt_postprocess_205-device_params0]": [
+"passed",
+"",
+"ttnn.concat"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_concat.py::test_concat[tt_regression_head_217-device_params0]": [
+"passed",
+"",
+"ttnn.concat"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_340-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_340_10-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_340_11-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_340_12-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_340_13-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_340_2-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_340_3-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_340_4-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_340_5-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_340_6-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_340_7-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_340_8-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_340_9-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_83-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_83_10-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_83_11-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_83_12-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_83_13-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_83_14-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_83_15-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_83_2-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_83_3-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_83_4-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_83_5-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_83_6-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_83_7-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_83_8-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_conv2d.py::test_conv2d[utils_83_9-device_params0]": [
+"skipped",
+"Skipped: conv2d or all its call sites are in RETINANET_HOST_OPS",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_div.py::test_div[tt_postprocess_189-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op DIV_FLOOR is not supported for a DataType::INT32 Layout::TILE, b a scalar, broadcast NONE",
+"ttnn.experimental.quasar.div"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_exp.py::test_exp[tt_postprocess_201-device_params0]": [
+"passed",
+"",
+"ttnn.exp"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_gather.py::test_gather[tt_postprocess_158-device_params0]": [
+"passed",
+"",
+"ttnn.gather"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_gather.py::test_gather[tt_postprocess_158_2-device_params0]": [
+"passed",
+"",
+"ttnn.gather"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_gather.py::test_gather[tt_postprocess_195-device_params0]": [
+"passed",
+"",
+"ttnn.gather"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_gather.py::test_gather[tt_postprocess_195_2-device_params0]": [
+"passed",
+"",
+"ttnn.gather"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_gather.py::test_gather[tt_postprocess_195_3-device_params0]": [
+"passed",
+"",
+"ttnn.gather"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_gather.py::test_gather[tt_postprocess_195_4-device_params0]": [
+"passed",
+"",
+"ttnn.gather"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_gather.py::test_gather[tt_postprocess_195_5-device_params0]": [
+"passed",
+"",
+"ttnn.gather"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_group_norm.py::test_group_norm[utils_555-device_params0]": [
+"passed",
+"",
+"ttnn.group_norm"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_group_norm.py::test_group_norm[utils_555_2-device_params0]": [
+"passed",
+"",
+"ttnn.group_norm"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_group_norm.py::test_group_norm[utils_555_3-device_params0]": [
+"passed",
+"",
+"ttnn.group_norm"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_group_norm.py::test_group_norm[utils_555_4-device_params0]": [
+"passed",
+"",
+"ttnn.group_norm"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_group_norm.py::test_group_norm[utils_555_5-device_params0]": [
+"passed",
+"",
+"ttnn.group_norm"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_linear.py::test_linear[utils_274-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_linear.py::test_linear[utils_274_10-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_linear.py::test_linear[utils_274_11-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_linear.py::test_linear[utils_274_12-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_linear.py::test_linear[utils_274_13-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_linear.py::test_linear[utils_274_14-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_linear.py::test_linear[utils_274_15-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_linear.py::test_linear[utils_274_16-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_linear.py::test_linear[utils_274_17-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_linear.py::test_linear[utils_274_18-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_linear.py::test_linear[utils_274_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_linear.py::test_linear[utils_274_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_linear.py::test_linear[utils_274_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_linear.py::test_linear[utils_274_5-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_linear.py::test_linear[utils_274_6-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_linear.py::test_linear[utils_274_7-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_linear.py::test_linear[utils_274_8-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_linear.py::test_linear[utils_274_9-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_max_pool2d.py::test_max_pool2d[tt_stem_65-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.max_pool2d"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_minimum.py::test_minimum[tt_postprocess_209-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op MINIMUM is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast COL_B",
+"ttnn.experimental.quasar.minimum"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_multiply.py::test_multiply[tt_postprocess_190-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op MUL is not supported for a DataType::INT32 Layout::TILE, b a scalar, broadcast NONE",
+"ttnn.experimental.quasar.multiply"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_multiply.py::test_multiply[tt_postprocess_200-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.multiply"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_multiply.py::test_multiply[tt_postprocess_202-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.multiply"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_permute.py::test_permute[tt_postprocess_194-device_params0]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_permute.py::test_permute[tt_postprocess_194_2-device_params0]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_permute.py::test_permute[tt_postprocess_194_3-device_params0]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_permute.py::test_permute[tt_postprocess_194_4-device_params0]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_permute.py::test_permute[tt_postprocess_194_5-device_params0]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reallocate.py::test_reallocate[tt_bottleneck_301-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reallocate"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reallocate.py::test_reallocate[tt_bottleneck_301_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reallocate"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reallocate.py::test_reallocate[tt_bottleneck_301_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reallocate"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reallocate.py::test_reallocate[tt_bottleneck_301_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reallocate"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_relu.py::test_relu[tt_fpn_218-device_params0]": [
+"passed",
+"",
+"ttnn.relu"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_relu.py::test_relu[utils_573-device_params0]": [
+"passed",
+"",
+"ttnn.relu"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_relu.py::test_relu[utils_573_2-device_params0]": [
+"passed",
+"",
+"ttnn.relu"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_relu.py::test_relu[utils_573_3-device_params0]": [
+"passed",
+"",
+"ttnn.relu"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_relu.py::test_relu[utils_573_4-device_params0]": [
+"passed",
+"",
+"ttnn.relu"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_repeat.py::test_repeat[tt_postprocess_192-device_params0]": [
+"passed",
+"",
+"ttnn.repeat"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_classification_head_194-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_classification_head_194_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_classification_head_194_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_classification_head_194_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_classification_head_194_5-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_classification_head_196-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_classification_head_196_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_classification_head_196_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_classification_head_196_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_classification_head_196_5-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_postprocess_149-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_postprocess_149_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_postprocess_149_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_postprocess_149_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_postprocess_149_5-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_postprocess_155-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_postprocess_155_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_postprocess_156-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_postprocess_156_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_postprocess_194-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_postprocess_194_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_postprocess_194_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_postprocess_194_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_postprocess_194_5-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_regression_head_212-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_regression_head_212_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_regression_head_212_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_regression_head_212_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_regression_head_212_5-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_regression_head_213-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_regression_head_213_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_regression_head_213_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_regression_head_213_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_regression_head_213_5-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[tt_stem_79-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_260-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_260_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_260_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_271-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_271_10-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_271_11-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_271_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_271_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_271_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_271_5-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_271_6-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_271_7-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_271_8-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_271_9-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_288-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_288_10-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_288_11-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_288_12-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_288_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_288_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_288_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_288_5-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_288_6-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_288_7-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_288_8-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_288_9-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_371-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_371_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_371_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_414-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_414_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_548-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_548_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_548_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_548_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_reshape.py::test_reshape[utils_548_5-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_sigmoid.py::test_sigmoid[tt_postprocess_187-device_params0]": [
+"passed",
+"",
+"ttnn.sigmoid"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[tt_postprocess_134-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[tt_postprocess_134_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[tt_postprocess_134_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[tt_postprocess_134_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[tt_postprocess_135-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[tt_postprocess_135_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[tt_postprocess_135_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[tt_postprocess_135_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[tt_postprocess_195-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[tt_postprocess_195_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[tt_postprocess_195_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[tt_postprocess_195_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[tt_postprocess_195_5-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[tt_postprocess_196-device_params0]": [
+"xfail",
+"Statically allocated dataflow buffers on core range [0-0 - 0-0] grow to 9549824 B which is beyond max L1 size of 1572864 B",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[tt_postprocess_196_2-device_params0]": [
+"xfail",
+"Statically allocated dataflow buffers on core range [0-0 - 0-0] grow to 2471936 B which is beyond max L1 size of 1572864 B",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[tt_postprocess_196_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[tt_postprocess_196_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[tt_postprocess_196_5-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[utils_264-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[utils_264_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_slice.py::test_slice[utils_264_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_subtract.py::test_subtract[tt_postprocess_190-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op SUB is not supported for a DataType::INT32 Layout::TILE, b DataType::INT32 Layout::TILE, broadcast NONE",
+"ttnn.experimental.quasar.subtract"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_subtract.py::test_subtract[tt_postprocess_203-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.subtract"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_259-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_259_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_259_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_269-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_269_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_269_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_336-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_336_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_370-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_370_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_370_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_370_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_370_5-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_370_6-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_370_7-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_370_8-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_370_9-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_413-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_413_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_layout.py::test_to_layout[utils_429-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_backbone_134-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_backbone_140-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_backbone_146-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_bottleneck_284-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_bottleneck_284_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_bottleneck_291-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_bottleneck_291_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_bottleneck_291_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_bottleneck_291_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_classification_head_170-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_classification_head_170_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_classification_head_170_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_classification_head_170_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_classification_head_193-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_classification_head_193_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_classification_head_193_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_classification_head_193_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_classification_head_193_5-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[utils_367-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[utils_367_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[utils_367_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[utils_367_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[utils_367_5-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[utils_367_6-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[utils_367_7-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[utils_367_8-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[utils_367_9-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_topk.py::test_topk[tt_postprocess_150-device_params0]": [
+"passed",
+"",
+"ttnn.topk"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_topk.py::test_topk[tt_postprocess_150_2-device_params0]": [
+"passed",
+"",
+"ttnn.topk"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_topk.py::test_topk[tt_postprocess_150_3-device_params0]": [
+"passed",
+"",
+"ttnn.topk"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_topk.py::test_topk[tt_postprocess_150_4-device_params0]": [
+"passed",
+"",
+"ttnn.topk"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_topk.py::test_topk[tt_postprocess_150_5-device_params0]": [
+"passed",
+"",
+"ttnn.topk"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_topk.py::test_topk[tt_postprocess_157-device_params0]": [
+"passed",
+"",
+"ttnn.topk"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_topk.py::test_topk[tt_postprocess_157_2-device_params0]": [
+"passed",
+"",
+"ttnn.topk"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_typecast.py::test_typecast[tt_postprocess_152-device_params0]": [
+"passed",
+"",
+"ttnn.typecast"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_typecast.py::test_typecast[tt_postprocess_152_2-device_params0]": [
+"passed",
+"",
+"ttnn.typecast"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_typecast.py::test_typecast[tt_postprocess_154-device_params0]": [
+"passed",
+"",
+"ttnn.typecast"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_typecast.py::test_typecast[tt_postprocess_154_2-device_params0]": [
+"passed",
+"",
+"ttnn.typecast"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_typecast.py::test_typecast[tt_postprocess_154_3-device_params0]": [
+"passed",
+"",
+"ttnn.typecast"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_typecast.py::test_typecast[tt_postprocess_154_4-device_params0]": [
+"passed",
+"",
+"ttnn.typecast"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_typecast.py::test_typecast[tt_postprocess_158-device_params0]": [
+"passed",
+"",
+"ttnn.typecast"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_typecast.py::test_typecast[tt_postprocess_159-device_params0]": [
+"passed",
+"",
+"ttnn.typecast"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_typecast.py::test_typecast[tt_postprocess_187-device_params0]": [
+"passed",
+"",
+"ttnn.typecast"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_typecast.py::test_typecast[tt_postprocess_192-device_params0]": [
+"passed",
+"",
+"ttnn.typecast"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_typecast.py::test_typecast[tt_postprocess_193-device_params0]": [
+"passed",
+"",
+"ttnn.typecast"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_typecast.py::test_typecast[tt_postprocess_193_2-device_params0]": [
+"passed",
+"",
+"ttnn.typecast"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_typecast.py::test_typecast[tt_postprocess_193_3-device_params0]": [
+"passed",
+"",
+"ttnn.typecast"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_typecast.py::test_typecast[tt_postprocess_193_4-device_params0]": [
+"passed",
+"",
+"ttnn.typecast"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_typecast.py::test_typecast[tt_postprocess_193_5-device_params0]": [
+"passed",
+"",
+"ttnn.typecast"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_upsample.py::test_upsample[utils_420-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.upsample"
+],
+"models/experimental/retinanet/quasar/tests/ops/test_upsample.py::test_upsample[utils_420_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.upsample"
+]
+}

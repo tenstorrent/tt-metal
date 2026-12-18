@@ -1,0 +1,101 @@
+[
+  {
+    "platform": "blackhole",
+    "error": "binary op (ADD|SUB|MUL|DIV|MINIMUM) is not supported for a DataType::(FLOAT32|BFLOAT16)",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "On Blackhole the Quasar binary op has only the Metal 2.0 factory, which refuses a float32 subtile broadcast and mixed dtypes; the native factory that takes them runs only on Quasar.",
+    "fix": "None needed for Quasar.",
+    "evidence": "binary_ng_device_operation.cpp select_program_factory; the same add (tt_postprocess.py:154) and minimum (tt_postprocess.py:209) cases pass on ttsim 989ca645"
+  },
+  {
+    "error": "(DIV_FLOOR|MUL|SUB) is not supported for a DataType::INT32",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The Quasar binary op's native factory does not admit int32 (binary_ng_device_operation.cpp select_program_factory): the decoder's anchor and label arithmetic on top-k indices is int32 (tt_postprocess.py:189-190; also 175-176 on the Wormhole anchor prefilter, which Blackhole and Quasar do not take).",
+    "fix": "Admit int32 DIV_FLOOR, MUL and SUB (with a tensor or a scalar) in the native factory, through the SFPU int32 ops.",
+    "evidence": "the same message from binary_ng_device_operation.cpp on Blackhole and on ttsim 989ca645"
+  },
+  {
+    "platform": "blackhole",
+    "op": "slice",
+    "error": "Statically allocated dataflow buffers on core range \\[0-0 - 0-0\\] grow to \\d+ B which is beyond max L1 size",
+    "area": "ttnn op",
+    "verified": false,
+    "cause": "Rows 2:4 of a level's deltas, a (1, 1, 4, anchors) float32 TILE tensor (tt_postprocess.py:196), start inside a tile, so the Quasar slice takes its row-major path, whose dataflow buffer holds whole sticks (slice_program_factory_rm.cpp: entry_size cb_page_size, 2 x num_read_per_barrier entries): a stick of P3's 36864 anchors is 144 KiB. Rows 0:2 (tt_postprocess.py:195) pass at the same width. The 36864-wide case fails on ttsim with the ring-size check too.",
+    "fix": "Page a wide stick in width chunks in the Quasar row-major slice, so its dataflow buffer does not grow with the row width.",
+    "evidence": "ttnn/cpp/ttnn/operations/experimental/quasar/slice/device/slice_program_factory_rm.cpp:245-250; the stick arithmetic matches the ttsim ring size (4718592 B = 32 x 147456 B); which path the op takes not traced"
+  },
+  {
+    "platform": "ttsim",
+    "op": "slice",
+    "error": "ring size \\(\\d+ bytes\\) exceeds Tensix unreserved L1 size",
+    "area": "ttnn op",
+    "verified": false,
+    "cause": "Rows 2:4 of a (1, 1, 4, 36864) float32 TILE tensor (tt_postprocess.py:196) start inside a tile, so the Quasar slice takes its row-major path, whose dataflow buffer holds whole sticks (slice_program_factory_rm.cpp: entry_size cb_page_size, 2 x num_read_per_barrier entries): one stick is 36864 x 4 B = 144 KiB, 32 of them 4.5 MiB. The 9216-wide level fits ttsim's larger L1.",
+    "fix": "Page a wide stick in width chunks in the Quasar row-major slice, so its dataflow buffer does not grow with the row width.",
+    "evidence": "tt_metal/impl/dataflow_buffer/dataflow_buffer.cpp:1738 on ttsim 989ca645: 4718592 B = 32 x 147456 B, one float32 stick of 36864; which path the op takes not traced; fails on Blackhole too (L1 overflow)"
+  },
+  {
+    "op": "conv2d",
+    "error": "overlap in target nodes",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The width-sharded Quasar conv2d factory puts the activation reader on the bounding box (wu_act) and weights + compute on the shard grid (wu_compute, conv2d_op_width_sharded_program_factory.cpp:824-833); the shard grid lies inside the box, and work units must not share nodes (work_unit.cpp:133). Every width-sharded conv2d fails so: on a reduced grid the backbone's 3x3 convs whose weights outgrow L1 run width sharded (utils.py _weight_split).",
+    "fix": "Give the activation reader its own work unit only on the box nodes outside the shard grid, and add it to the compute work unit's kernels on the shard grid.",
+    "evidence": "conv2d_op_width_sharded_program_factory.cpp:824-833; every failing utils.py:340 case is WIDTH_SHARDED (act_block_w_div > 1) on ttsim 989ca645"
+  },
+  {
+    "op": "conv2d",
+    "error": "width-unpadding \\(UNPAD_INPUT_WIDTH\\) path not yet ported",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "A DRAM-sliced conv2d writes each slice through the Quasar slice_write, which lacks the path that drops padding channels (slice_write_tiled_sharded_input_program_factory.cpp:263): the heads' final convs have 36 (regression) and 819 (classification) output channels, not whole tiles.",
+    "fix": "Port the UNPAD_INPUT_WIDTH path of slice_write to the Quasar writer.",
+    "evidence": "slice_write_tiled_sharded_input_program_factory.cpp:257-263, the TT_FATAL and its comment, on ttsim 989ca645"
+  },
+  {
+    "op": "gather",
+    "error": "is_tile_aligned \\|\\| !is_uint16_32_on_quasar",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "On Quasar gather takes a uint32 / uint16 TILE index only when its last two dims are whole tiles (ttnn/cpp/ttnn/operations/data_movement/gather/gather.cpp:115-126); the decoder's indices are (1, 1, 1, 1000) and (1, 1, 2, k).",
+    "fix": "Pad a uint32 / uint16 index to whole tiles inside the Quasar gather (and slice the output back), or accept a non-aligned index in its kernels.",
+    "evidence": "ttnn/cpp/ttnn/operations/data_movement/gather/gather.cpp:115-126 TT_FATAL and its message, on ttsim 989ca645"
+  },
+  {
+    "error": "DFB '\\w+' has data format 'UInt(32|16)'",
+    "area": "tt-metal runtime",
+    "verified": true,
+    "cause": "is_supported_quasar (tt_metal/common/tt_backend_api_types.cpp) leaves out UInt32 and UInt16, so any dataflow buffer of them fails validation (dfb.cpp:164), data movement included (repeat, typecast from uint32 / uint16). The top-k indices are uint16 for a row of at most 65535 and uint32 above it, and the gather index must be uint32 or uint16 (gather_device_operation.cpp:95).",
+    "fix": "Allow UInt32 and UInt16 for dataflow buffers that the FPU never reads (data movement, SFPU), and refuse them in FPU ops instead.",
+    "evidence": "tt_metal/common/tt_backend_api_types.cpp is_supported_quasar has no UInt32 or UInt16 case; tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp:164 on ttsim 989ca645"
+  },
+  {
+    "error": "Typecast to DataType::UINT32 is not supported on Quasar",
+    "area": "LLK",
+    "verified": true,
+    "cause": "The Quasar typecast has no uint32 / uint16 store mode in its LLK; typecast_device_op.cpp:129 refuses the output dtype. The decoder casts gather indices to uint32 (tt_postprocess.py:158).",
+    "fix": "Add the uint32 / uint16 SFPU store mode to the Quasar typecast LLK and lift the check.",
+    "evidence": "typecast_device_op.cpp:129 TT_FATAL and its message, on ttsim 989ca645"
+  },
+  {
+    "platform": "ttsim",
+    "error": "tile counter overflowed capacity",
+    "area": "ttnn op",
+    "verified": false,
+    "cause": "A kernel posts more tiles to a dataflow buffer than the buffer holds (ttsim tensix.cpp tile_counter_write_local); hardware would overwrite unread tiles. Seen only at the larger shapes: the reshape of the classification logits (tt_classification_head.py:194) and of a level's logits into top-k rows (tt_postprocess.py:149).",
+    "fix": "Size the dataflow buffer or the posted block so a post never exceeds the capacity, in the reshape program factory.",
+    "evidence": "ttsim 989ca645 check (tile_counter_write_local) at tt_classification_head_194 and tt_postprocess_149; the reshape program factory not read; not rerun on the pinned ttsim v1.19.0. VAD port: concat, permute, reshape, typecast at the largest tensors fail the same on ttsim v1.18.0"
+  },
+  {
+    "platform": "ttsim",
+    "op": "topk",
+    "error": "hang: no result after",
+    "area": "ttnn op",
+    "verified": false,
+    "cause": "Quasar has only the single-core top-k (ttnn/cpp/ttnn/operations/reduction/topk/device/topk_device_operation.cpp:58, multicore_factory_supported_on_arch is false for Quasar): a level's rows of logits sort on one core with k=1000. The 52416-wide row gives no result within 1400 s on ttsim, the 419328- and 479232-wide ones within 600 s; the 13104-wide row passes. Slow or hung is not proven.",
+    "fix": "A multi-core top-k on Quasar; meanwhile these calls run on the host in a ttsim run (RETINANET_HOST_OPS=topk@tt_postprocess.py:150).",
+    "evidence": "ttsim 989ca645: tt_postprocess_150_3 (1, 1, 1, 52416) hangs past OP_TESTS_CASE_TIMEOUT=1400; 150_4 (1, 1, 1, 13104) passes; all pass on Blackhole; not rerun on the pinned ttsim v1.19.0"
+  }
+]
