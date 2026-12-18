@@ -8149,6 +8149,37 @@ ttnn.sparse_matmul (PCC), every inactive slot exactly zero.
   Planning with the hook: 0.07-0.66 s per shape (hol_waits per (pcn, G, ibw, s1, mc, vc)), over the 100 ms bar: it does
   not ship as is. The default path is unchanged (830 picks identical, max warm plan 72 ms).
 
+*SPM4 device round (Galaxy exabox 291826 bh-glx-110-a09u14, QB2 291827 qb2-120-p03t06 die 0; tree baea7a66d3e = spm3's
+sparse code + the hook-only options; reset first, both completed).* ABBA (tt a, amm a, spm3's picks forced, SP_DOOR's
+picks, and b in reverse): spm4's default picks are spm3's (ratio 1.000 +- 0.001 on all 18 cells). Galaxy: every cell <= tt
+except g4q_idx_gu 1.022 (102.14 vs 99.96 us); QB2: every cell <= tt (g4q 0.957). The SP_FORCE sweep (pcn x explicit G x
+ibw x mc, vc 0 / 1 on four cells; 750 configs a platform):
+- VC = bank & 3 is neutral on the real kernel: vc1 / vc0 median 1.000 (Galaxy 1.000-1.001), range 0.92-1.09, over 39-115
+  config pairs a cell. The option stays forced-only; vc 2 (crossing-free per door, R2D6's map) is in round 5.
+- glm_gu: the regression is the multicast, not ibw. QB2 2:3:8 mc 0 / 1 = 483.7 / 568.0 us, 2:3:16 474.7 / 563.3; Galaxy
+  422.9 / 571.8, 427.4 / 561.7. But at pcn 4 the multicast helps on Galaxy (4:3:16 415.0 / 400.5, the best). Decision rule
+  (coordinator item 1): plan_sparse does not generate the multicast with a resident activation read once per core
+  (min(q, in0 rows) = 1: it then saves one read per group; its row-segment placement is unpriced). glm's pick becomes 2:7:8
+  res 0 mc 1 (round 5 measures it).
+- g4q_idx_gu: the one-column pick 1:1:4 (102.1 Galaxy) is not the class: 2:4:2 86.5, 2:2:2 86.7, 2:4:4 86.7, 4:8:4 87.2
+  (0.866-0.873 of tt); 1:2:2 93.8, 1:2:4 95.0, 1:1:8 116.3. QB2 the same order (2:2:2 90.9 ... 1:1:4 97.3). The default
+  price puts all of them on the DRAM bound within 0.3 % (only the last block's tail differs). At equal tiles per K block
+  and equal blocks per core (2:2:2 vs 1:1:4: 4 tiles, 176 blocks, 44 cores) the measured gap is the block's busiest bank
+  (1 tile vs 2): the door-side cost of a reader's per-block burst to one bank, not priced (GDDR's per-(source, door) law,
+  probe 291878). Decision rule (as the 1D il tie rule, DESIGN 2.33), plan_sparse: when the pick is DRAM-bound at every
+  active count, the candidates DRAM-bound at the same bound (within TIE) with the pick's tiles per K block go to the
+  smallest busiest-bank tiles per block, then more readers. Offline it moves g4q to 2:5:2, g4_gu_dec to 1:2:4 (measured
+  96.8 vs 102.4 Galaxy), kol to 1:3:5 (40.0 vs 43.1), and q36_dn_b1, g4q_idx_dn, glm_dn (unmeasured): round 5 ABBAs all
+  18 cells against tt and spm3's picks. Regular picks unchanged (830 / 830).
+- SP_DOOR (GDDR's hol_waits composition, hook): g4q 0.951 of tt on Galaxy, kol 0.784, but g4_gu_dec 1.032, g4_dn_dec 1.037,
+  gpt_down 1.011 (it moves them to ibw 11): over-favours deep ibw; not shippable; planning 0.07-0.66 s.
+- Gates: QB2 sparse tests 85 / 87 (the 2 failures: the F19 test built ttnn.Tile([th, 64]), which ttnn refuses; fixed),
+  also with VC forced 85 / 87; race clean on both NoCs (default and VC forced, planted check counted); io 624 passed.
+  ttnn.sparse_matmul over prefetcher_pipes: its tests 27 / 27 on QB2 (F20).
+- **SP_FASTRD (round 5):** amm_sp_in1rw reads a DRAM-interleaved weight's block grouped by bank with stateful issue (one
+  state per bank and column, then three register writes a tile; the same bank-id address and NoC0 door as the accessor's
+  get_noc_addr). Hook until measured.
+
 #### R3 (first part): the raw-weight cache keyed on the spec, not the address
 
 `_raw_key` no longer carries the buffer address. The layout and its plans never depended on it (interleaved pages
