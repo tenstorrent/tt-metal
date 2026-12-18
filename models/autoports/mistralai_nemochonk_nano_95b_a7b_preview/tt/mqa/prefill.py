@@ -39,6 +39,13 @@ def _fid(part: str) -> str:
     return os.environ.get(f"NEMOCHONK_MQA_PF_{part}_FID", "hifi2")
 
 
+def _idx_cfg():
+    """indexer_score_dsa compute config: its own default is HiFi2 for bf16 q x bfp8 k (fp32 DEST off: the only mode
+    its LLK is validated for); NEMOCHONK_MQA_PF_IDX_FID overrides the fidelity (None = the op's default)."""
+    f = os.environ.get("NEMOCHONK_MQA_PF_IDX_FID")
+    return None if not f else _hifi(f, fp32=False)
+
+
 def _rep(mesh, t, dtype, layout=ttnn.TILE_LAYOUT, cache_name=None):
     kw = {}
     if cache_name is not None:
@@ -217,7 +224,8 @@ def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, 
         Lq = p0 + s0 + S4  # keys any row of this sub-chunk can see
         kIq = kI_all if Lq == L else ttnn.slice(kI_all, [0, 0, 0, 0], [1, 1, Lq, I_D])
         sc = ttnn.experimental.indexer_score_dsa(qI, kIq, ttnn.to_layout(wI, ttnn.TILE_LAYOUT),
-                                                  chunk_start_idx=p0 + s0, seq_shard_axes=[1])  # [1,1,R,Lq] RM
+                                                  chunk_start_idx=p0 + s0, seq_shard_axes=[1],
+                                                  compute_kernel_config=_idx_cfg())  # [1,1,R,Lq] RM
         sc = ttnn.to_layout(sc, ttnn.TILE_LAYOUT)
         finite = ttnn.gt(sc, -1e30)
         if Lq > TOPK:
@@ -505,7 +513,8 @@ def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *
         wI = ttnn.linear(hq, w["i_ww"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)  # [1,1,R,32]
         wI = ttnn.slice(wI, [0, 0, 0, 0], [1, 1, R, I_H])
         sc = ttnn.experimental.indexer_score_dsa(qI, kI_all, ttnn.to_layout(wI, ttnn.TILE_LAYOUT),
-                                                  chunk_start_idx=p0 + s0, seq_shard_axes=[1])  # [1,1,R,Lb] RM
+                                                  chunk_start_idx=p0 + s0, seq_shard_axes=[1],
+                                                  compute_kernel_config=_idx_cfg())  # [1,1,R,Lb] RM
         sc = ttnn.to_layout(sc, ttnn.TILE_LAYOUT)
         finite = ttnn.gt(sc, -1e30)
         if Lb > TOPK:

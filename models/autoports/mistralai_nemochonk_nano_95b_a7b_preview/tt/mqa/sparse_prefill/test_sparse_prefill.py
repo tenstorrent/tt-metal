@@ -325,8 +325,10 @@ def bench(paths=("dense", "sparse")):
             run(0, 8192)  # compile / warm-up
             ts = [run(0, 8192) for _ in range(2)]
             print(f"TIME {path} fresh 8192: {min(ts):.2f} ms per layer", flush=True)
+            for p0 in range(0, T, 8192):  # compile pass (every chunk start is a new shape on the default path)
+                run(p0, 8192)
             cs = [run(p0, 8192, f"{path} chunk@{p0}") for p0 in range(0, T, 8192)]
-            print(f"TIME {path} 32K as 4 x 8K chunks: " + " ".join(f"{c:.1f}" for c in cs) + " ms", flush=True)
+            print(f"TIME {path} 32K as 4 x 8K chunks (warm): " + " ".join(f"{c:.1f}" for c in cs) + " ms", flush=True)
             if path == "sparse" or os.environ.get("SP_BENCH_DENSE32K"):
                 run(0, T)
                 print(f"TIME {path} 32768 in one call: {run(0, T, f'{path} 32K'):.1f} ms per layer", flush=True)

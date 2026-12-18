@@ -43,14 +43,28 @@ def gain(d, r):
     return float((d * r).sum() / (r * r).sum())
 
 
-def ref_y(W, Pr, p0, n):
-    """fp32 reference output of rows p0 .. p0 + n - 1 (golden.mqa_forward on precomputed projections)."""
+def select_bf16(scores, qpos, topk=2048):
+    """The dense device path's selection rule on fp32 scores rounded to bf16: keep scores >= the topk-th largest
+    (ties kept); rows with <= topk causal keys keep all."""
+    L = scores.shape[1]
+    causal = torch.arange(L).view(1, L) <= qpos.view(-1, 1)
+    sc = scores.bfloat16().float().masked_fill(~causal, float("-inf"))
+    if L <= topk:
+        return causal
+    tau = torch.topk(sc, topk, dim=-1).values[:, -1:]
+    return (sc >= tau) & causal
+
+
+def ref_y(W, Pr, p0, n, bf16_sel=False):
+    """fp32 reference output of rows p0 .. p0 + n - 1 (golden.mqa_forward on precomputed projections); bf16_sel: the
+    selection on bf16-rounded scores with ties (isolates the dense path's selection rule)."""
     K, V, kI = Pr["K"][: p0 + n], Pr["V"][: p0 + n], Pr["kI"][: p0 + n]
     out = torch.empty(n, G.A_H, G.A_D)
+    sel = select_bf16 if bf16_sel else G.select
     for c0 in range(0, n, 256):
         c1 = min(n, c0 + 256)
         r = slice(p0 + c0, p0 + c1)
-        m = G.select(G.index_scores(Pr["qI"][r], Pr["wI"][r], kI), torch.arange(p0 + c0, p0 + c1))
+        m = sel(G.index_scores(Pr["qI"][r], Pr["wI"][r], kI), torch.arange(p0 + c0, p0 + c1))
         out[c0:c1] = G.attend(Pr["Q"][r], K, V, m)
     return out.reshape(n, -1) @ W["wo"].T
 
@@ -243,6 +257,10 @@ def main():
             dkv, dki = float((c1[0] - c0[0]).abs().max()), float((c1[1] - c0[1]).abs().max())
             yr = ref_y(W, Pr, p0, n)
             acc1, acc0 = (pcc(y1, yr), gain(y1, yr)), (pcc(y0, yr), gain(y0, yr))
+            yb = ref_y(W, Pr, p0, n, bf16_sel=True)
+            print(f"REFSEL {tag}: vs fp32 with bf16-score selection (ties kept): stable pcc {pcc(y1, yb):.6f} gain "
+                  f"{gain(y1, yb):.5f} | default pcc {pcc(y0, yb):.6f} gain {gain(y0, yb):.5f}; the two goldens: pcc "
+                  f"{pcc(yb, yr):.6f} gain {gain(yb, yr):.5f}", flush=True)
             fam = family(p0, n, nd)
             print(f"RES {tag} (warm-up at {q}; T0 {fam[0]} T {fam[2]} Lb {fam[3]}): new programs {e1 - e0}; "
                   f"y pcc {p_:.6f} rel {r_:.2e}; caches max|diff| kv {dkv:.3g} kI {dki:.3g}; vs fp32: stable pcc "
