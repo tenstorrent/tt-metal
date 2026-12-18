@@ -6,10 +6,13 @@
 
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 #include "ckernel_sfpu_conversions.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_srcs.h"
+#include "ckernel_instr_params.h"
+#include "ckernel_ops.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
@@ -107,6 +110,83 @@ struct SfpuDestOp<AddIntMath<SIGN_MAGNITUDE_FORMAT>, sfpi::DataLayout::I32, ITER
             TILE_SHAPE>(dst_index_in0, dst_index_in1, dst_index_out);
     }
 };
+
+/**
+ * @brief SrcS float ADD with raw TTI instructions: all SFPLOADs, then SFPADDs, then SFPSTOREs per slice.
+ *
+ * Declared here, not in ckernel_sfpu_srcs.h, because AddFloatMath is defined in this header (same placement as the
+ * SrcS LoadMacro EXP in ckernel_sfpu_exp.h). Int32 add (AddIntMath) has only the generic Sfpi path, which also stays
+ * selectable for float as the reference. AddFloatMath<true> (bf16 rounding on a 16-bit layout) has no raw TTI version
+ * and keeps the Sfpi path.
+ *
+ * Per slice, with N = Layout::ops (<= 4): in0[k] -> LREG k, in1[k] -> LREG 4+k (SFPLOAD), LREG k = LREG k * 1.0 +
+ * LREG 4+k (SFPADD = SFPMAD alias with LCONST_1 as src_b), then out[k] <- LREG k (SFPSTORE). The SrcS banks are
+ * released as described at split_release below.
+ */
+template <sfpi::DataLayout LAYOUT>
+struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
+    : SfpuSrcsOpBase<SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>, 2 /*L1_INPUTS*/> {
+    using Layout = SrcsLayout<LAYOUT>;
+    static_assert(std::is_same_v<layout_value_t<LAYOUT>, sfpi::vFloat>, "the raw TTI add is the float add");
+    static constexpr int IN1_LREG_BASE = 4;
+    static_assert(Layout::ops <= IN1_LREG_BASE, "in0 uses LREG0-3 and in1 LREG4-7");
+
+    // The `done` bit of the last SFPLOAD and the srcs_wr_done SFPNOP after the stores (see split_release) hand both
+    // SrcS banks back, so no separate clear-valids step runs.
+    static constexpr bool hw_clears_valids = true;
+
+    static constexpr std::uint32_t srcs_addr(const int slot) {
+        return ckernel::math::SFPU_SRCS_BASE_ADDR + static_cast<std::uint32_t>(slot) * ckernel::math::SFP_ROWS;
+    }
+
+    // SFPLOAD done on the last load hands the SrcS read bank back for the unpack of slice g+2, which follows the loads.
+    // The write bank goes to the packer with the srcs_wr_done SFPNOP after the stores, not with a done bit on the last
+    // SFPSTORE: that bit toggles the bank when the SFPSTORE issues, before the earlier stores of the slice have left
+    // the SFPU pipe, and the packer would read stale rows. An earlier load done would free in1 slots still to be read.
+    static constexpr bool split_release = true;
+
+    // Phase 1: in0[k] -> LREG k, in1[k] -> LREG 4+k; done=1 on the last SFPLOAD.
+    sfpi_inline static void load() {
+        constexpr int N = Layout::ops;
+        [&]<std::size_t... K>(std::index_sequence<K...>) {
+            ((TTI_SFPLOAD(
+                 K,
+                 Layout::sfpmem,
+                 sfpi::SFPLOAD_ADDR_MODE_NOINC,
+                 0 /*done*/,
+                 srcs_addr(Layout::input(0) + static_cast<int>(K)))),
+             ...);
+            ((TTI_SFPLOAD(
+                 IN1_LREG_BASE + K,
+                 Layout::sfpmem,
+                 sfpi::SFPLOAD_ADDR_MODE_NOINC,
+                 (K == N - 1) ? 1 : 0 /*done*/,
+                 srcs_addr(Layout::input(1) + static_cast<int>(K)))),
+             ...);
+        }(std::make_index_sequence<N>{});
+    }
+
+    // Phase 2: LREG k = LREG k * 1.0 + LREG 4+k, then out[k] <- LREG k; the srcs_wr_done SFPNOP after the last SFPSTORE
+    // hands the write bank to the packer.
+    sfpi_inline static void op_store() {
+        constexpr int N = Layout::ops;
+        [&]<std::size_t... K>(std::index_sequence<K...>) {
+            ((TTI_SFPADD(K, p_sfpu::LCONST_1, IN1_LREG_BASE + K, K, 0 /*instr_mod1*/)), ...);
+            ((TTI_SFPSTORE(
+                 K,
+                 Layout::sfpmem,
+                 sfpi::SFPSTORE_ADDR_MODE_NOINC,
+                 0 /*done*/,
+                 srcs_addr(Layout::out + static_cast<int>(K)))),
+             ...);
+        }(std::make_index_sequence<N>{});
+        TTI_SFPNOP(1 /*srcs_wr_done*/, 0 /*srcs_rd_done*/, 0 /*dest_done*/);  // hands the SrcS write bank to the packer
+    }
+};
+
+/** @brief op::Add on a float layout without bf16 rounding runs the raw TTI add by default; Sfpi stays selectable. */
+template <>
+inline constexpr SfpuImpl srcs_default_impl<AddFloatMath<false>> = SfpuImpl::Tti;
 
 /**
  * @brief Math of op::Add on Dest and SrcS: float layouts add floats, I32 adds two's-complement Int32, SM32

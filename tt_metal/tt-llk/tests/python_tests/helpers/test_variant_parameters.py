@@ -184,6 +184,16 @@ class STOCHASTIC_ROUNDING(TemplateParameter):
 
 
 @dataclass
+class COPY_BLOCK(TemplateParameter):
+    """Math calls the block-shaped datacopy once per block (the production copy_block call shape) instead of once per tile."""
+
+    copy_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool COPY_BLOCK = {str(self.copy_block).lower()};"
+
+
+@dataclass
 class DATA_COPY_TYPE(TemplateParameter):
     data_copy_type: DataCopyType
 

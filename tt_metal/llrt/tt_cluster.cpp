@@ -1041,9 +1041,29 @@ void Cluster::write_core(
     }
 }
 
+// AIHWE-6409: a NOC read of a RoCC command-buffer register (the tile-local RoCC accelerator window) never completes
+// while the command FIFO is empty, which includes every DM core in reset, and wedges the NIU. Cluster::read_core and
+// Cluster::read_reg refuse a read that touches the window. A DRAM core has ordinary memory at these addresses.
+static void check_quasar_rocc_window_read(
+    tt::ARCH arch, tt::CoreType core_type, tt_cxy_pair target, uint64_t addr, uint64_t size_in_bytes) {
+    constexpr uint64_t quasar_rocc_window_base = 0x03004000;
+    constexpr uint64_t quasar_rocc_window_end = 0x0300D000;
+    TT_FATAL(
+        arch != tt::ARCH::QUASAR || core_type == tt::CoreType::DRAM ||
+            addr + size_in_bytes <= quasar_rocc_window_base || addr >= quasar_rocc_window_end,
+        "Host read of RoCC command-buffer register {:#x} on chip {} core ({}, {}) is not supported: it can hang the "
+        "NOC",
+        addr,
+        target.chip,
+        target.x,
+        target.y);
+}
+
 void Cluster::read_core(void* mem_ptr, uint32_t size_in_bytes, tt_cxy_pair core, uint64_t addr) const {
     const ChipId chip_id = core.chip;
     const metal_SocDescriptor& soc_desc = this->get_soc_desc(chip_id);
+    check_quasar_rocc_window_read(
+        this->arch_, soc_desc.get_coord_at(core, CoordSystem::TRANSLATED).core_type, core, addr, size_in_bytes);
 
     if (rtoptions_.get_watcher_enabled() && !rtoptions_.watcher_noc_sanitize_disabled()) {
         TT_FATAL(this->hal_ != nullptr, "HAL must be set before host NOC sanitization");
@@ -1141,6 +1161,8 @@ void Cluster::read_reg(std::uint32_t* mem_ptr, tt_cxy_pair target, uint64_t addr
     const unsigned int size_in_bytes = sizeof(uint32_t);
     int chip_id = target.chip;
     const metal_SocDescriptor& soc_desc = this->get_soc_desc(chip_id);
+    check_quasar_rocc_window_read(
+        this->arch_, soc_desc.get_coord_at(target, CoordSystem::TRANSLATED).core_type, target, addr, size_in_bytes);
 
     if (rtoptions_.get_watcher_enabled() && !rtoptions_.watcher_noc_sanitize_disabled()) {
         TT_FATAL(this->hal_ != nullptr, "HAL must be set before host NOC sanitization");

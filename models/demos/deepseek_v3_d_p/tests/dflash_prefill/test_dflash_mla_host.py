@@ -733,14 +733,12 @@ def test_separate_segment_zero_copy_d2d_handoff_and_in_place_finalize(monkeypatc
     assert rt.trace_send_segments == [hidden_out, partial_out]
 
     # Staging when both input and extra partial are caller-filled performs ZERO copies and ZERO deallocates.
-    rt._trace_metadata = SimpleNamespace(llama4_scale=None)
     rt._stage_chunk(
         hidden_buf,
         metadata_msg=None,
         mtp_tokens=None,
         mtp_id_segments=(),
         indexer_indices=None,
-        actual_start=0,
         dflash_partial=partial_in,
     )
     assert copied == []

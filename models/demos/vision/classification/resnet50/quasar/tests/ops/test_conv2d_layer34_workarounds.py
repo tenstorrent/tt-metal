@@ -201,17 +201,10 @@ def _id3(cfg):
 def test_quasar_conv2d_layer3_hs(mesh_device, cfg):
     """Layer3 convs forced HEIGHT_SHARDED (the workaround that both fits and dodges the fused conv_bmm 0x19)."""
     ic, oc, h, w, k, s, p = cfg
-    # WH-only HANG on the 3x3 (conv2) cases: this test does NOT set the split env, so HEIGHT_SHARDED still runs
-    # the FUSED conv_bmm_tilize (the "dodges the fused path" only holds with TT_METAL_QSR_CONV_SPLIT_PROGRAM set,
-    # as the model does). On WH the fused kernel hits the fast_tilize->matmul cadence race (kRaceGuardSpin family;
-    # MATH MWDD in matmul_block, PACK in program_packer_destination, SyncHalf, cb stuck; genuine, asserts-on) --
-    # here even at act_block_h=32 (K=72), confirming it's inherent to the tilize<->matmul interleave, not abh.
-    # Same family as relu/stem_7x7. The 1x1 cases use the mm_conv (matmul-only) path -> left to run.
+    # The no-spill 3x3 path keeps one full weight block (K = 72 tiles x 8 output tiles, ~1.2 MB bf16) in L1, which
+    # does not fit next to the activation buffers in Wormhole's 1.5 MB L1.
     if tuple(k) == (3, 3) and is_wormhole_b0():
-        pytest.xfail(
-            "WH fused conv_bmm_tilize fast_tilize->matmul cadence race (kRaceGuardSpin family) on layer3 3x3 HS "
-            "(no split env -> fused path). Same family as relu/stem_7x7; not the WH model path. (#69464)"
-        )
+        pytest.xfail("layer3 3x3 HEIGHT_SHARDED no-spill weight block does not fit Wormhole L1")
     _run_conv(
         mesh_device,
         in_channels=ic,
@@ -298,18 +291,24 @@ def _id4(cfg):
     return f"{k[0]}x{k[1]}_{ic}to{oc}_s{s}_{h}x{w}_dram{ns}"
 
 
-# The experiment's answer for these layer4 convs is "no": DRAM slicing doesn't shrink the weights, and on the
-# 2-core grid their weight buffers don't fit in L1 (TT_FATAL ring_bytes <= unreserved_l1_size).
+# DRAM slicing doesn't shrink the weights. On a grid smaller than the full 32-core Quasar part these layer4 weight
+# buffers don't fit in L1 (TT_FATAL ring_bytes <= unreserved_l1_size). The 3x3 convs fit on the full part; the
+# 1x1 stride-2 downsample does not fit on any Quasar grid.
+_FULL_QUASAR_GRID_CORES = 32
 _DRAM_SLICE_L1_XFAIL = pytest.mark.xfail(
     condition=is_quasar(),
-    reason="Expected: DRAM slicing doesn't shrink layer4 weights; they overflow L1 on the 2-core grid",
+    reason="Expected: DRAM slicing doesn't shrink layer4 weights; they overflow L1",
     strict=False,
 )
 
 
+def _weights_overflow_small_grid(cfg):
+    return cfg[4] == (3, 3)
+
+
 def _dram_param(cfg):
     ic, oc, h, w, k, s, p, ns, _ = cfg
-    weights_overflow = k == (3, 3) or (ic, oc, s) == (1024, 2048, 2)
+    weights_overflow = (ic, oc, s) == (1024, 2048, 2)
     return pytest.param(cfg, id=_id4(cfg), marks=[_DRAM_SLICE_L1_XFAIL] if weights_overflow else [])
 
 
@@ -325,6 +324,12 @@ def test_quasar_conv2d_layer4_dram_sliced(mesh_device, cfg):
     if is_wormhole_b0():
         pytest.skip(
             "2-core Quasar-emulator layer4 DRAM-slicing experiment; layer4 weight residency overflows WH L1. Run on Quasar."
+        )
+    grid = mesh_device.compute_with_storage_grid_size()
+    if is_quasar() and _weights_overflow_small_grid(cfg) and grid.x * grid.y < _FULL_QUASAR_GRID_CORES:
+        pytest.xfail(
+            "DRAM slicing doesn't shrink layer4 3x3 weights; they overflow L1 on a grid smaller than the full "
+            "32-core Quasar part"
         )
     ic, oc, h, w, k, s, p, num_slices, shard = cfg
     slice_config = ttnn.Conv2dSliceConfig(slice_type=ttnn.Conv2dDRAMSliceHeight, num_slices=num_slices)
