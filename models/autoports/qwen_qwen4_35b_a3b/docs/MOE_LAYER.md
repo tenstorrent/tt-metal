@@ -68,8 +68,8 @@ Floor = MoE bytes (router 1.18 MB + (1+U) x 1.67 MB) + mlp_hc bytes (64 x (68 bf
 
 | B | U | floor | measured | ratio |
 |---|---|---|---|---|
-| 1 | 8 | 46.0 us | 135 us | 2.9x |
-| 32 | 146 | 496.5 us | 716 us | 1.44x |
+| 1 | 8 | 46.0 us | 132-140 us | 2.86-3.0x |
+| 32 | 146 | 496.5 us | 716-730 us | 1.45x |
 
 B=1 breakdown (us):
 - HC weights in 22.7, GO 23.9.
@@ -82,12 +82,16 @@ B=1 breakdown (us):
 leaders, two multicasts). That matches the attention half's mix (gdn_layer: bin sent ~75 us) and is the largest
 gap. The MoE part after xm takes 53 us against ~33 us of its own bytes. The all-reduce plus combine takes ~7 us.
 
-## Accuracy
-See the test output. On the device's own mixed x and device routing, the MoE output (sum of chip partials) has PCC
-0.99993 at both B=1 and B=32. Mixed x PCC is 0.99993. Routing ids are identical on both chips and match the fp32
-top-8 on all rows without a near-tie. hout is checked against the bf16-rounded fp32 reference. The rounding step
-of bf16 hout (|h| up to ~8 gives ~0.03) is as large as the MoE delta, so the delta PCC is bounded at about 0.98 even
-for a perfect bf16 output. The test prints that bound.
+## Accuracy (layer 0, random h, test_fused_moe_layer.py; PASS at B=1, B=32, and B=1 with forced routing)
+| B | mixed x PCC | MoE out PCC (device x, device routing) | vs full fp32 golden | ids vs fp32 (device x) | hyper delta PCC (same routing) / bf16 bound |
+|---|---|---|---|---|---|
+| 1 | 0.999927 | 0.999932 | 0.999845 | 1/1 | 0.9786 / 0.9800 |
+| 32 | 0.999926 | 0.999939 | 0.992362 | 32/32 (5 near-tie rows) | 0.9852 / 0.9862 |
+Chips are bit-identical (hout, routing). hout is bf16: with |h| up to ~8 the rounding step (~0.03) is as large as
+the MoE delta, so even a perfect bf16 output only reaches the printed bound. The test requires the device to come
+within 0.002 of that bound and full-hout PCC > 0.99999. The reference uses the device's mixed x and device routing.
+Against the full fp32 golden, 3 of 32 rows route differently at B=32 because the bf16 mixed x moves near-tie logits.
+That is why MoE out PCC vs the golden is 0.992 there.
 
 ## Next steps
 1. HC mix chain (~50 us at B=1): shared with the attention half (hc_mix.hpp, owned elsewhere). Overlapping
