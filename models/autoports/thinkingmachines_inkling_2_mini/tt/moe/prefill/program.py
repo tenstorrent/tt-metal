@@ -79,11 +79,10 @@ def program(
             raise ValueError("Expected packed [32,32] FP32 tiled outer factors")
     if planes not in (1, 8):
         raise ValueError("Expected 1 or 8 expert planes")
-    if resident and "8" in experiment and planes != 8:
-        raise ValueError("Mask reuse requires eight product planes")
-    if planes == 8 and not (
-        resident and experiment in ("TMXACD", "TMXACDO", "TMXACD8", "TMXACDO8") and precise_norm and precise_situ
-    ):
+    if resident and set("89").intersection(experiment) and planes != 8:
+        raise ValueError("Mask reuse and pipelining require eight product planes")
+    modes = {"TMXACD" + x + y for x in ("", "O") for y in ("", "8", "9", "89")}
+    if planes == 8 and not (resident and experiment in modes and precise_norm and precise_situ):
         raise ValueError("Eight expert planes require resident TMXACD with corrected SiTU and normalization")
     team = "T" in experiment
     router_pair = "E" in experiment
@@ -144,11 +143,12 @@ def program(
         "W": "W13_STREAM",
         "S": "DISJOINT",
         "8": "CACHE",
+        "9": "AHEAD",
     }
     short_flags = {"F": "COUNT8", "L": "LOOKAHEAD", "Z": "PAD_LAST", "Q": "ROUTE_QUARTERS"}
     quarters = "Q" in experiment
     if resident and set(experiment) - test_flags.keys():
-        raise ValueError("Expected resident XA diagnostics P M X A T U C D V G R B I J K E H N Y O W S 8")
+        raise ValueError("Expected resident XA diagnostics P M X A T U C D V G R B I J K E H N Y O W S 8 9")
     if experiment and not resident:
         if set(experiment) - short_flags.keys():
             raise ValueError("Expected short XA diagnostics F, L, Z or Q")

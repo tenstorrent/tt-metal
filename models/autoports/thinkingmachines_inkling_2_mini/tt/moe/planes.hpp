@@ -123,7 +123,22 @@ __attribute__((noinline)) void masked_input(const uint32_t* __restrict__ src, ui
 template <uint32_t X, uint32_t W, uint32_t Columns = 1>
 inline void precise_product(uint32_t x, uint32_t w, uint32_t dst) {
     DataflowBuffer split(60);
+#ifdef INK_MOE_AHEAD
+    // Gate/up inputs are published in multiples of eight tiles.
+    // Down inputs are published by nine-tile expert stripe. Relay
+    // the address once at the start of each contiguous group so PACK
+    // can overlap the next mask with the current UNPACK.
+    static_assert(X == 0 || X == 47 || X == 56);
+    constexpr uint32_t group_size = X == 0 ? 8 : 9;
+    static uint32_t group;
+    const auto j = x % group_size;
+    if (j == 0) {
+        group = DataflowBuffer(X).get_tile_address(x);
+    }
+    [[maybe_unused]] const auto addr = group + j * 2048;
+#else
     [[maybe_unused]] const auto addr = DataflowBuffer(X).get_tile_address(x);
+#endif
     split.reserve_back(8);
 #ifdef TRISC_PACK
     masked_input(reinterpret_cast<const uint32_t*>(addr), reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4));

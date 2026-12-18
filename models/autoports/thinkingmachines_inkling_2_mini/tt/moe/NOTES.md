@@ -82,6 +82,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 22:34 | Preserve 15 additional activation bits in W2 | 0.2 | 0.07 | Both native programs compiled. Verified 23068672 synthetic values, 3538944 weighted activation values and 4194304 lanes through the compiled host decoder. |
 | 22:39 | Reuse cleared masks between projections | 0.10 | 0.07 | Five native decoder instruction streams unchanged with the option off. Verified 5000 ring slots on the host with FINE_A. |
 | 22:44 | Reuse masks for both W13 projections in the team | 0.1 | 0.03 | Compiled paired FINE_A and unpaired two-term variants. The five native streams for the original TMXACD match. |
+| 22:46 | Overlap input masking and consumption | 0.10 | 0.05 | AHEAD compiles for both programs with FINE_A. Masked narrow instructions unchanged with the option off. |
+| 22:48 | First joint masked projections | 0.05 | 0.006 | a92f48f87c failed during JIT. Enabled TRISC2 RVV in the isolated decoder descriptor. |
 
 ### Device results on 8f3296e606b
 
@@ -514,3 +516,7 @@ The narrow precision probe accepts CACHE under --planes 8. It clears CB60 once a
 The resident diagnostic accepts TMXACDO to interleave gate and up weights in the eight-plane projection and reuse each set of input masks for both accumulators. The suffix 8 in TMXACD8 and TMXACDO8 clears the mask ring once per invocation and reuses its zero faces. The original TMXACD diagnostics and launch remain available.
 
 At 2048 tokens, 98 W13 blocks and 410 W2 blocks per worker require 17802 masks. Pairing cuts this to 10746 with the same K and product order in each destination. The combined variant lowers the minimum mask write service from 6.75 to 2.29 ms per invocation without FINE_A, or 99.0 MB per worker. Matrix and DRAM bounds remain unchanged.
+
+The narrow descriptor in tt.moe.probe.program lacked the RVV setting of the integrated decoder and wide programs. This affected the decoder comparison in both precision probes. No expert kernels ran in a92f48f87c.
+
+AHEAD on the narrow probe, or the suffix 9 in resident prefill diagnostics, transfers one input address per contiguous eight-tile W13 or nine-tile W2 group. PACK can then prepare the next masked tile before UNPACK retires the current one. Credits in CB60 still protect both slots in prefill and all three in decode. The minimum matrix and L1 times stay the same. Perfect overlap can hide 7 of 8 W13 products and 8 of 9 W2 products during masking.
