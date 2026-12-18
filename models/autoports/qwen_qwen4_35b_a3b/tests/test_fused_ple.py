@@ -107,15 +107,24 @@ def main():
         out_g, _ = golden_step(Lw, LI, hin_all, emb_all, st_full)
         print(f"golden_step vs dump ple_out_hyper: PCC {pcc(out_g[9:], out_ref[9:]):.7f}")
         # ---- timing of the host side for 32 users (ids + gather), warm and a fresh set of tokens
-        hp2 = PleHost(ref, LI)
-        for r in range(32):
-            hp2.fresh(r)
-        tt = []
-        for k in range(5):
-            t0 = time.perf_counter()
-            hp2.emb_step({r: int(toks[(7 * r + 13 * k) % n]) for r in range(32)})
-            tt.append((time.perf_counter() - t0) * 1e3)
-        print(f"host emb_step (32 users) ms: {[round(x, 2) for x in tt]} (ids {hp2.t_ids*1e3/5:.3f} ms avg)")
+        for pre in (False, True) if os.environ.get("PLE_PRELOAD", "0") == "1" else (False,):
+            hp2 = PleHost(ref, LI, preload=pre)
+            assert torch.equal(hp2.gather(ids_all[:40]), emb_all[:40])
+            for r in range(32):
+                hp2.fresh(r)
+            tt = []
+            g = torch.Generator().manual_seed(int(time.time()))
+            for k in range(5):  # random tokens: mostly table rows never touched before (cold for the mmap)
+                tk = torch.randint(0, 248320, (32,), generator=g)
+                t0 = time.perf_counter()
+                hp2.emb_step({r: int(tk[r]) for r in range(32)})
+                tt.append((time.perf_counter() - t0) * 1e3)
+            extra = f", preload {hp2.t_preload:.1f} s" if pre else ""
+            print(
+                f"host emb_step (32 users, preload={pre}) ms: {[round(x, 2) for x in tt]}"
+                f" (ids {hp2.t_ids*1e3/5:.3f} ms avg{extra})"
+            )
+            del hp2
 
         # ---- device
         sh = GdnShared(md)

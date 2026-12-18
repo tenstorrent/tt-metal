@@ -9,6 +9,7 @@ import math
 import os
 import time
 
+import numpy as np
 import torch
 from tt.fused.common import GRID_X, GRID_Y, CBAlloc, crs, f32_bits
 from tt.fused.lmhead import bank_rows
@@ -285,14 +286,31 @@ class PleHost:
     ref: reference Qwen4Ref (host tables, mmap). ctx[slot] = last 2 token ids (EOS-padded for a fresh sequence);
     prefill leaves it in Qwen4State.ple_ctx, which can be passed as ctx."""
 
-    def __init__(self, ref, li=1, ctx=None):
+    def __init__(self, ref, li=1, ctx=None, preload=False):
         self.ref, self.li = ref, li
         c = ref.cfg
         self.eos, self.n, self.hpn = c.eos, c.ngram_size, c.heads_per_ngram
         assert self.n == 3
-        self.mult, self.sizes, self.offs, _, _ = ref._ple_meta(li)
+        self.mult, self.sizes, self.offs, shards, self.ssz = ref._ple_meta(li)
+        # int16 views of the bf16 table shards; preload copies them into RAM (41 GB for layer 1): a random row from
+        # the mmap costs a disk read when not in the page cache (~70 ms for 512 cold rows vs ~0.3 ms from RAM)
+        self.tab = [s.view(torch.int16).numpy() for s in shards]
+        if preload:
+            t0 = time.perf_counter()
+            self.tab = [np.array(a) for a in self.tab]
+            self.t_preload = time.perf_counter() - t0
         self.ctx = ctx if ctx is not None else {}
         self.t_ids = self.t_gather = 0.0
+
+    def gather(self, ids):
+        """ids [n, 16] -> [n, 2048] fp32 (bf16 values); == reference ple_lookup."""
+        flat = ids.reshape(-1).numpy()
+        sh, loc = flat // self.ssz, flat % self.ssz
+        out = np.empty((flat.size, self.tab[0].shape[1]), np.int16)
+        order = np.argsort(sh, kind="stable")
+        for grp in np.split(order, np.flatnonzero(np.diff(sh[order])) + 1):
+            out[grp] = self.tab[sh[grp[0]]][loc[grp]]
+        return torch.from_numpy(out).view(torch.bfloat16).float().reshape(ids.shape[0], -1)
 
     def fresh(self, slot):
         self.ctx[slot] = torch.full((2,), self.eos, dtype=torch.long)
@@ -325,7 +343,7 @@ class PleHost:
         t0 = time.perf_counter()
         slots, ids = self.ids(tokens)
         t1 = time.perf_counter()
-        rows = self.ref.ple_lookup(self.li, ids).reshape(len(slots), -1)
+        rows = self.gather(ids)
         out = torch.zeros(32, H)
         out[slots] = rows
         self.t_ids += t1 - t0
