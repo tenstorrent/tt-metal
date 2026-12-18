@@ -5,7 +5,9 @@
 // Segment s covers tile rows t0..t1 of user b (t0 = lo/32, t1 = pos/32, lo = sliding ? max(0,pos-1023) : 0),
 // split into nch = ceil(nt/KB) chunks of KB tile rows (the last chunk is padded and masked).
 // All chunks of all segments form one sequence of U units, cut into Neff = min(N, U) contiguous core ranges
-// [cs(c), cs(c+1)), cs(c) = floor(c*U/Neff). A (core, segment) intersection is a piece; each piece yields one
+// [cs(c), cs(c+1)), cs(c) = floor(c*U/Neff); or, with a cumulative weight table cw[0..N] (cw[N] = 65536, every
+// core weighted so that it gets >= 1 unit), cs(c) = floor(U*cw[c]/65536) when U >= WMIN_UNITS * N.
+// A (core, segment) intersection is a piece; each piece yields one
 // partial per q head of the group, sent to the reducers of that head at slot = (pieces of earlier users in group g)
 // + (core - first core of the segment).
 // One sweep over cores and segments (no divisions in the loop) fills per-segment tables.
@@ -16,16 +18,25 @@ namespace attn {
 
 constexpr uint32_t BMAX = 16;
 constexpr uint32_t SMAX = 128;  // BMAX * max groups (8)
+constexpr uint32_t WMIN_UNITS = 4;  // weighted split only when U >= WMIN_UNITS * N
 
 struct Plan {
     uint32_t B, G, N, KB, U, Neff;
+    const volatile uint32_t* cw;  // cumulative core weights (or nullptr: even split)
     bool sliding;
     int32_t pos[BMAX];
     uint32_t lo[BMAX], t0[BMAX], nt[BMAX], nch[BMAX], ubase[BMAX + 1];
     uint8_t first_core[SMAX], last_core[SMAX], slot0[SMAX];
     uint8_t tot[8];  // pieces per group
 
-    void init(const volatile int32_t* p, uint32_t B_, uint32_t G_, uint32_t N_, uint32_t KB_, bool sliding_) {
+    void init(
+        const volatile int32_t* p,
+        uint32_t B_,
+        uint32_t G_,
+        uint32_t N_,
+        uint32_t KB_,
+        bool sliding_,
+        const volatile uint32_t* cw_ = nullptr) {
         B = B_;
         G = G_;
         N = N_;
@@ -51,6 +62,7 @@ struct Plan {
         ubase[BMAX] = u;
         U = u;
         Neff = U < N ? U : N;
+        cw = (cw_ != nullptr && cw_[N] == 65536 && U >= WMIN_UNITS * N) ? cw_ : nullptr;
         for (uint32_t g = 0; g < 8; ++g) {
             tot[g] = 0;
         }
@@ -59,9 +71,13 @@ struct Plan {
         }
         // sweep: c = current core, nxt = cs(c + 1) maintained incrementally
         const uint32_t q0 = U / Neff, r0 = U % Neff;
-        uint32_t c = 0, nxt = q0, rem = r0;
+        uint32_t c = 0, nxt = cw ? core_start(1) : q0, rem = r0;
         auto advance = [&]() {
             ++c;
+            if (cw) {
+                nxt = core_start(c + 1);
+                return;
+            }
             nxt += q0;
             rem += r0;
             if (rem >= Neff) {
@@ -91,7 +107,12 @@ struct Plan {
         }
     }
     uint32_t seg_start(uint32_t b, uint32_t g) const { return ubase[b] + g * nch[b]; }
-    uint32_t core_start(uint32_t c) const { return (c * U) / Neff; }  // c*U < 2^32 for U <= 65536*... (N <= 110)
+    uint32_t core_start(uint32_t c) const {
+        if (cw) {
+            return (U * cw[c]) >> 16;  // U < 2^16
+        }
+        return (c * U) / Neff;
+    }
     uint32_t npieces(uint32_t b, uint32_t g) const {
         return nch[b] ? (uint32_t)(last_core[b * G + g] - first_core[b * G + g] + 1) : 0;
     }

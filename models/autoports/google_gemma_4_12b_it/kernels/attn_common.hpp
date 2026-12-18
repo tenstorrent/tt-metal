@@ -66,6 +66,8 @@ constexpr uint32_t RA_ISHUB = 51;
 // q rows of all users [B][16 heads][hd] gathered on the hub and multicast to every chunk core (small B), 0 = off
 constexpr uint32_t RA_QALL = 52;
 constexpr uint32_t RA_COUNT = 53;
+// common runtime args: [0, N_XY) xy of the chunk cores, then N + 1 cumulative plan-core weights (sum 65536)
+constexpr uint32_t N_XY = 90;
 
 constexpr uint32_t NONE = 0xFFFFFFFFu;
 constexpr uint32_t HK_NONE = 0, HK_Q = 1, HK_K = 2, HK_V = 3, HK_KV = 4;

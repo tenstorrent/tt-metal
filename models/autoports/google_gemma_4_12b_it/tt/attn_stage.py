@@ -10,6 +10,7 @@ Usage:
     st = AttnStage(dev, cfg, weights, bufs, layout)  # once, after the KV cache exists: L1 buffers, RoPE tables
     kernels, cbs, sems, qkv_table, attn_units = st.build(layer, th, kv, inputs)   # per layer and tile height
 """
+import json
 import os
 
 import torch
@@ -68,6 +69,8 @@ CB_RSCR = 42
 CB_OSTG = 43
 CB_NEG = 44
 RA_COUNT = 53
+N_XY = 90  # common runtime args: xy of the chunk cores, then the plan weights
+READ_WEIGHTS = {}  # "x,y" -> relative K/V read rate (empty: even split)
 HK_NONE, HK_Q, HK_K, HK_V, HK_KV = range(5)
 NONE = 0xFFFFFFFF
 SEM_QKV, SEM_H, SEM_HUB, SEM_PART, SEM_OUT = 8, 9, 10, 11, 12
@@ -170,6 +173,7 @@ class AttnStage:
         # chunk cores: all cores of the columns without M cores (column-major)
         self.cores = [ttnn.CoreCoord(x, y) for x in range(g.x) if x not in mcols for y in range(g.y)]
         self.N = len(self.cores)
+        assert self.N == N_XY, self.N
         # reducers per q head (sliding, full): each owns HDT / RPH output tiles
         rph = os.environ.get("ATTN_RPH", "2,4").split(",")
         self.rph = {False: int(rph[0]), True: int(rph[1])}
@@ -320,6 +324,30 @@ class AttnStage:
         )
         return kernels, cbs, sems, self.qkv_table(full), units
 
+    def plan_weights(self, nplan, plan_of):
+        """Cumulative plan-core weights (N + 1 words, last 65536) for the K/V split, or zeros (even split).
+
+        Per-core read rates differ with the core's place on the NoC (measured: on NOC0 the rows nearest below the
+        DRAM endpoints read up to ~2.5x faster than the top rows), so cores get work in proportion to their rate.
+        ATTN_WEIGHTS: off | path of a json {"x,y": weight}; default READ_WEIGHTS."""
+        src = os.environ.get("ATTN_WEIGHTS", "default")
+        if src == "off":
+            return [0] * (nplan + 1)
+        table = READ_WEIGHTS if src == "default" else {k: float(v) for k, v in json.load(open(src)).items()}
+        if not table:
+            return [0] * (nplan + 1)
+        core_of = {j: i for i, j in plan_of.items()}
+        w = [table.get(f"{self.cores[core_of[j]].x},{self.cores[core_of[j]].y}", 1.0) for j in range(nplan)]
+        avg = sum(w) / nplan
+        w = [max(v, avg / 3) for v in w]  # every core >= 1 unit when U >= 4N
+        tot = sum(w)
+        cw, acc = [0], 0.0
+        for v in w:
+            acc += v
+            cw.append(int(round(acc / tot * 65536)))
+        cw[-1] = 65536
+        return cw
+
     def build_stage(
         self, full, B, k_cache, v_cache, positions, page_table, nw, attn_addr, th=16, dbg=True, fidelity=None
     ):
@@ -440,7 +468,7 @@ class AttnStage:
                 compile_time_args=ct,
                 defines=defines,
                 runtime_args=args,
-                common_runtime_args=list(self.xy),
+                common_runtime_args=list(self.xy) + self.plan_weights(nplan, plan_of),
             )
             kernels += [
                 ttnn.KernelDescriptor(

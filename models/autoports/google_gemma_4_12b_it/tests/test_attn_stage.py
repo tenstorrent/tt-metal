@@ -522,6 +522,8 @@ def main():
         log("harness ready; chunk cores", H.st.N)
         cases = []
         b16 = [0, 1, 31, 32, 33, 100, 511, 1000, 1023, 1024, 1025, 1200, 1400, 1500, 1534, 1535]
+        if args.cases == "s16":
+            cases = [("golden", 16, b16)]
         if args.cases == "smoke":
             cases = [("golden", 1, [5]), ("golden", 1, [200])]
         if args.cases in ("short", "all"):

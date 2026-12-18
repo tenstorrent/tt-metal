@@ -34,7 +34,7 @@ void kernel_main() {
     const uint32_t scr = get_write_ptr(CB_RSCR);
     read_positions(get_arg_val<uint32_t>(RA_POS), scr);
     volatile int32_t* pos = reinterpret_cast<volatile int32_t*>(scr);
-    P.init(pos, B, G, N, KB, SLIDING);
+    P.init(pos, B, G, N, KB, SLIDING, reinterpret_cast<const volatile uint32_t*>(get_common_arg_addr(N_XY)));
     const uint32_t np = core_pieces(P, C, pcs, MAXP);
 
     // plan for compute
