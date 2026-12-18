@@ -23,6 +23,68 @@ def rounded(x):
     return x.bfloat16().float()
 
 
+def two_terms(x):
+    hi = rounded(x)
+    return hi + rounded(x - hi)
+
+
+def cache_conv(x, weight):
+    # Compute the current projection in FP32 with BF16 lagged history.
+    taps = weight[:, 0].flip(-1)
+    taps[:, 0] = rounded(taps[:, 0] + 1)
+    hist = F.pad(rounded(x), (0, 0, 3, 0)).unfold(0, 4, 1).flip(-1)
+    hist[..., 0] = x
+    return (hist * taps).sum(-1) * (5**-0.5)
+
+
+def cache_dynamic(x, source, static, projection_weight):
+    taps = static.T.contiguous()
+    taps[:, 0] = rounded(taps[:, 0] + 1)
+    dynamic = F.linear(source, projection_weight).view(len(x), -1, 4)
+    combined = taps.view(dynamic.shape[1], -1, 4) + dynamic.unsqueeze(-2)
+    hist = F.pad(rounded(x), (0, 0, 3, 0)).unfold(0, 4, 1).flip(-1)
+    hist[..., 0] = x
+    return ((hist.reshape_as(combined) * combined).sum(-1) / 3).reshape_as(x)
+
+
+def experts(ref, index, inputs, w, modes, data):
+    # The scaled expert cache reconstructs FP32 weights exactly. For each
+    # activation cast use the down matrix's outer factor before rounding,
+    # then cancel it because this CPU matrix already contains that factor.
+    x = torch.cat(inputs)
+    if not any({"S", "XA"} & m for m in modes):
+        return model.moe(x, w, ref.cfg, data)
+    cfg = ref.cfg
+    key = f"layers.{index}.mlp.experts.w2_weight"
+    factor = torch.ones(cfg.n_routed_experts)
+    if key + "_amax" in ref.ckpt.files:
+        factor = ref.ckpt.raw(key + "_amax").float() / ref.ckpt.raw(key + "_outer_scale_denominator").float()
+    assert factor.numel() == cfg.n_routed_experts and (factor > 0).all()
+    factor = factor.flatten()
+    mode = torch.tensor([2 if "XA" in m else 1 if "S" in m else 0 for m in modes]).repeat_interleave(len(inputs[0]))
+    scores = F.linear(x, w["mlp.gate.weight"]).sigmoid()
+    ids = torch.topk(scores + w["mlp.gate.bias"], cfg.num_experts_per_tok, sorted=False).indices
+    routes = scores.gather(1, ids)
+    routes = routes / (routes.sum(1, keepdim=True) + 1e-20) * cfg.route_scale
+    data["router_ids"] = ids
+    output = torch.zeros_like(x)
+    for e in range(cfg.n_routed_experts):
+        slot, token = torch.where(ids.T == e)
+        if token.numel() == 0:
+            continue
+        row = mode[token, None]
+        pair = F.linear(x[token], w["mlp.experts.w13_weight"][e])
+        gate, up = pair[:, ::2].contiguous(), pair[:, 1::2].contiguous()
+        activation = model.softcap(gate, cfg.mlp_gate_softcap) * gate.sigmoid() * model.softcap(up, cfg.mlp_up_softcap)
+        route = routes[token, slot, None]
+        scaled = activation * route * factor[e]
+        cast = torch.where(row == 1, rounded(scaled), two_terms(scaled))
+        inputs2 = torch.where(row == 0, activation, cast / factor[e])
+        y = F.linear(inputs2, w["mlp.experts.w2_weight"][e])
+        output.index_add_(0, token, torch.where(row == 0, y * route, y))
+    return output
+
+
 def control(x, message, weights, name, eps, modes):
     if "ctrl" not in modes:
         return model.controller(x, message, weights, name, eps)
@@ -60,8 +122,14 @@ def page_probability(q, k, v, rel, proj, sink, window):
 
 
 def attention(q, k, v, rel, proj, sink, window, *, modes):
-    if "kv" in modes:
-        k, v = rounded(k), rounded(v)
+    if "kv" in modes or "kcache" in modes:
+        k = rounded(k)
+    if "kv" in modes or "vcache" in modes:
+        v = rounded(v)
+    if "k2" in modes:
+        k = two_terms(k)
+    if "v2" in modes:
+        v = two_terms(v)
     if "qrel" in modes:
         q, rel = rounded(q), rounded(rel)
     fun = page_probability if "prob" in modes else model.attention
@@ -72,6 +140,8 @@ def projection(modes):
     # Bind a private copy of self_attention's globals, leaving model.* intact.
     fn = model.self_attention
     env = dict(fn.__globals__, attention=partial(attention, modes=modes))
+    if "raw" in modes:
+        env.update(short_conv=cache_conv, dynamic_conv=cache_dynamic)
     return FunctionType(fn.__code__, env)
 
 
@@ -112,12 +182,18 @@ def prepare(ref, state, w, index, p, modes, project):
     normalized = []
     for y, kind in zip(inputs, "qkv"):
         y = model.rms(y, eps, w["attn_norm.weight" if local else f"{kind}_input_norm.weight"])
+        if "qo" in modes:
+            y = two_terms(y)
         normalized.append(rounded(y) if "qkv" in modes or kind in modes else y)
     save = {}
     out = project(normalized, w, cfg, local, save)
-    if "out" in modes or "gate" in modes:
+    if {"out", "gate", "qo", "gate2"} & modes:
         gate = save["gate"]
+        if "gate2" in modes:
+            gate = two_terms(gate)
         gated = save["context"].flatten(1) * (rounded(gate) if "gate" in modes else gate)
+        if "qo" in modes:
+            gated = two_terms(gated)
         out = F.linear(rounded(gated) if "out" in modes else gated, w["attn.wo_ud.weight"])
     residual = model.short_conv(out, w["attn_sconv.weight"])
     if index % cfg.n_layers_per_attn_res_block == 0:
@@ -128,7 +204,9 @@ def prepare(ref, state, w, index, p, modes, project):
     if p:
         read = control(read, messages[:, 3], w, "mlp", eps, modes)
     activation = model.rms(read, eps, w["mlp_norm.weight"])
-    if "mlp" in modes:
+    if "XA" in modes:
+        activation = two_terms(activation)
+    if "mlp" in modes or "S" in modes:
         activation = rounded(activation)
     return activation, residual
 
@@ -153,7 +231,29 @@ def run(args):
     )
     names = args.variants.split(",")
     modes = [set(n.split("+")) for n in names]
-    supported = {"fp32", "qkv", "q", "k", "v", "qrel", "kv", "ctrl", "out", "gate", "prob", "mlp"}
+    supported = {
+        "fp32",
+        "qkv",
+        "q",
+        "k",
+        "v",
+        "qrel",
+        "kv",
+        "ctrl",
+        "out",
+        "gate",
+        "prob",
+        "mlp",
+        "qo",
+        "kcache",
+        "vcache",
+        "k2",
+        "v2",
+        "gate2",
+        "raw",
+        "S",
+        "XA",
+    }
     if any(not mode <= supported for mode in modes):
         raise ValueError(f"Unknown rounding term. Expected a subset of {sorted(supported)}")
     functions = [projection(m) for m in modes]
@@ -166,9 +266,9 @@ def run(args):
     for visit, (index, p) in enumerate(ref.visits()):
         w = ref.ckpt.layer(index)
         inputs, skips = zip(*(prepare(ref, s, w, index, p, m, f) for s, m, f in zip(states, modes, functions)))
-        # Run the unmodified experts once over independent rows from each branch.
+        # Run the expert matrices once over independent rows from each branch.
         data = {}
-        output = model.moe(torch.cat(inputs), w, cfg, data)
+        output = experts(ref, index, inputs, w, modes, data)
         original = load(src / f"layer_{visit:02d}.pt")
         targets = original["router_ids"][: args.rows].sort(-1).values
         expected = original["output"][: args.rows]

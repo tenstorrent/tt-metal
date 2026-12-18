@@ -43,6 +43,7 @@ def build(
     dual=False,
     low_wo=False,
     grouped_prologue=False,
+    low_gate=False,
 ):
     coords, cores = workers(72)
     physical = [mesh.worker_core_from_logical_core(c) for c in coords]
@@ -75,7 +76,8 @@ def build(
             + ([("INKLING_PIPELINED_QK", "1")] if pipeline and fixed else [])
             + ([("INKLING_DUAL_KV", "1")] if dual and fixed else [])
             + ([("INKLING_LOW_WO", "1")] if low_wo else [])
-            + ([("INKLING_PROLOGUE_GROUPS", "1")] if grouped_prologue and fixed else []),
+            + ([("INKLING_PROLOGUE_GROUPS", "1")] if grouped_prologue and fixed else [])
+            + ([("INKLING_LOW_GATE", "1")] if low_gate else []),
         )
 
     return ttnn.ProgramDescriptor(
@@ -87,7 +89,7 @@ def build(
         cbs=[
             buffer(cores, 16, ttnn.float32, 1),
             buffer(cores, 3, ttnn.bfloat16, 24),
-            *attention_buffers(cores, fixed=fixed),
+            *attention_buffers(cores, fixed=fixed, low_gate=low_gate),
         ],
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)],
     )
@@ -130,6 +132,7 @@ def check(
     dual=False,
     low_wo=False,
     grouped_prologue=False,
+    low_gate=False,
     last_position=False,
 ):
     g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, map_location="cpu")
@@ -213,6 +216,7 @@ def check(
         dual=dual,
         low_wo=low_wo,
         grouped_prologue=grouped_prologue,
+        low_gate=low_gate,
     )
     ttnn.generic_op(tensors, desc)
     ttnn.synchronize_device(mesh)
@@ -296,6 +300,7 @@ def check(
             dual=dual,
             low_wo=low_wo,
             grouped_prologue=grouped_prologue,
+            low_gate=low_gate,
         )
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, timed), repeats=16)
         floor = batch * (tokens[0] if full else min(tokens[0], 1023)) * 1024 / 512000
@@ -310,7 +315,9 @@ def check(
         return vectors.clone(), result.clone()
 
 
-def deterministic(mesh, checkpoint, directory, fast, poly_exp, teams, pipeline, dual, low_wo, grouped_prologue):
+def deterministic(
+    mesh, checkpoint, directory, fast, poly_exp, teams, pipeline, dual, low_wo, grouped_prologue, low_gate
+):
     differences = 0
     for visit in (0, 5):
         for pos in (127, 128, 255, 256, 257, 384, 578, 1024, 4096, 32768):
@@ -333,6 +340,7 @@ def deterministic(mesh, checkpoint, directory, fast, poly_exp, teams, pipeline, 
                     dual=dual,
                     low_wo=low_wo,
                     grouped_prologue=grouped_prologue,
+                    low_gate=low_gate,
                 )
 
             base, solo = test(1, False)
@@ -362,6 +370,7 @@ def main():
     p.add_argument("--dual", action="store_true")
     p.add_argument("--grouped-prologue", action="store_true")
     p.add_argument("--low-wo", action="store_true")
+    p.add_argument("--low-gate", action="store_true")
     p.add_argument("--timing", action="store_true")
     p.add_argument("--chunk", action="store_true")
     p.add_argument("--coverage", action="store_true")
@@ -388,6 +397,7 @@ def main():
                 args.dual,
                 args.low_wo,
                 args.grouped_prologue,
+                args.low_gate,
             )
             return
         if args.coverage:
@@ -409,6 +419,7 @@ def main():
                         dual=args.dual,
                         low_wo=args.low_wo,
                         grouped_prologue=args.grouped_prologue,
+                        low_gate=args.low_gate,
                     )
                 for mask in ([1, 7, 15], [0, 2, 8, 14], [0], []):
                     tokens = [p if i in mask else -1 for i, p in enumerate(boundaries)]
@@ -427,6 +438,7 @@ def main():
                         dual=args.dual,
                         low_wo=args.low_wo,
                         grouped_prologue=args.grouped_prologue,
+                        low_gate=args.low_gate,
                     )
             return
         if args.chunk:
@@ -448,6 +460,7 @@ def main():
                         dual=args.dual,
                         low_wo=args.low_wo,
                         grouped_prologue=args.grouped_prologue,
+                        low_gate=args.low_gate,
                     )
             return
         if args.timing:
@@ -469,6 +482,7 @@ def main():
                         dual=args.dual,
                         low_wo=args.low_wo,
                         grouped_prologue=args.grouped_prologue,
+                        low_gate=args.low_gate,
                     )
             return
         for visit in (0, 5, 18, 23, 47):
@@ -487,6 +501,7 @@ def main():
                 dual=args.dual,
                 low_wo=args.low_wo,
                 grouped_prologue=args.grouped_prologue,
+                low_gate=args.low_gate,
             )
             check(
                 mesh,
@@ -503,6 +518,7 @@ def main():
                 dual=args.dual,
                 low_wo=args.low_wo,
                 grouped_prologue=args.grouped_prologue,
+                low_gate=args.low_gate,
             )
     finally:
         ttnn.close_mesh_device(mesh)

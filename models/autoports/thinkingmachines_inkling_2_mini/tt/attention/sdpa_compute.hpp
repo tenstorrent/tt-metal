@@ -38,7 +38,7 @@ inline void reduce_users(unsigned worker, unsigned batch, bool full) {
     DataflowBuffer gathered(30), out(31);
     out.reserve_back(4);
     for (unsigned u = task.first; u < task.stop; ++u) {
-        gathered.wait_front(7);
+        gathered.wait_front(combination_pages);
         auto src = gathered.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
         combine(
@@ -56,7 +56,7 @@ inline void reduce_users(unsigned worker, unsigned batch, bool full) {
         consumed.push_back(4);
         consumed.wait_front(4);
         consumed.pop_front(4);
-        gathered.pop_front(7);
+        gathered.pop_front(combination_pages);
     }
     out.push_back(4);
 }
@@ -76,7 +76,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
             unsigned users = 1;
 #endif
             for (unsigned u = 0; u < users; ++u) {
-                gathered.wait_front(7);
+                gathered.wait_front(combination_pages);
                 auto src = gathered.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
                 combine(
@@ -96,7 +96,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
                 consumed.wait_front(5);
                 consumed.pop_front(5);
 #endif
-                gathered.pop_front(7);
+                gathered.pop_front(combination_pages);
             }
             out.push_back(4);
         }

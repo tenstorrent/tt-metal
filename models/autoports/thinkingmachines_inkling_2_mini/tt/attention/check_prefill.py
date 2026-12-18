@@ -50,6 +50,7 @@ def check(
     dynamic=False,
     poly_exp=False,
     low_wo=False,
+    low_gate=False,
     last_position=False,
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
@@ -112,6 +113,7 @@ def check(
             dynamic=dynamic,
             poly_exp=poly_exp,
             low_wo=low_out,
+            low_gate=low_gate,
             full=full,
             wide=wide,
             audit=audit,
@@ -242,6 +244,7 @@ def main():
     parser.add_argument("--dynamic", action="store_true")
     parser.add_argument("--poly-exp", action="store_true")
     parser.add_argument("--low-wo", action="store_true")
+    parser.add_argument("--low-gate", action="store_true")
     parser.add_argument("--orders", action="store_true")
     parser.add_argument("--edge", action="store_true")
     parser.add_argument("--repeats", type=int, choices=(8, 16, 32, 64, 128), default=8)
@@ -280,6 +283,7 @@ def main():
                     last_position=args.edge,
                     poly_exp=args.poly_exp,
                     low_wo=args.low_wo,
+                    low_gate=args.low_gate,
                 )
                 result = check(mesh, ckpt, g, visit, start, valid, grouped=args.grouped and not args.compare, **opts)
                 if args.edge:
@@ -296,6 +300,7 @@ def main():
                             fixed=True,
                             poly_exp=args.poly_exp,
                             low_wo=args.low_wo,
+                            low_gate=args.low_gate,
                             last_position=True,
                         )
                         torch.testing.assert_close(decoded, result[:1].expand_as(decoded), rtol=0, atol=0)
@@ -305,7 +310,16 @@ def main():
                     torch.testing.assert_close(grouped, result, atol=0, rtol=0)
                 if args.orders:
                     serial = check(
-                        mesh, ckpt, g, visit, start, valid, fixed=args.fixed, poly_exp=args.poly_exp, low_wo=args.low_wo
+                        mesh,
+                        ckpt,
+                        g,
+                        visit,
+                        start,
+                        valid,
+                        fixed=args.fixed,
+                        poly_exp=args.poly_exp,
+                        low_wo=args.low_wo,
+                        low_gate=args.low_gate,
                     )
                     delta = (serial[:valid] - result[:valid]).norm(dim=-1) / serial[:valid].norm(dim=-1)
                     print(

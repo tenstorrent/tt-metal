@@ -95,3 +95,29 @@ The optional `INKLING_TEAM_REDUCE` distributes pairs of users among the KV worke
 | Parallel reduction and pipelined QK | 0.20 | 0.11 | Paired with fast decode and the polynomial, the fixed schedule preserved exact outputs at all tested positions and batches. B1 local/global 41.74/154.64 µs, B16 193.65/1928.87 µs. |
 | Dual NoC KV | 0.10 | 0.05 | The same timing test at position 32768 with an independent writer V stream gave B1 local/global 42.78/134.50 µs and B16 196.55/1486.88 µs. Global useful KV traffic reached 48.73% and 70.52% of 512 GB/s respectively. |
 | Final position and schedule checks | 0.15 | 0.10 | The synthetic 8192-page case matched B1, B16 and dynamic wide output bitwise for both visits. CPU schedule checks passed. |
+
+### Casting attribution and gate precision
+
+The default CPU sweep processed the 553 scored rows from the 579-token fixture. Every row in the table uses the same checkpoint and IDs. Each isolated case rounds just the listed activations. The last case rounds all seven. A small local error can change downstream expert selection, so the isolated KL values cannot be added together.
+
+| BF16 perturbation | Mean KL | p95 KL | Top-1 agreement | Mean KL for 0–127 |
+|---|---:|---:|---:|---:|
+| Unrounded control | 1.55e−12 | 5.61e−12 | 100.00% | 3.57e−12 |
+| QKV projection inputs | 0.01392 | 0.03950 | 96.20% | 0.03872 |
+| WO input | 0.01863 | 0.03755 | 96.38% | 0.06577 |
+| Controller down and up inputs | 0.00473 | 0.01278 | 98.55% | 0.01518 |
+| Normalized K and V | 0.01972 | 0.03292 | 96.93% | 0.07169 |
+| Probability before PV | 0.00610 | 0.02300 | 98.01% | 0.01568 |
+| Normalized Q and relative query | 0.01173 | 0.02720 | 96.75% | 0.03057 |
+| Sigmoid gate | 0.01345 | 0.03091 | 96.75% | 0.04214 |
+| All seven | 0.01611 | 0.04289 | 96.56% | 0.05121 |
+
+In fixed decode, `INKLING_LOW_GATE` on all kernels preserves the gate as two BF16 terms using the gate owner's unused history slot and one 256-byte DMA per user and head. Fixed decode requires no additional L1. Use `low_gate=True` for fixed prefill. The diagnostic comparing variable-stripe batch schedules requires an eighth tile in CB30 for this option.
+
+Additional `--variants` terms for the CPU diagnostic include `kcache` and `vcache` for a single normalized cache cast, `raw` for BF16 lagged K/V convolution history and the folded first tap, and `qo`, `gate2`, `k2`, `v2` for two-term BF16 representations. With scaled expert weights, `S` rounds the MLP input and routed activation to BF16 and `XA` retains a BF16 remainder for each. These estimates use one FP32 product on the reconstructed inputs. They do not simulate hardware reduction order or SFPU approximations.
+
+| Attempt | Estimated h | Actual h | Result |
+|---|---:|---:|---|
+| Activation attribution | 0.35 | 0.34 | Nine independent branches shared one checkpoint stream. Elapsed time was 1114.86 s on a single CPU thread. |
+| Narrow WO correction | 0.12 | 0.03 | All 40 coverage cases passed, including inactive rows. Maximum relative context error was 0.003223. |
+| Wide WO correction | 0.12 | 0.04 | Ten dynamic wide cases matched the serial outputs exactly including both BF16 terms. Both trace replay checks passed. |

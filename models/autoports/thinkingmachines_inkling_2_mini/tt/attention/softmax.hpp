@@ -149,7 +149,11 @@ inline void combine(
             for (unsigned i = 0; i < splits; ++i) {
                 acc = madd(read(rows[i].y + j), read(rows[i].maximum), acc);
             }
-            store_context(out + offset(u, j), mul(mul(acc, inv), bf16_load(input.gates[u] + j)), 512);
+            auto g = bf16_load(input.gates[u] + j);
+#ifdef INKLING_LOW_GATE
+            g = add(g, bf16_load(input.low_gate[u % gate_slots] + j));
+#endif
+            store_context(out + offset(u, j), mul(mul(acc, inv), g), 512);
         }
     }
     if (end != batch) {

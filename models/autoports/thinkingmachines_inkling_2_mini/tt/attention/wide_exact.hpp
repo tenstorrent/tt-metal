@@ -15,6 +15,9 @@ struct alignas(64) Ordered {
     uint32_t scale[32];
     float bias_row[160];
     uint16_t gates[128];
+#ifdef INKLING_LOW_GATE
+    uint16_t low_gate[128];
+#endif
 };
 constexpr unsigned ordered_pages = 131;
 static_assert(sizeof(Ordered) <= ordered_pages * 4096);
@@ -156,7 +159,12 @@ inline void combine_ordered(
             }
             auto g = gate(read(input.gate[j / 32] + tile_offset(i, (j % 32) / 16)));
             bf16_store(state.gates + j, g);
-            store_context(out + offset(i, j), mul(mul(acc, inv), bf16_load(state.gates + j)), 4096);
+            auto hi = bf16_load(state.gates + j);
+#ifdef INKLING_LOW_GATE
+            bf16_store(state.low_gate + j, sub(g, hi));
+            hi = add(hi, bf16_load(state.low_gate + j));
+#endif
+            store_context(out + offset(i, j), mul(mul(acc, inv), hi), 4096);
         }
     }
 }

@@ -45,7 +45,12 @@ inline void transform(Inputs& a, Output& result, unsigned i, unsigned worker, bo
     result.pages[i] = (worker >= 12 && worker < 16 && pos != UINT32_MAX) ? a.pages[i][(pos / 128) % 16] : 0;
     if (worker >= 16) {
         for (unsigned j = 0; j < width; j += lanes) {
-            bf16_store(result.y[i] + j, gate(read(a.x[i] + j)));
+            auto g = gate(read(a.x[i] + j));
+            bf16_store(result.y[i] + j, g);
+#ifdef INKLING_LOW_GATE
+            // Gate owners have no convolution history. Reuse that row for the low term.
+            bf16_store(result.raw[i] + j, sub(g, bf16_load(result.y[i] + j)));
+#endif
         }
         return;
     }

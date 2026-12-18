@@ -44,7 +44,7 @@ inline void read_slices(const Grid& grid, unsigned batch, bool full, bool contig
     // The reducer streams users through one 32-part slot. The pack RISC releases
     // that slot only after consuming all of the current user's partials.
     for (unsigned u = first; u < stop; ++u) {
-        cb.reserve_back(7);
+        cb.reserve_back(combination_pages);
         auto a = reinterpret_cast<volatile tt_l1_ptr Combination*>(cb.get_write_ptr());
         if (u == first) {
             noc_async_read(
@@ -56,6 +56,12 @@ inline void read_slices(const Grid& grid, unsigned batch, bool full, bool contig
             grid.remote(ProloguePlan::gate(h, u, contiguous), gate + u * 256),
             reinterpret_cast<uint32_t>(&a->gates[u][0]),
             256);
+#ifdef INKLING_LOW_GATE
+        noc_async_read(
+            grid.remote(ProloguePlan::gate(h, u, contiguous), gate + __builtin_offsetof(Output, raw) + u * 256),
+            reinterpret_cast<uint32_t>(&a->low_gate[0][0]),
+            256);
+#endif
         noc_async_read(grid.remote(51, sink + tile_offset(u, 0) * 4), reinterpret_cast<uint32_t>(&a->sinks[u][0]), 64);
         noc_async_read_barrier();
         if (u == first) {
@@ -68,14 +74,14 @@ inline void read_slices(const Grid& grid, unsigned batch, bool full, bool contig
             noc_async_read(from, reinterpret_cast<uint32_t>(&a->parts[s]), sizeof(Partial));
         }
         noc_async_read_barrier();
-        cb.push_back(7);
+        cb.push_back(combination_pages);
     }
 }
 #endif
 inline void read_combination(const Grid& grid, unsigned batch) {
     unsigned h = grid.worker - 64;
     DataflowBuffer cb(30);
-    cb.reserve_back(7);
+    cb.reserve_back(combination_pages);
     auto a = reinterpret_cast<volatile tt_l1_ptr Combination*>(cb.get_write_ptr());
     const unsigned parts = DataflowBuffer(28).get_read_ptr();
     const unsigned gate = DataflowBuffer(result_cb).get_read_ptr();
@@ -86,6 +92,12 @@ inline void read_combination(const Grid& grid, unsigned batch) {
         64);
     for (unsigned u = 0; u < batch; ++u) {
         noc_async_read(grid.remote(16 + h, gate + u * 256), reinterpret_cast<uint32_t>(&a->gates[u][0]), 256);
+#if defined(INKLING_LOW_GATE) && !defined(INKLING_FIXED_SPLITS)
+        noc_async_read(
+            grid.remote(16 + h, gate + __builtin_offsetof(Output, raw) + u * 256),
+            reinterpret_cast<uint32_t>(&a->low_gate[u][0]),
+            256);
+#endif
         noc_async_read(grid.remote(51, sink + tile_offset(u, 0) * 4), reinterpret_cast<uint32_t>(&a->sinks[u][0]), 64);
     }
     noc_async_read_barrier();
@@ -95,7 +107,7 @@ inline void read_combination(const Grid& grid, unsigned batch) {
         noc_async_read(from, reinterpret_cast<uint32_t>(&a->parts[s]), sizeof(Partial));
     }
     noc_async_read_barrier();
-    cb.push_back(7);
+    cb.push_back(combination_pages);
 }
 
 template <typename KV>

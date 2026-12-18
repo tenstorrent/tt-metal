@@ -27,6 +27,7 @@ def launch(
     dynamic=False,
     poly_exp=False,
     low_wo=None,
+    low_gate=False,
 ):
     coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(coords[0], coords[87]), ttnn.CoreRange(coords[88], coords[95])])
@@ -68,6 +69,8 @@ def launch(
             flags.append(("INKLING_FIXED_SPLITS", "1"))
         if low_wo is not None:
             flags.append(("INKLING_LOW_WO", "1"))
+        if low_gate:
+            flags.append(("INKLING_LOW_GATE", "1"))
         if poly_exp:
             flags.append(("INKLING_POLY_EXP", "1"))
         if dynamic:

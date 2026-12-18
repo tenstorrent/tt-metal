@@ -30,6 +30,7 @@ def run(
     dynamic=False,
     poly_exp=False,
     low_wo=None,
+    low_gate=False,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -52,6 +53,8 @@ def run(
         raise ValueError((x.shape, out.shape, rows))
     if pages.shape[-1] % 8 or pages.shape[-1] * 128 < start + valid_rows:
         raise ValueError(pages.shape)
+    if low_gate and not fixed:
+        raise ValueError("Gate correction requires the fixed attention schedule")
     if low_wo is not None:
         if (
             not fixed
@@ -89,6 +92,7 @@ def run(
             dynamic,
             poly_exp,
             low_wo,
+            low_gate,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
@@ -116,7 +120,8 @@ def run(
             runtime,
             defines=([("INKLING_FIXED_SPLITS", "1")] if fixed else [])
             + ([("INKLING_POLY_EXP", "1")] if poly_exp else [])
-            + ([("INKLING_LOW_WO", "1")] if low_wo is not None else []),
+            + ([("INKLING_LOW_WO", "1")] if low_wo is not None else [])
+            + ([("INKLING_LOW_GATE", "1")] if low_gate else []),
         )
 
     desc = ttnn.ProgramDescriptor(

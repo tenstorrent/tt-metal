@@ -84,14 +84,27 @@ static_assert(sizeof(PartialSet) <= 4096);
 static_assert(16 * sizeof(PartialSet) <= partial_pages * 4096);
 #endif
 
+// Fixed reducers consume one user's gate at a time. Only the diagnostic
+// comparing against the earlier variable-stripe algorithm needs a larger slot.
+#if defined(INKLING_LOW_GATE) && !defined(INKLING_FIXED_SPLITS)
+constexpr unsigned combination_pages = 8;
+constexpr unsigned gate_slots = 16;
+#else
+constexpr unsigned combination_pages = 7;
+constexpr unsigned gate_slots = 1;
+#endif
+
 struct alignas(32) Combination {
     Partial parts[32];  // laid out by user, then by split
     uint16_t gates[16][128];
+#ifdef INKLING_LOW_GATE
+    uint16_t low_gate[gate_slots][128];
+#endif
     float sinks[16][16];
     uint32_t positions[16];
 #if defined(INKLING_FAST_DECODE) && defined(INKLING_FIXED_SPLITS)
     float levels[32];
 #endif
 };
-static_assert(sizeof(Combination) <= 7 * 4096);
+static_assert(sizeof(Combination) <= combination_pages * 4096);
 }  // namespace ink::attn
