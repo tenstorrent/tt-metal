@@ -175,7 +175,6 @@ def write_chunk_metadata(
     metadata: tuple,
     values: tuple,
     *,
-    hf_config: PretrainedConfig,
     mesh_device: ttnn.MeshDevice,
     chunk_size_global: int,
     sp_axis: int = 0,
@@ -196,7 +195,7 @@ def write_chunk_metadata(
         )
         ttnn.copy_host_to_device_tensor(host, dst)
     refresh_llama4_scale(
-        getattr(metadata, "llama4_scale", None), hf_config, mesh_device, values[1], chunk_size_global, sp_axis=sp_axis
+        getattr(metadata, "llama4_scale", None), mesh_device, values[1], chunk_size_global, sp_axis=sp_axis
     )
 
 
@@ -287,7 +286,7 @@ def ssmax_weight_host(scale: torch.Tensor, bias: torch.Tensor, head_dim: int) ->
     return torch.stack((scale, bias)).repeat_interleave(head_dim, dim=-1).reshape(1, 1, 2, -1)
 
 
-def _llama4_scale_geometry(hf_config: PretrainedConfig, mesh_device: ttnn.MeshDevice, sp_axis: int):
+def _llama4_scale_geometry(sp_axis: int):
     """(heads, width, shard_dims) for the query-scale buffer.
 
     The allocator and the per-chunk writer below must agree exactly -- a mismatch surfaces only as a
@@ -295,7 +294,6 @@ def _llama4_scale_geometry(hf_config: PretrainedConfig, mesh_device: ttnn.MeshDe
 
     SSMax: [1, 1, S, 2], the position terms (ssmax_position_terms_host), TP-replicated.
     """
-    del hf_config, mesh_device  # SSMax position terms are replicated across TP ranks.
     heads_local = 1
     width = 2
     shard_dims = [None, None]
@@ -304,7 +302,6 @@ def _llama4_scale_geometry(hf_config: PretrainedConfig, mesh_device: ttnn.MeshDe
 
 
 def _llama4_scale_host_for(
-    hf_config: PretrainedConfig,
     mesh_device: ttnn.MeshDevice,
     kv_actual_isl: int,
     chunk_size_global: int,
@@ -318,7 +315,6 @@ def _llama4_scale_host_for(
 
 def refresh_llama4_scale(
     buf: Optional[ttnn.Tensor],
-    hf_config: PretrainedConfig,
     mesh_device: ttnn.MeshDevice,
     kv_actual_isl: int,
     chunk_size_global: int,
@@ -331,9 +327,9 @@ def refresh_llama4_scale(
     """
     if buf is None:
         return
-    _, _, shard_dims = _llama4_scale_geometry(hf_config, mesh_device, sp_axis)
+    _, _, shard_dims = _llama4_scale_geometry(sp_axis)
     host = ttnn.from_torch(
-        _llama4_scale_host_for(hf_config, mesh_device, kv_actual_isl, chunk_size_global, sp_axis),
+        _llama4_scale_host_for(mesh_device, kv_actual_isl, chunk_size_global, sp_axis),
         dtype=ttnn.bfloat16,
         layout=ttnn.TILE_LAYOUT,
         mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, dims=shard_dims, mesh_shape=mesh_device.shape),
@@ -393,20 +389,12 @@ class RotarySetup:
         self.sp_factor = mesh_device.shape[sp_axis]
         self.use_nope = bool(getattr(hf_config, "mla_use_nope", False))  # Kimi-K3 path: no rope
 
-    def make_llama4_scale_buffer(
-        self, chunk_size_global: int, kv_actual_isl: Optional[int] = None
-    ) -> Optional[ttnn.Tensor]:
+    def make_llama4_scale_buffer(self, chunk_size_global: int) -> Optional[ttnn.Tensor]:
         """Allocate SSMax position terms. Refresh the buffer before each read."""
         if not has_ssmax(self.hf_config):
             return None
-        heads_local, width, shard_dims = _llama4_scale_geometry(self.hf_config, self.mesh_device, self.sp_axis)
-        host = (
-            torch.ones(1, heads_local, chunk_size_global, width, dtype=torch.bfloat16)
-            if kv_actual_isl is None
-            else _llama4_scale_host_for(
-                self.hf_config, self.mesh_device, kv_actual_isl, chunk_size_global, self.sp_axis
-            )
-        )
+        heads_local, width, shard_dims = _llama4_scale_geometry(self.sp_axis)
+        host = torch.ones(1, heads_local, chunk_size_global, width, dtype=torch.bfloat16)
         return ttnn.from_torch(
             host,
             device=self.mesh_device,

@@ -2042,7 +2042,6 @@ class TtPrefillRuntime:
             write_chunk_metadata(
                 meta,
                 scratch if c.is_empty else (c.slot_id, c.actual_start, c.actual_end),
-                hf_config=self.hf_config,
                 mesh_device=self.mesh_device,
                 chunk_size_global=cfg.chunk_size,
                 sp_axis=cfg.sp_axis,

@@ -273,8 +273,9 @@ def test_query_scale_buffer_holds_the_position_terms_for_an_ssmax_model():
     mesh = types.SimpleNamespace(shape=(4, 4))
     large = _config()
     assert has_ssmax(large) and not has_ssmax(glm_5_3_hf_config())
-    assert _llama4_scale_geometry(large, mesh, 0) == (1, 2, [2, None])
-    host = _llama4_scale_host_for(large, mesh, 2560, 2560, 0)
+    assert _llama4_scale_geometry(0) == (1, 2, [2, None])
+    assert _llama4_scale_geometry(1) == (1, 2, [None, 2])
+    host = _llama4_scale_host_for(mesh, 2560, 2560, 0)
     assert torch.equal(host, ssmax_position_terms_host(2560, 4, 640))
 
 

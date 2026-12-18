@@ -1533,7 +1533,6 @@ def run_chunked_transformer_updated(
                 write_chunk_metadata(
                     trace_metadata,
                     (0, kv_actual, kv_actual + chunk_size),
-                    hf_config=config,
                     mesh_device=mesh_device,
                     chunk_size_global=chunk_size,
                     sp_axis=sp_axis,
@@ -2550,7 +2549,6 @@ def run_chunked_transformer_padded_trace(
             write_chunk_metadata(
                 trace_metadata,
                 (0, ks, e),
-                hf_config=config,
                 mesh_device=mesh_device,
                 chunk_size_global=CHUNK,
                 sp_axis=sp_axis,
@@ -2566,7 +2564,6 @@ def run_chunked_transformer_padded_trace(
             write_chunk_metadata(
                 trace_metadata,
                 (0, ks, e),
-                hf_config=config,
                 mesh_device=mesh_device,
                 chunk_size_global=CHUNK,
                 sp_axis=sp_axis,

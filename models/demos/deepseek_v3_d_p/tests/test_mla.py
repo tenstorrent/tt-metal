@@ -559,7 +559,6 @@ def _run_chunked_prefill(
                 write_chunk_metadata(
                     kv_pad_metadata,
                     (u, kv_actual, valid_end),
-                    hf_config=config,
                     mesh_device=mesh_device,
                     chunk_size_global=chunk_size_global,
                     sp_axis=sp_axis,
