@@ -139,6 +139,7 @@ class Gemma4P150ForCausalLM:
         obj.stats_path = os.environ.get("GEMMA4_STATS_FILE")
         obj._decode_calls = 0
         obj._tables_checked = 0
+        obj._shapes_logged = set()
         log.info(
             "Gemma4P150: core=%s load %.1fs, max_batch=%d, max_seq_len=%d, decode buckets %s, max_device_top_k=%d",
             core_cls.__name__,
@@ -244,12 +245,20 @@ class Gemma4P150ForCausalLM:
             )
 
     # ----------------------------------------------------------------- helpers
-    def _tables(self, page_table, page_tables_per_layer, rows=None):
+    def _tables(self, page_table, page_tables_per_layer, rows=None, where="decode"):
         if page_tables_per_layer is None:
             raise ValueError("hybrid KV groups expected: the plugin must pass page_tables_per_layer")
         if self._tables_checked < 64:
             check_tables_consistent(self.layout, page_tables_per_layer)
             self._tables_checked += 1
+            if where not in self._shapes_logged:
+                self._shapes_logged.add(where)
+                log.info(
+                    "Gemma4P150 %s page tables: page_table %s, per group %s",
+                    where,
+                    None if page_table is None else tuple(page_table.shape),
+                    [tuple(page_tables_per_layer[g.layers[0]].shape) for g in self.layout.groups],
+                )
         return self.layout.tables_from_per_layer(page_tables_per_layer, rows)
 
     @staticmethod
@@ -302,7 +311,7 @@ class Gemma4P150ForCausalLM:
         ends = [int(x) for x in torch.as_tensor(prompt_lens).reshape(-1).tolist()]
         rows = len(ends)
         starts = [0] * rows if start_pos is None else [int(x) for x in torch.as_tensor(start_pos).reshape(-1).tolist()]
-        tables = self._tables(page_table, page_tables_per_layer, rows)
+        tables = self._tables(page_table, page_tables_per_layer, rows, where="prefill")
         sampling = None
         if sampling_params is not None:
             sampling = dict(
