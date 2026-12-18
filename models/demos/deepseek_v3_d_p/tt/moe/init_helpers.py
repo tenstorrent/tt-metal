@@ -150,7 +150,7 @@ def fabric2d_setup_error(
             f"fabric2d dispatch/combine need an even ring of at least 4 chips on cluster_axis {cluster_axis}, "
             f"got {extent}"
         )
-    fabric_config = ttnn.get_fabric_config()
+    fabric_config = ttnn.get_fabric_config(mesh_device)
     # FABRIC_1D_RING wraps axis 0 too, but the ops build 2D fabric routes, so it does not work.
     wraps = (
         fabric_config != ttnn.FabricConfig.FABRIC_1D_RING
@@ -202,7 +202,8 @@ def check_axis_wired_into_ring(tensor, cluster_axis: int) -> None:
     if not axis_wired_into_ring(tensor, cluster_axis):
         raise ValueError(
             f"fabric2d dispatch/combine need cluster_axis {cluster_axis} wired into a ring, but the fabric "
-            f"{ttnn.get_fabric_config()} came up without a wrap link on that axis; check the wrap cabling"
+            f"{ttnn.get_fabric_config(tensor.device())} came up without a wrap link on that axis; "
+            "check the wrap cabling"
         )
 
 
@@ -269,6 +270,14 @@ class ExpertMapping:
     The default layout is column-major: experts 0..N are placed in group 0, then N+1..2N in group 1, etc.
     Within each group, experts are distributed across chips sequentially.
     """
+
+    @staticmethod
+    def local_expert_count(num_routed_experts: int, num_devices: int) -> int:
+        """Number of routed experts per chip when the mesh holds one copy of each expert."""
+        count, remainder = divmod(num_routed_experts, num_devices)
+        if remainder:
+            raise ValueError(f"{num_routed_experts} routed experts do not divide over {num_devices} chips")
+        return count
 
     @staticmethod
     def get_global_expert_idx(
@@ -703,7 +712,7 @@ def compute_constants(
         ), f"experts_per_chip_override must be positive, got {experts_per_chip_override}"
         experts_per_chip = experts_per_chip_override
     else:
-        experts_per_chip = num_routed_experts // num_devices
+        experts_per_chip = ExpertMapping.local_expert_count(num_routed_experts, num_devices)
     metadata_len = 3  # chip, token, topk_idx
     if fp8_scaled_input:
         # Each token appends its emb_dim/128 fp32 scales (bit-cast int32) after the 3 routing fields.

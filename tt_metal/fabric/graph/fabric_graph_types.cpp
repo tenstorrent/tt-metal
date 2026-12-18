@@ -18,7 +18,20 @@ std::string channel_name(const LogicalChannel& channel) {
     if (channel.kind == ChannelKind::Receiver) {
         return "rx";
     }
+    if (channel.host_rdma) {
+        return "host_rdma";
+    }
     return channel.from ? std::string(enchantum::to_string(**channel.from)) : "worker";
+}
+
+bool is_relay_sender(const LogicalGraph& graph, const LogicalChannel& channel) {
+    return channel.kind == ChannelKind::Sender && channel.from.has_value() &&
+           *channel.from == graph.routers.at(channel.router).port.direction;
+}
+
+bool is_receive_relay(const LogicalGraph& graph, const LogicalChannel& channel) {
+    return channel.kind == ChannelKind::Receiver && channel.vc == 0 &&
+           graph.routers.at(channel.router).port.capability == EdgeCapability::INTERDOMAIN;
 }
 
 std::optional<RouterIndex> LogicalGraph::find_router(std::string_view id) const {
