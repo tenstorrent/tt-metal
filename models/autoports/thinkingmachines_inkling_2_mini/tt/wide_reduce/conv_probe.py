@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check fused TP addition, page transitions, history preservation and residual output."""
 
+import argparse
+
 import torch
 
 import ttnn
@@ -175,29 +177,34 @@ def check(mesh, reduction, start, valid, add, dynamic=False):
 
 
 def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--groups", type=int, nargs="+", default=[0])
+    opts = p.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
     )
     try:
-        reduction = WideReduce(mesh)
-        for args in (
-            (0, 128, True, True),
-            (2047, 579, True, True),
-            (32768, 2048, True, True),
-            (0, 128, False),
-            (1, 1, True),
-            (2, 31, False),
-            (125, 7, True),
-            (2047, 579, True),
-            (2048, 128, True),
-            (32767, 2048, False),
-            (32768, 512, True),
-            (32768, 1024, True),
-            (32768, 2048, True),
-        ):
-            check(mesh, reduction, *args)
+        for group in opts.groups:
+            print("group", group, flush=True)
+            reduction = WideReduce(mesh, group=group)
+            for args in (
+                (0, 128, True, True),
+                (2047, 579, True, True),
+                (32768, 2048, True, True),
+                (0, 128, False),
+                (1, 1, True),
+                (2, 31, False),
+                (125, 7, True),
+                (2047, 579, True),
+                (2048, 128, True),
+                (32767, 2048, False),
+                (32768, 512, True),
+                (32768, 1024, True),
+                (32768, 2048, True),
+            ):
+                check(mesh, reduction, *args)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

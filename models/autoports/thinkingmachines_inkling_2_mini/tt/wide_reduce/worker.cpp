@@ -24,7 +24,7 @@
 using namespace ckernel;
 
 template <uint32_t Local, uint32_t Other, uint32_t Dest>
-inline void pair_sum(uint32_t n, uint32_t reverse) {
+inline void pair_sum(uint32_t n, uint32_t reverse, [[maybe_unused]] uint32_t first = 0) {
     DataflowBuffer local(Local), other(Other), out(Dest);
     local.wait_front(n);
     other.wait_front(n);
@@ -43,7 +43,7 @@ inline void pair_sum(uint32_t n, uint32_t reverse) {
         out.push_back(1);
 #ifdef INK_WIDE_CONV
         if constexpr (Dest == 17) {
-            ink::wide::convolve(i);
+            ink::wide::convolve(first + i);
         }
 #endif
     }
@@ -57,6 +57,18 @@ void kernel_main() {
     const uint32_t rank = get_arg_val<uint32_t>(0);
     const uint32_t blocks = get_arg_val<uint32_t>(1);
     compute_kernel_hw_startup(0, 0, 16);
+#ifdef INK_SUM_GROUP
+    // CB16 is never overwritten. Local reads may advance while the
+    // remote transport still pulls from the original physical address.
+    DataflowBuffer signal(18);
+    for (uint32_t first = 0; first < blocks; first += INK_SUM_GROUP) {
+        uint32_t n = blocks - first < INK_SUM_GROUP ? blocks - first : INK_SUM_GROUP;
+        pair_sum<0, 1, 16>(n, rank & 1);
+        signal.reserve_back(1);
+        signal.push_back(1);
+        pair_sum<16, 2, 17>(n, rank >> 1, first);
+    }
+#else
     pair_sum<0, 1, 16>(blocks, rank & 1);
     // The paired stripe remains intact until both the local reducer and
     // the second transport RISC have consumed it. No CB16 slot is reused.
@@ -64,6 +76,7 @@ void kernel_main() {
     signal.reserve_back(1);
     signal.push_back(1);
     pair_sum<16, 2, 17>(blocks, rank >> 1);
+#endif
 #else
     constexpr auto args = TensorAccessorArgs<0>();
     const auto tensor = TensorAccessor(args, get_arg_val<uint32_t>(0));
@@ -83,6 +96,32 @@ void kernel_main() {
     noc.async_read_barrier();
     x.push_back(blocks);
     Semaphore<>(0).up(noc, px, py, 1);
+#ifdef INK_SUM_GROUP
+    // A worker on each peer has exactly one sender on each edge.
+    // Atomic increments follow their payloads on that ordered stream.
+    auto* incoming = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(6));
+    auto* partial = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(7));
+    auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch.get_write_ptr());
+    for (uint32_t first = 0; first < blocks; first += INK_SUM_GROUP) {
+        uint32_t n = blocks - first < INK_SUM_GROUP ? blocks - first : INK_SUM_GROUP;
+        noc_semaphore_wait_min(incoming, first + n);
+        other.push_back(n);
+        signal.wait_front(1);
+        signal.pop_front(1);
+        ready[0] = first + n;
+        noc.async_write(
+            scratch,
+            UnicastEndpoint{},
+            16,
+            {},
+            {.noc_x = px, .noc_y = py, .addr = scratch.get_write_ptr() + slot * 16});
+        noc.async_write_barrier();
+        noc_semaphore_wait_min(partial, first + n);
+        pair.push_back(n);
+    }
+    noc_semaphore_set(incoming, 0);
+    noc_semaphore_set(partial, 0);
+#else
     auto receive = [&](uint32_t arg) {
         auto* count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(arg));
         noc_semaphore_wait_min(count, blocks);
@@ -99,6 +138,7 @@ void kernel_main() {
     noc.async_write_barrier();
     receive(7);
     pair.push_back(blocks);
+#endif
     noc.async_atomic_barrier();
 #elif defined(INK_WIDE_CONV)
     ink::wide::write_rows(tensor, worker, blocks);

@@ -44,6 +44,57 @@ void kernel_main() {
     }
     // Each burst has private headers. Reuse them only after all payload
     // and header reads have drained from this RISC's write queue.
+#ifdef INK_SUM_GROUP
+    // Visit every worker for a group of rows before advancing. Each
+    // stripe remains contiguous in worker memory. Prefetch the next
+    // packet batch, including across worker boundaries.
+    for (uint32_t first = 0; first < blocks; first += INK_SUM_GROUP) {
+        const uint32_t end = blocks - first < INK_SUM_GROUP ? blocks : first + INK_SUM_GROUP;
+        auto length = [&](uint32_t i) { return end - i < burst ? end - i : burst; };
+        auto fetch = [&](uint32_t s, uint32_t i, uint32_t bank) {
+            const uint32_t xy = get_arg_val<uint32_t>(3 + s);
+            if constexpr (stage == 1) {
+                auto* marker = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(markers.get_write_ptr() + s * 16);
+                noc_semaphore_wait_min(marker, end);
+            }
+            noc.async_read(
+                UnicastEndpoint{},
+                staging,
+                length(i) * 4096,
+                {.noc_x = xy & 255, .noc_y = xy >> 8, .addr = source + i * 4096},
+                {.offset_bytes = bank});
+        };
+        uint32_t bank = 0;
+        fetch(0, first, bank);
+        for (uint32_t s = 0; s < stripes; ++s) {
+            const uint32_t xy = get_arg_val<uint32_t>(3 + s);
+            const uint32_t x = xy & 255, y = xy >> 8;
+            for (uint32_t i = first; i < end; i += burst) {
+                noc.async_read_barrier();
+                const uint32_t next = bank ^ (burst * 4096);
+                if (i + burst < end) {
+                    fetch(s, i + burst, next);
+                } else if (s + 1 < stripes) {
+                    fetch(s + 1, first, next);
+                }
+                for (uint32_t j = 0; j < length(i); ++j) {
+                    const uint32_t addr = destination + (i + j) * 4096;
+                    fabric_multicast_noc_fused_unicast_with_atomic_inc(
+                        &line.connection,
+                        headers[j],
+                        staging.get_write_ptr() + bank + j * 4096,
+                        4096,
+                        tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                            safe_get_noc_addr(x, y, addr, 0), safe_get_noc_addr(x, y, counter_addr, 0), 1, true},
+                        1,
+                        line.range);
+                }
+                noc.async_writes_flushed();
+                bank = next;
+            }
+        }
+    }
+#else
     for (uint32_t s = 0; s < stripes; ++s) {
         const uint32_t xy = get_arg_val<uint32_t>(3 + s);
         const uint32_t x = xy & 255, y = xy >> 8;
@@ -82,6 +133,7 @@ void kernel_main() {
             noc.async_writes_flushed();
         }
     }
+#endif
     line.close();
     noc.async_full_barrier();
 }
