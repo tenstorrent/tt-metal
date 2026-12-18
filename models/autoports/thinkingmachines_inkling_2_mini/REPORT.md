@@ -1,4 +1,4 @@
-Current item: integrate residual path with projections | started 2026-12-18 15:45:20 UTC | next: low rank message controllers | latest B1 32768 DRAM utilization: unmeasured
+Current item: low rank message controllers | started 2026-12-18 15:50:35 UTC | next: TP reductions and residual convolutions | latest B1 32768 DRAM utilization: unmeasured
 
 # Inkling 2 Mini on QB2
 
@@ -75,3 +75,16 @@ Vector probe 8842326375f returned wrong data. The TRISC cursor uses 16-byte unit
 Estimate 0.20 h. Saved activation traffic has a 20.16 µs ceiling in the diagnostic. Each token owner mixes its residual sources, applies learned RMS weights and multicasts one row to each consuming worker group. Projection weights start reading on the other NoC before the input arrives. The compiler hit an internal error combining the tilize routine with vector code during offline compilation. Use explicit RVV loads and stores for the row-to-face transformation.
 
 At 6e45bf17926 the residual primitive passed the injected FP32 check for visits 0, 5, 18, 23, 47 at 1 and 32 rows. The five-block case took 57.26/62.78 µs respectively and two blocks took 30.34/33.76 µs. Max absolute error across the cases was below 0.000012. The integrated test stalled on a multicast write barrier (front_io.hpp line 40). The hardware worker rectangle has gaps in translated coordinates. Split the multicast into contiguous rectangles, validate all 72 destinations, and use explicit completion credits.
+
+The multicast correction passed at e30da49c7da, including all chips. Maximum relative L2 of Q/K/V against FP32 was 0.001563. Active time for integration and diagnostics 0.08 h. Actual translated x coordinates are 1–7, 10, 11 and y are 2–9. The stage combines the block mix, normalization, conversion, multicast and GEMM. For one row on visit 1 it saves 17.3 µs over the sum of the isolated mix and projection probes. Serial work across three query groups and the 32-row transfer still need optimization.
+
+| Visit | 0 | 1 | 5 | 17 | 42 | 47 |
+|---|---:|---:|---:|---:|---:|---:|
+| B1 µs | 43.54 | 63.40 | 131.05 | 184.58 | 81.80 | 209.25 |
+| 32 rows µs | 190.84 | 211.51 | 291.15 | 346.41 | 232.42 | 375.25 |
+
+Two in-program FP32 TP4 reductions on the physical square under the 1×4 logical mesh agreed exactly across all ranks at e30da49c7da. The two together, including injected DRAM reads, copies and output writes, took 21.056 / 64.447 / 118.017 µs for 1 / 16 / 32 valid rows.
+
+### Message controllers
+
+Estimate 0.6 h. Use a 24-core group per branch to overlap independent Q/K/V work in the second and third passes. Split each 4608×64 projection across four input stripes and two output tiles. Share eight partial tiles within a branch. A second 64×4608 product uses six output tiles per worker. The three branches together have 6.91 µs of BF16 weights, versus three serial mix and matmul launch sequences. One group handles the subsequent MLP branch. Keep query, message and residual math in FP32.
