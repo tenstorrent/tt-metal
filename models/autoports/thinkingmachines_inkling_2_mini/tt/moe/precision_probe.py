@@ -10,28 +10,19 @@ import torch
 
 import ttnn
 
-from ...reference.weights import Checkpoint, dequantize
+from ...reference.weights import Checkpoint
 from ..platform_probe import traced_us
 from ..roofline import VISITS
 from .probe import cpu_packed, program, stats, upload, validate_grid
 from .program import pack
+from .scaled import factor_tile, inner_weights
 
 
 def scaled_pack(ckpt, index):
     prefix = f"layers.{index}.mlp."
     w = {"mlp.gate." + k: ckpt.tensor(prefix + "gate." + k) for k in ("weight", "bias")}
-    factors = torch.ones(128, 2)
-    for col, stem in enumerate(("w13", "w2")):
-        key = "experts." + stem + "_weight"
-        name = prefix + key
-        if name + "_amax" in ckpt.files:
-            factors[:, col] = ckpt.raw(name + "_amax").float() / ckpt.raw(name + "_outer_scale_denominator").float()
-            inner = dequantize(
-                ckpt.raw(name), ckpt.raw(name + "_scale"), torch.ones(128), torch.ones(1), dtype=torch.bfloat16
-            )
-        else:
-            inner = ckpt.tensor(name, dtype=torch.bfloat16)
-        w["mlp." + key] = inner
+    weights, factors = inner_weights(ckpt, index)
+    w.update(weights)
     return [pack(w, r) for r in range(4)], factors
 
 
@@ -39,8 +30,7 @@ def check(mesh, root, ckpt, visit, modes):
     g = torch.load(root / f"layer_{visit:02d}.pt", weights_only=True)
     packed, factors = scaled_pack(ckpt, VISITS[visit])
     router, bias = packed[0][:2]
-    coeff = torch.zeros(32, 32)
-    coeff[:16, :16] = factors.view(16, 16)
+    coeff = factor_tile(factors)
     weights = [upload(mesh, router), upload(mesh, bias)]
     for column in (2, 3):
         weights.append(upload(mesh, torch.cat([p[column] for p in packed]), shard=True))

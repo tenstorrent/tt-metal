@@ -20,6 +20,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 16:40 | Profile and split DRAM readers | 0.22 | 0.15 | f02957a74d6, opt-in only. Gate and up reads on the writer for 2–4 worker rows reduced median worker time from 97.8 to 91.5–93.0 µs at B1. At B16, two rows reduced visits 0 and 5 from 686.62/582.22 to 623.00/532.52 µs. Outputs identical across all tested variants. |
 | 17:00 | Expert accuracy attribution on CPU | 0.12 | 0.03 | 2f89fc5949b tested 32 actual dispatched positions. Holding expert IDs fixed, inner weights were BF16-exact. Relative errors in the table below. |
 | 17:01 | Opt-in decoder and dynamic replay | 0.06 | 0.02 | c796e391aff adds dual-reader configuration to decoder with CB51 aliased onto CB1 after routing. Full-model validation is separate. |
+| 17:08 | Scaled cache | 0.16 | active | Prepare all 24 physical layers and compare a saved expert per layer bitwise with FP32 reconstruction on all ranks. |
 | 17:06 | Earlier scratch clear | 0.10 | active | Overlap zeroing with router and delay scale tile expansion until gate/up is in flight. |
 | 17:03 | Device precision | 0.22 | active | Check lower activation and input terms in the unused half of each tile. |
 | 16:52 | Trim final decoder expert wave | 0.10 | 0.14 | 7d503b4ddd0 omitted unused experts. Across 5 visits, three rows of gate/up on the writer lowered B1/B3/B16 median worker times from 97.77/298.92/577.56 µs to 88.26/222.82/500.52 µs. 60 probes passed with identical overlaps. |

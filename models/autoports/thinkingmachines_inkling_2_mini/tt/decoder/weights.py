@@ -11,6 +11,7 @@ from .. import conv, packing
 from ..attention.packing import coefficients, relative_bank
 from ..controller.packing import controller_weights, residual_params
 from ..moe.program import pack
+from ..moe.scaled import factor_tile, inner_weights, scaled_artifact
 from .prepare import artifact
 
 
@@ -27,7 +28,7 @@ def put(mesh, data, *, tile=False):
     return ttnn.to_device(host, mesh)
 
 
-def load(mesh, ckpt, index):
+def load(mesh, ckpt, index, *, scaled=False):
     w = ckpt.layer(index, experts=None)
 
     def tile(x):
@@ -51,11 +52,16 @@ def load(mesh, ckpt, index):
         params["controllers"] = tile(controller_weights(w))
     else:
         params["controllers"] = params["qkv"]
-    path = artifact(ckpt, index)
+    path = scaled_artifact(ckpt, index) if scaled else artifact(ckpt, index)
     if path is not None and path.is_file():
         params["router"] = tile(packing.column_tiles(w["mlp.gate.weight"]).bfloat16())
         params["bias"] = tile(w["mlp.gate.bias"].float().view(4, 1, 32).expand(4, 32, 32).contiguous())
         experts = load_file(path)
+        if scaled:
+            factors = experts["factors"]
+            if factors.shape != (32, 32) or factors.dtype != torch.float32:
+                raise ValueError(f"Malformed expert factors at {path}")
+            params["factors"] = tile(factors.clone())
         for name, count in (("w13", 128 * 9 * 144), ("w2", 128 * 72 * 9)):
             x = experts[name]
             if x.shape != (4 * count, 1024) or x.dtype != torch.bfloat16:
@@ -67,8 +73,13 @@ def load(mesh, ckpt, index):
             host = ttnn.from_torch(columns, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
             params[name] = ttnn.to_device(host, mesh)
         return params
-    for name in ("mlp.experts.w13_weight", "mlp.experts.w2_weight"):
-        w[name] = ckpt.tensor(f"layers.{index}.{name}", dtype=torch.bfloat16)
+    if scaled:
+        inner, factors = inner_weights(ckpt, index)
+        w.update(inner)
+        params["factors"] = tile(factor_tile(factors))
+    else:
+        for name in ("mlp.experts.w13_weight", "mlp.experts.w2_weight"):
+            w[name] = ckpt.tensor(f"layers.{index}.{name}", dtype=torch.bfloat16)
     parts = [pack(w, r) for r in range(4)]
     params["router"] = tile(parts[0][0])
     params["bias"] = tile(parts[0][1])
