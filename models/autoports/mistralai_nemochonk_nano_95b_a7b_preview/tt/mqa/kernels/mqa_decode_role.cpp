@@ -1878,9 +1878,11 @@ void kernel_main() {
             for (uint32_t k = 0; k < 8; ++k) {
                 NL_matmul_tiles(cb_qa, cb_kv, k, 16 * i + k, 0);
             }
+            tr.mark(0x56);
             const bool masked = (c0 + i + 1 == nchunk) && lastvalid < 32;
             if (masked) {  // + mask (0 / -1e30) on the SFPU: an FPU add would truncate S to tf32 (dest -> srcA)
                 NL_cb_wait_front(cb_amask, 1);
+                tr.mark(0x57);
                 NL_reconfig_data_format_srca(cb_amask);
                 NL_copy_init(cb_amask);
                 NL_copy_tile(cb_amask, 0, 1);
@@ -1895,6 +1897,7 @@ void kernel_main() {
             MATH((ncf_sfpu::round_tf32_tile(1)));
             NL_sub_binary_tile_init();
             NL_sub_binary_tile(0, 1, 0);
+            tr.mark(0x58);
             NL_tile_regs_commit();
             NL_tile_regs_wait();
             NL_pack_tile(1, cb_s, 2 * i);
