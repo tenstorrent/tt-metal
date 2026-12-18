@@ -441,14 +441,12 @@ inline void reg_write(std::uint32_t addr, std::uint32_t data)
 
 inline void wait(std::uint32_t cycles)
 {
-    volatile std::uint32_t tt_reg_ptr *clock_lo = reinterpret_cast<volatile std::uint32_t tt_reg_ptr *>(RISCV_DEBUG_REG_WALL_CLOCK_L);
-    volatile std::uint32_t tt_reg_ptr *clock_hi = reinterpret_cast<volatile std::uint32_t tt_reg_ptr *>(RISCV_DEBUG_REG_WALL_CLOCK_H);
-    std::uint64_t wall_clock_timestamp          = clock_lo[0] | (static_cast<std::uint64_t>(clock_hi[0]) << 32);
-    std::uint64_t wall_clock                    = 0;
-    do
+    // Read only the low word: `cycles` is 32-bit, so the unsigned difference
+    // stays correct when the low word wraps, and WALL_CLOCK_H is never needed.
+    const std::uint32_t start = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    while (reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L) - start < cycles)
     {
-        wall_clock = clock_lo[0] | (static_cast<std::uint64_t>(clock_hi[0]) << 32);
-    } while (wall_clock < (wall_clock_timestamp + cycles));
+    }
 }
 
 // Clear dest
@@ -615,7 +613,8 @@ inline void init_prng_seed(const std::uint32_t seed)
     volatile std::uint32_t tt_reg_ptr *cfg = get_cfg_pointer();
     cfg[PRNG_SEED_Seed_Val_ADDR32]         = seed;
 
-    // TODO: ckernel::wait does not work properly. Use ckernel::wait when fixed.
+    // Let the seed settle before SFPU instructions use the PRNG
+    // (trisc.cc waits 600 cycles after the same write).
     for (int i = 0; i < 600; i++)
     {
         TTI_SFPNOP;
