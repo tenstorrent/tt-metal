@@ -47,6 +47,24 @@
 // PACK thread's copy is what gates its pack_init.
 inline uint32_t g_last_pack_operand = 0xFFFFFFFFu;
 ALWI void reset_pack_operand_tracking() { g_last_pack_operand = 0xFFFFFFFFu; }
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+// exp(x * scale) in one SFPU pass: same LUT exp as exp_tile on a 16-bit Dest, without storing x * scale to Dest
+// in between.
+template <bool APPROXIMATION_MODE, int ITERATIONS>
+void calculate_sdpa_scaled_exp(std::uint32_t scale) {
+    const sfpi::vFloat s = __builtin_bit_cast(float, scale);
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::dst_reg[0] = sfpi::approx_exp(sfpi::vFloat(sfpi::dst_reg[0]) * s);
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+ALWI void sdpa_scaled_exp_tile(uint32_t idst, uint32_t scale_fp32) {
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sdpa_scaled_exp, (true, 8), idst, VectorMode::RC, scale_fp32));
+}
 #else
 ALWI void reset_pack_operand_tracking() {}
 #endif
@@ -61,10 +79,9 @@ ALWI void reset_pack_operand_tracking() {}
 // caused sdpa's first emulator run to return an all-zero tensor).
 //
 // BUT `pack_init` is a FULL re-init: it also resets the packer's per-tile dest write pointer /
-// accumulation-section state. Calling it at a SAME-operand reconfig (e.g. mid-L1-accumulate, like
-// fma_block_merged_sum pass 2 reconfiguring dfb_sum after pass 1 already packed it) clobbers the
-// in-progress accumulation (bounded-wrong output). So `pack_init` must run ONLY on a genuine operand
-// change vs the last ACTUAL pack — tracked at runtime here (handles cross-helper carry and if-constexpr
+// accumulation-section state. Calling it at a SAME-operand reconfig (e.g. mid-L1-accumulate on the same
+// operand) clobbers the in-progress accumulation (bounded-wrong output). So `pack_init` must run ONLY on a genuine
+// operand change vs the last ACTUAL pack — tracked at runtime here (handles cross-helper carry and if-constexpr
 // branches without static per-site classification; runtime-tracking design from the sdpa_decode fork).
 // Requirement: every pack-operand switch goes through this wrapper; matmul_blocks / pack_tile inherit
 // the wrapper-set operand (they never call pack_init/pack_reconfig themselves).
@@ -268,6 +285,15 @@ void reduce_c(In0DFB& dfb_in0, ScaleDFB& dfb_scale, OutDFB& dfb_out, PrevDFB& df
     dfb_out.push_back(rows);
 }
 
+// Largest divisor of n that is at most cap (cap >= 1).
+constexpr uint32_t largest_divisor_at_most(uint32_t n, uint32_t cap) {
+    uint32_t d = cap < n ? cap : n;
+    while (n % d != 0) {
+        d--;
+    }
+    return d;
+}
+
 /**
  * out_dfb = reduce[MAX,SUM](in0_dfb * scale_dfb)
  *
@@ -310,27 +336,35 @@ void reduce_c(
     pack_reconfig_out(out_dfb);
 
     binary_max_tile_init();
-    constexpr uint32_t reduce_dst_idx = 0;
-    constexpr uint32_t prev_max_dst_idx = 1;
+    // Each row needs a reduce tile and a prev-max tile in DEST.
+    constexpr uint32_t group = largest_divisor_at_most(rows, compute_kernel_lib::DEST_AUTO_LIMIT / 2);
 
-    for (uint32_t i = 0; i < rows; i++) {
+    for (uint32_t g = 0; g < rows; g += group) {
         reconfig_data_format_srca(in0_dfb);
         tile_regs_acquire();
         reduce_init<pool_type, reduce_dim>(in0_dfb, scale_dfb, out_dfb);
-        for (uint32_t j = 0; j < cols; j++) {
-            reduce_tile<pool_type, reduce_dim>(in0_dfb, scale_dfb, i * cols + j, 0, reduce_dst_idx);
+        for (uint32_t i = 0; i < group; i++) {
+            for (uint32_t j = 0; j < cols; j++) {
+                reduce_tile<pool_type, reduce_dim>(in0_dfb, scale_dfb, (g + i) * cols + j, 0, i);
+            }
         }
         reduce_uninit();
         if (do_eltwise_max) {
             reconfig_data_format_srca(prev_dfb);
             copy_init(prev_dfb);
-            copy_tile(prev_dfb, i, prev_max_dst_idx);
-            binary_max_tile(reduce_dst_idx, prev_max_dst_idx, reduce_dst_idx, vector_mode);
+            for (uint32_t i = 0; i < group; i++) {
+                copy_tile(prev_dfb, g + i, group + i);
+            }
+            for (uint32_t i = 0; i < group; i++) {
+                binary_max_tile(i, group + i, i, vector_mode);
+            }
         }
 
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(reduce_dst_idx, out_dfb);
+        for (uint32_t i = 0; i < group; i++) {
+            pack_tile(i, out_dfb);
+        }
         tile_regs_release();
     }
 
@@ -364,19 +398,35 @@ void recip_block_inplace(InDFB& dfb_in, uint32_t num_tiles) {
     pack_reconfig_out(in_dfb);
 
     dfb_in.wait_front(num_tiles);
+#ifdef ARCH_QUASAR
+    constexpr uint32_t batch = compute_kernel_lib::DEST_AUTO_LIMIT;
+    for (uint32_t b = 0; b < num_tiles; b += batch) {
+        const uint32_t n = (num_tiles - b < batch) ? num_tiles - b : batch;
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < n; ++i) {
+            copy_tile(in_dfb, b + i, i);
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            recip_tile(i);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < n; ++i) {
+            pack_tile(i, in_dfb);
+        }
+        tile_regs_release();
+    }
+#else
     for (uint32_t i = 0; i < num_tiles; ++i) {
         tile_regs_acquire();
         copy_tile(in_dfb, i, 0);
-#ifdef ARCH_QUASAR
-        recip_tile(0);  // full-tile 1/x; only col 0 is consumed downstream
-#else
         MATH((recip_tile_first_column(0)));  // WH/BH fused fast path
-#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, in_dfb);
         tile_regs_release();
     }
+#endif
     dfb_in.pop_front(num_tiles);
     dfb_in.reserve_back(num_tiles);
     // Requires Quasar pack-side drain
@@ -397,7 +447,8 @@ template <
     typename In0DFB,
     typename In1DFB,
     typename ReduceDFB>
-void sub_exp_block_bcast_cols_inplace(In0DFB& dfb_in0, In1DFB& dfb_in1, ReduceDFB& dfb_reduce, uint32_t cols) {
+void sub_exp_block_bcast_cols_inplace(
+    In0DFB& dfb_in0, In1DFB& dfb_in1, ReduceDFB& dfb_reduce, uint32_t cols, bool reduce_accumulate = false) {
     ASSERT(dfb_in0.get_id() == in0_dfb);
     const uint32_t in1_dfb = dfb_in1.get_id();
     const uint32_t reduce_dfb = dfb_reduce.get_id();
@@ -417,10 +468,7 @@ void sub_exp_block_bcast_cols_inplace(In0DFB& dfb_in0, In1DFB& dfb_in1, ReduceDF
     // Enable packer ReLU to zero any negative values produced by the exponential approximation.
     exp_tile_init<true /* approx */, scale_fp32, InputClamping::None>();
 #endif
-    // Quasar's exp only supports the default scale (1.0) and CLAMP_NEGATIVE=true (see the
-    // ARCH_QUASAR branch below, which applies scale_fp32 via a separate multiply before an
-    // unscaled exp). CLAMP_NEGATIVE matches the WH packer-ReLU-zeroes-negatives intent, so the
-    // ReLU config below stays shared for both archs (it's a no-op once inputs are already clamped).
+    // Quasar applies scale_fp32 inside sdpa_scaled_exp_tile; the ReLU config below stays shared for both archs.
     PACK((llk_pack_relu_config(ReluConfig::zero())));
 
     dfb_in0.wait_front(rows * cols);
@@ -437,25 +485,68 @@ void sub_exp_block_bcast_cols_inplace(In0DFB& dfb_in0, In1DFB& dfb_in1, ReduceDF
     uint32_t granularity = 1;
 #endif
 
+#ifdef ARCH_QUASAR
+    if (granularity == 1 && 2 * dst_tiles <= compute_kernel_lib::DEST_AUTO_LIMIT && rows % 2 == 0) {
+        const uint32_t n = 2 * dst_tiles;
+        for (uint32_t i = 0; i < rows; i += 2) {
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < dst_tiles; ++j) {
+                sub_tiles_bcast_cols(in0_dfb, in1_dfb, j, i, j);
+            }
+            for (uint32_t j = 0; j < dst_tiles; ++j) {
+                sub_tiles_bcast_cols(in0_dfb, in1_dfb, dst_tiles + j, i + 1, dst_tiles + j);
+            }
+            exp_tile_init<true /* approx */>();
+            for (uint32_t j = 0; j < n; ++j) {
+                sdpa_scaled_exp_tile(j, scale_fp32);
+            }
+            tile_regs_commit();
+            if constexpr (write_result_inplace) {
+                dfb_in0.pop_front(n);
+                dfb_in0.reserve_back(n);
+            }
+            tile_regs_wait();
+            if constexpr (write_result_inplace) {
+                pack_reconfig_out(in0_dfb);
+                for (uint32_t j = 0; j < n; ++j) {
+                    pack_tile(j, in0_dfb);
+                }
+                dfb_in0.push_back(n);
+            }
+            if constexpr (do_reduce) {
+                pack_reconfig_out(reduce_dfb);
+                for (uint32_t r = 0; r < 2; ++r) {
+                    if (reduce_accumulate) {
+                        PACK((llk_pack_reconfig_l1_acc(1)));
+                    }
+                    for (uint32_t j = 0; j < dst_tiles; ++j) {
+                        pack_tile<true>(r * dst_tiles + j, reduce_dfb, i + r);
+                        if (j == 0) {
+                            PACK((llk_pack_reconfig_l1_acc(1)));
+                        }
+                    }
+                    PACK((llk_pack_reconfig_l1_acc(0)));
+                }
+            }
+            tile_regs_release();
+        }
+        if constexpr (do_reduce) {
+            dfb_reduce.push_back(rows);
+        }
+        PACK((llk_pack_relu_config(ReluConfig::none())));
+        return;
+    }
+#endif
     for (uint32_t i = 0; i < rows; ++i) {
         for (uint32_t u = 0; u < granularity; u++) {
             tile_regs_acquire();
 #ifdef ARCH_QUASAR
-            // Quasar's exp only supports scale=1.0 (see exp_init's static_assert), so scale_fp32 is
-            // applied via a separate multiply pass across all tiles in this dst block, then an
-            // unscaled exp pass. sub_tiles_bcast_cols is an FPU op (separate pipeline, no state to
-            // reissue); mul and exp are both SFPU op families, so each family's _init is issued once,
-            // immediately before its own loop over j, rather than interleaved per-tile.
             for (uint32_t j = 0; j < dst_tiles; ++j) {
                 sub_tiles_bcast_cols(in0_dfb, in1_dfb, j, i, j);
             }
-            binop_with_scalar_tile_init();
-            for (uint32_t j = 0; j < dst_tiles; ++j) {
-                mul_unary_tile(j, scale_fp32);
-            }
             exp_tile_init<true /* approx */>();
             for (uint32_t j = 0; j < dst_tiles; ++j) {
-                exp_tile<true /* approx */, false /* scale_en */>(j);
+                sdpa_scaled_exp_tile(j, scale_fp32);
             }
 #else
             for (uint32_t j = 0; j < dst_tiles; ++j) {
@@ -487,7 +578,7 @@ void sub_exp_block_bcast_cols_inplace(In0DFB& dfb_in0, In1DFB& dfb_in1, ReduceDF
                 pack_reconfig_out(reduce_dfb);
                 // While we have results in DST, take advantage of L1 accumulation
                 // to reduce row x cols tiles to rows x 1 tiles.
-                if (u > 0) {
+                if (u > 0 || reduce_accumulate) {
                     // If on the same row, keep accumulating
                     PACK((llk_pack_reconfig_l1_acc(1)));
                 }
@@ -714,12 +805,18 @@ void add_block_inplace(In0DFB& dfb_in0, In1DFB& dfb_in1, uint32_t num_tiles) {
     add_init(in0_dfb, in1_dfb);
     dfb_in0.wait_front(num_tiles);
     dfb_in1.wait_front(num_tiles);
-    for (uint32_t i = 0; i < num_tiles; i++) {
+    constexpr uint32_t batch = compute_kernel_lib::DEST_AUTO_LIMIT;
+    for (uint32_t b = 0; b < num_tiles; b += batch) {
+        const uint32_t n = (num_tiles - b < batch) ? num_tiles - b : batch;
         tile_regs_acquire();
-        add_tiles(in0_dfb, in1_dfb, i, i, 0);
+        for (uint32_t i = 0; i < n; i++) {
+            add_tiles(in0_dfb, in1_dfb, b + i, b + i, i);
+        }
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, in0_dfb);
+        for (uint32_t i = 0; i < n; i++) {
+            pack_tile(i, in0_dfb);
+        }
         tile_regs_release();
     }
 
@@ -830,28 +927,40 @@ void sub_exp_block(In0DFB& dfb_in0, In1DFB& dfb_in1, OutDFB& dfb_out, uint32_t n
     constexpr uint16_t scale_bf16 = scale_fp32 >> 16;
 #endif
 
+#ifdef ARCH_QUASAR
+    constexpr uint32_t batch = compute_kernel_lib::DEST_AUTO_LIMIT;
+    for (uint32_t b = 0; b < num_tiles; b += batch) {
+        const uint32_t n = (num_tiles - b < batch) ? num_tiles - b : batch;
+        invalidate_l1_cache();
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < n; i++) {
+            sub_tiles(in0_dfb, in1_dfb, b + i, b + i, i);
+        }
+        exp_tile_init<true>();
+        for (uint32_t i = 0; i < n; i++) {
+            sdpa_scaled_exp_tile(i, scale_fp32);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < n; i++) {
+            pack_tile(i, out_dfb);
+        }
+        tile_regs_release();
+        dfb_out.push_back(n);
+    }
+#else
     for (uint32_t i = 0; i < num_tiles; i++) {
         invalidate_l1_cache();
         tile_regs_acquire();
         sub_tiles(in0_dfb, in1_dfb, i, i, 0);
-#ifdef ARCH_QUASAR
-        // No fused exp_tile_first_column on Quasar, and Quasar's exp only supports scale=1.0 (see
-        // exp_init's static_assert), so scale_fp32 (already fp32-encoded) is applied via a separate
-        // multiply before an unscaled exp. Full-tile exp is numerically safe; only column 0 is
-        // consumed downstream.
-        binop_with_scalar_tile_init();
-        mul_unary_tile(0, scale_fp32);
-        exp_tile_init<EXP_APPROX_MODE>();
-        exp_tile<EXP_APPROX_MODE, false /*scale_en*/>(0);
-#else
         MATH((exp_tile_first_column<EXP_APPROX_MODE, scale_bf16>(0)));  // WH/BH fused fast path
-#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, out_dfb);
         tile_regs_release();
         dfb_out.push_back(1);
     }
+#endif
 }
 
 #if defined(TRISC_MATH) && !defined(ARCH_QUASAR)
@@ -979,120 +1088,32 @@ void correction_block(
     dfb_worker_sum_obj.pop_front(num_head_tiles);
 }
 
-/**
- * in_dfb -> out_dfb
- */
-template <bool pop_in_dfb, typename InDFB, typename OutDFB>
-void move_block(InDFB& dfb_in, OutDFB& dfb_out, uint32_t num_tiles) {
-    const uint32_t in_dfb = dfb_in.get_id();
-    const uint32_t out_dfb = dfb_out.get_id();
-    // Precondition: in_dfb has num_tiles produced
-    // Precondition: out_dfb has num_tiles free
-    // Postcondition: in_dfb has num_tiles consumed
-    // Postcondition: out_dfb has num_tiles produced
-
-    copy_init(in_dfb);
-
-    dfb_in.wait_front(num_tiles);
-    dfb_out.reserve_back(num_tiles);
-
-#pragma GCC unroll 0
-    for (uint32_t i = 0; i < num_tiles; i++) {
-        tile_regs_acquire();
-        copy_tile(in_dfb, i, 0 /*dst*/);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, out_dfb);
-        tile_regs_release();
-        dfb_out.push_back(1);
-    }
-    if (pop_in_dfb) {
-        dfb_in.pop_front(num_tiles);
-    }
-}
-
-/**
- * Merged online-softmax running-sum update, fused: sum = cur + prev * emd, on a single merged sum DFB
- * (depth 3*num_tiles) that holds prev at the ring front [0, num_tiles) and cur behind it at
- * [cur_offset, cur_offset + num_tiles), plus a separate exp_max_diff (emd) DFB.
- *
- * Why merged + re-based: the two sum blocks sit contiguously in the ring exactly as their producer
- * (sub_exp_block_bcast_cols_inplace) left them — prev at the front, cur reserve_back'd right behind it.
- * WH tile addressing is fifo_rd_ptr + page_size*idx with NO ring wrap, so the cur offset read is only
- * valid while prev and cur are physically contiguous. This pass computes the running sum into a fresh
- * reserved region, drops BOTH prev and cur, then move_block's the running sum down to the physical
- * front — re-basing the ring so the next chunk starts at rd_ptr==0. Merging sum (not max) avoids the
- * reduce_c prev==out in-place hazard.
- *
- * DECISION RULE (shared with the sdpa_decode fork's fma_block_merged_sum): a merged-sum fma uses the
- * simpler 2-deep pop-both-repush-to-front form (computes all running[i] in DST, one cur scratch reg)
- * when statistics_tiles + 1 <= dst_size (= fp32_dest_acc_en ? 4 : 8); otherwise it must use THIS
- * 3-deep DST-frugal form. decode qualifies for 2-deep (bf16 dst_size=8, statistics_tiles=1); prefill
- * does NOT (fp32 dst_size=4, Sq_chunk_t=4 => 5 > 4), so it uses this one.
- *
- * DST-frugal (unlike the sdpa_decode fork's fma, which holds num_tiles+1 DST tiles): prefill uses
- * Sq_chunk_t (up to 8) statistics tiles and runs fp32_dest_acc_en on WH, where DST holds only 4 fp32
- * tiles (sdpa_program_factory.cpp: dst_size = fp32?4:8). Holding num_tiles+1 tiles overflows DST and
- * silently corrupts. So this does two single-tile passes with L1 accumulation instead:
- *   pass 1: reserved_running[i] = cur[i]                     (copy)
- *   pass 2: reserved_running[i] += prev[i] * bcast(emd[i])   (mul_bcast_cols + L1-acc pack)
- * bcast_cols because prefill's prev/cur are FULL tiles (the final row reduction runs after the K loop),
- * while emd is a column vector (max diff per row, column 0); a plain mul_tiles would pull emd's
- * undefined columns 1..31 into the later matmul_reduce (catastrophic PCC).
- *
- * emd is read (num_tiles at the front) but NOT popped — the out-accumulator scaling that follows pops
- * it. Each pass holds exactly ONE DST tile.
- *
- * Postcondition: `dfb_sum` holds num_tiles produced (the running sum) at the physical front; prev+cur
- * consumed.
- */
+// Writes sum * bcast_cols(emd) into num_tiles reserved behind the running sum, unpushed: the caller L1-accumulates
+// the new partial sums onto it, pushes it and pops the old sum. emd is not popped.
 template <typename DSumDFB, typename DEmdDFB>
-void fma_block_merged_sum(DSumDFB& d_sum, DEmdDFB& d_emd, uint32_t cur_offset, uint32_t num_tiles) {
+void rescale_sum_into_reserved(DSumDFB& d_sum, DEmdDFB& d_emd, uint32_t num_tiles) {
     const uint32_t dfb_sum = d_sum.get_id();
     const uint32_t dfb_emd = d_emd.get_id();
-    d_sum.wait_front(cur_offset + num_tiles);  // prev@front [0,num_tiles) + cur@[cur_offset,+num_tiles)
+    d_sum.wait_front(num_tiles);
     d_emd.wait_front(num_tiles);
-
-    // Reserve the running-sum region behind cur (buffer depth is 3*num_tiles).
     d_sum.reserve_back(num_tiles);
-
-    // Pass 1: reserved_running[i] = cur[i].
-    reconfig_data_format_srca(dfb_sum);
-    copy_init(dfb_sum);
-    pack_reconfig_out(dfb_sum);
-    PACK((llk_pack_reconfig_l1_acc(0)));
-    for (uint32_t i = 0; i < num_tiles; i++) {
-        tile_regs_acquire();
-        copy_tile(dfb_sum, cur_offset + i, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile<true>(0, dfb_sum, i);  // out-of-order: reserved slot i
-        tile_regs_release();
-    }
-
-    // Pass 2: reserved_running[i] += prev[i] * bcast(emd[i])  (L1 accumulate onto pass-1 cur[i]).
     reconfig_data_format(dfb_sum, dfb_emd);
     pack_reconfig_out(dfb_sum);
-    PACK((llk_pack_reconfig_l1_acc(1)));
-    for (uint32_t i = 0; i < num_tiles; i++) {
+    mul_bcast_cols_init(dfb_sum, dfb_emd);
+    constexpr uint32_t batch = compute_kernel_lib::DEST_AUTO_LIMIT;
+    for (uint32_t b = 0; b < num_tiles; b += batch) {
+        const uint32_t n = (num_tiles - b < batch) ? num_tiles - b : batch;
         tile_regs_acquire();
-        mul_bcast_cols_init(dfb_sum, dfb_emd);
-        mul_tiles_bcast_cols(dfb_sum, dfb_emd, i, i, 0);  // dst[0] = prev[i] * bcast(emd[i])
+        for (uint32_t i = 0; i < n; i++) {
+            mul_tiles_bcast_cols(dfb_sum, dfb_emd, b + i, b + i, i);
+        }
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile<true>(0, dfb_sum, i);  // reserved slot i, accumulate
+        for (uint32_t i = 0; i < n; i++) {
+            pack_tile<true>(i, dfb_sum, b + i);
+        }
         tile_regs_release();
     }
-    PACK((llk_pack_reconfig_l1_acc(0)));
-
-    d_sum.push_back(num_tiles);               // running sum produced behind cur
-    d_sum.pop_front(cur_offset + num_tiles);  // drop the consumed prev AND cur blocks
-
-    // Re-base: move the running sum (now the ring front) down to the physical front [0,num_tiles) so
-    // the next chunk's producer appends [prev|cur] contiguously at rd_ptr==0 (no-wrap addressing).
-    reconfig_data_format_srca(dfb_sum);
-    pack_reconfig_out(dfb_sum);
-    move_block<true>(d_sum, d_sum, num_tiles);
 }
 
 template <typename InDFB, typename OutDFB>
@@ -1301,14 +1322,17 @@ __attribute__((optimize("Os"))) void sub_block(In0DFB& dfb_in0, In1DFB& dfb_in1,
 }
 
 /**
- * out_dfb = in0_dfb @ in1_dfb
+ * out_dfb = in0_dfb @ in1_dfb (+ prev_dfb * bcast_cols(emd_dfb) when rescale, accumulated onto the matmul
+ * result in DST; the caller waits for and pops prev and emd)
  */
 template <
     typename In0DFB,
     typename In1DFB,
     typename OutDFB,
     typename MaskDFB = DataflowBufferAnyPattern,
-    typename ZeroDFB = DataflowBufferAnyPattern>
+    typename ZeroDFB = DataflowBufferAnyPattern,
+    typename PrevDFB = DataflowBufferAnyPattern,
+    typename EmdDFB = DataflowBufferAnyPattern>
 ALWI void matmul_blocks(
     In0DFB& dfb_in0,
     In1DFB& dfb_in1,
@@ -1325,7 +1349,10 @@ ALWI void matmul_blocks(
     const bool& transpose,
     const bool& add_mask = false,
     MaskDFB* dfb_mask = nullptr,
-    ZeroDFB* dfb_zero = nullptr) {
+    ZeroDFB* dfb_zero = nullptr,
+    const bool rescale = false,
+    PrevDFB* dfb_prev = nullptr,
+    EmdDFB* dfb_emd = nullptr) {
     // precondition: in0_dfb has M*K produced
     // precondition: in1_dfb has K*N produced
     // postcondition: in0_dfb is full, in1_dfb is empty
@@ -1381,6 +1408,21 @@ ALWI void matmul_blocks(
                 add_init(zero_dfb, mask_dfb, true);
                 for (uint32_t i = 0; i < out_subblock_num_tiles; i++) {
                     add_tiles(zero_dfb, mask_dfb, 0, i, i);
+                }
+                reconfig_data_format(in1_dfb, in0_dfb);
+                matmul_block_init(in0_dfb, in1_dfb, transpose, subblock_w, subblock_h, in0_block_w);
+            }
+            if (rescale) {
+                const uint32_t prev_dfb = dfb_prev->get_id();
+                const uint32_t emd_dfb = dfb_emd->get_id();
+                reconfig_data_format(prev_dfb, emd_dfb);
+                mul_bcast_cols_init(prev_dfb, emd_dfb, true /*acc_to_dest*/);
+                uint32_t dst_idx = 0;
+                for (uint32_t r = 0; r < subblock_h; r++) {
+                    const uint32_t row = in0_subblock * subblock_h + r;
+                    for (uint32_t c = 0; c < subblock_w; c++) {
+                        mul_tiles_bcast_cols(prev_dfb, emd_dfb, row * N + in1_index_offset + c, row, dst_idx++);
+                    }
                 }
                 reconfig_data_format(in1_dfb, in0_dfb);
                 matmul_block_init(in0_dfb, in1_dfb, transpose, subblock_w, subblock_h, in0_block_w);
@@ -2013,16 +2055,14 @@ void sdpa_inner_loop(
         }  // If ring attention
 
         // Set up ping pong buffers.
-        // STANDARD (no attention sink) merges the running-sum ping-pong into a single 3-deep DFB
-        // (dfb_sum_A, depth 3*Sq_chunk_t; its dfb_sum_B is dropped by the factory and aliased to
-        // dfb_sum_A). prev sits at the ring front [0,Sq_chunk_t); sub_exp_block_bcast_cols_inplace
-        // reserve_back's cur right behind it [Sq_chunk_t,2*Sq_chunk_t) (its out-of-order pack writes to
-        // the reserved region, so no producer offset is needed); fma_block_merged_sum reads
-        // prev@front + cur@offset and re-bases the running sum to the front (no ring rotation → no WH
-        // offset-read wrap). Arch-independent (runs on WH too) and on Quasar is what fits the op inside
-        // the 8 self-loop DFB budget. Merging sum (not max) avoids the reduce_c prev==out in-place
-        // hazard. JOINT/RING, the streaming path, and the attention-sink block keep two separate sum
-        // DFBs. Max stays a separate two-DFB ping-pong on every path.
+        // STANDARD (no attention sink) keeps the running sum in a single DFB (dfb_sum_A; the factory
+        // drops dfb_sum_B and aliases it to dfb_sum_A). Each K chunk after the first,
+        // rescale_sum_into_reserved writes prev * emd into Sq_chunk_t tiles reserved behind prev,
+        // sub_exp_block_bcast_cols_inplace L1-accumulates the new partial sums onto them and pushes, and
+        // prev is popped, so the sum moves around the ring. The ring depth is a multiple of Sq_chunk_t,
+        // so a block never wraps (WH offset reads do not wrap). Runs on WH too. JOINT/RING, the
+        // streaming path, and the attention-sink block keep two separate sum DFBs. Max stays a separate
+        // two-DFB ping-pong on every path.
         constexpr bool merged_sum = (sdpa_type == STANDARD) && !use_attention_sink;
         auto* alias_prev_sum = &dfb_sum_A_obj;
         auto* alias_cur_sum = merged_sum ? &dfb_sum_A_obj : &dfb_sum_B_obj;
@@ -2270,83 +2310,139 @@ void sdpa_inner_loop(
              * Partial reduce_sum is used to push the final row_reduction within a tile
              * outside of the loop over K chunks.
              */
+            const bool rescale_running = merged_sum && processed_k_chunks > 0;
+            if constexpr (merged_sum) {
+                if (rescale_running) {
+                    reconfig_data_format(alias_prev_max->get_id(), alias_cur_max->get_id());
+                    pack_reconfig_out(dfb_exp_max_diff);
+                    sub_exp_block<scale_fp32>(*alias_prev_max, *alias_cur_max, dfb_exp_max_diff_obj, Sq_chunk_t);
+                    alias_prev_max->pop_front(Sq_chunk_t);
+                    rescale_sum_into_reserved(*alias_prev_sum, dfb_exp_max_diff_obj, Sq_chunk_t);
+                }
+            }
             sub_exp_block_bcast_cols_inplace<dfb_qk_im, Sq_chunk_t, scale_fp32, true>(
-                dfb_qk_im_obj, *alias_cur_max, *alias_cur_sum, Sk_chunk_t);
+                dfb_qk_im_obj, *alias_cur_max, *alias_cur_sum, Sk_chunk_t, rescale_running);
+            if (rescale_running) {
+                alias_prev_sum->pop_front(Sq_chunk_t);
+            }
 
-            // Reconfigure unpackers: srcA (context 0) = dfb_v_in, srcB (context 1) = dfb_qk_im (operands are swapped in
-            // matmul)
-            reconfig_data_format(dfb_v_in, dfb_qk_im);
-            pack_reconfig_out(alias_mm2_cur_out->get_id());
+            if constexpr (merged_sum) {
+#ifdef ARCH_QUASAR
+                const bool rescale_in_dst = rescale_running;
+#else
+                // WH/BH: a second matmul_block_init call site keeps the unpack MOP config from inlining with
+                // constant dims (ttreplay immediates), so prev is rescaled in separate passes after P@V.
+                constexpr bool rescale_in_dst = false;
+#endif
+                if (rescale_in_dst) {
+                    alias_mm2_prev_out->wait_front(out_chunk_tiles);
+                    dfb_exp_max_diff_obj.wait_front(Sq_chunk_t);
+                }
+                reconfig_data_format(dfb_v_in, dfb_qk_im);
+                pack_reconfig_out(alias_mm2_cur_out->get_id());
+                DataflowBufferAnyPattern* no_dfb = nullptr;
+                matmul_blocks(
+                    dfb_qk_im_obj,
+                    dfb_v_in_obj,
+                    *alias_mm2_cur_out,
+                    Sq_chunk_t,
+                    vDHt,
+                    Sk_chunk_t,
+                    out_num_blocks,
+                    out_in0_num_subblocks,
+                    out_in1_num_subblocks,
+                    out_in0_block_w,
+                    out_subblock_h,
+                    out_subblock_w,
+                    false /*transpose*/,
+                    false /*add_mask*/,
+                    no_dfb,
+                    no_dfb,
+                    rescale_in_dst,
+                    alias_mm2_prev_out,
+                    &dfb_exp_max_diff_obj);
+                if (rescale_in_dst) {
+                    alias_mm2_prev_out->pop_front(out_chunk_tiles);
+                    dfb_exp_max_diff_obj.pop_front(Sq_chunk_t);
+                }
+                dfb_qk_im_obj.pop_front(qk_chunk_tiles);
+#ifndef ARCH_QUASAR
+                if (rescale_running) {
+                    mul_block_bcast_cols<Sq_chunk_t, vDHt, true /*immediate_pop*/, false /*pack_accumulate*/>(
+                        *alias_mm2_prev_out, dfb_exp_max_diff_obj, *alias_mm2_prev_out);
+                    add_block_inplace<true>(*alias_mm2_cur_out, *alias_mm2_prev_out, out_chunk_tiles);
+                }
+#endif
+            } else {
+                // Reconfigure unpackers: srcA (context 0) = dfb_v_in, srcB (context 1) = dfb_qk_im (operands are
+                // swapped in matmul)
+                reconfig_data_format(dfb_v_in, dfb_qk_im);
+                pack_reconfig_out(alias_mm2_cur_out->get_id());
 
-            /* OUT_IM = QK @ V_CHUNK */
-            matmul_blocks(
-                dfb_qk_im_obj,
-                dfb_v_in_obj,
-                *alias_mm2_cur_out,
-                Sq_chunk_t,
-                vDHt,
-                Sk_chunk_t,
-                out_num_blocks,
-                out_in0_num_subblocks,
-                out_in1_num_subblocks,
-                out_in0_block_w,
-                out_subblock_h,
-                out_subblock_w,
-                false /*transpose*/);
+                /* OUT_IM = QK @ V_CHUNK */
+                matmul_blocks(
+                    dfb_qk_im_obj,
+                    dfb_v_in_obj,
+                    *alias_mm2_cur_out,
+                    Sq_chunk_t,
+                    vDHt,
+                    Sk_chunk_t,
+                    out_num_blocks,
+                    out_in0_num_subblocks,
+                    out_in1_num_subblocks,
+                    out_in0_block_w,
+                    out_subblock_h,
+                    out_subblock_w,
+                    false /*transpose*/);
 
-            dfb_qk_im_obj.pop_front(qk_chunk_tiles);
-            reconfig_data_format(alias_prev_max->get_id(), alias_cur_max->get_id());
+                dfb_qk_im_obj.pop_front(qk_chunk_tiles);
+                reconfig_data_format(alias_prev_max->get_id(), alias_cur_max->get_id());
 
-            /* OUT_ACC += OUT_IM */
-            if (processed_k_chunks > 0) {
-                /**
-                 * dfb_exp_max_diff = torch.exp((dfb_prev_max - dfb_cur_max) * scale)
-                 * Scale is fused into exp again since max is the max of unscaled scores.
-                 */
-                // sub_exp_block packs its EMD result via a bare pack_tile (no internal pack_reconfig_out),
-                // so the caller must select the pack output operand first. On Quasar the packer is
-                // sticky-dest: without this it stays latched to the previous op's output (the QK@V matmul)
-                // and EMD would be written to that ring instead of dfb_exp_max_diff. (The
-                // reconfig_data_format above only sets the UNPACKers.)
-                pack_reconfig_out(dfb_exp_max_diff);
-                sub_exp_block<scale_fp32>(*alias_prev_max, *alias_cur_max, dfb_exp_max_diff_obj, Sq_chunk_t);
-                alias_prev_max->pop_front(Sq_chunk_t);
+                /* OUT_ACC += OUT_IM */
+                if (processed_k_chunks > 0) {
+                    /**
+                     * dfb_exp_max_diff = torch.exp((dfb_prev_max - dfb_cur_max) * scale)
+                     * Scale is fused into exp again since max is the max of unscaled scores.
+                     */
+                    // sub_exp_block packs its EMD result via a bare pack_tile (no internal pack_reconfig_out),
+                    // so the caller must select the pack output operand first. On Quasar the packer is
+                    // sticky-dest: without this it stays latched to the previous op's output (the QK@V matmul)
+                    // and EMD would be written to that ring instead of dfb_exp_max_diff. (The
+                    // reconfig_data_format above only sets the UNPACKers.)
+                    pack_reconfig_out(dfb_exp_max_diff);
+                    sub_exp_block<scale_fp32>(*alias_prev_max, *alias_cur_max, dfb_exp_max_diff_obj, Sq_chunk_t);
+                    alias_prev_max->pop_front(Sq_chunk_t);
 
-                /**
-                 * dfb_cur_sum = dfb_cur_sum + dfb_prev_sum * dfb_exp_max_diff
-                 * bcast_cols since max_diff is a column vector and prev_sum is a partial reduction
-                 * (the sum of tiles in dim=-1 of QK), still full tiles here.
-                 */
-                if constexpr (merged_sum) {
-                    // prev at ring front, cur behind at offset Sq_chunk_t in the single dfb_sum_A;
-                    // fused pass reads both and writes the running sum back as the single front block.
-                    fma_block_merged_sum(*alias_prev_sum, dfb_exp_max_diff_obj, Sq_chunk_t, Sq_chunk_t);
-                } else {
+                    /**
+                     * dfb_cur_sum = dfb_cur_sum + dfb_prev_sum * dfb_exp_max_diff
+                     * bcast_cols since max_diff is a column vector and prev_sum is a partial reduction
+                     * (the sum of tiles in dim=-1 of QK), still full tiles here.
+                     */
                     mul_tiles_bcast_cols_inplace(*alias_prev_sum, dfb_exp_max_diff_obj, Sq_chunk_t);
                     add_block_inplace(*alias_cur_sum, *alias_prev_sum, Sq_chunk_t);
-                }
 
-                /**
-                 * alias_mm2_cur_out += alias_mm2_prev_out * dfb_exp_max_diff, as two non-accumulating
-                 * ops (the proven sdpa_decode flash form): scale prev in place, then add it into cur.
-                 * Do NOT use the fused pack_accumulate=true form here: it L1-accumulates onto the
-                 * already-pushed QK@V tiles in alias_mm2_cur_out WITHOUT a reserve_back, relying on the
-                 * packer dest landing on those tiles — which the Quasar sticky-dest packer (pack_init
-                 * re-latches L1_Dest_addr; WR-relative, no-wrap addressing) mis-targets → the prev-chunk
-                 * contribution is lost and compounds per chunk (multi-chunk PCC ~0.03). WH is unaffected
-                 * but this two-op form is arch-agnostic and validated on both.
-                 */
-                mul_block_bcast_cols<Sq_chunk_t, vDHt, true /*immediate_pop*/, false /*pack_accumulate*/>(
-                    *alias_mm2_prev_out, dfb_exp_max_diff_obj, *alias_mm2_prev_out);
-                add_block_inplace<true>(*alias_mm2_cur_out, *alias_mm2_prev_out, out_chunk_tiles);
+                    /**
+                     * alias_mm2_cur_out += alias_mm2_prev_out * dfb_exp_max_diff, as two non-accumulating
+                     * ops (the proven sdpa_decode flash form): scale prev in place, then add it into cur.
+                     * Do NOT use the fused pack_accumulate=true form here: it L1-accumulates onto the
+                     * already-pushed QK@V tiles in alias_mm2_cur_out WITHOUT a reserve_back, relying on the
+                     * packer dest landing on those tiles — which the Quasar sticky-dest packer (pack_init
+                     * re-latches L1_Dest_addr; WR-relative, no-wrap addressing) mis-targets → the prev-chunk
+                     * contribution is lost and compounds per chunk (multi-chunk PCC ~0.03). WH is unaffected
+                     * but this two-op form is arch-agnostic and validated on both.
+                     */
+                    mul_block_bcast_cols<Sq_chunk_t, vDHt, true /*immediate_pop*/, false /*pack_accumulate*/>(
+                        *alias_mm2_prev_out, dfb_exp_max_diff_obj, *alias_mm2_prev_out);
+                    add_block_inplace<true>(*alias_mm2_cur_out, *alias_mm2_prev_out, out_chunk_tiles);
+                }
             }
 
             // Swap DFB handles to prepare for next iteration.
             std::swap(alias_mm2_prev_out, alias_mm2_cur_out);
             std::swap(alias_prev_max, alias_cur_max);
             if constexpr (!merged_sum) {
-                // Separate sum DFBs: swap the ping-pong halves. Merged: fma_block_merged_sum already
-                // re-based the running sum to the front of the single dfb_sum_A, so there is no swap.
+                // Separate sum DFBs: swap the ping-pong halves. Merged: the running sum is already the front
+                // block of the single dfb_sum_A, so there is no swap.
                 std::swap(alias_prev_sum, alias_cur_sum);
             }
 
