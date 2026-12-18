@@ -196,20 +196,25 @@ private:
     std::map<K, std::shared_ptr<const V>> m_;
 };
 
-using LayKey = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool>;
+using LayKey = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, int>;
+
+// HANG1-1 (DESIGN.md §2.61): a sub-device view's local row y is die row y + oy, so the response routes (bank endpoint ->
+// slice core) and the near placement's hops run to die row y + 2 + oy, as Geo::phys and the link terms do. Debug hook
+// 1D_SDOY=0: the earlier y + 2 (A / B only). The full die (oy 0) is unchanged either way.
+bool sdoy_enabled() { return debug::get_or("1D_SDOY", "1") != "0"; }
 
 std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place,
-                                  bool corner) {
+                                  bool corner, int oyr) {
     const int64_t gxg = geo.gx, gyg = geo.gy;
     const int64_t n = cdiv(Nt, pcn);
     if (n > gxg * gyg) {
         return std::nullopt;
     }
     const auto px = phys_cols(geo);
-    auto phys = [&](const Core& c) { return XY{px[c.first], int(c.second) + 2}; };
+    auto phys = [&](const Core& c) { return XY{px[c.first], int(c.second) + 2 + oyr}; };  // oyr: HANG1-1
     // FIT2 piece 8: the placement's own columns (the model's under the harvest margin), the routes on px
     const std::vector<int> pxp = geo.place_x && int(geo.place_x->size()) >= geo.gx ? *geo.place_x : px;
-    auto phys_pl = [&](const Core& c) { return XY{pxp[c.first], int(c.second) + 2}; };
+    auto phys_pl = [&](const Core& c) { return XY{pxp[c.first], int(c.second) + 2 + oyr}; };
     std::vector<std::vector<std::pair<int, int64_t>>> sl(n);  // (bank, width) per slice
     for (int64_t i = 0; i < n; ++i) {
         const int64_t n0 = i * pcn, n1 = std::min(Nt, (i + 1) * pcn);
@@ -356,8 +361,9 @@ std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64
 std::shared_ptr<const std::optional<Layout>> layout_ptr(
     const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner) {
     thread_local Memo<LayKey, std::optional<Layout>> memo;
-    return memo.get(LayKey{geo, Nt, pcn, w_tb, segs, place, corner},
-                    [&] { return layout_impl(geo, Nt, pcn, w_tb, segs, place, corner); });
+    const int oyr = sdoy_enabled() ? geo.oy : 0;  // HANG1-1
+    return memo.get(LayKey{geo, Nt, pcn, w_tb, segs, place, corner, oyr},
+                    [&] { return layout_impl(geo, Nt, pcn, w_tb, segs, place, corner, oyr); });
 }
 
 const Layout& need_layout(const std::shared_ptr<const std::optional<Layout>>& p) {
