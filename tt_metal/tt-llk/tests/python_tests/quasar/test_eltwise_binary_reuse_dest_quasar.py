@@ -675,6 +675,11 @@ def test_eltwise_binary_reuse_dest_after_mxfp4_matmul_quasar(
     input_dimensions,
     output_dimensions,
 ):
+    """Runs a real 2x MxFp4 matmul, then the move-free Elwadd with DEST_TO_SRCB on a 16-bit Dest: the sequence TEN-4935 describes.
+
+    Not a regression guard for the retag. On the emulator it passes with the retag removed from the reuse-Dest unpack as well, so TEN-4935 does not reproduce
+    on this path there, and a failure here does not point at the retag.
+    """
     if is_4row_arch():
         pytest.skip("MxFp4_2x_B is an 8-row format")
     test_eltwise_binary_reuse_dest_quasar(
