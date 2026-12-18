@@ -338,7 +338,7 @@ def main():
     p.add_argument("--fused-mix", type=int, nargs="+", choices=range(5), default=[Prompt.fused_mix])
     p.add_argument("--stage-mix", type=int, nargs="+", choices=range(8), default=[Prompt.stage_mix])
     p.add_argument(
-        "--prompt-activation", type=int, nargs="+", choices=(0, 1, 2), default=[int(Pipeline.prompt_activation)]
+        "--prompt-activation", type=int, nargs="+", choices=(0, 1, 2, 3), default=[int(Pipeline.prompt_activation)]
     )
     p.add_argument("--lane-pairing", nargs="+", type=int, choices=range(11), default=[Pipeline.lane_pairing])
     p.add_argument("--move-readers", nargs="+", type=int, choices=range(64), default=[Pipeline.move_readers])

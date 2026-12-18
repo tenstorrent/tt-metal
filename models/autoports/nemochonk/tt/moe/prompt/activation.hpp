@@ -6,7 +6,32 @@
 // registers. Keep the two power-of-two factors on their original sides
 // of tanh and square, and touch each active face only once.
 #ifdef TRISC_MATH
-#if NEMO_PROMPT_ACTIVATION == 2
+#if NEMO_PROMPT_ACTIVATION == 3
+// See reference/activation_fit.py. All denominator coefficients are
+// positive on [0,9]. Beyond 9, tanh(x) is within 3.1e-8 of unity.
+inline sfpi::vFloat rational_tanh(sfpi::vFloat value) {
+    using namespace sfpi;
+    vFloat x = sfpi::min(sfpi::max(value, 0.0f), 9.0f);
+    vFloat t = x * x;
+    vFloat p = 1.37167566e-08f;
+    vFloat q = 7.92581091e-07f;
+    p = p * t + 2.08740203e-05f;
+    q = q * t + 3.31211893e-04f;
+    p = p * t + 3.51185631e-03f;
+    q = q * t + 2.59390585e-02f;
+    p = p * t + 1.33947849e-01f;
+    q = q * t + 4.67281073e-01f;
+    p = p * t + 1.0f;
+    q = q * t + 1.0f;
+    vFloat inv = approx_recip(q);
+    vFloat residual = -q * inv + 1.0f;
+    inv = inv * residual + inv;
+    vFloat y = p * inv;
+    residual = -q * y + p;
+    y = residual * inv + y;
+    return sfpi::min(x * y, 1.0f);
+}
+#elif NEMO_PROMPT_ACTIVATION == 2
 // Specialize Blackhole ckernel_sfpu_tanh.h for max(tanh(x), 0)
 // on finite FP32 expert outputs. tanh(16) rounds to one. Clamping
 // keeps expm1 in range and avoids the signed saturation path.
@@ -47,7 +72,9 @@ inline sfpi::vFloat positive_tanh(sfpi::vFloat value) {
 inline void prompt_face() {
     for (int i = 0; i < 8; ++i) {
         auto x = sfpi::vFloat(sfpi::dst_reg[0]) * 0.0625f;
-#if NEMO_PROMPT_ACTIVATION == 2
+#if NEMO_PROMPT_ACTIVATION == 3
+        auto y = rational_tanh(x);
+#elif NEMO_PROMPT_ACTIVATION == 2
         auto y = positive_tanh(x);
 #else
         auto y = sfpi::max(ckernel::sfpu::_sfpu_tanh_fp32_accurate_(x), 0.0f);
