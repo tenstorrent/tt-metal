@@ -45,6 +45,7 @@ def build(
     grouped_prologue=False,
     low_gate=False,
     fp16_kv=False,
+    low_rel=False,
 ):
     coords, cores = workers(72)
     physical = [mesh.worker_core_from_logical_core(c) for c in coords]
@@ -79,6 +80,7 @@ def build(
             + ([("INKLING_LOW_WO", "1")] if low_wo else [])
             + ([("INKLING_PROLOGUE_GROUPS", "1")] if grouped_prologue and fixed else [])
             + ([("INKLING_LOW_GATE", "1")] if low_gate else [])
+            + ([("INK_LOW_REL", "1")] if low_rel else [])
             + ([("INKLING_FP16_KV", "1")] if fp16_kv else []),
         )
 
@@ -136,6 +138,7 @@ def check(
     grouped_prologue=False,
     low_gate=False,
     fp16_kv=False,
+    low_rel=False,
     last_position=False,
 ):
     g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, map_location="cpu")
@@ -200,7 +203,7 @@ def check(
     pos = upload(positions, ttnn.int32)
     table = upload(edge.page_table(pages) if last_position else pages, ttnn.int32)
     kv = upload([paged_kv(g, r, prefix, pages, n_pages, fp16_kv) for r in range(4)], layout=ttnn.TILE_LAYOUT)
-    profiles = upload(relative_bank(w["attn.rel_logits_proj.proj"]), layout=ttnn.TILE_LAYOUT)
+    profiles = upload(relative_bank(w["attn.rel_logits_proj.proj"], paired=low_rel), layout=ttnn.TILE_LAYOUT)
     gated = upload(torch.zeros(72 * 24, 32, 32, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
     out = upload(torch.zeros(22 * batch, 128, dtype=torch.bfloat16))
     tensors = [x, coeff, raw, pos, table, kv, out, profiles, gated]
@@ -221,6 +224,7 @@ def check(
         grouped_prologue=grouped_prologue,
         low_gate=low_gate,
         fp16_kv=fp16_kv,
+        low_rel=low_rel,
     )
     ttnn.generic_op(tensors, desc)
     ttnn.synchronize_device(mesh)
@@ -253,6 +257,15 @@ def check(
         gain = ((result * expected).sum() / expected.square().sum()).item()
         print(name, "relative", relative, "gain", gain, flush=True)
         assert relative < 0.015 and abs(gain - 1) < 0.006
+        if low_rel and name == "rel":
+            remainder = (
+                values[:, start : start + count, rows, width : 2 * width].permute(2, 0, 1, 3).reshape(active, -1)
+            )
+            assert (remainder.abs() <= result.abs() * 2.0**-8).all()
+            assert torch.count_nonzero(remainder) > 0
+            err = ((result + remainder - expected).norm() / expected.norm()).item()
+            print("paired relative query", err, flush=True)
+            assert err < 0.0001
     for u, p in zip(rows, tokens, strict=True):
         physical = int(pages[0 if contiguous else u, p // 128])
         torch.testing.assert_close(cached[:, physical, :, p % 128], values[:, 12:16, u], atol=0, rtol=0)
@@ -308,22 +321,36 @@ def check(
             grouped_prologue=grouped_prologue,
             low_gate=low_gate,
             fp16_kv=fp16_kv,
+            low_rel=low_rel,
         )
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, timed), repeats=16)
         floor = batch * (tokens[0] if full else min(tokens[0], 1023)) * 1024 / 512000
         print("timing", visit, batch, tokens[0], us, "us", floor, "us useful KV floor", flush=True)
 
     if sdpa:
-        # The debug buffer stores 16 relative channels in each 128-column stick.
+        # Include the optional remainder in the bitwise cross-batch check.
+        channels = 32 if low_rel else 16
         stages = torch.cat((values[:, :6, :active].flatten(3), values[:, 12:, :active].flatten(3)), dim=1)
         vectors = torch.cat(
-            (stages.transpose(1, 2).flatten(2), values[:, 6:12, :active, :16].transpose(1, 2).flatten(2)), dim=-1
+            (stages.transpose(1, 2).flatten(2), values[:, 6:12, :active, :channels].transpose(1, 2).flatten(2)), dim=-1
         )
         return vectors.clone(), result.clone()
 
 
 def deterministic(
-    mesh, checkpoint, directory, fast, poly_exp, teams, pipeline, dual, low_wo, grouped_prologue, low_gate, fp16_kv
+    mesh,
+    checkpoint,
+    directory,
+    fast,
+    poly_exp,
+    teams,
+    pipeline,
+    dual,
+    low_wo,
+    grouped_prologue,
+    low_gate,
+    fp16_kv,
+    low_rel,
 ):
     differences = 0
     for visit in (0, 5):
@@ -349,6 +376,7 @@ def deterministic(
                     grouped_prologue=grouped_prologue,
                     low_gate=low_gate,
                     fp16_kv=fp16_kv,
+                    low_rel=low_rel,
                 )
 
             base, solo = test(1, False)
@@ -380,6 +408,7 @@ def main():
     p.add_argument("--low-wo", action="store_true")
     p.add_argument("--low-gate", action="store_true")
     p.add_argument("--fp16-kv", action="store_true")
+    p.add_argument("--low-rel", action="store_true")
     p.add_argument("--timing", action="store_true")
     p.add_argument("--chunk", action="store_true")
     p.add_argument("--coverage", action="store_true")
@@ -408,6 +437,7 @@ def main():
                 args.grouped_prologue,
                 args.low_gate,
                 args.fp16_kv,
+                args.low_rel,
             )
             return
         if args.coverage:
@@ -431,6 +461,7 @@ def main():
                         grouped_prologue=args.grouped_prologue,
                         low_gate=args.low_gate,
                         fp16_kv=args.fp16_kv,
+                        low_rel=args.low_rel,
                     )
                 for mask in ([1, 7, 15], [0, 2, 8, 14], [0], []):
                     tokens = [p if i in mask else -1 for i, p in enumerate(boundaries)]
@@ -451,6 +482,7 @@ def main():
                         grouped_prologue=args.grouped_prologue,
                         low_gate=args.low_gate,
                         fp16_kv=args.fp16_kv,
+                        low_rel=args.low_rel,
                     )
             return
         if args.chunk:
@@ -474,6 +506,7 @@ def main():
                         grouped_prologue=args.grouped_prologue,
                         low_gate=args.low_gate,
                         fp16_kv=args.fp16_kv,
+                        low_rel=args.low_rel,
                     )
             return
         if args.timing:
@@ -497,6 +530,7 @@ def main():
                         grouped_prologue=args.grouped_prologue,
                         low_gate=args.low_gate,
                         fp16_kv=args.fp16_kv,
+                        low_rel=args.low_rel,
                     )
             return
         for visit in (0, 5, 18, 23, 47):
@@ -517,6 +551,7 @@ def main():
                 grouped_prologue=args.grouped_prologue,
                 low_gate=args.low_gate,
                 fp16_kv=args.fp16_kv,
+                low_rel=args.low_rel,
             )
             check(
                 mesh,
@@ -535,6 +570,7 @@ def main():
                 grouped_prologue=args.grouped_prologue,
                 low_gate=args.low_gate,
                 fp16_kv=args.fp16_kv,
+                low_rel=args.low_rel,
             )
     finally:
         ttnn.close_mesh_device(mesh)

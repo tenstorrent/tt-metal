@@ -28,21 +28,31 @@ def two_terms(x):
     return hi + rounded(x - hi)
 
 
-def cache_conv(x, weight):
+def quantized(x, fraction, emin):
+    """RNE on normal values with an explicit lower bound for hardware flushes."""
+    bits = x.contiguous().view(torch.int32)
+    shift = 23 - fraction
+    nearest = (bits + ((1 << (shift - 1)) - 1) + ((bits >> shift) & 1)) & (-1 << shift)
+    return nearest.view(torch.float32).masked_fill(x.abs() < 2.0**emin, 0)
+
+
+def cache_conv(x, weight, precise=False):
     # Compute the current projection in FP32 with BF16 lagged history.
     taps = weight[:, 0].flip(-1)
-    taps[:, 0] = rounded(taps[:, 0] + 1)
-    hist = F.pad(rounded(x), (0, 0, 3, 0)).unfold(0, 4, 1).flip(-1)
+    taps[:, 0] = taps[:, 0] + 1 if precise else rounded(taps[:, 0] + 1)
+    past = quantized(x, 9, -30) if precise else rounded(x)
+    hist = F.pad(past, (0, 0, 3, 0)).unfold(0, 4, 1).flip(-1)
     hist[..., 0] = x
     return (hist * taps).sum(-1) * (5**-0.5)
 
 
-def cache_dynamic(x, source, static, projection_weight):
+def cache_dynamic(x, source, static, projection_weight, precise=False):
     taps = static.T.contiguous()
-    taps[:, 0] = rounded(taps[:, 0] + 1)
+    taps[:, 0] = taps[:, 0] + 1 if precise else rounded(taps[:, 0] + 1)
     dynamic = F.linear(source, projection_weight).view(len(x), -1, 4)
     combined = taps.view(dynamic.shape[1], -1, 4) + dynamic.unsqueeze(-2)
-    hist = F.pad(rounded(x), (0, 0, 3, 0)).unfold(0, 4, 1).flip(-1)
+    past = quantized(x, 9, -30) if precise else rounded(x)
+    hist = F.pad(past, (0, 0, 3, 0)).unfold(0, 4, 1).flip(-1)
     hist[..., 0] = x
     return ((hist.reshape_as(combined) * combined).sum(-1) / 3).reshape_as(x)
 
@@ -86,17 +96,18 @@ def experts(ref, index, inputs, w, modes, data):
 
 
 def control(x, message, weights, name, eps, modes):
-    if "ctrl" not in modes:
+    if not {"ctrl", "ctrl2"} & modes:
         return model.controller(x, message, weights, name, eps)
     prefix = f"controllers.{name}."
     pair = torch.cat((model.rms(x, eps), model.rms(message, eps)), dim=-1)
-    down = rounded(F.linear(rounded(pair), weights[prefix + "down_weight"]))
+    cast = two_terms if "ctrl2" in modes else rounded
+    down = cast(F.linear(cast(pair), weights[prefix + "down_weight"]))
     forget = F.linear(down, weights[prefix + "forget_weight"]).tanh()
     gain = F.linear(down, weights[prefix + "gain_weight"]).tanh()
     return (1 - forget) * x + gain * message
 
 
-def page_probability(q, k, v, rel, proj, sink, window):
+def page_probability(q, k, v, rel, proj, sink, window, half=False):
     # The short fixture has at most eight pages, each with its own max.
     # Only the numerator is rounded. Denominators and stripe weighting remain FP32.
     length, heads, d = q.shape
@@ -115,7 +126,8 @@ def page_probability(q, k, v, rel, proj, sink, window):
         block = logits[:, :, first : first + 128]
         maximum = block.amax(-1)
         safe = maximum.masked_fill(maximum == -torch.inf, 0)
-        p = rounded((block - safe[:, :, None]).exp())
+        p = (block - safe[:, :, None]).exp()
+        p = quantized(p, 10, -28) if half else rounded(p)
         values = v[first : first + 128].transpose(0, 1).repeat_interleave(groups, dim=0)
         weighted += (p @ values) * (maximum - top).exp()[:, :, None]
     return (weighted / mass[:, :, None]).transpose(0, 1)
@@ -132,7 +144,19 @@ def attention(q, k, v, rel, proj, sink, window, *, modes):
         v = two_terms(v)
     if "qrel" in modes:
         q, rel = rounded(q), rounded(rel)
+    if "rel" in modes:
+        rel = rounded(rel)
+    if "rel2" in modes:
+        rel = two_terms(rel)
+    if "halfq" in modes:
+        q = quantized(q, 10, -23)
+    if "halfk" in modes:
+        k = quantized(k, 9, -23)
+    if "halfv" in modes:
+        v = quantized(v, 9, -23)
     fun = page_probability if "prob" in modes else model.attention
+    if "halfp" in modes:
+        fun = partial(page_probability, half=True)
     return fun(q, k, v, rel, proj, sink, window)
 
 
@@ -142,7 +166,9 @@ def projection(modes):
     env = dict(fn.__globals__, attention=partial(attention, modes=modes))
     if "raw" in modes:
         env.update(short_conv=cache_conv, dynamic_conv=cache_dynamic)
-    return FunctionType(fn.__code__, env)
+    if "hist" in modes:
+        env.update(short_conv=partial(cache_conv, precise=True), dynamic_conv=partial(cache_dynamic, precise=True))
+    return FunctionType(fn.__code__, env, argdefs=fn.__defaults__)
 
 
 @dataclass
@@ -253,6 +279,14 @@ def run(args):
         "raw",
         "S",
         "XA",
+        "hist",
+        "ctrl2",
+        "rel",
+        "rel2",
+        "halfq",
+        "halfk",
+        "halfv",
+        "halfp",
     }
     if any(not mode <= supported for mode in modes):
         raise ValueError(f"Unknown rounding term. Expected a subset of {sorted(supported)}")

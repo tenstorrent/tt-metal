@@ -52,6 +52,7 @@ def check(
     low_wo=False,
     low_gate=False,
     fp16_kv=False,
+    low_rel=False,
     dense=False,
     sfpu_exp=False,
     sfpu_cast=False,
@@ -92,7 +93,7 @@ def check(
         controls[0, -2:] = torch.tensor([edge.POSITION if last_position else start, valid])
     table = upload(mesh, controls, ttnn.int32)
     kv = upload(mesh, [paged_kv(g, r, [start], page_ids, n_pages, fp16_kv) for r in range(4)], layout=ttnn.TILE_LAYOUT)
-    profiles = upload(mesh, relative_bank(w["attn.rel_logits_proj.proj"]), layout=ttnn.TILE_LAYOUT)
+    profiles = upload(mesh, relative_bank(w["attn.rel_logits_proj.proj"], paired=low_rel), layout=ttnn.TILE_LAYOUT)
     out = upload(
         mesh, torch.zeros(rows * (2 if audit or profile else 1), 768, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT
     )
@@ -120,6 +121,7 @@ def check(
             low_wo=low_out,
             low_gate=low_gate,
             fp16_kv=fp16_kv,
+            low_rel=low_rel,
             dense=dense,
             sfpu_exp=sfpu_exp,
             sfpu_cast=sfpu_cast,
@@ -258,6 +260,7 @@ def main():
     parser.add_argument("--low-wo", action="store_true")
     parser.add_argument("--low-gate", action="store_true")
     parser.add_argument("--fp16-kv", action="store_true")
+    parser.add_argument("--low-rel", action="store_true")
     parser.add_argument("--dense", action="store_true")
     parser.add_argument("--sfpu-exp", action="store_true")
     parser.add_argument("--sfpu-cast", action="store_true")
@@ -302,6 +305,7 @@ def main():
                     low_wo=args.low_wo,
                     low_gate=args.low_gate,
                     fp16_kv=args.fp16_kv,
+                    low_rel=args.low_rel,
                 )
                 result = check(
                     mesh,
@@ -339,6 +343,7 @@ def main():
                             low_wo=args.low_wo,
                             low_gate=args.low_gate,
                             fp16_kv=args.fp16_kv,
+                            low_rel=args.low_rel,
                             last_position=True,
                         )
                         torch.testing.assert_close(decoded, result[:1].expand_as(decoded), rtol=0, atol=0)
@@ -359,6 +364,7 @@ def main():
                         low_wo=args.low_wo,
                         low_gate=args.low_gate,
                         fp16_kv=args.fp16_kv,
+                        low_rel=args.low_rel,
                     )
                     delta = (serial[:valid] - result[:valid]).norm(dim=-1) / serial[:valid].norm(dim=-1)
                     print(
