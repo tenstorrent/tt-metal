@@ -114,8 +114,8 @@ inline constexpr const auto& ATT_FULL_TILE_ENDPOINT_WORDS = FULL_TILE_ENDPOINTS.
 // Worker 2-2 is selector 0 and reads (2,2).
 static_assert(ATT_WORKER_ENDPOINT_WORDS[0] == ((2u << 6) | 2u));
 
-// DRAM channels 0 and 1 are the descriptor's dram tiles (2,7) and (4,0).
-inline constexpr std::uint16_t ATT_DRAM_ENDPOINT_WORDS[] = {0x1c2, 0x004};
+// DRAM channels 0 and 1 are the descriptor's dram tiles (9,7) and (7,0).
+inline constexpr std::uint16_t ATT_DRAM_ENDPOINT_WORDS[] = {0x1c9, 0x007};
 inline constexpr std::uint8_t ATT_LOGICAL_DRAM_SELECTORS[] = {0, 1};
 
 // grendel_qsr1's DRAM window with translate on (BAR 0), so a channel receives
