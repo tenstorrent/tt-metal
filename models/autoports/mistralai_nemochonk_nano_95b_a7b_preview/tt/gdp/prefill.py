@@ -180,12 +180,13 @@ RECURRENCE = "chunked"
 _CHUNKED = {}
 
 
-# NEMO_GDP_RT_HIST=1 (opt-in until its device check): no program keyed on slot or n_valid (served prompts pad to
+# NEMO_GDP_RT_HIST (default 1 after gdp_rt4, f166930: bit-exact vs legacy, 0 new programs at new n_valid / start /
+# slot vs 7 on the legacy path): no program keyed on slot or n_valid (served prompts pad to
 # fixed buckets; continuations land on any slot): the slot's conv history is gathered by a runtime-indexed copy
 # (rtcopy.EntryCopy) into a fixed scratch, the new history is written from proj by rtcopy.ConvTail (slot, n_valid
 # runtime; replaces the tail slice, which also untilized all of proj when n_valid % 32 != 0), and the chunked
 # kernels zero g / beta of tokens >= n_valid themselves (replaces the host-built row mask and its multiplies).
-RT_HIST = os.environ.get("NEMO_GDP_RT_HIST", "0") == "1"
+RT_HIST = os.environ.get("NEMO_GDP_RT_HIST", "1") == "1"
 
 
 def _chunked(mesh):
