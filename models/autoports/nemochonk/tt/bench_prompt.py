@@ -21,7 +21,7 @@ from .page_order import check_order, cold_table
 from .prefill import Prefill
 
 COMPONENTS = {
-    "M": ("GDP input", "GDP output"),
+    "M": ("GDP input", "GDP output", "GDP recurrence"),
     "*": ("DSA query/output", "DSA key/value", "indexer", "indexer scores", "attention"),
     "-": ("dense FFN",),
     "E": ("router", "latent input", "latent output", "routed FFN", "shared FFN"),
@@ -229,6 +229,7 @@ def run(model, args, data):
             tps=length / elapsed,
             fpu=sum(work.values()) / elapsed,
             floors_s=work,
+            recurrence_s=floor["GDP recurrence"],
             trials=trials,
         )
         row.update(linear_pages=args.linear_pages, page_order=g.page_order)

@@ -112,6 +112,15 @@ def decode_rows(job):
         yield title, elapsed, parts, measured
 
 
+def includes_recurrence(row, length):
+    # Earlier bench_prompt and suffix records count only the GDP
+    # projections. Require new records to carry the exact extra work.
+    if "recurrence_s" not in row:
+        return False
+    close(row["recurrence_s"], prefill(length)["GDP recurrence"], 1e-13)
+    return True
+
+
 def prompt_rows(job):
     prompts = [json.loads(path.read_text()) for path in job.glob("prompt_*.json")]
     for row in sorted(prompts, key=lambda r: r["length"]):
@@ -120,7 +129,8 @@ def prompt_rows(job):
         floor = row["floors_s"]
         close(statistics.median(row["trials"]), elapsed, 1e-10)
         close(sum(floor.values()) / elapsed, row["fpu"], 1e-10)
-        possible = [sum(prefill(length, index_shards=n).values()) for n in (1, 4)]
+        recurrent = includes_recurrence(row, length)
+        possible = [sum(prefill(length, index_shards=n, recurrence=recurrent).values()) for n in (1, 4)]
         close(min(abs(sum(floor.values()) - t) for t in possible), 0, 1e-9)
         yield f"Cold prompt {length}", elapsed, floor, row["synchronized_s"]
 
@@ -150,9 +160,10 @@ def suffix_rows(job):
         measured = statistics.median(row["prompt_trials_s"])
         close(row["seconds"], measured, 1e-10)
         estimates = []
+        recurrent = includes_recurrence(row, n)
         for shards in (1, 4):
-            prior = prefill(start, index_shards=shards)
-            extended = prefill(start + n, index_shards=shards)
+            prior = prefill(start, index_shards=shards, recurrence=recurrent)
+            extended = prefill(start + n, index_shards=shards, recurrence=recurrent)
             estimates.append(sum(extended.values()) - sum(prior.values()) + prior["LM head"])
         fpu = row["fpu_s"]
         close(min(abs(v - fpu) for v in estimates), 0, 1e-10)

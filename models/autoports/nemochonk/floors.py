@@ -89,10 +89,16 @@ def decode(
     return parts
 
 
-def prefill(length, cycles=64, cores=110, clock=1350e6, *, index_shards=1):
+def prefill(length, cycles=64, cores=110, clock=1350e6, *, index_shards=1, recurrence=True):
     """Useful tile-equivalent work for one cold prompt, excluding expert padding."""
     assert length >= 1
     macs = {name: (length if name != "LM head" else 1) * n for name, n in PROJECTIONS.items()}
+    # Six local heads. Three keys each read the state and contribute
+    # a rank-one update. Finally the query reads the updated state.
+    # Count model MACs, excluding block scan padding and recomputation.
+    # Use recurrence=False only to audit older measurement files.
+    if recurrence:
+        macs["GDP recurrence"] = GDP * (24 // TP) * 7 * 128 * 64 * length
     macs["routed FFN"] = MOE * 10 * EXPERT * length
     m = min(length, 2048)
     pairs = m * (m + 1) // 2 + (length - m) * 2048

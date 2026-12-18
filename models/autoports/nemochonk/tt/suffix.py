@@ -58,6 +58,7 @@ def floors(model, start, routes):
         read_s=sum(parts.values()) / BANDWIDTH,
         disjoint_read_s=(sum(parts.values()) + upper_extra) / BANDWIDTH,
         fpu_s=fpu,
+        recurrence_s=after["GDP recurrence"] - before["GDP recurrence"],
         bytes_per_chip=parts,
         expert_tile_bytes=expert_tile_size(m),
         compressed=compressed,

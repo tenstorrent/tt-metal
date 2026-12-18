@@ -1,4 +1,4 @@
-Current item: Prove the 64-row GDP projection schedule on a complete 128-token prompt | Started 2026-12-18T22:35:46Z | Next: Recheck W1 and user TTFT through the server | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Include the seven recurrent matrix products in prefill floor accounting | Started 2026-12-18T22:39:20Z | Next: Prepare precision and speed run manifests for both evaluation profiles | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1386,3 +1386,7 @@ serving.release combines all prescribed measurements and evaluations with three 
 22:36 UTC. 1797633297 1f61ae95a4 T128 projection ring depths 0/4/8/12 in µs. First GDP layer 441.54/416.34/394.74/389.32, mixed layer 399.62/362.98/359.65/361.48. Expected across 1 BF16 and 31 mixed layers 1.286 ms saved with depth 8 vs 1.235 with 12. Aim to recover 2% of T128. Compare all state bytes and logits on the same input. Estimated harness and service integration 0.10 h, board 0.05 h.
 
 22:37 UTC. Paired short comparison implementation 0.021 h, 237+7 CPU tests passed. Bind both in the full 4096-prompt allocation. Retain each non-GDP callable, compare all 32 outputs at all four TP ranks, history and state, logits and alternating whole-stack traces before release. 1797633317 early shared 2 cost 79/122 µs on L5/27 vs 9382/9381 µs so drop it.
+
+22:39 UTC. Accounting correction, estimate 0.05 h. Earlier cold floor reports included GDP projections and omitted the recurrent matrix products. In reference/fp32.py each token does three 128×64 state predictions, three 128×64 rank-one updates and a final 128×64 query read per head. This adds 7 × 128 × 64 × 6 × 32 = 11010048 useful MACs per chip per token or 0.1448 µs at peak. Score mixing, decay, activation and other vector operations run on SFPU or data movers and are excluded. Account for split two-plane expert products as two HiFi2 passes at 32 cycles each, equivalent to one HiFi4. Keep the old records and their original checks reproducible. Estimated change at T4096 +0.593 ms of floor, or +0.12 percentage points at 480 ms. Timing and DRAM usage are unaffected.
+
+22:40 UTC. Corrected prefill accounting and compatibility checks took 0.011 h. 239+7 CPU tests passed. report_speed reproduced all four historical floor totals at 1797617933 and 1797600720 including the original suffix traffic checks. New prompt records identify their recurrence work explicitly. The independent per-chip count is 336 HiFi4 tile equivalents/token.
