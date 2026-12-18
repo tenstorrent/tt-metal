@@ -3,6 +3,7 @@
 """Pack checkpoint matrices once per physical layer. Loop visits share these tensors."""
 
 import torch
+from safetensors.torch import load_file
 
 import ttnn
 
@@ -10,6 +11,7 @@ from .. import conv, packing
 from ..attention.packing import coefficients, relative_bank
 from ..controller.packing import controller_weights, residual_params
 from ..moe.program import pack
+from .prepare import artifact
 
 
 def put(mesh, data, *, tile=False):
@@ -49,6 +51,20 @@ def load(mesh, ckpt, index):
         params["controllers"] = tile(controller_weights(w))
     else:
         params["controllers"] = params["qkv"]
+    path = artifact(ckpt, index)
+    if path is not None and path.is_file():
+        params["router"] = tile(packing.column_tiles(w["mlp.gate.weight"]).bfloat16())
+        params["bias"] = tile(w["mlp.gate.bias"].float().view(4, 1, 32).expand(4, 32, 32).contiguous())
+        experts = load_file(path)
+        for name, count in (("w13", 128 * 9 * 144), ("w2", 128 * 72 * 9)):
+            x = experts[name]
+            if x.shape != (4 * count, 1024) or x.dtype != torch.bfloat16:
+                raise ValueError(f"Malformed expert cache {path}")
+            # Same 2048-byte pages as TILE_LAYOUT. Already arranged in 16x16 faces.
+            mapper = ttnn.ShardTensorToMesh(mesh, dim=0)
+            host = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper)
+            params[name] = ttnn.to_device(host, mesh)
+        return params
     for name in ("mlp.experts.w13_weight", "mlp.experts.w2_weight"):
         w[name] = ckpt.tensor(f"layers.{index}.{name}", dtype=torch.bfloat16)
     parts = [pack(w, r) for r in range(4)]

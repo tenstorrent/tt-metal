@@ -45,7 +45,7 @@ def cache_pages(mesh, count):
 
 
 class Plan:
-    def __init__(self, backbone, cache, rows, context, *, chunk=False):
+    def __init__(self, backbone, cache, rows, context, *, chunk=False, profile=False):
         if rows not in (1, 16) or (chunk and rows != 16) or not 0 < context <= 1048576 or len(cache) != 48:
             raise ValueError((rows, context, chunk, len(cache)))
         self.backbone = backbone
@@ -62,6 +62,7 @@ class Plan:
         self.pages = tail.replicate(torch.zeros(self.table_shape, dtype=torch.int32), ttnn.int32)
         self.embedding = tail.allocate(rows)
         self.logits = tail.allocate(rows, LOCAL)
+        self.stats = []
         self.visits = []
         self.residuals = []
         self.outputs = []
@@ -78,6 +79,12 @@ class Plan:
                 prior = ()
             residual = tail.allocate(rows)
             out = tail.allocate(rows)
+            if profile:
+                self.stats.append(
+                    ttnn.allocate_tensor_on_device(
+                        ttnn.Shape([72, 1024]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+                    )
+                )
             self.visits.append(
                 descriptor(
                     self.fabric,
@@ -91,6 +98,7 @@ class Plan:
                     residual,
                     out,
                     chunk=chunk,
+                    stats=self.stats[-1] if profile else None,
                 )
             )
             self.residuals.append(residual)

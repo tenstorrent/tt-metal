@@ -43,7 +43,11 @@ void kernel_main() {
     DataflowBuffer ready(35);
     ready.wait_front(1);
     ready.pop_front(1);
+#ifdef INK_PROFILE
+    moe::reader<true>(
+#else
     moe::reader(
+#endif
         p.worker,
         TensorAccessor(a, get_arg_val<uint32_t>(args + 9)),
         TensorAccessor(g, get_arg_val<uint32_t>(args + 10)),

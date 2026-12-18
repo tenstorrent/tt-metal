@@ -40,7 +40,7 @@ def buffers(cores):
     ]
 
 
-def descriptor(fabric, visit, weights, states, prior, positions, pages, cache, residual, output, *, chunk):
+def descriptor(fabric, visit, weights, states, prior, positions, pages, cache, residual, output, *, chunk, stats=None):
     index = VISITS[visit]
     ctrl = 18 <= visit < 42
     save = index % 6 == 0
@@ -100,6 +100,11 @@ def descriptor(fabric, visit, weights, states, prior, positions, pages, cache, r
     ]
     assert len(wr) == 27
     read_args = [t.buffer_address() for t in r]
+    flags = []
+    if stats is not None:
+        flags = [("INK_PROFILE", "1")]
+        write_tensors.append(stats)
+        wr.append(stats)
     write_args = [t.buffer_address() for t in wr] + routes
     static = [batch, len(states), int(full), int(ctrl), int(save), int(chunk)]
     cargs = [(c, [i, *static]) for i, c in enumerate(coords)]
@@ -113,6 +118,7 @@ def descriptor(fabric, visit, weights, states, prior, positions, pages, cache, r
                 read_tensors,
                 ttnn.ReaderConfigDescriptor(),
                 [(c, [*a, *read_args]) for c, a in common],
+                flags,
             ),
             kernel(
                 "../decoder/writer.cpp",
@@ -120,6 +126,7 @@ def descriptor(fabric, visit, weights, states, prior, positions, pages, cache, r
                 write_tensors,
                 ttnn.WriterConfigDescriptor(),
                 [(c, [*a, *write_args]) for c, a in common],
+                flags,
             ),
             kernel("../decoder/compute.cpp", cores, [], compute, cargs),
         ]

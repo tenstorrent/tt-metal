@@ -9,7 +9,18 @@
 #include "args.hpp"
 
 namespace ink::decoder {
-constexpr unsigned routes = args + 27;
+#if defined(INK_PROFILE)
+constexpr bool profile = true;
+#else
+constexpr bool profile = false;
+#endif
+constexpr unsigned routes = args + 27 + profile;
+inline void mark(unsigned index) {
+    if constexpr (profile) {
+        auto records = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(DataflowBuffer(42).get_write_ptr());
+        records[640 + index] = get_timestamp_32b();
+    }
+}
 struct Rows {
     unsigned offset;
     void read(unsigned b, unsigned row, unsigned addr) const {
@@ -68,6 +79,7 @@ inline void sync(const attn::Grid& grid) {
 void kernel_main() {
     using namespace ink;
     using namespace ink::decoder;
+    mark(0);
     const Plan p;
     constexpr auto a = TensorAccessorArgs<0>();
     constexpr auto b = TensorAccessorArgs<a.next_compile_time_args_offset()>();
@@ -82,9 +94,23 @@ void kernel_main() {
     const auto pages = TensorAccessor(e, get_arg_val<uint32_t>(args + 22));
     attn::Grid grid{p.worker, peers, 0, 2};
     prepare(p, false);
+    mark(1);
+    if constexpr (profile) {
+        if (p.worker < 70) {
+            DataflowBuffer(16).wait_front(1);
+        }
+        mark(2);
+    }
     attn::prologue_write(grid, p.rows, raw, kv, p.chunk);
+    mark(3);
     attn::sdpa_write(grid);
+    mark(4);
+    if constexpr (profile) {
+        DataflowBuffer(16).wait_front(1);
+    }
+    mark(5);
     fabric_writer(link);
+    mark(6);
     conv::convolve(
         p.worker,
         p.rows,
@@ -96,14 +122,23 @@ void kernel_main() {
         TensorAccessor(f, get_arg_val<uint32_t>(args + 25)),
         pos,
         pages);
+    mark(7);
     sync(grid);
+    mark(8);
     prepare(p, true);
+    mark(9);
     DataflowBuffer signal(34), ready(35);
     signal.wait_front(1);
     signal.pop_front(1);
     ready.reserve_back(1);
     ready.push_back(1);
-    moe::writer(p.worker, p.rows);
+    mark(10);
+    moe::writer<profile>(p.worker, p.rows);
+    mark(11);
+    if constexpr (profile) {
+        DataflowBuffer(16).wait_front(1);
+    }
+    mark(12);
     fabric_writer(link);
     conv::convolve(
         p.worker,
@@ -116,4 +151,11 @@ void kernel_main() {
         TensorAccessor(f, get_arg_val<uint32_t>(args + 26)),
         pos,
         pages);
+    mark(13);
+#ifdef INK_PROFILE
+    constexpr auto g = TensorAccessorArgs<f.next_compile_time_args_offset()>();
+    auto stats = TensorAccessor(g, get_arg_val<uint32_t>(args + 27));
+    noc_async_write(DataflowBuffer(42).get_read_ptr(), stats.get_noc_addr(p.worker), 4096);
+    noc_async_write_barrier();
+#endif
 }

@@ -112,3 +112,7 @@ The complete binary at 150bd0480ce was 79,904 bytes against the default kernel c
 ### Complete graph and all-visit checks
 
 Estimate 0.45 h. Pass the FP32 visit inputs directly to each fused binary, then separately check the entire autoregressive path against the same prompt. Build persistent graph descriptors with preallocated buffers. Compare traced B1, one active slot in B16 and 16-token prefill chunk logits bit for bit. First fused visit at 578947ccdbc completed in 269 µs for one row and 1169 µs for 16 contiguous tokens including both TP sums. Estimated 25–35 ms for one short decode step before optimization. Integration through this first result took 0.16 h.
+
+At 578947ccdbc the integrated layer passed visits 0, 5, 18, 23, 47, including identical first rows in B1 and contiguous prefill and exact trace replays. Maximum relative L2 on layer output was 0.002373. B1 times were 269, 361, 610, 613, 459 µs. Chunk-16 times were 1169, 1191, 1496, 1429, 1218 µs.
+
+Checkpoint staging estimate 0.08 h. Initial direct decode, layout transforms and upload measured 4.2–5.1 s per physical layer before the concurrent disk preparation. Retain an optional local preprocessing cache of the ~49 GB expert payload in 2048-byte tile order so warm starts can skip those CPU transforms. Target <25 s for 24 cached layers. No change to device math or stored precision. Profiling estimate 0.15 h. Timestamp program boundaries per worker in a separate instrumentation run and use the schedule from that same input to count useful expert reads.
