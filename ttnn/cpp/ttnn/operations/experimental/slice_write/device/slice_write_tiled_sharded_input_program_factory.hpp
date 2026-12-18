@@ -7,13 +7,14 @@
 #include <optional>
 
 #include "slice_write_device_operation_types.hpp"
+#include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::experimental::prim {
 
 struct SliceWriteTiledShardedInputProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const SliceWriteParams& operation_attributes, const SliceWriteInputs& tensor_args, Tensor& tensor_return_value);
 };
 
@@ -24,15 +25,14 @@ struct SliceWriteTiledShardedInputProgramFactory {
 // and tile columns, so the H and W ends may lie past the output. Every per-core
 // arg is recomputed on a hit.
 struct SliceWriteTiledShardedInputRuntimeShapesProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const SliceWriteParams& operation_attributes, const SliceWriteInputs& tensor_args, Tensor& tensor_return_value);
 
-    static void override_runtime_arguments(
-        tt::tt_metal::Program& program,
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const SliceWriteParams& operation_attributes,
         const SliceWriteInputs& tensor_args,
         Tensor& tensor_return_value,
-        const std::optional<ttnn::MeshCoordinate>& coord = std::nullopt);
+        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
 };
 
 }  // namespace ttnn::experimental::prim

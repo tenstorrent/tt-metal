@@ -141,7 +141,8 @@ bool typecast_rm_chunked_is_shape_free(const TypecastParams& args, const Typecas
     const auto& input = tensor_args.input;
     // A padded input keeps the full hash, since the kernels take its logical
     // and padded heights at compile time.
-    return args.runtime_rows && input.layout() == Layout::ROW_MAJOR && !input.is_sharded() &&
+    return args.runtime_rows && input.layout() == Layout::ROW_MAJOR &&
+           args.output_layout.value_or(Layout::ROW_MAJOR) == Layout::ROW_MAJOR && !input.is_sharded() &&
            !args.sub_core_grids.has_value() && !args.output_memory_config.is_sharded() &&
            !tensor_args.preallocated_output.has_value() && input.logical_volume() != 0 &&
            input.logical_shape() == input.padded_shape();
@@ -292,8 +293,10 @@ ttnn::device_operation::ProgramArtifacts TypecastRowMajorChunkedProgramFactory::
 
     // Legacy set unpack_to_dest_mode[input_cb] = UnpackToDestFp32 when preserve_fp32_precision and
     // left every other CB at Default; the named equivalent is an UnpackToDest entry for the input DFB.
+    // On Quasar an Int32 input must also unpack to Dest: SrcA cannot carry a 32-bit integer.
     ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
-    if (args.preserve_fp32_precision) {
+    if (args.preserve_fp32_precision ||
+        (device->arch() == tt::ARCH::QUASAR && cb_data_format_input == tt::DataFormat::Int32)) {
         unpack_modes.emplace(IN_DFB, tt::tt_metal::UnpackMode::UnpackToDest);
     } else if (args.fp32_dest_acc_en && cb_data_format_input == tt::DataFormat::Float32) {
         // Metal 2.0 requires an explicit entry for a consumed Float32 DFB under a 32-bit Dest, where

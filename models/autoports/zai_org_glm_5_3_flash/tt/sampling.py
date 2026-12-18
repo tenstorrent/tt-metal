@@ -180,6 +180,26 @@ def vocab_splits_single_device(padded_vocab: int, max_width: int = TOPK_MAX_WIDT
     return n
 
 
+def mask_pages_host(rows: dict, tp: int, w: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """GLM53_DEVICE_GRAMMAR (tt/mk_head.py MkHead mask, kernels/mk/topk.hpp MK_TOPK_MASK): {head row: vLLM's packed
+    grammar bitmask words (bit j of word i allows token 32 i + j)} -> (pages [tp x w / 32, 32], flags [1, 32]), int64
+    holding uint32 values. Chip r's page i is word w r / 32 + i (its tile i), one word per head row; flags[0, s] = 1 on a
+    constrained row. Words past the given ones (the vocabulary's TP padding) stay 0 = disallowed; a row outside the
+    head's 32 raises."""
+    nw = tp * (w // TILE)
+    pages = torch.zeros(nw, 32, dtype=torch.int64)
+    flags = torch.zeros(1, 32, dtype=torch.int64)
+    for s, v in rows.items():
+        s = int(s)
+        if not 0 <= s < 32:
+            raise ValueError(f"mask row {s} outside the head's 32 rows")
+        v = torch.as_tensor(v).reshape(-1).to(torch.int64) & 0xFFFFFFFF
+        n = min(int(v.numel()), nw)
+        pages[:n, s] = v[:n]
+        flags[0, s] = 1
+    return pages, flags
+
+
 def tp_padded_vocab(vocab: int, n_devices: int, tile: int = TILE) -> int:
     """tt_transformers compute_padded_vocab_size: nearest multiple of tile x devices (154,880 is already one for 8)."""
     q = tile * n_devices

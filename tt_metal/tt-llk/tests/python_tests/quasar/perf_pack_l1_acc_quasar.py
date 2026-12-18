@@ -7,6 +7,7 @@ from helpers.param_config import flat_axes, parametrize, quasar_dest_sync_modes
 from quasar.test_pack_l1_acc_quasar import (
     ALL_PACK_L1_ACC_COMBINATIONS,
     INPUT_DIMENSIONS,
+    L1_ACC_MODES,
     PACK_L1_ACC_FLAT_NAMES,
 )
 from quasar.test_pack_l1_acc_quasar import test_pack_l1_acc_quasar as run_pack_l1_acc
@@ -17,6 +18,7 @@ from quasar.test_pack_l1_acc_quasar import test_pack_l1_acc_quasar as run_pack_l
 @parametrize(
     **flat_axes(PACK_L1_ACC_FLAT_NAMES, ALL_PACK_L1_ACC_COMBINATIONS),
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=True),
+    l1_acc=L1_ACC_MODES,
     input_dimensions=INPUT_DIMENSIONS,
     run_types=PERF_RUN_TYPES_QUASAR,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
@@ -27,6 +29,7 @@ def test_perf_pack_l1_acc_quasar(
     formats,
     dest_acc,
     dest_sync,
+    l1_acc,
     input_dimensions,
     run_types,
     loop_factor,
@@ -36,6 +39,7 @@ def test_perf_pack_l1_acc_quasar(
         formats,
         dest_acc,
         dest_sync,
+        l1_acc,
         input_dimensions,
         run_types=run_types,
         loop_factor=loop_factor,

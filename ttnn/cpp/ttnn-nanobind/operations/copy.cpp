@@ -20,18 +20,21 @@ namespace {
 void bind_global_typecast(nb::module_& mod) {
     const char* doc = R"doc(
         Performs typecast on elements of a tensor on the host or device to the desired dtype.
+        Optionally changes the layout and the memory configuration in the same call.
 
         Args:
             input_tensor (ttnn.Tensor): input tensor to be typecast (can be on the host or device).
             dtype (ttnn.DataType): data type to cast the tensor elements to.
 
         Keyword Args:
-            memory_config (Optional[ttnn.MemoryConfig]): Memory configuration for the operation.
+            memory_config (Optional[ttnn.MemoryConfig]): Memory configuration of the output. Defaults to the input memory configuration. May differ from it (interleaved, sharded, DRAM, L1). Ignored for host tensors and when output_tensor is given.
             output_tensor (Optional[ttnn.Tensor]): Preallocated tensor to store the output.
-            runtime_rows (bool, optional): for a non-empty, unpadded interleaved ROW_MAJOR device tensor with an interleaved output and without sub_core_grids or a preallocated output, one program serves every row count of the same row width and rank from one row per core up, and a cache hit rewrites its per-core runtime args. Has no effect on other tensors. Defaults to `False`.
+            sub_core_grids (Optional[ttnn.CoreRangeSet]): Cores to run the operation on.
+            output_layout (Optional[ttnn.Layout]): Layout of the output. Defaults to the input layout. A preallocated output_tensor must have this layout.
+            runtime_rows (bool, optional): for a non-empty, unpadded interleaved ROW_MAJOR device tensor with an interleaved ROW_MAJOR output and without sub_core_grids or a preallocated output, one program serves every row count of the same row width and rank from one row per core up, and a cache hit rewrites its per-core runtime args. When memory_config changes the row-major page width, to or from a width or block sharded layout whose shards hold part of a row, the typecast runs on interleaved DRAM pages, and the flag applies to that step under the same conditions; a preallocated width or block sharded output does not block it there. Has no effect on other tensors. Defaults to `False`.
 
         Returns:
-            ttnn.Tensor: The tensor with the updated data type. The output tensor will be in the same layout as the input tensor and have the given data type.
+            ttnn.Tensor: The tensor with the given data type, layout and memory configuration.
 
         Note:
             This operations supports tensors according to the following data types and layout:
@@ -54,7 +57,12 @@ void bind_global_typecast(nb::module_& mod) {
                 -  ND Sharded tensors are not supported.
                 -  Narrowing to UINT8 or INT8 truncates towards zero and wraps modulo 256; it does not saturate.
                 -  Widening from INT8 sign-extends to INT32 and UINT32, but clamps negatives to 0 for UINT16.
-                -  If preallocated output tensor is used, it must match the input tensor's shape and layout.
+                -  If preallocated output tensor is used, it must match the input tensor's shape and the output layout (output_layout, or the input layout when not given).
+                -  BFLOAT8_B and BFLOAT4_B outputs require TILE output layout.
+                -  With a layout change, sub_core_grids is supported only when the op runs in one pass (32x32 tiles, full-row row-major pages, aligned block width); otherwise it raises.
+                -  MX formats (``ttnn.MX_DTYPES``) exist in TILE layout only. An MX tensor can be cast to or from
+                   BFLOAT16, FLOAT32 or another MX format; casts between an MX format and an integer or fp8 type
+                   are rejected (cast through BFLOAT16 first).
         )doc";
 
     ttnn::bind_function<"typecast">(
@@ -67,6 +75,7 @@ void bind_global_typecast(nb::module_& mod) {
                 const std::optional<MemoryConfig>&,
                 const std::optional<Tensor>&,
                 const std::optional<CoreRangeSet>&,
+                const std::optional<Layout>&,
                 bool>(&ttnn::typecast),
             nb::arg("input_tensor"),
             nb::arg("dtype"),
@@ -74,6 +83,7 @@ void bind_global_typecast(nb::module_& mod) {
             nb::arg("memory_config") = nb::none(),
             nb::arg("output_tensor") = nb::none(),
             nb::arg("sub_core_grids") = nb::none(),
+            nb::arg("output_layout") = nb::none(),
             nb::arg("runtime_rows") = false),
         ttnn::overload_t(
             nb::overload_cast<
@@ -83,6 +93,7 @@ void bind_global_typecast(nb::module_& mod) {
                 const std::optional<MemoryConfig>&,
                 const std::optional<Tensor>&,
                 const std::optional<CoreRangeSet>&,
+                const std::optional<Layout>&,
                 bool>(&ttnn::typecast),
             nb::arg("input_tensor"),
             nb::arg("input_dtype"),
@@ -91,6 +102,7 @@ void bind_global_typecast(nb::module_& mod) {
             nb::arg("memory_config") = nb::none(),
             nb::arg("output_tensor") = nb::none(),
             nb::arg("sub_core_grids") = nb::none(),
+            nb::arg("output_layout") = nb::none(),
             nb::arg("runtime_rows") = false));
 }
 

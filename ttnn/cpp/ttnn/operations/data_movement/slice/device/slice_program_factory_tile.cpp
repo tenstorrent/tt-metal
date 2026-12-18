@@ -7,20 +7,43 @@
 
 #include "ttnn/operations/data_movement/slice/device/slice_metal2_names.hpp"
 
+#include <algorithm>
 #include <optional>
 #include <span>
 #include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/experimental/work_split.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
 
 namespace ttnn::prim {
+
+bool SliceTileProgramFactory::batches_tiles(
+    const SliceParams& args, const Tensor& input, const uint32_t num_output_tiles) {
+    auto* device = input.device();
+    if (device->arch() != tt::ARCH::QUASAR) {
+        return false;
+    }
+    // The batch bookkeeping costs a few dozen DM instructions, which a core with fewer tiles does not win back.
+    constexpr uint32_t min_tiles_per_core_to_batch = 8;
+    const auto grid = device->compute_with_storage_grid_size();
+    const uint32_t num_cores = args.sub_core_grids.has_value() ? args.sub_core_grids->num_cores() : grid.x * grid.y;
+    const uint32_t tiles_on_busiest_core =
+        tt::tt_metal::experimental::split_work_to_cores_counts(num_cores, num_output_tiles).units_per_leading_core;
+    if (tiles_on_busiest_core < min_tiles_per_core_to_batch) {
+        return false;
+    }
+    // L1 is asked last, so that the answer, and with it the program hash, does not change with L1 for a program
+    // that keeps the one-tile path anyway. The check is sized for the largest ring, not for this call's.
+    return 2 * uint64_t{max_batch_bytes} <= ttnn::operations::core::usable_program_l1_capacity(device);
+}
 
 namespace {
 
@@ -29,6 +52,7 @@ namespace {
 // only.
 struct SliceTileRunArgs {
     CoreRangeSet all_cores;
+    uint32_t max_tiles_per_core;
     ProgramRunArgs run_args;
 };
 
@@ -133,7 +157,9 @@ SliceTileRunArgs slice_tile_run_args(const SliceParams& args, const SliceInputs&
         {INPUT, input.mesh_tensor()},
         {OUTPUT, output.mesh_tensor()},
     };
-    return {std::move(all_cores), std::move(run_args)};
+
+    return {
+        std::move(all_cores), std::max(num_tiles_per_core_group_1, num_tiles_per_core_group_2), std::move(run_args)};
 }
 
 }  // namespace
@@ -162,7 +188,8 @@ ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program
     const auto& input = tensor_args.input;
     tt::tt_metal::distributed::MeshDevice* device = input.device();
 
-    auto [all_cores, run_args] = slice_tile_run_args(args, tensor_args, output);
+    auto [all_cores, max_tiles_per_core, run_args] = slice_tile_run_args(args, tensor_args, output);
+    const bool row_free = slice_tile_program_is_row_free(args, tensor_args);
 
     TT_ASSERT(output.is_allocated(), "Output buffer should be allocated on device!");
 
@@ -173,7 +200,23 @@ ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program
     std::uint32_t num_dims = static_cast<std::uint32_t>(input.padded_shape().rank());
 
     // --- Dataflow buffer ---
-    uint32_t num_input_tiles = 2;
+    // Quasar's single NoC charges the full read latency at every barrier and its DM harts are issue-bound on
+    // 2 KB transfers, so there one barrier covers a batch of tiles and the ring holds two batches. The program
+    // takes the batched path only when its busiest core holds enough tiles to win back the batch bookkeeping
+    // (batches_tiles()); a core below that then runs one short batch. The batch is at most 32 KB of tiles
+    // (16 bfloat16 tiles, 8 float32 tiles), so the bytes in flight behind one barrier stay fixed rather than growing
+    // with the tensor or the element size: a DRAM tensor is read and written through the same DRAM links, and
+    // larger bursts of one kind hold the other back. The batched kernels sync the ring explicitly, which needs
+    // implicit sync off. The ring is far larger than the two tiles of the one-tile path, so when tensors leave too
+    // little L1 for it the program keeps the one-tile path. WH/BH always keep the one-tile path, which leaves
+    // their kernels and build inputs unchanged.
+    const uint32_t max_tiles_per_batch = std::max<uint32_t>(max_batch_bytes / single_tile_size, 1);
+    // The batch follows the tiles per core, so a row-free program, which serves
+    // every row count, keeps the one-tile path.
+    const bool batch_tiles =
+        !row_free && batches_tiles(args, input, static_cast<uint32_t>(output.physical_volume() / TILE_HW));
+    const uint32_t tiles_per_batch = batch_tiles ? std::min(max_tiles_per_core, max_tiles_per_batch) : 1;
+    uint32_t num_input_tiles = 2 * tiles_per_batch;
 
     DataflowBufferSpec dfb_in{
         .unique_id = TILE_IN,
@@ -192,9 +235,10 @@ ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program
 
     KernelSpec reader{
         .unique_id = TILE_READER,
-        .source =
-            "ttnn/cpp/ttnn/operations/data_movement/slice/device/kernels/dataflow/"
-            "reader_unary_unpad_dims_interleaved_start_id.cpp",
+        .source = batch_tiles ? "ttnn/cpp/ttnn/operations/data_movement/slice/device/kernels/dataflow/"
+                                "reader_unary_unpad_dims_interleaved_batched.cpp"
+                              : "ttnn/cpp/ttnn/operations/data_movement/slice/device/kernels/dataflow/"
+                                "reader_unary_unpad_dims_interleaved_start_id.cpp",
         .dfb_bindings =
             {
                 DFBBinding{
@@ -217,12 +261,14 @@ ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program
                     .accessor_name = "src",
                 },
             },
-        .compile_time_args = {{"num_dims", num_dims}},
+        .compile_time_args =
+            batch_tiles ? KernelSpec::CompileTimeArgs{{"num_dims", num_dims}, {"tiles_per_batch", tiles_per_batch}}
+                        : KernelSpec::CompileTimeArgs{{"num_dims", num_dims}},
         .runtime_arg_schema =
             {
                 .runtime_arg_names = {"start_id", "num_tiles"},
             },
-        .hw_config = ttnn::create_reader_datamovement_config(),
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/batch_tiles),
         .advanced_options =
             {
                 // Per-core: the id_per_dim seed.
@@ -234,9 +280,10 @@ ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program
 
     KernelSpec writer{
         .unique_id = TILE_WRITER,
-        .source =
-            "ttnn/cpp/ttnn/operations/data_movement/slice/device/kernels/dataflow/"
-            "writer_unary_interleaved_start_id.cpp",
+        .source = batch_tiles ? "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/"
+                                "writer_unary_interleaved_start_id_batched.cpp"
+                              : "ttnn/cpp/ttnn/operations/data_movement/slice/device/kernels/dataflow/"
+                                "writer_unary_interleaved_start_id.cpp",
         .dfb_bindings =
             {
                 DFBBinding{
@@ -252,18 +299,20 @@ ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program
                     .accessor_name = "dst",
                 },
             },
+        .compile_time_args = batch_tiles ? KernelSpec::CompileTimeArgs{{"pages_per_batch", tiles_per_batch}}
+                                         : KernelSpec::CompileTimeArgs{},
         .runtime_arg_schema =
             {
                 .runtime_arg_names = {"num_pages", "start_id"},
             },
-        .hw_config = ttnn::create_writer_datamovement_config(),
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/batch_tiles),
     };
 
     // A row-free program serves every input row count, and every output row
     // count that gives it the same cores, so its tensors may differ from these
     // in shape. Interleaved tiles keep their accessors at any shape.
     TensorSpecRelaxations relaxations;
-    relaxations.dynamic_tensor_shape = slice_tile_program_is_row_free(args, tensor_args);
+    relaxations.dynamic_tensor_shape = row_free;
 
     ProgramSpec spec{
         .name = "slice_tile",
@@ -314,7 +363,7 @@ void SliceTileProgramFactory::override_runtime_arguments(
     if (slice_tile_program_is_row_free(args, tensor_args)) {
         // The hash leaves the rows out, so the counts, start tiles and dims may
         // differ from the miss's.
-        auto [all_cores, run_args] = slice_tile_run_args(args, tensor_args, output);
+        auto [all_cores, max_tiles_per_core, run_args] = slice_tile_run_args(args, tensor_args, output);
         TT_ASSERT(
             all_cores == cached_program.shared_variables.all_cores,
             "slice: a row-free cache hit split the work over other cores than the cached program's");
