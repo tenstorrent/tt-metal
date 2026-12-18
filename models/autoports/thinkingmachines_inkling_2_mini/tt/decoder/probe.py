@@ -25,7 +25,27 @@ def allocate(mesh, shape, dtype=ttnn.float32, tile=False):
     )
 
 
-def check(fabric, weights, golden, visit, variant=()):
+def stripe_timeline(stats, visit, batch, blocks, variant):
+    marks = ttnn.to_torch(ttnn.get_device_tensors(stats)[0]).long()
+    ctrl = 18 <= visit < 42
+    for mlp in (False, True):
+        n = blocks + int(mlp and VISITS[visit] % 6 == 0)
+        separate = not mlp and (ctrl or VISITS[visit] % 6 == 5)
+        split = "INK_STRIPE_ROWS" in variant and not separate and batch >= 8
+        groups = 3 if separate or split else 1
+        indices = [0, 1, 2, 3] + ([4, 5] if n > 1 else [])
+        indices += (list(range(6, 12)) if ctrl else []) + [12, 13, 14, 15]
+        ticks = marks[:, 672 + 16 * mlp : 688 + 16 * mlp].reshape(3, 24, 16)
+        elapsed = ((ticks - ticks[0, 0, 0] + 2**31) % 2**32 - 2**31).float() / 1350
+        latest = []
+        for i in indices:
+            active = elapsed[:groups, : 8 if i in (7, 8) else 24, i] if i < 14 else elapsed[:, :, i]
+            latest.append(active.max().item())
+        times = dict(zip(indices[1:], (round(b - a, 3) for a, b in zip(latest, latest[1:]))))
+        print("stripe phases", visit, batch, "mlp" if mlp else "front", round(latest[-1] - latest[0], 3), times)
+
+
+def check(fabric, weights, golden, visit, variant=(), *, stripe_profile=False):
     mesh = fabric.mesh
     batch = fabric.valid_rows
     chunk = batch > 1
@@ -86,6 +106,31 @@ def check(fabric, weights, golden, visit, variant=()):
     for name, dev, first in zip(("residual", "output"), (residual, output), samples):
         for t in ttnn.get_device_tensors(dev):
             torch.testing.assert_close(ttnn.to_torch(t), first, atol=0, rtol=0)
+    if stripe_profile:
+        if "INK_STRIPE" not in variant:
+            raise ValueError("Stripe profiling requires INK_STRIPE")
+        stats = allocate(mesh, [72, 1024], ttnn.uint32)
+        traced, measured = descriptor(
+            fabric,
+            visit,
+            weights,
+            states,
+            prior,
+            positions,
+            pages,
+            cache,
+            residual,
+            output,
+            chunk=chunk,
+            stats=stats,
+            variant=(*variant, "INK_STRIPE_PROFILE"),
+        )
+        ttnn.generic_op(traced, measured)
+        ttnn.synchronize_device(mesh)
+        for dev, first in zip((residual, output), samples):
+            for t in ttnn.get_device_tensors(dev):
+                torch.testing.assert_close(ttnn.to_torch(t), first, atol=0, rtol=0)
+        stripe_timeline(stats, visit, batch, len(states), variant)
     return samples
 
 
@@ -102,6 +147,7 @@ if __name__ == "__main__":
     ap.add_argument("--compare", nargs="+", choices=VARIANTS, default=())
     ap.add_argument("--visits", nargs="+", type=int, default=[0, 5, 18, 23, 47])
     ap.add_argument("--batches", nargs="+", type=int, default=[1, 16])
+    ap.add_argument("--stripe-profile", action="store_true", help="Check an extra replay with per-stripe phase marks")
     args = ap.parse_args()
     torch.set_num_threads(8)
     ckpt = Checkpoint(
@@ -125,7 +171,10 @@ if __name__ == "__main__":
             )
             ttnn.synchronize_device(mesh)
             print("loaded", visit)
-            samples = [check(fabric, weights, golden, visit, args.variant) for fabric in fabrics]
+            samples = [
+                check(fabric, weights, golden, visit, args.variant, stripe_profile=args.stripe_profile)
+                for fabric in fabrics
+            ]
             for a, b in zip(samples[0], samples[-1]):
                 torch.testing.assert_close(a[0], b[0], atol=0, rtol=0)
             for sample in samples[:-1]:
@@ -135,7 +184,14 @@ if __name__ == "__main__":
             if args.compare:
                 for fabric, original in zip(fabrics, samples):
                     print("comparing", args.compare)
-                    result = check(fabric, weights, golden, visit, (*args.variant, *args.compare))
+                    result = check(
+                        fabric,
+                        weights,
+                        golden,
+                        visit,
+                        (*args.variant, *args.compare),
+                        stripe_profile=args.stripe_profile,
+                    )
                     for a, b in zip(original, result):
                         torch.testing.assert_close(a, b, atol=0, rtol=0)
                     print("identical", visit, fabric.valid_rows)

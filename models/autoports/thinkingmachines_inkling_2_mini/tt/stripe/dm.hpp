@@ -8,6 +8,10 @@ inline void stamp(unsigned index) {
 #ifdef INK_STRIPE_COUNTERS
     auto ticks = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(DataflowBuffer(39).get_write_ptr());
     ticks[index] = get_timestamp_32b();
+#elif defined(INK_STRIPE_PROFILE) && defined(INK_PROFILE)
+    // CB42 leaves words 654..767 between decoder and expert marks.
+    auto ticks = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(DataflowBuffer(42).get_write_ptr());
+    ticks[ticks[671] + index] = get_timestamp_32b();
 #endif
 }
 inline void exchange(

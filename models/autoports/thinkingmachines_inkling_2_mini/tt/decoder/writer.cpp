@@ -113,6 +113,10 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     const unsigned local = p.worker % 24;
     const unsigned branch = p.worker / 24;
     Group grid(routes);
+#ifdef INK_STRIPE_PROFILE
+    auto marks = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(DataflowBuffer(42).get_write_ptr());
+    marks[671] = 672 + 16 * mlp;
+#endif
 #ifdef INK_DIRECT
 #if defined(INK_HALF_FACES) || defined(INK_FACECAST)
     DataflowBuffer landing(0), result(7);
@@ -148,6 +152,9 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
             mlp,
             first);
         result.wait_front(3);
+#ifdef INK_STRIPE_PROFILE
+        stripe::stamp(12);
+#endif
 #ifdef INK_STRIPE_ROWS
         if (part.split) {
             share_rows(part, local, result, split_input(mlp));
@@ -208,7 +215,13 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
         }
 #endif
     }
+#ifdef INK_STRIPE_PROFILE
+    stripe::stamp(13);
+#endif
     grid.finish(p.worker, branch < producers, producers * 24);
+#ifdef INK_STRIPE_PROFILE
+    stripe::stamp(14);
+#endif
 #ifdef INK_PULL_STRIPES
     if (p.rows == 1) {
         // All 24 partial activations for this projection are now in L1.
@@ -235,6 +248,9 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     if (branch < producers) {
         result.pop_front(3);
     }
+#ifdef INK_STRIPE_PROFILE
+    stripe::stamp(15);
+#endif
     landing.push_back(72);
 #else
     if (!p.control) {

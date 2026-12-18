@@ -28,3 +28,16 @@ the variable row work is (201.1 − 35.2)×10/15 = 110.6 µs per controlled visi
 55–85 µs saved after synchronization, repeated controller projections, extra face
 writes and memory contention, or 1.32–2.04 ms across 24 controlled visits before the
 plain visits. No L1 allocation change.
+
+## Measuring the narrow path
+
+Estimate 0.025 agent h plus one extra profiled invocation per trial. The optional
+decoder probe flag `--stripe-profile` records timestamps on all 72 writers of rank zero.
+It reruns the unchanged input after each timed check and compares outputs to that check.
+Use word indices 672–687 and 688–703 in CB42, outside router and whole-layer marks.
+For each phase take the latest timestamp across the participating workers. Keys 1–5
+are input fetch, products, distribution, softmax and weighted mixing, and exchange
+of the mixed norms. Keys 6–11 are normalization and BF16 decomposition, tile delivery,
+down projection, partial delivery, reduction plus up projection and application, and
+output norm exchange. Keys 12–15 are final normalization, output sends, release and
+last reads. Timing deltas along this path include any skew accumulated by the workers.
