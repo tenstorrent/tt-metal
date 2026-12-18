@@ -19,6 +19,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_cell_runs.hpp"
+#include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_padgrid_stair.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_planes_rows.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_taps_spans.hpp"
 
@@ -103,6 +104,12 @@ constexpr double kStairProduct = 18.0;
 constexpr double kStairLoad = 32.0;
 constexpr double kStairTableProduct = 2.5;
 constexpr double kSnakeRate = 18.9;
+// BLOCKS, in the same unit: a product of a sweep (its instructions queue with nothing written between two of them),
+// and what a K tile's second weight tile adds to a K tile of two tile-rows or more (it streams behind the first
+// through one unpacker and is in place after the product that takes it is due). A strip is two channel tiles.
+constexpr double kSweepProduct = 16.0;
+constexpr double kSweepSecondWeight = 8.0;
+constexpr i64 kBlockStripTiles = 2;
 // The head-first wave: a share in tiles, the injectors of the part reading DRAM at a time (the most shares a group:
 // kHeadMaxShares, conv2d_codegen_plan.hpp).
 constexpr i64 kHeadShareTiles = 32;
@@ -497,6 +504,23 @@ double stair_products_weight(i64 rows, i64 n_b, i64 k_t, i64 length, i64 compute
         most = std::max(most, rate);
     }
     return static_cast<double>(k_t) * kWMmSnake * most / kSnakeRate;
+}
+
+// One K tile of a BLOCKS pass of `rows` tile-rows x a strip, in kSnakeRate's unit: its products, the window loads of
+// its tile-rows or the K tile's two weight loads, whichever is more, and the second weight tile's wait.
+double block_rate(i64 rows) {
+    const double products = static_cast<double>(rows * kBlockStripTiles);
+    const double loads = static_cast<double>(std::max(rows, kBlockStripTiles));
+    return std::max(kSweepProduct * products, kStairLoad * loads) + (rows > 1 ? kSweepSecondWeight : 0.0);
+}
+
+// A dealing argument of conv2d_padgrid_stair.hpp, which the kernels share: 32 bits.
+std::uint32_t stair_u32(i64 value) {
+    TT_FATAL(
+        value >= 0 && value <= static_cast<i64>(std::numeric_limits<std::uint32_t>::max()),
+        "conv2d codegen: {} is not a count of the PADGRID dealing",
+        value);
+    return static_cast<std::uint32_t>(value);
 }
 
 // A pass of a base plan that deals tile-rows (Plan::group_rows_dealt) holds rows x columns accumulators in DEST: by
@@ -1863,7 +1887,10 @@ std::pair<i64, i64> Plan::band_head_of(i64 m) const {
     // The tile-rows of the NEOs' first units: a round of the slots, or the C() passes that open STAIR's path, which
     // walks its first strip (two channel tiles wide where the group has two) top-down. They read the band up to the
     // last tap of their last tile-row: `need` entries of its ring, whose last one ends at padded stick `end`.
-    const i64 opening = stair ? ceil_div(C() * stair_len(), std::min<i64>(2, n_b())) : C() * m_b;
+    // (BLOCKS: the first round's row groups.)
+    const i64 opening = blocks  ? C() / (n_b() / kBlockStripTiles) * block_deal()->rows
+                        : stair ? ceil_div(C() * stair_len(), std::min<i64>(2, n_b()))
+                                : C() * m_b;
     const i64 reads_to = padded_base(first + std::min(rows, opening) - 1) + kTile + reach();
     const i64 need = ceil_div((reads_to - lo) * g.stick_bytes(), g.tile_bytes);
     const i64 end = lo + ceil_div(need * g.tile_bytes, g.stick_bytes());
@@ -1973,7 +2000,7 @@ i64 Plan::row_pieces() const {
 
 i64 Plan::stair_len_cap() const { return dest_tiles(geo.fp32_dest_acc_en); }
 
-i64 Plan::stair_len() const {
+i64 Plan::stair_path_len() const {
     const i64 rows = group_tile_rows();
     const i64 tiles = rows * n_b();
     i64 best = 1;
@@ -1990,21 +2017,137 @@ i64 Plan::stair_len() const {
     return best;
 }
 
-i64 Plan::stair_passes() const { return ceil_div(ceil_div(group_tile_rows() * n_b(), stair_len()), C()); }
+std::optional<Plan::BlockDeal> Plan::block_deal() const {
+    if (!stair || !geo.has_bias || geo.fp32_dest_acc_en || n_b() % kBlockStripTiles) {
+        return std::nullopt;
+    }
+    const i64 strips = n_b() / kBlockStripTiles;
+    if (C() % strips) {
+        return std::nullopt;
+    }
+    const i64 group_rows = group_tile_rows();
+    const i64 round_groups = C() / strips;                // the row groups of a round
+    const i64 most = stair_len_cap() / kBlockStripTiles;  // a block's tile-rows: DEST's tiles of a pass
+    std::optional<BlockDeal> best;
+    for (i64 rows = most; rows >= 1; --rows) {
+        for (i64 late_rows = rows; late_rows >= 1; --late_rows) {
+            // One deal for each sequence of heights: a late height of its own from a round the first ones leave
+            // tile-rows for, or the same height throughout (late_round 0).
+            for (i64 late_round = late_rows == rows ? 0 : 1; late_round <= kPadgridStairMaxPasses; ++late_round) {
+                const i64 first_rows = late_round * round_groups * rows;
+                if (late_rows != rows && first_rows >= group_rows) {
+                    break;
+                }
+                const i64 rounds =
+                    late_round + ceil_div(std::max<i64>(0, group_rows - first_rows), round_groups * late_rows);
+                if (rounds < 1 || rounds > kPadgridStairMaxPasses) {
+                    continue;
+                }
+                // The busiest NEO is the first: its row group is the first of every round.
+                double rate = 0.0;
+                for (i64 round = 0; round < rounds; ++round) {
+                    const conv2d_padgrid::Block block = conv2d_padgrid::block_of(
+                        stair_u32(round),
+                        stair_u32(C()),
+                        0,
+                        stair_u32(strips),
+                        stair_u32(rows),
+                        stair_u32(late_rows),
+                        stair_u32(late_round),
+                        stair_u32(group_rows));
+                    rate += block_rate(block.rows);
+                }
+                const double cost = static_cast<double>(geo.k_t()) * kWMmSnake * rate / kSnakeRate +
+                                    static_cast<double>(rounds) * kWFusedPass;
+                // The least cost; of equal ones the first found: the taller blocks first, then the more even ones.
+                if (!best || cost < best->cost) {
+                    best = BlockDeal{rows, late_rows, late_round, rounds, rate, cost};
+                }
+                if (late_rows == rows) {
+                    break;
+                }
+            }
+        }
+    }
+    return best;
+}
+
+bool Plan::blocks_cheaper() const {
+    const auto deal = block_deal();
+    if (!deal) {
+        return false;
+    }
+    const i64 length = stair_path_len();
+    const i64 passes = ceil_div(ceil_div(group_tile_rows() * n_b(), length), C());
+    const double path = stair_products_weight(group_tile_rows(), n_b(), geo.k_t(), length, C()) +
+                        static_cast<double>(passes) * kWFusedPass;
+    return deal->cost < path;
+}
+
+i64 Plan::stair_len() const { return blocks ? kBlockStripTiles * block_deal()->rows : stair_path_len(); }
+
+i64 Plan::stair_passes() const {
+    if (blocks) {
+        return block_deal()->rounds;
+    }
+    return ceil_div(ceil_div(group_tile_rows() * n_b(), stair_len()), C());
+}
+
+namespace {
+// The tiles of the first NEO's block of round `round` of a BLOCKS deal on a group of `group_rows` tile-rows.
+i64 block_tiles(const Plan::BlockDeal& deal, i64 round, i64 compute, i64 n_b, i64 group_rows) {
+    const conv2d_padgrid::Block block = conv2d_padgrid::block_of(
+        stair_u32(round),
+        stair_u32(compute),
+        0,
+        stair_u32(n_b / kBlockStripTiles),
+        stair_u32(deal.rows),
+        stair_u32(deal.late_rows),
+        stair_u32(deal.late_round),
+        stair_u32(group_rows));
+    return static_cast<i64>(block.rows) * kBlockStripTiles;
+}
+}  // namespace
 
 i64 Plan::stair_last() const {
+    if (blocks) {
+        const BlockDeal deal = *block_deal();
+        return block_tiles(deal, deal.rounds - 1, C(), n_b(), group_tile_rows());
+    }
     const i64 tiles = group_tile_rows() * n_b();
     return std::min(stair_len(), tiles - (stair_passes() - 1) * C() * stair_len());
 }
 
-i64 Plan::stair_tiles() const { return (stair_passes() - 1) * stair_len() + stair_last(); }
+i64 Plan::stair_tiles() const {
+    if (blocks) {
+        const BlockDeal deal = *block_deal();
+        i64 tiles = 0;
+        for (i64 round = 0; round < deal.rounds; ++round) {
+            tiles += block_tiles(deal, round, C(), n_b(), group_tile_rows());
+        }
+        return tiles;
+    }
+    return (stair_passes() - 1) * stair_len() + stair_last();
+}
 
 i64 Plan::stair_group_passes(i64 m) const {
     const i64 rows = group_span(m).second;
+    if (blocks) {
+        // The rounds in which the group's first NEO still has a tile-row.
+        const BlockDeal deal = *block_deal();
+        i64 rounds = 0;
+        while (rounds < deal.rounds && block_tiles(deal, rounds, C(), n_b(), rows) != 0) {
+            ++rounds;
+        }
+        return rounds;
+    }
     return ceil_div(ceil_div(rows * n_b(), stair_len()), C());
 }
 
 double Plan::stair_engine_weight() const {
+    if (blocks) {
+        return static_cast<double>(geo.k_t()) * kWMmSnake * block_deal()->rate / kSnakeRate;
+    }
     return stair_products_weight(group_tile_rows(), n_b(), geo.k_t(), stair_len(), C());
 }
 
@@ -3035,7 +3178,17 @@ std::optional<PadgridPlans> choose_padgrid_plans(const Geometry& geo, i64 num_cl
         return std::nullopt;
     }
     const bool stair = best_stair && best_stair->first < best_slots->first;
-    return PadgridPlans{best_slots->second, stair ? best_stair->second : best_slots->second};
+    Plan best = stair ? best_stair->second : best_slots->second;
+    // A STAIR plan takes its passes as blocks where that costs its busiest NEO less and the plan still fits: the cut
+    // and the choice between STAIR and the slots are made on STAIR's path, as before BLOCKS.
+    if (best.stair && best.blocks_cheaper()) {
+        Plan with_blocks = best;
+        with_blocks.blocks = true;
+        if (with_blocks.footprint_bytes() <= budget) {
+            best = with_blocks;
+        }
+    }
+    return PadgridPlans{best_slots->second, best};
 }
 
 double op_land_pad(const Plan& plan) {

@@ -41,6 +41,14 @@
 // snake's queue of unpacks at every K tile-row of the pass; the stream wait leaves the thread queuing. Every such wait
 // is followed by that row's unpacks before the ring is popped (the simulator refuses a pop that may pass a pending
 // wait).
+// Regime BLOCKS (CONV2D_PADGRID_BLOCKS, with STAIR's define; conv2d_padgrid_stair.hpp): the group's tile-rows are
+// dealt in rounds of row groups, and a NEO's pass is one row group x its strip of two channel tiles, a block of up to
+// four tile-rows x 2 accumulators. A block's products are a SWEEP (conv2d_sweep.hpp): the accumulators lie in DEST in
+// the order a K tile's products take them, so nothing is written between two products; a tile-row's window tile
+// serves its two products, the K tile's two weight tiles are loaded once into SrcA's two banks and handed back for
+// the tile-rows that take them again, and both bias rows of the strip are in SrcB at once. The waits are STAIR's:
+// every pass for the band as far as its tile-rows read it, the first pass for the weight slice K tile-row by K
+// tile-row (a K tile's weights are asked for while the K tile before runs).
 
 #include <cstdint>
 
@@ -66,6 +74,9 @@
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_l1.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_padgrid_stair.hpp"
+#ifdef CONV2D_PADGRID_BLOCKS
+#include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_sweep.hpp"
+#endif
 
 constexpr uint32_t ACT_NONE = 0, ACT_RELU = 1;
 
@@ -231,6 +242,19 @@ ALWI void unpack_k(
 }
 }  // namespace stair
 
+#ifdef CONV2D_PADGRID_BLOCKS
+namespace blocks {
+// A pass of regime BLOCKS as its loop reads it. win: its tile-rows, each as its first stick's offset in the band, in
+// L1 rows one tile wide. band: the band's entries from its front up to the last one the pass reads. rows: the
+// tile-rows of its block, which its sweep computes and whose tiles it packs.
+struct Pass {
+    uint32_t win[conv2d_sweep::kMostRows];
+    uint32_t band;
+    uint8_t rows;
+};
+}  // namespace blocks
+#endif
+
 void kernel_main() {
     constexpr uint32_t C = get_arg(args::compute_threads);
     constexpr uint32_t M_b = get_arg(args::unit_tile_rows);
@@ -383,7 +407,15 @@ void kernel_main() {
         // two passes changes it (the bias broadcast runs under it). The row pitch is one stick of the band (C_in_t
         // tiles wide).
         mm_tilize_in0_init(dfb::cb_band, dfb::cb_weight, C_in_t * FACE_ROWS_A_TILE_ROW);
-#ifdef CONV2D_HAS_BIAS
+#ifdef CONV2D_PADGRID_BLOCKS
+        // The bias rows' buffer on its own descriptor, as mm_tilize_in0_bcast_row_init gives it one, and the sweep's
+        // set-up on the math thread: the modifier that closes a block's last product, and the two rows' copies.
+        // LLK direct, missing: mm_tilize_in0_bcast_row_init for a broadcast of two rows from one load into Dest
+        // tiles that follow one another, and an init of products that follow one another (conv2d_sweep.hpp).
+        UNPACK((llk_unpack_matmul_tilize_in0_bcast_row_init(dfb::cb_bias)));
+        MATH((_llk_math_matmul_reuse_block_init_<DST_ACCUM_MODE>()));
+        MATH((_llk_math_matmul_reuse_bcast_rows_init_<DST_ACCUM_MODE>()));
+#elif defined(CONV2D_HAS_BIAS)
         mm_tilize_in0_bcast_row_init(dfb::cb_band, dfb::cb_weight, dfb::cb_bias);
 #endif
         // The packer is set up once too: every pack of the kernel is a tile of cb_out_tiles.
@@ -408,7 +440,53 @@ void kernel_main() {
         return at + image * img_skip;
     };
 
-#ifdef CONV2D_PADGRID_STAIR
+#if defined(CONV2D_PADGRID_BLOCKS)
+    // Regime BLOCKS (conv2d_padgrid_stair.hpp): NEO `neo`'s pass of round u is a row group's tile-rows x its strip of
+    // two channel tiles, num_rounds passes on every NEO of the cluster. L: the tiles of the tallest block, which is
+    // what a pass moves the NEO's column of cb_out_tiles by.
+#ifndef CONV2D_HAS_BIAS
+#error "regime BLOCKS starts its accumulators from the bias rows"
+#endif
+    constexpr uint32_t L = get_arg(args::stair_len);
+    constexpr uint32_t block_rows = get_arg(args::block_rows);            // a row group's tile-rows, and
+    constexpr uint32_t block_late_rows = get_arg(args::block_late_rows);  // from round block_late_round on
+    constexpr uint32_t block_late_round = get_arg(args::block_late_round);
+    constexpr uint32_t strips = N_b / conv2d_sweep::kCols;
+    static_assert(N_b % conv2d_sweep::kCols == 0 && C % strips == 0, "the strips of two channel tiles divide the NEOs");
+    static_assert(
+        block_late_rows >= 1 && block_late_rows <= block_rows && block_rows <= conv2d_sweep::kMostRows &&
+            L == block_rows * conv2d_sweep::kCols,
+        "a block is a sweep's accumulators, the tallest one the pass's block of the output ring");
+    static_assert(!DST_ACCUM_MODE, "the sweep runs on a 16-bit accumulator");
+    static_assert(tag_threads == 0, "the test hook that repeats a NEO's products is not in the sweep");
+    constexpr uint32_t max_passes = get_arg(args::stair_passes);
+    constexpr uint32_t pass_cap = get_arg(args::stair_max_passes);
+    static_assert(max_passes >= 1 && max_passes <= pass_cap, "the plan's passes must be within the host's cap");
+    const uint32_t rows = row_end - row_start;
+    const uint32_t strip = neo % strips;
+    // Every pass's tile-rows, worked out here, while the band's head and the weights are on their way.
+    blocks::Pass passes[max_passes];
+    for (uint32_t u = 0; u < num_rounds; ++u) {
+        blocks::Pass& pass = passes[u];
+        conv2d_padgrid::Block block =
+            conv2d_padgrid::block_of(u, C, neo, strips, block_rows, block_late_rows, block_late_round, rows);
+        if (block.rows == 0) {
+            // No tile-row left for the NEO in this round: it computes the group's last one again and packs it, so
+            // that every pass of the cluster runs the same course; the writer stores nothing of such a pass.
+            block.row = rows - 1;
+            block.rows = 1;
+        }
+        pass.rows = block.rows;
+        uint32_t last_off = 0;
+        for (uint32_t i = 0; i < conv2d_sweep::kMostRows; ++i) {
+            // (a block's tile-rows follow one another, so the last one reaches furthest into the band)
+            last_off = (first_stick(row_start + block.row + (i < block.rows ? i : block.rows - 1)) - band_lo) * C_in_t;
+            pass.win[i] = last_off;
+        }
+        const uint32_t reads_to = (last_off + tile_row_reach + BAND_ENTRY_ROWS - 1) / BAND_ENTRY_ROWS;
+        pass.band = u + 1 == num_rounds || reads_to > band_entries ? band_entries : reads_to;
+    }
+#elif defined(CONV2D_PADGRID_STAIR)
     // Regime STAIR (conv2d_padgrid_stair.hpp): the group's path in passes of L tiles, NEO `neo`'s pass u the path's
     // pass u * C + neo
     // (num_rounds passes, the same on every NEO: a pass past the path's end recomputes the path's last tile and the
@@ -542,7 +620,94 @@ void kernel_main() {
 #ifndef CONV2D_PADGRID_ROWWAIT
     uint32_t q = 0, landed = 0;
 #endif
-#ifdef CONV2D_PADGRID_STAIR
+#if defined(CONV2D_PADGRID_BLOCKS)
+    // The band and the weight slice are popped once, at the kernel's end: their fronts are the same for every pass.
+    [[maybe_unused]] const uint32_t front = mm_tilize_in0_front_row(dfb::cb_band);  // the band's stick 0
+    // The NEO's strip in the weight slice: K tile k's two tiles of it.
+    [[maybe_unused]] const uint32_t weight_front =
+        mm_tilize_in0_in1_front(dfb::cb_weight) + strip * conv2d_sweep::kCols * s_wt;
+    // K tile k = tap (a, b), tile column c: its window tile of a tile-row starts tap_rows[a * kernel_w + b] + c L1
+    // rows one tile wide after the tile-row's first stick.
+    [[maybe_unused]] uint32_t tap_rows[taps];
+    for (uint32_t a = 0; a < kernel_h; ++a) {
+        for (uint32_t b = 0; b < kernel_w; ++b) {
+            tap_rows[a * kernel_w + b] = (a * wp + b) * C_in_t;
+        }
+    }
+    for (uint32_t u = 0; u < num_rounds; ++u) {
+        if (u == 0) {
+            bias.wait_front(N_b);
+        }
+        const blocks::Pass& pass = passes[u];
+        out.reserve_back(L);  // the pass's block of cb_out_tiles
+        tile_regs_acquire();
+        // The bias rows of the strip's two channel tiles in one load of SrcB, the first channel tile's in row 0: the
+        // sweep's math half copies each down the 32 rows of its accumulators, an exact copy onto which the products
+        // add. The window's unpacker reads the bias in between, and the product's set-up stays as it is.
+        // LLK direct, missing: mm_tilize_in0_bcast_row for two rows of two tiles in one load.
+        UNPACK((llk_unpack_matmul_tilize_in0_load_bcast_rows(
+            dfb::cb_bias, strip * conv2d_sweep::kCols, strip * conv2d_sweep::kCols + 1)));
+        mm_tilize_in0_bcast_row_end(dfb::cb_band);
+        // The pass's rows of the band: the unpacker's instruction stream waits for them (this thread reads nothing of
+        // the band itself), so the bias rows are loaded while they land.
+        unpack_wait_front_stream(dfb::cb_band, pass.band);
+#ifdef TRISC_UNPACK
+        {
+            // The first pass follows the wave: K tile-row k's N_b weight tiles before K tile k's two are loaded.
+            const auto await_weights = [&]([[maybe_unused]] uint32_t k) __attribute__((always_inline)) {
+#ifdef CONV2D_PADGRID_ROWWAIT
+                if (u == 0) {
+                    unpack_wait_front_stream(dfb::cb_weight, (k + 1) * N_b);
+                }
+#else
+                if (u == 0 && (k + 1) * N_b > landed) {  // the share holding weight tile-row k
+                    while ((q + 1) * T / S < (k + 1) * N_b) {
+                        ++q;
+                    }
+                    landed = (q + 1) * T / S;
+                    weight.wait_front(landed);
+                }
+#endif
+            };
+            const auto load_weight = [&](uint32_t k, uint32_t d) __attribute__((always_inline)) {
+                mm_tilize_in0_unpack_in1(dfb::cb_weight, weight_front + (k * N_b + d) * s_wt);
+            };
+            // The weight slice lies in its ring until the kernel's end: the hand-back of a weight's bank unpacks the
+            // tile's first row again.
+            // LLK direct, missing: mm_tilize_in0_keep_in1, in1's register handed back with the tile it holds.
+            const auto keep_weight = [&](uint32_t k, uint32_t d) __attribute__((always_inline)) {
+                llk_unpack_matmul_tilize_in0_rewrite_in1(dfb::cb_weight, weight_front + (k * N_b + d) * s_wt);
+            };
+            const auto band_there = []([[maybe_unused]] uint32_t k) __attribute__((always_inline)) {};
+            const auto load_window = [&](uint32_t k, uint32_t i) __attribute__((always_inline)) {
+                mm_tilize_in0_unpack_in0(dfb::cb_band, front + tap_rows[k / C_in_t] + k % C_in_t + pass.win[i]);
+            };
+            conv2d_sweep::loads<block_rows>(
+                pass.rows, K_t, await_weights, load_weight, keep_weight, band_there, load_window);
+        }
+#endif
+#ifdef TRISC_MATH
+        // LLK direct, missing: mm_tilize_in0_math for a product at the Dest tile the one before it left the address
+        // at, and mm_tilize_in0_bcast_row for the rows of one load (conv2d_sweep.hpp).
+        conv2d_sweep::pass<block_rows>(
+            pass.rows, K_t, static_cast<DataFormat>(unpack_dst_format[static_cast<uint32_t>(dfb::cb_weight)]));
+#endif
+        tile_regs_commit();
+        tile_regs_wait();
+        // Tile j of the block (its tile-row j / 2, the strip's channel tile j mod 2) is the next entry of this NEO's
+        // column; its accumulator lies where the sweep's products take it.
+        const uint32_t tiles = pass.rows * conv2d_sweep::kCols;
+        for (uint32_t j = 0; j < tiles; ++j) {
+            pack_tile<true>(
+                conv2d_sweep::dest_tile(j / conv2d_sweep::kCols, j % conv2d_sweep::kCols), dfb::cb_out_tiles, 0);
+            out.push_back(1);
+        }
+        tile_regs_release();
+        if (tiles < L) {
+            out.push_back(L - tiles);  // a shorter block's unused entries: every pass moves the column by L
+        }
+    }
+#elif defined(CONV2D_PADGRID_STAIR)
     // The band and the weight slice are popped once, at the kernel's end: their fronts are the same for every pass.
     const uint32_t front = mm_tilize_in0_front_row(dfb::cb_band);  // the band's stick 0
     const uint32_t weight_front = mm_tilize_in0_in1_front(dfb::cb_weight);

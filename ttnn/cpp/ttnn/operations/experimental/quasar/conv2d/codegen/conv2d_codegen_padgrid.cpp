@@ -630,10 +630,20 @@ ttnn::device_operation::ProgramArtifacts padgrid_artifacts(
             ready_block_bytes);
         row_pass_defines["CONV2D_PADGRID_ROW_PASS"] = "1";
     }
-    // STAIR's define of the compute kernel and the writer
+    // STAIR's define of the compute kernel and the writer, and with it BLOCKS's where the plan's passes are blocks:
+    // the rounds' row groups (conv2d_padgrid_stair.hpp), which both kernels deal by.
     KernelSpec::CompilerOptions::Defines regime_defines;
+    std::vector<std::pair<std::string, i64>> blocks_ct;
     if (stair) {
         regime_defines["CONV2D_PADGRID_STAIR"] = "1";
+    }
+    if (plan.blocks) {
+        TT_FATAL(stair, "conv2d codegen: BLOCKS is a STAIR plan's deal");
+        const auto deal = plan.block_deal();
+        TT_FATAL(deal.has_value(), "conv2d codegen: the plan has no BLOCKS deal");
+        regime_defines["CONV2D_PADGRID_BLOCKS"] = "1";
+        blocks_ct = {
+            {"block_rows", deal->rows}, {"block_late_rows", deal->late_rows}, {"block_late_round", deal->late_round}};
     }
 
     // The band reader.
@@ -840,6 +850,7 @@ ttnn::device_operation::ProgramArtifacts padgrid_artifacts(
                 {{"stair_len", plan.stair_len()},
                  {"stair_passes", plan.stair_passes()},
                  {"stair_max_passes", cg::kPadgridStairMaxPasses}});
+            pad_set_args(compute.compile_time_args, blocks_ct);
         }
         compute.runtime_arg_schema.runtime_arg_names = {"num_rounds", "row_start", "band_lo"};
         if (!head) {
@@ -886,6 +897,7 @@ ttnn::device_operation::ProgramArtifacts padgrid_artifacts(
                  {"stair_max_len", plan.stair_len_cap()},
                  {"stair_passes", plan.stair_passes()},
                  {"stair_row_pieces", cg::kPadgridStairRowPieces}});
+            pad_set_args(writer.compile_time_args, blocks_ct);
         }
         writer.runtime_arg_schema.runtime_arg_names = {"num_rounds", "row_start", "col_start"};
         return writer;

@@ -42,6 +42,11 @@
 // pass of a NEO, they are all worked out before the NEO's first tile, while the band is staged and the first pass
 // runs, so that between two passes the writer only issues writes and does not fall behind its NEO. Else there is one
 // table, worked out before each pass's first tile.
+//
+// Regime BLOCKS (CONV2D_PADGRID_BLOCKS, with STAIR's define; conv2d_padgrid_stair.hpp): NEO t's pass of round u is a
+// row group's tile-rows x its strip of two channel tiles, a block whose tile j (the j-th packed and pushed) is its
+// tile-row j / 2 and the strip's channel tile j mod 2. Everything else is STAIR's: a slot of the table a tile-row,
+// every pass moving the column by L, the tallest block's tiles.
 
 #include <cstdint>
 
@@ -88,10 +93,25 @@ void kernel_main() {
     constexpr uint32_t TABLE_BYTES = 3072;
 #ifdef CONV2D_PADGRID_STAIR
     constexpr uint32_t L = get_arg(args::stair_len);
+#ifdef CONV2D_PADGRID_BLOCKS
+    constexpr uint32_t strip_tiles = 2;  // a strip's channel tiles: a block's tiles of one tile-row
+    constexpr uint32_t block_rows = get_arg(args::block_rows);            // a row group's tile-rows, and
+    constexpr uint32_t block_late_rows = get_arg(args::block_late_rows);  // from round block_late_round on
+    constexpr uint32_t block_late_round = get_arg(args::block_late_round);
+    constexpr uint32_t strips = N_b / strip_tiles;
+    static_assert(N_b % strip_tiles == 0 && C % strips == 0, "the strips of two channel tiles divide the NEOs");
+    static_assert(
+        block_late_rows >= 1 && block_late_rows <= block_rows && L == block_rows * strip_tiles,
+        "a pass moves the column by the tallest block's tiles");
+#endif
     // A STAIR pass's tile-rows (a new one where a tile's is not the previous tile's): where every strip of the path is
     // two channel tiles wide a tile-row holds two consecutive tiles of it, so a pass has at most L / 2 + 1; where the
     // last strip is one wide, at most L.
+#ifdef CONV2D_PADGRID_BLOCKS
+    constexpr uint32_t SLOTS = block_rows;  // a block's tile-rows, the tallest one's
+#else
     constexpr uint32_t SLOTS = N_b % 2 == 0 ? L / 2 + 1 : L;
+#endif
     constexpr uint32_t max_passes = get_arg(args::stair_passes);  // the most passes a NEO of the plan runs
     // The host takes STAIR for a plan of at most stair_row_pieces pieces a tile-row (kPadgridStairRowPieces), whatever
     // its passes' length: one table of the longest pass the host may choose (stair_max_len, DEST's tiles) must fit
@@ -224,6 +244,20 @@ void kernel_main() {
     // tile, never stored), each tile's slot and channel tile, and the slots' pieces.
     uint8_t counts[TABLES], slot_of[TABLES][L], ch_of[TABLES][L];
     auto pass_table = [&](uint32_t u, uint32_t tab) __attribute__((always_inline)) {
+#ifdef CONV2D_PADGRID_BLOCKS
+        // Regime BLOCKS: the pass's block, a slot of the table for each of its tile-rows.
+        const conv2d_padgrid::Block block =
+            conv2d_padgrid::block_of(u, C, t, strips, block_rows, block_late_rows, block_late_round, rows);
+        for (uint32_t i = 0; i < block.rows; ++i) {
+            row_table(tab, i, row_start + block.row + i);
+        }
+        const uint32_t count = block.rows * strip_tiles;
+        for (uint32_t j = 0; j < count; ++j) {
+            slot_of[tab][j] = j / strip_tiles;
+            ch_of[tab][j] = block.strip * strip_tiles + j % strip_tiles;
+        }
+        counts[tab] = count;
+#else
         const conv2d_padgrid::StairPass dealt = conv2d_padgrid::stair_pass(u, C, t, L, tiles);
         const uint32_t first = dealt.first;
         const uint32_t count = dealt.count;
@@ -239,6 +273,7 @@ void kernel_main() {
             ch_of[tab][j] = c;
         }
         counts[tab] = count;
+#endif
     };
     if constexpr (tables_ahead) {
         for (uint32_t u = 0; u < num_rounds; ++u) {
