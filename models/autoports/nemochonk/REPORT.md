@@ -1,4 +1,4 @@
-Current item: Move 128 and 512 row expert layers onto three concurrent pipelines | Started 2026-12-18T07:14:37Z | Next: Compare exact short prompt schedules and retime live TTFT | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Attribute critical-path expert cycles to input, compute, and output waits | Started 2026-12-18T07:16:26Z | Next: Remove the largest measured stall while preserving route order | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -732,3 +732,5 @@ SWE build support, 0.15 h budget plus unattended local builds. 41/100 instances 
 07:14 UTC. 1797577912 normal scheduling at 34816 context with 600000 compressed slots, KL 0.002784/0.006634 and 98.96% at 32K. 1797577983 bitwise compact row check passed. 1797577990 rounded mode 69156859 input normalization, projection and history exact at layers 0/32/70. 1797578005 T2048 4812/5059/6267/6728/7007 µs for control then 8/4/2/1 W1 workers per group, no gain, exact.
 
 Next estimate 0.18 h. 1797577250 at T128 averages 234 distinct experts per layer, 303.5/254.4/238.9 groups for M8/16/32. Weight floors per chip for these schedules 991/830/780 µs. T512 L5 took 4092 µs while T513 reached 3575 µs. Probe M16 and M32 with three pipelines in the T128/T512 buckets. Target 100–250 µs per layer at T128 (2.8–7 ms cold TTFT) and 0.5 ms at T512. Require identical final tensors.
+
+07:16 UTC. 1797578037 million cache, native order exactly reproduces T32768 aggregate metrics of the 600K-slot native compact trial and takes 6.739 s vs 7.286 s in six-way mode. For expert profiling, 1797577408 L5 W2 finished ~5.45 ms after the planner. Of the 2.67 ms distance to the weight floor, the standalone probes identify ~355 µs gather, ~290 µs dots and ~260 µs activation in isolation. Add optional per-lane cycle counters to measure exposed waits, including frequency of NoC handoffs, relative to existing timestamps. Estimate 0.09 h.

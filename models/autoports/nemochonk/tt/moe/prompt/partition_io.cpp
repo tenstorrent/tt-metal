@@ -281,6 +281,8 @@ void kernel_main() {
     // W2 input then releases the next latent before draining prior W2.
     constexpr uint32_t lag = (MOE_STAGES & (k == 24 ? 1 : 2)) ? 1 : 0;
     static_assert(lead >= 2);
+    events::Stalls stalls;
+    stalls.start();
     for (uint32_t t = 0; t < groups + lag; ++t) {
         if (t < groups) {
             const auto g = t;
@@ -291,6 +293,7 @@ void kernel_main() {
                 events::stamp(6);
             }
             cb_reserve_back(0, k);
+            stalls.charge(0);
             constexpr uint32_t cols = k / 8;
             uint32_t dst = get_write_ptr(0);
             uint32_t base = tiles + (g % (k == 24 ? latent_ring : ring)) * cols * bytes;
@@ -301,24 +304,29 @@ void kernel_main() {
                     noc_async_read(remote(get_arg_val<uint32_t>(4 + c), base), dst + c * cols * bytes, cols * bytes);
                 }
             }
+            stalls.charge(1);
             noc_async_read_barrier();
             cb_push_back(0, k);
+            stalls.charge(2);
             if constexpr (k == 32) {
                 if (g + lead < groups) {
                     reorder(g + lead);
                 }
             }
         }
+        stalls.charge(3);
         if (t < lag) {
             continue;
         }
         if constexpr (k == 24) {
             cb_wait_front(16, 4);
+            stalls.charge(4);
             publish();
             cb_pop_front(16, 4);
         } else {
             const auto g = t - lag;
             cb_wait_front(17, 3);
+            stalls.charge(4);
             auto entry = record(g);
             const uint32_t n = (NEMO_TIMING_MASK & 32) && g >= ring ? 0 : entry[1];
             for (uint32_t i = 0; i < n; ++i) {
@@ -340,9 +348,16 @@ void kernel_main() {
             ready(assignment::index(stream, g + 1));
 #endif
         }
+        stalls.charge(5);
     }
+    stalls.finish(groups);
 #endif
     events::stamp(7);
+#ifdef NEMO_MOE_STALLS
+    if constexpr (k == 24) {
+        events::flush(32 + bank * 3 + lane);
+    }
+#endif
     if (slot == 0) {
         events::flush(k == 24 ? 2 : 3);
     }

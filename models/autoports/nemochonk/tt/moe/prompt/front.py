@@ -23,6 +23,7 @@ def buffers(grid, k, partition=False, l1=False):
 
 
 class Prompt:
+    profile_stalls = False
     pair_tail = False
     pull_rows = 8
     gate_panels = True
@@ -248,7 +249,7 @@ class Prompt:
             for k in ks:
                 if role(k) in {"weights.cpp", "plan.cpp"}:
                     k.defines = [*k.defines, ("NEMO_STREAM_PLAN", "1")]
-        if self.gate_panels and self.partitioned:
+        if self.gate_panels and (self.rows > 512 or self.partitioned):
             assert Pipeline.partition and early
             for k in ks:
                 if role(k) in {"exchange.cpp", "weights.cpp"}:
@@ -259,7 +260,7 @@ class Prompt:
             for k in ks:
                 if role(k) in {"exchange.cpp", "plan.cpp", "wide_io.cpp", "wide.cpp", "pull.cpp"}:
                     k.defines = [*k.defines, ("NEMO_STREAM_TAIL", "1")]
-        if self.overlap_sum and self.partitioned:
+        if self.overlap_sum and (self.rows > 512 or self.partitioned):
             assert Pipeline.partition and self.l1 and tail
             tilers = ranges(self.tilers[1::2])
             cbs.extend([cb(tilers, [i], size, BF16) for i, size in ((18, 10), (19, 1), (21, 1))])
@@ -281,6 +282,9 @@ class Prompt:
             for k in ks:
                 if role(k) in {"plan.cpp", "exchange.cpp", "wide_io.cpp", "shared_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_PROMPT_EVENTS", str(timeline.buffer_address()))]
+                    if self.profile_stalls and Path(k.kernel_source).name == "partition_io.cpp":
+                        assert not Pipeline.pairs and timeline.shape[-1] >= 4096
+                        k.defines = [*k.defines, ("NEMO_MOE_STALLS", "1")]
                     if self.guard_projection and role(k) == "shared_io.cpp":
                         k.defines = [*k.defines, ("NEMO_GUARD_PROJECTION", "1")]
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in range(8)]

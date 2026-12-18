@@ -5,6 +5,33 @@
 // Untraced bringup runs can sample one representative of each stage. All
 // producers write disjoint 128-byte lines in one DRAM page, on each rank.
 namespace events {
+struct Stalls {
+#ifdef NEMO_MOE_STALLS
+    uint32_t last;
+    uint32_t values[6] = {};
+    static inline uint32_t read() {
+        return *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    }
+    inline void start() { last = read(); }
+    inline void charge(uint32_t i) {
+        const auto now = read();
+        values[i] += now - last;
+        last = now;
+    }
+    inline void finish(uint32_t groups) {
+        auto dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(29));
+        for (uint32_t i = 0; i < 6; ++i) {
+            dst[24 + i] = values[i];
+        }
+        dst[30] = groups;
+    }
+#else
+    inline void start() {}
+    inline void charge(uint32_t) {}
+    inline void finish(uint32_t) {}
+#endif
+};
+
 #ifdef NEMO_PROMPT_EVENTS
 #ifdef NEMO_GUARD_PROJECTION
 constexpr uint32_t offset = 8192;

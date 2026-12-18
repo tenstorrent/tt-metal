@@ -42,7 +42,8 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
     old = upload(mesh, gold["input"][:n].reshape(-1, 3072))
     res = upload(mesh, gold["post_attention"][:n].reshape(-1, 3072))
     out = allocate(mesh, n * 3, 3072)
-    timeline = allocate(mesh, 8, 2048) if profile else None
+    lines = 64 if Prompt.profile_stalls else 32
+    timeline = allocate(mesh, 8, lines * 64) if profile else None
     op, view = bind_prompt(layer, b, old, res, out, n, timeline)
     # Seed inactive rows on every rank and check that the program leaves them alone.
     rt = Runtime(mesh, sampler=False)
@@ -111,7 +112,7 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
     us = traced_us(mesh, op, group=2)
     if profile:
         ticks = torch.stack(
-            [ttnn.to_torch(t)[0].view(torch.int32).reshape(32, 32) for t in ttnn.get_device_tensors(timeline)]
+            [ttnn.to_torch(t)[0].view(torch.int32).reshape(lines, 32) for t in ttnn.get_device_tensors(timeline)]
         )
         if Prompt.guard_projection:
             for rank, g in enumerate(ticks[:, 4]):
@@ -149,7 +150,20 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                 down = placement(mesh)[1]
                 print("W2 placement", [(c.x, c.y) for c in down])
                 for lane in range(3):
-                    lane_times = times[8 + lane :: 3, 8 : 8 + (n + 127) // 128]
+                    lane_times = times[8 + lane : 32 : 3, 8 : 8 + (n + 127) // 128]
+                    if Prompt.profile_stalls:
+                        for start, label in [(32, "W1"), (8, "W2")]:
+                            data = ticks[:, start + lane : start + 24 : 3, 24:31].float()
+                            assert (data[:, :, 6] > 0).all()
+                            rates = data[:, :, :6] / data[:, :, 6:] / 1350
+                            print(
+                                "stalls",
+                                label,
+                                lane,
+                                "mean us/group reserve, issue, read, reorder, compute, send",
+                                rates.mean((0, 1)).tolist(),
+                                flush=True,
+                            )
                     print("W2 panels earliest", lane, lane_times.amin(0).round().tolist())
                     print("W2 panels latest", lane, lane_times.amax(0).round().tolist())
                     print("W2 finish by bank", lane, lane_times[:, -1].round().tolist(), flush=True)
@@ -181,6 +195,7 @@ def main():
     p.add_argument("--balance", type=int, nargs="+", choices=range(17), default=[Pipeline.balance])
     p.add_argument("--pair-tail", type=int, choices=(0, 1), nargs="+", default=[int(Prompt.pair_tail)])
     p.add_argument("--pull-rows", type=int, nargs="+", choices=(1, 2, 4, 8, 16), default=[Prompt.pull_rows])
+    p.add_argument("--stalls", action="store_true")
     p.add_argument("--profile", action="store_true")
     p.add_argument("--guard-projection", action="store_true")
     p.add_argument("--parallel", action="store_true", default=Prompt.parallel)
@@ -189,6 +204,7 @@ def main():
     p.add_argument("--l1-projection", action="store_true", default=Prompt.l1_projection)
     p.add_argument("--window", type=int, choices=(64, 128, 256), default=Prompt.window)
     a = p.parse_args()
+    Prompt.profile_stalls = a.stalls
     Prompt.window = a.window
     Prompt.l1_projection = a.l1_projection
     Prompt.panel_projection = a.panel_projection
