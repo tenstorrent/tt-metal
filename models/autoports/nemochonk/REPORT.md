@@ -1,4 +1,4 @@
-Current item: Account for mixed precision and test protected GDP and head accuracy | Started 2026-12-18T04:14:35Z | Next: API results and SWE smoke | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Desynchronize expert column reads and profile in-flight group transfers | Started 2026-12-18T04:16:51Z | Next: Larger cold prompts and SWE checkpoint | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -277,3 +277,13 @@ Estimate 0.2 h. At T2048 the 56-worker expert region is 9.96 ms for 852 teacher 
 ### Projection precision trials
 
 Estimate 0.3 h. Exact useful GDP widths per rank are 4632 total, 3364 eligible for BFP8_B after protecting one stripe of V per bank. Ignoring padding, moves the floor by 833.76 µs or 605.52 µs per step for all 32 blocks. BFP8_B output saves 368.64 µs, mixed 311.04 µs. Test in isolation, measure full teacher KL and end-to-end timing before choosing any default.
+
+### First complete API suite
+
+1797566697-fe907cfdf4 at 04:04:57 UTC, test time 540.57 s. Server exited normally. 12 passed, 10 failed. 9327/14817 host-sampled decode steps (62.948%), including penalty and logprobs requests. No tests waived. Original stop case stopped at the string during reasoning, with null content. The independent seed 42 diagnostic stopped exactly at the string prefix. The 32-token echo missed the final period, the 512-cap response matched including punctuation at 34 tokens. Concurrent seeds had 21 empty messages capped at 50. All 21 matched the same-seed prefixes of their 512-cap replays. All ten seed 0 messages then matched, 11 varied seeds produced distinct answers. These checks assume enough visible tokens. The seven failed penalty cases were presence and frequency repeat trap and semantic repetition, and repetition penalty repeat trap, natural and semantic repetition. Each involved a response that spent the 1024-token allowance in reasoning. The same-seed 15 baselines reproduced exactly across all three trials, all 45 corresponding penalty outputs differed. Check parameter semantics with a two-token fixed-bias threshold before closing classification. See serving diagnostics and individual evidence below.
+
+### Expert transfer trials
+
+59d6729848 1797567341. 56-reader route passes at 256, 512 and 2048. T2048 planner ready at 4.927 vs 6.708 ms, saving 1.781 ms vs 1.70 predicted. Whole block 19.520 vs 20.999 ms. T512 6.726 ms. 1797567374 BFP8_B head alone B1 507.713 µs (floor 417.792), B4 538.885, B16 654.510, 24/24 top-1, peak KL 0.000408.
+
+Estimate 0.14 h for column order and packet overlap. Each of 56 readers fetches K=24 or 32 source columns in the same order. Sustaining 43.2 GB/s per core for 852 groups of M32 requires at least 1.29 ms for 32 columns, vs 10.29 ms observed for the combined transfers, matmuls, weight reads and scatter. A fully serialized column costs 1.52 µs per group. Test a different starting column per reader (target 0.4–1.0 ms), and varying the synchronization interval, holding the order of each dot product fixed.

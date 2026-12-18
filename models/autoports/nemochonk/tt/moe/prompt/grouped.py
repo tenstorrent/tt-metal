@@ -14,6 +14,8 @@ HERE = Path(__file__).resolve().parent
 
 class Pipeline:
     ahead = 0
+    rotate = 0
+    issue = 1
 
 
 def placement(mesh):
@@ -44,7 +46,16 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
     return ttnn.KernelDescriptor(
         kernel_source=str((HERE / name).resolve()),
         defines=([("MOE_PAYLOAD", "1")] if moe else [])
-        + ([("MOE_GROUP", str(group_rows)), ("MOE_AHEAD", str(Pipeline.ahead))] if group_rows else []),
+        + (
+            [
+                ("MOE_GROUP", str(group_rows)),
+                ("MOE_AHEAD", str(Pipeline.ahead)),
+                ("MOE_ROTATE", str(Pipeline.rotate)),
+                ("MOE_ISSUE", str(Pipeline.issue)),
+            ]
+            if group_rows
+            else []
+        ),
         core_ranges=grid,
         compile_time_args=ct,
         runtime_args=rt,
@@ -114,6 +125,7 @@ def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
         common.cores = cores = ranges(group)
         cb = common._cb
         depth = 2 if full else 4
+        assert depth % Pipeline.issue == 0
         cbs.extend([cb(0, BF16, page, k * depth, tiny=True, rows=m), cb(1, ttnn.bfloat8_b, 1088, k * depth)])
         if k == 32:
             if not full:

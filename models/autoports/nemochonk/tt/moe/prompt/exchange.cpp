@@ -128,15 +128,28 @@ void kernel_main() {
                 noc_semaphore_wait_min(counter(c), 1 + start / burst);
             }
         }
-        for (uint32_t i = 0; i < count; ++i) {
-            cb_reserve_back(0, k);
-            uint32_t dst = get_write_ptr(0);
-            for (uint32_t c = 0; c < k; ++c) {
-                uint32_t xy = get_arg_val<uint32_t>(4 + c);
-                noc_async_read_one_packet(remote(xy, tiles + tile_offset(start + i)), dst + c * bytes, bytes);
+        constexpr uint32_t issue = MOE_ISSUE;
+        static_assert(burst % issue == 0);
+        const uint32_t first = (slot * MOE_ROTATE) % k;
+        for (uint32_t i = 0; i < count; i += issue) {
+            // Reserve a whole issue unit, including the final partial packet.
+            // The tail has no following writer and publishes only valid pages.
+            cb_reserve_back(0, issue * k);
+            const uint32_t chunk = count - i < issue ? count - i : issue;
+            for (uint32_t j = 0; j < chunk; ++j) {
+                uint32_t dst = get_write_ptr(0) + j * k * bytes;
+                uint32_t offset = tiles + tile_offset(start + i + j);
+                uint32_t c = first;
+                for (uint32_t t = 0; t < k; ++t) {
+                    uint32_t xy = get_arg_val<uint32_t>(4 + c);
+                    noc_async_read_one_packet(remote(xy, offset), dst + c * bytes, bytes);
+                    if (++c == k) {
+                        c = 0;
+                    }
+                }
             }
             noc_async_read_barrier();
-            cb_push_back(0, k);
+            cb_push_back(0, chunk * k);
         }
         if constexpr (k == 24) {
             cb_wait_front(16, rolling ? count : start + count);

@@ -366,3 +366,76 @@ corresponding request and response bodies.
 Fourteen CPU suites passed 41 tests at 04:04 UTC including synthetic
 penalty boundaries, seeded chat replay, page limits, cold-versus-restored
 teacher comparisons, long schedules and reporting.
+
+## Parameter suite result, job 1797566697-fe907cfdf4
+
+Frozen model fe907cfdf4, upstream tests at
+560d03fc50f80b6ddbe7870872edc37c89c18bbf. Execution took 540.57 s
+excluding load and diagnostic probes. Twelve tests passed and ten
+failed. The server exited cleanly after the tests. Host sampling covered
+9,327 of 14,817 decode calls (62.95%) with the suite's logprob and
+penalty requests. The production generation recipe has a different
+mix. The run used 16 users, 4,096 context, 2,048 scheduler tokens,
+66,048 physical BF16 slots, 133 KiB ring, low default effort and
+the preset parser. No upstream tests or thresholds changed.
+
+A null content field is valid when generation ends during reasoning.
+The stop, echo and seeding checks assume a visible answer. The penalty
+test also requires nonempty text before checking its diversity metrics.
+The raw failures stand. The table keeps a representative response ID
+per case. Prefix IDs with chatcmpl-. For penalty rows the seed lists are
+those that produced no answer, baseline first and penalized second.
+Every such row ended for length at 1,024 tokens including 1,023
+reasoning tokens. All IDs, usage and original bodies are retained in
+api-evidence.json and replies/ under the job.
+
+| Upstream test | Verdict | Representative ID | Evidence |
+| --- | --- | --- | --- |
+| `test_n[2]` | passed | `8971d2b50cc99795` | 2 choices |
+| `test_n[3]` | passed | `b380094a18b26801` | 3 choices |
+| `test_max_tokens[5]` | passed | `8e12416d5bd98fb0` | 5 tokens, length |
+| `test_max_tokens[10]` | passed | `9408a7d29942e1be` | 10 tokens, length |
+| `test_stop[stop_seq0]` | failed | `bae27444fce1ae18` | First Stop in reasoning, null content |
+| `test_stop[stop_seq1]` | passed | `8ce023d9e8199d5d` | No matching END or DONE |
+| `test_seed_reproducibility` | passed | `93ae1bbf22a6d9ee` | Two identical answers and reasoning traces |
+| `test_coherence_verbatim_echo` | failed | `812a5e209d6223cf` | Last period cut off at 32 tokens |
+| `test_non_uniform_seeding` | failed | `837ba726950b83ca` | All 21 admitted replies ended in reasoning at 50 |
+| `test_logprobs` | passed | `a91d658e16d0aab3` | Nonempty per-token data |
+| `test_determinism_parameters[temperature-0.0]` | passed | `add3ee53837be735` | Two identical nonempty answers |
+| `test_determinism_parameters[top_k-1]` | passed | `ba6f6045b1fcec29` | Two identical nonempty answers |
+| `test_determinism_parameters[top_p-0.01]` | passed | `96f3623b9fdec050` | Two identical nonempty answers |
+| `presence_penalty-1.2-repeat_trap` | failed | `ace2c88782701c1e` | 2 / none |
+| `presence_penalty-1.2-natural_repetition` | passed | `8a3a234494ebe95e` | none / none |
+| `presence_penalty-1.2-semantic_repetition` | failed | `8dd8b1f05f3d0716` | 3, 4, 1234 / none |
+| `frequency_penalty-1.2-repeat_trap` | failed | `845ee32b49664554` | 2 / 1, 2 |
+| `frequency_penalty-1.2-natural_repetition` | passed | `a5fcb2c0047c45e9` | none / none |
+| `frequency_penalty-1.2-semantic_repetition` | failed | `88560ead62b6a1f5` | 3, 4, 1234 / 1, 2, 3, 4, 1234 |
+| `repetition_penalty-1.5-repeat_trap` | failed | `bf90a949f9206e6e` | 2 / 1, 2, 3, 4, 1234 |
+| `repetition_penalty-1.5-natural_repetition` | failed | `9c6bf9727f220730` | none / 1, 2, 3, 4 |
+| `repetition_penalty-1.5-semantic_repetition` | failed | `a31bc2a02be7b41d` | 3, 4, 1234 / 1, 2, 3, 4, 1234 |
+
+- The stop test indexed null content. The server returned
+  finish_reason stop and stop_reason Stop after 14 reasoning tokens.
+  In the independent seed-42 pair the response 8648b65109767052 ended
+  exactly before the first occurrence of Stop in b48e2331219655cd,
+  inside a quote from the user. The unstopped answer also contained
+  the requested StopIt. The stop parameter worked.
+- The echo spent 21 tokens on reasoning. A replay with a cap of 512
+  (bcd69da672d338cb) kept identical reasoning, added the missing
+  period and ended at 34 tokens.
+- The concurrent seed test calls strip on a null content field. The
+  upstream test scheduled 32 requests, of which 21 reached the server
+  before cancellation. A 512-token replay of the 21 admitted requests
+  preserved every original reasoning prefix and all 21 answers finished
+  normally. Ten seed-zero answers and their reasoning were identical
+  across batches. The other 11 seeds produced 11 distinct visible
+  answers. The solo seed-42 pair 93ae1bbf22a6d9ee and a0687fd38e76f25b
+  also had identical reasoning and visible answers. The separate
+  full-seed.json probe in serving.api_diagnostics creates 32 new
+  requests for the original seed pattern. Keep these counts distinct.
+- For the three penalty families, all 15 baseline prompt and seed
+  combinations reproduced their reasoning and content exactly across
+  three repetitions. All 45 penalized outputs differed from their
+  matching baseline when both fields are considered. The tests compare
+  only visible text. The original suite result cannot establish diversity
+  over replies that ended before the visible answer.
