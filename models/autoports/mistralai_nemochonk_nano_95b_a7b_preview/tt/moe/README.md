@@ -82,6 +82,44 @@ Host conversion uses `tt/moe/layout.py` and `tt/moe/bfp.py`. `bfp.py` is a vecto
 The fused framework moves the partials between chips. The test stands in for that with a reader that assembles
 `cb_chips`.
 
+## DRAM per chip (decode + prefill together, one copy)
+Prefill v2 reads the decode-stage expert layout directly: `MoEWeights.experts` (from `prepare_moe_weights`) is THE
+expert tensor, and the decode expert stage takes the same tensor (`w_base` = its buffer address). Do not call
+`upload_experts` a second time for decode. Nothing in tt/moe is duplicated between decode and prefill.
+
+Bytes per MoE block per chip, as `prepare_moe_weights` allocates them:
+
+| tensor | shape per chip | dtype | bytes |
+|---|---|---|---|
+| experts (w1+w2, this chip's 1024 hidden) | 512 x 32 hidden tiles x 48 tiles | bfp8_b (1088 B/tile) | 855,638,016 |
+| gate_t (replicated) | [3072, 512] | bf16 | 3,145,728 |
+| down_t (replicated) | [3072, 768] | bf16 | 4,718,592 |
+| up_t (N-sharded) | [192, 3072] | bf16 | 1,179,648 |
+| shared w1 (N-sharded) | [3072, 1024] | bfp8_b | 3,342,336 |
+| shared w2 (K-sharded) | [1024, 3072] | bfp8_b | 3,342,336 |
+| routed_expert_norm, router bias rows | 768 / [32, 512] | bf16 / fp32 | 67,072 |
+| **total** | | | **871,433,728** |
+
+x 28 MoE blocks = 24.40 GB per chip (experts alone 23.96 GB) of the 34.26 GB (31.9 GiB) a chip has.
+Note: the routed experts at bfp8 are ~24 GB/chip, not ~12 GB: 28 x 512 x 2 x 4096 x 768 / 4 chips = 22.5 G
+parameters per chip, at 1.0625 B each. ~12 GB would need a 4-bit format; bfp4_b is lossy for e2m1 values under one
+shared exponent (it keeps 3 mantissa bits relative to the block max: 0.5 and 1.5 next to 6 are lost), so it is not
+the default. An exact 4.25-bit format would need a custom unpack (MXFP4 -> bf16 in the reader or on the SFPU).
+
+If the fused decode layer wants the dense weights in other layouts (e.g. gate split 128 experts per chip for the
+2-level router, down_t K-split instead of replicated: decode reads 4.7 + 3.1 MB per chip per step replicated vs
+~2 MB split), make prefill use those same tensors rather than keeping both: tell me the layout and I switch
+prefill to it (gate: per-chip 128 logits + all-gather; down: K-split + all-reduce of the 768 latent).
+
+## Integration notes for the fused decode layer
+- Build every core set with `tt/fused/program.py` `crs()` (merged rectangles): launch cost scales with the number of
+  CoreRanges (32 single-core ranges ~13.6 us per program, 8 rectangles ~1.5 us). All programs here do.
+- The route record (128 B) and x (1.5 KB bf16) reach the expert workers best as ONE multicast from the router core
+  (it already holds both after finalize); many small multicasts from many producers serialise at ~1.5 us each.
+- Expert workers: 2 per bank on NOC0 (U=2), see Results.
+- The router (~7.5 us on one DM core per chip: local top-10 of 128 + finalize) should run while the shared expert
+  and the other dense MoE weights stream; it then costs nothing on the DRAM timeline.
+
 ## Prefill API (`tt/moe/prefill.py`)
 
 ```python
