@@ -73,6 +73,7 @@ def probe(mesh, rows, repeats):
     z[:, VOCAB:] = 999
     z[:, 19] = z[:, 2 * LOCAL + 7] = 6.5
     if rows == 16:
+        z[1, 19] = z[1, 2 * LOCAL + 7] = 12.0
         z[3, :VOCAB] = 0
         z[15] = z[0]
         pos[0, 15] = pos[0, 0]
@@ -114,6 +115,50 @@ def probe(mesh, rows, repeats):
         actual = read(tokens)
         current = read(positions)
         print(f"{rows=} {step=} {advance=} sample={actual[0,:rows].tolist()}", flush=True)
+        if not torch.equal(actual, expected):
+            print(
+                "expected",
+                expected[0, :rows].tolist(),
+                "positions",
+                current,
+                "params",
+                read(sampler.params)[0, :8],
+                flush=True,
+            )
+            if sampler.mode == "full":
+                idx = int((actual != expected).nonzero()[0, 1])
+                cpu = z[idx, :VOCAB].double() + params.temperature[idx] * gumbel(
+                    params.seed[idx], int(pos[0, idx]) + step
+                )
+                packed = (
+                    ttnn.to_torch(sampler.votes, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0))
+                    .reshape(4, 288, rows, 32)[0, :, idx, :2]
+                    .contiguous()
+                    .view(torch.int32)
+                )
+                scores = (packed[:, 0].long() ^ 0x80000000).int().view(torch.float32)
+                best = scores.argsort(descending=True)[:10]
+                print(
+                    "top votes", [(int(j), int(packed[j, 1]), float(scores[j]), float(cpu[packed[j, 1]])) for j in best]
+                )
+                failed = 0
+                for j, (score, token) in enumerate(zip(scores, packed[:, 1])):
+                    offset = (j // 72) * LOCAL + (j % 72) * 704
+                    block = cpu[offset : min((j // 72 + 1) * LOCAL, offset + 704)]
+                    ideal = int(block.argmax()) + offset
+                    if ideal != int(token) or abs(float(score) - float(cpu[ideal])) > 1e-3:
+                        failed += 1
+                        if failed < 9:
+                            print(
+                                "vote mismatch",
+                                j,
+                                ideal,
+                                int(token),
+                                float(score),
+                                float(cpu[ideal]),
+                                float(cpu[token]),
+                            )
+                print("failed votes", failed, flush=True)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         torch.testing.assert_close(current, pos + active.int() * (step + int(advance)), rtol=0, atol=0)
         return actual[0, :rows]
