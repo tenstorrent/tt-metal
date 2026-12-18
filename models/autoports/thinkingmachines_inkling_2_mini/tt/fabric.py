@@ -112,8 +112,12 @@ class Fabric:
         stages = ("INK_TP_EARLY", "INK_TP_LATE")
         if set(stages).issubset(variant) or (set(stages).intersection(variant) and "INK_TP_FANOUT" not in variant):
             raise ValueError("Choose at most one staged release and supply the broadcast cover")
+        if "INK_TP_FORWARD" in variant and set(stages).intersection(variant):
+            raise ValueError("A half-stripe arrival cannot release all direct peer inputs")
         flags = [
-            (k, "1") for k in ("INK_TP_PHASES", "INK_TP_BURST", "INK_TP_ACK", "INK_TP_FANOUT", *stages) if k in variant
+            (k, "1")
+            for k in ("INK_TP_PHASES", "INK_TP_BURST", "INK_TP_ACK", "INK_TP_FANOUT", "INK_TP_FORWARD", *stages)
+            if k in variant
         ]
         copies = self.phases if "INK_TP_PHASES" in variant else 1
         pages = (copies * 4 * PER_LINK * self.valid_rows * 128 + 4095) // 4096

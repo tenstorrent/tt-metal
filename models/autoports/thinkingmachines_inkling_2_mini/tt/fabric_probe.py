@@ -101,6 +101,7 @@ if __name__ == "__main__":
     p.add_argument("--compare", action="store_true")
     p.add_argument("--handoff", action="store_true")
     p.add_argument("--staged", action="store_true")
+    p.add_argument("--forward", action="store_true", help="Relay each priority half before the other half is needed")
     p.add_argument("--local", action="store_true", help="Retain each worker's own partial in the gather buffer")
     args = p.parse_args()
     if args.repeats < 8 or args.repeats % 8:
@@ -126,6 +127,10 @@ if __name__ == "__main__":
                 base = ("INK_TP_PHASES", "INK_TP_BURST")
                 for more in ((), ("INK_TP_ACK", "INK_TP_FANOUT"), ("INK_TP_ACK", "INK_TP_FANOUT", "INK_TP_EARLY")):
                     variants.extend([(*base, *more), (*base, *more, "INK_TP_LOCAL")])
+            if args.forward:
+                base = ("INK_TP_PHASES", "INK_TP_BURST")
+                for more in ((), ("INK_TP_ACK", "INK_TP_FANOUT"), ("INK_TP_ACK", "INK_TP_FANOUT", "INK_TP_LOCAL")):
+                    variants.extend([(*base, *more), (*base, *more, "INK_TP_FORWARD")])
             for flags in variants:
                 probe(mesh, rows, args.phases, args.repeats, args.stress, flags)
     finally:

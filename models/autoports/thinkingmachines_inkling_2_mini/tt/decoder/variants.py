@@ -93,6 +93,7 @@ VARIANTS = (
     "INK_TP_PHASES",
     "INK_TP_BURST",
     "INK_TP_ACK",
+    "INK_TP_FORWARD",
     "INK_TP_LOCAL",
     "INK_TP_CLOCK",
     "INK_CTRL_AHEAD",

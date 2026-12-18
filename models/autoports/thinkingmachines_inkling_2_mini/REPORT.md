@@ -1,4 +1,4 @@
-Current item: overlap MLP controller and router reads with the preceding stage | started 2026-12-18 21:57:27 UTC | next: verify 131K served accuracy and break down the longest attention stages | latest B1 32768 DRAM utilization: 50.32% repeated pages at 2c8aaec2bcf, 50.15% latest scheduled real text at b1cc009daea
+Current item: check long-context adapter agreement and eval readiness | started 2026-12-18 22:00:55 UTC | next: evaluate transfer timings and projection ownership | latest B1 32768 DRAM utilization: 50.32% repeated pages at 2c8aaec2bcf, 50.15% latest scheduled real text at b1cc009daea
 
 # Inkling 2 Mini on QB2
 
@@ -1933,3 +1933,15 @@ The MLP controller consumes 576 tiles on the first 24 cores of each controlled l
 The validation trace at aff50acd3c5 stopped at marker zero during warmup, 0.0194 board h. generic_op_device_operation.cpp:143 requires at least one input and one output tensor. Register the timestamp tensor as an in-place update preserving all earlier records. Retain per-rank monotonicity and signature checks and bitwise last-logit equality. Estimate 0.014 h for the fix and 0.03 h device validation.
 
 f5c32f61989 took 0.012 h to the marker correction. The launcher reset after the generic-op fatal and waited 60 seconds. For the two preload experiments (0.024 h to dual native builds), the final WO block fits only after the first eight WO pages have been consumed, proving all attention key storage reusable. CB15 holds 48 tiles, enough for one full controller read, and all 72 router tiles fit CB48 once QKV retires. Require single-plane routing. Both builds compiled with unchanged launch and arithmetic checks.
+
+At 28fe2e04665 (0.0120 board h), square neighbor routing, paired forwarding and grouped arrival counters passed 30 comparisons. 2048 attention-side mixing at visits 18/23/0/5/47 took 6707/6850/1879/4917/5381 µs, MLP 1154/1148/478/475/669. The 128 controlled front took 531 µs versus 912 replicated, the 128 MLP took 315 against 269 replicated. Preserve a row-dependent selection. caad3ffe173 includes both opt-in controller and router load schedules.
+
+### Earlier forwarding in the decode exchange
+
+At B16 the transport sends two directions in parallel, 73,728 B each. Each direction needs just the other direction's first or second 36,864 bytes to forward. Make the forwarded half arrive first on each edge. Use a dedicated counter for the two priority halves, another for the two ordinary halves and both diagonal copies. The bytes per direction stay at 110,592. Ideal opportunity at 50 GB/s is 0.737 µs of payload time hidden per phase or 70.8 µs for 96 phases, with a larger opportunity at measured rates. At B1 splitting still takes two packets and the floor saving is 4.4 µs total. Estimate .05 h to implement, .02 device h to compare and stress.
+
+The priority-halves implementation and both native builds took 0.018 h including waiting on the commit lock. Add 12 changing-input checks and 128 timing replays per variant, for all supported widths and both phases. Disallow the separate early worker release because the first counter now covers only half of each edge.
+
+### Available evaluation set
+
+All 100 SWE packages and the nine-task Terminal-Bench subset have locally available task descriptions. Review of the four SWE security-related matches found URL field validation, middleware async return type handling, invalidation on an account email change and file upload permission defaults, all ordinary software maintenance. The full Terminal-Bench list includes security tasks outside the permitted scope. Use the named nine-task subset, per the run spec's subset-first policy, and never present its score as a full-suite result.

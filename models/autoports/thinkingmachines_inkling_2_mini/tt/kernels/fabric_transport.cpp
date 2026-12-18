@@ -24,7 +24,14 @@ void kernel_main() {
 #else
     constexpr uint32_t packet = 2048;
 #endif
-    constexpr uint32_t packets = (stride + packet - 1) / packet;
+#ifdef INK_TP_FORWARD
+    constexpr uint32_t half_packets = (stride / 2 + packet - 1) / packet;
+    constexpr uint32_t first_count = 2 * half_packets;
+    constexpr uint32_t last_count = 4 * half_packets;
+#else
+    constexpr uint32_t first_count = 2 * ((stride + packet - 1) / packet);
+    constexpr uint32_t last_count = 2 * ((stride / 2 + packet - 1) / packet);
+#endif
     const uint32_t rank = get_arg_val<uint32_t>(0);
 #ifdef INK_TP_FANOUT
     size_t connection_arg = coordinates + 1 + get_arg_val<uint32_t>(coordinates);
@@ -158,10 +165,25 @@ void kernel_main() {
         };
         // Send our slice to both neighbours in parallel. Forward disjoint
         // halves of the other neighbour's slice, completing the diagonal.
+#ifdef INK_TP_FORWARD
+        // The receiver on edge 1 forwards the top half via its NCRISC
+        // and that on edge 3 the bottom half via its BRISC. Only these
+        // two halves need to arrive before either relay can start.
+#if defined(COMPILE_FOR_BRISC)
+        constexpr uint32_t priority = stride / 2;
+#else
+        constexpr uint32_t priority = 0;
+#endif
+        send(bank + rank * stride + priority, stride / 2, data_addr);
+        // The other halves and both diagonal copies share the final
+        // barrier. A late packet cannot leak into the next phase.
+        send(bank + rank * stride + stride / 2 - priority, stride / 2, diagonal_addr);
+#else
         send(bank + rank * stride, stride, data_addr);
+#endif
 #if defined(COMPILE_FOR_BRISC)
         auto* data = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(data_addr);
-        noc_semaphore_wait_min(data, 2 * packets);
+        noc_semaphore_wait_min(data, first_count);
         noc_semaphore_set(data, 0);
         handshake.wait(2);
         handshake.set(3);
@@ -173,7 +195,7 @@ void kernel_main() {
         ink::attn::broadcast<true>(coordinates, complete, get_semaphore(4));
 #endif
         auto* diagonal = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(diagonal_addr);
-        noc_semaphore_wait_min(diagonal, 2 * ((stride / 2 + packet - 1) / packet));
+        noc_semaphore_wait_min(diagonal, last_count);
         noc_semaphore_set(diagonal, 0);
         handshake.wait(4);
         handshake.set(0);
