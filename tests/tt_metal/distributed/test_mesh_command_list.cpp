@@ -2944,16 +2944,20 @@ TEST_F(CommandListTest, CheckedReplayNonOwningL1ViewUsesViewSizeNotParentSize) {
         ThrowsMessage<std::runtime_error>(HasSubstr("L1 range")));
 
     parent.reset();
-    auto view_sized_replacement = MeshBuffer::create(
-        ReplicatedBufferConfig{.size = view_ring_size * 2},
-        DeviceLocalBufferConfig{
-            .page_size = view_ring_size,
-            .buffer_type = BufferType::L1,
-            .sharding_args = BufferShardingArgs(ring_shard, TensorMemoryLayout::HEIGHT_SHARDED)},
-        mesh_device_.get());
+    const DeviceLocalBufferConfig view_sized_config{
+        .page_size = view_ring_size,
+        .buffer_type = BufferType::L1,
+        .sharding_args = BufferShardingArgs(ring_shard, TensorMemoryLayout::HEIGHT_SHARDED)};
+    // L1 allocates top-down, so the first view-sized buffer takes the freed parent's upper half and the second lands
+    // at base_addr.
+    auto upper_half_filler =
+        MeshBuffer::create(ReplicatedBufferConfig{.size = view_ring_size * 2}, view_sized_config, mesh_device_.get());
+    auto view_sized_replacement =
+        MeshBuffer::create(ReplicatedBufferConfig{.size = view_ring_size * 2}, view_sized_config, mesh_device_.get());
     ASSERT_EQ(view_sized_replacement->address(), base_addr);
     EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
     view_sized_replacement.reset();
+    upper_half_filler.reset();
 
     // Verify a non-owning L1 view of size (dram_alignment + l1_alignment) matches FreeListOpt's dram_alignment
     // reservation fallback against a same-size replacement.

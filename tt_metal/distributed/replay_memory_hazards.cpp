@@ -280,7 +280,8 @@ RecordedCoreUsage make_recorded_core_usage(
         if (semaphore.core_type() != CoreType::WORKER) {
             continue;
         }
-        for (const auto& range : semaphore.core_range_set().ranges()) {
+        const CoreRangeSet semaphore_cores = semaphore.core_range_set();
+        for (const auto& range : semaphore_cores.ranges()) {
             for (const auto& core : range) {
                 usage.logical_cores.push_back(core);
             }
