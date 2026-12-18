@@ -6,6 +6,7 @@ import contextlib
 import math
 import os
 import pathlib
+import threading
 import uuid
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
@@ -795,6 +796,86 @@ def load_tensor(file_name: Union[str, pathlib.Path], *, device: ttnn.MeshDevice 
         raise RuntimeError(f"Unable to load the tensor from {file_name}.  The file is not a file.")
 
     return ttnn._ttnn.tensor.load_tensor_flatbuffer(str(file_name), device)
+
+
+_READ_AHEAD_CHUNK_BYTES = 8 << 20
+
+
+def _read_into_page_cache(file_name: str, stop: threading.Event) -> None:
+    # A failed read only means the caller's own load reads the file itself, so errors are dropped.
+    try:
+        fd = os.open(file_name, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        # Sized to the file so a cache of many small files does not allocate a full chunk for each one.
+        chunk = memoryview(bytearray(min(_READ_AHEAD_CHUNK_BYTES, os.fstat(fd).st_size)))
+        offset = 0
+        while not stop.is_set() and (n := os.preadv(fd, [chunk], offset)) > 0:
+            offset += n
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _read_ahead(file_names, *, depth: int = 8):
+    """Reads files into the page cache ahead of their use, so storage reads overlap the caller's loads.
+
+    Loading many tensor files one by one leaves storage idle while each file uploads, and the upload
+    idle while the next file is read. This keeps up to ``depth`` of the following files reading on
+    ``depth`` threads, so a later ``ttnn.load_tensor`` of a file finds it in memory. Reading whole
+    files in parallel also suits network storage better than one file at a time.
+
+    The data lives in the kernel's page cache rather than in buffers held here, so it costs no
+    memory the kernel cannot reclaim. A file that fails to read or is evicted before use is simply
+    read again by the caller's load.
+
+    Args:
+        file_names (Sequence[str | pathlib.Path]): the files, in the order they will be loaded. The list is
+            taken in full on entry.
+
+    Keyword Args:
+        depth (int, optional): how many files to read ahead of the current one. Defaults to 8.
+
+    Yields:
+        Iterator[pathlib.Path]: each file name in order, once that file has been read.
+
+    Example:
+        >>> with _read_ahead(paths) as files:
+        ...     tensors = [ttnn.load_tensor(path, device=device) for path in files]
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    if depth < 1:
+        raise ValueError(f"read_ahead depth must be at least 1, got {depth}")
+    paths = [pathlib.Path(file_name) for file_name in file_names]
+    pool = ThreadPoolExecutor(max_workers=depth, thread_name_prefix="ttnn_read_ahead")
+    stop = threading.Event()
+    futures = {}
+    submitted = 0
+
+    def submit_until(end):
+        nonlocal submitted
+        while submitted < min(end, len(paths)):
+            futures[submitted] = pool.submit(_read_into_page_cache, str(paths[submitted]), stop)
+            submitted += 1
+
+    def iterate():
+        for i, path in enumerate(paths):
+            submit_until(i + 1 + depth)
+            futures.pop(i).result()
+            yield path
+
+    try:
+        # Start reading on entry so any work the caller does before its first load overlaps too.
+        submit_until(depth)
+        yield iterate()
+    finally:
+        # On an early exit nobody will load the remaining files, so reads in flight stop at their next chunk.
+        stop.set()
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 # dump_tensor writes to disk and returns None; there is no output value to compare.
