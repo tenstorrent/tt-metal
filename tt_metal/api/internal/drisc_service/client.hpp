@@ -206,8 +206,9 @@ public:
     // kernel does not ack the attach in time (the message carries the seat's state, heartbeat and slot words). The ELFs
     // are built with tt-metal, not by the JIT, so TT_METAL_DISABLE_PRECOMPILED_FW=1 does not rebuild them; the first
     // Client in a process logs a warning when it is set. Every seat issues through `issue_path`. The free-tile seat
-    // sets each tile's GDDR6 MC MPFE port to `mpfe_weights` (0..max_mpfe_weight; the effective weight across concurrent
-    // clients is the max). `cluster` must outlive the Client.
+    // sets each tile's GDDR6 MC MPFE port to `mpfe_weights` (0..max_mpfe_weight). With several clients on a seat, the
+    // earliest-attached one that set any weight owns all three; when it leaves, the next one takes over.
+    // `cluster` must outlive the Client.
     Client(
         tt::umd::Cluster& cluster,
         ChipId chip,

@@ -153,6 +153,7 @@ struct alignas(128) Client {
     uint32_t inflight = 0;   // transactions not yet retired
     SlotState state = SLOT_IDLE;
     uint8_t mpfe_weight[abi::MPFE_NUM_PORTS] = {};
+    uint32_t attach_seq = 0;  // attach order, for the seat's MPFE weights
     CarveCursor carve;
 };
 static_assert(sizeof(Client) == 128, "Client must be power-of-two sized for shift indexing");
@@ -161,6 +162,7 @@ static_assert(is_power_of_2(abi::MAX_CLIENTS));
 static_assert(abi::BATCH_MAX_COMMANDS <= 255, "CarveCursor counts list entries in a byte");
 Client clients[abi::MAX_CLIENTS];
 StreamState streams[abi::MAX_CLIENTS];
+uint32_t attaches = 0;
 
 // Batch window pull TRIDs not in use, one bit per TRID.
 uint32_t free_pull_trids = PULL_TRIDS_MASK;
@@ -1704,20 +1706,25 @@ __attribute__((noinline, optimize("Os"))) void mpfe_boot_check() {
     }
 }
 
-// Recompute the effective MPFE weight per managed port as the max across all live (attached or draining) slots, and
-// write only on change.
+// The managed MPFE ports take the weights of the earliest-attached live (attached or draining) client that set any
+// weight, or the default if none did; written only on change.
 __attribute__((noinline, optimize("Os"))) void recompute_mpfe_weights() {
+    static_assert(abi::MPFE_NUM_PORTS == 3);
+    const Client* owner = nullptr;
+    for (uint32_t s = 0; s < abi::MAX_CLIENTS; ++s) {
+        const Client& client = clients[s];
+        if (client.state != SLOT_IDLE &&
+            (client.mpfe_weight[0] | client.mpfe_weight[1] | client.mpfe_weight[2]) != 0 &&
+            (owner == nullptr || static_cast<int32_t>(client.attach_seq - owner->attach_seq) < 0)) {
+            owner = &client;
+        }
+    }
     for (uint32_t idx = 0; idx < abi::MPFE_NUM_PORTS; ++idx) {
         const uint8_t port = mpfe_ports[idx];
         if (port < 1u || port > 3u) {
             continue;
         }
-        uint32_t target = GDDR_MC_MPFE_CFG_ROUNDROBIN_WEIGHT_DEFAULT;
-        for (uint32_t s = 0; s < abi::MAX_CLIENTS; ++s) {
-            if (clients[s].state != SLOT_IDLE && clients[s].mpfe_weight[idx] > target) {
-                target = clients[s].mpfe_weight[idx];
-            }
-        }
+        const uint32_t target = owner != nullptr ? owner->mpfe_weight[idx] : GDDR_MC_MPFE_CFG_ROUNDROBIN_WEIGHT_DEFAULT;
         if (target != mpfe_cur_weight[idx]) {
             mpfe_apply_weight(idx, target);
         }
@@ -1745,6 +1752,7 @@ __attribute__((noinline, optimize("Os"))) bool try_attach(uint32_t s) {
         const uint32_t w = abi::unpack_mpfe_weight(packed_weights, idx);
         client.mpfe_weight[idx] = (w <= abi::MPFE_MAX_WEIGHT) ? static_cast<uint8_t>(w) : 0u;
     }
+    client.attach_seq = ++attaches;
     client.state = SLOT_ATTACHED;
     attached_mask |= 1u << s;
     active_mask |= 1u << s;
