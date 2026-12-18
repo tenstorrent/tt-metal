@@ -78,6 +78,8 @@ class NemoChonkForCausalLM:
         self.vocab_size = vocab_size
         self.cache = None
         self.prefix_slots = 0
+        self.release_kv_gate = None
+        self.page_audit = None
         self.buckets = tuple(b for b in (1, 2, 4, 8) if b < capacity) + (capacity,)
         self.stats = open(os.environ["NEMO_STATS"], "a", buffering=1) if os.getenv("NEMO_STATS") else None
 
@@ -102,6 +104,18 @@ class NemoChonkForCausalLM:
                 store, tail=os.getenv("NEMO_PREFIX_TAIL") == "1", generated=os.getenv("NEMO_PREFIX_GENERATED") == "1"
             )
             vllm_tt_plugin.prefix_hit_clip = self.generator.prefix.clip
+            prompt_only = os.getenv("NEMO_PREFIX_PROMPT_ONLY") == "1"
+            audit_path = os.getenv("NEMO_PREFIX_AUDIT")
+            if prompt_only or audit_path:
+                from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
+
+                from .prompt_kv import PageAudit, install
+
+                if audit_path:
+                    self.page_audit = PageAudit(open(audit_path, "x"))
+                self.release_kv_gate = install(
+                    KVCacheCoordinator, vllm_tt_plugin, prompt_only=prompt_only, audit=self.page_audit
+                )
             print(
                 "Enabled GDP prefix snapshots",
                 self.prefix_slots,
@@ -109,6 +123,8 @@ class NemoChonkForCausalLM:
                 self.generator.prefix.tail,
                 "generated",
                 self.generator.prefix.generated,
+                "prompt-only KV",
+                prompt_only,
                 flush=True,
             )
         return self.cache
@@ -168,6 +184,10 @@ class NemoChonkForCausalLM:
             logits = torch.zeros((batch, 1, self.vocab_size))
         if logits.shape != (batch, 1, self.vocab_size):
             raise ValueError("Expected one row of last-token logits per request")
+        if self.page_audit:
+            for i, valid in enumerate(final):
+                if valid:
+                    self.page_audit.logits(logits[i])
         counts = {}
         if prefix:
             counts = dict(
@@ -266,6 +286,9 @@ class NemoChonkForCausalLM:
         self.generator.release_request(slot)
 
     def release_persistent_capture(self):
+        if self.release_kv_gate:
+            self.release_kv_gate()
+            self.release_kv_gate = None
         if self.prefix_slots:
             import vllm_tt_plugin
 

@@ -35,7 +35,8 @@ def options(argv=None):
     parser.add_argument("--kv-tokens", type=int, help="shared token budget before plugin output reservation")
     parser.add_argument("--chunk", type=int, default=2048)
     ring_option(parser)
-    prefix_features(parser)
+    prefix_features(parser, served=True)
+    parser.add_argument("--audit-prefix-pages", type=Path, help="Write diagnostic KV ownership and final logit hashes")
     service_options(parser)
     parser.add_argument(
         "--prefix-slots", type=int, choices=range(33), default=0, help="Enable vLLM APC and this many GDP snapshots"
@@ -58,7 +59,13 @@ def options(argv=None):
         args.kv_tokens = default_tokens(args.users, args.context)
     if args.kv_tokens < args.context:
         parser.error("KV pool must fit at least one complete sequence")
-    if (args.prefix_tail or args.prefix_generated) and not args.prefix_slots:
+    if args.prefix_prompt_only and args.prefix_generated:
+        parser.error("Generated snapshots require generated KV pages")
+    if args.audit_prefix_pages and not args.dev_mode:
+        parser.error("Page diagnostics require --dev-mode")
+    if (
+        args.prefix_tail or args.prefix_generated or args.prefix_prompt_only or args.audit_prefix_pages
+    ) and not args.prefix_slots:
         parser.error("Select a nonzero --prefix-slots count for prefix features")
     if args.device_penalties and args.standin:
         parser.error("Device penalties require the full model")
@@ -97,6 +104,8 @@ def command(args, directory):
         "NEMO_PACK_PREFILL": str(args.pack_prefill),
         "NEMO_PREFIX_SLOTS": str(args.prefix_slots),
         "NEMO_PREFIX_TAIL": str(int(args.prefix_tail)),
+        "NEMO_PREFIX_PROMPT_ONLY": str(int(args.prefix_prompt_only)),
+        "NEMO_PREFIX_AUDIT": str(args.audit_prefix_pages.resolve()) if args.audit_prefix_pages else "",
         "NEMO_PREFIX_GENERATED": str(int(args.prefix_generated)),
         "NEMO_STATS": str(args.stats.resolve()) if args.stats else "",
         "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT), os.getenv("PYTHONPATH")))),

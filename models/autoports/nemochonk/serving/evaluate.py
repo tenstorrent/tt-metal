@@ -175,7 +175,7 @@ def main():
     p.add_argument(
         "task", choices=["probe", "gpqa10", "gpqa198", "swe-easy", "swe-hard", "swe-short", "swe10", "swe100"]
     )
-    prefix_features(p)
+    prefix_features(p, served=True)
     p.add_argument("--prefix-slots", type=int, choices=range(33), default=0, help="Opt into model-owned GDP snapshots")
     p.add_argument("--swe-images", type=Path, help="Use the qualified SWE image manifest, with digest checks")
     p.add_argument("--swe-python", type=Path, help="Python executable in the dedicated SWE environment")

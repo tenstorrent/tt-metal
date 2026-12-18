@@ -58,7 +58,13 @@ def prefix_boundary(end, final, tail):
     return end // BLOCK * BLOCK
 
 
-def prefix_features(parser):
+def prefix_features(parser, *, served=False):
+    if served:
+        parser.add_argument(
+            "--prefix-prompt-only",
+            action="store_true",
+            help="Keep a full KV page private when any token on it was decoded",
+        )
     parser.add_argument(
         "--prefix-tail", action="store_true", help="Retain an earlier page on aligned prompts of 32K or more"
     )
@@ -69,5 +75,7 @@ def prefix_features(parser):
 
 def feature_flags(args):
     return [
-        flag for flag in ("--prefix-tail", "--prefix-generated") if getattr(args, flag[2:].replace("-", "_"), False)
+        flag
+        for flag in ("--prefix-tail", "--prefix-generated", "--prefix-prompt-only")
+        if getattr(args, flag[2:].replace("-", "_"), False)
     ]

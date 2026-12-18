@@ -202,7 +202,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     settings(p, users=10, context=65536)
     options(p)
-    prefix_features(p)
+    prefix_features(p, served=True)
     p.add_argument("goldens", type=Path, nargs="?", help="Long reference directory with tokens.pt")
     p.add_argument("--compare", type=Path, help="Accepted long.json or its job directory")
     p.add_argument("--replay-only", action="store_true")

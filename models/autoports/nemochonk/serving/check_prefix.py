@@ -112,7 +112,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     settings(parser, users=4, context=4096)
     parser.add_argument("goldens", type=Path)
-    prefix_features(parser)
+    prefix_features(parser, served=True)
     parser.add_argument("--prefix-slots", type=int, default=2)
     parser.add_argument("--count", type=int, default=24)
     parser.add_argument("--length", type=int, default=399)

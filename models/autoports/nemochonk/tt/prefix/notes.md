@@ -230,3 +230,32 @@ The restored prompt-only counts match the measured jobs. Generated
 reuse adds 541 and 605 saves and increases the hit on every subsequent
 turn. The tail flag adds no hit in either recording. Keep both off
 because the small projected wall saving comes with measured drift.
+
+## Prompt KV publication experiment
+
+At 08:36 UTC the estimate was 0.30 agent h plus two isolated HTTP
+checks. In the pinned vLLM, KVCacheManager.allocate_slots publishes
+through request.num_tokens, which includes consumed decode positions.
+BlockHashToBlockMap.get_one_block selects the first physical block
+for a hash when duplicates exist. An earlier request can therefore
+supply decode KV to a later request that restores recurrent state
+from pure prefill. Token prefix equality alone cannot distinguish
+the arithmetic used to produce those blocks.
+
+The opt-in `--prefix-prompt-only` flag requires snapshots. In this
+model's UniProc worker it caps cache publication at the prompt end.
+No scheduler counters, active decode pages, token positions, tests
+or sampling policies change. Unrelated clip owners use the original
+method. This flag excludes `--prefix-generated`. The CPU duplicate
+hash test models a full and a partially generated page becoming
+visible to a third request under the original policy. It verifies
+that the new policy retains the recomputed prompt pages instead.
+
+Run `serving.check_prompt_kv --load-log <SWE job> --cache <weights>`
+twice, first with `--negative-control` to observe prior behavior,
+then without that option to check the gate. The first prompt and tool
+observations are from the selected SWE job. The actions between them
+are this run's exact greedy outputs. Add `--recorded` for the unchanged
+original inputs. Each run audits page IDs and owners, hashes the full
+final logit vector, and compares all greedy IDs with cold controls.
+At 08:40 UTC initial implementation and 36 CPU tests used 0.07 agent h.
