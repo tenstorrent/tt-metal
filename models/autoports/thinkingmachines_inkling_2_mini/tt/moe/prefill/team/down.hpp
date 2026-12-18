@@ -144,8 +144,7 @@ inline void project_pair(
             }
             prior.pop_front(pages);
 #ifdef INK_MOE_PLANES
-            reconfig_data_format<SrcOrder::Reverse>(60, 48);
-            matmul_block_init<true>(60, 48, 0, 2, 1, 8);
+            init_precise<56, 48, 2>();
 #else
             reconfig_data_format<SrcOrder::Reverse>(56, 48);
 #ifdef INK_MOE_ROW_MOP

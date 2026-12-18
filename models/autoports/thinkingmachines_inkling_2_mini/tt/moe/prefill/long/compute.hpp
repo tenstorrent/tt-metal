@@ -38,11 +38,9 @@ inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
     lap<1>();
 #endif
 #ifdef INK_MOE_PLANES
-    reconfig_data_format<SrcOrder::Reverse>(60, 1);
 #ifdef INK_MOE_W13_COLUMNS
-    // Both operands at a given k use the same masked input. Keep
-    // the original plane order for each of the two FP32 accumulators.
-    matmul_block_init<true>(60, 1, 0, 2, 1, 8);
+    // Keep the same plane order in both FP32 projections.
+    init_precise<0, 1, 2>();
     tile_regs_acquire();
     DataflowBuffer weights(1);
     for (uint32_t k = 0; k < 72; k += 8) {
@@ -54,7 +52,7 @@ inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
         }
     }
 #else
-    matmul_block_init<true>(60, 1, 0, 1, 1, 8);
+    init_precise<0, 1>();
     tile_regs_acquire();
     DataflowBuffer weights(1);
     for (uint32_t half = 0; half < 2; ++half) {
@@ -174,7 +172,9 @@ inline void compute([[maybe_unused]] uint32_t blocks) {
 #ifdef INK_MOE_PHASES
     lap<0>();
 #endif
-#ifdef INK_MOE_CACHE
+#ifdef INK_MOE_WEIGHT_MASK
+    clear_masks<32>();
+#elif defined(INK_MOE_CACHE)
     clear_masks<16>();
 #endif
     bool next_pair = true;

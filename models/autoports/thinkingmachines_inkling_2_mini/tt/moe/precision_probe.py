@@ -265,6 +265,14 @@ def main():
         exchanges.update({"FORWARD", "COLUMNSEND"})
         if {"AHEAD", "CACHE"}.intersection(flags) and args.planes != 8:
             ap.error("AHEAD and CACHE require --planes 8")
+        if "WEIGHT_MASK" in flags and (
+            not args.mask_low
+            or args.planes != 8
+            or args.fine_a
+            or any(v.startswith("F") for v in args.parts)
+            or not {"CACHE", "AHEAD"}.issubset(flags)
+        ):
+            ap.error("WEIGHT_MASK requires --planes 8 --mask-low CACHE+AHEAD and ordinary low terms")
         readers = {"TANDEM", "TWIN"}
         if len(flags & readers) > 1:
             ap.error("Select only one of TANDEM and TWIN")
@@ -272,6 +280,7 @@ def main():
             flags
             - exchanges
             - readers
+            - {"WEIGHT_MASK"}
             - {
                 "AHEAD",
                 "CACHE",

@@ -209,6 +209,7 @@ def check(
     route_sum=False,
     expert_sum=0,
     mask_low=False,
+    weight_mask=False,
 ):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
@@ -300,6 +301,7 @@ def check(
                             route_sum=route_sum,
                             expert_sum=expert_sum,
                             mask_low=mask_low,
+                            weight_mask=weight_mask,
                             mask_cache=planes == 8 and "8" in experiment,
                             mask_ahead=planes == 8 and "9" in experiment,
                             paired_gate=planes == 8 and "O" in experiment,
@@ -338,6 +340,7 @@ def check(
                     route_sum=route_sum,
                     expert_sum=expert_sum,
                     mask_low=mask_low,
+                    weight_mask=weight_mask,
                 )
                 tensors = [inputs, *weights, *extra, records, out]
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
@@ -400,6 +403,7 @@ def main():
     ap.add_argument("--fine-a", action="store_true")
     ap.add_argument("--route-sum", action="store_true")
     ap.add_argument("--mask-low", action="store_true")
+    ap.add_argument("--weight-mask", action="store_true")
     ap.add_argument("--expert-sum", type=int, choices=(0, 1, 2, 3), default=0)
     ap.add_argument("--precise-situ", action="store_true")
     ap.add_argument("--precise-norm", action="store_true")
@@ -449,6 +453,7 @@ def main():
                 args.route_sum,
                 args.expert_sum,
                 args.mask_low,
+                args.weight_mask,
             )
     finally:
         ttnn.close_mesh_device(mesh)

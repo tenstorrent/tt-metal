@@ -64,6 +64,7 @@ def program(
     route_sum=False,
     expert_sum=0,
     mask_low=False,
+    weight_mask=False,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -87,6 +88,8 @@ def program(
     modes = {"TMXACD" + x + y for x in ("", "O") for y in ("", "8", "9", "89")}
     if planes == 8 and not (resident and experiment in modes and precise_norm and precise_situ):
         raise ValueError("Eight expert planes require resident TMXACD with corrected SiTU and normalization")
+    if weight_mask and (planes != 8 or fine_a or not mask_low or experiment != "TMXACDO89"):
+        raise ValueError("Weight masks require TMXACDO89, eight planes and ordinary masked BF16 low terms")
     team = "T" in experiment
     router_pair = "E" in experiment
     dual_route = "Y" in experiment
@@ -122,6 +125,8 @@ def program(
         if tuple(weights[0].shape) != (32, 2304, 32) or router_pair:
             raise ValueError("Four router partials require eight planes with one input slab")
         flags.append(("INK_ROUTE_SUM", "1"))
+    if weight_mask:
+        flags.append(("INK_MOE_WEIGHT_MASK", "1"))
     if mask_low:
         if planes != 8:
             raise ValueError("Masking low terms requires eight projection planes")
@@ -292,7 +297,7 @@ def program(
         ],
         cbs=(
             resident_buffers(cores, times, team, transfer, router_pair, dual_route)
-            + ([buffer(cores, 60, ttnn.bfloat16, 16)] if planes == 8 else [])
+            + ([buffer(cores, 60, ttnn.bfloat16, 32 if weight_mask else 16)] if planes == 8 else [])
             + ([buffer(cores, 4, ttnn.float32, 2)] if expert_sum >= 2 else [])
             if resident
             else [
@@ -341,6 +346,7 @@ def launch(
     route_sum=False,
     expert_sum=0,
     mask_low=False,
+    weight_mask=False,
     mask_cache=False,
     mask_ahead=False,
     paired_gate=False,
@@ -375,6 +381,8 @@ def launch(
             options.update(exchange="columns", parallel=True, share=low_x is not None or rows >= 512)
         if fast == 3 and low_x is not None and rows <= 1024:
             options.update(dual=True, spread=True)
+    if weight_mask:
+        mask_cache = mask_ahead = paired_gate = True
     if planes != 8 and (mask_cache or mask_ahead or paired_gate):
         raise ValueError("Mask scheduling options require eight projection planes")
     if planes == 8:
@@ -393,6 +401,7 @@ def launch(
         route_sum=route_sum,
         expert_sum=expert_sum,
         mask_low=mask_low,
+        weight_mask=weight_mask,
         low_x=low_x,
         low_a=low_a,
         precise_situ=precise_situ,

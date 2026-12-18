@@ -97,6 +97,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 23:27 | Mask the BF16 residual term | 0.10 | 0.045 | Narrow and team builds compiled without vector spills. Host checked 5000 ring slots including packed W2 tails. |
 | 23:38 | Reworked partial sum comparison | 0.05 | 0.008 | ef449ab750 matched the full baseline and failed mode 1 at 59.95 gain. |
 | 23:39 | B1 projection snapshots | 0.12 | 0.045 | Offline build succeeded. Added diagnostics to capture post-gate state and each transition of the down sum. |
+| 23:42 | Sparse row writes on masked expert weights | 0.2 | 0.08 | Native narrow and team builds passed without vector spills. Host checked 9000 single-column and paired ring slots. |
 
 ### Device results on 8f3296e606b
 
@@ -602,3 +603,11 @@ INK_MOE_MASK_LOW is available under INK_MOE_PLANES=8. Use --mask-low with the do
 ### Isolating the remaining SUM failure
 
 The replacement for SUM=1 still failed on the first B1 input. Keep all grouped modes disabled outside diagnostics pending verification. Use tt.moe.state_probe to capture each worker's weighted activation, up projection and route tile in the same PACK lifetime as the ordinary activation. For ordered W2 the probe also captures the accumulator and the most recent dot at each of seven transitions. No production program enables these CBs. The largest diagnostic uses an additional 72 KiB per worker and 5.31 MB of writes per rank, at least 10.4 µs of DRAM service.
+
+### Weight-side masks
+
+Use the precision probe with --mask-low and the WEIGHT_MASK diagnostic after CACHE+AHEAD. Prefill uses weight_mask=True with mask_low=True and --weight-mask on the TMXACDO89 comparison. All require eight planes and ordinary low activation terms.
+
+For each K tile, the previous fully masked schedule wrote eight BF16 tiles of input masks regardless of the sparsity pattern. The new schedule clears CB60 once and writes just the nonzero rows of each of eight weight tiles. The eight phases of the dot remain in order and each operand pair contains exactly the same product. The narrow ring has three groups of eight masks. Paired prefill uses two groups of sixteen masks in 64 KiB. Input activations stay resident.
+
+The write bound per full B16 wave drops from 3.54 to 0.44 MB per worker, or 10.24 µs before accounting for instruction issue. The matrix bound is still 81.92 µs. At 2048 tokens, paired W13 and W2 need 21492 masked weight tiles per worker. Their 44.0 MB of writes cost at least 1.02 ms alongside the existing 8.2 ms math floor and about 3 ms in routing and other scheduling. Initial targets are 40–55 ms for 48 B16 layers and 13–17 ms per 2048-row visit.

@@ -120,8 +120,7 @@ inline void store_tiles() {
 template <uint32_t Id, uint32_t Block = 8>
 inline void gate_and_up() {
 #ifdef INK_MOE_PLANES
-    reconfig_data_format<SrcOrder::Reverse>(60, Id);
-    matmul_block_init<true>(60, Id, 0, 1, 1, 8);
+    init_precise<0, Id>();
 #else
     reconfig_data_format<SrcOrder::Reverse>(0, Id);
     matmul_block_init(0, Id);
@@ -278,8 +277,7 @@ inline void compute(uint32_t worker) {
             load_scalar_tile<49>(0);
         }
 #ifdef INK_MOE_PLANES
-        reconfig_data_format<SrcOrder::Reverse>(60, 48);
-        matmul_block_init<true>(60, 48, 0, 1, 1, 8);
+        init_precise<47, 48>();
 #else
         reconfig_data_format<SrcOrder::Reverse>(47, 48);
         matmul_block_init(47, 48);

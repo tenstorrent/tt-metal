@@ -148,6 +148,68 @@ __attribute__((noinline)) void masked_input(const uint32_t* __restrict__ src, ui
 }
 #endif
 
+#ifdef INK_MOE_WEIGHT_MASK
+#if !defined(INK_MOE_CACHE) || !defined(INK_MOE_AHEAD) || defined(INK_MOE_FINE_A)
+#error "Weight masks require cached, pipelined planes and ordinary low terms"
+#endif
+#if defined(INK_MOE_RESIDENT) && !defined(INK_MOE_W13_COLUMNS)
+#error "The two-column ring layout is fixed through W13 and W2"
+#endif
+#ifdef TRISC_PACK
+// CB60 was cleared once. Its nonzero rows always follow the same
+// pattern. Refresh exactly 2 KiB for each 16 KiB of sparse tiles.
+template <unsigned Columns>
+__attribute__((noinline)) void weight_masks(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst) {
+    for (unsigned c = 0; c < Columns; ++c) {
+        for (unsigned base = 0; base < 512; base += 64) {
+#pragma GCC unroll 8
+            for (unsigned k = 0; k < 8; ++k) {
+                const unsigned row = base + 8 * k;
+                auto v = __riscv_vle32_v_u32m2(src + c * 512 + row, 8);
+                __riscv_vse32_v_u32m2(dst + (Columns * k + c) * 512 + row, v, 8);
+            }
+        }
+    }
+}
+#endif
+
+// UNPACK waits for an entire contiguous weight burst before passing
+// its first address. PACK can read the remainder while MATH runs.
+template <uint32_t X, uint32_t W, uint32_t Columns>
+inline void packed_weights(uint32_t x, uint32_t w, uint32_t dst) {
+    DataflowBuffer split(60);
+    constexpr unsigned slab = Columns * (X == 0 ? 8 : 9);
+    const unsigned offset = w % slab;
+    static uint32_t first;
+    if (!offset) {
+        first = DataflowBuffer(W).get_tile_address(w);
+    }
+    split.reserve_back(8 * Columns);
+#ifdef TRISC_PACK
+    weight_masks<Columns>(
+        reinterpret_cast<const uint32_t*>(first + 2048 * offset),
+        reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4));
+#endif
+    split.push_back(8 * Columns);
+    split.wait_front(8 * Columns);
+    for (unsigned k = 0; k < 8; ++k) {
+        matmul_block<true>(X, 60, x, k * Columns, dst, 0, Columns, 1, 1);
+    }
+    split.pop_front(8 * Columns);
+}
+#endif
+
+template <uint32_t X, uint32_t W, uint32_t Columns = 1>
+inline void init_precise() {
+#ifdef INK_MOE_WEIGHT_MASK
+    reconfig_data_format<SrcOrder::Reverse>(X, 60);
+    matmul_block_init<true>(X, 60, 0, Columns, 1, 1);
+#else
+    reconfig_data_format<SrcOrder::Reverse>(60, W);
+    matmul_block_init<true>(60, W, 0, Columns, 1, 8);
+#endif
+}
+
 #ifdef INK_MOE_SUM
 static_assert(INK_MOE_SUM >= 1 && INK_MOE_SUM <= 3);
 
@@ -223,7 +285,7 @@ inline void close_partial(uint32_t x, uint32_t dst) {
                 add_binary_tile(0, 2, dst);
                 if (dst == 0) {
                     keep_sum<4>();
-                    matmul_block_init<true>(60, W, 0, 1, 1, 8);
+                    init_precise<X, W>();
                 } else {
                     restore_sum<4>(0);
                 }
@@ -234,7 +296,7 @@ inline void close_partial(uint32_t x, uint32_t dst) {
             add_binary_tile(1, 3, 1);
             if (x == 35) {
                 keep_sum<4, 2>();
-                matmul_block_init<true>(60, W, 0, 2, 1, 8);
+                init_precise<X, W, 2>();
             } else {
                 restore_sum<4, 2>(2);
                 add_binary_tile_init();
@@ -260,17 +322,24 @@ inline void close_partial(uint32_t x, uint32_t dst) {
 // credits for this tile are visible. CB60 is private to this projection.
 template <uint32_t X, uint32_t W, uint32_t Columns = 1>
 inline void precise_product(uint32_t x, uint32_t w, uint32_t dst) {
-    DataflowBuffer split(60);
 #if defined(INK_MOE_SUM) && INK_MOE_SUM != 3
     if constexpr (X == 47) {
         if (x && x % 9 == 0) {
             keep_sum<49>();
             restore_sum<49>(0);
-            reconfig_data_format<SrcOrder::Reverse>(60, W);
-            matmul_block_init<true>(60, W, 0, 1, 1, 8);
+            init_precise<X, W>();
         }
     }
 #endif
+#ifdef INK_MOE_WEIGHT_MASK
+#ifdef INK_MOE_SUM
+    packed_weights<X, W, Columns>(x, w, partial_dst<X, Columns>(x, dst));
+    close_partial<X, W, Columns>(x, dst);
+#else
+    packed_weights<X, W, Columns>(x, w, dst);
+#endif
+#else
+    DataflowBuffer split(60);
 #ifdef INK_MOE_AHEAD
     // Gate/up inputs are published in multiples of eight tiles.
     // Down inputs are published by nine-tile expert stripe. Relay
@@ -316,6 +385,7 @@ inline void precise_product(uint32_t x, uint32_t w, uint32_t dst) {
 #else
     matmul_block_k<true>(60, W, 0, w, dst, 0, Columns, 1, 8, 8, 0);
     split.pop_front(8);
+#endif
 #endif
 }
 }  // namespace ink::moe
