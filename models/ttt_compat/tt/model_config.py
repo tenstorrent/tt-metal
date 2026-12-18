@@ -208,7 +208,7 @@ def create_galaxy_ff1_out_reduce_scatter_memcfg(hidden_dim: int, mesh_rows: int,
 def should_pad_sampling_logits_to_power_of_2(
     base_model_name: str, padded_vocab_size: int, sampling_splits: int
 ) -> bool:
-    # Enable optional sampling padding for models that regress to single-core TopK. More info at issue #40399
+    # Enable optional sampling padding for models that regress to the H-split TopK path. More info at issue #40399
     if sampling_splits < 1:
         raise ValueError(f"sampling_splits must be >= 1, got {sampling_splits}")
 

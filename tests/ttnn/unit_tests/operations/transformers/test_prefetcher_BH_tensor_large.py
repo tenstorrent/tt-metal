@@ -2614,7 +2614,7 @@ def test_tensor_prefetcher_sparse_matmul_pipes_rejects_ring_without_lookahead(de
 @pytest.mark.parametrize(
     "shape, k, message",
     [
-        # Two tile rows on the single-core factory are written by two cores.
+        # Two tile rows on the H-split factory are written by two cores.
         ((1, 1, 64, 64), 4, "are written by 2 cores"),
         # Wide k on Blackhole takes the large-k composite route, where several ops write the indices.
         ((1, 1, 32, 8192), 128, "large-k route"),
