@@ -50,8 +50,13 @@ stop() {
   if [ -n "${DEVJOB_PID:-}" ] && kill -0 "$DEVJOB_PID" 2>/dev/null; then
     # devjob runs vLLM in its own session (setsid); its process group id is the timeout wrapper's pid.
     VPID=$(pgrep -P "$DEVJOB_PID" -f "timeout --signal=TERM" | head -1)
-    if [ -n "$VPID" ]; then kill -TERM -- -"$VPID" 2>/dev/null; fi
+    # SIGINT to the API server itself (not to the timeout wrapper, whose --kill-after would SIGKILL a slow shutdown
+    # and make devjob reset the card): vLLM shuts the engine down and closes the device cleanly.
+    APIPID=$([ -n "$VPID" ] && pgrep -P "$VPID" | head -1)
+    if [ -n "$APIPID" ]; then kill -INT "$APIPID" 2>/dev/null; fi
     for _ in $(seq 1 60); do kill -0 "$DEVJOB_PID" 2>/dev/null || break; sleep 2; done
+    if kill -0 "$DEVJOB_PID" 2>/dev/null && [ -n "$VPID" ]; then kill -TERM -- -"$VPID" 2>/dev/null; fi
+    for _ in $(seq 1 30); do kill -0 "$DEVJOB_PID" 2>/dev/null || break; sleep 2; done
     if kill -0 "$DEVJOB_PID" 2>/dev/null && [ -n "$VPID" ]; then kill -KILL -- -"$VPID" 2>/dev/null; fi
     for _ in $(seq 1 60); do kill -0 "$DEVJOB_PID" 2>/dev/null || break; sleep 2; done
   fi
