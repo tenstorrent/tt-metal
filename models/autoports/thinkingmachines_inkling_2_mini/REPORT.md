@@ -1,4 +1,4 @@
-Current item: fit high precision decode without splitting the program | started 2026-12-18 23:01:37 UTC | next: check exact route and logit equality through the full graph | latest B1 32768 DRAM utilization: 51.03% repeated pages at e4d7090b4e7 with early release, 50.92% real text at a92f48f87c6
+Current item: compare precision at 32K with prompt reuse and serial teacher forcing | started 2026-12-18 23:03:36 UTC | next: tune the dominant stage on a full corrected trace | latest B1 32768 DRAM utilization: 51.03% repeated pages at e4d7090b4e7 with early release, 50.92% real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -25,7 +25,7 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
-[Device job ledger](DEVICE_RUNS.md) · 299 completed jobs through 2026-12-18 22:56:57 UTC. Total 6.7728 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 304 completed jobs through 2026-12-18 23:02:42 UTC. Total 6.8394 device hours.
 
 <!-- measured-costs -->
 
@@ -2404,3 +2404,17 @@ e4d7090b4e7, .0215 h device. Two-phase release trials with fixed batches and rep
 ### Fused kernel capacity
 
 At 941d323f8f0, .0193 device h. Wide short 553 scored positions mean KL .00007765, p95 .00008551, 100% top-1. Decode at 16 rows failed before launch on program memory capacity, 133824 B required vs 130144 B. Code bytes BRISC 30444, NCRISC 11204, TRISC0/1/2 18448/31060/40568. The FP32 history diagnostic has the smaller six-tile CB13 and about 56 KiB of headroom from the previous live allocation limit. Move 40 KiB to kernel configuration using worker_l1_size 1328 KiB for that path alone. No additional operations or extra traffic. Retired only the two queued duplicates at 479fa263286 and 46ff1fcc95d before launch. The first rerun uses the local four-way sums and new router. Estimate .023 h integration and .07 h device.
+
+### Isolated corrected projection and joint experts
+
+At 62e24eef764 (.00375 h on device), all five four-way partial sum cases passed the unchanged limit of 4 × 10⁻⁶. Local reuse is bit-identical to streamed masks for 1,433,600 values. At visit 0 summation error improved from 7.55 to 1.18 parts per million. Median time saved 149 µs per standalone projection, or 7.16 ms of potential across 48 visits before overlap. The streamed and local tests use the same tile-major and lane-minor order.
+
+| Visit | Standard µs | Expanded µs | Local µs | Error ppm | Gain error ppm | Orthogonal ppm |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 50.574 | 231.714 | 82.845 | 1.178 | -0.308 | 1.137 |
+| 5 | 51.849 | 232.378 | 82.457 | 1.124 | -0.487 | 1.013 |
+| 18 | 50.079 | 232.285 | 83.576 | 0.997 | -0.201 | 0.976 |
+| 23 | 50.139 | 232.885 | 83.693 | 1.012 | -0.273 | 0.975 |
+| 47 | 50.478 | 233.625 | 83.121 | 1.387 | -0.123 | 1.382 |
+
+The ordinary half GEMM limit in a4228656915 remains a failure. ce7f0611bd7 passed the separate masked microtest at 6.1 × 10⁻⁸ relative for eight terms and 1.7 × 10⁻⁷ for 32 terms. Expert trials at f7b2cd68287 (.0193 h) matched all tested routes and partial outputs in the optimized probe vs its control. Reusing masks, pairing gate and up, and overlapping producer work brought 2048 rows from 56.17/56.77 ms to 25.40/25.69 ms at visits 0/5. At visit 0 the same sequence improved 128 rows from 11.95 to 5.53 ms. Estimate about 1.46 s reduction per 2048 rows for the full model relative to uncached precision masks. Validate all 32K teacher-forced scores, exact suffix and resume, using these options with local QKV. Estimated .024 h integration and .07 h device. This is an offline precision control.

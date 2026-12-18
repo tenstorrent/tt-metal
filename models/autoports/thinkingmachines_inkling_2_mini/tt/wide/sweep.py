@@ -17,7 +17,7 @@ from ...reference.weights import Checkpoint
 from ...serving.launch import CHECKPOINT
 from ..decoder.graph import Backbone, Plan, cache_pages
 from ..decoder.planes import split_qkv
-from ..decoder.variants import schedule
+from ..decoder.variants import schedule, worker_l1_bytes
 from ..hybrid_layout import BLOCK, BUFFER_COUNT, GROUPS, WINDOW, check_pages
 from ..moe.planes import configure
 from ..roofline import VISITS, fpu_s, prefill_macs
@@ -45,7 +45,11 @@ def check(mesh, args, record=None):
         paired="INK_LOW_REL" in args.variant,
     )
     configure(net, Checkpoint(CHECKPOINT), args.route_planes)
-    split_qkv(net, Checkpoint(CHECKPOINT), args.qkv_planes)
+    split_qkv(net, Checkpoint(CHECKPOINT), args.qkv_planes, full_depth=args.full_depth)
+    if args.dense_planes > 1:
+        from ..controller.planes import configure as configure_dense
+
+        configure_dense(net, Checkpoint(CHECKPOINT), args.dense_planes)
     pages = (args.context + BLOCK - 1) // BLOCK
     # In each sliding group, recycle only past the first query's local
     # window. The five rings and absolute global pages have disjoint IDs.
@@ -148,15 +152,20 @@ def main(record=None):
     )
     parser.add_argument("--qkv-planes", type=int, choices=(1, 2, 4, 8), default=1)
     parser.add_argument("--route-planes", type=int, choices=(1, 2, 4, 8), default=1)
+    parser.add_argument("--dense-planes", type=int, choices=(1, 2, 4, 8), default=1)
+    parser.add_argument("--full-depth", action="store_true", help="Apply the QKV planes to all physical layers")
     parser.add_argument("--context", type=int, default=65536)
-    parser.add_argument("--corpus", choices=("long", "long131k"), default="long")
+    parser.add_argument("--corpus", choices=("long", "long131k", "long512k"), default="long")
     parser.add_argument("--variant", nargs="+", required=True)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
-        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=512 << 20
+        mesh_shape=ttnn.MeshShape(1, 4),
+        l1_small_size=24576,
+        worker_l1_size=worker_l1_bytes(args.variant),
+        trace_region_size=512 << 20,
     )
     try:
         check(mesh, args, record)
