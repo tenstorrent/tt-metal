@@ -6,14 +6,16 @@
 // K tiles b KB .. b KB + KB - 1, rows row-major inside the block: compute.cpp's A_RES layout). tt-metal multicasts it
 // from sender cores; here every worker reads it directly, so no core waits on another's credit.
 // MODE 0 (an L1 WIDTH_SHARDED activation on S shard cores, shard s = K tiles s SW .. s SW + SW - 1, [MR][SW] tiles
-//   row-major): every (block, row) is read straight out of the owners' L1 (a run per shard it crosses). Worker i starts
-//   at block i NB / R and wraps, so the R workers start on different owners; up to WIN blocks in flight, a transaction id
+//   row-major): every (block, row) is read straight out of the owners' L1 (a run per shard it crosses). Every worker
+//   reads in K order from block 0 (GCB4: the prefix compute needs first; GCB3 started worker i at block i NB / R); up to
+//   WIN blocks in flight, a transaction id
 //   per block; blocks are pushed to compute in K order as the prefix lands (compute and the weight go in K order).
 // MODE 1 (an interleaved activation, DRAM or L1): two phases. Phase 1: worker i reads its own blocks (b % R == i), tile
 //   by tile through the bank-id addresses built for this kernel's NoC (DRAM: the door rule's NoC1 door; AMM_RD1 splits
 //   them to 1 KiB under the fabric bit), into the same offsets every worker's in0 DFB uses (the DFB sits at one address
 //   on all of them); after its read barrier it sets its bit (1 << (i % 32)) in semaphore i / 32 of every other worker
-//   (an atomic increment). Phase 2: for owners w = i + 1, i + 2, ... it waits for w's bit, then reads w's blocks out of
+//   (an atomic increment). Phase 2: for owners w = 0, 1, ... (not i; K order,
+//   GCB4) it waits for w's bit, then reads w's blocks out of
 //   w's L1, one transaction id per owner; blocks are pushed in K order as the prefix lands. The next program on these
 //   cores starts only after all of them finish (dispatch waits for the workers), so the blocks stay put while read.
 // STREAM (ct arg 11, GCB4: the resident M x K does not fit L1 next to the program's other CBs, large-M prefill): the in0
@@ -117,7 +119,11 @@ void kernel_main() {
 
     if constexpr (MODE == 0) {
         constexpr uint32_t WIN = IN0_WIN < NB ? IN0_WIN : NB;
-        const uint32_t start = (me * NB) / R;
+        // GCB4 (Galaxy 292361: tp_mcast_pcn2 1.010 x tt): every worker reads in K order from block 0, so compute's
+        // K-order prefix (block 0 first, as the weight entries arrive) lands first; the old start at block i NB / R
+        // spread the owners but left worker 1's block 0 for last
+        const uint32_t start = 0;
+        (void)me;
         // block b's rows, each split at the shard boundaries it crosses (a contiguous run inside one shard)
         auto issue = [&](uint32_t j) {
             const uint32_t b = (start + j) % NB;
@@ -182,11 +188,13 @@ void kernel_main() {
                 mine.up(Noc{}, get_arg_val<uint32_t>(3 + 2 * w), get_arg_val<uint32_t>(4 + 2 * w), 1u << (me % 32));
             }
         }
-        // phase 2: the other workers' blocks out of their L1, owners in rotated order
+        // phase 2: the other workers' blocks out of their L1, owners in K order (owner w holds blocks w, w + R, ...: owner
+        // order 0, 1, .. is the K-order prefix compute needs first; GCB4, Galaxy 292361 wk_mcast_r2 1.116 x tt with the
+        // rotated order me + 1, me + 2, .., which left block 0 for last on worker 1)
         constexpr uint32_t NO = R - 1;
         constexpr uint32_t WIN = IN0_WIN < (NO > 0 ? NO : 1) ? IN0_WIN : (NO > 0 ? NO : 1);
         auto issue = [&](uint32_t j) {
-            const uint32_t w = (me + 1 + j) % R;
+            const uint32_t w = j < me ? j : j + 1;
             Semaphore<> theirs(SEM0 + w / 32);
             while ((theirs.value() & (1u << (w % 32))) == 0) {
                 invalidate_l1_cache();
@@ -202,7 +210,7 @@ void kernel_main() {
         }
         for (uint32_t j = 0; j < NO; ++j) {
             noc_async_read_barrier_with_trid((j % WIN) + 1);
-            for (uint32_t b = (me + 1 + j) % R; b < NB; b += R) {
+            for (uint32_t b = (j < me ? j : j + 1); b < NB; b += R) {
                 landed[b] = true;
             }
             if (j + WIN < NO) {
