@@ -6,8 +6,11 @@
 
 from __future__ import annotations
 
+import os
 import warnings
 from functools import partial
+
+import ml_dtypes
 
 from .hf_format import _build_hf_spec, load_from_safetensors, patch_hf_config
 
@@ -19,8 +22,12 @@ warnings.warn(
 )
 
 
-def export_hf_model(model, config, out_dir, hf_source_dir=None) -> str:
-    """Deprecated wrapper — call ``ttml.formats.hf.export`` directly."""
+def export_hf_model(model, config, out_dir, hf_source_dir=None, *, dtype=ml_dtypes.bfloat16) -> str:
+    """Deprecated wrapper — call ``ttml.formats.hf.export`` directly.
+
+    Defaults to ``dtype=ml_dtypes.bfloat16`` and ignores a non-existent *hf_source_dir* to preserve the legacy
+    ``export_hf_model`` contract.
+    """
     from ttml.formats import hf
 
     warnings.warn(
@@ -28,7 +35,8 @@ def export_hf_model(model, config, out_dir, hf_source_dir=None) -> str:
         DeprecationWarning,
         stacklevel=2,
     )
-    return str(hf.export(model, out_dir, hf_source_dir=hf_source_dir, spec=partial(_build_hf_spec, config)))
+    source_dir = hf_source_dir if (hf_source_dir is not None and os.path.isdir(hf_source_dir)) else None
+    return str(hf.export(model, out_dir, hf_source_dir=source_dir, dtype=dtype, spec=partial(_build_hf_spec, config)))
 
 
 __all__ = [

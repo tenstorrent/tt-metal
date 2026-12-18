@@ -79,6 +79,11 @@ def _resolve_moe_layout(
 
     ep_axis = resolve_moe_ep_axis(config) or getattr(config, "moe_axis_name", None) or "tp"
     mesh = _ttml.maybe_mesh()
+    if mesh is None and (getattr(config, "use_tp", False) or getattr(config, "moe_axis_name", None)):
+        raise ValueError(
+            f"cannot infer EP size for sparse_ep DeepSeek (use_tp={config.use_tp}, "
+            f"moe_axis_name={config.moe_axis_name!r}) without parameter_names or an open device mesh"
+        )
     ep_size = mesh.axis_size(ep_axis) if (mesh is not None and mesh.has_axis(ep_axis)) else 1
     if n_experts % ep_size != 0:
         raise ValueError(f"DeepSeekConfig.n_routed_experts ({n_experts}) must be divisible by EP axis size ({ep_size})")
@@ -143,6 +148,15 @@ def patch_hf_config(config: DeepSeekConfig, hf_config: dict[str, Any]) -> None:
         hf_config["rms_norm_eps"] = config.rms_norm_eps
     if hf_config.get("norm_topk_prob", True) is not True:
         hf_config["norm_topk_prob"] = True
+    if "hidden_act" in hf_config and hf_config["hidden_act"] != "silu":
+        hf_config["hidden_act"] = "silu"
+    for stale_key, expected_val in (
+        ("scoring_func", "sigmoid"),
+        ("moe_layer_freq", 1),
+        ("topk_method", "noaux_tc"),
+    ):
+        if stale_key in hf_config and hf_config[stale_key] != expected_val:
+            hf_config[stale_key] = expected_val
     sync_rope_config(config, hf_config, clear_scaling=True)
 
 
@@ -233,6 +247,8 @@ def _build_hf_spec(
                     f"{p}/ffn/_expert_bias", f"{hf}.mlp.gate.e_score_correction_bias", (config.n_routed_experts,)
                 )
             )
+            # Note: with n_shared_experts == 0, transformers' DeepseekV3MoE still creates 0-element shared_experts
+            # weights, so omitting them logs harmless 0-element MISSING keys on from_pretrained reload.
             if config.n_shared_experts > 0:
                 shared_inter = config.n_shared_experts * config.moe_inter_dim
                 rules.append(
@@ -334,8 +350,9 @@ def load_from_safetensors(
 ) -> LoadResult:
     """Load HuggingFace ``DeepseekV3ForCausalLM`` safetensors into a Python DeepSeek model, via ``ttml.formats.hf.load``.
 
-    Assumes the checkpoint uses interleaved RoPE (``rope_interleave=True``), unscaled RoPE, and normalized top-k
-    sigmoid routing (``norm_topk_prob=True``), matching TTML DeepSeek and official DeepSeek-V3 checkpoints.
+    Requires interleaved RoPE (``rope_interleave=True``), unscaled RoPE (official DeepSeek-V3 ships YaRN scaling with
+    factor 40, which TTML DeepSeek does not implement yet), and normalized top-k sigmoid routing
+    (``norm_topk_prob=True``). Use :meth:`DeepSeekConfig.from_hf` to validate a checkpoint's ``config.json``.
 
     Collective under ``tt-run`` unless *ranks* scopes the call (e.g. ``ranks=[0]`` when only rank 0 owns the model).
     """

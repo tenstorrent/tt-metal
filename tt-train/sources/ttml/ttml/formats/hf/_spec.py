@@ -486,8 +486,12 @@ def resolve_tied_name(
     candidates: Sequence[str] = ("fc/weight", "tok_emb/weight"),
 ) -> str:
     """Return the first ``f"{root}/{suffix}"`` present in *names*, defaulting to ``candidates[0]``."""
-    if not isinstance(root, str) or not root.strip("/") or root.endswith("/"):
+    if not isinstance(root, str):
+        raise TypeError(f"root must be str, got {type(root).__name__}")
+    if not root.strip("/") or root.endswith("/"):
         raise ValueError("root must be a non-empty string without a trailing '/'")
+    if isinstance(candidates, _NON_SEQ_ITERABLES) or not isinstance(candidates, Sequence):
+        raise TypeError(f"candidates must be a sequence of candidate suffixes, got {type(candidates).__name__}")
     validated = validate_str_collection(candidates, source="candidates", item_desc="candidate suffixes")
     if not validated:
         raise ValueError("candidates must be non-empty")
@@ -514,7 +518,9 @@ def check_parameter_coverage(
     Unknown rule targets (including mapped ``role == 'buffer'`` entries) are checked separately against the full
     parameter + buffer alias table by :func:`~ttml.formats.hf.load`.
     """
-    if not isinstance(model_name, str) or not model_name.strip():
+    if not isinstance(model_name, str):
+        raise TypeError(f"model_name must be str, got {type(model_name).__name__}")
+    if not model_name.strip():
         raise ValueError(f"model_name must be a non-empty str, got {model_name!r}")
     names = set(validate_str_collection(parameter_names, source="parameter_names"))
     validated_rules = validate_rules(rules, source="rules")

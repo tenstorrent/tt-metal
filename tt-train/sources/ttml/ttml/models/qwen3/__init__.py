@@ -15,7 +15,7 @@ Implements the Qwen3 architecture:
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
 
@@ -69,9 +69,25 @@ def create_qwen3_config_from_hf(
     runner_type: RunnerType = RunnerType.Default,
 ) -> Qwen3Config:
     """Create a Qwen3Config from a HuggingFace config object."""
-    rope_params = getattr(hf_config, "rope_parameters", None) or getattr(hf_config, "rope_scaling", None) or {}
-    raw_rope_type = rope_params.get("rope_type") if isinstance(rope_params, dict) else None
-    if raw_rope_type is None and isinstance(rope_params, dict):
+    if (hidden_act := getattr(hf_config, "hidden_act", "silu")) != "silu":
+        raise ValueError(f"hidden_act {hidden_act!r} is not supported, only 'silu'")
+    raw_layer_types = getattr(hf_config, "layer_types", None)
+    if getattr(hf_config, "use_sliding_window", False) or (
+        isinstance(raw_layer_types, Iterable)
+        and not isinstance(raw_layer_types, (str, bytes))
+        and "sliding_attention" in raw_layer_types
+    ):
+        raise ValueError("sliding-window attention is not supported by TTML Qwen3")
+
+    raw_rope_scaling = getattr(hf_config, "rope_scaling", None)
+    raw_rope_params = getattr(hf_config, "rope_parameters", None)
+    for field_name, val in (("rope_scaling", raw_rope_scaling), ("rope_parameters", raw_rope_params)):
+        if val is not None and not isinstance(val, Mapping):
+            raise TypeError(f"{field_name} must be a mapping or None, got {type(val).__name__}")
+    # transformers v5 prefers a dict rope_scaling over rope_parameters when both are present.
+    rope_params: Mapping = raw_rope_scaling if raw_rope_scaling is not None else (raw_rope_params or {})
+    raw_rope_type = rope_params.get("rope_type")
+    if raw_rope_type is None:
         raw_rope_type = rope_params.get("type")
     rope_type = "default" if raw_rope_type is None else raw_rope_type
     if rope_type == "llama3":
@@ -109,10 +125,15 @@ def create_qwen3_config_from_hf(
         rope_scaling = Qwen3RopeScalingConfig()
     else:
         raise ValueError(f"rope type {rope_type!r} is not supported, only 'llama3' and 'default'")
-    raw_theta = rope_params.get("rope_theta") if isinstance(rope_params, dict) else None
+    raw_theta = rope_params.get("rope_theta")
+    if raw_theta is None and raw_rope_params is not None:
+        raw_theta = raw_rope_params.get("rope_theta")
     if raw_theta is None:
         raw_theta = getattr(hf_config, "rope_theta", None)
     rope_theta = 1000000.0 if raw_theta is None else raw_theta
+
+    raw_head_dim = getattr(hf_config, "head_dim", None)
+    head_dim = hf_config.hidden_size // hf_config.num_attention_heads if raw_head_dim is None else raw_head_dim
 
     return Qwen3Config(
         vocab_size=hf_config.vocab_size,
@@ -121,11 +142,7 @@ def create_qwen3_config_from_hf(
         num_hidden_layers=hf_config.num_hidden_layers,
         num_attention_heads=hf_config.num_attention_heads,
         num_key_value_heads=hf_config.num_key_value_heads,
-        head_dim=getattr(
-            hf_config,
-            "head_dim",
-            hf_config.hidden_size // hf_config.num_attention_heads,
-        ),
+        head_dim=head_dim,
         max_position_embeddings=max_sequence_length,
         rms_norm_eps=hf_config.rms_norm_eps,
         attention_bias=bool(getattr(hf_config, "attention_bias", False)),

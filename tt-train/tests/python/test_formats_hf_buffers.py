@@ -59,7 +59,7 @@ def test_check_parameter_coverage_and_resolve_tied_name_validation(expect_error)
     # Input validation guards
     with expect_error(ValueError, "model_name must be a non-empty str"):
         check_parameter_coverage({"M/w"}, (rule,), model_name="")
-    with expect_error(ValueError, "model_name must be a non-empty str"):
+    with expect_error(TypeError, "model_name must be str"):
         check_parameter_coverage({"M/w"}, (rule,), model_name=123)  # type: ignore[arg-type]
     with expect_error(TypeError, "parameter_names must be an iterable"):
         check_parameter_coverage("M/w", (rule,), model_name="TestModel")
@@ -72,10 +72,14 @@ def test_check_parameter_coverage_and_resolve_tied_name_validation(expect_error)
     with expect_error(ValueError, "must contain at least one WeightRule"):
         check_parameter_coverage(set(), (), model_name="TestModel")
 
+    with expect_error(TypeError, "root must be str"):
+        resolve_tied_name(123, None)  # type: ignore[arg-type]
     with expect_error(ValueError, "root must be a non-empty string"):
         resolve_tied_name("", None)
     with expect_error(ValueError, "root must be a non-empty string"):
         resolve_tied_name("M/", None)
+    with expect_error(TypeError, "candidates must be a sequence"):
+        resolve_tied_name("M", None, candidates={"fc/weight", "tok_emb/weight"})  # type: ignore[arg-type]
     with expect_error(ValueError, "candidates must be non-empty"):
         resolve_tied_name("M", None, candidates=())
     with expect_error(ValueError, "must not start or end with '/'"):
@@ -497,6 +501,27 @@ def test_hf_load_export_and_offline_export_mapped_buffers_device_free(tmp_path, 
             dcp_dir, HfSpec(rules=param_only_spec.rules, check_export=_refuse_offline), refused_off
         )
     assert not refused_off.exists()
+
+    # check_export refuses live hf.export before reading canonical_parameters or creating out_dir.
+    live_canon_calls = 0
+
+    def _fail_if_read(*_a, **_kw):
+        nonlocal live_canon_calls
+        live_canon_calls += 1
+        raise AssertionError("canonical_parameters must not run when check_export fails")
+
+    monkeypatch.setattr(
+        dcp, "inspect_model", lambda _m, roles=("param",): {"M/w": make_fake_tensor_info("M/w", (1, 1, 4, 2))}
+    )
+    monkeypatch.setattr(dcp, "canonical_parameters", _fail_if_read)
+    refused_live = tmp_path / "live_refused"
+    with expect_error(ValueError, "offline export refused"):
+        hf.export(
+            object(),
+            refused_live,
+            spec=HfSpec(rules=param_only_spec.rules, check_export=_refuse_offline),
+        )
+    assert not refused_live.exists() and live_canon_calls == 0
 
     # Non-float mapped buffer in checkpoint fails before creating out_dir.
     entries["model/M/buf"] = make_fake_dcp_entry(

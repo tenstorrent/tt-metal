@@ -13,9 +13,12 @@ Implements the DeepSeek-V3 architecture:
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import json
+import os
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Optional
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 if TYPE_CHECKING:
     from ttml.formats.hf import HfSpec
@@ -81,6 +84,109 @@ class DeepSeekConfig:
     # directly; ``moe_axis_name`` is only for MoE-only EP experiments
     # when this flag is False.
     use_tp: bool = False
+
+    @classmethod
+    def from_hf(
+        cls,
+        hf_config: str | os.PathLike[str] | Mapping[str, Any] | Any,
+        max_seq_len: int | None = None,
+        **overrides,
+    ) -> DeepSeekConfig:
+        """Build a :class:`DeepSeekConfig` from a HuggingFace DeepSeek-V3 checkpoint directory, ``config.json``,
+        mapping, or ``PreTrainedConfig``, refusing architecture options TTML DeepSeek does not implement."""
+        if isinstance(hf_config, (str, os.PathLike)):
+            path = Path(hf_config)
+            cfg_path = path / "config.json" if path.is_dir() else path
+            raw_cfg: Mapping[str, Any] = json.loads(cfg_path.read_text(encoding="utf-8"))
+        elif isinstance(hf_config, Mapping):
+            raw_cfg = hf_config
+        elif hasattr(hf_config, "to_dict") and callable(hf_config.to_dict):
+            raw_cfg = hf_config.to_dict()
+        else:
+            raise TypeError(f"hf_config must be a path, mapping, or PreTrainedConfig, got {type(hf_config).__name__}")
+        if not isinstance(raw_cfg, Mapping):
+            raise ValueError(f"config.json must contain a JSON object, got {type(raw_cfg).__name__}")
+
+        model_type = raw_cfg.get("model_type", "deepseek_v3")
+        if model_type != "deepseek_v3":
+            raise ValueError(f"model_type {model_type!r} is not a DeepSeek-V3 checkpoint")
+        if (quantization := raw_cfg.get("quantization_config")) is not None:
+            method = quantization.get("quant_method", "unknown") if isinstance(quantization, Mapping) else "unknown"
+            raise ValueError(f"quantized checkpoints ({method}) are not supported")
+        if not raw_cfg.get("rope_interleave", True):
+            raise ValueError("TTML DeepSeek requires rope_interleave=True and does not permute half-split RoPE weights")
+        if raw_cfg.get("attention_bias", False):
+            raise ValueError("attention_bias=true is not supported by TTML DeepSeek")
+        if (hidden_act := raw_cfg.get("hidden_act", "silu")) != "silu":
+            raise ValueError(f"hidden_act {hidden_act!r} is not supported, only 'silu'")
+        if (scoring_func := raw_cfg.get("scoring_func", "sigmoid")) != "sigmoid":
+            raise ValueError(f"scoring_func {scoring_func!r} is not supported, only 'sigmoid'")
+        if (topk_method := raw_cfg.get("topk_method", "noaux_tc")) != "noaux_tc":
+            raise ValueError(f"topk_method {topk_method!r} is not supported, only 'noaux_tc'")
+        if (moe_layer_freq := raw_cfg.get("moe_layer_freq", 1)) != 1:
+            raise ValueError(f"moe_layer_freq={moe_layer_freq!r} is not supported, only 1")
+        if raw_cfg.get("norm_topk_prob", True) is False:
+            raise ValueError("norm_topk_prob=false is not supported by TTML DeepSeek")
+        if raw_cfg.get("tie_word_embeddings", False):
+            raise ValueError("tie_word_embeddings=true is not supported by TTML DeepSeek")
+
+        n_heads = raw_cfg["num_attention_heads"]
+        if (n_kv_heads := raw_cfg.get("num_key_value_heads", n_heads)) != n_heads:
+            raise ValueError(f"num_key_value_heads ({n_kv_heads}) must equal num_attention_heads ({n_heads}) for MLA")
+
+        raw_rope_scaling = raw_cfg.get("rope_scaling")
+        raw_rope_params = raw_cfg.get("rope_parameters")
+        for field_name, val in (("rope_scaling", raw_rope_scaling), ("rope_parameters", raw_rope_params)):
+            if val is not None and not isinstance(val, Mapping):
+                raise TypeError(f"{field_name} must be a mapping or None, got {type(val).__name__}")
+        # transformers v5 prefers dict rope_scaling over rope_parameters.
+        rope_dict: Mapping[str, Any] = raw_rope_scaling if raw_rope_scaling is not None else (raw_rope_params or {})
+        raw_rope_type = rope_dict.get("rope_type")
+        if raw_rope_type is None:
+            raw_rope_type = rope_dict.get("type")
+        if raw_rope_type not in (None, "default"):
+            raise ValueError(
+                f"rope scaling {raw_rope_type!r} is not supported by TTML DeepSeek (only unscaled 'default' RoPE)"
+            )
+        if (
+            raw_rope_scaling is not None
+            and raw_rope_type is None
+            and any(k not in ("rope_theta",) for k in raw_rope_scaling)
+        ):
+            raise ValueError(f"unrecognized rope_scaling {dict(raw_rope_scaling)!r} is not supported by TTML DeepSeek")
+
+        raw_theta = rope_dict.get("rope_theta")
+        if raw_theta is None and raw_rope_params is not None:
+            raw_theta = raw_rope_params.get("rope_theta")
+        if raw_theta is None:
+            raw_theta = raw_cfg.get("rope_theta", 10000.0)
+
+        raw_q_lora = raw_cfg.get("q_lora_rank")
+        architecture: dict[str, Any] = dict(
+            vocab_size=raw_cfg["vocab_size"],
+            dim=raw_cfg["hidden_size"],
+            inter_dim=raw_cfg["intermediate_size"],
+            moe_inter_dim=raw_cfg["moe_intermediate_size"],
+            n_layers=raw_cfg["num_hidden_layers"],
+            n_dense_layers=raw_cfg.get("first_k_dense_replace", 0),
+            n_heads=n_heads,
+            n_routed_experts=raw_cfg.get("n_routed_experts", 256),
+            n_shared_experts=raw_cfg.get("n_shared_experts") or 0,
+            n_activated_experts=raw_cfg.get("num_experts_per_tok", 8),
+            n_expert_groups=raw_cfg.get("n_group", 8),
+            n_limited_groups=raw_cfg.get("topk_group", 4),
+            score_func="sigmoid",
+            route_scale=float(raw_cfg.get("routed_scaling_factor", 2.5)),
+            q_lora_rank=0 if raw_q_lora is None else raw_q_lora,
+            kv_lora_rank=raw_cfg["kv_lora_rank"],
+            qk_nope_head_dim=raw_cfg["qk_nope_head_dim"],
+            qk_rope_head_dim=raw_cfg["qk_rope_head_dim"],
+            v_head_dim=raw_cfg["v_head_dim"],
+            max_seq_len=raw_cfg.get("max_position_embeddings", 4096) if max_seq_len is None else max_seq_len,
+            rope_theta=float(raw_theta),
+            rms_norm_eps=float(raw_cfg.get("rms_norm_eps", 1e-6)),
+        )
+        return cls(**{**architecture, **overrides})
 
 
 class DeepSeek(AbstractModuleBase):
