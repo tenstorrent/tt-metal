@@ -63,10 +63,13 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     capacity = min(10 * rows, (10 * rows + (m - 1) * 512) // m)
     size = (capacity + 1) * 32 * ((m + 17) // 16)
     large = full is not None and rows > 2048
+    subpanels = large and full.subpanels
     if large:
         # Each record holds an expert ID, a count and up to 32 row IDs.
         # Only the transfer size, not each record, needs NoC alignment.
         size = ((capacity + 1) * 68 + 31) // 32 * 32
+    if subpanels:
+        size += 128  # 64 halfword readiness marks following the last group
     page = m * 64
     lead = Pipeline.ahead
     if Pipeline.latent_push:
@@ -84,7 +87,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     cbs = [
         raw(grid, 20, size),
         raw(plan, 22, 128 * rows + 2048),
-        raw(workers, 24, (16 if Pipeline.assemble_up else 8) * 16),
+        raw(workers, 24, (16 if Pipeline.assemble_up or subpanels else 8) * 16),
     ]
     if full:
         if not large:

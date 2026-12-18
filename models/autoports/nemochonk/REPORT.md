@@ -1,4 +1,4 @@
-Current item: Enable long-table bitmap and recheck pilot carry | Started 2026-12-18T15:51:09Z | Next: Isolate 4096-token MoE handoff latency | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
+Current item: Measure 64-row weighted and fabric releases on 4096-row prompts | Started 2026-12-18T15:51:59Z | Next: Diagnose paired GDP modes and expert timings | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1371,3 +1371,5 @@ Shared projection preread estimate 0.13 h. 1797608368 L5 shared W2 took 1836 µs
 15:49 UTC. 1797608762 c3083cee13 standard bitmap passed C1048575 429.150 vs dual filter 478.516 µs. Padded bitmap in 1797608784 c3083cee13 at 1048576 matched all 22400 IDs from 1797604561. Forward 10.6430 ms (59.384%), sampled 10.6865 ms (59.142%), saving 338.2 µs vs 350 µs projected. At 811008 on natural scores, earlier L30 bitmap 345.176 µs vs 398.567 µs for digits.
 
 GDP ordered shadow implementation actual 0.06 h to host guard, checks estimate 0.13 h plus integrated tests. Matched 292,552,704 copied values across 31 mixed layers in host test. Keep unchanged decode layout and copy only the rounded neighboring stripes needed for homogeneous 4-column workers. Device check includes all 31 shadows and alignment control with prompt mode 27. Opt-in only.
+
+15:52 UTC. Long-table bitmap default at c3a55ec77c7, 0.05 h including ledger refresh. Pilot carry at 811008 in 1797608900 kept all eight layers exact and reduced attention from 35.32 to 29.34 µs/token. Pending boundary checks. The 4096-row MoE release experiment is estimated at 0.14 h. In 1797607945 L5 the last 128-row panel took 74 µs to sum and another 134 µs through receive. A 64-row release could hide half of both (~104 µs/layer, up to 23 ms/32K). Expected net ~40 µs if extra credit traffic costs ~2 µs per additional release. Retain 128-row receive retirement and isolate the 64-row credits from the shared and fabric barriers.

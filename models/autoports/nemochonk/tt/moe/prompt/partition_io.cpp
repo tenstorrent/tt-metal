@@ -71,7 +71,7 @@ void kernel_main() {
     constexpr auto a = TensorAccessorArgs<5>();
     const auto latent = TensorAccessor(a, get_arg_val<uint32_t>(2), 1536);
     const auto out = TensorAccessor(a, get_arg_val<uint32_t>(3), 2048);
-    for (uint32_t i = 0; i < (MOE_ASSEMBLE_UP ? 16 : 8); ++i) {
+    for (uint32_t i = 0; i < (MOE_ASSEMBLE_UP ? 16 : sum_panels::counters); ++i) {
         noc_semaphore_set(count(i), 0);
     }
 #ifdef NEMO_OVERLAP_SUM
@@ -116,7 +116,7 @@ void kernel_main() {
         for (uint32_t base = 0; base < rows; base += width) {
             const uint32_t p = base / width, shift = 8 * (3 - p % 4);
 #if defined(NEMO_HALF_SUM) || defined(NEMO_MOE_LARGE)
-            // CB24 is shared at identical offsets. These eight lane-3
+            // CB24 is shared at identical offsets. These lane-3
             // counters are idle after the shortcut projection.
             auto flag = count(p / 4);
 #else
@@ -134,7 +134,8 @@ void kernel_main() {
             events::stamp(sum_panels::stamp(p));
 #if defined(NEMO_HALF_SUM) || defined(NEMO_MOE_LARGE)
             // Eight arrivals fit in a nibble. Pack eight panels per semaphore.
-            projection::signal(projection::fabric, projection::links, p / 8, 1u << (4 * (7 - p % 8)));
+            projection::signal(
+                projection::fabric, projection::links, sum_panels::credit + p / 8, 1u << (4 * (7 - p % 8)));
 #else
             projection::signal(projection::fabric, projection::links, p / 4, 2u << shift);
 #endif
@@ -149,7 +150,7 @@ void kernel_main() {
 #endif
         return;
     }
-    constexpr uint32_t list_bytes = (2 * stride * (capacity + 1) + 31) / 32 * 32;
+    constexpr uint32_t list_bytes = (2 * stride * (capacity + 1) + sum_panels::extra + 31) / 32 * 32;
     noc_async_read(remote(planner, list), list, list_bytes);
     noc_async_read_barrier();
     invalidate_l1_cache();
@@ -324,7 +325,7 @@ void kernel_main() {
     uint32_t panel = 0;
     constexpr uint32_t panels = (rows + sum_panels::rows - 1) / sum_panels::rows;
     auto ready = [&](uint32_t next) {
-        while (panel < panels && records[1 + panel] <= next) {
+        while (panel < panels && records[sum_panels::mark(rows) + panel] <= next) {
 #ifdef NEMO_OVERLAP_SUM
             for (uint32_t j = 0; j < 8; ++j) {
                 uint32_t peer = get_arg_val<uint32_t>(projection::tilers + 2 * j + 1);

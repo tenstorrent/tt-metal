@@ -284,6 +284,7 @@ def main():
     p.add_argument("--side-shortcut", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.side_shortcut)])
     p.add_argument("--block", type=int, nargs="+", choices=range(16), default=[Pipeline.block])
     p.add_argument("--reader-mode", type=int, nargs="+", choices=range(8), default=[Pipeline.reader_mode])
+    p.add_argument("--subpanels", type=int, nargs="+", choices=(0, 1), default=[0])
     p.add_argument("--half-sum", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.half_sum])
     p.add_argument("--paired-shared", type=int, nargs="+", choices=(0, 1, 2, 3), default=[Prompt.paired_shared])
     p.add_argument("--shared-network", type=int, nargs="+", choices=range(4), default=[Pipeline.shared_network])
@@ -428,6 +429,7 @@ def main():
                     move_readers,
                     fast_dual,
                     phases,
+                    subpanels,
                     fused_mix,
                 ) in product(
                     modes,
@@ -465,8 +467,11 @@ def main():
                     a.move_readers,
                     a.fast_dual,
                     a.phases,
+                    a.subpanels,
                     a.fused_mix,
                 ):
+                    Prompt.subpanels = subpanels
+                    print("subpanels", subpanels, flush=True)
                     Prompt.fused_mix = fused_mix
                     print("fused mix", fused_mix, flush=True)
                     if a.dual or a.input_groups:

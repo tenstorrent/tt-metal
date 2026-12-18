@@ -51,6 +51,7 @@ class Prompt:
     paired_shared = None
     overlap_sum = True
     sum_ahead = 0
+    subpanels = False
     half_sum = None  # choose the panel length from the physical prompt bucket
     stream_tail = True
     stream_plan = True
@@ -88,6 +89,7 @@ class Prompt:
             )
             if self.half_sum:
                 self.window = 64
+        self.subpanels = bool(self.subpanels and rows > 2048)
         self.panels = rows > 256 or self.partitioned
         self.prefetch = self.projection_ahead == 1 and self.partitioned
         self.helpers = other[1:17] if self.panels else other[1 : 1 + rows]
@@ -636,6 +638,11 @@ class Prompt:
             assert window == 128 and not self.pair_tail and self.stage_mix == 4 and self.l1
             assert Pipeline.group_rows == 32 and not (Pipeline.assemble_up or Pipeline.pairs or Pipeline.stages)
             assert Pipeline.lanes == 3 and Pipeline.latent_push == 0
+            if self.subpanels:
+                assert self.links * self.pull_rows <= 64 and 64 % (self.links * self.pull_rows) == 0
+                for k in ks:
+                    if role(k) in {"plan.cpp", "exchange.cpp", "pull.cpp"}:
+                        k.defines = [*k.defines, ("NEMO_SUM_SUBPANELS", "1")]
             for k in ks:
                 if role(k) in {"plan.cpp", "exchange.cpp", "weights.cpp", "pull.cpp", "wide_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_MOE_LARGE", "1")]
@@ -683,6 +690,7 @@ class Prompt:
                 + self.down
                 + self.helpers
                 + self.spares
+                + (self.senders if self.subpanels else [])
                 + ([self.plan] if early else [])
                 + (self.shared if self.stage_mix & 1 or self.stage_shared else [])
             )

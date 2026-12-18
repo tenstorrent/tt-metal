@@ -106,9 +106,13 @@ void kernel_main() {
             // Group IDs increase on first use. Each panel needs only
             // groups up to this mark, even if later rows use some of them too.
             constexpr uint32_t width = sum_panels::rows;
+#ifdef NEMO_SUM_SUBPANELS
+            static_assert(stride == 34 && 2 * ((rows + width - 1) / width) <= sum_panels::extra);
+#else
             static_assert(stride >= 1 + (rows + width - 1) / width);
+#endif
             if ((i + 1) % width == 0 || i + 1 == rows) {
-                records[1 + i / width] = groups;
+                records[sum_panels::mark(rows) + i / width] = groups;
             }
 #endif
         }
