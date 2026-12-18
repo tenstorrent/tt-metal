@@ -19,8 +19,8 @@
 // cb_p pages per group: 2 (G + 1): group 0 tile t's P (and the sink's) at t (G + 1) + j, group g > 0 chunk j tile t at
 // 2 j + t. cb_maskm: per tile t 3 pages at 3 t: [causal mask e = 0, e = 1, zero] minus m_t (BF16).
 
-// BA3 (img_ba3, DFLASH_BA3=1): ba_compute_tq2.cpp's math (2 Q tiles per K / V tile, FIXM reference, S and the exact
-// exp in DST, P packed once) with the loop's per-block overheads removed:
+// The loop's per-block overheads are removed (2 Q tiles per K / V tile, FIXM reference, S and the exact exp in DST, P
+// packed once):
 //   - one format setup per thread for the loop: QK and P . V unpack the same formats (BFP8 K / V on SrcA, BF16 Qs /
 //     P / masks on SrcB), so no reconfig per block; only the row sum's ones tile switches SrcA (once per group), and
 //     the packer switches BF16 P <-> FP32 O / l once per group;
