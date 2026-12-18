@@ -680,3 +680,105 @@ Device compilation, trace replay, exact equality and timings remain
 to be checked. Estimated effort was 0.42 agent hours for the change
 and 0.08 for replay. Analysis, implementation and CPU checks took
 about 0.27 h.
+
+## Keeping the score pipeline busy
+
+The BF16 1048576 prompt in 1797625358 finished in 259.859 s. The
+synchronized run reached 152.11 s in DSA by token 1032192, approximately
+155 s for all tokens by extrapolating the last interval. The later
+suffix check failed separately. In the compact P811008 replay
+1797626496, three pairs per ring group passed all 24 checks. Across
+eight layers, mean index time was 15.24 µs/query, compared with 17.70
+in 1797622523. The last scan moved to shard five in all eight layers.
+On the five multicast sources, mean feeder wait was 0.022, credits
+1.84, payload 4.26 and ready signals 1.96 µs/query. The slowest source
+by payload was shard four at 5.21, plus 2.25 in signals. Shard five's
+critical reader spent 0.68 issuing reads and 1.04 in read barriers.
+
+I considered retaining the 49152 pilot scores per query. Across all
+512 queries in each of eight P811008 captures, an FP32 proxy using a
+guarded top-2144 edge admitted up to 39358 scores for a single worker's
+eight rows of 8192 samples. Even with an extra local coarse bound the
+maximum was 14054, over 82 KiB at six bytes per entry. At peak, a
+solution would need overflow handling or separate scratch. Using the
+same scan service estimate as above, eliminating all shard-five work
+in the balanced 1797624565 replay still leaves the same maximum on
+another shard in each layer. This favors improving the full pipeline.
+
+Three independent flags apply to the long 512-row program and can be
+combined. They add no CB, semaphore, DRAM allocation or persistent
+state. In a 4096-row prompt, each of the eight 512-row windows uses
+its own absolute start, page table and live count as before.
+
+* `--flow-ring` requires the grouped ring. After sending each ready
+  signal except the last, the loader can start the next payload.
+  Its barrier drains both nonposted writes before reuse of the
+  semaphore source word. Earlier payload barriers still precede
+  their respective ready signals. The last signal always drains.
+  The consumer publishes each whole group to compute in a single
+  contiguous reservation.
+* In this same mode, the final shard borrows its TEMP page table
+  for striped DMA after saving the suffix. Shard five has no output
+  or merge rows, so it never gathers or rescores from that table.
+  Every other shard still restores its table. One group is available
+  while the next is in flight. Two groups plus two lookahead pages
+  need 14 of 18 slots or 10 of 20. A group can cross one 112-page
+  stripe boundary. The per-port credits are issued only after its
+  read barrier, including the final partial group. Two full stripes
+  of slack cover the crossing.
+* `--pair-stream` requires pretilized shared inputs and the striped
+  tail. The score kernel combines two pages when both are shared and
+  the output slot is even. Four FP32 destination tiles hold two
+  products, weights and optionally a threshold. Each product uses
+  the same four channel tiles in order and the same weighted sum.
+  The two inputs are consumed one at a time so the source may wrap.
+  Both output aliases hold four FP32 pages. No pair crosses a mask
+  update or the boundary with the pilot or private scan.
+* `--window-stream` requires the grouped ring. Start sharing after
+  2048 keys and two pages of lookahead on full windows at or above
+  32768. Each reader completes the initial checkpoint before it can
+  wait on the first group. The 16 starts on a rank span 15 pages.
+  The largest slope for any multicast shard boundary is 101/144,
+  giving at most 11 pages of skew. Add two lookahead pages and round
+  the outstanding credit down to the previous complete group. At
+  worst this needs 13 + 5 = 18 pages with three pairs or 13 + 3 = 16
+  with two. The striped shard has 224 pages of slack. Thus each
+  reader reaches every cutoff at its exact logical position without
+  deferring and replaying extra pages. The original thresholds,
+  histogram inputs, tie handling and refinement remain unchanged.
+
+On rank zero across all eight layers starting at 32768, counting each
+actual private read and one shared copy per shard gives DRAM floors
+of 14.13 + 3.73 s originally and 6.94 + 4.18 s with earlier sharing.
+At the 637 cycles/page of the tiled probe the shared score term grows
+from 18.32 to 20.53 s. HiFi4 product count is unchanged. In the event
+model at P811008, reducing a masked page from 820 to 680 cycles saved
+0.59 µs/query when six pages could be delivered every 4800 cycles, but
+only 0.05 at 6700 cycles. Hiding the ready barrier alone could save at
+most its 1.96 µs/query average before overlap. Target a combined 1–2
+µs/query on the long replay and 5–12 s over the prompt, contingent on
+the remaining credit waits and tail selection.
+
+CPU checks used the actual broadcast and stripe helpers with mocked
+NoCs, including delayed and reordered notifications between barriers.
+With undefined-behavior sanitization, 6720 multicast schedules covered
+92931552 page deliveries and 53760 table restores. A further 3284
+striped schedules checked 105681184 remote reads, ring occupancy and
+suffix addresses. Cutoff sweeps through prefix 1049088 found no
+unsatisfied credit dependency in 11946946560 checkpoint interactions.
+A combined score and cutoff model processed 227064352 pages across
+984 windows. The extracted score loop checked 405076856 page
+dispatches, including 2816275 wraps within pairs. The isolated SFPU
+functions compiled for Blackhole at three optimization levels.
+Comparing 5120 pairs of descriptors verified unchanged allocations
+and routes for both BF16 and compact KV, including 4096-row offsets.
+
+Replay 1797626496 unchanged as a control. For the first candidate
+add `--flow-ring --pair-stream`, then also `--window-stream`.
+Keep the same pilot and handoff settings on both sides of each
+comparison. For BF16 storage use the existing expanded or native
+replay controls. For a dynamic window check, include prefixes near
+32768, 196608, 262144, 491520, 811008 and the maximum. The long model
+configuration needs detachment disabled with shared tiles. All
+hardware checks of these new flags remain pending. Estimated 0.50 h
+engineering plus 0.08 h replay. Host work took about 0.26 h.

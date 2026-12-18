@@ -1,4 +1,4 @@
-Current item: Integrate the winning single-row schedule and compare B16 dispatches | Started 2026-12-18T20:45:43Z | Next: Measure BF16 long decode and full prompt transport | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Repair the B16 tagged histogram completion barrier and diagnose the stalled trace | Started 2026-12-18T20:50:22Z | Next: Replay mixed GDP columns and candidate DSA schedules | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1108,3 +1108,7 @@ Estimate 0.14 h to support using native BF16 cache data for replay. Existing 179
 Combined, C32768 saves 160.5 µs (170.9 µs additive). Forward 6.3829/6.5806 ms, step floors 4.4173/4.5320 ms. Estimate 0.08 h to expose the faster single-row schedule in the adapter and measurements, preserve independent selection of the 1M key scan. Run HTTP comparison before choosing it for release.
 
 20:47 UTC. Single-row schedule through 210+7 CPU tests 0.021 h, expected 0.05 h device. Verify on a 16-user 32896-context server, under the short prompt packing and 1:16 scheduling flags, at 1 × 128/4096/32768, three repeats. Bound vs 1797622135 approximately 0.18 ms per step or 4 tokens/s/user at 150 tokens/s assuming unchanged host gaps.
+
+20:50 UTC. 1797626729 at 5f85f75c06 C32768/4096 sampled ms (control 23.3421/22.5012, W2 unpack 21.9336/21.1670, both 22.0264/21.2056). Incomplete run, fourth schedule (B16 tags 4) stalled after KV seeding at 20:48:30. Do not count earlier comparisons for validation. Investigation estimate 0.18 h. The phase-tag initialization contributes four arrivals each to semaphores 8 and 9. The count exchange correctly starts from four, but the final ID barrier currently waits for 16 on semaphore 9 with four already received. Thus only 12 of 16 producers may have finished before reading arbitrary page IDs. This defect is specific to the opt-in tagged B16 schedule. Record watchdog evidence before concluding whether it explains the stall.
+
+Concurrent flow-control and paired matmul changes for million-token prompt attention. See tt/dsa/prefill/MULTICAST.md for throughput bounds and 0.26 h of CPU evidence. Target 1–2 µs/query at 811008, test expanded BF16 against existing eight-layer capture.

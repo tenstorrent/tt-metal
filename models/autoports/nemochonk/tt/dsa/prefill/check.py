@@ -191,6 +191,9 @@ def run(
     shared_tiles,
     share_startup,
     ring_pairs,
+    pair_stream,
+    flow_ring,
+    window_stream,
     pilot_bins,
     handoff_tail,
     balance_tail,
@@ -411,6 +414,9 @@ def run(
         shared_tiles=shared_tiles,
         share_startup=share_startup,
         ring_pairs=ring_pairs,
+        pair_stream=pair_stream,
+        flow_ring=flow_ring,
+        window_stream=window_stream,
         pilot_bins=pilot_bins,
         handoff_tail=handoff_tail,
         balance_tail=balance_tail,
@@ -915,6 +921,9 @@ def check_case(mesh, args, ckpt, path):
                 a.shared_tiles,
                 a.share_startup,
                 a.ring_pairs,
+                a.pair_stream,
+                a.flow_ring,
+                a.window_stream,
                 a.pilot_bins,
                 a.handoff_tail,
                 a.balance_tail,
@@ -1005,6 +1014,9 @@ def main():
     parser.add_argument("--shared-tiles", action="store_true")
     parser.add_argument("--share-startup", action="store_true")
     parser.add_argument("--ring-pairs", type=int, choices=(0, 2, 3), default=0)
+    parser.add_argument("--pair-stream", action="store_true")
+    parser.add_argument("--flow-ring", action="store_true")
+    parser.add_argument("--window-stream", action="store_true")
     parser.add_argument("--pilot-bins", action="store_true")
     parser.add_argument("--handoff-tail", action="store_true")
     parser.add_argument("--balance-tail", action="store_true")

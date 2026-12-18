@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "io.hpp"
+#ifdef FLOW_RING
+#include "striped_reader.hpp"
+#endif
 #ifdef SCAN_EVENTS
 #include "ckernel.h"
 #include "ckernel_defs.h"
@@ -17,6 +20,16 @@ constexpr uint32_t SUFFIX = 16384;
 static_assert(DEPTH * BYTES >= TABLE_BYTES + 8192);
 static_assert(SHARDS == 6 && READERS == 16 && BLOCK % 32 == 0 && TOKENS == 512);
 static_assert(ARRIVED - DEPTH > METADATA_READY);
+#ifdef WINDOW_STREAM
+// At one checkpoint on a rank the 16 query groups span 15 pages.
+// The largest boundary slope of shards 0..4 is 101/144, so starts
+// differ by at most ceil(15*101/144) = 11 pages. Before requesting
+// its next group a reader can owe two page retirements. Even after
+// rounding a credit down to a group, all readers can reach the same
+// logical cutoff without waiting for a later retirement. The striped
+// shard has 224 pages of slack and uses separate credits.
+static_assert((DEPTH - 1) * (KEYS / 32) + 1 >= 11 + 2);
+#endif
 constexpr uint32_t ack(uint32_t group) { return ARRIVED - DEPTH + group % DEPTH; }
 
 #ifdef SCAN_EVENTS
@@ -72,7 +85,16 @@ inline void publish(uint32_t pairs, Send send) {
 #endif
         noc_semaphore_set(words(signal), group + 1);
         send(signal, signal, true, 4);
+#ifdef FLOW_RING
+        // The next payload barrier also drains this nonposted signal.
+        // The semaphore source is separate from both payload slots
+        // and remains untouched until after that barrier.
+        if (first + n == pairs) {
+            noc_async_write_barrier();
+        }
+#else
         noc_async_write_barrier();
+#endif
 #ifdef SCAN_EVENTS
         signals += now() - posted;
 #endif
@@ -82,20 +104,70 @@ inline void publish(uint32_t pairs, Send send) {
     noc_semaphore_wait(words(get_semaphore(REGISTER)), 2 * READERS);
 }
 
-// IQ occupies the first 8 KiB of SUMS. For the five broadcast shards
+// IQ occupies the first 8 KiB of SUMS. On any ring reader,
 // the unused space above IQ holds addresses for the ragged suffix.
 // Any shift of the endpoint is bounded by TOKENS plus pair rounding.
 inline auto suffix() { return words(get_read_ptr(SUMS) + SUFFIX); }
-template <typename Credit>
-inline void enter(uint32_t pt, uint32_t end_shared, uint32_t hi, Credit credit) {
+inline void save_suffix(uint32_t pt, uint32_t end_shared, uint32_t hi) {
     const auto dst = suffix();
     const auto src = words(pt);
     for (uint32_t i = end_shared / BLOCK; i < (hi + BLOCK - 1) / BLOCK; ++i) {
         dst[i - end_shared / BLOCK] = src[i];
     }
+}
+
+template <typename Credit>
+inline void enter(uint32_t pt, uint32_t end_shared, uint32_t hi, Credit credit) {
+    save_suffix(pt, end_shared, hi);
     credit(REGISTER);
 }
 
+#ifdef FLOW_RING
+// One complete group at a time. On ordinary shards, the multicast
+// has written the next contiguous span. The last shard has no merge
+// or attention rows. It can use the same TEMP range as a DMA ring
+// once both the pilot and all private prefix reads have drained.
+// Its only remaining table accesses use the saved suffix.
+static_assert(ALL_HEADS && OWNER_SHARDS < SHARDS && TOKENS == EPOCH);
+constexpr uint32_t PAGES = KEYS / 32;
+static_assert(DEPTH * PAGES >= 2 * PAGES + 2 && stripe::SLOT > PAGES);
+constexpr uint32_t page_count(uint32_t page, uint32_t total) { return total - page < PAGES ? total - page : PAGES; }
+inline void fetch_group(uint32_t page, uint32_t n) {
+    cb_reserve_back(RING_INPUT, 4 * n);
+    const auto dst = get_write_ptr(RING_INPUT);
+    for (uint32_t j = 0; j < n; ++j) {
+        stripe::fetch(page + j, dst + j * stripe::PAGE);
+    }
+}
+
+inline void issue_group(uint32_t delta, uint32_t total, bool striped) {
+    if (delta % KEYS) {
+        return;
+    }
+    const auto page = delta / 32;
+    const auto n = page_count(page, total);
+    if (!striped) {
+        cb_reserve_back(RING_INPUT, 4 * n);
+        noc_semaphore_wait_min(words(get_semaphore(ARRIVED)), page / PAGES + 1);
+        cb_push_back(RING_INPUT, 4 * n);
+        return;
+    }
+    // Make one group available and issue the next. Release each
+    // per-port group after the local reads complete. A transfer may
+    // cross a stripe boundary but cannot cross two.
+    if (!page) {
+        fetch_group(0, n);
+    }
+    noc_async_read_barrier();
+    cb_push_back(RING_INPUT, 4 * n);
+    for (uint32_t j = 0; j < n; ++j) {
+        stripe::leave(page + j, total);
+    }
+    if (page + n < total) {
+        fetch_group(page + n, page_count(page + n, total));
+    }
+}
+#else
 inline void issue(uint32_t delta) {
     if (!(delta % KEYS)) {
         noc_semaphore_wait_min(words(get_semaphore(ARRIVED)), delta / KEYS + 1);
@@ -104,6 +176,7 @@ inline void issue(uint32_t delta) {
     // pointer. We still publish one page per score to preserve ordering.
     cb_push_back(RING_INPUT, 4);
 }
+#endif
 
 template <typename Credit>
 inline void retire(uint32_t delta, uint32_t length, Credit credit) {

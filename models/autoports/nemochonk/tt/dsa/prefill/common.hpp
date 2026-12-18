@@ -264,7 +264,12 @@ static_assert((SHARDS == 6 && QUERIES == 8) || (SHARDS == 4 && QUERIES == 4 && R
 constexpr uint32_t shared_begin(uint32_t start, uint32_t shard) {
     // When deferring the shared stream, the reader must already have
     // issued the two direct lookahead pages at the last local cutoff.
-#ifdef EARLY_STREAM
+#ifdef WINDOW_STREAM
+    // Before publication on a full window every reader can execute its
+    // 2048-key checkpoint, including the two direct lookahead pages.
+    static_assert(RING_PAIRS == 2 || RING_PAIRS == 3);
+    constexpr uint32_t skip = TOP + 64;
+#elif defined(EARLY_STREAM)
     // For a full window with a pilot the first two checkpoints are
     // satisfied after 8192 direct positions and two lookahead pages.
     static_assert(MULTICAST_AFTER == 32768);
@@ -400,6 +405,12 @@ struct CutoffSchedule {
     }
 };
 constexpr CutoffSchedule cutoff_lag(uint32_t id, uint32_t rank, uint32_t total, uint32_t nr) {
+#ifdef WINDOW_STREAM
+    // The ring can absorb the skew between different query groups.
+    // Keep every checkpoint at the original logical key and avoid
+    // saving or replaying the following pages. See ring.hpp.
+    return {0, false};
+#endif
     const auto start = total - group_start(0, id) - rank * QUERIES - nr;
     const auto shard = id % SHARDS;
     constexpr auto first = CutoffSchedule::checkpoint(0);

@@ -326,7 +326,7 @@ void kernel_main() {
                 credit(registered(other_stream(id)));
             }
 #endif
-#ifndef CONSUME_MULTICAST
+#if !defined(CONSUME_MULTICAST) && !defined(FLOW_RING)
             [[maybe_unused]] auto copy_shared = [&](uint32_t delta, uint32_t dst) {
 #ifdef STRIPED_TAIL
                 if (striped) {
@@ -712,7 +712,18 @@ void kernel_main() {
 #ifdef SCAN_PROFILE
                 const auto begin = stamp();
 #endif
-#ifdef RING_PAIRS
+#ifdef FLOW_RING
+                const bool from_ring = begin_shared <= k && k < end_shared;
+                if (!from_ring) {
+                    cb_reserve_back(IK_RM, 4);
+                } else if (k == begin_shared) {
+                    suffix_begin = end_shared;
+                    ring::save_suffix(pt, end_shared, hi);
+                    if (!striped) {
+                        credit(REGISTER);
+                    }
+                }
+#elif defined(RING_PAIRS)
                 const bool from_ring = ring_active && begin_shared <= k && k < end_shared;
                 if (from_ring && k == begin_shared) {
                     suffix_begin = end_shared;
@@ -731,7 +742,11 @@ void kernel_main() {
 #endif
                 const auto dst = get_write_ptr(IK_RM);
 #ifdef MULTICAST_INDEX
-#ifdef CONSUME_MULTICAST
+#ifdef FLOW_RING
+                if (from_ring) {
+                    ring::issue_group(k - begin_shared, shared_pages, striped);
+                } else
+#elif defined(CONSUME_MULTICAST)
                 if (shared) {
                     const auto delta = k - begin_shared;
                     if (!(delta & 32u)) {
@@ -809,7 +824,7 @@ void kernel_main() {
                     noc_async_read_barrier();
                     cb_push_back(IK_RM, pages);
                 }
-#if defined(MULTICAST_INDEX) && !defined(CONSUME_MULTICAST)
+#if defined(MULTICAST_INDEX) && !defined(CONSUME_MULTICAST) && !defined(FLOW_RING)
 #ifdef STRIPED_TAIL
                 if (striped && shared) {
                     stripe::leave(delta / 32, shared_pages);

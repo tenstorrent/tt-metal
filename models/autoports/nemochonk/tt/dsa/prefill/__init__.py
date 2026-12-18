@@ -149,6 +149,9 @@ def bind(
     shared_tiles=False,
     share_startup=False,
     ring_pairs=0,
+    pair_stream=False,
+    flow_ring=False,
+    window_stream=False,
     pilot_bins=False,
     handoff_tail=False,
     balance_tail=False,
@@ -653,6 +656,16 @@ def bind(
         assert queries == 8 and shards == 6 and (not cache.TILED_INDEX or tiled_scan)
         assert sample_threshold in (1, 2, 3, 4)
         cache_options.append(("SAMPLE_THRESHOLD", str(int(sample_threshold))))
+    if pair_stream:
+        assert shared_tiles and striped_tail and early_stream and blend_and_screen
+        assert split_index and split_kv and not (paired or share_startup)
+        cache_options.append(("PAIR_STREAM", "1"))
+    if flow_ring:
+        assert ring_pairs in (2, 3) and shared_tiles and striped_tail
+        cache_options.append(("FLOW_RING", "1"))
+    if window_stream:
+        assert ring_pairs in (2, 3) and align_cutoff and early_stream
+        cache_options.append(("WINDOW_STREAM", "1"))
     if pilot_bins:
         assert sample_threshold == 4 and fast_cutoff and blend_and_screen and not pilot_histogram
         assert not (paired or four_slots or cache.TILED_INDEX)

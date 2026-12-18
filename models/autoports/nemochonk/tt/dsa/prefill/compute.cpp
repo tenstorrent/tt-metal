@@ -245,17 +245,18 @@ ALWI sfpi::vFloat add_shift(sfpi::vFloat a) {
     return a + b;
 }
 
+template <uint32_t W>
 inline void blend_and_mask() {
     static_assert(QUERIES == 8);
 #pragma GCC unroll 4
     for (uint32_t r = 0; r < 4; ++r) {
-        auto a = mixed_register<32, 0>();
-        auto b = mixed_register<32, 8>();
+        auto a = mixed_register<W, 0>();
+        auto b = mixed_register<W, 8>();
         sfpi::dst_reg[0] = a;
         sfpi::dst_reg[8] = b;
-        const sfpi::vFloat lower = sfpi::dst_reg[64];
-        sfpi::vFloat x = sfpi::dst_reg[72];
-        sfpi::vFloat y = sfpi::dst_reg[80];
+        const sfpi::vFloat lower = sfpi::dst_reg[W + 32];
+        sfpi::vFloat x = sfpi::dst_reg[W + 40];
+        sfpi::vFloat y = sfpi::dst_reg[W + 48];
         v_if(a < lower) { x = 0.0f; }
         v_endif;
         v_if(b < lower) { y = 0.0f; }
@@ -414,12 +415,60 @@ ALWI void rank_scores(
 #endif
 #if defined(MULTICAST_TILES) || defined(STRIPED_TAIL) || defined(SHARED_TILES)
         const auto tiled = shared_lo <= k && k < shared_hi;
-#ifdef RING_PAIRS
+#ifdef FLOW_RING
+        const auto source = tiled ? RING_INPUT : IK;
+#elif defined(RING_PAIRS)
         const auto source = tiled ? (from_ring ? RING_INPUT : IK_RM) : IK;
 #elif defined(SHARE_STARTUP)
         const auto source = tiled || k - sample_begin < width || k - initial_begin < width ? IK_RM : IK;
 #else
         const auto source = tiled ? IK_RM : IK;
+#endif
+#ifdef PAIR_STREAM
+        // Only complete, pretilized pairs starting on even LOGITS
+        // slots. IK_RM and RING_INPUT can wrap between the two pages.
+        // Unpack each page in turn, retaining both results in DST.
+        if (tiled && !(k & 32u) && k + 64 <= shared_hi) {
+            static_assert(QUERIES == 8 && SPLIT_INDEX_ROWS);
+            configure(source, IQ, LOGITS);
+            cb_reserve_back(LOGITS, 2);
+            cb_reserve_back(SECOND_LOGITS, 2);
+            tile_regs_acquire();
+            matmul_init(IQ, source, 1);
+            for (uint32_t tile = 0; tile < 2; ++tile) {
+                cb_wait_front(source, 4);
+                for (uint32_t d = 0; d < 4; ++d) {
+                    matmul_tiles(IQ, source, d, d, tile);
+                }
+                cb_pop_front(source, 4);
+            }
+            copy_init(WEIGHTS);
+            copy_tile(WEIGHTS, 0, 2);
+#ifdef KEY_MASKS
+            // Threshold updates are on even page boundaries, including
+            // the pilot offset and the lag after each cutoff.
+            static_assert(key_filter::DELAY % 64 == 0);
+            if (masked) {
+                copy_tile(key_filter::FIRST, 0, 3);
+            }
+#endif
+            binop_with_scalar_tile_init();
+#ifdef KEY_MASKS
+            if (masked) {
+                MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask<64>, 0, VectorMode::RC_custom)));
+                MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask<32>, 1, VectorMode::RC_custom)));
+            } else
+#endif
+            {
+                MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_screen<64>, 0, VectorMode::RC_custom)));
+                MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_screen<32>, 1, VectorMode::RC_custom)));
+            }
+            pack_result<LOGITS, 2>();
+            cb_push_back(LOGITS, 2);
+            cb_push_back(SECOND_LOGITS, 2);
+            k += 32;
+            continue;
+        }
 #endif
         if (source != IK) {
             cb_wait_front(source, 4);
@@ -473,7 +522,7 @@ ALWI void rank_scores(
 #endif
 #ifdef KEY_MASKS
             if (masked) {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask, 0, VectorMode::RC_custom)));
+                MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask<32>, 0, VectorMode::RC_custom)));
             } else
 #endif
             {
