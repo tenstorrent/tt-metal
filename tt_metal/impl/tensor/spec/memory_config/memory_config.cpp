@@ -4,8 +4,8 @@
 #include <tt_stl/assert.hpp>
 #include <tt_stl/reflection.hpp>
 
-#include <tt-metalium/tensor/tensor_types.hpp>
-#include <tt-metalium/tensor/spec/memory_config/memory_config.hpp>
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
+#include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
 #include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
 
@@ -111,7 +111,7 @@ bool MemoryConfig::is_l1() const {
 bool MemoryConfig::is_dram() const { return impl().buffer_type_ == BufferType::DRAM; }
 
 bool operator==(const MemoryConfig& config_a, const MemoryConfig& config_b) {
-    if (config_a.buffer_type() != config_b.buffer_type() || config_a.memory_layout() != config_b.memory_layout()) {
+    if (config_a.buffer_type() != config_b.buffer_type()) {
         return false;
     }
     // per_core_allocation changes allocator semantics -- each core gets an independent L1 address
@@ -141,8 +141,15 @@ bool operator==(const MemoryConfig& config_a, const MemoryConfig& config_b) {
     // the two memory_configs (the one you specified and the one the created Tensor has), they will be the same
     // semantically, but the memory_config returned by the Tensor will have a shard_spec field, while the one you
     // originally specified will not. The equality operator should test for semantic equality, not structural equality.
+
+    // A config created with an nd_shard_spec is ND_SHARDED, but TensorSpec derives HEIGHT/WIDTH/BLOCK_SHARDED for it
+    // when the spec fits a 2D shard, so the nd_shard_spec alone describes it.
     if (config_a.created_with_nd_shard_spec() && config_b.created_with_nd_shard_spec()) {
         return config_a.nd_shard_spec() == config_b.nd_shard_spec();
+    }
+    // A config created from a shard_spec is described by its layout too, so here the layout has to match.
+    if (config_a.memory_layout() != config_b.memory_layout()) {
+        return false;
     }
     if (!config_a.created_with_nd_shard_spec() && !config_b.created_with_nd_shard_spec()) {
         return config_a.shard_spec() == config_b.shard_spec();
@@ -152,6 +159,34 @@ bool operator==(const MemoryConfig& config_a, const MemoryConfig& config_b) {
 }
 
 bool operator!=(const MemoryConfig& config_a, const MemoryConfig& config_b) { return not(config_a == config_b); }
+
+MemoryConfig MemoryConfig::with_nd_shard_spec(NdShardSpec nd_shard_spec) const {
+    TT_FATAL(
+        !experimental::per_core_allocation::is_per_core_allocation(*this),
+        "per_core_allocation is not supported with an NdShardSpec, but the source config uses it");
+    MemoryConfig config(buffer_type(), std::move(nd_shard_spec));
+    if (experimental::range_lockstep_allocation::is_range_lockstep_allocation(*this)) {
+        experimental::range_lockstep_allocation::set_range_lockstep_allocation(config, true);
+    }
+    return config;
+}
+
+MemoryConfig MemoryConfig::with_shard_spec(ShardSpec shard_spec) const {
+    const auto layout = memory_layout();
+    TT_FATAL(
+        layout == TensorMemoryLayout::HEIGHT_SHARDED || layout == TensorMemoryLayout::WIDTH_SHARDED ||
+            layout == TensorMemoryLayout::BLOCK_SHARDED,
+        "with_shard_spec needs a height, width or block sharded config, but the config is {}",
+        layout);
+    MemoryConfig config(layout, buffer_type(), std::move(shard_spec));
+    if (experimental::per_core_allocation::is_per_core_allocation(*this)) {
+        experimental::per_core_allocation::set_per_core_allocation(config, true);
+    }
+    if (experimental::range_lockstep_allocation::is_range_lockstep_allocation(*this)) {
+        experimental::range_lockstep_allocation::set_range_lockstep_allocation(config, true);
+    }
+    return config;
+}
 
 std::ostream& operator<<(std::ostream& os, const MemoryConfig& config) {
     ttsl::reflection::operator<<(os, config);

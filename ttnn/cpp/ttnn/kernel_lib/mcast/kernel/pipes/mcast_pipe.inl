@@ -72,19 +72,23 @@ FORCE_INLINE void SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::send(uint32_t src_l1, uint32_t dst_l1, uint32_t size) {
+    MAX_RECTS>::send(uint32_t src_l1, uint32_t dst_l1, uint32_t size, uint32_t value) {
+    ASSERT(value >= VALID);
+    if constexpr (DATA_READY_SIGNAL == DataReadySignal::Counter) {
+        ASSERT(value == VALID);
+    }
     if constexpr (PRE_HANDSHAKE) {
         consumer_ready_.wait(args_.ack_count);
         consumer_ready_.set(0);
     }
     if constexpr (MAX_RECTS == 1) {
-        send_rectangle_<SENDER_MCAST_MODE>(args_.rectangles[0], src_l1, dst_l1, size);
+        send_rectangle_<SENDER_MCAST_MODE>(args_.rectangles[0], src_l1, dst_l1, size, value);
     } else {
         // Bound unrolling by the compile-time capacity while ignoring padded records.
 #pragma GCC unroll 3
         for (uint32_t i = 0; i < MAX_RECTS; ++i) {
             if (i < args_.num_rectangles) {
-                send_rectangle_<SENDER_MCAST_MODE>(args_.rectangles[i], src_l1, dst_l1, size);
+                send_rectangle_<SENDER_MCAST_MODE>(args_.rectangles[i], src_l1, dst_l1, size, value);
             }
         }
     }
@@ -97,9 +101,7 @@ FORCE_INLINE void SenderPipeImpl<
     // guards apply. Wait for ACKED completion only when we wrote a local destination.
     // The Counter atomic barrier also covers the self-targeted increment above.
     fence_<SOURCE_GUARD>(loopback_ && src_l1 != dst_l1);
-    if constexpr (ROTATING_SENDER && DATA_READY_SIGNAL == DataReadySignal::Flag) {
-        data_ready_.set(INVALID);
-    }
+    settle_own_flag_(value);
 }
 
 template <
@@ -121,15 +123,16 @@ FORCE_INLINE void SenderPipeImpl<
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
     MAX_RECTS>::
-    send_rectangle_(const RectangleRuntimeArguments& rectangle, uint32_t src_l1, uint32_t dst_l1, uint32_t size) {
+    send_rectangle_(
+        const RectangleRuntimeArguments& rectangle, uint32_t src_l1, uint32_t dst_l1, uint32_t size, uint32_t value) {
     if constexpr (RECTANGLE_MCAST_MODE == SenderMcastMode::Unknown) {
         switch (rectangle.sender_mcast_mode) {
             case SenderMcastMode::LocalCopy:
-                return send_rectangle_<SenderMcastMode::LocalCopy>(rectangle, src_l1, dst_l1, size);
+                return send_rectangle_<SenderMcastMode::LocalCopy>(rectangle, src_l1, dst_l1, size, value);
             case SenderMcastMode::MulticastExcludeSource:
-                return send_rectangle_<SenderMcastMode::MulticastExcludeSource>(rectangle, src_l1, dst_l1, size);
+                return send_rectangle_<SenderMcastMode::MulticastExcludeSource>(rectangle, src_l1, dst_l1, size, value);
             case SenderMcastMode::MulticastIncludeSource:
-                return send_rectangle_<SenderMcastMode::MulticastIncludeSource>(rectangle, src_l1, dst_l1, size);
+                return send_rectangle_<SenderMcastMode::MulticastIncludeSource>(rectangle, src_l1, dst_l1, size, value);
             default: ASSERT(false); return;
         }
     } else if constexpr (RECTANGLE_MCAST_MODE == SenderMcastMode::LocalCopy) {
@@ -143,7 +146,7 @@ FORCE_INLINE void SenderPipeImpl<
         const bool loopback = RECTANGLE_MCAST_MODE == SenderMcastMode::MulticastIncludeSource && src_l1 != dst_l1;
         const uint32_t destinations = loopback ? rectangle.loopback_count : rectangle.remote_count;
         send_data_(rectangle, loopback, src_l1, dst_l1, size, destinations);
-        signal_ready_(rectangle, loopback, destinations);
+        signal_ready_(rectangle, loopback, destinations, value);
     }
 }
 
@@ -202,9 +205,7 @@ FORCE_INLINE void SenderPipeImpl<
     }
     // The Counter atomic barrier also covers the self-targeted increment above.
     fence_<SOURCE_GUARD>(false);
-    if constexpr (ROTATING_SENDER && DATA_READY_SIGNAL == DataReadySignal::Flag) {
-        data_ready_.set(INVALID);
-    }
+    settle_own_flag_(value);
 }
 
 template <
@@ -280,6 +281,7 @@ FORCE_INLINE void SenderPipeImpl<
         // once-only set would go stale and stall the receivers. Rewriting VALID is a redundant no-op
         // for a send-only core; a typed control signal instead writes its caller-supplied value.
         data_ready_.set(value);
+        value_landed(data_ready_.value());  // the NoC reads the cell as the multicast source
         if (loopback) {
             data_ready_.template set_multicast<NocOptions::MCAST_INCL_SRC>(
                 noc_, r.sx, r.sy, r.ex, r.ey, mcast_dests, /*linked=*/false);
@@ -287,6 +289,31 @@ FORCE_INLINE void SenderPipeImpl<
             data_ready_.template set_multicast<NocOptions::DEFAULT>(
                 noc_, r.sx, r.sy, r.ex, r.ey, mcast_dests, /*linked=*/false);
         }
+    }
+}
+
+template <
+    uint8_t NOC_ID,
+    typename DataReadyBinding,
+    bool PRE_HANDSHAKE,
+    typename ConsumerReadyBinding,
+    DataReadySignal DATA_READY_SIGNAL,
+    bool ROTATING_SENDER,
+    SenderMcastMode SENDER_MCAST_MODE,
+    uint32_t MAX_RECTS>
+FORCE_INLINE void SenderPipeImpl<
+    NOC_ID,
+    DataReadyBinding,
+    PRE_HANDSHAKE,
+    ConsumerReadyBinding,
+    DATA_READY_SIGNAL,
+    ROTATING_SENDER,
+    SENDER_MCAST_MODE,
+    MAX_RECTS>::settle_own_flag_(uint32_t value) {
+    if constexpr (ROTATING_SENDER && DATA_READY_SIGNAL == DataReadySignal::Flag) {
+        data_ready_.set(INVALID);
+    } else if constexpr (DATA_READY_SIGNAL == DataReadySignal::Flag) {
+        data_ready_.set(value);  // this core's own flag, for observe_signal()
     }
 }
 
@@ -423,8 +450,8 @@ FORCE_INLINE void ReceiverPipeImpl<
     if constexpr (DATA_READY_SIGNAL == DataReadySignal::Counter) {
         data_ready_.wait_min(round + 1);
     } else {
-        data_ready_.wait(VALID);
-        data_ready_.set(INVALID);  // clear this round's flag; next receive()'s ack follows
+        data_ready_.wait_min(VALID);  // send() may carry a value above VALID
+        data_ready_.set(INVALID);     // clear this round's flag; next receive()'s ack follows
     }
 }
 
