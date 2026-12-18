@@ -441,3 +441,12 @@
   page table) scales with the page-table width, and at B=32 (one user per core) it passes the L1 limit above about
   126K tokens. Interim serving cap **122880**; QSA streaming of those lists (target 262144) assigned. Served warm-up
   at ctx 65536: 20 s warm JIT, 415 s cold.
+- 22:40 MoE honours the active mask (51d63e626e0, d0b153d4359): inactive slots skip router top-k and the hub merge and
+  add no experts to the union; active rows bit-identical to the all-active run (unit, B=32). Whole-model B=32
+  trace at 4K by active users: 32 → 41.18 ms, 8 → 33.89, 4 → 31.48, 2 → 29.41, 1 → 28.24 ms (served loop clean at
+  all). The rest of the gap to the B=1 trace (11.6 ms) is in the other programs (being profiled). With the
+  default expert map, active rows still diverge from the all-active run over hundreds of steps (batch-dependent
+  summation order, see 20:50); with MOE_RT_STATIC=1 they are bit-identical (maxabs 0 after 330 steps).
+  MoE B=32 stage breakdown (U=146): measured 619 µs vs 500 µs floor (246.8 MB experts + 8.9 MB HC mix); the expert
+  stream itself runs at ~483 GB/s (94 %); the gap is the ~82 µs chain before routed reads (mix 47 + routing 35) and a
+  ~26 µs tail.
