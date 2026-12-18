@@ -222,6 +222,8 @@ def descriptor(
     if "qkv_planes" in w:
         n = validate_qkv(w, visit, "INK_LOW_QKV" in variant)
         compute_flags.append(("INK_QKV_PLANES", str(n)))
+    if "INK_ROUTE_SUM" in variant and w.get("route_planes") != 8:
+        raise ValueError("Four router partials require eight planes")
     if "route_planes" in w:
         n = w["route_planes"]
         if n not in (2, 4, 8) or tuple(w["router"].shape) != (4 * n, 2304, 32):

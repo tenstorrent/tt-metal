@@ -62,8 +62,16 @@ inline void project_into(uint32_t dst, uint32_t k_tiles = 72) {
 template <uint32_t X, uint32_t W, uint32_t Block>
 inline void project_router() {
     // Each plane has its own weight stream and reads the same input.
-    // All contributions accumulate into the same FP32 destination.
-#ifdef INK_ROUTE_PLANES
+#ifdef INK_ROUTE_SUM
+    static_assert(INK_ROUTE_PLANES == 8);
+    for (unsigned p = 0; p < INK_ROUTE_PLANES; ++p) {
+        project_into<X, W, Block>(p / 2);
+    }
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);
+    add_binary_tile(2, 3, 2);
+    add_binary_tile(0, 2, 0);
+#elif defined(INK_ROUTE_PLANES)
     for (unsigned p = 0; p < INK_ROUTE_PLANES; ++p) {
         project_into<X, W, Block>(0);
     }

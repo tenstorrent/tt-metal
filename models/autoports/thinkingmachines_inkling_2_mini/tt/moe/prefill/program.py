@@ -61,6 +61,7 @@ def program(
     team_mesh=None,
     planes=1,
     fine_a=False,
+    route_sum=False,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -115,6 +116,10 @@ def program(
     flags = [("INK_MOE_OUTER", "1")] if scaled else []
     if tuple(weights[0].shape) in ((8, 2304, 32), (16, 2304, 32), (32, 2304, 32)):
         flags.append(("INK_ROUTE_PLANES", str(weights[0].shape[0] // 4)))
+    if route_sum:
+        if tuple(weights[0].shape) != (32, 2304, 32) or router_pair:
+            raise ValueError("Four router partials require eight planes with one input slab")
+        flags.append(("INK_ROUTE_SUM", "1"))
     if fine_a:
         if planes != 8:
             raise ValueError("Packed activation tails require eight planes")
@@ -322,6 +327,7 @@ def launch(
     precise_norm=False,
     planes=1,
     fine_a=False,
+    route_sum=False,
 ):
     """All fast modes preserve ordered FP32 sums.
 
@@ -365,6 +371,7 @@ def launch(
         exact=exact or bool(fast) or planes == 8,
         planes=planes,
         fine_a=fine_a,
+        route_sum=route_sum,
         low_x=low_x,
         low_a=low_a,
         precise_situ=precise_situ,

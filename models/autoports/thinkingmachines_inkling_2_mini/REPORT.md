@@ -1,4 +1,4 @@
-Current item: reduce long QKV accumulation error with four FP32 sums | started 2026-12-18 22:51:40 UTC | next: compare full precision route changes and bound the remaining causes | latest B1 32768 DRAM utilization: 50.92% real text at a92f48f87c6
+Current item: limit truncation before expert selection on narrow and wide paths | started 2026-12-18 22:54:46 UTC | next: measure local input products and separate visit-dependent precision | latest B1 32768 DRAM utilization: 50.92% real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2345,3 +2345,23 @@ Uninstrumented 0.826746 s, 5.347% useful FPU utilization. The second replay took
 At 7c6557bab65 the 11 s standalone projection stopped on the first expanded-weight test. Ordinary visit 0 took 50.97 µs with 1.94146 × 10⁻⁴ relative error. Masking took 233.006 µs with 7.55184 × 10⁻⁶, exceeding the fixed 4 × 10⁻⁶ threshold. This represents a single uninterrupted accumulation over 576 tiles and 2304 nonzero terms. If summation error scales with the number of nonzero terms, splitting it into four disjoint 576-term FP32 accumulators should reduce this component to ~1.9 × 10⁻⁶. The arithmetic costs three FP32 tile adds per worker after the same GEMM work, under 1 µs at 8 results per cycle. Keep both layouts in identical order, compare every element and recheck the same target. Keep the single sum reproducible. Estimate 0.03 h development and .012 h device.
 
 7c6557bab65 whole trajectory results are arriving. First visit median residual relative error fell from 3.05 × 10⁻⁴ to 1.07 × 10⁻⁵ and output error to 1.04 × 10⁻⁵. The first route change was at zero-based visit 9 and the full-score top-1 was 92.40%, still outside the short bound. Measure systematic output gain and residual orthogonal error separately in the partial-sum probe. The two-term CPU linear test took 0.1390 h to visit 47 with median output error 5.35 × 10⁻⁶ there.
+
+### Earliest affected expert selection
+
+7c6557bab65 combined precision (0.04836 h). All wide logits and route IDs were restored exactly. FP32 inputs at every visit leave just one mismatched expert set of 51,168 at visit 22, position 692. With ordinary model inputs the first changed choice now comes at visit 9 position 300. The score gap at that row in FP32 is 1.028 × 10⁻⁶. Its normalized first-order margin is 9.28 × 10⁻⁶, fourth smallest of the 51,168. The residual at that row is already 8.59 × 10⁻⁶ from FP32. The next affected decision is at visit 12 position 395 where input error has risen to 1.01 × 10⁻⁴. Precision has to improve before that first decision. This is a general arithmetic requirement. No token, visit or fixture-specific overrides.
+
+| FP32 through first N visits | Changed sets after N | Mean KL | KL p95 | Top-1 % | Prompt top-1 % | Generated top-1 % |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 4641 | 0.1265128 | 0.3981053 | 92.40 | 91.89 | 100.00 |
+| 1 | 4641 | 0.1265079 | 0.3983980 | 92.40 | 91.89 | 100.00 |
+| 3 | 4633 | 0.1343210 | 0.4035570 | 92.31 | 91.79 | 100.00 |
+| 6 | 4628 | 0.1343559 | 0.4028242 | 92.31 | 91.79 | 100.00 |
+| 12 | 2808 | 0.0736798 | 0.1876292 | 95.78 | 95.50 | 100.00 |
+| 18 | 80 | 0.0006566 | 0.0000615 | 99.62 | 99.60 | 100.00 |
+| 24 | 463 | 0.0053706 | 0.0076760 | 98.78 | 98.70 | 100.00 |
+| 30 | 0 | 0.0000048 | 0.0000171 | 100.00 | 100.00 | 100.00 |
+| 36 | 0 | 0.0000048 | 0.0000173 | 100.00 | 100.00 | 100.00 |
+| 42 | 0 | 0.0000048 | 0.0000171 | 100.00 | 100.00 | 100.00 |
+| 48 | 0 | 0.0000049 | 0.0000174 | 100.00 | 100.00 | 100.00 |
+
+CPU three-term operands gave mean KL 1.31 × 10⁻¹⁰, p95 1.54 × 10⁻¹⁰, all top choices retained, in .122 h to visit 47. The device router has only four output tiles per chip and currently accumulates all 576 weight tiles for each in one FP32 register tile. Reduce the accumulation length per destination by four, then pay three FP32 tile adds per visit. Expected extra cost below 0.05 ms per B1 step. Use the same common projection in prefill and decode. Estimate .035 h integration, .05 h device.

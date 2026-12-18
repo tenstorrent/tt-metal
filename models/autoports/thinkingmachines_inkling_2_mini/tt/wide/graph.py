@@ -229,6 +229,7 @@ class Workspace:
             precise_situ="INK_MOE_SITU" in self.variant,
             precise_norm="INK_MOE_NORM" in self.variant,
             team_mesh=self.mesh,
+            **({"route_sum": True} if "INK_ROUTE_SUM" in self.variant else {}),
             **({"planes": 8} if "INK_MOE_PLANES" in self.variant else {}),
             fast=(
                 5
