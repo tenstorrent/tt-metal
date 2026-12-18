@@ -1,4 +1,4 @@
-Current item: all visits and traced graph | started 2026-12-18 16:09:31 UTC | next: first accuracy and decode sweep | latest B1 32768 DRAM utilization: unmeasured
+Current item: traced decoder sweep and profiling | started 2026-12-18 16:13:13 UTC | next: 579-position accuracy and first real server | latest B1 32768 DRAM utilization: unmeasured
 
 # Inkling 2 Mini on QB2
 
@@ -116,3 +116,9 @@ Estimate 0.45 h. Pass the FP32 visit inputs directly to each fused binary, then 
 At 578947ccdbc the integrated layer passed visits 0, 5, 18, 23, 47, including identical first rows in B1 and contiguous prefill and exact trace replays. Maximum relative L2 on layer output was 0.002373. B1 times were 269, 361, 610, 613, 459 µs. Chunk-16 times were 1169, 1191, 1496, 1429, 1218 µs.
 
 Checkpoint staging estimate 0.08 h. Initial direct decode, layout transforms and upload measured 4.2–5.1 s per physical layer before the concurrent disk preparation. Retain an optional local preprocessing cache of the ~49 GB expert payload in 2048-byte tile order so warm starts can skip those CPU transforms. Target <25 s for 24 cached layers. No change to device math or stored precision. Profiling estimate 0.15 h. Timestamp program boundaries per worker in a separate instrumentation run and use the schedule from that same input to count useful expert reads.
+
+All 48 isolated visit checks passed at 1c86ba4e7d7 in a complete four-chip run. Median residual relative error 0.001106, max 0.004414. Output median 0.001514 and max 0.023287 on visit 40. Above 0.005 on visits 1, 4, 24, 40 and 42. Audit the routing decisions separately. End-to-end 32-position logits from B1, one active row of B16, and two 16-token chunks were bit identical across methods. Against FP32 the mean KL was 0.0006683, p95 0.0020844, top-1 32/32. Short B1 device step median 23.33 ms including a synchronization per token, before sampling. The full run took 174 s including loading and compilation. Actual time on this item 0.059 h. This does not establish served accuracy.
+
+### Traced decoder sweep
+
+Estimate 0.12 h. First isolate context cost by mapping each older logical page to the same 128-token immutable prefix. The current page is private per user. Every scheduled key and value is read and processed. This synthetic sweep exercises the complete token-ID to device logits trace and measures the expert union for each visit on a separate profiled replay. Keep profiling overhead outside timings. The largest page-aligned context that can accept one more token within the specified model maximum is 1,048,448 tokens.
