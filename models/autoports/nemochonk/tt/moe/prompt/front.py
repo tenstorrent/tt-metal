@@ -34,6 +34,7 @@ class Prompt:
     pull_rows = 8
     gate_panels = True
     planner = None
+    feed = 0
     gate_readers = 0
     routing = 0
     diagonals = 0
@@ -106,6 +107,13 @@ class Prompt:
                 self.spares = self.shared[1::2]
                 assert len(self.spares) == self.h
             self.shared = self.shared[::2]
+        if self.feed:
+            assert 512 <= rows <= 4096 and self.partitioned and self.paired_shared == 2
+            assert self.feed in (2, 3, 4) and (self.feed < 4 or rows <= 2048)
+            assert Pipeline.lanes == 3 and not (Pipeline.networks or Pipeline.lane_networks)
+            assert Pipeline.group_rows == Pipeline.small_groups == 32 and self.overlap_sum
+            assert not (Pipeline.assemble_up or Pipeline.pairs or Pipeline.latent_push or Pipeline.w1_lag)
+            assert not (Pipeline.stages or self.prefetch or Pipeline.async_notify)
         self.tilers = [c for i, c in enumerate(self.up) if i % 4 >= 2]
         names = (
             "x",
@@ -138,6 +146,8 @@ class Prompt:
             # The first 56 entries still name the expert workers, in the
             # order used for panel release and tiler acknowledgement.
             rt.extend(coords(self.mesh, self.tilers + self.gate + self.down))
+            if self.feed and k == 24:
+                rt.extend(coords(self.mesh, self.spares[:12]))
         return rt
 
     def shared_kernels(self):
@@ -229,6 +239,10 @@ class Prompt:
         rd, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for i, c in enumerate(workers):
             rd[c.x][c.y] = [i, *[t.buffer_address() for t in ios], *peers]
+            if shortcut and self.feed:
+                receivers = self.up[i % 3 :: 4]
+                assert len(receivers) == 8
+                rd[c.x][c.y] = [*rd[c.x][c.y], *coords(self.mesh, receivers), v["latent"].buffer_address()]
             cm[c.x][c.y] = [*l.wide.scalars, ceil((n - i) / self.h), *l.router.scalars]
         ct = [n, self.h, self.links, ceil(8192 / b.chunk), *ttnn.TensorAccessorArgs(self.res).get_compile_time_args()]
         # Keep the shortcut and shared input readout in destination precision
@@ -278,7 +292,24 @@ class Prompt:
         if shortcut:
             # Only the old residual and gamma pass. No registration as
             # a fabric consumer and no alias of any receive pages.
-            return ks, [cb(grid, [i], count, ttnn.float32 if i in fp32 else BF16) for i, count in sizes if i <= 11]
+            space = [cb(grid, [i], count, ttnn.float32 if i in fp32 else BF16) for i, count in sizes if i <= 11]
+            if self.feed:
+                capacity = (n * 10 + 31 * 512) // 32
+                stride = 68 if n > 2048 else 96
+                size = ((capacity + 1) * stride + 31) // 32 * 32
+                space.extend([raw(grid, 20, size), cb(grid, [25], 6, BF16), cb(grid, [27], 6, BF16)])
+                balance = Pipeline.balance
+                if balance is None:
+                    balance = 5 if n == 2048 else (9 if n == 512 else 0)
+                for k in ks:
+                    k.defines = [
+                        *k.defines,
+                        ("NEMO_FEED", str(self.feed)),
+                        ("MOE_LANES", "3"),
+                        ("MOE_PAIRS", "0"),
+                        ("MOE_BALANCE", str(balance)),
+                    ]
+            return ks, space
         cbs = [recv] + [cb(grid, [i], count, ttnn.float32 if i in fp32 else BF16) for i, count in sizes]
         if self.precise_stat:
             cbs.append(cb(grid, [22], 1, ttnn.float32))
@@ -367,6 +398,10 @@ class Prompt:
             for k in ks:
                 if role(k) == "exchange.cpp":
                     k.defines = [*k.defines, ("NEMO_PROJECTION_AHEAD", "1")]
+        if self.feed:
+            for k in ks:
+                if Path(k.kernel_source).name == "partition_io.cpp":
+                    k.defines = [*k.defines, ("NEMO_FEED", str(self.feed))]
         if self.routing:
             # The same Q25 probabilities are used in both the parallel
             # projection workers and the short prompt row helper.

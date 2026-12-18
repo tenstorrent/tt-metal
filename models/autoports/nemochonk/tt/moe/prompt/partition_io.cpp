@@ -83,6 +83,21 @@ void kernel_main() {
         }
     }
 #endif
+#ifdef NEMO_FEED
+    // Lane two previously used these counters for the shortcut. Its
+    // final read has completed before any planner acknowledgement.
+    if constexpr (k == 24) {
+        if (lane < 3) {
+            for (uint32_t j = 0; j < 4; ++j) {
+                noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + j)), 0);
+            }
+        }
+    }
+    auto feeder = [&](uint32_t part, uint32_t sem, uint32_t value) {
+        const auto xy = get_arg_val<uint32_t>(projection::tilers + 56 + part * 3 + lane);
+        noc_semaphore_inc(remote(xy, get_semaphore(sem)), value);
+    };
+#endif
     noc_semaphore_inc(remote(planner, get_semaphore(5)), 1);
     noc_async_atomic_barrier();
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
@@ -141,7 +156,21 @@ void kernel_main() {
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, groups);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, groups);
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, groups);
+#ifdef NEMO_FEED
+    static_assert(!MOE_ASSEMBLE_UP && !MOE_PAIRS && !MOE_LATENT_PUSH && MOE_GROUP == 32);
+    constexpr uint32_t producer = 0;
+    if constexpr (k == 24) {
+        if (!bank) {
+            for (uint32_t j = 0; j < 4; ++j) {
+                feeder(j, 0, get_write_ptr(0));
+                feeder(j, 1, list);
+            }
+            noc_async_atomic_barrier();
+        }
+    }
+#else
     constexpr uint32_t producer = MOE_ASSEMBLE_UP ? 24 : 32;
+#endif
 #if MOE_ASSEMBLE_UP
     // After every peer has published group g each has consumed g-lead.
     // A double-length ring permits the owner to assemble g+lead now.
@@ -425,25 +454,39 @@ void kernel_main() {
             }
             cb_reserve_back(0, k);
             stalls.charge(0);
-            constexpr uint32_t cols = k / 8;
-            uint32_t dst = get_write_ptr(0);
-            uint32_t base = (k == 24 ? x_base : tiles) + (g % (k == 24 ? slots_x : ring)) * cols * bytes;
-            constexpr uint32_t peers = MOE_ASSEMBLE_UP && k == 24 ? 17 : 4;
-            for (uint32_t j = 0; j < 8; ++j) {
-                uint32_t c = (j + bank) % 8;
-                // Standalone probe. Once the first two W2 inputs have
-                // been consumed, W1 slot reuse is safe. W2 can only
-                // release the first lead+2 groups before that point.
-#if NEMO_TIMING_MASK & 2048
-                static_assert((NEMO_TIMING_MASK & 2) && !MOE_ASSEMBLE_UP && !MOE_PAIRS);
-                if (g < (k == 24 ? lead + 2 : 2))
-#endif
-                {
-                    noc_semaphore_wait_min(count(c), g + 1);
+#ifdef NEMO_FEED
+            if constexpr (k == 24) {
+                for (uint32_t j = 0; j < 4; ++j) {
+                    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + j)), g + 1);
                 }
-                if (!(MOE_LATENT_PUSH && k == 24) && (!(NEMO_TIMING_MASK & (2 | (k == 24 ? 64 : 128))) || g < 2)) {
-                    noc_async_read(
-                        remote(get_arg_val<uint32_t>(peers + c), base), dst + c * cols * bytes, cols * bytes);
+                if (g >= ring) {
+                    for (uint32_t j = 0; j < 8; ++j) {
+                        noc_semaphore_wait_min(count(j), g + 1 - ring);
+                    }
+                }
+            } else
+#endif
+            {
+                constexpr uint32_t cols = k / 8;
+                uint32_t dst = get_write_ptr(0);
+                uint32_t base = (k == 24 ? x_base : tiles) + (g % (k == 24 ? slots_x : ring)) * cols * bytes;
+                constexpr uint32_t peers = MOE_ASSEMBLE_UP && k == 24 ? 17 : 4;
+                for (uint32_t j = 0; j < 8; ++j) {
+                    uint32_t c = (j + bank) % 8;
+                    // Standalone probe. Once the first two W2 inputs have
+                    // been consumed, W1 slot reuse is safe. W2 can only
+                    // release the first lead+2 groups before that point.
+#if NEMO_TIMING_MASK & 2048
+                    static_assert((NEMO_TIMING_MASK & 2) && !MOE_ASSEMBLE_UP && !MOE_PAIRS);
+                    if (g < (k == 24 ? lead + 2 : 2))
+#endif
+                    {
+                        noc_semaphore_wait_min(count(c), g + 1);
+                    }
+                    if (!(MOE_LATENT_PUSH && k == 24) && (!(NEMO_TIMING_MASK & (2 | (k == 24 ? 64 : 128))) || g < 2)) {
+                        noc_async_read(
+                            remote(get_arg_val<uint32_t>(peers + c), base), dst + c * cols * bytes, cols * bytes);
+                    }
                 }
             }
             stalls.charge(1);
@@ -460,6 +503,11 @@ void kernel_main() {
             }
 #endif
             cb_push_back(0, k);
+#ifdef NEMO_FEED
+            if constexpr (k == 32) {
+                publish(4, 0, bank);
+            }
+#endif
 #if MOE_ASSEMBLE_UP
             if constexpr (k == 32) {
                 publish(4, 8, bank);
@@ -479,6 +527,11 @@ void kernel_main() {
         if constexpr (k == 24) {
             cb_wait_front(16, 4);
             stalls.charge(4);
+#ifdef NEMO_FEED
+            for (uint32_t j = 0; j < 4; ++j) {
+                feeder(j, 2 + (t - lag) % NEMO_FEED, 1);
+            }
+#endif
             publish(4, 0, bank);
             cb_pop_front(16, 4);
         } else {
@@ -511,6 +564,13 @@ void kernel_main() {
     if constexpr (deferred_ack) {
         noc_async_atomic_barrier();
     }
+#ifdef NEMO_FEED
+    if constexpr (k == 24) {
+        for (uint32_t j = 0; j < 8; ++j) {
+            noc_semaphore_wait_min(count(j), groups);
+        }
+    }
+#endif
     stalls.finish(groups);
 #endif
     events::stamp(7);

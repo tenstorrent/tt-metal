@@ -101,6 +101,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             cbs.extend(cb(i, BF16, page, k, tiny=True, rows=m) for i in (0, 17))
         else:
             slots = max(2, Pipeline.w1_lag) if k == 24 else 2
+            if k == 24 and full and full.feed:
+                slots = full.feed
             if k == 24 and 1 <= Pipeline.latent_push <= 4:
                 slots = lead
             if large and k == 32:

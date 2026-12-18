@@ -29,6 +29,10 @@ void wait(uint32_t sem, uint32_t n) {
 }
 }  // namespace
 
+#ifdef NEMO_FEED
+#include "feeder.hpp"
+#endif
+
 void kernel_main() {
     events::stamp(0);
     uint32_t first = get_arg_val<uint32_t>(0);
@@ -126,6 +130,9 @@ void kernel_main() {
         }
     }
 #if defined(NEMO_SHORTCUT_ONLY) || defined(NEMO_TWIN_SPARE)
+#ifdef NEMO_FEED
+    feed_latents(first);
+#endif
     return;
 #endif
 #ifndef NEMO_PARALLEL_ROUTE

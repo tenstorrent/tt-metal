@@ -3,6 +3,9 @@
 // TP4 latent normalization and shared+routed three-stream residual update.
 #include "../../gdp/connection/wide.hpp"
 #include "weighted.hpp"
+#ifdef NEMO_FEED
+#include "api/compute/tilize.h"
+#endif
 
 namespace {
 constexpr uint32_t latent = 17, gamma_latent = 16, normed = 15, expanded = 14;
@@ -100,6 +103,24 @@ void kernel_main() {
         cb_pop_front(gamma_w, 3);
     }
 #if defined(NEMO_SHORTCUT_ONLY) || defined(NEMO_TWIN_SPARE)
+#ifdef NEMO_FEED
+    uint32_t panels;
+    UNPACK(panels = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    MATH(panels = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    PACK(panels = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    if (panels) {
+        compute_kernel_hw_startup(25, 25, 27);
+        fast_tilize_init_with_dt<true>(25, 6, 27);
+        for (uint32_t i = 0; i < panels; ++i) {
+            cb_wait_front(25, 6);
+            cb_reserve_back(27, 6);
+            fast_tilize_block<true>(25, 6, 27);
+            cb_push_back(27, 6);
+            cb_pop_front(25, 6);
+        }
+        fast_tilize_uninit<true>(25, 27, 6);
+    }
+#endif
     return;
 #endif
 #ifndef NEMO_STREAM_TAIL
