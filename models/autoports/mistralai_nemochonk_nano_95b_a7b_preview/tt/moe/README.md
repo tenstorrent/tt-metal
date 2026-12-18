@@ -316,8 +316,12 @@ Measured (test_moe_ffn, real block 3, TP=4; us/program; A/B inside one job, sinc
 |---|---|---|---|---|
 | fixes 2+3 (router K-split at B=1, red/combine trims) | head -5.5, tail -3 | in-step 96.1 -> 93.0 (head 26.5 -> 23.4) | unchanged | default |
 | EPB=4 | experts -10 | experts -3.3, head +3.1 (gate streamers off the bank rows), program +1.7 | unchanged | opt-in |
-| SFPU passes over the occupied rows only (`NEMO_MOE_SFPU_ROWS=1`) | experts -8..-10 (B=1) | B=16 445.9 -> 433.1 (moe_rows); B=1 first version FAIL | B=16 unchanged | opt-in, B=1 fixed at eda7944 (moe_rows2) |
-| tail as one all-gather at B=1 (`NEMO_MOE_TAIL_AG=1`) | -3 | 93.1 -> 90.5 (moe_tailag) | identical (z rel 1.01e-3, gain 1.00001) | opt-in |
+| SFPU passes over the occupied rows only (`NEMO_MOE_SFPU_ROWS`) | experts -8..-10 (B=1) | B=1 93.1 -> 89.4 (moe_rows2; first version FAIL, see below); B=16 445.9 -> 433.1 (moe_rows) | identical | default (314a60d) |
+| tail as one all-gather at B=1 (`NEMO_MOE_TAIL_AG`) | -3 | 93.1 -> 90.5 (moe_tailag); with SFPU rows 87.9 (moe_rows2) | identical (z rel 1.01e-3, gain 1.00001) | default (ad4a3a8) |
+
+Whole step (moe_stepab, test_decode_step at b404fa1, both flags vs off): B=1 5.469 -> 5.309 ms/step (-0.16 ms, about
+28 x 5.7 us); B=16 20.92 -> 20.94 ms/step, so the standalone -12.7 us/program gives nothing in the step. KL and top-1
+were identical on every row (B=1 KL max 2.18e-3; B=16 KL mean 1.09e-3, max 9.28e-3, top-1 248/256).
 
 SFPU lane geometry (moe_rows): one SFPU load covers 4 DEST rows of the even or of the odd columns, so an
 iteration pair covers 4 rows. For R = 1 the pass needs 2 iterations per face, not 1. With 1, the odd columns were never

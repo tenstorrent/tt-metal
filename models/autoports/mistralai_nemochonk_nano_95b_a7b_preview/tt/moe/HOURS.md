@@ -36,3 +36,5 @@
 | relaunch after session loss: requeue moe_rows (flag A/B in one job) | 0.2 | 0.3 | |
 | prefill bucket padding: compile-per-routing check (generic_op hash: rt-arg counts only), n_valid (no experts for pad rows, slot sum zeroes them), test --pad | 0.5 | 0.4 | opt-in NEMO_MOE_PAD_SKIP; pending moe_padskip |
 | tail as one all-gather at B=1 (ViewsCB [8,32]/[1,32] views, local stats) | 1.5 | 1.0 | opt-in NEMO_MOE_TAIL_AG; pending moe_tailag |
+| SFPU rows R=1 fix (lane geometry), whole-step A/B, default flips | 0.3 | 0.3 | B=1 5.469 -> 5.309 ms/step; B=16 unchanged |
+| MoEResident mode="routes" (fused-block request: B=16 route dump under the L1 contract) | 0.1 | 0.1 | |
