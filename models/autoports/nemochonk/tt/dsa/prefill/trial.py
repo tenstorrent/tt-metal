@@ -60,6 +60,7 @@ def main():
         "parallel_select",
         "dual_sender",
         "fast_scatter",
+        "four_scatter",
         "share_short",
         "local_kv",
         "fast_tiles",

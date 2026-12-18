@@ -131,6 +131,7 @@ def bind(
     parallel_select=False,
     dual_sender=False,
     fast_scatter=False,
+    four_scatter=False,
     share_short=False,
     local_kv=False,
     local_index=0,
@@ -697,6 +698,9 @@ def bind(
     if fast_scatter:
         assert parallel_select
         cache_options.append(("FAST_SCATTER", "1"))
+    if four_scatter:
+        assert fast_scatter and tokens == 384 and n == 96 and not cold_segments
+        cache_options.append(("NEMO_FOUR_SCATTER", "1"))
     if align_cutoff:
         assert multicast_index and screen_rows and share_cutoff
         cache_options.append(("ALIGN_CUTOFF", "1"))

@@ -59,6 +59,7 @@ class DSA:
     parallel_select = False
     dual_sender = False
     fast_scatter = False
+    four_scatter = False
     share_short = False
     local_kv = False
     local_index = 0
@@ -345,6 +346,7 @@ class DSA:
                 parallel_select=self.parallel_select and parallel,
                 dual_sender=self.dual_sender and (parallel or (owned and (queries, shards) == (8, 6))),
                 fast_scatter=self.fast_scatter and parallel,
+                four_scatter=self.four_scatter and parallel,
                 share_short=self.share_short and parallel,
                 local_kv=self.local_kv and parallel,
                 local_index=self.local_index if parallel else 0,

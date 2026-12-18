@@ -11,6 +11,9 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/tilize.h"
 #include "common.hpp"
+#ifdef NEMO_FOUR_SCATTER
+#include "four_scatter.hpp"
+#endif
 #ifdef KEY_MASKS
 #include "key_masks.hpp"
 #endif
@@ -853,6 +856,17 @@ void kernel_main() {
 #endif
 #endif
         }
+#if defined(NEMO_FOUR_SCATTER) && (defined(TRISC_UNPACK) || defined(TRISC_PACK))
+        // Exactly the full direct groups which exchange_short dispatches
+        // to parallel_select. Partial groups still use the serial merge.
+        if (split_direct(end, s.count) && start + s.mine + id % SHARDS >= TOP) {
+            const auto task = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId);
+            asm volatile("fence" ::: "memory");
+            quarters::run(task);
+            asm volatile("fence" ::: "memory");
+            ckernel::mailbox_write(ckernel::ThreadId::BriscThreadId, 1);
+        }
+#endif
         for (uint32_t r = 0; r < nr; ++r) {
             const auto row = dense ? id * 8 + packed - 1 : query_row(i, id, r, rank);
             const auto n = index_tiles(length(attention_count(start + row + 1)));

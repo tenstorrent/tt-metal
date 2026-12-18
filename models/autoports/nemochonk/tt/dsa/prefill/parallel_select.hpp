@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "selection.hpp"
+#ifdef NEMO_FOUR_SCATTER
+#include "four_scatter.hpp"
+#endif
 
 namespace pf {
 static_assert(QUERIES == 4 && SHARDS == 4 && LOCAL_ROWS == 1 && TOKENS == EPOCH);
@@ -96,7 +99,7 @@ inline void parallel_select(uint32_t id, uint32_t first, uint32_t local) {
     const auto row = id % SHARDS;
     const auto end = first + QUERIES;
     const auto n = first + row + 1;
-    const auto mid = boundary(end, 2);
+    [[maybe_unused]] const auto mid = boundary(end, 2);
     const auto gate = words(get_semaphore(SELECT_GATE));
     const auto hist = get_read_ptr(CUTOFF);
     const auto scores = hist + ROW_SIZE;
@@ -117,6 +120,47 @@ inline void parallel_select(uint32_t id, uint32_t first, uint32_t local) {
     }
     noc_async_read_barrier();
     auto shared = words(counts);
+#ifdef NEMO_FOUR_SCATTER
+    if constexpr (Right) {
+        noc_semaphore_wait(gate, 2);
+        invalidate_l1_cache();
+        uint32_t winner[4], tie[4];
+        const auto p = quarters::divide(shared, winner, tie);
+        for (uint32_t j = 0; j < 4; ++j) {
+            const auto task = words(quarters::descriptor(counts, j));
+            task[0] = scores;
+            task[1] = local;
+            task[2] = scratch;
+            task[3] = boundary(end, j);
+            task[4] = j == 3 ? n : boundary(end, j + 1);
+            task[5] = winner[j];
+            task[6] = tie[j];
+            task[7] = p.digit;
+            task[8] = p.exact;
+        }
+        asm volatile("fence" ::: "memory");
+        ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, quarters::descriptor(counts, 1));
+        ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, quarters::descriptor(counts, 2));
+        noc_semaphore_set(gate, 3);
+        quarters::run(quarters::descriptor(counts, 3));
+        noc_semaphore_wait(gate, 4);
+        (void)ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);
+        (void)ckernel::mailbox_read(ckernel::ThreadId::PackThreadId);
+        invalidate_l1_cache();
+        if (!p.exact) {
+            for (uint32_t d = 0; d < 256; ++d) {
+                shared[d] = shared[d] + shared[2048 + d] + shared[4096 + d] + shared[6144 + d];
+            }
+            select<true, false, uint16_t, true, true>(scores, local, scratch, p.ties, p.wins, counts, true);
+        }
+    } else {
+        noc_semaphore_set(gate, 2);
+        noc_semaphore_wait(gate, 3);
+        invalidate_l1_cache();
+        quarters::run(quarters::descriptor(counts, 0));
+        noc_semaphore_set(gate, 4);
+    }
+#else
     if constexpr (Right) {
         noc_semaphore_wait(gate, 2);
         invalidate_l1_cache();
@@ -147,5 +191,6 @@ inline void parallel_select(uint32_t id, uint32_t first, uint32_t local) {
         scatter<false>(scores, local, scratch, 0, mid, p);
         noc_semaphore_set(gate, 4);
     }
+#endif
 }
 }  // namespace pf
