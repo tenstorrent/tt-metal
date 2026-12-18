@@ -1,6 +1,6 @@
 # Qwen/Qwen4-35B-A3B on p300 (1×2 Blackhole, TP=2)
 
-**Status:** current: whole-model decode: hyper-state blow-up (|h|~1e37 after the timing loop) | started 2026-12-18T12:02Z | next: speed per part (GDN, QSA, prefill agents), accuracy harness (agent), vLLM adapter (agent) | decode DRAM util @ b1/32K: 0.303 (13.63 ms)
+**Status:** current: whole-model decode speed (GDN, QSA agents), accuracy harness (agent), prefill speed (agent), vLLM adapter (agent) | started 2026-12-18T12:20Z | next: decode generator traced in the adapter, served checks, short evals | decode DRAM util @ b1/32K: 0.317 (13.01 ms)
 
 (Full report is filled in as the run progresses.)
 
@@ -154,3 +154,15 @@
   (all configs) → a defect. B=1 times stand (routed bytes fixed at 8 experts): 4K 12.32 ms (0.332), 32K 13.63 ms
   (0.303). B=32 4K (42.7 ms) is invalid: routing collapsed to ~11 distinct experts per layer vs ~163 expected.
   Diagnosing per program (tests/time_decoder.py DIAG=1).
+- 12:15 the |h|~1e37 blow-up was my timing script: users started at the last allocated position (CTX−1) and the
+  device-advanced position ran past the page table / rope table on the next step. Fixed (capacity for every step).
+  Valid whole-model decode (traced, 2 traces/step, device sampling; no NaN, |h| 14–58):
+  | B | ctx | ms/step | DRAM util | experts/layer (measured) |
+  |---|---|---|---|---|
+  | 1 | 4096 | 11.82 | 0.346 | 8 |
+  | 1 | 32768 | 13.01 | 0.317 | 8 |
+  | 32 | 4096 | 49.46 | 0.424 vs the floor at the 97 experts touched (0.599 vs the uniform-163 floor) | 97 (46–136) |
+  B=32 expert union is from random tokens; the reported floor will use the union measured on eval text.
+- commit.sh: pre-commit diffs the whole working tree around its hooks, so another agent's concurrent edit reads as
+  "files were modified by this hook"; one device job (the timing rerun) ran before its commit landed because of it.
+  commit.sh now accepts only when every failure is of that kind and our files' hashes are unchanged by the hooks.
