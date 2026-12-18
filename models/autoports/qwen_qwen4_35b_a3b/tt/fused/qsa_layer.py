@@ -319,7 +319,14 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
     )
     modes = [ttnn.UnpackToDestMode.Default] * 64
-    for n in ("xe", "gq", "ct", "atmp", "w2", "cs", "anw"):  # exact fp32 operands of the SFPU norm / rope / combine
+    for n in (
+        "xe",
+        "gq",
+        "ct",
+        "atmp",
+        "w2",
+        "cs",
+    ):  # exact fp32 operands of the SFPU norm / rope / combine (fp32 CBs only)
         modes[la.ids[n]] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg.unpack_to_dest_mode = modes
     roles = [
