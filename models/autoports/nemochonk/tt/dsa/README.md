@@ -951,3 +951,38 @@ score repair to full selection. At 294912-key six-region inputs
 across layers 5–64, full local list events fell from 3371–3758 to
 270–410 per 64 queries. In layer 48, 542923 tiles were examined by
 the old filter vs 224778 with a global bound.
+
+### Earlier global cutoffs for long prefills
+
+The eight captures from 1797589892 have strongly skewed scores. At
+layer 48, all 512 rows have a negative 2048th largest index score.
+Layers 64 and 57 have 460 and 172 such rows. Checking raw FP32
+scores for 64 rows per layer, the local minimum bound plus unsigned
+screening examined 3,240,515 tiles across those layers versus 1,287,614
+with global bounds and signed screening. On the synthetic six-region
+layer 48 probe 1797590044 the global variant matched every device
+head and ID at prefixes 262144, 524288 and 1048064 in 23.35, 38.93
+and 71.81 µs/token with index readback.
+
+Estimate 0.08 h for moving the four global checkpoints from multiples
+of four to approximately three, at 2048, 6144, 18432 and 61440 keys
+per shard. Each worker sees up to 174784 keys. For equal interval
+ratios the fourth root of 174784/2048 is 3.04. Number of exchanges
+at 1M and L1 usage stay fixed. Some shorter lengths now execute
+one more exchange. Target 1–3 µs/token. Use --compare-spacing for
+both global schedules on identical inputs, --compare-cutoffs for
+original vs global, or --global-cutoff --spaced-cutoff for just the
+new variant. The new variant requires --align-cutoff.
+
+Implementation and CPU tests took 0.04 h. For 128 rows across the
+eight captured layers, changing the spacing reduced examined 32-key
+tiles from 313639 to 289174, full local lists from 41 to 19, and
+local exact sorts from 12 to 9. CPU replay over 234,823,680 scores,
+including synthetic temporal stretches by repeating each 32-key
+page twice or four times, matched selected IDs. An additional
+15,736,320 synthetic scores matched with ties, both signs and six
+full fallback sorts. A 12-thread simulation exercised four rounds
+on 7,127,775 scores and 2048 thresholds. The multicast progression
+test checked 40,976 schedules and address bounds for every position
+through 1M. The replay CLI preserves identical RNG state between
+candidates for individual files, directories and globs.

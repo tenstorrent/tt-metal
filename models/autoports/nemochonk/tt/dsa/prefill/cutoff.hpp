@@ -113,11 +113,11 @@ inline void share_cutoff(
     if (processed % 2048 || rows != 8 || total <= SHARDS * (processed + 32)) {
         return;
     }
-    const uint32_t round = processed == 2048     ? 1
-                           : processed == 8192   ? 2
-                           : processed == 32768  ? 3
-                           : processed == 131072 ? 4
-                                                 : 0;
+    const uint32_t round = processed == 2048            ? 1
+                           : processed == SECOND_CUTOFF ? 2
+                           : processed == THIRD_CUTOFF  ? 3
+                           : processed == FINAL_CUTOFF  ? 4
+                                                        : 0;
     if (!round) {
         return;
     }

@@ -157,8 +157,15 @@ constexpr Scan scan(uint32_t id, uint32_t first, uint32_t start, uint32_t live) 
 #endif
     return {first, n, boundary(end, id % SHARDS), boundary(end, id % SHARDS + 1), false};
 }
+// At 1M each worker sees up to 174784 keys after sharding. Four
+// approximately threefold intervals after 2048 keys cover that range.
+// Only the last checkpoint lies within the shared multicast stream.
+#ifdef SPACED_CUTOFF
+constexpr uint32_t SECOND_CUTOFF = 6144, THIRD_CUTOFF = 18432, FINAL_CUTOFF = 61440;
+#else
+constexpr uint32_t SECOND_CUTOFF = 8192, THIRD_CUTOFF = 32768, FINAL_CUTOFF = 131072;
+#endif
 #ifdef ALIGN_CUTOFF
-constexpr uint32_t FINAL_CUTOFF = 131072;
 // Count from each worker's first key to a fixed shared page on the
 // shard. The extra distance is at most ceil(16 * 5 / 6) = 14 pages.
 constexpr uint32_t cutoff_lag(uint32_t id, uint32_t rank, uint32_t total, uint32_t nr) {

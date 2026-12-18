@@ -73,6 +73,7 @@ def run(
     multicast_quarters,
     align_cutoff,
     global_cutoff,
+    spaced_cutoff,
     parallel_select,
     dual_sender,
     fast_scatter,
@@ -232,6 +233,7 @@ def run(
         multicast_quarters=multicast_quarters,
         align_cutoff=align_cutoff,
         global_cutoff=global_cutoff,
+        spaced_cutoff=spaced_cutoff,
         parallel_select=parallel_select,
         dual_sender=dual_sender,
         fast_scatter=fast_scatter,
@@ -501,11 +503,17 @@ def check_case(mesh, args, ckpt, path):
         other = torch.load(a.regions / f"layer_{a.layer:02d}.pt", map_location="cpu", weights_only=True)
         alternate = projections(other["attention_input"], w)
         regions = torch.cat([alternate[3], tensors[3]])[:1020].chunk(6)
+    if a.compare_spacing:
+        variants = [(True, False), (True, True)]
+    elif a.compare_cutoffs:
+        variants = [(False, False), (True, a.spaced_cutoff)]
+    else:
+        variants = [(a.global_cutoff, a.spaced_cutoff)]
     for p in a.prefix:
         state = torch.get_rng_state()
-        for global_cutoff in (False, True) if a.compare_cutoffs else (a.global_cutoff,):
+        for global_cutoff, spaced_cutoff in variants:
             torch.set_rng_state(state)
-            print("layer", a.layer, "prefix", p, "global cutoff", global_cutoff, flush=True)
+            print("layer", a.layer, "prefix", p, "global cutoff", global_cutoff, "spaced", spaced_cutoff, flush=True)
             run(
                 mesh,
                 p,
@@ -561,6 +569,7 @@ def check_case(mesh, args, ckpt, path):
                 a.multicast_quarters,
                 a.align_cutoff,
                 global_cutoff,
+                spaced_cutoff,
                 a.parallel_select,
                 a.dual_sender,
                 a.fast_scatter,
@@ -590,6 +599,7 @@ def main():
     parser.add_argument("--multicast-quarters", action="store_true")
     parser.add_argument("--align-cutoff", action="store_true")
     parser.add_argument("--global-cutoff", action="store_true")
+    parser.add_argument("--spaced-cutoff", action="store_true")
     cases = parser.add_mutually_exclusive_group()
     cases.add_argument("--regions", type=Path, help="Project six non-overlapping segments from two golden inputs")
     cases.add_argument(
@@ -599,7 +609,11 @@ def main():
         nargs="+",
         help="Replay every supplied capture, directory or glob on one mesh",
     )
-    parser.add_argument(
+    compare_modes = parser.add_mutually_exclusive_group()
+    compare_modes.add_argument(
+        "--compare-spacing", action="store_true", help="Run global cutoff at both spacings with identical inputs"
+    )
+    compare_modes.add_argument(
         "--compare-cutoffs", action="store_true", help="Run original then global cutoff with identical inputs"
     )
     parser.add_argument("--parallel-select", action="store_true")

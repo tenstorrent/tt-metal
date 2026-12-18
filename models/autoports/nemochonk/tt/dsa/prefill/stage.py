@@ -47,6 +47,7 @@ class DSA:
     multicast_quarters = False
     align_cutoff = False
     global_cutoff = False
+    spaced_cutoff = False
     parallel_select = False
     dual_sender = False
     fast_scatter = False
@@ -175,6 +176,7 @@ class DSA:
                     multicast_quarters=self.multicast_quarters,
                     align_cutoff=self.align_cutoff,
                     global_cutoff=self.global_cutoff,
+                    spaced_cutoff=self.spaced_cutoff,
                     row_max=self.row_max,
                     multicast_halves=self.multicast_halves,
                     multicast_tiles=self.multicast_tiles,

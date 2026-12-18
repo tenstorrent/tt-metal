@@ -101,6 +101,7 @@ def bind(
     multicast_quarters=False,
     align_cutoff=False,
     global_cutoff=False,
+    spaced_cutoff=False,
     parallel_select=False,
     dual_sender=False,
     fast_scatter=False,
@@ -376,6 +377,9 @@ def bind(
     if global_cutoff:
         assert screen_rows and fine_cutoff and shards == 6
         cache_options.append(("GLOBAL_CUTOFF", "1"))
+    if spaced_cutoff:
+        assert global_cutoff and align_cutoff
+        cache_options.append(("SPACED_CUTOFF", "1"))
     if scan_profile:
         assert timing is not None and own_queries and queries == 8 and pos.shape[-1] <= 256
         assert split_merge and share_cutoff and prefetch_index and not (peer_index or tagged_index or split_direct)
