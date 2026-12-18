@@ -44,3 +44,12 @@ Nobody listened. All times PST (2026-12-17).
 5. `ttp obligation progress o1133 ...`, `ttp obligation receipt o1133 "<evidence>" --milestone flash-wording-rows`.
 6. result.json in this run's folder: `no_push`, `cells` (14), `message` for chat say-8f053ed8.
 First-pass line: a wording holds when likeness >= 0.45 on at least 2 of 3 seeds, pitch 100-135 Hz, line >= 9 of 11 words, scene still the cartoon scene.
+
+## State 18:52 PST 12-17 (after the 4th compaction)
+- blx04 job 502 (the one job, 14 clips) runs since 18:47 PST; 5 clips saved at 18:51 PST. Chain: `ttp detach chain2089-w1`; done marker `/home/smarton/fasth3/data/t2089/kit/chain2089-w1.done` (0 = complete).
+- New: `scratch/table2089.py <job rows.jsonl> <sound folder>...` prints one line per clip, the stop check and the first-pass line per arm.
+- Next: 1) stop check read: `NO17=1 tt-project/t2089/scratch/sound2089.sh w1 'flash-word-[JK]' stop`, then
+  `python3 tt-project/t2089/scratch/table2089.py /home/smarton/fasth3/data/t2089/out/w1/rows.jsonl /home/smarton/fasth3/data/t2089/sound/stop`;
+  2) if it passes: `NO17=1 tt-project/t2089/scratch/sound2089.sh w1 'flash-word-?[W123]' arms`, frames sheet with `scratch/look2089.py`, look at it;
+  3) notes FIRST and ROWS, obligation progress and receipt (o1133, milestone flash-wording-rows), box hours check, result.json with `no_push`, `cells`, `message`.
+- Nobody listened to any clip.
