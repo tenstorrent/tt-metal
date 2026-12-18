@@ -12,7 +12,7 @@ PCC per die against torch on the device-rounded operands. Cases: both paths, b r
 a bias, the operands' dtypes, every split plan kind forced through CCL_MM_PLAN, tt-metal's signature (with chunks), the
 refusals (an activation with the ternary, mismatched shapes). The reduce-scatter's addcmul (on the RS output,
 minimal_matmul_strided_reduce_scatter_async) runs in the RS's last step (tt-metal's ring strided RS program, rs_tern) on
-a closed ring, the output placed as asked (DRAM / L1 interleaved, L1 width-sharded)."""
+a closed ring (DRAM / L1 interleaved output; a sharded one by one conversion after, beyond tt-metal)."""
 import math
 
 import pytest
@@ -284,7 +284,7 @@ def test_ag_addcmul_refusals(mesh_device, device_params, axis):
 def test_mmrs_addcmul(mesh_device, device_params, axis, brow, s, S, Kr, N, omc):
     n = ngroups(axis)[1]
     rs_mc = ttnn.DRAM_MEMORY_CONFIG
-    if omc == "l1_width":  # the RS writer places the output as asked (as tt-metal's MMRS)
+    if omc == "l1_width":  # written interleaved, then one to_memory_config (beyond tt-metal: defect T-5)
         if (N // n) % (8 * 32) or brow is False or s != 1.0:
             pytest.skip("one l1_width case per shape (N / n over 8 cores in whole tiles)")
         crs = ttnn.num_cores_to_corerangeset(8, mesh_device.compute_with_storage_grid_size(), True)
@@ -308,8 +308,8 @@ def test_mmrs_addcmul(mesh_device, device_params, axis, brow, s, S, Kr, N, omc):
     io = (amm()._op().automatmul_last_info(cw.layout) or {}).get("io") or []
     print(f"GCL5 mmrs addcmul S={S} N={N} brow={brow} s={s} omc={omc}: io {io}")
     # native on a closed ring; off one (beyond tt-metal's Ring-only MMRS) the recorded ttnn.addcmul after the RS
-    assert all("not a closed ring" in e for e in io if "addcmul" in e), f"rs addcmul after: {io}"
-    if omc == "l1_width":
+    assert all("not a closed ring" in e for e in io if "ttnn.addcmul" in e), f"rs addcmul after: {io}"
+    if omc == "l1_width":  # (tt-metal's strided RS writer does not build with a sharded output: one conversion)
         assert rs.memory_config().memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED
     check(mm, lambda d: xs[d].reshape(S, Kr) @ Wr[rank_of(axis, d)] + bias_r[rank_of(axis, d)], 0.998, "mmrs mm")
     check(rs, lambda d: ar[d] + s * rs_ref(axis, xs, Wr, d, bias_r) * br[d], 0.997, f"mmrs addcmul brow={brow}")

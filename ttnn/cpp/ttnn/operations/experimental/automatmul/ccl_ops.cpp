@@ -1557,10 +1557,12 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
         const Tensor ta = check_tern(*tern_a, f.M, Nr, false, "addcmul_input_tensor1");
         const Tensor tb = check_tern(*tern_b, f.M, Nr, true, "addcmul_input_tensor2", &row);
         // native: the ring strided RS with its fused addcmul (rs_tern, tt-metal's MMRS RS step) on a closed ring with
-        // the operands in p's dtype, the output placed as asked (the RS writer's accessor; as tt-metal's MMRS). Off a
-        // closed ring (tt-metal's MMRS: Ring only) the RS as below, then one ttnn.addcmul (beyond tt-metal). Operands
-        // in another dtype: see DESIGN.md 2.73 (tt-metal's RS step reads them in p's format and page size)
-        const auto omc = place.convert_to.value_or(place.mc);
+        // the operands in p's dtype, into an interleaved output (DRAM / L1, as asked). A sharded memory_config: written
+        // interleaved, then one to_memory_config (beyond tt-metal: its strided RS writer does not build with a sharded
+        // output, defect T-5). Off a closed ring (tt-metal's MMRS: Ring only) the RS as below, then one ttnn.addcmul
+        // (beyond tt-metal). Operands in another dtype: the same (tt-metal returns wrong data there, T-4; DESIGN.md 2.73)
+        const bool conv = place.convert_to.has_value() && !user_out;
+        const auto omc = place.mc;
         if (ring.geo.ring && ta.dtype() == f.x.dtype() && tb.dtype() == f.x.dtype()) {
             auto& st = g_rs_sems[mesh->id()];
             if (st.rs.empty()) {
@@ -1593,6 +1595,14 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
             inter.deallocate(true);
             if (user_out) {
                 return *output;
+            }
+            if (conv) {
+                Tensor y = r.at(1);
+                Tensor z = ttnn::to_memory_config(y, *place.convert_to);
+                y.deallocate(true);
+                add_io(*w.layout, "rs addcmul out: sharded placement by one to_memory_config (tt-metal's strided RS "
+                                  "writer does not build with a sharded output: beyond tt-metal)");
+                return unfold(z, f);
             }
             return unfold(r.at(1), f);
         }
