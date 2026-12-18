@@ -100,7 +100,9 @@ void kernel_main() {
             const uint32_t trid = (issued % num_bufs) + 1;
             noc_async_read_set_trid(trid);
             for (uint32_t p = 0; p < pages_per_block; ++p) {
+#ifndef P4_ABL_NOREAD  // timing ablation only: no DRAM reads, compute on whatever the ring holds
                 noc_async_read_one_packet_with_state_with_trid(base, src_off, wr, trid);
+#endif
                 src_off += page_bytes;
                 wr += page_bytes;
             }
