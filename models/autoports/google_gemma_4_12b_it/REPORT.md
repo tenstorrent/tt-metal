@@ -1,4 +1,4 @@
-STATUS: current item: served validation of 9064e748ec4 (fused KV update for B<=4, compact P4 all-reduces) | started at: 2026-12-18T21:51Z | next item: P4 split-K helper cores (b16 compute-bound gate/up) | latest decode DRAM util @ b1/32K: 0.752 (75.2% of the DRAM floor; target 40%)
+STATUS: current item: decode weight rings (28-block rings in P1/P4, cross-program ring preload P4->P1 and P2->P4) | started at: 2026-12-18T22:30Z | next item: served validation of the ring build, then P1 x hand-off from P4 | latest decode DRAM util @ b1/32K: 0.780 (78.0% of the DRAM floor; target 40%)
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
