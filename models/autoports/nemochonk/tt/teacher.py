@@ -24,7 +24,7 @@ def teacher(mesh, model, cache, folder, limit, context, compact=False):
     for k, layer in zip(model.pattern, model.layers):
         if k == "M":
             layer.stage.compact = compact
-    rt = Runtime(mesh)
+    rt = Runtime(mesh, sampler=False)
     data = load("tokens")
     tokens = data["input_ids"][:limit]
     ref = load("logits")

@@ -113,7 +113,7 @@ class Model:
 
     def warmup_prefill(self, cache):
         """Single-token chunks use the same fused programs as decode. Only project the final row."""
-        rt = self.prefill_runtime = Runtime(self.mesh)
+        rt = self.prefill_runtime = Runtime(self.mesh, sampler=False)
         self.prefill_tokens = rt.zeros(1, 32, unsigned=True)
         self.prefill_pos = rt.zeros(1, 32)
         self.prefill_ids = rt.zeros(1, 32)

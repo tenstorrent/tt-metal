@@ -22,6 +22,7 @@ TARGET = f"models.autoports.nemochonk.serving.adapter:{ARCH}"
 def options(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--path", type=Path, default=os.environ.get("NEMO_MODEL_PATH", DEFAULT_PATH))
+    parser.add_argument("--cache", type=Path, help="existing or new TT packed-weight cache")
     parser.add_argument("--port", type=int, default=8187)
     parser.add_argument("--standin", action="store_true", help="exercise TT scheduler with a CPU random model")
     parser.add_argument("--context", type=int, default=32768)
@@ -61,6 +62,7 @@ def command(args, directory):
         "VLLM_SERVER_DEV_MODE": "1",
         "HF_HUB_OFFLINE": "1",
         "NEMO_MODEL_PATH": str(model),
+        "NEMO_CACHE_DIR": str(args.cache.resolve()) if args.cache else "",
         "NEMO_STANDIN": str(int(args.standin)),
         "NEMO_KV_TOKENS": str(args.kv_tokens),
         "NEMO_STATS": str(args.stats.resolve()) if args.stats else "",

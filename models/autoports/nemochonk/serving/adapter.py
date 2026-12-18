@@ -46,11 +46,13 @@ class NemoChonkForCausalLM:
         else:
             from ..tt.generator import Generator
 
+        cache_dir = os.getenv("NEMO_CACHE_DIR") if os.getenv("NEMO_STANDIN") != "1" else None
         generator = Generator(
             mesh_device=mesh_device,
             model_path=Path(os.environ["NEMO_MODEL_PATH"]),
             max_batch_size=max_batch_size,
             max_seq_len=max_seq_len,
+            **({"cache_dir": Path(cache_dir)} if cache_dir else {}),
         )
         return cls(generator, max_batch_size, hf_config.vocab_size)
 

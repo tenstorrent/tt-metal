@@ -9,10 +9,10 @@ from ..serving.sampler.device import Sampler
 
 
 class Runtime:
-    def __init__(self, mesh):
+    def __init__(self, mesh, *, sampler=True):
         self.mesh = mesh
         self.mapper = ttnn.ReplicateTensorToMesh(mesh)
-        self.sampler = Sampler(mesh)
+        self.sampler = Sampler(mesh) if sampler else None
         first = ttnn.MeshCoordinate(0, 0)
         self.read_range = ttnn.MeshCoordinateRange(first, first)
 
