@@ -220,6 +220,7 @@ class NemoGenerator:
             self.model.prefill_row(ids, 0, self.model.dummy_slot, pt, want_hidden=False)
             ttnn.synchronize_device(self.mesh)
             done[b] = round(time.perf_counter() - t, 2)
+            print(f"[nemochonk] warm prefill bucket {b}: {done[b]} s", flush=True)  # progress for the job watchdog
         # continuations (start > 0: prefix-cache hits, chunked prompts) take other GDP/MoE/MQA program shapes: one per
         # bucket at start = one block, same dummy slot and blocks
         bs = self.block_size
@@ -232,6 +233,7 @@ class NemoGenerator:
             self.model.prefill_row(ids, bs, self.model.dummy_slot, pt, want_hidden=False)
             ttnn.synchronize_device(self.mesh)
             done[f"{bs}+{b}"] = round(time.perf_counter() - t, 2)
+            print(f"[nemochonk] warm prefill continuation {bs}+{b}: {done[f'{bs}+{b}']} s", flush=True)
         if os.environ.get("NEMOCHONK_PREFILL_P0_BUCKETS", "0") != "0":
             # the MQA shape-stable path's start-dependent programs (every chunk bucket x key bucket x alignment),
             # shared by all MQA layers; warmed on one layer with a scratch cache
