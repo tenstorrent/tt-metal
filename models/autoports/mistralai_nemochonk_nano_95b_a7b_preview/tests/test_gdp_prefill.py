@@ -1,0 +1,160 @@
+"""GDP prefill on device vs the fp32 CPU reference (reference/model.py), then decode continuing from its state.
+
+Cases (block-`--block` inputs from real text through the embedding, block 0 by default):
+  1. prefill T1 tokens from zero state           -> y (sum of the 4 chip partials) and final state vs reference
+  2. prefill T2 more tokens (start_pos = T1)      -> chunked-prefill continuation
+  3. prefill with padding (n_valid < T)           -> state hand-off uses only the valid rows
+  4. --decode N decode steps on the prefilled state (decode stage kernel) -> p vs fp64 reference
+  --time L1,L2,...: per-stage times of a prefill of L tokens (synchronized marks) and total.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+
+import torch
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+import ttnn  # noqa: E402
+
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import ckpt  # noqa: E402
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.gdp import decode as gd  # noqa: E402
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.gdp import prefill as gp  # noqa: E402
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.test_gdp_decode import (  # noqa: E402
+    block0_inputs,
+    text_ids,
+)
+
+REFDIR = os.path.join(os.path.dirname(__file__), "..", "reference")
+
+
+def rel(a, b):
+    a, b = a.double(), b.double()
+    return ((a - b).norm() / b.norm().clamp_min(1e-30)).item()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--block", type=int, default=0)
+    ap.add_argument("--t1", type=int, default=128)
+    ap.add_argument("--t2", type=int, default=96)
+    ap.add_argument("--decode", type=int, default=32)
+    ap.add_argument("--time", default="")
+    a = ap.parse_args()
+    sys.path.insert(0, REFDIR)
+    import model as ref
+
+    block = ckpt.blocks()[a.block]
+    T1, T2, ND = a.t1, a.t2, a.decode
+    ids = text_ids(T1 + T2 + ND + 8)
+    H = block0_inputs(block, ids[: T1 + T2 + ND])  # [N, 3072] bf16 values
+    R = ref.Reference(threads=12)
+    st = R.new_state()
+    w = gd.GdpWeights(block)
+
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4))
+    try:
+        pw = gp.GdpPrefillWeights(mesh, block, host=w)
+        state = gd.GdpState(mesh, slots=4)
+        slot = 2
+        dec = gd.GdpDecode(mesh, w, state=state)
+
+        def run_prefill(hrows, start, n_valid=None):
+            T = hrows.shape[0]
+            Tp = (T + 31) // 32 * 32
+            hp = torch.zeros(1, 1, Tp, 3072)
+            hp[0, 0, :T] = hrows
+            ht = ttnn.from_torch(hp, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+            y = gp.gdp_prefill(pw, ht, state, slot, start, n_valid=T if n_valid is None else n_valid)
+            yd = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).float()  # [4,1,Tp,3072]
+            return yd.sum(0)[0, :T]
+
+        def check_state(tag):
+            Sd, Cd = dec.get_state(slot)
+            S_err = max(rel(Sd[h], st.gdp_S[a.block][h]) for h in range(24))
+            C_err = rel(Cd, st.gdp_conv[a.block])
+            print(f"[gdp-prefill] {tag}: state relerr max/head {S_err:.3e}; conv state relerr {C_err:.3e}", flush=True)
+            return S_err
+
+        # 1. from zero
+        y_ref = R.gdp(a.block, H[:T1], st, None)
+        y_dev = run_prefill(H[:T1], 0)
+        print(f"[gdp-prefill] RESULT case1 T={T1}: y relerr {rel(y_dev, y_ref):.3e}", flush=True)
+        check_state("case1")
+        # 2. continuation
+        y_ref = R.gdp(a.block, H[T1 : T1 + T2], st, None)
+        y_dev = run_prefill(H[T1 : T1 + T2], T1)
+        print(f"[gdp-prefill] RESULT case2 continuation T={T2} from {T1}: y relerr {rel(y_dev, y_ref):.3e}", flush=True)
+        check_state("case2")
+        # 4. decode continuing from the prefilled state
+        stab = gd.slot_table(mesh, [slot])
+        Wd = [gd.projection_weight(w, c).bfloat16().double() for c in range(gd.TP)]
+        S_ref = st.gdp_S[a.block].double().clone()
+        C_ref = st.gdp_conv[a.block].bfloat16().double().clone()
+        Sh = [S_ref[h] for h in range(24)]
+        Ch = [C_ref[:, gd.local_channels(h)] for h in range(24)]
+        errs = []
+        for t in range(ND):
+            hrow = H[T1 + T2 + t].double()
+            host = torch.zeros(gd.TP, 1, 32, gd.PROJ_W)
+            proj = [(hrow @ Wd[c]).bfloat16().float() for c in range(gd.TP)]
+            for c in range(gd.TP):
+                host[c, 0, 0] = proj[c]
+            pt = ttnn.to_device(ttnn.from_torch(host, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                                mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0)), mesh)
+            out = dec(pt, stab, 1)
+            pd = ttnn.to_torch(out, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).float()
+            for c in range(gd.TP):
+                for h in range(gd.H_LOCAL):
+                    Hh = c * gd.H_LOCAL + h
+                    p, Ch[Hh], Sh[Hh], _ = gd.reference_step(proj[c], Ch[Hh], Sh[Hh], w, c, h)
+                    errs.append(rel(pd[c, 0, 0, 64 * h : 64 * h + 64], p))
+        if ND:
+            e = torch.tensor(errs)
+            print(f"[gdp-prefill] RESULT decode after prefill ({ND} steps): p relerr max {e.max():.3e} "
+                  f"median {e.median():.3e}", flush=True)
+        # 3. padded prefill from zero on a fresh slot
+        st3 = R.new_state()
+        Tv = T1 - 28
+        R.gdp(a.block, H[:Tv], st3, None)
+        run_prefill(H[:T1], 0, n_valid=Tv)
+        Sd, Cd = dec.get_state(slot)
+        S_err = max(rel(Sd[h], st3.gdp_S[a.block][h]) for h in range(24))
+        C_err = rel(Cd, st3.gdp_conv[a.block])
+        print(f"[gdp-prefill] RESULT case3 padded ({Tv} of {T1}): state relerr {S_err:.3e}, conv relerr {C_err:.3e}")
+
+        for L in [int(x) for x in a.time.split(",") if x]:
+            hp = torch.randn(1, 1, L, 3072) * 0.5
+            ht = ttnn.from_torch(hp, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+            for rep in range(2):
+                marks = []
+                ttnn.synchronize_device(mesh)
+                t0 = time.time()
+
+                def mark(name):
+                    ttnn.synchronize_device(mesh)
+                    marks.append((name, time.time()))
+
+                gp.gdp_prefill(pw, ht, state, slot, 0, timer=mark)
+                ttnn.synchronize_device(mesh)
+                t1 = time.time()
+                gp.gdp_prefill(pw, ht, state, slot, 0)
+                ttnn.synchronize_device(mesh)
+                t2 = time.time()
+            prev = t0
+            parts = []
+            for name, tm in marks:
+                parts.append(f"{name} {1e3 * (tm - prev):.2f}")
+                prev = tm
+            print(f"[gdp-prefill] RESULT time L={L}: total {1e3 * (t2 - t1):.2f} ms (unsynced) | "
+                  f"synced parts ms: {', '.join(parts)}", flush=True)
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+if __name__ == "__main__":
+    main()
