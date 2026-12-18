@@ -170,6 +170,32 @@ def test_sdpa_chunked_ksplit(device, b, nh, nkv, d, S, P, sinks, k_splits):
         assert torch.equal(again, got_h), "the same inputs gave different bits"
 
 
+@pytest.mark.parametrize("k_splits", [4, 8])
+@pytest.mark.parametrize("P", [0, 512], ids=["P0", "P512"])
+def test_sdpa_chunked_ksplit_empty_slices(device, P, k_splits):
+    """Units with fewer K chunks than splits (a short or empty prefix, k chunks of 512 over Q chunks of 32 rows) leave
+    some senders with an empty slice: they still take part in the ready / ack handshake, and each core group runs many
+    units, so a stale or skipped hand-off would hang or corrupt a later unit. Checked against torch and k_splits = 1
+    over two calls (the second with new Q), and for repeatability."""
+    inp = _Resume(device, 1, 16, 2, 64, 1024, P, True, seed=17 + P + k_splits)
+    for call in range(2):
+        qh, qt = inp.q()
+        got_h = ttnn.to_torch(inp.run(qt, k_splits, 32, 512)).float()
+        k1_h = ttnn.to_torch(inp.run(qt, 1, 32, 512)).float()
+        assert torch.isfinite(got_h).all(), "NaN / Inf in the K-split output"
+        ref = inp.reference(qh)
+        pcc, pcc_k1 = _pcc(got_h, ref), _pcc(k1_h, ref)
+        diff1 = (got_h - k1_h).abs().max().item()
+        logger.info(
+            f"call {call}: PCC vs torch {pcc:.6f} (k_splits=1: {pcc_k1:.6f}), max |diff| vs k_splits=1 {diff1:.4g}"
+        )
+        assert pcc >= PCC_VS_TORCH, f"PCC vs torch {pcc}"
+        assert pcc >= pcc_k1 - PCC_SLACK, f"PCC vs torch {pcc} below k_splits=1's {pcc_k1}"
+        assert diff1 <= MAX_DIFF_VS_K1, f"max |diff| vs k_splits=1 {diff1}"
+        again = ttnn.to_torch(inp.run(qt, k_splits, 32, 512)).float()
+        assert torch.equal(again, got_h), "the same inputs gave different bits"
+
+
 def test_sdpa_chunked_ksplit_legacy_start(device):
     """The legacy int chunk_start_idx gives the same bits as the chunk start tensor."""
     inp = _Resume(device, 1, 16, 2, 64, 256, 8192, True, seed=3)
