@@ -91,3 +91,21 @@ tap0' = T1|T0, active rows from the new value, inactive rows from the old tap), 
 (as ple_layer). Hyper-state rows of inactive slots are don't-care.
 Test MASK=1 (random mask, slot 0 active): inactive S and conv rows bit-identical on both chips, active rows match
 the golden as before, at B=1, B=32 and EMB=1 B=32. Cost: none measurable (B=32 end 757.8k vs 758.1k ticks).
+
+**Inactive users skip the state step (job 11, 9aea7cf681f).** Before, only the S write was skipped: the S read and
+the per-user compute (~11 us per user on each v-head core) ran for all B users, so a B=32 program with 1 active slot
+cost the same as with 32 (493 us in trace vs 153 us at B=1).
+- Now NCRISC reads the mask page into cb_act (all ones without a mask) and reads S only for active users.
+- TRISC reads the mask from cb_act (read_tile_value) and runs `user_step2` only for active users; `first` is the
+  first active user.
+- BRISC waits for the same page and writes and pops cb_sn only for active users.
+- If no user is active, user 0 runs (its S is not written), so the out-norm still gets an O tile.
+- Inactive users' O rows stay 0, so their out rows are don't-care. The test checks gdn out on active rows only.
+
+Results:
+- Unit, B=32: active rows' hout, S and conv are bit-identical to the unmasked run for MASK=1 (16 active), MASKN=1
+  and MASKN=2. Inactive S and conv rows are untouched. Layer end at 1 active: 181k ticks.
+- Whole model, B=32 trace (MOE_RT_STATIC=1, tests/run_res.py, logs/job18.log): ACTIVE=1 28.9 -> 18.3 ms, ACTIVE=2
+  29.4 -> 19.8 ms, ACTIVE=32 unchanged (42.3 ms with STATIC=1).
+  - The active rows' final hyper state and tokens are bit-identical to ACTIVE=32 after 30 traced + 300 host steps.
+  - All three HOST=300 loops ran OK.

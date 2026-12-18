@@ -201,7 +201,7 @@ def main():
         A = [b for b in range(B) if act[b]]  # rows checked against the golden (active, < B)
         for c in range(2):
             px = pcc(dbgx[c, :B], gold["xa"][:B])
-            po = pcc(dbgo[c, :B], gold["o"][c][:B])
+            po = pcc(dbgo[c, A], gold["o"][c][A])  # inactive users run no state step: their out rows are don't-care
             ph = pcc(hout[c, A] - h[A], gold["hn"][A] - h[A])
             ps = pcc(S[c, A], gold["S"][c][A])
             cse = (cs[c][:, A] - gold["cs"][c][:, A]).abs().max().item()  # rows >= B are not defined
