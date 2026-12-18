@@ -418,11 +418,12 @@ class HYV4EngineForCausalLM:
             # pool frames to hold max_batch_size sequences up to max_seq_len
             # (+1 for vLLM's null block 0), paired with TTScheduler capping
             # total KV-holding requests on kv_consumer to max_num_seqs.
-            need_no_preempt = int(max_batch_size) * (-(-int(max_seq_len) // FRAME)) + 1
+            frames_per_seq = -(-int(max_seq_len) // FRAME)
+            need_no_preempt = int(max_batch_size) * frames_per_seq + 1
             if frames < need_no_preempt:
                 raise ValueError(
                     f"HY4_VLLM engine class [role=decode]: {POOL_ENV}={frames} is below full-capacity "
-                    f"{need_no_preempt} ({max_batch_size} seqs x {-(-int(max_seq_len) // FRAME)} frames + null block). "
+                    f"{need_no_preempt} ({max_batch_size} seqs x {frames_per_seq} frames + null block). "
                     "Decode-only builds have no prefill stack to recompute preempted requests (temporary guard until "
                     "host-RAM KV frame swap is integrated); raise HY4_VLLM_POOL_FRAMES, lower --max-num-seqs or "
                     "--max-model-len, or launch with kv_role='kv_both'."
@@ -957,8 +958,9 @@ class HYV4EngineForCausalLM:
                 if not is_one_token_tail:
                     raise RuntimeError(
                         f"HYV4EngineForCausalLM(role='decode') has no prefill stack; received prefill chunk "
-                        f"[{start}, {end}) (final={final[i]}) for row {i}. Route prompts through P or ensure "
-                        "HY4_VLLM_POOL_FRAMES avoids preemption on D."
+                        f"[{start}, {end}) (final={final[i]}) for row {i}. Route prompts through P, set "
+                        "kv_load_failure_policy='fail' so failed KV transfers do not fall back to recompute, "
+                        "and ensure HY4_VLLM_POOL_FRAMES avoids preemption on D."
                     )
                 frames = self._frames(page_table[i], -(-end // FRAME))
                 firsts[slots[i]] = (frames, int(tokens[i, end - 1]), end - 1)

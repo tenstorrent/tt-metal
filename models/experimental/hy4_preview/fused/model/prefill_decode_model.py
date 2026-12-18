@@ -147,6 +147,9 @@ DRAFTER_MB = 320
 # chip each in place of 1,417; fused/model DecodeModel(shard_tables=True)): what the decode range then needs less,
 # MiB a chip, a table
 TABLE_SHARD_MB = 1370
+# role="prefill": tiny reserve outside _capture_free so KvCopy plan buffers (~12 KB) allocate cleanly after the
+# prefill stack's capture without intersecting its capture work area.
+PREFILL_ONLY_RESERVE_MB = 1
 MTP_TABLE_DIR = os.environ.get("HY4_MTP_TABLE_DIR", "generated/hy4_preview/weights/mtp")
 
 
@@ -444,7 +447,14 @@ class PrefillDecodeModel:
         attached inside the decode range before the warm-up (Drafter.attach_serving: the drafter's state, D-in, the
         correction with that step head, the pass as the traces of spec 3.4 R4); needs the walk (HY4_DM_WALK=1).
         The warm-up then compiles and captures the four traces (section, step, verify4, verify2). None: as before
-        (a test attaches what it needs through on_decode_built)."""
+        (a test attaches what it needs through on_decode_built).
+        role: "both" (default): prefill stack(s) + decode model. "prefill": prefill stack(s) + pool + KvCopy only (no
+        decode model; requires pool_frames= and refuses draft_steps, dfly, drafter, attach_drafter). "decode": decode
+        model + pool only (no prefill stack or workbench; requires pool_frames= and refuses MTP draft_steps /
+        prompt_entries so frame geometry matches role="prefill").
+        fp8_rounding: None (default) or "truncate" / "nearest" (or enum with that value). Selects the decode append
+        form when no prefill stack is built (role="decode", defaulting to HY4_KV_FP8_ROUNDING or "truncate"), and is
+        checked for agreement with built stacks and HY4_KV_FP8_ROUNDING on every role."""
         assert drafter is None or dfly, "a draft section: dfly=True"
         t0 = time.perf_counter()
         if prefill_grid is not None:  # (the class default: the stripe period)
@@ -513,6 +523,11 @@ class PrefillDecodeModel:
             assert (
                 draft_steps is None and not dfly and drafter is None and attach_drafter is None
             ), "PrefillDecodeModel(role='prefill') builds no decode model (no draft_steps, dfly, or drafter)"
+        if self.role == "decode":
+            assert draft_steps is None and not prompt_entries, (
+                "PrefillDecodeModel(role='decode') refuses MTP draft_steps / prompt_entries: "
+                "role='prefill' builds no MTP slot, so pool frame geometry and prompt entries would not match"
+            )
         from models.experimental.hy4_preview.checkpoint import checkpoint
         from models.experimental.hy4_preview.fused.model.decode_model import resolve_latent_eps
 
@@ -672,9 +687,9 @@ class PrefillDecodeModel:
             if has_decode and (has_prefill or pool_frames == "auto"):
                 self.reserve = RS.DramReserve(mesh_device, reserve // banks)
             elif not has_decode and self.pooled:
-                # Hold a tiny 1 MB reserve outside _capture_free so KvCopy plan buffers (~12 KB) can be allocated
+                # Hold a tiny reserve outside _capture_free so KvCopy plan buffers (~12 KB) can be allocated
                 # after runtime.capture_trace(caches) without intersecting the prefill stack's capture work area.
-                self.reserve = RS.DramReserve(mesh_device, (1 << 20) // banks)
+                self.reserve = RS.DramReserve(mesh_device, (PREFILL_ONLY_RESERVE_MB << 20) // banks)
             need = PREFILL_WORK_MB.get(self.layers, 960) + (SHARED_WORK_MB if self.shared_layers else 0)
             if work_mb is not None:
                 need = int(work_mb)
