@@ -104,6 +104,7 @@ def configure_weights():
         split_experts(Model, MoE, Pipeline, Prompt, bf16_million=os.getenv("NEMO_BF16_MILLION") == "1")
         Model.conversation_pool = os.getenv("NEMO_CONVERSATION_POOL") == "1"
         Prompt.local_plans = os.getenv("NEMO_LOCAL_PLANS") == "1"
+        Prompt.short_fourth = 3 if os.getenv("NEMO_SHORT_FOURTH") == "1" else 0
         Prompt.local_reads = {}
         if read := os.getenv("NEMO_EXPERT_READ"):
             from ..tt.compare_prompt import local_schedules

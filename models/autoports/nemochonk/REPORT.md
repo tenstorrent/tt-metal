@@ -1,4 +1,4 @@
-Current item: Fit B1 expert reads into the GDP tail after projection traffic | Started 2026-12-18T23:03:11Z | Next: Compare GDP output placement and T128 projections | B1 32768 decode DRAM utilization: 67.153% forward, 66.916% sampled (1797634904, split, full shared W1)
+Current item: Verify the fourth T128 expert stream and GDP projection together on every block | Started 2026-12-18T23:04:42Z | Next: Recheck slow T4096 DRAM readers and B16 schedules | B1 32768 decode DRAM utilization: 67.153% forward, 66.916% sampled (1797634904, split, full shared W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1452,3 +1452,7 @@ serving.release combines all prescribed measurements and evaluations with three 
 23:02 UTC. Estimate 0.06 h for worker options and tests. Keep the control unchanged until rerunning exact output and HTTP tests. Limit the DRAM layout change to T4096 with local plans. Give the isolated ring its own mode to distinguish the routes in logs.
 
 23:03 UTC. Worker options 0.010 h, 243+7 tests pass. 1797634904 at 3582da2a69, full shared W1 B1 C32768. Board 47 s. With 80 pages starting at 44/50/54/58/62k cycles, sampled 7.2193/7.1705/7.1545/7.0952/7.0439 ms vs control 6.9792. Gate only 7.2127, 64 pages at 56k 7.1200. At 62k, E goes from 100.13 to 90.14 µs, GDP from 73.13 to 83.72. First GDP output point rises from 51.15 to 61.23 µs. At 1350 cycles per µs the last tested start (45.93 µs) still competes with projection. Try 64–76k cycles for 80 pages and smaller transfers in that window. Maximum gain with that 10 µs reduction in E and no GDP cost 0.28 ms per step. Estimate 0.02 h engineering, 0.02 h board.
+
+23:04 UTC. Delayed GDP start options 0.010 h. 1797634951 at 3582da2a69 T4096 GDP with sender markers, 60 s, exact on five windows per mode. Control/pull4/pull8/batch4/batch8/direct/direct4/direct8 µs 3923.5/3887.0/3903.3/3932.2/3944.9/3892.8/3933.8/3894.1. Rank 0 link 0 direct4 publication barrier cost per 128 rows fell 21.26 to 5.77 µs, but heartbeat and credit rose from 23.06 to 44.15 µs, more than absorbing the gain. Verify the three fastest without profiling. B1 M replay analysis in parallel estimated 0.30 h, gap 30.8 µs/layer at 1797634904. Target 5–10 µs with the same V precision.
+
+23:04 UTC. 1797635011 at 5d0a4efc9f T128 fourth stream exact L5/27, 15 s. Two-phase control 2035.56/1237.08 µs. Adding a fourth stream at group 3, 24, 48 or 96 yielded 1856.31/1200.18, 1871.71/1207.80, 1885.60/1216.09, 1910.98/1233.88, respectively. The earliest cut saved 108.07 µs/layer on average. Project 3.03 ms over all layers before accounting for the lower active expert count on natural text. Estimate 0.05 h integration. Compare combined with depth 8, validating all 60 changed outputs, logits and state on every rank.

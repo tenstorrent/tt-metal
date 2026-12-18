@@ -291,6 +291,7 @@ def main():
     p.add_argument(
         "--short-depth", type=int, choices=(4, 8, 12), help="Check paired T128 GDP projections before capture"
     )
+    p.add_argument("--compare-fourth", action="store_true", help="Pair the T128 projection with fourth-stream experts")
     p.add_argument("--paired-mode", type=int, help="In-process GDP control and isolated MoE replays")
     p.add_argument("--trace-bytes", type=int, default=128000000)
     p.add_argument("--trials", type=int, default=3)
@@ -308,6 +309,8 @@ def main():
     p.add_argument("--suffix-at", type=int, nargs="+", default=[4096, 32768, 1048576])
     ring_option(p)
     a = p.parse_args()
+    if a.compare_fourth and (a.short_depth is None or os.getenv("NEMO_SHORT_FOURTH") == "1"):
+        p.error("--compare-fourth requires --short-depth with three expert streams in the control")
     if a.short_depth is not None and not (
         a.lengths == [128]
         and 128 in a.sizes
@@ -396,7 +399,7 @@ def main():
             if a.short_depth is not None:
                 from .short_projection import compare
 
-                compare(adapter, tokens[:128], a.short_depth, a.trials, recurrent_snapshot)
+                compare(adapter, tokens[:128], a.short_depth, a.trials, recurrent_snapshot, fourth=a.compare_fourth)
             if a.compare_experts:
                 from .compare_prompt import prepare_experts
 
