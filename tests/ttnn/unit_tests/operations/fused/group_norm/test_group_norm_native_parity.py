@@ -71,7 +71,7 @@ def _block_tile_input(device):
 def test_in_place_ignores_memory_config(device, make_input, inplace, memory_config):
     torch.manual_seed(0)
     shape, G, mem, layout = make_input(device)
-    x = torch.randn(shape).to(torch.bfloat16)
+    x = (3 * torch.randn(shape) + 5).to(torch.bfloat16)
     tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=layout, memory_config=mem)
     address = tt_x.buffer_address()
 
@@ -107,7 +107,7 @@ def test_sharded_input_other_orientation_one_row_output(device, layout, inplace)
     allocated with the requested config and holds the values the input's own config gives."""
     torch.manual_seed(0)
     shape, G = OTHER_PLACEMENT_SHAPE, OTHER_PLACEMENT_G
-    x = torch.randn(shape).to(torch.bfloat16)
+    x = (3 * torch.randn(shape) + 5).to(torch.bfloat16)
     in_mem = _hs_one_row(layout, ROW, device)
     out_mem = _hs_one_row(layout, COL, device)
     tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=layout, memory_config=in_mem)
@@ -581,7 +581,7 @@ def _c_non_aligned_sharded_input(device, shape, G, grid, layout_kind):
     shard = (N * HW // (gx * gy), C) if layout_kind == HEIGHT else (N * HW // gy, C // gx)
     mem = shard_config(shard, grid, layout_kind, layout=RM, dtype=BF16, device=device)
     torch.manual_seed(0)
-    x = torch.randn(shape).to(torch.bfloat16)
+    x = (3 * torch.randn(shape) + 5).to(torch.bfloat16)
     return x, create_ttnn_input_tensor(x, device, dtype=BF16, layout=RM, memory_config=mem), mem
 
 
@@ -671,7 +671,7 @@ SHARDED_FALLBACK = [
 
 def _fallback_input(device, shape, shard, grid, layout_kind, skip_unbuildable):
     torch.manual_seed(0)
-    x = torch.randn(shape).to(torch.bfloat16)
+    x = (3 * torch.randn(shape) + 5).to(torch.bfloat16)
     mem = _rm_shard_config(shard, grid, layout_kind)
     tt_dram = create_ttnn_input_tensor(x, device, dtype=BF16, layout=RM)
     if not skip_unbuildable:
@@ -735,7 +735,7 @@ def test_sharded_fallback_native_call(device):
     """native test_group_norm_channels_not_multiple_of_32[row_major_sharded-4-1], called as native did."""
     C = 4
     torch.manual_seed(0)
-    x = torch.randn(1, 1, 1024, C, dtype=torch.bfloat16)
+    x = (3 * torch.randn(1, 1, 1024, C) + 5).bfloat16()
     core_grid = ttnn.CoreGrid(y=1, x=8)
     sharded = ttnn.create_sharded_memory_config(
         (1024 // 8, C), core_grid, ttnn.ShardStrategy.HEIGHT, use_height_and_width_as_shard_shape=True
