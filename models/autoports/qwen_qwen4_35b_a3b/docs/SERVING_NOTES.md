@@ -743,3 +743,21 @@ Setup:
 - The direct probe that the seed parameter works is the passing test_seed_reproducibility.
 - Not a defect of the seed handling. It would pass with a batch-invariant MoE accumulation (owner: the MoE layer).
 - To be copied to REPORT.md by its owner.
+
+### 7.7 Served root for SWE evals: needs the prefill fix d7f8ddb0e24; HEAD validation (19:54–20:07Z)
+SWE prompts exceed 2048 tokens. Without d7f8ddb0e24 (`seq_shard_axes=[0]` in indexer_score_dsa), prefill is non-causal on chip 1's sparse heads. Everything so far (gpqa10_fused2, the API tests) ran on decoder 9ed65ee9e1a; GPQA prompts are 177–291 tokens, below the 2048 threshold.
+
+**Each eval and the commit it ran on:**
+- gpqa10_fused2: 9ed65ee9e1a decoder, adapter 91ff90417ea (stable root).
+- API tests: same, plus `--enable-prompt-embeds`.
+- deepswe-short: not run yet; waiting for a root with the prefill fix and a clean prefill.
+
+**HEAD afd80585975, frozen as a whole (no file mixing), logs/val7.log:**
+- Decoder defaults: `QSA_LDMSEL` 0 (since 90ea70a954f), `QSA_RES_AT` 0, `link_resident` not called.
+- time_decoder, no hang and no NaN/Inf in the final hyper state:
+  - B=1: traced 11.95 ms, HOST=300 loop 12.29 ms/step;
+  - B=32: traced 41.81 ms, HOST=300 loop 37.36 ms/step.
+- **Served: fails on the first request.** The decode replay after a 128-token prefill raises "Found 2 device buffer(s) still alive before trace replay" (`ttnn.allocate_tensor_on_device`).
+- Stacks (logs/val8.log, `TT_METAL_TRACE_ALLOC_TRACEBACKS=1`): both from `prefill.py:449 write_slot_rows`, the per-request slot mask (`ttnn.eq`) kept in `_req_masks`. One comes from GDN, one from PLE. New with 6eeea0571cd (the prefill state-row mask).
+- Sent to the prefill agent, who owns the fix.
+- d7f8ddb0e24 itself is no fallback: its `QSA_LDMSEL` default is 1, the r64/r65 hang setting.
