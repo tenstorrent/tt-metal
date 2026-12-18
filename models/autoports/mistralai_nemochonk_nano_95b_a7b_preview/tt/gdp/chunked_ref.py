@@ -96,6 +96,29 @@ def chunked(q, k, v, glog, beta, C=32, S0=None, tf=False, doublings=None):
     return o, X + Xlo
 
 
+def chunk_parts(q, k, v, glog, beta, C=32):
+    """Exact intermediates of the first chunk (zero state): dict of W [L,128], U0 [L,64], A [128,128], B [128,64],
+    Kn [L,128], G [C]."""
+    qn, kn = l2n(q) * 128 ** -0.5, l2n(k)
+    dt = q.dtype
+    M, tri_l = masks(C, dt)
+    L = 3 * C
+    K = torch.cat([kn[:C, j] for j in range(3)])
+    V = torch.cat([v[:C, j] for j in range(3)])
+    b = torch.cat([beta[:C, j] for j in range(3)])
+    G = torch.cumsum(glog[:C], 0)
+    Dt = tri_l * torch.exp(tri_l * (G[:, None] - G[None, :]))
+    D = Dt.repeat(3, 3)
+    Gam = torch.exp(G).repeat(3)
+    N = b[:, None] * ((K @ K.T) * D * M)
+    Tinv = torch.linalg.inv(torch.eye(L, dtype=dt) + N)
+    W = Tinv @ ((b * Gam)[:, None] * K)
+    U0 = Tinv @ (b[:, None] * V)
+    GL = torch.exp(G[-1])
+    Kt = (GL / Gam)[:, None] * K
+    return dict(W=W, U0=U0, A=GL * torch.eye(128, dtype=dt) - Kt.T @ W, B=Kt.T @ U0, Kn=K, G=G, Qn=qn[:C])
+
+
 def main():
     torch.manual_seed(0)
     T = 256

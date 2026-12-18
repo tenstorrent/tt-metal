@@ -165,6 +165,9 @@ class ChunkedGdr:
         mark("rec-p2")
         run(p3, [k, q, g, self.sel, self.cst, wy, sc, o], "p3")
         mark("rec-p3")
-        ttnn.deallocate(wy)
-        ttnn.deallocate(sc)
+        if getattr(self, "keep", False):  # diagnostics (tests/test_gdp_chunked_diag.py)
+            self.kept = (wy, sc)
+        else:
+            ttnn.deallocate(wy)
+            ttnn.deallocate(sc)
         return o
