@@ -90,6 +90,8 @@ class MiniMaxH3TransformerBlock(Module):
         vsa_config: MiniMaxH3VSAConfig | None = None,
         linear_weight_dtype: ttnn.DataType | None = None,
         linear_math_fidelity: ttnn.MathFidelity | None = None,
+        sdpa_matmul_fidelity: ttnn.MathFidelity | None = None,
+        sdpa_exp_approx: bool = False,
     ) -> None:
         """`dynamic_length` freezes the ff1 / ff2 blockings and the one-hot gathers' blocking at construction, so
         no per-block program depends on the length; `norm_row_capacity` (per-device rows) sizes the fused norms, and
@@ -97,7 +99,8 @@ class MiniMaxH3TransformerBlock(Module):
         feed-forward's ff1 -> ff2 intermediate (None: bfloat16). `linear_weight_dtype` (e.g. `ttnn.bfloat8_b`,
         lossy) is the dtype of the to_qkv / to_out / ff1 / ff2 weights (None: bfloat16); the norms and the adaLN
         projection keep theirs. `linear_math_fidelity` (e.g. `ttnn.MathFidelity.LoFi`, lossy) is those four
-        matmuls' fidelity (None: HiFi2)."""
+        matmuls' fidelity (None: HiFi2). `sdpa_matmul_fidelity` / `sdpa_exp_approx` (lossy) go to the attention's
+        ring SDPA (see `MiniMaxH3Attention`)."""
         super().__init__()
 
         self.use_persistent_ccl_buffers = use_persistent_ccl_buffers
@@ -152,6 +155,8 @@ class MiniMaxH3TransformerBlock(Module):
             vsa_config=vsa_config,
             weight_dtype=linear_weight_dtype or ttnn.bfloat16,
             math_fidelity=linear_math_fidelity or ttnn.MathFidelity.HiFi2,
+            sdpa_matmul_fidelity=sdpa_matmul_fidelity,
+            sdpa_exp_approx=sdpa_exp_approx,
         )
         self.norm2 = DistributedRMSNorm(
             embedding_dim=hidden_size,

@@ -910,6 +910,10 @@ def _lowp_block_kwargs() -> dict:
             kwargs[key] = getattr(ttnn, os.environ[env])
     if os.environ.get("H3_BLOCK_MATH_FIDELITY"):  # the four linears' fidelity, e.g. LoFi
         kwargs["linear_math_fidelity"] = getattr(ttnn.MathFidelity, os.environ["H3_BLOCK_MATH_FIDELITY"])
+    if os.environ.get("H3_BLOCK_SDPA_FIDELITY"):  # ring SDPA's QK^T / softmax @ V fidelity, e.g. LoFi
+        kwargs["sdpa_matmul_fidelity"] = getattr(ttnn.MathFidelity, os.environ["H3_BLOCK_SDPA_FIDELITY"])
+    if os.environ.get("H3_BLOCK_SDPA_EXP_APPROX") == "1":  # ring SDPA's approximate exp
+        kwargs["sdpa_exp_approx"] = True
     if kwargs:
         logger.info(f"low-precision block knobs: {kwargs}")
     return kwargs
@@ -1450,6 +1454,7 @@ def test_minimax_h3_transformer_block_perf(
             f"ff1_out={os.environ.get('H3_BLOCK_FF1_DTYPE') or '-'} "
             f"fidelity={getattr(tt_block.linear_compute_kernel_config, 'math_fidelity', '?')} "
             f"fsdp={int(_block_fsdp(is_fsdp))} "
+            f"sdpa_fidelity={tt_block.attn.sdpa_matmul_fidelity} sdpa_exp_approx={tt_block.attn.sdpa_exp_approx} "
             f"duration={duration_s:g}s rows/device={padded_len // sp_factor} "
             f"iters={iters} min={times_ms[0]:.2f} ms median={times_ms[len(times_ms) // 2]:.2f} ms"
         )

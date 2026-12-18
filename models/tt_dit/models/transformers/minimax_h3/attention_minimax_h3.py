@@ -142,13 +142,20 @@ class MiniMaxH3Attention(Module):
         vsa_config: MiniMaxH3VSAConfig | None = None,
         weight_dtype: ttnn.DataType = ttnn.bfloat16,
         math_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi2,
+        sdpa_matmul_fidelity: ttnn.MathFidelity | None = None,
+        sdpa_exp_approx: bool = False,
     ) -> None:
         """`dynamic_length` freezes every length-keyed choice at construction (one program per op for every
         length); `norm_row_capacity` (per-device rows) sizes the fused QK norms' program on that path, and
         `agmm_mode` picks its all-gather matmul pins (`resolve_agmm_mode`). `weight_dtype` is the dtype of the
         to_qkv / to_out weights (e.g. `ttnn.bfloat8_b`, lossy) and `math_fidelity` their matmuls' fidelity (LoFi is
-        lossy)."""
+        lossy). `sdpa_matmul_fidelity` (e.g. LoFi, lossy; None: the SDPA kernel config's HiFi2) is the fidelity of
+        ring SDPA's QK^T and softmax @ V matmuls, and `sdpa_exp_approx` (lossy) its approximate exp; both apply to
+        ring SDPA only."""
         super().__init__()
+
+        self.sdpa_matmul_fidelity = sdpa_matmul_fidelity
+        self.sdpa_exp_approx = sdpa_exp_approx
 
         self.kv_gather_capacity = kv_gather_capacity
         self.use_persistent_ccl_buffers = use_persistent_ccl_buffers
@@ -289,8 +296,9 @@ class MiniMaxH3Attention(Module):
                     compute_with_storage_grid_size=ttnn.CoreCoord(*self.sdpa_worker_grid),
                     q_chunk_size=chunks[cls.name][0],
                     k_chunk_size=chunks[cls.name][1],
-                    exp_approx_mode=False,
+                    exp_approx_mode=sdpa_exp_approx,
                     min_blocked_pack_tiles=2,
+                    matmul_math_fidelity=sdpa_matmul_fidelity,
                 )
                 for cls in LENGTH_CLASSES
             }
@@ -419,8 +427,9 @@ class MiniMaxH3Attention(Module):
                 compute_with_storage_grid_size=grid,
                 q_chunk_size=q_chunk,
                 k_chunk_size=k_chunk,
-                exp_approx_mode=False,  # NOTE: False is more correct
+                exp_approx_mode=self.sdpa_exp_approx and ring,  # NOTE: False is more correct
                 min_blocked_pack_tiles=2,
+                matmul_math_fidelity=self.sdpa_matmul_fidelity if ring else None,
             )
         return self._sdpa_program_configs[key]
 
