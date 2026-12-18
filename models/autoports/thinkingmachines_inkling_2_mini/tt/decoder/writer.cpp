@@ -285,10 +285,15 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
         for (unsigned j = 0; j < 24; ++j) {
             const unsigned xy = senders.coord(block);
             const auto base = get_noc_addr(xy & 255, xy >> 8, src);
+#ifdef INK_STRIPE_LINEAR
+            const auto bytes = split_input(mlp) ? 384u : 192u;
+            noc_async_read<384>(base, dst + block * bytes, bytes);
+#else
             noc_async_read<192>(base, dst + block * 192, 192);
             if (split_input(mlp)) {
                 noc_async_read<192>(base + 192, dst + 4608 + block * 192, 192);
             }
+#endif
             if (++block == 24) {
                 block = 0;
             }

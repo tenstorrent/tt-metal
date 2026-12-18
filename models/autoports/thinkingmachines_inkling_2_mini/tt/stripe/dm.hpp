@@ -117,7 +117,13 @@ inline void fetch(
     [[maybe_unused]] unsigned group_arg = 0) {
     const Noc noc;
     DataflowBuffer in(6);
-    in.reserve_back(11);
+#if defined(INK_STRIPE_PIPE) && defined(INK_NARROW_WRITER)
+    const bool pipe = count == 16 && blocks > 1;
+#else
+    constexpr bool pipe = false;
+#endif
+    in.reserve_back(pipe ? 5 : 11);
+    auto base = in.get_write_ptr();
 #if defined(INK_STRIPE_SHARE) && defined(INK_NARROW_WRITER)
     // Each QKV worker is responsible for one third of the state reads.
     // The parameters belong to each branch separately.
@@ -126,6 +132,13 @@ inline void fetch(
     constexpr bool share = false;
 #endif
     for (unsigned r = first_row; r < first_row + count; ++r) {
+        if (pipe && r == 8) {
+            // First eight rows are now ready for local dot products.
+            // The full 5+6-page bank still retires in one pop.
+            noc.async_read_barrier();
+            in.push_back(5);
+            in.reserve_back(6);
+        }
         for (unsigned b = share ? branch : 0; b < blocks + (controlled ? 2u : 0u); b += share ? 3 : 1) {
 #ifdef INK_KEEP_STRIPES
             // The narrow front uses a single 11-page bank. It reads
@@ -135,7 +148,7 @@ inline void fetch(
                 continue;
             }
 #endif
-            auto dst = in.get_write_ptr() + r * 3840 + (b < blocks ? b : 5 + b - blocks) * 384;
+            auto dst = base + r * 3840 + (b < blocks ? b : 5 + b - blocks) * 384;
             if constexpr (Separate) {
                 states.read(b, r, dst, local * 384, 384);
             } else {
@@ -152,7 +165,7 @@ inline void fetch(
                 continue;
             }
             auto page = controlled ? branch * 3 + k : branch * 2 + k / 2;
-            noc_async_read(params.get_noc_addr(page, local * 384), in.get_write_ptr() + r * 3840 + (7 + k) * 384, 384);
+            noc_async_read(params.get_noc_addr(page, local * 384), base + r * 3840 + (7 + k) * 384, 384);
         }
     }
     noc.async_read_barrier();
@@ -175,7 +188,7 @@ inline void fetch(
         all.await(1, 2);
     }
 #endif
-    in.push_back(11);
+    in.push_back(pipe ? 6 : 11);
 }
 
 template <bool Separate = false, typename States, typename Params>

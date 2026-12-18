@@ -271,6 +271,34 @@ static __attribute__((noinline)) void apply(uint32_t input, uint32_t up, uint32_
 }
 #endif
 
+#if defined(INK_STRIPE_LINEAR) && defined(INK_NARROW_COMPUTE)
+#ifndef INK_PULL_STRIPES
+#error "Contiguous stripe delivery requires the single-row pull schedule"
+#endif
+// CB2 contains 24 complete B1 stripes in [96 high, 96 low] order.
+// Move each stripe directly into the active rows of its three CB0 tiles.
+static __attribute__((noinline)) void linear_input() {
+    DataflowBuffer landing(2), x(0);
+    landing.wait_front(72);
+    x.reserve_back(72);
+    [[maybe_unused]] const auto addr = landing.get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    auto src = reinterpret_cast<const uint16_t*>(addr);
+    auto dst = reinterpret_cast<uint16_t*>(x.get_write_ptr() << 4);
+    for (unsigned j = 0; j < 24; ++j) {
+#pragma GCC unroll 12
+        for (unsigned k = 0; k < 12; ++k) {
+            auto in = src + j * 192 + k * 16;
+            auto out = dst + (3 * j + k % 6 / 2) * 1024 + (k / 6 * 2 + k % 2) * 256;
+            __riscv_vse16_v_u16m2(out, __riscv_vle16_v_u16m2(in, 16), 16);
+        }
+    }
+#endif
+    x.push_back(72);
+    landing.pop_front(72);
+}
+#endif
+
 inline void compute(
     unsigned local,
     unsigned blocks,
@@ -281,16 +309,36 @@ inline void compute(
     unsigned result_offset = 0,
     unsigned first_row = 0) {
     DataflowBuffer in(6), result(7), scratch(8), x(9), gather(10), up(11), norms(12), tiled(13), low(14), weights(15);
+#if defined(INK_STRIPE_PIPE) && defined(INK_NARROW_COMPUTE)
+    // Eight 3840-byte rows fill exactly five 6144-byte CB6 pages. The
+    // second cumulative wait and address mailbox rendezvous all TRISCs
+    // before PACK touches the second half.
+    const unsigned early = count == 16 && blocks > 1 ? 8 : 0;
+    if (early) {
+        in.wait_front(5);
+        auto base = in.get_tile_address(0);
+        scratch.reserve_back(1);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+        for (unsigned r = 0; r < early; ++r) {
+            products(base + r * 3840, (scratch.get_write_ptr() << 4) + r * 64, blocks, controlled, base);
+        }
+#endif
+    }
+#else
+    constexpr unsigned early = 0;
+#endif
     in.wait_front(11);
     auto input = in.get_tile_address(0) + first_row * 3840;
-    scratch.reserve_back(1);
+    if (!early) {
+        scratch.reserve_back(1);
+    }
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 #ifdef INK_STRIPE_REUSE
     if (blocks == 1 && !controlled) {
         first_rows(input, scratch.get_write_ptr() << 4, count);
     } else
 #endif
-        for (unsigned r = 0; r < count; ++r) {
+        for (unsigned r = early; r < count; ++r) {
             products(input + r * 3840, (scratch.get_write_ptr() << 4) + r * 64, blocks, controlled, input);
         }
 #endif

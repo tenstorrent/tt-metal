@@ -11,6 +11,7 @@
 #include "../stripe/partition.hpp"
 #endif
 #ifdef INK_STRIPE
+#define INK_NARROW_COMPUTE
 #include "../stripe/compute.hpp"
 #endif
 
@@ -37,6 +38,12 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
         stripe::compute(p.worker % 24, n, p.control, p.rows, tile, split_input(mlp), stripe_offset(p.rows, mlp));
     }
     if (!tile) {
+#ifdef INK_STRIPE_LINEAR
+        if (p.rows == 1 && split_input(mlp)) {
+            stripe::linear_input();
+            return;
+        }
+#endif
         channel_input(p.worker, p.rows, n, 0, split_input(mlp));
     }
 #else

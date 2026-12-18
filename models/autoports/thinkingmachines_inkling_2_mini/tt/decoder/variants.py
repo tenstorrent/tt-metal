@@ -26,6 +26,8 @@ VARIANTS = (
     "INK_STRIPE_TREE",
     "INK_STRIPE_SHARE",
     "INK_STRIPE_MIRROR",
+    "INK_STRIPE_PIPE",
+    "INK_STRIPE_LINEAR",
     "INK_DENSE_PAGES",
     "INK_HEAD_WORKERS",
     "INK_HEAD_SHORT",
@@ -91,7 +93,15 @@ def schedule(variant, rows):
     if rows != 1:
         skip.add("INK_PREFETCH_LOCAL")
         skip.update(
-            ("INK_PULL_STRIPES", "INK_FAST_RELEASE", "INK_MOE_SINGLE", "INK_MOE_PUSH", "INK_MOE_SIX", "INK_MOE_SPLIT")
+            (
+                "INK_PULL_STRIPES",
+                "INK_STRIPE_LINEAR",
+                "INK_FAST_RELEASE",
+                "INK_MOE_SINGLE",
+                "INK_MOE_PUSH",
+                "INK_MOE_SIX",
+                "INK_MOE_SPLIT",
+            )
         )
     if rows < 4:
         skip.update(("INK_CTRL_SFPU", "INK_CTRL_STREAM"))

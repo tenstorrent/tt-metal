@@ -142,3 +142,20 @@ The probe now accepts repeated `--compare` groups. Each uses the complete origin
 validation, timed replays and exact comparison to the same baseline, with
 optional extra profile runs. This saves a checkpoint load per additional variant.
 Offline argument tests cover zero, one and two option groups.
+
+## Overlap reads with products and pull complete B1 stripes
+
+Estimate 0.09 agent h and 0.02 device h. At 6ab2e8aa291, B16 front input fetch
+plus products took 37.12 µs. INK_STRIPE_PIPE publishes the first eight rows
+(30,720 bytes, exactly five CB6 pages) before issuing the next eight. Keep the
+11-page bank, with one final pop and a cumulative wait and address mailbox on
+all three compute RISCs. Half the product time is 8.56 µs of possible overlap
+at equal cost per row. Expect 5–8 µs after the extra read barrier and any
+additional contention. Apply this only to complete 16-row multi-block groups.
+
+Each B1 receiver pulls two 192-byte pieces per stripe. INK_STRIPE_LINEAR changes
+CB2 to hold complete 384-byte stripes and updates the CB2-to-CB0 RVV copy.
+Transfer bytes and face order at projection are unchanged. This cuts issue
+count from 48 to 24 on each receiver. The useful receive bound is 0.21 µs on
+the 1.56/1.53 µs QKV/MLP paths. Expect 0.4–0.7 µs per branch, 38–67 µs
+per decode step across all 48 visits.
