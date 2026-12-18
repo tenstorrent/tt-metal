@@ -219,6 +219,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 kernels[-2].defines = [
                     *kernels[-2].defines,
                     ("NEMO_PROJECTION_OFFSET", "16"),
+                    *([("NEMO_PAIRED_SHARED", "1")] if full.paired_shared else []),
                     ("NEMO_PROJECTION_PIECES", "4"),
                     ("NEMO_SHORTCUT_PANELS", "1"),
                     ("NEMO_L1_PROJECTION", "1"),
