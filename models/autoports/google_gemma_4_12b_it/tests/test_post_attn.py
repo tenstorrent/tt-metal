@@ -184,7 +184,8 @@ def run_layer(mesh, cfg, layer, batches, full, ready, iters=int(os.environ.get("
             ttnn.deallocate(t)
     for t in W.w.values():
         ttnn.deallocate(t)
-    ttnn.deallocate(W.gam)
+    for t in W._gam.values():
+        ttnn.deallocate(t)
 
 
 def main():
