@@ -132,7 +132,7 @@ class Sampler:
                 kernel(path, cores, [result, logits], ttnn.WriterConfigDescriptor(), runtime, flags),
             ]
             if not raw:
-                desc.append(kernel(path, cores, [], _compute(), runtime))
+                desc.append(kernel(path, cores, [], _compute(), runtime, flags))
             return desc
 
         cbs = [fp32_cb(16)]
