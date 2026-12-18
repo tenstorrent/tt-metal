@@ -108,3 +108,22 @@ First-pass line: a wording holds when likeness >= 0.45 on at least 2 of 3 seeds,
   `python3 tt-project/t2089/scratch/table2089.py /home/smarton/fasth3/data/t2089/out/w1/rows.jsonl /home/smarton/fasth3/data/t2089/sound/stop /home/smarton/fasth3/data/t2089/sound/arms`,
   save it as tt-project/t2089/ROWS-table.txt, post FIRST and ROWS notes, the obligation receipt, result.json.
   If the log says `READ rc=255`: wait for 12 lines in the remote rows file, then run the same sound2089.sh call again detached.
+
+## 19:13 PST: all rows read, FIRST and ROWS notes posted, receipt filed
+
+- Arms read ended rc 0 (12 clips). Table: tt-project/t2089/ROWS-table.txt (commit 7c6f017b6798), with per-speaker rows for J and JW.
+- Result (likeness / pitch Hz / line words / invented words), seeds 42, 43, 44; nobody listened:
+  - J-s42 0.02 / 281; K-s42 0.02 / 203 (both stop checks pass, frames equal to jobs 432 and 491).
+  - W1 (label only): 0.31, 0.01, 0.05 / 176, 182, 198 / 11, 10, 6 of 11 / 0, 29, 2.
+  - W2 (plain description): 0.52, 0.53, 0.54 / 146, 138, 137 / 11, 10, 7 of 11 / 0, 23, 0.
+  - W3 (both): 0.48, 0.58, 0.53 / 151, 137, 137 / 11, 11, 10 of 11 / 0, 3, 6.
+  - JW whole clip 0.24, 0.21, 0.21 / 258, 258, 232; hedgehog's line 0.49, 0.47, 0.37 at 137, 137, 139 Hz, 10/10 words
+    (J: 0.01 at 291 Hz); rabbit's line 0.03, 0.02, 0.04 at 271, 271, 258 Hz.
+- First-pass line: no wording passes every part. W2 and W3 pass likeness on 3 of 3 seeds and the scene; W3 keeps the
+  line; both miss the pitch band 100-135 Hz by 2-3 Hz on seeds 43, 44 and 11-16 Hz on seed 42. Reported as between.
+- Not separated: voice file against description alone (no twin without the voice file; record floor for a man's
+  voice with no voice file is at most 0.13, task 2086 notes line 28); label on top of the description; which words;
+  a voice the description does not fit; how it sounds.
+- FIRST note posted 19:09 PST, ROWS note posted 19:12 PST (its text says 19:16). Receipt for milestone
+  flash-wording-rows of o1133 recorded 19:12 PST.
+- Left: result.json with the chat message. No second job was run. Nothing was sent to serving.
