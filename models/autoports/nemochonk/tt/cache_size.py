@@ -66,6 +66,11 @@ def prefix_boundary(end, final, tail):
 def prefix_features(parser, *, served=False):
     if served:
         parser.add_argument(
+            "--prefix-consumed",
+            action="store_true",
+            help="Prefer unpinned prompt snapshots already used for a restore when evicting",
+        )
+        parser.add_argument(
             "--prefix-retire",
             action="store_true",
             help="Allow replacing an uncontested snapshot after restore at 12–16 users",
@@ -86,6 +91,12 @@ def prefix_features(parser, *, served=False):
 def feature_flags(args):
     return [
         flag
-        for flag in ("--prefix-tail", "--prefix-generated", "--prefix-prompt-only", "--prefix-retire")
+        for flag in (
+            "--prefix-tail",
+            "--prefix-generated",
+            "--prefix-prompt-only",
+            "--prefix-retire",
+            "--prefix-consumed",
+        )
         if getattr(args, flag[2:].replace("-", "_"), False)
     ]

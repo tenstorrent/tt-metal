@@ -310,7 +310,18 @@ def scaled_prompts(tasks, scale):
 
 class Agents:
     def __init__(
-        self, tasks, users, slots, seed=0, count=100, *, chunk=2048, costs=SUFFIX_MS, pressure=False, retire=False
+        self,
+        tasks,
+        users,
+        slots,
+        seed=0,
+        count=100,
+        *,
+        chunk=2048,
+        costs=SUFFIX_MS,
+        pressure=False,
+        retire=False,
+        consumed=False,
     ):
         if retire and not (
             pressure and users == 8 and slots == 32 and chunk == 2048 and tuple(costs) == (128, 512, 1024, 2048)
@@ -322,7 +333,9 @@ class Agents:
         self.tasks, self.users = tasks, users
         self.limits = [[overlap(t[i - 1][1], p) if i else 0 for i, (_, p, o) in enumerate(t)] for t in tasks]
         self.pool = RetainedPages(users) if pressure else None
-        self.cache = PrefixCache(SimpleNamespace(capacity=slots, copy=lambda *a, **k: None), retire=retire)
+        self.cache = PrefixCache(
+            SimpleNamespace(capacity=slots, copy=lambda *a, **k: None), retire=retire, consumed=consumed
+        )
         self.queue = list(range(count))
         self.rng = random.Random(seed)
         self.rng.shuffle(self.queue)
@@ -437,6 +450,7 @@ class Agents:
             snapshot_mib=slots * SNAPSHOT_BYTES / 2**20,
             restored=self.cache.reused,
             retired_pins=self.cache.retired,
+            consumed=self.cache.consumed,
             skipped=self.cache.skipped,
             peak_tokens=self.peak,
             hours=self.time / 3600,
@@ -464,7 +478,13 @@ def main():
         default=[1],
         help="Stress prompt lengths while preserving shared prefixes",
     )
-    p.add_argument("--swe-retire", action="store_true", help="Model the B8/32-slot single-reader retirement experiment")
+    policy = p.add_mutually_exclusive_group()
+    policy.add_argument(
+        "--swe-consumed", action="store_true", help="Prefer evicting unpinned prompts after successful reuse"
+    )
+    policy.add_argument(
+        "--swe-retire", action="store_true", help="Model the B8/32-slot single-reader retirement experiment"
+    )
     p.add_argument("--swe-256", action="store_true", help="Use the measured 256-row physical trace")
     p.add_argument("--swe-1024", action="store_true", help="Use the measured 1024-row physical trace")
     p.add_argument("--swe-chunk", type=int, choices=(2048, 4096), default=2048)
@@ -472,6 +492,8 @@ def main():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--samples", type=int, default=120)
     args = p.parse_args()
+    if args.swe_consumed and not args.swe:
+        p.error("--swe-consumed requires a SWE run")
     if args.swe_retire and not (
         args.swe_pressure
         and (args.users or [8]) == [8]
@@ -521,6 +543,7 @@ def main():
                         costs=costs,
                         pressure=args.swe_pressure,
                         retire=args.swe_retire,
+                        consumed=args.swe_consumed,
                     ).run()
                     print(json.dumps(dict(suffix_ms=costs, prompt_scale=scale, **result)), flush=True)
 

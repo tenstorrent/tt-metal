@@ -707,3 +707,84 @@ use a shorter valid hit or compute cold. Generated pages remain private.
 changed first pages and teardown of the diagnostic observers. Both
 SWE-short task IDs passed dry runs. Board results are still required
 before considering this release option.
+
+## SWE100 snapshot pressure and concurrent readers
+
+Estimated 0.34 agent hours, actual 0.22 through CPU replay and tests.
+Keep B8, context 131072, 524288 requested KV tokens, 32 snapshots
+(216.75 MiB per chip) and prompt-only publication. The TT worker adds
+one 32-token guard page per lane, yielding 16392 pages. With the null
+block reserved this allows 524512 live tokens. Four full-context
+requests fit. Eight concurrent requests can exhaust the pool above
+65564 tokens each on average. Requesting 589312 KV as on GPQA exceeds
+the 5 GiB snapshot guard and disables automatic snapshot selection.
+Set both pool and snapshot counts explicitly for SWE. Selecting 4096
+rows with snapshots needs both `--chunk 4096 --prefill-4096`. Include
+`--prefill-1024` for the intermediate trace, 112 MB total trace reserve.
+Cold packing is incompatible with snapshots.
+
+The scheduler checks whether the current input fits. Generated tokens
+can still trigger preemption. vLLM reuses released uncached blocks
+before FIFO cached blocks, freeing the suffix first. The projection
+charges all future output at admission and accounts for private suffix
+pages in each freed sequence. Treat its pressure counts as estimates.
+All 73 follow-ups across 1797567445, 1797570113 and 1797597639 retained
+every previous full prompt page. The longest sequence was 60229.
+At B8 the simulations below had zero physical page losses and zero
+overcommit. The lost hits came from recurrent snapshot eviction.
+
+With `NEMO_PREFIX_CONSUMED=1` the adapter marks a prompt snapshot only
+after successful restore submission. The next replacement at capacity
+prefers the oldest marked, unpinned snapshot over any unused snapshot.
+All readers retain their normal pins. The option requires prompt-only
+KV and excludes generated snapshots and early pin retirement. A common
+branch point might be evicted earlier once all its readers depart.
+Keep this opt-in until warm and cold HTTP responses match on the final
+weights. The CPU suite passed 155 tests including cancellation, a
+second reader arriving after restore, failed copy and a delayed agent.
+
+### CPU projections
+
+The following commands use 1797617933 suffix timings without a 1024
+trace and the original step estimates. Repeat for seeds 0 through 4.
+The means for 100 tasks (50 copies of each recorded agent with distinct
+first pages) were 6550 s with 51 misses for LRU and 6503 s with no
+misses when preferring consumed prompts. Startup, verification and
+preemption recovery are excluded.
+
+```bash
+M="$PWD/models/autoports/nemochonk"
+opts=(--swe "$M/.work/1797597639-429cfca01f" --swe-profile "$M/.work/1797617933-e531c02ea8"
+      --swe-chunk 4096 --swe-pressure --slots 32 --users 8 --seed 0)
+python -m models.autoports.nemochonk.serving.project_eval "${opts[@]}"
+python -m models.autoports.nemochonk.serving.project_eval "${opts[@]}" --swe-consumed
+```
+
+A sensitivity run used 6.648/16.533/22.359 ms for B1/8/16, retaining
+the B2/4 rates. It estimated T1024 using T2048 times the T1024/T2048
+ratio from 1797603646, then extended all 32K costs through 64K with
+that run's 64K/32K ratios, using T2048 ratios for T4096. This is an
+estimate for the proposed service. Combined dual, shadow-V and shared
+W1 performance must be measured separately.
+
+| Source | LRU wall s | Consumed wall s | Avoided misses | Avoided input tokens |
+|---|---:|---:|---:|---:|
+| 1797597639, five seeds | 6484 | 6433 | 51.2 | 452218 |
+| 1797567445 and 1797570113, five seeds | 6591 | 6542 | 23.4 | 368518 |
+| Synthetic 5160 calls, four seeds | 8268 | 7536 | 228.3 | 6020872 |
+
+The synthetic stress case used the 39/52/8/1 difficulty counts and
+lognormal quantiles fitted to the eval guide's calls, output and summed
+input medians and p90s within each level. The same rank determined each
+quantity and maximum length (50K median, 75K p90, 100K ceiling).
+Prompts grew monotonically from 1250 tokens with evenly distributed
+output and tool feedback shaped to approximate each input total.
+Cycling the recorded tool delays repeats some 60 s waits. Limiting
+those waits to 0.5 s eliminated this simulated benefit. No benchmark
+conditions were changed. Do not infer a measured speedup or score.
+
+For qualification, replay the first five waves in `serving.check_turns`
+with `--task-id pydata__xarray-3993` and the 1797597639 log above.
+The dry run expects 184320 restored tokens and 80 warm and cold rows,
+including a 916-token continuation. Check this with both policies and
+the exact deployment weights before any default change.

@@ -223,15 +223,19 @@ class NemoChonkForCausalLM:
             from ..tt.prefix.cache import PrefixCache
             from ..tt.prefix.state import StateStore
 
+            consumed = os.getenv("NEMO_PREFIX_CONSUMED") == "1"
+            prompt_only = os.getenv("NEMO_PREFIX_PROMPT_ONLY") == "1"
+            if consumed and not prompt_only:
+                raise ValueError("Consumed prompt eviction requires prompt-only KV publication")
             store = StateStore(self.generator.runtime.mesh, self.cache, self.prefix_slots)
             self.generator.prefix = PrefixCache(
                 store,
                 tail=os.getenv("NEMO_PREFIX_TAIL") == "1",
                 generated=os.getenv("NEMO_PREFIX_GENERATED") == "1",
+                consumed=consumed,
                 retire=os.getenv("NEMO_PREFIX_RETIRE") == "1",
             )
             vllm_tt_plugin.prefix_hit_clip = self.generator.prefix.clip
-            prompt_only = os.getenv("NEMO_PREFIX_PROMPT_ONLY") == "1"
             audit_path = os.getenv("NEMO_PREFIX_AUDIT")
             if prompt_only or audit_path:
                 from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
@@ -255,6 +259,8 @@ class NemoChonkForCausalLM:
                 self.generator.prefix.tail,
                 "generated",
                 self.generator.prefix.generated,
+                "prefer consumed",
+                consumed,
                 "prompt-only KV",
                 prompt_only,
                 flush=True,

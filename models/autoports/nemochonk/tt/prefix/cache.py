@@ -41,7 +41,10 @@ class History:
 class PrefixCache:
     """The scheduler, vLLM TT runner and this model share the UniProc EngineCore."""
 
-    def __init__(self, store, *, tail=False, generated=False, retire=False):
+    def __init__(self, store, *, tail=False, generated=False, retire=False, consumed=False):
+        if consumed and (generated or retire):
+            raise ValueError("Cannot combine consumed prompt eviction with generated snapshots or pin retirement")
+        self.consumed = consumed
         self.store = store
         self.tail = tail
         self.generated = generated
@@ -99,6 +102,11 @@ class PrefixCache:
             raise RuntimeError("Cannot restore recurrent state for this cached token prefix")
         slot = self.slots[key]
         self.store.copy(lane, slot, save=False)
+        if self.consumed:
+            # Prefer the previous turn over a still-unused prompt when a
+            # future save needs an unpinned victim. This never drops a pin,
+            # even for a lone reader, and does not change hit eligibility.
+            self.secondary.add(key)
         if self.generated or (self.retire and slot not in self.contested):
             # UniProc submits the restore synchronously on CQ0 before
             # another request can be scheduled. A single owner is the
@@ -127,9 +135,8 @@ class PrefixCache:
         elif self.free:
             return self.free.pop()
         else:
-            # First reclaim prompt anchors superseded by a generated
-            # state. When there is only one slot per user, trade our own
-            # prompt for the new page before evicting other users.
+            # First reclaim consumed prompts or anchors superseded by
+            # a generated state. Fall back to our own prompt, then LRU.
             available = [key for key, slot in self.slots.items() if slot not in pinned]
             if not available:
                 self.skipped += 1

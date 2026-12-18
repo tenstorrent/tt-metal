@@ -112,6 +112,22 @@ class Publication(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options(flags)
 
+    def test_consumed_flags(self):
+        from ..tt.cache_size import feature_flags
+
+        base = ["--prefix-slots", "32", "--users", "8", "--prefix-consumed"]
+        cfg = options(base)
+        self.assertTrue(cfg.prefix_prompt_only and cfg.prefix_consumed)
+        self.assertIn("--prefix-consumed", feature_flags(cfg))
+        for flags in (
+            ["--prefix-consumed"],
+            [*base, "--prefix-generated"],
+            [*base, "--users", "12", "--prefix-retire"],
+            [*base, "--dev-mode", "--audit-prefix-pages", "log", "--no-prefix-prompt-only"],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(flags)
+
     def test_retirement_flags(self):
         base = ["--prefix-slots", "16", "--prefix-retire"]
         for n in range(12, 17):

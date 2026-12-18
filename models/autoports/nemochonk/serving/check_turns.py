@@ -105,6 +105,7 @@ def main():
     settings(p, users=8, context=131072)
     options(p)
     p.add_argument("--prefix-slots", type=int, default=32)
+    p.add_argument("--prefix-consumed", action="store_true")
     p.add_argument("--generate", type=int, default=24)
     p.add_argument("--stagger-ms", type=int, default=7)
     p.add_argument("--timeout", type=int, default=600)
@@ -119,6 +120,8 @@ def main():
     if len(waves) * args.users <= args.prefix_slots:
         p.error("Choose enough turns to exceed the snapshot capacity")
     launch = [*flags(args), "--dev-mode", "--prefix-slots", str(args.prefix_slots)]
+    if args.prefix_consumed:
+        launch.append("--prefix-consumed")
     print("launch", launch, flush=True)
     print(
         "warm and cold prompt rows",
