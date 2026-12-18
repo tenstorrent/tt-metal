@@ -19,7 +19,7 @@
 // (= B per ns) or B per cycle.
 //
 // Clock: estimate_plan solves f = clock(activity(T(f))) (clk::solve_clock, regula falsi, tolerance 1e-3): activity =
-// (busy cycles + DRAM_CYC_PER_B x DRAM bytes + NOC_CYC_PER_B x NoC bytes) / T, the clock read from the die's TDP
+// (busy cycles x in0_k + k_dram_b x DRAM bytes + k_noc_b x NoC bytes, §2.72) / T, the clock read from the die's TDP
 // contour for the weight's dtype and fidelity (DESIGN §1.8, §2.0 Clock, §2.10). Some state carries from one clock
 // iteration to the next (each bank's busy fraction ub; with BANDS_SIM=1 also the forward rounds fwd_iv), so the solved
 // price depends on the iteration path (DESIGN §2.38: hysteresis of the iterated state, not a device mechanism).
@@ -99,13 +99,14 @@ struct CostEpi {
     Dt bdt = Dt::BF16;  // NAT: the bias's dtype (its CB bytes)
     bool tra = false;   // NAT-4: transpose_a (the activation stored [K, M]; 1D / 2D with the tt in0 sender, C++ only)
     bool coff = false;  // NAT5: in0_column_offset (a K-column window of a wider activation; 1D / 2D, tt in0 sender)
-    // GCL5 (C9, DESIGN.md 2.70): tt-metal's fused addcmul out = a + s (y + bias) b (0 none; 1 b [M, N]; 2 b one row):
+    // GCL5 (C9, DESIGN.md 2.73): tt-metal's fused addcmul out = a + s (y + bias) b (0 none; 1 b [M, N]; 2 b one row):
     // only the 2D plan applies it (in its kernels): with one, the planners offer 2D plans only; the operands' dtypes
     uint32_t tern = 0;
     Dt tadt = Dt::BF16, tbdt = Dt::BF16;
     bool tern_s1 = true;
     bool fp32_out() const { return odt == Dt::FP32; }
     std::optional<OutGeo> out_geo;  // ISR-5: set for an L1-sharded output (native_matmul plan_entry)
+    uint32_t ochunk = 0;  // GCL4 (C8): the output written as column chunks of ochunk tiles (2D only; 0: one output)
 };
 
 struct Reader {

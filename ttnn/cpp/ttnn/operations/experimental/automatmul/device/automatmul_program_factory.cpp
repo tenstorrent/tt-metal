@@ -39,16 +39,26 @@ namespace ttnn::experimental::prim::automatmul {
 
 namespace {
 
-// [a, w, output], or the fused MLP's [a, w_gu, w_down, hidden, output]
+// [a, w, output], or the fused MLP's [a, w_gu, w_down, hidden, output]; GCL4 (C8): output chunks 1.. at
+// io_of_chunk(1).. (the slots up to kIoAfterChunks; the io indices after the chunks start there)
 std::vector<uint32_t> io_addresses(const AutomatmulInputs& t, const Tensor& output) {
     auto ad = [](const Tensor& x) { return static_cast<uint32_t>(x.mesh_buffer().address()); };
-    if (t.tern_a.has_value()) {  // GCL5 (C9): a / b at io kIoTern / + 1 (after the bias, sparsity and chunk slots)
-        TT_FATAL(t.tern_b.has_value() && !t.w2.has_value(), "automatmul: a fused addcmul needs a and b, no MLP");
+    if (!t.outs.empty() || t.tern_a.has_value()) {
+        // GCL4 (C8): output chunks at io_of_chunk(1..); GCL5 (C9): the addcmul's a / b at io kIoTern / + 1 (after the
+        // bias, sparsity and chunk slots)
+        TT_FATAL(!t.w2.has_value() && t.outs.size() < kMaxOutChunks, "automatmul: {} output chunks", t.outs.size() + 1);
+        TT_FATAL(t.tern_a.has_value() == t.tern_b.has_value(), "automatmul: a fused addcmul needs a and b");
         std::vector<uint32_t> v{ad(t.a), ad(t.w), ad(output), t.bias.has_value() ? ad(*t.bias) : 0u,
                                 t.sparsity.has_value() ? ad(*t.sparsity) : 0u};
-        v.resize(kIoTern, 0u);
-        v.push_back(ad(*t.tern_a));
-        v.push_back(ad(*t.tern_b));
+        v.resize(kIoAfterChunks, 0u);
+        for (size_t c = 0; c < t.outs.size(); ++c) {
+            v[io_of_chunk(uint32_t(c + 1))] = ad(t.outs[c]);
+        }
+        if (t.tern_a.has_value()) {
+            v.resize(kIoTern, 0u);
+            v.push_back(ad(*t.tern_a));
+            v.push_back(ad(*t.tern_b));
+        }
         return v;
     }
     if (t.w2.has_value()) {

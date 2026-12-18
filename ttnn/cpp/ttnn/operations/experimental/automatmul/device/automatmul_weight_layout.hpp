@@ -156,6 +156,14 @@ struct ActKey {
 // outputs packed by the kernels; DESIGN.md §2.24).
 enum class Dt : uint8_t { BF16, FP32, BF8, BF4 };
 
+// GCL4 (C8): the most output chunks one call writes (Epilogue::ochunk), and the io index of chunk 1 (chunk c >= 1 at
+// kIoChunk1 + c - 1; chunk 0 is the output, io 2). The io indices after the chunks start at kIoAfterChunks (GCL5's
+// fused addcmul a / b go there)
+inline constexpr uint32_t kMaxOutChunks = 8;
+inline constexpr uint32_t kIoChunk1 = 5;
+inline constexpr uint32_t kIoAfterChunks = kIoChunk1 + kMaxOutChunks - 1;
+inline constexpr uint32_t io_of_chunk(uint32_t c) { return c == 0 ? 2u : kIoChunk1 + c - 1; }
+
 struct Epilogue {
     std::optional<ActKey> act;
     Dt odt = Dt::BF16;  // the output's dtype (packed from the fp32 Dst)
@@ -163,7 +171,7 @@ struct Epilogue {
     // NAT: a fused bias (one bf16 tile row [N], added to the fp32 result before the activation; BANDS / GATHER)
     bool bias = false;
     Dt bdt = Dt::BF16;  // NAT: the bias's dtype (its CB format and tile bytes)
-    // GCL5 (C9, DESIGN.md 2.70): tt-metal's fused addcmul after the bias, out = a + s (y + bias) b: a [M, N] (the
+    // GCL5 (C9, DESIGN.md 2.73): tt-metal's fused addcmul after the bias, out = a + s (y + bias) b: a [M, N] (the
     // output's shape), b [M, N] or one row [1, N] (tern_brow); their dtypes (CB formats); s as fp32 bits. 2D only.
     bool tern = false, tern_brow = false;
     Dt tadt = Dt::BF16, tbdt = Dt::BF16;
@@ -174,13 +182,15 @@ struct Epilogue {
     // NAT5: in0_column_offset (ttnn.linear's wider-input read): the activation is [.., M, ktf tiles] and its K columns
     // start at tile koff (the 1D / 2D tt in0 sender's row stride ktf, start tile + koff); ktf 0: a is [.., M, K]
     uint32_t koff = 0, ktf = 0;
+    // GCL4 (C8): the output is written as equal column chunks of ochunk tiles, each its own tensor (tt-metal's
+    // chunks): chunk c of a 2D program at io_of_chunk(c); 0: one output
+    uint32_t ochunk = 0;
     bool fp32_out() const { return odt == Dt::FP32; }
 };
 
 // GCL5 (C9): the io index of the fused addcmul's a (b: + 1): after the bias (3), the sparsity (4) and GCL4's C8 output
-// chunks 1..7 (io 5..11): GCL4's kIoAfterChunks (kIoChunk1 5 + kMaxOutChunks 8 - 1 = 12; at the merge this becomes
-// kIoTern = kIoAfterChunks). CallIo::ta_io carries it to the builders
-inline constexpr uint32_t kIoTern = 12;
+// chunks 1..7 (io 5..11), i.e. kIoAfterChunks (12). CallIo::ta_io carries it to the builders
+inline constexpr uint32_t kIoTern = kIoAfterChunks;
 
 // The io of one call as the factory sees it.
 struct CallIo {
@@ -196,7 +206,7 @@ struct CallIo {
     uint32_t sp_addr = 0;                                   // NWT R1: the sparsity mask / index row (io index 4)
     std::vector<uint32_t> sp_accessor_ct;
     // GCL5 (C9): the fused addcmul's a / b (Epilogue::tern): addresses, accessors, io indices (a at ta_io, b at ta_io + 1)
-    uint32_t ta_addr = 0, tb_addr = 0, ta_io = 5;
+    uint32_t ta_addr = 0, tb_addr = 0, ta_io = kIoTern;
     std::vector<uint32_t> ta_accessor_ct, tb_accessor_ct;
     std::optional<uint32_t> cb_room;                       // L1 left for CBs (None: the full budgets)
     tt::tt_metal::Buffer* w_buffer = nullptr;              // NWT-3: the weight's buffer (an in-place in1 CB)

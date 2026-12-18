@@ -717,7 +717,8 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
     memory_config: output placement (default DRAM interleaved). L1 interleaved / L1 sharded native; DRAM sharded and
        ND shard specs are converted from an interleaved result.
     dtype: output dtype; None = a's dtype, as ttnn.matmul. bfloat16 / float32 / bfloat8_b / bfloat4_b packed by the
-       kernels (block-float in 32x32 and 16x32 tiles; 8x32 tiles or a bias added after the call: typecast after).
+       kernels (block-float in 32x32 and 16x32 tiles; a bias added after the call: typecast after; 8x32 tiles:
+       refused, as ttnn.typecast writes past its buffer on tiny tiles).
     output_tensor / optional_output_tensor: a preallocated output (written in place when it is the default output's
        spec, else filled by a copy).
     activation: fused into the kernels: "relu", "silu", "gelu" ("gelu_approx" fast), "gelu_tanh", "tanh", "sigmoid",
@@ -1054,8 +1055,9 @@ def sparse_matmul(input_tensor_a, input_tensor_b, *, sparsity=None, program_conf
        math_approx_mode: accepted; the program accumulates in an fp32 Dst (as accurate or more).
     bias: the indexed mode's per-group bias (TILE bf16 interleaved, padded [E, 32, N]; tile row ids[j] added to slot j),
        fused as ttnn.sparse_matmul's.
-    output_tile: None or [th, 32] (the input's tile height). core_grid (ttnn.sparse_matmul refuses it with the program
-       config it requires), prefetcher_pipes and the per-group bias with tiles below 32 rows are refused (ValueError).
+    output_tile: None or [th, 32] (the input's tile height; the output's tiles). core_grid (ttnn.sparse_matmul refuses it
+       with the program config it requires) and prefetcher_pipes are refused (ValueError). The per-group bias works with
+       any input tile height (SPM4).
     global_cb: accepted and ignored, as by ttnn.sparse_matmul (its program never reads it; logged once).
     fallback: True runs a refused call (ValueError / TypeError / NotImplementedError) as ttnn.sparse_matmul with the
        same arguments (last_info(input_tensor_b) says why; logged once). None: the AMM_FALLBACK environment switch."""
@@ -1242,7 +1244,7 @@ def clock(device):
     return dict(_op().automatmul_clock(device))
 
 
-def calibrate(device, *, precisions=None, cores=None, write=True, install=True, verbose=False):
+def calibrate(device, *, precisions=None, cores=None, write=True, install=True, verbose=False, role=None):
     """CAL (DESIGN.md §2.57): measure this device's TDP contour (AICLK against activity, per precision) with
     automatmul's own L1-resident compute probe, telemetry-free, and write it to the mesh's cache record
     (~/.cache/automatmul/contour_<chip ids>.json, or AMM_CACHE_DIR), which later processes read for this mesh (checked
@@ -1250,11 +1252,15 @@ def calibrate(device, *, precisions=None, cores=None, write=True, install=True, 
     device's). Opt-in and never run on its own: run it with the device otherwise idle (~1 s per point on a QB2, ~4 s on
     a Galaxy chip; 12 precisions x up to 9 core counts by default). precisions: [(dtype, fidelity)], dtype "bf16" |
     "bf8" | "bf4", fidelity "LoFi" | "HiFi2" | "HiFi4" (+ "|d16" for the bf16-Dst probe); cores: a subset of
-    16, 32, 55, 66, 77, 88, 99, 110, 120. A later call merges its precisions into the record. -> the record (dict)."""
+    16, 32, 55, 66, 77, 88, 99, 110, 120. A later call merges its precisions into the record. role (CAL-1, DESIGN.md
+    §2.57 item 5): a role-pure probe on the same program factory instead of the contour probe, e.g. "dram_strip:16384",
+    "noc_far:8192", "duty:10340", "sfpu_all", "in0:fp32", "blk:16" (calibrate.hpp); its points are returned, nothing is written or
+    installed. -> the record (dict)."""
     import json
 
     rec = _op().automatmul_calibrate(device, KDIR, [tuple(p) for p in (precisions or [])], list(cores or []),
-                                     bool(write), True, bool(install), 2.0, bool(verbose))
+                                     bool(write), True, bool(install), 2.0 if not role else 0.0, bool(verbose),
+                                     str(role or ""))
     return json.loads(rec)
 
 
@@ -1430,7 +1436,7 @@ def _ccl_weight(w, kind, *, math_fidelity=None, cluster_axis=None, kbw=None, swi
 
 def all_gather_matmul(x, w, *, activation=None, path=None, dtype=None, memory_config=None, bias=None,
                       output_tensor=None, gather_buffer=None, cluster_axis=None, math_fidelity=None, swiglu=False,
-                      addcmul_input_tensor1=None, addcmul_input_tensor2=None, scalar=None):
+                      chunks=1, addcmul_input_tensor1=None, addcmul_input_tensor2=None, scalar=None):
     """y_r = act(gather(x) @ W_r + bias_r) on every die of the weight's groups: x [..., S, K / n] per die (sharded on its
     last dim; leading dims fold into M), bf16 / bf8_b / bf4_b (gathered as they are) or float32 (gathered by
     ttnn.all_gather, the split path).
@@ -1444,10 +1450,22 @@ def all_gather_matmul(x, w, *, activation=None, path=None, dtype=None, memory_co
     * b per die: a [..., S, N'] (the output's shape), b that or one row [..., 1, N']; no activation with it (as
     tt-metal). The 2D programs (the fused path, the split path's 2D plan) apply it in their kernels; with it the split
     path's planner offers 2D plans only (never a ttnn.addcmul after).
-    path: None (priced), "fused" or "split"."""
+    path: None (priced), "fused" or "split".
+    chunks > 1 (GCL4, C8): the output as that many equal column chunks, each its own tensor (a list, as tt-metal's
+    chunks): written by the split path's 2D program; a fused-path call or one without a 2D plan is sliced (last_info
+    io)."""
     if (addcmul_input_tensor1 is None) != (addcmul_input_tensor2 is None):
         raise ValueError("automatmul: addcmul_input_tensor1 and addcmul_input_tensor2 go together")
     cw, wt = _ccl_weight(w, "ag", math_fidelity=math_fidelity, cluster_axis=cluster_axis, swiglu=swiglu)
+    if int(chunks or 1) > 1:
+        if output_tensor is not None:
+            raise ValueError("automatmul: chunks > 1 takes no output_tensor (the chunks are the outputs)")
+        return list(_op().automatmul_all_gather_matmul_chunks(
+            x, cw, int(chunks), activation=_act_arg(activation),
+            path=path if path is not None else _debug.get("AG_PATH"), kernel_dir=KDIR, dtype=dtype,
+            memory_config=memory_config, bias=bias, gather_buffer=gather_buffer, w_tensor=wt,
+            addcmul_a=addcmul_input_tensor1, addcmul_b=addcmul_input_tensor2,
+            scalar=None if scalar is None else float(scalar)))
     return _op().automatmul_all_gather_matmul(
         x, cw, activation=_act_arg(activation), path=path if path is not None else _debug.get("AG_PATH"),
         kernel_dir=KDIR, dtype=dtype, memory_config=memory_config, bias=bias, output_tensor=output_tensor,
@@ -1517,8 +1535,8 @@ def all_gather_minimal_matmul_async(input_tensor, weight_tensor, *, bias_tensor=
                                     chunk_sizes=None, transpose_core_grid=None, use_mcast=False):
     """ttnn.experimental.all_gather_minimal_matmul_async's signature -> [output] (or the N chunks). Served: bias_tensor,
     fused_activation, fuse_swiglu, dtype, memory_config, compute_kernel_config (math_fidelity), persistent_output_buffer
-    (the gathered x), cluster_axis, chunks / chunk_sizes and the addcmul ternary (GCL5: fused into the 2D programs;
-    another split plan runs it after)."""
+    (the gathered x), cluster_axis, chunks / chunk_sizes and the addcmul ternary (GCL5: fused into the 2D programs,
+    the split path's planner offers only those with it)."""
     _no_fsdp(fsdp_cluster_axis, fsdp_multi_device_global_semaphore, persistent_weight_buffer, fsdp_topology)
     if dim not in (-1, 3):
         raise ValueError(f"automatmul: dim={dim}: the gather runs on the last dim (as tt-metal's -1)")
@@ -1528,12 +1546,19 @@ def all_gather_minimal_matmul_async(input_tensor, weight_tensor, *, bias_tensor=
     if tern and (fuse_swiglu or fused_activation is not None):
         raise ValueError("automatmul: fused_activation / fuse_swiglu and the addcmul ternary exclude each other (as "
                          "tt-metal)")
+    # GCL4 (C8): equal chunks (chunks, or chunk_sizes all equal) as separate tensors by automatmul's op (GCL5: the
+    # addcmul applied in the same program); unequal chunk_sizes: sliced after (_chunked)
+    sizes = [int(v) for v in (chunk_sizes or [])]
+    nch = len(sizes) if sizes and len(set(sizes)) == 1 else (int(chunks or 1) if not sizes else 1)
+    native_chunks = nch > 1
     y = all_gather_matmul(input_tensor, weight_tensor, activation="swiglu" if fuse_swiglu else fused_activation,
                           dtype=dtype, memory_config=memory_config, bias=bias_tensor,
                           gather_buffer=persistent_output_buffer, cluster_axis=cluster_axis,
                           math_fidelity=_ckc_fid(compute_kernel_config), swiglu=bool(fuse_swiglu),
                           addcmul_input_tensor1=addcmul_input_tensor1, addcmul_input_tensor2=addcmul_input_tensor2,
-                          scalar=scalar)
+                          scalar=scalar, chunks=nch if native_chunks else 1)
+    if native_chunks:
+        return y
     return _chunked(y, chunks, chunk_sizes, memory_config)
 
 
@@ -1611,7 +1636,7 @@ def minimal_matmul_strided_reduce_scatter_async(input_tensor, weight_tensor, dim
                                                 mm_window_blocks=None, mm_credit_counters=None):
     """ttnn.experimental.minimal_matmul_strided_reduce_scatter_async's signature -> [mm_out, rs_out]: automatmul's
     matmul (bias, dtype, memory_config_mm), then the reduce-scatter (rs_output_mem_config, optional_rs_output_tensor);
-    the addcmul ternary on the RS output (GCL5: in the reduce-scatter's last step on a ring, DESIGN 2.70)."""
+    the addcmul ternary on the RS output (GCL5: in the reduce-scatter's last step on a ring, DESIGN 2.73)."""
     if sub_device_id is not None:
         raise ValueError("automatmul: sub_device_id is not served by the fused reduce-scatter")
     mm, y = _rs_common(input_tensor, weight_tensor, dim, cluster_axis, bias, dtype, memory_config_mm,

@@ -27,8 +27,9 @@
 // latencies are in us (L_PAGE_*, L_RD_IN1: idle first-response times measured at 1.35 GHz). Per-block terms are in us
 // at f: cycles / (f 1e3). The price is in us.
 // The clock: estimate() solves f = clk::clock(dtype, fid, busy / (T(f) 1e3)) by clk::solve_clock (tol 5e-4 GHz, 10
-// iterations; DESIGN §1.8, §2.0, §2.10). busy = nob x kernel_busy (pair and block cycles x DUTY_K at the FPU duty) +
-// DRAM_CYC_PER_B x DRAM bytes + NOC_CYC_PER_B x NoC-only bytes; busy does not depend on f, the span does.
+// iterations; DESIGN §1.8, §2.0, §2.10). busy = nob x kernel_busy (pair and block cycles x DUTY_K at the FPU duty x
+// clk::in0_k, CAL2) + clk::k_dram_b() x DRAM bytes + clk::k_noc_b() x NoC-only bytes (DESIGN §2.72); busy does not
+// depend on f, the span does.
 // Bounds: lower_bound() (per configuration, DESIGN §2.38), GridLB (per grid) and simple_lb (P8, DESIGN §2.39) are each
 // a sum / max of terms a + b / f (a, b >= 0), so the value at F_MAX bounds every clock; their clocked forms take the
 // clock at the bound's own activity (clk::fixed_clock). The block recursion (simulate) and the symbolic max-plus step
@@ -147,11 +148,9 @@ constexpr double C_POP = 20.5;  // CMO (_cost2d C_POP): one partials handshake o
 // IN0_PFCAP 32 / IN0_PFMIN 48 pages: the amm in0 sender's prefetch split (32 pages before the multicast, the rest after
 // the flag; only DRAM blocks above 48 pages). A kernel setting chosen by A/B: W5, DESIGN §2.4 (PFCAP).
 constexpr uint32_t IN0_PFCAP = 32, IN0_PFMIN = 48;
-// DRAM_CYC_PER_B 0.022 / NOC_CYC_PER_B 0.011 busy core-cycles per byte: the TDP activity of DRAM / NoC-only traffic.
-// Measured: MEAS_cp s3 (0.0214-0.0230; -1.2 % AICLK per 100 GB/s), DESIGN §1.8; a multicast counted once [A].
 // MC_COL_RX 18 cycles / 16 KB: the column multicast's extra while the in0 row multicast lands in the same receivers
 // (MC_COL_X). Measured in situ: W4d late-issue runs; register COMP; DESIGN §2.4.
-constexpr double DRAM_CYC_PER_B = 0.022, NOC_CYC_PER_B = 0.011, MC_COL_RX = 18.0;
+constexpr double MC_COL_RX = 18.0;
 // RTT_W_DRAM_CYC 389 cycles + C_WPG 48 cycles / page: the idle subblock write round trip and the write issue per 2 KB
 // page (MEAS_dm s1: 389 + 47.4 x pages); used with the routed output (ISR-7) in place of the writer table.
 // WR_DOOR_CYC 45.8 cycles / 2 KB page: a DRAM write door's ingest, in AICLK cycles. Measured: N14 (one door 45.7-45.8
@@ -286,13 +285,23 @@ double c_blk(int64_t tiles_per_sub, int64_t nb, bool power = false) {
 // The kernel's TDP activity in busy core-cycles: per core the pair cycles, the per-block cycles (c_blk + C_NOCW) and
 // the reload, weighted by clk::duty_k at the FPU duty d = MVMUL cycles (16 x phases per pair) / those cycles: power per
 // busy cycle rises with FPU duty (DUTY_K, MEAS_cp s9 / s12; DESIGN §1.8, §2.0 Clock, §2.10). Note: c_blk is called with
-// power = false here, so FASTBLK's cycles enter at nb > 2.
+// power = false here, so FASTBLK's cycles enter at nb > 2. CAL2 (DESIGN §2.72): x clk::in0_k of the activation's format
+// (atb: its bytes per 32-row page).
+bool blkmax_enabled();
+double unpack_pair_cycles(int64_t sh, int64_t sw, uint32_t w_tb, bool mmb);
 double kernel_busy(const std::string& dtype, const std::string& fid, int64_t sh, int64_t sw, int64_t pcm, int64_t pcn,
-                   int64_t Kt, int64_t nb, double cyc, double rl_cyc, int64_t cores) {
-    const double cyc_blk = c_blk(sh * sw, nb) + C::C_NOCW;
+                   int64_t Kt, int64_t nb, double cyc, double rl_cyc, int64_t cores, double atb) {
+    double cyc_blk = c_blk(sh * sw, nb) + C::C_NOCW;
+    if (blkmax_enabled() && nb > 0) {
+        // FIT4 (2D_BLKMAX): the busy cycles follow the block's corrected cycles: the fixed work hidden in the unpack
+        // thread's slack adds none (CAL2's blk probe, 2026-12-18: block cycles draw as busy FPU cycles, flat in nb)
+        const double pb = double(pcm * pcn) * double(Kt / nb);
+        cyc_blk = std::max(0.0, pb * unpack_pair_cycles(sh, sw, dtype == "bf16" ? 2048u : 1088u, false) + cyc_blk -
+                                    pb * cyc);
+    }
     const double per_core = double(pcm * pcn * Kt) * cyc + double(nb) * cyc_blk + rl_cyc;
     const double d = double(16 * phases(fid) * pcm * pcn * Kt) / per_core;
-    return double(cores) * per_core * clk::duty_k(dtype, fid, d);
+    return double(cores) * per_core * clk::duty_k(dtype, fid, d) * clk::in0_k(atb / 1024.0);
 }
 
 // Cycles per tile pair of the matmul in the K loop: max(unpack, MVMUL) + the per-subblock call spread over its pairs
@@ -1595,7 +1604,7 @@ double in0_shard_cap(double r0, const Io& io, int64_t pcm, int64_t ibw, int64_t 
 // an accumulating pack (43.3), a copy pass (59) and one more unpack (16), per pass 370 [A: BANDS-measured, the 2D
 // kernel's pass not measured; DESIGN §2.24 NAT]
 double bias_sub_cycles(double tiles) { return tiles * (43.3 + 59.0 + 16.0) + 370.0; }
-// GCL5 (C9, DESIGN.md 2.70): one subblock's addcmul pass in mm2d_compute (AMM_TERN), from the same pieces: per tile the
+// GCL5 (C9, DESIGN.md 2.73): one subblock's addcmul pass in mm2d_compute (AMM_TERN), from the same pieces: per tile the
 // pack of the sum to the scratch CB (43.3), the x b pass (a copy pass 59 with its second operand's unpack 16), a's
 // unpack in the dest-reuse add (16), with s != 1 one SFPU pass over the tile (HARDTANH's 210 [M]: a one-op SFPU pass,
 // load / op / store per row, act_ab), per pass the configuration switches and the matmul re-init (370) [A: BANDS-
@@ -1646,7 +1655,7 @@ struct Blk {
     R1Conc r1;  // W32B I1CONC: rd1 at a read concurrency (untransposed strips; else full = rd1)
     double ra0 = 0;  // W32B RA0: the read-ahead block 0's extra read (us at f; 0 for the stock sender)
     double bias_lat = 0;  // PLN2 (PLN-2): the in1 sender's bias read, credits, multicast and flag after its K loop (us)
-    // GCL5 (C9, DESIGN.md 2.70): the fused addcmul's reads in in0 pages (atb bytes): the row's per piece (after each K
+    // GCL5 (C9, DESIGN.md 2.73): the fused addcmul's reads in in0 pages (atb bytes): the row's per piece (after each K
     // block but the last) and one core's last piece; the pass's cycles per subblock; the operands' DRAM bytes
     double tern_pg = 0, tern_core_pg = 0, tern_cyc = 0, tern_bytes = 0;
 };
@@ -1718,7 +1727,7 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     b.dtype = dtype;
     const bool tr = cfg.tr;
     b.tr = tr;
-    // GCL5 (C9, DESIGN.md 2.70): every core's in0 RISC reads its block of a and b (or b's row) in nb - 1 pieces (one
+    // GCL5 (C9, DESIGN.md 2.73): every core's in0 RISC reads its block of a and b (or b's row) in nb - 1 pieces (one
     // after each K block but the last; all after the only one when nb = 1) into the DRAM channels the in0 rows read
     // from: per piece the row's bytes are more of the row's stream (in in0 pages, priced at the stream's page time);
     // one core's last piece is read before the last block's passes. The pass itself per subblock (tern_sub_cycles).
@@ -3173,13 +3182,13 @@ std::pair<double, Terms> simulate(
     }
     span += bk.fence;  // KRN: the posted writes' fence after the last page
     const double rho_new = std::min(1.0, rd_busy0 / std::max(1e-9, stream0v));
-    double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores);
+    double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores, atb);
     const double A_bytes = double(nobw * Mt * Kt) * atb, W_bytes = double(nobm * Kt * Nt * w_tb);
     const double O_bytes = double(Mt * Nt * 2048) * osc;
     const double dram_bytes = W_bytes + (din ? A_bytes : 0.0) + (dout ? O_bytes : 0.0) + bk.tern_bytes;  // (GCL5)
     const double noc_bytes = (nbx > 1 ? A_bytes : 0.0) + (nby > 1 ? W_bytes : 0.0) + (din ? 0.0 : A_bytes) +
                              (dout ? 0.0 : O_bytes);
-    busy += C::DRAM_CYC_PER_B * dram_bytes + C::NOC_CYC_PER_B * noc_bytes;
+    busy += clk::k_dram_b() * dram_bytes + clk::k_noc_b() * noc_bytes;
     std::vector<double> mid;
     for (int64_t j = 2; j < nb - 1; ++j) {
         mid.push_back(C_end[j] - C_end[j - 1]);
@@ -3264,13 +3273,13 @@ std::pair<double, Terms> sched(
     }
     span += b.fence;  // KRN: the posted writes' fence after the last page
     const double rho_new = std::min(1.0, s.rd_busy0 / std::max(1e-9, s.stream0));
-    double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores);
+    double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores, b.atb);
     const double A_bytes = double(b.nobw * b.Mt * b.Kt) * b.atb, W_bytes = double(b.nobm * b.Kt * b.Nt * w_tb);
     const double O_bytes = double(b.Mt * b.Nt * 2048) * b.osc;
     const double dram_bytes = W_bytes + (b.din ? A_bytes : 0.0) + (b.dout ? O_bytes : 0.0);
     const double noc_bytes = (b.nbx > 1 ? A_bytes : 0.0) + (b.nby > 1 ? W_bytes : 0.0) + (b.din ? 0.0 : A_bytes) +
                              (b.dout ? 0.0 : O_bytes);
-    busy += C::DRAM_CYC_PER_B * dram_bytes + C::NOC_CYC_PER_B * noc_bytes;
+    busy += clk::k_dram_b() * dram_bytes + clk::k_noc_b() * noc_bytes;
     Terms tm;
     tm.f = f;
     tm.cores = b.cores;
@@ -3688,16 +3697,16 @@ std::pair<double, Terms> simple_at(const BlkPre& pre, uint32_t w_tb, const std::
         }
     }
     // The TDP activity (busy core-cycles; DESIGN §1.8, §2.0 Clock): the kernel's busy cycles x DUTY_K, plus per byte
-    // DRAM_CYC_PER_B for DRAM traffic (the weight, a DRAM activation, a DRAM output) and NOC_CYC_PER_B for NoC-only
+    // clk::k_dram_b() for DRAM traffic (the weight, a DRAM activation, a DRAM output) and k_noc_b() for NoC-only
     // traffic (the activation multicast when nbx > 1, the weight multicast when nby > 1, L1 input / output). The weight
     // is read nobm times, the activation nobw times. SUMMED: they draw on one power budget.
-    double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores);
+    double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores, b.atb);
     const double A_bytes = double(b.nobw * b.Mt * b.Kt) * b.atb, W_bytes = double(b.nobm * b.Kt * b.Nt * w_tb);
     const double O_bytes = double(b.Mt * b.Nt * 2048) * b.osc;
     const double dram_bytes = W_bytes + (b.din ? A_bytes : 0.0) + (b.dout ? O_bytes : 0.0) + b.tern_bytes;  // (GCL5)
     const double noc_bytes = (b.nbx > 1 ? A_bytes : 0.0) + (b.nby > 1 ? W_bytes : 0.0) + (b.din ? 0.0 : A_bytes) +
                              (b.dout ? 0.0 : O_bytes);
-    busy += C::DRAM_CYC_PER_B * dram_bytes + C::NOC_CYC_PER_B * noc_bytes;
+    busy += clk::k_dram_b() * dram_bytes + clk::k_noc_b() * noc_bytes;
     Terms tm;
     tm.f = f;
     tm.cores = uint32_t(b.cores);
@@ -3730,13 +3739,13 @@ double simple_lb_clocked(const BlkPre& pre, uint32_t w_tb, const std::string& dt
     if (T0 >= thr) {
         return T0;
     }
-    double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores);
+    double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores, b.atb);
     const double A_bytes = double(b.nobw * b.Mt * b.Kt) * b.atb, W_bytes = double(b.nobm * b.Kt * b.Nt * w_tb);
     const double O_bytes = double(b.Mt * b.Nt * 2048) * b.osc;
     const double dram_bytes = W_bytes + (b.din ? A_bytes : 0.0) + (b.dout ? O_bytes : 0.0);
     const double noc_bytes = (b.nbx > 1 ? A_bytes : 0.0) + (b.nby > 1 ? W_bytes : 0.0) + (b.din ? 0.0 : A_bytes) +
                              (b.dout ? 0.0 : O_bytes);
-    busy += C::DRAM_CYC_PER_B * dram_bytes + C::NOC_CYC_PER_B * noc_bytes;
+    busy += clk::k_dram_b() * dram_bytes + clk::k_noc_b() * noc_bytes;
     auto h = [&](double T) {
         const double f = clk::clock(dtype, fid, busy / (T * 1e3), cfg.dst16);
         return period(simple_lb(blk_at(pre, f, 0.0), cfg, act_cyc), cores, f);
@@ -3866,8 +3875,8 @@ dispatch::Terms dispatch_terms_2d(uint32_t Mt, uint32_t Nt, const Cfg& cfg, doub
     return dispatch::terms(n_cfg, n_kg, f, calls);
 }
 
-double dram_cyc_per_b() { return C::DRAM_CYC_PER_B; }
-double noc_cyc_per_b() { return C::NOC_CYC_PER_B; }
+double dram_cyc_per_b() { return clk::k_dram_b(); }
+double noc_cyc_per_b() { return clk::k_noc_b(); }
 
 namespace {
 std::pair<double, double> lower_bound_impl(
@@ -3947,8 +3956,8 @@ struct LbGrid {
                      O_b = double(Mt * Nt * 2048) * osc;
         // the byte terms of the TDP activity (as simple_at's, except that an L1 weight counts as NoC-only bytes here
         // while simple_at counts every weight byte as DRAM: the bound's activity is at most the estimate's)
-        busy_b0 = C::DRAM_CYC_PER_B * ((cfg.l1b ? 0.0 : W_b) + (din ? A_b : 0.0) + (dout ? O_b : 0.0));
-        busy_b1 = C::NOC_CYC_PER_B * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) +
+        busy_b0 = clk::k_dram_b() * ((cfg.l1b ? 0.0 : W_b) + (din ? A_b : 0.0) + (dout ? O_b : 0.0));
+        busy_b1 = clk::k_noc_b() * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) +
                                       (dout ? 0.0 : O_b) + (cfg.l1b ? W_b : 0.0));
     }
     // the stream terms at f, each at its fastest: in0 at rho = 0 (no sharing) capped by the link and the issue loop,
@@ -4106,7 +4115,7 @@ std::pair<double, double> lb_clocked(const LbGrid& G, const LbCfg& c, const Cfg&
     const LbIbw& q = *c.q;
     const auto span_at = [&](double f) { return lb_span(G, c, G.ft(q, f), f); };
     double busy = double(G.nob) * kernel_busy(G.dtype, *G.fid, cfg.sh, cfg.sw, G.pcm, G.pcn, G.Kt, q.nb, s.cyc, s.rl_cyc,
-                                              G.cores);
+                                              G.cores, G.atb);
     busy += G.busy_b0;
     busy += G.busy_b1;  // (NAT-4: an L1 weight's bytes cross the NoC only)
     // PSF step 4: the clock's fixed point in closed form (span_at is convex piecewise linear in 1 / f)
@@ -4250,6 +4259,9 @@ std::vector<Grid> grids_of(int64_t Mt, int64_t Nt, std::pair<uint32_t, uint32_t>
                         const int64_t pcn0 = cdiv(Nt, gx * nobw);
                         if (cdiv(Nt, pcn0 * nobw) != gx || gx * gy < 2 || (nobw > 1 && cdiv(Nt, pcn0) <= (gx - 1) * nobw)) {
                             continue;
+                        }
+                        if (kw.ochunk && (pcn0 * nobw > kw.ochunk || nobw > 1)) {
+                            continue;  // GCL4 (C8): one output block per core, in at most two chunks (amm_och.h)
                         }
                         Grid G;
                         G.tr = orient;
@@ -4592,9 +4604,10 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const 
     const double A_b = double(nobw * Mt * Kt) * b.atb, W_b = double(nobm * Kt * Nt * w_tb),
                  O_b = double(Mt * Nt * 2048) * osc;
     const bool din = io.din, dout = io.dout;
-    b.busy_lo = double(nob) * double(cores) * g +
-                C::DRAM_CYC_PER_B * ((kw.l1b ? 0.0 : W_b) + (din ? A_b : 0.0) + (dout ? O_b : 0.0)) +
-                C::NOC_CYC_PER_B * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) +
+    const double gk = g * clk::in0_k(b.atb / 1024.0);  // CAL2 (own statement: the sum below keeps its form)
+    b.busy_lo = double(nob) * double(cores) * gk +
+                clk::k_dram_b() * ((kw.l1b ? 0.0 : W_b) + (din ? A_b : 0.0) + (dout ? O_b : 0.0)) +
+                clk::k_noc_b() * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) +
                                     (dout ? 0.0 : O_b) + (kw.l1b ? W_b : 0.0));
     b.busy_lo *= 1.0 - 1e-9;
     return b;
@@ -5554,7 +5567,7 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
     // Chunking (DESIGN §2.4): for 1-4 N chunks, the fewest even M chunks (up to 8) where every chunk has a config
     // that fits L1; each chunk is its own program, so a split's price is the SUM of its chunks' prices.
     std::vector<std::pair<int64_t, std::pair<Part, Part>>> fewest;
-    for (int64_t nn = 1; nn <= (kw.one_chunk ? 1 : 4); ++nn) {
+    for (int64_t nn = 1; nn <= ((kw.one_chunk || kw.ochunk) ? 1 : 4); ++nn) {  // (GCL4 C8: one N part)
         const int64_t Ntc = cdiv(Nt, nn);
         if (nn > 1 && cdiv(Nt, Ntc) != nn) {
             continue;
@@ -6289,6 +6302,115 @@ namespace {
 // L1 load-use stall; not measured yet (SPM device job). [NM]
 constexpr double SP_SCAN = 8.0;
 constexpr double SP_ZW = 5.0;
+
+// SPM4 (hook SP_DOOR=1, off by default until the sparse sweeps validate it): agent GDDR's per-(source core, door) read
+// law (scratchpad gddr HANDOFF, 2026-12-18), the parts plan_sparse does not already price: a reader with n reads in
+// flight to one door gets at most n per round trip (Little's law; RT = a lone DRAM read's pieces in series, noc::lat_read's
+// terms at the worst case over a core's doors, FENCE_RT_HOPS, plus the page's flits), and each door serves its pages at
+// noc::door_read_cycles (the channel bytes behind the column FIFO with k doors of the column busy, the per-request floor,
+// the response flits). The reader's own issue loop stays plan_sparse's in1 term.
+double sp_rt_cyc(double page_bytes) {
+    return noc::C_ISS_FLOOR + 2.0 * (noc::L_INJ + noc::L_EJ) + double(noc::L_HOP * noc::FENCE_RT_HOPS) + noc::T_SVC_L1 +
+           noc::T_SVC_DRAM_X + double(noc::flits(page_bytes));
+}
+// SPM4 (SP_DOOR): the sparse in1 reader-writer's loop, Measured (SPM2 zones, exabox 290861 / 291165: SP_ISS 73 cycles a
+// tile, 361 a block for the rest of the loop: reserve, transaction ids, push, the item bookkeeping) [M]
+constexpr double SP_LOOP_TILE = 73.0, SP_LOOP_BLK = 361.0;
+// SPM4 (SP_DOOR; agent GDDR's law, scratchpad gddr proto/sphol.cpp): the request head-of-line wait a sparse core pays per
+// K block, cycles: noc::hol_waits (N9 / N10, as cost1d's strip_hol_cyc) over the program's flows, one per (core, bank it
+// reads): the core at its placement (row-major i = g s + x, or the multicast's row segments; the column model
+// hw::model_columns, row y + 2), the bank's NoC0 door, request VC 1 (or bank & 3 under AutomatmulSparse::vc), the core's
+// requests outstanding at that door (s1 - 1 blocks x its tiles of the bank per K block, averaged over 8 consecutive
+// blocks), each door's piece noc::door_read_cycles(B, f, 4). The largest wait of any core.
+double sp_hol_cyc(int64_t gx, int64_t Kt, int64_t Nt, int64_t pcn, int64_t G, int64_t ibw, int64_t s1, bool mc,
+                  bool vc, double w_tb, double f_ghz) {
+    const int64_t s = Nt / pcn;
+    const auto px = hw::model_columns(uint32_t(gx));
+    const int64_t gpr = std::max<int64_t>(1, gx / s);
+    std::vector<std::pair<noc::XY, noc::XY>> flows;
+    std::vector<int> vcs;
+    std::vector<double> out;
+    std::vector<int64_t> core;
+    std::map<noc::XY, double> piece;
+    const double pc = noc::door_read_cycles(w_tb, f_ghz, 4);
+    for (int64_t i = 0; i < s * G; ++i) {
+        const int64_t x = i % s, g = i / s;
+        const int64_t lx = mc ? (g % gpr) * s + (s - 1 - x) : i % gx, ly = mc ? g / gpr : i / gx;
+        if (lx >= int64_t(px.size())) {
+            continue;
+        }
+        const noc::XY c{px[size_t(lx)], int(ly) + 2};
+        double per[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int64_t kb = 0; kb < 8; ++kb) {
+            for (int64_t h = 0; h < ibw; ++h) {
+                for (int64_t w = 0; w < pcn; ++w) {
+                    per[(((kb * ibw + h) % Kt) * Nt + x * pcn + w) % 8] += 1.0 / 8.0;
+                }
+            }
+        }
+        for (int b = 0; b < 8; ++b) {
+            if (per[b] <= 0.0) {
+                continue;
+            }
+            const noc::XY d = noc::EP_NOC0[size_t(b)];
+            flows.push_back({c, d});
+            vcs.push_back(vc ? (b & 3) : 1);
+            out.push_back(per[b] * double(std::max<int64_t>(1, s1 - 1)));
+            core.push_back(i);
+            piece[d] = pc;
+        }
+    }
+    double mx = 0.0;
+    for (const auto& [k, t] : noc::hol_waits(0, flows, vcs, out, piece, noc::REQ_DOOR_ACC, false, true)) {
+        mx = std::max(mx, t);
+    }
+    return mx;
+}
+
+// SPM4: a sparse core's reads per DRAM bank. A DRAM-interleaved expert's tile (e Kt + k) Nt + n sits in bank
+// ((e Kt + k) Nt + n) mod 8; the expert e only rotates the bank labels, so per column part x (columns [x pcn, (x + 1)
+// pcn)) the multiset of tiles per bank over an item and per K block is the expert's. Returned: the worst column part's
+// busiest bank over a whole item (tiles) and within one K block (tiles). An expert of a weight height-sharded by expert
+// (bpb > 0) sits in one bank: all of a core's tiles of an item.
+struct SpDoorPat {
+    double item = 0.0;  // the busiest bank's tiles of one item (worst column part)
+    double blk = 0.0;   // the busiest bank's tiles of one K block (worst column part and block)
+    double parts = 0.0; // the most column parts reading one bank (its readers per group)
+};
+SpDoorPat sp_door_pattern(int64_t Kt, int64_t Nt, int64_t pcn, int64_t ibw, bool one_bank) {
+    SpDoorPat r;
+    if (one_bank) {
+        r.item = double(Kt * pcn);
+        r.blk = double(ibw * pcn);
+        r.parts = double(Nt / pcn);
+        return r;
+    }
+    int64_t parts[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int64_t x = 0; x < Nt / pcn; ++x) {
+        int64_t item[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int64_t kb = 0; kb < Kt / ibw; ++kb) {
+            int64_t blk[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            for (int64_t h = 0; h < ibw; ++h) {
+                for (int64_t w = 0; w < pcn; ++w) {
+                    const int64_t b = ((kb * ibw + h) * Nt + x * pcn + w) % 8;
+                    ++blk[b];
+                    ++item[b];
+                }
+            }
+            for (int b = 0; b < 8; ++b) {
+                r.blk = std::max(r.blk, double(blk[b]));
+            }
+        }
+        for (int b = 0; b < 8; ++b) {
+            r.item = std::max(r.item, double(item[b]));
+            parts[b] += item[b] > 0 ? 1 : 0;
+        }
+    }
+    for (int b = 0; b < 8; ++b) {
+        r.parts = std::max(r.parts, double(parts[b]));
+    }
+    return r;
+}
 }  // namespace
 
 std::optional<std::pair<double, Chunk>> plan_sparse(
@@ -6331,17 +6453,22 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
     const double sp_cb = double(sparse_scratch_bytes(uint32_t(pages), sp.page_bytes, uint32_t(T), false)) +
                          double(sparse_scratch_bytes(uint32_t(pages), sp.page_bytes, uint32_t(T), true));
     const int64_t KtNt = int64_t(Kt) * Nt;
+    // SPM4: the per-(source, door) term (hook SP_DOOR=1; off by default until validated, DESIGN 2.43 R1 SPM4)
+    const bool door_term = debug::get_or("SP_DOOR", "0") == "1" && !kw.l1b;
+    const bool frd_on = debug::get_or("SP_FASTRD", "0") == "1";
+    std::map<std::array<int64_t, 6>, double> hol_memo;
     std::optional<std::pair<double, Chunk>> best;
     // SPM: the resident activation (amm_sparse AMM_SP_RES): items that share an in0 batch (b-sparse: the experts of one
     // activation row block, sp.in0_rows rows) read it once; the in0 CB holds the whole row block (nb slots, one per K
     // block) and the next item of the same row replays the slots (no read). A core's items span at most
     // min(q, in0_rows) rows.
     const int res_max = sp.in0_rows ? 1 : 0;
-    // SPM2: debug hook SP_FORCE = "pcn:G:ibw:res:mc:s1" ("*" any): only the matching candidates (a device sweep's A / B;
-    // the minimax-regret rule then picks among them)
+    // SPM2: debug hook SP_FORCE = "pcn:G:ibw:res:mc:s1:vc" ("*" any): only the matching candidates (a device sweep's A /
+    // B; the minimax-regret rule then picks among them); SPM4: vc 1 the weight reads on static VC bank & 3
     struct SpForce {
         int64_t v[5] = {-1, -1, -1, -1, -1};
         int64_t s1 = 0;
+        int64_t vc = -1;
         bool ok(int64_t pcn, int64_t G, int64_t ibw, int res, int mc) const {
             const int64_t c[5] = {pcn, G, ibw, res, mc};
             for (int i = 0; i < 5; ++i) {
@@ -6354,11 +6481,11 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
     } spf;
     if (const auto f = debug::get("SP_FORCE"); f && !f->empty()) {
         size_t p = 0;
-        for (int i = 0; i < 6 && p <= f->size(); ++i) {
+        for (int i = 0; i < 7 && p <= f->size(); ++i) {
             const size_t e = std::min(f->find(':', p), f->size());
             const std::string t = f->substr(p, e - p);
             if (!t.empty() && t != "*") {
-                (i < 5 ? spf.v[i] : spf.s1) = std::stoll(t);
+                (i < 5 ? spf.v[i] : i == 5 ? spf.s1 : spf.vc) = std::stoll(t);
             }
             p = e + 1;
         }
@@ -6376,6 +6503,10 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
     struct Cand {
         Chunk ch;
         std::vector<double> p;
+        double burst = 0.0;  // SPM4 (SP_DOOR's tie rule): a reader's reads in flight to its busiest door, (s1 - 1) x tiles
+        std::vector<double> bound;  // SPM4: the DRAM bound per active count
+        bool dram_bound = false;    // SPM4: the DRAM bound binds at every active count
+        double tpb = 0.0;           // SPM4: the busiest bank's tiles a reader asks for per K block
     };
     std::vector<Cand> cands;
     for (int64_t pcn = 1; pcn <= int64_t(Nt); ++pcn) {
@@ -6404,6 +6535,13 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                 if (!spf.ok(pcn, G, ibw, res, mc)) {
                     continue;
                 }
+                // SPM4 (coordinator 2026-12-18, glm_gu): with the activation resident and one row block per core
+                // (min(q, in0_rows) = 1) the multicast saves only each group's one read of that block, while its row-segment
+                // placement moves every core's weight requests onto other links (unpriced: glm_gu mc 1 +17-25 % at
+                // every ibw, QB2 291827). A decision rule, not a price: that candidate is not generated (SP_FORCE can force it)
+                if (mc && res && std::min<int64_t>(q, std::max<int64_t>(1, int64_t(sp.in0_rows))) <= 1 && spf.v[4] != 1) {
+                    continue;
+                }
                 const int64_t s0 = res ? nb : (nb * q > 1 ? 3 : 1);  // (the in0 sender's slots)
                 for (int64_t sh = 1; sh <= int64_t(Mt); ++sh) {
                     if (Mt % sh) {
@@ -6423,7 +6561,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     // (SPM: the indexed bias, two items' bias rows and the bias pass's fp32 scratch)
                     const double cb_rest = double(Mt * ibw * s0) * atb + double(Mt * pcn) * (ocb + ptb) + sp_cb +
                                            (sp.zero_fill ? ocb : 0.0) +
-                                           (kw.bias ? double(2 * pcn * kw.bias_tb + sh * sw * 4096) : 0.0);
+                                           (kw.bias ? double(2 * pcn * kw.bias_tb) + double(sh * sw) * ptb : 0.0);  // (SPM4: th-row scratch)
                     const double slot_b = double(pcn * ibw * w_tb);
                     const int64_t s1_fit = slot_b > 0 ? int64_t((double(budget) - cb_rest) / slot_b) : s1_want;
                     const int64_t s1 = std::min<int64_t>(s1_want, s1_fit);
@@ -6432,7 +6570,22 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     }
                     const double nreq1 = double(ibw * pcn);
                     // an L1 weight's request is an L1 page read (C_PG_L1, as plan_batched's NWT R3)
-                    const double in1_iss_us = (C::C_ISS1_BLK + nreq1 * (kw.l1b ? C::C_PG_L1 : C::C_REQ1_ALONE)) / fk;
+                    // (SPM4, SP_DOOR on a DRAM weight: the sparse reader's own loop and the request head-of-line wait)
+                    double hol = 0.0;
+                    if (door_term) {
+                        const auto key = std::array<int64_t, 6>{pcn, G, ibw, s1, int64_t(mc), int64_t(spf.vc > 0)};
+                        auto it = hol_memo.find(key);
+                        if (it == hol_memo.end()) {
+                            it = hol_memo
+                                     .emplace(key, sp_hol_cyc(int64_t(grid.first), int64_t(Kt), int64_t(Nt), pcn, G, ibw, s1,
+                                                              mc != 0, spf.vc > 0, double(w_tb), fk / 1e3))
+                                     .first;
+                        }
+                        hol = it->second;
+                    }
+                    const double in1_iss_us =
+                        door_term ? (SP_LOOP_BLK + nreq1 * SP_LOOP_TILE + hol) / fk
+                                  : (C::C_ISS1_BLK + nreq1 * (kw.l1b ? C::C_PG_L1 : C::C_REQ1_ALONE)) / fk;
                     const double in1_us = std::max(in1_iss_us * fk, nreq1 * double(w_tb) / C::LINK_B_CLK) / fk;
                     const double in0_rd_us = (io.din ? std::max(C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1,
                                                                 double(Mt * ibw) * atb / C::LINK_B_CLK)
@@ -6458,6 +6611,18 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                                                       double((Mt / sh) * (pcn / sw)) * bias_sub_cycles(double(sh * sw)) / fk)
                                                    : 0.0;
                     const double tail = comp_us + act_us + out_us + bias_us;
+                    // SPM4 (SP_DOOR, GDDR's law): a core's busiest door gets at most n reads per round trip, n = its
+                    // reads in flight there (the read-ahead's blocks in flight, max(1, s1 - 1), x the block's
+                    // busiest-bank tiles; transaction ids cap the blocks at 15): per item its busiest bank's tiles x
+                    // RT / n; and each bank's door serves its pages at noc::door_read_cycles (4 doors of a column busy)
+                    double door_item_us = 0.0, door_req_cyc = 0.0, door_burst = 0.0;
+                    if (door_term) {
+                        const auto pat = sp_door_pattern(int64_t(Kt), int64_t(Nt), pcn, ibw, kw.bpb > 0);
+                        door_burst = double(std::max<int64_t>(1, s1 - 1)) * pat.blk;  // the per-(core, door) depth n
+                        const double inflight = double(std::min<int64_t>(15, std::max<int64_t>(1, s1 - 1))) * pat.blk;
+                        door_item_us = pat.item * sp_rt_cyc(double(w_tb)) / inflight / fk;
+                        door_req_cyc = noc::door_read_cycles(double(w_tb), fk / 1e3, 4);
+                    }
                     const double lat0 =
                         mask_us + std::max(io.din ? L_DRAM : L_L1, kw.l1b ? L_L1 : L_IN1);
                     // amm_sp_in1rw.cpp writes the zero tiles while it would wait (a read barrier, the next output
@@ -6466,6 +6631,8 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     // KRN (DESIGN.md 2.41): a posted DRAM output closes with the writer's fence, once per core, one
                     // read per bank written
                     // the price at Av active items (the rest zero-filled when the output is expanded)
+                    double bound_dram = 0.0;
+                    bool dram_binds = false;
                     auto price = [&](int64_t Av) {
                         const int64_t Zv = sp.zero_fill ? T - Av : 0;
                         const int64_t qv = (Av + G - 1) / G, zqv = (Zv + G - 1) / G;
@@ -6474,9 +6641,10 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         const double fen = posted_out(io, io.dout) && wtiles > 0
                                                ? noc::fence_cyc(int(std::min(8.0, wtiles))) / fk
                                                : 0.0;
-                        const double core = std::max(lat0 + double(nb) * (double(rv) * blk + double(qv - rv) * blk_rep) +
-                                                         double(qv) * tail,
-                                                     lat0 + double(qv + zqv) * out_us + double(qv * nb) * in1_iss_us) +
+                        const double core = std::max({lat0 + double(nb) * (double(rv) * blk + double(qv - rv) * blk_rep) +
+                                                          double(qv) * tail,
+                                                      lat0 + double(qv + zqv) * out_us + double(qv * nb) * in1_iss_us,
+                                                      lat0 + double(qv) * door_item_us + tail}) +
                                             fen;
                         // the activation rows read: every item's on each of the s column parts, or (resident) each
                         // group's rows once (the groups that get an item, at most min(q, in0_rows) rows each)
@@ -6491,7 +6659,9 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         // (SPM2: the output's pages at its busiest bank's share, sp.out_share: 1 / 8 interleaved)
                         const double out_b = io.dout ? double(Av + Zv) * Mt * Nt * ocb : 0.0;
                         const double dram_us =
-                            (wbank * w_tb + (dram_b - out_b) / 8.0 + out_b * sp.out_share) / (C::CH_PG_GBPS * 1e3);
+                            door_term ? (wbank * door_req_cyc / fk +
+                                         ((dram_b - out_b) / 8.0 + out_b * sp.out_share) / (C::CH_PG_GBPS * 1e3))
+                                      : (wbank * w_tb + (dram_b - out_b) / 8.0 + out_b * sp.out_share) / (C::CH_PG_GBPS * 1e3);
                         // an L1 weight's banks serve its pages one read at a time (plan_batched's serve_w_us); SPM2:
                         // sharded over cores, the busiest shard core's active experts' tiles
                         const double svc = (double(noc::T_SVC_L1) + double(noc::flits(double(w_tb)))) / fk;
@@ -6500,12 +6670,18 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                             : l1sh  ? std::max(double(Av) * double(KtNt) / double(kw.l1b),
                                                double(std::min<int64_t>(Av, sh_exp) * sh_tiles)) * svc
                                     : double(Av) * double(KtNt) / double(kw.l1b) * svc;
+                        // (SPM4: the DRAM bound alone and whether it binds, for the plateau rule below)
+                        bound_dram = dram_us;
+                        dram_binds = !kw.l1b && dram_us + lat0 + tail >= core && dram_us >= serve_w_us;
                         return period(std::max({core, dram_us + lat0 + tail, serve_w_us + lat0 + tail}),
                                       uint32_t(cores), fk / 1e3);
                     };
-                    std::vector<double> pv;
+                    std::vector<double> pv, pb;
+                    bool all_dram = true;
                     for (const int64_t Av : Avs) {
                         pv.push_back(price(Av));
+                        pb.push_back(bound_dram);
+                        all_dram = all_dram && dram_binds;
                     }
                     const double t = pv.back();  // the price at A (every item when nnz is unknown)
                     {
@@ -6527,10 +6703,16 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         ch.cfg.sp_res = res != 0;
                         ch.cfg.sp_s1 = uint32_t(s1);
                         ch.cfg.sp_mc = mc != 0;
+                        ch.cfg.sp_vc = (!kw.l1b && !kw.bpb && spf.vc > 0) ? uint32_t(std::min<int64_t>(spf.vc, 2)) : 0u;  // SPM4: forced only
+                        ch.cfg.sp_frd = frd_on && !kw.l1b && !kw.bpb;    // SPM4: hook SP_FASTRD=1 (A / B until measured)
                         ch.Mt = Mt;
                         ch.Nt = Nt;
                         ch.t_us = t;
-                        cands.push_back(Cand{ch, std::move(pv)});
+                        // SPM4: the reader's busiest-bank tiles per K block (a DRAM-interleaved weight; the plateau rule)
+                        const double tpb = (!kw.l1b && !kw.bpb)
+                                               ? sp_door_pattern(int64_t(Kt), int64_t(Nt), pcn, ibw, false).blk
+                                               : 0.0;
+                        cands.push_back(Cand{ch, std::move(pv), door_burst, std::move(pb), all_dram, tpb});
                     }
                 }
                 }  // res
@@ -6548,15 +6730,64 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
             lo[i] = std::min(lo[i], c.p[i]);
         }
     }
-    double best_r = 0.0;
+    double best_r = 0.0, best_burst = 0.0;
     for (const auto& c : cands) {  // (in generation order: ties keep the first, as the other planners)
         double r = 0.0;
         for (size_t i = 0; i < Avs.size(); ++i) {
             r = std::max(r, c.p[i] / lo[i]);
         }
-        if (!best || r < best_r * (1 - TIE) || (r <= best_r * (1 + TIE) && c.p.back() < best->first * (1 - TIE))) {
+        bool take = !best || r < best_r * (1 - TIE) || (r <= best_r * (1 + TIE) && c.p.back() < best->first * (1 - TIE));
+        // SPM4 (SP_DOOR): within the tie band on both, a decision rule pending agent GDDR's loaded-door factor (the
+        // 1D il tie rule's form, DESIGN 2.33): the smaller per-(core, door) depth (the request head-of-line it feeds;
+        // deep same-door queues measured slower in every sparse sweep), then more readers
+        if (!take && door_term && best && r <= best_r * (1 + TIE) && c.p.back() <= best->first * (1 + TIE)) {
+            take = c.burst < best_burst || (c.burst == best_burst && c.ch.cfg.cores > best->second.cfg.cores);
+        }
+        if (take) {
             best_r = r;
+            best_burst = c.burst;
             best = std::make_pair(c.p.back(), c.ch);
+        }
+    }
+    // SPM4 (DESIGN 2.43 R1 SPM4, a decision rule like the 1D il tie rule, DESIGN 2.33): when the pick is DRAM-bound at
+    // every active count, every candidate DRAM-bound at the same bound (within TIE at each count) ties on the bound: the
+    // prices then differ only by the last block's tail (< 0.3 %), while the measured times differ by up to 18 % through
+    // the door-side cost of a reader's per-block burst to one bank, which is not priced yet (agent GDDR's per-(source,
+    // door) law). Among them: the smallest busiest-bank tiles per K block (the measured order in every sparse sweep:
+    // Galaxy 291826 / QB2 291827), then more readers, then generation order. Not under SP_FORCE / SP_DOOR.
+    if (best && !door_term && !debug::get("SP_FORCE")) {
+        const Cand* b = nullptr;
+        for (const auto& c : cands) {
+            if (c.p.back() == best->first && c.ch.cfg.pcn == best->second.cfg.pcn && c.ch.cfg.bg == best->second.cfg.bg &&
+                c.ch.cfg.ibw == best->second.cfg.ibw && c.ch.cfg.sp_res == best->second.cfg.sp_res &&
+                c.ch.cfg.sp_mc == best->second.cfg.sp_mc && c.ch.cfg.sh == best->second.cfg.sh) {
+                b = &c;
+                break;
+            }
+        }
+        // (scoped to the resident activation, where the evidence is: every sweep row behind the rule is res 1; a res 0
+        // move, g4q_idx_dn 2:2:2 -> 4:5:1, measured +0.9 % Galaxy 292386 / +2.3 % QB2 292387)
+        if (b && b->dram_bound && b->tpb > 0.0 && b->ch.cfg.sp_res) {
+            const Cand* w = b;
+            for (const auto& c : cands) {
+                // (the same tiles per K block as the pick: the reader's priced loop per block is then the same, so the
+                // candidates differ in how that block spreads over the banks and in the readers, not in loop work the
+                // price may misjudge)
+                if (!c.dram_bound || c.tpb <= 0.0 || !c.ch.cfg.sp_res ||
+                    c.ch.cfg.pcn * c.ch.cfg.ibw != b->ch.cfg.pcn * b->ch.cfg.ibw) {
+                    continue;
+                }
+                bool tie = true;
+                for (size_t i = 0; i < Avs.size() && tie; ++i) {
+                    tie = std::abs(c.bound[i] - b->bound[i]) <= TIE * b->bound[i];
+                }
+                if (tie && (c.tpb < w->tpb || (c.tpb == w->tpb && c.ch.cfg.cores > w->ch.cfg.cores))) {
+                    w = &c;
+                }
+            }
+            if (w != b) {
+                best = std::make_pair(w->p.back(), w->ch);
+            }
         }
     }
     return best;

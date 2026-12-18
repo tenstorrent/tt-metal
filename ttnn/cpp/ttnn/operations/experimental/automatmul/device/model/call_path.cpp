@@ -109,7 +109,7 @@ L1sChoice l1s_choice(
         }
         return in_sharded ? pl.plan2d_sharded(M, out_l1, in_mh, in_kw) : pl.plan2d(M, in_l1, out_l1, std::nullopt);
     };
-    // GCL5 (C9, DESIGN.md 2.70): the fused addcmul: the native 2D plan only (no GATHER, no conversion route)
+    // GCL5 (C9, DESIGN.md 2.73): the fused addcmul: the native 2D plan only (no GATHER, no conversion route)
     if (epi.tern) {
         auto pn = native2d();
         if (!pn || in_sharded || (force.has_value() && *force != "2D") || !ov.empty()) {

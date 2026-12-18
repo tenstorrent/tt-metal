@@ -26,7 +26,7 @@
 
 namespace ttnn::experimental::automatmul {
 
-// GCL5 (C9, DESIGN.md 2.70): tt-metal's fused addcmul after the matmul and its bias, out = a + s (x W + bias) b: a
+// GCL5 (C9, DESIGN.md 2.73): tt-metal's fused addcmul after the matmul and its bias, out = a + s (x W + bias) b: a
 // [..., M, N] (the output's shape), b [..., M, N] or one row [1, N] (every leading dim 1); TILE 32x32, bf16 / bf8_b /
 // bf4_b / fp32. Only the 2D plans apply it (in their kernels); with one the planners offer 2D plans only (never a
 // ttnn.addcmul after the call)
@@ -59,6 +59,15 @@ inline uint32_t plan_rows(uint32_t M, uint32_t th) {
     return (M + th - 1) / th * th;
 }
 
+// GCL4 (C8): tt-metal's chunks: the output as n equal column chunks, each its own tensor, written by one 2D program
+// (every core's output block inside one chunk); outs receives them (the result is outs[0]). Refused (invalid_argument)
+// where that does not apply (no 2D plan, a preallocated / sharded output, tiny tiles, SwiGLU, ...): the caller then
+// slices.
+struct OutChunks {
+    uint32_t n = 1;
+    std::vector<Tensor> outs;
+};
+
 // y = act(a @ W). force: nullopt, "BANDS", "2D", "ROWS", "P<P>c<cs>k<ks>" (experiments)
 Tensor matmul(
     const Tensor& a,
@@ -74,6 +83,7 @@ Tensor matmul(
     const std::optional<Tensor>& bias = std::nullopt,
     bool transpose_a = false,  // NAT-4: a is [..., K, M], read transposed by the 1D / 2D programs
     std::optional<uint32_t> in0_column_offset = std::nullopt,  // NAT5: a's K columns from this one (read in place)
+    OutChunks* out_chunks = nullptr,                           // GCL4 (C8)
     const std::optional<Tern>& tern = std::nullopt);           // GCL5 (C9): applied by a 2D plan only
 // GCL5 (C9): whether the weight's last matmul() applied its addcmul in the kernels (always, when it had one: checked)
 bool last_tern_fused(const ttnn::experimental::prim::automatmul::WeightLayout& w);

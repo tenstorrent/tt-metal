@@ -255,6 +255,10 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
                        uint64_t(L.epi.tra)}) {
         combine(h, v);
     }
+    if (L.epi.ochunk) {  // GCL4 (C8): only when set (every other program's hash stays as it was)
+        combine(h, 0xC8C8ULL + L.epi.ochunk);
+        combine(h, uint64_t(t.outs.size()));
+    }
     // FAB (DESIGN.md 2.41 item 4): a program built without the fabric bit is never reused with it (and back); off adds
     // nothing, so the default key is unchanged
     if (L.fabric) {
@@ -347,10 +351,11 @@ Tensor automatmul_native_launch(
     const std::optional<Tensor>& hidden,
     const std::optional<Tensor>& bias,
     const std::optional<Tensor>& sparsity,
+    const std::vector<Tensor>& outs,
     const std::optional<Tensor>& tern_a,
     const std::optional<Tensor>& tern_b) {
     using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
-    Op::tensor_args_t args{a, w, output, w2, hidden, bias, sparsity, tern_a, tern_b};
+    Op::tensor_args_t args{a, w, output, w2, hidden, bias, sparsity, outs, tern_a, tern_b};
     Op::operation_attributes_t attrs{
         .spec = nullptr,
         .mesh_spec = nullptr,
