@@ -134,7 +134,7 @@ def test_all_gather_matmul_async_bias_act(mesh_device, device_params, axis, plan
 @pytest.mark.parametrize("S, K, Nn", [(512, 5120, 512), (4096, 2048, 256)], ids=["s512_n512", "s4096_n256"])
 def test_ag_split_bias_persistent_output(mesh_device, device_params, axis, act, plan, S, K, Nn):
     """a persistent output with a bias: written in place when the split matmul's plan fuses the bias (no copy in io, as
-    before GCL4); a plan that does not fuse it adds the bias after and copies the sum in (matmul_io's R12a)"""
+    before GCL4); a plan that does not fuse it adds the bias after, into the output (NAT6's R12a)"""
     n = ngroups(axis)[1]
     torch.manual_seed(0)
     Ws = [torch.randn(K, Nn) / math.sqrt(K) for _ in range(n)]
@@ -153,8 +153,8 @@ def test_ag_split_bias_persistent_output(mesh_device, device_params, axis, act, 
     fused = not any("bias: added after" in e for e in io)
     if mode in ("2D", "BANDS", "1D"):  # plans that fuse a row bias: in place, nothing converted
         assert fused and not any("copy" in e for e in io), f"{mode}: the fused bias must write in place: {io}"
-    if not fused:
-        assert any("copy" in e for e in io), io
+    if not fused:  # (NAT6 R12a: added into output_tensor in place; before it, a copy)
+        assert any("into output_tensor" in e or "copy" in e for e in io), io
     check(out, lambda d: ACTS[act](ag_ref(axis, xs, Wr, d, bias=bias_r)), 0.997, f"ag out {plan}/{act} ({mode})")
 
 

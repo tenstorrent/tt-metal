@@ -13255,8 +13255,8 @@ matmul output: beyond tt; recorded in the collective weight's `last_info()["io"]
 the plan fused the bias (and dropped the bias when it did not). matmul_io wrote an output_tensor in place only without
 a bias (R12a). It now writes it in place also with a bias it may fuse (`bias_try`); when the plan then fuses it, nothing
 else runs (no copy in io: the call is the one it was before); when it does not, the bias and the activation are added
-after (one ttnn.add into a temporary) and the sum copied in. The same holds for `amm.matmul` / `linear` with an
-output_tensor and a fusable bias (R12a's fused half; the unfused half stays a copy until NAT6).
+into the output in place (NAT6's R12a, the code kept when GCL4 and NAT6 merged: one ttnn.add, no copy). The same holds
+for `amm.matmul` / `linear` with an output_tensor and a bias.
 
 **The guard.** `matmul()` takes a bias its plan cannot fuse only inside a `BiasAfterScope`, which `matmul_io` opens
 around its call (it adds the bias after). Any other caller gets a TT_FATAL before anything runs, so a bias and its
