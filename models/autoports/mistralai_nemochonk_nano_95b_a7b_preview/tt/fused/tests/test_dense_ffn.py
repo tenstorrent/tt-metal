@@ -15,7 +15,7 @@ from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused import m
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.dense_ffn import DenseFFN, default_cores, FF
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.hub import D, HubPlan, ResidualState
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.tests.test_streamer import (
-    bfp8_roundtrip, pcc, summarize_trace)
+    bfp8_roundtrip, pcc, span_cycles, summarize_trace)
 
 MAX_FORGET = 0.1
 
@@ -135,6 +135,9 @@ def run_config(mesh, B, W, Wq, X0, per_bank, H, tune, check=True, trace_summary=
     if trace_summary:
         summarize_trace(f1.prog, None)
     us = time_pair(mesh, [f0.prog, f1.prog])
+    sp = span_cycles(f1.prog)
+    print(f"RES steady-state kernel span (last replay, parity 1) cycles {sp} = us@1.35GHz "
+          f"{[round(v / 1350, 1) for v in sp]}", flush=True)
     print(f"RES TIME {tag} us/program={us:.2f} GB/s={wb / us / 1e3:.1f} floor_ratio={us / (wb / 512e3):.3f}",
           flush=True)
     ttnn.deallocate(f0.weights[0])

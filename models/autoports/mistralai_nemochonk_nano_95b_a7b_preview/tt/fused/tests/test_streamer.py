@@ -185,6 +185,15 @@ def time_program(mesh, prog, reps=20, iters=10):
     return dt * 1e6
 
 
+def span_cycles(prog):
+    """Per chip: last event - first event of the program's last run (wall clock cycles, AICLK)."""
+    out = []
+    for ci, tr in prog.read_trace().items():
+        ts = [t for core in tr.values() for ev in core.values() for _, t in ev if t]
+        out.append(max(ts) - min(ts) if ts else 0)
+    return out
+
+
 def summarize_trace(prog, st):
     tr = prog.read_trace()[0]
     t0 = min(t for core in tr.values() for ev in core.values() for _, t in ev if t)
@@ -240,6 +249,9 @@ def main():
         print(f"RES gain(ls)={g:.5f}", flush=True)
         summarize_trace(prog, st)
         us = time_program(mesh, prog)
+        sp = span_cycles(prog)
+        print(f"RES steady-state kernel span (last replay) cycles {sp} = us@1.35GHz {[round(v / 1350, 1) for v in sp]}",
+              flush=True)
         print(f"RES time us/program={us:.2f} GB/s={wb/us/1e3:.1f} floor_ratio={us/(wb/512e3):.3f}", flush=True)
     except Exception:
         import traceback
