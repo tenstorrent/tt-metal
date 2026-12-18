@@ -1,0 +1,61 @@
+{
+ "time": "2026-12-18T05:49:21Z",
+ "args": {
+  "url": "http://127.0.0.1:8011",
+  "model": "google/gemma-4-12B-it",
+  "n": 10,
+  "out_len": 64,
+  "long_out_len": 2000,
+  "prompt_len": 200,
+  "long_tokens": 30000,
+  "vocab": 30000,
+  "seed": 7,
+  "corpus": "/home/ttuser/bringup-gemma4-12b-p300/vllm-tt-plugin/README.md",
+  "out": "bench/determinism_inv.json"
+ },
+ "checks": {
+  "concurrent_twice_identical": {
+   "pass": true,
+   "first_diff": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  "batched_equals_solo": {
+   "pass": true,
+   "first_diff": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+   ],
+   "n_users": 10
+  },
+  "session_reuse_equals_cold": {
+   "pass": true,
+   "first_diff": null,
+   "cached_tokens_warm": 29952,
+   "cached_tokens_cold": 0,
+   "reset": true
+  },
+  "long_session_continuation_equals_cold": {
+   "pass": true,
+   "first_diff": null,
+   "prompt_tokens": 32060
+  }
+ }
+}

@@ -1,5 +1,142 @@
-STATUS: current item: setup + design study (started 2026-12-18T01:31Z) | next: fused decode layer v1 | latest decode DRAM util @ b1/32K: n/a
+STATUS: current item: served checkpoint (GPQA-10, served accuracy) | started at: 2026-12-18T04:40Z | next item: prefill speed (TTFT, FPU util) | latest decode DRAM util @ b1/32K: 0.648
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
-(Report in progress.)
+Target: chips 0,1 of one p300c card (mesh 1x2, TP=2), HF revision 43c9d014b231474fa7212dbb48a762566c2b255d, text
+model only. Run spec: `run_spec.json` (copy of `bringup/run_spec.json`). Served with vLLM 0.32.0 + vllm-tt-plugin
+through `tt/generator_vllm.py` (`serving/serve.sh MODEL=gemma4`).
+
+## Outcomes (latest)
+
+### 1. Decode (traced step, generator, ms per step and DRAM utilization = floor / measured)
+Floor = bytes each chip reads per step / 512 GB/s (`scripts/roofline.py`: bfp8 weights 5.80 GB + bfp8 LM head 0.535 GB
+per chip + bfp8 KV at the context; sliding layers read the 1024 window).
+
+| batch | context | ms/step | floor ms | DRAM util | tok/s total |
+|---|---|---|---|---|---|
+| 1 | 4096 | 19.40 | 12.61 | 0.650 | 51.6 |
+| 1 | 32768 | 20.21 | 13.10 | 0.648 | 49.5 |
+| 1 | 262144 | not run yet (needs the window-only sliding tables in the timing test) | 17.00 | | |
+| 4 | 32768 | 23.70 | 15.30 | 0.645 | 168.8 |
+| 16 | 4096 | 28.14 | 16.27 | 0.578 | 568.5 |
+| 16 | 32768 | 38.68 | 24.07 | 0.622 | 413.6 |
+| 16 | 262144 | does not fit: 38 GB KV per chip (16 x 262144 tokens) > 33.9 GB DRAM | 86.46 | | |
+
+Part by part (b=4, per layer, measured with the per-stage test; per step x48):
+| part | measured µs | own floor µs | gap |
+|---|---|---|---|
+| P1: qkv projection + head norms + rope (fused, 1 program) | 60-76 | 33-37 | ~30-40 µs |
+| stock ops: paged_update_cache x2, SDPA decode, reshard, nlp_concat_heads_decode | ~75 | ~5 (KV read at 4K) | ~70 µs (launch + small ops) |
+| P4: Wo + all-reduce + post-attn norm + residual + gate/up + GELU + down + all-reduce + norms (fused, 1 program) | 255-258 | 200-216 | ~45 µs |
+| LM head (fused: final norm + 262144-wide bfp8 matmul + softcap + per-core top-64) | 1123-1176 | ~1040 | ~100 µs |
+| embedding (fused) + sampler (topk merge of 2x1024 candidates, ttnn.sampling) | ~30 + 171 | ~0 | ~200 µs |
+
+### 2. Prefill (generator through the adapter, cold, seconds and FPU utilization = FPU floor / measured)
+FPU floor: tile matmuls of the busiest chip x 32 cycles/tile (HiFi2) / (110 cores x 1.35 GHz), attention included.
+
+| prompt | seconds (served TTFT, cold) | FPU floor s | FPU util |
+|---|---|---|---|
+| 128 | 0.099 (warm TTFT incl. first token) | 0.005 (weight read 12.4 ms dominates) | 0.047 (0.13 vs weight-read floor) |
+| 2048 | 0.325 | 0.076 | 0.234 |
+| 4096 | (to measure) | 0.155 | |
+| 8192 | 1.517 | 0.317 | 0.209 |
+| 32768 | 7.058 | 1.443 | 0.204 |
+| 262144 | not run (served max_model_len 65536, see limits) | 24.5 | |
+
+### 3. Served speed (vLLM, commit 942454e4fe6, `serving/bench_served.py`, async decode, device sampling)
+| point | TTFT | ms/token after first | tok/s per user | tok/s total |
+|---|---|---|---|---|
+| 1 user, 128 in / 128 out, warm | 99.4 ms | 18.62 | 53.7 | 51.9 |
+| 4 users, 128/128 cold | 288 ms | 20.13 | 49.7 | 179.9 |
+| 16 users, 128/128 cold | 1286 ms | 24.83 | 40.3 | 461.7 |
+| 1 user, 2048 in cold | 325 ms | 19.68 | 50.8 | |
+| 1 user, 8192 in cold | 1517 ms | 20.02 | 50.0 | |
+| 1 user, 32768 in cold | 7058 ms | 20.03 | 49.9 | |
+
+128/128 at 1 user against its floors: decode floor at ~256 context 12.42 ms -> 0.667 of floor; TTFT floor = weight read
+for a 128-token chunk (12.4 ms > FPU 5 ms) + one decode step 12.4 ms = 24.8 ms -> 0.25 of floor.
+**Tier (tt-inference-server convention): FUNCTIONAL.** Ceiling step = 11.92 B parameters x 2 B / (2 chips x 560 GB/s)
+= 21.3 ms: decode ceiling 47.0 tok/s, TTFT ceiling 42.6 ms. Decode 53.7 tok/s = 114% of ceiling (COMPLETE bar 50%:
+met); TTFT 99.4 ms = 2.33x ceiling (COMPLETE bar <= 2x = 85 ms: missed). TTFT is the bar the next tier misses.
+
+Served decode ms/token at 1 user (18.6-20.0) equals the generator's traced step: async decode leaves no host gap.
+
+### 4. Accuracy on the served path vs fp32 (KL nats, top-1)
+Generator, teacher-forced decode through the traced step (gpqa golden, 869 tokens, before the exact embedding scale):
+KL mean 0.0215, p95 0.0452, top-1 0.977; positions 0-128: KL 0.126 top-1 0.875; 128-512: 0.0064 / 0.995;
+512-2048: 0.0004 / 0.994; model-written tokens: KL 0.0006, top-1 0.9957.
+Adapter (served code path), prefill 600 in two chunks then 64 teacher-forced decode steps: KL mean 0.0002, p95 0.0011,
+top-1 0.984; prefill last row KL 0.0020. Chunked prefill at unaligned starts after decode capture is bit-identical to
+the same row prefilled at once. Full served-path table (short positions on 4 texts, long positions 32767-33022):
+`tests/test_served_accuracy.py` (pending run).
+
+### 5. Evals (served, against the card, 95% intervals)
+Short checkpoint GPQA-10 running (commit 942454e4fe6). Long evals (GPQA-198, tau2) not started. Setup vs card:
+`evals/README.md`.
+
+## Served checks per commit
+| commit | API parameter tests (tt-inference-server 560d03fc) | determinism probe | notes |
+|---|---|---|---|
+| 942454e4fe6 | 22/22 passed | default (fast SDPA split): concurrent-twice FAIL (first diff at token 26-367), batched==solo FAIL; session reuse == cold PASS, 32K continuation == cold PASS | the two failures are the SDPA decode reduction order changing with the bucket size (see choices); with GEMMA4_BATCH_INVARIANT=1 all 4 checks PASS (10 users) |
+
+Share of decode steps sampled on the host: device sampling covers temperature/top-k <= 64/top-p/seed. During the API
+test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens requests); during the speed benchmark
+(greedy, no min_tokens) 0. The adapter prints `host_sampled_steps` / `total_steps` every 60 s and at exit.
+
+## Choices and why
+- Decode: each layer is two fused programs (P1, P4) plus stock ops for KV update, SDPA decode and concat-heads; the LM
+  head, embedding and top-64 candidate selection are fused programs; the final 64-of-2048 merge + sampling are stock.
+  Stock ops kept (reason): paged_update_cache, paged SDPA decode, nlp_concat_heads_decode (paged KV + sliding window
+  + GQA attention in a custom kernel not yet built; ~70 µs/layer of the gap), topk/sampling merge (171 µs; fusing into
+  the LM writer is next on the sampler side).
+- Prefill: stock ttnn ops (minimal_matmul, chunked SDPA, rms_norm, all_reduce); fusing has not started.
+- Embedding scale: exact sqrt(3840) = 61.9677 in decode and prefill (the fp32 reference's value); HF's bf16 checkpoint
+  rounds it to 62.0 (up to ~1e-3 KL difference).
+- Prefill programs do not depend on positions or block ids (device start tensors for slices and chunked SDPA, masks
+  per chunk, host output); the adapter compiles every prefill program and every decode bucket before capturing decode
+  traces (plugin two-phase warmup). Why: with TT_METAL_TRACE_ALLOC_TRACKING=1 (kept on) the first served request
+  failed: prefill compiled new programs per chunk offset after decode capture, whose binaries a decode replay could
+  overwrite.
+- Decode buckets 1, 2, 4, 8, 16 share one set of L1 buffers (q/k/v/attn: same per-core size for every bucket; one
+  bucket runs at a time); re-owning them between captures is done in `corruptible_allocation_scope` and checked to
+  land at the same addresses. Why: L1 allocation is lockstep over cores and prefill's static circular buffers need
+  ~1.1 MB of the 1.5 MB, so five sets of persistent decode L1 would not leave prefill room.
+- Batch invariance: off by default (GEMMA4_BATCH_INVARIANT=0). Stock SDPA decode gives a user min(100, 16·B·kv)/B
+  cores, so its key split changes with the bucket size; fixing it (sliding 1, global 6 cores per user-head) makes
+  served output independent of the batch (probe all PASS) and costs 6% at b1/4K (19.40 -> 20.65 ms), 13% at b1/32K
+  (20.21 -> 22.77 ms), 0 at b16. Open decision for a person; a fused attention kernel would give both.
+- vLLM KV groups: vLLM 0.32 splits the 40 sliding layers into 5 groups by stride (group i = layers[i::5]); the
+  adapter's `kv_cache.vllm_layer_groups` follows it (caught by the plugin's tensor_idx check).
+- KV pool: GEMMA4_KV_GB=12 per chip -> 3590 blocks of 64 (sliding 4 kv heads x 256 / global 1 x 512 per chip, bfp8);
+  served max_model_len 65536.
+- Max batch 16 (run spec upper bound): fits at 4K and 32K; at 262K one user's KV is 2.4 GB/chip so the pool holds ~5
+  users at full length.
+
+## Known limits
+- Text only: multimodal inputs are rejected.
+- Penalties and logprobs are sampled on the host (vLLM path), slower per step.
+- Max context served: 65536 (pool clamp of the plugin: max_num_blocks_per_req = min(max_model_len/64, num_blocks)).
+
+## Not done yet (estimates, agent-hours)
+- Prefill fusion / speed (TTFT tier, FPU 0.20): 6-10 h. Decode: fused attention (KV update + SDPA + concat) ~3-4 h,
+  P1/P4 to floor ~2-3 h, sampler fusion ~1.5 h. 262K decode timing ~0.5 h. Long evals GPQA-198 (~2-3 h device) and
+  tau2 (~5-10 h device).
+
+## Changes outside the model folder
+None (`git diff 705a5d04518 HEAD -- . ':!models/autoports/google_gemma_4_12b_it'` is empty; 705a5d04518 is the run
+setup's own commit).
+
+## Versions
+tt-metal bringup-base 4a2feaa9efa + this branch; vllm-tt-plugin de09c17; vLLM 0.32.0; board firmware 19.8.1.0;
+tt-inference-server test suite 560d03fc50f8.
+
+## Hours and cost
+`python3 bringup/run_cost.py` (latest: $65 API-equivalent over 4.5 h wall, 3.6 h active, at 05:40Z). Per attempt
+(estimated vs actual): see the log below.
+
+| attempt | est h | actual h | result |
+|---|---|---|---|
+| fused decode layer v1 (P1+P4) | 4 | ~1.5 | kept (pcc 0.9999) |
+| LM head + exact top-64 in the writer | 2 | ~0.7 | kept (36 ms topk -> 171 µs merge) |
+| prefill/decode L1 coexistence (release/restore, then shared bucket L1) | 0.5 | ~0.8 | shared-L1 kept |
+| trace-safe prefill + two-phase warmup | 0.5 | ~0.6 | kept (tracker on, served) |
