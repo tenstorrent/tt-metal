@@ -305,3 +305,11 @@ The `tt.attention.stages --timing` diagnostic uses one 512-row wave with 32768 p
 |---|---:|---:|---|
 | Fused row softmax | 0.12 | 0.04 | Holding three extra constants overflowed LRegs with explicit RNE. Holding two passed all offline builds. The native conversion still fits three. |
 | Two-tile PV updates and isolated timing | 0.10 | 0.04 | Offline unpack, math, RVV pack and DMA builds passed with both probability encodings. Device checks pending. |
+
+### Isolating TRISC2 narrowing
+
+`tt.attention.rounding` compares the two words from `store_context` against CPU BF16 high and residual values, once with explicit rounding and once with `INK_CONTEXT_RNE`. Each chip runs 72 tiles. The input covers all 65536 low words as well as signed ties and their immediate neighbors on every worker. There are 144 even high-word ties and 990 even residual ties per chip. The separate `--half` test compares `half_store` for both source register formats, with 148 Q and 146 KV even ties. Each mismatch report includes the original FP32 bits and the expected and observed 16-bit words.
+
+A CPU counterfactual on the short visit-5 context and gate found that changing both BF16 casts to ties-up would affect 13 high words and 24193 low words of 1778688. On a high tie the residual can exactly restore the combined value. Residual ties still changed 24180 combined values with a relative norm of 5.58e-7. Comparing the individual words also tests the representation used by the two WO projections.
+
+Estimate .06 h, actual .04 h for the diagnostic. CPU encoding round-trips and offline TRISC compilation passed. Hardware checks pending.
