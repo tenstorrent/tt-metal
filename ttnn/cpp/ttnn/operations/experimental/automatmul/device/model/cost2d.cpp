@@ -1615,6 +1615,7 @@ struct Blk {
     std::string dtype;
     double fk, atb, tpg0, tpg_first, tpg_, L0, L1, rd1, rd1_own, q1, iss1, mc1, fl1, sem, resp1, ovP, rx_s0, rx_s1;
     double mc0, fl0, h0, cyc, t_blk, rl_cyc, reload, tiles, osc, w, out_door, iss0pg, res, p_;
+    double t_tra = 0;  // FIT4: transpose_a's pass (us at f; 0 without tra), before the in1 wait
     double fence = 0;  // KRN: the posted output's fence after the writer's last page (us at f; 0: acked or L1 output)
     R1Conc r1;  // W32B I1CONC: rd1 at a read concurrency (untransposed strips; else full = rd1)
     double ra0 = 0;  // W32B RA0: the read-ahead block 0's extra read (us at f; 0 for the stock sender)
@@ -1630,6 +1631,7 @@ struct BlkPre {
     Io io;
     double bal = 0, cap = 0, B0 = 0, mc0c = 0, mccol0 = 0, fl0c = 0, mc1c = 0, mccol1 = 0, fl1c = 0, npk1 = 0;
     double tb_c = 0, blk_cyc = 0, wc = 0, odc = 0, resc = 0, pgc = 0, fencec = 0, k0 = 1, effr = 1;
+    double tra_cyc = 0;  // FIT4: transpose_a's pass (cycles)
     double bias_x = 0, bias_xb = 0;  // PLN: the bias read's split per K block (cycles; channel bytes-equivalent)
     double i0l0 = 0, i0l = 0;  // R2D2 (R2D-1): the tt in0 senders' shard reads' busiest link, block 0 / later (cycles)
     double bias_rdc = -1, bias_mcc = 0, bias_nrd = 1;  // PLN2 (PLN-2): the bias read's issue and multicast (cycles)
@@ -1802,6 +1804,7 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     b.cyc = cyc;
     p.blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0) +
                 (cfg.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0);  // NAT-4: transpose_a
+    p.tra_cyc = cfg.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0;
     b.nsub = n_subblocks(cfg);
     b.rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, cfg.dst16) : 0.0;
     b.nbt = nob * nb;
@@ -1937,6 +1940,7 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
         b.ovP = p.npk1 * double(p.ovr) / C::LINK_B_CLK / fk;
     }
     b.t_blk = p.blk_cyc / fk;
+    b.t_tra = p.tra_cyc / fk;
     b.reload = b.rl_cyc / fk;
     b.w = p.wc / fk;
     b.out_door = p.odc >= 0 ? p.odc / fk : 0.0;
@@ -3509,13 +3513,18 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
     // (Validated, not derived exactly: each chain runs at its steady period from its first block, so a start-up stall
     // that simulate shows is missed; the closed form is 0.3-0.6 % under simulate on 3 short programs of 86 hrv runs,
     // and agrees within 0.2 % on the other 83. DESIGN §2.37)
-    double c_last = fill + tb + b.reload;
+    // FIT4 (DESIGN.md 2.48, FIT2-4): transpose_a's pass needs in0 only (mm2d_compute: C_TR0 before C_WAIT1, the
+    // kernel's order, K): a block ends at max(in0 + t_blk, in1 + t_blk - t_tra); the first block's compute end and the
+    // in1 chain's last block take the shorter one. Debug hook 2D_TRAOV=0: the block from the later of both (A / B)
+    const double ttr = debug::get_or("2D_TRAOV", "1") != "0" ? b.t_tra : 0.0;
+    const double fill_c = std::max(A0, B0 - ttr);  // (the compute chain's start: tb after it ends block 0)
+    double c_last = std::max(A0 + tb, B0 + tb - ttr) + b.reload;
     if (nbt > 1) {
         // (block n - 2's supply plus compute, or the last block's supply: whichever is later)
-        c_last = std::max({fill + (nbt - 2.0) * cl[0] + std::max(cl_last[0], tb),
-                           A0 + (nbt - 2.0) * cl[1] + std::max(cl_last[1], tb),
-                           B0 + (nbt - 2.0) * cl[2] + std::max(cl_last[2], tb)}) +
-                 tb + b.reload;
+        c_last = std::max({fill_c + (nbt - 2.0) * cl[0] + std::max(cl_last[0], tb) + tb,
+                           A0 + (nbt - 2.0) * cl[1] + std::max(cl_last[1], tb) + tb,
+                           B0 + (nbt - 2.0) * cl[2] + std::max(cl_last[2], tb) + tb - ttr}) +
+                 b.reload;
         // a slot loop gates block k on block k - nslot: the first nslot blocks run at compute's pace, then the loop's
         // cycle repeats every nslot blocks, so the last block is j0 = (n - 1) mod nslot blocks past the fill's first
         // compute plus (n - 1 - j0) loop means

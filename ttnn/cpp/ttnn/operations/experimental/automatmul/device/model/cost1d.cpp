@@ -398,6 +398,11 @@ bool out_noc1(bool dout) { return dout; }        // debug hook 1D_WNOC unset: No
 //     round trip. sub84 (4 pages, 4 banks): 292 + 210 + 455 = 957 against ~965 stamped (288412 fence-early less its
 //     zones) and 775 before.
 bool fit3_enabled() { return debug::get_or("1D_FIT3", "1") != "0"; }
+// FIT4 (DESIGN.md 2.48, FIT2-4): transpose_a's pass before the in1 wait (simulate's t_mm). HELD: debug hook 1D_TRAOV=1
+// opts in (A / B only). It moves QB2 tra_m32 prep pcn 2 ibw 8 1 x 2 -> pcn 1 ibw 16 1 x 1, measured a tie over the dies
+// (291729: d0 +0.01 %, d1 +0.31 %, d2 -0.15 %, d3 -0.19 %) and it prices pcn 1 5 % under its measured time: pcn 1's
+// late readers (the door's per-reader service order, PLN-4 / PLN3-1) are not priced yet, so the term lands with them
+bool traov_enabled() { return debug::get_or("1D_TRAOV", "0") == "1"; }
 
 // FIT2c (DESIGN.md 2.48): the 1D TDP activity of every plan at its FPU duty (clk::duty_k, the il table). Debug hook 1D_DUTY
 // (_debug.py): "0" prices the form before FIT2c, il at its duty and every other plan at full activity x power_ratio
@@ -2818,6 +2823,14 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) : 0.0;
     const double reload = rl_cyc / fk;
     const int64_t nsub = (Mt / sh) * (pcn / sw);
+    // FIT4 (DESIGN.md 2.48, FIT2-4): transpose_a's pass needs in0 only. mm2d_compute (AMM_IN0_TR) transposes block k's
+    // in0 (C_TR0) before it waits for in1 (C_WAIT1), so block k ends at max(in0 delivered (and block k - 1 done) +
+    // t_blk, in1 delivered + t_mm), t_mm = t_blk less the pass (the kernel's order, K). 291308 / 291392 zones (tra_m32
+    // prep): after the last in1 landing 1.03 k (pcn 1 ibw 16) / 1.18 k (pcn 2 ibw 8) cycles to the compute's end,
+    // t_mm + reload 0.92 / 1.15 k; t_blk + reload 1.99 / 1.74 k. Debug hook 1D_TRAOV=0: the block from the later of
+    // both (A / B only)
+    const double t_tra = (cfg.tra && traov_enabled()) ? cost2d::tra_pass_cycles(double(Mt * ibw)) / fk : 0.0;
+    const double t_mm = t_blk - t_tra;
 
     // ---- output: each core writes its subblocks of the last block, one in flight (span_of: the kernel span from the
     // last block's compute end and the last landing; IBW round 11: also the request read's bound on T)
@@ -3332,7 +3345,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         }
         const double fill = std::max(A0, B0_);
         if (nb == 1) {
-            C_last_c = fill + t_blk + reload;
+            C_last_c = std::max(A0 + t_blk, B0_ + t_mm) + reload;  // (FIT4: the transpose pass before in1)
             r1_last_c = std::min(B0_, fill);  // PLN2 (PLN-2): the one in1 block's landing
         } else {
             const double nbd = double(nb);
@@ -3415,13 +3428,15 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
                 }
                 return v;
             };
-            double c_end = fill + t_blk + P(nb - 1);
-            c_end = std::max(c_end, via(0, fill + t_blk, fill + t_blk) + t_blk);
+            // (FIT4: block j ends at max(in0 + t_blk, in1 + t_mm): the transpose pass runs before the in1 wait)
+            const double ce0 = std::max(A0 + t_blk, B0_ + t_mm);
+            double c_end = ce0 + P(nb - 1);
+            c_end = std::max(c_end, via(0, ce0, ce0) + t_blk);
             for (const int64_t bk : {int64_t(0), int64_t(1), jstar, nb - 1}) {
                 for (int64_t j = std::max<int64_t>(0, bk - 3); j <= std::min<int64_t>(nb - 1, bk + 3); ++j) {
-                    const double sup = std::max(S0(j), S1(j));
-                    c_end = std::max(c_end, sup + t_blk + P(nb - 1 - j));
-                    const double ce = sup + t_blk, cs = std::max(S0(j) - fl0, S1(j)) + t_blk;
+                    const double ce = std::max(S0(j) + t_blk, S1(j) + t_mm);
+                    c_end = std::max(c_end, ce + P(nb - 1 - j));
+                    const double cs = std::max(S0(j) - fl0 + t_blk, S1(j) + t_mm);
                     c_end = std::max(c_end, via(j, cs, ce) + t_blk);
                 }
             }
@@ -3483,9 +3498,9 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             b1 = std::max(r1s, nx1 >= 0 ? C_end[nx1] : NEG) + iss1;
         }
         const double prev = k > 0 ? C_end[k - 1] : 0.0;
-        const double start = std::max({prev, A, b1});
+        const double start = std::max(std::max(prev, A), b1 - t_tra);  // (FIT4: the transpose pass before in1)
         if (k > 0 && start > prev) {
-            if (A >= b1) {
+            if (A >= b1 - t_tra) {
                 exp0 += start - prev;
             } else {
                 exp1 += start - prev;
@@ -3497,7 +3512,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         }
         const double tail = k == nb - 1 ? reload : 0.0;
         C_end[k] = start + t_blk + tail;
-        Cs_end[k] = std::max({k > 0 ? Cs_end[k - 1] : 0.0, A_own, b1}) + t_blk + tail;
+        Cs_end[k] = std::max({k > 0 ? Cs_end[k - 1] : 0.0, A_own, b1 - t_tra}) + t_blk + tail;
     }
 
     if (ilq) {
