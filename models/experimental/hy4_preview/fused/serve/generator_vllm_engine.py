@@ -381,7 +381,17 @@ class HYV4EngineForCausalLM:
                 "BoardEngine (serve_vllm.sh HY4_VLLM_CLASS=sched, or the standalone server), not by this class"
             )
         frames = pool_frames_env()
-        role = args.setdefault("role", _role_from_kv_role(kv_role))
+        expected_role = _role_from_kv_role(kv_role)
+        if "role" in args:
+            role = str(args["role"])
+            if kv_role in ("kv_producer", "kv_consumer") and role != expected_role:
+                raise ValueError(
+                    f"HY4_VLLM engine class: {MODEL_ARGS_ENV} role={role!r} conflicts with "
+                    f"kv_role={kv_role!r} (expected role={expected_role!r}). "
+                    "Remove 'role' from HY4_VLLM_MODEL_ARGS, or launch with kv_role='kv_both' for a combined build."
+                )
+        else:
+            role = args["role"] = expected_role
         if kv_role in ("kv_producer", "kv_consumer"):
             args.setdefault("key_slots", "frame")
         args.setdefault("max_positions", -(-int(max_seq_len) // FRAME) * FRAME)
@@ -415,7 +425,7 @@ class HYV4EngineForCausalLM:
                     f"{need_no_preempt} ({max_batch_size} seqs x {-(-int(max_seq_len) // FRAME)} frames + null block). "
                     "Decode-only builds have no prefill stack to recompute preempted requests (temporary guard until "
                     "host-RAM KV frame swap is integrated); raise HY4_VLLM_POOL_FRAMES, lower --max-num-seqs or "
-                    "--max-model-len, or set HY4_VLLM_MODEL_ARGS={'role': 'both'}."
+                    "--max-model-len, or launch with kv_role='kv_both'."
                 )
         if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH") and MODEL_ENV not in os.environ:
             if role != "decode":
@@ -957,10 +967,6 @@ class HYV4EngineForCausalLM:
                 continue
             if self.role == "prefill":
                 frames = self._frames(page_table[i], -(-end // FRAME))
-                # Full-prompt prefix-cache hit backoff: vLLM backs off num_computed_tokens by 1 on a full-block hit
-                # solely to sample a dummy token on P; [0, end) is already materialized in P's cached block.
-                if is_one_token_tail and start % self.grid != 0:
-                    continue
                 assert start % self.grid == 0, (
                     f"row {i}: a chunk from {start}: the prefill stack starts at multiples of {self.grid} "
                     f"(--block-size {FRAME}, tt.prefill_chunk_alignment {self.grid})"

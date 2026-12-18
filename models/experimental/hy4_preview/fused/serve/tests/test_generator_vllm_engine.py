@@ -1339,8 +1339,8 @@ def test_prefill_only_materializes_full_prompt_and_supports_8192_to_8193_prefix_
     assert d_eng.count["prefill_passes"] == 0 and d_eng.count["copy_in"] == 0
 
 
-def test_prefill_only_full_block_prefix_hit_backoff_and_decode_refusal():
-    """P-only handles vLLM's 1-token full-block prefix-cache backoff cleanly and refuses decode_forward."""
+def test_prefill_only_rejects_unaligned_start_and_decode_forward():
+    """P-only enforces grid-aligned prefill starts, returns dummy output/logits, and refuses decode_forward."""
     from types import SimpleNamespace
 
     p_model = ScriptedPoolModel(max_positions=WIDTH * FRAME, pool_frames=40, role="prefill")
@@ -1348,22 +1348,18 @@ def test_prefill_only_full_block_prefix_hit_backoff_and_decode_refusal():
     rng = random.Random(2027)
     prompt = rand(rng, FRAME)
     frames = [1]
-    # Populate frame 1 completely.
-    for start in (0, CHUNK):
-        end = start + CHUNK
-        p_eng.prefill_forward(
-            torch.tensor([prompt[:end]], dtype=torch.int64),
-            start_pos=torch.tensor([start], dtype=torch.int64),
-            prompt_lens=torch.tensor([end], dtype=torch.int64),
-            page_table=page([frames]),
-            empty_slots=torch.tensor([0], dtype=torch.int64),
-            next_token_ids=torch.tensor([-1 if end == FRAME else prompt[end]], dtype=torch.int64),
-        )
-    passes_before = p_eng.count["prefill_passes"]
-    # Second identical 8,192-token prompt: vLLM backs off start_pos to 8,191 (not on 4,096 grid).
+    # Aligned final chunk with logprobs returns placeholder token/logprob tensors without invoking DecodeModel.
+    p_eng.prefill_forward(
+        torch.tensor([prompt[:CHUNK]], dtype=torch.int64),
+        start_pos=torch.tensor([0], dtype=torch.int64),
+        prompt_lens=torch.tensor([CHUNK], dtype=torch.int64),
+        page_table=page([frames]),
+        empty_slots=torch.tensor([0], dtype=torch.int64),
+        next_token_ids=torch.tensor([prompt[CHUNK]], dtype=torch.int64),
+    )
     out_ids, out_lp = p_eng.prefill_forward(
         torch.tensor([prompt], dtype=torch.int64),
-        start_pos=torch.tensor([FRAME - 1], dtype=torch.int64),
+        start_pos=torch.tensor([CHUNK], dtype=torch.int64),
         prompt_lens=torch.tensor([FRAME], dtype=torch.int64),
         page_table=page([frames]),
         empty_slots=torch.tensor([0], dtype=torch.int64),
@@ -1371,17 +1367,26 @@ def test_prefill_only_full_block_prefix_hit_backoff_and_decode_refusal():
         next_token_ids=torch.tensor([-1], dtype=torch.int64),
     )
     assert out_ids.shape == (1,) and out_lp.shape == (1,)
-    assert p_eng.count["prefill_passes"] == passes_before  # already materialized in cached block
-    # Host-sampled call also returns finite dummy logits without invoking DecodeModel.
+    # Host-sampled aligned call also returns finite dummy logits without invoking DecodeModel.
     out_logits = p_eng.prefill_forward(
         torch.tensor([prompt], dtype=torch.int64),
-        start_pos=torch.tensor([FRAME - 1], dtype=torch.int64),
+        start_pos=torch.tensor([CHUNK], dtype=torch.int64),
         prompt_lens=torch.tensor([FRAME], dtype=torch.int64),
         page_table=page([frames]),
         empty_slots=torch.tensor([0], dtype=torch.int64),
         next_token_ids=torch.tensor([-1], dtype=torch.int64),
     )
     assert out_logits.shape == (1, 1, p_eng._vocab())
+    # Unaligned start_pos is rejected (no silent skip on P-only).
+    with pytest.raises(AssertionError, match="multiples of"):
+        p_eng.prefill_forward(
+            torch.tensor([prompt], dtype=torch.int64),
+            start_pos=torch.tensor([FRAME - 1], dtype=torch.int64),
+            prompt_lens=torch.tensor([FRAME], dtype=torch.int64),
+            page_table=page([frames]),
+            empty_slots=torch.tensor([0], dtype=torch.int64),
+            next_token_ids=torch.tensor([-1], dtype=torch.int64),
+        )
     with pytest.raises(RuntimeError, match="role='prefill'"):
         p_eng.decode_forward(
             torch.tensor([[prompt[-1]]], dtype=torch.int64),
@@ -1501,12 +1506,24 @@ def test_initialize_vllm_model_maps_kv_role_to_role_and_key_slots(monkeypatch):
     )
     assert both_eng.role == "both" and seen[-1]["role"] == "both"
 
-    # 4. Explicit HY4_VLLM_MODEL_ARGS={"role": "both"} overrides kv_role.
+    # 4. Conflicting HY4_VLLM_MODEL_ARGS["role"] with kv_producer / kv_consumer raises ValueError.
     monkeypatch.setenv(MODEL_ARGS_ENV, '{"role": "both"}')
-    override_eng = HYV4EngineForCausalLM.initialize_vllm_model(
+    for conflicting_kv_role in ("kv_producer", "kv_consumer"):
+        with pytest.raises(ValueError, match="conflicts with kv_role"):
+            HYV4EngineForCausalLM.initialize_vllm_model(
+                None, None, max_batch_size=8, max_seq_len=WIDTH * FRAME, kv_role=conflicting_kv_role
+            )
+    # Matching explicit role is accepted, and explicit role works with kv_role=None.
+    monkeypatch.setenv(MODEL_ARGS_ENV, '{"role": "prefill"}')
+    matched_eng = HYV4EngineForCausalLM.initialize_vllm_model(
         None, None, max_batch_size=8, max_seq_len=WIDTH * FRAME, kv_role="kv_producer"
     )
-    assert override_eng.role == "both" and seen[-1]["role"] == "both"
+    assert matched_eng.role == "prefill" and seen[-1]["role"] == "prefill"
+    monkeypatch.setenv(MODEL_ARGS_ENV, '{"role": "both"}')
+    explicit_eng = HYV4EngineForCausalLM.initialize_vllm_model(
+        None, None, max_batch_size=8, max_seq_len=WIDTH * FRAME, kv_role=None
+    )
+    assert explicit_eng.role == "both" and seen[-1]["role"] == "both"
 
     # 5. Unsupported kv_role raises ValueError.
     monkeypatch.setenv(MODEL_ARGS_ENV, "{}")

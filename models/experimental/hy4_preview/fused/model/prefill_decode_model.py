@@ -150,19 +150,40 @@ TABLE_SHARD_MB = 1370
 MTP_TABLE_DIR = os.environ.get("HY4_MTP_TABLE_DIR", "generated/hy4_preview/weights/mtp")
 
 
+KV_FP8_ROUNDING_ENV = "HY4_KV_FP8_ROUNDING"
+
+
+def _configured_fp8_rounding() -> str:
+    """Resolve the FP8 KVPE rounding mode from ``HY4_KV_FP8_ROUNDING`` (default ``"truncate"``).
+
+    Matches ``Hy4Adapter.kvpe_fp8_rounding`` so a decode-only build (which builds no
+    prefill stack) selects the same ``(append, latent_scale)`` as a prefill server
+    launched with the same environment.
+    """
+    value = os.environ.get(KV_FP8_ROUNDING_ENV, "").strip().lower() or "truncate"
+    if value not in APPEND_FORMS:
+        raise ValueError(f"{KV_FP8_ROUNDING_ENV}={value!r}: expected one of {sorted(APPEND_FORMS)}")
+    return value
+
+
 def append_form(kvpe_caches, ck=None, rounding=None) -> tuple:
     """(append, latent_scale) of a decode model that appends to the caches the prefill stacks write (APPEND_FORMS),
     from the rounding each stack's KVPE cache declares (``fp8_rounding``: "truncate" / "nearest", or an enum with
-    that value; a cache that declares none truncates: the pack before it had the choice). ``rounding`` overrides the
-    default when no stack was built (``role="decode"``). Refuses stacks that round differently and a rounding this
-    model has no append for, at the build: a mismatch would be read as plausible rows about 4 % off, not as a failure.
-    The truncating form's scalar is the checkpoint's (``ck.latent_scale``), LATENT_SCALE without one."""
+    that value; a cache that declares none truncates: the pack before it had the choice). When no stack was built
+    (``role="decode"``), ``rounding`` (if given) or ``HY4_KV_FP8_ROUNDING`` selects the form, refusing contradictions
+    between explicit ``rounding`` and ``HY4_KV_FP8_ROUNDING``. Refuses stacks that round differently and a rounding
+    this model has no append for, at the build: a mismatch would be read as plausible rows about 4 % off, not as a
+    failure. The truncating form's scalar is the checkpoint's (``ck.latent_scale``), LATENT_SCALE without one."""
     said = []
     for cache in kvpe_caches:
         r = getattr(cache, "fp8_rounding", None)
         said.append("truncate" if r is None else str(getattr(r, "value", r)))
     if rounding is not None:
         said.append(str(getattr(rounding, "value", rounding)))
+    if not kvpe_caches:
+        env_set = bool(os.environ.get(KV_FP8_ROUNDING_ENV, "").strip())
+        if rounding is None or env_set:
+            said.append(_configured_fp8_rounding())
     names = sorted(set(said)) or ["truncate"]
     assert len(names) == 1, f"the prefill stacks' KVPE caches round the FP8 latent differently: {said}"
     assert (
@@ -761,6 +782,9 @@ class PrefillDecodeModel:
                         _, outside = work.close(held)
                         assert not outside, outside
             if not has_decode:
+                self.append, self.latent_scale = append_form(
+                    [s["bridge"].kv_caches.kvpe for s in self.stacks], self.checkpoint, rounding=fp8_rounding
+                )
                 before = RS.buffers(mesh_device, "DRAM")
                 if self.reserve is not None:
                     self.reserve.plug()
@@ -799,10 +823,11 @@ class PrefillDecodeModel:
                 from models.experimental.hy4_preview.fused.model.capture_books import CaptureBooks
 
                 self.capture_books = tracing.books = CaptureBooks(mesh_device)
-            # (the append follows the stacks' pack: APPEND_FORMS; stores handed in, no stack: the truncating pack's)
+            # (the append follows the stacks' pack: APPEND_FORMS; role="decode" follows fp8_rounding / HY4_KV_FP8_ROUNDING)
             append, latent_scale = append_form(
                 [s["bridge"].kv_caches.kvpe for s in self.stacks], self.checkpoint, rounding=fp8_rounding
             )
+            self.append, self.latent_scale = append, latent_scale
             self.dm = dm = DecodeModel(
                 mesh_device,
                 mtp=self.draft_steps is not None,
