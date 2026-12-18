@@ -26,7 +26,7 @@ def scaled_pack(ckpt, index):
     return [pack(w, r) for r in range(4)], factors
 
 
-def phase_times(timing):
+def phase_times(timing, flags):
     # Each rank has a single clock. Refer to the last worker entering
     # this stage so the independent upload of X is excluded.
     delta = ((timing - timing[:, :1, :1] + 2**31) % 2**32 - 2**31).float() / 1350
@@ -34,9 +34,20 @@ def phase_times(timing):
     last = delta.amax(1).median(0).values
     coordinator = delta[:, 0].median(0).values
     route = coordinator[4] - coordinator[3]
+    prefix = delta[:, :, 7].amin(1).median()
+    if "PUSH" in flags:
+        dispatched = [0, 1, 2, 6, 7, 5] if "SIX" in flags else [0, 1, 2, 6, 7]
+        workers = [i for i in range(72) if i // 9 in dispatched]
+        elapsed = delta[:, workers, 56] - delta[:, workers, 6]
+        tail = delta[:, :, 8] - delta[:, :, 57]
+        print(
+            f"exchange us send median {elapsed.median():.2f} max {elapsed.max():.2f}"
+            f" tail median {tail.median():.2f} max {tail.max():.2f}",
+            flush=True,
+        )
     print(
         f"last arrivals us top8 duration {route:.2f} scheduled {last[5]:.2f} W13 {last[65]:.2f}"
-        f" SiTU {last[6]:.2f} W2 {last[66]:.2f} gate ready {last[8]:.2f} result {last[55]:.2f}",
+        f" SiTU {last[6]:.2f} W2 {last[66]:.2f} prefix {prefix:.2f} gate ready {last[8]:.2f} result {last[55]:.2f}",
         flush=True,
     )
 
@@ -98,7 +109,7 @@ def check(mesh, root, ckpt, visit, modes, variants):
                 assert delta < 0.005
                 assert err < 0.015 and abs(gain - 1) < 0.005 and rank < 0.007
                 if rows == 1:
-                    phase_times(timing)
+                    phase_times(timing, flags)
                 if baseline is None:
                     baseline = (partials, record)
                 else:
@@ -118,11 +129,15 @@ def main():
         "--compare",
         nargs="+",
         default=[],
-        help="Compare + separated diagnostics to the early dual-reader baseline, e.g. CAST CAST+ROUTE",
+        help="Compare + separated diagnostics to the early dual-reader baseline, e.g. PUSH PUSH+ROUTE",
     )
     args = ap.parse_args()
     for version in args.compare:
-        if set(version.split("+")) - {"CAST", "ROUTE", "BLOCK"}:
+        flags = set(version.split("+"))
+        modifiers = flags & {"SIX", "SPLIT"}
+        if modifiers and ("PUSH" not in flags or len(modifiers) > 1):
+            ap.error("SIX and SPLIT each require PUSH and are mutually exclusive")
+        if flags - {"PUSH", "SIX", "SPLIT", "ROUTE", "BLOCK"}:
             ap.error(f"Unknown diagnostic {version}")
     root = Path(os.environ["TT_METAL_HOME"])
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/micro_fp32"

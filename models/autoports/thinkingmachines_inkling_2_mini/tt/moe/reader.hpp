@@ -4,6 +4,9 @@
 
 #include "../kernels/stream.hpp"
 #include "api/semaphore.h"
+#ifdef INK_MOE_PUSH
+#include "overlap.hpp"
+#endif
 
 namespace ink::moe {
 // A wave has eight expert slots. Column c of row e in the 9x8 worker array
@@ -48,6 +51,11 @@ inline void reader(
     Semaphore<>(6).wait_min(2);
     const auto schedule = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(DataflowBuffer(42).get_read_ptr() + 4096);
     const uint32_t waves = schedule[0];
+#ifdef INK_MOE_PUSH
+    const uint32_t expert_row = (schedule[130] == 1 ? exchange_rows(worker) : worker) / 9;
+#else
+    const uint32_t expert_row = worker / 9;
+#endif
     auto mark = [&](uint32_t index) {
         if constexpr (Profile) {
             (schedule - 256)[64 + index] = get_timestamp_32b();
@@ -56,7 +64,7 @@ inline void reader(
 #ifdef INK_MOE_OUTER
     auto* records = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta.get_write_ptr());
     for (uint32_t i = 0; i < waves; ++i) {
-        const uint32_t expert = schedule[1 + i * 8 + worker / 9];
+        const uint32_t expert = schedule[1 + i * 8 + expert_row];
         records[2 + i * 2] = records[512 + expert * 2];
         records[3 + i * 2] = records[513 + expert * 2];
     }
@@ -76,7 +84,7 @@ inline void reader(
 #else
         constexpr uint32_t live = 8;
 #endif
-        const uint32_t expert = slots[worker / 9];
+        const uint32_t expert = slots[expert_row];
 #ifdef INK_MOE_WRITER_ROWS
         if (worker >= 9 * INK_MOE_WRITER_ROWS && worker < 9 * live)
 #elif defined(INK_MOE_TRIM)

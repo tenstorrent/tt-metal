@@ -44,6 +44,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 18:19 | Stage low terms concurrently | 0.18 | 0.12 | e5b796d5f44 reclaims schedule storage on prompts up to 1024 tokens for an independent second input buffer. |
 | 18:26 | Third direct launcher | 0.14 | 0.10 | 6eb81381f06 selects dual reads and distributed routing on X and XA through 1024 rows and retains the second setting on larger X and XA prompts. |
 | 18:28 | Remove unsuccessful experiments | 0.06 | 0.03 | Preserved the active preprocessed C++ across 60 file and macro combinations. Compared all 200 launcher descriptor configurations on the CPU and retained all accuracy assertions. |
+| 18:35 | Overlap individual activation sends with late workers | 0.18 | 0.13 | e316d0c9203 matched the original scaled XA variant in all 40 cases, including routes and live output bits. The direct multicast variant was much slower. Removed it after recording the timings below. |
+| 18:43 | Publish a prefix of ordered activations | 0.22 | Pending | Compare a prefix of five or six experts to the same baseline after the server validation window. |
 
 ### Device results on 8f3296e606b
 
@@ -163,3 +165,19 @@ The paired full-tile attempts 18bf2a02791 and e5b796d5f44 both failed numerical 
 The same compiled settings can exhibit timing variation. For example, at 128 positions on visit 0, S was 1.197 ms in the second test and 1.458 ms in the third despite selecting the same options. The 75% useful weight bandwidth goal is still unmet. The largest remaining performance gap is the long prompt. On the 2048-token XA input at visit 0, 136 waves each needed about 15 µs gathering inputs, 33 µs to finish SiTU after inputs, 6 µs at the activation barrier and 9 µs gathering activations. These are overlapping measurements on individual cores, so the component medians do not sum to the overall timing.
 
 CPU comparison after f02c09b384d also matched the post-format files against 6eb81381f06. It compared four kernel files across five precision settings and three flag combinations with C preprocessing and checked 200 launcher configurations through inert Python descriptor records. This is separate from the direct-launch device checks on 6eb81381f06.
+
+
+### Overlapping B1 expert activations
+
+On b808f17174, at B1 with context 32768 and both low terms, the final worker entered each stage at the times below. Times are means over 48 visits in µs from the last worker entering MoE. The full stage costs 4.39 ms against a useful 3.04 ms bandwidth floor. Saving 0.4 ms needs at least 8.34 µs per visit.
+
+| Router schedule | Gate and up reads | SiTU | Down reads | Gathered activations | Rank result |
+|---:|---:|---:|---:|---:|---:|
+| 14.56 | 75.12 | 79.01 | 81.51 | 87.53 | 91.41 |
+
+In the e316d0c9203 isolated probe, unicast gathering after all rows completed produced rank results in 87.18–89.44 µs. Multicasting each 32-byte face row directly to both worker rectangles regressed to approximately 500 µs. The routed expert schedule with INK_MOE_ROUTE took 11.26–11.80 µs on those tests, compared with 12.58–13.07 µs on the baseline. The INK_MOE_BLOCK variant also changed the router projection from 8-tile blocks to 24-tile blocks, using CB48 before the down projection. Both options preserve operation order. CPU comparison of the original and unrolled selection loops across 100,000 random and tied-score inputs matched exactly.
+
+The B1 INK_MOE_PUSH option with INK_MOE_EARLY permutes the physical assignment of the workers that produce activations. The down projection retains its ascending expert order. Physical rows 0–2 and 6–7 finish around 55–63 µs and send each active face row to the corresponding tile on all consumers. INK_MOE_SIX also includes row 5, which takes around 70 µs. Each worker can start projecting the prefix once these sends have retired. The rest of the activation arrives by direct reads when the remaining workers finish. There are no new CBs. Pushes into CB47 sum to its capacity of 72 pages. The alternative INK_MOE_SPLIT signal includes row 5 with the prefix but pulls its nine stripes separately while processing the first 45. Batch sizes above one use the original exchange.
+
+
+A timing model for b808f17174 assumes a 1.25 µs schedule improvement, 1.1 µs for each barrier and a 7.2 µs cost to send or receive all 72 active stripes. It scales receive time by the number of stripes and estimates the arrival of each of eight groups of down weights by uniform interpolation between the first request and final delivery. The estimated per-token savings are 0.38 ms with five early experts and 0.44 ms with six. Raising the send cost to 9 µs reduces the latter to 0.38 ms. These are predictions before device testing.

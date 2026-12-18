@@ -7,6 +7,9 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/endpoints.h"
 #include "api/semaphore.h"
+#ifdef INK_MOE_PUSH
+#include "overlap.hpp"
+#endif
 
 namespace ink::moe {
 using Words = volatile tt_l1_ptr uint32_t*;
@@ -128,9 +131,9 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
         noc.write_zeros_l1_barrier();
     }
 #endif
-#ifdef INK_MOE_CAST
+#ifdef INK_MOE_PUSH
 #ifndef INK_MOE_EARLY
-#error "INK_MOE_CAST requires INK_MOE_EARLY for the shared receive buffer"
+#error "INK_MOE_PUSH requires INK_MOE_EARLY for the shared receive buffer"
 #endif
     // On B1, all receivers must have finished clearing CB47 before
     // worker 0 releases the schedule. Count these arrivals under routing.
@@ -242,6 +245,9 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
 #else
         const uint32_t bytes = 1024 + count * 128;
 #endif
+#ifdef INK_MOE_PUSH
+        schedule[130] = rows;
+#endif
         auto broadcast = [&](uint32_t left, uint32_t right, uint32_t peers) {
             noc.async_write_multicast(
                 scratch,
@@ -265,6 +271,11 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
 
     mark(5);
     const uint32_t waves = schedule[0];
+#ifdef INK_MOE_PUSH
+    const uint32_t stripe = rows == 1 ? exchange_rows(worker) : worker;
+#else
+    const uint32_t stripe = worker;
+#endif
     for (uint32_t wave = 0; wave < waves; ++wave) {
 #ifdef INK_MOE_EARLY
         if (wave > 0 || rows > 16) {
@@ -287,7 +298,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
 #ifdef INK_MOE_EARLY
 #ifdef INK_MOE_WRITER_ROWS
             if (worker < 9 * INK_MOE_WRITER_ROWS) {
-                const uint32_t expert = schedule[1 + wave * 8 + worker / 9];
+                const uint32_t expert = schedule[1 + wave * 8 + stripe / 9];
                 mark(64 + 3 * wave);
                 ink::stream<51, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
                 mark(65 + 3 * wave);
@@ -296,7 +307,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
 #endif
             scales.reserve_back(1);
             const auto tile = reinterpret_cast<Words>(scales.get_write_ptr());
-            const auto scale = matrix + 32 * (wave * 8 + worker / 9);
+            const auto scale = matrix + 32 * (wave * 8 + stripe / 9);
             for (uint32_t row = 0; row < 32; ++row) {
                 const uint32_t value = scale[row];
                 const uint32_t offset = (row / 16) * 512 + (row % 16) * 16;
@@ -310,7 +321,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
 #ifndef INK_MOE_EARLY
 #ifdef INK_MOE_WRITER_ROWS
             if (worker < 9 * INK_MOE_WRITER_ROWS) {
-                const uint32_t expert = schedule[1 + wave * 8 + worker / 9];
+                const uint32_t expert = schedule[1 + wave * 8 + stripe / 9];
                 mark(64 + 3 * wave);
                 ink::stream<51, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
                 mark(65 + 3 * wave);
@@ -325,37 +336,79 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
         }
 #endif
         mark(6 + wave * 3);
-#ifdef INK_MOE_CAST
+#ifdef INK_MOE_PUSH
         if (rows == 1) {
-            // Each worker owns one destination tile. Publish its live face
-            // rows as soon as SiTU finishes. The sole B1 wave has 8 slots.
+            // Early producers publish only the first row of each active
+            // face into disjoint tiles of the reserved receive buffers.
 #ifdef INK_MOE_LOW_A
             constexpr uint32_t faces = 4;
 #else
             constexpr uint32_t faces = 2;
 #endif
-            for (uint32_t face = 0; face < faces; ++face) {
-                auto send = [&](uint32_t left, uint32_t right, uint32_t peers) {
-                    const auto dst = noc_dst_args_mcast_t<DataflowBuffer>{
-                        .noc_x_start = reverse ? right : left,
-                        .noc_y_start = sy,
-                        .noc_x_end = reverse ? left : right,
-                        .noc_y_end = ey,
-                        .offset_bytes = worker * 2048 + face * 512};
-                    if (my_x[0] >= left && my_x[0] <= right) {
-                        noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
-                            source, gathered, 32, peers, {.offset_bytes = face * 512}, dst);
-                    } else {
-                        noc.async_write_multicast(source, gathered, 32, peers, {.offset_bytes = face * 512}, dst);
+            if (stripe < pushed) {
+                const uint32_t dst = gathered.get_write_ptr() + stripe * 2048;
+                for (uint32_t j = 0; j < 72; ++j) {
+                    const uint32_t peer = (j + worker) % 72;
+#pragma GCC unroll 4
+                    for (uint32_t face = 0; face < faces; ++face) {
+                        noc.async_write<NocOptions::DEFAULT, 32>(
+                            source,
+                            UnicastEndpoint{},
+                            32,
+                            {.offset_bytes = face * 512},
+                            {.noc_x = x0 + column(peer), .noc_y = y0 + peer / 9, .addr = dst + face * 512});
                     }
-                };
-                send(x0, x0 + 6, 56);
-                send(x0 + 9, x0 + 10, 16);
+                }
+                noc.async_write_barrier();
+                mark(56);
             }
-            noc.async_write_barrier();
+            if (stripe < prefix) {
+                arrivals.up(noc, x0, y0, 1);
+            } else {
+                // All score stripes have arrived on worker 0 by epoch 2.
+                stripe_count.up(noc, x0, y0, 1);
+            }
+            if (worker == 0) {
+                arrivals.wait_min(scheduled + prefix);
+                release(3);
+            } else {
+                epoch.wait_min(3);
+            }
+            gathered.push_back(pushed);
             mark(7);
-            barrier(scheduled + 72, 3);
-            gathered.push_back(72);
+            auto pull = [&](uint32_t first, uint32_t n) {
+                // Push advanced the local write pointer past the ready tiles.
+                // Pull the tail while math consumes that ordered prefix.
+                for (uint32_t j = 0; j < n; ++j) {
+                    const uint32_t tail_index = (j + worker) % n;
+                    const uint32_t peer = exchange_rows(first + tail_index);
+#pragma GCC unroll 4
+                    for (uint32_t face = 0; face < faces; ++face) {
+                        noc.async_read<NocOptions::DEFAULT, 32>(
+                            UnicastEndpoint{},
+                            gathered,
+                            32,
+                            {.noc_x = x0 + column(peer),
+                             .noc_y = y0 + peer / 9,
+                             .addr = source.get_read_ptr() + face * 512},
+                            {.offset_bytes = tail_index * 2048 + face * 512});
+                    }
+                }
+                noc.async_read_barrier();
+                gathered.push_back(n);
+            };
+            if constexpr (prefix > pushed) {
+                pull(pushed, prefix - pushed);
+            }
+            constexpr uint32_t remaining = 72 - prefix;
+            if (worker == 0) {
+                stripe_count.wait(4 + remaining);
+                release(4);
+            } else {
+                epoch.wait_min(4);
+            }
+            mark(57);
+            pull(prefix, remaining);
             mark(8);
             source.pop_front(1);
             continue;
@@ -402,7 +455,14 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
             source.pop_front(1);
         }
     }
-    barrier(scheduled + 72 * (waves + 1), 3 + waves);
+#ifdef INK_MOE_PUSH
+    if (rows == 1) {
+        barrier(scheduled + prefix + 72, 5);
+    } else
+#endif
+    {
+        barrier(scheduled + 72 * (waves + 1), 3 + waves);
+    }
     noc.async_atomic_barrier();
     mark(54);
 }

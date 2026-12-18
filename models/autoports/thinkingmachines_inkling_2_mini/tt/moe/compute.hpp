@@ -13,12 +13,31 @@
 #ifdef INK_MOE_OUTER
 #include "precision.hpp"
 #endif
+#ifdef INK_MOE_PUSH
+#include "overlap.hpp"
+#endif
 
 namespace ink::moe {
 template <uint32_t X, uint32_t W, uint32_t Block>
 inline void project_into(uint32_t dst, uint32_t k_tiles = 72) {
     DataflowBuffer weights(W);
     for (uint32_t k = 0; k < k_tiles; k += Block) {
+#ifdef INK_MOE_PUSH
+        if constexpr (X == 47) {
+            // CB47 has been reserved in full. B1 publishes its final
+            // stripes while the first set is already in the down matmul.
+            if (k_tiles > prefix) {
+                if constexpr (prefix > pushed) {
+                    if (k == pushed) {
+                        DataflowBuffer(47).wait_front(prefix);
+                    }
+                }
+                if (k == prefix) {
+                    DataflowBuffer(47).wait_front(72);
+                }
+            }
+        }
+#endif
         weights.wait_front(Block);
         for (uint32_t j = 0; j < Block; ++j) {
             matmul_block(X, W, k + j, j, dst, 0, 1, 1, 1);
@@ -135,7 +154,15 @@ inline void compute(uint32_t worker) {
         }
 #endif
 
-        activation.wait_front(72);
+#if defined(INK_MOE_PUSH) && defined(INK_MOE_TRIM)
+        // On a trimmed last wave there may be no second wait in
+        // project_into. The generic receive path always pushes 72 tiles.
+        activation.wait_front(live * 9 <= prefix ? 72 : pushed);
+#elif defined(INK_MOE_PUSH)
+            activation.wait_front(pushed);
+#else
+            activation.wait_front(72);
+#endif
         tile_regs_acquire();
         if (wave != 0) {
             load_scalar_tile<49>(0);
