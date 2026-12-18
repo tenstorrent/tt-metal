@@ -5,18 +5,19 @@
 // exchange goes out as soon as q landed, before or between the histogram rounds); a phase sends: fused write +
 // atomic increment of a global semaphore at a destination core, to the chips at distances start .. start+range-1.
 //
-// Per-core runtime args (each RISC): range of this direction (0 = no chips: return), number of phases, then per
+// Entry handshake (fused/README.md "Entry handshake"): the destinations are program CBs of the peers' leaders (cb_dm,
+// cb_land), valid only once a peer has entered this program. Each RISC with chips in its direction waits until this
+// chip's leaders entered (they signal s_entry at kernel start), announces it to the peers' CCL cores in its
+// direction, and before the first send the waiter RISC waits for the entries of all nd - 1 peers (the other RISC
+// follows its local s_entok).
+//
+// Per-core runtime args (each RISC): range of this direction (0 = no chips: return), number of phases, entry words
+// (entry_sem address, s_entry id, leaders, CCL core x, y (virtual, the same on every chip), peers, 1 = waiter /
+// 2 = follower, s_entok id), then per
 // phase: wait semaphore id, wait count, number of packets, then per packet 8 words: source L1 address, bytes,
 // destination x, y (virtual), destination L1 address, destination semaphore L1 address, start distance, range;
 // then the fabric connection args.
-#include "../../fused/kernels/fused_common.hpp"
-
-#if NC_DM
-#include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
-#include "tt_metal/fabric/hw/inc/noc_addr.h"
-#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
-#include "tt_metal/fabric/hw/inc/linear/api.h"
-#endif
+#include "../../fused/kernels/ccl.hpp"
 
 void kernel_main() {
     ncf::Tracer tr;
@@ -27,6 +28,14 @@ void kernel_main() {
     uint32_t i = 0;
     const uint32_t range = get_arg_val<uint32_t>(i++);
     const uint32_t nph = get_arg_val<uint32_t>(i++);
+    const uint32_t esem = get_arg_val<uint32_t>(i++);
+    const uint32_t s_entry = get_arg_val<uint32_t>(i++);
+    const uint32_t nlead = get_arg_val<uint32_t>(i++);
+    const uint32_t wx = get_arg_val<uint32_t>(i++);
+    const uint32_t wy = get_arg_val<uint32_t>(i++);
+    const uint32_t npeers = get_arg_val<uint32_t>(i++);
+    const uint32_t erole = get_arg_val<uint32_t>(i++);
+    const uint32_t s_entok = get_arg_val<uint32_t>(i++);
     if (range == 0) {
         return;
     }
@@ -45,6 +54,18 @@ void kernel_main() {
     connection.open();
     PacketHeaderPool::reset();
     volatile PACKET_HEADER_TYPE* header = PacketHeaderPool::allocate_header();
+    // ---- entry handshake: this chip's leaders are in the program -> tell the peers of this direction; then wait for
+    //      every peer's entry (waiter) or the waiter's signal (follower)
+    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(s_entry)), nlead);
+    ncf::ccl::entry_announce(connection, header, range, wx, wy, esem);
+    if (erole == 1) {
+        ncf::ccl::entry_wait(esem, npeers);
+        noc_semaphore_inc(get_noc_addr(get_semaphore(s_entok)), 1);
+        noc_async_atomic_barrier();
+    } else {
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(s_entok)), 1);
+    }
+    tr.mark(0x6E);
     uint32_t pending = (1u << nph) - 1;
     while (pending) {
         uint32_t p = 0;

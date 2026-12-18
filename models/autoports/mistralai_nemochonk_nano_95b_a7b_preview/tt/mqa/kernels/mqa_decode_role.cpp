@@ -139,6 +139,7 @@ constexpr uint32_t s_cq = NAMED("s_cq");          // CCL core: q heads staged (N
 constexpr uint32_t s_ch0 = NAMED("s_ch0");        // CCL core: round-1 chip histograms staged (NB)
 constexpr uint32_t s_ch1 = NAMED("s_ch1");        // CCL core: round-2 chip histograms staged (NB)
 constexpr uint32_t s_cp = NAMED("s_cp");          // CCL core: partial rows staged (9 NB)
+constexpr uint32_t s_entry = NAMED("s_entry");    // CCL core: leaders entered the program (NB; entry handshake)
 
 // common runtime args (per chip)
 enum : uint32_t {
@@ -599,6 +600,9 @@ void kernel_main() {
     const uint32_t rank = carg(A_RANK);
     const uint32_t xb = dm(o_xchg);
     volatile tt_l1_ptr uint32_t* X = L1W(xb);
+    if (ND > 1 && g == 0) {  // entry handshake: this leader's program CBs (cb_dm, cb_land) are live; the CCL core
+        noc_semaphore_inc(ccl_addr(get_semaphore(s_entry)), 1);  // announces once all leaders of the chip entered
+    }
     noc_semaphore_wait(L1W(get_semaphore(s_meta)), 1);
     tr.mark(0x10);
     const uint32_t ngroups = X[X_META + M_NGROUPS], dense = X[X_META + M_DENSE], owner = X[X_META + M_OWNER];

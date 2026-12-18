@@ -321,7 +321,7 @@ class MQADecode:
         cb["cb_land"] = P.cb(pfx + "land", cores + [cc], bf, LPAGES)
         sems = {f"s_{n}": P.sem(pfx + n, cores)
                 for n in ("const", "in", "merged", "glob", "comb", "meta", "patch", "sel", "stat", "qln")}
-        sems.update({f"s_{n}": P.sem(pfx + n, [cc]) for n in ("cq", "ch0", "ch1", "cp")})
+        sems.update({f"s_{n}": P.sem(pfx + n, [cc]) for n in ("cq", "ch0", "ch1", "cp", "entry", "entok")})
         # ---- landing mode: landings, their semaphores, the output landing
         self.lands = None
         lw = dict(A_LACT=0, A_LIDX=0, A_LQKV=0, A_LOUT=0, out_core=cc)
@@ -353,13 +353,13 @@ class MQADecode:
         # ---- cross-chip: CCL staging (L1 on the CCL core) and global semaphores on the group cores
         q_off, h_off, p_off = 0, batch * 2048, batch * 2048 + 2 * batch * HB
         stg_bytes = p_off + batch * (nd - 1) * 4 * LROW  # partial rows: no slot for this chip
-        # the staging lives in the decode step's shared L1 scratch (fused.ccl.scratch: same address on every core;
-        # only this program's CCL core touches it here). The global semaphores are shared by every instance with
-        # the same group cores (the MQA blocks run one after another; each waiter resets its semaphore after use)
-        from ..fused.ccl import scratch
-
-        self.stg = scratch(mesh, stg_bytes)
-        stg = self.stg.buffer_address()
+        # the staging is a program landing (fused/README "Entry handshake"): written only by this chip's group cores
+        # inside the program, read by the CCL core's fabric sends; no L1 resident. The CCL core's cross-chip writes
+        # go into the peers' leaders' program CBs (cb_dm, cb_land) under the entry handshake. The global semaphores
+        # are shared by every instance with the same group cores (the MQA blocks run one after another; each waiter
+        # resets its semaphore after use)
+        _, stg = P.landing(pfx + "stg", ttnn.uint32, 1, page=stg_bytes)
+        self.stg = None
         self._gkey = (id(mesh), tuple(sorted((c.x, c.y) for c in cores)))
         self.gsem_handles = _shared(self._gkey, lambda: [ttnn.create_global_semaphore(mesh, crs(cores), 0)
                                                         for _ in range(4)])
@@ -405,10 +405,19 @@ class MQADecode:
             geo = line(mesh)
             vl = [virt(c.x, c.y) for c in leaders]
 
+            from ..fused.resident import entry_sem
+
+            esem = entry_sem(mesh, [cc])
+
             def ccl_args(chip, core, direction):
                 r = chip[1]
                 fwd = direction == "fwd"
                 rng = (nd - 1 - r) if fwd else r
+                # entry handshake: the waiter is BRISC when it has chips to send to, else NCRISC; the other RISC
+                # follows the waiter's local signal (s_entok)
+                waiter = (nd - 1 - r > 0) if fwd else (nd - 1 - r == 0)
+                entry = [esem, sems["s_entry"], len(leaders), vcc.x, vcc.y, nd - 1, 1 if waiter else 2,
+                         sems["s_entok"]]
                 ph = []
                 # landing mode: q lands after the indexer inputs, so its exchange follows the histogram rounds
                 order = (((sems["s_ch0"], batch, 0), (sems["s_ch1"], batch, 1), (sems["s_cq"], batch, None))
@@ -434,7 +443,7 @@ class MQADecode:
                         pk.append([stg + p_off + (u * (nd - 1) + d - (d > r)) * 4 * LROW, 4 * LROW, vl[u].x, vl[u].y,
                                    cb_addr(cb["cb_land"], 4 * r * LROW), GP, abs(d - r), 1])
                 ph.append((sems["s_cp"], 9 * batch, pk))
-                w = [rng, len(ph)]
+                w = [rng, len(ph)] + entry
                 for sem, cnt, pk in ph:
                     w += [sem, cnt, len(pk)]
                     for p in pk:
@@ -462,7 +471,8 @@ class MQADecode:
         self.prog = P
         self._desc = None
         # tensors the program reads / writes (a host program passes them to its run)
-        self.extra = ([cache.idx, cache.kv, self.stg, self.const_t] + [v for v in io.values() if v is not self.const_t]
+        self._shared_gsems = True
+        self.extra = ([cache.idx, cache.kv, self.const_t] + [v for v in io.values() if v is not self.const_t]
                       + ([self.dbg, self.dbgk] if self.dbg is not None else [])
                       + (list(self.lands.values()) if self.lands else []))
 
@@ -472,9 +482,9 @@ class MQADecode:
         for t in [getattr(self.prog, "trace_tensor", None), self.dbg, self.dbgk] + own_lands:
             if t is not None:
                 ttnn.deallocate(t)
-        if self.stg is not None:  # the scratch stays (shared)
+        if getattr(self, "_shared_gsems", False):
             _unshare(self._gkey)
-            self.stg = None
+            self._shared_gsems = False
         self.lands = None
         self.gsem_handles = []
         self.prog = self._desc = None
