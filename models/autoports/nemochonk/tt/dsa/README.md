@@ -384,3 +384,15 @@ b86eeaae82. The `--max-scores` raw probe verified all 5152 maxima for a complete
 eb1be73f6c. Tiled T2048 vs natural T128 controls matched every active update, residual and logical cache byte on shuffled pages in a 1M table. At prefixes 2027/30720/31744/262144 with 0/1/513/2041/2048 active rows, full-window time was 5.135/8.600/8.731/20.627 µs per token.
 
 eb1be73f6c. All twelve packed groups of three and four requests matched cold controls with the tiled index cache, including uneven lengths and idle entries. The standalone Q8/S6 check with paired K/V conversion required a 72,720-byte program, 2032 bytes beyond the default 69 KiB kernel configuration ring. Use the production reservation for the standalone check as well as integrated checks.
+
+### B16 decode projection and attention experiments
+
+Allow 3.4 engineer hours, including 0.08 h first profiling and 0.55 h parallel
+normalization. Profile 1797576068 has mean event times 8.61, 246.76, 593.68,
+815.63, 836.39 µs per DSA layer for the first residual/RMS step, up projection,
+attention, down projection + TP and final residual respectively at C32768.
+Across eight layers the up and down paths take 1.905 and 1.776 ms around
+2.775 ms of attention. The 1.3562 ms step floor is 169.53 µs/layer, including
+38.45 µs weights, 65.54 µs index keys under four-way ownership and 65.54 µs KV.
+Target 380–500 µs/layer by sharing the gather across projection cores, doing
+norm concurrently across users and reducing serialized attention waves.

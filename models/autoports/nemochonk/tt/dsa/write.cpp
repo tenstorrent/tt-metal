@@ -11,6 +11,10 @@ void kernel_main() {
     const auto bx = get_arg_val<uint32_t>(1);
     const auto y = get_arg_val<uint32_t>(2);
     [[maybe_unused]] const auto entry = index_clock();
+#ifdef INDEX_TIMING
+    uint32_t samples[16] = {};
+    [[maybe_unused]] uint32_t previous = entry;
+#endif
     Epoch epoch{};
     cb_reserve_back(RADIX, 1);
 #ifdef TP_INDEX
@@ -70,6 +74,7 @@ void kernel_main() {
         // One dummy zero row makes the inactive case a finite softmax.
         const auto length = count ? count : 1;
         cb_wait_front(SCORES, GROUPS);
+        [[maybe_unused]] const auto qk = index_clock();
         cb_reserve_back(LOGITS, 2);
         cb_reserve_back(P, GROUPS);
         for (uint32_t lane = 0; lane < GROUPS; ++lane) {
@@ -162,18 +167,39 @@ void kernel_main() {
         }
 #ifdef INDEX_TIMING
         const auto stop = index_clock();
-        const auto address = get_write_ptr(RADIX);
-        auto marks = words(address);
-        marks[0] = start - entry;
-        marks[1] = ready - start;
-        marks[2] = local - ready;
-        marks[3] = arrived - local;
-        marks[4] = ranked - arrived;
-        marks[5] = stop - ranked;
-        marks[6] = stop - entry;
-        const auto timing = TensorAccessor(TensorAccessorArgs<3>(), get_arg_val<uint32_t>(69), 64);
-        noc_async_write(address, timing.get_noc_addr(id), 64);
-        noc_async_write_barrier();
+        if constexpr (batch == 1) {
+            samples[0] = start - entry;
+            samples[1] = ready - start;
+            samples[2] = local - ready;
+            samples[3] = arrived - local;
+            samples[4] = ranked - arrived;
+            samples[5] = stop - ranked;
+            samples[6] = stop - entry;
+        } else if (!t) {
+            samples[0] = start - entry;
+            samples[1] = ready - start;
+            samples[2] = ranked - ready;
+            samples[3] = qk - ranked;
+            samples[4] = stop - qk;
+            samples[5] = stop - entry;
+        } else {
+            const auto off = 6 + 3 * (t - 1);
+            samples[off] = start - previous;
+            samples[off + 1] = qk - start;
+            samples[off + 2] = stop - qk;
+        }
+        previous = stop;
+        samples[15] = stop - entry;
+        if (t + 1 == batch / GROUPS) {
+            const auto address = get_write_ptr(RADIX);
+            auto marks = words(address);
+            for (uint32_t j = 0; j < 16; ++j) {
+                marks[j] = samples[j];
+            }
+            const auto timing = TensorAccessor(TensorAccessorArgs<3>(), get_arg_val<uint32_t>(69), 64);
+            noc_async_write(address, timing.get_noc_addr(get_arg_val<uint32_t>(0)), 64);
+            noc_async_write_barrier();
+        }
 #endif
     }
 }

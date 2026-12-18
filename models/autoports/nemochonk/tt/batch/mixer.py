@@ -32,7 +32,7 @@ def bind_mixer(layer, b, site, res, out, batch):
         else []
     )
     early = None
-    profile = getattr(stage, "batch_profile", None) if batch == 16 else None
+    profile = (stage.index_timing if sparse else getattr(stage, "batch_profile", None)) if batch == 16 else None
     timing = [("NEMO_PROFILE", str(profile.buffer_address()))] if profile is not None else []
     depth = 4 if sparse else stage.depth
     assert 3 <= depth <= 15
@@ -161,7 +161,7 @@ def bind_mixer(layer, b, site, res, out, batch):
             + (ttnn.TensorAccessorArgs(profile).get_compile_time_args() if timing else []),
             runtime_args=wt,
             defines=(
-                [("INDEXER", "1")]
+                [("INDEXER", "1")] + timing
                 if sparse
                 else flush
                 + timing

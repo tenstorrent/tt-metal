@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
 
+#include "../gdp/markers.hpp"
+
 uint64_t remote(uint32_t xy, uint32_t addr) { return get_noc_addr(xy >> 16, xy & 65535, addr); }
 
 void kernel_main() {
+    Markers stamps;
+    stamps.mark(0);
     constexpr auto up = get_compile_time_arg_val(0);
     constexpr auto down = get_compile_time_arg_val(1);
     constexpr auto dk = get_compile_time_arg_val(2);
@@ -22,6 +26,7 @@ void kernel_main() {
         uint32_t dst = get_arg_val<uint32_t>(2 + pass * 2);
         cb_reserve_back(x, kt * groups);
         noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), pass + 1);
+        stamps.mark(1 + 5 * pass);
 #ifdef INDEXER
         if (!pass && !slot) {
             noc_semaphore_inc(remote(get_arg_val<uint32_t>(5), get_semaphore(2)), 1);
@@ -31,6 +36,7 @@ void kernel_main() {
             noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 1);
         }
 #endif
+        stamps.mark(2 + 5 * pass);
         for (uint32_t u = 0; u < users; ++u) {
             const auto xy = get_arg_val<uint32_t>(7 + u);
             uint64_t base = pass ? remote(leader, src + u * kt * 64) : remote(xy, src);
@@ -41,7 +47,9 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         cb_push_back(x, kt * groups);
+        stamps.mark(3 + 5 * pass);
         cb_wait_front(y, cols * groups);
+        stamps.mark(4 + 5 * pass);
         for (uint32_t u = 0; u < users; ++u) {
             const auto xy = get_arg_val<uint32_t>(7 + u);
             uint32_t tile = get_read_ptr(y) + (u / rows) * rows * 64 + (u % rows) * 32;
@@ -58,6 +66,7 @@ void kernel_main() {
         }
         noc_async_write_barrier();
         cb_pop_front(y, cols * groups);
+        stamps.mark(5 + 5 * pass);
 #ifdef INDEXER
         if (!pass && slot >= 22) {
             noc_semaphore_inc(remote(get_arg_val<uint32_t>(6), get_semaphore(2)), 1);
@@ -68,4 +77,5 @@ void kernel_main() {
         }
         noc_async_atomic_barrier();
     }
+    stamps.write(TensorAccessorArgs<6>(), 64 + slot);
 }

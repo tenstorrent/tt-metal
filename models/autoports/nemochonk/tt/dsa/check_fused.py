@@ -27,9 +27,13 @@ def run(mesh, args):
     ckpt = Checkpoint(snapshot_path())
     layer = Mixer(mesh, ckpt, i, Attention, readers=3)
     if args.profile:
-        assert args.batch == 1
+        assert args.batch in (1, 16)
         layer.stage.index_timing = ttnn.empty(
-            [64, 16], dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            [64 if args.batch == 1 else 88, 16],
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
     layer.stage.chronological = any(mode.startswith("tp") for mode in args.modes)
     if args.batch == 1:
@@ -103,17 +107,28 @@ def run(mesh, args):
                 f"DSA layer={i} B{args.batch} pos={p} mode={mode} compressed={args.compressed} tiled={tiled} us={us:.3f}"
             )
             if args.profile:
-                marks = (
-                    torch.cat([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(layer.stage.index_timing)])[
-                        :, :7
-                    ]
-                    / 1350
+                marks = torch.stack(
+                    [ttnn.to_torch(t).long() for t in ttnn.get_device_tensors(layer.stage.index_timing)]
                 )
-                assert (marks >= 0).all()
-                print(
-                    "us per core: projections + table, scores, local select, TP wait, global select, attention, total"
-                )
-                print("p50", marks.median(0).values.tolist(), "max", marks.amax(0).tolist())
+
+                def show(title, data):
+                    us = data.flatten(0, 1).float() / 1350
+                    assert (us >= 0).all()
+                    print(title, "p50", us.median(0).values.tolist(), "max", us.amax(0).tolist())
+
+                if args.batch == 1:
+                    show(
+                        "us per core: projections + table, scores, local select, TP wait, global select, attention, total",
+                        marks[:, :, :7],
+                    )
+                else:
+                    show(
+                        "attention us: inputs, scan, select, QK, AV, subtotal, 3x(wait, receive to QK, AV), total",
+                        marks[:, :64],
+                    )
+                    for label, slots in (("raw", slice(64, 80)), ("normalized", slice(80, 86)), ("key", slice(86, 88))):
+                        intervals = marks[:, slots, :11].diff(dim=2) % (1 << 32)
+                        show(f"{label} projection us: 2x(wait, norm, gather, matmul, output)", intervals)
             assert check("normalized", x, gold["attention_input"][row])
             if p < len(q):
                 assert check("update", update, gold["attention_output"][row])
