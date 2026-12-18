@@ -74,6 +74,7 @@ def stage(
     down_workers=None,
     batch_gate=False,
     round_sources=False,
+    direct=False,
     cache_weights=False,
     overlap_prepare=False,
     reuse_tail=False,
@@ -146,6 +147,15 @@ def stage(
 
     if reuse_tail:
         cbs.append(cb(pg, [58], 2))
+    if direct:
+        assert not cache_weights and sync is not None and panels and local_gate is not None and groups >= 5
+        assert len(workers) in (32, 38)
+        # One local ring per head and producer group. Its base coincides
+        # with the W1 workers' first CB (52). Reserve ten 64-row panels
+        # to cover the eight in-flight panels plus the convolution halo.
+        sync.direct_groups = groups
+        size = ((80 + groups - 1) // groups) * 8 * 1568
+        cbs.insert(0, cb(pg, [56], (size + 2047) // 2048, BF16))
     if cache_weights:
         assert sync is not None and local_gate is not None and len(workers) in (32, 38, 40)
         assert len(preparers) >= (32 if len(workers) == 32 else 24)
@@ -192,12 +202,18 @@ def stage(
             if sync is not None and name in ("prepare_read", "scan_write"):
                 tag = "prepare" if is_prep else "scan"
                 values.extend(sync(c, tag))
+                if direct and is_prep:
+                    # The preceding chunk ended at a different worker.
+                    x, y = xy(preparers[i - 6])
+                    values.append((x << 16) | y)
             rt[c.x][c.y] = values
         flags = [("FUSED_PROJ", "1")] if sync is not None else []
         if metadata is not None and name in ("prepare_read", "scan_read", "scan_write"):
             flags.append(("DYNAMIC_PROMPT", "1"))
         if panels and name in ("prepare_read", "scan_write"):
             flags.append(("NEMO_GDP_PANELS", "1"))
+        if direct and name == "prepare_read":
+            flags.append(("NEMO_DIRECT_W1", str(groups)))
         if local_gate is not None and name == "scan_write":
             flags.append(("NEMO_L1_GATE", "1"))
         if prepare_detail and name in ("prepare_read", "prepare_write"):

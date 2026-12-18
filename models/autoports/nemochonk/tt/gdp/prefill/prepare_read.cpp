@@ -101,13 +101,36 @@ void kernel_main() {
             if (fresh && start == 0) {
                 continue;
             }
+#ifdef NEMO_DIRECT_W1
+            const uint32_t xy = get_arg_val<uint32_t>(13);
+            const auto addr =
+                start
+                    ? get_noc_addr(xy >> 16, xy & 65535, get_write_ptr(56) + w1_offset(start / 8 - 1) + (5 + i) * 1568)
+                    : hist.get_noc_addr(slot) + i * 1408;
+#else
             auto addr = start ? projected.get_noc_addr((start - 3 + i) * 6 + head) : hist.get_noc_addr(slot) + i * 1408;
+#endif
             noc_async_read(addr, raw + i * 2048, 1408);
         }
         for (uint32_t i = 0; i < valid; ++i) {
+#ifdef NEMO_DIRECT_W1
+            noc_async_read(
+                get_noc_addr(get_write_ptr(56) + w1_offset(start / 8) + i * 1568), raw + (i + 3) * 2048, 1568);
+#else
             noc_async_read(projected.get_noc_addr((start + i) * 6 + head), raw + (i + 3) * 2048, 1568);
+#endif
         }
         noc_async_read_barrier();
+#ifdef NEMO_DIRECT_W1
+        // Only history extraction in scan_write needs this scratch.
+        // Complete the last three live rows before releasing their chunks.
+        if (valid && left < 11) {
+            for (uint32_t i = left > 3 ? left - 3 : 0; i < valid; ++i) {
+                noc_async_write(raw + (i + 3) * 2048, projected.get_noc_addr((start + i) * 6 + head), 1408);
+            }
+            noc_async_write_barrier();
+        }
+#endif
         cb_push_back(25, 11);
         stamps.mark(base + 2);
         // Each key row gets its own beta. The query's coefficient is sigmoid(80)=1.

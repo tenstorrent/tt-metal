@@ -58,6 +58,7 @@ class Sync:
         self.cores = {}
         self.peers = {}
         self.weight_cache = []
+        self.direct_groups = 0
 
     def link(self, source, producers, target, consumers, slot, panels=False):
         assert target not in self.needs and source not in self.signals
@@ -386,6 +387,11 @@ class ProjectionPair:
                     if name == "io" and cached and sync.streaming and self.mode & 16777216
                     else []
                 )
+                + (
+                    [("NEMO_DIRECT_W1", str(sync.direct_groups))]
+                    if name == "io" and cached and sync.direct_groups
+                    else []
+                )
                 + ([("NEMO_W1_PREFETCH", "1")] if cached and self.mode & 8388608 and name == "block_read" else [])
                 + ([("NEMO_ALTERNATE_X", "1")] if cached and self.mode & 524288 else [])
                 + (
@@ -643,6 +649,9 @@ class ProjectionPair:
             history, memory = (stage.history, stage.state) if cache is None else cache
             state = [stage.packed, history, memory]
             local_gate = [] if helpers and len(helpers) == 32 and self.mode & 128 else None
+            direct = streaming and bool(self.mode & (1 << 43))
+            if direct:
+                assert self.mode & 16777216 and self.mode & 262144 and helper_outputs and not self.decode.bfp8
             body = prefill_op.stage(
                 self.mesh,
                 *state,
@@ -657,6 +666,7 @@ class ProjectionPair:
                 down_workers=helper_outputs,
                 batch_gate=local_gate is not None and panels and bool(self.mode & 16384),
                 round_sources=bool(self.mode & 67108864),
+                direct=direct,
                 cache_weights=streaming and bool(self.mode & 2147483648),
                 overlap_prepare=bool(self.mode & (1 << 32)),
                 reuse_tail=bool(self.mode & (1 << 33)),

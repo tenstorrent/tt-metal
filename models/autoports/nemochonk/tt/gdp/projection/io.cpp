@@ -69,7 +69,12 @@ void kernel_main() {
         const uint32_t ngroups = pass ? 1 : groups;
         const uint32_t cols = pass ? down : up;
         const uint32_t dst_page = pass ? 6144 : proj_width * 2 / ngroups;
+#ifndef NEMO_DIRECT_W1
         const auto dest = TensorAccessor(args, get_arg_val<uint32_t>(3 + pass * 2), dst_page);
+#else
+        static_assert(first == 0 && stop == 1 && groups == 6 && proj_width == 6 * 784);
+        (void)args;
+#endif
         const uint32_t event = 1 + pass * 6;
 #ifdef NEMO_GDP_PANELS
         static_assert(nominal == 2);
@@ -376,7 +381,9 @@ void kernel_main() {
 #ifdef NEMO_PAIR_PUBLISH
             static_assert(first == 0 && stop == 1 && NEMO_GDP_K_BLOCK == 4);
             cb_wait_front(stripe, m * cols);
+#ifndef NEMO_DIRECT_W1
             const uint32_t line_stride = 32 * bytes;
+#endif
 #else
             constexpr uint32_t line_stride = 0;
 #endif
@@ -392,6 +399,27 @@ void kernel_main() {
                 if (!start && !i) {
                     stamps.mark(event + 2);
                 }
+#ifdef NEMO_DIRECT_W1
+                for (uint32_t j = 0; j < 32 && start + i * 32 + j < rows && page < ngroups; j += 8) {
+                    const uint32_t row = start + i * 32 + j;
+                    const uint32_t slot = row / 8;
+                    const uint32_t receiver = sync + 4 + slot % NEMO_DIRECT_W1 * 6 + page;
+                    const uint32_t dst = get_write_ptr(52) + w1_offset(slot);
+                    const uint32_t src = get_read_ptr(stripe) + (i * 32 + j) * bytes;
+                    // The unpublished rows of a ragged final chunk are padding.
+                    auto send = [&](uint32_t id, uint32_t begin, uint32_t delta, uint32_t width) {
+                        const uint32_t xy = get_arg_val<uint32_t>(id);
+                        noc_async_write_one_packet_set_state(get_noc_addr(xy >> 16, xy & 65535, dst), width);
+                        for (uint32_t r = 0; r < 8; ++r) {
+                            noc_async_write_one_packet_with_state(src + begin + r * bytes, dst + delta + r * 1568);
+                        }
+                    };
+                    send(receiver, 0, off, span);
+                    if (span < bytes && page + 1 < ngroups) {
+                        send(receiver + 1, span, 0, bytes - span);
+                    }
+                }
+#else
                 for (uint32_t t = 0; t < 32 && start + i * 32 + t < rows && page < ngroups; ++t) {
                     uint32_t line = (start + i * 32 + t) * ngroups + page;
                     uint32_t p = get_read_ptr(stripe) + i * line_stride + t * bytes;
@@ -400,6 +428,7 @@ void kernel_main() {
                         noc_async_write(p + span, dest.get_noc_addr(line + 1), bytes - span);
                     }
                 }
+#endif
 #ifndef NEMO_PAIR_PUBLISH
                 noc_async_write_barrier();
                 cb_pop_front(stripe, cols);

@@ -1,4 +1,4 @@
-Current item: Profile B1 router and expert stalls with the updated head | Started 2026-12-18T10:59:57Z | Next: Compare long replay spacing, validate attention, cache credit and expert candidates | B1 32768 decode DRAM utilization: 65.523% forward, 65.325% with sampling (seeded KV)
+Current item: Test direct GDP W1 handoff, bound larger prompt chunks | Started 2026-12-18T11:01:06Z | Next: Combine expert scheduling changes, validate serving stability | B1 32768 decode DRAM utilization: 65.523% forward, 65.325% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1410,3 +1410,5 @@ B16 expert queues, 0.17 h estimate. In 1797588331 L61 with depth 2 configuration
 10:59 UTC. 1797591447 with direct short-table scatter exact in 4096-row groups. 2.995/3.773/4.552/5.721 vs 2.999/3.803/4.734/6.011 µs/token at 0/2048/12288/28672. Enable for 32768–262143 with the existing dual sender. Estimate 42 ms benefit at 32K.
 
 10:59 UTC. 1797591487 with the BFP8_B head and standard table, B1 C4096 7.9487 ms (66.720%), sampled 7.9745 ms (66.505%). C32768 8.2690 ms (65.523%), sampled 8.2940 ms (65.325%). Savings 371 and 369 µs sampled. The denominator also dropped 369 µs as the head reads fewer bytes. At 32768 measured vs floor GDP 2739 vs 1943 µs, DSA 1258 vs 472, dense 368 vs 295 and experts 3354 vs 2291. Profile B1 with and without prefetch and reciprocal, estimate 0.04 h, to determine the largest remaining serial wait.
+
+11:01 UTC. 1797591547 current fused prompt with a primary lane that handles one extra group every K rounds. K=disabled/5/7/9/12 T2048 L5 6551/6489/6522/6540/6537, L27 6282/6239/6261/6261/6262. T512 L5 3011/3031/2986/2970/2986, L27 2571/2571/2559/2561/2564. All exact. Select K=5 at 2048, K=9 at 512, original equal allocation elsewhere. Aim ~23 ms at 32K. For GDP W1, drop intermediate DRAM traffic ~45 MB/chip/layer except for the final history. Potential 5–10 µs × 16 panels at T2048, 0.25 h estimate. Evaluate 4096-row chunk storage and routing efficiency before further prefill design, estimate 0.12 h.

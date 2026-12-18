@@ -2,6 +2,15 @@
 #pragma once
 #include "api/dataflow/dataflow_api.h"
 
+#ifdef NEMO_DIRECT_W1
+// Consecutive chunks of eight rows rotate through preparation groups.
+// The last three rows of the preceding chunk are still live as a halo.
+inline uint32_t w1_offset(uint32_t chunk) {
+    constexpr uint32_t slots = (80 + NEMO_DIRECT_W1 - 1) / NEMO_DIRECT_W1;
+    return chunk / NEMO_DIRECT_W1 % slots * 8 * 1568;
+}
+#endif
+
 // [local semaphore, expected count, destination semaphore, destination count, XY ...]
 // All producers finish their writes before publishing to any receiver. Semaphores
 // are used once per phase so a fast next phase cannot be erased by a late reset.
