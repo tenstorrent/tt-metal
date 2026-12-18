@@ -65,6 +65,15 @@ public:
     // (M <= 32 or a forced BANDS plan): -> (pick index, candidates in the planner's order)
     std::pair<int, std::vector<BandsCand>> plan_bands(
         uint32_t M, std::optional<uint32_t> th, std::optional<uint32_t> force_P, bool in_l1, bool out_l1);
+    // R2D3 (DESIGN.md 2.62): the call's input is L1-sharded, so a BANDS plan over it is the GATHER program
+    // (BuildArgs::gather_in); clears the variant cache when it changes
+    void set_gather_in(bool on) {
+        if (on != gather_in_) {
+            variants_cache_.clear();
+        }
+        gather_in_ = on;
+    }
+    bool gather_in() const { return gather_in_; }
 
 private:
     std::optional<Plan> build5(
@@ -73,6 +82,7 @@ private:
     const WeightLayout& w_;
     CostEpi epi_;
     std::optional<uint32_t> cb_room_;
+    bool gather_in_ = false;
     using VKey = std::tuple<uint32_t, uint32_t, std::optional<uint32_t>, uint32_t, uint32_t, bool, bool,
                             std::optional<BandsVariant>>;
     std::map<VKey, std::optional<BandsCand>> variants_cache_;

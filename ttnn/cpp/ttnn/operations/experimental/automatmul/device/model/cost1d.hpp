@@ -54,7 +54,8 @@ inline int64_t mt_min(const WeightLayout& w, bool no_bands) { return (w.il || no
 inline constexpr uint32_t L1_CB_BUDGET = 1400 * 1024;
 // CH_SHARED_BCLK: B per AICLK cycle of a channel whose responses share a physical link with another's. FITTED: the
 // median (28-42) of 26 placement-blind / near configurations (w2_rd1d, NOC-27 ~32; register class COMP). Since N14 only
-// strip_hol_cyc's piece time reads it (DESIGN §2.18 N14 "Landed together").
+// strip_hol_cyc's piece time reads it (DESIGN §2.18 N14 "Landed together"). FIT2 piece 6 (§2.48): its shared-link
+// replacement moved the same blind sub-device picks as RD1_GBPS's (measured slower on a 7-west die): kept (F, open).
 inline constexpr double CH_SHARED_BCLK = 34.8;
 // tt-metal's in0 sender, cycles per L1 page (TensorAccessor divide over 110 L1 banks). Measured: N14 stamps on p04t03
 // (lmh_odd M=256 L1 tt: 3.31 k = L_PAGE_L1 + 64 x 44.7), DESIGN §2.18 N14
@@ -204,6 +205,8 @@ std::vector<std::pair<int, double>> door_kresp(
 inline constexpr double KRESP_F_STEP = 0.1;  // GHz (N15)
 // the clock door_kresp is evaluated at: f on a KRESP_F_STEP grid within [F_MIN, F_MAX] (N15 kresp_clock)
 double kresp_clock(double f);
+// PLN2: the grid point at or below (up false) / at or above (up true) f (ch_time_us's door factor between grid points)
+double kresp_grid(double f, bool up);
 // TRC: the dispatch terms of program_1d (cost1d_dispatch.cpp; the price is max(period, in-replay dispatch))
 int64_t n_rects(const std::vector<Core>& cores);
 int64_t kernel_ranges(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner);
@@ -230,12 +233,16 @@ bool trb8_weight(const WeightLayout& w);
 uint32_t trb8_q(bool weight_ok, uint32_t ibw, uint32_t sw, uint32_t tb);
 In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, bool interleaved,
                    const Cfg* il_cfg = nullptr);
+// strad (PLN3, DESIGN.md 2.61): the busiest straddled bank's door time (us; 0: none), see straddled_banks
 double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, double req_bytes, double occ, double f,
-                  double act_b, bool lb);
-// (core us, channel us, requests of the busiest core)
+                  double act_b, bool lb, double* strad = nullptr);
+// PLN3 (DESIGN.md 2.61): the banks whose every reader also reads another bank's segment in the same K block (a slice
+// that straddles two strips of different banks): from the slices (pcn) and the strip segments only (no die geometry)
+std::array<bool, 8> straddled_banks(int64_t Nt, int64_t pcn, const Segs& segs);
+// (core us, channel us, requests of the busiest core); strad: as ch_time_us
 std::tuple<double, double, int64_t> in1_block_us(
     const Cfg& cfg, int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, double f,
-    double act_b, std::optional<double> req_us, bool lb);
+    double act_b, std::optional<double> req_us, bool lb, double* strad = nullptr);
 std::pair<int64_t, int64_t> write_link_pages(
     const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner, int64_t Mt,
     int noc);

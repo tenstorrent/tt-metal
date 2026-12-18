@@ -364,6 +364,118 @@ def test_use_pinned_clock(device):
     assert back == base, (back, base)
 
 
+# ------------------------------------------------------------------------------- per-device clock models (CAL)
+def _cfg(info):
+    return {k: v for k, v in info.items() if k not in ("t_us", "io")}
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+def test_use_mesh_independent_plans(mesh_device):
+    """CAL (DESIGN.md §2.57): each MeshDevice has its own clock model. A model that splits its mesh into submeshes plans
+    on the first; a second submesh appearing afterwards, pinned to another clock (amm.set_clock) and called, leaves the
+    first one's plans as they were: no re-plan (the plan cache is not cleared when a new device appears), the same
+    configurations, and its contour id and pin do not move. The submeshes' TDP caps are their own dies'. (Only the
+    submeshes run: tt-metal refuses to close a submesh once its parent's command queue has been used.)"""
+    K = N = 2048
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    Ms = (32, 128, 512, 2048)
+
+    def call(dev, wt, M):
+        a, a_q = act(dev, M, K)
+        y = amm.matmul(a, wt)
+        assert pcc(ttnn.to_torch(y).float().reshape(M, N), a_q.reshape(M, K) @ w_t) >= 0.99
+        ttnn.deallocate(y)
+        ttnn.deallocate(a)
+        return _cfg(dict(wt.last_info))
+
+    s0, s1 = mesh_device.create_submeshes(ttnn.MeshShape(1, 1))[:2]
+    w0 = amm.prepare_weight(s0, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+    c0 = amm.clock(s0)
+    assert len(c0["tdps_w"]) == 1, c0
+    print(f"CAL submesh 0 clock: {c0}")
+    base = {M: call(s0, w0, M) for M in Ms}
+    n0 = planned()
+    try:
+        c1 = amm.clock(s1)  # the second device's first sight (a model of its own; the same contour has the same id)
+        assert c1["pin_mhz"] is None, c1
+        amm.set_clock(s1, 800)  # (before CAL: the process model, so every device's plans moved)
+        w1 = amm.prepare_weight(s1, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+        for M in (128, 2048):
+            call(s1, w1, M)
+        assert amm.clock(s1)["pin_mhz"] == 800
+        n1 = planned()
+        assert n1 > n0  # (the second submesh planned for itself)
+        again = {M: call(s0, w0, M) for M in Ms}
+        assert planned() == n1, "submesh 0 re-planned after submesh 1 appeared (the plan cache was cleared)"
+        assert again == base, (again, base)
+        c2 = amm.clock(s0)
+        assert c2["contour_id"] == c0["contour_id"] and c2["pin_mhz"] is None, (c2, c0)
+    finally:
+        amm.set_clock(s1, None)
+
+
+def test_use_calibrate(device, monkeypatch, tmp_path):
+    """CAL (DESIGN.md §2.57): amm.calibrate(device) measures the contour with the C++ probe (one precision, two core
+    counts here), writes the cache record under AMM_CACHE_DIR and installs it for the device (its plans re-derive);
+    re-reading the sources with the cache present uses the record (same plans as right after calibrate); without it the
+    plans are the ones from before calibrate (nothing else changed)."""
+    empty = tmp_path / "empty"
+    cache = tmp_path / "cache"
+    empty.mkdir()
+    monkeypatch.setenv("AMM_CACHE_DIR", str(empty))
+    amm._op().automatmul_reload_contour(device)
+    K = N = 4096
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+    Ms = (128, 1024, 4096)
+
+    def call(M):
+        a, a_q = act(device, M, K)
+        y = amm.matmul(a, w)
+        p = pcc(ttnn.to_torch(y).float().reshape(M, N), a_q.reshape(M, K) @ w_t)
+        info = dict(w.last_info)
+        ttnn.deallocate(y)
+        ttnn.deallocate(a)
+        assert p >= 0.99, (M, p, info)
+        return _cfg(info)
+
+    try:
+        c0 = amm.clock(device)
+        base = {M: call(M) for M in Ms}
+        g = device.compute_with_storage_grid_size()
+        top = 120 if g.x > 11 else 110
+        monkeypatch.setenv("AMM_CACHE_DIR", str(cache))
+        t0 = time.time()
+        rec = amm.calibrate(device, precisions=[("bf8", "HiFi2")], cores=[32, top], verbose=True)
+        print(f"CAL calibrate {time.time() - t0:.1f} s: {rec['points']} tdp {rec['tdp_w']} fw {rec['fw']}")
+        pts = rec["points"]["bf8|HiFi2"]
+        assert [p[0] for p in pts] == [32, top], pts
+        for n, f, cyc in pts:
+            assert 0.78 <= f <= 1.37, pts  # AICLK in GHz (the firmware's floor and cap, within the probe's +-1.5 %)
+            assert 30 <= cyc <= 50, pts  # cycles per bf8 HiFi2 tile pair (42.3 on p03t08, 36.2 on a Galaxy chip)
+        assert pts[0][1] >= pts[1][1] - 0.01, pts  # more cores, more power: never a higher clock
+        if rec.get("key"):
+            assert (cache / f"contour_{rec['key']}.json").exists(), rec.get("path")
+        c1 = amm.clock(device)
+        assert c1["contour_id"] != c0["contour_id"] and "calibrated" in c1["contour"], c1
+        after = {M: call(M) for M in Ms}
+        if rec.get("key"):  # the cache used: the record's contour, the same plans
+            amm._op().automatmul_reload_contour(device)
+            c2 = amm.clock(device)
+            assert "cache record" in c2["contour"] and c2["measured"], c2
+            assert {M: call(M) for M in Ms} == after
+        monkeypatch.setenv("AMM_CACHE_DIR", str(empty))  # no cache: the plans from before
+        amm._op().automatmul_reload_contour(device)
+        assert amm.clock(device)["contour"] == c0["contour"]
+        assert {M: call(M) for M in Ms} == base
+        print(f"CAL plans before {base} after calibrate {after}")
+    finally:
+        monkeypatch.setenv("AMM_CACHE_DIR", str(empty))
+        amm._op().automatmul_reload_contour(device)
+
+
 # ---------------------------------------------------------------------------------------------- cache key (CALFIX)
 def test_use_contour_cache_path_long_key(tmp_path, monkeypatch):
     """CALFIX: a Galaxy 8 x 4 mesh's contour cache key joins 32 chip ids (543 characters); as a file name it exceeded

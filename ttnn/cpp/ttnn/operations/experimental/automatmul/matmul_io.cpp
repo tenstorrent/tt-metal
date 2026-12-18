@@ -321,10 +321,10 @@ Tensor io_impl(
                        "; ttnn cannot retile it on device correctly: pass 32x32 or 16x32 tiles");
             }
             // (NAT5 R3: ttnn's untilize of fp32 16x32 tiles is wrong on Blackhole from the second tile row on, so an fp32
-            // retile is not correct either: refused with the other fp32 tiny tiles below, DESIGN 2.54)
+            // retile is not correct either: refused with the other fp32 tiny tiles below, DESIGN 2.59)
             if (a.dtype() == DataType::FLOAT32) {
                 refuse("a float32 activation in " + std::to_string(th) + "x32 tiles above 256 rows is not served yet "
-                       "(open, DESIGN 2.54: ttnn's untilize of fp32 tiny tiles is wrong on Blackhole, so no retile is "
+                       "(open, DESIGN 2.59: ttnn's untilize of fp32 tiny tiles is wrong on Blackhole, so no retile is "
                        "correct); pass 32x32 tiles, or fallback=True (ttnn.matmul)");
             }
             if (a.dtype() != DataType::BFLOAT16) {
@@ -347,7 +347,7 @@ Tensor io_impl(
     }
     // NAT-4 (NAT-5): block-float activations in 16x32 tiles are read as they are by the tiny-tile BANDS plans (the
     // pages at the buffer's aligned page size).
-    // NAT5 (DESIGN 2.54): fp32 16x32 tiles up to 256 rows are read natively by the tiny-tile BANDS plans (a Float32 in0
+    // NAT5 (DESIGN 2.59): fp32 16x32 tiles up to 256 rows are read natively by the tiny-tile BANDS plans (a Float32 in0
     // CB of 16 x 32 tiles, 2048 B pages; QB2 291539: correct for bf8 / bf4 / bf16 / fp32 weights, K 1024 .. 4096, every
     // forced plan, LoFi .. HiFi4). The route before NAT5 (ttnn::typecast to bf16) was wrong on Blackhole (typecast and
     // untilize of fp32 tiny tiles corrupt every tile row but the first). fp32 8x32 tiles stay refused until the 8-row
@@ -355,7 +355,7 @@ Tensor io_impl(
     // Debug hook FP32_TINY=native keeps the 8x32 native read (diagnosis only).
     if (a.dtype() == DataType::FLOAT32 && a.tensor_spec().tile().get_height() == 8 &&
         prim::debug::get_or("FP32_TINY", "") != "native") {
-        refuse("a float32 activation in 8x32 tiles is not served yet (open, DESIGN 2.54: ttnn's typecast / untilize "
+        refuse("a float32 activation in 8x32 tiles is not served yet (open, DESIGN 2.59: ttnn's typecast / untilize "
                "of these tiles is wrong on Blackhole, and the 8-row native read waits for the K-split fix); pass "
                "16x32 / 32x32 tiles, or fallback=True (ttnn.matmul reads them correctly)");
     }
