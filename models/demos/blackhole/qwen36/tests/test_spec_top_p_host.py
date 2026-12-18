@@ -164,6 +164,8 @@ def test_failed_rows_are_certificate_rows_below_the_margin():
     cert = CertificateRows(rows=[True, False], top_p=[0.9, 1.0], temperature=[1.0, 1.0])
     q = torch.tensor([0.95, 0.9 + CERT_EPS / 2, 0.5, 0.5])
     assert failed_rows(q, cert, 2).tolist() == [False, True, False, False]
+    q = torch.tensor([float("nan"), 0.95, float("nan"), 0.5])
+    assert failed_rows(q, cert, 2).tolist() == [True, False, False, False], "a non-finite q fails"
 
 
 def test_a_redo_draws_vllms_distribution_and_repeats_for_a_seed():
@@ -324,3 +326,171 @@ def test_the_plan_of_a_step_without_certificate_rows_is_unchanged():
     plan = sampling_plan(sampler_params(params, certificate_rows(params, 2, 1000)), [5, 6], 2)
     assert plan.k[:2] == [20, 20] and plan.p[0] == pytest.approx(0.9, abs=1e-3)
     assert with_draws(torch.zeros(2, 2), torch.arange(4), plan).tolist() == [[0, 1], [0, 0]]
+
+
+class _TorchTtnn:
+    """The ttnn ops TopPCertificate.body uses, over torch tensors (comparisons give 1.0 / 0.0 in the input dtype)."""
+
+    float32, int32, bfloat16 = torch.float32, torch.int32, torch.bfloat16
+    typecast = staticmethod(lambda t, dtype: t.to(dtype))
+    deallocate = staticmethod(lambda t: None)
+    subtract, multiply, add, divide = (staticmethod(f) for f in (torch.sub, torch.mul, torch.add, torch.div))
+    maximum, abs = staticmethod(torch.maximum), staticmethod(torch.abs)
+    exp = staticmethod(lambda t, fast_and_approximate_mode=False: torch.exp(t))
+    sum = staticmethod(lambda t, dim, keepdim, compute_kernel_config=None: t.sum(dim=dim, keepdim=keepdim))
+    max = staticmethod(lambda t, dim, keepdim: t.amax(dim=dim, keepdim=keepdim))
+    min = staticmethod(lambda t, dim, keepdim: t.amin(dim=dim, keepdim=keepdim))
+    rsub = staticmethod(lambda t, v: v - t)
+    le = staticmethod(lambda a, b: (a <= b).to(a.dtype))
+    lt = staticmethod(lambda a, b: (a < b).to(a.dtype))
+    gt = staticmethod(lambda a, b: (a > b).to(a.dtype))
+    eq = staticmethod(lambda a, b: (a == b).to(a.dtype))
+    copy = staticmethod(lambda src, dst: dst.copy_(src))
+
+    @staticmethod
+    def slice(t, start, end):
+        return t[tuple(slice(int(a), int(b)) for a, b in zip(start, end))].clone()
+
+    @staticmethod
+    def topk(t, k, dim=-1, largest=True, sorted=True, stable=True):
+        v, i = torch.sort(t, dim=dim, descending=True, stable=True)
+        return v[..., :k].clone(), i[..., :k].clone()
+
+    @staticmethod
+    def cumsum(t, dim, reverse_order=False):
+        return t.flip(dim).cumsum(dim).flip(dim) if reverse_order else t.cumsum(dim)
+
+    @staticmethod
+    def where(c, a, b):
+        a = torch.as_tensor(a, dtype=torch.float32)
+        b = torch.as_tensor(b, dtype=torch.float32)
+        return torch.where(c != 0, a, b)
+
+
+def test_the_certificate_body_cuts_at_the_last_kept_value_and_passes_other_rows(monkeypatch):
+    """TopPCertificate.body in torch over one shard. Row 0 is a certificate row (top_p 0.3) whose three largest logits
+    tie far above zero (an extreme repetition penalty below 1) and whose other candidates are masked: the nucleus is
+    the first of the tie, so one candidate reaches the sampler. Lifting a dropped candidate by adding a constant leaves
+    a masked one below the kept value and cuts there instead, keeping the whole tie. Row 1, not a certificate row,
+    reaches the sampler as its candidates are."""
+    from models.demos.blackhole.qwen36.tt import spec_top_p
+    from models.demos.blackhole.qwen36.tt.spec_mask import MASK_NEG
+    from models.demos.blackhole.qwen36.tt.spec_sample import PAD_LOGIT, SAMPLER_ROWS
+
+    R, V, K = SAMPLER_ROWS, 64, SAMPLER_TOP_K
+    x = torch.zeros(1, 1, R, V)
+    x[0, 0, 0] = MASK_NEG
+    x[0, 0, 0, [3, 5, 9]] = 1e32
+    x[0, 0, 1] = torch.randn(V, generator=torch.Generator().manual_seed(3)) * 4
+    logits = x.to(torch.bfloat16)
+    seen = {}
+
+    def candidates(t):
+        v, i = torch.sort(t, dim=-1, descending=True, stable=True)
+        return v[..., :K].clone(), i[..., :K].clone()
+
+    def draw(masked, gidx):
+        seen["masked"], seen["gidx"] = masked, gidx
+        return "draws"
+
+    monkeypatch.setattr(spec_top_p, "ttnn", _TorchTtnn)
+    monkeypatch.setattr(
+        spec_top_p,
+        "vocab_exp_sum",
+        lambda lg, m, shards, vocab, compute, scale: torch.exp((lg.float() - m) * scale).sum(-1, keepdim=True),
+    )
+    cert = object.__new__(spec_top_p.TopPCertificate)
+    cert.sampler = SimpleNamespace(candidates=candidates, draw=draw)
+    cert.rows, cert.vocab, cert.shards, cert.compute = R, V, 1, None
+    col = torch.ones(1, 1, R, K)
+    col[..., 0] = 0.0
+    cert.notfirst = col
+    cert.flag = torch.zeros(1, 1, R, 1)
+    cert.flag[0, 0, 0] = 1.0
+    cert.top_p = torch.ones(1, 1, R, 1)
+    cert.top_p[0, 0, 0] = 0.3
+    cert.inv_t, cert.q = torch.ones(1, 1, R, 1), torch.ones(1, 1, R, 1)
+    cert.floor = torch.full((1, 1, R, 1), -spec_top_p._BIG)
+    cert.ceiling = torch.full((1, 1, R, 1), spec_top_p._BIG)
+    cert.pad = torch.full((1, 1, R, K), PAD_LOGIT)
+    cert.iota = torch.arange(K, dtype=torch.float32).expand(1, 1, R, K).contiguous()
+    assert cert.body(logits) == "draws"
+    masked = seen["masked"].float()
+    pad = torch.tensor(PAD_LOGIT, dtype=torch.bfloat16).float()
+    assert (masked[0, 0, 0] > pad).nonzero().reshape(-1).tolist() == [0], "the nucleus is the tie's first id"
+    assert seen["gidx"][0, 0, 0, 0].item() == 3
+    want = candidates(logits)[0][0, 0, 1].float()
+    assert torch.equal(masked[0, 0, 1], want), "a row that is not a certificate row passes unchanged"
+
+
+def test_a_column_past_a_rows_valid_drafts_is_not_drawn_again(engine):
+    """A failing certificate user with one valid draft: only its columns 0 and 1 are redone; result() discards the
+    others."""
+    eng, log, full = engine
+    T, V = eng.T, full.shape[1]
+    params = SimpleNamespace(temperature=[0.9, 1.0], top_k=[V, V], top_p=[0.9, 0.8], seed=[11, None])
+    res = eng.decode_forward(
+        torch.tensor([[1, 2, 3, 4], [5, 6, -1, -1]], dtype=torch.int32),
+        torch.tensor([[10 + j for j in range(T)], [20 + j for j in range(T)]]),
+        num_valid_drafts=torch.tensor([3, 1], dtype=torch.int32),
+        accepted_counts=torch.ones(2, dtype=torch.int32),
+        page_table=torch.ones(2, 128, dtype=torch.int32),
+        spec_mode="argmax_ids",
+        mamba_state="S",
+        sampling=params,
+        logprobs=False,
+    )
+    ids = res.argmax_ids.result()
+    assert res.argmax_ids.redone.tolist() == [False] * T + [True, True, False, False]
+    assert ids[1, 2:].tolist() == [-1, -1]
+
+
+def _contract(monkeypatch, pending, K):
+    from models.demos.blackhole.qwen36.tt.qwen36_vllm import Qwen36MTPContractForCausalLM
+
+    model = object.__new__(Qwen36MTPContractForCausalLM)
+    model._SPEC_K = K
+    calls = []
+
+    def decode_forward(*args, **kw):
+        calls.append(kw)
+        return spec_engine.VerifyResult(kw["spec_mode"], pending, None)
+
+    monkeypatch.setattr(model, "_ensure_ready", lambda: SimpleNamespace(decode_forward=decode_forward), raising=False)
+    monkeypatch.setattr(model, "_table", lambda pt: pt, raising=False)
+    return model, calls
+
+
+def _unread(B, K, num_valid):
+    lanes = torch.zeros(1, 1, 1, 32, dtype=torch.int64)
+    lanes[0, 0, 0, : B * (K + 1)] = torch.arange(B * (K + 1))
+    return spec_engine.PendingVerify(
+        B, K, num_valid, [True] * B, None, 1, set(), reads=SimpleNamespace(result=lambda: [lanes])
+    )
+
+
+def test_a_verify_read_now_returns_host_ids_when_the_engine_returns_it_unread(monkeypatch):
+    """A step with certificate rows comes back from the engine unread (PendingVerify) even without logprobs: a caller
+    that asked for host ids (read_from_device, the default) gets them, as does an ordinary decode step."""
+    B, K = 2, 3
+    model, calls = _contract(monkeypatch, _unread(B, K, [3, 1]), K)
+    out = model.decode_forward(
+        tokens=torch.zeros(B, K + 1, dtype=torch.int32),
+        start_pos=torch.zeros(B, K + 1, dtype=torch.int32),
+        page_table=torch.zeros(B, 1, dtype=torch.int32),
+        mamba_state=SimpleNamespace(),
+        spec_mode="argmax_ids",
+        num_valid_drafts=torch.tensor([3, 1], dtype=torch.int32),
+        accepted_counts=torch.ones(B, dtype=torch.int32),
+        sampling_params=SimpleNamespace(),
+    )
+    assert isinstance(out.argmax_ids, torch.Tensor) and out.argmax_ids.tolist() == [[0, 1, 2, 3], [4, 5, -1, -1]]
+    model, calls = _contract(monkeypatch, _unread(B, K, [0, 0]), K)
+    tokens = model.decode_forward(
+        tokens=torch.zeros(B, 1, dtype=torch.int32),
+        start_pos=torch.zeros(B, 1, dtype=torch.int32),
+        page_table=torch.zeros(B, 1, dtype=torch.int32),
+        mamba_state=SimpleNamespace(),
+        sampling_params=SimpleNamespace(),
+    )
+    assert calls[-1]["spec_mode"] == "argmax_ids" and tokens.tolist() == [[0], [4]]

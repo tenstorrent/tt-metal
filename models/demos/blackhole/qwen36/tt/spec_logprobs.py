@@ -298,7 +298,7 @@ def payload_from_reads(reads, chosen, live, B, T, full_logits=None, exact=None):
     live_rows = torch.as_tensor(live, dtype=torch.bool).reshape(B, 1).expand(B, T).reshape(-1)
     exact = torch.zeros(rows, dtype=torch.bool) if exact is None else torch.as_tensor(exact).reshape(-1)[:rows]
     out = spec_logprobs_payload(vals, ids, sums, counts, chosen, live_rows & ~exact)
-    for r in exact.nonzero().reshape(-1).tolist():
+    for r in (live_rows & exact).nonzero().reshape(-1).tolist():
         for t, value in zip(out, exact_logprobs(full_logits[r], chosen[r])):
             t[r] = value
     return tuple(t.reshape(B, T, *t.shape[1:]) for t in out)

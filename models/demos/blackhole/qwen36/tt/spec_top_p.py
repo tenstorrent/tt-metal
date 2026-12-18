@@ -40,11 +40,14 @@ import ttnn
 from models.demos.blackhole.qwen36.tt.spec_logprobs import vocab_exp_sum
 from models.demos.blackhole.qwen36.tt.spec_sample import PAD_LOGIT, SAMPLER_ROWS, SAMPLER_TOP_K, row_sampling
 
-# A certificate row fails when q - top_p < CERT_EPS, or when a cut decision lies within CERT_EPS of 1 - top_p / q: the
-# float32 error of Z, Zc and q is about 1e-6, so a row near the margin or the cut is redone rather than drawn from a
-# nucleus that may be cut one token short or long.
-CERT_EPS = 1e-5
+# A certificate row fails when q - top_p < CERT_EPS, or when a cut decision lies within CERT_EPS of 1 - top_p / q: a
+# relative error of Z shifts 1 - top_p / q by about as much, and vocab_exp_sum's logprobs differ from float64 by up to
+# about 2e-5 on device, so a row near the margin or the cut is redone rather than drawn from a nucleus that may be cut
+# one token short or long.
+CERT_EPS = 1e-4
 _BIG = 1e30
+# Above every logit the verify can hold (a penalized one included), exact in float32.
+_CEIL = 2.0**127
 
 
 def is_certificate_row(temperature, top_k, top_p, vocab):
@@ -155,7 +158,7 @@ def failed_rows(q, cert, T):
     q = torch.as_tensor(q).reshape(-1)[:n].to(torch.float32)
     p = torch.tensor(cert.top_p, dtype=torch.float32).repeat_interleave(T)
     rows = torch.tensor(cert.rows, dtype=torch.bool).repeat_interleave(T)
-    return rows & (q - p < CERT_EPS)
+    return rows & ~(q - p >= CERT_EPS)  # a non-finite q fails
 
 
 def redo_draws(ids, logits, fail, cert, seeds, T):
@@ -290,10 +293,8 @@ class TopPCertificate:
         ttnn.copy(q_out, self.q)
         for t in (e, zc, q, share, cum, ratio, omp, below, gap, dist, close, near, ambiguous, clear, q_out):
             ttnn.deallocate(t)
-        # The last value kept: dropped candidates are lifted out of the minimum, kept ones add exactly 0.
-        lifted = ttnn.multiply(drop, _BIG)
-        raised = ttnn.add(top, lifted)
-        ttnn.deallocate(lifted)
+        # The last value kept: dropped candidates are replaced by a value above every logit, out of the minimum.
+        raised = ttnn.where(drop, _CEIL, top)
         cut = ttnn.min(raised, dim=-1, keepdim=True)
         ttnn.deallocate(raised)
         # The kept prefix may end inside a group of equal values: of that group only the candidates up to the last
@@ -327,11 +328,12 @@ class TopPCertificate:
         # A certificate row reaches the sampler shifted by its maximum and scaled by 1 / T in float32, and draws at
         # temperature 1: ttnn.sampling scales its candidates by 1 / T in bfloat16, which at logits near 30 moves a
         # token's probability by up to about 10%. Near 0 bfloat16 keeps it within about 1%.
+        # Every other row reaches the sampler as the sampler trace gives it.
         shifted = ttnn.subtract(x, m)
         scaled = ttnn.multiply(shifted, self.inv_t)
-        drawn = ttnn.where(self.flag, scaled, x)
-        kept = ttnn.where(inside, drawn, self.pad)
-        for t in (x, m, thr, last_pos, above, equal, early, tie, inside, shifted, scaled, drawn):
+        nucleus = ttnn.where(inside, scaled, self.pad)
+        kept = ttnn.where(self.flag, nucleus, x)
+        for t in (x, m, thr, last_pos, above, equal, early, tie, inside, shifted, scaled, nucleus):
             ttnn.deallocate(t)
         masked = ttnn.typecast(kept, ttnn.bfloat16)
         ttnn.deallocate(kept)

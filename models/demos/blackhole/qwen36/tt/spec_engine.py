@@ -194,7 +194,9 @@ class PendingVerify:
                     k = 2
                 full = None
                 if self.cert is not None:
-                    live = self.active.reshape(B, 1).expand(B, T).reshape(-1)
+                    # A column past a row's valid drafts is discarded (result), so it is never redone.
+                    valid = torch.arange(T).reshape(1, T) <= torch.as_tensor(self.num_valid).reshape(B, 1)
+                    live = (self.active.reshape(B, 1) & valid).reshape(-1)
                     self.redone = failed_rows(host[k], self.cert, T) & live
                     k += 1
                     if bool(self.redone.any()):
