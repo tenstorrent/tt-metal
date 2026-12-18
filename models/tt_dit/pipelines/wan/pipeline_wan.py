@@ -18,7 +18,7 @@ from loguru import logger
 
 import ttnn
 from models.tt_dit.models.transformers.wan2_2.transformer_wan import WanCheckpoint, WanTransformer3DModel
-from models.tt_dit.models.vae.vae_wan2_1 import WanVAEDecoderAdapter
+from models.tt_dit.models.vae.vae_wan2_1 import WanVAEDecoderAdapter, set_runtime_shape
 from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VaeHWParallelConfig
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.events import DenoiseStep, PipelineEventCallback, SectionEnd, SectionStart, null_callback
@@ -513,6 +513,10 @@ class WanPipeline(PipelineAPIMixin):
             )
             self._vaes[width, height] = vaes_by_blockings.setdefault(conv3d_configs(vae.decoder), vae)
         logger.info(f"{len(vaes_by_blockings)} VAE decoder(s) for {len(self._resolutions)} resolution(s)")
+        if self._max_tokens is not None:
+            # One program per op for all sizes and frame counts (see set_runtime_shape).
+            for vae in vaes_by_blockings.values():
+                set_runtime_shape(vae.decoder, True)
         self._vae = self._vaes[self._resolutions[0]]
         vae_decoders = [vae.decoder for vae in vaes_by_blockings.values()]
 
@@ -602,9 +606,14 @@ class WanPipeline(PipelineAPIMixin):
         """Runs the pipeline once at each size, untraced.
 
         That compiles the programs of each size and allocates the persistent buffers of each padded
-        length before the first trace capture.
+        length before the first trace capture. With `max_tokens`, it also runs a short video at the
+        first size, which takes the code path for unconfigured sizes and frame counts. This builds
+        the programs that only that path uses, so the first such request builds none.
         """
-        for width, height in self._resolutions:
+        runs = [(width, height, None) for width, height in self._resolutions]
+        if self._max_tokens is not None:
+            runs.append((*self._resolutions[0], 1 + _VAE_SCALE_FACTOR_TEMPORAL))
+        for width, height, num_frames in runs:
             logger.info(f"Pipeline allocation run at {width}x{height}...")
             self(
                 prompts=["warmup"],
@@ -613,6 +622,7 @@ class WanPipeline(PipelineAPIMixin):
                 guidance_scale_2=2 if self._cfg_enabled else 1,
                 width=width,
                 height=height,
+                **({} if num_frames is None else {"num_frames": num_frames}),
                 **self._warmup_kwargs(width, height),
             )
 
@@ -1227,9 +1237,19 @@ class WanPipeline(PipelineAPIMixin):
         self._current_timestep = None
 
         sp_axis = ts.model.parallel_config.sequence_parallel.mesh_axis
-        permuted_latent_tt = ts.model.ccl_manager.all_gather_persistent_buffer(
-            permuted_latent_tt, dim=2, mesh_axis=sp_axis
-        )
+        if self._max_tokens is None:
+            permuted_latent_tt = ts.model.ccl_manager.all_gather_persistent_buffer(
+                permuted_latent_tt, dim=2, mesh_axis=sp_axis
+            )
+        else:
+            # No persistent buffer, which would be kept per sequence length.
+            permuted_latent_tt = ts.model.ccl_manager.all_gather(
+                permuted_latent_tt,
+                dim=2,
+                mesh_axis=sp_axis,
+                use_hyperparams=True,
+                hyperparam_rows=self._row_capacity(),
+            )
         permuted_latent = tensor.local_device_to_torch(permuted_latent_tt)
 
         # Postprocess spatial output
