@@ -54,6 +54,28 @@ sliding SDPA 94, binary eltwise 80, RMSNorm 62, full SDPA 49, RoPE 30, typecasts
 Synced part-by-part pass at 4096 (eager, a device sync after every op): matmuls 0.545 s (util 0.54), norms/eltwise
 0.397, SDPA 0.179, KV write 0.017, LM head 0.009.
 
+### 3. Served speed (vLLM 0.32 + vllm-tt-plugin, scripts/served_bench.py; commit 83f6a47edd0, bf16 KV)
+Fresh random token prompts (no prefix-cache hits), ignore_eos, greedy on the device sampler (host-sampled share 0%).
+Per-user tok/s = 1000 / mean ms per token after the first; "steady" = the window in which every request decodes.
+
+| case | TTFT (s) | tok/s per user | tok/s total (steady) |
+|---|---|---|---|
+| 128 in / 128 out, 1 user, warm (3 runs) | 0.080 | 33.5 (29.9 ms/token) | 33.8 |
+| 4096 in / 256 out, 1 user | 1.11 | 31.1 | 31.3 |
+| 32768 in / 256 out, 1 user | 11.76 | 30.0 | 30.1 |
+| 4096 in / 512 out, 16 users (arriving together) | 9.37 mean (prefill queue) | 19.2 steady (14.8 incl. waits behind others' prefill) | 306 steady |
+
+128/128 floors: TTFT floor = 128-token prefill floor (weights 24.7 ms) + one decode step (24.8 ms) = 49.5 ms ->
+share 0.62; decode floor 24.8 ms at that context (40.4 tok/s) -> share 0.83.
+Tier (tt-inference-server convention): ceiling step = 11.9 G params × 2 B / 560 GB/s = 42.5 ms -> decode ceiling
+23.5 tok/s, TTFT ceiling 85 ms. Measured 33.5 tok/s = 1.43× the ceiling (COMPLETE needs ≥ 0.5×), TTFT 80 ms =
+0.94× its ceiling (COMPLETE needs ≤ 2×): **COMPLETE** (top tier; no bar missed).
+
+Served-path defects found and fixed on the way: page tables were rebuilt and checked at full 8192-column width every
+step (b1 loop 33.7 -> 29.7 ms, 16c5cafde0e); the plugin clamped sliding-window tables to the pool size, which cut
+positions past pool×32 at max_model_len 262144 with the bf16 cache (vllm-tt-plugin 284d5dc). A request with
+min_tokens forces host sampling (vLLM logits processor): 44 ms/token instead of 30 — harness setting, not used by the evals.
+
 ### 4. Accuracy against fp32 (device decode, teacher-forced; scoreable positions only)
 | test | KL mean | KL p95 | top-1 | bound (mean / p95 / top-1) |
 |---|---|---|---|---|
