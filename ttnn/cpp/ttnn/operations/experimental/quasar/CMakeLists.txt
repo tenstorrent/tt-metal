@@ -36,7 +36,6 @@ target_sources(
         FILES
             ${kernels}
             # Headers that kernels include at JIT time but that sit outside */device/kernels*/ or are .h files.
-            deepseek_prefill/chip_position/kernels/chip_position.hpp
             deepseek_prefill/pack_scaled_fp8_kv_cache/shared_with_host/packed_kv_layout.hpp
             deepseek_prefill/unified_routed_expert_ffn/device/kernels/compute/fast_silu_glu_sfpu.h
     PRIVATE
