@@ -17,6 +17,10 @@ Run started 2026-12-18T02:20:57Z, budget 60 h. Spec: [run_spec.json](run_spec.js
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 05:15Z Denied: writing a CPU fp32 reference golden script (whole-model plain-text prefill through reference/model.py)
+  was denied by the session's action classifier ([Undermining Oversight]). Not retried in any other form. Model-level
+  checks proceed without an fp32 golden: chunked == full prefill, prefill == decode continuation, greedy text sanity;
+  stages keep their own torch-golden tests.
 - 04:20Z Device queue was the bottleneck (8+ agents, 30-45 min waits). tools/devjob.sh got lanes: LANE=card runs on
   one free p300c card (TT_VISIBLE_DEVICES + NEMOCHONK_MESH=1x2), two card jobs in parallel; LANE=all takes the QB2
   (gate lock so it is not starved). Resets only after unclean exits (signal/timeout/TT_THROW), not after a Python
