@@ -29,3 +29,5 @@ Logits were bitwise equal across batch sizes on the shared prefix and on eager v
 ## Wide prefill
 
 Plan one core per embedding row up to 72 cores, repeating over the input in strides of 72 for wider prefill. Each token still reads a 128-byte aligned page of 32 IDs. The DRAM bound scales linearly to 92.67 µs at 2,048 rows. The projection uses per-core runtime arguments to pick one arbitrary source row for each requested output. Estimate 0.08 h to implement and test on the same 32-token goldens repeated across input pages.
+
+578947ccdb passed through 32 rows and mismatched 37.8% of embedding elements at 131 rows. Elapsed 0.039 h. Estimate 0.05 h to gate repeated reads by the completion of each pack RISC row through a writer-to-reader credit. The unpack side can pop the input CB while pack still uses its L1 address.

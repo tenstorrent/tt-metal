@@ -129,6 +129,7 @@ class Tail:
                 _row_buffer(cores, 0, ttnn.bfloat16, 4608),
                 _row_buffer(cores, 1, ttnn.float32, 9216),
                 _row_buffer(cores, 2, ttnn.uint32, 128),
+                _row_buffer(cores, 3, ttnn.uint32, 128),
                 _row_buffer(cores, 16, ttnn.float32, 9216),
             ],
             semaphores=[],

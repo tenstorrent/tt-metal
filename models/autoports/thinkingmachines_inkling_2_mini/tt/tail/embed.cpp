@@ -37,6 +37,7 @@ void kernel_main() {
         weight.pop_front(1);
 #else
         const Noc noc;
+        DataflowBuffer consumed(3);
         constexpr auto args = TensorAccessorArgs<0>();
         const auto tensor = TensorAccessor(args, get_arg_val<uint32_t>(2));
 #ifdef COMPILE_FOR_BRISC
@@ -44,6 +45,12 @@ void kernel_main() {
         noc.async_write(output, tensor, 9216, {}, {.page_id = row});
         noc.async_write_barrier();
         output.pop_front(1);
+        // The pack RISC reads the input directly in L1. The unpack RISC can
+        // pop the input CBs before pack finishes reading the current row.
+        if (row + 72 < rows) {
+            consumed.reserve_back(1);
+            consumed.push_back(1);
+        }
 #else
         constexpr auto table_args = TensorAccessorArgs<args.next_compile_time_args_offset()>();
         constexpr auto gamma_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
@@ -53,6 +60,10 @@ void kernel_main() {
         noc.async_read(tensor, ids, 128, {.page_id = 0, .offset_bytes = (row / 32) * 128}, {});
         noc.async_read_barrier();
         const uint32_t id = reinterpret_cast<volatile const uint32_t*>(ids.get_write_ptr())[row % 32];
+        if (row != start) {
+            consumed.wait_front(1);
+            consumed.pop_front(1);
+        }
         gamma.reserve_back(1);
         weight.reserve_back(1);
         noc.async_read(scale, gamma, 9216, {.page_id = 0}, {});
