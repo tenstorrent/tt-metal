@@ -159,12 +159,14 @@ def exercise(mesh, h, tables, load, method):
         )
         y = collect(project(outputs[i], weights[i]))
         assert torch.equal(y, collect(project(outputs[i], weights[i])))
-        got = y.float().flatten()
-        want = load(f"y{i}").float().flatten()
+        got = y.double().flatten()
+        want = load(f"y{i}").double().flatten()
         rel = float(torch.linalg.vector_norm(got - want) / torch.linalg.vector_norm(want))
-        pcc = float(torch.nn.functional.cosine_similarity(got - got.mean(), want - want.mean(), dim=0))
+        got.sub_(got.mean())
+        want.sub_(want.mean())
+        pcc = float(torch.dot(got, want) / (torch.dot(got, got) * torch.dot(want, want)).sqrt())
         emit("projection", layer=i, pcc=pcc, relative_l2=rel, sha256=digest(y))
-        assert pcc >= 0.999 and rel <= 0.02
+        assert 0.999 <= pcc <= 1.0 + 1e-12 and rel <= 0.02
         measure(f"wkv{i}", lambda: project(outputs[i], weights[i]))
 
     def combined():
