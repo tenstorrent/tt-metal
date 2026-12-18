@@ -70,6 +70,8 @@ def flags(args):
         result.extend(["--coalesce-ms", str(args.coalesce_ms)])
     if getattr(args, "interleave", None) is not None:
         result.extend(["--interleave", *map(str, args.interleave)])
+    if getattr(args, "million_scan", None) is not None:
+        result.extend(["--million-scan", args.million_scan])
     if getattr(args, "device_prefill", None) is not None:
         result.append("--device-prefill" if args.device_prefill else "--no-device-prefill")
     if getattr(args, "device_seeded_companions", None) is not None:
@@ -310,6 +312,7 @@ def run(base, args, stats, ids):
                 "overlap_decode",
                 "dual",
                 "bf16_million",
+                "million_scan",
                 "shadow_v",
             ):
                 if getattr(args, key, None) is not None:

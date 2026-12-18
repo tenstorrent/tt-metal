@@ -5,6 +5,7 @@ import os
 
 import torch
 
+from . import million_scan
 from .dispatch import prompt_buckets
 from .gdp.connection import Exchange
 from .gdp.mixer import ProjectionPair, allocate
@@ -145,7 +146,7 @@ class Prefill:
                         # shard of the BF16 million-token scan. Only the
                         # 512-row, six-shard shape binds the extra workers.
                         if model.bf16_million:
-                            pair.stage.striped_tail = True
+                            million_scan.configure(pair.stage, os.environ.get("NEMO_MILLION_SCAN", "striped"))
                 op, _, _ = pair.bind_wide(
                     self.exchange, src, dst, rows, metadata=self.metadata, cache=cache[i], table=self.table
                 )

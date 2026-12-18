@@ -1,4 +1,4 @@
-Current item: Qualify the paired multicast ring with BF16 KV and live prompt traces | Started 2026-12-18T20:43:21Z | Next: Select B1 and B16 decode schedules from controlled replays | B1 32768 decode DRAM utilization: 69.301% forward, 69.054% sampled (1797626213, protected W1, overlap)
+Current item: Integrate the winning single-row schedule and compare B16 dispatches | Started 2026-12-18T20:45:43Z | Next: Measure BF16 long decode and full prompt transport | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1092,3 +1092,17 @@ Estimate 0.14 h to support using native BF16 cache data for replay. Existing 179
 20:42 UTC. 1797626298 3cf5fdb78f eight simultaneous sessions over the first five xarray turns vs 40 cold replays. Each warm prompt restored 0/1312/2208/7744/11776 tokens by turn. All 184320 cached rows hit, 161684 new rows, 75 snapshots saved, zero skipped. All completions matched the cold requests. No sampling fallback in 126 concurrent and 780 cold decode steps. Static projection implementation 0.013 h, testing paired controls and both single and joint changes.
 
 20:43 UTC. 1797626496 bfd829ed1a compact KV replay, P811008 × 512 × all eight DSA layers. Exact rank-local indices and all output heads vs direct full selection. Relative to 1797622523 host 24.228→21.898, index 17.697→15.242, shared stream 12.353→9.731 µs/query. Paired multicast saves 2.33 µs per layer or 19.55 s if that rate held throughout a 1M prompt. At a linearly growing context this estimates 12.65 s. Estimate 0.14 h for BF16 replay and stage configuration plus 0.04 h device. Compare with the same capture expanded as in 1797622852, pilot bins and pairs of three, with and without tail handoff. Keep 512-row windows. Native captures and full-profile timings are required to choose it.
+
+20:45 UTC. BF16 ring and cutoff schedule selection through both launchers, 0.035 h. All 210 CPU tests and 7 image tests passed, dry-run flags retained handoff on million. Schedule the native 4096-row wrap and prefix check in addition to the replay. 1797626554 bfd829ed1a PACK activation control / reload / retain, L5 9662.08/9659.82/9656.67 and L27 9693.50/9700.21/9683.61 µs, exact. Under 0.11% even for the fastest. Leave off.
+
+1797626619 5f85f75c06 seeded B1 with split operands and overlap. All four alternative schedules exactly matched 44800 route IDs, four final vocabulary tensors and four token pairs each.
+
+| Schedule | C4096 sampled ms | C32768 sampled ms |
+|---|---:|---:|
+| Control | 6.5561 | 6.7723 |
+| W2 stripe | 6.4695 | 6.6973 |
+| Both stripes | 6.4519 | 6.6729 |
+| DSA VC11 | 6.5083 | 6.7006 |
+| Both and VC11 | 6.4117 | 6.6118 |
+
+Combined, C32768 saves 160.5 µs (170.9 µs additive). Forward 6.3829/6.5806 ms, step floors 4.4173/4.5320 ms. Estimate 0.08 h to expose the faster single-row schedule in the adapter and measurements, preserve independent selection of the 1M key scan. Run HTTP comparison before choosing it for release.

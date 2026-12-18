@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from ..tt import dispatch
+from ..tt import dispatch, million_scan
 from ..tt.cache_size import CacheSize, prefix_features
 from ..tt.dispatch import resolve_service, ring_option, service_options, shared_environment, worker_l1_size
 from ..tt.page_order import check_order
@@ -51,6 +51,11 @@ def interleave_options(parser):
     )
     parser.add_argument(
         "--pack-head", action=argparse.BooleanOptionalAction, help="Project packed last-token states together"
+    )
+    parser.add_argument(
+        "--million-scan",
+        choices=million_scan.MODES,
+        help="Transport and cutoff schedule for BF16 million-token attention",
     )
     parser.add_argument(
         "--bf16-million",
@@ -174,6 +179,8 @@ def options(argv=None):
         parser.error("--batch-unpack requires --dual")
     if (args.pack_head or args.pack_dsa) and not args.pack_prefill:
         parser.error("--pack-head and --pack-dsa require short prompt packing")
+    if args.million_scan and not args.bf16_million:
+        parser.error("--million-scan requires --bf16-million")
     if args.bf16_million and not args.dual:
         parser.error("--bf16-million requires --dual")
     if args.pack_gdp and not args.pack_prefill:
@@ -249,6 +256,7 @@ def weight_environment(args):
         NEMO_BATCH_UNPACK=str(int(bool(args.batch_unpack))),
         NEMO_OVERLAP_DECODE=str(int(bool(args.overlap_decode))),
         NEMO_BF16_MILLION=str(int(bool(args.bf16_million))),
+        NEMO_MILLION_SCAN=getattr(args, "million_scan", None) or "striped",
     )
 
 

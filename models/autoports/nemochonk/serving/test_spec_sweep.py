@@ -146,6 +146,7 @@ class SpecSweep(unittest.TestCase):
             env, _ = launch.command(options, tmp)
             self.assertEqual((env["NEMO_DUAL"], env["NEMO_BF16_MILLION"]), ("1", "1"))
         for bad in (
+            ["--million-scan", "ring"],
             ["--bf16-million"],
             ["--dual", "--bf16-million"],
             ["--dual", "--standin"],

@@ -33,6 +33,38 @@ class Offline(unittest.TestCase):
         self.assertEqual(env["NEMO_KV_TOKENS"], "1048576")
         self.assertEqual(env["NEMO_PREFILL_CHUNK"], "4096")
 
+    def test_long_scan_and_launch(self):
+        from types import SimpleNamespace
+
+        from ..tt import million_scan
+
+        for mode in million_scan.MODES:
+            args = ["--users", "1", "--context", "1048576", "--bf16-million", "--dual", "--million-scan", mode]
+            opt, _ = offline.resolve(["prompt", *args, "--", "data"])
+            self.assertEqual(launch.weight_environment(opt)["NEMO_MILLION_SCAN"], mode)
+            with self.subTest(mode=mode):
+                stage = SimpleNamespace(
+                    long_shards=6,
+                    early_stream=True,
+                    multicast_after=32768,
+                    pilot_carry=True,
+                    pilot_tail=81920,
+                    sample_threshold=4,
+                    detach_at=3456,
+                )
+                million_scan.configure(stage, mode)
+                self.assertTrue(stage.striped_tail)
+                self.assertEqual(getattr(stage, "pilot_bins", False), mode != "striped")
+                self.assertEqual(getattr(stage, "balance_tail", False), mode == "balanced")
+                ring = mode in ("ring", "handoff")
+                self.assertEqual(getattr(stage, "ring_pairs", 0), 3 if ring else 0)
+                self.assertEqual(stage.detach_at, 0 if ring else 3456)
+                self.assertEqual(getattr(stage, "handoff_tail", False), mode == "handoff")
+                self.assertEqual(getattr(stage, "shared_tiles", False), ring)
+                self.assertEqual(getattr(stage, "key_masks", False), ring)
+                self.assertEqual(getattr(stage, "local_pilot", False), ring)
+                self.assertEqual(getattr(stage, "aligned_loaders", False), ring)
+
     def test_cold(self):
         for mode, entry in (
             ("prompt", "tt.bench_prompt"),
