@@ -1,4 +1,4 @@
-Current item: platform probe and runner | started 2026-12-18 15:25:23 UTC | next: layer graph and floor model | latest B1 32768 DRAM utilization: unmeasured
+Current item: fused projection stage | started 2026-12-18 15:30:40 UTC | next: residual attention and controllers | latest B1 32768 DRAM utilization: unmeasured
 
 # Inkling 2 Mini on QB2
 
@@ -17,3 +17,41 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 |---|---:|---:|---|
 | Survey | 0.05 | 0.04 | Studied DeepSeek B1 decoder_block's unified RISC roles, CB reuse and in-program fabric and Qwen Flash Next gr_fold's two-phase TP4 line. The checkpoint requires relative bias, sinks, causal conv, residual attention and cross-pass messages. |
 | Platform probe and runner | 0.2 | in progress | Measure the read ceiling with the weight tile size and a traced replay. |
+
+## Platform measurement and layer graph
+
+The first attempt (6dcd52de3bb) hit a TT_FATAL before launching the probe because generic_op needs an output. After reset and cooldown, 0fb2cfafbb3 returned a 32-byte sample per reader. Per-chip traced reads of 61–67 MB reached 408.50 GB/s at 110 readers × 8 outstanding 2 KiB pages, 399.06 at 72 × 4, 399.53 at 32 × 4. Writer RISC at 110 × 4 gave 246.26. AICLK read 1350 MHz on all chips under load. Probe and runner took 0.076 h including recovery. These are synthetic rates.
+
+The single-program decoder design uses 72 workers (9×8), specialized attention helpers and a reserved transport row. Each worker owns 32 hidden channels. Each chip owns six Q heads, two KV heads and 288 intermediate channels of each expert. Keep controllers and router replicated to avoid extra collectives. Start with BF16 weights and HiFi4, FP32 accumulation. Layout before optimization, per chip per visit at B1 and 32K, uses the following dependency order.
+
+| Stage | Ready after | Cores | DRAM floor, µs | Math |
+|---|---|---:|---:|---|
+| Block residual attention, message gates, RMS | visit input, previous pass summary | 72 | 9.22 for four controllers when active, plus norms and queries | four 4608×64 and 64×4608 pairs, three before attention, one before router |
+| Q, K, V, gate, relative, sink, dynamic taps | normalized Q/K/V inputs | 70 | 19.35 local, 19.49 global | 2304×2150 local, 2304×2166 global |
+| Conv, clip, relative bias, attention | projections and paged history | 72 + helpers | KV 2.05 local or 65.54 global | six heads × 2 × 128 MACs per key, six 16×1024 relative |
+| Gated O, TP sum, conv and residual | attention | 72 + transport | 6.91 for O | 768×2304 |
+| Block attention, MLP norm, router | updated residual | 72 | 1.15 router | 2304×128 |
+| Gate/up and SiTU | top 8 IDs | 72 | 41.47 | 8 × 2304×576 |
+| Down and weighted sum, TP sum, conv and residual | activation and route weights | 72 + transport | 20.74 down | 8 × 288×2304 |
+
+The two TP sums and activation-dependent math add to the critical path. Read projection weights while waiting on residuals, then read O while attention runs. Expert weights become available only after selection. Reuse activation buffers by phase. Re-enter physical layers 6–17 twice with the same weights and independent pages. The message inputs come from the previous pass. Each pass restarts from the pre-loop residual.
+
+### Predicted lower bounds
+
+These are planning estimates, not measured model timings. See tt/roofline.py. B16 uses real expert unions from the first 16 positions of the 32-position CPU golden, pending routes from concurrent users. B1 at 32K reads 2.866 GB/chip and needs ≤11.195 ms to reach 50%. The largest contributor is the 2.986 ms spent reading routed weights. Raw storage estimate is 12.84 GiB per chip.
+
+| Context | B1 DRAM ms | B16 DRAM ms |
+|---:|---:|---:|
+| 128 | 5.004 | 17.346 |
+| 4096 | 5.139 | 19.508 |
+| 32768 | 5.597 | 26.848 |
+| 1048576 | 21.850 | 286.894 |
+
+Useful causal matmul work at 110 cores, 1350 MHz, 64 cycles per tile yields 0.00197, 0.06697, 0.61465 and 105.755 seconds at 128, 4096, 32768 and 1048576. The bandwidth bound dominates short prefill. The 1M B16 point exceeds physical memory even with local window recycling. The 1M B1 point requires local recycling and compact conv state.
+
+## Attempts
+
+| Start UTC | Work | Estimated h | Actual h | Expected and observed |
+|---|---|---:|---:|---|
+| 15:27:52 | Graph and roofline | 0.06 | 0.04 | Calculated bounds above. Probe completed concurrently. |
+| 15:30 | Fused projection stage | 0.35 | active | Pack outputs in K-minor tile order. Seven projection groups share a dispatch. Avoid six launches and target 19–25 µs of reads for useful weights. |
