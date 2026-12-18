@@ -243,6 +243,7 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
             fails.append((batch, u, t, "out"))
         if not (abs(gain - 1) <= 1e-3 and abs(gain_y - 1) <= 1e-3):
             fails.append((batch, u, t, f"gain {gain:.5f} wo-gain {gain_y:.5f}"))
+    dec.release()  # its L1 (CCL staging, own landings) would lower every core's L1 top for the next cases
     ttnn.deallocate(cache.kv)
     ttnn.deallocate(cache.idx)
     return fails

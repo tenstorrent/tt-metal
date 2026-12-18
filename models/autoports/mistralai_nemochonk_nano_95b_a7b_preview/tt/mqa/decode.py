@@ -438,9 +438,11 @@ class MQADecode:
 
     def release(self):
         """Free the program's device buffers (L1 staging, trace, debug); the io tensors stay (they may be shared)."""
-        for t in [self.stg, getattr(self.prog, "trace_tensor", None), self.dbg, self.dbgk]:
+        own_lands = list(self.lands.values()) if self.lands else []  # land="self": this instance's landings
+        for t in [self.stg, getattr(self.prog, "trace_tensor", None), self.dbg, self.dbgk] + own_lands:
             if t is not None:
                 ttnn.deallocate(t)
+        self.lands = None
         self.gsem_handles = []
         self.prog = self._desc = None
 
