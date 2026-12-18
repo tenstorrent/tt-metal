@@ -44,8 +44,13 @@ PERF_TEST_MESH_PARAMS = [
         Flux1Pipeline.get_device_params((2, 4), **REQ_EXACT),
         Flux1Pipeline.get_pipeline_config((2, 4), num_links=2),
     ],
-    [(4, 8), Flux1Pipeline.get_device_params((4, 8), **REQ_EXACT), Flux1Pipeline.get_pipeline_config((4, 8))],
-    # Two links on both chip types (the preset has four).
+    # Four links on both chip types (the Wormhole preset; the Blackhole preset has two).
+    [
+        (4, 8),
+        Flux1Pipeline.get_device_params((4, 8), **REQ_EXACT),
+        Flux1Pipeline.get_pipeline_config((4, 8), num_links=4),
+    ],
+    # Two links on both chip types (the Blackhole preset; the Wormhole preset has four).
     [
         (4, 8),
         Flux1Pipeline.get_device_params((4, 8), **REQ_EXACT),

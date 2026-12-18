@@ -40,12 +40,17 @@ from ....utils.test import REQ_EXACT
             Flux1Pipeline.get_device_params((2, 4), **REQ_EXACT),
             Flux1Pipeline.get_pipeline_config((2, 4), num_links=1),
         ],
-        [(4, 8), Flux1Pipeline.get_device_params((4, 8), **REQ_EXACT), Flux1Pipeline.get_pipeline_config((4, 8))],
-        # Sequence parallel on mesh axis 1 and tensor parallel on axis 0, the preset's axes swapped.
+        # Four links on both chip types (the Blackhole preset has two).
         [
             (4, 8),
             Flux1Pipeline.get_device_params((4, 8), **REQ_EXACT),
-            Flux1Pipeline.get_pipeline_config((4, 8), sp=(8, 1), tp=(4, 0)),
+            Flux1Pipeline.get_pipeline_config((4, 8), num_links=4),
+        ],
+        # The preset's axes swapped (sequence parallel on mesh axis 1), four links on both chip types.
+        [
+            (4, 8),
+            Flux1Pipeline.get_device_params((4, 8), **REQ_EXACT),
+            Flux1Pipeline.get_pipeline_config((4, 8), sp=(8, 1), tp=(4, 0), num_links=4),
         ],
     ],
     ids=["1x2sp0tp1", "2x2sp0tp1", "2x4sp0tp1", "4x8sp0tp1", "4x8sp1tp0"],
