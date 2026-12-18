@@ -166,7 +166,7 @@ Tensor to_device(
     ttsl::optional_reference<const MemoryConfig> mem_config,
     std::optional<QueueId> cq_id) {
     auto guard = make_allocation_context_guard("ttnn.to_device");
-    GraphTracker::instance().track_function_start("Tensor::to_device", input_tensor, mesh_device, mem_config);
+    GraphTracker::instance().track_function_start("Tensor::to_device", input_tensor, mesh_device, mem_config, cq_id);
     if (input_tensor.storage_type() == StorageType::DEVICE) {
         TT_ASSERT(input_tensor.device() == mesh_device, "Currently do not support moving between devices");
         GraphTracker::instance().track_function_end(input_tensor);
@@ -258,7 +258,7 @@ Tensor cpu(const Tensor& input_tensor, bool blocking, std::optional<QueueId> cq_
         return input_tensor;
     }
 
-    GraphTracker::instance().track_function_start("Tensor::cpu", input_tensor, blocking);
+    GraphTracker::instance().track_function_start("Tensor::cpu", input_tensor, blocking, cq_id);
 
     auto& cq = ttnn::core::current_mesh_command_queue(*input_tensor.device(), cq_id);
     Tensor output;
