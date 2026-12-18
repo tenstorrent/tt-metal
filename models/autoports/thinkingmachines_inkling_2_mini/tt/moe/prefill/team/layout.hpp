@@ -74,5 +74,53 @@ inline uint32_t local_block(uint32_t token, [[maybe_unused]] uint32_t part, [[ma
 #endif
 }
 
+// A 16-bit field can store the dense partial offset in FP32 elements
+// and the output partition. Each row starts on a 16-element boundary.
+inline uint32_t pack_token(uint32_t token, [[maybe_unused]] uint32_t blocks) {
+#ifdef INK_MOE_PLAN_ADDR
+    const auto part = partition(token / 32, blocks);
+    return local_block(token, part, blocks) * 2048 + token % 32 / 16 * 512 + token % 16 * 16 + part;
+#else
+    return token;
+#endif
+}
+inline uint32_t unpack_token(uint32_t address, [[maybe_unused]] uint32_t blocks) {
+#ifdef INK_MOE_PLAN_ADDR
+    return 32 * global_block(address / 2048, address & 3, blocks) + ((address >> 5) & 16) + ((address >> 4) & 15);
+#else
+    return address;
+#endif
+}
+
+// Rotate each team's nine W13 columns independently. Every column
+// still writes the correct stripe of the original global slot.
+inline uint32_t wave_index(uint32_t i, [[maybe_unused]] uint32_t worker, [[maybe_unused]] uint32_t waves) {
+#ifdef INK_MOE_ROTATE
+    const uint32_t rotated = i + worker % 9 * waves / 9;
+    return rotated < waves ? rotated : rotated - waves;
+#else
+    return i;
+#endif
+}
+
+// Timing slots 16..711 belong to the 116 W13 iterations. Record
+// cumulative PACK ticks after them, including waits on the other RISCs.
+template <uint32_t Stage>
+inline void lap() {
+#if defined(INK_MOE_PHASES) && defined(TRISC_PACK)
+    auto* clock = reinterpret_cast<volatile uint32_t*>(DataflowBuffer(53).get_write_ptr() << 4) + 720;
+    if constexpr (Stage == 0) {
+        for (uint32_t i = 1; i <= 11; ++i) {
+            clock[i] = 0;
+        }
+        clock[0] = get_timestamp_32b();
+    } else {
+        const auto now = get_timestamp_32b();
+        clock[Stage] += now - clock[0];
+        clock[0] = now;
+    }
+#endif
+}
+
 inline uint32_t local_pages(uint32_t blocks, uint32_t part) { return 2 * ((blocks + 2 - part) / 3); }
 }  // namespace ink::moe::prefill::resident

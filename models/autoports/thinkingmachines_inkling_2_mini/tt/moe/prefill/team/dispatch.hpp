@@ -126,10 +126,16 @@ inline void assign(volatile tt_l1_ptr Full* schedule, Words counts, uint32_t blo
     uint32_t positions[3] = {};
 #endif
     uint32_t slot = 0;
+#ifdef INK_MOE_BALANCE
+    uint32_t experts = 0;
+#endif
     // The list for each partition is a subsequence of the full table.
     // The global ordering keeps each pair of W13 stripes resident across
     // all three partitions. Within a partition, W2 is likewise ordered.
     for (uint32_t e = 0; e < 128; ++e) {
+#ifdef INK_MOE_BALANCE
+        const uint32_t first = slot;
+#endif
 #ifdef INK_MOE_SHARE_W2
         uint32_t targets = 0;
 #endif
@@ -150,6 +156,9 @@ inline void assign(volatile tt_l1_ptr Full* schedule, Words counts, uint32_t blo
                 schedule->list[p][sizes[p]++] = slot++;
             }
         }
+#ifdef INK_MOE_BALANCE
+        experts += slot != first;
+#endif
 #ifdef INK_MOE_SHARE_W2
         if (targets) {
             uint32_t owner = e % 3;
@@ -168,6 +177,27 @@ inline void assign(volatile tt_l1_ptr Full* schedule, Words counts, uint32_t blo
         schedule->length[slot++] = 0;
     }
     schedule->waves = slot / teams;
+#ifdef INK_MOE_BALANCE
+    // Count each new 288 KiB W13 stripe like two 144 KiB input blocks.
+    // Bound both ends of each span so the remaining teams can always
+    // fit the suffix, including uniform and highly concentrated routes.
+    const uint32_t total = slot + 2 * experts;
+    uint32_t cost = 0;
+    uint32_t team = 1;
+    uint32_t begin = 0;
+    schedule->pad[0] = 0;
+    for (uint32_t i = 0; i < slot && team < teams; ++i) {
+        cost += 1 + 2 * (i == 0 || schedule->expert[i] != schedule->expert[i - 1]);
+        const uint32_t remaining = slot - (i + 1);
+        const uint32_t groups = teams - team;
+        if (remaining <= groups * max_span &&
+            (cost * teams >= total * team || i + 1 == begin + max_span || remaining == groups)) {
+            begin = i + 1;
+            schedule->pad[team++] = begin;
+        }
+    }
+    schedule->pad[teams] = slot;
+#endif
 }
 
 inline void distribute(
@@ -187,6 +217,7 @@ inline void distribute(
         const uint32_t origin = xy(0);
         auto put = [&](auto& cell, uint32_t value) {
             cell = value;
+#ifndef INK_MOE_COALESCE
             if (worker != 0) {
                 const auto addr = reinterpret_cast<uint32_t>(&cell);
                 noc.async_write(
@@ -196,16 +227,40 @@ inline void distribute(
                     {.addr = addr},
                     {.noc_x = origin & 255, .noc_y = origin >> 8, .addr = addr});
             }
+#endif
         };
         for (uint32_t i = 0; i < 32 && worker * 32 + i < rows; ++i) {
             for (uint32_t j = 0; j < 8; ++j) {
                 const uint32_t e = data[256 + 16 * i + j];
                 const uint32_t pos = data[e];
                 data[e] = pos + 1;
-                put(schedule->token[pos / 16][pos % 16], worker * 32 + i);
+                put(schedule->token[pos / 16][pos % 16], pack_token(worker * 32 + i, blocks));
                 put(schedule->weight[pos / 16][pos % 16], data[256 + 16 * i + j + 8]);
             }
         }
+#ifdef INK_MOE_COALESCE
+        // The prefix scan reserves one contiguous run per owner and
+        // expert. Publish each run from its exact destination offset.
+        if (worker != 0) {
+            auto put_run = [&](auto& cell, uint32_t n) {
+                const auto addr = reinterpret_cast<uint32_t>(&cell);
+                noc.async_write(
+                    UnicastEndpoint{},
+                    UnicastEndpoint{},
+                    sizeof(cell) * n,
+                    {.addr = addr},
+                    {.noc_x = origin & 255, .noc_y = origin >> 8, .addr = addr});
+            };
+            for (uint32_t e = 0; e < 128; ++e) {
+                const uint32_t start = base[e] + counts[worker * 128 + e];
+                const uint32_t n = data[e] - start;
+                if (n) {
+                    put_run(schedule->token[start / 16][start % 16], n);
+                    put_run(schedule->weight[start / 16][start % 16], n);
+                }
+            }
+        }
+#endif
         noc.async_write_barrier();
     }
     grid.barrier(2, [&]() { grid.publish(meta, header + teams * schedule->waves * 32); });

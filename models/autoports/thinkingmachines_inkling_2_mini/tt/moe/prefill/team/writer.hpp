@@ -28,14 +28,20 @@ inline uint32_t write(
     DataflowBuffer compact(54), dense(7), scales(45), source(46), stash(47), activation(56);
     compact.reserve_back(compact_pages);
     const uint32_t addr = reinterpret_cast<uint32_t>(full);
-    const uint32_t waves = full->waves;
+    const uint32_t average = full->waves;
+#ifdef INK_MOE_BALANCE
+    const uint32_t start = full->pad[worker / 9];
+    const uint32_t waves = full->pad[worker / 9 + 1] - start;
+#else
+    const uint32_t waves = average;
     const uint32_t start = worker / 9 * waves;
+#endif
     const uint32_t origin = xy(0);
     auto* plan = reinterpret_cast<volatile tt_l1_ptr Compact*>(compact.get_write_ptr());
     noc.async_read(
         UnicastEndpoint{},
         compact,
-        header + teams * waves * 32,
+        header + teams * average * 32,
         {.noc_x = my_x[0], .noc_y = my_y[0], .addr = addr},
         {});
     noc.async_read(
@@ -45,6 +51,9 @@ inline uint32_t write(
         {.noc_x = origin & 255, .noc_y = origin >> 8, .addr = addr + prefix + start * 64},
         {.offset_bytes = prefix});
     noc.async_read_barrier();
+#ifdef INK_MOE_BALANCE
+    plan->waves = waves;
+#endif
     compact.push_back(compact_pages);
     grid.barrier(3, []() {});
     mark(7);
@@ -53,7 +62,11 @@ inline uint32_t write(
     auto send = [&](uint32_t i) {
         source.wait_front(1);
         mark(20 + 6 * i);
+#ifdef INK_MOE_ROTATE
+        const uint32_t b = start + wave_index(i, worker, waves);
+#else
         const uint32_t b = start + i;
+#endif
         const uint32_t peer = xy((b % teams) * 9 + worker % 9);
         noc.async_write(
             source,
@@ -66,12 +79,16 @@ inline uint32_t write(
         mark(21 + 6 * i);
     };
     for (uint32_t i = 0; i < waves; ++i) {
-        const uint32_t b = start + i;
+        const uint32_t b = start + wave_index(i, worker, waves);
         const uint32_t n = plan->length[b];
         dense.reserve_back(72);
         mark(18 + 6 * i);
 #ifdef INK_MOE_SPLIT_X
+#ifdef INK_MOE_ROTATE
+        const bool split = i && plan->expert[b] == plan->expert[start + wave_index(i - 1, worker, waves)];
+#else
         const bool split = i && plan->expert[b] == plan->expert[b - 1];
+#endif
         if (split) {
             Semaphore<>(3).set(i + 1);
         }
@@ -83,7 +100,7 @@ inline uint32_t write(
         }
         for (uint32_t j = 0; j < n; ++j) {
             const uint32_t index = (j + worker) % n;
-            const uint32_t token = plan->token[b][index];
+            const uint32_t token = unpack_token(plan->token[b][index], blocks);
             const uint32_t peer = xy(token % workers);
             const uint32_t src = cache + token / workers * 9216;
             noc.async_read(
@@ -118,7 +135,7 @@ inline uint32_t write(
         scales.reserve_back(1);
         auto* dst = reinterpret_cast<Words>(scales.get_write_ptr());
         for (uint32_t j = 0; j < 16; ++j) {
-            const uint32_t weight = j < n ? plan->weight[i][j] : 0;
+            const uint32_t weight = j < n ? plan->weight[wave_index(i, worker, waves)][j] : 0;
 #pragma GCC unroll 16
             for (uint32_t k = 0; k < 16; ++k) {
                 dst[16 * j + k] = weight;

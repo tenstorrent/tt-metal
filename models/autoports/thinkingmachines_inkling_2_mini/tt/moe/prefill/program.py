@@ -84,8 +84,8 @@ def program(
         coords, cores, routes = extended_grid(team_mesh)
         experiment += "P"
     else:
-        if {"U", "D", "C"}.intersection(experiment):
-            raise ValueError("U, D and C require T")
+        if set("UDCVGRBI").intersection(experiment):
+            raise ValueError("U, D, C, V, G, R, B and I require T")
         coords, cores = workers(72)
     flags = [("INK_MOE_OUTER", "1")] if scaled else []
     if tuple(weights[0].shape) in ((8, 2304, 32), (16, 2304, 32), (32, 2304, 32)):
@@ -99,11 +99,16 @@ def program(
         "U": "UNICAST",
         "D": "SHARE_W2",
         "C": "CONTIGUOUS",
+        "V": "PLAN_ADDR",
+        "G": "COALESCE",
+        "R": "ROTATE",
+        "B": "BALANCE",
+        "I": "PHASES",
     }
     short_flags = {"F": "COUNT8", "L": "LOOKAHEAD", "Z": "PAD_LAST", "Q": "ROUTE_QUARTERS"}
     quarters = "Q" in experiment
     if resident and set(experiment) - test_flags.keys():
-        raise ValueError("Expected resident XA diagnostics P, M, X, A, T, U, C or D")
+        raise ValueError("Expected resident XA diagnostics P M X A T U C D V G R B I")
     if experiment and not resident:
         if set(experiment) - short_flags.keys():
             raise ValueError("Expected short XA diagnostics F, L, Z or Q")
@@ -169,6 +174,8 @@ def program(
     if pair:
         sem_ids.extend((3, 4))
     times = records is not None and tuple(records.shape) == (blocks + len(coords), 32, 32)
+    if "I" in experiment and not times:
+        raise ValueError("The PACK timing option requires a record tile for each worker")
     if times:
         flags.append(("INK_MOE_TIMES", "1"))
     compute = fp32_compute_config(

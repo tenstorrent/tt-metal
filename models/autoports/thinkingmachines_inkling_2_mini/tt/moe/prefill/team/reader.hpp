@@ -12,15 +12,20 @@ inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBu
     epoch.wait_min(3);
     const auto* plan = reinterpret_cast<volatile tt_l1_ptr Compact*>(DataflowBuffer(54).get_read_ptr());
     const uint32_t waves = plan->waves;
+#ifdef INK_MOE_BALANCE
+    const uint32_t start = plan->pad[worker / 9];
+#else
     const uint32_t start = worker / 9 * waves;
+#endif
     const uint32_t part = worker % 3;
     const uint32_t count = plan->count[part];
     const auto f = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(factors.get_write_ptr());
     for (uint32_t i = 0; i < waves; ++i) {
-        const uint32_t e = plan->expert[start + i];
+        const uint32_t e = plan->expert[start + wave_index(i, worker, waves)];
         f[2 * i] = f[512 + 2 * e];
         f[2 * i + 1] = f[513 + 2 * e];
-        f[factors_flags + i] = (i + 1 == waves || e != plan->expert[start + i + 1]) ? 256u : 0u;
+        f[factors_flags + i] =
+            (i + 1 == waves || e != plan->expert[start + wave_index(i + 1, worker, waves)]) ? 256u : 0u;
     }
     auto expert = [&](uint32_t j) { return plan->expert[plan->list[part][j]]; };
     for (uint32_t g = 0; g < count; g += 4) {
@@ -34,10 +39,10 @@ inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBu
     }
     factors.push_back(1);
     for (uint32_t i = 0; i < waves; ++i) {
-        const uint32_t b = start + i;
+        const uint32_t b = start + wave_index(i, worker, waves);
         const uint32_t e = plan->expert[b];
         mark(16 + 6 * i);
-        if (i == 0 || e != plan->expert[b - 1]) {
+        if (i == 0 || e != plan->expert[start + wave_index(i - 1, worker, waves)]) {
             ink::stream<1, 144, 16>(pair, (e * 9 + worker % 9) * 144);
         }
 #ifdef INK_MOE_SPLIT_X
@@ -52,7 +57,7 @@ inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBu
             const uint32_t n = plan->length[b];
             for (uint32_t j = 0; j < n; ++j) {
                 const uint32_t index = (j + worker + 8) % n;
-                const uint32_t token = plan->token[b][index];
+                const uint32_t token = unpack_token(plan->token[b][index], (rows + 31) / 32);
                 const uint32_t src = cache + token / workers * 9216;
                 const uint32_t xy = get_arg_val<uint32_t>(7 + token % workers);
                 noc.async_read(

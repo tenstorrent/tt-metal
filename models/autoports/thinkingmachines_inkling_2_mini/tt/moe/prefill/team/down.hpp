@@ -6,6 +6,41 @@
 
 namespace ink::moe::prefill::resident {
 #ifdef TRISC_PACK
+#ifdef INK_MOE_PLAN_ADDR
+// Keep the four contiguous face pointers live through the gather/scatter
+// loop. Separating a single stripe bounds register pressure in TRISC2.
+template <bool Restore>
+__attribute__((noinline)) void tile_move(
+    const volatile uint16_t* tokens,
+    uint32_t n,
+    float* __restrict__ tile,
+    float* __restrict__ high,
+    float* __restrict__ low) {
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t dst = tokens[i] & 0xfff0;
+        float* d = tile + i * 16;
+        if constexpr (Restore) {
+            auto a = __riscv_vle32_v_f32m4(high + dst, 16);
+            auto b = __riscv_vle32_v_f32m4(high + dst + 256, 16);
+            auto c = __riscv_vle32_v_f32m4(low + dst, 16);
+            auto e = __riscv_vle32_v_f32m4(low + dst + 256, 16);
+            __riscv_vse32_v_f32m4(d, a, 16);
+            __riscv_vse32_v_f32m4(d + 256, b, 16);
+            __riscv_vse32_v_f32m4(d + 512, c, 16);
+            __riscv_vse32_v_f32m4(d + 768, e, 16);
+        } else {
+            auto a = __riscv_vle32_v_f32m4(d, 16);
+            auto b = __riscv_vle32_v_f32m4(d + 256, 16);
+            auto c = __riscv_vle32_v_f32m4(d + 512, 16);
+            auto e = __riscv_vle32_v_f32m4(d + 768, 16);
+            __riscv_vse32_v_f32m4(high + dst, a, 16);
+            __riscv_vse32_v_f32m4(high + dst + 256, b, 16);
+            __riscv_vse32_v_f32m4(low + dst, c, 16);
+            __riscv_vse32_v_f32m4(low + dst + 256, e, 16);
+        }
+    }
+}
+#endif
 template <bool Restore>
 inline void pair_move(
     const volatile Compact* plan,
@@ -19,6 +54,12 @@ inline void pair_move(
     for (uint32_t j = 0; j < n; ++j) {
         const uint32_t b = plan->list[part][first + j];
         const uint32_t length = plan->length[b];
+#ifdef INK_MOE_PLAN_ADDR
+        (void)blocks;
+        for (uint32_t c = 0; c < 2; ++c) {
+            tile_move<Restore>(plan->token[b], length, tile + (2 * j + c) * 1024, high + c * 1024, low + c * 1024);
+        }
+#else
         for (uint32_t i = 0; i < length; ++i) {
             const uint32_t token = plan->token[b][i];
             const uint32_t dst = local_block(token, part, blocks) * 2048 + (token % 32 / 16) * 512 + (token % 16) * 16;
@@ -35,6 +76,7 @@ inline void pair_move(
                 copy(slot + 768, low + dst + c * 1024 + 256);
             }
         }
+#endif
     }
 }
 #endif
@@ -51,9 +93,11 @@ inline void project_pair(
     auto* high = reinterpret_cast<float*>(result.get_write_ptr() << 4);
     auto* low = reinterpret_cast<float*>(residual.get_write_ptr() << 4);
     auto prepare = [&](uint32_t first, uint32_t n) {
+        lap<4>();
         prior.reserve_back(2 * n);
         pair_move<true>(plan, part, blocks, first, n, reinterpret_cast<float*>(prior.get_write_ptr() << 4), high, low);
         prior.push_back(2 * n);
+        lap<5>();
     };
     bool pending = false;
 #endif
@@ -116,8 +160,10 @@ inline void project_pair(
             // CB49 and CB51 share eight slots. Their producers advance
             // by identical counts. PACK has already retired the prior at
             // the current offset before overwriting it with the partial.
+            lap<6>();
             partial.reserve_back(pages);
             tile_regs_wait();
+            lap<7>();
             pack_reconfig_data_format(49);
             for (uint32_t i = 0; i < pages; ++i) {
                 pack_tile(i, 49);
@@ -127,8 +173,10 @@ inline void project_pair(
             partial.wait_front(pages);
             [[maybe_unused]] const uint32_t ptr = partial.get_tile_address(0);
 #ifdef TRISC_PACK
+            lap<8>();
             pair_move<false>(plan, part, blocks, g + j, n, reinterpret_cast<float*>(ptr), high, low);
 #endif
+            lap<9>();
             partial.pop_front(pages);
             j += n;
         }
@@ -137,6 +185,7 @@ inline void project_pair(
     factors.pop_front(1);
     meta.pop_front(compact_pages);
 #ifdef TRISC_PACK
+    lap<10>();
     const auto words = local_pages(blocks, part) * 1024;
     for (uint32_t i = 0; i < words; i += 16) {
         auto hi = __riscv_vle32_v_f32m4(high + i, 16);
@@ -144,6 +193,7 @@ inline void project_pair(
         __riscv_vse32_v_f32m4(high + i, __riscv_vfadd_vv_f32m4(hi, lo, 16), 16);
     }
 #endif
+    lap<11>();
     result.push_back(output_pages);
 }
 }  // namespace ink::moe::prefill::resident

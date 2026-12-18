@@ -78,30 +78,62 @@ def report(profile, dual):
     )
 
 
-def resident_times(profile):
+def resident_times(profile, experiment=""):
     workers = profile.shape[1]
     raw = profile.reshape(4, workers, 2, 16, 2, 16).transpose(3, 4).reshape(4, workers, 1024).long()
-    waves = int(raw[0, 0, 6])
-    assert 1 <= waves <= 144 and (raw[:, :, 6] == waves).all()
+    sizes = raw[:, :, 6]
+    if "B" in experiment:
+        assert workers == 108 and sizes.min() >= 1 and sizes.max() <= 116
+        assert (sizes.reshape(4, 12, 9) == sizes[0, ::9].reshape(1, 12, 1)).all()
+        assert sizes[0, ::9].sum() % 12 == 0
+        waves = int(sizes.max())
+        print("resident spans", sizes[0, ::9].tolist(), flush=True)
+    else:
+        waves = int(raw[0, 0, 6])
+        assert 1 <= waves <= 144 and (raw[:, :, 6] == waves).all()
     t = ((raw - raw[:, :1, [2]] + 2**31) % 2**32 - 2**31).float() / 1350
     last = t.amax(1)
     elapsed = last - t[:, :, 2].amin(1)[:, None]
     w = t[:, :, 16 : 16 + 6 * waves].reshape(4, workers, waves, 6)
     reserve, inputs, activated, sent = w[:, :, :, 2:].unbind(-1)
     loaded = w[:, :, :, 1] - w[:, :, :, 0]
+    mask = torch.arange(waves)[None, None, :] < sizes[:, :, None]
     activation_gather = raw[:, :, 14].float() / 1350
     writer = {
-        "reader": loaded.median(),
-        "inputs": (inputs - reserve).median(),
-        "produce": (activated - inputs).median(),
-        "store": (sent - activated).median(),
+        "reader": loaded[mask].median(),
+        "inputs": (inputs - reserve)[mask].median(),
+        "produce": (activated - inputs)[mask].median(),
+        "store": (sent - activated)[mask].median(),
         "all W2 gathers": activation_gather.median(),
         "latest worker gathers": activation_gather.amax(1).median(),
     }
     ahead = 2 if workers == 108 else 1
     if waves > ahead:
-        writer["wait input space"] = (reserve[:, :, 1:] - inputs[:, :, :-1]).median()
-        writer["wait issued"] = (activated[:, :, :-ahead] - inputs[:, :, ahead:]).median()
+        writer["wait input space"] = (reserve[:, :, 1:] - inputs[:, :, :-1])[mask[:, :, 1:]].median()
+        writer["wait issued"] = (activated[:, :, :-ahead] - inputs[:, :, ahead:])[mask[:, :, ahead:]].median()
+    if "I" in experiment:
+        names = [
+            "tilize",
+            "issue",
+            "finish",
+            "prepare",
+            "restore",
+            "launch",
+            "dest",
+            "pack",
+            "scatter",
+            "retire",
+            "combine",
+        ]
+        durations = raw[:, :, 721:732].float() / 1350
+        stats = {name: round(float(durations[:, :, i].median()), 2) for i, name in enumerate(names)}
+        print("resident PACK us", stats, flush=True)
+        costs = t[:, :, 9] - t[:, :, 7]
+        print(
+            "resident W13 tail us",
+            [round(float(v), 2) for v in costs.reshape(4, 12, 9).amax(2).median(0).values],
+            flush=True,
+        )
     print("resident stages us", {name: round(float(v), 2) for name, v in writer.items()}, flush=True)
     tags = {
         3: "routing",
@@ -257,7 +289,7 @@ def check(
                 partials = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
                 routes = torch.stack([ttnn.to_torch(t).view(torch.int32) for t in ttnn.get_device_tensors(records)])
                 if resident:
-                    resident_times(routes[:, -workers:])
+                    resident_times(routes[:, -workers:], experiment)
                 else:
                     report(routes[:, -workers:], dual)
                 routes = routes[:, :-workers]
@@ -309,7 +341,7 @@ def main():
         "--experiments",
         nargs="+",
         default=["base"],
-        help="Resident P M X A T U C D, or short XA F L Z Q without --resident",
+        help="Resident P M X A T U C D V G R B I, or short XA F L Z Q without --resident",
     )
     args = ap.parse_args()
     if args.long and any(visit not in (0, 5) for visit in args.visits):

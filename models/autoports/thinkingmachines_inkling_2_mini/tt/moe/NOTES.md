@@ -64,6 +64,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 20:35 | Select opt-in schedule at five widths | 0.12 | 0.08 | d2d89cb323 passed 70 cases. Host tests compared 660 launch calls including all older modes. |
 | 20:38 | Two-stage B16 activation exchange | 0.16 | 0.05 | Six native builds and 3243 simulated waves passed. |
 | 20:41 | Overlap short prefill and parallelize router columns | 0.22 | 0.11 | 712 schedule cases, 792 launch descriptor checks, five native builds at both one and eight planes. |
+| 21:36 | Balance resident prefill and measure PACK | 0.32 | 0.14 | Three native flag combinations, 548 Python schedules and 16384 native host cases passed. |
 
 ### Device results on 8f3296e606b
 
@@ -361,3 +362,15 @@ The prefill.scaled_probe diagnostics use --share --dual --reuse both --spread --
 - Q assigns the four columns of each router tile row to four workers. This needs at most 64 workers for 256 tokens. Each independently reads that input and one column of router weights. The extra input traffic at 128 tokens costs 6.91 µs at peak DRAM throughput. A 48-tile CB6 stream leaves CB1 aligned across worker rows. Bounding the plan at 256 rows reduces it to nine FP32 pages, keeping instrumented L1 usage at 1164 KiB for 128 and 1196 KiB for 256 tokens.
 
 The goal is a 100–160 µs speedup at 128 rows, mostly from W13 lookahead. Native builds for one and eight router planes passed. On the unmodified diagnostic settings the five native instruction streams matched the earlier version. The host schedule check compiled the same C++ planner as the device and checked all live token, expert and weight entries for 712 cases. These covered each row count from one through 256 under two synthetic distributions and four prefix lengths from every short visit and two long visits. Device timing and validation remain pending.
+
+### Cost of the 2048-row projection phases
+
+The direct mode 5 choice corresponds to the instrumented TMXACD schedule at 2048 tokens. It spends roughly 0.69 ms in routing and dispatch and 2 ms in each projection. These diagnostics isolate opportunities in all three parts. None is selected by a fast launch mode.
+
+- V encodes a partition and a local FP32 row offset in the existing 16-bit token field. The input paths recover the original token. The down projection uses one four-face RVV copy per stripe with no partition division or channel indexing in the inner loop.
+- G publishes contiguous runs of assignments for one expert on each route owner. At 2048 positions this reduces the 32256 individual token and weight messages to 8394 and 8040, preserving byte offsets at both ends.
+- R rotates each team's starting activation block independently for its nine W13 stripes. On the two long CPU prefixes the largest number of simultaneous input requests per source worker, averaged across synchronized iterations, fell from 46.9 and 44.5 to 22.9 and 23.3. A split expert may require one more weight load per stripe.
+- B balances W13 by charging each 288 KiB weight stripe like two 144 KiB input blocks. Bound each of the twelve teams to 1–116 blocks. The estimated busiest loads fell from 135 and 144 block equivalents to 121 and 122. Under B the longest span is 107 blocks on both visits. This raises the compute floors to 1.109 and 1.114 ms and lowers the DRAM floors to 1.229 and 1.289 ms. With both B and R, the DRAM bounds reach 1.279 and 1.339 ms.
+- I measures PACK along the critical path. Its intervals include waiting for data, UNPACK and MATH. It separately tracks the two RVV copies, destination wait and output packing. Timings use the spare words after the per-wave records.
+
+The target is 0.1 ms less dispatch time, 0.2–0.4 ms less gate/up and 0.3–0.5 ms less down projection at 2048. All five native instruction streams were unchanged for TMXACD with these options disabled. The CPU scheduler tests cover both contiguous and cyclic partitions, four synthetic patterns for every length through 2048 in the compiled C++ assignment routine, and 548 Python checks including all short visits and both saved long prefixes. Use tt.moe.prefill.team_check --spans, adding --contiguous and --long as needed. Device results pending.

@@ -34,6 +34,9 @@ inline void move(const volatile Compact* plan, uint32_t block, uint32_t n, float
 
 inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
     tilize_rows<7>();
+#ifdef INK_MOE_PHASES
+    lap<1>();
+#endif
     reconfig_data_format<SrcOrder::Reverse>(0, 1);
 #ifdef INK_MOE_ROW_MOP
     matmul_block_init<true>(0, 1);
@@ -61,6 +64,9 @@ inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
     if (retire) {
         weights.pop_front(144);
     }
+#ifdef INK_MOE_PHASES
+    lap<2>();
+#endif
     ink_residual_tile<false>(0);
     ink_residual_tile<false>(1);
     const auto gate_factor = factors.read_tile_value<uint32_t>(0, 2 * i);
@@ -82,6 +88,9 @@ inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
     ink_residual_tile<true>(0);
     store_tiles<46>();
     DataflowBuffer(0).pop_front(72);
+#ifdef INK_MOE_PHASES
+    lap<3>();
+#endif
     return retire;
 }
 
@@ -91,6 +100,9 @@ inline void compute([[maybe_unused]] uint32_t blocks) {
     factors.wait_front(1);
     const uint32_t waves = meta.read_tile_value<uint32_t>(0, 0);
     [[maybe_unused]] const auto plan_addr = meta.get_tile_address(0);
+#ifdef INK_MOE_PHASES
+    lap<0>();
+#endif
     bool next_pair = true;
     for (uint32_t i = 0; i < waves; ++i) {
         next_pair = gate_up(factors, i, next_pair);
