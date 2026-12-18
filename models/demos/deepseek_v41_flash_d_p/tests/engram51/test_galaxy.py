@@ -19,8 +19,8 @@ from models.demos.deepseek_v41_flash_d_p.tt import engram_device as ed
 from .oracle import CASES, N
 
 
-def emit(name, **data):
-    print("ENGRAM51 " + json.dumps({"kind": name, **data}), flush=True)
+def emit(kind, **data):
+    print("ENGRAM51 " + json.dumps({"kind": kind, **data}), flush=True)
 
 
 def read_shards(t):
