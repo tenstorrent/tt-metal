@@ -424,11 +424,41 @@ bool bias_fusable(const Entry& e, const std::optional<std::string>& activation) 
         return e.l1s_choice.gather ||
                (e.l1s_choice.native2d && e.l1s_choice.interleaved && e.l1s_choice.interleaved->tile_h == 32);
     }
-    if (e.call.plan.mode == "2D" && e.call.plan.tile_h != 32) {
-        return false;  // NAT7: tiny-tile 2D
+    if (e.call.plan.tile_h != 32 && e.call.plan.mode != "BANDS") {
+        return false;  // NAT7: tiny-tile 2D / 1D
     }
     const auto& m = e.call.plan.mode;
     return m == "BANDS" || m == "2D" || (m == "1D" && e.call.plan.cfg1d);
+}
+
+// the 1D program's configuration of a 1D plan (the planner's cfg1d)
+prim::Automatmul1DProgramConfig cfg1d_of(const cost::PlanC& p) {
+    const auto& c = *p.cfg1d;
+    prim::Automatmul1DProgramConfig k;
+    k.Mt = c.Mt;
+    k.pcn = c.pcn;
+    k.ibw = c.ibw;
+    k.sub_h = c.sh;
+    k.sub_w = c.sw;
+    k.nslot0 = c.nslot0;
+    k.nslot1 = c.nslot1;
+    k.in0_amm = c.in0_amm;
+    k.corner = c.corner;
+    k.w_interleaved = c.w_interleaved;
+    k.fence_early = c.fence_early;
+    k.ded = c.ded;  // FAB
+    k.place = c.place == prim::cost1d::Place::Rows
+                  ? prim::Placement1D::Rows
+                  : (c.place == prim::cost1d::Place::Near ? prim::Placement1D::Near : prim::Placement1D::Blind);
+    if (c.geo) {
+        k.east_anchor = c.geo->east;
+        k.geo_gx = c.geo->gx;
+        k.geo_gy = c.geo->gy;
+        if (c.geo->phys_x) {
+            k.phys_x = *c.geo->phys_x;
+        }
+    }
+    return k;
 }
 
 Tensor launch(
@@ -452,8 +482,8 @@ Tensor launch(
                                      arg_tables, bias);
         }
         if (c.native2d && c.interleaved) {
-            // NAT: the 2D program on the tensors as they are: the sharded input read through the tt in0 sender's
-            // TensorAccessor, the output (sharded or interleaved) written through the writers'
+            // NAT: the 2D (NAT7: or 1D) program on the tensors as they are: the sharded input read through the tt in0
+            // sender's TensorAccessor, the output (sharded or interleaved) written through the writers'
             std::optional<Tensor> out = output;
             if (!out) {
                 const uint32_t th_ = th;  // (NAT7: tiny tiles: the output in th x 32 tiles, as tt-metal's 2D)
@@ -475,6 +505,10 @@ Tensor launch(
                                                                                    tt::tt_metal::Tile({th_, 32})),
                                                                                mc)),
                     a.device());
+            }
+            if (c.interleaved->mode == "1D" && c.interleaved->cfg1d) {  // NAT7: the 1D program on the shards
+                return automatmul_1d(a, w, layout, cfg1d_of(*c.interleaved), activation, odt, bt, e.cb_room, kernel_dir,
+                                     out, arg_tables, bias, tra);
             }
             return automatmul_2d(a, w, layout, chunks_of(*c.interleaved), activation, odt, bt, e.cb_room, kernel_dir,
                                  out, arg_tables, bias, tra);
@@ -543,31 +577,7 @@ Tensor launch(
                              bias, tra);
     }
     if (p.mode == "1D" && p.cfg1d) {
-        const auto& c = *p.cfg1d;
-        prim::Automatmul1DProgramConfig k;
-        k.Mt = c.Mt;
-        k.pcn = c.pcn;
-        k.ibw = c.ibw;
-        k.sub_h = c.sh;
-        k.sub_w = c.sw;
-        k.nslot0 = c.nslot0;
-        k.nslot1 = c.nslot1;
-        k.in0_amm = c.in0_amm;
-        k.corner = c.corner;
-        k.w_interleaved = c.w_interleaved;
-        k.fence_early = c.fence_early;
-        k.ded = c.ded;  // FAB
-        k.place = c.place == prim::cost1d::Place::Rows
-                      ? prim::Placement1D::Rows
-                      : (c.place == prim::cost1d::Place::Near ? prim::Placement1D::Near : prim::Placement1D::Blind);
-        if (c.geo) {
-            k.east_anchor = c.geo->east;
-            k.geo_gx = c.geo->gx;
-            k.geo_gy = c.geo->gy;
-            if (c.geo->phys_x) {
-                k.phys_x = *c.geo->phys_x;
-            }
-        }
+        const auto k = cfg1d_of(p);
         return automatmul_1d(a, w, layout, k, activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables, bias, tra);
     }
     if (p.mode == "ROWS") {

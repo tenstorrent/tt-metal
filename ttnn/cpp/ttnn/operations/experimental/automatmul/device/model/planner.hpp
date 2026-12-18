@@ -77,7 +77,9 @@ public:
     bool tiny2d_ok(uint32_t th) const;
     std::optional<PlanC> rows(uint32_t M, bool in_l1, bool out_l1);
     // _mode1d.plan (cached as the Python caches it in w._plans): the 1D candidate or nullopt
-    std::optional<PlanC> plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound);
+    // NAT7: th (tiny tiles, Planner::tiny2d_ok) and in_sharded (an L1-sharded input: the tt in0 sender's TensorAccessor)
+    std::optional<PlanC> plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, uint32_t th = 32,
+                                bool in_sharded = false);
     // optional replacement of the 1D candidate in plan_others: (M, in_l1, out_l1, bound) -> plan or nullopt
     std::function<std::optional<PlanC>(uint32_t, bool, bool, std::optional<double>)> one_d;
     BandsPlanner& bands() { return bp_; }
@@ -95,7 +97,7 @@ private:
     CostEpi epi_;
     std::optional<uint32_t> cb_room_;
     BandsPlanner bp_;
-    std::map<std::tuple<uint32_t, bool, bool>, std::optional<PlanC>> plans1d_;
+    std::map<std::tuple<uint32_t, bool, bool, uint32_t, bool>, std::optional<PlanC>> plans1d_;  // (NAT7: + th, sharded)
     std::map<std::tuple<uint32_t, bool, bool, uint32_t>, std::optional<PlanC>> plans2d_;  // (NAT7: + th)
     std::map<std::tuple<uint32_t, bool, uint32_t, uint32_t, uint32_t>, std::optional<PlanC>> plans2d_sh_;
     cost2d::CandKw cand_kw(bool tt_only) const;

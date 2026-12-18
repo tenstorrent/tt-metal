@@ -288,15 +288,17 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
     }
 }
 
-std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound) {
-    const uint32_t Mt = (M + 31) / 32;
-    if (!(cost1d::mt_min(w_, epi_.tra) <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1 || w_.batch > 1) {
+std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, uint32_t th,
+                                     bool in_sharded) {
+    const uint32_t Mt = (M + th - 1) / th;
+    if (!(cost1d::mt_min(w_, epi_.tra || th != 32 || in_sharded) <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1 || w_.batch > 1 ||
+        (th != 32 && !tiny2d_ok(th))) {
         return std::nullopt;
     }
-    const auto key = std::make_tuple(M, in_l1, out_l1);
+    const auto key = std::make_tuple(M, in_l1, out_l1, th, in_sharded);
     auto it = plans1d_.find(key);
     if (it == plans1d_.end()) {
-        const auto r = cost1d::plan(w_, epi_, cb_room_, M, in_l1, out_l1, bound);
+        const auto r = cost1d::plan(w_, epi_, cb_room_, M, in_l1, out_l1, bound, false, th, in_sharded);
         if (!r && bound) {
             return std::nullopt;  // nothing under the bound (not cached)
         }
@@ -305,7 +307,7 @@ std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::o
             PlanC q;
             q.mode = "1D";
             q.t_us = r->t;
-            q.tile_h = 32;
+            q.tile_h = th;  // NAT7
             q.Mt = Mt;
             q.blocks = 1;
             q.P = 0;
@@ -411,9 +413,12 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         throw std::invalid_argument("a weight read tile by tile needs 32-row activation tiles");
     }
     if (fs && *fs == "1D") {
-        auto p = plan1d(M, in_l1, out_l1, std::nullopt);
-        if (!p || (th && *th != 32)) {
+        auto p = plan1d(M, in_l1, out_l1, std::nullopt, th.value_or(32));
+        if (!p || (th && *th != 32 && !tiny2d_ok(*th))) {
             throw std::invalid_argument("no 1D config");
+        }
+        if (th && *th != 32 && epi_.bias) {  // NAT7: tiny tiles: the bias added after the call
+            p->t_us += bias_add_us(M, w_.N, epi_.odt);
         }
         return {*p, {*p}};
     }
@@ -579,11 +584,15 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     }
     // NAT7: the tiny-tile 2D plan where BANDS has none (or, hook TINY2D=all, beside it)
     if (tiny2d && (cands.empty() || debug::get_or("TINY2D", "") == "all")) {
-        if (auto p2 = plan2d(M, in_l1, out_l1, std::nullopt, *th)) {
-            if (epi_.bias) {  // added after the call (no fused bias on tiny tiles), priced as ROWS's
-                p2->t_us += bias_add_us(M, hw::is_pair(epi_.act) ? w_.n_half : w_.N, epi_.odt);
+        // (the 1D program on tiny tiles too, Mt 1 (one th-row tile) .. 16 th-row tiles, as the 32-row 1D's range)
+        for (auto pt : {plan2d(M, in_l1, out_l1, std::nullopt, *th),
+                        (one_d || cost1d::enabled()) ? plan1d(M, in_l1, out_l1, std::nullopt, *th) : std::nullopt}) {
+            if (pt) {
+                if (epi_.bias) {  // added after the call (no fused bias on tiny tiles), priced as ROWS's
+                    pt->t_us += bias_add_us(M, hw::is_pair(epi_.act) ? w_.n_half : w_.N, epi_.odt);
+                }
+                cands.push_back(*pt);
             }
-            cands.push_back(*p2);
         }
     }
     if (cands.empty()) {

@@ -76,7 +76,7 @@ def test_nat7_sharded_no_route(device, M, inp, out):
     a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=in_mc(device, inp, M, K))
     omc = {"l1_ws": ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG, "dram": ttnn.DRAM_MEMORY_CONFIG, "l1": ttnn.L1_MEMORY_CONFIG}[out]
     y = amm.matmul(a, w, memory_config=omc)
-    assert w.last_info["mode"] in ("L1S_GATHER", "2D"), w.last_info
+    assert w.last_info["mode"] in ("L1S_GATHER", "2D", "1D"), w.last_info
     assert not no_route(w), w.last_info["io"]
     assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= 0.998
 
@@ -172,14 +172,14 @@ def test_nat7_transpose_a_batched(device, B, M, K, N, inp):
     assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= 0.998
 
 
-# ---------------------------------------------------------------- tiny tiles: the 2D program on th-row tiles
+# ---------------------------------------------------------------- tiny tiles: the 1D / 2D programs on th-row tiles
 @pytest.mark.parametrize("th, M, wdt", [(16, 16, ttnn.bfloat8_b), (16, 64, ttnn.bfloat8_b), (16, 256, ttnn.bfloat16),
                                         (8, 32, ttnn.bfloat16)])
 @pytest.mark.parametrize("inp", ["dram", "l1", "ws8"])
 def test_nat7_tiny_tiles_2d(device, th, M, wdt, inp):
     """a weight read tile by tile (N 1100: no strips) has no BANDS / GATHER plan; tiny activation tiles used to be
-    retiled to 32x32 (R13) or converted (R8 ii). Now the 2D program reads the th x 32 tiles as given and writes th x 32
-    output tiles (tt-metal's 2D on tiny tiles)."""
+    retiled to 32x32 (R13) or converted (R8 ii). Now the 1D / 2D program reads the th x 32 tiles as given and writes
+    th x 32 output tiles (tt-metal's 1D / 2D on tiny tiles)."""
     K, N = 2048, 1100
     torch.manual_seed(0)
     w_t = torch.randn(K, N) / math.sqrt(K)
@@ -194,6 +194,27 @@ def test_nat7_tiny_tiles_2d(device, th, M, wdt, inp):
     wl = amm._raw_weight(w, None, False)
     io = wl.last_info["io"]
     assert not any("32x32" in s or s.startswith("route:") for s in io), io
-    assert wl.last_info["mode"] == "2D" and wl.last_info["tile_h"] == th, wl.last_info
+    assert wl.last_info["mode"] in ("2D", "1D") and wl.last_info["tile_h"] == th, wl.last_info
     assert y.tile.tile_shape[0] == th, y.tile.tile_shape
     assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= (0.998 if wdt == ttnn.bfloat8_b else 0.999)
+
+
+@pytest.mark.parametrize("M", [32, 64, 128])
+@pytest.mark.parametrize("inp, out", [("ws8", "l1_ws"), ("ws8", "dram"), ("l1", "l1_ws")])
+@pytest.mark.parametrize("wk", ["il", "l1"])
+def test_nat7_sharded_1d(device, M, inp, out, wk):
+    """the 1D program on L1-sharded io (the tt in0 sender's TensorAccessor reads the shards, the in1 writers' writes the
+    output shards): a weight read tile by tile (DRAM N 1100 / L1 interleaved), where 1D is priced below the 2D program"""
+    K, N = 2048, 1100 if wk == "il" else 2048
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device,
+                        memory_config=ttnn.L1_MEMORY_CONFIG if wk == "l1" else ttnn.DRAM_MEMORY_CONFIG)
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=in_mc(device, inp, M, K))
+    omc = {"l1_ws": ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG, "dram": ttnn.DRAM_MEMORY_CONFIG}[out]
+    y = amm.matmul(a, w, memory_config=omc)
+    wl = amm._raw_weight(w, None, False)
+    assert wl.last_info["mode"] in ("1D", "2D"), wl.last_info
+    no_route(wl)
+    assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= 0.998

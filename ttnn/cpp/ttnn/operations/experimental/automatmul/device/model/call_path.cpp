@@ -104,11 +104,20 @@ L1sChoice l1s_choice(
     std::optional<PlanC> p;
     // NAT: the 2D plan on the tensors as they are (an L1-sharded input through the tt in0 sender, a sharded output
     // through the writers' TensorAccessor); NAT7: on tiny tiles too (Planner::tiny2d_ok; the bias added after)
-    auto native2d = [&]() -> std::optional<PlanC> {
+    auto native2d = [&](bool with1d = true) -> std::optional<PlanC> {
         if (th != 32 && !pl.tiny2d_ok(th)) {
             return std::nullopt;
         }
         auto pn = in_sharded ? pl.plan2d_sharded(M, out_l1, in_mh, in_kw, th) : pl.plan2d(M, in_l1, out_l1, std::nullopt, th);
+        // NAT7: the 1D program on the tensors as they are too (the tt in0 sender's TensorAccessor reads the shards: one
+        // reader, its page rate the L1 page's, cost1d in_l1; the in1 writers' TensorAccessor writes an L1-sharded output)
+        if (with1d && cost1d::enabled() && w.batch == 1) {
+            if (auto p1 = pl.plan1d(M, in_sharded || in_l1, out_sharded || out_l1, std::nullopt, th, in_sharded)) {
+                if (!pn || p1->t_us < pn->t_us) {
+                    pn = p1;
+                }
+            }
+        }
         if (pn && th != 32 && epi.bias) {
             pn->t_us += bias_add_us(M, hw::is_pair(epi.act) ? w.n_half : w.N, epi.odt);
         }
@@ -133,7 +142,7 @@ L1sChoice l1s_choice(
         }
     };
     if (force_2d) {
-        if (auto pn = native2d()) {
+        if (auto pn = native2d(false)) {
             out.interleaved = pn;
             out.native2d = true;
         } else {
