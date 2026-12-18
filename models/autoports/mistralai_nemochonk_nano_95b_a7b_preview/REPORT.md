@@ -238,6 +238,9 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 21:4xZ moe_stepab (b404fa1, whole step): SFPU_ROWS + TAIL_AG default (314a60d, ad4a3a8). B=1 ctx 21: 5.469 -> 5.309
+  ms/step (188.3 tok/s/user), KL mean 8.2e-4, top-1 16/16; B=16: no change (20.92 vs 20.94 ms), KL mean 1.1e-3,
+  top-1 248/256; inactive cases pass.
 - 21:3xZ MQA decode: small-t gain defect localized to the leader's mesh combine (core partials and in-chip combine
   within 1-2e-3 of fp32); fix next (mqa_meshdbg). Fused MQA at B=16 (G=2 rects) runs with no hang. Indexer
   selection margin 1.1-1.3e-3 vs the 1e-3 bound at large threshold scores (0.1-0.2): the 16-bit key radix select's
