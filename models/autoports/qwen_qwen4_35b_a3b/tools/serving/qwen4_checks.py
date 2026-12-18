@@ -75,6 +75,7 @@ def stream_ids(url, model, ids, n):
     ntok = usage["completion_tokens"] if usage else len(pts)
     tpot = (pts[-1][0] - ttft) / (ntok - 1) if ntok > 1 else None
     return dict(
+        t_send=round(t0, 4),  # wall clock (matches the adapter's QWEN4_LOG_PREFILL stamps: same host)
         ttft_s=round(ttft, 4),
         ms_per_token=round(1e3 * tpot, 3) if tpot else None,
         tokens=ntok,

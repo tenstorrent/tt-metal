@@ -694,6 +694,10 @@ class Qwen4ForCausalLM:
         self.hist = [None] * SLOTS  # tokens whose effect the slot's recurrent state holds
         self.decode_snapshots = os.environ.get("QWEN4_DECODE_SNAPSHOTS", "1") == "1"
         self.snapshot_split = os.environ.get("QWEN4_SNAPSHOT_SPLIT", "1") == "1"
+        # no snapshot (and no row split for one) below this many tokens: a snapshot costs a host copy of the slot's
+        # whole GDN/PLE state on the TTFT path, worth it only when recomputing the prefix costs more
+        self.snapshot_min = int(os.environ.get("QWEN4_SNAPSHOT_MIN", "1024"))
+        self.tt = dict(n=0, prefill=0.0, snapshot=0.0, after=0.0, other=0.0)  # prefill_forward host time split (s)
         self.stats = dict(
             prefill_rows=0,
             prefill_tokens=0,
@@ -781,9 +785,17 @@ class Qwen4ForCausalLM:
         # a position differs between runs of different lengths, and a state paired with another run's K/V gives wrong
         # output: SERVING_NOTES section 7)
         skey = snap_key(tokkey, self.state.page_table[slot, : m // BLOCK])
-        if _STORE.has(skey):
+        if _STORE.has(skey) or m < self.snapshot_min:
             return
+        t0 = time.perf_counter()
         _STORE.put(skey, m, tokkey, self.slots.snapshot(slot), self.slots.free)
+        self.tt["snapshot"] += time.perf_counter() - t0
+
+    def _pf(self, toks, slot, p0):
+        t0 = time.perf_counter()
+        lg = self.P.prefill(toks, slot, p0)
+        self.tt["prefill"] += time.perf_counter() - t0
+        return lg
 
     def _run(self, toks, slot, p0):
         """Prefill toks at positions p0.. into slot; snapshot at the last block boundary inside the run."""
@@ -792,14 +804,14 @@ class Qwen4ForCausalLM:
         # Split a row at its last block boundary so every prompt leaves a snapshot for prefix reuse
         # (QWEN4_SNAPSHOT_SPLIT=0 disables). A split changes bf16 rounding (different padded shapes), not correctness:
         # SERVING_NOTES section 7, failure 1.
-        if self.snapshot_split and b > p0 and b < e:
-            self.P.prefill(toks[: b - p0], slot, p0)
+        if self.snapshot_split and b > p0 and b < e and b >= self.snapshot_min:
+            self._pf(toks[: b - p0], slot, p0)
             self.hist[slot].extend(toks[: b - p0])
             self.save_snapshot(slot, b)
-            lg = self.P.prefill(toks[b - p0 :], slot, b)
+            lg = self._pf(toks[b - p0 :], slot, b)
             self.hist[slot].extend(toks[b - p0 :])
         else:
-            lg = self.P.prefill(toks, slot, p0)
+            lg = self._pf(toks, slot, p0)
             self.hist[slot].extend(toks)
             if b == e and b > p0:
                 self.save_snapshot(slot, b)
@@ -827,7 +839,7 @@ class Qwen4ForCausalLM:
         if len(mask) != B or any(not isinstance(m, (bool, np.bool_)) for m in mask):
             raise ValueError(f"prefill_sampling_mask {mask} does not match {B} rows")
         out = torch.zeros(B, 1, VOCAB, dtype=torch.float32)
-        t0 = time.perf_counter()
+        t0, w0 = time.perf_counter(), time.time()
         for i in range(B):
             s, e, slot = starts[i], ends[i], slots[i]
             if not 0 <= s < e <= tokens.shape[1]:
@@ -872,10 +884,25 @@ class Qwen4ForCausalLM:
             lg = self._run(toks[s:e], slot, s)
             if mask[i]:
                 out[i, 0] = lg
+                ta = time.perf_counter()
                 self.backend.after_prefill(slot, e)
+                self.tt["after"] += time.perf_counter() - ta
             self.stats["prefill_rows"] += 1
             self.stats["prefill_tokens"] += e - s
         self.stats["prefill_s"] += time.perf_counter() - t0
+        self.tt["n"] += 1
+        self.last_prefill_ms = 1e3 * (time.perf_counter() - t0)
+        if os.environ.get("QWEN4_LOG_PREFILL", "0") == "1":
+            self._log_next_decode = True
+            log.info(
+                "prefill_forward %d rows %d tokens: %.1f ms, wall %.4f-%.4f (cum s: %s)",
+                B,
+                sum(ends) - sum(starts),
+                self.last_prefill_ms,
+                w0,
+                time.time(),
+                {k: round(v, 4) for k, v in self.tt.items()},
+            )
         if sampling_params is not None:  # device-sampling route (sample_on_device_mode=all): sample the logits here
             return host_sample(out, sampling_params, [i for i in range(B) if mask[i]])
         return out
@@ -899,6 +926,9 @@ class Qwen4ForCausalLM:
         output_tokens=None,
         **kwargs,
     ):
+        if getattr(self, "_log_next_decode", False):
+            self._log_next_decode = False
+            log.info("decode_forward after prefill: wall %.4f reload_inputs %s", time.time(), reload_inputs)
         if "reset_batch" in kwargs:
             raise TypeError("decode_input_update_contract=1: reset_batch is not accepted")
         if reload_inputs and reload_page_table:
