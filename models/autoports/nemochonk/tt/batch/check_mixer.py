@@ -36,6 +36,7 @@ def run(
     tile16=False,
     rebalance=False,
     gather=0,
+    tiled_readout=False,
 ):
     mesh = b.mesh_device
     sparse = ckpt.config["hybrid_layer_pattern"][index] == "*"
@@ -98,6 +99,7 @@ def run(
                 layer.stage.tile16 = False
                 layer.stage.batch_rebalance = False
                 layer.stage.batch_gather = 0
+                layer.stage.tiled_readout = False
                 baseline, x, update = bind_mixer(layer, b, 0, res, out, batch)
                 baseline()
                 expected = readback(x, update, batch)
@@ -115,6 +117,7 @@ def run(
             layer.stage.tile16 = tile16
             layer.stage.batch_rebalance = rebalance
             layer.stage.batch_gather = gather
+            layer.stage.tiled_readout = tiled_readout
             layer.stage.reset(history.flip(0), state.flip(0))
         op, x, update = bind_mixer(layer, b, 0, res, out, batch)
         op()
@@ -168,6 +171,7 @@ def main():
     p.add_argument("--local-input", action="store_true")
     p.add_argument("--overlap", action="store_true")
     p.add_argument("--tile16", action="store_true")
+    p.add_argument("--tiled-readout", action="store_true")
     p.add_argument("--rebalance", action="store_true")
     p.add_argument("--gather", type=int, choices=range(4), nargs="+", default=[0])
     p.add_argument("--control", action="store_true")
@@ -176,7 +180,9 @@ def main():
     if a.rebalance:
         assert not a.head_waves
         a.overlap = True
-    if any(a.gather):
+    if a.tiled_readout:
+        assert not a.head_waves
+    if any(a.gather) or a.tiled_readout:
         a.striped = True
     if a.profile:
         a.striped = a.flush_cols = True
@@ -211,6 +217,7 @@ def main():
                     a.tile16,
                     a.rebalance,
                     gather,
+                    a.tiled_readout,
                 )
     finally:
         ttnn.close_mesh_device(mesh)

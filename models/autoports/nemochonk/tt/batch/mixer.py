@@ -28,7 +28,10 @@ def bind_mixer(layer, b, site, res, out, batch):
     overlap = striped and not waves and getattr(stage, "batch_overlap", False)
     rebalance = overlap and layer.rebalance and not layer.bfp8 and getattr(stage, "batch_rebalance", False)
     divide = [("NEMO_REBALANCE", "1")] if rebalance else []
+    rows = 16 if striped and batch == 16 and getattr(stage, "tile16", False) else min(batch, 8)
     batch_gather = getattr(stage, "batch_gather", 0) if striped else 0
+    tiled = striped and batch == 16 and not waves and getattr(stage, "tiled_readout", False)
+    readout = [("NEMO_TILED_READOUT", str(rows))] if tiled else []
     local = striped and batch == 16 and getattr(stage, "local_input", False)
     direct = [("NEMO_LOCAL_INPUT", "1")] if local else []
     flush = (
@@ -73,10 +76,11 @@ def bind_mixer(layer, b, site, res, out, batch):
             short_rows=stage.short_compact and overlap,
             excluded=involved,
             routing=stage.routing,
+            collectors=peers[:12] if tiled else (),
         )
         ready = coords(mesh, [ttnn.CoreCoord(*xy) for xy in gdp.worker_coords(mesh, batch, involved)])
         done = len(ready)
-        if waves or overlap or timing or local:
+        if waves or overlap or timing or local or tiled:
             recurring = ttnn.CoreRangeSet(
                 [
                     ttnn.CoreRange(ttnn.CoreCoord(*xy), ttnn.CoreCoord(*xy))
@@ -86,6 +90,10 @@ def bind_mixer(layer, b, site, res, out, batch):
             if local:
                 assert len(ready) == 48
                 fragment[0].defines = [*fragment[0].defines, *direct]
+            if tiled:
+                assert len(ready) == 48
+                fragment[2].defines = [*fragment[2].defines, *readout]
+                signals.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, recurring.merge(workers.cores), 0))
             if timing:
                 assert striped and len(ready) == 48
                 fragment[0].defines = [*fragment[0].defines, *timing, ("NEMO_TIMED_READER", "1")]
@@ -104,7 +112,6 @@ def bind_mixer(layer, b, site, res, out, batch):
                 early[owner] = (col, ready[h::6])
             for kernel in fragment:
                 kernel.defines = [*kernel.defines, ("NEMO_EARLY_GATE", "1"), ("NEMO_PIPELINED", "1")]
-    rows = 16 if striped and batch == 16 and getattr(stage, "tile16", False) else min(batch, 8)
     groups = batch // rows
     up = layer.cols
     down = 12 // layer.readers
@@ -161,6 +168,9 @@ def bind_mixer(layer, b, site, res, out, batch):
         if local:
             # The first allocation has a common address on both grids.
             cbs.insert(0, cb(workers.cores.merge(recurring), [56], 2, BF16))
+        if tiled:
+            # Match the remote write address on recurrent and projection workers.
+            cbs.insert(0, cb(workers.cores.merge(recurring), [57], 1, BF16))
         if striped:
             cbs.append(workers._cb(18, BF16, 2048, math.ceil(batch * down / 32)))
         if timing:
@@ -181,6 +191,7 @@ def bind_mixer(layer, b, site, res, out, batch):
                 + timing
                 + direct
                 + divide
+                + readout
                 + ([("NEMO_ROTATE_STRIPES", "1")] if batch_gather & 1 else [])
                 + ([("NEMO_GATHER_FACES", "1")] if batch_gather & 2 else [])
                 + ([("NEMO_EARLY_GATE", "1")] if overlap else [])

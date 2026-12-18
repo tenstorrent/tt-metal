@@ -11,7 +11,21 @@ void kernel_main() {
     const auto states = TensorAccessor(args, get_arg_val<uint32_t>(1), 4096);
     uint32_t head = get_arg_val<uint32_t>(0);
     uint32_t x = get_arg_val<uint32_t>(3), y = get_arg_val<uint32_t>(4);
+#ifdef NEMO_TILED_READOUT
+    constexpr uint32_t m = NEMO_TILED_READOUT;
+    static_assert(m == 8 || m == 16);
+#ifdef DYNAMIC_STATE
+    constexpr uint32_t peer_args = 9;
+#else
+    constexpr uint32_t peer_args = 7;
+#endif
+    auto collector = [](uint32_t tile, uint32_t addr) {
+        const uint32_t xy = get_arg_val<uint32_t>(peer_args + tile);
+        return get_noc_addr(xy >> 16, xy & 65535, addr);
+    };
+#else
     auto result = get_noc_addr(x, y, get_arg_val<uint32_t>(2));
+#endif
     load_lanes<41, 7>();
     for (uint32_t u = 0; u < rows; ++u) {
         uint32_t item = head_item(get_arg_val<uint32_t>(5), head, u);
@@ -19,14 +33,25 @@ void kernel_main() {
         cb_wait_front(38, 2);
         stamps.mark(1 + u * 2);
         for (uint32_t i = 0; i < 4; ++i) {
-            noc_async_write(
-                get_read_ptr(38) + 3 * 32 + (i / 2) * 2048 + (i % 2) * 512, result + item * 128 + i * 32, 32);
+            const uint32_t src = get_read_ptr(38) + 3 * 32 + (i / 2) * 2048 + (i % 2) * 512;
+#ifdef NEMO_TILED_READOUT
+            // A worker contributes two consecutive users of the same head.
+            const uint32_t row = item / 6;
+            const uint32_t off = (row / m) * m * 64 + ((i % 2) * m + row % m) * 32;
+            noc_async_write(src, collector(i / 2, get_write_ptr(57) + off), 32);
+#else
+            noc_async_write(src, result + item * 128 + i * 32, 32);
+#endif
         }
         noc_async_write_barrier();
         cb_pop_front(38, 2);
         // The last state's update is independent of its readout. Overlap the
         // update with the down projection and flush it before kernel exit.
         if (u + 1 == rows) {
+#ifdef NEMO_TILED_READOUT
+            noc_semaphore_inc(collector(0, get_semaphore(6)), 1);
+            noc_semaphore_inc(collector(1, get_semaphore(6)), 1);
+#endif
             noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(4)), 1);
             noc_async_atomic_barrier();
         }

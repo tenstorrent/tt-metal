@@ -58,11 +58,14 @@ def stage(
     short_rows=False,
     excluded=None,
     routing=(),
+    collectors=(),
 ):
     """Return (kernels, cbs, semaphores) for merging with a projection program."""
     assert 1 <= rows <= 16
     workers = [ttnn.CoreCoord(*xy) for xy in worker_coords(mesh, rows, excluded if compact else None)]
     groups = len(workers) // 6
+    if collectors:
+        assert compact and rows == 16 and groups == 8 and len(collectors) == 12 and not head_waves
     grid = (
         ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in workers])
         if excluded is not None and compact and rows > 1
@@ -117,7 +120,11 @@ def stage(
             first = rows * group // groups
             count = rows * (group + 1) // groups - first
             values = [head, *[address(t) for t in tensors], *extras]
-            rt[c.x][c.y] = values + ([first, count] if compact else []) + [address(t) for t in routing]
+            values.extend([first, count] if compact else [])
+            values.extend(address(t) for t in routing)
+            if collectors and name == "writer":
+                values.extend(collectors[2 * head : 2 * head + 2])
+            rt[c.x][c.y] = values
         if compact:
             name = "compact_" + name
         return ttnn.KernelDescriptor(
