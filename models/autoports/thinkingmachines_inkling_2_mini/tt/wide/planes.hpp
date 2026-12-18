@@ -6,6 +6,7 @@
 namespace ink::wide {
 // Both input planes use the same projection weights. Pack the two
 // independent FP32 accumulators, then add them in the decoder's order.
+template <bool QKV = false>
 inline void combine(DataflowBuffer& pair, DataflowBuffer& out, unsigned tiles) {
     pair.push_back(2 * tiles);
     pair.wait_front(2 * tiles);
@@ -15,6 +16,12 @@ inline void combine(DataflowBuffer& pair, DataflowBuffer& out, unsigned tiles) {
     const auto src = reinterpret_cast<const float*>(src_address);
     auto dst = reinterpret_cast<float*>(out.get_write_ptr() << 4);
     for (unsigned j = 0; j < tiles * 1024; j += lanes) {
+#ifdef INK_HALF_QKV
+        if constexpr (QKV) {
+            save(dst + j, add(mul(read(src + j), splat(0x1p-21f)), mul(read(src + j + tiles * 1024), splat(0x1p-31f))));
+            continue;
+        }
+#endif
         save(dst + j, add(read(src + j), read(src + j + tiles * 1024)));
     }
 #endif

@@ -243,6 +243,10 @@ def descriptor(
         early = {"INK_CTRL_STAGE", "INK_CTRL_BALANCE", "INK_CTRL_PRIORITY", "INK_CTRL_AHEAD"}
         compute_flags = [(k, v) for k, v in compute_flags if k not in early]
         compute_flags.append(controller_flag(w, variant))
+    if "INK_HALF_QKV" in variant or "half_qkv" in w:
+        from .planes import validate_half
+
+        validate_half(w, variant)
     if "INK_LOCAL_QKV" in variant and ("qkv_planes" in w or "INK_LOW_QKV" not in variant):
         raise ValueError("Local K masks require ordinary weights and corrected input stripes")
     if not expert_planes and {"INK_MOE_FINE_A", "INK_MOE_CACHE", "INK_MOE_SUM", "INK_MOE_AHEAD"}.intersection(variant):

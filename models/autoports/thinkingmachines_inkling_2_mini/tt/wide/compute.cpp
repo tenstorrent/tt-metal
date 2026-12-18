@@ -24,7 +24,11 @@ void kernel_main() {
     for (unsigned task = p.first; task < p.tasks(); task += p.stride) {
         for (unsigned half = 0; half < 2; ++half) {
 #ifdef INK_LOW_QKV
+#ifdef INK_HALF_QKV
+            ink::stripe::compute(p.local, p.blocks, p.controlled, 16, true, true, 0, 0, false, true);
+#else
             ink::stripe::compute(p.local, p.blocks, p.controlled, 16, true, true);
+#endif
 #elif defined(INK_MOE_LOW_X)
             ink::stripe::compute(p.local, p.blocks, p.controlled, 16, !p.mlp, p.mlp);
 #else
@@ -50,6 +54,9 @@ void kernel_main() {
 #ifdef INK_LOCAL_QKV
         reconfig_data_format<SrcOrder::Reverse>(0, 60);
         matmul_block_init(0, 60);
+#ifdef INK_HALF_QKV
+        ink::attn::half_inputs();
+#endif
 #elif defined(INK_WIDE_BLOCK_K) && defined(INK_LOW_QKV) && !defined(INK_QKV_PLANES)
         matmul_block_init<true>(0, 1, 0, 1, 2, 72);
 #else
@@ -94,7 +101,7 @@ void kernel_main() {
             pack_tile(0, 18);
             pack_tile(1, 18);
             tile_regs_release();
-            ink::wide::combine(pair, out, 1);
+            ink::wide::combine<true>(pair, out, 1);
 #else
             pack_tile(0, 17);
             tile_regs_release();

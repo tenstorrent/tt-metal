@@ -71,11 +71,15 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None, co
         )
         cargs.append((c, args))
     flags = [(flag, "1") for flag in variant if not (flag == "INK_LOW_QKV" and mlp)]
+    if "INK_HALF_QKV" in variant or "half_qkv" in w:
+        from ..decoder.planes import validate_half
+
+        validate_half(w, variant)
     local_qkv = "INK_LOCAL_QKV" in variant and not mlp
     if local_qkv:
         compute.dst_full_sync_en = True
     if mlp:
-        flags = [f for f in flags if f[0] != "INK_LOCAL_QKV"]
+        flags = [f for f in flags if f[0] not in ("INK_LOCAL_QKV", "INK_HALF_QKV")]
     if local_qkv and (not split or "qkv_planes" in w):
         raise ValueError("Local K masks require ordinary weights and paired inputs")
     if not share:

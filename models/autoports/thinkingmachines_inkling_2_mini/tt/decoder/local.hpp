@@ -3,6 +3,9 @@
 #pragma once
 
 #include "../kernels/gemm.hpp"
+#ifdef INK_HALF_QKV
+#include "../attention/half.hpp"
+#endif
 #include "api/compute/eltwise_binary_sfpu.h"
 #ifdef TRISC_PACK
 #include <riscv_vector.h>
@@ -65,6 +68,9 @@ inline void streamed() {
     x.wait_front(72);
     reconfig_data_format<SrcOrder::Reverse>(0, 60);
     matmul_block_init(0, 60);
+#ifdef INK_HALF_QKV
+    attn::half_inputs();
+#endif
     tile_regs_acquire();
     for (unsigned k = 0; k < 72; k += 24) {
         w.wait_front(24);

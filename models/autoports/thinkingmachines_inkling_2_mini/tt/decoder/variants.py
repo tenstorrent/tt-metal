@@ -18,6 +18,7 @@ VARIANTS = (
     "INK_MOE_AHEAD",
     "INK_WIDE_GATE_PAIR",
     "INK_LOCAL_QKV",
+    "INK_HALF_QKV",
     "INK_LOCAL_CTRL",
     "INK_LOCAL_WO",
     "INK_LOW_REL",

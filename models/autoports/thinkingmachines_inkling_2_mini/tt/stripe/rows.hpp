@@ -218,7 +218,8 @@ static __attribute__((noinline)) void finish_rows(
     unsigned count,
     bool tile,
     bool low = false,
-    bool first = false) {
+    bool first = false,
+    [[maybe_unused]] bool half_qkv = false) {
     auto stride = controlled ? 2u : 1u;
     for (unsigned z = 0; z < stride; ++z) {
         auto inv = rms_inv(combine(rows + 64 * z, stride));
@@ -230,7 +231,7 @@ static __attribute__((noinline)) void finish_rows(
 #endif
             auto out = reinterpret_cast<uint16_t*>(result + r * (tile ? 32 : stripe_bytes(low, stride)));
 #if defined(INK_WIDE_PAIR) && defined(INK_STRIPE_WIDE_RNE) && defined(INK_SHARED_COEFF)
-            if (controlled ? tile : low) {
+            if (!half_qkv && (controlled ? tile : low)) {
                 auto one = __riscv_vslidedown_vx_f32m4(inv, r, lanes);
                 auto bits = __riscv_vmv_x_s_u32m4_u32(__riscv_vreinterpret_v_f32m4_u32m4(one));
 #pragma GCC unroll 1
@@ -271,8 +272,14 @@ static __attribute__((noinline)) void finish_rows(
                     continue;
                 }
 #endif
-                save_activation(
-                    out + (tile ? j / 32 * 1024 + (j % 32) / 16 * 256 + z * 512 : z * width + j), y, low, tile);
+                auto ptr = out + (tile ? j / 32 * 1024 + (j % 32) / 16 * 256 + z * 512 : z * width + j);
+#ifdef INK_HALF_QKV
+                if (half_qkv) {
+                    save_projection(ptr, y, tile);
+                    continue;
+                }
+#endif
+                save_activation(ptr, y, low, tile);
             }
         }
     }

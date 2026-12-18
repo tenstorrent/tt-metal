@@ -222,6 +222,9 @@ inline unsigned stripe_bytes(bool low, unsigned stride) {
 #endif
     return stride * 192;
 }
+#ifdef INK_HALF_QKV
+#include "half_input.hpp"
+#endif
 #include "rows.hpp"
 static __attribute__((noinline)) void mix(
     uint32_t input, uint32_t rows, uint32_t temp, unsigned blocks, bool controlled, unsigned count) {
@@ -295,7 +298,8 @@ static __attribute__((noinline)) void normalize(
     bool first,
     unsigned count,
     bool tile = false,
-    bool low = false) {
+    bool low = false,
+    [[maybe_unused]] bool half_qkv = false) {
     auto src = reinterpret_cast<const float*>(input);
     auto dst = reinterpret_cast<uint16_t*>(result);
     auto inv = rms_inv(combine(rows, count));
@@ -313,7 +317,14 @@ static __attribute__((noinline)) void normalize(
                 continue;
             }
 #endif
-            save_activation(dst + (tile ? j / 32 * 1024 + (j % 32) / 16 * 256 + z * 512 : z * width + j), y, low, tile);
+            auto ptr = dst + (tile ? j / 32 * 1024 + (j % 32) / 16 * 256 + z * 512 : z * width + j);
+#ifdef INK_HALF_QKV
+            if (half_qkv) {
+                save_projection(ptr, y, tile);
+                continue;
+            }
+#endif
+            save_activation(ptr, y, low, tile);
         }
     }
 }
@@ -502,7 +513,8 @@ inline void compute(
     bool low_x = false,
     unsigned result_offset = 0,
     unsigned first_row = 0,
-    [[maybe_unused]] bool balanced = false) {
+    [[maybe_unused]] bool balanced = false,
+    [[maybe_unused]] bool half_qkv = false) {
     DataflowBuffer in(6), result(7), scratch(8), x(9), gather(10), up(11), norms(12), tiled(13), low(14), weights(15);
 #if defined(INK_STRIPE_PIPE) && defined(INK_NARROW_COMPUTE)
     // Eight 3840-byte rows fill exactly five 6144-byte CB6 pages. The
@@ -869,7 +881,7 @@ inline void compute(
     pack_mark(12);
     result.reserve_back(3);
 #ifdef INK_ACT_SFPU
-    if (count == 16 && tile && low_x && (blocks > 1 || !controlled)) {
+    if (!half_qkv && count == 16 && tile && low_x && (blocks > 1 || !controlled)) {
         up.reserve_back(6);
 #ifdef INK_APPLY_SFPU
         // Pages 3..5 still contain the final FP32 mixture after the
@@ -892,11 +904,13 @@ inline void compute(
 #ifdef INK_STRIPE_VECTOR
 #ifdef INK_STRIPE_REUSE
         if (blocks == 1 && !controlled) {
-            finish_rows(input, rows, (result.get_write_ptr() << 4) + result_offset, false, count, tile, low_x, true);
+            finish_rows(
+                input, rows, (result.get_write_ptr() << 4) + result_offset, false, count, tile, low_x, true, half_qkv);
         } else
 #endif
             if (count > 1 && blocks > 1) {
-            finish_rows(input, rows, (result.get_write_ptr() << 4) + result_offset, false, count, tile, low_x);
+            finish_rows(
+                input, rows, (result.get_write_ptr() << 4) + result_offset, false, count, tile, low_x, false, half_qkv);
         } else
 #endif
             for (unsigned r = 0; r < count; ++r) {
@@ -908,7 +922,8 @@ inline void compute(
                     blocks == 1,
                     count,
                     tile,
-                    low_x);
+                    low_x,
+                    half_qkv);
             }
 #endif
     }

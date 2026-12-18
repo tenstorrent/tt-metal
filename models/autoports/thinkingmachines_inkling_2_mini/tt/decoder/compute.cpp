@@ -26,6 +26,11 @@
 namespace ink::decoder {
 static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     unsigned n = p.blocks + (mlp && p.save);
+#ifdef INK_HALF_QKV
+    const bool half_qkv = !mlp;
+#else
+    [[maybe_unused]] constexpr bool half_qkv = false;
+#endif
 #ifdef INK_STRIPE
 #ifdef INK_DIRECT
 #if defined(INK_HALF_FACES) || defined(INK_FACECAST)
@@ -39,7 +44,17 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
 #ifdef INK_STRIPE_ROWS
     const Partition part(p, mlp);
     if (part.split) {
-        stripe::compute(p.worker % 24, n, p.control, part.count, true, split_input(mlp), part.first * 32, part.first);
+        stripe::compute(
+            p.worker % 24,
+            n,
+            p.control,
+            part.count,
+            true,
+            split_input(mlp),
+            part.first * 32,
+            part.first,
+            false,
+            half_qkv);
     } else
 #endif
         if (p.worker < 24 * (mlp ? 1 : p.groups())) {
@@ -53,9 +68,20 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
             split_input(mlp),
             stripe_offset(p.rows, mlp),
             0,
-            !mlp && p.rows == 1);
+            !mlp && p.rows == 1,
+            half_qkv);
 #else
-            stripe::compute(p.worker % 24, n, p.control, p.rows, tile, split_input(mlp), stripe_offset(p.rows, mlp));
+            stripe::compute(
+                p.worker % 24,
+                n,
+                p.control,
+                p.rows,
+                tile,
+                split_input(mlp),
+                stripe_offset(p.rows, mlp),
+                0,
+                false,
+                half_qkv);
 #endif
     }
     if (!tile) {
@@ -75,7 +101,7 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
 #endif
 }
 #if defined(INK_LOW_QKV) || defined(INKLING_LOW_WO)
-inline void combine_faces(unsigned rows) {
+inline void combine_faces(unsigned rows, [[maybe_unused]] bool qkv = false) {
     DataflowBuffer x(17), y(16);
     x.wait_front(1);
     y.reserve_back(1);
@@ -87,6 +113,13 @@ inline void combine_faces(unsigned rows) {
     for (unsigned j = 0; j < 2; ++j) {
         for (unsigned i = 0; i < rows; ++i) {
             unsigned off = j * 256 + i * 16;
+#ifdef INK_HALF_QKV
+            if (qkv) {
+                save(
+                    dst + off, add(mul(read(src + off), splat(0x1p-21f)), mul(read(src + off + 512), splat(0x1p-31f))));
+                continue;
+            }
+#endif
             save(dst + off, add(read(src + off), read(src + off + 512)));
         }
     }
@@ -127,7 +160,7 @@ void kernel_main() {
 #else
         project<0, 48, 17, 72, 24>();
 #endif
-        decoder::combine_faces(p.rows);
+        decoder::combine_faces(p.rows, true);
 #else
         pack_reconfig_data_format(16);
         project<0, 48, 16, 72, 24>();
