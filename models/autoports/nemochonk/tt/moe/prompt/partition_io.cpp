@@ -140,16 +140,16 @@ void kernel_main() {
     auto record = [&](uint32_t g) { return records + stride * (1 + assignment::index(stream, g)); };
 #if !MOE_PAIRS
     constexpr bool deferred_ack = (MOE_ASYNC_NOTIFY & (k == 24 ? 1 : 2)) != 0;
-    constexpr bool posted = deferred_ack && (MOE_ASYNC_NOTIFY & 4);
-    static_assert(!posted || !MOE_ASSEMBLE_UP);
+    // Blackhole forces even nominally posted atomics to be nonposted.
+    // Always drain the acknowledgements before the end of the program.
+    static_assert(MOE_ASYNC_NOTIFY >= 0 && MOE_ASYNC_NOTIFY < 4);
     // A single producer increments each destination counter. Its data
     // is already visible (pack completion or read barrier). Counter N
     // implies N completed groups even if the increments arrive out of
     // order. Both sides consume all N increments before leaving.
     auto publish = [](uint32_t peers, uint32_t first, uint32_t id) {
         for (uint32_t c = 0; c < 8; ++c) {
-            noc_semaphore_inc<posted>(
-                remote(get_arg_val<uint32_t>(peers + c), get_write_ptr(24) + 16 * (first + id)), 1);
+            noc_semaphore_inc(remote(get_arg_val<uint32_t>(peers + c), get_write_ptr(24) + 16 * (first + id)), 1);
         }
         if constexpr (!deferred_ack) {
             noc_async_atomic_barrier();
@@ -476,7 +476,7 @@ void kernel_main() {
         }
         stalls.charge(5);
     }
-    if constexpr (deferred_ack && !posted) {
+    if constexpr (deferred_ack) {
         noc_async_atomic_barrier();
     }
     stalls.finish(groups);

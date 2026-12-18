@@ -242,7 +242,7 @@ def main():
     )
     p.add_argument("--planner", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.planner])
     p.add_argument("--route-rows", type=int, nargs="+", choices=(224, 168, 112), default=[Prompt.route_rows])
-    p.add_argument("--async-notify", type=int, nargs="+", choices=(0, 1, 2, 3, 7), default=[Pipeline.async_notify])
+    p.add_argument("--async-notify", type=int, nargs="+", choices=range(4), default=[Pipeline.async_notify])
     p.add_argument("--w1-lag", type=int, nargs="+", choices=range(4), default=[Pipeline.w1_lag])
     p.add_argument("--compare-prompt", action="store_true")
     p.add_argument("--small-groups", type=int, nargs="+", choices=(0, 16, 32), default=[Pipeline.small_groups])
