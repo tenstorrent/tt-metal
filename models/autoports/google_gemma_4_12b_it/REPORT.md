@@ -156,6 +156,7 @@ Setup vs card and every known difference: `evals/README.md` (thinking on, t=1.0 
 | eval | commit | score | 95% CI | card | wall | tokens | notes |
 |---|---|---|---|---|---|---|---|
 | GPQA-10 (short) | 942454e4fe6 | 80.0% (8/10) | [49.0, 94.3] | 78.8 | 620 s | | no cap hits, replies clean |
+| GPQA-10 (short, regression check) | 0c011a21318 | 70.0% (7/10) | [39.7, 89.2] | 78.8 | 647 s | | no cap hits or missing answers (`evals/results/gpqa10_20261218T183740.json`) |
 | GPQA-198 (Diamond) | 9be19eb4e36 | 69.7% (138/198) | [63.0, 75.7] | 78.8 | 4969 s (1.38 h) | 2.56 M out; median 11.7K, p90 21.7K per reply | 6 replies hit the 32768 cap without an answer (1 degenerate "re-re-re" loop, 5 unfinished reasoning); by domain: physics 89.5% (77/86), chemistry 52.7% (49/93), biology 63.2% (12/19) |
 
 GPQA-198 is below the card outside its interval. Triage (accuracy skill: failures + controls, TT vs fp32 teacher-forced
@@ -285,7 +286,7 @@ tt-metal bringup-base 4a2feaa9efa + this branch; vllm-tt-plugin de09c17; vLLM 0.
 tt-inference-server test suite 560d03fc50f8.
 
 ## Hours and cost
-`python3 bringup/run_cost.py` (latest: $91 API-equivalent over 10.0 h wall at 11:45Z; per item: before first status line $58 / 3.2 h, served checkpoint $15 / 2.7 h, decode attention study $19 / 4.1 h). Per attempt
+`python3 bringup/run_cost.py` (latest: $159 API-equivalent over 17.9 h wall at 19:30Z; per item: before first status line $58 / 3.2 h, served checkpoint $15 / 2.7 h, fused decode attention $11 / 3.1 h, tau2 + prefill SDPA narrowing $24 / 2.4 h, served check of P2 $8 / 1.5 h, P4/P1 40 workers $9 / 1.2 h, prefill short-chunk fusion $26 / 3.0 h, decode b16/b1 + prefill L1 $9 / 0.7 h (still running)). Per attempt
 (estimated vs actual): see the log below.
 
 | attempt | est h | actual h | result |
