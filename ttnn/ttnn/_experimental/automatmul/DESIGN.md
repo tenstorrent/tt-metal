@@ -14072,6 +14072,46 @@ moves to 8:4:1:0:0 (1.012 of the measured best; the head's 16:3:1 1.028, SPM6's 
 - Device: DEVICE_RESULTS.
 - Gates: GATES.
 
+### 2.79 sparse_matmul with experts in 32x16 tiles, natively (SPM7-T16, 2026-12-18)
+
+Branch `tcheda/automatmul-spm7t16` (base tcheda/automatmul-spm5 61ec0fb8a99). Closes SUPPORT_MATRIX's "sparse_matmul
+experts in 32x16 tiles | native | refused | gap" row (NAT8 probe 292040: ttnn.sparse_matmul PCC 0.99989). Numbered 2.79:
+2.75-2.78 are taken on the NAT15 / NAT7 / TINY2 / NAT14 branches. Tools: `scratchpad/spm6/t16/` (`g/`: the offline gates,
+`krn/cases_spt16.txt` the 32x16 sparse audit cases, `w=t16|t16l1|t16hs`; `job/`: t16.sbatch, t16_inner.sh, sp_race16.py,
+cmp_sp16.py).
+- **What tt-metal does.** ttnn.sparse_matmul takes experts [1, E, K, N] in ttnn.Tile([32, 16]); Nt and per_core_N count
+  16-wide in1 tiles, the output tile is {in0 tile height, in1 tile width} = [32, 16] (an optional output must have it),
+  and a per-group bias must have the in1 tile's width.
+- **What automatmul does now (mirror, no conversion).** wrap_weight(sparse) sends experts in 32x16 tiles through the
+  batched path with tw 16: Nt = N / 16 pages, tb the page's DRAM-aligned bytes (hw::tile_bytes(d, 16): bf16 1024, bf8
+  576, bf4 320, fp32 2048), the shard tile columns in 16-wide tiles; every expert layout the 32x32 experts take
+  (DRAM interleaved, DRAM HEIGHT_SHARDED by expert (bpb), L1 interleaved, L1-sharded in any layout incl. ND). The
+  sparse program (build_sparse_program) gives the in1 CB TileDescriptor(32, 16) with page = tb, and the output,
+  partials, zero and bias / bias-scratch CBs [32, 16] tiles; the compute runs matmul_block (no AMM_FAST_MM: mm_fast.h's
+  row MOP is 32x32-only; the LLK's in1 32x16 MOP, as NAT8's 2D). Kernel change (amm_sp_in1rw.cpp): AMM_IN1_PS, the in1
+  CB page, set by the host for tw 16 only: each weight read still moves get_tile_size bytes (544 / 288 for bf8 / bf4)
+  but the slots and the block step by the aligned page (as tt-metal's in1 reader's in1_aligned_tile_size_bytes); without
+  the define the kernel preprocesses to the same tokens as before. The output is created in Tile({32, 16}); output_tile
+  [32, 16] is accepted, [32, 32] refused (as the output tensor's tile check); the indexed bias is TILE bf16 interleaved
+  [E, 32, N] in 32x16 tiles (sparse_matmul.cpp; the bias CB, its read and add_tiles_bcast_rows on 2-face tiles, as
+  NAT8's 2D bias); a DRAM-sharded output's busiest-bank share counts [32, 16] pages (sp_out_bank_share tw).
+- **Pricing (plan_sparse), nothing fitted.** Nt counts 32x16 pages and w_tb is the page's bytes, so the door page time
+  (door_read_cycles, sp_alias_share at 576 / 320 / 1024 B), the bank pattern and row-11 shares (page units) and the
+  CB budget follow; the pair is NAT8's tw-aware matmul_block pair (eff_pair_cycles(..., kw.tw): 8 MVMULs per fidelity
+  phase); the partials tile is 32 x 16 x 4 B; the output page kw.ocb is cand_kw's half page (oscale x tw / 32). With
+  tw 32 every term is as before (the dense picks and the 39 sparse audit cases are unchanged, below).
+- **Refused, with the reason (ValueError before any device work; `fallback=True` runs ttnn.sparse_matmul).** (a) an
+  activation in tiles below 32 rows (an output tile [th, 16]: not taken by NAT8's 1D / 2D either; no retile of tiny
+  tiles, T-2 / T-3); (b) transposed 32x16 tiles (no transposed in1 32x16 MOP on Blackhole, §2.73 (a)); (c) bf8 / bf4
+  outputs (NAT8-2, §2.73), kept: BFP_PROBE. The debug hook SP_T16_BFPO=1 serves them for the probe.
+- **Offline gates (scratchpad/spm6/t16/g, base 61ec0fb8a99 vs this tree):** dense picks 0 / 332 + 0 / 498 changed,
+  both runs identical (determinism), planning max 0.076 s; 551 accuracy identical (stamped -0.009 / 0.064, solved
+  +0.004 / 0.055); krn audit 0 / 830 exposed fabric off and FABRIC_BIT=1, no diff vs base; sparse audit (K18 check on)
+  39 / 39 OK fabric off and on, no diff vs base; 13 32x16 sparse cases (b / a / ab / idx / bias / cap / L1 / height-
+  sharded / fp32 output / DRAM-sharded output, QB2 and Galaxy columns) 0 / 13 exposed fabric off and on, K18 OK, doors
+  OK, posted output with the fence, deterministic, plan + build + audit <= 51 ms a case.
+- **Device:** DEVICE_T16.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
