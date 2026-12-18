@@ -45,7 +45,6 @@ USERS = 32  # the runner's users per pass (8-row blocks, 256-row passes)
 # lanes: runners of 4 / 8 / 16 / 32 users (8-row blocks: 32- to 256-row passes) sharing the 32-user runner's drafter
 # (weights, per-user caches) and MoE weights, one trace each; a round runs on the smallest lane holding its live rows
 # (vLLM packs the running requests into rows 0 ..), so a few users do not pay for a 256-row pass
-PREFILL_LOG = os.environ.get("DFLASH_PREFILL_LOG", "0") == "1"  # log each prefill call's time (synchronizes)
 # compare the on-device prompt features with the host-built ones (reads them back; slow, for checking only)
 FEAT_CHECK = os.environ.get("DFLASH_FEAT_CHECK", "0") == "1"
 RING = int(
@@ -97,7 +96,6 @@ LANE_EARLY = os.environ.get("DFLASH_LANE_EARLY", "0") == "1"
 # round, the last one enqueued on any lane since no prefill, had every row live and wrote on the device exactly the
 # (token, position) each row starts from now (as the early round would use them; rows keep that round's lane order)
 INSKIP = os.environ.get("DFLASH_INSKIP", "0") == "1"
-INSKIP_CHECK = os.environ.get("DFLASH_INSKIP_CHECK", "0") == "1"  # (diagnosis: compare the device inputs, blocking)
 # (DFLASH_DEV_LOOK, with DFLASH_LOOKUP) lane rounds take their prompt-lookup drafts from a lookup on the device
 # (dflash/devlook.py: a token history per request on the device, appended by each round's acceptance; the lookup and its
 # acceptance gate run at the start of each round) instead of the host's _lookup: a round queued early (LANE_EARLY) has
@@ -118,7 +116,6 @@ KVX_CHECK = os.environ.get("DFLASH_KVX_CHECK", "0") == "1"
 # prompt lookup for batch-1 rounds: when the request's tokens (prompt + output) end in a suffix seen earlier, at least
 # LOOKUP_MIN tokens long, the round verifies the 7 tokens after that earlier occurrence instead of the drafter's
 LOOKUP = os.environ.get("DFLASH_LOOKUP", "0") == "1"
-GAPT = os.environ.get("DFLASH_GAPT", "0") == "1"
 # (lv) DFLASH_B1TAB: device-resident batch-1 tables per request (verify page table per row, drafter and sliding
 # tables per drafter cache): switching the batch-1 runner to another row is a device copy instead of host writes,
 # which queue behind a running round and hold the host. DFLASH_TABSTAT: count / time the batch-1 table writes.
@@ -314,7 +311,6 @@ if PREFILL_HOLD > 0:
     except Exception as _e:
         print(f"DFLASH_PREFILL_HOLD patch failed: {_e!r}", flush=True)
 # lookup rounds skip the draft (~4.9 vs ~5.7 ms): take one when its tokens per round beat GATE x the drafter's
-LTRACE = os.environ.get("DFLASH_LTRACE", "0") == "1"  # (diagnosis) per lane round timing lines
 BA_SORT = os.environ.get("DFLASH_BA_SORT", "0") == "1"  # compacted lane rows by position, longest first
 COMPACT = os.environ.get("DFLASH_COMPACT", "1") == "1"  # batched rounds pack the live rows into the smallest lane
 
@@ -416,9 +412,6 @@ CHAIN = os.environ.get("DFLASH_CHAIN", "0") == "1"
 LOOKUP_SHADOW = os.environ.get("DFLASH_LOOKUP_SHADOW", "0") == "1"
 LOOKUP_SURE = int(os.environ.get("DFLASH_LOOKUP_SURE", "16"))  # a match this long takes a lookup round regardless
 LOOKUP_EXPLORE = int(os.environ.get("DFLASH_LOOKUP_EXPLORE", "8"))  # gated candidates before a lookup round anyway
-ROUND_TIMING = (
-    os.environ.get("DFLASH_ROUND_TIMING", "0") == "1"
-)  # synchronize each batch-1 round (diagnosis only)  # longest backward match measured
 
 
 # (DFLASH_L1_FENCE=bytes per bank, _l1_fence_set; default 0 = off) free L1 kept above the prefill ops' l1_end for the
@@ -1794,8 +1787,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         _rt3 = time.perf_counter() if RT else 0.0
         if COMPACT and lk_all is None and isk_order is not None:
             self._bstats["inskip"] = self._bstats.get("inskip", 0) + 1  # (the device wrote these inputs)
-            if INSKIP_CHECK:
-                self._inskip_check(r, starts, lasts)
         else:
             r._set_inputs(starts, lasts)
         if RT:
@@ -2238,8 +2229,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         self._b1_draft_table(self._phys[u])
         self._b1_swa(self._phys[u])
         self._samp_b1(u)
-        if GAPT and getattr(self, "_gt", None) is not None:
-            self._gt["b1"] = time.perf_counter()
         look = self._lookup_pre(u, int(anchor), int(pos)) if LOOKUP and r.lookup_trace is not None else None
         if (
             B1_LOOK16
@@ -2257,7 +2246,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             self._b1_seq += 1
             self._bstats["rounds"] += 1
             self._t_coll = None
-            self._gt = None
             if getattr(self, "_l16", None) is None:
                 self._l16 = set()
             self._l16.add(self._b1_seq)
@@ -2270,8 +2258,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             return u, host, event, self._b1_seq, 1 + self._lsrc
         if LOOKUP_KX and look is not None:  # (the batch-1 runner's 8-row verify: the first 7 lookup tokens)
             look = look[:K]
-        if GAPT and getattr(self, "_gt", None) is not None:
-            self._gt["lk"] = time.perf_counter()
         if look is not None:
             probe = None
             if os.environ.get("DFLASH_LOOKUP_CHECK", "0") == "1":
@@ -2294,28 +2280,11 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     self._lstat["crit_l"] = self._lstat.get("crit_l", 0.0) + (t_l - self._t_coll) * 1e3
                     self._lstat["crit_ln"] = self._lstat.get("crit_ln", 0) + 1
                 self._t_coll = None
-            if GAPT and getattr(self, "_gt", None) is not None:
-                g = self._gt
-                g["enq"] = time.perf_counter()
-                self._gt = None
-                ks = ["res", "coll", "qn", "launch", "b1", "lk", "enq"]
-                if all(k in g for k in ks) and g["enq"] - g["res"] < 0.02:
-                    acc = self._lstat.setdefault("gapt", [0.0] * (len(ks) - 1) + [0])
-                    for i in range(len(ks) - 1):
-                        acc[i] += (g[ks[i + 1]] - g[ks[i]]) * 1e3
-                    acc[-1] += 1
             t_e8 = time.perf_counter()
             host, event = r._enqueue_lookup([int(anchor)] + look)
             z_ = self._lstat.setdefault("l8_enq", [0.0, 0])  # (host ms of the 8-row lookup round's enqueue)
             z_[0] += (time.perf_counter() - t_e8) * 1e3
             z_[1] += 1
-            if GAPT:
-                self._lstat["gapt_enq"] = self._lstat.get("gapt_enq", 0.0) + (time.perf_counter() - t_l) * 1e3
-            if ROUND_TIMING:
-                t_e = time.perf_counter()
-                ttnn.event_synchronize(event)
-                self._lstat["t_look_launch"] = self._lstat.get("t_look_launch", 0.0) + (t_e - t_l) * 1e3
-                self._lstat["t_look"] = self._lstat.get("t_look", 0.0) + (time.perf_counter() - t_l) * 1e3
             return u, host, event, self._b1_seq, 1 + self._lsrc
         if not B1_DEVIN or self._b1_dev != (u, int(anchor), int(pos)) or r.round_trace is None:
             # (else the previous round's verify pass wrote these inputs on the device: host writes of them would
@@ -2346,11 +2315,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 host, event = r._enqueue_round4()
             else:
                 host, event = r._enqueue_round()
-            if ROUND_TIMING:
-                t_e = time.perf_counter()
-                ttnn.event_synchronize(event)
-                self._lstat["t_draft_launch"] = self._lstat.get("t_draft_launch", 0.0) + (t_e - t_l) * 1e3
-                self._lstat["t_draft"] = self._lstat.get("t_draft", 0.0) + (time.perf_counter() - t_l) * 1e3
         else:  # (before the warmup's capture)
             r.compile()
             host, event = r.verify.result.cpu(), None
@@ -2462,8 +2426,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     self._t_coll = time.perf_counter()
                     self._bstats["t_wait"] += self._t_coll - t_w
                 res = ttnn.to_torch(ttnn.get_device_tensors(host)[0]).reshape(-1).long().tolist()
-                if GAPT:
-                    self._gt = {"res": time.perf_counter()}
                 l16 = getattr(self, "_l16", None)
                 if l16 and seq in l16:  # (DFLASH_B1_LOOK16) [16 block tokens, 16 target argmaxes], host acceptance
                     l16.discard(seq)
@@ -2616,8 +2578,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     self._b1_dev = (u, *(int(x) for x in out[u].device_next()))
                 if cb is not None:
                     cb(u, out[u])
-            if GAPT and getattr(self, "_gt", None) is not None:
-                self._gt["coll"] = time.perf_counter()
             return out
         dr, post = (
             ttnn.to_torch(ttnn.get_device_tensors(h)[0]).reshape(-1).long().tolist() for h in pending["host"][:2]
@@ -2633,18 +2593,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 st_[1] += (t_r - t_s) * 1e3
                 st_[2] += len(rows)
                 st_[3] += sum(int(rows[u][1]) for u in rows) // max(1, len(rows))
-                if LTRACE:  # per round: lane, live rows, sum of positions, device ms, rows with lookup drafts
-                    if getattr(self, "_ltf", None) is None:
-                        import socket as _sk  # (the container's host name: PIDs repeat across containers)
-
-                        self._ltf = open(
-                            f"/opt/tt-metal/models/ltrace_{os.environ.get('DFLASH_LTRACE_TAG') or _sk.gethostname()}_{os.getpid()}.txt",
-                            "a",
-                        )
-                    self._ltf.write(
-                        f"{U} {len(rows)} {sum(int(rows[u][1]) for u in rows)} {(t_r - t_s) * 1e3:.3f} "
-                        f"{len(pending.get('looks') or {})}\n"
-                    )
         B_ = pending.get("block", K + 1)
         col2, l2 = pending.get("col2") or {}, pending.get("l2") or {}
         out = {}
@@ -3130,10 +3078,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 self._index_now(s_)
         if left:
             raise RuntimeError(f"gpt-oss batched DFlash: prefill left prompts without a drafter context: {left}")
-        if PREFILL_LOG:
-            ttnn.synchronize_device(mesh)
-            logger.info(f"gpt-oss batched DFlash: prefill of {len(slots)} prompt(s) {[int(n) for n in prompt_lens]} "
-                        f"tokens: {(time.perf_counter() - t_pf) * 1e3:.1f} ms (taps deferred: {TAP_DEFER})")  # fmt: skip
         for s in slots:
             self._props[int(s)] = None
             self._withheld[int(s)] = False
@@ -3347,17 +3291,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         }
         for i, hook in hooks.items():
             model.layers[i].capture_input = hook
-        _pfd = int(os.environ.get("DFLASH_PF_DUMMY", "0"))  # (diagnosis: device-only prefill time, see _pf_dummy)
-        _pfd_on = False
-        if _pfd and PREFILL_LOG:
-            self._pfd_n = getattr(self, "_pfd_n", 0) + 1
-            _pfd_on = self._pfd_n % 2 == 0
-            if _pfd_on:
-                self._pf_block_patch()
-                ttnn.synchronize_device(r.mesh)
-                _pfd_t = self._pf_dummy(_pfd)
-                self._pfb = []
-        t0 = time.perf_counter()
         _pc0 = r.mesh.num_program_cache_entries()
         if SWR:
             if batched:
@@ -3389,16 +3322,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         for s_, _L, _lo in specs:  # (DEFIDX: the prompt's lookup index, while the device runs the prefill)
             if s_ is not None and s_ in self._idx_pending:
                 self._index_now(s_)
-        if PREFILL_LOG:
-            t1 = time.perf_counter()
-            ttnn.synchronize_device(r.mesh)
-            t2 = time.perf_counter()
-            if _pfd_on:
-                logger.info(f"DFLASH_PF_BLOCK {self._pfb}")
-                self._pfb = None
-                logger.info(f"DFLASH_PF_DUMMY tokens {tuple(tokens.shape)} cached {n_cached}: with {_pfd_t * 1e3:.1f} ms of "
-                            f"device work queued ahead: host dispatch {(t1 - t0) * 1e3:.1f} ms, total {(t2 - t0) * 1e3:.1f} "
-                            f"ms, device-only prefill ~{(t2 - t0) * 1e3 - _pfd_t * 1e3:.1f} ms")  # fmt: skip
         t_feat = t_ctx = 0.0
         _pc1 = r.mesh.num_program_cache_entries()
         for i, (slot, L, lo) in enumerate(specs):
@@ -3434,91 +3357,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             for x in v or ():
                 x.deallocate(True)
         self._sel_idx, self._sel_users = {}, []
-        if PREFILL_LOG:
-            ttnn.synchronize_device(r.mesh)
-            logger.info(f"gpt-oss batched DFlash: prefill forward {[L for _, L, _ in specs]}: host dispatch "
-                        f"{(t1 - t0) * 1e3:.1f} ms, device tail {(t2 - t1) * 1e3:.1f} ms, features {t_feat * 1e3:.1f} ms, "
-                        f"drafter context {(time.perf_counter() - tb) * 1e3 if specs else 0:.1f} ms (enqueue "
-                        f"{t_ctx * 1e3:.1f})")  # fmt: skip
         return out
-
-    def _pf_block_patch(self):
-        """(diagnosis, DFLASH_PF_DUMMY) wrap the ttnn calls that can wait on the device; while self._pfb is a list, every
-        call that takes > 2 ms is recorded with its caller (the prefill dispatched behind the dummy work: a blocking
-        call waits for it)."""
-        import sys
-
-        if getattr(self, "_pfb_patched", False):
-            return
-        self._pfb_patched, self._pfb = True, None
-        me = self
-
-        def wrap(name):
-            f = getattr(ttnn, name)
-
-            def g(*a, **k):
-                if me._pfb is None:
-                    return f(*a, **k)
-                t = time.perf_counter()
-                out = f(*a, **k)
-                dt = time.perf_counter() - t
-                if dt > 0.002:
-                    fr = sys._getframe(1)
-                    where = []
-                    for _ in range(3):
-                        if fr is None:
-                            break
-                        where.append(f"{fr.f_code.co_filename.split('/')[-1]}:{fr.f_lineno}")
-                        fr = fr.f_back
-                    me._pfb.append((name, round(dt * 1e3, 1), "<".join(where)))
-                return out
-
-            setattr(ttnn, name, g)
-
-        for name in (
-            "to_torch",
-            "from_torch",
-            "copy_host_to_device_tensor",
-            "to_device",
-            "synchronize_device",
-            "event_synchronize",
-            "deallocate",
-            "execute_trace",
-        ):
-            wrap(name)
-
-    def _pf_dummy(self, n):
-        """(diagnosis, DFLASH_PF_DUMMY=n) queue n 2048x2048 matmuls on the device and return their device time (measured
-        once). The prefill dispatched right after runs with the device never waiting on the host, so total - this is
-        the prefill's device-only time."""
-        mesh = self._dflash.mesh
-        if getattr(self, "_pfd_x", None) is None:
-            self._pfd_x = ttnn.from_torch(
-                torch.randn(1, 1, 2048, 2048),
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                device=mesh,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-            )
-            for _ in range(2):
-                ttnn.synchronize_device(mesh)
-                t = time.perf_counter()
-                self._pf_dummy_run(n)
-                ttnn.synchronize_device(mesh)
-                self._pfd_t = time.perf_counter() - t
-        t = time.perf_counter()
-        self._pf_dummy_run(n)
-        return self._pfd_t
-
-    def _pf_dummy_run(self, n):
-        y = self._pfd_x
-        for _ in range(n):
-            z = ttnn.matmul(y, self._pfd_x)
-            if y is not self._pfd_x:
-                y.deallocate(True)
-            y = z
-        if y is not self._pfd_x:
-            y.deallocate(True)
 
     def _traced(self):
         return any(lane.traces is not None for lane in self._lanes.values())
@@ -4311,8 +4150,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             p.offered = offer[u]
             out[u, : offer[u]] = torch.tensor(p.drafts[: offer[u]], dtype=torch.int32)
             valid[u] = offer[u]
-        if GAPT and getattr(self, "_gt", None) is not None:
-            self._gt["qn"] = time.perf_counter()
         if early is not None:  # (already queued row by row inside the collect)
             self._chain_pending = None
             if early["subs"]:
@@ -4534,8 +4371,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             if chain is not None:
                 ttnn.event_synchronize(chain["event"])
                 self._bstats["chain_dropped"] = self._bstats.get("chain_dropped", 0) + 1
-            if GAPT and getattr(self, "_gt", None) is not None:
-                self._gt["launch"] = time.perf_counter()
             pending = self._launch(nxt)
         pending["alloc"] = alloc
         if extra:
