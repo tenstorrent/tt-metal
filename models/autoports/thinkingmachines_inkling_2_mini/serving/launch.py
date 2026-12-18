@@ -45,6 +45,9 @@ def metadata(checkpoint, dest, standin):
         inkling_standin=standin,
     )
     if not standin:
+        # ModelConfig.get_sliding_window reads the standard HF spelling.
+        # Keep the original field as well for the Inkling text config.
+        config["sliding_window"] = text["sliding_window_size"]
         # All 48 logical visits follow the physical six-layer pattern.
         config["local_layer_ids"] = [i for i in range(config["num_hidden_layers"]) if i % 6 != 5]
     dest.mkdir(exist_ok=True, parents=True)

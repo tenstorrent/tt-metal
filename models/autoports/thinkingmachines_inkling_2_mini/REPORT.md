@@ -1,4 +1,4 @@
-Current item: run all 22 TTI parameter tests on 4def4a1d25f and measure serving | started 2026-12-18 18:46:48 UTC | next: check concurrent generation and session reuse then SWE-short | latest B1 32768 DRAM utilization: 44.69% at 6b2e9b058ab
+Current item: expose the sliding window through the pinned vLLM metadata reader and rerun all 22 tests | started 2026-12-18 18:49:10 UTC | next: measure serving and compare controls then SWE-short | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
 
 # Inkling 2 Mini on QB2
 
@@ -1078,3 +1078,7 @@ long
 14 of 17 long top-1 disagreements occur in the first full 128-token bucket. On the identical tail without the 32K insertion the first 32 rows had three disagreements vs nine after insertion. The 97th long logit alone contributed 2.092 of the total KL sum 8.090. None of these rows are dropped. Continue the investigation of accumulated drift.
 
 The API test, speed sweep, greedy and seeded HTTP checks, and two-task SWE smoke have been scheduled against the same frozen snapshot. Each phase measures its own host and device sampling counts. These are development measurements pending the accuracy work.
+
+### Server startup failure at 4def4a1d25f
+
+The 22-test runner launched at 18:47:45 UTC and stopped in worker initialization before HTTP readiness, 0/22 executed, no request counts. The hybrid adapter rejected the cache specification. The generated metadata had 48 layers and sliding_window_size=1024, and the CLI logged block size 128 and disable_hybrid_kv_cache_manager=False. vLLM 0.32.0 ModelConfig.get_sliding_window reads only sliding_window. The earlier CPU planner supplied a stand-in accessor that returned 1024, hiding that discrepancy. Keep the adapter guard. Expose both names in the generated text config and check the installed accessor on the actual parsed config. No weights or inference arithmetic change. Estimate 0.04 h plus a complete suite rerun. This run and its replacement cover the same model changes.

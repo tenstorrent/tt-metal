@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
@@ -62,6 +63,7 @@ def check_paging():
 
 def check_frontend():
     os.environ.update(VLLM_PLUGINS="none", HF_HUB_OFFLINE="1", HF_HUB_DISABLE_IMPLICIT_TOKEN="1")
+    from vllm.config import ModelConfig
     from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
     from vllm.parser.inkling import InklingParser
     from vllm.tokenizers import get_tokenizer
@@ -71,6 +73,9 @@ def check_frontend():
         dest = str(metadata(CHECKPOINT, Path(tmp), False))
         cfg = get_config(dest, trust_remote_code=False)
         assert cfg.architectures == [ARCH] and cfg.num_hidden_layers == 48 and cfg.vocab_size == VOCAB
+        model = SimpleNamespace(hf_text_config=cfg)
+        assert ModelConfig.get_sliding_window(model) == cfg.sliding_window_size == 1024
+        assert cfg.local_layer_ids == [i for i in range(48) if i % 6 != 5]
         tok = get_tokenizer(dest)
         assert len(tok) == VOCAB and tok.eos_token_id == cfg.eos_token_id
         messages = [dict(role="user", content="What time is it?")]
