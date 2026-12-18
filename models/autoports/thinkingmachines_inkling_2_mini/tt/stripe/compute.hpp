@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "../controller/compute.hpp"
-#ifdef INK_CTRL_PLANES
+#ifdef INK_LOCAL_CTRL
+#include "../controller/local.hpp"
+#elif defined(INK_CTRL_PLANES)
 #include "../controller/split.hpp"
 #endif
 #if defined(INK_STRIPE_PLANES) && defined(INK_WIDE_PIPE) && defined(INK_SHARED_COEFF) && defined(INK_STRIPE_REUSE) && \
@@ -36,6 +38,16 @@
 #endif
 
 namespace ink::stripe {
+#ifdef INK_LOCAL_CTRL
+// CB60 is free before QKV and between the attention TP and expert
+// phases. The down stream makes 36 groups of masks and the up stream
+// makes 12. Both retire complete rings on 16 and 24 page layouts.
+#if defined(INK_NARROW_COMPUTE) || defined(INK_LOCAL_CTRL_PROBE)
+constexpr unsigned mask_slots = 3;
+#else
+constexpr unsigned mask_slots = 2;
+#endif
+#endif
 #if defined(INK_CORRECT_CTRL) && !defined(INK_TILED_PAIR)
 #error "Controller corrections require tiled inputs"
 #endif
@@ -665,7 +677,10 @@ inline void compute(
 #elif defined(INK_TILED_PAIR)
             reconfig_data_format<SrcOrder::Reverse>(9, 15);
             pack_reconfig_data_format(16);
-#ifdef INK_CTRL_PLANES
+#ifdef INK_LOCAL_CTRL
+            reconfig_data_format<SrcOrder::Reverse>(9, 60);
+            control::local_projection<9, 15, 60, 16, 36, 6, 1, true, true, mask_slots>();
+#elif defined(INK_CTRL_PLANES)
             control::split_project<9, 15, 16, 36, 6, INK_CTRL_PLANES>();
 #else
             project<9, 15, 16, 36, 6>();
@@ -744,11 +759,18 @@ inline void compute(
         reconfig_data_format<SrcOrder::Reverse>(14, 15);
         pack_reconfig_data_format(11);
 #endif
+#ifdef INK_LOCAL_CTRL
+        reconfig_data_format<SrcOrder::Reverse>(14, 60);
+        matmul_block_init(14, 60);
+#else
         matmul_block_init(14, 15);
+#endif
         for (unsigned half = 0; half < 2; ++half) {
             up.reserve_back(3);
             tile_regs_acquire();
-#ifdef INK_CTRL_PLANES
+#ifdef INK_LOCAL_CTRL
+            control::masked_up_half<14, 60, mask_slots>(weights.get_tile_address(half * 6), half);
+#elif defined(INK_CTRL_PLANES)
             // Six tiles per pass fit the same weight ring as the down
             // stream. Keep all three output columns live until activation.
             for (unsigned pass = 0; pass < INK_CTRL_PLANES; ++pass) {
@@ -795,8 +817,13 @@ inline void compute(
             up.push_back(3);
 #ifdef INK_APPLY_SFPU
             if (staged && !half) {
+#ifdef INK_LOCAL_CTRL
+                reconfig_data_format<SrcOrder::Reverse>(14, 60);
+                matmul_block_init(14, 60);
+#else
                 reconfig_data_format<SrcOrder::Reverse>(14, 15);
                 matmul_block_init(14, 15);
+#endif
             }
 #endif
             pack_mark(9 + half);

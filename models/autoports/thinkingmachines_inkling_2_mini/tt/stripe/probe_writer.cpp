@@ -22,7 +22,12 @@ void kernel_main() {
     result.wait_front(3);
     ink::stripe::stamp(12);
     for (unsigned r = 0; r < rows; ++r) {
+#ifdef INK_LOCAL_CTRL_PROBE
+        noc_async_write(result.get_read_ptr() + r * 384, dst.get_noc_addr(r, i * 192), 192);
+        noc_async_write(result.get_read_ptr() + r * 384 + 192, dst.get_noc_addr(rows + r, i * 192), 192);
+#else
         noc_async_write(result.get_read_ptr() + r * 192, dst.get_noc_addr(i / 24 * rows + r, i % 24 * 192), 192);
+#endif
     }
     noc_async_write_barrier();
     result.pop_front(3);

@@ -137,6 +137,7 @@ def check(mesh, ckpt, w, visit, rows, mlp, pipe, modes, compare, profile):
             errors.append(float((actual[0] + low[0] - ref).norm() / ref.norm()))
     print("front_us", visit, rows, mlp, round(us, 2), "relative", errors)
     assert max(errors) < 0.015
+    return out, low_x
 
 
 if __name__ == "__main__":

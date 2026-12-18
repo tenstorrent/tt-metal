@@ -37,7 +37,7 @@ def combine(tensor, rows):
     return tensor[:, :2] + tensor[:, 2:]
 
 
-def program(x, w, out, rows, depth, single, local, quad):
+def program(x, w, out, rows, depth, single, local, quad, *, decoder=False):
     import ttnn
 
     from ..layer import buffer, kernel, workers
@@ -54,6 +54,9 @@ def program(x, w, out, rows, depth, single, local, quad):
         ("INK_MASK_LOCAL", str(int(local))),
         ("INK_MASK_QUAD", str(int(quad))),
     ]
+    if decoder:
+        assert (rows, depth, single, local, quad) == (1, 24, False, True, True)
+        flags.append(("INK_MASK_DECODER", "1"))
     file = "../controller/local.cpp"
     return ttnn.ProgramDescriptor(
         kernels=[
@@ -78,7 +81,7 @@ def program(x, w, out, rows, depth, single, local, quad):
         cbs=[
             buffer(cores, 0, ttnn.bfloat16, rows * depth),
             buffer(cores, 1, ttnn.bfloat16, 16 if depth == 24 else 12),
-            buffer(cores, 2, ttnn.bfloat16, 16),
+            buffer(cores, 2, ttnn.bfloat16, 72 if decoder else 16),
             buffer(cores, 16, ttnn.float32, 6 if depth == 2 else rows),
         ],
         semaphores=[],

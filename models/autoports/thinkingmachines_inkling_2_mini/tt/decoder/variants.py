@@ -17,6 +17,8 @@ VARIANTS = (
     "INK_MOE_AHEAD",
     "INK_WIDE_GATE_PAIR",
     "INK_LOCAL_QKV",
+    "INK_LOCAL_CTRL",
+    "INK_LOCAL_WO",
     "INK_LOW_REL",
     "INK_WIDE_SFEXP",
     "INK_WIDE_SFCAST",
@@ -162,6 +164,10 @@ VARIANTS = (
 def schedule(variant, rows):
     """Row-dependent transfers and reductions leave the arithmetic unchanged."""
     skip = set()
+    if "INK_LOCAL_WO" in variant:
+        skip.add("INK_WO_SUM")
+    if "INK_LOCAL_CTRL" in variant:
+        skip.add("INK_CTRL_TINY")
     if rows == 1:
         skip.add("INK_MOE_ROWSEND")
     else:

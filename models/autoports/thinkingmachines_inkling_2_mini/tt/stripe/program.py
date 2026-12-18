@@ -35,7 +35,20 @@ def buffers(cores, *, tiny=False):
 
 
 def probe_descriptor(
-    mesh, states, params, weight, out, groups, blocks, mlp, controlled, rows, *, counters=None, variant=()
+    mesh,
+    states,
+    params,
+    weight,
+    out,
+    groups,
+    blocks,
+    mlp,
+    controlled,
+    rows,
+    *,
+    counters=None,
+    variant=(),
+    paired_local=False,
 ):
     assert groups in (1, 3) and 1 <= blocks <= 5
     coords, cores = workers(24 * groups)
@@ -68,6 +81,9 @@ def probe_descriptor(
             )
         )
     flags = [(k, "1") for k in variant]
+    if paired_local:
+        assert "INK_LOCAL_CTRL" in variant and controlled and mlp and rows == 16
+        flags.append(("INK_LOCAL_CTRL_PROBE", "1"))
     cargs = [(c, [i, blocks, int(controlled), rows]) for i, c in enumerate(coords)]
     return ttnn.ProgramDescriptor(
         kernels=[
@@ -84,6 +100,7 @@ def probe_descriptor(
         ],
         cbs=[
             *buffers(cores),
+            *([buffer(cores, 60, ttnn.bfloat16, 24)] if paired_local else []),
             buffer(cores, 16, ttnn.float32, 1),
             *([buffer(cores, 39, ttnn.uint32, 1)] if counters is not None else []),
         ],

@@ -22,6 +22,8 @@ from .program import front
 
 class Workspace:
     def __init__(self, mesh, rows, variant=()):
+        if "INK_LOCAL_WO" in variant:
+            variant = tuple(k for k in variant if k != "INK_WO_SUM")
         self.variant = variant
         wide_options = {
             "INK_WIDE_FAST",
@@ -134,7 +136,8 @@ class Workspace:
                 or (bool(prior) and not mlp and "qkv_planes" not in w)
                 or (mlp and self.rows >= 512 and len(inputs) >= 3)
             )
-            if share and not (prior and "ctrl_planes" in w) and (mlp or "INK_LOCAL_QKV" not in self.variant):
+            private_ctrl = prior and ("ctrl_planes" in w or "INK_LOCAL_CTRL" in self.variant)
+            if share and not private_ctrl and (mlp or "INK_LOCAL_QKV" not in self.variant):
                 variant = self.variant if "INK_WIDE_PIPE" in self.variant else (*self.variant, "INK_WIDE_PIPE")
                 if plain and "INK_ROW_PULL" not in variant:
                     variant = (*variant, "INK_ROW_PULL")
@@ -191,6 +194,7 @@ class Workspace:
                 self.partial,
                 low=self.low_wo,
                 planes=w.get("wo_planes", 1),
+                local="INK_LOCAL_WO" in self.variant,
             )
         timed(
             "project_tp_conv" if projection else "attn_tp_conv",

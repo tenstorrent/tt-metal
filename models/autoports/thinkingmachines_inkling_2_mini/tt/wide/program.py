@@ -80,6 +80,13 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None, co
         raise ValueError("Local K masks require ordinary weights and paired inputs")
     if not share:
         flags = [f for f in flags if f[0] != "INK_WIDE_SHARE_W"]
+    local_ctrl = "INK_LOCAL_CTRL" in variant and controlled
+    if local_ctrl:
+        from ..controller.planes import validate_local_controller
+
+        validate_local_controller(w, variant)
+    else:
+        flags = [f for f in flags if f[0] != "INK_LOCAL_CTRL"]
     if controlled and "ctrl_planes" in w:
         from ..controller.planes import controller_flag
 
@@ -111,7 +118,7 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None, co
             *([buffer(cores, 18, ttnn.float32, 2)] if split else []),
             buffer(cores, 1, ttnn.bfloat16, 216),
             *strips,
-            *([buffer(cores, 60, ttnn.bfloat16, 16)] if local_qkv else []),
+            *([buffer(cores, 60, ttnn.bfloat16, 16)] if local_qkv or local_ctrl else []),
             *([buffer(cores, 39, ttnn.uint32, 1)] if metrics else []),
             *([buffer(cores, 19, ttnn.bfloat16, 2)] if pipe else []),
             buffer(cores, 16, ttnn.float32, 1),

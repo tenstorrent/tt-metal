@@ -734,3 +734,92 @@ of eight operations per trace and rejected twelve. Use sixteen and
 select --both to exercise both sets of projections in a single run.
 No performance measurement or correctness conclusion from that run.
 Estimate 0.01 agent h for this fix and 0.03 device h for the rerun.
+
+## Distributed front and local mask results
+
+Log 7a51c05525-1797635464, 23:11 UTC, 0.0133 device h and about
+0.015 agent h for the comparison against 7c272f2dfb-1797632540.
+Baseline extras were INK_CTRL_SFPU, INK_CTRL_STREAM, INK_ROW_STREAM,
+INK_ROW_PULL, INK_ROW_SPLIT, INK_ROW_BLOCK and INK_ROW_ACK. Add
+the same six flags as the replicated prompt sweep at 18ecf1a5448.
+All 24 distributed results and profiled replays agreed exactly with
+their corresponding replicated outputs. All 24 relative error vectors
+also matched the previous log. This last comparison is between jobs,
+so it compares the reported metrics only.
+
+| 2048 rows | QKV before µs | QKV after | MLP before | MLP after | Total saved |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 18 | 3886.19 | 3210.65 | 1203.67 | 1017.53 | 861.68 |
+| 23 | 4014.47 | 3365.22 | 1195.06 | 1027.17 | 817.14 |
+| 5 | 2097.08 | 1956.85 | 496.13 | 473.27 | 163.09 |
+| 47 | 2611.84 | 2342.15 | 714.36 | 661.04 | 323.01 |
+
+For 24 controlled visits at 2048 prompt rows that projects to
+19.6–20.7 ms of savings. The three earlier estimates totalled
+9.4–15.2 ms, excluding product and row-conversion changes. At
+512 rows visits 18/23 saved 232/204 µs. At 128 rows the replicated
+MLP remained faster by 78–103 µs.
+
+Log 686998fe23-1797635750, 23:15 UTC, 0.0074 device h. About
+0.02 agent h including the trace-count repair and result review.
+The --both test used visits 0, 5, 18, 23, 47, 30, 35 and 41 for WO
+and the five eligible visits for the controller. All 39 comparisons
+between expanded and locally generated K-major masks agreed exactly
+over 23,986,176 values. All outputs repeated bitwise across the
+trace. Every n=8 term error against the BF16 operands multiplied
+in FP64 was below 4e-6. The last two columns report median relative
+norms versus those operands and versus the original unrounded inputs.
+
+| Projection | Ordinary µs | Expanded µs | Local µs | Term error | Merged error |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| WO 16 rows | 20.97 | 82.90 | 40.39 | 3.00e-6 | 3.93e-6 |
+| WO 16 rows, four sums | 20.97 | 82.62 | 41.54 | 9.33e-7 | 2.68e-6 |
+| WO four tiles | 70.28 | 110.68 | 93.43 | 2.43e-6 | 3.76e-6 |
+| Down | 13.14 | 43.62 | 41.47 | 2.76e-6 | 3.29e-6 |
+| Down, four sums | 13.14 | 43.10 | 41.41 | 5.43e-7 | 1.68e-6 |
+| Six up columns | 12.78 | 42.41 | 27.47 | 8.26e-8 | 1.59e-6 |
+
+Local WO surpassed the 100 µs goal and saved 41 µs with four sums.
+Down saved only 1.7 µs against a projected 20+. Its local mask and
+FPU floors are 8.34/13.65 µs, leaving nearly 28 µs of overhead.
+Up saved 14.9 µs. Use local masks to avoid the extra resident banks
+and test the four-way reduction in both WO and down.
+
+## Integrate reusable masks into the diagnostic graph
+
+Start 23:16 UTC. Estimate 0.19 agent h and 0.025 device h for narrow,
+wide and direct equality checks. INK_LOCAL_WO and INK_LOCAL_CTRL are
+opt-in. Both require the original dense weight banks and paired
+activations. Keep four FP32 sums per output on WO and down, indexed
+by contraction lane modulo four. Merge as (0+1)+(2+3) on SFPU.
+The up projection keeps one full sum per column. Suppress tiny down
+and the overlapped WO reduction when their local flags are selected.
+
+On narrow WO, CB61 aliases CB0 after QKV and before MLP. Select three
+24-page slots and publish the eight active masks in each. The 24 K
+tiles complete eight full rotations. Controller masks use CB60 outside
+the local QKV, attention and expert lifetimes. Narrow uses three slots
+and wide uses two. The 36 down tiles and 12 up tiles both complete full
+rotations. Wide WO generates the 192 masks once for the whole launch,
+with two outputs and eight FP32 destinations per pass. The standalone
+wide WO CB allocation is 928 KiB. With fixed paired attention, FP32
+history, dual expert reads and both aliases, the fused decoder allocates
+1287 KiB of worker CBs plus 24 KiB small L1, leaving 17 KiB of the 1328
+KiB worker setting. This matches the layout without CB61.
+
+The measured narrow component savings against K-major expansion project
+to 48 × 41.08 + 24 × 2 × (1.69 + 14.94) µs, about 2.77 ms before
+changes to overlap and transfer schedules. The alternative pass-major
+banks and the TP path have different reduction orders and schedules.
+The exact tests compare the new narrow WO mask geometry with wide WO,
+and both corrected MLP terms on the two controller ring sizes, in
+addition to checking the complete visit on B1 and B16.
+
+Through 23:24 UTC about 0.13 agent h for integration and offline builds.
+The five native builds with INK_LOCAL_QKV, INK_LOCAL_WO, INK_LOCAL_CTRL,
+INK_MOE_PLANES, INK_MOE_CACHE, INK_MOE_AHEAD, INK_ROUTE_SUM,
+paired FP32 history and corrected attention passed for B1 and B16,
+with no whole-vector PACK spills. Summed object text was 144,564 and
+152,460 B respectively. The live program size still needs device
+verification. Five builds each for wide QKV, MLP, WO, direct WO and
+MLP probes passed. No serving default changes.

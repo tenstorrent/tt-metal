@@ -70,3 +70,20 @@ def controller_flag(weights, variant):
     if not {"INK_TILED_PAIR", "INK_CORRECT_CTRL"}.issubset(variant):
         raise ValueError("Controller planes require both input terms in tiled order")
     return "INK_CTRL_PLANES", str(n)
+
+
+def validate_local_output(weight, planes, corrected):
+    import ttnn
+
+    if not corrected or planes != 1 or weight.dtype != ttnn.bfloat16 or tuple(weight.shape) != (72, 768, 32):
+        raise ValueError("Local WO masks require paired inputs and one dense BF16 rank shard")
+
+
+def validate_local_controller(weights, variant):
+    import ttnn
+
+    weight = weights["controllers"]
+    if "ctrl_planes" in weights or weight.dtype != ttnn.bfloat16 or tuple(weight.shape) != (4 * 576, 32, 32):
+        raise ValueError("Local controller masks require the original BF16 bank")
+    if not {"INK_TILED_PAIR", "INK_CORRECT_CTRL"}.issubset(variant):
+        raise ValueError("Local controller masks require both input terms in tiled order")

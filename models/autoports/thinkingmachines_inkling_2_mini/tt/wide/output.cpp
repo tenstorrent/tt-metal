@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #ifdef COMPILE_FOR_TRISC
 #include "../kernels/gemm.hpp"
+#ifdef INK_LOCAL_WO
+#include "../controller/local.hpp"
+#endif
 #ifdef INKLING_LOW_WO
 #include "planes.hpp"
 #endif
@@ -45,12 +48,51 @@ void kernel_main() {
 #endif
     matmul_block_init(0, 1);
     w.wait_front(weight_tiles);
+#ifdef INK_LOCAL_WO
+    // The dense 24-tile bank stays resident until the masks are built.
+    // One expansion serves all high and low waves in the launch.
+    DataflowBuffer masks(60);
+    masks.reserve_back(192);
+    [[maybe_unused]] const auto source = w.get_tile_address(0);
+#ifdef TRISC_PACK
+    for (unsigned k = 0; k < 24; ++k) {
+        ink::control::scatter(
+            reinterpret_cast<const uint32_t*>(source + k * 2048),
+            reinterpret_cast<uint32_t*>(masks.get_write_ptr() << 4) + k * 4096,
+            true);
+    }
+#endif
+    masks.push_back(192);
+    masks.wait_front(192);
+    reconfig_data_format<SrcOrder::Reverse>(0, 60);
+    matmul_block_init(0, 60);
+#endif
     for (unsigned start = 0; start < blocks; start += wave) {
         x.wait_front(pitch * 24);
         out.reserve_back(wave);
 #ifdef INKLING_LOW_WO
         pair.reserve_back(pitch);
         for (unsigned z = 0; z < 2; ++z) {
+#ifdef INK_LOCAL_WO
+            for (unsigned first = 0; first < wave; first += 2) {
+                tile_regs_acquire();
+                for (unsigned k = 0; k < 24; ++k) {
+                    for (unsigned lane = 0; lane < 8; ++lane) {
+                        const unsigned src = k * pitch + z * wave + first;
+                        const unsigned mask = k * 8 + lane;
+                        matmul_block(0, 60, src, mask, lane % 4, 0, 1, 1, 1);
+                        matmul_block(0, 60, src + 1, mask, 4 + lane % 4, 0, 1, 1, 1);
+                    }
+                }
+                ckernel::merge_dense_tile<0>();
+                ckernel::merge_dense_tile<4>();
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile(0, 17);
+                pack_tile(4, 17);
+                tile_regs_release();
+            }
+#else
             tile_regs_acquire();
 #ifdef INK_WO_PLANES
             for (unsigned pass = 0; pass < INK_WO_PLANES; ++pass) {
@@ -73,6 +115,7 @@ void kernel_main() {
                 pack_tile(j, 17);
             }
             tile_regs_release();
+#endif
         }
         ink::wide::combine(pair, out, wave);
 #else
@@ -96,6 +139,9 @@ void kernel_main() {
         x.pop_front(pitch * 24);
         out.push_back(wave);
     }
+#ifdef INK_LOCAL_WO
+    masks.pop_front(192);
+#endif
     w.pop_front(weight_tiles);
 #else
     constexpr auto a = TensorAccessorArgs<0>();

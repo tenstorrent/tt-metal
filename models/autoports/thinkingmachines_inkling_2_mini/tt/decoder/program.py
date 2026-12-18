@@ -27,6 +27,7 @@ def buffers(
     float_ring=False,
     tiny=False,
     expert_planes=False,
+    local_wo=False,
 ):
     if stripe:
         from ..stripe.program import buffers as front_buffers
@@ -88,8 +89,19 @@ def buffers(
         ],
     )
     experts = moe_buffers(cores)
+    # The complete QKV input retires before SDPA. Its next producer
+    # waits for WO and the attention TP reduction before the MLP.
+    inputs = buffer(cores, 0, ttnn.bfloat16, 72)
+    if local_wo:
+        inputs = ttnn.CBDescriptor(
+            total_size=72 * 2048,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048) for i in (0, 61)
+            ],
+        )
     return [
-        buffer(cores, 0, ttnn.bfloat16, 72),
+        inputs,
         weights,
         shared,
         activation,
@@ -204,6 +216,18 @@ def descriptor(
     if expert_planes and {"INK_MOE_ROWSEND", "INK_MOE_ROWCAST"}.intersection(variant):
         raise ValueError("The row exchange and expert planes need the same workspace")
     compute_flags = [(name, "8" if name == "INK_MOE_PLANES" else "1") for name in variant]
+    local_wo = "INK_LOCAL_WO" in variant
+    local_ctrl = "INK_LOCAL_CTRL" in variant
+    if local_wo:
+        from ..controller.planes import validate_local_output
+
+        validate_local_output(w["o"], w.get("wo_planes", 1), "INKLING_LOW_WO" in variant)
+    if local_ctrl and ctrl:
+        from ..controller.planes import validate_local_controller
+
+        if not {"INK_STRIPE", "INK_RESIDENT"}.issubset(variant):
+            raise ValueError("Local controller masks require resident striped projections")
+        validate_local_controller(w, variant)
     if "wo_planes" in w:
         n = w["wo_planes"]
         if "INKLING_LOW_WO" not in variant or n not in (2, 4, 8):
@@ -233,7 +257,7 @@ def descriptor(
         if n not in (2, 4, 8) or tuple(w["router"].shape) != (4 * n, 2304, 32):
             raise ValueError("Wrong router bank size")
         compute_flags.append(("INK_ROUTE_PLANES", str(n)))
-    tiny = "INK_CTRL_TINY" in variant and batch <= 4
+    tiny = "INK_CTRL_TINY" in variant and batch <= 4 and not local_ctrl
     if tiny:
         if not {"INK_STRIPE", "INK_TILED_PAIR", "INK_CORRECT_CTRL"}.issubset(variant):
             raise ValueError("Eight-row down tiles require two-term controller stripes")
@@ -287,7 +311,8 @@ def descriptor(
             paired=paired,
             float_ring=float_ring,
             tiny=tiny,
-            expert_planes=expert_planes or "INK_LOCAL_QKV" in variant,
+            expert_planes=expert_planes or "INK_LOCAL_QKV" in variant or local_ctrl,
+            local_wo=local_wo,
         ),
         sem,
         extra_semaphores=semaphores(cores),

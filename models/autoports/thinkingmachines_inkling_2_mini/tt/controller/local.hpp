@@ -45,9 +45,10 @@ inline void merge_dense() {
 }  // namespace ckernel::sfpu
 #endif
 namespace ckernel {
+template <unsigned First = 0>
 inline void merge_dense_tile() {
     binop_with_scalar_tile_init();
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, merge_dense, (8), 0, VectorMode::RC));
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, merge_dense, (8), First, VectorMode::RC));
 }
 }  // namespace ckernel
 
@@ -61,10 +62,13 @@ template <
     unsigned Block,
     unsigned Rows,
     bool Local,
-    bool Quad>
+    bool Quad,
+    unsigned Slots = 2,
+    unsigned Step = 8>
 inline void local_projection() {
     static_assert(K % Block == 0 && (Rows == 1 || Rows == 4));
     static_assert(!Quad || Rows == 1);
+    static_assert(Step >= 8 && K % Slots == 0);
     DataflowBuffer x(X), w(W), split(S), y(Y);
     matmul_block_init(X, S);
     tile_regs_acquire();
@@ -77,22 +81,22 @@ inline void local_projection() {
         }
         for (unsigned j = 0; j < Block; ++j) {
             if constexpr (Local) {
-                split.reserve_back(8);
+                split.reserve_back(Step);
 #ifdef TRISC_PACK
                 scatter(
                     reinterpret_cast<const uint32_t*>(src + j * 2048),
                     reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4),
-                    k + j < 2);
+                    k + j < Slots);
 #endif
-                split.push_back(8);
+                split.push_back(Step);
             }
-            split.wait_front(8);
+            split.wait_front(Step);
             for (unsigned lane = 0; lane < 8; ++lane) {
                 for (unsigned r = 0; r < Rows; ++r) {
                     matmul_block(X, S, (k + j) * Rows + r, lane, Quad ? lane % 4 : r, 0, 1, 1, 1);
                 }
             }
-            split.pop_front(8);
+            split.pop_front(Step);
         }
         if constexpr (Local) {
             w.pop_front(Block);
@@ -112,6 +116,29 @@ inline void local_projection() {
     y.push_back(Rows);
 }
 
+// Each up half uses the same two low-rank activation tiles, with three
+// pairs of weights. Leave DST0..2 live for the gate activation.
+template <unsigned X, unsigned S, unsigned Slots>
+inline void masked_up_half([[maybe_unused]] unsigned src, unsigned half) {
+    static_assert(6 % Slots == 0);
+    DataflowBuffer split(S);
+    for (unsigned j = 0; j < 6; ++j) {
+        split.reserve_back(8);
+#ifdef TRISC_PACK
+        scatter(
+            reinterpret_cast<const uint32_t*>(src + j * 2048),
+            reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4),
+            half == 0 && j < Slots);
+#endif
+        split.push_back(8);
+        split.wait_front(8);
+        for (unsigned lane = 0; lane < 8; ++lane) {
+            matmul_block(X, S, j % 2, lane, j / 2, 0, 1, 1, 1);
+        }
+        split.pop_front(8);
+    }
+}
+
 // Three columns of the forget projection followed by three gain columns.
 // Each pair of contraction tiles shares the same two activation tiles.
 template <unsigned X, unsigned W, unsigned S, unsigned Y, bool Local, bool Single>
@@ -124,29 +151,19 @@ inline void local_up() {
         if constexpr (Local || Single) {
             w.wait_front(6);
         }
-        [[maybe_unused]] unsigned src = 0;
         if constexpr (Local) {
-            src = w.get_tile_address(0);
-        }
-        for (unsigned j = 0; j < 6; ++j) {
-            if constexpr (Single) {
-                matmul_block(X, W, j % 2, j, j / 2, 0, 1, 1, 1);
-            } else {
-                if constexpr (Local) {
-                    split.reserve_back(8);
-#ifdef TRISC_PACK
-                    scatter(
-                        reinterpret_cast<const uint32_t*>(src + j * 2048),
-                        reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4),
-                        half == 0 && j < 2);
-#endif
-                    split.push_back(8);
+            masked_up_half<X, S, 2>(w.get_tile_address(0), half);
+        } else {
+            for (unsigned j = 0; j < 6; ++j) {
+                if constexpr (Single) {
+                    matmul_block(X, W, j % 2, j, j / 2, 0, 1, 1, 1);
+                } else {
+                    split.wait_front(8);
+                    for (unsigned lane = 0; lane < 8; ++lane) {
+                        matmul_block(X, S, j % 2, lane, j / 2, 0, 1, 1, 1);
+                    }
+                    split.pop_front(8);
                 }
-                split.wait_front(8);
-                for (unsigned lane = 0; lane < 8; ++lane) {
-                    matmul_block(X, S, j % 2, lane, j / 2, 0, 1, 1, 1);
-                }
-                split.pop_front(8);
             }
         }
         if constexpr (Local || Single) {

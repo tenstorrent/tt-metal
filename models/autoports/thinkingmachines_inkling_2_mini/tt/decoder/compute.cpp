@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../kernels/front.hpp"
 #include "../controller/compute.hpp"
-#ifdef INK_WO_PLANES
+#ifdef INK_LOCAL_WO
+#include "../controller/local.hpp"
+#elif defined(INK_WO_PLANES)
 #include "../controller/split.hpp"
 #endif
 #include "../attention/sdpa_compute.hpp"
@@ -145,7 +147,13 @@ void kernel_main() {
     reconfig_data_format<SrcOrder::Reverse>(3, 1);
 #ifdef INKLING_LOW_WO
     pack_reconfig_data_format(17);
-#ifdef INK_WO_PLANES
+#ifdef INK_LOCAL_WO
+    // CB61 aliases all 72 retired QKV input tiles. Publish 24 pages
+    // per iteration, using the first eight for lane masks. All three
+    // slots complete eight full rotations before the MLP input arrives.
+    reconfig_data_format<SrcOrder::Reverse>(3, 61);
+    control::local_projection<3, 1, 61, 17, 24, 8, 1, true, true, 3, 24>();
+#elif defined(INK_WO_PLANES)
     control::split_project<3, 1, 17, 24, 8, INK_WO_PLANES>();
 #else
     project<3, 1, 17, 24, 8>();
