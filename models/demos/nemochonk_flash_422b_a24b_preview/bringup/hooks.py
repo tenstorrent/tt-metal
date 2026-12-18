@@ -87,6 +87,24 @@ class _RowBoundary:
         return host
 
 
+class _FullRowBoundary:
+    """fn(dctx, x) for a stateless step whose output is a full row: the reference [T, H] full row -> device ->
+    module -> its [T, W] output (identical on the TP chips of an SP row) in chunk order."""
+
+    def __init__(self, mesh, module):
+        self.mesh, self.module = mesh, module
+
+    def __call__(self, dctx, x):
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt import layout
+
+        xd = layout.full_row_to_device(self.mesh, x, dctx.start)
+        out = self.module(xd)
+        ttnn_free(xd)
+        host = layout.full_row_to_host(self.mesh, out, dctx.start)
+        ttnn_free(out)
+        return host
+
+
 class _StatefulBoundary:
     """fn(dctx, x) for a stateful step: the reference [T, H] full row -> device; the state as of dctx's prefix (the
     zero state at start 0) -> device; the module; its [T, H] output in chunk order. The state after the chunk stays
@@ -288,6 +306,14 @@ def device_component(mesh, spec, layer, step):
             c["router_bias_space"],
         )
         return _RouterBoundary(mesh, mod, c["n_routed_experts"])
+    if step == "latent_down":
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt.latent import TtLatentDown
+
+        ck = _checkpoint(spec)
+        assert ck.config["ffn_layer_types"][layer] == "moe", f"layer {layer}: no latent MoE"
+        p = _sublayer_prefix(ck.config, layer, "attn")
+        mod = TtLatentDown(mesh, ck[p + "routed_expert_down_proj.weight"])
+        return _FullRowBoundary(mesh, mod)
     raise NotImplementedError(f"implement stage: no device module for {step} yet")
 
 

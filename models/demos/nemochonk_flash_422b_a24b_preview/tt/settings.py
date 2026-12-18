@@ -83,6 +83,19 @@ TABLE = {
         "precision-bound: a bfp8 gate gives mean selection overlap 0.9949 on the layer-3 golden in the CPU model "
         "(fp32 gate 0.9992, gate 0.995)",
     ),
+    "LATENT_FIDELITY": Setting(
+        "HiFi4",
+        ("HiFi4", "HiFi3", "HiFi2", "LoFi"),
+        "ENGINEER rule 7: the latent MoE projections' matmuls (tt/latent.py)",
+    ),
+    "LATENT_FP32_ACC": Setting(True, (True, False), "ENGINEER rule 7: fp32 accumulation in the latent projections"),
+    "LATENT_WEIGHT_DTYPE": Setting(
+        "bfloat8_b",
+        ("bfloat8_b", "bfloat16"),
+        "C.dsa_moe.latent_down 2026-12-18: the latent down_proj [1536, 5632] (9 MB per MoE layer in bfp8, 17 MB in "
+        "bf16). bfp8 gives rel 0.0052 vs the fp32 step on the layer-3 golden (worst column 0.024); bf16 is the "
+        "precision the component gate models for an op step",
+    ),
 }
 
 MAX_PRECISION = {
@@ -100,6 +113,9 @@ MAX_PRECISION = {
     "ROUTER_FIDELITY": "HiFi4",
     "ROUTER_FP32_ACC": True,
     "ROUTER_WEIGHT_DTYPE": "bfloat16",
+    "LATENT_FIDELITY": "HiFi4",
+    "LATENT_FP32_ACC": True,
+    "LATENT_WEIGHT_DTYPE": "bfloat16",
 }
 
 settings = Settings("NEMOCHONK_FLASH_422B_A24B_PREVIEW_", TABLE, max_precision=MAX_PRECISION)

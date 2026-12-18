@@ -166,3 +166,18 @@
 - Gate: pcc 0.999792. Vs CPU: overlap 0.99981, matched rel 6.5e-5, rowsum err 3.6e-7. Vs golden: overlap 0.99906,
   rel 0.0017. layer4 overlap 0.99961 and mixed overlap 0.99961. auto_margin_min 3.00, host FLOPs 0, deterministic.
 - Re-run: `bfw job check --task C.dsa_moe.router --gate-only`.
+
+## C.dsa_moe.latent_down (2026-12-18)
+
+- `tt/latent.py:TtLatentDown`: one `ttnn.linear` of shortcut_norm's full row [640, 5632] with the replicated
+  down_proj^T [5632, 1536] (HiFi4, fp32 acc, bf16 out). Out: the full latent row [1, 1, 640, 1536] bf16, the same on
+  the 4 TP chips of an SP row, with no collective. This is the input the experts' dispatch reads.
+- Boundary: `bringup/hooks.py:_FullRowBoundary` (full row in, `layout.full_row_to_host` out). Weight key is
+  `layers.<attn sublayer>.routed_expert_down_proj.weight`. The linear_moe latent_down uses the same module.
+- Settings: `LATENT_FIDELITY` (HiFi4), `LATENT_FP32_ACC` (True), `LATENT_WEIGHT_DTYPE` (default bfloat8_b, MAX_PRECISION
+  bfloat16). The component gate models bf16 weights for an `op` step (`op` is not in tests.bfp8_kinds), giving a rel
+  limit of 0.0033. With bfp8 weights the device scored rel 0.0052 (column 192 0.024 > 0.0133) and failed,
+  auto_margin_min 0.56. With bf16 weights it passes. latent_up (also an `op` step) will hit the same limit.
+- Gate (bf16 weight): pcc 0.9999977. vs CPU rel 0.00168 (limit 0.0033), vs golden 0.00213 (limit 0.0053). layer4 /
+  mixed / small / big rel 0.0017. auto_margin_min 1.98, 1 ttnn op, host FLOPs 0.
+- Re-run: `bfw job check --task C.dsa_moe.latent_down --gate-only`.
