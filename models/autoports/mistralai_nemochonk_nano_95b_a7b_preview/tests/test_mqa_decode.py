@@ -252,6 +252,17 @@ def main_time():
                             for risc, evs in sorted(trc[core].items()):
                                 print(f"  DETAIL chip{chip} core{core} {risc}: "
                                       + " ".join(f"{e:x}@{(tt - t0c) & 0xFFFFFFFF}" for e, tt in evs), flush=True)
+            if os.environ.get("MQA_TRACE_DETAIL"):
+                # chip 0: per (risc, event) min / max over cores, ticks since the chip's first event
+                trc = trs[0]
+                t0c = min(tt for c in trc.values() for evs in c.values() for _, tt in evs)
+                dist = {}
+                for c in trc.values():
+                    for risc, evs in c.items():
+                        for e, tt in evs:
+                            dist.setdefault((risc, e), []).append((tt - t0c) & 0xFFFFFFFF)
+                for (risc, e), v in sorted(dist.items(), key=lambda kv: min(kv[1])):
+                    print(f"  DIST {risc} {e:x}: n={len(v)} min={min(v)} max={max(v)}", flush=True)
             tr = trs[0]
             # per (risc, event): max over cores of the time since the earliest event (wall-clock ticks)
             allt = [tt for c in tr.values() for evs in c.values() for _, tt in evs]

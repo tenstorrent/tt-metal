@@ -523,6 +523,7 @@ void kernel_main() {
             noc_async_write_barrier();
             noc_semaphore_inc(peer_addr(0, get_semaphore(s_merged)), 1);
             noc_async_atomic_barrier();
+            tr.mark(0x2A + rnd);
             if (g == 0) {
                 noc_semaphore_wait_min(L1W(get_semaphore(s_merged)), G * (rnd + 1));
                 cbarrier();
@@ -564,7 +565,9 @@ void kernel_main() {
                     res[2] = ties;
                     res[3] = left < mine[bt] ? left : mine[bt];  // this chip's tie quota
                 }
+                tr.mark(0x26 + rnd);
                 group_put(xb + 4 * (rnd ? X_RES2 : X_RES1), xb + 4 * (rnd ? X_RES2 : X_RES1), 16, s_glob);
+                tr.mark(0x28 + rnd);
             }
             noc_semaphore_wait_min(L1W(get_semaphore(s_glob)), rnd + 1);
         };
