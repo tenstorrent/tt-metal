@@ -506,10 +506,14 @@ def test_device_test_readback_untiles_the_float32_views(monkeypatch, tc, tp, bf8
 
 @pytest.fixture(scope="module")
 def vllm_kv():
-    return (
-        pytest.importorskip("vllm.v1.kv_cache_interface"),
-        pytest.importorskip("vllm.v1.core.kv_cache_utils"),
-    )
+    """(vllm.v1.kv_cache_interface, vLLM's hybrid model grouping _get_kv_cache_groups_uniform_page_size), which is in
+    vllm.v1.core.kv_cache_planning from vLLM 0.34 and in vllm.v1.core.kv_cache_utils before."""
+    kv_iface = pytest.importorskip("vllm.v1.kv_cache_interface")
+    try:
+        from vllm.v1.core.kv_cache_planning import _get_kv_cache_groups_uniform_page_size
+    except ImportError:
+        from vllm.v1.core.kv_cache_utils import _get_kv_cache_groups_uniform_page_size
+    return kv_iface, _get_kv_cache_groups_uniform_page_size
 
 
 @pytest.mark.parametrize("tc, tp, bf8, block, banks", LAYOUTS, ids=LAYOUT_IDS)
@@ -551,15 +555,17 @@ def test_specs_reject_unsupported_meshes(vllm_kv):
         qwen36_kv_cache_spec(tiny, 1, kv_bf8=False, mamba_block_size=4096)
 
 
-@pytest.mark.parametrize("tc, tp, bf8, block", SUPPORTED[:4], ids=IDS[:4])
-def test_vllm_groups_share_layer_slots(vllm_kv, tc, tp, bf8, block):
+@pytest.mark.parametrize("tc, tp, bf8, block, banks", LAYOUTS_27B, ids=LAYOUT_IDS_27B)
+def test_vllm_groups_share_layer_slots(vllm_kv, monkeypatch, tc, tp, bf8, block, banks):
     """vLLM's own grouping makes one attention group and three GDN groups of 16 layers with one page size, in the
     groups that PluginLayout (the device tests' stand-in for the plugin) forms."""
     from models.demos.blackhole.qwen36.tt.kv_cache_spec import qwen36_kv_cache_spec
 
-    kv_iface, kv_utils = vllm_kv
+    kv_iface, group = vllm_kv
+    monkeypatch.setenv(DRAM_BANKS_ENV, str(banks))
     specs = qwen36_kv_cache_spec(tc, tp, kv_bf8=bf8, mamba_block_size=32768)
-    groups = kv_utils._get_kv_cache_groups_uniform_page_size(specs)
+    assert {s.block_size for s in specs.values() if isinstance(s, kv_iface.FullAttentionSpec)} == {block}
+    groups = group(specs)
     attn_groups = [g for g in groups if isinstance(g.kv_cache_spec, kv_iface.FullAttentionSpec)]
     gdn_groups = [g for g in groups if isinstance(g.kv_cache_spec, kv_iface.MambaSpec)]
     assert len(attn_groups) == 1 and len(gdn_groups) == 3
@@ -570,18 +576,19 @@ def test_vllm_groups_share_layer_slots(vllm_kv, tc, tp, bf8, block):
     assert [tuple(g.layer_names) for g in gdn_groups] == stand_in.group_names
 
 
-@pytest.mark.parametrize("tc, tp, bf8, block", SUPPORTED, ids=IDS)
-def test_align_specs(vllm_kv, tc, tp, bf8, block):
+@pytest.mark.parametrize("tc, tp, bf8, block, banks", LAYOUTS, ids=LAYOUT_IDS)
+def test_align_specs(vllm_kv, monkeypatch, tc, tp, bf8, block, banks):
     """Mode "align": the state blocks have the attention block size (the plugin requires it), the MambaSpec asks for
     one prefill checkpoint block on block boundaries, and vLLM's grouping keeps one page size."""
     from models.demos.blackhole.qwen36.tt.kv_cache_spec import qwen36_kv_cache_spec
 
-    kv_iface, kv_utils = vllm_kv
+    kv_iface, group = vllm_kv
+    monkeypatch.setenv(DRAM_BANKS_ENV, str(banks))
     specs = qwen36_kv_cache_spec(tc, tp, kv_bf8=bf8, mamba_block_size=None, mamba_cache_mode="align")
     gdn = [s for s in specs.values() if isinstance(s, kv_iface.MambaSpec)]
     attn = [s for s in specs.values() if isinstance(s, kv_iface.FullAttentionSpec)]
     assert {s.block_size for s in attn} == {s.block_size for s in gdn} == {block}
     g = gdn[0]
     assert (g.mamba_cache_mode, g.num_prefill_checkpoint_blocks, g.prefill_checkpoint_alignment) == ("align", 1, block)
-    groups = kv_utils._get_kv_cache_groups_uniform_page_size(specs)
+    groups = group(specs)
     assert len({grp.kv_cache_spec.page_size_bytes for grp in groups}) == 1
