@@ -11177,35 +11177,46 @@ merge neither move happens (t5120 d3 keeps ibw 8: 65.32 against ibw 10 65.49).
 io (test_automatmul_io transpose_b + weight_tiles): 19 passed on QB2 and on the Galaxy. No kernel changed (no race or krn
 audit needed).
 
-**FIT-3b (FIT3, 2026-12-18; debug hook 1D_OVH=1 for the A / B): the 1D period from its parts, OVH out of the 1D price.**
-T = max(the traced launch floor FLOOR_A + FLOOR_B x cores, span + T_LAUNCH_1D_CYC / f + disp_bin / L_REPLAY)
-(cost1d.cpp period1d; cost2d::launch_floor). The parts:
-- the in-replay launch gap of a 1D program (last core's end -> the next call's kernels start, own clocks): BSM's N14
-  stamps on 1D programs, L1 output, 0.78-0.86 us at 1.35 GHz (§2.18 BSM; the DRAM-output 1.17-1.20 included the acked
-  writes' closing barrier, now FIT3's fence in the span); T_LAUNCH_1D_CYC = 1107 (0.82 us). sub84 (290056): the
-  in-replay period P 16.627 us less FIT3's span 15.834 = 0.79 us.
-- the replay boundary's share: each replay starts with the reset handshake and the first program's dispatch with its
-  binaries (N16's E). cmp4r gives E = 10 x (sust - P): sub84 5.26-5.30 us, QB2 t5120_m128 prep 7.6-9.4, Galaxy
-  tra_m32 prep 8.2-8.4; FLR's dispatch with binaries (dispatch_terms' disp_bin) prices them 5.70 / 8.43 / 7.18. Priced
-  as disp_bin / L_REPLAY, L_REPLAY = 10 (class M: the release protocol's 10-call trace).
-- per-tile clock offsets are not a part: they distorted only the raw-stamp reading of the gap (FIT-3 above); no
-  per-core term (the gap is flat over 20-110 cores, BSM; disp_bin carries the cores).
-OVH (1.53 us at 16 cores) for sub84 = 0.79 (launch) + 0.53 (E / 10) + 0.21 residual. Constant replacements fail the
-551 set: BANDS' T_LAUNCH_CYC 911 alone in 1D and 2D: stamped -0.017 / 0.070 (1D-strip QB2 -0.071 / 0.083); in 1D only
-+ REPLAY_US / 10: -0.012 / 0.067. With disp_bin / 10 the set is unchanged at three decimals (on 2acf10bb472: -0.010 /
-0.066, solved +0.003 / 0.056; 1D-strip QB2 stamped rms 0.046 -> 0.039 on the earlier merge). 2D keeps OVH (open:
-the same derivation needs 2D's own launch gap stamped).
-830 runs (2acf10bb472, on vs 1D_OVH=1): 2 picks move, 85 prices move (-1.3 % .. +1.2 %):
-- QB2 tra_m32 prep: pcn 2 ibw 16 on an 11 x 10 box (place 2) -> ibw 8 on an 11 x 3 box (13.51 -> 13.64): disp_bin
-  grows with the box's cores. Device (291412, die 0): both arms already plan pcn 2 ibw 8 on 32 cores: new 13.672 /
-  13.668, old 13.670 / 13.667 us; tt-metal 15.51.
-- QB2 q27_inproj_p128 in place: pcn 4 ibw 10 1 x 2 -> pcn 3 ibw 16 1 x 3 pad (47.33 -> 47.17). Device (291931, die 0, tree 9b262058407):
-  both arms plan pcn 3 ibw 16 1 x 3 on 44 cores (the harness's new pick): new 48.827 / 48.828, old 48.824 / 48.832 us;
-  tt-metal 64.30 / 64.26. tra_m32 prep again: new 13.664 / 13.665, old 13.665 / 13.663, tt-metal 15.52 / 15.47.
-  On the device's die the old arm already plans the new configs (the harness's QB2 column set is not the job die's),
-  so no measured pick is slower than old or than tt-metal; io 19 passed in both jobs.
-291412 also measured QB2 die 2 t5120_m128 prep (both arms ibw 8: 63.58 / 63.62 us, tt-metal 80.4); its earlier
-harness move came from door_kresp's 0.1 GHz grid step at 1.15 GHz, gone with 1D_KGRID.
+**FIT-3b (FIT3, 2026-12-18; debug hook 1D_OVH=1 for the A / B): the 1D period from its parts, OVH out of the 1D price;
+the replay boundary moved to the scorer (coordinator's decision, 2026-12-18).**
+Planner: T = max(the traced launch floor FLOOR_A + FLOOR_B x cores, span + T_LAUNCH_1D_CYC / f) (cost1d.cpp period1d,
+cost2d::launch_floor), in the model-like context FLR / TRC price: a model's trace replays a program many times, so the
+replay boundary is the timing protocol's, not the op's.
+- T_LAUNCH_1D_CYC = 1107 (0.82 us at 1.35 GHz), class H (stamped): the in-replay launch gap of a 1D program (last
+  core's end -> the next call's kernels start) in each core's own clock, BSM's N14 stamps on live 1D programs
+  (qb2-120-p11t03 d0, 2026-11-26; fp_model/bsm/design_218.md line 54, own1d.py): L1 output 0.78-0.86 us; 1107 is the
+  range's midpoint. **Stamped on a pre-fence tree** (acked output writes; its DRAM-output 1.17-1.20 us included the
+  closing write barrier, now FIT3's fence inside the span). Open (FIT-3c): re-stamp the 1D launch gap on current
+  kernels in own clocks (BSM's call-slot stamps, a 1D L1-output and a DRAM-output program) in the next device job of
+  whoever touches 1D. Check, not source: sub84 (290056) in-replay period P 16.627 us less FIT3's span 15.834 = 0.79.
+- Per-tile clock offsets are not a part (they distorted only the raw-stamp reading of the gap, FIT-3 above); no
+  per-core term (the gap is flat over 20-110 cores, BSM).
+Scorer (the comparison and accuracy tooling, where the protocol is known): the measured sustained time of the 10-call
+protocol = P + E / 10, E the replay boundary (TRC: DISP_RST_CYC reset wait + the first program's dispatch with
+binaries, dispatch::Terms::replay10 = E / TRACE_CALLS, reported, never priced). The accuracy compares the price with
+sust - replay10 of the same plan at the same clock, for every mode (BANDS now reports replay10 too:
+cost_bands Detail.replay10, planner terms; reporting only). Measured E agrees with TRC's dispatch with binaries: sub84
+5.26-5.30 us (disp_bin 5.70), QB2 t5120_m128 prep 7.6-9.4 (8.43), Galaxy tra_m32 prep 8.2-8.4 (7.18). Tools
+(FIT3's copies): scratchpad/fit3/h pharn.cpp (REPLAY10 line), acc0/reprice.py / an.py (r10 fields), acc0/stats.py
+(SCORER=1).
+551 set, head 5b552453350 (with BANDS' replay10 reporting) / this branch, stamped / solved:
+- raw (price vs sust): head -0.010 / 0.066, +0.004 / 0.056; branch -0.013 / 0.067, +0.000 / 0.057.
+- scorer (price vs sust - replay10): head +0.005 / 0.068, +0.019 / 0.061; branch +0.002 / 0.066, +0.016 / 0.058.
+  BANDS' bias vanishes as predicted (glx -0.024 -> -0.004, QB2 -0.024 -> -0.005, rms 0.040 / 0.046 -> 0.038 /
+  0.044); 1D-strip QB2 branch +0.008 / 0.038 (head raw -0.005 / 0.044); 2D moves +0.010 (glx +0.001 / 0.057, QB2
+  -0.006 / 0.070): its OVH lump still holds a replay share, priced in 2D's price and now subtracted by the scorer too
+  (open: the same split for 2D, with 2D's launch gap stamped).
+830 runs (5ca3698ac9f vs 5b552453350): 5 picks move, 85 prices move (all 1D, -7.2 % .. 0; the replay share's removal),
+1D_OVH=1 reproduces the head; determinism: two runs identical (332 + 498); krn audit fabric off / on: 857 programs OK,
+0 exposed, the differing files are the moved picks'.
+- QB2 q27_inproj_p128 in place: pcn 4 ibw 10 1 x 2 -> pcn 3 ibw 16 1 x 3 pad (47.33 -> 46.64). Device (291931, die
+  0): both arms already plan the new config: 48.827 / 48.828 against 48.824 / 48.832 us; tt-metal 64.30 / 64.26.
+- QB2 tra_m32 prep: pcn 2 ibw 16 on an 11 x 10 box -> ibw 8 on an 11 x 3 box (13.51 -> 12.92). Device (291412 /
+  291931, die 0): both arms plan the new config: 13.67 / 13.67 us; tt-metal 15.5.
+- QB2 d1 / d2 / d3 t5120_m128 prep: ibw 8 -> ibw 10 (64.00 -> 63.48, 64.15 -> 63.66, 64.03 -> 63.52). NOT covered:
+  on d3 at e68c9be7906 (290056) ibw 10 measured 1.9 % slower than ibw 8 (64.99 / 65.01 against 63.80 / 63.77); the
+  coordinator decides.
+291412 also measured QB2 die 2 t5120_m128 prep at 0d811cd6bca (both arms ibw 8: 63.58 / 63.62 us, tt-metal 80.4).
 
 - **Landed (this branch): FE_READ_CYC = C_ISS_FLOOR** (derived, replacing the stamped 45). FE_ROUND_CYC stays stamped
   (class K) until the lines are counted. Offline (830 runs against 491ebfadc3f): 0 picks, 0 prices move (every
