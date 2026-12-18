@@ -15,6 +15,7 @@ from ..floors import BANDWIDTH, decode, expert_tile_size
 from ..reference.fp32 import Checkpoint, snapshot_path
 from ..reference.value_columns import reduced_columns
 from ..serving.sampler.reference import VOCAB, pack
+from . import compare_schedules
 from .dense import flat, ring
 from .dispatch import UNRESERVED, ring_option, worker_l1_size
 from .dsa.check import seed_cache
@@ -146,12 +147,28 @@ def run(mesh, args):
 
         arena = CacheSize(pages * batch * 32, batch, bf16_million=model.bf16_million)
         adapter.verify_split(model, cache, arena, (pages + 1) * batch * 32)
+    rt = Runtime(mesh)
+
+    def replay(model, args, verify):
+        measure_model(
+            model, args, verify, mesh, rt, cache, ckpt, pages, expert_bytes, bfp8_gdp_columns, bfp8_vocab, native_w1
+        )
+
+    compare_schedules.run(model, args, replay)
+
+
+def measure_model(
+    model, args, verify, mesh, rt, cache, ckpt, pages, expert_bytes, bfp8_gdp_columns, bfp8_vocab, native_w1
+):
+    batch = args.batch
+    if verify is not None:
+        print("expert tile bytes", expert_bytes, flush=True)
     compressed = cache[model.pattern.index("*")][0].shape[-1] == 272
+    timeline = None
     if args.profile:
         timeline = flat(mesh, 2)
         for i, layer in enumerate(model.layers):
             layer.wide.substep = timeline.buffer_address() + i * 32
-    rt = Runtime(mesh)
     mapping = None
     if args.page_order is not None:
         assert batch == 1 and max(args.contexts) == 1048576
@@ -243,6 +260,9 @@ def run(mesh, args):
                 label = f"{name}_b{batch}_c{context}"
                 print(label, "timed", series, flush=True)
                 expected = read(tokens)
+                if verify is not None:
+                    verify.check(label + "_tokens", [expected, end])
+                    verify.check(label + "_logits", [ttnn.to_torch(t) for t in ttnn.get_device_tensors(logits)])
                 if args.profile:
                     # Replay the actual timed trajectory. Repeating a forward
                     # call at its terminal token overweights a single route
@@ -279,6 +299,8 @@ def run(mesh, args):
                 assert (routes >= 0).all() and (routes < 512).all() and (routes.sort().values.diff() > 0).all()
                 filename = label + "_routes.pt"
                 torch.save(routes, filename)
+                if verify is not None:
+                    verify.check(label + "_routes", [routes])
                 if args.compare_routes:
                     previous = torch.load(args.compare_routes / filename, map_location="cpu", weights_only=True)
                     assert torch.equal(previous, routes), label
@@ -475,6 +497,11 @@ def main():
     p.add_argument("--gdp-schedule", type=int, choices=(1, 17, 33, 49, 97), help="B16 GDP readout and state handoff")
     p.add_argument("--gdp-gather", type=int, choices=(*range(8), 13, 21, 29), help="Batched GDP gather mode")
     p.add_argument("--tiled-readout", action="store_true", help="Send B16 GDP readout directly to W2 workers")
+    p.add_argument(
+        "--compare-schedules",
+        choices=compare_schedules.MODES,
+        help="Replay memory schedules with identical dense and expert weights",
+    )
     p.add_argument("--compare-routes", type=Path, help="Require identical expert IDs to a recorded batch run")
     p.add_argument("--trials", type=int, default=5)
     p.add_argument("--steps", type=int, default=8)
@@ -498,6 +525,13 @@ def main():
         p.error("Index read channel controls require B1")
     if a.batch != 16 and any(v is not None for v in (a.gdp_depth, a.gdp_state_vc, a.gdp_reset_vc, a.gdp_release)):
         p.error("The GDP depth, VC and release controls require --batch 16")
+    if a.compare_schedules:
+        if not a.server_weights or not a.profile or len(set(a.contexts)) != len(a.contexts):
+            p.error("Paired runs need --server-weights, --profile and distinct contexts")
+        try:
+            compare_schedules.plan(a.compare_schedules, a.batch, a.contexts)
+        except ValueError as exc:
+            p.error(str(exc))
     torch.set_num_threads(6)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     assert ttnn.get_max_worker_l1_unreserved_size() == UNRESERVED

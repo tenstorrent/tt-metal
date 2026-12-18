@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU regression tests for paired schedule replays."""
+
+import contextlib
+import io
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+
+from . import compare_schedules as schedules
+
+
+class Compare(unittest.TestCase):
+    def test_matrices(self):
+        for mode, n, c in [("keys", 1, 1048576), ("batch", 16, 32768), ("single", 1, 4096)]:
+            stages = [
+                SimpleNamespace(key_network=0, pull_exchange=None, projection_vc=0, histogram=0, batch_digits=0)
+                for _ in range(8)
+            ]
+            experts = [SimpleNamespace(dual=True, stripe_unpack=0, batch_unpack=None) for _ in range(28)]
+            model = SimpleNamespace(
+                pattern="*" * 8 + "E" * 28, layers=[SimpleNamespace(stage=x) for x in stages] + experts
+            )
+            variants = schedules.plan(mode, n, [c])
+            args = SimpleNamespace(
+                folder=Path("gold"), compare_routes=Path("prior"), compare_schedules=mode, batch=n, contexts=[c]
+            )
+
+            def replay(model, args, verify):
+                self.assertTrue(args.folder.is_absolute() and args.compare_routes.is_absolute())
+                self.assertEqual(Path.cwd().name, variants[verify.index][0])
+                for k, value in variants[verify.index][1].items():
+                    symbol, field = k.split(".")
+                    self.assertTrue(all(getattr(x, field) == value for x in (experts if symbol == "E" else stages)))
+                verify.check("ids", [torch.arange(32)])
+
+            with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), contextlib.redirect_stdout(io.StringIO()):
+                schedules.run(model, args, replay)
+                for name, changes in variants:
+                    self.assertIn(name, (Path(name) / "output.log").read_text())
+                    for k, value in changes.items():
+                        symbol, field = k.split(".")
+                        self.assertTrue(all(not getattr(x, field) for x in (experts if symbol == "E" else stages)))
+            with self.assertRaises(ValueError):
+                schedules.plan(mode, 8, [c])
+
+    def test_mismatch(self):
+        for fault in ("absent", "drift", "extra", "rank", "dtype"):
+            check = schedules.Comparison()
+            a = torch.arange(14)
+            check.check("tensor", [a])
+            check.check("expected", [a])
+            check.finish()
+            check.check("tensor", [a])
+            with self.assertRaises((ValueError, AssertionError, KeyError)):
+                if fault == "extra":
+                    check.check("extra", [a])
+                if fault != "absent":
+                    check.check("expected", {"rank": [a, a], "drift": [a + 1], "dtype": [a.float()]}[fault])
+                check.finish()

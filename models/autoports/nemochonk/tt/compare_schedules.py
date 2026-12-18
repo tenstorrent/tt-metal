@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Same-weight decode trials. Keys identify the layer symbol and its local scheduling attribute."""
+
+import sys
+from contextlib import chdir, contextmanager, redirect_stdout
+from pathlib import Path
+
+import torch
+
+MODES = ("keys", "batch", "single")
+
+
+def plan(mode, batch, contexts):
+    if mode == "keys":
+        if batch != 1 or contexts != [1048576]:
+            raise ValueError("Key network comparisons require only B1 C1048576")
+        return [
+            ("control", {}),
+            ("split", {"*.key_network": 4}),
+            ("rotate", {"*.key_network": 6}),
+            ("project", {"*.key_network": 4, "*.projection_vc": 11}),
+            ("pull", {"*.key_network": 4, "*.pull_exchange": True}),
+        ]
+    if mode == "batch":
+        if batch != 16 or not (4096 <= max(contexts) <= 73728):
+            raise ValueError("Batch schedules require B16 with a standard context")
+        return [
+            ("control", {"E.batch_unpack": 0}),
+            ("down", {"E.batch_unpack": 2}),
+            ("both", {"E.batch_unpack": 3}),
+            ("tags", {"E.batch_unpack": 3, "*.histogram": 4}),
+            ("lookup", {"E.batch_unpack": 3, "*.batch_digits": 2}),
+            ("combined", {"E.batch_unpack": 3, "*.batch_digits": 2, "*.histogram": 4}),
+        ]
+    if mode == "single":
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("Single-row schedules require B1 with a standard context")
+        return [
+            ("control", {"E.stripe_unpack": 0}),
+            ("down", {"E.stripe_unpack": 2}),
+            ("both", {"E.stripe_unpack": 3}),
+            ("project", {"E.stripe_unpack": 0, "*.projection_vc": 11}),
+            ("combined", {"E.stripe_unpack": 3, "*.projection_vc": 11}),
+        ]
+    raise ValueError(mode)
+
+
+@contextmanager
+def apply(model, changes):
+    old = []
+    try:
+        for key, value in changes.items():
+            symbol, field = key.split(".")
+            matched = 0
+            for kind, layer in zip(model.pattern, model.layers, strict=True):
+                if kind != symbol:
+                    continue
+                obj = layer.stage if kind == "*" else layer
+                if kind == "E" and not layer.dual:
+                    raise ValueError("Unpack comparisons require split expert storage")
+                old.append((obj, field, getattr(obj, field)))
+                setattr(obj, field, value)
+                matched += 1
+            if matched != {"*": 8, "E": 28}[symbol]:
+                raise ValueError(key)
+        yield
+    finally:
+        for obj, field, value in reversed(old):
+            setattr(obj, field, value)
+
+
+class Comparison:
+    """Use the full per-chip tensors from the first pass. Fail on absent records as well as differences."""
+
+    def __init__(self):
+        self.control = {}
+        self.index = 0
+        self.seen = set()
+
+    def check(self, label, pieces):
+        if label in self.seen:
+            raise ValueError(label)
+        self.seen.add(label)
+        if not self.index:
+            self.control[label] = [x.clone() for x in pieces]
+        else:
+            for rank, (x, y) in enumerate(zip(pieces, self.control[label], strict=True)):
+                assert x.dtype == y.dtype and torch.equal(x, y), (label, rank)
+            print(label, "identical", sum(x.numel() for x in pieces), flush=True)
+
+    def finish(self):
+        if not self.seen or self.seen != set(self.control):
+            raise ValueError("Incomplete paired replay")
+        self.index += 1
+        self.seen.clear()
+
+
+class Mirror:
+    def __init__(self, log):
+        self.targets = (sys.stdout, log)
+
+    def write(self, text):
+        for out in self.targets:
+            out.write(text)
+        return len(text)
+
+    def flush(self):
+        for out in self.targets:
+            out.flush()
+
+
+def run(model, args, replay):
+    if args.compare_schedules is None:
+        replay(model, args, None)
+        return
+    cases = plan(args.compare_schedules, args.batch, args.contexts)
+    args.folder = args.folder.resolve()
+    if args.compare_routes:
+        args.compare_routes = args.compare_routes.resolve()
+    verify = Comparison()
+    for name, changes in cases:
+        directory = Path.cwd() / name
+        directory.mkdir()
+        with apply(model, changes), chdir(directory), Path("output.log").open("x") as log, redirect_stdout(Mirror(log)):
+            print("schedule", name, changes, flush=True)
+            replay(model, args, verify)
+            verify.finish()
