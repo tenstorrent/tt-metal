@@ -263,3 +263,34 @@ The first combined probe at 1d8ca2bc80e failed on 4096 local tokens before reach
 At b98140b7419 all ten 159-row isolated comparisons passed bitwise in .011 device h. Only the first wave of 96 workers was used. With tiled PV, unpack could release the gate and sink as soon as the PV writes were visible, even while pack was reading them during final reduction. A second fence now protects these inputs across query waves. The isolation test uses 671 rows so some workers must process two blocks.
 
 The initial global B1 comparison at 1d8ca2bc80e took .008 device h. At position 32768 the baseline took 132.72 µs and the variant with dense decode and vnclipu took 134.99 µs. The strict comparison reported 17 differing gated values out of 3072, max absolute difference 9.54e-7. The extended comparison includes each variant independently. It retains each exact assertion and reports any failures together after both prefix lengths. Isolation and fence estimate .10 h, actual .05 h plus queue time.
+
+### Fenced wide attention
+
+The 96-worker fixed-order check at b98136ade14 passed all eight comparisons bitwise against the original fixed path. Both visits also passed at unaligned start 32765 with 2039 valid rows. At start 32768 the global output had mean relative error .000566 and maximum .001097 against the FP32 reference. The probe took .027 device h, estimated .04 h.
+
+| Start and rows | Local fixed, ms | Local resident and shared, ms | Global fixed, ms | Global resident and shared, ms |
+|---|---:|---:|---:|---:|
+| 0 + 4096 | 9.751 | 7.083 | 20.408 | 10.753 |
+| 4096 + 2048 | 5.001 | 3.649 | 16.661 | 6.977 |
+| 32768 + 2048 | 4.998 | 3.639 | 87.223 | 18.494 |
+
+The 32768 global test used 17.60 million pack wall-clock ticks through softmax, 2.58 million through PV, and 3.18 million for the final reduction and output. Extrapolating the 4096 to 32768 slope gives about 426 ms for the final 2048-token global visit at 1M, compared with a 134 ms DRAM floor. This is a projection, pending hardware measurements at that length.
+
+To reproduce the standalone probe, pass the following command to the serialized device runner.
+
+```
+python -m models.autoports.thinkingmachines_inkling_2_mini.tt.attention.check_prefill --long --dense --sfpu-exp --sfpu-cast --sfpu-shift --profile --wide --fixed --dynamic --poly-exp --low-wo --low-gate --fp16-kv --sfpu-accum --sfpu-masked --low-rel --precise-history --resident --shared-pages
+```
+
+The corresponding wide graph diagnostics are opt-in. Use `dynamic=True`, `exact=True`, `grouped=False` and these flags.
+
+```
+INKLING_FIXED_SPLITS INKLING_FP16_KV INKLING_POLY_EXP INK_DENSE_PAGES
+INK_WIDE_SFEXP INK_WIDE_SFCAST INK_WIDE_SFSHIFT INK_WIDE_SFACCUM INK_WIDE_SFMASK
+INK_RESIDENT_ATTN INK_SHARED_PAGES
+INK_LOW_REL INK_PRECISE_HISTORY INKLING_LOW_WO INKLING_LOW_GATE
+```
+
+Resident scores need SFPU casting, shifting and accumulation. Shared reads need dynamic metadata. Static graph validation keeps the existing read schedule. Paired visits skip both options. The measured run used E6M9 history, unpaired FP16-A cache and two-term gate, relative profile and context. The graph integration estimate was .04 h and actual .02 h.
+
+The b98140b7419 solo local probe took .013 device h against .02 h estimated. At 128 tokens the baseline, prefetch and prefetch plus `INK_HALF_RNE` timings were 37.25, 38.31 and 35.99 µs. At 32768 they were 41.74, 40.26 and 39.24 µs. Position 0 differed in one of 8960 prologue values. A CPU replay found exactly one halfway tie among Q values, rank 3 column 277, with FP32 bits 0x3e2f9000. The explicit conversion produced 87.75 after scaling, while the difference observed on hardware corresponds to 87.8125 despite `csrwi vxrm,1` in the disassembly. Keep this optional narrowing experiment out of the exact path.

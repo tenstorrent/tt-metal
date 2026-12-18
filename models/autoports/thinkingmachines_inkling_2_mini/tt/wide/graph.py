@@ -139,6 +139,8 @@ class Workspace:
             sfpu_shift=not paired and "INK_WIDE_SFSHIFT" in self.variant,
             sfpu_accum=not paired and "INK_WIDE_SFACCUM" in self.variant,
             sfpu_masked=not paired and "INK_WIDE_SFMASK" in self.variant,
+            resident=not paired and "INK_RESIDENT_ATTN" in self.variant,
+            shared_pages=dynamic and not paired and "INK_SHARED_PAGES" in self.variant,
             low_rel="INK_LOW_REL" in self.variant,
             precise_history="INK_PRECISE_HISTORY" in self.variant,
             poly_exp="INKLING_POLY_EXP" in self.variant,
