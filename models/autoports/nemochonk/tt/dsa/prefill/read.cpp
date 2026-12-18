@@ -112,7 +112,7 @@ void kernel_main() {
         const auto i = first + rank * QUERIES;
         const auto nr = rows(i, QUERIES, live);
         const auto end = start + i + nr;
-        const bool sparse = exchange_needed(start, live) || (nr && end > TOP);
+        const bool sparse = ALL_HEADS || exchange_needed(start, live) || (nr && end > TOP);
         if (nr && end > TOP) {
             cb_reserve_back(IQ_RM, 4);
             cb_reserve_back(WEIGHTS, 1);
@@ -162,24 +162,36 @@ void kernel_main() {
             }
         }
         if (sparse) {
-            cb_wait_front(IDS, 4 * ID_ROWS);
+            cb_wait_front(IDS, ID_PAGES);
             invalidate_l1_cache();
         }
-        for (uint32_t r = 0; r < live_rows(first, id, live); ++r) {
-            const auto row = query_row(first, id, r);
+        for (uint32_t r = 0; r < live_rows(first, id, live, rank); ++r) {
+            const auto row = query_row(first, id, r, rank);
             const uint32_t count = start + row + 1;
             const auto valid = length(count);
             const auto cut = valid % 32;
             cb_reserve_back(Q_RM, 8);
-            noc_async_read(x.get_noc_addr(row), get_write_ptr(Q_RM), 2048);
-            zero(get_write_ptr(Q_RM) + 2048, 7 * 2048);
+            const auto q = get_write_ptr(Q_RM);
+            if constexpr (ALL_HEADS) {
+                if (r == 0) {
+                    noc_semaphore_wait_min(words(get_semaphore(DELIVERED)), 3 * LOCAL_ROWS);
+                }
+                for (uint32_t h = 0; h < 4; ++h) {
+                    const auto src = h == rank ? x.get_noc_addr(row) : get_noc_addr(inbox(get_read_ptr(IDS), r, h));
+                    noc_async_read(src, q + h * 2048, 2048);
+                }
+                zero(q + 8192, 8192);
+            } else {
+                noc_async_read(x.get_noc_addr(row), q, 2048);
+                zero(q + 2048, 7 * 2048);
+            }
             cb_reserve_back(MASK, 1);
             zero(get_write_ptr(MASK), 2048);
             noc_async_read_barrier();
             if (cut) {
                 auto p = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(MASK));
                 for (uint32_t c = cut; c < 32; ++c) {
-                    for (uint32_t h = 0; h < 4; ++h) {
+                    for (uint32_t h = 0; h < HEADS; ++h) {
                         p[(c / 16) * 256 + h * 16 + c % 16] = 0xf149;
                     }
                 }
@@ -212,7 +224,7 @@ void kernel_main() {
             }
         }
         if (sparse) {
-            cb_pop_front(IDS, 4 * ID_ROWS);
+            cb_pop_front(IDS, ID_PAGES);
         }
     }
 }

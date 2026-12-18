@@ -12,6 +12,15 @@ constexpr uint32_t SPLIT = SHARDS > QUERIES ? 2 : 1;
 constexpr uint32_t LOCAL_ROWS = QUERIES * SPLIT / SHARDS;
 constexpr uint32_t ID_ROWS = LOCAL_ROWS * RANKS;
 constexpr uint32_t GROUP = ID_ROWS / SPLIT;
+#ifdef OWN_QUERIES
+constexpr bool ALL_HEADS = true;
+#else
+constexpr bool ALL_HEADS = false;
+#endif
+constexpr uint32_t HEADS = ALL_HEADS ? 16 : 4;
+constexpr uint32_t ID_PAGES = 4 * (ALL_HEADS ? QUERIES + LOCAL_ROWS : ID_ROWS);
+constexpr uint32_t heads(uint32_t base, uint32_t row, uint32_t rank) { return base + (4 * row + rank) * 2048; }
+constexpr uint32_t inbox(uint32_t base, uint32_t row, uint32_t rank) { return heads(base + QUERIES * 8192, row, rank); }
 static_assert(WORKERS % SHARDS == 0 && QUERIES * SPLIT % SHARDS == 0);
 static_assert(SHARDS == 1 || RANKS == 4);
 constexpr uint32_t EPOCH = GROUP * WORKERS;
@@ -29,19 +38,25 @@ constexpr uint32_t rows(uint32_t t, uint32_t size, uint32_t valid) {
 // 32-token-aligned intervals. After merging, each worker owns LOCAL_ROWS
 // rows per rank and consumes their IDs directly from the ring sender.
 constexpr uint32_t group_start(uint32_t epoch, uint32_t id) { return epoch + id / SHARDS * SHARDS * GROUP; }
-constexpr uint32_t query_row(uint32_t first, uint32_t id, uint32_t r) {
+constexpr uint32_t query_row(uint32_t first, uint32_t id, uint32_t r, uint32_t owner) {
+    if constexpr (ALL_HEADS) {
+        return first + owner * QUERIES + (id % SHARDS) * LOCAL_ROWS + r;
+    }
     // Each worker in the second half receives rows of ranks 2 and 3
     // from the corresponding worker in the first half.
     const auto shard = id % SHARDS;
     const auto rank = r / LOCAL_ROWS + (shard / QUERIES) * GROUP;
     return first + rank * QUERIES + (shard % QUERIES) * LOCAL_ROWS + r % LOCAL_ROWS;
 }
-constexpr uint32_t live_rows(uint32_t first, uint32_t id, uint32_t live) {
+constexpr uint32_t live_rows(uint32_t first, uint32_t id, uint32_t live, uint32_t owner) {
+    if constexpr (ALL_HEADS) {
+        return rows(query_row(first, id, 0, owner), LOCAL_ROWS, live);
+    }
     if constexpr (SHARDS == 1) {
         return rows(first, GROUP, live);
     }
     uint32_t n = 0;
-    while (n < GROUP && query_row(first, id, n) < live) {
+    while (n < GROUP && query_row(first, id, n, owner) < live) {
         ++n;
     }
     return n;

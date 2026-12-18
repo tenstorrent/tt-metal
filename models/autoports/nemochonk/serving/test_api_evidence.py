@@ -49,3 +49,31 @@ class TestApiEvidence(unittest.TestCase):
             self.assertEqual(original["results"][key][0]["status"], "failed")
             counts = json.loads((root / f"diagnostic-{key}.json").read_text())["counts"]
             self.assertEqual(counts, dict(unique_zero=1, unique_varied=2, visible=4, requests=4))
+
+    def test_stop_during_reasoning(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "replies"
+            directory.mkdir()
+            request = dict(stop=["Stop"], max_tokens=1024)
+            path = directory / "case.request"
+            path.write_text(json.dumps(request))
+            groups = {"test_stop[0]": dict(group="test_stop", status="failed", requests=[dict(file=path.name)])}
+
+            def reply(request, timeout):
+                body = json.loads(request.data)
+                self.assertEqual(body["seed"], 42)
+                self.assertEqual(body["max_tokens"], 1024)
+                stopped = "stop" in body
+                reason = "Stop" if stopped else None
+                message = dict(reasoning="Say " if stopped else "Say StopIt", content=None if stopped else "1 2 3")
+                choice = dict(message=message, finish_reason="stop", stop_reason=reason)
+                return BytesIO(json.dumps(dict(id="sample", choices=[choice])).encode())
+
+            with patch("models.autoports.nemochonk.serving.api_evidence.urlopen", side_effect=reply):
+                replay(root, "http://invalid", groups)
+            self.assertEqual(json.loads(path.read_text()), request)
+            (row,) = json.loads((root / "diagnostic-test_stop[0].json").read_text())
+            self.assertTrue(row["exact_prefix"])
+            self.assertIsNone(row["stopped"]["content"])
+            self.assertEqual(groups["test_stop[0]"]["status"], "failed")

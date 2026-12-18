@@ -49,7 +49,7 @@ def main():
     p.add_argument(
         "--diagnostics",
         action="store_true",
-        help="After the suite, replay failed short echo and seed checks with room for reasoning",
+        help="After the suite, probe failed stop checks and replay short echo and seed checks with room for reasoning",
     )
     args = p.parse_args()
     home = args.home.resolve()

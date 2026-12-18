@@ -31,6 +31,7 @@ def bind(
     shards=1,
     prune=False,
     compact=False,
+    own_queries=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -57,6 +58,9 @@ def bind(
     n = min(110, worker_limit, grid.x * grid.y - int(fabric), (tokens + group_size - 1) // group_size)
     n = min(n + (-n % shards), min(worker_limit, grid.x * grid.y - int(fabric)) // shards * shards)
     assert n > 0
+    if own_queries:
+        assert fabric and shards <= queries and group_size * n == tokens
+        assert tokens <= 512
     workers = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
     physical = [mesh.worker_core_from_logical_core(c) for c in workers]
     peers = [(c.x << 16) | c.y for c in physical]
@@ -104,7 +108,7 @@ def bind(
     stripe = {1: 30720, 2: 26624, 4: 14336}[queries]
     cbs = [
         # Keep the ID exchange CB first, with one common base address.
-        cb(9, 4 * max(ranks, group_size)),
+        cb(9, 4 * (queries + queries // shards if own_queries else max(ranks, group_size))),
         cb(0, 1),
         cb(1, 4 + (pt_bytes + 2047) // 2048),
         cb(2, 4),
@@ -129,6 +133,8 @@ def bind(
     ]
     cache_options = cache.configure(kv, cores, cbs, 8 if fabric else 16)
     tensors = [projected, pos, table, kv, ik_cache, out]
+    if own_queries:
+        cache_options.append(("OWN_QUERIES", "1"))
     if prune or compact:
         cache_options.append(("PRUNE_INDEX", "1"))
     if compact:
@@ -203,7 +209,7 @@ def bind(
             )
         return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
 
-    program = exchange.program(ct, build) if exchange else build(0)
+    program = exchange.program(ct, build, projected if own_queries else None) if exchange else build(0)
     if selected is not None:
         tensors.insert(-1, selected)
     if timing is not None:

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "io.hpp"
+#ifdef OWN_QUERIES
+#include "owner.hpp"
+#endif
 #include "ckernel.h"
 #include "ckernel_defs.h"
 
@@ -451,7 +454,7 @@ void kernel_main() {
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, live);
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, live);
 #endif
-    if constexpr (RANKS > 1) {
+    if constexpr (RANKS > 1 && !ALL_HEADS) {
         // A full launch below TOP has no IDs to exchange. One worker
         // releases the sender, preserving the on-chip cache barrier.
         if (!id && !exchange_needed(start, live)) {
@@ -475,55 +478,64 @@ void kernel_main() {
     const auto rank = get_arg_val<uint32_t>(RANK_ARG);
     for (uint32_t epoch = 0; epoch < TOKENS; epoch += EPOCH) {
         const auto i = group_start(epoch, id);
-        const auto nr = live_rows(i, id, live);
+        const auto nr = live_rows(i, id, live, rank);
         const auto mine = i + rank * QUERIES;
         const auto owned = rows(mine, QUERIES, live);
         const bool sparse = owned && start + mine + owned > TOP;
         Counters perf;
         perf.entry = stamp();
-        if (exchange_needed(start, live) || sparse) {
-            cb_reserve_back(IDS, 4 * ID_ROWS);
+        if (ALL_HEADS || exchange_needed(start, live) || sparse) {
+            cb_reserve_back(IDS, ID_PAGES);
             const auto dst_id = get_write_ptr(IDS);
             if (sparse) {
                 const auto end = start + mine + owned;
                 const auto lo = boundary(end, id % SHARDS);
                 const auto hi = boundary(end, id % SHARDS + 1);
-                const auto local = dst_id + rank * LOCAL_ROWS * TOP * 4;
+                const auto local = ALL_HEADS ? dst_id : dst_id + rank * LOCAL_ROWS * TOP * 4;
                 index(lo, start + mine - lo, hi - lo, owned, SHARDS > 1 ? dst_id : local, perf);
                 if constexpr (SHARDS > 1) {
                     merge(id, start + mine, owned, local);
+#ifdef OWN_QUERIES
+                    release_winners(id);
+#endif
                 }
             }
-            if constexpr (RANKS > 1) {
+            if constexpr (RANKS > 1 && !ALL_HEADS) {
                 share(id, dst_id);
             }
             if (const auto trace = get_arg_val<uint32_t>(7)) {
                 const auto debug = TensorAccessor(pa, trace, TOP * 4);
                 for (uint32_t r = 0; r < nr; ++r) {
-                    if (start + query_row(i, id, r) >= TOP) {
-                        noc_async_write(dst_id + r * TOP * 4, debug.get_noc_addr(query_row(i, id, r)), TOP * 4);
+                    if (start + query_row(i, id, r, rank) >= TOP) {
+                        noc_async_write(dst_id + r * TOP * 4, debug.get_noc_addr(query_row(i, id, r, rank)), TOP * 4);
                     }
                 }
                 noc_async_write_barrier();
             }
-            cb_push_back(IDS, 4 * ID_ROWS);
+            cb_push_back(IDS, ID_PAGES);
         }
         perf.index = stamp();
         for (uint32_t r = 0; r < nr; ++r) {
+            // Once OUT is ready, every selected ID for this query has
+            // been consumed. Its slot now holds the sixteen output heads.
+            const auto result = ALL_HEADS ? heads(get_write_ptr(IDS), r, 0) : flat;
             cb_wait_front(OUT, 8);
             for (uint32_t d = 0; d < 8; ++d) {
-                for (uint32_t h = 0; h < 4; ++h) {
+                for (uint32_t h = 0; h < HEADS; ++h) {
                     const auto src = get_read_ptr(OUT) + d * 2048 + h * 32;
-                    const auto offset = flat + h * 512 + d * 64;
+                    const auto offset = result + h * 512 + d * 64;
                     noc_async_read(get_noc_addr(src), offset, 32);
                     noc_async_read(get_noc_addr(src + 512), offset + 32, 32);
                 }
             }
             noc_async_read_barrier();
             cb_pop_front(OUT, 8);
-            noc_async_write(flat, dst.get_noc_addr(query_row(i, id, r)), 2048);
+            noc_async_write(result + (ALL_HEADS ? rank * 2048 : 0), dst.get_noc_addr(query_row(i, id, r, rank)), 2048);
             noc_async_write_barrier();
         }
+#ifdef OWN_QUERIES
+        return_heads(id, rank, live, nr, get_write_ptr(IDS), dst);
+#endif
         if constexpr (profile) {
             if (!nr) {
                 continue;
@@ -538,7 +550,7 @@ void kernel_main() {
             timing[4] = perf.index - perf.entry - perf.gather - perf.selection;
             timing[5] = perf.attention - perf.index;
             timing[6] = perf.attention - perf.entry;
-            noc_async_write(flat, debug.get_noc_addr(query_row(i, id, 0)), 64);
+            noc_async_write(flat, debug.get_noc_addr(query_row(i, id, 0, rank)), 64);
             noc_async_write_barrier();
         }
     }

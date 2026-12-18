@@ -53,7 +53,7 @@ def run(mesh, layer, gold, w, rows, raw, group_rows):
     )
     parts = get()
     assert torch.isfinite(parts).all()
-    combined = (parts.sum(0).reshape(rows, 10, 768) * gold["expert_weights"][:rows, :, None]).sum(1)
+    combined = (parts.sum(0).reshape(rows, 10, 768) * gold["expert_weights"][take, :, None]).sum(1)
     reduced = rms(combined, w("routed_expert_norm.weight"))
     actual = F.linear(reduced, w("routed_expert_up_proj.weight"))
     expected = gold["routed_output"][take]

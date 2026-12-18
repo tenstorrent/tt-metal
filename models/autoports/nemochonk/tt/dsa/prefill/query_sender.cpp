@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "api/dataflow/dataflow_api.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
+#include "tt_metal/fabric/hw/inc/noc_addr.h"
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
+#include "common.hpp"
+
+// A worker owns LOCAL_ROWS full queries. During selection, push the other
+// ranks' four heads directly into its L1 inbox. Once the complete layer of
+// attention finishes, reverse those routes to return the four-head results.
+void kernel_main() {
+    using namespace pf;
+    static_assert(ALL_HEADS && RANKS == 4 && SHARDS <= QUERIES && EPOCH == TOKENS);
+    const auto rank = get_arg_val<uint32_t>(0);
+    const auto entry = get_arg_val<uint32_t>(1);
+    const auto sender = get_arg_val<uint32_t>(2);
+    const auto x = TensorAccessor(TensorAccessorArgs<11>(), get_arg_val<uint32_t>(3 + WORKERS), 4608);
+    size_t arg = 4 + WORKERS;
+    auto fabric = FabricConnectionManager::build_from_args<
+        FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg);
+    PacketHeaderPool::reset();
+    auto fwd = PacketHeaderPool::allocate_header();
+    auto bwd = PacketHeaderPool::allocate_header();
+    cb_reserve_back(IDS, ID_PAGES);
+    const uint32_t base = get_write_ptr(IDS);
+    fabric.open_finish();
+    auto sem = [](uint32_t address) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address); };
+    auto barrier = [&](uint32_t address, uint32_t expected) {
+        const auto ack = safe_get_noc_addr(sender >> 16, sender & 65535, address, 0);
+        auto send = [&](auto& conn, volatile PACKET_HEADER_TYPE* hdr, uint8_t hops) {
+            hdr->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, hops});
+            hdr->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{ack, 1});
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_flush_non_blocking_from_address((uint32_t)hdr, sizeof(PACKET_HEADER_TYPE));
+        };
+        send(fabric.get_forward_connection(), fwd, 2);
+        send(fabric.get_backward_connection(), bwd, 1);
+        noc_async_writes_flushed();
+        noc_semaphore_wait_min(sem(address), expected);
+    };
+    uint32_t seen = 0;
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        if (pass) {
+            noc_semaphore_wait(sem(get_semaphore(READY)), WORKERS);
+        }
+        // Also fences the reuse of all Q inboxes for the returned heads.
+        barrier(entry, 3);
+        noc_semaphore_set(sem(entry), 0);
+        for (uint32_t i = 0; i < WORKERS; ++i) {
+            const auto xy = get_arg_val<uint32_t>(3 + i);
+            const auto ack = safe_get_noc_addr(xy >> 16, xy & 65535, get_semaphore(DELIVERED), 0);
+            for (uint32_t r = 0; r < LOCAL_ROWS; ++r) {
+                const auto dst = safe_get_noc_addr(xy >> 16, xy & 65535, inbox(base, r, rank), 0);
+                for (uint32_t step = 1; step <= 3; ++step) {
+                    const uint32_t target = (rank + step) % 4;
+                    const auto src = pass ? get_noc_addr(xy >> 16, xy & 65535, heads(base, r, target))
+                                          : x.get_noc_addr(query_row(group_start(0, i), i, r, target));
+                    noc_async_read(src, base, 2048);
+                    noc_async_read_barrier();
+                    auto send = [&](auto& conn, volatile PACKET_HEADER_TYPE* hdr, uint8_t hops) {
+                        hdr->to_chip_unicast(hops);
+                        hdr->to_noc_fused_unicast_write_atomic_inc(
+                            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dst, ack, 1, true}, 2048);
+                        conn.wait_for_empty_write_slot();
+                        conn.send_payload_without_header_non_blocking_from_address(base, 2048);
+                        conn.send_payload_flush_non_blocking_from_address((uint32_t)hdr, sizeof(PACKET_HEADER_TYPE));
+                    };
+                    // Split the opposite chip's traffic across both paths.
+                    if (step == 1 || (step == 2 && !(i & 1))) {
+                        send(fabric.get_forward_connection(), fwd, step);
+                    } else {
+                        send(fabric.get_backward_connection(), bwd, 4 - step);
+                    }
+                    noc_async_writes_flushed();
+                }
+            }
+            if ((i + 1) % (16 / LOCAL_ROWS) == 0 && i + 1 < WORKERS) {
+                seen += 3;
+                barrier(get_semaphore(4), seen);
+            }
+        }
+    }
+    fabric.close();
+}

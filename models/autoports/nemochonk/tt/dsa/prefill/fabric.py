@@ -26,17 +26,24 @@ class Exchange:
         self.chunk = int(ttnn.get_tt_fabric_max_payload_size_bytes()) // 2048 * 2048
         assert self.chunk >= 2048
 
-    def program(self, ct, build):
+    def program(self, ct, build, projected=None):
         result = ttnn.MeshProgramDescriptor()
         for rank in range(self.ring):
             coord = ttnn.MeshCoordinate(0, rank)
             desc = build(rank)
             rt = ttnn.RuntimeArgs()
-            rt[self.core.x][self.core.y] = [rank, ttnn.get_global_semaphore_address(self.ready), self.xy, *self.peers]
+            rt[self.core.x][self.core.y] = [
+                rank,
+                ttnn.get_global_semaphore_address(self.ready),
+                self.xy,
+                *self.peers,
+                *([projected.buffer_address()] if projected is not None else []),
+            ]
             sender = ttnn.KernelDescriptor(
-                kernel_source=str(KERNELS / "sender.cpp"),
+                kernel_source=str(KERNELS / ("query_sender.cpp" if projected is not None else "sender.cpp")),
+                defines=[("OWN_QUERIES", "1")] if projected is not None else [],
                 core_ranges=self.cores,
-                compile_time_args=[*ct[:11], self.chunk],
+                compile_time_args=ct if projected is not None else [*ct[:11], self.chunk],
                 runtime_args=rt,
                 config=ttnn.WriterConfigDescriptor(),
             )

@@ -44,17 +44,16 @@ def summary(path, sent, data):
         cap=sent.get("max_tokens"),
         usage=data.get("usage"),
         finish=[c.get("finish_reason") for c in choices],
+        stop_reason=[c.get("stop_reason") for c in choices],
+        reasoning_chars=[len(c["message"].get("reasoning") or "") for c in choices],
         visible_chars=[len(c["message"].get("content") or "") for c in choices],
     )
 
 
 def replay(directory, base, groups):
-    """Repeat failed short-cap checks, allowing space for reasoning. Leave the suite verdict unchanged."""
+    """Probe stop behavior and failed short caps with room for reasoning. Leave the suite verdict unchanged."""
 
-    def one(record):
-        original = directory / "replies" / record["file"]
-        payload = json.loads(original.read_bytes())
-        payload["max_tokens"] = 512
+    def send(record, payload):
         request = Request(
             f"{base}/v1/chat/completions", json.dumps(payload).encode(), {"Content-Type": "application/json"}
         )
@@ -71,11 +70,43 @@ def replay(directory, base, groups):
             seed=payload.get("seed"),
             id=data["id"],
             finish=choice["finish_reason"],
+            stop_reason=choice.get("stop_reason"),
+            reasoning=choice["message"].get("reasoning"),
             content=choice["message"].get("content"),
             usage=data.get("usage"),
         )
 
+    def one(record):
+        payload = json.loads((directory / "replies" / record["file"]).read_bytes())
+        payload["max_tokens"] = 512
+        return send(record, payload)
+
+    def check_stop(record):
+        payload = json.loads((directory / "replies" / record["file"]).read_bytes())
+        # The suite leaves the seed unset. Hold it fixed in both independent
+        # probes to compare the exact prefix, including reasoning.
+        payload.setdefault("seed", 42)
+        baseline = send(record, {k: v for k, v in payload.items() if k != "stop"})
+        stopped = send(record, payload)
+
+        def text(row):
+            return (row.get("reasoning") or "") + (row.get("content") or "")
+
+        reason = stopped.get("stop_reason")
+        exact = bool(
+            reason
+            and reason in payload["stop"]
+            and stopped["finish"] == "stop"
+            and text(baseline).startswith(text(stopped) + reason)
+        )
+        return dict(baseline=baseline, stopped=stopped, exact_prefix=exact)
+
     for name, group in groups.items():
+        if group["group"] == "test_stop" and group["status"] != "passed":
+            probes = [check_stop(r) for r in group["requests"] if not r.get("error") and not r.get("incomplete")]
+            dump(directory / f"diagnostic-{name}.json", probes)
+            print("Stop diagnostics", name, [r["exact_prefix"] for r in probes], flush=True)
+            continue
         if group["status"] == "passed" or group["group"] not in (
             "test_coherence_verbatim_echo",
             "test_non_uniform_seeding",

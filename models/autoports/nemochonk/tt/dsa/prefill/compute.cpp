@@ -251,14 +251,14 @@ void kernel_main() {
     const auto rank = get_arg_val<uint32_t>(1);
     for (uint32_t epoch = 0; epoch < TOKENS; epoch += EPOCH) {
         const auto i = group_start(epoch, id);
-        const auto nr = live_rows(i, id, live);
+        const auto nr = live_rows(i, id, live, rank);
         const auto mine = i + rank * QUERIES;
         const auto end = start + mine + rows(mine, QUERIES, live);
         if (mine < live && end > TOP) {
             rank_scores(boundary(end, id % SHARDS + 1) - boundary(end, id % SHARDS));
         }
         for (uint32_t r = 0; r < nr; ++r) {
-            const auto n = index_tiles(length(start + query_row(i, id, r) + 1));
+            const auto n = index_tiles(length(start + query_row(i, id, r, rank) + 1));
             qk(n);
             softmax(n);
             pv(n);

@@ -33,6 +33,7 @@ def run(
     shards,
     prune,
     compact,
+    own_queries,
     ties,
 ):
     q, kv, iq, ik, mix = data
@@ -98,6 +99,7 @@ def run(
         shards=shards,
         prune=prune,
         compact=compact,
+        own_queries=own_queries,
         metadata=state[0] if pad_to else None,
     )
     op()
@@ -115,7 +117,14 @@ def run(
         print("microseconds per core per query. score stream / select / ids / attention / total")
         print("p50", us.median(dim=0).values.tolist(), "max", us.amax(dim=0).tolist())
     ids = [ttnn.to_torch(t).long() for t in ttnn.get_device_tensors(selected)]
-    assert all(torch.equal(ids[0], rank) for rank in ids[1:])
+    if own_queries:
+        # Only the rank that consumed a row publishes its selected IDs.
+        owner = torch.arange(capacity) // queries % 4
+        assembled = torch.stack(ids)[owner, torch.arange(capacity)]
+        assert all((rank[owner != i] == -1).all() for i, rank in enumerate(ids))
+        ids = [assembled]
+    else:
+        assert all(torch.equal(ids[0], rank) for rank in ids[1:])
     cache[slots[live]] = kv[live].bfloat16()
     keys[slots[live]] = ik[live].bfloat16()
     for actual, target in zip(state[2:], (pack_cache(cache) if compressed else cache, keys)):
@@ -182,6 +191,7 @@ def main():
     parser.add_argument("--fabric", action="store_true")
     parser.add_argument("--prune", action="store_true")
     parser.add_argument("--compact", action="store_true")
+    parser.add_argument("--own-queries", action="store_true")
     parser.add_argument("--ties", action="store_true")
     parser.add_argument("--shards", type=int, default=1)
     parser.add_argument("--compressed", action="store_true")
@@ -218,6 +228,7 @@ def main():
                 a.shards,
                 a.prune,
                 a.compact,
+                a.own_queries,
                 a.ties,
             )
     finally:
