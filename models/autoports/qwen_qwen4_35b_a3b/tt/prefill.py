@@ -219,6 +219,9 @@ class Qwen4Prefill:
         # runtime-offset page copies/gathers: program shapes independent of T, slot and page table
         self.pc = PrefillPageCopy(mesh)
         self.dc = PrefillDynCopy(mesh)
+        # persistent L1 (global semaphores) is made here, never later: QWEN4_PF_ARSEM=0 for ttnn.all_reduce's own
+        self.ar_sems = self.make_ar_sems() if os.environ.get("QWEN4_PF_ARSEM", "1") == "1" else None
+        self._ar_i = 0
         # the sparse mask at long contexts is built in row slices (_mask_from_keys); slice i is written at page
         # offset i * pages-per-slice, read from these (allocated once here: nothing a request creates outlives it)
         self._slice_off = [self.dc.offset_tensor(i) for i in range(MASK_MAX_SLICES)]
@@ -349,8 +352,32 @@ class Qwen4Prefill:
             o = ttnn.typecast(ttnn.typecast(o, BF16), FP32)
         return o
 
+    def make_ar_sems(self):
+        """Global semaphores for the prefill all-reduces, made once at construction (two sets, used in turn).
+        ttnn.all_reduce without them creates 4 + 2 global semaphores in worker L1 per cached program, the first time
+        each shape compiles: a warm-up or request after the decoders are built then moves the L1 floor under the
+        decoders' static CBs."""
+        g = self.mesh.compute_with_storage_grid_size()
+        crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
+        mk = lambda: ttnn.create_global_semaphore(self.mesh, crs, 0)  # noqa: E731
+        return [([mk(), mk()], [mk(), mk(), mk()], [mk(), mk()]) for _ in range(2)]
+
     def allreduce(self, x):
-        return ttnn.all_reduce(x, cluster_axis=1, topology=ttnn.Topology.Linear, memory_config=DRAM)
+        if self.ar_sems is None:
+            return ttnn.all_reduce(x, cluster_axis=1, topology=ttnn.Topology.Linear, memory_config=DRAM)
+        bar, rs, ag = self.ar_sems[self._ar_i]
+        self._ar_i ^= 1
+        return ttnn.experimental.all_reduce_async(
+            x,
+            cluster_axis=1,
+            mesh_device=self.mesh,
+            barrier_semaphores=bar,
+            rs_global_semaphores=rs,
+            ag_global_semaphores=ag,
+            math_op=ttnn.ReduceType.Sum,
+            memory_config=DRAM,
+            topology=ttnn.Topology.Linear,
+        )
 
     def chip0(self, t):
         return ttnn.to_torch(ttnn.get_device_tensors(t)[0])

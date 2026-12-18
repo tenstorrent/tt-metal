@@ -5,6 +5,7 @@ logits must be bit-identical (one-shot T = 128, 300, 2304 and a 2-chunk continua
   --switch hcx:   HC combine / stream mean programs (QWEN4_PF_HCX, tt/prefill_hcx.py) vs the ttnn chains
   --switch convx: causal conv program (QWEN4_PF_CONVX, tt/prefill_convx.py) vs the ttnn chain
   --switch ropex: RoPE program (QWEN4_PF_ROPEX, tt/prefill_ropex.py) vs the ttnn chain
+  --switch arsem:  prefill all-reduces on construction-time global semaphores (QWEN4_PF_ARSEM) vs ttnn.all_reduce
   --switch gdnpro: GDN prologue program (QWEN4_PF_GDNPRO, tt/prefill_gdnpro.py) vs the ttnn chain (prints the
                    difference; a precision change if not identical)
   (--base route,hcx: switches on in both A and B)
@@ -44,7 +45,7 @@ GOLD = "/home/vkovacevic/bringup-qwen4-p300/cache/qwen4_goldens/long2304.pt"
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--switch", default="route", choices=["route", "hcx", "convx", "ropex", "gdnpro"])
+    ap.add_argument("--switch", default="route", choices=["route", "hcx", "convx", "ropex", "gdnpro", "arsem"])
     ap.add_argument("--base", default="", help="switches on in both runs")
     a = ap.parse_args()
     assert os.environ.get("QWEN4_PF_MOEK", "1") == "1" and os.environ.get("QWEN4_PF_COMBK", "1") == "1"
@@ -69,6 +70,8 @@ def main():
             nq, nv = c.lk_heads // 2 * c.lk_dim // 32, c.lv_heads // 2 * c.lv_dim // 32
             objs["gdnpro"] = ("gdnpro", PrefillGdnPro(md, nq, nv, c.lv_heads // 2, 2 * nq + 2 * nv))
             P._cx = P.convx or PrefillConvX(md)
+        if a.switch == "arsem":
+            objs["arsem"] = ("ar_sems", P.ar_sems or P.make_ar_sems())
         for b in [x for x in a.base.split(",") if x]:
             setattr(P, *objs[b])
         attr, dev = objs[a.switch]
