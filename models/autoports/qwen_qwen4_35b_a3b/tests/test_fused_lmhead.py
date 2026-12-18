@@ -383,7 +383,8 @@ def build(md, plan, B, ts, tens, dbg_logits, gsems, nlink_sel=0):
             snd += [n.x, n.y]
         pc[c][9:23] = snd
     for li, (x, y, bank, c0, ncol) in enumerate(plan.lm):
-        pc[(x, y)][4:9] = [bank, c0, ncol, li, 0xFFFFFFFF]
+        rnb = dict(tuple(int(v) for v in kv.split(":")) for kv in filter(None, os.environ.get("RNB", "").split(",")))
+        pc[(x, y)][4:10] = [bank, c0, ncol, li, 0xFFFFFFFF, rnb.get(bank, plan.rnoc)]
         tr[(x, y)] = [ncol]
     for r, c in enumerate(plan.mergers):
         pc[c][8] = r

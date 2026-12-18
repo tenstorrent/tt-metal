@@ -91,7 +91,7 @@ enum CA : uint32_t {
     A_MRG = 31,  // 32 x (x, y) merger coordinates
 };
 // per-core args
-enum PA : uint32_t { P_CIDX = 0, P_J, P_LX, P_LY, P_BANK, P_C0, P_NCOL, P_LI, P_MROW, P_SND = 9, P_FAB = 23 };
+enum PA : uint32_t { P_CIDX = 0, P_J, P_LX, P_LY, P_BANK, P_C0, P_NCOL, P_LI, P_MROW, P_SND = 9, P_RN = 9, P_FAB = 23 };
 
 #if defined(DM)
 FORCE_INLINE uint32_t ca(uint32_t i) { return get_common_arg_val<uint32_t>(i); }
@@ -176,9 +176,10 @@ void kernel_main() {
             wait_sem(get_semaphore(SEM_GO), 1);
         }
         const uint32_t bank = pa(P_BANK), c0 = pa(P_C0), ncol = pa(P_NCOL);
-        const uint32_t base = (uint32_t)get_noc_addr_from_bank_id<true>(bank, ca(A_LM), RNOC);
-        const uint64_t base64 = get_noc_addr_from_bank_id<true>(bank, ca(A_LM), RNOC);
-        reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, RNOC);
+        const uint8_t rn = (uint8_t)pa(P_RN);  // NOC for this core's weight reads
+        const uint32_t base = (uint32_t)get_noc_addr_from_bank_id<true>(bank, ca(A_LM), rn);
+        const uint64_t base64 = get_noc_addr_from_bank_id<true>(bank, ca(A_LM), rn);
+        reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, rn);
         const uint32_t ring = get_write_ptr(cb_w);
         // chunk = KC k-rows x W columns (CH pages, pushed as a unit); at most DFL chunks in flight
         const uint32_t nblk = (ncol + W - 1) / W;
@@ -190,17 +191,17 @@ void kernel_main() {
                 cb_reserve_back(cb_w, ((i < DFL ? i : DFL) + 1) * CH);
                 uint32_t l1 = ring + ((b % NBUF) * BLK + c * CH) * WT_BYTES;
                 const uint32_t trid = (i & 7) + 1;
-                noc_async_read_one_packet_set_state(base64, w * WT_BYTES, 0, RNOC);
-                noc_async_read_set_trid(trid, RNOC);
+                noc_async_read_one_packet_set_state(base64, w * WT_BYTES, 0, rn);
+                noc_async_read_set_trid(trid, rn);
                 uint32_t src = ((c * KC) * CPB + c0 + b * W) * WT_BYTES;
                 for (uint32_t k = 0; k < KC; k++) {
-                    noc_async_read_one_packet_with_state_with_trid(base, src, l1, trid, RNOC);
+                    noc_async_read_one_packet_with_state_with_trid(base, src, l1, trid, rn);
                     src += CPB * WT_BYTES;
                     l1 += w * WT_BYTES;
                 }
             }
             if (i >= DFL) {
-                noc_async_read_barrier_with_trid(((i - DFL) & 7) + 1, RNOC);
+                noc_async_read_barrier_with_trid(((i - DFL) & 7) + 1, rn);
                 cb_push_back(cb_w, CH);
                 if (i == DFL) {
                     stamp<cb_ts>(2);
