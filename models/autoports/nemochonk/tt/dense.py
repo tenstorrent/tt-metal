@@ -82,7 +82,10 @@ class Wide:
                 exact.append(13)
         if retain:
             exact.append(18)
-        return compute_config(exact)
+        config = compute_config(exact)
+        # Mode 2 holds the sum, three scaled copies, and three residuals.
+        config.dst_full_sync_en = retain == 2
+        return config
 
     def formats(self, res, out):
         flags = {
@@ -164,7 +167,7 @@ class Wide:
             defines=self.formats(res, out)
             + ([("MOE", "1")] if moe else [])
             + ([("NEMO_RETAIN", str(retain))] if retain else []),
-            config=self.compute(res, moe=bool(moe), retain=bool(retain)),
+            config=self.compute(res, moe=bool(moe), retain=retain),
         )
         return cbs, [reader, compute]
 
