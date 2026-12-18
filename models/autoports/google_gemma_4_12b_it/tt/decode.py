@@ -234,9 +234,30 @@ class DecodeModel:
         return [t.buffer_address() for t in self.l1_tensors(B)]
 
     def free_bucket_l1(self, B):
+        bk = self.buckets[B]
+        bk.l1_specs = [(tuple(t.shape), t.dtype, t.layout, t.memory_config()) for t in self.l1_tensors(B)]
         for t in self.l1_tensors(B):
             ttnn.deallocate(t)
-        self.buckets[B].l1_freed = True
+        bk.l1_freed = True
+
+    def realloc_bucket_l1(self, B):
+        """Allocate a freed bucket's L1 buffers again (same specs) and point the bucket and its cached programs'
+        io lists at the new tensors."""
+        bk = self.buckets[B]
+        old = self.l1_tensors(B)
+        new = [
+            ttnn.allocate_tensor_on_device(ttnn.Shape(list(sh)), dt, lay, self.mesh, mem)
+            for sh, dt, lay, mem in bk.l1_specs
+        ]
+        swap = {id(o): n for o, n in zip(old, new)}
+        bk.qkv = {k: tuple(swap[id(t)] for t in v) for k, v in bk.qkv.items()}
+        bk.attn = {k: swap[id(t)] for k, t in bk.attn.items()}
+        for L in self.layers:
+            for key, (pr1, io1, pr4, io4) in L.progs.items():
+                if key[0] == B:
+                    L.progs[key] = (pr1, [swap.get(id(x), x) for x in io1], pr4, [swap.get(id(x), x) for x in io4])
+        bk.l1_freed = False
+        return bk
 
     def set_inputs(self, bk, tok, pos):
         """Host -> device: tok [B] ints, pos [B] ints (-1 = inactive slot)."""

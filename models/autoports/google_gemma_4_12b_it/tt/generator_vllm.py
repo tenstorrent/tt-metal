@@ -12,6 +12,7 @@ import secrets
 import time
 
 import torch
+from ttnn.tools.trace_allocation_tracker import corruptible_allocation_scope
 
 import ttnn
 
@@ -90,7 +91,9 @@ class Gemma4ForCausalLM:
         obj.tables = {}  # bucket -> {group: device table [B, W]}
         obj.W = None
         obj.traces = {}
-        obj._order = []
+        obj._compiled = set()
+        obj._prefill_warm = False
+        obj._l1_owner = obj.buckets[0]
         obj.base_seed = [None] * max(BUCKETS)
         obj.steps = 0
         obj.host_steps = 0
@@ -214,19 +217,40 @@ class Gemma4ForCausalLM:
             _log(f"host_sampled_steps={self.host_steps} total_steps={self.steps} prefill_rows={self.prefill_rows}")
 
     # ------------------------------------------------------------------ warmup / traces
+    def _use_bucket_l1(self, B):
+        """Make bucket B the owner of the shared decode L1 (DecodeModel.l1_tensors): free the current owner's
+        buffers and allocate B's at the same addresses. Every decode step writes all of them before reading them,
+        so they are scratch shared by all bucket traces; re-allocating them after a capture is an intentional,
+        acknowledged overlap (corruptible_allocation_scope), checked here to land on the same addresses."""
+        if self._l1_owner == B:
+            return self.dec.bucket(B)
+        if self._l1_owner is not None:
+            self.dec.free_bucket_l1(self._l1_owner)
+        with corruptible_allocation_scope(self.mesh):
+            if B in self.dec.buckets and getattr(self.dec.buckets[B], "l1_freed", False):
+                bk = self.dec.realloc_bucket_l1(B)
+            else:
+                bk = self.dec.bucket(B)
+        if self.dec.l1_addrs(B) != self.l1_addrs:
+            raise RuntimeError(f"bucket {B} L1 at {self.dec.l1_addrs(B)} != shared {self.l1_addrs}")
+        self._l1_owner = B
+        return bk
+
+    def _compile(self, B):
+        """Eager decode step of bucket B (compiles every program of the step, allocates its persistent inputs)."""
+        bk = self._use_bucket_l1(B)
+        tabs = self._tables_dev(B)
+        self.dec.set_inputs(bk, [0] * B, [-1] * B)
+        self.dec.step(bk, self.cache, tabs)
+        ttnn.synchronize_device(self.mesh)
+
     def _trace(self, B):
         if B in self.traces:
             return self.traces[B]
-        if self.traces:  # free the previous bucket's L1: this bucket's buffers take the same addresses
-            prev = max(self.traces, key=lambda b: self._order.index(b))
-            self.dec.free_bucket_l1(prev)
-        self._order.append(B)
-        bk = self.dec.bucket(B)
-        if self.dec.l1_addrs(B) != self.l1_addrs:
-            raise RuntimeError(f"bucket {B} L1 at {self.dec.l1_addrs(B)} != shared {self.l1_addrs}")
+        if B not in self._compiled:
+            raise RuntimeError(f"decode bucket {B} captured before its eager warmup (programs would compile mid-trace)")
+        bk = self._use_bucket_l1(B)
         tabs = self._tables_dev(B)
-        self.dec.set_inputs(bk, [0] * B, [-1] * B)
-        self.dec.step(bk, self.cache, tabs)  # compile
         self.dec.set_inputs(bk, [0] * B, [-1] * B)
         tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
         self.dec.step(bk, self.cache, tabs)
@@ -236,7 +260,17 @@ class Gemma4ForCausalLM:
         return tid
 
     def warmup_model_prefill(self, kv_cache=None, enable_trace=True, can_sample_on_device=True, **kwargs):
-        pass  # prefill programs compile on first use (not traced)
+        """Prefill is not traced; this compiles every prefill program the served path can use (PrefillModel.warmup)
+        once, before any decode trace exists: a program compiled later would allocate its binaries behind the
+        captured traces (the plugin's warmup contract; TT_METAL_TRACE_ALLOC_TRACKING checks it)."""
+        if self._prefill_warm:
+            return
+        if self.traces:
+            raise RuntimeError("prefill warmup after decode capture")
+        t0 = time.time()
+        n = self.pre.warmup(self.cache)
+        self._prefill_warm = True
+        _log(f"prefill warmup: {n} chunks in {time.time()-t0:.0f}s")
 
     def warmup_model_decode(
         self,
@@ -248,9 +282,16 @@ class Gemma4ForCausalLM:
         **kwargs,
     ):
         t0 = time.time()
-        for B in self.buckets:
-            self._trace(B)
-        _log(f"decode traces captured for buckets {self.buckets} in {time.time()-t0:.0f}s")
+        if not self._prefill_warm:
+            self.warmup_model_prefill(kv_cache)
+        for B in self.buckets:  # eager pass first: nothing compiles while a trace exists
+            if B not in self._compiled:
+                self._compile(B)
+                self._compiled.add(B)
+        if enable_trace:
+            for B in self.buckets:
+                self._trace(B)
+        _log(f"decode warmup (trace={enable_trace}) for buckets {self.buckets} in {time.time()-t0:.0f}s")
 
     # ------------------------------------------------------------------ prefill
     def prefill_forward(
@@ -288,9 +329,7 @@ class Gemma4ForCausalLM:
         Bb = self._bucket_of(B)
         if Bb not in self.traces:
             raise RuntimeError("prefill before decode warmup")
-        h = self.pre.prefill_forward(tokens, starts, ends, tabs, self.cache)  # [Bpad, 3840] bf16, replicated
-        hh = ttnn.to_torch(ttnn.get_device_tensors(h)[0]).float().reshape(-1, self.cfg.hidden)[:B]
-        ttnn.deallocate(h)
+        hh = self.pre.prefill_forward(tokens, starts, ends, tabs, self.cache, host=True)  # torch [B, 3840]
         self.prefill_rows += B
         bk = self.dec.bucket(Bb)
         par = len(self.dec.layer_ids) % 2

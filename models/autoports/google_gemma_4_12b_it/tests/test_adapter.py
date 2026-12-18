@@ -3,9 +3,15 @@
 2. teacher-forced host-logits decode steps P..P+N (reload_inputs every step) vs golden logits (KL, top-1);
 3. device-sampled resident greedy decode (reload_inputs=False after the first), async read; batch of 2 slots where
    slot 1 repeats slot 0's request: both must produce the same tokens (batched == solo).
+4. trace safety: runs with TT_METAL_TRACE_ALLOC_TRACKING=1 (as served) and the plugin's two-phase warmup; extra
+   prefills at unaligned starts (sliding/global splices, 0..3 skipped sliding blocks) after decode capture, a chunked
+   row against the same row prefilled at once (host logits KL), then decode replays: any buffer allocated behind the
+   traces fails execute_trace.
 env: AD_TEXT (gpqa), AD_P (600), AD_N (64)
 """
 import os
+
+os.environ.setdefault("TT_METAL_TRACE_ALLOC_TRACKING", "1")  # read once at ttnn import
 import time
 from types import SimpleNamespace
 
@@ -44,7 +50,11 @@ def main():
             shape = (Nb, 1, 256, 512) if cfg.is_global(i) else (Nb, 4, 64, 256)
             specs.append((shape, torch.bfloat16, groups[i][1]))
         cache = M.allocate_kv_cache_per_layer(specs)
-        M.warmup_model_decode(cache)
+        # the plugin's warmup (model_runner.warmup_model): eager prefill + decode, then traced prefill + decode
+        M.warmup_model_prefill(cache, enable_trace=False)
+        M.warmup_model_decode(cache, enable_trace=False)
+        M.warmup_model_prefill(cache, enable_trace=True)
+        M.warmup_model_decode(cache, enable_trace=True)
         print(f"init+warmup {time.time()-t0:.0f}s", flush=True)
         # per-group tables for user u (slot u): disjoint ranges per group and user
         W = M.W
@@ -55,8 +65,8 @@ def main():
             for g in range(6):
                 t = torch.zeros(len(users), W, dtype=torch.int32)
                 for r, u in enumerate(users):
-                    base = 1 + (g * 2 + u) * 32
-                    t[r, :32] = torch.arange(base, base + 32)
+                    base = 1 + (g * 4 + u) * 16
+                    t[r, :16] = torch.arange(base, base + 16)
                 per_group[g] = t
             return [per_group[groups[i][0]] for i in range(cfg.n_layers)]
 
@@ -104,6 +114,27 @@ def main():
             lgs.append(o[0, 0])
         rep = acc.compare_logits(torch.stack(lgs), ref[P : P + N].float(), offset=P)
         print("decode after prefill:", acc.format_report(rep), flush=True)
+        # 4a. after capture: one row prefilled at once vs chunked at unaligned starts, two rows per call
+        pre = dict(kv_cache=cache, sampling_params=None)
+        full = M.prefill_forward(
+            tok, prompt_lens=[P], start_pos=[0], empty_slots=[2], page_tables_per_layer=tables([2]), **pre
+        )
+        tk2 = torch.cat([tok, tok])
+        cuts = [((0, 130), (0, 300)), ((130, 451), (300, 520)), ((451, P), (520, P))]  # rows u=2, u=3
+        for (s2, e2), (s3, e3) in cuts:
+            o = M.prefill_forward(
+                tk2,
+                prompt_lens=[e2, e3],
+                start_pos=[s2, s3],
+                empty_slots=[2, 3],
+                page_tables_per_layer=tables([2, 3]),
+                **pre,
+            )
+        kc = acc.kl_top1(o[:, 0], full[:, 0].expand(2, -1))
+        print(
+            f"after capture: chunked vs at-once prefill (rows 2,3) KL {kc[0].tolist()} top1 {kc[1].tolist()}",
+            flush=True,
+        )
         # 3. resident greedy decode, 2 slots with the same request (re-prefill slot 1 from the same prompt)
         M.prefill_forward(
             tok,

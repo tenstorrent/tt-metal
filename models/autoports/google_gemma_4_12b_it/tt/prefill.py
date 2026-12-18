@@ -88,7 +88,8 @@ class PrefillModel:
         self.layers = list(range(cfg.n_layers)) if layers is None else list(layers)
         self.chunk = chunk
         assert chunk % ALIGN == 0
-        self.max_pos = max_pos
+        lcm = 24576  # every chunk bucket divides the rope tables' length (offset-free rope slices, _dyn_slice)
+        self.max_pos = -(-max_pos // lcm) * lcm
         self.cache_root = cache_root
         self.wdt = weight_dtype
         self.res_dt = ttnn.float32 if residual_fp32 else ttnn.bfloat16
@@ -125,7 +126,6 @@ class PrefillModel:
 
             self.emb = _le(mesh) if load_embedding else None
         self.embed_scale = math.sqrt(cfg.hidden)
-        self._mask_cache = {}
 
     # ------------------------------------------------------------------ weights
     def _cached(self, name, make, dtype, layout=ttnn.TILE_LAYOUT, shard=True):
@@ -224,19 +224,44 @@ class PrefillModel:
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
         )
 
-    def _splice_mask(self, keep_rows, nkv, blk, hd):
+    def _splice_mask(self, ctx, keep_rows, nkv, blk, hd):
+        """Mask keeping rows [0, keep_rows) of a block; one per chunk and shape, freed with the chunk (a device
+        tensor that outlives the call would be allocated behind the captured decode traces)."""
         key = (keep_rows, nkv, blk, hd)
-        if key not in self._mask_cache:
+        if key not in ctx.masks:
             m = torch.zeros(1, nkv, blk, hd)
             m[:, :, :keep_rows] = 1
-            self._mask_cache[key] = ttnn.from_torch(
+            ctx.masks[key] = ttnn.from_torch(
                 m,
                 dtype=ttnn.bfloat16,
                 layout=ttnn.TILE_LAYOUT,
                 device=self.mesh,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
             )
-        return self._mask_cache[key]
+        return ctx.masks[key]
+
+    def _dyn_slice(self, t, start, dim, size):
+        """t[start : start+size] along dim (other dims whole) with the offset in a device tensor: the program does not
+        depend on the offset (a static ttnn.slice hashes its start, so every new offset would compile a new program
+        after the decode traces are captured). Needs t.shape[dim] % size == 0."""
+        shp = list(t.shape)
+        assert shp[dim] % size == 0, (shp, dim, size)
+        st = [0] * len(shp)
+        st[dim] = start
+        en = list(shp)
+        en[dim] = start + size
+        mk = lambda v: ttnn.from_torch(  # noqa: E731
+            torch.tensor(v, dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+        )
+        ts, te = mk(st), mk(en)
+        out = ttnn.slice(t, ts, te, slice_dim=dim, num_devices=shp[dim] // size)
+        ttnn.deallocate(ts)
+        ttnn.deallocate(te)
+        return out
 
     def embed(self, ids):
         """ids: torch [S] int -> [1,1,S,H] bf16 TILE."""
@@ -307,7 +332,7 @@ class PrefillModel:
             lc.k,
             lc.v,
             pt,
-            start,
+            chunk_start_idx_tensor=start,
             scale=1.0,
             program_config=self.sdpa_pc[kind],
             compute_kernel_config=self.sdpa_ck[kind],
@@ -361,10 +386,10 @@ class PrefillModel:
         x = kv if off == 0 else ttnn.slice(kv, (0, 0, off, 0), (1, nkv, S, hd))
         if s0 > a_l:  # splice the cached rows [a_l, s0) of the block holding s0
             b = int(ctx.rows_tables[group][s0 // blk])
-            old = ttnn.typecast(ttnn.slice(cache_t, (b, 0, 0, 0), (b + 1, nkv, blk, hd)), ttnn.bfloat16)
+            old = ttnn.typecast(self._dyn_slice(cache_t, b, 0, 1), ttnn.bfloat16)
             n = S - off
             head = ttnn.slice(x, (0, 0, 0, 0), (1, nkv, blk, hd)) if n > blk else x
-            head = ttnn.where(self._splice_mask(s0 - a_l, nkv, blk, hd), old, head)
+            head = ttnn.where(self._splice_mask(ctx, s0 - a_l, nkv, blk, hd), old, head)
             x = head if n == blk else ttnn.concat([head, ttnn.slice(x, (0, 0, blk, 0), (1, nkv, n, hd))], dim=2)
         x = ttnn.typecast(x, cache_t.dtype)
         ttnn.experimental.paged_fill_cache(cache_t, x, ctx.fill_table[group])
@@ -379,9 +404,8 @@ class PrefillModel:
 
         ctx = C()
         ctx.cache, ctx.a, ctx.s0, ctx.rows_tables, ctx.e_valid = cache, a, s0, row_tables, e
-        ctx.rope = {
-            k: tuple(ttnn.slice(t, (0, 0, a, 0), (1, 1, a + S, t.shape[-1])) for t in v) for k, v in self.rope.items()
-        }
+        ctx.masks = {}
+        ctx.rope = {k: tuple(self._dyn_slice(t, a, 2, S) for t in v) for k, v in self.rope.items()}
         ctx.fill_table, ctx.sdpa_table = {}, {}
         win = self.cfg.window
         for g, row in row_tables.items():
@@ -401,14 +425,14 @@ class PrefillModel:
                 wg = self.max_pos // GLOBAL_BLOCK
                 st = torch.zeros(1, wg, dtype=torch.int32)
                 st[0, : min(wg, row.numel())] = row[:wg]
-                ctx.sdpa_table[g] = (self._rep_int(st), a)
+                ctx.sdpa_table[g] = (self._rep_int(st), self._rep_int(torch.tensor([a])))
             else:
                 shift = max(0, a - win)  # keys below a-1023 are never attended: re-base the table
                 ws = (win + self.chunk) // SLIDING_BLOCK + 2
                 st = torch.zeros(1, ws, dtype=torch.int32)
                 seg = row[shift // SLIDING_BLOCK : shift // SLIDING_BLOCK + ws]
                 st[0, : seg.numel()] = seg
-                ctx.sdpa_table[g] = (self._rep_int(st), a - shift)
+                ctx.sdpa_table[g] = (self._rep_int(st), self._rep_int(torch.tensor([a - shift])))
         return ctx
 
     def _free_ctx(self, ctx):
@@ -417,7 +441,10 @@ class PrefillModel:
                 ttnn.deallocate(t)
         for t in ctx.fill_table.values():
             ttnn.deallocate(t)
-        for t, _ in ctx.sdpa_table.values():
+        for t, st in ctx.sdpa_table.values():
+            ttnn.deallocate(t)
+            ttnn.deallocate(st)
+        for t in ctx.masks.values():
             ttnn.deallocate(t)
 
     def forward_chunk(self, ids_chunk, cache, row_tables, a, s0, x=None, layers=None, e=0):
@@ -452,7 +479,8 @@ class PrefillModel:
         return out
 
     def prefill_row(self, ids, start, end, row_tables, cache):
-        """ids: torch [>= end] token ids of the row. Returns [1,1,1,H] hidden of position end-1."""
+        """ids: torch [>= end] token ids of the row. Returns ([1,1,32,H] bf16 slab, row r): hidden of position end-1
+        is row r of the slab."""
         last = None
         for a, s0, e, S in self.plan_row(start, end):
             chunk_ids = torch.zeros(S, dtype=torch.int64)
@@ -460,14 +488,38 @@ class PrefillModel:
             x = self.forward_chunk(chunk_ids, cache, row_tables, a, s0, e=e)
             if e == end:
                 r = e - 1 - a
-                last = self._bf(ttnn.slice(x, (0, 0, r, 0), (1, 1, r + 1, self.cfg.hidden)))
+                last = (self._bf(self._dyn_slice(x, r // 32 * 32, 2, 32)), r % 32)  # [1,1,32,H], row in it
             ttnn.deallocate(x)
         return last
 
-    def prefill_forward(self, tokens, start_pos, end_pos, page_tables_per_layer, cache: KVCache):
+    def warmup(self, cache: KVCache, max_chunk=None):
+        """Compile every prefill program the served path can use, before decode traces are captured: one chunk per
+        length bucket (<= bucket(max_chunk + ALIGN - 1)) and per first-row offset within the aligned chunk start
+        (0: aligned; 1, 65, 129, 193: splices of the first sliding/global block with 0..3 sliding blocks skipped).
+        Programs do not depend on positions or block ids (see _dyn_slice), so this set is closed. Writes go to KV block
+        0 (vLLM's null block). Returns the number of chunks run."""
+        top = self.bucket(min(max_chunk or self.chunk, self.chunk) + ALIGN - 1)
+        sizes = [b for b in BUCKETS if b <= top]
+        tables = {g: torch.zeros(self.max_pos // SLIDING_BLOCK, dtype=torch.int32) for g in range(6)}
+        n = 0
+        for S in sizes:
+            for d in (0, 1, 65, 129, 193):
+                if d >= S:
+                    continue
+                ids = torch.zeros(S, dtype=torch.int64)
+                x = self.forward_chunk(ids, cache, tables, 0, d, e=S)
+                slab = self._bf(self._dyn_slice(x, S - 32, 2, 32))
+                ttnn.deallocate(x)
+                ttnn.deallocate(slab)
+                n += 1
+        ttnn.synchronize_device(self.mesh)
+        return n
+
+    def prefill_forward(self, tokens, start_pos, end_pos, page_tables_per_layer, cache: KVCache, host=False):
         """tokens [B, T] (history from position 0); start_pos[i], end_pos[i]: compute positions [start, end) of row i.
         page_tables_per_layer: list of 48 torch int tensors [B(+pad), W] (vLLM block tables, absolute block index).
-        Returns [Bpad, 3840] bf16 TILE (Bpad = B rounded up to 32), last-token hidden state per row (zeros for pad)."""
+        Returns [Bpad, 3840] bf16 TILE (Bpad = B rounded up to 32), last-token hidden state per row (zeros for pad);
+        host=True: torch [B, 3840] (the served path: no program depends on B or on the row offsets)."""
         B = len(start_pos)
         groups = cache.groups
         rep_layer = {}
@@ -479,6 +531,13 @@ class PrefillModel:
             tables = {g: torch.as_tensor(page_tables_per_layer[i][r]).to(torch.int32) for g, i in rep_layer.items()}
             ids = torch.as_tensor(tokens[r])
             outs.append(self.prefill_row(ids, s, e, tables, cache))
+        if host:
+            rows = []
+            for slab, r in outs:
+                rows.append(ttnn.to_torch(ttnn.get_device_tensors(slab)[0]).float().reshape(32, -1)[r])
+                ttnn.deallocate(slab)
+            return torch.stack(rows)
+        outs = [ttnn.slice(slab, (0, 0, r, 0), (1, 1, r + 1, self.cfg.hidden)) for slab, r in outs]
         bpad = max(32, math.ceil(B / 32) * 32)
         out = ttnn.concat(outs, dim=2) if B > 1 else outs[0]
         out = ttnn.reshape(out, (B, self.cfg.hidden))
