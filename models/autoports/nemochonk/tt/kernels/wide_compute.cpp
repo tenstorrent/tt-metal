@@ -14,6 +14,7 @@
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/pack.h"
 #include "api/compute/reduce.h"
+#include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/debug/kernel_profiler.hpp"
 
@@ -75,6 +76,9 @@ void kernel_main() {
     {
         DeviceZoneScopedN("BND_C2_SQ");
         tile_regs_acquire();
+#ifdef NEMO_FP32_IN
+        reconfig_data_format(cb_res_out, cb_gamma);
+#endif
         mul_init(cb_res_out, cb_gamma);
         for (uint32_t t = 0; t < tiles; ++t) {
             mul_tiles(cb_res_out, cb_gamma, t, t, t);
@@ -232,7 +236,7 @@ void kernel_main() {
     cb_wait_front(cb_recv, slots * stride);
 #endif
     cb_pop_front(cb_scaler, 1);
-    compute_kernel_hw_startup(cb_recv, cb_res, 12);
+    compute_kernel_hw_startup(cb_recv, cb_res, 13);
     cb_reserve_back(12, 9);
     cb_reserve_back(13, tiles);
     for (uint32_t t = 0; t < tiles; ++t) {
@@ -258,8 +262,14 @@ void kernel_main() {
     }
     cb_push_back(13, tiles);
     cb_wait_front(13, tiles);
+#ifdef NEMO_FP32_OUT
+    pack_reconfig_data_format(12);
+#endif
     for (uint32_t j = 0; j < 3; ++j) {
         tile_regs_acquire();
+#ifdef NEMO_FP32_IN
+        reconfig_data_format_srca(cb_res);
+#endif
         copy_init(cb_res);
         for (uint32_t t = 0; t < tiles; ++t) {
             copy_tile(cb_res, j * tiles + t, t);
@@ -269,6 +279,11 @@ void kernel_main() {
             mul_unary_tile(t, get_arg_val<uint32_t>(3 + j));
         }
         for (uint32_t t = 0; t < tiles; ++t) {
+#ifdef NEMO_FP32_IN
+            if (t == 0) {
+                reconfig_data_format_srca(13);
+            }
+#endif
             copy_init(13);
             copy_tile(13, t, 3);
             binop_with_scalar_tile_init();

@@ -33,7 +33,9 @@ def main():
     p.add_argument("--layers", type=int, nargs="+", default=[1, 3, 69, 71])
     p.add_argument("--positions", type=int, nargs="+", default=[0, 17, 235, 511])
     p.add_argument("--readers", type=int, default=3)
+    p.add_argument("--wide-fp32", action="store_true")
     a = p.parse_args()
+    dtype = ttnn.float32 if a.wide_fp32 else ttnn.bfloat16
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -46,8 +48,8 @@ def main():
             layer = Dense(mesh, ckpt, index, a.readers)
             for pos in a.positions:
                 print("layer", index, "position", pos)
-                res = flat(mesh, 9, gold["post_attention"][pos])
-                out = flat(mesh, 9)
+                res = flat(mesh, 9, gold["post_attention"][pos], dtype=dtype)
+                out = flat(mesh, 9, dtype=dtype)
                 op, x, update = layer.bind(boundary, 0, res, out)
                 op()
                 good &= bool(check("normalized", x, gold["ffn_input"][pos]))

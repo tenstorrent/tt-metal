@@ -14,6 +14,7 @@
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/pack.h"
 #include "api/compute/reduce.h"
+#include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/debug/kernel_profiler.hpp"
 
@@ -58,6 +59,9 @@ void kernel_main() {
 #endif
         for (uint32_t t = 0; t < tiles; ++t) {
             tile_regs_acquire();
+#ifdef NEMO_FP32_IN
+            reconfig_data_format_srca(cb_res);
+#endif
             copy_init(cb_res);
             for (uint32_t j = 0; j < 3; ++j) {
                 copy_tile(cb_res, j * tiles + t, j);
@@ -72,6 +76,9 @@ void kernel_main() {
 #ifdef EXACT_MIX
             // Preserve the three-way sum through both products. Repacking it
             // to BF16 before gamma shifted near-tied top-ten decisions.
+#ifdef NEMO_FP32_IN
+            reconfig_data_format_srca(cb_gamma);
+#endif
             copy_init(cb_gamma);
             copy_tile(cb_gamma, t, 1);
             mul_binary_tile_init();

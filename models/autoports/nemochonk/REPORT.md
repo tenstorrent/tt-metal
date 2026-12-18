@@ -1,4 +1,4 @@
-Current item: Correct the SFPU build and measure the first 2048 combined schedule | Started 2026-12-18T04:35:12Z | Next: Hard SWE session, direct prefix and 32K accuracy checks | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Test FP32 wide residual storage on the shortcut path | Started 2026-12-18T04:37:23Z | Next: Check full precision, serving and prefill candidates | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -400,3 +400,7 @@ $332.4113 API-equivalent · 600,590,507 tokens
 <!-- cost-end -->
 
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
+
+### Wide residual storage trial
+
+Estimate 0.4 h for a decode-layer experiment, then 0.8 h for integration and cross-batch tests if useful. BF16 inputs alone change 143 router sets out of 14336, including layer 5 position 17. Test FP32 storage between layers, saving only the projection inputs in BF16. Pure L1 storage changes by 54 KiB per worker for three slots with no DRAM floor change. Shortcut transfer of an additional 18 KiB by a single consumer costs at least 0.427 µs, 12 µs over all shortcuts. Inspect exact top-ten decisions at the failures and the whole output. Avoid changing the default until teacher-forced errors and service cost are known.

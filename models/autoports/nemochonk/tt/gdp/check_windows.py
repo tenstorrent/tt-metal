@@ -20,7 +20,7 @@ from .mixer import WINDOW, ProjectionPair, allocate
 
 
 @torch.inference_mode()
-def check(mesh, ckpt, layer_id, rows, mode, piece):
+def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None):
     folder = Path(os.environ["TT_METAL_HOME"]) / "models/autoports/nemochonk/reference/_local/short"
     gold = torch.load(folder / f"layer_{layer_id:02d}.pt", weights_only=True, mmap=True)
     assert rows >= WINDOW
@@ -50,14 +50,15 @@ def check(mesh, ckpt, layer_id, rows, mode, piece):
     src = upload(mesh, residual.flatten(0, 1))
     dst = allocate(mesh, 3 * rows, 3072)
     run, x, update = pair.bind_wide(exchange, src, dst, rows, metadata=meta, cache=cache)
+    control = pair if piece_mode is None else ProjectionPair(layer, mode=piece_mode)
     pieces = []
     for offset in range(0, rows, piece):
         n = min(rows - offset, piece)
         part = upload(mesh, residual[offset : offset + n].flatten(0, 1))
         out = allocate(mesh, 3 * n, 3072)
-        op, _, _ = pair.bind_wide(exchange, part, out, n, metadata=meta, cache=cache)
+        op, _, _ = control.bind_wide(exchange, part, out, n, metadata=meta, cache=cache)
         pieces.append((offset, n, op, out))
-    print("warm", layer_id, rows, mode, piece, flush=True)
+    print("warm", layer_id, rows, mode, piece, "piece_mode", control.mode, flush=True)
     run()
     for _, _, op, _ in pieces:
         op()
@@ -101,13 +102,14 @@ def main():
     parser.add_argument("--layer", type=int, default=0)
     parser.add_argument("--piece", type=int, choices=(128, 256, 512), default=WINDOW)
     parser.add_argument("--mode", type=int, default=251)
+    parser.add_argument("--piece-mode", type=int, help="Control mode used for separate smaller replays")
     args = parser.parse_args()
     torch.set_num_threads(2)
     ckpt = Checkpoint(snapshot_path())
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
-        check(mesh, ckpt, args.layer, args.rows, args.mode, args.piece)
+        check(mesh, ckpt, args.layer, args.rows, args.mode, args.piece, args.piece_mode)
     finally:
         ttnn.close_mesh_device(mesh)
 

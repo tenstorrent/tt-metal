@@ -23,7 +23,7 @@ void kernel_main() {
     cb_reserve_back(5, 3);
     cb_reserve_back(6, 1);
     cb_reserve_back(14, 3);
-    noc_async_read(addr(2), get_write_ptr(3), 18432);
+    noc_async_read(addr(2), get_write_ptr(3), 9 * get_tile_size(3));
     noc_async_read(gamma.get_noc_addr(0), get_write_ptr(5), 6144);
     auto buffer = get_write_ptr(14);
     noc_async_read(bias.get_noc_addr(0), buffer, 2048);

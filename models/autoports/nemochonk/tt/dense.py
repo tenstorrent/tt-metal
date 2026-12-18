@@ -13,15 +13,15 @@ HIDDEN = 3072
 BF16 = ttnn.bfloat16
 
 
-def flat(mesh, pages, value=None):
+def flat(mesh, pages, value=None, *, dtype=BF16):
     config = ring.flat_memory_config(mesh, HIDDEN, pages)
     shape = ring.flat_shape(HIDDEN, pages)
     if value is None:
-        return ttnn.empty(shape, dtype=BF16, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=config)
+        return ttnn.empty(shape, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=config)
     assert value.numel() == 1024 * pages
     return ttnn.from_torch(
         ring.flat_to_tile_rows(value.contiguous(), pages).reshape(shape),
-        dtype=BF16,
+        dtype=dtype,
         layout=ttnn.TILE_LAYOUT,
         device=mesh,
         memory_config=config,
@@ -73,8 +73,13 @@ class Wide:
     def program(self, b, site, peers, res, x, out, update, mixer=(), done=0, moe=None):
         recv, sem = b.sites[site]
         cb = b._cb
+        wide_formats = []
+        if res.dtype == ttnn.float32:
+            wide_formats.append(("NEMO_FP32_IN", "1"))
+        if out.dtype == ttnn.float32:
+            wide_formats.append(("NEMO_FP32_OUT", "1"))
         cbs = [
-            cb(3, 9 * 2048, tensor=res),
+            cb(3, 9 * (4096 if res.dtype == ttnn.float32 else 2048), res.dtype, tensor=res),
             cb(4, 4 * b.payload, tensor=recv),
             cb(5, 3 * 2048),
             cb(6, 2048),
@@ -83,7 +88,7 @@ class Wide:
             cb(9, 4096, ttnn.float32),
             cb(10, 3 * 2048, tensor=x),
             cb(11, 3 * 4096, ttnn.float32),
-            cb(12, 9 * 2048, tensor=out),
+            cb(12, 9 * (4096 if out.dtype == ttnn.float32 else 2048), out.dtype, tensor=out),
             cb(13, 3 * 2048, tensor=update),
         ]
         variant = [("MOE", "1")] if moe else []
@@ -119,7 +124,7 @@ class Wide:
             core_ranges=b.cores,
             compile_time_args=[],
             runtime_args=args(b.core, self.scalars),
-            defines=[("MOE", "1")] if moe else [],
+            defines=wide_formats + ([("MOE", "1")] if moe else []),
             config=ttnn.ComputeConfigDescriptor(
                 math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
             ),

@@ -79,7 +79,9 @@ def main():
     p.add_argument("--profile", action="store_true")
     p.add_argument("--schedules", nargs="+", type=int, default=[MoE.schedule])
     p.add_argument("--precise", action="store_true", default=MoE.precise)
+    p.add_argument("--wide-fp32", action="store_true")
     a = p.parse_args()
+    dtype = ttnn.float32 if a.wide_fp32 else ttnn.bfloat16
     MoE.precise = a.precise
     torch.set_num_threads(8)
     ckpt = Checkpoint(snapshot_path())
@@ -99,9 +101,9 @@ def main():
                 print("schedule", schedule, flush=True)
                 layer.schedule = schedule
                 for pos in a.positions:
-                    old = flat(mesh, 9, gold["input"][pos])
-                    res = flat(mesh, 9, gold["post_attention"][pos])
-                    out = flat(mesh, 9)
+                    old = flat(mesh, 9, gold["input"][pos], dtype=dtype)
+                    res = flat(mesh, 9, gold["post_attention"][pos], dtype=dtype)
+                    out = flat(mesh, 9, dtype=dtype)
                     op, view = layer.bind(b, 0, old, res, out, profile=a.profile)
                     print("layer", index, "position", pos)
                     op()

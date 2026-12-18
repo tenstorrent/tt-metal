@@ -17,6 +17,21 @@ from .mixer import Mixer
 from .probe import traced_us
 
 
+def snapshot(stage, normalized, update, output):
+    result = {}
+    for name, buf in (
+        ("normalized", normalized),
+        ("update", update),
+        ("residual", output),
+        ("history", stage.history),
+        ("state", stage.state),
+    ):
+        for rank, t in enumerate(ttnn.get_device_tensors(buf)):
+            # Preserve all bit patterns, including the sign of zeros.
+            result[name, rank] = ttnn.to_torch(t).contiguous().view(torch.uint8).clone()
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--layers", type=int, nargs="+", default=[0, 7, 70])
@@ -28,6 +43,9 @@ def main():
     parser.add_argument("--pipelined", action="store_true")
     parser.add_argument("--inflight", type=int, choices=(2, 3, 4), default=2)
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument(
+        "--control", action="store_true", help="Require bitwise agreement with compact GDP before early gates"
+    )
     args = parser.parse_args()
     args.early_gate |= args.pipelined
     torch.set_num_threads(4)
@@ -62,11 +80,29 @@ def main():
                 layer.stage.reset(h[j], s[j])
                 res = flat(mesh, 9, gold["input"][pos])
                 out = flat(mesh, 9)
+                if args.control:
+                    assert layer.stage.compact
+                    layer.stage.early_gate = layer.stage.pipelined = False
+                    base, x0, y0 = layer.bind(b, 0, res, out)
+                    base()
+                    expected = snapshot(layer.stage, x0, y0, out)
+                    layer.stage.reset(h[j], s[j])
+                    layer.stage.early_gate = args.early_gate
+                    layer.stage.pipelined = args.pipelined
                 op, x, update = layer.bind(b, 0, res, out)
                 op()
                 good &= bool(check("normalized", x, gold["attention_input"][pos]))
                 good &= bool(check("update", update, gold["attention_output"][pos]))
                 good &= bool(check("output", out, gold["post_attention"][pos]))
+                if args.control:
+                    actual = snapshot(layer.stage, x, update, out)
+                    mismatches = {
+                        key: int(torch.count_nonzero(actual[key] != v))
+                        for key, v in expected.items()
+                        if not torch.equal(actual[key], v)
+                    }
+                    print("differing bytes vs compact", mismatches, flush=True)
+                    good &= not mismatches
                 if not good:
                     break
             if not good:
