@@ -64,6 +64,7 @@ class DSA:
     screen_bands = False
     fast_tail = False
     multicast_halves = False
+    overlap_loader = False
     multicast_tiles = False
     multicast_after = 0
     detach_at = 0
@@ -191,6 +192,7 @@ class DSA:
                     screen_bands=self.screen_bands,
                     fast_tail=self.fast_tail,
                     multicast_halves=self.multicast_halves,
+                    overlap_loader=self.overlap_loader,
                     multicast_tiles=self.multicast_tiles,
                     multicast_after=self.multicast_after,
                     detach_at=self.detach_at,

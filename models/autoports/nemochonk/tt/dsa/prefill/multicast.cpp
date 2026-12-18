@@ -78,6 +78,15 @@ void kernel_main() {
     const auto target = get_write_ptr(SUMS);
 #ifndef MULTICAST_TILES
     const auto base = target + other * PAIR_BYTES;
+    // A loader can serve two independent streams. Use the upper
+    // 32 KiB of the existing 64 KiB allocation for both lookaheads.
+    auto source = [&]([[maybe_unused]] uint32_t pair) {
+#ifdef OVERLAP_LOADER
+        return base + (pair & 1u) * (2 * PAIR_BYTES);
+#else
+        return base;
+#endif
+    };
 #endif
     // Each source has a separate signal word, both aligned like ARRIVED.
     const auto ready = get_semaphore(other ? 3 : ARRIVED);
@@ -88,7 +97,7 @@ void kernel_main() {
         cb_reserve_back(SOURCE_RM, 8);
         const auto dst = get_write_ptr(SOURCE_RM);
 #else
-        const auto dst = base;
+        const auto dst = source(pair);
 #endif
         for (uint32_t page = 0; page < 2; ++page) {
             const auto logical = lo + pair * 64 + page * 32;
@@ -98,7 +107,9 @@ void kernel_main() {
                 noc_async_read(ik.get_noc_addr(index + bank), dst + page * 8192 + bank * 1024, 1024);
             }
         }
+#ifndef OVERLAP_LOADER
         noc_async_read_barrier();
+#endif
 #ifdef MULTICAST_TILES
         cb_push_back(SOURCE_RM, 8);
 #endif
@@ -109,7 +120,7 @@ void kernel_main() {
         cb_wait_front(SOURCE_TILES, 8);
         const auto src = get_read_ptr(SOURCE_TILES);
 #else
-        const auto src = base;
+        const auto src = source(pair);
 #endif
         // Count acknowledgements separately per slot. A fast consumer
         // releasing slot 1 cannot mask a missing release of slot 0.
@@ -140,6 +151,19 @@ void kernel_main() {
         send(ready, arrived, true);
         noc_async_write_barrier();
     };
+#ifdef OVERLAP_LOADER
+    // lo < hi guarantees at least one complete pair. Only one DRAM
+    // read group is live, and publish drains both outgoing writes
+    // before the next iteration can reuse this source slot.
+    load(0);
+    for (uint32_t pair = 0; pair < count_pairs; ++pair) {
+        noc_async_read_barrier();
+        if (pair + 1 < count_pairs) {
+            load(pair + 1);
+        }
+        publish(pair);
+    }
+#else
     for (uint32_t pair = 0; pair < count_pairs; ++pair) {
         load(pair);
 #ifdef MULTICAST_TILES
@@ -153,5 +177,6 @@ void kernel_main() {
     }
 #ifdef MULTICAST_TILES
     publish(count_pairs - 1);
+#endif
 #endif
 }

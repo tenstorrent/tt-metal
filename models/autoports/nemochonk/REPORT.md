@@ -1,4 +1,4 @@
-Current item: Measure paired GDP convolutions and bound padded expert traffic | Started 2026-12-18T11:48:16Z | Next: Reduce active-row latency and validate contiguous prompts | B1 32768 decode DRAM utilization: 67.246% forward, 67.092% with sampling (seeded KV)
+Current item: Prototype removal of padded-lane expert traffic | Started 2026-12-18T11:49:50Z | Next: Measure dynamic batch latency and DSA loader overlap | B1 32768 decode DRAM utilization: 67.246% forward, 67.092% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -586,3 +586,5 @@ Explicit token ID diagnosis. Completion protocol clears the ordinary logprob cou
 11:48 UTC. 1797594392 diagonal transfers exact at T128, 513 and 2048. At T2048 baseline, staggered latent only, gate only and both gave L5 6274.6/6241.6/6303.4/6253.144 and L27 6024.2/5989.1/6060.4/5999.1 µs. The ~34 µs isolated benefit on 2048 is worth checking on contiguous prompts before choosing this mode. 1797594342 threshold 3456 bypassed enough multicast stalls to bring synthetic index and attention to 32.29/45.39 µs at 524288/1048064 with exact outputs. Request real replay and alternative threshold.
 
 GDP paired convolution, projected 4–6 µs per B16 layer from overlap within 83–104 µs critical region. Compare with prior order and check inactive states. See tt/gdp/notes.md.
+
+11:50 UTC. Inactive rows have position -1. The B8 and B16 route paths can replace the unused selections with ten copies of one dummy expert and weights of zero. With B9 on a B16 trace, a maximum of 69 loads per layer saved versus 160 at 1.67 MB each. Typical expectation when all padded inputs resemble one another is only 9 loads per layer, about 0.82 ms DRAM minimum per model step. Also saves skipped route selection until the next active one. One extra 128-byte read per parallel decision (each at most 16 workers), overlapped with residual fetch. Test trailing and interspersed inactive rows with all live values exact on every chip. Estimate 0.2 h. 1797594454 fifth global cutoff exact 32.02/54.52 µs. 1797594508 parity band checks match. DSA loader overlap hides ≤1.5–3 µs/token on long tables (tt/dsa/README.md).

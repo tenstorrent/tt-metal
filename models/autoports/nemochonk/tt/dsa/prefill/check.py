@@ -87,6 +87,7 @@ def run(
     screen_bands,
     fast_tail,
     multicast_halves,
+    overlap_loader,
     multicast_tiles,
     multicast_after,
     detach_at,
@@ -255,6 +256,7 @@ def run(
         screen_bands=screen_bands,
         fast_tail=fast_tail,
         multicast_halves=multicast_halves,
+        overlap_loader=overlap_loader,
         multicast_tiles=multicast_tiles,
         multicast_after=multicast_after,
         detach_at=detach_at,
@@ -628,6 +630,7 @@ def check_case(mesh, args, ckpt, path):
                 a.screen_bands,
                 a.fast_tail,
                 a.multicast_halves,
+                a.overlap_loader,
                 a.multicast_tiles,
                 a.multicast_after,
                 a.detach_at,
@@ -685,6 +688,7 @@ def main():
     parser.add_argument("--screen-bands", action="store_true")
     parser.add_argument("--fast-tail", action="store_true")
     parser.add_argument("--multicast-halves", action="store_true")
+    parser.add_argument("--overlap-loader", action="store_true")
     parser.add_argument("--multicast-tiles", action="store_true")
     parser.add_argument("--multicast-after", type=int, default=0)
     parser.add_argument("--detach-at", type=int, default=0)

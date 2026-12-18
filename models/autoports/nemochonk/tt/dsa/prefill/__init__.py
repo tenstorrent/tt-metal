@@ -115,6 +115,7 @@ def bind(
     screen_bands=False,
     fast_tail=False,
     multicast_halves=False,
+    overlap_loader=False,
     multicast_tiles=False,
     multicast_after=0,
     detach_at=0,
@@ -392,6 +393,9 @@ def bind(
         cache_options.append(("MULTICAST_QUARTERS", "1"))
     if multicast_halves:
         cache_options.append(("MULTICAST_HALVES", "1"))
+    if overlap_loader:
+        assert multicast_index and not multicast_tiles
+        cache_options.append(("OVERLAP_LOADER", "1"))
     if multicast_tiles:
         cache_options.append(("MULTICAST_TILES", "1"))
         cbs.extend([cb(39, 16), cb(40, 16)])

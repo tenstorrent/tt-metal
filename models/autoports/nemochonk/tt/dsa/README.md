@@ -1189,3 +1189,33 @@ in all eight positions, for each list length from 0 to 2048. The host
 mock used the simulated L1 address translation for both widths, with
 a second run under the address and undefined-behavior sanitizers.
 `--fast-tail` requires split merge and chronological output.
+
+### Overlap the next pair of index reads with multicast
+
+Estimate 0.08 h. On the 1M layer-48 regional stress probe 1797594342,
+a reader spent 12.24 µs per token issuing, waiting for and copying
+keys with `--detach-at 3456`. A 512-query window after 32768 keys per
+shard has about 2218 shared 16 KiB pairs and 196608 direct keys per
+query group. Without extra direct tails the DRAM floor is 3.9 µs at
+512 GB/s, and broadcasting the pairs takes at least 1.64 µs per token
+at 32 B/cycle. Overlap issuing and fetching pair j+1 with waiting for
+the destination slot, multicast and notification of pair j. Hiding
+0.35–0.70 µs per fetch saves 1.5–3 µs per input token if the source is
+the bottleneck. No change in total traffic or L1 peak.
+
+The implementation and host checks took 0.025 h. The host mock ran
+the same read, barrier and publication code on 3000 randomized streams
+per mode. It verified 2,065,494 pairs with and without overlap. Even
+when two loaders share a worker the two ping-pong sources per stream
+fit in 64 KiB. `--overlap-loader` works only with the raw-page loader.
+
+Hardware results before loader overlap. At synthetic regional layer
+48, prefixes 524288 and 1048064, the four checkpoints and 16-reader
+stream at offset 32768 took 38.93 and 71.81 µs/token in 1797590044.
+Four readers in 1797593730 took 34.94 and 60.37, and starting at
+131072 keys per shard in 1797593781 took 32.71 and 49.94. Detaching
+at 3456 candidates in 1797594342 took 32.29 and 45.39, with 6/64 and
+9/64 of the output workers reporting a direct tail. The extra global
+checkpoint on its own in 1797594454 took 32.02 and 54.52. In all cases
+the exact ID and output comparisons passed. Job 1797594508 verified
+every even and odd bound on 4097 complete tiles at prefix 131072.
