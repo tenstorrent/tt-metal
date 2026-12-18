@@ -12,7 +12,7 @@
 # Exit 0 = the phase is complete, 7 = more to do (send again), 6 = failed, 3 = a file is missing, 2 = usage.
 set -uo pipefail
 START=$(date +%s)
-PHASE=${1:?name of the job's folder}; BUDGET=${2:?budget}; CLIPS=${3:?clips arm:seed,...}
+PHASE=${1:?name of the job folder}; BUDGET=${2:?budget}; CLIPS=${3:?clips arm:seed,...}
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "jobS2082: budget 150..570, got $BUDGET"; exit 2; }
 AD=/home/smarton/models/lightx2v-h3-turbo
 ADAPTER=$AD/minimax_h3_hyperflow_8step_v1.0.safetensors
@@ -84,7 +84,7 @@ if [ -e $O/done ] && [ $rc = 0 ]; then
     want=$((want + 1)); ok=1; nm=hf8-swap-${c%%:*}-s${c##*:}
     [ -s $O/frames/$nm.yuv ] || ok=0
     grep -q "\"name\": \"$nm\"" $O/rows.jsonl 2>/dev/null || ok=0
-    [ -s $O/sound/$nm-raw.wav ] || ok=0
+    [ "${c%%:*}" = N ] || [ -s $O/sound/$nm-raw.wav ] || ok=0
     n=$((n + ok))
   done
   [ $n = $want ] && { echo "$JOB" > $O/complete-$PHASE; echo "jobS2082: $PHASE complete, $n clips"; exit 0; }

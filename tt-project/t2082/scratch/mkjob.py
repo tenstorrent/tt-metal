@@ -15,7 +15,7 @@ def sub(old, new, count=1):
 src = src.replace("T2080", "T2082").replace("jobA2080", "jobS2082").replace("test_a2080", "test_s2082")
 src = src.replace("driveA2080.py", "driveS2082.py").replace("env2080.yaml", "env2082.yaml")
 sub("# Task 2080, job A:", "# Task 2082: jobS2082.sh <name> <budget seconds 150..570> <clips arm:seed,...> (HyperFlow 8, driveS2082.py's arms).\n# From task 2080, job A:")
-sub("PHASE=${1:?phase hf or lx}; BUDGET=${2:?budget}", "PHASE=${1:?name of the job's folder}; BUDGET=${2:?budget}; CLIPS=${3:?clips arm:seed,...}")
+sub("PHASE=${1:?phase hf or lx}; BUDGET=${2:?budget}", "PHASE=${1:?name of the job folder}; BUDGET=${2:?budget}; CLIPS=${3:?clips arm:seed,...}")
 a = src.index("case $PHASE in"); b = src.index("esac\n", a) + 5
 src = src[:a] + "ADAPTER=$AD/minimax_h3_hyperflow_8step_v1.0.safetensors\n" + src[b:]
 sub("Q=/home/smarton/fasth3/data/t2080; D=$Q/kit; O=$Q/out/$PHASE", "Q=/home/smarton/fasth3/data/t2082; D=$Q/kit; O=$Q/out/$PHASE")

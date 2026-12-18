@@ -64,3 +64,29 @@ Rows: rail | reel, each: peaks on 17k of 14, lag-17, 2nd difference at 17k / els
    (as `../t2080/scratch/sound2080.sh`), 17-frame rows with `../t2080/scratch/phase17.py --brief` per arm,
    then the `FIRST:` note.
 2. Job 3 (Flash) kit: add the restoring-swap arm to a copy of `../t2080/drive2080.py` / `job2080.sh` phase b.
+
+## State at 17:08 PST 12-17 (after the 6th compaction)
+
+- Job 485 (spec job-s1.spec) failed in 0.5 s, exit 1, no device use: `jobS2082.sh: line 52: O: unbound variable`.
+  Cause: the apostrophe in `${1:?name of the job's folder}` (line 15) opened a quoted string that ran to line 52.
+  Fixed in jobS2082.sh, jobF2082.sh, scratch/mkjob.py, scratch/mkjobF.py; both script heads then ran to the end
+  off-device. Jobs used: 1 of 4.
+- Coordinator update 16:56 PST: (1) blx04 stays the route (yyz2-c21u08 has no HyperFlow 8 or Flash ref2va weights);
+  (2) arm N = HyperFlow 8 on job 432's request with the voice removed (first + last only), raw frames kept,
+  17-frame rows on rail and reel: added to driveS2082.py (ARMS "N", voice None; its sound is kept when the
+  pipeline returns one, never required) and to jobS2082.sh's completeness check; (3) the low-files finding is
+  posted in chat already: carry it as one line in the ROWS note. Voice rows announced as likely 18:30 PST.
+- Job s2 (spec job-s2.spec, 16 clips: K,P,L,E,Kp,Kl,Ke,V,J on seed 42, P,L,E on 43 and 44, N:42 last) is in the
+  detached chain `chain2082-s2`: rc tt-project/state/runs/8494/chain2082-s2.rc, chain log
+  /home/smarton/fasth3/data/t2082/kit/chain2082.log, output /home/smarton/fasth3/data/t2082/out/s2
+  (frames/hf8-swap-<arm>-s<seed>.yuv, sound/...-raw.wav, rows.jsonl, done). Task 2083's job 487 was on the device
+  at 17:05 PST, so the chain waits its turn (one FastH3 job at a time).
+- Flash kit (driveF2082.py, jobF2082.sh, job-f1.spec, scratch/mkdriveF.py, mkjobF.py, dryF.py) is written and
+  dry-run off-device; job-f1.spec's clip list must be set to the restoring swap (seeds 42-44) plus J:42.
+
+Next steps:
+1. When s2 ends: rows.jsonl checks (K:42 frames sha256 must be ada344c9..., J:42 must start e2b5995f97d0),
+   then `bash scratch/sound2082.sh s2` (sound rows on yyz2-c31u02, folder /mnt/raid/smarton/fasth3-t1735/t2082,
+   listening copies hf8-swap-<arm>-s<seed>-raw.wav) and the 17-frame rows
+   (`python tt-project/t2080/scratch/phase17.py --brief <yuv>` per clip), a look at the frames, then the FIRST note.
+2. Flash job f1 with the restoring swap, its rows, the ROWS note, the obligation receipt, result.json.

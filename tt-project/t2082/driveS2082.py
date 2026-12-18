@@ -88,6 +88,8 @@ ARMS = {  # one request input changed at a time, from each side
     "Kp": ({**K1785, "prompt": J432["prompt"]}, "task 1785's request, only the prompt swapped to job 432's (two speakers)"),
     "Kl": ({**K1785, "voice": J432["voice"]}, "task 1785's request, only the voice swapped to job 432's voice.wav"),
     "Ke": ({**K1785, **_PICS_432}, "task 1785's request, only the two pictures swapped to job 432's encode"),
+    # update of 16:56 PST: does our tree show the 17-frame step without the voice?
+    "N": ({**J432, "voice": None}, "job 432's request with the voice removed (first + last pictures only)"),
 }
 # a clip is (arm, seed); T2082_CLIPS = "K:42,P:42,..."
 SEEDS = [(c.split(":")[0], int(c.split(":")[1])) for c in os.environ.get("T2082_CLIPS", "K:42").split(",") if c]
@@ -215,12 +217,11 @@ def _request_noise(draws):
 def _refs(first, last, voice):  # job 432's request (drive2073.py `_refs`, REFS_432)
     from models.tt_dit.pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference, decode_reference_audio
 
+    pics = [MiniMaxH3Reference(image=first, anchor="first"), MiniMaxH3Reference(image=last, anchor="last")]
+    if voice is None:  # arm N: the same ref2va pipeline, no voice reference (as drive2080.py arm nv)
+        return pics
     wave_, rate = decode_reference_audio(str(voice))  # (channels, samples), the file's own rate
-    return [
-        MiniMaxH3Reference(image=first, anchor="first"),
-        MiniMaxH3Reference(image=last, anchor="last"),
-        MiniMaxH3Reference(audio=wave_, sample_rate=rate),
-    ]
+    return pics + [MiniMaxH3Reference(audio=wave_, sample_rate=rate)]
 
 
 def _forget(pipeline):  # kept prompt and picture encodes are cleared before every clip (as drive2073.py)
@@ -484,7 +485,7 @@ def _has_row(seed):
 def _on_disk(seed):
     raw = _raw_path(seed)
     ok = raw.exists() and raw.stat().st_size == FRAMES * (HEIGHT * 3 // 2) * WIDTH and _has_row(seed)
-    if ok and KIND["sound"]:
+    if ok and KIND["sound"] and seed[0] != "N":  # arm N: the sound is kept when returned, never required
         ok = _wav_path(seed).exists() and _wav_path(seed).stat().st_size > 44
     return ok
 
@@ -498,7 +499,7 @@ def _save(seed, video, out):
     files["raw"] = str(raw)
     files["raw_bytes"] = raw.stat().st_size
     files["raw_layout"] = f"yuv420 planar, {FRAMES} frames of {WIDTH}x{HEIGHT} ({HEIGHT * 3 // 2} rows a frame), uint8"
-    if KIND["sound"]:
+    if KIND["sound"] and (seed[0] != "N" or getattr(out, "audio", None) is not None):
         (OUT / "sound").mkdir(exist_ok=True)
         wav = _wav_path(seed)
         rate = int(out.sampling_rate)
@@ -519,7 +520,7 @@ def _save(seed, video, out):
             sound_over_1=int((np.abs(a) > 1.0).sum()),
         )
     else:
-        files["sound"] = "not kept (no voice in this request)"
+        files["sound"] = "none returned by the pipeline (arm N)"
     files["save_s"] = round(time.time() - t, 3)
     return files
 
@@ -542,7 +543,7 @@ def _clip(pipeline, seed, prompt, pics, refs, ctx, state):
             "name": name,
             "model": KIND["label"],
             "task": KIND["task"],
-            "references": list(KIND["refs"]),
+            "references": [r for r in KIND["refs"] if r != "voice" or seed[0] != "N"],
             "arm": seed[0],
             "request": ctx["request"],
             "seed": seed[1],
@@ -595,7 +596,7 @@ def _run(mesh_device):
     if not todo:
         (OUT / "done").write_text("all on disk\n")
         return
-    inputs = {a: {k: _file_pin(v) for k, v in ARMS[a][0].items()} for a in sorted({a for a, _ in SEEDS})}
+    inputs = {a: {k: _file_pin(v) for k, v in ARMS[a][0].items() if v is not None} for a in sorted({a for a, _ in SEEDS})}
     for a, pins_ in inputs.items():
         assert all(p["sha256"] for p in pins_.values()), (a, pins_)
     t0 = time.time()
