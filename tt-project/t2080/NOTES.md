@@ -43,3 +43,16 @@ Order o1133. Deadlines: ROWS (A, B, A-sound) 17:15 PST; ROWS C likely 17:00, 18:
 - Next: scratch/pullC2080.sh when c2080 ends -> ROWS C note + receipt chunk-vs-latents-rows;
   scratch/readB2080.sh flash-<arm> out/b/frames/<arm>-s42.yuv out/b/lat/<arm>/vae-latent.npy for nv, vz, ctl;
   scratch/readA2080.sh hf8-s42 out/hf/frames/hf8-s42.yuv; scratch/sound2080.sh; ROWS notes; receipts; cleanup of d26 and c31u02 folders.
+
+## State 16:10 PST (all three device jobs done; rows read)
+Rows = peaks on 17k of 14, lag-17, 2nd difference at 17k / elsewhere; rail | reel. Box blx04 for every job.
+- LightX2V 4 (job 476, t2va first + last, no voice, seed 42): raw 13, 0.951, 1.318/0.779 | 12, 0.917, 2.900/1.378; export default 6, 0.526, 0.230/0.115 | 12, 0.818, 1.798/0.700; veryfast + zero latency crf 17: 2, 0.434, 0.268/0.117 | 10, 0.802, 1.826/0.666. FIRST note posted.
+- HyperFlow 8 (job 478 after job 475's leaf build, ref2va first + last + voice, job 432's request, seeds 42-44 all rendered): seed 42 raw 14, 0.941, 2.246/0.972 | 13, 0.872, 3.369/1.465; export default 13, 0.878, 1.576/0.478 | 11, 0.812, 2.452/0.897; veryfast + zero latency crf 17: 10, 0.761, 1.250/0.398 | 9, 0.777, 2.316/0.821. Crops hf8-s42-{rail,reel}.png looked at: change at frames 17-18 and 34-35 on both.
+- B (job 477, one job, seed 42; ctl frames byte-identical to job 432's, sha 3531904d...; vz patch proof: voice rows [510, 32] abs-max 2.0255 -> 0.0, restored):
+  - flash-nv (ref2va path, voice removed): raw 14, 0.957, 1.938/1.034 | 11, 0.874, 3.387/1.589; latent 2.14 / 1.98
+  - flash-vz (voice rows zeroed): raw 14, 0.966, 1.934/1.026 | 14, 0.900, 3.969/1.674; latent 2.15 / 1.99
+  - pairs (luma mean abs diff whole; rail; reel): nv vs job 432 6.445; 0.734; 2.287. vz vs job 432 5.234; 0.635; 2.098. nv vs twin t6 8.042; 2.524; 3.181.
+  - Reading: neither the voice rows nor the voice reference raises the step; the ref2va_bf16 path itself does (weights and how it takes the two pictures as reference rows; these arms do not separate the two). Voice adds at most about 10% on the reel.
+- C (yyz2-d26u08 CPU; ROWS C note posted 16:05 PST, receipt chunk-vs-latents-rows filed, d26 folder removed, ledger 11577 closed): rows in /home/smarton/fasth3/data/t2080/c/rowsC.txt. Step stays on frames 17/34/51/68 under boundary +1, +2 and un-chunked; no variant is a valid decode.
+- Sound: scratch/sound2080.sh running (2nd try after a failed hop to yyz2-c31u02), rows to /home/smarton/fasth3/data/t2080/sound/rowsA-sound.txt, log /home/smarton/fasth3/data/t2080/tmp/sound-hf8.2.log. Ledger 11593 (c31u02 folder /mnt/raid/smarton/fasth3-t1735/t2080) still open.
+Next: sound rows -> note ROWS A-sound + receipt hf8-exact-request-voice; note ROWS (A and B) + receipt flicker-rawframes-rows; remove c31u02 folder, close 11593; result.json.
