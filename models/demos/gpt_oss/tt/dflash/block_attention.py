@@ -19,9 +19,9 @@ while QKV runs) with the rows sharing the reads:
     output, which o_proj reads with spec_tt.
 
   - tq2 (DFLASH_BA_TQ2=1 in dflash/batched.py; M = 8, the verify's full-attention layers): both packed Q tiles of a
-    (kv head, slice) on one core (ba_compute_tq2.cpp): each K / V tile is read once and unpacked once for both tiles (no
-    partner copy), and the freed cores take more users / slices (cores_needed halves). G_TQ2 chunks per group
-    (BA_TQ2_G, default 4: cb_p holds 2 groups of both tiles' P), CAP_TQ2 groups in flight (BA_TQ2_CAP, default 6).
+    (kv head, slice) on one core (ba_compute_ba3.cpp): each K / V tile is read once and unpacked once for both tiles (no
+    partner copy), and the freed cores take more users / slices (cores_needed halves). G_BA3 chunks per group
+    (BA3_G, default 8).
   - BA_PIPE=1 (with BA_FIXM and BA_LMM): the compute kernel issues group g + 1's scores / exps before group g's P . V,
     so the pack thread's SFPU exps overlap the P . V matmuls (cb_p holds 2 groups); the same results bit for bit.
 """
@@ -47,8 +47,7 @@ CAP = int(
 )  # groups in flight per core (4 clashes with the verify pass's L1 buffers; at least 2: the compute kernel's
 # pipelined loop computes group g + 1's scores while it still holds group g's V)
 assert CAP >= 2
-G_TQ2 = int(os.environ.get("BA_TQ2_G", "4"))
-G_BA3 = int(os.environ.get("BA3_G", "8"))  # (img_ba3, DFLASH_BA3=1 with tq2: ba_compute_ba3.cpp chunks per group)
+G_BA3 = int(os.environ.get("BA3_G", "8"))  # tq2 (ba_compute_ba3.cpp): chunks per group
 # tq2 groups in flight: BA_TQ2_CAP, else as many (2 .. 6) as keep the CBs within BA_TQ2_L1 KB per core (default 345:
 # the 4-user FIXM program's CBs, which run; CAP 4 (364 KB) clashed with the verify pass's L1 buffers)
 CAP_TQ2 = int(os.environ["BA_TQ2_CAP"]) if os.environ.get("BA_TQ2_CAP") else None
@@ -97,7 +96,7 @@ class BlockAttention:
         allocate the instance's packed Q / output tensors (False: the caller always passes q and out).
         tt_users (M = 8, DFlash two-user verify): packed Q tile t is user t (block rows 4 t .. 4 t + 3, page-table row
         4 t); the two tile groups read their own K / V.
-        tq2 (M = 8, not uniform / swin / tt_users): both packed Q tiles on one core (ba_compute_tq2.cpp): cores =
+        tq2 (M = 8, not uniform / swin / tt_users): both packed Q tiles on one core (ba_compute_ba3.cpp): cores =
         cores_needed(n_kv, rows, slices, tq2=True), (kv head g, slice s) = cores[g slices + s].
         """
         # rows = 16 (DFLASH_B1_LOOK16): Tt = 4 tile groups, one leader and 3 partners sharing each K / V read
@@ -216,8 +215,8 @@ class BlockAttention:
         heads, M users, 64] (the RoPE output) and `out` in the concatenated-heads layout [1, 1, M users, heads * 64]
         (o_proj's input), row r users + u."""
         out = self.out if out is None else out
-        ba3 = self.tq2 and os.environ.get("DFLASH_BA3", "0") == "1"  # (img_ba3: ba_compute_ba3.cpp, the tq2 data path)
-        cap, S, G = (0, self.S, G_BA3 if ba3 else G_TQ2) if self.tq2 else (CAP, self.S, globals()["G"])
+        ba3 = self.tq2  # (ba_compute_ba3.cpp, the tq2 data path)
+        cap, S, G = (0, self.S, G_BA3) if self.tq2 else (CAP, self.S, globals()["G"])
         lane_pipe = getattr(
             self, "lane_pipe", False
         )  # (DFLASH_BA_LANE_PIPE: narrow lanes use the FIXM / PIPE base kernel)
@@ -238,7 +237,7 @@ class BlockAttention:
         assert not pipe or (fixm and lmm), "BA_PIPE: needs BA_FIXM and BA_LMM"
         assert not self.tq2 or (lmm and os.environ.get("BA_MMBLOCK", "0") != "1"), "tq2: needs BA_LMM, no BA_MMBLOCK"
         # DFLASH_BA_DYN (a multi-user program's full-attention layers): the users of each (kv head, tile group) share
-        # their users x S cores as one pool split by history length at run time (ba_reader_dyn.cpp), at most
+        # their users x S cores as one pool split by history length at run time (ba_reader.cpp BA_DYN), at most
         # DFLASH_BA_DYN_CAP slices per user (the merge tree's receive slots: rounds = bit length of cap - 1)
         dyn = (
             os.environ.get("DFLASH_BA_DYN", "0") == "1"
@@ -488,7 +487,7 @@ class BlockAttention:
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [
             ttnn.KernelDescriptor(
-                kernel_source=str(KERNEL_DIR / ("ba_reader_dyn.cpp" if dyn else "ba_reader.cpp")),
+                kernel_source=str(KERNEL_DIR / "ba_reader.cpp"),
                 core_ranges=self.cores,
                 compile_time_args=reader_ct,
                 runtime_args=[],
@@ -497,7 +496,7 @@ class BlockAttention:
                 defines=defines,
             ),
             ttnn.KernelDescriptor(
-                kernel_source=str(KERNEL_DIR / ("ba_writer_dyn.cpp" if dyn else "ba_writer.cpp")),
+                kernel_source=str(KERNEL_DIR / "ba_writer.cpp"),
                 core_ranges=self.cores,
                 compile_time_args=writer_ct,
                 runtime_args=[],
@@ -506,10 +505,7 @@ class BlockAttention:
                 defines=defines,
             ),
             ttnn.KernelDescriptor(
-                kernel_source=str(
-                    KERNEL_DIR
-                    / (("ba_compute_ba3.cpp" if ba3 else "ba_compute_tq2.cpp") if self.tq2 else "ba_compute.cpp")
-                ),
+                kernel_source=str(KERNEL_DIR / ("ba_compute_ba3.cpp" if self.tq2 else "ba_compute.cpp")),
                 core_ranges=self.cores,
                 compile_time_args=compute_ct,
                 runtime_args=[],

@@ -9,7 +9,7 @@
 // (tile m).
 //
 // ARRN_RN_XFACES (arrn_writer.cpp only, DFLASH_ARRN_RN_XCH=faces): only faces 0 and 2 of the partial (columns 0 .. 15,
-// 2 x 1 KB instead of 4 KB per peer; the receiver's arrn_reader.cpp zeroed faces 1 and 3 of its slots: the same tile);
+// 2 x 1 KB instead of 4 KB per peer; the receiver's resnorm_reader.cpp zeroed faces 1 and 3 of its slots: the same tile);
 // + ARRN_RN_XMCAST (=mcast): those two faces multicast once to the row's GX cores (loopback: this core too) instead of
 // GX unicasts. The semaphore increments stay unicast, after the write barrier, as before.
 //

@@ -39,7 +39,7 @@
 #include "lane_tree.hpp"
 #endif
 
-#ifdef BA_PHASES  // (diagnosis: phase timestamps for the device profiler)
+#if defined(BA_PHASES) && !defined(BA_DYN)  // (diagnosis: phase timestamps for the device profiler; not BA_DYN)
 #include "api/debug/kernel_profiler.hpp"
 #define BA_PH(n) DeviceTimestampedData(n, 0u)
 #else
@@ -63,12 +63,22 @@ void kernel_main() {
 #ifndef BA_TQC
 #define BA_TQC 1
 #endif
+// BA_DYN (DFLASH_BA_DYN, multi-user full-attention verify blocks): the users of each (kv head, tile group) share their
+// BA_DYN_N x S cores as one pool split by history length at run time (below); the writer reads the split from BA_CB_POS
+#if defined(BA_DYN) && (!defined(BA_USER_ARG) || defined(BA_TT_USERS) || defined(BA_SPEC_TREE) || defined(BA_UNIFORM) || \
+                        defined(BA_SWIN) || BA_TQ == 4 || defined(BA_TT_USER_ROWS) || defined(BA_V_NOC1))
+#error "BA_DYN: multi-user full-attention verify blocks only (no two-user, tree, uniform, sliding-window or 16-row)"
+#endif
     // BA_TQC (BA_TQ2: 2): packed Q tiles per core, NTG = BA_TQ / BA_TQC tile groups with their own cores (1: one core
-    // runs both of the kv head's tiles over its slice, ba_compute_tq2.cpp; no leader / partner)
+    // runs both of the kv head's tiles over its slice, ba_compute_ba3.cpp; no leader / partner)
     constexpr uint32_t TQC = BA_TQC, NTG = BA_TQ / BA_TQC;
     static_assert(NTG * TQC == BA_TQ, "BA_TQC divides BA_TQ");
     const uint32_t g = (ci / get_compile_time_arg_val(12) / NTG) % BA_NKV;
+#ifdef BA_DYN
+    uint32_t s = ci % get_compile_time_arg_val(12);  // (reassigned from the core pool split)
+#else
     const uint32_t s = ci % get_compile_time_arg_val(12);
+#endif
     const uint32_t t = ((ci / get_compile_time_arg_val(12)) % NTG) * TQC;  // this core's (first) packed Q tile
 
     constexpr uint32_t cb_q = get_compile_time_arg_val(0);
@@ -138,7 +148,70 @@ void kernel_main() {
 
     cb_reserve_back(cb_scr, 1);
     const uint32_t scr = get_write_ptr(cb_scr);  // [pos page | page-table row]
-#ifdef BA_USER_ARG
+#if defined(BA_USER_ARG) && defined(BA_DYN)
+    uint32_t S_eff = S, dyn_pfx = 0;  // this core's user's slice count and its first pool index
+    // BA_DYN: the program's BA_DYN_N users share each (kv head, tile group)'s BA_DYN_N x S cores as one pool, split in
+    // proportion to their history lengths (at least 1, at most BA_DYN_CAP each; every core computes the same split
+    // from the same positions); pool index k = nominal user * S + nominal slice (the leader / partner pairs and the
+    // core layout are unchanged)
+    uint32_t user;
+    volatile tt_l1_ptr int32_t* pos;
+    {
+        constexpr uint32_t n = BA_DYN_N;
+        const uint32_t u0 = get_common_arg_val<uint32_t>(BA_USER_ARG);
+        const uint32_t k = (ci / (S * NTG * BA_NKV)) * S + ci % S;
+        const uint32_t off = u0 * M * 4, a = off & ~63u;
+        uint32_t len = (off + n * M * 4 - a + 63) & ~63u;
+        if (a + len > pos_page_bytes) {
+            len = pos_page_bytes - a;
+        }
+        noc_async_read(s_pos.get_noc_addr(0) + a, scr, len);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        volatile tt_l1_ptr int32_t* P = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr + (off - a));
+        uint32_t nc[n], c[n], sum = 0, tot = 0;
+        for (uint32_t u = 0; u < n; ++u) {
+            nc[u] = static_cast<uint32_t>(P[u * M + M - 1]) / 32 + 1;
+            sum += nc[u];
+        }
+        constexpr uint32_t pool = n * S, extra = n * S - n;
+        for (uint32_t u = 0; u < n; ++u) {
+            c[u] = 1 + (extra * nc[u]) / sum;
+            if (c[u] > BA_DYN_CAP) {
+                c[u] = BA_DYN_CAP;
+            }
+            tot += c[u];
+        }
+        while (tot < pool) {  // the rest one at a time to the user with the most chunks per slice
+            uint32_t best = n;
+            for (uint32_t u = 0; u < n; ++u) {
+                if (c[u] < BA_DYN_CAP && (best == n || nc[u] * c[best] > nc[best] * c[u])) {
+                    best = u;
+                }
+            }
+            if (best == n) {
+                break;
+            }
+            ++c[best];
+            ++tot;
+        }
+        uint32_t du = 0, pfx = 0;
+        s = 255;  // (past every user's slices: an idle core)
+        S_eff = 1;
+        for (uint32_t u = 0; u < n; ++u) {
+            if (k < pfx + c[u]) {
+                du = u;
+                s = k - pfx;
+                S_eff = c[u];
+                dyn_pfx = pfx;
+                break;
+            }
+            pfx += c[u];
+        }
+        user = u0 + du;
+        pos = P + du * M;
+    }
+#elif defined(BA_USER_ARG)
     // (several users per program: core list user-major, BA_NKV x BA_TQ x S cores per user)
     const uint32_t user =
         get_common_arg_val<uint32_t>(BA_USER_ARG) + ci / (get_compile_time_arg_val(12) * NTG * BA_NKV);
@@ -194,6 +267,15 @@ void kernel_main() {
         for (uint32_t r = 0; r < M; ++r) {
             wp[r] = pos[r < Mp ? r : Mp - 1];  // (BA_TT_USERS: the user's 4, the last repeated)
         }
+#ifdef BA_DYN
+        // the pool split to the writer: [user, slice, slices, first pool index]; pos from here on (the page-table read
+        // overwrites the window the positions came in)
+        wp[M] = static_cast<int32_t>(user);
+        wp[M + 1] = static_cast<int32_t>(s);
+        wp[M + 2] = static_cast<int32_t>(S_eff);
+        wp[M + 3] = static_cast<int32_t>(dyn_pfx);
+        pos = wp;
+#endif
         cb_push_back(BA_CB_POS, 1);
     }
     uint32_t p0 = static_cast<uint32_t>(pos[0]);  // the block's first position (its K / V rows written by QKV)
@@ -237,6 +319,9 @@ void kernel_main() {
     static_assert(BA_SWIN >= 128, "the window's first 2 chunks lie before the block's chunks");
     const uint32_t w_lo = static_cast<uint32_t>(pos[0]) + 1 >= BA_SWIN ? pos[0] + 1 - BA_SWIN : 0;
     const BaSlice sl = ba_slice(p0, static_cast<uint32_t>(pos[Mp - 1]), s, S, min_chunks, w_lo / 32);
+    constexpr bool has_sink = true;
+#elif defined(BA_DYN)
+    const BaSlice sl = ba_slice(p0, static_cast<uint32_t>(pos[Mp - 1]), s, S_eff, min_chunks);
     constexpr bool has_sink = true;
 #else
     const BaSlice sl = ba_slice(p0, static_cast<uint32_t>(pos[Mp - 1]), s, S, min_chunks);
@@ -693,7 +778,7 @@ void kernel_main() {
         issued = n_groups;
     }
     while (pushed < n_groups) {
-#ifdef BA_Q_FIRST
+#if defined(BA_Q_FIRST) && !defined(BA_DYN)
         // (BA_Q_FIRST: Q ahead of further K / V issues: the compute's first op waits for it)
         if (!q_done && kv_ready()) {
             read_q();
@@ -773,7 +858,7 @@ void kernel_main() {
 #endif
     // the children's partials (their writers fill slot r of cb_recv and set bit r of the tree semaphore)
     volatile tt_l1_ptr uint32_t* tree_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(BA_TREE_SEM));
-#ifdef BA_TREE_TILE
+#if defined(BA_TREE_TILE) && !defined(BA_DYN)
     for (uint32_t i = 0; i < sl.recv_rounds; ++i) {
         for (uint32_t t = 0; t < 2; ++t) {
             cb_reserve_back(cb_recv, 4);

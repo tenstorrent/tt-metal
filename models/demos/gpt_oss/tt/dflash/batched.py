@@ -469,7 +469,7 @@ AR_RN_WHERE = os.environ.get("DFLASH_AR_RN_WHERE", "both")  # (diagnostic: both 
 
 def _arrn_knobs():
     """_TPAllReduceResNorm's transport knobs (read per instance, so a test can sweep them in one process). Every knob
-    moves bytes only: the 4-device sum keeps its ring order (arrn_compute.cpp), so outputs are bit-identical to the
+    moves bytes only: the 4-device sum keeps its ring order (resnorm_compute.cpp), so outputs are bit-identical to the
     defaults (tests/test_arrn_tune.py checks). Defaults (unset / empty) = the behavior before these knobs existed.
       DFLASH_ARRN_LINKS  fabric links (routing planes) used, one sender core each (default min(2, _TPAllReduce.LINKS))
       DFLASH_ARRN_TP     BF8 tiles per fabric packet (default: as many as the max payload holds, capped at NB = 9)
@@ -517,9 +517,9 @@ class _TPAllReduceResNorm(_ResNorm):
 
     Per device, on _ResNorm's GX x rows / 32 resnorm cores (core (x, y): row tile y, column tiles x NB .. x NB + NB - 1)
     plus one sender core per fabric link:
-      reader (kernels/arrn_reader.cpp): the core's NB tiles of this device's partial (any tile layout) -> cb_in;
-      compute (kernels/arrn_compute.cpp): cb_in -> BF8 (cb_snd); writer (kernels/arrn_writer.cpp) tells the link's
-        sender (program semaphore SEM_READY) and hands the tiles back to the compute as cb_own;
+      reader (kernels/resnorm_reader.cpp, RN_ARRN): the core's NB tiles of this device's partial -> cb_in;
+      compute (kernels/resnorm_compute.cpp, RN_ARRN): cb_in -> BF8 (cb_snd); writer (kernels/arrn_writer.cpp) tells
+        the link's sender (program semaphore SEM_READY) and hands the tiles back to the compute as cb_own;
       senders (kernels/arrn_sender.cpp, BRISC forward / NCRISC backward per link): each core's BF8 partial in fabric
         packets (TP tiles each) to the same core of the peers: forward multicast d -> d + 1, d + 2 into receive slot
         d % 2, backward d -> d - 1 into slot 2; each core's last packet carries the receive semaphore's increment;
@@ -631,7 +631,7 @@ class _TPAllReduceResNorm(_ResNorm):
         chunks = [(t0, min(self.tp, NB - t0)) for t0 in range(0, NB, self.tp)]
         assert sum(n for _, n in chunks) == NB and all(n * self.TILE8 <= self.tp * self.TILE8 for _, n in chunks)
         assert sorted(i for a in self.assign for i in a) == list(range(n_cores))
-        # (kernels/arrn_compute.cpp src_tile)
+        # (kernels/resnorm_compute.cpp src_tile)
         compute_slot = lambda s, d, m: 2 if s == (d + (-1 if m else 1)) % D else s % 2
         assert all(self.assign[l][q] // self.links == q for l in range(self.links) for q in range(len(self.assign[l])))
         for d in range(D):
@@ -845,8 +845,8 @@ class _TPAllReduceResNorm(_ResNorm):
         for coord in self.coords:
             kernels = [
                 ttnn.KernelDescriptor(
-                    kernel_source=str(KERNEL_DIR / "arrn_reader.cpp"), core_ranges=cores, compile_time_args=reader_ct,
-                    runtime_args=[], common_runtime_args=reader_args, defines=reader_defines,
+                    kernel_source=str(KERNEL_DIR / "resnorm_reader.cpp"), core_ranges=cores, compile_time_args=reader_ct,
+                    runtime_args=[], common_runtime_args=reader_args, defines=[*reader_defines, ("RN_ARRN", "1")],
                     config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
                 ),
                 ttnn.KernelDescriptor(
@@ -855,8 +855,8 @@ class _TPAllReduceResNorm(_ResNorm):
                     config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
                 ),
                 ttnn.KernelDescriptor(
-                    kernel_source=str(KERNEL_DIR / "arrn_compute.cpp"), core_ranges=cores, compile_time_args=compute_ct,
-                    runtime_args=[], common_runtime_args=[coord[1]], defines=compute_defines,
+                    kernel_source=str(KERNEL_DIR / "resnorm_compute.cpp"), core_ranges=cores, compile_time_args=compute_ct,
+                    runtime_args=[], common_runtime_args=[coord[1]], defines=[*compute_defines, ("RN_ARRN", "1")],
                     config=self._ck(f32_res, cb_r),
                 ),
             ]  # fmt: skip
