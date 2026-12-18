@@ -16454,6 +16454,17 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **R2D5-2 (§2.66): GATHER P = 2 priced 6-14 % light.** On every measured cell (291749 GSND ABBA, 1.35 GHz), weight /
   compute bound in the model. It holds BANDS_GPROG (which prices P 1 right and so moves picks to P 2) and BANDS_GSND. Next:
   zones of a P 2 plan (2880 x 4096 M 128 bs in place) against its P 1 cs 2 twin.
+  R2D6 (zones, QB2 292220 p03t06, 2880 x 4096 M 128 bs in place, gather:P=2,cs=1 vs P=1,cs=2; `r2d6/zp2.py`, the
+  WDBG print of the weight chains in a debug copy): P 1 cs 2 is activation-bound (compute's C_W0 waits 23.8 k cycles of
+  45.5 k, as priced: act_end 34.6 us); P 2 is weight-bound on every core (C_W1 waits median 15.8 k of a 37.5 k compute
+  span), kernel end 49.1 k vs 43.5 k priced. The model prices P 2's forwarding (resident rings, slots = NB: no credit
+  coupling; 32 readers forwarding to one partner each, rounds of Gw = 3 blocks): the reader classes' last forward ends
+  31.0-36.8 k and the partners' availability 31.1-37.6 k, against measured readers' W_READ end median 39.1 k (max 47.8 k)
+  and partners' W_PART median 40.2 k (max 49.0 k). So the miss is (i) the forward rounds ~7 % light on the median and
+  (ii) one outlier pair: readers (11, 3) / (11, 4) (the column east of the DRAM column; requests to the west doors wrap
+  through column 0 on NoC0) with partners (11, 8) / (11, 9), +12 k. Compute per block is as priced (627 vs 608 cycles);
+  the output writes end with compute. Next: the forward round's per-round RISC / ack terms against measured round
+  times (a per-round zone), and the x 11 readers' request routes (door crossings under the program's door_vcs).
 - **PIN-1 (2026-12-17, §2.47): microsecond latencies with an AICLK mechanism.** L_L1_US, L_PAGE_DRAM(_US), L_PAGE_L1,
   L_RD_IN1, L_WR_US, L_NOC_US, ROWS_FIXED_US, the launch floors (DISP_E / DISP_CB, FLOOR_A / B, OVH_A / B),
   XRD_LOOP_US, CONV_FIXED_US were measured at ~1.35 GHz and are priced as fixed times; NoC hops, L1 access, the
