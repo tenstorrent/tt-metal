@@ -131,6 +131,8 @@ constexpr float ERFC_EXP_P1 = 8.377075195e-03f;
 constexpr float ERFC_EXP_C2 = 4.166688485e-02f;
 constexpr float ERFC_EXP_C3 = 1.666643702e-01f;
 constexpr float ERFC_EXP_C4 = 0.5f;
+// 1.5 * 2^23. Adding it to a float32 rounds that value to an integer which stays in the low mantissa bits.
+constexpr float ERFC_EXP_ROUND_MAGIC = 12582912.0f;
 
 inline bool bf16_dest_erfc();
 template <int ITERATIONS>
@@ -195,9 +197,9 @@ inline void calculate_erfc() {
         sfpi::vFloat neg_d_lo = d_m2 - a;
         sfpi::vFloat lo = a_lo * a_sum;
         // Adding 1.5*2^23 rounds arg*log2(e) to an integer; j is that integer and its low bits stay in tmp
-        sfpi::vFloat tmp = arg * ERFC_EXP_LOG2E + 12582912.0f;
+        sfpi::vFloat tmp = arg * ERFC_EXP_LOG2E + ERFC_EXP_ROUND_MAGIC;
         neg_eps = u0 * neg_d_lo + neg_eps;
-        sfpi::vFloat j = tmp - 12582912.0f;
+        sfpi::vFloat j = tmp - ERFC_EXP_ROUND_MAGIC;
         // f = -hi - j*ln2
         sfpi::vFloat f = j * ERFC_EXP_NEG_LN2_HI + arg;
         f = j * ERFC_EXP_NEG_LN2_LO + f;
@@ -255,7 +257,7 @@ inline void init_erfc_bf16();
 template <bool APPROXIMATION_MODE>
 void erfc_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
-    sfpu_reciprocal_init<true>();
+    sfpu_reciprocal_init</*APPROXIMATE=*/false>();
 }
 
 }  // namespace ckernel::sfpu

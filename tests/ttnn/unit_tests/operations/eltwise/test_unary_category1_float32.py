@@ -477,11 +477,18 @@ def test_erfinv_fp32_tail(device):
 # ─────────────────────────────────────────────────────────────────────────────
 # erfc: x >= 5 is clamped (#51137), so the body test covers x < 5 and x >= 5 is
 #       checked against torch.erfc in test_erfc_tail, which is xfailed until the clamp is removed.
-#       Wormhole and Blackhole are both held to 4 float32 ULP. Quasar has 1e-4 absolute error).
+#       Wormhole and Blackhole are both held to 4 float32 ULP.
+#       Quasar keeps the allclose bands: atol=1e-4, rtol=1e-4 for x <= 2 and atol=0, rtol=0.32 for 2 < x < 5.
 # ─────────────────────────────────────────────────────────────────────────────
 
 ERFC_BODY_END = 2.0
 ERFC_CLAMP = 5.0
+ERFC_ULP_THRESHOLD = 4
+
+
+def _erfc_golden(x):
+    """float64 erfc rounded once to float32."""
+    return torch.erfc(x.to(torch.float64)).to(torch.float32)
 
 
 def test_erfc(device):
@@ -507,8 +514,8 @@ def test_erfc(device):
         assert_allclose(expected_result=golden[mid], actual_result=result[mid], atol=0, rtol=3.2e-1)
         return
 
-    golden = torch.erfc(input_tensor.to(torch.float64)).to(torch.float32)
-    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=4)
+    golden = _erfc_golden(input_tensor)
+    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=ERFC_ULP_THRESHOLD)
 
 
 def test_erfc_full_mantissa(device):
@@ -524,9 +531,9 @@ def test_erfc_full_mantissa(device):
 
     tt_in = to_float32_tt_tensor(input_tensor, device)
 
-    golden = torch.erfc(input_tensor.to(torch.float64)).to(torch.float32)
+    golden = _erfc_golden(input_tensor)
     result = ttnn.to_torch(ttnn.erfc(tt_in))
-    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=4)
+    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=ERFC_ULP_THRESHOLD)
 
 
 @pytest.mark.xfail(
@@ -538,10 +545,10 @@ def test_erfc_tail(device):
 
     tt_in = to_float32_tt_tensor(input_tensor, device)
 
-    golden = torch.erfc(input_tensor.to(torch.float64)).to(torch.float32)
+    golden = _erfc_golden(input_tensor)
 
     result = ttnn.to_torch(ttnn.erfc(tt_in))
-    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=4)
+    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=ERFC_ULP_THRESHOLD)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
