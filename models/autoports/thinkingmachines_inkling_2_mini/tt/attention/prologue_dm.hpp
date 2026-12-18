@@ -98,12 +98,19 @@ inline void prologue_read(
     const Index& positions,
     const Pages& pages,
     bool contiguous = false) {
-    unsigned worker = grid.worker;
-    if (worker >= 22) {
+    if (grid.worker >= ProloguePlan::count) {
         return;
     }
+    ProloguePlan plan(grid.worker, batch, contiguous);
+    unsigned worker = plan.role;
     DataflowBuffer src(input_cb);
     src.reserve_back(6);
+#ifdef INKLING_PROLOGUE_GROUPS
+    if (plan.first >= plan.last) {
+        src.push_back(6);
+        return;
+    }
+#endif
     const auto base = src.get_write_ptr();
     auto a = reinterpret_cast<volatile tt_l1_ptr Inputs*>(base);
     const bool relative = worker >= 6 && worker < 12;
@@ -121,7 +128,7 @@ inline void prologue_read(
     }
     noc_async_read_barrier();
     if (kv) {
-        for (unsigned i = 0; i < batch; ++i) {
+        for (unsigned i = plan.first; i < plan.last; ++i) {
             unsigned pos = a->positions[i];
             if (pos == UINT32_MAX) {
                 continue;
@@ -139,7 +146,7 @@ inline void prologue_read(
             }
         }
         noc_async_read_barrier();
-        for (unsigned i = 0; i < batch; ++i) {
+        for (unsigned i = plan.first; i < plan.last; ++i) {
             unsigned pos = a->positions[i];
             for (unsigned lag = contiguous ? i + 1 : 1; lag <= 3; ++lag) {
                 unsigned dst = reinterpret_cast<uint32_t>(&a->history[i][lag - 1][0]);
@@ -156,7 +163,7 @@ inline void prologue_read(
     }
     grid.await(1);
     const auto address = DataflowBuffer(16).get_read_ptr();
-    for (unsigned i = 0; i < batch; ++i) {
+    for (unsigned i = plan.first; i < plan.last; ++i) {
         a->tau[i] = tau_bits(a->positions[i]);
         for (unsigned j = 0; j < (relative ? 1 : 8); ++j) {
             unsigned half = relative ? worker % 2 : j % 2;
@@ -180,12 +187,14 @@ inline void prologue_write(
         DataflowBuffer(16).wait_front(1);
     }
     grid.barrier(1);
-    if (worker < 22) {
+    if (worker < ProloguePlan::count) {
+        ProloguePlan plan(worker, batch, contiguous);
+        worker = plan.role;
         DataflowBuffer out(result_cb);
         out.wait_front(5);
         const auto* y = reinterpret_cast<volatile tt_l1_ptr Output*>(out.get_read_ptr());
         if (worker >= 12 && worker < 16) {
-            for (unsigned i = 0; i < batch; ++i) {
+            for (unsigned i = plan.first; i < plan.last; ++i) {
                 unsigned pos = y->positions[i];
                 if (pos == UINT32_MAX) {
                     continue;
@@ -210,7 +219,7 @@ inline void prologue_write(
 }
 
 inline void release_prologue(unsigned worker) {
-    if (worker < 22) {
+    if (worker < ProloguePlan::count) {
         DataflowBuffer(result_cb).pop_front(5);
     }
     if (worker < 70) {

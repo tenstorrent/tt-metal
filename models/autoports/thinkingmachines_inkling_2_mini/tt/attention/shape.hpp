@@ -11,6 +11,44 @@ constexpr uint32_t page_tokens = 128;
 constexpr uint32_t input_cb = 19;
 constexpr uint32_t result_cb = 26;
 
+// Q and relative heads retain a single owner. In decode only, groups of
+// four users can share the K/V and gate work across four owner sets.
+struct ProloguePlan {
+#ifdef INKLING_PROLOGUE_GROUPS
+#ifndef INKLING_FIXED_SPLITS
+#error "User grouping requires fixed split reductions"
+#endif
+    static constexpr unsigned count = 52;
+#else
+    static constexpr unsigned count = 22;
+#endif
+    unsigned role, first, last;
+    ProloguePlan(unsigned worker, unsigned batch, bool contiguous) : role(worker), first(0), last(batch) {
+#ifdef INKLING_PROLOGUE_GROUPS
+        if (worker >= 12) {
+            unsigned group = (worker - 12) / 10;
+            role = 12 + (worker - 12) % 10;
+            if (contiguous) {
+                first = group ? batch : 0;
+            } else {
+                first = 4 * group;
+                if (first + 4 < last) {
+                    last = first + 4;
+                }
+            }
+        }
+#endif
+    }
+    static unsigned gate(unsigned head, unsigned user, bool contiguous) {
+#ifdef INKLING_PROLOGUE_GROUPS
+        if (!contiguous) {
+            return 16 + head + (user / 4) * 10;
+        }
+#endif
+        return 16 + head;
+    }
+};
+
 struct alignas(32) Inputs {
     float x[max_users][hidden];
     uint16_t history[max_users][3][hidden];

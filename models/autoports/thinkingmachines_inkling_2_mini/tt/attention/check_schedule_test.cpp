@@ -6,6 +6,7 @@
 #endif
 #define INKLING_FIXED_SPLITS 1
 #define INKLING_TEAM_REDUCE 1
+#define INKLING_PROLOGUE_GROUPS 1
 #include "sdpa.hpp"
 #include "wide.hpp"
 #include <algorithm>
@@ -15,6 +16,32 @@
 namespace {
 using namespace ink::attn;
 constexpr unsigned limit = 1u << 20;
+
+void prologue_owners() {
+    for (unsigned batch = 1; batch <= max_users; ++batch) {
+        for (bool contiguous : {false, true}) {
+            unsigned owners[max_users][22]{};
+            for (unsigned worker = 0; worker < ProloguePlan::count; ++worker) {
+                ProloguePlan plan(worker, batch, contiguous);
+                assert(plan.role < 22 && plan.last <= batch);
+                for (unsigned row = plan.first; row < plan.last; ++row) {
+                    ++owners[row][plan.role];
+                    if (plan.role >= 16) {
+                        assert(ProloguePlan::gate(plan.role - 16, row, contiguous) == worker);
+                    }
+                    if (contiguous) {
+                        assert(plan.role == worker);
+                    }
+                }
+            }
+            for (unsigned row = 0; row < batch; ++row) {
+                for (unsigned n : owners[row]) {
+                    assert(n == 1);
+                }
+            }
+        }
+    }
+}
 
 void reducers() {
     for (unsigned batch = 1; batch <= max_users; ++batch) {
@@ -100,6 +127,7 @@ void chunks(unsigned start, unsigned length, bool full) {
 }
 }  // namespace
 int main() {
+    prologue_owners();
     reducers();
     stripes();
     for (unsigned base : {0u, 128u, 1024u, 32768u, limit - 8192}) {

@@ -93,7 +93,7 @@ inline void transform(Inputs& a, Output& result, unsigned i, unsigned worker, bo
 #endif
 
 inline void prologue_compute(unsigned worker, unsigned batch, bool full, bool contiguous = false) {
-    if (worker >= 22) {
+    if (worker >= ProloguePlan::count) {
         return;
     }
     DataflowBuffer src(input_cb), dst(result_cb);
@@ -103,9 +103,18 @@ inline void prologue_compute(unsigned worker, unsigned batch, bool full, bool co
 #if defined(TRISC_PACK) && defined(__riscv_vector)
     auto& a = *reinterpret_cast<Inputs*>(addr);
     auto& y = *reinterpret_cast<Output*>(dst.get_write_ptr() << 4);
-    for (unsigned u = 0; u < batch; ++u) {
-        transform(a, y, u, worker, full, contiguous);
+    ProloguePlan plan(worker, batch, contiguous);
+    for (unsigned u = plan.first; u < plan.last; ++u) {
+        transform(a, y, u, plan.role, full, contiguous);
     }
+#ifdef INKLING_PROLOGUE_GROUPS
+    // Each reducer obtains its whole position vector from the first gate owner.
+    if (worker >= 16 && worker < 22) {
+        for (unsigned u = plan.last; u < batch; ++u) {
+            y.positions[u] = a.positions[u];
+        }
+    }
+#endif
 #endif
     dst.push_back(5);
     src.pop_front(6);

@@ -42,6 +42,7 @@ def build(
     pipeline=False,
     dual=False,
     low_wo=False,
+    grouped_prologue=False,
 ):
     coords, cores = workers(72)
     physical = [mesh.worker_core_from_logical_core(c) for c in coords]
@@ -73,7 +74,8 @@ def build(
             + ([("INKLING_TEAM_REDUCE", "1")] if teams and fixed else [])
             + ([("INKLING_PIPELINED_QK", "1")] if pipeline and fixed else [])
             + ([("INKLING_DUAL_KV", "1")] if dual and fixed else [])
-            + ([("INKLING_LOW_WO", "1")] if low_wo else []),
+            + ([("INKLING_LOW_WO", "1")] if low_wo else [])
+            + ([("INKLING_PROLOGUE_GROUPS", "1")] if grouped_prologue and fixed else []),
         )
 
     return ttnn.ProgramDescriptor(
@@ -127,6 +129,7 @@ def check(
     pipeline=False,
     dual=False,
     low_wo=False,
+    grouped_prologue=False,
     last_position=False,
 ):
     g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, map_location="cpu")
@@ -209,6 +212,7 @@ def check(
         pipeline=pipeline,
         dual=dual,
         low_wo=low_wo,
+        grouped_prologue=grouped_prologue,
     )
     ttnn.generic_op(tensors, desc)
     ttnn.synchronize_device(mesh)
@@ -291,6 +295,7 @@ def check(
             pipeline=pipeline,
             dual=dual,
             low_wo=low_wo,
+            grouped_prologue=grouped_prologue,
         )
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, timed), repeats=16)
         floor = batch * (tokens[0] if full else min(tokens[0], 1023)) * 1024 / 512000
@@ -305,7 +310,7 @@ def check(
         return vectors.clone(), result.clone()
 
 
-def deterministic(mesh, checkpoint, directory, fast, poly_exp, teams, pipeline, dual, low_wo):
+def deterministic(mesh, checkpoint, directory, fast, poly_exp, teams, pipeline, dual, low_wo, grouped_prologue):
     differences = 0
     for visit in (0, 5):
         for pos in (127, 128, 255, 256, 257, 384, 578, 1024, 4096, 32768):
@@ -327,6 +332,7 @@ def deterministic(mesh, checkpoint, directory, fast, poly_exp, teams, pipeline, 
                     pipeline=pipeline,
                     dual=dual,
                     low_wo=low_wo,
+                    grouped_prologue=grouped_prologue,
                 )
 
             base, solo = test(1, False)
@@ -354,6 +360,7 @@ def main():
     p.add_argument("--teams", action="store_true")
     p.add_argument("--pipeline", action="store_true")
     p.add_argument("--dual", action="store_true")
+    p.add_argument("--grouped-prologue", action="store_true")
     p.add_argument("--low-wo", action="store_true")
     p.add_argument("--timing", action="store_true")
     p.add_argument("--chunk", action="store_true")
@@ -371,7 +378,16 @@ def main():
     try:
         if args.determinism:
             deterministic(
-                mesh, checkpoint, directory, args.fast, args.poly_exp, args.teams, args.pipeline, args.dual, args.low_wo
+                mesh,
+                checkpoint,
+                directory,
+                args.fast,
+                args.poly_exp,
+                args.teams,
+                args.pipeline,
+                args.dual,
+                args.low_wo,
+                args.grouped_prologue,
             )
             return
         if args.coverage:
@@ -392,6 +408,7 @@ def main():
                         pipeline=args.pipeline,
                         dual=args.dual,
                         low_wo=args.low_wo,
+                        grouped_prologue=args.grouped_prologue,
                     )
                 for mask in ([1, 7, 15], [0, 2, 8, 14], [0], []):
                     tokens = [p if i in mask else -1 for i, p in enumerate(boundaries)]
@@ -409,6 +426,7 @@ def main():
                         pipeline=args.pipeline,
                         dual=args.dual,
                         low_wo=args.low_wo,
+                        grouped_prologue=args.grouped_prologue,
                     )
             return
         if args.chunk:
@@ -429,6 +447,7 @@ def main():
                         pipeline=args.pipeline,
                         dual=args.dual,
                         low_wo=args.low_wo,
+                        grouped_prologue=args.grouped_prologue,
                     )
             return
         if args.timing:
@@ -449,6 +468,7 @@ def main():
                         pipeline=args.pipeline,
                         dual=args.dual,
                         low_wo=args.low_wo,
+                        grouped_prologue=args.grouped_prologue,
                     )
             return
         for visit in (0, 5, 18, 23, 47):
@@ -466,6 +486,7 @@ def main():
                 pipeline=args.pipeline,
                 dual=args.dual,
                 low_wo=args.low_wo,
+                grouped_prologue=args.grouped_prologue,
             )
             check(
                 mesh,
@@ -481,6 +502,7 @@ def main():
                 pipeline=args.pipeline,
                 dual=args.dual,
                 low_wo=args.low_wo,
+                grouped_prologue=args.grouped_prologue,
             )
     finally:
         ttnn.close_mesh_device(mesh)

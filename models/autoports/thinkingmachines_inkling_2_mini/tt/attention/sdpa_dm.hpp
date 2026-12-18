@@ -29,7 +29,7 @@ inline void read_query(const Grid& grid, unsigned user, unsigned group) {
 }
 
 #ifdef INKLING_FIXED_SPLITS
-inline void read_slices(const Grid& grid, unsigned batch, bool full) {
+inline void read_slices(const Grid& grid, unsigned batch, bool full, bool contiguous) {
 #ifdef INKLING_TEAM_REDUCE
     Reduction task(grid.worker, batch);
     unsigned h = task.head, first = task.first, stop = task.stop;
@@ -52,7 +52,10 @@ inline void read_slices(const Grid& grid, unsigned batch, bool full) {
                 reinterpret_cast<uint32_t>(&a->positions[0]),
                 64);
         }
-        noc_async_read(grid.remote(16 + h, gate + u * 256), reinterpret_cast<uint32_t>(&a->gates[u][0]), 256);
+        noc_async_read(
+            grid.remote(ProloguePlan::gate(h, u, contiguous), gate + u * 256),
+            reinterpret_cast<uint32_t>(&a->gates[u][0]),
+            256);
         noc_async_read(grid.remote(51, sink + tile_offset(u, 0) * 4), reinterpret_cast<uint32_t>(&a->sinks[u][0]), 64);
         noc_async_read_barrier();
         if (u == first) {
@@ -195,7 +198,7 @@ inline void sdpa_read(
 #endif
         if (worker < 70) {
 #ifdef INKLING_FIXED_SPLITS
-            read_slices(grid, batch, full);
+            read_slices(grid, batch, full, contiguous);
 #else
             read_combination(grid, batch);
 #endif
@@ -227,7 +230,7 @@ inline void sdpa_read(
     meta.push_back(9);
     if (!plan.count) {
 #ifdef INKLING_TEAM_REDUCE
-        read_slices(grid, batch, full);
+        read_slices(grid, batch, full, contiguous);
 #endif
         return;
     }
@@ -265,7 +268,7 @@ inline void sdpa_read(
 #endif
     }
 #ifdef INKLING_TEAM_REDUCE
-    read_slices(grid, batch, full);
+    read_slices(grid, batch, full, contiguous);
 #endif
 }
 

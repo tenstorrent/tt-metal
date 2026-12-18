@@ -22,10 +22,11 @@ void kernel_main() {
     grid.rectangles = 7 + 72;
     ink::attn::prologue_write(grid, batch, raw, kv, contiguous);
 #ifndef INKLING_TIMING
-    if (worker < 22) {
+    if (worker < ink::attn::ProloguePlan::count) {
+        ink::attn::ProloguePlan plan(worker, batch, contiguous);
         auto addr = DataflowBuffer(ink::attn::result_cb).get_read_ptr();
-        for (unsigned i = 0; i < batch; ++i) {
-            noc_async_write(addr + i * 256, output.get_noc_addr(worker * batch + i), 256);
+        for (unsigned i = plan.first; i < plan.last; ++i) {
+            noc_async_write(addr + i * 256, output.get_noc_addr(plan.role * batch + i), 256);
         }
         noc_async_write_barrier();
     }
