@@ -148,3 +148,28 @@ def test_rm_slice_last_dim_with_leading_dims(device):
     x = torch.randn(2, 3, 5, 128, dtype=torch.bfloat16)
     out = ttnn.slice(_to_device(device, x, ttnn.bfloat16), [0, 0, 0, 64], [2, 3, 5, 128], runtime_rows=True)
     assert torch.equal(ttnn.to_torch(out), x[..., 64:])
+
+
+def test_rm_slice_strided_one_program(device):
+    """The odd rows and columns of [1, T, H, W, C] frames, as the Wan VAE's encoder takes them after a
+    stride-2 conv, are exact and one program for every size and frame count."""
+    torch.manual_seed(0)
+    entries = []
+    for t, h, w in [(1, 30, 52), (4, 16, 40), (2, 38, 26)]:
+        x = torch.randn(1, t, h, w, 96, dtype=torch.bfloat16)
+        out = ttnn.slice(
+            _to_device(device, x, ttnn.bfloat16), [0, 0, 1, 1, 0], [1, t, h, w, 96], [1, 1, 2, 2, 1], runtime_rows=True
+        )
+        assert torch.equal(ttnn.to_torch(out), x[:, :, 1::2, 1::2, :]), f"{t}x{h}x{w}"
+        entries.append(device.num_program_cache_entries())
+    assert entries[1:] == entries[:1] * (len(entries) - 1), f"program cache entries after each shape: {entries}"
+
+
+def test_rm_slice_strided_mixed_bounds(device):
+    """Steps, starts and ends on several dims at once, with a channel range, read the right pages."""
+    torch.manual_seed(0)
+    x = torch.randn(3, 7, 9, 128, dtype=torch.bfloat16)
+    out = ttnn.slice(
+        _to_device(device, x, ttnn.bfloat16), [1, 2, 0, 64], [3, 7, 9, 128], [1, 2, 3, 1], runtime_rows=True
+    )
+    assert torch.equal(ttnn.to_torch(out), x[1:3, 2:7:2, 0:9:3, 64:128])
