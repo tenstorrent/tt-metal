@@ -1,14 +1,14 @@
-Current item: Stream key reads across attention partitions | Started 2026-12-18T14:28:15Z | Next: Assess active expert skipping and the 1M scoring probe | B1 32768 decode DRAM utilization: 68.927% forward, 68.671% with sampling (seeded KV)
+Current item: Validate early residual reduction on complete B1 decode | Started 2026-12-18T14:30:02Z | Next: Check masked experts in paired HTTP traces | B1 32768 decode DRAM utilization: 68.927% forward, 68.671% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 13:46 UTC, 18 December
+## Checkpoint at 14:29 UTC, 18 December
 
 Validation is in progress on all four chips. These checkpoints span different commits. Each decoder block is one program. Prompt attention uses three programs per window as detailed below. The standard and million-token profiles have different KV budgets. The final checks must use the selected defaults for each profile.
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 4096/32768 took 7.739/7.986 ms (68.53/67.85%) at 03f0c61f7a. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 23.636/24.732 ms (65.46/65.69%) at 6d64bc89f6 with farthest-use eviction. | Close residual gaps, particularly long attention. |
+| Sampled decode on seeded KV | B1 4096/32768 took 7.690/7.890 ms (68.97/68.67%) at 769ffd6c06. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 23.636/24.732 ms (65.46/65.69%) at 6d64bc89f6 with farthest-use eviction. | Close residual gaps, particularly long attention. |
 | Cold prompt through adapter | 3bf5a1fc48 BF16 KV with 4096 rows, T128/4096/32768 in 0.06134/0.56993/4.92490 s (3.96/13.87/13.03% FPU). 3a7444a89e compact KV with 2048 rows completed T1048576 in 395.859 s (2648.86 tokens/s, 7.00% FPU). | Close 32K and long attention gaps. |
 | Served | 508e335423, 128 tokens out at B1 after 128/4096/32768, 131.54/128.02/124.23 tokens/s and TTFT 0.06832/0.55573/4.76553 s. Zero of 762 decode steps on host. At 16 users on f98efb14b5 with 128 in/out, 41.98 tokens/s/user and 574.92 aggregate. | Close 166 ms at 32K. Complete sweep and API qualification. |
 | FP32 comparison | At ea713c356b in the BF16 KV pool, short and 32K mean KL 0.002324 and 0.001828, top-1 agreement 98.76% for both. Agent after 33811 tokens KL 0.001987, top-1 98.83%. 5651ff8f66 in compressed KV pool passed all three. | L61 fixed and all 196 expert checks passed. Verify sessions and 1M. CPU 1M reference in progress. |
@@ -425,27 +425,27 @@ The two DRAM times assume maximum and minimum overlap among previously cached KV
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 14:14:40 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 861 completed attempts, including 107 nonzero exits. See entries [1–800](device_jobs.csv), 801–861 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 14:29:08 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 870 completed attempts, including 107 nonzero exits. See entries [1–800](device_jobs.csv), 801–870 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$1,231.6863 API-equivalent · 2,289,003,553 tokens
+$1,248.8350 API-equivalent · 2,321,451,185 tokens
 
-13.0482 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+13.2894 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2282000670 | 2262786403 | 0 | 4306544 | 2286307214 | 1231.0905 | 64.9375 |
+| gpt-6.3-astra | 2314396417 | 2294903860 | 0 | 4358429 | 2318754846 | 1248.2392 | 66.1575 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 2284678229 | 2265390135 | 0 | 4325324 | 2289003553 | 1231.6863 | 13.0482 |
+| Total (elapsed) | 2317073976 | 2297507592 | 0 | 4377209 | 2321451185 | 1248.8350 | 13.2894 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 842926036 | 836241103 | 0 | 1290552 | 844216588 | 439.5980 | 13.0482 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 398629121 | 395006162 | 0 | 857268 | 399486389 | 221.2769 | 12.9337 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 530684989 | 526270001 | 0 | 1068208 | 531753197 | 288.5562 | 13.0344 |
+| main | 859828157 | 853022446 | 0 | 1313073 | 861141230 | 448.1776 | 13.2894 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 399627467 | 396001390 | 0 | 857828 | 400485295 | 221.7223 | 13.2162 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 534297327 | 529875703 | 0 | 1070312 | 535367639 | 290.1358 | 13.2472 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 509760524 | 505269137 | 0 | 1090516 | 510851040 | 281.6594 | 12.8961 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 13.0251 |
-| Total (elapsed) | 2284678229 | 2265390135 | 0 | 4325324 | 2289003553 | 1231.6863 | 13.0482 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 520643466 | 516004321 | 0 | 1117216 | 521760682 | 288.2035 | 13.1393 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 13.2655 |
+| Total (elapsed) | 2317073976 | 2297507592 | 0 | 4377209 | 2321451185 | 1248.8350 | 13.2894 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -794,8 +794,14 @@ $1,231.6863 API-equivalent · 2,289,003,553 tokens
 | Bound accuracy impact of lower-bandwidth shared weights using fp32 layer inputs | 1881976 | 1871453 | 0 | 3550 | 1885526 | 0.9748 | 0.0203 |
 | Validate four-piece W1 and packed shared output on 4K and 32K prompts | 2011361 | 2003157 | 0 | 2165 | 2013526 | 0.9535 | 0.0121 |
 | Pair 1M seeded decode controls with exact route checks | 6400086 | 6375162 | 0 | 4804 | 6404890 | 2.9416 | 0.0262 |
-| Emulate BFP8_B shared projections on the served accuracy path | 162808 | 162125 | 0 | 702 | 163510 | 0.0984 | 0.0000 |
-| Total (elapsed) | 2284678229 | 2265390135 | 0 | 4325324 | 2289003553 | 1231.6863 | 13.0482 |
+| Emulate BFP8_B shared projections on the served accuracy path | 4944878 | 4913087 | 0 | 9001 | 4953879 | 2.5796 | 0.0365 |
+| Reduce exact top-ten selection work on the B1 coordinator | 5497546 | 5471345 | 0 | 7382 | 5504928 | 2.6934 | 0.0293 |
+| Bound the Q8 index scan with resident keys on each chip | 4978931 | 4959082 | 0 | 7234 | 4986165 | 2.4318 | 0.0266 |
+| Profile real 811008-token attention captures across all 384 score workers | 1671274 | 1661549 | 0 | 1672 | 1672946 | 0.8093 | 0.0208 |
+| Bound early exact cutoffs from disjoint page samples on captured 811K scores | 8315624 | 8229185 | 0 | 12367 | 8327991 | 4.4779 | 0.0457 |
+| Test exact 12288-key threshold sample before the long index scan | 5955339 | 5876182 | 0 | 11151 | 5966490 | 3.4298 | 0.0675 |
+| Stream key reads across attention partitions | 1194963 | 1169152 | 0 | 3780 | 1198743 | 0.8253 | 0.0148 |
+| Total (elapsed) | 2317073976 | 2297507592 | 0 | 4377209 | 2321451185 | 1248.8350 | 13.2894 |
 <!-- cost-end -->
 
 ## Experiments from 11:30 UTC
@@ -1129,3 +1135,7 @@ The offline C1048576 benchmark allocates 56 extra tokens to continue stepping, r
 C811008 CPU study completed in 0.037 h including the revised simulator. 128 queries × 8 layers. Realistic capped histogram, 96 replacements reserved, duplicate pilot keys counted, other local compaction excluded. Estimated candidates, 16-key groups inspected, and intervals over 2048 candidates per query were 45529/9658/4.66 control, 36116/8039/3.03 last 12288 keys, 37763/9121/3.77 last 6144, 41286/9214/3.43 half recent and half earliest per shard. Using all ends independently saved no groups. Pilot samples 6 disjoint sets of 2048 recent legal keys, uses the existing compensated global lower bound and discards all temporary scores. All causal keys are then evaluated in the original order. One pilot consumes exactly 64 extra 32-key pages per shard, so both circular queues return to the same starting slots. Phase 1 replaces the 2048-key checkpoint. Fewer heavy intervals could save ~2–5 µs/token for skewed layers near 811K. Estimate 0.19 h implementation and checking, 0.038 h to first submission. Require both replayed heads and exact selected IDs against full selection before any further integration.
 
 14:28 UTC. Paired scoring + shortened cutoff 1797603831 L48 524288/1048064 30.94→30.65/42.62→42.03 µs/token nearly ties existing single score (31.20/42.07), leave off. TP streaming saves 80 KiB scratch per worker at 1M and could hide part of the 20–40 µs attention imbalance, with 0.16–0.32 ms/step as an upper bound. Estimate 0.14 h. CPU partition and CB checks covered 255852736 stripes and 57027 queue states.
+
+14:30 UTC. 1797603972 1d0dfc465d. L5/27/61 with 0/1/3 retention, 116.518/115.986/113.996, 115.934/114.477/114.649 and 115.960/114.934/113.241 µs. Across 12 positions × layer combinations, selected experts, weights and outputs matched the original schedule exactly. Switch B1 MoE residual update to mode 3 (early reduction + retention). Mean saving 2.175 µs/layer would give 60.9 µs end-to-end. Estimate 0.04 h full step check, compare routes against 03f0c61f7a.
+
+Correction to the 14:18 bound. HiFi4 has 64 peak cycles/tile, 256 for all four matmuls in an index page. The raw math floor for 5459 pages/worker is 2.022 µs/token. 8.09 µs/token had counted the four tiles twice. This does not change measured scan time or the value of a cycle saved.

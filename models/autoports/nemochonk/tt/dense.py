@@ -58,7 +58,7 @@ class Wide:
     precise = True
     accum_update = True
     retain_mode = 1
-    moe_retain_mode = 0
+    moe_retain_mode = 3
 
     direct_unpack = True
 
