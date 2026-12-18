@@ -1,4 +1,4 @@
-Current item: Verify ordinal index exchange in full decode and balance long attention reads | Started 2026-12-18T17:14:06Z | Next: Measure integrated serving and compare precision options | B1 32768 decode DRAM utilization: 70.381% forward, 70.037% sampled (BF16 W1, DSA probability reads, seeded KV)
+Current item: Isolate DRAM address contention on the long decode index scan | Started 2026-12-18T17:16:38Z | Next: Evaluate expert timing and combine speed and precision settings | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1546,3 +1546,9 @@ T4096 W2 offloaded scatter, estimate 0.22 h kernel, 0.07 h tests. In 1797612064 
 17:13 UTC. CPU validation 2004 W2 dependency graphs, including one-slot pack and input CBs, two weight slots, no-op and short tails on all three schedules. Preparation 0.030 h. Compare stalls and outputs in one process. 1797613875 wide-retain 6 final reduction exact L0/70, saved 0.42 µs there. 1797613855 shadow T2048 2091.97 µs, 5.51 µs write and 2.96 µs synchronization costs inside a 104.57 µs W1 panel.
 
 17:14 UTC. Balance multicast sources over both NoCs after 1797613745. DRAM lower bound ~0.60 µs per token for 6 sources on P811008, twice that at 12. One NoC source at ~1.19 µs for each 16 KiB pair across the tail. Try to recover 0.25–1 µs/token, with an explicit paired comparison replaying identical real inputs. Estimate 0.08 h, CPU checks 0.03 h, 900 placements, 7200 routes. Preserve the per-source RISC and original endpoint order.
+
+17:16 UTC. 1797613888 05296a9705 split experts B1/B16 HTTP check 128+128 at 12 ms coalescing, seeded groups exact. TTFT 67.15/455.93 ms, aggregate incl. TTFT 125.57/631.99 tokens/s. Three intact groups, no host steps or preemptions, trace 162177024 bytes.
+
+Long decode page locality, estimate 0.12 h. At 1M each of 64 workers scans 128 pages of 32 rows, each consuming 1 KiB from each bank per page. Consecutive workers begin 128 KiB apart on each bank when logical pages are physical. Compare transposing 64×128, XOR scrambling and linear and shuffled assignments with identical data. A single 64-worker stripe spans 64 KiB per bank on the transpose. The observed 157 µs standalone shuffled scan at 811008 vs 297 µs latest at 1048576 with linear pages bounds the opportunity roughly at 94 µs per layer after scaling the former. Project 0.25–0.6 ms per step if the difference comes from page collisions. Preserve page zero. Compare every layer result, attention update and cache publication in the test.
+
+17:16 UTC. 1797614116 86d79d282d BF16 W1 VC2, 32768 7.5860/7.6285 ms and 71.423/71.024%, 4096 sampled 7.4148 ms, routed IDs exact. Same logits path saves 107.5 µs sampled vs 1797612519. CPU page-order tests 15/15 with zero and extra slots unchanged. Span across 64 workers 8065→64 KiB per bank for pure transpose. Actual preparation 0.017 h.

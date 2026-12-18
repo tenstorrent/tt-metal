@@ -17,6 +17,7 @@ from ..check_dense import check
 from ..dense import Exchange, flat, ring
 from ..dispatch import DEFAULT_RING_KIB, worker_l1_size
 from ..mixer import Mixer
+from ..page_order import LAYOUTS, index_pages
 from ..probe import traced_us
 from . import cache as kv_format
 from .check import cache_rows, extend, pack_cache, projections, unpack_rows
@@ -36,7 +37,8 @@ def checked_rows(host, expected, touched, packed):
     return writes.view(torch.int16)
 
 
-def run(mesh, args):
+def run(mesh, args, order=None):
+    results = {}
     torch.manual_seed(27)
     i = args.layer
     ckpt = Checkpoint(snapshot_path())
@@ -78,7 +80,12 @@ def run(mesh, args):
     pages = max(args.positions) // 32 + 1
     slots = 32 * pages
     perm = torch.randperm(pages)
-    if args.linear_pages:
+    if order is not None:
+        assert pages == 32768 and args.batch == 1
+        print("page layout", order, flush=True)
+        if order != "shuffled":
+            perm = index_pages(order, pages).roll(-1)
+    elif args.linear_pages:
         # Keep identical RNG consumption and start at physical page one.
         perm = torch.arange(pages).roll(-1)
     all_pages = perm[None] + pages * torch.arange(args.batch)[:, None]
@@ -183,6 +190,8 @@ def run(mesh, args):
                         marks[:, :64, :7],
                     )
                     if mode.endswith(("_digits", "_stream", "_bitmap")) or mode in (
+                        "tp_bitmap_pad",
+                        "tp_ordinal",
                         "dual_prefix",
                         "dual_query",
                         "dual_group",
@@ -243,8 +252,10 @@ def run(mesh, args):
             ).float()
             if reference is None:
                 reference = values, current
+                results[p] = reference
             else:
                 torch.testing.assert_close((values, current), reference, atol=0, rtol=0)
+    return results
 
 
 def main():
@@ -307,7 +318,9 @@ def main():
     parser.add_argument("--histogram", nargs="+", type=int, choices=range(4), default=[Attention.histogram])
     parser.add_argument("--probability", type=int, nargs="+", choices=range(4), default=[Attention.probability])
     parser.add_argument("--key-networks", type=int, nargs="+", choices=range(8), default=[0])
-    parser.add_argument("--linear-pages", action="store_true")
+    layouts = parser.add_mutually_exclusive_group()
+    layouts.add_argument("--linear-pages", action="store_true")
+    layouts.add_argument("--page-orders", nargs="+", choices=(*LAYOUTS, "shuffled"))
     parser.add_argument("--inactive", type=int, default=0)
     cache_checks = parser.add_mutually_exclusive_group()
     cache_checks.add_argument("--check-cache", action="store_true")
@@ -367,7 +380,14 @@ def main():
         worker_l1_size=worker_l1_size(DEFAULT_RING_KIB),
     )
     try:
-        run(mesh, args)
+        baseline = None
+        for order in args.page_orders or [None]:
+            outputs = run(mesh, args, order)
+            if baseline is None:
+                baseline = outputs
+            else:
+                torch.testing.assert_close(outputs, baseline, atol=0, rtol=0)
+                print("identical layer outputs across page orders", order, flush=True)
     finally:
         ttnn.close_mesh_device(mesh)
 
