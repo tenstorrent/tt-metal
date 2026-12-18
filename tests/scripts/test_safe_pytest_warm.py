@@ -72,6 +72,21 @@ def _gone(pgid: int, timeout: float) -> bool:
     return False
 
 
+@pytest.mark.parametrize("mode,module", [("pytest", None), ("module", "tracy")])
+def test_missing_pidfd_runs_cold_once(monkeypatch, mode, module):
+    """An unsupported interpreter must not send a run request before the fallback."""
+    spec = importlib.util.spec_from_file_location("safe_pytest_warm", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.delattr(mod.os, "pidfd_open", raising=False)
+    monkeypatch.setattr(mod, "_socket_path", lambda *_: pytest.fail("attempted warm launch"))
+    calls = []
+    monkeypatch.setattr(mod, "_cold_exec", lambda *args: calls.append(args))
+    argv = ["-q", "test_device.py"]
+    mod.client_run(mode, module, argv)
+    assert calls == [(mode, module, argv)]
+
+
 def test_concurrent_children_compute_correctly(warm):
     """Forked children run threaded numpy/torch math correctly, all at once, from preloaded modules."""
     work, popen = warm

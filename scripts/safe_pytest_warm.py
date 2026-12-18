@@ -565,7 +565,7 @@ def serve(sock_path: str, key: str):
         if failure is None:
             try:
                 pidfd = os.pidfd_open(pid)
-            except OSError as e:
+            except (AttributeError, OSError) as e:
                 failure = f"pidfd_open failed: {e}"
         if failure is not None:
             # Nothing of the caller's has run. Make sure nothing will, then let the client run cold.
@@ -908,6 +908,11 @@ def client_run(mode: str, module: str | None, argv: list[str]) -> int:
 
     reason = None
     try:
+        # Some Linux Python distributions omit os.pidfd_open. The server needs it
+        # to track the child after forking. Choose the cold path before sending
+        # a request so a failed handshake cannot leave two pytest runs alive.
+        if not hasattr(os, "pidfd_open"):
+            raise RuntimeError("this interpreter lacks os.pidfd_open")
         if len(fds) > MAX_FDS or not {0, 1, 2} <= set(fds):
             raise RuntimeError(f"cannot forward fds {fds[:8]}...")
         sock_path = _socket_path(key)
