@@ -38,7 +38,13 @@ void run() {
         const uint32_t stripes = pass == 0 ? 3 : 1;
         const uint32_t cols = (kind == 0 ? shared_pairs : 1) * (pass == 0 ? 1 : 3);
         const uint32_t kt = pass == 0 ? 96 : (pass == 1 ? 32 : 24);
+#ifdef NEMO_DUAL_EXPERT
+        static_assert(kind != 0 && NEMO_PROJECTION_PIECES == 4);
+        cb_wait_front(weights, 72);
+        cb_wait_front(3, 30);
+#else
         cb_wait_front(weights, 96 * shared_pairs);
+#endif
         for (uint32_t row = 0; row < batch; row += 32 * blocks) {
 #ifdef NEMO_W1_PIECES
             // The two W1 columns share the same K stripe. Consume it on
@@ -170,7 +176,13 @@ void run() {
                 for (uint32_t begin = 0; begin < 96; begin += width) {
                     cb_wait_front(tilized, width);
                     for (uint32_t off = 0; off < width; off += 8) {
+#ifdef NEMO_DUAL_EXPERT
+                        const auto buffer = begin < 72 ? weights : 3u;
+                        const auto index = begin < 72 ? begin : 0u;
+                        matmul_block_k<true>(tilized, buffer, off, index + off, 0, 0, 1, 1, 96, 8, 1);
+#else
                         matmul_block_k<true>(tilized, weights, off, begin + off, 0, 0, 1, 1, 96, 8, 1);
+#endif
                     }
                     cb_pop_front(tilized, width);
                 }
@@ -232,7 +244,12 @@ void run() {
             cb_pop_front(tilized, 32 * stripes * blocks);
 #endif
         }
+#ifdef NEMO_DUAL_EXPERT
+        cb_pop_front(weights, 72);
+        cb_pop_front(3, 30);
+#else
         cb_pop_front(weights, 96 * shared_pairs);
+#endif
     }
 }
 }  // namespace projection

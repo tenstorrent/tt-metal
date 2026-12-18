@@ -203,6 +203,10 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
 
 
 def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
+    if layer.dual:
+        assert layer.input_groups and Pipeline.partition and (full is None or full.partitioned)
+        if full is None and group_rows is None:
+            group_rows = 32
     if rows > 2048:
         # The large prompt layout uses compact records, split W2 columns
         # and 32 independent sum markers. The legacy planner tops out at 16.

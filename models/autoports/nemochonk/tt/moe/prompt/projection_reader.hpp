@@ -15,6 +15,20 @@ void read_projection() {
         if (!owns_projection(pass)) {
             continue;
         }
+#ifdef NEMO_DUAL_EXPERT
+        // CB26 aliases the high stream and CB3 the low stream. Six BF16
+        // pages at the end of CB3 are padding for the 192 BFP2_B tiles.
+        static_assert(role != 0 && columns == 1);
+        cb_reserve_back(26, 72);
+        cb_reserve_back(3, 30);
+        for (uint32_t offset = 0; offset < 96 * 2048; offset += 8192) {
+            const auto dst = offset < 72 * 2048 ? get_write_ptr(26) + offset : get_write_ptr(3) + offset - 72 * 2048;
+            noc_async_read_one_packet(base + offset, dst, 8192);
+        }
+        noc_async_read_barrier();
+        cb_push_back(26, 72);
+        cb_push_back(3, 30);
+#else
         uint32_t width = pass == 2 ? 72 : 96;
         cb_reserve_back(26, 96 * columns);
         const auto start = base + pass * 96 * 2048;
@@ -26,5 +40,6 @@ void read_projection() {
         }
         noc_async_read_barrier();
         cb_push_back(26, 96 * columns);
+#endif
     }
 }

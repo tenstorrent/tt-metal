@@ -1,4 +1,4 @@
-Current item: Fuse DSA score mixing and rejection bounds on SFPU | Started 2026-12-18T14:41:01Z | Next: Compare projection precision and compact expert probes | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
+Current item: Compare split expert operands across five prompt buckets | Started 2026-12-18T14:42:35Z | Next: Split B1 top-k across both router data movers | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1168,3 +1168,5 @@ Correction to the 14:18 bound. HiFi4 has 64 peak cycles/tile, 256 for all four m
 14:40 UTC. Stage and expert-union verification updated through 1797604561 and 1797604442. At 1M attention takes 4.224 ms of 11.025 ms, 2.850 ms over its 1.374 ms DRAM floor. Accounting estimate 0.05 h. The model now reports the actual expert layout from all 28 layers in offline benchmarks. Recompute each logged floor with the measured expert union and stored tile width. Historical 1088-byte checks remain in force and split runs must match their 896-byte charge. No mixed-layer format. 1797604326 BF16 direct tilizer exact, median scan 627.55→628.04 µs and attention 443.97→439.77, within noise. Hold.
 
 14:41 UTC. Estimate 0.08 h for fused index score blend and screening. Q8 loads two faces of 4 SFPU registers each, writes the mixed values, reconfigures the SFPU and reloads all eight values for maxima. Preserve products and accumulation order but consume both mixed registers directly, eliminating eight loads and a function setup, skip the four face bumps. At 5459 pages per 512-token epoch every 50 cycles/page saved is worth up to 0.395 µs/token near 1M, ~1.66 s over the whole prompt if critical. Test on resident pages first, including bitwise output.
+
+14:42 UTC. Prompt split estimate 0.20–0.30 h. At 1500 groups/rank the W1/W2 overlap DRAM floor falls 4.896→4.032 ms and HiFi4 rises 2.276→4.551 ms. The expected ~10–12 ms per layer compares to ~10.3 ms at 4096 rows. Host C++ simulation and bank readback preparation in tt/moe/prompt/dual.md. Keep experimental awaiting numerical and timing comparison.

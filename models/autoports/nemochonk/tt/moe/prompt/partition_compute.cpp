@@ -100,9 +100,14 @@ void kernel_main() {
             }
         }
         cb_wait_front(x, k);
+#ifdef NEMO_DUAL_EXPERT
+        static_assert(NEMO_INPUT_GROUPS && !MOE_BLOCK && !MOE_PAIRS && !stream_columns && MOE_GROUP == 32);
+        cb_wait_front(1, 128);
+#else
         if constexpr (!stream_columns) {
             cb_wait_front(1, 96);
         }
+#endif
         tile_regs_acquire();
         for (uint32_t j = 0; j < (strided ? 1 : cols); ++j) {
             if constexpr (stream_columns) {
@@ -131,12 +136,28 @@ void kernel_main() {
                 cb_pop_front(1, k);
             }
         }
+#ifdef NEMO_DUAL_EXPERT
+        // Retain the high products in DST across the source change. All
+        // low products contribute before activation or BF16 packing.
+        cb_pop_front(1, 128);
+        cb_wait_front(2, 96);
+        reconfig_data_format<SrcOrder::Reverse>(x, 2);
+        matmul_init(x, 2, 1);
+        for (uint32_t j = 0; j < cols; ++j) {
+            for (uint32_t i = 0; i < k; ++i) {
+                matmul_tiles(x, 2, i, j * k + i, j);
+            }
+        }
+        cb_pop_front(2, 96);
+        cb_pop_front(x, k);
+#else
         if (g % banks == banks - 1) {
             cb_pop_front(x, k);
         }
         if constexpr (!stream_columns) {
             cb_pop_front(1, 96);
         }
+#endif
         if constexpr (k == 24 && !(NEMO_TIMING_MASK & 256)) {
 #ifdef NEMO_PROMPT_ACTIVATION
             tanh_tile_init();
@@ -178,9 +199,14 @@ void kernel_main() {
         }
         tile_regs_release();
         cb_push_back(y, cols);
+#ifdef NEMO_DUAL_EXPERT
+        reconfig_data_format<SrcOrder::Reverse>(x, 1);
+        init(x);
+#else
         if constexpr (k == 24 && !(NEMO_TIMING_MASK & 256)) {
             init(x);
         }
+#endif
     }
     if constexpr (strided) {
         UNPACK((llk_unpack_AB_matmul_set_in1_column_stride(1, 1)));

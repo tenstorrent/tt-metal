@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Round-robin group assignment with 3 complete W1/W2 pipelines."""
+
 import ttnn
 
 from ...dense import BF16, args, coords, stream
@@ -8,8 +9,27 @@ from .. import ranges
 from .grouped import Pipeline, kernel, placement, raw
 
 
+def dual_weights(workers, projection):
+    # Keep the production 208896-byte region. Before routing the BF16
+    # projection takes 72 and 24 pages across the two buffers. Afterwards
+    # each holds two complete expert payloads (CB1 slots pad to 128 tiles).
+    from ....encoding.descriptor import bridge
+
+    high = ttnn.CBFormatDescriptor(buffer_index=1, data_format=ttnn.bfloat4_b, page_size=576)
+    low = bridge().bfp2(2)
+    for size, descriptor, alias in [(256 * 576, high, 26), (192 * 320, low, 3)]:
+        formats = [descriptor]
+        if projection:
+            formats.append(ttnn.CBFormatDescriptor(buffer_index=alias, data_format=BF16, page_size=2048))
+        yield ttnn.CBDescriptor(total_size=size, core_ranges=workers, format_descriptors=formats)
+
+
 def parts(layer, rows, ids, latent, out, m, full=None):
     assert m in (16, 32) and (not Pipeline.packed(m) or m == 32)
+    if layer.dual:
+        assert m == 32 and Pipeline.phases == 4
+        assert not (Pipeline.read_mode or Pipeline.column_reads or Pipeline.pairs or Pipeline.block)
+        assert full is None or full.projection_ahead == 4
     if Pipeline.w1_lag:
         assert not (Pipeline.pairs or Pipeline.assemble_up or Pipeline.stages)
         assert 0 < Pipeline.w1_lag <= 3 and Pipeline.w1_lag < Pipeline.ahead
@@ -73,6 +93,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             (16, 27, BF16, ttnn.TileDescriptor(ttnn.Tile([m, 32])), 393216 if full.prefetch else 196608, page),
             (1, 26, ttnn.bfloat8_b, ttnn.TileDescriptor(ttnn.Tile([32, 32])), 192 * 1088, 1088),
         ]:
+            if index == 1 and layer.dual:
+                cbs.extend(dual_weights(workers, True))
+                continue
             cbs.append(
                 ttnn.CBDescriptor(
                     total_size=nbytes,
@@ -84,7 +107,11 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 )
             )
     else:
-        cbs.extend([cb(16, BF16, page, 8 * lead, tiny=True, rows=m), cb(1, ttnn.bfloat8_b, 1088, 2 * 96)])
+        cbs.append(cb(16, BF16, page, 8 * lead, tiny=True, rows=m))
+        if layer.dual:
+            cbs.extend(dual_weights(workers, False))
+        else:
+            cbs.append(cb(1, ttnn.bfloat8_b, 1088, 2 * 96))
     if large:
         # Preserve the same CB16 base on all up and down workers.
         cbs.append(raw(ranges(up), 22, 4224))
@@ -125,9 +152,11 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                             core_ranges=active,
                             total_size=nbytes,
                             format_descriptors=[
-                                ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=32)
-                                if i in (22, 23)
-                                else ttnn.CBFormatDescriptor(buffer_index=i, data_format=BF16, page_size=2048)
+                                (
+                                    ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=32)
+                                    if i in (22, 23)
+                                    else ttnn.CBFormatDescriptor(buffer_index=i, data_format=BF16, page_size=2048)
+                                )
                                 for i in indices
                             ],
                         )
@@ -264,6 +293,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     ),
                 ]
             )
+            if layer.dual:
+                kernels[-2].defines = [*kernels[-2].defines, ("NEMO_DUAL_EXPERT", "1")]
             if full and full.gate_readers and k == 24:
                 assert full.gate_readers in (1, 2) and full.gate_panels and full.stream_plan
                 assert full.projection_ahead == 4 and not Pipeline.assemble_up
@@ -292,5 +323,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 group_rows=m,
             )
         )
+        if layer.dual:
+            kernels[-1].defines = [*kernels[-1].defines, ("NEMO_DUAL_EXPERT", "1")]
     sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in [1, 2, 5]]
     return kernels, cbs, sems, [ids, latent, *layer.up, *layer.down, out]
