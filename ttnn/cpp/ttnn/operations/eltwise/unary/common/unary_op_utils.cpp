@@ -1335,19 +1335,28 @@ template std::pair<std::string, std::string> get_op_init_and_func<std::uint32_t>
     std::optional<DataType> input_dtype,
     RuntimeScalars* runtime_scalars);
 
-// The target dtype of a TYPECAST or BITCAST is its second parameter, which may be float, int32_t or
-// uint32_t backed (EltwiseUnaryWithParam constructed with integers, also from Python); read the active
-// alternative. nullopt if the op has fewer than two parameters.
-std::optional<DataType> typecast_target_dtype(const EltwiseUnaryWithParam& op) {
+// The source dtype of a TYPECAST or BITCAST is its first parameter and the target dtype is its second.
+// They may be float, int32_t or uint32_t backed (EltwiseUnaryWithParam constructed with integers); read
+// the active alternative. nullopt if the op has too few parameters.
+static std::optional<DataType> typecast_dtype_param(const EltwiseUnaryWithParam& op, std::size_t param_index) {
     return std::visit(
-        [](auto params) -> std::optional<DataType> {
-            constexpr std::size_t kTargetDtypeParam = 1;
-            if (params.size() <= kTargetDtypeParam) {
+        [param_index](auto params) -> std::optional<DataType> {
+            if (params.size() <= param_index) {
                 return std::nullopt;
             }
-            return static_cast<DataType>(params[kTargetDtypeParam]);
+            return static_cast<DataType>(params[param_index]);
         },
         op.get_params());
+}
+
+std::optional<DataType> typecast_source_dtype(const EltwiseUnaryWithParam& op) {
+    constexpr std::size_t kSourceDtypeParam = 0;
+    return typecast_dtype_param(op, kSourceDtypeParam);
+}
+
+std::optional<DataType> typecast_target_dtype(const EltwiseUnaryWithParam& op) {
+    constexpr std::size_t kTargetDtypeParam = 1;
+    return typecast_dtype_param(op, kTargetDtypeParam);
 }
 
 std::optional<std::map<std::string, std::string>> get_bf16_kernel_defines(

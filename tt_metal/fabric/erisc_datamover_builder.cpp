@@ -23,6 +23,7 @@
 #include <array>
 #include <bit>
 #include <cstddef>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <numeric>
@@ -1436,6 +1437,20 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
     named_args["NUM_SENDER_CHANNELS"] = static_cast<uint32_t>(num_sender_channels);
     named_args["NUM_RECEIVER_CHANNELS"] = static_cast<uint32_t>(num_receiver_channels);
     named_args["NUM_DOWNSTREAM_CHANNELS"] = static_cast<uint32_t>(config.num_fwd_paths);
+    // Each downstream takes a teardown semaphore from one dense table; one past its end is sent as -1, which the
+    // router would zero at init.
+    const uint32_t num_teardown_sems = builder_config::get_downstream_edm_count(
+        fabric_context.is_2D_routing_enabled(), builder_context.get_intermesh_vc_config().vc2_forwards);
+    TT_FATAL(
+        num_vc0_downstream_edms + num_vc1_downstream_edms + num_vc2_downstream_edms <= num_teardown_sems,
+        "Router at M={},D={} chan {} has {}+{}+{} VC0/VC1/VC2 downstreams, more than its {} teardown semaphores",
+        local_fabric_node_id.mesh_id,
+        local_fabric_node_id.chip_id,
+        this->my_eth_channel,
+        num_vc0_downstream_edms,
+        num_vc1_downstream_edms,
+        num_vc2_downstream_edms,
+        num_teardown_sems);
     named_args["NUM_DOWNSTREAM_SENDERS_VC0"] = num_vc0_downstream_edms;
     named_args["NUM_DOWNSTREAM_SENDERS_VC1"] = num_vc1_downstream_edms;
     if (vc2_forwards) {
@@ -1459,6 +1474,8 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
     named_args["WAIT_FOR_HOST_SIGNAL"] = static_cast<uint32_t>(this->wait_for_host_signal ? 1 : 0);
     named_args["SWITCH_INTERVAL"] = static_cast<uint32_t>(this->firmware_context_switch_interval);
     named_args["ETH_TXQ_SEQ_UPDATE_TIMEOUT"] = this->eth_txq_seq_update_timeout;
+    named_args["ETH_FEC_DECODER_BYPASS"] = this->eth_fec_decoder_bypass ? 1 : 0;
+    named_args["ETH_TXQ_RESEND_TIMEOUT"] = this->eth_txq_resend_timeout;
     named_args["FUSE_RECEIVER_FLUSH_AND_COMPLETION_PTR"] = this->fuse_receiver_flush_and_completion_ptr;
     named_args["ENABLE_DEADLOCK_AVOIDANCE"] = final_enable_deadlock_avoidance ? 1 : 0;
     if (final_enable_deadlock_avoidance) {
@@ -1730,8 +1747,10 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
     get_telemetry_compile_time_args(risc_id, named_args);
 
     if (this->fabric_context_.get_rtoptions().get_streaming_profiler_enabled()) {
+        const bool is_receiver_risc =
+            should_risc_service_receiver_channels(config.arch, config.num_riscv_cores, risc_id);
         tt::tt_metal::streaming_profiler::link_sync::add_router_compile_args(
-            this->fabric_context_, risc_id, this->local_fabric_node_id, this->my_eth_core_logical, named_args);
+            this->fabric_context_, is_receiver_risc, this->local_fabric_node_id, this->my_eth_core_logical, named_args);
     }
 
     // Addresses are emitted unconditionally because the regions are now always reserved, so the
@@ -2006,8 +2025,21 @@ RouterRuntimeArgValues FabricEriscDatamoverBuilder::get_runtime_arg_values() con
     return values;
 }
 
-std::vector<uint32_t> FabricEriscDatamoverBuilder::get_runtime_args() const {
+RouterRoles FabricEriscDatamoverBuilder::get_router_roles(uint32_t risc_id) const {
+    const auto& sender_serviced = this->is_sender_channel_serviced_.at(risc_id);
+    const auto& receiver_serviced = this->is_receiver_channel_serviced_.at(risc_id);
+    return RouterRoles{
+        .sender = std::any_of(
+            sender_serviced.begin(),
+            sender_serviced.begin() + this->get_router_shape().max_sender_channels,
+            std::identity{}),
+        .receiver = std::ranges::any_of(receiver_serviced, std::identity{}),
+    };
+}
+
+std::vector<uint32_t> FabricEriscDatamoverBuilder::get_runtime_args(uint32_t risc_id) const {
     const RouterShape shape = this->get_router_shape();
+    const RouterRoles roles = this->get_router_roles(risc_id);
     const RouterRuntimeArgValues values = this->get_runtime_arg_values();
     // The kernel reads N entries of each downstream block, one per connected downstream: the mask must have as many.
     const auto check_downstream_block = [](const RouterDownstreamBlockValues& block, uint32_t n, uint32_t vc) {
@@ -2026,7 +2058,7 @@ std::vector<uint32_t> FabricEriscDatamoverBuilder::get_runtime_args() const {
     if (shape.vc2_forwards) {
         check_downstream_block(values.vc2_args, shape.downstreams_vc2, 2);
     }
-    return pack_router_runtime_args(values, shape);
+    return pack_router_runtime_args(values, shape, roles);
 }
 
 FabricEriscDatamoverBuilder FabricEriscDatamoverBuilder::build(
@@ -2344,6 +2376,11 @@ void FabricEriscDatamoverBuilder::set_wait_for_host_signal(bool wait_for_host_si
 
 void FabricEriscDatamoverBuilder::set_firmware_context_switch_type(FabricEriscDatamoverContextSwitchType type) {
     this->firmware_context_switch_type = type;
+}
+
+void FabricEriscDatamoverBuilder::set_eth_fec_decoder_bypass(bool bypass, uint32_t txq_resend_timeout_cycles) {
+    this->eth_fec_decoder_bypass = bypass;
+    this->eth_txq_resend_timeout = txq_resend_timeout_cycles;
 }
 
 void FabricEriscDatamoverBuilder::set_eth_txq_seq_update_timeout(uint32_t cycles) {

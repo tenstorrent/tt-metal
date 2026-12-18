@@ -413,6 +413,9 @@ class RunTimeOptions {
     // Enable fabric VC2 (neighbour exchange, single-hop)
     bool enable_fabric_vc2 = false;
 
+    // EXPERIMENTAL (Blackhole): bypass the Ethernet RX FEC decoder on fabric links while the fabric runs
+    bool fabric_eth_fec_decoder_bypass = false;
+
     // Add a host_rdma sender channel to every fabric router's VC0 (host-initiated RDMA)
     bool enable_fabric_host_rdma = false;
 
@@ -431,6 +434,11 @@ class RunTimeOptions {
 
     // Mock cluster initialization using a provided cluster descriptor
     std::string mock_cluster_desc_path;
+
+    // SoC descriptor of the emulated chip; empty means the architecture's default descriptor
+    std::string emule_soc_desc_path;
+    // TT_METAL_EMULE_MODE is set; the target is Emule unless TT_METAL_SIMULATOR is set too
+    bool emule_mode_requested = false;
 
     // Cluster id handed to UMD topology discovery; unset means UMD uses the OS hostname
     std::optional<std::string> cluster_id;
@@ -615,6 +623,8 @@ public:
 
     bool get_socket_coowners_mirror() const { return socket_coowners_mirror; }
 
+    // TT_METAL_EXECUTOR_THREADS: the host executor pool size (unset: the CPUs in the affinity mask), process-wide.
+    static size_t get_executor_threads();
     static bool get_trace_allocation_tracking_enabled();
     static bool get_trace_allocation_diagnostics_enabled();
     static bool get_trace_allocation_skip_program_cache_enabled();
@@ -1072,6 +1082,8 @@ public:
 
     // Fabric VC2 enable
     bool get_enable_fabric_vc2() const { return enable_fabric_vc2; }
+    bool get_fabric_eth_fec_decoder_bypass() const { return fabric_eth_fec_decoder_bypass; }
+    void set_fabric_eth_fec_decoder_bypass(bool enable) { fabric_eth_fec_decoder_bypass = enable; }
     void set_enable_fabric_vc2(bool enable) { enable_fabric_vc2 = enable; }
 
     // Fabric host_rdma sender channel enable
@@ -1102,8 +1114,12 @@ public:
     const std::optional<std::string>& get_cluster_id() const { return cluster_id; }
 
     // Mock cluster accessors
-    bool get_mock_enabled() const { return !mock_cluster_desc_path.empty(); }
+    // A mock cluster has no device behind it. An emulated device takes its cluster shape from the same
+    // descriptor but runs kernels, so it is not mock.
+    bool get_mock_enabled() const { return has_mock_cluster_desc() && runtime_target_device_ != TargetDevice::Emule; }
+    bool has_mock_cluster_desc() const { return !mock_cluster_desc_path.empty(); }
     const std::string& get_mock_cluster_desc_path() const { return mock_cluster_desc_path; }
+    const std::string& get_emule_soc_desc_path() const { return emule_soc_desc_path; }
     // Set mock cluster descriptor from a filename.
     // Searches the tt-cluster-descriptors submodule first (these take precedence when
     // the same filename exists in both locations), then falls back to the UMD

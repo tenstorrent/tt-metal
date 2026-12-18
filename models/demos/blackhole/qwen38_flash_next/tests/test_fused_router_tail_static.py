@@ -134,9 +134,14 @@ def test_live_exp_is_the_llk_precise_loop_with_a_vector_guard():
     # the default shape, each face followed by a one-face step
     llk_lib = fp.REPO_ROOT / "tt_metal/tt-llk/tt_llk_blackhole/llk_lib"
     params = (llk_lib / "llk_math_eltwise_unary_sfpu_params.h").read_text()
-    assert "llk::sfpu::walk_faces<llk::sfpu::detail::vector_mode_shape<VectorMode::RC>>(dst_index, face);" in params
+    assert "llk::sfpu::walk_faces<llk::sfpu::detail::legacy_shape<VectorMode::RC>()>(dst_index, face);" in params
     shim = (llk_lib / "sfpu/shim.h").read_text()
-    assert "if constexpr (Mode == VectorMode::RC)\n    {\n        return ckernel::DEFAULT_TENSOR_SHAPE;" in shim
+    assert (
+        "template <VectorMode Mode, int Iterations = MAX_FACE_VECTORS>\nconstexpr ckernel::TensorShape legacy_shape()"
+        in shim
+    )
+    assert "Mode == VectorMode::RC || Mode == VectorMode::C ? ckernel::MAX_NUM_FACES_R_DIM : 1;" in shim
+    assert "Mode == VectorMode::RC || Mode == VectorMode::R ? ckernel::MAX_NUM_FACES_C_DIM : 1;" in shim
     traverse = (llk_lib / "sfpu/traverse.h").read_text()
     walk = traverse[traverse.index("inline void walk_faces") :]
     loop = walk.index("detail::repeat<face_count(Shape), UnrollFaces>(")

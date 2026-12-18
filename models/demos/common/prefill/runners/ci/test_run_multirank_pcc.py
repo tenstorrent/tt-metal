@@ -131,7 +131,7 @@ elif args and args[0].endswith("ttrun.py"):
         rankfile.write_text("".join(lines))
     # tt-run forwards no PREFILL_* variable to its ranks: drop the caller's measurement knobs, so a knob reaches the
     # runner only if the launch exports it.
-    for knob in ("PREFILL_PP_LAYER_COUNTS", "PREFILL_USE_TRACE"):
+    for knob in ("PREFILL_PP_LAYER_COUNTS", "PREFILL_USE_TRACE", "PREFILL_INDEXER_CACHE_DTYPE"):
         os.environ.pop(knob, None)
     sys.exit(shell_command())
 elif args and args[0].endswith("gen_pipeline_binding.py"):
@@ -591,10 +591,10 @@ class MultirankPccHarnessTests(unittest.TestCase):
 
     # Kimi-K3 and Kimi-K3.1 share the launcher's layout handling; they differ in the request and the slot counts.
     KIMI_REQUEST_LEN = {"kimi_k3": 1049600, "kimi_k3_1": 1049600}
-    KIMI_4X4_USERS = {"kimi_k3": "127", "kimi_k3_1": "100"}
+    KIMI_4X4_USERS = {"kimi_k3": "127", "kimi_k3_1": "103"}
     # Packed holds more per forward (four chunks), so it fits fewer slots than the one-chunk run, not just one fewer.
-    KIMI_PACKED_USERS = {"kimi_k3": "110", "kimi_k3_1": "90"}
-    KIMI_8X4_USERS = {"kimi_k3": "100", "kimi_k3_1": "76"}
+    KIMI_PACKED_USERS = {"kimi_k3": "110", "kimi_k3_1": "93"}
+    KIMI_8X4_USERS = {"kimi_k3": "100", "kimi_k3_1": "79"}
 
     def kimi_4x4_cache(self, model):
         """The [4,4] cache of the checkpoint for SP on mesh axis 0, so at TP axis 1 (KimiK3Adapter.weight_cache_key),
@@ -763,9 +763,13 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertIn("reporting, not gating", result.stdout)
 
     def test_a_stage_split_and_an_eager_run_reach_the_runner_only(self):
-        """Stage balancing runs a config with its own split and untraced: both knobs reach every runner rank (tt-run
+        """The split, eager run and cache format overrides reach every runner rank (tt-run
         forwards no PREFILL_*), and the config's other settings stay."""
-        knobs = {"PREFILL_PP_LAYER_COUNTS": "8,10,10,10,10,10,10,10", "PREFILL_USE_TRACE": "0"}
+        knobs = {
+            "PREFILL_PP_LAYER_COUNTS": "8,10,10,10,10,10,10,10",
+            "PREFILL_USE_TRACE": "0",
+            "PREFILL_INDEXER_CACHE_DTYPE": "bfloat4_b",
+        }
         result, records = self.run_harness(
             "glm53", config="sc4_rr", hosts=self.SC4_HOSTS, extra_env=knobs, args=["--variant", "mtp_kv_share"]
         )
@@ -791,6 +795,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
             ("PREFILL_PP_LAYER_COUNTS", "8,10,,10"),
             ("PREFILL_PP_LAYER_COUNTS", "8 10"),
             ("PREFILL_PP_LAYER_COUNTS", "0,78"),
+            ("PREFILL_INDEXER_CACHE_DTYPE", "bfloat4_b; false"),
             ("PREFILL_USE_TRACE", "yes"),
             ("PREFILL_USE_TRACE", "1; rm -rf x"),
         ):
@@ -1218,7 +1223,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_PP_LAYER_COUNTS", "PREFILL_NUM_LAYERS"):
             self.assertNotIn(key, runner, key)
         self.assertEqual(runner["PREFILL_D2D_TIMING"], "1")
-        # Slots are the manifest's (32), as GLM-5.3's are glm53.json's: the launcher does not override them.
+        # Slots are the manifest's, as GLM-5.3's are glm53.json's: the launcher does not override them.
         self.assertNotIn("PREFILL_NUM_USERS", runner)
         # One stock producer process on runner rank 0's host: it feeds and drains acks, no PCC, no validators.
         producer_mpi = [r for r in records if r["kind"] == "mpi" and "prefill_producer" in r["args"][-1]]

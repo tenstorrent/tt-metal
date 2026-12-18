@@ -6,7 +6,8 @@
 
 #include <mpi.h>
 #include <optional>
-#include "api/tt-metalium/mesh/multihost/distributed_context.hpp"
+#include <string_view>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 
 namespace tt::tt_metal::distributed::multihost {
 
@@ -126,6 +127,15 @@ public:
     const MPI_Group& group() const { return group_; }
 
 private:
+    // The hooks of the experimental tagged sub-context (tt-metalium/experimental/distributed_context.hpp).
+    [[nodiscard]] ContextPtr create_tagged_sub_context(
+        ttsl::Span<int> ranks, std::string_view string_tag) const override;
+    [[nodiscard]] bool supports_tagged_sub_context() const override;
+
+    // The context of `ranks`, already checked: made with MPI_Comm_create_group under tag 0 on comm_ without
+    // `string_tag`, else with MPI_Comm_create_from_group under it.
+    [[nodiscard]] ContextPtr make_sub_context(ttsl::Span<int> ranks, std::optional<std::string_view> string_tag) const;
+
     MPI_Comm comm_{MPI_COMM_NULL};
     MPI_Group group_{MPI_GROUP_NULL};
     int rank_{0};

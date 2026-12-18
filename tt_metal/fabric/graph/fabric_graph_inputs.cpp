@@ -5,6 +5,7 @@
 #include "fabric_graph_inputs.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>
@@ -342,25 +343,52 @@ std::vector<ChannelPort> ports_from_domain_links(
     return out;
 }
 
-void check_vc2_planes(const std::vector<Port>& ports, const InterDomainMesh& domain) {
-    std::map<FabricNodeId, std::map<RoutingDirection, std::set<uint32_t>>> planes;
+std::vector<Port> on_vc2_planes(
+    const std::vector<Port>& ports, const InterDomainMesh& domain, std::optional<size_t> planes) {
+    std::vector<Port> kept;
+    std::copy_if(ports.begin(), ports.end(), std::back_inserter(kept), [&](const Port& p) {
+        return !planes || p.plane < *planes || !domain.direction(p.node, p.peer);
+    });
+    return kept;
+}
+
+void check_vc2_planes(const std::vector<Port>& ports, const InterDomainMesh& domain, std::optional<size_t> planes) {
+    std::map<FabricNodeId, std::map<RoutingDirection, std::set<uint32_t>>> on;
+    std::map<std::pair<FabricNodeId, RoutingDirection>, bool> vc2_only;
     for (const auto& p : ports) {
         if (const auto d = domain.direction(p.node, p.peer)) {
-            planes[p.node][*d].insert(p.plane);
+            on[p.node][*d].insert(p.plane);
+            vc2_only[{p.node, *d}] = p.capability == EdgeCapability::INTRADOMAIN;
         }
     }
-    for (const auto& [node, by_direction] : planes) {
-        const auto& [d0, p0] = *by_direction.begin();
+    for (const auto& [node, by_direction] : on) {
+        if (!planes) {
+            const auto& [d0, p0] = *by_direction.begin();
+            for (const auto& [d, p] : by_direction) {
+                TT_FATAL(
+                    p.size() == p0.size(),
+                    "inter-domain: {} has {} routing planes toward {} but {} toward {}; VC2 needs the same count in "
+                    "every domain direction",
+                    node,
+                    p0.size(),
+                    enchantum::to_string(d0),
+                    p.size(),
+                    enchantum::to_string(d));
+            }
+            continue;
+        }
         for (const auto& [d, p] : by_direction) {
             TT_FATAL(
-                p.size() == p0.size(),
-                "inter-domain: {} has {} routing planes toward {} but {} toward {}; VC2 needs the same count in every "
-                "domain direction (routing-plane-count mismatches aren't supported yet)",
+                p.size() == *planes && *p.rbegin() + 1 == *planes,
+                "inter-domain: {} has {} routing plane(s), highest {}, toward {} ({}), but the control plane routes "
+                "the "
+                "fabric on {}; VC2 needs every one in each domain direction",
                 node,
-                p0.size(),
-                enchantum::to_string(d0),
                 p.size(),
-                enchantum::to_string(d));
+                *p.rbegin(),
+                enchantum::to_string(d),
+                vc2_only.at({node, d}) ? "its VC2-only links" : "its routers",
+                *planes);
         }
     }
 }

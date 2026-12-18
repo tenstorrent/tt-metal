@@ -15,10 +15,10 @@ full-mesh striped cache. Per chip (SP row r of 8, TP column t of 4), for one 512
              f[p, h] = s_h log(p + 1) + b_h. The reference scales q by f; f > 0 on every position (checked at load),
              so relu(f q.k) = f relu(q.k) and f moves onto the head weight exactly. f is a per-layer table applied
              with rotary_embedding_indexed (cos = f, sin = 0), so any 32-aligned start needs no host slice.
-    score    INDEXER_SCORE "composed" (default): high_bw_all_gather over SP of this slot's index keys (rank-major) ->
+    score    INDEXER_SCORE "composed": high_bw_all_gather over SP of this slot's index keys (rank-major) ->
              natural order by a reshape / permute of the block-cyclic blocks -> per head relu(q_h k^T) (linear, fp32)
              times the head weight, summed over the 32 heads in fp32; the chunk's own key columns get a
-             constant per-chip causal mask (0 / -inf, built at load). "ring": ring_indexer_score_dsa (same gather and
+             constant per-chip causal mask (0 / -inf, built at load). "ring" (default): ring_indexer_score_dsa (same gather and
              causal rule in one op, but it sums the heads in bf16 DEST).
              Then topk_large_indices k=2048 over [0, end) -> uint32 [1, 1, 160, 2048], 0xFFFFFFFF pads
              (a row that sees fewer than 2048 keys), sorted by score, not by position.
@@ -704,9 +704,7 @@ class TtIndexer:
 
     def _score_ring(self, qh, wf, start: int, slot: int, end: int, meta=None):
         k_chunk = settings.get("INDEXER_K_CHUNK")
-        cfg = ttnn.IndexerScoreProgramConfig(
-            q_chunk_size=64 if self.q_rows % 64 == 0 else 32, k_chunk_size=k_chunk, head_group_size=0
-        )
+        cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64 if self.q_rows % 64 == 0 else 32, k_chunk_size=k_chunk)
         sems = self.sems[self.sem_i]
         self.sem_i = 1 - self.sem_i
         if meta is None:

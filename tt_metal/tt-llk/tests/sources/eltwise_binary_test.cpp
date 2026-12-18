@@ -121,7 +121,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const bool UNPACK_TRANSPOSE_WITHIN_FACE      = params.UNPACK_TRANSPOSE_WITHIN_FACE;
     const std::uint32_t INPUT_NUM_TILES_IN_BLOCK = params.INPUT_NUM_TILES_IN_BLOCK;
     const int INPUT_NUM_BLOCKS                   = params.INPUT_NUM_BLOCKS;
-    const std::uint32_t LOOP_FACTOR              = params.LOOP_FACTOR;
     const std::uint32_t TILE_SIZE_UNPACK_A       = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B       = params.TILE_SIZE_UNPACK_B;
     const Operand& buffer_A                      = params.buffer_A;
@@ -255,7 +254,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t TEST_FACE_C_DIM           = params.TEST_FACE_C_DIM;
     const int num_faces_r_dim_A                   = params.num_faces_r_dim_A;
     const int num_faces_c_dim_A                   = params.num_faces_c_dim_A;
-    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t INPUT_NUM_TILES_IN_BLOCK  = params.INPUT_NUM_TILES_IN_BLOCK;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const int INPUT_NUM_BLOCKS                    = params.INPUT_NUM_BLOCKS;
@@ -275,7 +273,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
+#ifdef PER_OPERAND_SRC_FORMATS
+        // Mixed operands: SrcA and SrcB formats come from each operand's unpacker output, as in production.
+        _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.unpack_A_dst, formats.unpack_B_dst);
+#else
+        // One operand format: both sources take the shared math format.
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
+#endif
 #ifndef EN_DEST_REUSE
         constexpr auto REUSE_DEST_TYPE = ckernel::EltwiseBinaryReuseDestType::NONE;
         _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY, REUSE_DEST_TYPE>(tensor_shape, ACC_TO_DEST);
@@ -417,7 +421,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t TEST_FACE_C_DIM           = params.TEST_FACE_C_DIM;
     const int num_faces_r_dim_A                   = params.num_faces_r_dim_A;
     const int num_faces_c_dim_A                   = params.num_faces_c_dim_A;
-    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const int OUTPUT_NUM_BLOCKS                   = params.OUTPUT_NUM_BLOCKS;
     const Operand& buffer_Res                     = params.buffer_Res;

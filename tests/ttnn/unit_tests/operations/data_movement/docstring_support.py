@@ -115,26 +115,34 @@ def docstring_dtype_layout_params(op, caption="Supported dtypes and layouts"):
         return _unreadable_params(op, "dtype/layout table", error, arity=2)
 
 
-def docstring_blackhole_dtype_layout_params(op):
-    """One ``pytest.param(dtype, layout)`` per dtype that the docstring adds for Blackhole only, in a sentence of the
-    form "On Blackhole, ... ``<DTYPE>`` tensor(s) in <LAYOUT> layout". A test that uses them must skip on other
-    architectures.
+def docstring_chip_dtype_layout_params(op, chip):
+    """One ``pytest.param(dtype, layout)`` per dtype that the docstring adds for one chip only, in a sentence of the
+    form "On <chip>, ... ``<DTYPE>``, ``<DTYPE>`` or ``<DTYPE>`` tensor(s) in <LAYOUT> layout", such as
+    ``chip="Blackhole"`` or ``chip="Quasar"``. A test that uses them must skip on other chips.
 
-    The dtype must name a ``ttnn.DataType`` and the layout a ``ttnn.Layout``; any other name fails the test.
+    Each dtype must name a ``ttnn.DataType`` and the layout a ``ttnn.Layout``; any other name fails the test.
     """
     try:
         text = " ".join(op.__doc__.split())
-        found = re.findall(r"On Blackhole, [^.]*?``(\w+)`` tensors? in (\w+) layout", text)
-        assert found, "no 'On Blackhole, ... ``<DTYPE>`` tensor in <LAYOUT> layout' sentence"
+        names = r"``\w+``(?:(?:, | or )``\w+``)*"
+        found = re.findall(rf"On {re.escape(chip)}, [^.]*?({names}) tensors? in (\w+) layout", text)
+        assert found, f"no 'On {chip}, ... ``<DTYPE>`` tensor in <LAYOUT> layout' sentence"
         params = []
-        for dtype_name, layout_name in found:
-            dtype, layout = getattr(ttnn.DataType, dtype_name, None), getattr(ttnn.Layout, layout_name, None)
-            assert isinstance(dtype, ttnn.DataType), f"not a ttnn.DataType: {dtype_name}"
+        for dtype_names, layout_name in found:
+            layout = getattr(ttnn.Layout, layout_name, None)
             assert isinstance(layout, ttnn.Layout), f"not a ttnn.Layout: {layout_name}"
-            params.append(pytest.param(dtype, layout, id=f"{dtype_name}-{layout_name}"))
+            for dtype_name in re.findall(r"``(\w+)``", dtype_names):
+                dtype = getattr(ttnn.DataType, dtype_name, None)
+                assert isinstance(dtype, ttnn.DataType), f"not a ttnn.DataType: {dtype_name}"
+                params.append(pytest.param(dtype, layout, id=f"{dtype_name}-{layout_name}"))
         return params
     except Exception as error:
-        return _unreadable_params(op, "Blackhole dtypes", error, arity=2)
+        return _unreadable_params(op, f"{chip} dtypes", error, arity=2)
+
+
+def docstring_blackhole_dtype_layout_params(op):
+    """The dtypes the docstring adds for Blackhole only; see ``docstring_chip_dtype_layout_params``."""
+    return docstring_chip_dtype_layout_params(op, "Blackhole")
 
 
 def docstring_dtype_conversion_params(op, source, target):
@@ -166,6 +174,23 @@ def docstring_dtype_conversion_params(op, source, target):
         return [pytest.param(getattr(ttnn.DataType, s), getattr(ttnn.DataType, t), id=f"{s}-to-{t}") for s, t in pairs]
     except Exception as error:
         return _unreadable_params(op, "dtype changes", error, arity=2)
+
+
+def docstring_quasar_dtypes(op, tensor):
+    """The dtypes the docstring's Quasar sentence allows for ``tensor``, ``"input"`` or ``"output"``: "On Quasar, the
+    input must be a ``<DTYPE>``, ``<DTYPE>`` or ``<DTYPE>`` tensor, and the output must be ``<DTYPE>``, ``<DTYPE>`` or
+    ``<DTYPE>``.".
+
+    Every name must be a ``ttnn.DataType``, and the sentence must be found; anything else fails the test.
+    """
+    text = " ".join(op.__doc__.split())
+    match = re.search(r"On Quasar, the input must be an? (.+?) tensor, and the output must be (.+?)\.(?:\s|$)", text)
+    assert match, "no 'On Quasar, the input must be ... tensor, and the output must be ...' sentence"
+    names = re.findall(r"``(\w+)``", match.group({"input": 1, "output": 2}[tensor]))
+    assert names, f"no dtype names for the {tensor} in the Quasar sentence"
+    unknown = [n for n in names if not isinstance(getattr(ttnn.DataType, n, None), ttnn.DataType)]
+    assert not unknown, f"not a ttnn.DataType: {unknown}"
+    return [getattr(ttnn.DataType, n) for n in names]
 
 
 def docstring_interleaved_buffer_type_params(op, label=None):

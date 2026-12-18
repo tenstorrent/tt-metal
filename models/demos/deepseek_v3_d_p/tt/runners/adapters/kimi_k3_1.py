@@ -61,7 +61,7 @@ class KimiK31Adapter(KimiK3Adapter):
     supports_packed_forward_trace = True
     supports_packed_forward_d2h_acks = True
     # Images spliced under that trace too: the runtime stages each forward's rows into persistent buffers before the
-    # replay (kimi_k3/media_splice.TracedMediaSplice). prefill_runner.py also requires packed forwards and
+    # replay (kimi_k3/media_splice.KimiMediaSplice). prefill_runner.py also requires packed forwards and
     # PREFILL_LAYER_ACK_D2H=1 for it. K3 (no runner-driven packed trace) does not set it.
     supports_traced_media = True
     # The DSA layers' sparse-MLA CCLs need more than K3's L1_SMALL (see KimiK31Config.L1_SMALL_SIZE).

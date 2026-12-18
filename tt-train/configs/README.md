@@ -113,8 +113,8 @@ Device mesh and distributed training configuration.
 - For CP: runs alone or with TP (not DDP, FSDP or SP) on an even CP axis of at least 2 devices; training runs at `max_sequence_length`, which must be divisible by cp (`contiguous`) or by 64 * cp (`zigzag`)
 
 ### Device Mesh Shapes
-- Single-device (N150, P150): [1, 1]
-- Dual-device (N300, P300): [1, 2]
+- Single-device (P100, P150): [1, 1]
+- Dual-device (P300): [1, 2]
 - LoudBox: [1, 8]
 - Single Galaxy: [1, 32]
 

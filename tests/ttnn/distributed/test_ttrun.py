@@ -13,6 +13,7 @@ import importlib
 from pathlib import Path
 from unittest.mock import patch
 import pytest
+import click
 from click.testing import CliRunner
 
 from ttnn.distributed.ttrun import (
@@ -599,6 +600,269 @@ class TestMPICommandBuilding:
         assert ("--bind-to", "none") not in pairs
 
 
+CORE_LIST_RANKFILE = "rank 0=h slot=0-7\nrank 1=h slot=8,9\n"
+INDEX_RANKFILE = "rank 0=h slot=0\nrank 1=h slot=1\n"
+
+
+class TestRankCpuBinding:
+    """Phase 1 puts each rank's cores in the rankfile; Phase 2 lets Open MPI bind to them or leaves ranks unbound."""
+
+    @pytest.fixture
+    def rankfile(self, temp_dir):
+        def write(text):
+            path = temp_dir / "rankfile"
+            path.write_text(text)
+            return path
+
+        return write
+
+    @pytest.mark.parametrize(
+        "text, binds",
+        [
+            (CORE_LIST_RANKFILE, True),
+            (INDEX_RANKFILE, False),
+            ("rank 0=h slot=0-7\nrank 1=h slot=1\n", False),
+            ("", False),
+        ],
+        ids=["core_lists", "indexes", "mixed", "empty"],
+    )
+    def test_rankfile_binds_ranks_only_with_a_core_list_for_every_rank(self, rankfile, text, binds):
+        assert ttrun_module.rankfile_binds_ranks(rankfile(text)) is binds
+        # Two ranks share host h, which needs --oversubscribe unless each has its own cores.
+        assert ttrun_module.rankfile_needs_oversubscribe(rankfile(text)) is (bool(text) and not binds)
+
+    @pytest.mark.parametrize(
+        "text, binding, mpi_args, expected",
+        [
+            (CORE_LIST_RANKFILE, "auto", [], []),
+            (CORE_LIST_RANKFILE, "cores", [], []),
+            (INDEX_RANKFILE, "auto", [], ["--bind-to", "none"]),
+            (CORE_LIST_RANKFILE, "none", [], ["--bind-to", "none"]),
+            (INDEX_RANKFILE, "none", [], ["--bind-to", "none"]),
+            (INDEX_RANKFILE, "none", ["--bind-to=socket"], []),
+            (INDEX_RANKFILE, None, [], []),
+        ],
+        ids=[
+            "auto_binds_core_lists",
+            "cores_binds_core_lists",
+            "auto_falls_back",
+            "opted_out",
+            "opted_out_indexes",
+            "user_bind_to",
+            "rank_binding_run",
+        ],
+    )
+    def test_phase2_binding_args(self, rankfile, text, binding, mpi_args, expected):
+        with patch.object(ttrun_module, "logger") as fake_logger:
+            assert ttrun_module.phase2_cpu_binding_args(rankfile(text), mpi_args, binding) == expected
+        # Only a fallback from binding warns.
+        assert fake_logger.warning.called is (binding == "auto" and text == INDEX_RANKFILE)
+
+    @pytest.mark.parametrize("text", [INDEX_RANKFILE, None], ids=["indexes", "no_rankfile"])
+    def test_cores_fails_unless_every_rank_has_its_own_cores(self, rankfile, expect_error, text):
+        path = rankfile(text) if text else None
+        with expect_error(click.ClickException, "could not give every rank at least 2 cores"):
+            ttrun_module.phase2_cpu_binding_args(path, [], "cores")
+
+    @pytest.mark.parametrize(
+        "binding, new_mode, mpi_args, numa, expected, warns",
+        [
+            (None, True, [], "", "auto", False),
+            ("cores", True, [], "", "cores", False),
+            (None, True, ["--oversubscribe"], "", "none", True),
+            ("auto", True, ["--bind-to", "core"], "", "none", True),
+            (None, True, [], "1", "none", True),
+            (None, False, [], "", None, False),
+            ("auto", False, [], "", None, False),
+            ("none", True, ["--oversubscribe", "--bind-to", "core"], "1", "none", False),
+            ("none", False, [], "", "none", False),
+        ],
+        ids=[
+            "new_mode_binds",
+            "cores",
+            "auto_oversubscribe",
+            "auto_bind_to",
+            "auto_numa_affinity",
+            "rank_binding_run",
+            "auto_rank_binding_run",
+            "opted_out",
+            "opted_out_rank_binding_run",
+        ],
+    )
+    def test_resolve_binding(self, monkeypatch, binding, new_mode, mpi_args, numa, expected, warns):
+        monkeypatch.setenv("TT_METAL_NUMA_BASED_AFFINITY", numa)
+        with patch.object(ttrun_module, "logger") as fake_logger:
+            assert ttrun_module.resolve_rank_cpu_binding(binding, None, mpi_args, new_mode) == expected
+        assert fake_logger.warning.called is warns
+
+    @pytest.mark.parametrize(
+        "binding, exclude, new_mode, mpi_args, numa, message",
+        [
+            ("cores", None, False, [], "", "needs --mesh-graph-descriptor"),
+            (None, "1,2", False, [], "", "needs --mesh-graph-descriptor"),
+            ("none", "1,2", True, [], "", "no effect with --rank-cpu-binding none"),
+            ("cores", None, True, ["--bind-to", "core"], "", "--bind-to in --mpi-args would override"),
+            ("cores", None, True, ["--oversubscribe"], "", "--oversubscribe in --mpi-args would override"),
+            ("cores", "1,2", True, [], "1", "TT_METAL_NUMA_BASED_AFFINITY=1"),
+        ],
+        ids=["cores_without_phase1", "exclude_without_phase1", "exclude_opted_out", "bind_to", "oversubscribe", "numa"],
+    )
+    def test_resolve_binding_errors(
+        self, monkeypatch, expect_error, binding, exclude, new_mode, mpi_args, numa, message
+    ):
+        monkeypatch.setenv("TT_METAL_NUMA_BASED_AFFINITY", numa)
+        with expect_error(click.UsageError, message):
+            ttrun_module.resolve_rank_cpu_binding(binding, exclude, mpi_args, new_mode)
+
+    @pytest.mark.parametrize(
+        "mpi_args, environ, found",
+        [
+            (["--bind-to=none"], {}, "--bind-to in --mpi-args"),
+            (["-bind-to", "none"], {}, "-bind-to in --mpi-args"),
+            (["-oversubscribe"], {}, "-oversubscribe in --mpi-args"),
+            (["--map-by", "ppr:4:node"], {}, "--map-by in --mpi-args"),
+            (["--rankfile", "rf"], {}, "--rankfile in --mpi-args"),
+            (["-rf", "rf"], {}, "-rf in --mpi-args"),
+            (["--cpu-set", "0-3"], {}, "--cpu-set in --mpi-args"),
+            (["--mca", "hwloc_base_binding_policy", "none"], {}, "--mca hwloc_base_binding_policy in --mpi-args"),
+            (["--prtemca", "rmaps_default_mapping_policy", "slot"], {}, "--prtemca rmaps_default_mapping_policy"),
+            (["-x", "OMPI_MCA_rmaps_base_oversubscribe=1"], {}, "-x OMPI_MCA_rmaps_base_oversubscribe"),
+            ([], {"PRTE_MCA_hwloc_default_binding_policy": "none"}, "PRTE_MCA_hwloc_default_binding_policy in the env"),
+            (["--allow-run-as-root", "--mca", "btl", "self,tcp", "-x", "FOO"], {"OMPI_MCA_btl": "tcp"}, None),
+        ],
+        ids=[
+            "bind_to_equals",
+            "single_dash_bind_to",
+            "single_dash_oversubscribe",
+            "map_by",
+            "rankfile",
+            "rf",
+            "cpu_set",
+            "mca_binding",
+            "prte_mca_mapping",
+            "x_forwarded_mca",
+            "env_mca",
+            "harmless",
+        ],
+    )
+    def test_binding_override(self, mpi_args, environ, found):
+        override = ttrun_module.binding_override(mpi_args, environ)
+        assert (override is None) if found is None else override.startswith(found)
+
+    def test_cli_rejects_a_run_it_cannot_bind_before_phase1(self, runner, temp_dir):
+        mgd = temp_dir / "mgd.textproto"
+        mgd.write_text("mesh")
+        args = ["-m", str(mgd), "--rank-cpu-binding", "cores", "--mpi-args", "--oversubscribe", "--dry-run", "echo"]
+        with patch.object(ttrun_module, "run_phase1_generate_rank_bindings") as phase1:
+            result = runner.invoke(main, args)
+        assert result.exit_code != 0
+        assert "--oversubscribe in --mpi-args would override" in result.output
+        phase1.assert_not_called()
+
+    def test_invalid_exclude_is_rejected(self, runner, sample_rank_binding_yaml):
+        result = runner.invoke(
+            main, ["--rank-binding", str(sample_rank_binding_yaml), "--rank-cpu-exclude", "3-1", "--dry-run", "echo"]
+        )
+        assert result.exit_code != 0
+        assert "invalid CPU list" in result.output
+
+    def test_exclude_reaches_every_phase1_process(self, temp_dir):
+        desc = temp_dir / "desc.yaml"
+        desc.write_text("x")
+        mgd = temp_dir / "mgd.textproto"
+        mgd.write_text("mesh")
+        cmd = build_generate_rank_bindings_mpi_cmd(
+            Path("/bin/generate_rank_bindings"),
+            mgd,
+            None,
+            temp_dir,
+            mock_rank_to_desc={0: desc, 1: desc},
+            mgd_is_mapping_yaml=False,
+            rank_cpu_args=["--cpu-exclude", "1,2"],
+        )
+        assert list(zip(cmd, cmd[1:])).count(("--cpu-exclude", "1,2")) == 2
+
+    @pytest.mark.parametrize(
+        "ttrun_args, phase1_args",
+        [
+            ([], []),
+            (["--rank-cpu-exclude", "1,2"], ["--cpu-exclude", "1,2"]),
+            (["--rank-cpu-binding", "none"], ["--no-cpu-binding"]),
+        ],
+        ids=["auto", "exclude", "opted_out"],
+    )
+    def test_phase1_gets_the_cpu_args_of_the_mode(self, runner, temp_dir, ttrun_args, phase1_args):
+        """Unbound ranks need no cores, so Phase 1 leaves them out and cannot fail over a host it has none for."""
+        mgd = temp_dir / "mgd.textproto"
+        mgd.write_text("mesh")
+        with patch.object(
+            ttrun_module, "find_generate_rank_bindings_executable", return_value=Path("/bin/generate_rank_bindings")
+        ), patch.object(ttrun_module, "print_command") as printed:
+            runner.invoke(main, ["-m", str(mgd), "--hosts", "h", *ttrun_args, "--dry-run", "echo"])
+        phase1_cmd = printed.call_args_list[0].args[0]
+        tail = phase1_cmd[phase1_cmd.index("--mesh-graph-descriptor") + 2 :]
+        assert tail[: len(phase1_args) + 1] == [*phase1_args, "--output-dir"]
+
+    @pytest.mark.parametrize(
+        "bind_to", [["--bind-to", "core"], ["--bind-to=socket"], []], ids=["split", "equals", "no_bind_to"]
+    )
+    def test_phase1_runs_unbound_whatever_phase2_binds(self, temp_dir, bind_to):
+        """Phase 1 sees every core of its host whatever --mpi-args binds Phase 2 to, so its rankfile and cache do not
+        depend on --mpi-args."""
+        mgd = temp_dir / "mgd.textproto"
+        mgd.write_text("mesh")
+        cmd = build_generate_rank_bindings_mpi_cmd(
+            Path("/bin/generate_rank_bindings"), mgd, ["h"], temp_dir, None, ["--allow-run-as-root", *bind_to]
+        )
+        assert [b for a, b in zip(cmd, cmd[1:]) if a == "--bind-to"] == ["none"]
+        assert "--allow-run-as-root" in cmd
+
+    def test_exclude_changes_the_phase1_cache_key(self, temp_dir):
+        mgd = temp_dir / "mgd.textproto"
+        mgd.write_text("mesh")
+        keys = {
+            ttrun_module.compute_phase1_cache_fingerprint_full(mgd, ["h"], None, mgd_is_mapping_yaml=False, **kw)
+            for kw in (
+                {},
+                {"rank_cpu_args": ["--cpu-exclude", "1,2"]},
+                {"rank_cpu_args": ["--cpu-exclude", "1"]},
+                {"rank_cpu_args": ["--no-cpu-binding"]},
+            )
+        }
+        assert len(keys) == 4
+
+    @pytest.mark.parametrize(
+        "text, binding, unbound",
+        [
+            (CORE_LIST_RANKFILE, "auto", False),
+            (INDEX_RANKFILE, "auto", True),
+            (INDEX_RANKFILE, "none", True),
+            (CORE_LIST_RANKFILE, "none", True),
+        ],
+        ids=["mpi_binds", "fell_back", "opted_out_indexes", "opted_out"],
+    )
+    def test_phase2_rerun_command_keeps_the_binding(self, rankfile, text, binding, unbound):
+        """The logged Phase 2 re-run line binds the ranks the way the run it came from did."""
+        ctx = click.Context(main)
+        ctx.args = ["echo", "hello"]
+        with patch.object(ttrun_module, "get_mpi_launcher", return_value="mpirun"), patch.object(
+            ttrun_module, "logger"
+        ) as fake_logger:
+            ttrun_module._log_new_mode_phase2_rerun_command(
+                ctx,
+                rankfile(text).parent / "rank_bindings.yaml",
+                rankfile(text),
+                None,
+                [],
+                RankfileSyntax.RANKFILE,
+                rank_cpu_binding=binding,
+            )
+        parts = shlex.split(fake_logger.info.call_args.args[0].split(": ", 1)[1])
+        mpi_args = shlex.split(parts[parts.index("--mpi-args") + 1])
+        assert (("--rank-cpu-binding", "none") in zip(parts, parts[1:])) is unbound
+        assert ("--oversubscribe" in mpi_args) is (text == INDEX_RANKFILE)
+
+
 class TestLegacyFlow:
     """Test legacy flow function - minimal smoke tests."""
 
@@ -806,6 +1070,11 @@ class TestDetectRankfileSyntax:
         )
         assert out[0] == "--rankfile"
         assert "rankfile:file=" not in shlex.join(out)
+
+    def test_normalize_unreadable_rankfile_is_a_usage_error(self, temp_dir, expect_error):
+        missing = temp_dir / "missing_rankfile"
+        with expect_error(click.ClickException, "cannot read rankfile"):
+            normalize_rankfile_mpi_args(["--rankfile", str(missing)], RankfileSyntax.RANKFILE, cwd=temp_dir)
 
 
 class TestFindGenerateRankBindingsExecutable:

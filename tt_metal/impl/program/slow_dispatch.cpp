@@ -151,11 +151,9 @@ void SetKernelTextOffsets(
 }
 
 void PrepareProgram(IDevice& device, Program& program) {
-#ifdef TT_METAL_USE_EMULE
-    if (MetalContext::instance(extract_context_id(&device)).get_cluster().get_target_device_type() !=
-        tt::TargetDevice::Emule)
-#endif
-    {
+    // An emulated chip without dispatch firmware compiles the program when it launches it.
+    const auto& cluster = MetalContext::instance(extract_context_id(&device)).get_cluster();
+    if (cluster.get_target_device_type() != tt::TargetDevice::Emule || cluster.runs_dispatch_firmware()) {
         program.impl().compile(&device);
     }
     program.impl().finalize_dataflow_buffer_configs();
@@ -498,9 +496,10 @@ void LaunchProgramAsync(
     WriteRuntimeArgsToDevice(device, program, force_slow_dispatch, kernel_config_buffer);
 
 #ifdef TT_METAL_USE_EMULE
-    if (metal_ctx.get_cluster().get_target_device_type() == tt::TargetDevice::Emule) {
-        // Emulated mode always executes synchronously (slow dispatch only): all kernels complete before this
-        // function returns.
+    // An emulated chip without dispatch firmware launches the program itself; PrepareProgram left its compile to it.
+    if (metal_ctx.get_cluster().get_target_device_type() == tt::TargetDevice::Emule &&
+        !metal_ctx.get_cluster().runs_dispatch_firmware()) {
+        // Slow dispatch on an emulated chip executes synchronously: all kernels complete before this returns.
         emule::execute_program_emulated(&device, program);
         return;
     }
