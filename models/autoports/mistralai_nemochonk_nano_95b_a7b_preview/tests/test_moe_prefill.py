@@ -115,19 +115,24 @@ def main():
                 z_ref = routed_f + G.shared(g)
                 print(f"RES T={T} z (fp32 routing) {stats(zs, z_ref)}", flush=True)
                 print(f"RES T={T} z tokens-with-same-ids {stats(zs[same], z_ref[same])}", flush=True)
-            # shared expert alone: bfp8 weights HiFi2 (default) vs HiFi4 vs bf16 weights (test-only copy)
-            if T == ts[0]:
-                s1b = ttnn.from_torch(G.s1.T.contiguous().reshape(1, 1, ckpt.D, -1), dtype=ttnn.bfloat16,
-                                      layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=3))
-                s2b = ttnn.from_torch(G.s2.T.contiguous().reshape(1, 1, -1, ckpt.D), dtype=ttnn.bfloat16,
-                                      layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2))
+            # shared expert alone: precision / speed variants of the matmul config (bfp8 weights)
             sh_ref = G.shared(g)
-            for name, kw in [("bfp8/hifi4 (default)", {}), ("bfp8/hifi2", {"fidelity": "hifi2"}),
-                             ("bf16/hifi4", {"s1": s1b, "s2": s2b})]:
-                sh = P.shared_expert(w, g_t, **kw)
+            for name, cfg in [("hifi4 fp32acc (default)", None),
+                              ("hifi3 fp32acc", P.compute_cfg("hifi3")),
+                              ("hifi4 fp32acc l1acc", P.compute_cfg("hifi4", packer_l1_acc=True)),
+                              ("hifi4 bf16acc l1acc", P.compute_cfg("hifi4", fp32_acc=False, packer_l1_acc=True))]:
+                sh = P.shared_expert(w, g_t, cfg=cfg)
                 shs = sum(ttnn.to_torch(t).float().reshape(T, -1) for t in ttnn.get_device_tensors(sh))
                 ttnn.deallocate(sh)
-                print(f"RES T={T} shared expert {name}: {stats(shs, sh_ref)}", flush=True)
+                ms = float("nan")
+                if a.time:
+                    ttnn.synchronize_device(mesh)
+                    s0 = time.perf_counter()
+                    for _ in range(3):
+                        ttnn.deallocate(P.shared_expert(w, g_t, cfg=cfg))
+                    ttnn.synchronize_device(mesh)
+                    ms = (time.perf_counter() - s0) / 3 * 1e3
+                print(f"RES T={T} shared expert {name}: {stats(shs, sh_ref)}; {ms:.3f} ms", flush=True)
             ttnn.deallocate(dbg["routed"])
             ttnn.deallocate(dbg["rn"])
             ttnn.deallocate(z)

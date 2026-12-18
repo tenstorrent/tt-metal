@@ -5,11 +5,13 @@
 // core's contiguous token range by expert for the expert op (no host plan, no global sort):
 //   bucket counts page rc (G groups x 16 uint32; group g = experts [b_g, b_g+1), b_g = g*512/G): count of slots of
 //   this range routed to each expert;  bucket list page rc*512+e: (t*16+s, weight bits) pairs, in token order.
-// CT: cb_p, cb_key, cb_out, CAPR (max tokens of a range), G, TensorAccessorArgs(route, counts, lists).
+// CT: cb_p, cb_key, cb_out, CAPR (max tokens of a range), G, TensorAccessorArgs(route, counts, lists), sem_go,
+//     sem_done (the reader takes the second half of each tile row's rows: go = tile row index + 1 when p/key are in,
+//     done = same when its records are in rec).
 // RT: route_addr, counts_addr, lists_addr, tr0, n_tr, rc, r0, r1 (tokens of this range).
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
-#include "router_stage.hpp"
+#include "prefill_router_rows.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_p = get_compile_time_arg_val(0);
@@ -20,7 +22,11 @@ void kernel_main() {
     constexpr auto ra = TensorAccessorArgs<5>();
     constexpr auto ca = TensorAccessorArgs<ra.next_compile_time_args_offset()>();
     constexpr auto la = TensorAccessorArgs<ca.next_compile_time_args_offset()>();
+    constexpr uint32_t sem_go = get_compile_time_arg_val(la.next_compile_time_args_offset());
+    constexpr uint32_t sem_done = get_compile_time_arg_val(la.next_compile_time_args_offset() + 1);
     constexpr uint32_t NT = 16, K = nemo_moe::TOPK, E = 512;
+    auto* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_go));
+    auto* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_done));
     const auto route = TensorAccessor(ra, get_arg_val<uint32_t>(0));
     const auto bcnt = TensorAccessor(ca, get_arg_val<uint32_t>(1));
     const auto blist = TensorAccessor(la, get_arg_val<uint32_t>(2));
@@ -52,20 +58,18 @@ void kernel_main() {
         asm volatile("" ::: "memory");
         const uint32_t* pp = const_cast<const uint32_t*>(p);
         const uint32_t* kk = const_cast<const uint32_t*>(key);
-        for (uint32_t r = 0; r < 32; ++r) {
-            if (tr * 32 + r < r0 || tr * 32 + r >= r1) {
-                continue;
-            }
-            nemo_moe::TopK tk;
-            const uint32_t roff = (r >> 4) * 512 + (r & 15) * 16;  // face row offset (faces 0/1 or 2/3)
-            for (uint32_t j = 0; j < NT; ++j) {
-                const uint32_t base = j * 1024 + roff;
-                tk.scan(kk + base, pp + base, 16, j * 32);
-                tk.scan(kk + base + 256, pp + base + 256, 16, j * 32 + 16);
-            }
+        // this range's rows of the tile row: [a, mid) here, [mid, b) on the reader (NCRISC)
+        const uint32_t a = r0 > tr * 32 ? r0 - tr * 32 : 0;
+        const uint32_t b = r1 < tr * 32 + 32 ? r1 - tr * 32 : 32;
+        const uint32_t mid = nemo_moe::pf_row_mid(a, b);
+        noc_semaphore_set(go, i + 1);
+        for (uint32_t r = a; r < mid; ++r) {
+            nemo_moe::pf_row_topk(kk, pp, r, rec + r * 32);
+        }
+        noc_semaphore_wait(done, i + 1);  // the reader's rows are in rec (invalidates the L1 cache while polling)
+        for (uint32_t r = a; r < b; ++r) {
             const uint32_t t = tr * 32 + r;
             volatile tt_l1_ptr uint32_t* rr = rec + r * 32;
-            nemo_moe::route_weights(tk, rr);
             for (uint32_t k = 0; k < K; ++k) {
                 const uint32_t e = rr[k];
                 const uint32_t n = counts[e];

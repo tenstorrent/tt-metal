@@ -204,3 +204,43 @@ hidden as long as it stays under that.
 
 ### Combine stage
 rn rel err ~1.9e-3 (bf16 level), gain 1.0000-1.0008. Local sum of 32 partials ~770 ticks; chips -> rn ~2750 ticks.
+
+### Prefill (v2), block 3, real weights, random u/g, QB2 1x4
+Accuracy against an fp32 torch MoE (same bf16 inputs; "device routing" = the golden uses the device's ids and
+weights, which isolates the arithmetic; "fp32 routing" includes tokens whose top-10 differs from fp32):
+
+| T | router logits rel | token id sets equal to fp32 | routed rel / gain (device routing) | z rel (fp32 routing) | z rel, same-id tokens |
+|---|---|---|---|---|---|
+| 128 | 3.2e-4 | 128/128 | 5.3e-3 / 0.9993 | 6.8e-3 | 6.8e-3 |
+| 1024 | 3.2e-4 | 1018/1024 | 5.3e-3 / 0.9993 | 1.10e-2 | 6.9e-3 |
+| 8192 | 3.2e-4 | 8144/8192 | 5.3e-3 / 0.9993 | 1.21e-2 | 6.9e-3 |
+
+(The 0.6% of tokens whose 10th/11th expert swap against fp32 are near-ties in the router; the shared expert at
+HiFi4 has gain 1.0016, rel 6.7e-3 with bfp8 weights, 4.9e-3 with bf16 weights.)
+
+Time per MoE layer (host, synced per stage; ms):
+
+| stage | T=128 | T=1024 | T=8192 |
+|---|---|---|---|
+| latent_x (down, split + all-gather) | 0.12 | 0.17 | 0.58 |
+| router_logits (gate, split + all-gather) | 0.11 | 0.16 | 0.53 |
+| router_topk_bucket | 0.54 | 0.65 | 1.78 |
+| experts | 3.11 | 3.86 | 7.26 |
+| slot_sum | 0.16 | 0.27 | 0.87 |
+| all_reduce_latent | 0.08 | 0.15 | 0.49 |
+| norm_up | 0.11 | 0.16 | 0.66 |
+| shared (HiFi4) | 0.21 | 0.51 | 3.29 |
+| add | 0.05 | 0.09 | 0.42 |
+| moe_prefill end to end (unsynced) | 3.71 | 5.06 | 13.93 |
+
+Floors per chip: routed expert weights of the touched experts (379 / 480 / 503 of 512) at 512 GB/s = 1.24 / 1.57 /
+1.64 ms; FPU at T=8192 (HiFi2 experts 258 GFLOP + HiFi4 shared 103 GFLOP) ~1.6 ms. Before the slot-sum kernel the
+ttnn slot sum (to_layout + typecast + sum) cost 12.8 ms at T=8192.
+
+Gate/down split (measured in prefill, T=128/1024/8192): split + all-gather 0.16 / 0.24 / 0.92 ms vs replicated
+0.16 / 0.36 / 1.46 ms, so prefill gains as well; the decode gain (~11.5 us per block expected) is the lead's to
+measure in the fused layer.
+
+Experts reader phase ticks (max over cores, T=8192, ms): list gather 1.1, x gather + weight tiles 1.6, waiting for
+compute room 1.4 (W1) + 0.4 (W2), W1 reads 1.9, W2 reads 1.7; at T=128 the W1 + W2 reads (1.5 + 1.3 ms) dominate:
+each core streams ~2.9 GB/s, ~320 GB/s over 110 cores, and the busiest core had 5 experts against a mean of 3.45.

@@ -340,6 +340,7 @@ def router_program(logits, bias_t, route_t, bcnt, blist, T, cores, G):
     use = cores[:n_rc]
     crs = merged_crs(use)
     CB_L, CB_B, CB_P, CB_K, CB_O = 0, 1, 2, 3, 4
+    SEM_GO, SEM_DONE = 0, 1  # writer -> reader: p/key of tile row i are in; reader -> writer: its rows are done
     out_bytes = 32 * 128 + 512 * 4 + G * 64 + 64 + 512 * capr * 8
     cbs = [_cbd(crs, CB_L, ttnn.float32, 4096, 16, [32, 32]), _cbd(crs, CB_B, ttnn.float32, 4096, 16, [32, 32]),
            _cbd(crs, CB_P, ttnn.float32, 4096, 16, [32, 32]), _cbd(crs, CB_K, ttnn.float32, 4096, 16, [32, 32]),
@@ -349,7 +350,7 @@ def router_program(logits, bias_t, route_t, bcnt, blist, T, cores, G):
         r0, r1 = rc * capr, min(T, (rc + 1) * capr)
         tr0, tr1 = r0 // 32, (r1 + 31) // 32
         n = tr1 - tr0
-        rr[c.x][c.y] = [logits.buffer_address(), bias_t.buffer_address(), tr0, n]
+        rr[c.x][c.y] = [logits.buffer_address(), bias_t.buffer_address(), tr0, n, r0, r1]
         cr[c.x][c.y] = [n]
         wr[c.x][c.y] = [route_t.buffer_address(), bcnt.buffer_address(), blist.buffer_address(), tr0, n, rc, r0, r1]
     u2d = [ttnn.UnpackToDestMode.Default] * 64
@@ -357,16 +358,20 @@ def router_program(logits, bias_t, route_t, bcnt, blist, T, cores, G):
     u2d[CB_B] = ttnn.UnpackToDestMode.UnpackToDestFp32
     kernels = [
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_router_reader.cpp"), core_ranges=crs,
-                              compile_time_args=[CB_L, CB_B] + _tacc(logits) + _tacc(bias_t), runtime_args=rr,
+                              compile_time_args=[CB_L, CB_B] + _tacc(logits) + _tacc(bias_t)
+                              + [CB_P, CB_K, CB_O, SEM_GO, SEM_DONE], runtime_args=rr,
                               config=ttnn.ReaderConfigDescriptor()),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_router_compute.cpp"), core_ranges=crs,
                               compile_time_args=[CB_L, CB_B, CB_P, CB_K], runtime_args=cr,
                               config=_cc_u2d(u2d)),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_router_writer.cpp"), core_ranges=crs,
                               compile_time_args=[CB_P, CB_K, CB_O, capr, G] + _tacc(route_t) + _tacc(bcnt)
-                              + _tacc(blist), runtime_args=wr, config=ttnn.WriterConfigDescriptor()),
+                              + _tacc(blist) + [SEM_GO, SEM_DONE], runtime_args=wr,
+                              config=ttnn.WriterConfigDescriptor()),
     ]
-    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    sems = [ttnn.SemaphoreDescriptor(id=SEM_GO, core_ranges=crs, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=SEM_DONE, core_ranges=crs, initial_value=0)]
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 
 
 def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_addr=0):
@@ -559,10 +564,10 @@ def moe_prefill(w: MoEWeights, g, u, return_debug=False):
     return z
 
 
-def shared_expert(w: MoEWeights, g, fidelity="hifi4", s1=None, s2=None):
+def shared_expert(w: MoEWeights, g, fidelity="hifi4", s1=None, s2=None, cfg=None):
     # HiFi4: HiFi2 truncates the activations and biases the output by -0.65% (gain 0.9935 vs fp32; HiFi4 1.0016),
     # and no norm follows the shared expert
-    hi2 = compute_cfg(fidelity)
+    hi2 = compute_cfg(fidelity) if cfg is None else cfg
     h = ttnn.linear(g, w.s1_t if s1 is None else s1, dtype=ttnn.bfloat16, compute_kernel_config=hi2)
     t = ttnn.tanh(ttnn.multiply(h, 1.0 / 16.0), fast_and_approximate_mode=False)
     ttnn.deallocate(h)
