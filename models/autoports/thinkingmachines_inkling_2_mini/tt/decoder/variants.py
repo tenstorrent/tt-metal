@@ -68,6 +68,8 @@ VARIANTS = (
     "INK_ROW_PULL",
     "INK_ROW_STREAM",
     "INK_ROW_ACK",
+    "INK_ROW_SQUARE",
+    "INK_ROW_PAIRS",
     "INK_ROW_BLOCK",
     "INK_ROW_OWNER",
     "INK_ROW_PREFETCH",

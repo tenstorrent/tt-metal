@@ -1,4 +1,4 @@
-Current item: measure router sensitivity on identical FP32 inputs across the 48 visits | started 2026-12-18 21:13:34 UTC | next: check reference stability on independent model-written tokens | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: balance the two fabric directions for prompt activation exchange | started 2026-12-18 21:15:03 UTC | next: verify three-rank arrival counts and the 128-row overlap schedule | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1746,3 +1746,13 @@ The cumulative accounting script, tools/chunk_report.py, sums observed subinterv
 ### Router sensitivity at the decision boundary
 
 Measure how large an input perturbation would be needed to explain changes in the selected expert set. For each FP32 row differentiate the score difference between the eighth and ninth choices, including the learned offsets in selection. Divide the observed margin by the gradient L2 norm and input RMS. This is the relative scale of independent equal-variance input errors giving a one-standard-deviation logit displacement under a linear approximation. It is a diagnostic of narrow margins. It neither models the distribution of the device errors nor sets an accuracy allowance. Require exact agreement with the saved FP32 sets and each existing disagreement mask. Estimate 0.03 h implementation plus 0.006 CPU h for the two fixtures.
+
+### FP32 margins and independent baseline
+
+At 66108add5a6 (0.016 h through hooks), 34/27,792 short and 32/22,128 long token-visits had a first-order scale below 0.0002. Median scales were 0.09295 and 0.09356. The first six visits had 4/3474 and 6/2766 respectively. At short row 39 visit 2 the difference between the two boundary scores was 0.00000312, corresponding to scale 0.00004656. The earlier changes to all-paired KV and eight-way QKV both changed this expert set, as did the earlier two-term graph. In the 32a3c87bc37 short control, the median scale at a position's first expert-set change was 0.00798. The first change at row 40 came two visits after that at row 39, at scale 0.00347. History can amplify a local selection difference.
+
+Queued 76c122ccd66 with unchanged production flags for a hybrid adapter check through 131072 and the first two SWE samples, including cold and resumed logits. Budget 0.16 device h. The aggregate floor parser took 0.013 h after acquiring the commit lock and passed the seven full and suffix cases plus missing-record controls.
+
+### Symmetric exchange of projection inputs
+
+Each rank currently sends one quarter of the prompt work across one edge and a pair of quarters across the other. Send both local copies concurrently and let each stream forward half of the opposite neighbor's copy. On a 48-stripe port the first 24 stripes count the direct-only path on edge 1, the others count it on edge 0. Thus the direct counter gates safe forwarding while the other counter reaches twice the total. Reuse the existing payload slots. Pair consecutive stripes per NoC read barrier and per six-header flush. For 2048 rows and three projections, per-port traffic on the busiest direction falls from 14.16 MB to 10.62 MB per 1024-row launch. The ideal savings at 50 GB/s are 142 µs per visit plus up to 25% of the issue time on the busier RISC. Enable publication also for a single slot at 128 rows. Estimate 0.055 h implementation plus 0.025 device h per A/B. Check exact changing states, 1152 lane/rank/length assignments and builds for all three affected RISCs.

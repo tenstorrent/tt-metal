@@ -19,7 +19,15 @@ inline void publish(unsigned n) {
     // and all packets for the peer's slot n-1 have been received.
     // Both transport RISCs consume this event without resetting it.
     if (n) {
-        auto* count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(45));
+        // The first 24 columns forward direction 1 over direction 0.
+        // Their counter for direction 1 sees direct packets only. The
+        // second half has the opposite assignment.
+#ifdef INK_ROW_SQUARE
+        const unsigned direct = 1 - (get_arg_val<uint32_t>(1) & 1);
+#else
+        constexpr unsigned direct = 0;
+#endif
+        auto* count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(45 + direct));
         noc_semaphore_wait_min(count, n * 3);
     }
     Semaphore<>(n).up(Noc(), get_arg_val<uint32_t>(43), get_arg_val<uint32_t>(44), 1);
@@ -28,7 +36,13 @@ inline void exchange(const Job& p) {
     publish(p.slots());
     auto* first = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(45));
     auto* second = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(46));
+#ifdef INK_ROW_SQUARE
+    // publish(slots) accounted for every packet on the direct-only
+    // edge. The other edge delivers one direct and one forwarded copy.
+    noc_semaphore_wait_min((p.group & 1) ? second : first, 6 * p.slots());
+#else
     noc_semaphore_wait_min(second, 6 * p.slots());
+#endif
     noc_semaphore_set(first, 0);
     noc_semaphore_set(second, 0);
     Noc().async_atomic_barrier();

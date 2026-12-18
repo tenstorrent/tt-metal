@@ -41,64 +41,95 @@ void kernel_main() {
     }
     // Every burst has one source fabric sender and one destination
     // worker. A flushed final packet covers all prior writes in order.
-    auto packet = [&](unsigned j, unsigned count, unsigned src, unsigned dst, unsigned x, unsigned y) {
+    auto packet =
+        [&](unsigned j, unsigned count, unsigned src, unsigned dst, unsigned x, unsigned y, unsigned first = 0) {
 #ifdef INK_ROW_ACK
-        if (j + 1 < count) {
-            fabric_multicast_noc_unicast_write(
+            if (j + 1 < count) {
+                fabric_multicast_noc_unicast_write(
+                    &line.connection,
+                    headers[first + j],
+                    src,
+                    4096,
+                    tt::tt_fabric::NocUnicastCommandHeader{safe_get_noc_addr(x, y, dst, 0)},
+                    1,
+                    line.range);
+                return;
+            }
+            const unsigned advance = count;
+#else
+            constexpr unsigned advance = 1;
+#endif
+            fabric_multicast_noc_fused_unicast_with_atomic_inc(
                 &line.connection,
-                headers[j],
+                headers[first + j],
                 src,
                 4096,
-                tt::tt_fabric::NocUnicastCommandHeader{safe_get_noc_addr(x, y, dst, 0)},
+                tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                    safe_get_noc_addr(x, y, dst, 0), safe_get_noc_addr(x, y, counter_addr, 0), advance, true},
                 1,
                 line.range);
-            return;
-        }
-        const unsigned advance = count;
-#else
-        constexpr unsigned advance = 1;
-#endif
-        fabric_multicast_noc_fused_unicast_with_atomic_inc(
-            &line.connection,
-            headers[j],
-            src,
-            4096,
-            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
-                safe_get_noc_addr(x, y, dst, 0), safe_get_noc_addr(x, y, counter_addr, 0), advance, true},
-            1,
-            line.range);
-    };
+        };
 #ifdef INK_ROW_STREAM
     // The worker address is identical on each rank. Stage zero sends
     // only this rank's quarter. Stage one sends that same quarter over
     // the second edge and forwards the first edge's previous slot.
     const unsigned slots = chunk / 3;
-    auto send = [&](unsigned owner, unsigned part) {
+#ifdef INK_ROW_PAIRS
+    constexpr unsigned run = 2;
+#else
+    constexpr unsigned run = 1;
+#endif
+    static_assert(3 * run <= burst);
+    auto send = [&](unsigned owner, unsigned part, unsigned begin = 0, unsigned end = 48) {
         const auto offset = (owner * chunk + part * 3) * 4096;
         const auto addr = DataflowBuffer(20).get_read_ptr() + offset;
         auto fetch = [&](unsigned s) {
-            const uint32_t xy = get_arg_val<uint32_t>(4 + s);
-            noc.async_read(
-                UnicastEndpoint{},
-                staging,
-                3 * 4096,
-                {.noc_x = xy & 255, .noc_y = xy >> 8, .addr = addr},
-                {.offset_bytes = (s & 1) * burst * 4096});
-        };
-        fetch(0);
-        for (unsigned s = 0; s < stripes; ++s) {
-            noc.async_read_barrier();
-            if (s + 1 < stripes) {
-                fetch(s + 1);
+            for (unsigned k = 0; k < run; ++k) {
+                const uint32_t xy = get_arg_val<uint32_t>(4 + s + k);
+                noc.async_read(
+                    UnicastEndpoint{},
+                    staging,
+                    3 * 4096,
+                    {.noc_x = xy & 255, .noc_y = xy >> 8, .addr = addr},
+                    {.offset_bytes = ((s / run & 1) * burst + 3 * k) * 4096});
             }
-            const uint32_t xy = get_arg_val<uint32_t>(4 + s);
-            const uint32_t x = xy & 255, y = xy >> 8;
-            for (unsigned j = 0; j < 3; ++j) {
-                packet(j, 3, staging.get_write_ptr() + ((s & 1) * burst + j) * 4096, addr + j * 4096, x, y);
+        };
+        fetch(begin);
+        for (unsigned s = begin; s < end; s += run) {
+            noc.async_read_barrier();
+            if (s + run < end) {
+                fetch(s + run);
+            }
+            for (unsigned k = 0; k < run; ++k) {
+                const uint32_t xy = get_arg_val<uint32_t>(4 + s + k);
+                const uint32_t x = xy & 255, y = xy >> 8;
+                for (unsigned j = 0; j < 3; ++j) {
+                    packet(
+                        j,
+                        3,
+                        staging.get_write_ptr() + ((s / run & 1) * burst + 3 * k + j) * 4096,
+                        addr + j * 4096,
+                        x,
+                        y,
+                        3 * k);
+                }
             }
             noc.async_writes_flushed();
         }
     };
+#ifdef INK_ROW_SQUARE
+    // Send the rank-local block in both directions. Each transport
+    // forwards only half of the opposite neighbor's previous block.
+    for (unsigned n = 0; n <= slots; ++n) {
+        Semaphore<>(n).wait(stripes);
+        if (n) {
+            send(rank ^ (stage ? 1 : 3), n - 1, stage * 24, stage * 24 + 24);
+        }
+        if (n < slots) {
+            send(rank, n);
+        }
+    }
+#else
     for (unsigned n = 0; n < slots + stage; ++n) {
         Semaphore<>(n).wait(stripes);
         if (n < slots) {
@@ -108,6 +139,7 @@ void kernel_main() {
             send(rank ^ 1, n - 1);
         }
     }
+#endif
 #else
     for (uint32_t s = 0; s < stripes; ++s) {
         const uint32_t xy = get_arg_val<uint32_t>(4 + s);
