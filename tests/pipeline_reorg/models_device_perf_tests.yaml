@@ -7,9 +7,13 @@
     out=$PWD/generated/test_reports/gdn_prep_isolation
     # The op on its own, on one card: minutes instead of hours, real host inputs, and a hang cannot
     # poison anything else. base first, then the null arm.
-    for arm in base null; do
+    # Round 4, and the last attempt on this kernel. The full null hangs the device outright
+    # ("unrecoverable", run 50183318344), so try the math-only null: unpack and pack still move their
+    # tiles and every counter and hand-off stays intact, and only the FPU and SFPU work goes. If this
+    # also hangs, the kernel gets a bound rather than a measurement and the project moves on.
+    for arm in base math; do
       unset TT_LLK_NULL TT_LLK_NULL_MATH GDN_SKIP_CLOSE
-      if [ $arm = null ]; then export TT_LLK_NULL=chunk_gdn_prep GDN_SKIP_CLOSE=1; fi
+      if [ $arm = math ]; then export TT_LLK_NULL_MATH=chunk_gdn_prep GDN_SKIP_CLOSE=1; fi
       mkdir -p $out/$arm; tt-smi -r > /dev/null 2>&1 || true; sleep 5
       # Name the profiler directory. Without it the logs go to $TT_METAL_HOME/generated/profiler,
       # which in CI is inside the venv, not the checkout (profiler_paths.hpp:20-34). Run 50180098999
@@ -17,7 +21,7 @@
       export TT_METAL_PROFILER_DIR=$out/$arm/prof
       # No tracy: the device profiler CSV is all we need, and the raw span per run-host-ID reproduces
       # DEVICE KERNEL DURATION exactly (checked on the base arm of run 50176453450: 60 calls, 0.00 % error).
-      TT_METAL_DEVICE_PROFILER=1 TT_METAL_CACHE=/tmp/cache_iso3_$arm timeout -k 30 600 python gdn_prep_isolation.py > $out/$arm/run.log 2>&1 || echo "ARM $arm DID NOT FINISH" >> $out/$arm/run.log
+      TT_METAL_DEVICE_PROFILER=1 TT_METAL_CACHE=/tmp/cache_iso4_$arm timeout -k 30 600 python gdn_prep_isolation.py > $out/$arm/run.log 2>&1 || echo "ARM $arm DID NOT FINISH" >> $out/$arm/run.log
       find $out/$arm/prof -name "profile_log_device.csv" -exec cp {} $out/$arm/ \; 2>/dev/null || true
       rm -rf $out/$arm/prof
       echo "=== arm $arm: nulled $(grep -c TT_LLK_NULL $out/$arm/run.log || true), device rows $(wc -l < $out/$arm/profile_log_device.csv 2>/dev/null || echo 0)"
@@ -28,7 +32,7 @@
     dis=$out/elf; mkdir -p $dis
     for k in chunk_gdn_prep; do
       i=0
-      for e in $(find /tmp/cache_iso3_base -path "*/$k/*" -name "*trisc1*.elf" 2>/dev/null | head -2); do
+      for e in $(find /tmp/cache_iso4_base -path "*/$k/*" -name "*trisc1*.elf" 2>/dev/null | head -2); do
         i=$((i+1)); $OBJ -d "$e" > "$dis/${k}_$i.dis" 2>/dev/null || true
       done
       echo "elf $k: $i listing"
