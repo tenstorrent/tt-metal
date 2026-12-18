@@ -227,72 +227,15 @@ inline void _llk_unpack_unary_operand_transpose_mop_config_(const std::uint32_t 
 }
 
 /// Faces after the last DEST_TO_SRCB reuse-Dest unpack init on this Neo that still run with the retag: 2 for ELWADD on a 16-bit Dest, enough to reach both SrcB
-/// banks, and 0 for every other DEST_TO_SRCB init. Execute runs the retag MOP for a whole call and takes that call's faces off the count, so the first tile
-/// after the init (4 faces of a 32x32 tile) is retagged. DEST_TO_SRCA inits neither write nor read it. Init writes it and execute counts it down, so it is per
-/// Neo like @ref eltwise_binary_reuse_move_free (thread_local in the metal build, zero-initialised kernel thread bss).
+/// banks, and 0 for every other DEST_TO_SRCB init. Execute runs the MOP for a whole call and takes that call's faces off the count, so the first tile
+/// after the init (4 faces of a 32x32 tile) is retagged, and the call that uses up the count reloads the replay buffer without the retag. DEST_TO_SRCA inits
+/// neither write nor read it. Init writes it and execute counts it down, so it is per Neo like @ref eltwise_binary_reuse_move_free (thread_local in the metal
+/// build, zero-initialised kernel thread bss).
 #ifdef ENV_LLK_INFRA
 static std::uint32_t reuse_srcb_retag_faces_left = 0;
 #else
 inline thread_local std::uint32_t reuse_srcb_retag_faces_left = 0;
 #endif
-
-/**
- * @brief Programs the MOP of the reuse-Dest unpack, one per-face source register op and one face unpack per inner iteration.
- * @details Uses UNPACR_FACE_INC with a per-face source register op (face_nop_op) before it: the dummy dvalid NOP, the zero-clear NOP, or for ELWADD with
- * DEST_TO_SRCB the replay of the retag and the clear NOP. MOP: outer = num_tiles, inner = num_faces. END_OP of a full tile increments the CB tile counter.
- * @tparam CB_UNP: The unpacker that reads from the Circular Buffer
- * @tparam BANK1: Program MOP bank 1 instead of bank 0
- */
-template <std::uint32_t CB_UNP, bool BANK1>
-inline void _llk_unpack_unary_operand_reuse_dest_program_mop_(
-    const std::uint32_t buf_desc_id, const std::uint32_t num_tiles, const TensorShape& tensor_shape, const std::uint32_t face_nop_op)
-{
-    // Unpack one face from CB with auto-increment of src face index.
-    // Dst_Face_Idx_Inc=0: always write to face 0 position (FPU reads from 0 after CLR_AB).
-    // Src_Face_Idx_Inc=1: advance through L1 tile faces 0→1→2→3 (wraps back to 0).
-    if (tensor_shape.total_num_faces() == NUM_FACES) // Using regular tile dimensions
-    {
-        const std::uint32_t face_inc_op = (CB_UNP == p_unpacr::UNP_A) ? TT_OP_UNPACR0_FACE_INC(
-                                                                            0 /*Dst_Face_Idx_Inc*/,
-                                                                            1 /*Src_Face_Idx_Inc*/,
-                                                                            0 /*Dst_Tile_Offset_Idx_Inc*/,
-                                                                            0 /*Src_Tile_Offset_Idx_Inc*/,
-                                                                            buf_desc_id,
-                                                                            1 /*SetDatValid*/)
-                                                                      : TT_OP_UNPACR1_FACE_INC(
-                                                                            0 /*Dst_Face_Idx_Inc*/,
-                                                                            1 /*Src_Face_Idx_Inc*/,
-                                                                            0 /*Dst_Tile_Offset_Idx_Inc*/,
-                                                                            0 /*Src_Tile_Offset_Idx_Inc*/,
-                                                                            buf_desc_id,
-                                                                            1 /*SetDatValid*/);
-        ckernel_template temp(num_tiles, tensor_shape.total_num_faces(), face_nop_op, face_inc_op);
-        temp.set_end_op(TT_OP_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, CB_UNP, 1 /*Value*/));
-        if constexpr (BANK1)
-        {
-            temp.program_bank1_sw_cntl(instrn_buffer);
-        }
-        else
-        {
-            temp.program_bank0_sw_cntl(instrn_buffer);
-        }
-    }
-    else // Using tiny-tiles
-    {
-        const std::uint32_t face_inc_op = (CB_UNP == p_unpacr::UNP_A)
-                                              ? TT_OP_UNPACR0_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/)
-                                              : TT_OP_UNPACR1_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/);
-        ckernel_template temp(num_tiles, tensor_shape.total_num_faces(), face_nop_op, face_inc_op);
-        if constexpr (BANK1)
-        {
-            temp.program_bank1_sw_cntl(instrn_buffer);
-        }
-        else
-        {
-            temp.program_bank0_sw_cntl(instrn_buffer);
-        }
-    }
-}
 
 /**
  * @brief MOP configuration for unpack when reuse_dest is active for eltwise binary operations.
@@ -304,10 +247,10 @@ inline void _llk_unpack_unary_operand_reuse_dest_program_mop_(
  * any DEST_TO_SRCB op. ELWADD accumulates SrcA into Dest on that zero SrcB with no move (addition commutes). ELWSUB and ELWMUL keep the dummy dvalid NOP and
  * their move.
  * A one row unpack on Unpacker1 (@ref retag_insn_for_cleared_srcb) comes before the clear of every face of the first tile after the init, which reaches both
- * SrcB banks, so a SrcB last written packed reads as zero once cleared. The init programs two MOPs for this: bank 1 runs the retag and the clear on every face
- * and execute uses it for the whole first call after the init (a 1-face tile uses the first two calls), bank 0 has the clear alone and runs for every other
- * call. For DEST_TO_SRCB with a 32-bit Dest: SrcB is filled by MOVD2B (gets dummy dvalid NOP), SrcA is unpacked from CB. MOP inner loop iterates over
- * NUM_FACES, END_OP advances the tile counter.
+ * SrcB banks, so a SrcB last written packed reads as zero once cleared. The per-face op of the MOP is a replay of two instructions, the retag and the clear
+ * NOP. Execute reloads the replay buffer with a no-op and the clear NOP after the first call (a 1-face tile uses the first two calls), so every other tile runs
+ * the clear alone. For DEST_TO_SRCB with a 32-bit Dest: SrcB is filled by MOVD2B (gets dummy dvalid NOP), SrcA is unpacked from CB. MOP inner loop iterates
+ * over NUM_FACES, END_OP advances the tile counter.
  * @tparam UNP_SEL: The original unpack selector (not used directly for reuse_dest dispatch)
  * @tparam reuse_dest: Which source register is reused from dest (DEST_TO_SRCA or DEST_TO_SRCB)
  * @tparam EN_32BIT_DEST: Dest is in 32-bit mode. The reused source register then keeps the dummy dvalid NOP, because the math thread moves Dest into it with
@@ -356,10 +299,10 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
             ? nop_insn_for_unused_unpacker_engine<CB_UNP>()
             : TT_OP_UNPACR_NOP(DUMMY_UNP, 0 /*Set_Dvalid*/, 0 /*Stall_Cntrl*/, 0 /*Bank_Clr_Ctrl*/, 0 /*Src_ClrVal_Ctrl*/, p_unpacr::UNP_SET_DVALID);
 
-    // The steady MOP (bank 0) has the dummy dvalid NOP or the zero-clear NOP as its per-face source register op. For ELWADD with DEST_TO_SRCB the MOP of bank 1
-    // has a replay of the retag and the clear NOP instead, and execute runs it for the first call after the init (the first tile, or the first two calls for
-    // 1-face tiles).
-    std::uint32_t retag_face_nop_op = nop_op;
+    // The per-face source register op: the dummy dvalid NOP, or the zero-clear NOP. For ELWADD with DEST_TO_SRCB it is a replay of two instructions, the retag
+    // and the clear NOP. Execute reloads the replay buffer with a no-op and the clear NOP after the first tile, so the other tiles run without the retag (see
+    // _llk_unpack_unary_operand_).
+    std::uint32_t face_nop_op = nop_op;
     if constexpr (CLEARS_SRCB)
     {
         const std::uint32_t retag_srcb = retag_insn_for_cleared_srcb(buf_desc_id);
@@ -369,18 +312,51 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
                 TT_INSN(retag_srcb);
                 TT_INSN(nop_op);
             });
-        retag_face_nop_op = TT_OP_REPLAY(0 /*start_idx*/, 2 /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+        face_nop_op = TT_OP_REPLAY(0 /*start_idx*/, 2 /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
     }
     if constexpr (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB)
     {
         reuse_srcb_retag_faces_left = CLEARS_SRCB ? 2 : 0;
     }
 
-    if constexpr (CLEARS_SRCB)
+    // Unpack one face from CB with auto-increment of src face index.
+    // Dst_Face_Idx_Inc=0: always write to face 0 position (FPU reads from 0 after CLR_AB).
+    // Src_Face_Idx_Inc=1: advance through L1 tile faces 0→1→2→3 (wraps back to 0).
+    if (tensor_shape.total_num_faces() == NUM_FACES) // Using regular tile dimensions
     {
-        _llk_unpack_unary_operand_reuse_dest_program_mop_<CB_UNP, true /*BANK1*/>(buf_desc_id, num_tiles, tensor_shape, retag_face_nop_op);
+        const std::uint32_t face_inc_op = (CB_UNP == p_unpacr::UNP_A) ? TT_OP_UNPACR0_FACE_INC(
+                                                                            0 /*Dst_Face_Idx_Inc*/,
+                                                                            1 /*Src_Face_Idx_Inc*/,
+                                                                            0 /*Dst_Tile_Offset_Idx_Inc*/,
+                                                                            0 /*Src_Tile_Offset_Idx_Inc*/,
+                                                                            buf_desc_id,
+                                                                            1 /*SetDatValid*/)
+                                                                      : TT_OP_UNPACR1_FACE_INC(
+                                                                            0 /*Dst_Face_Idx_Inc*/,
+                                                                            1 /*Src_Face_Idx_Inc*/,
+                                                                            0 /*Dst_Tile_Offset_Idx_Inc*/,
+                                                                            0 /*Src_Tile_Offset_Idx_Inc*/,
+                                                                            buf_desc_id,
+                                                                            1 /*SetDatValid*/);
+        // MOP: outer=num_tiles, inner=num_faces
+        // Each inner iteration: face_nop_op (the dummy dvalid NOP, the zero-clear NOP, or for ELWADD with DEST_TO_SRCB the retag and the clear NOP) + FACE_INC
+        // (unpack face + inc src face)
+        // END_OP: increment CB tile counter after all faces of a tile are processed
+        ckernel_template temp(num_tiles, tensor_shape.total_num_faces(), face_nop_op, face_inc_op);
+        temp.set_end_op(TT_OP_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, CB_UNP, 1 /*Value*/));
+        temp.program_bank0_sw_cntl(instrn_buffer);
     }
-    _llk_unpack_unary_operand_reuse_dest_program_mop_<CB_UNP, false /*BANK1*/>(buf_desc_id, num_tiles, tensor_shape, nop_op);
+    else // Using tiny-tiles
+    {
+        const std::uint32_t face_inc_op = (CB_UNP == p_unpacr::UNP_A)
+                                              ? TT_OP_UNPACR0_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/)
+                                              : TT_OP_UNPACR1_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/);
+        // MOP: outer=num_tiles, inner=num_faces
+        // Each inner iteration: face_nop_op (the dummy dvalid NOP, the zero-clear NOP, or for ELWADD with DEST_TO_SRCB the retag and the clear NOP) + FACE_INC
+        // (unpack face + inc src face)
+        ckernel_template temp(num_tiles, tensor_shape.total_num_faces(), face_nop_op, face_inc_op);
+        temp.program_bank0_sw_cntl(instrn_buffer);
+    }
 }
 
 /**
@@ -500,13 +476,23 @@ inline void _llk_unpack_unary_operand_(const std::uint32_t l1_tile_idx, const Te
 
     if constexpr (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB)
     {
-        // The first call after an ELWADD init, the whole first tile (the first two calls for 1-face tiles), runs the MOP with the retag (see
-        // _llk_unpack_unary_operand_reuse_dest_mop_config_); every other call runs bank 0.
+        // The first call after an ELWADD init, the whole first tile (the first two calls for 1-face tiles), runs the MOP with the retag in its replay buffer
+        // (see _llk_unpack_unary_operand_reuse_dest_mop_config_). The call that uses up the count then reloads the replay buffer, in instruction order after
+        // that MOP, with a no-op in the place of the retag, so every other call runs the clear alone.
         if (reuse_srcb_retag_faces_left != 0)
         {
             const std::uint32_t faces   = tensor_shape.total_num_faces();
             reuse_srcb_retag_faces_left = reuse_srcb_retag_faces_left > faces ? reuse_srcb_retag_faces_left - faces : 0;
-            ckernel::ckernel_template::run_bank1_sw_cntl(instrn_buffer);
+            ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+            if (reuse_srcb_retag_faces_left == 0)
+            {
+                load_replay_buf<0, 2>(
+                    []
+                    {
+                        TTI_NOP;
+                        TT_INSN(nop_insn_for_unused_unpacker_engine<p_unpacr::UNP_A>());
+                    });
+            }
             return;
         }
     }
