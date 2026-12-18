@@ -368,7 +368,7 @@ def test_unary_cycles(device):
             md = None if new_cpp else mirror_defines(op, u)
             d = list(md.items()) if md is not None else [tuple(x) for x in op.automatmul_act_defines(amm._unary_key(u))]
             if name.startswith("RDIV") and not any(k == "SFPU_OP_RDIV_INCLUDE" for k, _ in d):
-                d.append(("SFPU_OP_RDIV_INCLUDE", "1"))  # (NAT13: as amm_unary.cpp; job 293302's tree predates it)
+                d += [("SFPU_OP_RDIV_INCLUDE", "1"), ("SFPU_OP_BINOP_WITH_SCALAR_INCLUDE", "1")]  # (NAT13: as amm_unary.cpp)
         except Exception as e:  # noqa: BLE001 (no SFPU form in tt-metal: get_defines throws; tt's unary_chain too)
             print(f"UNARY_SKIP {name}: {str(e).splitlines()[0][:120]}")
             continue
