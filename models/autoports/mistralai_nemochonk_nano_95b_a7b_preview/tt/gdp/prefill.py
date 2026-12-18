@@ -39,7 +39,7 @@ class GdpPrefillWeights:
         from ..common import cached
 
         self.mesh = mesh
-        TP = gd.TP
+        TP = gd.nchips(mesh)
         hw = {"w": host}
 
         def W():
@@ -49,7 +49,8 @@ class GdpPrefillWeights:
 
         sh = ttnn.ShardTensorToMesh(mesh, dim=0)
         tag = {ttnn.bfloat16: "bf16", ttnn.bfloat8_b: "bfp8"}[wdtype]
-        name = lambda n: f"gdp/b{block.idx}/{n}"  # noqa: E731
+        sub = "" if TP == gd.TP else f"/c{TP}"
+        name = lambda n: f"gdp/b{block.idx}{sub}/{n}"  # noqa: E731
         # fused input projection, j-major columns: [3072, 4640] per chip
         self.wp = cached(mesh, name(f"wp_{tag}"), lambda: torch.cat([gd.projection_weight(W(), c) for c in range(TP)]),
                          sh, wdtype)

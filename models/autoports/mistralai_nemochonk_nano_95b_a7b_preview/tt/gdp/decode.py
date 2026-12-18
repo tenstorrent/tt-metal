@@ -196,14 +196,19 @@ def _accessor(t):
     return list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 
 
+def nchips(mesh):
+    """Chips of the mesh = head groups present (4 on the QB2 1x4 mesh; 2 on a 1x2 test lane: heads 0..11)."""
+    return mesh.get_num_devices()
+
+
 class GdpState:
     """One layer's per-sequence state on the mesh, shared by decode and prefill (both update it in place):
     conv [slots, 3, 4224] bf16 ROW_MAJOR, rec [slots, 6, 128, 64] fp32 TILE (S^T per head)."""
 
     def __init__(self, mesh, slots):
         self.mesh, self.slots = mesh, slots
-        self.conv = _shard0(mesh, [torch.zeros(slots, 3, QKV_W)] * TP, BF16, layout=ttnn.ROW_MAJOR_LAYOUT)
-        self.rec = _shard0(mesh, [torch.zeros(slots, H_LOCAL, K, V)] * TP, FP32)
+        self.conv = _shard0(mesh, [torch.zeros(slots, 3, QKV_W)] * nchips(mesh), BF16, layout=ttnn.ROW_MAJOR_LAYOUT)
+        self.rec = _shard0(mesh, [torch.zeros(slots, H_LOCAL, K, V)] * nchips(mesh), FP32)
 
 
 class GdpDecode:
@@ -212,11 +217,11 @@ class GdpDecode:
     def __init__(self, mesh, w: GdpWeights, slots: int | None = None, state: GdpState | None = None):
         state = state or GdpState(mesh, slots)
         self.mesh, self.slots, self.st = mesh, state.slots, state
-        hb, hf = zip(*(head_consts(w, c) for c in range(TP)))
+        hb, hf = zip(*(head_consts(w, c) for c in range(nchips(self.mesh))))
         self.hcb = _shard0(mesh, list(hb), BF16)
         self.hcf = _shard0(mesh, list(hf), FP32)
-        self.ccb = _shard0(mesh, [const_tiles_bf16()] * TP, BF16)
-        self.ccf = _shard0(mesh, [const_tiles_fp32()] * TP, FP32)
+        self.ccb = _shard0(mesh, [const_tiles_bf16()] * nchips(mesh), BF16)
+        self.ccf = _shard0(mesh, [const_tiles_fp32()] * nchips(mesh), FP32)
         self.out = ttnn.from_torch(
             torch.zeros(1, 1, 32, H_LOCAL * V), dtype=BF16, layout=ttnn.TILE_LAYOUT, device=mesh,
             memory_config=ttnn.L1_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
@@ -228,24 +233,24 @@ class GdpDecode:
         """S [24, 64, 128] fp32, conv_hist [3, 16896] (raw qkv rows, oldest first) of one sequence -> slot."""
         st = ttnn.to_torch(self.st.rec, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
         cv = ttnn.to_torch(self.st.conv, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
-        st = st.view(TP, self.slots, H_LOCAL, K, V)
-        cv = cv.view(TP, self.slots, 3, QKV_W)
-        for c in range(TP):
+        st = st.view(nchips(self.mesh), self.slots, H_LOCAL, K, V)
+        cv = cv.view(nchips(self.mesh), self.slots, 3, QKV_W)
+        for c in range(nchips(self.mesh)):
             for h in range(H_LOCAL):
                 H = c * H_LOCAL + h
                 st[c, slot, h] = S[H].T
                 cv[c, slot, :, proj_cols_of_head(h)] = conv_hist[:, local_channels(H)]
-        self.st.rec = _shard0(self.mesh, [st[c] for c in range(TP)], FP32)
-        self.st.conv = _shard0(self.mesh, [cv[c] for c in range(TP)], BF16, layout=ttnn.ROW_MAJOR_LAYOUT)
+        self.st.rec = _shard0(self.mesh, [st[c] for c in range(nchips(self.mesh))], FP32)
+        self.st.conv = _shard0(self.mesh, [cv[c] for c in range(nchips(self.mesh))], BF16, layout=ttnn.ROW_MAJOR_LAYOUT)
 
     def get_state(self, slot):
         st = ttnn.to_torch(self.st.rec, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
         cv = ttnn.to_torch(self.st.conv, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
-        st = st.view(TP, self.slots, H_LOCAL, K, V)
-        cv = cv.view(TP, self.slots, 3, QKV_W)
+        st = st.view(nchips(self.mesh), self.slots, H_LOCAL, K, V)
+        cv = cv.view(nchips(self.mesh), self.slots, 3, QKV_W)
         S = torch.zeros(H_ALL, V, K)
         conv = torch.zeros(3, 16896)
-        for c in range(TP):
+        for c in range(nchips(self.mesh)):
             for h in range(H_LOCAL):
                 H = c * H_LOCAL + h
                 S[H] = st[c, slot, h].T

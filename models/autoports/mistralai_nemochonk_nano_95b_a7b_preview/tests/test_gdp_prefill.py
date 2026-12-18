@@ -53,8 +53,20 @@ def main():
     R = ref.Reference(threads=12)
     st = R.new_state()
     w = gd.GdpWeights(block)
+    shape = tuple(int(v) for v in os.environ.get("NEMOCHONK_MESH", "1x4").split("x"))
+    NC = shape[0] * shape[1]  # chips under test (4 on the QB2, 2 on a card lane: heads 0..6*NC-1)
+    NH = NC * gd.H_LOCAL
+    chans = torch.cat([gd.local_channels(Hh) for Hh in range(NH)])
 
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4))
+    def ref_gdp(hrows, st_):
+        """Reference y restricted to the heads under test (= the sum of the NC chips' partials)."""
+        cap = {}
+        R.gdp(a.block, hrows, st_, lambda n, t: cap.__setitem__(n, t))
+        pm = cap["gdp_normed_out"].clone()
+        pm[:, NH * 64 :] = 0
+        return R.lin(pm, R.block_weights(a.block)["wo"], "gdp")
+
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(*shape))
     try:
         pw = gp.GdpPrefillWeights(mesh, block, host=w)
         state = gd.GdpState(mesh, slots=4)
@@ -69,45 +81,45 @@ def main():
             ht = ttnn.from_torch(hp, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                                  mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
             y = gp.gdp_prefill(pw, ht, state, slot, start, n_valid=T if n_valid is None else n_valid)
-            yd = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).float()  # [4,1,Tp,3072]
+            yd = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).float()  # [NC,1,Tp,3072]
             return yd.sum(0)[0, :T]
 
         def check_state(tag):
             Sd, Cd = dec.get_state(slot)
-            S_err = max(rel(Sd[h], st.gdp_S[a.block][h]) for h in range(24))
-            C_err = rel(Cd, st.gdp_conv[a.block])
+            S_err = max(rel(Sd[h], st.gdp_S[a.block][h]) for h in range(NH))
+            C_err = rel(Cd[:, chans], st.gdp_conv[a.block][:, chans])
             print(f"[gdp-prefill] {tag}: state relerr max/head {S_err:.3e}; conv state relerr {C_err:.3e}", flush=True)
             return S_err
 
         # 1. from zero
-        y_ref = R.gdp(a.block, H[:T1], st, None)
+        y_ref = ref_gdp(H[:T1], st)
         y_dev = run_prefill(H[:T1], 0)
         print(f"[gdp-prefill] RESULT case1 T={T1}: y relerr {rel(y_dev, y_ref):.3e}", flush=True)
         check_state("case1")
         # 2. continuation
-        y_ref = R.gdp(a.block, H[T1 : T1 + T2], st, None)
+        y_ref = ref_gdp(H[T1 : T1 + T2], st)
         y_dev = run_prefill(H[T1 : T1 + T2], T1)
         print(f"[gdp-prefill] RESULT case2 continuation T={T2} from {T1}: y relerr {rel(y_dev, y_ref):.3e}", flush=True)
         check_state("case2")
         # 4. decode continuing from the prefilled state
         stab = gd.slot_table(mesh, [slot])
-        Wd = [gd.projection_weight(w, c).bfloat16().double() for c in range(gd.TP)]
+        Wd = [gd.projection_weight(w, c).bfloat16().double() for c in range(NC)]
         S_ref = st.gdp_S[a.block].double().clone()
         C_ref = st.gdp_conv[a.block].bfloat16().double().clone()
-        Sh = [S_ref[h] for h in range(24)]
-        Ch = [C_ref[:, gd.local_channels(h)] for h in range(24)]
+        Sh = [S_ref[h] for h in range(NH)]
+        Ch = [C_ref[:, gd.local_channels(h)] for h in range(NH)]
         errs = []
         for t in range(ND):
             hrow = H[T1 + T2 + t].double()
-            host = torch.zeros(gd.TP, 1, 32, gd.PROJ_W)
-            proj = [(hrow @ Wd[c]).bfloat16().float() for c in range(gd.TP)]
-            for c in range(gd.TP):
+            host = torch.zeros(NC, 1, 32, gd.PROJ_W)
+            proj = [(hrow @ Wd[c]).bfloat16().float() for c in range(NC)]
+            for c in range(NC):
                 host[c, 0, 0] = proj[c]
             pt = ttnn.to_device(ttnn.from_torch(host, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                                 mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0)), mesh)
             out = dec(pt, stab, 1)
             pd = ttnn.to_torch(out, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).float()
-            for c in range(gd.TP):
+            for c in range(NC):
                 for h in range(gd.H_LOCAL):
                     Hh = c * gd.H_LOCAL + h
                     p, Ch[Hh], Sh[Hh], _ = gd.reference_step(proj[c], Ch[Hh], Sh[Hh], w, c, h)
@@ -122,8 +134,8 @@ def main():
         R.gdp(a.block, H[:Tv], st3, None)
         run_prefill(H[:T1], 0, n_valid=Tv)
         Sd, Cd = dec.get_state(slot)
-        S_err = max(rel(Sd[h], st3.gdp_S[a.block][h]) for h in range(24))
-        C_err = rel(Cd, st3.gdp_conv[a.block])
+        S_err = max(rel(Sd[h], st3.gdp_S[a.block][h]) for h in range(NH))
+        C_err = rel(Cd[:, chans], st3.gdp_conv[a.block][:, chans])
         print(f"[gdp-prefill] RESULT case3 padded ({Tv} of {T1}): state relerr {S_err:.3e}, conv relerr {C_err:.3e}")
 
         for L in [int(x) for x in a.time.split(",") if x]:

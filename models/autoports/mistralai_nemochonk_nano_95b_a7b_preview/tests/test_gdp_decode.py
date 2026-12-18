@@ -56,7 +56,9 @@ def main():
     assert block.mixer == "gdp"
     t0 = time.time()
     w = gd.GdpWeights(block)
-    Wd = [gd.projection_weight(w, c).bfloat16().double() for c in range(gd.TP)]  # [3072, 4640]
+    shape = tuple(int(v) for v in os.environ.get("NEMOCHONK_MESH", "1x4").split("x"))
+    NC = shape[0] * shape[1]  # chips (= head groups) under test: 4 on the QB2, 2 on a card lane (heads 0..11)
+    Wd = [gd.projection_weight(w, c).bfloat16().double() for c in range(NC)]  # [3072, 4640]
     if a.hfile:
         hs = torch.load(a.hfile).float().bfloat16().float()
         H_in = [hs[(u * 37) % max(1, hs.shape[0] - T) :][:T] for u in range(B)]
@@ -64,10 +66,10 @@ def main():
         ids = text_ids(T + 37 * B + 8)
         H_in = [block0_inputs(block, ids[u * 37 : u * 37 + T]) for u in range(B)]
     # projections per user: [T, 4, 4640] bf16 values
-    proj = [torch.stack([(H_in[u].double() @ Wd[c]).bfloat16().float() for c in range(gd.TP)], 1) for u in range(B)]
+    proj = [torch.stack([(H_in[u].double() @ Wd[c]).bfloat16().float() for c in range(NC)], 1) for u in range(B)]
     print(f"[gdp] host prep {time.time() - t0:.1f}s", flush=True)
 
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4))
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(*shape))
     try:
         slots = 2 * B + 1
         slot_of = [(3 * u + 1) % slots for u in range(B)]
@@ -79,7 +81,7 @@ def main():
         p_err, o_scale = [], []
         s_err = {}
         for t in range(T):
-            host = torch.zeros(gd.TP, 1, 32, gd.PROJ_W)
+            host = torch.zeros(NC, 1, 32, gd.PROJ_W)
             for u in range(B):
                 host[:, 0, u] = proj[u][t]
             pt = ttnn.from_torch(host, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
@@ -90,7 +92,7 @@ def main():
             ttnn.deallocate(pt)
             errs = []
             for u in range(B):
-                for c in range(gd.TP):
+                for c in range(NC):
                     for h in range(gd.H_LOCAL):
                         H = c * gd.H_LOCAL + h
                         p, C_ref[u][H], S_ref[u][H], o = gd.reference_step(
@@ -102,10 +104,11 @@ def main():
                 se = []
                 for u in range(B):
                     Sd, Cd = dev.get_state(slot_of[u])
-                    se.append(((Sd.double() - S_ref[u]).flatten(1).norm(dim=1)
-                               / S_ref[u].flatten(1).norm(dim=1).clamp_min(1e-30)))
+                    nh = NC * gd.H_LOCAL
+                    se.append(((Sd[:nh].double() - S_ref[u][:nh]).flatten(1).norm(dim=1)
+                               / S_ref[u][:nh].flatten(1).norm(dim=1).clamp_min(1e-30)))
                     cref = torch.zeros(3, 16896, dtype=torch.float64)
-                    for H in range(24):
+                    for H in range(nh):
                         cref[:, gd.local_channels(H)] = C_ref[u][H]
                     assert torch.equal(Cd.double(), cref.bfloat16().double()), "conv state mismatch"
                 se = torch.stack(se)
@@ -121,7 +124,7 @@ def main():
                 print(f"  steps {lo:4d}-{min(hi, T) - 1:4d}: max {b.max():.3e} median {b.median():.3e}")
         print("[gdp] RESULT S relerr checkpoints:", {k: f"{v[0]:.2e}/{v[1]:.2e}" for k, v in s_err.items()})
         if a.time_iters:
-            host = torch.zeros(gd.TP, 1, 32, gd.PROJ_W)
+            host = torch.zeros(NC, 1, 32, gd.PROJ_W)
             for u in range(B):
                 host[:, 0, u] = proj[u][0]
             pt = ttnn.to_device(ttnn.from_torch(host, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,

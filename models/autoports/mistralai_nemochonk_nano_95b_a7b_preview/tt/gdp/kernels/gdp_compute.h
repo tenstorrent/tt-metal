@@ -25,6 +25,7 @@
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/softplus.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "gdp_cbs.h"
 
 namespace gdp {
@@ -454,11 +455,26 @@ ALWI void state_update() {
 
 // One item, in critical-path order.
 ALWI void item() {
-    dense_stage();
-    gate_stage();
-    recurrence_read();
-    output_stage();
-    state_update();
+    {
+        DeviceZoneScopedN("gdp-dense");
+        dense_stage();
+    }
+    {
+        DeviceZoneScopedN("gdp-gate");
+        gate_stage();
+    }
+    {
+        DeviceZoneScopedN("gdp-recur");
+        recurrence_read();
+    }
+    {
+        DeviceZoneScopedN("gdp-out");
+        output_stage();
+    }
+    {
+        DeviceZoneScopedN("gdp-supd");
+        state_update();
+    }
 }
 
 }  // namespace gdp
