@@ -5,9 +5,7 @@
 #pragma once
 
 #include <cstdint>
-#include <type_traits>
 
-#include "../sequence.h"
 #include "../utils/helpers.h"
 #include "../utils/operation.h"
 #include "ckernel_ops.h"
@@ -55,13 +53,6 @@ template <ShiftSrcB Descriptor>
 }
 
 } // namespace operation
-
-/** @brief Lower a @ref ShiftSrcB descriptor into `hal::sequence<...>`. */
-template <ShiftSrcB Descriptor>
-constexpr auto as_sequence(std::integral_constant<ShiftSrcB, Descriptor>)
-{
-    return hal::Sequence<operation::shift_srcb<Descriptor>()> {};
-}
 
 /** @brief Issue one horizontal `SrcB` row shift instruction immediately (`SHIFTXB`). */
 template <ShiftSrcB Descriptor>

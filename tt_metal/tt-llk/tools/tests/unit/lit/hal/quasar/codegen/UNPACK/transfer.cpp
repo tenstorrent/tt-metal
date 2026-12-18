@@ -295,9 +295,9 @@ extern "C" __attribute__((noinline, used)) void reference_unpack_runtime_misc(co
 // -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void program_mop_with_unpack()
 {
-    hal::mop::program(hal::mop::loop<1u>(
+    hal::mop::program(hal::mop::outer<1u>(
         unp::Unpacker1.operation().clear<unp::ClearConfig {.dvalid = unp::DataValid::Set}>(),
-        hal::mop::loop<4u>(
+        hal::mop::inner<4u>(
             unp::Unpacker0.operation().tile_inc<unp::DataValid::Set, unp::Tile {.src_tile = 1u}>(tdma::buffer_descriptor<0>),
             unp::Unpacker1.operation().face_inc<unp::FaceConfig {.dvalid = unp::DataValid::Set, .src_face = 1u}>(tdma::buffer_descriptor<1>)),
         unp::Unpacker0.operation().tilize<unp::TilizeConfig {.dvalid = unp::DataValid::Set, .reset = tdma::ZCounterReset::SrcZ}>(tdma::buffer_descriptor<0>)));

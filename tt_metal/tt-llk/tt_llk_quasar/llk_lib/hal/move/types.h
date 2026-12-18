@@ -53,7 +53,7 @@ enum class DestAccess : std::uint8_t
     Low32    = 2u,
 };
 
-/** @brief Number of rows moved by a @ref Transfer or covered by a @ref Span. */
+/** @brief Number of rows moved by a @ref Transfer or covered by a planned move (`factories.h`). */
 struct RowCount
 {
     std::uint16_t value;
@@ -210,8 +210,8 @@ struct Dest
  *
  * - `None`: direct row copy.
  * - `Column0`: replicate column 0 of each moved row across all 16 columns.
- * - `Row`: replicate one SrcB row across Dest rows (4/8 rows per @ref Transfer; @ref Span lowers 1-row edges to `None`).
- * - `Scalar`: replicate column 0 of one SrcB row across Dest rows (4/8 rows per @ref Transfer; @ref Span lowers 1-row edges to `Column0`).
+ * - `Row`: replicate one SrcB row across Dest rows (4/8 rows per @ref Transfer; a planned move lowers 1-row edges to `None`).
+ * - `Scalar`: replicate column 0 of one SrcB row across Dest rows (4/8 rows per @ref Transfer; a planned move lowers 1-row edges to `Column0`).
  */
 enum class Broadcast : std::uint8_t
 {
@@ -252,7 +252,7 @@ struct OptionalAddrMod
     }
 };
 
-/** @brief Intermediate and optional final address modifiers for @ref Span (unset `final` reuses `intermediate`). */
+/** @brief Intermediate and optional final address modifiers for the planned moves in `factories.h` (unset `final` reuses `intermediate`). */
 struct Modifiers
 {
     hal::rwc::AddrModId intermediate = detail::UNSET_ADDR_MOD;

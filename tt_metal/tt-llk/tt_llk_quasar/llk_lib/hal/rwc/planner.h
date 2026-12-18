@@ -31,7 +31,7 @@
  *       `Clear {}`, which all have counter side effects): `Step(0)` alongside other updates is
  *       dropped instead of emitting an empty `INCRWC`, while a descriptor whose only entry is
  *       `Step(0)` is rejected as empty. For loop-selected Dest rows, specialize the loop or
- *       select a pre-encoded `operation<Descriptor>()` and issue it with `hal::run`.
+ *       select a pre-encoded `operation::set<Descriptor>()` and issue it with `hal::run`.
  */
 namespace hal::rwc
 {
@@ -319,50 +319,43 @@ constexpr auto plan_sequence(std::index_sequence<Is...>)
 
 } // namespace detail
 
-/** @brief Count the instructions emitted by `set<Descriptor>()`, including fusion and zero-step removal. */
-template <Counters Descriptor>
-[[nodiscard]] constexpr std::uint32_t instruction_count()
+/** @brief Encoders that return the planned instructions without issuing them. */
+namespace operation
 {
-    return detail::checked_plan<Descriptor>.total_instructions();
-}
-
-/** @brief Lower the fused counter plan to its ordered SETRWC / INCRWC operations. */
-template <Counters Descriptor>
-constexpr auto as_sequence(std::integral_constant<Counters, Descriptor>)
-{
-    return detail::plan_sequence<Descriptor>(std::make_index_sequence<instruction_count<Descriptor>()> {});
-}
 
 /**
- * @brief Encode a compile-time @ref Counters descriptor as one `SETRWC` or `INCRWC` instruction for MOP/replay.
+ * @brief Encode a compile-time @ref Counters update as its ordered `SETRWC` / `INCRWC` sequence.
  *
- * Fails compilation via `static_assert` if @p Descriptor requires more than one instruction.
- * `Step(0)` normalizes to a no-op (dropped alongside other updates; rejected alone as empty).
- */
-template <Counters Descriptor>
-[[nodiscard]] constexpr hal::Operation operation()
-{
-    constexpr auto count = instruction_count<Descriptor>();
-    static_assert(count <= 1u, "Expected a single RWC instruction; use set<Descriptor>() instead");
-    if constexpr (count == 1u)
-    {
-        return detail::plan_operation<Descriptor, 0u>();
-    }
-    return hal::detail::make_operation(TT_OP_NOP);
-}
-
-/**
- * @brief Issue a compile-time @ref Counters update as immediate `SETRWC` / `INCRWC` instructions.
- *
- * Emits at most four instructions total and minimizes `(instruction count, SETRWC count)` among
+ * The plan holds at most four instructions and minimizes `(instruction count, SETRWC count)` among
  * direct, unsplit plans (each transition maps to one hardware instruction, `INCRWC` preferred on
  * equal-cost ties, `fidelity`/`clear_dvalid` attached once to `sets[0]`, and `INCRWC` emitted last).
  * `Step(0)` normalizes to a no-op (dropped alongside other updates; rejected alone as empty).
+ *
+ * @note The result's `count` is the instruction count after fusion. A one-instruction plan fits
+ *       a single `hal::mop` slot.
  */
+template <Counters Descriptor>
+[[nodiscard]] constexpr auto set()
+{
+    constexpr std::uint32_t count = detail::checked_plan<Descriptor>.total_instructions();
+    if constexpr (count != 0u)
+    {
+        return detail::plan_sequence<Descriptor>(std::make_index_sequence<count> {});
+    }
+    else
+    {
+        // Only a rejected descriptor plans nothing; a placeholder keeps its diagnostic from cascading.
+        return hal::Sequence<hal::detail::make_operation(TT_OP_NOP)> {};
+    }
+}
+
+} // namespace operation
+
+/** @brief Issue the instructions of @ref operation::set as immediate `SETRWC` / `INCRWC` instructions. */
 template <Counters Descriptor>
 inline __attribute__((always_inline)) void set()
 {
-    hal::run(hal::sequence<Descriptor>);
+    hal::run(operation::set<Descriptor>());
 }
 
 } // namespace hal::rwc

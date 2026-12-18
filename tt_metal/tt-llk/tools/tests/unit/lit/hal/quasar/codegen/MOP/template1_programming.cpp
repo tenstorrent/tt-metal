@@ -43,7 +43,7 @@ static_assert(OP_LAST_OUTER == TT_OP_MVMUL(1, 0, 5, 0));
 static_assert(OP_LAST_INNER == TT_OP_MVMUL(2, 0, 5, 0));
 
 inline constexpr auto complete =
-    mop::loop<4>(OP_START, mop::loop<8>(OP_BODY, OP_ALTERNATE), OP_END, OP_SECOND_END).last_outer(OP_LAST_OUTER).last_inner(OP_LAST_INNER);
+    mop::outer<4>(OP_START, mop::inner<8>(OP_BODY, OP_ALTERNATE), OP_END, OP_SECOND_END).last_outer(OP_LAST_OUTER).last_inner(OP_LAST_INNER);
 
 // ---- SW Bank0 (default) ----
 
@@ -70,7 +70,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_complete_bank0
 
 extern "C" __attribute__((noinline, used)) void program_body_only()
 {
-    mop::program(mop::loop<2>(mop::loop<3>(OP_BODY)));
+    mop::program(mop::outer<2>(mop::inner<3>(OP_BODY)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_body_only()
@@ -90,7 +90,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_body_only()
 
 extern "C" __attribute__((noinline, used)) void program_alternate()
 {
-    mop::program(mop::loop<1>(OP_START, mop::loop<2>(OP_BODY, OP_ALTERNATE)));
+    mop::program(mop::outer<1>(OP_START, mop::inner<2>(OP_BODY, OP_ALTERNATE)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_alternate()
@@ -110,7 +110,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_alternate()
 
 extern "C" __attribute__((noinline, used)) void program_end()
 {
-    mop::program(mop::loop<2>(mop::loop<3>(OP_BODY), OP_END));
+    mop::program(mop::outer<2>(mop::inner<3>(OP_BODY), OP_END));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_end()
@@ -131,7 +131,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_end()
 
 extern "C" __attribute__((noinline, used)) void program_two_ends()
 {
-    mop::program(mop::loop<2>(mop::loop<3>(OP_BODY), OP_END, OP_SECOND_END));
+    mop::program(mop::outer<2>(mop::inner<3>(OP_BODY), OP_END, OP_SECOND_END));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_two_ends()
@@ -152,7 +152,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_two_ends()
 
 extern "C" __attribute__((noinline, used)) void program_start_end()
 {
-    mop::program(mop::loop<2>(OP_START, mop::loop<3>(OP_BODY), OP_END));
+    mop::program(mop::outer<2>(OP_START, mop::inner<3>(OP_BODY), OP_END));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_start_end()
@@ -173,7 +173,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_start_end()
 
 extern "C" __attribute__((noinline, used)) void program_last_outer()
 {
-    mop::program(mop::loop<2>(mop::loop<3>(OP_BODY)).last_outer(OP_LAST_OUTER));
+    mop::program(mop::outer<2>(mop::inner<3>(OP_BODY)).last_outer(OP_LAST_OUTER));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_last_outer()
@@ -244,7 +244,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_queued_complet
 
 extern "C" __attribute__((noinline, used)) void program_queued_body_only()
 {
-    mop::program_queued(mop::loop<1023>(mop::loop<1023>(OP_BODY)));
+    mop::program_queued(mop::outer<1023>(mop::inner<1023>(OP_BODY)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_queued_body_only()
@@ -265,7 +265,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_queued_body_on
 
 extern "C" __attribute__((noinline, used)) void reuse_queued(hal::Operation body, const std::uint32_t inner)
 {
-    const auto program = mop::program_queued(mop::loop<2>(mop::loop<4>(body)));
+    const auto program = mop::program_queued(mop::outer<2>(mop::inner<4>(body)));
     program.run<mop::BankAction::Keep>({.inner = inner});
     hal::run(program.operation<mop::BankAction::Keep>({.outer = 3}));
     program.run<mop::BankAction::Release>();
@@ -290,7 +290,7 @@ extern "C" __attribute__((noinline, used)) void reference_reuse_queued(const std
 
 extern "C" __attribute__((noinline, used)) void program_runtime_operations(hal::Operation body, hal::Operation last_inner)
 {
-    mop::program(mop::loop<2>(mop::loop<4>(body)).last_inner(last_inner));
+    mop::program(mop::outer<2>(mop::inner<4>(body)).last_inner(last_inner));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_runtime_operations(const std::uint32_t body, const std::uint32_t last_inner)
@@ -312,7 +312,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_runtime_operat
 extern "C" __attribute__((noinline, used)) void program_matmul()
 {
     constexpr auto image = hal::replay::Range<0, 15> {};
-    constexpr auto body  = mop::loop<1>(mop::loop<2>(image.operation(), fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<4>}>()))
+    constexpr auto body  = mop::outer<1>(mop::inner<2>(image.operation(), fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<4>}>()))
                               .last_outer(fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<5>, .clear_dvalid = rwc::ClearDvalid::SrcA}>());
     mop::program(body);
 }

@@ -5,9 +5,7 @@
 #pragma once
 
 #include <cstdint>
-#include <type_traits>
 
-#include "../sequence.h"
 #include "../utils/helpers.h"
 #include "../utils/operation.h"
 #include "ckernel_ops.h"
@@ -104,20 +102,6 @@ template <MatmulDi Descriptor>
 }
 
 } // namespace operation
-
-/** @brief Lower a counter-addressed @ref Matmul descriptor into `hal::sequence<...>`. */
-template <Matmul Descriptor>
-constexpr auto as_sequence(std::integral_constant<Matmul, Descriptor>)
-{
-    return hal::Sequence<operation::matmul<Descriptor>()> {};
-}
-
-/** @brief Lower a direct-indexed @ref MatmulDi descriptor into `hal::sequence<...>`. */
-template <MatmulDi Descriptor>
-constexpr auto as_sequence(std::integral_constant<MatmulDi, Descriptor>)
-{
-    return hal::Sequence<operation::matmul_di<Descriptor>()> {};
-}
 
 /** @brief Issue one counter-addressed matrix multiply instruction immediately (`MVMUL`). */
 template <Matmul Descriptor>

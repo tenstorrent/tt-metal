@@ -5,9 +5,7 @@
 #pragma once
 
 #include <cstdint>
-#include <type_traits>
 
-#include "../sequence.h"
 #include "../utils/helpers.h"
 #include "../utils/operation.h"
 #include "ckernel_ops.h"
@@ -27,7 +25,7 @@ namespace hal::fpu
  *       on phases after the first.
  * @note `Subtract` (`ELWSUB`) inverts the `SrcB` sign at read time and requires source zero-flag
  *       detection disabled (`hal::cfg::AluAccCtrl::Zero_Flag_disabled_src = 1`).
- * @note `Add` and `Subtract` are affected by a nonzero fidelity counter in Quasar RTL; clear the
+ * @note `Add` and `Subtract` are affected by a nonzero fidelity counter on Quasar; clear the
  *       fidelity counter (`hal::rwc::Clear {}`) before issuing them after multi-phase math.
  * @note Immediate `dest_row_offset` is validated against `[0, 1023]` (16-bit Dest geometry); keep
  *       effective addresses within `[0, 511]` in 32-bit Dest mode and within the active half in
@@ -133,20 +131,6 @@ template <EltwiseDi Descriptor>
 }
 
 } // namespace operation
-
-/** @brief Lower a counter-addressed @ref Eltwise descriptor into `hal::sequence<...>`. */
-template <Eltwise Descriptor>
-constexpr auto as_sequence(std::integral_constant<Eltwise, Descriptor>)
-{
-    return hal::Sequence<operation::eltwise<Descriptor>()> {};
-}
-
-/** @brief Lower a direct-indexed @ref EltwiseDi descriptor into `hal::sequence<...>`. */
-template <EltwiseDi Descriptor>
-constexpr auto as_sequence(std::integral_constant<EltwiseDi, Descriptor>)
-{
-    return hal::Sequence<operation::eltwise_di<Descriptor>()> {};
-}
 
 /** @brief Issue one counter-addressed elementwise instruction immediately (`ELWADD`, `ELWSUB`, or `ELWMUL`). */
 template <Eltwise Descriptor>

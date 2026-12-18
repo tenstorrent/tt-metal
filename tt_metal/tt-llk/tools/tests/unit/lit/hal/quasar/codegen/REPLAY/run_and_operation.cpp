@@ -131,13 +131,13 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_operation_rel
     return TT_OP_REPLAY(4 /*start_idx*/, 8 /*len*/, 1 /*last*/, 1 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
 }
 
-// A single counter descriptor expands to two slots. Reuse the derived range in MOP.
+// A single counter update expands to two slots. Reuse the derived range in MOP.
 extern "C" __attribute__((noinline, used)) void program_mop_with_replay()
 {
     namespace rwc = hal::rwc;
     constexpr rwc::Counters advance {.src_b = rwc::Step(4u), .dest = rwc::Set(16u)};
-    const auto row_epilogue = replay::record<16>(hal::sequence<advance>);
-    mop::program(mop::loop<1>(mop::loop<4>(row_epilogue.operation())));
+    const auto row_epilogue = replay::record<16>(rwc::operation::set<advance>());
+    mop::program(mop::outer<1>(mop::inner<4>(row_epilogue.operation())));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_mop_with_replay()

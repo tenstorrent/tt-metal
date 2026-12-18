@@ -194,14 +194,14 @@ extern "C" __attribute__((noinline, used)) void reference_strided_dest()
 }
 
 // -----------------------------------------------------------------------------
-// MOP Template 1 composition with operation<Counters>()
+// MOP Template 1 composition with operation::set<Counters>()
 // -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void program_mop_with_rwc()
 {
-    hal::mop::program(hal::mop::loop<1u>(
-        rwc::operation<rwc::reset_all_math()>(),
-        hal::mop::loop<4u>(rwc::operation<rwc::Counters {.src_a = rwc::Step(8u), .dest = rwc::Step(8u)}>()),
-        rwc::operation<rwc::Counters {
+    hal::mop::program(hal::mop::outer<1u>(
+        rwc::operation::set<rwc::reset_all_math()>(),
+        hal::mop::inner<4u>(rwc::operation::set<rwc::Counters {.src_a = rwc::Step(8u), .dest = rwc::Step(8u)}>()),
+        rwc::operation::set<rwc::Counters {
             .src_a        = rwc::Clear {},
             .src_b        = rwc::Clear {},
             .dest         = rwc::Rewind {},
