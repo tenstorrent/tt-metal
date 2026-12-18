@@ -1,0 +1,20 @@
+---
+# Bake target ci-build on Ubuntu 22.04: the build-sweeps variants that need
+# gcc-12 (not in the 24.04 image) run on it. Direct egress until the mirror
+# covers its hosts (#1754).
+jobs:
+  - id: ci-build-image-2204
+    name: CI build image (Ubuntu 22.04)
+    description: Build the tt-metal CI build image (bake target ci-build, Ubuntu 22.04) as a chain image
+    runs-on:
+      os: linux
+      arch: amd64
+    temporary-direct-egress: "#1754"
+    images:
+      resolve-tags: 14d
+      bake:
+        file: dockerfile/docker-bake.hcl
+        targets: [ci-build]
+        variables:
+          UBUNTU_VERSION: '22.04'
+          PYTHON_VERSION: '3.10'

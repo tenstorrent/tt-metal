@@ -263,6 +263,12 @@ def _linear(x: ttnn.Tensor, w: ttnn.Tensor, *, bias=None, dtype, compute, mm: To
     )
 
 
+def first_shard_to_torch(t: ttnn.Tensor) -> torch.Tensor:
+    """chip 0's shard of a (replicated) mesh tensor on the host; a single-device tensor as it is"""
+    shards = ttnn.get_device_tensors(t)
+    return ttnn.to_torch(shards[0] if shards else t)
+
+
 def _cast(x: ttnn.Tensor, dtype) -> ttnn.Tensor:
     """typecast (consuming ``x``) unless already ``dtype``."""
     if x.dtype == dtype:
@@ -648,8 +654,9 @@ class TtVisionTower(LightweightModule):
         return self.merge(x)
 
     def image_embeddings(self, inputs: VisionInputs, out: ttnn.Tensor) -> list[torch.Tensor]:
-        """Host boundary: split the padded device output into per-image ``[256, 4096]`` tensors."""
-        t = ttnn.to_torch(out).reshape(-1, self.cfg.out_hidden_size)[: inputs.num_tokens]
+        """Host boundary: split the padded device output into per-image ``[256, 4096]`` tensors (chip 0's on a mesh:
+        every chip runs the same inputs)."""
+        t = first_shard_to_torch(out).reshape(-1, self.cfg.out_hidden_size)[: inputs.num_tokens]
         return list(torch.split(t, inputs.split_sizes))
 
 
@@ -659,6 +666,7 @@ __all__ = [
     "TtVisionBlock",
     "TowerMatmuls",
     "VisionInputs",
+    "first_shard_to_torch",
     "load_vision_weights",
     "vision_position_ids",
     "vision_rope_cos_sin",

@@ -7,12 +7,14 @@
 import pytest
 import ttnn
 
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     UnreadableDocstring,
     check_readable,
     docstring_dtype_conversion_params,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
+    docstring_quasar_dtypes,
+    docstring_sharded_params,
 )
 
 HEADER = """\
@@ -151,6 +153,51 @@ def test_interleaved_buffer_types_that_cannot_be_read_fail(doc, reason, expect_e
     assert_unreadable(params, "interleaved Memory Support line", reason, expect_error)
 
 
+@pytest.mark.parametrize(
+    "items, label, expected",
+    [
+        (
+            ["- Output: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1"],
+            "Output",
+            ["HEIGHT_SHARDED-L1", "WIDTH_SHARDED-L1", "BLOCK_SHARDED-L1"],
+        ),
+        (
+            ["- Input: interleaved DRAM and L1", "- Output: HEIGHT_SHARDED in L1; WIDTH_SHARDED in DRAM"],
+            "Output",
+            ["HEIGHT_SHARDED-L1", "WIDTH_SHARDED-DRAM"],
+        ),
+        (
+            ["- Input: HEIGHT_SHARDED and", "  BLOCK_SHARDED in L1", "- Output: interleaved DRAM"],
+            "Input",
+            ["HEIGHT_SHARDED-L1", "BLOCK_SHARDED-L1"],
+        ),
+    ],
+    ids=["one-clause", "label-and-clauses", "wrapped-item"],
+)
+def test_sharded_params(items, label, expected):
+    params = docstring_sharded_params(fake_op(memory_support(*items)), label)
+    assert ids(params) == expected
+    for param, name in zip(params, expected):
+        memory_layout, buffer_type = name.split("-")
+        assert param.values == (getattr(ttnn.TensorMemoryLayout, memory_layout), getattr(ttnn.BufferType, buffer_type))
+
+
+@pytest.mark.parametrize(
+    "doc, reason",
+    [
+        (memory_support("- Output: HEIGHT_SHARDED in SRAM"), "not a ttnn.BufferType: SRAM"),
+        (memory_support("- Output: ROW_SHARDED in L1"), "not a ttnn.TensorMemoryLayout: ROW_SHARDED"),
+        (memory_support("- Output: HEIGHT_SHARDED on L1"), "no '<shard layouts> in <buffer type>'"),
+        (memory_support("- Input: HEIGHT_SHARDED in L1"), "no '- Output:' Memory Support item"),
+        ("Does something.\n", ""),
+    ],
+    ids=["unknown-buffer-type", "unknown-shard-layout", "no-in", "no-item", "no-section"],
+)
+def test_sharded_params_that_cannot_be_read_fail(doc, reason, expect_error):
+    params = docstring_sharded_params(fake_op(doc), "Output")
+    assert_unreadable(params, "Output Memory Support item", reason, expect_error)
+
+
 def test_check_readable_passes_real_values():
     check_readable(ttnn.bfloat16, ttnn.TILE_LAYOUT, ttnn.BufferType.DRAM)
 
@@ -188,3 +235,37 @@ def test_dtype_conversions_read_every_clause_and_both_verbs():
 def test_dtype_conversions_that_cannot_be_read_fail(doc, reason, expect_error):
     params = docstring_dtype_conversion_params(fake_op(doc), "input", "output")
     assert_unreadable(params, "dtype changes", reason, expect_error)
+
+
+QUASAR_SENTENCE = (
+    "On Quasar, the input must be a ``BFLOAT16``, ``FLOAT32`` or\n                ``INT32`` tensor, and the output"
+    " must be ``BFLOAT16`` or ``FLOAT32``."
+)
+
+
+def test_quasar_dtypes_read_the_input_and_the_output():
+    op = fake_op(note(QUASAR_SENTENCE))
+    assert docstring_quasar_dtypes(op, "input") == [ttnn.bfloat16, ttnn.float32, ttnn.int32]
+    assert docstring_quasar_dtypes(op, "output") == [ttnn.bfloat16, ttnn.float32]
+
+
+@pytest.mark.parametrize(
+    "doc, tensor, reason",
+    [
+        ("Copies a tensor.", "input", "no 'On Quasar"),
+        (
+            "On Quasar, the input must be a ``BFLOAT16`` tensor, and the output must be ``FLOAT33``.",
+            "output",
+            r"not a ttnn.DataType: \['FLOAT33'\]",
+        ),
+        (
+            "On Quasar, the input must be a BFLOAT16 tensor, and the output must be ``BFLOAT16``.",
+            "input",
+            "no dtype names for the input",
+        ),
+    ],
+    ids=["no-sentence", "unknown-name", "no-names"],
+)
+def test_quasar_dtypes_that_cannot_be_read_fail(doc, tensor, reason, expect_error):
+    with expect_error(AssertionError, reason):
+        docstring_quasar_dtypes(fake_op(doc), tensor)

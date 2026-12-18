@@ -428,6 +428,7 @@ def _run_eltwise_binary_dest_reuse_test(
         "test_name": "sources/eltwise_binary_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(math_fidelity),
             BROADCAST_TYPE(BroadcastType.None_),
             MATH_OP(mathop=mathop),
@@ -465,7 +466,6 @@ def _run_eltwise_binary_dest_reuse_test(
             NUM_FACES_C_DIM(prepared["num_faces_c_dim"], prepared["num_faces_c_dim"]),
             TEST_FACE_DIMS(face_r_dim=prepared["face_r_dim"]),
             TILE_COUNT(prepared["tile_cnt_input"]),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             prepared["src_A_tilized_flat"],
@@ -512,7 +512,7 @@ def _run_eltwise_binary_dest_reuse_test(
     ],
     mathop=DEST_REUSE_MATH_OPS,
     formats=get_dest_reuse_formats,
-    dest_acc=[DestAccumulation.No],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
     dest_sync=[DestSync.Half],
     unpack_to_dest=[False],
     math_fidelity=lambda formats, mathop: get_valid_math_fidelities(formats, mathop),

@@ -1,0 +1,142 @@
+# SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Host RDMA tests. The host_rdma sender channel exists on Blackhole with 2D fabric only, and traffic with
+# `source: host_rdma` also needs the DRAM programmable cores, which the host_rdma service runs on.
+#
+# With `source: host_rdma` a stimulus kernel generates each sender's payloads and the host has the host_rdma service
+# send them: one request is `size` bytes (a multiple of 16, not limited to one packet) and `num_packets` counts
+# requests. A flow may be longer than its receiver's ring: the host issues a request only when the receiver has
+# checked the one that was in its slot. The service chooses the link itself, so these senders take `num_links: 1`.
+
+Tests:
+  # Device traffic with the host_rdma channel built into the routers.
+  - name: "HostRdmaChannelNeighbourExchange"
+    skip: [wormhole_b0]
+    enable_flow_control: true
+    fabric_setup:
+      topology: Mesh
+      host_rdma: true
+
+    parametrization_params:
+      num_links: [1]
+      ntype: [unicast_write]
+      size: [2048]
+
+    defaults:
+      ftype: unicast
+      num_packets: 40000
+
+    patterns:
+      - type: neighbor_exchange
+
+  # Host RDMA requests between neighbours, from one packet to several packets per request.
+  - name: "HostRdmaNeighbourExchange"
+    skip: [wormhole_b0]
+    fabric_setup:
+      topology: Mesh
+      host_rdma: true
+
+    parametrization_params:
+      num_links: [1]
+      size: [16, 2048, 16384]
+
+    defaults:
+      source: host_rdma
+      ftype: unicast
+      ntype: fused_atomic_inc
+      num_packets: 8
+
+    patterns:
+      - type: neighbor_exchange
+
+  # Host RDMA flows between neighbours that go around the stimulus and receiver rings many times.
+  - name: "HostRdmaNeighbourExchangeLong"
+    skip: [wormhole_b0]
+    fabric_setup:
+      topology: Mesh
+      host_rdma: true
+
+    parametrization_params:
+      num_links: [1]
+      size: [4096]
+
+    defaults:
+      source: host_rdma
+      ftype: unicast
+      ntype: fused_atomic_inc
+      num_packets: 4000
+
+    patterns:
+      - type: neighbor_exchange
+
+  # The same long flows with the kernels built without packet validation: the receivers do not check payloads, and
+  # the test passes once every request has completed. Nothing is measured.
+  - name: "HostRdmaNeighbourExchangeNoValidation"
+    skip: [wormhole_b0]
+    skip_packet_validation: true
+    fabric_setup:
+      topology: Mesh
+      host_rdma: true
+
+    parametrization_params:
+      num_links: [1]
+      size: [4096]
+
+    defaults:
+      source: host_rdma
+      ftype: unicast
+      ntype: fused_atomic_inc
+      num_packets: 4000
+
+    patterns:
+      - type: neighbor_exchange
+
+  # Host RDMA requests between every pair of devices.
+  - name: "HostRdmaAllToAll"
+    skip: [wormhole_b0]
+    fabric_setup:
+      topology: Mesh
+      host_rdma: true
+
+    parametrization_params:
+      num_links: [1]
+      size: [4096]
+
+    defaults:
+      source: host_rdma
+      ftype: unicast
+      ntype: fused_atomic_inc
+      num_packets: 64
+
+    patterns:
+      - type: all_to_all
+
+  # Host RDMA requests and device traffic on the same links. Flow control applies to the device sender; the host_rdma
+  # service takes no credits.
+  - name: "HostRdmaWithDeviceTraffic"
+    skip: [wormhole_b0]
+    enable_flow_control: true
+    fabric_setup:
+      topology: Mesh
+      host_rdma: true
+
+    defaults:
+      ftype: unicast
+      size: 2048
+
+    senders:
+      - device: 0
+        source: host_rdma
+        patterns:
+          - ntype: fused_atomic_inc
+            num_packets: 4000
+            destination:
+              device: 1
+      - device: 0
+        patterns:
+          - ntype: unicast_write
+            num_packets: 40000
+            destination:
+              device: 1

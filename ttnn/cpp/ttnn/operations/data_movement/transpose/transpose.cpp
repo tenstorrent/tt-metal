@@ -50,8 +50,11 @@ inline bool rm_wh_exceeds_l1_budget(
     const auto factory = ttnn::prim::TransposeDeviceOperation::select_program_factory(attributes, tensor_args);
     uint64_t num_cb_tiles = 0;
     if (std::holds_alternative<ttnn::prim::TransposeWHShardedRMProgramFactory>(factory)) {
-        // Input/output CBs alias the shard buffers; the ht > 8 path adds untilize + staging CBs.
-        num_cb_tiles = 2 * Wt + Ht * Wt + (Ht > 8 ? 3 * Ht : 0);
+        // Input/output CBs alias the shard buffers; the staging path adds its double-buffered staging CB (2 * Ht
+        // tiles), counted as 3 * Ht to keep the estimate on the safe side.
+        const bool staging =
+            ttnn::prim::TransposeWHShardedRMProgramFactory::select_output_path(a, a.element_size()).use_out_staging;
+        num_cb_tiles = 2 * Wt + Ht * Wt + (staging ? 3 * Ht : 0);
     } else {
         num_cb_tiles = 2 * Wt + 2 * Ht + Ht * Wt;
     }
@@ -140,10 +143,13 @@ inline Tensor transpose_(
                     auto output_padded_shape = input_padded_shape;
                     std::swap(output_padded_shape[2], output_padded_shape[3]);
                     auto adjusted = adjust_shard_spec_to_shape(shard_spec, input_padded_shape, output_padded_shape);
-                    // Layout mismatch: synthesize a fresh spec instead of reusing the input's.
-                    const bool layouts_match = !user_requested_layout || output_mem_config.value().memory_layout() ==
-                                                                             a.memory_config().memory_layout();
-                    if (!adjusted.has_value() || !layouts_match ||
+                    // Layout or buffer-type mismatch: synthesize a fresh spec instead of reusing the
+                    // input's grid (an L1 grid reused for a DRAM output lands shards on bankless cores).
+                    const bool reuse_ok =
+                        !user_requested_layout ||
+                        (output_mem_config.value().memory_layout() == a.memory_config().memory_layout() &&
+                         output_mem_config.value().buffer_type() == a.memory_config().buffer_type());
+                    if (!adjusted.has_value() || !reuse_ok ||
                         (a.layout() == Layout::TILE && (adjusted->shape[0] % tt::constants::TILE_HEIGHT != 0 ||
                                                         adjusted->shape[1] % tt::constants::TILE_WIDTH != 0))) {
                         shard_derivation_fallback();
@@ -161,10 +167,12 @@ inline Tensor transpose_(
                 output_padded_shape[1] = a.logical_shape()[2];
                 output_padded_shape[2] = tt::round_up(a.logical_shape()[1], tt::constants::TILE_HEIGHT);
                 auto adjusted = adjust_shard_spec_to_shape(shard_spec, input_padded_shape, output_padded_shape);
-                // Layout mismatch: synthesize a fresh spec instead of reusing the input's.
-                const bool layouts_match = !user_requested_layout || output_mem_config.value().memory_layout() ==
-                                                                         a.memory_config().memory_layout();
-                if (!adjusted.has_value() || !layouts_match || adjusted->shape[0] % tt::constants::TILE_HEIGHT != 0 ||
+                // Layout or buffer-type mismatch: synthesize a fresh spec instead of reusing the
+                // input's grid (an L1 grid reused for a DRAM output lands shards on bankless cores).
+                const bool reuse_ok = !user_requested_layout ||
+                                      (output_mem_config.value().memory_layout() == a.memory_config().memory_layout() &&
+                                       output_mem_config.value().buffer_type() == a.memory_config().buffer_type());
+                if (!adjusted.has_value() || !reuse_ok || adjusted->shape[0] % tt::constants::TILE_HEIGHT != 0 ||
                     adjusted->shape[1] % tt::constants::TILE_WIDTH != 0) {
                     shard_derivation_fallback();
                 } else {
@@ -310,6 +318,7 @@ ttnn::Tensor transpose_impl(
                 input_tensor,
                 output_padded_shape,
                 resolved_mc->memory_layout(),
+                resolved_mc->buffer_type(),
                 input_orientation_hint,
                 input_tensor.layout() == Layout::TILE ? OutputTiling::Tile : OutputTiling::RowMajor);
             auto new_mc =
