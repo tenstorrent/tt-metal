@@ -68,11 +68,27 @@ read on NOC1.
 **Conv state** `Qwen4State.ple_conv[1]`, [9, 1, 32, 8192] bf16 TILE, oldest row first. This is unchanged, so prefill
 and decode share it.
 - Shift by copy: each worker reads its 9 × 4 state tiles (`PLE_SE=1`: before the weights) and writes rows 0..7 back
-  from rows 1..8 while the weights stream. Row 8 is written as cin.
+  from rows 1..8. Row 8 is written as cin. `PLE_WLATE=1` (default): the shift writes go after the partial send, in
+  the window where DRAM idles during the hub math, not during the weight stream. B=32: 113-118 -> 104-108 µs.
 - Cost: 4.7 MB read + 4.7 MB write per chip, which is 28% of the program's DRAM bytes.
-- All 32 slot rows are computed and shifted, active or not, just like the GDN conv state. A slot's state must be
-  (re)initialized by prefill when a request is assigned to it. Rows ≥ B never mix with active rows: every reduction
-  is per row.
+- Without a mask, all 32 slot rows are computed and shifted. A slot's state must be (re)initialized by prefill when a
+  request is assigned to it. Rows ≥ B never mix with active rows: every reduction is per row.
+
+**Active-slot mask** (chunked prefill interleaved with decode).
+- `active = active_tensor(md)` (tt/fused/common.py): persistent [1, 32] int32 RM, replicated, all ones at creation.
+  `write_active(active, mask, md)` is a host copy, done only when batch membership changes. 1 = decode this slot.
+- `PleLayer(..., active=active)`. Each worker's BRISC reads the 128 B page once and builds a 32-bit mask. Inactive
+  slots keep all 9 conv-state rows bit-identical (no shift). Their hout rows are don't-care.
+- All ones: the same full-tile path as without a mask. Partial mask: after the partial send (the leaders' TRISC
+  frees `cb_st` only after the group sum), new row t is built in L1 slot t from old row t plus the active rows of old
+  row t+1 (local NOC copies, one per face per run of consecutive active rows; ascending t, so slot t+1 is still
+  old). Row 8 = old row 8 plus the active rows of cin. Then full tiles are written: inactive rows get their own old
+  bytes back.
+- Partial DRAM writes (32 B per face row) were tried first: correct, but +30 µs (≈140 µs). The L1 merge costs
+  nothing.
+- Test `MASK=1` (tests/test_fused_ple.py): random mask per step (19/32, 20/32, then 32/32). Inactive rows are
+  bit-identical, active rows match the golden (out PCC 1.000000, shift exact). The perf loop runs with a 20/32 or
+  30/32 mask: 106-112 µs at B=32, the same as all-active (104-108 µs). Logs: logs/ple/mask5.log.
 
 **CBs / L1 per worker** (B=32 run prints it; was 922 KB before the split):
 - Weights: 192 bfp8 tiles (209 KB), one-shot.
@@ -159,4 +175,7 @@ ple.run()                                               # in the trace, before l
   same dict prefill keeps in `Qwen4State.ple_ctx`.
 - `emb_step` advances `ctx` for the given slots and returns zero rows for the other slots.
 - `write_emb` is a host-to-device copy outside the trace. The program reads `emb` from its fixed device address.
-- Env knobs, for experiments only: `PLE_KC`, `PLE_DFL`, `PLE_SE`, `PLE_FID`, `RNB`.
+- Active-slot mask: `PleLayer(..., active=active_tensor(md))`, see "Active-slot mask" above.
+- Env knobs, for experiments only: `PLE_KC`, `PLE_DFL`, `PLE_SE`, `PLE_WLATE`, `PLE_FID`, `RNB`.
+- Reader rows (bank 0/1/5 imbalance), logs/ple/sweep2.log, with WLATE=1. Default `BANKROWS=0:2,4:5`: 105/110 µs.
+  `0:8` 113/107, `1:8` 117/113, `5:8` 131. No change.
