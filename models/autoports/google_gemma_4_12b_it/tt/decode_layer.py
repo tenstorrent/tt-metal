@@ -231,7 +231,7 @@ def sl_fp32():
     """O-projection and down-projection output slices (CB_SL) in fp32 instead of bf16: they feed the post-attention
     and post-feedforward RMS norms, whose output is added to the residual at full weight, so their bf16 rounding was
     the largest rounding the bf16 CPU simulation did not have (tests/debug_spike.py + local-error attribution)."""
-    return int(os.environ.get("GEMMA4_SL_FP32", "1") == "1")
+    return int(os.environ.get("GEMMA4_SL_FP32", "0") == "1")  # off until validated (rows, carry, speed)
 
 
 def carry_tiles():
