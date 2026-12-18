@@ -70,6 +70,7 @@ def options(argv=None):
     interleave_options(parser)
     prefix_features(parser, served=True)
     parser.add_argument("--no-prefix-prompt-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--no-replay-generated", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--audit-prefix-pages", type=Path, help="Write diagnostic KV ownership and final logit hashes")
     service_options(parser)
     parser.add_argument(
@@ -101,6 +102,8 @@ def options(argv=None):
         not args.dev_mode or not args.audit_prefix_pages or args.prefix_prompt_only or args.prefix_generated
     ):
         parser.error("Use --no-prefix-prompt-only only for the audited development control")
+    if args.no_replay_generated and not args.dev_mode:
+        parser.error("Disabling generated-token replay is for development pressure controls only")
     if args.audit_prefix_pages and not args.dev_mode:
         parser.error("Page diagnostics require --dev-mode")
     if (
@@ -149,6 +152,7 @@ def command(args, directory):
         "NEMO_MODEL_PATH": str(model),
         "NEMO_CACHE_DIR": str(args.cache.resolve()) if args.cache else "",
         "NEMO_DEVICE_PENALTIES": str(int(args.device_penalties)),
+        "NEMO_REPLAY_GENERATED": str(int(not args.no_replay_generated)),
         "NEMO_STANDIN": str(int(args.standin)),
         "NEMO_KV_TOKENS": str(args.kv_tokens),
         "NEMO_PACK_PREFILL": str(args.pack_prefill),

@@ -83,3 +83,44 @@ class TestPreemption(unittest.TestCase):
         for bad in [control, result({**scores, "token_id:78": -3}), result({**scores, "token_id:890": float("nan")})]:
             with self.assertRaises(AssertionError):
                 probe.selected_scores(control, bad, [78, 890])
+
+    def test_prompt_decode_boundary(self):
+        from ..tt.test_generator import engine
+
+        model, gen, runtime, backend = engine(4, context=1024, first=True)
+        prompt = torch.arange(1026).view(2, 513)
+        pages = torch.arange(1, 35).reshape(2, 17)
+        replay = []
+
+        def forced(tokens, start, page_table, lane, final):
+            replay.append((start, len(tokens), lane, final))
+            return backend.prefill(model.cache, [tokens], [start], page_table, [lane], [final])
+
+        backend.replay_generated = forced
+        backend.packed = Mock(width=4, segment=128)
+
+        def run(starts, ends, original, final):
+            return model.prefill_forward(
+                tokens=prompt,
+                page_table=pages,
+                start_pos=starts,
+                prompt_lens=ends,
+                original_prompt_lens=original,
+                empty_slots=[3, 0],
+                prefill_sampling_mask=final,
+                enable_trace=False,
+                kv_cache=model.cache,
+            )
+
+        run([0, 0], [352, 384], [383, 399], [False, False])
+        run([352, 384], [480, 399], [383, 399], [False, True])
+        result = run([480, 399], [513, 513], [383, 399], [True, True])
+        self.assertEqual(replay, [(383, 97, 3, False), (480, 33, 3, True), (399, 114, 0, True)])
+        self.assertEqual(
+            backend.prefills[-5:],
+            [([3], [352], [31]), ([3], [383], [97]), ([0], [384], [15]), ([3], [480], [33]), ([0], [399], [114])],
+        )
+        self.assertEqual(result[:, 0].argmax(-1).tolist(), [backend.state[3], backend.state[0]])
+        self.assertEqual(gen.ends, [513, 0, 0, 513])
+        self.assertTrue(torch.equal(model.cache[1:35].reshape(2, -1)[:, :513], prompt))
+        backend.packed.run.assert_not_called()

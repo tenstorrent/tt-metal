@@ -17,6 +17,8 @@ class NemoChonkForCausalLM:
         "supports_async_decode": True,
         "supports_chunked_prefill": True,
         "supports_prefill_sampling_mask": True,
+        "supports_original_prompt_lens": os.getenv("NEMO_STANDIN") != "1"
+        and os.getenv("NEMO_REPLAY_GENERATED", "1") == "1",
         "preserve_prefill_state_slots": True,
         "supports_prefix_caching": int(os.getenv("NEMO_PREFIX_SLOTS", "0")) > 0,
         "prefix_cache_recurrent_state_in_model": True,
@@ -162,6 +164,7 @@ class NemoChonkForCausalLM:
         kv_cache,
         enable_trace,
         prefill_sampling_mask,
+        original_prompt_lens=None,
         empty_slots=None,
         sampling_params=None,
     ):
@@ -185,6 +188,14 @@ class NemoChonkForCausalLM:
         before = (prefix.reused, prefix.saved, prefix.skipped) if prefix else (0, 0, 0)
         retired = getattr(prefix, "retired", 0)
         extra = {"history": tokens} if prefix else {}
+        replayed = 0
+        if original_prompt_lens is not None:
+            original = list(map(int, original_prompt_lens))
+            if len(original) != batch or any(n < 1 for n in original):
+                raise ValueError("Invalid original prompt lengths")
+            replayed = sum(max(0, end - max(start, n)) for n, start, end in zip(original, starts, ends))
+            if replayed:
+                extra["original_prompt_lens"] = original
         device = sampling_params is not None
         if device:
             if not self.model_capabilities["device_prefill_min_p"] or self.page_audit:
@@ -203,8 +214,10 @@ class NemoChonkForCausalLM:
                 if valid:
                     self.page_audit.logits(logits[i])
         counts = {}
+        if replayed:
+            counts["replayed_generated"] = replayed
         if prefix:
-            counts = dict(
+            counts.update(
                 reused=prefix.reused - before[0], saved=prefix.saved - before[1], skipped=prefix.skipped - before[2]
             )
             if getattr(prefix, "retired", 0) > retired:

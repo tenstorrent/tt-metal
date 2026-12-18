@@ -211,7 +211,19 @@ class Generator:
         padded[:count, :width] = page_table[:count, :width]
         return padded
 
-    def prefill(self, chunks, starts, page_table, slots, kv_cache, final, *, history=None, sampling=None):
+    def prefill(
+        self,
+        chunks,
+        starts,
+        page_table,
+        slots,
+        kv_cache,
+        final,
+        *,
+        history=None,
+        sampling=None,
+        original_prompt_lens=None,
+    ):
         self._check(kv_cache)
         count = len(chunks)
         device = sampling is not None
@@ -220,6 +232,9 @@ class Generator:
         lanes = [self.lanes[i] for i in slots]
         table = self._table(page_table, count, count)
         ends = [s + len(c) for c, s in zip(chunks, starts)]
+        original = original_prompt_lens if original_prompt_lens is not None else ends
+        if len(original) != count or any(not 0 < n <= self.max_seq_len for n in original):
+            raise ValueError("Invalid original prompt lengths")
         for i, (start, end, lane) in enumerate(zip(starts, ends, lanes)):
             if start and start != self.ends[lane] and (self.prefix is None or self.ends[lane]):
                 raise ValueError("Missing recurrent state for this prefill continuation")
@@ -246,8 +261,12 @@ class Generator:
         for i, (chunk, start, end, lane, sample) in enumerate(zip(chunks, starts, ends, lanes, final)):
             # A partial last KV page cannot be shared. Save at the last
             # complete block, then evaluate the suffix exactly once.
-            boundary = self.prefix.boundary(end, sample) if self.prefix is not None else 0
-            if self.prefix is not None and start < boundary < end:
+            # A resumed chunk may straddle the original prompt or consist
+            # entirely of generated IDs. Only prompt tokens use prefill math.
+            prompt_end = min(original[i], end)
+            replay = prompt_end < end
+            boundary = self.prefix.boundary(prompt_end, sample or replay) if self.prefix is not None else 0
+            if self.prefix is not None and start < boundary < prompt_end:
                 self.model.prefill(kv_cache, [chunk[: boundary - start]], [start], table[i : i + 1], [lane], [False])
                 self.prefix.save(lane, history[i, :boundary])
                 chunk = chunk[boundary - start :]
@@ -255,7 +274,12 @@ class Generator:
             if packed is not None and i not in outputs and count - i >= 3:
                 stop = i
                 while stop < min(count, i + packed.width):
-                    if starts[stop] or not final[stop] or not 4 < len(chunks[stop]) <= packed.segment:
+                    if (
+                        starts[stop]
+                        or ends[stop] > original[stop]
+                        or not final[stop]
+                        or not 4 < len(chunks[stop]) <= packed.segment
+                    ):
                         break
                     stop += 1
                 # Two serial rows are faster than one padded four-row group.
@@ -264,7 +288,14 @@ class Generator:
                     outputs.update(zip(range(i, stop), projected, strict=True))
                     self.packed_groups += 1
                     self.packed_rows += stop - i
-            if i in outputs:
+            if replay:
+                cut = max(0, prompt_end - start)
+                if cut:
+                    self.model.prefill(kv_cache, [chunk[:cut]], [start], table[i : i + 1], [lane], [False])
+                    if self.prefix is not None and prompt_end == boundary:
+                        self.prefix.save(lane, history[i, :prompt_end])
+                output = self.model.replay_generated(chunk[cut:], start + cut, table[i : i + 1], lane, sample)
+            elif i in outputs:
                 output = outputs.pop(i)
             else:
                 output = self.model.prefill(kv_cache, [chunk], [start], table[i : i + 1], [lane], [sample])

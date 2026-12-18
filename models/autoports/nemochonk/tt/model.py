@@ -278,19 +278,24 @@ class Model:
         # after a prefix save or restore. Only tiny standalone prompts use B1.
         if starts[0] or len(chunks[0]) > 4:
             return self.prompt.run(chunks[0], starts[0], slots[0], page_table, final[0])
+        return self.replay_generated(chunks[0], starts[0], page_table, slots[0], final[0])
+
+    def replay_generated(self, tokens, start, page_table, lane, final):
+        """Rebuild the generated suffix using the same arithmetic as token-by-token decode."""
+        assert len(tokens) and self.prefill_trace is not None
         rt = self.prefill_runtime
         rt.put(self.prefill_table, page_table)
         host = torch.zeros(1, 32, dtype=torch.int32)
         positions = torch.full_like(host, -1)
-        host[0, 0] = slots[0]
+        host[0, 0] = lane
         rt.put(self.prefill_ids, host)
-        for i, token in enumerate(chunks[0]):
+        for i, token in enumerate(tokens):
             host[0, 0] = token
-            positions[0, 0] = starts[0] + i
+            positions[0, 0] = start + i
             rt.put(self.prefill_tokens, host)
             rt.put(self.prefill_pos, positions)
             rt.replay(self.prefill_trace)
-        if final[0]:
+        if final:
             self.prefill_head()
             return self.prefill_logits
         return None

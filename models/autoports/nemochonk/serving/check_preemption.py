@@ -148,7 +148,7 @@ def verify_pressure(case):
         raise AssertionError("Unexpected host decode")
 
 
-def run(base, prompts, modes, stats):
+def run(base, prompts, modes, stats, *, replay=True):
     evidence = {}
     errors = []
 
@@ -182,10 +182,10 @@ def run(base, prompts, modes, stats):
             after = collect_metrics(base, Path(label + ".after.txt"))
             with stats.open() as stream:
                 stream.seek(offset)
+                prefill = [row for row in map(json.loads, stream) if row["step"] == "prefill"]
                 spans = [
                     (start, end)
-                    for row in map(json.loads, stream)
-                    if row["step"] == "prefill"
+                    for row in prefill
                     for start, end, done in zip(row["starts"], row["ends"], row["final"], strict=True)
                     if done
                 ]
@@ -194,11 +194,14 @@ def run(base, prompts, modes, stats):
                 preemptions=counter_delta(before, after, PREEMPTIONS),
                 steps=step_counts(stats, offset),
                 final_spans=spans,
+                replayed_generated=sum(row.get("replayed_generated", 0) for row in prefill),
             )
             print(label, case, flush=True)
             case["rows"] = rows
             record(label, case)
             verify_pressure(case)
+            if bool(case["replayed_generated"]) != replay:
+                raise AssertionError("Unexpected generated-token replay path")
             for i, row in enumerate(rows):
                 controls = {"cold": solo[i]}
                 if attempt:
@@ -219,28 +222,40 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("goldens", type=Path)
     p.add_argument("--mode", choices=("all", "greedy", "seeded", "mixed", "selected-ids"), default="all")
+    p.add_argument(
+        "--no-replay-generated", action="store_true", help="Run the prior pressure schedule as a negative control"
+    )
     settings(p, users=2, context=1024)
     p.set_defaults(chunk=512, kv_tokens=1024)
     args = p.parse_args()
-    if (args.users, args.context, args.kv_tokens, args.chunk) != (
-        2,
-        1024,
-        1024,
-        512,
-    ) or args.seeded_sampling_policy != "auto":
-        p.error("This pressure schedule uses two lanes, context and KV pool 1024, chunk 512 and automatic seed policy")
+    if (
+        (args.users, args.context, args.kv_tokens) != (2, 1024, 1024)
+        or args.chunk not in (128, 512)
+        or args.seeded_sampling_policy != "auto"
+    ):
+        p.error(
+            "This pressure schedule uses two lanes, context and KV pool 1024, chunk 128 or 512 and automatic seed policy"
+        )
     source = torch.load(args.goldens / "tokens.pt", weights_only=True)["input_ids"].flatten().tolist()
     prompts = [make_prompt(source, n, 0, i) for i, n in enumerate(SIZES)]
     if prompts[0][:BLOCK] == prompts[1][:BLOCK]:
         p.error("Use distinct prompt prefixes")
     stats = Path("steps.jsonl")
     opts = [*flags(args), "--dev-mode", "--prefix-slots", "4"]
+    if args.no_replay_generated:
+        opts.append("--no-replay-generated")
     print("Pressure pool slots", CacheSize(args.kv_tokens, args.users).slots, flush=True)
     with server(opts, ready_timeout=args.ready_timeout, stats=stats) as base:
         if args.mode == "selected-ids":
             explicit(base, prompts[0])
         else:
-            run(base, prompts, ["greedy", "seeded", "mixed"] if args.mode == "all" else [args.mode], stats)
+            run(
+                base,
+                prompts,
+                ["greedy", "seeded", "mixed"] if args.mode == "all" else [args.mode],
+                stats,
+                replay=not args.no_replay_generated,
+            )
 
 
 if __name__ == "__main__":
