@@ -50,7 +50,7 @@ LM_HEAD_SIGNPOST = "gemma4_lm_head"
 def _compute_per_device_vocab(vocab_size, num_tp):
     """Per-device vocab width: tile-aligned then rounded to next power of 2.
 
-    Power-of-2 rounding enables ttnn.topk's multi-core bitonic sort.
+    Power-of-2 rounding enables ttnn.topk's W-split bitonic sort.
     Must match between LM head weight padding and sampling args.
     """
     per_device = (((vocab_size + num_tp - 1) // num_tp + 31) // 32) * 32

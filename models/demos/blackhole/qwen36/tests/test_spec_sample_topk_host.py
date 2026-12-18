@@ -279,7 +279,7 @@ def _plan(B, T, step, live=None, k=SAMPLER_TOP_K):
 
 KINDS = ("coarse", "plateau", "bf16", "zeros", "flat")
 # (shards, vocab): TP = 8, 4, 2 and 1 at the model's vocabulary (1, 2, 4, 8 chunks per shard), and a small vocabulary
-# whose 1024-column chunks pad to the stable top-k's narrowest multi-core width.
+# whose 1024-column chunks pad to the stable top-k's narrowest W-split width.
 MESHES = [(8, VOCAB), (4, VOCAB), (2, VOCAB), (1, VOCAB), (4, 4096)]
 
 

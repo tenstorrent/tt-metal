@@ -31,8 +31,8 @@ from .rms_norm import RMSNorm
 def compute_per_device_vocab(vocab_size, num_tp):
     """Compute per-device vocab width: tile-aligned then rounded to next power of 2.
 
-    The power-of-2 rounding enables ttnn.topk's multi-core path (bitonic sort
-    requires power-of-2 width). Without it, topk falls back to single-core.
+    The power-of-2 rounding enables ttnn.topk's W-split path (bitonic sort
+    requires power-of-2 width). Without it, topk falls back to the H-split path.
 
     This must be used consistently for both lm_head weight padding and sampling
     args so device shard boundaries match TTSampling device offset strides.
@@ -276,8 +276,8 @@ class Model:
         # offset calculation: global_idx = device_id * padded_per_device + local_idx.
         # If we shard at unpadded boundaries and pad after, the offsets are wrong for devices 1+.
         # Pre-sharding padding ensures device shard boundaries match the offset stride.
-        # Round per-device width to next power of 2 so ttnn.topk can use its multi-core path
-        # (bitonic sort requires power-of-2 width). Without this, topk falls back to single-core
+        # Round per-device width to next power of 2 so ttnn.topk can use its W-split path
+        # (bitonic sort requires power-of-2 width). Without this, topk falls back to the H-split path
         # and takes ~14ms instead of being parallelized across many cores.
         sampling_splits = mesh_device.shape[1]
         per_device_padded = compute_per_device_vocab(self.vocab_size, sampling_splits)
