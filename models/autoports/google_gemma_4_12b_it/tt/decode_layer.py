@@ -198,13 +198,28 @@ def carry_count(pos, groups, ring, limit):
 
 
 def l1_floor(dev, known_addr):
-    """Lowest allocated L1 address (the allocator is lockstep over cores). `known_addr` (an L1 buffer's address)
-    checks that the block table reports absolute addresses."""
+    """Lowest allocated L1 address (the allocator is lockstep over cores): a probe tensor of the largest free block
+    lands in the free region below every L1 buffer (the bottom region is by far the largest), so its end is the floor.
+    `known_addr` (a live L1 buffer) must lie at or above it."""
     view = ttnn.get_memory_view(dev, ttnn.BufferType.L1)
-    addrs = [int(b["address"]) for b in view.block_table if str(b.get("allocated")).lower() in ("true", "1")]
-    if known_addr not in addrs:
-        raise RuntimeError(f"L1 block table does not list {known_addr}: {sorted(addrs)[:8]}")
-    return min(addrs)
+    n = view.largest_contiguous_bytes_free_per_bank // 4096 * 4096
+    mc = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))]),
+            [n // 64, 32],
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+    t = ttnn.allocate_tensor_on_device(
+        ttnn.TensorSpec([n // 64, 32], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, memory_config=mc), dev
+    )
+    floor = t.buffer_address() + n
+    ttnn.deallocate(t)
+    if floor > known_addr:
+        raise RuntimeError(f"L1 floor probe {floor} above a live buffer at {known_addr}")
+    return floor
 
 
 def carry_tiles():
