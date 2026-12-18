@@ -20,7 +20,7 @@ from tests.ttnn.utils.docstring_support import (
     docstring_sharded_params,
     interleaved_memory_config,
 )
-from tests.ttnn.unit_tests.operations.conv.test_conv2d import _docstring_sharded_input_config
+from tests.ttnn.unit_tests.operations.conv.conv_test_utils import docstring_sharded_input_config
 
 
 def run_conv(
@@ -1253,7 +1253,7 @@ def test_conv1d_docstring_sharded_inputs(device, memory_layout, buffer_type):
     """Runs every input shard layout the ttnn.conv1d docstring lists."""
     check_readable(memory_layout, buffer_type)
     rows = _DOC_BATCH * _DOC_LENGTH
-    memory_config = _docstring_sharded_input_config(memory_layout, buffer_type, rows, 64)
+    memory_config = docstring_sharded_input_config(memory_layout, buffer_type, rows, 64)
     _docstring_conv1d(device, in_channels=64, input_memory_config=memory_config)
 
 
