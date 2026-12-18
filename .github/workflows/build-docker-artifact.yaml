@@ -442,6 +442,8 @@ jobs:
           } >> $GITHUB_OUTPUT
 
       - name: Build and push Ubuntu images
+        id: publish
+        continue-on-error: true
         if: steps.bake.outputs.targets != ''
         uses: tenstorrent/.github/actions/docker-bake-publish@430ce7b349249ebf0cce8616ddac810264e21c3d # main
         env:
@@ -471,6 +473,17 @@ jobs:
             */site-packages/*/tests/*
             # CMake (distro packages, the upstream tarball and the PyPI wheel) ships a sample Windows_TemporaryKey.pfx
             */share/cmake*/Templates/Windows/Windows_TemporaryKey.pfx
+
+      # The tags are content hashes, and a concurrent job (merge-gate's docker-images
+      # and llk-perf-impl's Docker setup in one run, or another run of the same
+      # commit) can build and tag them too. docker-publish then fails its tag check
+      # although the images are in the registry. Accept that case only; any other
+      # failure still fails the job. See the script.
+      - name: Accept the tags if a concurrent job published them
+        if: steps.publish.outcome == 'failure'
+        env:
+          SET_LINES: ${{ steps.bake.outputs.set }}
+        run: .github/scripts/accept-concurrent-publish.sh
 
   # Build ManyLinux image (runs in parallel with Ubuntu)
   manylinux:
@@ -546,6 +559,8 @@ jobs:
           } >> $GITHUB_OUTPUT
 
       - name: Build and push ManyLinux image
+        id: publish
+        continue-on-error: true
         uses: tenstorrent/.github/actions/docker-bake-publish@430ce7b349249ebf0cce8616ddac810264e21c3d # main
         with:
           bake-file: dockerfile/docker-bake.hcl
@@ -567,6 +582,17 @@ jobs:
             */site-packages/*/tests/*
             # CMake (distro packages, the upstream tarball and the PyPI wheel) ships a sample Windows_TemporaryKey.pfx
             */share/cmake*/Templates/Windows/Windows_TemporaryKey.pfx
+
+      # The tags are content hashes, and a concurrent job (merge-gate's docker-images
+      # and llk-perf-impl's Docker setup in one run, or another run of the same
+      # commit) can build and tag them too. docker-publish then fails its tag check
+      # although the images are in the registry. Accept that case only; any other
+      # failure still fails the job. See the script.
+      - name: Accept the tags if a concurrent job published them
+        if: steps.publish.outcome == 'failure'
+        env:
+          SET_LINES: ${{ steps.bake.outputs.set }}
+        run: .github/scripts/accept-concurrent-publish.sh
 
   build-llk-images:
     name: "🐳️ Build LLK Docker images"
