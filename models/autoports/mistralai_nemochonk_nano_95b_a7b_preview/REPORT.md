@@ -6,6 +6,14 @@ Run started 2026-12-18T02:20:57Z, budget 60 h. Spec: [run_spec.json](run_spec.js
 
 (sections filled as the run progresses)
 
+## Stage status (details in tt/<stage>/README.md)
+| stage | correctness | decode (per layer, per chip) | prefill |
+|---|---|---|---|
+| GDP | vs fp32 torch: decode 300 steps flat (state err max 2.8e-3), prefill T=128 y 6.0e-3, chunked == one-shot | ~15 us compute on the critical path after the projection (floor: a few us) | 8192: 12.45 ms/layer vs FPU floor 1.7 ms (recurrence op 65x its floor) |
+| MoE | router top-10 exact vs fp32 (16 seeds); experts routed rel 5.3e-3 | expert stage 1.1x its DRAM floor (stream at 498 GB/s) | 8192: 25.8 ms -> slot-sum kernel replaced; experts 7.1 ms vs 1.64 ms floor |
+| dense FFN (fused) | PCC 0.9998 vs bfp8 golden | 42.3 us vs 39.2 us DRAM floor (1.08x) | ttnn ops |
+| MQA (DSA) | in progress (sequence-sharded caches) | | |
+
 ## Choices (and why)
 - KV + DSA indexer caches sharded by sequence over the 4 chips (block 128, chip c holds rows [32c,32c+32) of each
   block): weights take ~28.5 of 34.26 GB per chip; replicated caches would cap the pool at ~0.5M tokens, sharded
