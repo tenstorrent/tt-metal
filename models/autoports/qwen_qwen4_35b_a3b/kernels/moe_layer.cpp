@@ -10,6 +10,15 @@
 // CB placement is per role (LayoutAlloc); remote addresses = base (cb_ts) + off_<name>.
 #define Q4_MOE_D_HX 2  // 16 semaphores per core: the h all-gather ring uses 2 x (count, credit)
 #include "moe.hpp"
+#if defined(TRISC)
+// compute timestamps (UNPACK thread) into the BRISC half of cb_ts, slots 100+ (BRISC flushes after the combine)
+#define Q4_TS(i)                                                                                                       \
+    UNPACK(                                                                                                            \
+        (reinterpret_cast<volatile tt_l1_ptr uint64_t*>(get_tile_l1_byte_address(NCT("cb_ts"), 0) + 2048)[100 + (i)] = \
+             get_timestamp()))
+#else
+#define Q4_TS(i)
+#endif
 #include "hc_mix.hpp"
 #if defined(DM)
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
@@ -259,6 +268,7 @@ void kernel_main() {
         cb_push_back(cb_hcst, 12);
         cb_push_back(cb_x, 4);
         cb_push_back(cb_nw, 4);
+        stamp<cb_ts>(3);
         // fp32 copy of x for the exact combine (separate CB: unpack-to-dest fp32 mode; cb_x feeds the FPU)
         cb_reserve_back(cb_xc, 4);
         noc_async_read(get_noc_addr(get_read_ptr(cb_x)), get_write_ptr(cb_xc), 4 * get_tile_size(cb_x));
@@ -703,21 +713,27 @@ void kernel_main() {
         compute_kernel_hw_startup(C::cb_lg, C::cb_lg, C::cb_lg);
     }
     // HC mix
+    Q4_TS(0);
     if constexpr (Role::hc) {
         hc::hc_sumsq<cb_x, cb_hcst, cb_sq, cb_ss>();
+        Q4_TS(1);
     }
     if constexpr (Role::leader) {
         cb_wait_front(cb_ssr, 8);
         cb_reserve_back(cb_ssl, 1);
         hc::sum_tiles(cb_ssr, 8, 1, 0, cb_ssl, 0);
         cb_push_back(cb_ssl, 1);
+        Q4_TS(5);
     }
     if constexpr (Role::mhub) {
         hc::hub_norm<cb_ssr, cb_hs, cb_hcst, cb_r>(eps_bits);
+        Q4_TS(7);
     }
     if constexpr (Role::hc) {
         hc::hc_normalize<cb_x, cb_r, cb_nw, cb_tmp, cb_xn>();
+        Q4_TS(2);
         hc::hc_down_partial<cb_xn, cb_wd, cb_dp>();
+        Q4_TS(3);
     }
     if constexpr (Role::leader) {
         cb_wait_front(cb_dpr, 72);
@@ -726,12 +742,15 @@ void kernel_main() {
             hc::sum_tiles(cb_dpr, 8, 9, n, cb_dl, n);
         }
         cb_push_back(cb_dl, 9);
+        Q4_TS(6);
     }
     if constexpr (Role::mhub) {
         hc::hub_down<cb_dpr, cb_hs, cb_hcst, cb_h, cb_inj>();
+        Q4_TS(8);
     }
     if constexpr (Role::hc) {
         hc::hc_up_gate<cb_h, cb_wu, cb_g, cb_xn, cb_bin>();
+        Q4_TS(4);
     }
     // MoE
     if constexpr (Role::router) {
