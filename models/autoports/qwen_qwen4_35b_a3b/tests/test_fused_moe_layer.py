@@ -139,6 +139,26 @@ def main():
             )
             err = (ysum - y_same).view(B, 64, 32).abs().amax(dim=(0, 2))
             print("  diag: max err per output tile j:", [round(v, 3) for v in err.tolist()])
+            # least squares: device partial of chip c ~ sum_e a_e * y_e(c) + a_s * shared(c), row 0
+            gu = L.raw(pf + "experts.gate_up_proj")
+            dn = L.raw(pf + "experts.down_proj")
+            for c in range(2):
+                sl = slice(256 * c, 256 * c + 256)
+                cols = [((F.silu(xd[:1] @ sg[sl].T) * (xd[:1] @ su[sl].T)) @ sd[:, sl].T)[0]]
+                for e in ids[0, 0].tolist():
+                    g_ = xd[:1] @ gu[e, sl].float().T
+                    u_ = xd[:1] @ gu[e, 512 + 256 * c : 768 + 256 * c].float().T
+                    cols.append(((F.silu(g_) * u_) @ dn[e][:, sl].float().T)[0])
+                A = torch.stack(cols, 1)
+                sol = torch.linalg.lstsq(A.double(), dy[c, 0].double()[:, None]).solution[:, 0]
+                res = (A.double() @ sol - dy[c, 0].double()).norm() / dy[c, 0].double().norm()
+                w_ = F.softmax(lgx[0, ids[0, 0]], -1)
+                print(
+                    f"  diag chip{c} lstsq coeffs (shared, routed...) {[round(v, 4) for v in sol.tolist()]} rel resid {res:.3f}"
+                )
+                print(
+                    f"     expected: shared gate {sgt[0, 0]:.4f}, routed weights {[round(v, 4) for v in w_.tolist()]}"
+                )
             for c in range(2):
                 _, _, _, parts = torch_moe(L, li, xd, ids=ids[0])
                 print(f"  diag chip{c}: partial pcc {pcc(dy[c, :B], parts[c]):.4f}")

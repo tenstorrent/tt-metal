@@ -64,7 +64,7 @@ def golden(L, li, h, conv_state, rec, B):
             t = ttnn.from_torch(w.T.contiguous(), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)
             return ttnn.to_torch(t).float().T.contiguous()
 
-        Wqkv, Wz, Wb, Wa, Wout = q8(Wqkv), q8(Wz), q8(Wb), q8(Wa), q8(Wout)
+        Wqkv, Wz, Wout = q8(Wqkv), q8(Wz), q8(Wout)  # b|a stay bf16
         xa = xa.bfloat16().float()
     y = torch.zeros(T, 2048)
     o_chips, S_chips, cs_chips = [], [], []

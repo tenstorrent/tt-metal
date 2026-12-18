@@ -16,6 +16,7 @@ import time
 
 import torch
 import torch.nn.functional as F
+from ttnn._ttnn.program_spec import KernelBuildOptLevel as OptLevel
 
 import ttnn
 
@@ -448,7 +449,23 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0):
             ttnn.SemaphoreDescriptor(id=i, core_ranges=crs([core(c) for c in sem_cores[k]]), initial_value=0)
             for k, i in sems.items()
         ]
-        prog = ttnn.ProgramDescriptor(kernels=kr.kernels, cbs=la.descs, semaphores=sem_d)
+        # -Os on every RISC: the attention cores' code (5 RISCs) exceeds the 70 KB kernel config buffer at O2/O3
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=k.kernel_source,
+                source_type=k.source_type,
+                core_ranges=k.core_ranges,
+                compile_time_args=k.compile_time_args,
+                named_compile_time_args=k.named_compile_time_args,
+                defines=k.defines,
+                runtime_args=k.runtime_args,
+                common_runtime_args=k.common_runtime_args,
+                opt_level=OptLevel.Os,
+                config=k.config,
+            )
+            for k in kr.kernels
+        ]
+        prog = ttnn.ProgramDescriptor(kernels=kernels, cbs=la.descs, semaphores=sem_d)
         g = kr.get_group_by_arg("is_hub", 1)
         src, dst = md.get_fabric_node_id(coord), md.get_fabric_node_id(other)
         hc_ = core(HUB)
