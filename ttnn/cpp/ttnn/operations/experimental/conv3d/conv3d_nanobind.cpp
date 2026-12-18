@@ -43,6 +43,7 @@ void bind_conv3d(nb::module_& mod) {
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the output of the Conv3D operation.
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): Compute kernel configuration for the Conv3D operation.
             weight_lo_tensor (ttnn.Tensor, optional): Required with ``config.enable_fp32_operand_split``: the residual ``W_lo = W - bf16(W)``. Split ``W`` into ``W_hi = bf16(W)`` and ``W_lo`` **before** preparation and pass both through ``prepare_conv3d_weights`` with identical ``groups``, ``alignment`` and ``C_in_block`` (or pass both raw, rank-5, and let this op prepare them). The kernel splits the fp32 activation into ``bf16(x)`` and its residual and accumulates ``x_hi*W_hi + x_hi*W_lo + x_lo*W_hi`` (dropping ``x_lo*W_lo``) in one fp32 pass; needs ``fp32_dest_acc_en``.
+            runtime_shape (bool, optional): One program for every input size with the same T, at more host time per call: the kernels take the spatial sizes and their output ranges as runtime args, and the H and W work split follows the core grid only. Taken for an interleaved input and output without ``halo_buffer``, ``logical_h_mask``, ``logical_w_mask`` or ``pad_offset_tensor``; otherwise ignored. Defaults to False.
 
         Returns:
             ttnn.Tensor: Output tensor after applying the Conv3D operation.
@@ -70,7 +71,8 @@ void bind_conv3d(nb::module_& mod) {
         nb::arg("pad_offset_tensor") = nb::none(),
         nb::arg("output_pad_h") = 0u,
         nb::arg("output_pad_w") = 0u,
-        nb::arg("weight_lo_tensor") = nb::none());
+        nb::arg("weight_lo_tensor") = nb::none(),
+        nb::arg("runtime_shape") = false);
 
     // Register to ttnn.experimental namespace
     ttnn::bind_function<"prepare_conv3d_weights", "ttnn.experimental.">(
