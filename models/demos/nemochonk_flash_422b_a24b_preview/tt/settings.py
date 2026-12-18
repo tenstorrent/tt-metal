@@ -11,8 +11,15 @@ cache are bfloat8_b from the start (the prefill spec's dataformats), not switche
 
 from ._settings_base import Setting, Settings  # noqa: F401  (Setting: the entries agents add to TABLE)
 
-TABLE = {}
+TABLE = {
+    "NORM_FIDELITY": Setting(
+        "HiFi4",
+        ("HiFi4", "HiFi3", "HiFi2", "LoFi"),
+        "ENGINEER rule 7: HiFi4 in the wide-residual read norms (tt/norm.py)",
+    ),
+    "NORM_FP32_ACC": Setting(True, (True, False), "ENGINEER rule 7: fp32 accumulation in the read norms' rms_norm"),
+}
 
-MAX_PRECISION = {}
+MAX_PRECISION = {"NORM_FIDELITY": "HiFi4", "NORM_FP32_ACC": True}
 
 settings = Settings("NEMOCHONK_FLASH_422B_A24B_PREVIEW_", TABLE, max_precision=MAX_PRECISION)
