@@ -151,6 +151,13 @@ void kernel_main() {
     // WRITER
     // single-tile
     const uint32_t output_single_tile_size_bytes = dfb_out.get_tile_size();
+#ifdef AMM_OUT_DSTRIDE
+    // TINY2 (DESIGN.md 2.74, NAT7-1): block-float tiles below 32 rows (e.g. bf8 16 x 32 = 544 B) sit in 64 B-aligned CB
+    // slots (the packer's page stride); each is written as its tile size to its page
+    constexpr uint32_t out_slot_bytes = AMM_OUT_DSTRIDE;
+#else
+    const uint32_t out_slot_bytes = output_single_tile_size_bytes;
+#endif
 
     // WRITER
     const auto s = TensorAccessor(out_args, out_tensor_addr);
@@ -240,7 +247,7 @@ void kernel_main() {
                                     AMM_OCH_WRITE(AMM_OPAGE(out_tensor_tile_id, out_tensor_stride_h), out_tensor_stride_h);
                                 }
 
-                                out_read_offset += output_single_tile_size_bytes;
+                                out_read_offset += out_slot_bytes;
 
                                 out_tensor_tile_id += out_tensor_stride_w;
                             }

@@ -688,23 +688,27 @@ Mm2dProgram build_mm2d_program(
     const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out());  // ISR-7
     // NAT7: tt-metal's tiny tiles (th 8 / 16 rows): the activation, output and partials CBs hold th x 32 tiles
     // (TileDescriptor), Mt / pcm / sh count th-row tiles; the tt in0 sender's TensorAccessor addresses the th-row pages;
-    // the compute runs matmul_block (no mm_fast.h row loop: 32-row tiles only) on whole subblocks. bf16 / fp32 pages
-    // only (whole 64 B multiples: no aligned-slot stride), no fused bias / SwiGLU / transpose_a (Planner::tiny2d_ok)
+    // the compute runs matmul_block (no mm_fast.h row loop: 32-row tiles only) on whole subblocks; no SwiGLU /
+    // transpose_a (Planner::tiny2d_ok). TINY2 (DESIGN.md 2.74): a fused bias in th x 32 tiles (bf16 / fp32; CBs 3 / 8 in
+    // th-row tiles, mm2d_compute's bias pass as at 32 rows: NAT7-3), and block-float th-row pages in 64 B-aligned CB
+    // slots (NAT7-1): the tt in0 sender already reads each tile into its DRAM-aligned slot; the writers read the output
+    // at the slot stride (AMM_OUT_DSTRIDE) and write each tile's own size to its page
     const uint32_t th = io.in_tile_h;
-    TT_FATAL(th == 32 || ((th == 16 || th == 8) && !c.in0_amm && !bias && !pair && !epi.tra && !rem && nobt == 1 &&
-                          !w.tr_tiles()),
-             "automatmul 2D: {}-row tiles need the tt in0 sender, whole subblocks, no bias / SwiGLU / transpose", th);
-    const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, th), out_tb = hw::out_tile_bytes(th, epi.odt),
+    TT_FATAL(th == 32 || ((th == 16 || th == 8) && !c.in0_amm && !pair && !epi.tra && !rem && nobt == 1 &&
+                          !w.tr_tiles() && (!bias || epi.bdt == Dt::BF16 || epi.bdt == Dt::FP32)),
+             "automatmul 2D: {}-row tiles need the tt in0 sender, whole subblocks, no SwiGLU / transpose, a bf16 / fp32 "
+             "bias", th);
+    const uint32_t in0_raw = hw::dt_tile_bytes(epi.idt, th), out_raw = hw::out_tile_bytes(th, epi.odt),
                    int_tb = hw::part_tile_bytes(th, d32);
-    TT_FATAL(th == 32 || (in0_tb % 64 == 0 && out_tb % 64 == 0),
-             "automatmul 2D: {}-row tiles of {} / {} bytes are not 64 B multiples", th, in0_tb, out_tb);
+    const auto slot64 = [&](uint32_t b) { return th == 32 ? b : (b + 63) / 64 * 64; };
+    const uint32_t in0_tb = slot64(in0_raw), out_tb = slot64(out_raw);  // (the CB pages; 32-row tiles: as before)
     const std::optional<uint32_t> tdesc = th == 32 ? std::nullopt : std::optional<uint32_t>(th);
     const uint32_t in1_tb = w.tb;
     TT_FATAL(in1_tb % 64 == 0, "automatmul 2D: tile size not DRAM aligned");
     const uint32_t dbuf = num_blocks > 1 ? 2 : 1;
     const uint32_t nslot1 = c.read_ahead ? in1_slots(num_blocks) : dbuf;
     uint32_t nslot0 = c.in0_amm ? in1_slots(num_blocks) : dbuf;
-    const uint32_t bias_cb_b = bias ? pcn * hw::dt_tile_bytes(epi.bdt, 32) + sh * sw * 4096 : 0;  // (NAT: the bias and the bias pass's CBs)
+    const uint32_t bias_cb_b = bias ? pcn * hw::dt_tile_bytes(epi.bdt, th) + sh * sw * int_tb : 0;  // (NAT: the bias and the bias pass's CBs; TINY2: th rows)
     if (nslot0 > dbuf && (pcm * ibw * nslot0 * in0_tb + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb / q + 128 * th) +
                               pcm * (nsw * sw - pcn) * (out_tb / q) + bias_cb_b >
                           c.cb_budget)) {  // + the output CB's padded slots (VOC)
@@ -842,6 +846,9 @@ Mm2dProgram build_mm2d_program(
         in1_s_ct[0] = Kt;   // stride along N
         in1_s_ct[1] = 1;    // stride along K
         in1_s_ct[2] = ibw;  // next K block
+    }
+    if (out_tb != out_raw) {  // TINY2 (NAT7-1): block-float th-row output tiles in 64 B-aligned slots
+        in1_s_def.emplace_back("AMM_OUT_DSTRIDE", std::to_string(out_tb));
     }
     if (bias) {
         in1_s_def.emplace_back("FUSE_BIAS", "1");
@@ -1166,6 +1173,9 @@ Mm2dProgram build_mm2d_program(
         if (bias) {
             k.defines.emplace_back("FUSE_BIAS", "1");
         }
+        if (out_tb != out_raw) {  // TINY2 (NAT7-1)
+            k.defines.emplace_back("AMM_OUT_DSTRIDE", std::to_string(out_tb));
+        }
         k.named_compile_time_args = in1_names;
         k.config = dm(R0, n_in1r);
         pd.kernels.push_back(std::move(k));
@@ -1195,6 +1205,9 @@ Mm2dProgram build_mm2d_program(
         }
         if (bias) {
             k.defines.emplace_back("FUSE_BIAS", "1");
+        }
+        if (out_tb != out_raw) {  // TINY2 (NAT7-1)
+            k.defines.emplace_back("AMM_OUT_DSTRIDE", std::to_string(out_tb));
         }
         k.named_compile_time_args = in1_names;
         k.config = dm(R0, wr);
@@ -1244,6 +1257,9 @@ Mm2dProgram build_mm2d_program(
         if (bias) {
             k.defines.emplace_back("AMM_BIAS", std::to_string(CB_BTMP));  // the bias pass's fp32 scratch CB
         }
+        if (out_tb != out_raw) {  // TINY2 (NAT7-1): the packer reconfigured to cb_out's th-row block-float tiles
+            k.defines.emplace_back("AMM_OUT_RECONF", "1");
+        }
         k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
                                      {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};
         k.config = cc;
@@ -1259,10 +1275,11 @@ Mm2dProgram build_mm2d_program(
     pd.cbs.push_back(cb(pcm * pcn * int_tb, all_cores, 5, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb,
                         tdesc));
     if (bias) {
-        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);  // NAT: the bias's dtype
-        pd.cbs.push_back(cb(pcn * btb, all_cores, CB_BIAS, hw::dt_format(epi.bdt), btb));
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, th);  // NAT: the bias's dtype (TINY2: and the input's tile rows)
+        pd.cbs.push_back(cb(pcn * btb, all_cores, CB_BIAS, hw::dt_format(epi.bdt), btb, tdesc));
         // INT: the scratch in the Dst's format (ISR-7's bf16 Dst packs bf16 tiles; int_tb follows d32)
-        pd.cbs.push_back(cb(sh * sw * int_tb, all_cores, CB_BTMP, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb));
+        pd.cbs.push_back(cb(sh * sw * int_tb, all_cores, CB_BTMP, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb,
+                            tdesc));
     }
     for (uint32_t i = 0; i < 4; ++i) {
         SemaphoreDescriptor s;

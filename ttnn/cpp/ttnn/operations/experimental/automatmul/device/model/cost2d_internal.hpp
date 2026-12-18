@@ -19,6 +19,8 @@ double reload_cycles(int64_t tiles, bool dst16 = false);  // ISR-7 dst16: bf16 p
 // fixed cycles per K block by subblock size (nb > 2: FASTBLK; power: the TDP activity's cycles)
 double c_blk(int64_t tiles_per_sub, int64_t nb, bool power);
 int phases(const std::string& fid);  // _cost2d.PHASES
+// NAT14: MVMUL cycles per tile pair by the in0 tile's rows: 16 x phases (32 rows), 8 x phases (th 8 / 16, the 16x32 class)
+int mv_pair_cycles(const std::string& fid, uint32_t th);
 // mmb (NWT R2): the compute runs matmul_block (transposed in1 tiles), not the row loop: its per-call cost
 // th (NAT7): the activation tile's rows; below 32 (tt-metal's tiny tiles) matmul_block on th-row tiles,
 // hw::mm_pair_cycles(th, ...) (the BANDS / sparse tiny-tile pair: the weight unpack or the th / 8 MVMUL row groups)

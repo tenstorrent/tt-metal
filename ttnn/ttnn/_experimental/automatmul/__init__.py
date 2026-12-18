@@ -702,10 +702,12 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
     """y = act(a @ W + bias): ttnn.matmul / ttnn.linear's arguments, planned and run by the C++ op (no tuning).
 
     a: ttnn tensor [..., M, K] on w's device. Native: bfloat16 / bfloat8_b / bfloat4_b / float32 in TILE 32x32
-       (bf16 / bf8 / bf4 also 16x32 tiles up to 256 rows, bf16 8x32 tiles at M <= 32), DRAM or L1 interleaved, or L1
-       width/height/block sharded (ROW_MAJOR or COL_MAJOR) at any M. Converted by one ttnn op first: fp32 in tiny tiles
-       (typecast), ROW_MAJOR (tilized), DRAM sharded or an ND shard spec (made interleaved; tt-metal's matmul refuses
-       those), bf16 / fp32 16x32 tiles above 256 rows (retiled). Block-float 8x32 tiles are refused, as by tt-metal.
+       (bf16 / bf8 / bf4 also 16x32 tiles up to 256 rows, bf16 8x32 tiles up to 128 rows; bf16 16x32 / 8x32 tiles
+       above that through the 1D / 2D tiny-tile programs: bf16 / fp32 output, no bias, 8x32 with a bf16 / fp32 weight),
+       DRAM or L1 interleaved, or L1 width/height/block sharded (ROW_MAJOR or COL_MAJOR) at any M. Converted by one
+       ttnn op first: ROW_MAJOR (tilized), DRAM sharded or an ND shard spec (made interleaved; tt-metal's matmul refuses
+       those), bf16 16x32 tiles above 256 rows with a bias or a block-float output (retiled). fp32 tiny tiles: refused
+       (open). Block-float 8x32 tiles are refused, as by tt-metal.
        Leading dims against the one weight are folded into M (a view, no copy).
     w: AutoMatmulWeight from prepare_weight, or a plain ttnn weight read in place (TILE, 32x32 tiles, also stored
        transposed): bf16 / bf8 / bf4 / fp32, DRAM WIDTH_SHARDED or DRAM interleaved (any N; [N, K] with transpose_b),

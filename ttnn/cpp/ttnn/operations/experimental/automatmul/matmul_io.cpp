@@ -293,7 +293,9 @@ Tensor io_impl(
             lead1 = lead1 && a.logical_shape()[i] == 1;
         }
         // tiny tiles are read by one BANDS band, batches folded: 16-row tiles up to 256 rows (NAT-4), 8-row tiles up to
-        // 128 rows (TINY, DESIGN.md 2.71); other tiles go through row-major
+        // 128 rows (TINY, DESIGN.md 2.71); above those, tiny tiles go to the 1D / 2D programs on th-row tiles (NAT7;
+        // TINY2 R2 / F1 / F2, DESIGN.md 2.74) when the planner has one for the call; a call it has none for is refused
+        // (NAT11 hotfix 2: never retiled, T-3)
         uint32_t rows_t = 0;
         if (th == 16 || th == 8) {
             uint32_t Bl = 1;
@@ -306,12 +308,14 @@ Tensor io_impl(
         // tiny-tile BANDS plans read them (NAT5's Float32 16 x 32 in0 CB), above (or where BANDS has no plan) NAT7's 1D /
         // 2D tiny-tile programs (the tt in0 sender reads the 2048 B pages through its TensorAccessor; Float32 CB 0 of
         // 16 x 32 tiles, tf32 in SrcB), as tt-metal's 1D / 2D / reuse. No retile exists for them (ttnn's untilize of
-        // fp32 16x32 tiles is wrong on BH). NAT7 debug hook TINY12D=1 (until TINY wires R2 / R13): bf16 16x32 too.
-        const bool tiny12 = th == 16 && tw == 32 && !transpose_a &&
-                            (a.dtype() == DataType::FLOAT32 ||
-                             (a.dtype() == DataType::BFLOAT16 && prim::debug::get_or("TINY12D", "") == "1"));
-        const bool tile_ok = tiny12 || (tw == 32 && (th == 32 || (!transpose_a && ((th == 8 && rows_t <= 128) ||
-                                                                                   (th == 16 && rows_t <= 256)))));
+        // fp32 16x32 tiles is wrong on BH). TINY2 (DESIGN 2.74): bf16 8x32 / 16x32 and block-float 16x32 likewise.
+        const bool tiny12 = th == 16 && tw == 32 && !transpose_a && a.dtype() == DataType::FLOAT32;
+        const bool tiny_any = tw == 32 && (th == 8 || th == 16) && !transpose_a &&
+                              (a.dtype() == DataType::BFLOAT16 ||
+                               (th == 16 && (a.dtype() == DataType::BFLOAT8_B || a.dtype() == DataType::BFLOAT4_B)));
+        const bool tile_ok = tiny12 || tiny_any ||
+                             (tw == 32 && (th == 32 || (!transpose_a && ((th == 8 && rows_t <= 128) ||
+                                                                         (th == 16 && rows_t <= 256)))));
         if (!tile_ok) {
             if (!(th == 16 && tw == 32)) {
                 // the device retile goes through untilize, which returns wrong data for 8x32 and 32x16 tiles in this
@@ -496,9 +500,10 @@ Tensor io_impl(
                    "same way); pass the bias in 32x32 tiles or row-major");
         }
     }
-    // (NAT-4: a block-float output in 16-row tiles is packed by the tiny-tile plans in 64 B-aligned CB slots; 8-row
-    // block-float outputs stay bf16 + typecast)
-    const DataType core_dt = (bfp_out && (th == 8 || (bias.has_value() && !bias_try))) ? DataType::BFLOAT16 : out_dt;
+    // (NAT-4: a block-float output in 16-row tiles is packed by the tiny-tile plans in 64 B-aligned CB slots; TINY2 R10
+    // (DESIGN.md 2.74): 8-row tiles the same way (272 / 144 B tiles in 320 / 192 B slots), no typecast: ttnn::typecast
+    // of th x 32 tiles writes 32x32 pages past its buffer (NAT11 diag10))
+    const DataType core_dt = (bfp_out && bias.has_value() && !bias_try) ? DataType::BFLOAT16 : out_dt;
     const bool dt_native = out_dt == core_dt;
     // NAT11 (DESIGN 2.59, SUPPORT_MATRIX tt-metal defects): a dtype conversion of a tiny-tile result (ttnn::typecast,
     // or the dtype change inside to_memory_config / copy) is never run: ttnn's typecast of th x 32 tiles allocates its
@@ -580,7 +585,9 @@ Tensor io_impl(
             // 8-row tiles, block-float / fp32 16-row tiles: no correct device retile (see above; NAT5: ttnn's untilize
             // of fp32 tiny tiles is wrong on BH)
             refuse("no plan reads " + std::to_string(th) + "x32-tile " + dt_name(a.dtype()) + " inputs at M = " +
-                   std::to_string(M) + " for this weight (no BANDS shape fits its L1 room), "
+                   std::to_string(M) + " for this weight and output (no BANDS shape fits its L1 room; above 128 rows "
+                   "(8-row) / 256 rows (16-row) only the 1D / 2D tiny-tile programs read them: no SwiGLU, a bf16 / "
+                   "fp32 bias in the input's tiles), "
                    "and ttnn cannot retile them on device correctly: pass 32x32 tiles");
         }
         // 16-row tiles the planner has no plan for at this M and weight (no BANDS shape fits the L1 room): nothing ran

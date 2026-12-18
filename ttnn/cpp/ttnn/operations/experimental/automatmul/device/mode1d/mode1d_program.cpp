@@ -282,11 +282,12 @@ Mode1DProgram build_1d_program(
     TT_FATAL(Kt % ibw == 0 && Mt % sh == 0 && pcn % sw == 0, "automatmul 1D: inconsistent blocking");
     // NAT7: tt-metal's tiny tiles (th 8 / 16 rows): Mt counts th-row tiles; the activation, output and partials CBs hold
     // th x 32 tiles; the tt in0 sender reads th-row pages through its TensorAccessor; matmul_block on whole subblocks
-    // (no mm_fast.h row loop); bf16 / fp32 pages; no fused bias / SwiGLU / transpose_a (Planner::tiny2d_ok)
+    // (no mm_fast.h row loop); bf16 / fp32 pages; no SwiGLU / transpose_a (Planner::tiny2d_ok). TINY2 (DESIGN.md 2.74,
+    // NAT7-3): a fused bias in th x 32 tiles (bf16 / fp32), CBs 3 / 8 in th-row tiles, mm2d_compute's bias pass
     const uint32_t th = io.in_tile_h;
-    TT_FATAL(th == 32 || ((th == 16 || th == 8) && !cfg.in0_amm && !cfg.ded && !epi.bias && !hw::is_pair(epi.act) &&
-                          !epi.tra && !w.tr_tiles()),
-             "automatmul 1D: {}-row tiles need the tt in0 sender, no bias / SwiGLU / transpose", th);
+    TT_FATAL(th == 32 || ((th == 16 || th == 8) && !cfg.in0_amm && !cfg.ded && !hw::is_pair(epi.act) && !epi.tra &&
+                          !w.tr_tiles() && (!epi.bias || epi.bdt == Dt::BF16 || epi.bdt == Dt::FP32)),
+             "automatmul 1D: {}-row tiles need the tt in0 sender, no SwiGLU / transpose, a bf16 / fp32 bias", th);
     const std::optional<uint32_t> tdesc = th == 32 ? std::nullopt : std::optional<uint32_t>(th);
     const uint32_t otb = hw::out_tile_bytes(th, epi.odt);
     TT_FATAL(th == 32 || (otb % 64 == 0 && hw::dt_tile_bytes(epi.idt, th) % 64 == 0),
@@ -740,9 +741,9 @@ Mode1DProgram build_1d_program(
         pd.cbs.push_back(cb(Mt * ibw * in0_tb, box, 10, hw::dt_format(epi.idt), in0_tb));
     }
     if (bias) {
-        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);  // NAT: the bias's dtype
-        pd.cbs.push_back(cb(pcn * btb, box, CB_BIAS, hw::dt_format(epi.bdt), btb));
-        pd.cbs.push_back(cb(sh * sw * ptb, box, CB_BTMP, pfmt, ptb));
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, th);  // NAT: the bias's dtype (TINY2: the input's tile rows)
+        pd.cbs.push_back(cb(pcn * btb, box, CB_BIAS, hw::dt_format(epi.bdt), btb, tdesc));
+        pd.cbs.push_back(cb(sh * sw * ptb, box, CB_BTMP, pfmt, ptb, tdesc));
     }
     if (ded) {  // FAB: the dedicated sender's reader (RISCV_0, NoC0), kernel index 4
         KernelDescriptor k;

@@ -341,8 +341,8 @@ void kernel_main() {
                 if (last_out) {
                     cb_reserve_back(out_cb, out_sub_tiles);
 #if defined(AMM_SWIGLU) || defined(AMM_SFPU_ACT)
-#if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
-                    pack_reconfig_data_format(out_cb);
+#if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC or defined AMM_OUT_RECONF
+                    pack_reconfig_data_format(out_cb);  // (TINY2 AMM_OUT_RECONF: block-float tiles below 32 rows)
 #endif
 #ifdef PACKER_L1_ACC
                     pack_reconfig_l1_acc(0);
@@ -354,8 +354,8 @@ void kernel_main() {
 #endif
 #else
                     tile_regs_wait();
-#if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
-                    pack_reconfig_data_format(out_cb);
+#if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC or defined AMM_OUT_RECONF
+                    pack_reconfig_data_format(out_cb);  // (TINY2 AMM_OUT_RECONF: block-float tiles below 32 rows)
 #endif
 #ifdef PACKER_L1_ACC
                     pack_reconfig_l1_acc(0);

@@ -134,12 +134,20 @@ std::optional<PlanC> Planner::plan2d_sharded(uint32_t M, bool out_l1, uint32_t i
 }
 
 bool Planner::tiny2d_ok(uint32_t th) const {
-    const bool fdt = [](Dt d) { return d == Dt::BF16 || d == Dt::FP32; }(epi_.idt) &&
-                     (epi_.odt == Dt::BF16 || epi_.odt == Dt::FP32);
-    const bool wok = th == 16 || (th == 8 && (w_.wdtype == WeightDtype::BF16 || w_.wdtype == WeightDtype::FP32));
-    // (no bias: the tiny 1D / 2D programs do not fuse one, and a bias added after the call cannot run on th x 32
-    // output tiles (ttnn::add's binary_ng takes 32x32 tiles only, NAT6 R9b / R9d); TINY2, 2026-12-18)
-    return (th == 8 || th == 16) && fdt && wok && !hw::is_pair(epi_.act) && !epi_.tra && !epi_.bias && w_.batch == 1;
+    // TINY2 (DESIGN.md 2.74, NAT7-1): block-float th-row pages sit in 64 B-aligned CB slots (the 2D; plan1d keeps whole
+    // 64 B pages): a bf8 / bf4 16x32 activation (8x32 block-float activations: refused by tt-metal and matmul_io) and a
+    // bf8 / bf4 output at 8 / 16 rows
+    const auto any = [](Dt d) { return d == Dt::BF16 || d == Dt::FP32 || d == Dt::BF8 || d == Dt::BF4; };
+    const bool fdt = (epi_.idt == Dt::BF16 || epi_.idt == Dt::FP32 || (th == 16 && any(epi_.idt))) && any(epi_.odt);
+    // (8-row tiles with a block-float weight: tt-metal's 1D / 2D refuse them, its reuse config takes them, PCC 0.99999
+    // (F1, QB2 292973); the tiny 2D runs them right (QB2 292973 t2_sweep bfpw arm), so they are offered (TINY2, DESIGN.md
+    // 2.74; debug hook TINY8_BFPW=0: not, A / B)
+    const bool wok = th == 16 || (th == 8 && (w_.wdtype == WeightDtype::BF16 || w_.wdtype == WeightDtype::FP32 ||
+                                              debug::get_or("TINY8_BFPW", "") != "0"));
+    // TINY2 (NAT7-3): a bias fused in th x 32 tiles (bf16 / fp32: whole 64 B pages; mm2d_compute's bias pass); before,
+    // none (a bias added after the call cannot run on th x 32 output tiles: binary_ng takes 32x32 tiles only)
+    const bool bok = !epi_.bias || epi_.bdt == Dt::BF16 || epi_.bdt == Dt::FP32;
+    return (th == 8 || th == 16) && fdt && wok && bok && !hw::is_pair(epi_.act) && !epi_.tra && w_.batch == 1;
 }
 
 // _mm2d._cand_kw() + AutoMatmulWeight.epi_kw: the 2D families' candidate filters and output pricing for this weight and
@@ -223,16 +231,18 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         // NAT7: on th-row tiles the 2D model counts th-row tiles as its rows (Mt), each activation / output tile th / 32
         // of a 32-row one's bytes (atb, ocb, oscale), the partials th rows (cost2d out_l1), the math matmul_block's
         // tiny-tile pair (hw::mm_pair_cycles(th, ...)) on whole subblocks (mmb), the tt in0 sender (its TensorAccessor
-        // addresses th-row pages); no fused bias (the caller adds it, priced below as ROWS's)
+        // addresses th-row pages); the fused bias in th-row tiles (TINY2, NAT7-3)
         const uint32_t Mt = (M + th - 1) / th;
         cost2d::CandKw kw = cand_kw(tt_only);
         if (th != 32) {
             kw.th = th;
-            kw.atb = hw::dt_tile_bytes(epi_.idt, th);
-            kw.ocb = hw::out_tile_bytes(th, epi_.odt);
+            // (TINY2: block-float th-row tiles at their 64 B-aligned CB slot, as the program lays them out)
+            kw.atb = (hw::dt_tile_bytes(epi_.idt, th) + 63) / 64 * 64;
+            kw.ocb = (hw::out_tile_bytes(th, epi_.odt) + 63) / 64 * 64;
             kw.oscale = hw::out_scale(epi_.act, epi_.odt) * double(th) / 32.0;
             kw.mmb = true;
-            kw.bias = false;
+            kw.bias = epi_.bias && !hw::is_pair(epi_.act);
+            kw.bias_tb = hw::dt_tile_bytes(epi_.bdt, th);
             kw.tt_only = true;
         }
         const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
@@ -328,7 +338,9 @@ std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::o
                                      bool in_sharded) {
     const uint32_t Mt = (M + th - 1) / th;
     if (!(cost1d::mt_min(w_, epi_.tra || th != 32 || in_sharded) <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1 || w_.batch > 1 ||
-        (th != 32 && !tiny2d_ok(th))) {
+        (th != 32 && !tiny2d_ok(th)) ||
+        (th != 32 && (hw::dt_tile_bytes(epi_.idt, th) % 64 || hw::out_tile_bytes(th, epi_.odt) % 64))) {  // (TINY2: the 1D
+        // program keeps whole 64 B th-row pages; block-float ones go to the 2D's aligned slots)
         return std::nullopt;
     }
     const auto key = std::make_tuple(M, in_l1, out_l1, th, in_sharded);
@@ -458,9 +470,6 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         if (!p || (th && *th != 32 && !tiny2d_ok(*th))) {
             throw std::invalid_argument("no 1D config");
         }
-        if (th && *th != 32 && epi_.bias) {  // NAT7: tiny tiles: the bias added after the call
-            p->t_us += bias_add_us(M, w_.N, epi_.odt);
-        }
         return {*p, {*p}};
     }
     if (th && *th != 8 && *th != 16 && *th != 32) {
@@ -468,9 +477,11 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     }
     // (NAT-4: 16-row tiles in one band up to BANDS_MAX_M: tt-metal's 1D / 2D / reuse take them at any M. TINY
     // (DESIGN.md 2.71): 8-row tiles in one band of up to 16 tile rows too (M <= 128), now that their spill and K split
-    // run on the 8-row tiles themselves; before, only M <= 32 without a spill. NAT7: above the caps the 1D / 2D programs
-    // on tiny tiles (tiny2d), no BANDS)
-    const bool over_cap = th && ((*th == 8 && M > TINY8_MAX_M) || (*th == 16 && M > BANDS_MAX_M));
+    // run on the 8-row tiles themselves; before, only M <= 32 without a spill. NAT7: above the caps, the tiny 1D / 2D)
+    // (TINY2 hook TINY_P=1: tiny tiles in P > 1 BANDS bands at any M, the experiment for calls the tiny 1D / 2D cannot
+    // take: a bias, a block-float activation or output, an 8-row tile with a block-float weight)
+    const bool tiny_p = tiny && debug::get_or("TINY_P", "") == "1";
+    const bool over_cap = !tiny_p && th && ((*th == 8 && M > TINY8_MAX_M) || (*th == 16 && M > BANDS_MAX_M));
     if (over_cap && !tiny2d) {
         throw std::invalid_argument("tiny tiles above M = 128 (8-row) / 256 (16-row)");
     }
@@ -485,9 +496,6 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         auto p = plan2d(M, in_l1, out_l1, std::nullopt, th.value_or(32));
         if (!p || (tiny && !tiny2d)) {
             throw std::invalid_argument("no 2D config");
-        }
-        if (tiny && epi_.bias) {  // NAT7: the tiny-tile 2D adds a bias after the call
-            p->t_us += bias_add_us(M, w_.N, epi_.odt);
         }
         return {*p, {*p}};
     }
@@ -518,7 +526,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     e.idt = epi_.idt;
     e.bias = epi_.bias;
     e.bdt = epi_.bdt;
-    if ((!fnone || M <= BANDS_MAX_M) && !tiles_only && !over_cap) {
+    if ((!fnone || M <= BANDS_MAX_M || tiny_p) && !tiles_only && !over_cap) {
         const auto G = w_.live();
         for (uint32_t P = 1; P <= w_.gy; ++P) {
             if (fP && P != *fP) {
@@ -635,9 +643,6 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         for (auto pt : {plan2d(M, in_l1, out_l1, std::nullopt, *th),
                         (one_d || cost1d::enabled()) ? plan1d(M, in_l1, out_l1, std::nullopt, *th) : std::nullopt}) {
             if (pt) {
-                if (epi_.bias) {  // added after the call (no fused bias on tiny tiles), priced as ROWS's
-                    pt->t_us += bias_add_us(M, hw::is_pair(epi_.act) ? w_.n_half : w_.N, epi_.odt);
-                }
                 cands.push_back(*pt);
             }
         }
