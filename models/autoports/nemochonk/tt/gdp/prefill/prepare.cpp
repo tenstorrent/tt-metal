@@ -53,23 +53,30 @@ ALWI void conv() {
 }
 
 #if defined(NEMO_HALF_DECAY) && defined(TRISC_MATH)
-// For each upper face, destinations 0 and 1 hold eight pairs of rows.
-// Duplicate each pair into two consecutive pairs. Descending order keeps
-// source registers live until their last use. Face 2 is 16 vectors below 0.
-template <int tile>
-inline void duplicate_decay_rows() {
-#pragma GCC unroll 8
-    for (int i = 7; i >= 0; --i) {
-        const auto v = sfpi::vFloat(sfpi::dst_reg[32 * tile + i]);
-        const int offset = 32 * tile + (i >= 4 ? 8 : 0) + 2 * i;
-        sfpi::dst_reg[offset] = v;
-        sfpi::dst_reg[offset + 1] = v;
-    }
+// One SFPU register covers four face rows and eight columns. Transpose
+// four copies of each column band so each source row fills its own band.
+// Process rows 4..7 first because rows 0..3 overwrite both source bands.
+template <int src, int dst>
+ALWI void expand_decay_band() {
+    sfpi::vFloat a = sfpi::dst_reg[src], b = a, c = a, d = a;
+    sfpi::vFloat e = sfpi::dst_reg[src + 1], f = e, g = e, h = e;
+    sfpi::subvec_transp(a, b, c, d, e, f, g, h);
+    sfpi::dst_reg[dst] = a;
+    sfpi::dst_reg[dst + 1] = e;
+    sfpi::dst_reg[dst + 2] = b;
+    sfpi::dst_reg[dst + 3] = f;
+    sfpi::dst_reg[dst + 4] = c;
+    sfpi::dst_reg[dst + 5] = g;
+    sfpi::dst_reg[dst + 6] = d;
+    sfpi::dst_reg[dst + 7] = h;
 }
 
 inline void expand_decay_faces() {
-    duplicate_decay_rows<0>();
-    duplicate_decay_rows<1>();
+    // The same face program runs on the left and right 16 columns.
+    expand_decay_band<2, 16>();
+    expand_decay_band<0, 0>();
+    expand_decay_band<34, 48>();
+    expand_decay_band<32, 32>();
 }
 #endif
 

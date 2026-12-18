@@ -166,11 +166,11 @@ void kernel_main() {
             c[row + r / 16 * 256 + r % 16] = r % 4 == 3 ? 0x42a0 : x[(r / 4) * 1024 + 704 + r % 4];
 #ifdef NEMO_HALF_DECAY
             // The diagonal beta entries above still use all 32 rows.
-            // Store one pair of identical decay rows per time step.
-            if (r >= 16) {
+            // Store one decay row for each time. The SFPU broadcasts it after exp.
+            if (r >= 8) {
                 continue;
             }
-            constexpr uint32_t rows_per_time = 2;
+            constexpr uint32_t rows_per_time = 1;
 #else
             constexpr uint32_t rows_per_time = 4;
 #endif

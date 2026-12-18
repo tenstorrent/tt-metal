@@ -185,7 +185,13 @@ void kernel_main() {
         // only its historical pages, skipping the final page whenever it
         // contains the key still being projected. The ring is empty here
         // and can hold all outstanding writes before the first IQ arrives.
+#ifdef NEMO_SINGLE_HISTORY
+        // Replicated history at B1 uses all 64 workers. Each core
+        // has one stripe, and the same exclusion of the newest key.
+        static_assert(batch == 1 && N == 64 && GROUPS == 1 && block == 32 && QUERY_GROUP == 8);
+#else
         static_assert(batch == 16 && N == 16 && GROUPS == 4 && block == 32);
+#endif
         uint32_t early_pages = 0;
         if (count > TOPK) {
             const uint32_t first = stripe_start(count, id);

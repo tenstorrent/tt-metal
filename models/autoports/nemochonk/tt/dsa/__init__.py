@@ -191,7 +191,12 @@ def bind(
         assert ik_cache.shape[-2] % block_size == 0
         cache_options.extend([("NEMO_KEY_BURST", str(key_burst)), ("NEMO_KEY_ROWS", str(ik_cache.shape[-2]))])
     if prefetch_keys:
-        assert bins and batch == 16 and groups == 4 and block_size == 32 and not cache.TILED_INDEX
+        if batch == 1:
+            assert index_mode == "all_digits" and not (stream or tp_digits or tagged)
+            assert groups == 1 and block_size == 32 and not cache.TILED_INDEX
+            cache_options.append(("NEMO_SINGLE_HISTORY", "1"))
+        else:
+            assert bins and batch == 16 and groups == 4 and block_size == 32 and not cache.TILED_INDEX
         assert 0 < prefetch_keys <= 16
         cache_options.append(("NEMO_PREFETCH_KEYS", str(prefetch_keys)))
     if key_vc is not None or log_key_vc:

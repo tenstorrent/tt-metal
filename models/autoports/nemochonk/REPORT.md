@@ -1,4 +1,4 @@
-Current item: Strip redundant SFPU setup from ordered expert reduction | Started 2026-12-18T18:05:44Z | Next: Audit 4096-row critical paths | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Overlap single-user 32K history reads with projection | Started 2026-12-18T18:08:16Z | Next: Measure two-phase BFP8_B decode at B16 | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1659,3 +1659,7 @@ Job 1797616451 measured 429.88 µs for XOR cache page order at 1048575 vs 516.31
 Long attention threshold masks, see tt/dsa/prefill/MULTICAST.md for exactness construction, bound and host tests. In 1797616034 26.49 µs/token at 811008. Remove comparisons on at most 811008−2048 rejected scores per query, no change to the screening threshold. Replay with the same carry and confirm exact positions and BF16 outputs.
 
 18:05 UTC. Ordered expert reduction estimate 0.13 h. L27 1797616177 last group W2 8672 µs, final sum 9087. Last panel contains 16 rows per worker. Between 2978 and 9087 µs each 256-row panel takes about 383 µs (12 µs/row), including waits for W2. A sum row incurs 10 copy initializations, 10 scale and 9 add calls operating on full tiles. Fuse three scale+add pairs at a time, explicitly rounding each product and reading coefficients in the original order. At 400 cycles removed per pair expect 2.67 µs per row, ~43 µs at the tail, up to 415 µs if earlier sums crowd the queue. This is only expected to help end-to-end at T4096 once the shared side has slack.
+
+18:07 UTC. 1797617138 GDP 4096 control 3979.96 µs then bit 62 failed relative error 0.195212. A simulated 2×16 register used the wrong element ordering. The revised 4×8 host simulation matches 9437184 values. Repeat the full control and run. 1797617077 row gather 0/1/2/3 L5 10200/10178/10243/10179 and L27 10299/10299/10348/10281 µs, leave unchanged. 1797617218 B16 exact two-pass vs four on input-group aligned BFP8_B at L5/27/61 saved 16.41/18.13/8.85 µs, expected ~0.40 ms at 28 expert layers with similar selections. Compare integrated steps next.
+
+At 32768 the single-user index scan is 27.1 µs including 13.6 µs of stalls (L5 1797610940). Its 8 MiB of historical pages cost at least 16.384 µs from DRAM, shared with projections. A preload of 2/4/8/12/16 pages per worker while waiting for the projected query could hide up to the 13.6 µs per layer, or about 0.109 ms per step. Require an exact match of cache writes including boundary rows. Estimate 0.05 h.

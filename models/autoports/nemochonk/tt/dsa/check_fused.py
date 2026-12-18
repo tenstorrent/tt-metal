@@ -144,7 +144,7 @@ def run(mesh, args, order=None):
             args.histogram,
             args.probability,
             args.key_networks,
-            args.prefetch_keys,
+            args.ahead_pages if args.batch == 1 else args.prefetch_keys,
             args.key_bursts,
         ):
             layer.stage.key_burst = burst
@@ -328,6 +328,7 @@ def main():
     parser.add_argument("--histogram", nargs="+", type=int, choices=range(4), default=[Attention.histogram])
     parser.add_argument("--probability", type=int, nargs="+", choices=range(4), default=[Attention.probability])
     parser.add_argument("--key-bursts", type=int, nargs="+", choices=key_bursts.WIDTHS, default=[1])
+    parser.add_argument("--ahead-pages", type=int, nargs="+", choices=range(17), default=[0])
     parser.add_argument("--prefetch-keys", type=int, nargs="+", choices=range(17), default=[0])
     parser.add_argument("--key-networks", type=int, nargs="+", choices=range(8), default=[0])
     layouts = parser.add_mutually_exclusive_group()
@@ -344,6 +345,10 @@ def main():
         args.key_bursts[0] != 1 or args.batch != 1 or not (args.check_cache or args.check_packed_cache)
     ):
         parser.error("Key bursts require B1, KV publication checks, and a leading 1 KiB control")
+    if any(args.ahead_pages) and (
+        args.ahead_pages[0] or args.modes != ["all_digits"] or args.batch != 1 or not args.check_cache
+    ):
+        parser.error("Use --ahead-pages 0 N with --check-cache --modes all_digits --batch 1")
     if any(args.prefetch_keys) and (args.prefetch_keys[0] or args.modes != ["heads_bins"] or args.batch != 16):
         parser.error("Use --prefetch-keys 0 N with --modes heads_bins --batch 16")
     if args.check_cache and args.compressed:
