@@ -3,7 +3,7 @@
 # (served_check.py) and tt-inference-server's API parameter suite, then stop the server it started.
 #
 #   scripts/served_check.sh [--standin] [--name TAG] [--long-tokens N] [--skip-probe] [--skip-api] [--keep]
-#                           [--timeout S]   (server job limit, default 5400 s)
+#                           [--timeout S]   (server job limit, default 600 s: the shared device queue takes jobs of <= 10 min; API_TIMEOUT env bounds the API suite, default 420 s)
 #
 # Results: $LOGDIR/served_check.json, $LOGDIR/api/parameter_report_vllm_chat_completions.json, $LOGDIR/api/pytest.log,
 # $LOGDIR/summary.json ($LOGDIR is the server run's log directory, see serve.sh).
@@ -13,7 +13,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 TT_METAL=$(cd "$HERE/../../../.." && pwd)
 PY=$TT_METAL/python_env/bin/python
 SUITE=/home/ttuser/bringup-gemma4-12b-p150/work/tt-inference-server
-NAME=check; STANDIN=(); LONG=10000; PROBE=1; API=1; KEEP=0; TIMEOUT=5400
+NAME=check; STANDIN=(); LONG=10000; PROBE=1; API=1; KEEP=0; TIMEOUT=600; API_TIMEOUT=${API_TIMEOUT:-420}
 while [ $# -gt 0 ]; do
   case $1 in
     --standin) STANDIN=(--standin) ;;
@@ -43,7 +43,7 @@ fi
 if [ $API = 1 ]; then
   mkdir -p "$LOGDIR/api"
   git -C "$SUITE" rev-parse HEAD > "$LOGDIR/api/suite_commit.txt"
-  (cd "$SUITE" && PYTHONPATH=$SUITE timeout 3600 .venv/bin/python -m pytest llm_module/test_vllm_chat_completions.py -q \
+  (cd "$SUITE" && PYTHONPATH=$SUITE timeout "$API_TIMEOUT" .venv/bin/python -m pytest llm_module/test_vllm_chat_completions.py -q \
      -p no:cacheprovider --endpoint-url "$URL/v1/chat/completions" --model-name "$MODEL" \
      --output-path "$LOGDIR/api" --task-name vllm_chat_completions) > "$LOGDIR/api/pytest.log" 2>&1 || RC=1
   tail -30 "$LOGDIR/api/pytest.log"
