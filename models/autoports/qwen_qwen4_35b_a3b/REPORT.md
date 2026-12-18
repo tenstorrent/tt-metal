@@ -1,6 +1,6 @@
 # Qwen/Qwen4-35B-A3B on p300 (1×2 Blackhole, TP=2)
 
-**Status:** current: one-program decoder layers (agent), long-context decode defect (harness+QSA), serving on fused decoder (adapter), prefill fast path (agent) | started 2026-12-18T16:26Z | next: served checks, 128/128, short evals | decode DRAM util @ b1/32K: 0.327 (12.62 ms)
+**Status:** current: QSA B=32/32K stage floors (agent), MoE batch-invariant map (agent), prefill post-capture allocation fix (agent, serving blocker), deepswe-short + long agentic accuracy text (adapter, harness) | started 2026-12-18T20:15Z | next: deepswe-short on a root with the chip-1 prefill fix, long agentic accuracy at 32K, prefill FPU table | decode DRAM util @ b1/32K: 0.335 (12.32 ms, before resident blob; 4K now 11.65 ms)
 
 (Full report is filled in as the run progresses; outcome sections below are current, running notes at the end.)
 
