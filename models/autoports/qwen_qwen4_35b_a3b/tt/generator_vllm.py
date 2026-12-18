@@ -443,10 +443,10 @@ class FusedDecodeBackend(DecodeBackend):
         self.t = dict(inputs=0.0, read=0.0, ple=0.0, emb_up=0.0, call=0.0, gap=0.0)
         self.n_gap = 0
         self._t_end = None
-        # Host waits for each step's end before the next is enqueued: without it, back-to-back exec_b -> exec_a hangs
-        # within a few steps (GDN / all-reduce wait, logs/vllm_fused_test*.log.triage). Costs ~0: read_tokens after
-        # exec_a already blocks every step. QWEN4_FUSED_SYNC=0 restores the plain enqueue (diagnosis).
-        self.sync_each = os.environ.get("QWEN4_FUSED_SYNC", "1") == "1"
+        # QWEN4_FUSED_SYNC=1: host waits for each step's end before the next is enqueued. Was the workaround for the
+        # decode hang (a DM RISC exiting with a NOC ack in flight; fixed in the kernels, fb557422f10 / 3f4b190848b /
+        # 601c77e4f1e); off by default since (SERVING_NOTES 7.2).
+        self.sync_each = os.environ.get("QWEN4_FUSED_SYNC", "0") == "1"
 
     def warmup(self, enable_trace):
         for B, d in self.dec.items():
@@ -670,7 +670,14 @@ class Qwen4ForCausalLM:
         self.decode_snapshots = os.environ.get("QWEN4_DECODE_SNAPSHOTS", "1") == "1"
         self.snapshot_split = os.environ.get("QWEN4_SNAPSHOT_SPLIT", "1") == "1"
         self.stats = dict(
-            prefill_rows=0, prefill_tokens=0, prefill_s=0.0, continuations=0, restores=0, recompute=0, block_mismatch=0
+            prefill_rows=0,
+            prefill_tokens=0,
+            prefill_s=0.0,
+            continuations=0,
+            restores=0,
+            recompute=0,
+            block_mismatch=0,
+            deferred_tail_tokens=0,
         )
         self.host_decode_steps = 0
         self.decode_steps = 0
@@ -805,8 +812,11 @@ class Qwen4ForCausalLM:
             h = self.hist[slot]
             if s == 0:
                 self.hist[slot] = []
-            elif h is not None and len(h) == s and h == toks[:s]:
+            elif h is not None and s - BLOCK < len(h) <= s and h == toks[: len(h)]:
+                # continuation; len(h) < s: the previous chunk's unaligned tail was deferred (below), run it now
                 self.stats["continuations"] += 1
+                self.stats["deferred_tail_tokens"] += s - len(h)
+                s = len(h)
             else:
                 tokkey = prefix_key(toks, s)
                 snap = _STORE.get(snap_key(tokkey, self.state.page_table[slot, : s // BLOCK]))
@@ -824,6 +834,16 @@ class Qwen4ForCausalLM:
                     self.stats["recompute"] += 1
                     self.hist[slot] = []
                     s = 0
+            if not mask[i] and e % BLOCK:
+                # A non-final chunk: run only up to its last block boundary and defer the tail to the next chunk, so
+                # every prefill run starts block-aligned (the shape-stable prefill path; an unaligned start compiles
+                # a new program after the decode capture). Nothing reads this row's state before its next chunk.
+                e_run = e // BLOCK * BLOCK
+                if e_run > s:
+                    self._run(toks[s:e_run], slot, s)
+                self.stats["prefill_rows"] += 1
+                self.stats["prefill_tokens"] += max(e_run - s, 0)
+                continue
             lg = self._run(toks[s:e], slot, s)
             if mask[i]:
                 out[i, 0] = lg
@@ -902,15 +922,27 @@ class Qwen4ForCausalLM:
         t0 = time.time()
         slot = 0
         self.state.page_table[slot, :] = 0  # all rows of the scratch request land in block 0 (vLLM's null block)
-        lens = [int(x) for x in os.environ.get("QWEN4_WARMUP_LENS", "100,2048").split(",") if x]
-        for n in lens:
-            toks = [int(t) for t in torch.randint(0, VOCAB, (n,))]
-            self.P.prefill(toks, slot, 0)
-            self.P.prefill(toks[:1], slot, n)  # continuation path (T=1 at an unaligned position = scaffold decode)
+        if isinstance(self.backend, FusedDecodeBackend) or os.environ.get("QWEN4_WARMUP_SHAPES") == "1":
+            # every program a prefill chunk can run, before the decode trace capture (MODEL_LIFECYCLE: no compile or
+            # allocation after capture; the trace allocation tracker refuses the replay otherwise)
+            max_ctx = int(os.environ.get("QWEN4_WARMUP_MAX_CTX", self.max_seq_len))
+            n0 = self.mesh.num_program_cache_entries()
+            self.P.warmup_shapes(max_ctx=max_ctx, max_chunk=self.P.max_chunk, slot=slot, log=log.info)
+            what = (
+                f"warmup_shapes(max_ctx={max_ctx}, max_chunk={self.P.max_chunk}), "
+                f"{self.mesh.num_program_cache_entries() - n0} programs"
+            )
+        else:
+            lens = [int(x) for x in os.environ.get("QWEN4_WARMUP_LENS", "100,2048").split(",") if x]
+            for n in lens:
+                toks = [int(t) for t in torch.randint(0, VOCAB, (n,))]
+                self.P.prefill(toks, slot, 0)
+                self.P.prefill(toks[:1], slot, n)  # continuation path (T=1 at an unaligned position = scaffold decode)
+            what = f"lengths {lens} + T=1 continuation"
         self.ttnn.synchronize_device(self.mesh)
         self.hist[slot] = None
         self.state.ple_ctx.pop(slot, None)
-        log.info("prefill warmup (lengths %s + T=1 continuation) %.1f s", lens, time.time() - t0)
+        log.info("prefill warmup (%s) %.1f s", what, time.time() - t0)
 
     def warmup_model_decode(
         self,
@@ -949,8 +981,9 @@ class Qwen4ForCausalLM:
         elif isinstance(b, FusedDecodeBackend):
             extra = " " + b.stats()
         log.info(
-            "stats: %s snapshots %s decode steps %d host-sampled %d%s",
+            "stats: %s prefill unaligned %s snapshots %s decode steps %d host-sampled %d%s",
             self.stats,
+            self.P.stats.get("unaligned") if self.P is not None else None,
             _STORE.stats,
             self.decode_steps,
             self.host_decode_steps,

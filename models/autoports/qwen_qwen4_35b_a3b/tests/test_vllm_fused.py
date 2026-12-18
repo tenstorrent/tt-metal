@@ -20,6 +20,8 @@ MODEL = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(MODEL, "tt"))
 os.environ["QWEN4_DECODE_BACKEND"] = "fused"
 os.environ.setdefault("QWEN4_WARMUP_LENS", "128")
+os.environ.setdefault("TT_METAL_TRACE_ALLOC_TRACKING", "1")
+os.environ.setdefault("QWEN4_WARMUP_MAX_CTX", "4096")  # as served: refuse a replay after a late allocation
 
 import generator_vllm as G  # noqa: E402
 from tt.fused.common import open_q4_mesh  # noqa: E402
@@ -103,6 +105,23 @@ def main():
             flush=True,
         )
         print(f"[info] {ad.backend.stats()}", flush=True)
+        # host-sampled step: logits trace, argmax == the device greedy token of the same step
+        pos = N_IN + len(gen) - 1
+        lgd = ad.decode_forward(
+            torch.tensor([[gen[-1]]]),
+            torch.tensor([pos]),
+            pt,
+            None,
+            read_from_device=True,
+            sampling_params=None,
+            reload_inputs=True,
+            reload_page_table=False,
+            reload_sampling_params=False,
+            reset_sampling_state=False,
+        )
+        finite = bool(torch.isfinite(lgd).all())
+        h_id = int(lgd[0, 0].argmax())
+        print(f"[stats] prefill unaligned {ad.P.stats.get('unaligned')}", flush=True)
         # teacher-forced check in another slot / blocks
         seq = prompt + gen
         pt2 = torch.arange(300, 300 + W, dtype=torch.int32).reshape(1, W)
@@ -125,22 +144,6 @@ def main():
             flush=True,
         )
         ok &= div is None or div >= 16
-        # host-sampled step: logits trace, argmax == the device greedy token of the same step
-        pos = N_IN + len(gen) - 1
-        lgd = ad.decode_forward(
-            torch.tensor([[gen[-1]]]),
-            torch.tensor([pos]),
-            pt,
-            None,
-            read_from_device=True,
-            sampling_params=None,
-            reload_inputs=True,
-            reload_page_table=False,
-            reload_sampling_params=False,
-            reset_sampling_state=False,
-        )
-        finite = bool(torch.isfinite(lgd).all())
-        h_id = int(lgd[0, 0].argmax())
         # compare with the teacher-forced prefill of prompt + gen at that position (fresh slot 6, own blocks)
         ad.set_page_table(6, torch.arange(500, 500 + W, dtype=torch.int32))
         r_id = int(ad.P.prefill(seq, 6, 0).argmax())
