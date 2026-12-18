@@ -30,11 +30,10 @@ inline RandStream dropout_stream{};
 inline void _calculate_dropout_sfp_rows_() {
     TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0 /* dest_reg */);
     TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_0, p_sfpu::LREG0, 0 /* mod1 */);
-    TTI_SFPIADD(0 /* imm12 */, p_sfpu::LREG4, p_sfpu::LREG5, SFPIADD_MOD1_IMM_NO_CC);          // x = index
-    TTI_SFPSHFT(MIX_SHIFT_R8, p_sfpu::LREG5, p_sfpu::LREG6, SFPSHFT_MOD1_IMM_SRC_C);           // t = x >> 8
-    _rand_mix_<p_sfpu::LREG5, p_sfpu::LREG6, p_sfpu::LREG3>([] {                               // LREG3 = random
-        TTI_SFPIADD(RAND_INDEX_STRIDE, p_sfpu::LREG4, p_sfpu::LREG4, SFPIADD_MOD1_IMM_NO_CC);  // next pass's index
-    });
+    TTI_SFPSHFT(MIX_SHIFT_R16, p_sfpu::LREG4, p_sfpu::LREG3, SFPSHFT_MOD1_IMM_SRC_C);              // x = index >> 16
+    TTI_SFPXOR(p_sfpu::LREG4, p_sfpu::LREG3);                                                      // x ^= index
+    TTI_SFPIADD(RAND_INDEX_STRIDE, p_sfpu::LREG4, p_sfpu::LREG4, SFPIADD_MOD1_IMM_NO_CC);          // next pass's index
+    _rand_mix_<p_sfpu::LREG3, p_sfpu::LREG5, p_sfpu::LREG6>();                                     // LREG3 = random
     TTI_SFPSETSGN(SFPSETSGN_SIGN_POSITIVE, p_sfpu::LREG3, p_sfpu::LREG3, SFPSETSGN_MOD1_ARG_IMM);  // rand &= 0x7FFFFFFF
     TTI_SFPIADD(0 /* imm12 */, p_sfpu::LREG2, p_sfpu::LREG3, p_sfpiadd::MOD1_SUB_CC_GTE0);  // CC = (prob - rand >= 0)
     TTI_SFPMOV(p_sfpu::LCONST_0, p_sfpu::LREG0, 0 /* mod1 */);

@@ -34,11 +34,8 @@ constexpr std::uint32_t SFPSETSGN_MOD1_SIGN_FROM_IMM = 1;
 constexpr std::uint32_t FP16B_TWO_POW_NEG_31 = 0x3000;
 
 // 12-bit two's-complement shift immediates; negative = right shift.
-constexpr std::uint32_t MIX_SHIFT_R8 = (-8) & 0xFFF;
 constexpr std::uint32_t MIX_SHIFT_R16 = (-16) & 0xFFF;
-constexpr std::uint32_t MIX_SHIFT_L8 = 8;
-constexpr std::uint32_t MIX_SHIFT_R14 = (-14) & 0xFFF;
-constexpr std::uint32_t MIX_SHIFT_R9 = (-9) & 0xFFF;
+constexpr std::uint32_t MIX_SHIFT_R13 = (-13) & 0xFFF;
 constexpr std::uint32_t MIX_SHIFT_L9 = 9;
 
 constexpr std::uint32_t FP32_EXP_SHIFT = 23;
@@ -48,13 +45,11 @@ constexpr std::uint32_t NORMALIZATION_EXPONENT = 31;
 constexpr std::uint32_t FP32_HALF_BITS = 16;
 constexpr std::uint32_t FP32_HALF_MASK = 0xFFFF;
 
-// Body = head (finish_mix + SFPCAST + SFPSETSGN) + tail (SFPIADD, SFPMAD, SFPSHFT, SFPSTORE); the
+// Body = head (x ^= index, mix, SFPCAST, SFPSETSGN) + tail (SFPIADD, SFPMAD, SFPSHFT, SFPSTORE); the
 // per-row-normalize path issues SFPMULI between the two replays.
-constexpr std::uint32_t RAND_SHIFT_XOR_LEN = 2;
-constexpr std::uint32_t RAND_HI_MUL_LEN = 5;
-constexpr std::uint32_t RAND_FINISH_MIX_LEN = 1 + RAND_SHIFT_XOR_LEN + 3 + 2 * RAND_SHIFT_XOR_LEN + RAND_HI_MUL_LEN;
+constexpr std::uint32_t RAND_MIX_LEN = 12;
 constexpr std::uint32_t RAND_TO_UNIT_LEN = 2;
-constexpr std::uint32_t RAND_HEAD_LEN = RAND_FINISH_MIX_LEN + RAND_TO_UNIT_LEN;
+constexpr std::uint32_t RAND_HEAD_LEN = 1 + RAND_MIX_LEN + RAND_TO_UNIT_LEN;
 constexpr std::uint32_t RAND_TAIL_LEN = 4;
 constexpr std::uint32_t RAND_REPLAY_SLOT = 0;
 constexpr std::uint32_t RAND_TAIL_SLOT = RAND_REPLAY_SLOT + RAND_HEAD_LEN;
@@ -103,20 +98,6 @@ inline void _rand_stream_ensure_seeded_(RandStream& stream) {
     _rand_stream_seed_(stream, regfile[p_gpr_math::RNG_SEED] + launch * RAND_LAUNCH_STEP);
 }
 
-// dst = (src << SHIFT) ^ src
-template <std::uint32_t SHIFT, std::uint32_t SRC, std::uint32_t DST>
-inline void _rand_shift_xor_() {
-    TTI_SFPSHFT(SHIFT, SRC, DST, SFPSHFT_MOD1_IMM_SRC_C);
-    TTI_SFPXOR(SRC, DST);
-}
-
-// x ^= x << SHIFT, through TMP
-template <std::uint32_t SHIFT, std::uint32_t X, std::uint32_t TMP>
-inline void _rand_xor_shift_in_place_() {
-    TTI_SFPSHFT(SHIFT, X, TMP, SFPSHFT_MOD1_IMM_SRC_C);
-    TTI_SFPXOR(TMP, X);
-}
-
 template <std::uint32_t LREG>
 inline void _rand_load_fp32_(const std::uint32_t bits) {
     TT_SFPLOADI(LREG, sfpi::SFPLOADI_MOD0_LOWER, bits & FP32_HALF_MASK /* imm16 */);
@@ -132,38 +113,39 @@ inline void _rand_begin_face_(RandStream& stream) {
     stream.counter += ITERATIONS * RAND_INDEX_STRIDE;
 }
 
-// Bijective 32-bit mixer: OUT = mix(x). Entry: X = x, T = x >> 8. Clobbers X and T; needs LREG7 = multiplier.
-// `fill` goes in the first SFPMUL24's latency shadow (TEN-4581 / TEN-4605) and must not touch X, T or OUT.
-template <std::uint32_t X, std::uint32_t T, std::uint32_t OUT, typename Fill>
-inline void _rand_mix_(Fill fill) {
+// One round: x ^= hi23(x * M) ^ (lo23(x * M) << 9). Both MUL24s read x before it changes, and each
+// consumer sits two instructions after its MUL24 (TEN-4581 / TEN-4605), so no NOP is needed.
+template <std::uint32_t X, std::uint32_t T, std::uint32_t U>
+inline void _rand_mul_round_() {
+    TTI_SFPMUL24(X, MIX_MULTIPLIER_LREG, T, sfpi::SFPMUL24_MOD1_UPPER);  // t = product[45:23]
+    TTI_SFPMUL24(X, MIX_MULTIPLIER_LREG, U, sfpi::SFPMUL24_MOD1_LOWER);  // u = product[22:0]
     TTI_SFPXOR(T, X);
-    _rand_shift_xor_<MIX_SHIFT_R16, X, T>();
-    TTI_SFPMUL24(T, MIX_MULTIPLIER_LREG, OUT, sfpi::SFPMUL24_MOD1_LOWER);
-    fill();
-    TTI_SFPSETMAN(0 /* imm12_math */, T, OUT, 0 /* instr_mod1 */);  // restore t[31:23]
-    _rand_xor_shift_in_place_<MIX_SHIFT_L8, OUT, T>();
-    _rand_xor_shift_in_place_<MIX_SHIFT_R14, OUT, T>();
-    // The steps above leave the top bits weakly mixed for counter input: multiply them too.
-    TTI_SFPSHFT(MIX_SHIFT_R9, OUT, T, SFPSHFT_MOD1_IMM_SRC_C);                  // t = o >> 9
-    TTI_SFPMUL24(T, MIX_MULTIPLIER_LREG, T, sfpi::SFPMUL24_MOD1_LOWER);         // t = low23(t * M)
-    TTI_SFPNOP(0 /* srcs_wr_done */, 0 /* srcs_rd_done */, 0 /* dest_done */);  // MUL24 shadow
-    TTI_SFPSHFT(MIX_SHIFT_L9, T, T, SFPSHFT_MOD1_IMM_SRC_C);                    // t <<= 9
-    TTI_SFPXOR(T, OUT);                                                         // o ^= t
+    TTI_SFPSHFT(MIX_SHIFT_L9, U, U, SFPSHFT_MOD1_IMM_SRC_C);
+    TTI_SFPXOR(U, X);
 }
 
+// 32-bit mixer, in place: X = mix(X). Entry: X = idx ^ (idx >> 16). Clobbers T and U; needs LREG7 = multiplier.
+template <std::uint32_t X, std::uint32_t T, std::uint32_t U>
+inline void _rand_mix_() {
+    _rand_mul_round_<X, T, U>();
+    TTI_SFPSHFT(MIX_SHIFT_R13, X, T, SFPSHFT_MOD1_IMM_SRC_C);
+    TTI_SFPXOR(T, X);
+    _rand_mul_round_<X, T, U>();
+}
+
+// Entry: LREG3 = this pass's index, LREG0 = index >> 16.
 inline void _rand_row_head_() {
-    // LREG3 = index; the first MUL24 shadow steps it to the next pass.
-    _rand_mix_<p_sfpu::LREG0, p_sfpu::LREG5, p_sfpu::LREG4>(
-        [] { TTI_SFPIADD(RAND_INDEX_STRIDE, p_sfpu::LREG3, p_sfpu::LREG3, SFPIADD_MOD1_IMM_NO_CC); });
-    TTI_SFPCAST(p_sfpu::LREG4, p_sfpu::LREG6, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);  // bit 31 lands in the sign
+    TTI_SFPXOR(p_sfpu::LREG3, p_sfpu::LREG0);  // x = index ^ (index >> 16)
+    _rand_mix_<p_sfpu::LREG0, p_sfpu::LREG5, p_sfpu::LREG4>();
+    TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG6, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);  // bit 31 lands in the sign
     TTI_SFPSETSGN(0 /* imm12_math: positive */, p_sfpu::LREG6, p_sfpu::LREG6, SFPSETSGN_MOD1_SIGN_FROM_IMM);
 }
 
-// SFPIADD and SFPSHFT start the next row's mix inside the MAD's latency shadow.
+// SFPIADD and SFPSHFT set up the next pass inside the MAD's latency shadow.
 inline void _rand_row_tail_() {
-    TTI_SFPIADD(0 /* imm12_math */, p_sfpu::LREG3, p_sfpu::LREG0, SFPIADD_MOD1_IMM_NO_CC);  // x = next index
+    TTI_SFPIADD(RAND_INDEX_STRIDE, p_sfpu::LREG3, p_sfpu::LREG3, SFPIADD_MOD1_IMM_NO_CC);  // next pass's index
     TTI_SFPMAD(p_sfpu::LREG6, p_sfpu::LREG1, p_sfpu::LREG2, p_sfpu::LREG6, 0 /* instr_mod1 */);
-    TTI_SFPSHFT(MIX_SHIFT_R8, p_sfpu::LREG0, p_sfpu::LREG5, SFPSHFT_MOD1_IMM_SRC_C);
+    TTI_SFPSHFT(MIX_SHIFT_R16, p_sfpu::LREG3, p_sfpu::LREG0, SFPSHFT_MOD1_IMM_SRC_C);  // index >> 16
     TTI_SFPSTORE(p_sfpu::LREG6, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_6, 0 /* done */, 0 /* dest_reg_addr */);
 }
 
@@ -177,7 +159,7 @@ inline void init_rand(const std::uint32_t seed) {
 /**
  * @brief Overwrite one face of Dest with uniform draws from [from, from + scale] (FP32 bit patterns).
  * @note Without init_rand in this launch, continues the persistent stream. Programs ADDR_MOD_6 and
- *       re-records replay slots 0-20 every call (record-only, TEN-4690), so other ops may use either
+ *       re-records replay slots 0-18 every call (record-only, TEN-4690), so other ops may use either
  *       in between. Clobbers LREG0-LREG7.
  */
 template <bool APPROXIMATION_MODE /*unused*/, int ITERATIONS = SFPU_ITERATIONS>
@@ -208,8 +190,7 @@ inline void calculate_rand(const std::uint32_t from, std::uint32_t scale) {
     });
 
     // Prime pass 0.
-    TTI_SFPIADD(0 /* imm12_math */, p_sfpu::LREG3, p_sfpu::LREG0, SFPIADD_MOD1_IMM_NO_CC);
-    TTI_SFPSHFT(MIX_SHIFT_R8, p_sfpu::LREG0, p_sfpu::LREG5, SFPSHFT_MOD1_IMM_SRC_C);
+    TTI_SFPSHFT(MIX_SHIFT_R16, p_sfpu::LREG3, p_sfpu::LREG0, SFPSHFT_MOD1_IMM_SRC_C);
 
     // Unrolled so loop control does not open a gap between replays.
     if (normalize_per_row) {
