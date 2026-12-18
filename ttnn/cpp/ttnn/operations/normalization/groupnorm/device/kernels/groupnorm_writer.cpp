@@ -71,6 +71,8 @@ void kernel_main() {
     constexpr uint32_t NU = get_arg(args::nu);  // images per statistic unit
     constexpr bool HAS_STAGE = get_arg(args::has_stage) != 0;
     constexpr bool OPS = get_arg(args::ops_path) != 0;  // sharded, fully resident pieces
+    // Sharded RM, partial residency: the chunks a full shard holds (dfb::output_rm spans the shard); 0 otherwise.
+    constexpr uint32_t SHARD_CHUNKS = get_arg(args::shard_chunks);
     constexpr uint32_t P = get_arg(args::map_period);   // sharded RM: the stick's channels
     // Interleaved, C % 32 != 0: the last column slice's valid channels -> its W_LAST output tiles.
     constexpr uint32_t VC_LAST = get_arg(args::vc_last);
@@ -269,8 +271,10 @@ void kernel_main() {
             // The shard's own pieces (compute packs them in place): drain the credits.
             DataflowBuffer out_dfb(cb_out);
             if constexpr (IS_RM && !OPS) {
-                // Partial residency: the head-skip credits wrap the shard FIFO, so drain chunk by chunk.
-                for (uint32_t c = 0; c < first_resident + num_chunks; ++c) {
+                // Partial residency: the head-skip credits (and a short core's tail pad) wrap the shard FIFO, so
+                // drain chunk by chunk.
+                const uint32_t tail_chunks = first_resident > 0 ? SHARD_CHUNKS - num_chunks : 0;
+                for (uint32_t c = 0; c < first_resident + num_chunks + tail_chunks; ++c) {
                     out_dfb.wait_front(T);
                     out_dfb.pop_front(T);
                 }

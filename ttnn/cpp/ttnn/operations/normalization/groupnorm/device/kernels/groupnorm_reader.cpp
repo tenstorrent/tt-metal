@@ -225,6 +225,8 @@ void kernel_main() {
     constexpr bool HAS_STAGE = get_arg(args::has_stage) != 0;
     // Sharded, fully resident: the shard's pieces are walked once (no pass-2 re-read credits).
     constexpr bool OPS = get_arg(args::ops_path) != 0;
+    // Sharded RM, partial residency: the chunks a full shard holds (dfb::input_rm spans the shard); 0 otherwise.
+    constexpr uint32_t SHARD_CHUNKS = get_arg(args::shard_chunks);
     // Formats: the input's tile bytes, gamma / beta's element bytes, layout and page bytes.
     constexpr uint32_t IN_TILE_BYTES = get_arg(args::in_tile_bytes);
     constexpr uint32_t AFF_ELEM = get_arg(args::aff_elem);
@@ -927,9 +929,11 @@ void kernel_main() {
 
         if constexpr (IS_RM && !OPS) {
             // Pass-2 re-read credits (partial residency): the shard FIFO wraps to the non-resident head; each
-            // reserve waits for compute to free the ring slot.
+            // reserve waits for compute to free the ring slot. A core shorter than the shard first steps over the
+            // shard rows past its data, which pass 1 left between the FIFO and its end.
+            const uint32_t tail_chunks = first_resident > 0 ? SHARD_CHUNKS - num_chunks : 0;
             DataflowBuffer rm_dfb(dfb::input_rm);
-            for (uint32_t j = 0; j < first_resident; ++j) {
+            for (uint32_t j = 0; j < tail_chunks + first_resident; ++j) {
                 rm_dfb.reserve_back(T);
                 rm_dfb.push_back(T);
             }
