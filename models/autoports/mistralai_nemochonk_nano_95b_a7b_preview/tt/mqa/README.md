@@ -95,4 +95,50 @@ cases (b1/b2/b4/b16, t = 5 .. 9200, chips with no positions included); vs fp32 a
 the threshold falls inside a run of exactly-zero indexer scores (t=9200: 747 zero scores, 208 of them needed), where
 the fp32 top-k itself is not unique (any choice among the ties is a valid top-2048).
 
-Timings: see below.
+Core map: `MQADecode(..., rects=[(x0, y0, x1, y1) per user], ccl_core=(x, y))`, every group G cores (a power of two),
+core 0 the leader. Default: the 8x8 area split by `group_shape`. L1: CB region ~1.0 MB at G=64 (combiner stacks of 16 G
+rows), ~0.6 MB at G <= 16.
+
+### Timings (1x4 mesh, commit f44e2e79956, standalone program, trace replay of 10 x 5 steps)
+
+Floor = bytes each chip must read per step / 512 GB/s: indexer keys of its (t+1)/4 positions (136 B each) + K|V rows of
+its share of the 2048 selected (1 KB each), per user.
+
+| batch | context | us per layer and step | floor us | DRAM util |
+|---|---|---|---|---|
+| 1 | 4K | 154 | 1.3 | 0.01 |
+| 1 | 32K | 160 | 3.2 | 0.02 |
+| 1 | 128K | 183 | 9.7 | 0.05 |
+| 1 | 1M | 435 | 70.7 | 0.16 |
+| 16 | 4K | 218 | 20.7 | 0.09 |
+| 16 | 32K | 340 | 51.2 | 0.15 |
+| 16 | 128K | 850 | 155.6 | 0.18 |
+
+Phase breakdown, b1 4K (chip 0, wall-clock ticks at ~1.35 GHz, latest core per event, one untraced run of 205 K
+ticks = 152 us):
+
+| phase | ends at | takes |
+|---|---|---|
+| constants + meta + input tiles (NCRISC) | 15 K | 15 K |
+| scoring (TRISC), keys + local histogram (BRISC) | 28 K | 13 K |
+| round 1: slice exchange / leader stages chip histogram + fabric / result multicast seen | 34 / 41 / 56 K | 6 / 6.5 / 15.6 K |
+| round 2: histogram + slice exchange / fabric / result | 71 / 77 / 83 K | 14.5 / 6 / 6 K |
+| tie quotas (slice owner multicast) + compaction | 109 K | 26 K |
+| K\|V gather (NCRISC) | 111 K | 2.4 K |
+| flash attention, one chunk (TRISC) | 128 K | 16 K |
+| max exchange (leader) | 146 K | 18 K |
+| rescale + untilize / partial sends | 150 / 160 K | 4 / 10 K |
+| combiner (tilize stack, Sel16 matmuls) / rows to leaders | 172 / 177 K | 12 / 5 K |
+| partials over the fabric | 181.5 K | 4 K |
+| mesh combine (TRISC) / output writes | 197 / 205 K | 15 / 9 K |
+
+The fabric hops are cheap (4-6 K ticks); the time is the chain of ~12 dependent phases, each a few us of semaphore
+round trips, multicasts and TRISC op setup. Fixed so far: a 64-producer multicast semaphore increment in the slice
+rounds (serialized, ~100 K ticks per round), per-element q placement on NCRISC (~90 K), BRISC staging of the partial
+rows (~45 K). At b16 the per-core key passes (BRISC) and the 16 users' serialized phases dominate.
+
+Next steps, by expected gain: (1) fewer phases: one selection round of 12-bit histogram + exact candidate merge
+instead of two radix rounds + quota round; max exchange folded into the selection exchange (row maxima are not
+needed: rescale by a per-chip bound such as the score of the top key); combiner + mesh combine in one step (send
+unnormalized partials with their max straight to the owning chip's leader); (2) fewer TRISC re-inits per chunk;
+(3) constants prefetched before the inputs land (resident in the fused block program).
