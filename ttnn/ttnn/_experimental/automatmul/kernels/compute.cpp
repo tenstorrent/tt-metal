@@ -64,6 +64,9 @@
 #ifdef AMM_PIPE
 #include "api/dataflow/dataflow_buffer.h"
 #endif
+#if defined(AMM_PIPE_PLANT) && !defined(AMM_PIPE_PLANT_WAIT)
+#define AMM_PIPE_PLANT_WAIT 8000  // cycles the planted read waits after its pop (the race test's hook only)
+#endif
 #ifndef AMM_FAST_MM
 #define AMM_FAST_MM 0  // 1: mm_fast.h inner loop (32-row activation tiles only; the host sets it)
 #endif
@@ -228,6 +231,9 @@ inline void body() {
                 itf.fifo_rd_ptr = (itf.fifo_rd_ptr - blk >= itf.fifo_limit - itf.fifo_size) ? itf.fifo_rd_ptr - blk
                                                                                           : itf.fifo_limit - blk;
             }));
+            // GCB5: hold the read back past one producer credit loop (~1-3 k cycles), so a refill of the handed-back
+            // slot lands before the unpacker reads it (QB2 292978: without the delay the plant went undetected)
+            UNPACK((ckernel::wait(AMM_PIPE_PLANT_WAIT)));
 #endif
             if constexpr (!SKIP) {
                 if constexpr (FAST) {
