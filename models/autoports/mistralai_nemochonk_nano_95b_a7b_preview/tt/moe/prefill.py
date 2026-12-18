@@ -377,9 +377,9 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
         _cbd(crs, CB_CTL, ttnn.uint32, 16, 2),
         _cbd(crs, CB_XRM, ttnn.bfloat16, 32 * 768 * 2, 2, [32, 32]),
         _cbd(crs, CB_WT, ttnn.float32, 4096, MT2, [32, 32]),
-        _cbd(crs, CB_W1, wdt, tb, 2 * L.K_TILES, [32, 32]),
+        _cbd(crs, CB_W1, wdt, tb, 3 * L.K_TILES, [32, 32]),  # 3 units: 2 reads in flight + 1 in compute
         _cbd(crs, CB_W2, wdt, tb, 256, [32, 32]),  # 2 n-blocks: reads overlap the compute
-        _cbd(crs, CB_CNT, ttnn.uint32, n_rc * 64 + capr * 8 + list_cap * 8, 1),  # counts, landing, full list
+        _cbd(crs, CB_CNT, ttnn.uint32, n_rc * 64 + 8 * capr * 8 + list_cap * 8, 1),  # counts, 8 landing slots, list
         _cbd(crs, CB_X2, ttnn.bfloat16, 2048, MT2 * L.K_TILES, [32, 32]),
         _cbd(crs, CB_H2, ttnn.bfloat16, 2048, MT2 * L.H_TILES, [32, 32]),
         _cbd(crs, CB_YRM, ttnn.bfloat16, 32 * 128 * 2, 2, [32, 32]),

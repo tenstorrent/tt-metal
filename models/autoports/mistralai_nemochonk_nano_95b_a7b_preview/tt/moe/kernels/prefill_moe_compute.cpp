@@ -76,7 +76,8 @@ void kernel_main() {
         cb_reserve_back(cb_h, HCAP);
         reconfig_data_format(cb_w1, cb_x);
         pack_reconfig_data_format(cb_h);
-        for (uint32_t h = 0; h < 32; ++h) {
+        for (uint32_t i = 0; i < 32; ++i) {
+            const uint32_t h = ((i & 7) << 2) | (i >> 3);  // the reader's bank-interleaved unit order
             cb_wait_front(cb_w1, 24);
             for (uint32_t m0 = 0; m0 < mt; m0 += DB) {
                 const uint32_t mb = mt - m0 < DB ? mt - m0 : DB;

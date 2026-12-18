@@ -121,34 +121,35 @@ prints the prefill time of both variants (measured: see Results).
 - The router (~6.4 us on one DM core per chip: local top-10 of 128 + finalize) should run while the shared expert
   and the other dense MoE weights stream; it then costs nothing on the DRAM timeline.
 
-## Prefill API (`tt/moe/prefill.py`)
+## Prefill API (`tt/moe/prefill.py`, v2: everything on device, no host round trip)
 
 ```python
-w = prepare_moe_weights(mesh, block, fmt="bfp8", fidelity="hifi2")   # cached on disk (layout files + common.cached)
-z = moe_prefill(w, g, u)    # g, u replicated bf16 [1,1,T,3072], T % 32 == 0
-                            # -> per-chip partial [1,1,T,3072] bf16 = routed + shared, before the block's all-reduce
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import moe
+w = moe.prepare_moe_weights(mesh, block)   # fmt="bfp8", expert fidelity "hifi2"; cached on disk (layout files +
+                                           # common.cached); converts the block's experts first if missing
+z = moe.moe_prefill(w, g, u)  # g, u replicated bf16 [1,1,T,3072], T % 32 == 0
+                              # -> per-chip partial [1,1,T,3072] bf16 = routed + shared, before the block's all-reduce
 ```
 
-The routed-latent all-reduce happens inside `moe_prefill`. Steps:
+The routed-latent all-reduce happens inside `moe_prefill`. Steps (stage names as in the test's profile):
 
-1. **Router** on device: fp32 logits with HiFi4; the gate is replicated.
-2. **Routing on the host:** sigmoid, then + bias, then a stable top-10 with ties to the lower index, then weights.
-   The host then builds an expert-sorted row plan; each expert's rows are padded to 32.
-3. **Gather:** `x = u W_down^T` is computed and its rows are gathered into expert order (`ttnn.embedding`).
-4. **Experts:** one `generic_op` (`kernels/prefill_experts_{reader,compute,writer}.cpp`).
-   - It is expert-parallel over all worker cores and reads the decode layout.
-   - Each work entry covers ≤ 8 row tiles of one expert.
-   - Entries are balanced over cores with LPT.
-   - The output is bf16 `Y_g` [Npad, 768], this chip's partial.
-5. **Combine:**
-   - multiply by the row weights (fp32);
-   - gather back slot-major (embedding);
-   - sum the 10 slots;
-   - all-reduce (fp32);
-   - RMSNorm;
-   - `mesh_partition` to 192 latent per chip;
-   - multiply by the row-split W_up.
-6. **Shared expert:** W1s column-split, then relu(16tanh)^2, then W2s row-split, both bfp8 as in `glue.DenseFFN`.
+1. `latent_x`: x = u W_down^T, each chip its 192 columns (HiFi4), all-gather -> [T, 768], row-major.
+2. `router_logits`: fp32 logits, each chip its 128 experts (HiFi4), all-gather -> [T, 512].
+3. `router_topk_bucket` (`kernels/prefill_router_{reader,compute,writer}.cpp`, one generic_op, token tile rows split
+   over the cores): sigmoid + bias in fp32 on the SFPU; per token top-10 (ties to the lower index) and weights
+   p/sum*3.16 on the DM core (router_stage.hpp TopK); route records and per-expert token buckets in DRAM (counts per
+   router core and expert group, lists of (t*16+slot, weight)).
+4. `experts` (`kernels/prefill_moe_{reader,compute,writer}.cpp`, one generic_op on all 110 cores): core g owns
+   experts [512g/110, 512(g+1)/110); reads the buckets, the decode-layout weights (bfp8) and x rows; per chunk of
+   <= 6 row tiles: tilize, H = relu(16 tanh(X W1^T/16))^2, Y = (H W2^T) * routing weight (HiFi2, fp32 DEST),
+   untilized and scattered as bf16 rows to ys[slot*T + t].
+5. `slot_sum` (`kernels/prefill_slotsum_*.cpp`): acc[t] = sum of the 10 slot rows, fp32 tiles.
+6. `all_reduce_latent` (fp32), `norm_up`: RMSNorm (routed_expert_norm), mesh_partition to 192 latent per chip,
+   times the row-split W_up.
+7. `shared`: W1s column-split, relu(16tanh)^2, W2s row-split, bfp8 weights at HiFi4 (HiFi2 biased the output by
+   -0.65%, and no norm follows).
+
+`moe_prefill_v1` (host routing plan, ttnn gather/combine) is kept for comparison only (`--impl v1` in the test).
 
 ## Tools
 

@@ -6,7 +6,7 @@
 //   list page -> cb_list: word 0 = rows of the chunk, entries from word 16 (the writer's scatter addresses);
 //   ctl page {mt}; per row tile m: x rows (row-major [32 x 768] bf16, gathered by token) -> cb_xrm, routing-weight
 //   tile (fp32 32x32, every element of row r = weight of row r) -> cb_wt (MT_MAX pages pushed per chunk);
-//   W1 units h = 0..31 (24 tiles each) -> cb_w1 (2 slots); W2 n-blocks nb = 0..5: per h the 4 contiguous tiles
+//   W1 units h = perm(0..31) (24 tiles each, bank-interleaved order) -> cb_w1 (3 slots, 2 reads in flight); W2 n-blocks nb = 0..5: per h the 4 contiguous tiles
 //   24+4nb.. of unit h -> cb_w2 (128 tiles per block, [h][n] order; 2 slots so reads overlap the compute).
 // Ends with a list page {0} (writer) and ctl {0} (compute).
 // CT: cb_list, cb_ctl, cb_xrm, cb_wt, cb_w1, cb_w2, tile_bytes, MT_MAX, LIST_CAP, G, cb_cnt,
@@ -37,6 +37,9 @@ void kernel_main() {
     constexpr uint32_t unit_bytes = 48 * tb;
     constexpr uint32_t XROW = 768 * 2;
     constexpr uint32_t E = 512;
+    constexpr uint32_t LB = 8;          // bucket reads per barrier
+    constexpr uint32_t W1_SLOTS = 3;    // cb_w1 = 3 units; 2 unit reads in flight (trids 1, 2)
+    constexpr uint32_t PKT = 12 * tb;   // NoC packet: half a 24-tile unit
     const auto bcnt = TensorAccessor(ca, get_arg_val<uint32_t>(0));
     const auto blist = TensorAccessor(la, get_arg_val<uint32_t>(1));
     const auto xs = TensorAccessor(xa, get_arg_val<uint32_t>(2));
@@ -73,9 +76,15 @@ void kernel_main() {
         }
     }
 
+    // W1 ring: local write pointer (units are issued before they are pushed)
+    cb_reserve_back(cb_w1, 24);
+    const uint32_t w1_base = get_write_ptr(cb_w1);
+    const uint32_t w1_end = w1_base + W1_SLOTS * 24 * tb;
+    uint32_t w1_wr = w1_base;
+    reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
     // private scratch after the counts: aligned bucket landing area (CAPR entries), then the expert's full list
     auto* scr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_l1 + n_rc * 64);
-    auto* full = scr + 2 * CAPR;
+    auto* full = scr + 2 * CAPR * LB;
     for (uint32_t k = 0; k < ne; ++k) {
         const uint32_t e = e_lo + k;
         const uint32_t n = tot[k] < LIST_CAP ? tot[k] : LIST_CAP;  // host sizes LIST_CAP >= T
@@ -83,16 +92,26 @@ void kernel_main() {
             continue;
         }
         t0 = wall();
+        // bucket segments in batches of LB reads (one barrier per batch), each into its own aligned landing slot
         uint32_t at = 0;
-        for (uint32_t rc = 0; rc < n_rc && at < n; ++rc) {
-            const uint32_t c = cnt[rc * 16 + k];
-            if (c) {
-                noc_async_read(blist.get_noc_addr(rc * E + e), cnt_l1 + n_rc * 64, c * 8);
-                noc_async_read_barrier();
-                for (uint32_t i = 0; i < 2 * c; ++i) {
-                    full[2 * at + i] = scr[i];
+        uint32_t rc = 0;
+        while (rc < n_rc && at < n) {
+            uint32_t cs[LB];
+            uint32_t nb = 0;
+            for (; rc < n_rc && nb < LB; ++rc) {
+                const uint32_t c = cnt[rc * 16 + k];
+                if (c) {
+                    noc_async_read(blist.get_noc_addr(rc * E + e), cnt_l1 + n_rc * 64 + nb * CAPR * 8, c * 8);
+                    cs[nb++] = c;
                 }
-                at += c;
+            }
+            noc_async_read_barrier();
+            for (uint32_t b = 0; b < nb; ++b) {
+                auto* src = scr + b * 2 * CAPR;
+                for (uint32_t i = 0; i < 2 * cs[b]; ++i) {
+                    full[2 * at + i] = src[i];
+                }
+                at += cs[b];
             }
         }
         tk[1] += wall() - t0;
@@ -142,17 +161,34 @@ void kernel_main() {
             cb_push_back(cb_wt, MT_MAX);
             uint32_t t1 = wall();
             tk[2] += t1 - t0;
-            for (uint32_t h = 0; h < 32; ++h) {
-                cb_reserve_back(cb_w1, 24);
+            // W1 units in bank-interleaved order h = perm(i) (consecutive units on different banks), two in flight:
+            // issue unit i, then wait for unit i-1 and push it (compute uses the same order)
+            for (uint32_t i = 0; i < 32; ++i) {
+                const uint32_t h = ((i & 7) << 2) | (i >> 3);
+                const uint32_t trid = (i & 1) + 1;
+                cb_reserve_back(cb_w1, i ? 48 : 24);  // room for unit i-1 (in flight, not pushed) and unit i
                 const uint32_t t2 = wall();
                 tk[3] += t2 - t1;
-                noc_async_read(get_noc_addr_from_bank_id<true>(h >> 2, ebase + (h & 3) * unit_bytes),
-                               get_write_ptr(cb_w1), 24 * tb);
-                noc_async_read_barrier();
-                cb_push_back(cb_w1, 24);
+                const uint64_t src = get_noc_addr_from_bank_id<true>(h >> 2, ebase + (h & 3) * unit_bytes);
+                noc_async_read_one_packet_set_state<true>(src, PKT);
+                noc_async_read_set_trid(trid);
+                noc_async_read_one_packet_with_state_with_trid((uint32_t)src, 0, w1_wr, trid);
+                noc_async_read_one_packet_with_state_with_trid((uint32_t)src, PKT, w1_wr + PKT, trid);
+                w1_wr += 24 * tb;
+                if (w1_wr >= w1_end) {
+                    w1_wr = w1_base;
+                }
+                if (i > 0) {
+                    noc_async_read_barrier_with_trid(((i - 1) & 1) + 1);
+                    cb_push_back(cb_w1, 24);
+                }
                 t1 = wall();
                 tk[4] += t1 - t2;
             }
+            noc_async_read_barrier_with_trid(2);  // unit 31
+            cb_push_back(cb_w1, 24);
+            noc_async_read_set_trid(0);
+            t1 = wall();
             for (uint32_t nb = 0; nb < 6; ++nb) {
                 cb_reserve_back(cb_w2, 128);
                 const uint32_t t2 = wall();
