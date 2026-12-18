@@ -7,12 +7,12 @@ import ttnn
 from ..layer import buffer
 
 
-def attention_buffers(cores):
+def attention_buffers(cores, *, fixed=False):
     return (
         [
             buffer(cores, i, ttnn.bfloat16, n)
             for i, n in ((18, 5), (21, 32), (22, 32), (23, 8), (25, 4), (26, 5), (31, 4))
         ]
-        + [buffer(cores, i, ttnn.float32, n) for i, n in ((19, 6), (24, 8), (27, 4), (28, 1), (30, 7))]
+        + [buffer(cores, i, ttnn.float32, n) for i, n in ((19, 6), (24, 8), (27, 4), (28, 9 if fixed else 1), (30, 7))]
         + [buffer(cores, 20, ttnn.uint32, 9)]
     )

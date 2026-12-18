@@ -5,6 +5,26 @@
 
 namespace ink::attn {
 
+// Each user's logical page stripes must be identical for solo and batched decode.
+// A physical worker evaluates one or more logical stripes without changing their order.
+#ifdef INKLING_FIXED_SPLITS
+constexpr unsigned partial_pages = 9;
+inline unsigned physical_splits(unsigned batch) {
+    return batch <= 1 ? 32 : batch <= 2 ? 16 : batch <= 4 ? 8 : batch <= 8 ? 4 : 2;
+}
+inline unsigned active_splits(unsigned pos, bool full) {
+    if (pos == UINT32_MAX) {
+        return 0;
+    }
+    unsigned first = full || pos < 1024 ? 0 : pos - 1023;
+    unsigned count = 1 + pos / 128 - first / 128;
+    return count < 32 ? count : 32;
+}
+#else
+constexpr unsigned partial_pages = 1;
+inline unsigned physical_splits(unsigned batch) { return 32 / batch; }
+#endif
+
 struct Schedule {
     unsigned position;
     unsigned first;
@@ -13,7 +33,11 @@ struct Schedule {
     unsigned count;
 
     Schedule(unsigned pos, unsigned worker, unsigned batch, bool full) :
-        position(pos), first(full || pos < 1024 ? 0 : pos - 1023), step(32 / batch), first_page(pos / 128), count(0) {
+        position(pos),
+        first(full || pos < 1024 ? 0 : pos - 1023),
+        step(physical_splits(batch)),
+        first_page(pos / 128),
+        count(0) {
         unsigned split = worker % step;
         if (pos != UINT32_MAX && first_page >= first / 128 + split) {
             first_page -= split;
@@ -35,6 +59,9 @@ struct alignas(32) PartialSet {
     float rescale[3][16];
 };
 static_assert(sizeof(PartialSet) <= 4096);
+#ifdef INKLING_FIXED_SPLITS
+static_assert(16 * sizeof(PartialSet) <= partial_pages * 4096);
+#endif
 
 struct alignas(32) Combination {
     Partial parts[32];  // laid out by user, then by split

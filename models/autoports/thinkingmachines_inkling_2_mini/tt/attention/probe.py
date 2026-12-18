@@ -18,7 +18,24 @@ from .buffers import attention_buffers
 from .packing import coefficients, history, injected_projections, paged_kv, relative_bank
 
 
-def build(mesh, batch, full, x, coeff, raw, pos, pages, kv, out, profiles, gated, sdpa, timing=False, contiguous=False):
+def build(
+    mesh,
+    batch,
+    full,
+    x,
+    coeff,
+    raw,
+    pos,
+    pages,
+    kv,
+    out,
+    profiles,
+    gated,
+    sdpa,
+    timing=False,
+    contiguous=False,
+    fixed=False,
+):
     coords, cores = workers(72)
     physical = [mesh.worker_core_from_logical_core(c) for c in coords]
     xy = [p.x | (p.y << 8) for p in physical]
@@ -42,7 +59,8 @@ def build(mesh, batch, full, x, coeff, raw, pos, pages, kv, out, profiles, gated
             runtime,
             defines=([("INKLING_SDPA", "1")] if sdpa else [])
             + ([("INKLING_TIMING", "1")] if timing else [])
-            + ([("INKLING_CHUNK", "1")] if contiguous else []),
+            + ([("INKLING_CHUNK", "1")] if contiguous else [])
+            + ([("INKLING_FIXED_SPLITS", "1")] if fixed else []),
         )
 
     return ttnn.ProgramDescriptor(
@@ -54,7 +72,7 @@ def build(mesh, batch, full, x, coeff, raw, pos, pages, kv, out, profiles, gated
         cbs=[
             buffer(cores, 16, ttnn.float32, 1),
             buffer(cores, 3, ttnn.bfloat16, 24),
-            *attention_buffers(cores),
+            *attention_buffers(cores, fixed=fixed),
         ],
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)],
     )
@@ -79,7 +97,9 @@ def stretch(g, w, p, full):
     g["context"][-1] = (v * prob[..., None]).sum(0)
 
 
-def check(mesh, checkpoint, directory, visit, tokens, sdpa, timing=False, contiguous=False):
+def check(
+    mesh, checkpoint, directory, visit, tokens, sdpa, timing=False, contiguous=False, fixed=False, repeated=False
+):
     g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, map_location="cpu")
     w = checkpoint.layer(g["layer"], experts=None)
     full = "attn.k_sconv.static_w" in w
@@ -92,11 +112,12 @@ def check(mesh, checkpoint, directory, visit, tokens, sdpa, timing=False, contig
     padded = [max(0, t) for t in tokens]
     tokens = [tokens[u] for u in rows]
     active = len(rows)
-    if timing:
+    synthetic = timing or max(padded) >= len(g["q"])
+    if synthetic:
         stretch(g, w, tokens[0], full)
     width = (max(padded) // 128 // 8 + 1) * 8
     # Identical benchmark sequences may share the immutable prefix. Keep their last pages distinct.
-    if timing:
+    if synthetic:
         pages = torch.arange(width, dtype=torch.int32).expand(batch, -1).clone()
         pages[:, tokens[0] // 128] = torch.arange(batch) + width
         n_pages = width + batch
@@ -117,7 +138,8 @@ def check(mesh, checkpoint, directory, visit, tokens, sdpa, timing=False, contig
             ttnn.from_torch(values.contiguous(), dtype=dtype, layout=layout, mesh_mapper=mapper), mesh
         )
 
-    x = upload([injected_projections(g, w, r, padded) for r in range(4)], ttnn.float32, ttnn.TILE_LAYOUT)
+    projection_rows = [tokens[0]] * 16 if repeated else padded
+    x = upload([injected_projections(g, w, r, projection_rows) for r in range(4)], ttnn.float32, ttnn.TILE_LAYOUT)
     coeff = upload([coefficients(w, r) for r in range(4)])
     prefix = tokens[:1] if contiguous else padded
     rings = [history(g, r, prefix, pages, n_pages) for r in range(4)]
@@ -129,7 +151,7 @@ def check(mesh, checkpoint, directory, visit, tokens, sdpa, timing=False, contig
     gated = upload(torch.zeros(72 * 24, 32, 32, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
     out = upload(torch.zeros(22 * batch, 128, dtype=torch.bfloat16))
     tensors = [x, coeff, raw, pos, table, kv, out, profiles, gated]
-    desc = build(mesh, batch, full, *tensors, sdpa, contiguous=contiguous)
+    desc = build(mesh, batch, full, *tensors, sdpa, contiguous=contiguous, fixed=fixed)
     ttnn.generic_op(tensors, desc)
     ttnn.synchronize_device(mesh)
 
@@ -186,21 +208,64 @@ def check(mesh, checkpoint, directory, visit, tokens, sdpa, timing=False, contig
     if timing:
         # The current position is the first on its page. Replays always read the previous page's ring.
         assert tokens[0] % 128 == 0
-        timed = build(mesh, batch, full, *tensors, sdpa, timing=True)
+        timed = build(mesh, batch, full, *tensors, sdpa, timing=True, fixed=fixed)
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, timed), repeats=16)
         floor = batch * (tokens[0] if full else min(tokens[0], 1023)) * 1024 / 512000
         print("timing", visit, batch, tokens[0], us, "us", floor, "us useful KV floor", flush=True)
+
+    if sdpa:
+        # The debug buffer stores 16 relative channels in each 128-column stick.
+        stages = torch.cat((values[:, :6, :active].flatten(3), values[:, 12:, :active].flatten(3)), dim=1)
+        vectors = torch.cat(
+            (stages.transpose(1, 2).flatten(2), values[:, 6:12, :active, :16].transpose(1, 2).flatten(2)), dim=-1
+        )
+        return vectors.clone(), result.clone()
+
+
+def deterministic(mesh, checkpoint, directory):
+    differences = 0
+    for visit in (0, 5):
+        for pos in (127, 128, 255, 256, 257, 384, 578, 1024, 4096, 32768):
+
+            def test(n, fixed):
+                return check(
+                    mesh,
+                    checkpoint,
+                    directory,
+                    visit,
+                    [pos] * n,
+                    True,
+                    timing=pos == 32768 and n in (1, 16),
+                    fixed=fixed,
+                    repeated=True,
+                )
+
+            base, solo = test(1, False)
+            old, out = test(16, False)
+            torch.testing.assert_close(old, base.expand_as(old), rtol=0, atol=0)
+            error = (out - solo).abs()
+            print("original", visit, pos, int(error.count_nonzero()), float(error.max()), flush=True)
+            differences += int(error.count_nonzero())
+            batches = range(1, 17) if pos == 578 else (1, 3, 16)
+            for n in batches:
+                stages, candidate = test(n, True)
+                torch.testing.assert_close(stages, base.expand_as(stages), rtol=0, atol=0)
+                torch.testing.assert_close(candidate, solo.expand_as(candidate), rtol=0, atol=0)
+            print("identical", visit, pos, flush=True)
+    print("original differences", differences, flush=True)
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--sdpa", action="store_true")
+    p.add_argument("--determinism", action="store_true")
+    p.add_argument("--fixed", action="store_true")
     p.add_argument("--timing", action="store_true")
     p.add_argument("--chunk", action="store_true")
     p.add_argument("--coverage", action="store_true")
     args = p.parse_args()
     sdpa = args.sdpa
-    torch.set_num_threads(2)
+    torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
     checkpoint = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
     directory = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/short"
@@ -209,27 +274,39 @@ def main():
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
     )
     try:
+        if args.determinism:
+            deterministic(mesh, checkpoint, directory)
+            return
         if args.coverage:
             boundaries = [127, 128, 129, 255, 256, 257, 383, 384, 385, 511, 512, 513, 0, 1, 2, 578]
             for visit in (0, 5):
                 for batch in range(1, 17):
-                    check(mesh, checkpoint, directory, visit, boundaries[:batch], True)
+                    check(mesh, checkpoint, directory, visit, boundaries[:batch], True, fixed=args.fixed)
                 for mask in ([1, 7, 15], [0, 2, 8, 14], [0], []):
                     tokens = [p if i in mask else -1 for i, p in enumerate(boundaries)]
-                    check(mesh, checkpoint, directory, visit, tokens, True)
+                    check(mesh, checkpoint, directory, visit, tokens, True, fixed=args.fixed)
             return
         if args.chunk:
             for visit in (0, 5, 18, 23, 47):
                 for p, n in ((0, 16), (123, 16), (255, 9), (511, 2)):
-                    check(mesh, checkpoint, directory, visit, list(range(p, p + n)), True, contiguous=True)
+                    check(
+                        mesh,
+                        checkpoint,
+                        directory,
+                        visit,
+                        list(range(p, p + n)),
+                        True,
+                        contiguous=True,
+                        fixed=args.fixed,
+                    )
             return
         if args.timing:
             for visit in (0, 5):
                 for batch in (1, 16):
-                    check(mesh, checkpoint, directory, visit, [32768] * batch, True, timing=True)
+                    check(mesh, checkpoint, directory, visit, [32768] * batch, True, timing=True, fixed=args.fixed)
             return
         for visit in (0, 5, 18, 23, 47):
-            check(mesh, checkpoint, directory, visit, [31], sdpa)
+            check(mesh, checkpoint, directory, visit, [31], sdpa, fixed=args.fixed)
             check(
                 mesh,
                 checkpoint,
@@ -237,6 +314,7 @@ def main():
                 visit,
                 [0, 1, 2, 3, 4, 16, 31, 32, 127, 128, 129, 130, 131, 255, 256, 578],
                 sdpa,
+                fixed=args.fixed,
             )
     finally:
         ttnn.close_mesh_device(mesh)

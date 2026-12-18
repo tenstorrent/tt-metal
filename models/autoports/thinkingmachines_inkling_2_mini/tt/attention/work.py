@@ -30,9 +30,13 @@ def costs(start, valid_rows, full, grouped=False):
     ring_rows = sum(min(3, min(stop, page + 128) - max(start, page)) for page in range(start // 128 * 128, stop, 128))
     cache_bytes += 4 * 256 * (ring_rows + min(start, 3))
     cache_bytes += 96 * ((stop + 1023) // 1024) * 32
+    # Align the logical floor with tt.roofline.prefill_macs before tile padding and worker assignment.
+    pairs = sum(min(pos + 1, 1048576 if full else 1024) for pos in range(start, stop))
+    useful = 2 * 768 * pairs + 96 * 1024 * valid_rows
     return dict(
+        useful_fpu_cycles_110=useful / (32**3) * 64 / 110,
         tile_matmuls=matmuls,
-        fpu_cycles=matmuls * 64 / 96,
+        tiled_fpu_cycles_96=matmuls * 64 / 96,
         kv_read_bytes=kv_bytes,
         dram_us=(kv_bytes + query_bytes + cache_bytes) / 512000,
     )

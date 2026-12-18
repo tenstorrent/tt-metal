@@ -33,33 +33,68 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
     if (worker >= 64) {
         if (worker < 70) {
             DataflowBuffer gathered(30), out(31);
-            gathered.wait_front(7);
             out.reserve_back(4);
-            auto src = gathered.get_tile_address(0);
-#if defined(TRISC_PACK) && defined(__riscv_vector)
-            combine(
-                *reinterpret_cast<Combination*>(src),
-                reinterpret_cast<uint16_t*>(out.get_write_ptr() << 4),
-                worker - 64,
-                batch);
+#ifdef INKLING_FIXED_SPLITS
+            unsigned users = batch;
+#else
+            unsigned users = 1;
 #endif
+            for (unsigned u = 0; u < users; ++u) {
+                gathered.wait_front(7);
+                auto src = gathered.get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+                combine(
+                    *reinterpret_cast<Combination*>(src),
+                    reinterpret_cast<uint16_t*>(out.get_write_ptr() << 4),
+                    worker - 64,
+                    batch,
+                    u,
+                    full);
+#endif
+#ifdef INKLING_FIXED_SPLITS
+                // CB18 is otherwise unused on reducer cores. Fence direct RVV loads
+                // before unpack permits DMA into the same seven-page input slot.
+                DataflowBuffer consumed(18);
+                consumed.reserve_back(5);
+                consumed.push_back(5);
+                consumed.wait_front(5);
+                consumed.pop_front(5);
+#endif
+                gathered.pop_front(7);
+            }
             out.push_back(4);
-            gathered.pop_front(7);
         }
         return;
     }
     DataflowBuffer meta(20), query(18), scores(24), p(25), pv(27), partial(28);
     meta.wait_front(9);
-    unsigned pos = read_tile_value(20, 0, (worker % 32) / (32 / batch));
+    unsigned user = (worker % 32) / physical_splits(batch);
+    unsigned pos = read_tile_value(20, 0, user);
+    if (user >= batch) {
+        pos = UINT32_MAX;
+    }
     Schedule plan(pos, worker, batch, full);
-    partial.reserve_back(1);
+    partial.reserve_back(partial_pages);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-    auto& state = *reinterpret_cast<PartialSet*>(partial.get_write_ptr() << 4);
-    clear_partial(state);
+    auto* states = reinterpret_cast<PartialSet*>(partial.get_write_ptr() << 4);
+#ifndef INKLING_FIXED_SPLITS
+    clear_partial(*states);
+#endif
 #endif
     if (plan.count) {
         query.wait_front(5);
         for (unsigned i = 0; i < plan.count; ++i) {
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+#ifdef INKLING_FIXED_SPLITS
+            unsigned count = 32 / plan.step;
+            auto& state = states[i % count];
+            if (i < count) {
+                clear_partial(state);
+            }
+#else
+            auto& state = *states;
+#endif
+#endif
             matmul_four<18, 21, 24, 4, true>();
             if (plan.relative(i)) {
                 matmul_four<18, 23, 24, 1, true>(4);
@@ -97,7 +132,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
         }
         query.pop_front(5);
     }
-    partial.push_back(1);
+    partial.push_back(partial_pages);
     meta.pop_front(9);
 }
 }  // namespace ink::attn

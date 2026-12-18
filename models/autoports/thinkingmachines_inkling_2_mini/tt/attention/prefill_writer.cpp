@@ -17,7 +17,7 @@ void kernel_main() {
         grid.final_epoch = 4;
         ink::attn::prologue_write(grid, 16, raw, kv, true);
         if (worker < 64) {
-            DataflowBuffer(28).wait_front(1);
+            DataflowBuffer(28).wait_front(ink::attn::partial_pages);
         }
         grid.barrier(3);
         // Prefill materializes the gated heads in DRAM. Each reducer owns four output tiles,
@@ -36,7 +36,7 @@ void kernel_main() {
         }
         grid.barrier(4);
         if (worker < 64) {
-            DataflowBuffer(28).pop_front(1);
+            DataflowBuffer(28).pop_front(ink::attn::partial_pages);
         }
         ink::attn::release_prologue(worker);
     }

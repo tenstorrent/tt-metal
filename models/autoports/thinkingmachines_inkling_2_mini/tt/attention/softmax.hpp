@@ -73,16 +73,27 @@ inline void accumulate(PartialSet& state, const float* current) {
     }
 }
 
-inline void combine(Combination& input, uint16_t* out, unsigned head, unsigned batch) {
-    unsigned splits = 32 / batch;
-    for (unsigned u = 0; u < batch; ++u) {
+inline void combine(
+    Combination& input, uint16_t* out, unsigned head, unsigned batch, unsigned first = 0, bool full = false) {
+#ifdef INKLING_FIXED_SPLITS
+    unsigned end = first + 1;
+#else
+    unsigned end = batch;
+#endif
+    for (unsigned u = first; u < end; ++u) {
         if (input.positions[u] == UINT32_MAX) {
             for (unsigned j = 0; j < 128; j += lanes) {
                 __riscv_vse16_v_u16m2(out + offset(u, j), __riscv_vmv_v_x_u16m2(0, lanes), lanes);
             }
             continue;
         }
+#ifdef INKLING_FIXED_SPLITS
+        unsigned splits = active_splits(input.positions[u], full);
+        Partial* rows = input.parts;
+#else
+        unsigned splits = 32 / batch;
         Partial* rows = input.parts + u * splits;
+#endif
         auto sink = lane(read(input.sinks[u]), head);
         auto m = sink;
         for (unsigned i = 0; i < splits; ++i) {
@@ -104,6 +115,9 @@ inline void combine(Combination& input, uint16_t* out, unsigned head, unsigned b
             }
             bf16_store(out + offset(u, j), mul(mul(acc, inv), bf16_load(input.gates[u] + j)));
         }
+    }
+    if (end != batch) {
+        return;
     }
     // Zero unused rows before they enter the output GEMM.
     for (unsigned u = batch; u < 32; ++u) {

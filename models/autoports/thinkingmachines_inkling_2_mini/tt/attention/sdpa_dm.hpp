@@ -28,6 +28,42 @@ inline void read_query(const Grid& grid, unsigned user, unsigned group) {
     query.push_back(5);
 }
 
+#ifdef INKLING_FIXED_SPLITS
+inline void read_slices(const Grid& grid, unsigned batch, bool full) {
+    unsigned h = grid.worker - 64;
+    DataflowBuffer cb(30);
+    unsigned parts = DataflowBuffer(28).get_read_ptr();
+    unsigned gate = DataflowBuffer(result_cb).get_read_ptr();
+    unsigned sink = DataflowBuffer(16).get_read_ptr();
+    unsigned n = physical_splits(batch);
+    // The reducer streams users through one 32-part slot. The pack RISC releases
+    // that slot only after consuming all of the current user's partials.
+    for (unsigned u = 0; u < batch; ++u) {
+        cb.reserve_back(7);
+        auto a = reinterpret_cast<volatile tt_l1_ptr Combination*>(cb.get_write_ptr());
+        if (!u) {
+            noc_async_read(
+                grid.remote(16 + h, gate + __builtin_offsetof(Output, positions)),
+                reinterpret_cast<uint32_t>(&a->positions[0]),
+                64);
+        }
+        noc_async_read(grid.remote(16 + h, gate + u * 256), reinterpret_cast<uint32_t>(&a->gates[u][0]), 256);
+        noc_async_read(grid.remote(51, sink + tile_offset(u, 0) * 4), reinterpret_cast<uint32_t>(&a->sinks[u][0]), 64);
+        noc_async_read_barrier();
+        if (!u) {
+            grid.await(3);
+        }
+        unsigned count = active_splits(a->positions[u], full);
+        for (unsigned s = 0; s < count; ++s) {
+            auto from = grid.remote(
+                (h / 3) * 32 + u * n + s % n, parts + (s / n) * sizeof(PartialSet) + (h % 3) * sizeof(Partial));
+            noc_async_read(from, reinterpret_cast<uint32_t>(&a->parts[s]), sizeof(Partial));
+        }
+        noc_async_read_barrier();
+        cb.push_back(7);
+    }
+}
+#endif
 inline void read_combination(const Grid& grid, unsigned batch) {
     unsigned h = grid.worker - 64;
     DataflowBuffer cb(30);
@@ -68,18 +104,22 @@ inline void sdpa_read(
     grid.await(2);
     if (worker >= 64) {
         if (worker < 70) {
+#ifdef INKLING_FIXED_SPLITS
+            read_slices(grid, batch, full);
+#else
             read_combination(grid, batch);
+#endif
         }
         return;
     }
-    unsigned user = (worker % 32) / (32 / batch);
+    unsigned user = (worker % 32) / physical_splits(batch);
     unsigned group = worker / 32;
     DataflowBuffer meta(20);
     meta.reserve_back(9);
     auto address = meta.get_write_ptr();
     stage_positions(positions, address, batch);
     noc_async_read_barrier();
-    unsigned pos = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address)[user];
+    unsigned pos = user < batch ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address)[user] : UINT32_MAX;
     Schedule plan(pos, worker, batch, full);
     if (plan.count) {
         // Fetch only page IDs in the range touched by this worker, padded to whole 32-byte vectors.
@@ -161,7 +201,7 @@ inline void sdpa_read(
 inline void sdpa_write(const Grid& grid) {
     unsigned worker = grid.worker;
     if (worker < 64) {
-        DataflowBuffer(28).wait_front(1);
+        DataflowBuffer(28).wait_front(partial_pages);
     }
     grid.barrier(3);
     if (worker >= 64 && worker < 70) {
@@ -185,7 +225,7 @@ inline void sdpa_write(const Grid& grid) {
     grid.barrier(5);
     cb.push_back(24);
     if (worker < 64) {
-        DataflowBuffer(28).pop_front(1);
+        DataflowBuffer(28).pop_front(partial_pages);
     } else if (worker < 70) {
         DataflowBuffer(31).pop_front(4);
     }
