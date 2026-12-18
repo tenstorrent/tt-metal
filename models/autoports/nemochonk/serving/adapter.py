@@ -26,6 +26,7 @@ class NemoChonkForCausalLM:
         "supports_device_penalties": os.getenv("NEMO_DEVICE_PENALTIES") == "1",
         "host_resume_sampling_history": True,
         "device_sampler_full_vocab": True,
+        "device_seeded_companions": os.getenv("NEMO_DEVICE_SEEDED_COMPANIONS") == "1",
         "device_prefill_min_p": os.getenv("NEMO_DEVICE_PREFILL") == "1",
     }
 
@@ -114,13 +115,18 @@ class NemoChonkForCausalLM:
             audit_path = os.getenv("NEMO_PREFIX_AUDIT")
             if prompt_only or audit_path:
                 from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
+                from vllm.v1.core.kv_cache_manager import KVCacheManager
 
                 from .prompt_kv import PageAudit, install
 
                 if audit_path:
                     self.page_audit = PageAudit(open(audit_path, "x"))
                 self.release_kv_gate = install(
-                    KVCacheCoordinator, vllm_tt_plugin, prompt_only=prompt_only, audit=self.page_audit
+                    KVCacheCoordinator,
+                    vllm_tt_plugin,
+                    prompt_only=prompt_only,
+                    audit=self.page_audit,
+                    manager=KVCacheManager if prompt_only and os.getenv("NEMO_RESUME_HIT_CAP", "1") == "1" else None,
                 )
             print(
                 "Enabled GDP prefix snapshots",
@@ -154,6 +160,25 @@ class NemoChonkForCausalLM:
         self.generator.warmup_decode(kv_cache, self.buckets, num_blocks, enable_trace)
         self.tt_supported_decode_batch_sizes = self.buckets
 
+    def _check_seeded(self, plan, sampling_params, count):
+        if plan is None:
+            return
+        if (
+            not self.model_capabilities["device_seeded_companions"]
+            or not self.model_capabilities["device_prefill_min_p"]
+            or self.model_capabilities["supports_device_penalties"]
+            or sampling_params is not None
+            or plan.tokens.shape != (count,)
+            or plan.tokens.dtype != torch.long
+            or plan.tokens.device.type != "cpu"
+            or not plan.rows
+            or min(plan.rows) < 0
+            or max(plan.rows) >= count
+            or len(set(plan.rows)) != len(plan.rows)
+            or len(plan.policy.seed) != count
+        ):
+            raise ValueError("Invalid mixed seed plan")
+
     def prefill_forward(
         self,
         *,
@@ -167,6 +192,7 @@ class NemoChonkForCausalLM:
         original_prompt_lens=None,
         empty_slots=None,
         sampling_params=None,
+        seeded_plan=None,
     ):
         start = time.time_ns()
         self._check(kv_cache)
@@ -201,6 +227,11 @@ class NemoChonkForCausalLM:
             if not self.model_capabilities["device_prefill_min_p"] or self.page_audit:
                 raise ValueError("First-token device sampling is disabled")
             extra["sampling"] = sampling_params
+        self._check_seeded(seeded_plan, sampling_params, batch)
+        if seeded_plan is not None:
+            if any(not final[i] for i in seeded_plan.rows):
+                raise ValueError("Intermediate prefill cannot supply a device draw")
+            extra["seeded_plan"] = seeded_plan
         groups = getattr(self.generator, "packed_groups", 0)
         rows = getattr(self.generator, "packed_rows", 0)
         logits = self.generator.prefill(chunks, starts, page_table, slots, kv_cache, final, **extra)
@@ -224,6 +255,9 @@ class NemoChonkForCausalLM:
                 counts["retired_pins"] = prefix.retired - retired
         if any(final):
             counts["device_first_tokens"] = sum(final) if device else 0
+        if seeded_plan is not None:
+            counts["device_first_tokens"] = len(seeded_plan.rows)
+            counts["mixed_rows"] = list(seeded_plan.rows)
         packed_groups = getattr(self.generator, "packed_groups", 0) - groups
         if packed_groups:
             counts["packed_groups"] = packed_groups
@@ -250,6 +284,7 @@ class NemoChonkForCausalLM:
         sampling_params=None,
         prompt_tokens=None,
         output_tokens=None,
+        seeded_plan=None,
     ):
         start = time.time_ns()
         self._check(kv_cache)
@@ -264,6 +299,7 @@ class NemoChonkForCausalLM:
             self.generator.runtime.sampler.reload_history(
                 sampling_params, prompt_tokens, output_tokens, tokens, start_pos
             )
+        self._check_seeded(seeded_plan, sampling_params, len(tokens))
         output = self.generator.decode(
             tokens,
             start_pos,
@@ -276,6 +312,7 @@ class NemoChonkForCausalLM:
             reload_page_table=reload_page_table,
             reload_sampling_params=reload_sampling_params,
             reset_sampling_state=reset_sampling_state,
+            **({"seeded_plan": seeded_plan} if seeded_plan is not None else {}),
         )
         detail = {}
         if self.stats and hasattr(self.generator, "active"):
@@ -284,7 +321,11 @@ class NemoChonkForCausalLM:
             positions = [self.generator.ends[i] - 1 for i in self.generator.active]
             if positions:
                 detail = dict(active=len(positions), context_min=min(positions), context_max=max(positions))
+                if getattr(self.generator, "route_observer", None) is not None:
+                    detail["contexts"] = positions
         prefix = getattr(self.generator, "prefix", None)
+        if seeded_plan is not None:
+            detail["mixed_rows"] = list(seeded_plan.rows)
         if prefix and prefix.generated:
             detail.update(
                 generated_snapshots=prefix.generated_saved,

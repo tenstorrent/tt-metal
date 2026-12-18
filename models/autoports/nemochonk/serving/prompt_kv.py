@@ -54,7 +54,7 @@ class PageAudit:
         self.record(event="logits", sha256=hashlib.sha256(raw).hexdigest(), size=len(raw))
 
 
-def install(coordinator, plugin, *, prompt_only, audit=None):
+def install(coordinator, plugin, *, prompt_only, audit=None, manager=None):
     """Only the engine owning this exact clip callback may cap cacheable tokens.
 
     Decode still allocates and writes its own full sequence. Capping the
@@ -76,7 +76,32 @@ def install(coordinator, plugin, *, prompt_only, audit=None):
             audit.end(manager, before, request)
         return result
 
+    if manager is not None:
+        if not prompt_only:
+            raise ValueError("Hit bounds require prompt-only publication")
+        lookup = manager.get_computed_blocks
+
+        @wraps(lookup)
+        def get_computed_blocks(self, request):
+            result = lookup(self, request)
+            blocks, count = result[:2]
+            if count <= request.num_prompt_tokens or getattr(plugin, "prefix_hit_clip", None) is not owner:
+                return result
+            # The plugin compares all generated IDs on a resumed sequence.
+            # Another prompt can cover these exact IDs, using prefill math.
+            # Re-clip to a model snapshot of this request's prompt and pin it
+            # synchronously before returning the corresponding KV pages.
+            keep = int(owner(request.all_token_ids, request.num_prompt_tokens))
+            if not 0 <= keep <= request.num_prompt_tokens or keep % BLOCK:
+                raise RuntimeError("Unexpected prompt-only hit length")
+            limited = self.truncate_computed_blocks(blocks, keep) if keep else self.empty_kv_cache_blocks
+            return (limited, keep, *result[2:])
+
+        manager.get_computed_blocks = get_computed_blocks
+
     def release():
+        if manager is not None and manager.get_computed_blocks is get_computed_blocks:
+            manager.get_computed_blocks = lookup
         if coordinator.cache_blocks is cache_blocks:
             coordinator.cache_blocks = original
         if audit:

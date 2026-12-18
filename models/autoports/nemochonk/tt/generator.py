@@ -29,6 +29,8 @@ class _Output:
     count: int
     tokens: bool
     samples: tuple = ()
+    draw: object = None
+    destination: torch.Tensor | None = None
 
 
 def _vector(values, fill=0):
@@ -231,6 +233,7 @@ class Generator:
         history=None,
         sampling=None,
         original_prompt_lens=None,
+        seeded_plan=None,
     ):
         self._check(kv_cache)
         count = len(chunks)
@@ -323,7 +326,13 @@ class Generator:
                 # fences the queue before any host tensor is inspected.
                 if device:
                     output = self.first_token.sample(output, sampling, i, end)
-                handles, events = self.read_decode_output(_Output(output, 1, device), async_read=any(final[i + 1 :]))
+                draw = destination = None
+                if seeded_plan is not None and i in seeded_plan.rows:
+                    draw = self.first_token.sample(output, seeded_plan.policy, i, end)
+                    destination = seeded_plan.tokens[i : i + 1]
+                handles, events = self.read_decode_output(
+                    _Output(output, 1, device, draw=draw, destination=destination), async_read=any(final[i + 1 :])
+                )
                 results.append((i, handles, events))
         if not results:
             return None
@@ -386,6 +395,7 @@ class Generator:
         reload_page_table,
         reload_sampling_params,
         reset_sampling_state,
+        seeded_plan=None,
     ):
         self._check(kv_cache)
         count = len(tokens)
@@ -413,13 +423,19 @@ class Generator:
             packed[: self.capacity] = self.policy[lanes]
             self.runtime.set_policy(packed)
 
+        # A host forward is a full reload. The next device forward rebuilds
+        # the policy and inputs using authoritative host results.
+        if seeded_plan is not None:
+            if device or not reload_inputs or reload_sampling_params or reset_sampling_state:
+                raise ValueError("Expected a host fallback with full input reload")
+            self.runtime.set_policy(pack(seeded_plan.policy))
         if enable_trace:
             self.runtime.replay(binding.forward_trace)
-            if device:
+            if device or seeded_plan is not None:
                 self.runtime.replay(binding.sample_trace)
         else:
             binding.forward()
-            if device:
+            if device or seeded_plan is not None:
                 binding.sample()
         self.lanes = lanes
         self.resident = count if device else None
@@ -436,16 +452,28 @@ class Generator:
             samples = tuple(records)
         for lane in self.active:
             self.ends[lane] += 1
+        if seeded_plan is not None:
+            return _Output(binding.logits, count, False, samples, self.token_view, seeded_plan.tokens)
         return _Output(self.token_view if device else binding.logits, count, device, samples)
 
     def read_decode_output(self, output, async_read):
+        draw = None
+        draw_events = []
+        if output.draw is not None:
+            draw, draw_events = self.runtime.read(output.draw, tokens=True, asynchronous=async_read)
         data, events = self.runtime.read(output.data, tokens=output.tokens, asynchronous=async_read)
-        return _Output(data, output.count, output.tokens, output.samples), events
+        return _Output(data, output.count, output.tokens, output.samples, draw, output.destination), [
+            *draw_events,
+            *events,
+        ]
 
     def process_decode_output_host(self, handles, is_tokens):
         if handles.tokens != is_tokens:
             raise ValueError("Output kind does not match the decode submission")
         result = self.runtime.to_host(handles.data, tokens=is_tokens, count=handles.count)
+        if handles.draw is not None:
+            selected = self.runtime.to_host(handles.draw, tokens=True, count=handles.count)
+            handles.destination.copy_(selected.reshape(-1))
         if handles.samples:
             # The normal token readback is sufficient. Never access cache
             # ownership or live lane identity from the completion thread.

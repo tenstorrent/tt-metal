@@ -60,6 +60,11 @@ def options(argv=None):
     parser.add_argument("--port", type=int, default=8187)
     parser.add_argument("--dev-mode", action="store_true", help="Enable local vLLM development routes for reset tests")
     parser.add_argument("--device-penalties", action="store_true", help="Experimental resident decode penalty history")
+    parser.add_argument(
+        "--device-seeded-companions",
+        action="store_true",
+        help="Preserve simple seeded device draws during compatible host fallbacks",
+    )
     parser.add_argument("--standin", action="store_true", help="exercise TT scheduler with a CPU random model")
     parser.add_argument("--context", type=int, default=32768)
     parser.add_argument("--users", type=int, default=16)
@@ -71,6 +76,7 @@ def options(argv=None):
     prefix_features(parser, served=True)
     parser.add_argument("--no-prefix-prompt-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-replay-generated", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--no-resume-hit-cap", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--audit-prefix-pages", type=Path, help="Write diagnostic KV ownership and final logit hashes")
     service_options(parser)
     parser.add_argument(
@@ -102,6 +108,10 @@ def options(argv=None):
         not args.dev_mode or not args.audit_prefix_pages or args.prefix_prompt_only or args.prefix_generated
     ):
         parser.error("Use --no-prefix-prompt-only only for the audited development control")
+    if args.no_resume_hit_cap and (
+        not args.dev_mode or not args.prefix_slots or args.prefix_generated or args.no_replay_generated
+    ):
+        parser.error("Disabling the resume hit cap requires the development prompt-only replay control")
     if args.no_replay_generated and not args.dev_mode:
         parser.error("Disabling generated-token replay is for development pressure controls only")
     if args.audit_prefix_pages and not args.dev_mode:
@@ -120,6 +130,10 @@ def options(argv=None):
         args.device_prefill = compatible
     if args.device_prefill and not compatible:
         parser.error("Device prefill requires the full model, host penalties and disabled logit auditing")
+    if args.device_seeded_companions and (
+        not args.device_prefill or args.seeded_sampling_policy != "auto" or args.prefix_generated
+    ):
+        parser.error("Mixed draws require device prefill, automatic seeding and no generated prefix snapshots")
     if args.device_penalties and args.standin:
         parser.error("Device penalties require the full model")
     if args.prefix_slots and args.standin:
@@ -152,11 +166,13 @@ def command(args, directory):
         "NEMO_MODEL_PATH": str(model),
         "NEMO_CACHE_DIR": str(args.cache.resolve()) if args.cache else "",
         "NEMO_DEVICE_PENALTIES": str(int(args.device_penalties)),
+        "NEMO_RESUME_HIT_CAP": str(int(not args.no_resume_hit_cap)),
         "NEMO_REPLAY_GENERATED": str(int(not args.no_replay_generated)),
         "NEMO_STANDIN": str(int(args.standin)),
         "NEMO_KV_TOKENS": str(args.kv_tokens),
         "NEMO_PACK_PREFILL": str(args.pack_prefill),
         "NEMO_PREFIX_SLOTS": str(args.prefix_slots),
+        "NEMO_DEVICE_SEEDED_COMPANIONS": str(int(args.device_seeded_companions)),
         "NEMO_DEVICE_PREFILL": str(int(args.device_prefill)),
         "NEMO_PREFIX_RETIRE": str(int(args.prefix_retire)),
         "NEMO_PREFIX_TAIL": str(int(args.prefix_tail)),
