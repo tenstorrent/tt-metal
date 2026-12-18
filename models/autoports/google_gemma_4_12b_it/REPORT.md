@@ -1,4 +1,4 @@
-STATUS: current item: served check of P2 (API tests + determinism probe) | started at: 2026-12-18T12:55Z | next item: P2 in-model gap (launch/KV update), then tau2 + swe-short on the faster build | latest decode DRAM util @ b1/32K: 0.654
+STATUS: current item: decode P4/P1 exchange waits (40 workers: compute headroom so the weight ring streams through the waits) | started at: 2026-12-18T14:25Z | next item: KV update into P2, then tau2 + swe-short on the faster build | latest decode DRAM util @ b1/32K: 0.675
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -12,17 +12,31 @@ through `tt/generator_vllm.py` (`serving/serve.sh MODEL=gemma4`).
 Floor = bytes each chip reads per step / 512 GB/s (`scripts/roofline.py`: bfp8 weights 5.80 GB + bfp8 LM head 0.535 GB
 per chip + bfp8 KV at the context; sliding layers read the 1024 window).
 
-Commit fcb423e4a87 (fused attention P2 on, the default; batch-invariant). Before P2 (stock SDPA decode + reshard +
-concat, not batch-invariant) in the last column.
+Commit 0de775d7a00 (fused attention P2, batch-invariant; kernel-config ring +32 KB). Earlier columns: P2 alone
+(fcb423e4a87) and before P2 (stock SDPA decode + reshard + concat, not batch-invariant).
 
-| batch | context | ms/step | floor ms | DRAM util | tok/s total | before P2 ms/step |
-|---|---|---|---|---|---|---|
-| 1 | 4096 | 19.48 | 12.61 | 0.647 | 51.3 | 19.39 |
-| 1 | 32768 | 20.04 | 13.10 | 0.654 | 49.9 | 20.19 |
-| 1 | 262144 | not run yet (needs the window-only sliding tables in the timing test) | 17.00 | | | |
-| 4 | 32768 | 25.26 (commit 639756af668, before the full-grid launch fix; to rerun) | 15.30 | 0.606 | 158.3 | 23.71 |
-| 16 | 4096 | 27.63 | 16.27 | 0.589 | 579.0 | 28.15 |
-| 16 | 32768 | 35.95 | 24.07 | 0.670 | 445.0 | 38.68 |
+| batch | context | ms/step | floor ms | DRAM util | tok/s total | P2 alone | before P2 |
+|---|---|---|---|---|---|---|---|
+| 1 | 4096 | 18.85 | 12.61 | 0.669 | 53.1 | 19.48 | 19.39 |
+| 1 | 32768 | 19.40 | 13.10 | 0.675 | 51.5 | 20.04 | 20.19 |
+| 1 | 262144 | not run yet (needs the window-only sliding tables in the timing test) | 17.00 | | | | |
+| 4 | 32768 | 22.06 | 15.30 | 0.694 | 181.3 | 22.69 | 23.71 |
+| 16 | 4096 | 26.87 | 16.27 | 0.606 | 595.5 | 27.63 | 28.15 |
+| 16 | 32768 | 35.33 | 24.07 | 0.681 | 452.9 | 35.95 | 38.68 |
+
+Kernel-config ring: dispatch writes a program's binaries and runtime args into a ring in each core's L1 (default
+69 KB); when the ring is full the next program waits for the running one to finish before its setup starts. A traced
+step profile (`DM_PROFT`, `tests/prof_timeline.py`) showed 6 µs before every P2 launch and 9 µs before every P4
+launch. Serving with worker_l1_size 1427552 (ring +32 KB, `tt/model_config.py`) removes them: -0.63 ms/step at b1
+and b16, outputs identical; +96 KB gives nothing more.
+
+Traced step at b1/4K, one sliding layer (µs): P1 67 | KV update 6.5 + 6.5 | P2 28 | P4 255 (+ ~1 µs between programs
+after the ring change). Inside P4 (math RISC): O 18, all-reduce 1 15, rinv 4, x1 all-gather wait 11, gate/up 125,
+h all-to-all wait 14, down 65, all-reduce 2 15-27, rinv 4: the three matmul stages run at their DRAM floors (16 /
+122 / 61 µs) and the ~65 µs of exchange waits add on top. The P4 weight ring (261 KB per worker) covers ~12 µs of
+streaming, but a deeper ring (block 40 tiles) gained nothing: one core unpacks a bfp8 weight tile in ~64-70 cycles
+(~21 GB/s), so 24 workers consume weights only as fast as DRAM delivers them and cannot catch up after a wait. P1:
+projection 34 µs (its DRAM floor) after waiting 10 µs for x, then ~15-20 µs of norm round trip and rope.
 | 16 | 262144 | does not fit: 38 GB KV per chip (16 x 262144 tokens) > 33.9 GB DRAM | 86.46 | | |
 
 Part by part (b=4, per layer, measured with the per-stage test; per step x48):
@@ -232,3 +246,6 @@ tt-inference-server test suite 560d03fc50f8.
 | prefill: sliding window narrows SDPA K loop (fp32-dest kernel) | 0.5 | ~0.5 | kept (32K -7.6%) |
 | decode profile + capG probe (cap stock SDPA cores for global layers) | 0.3 | ~0.4 | dropped: expected -2.8 ms at b16, measured -0.2 |
 | fused paged decode attention P2 (first correct, then tiles/merge/geometry sweeps, integration) | 8-10 | ~4.5 | kept: batch-invariant, b16/32K -2.7 ms, b1 equal |
+| traced-step profile (DM_PROFT + timeline) | 0.3 | 0.3 | found 6-9 µs launch waits before P2/P4 |
+| kernel-config ring +32 KB (expected -0.7 ms from the waits) | 0.3 | 0.4 | kept: -0.63 ms at b1 and b16 |
+| P4 deeper weight ring (block 40) | 0.2 | 0.2 | dropped: +0.2 ms (compute-bound at 24 workers) |
