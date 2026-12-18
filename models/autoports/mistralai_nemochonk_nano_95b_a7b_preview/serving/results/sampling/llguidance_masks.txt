@@ -1,0 +1,12 @@
+llguidance grammar bitmasks seen by the stub adapter (serve.sh ADAPTER=stub, card_sampling_check --mode temp0, 2026-12-18 ~16:10Z;
+156 decode grammar steps dumped, [16 rows, 8192 int32 words] each = 2496 rows). Per row: number of restricted words (!= -1), their
+span, allowed tokens. (Throw-away dump hook in the stub, not committed.)
+2274 all-allowed row
+198 restricted words 598 span [0,8191] allowed 260k
+6 restricted words 2070 span [0,8191] allowed 258k
+6 restricted words 2911 span [0,8191] allowed 257k
+4 restricted words 8192 span [0,8191] allowed 0k
+4 restricted words 2933 span [0,8191] allowed 257k
+2 restricted words 2043 span [0,8191] allowed 258k
+2 restricted words 8192 span [0,8191] allowed 1k
+Same run with the window test (all words outside the first 32 words of each shard all-allowed): 0 of 437 grammar steps.

@@ -322,8 +322,10 @@ over the full 65536-token shard on every step.
   `diag_rng2`): k=32, 48 finite candidates, rank 32 drawn 0 times out of 6400 (24.7 expected). This affected every device row with
   top_p = 1.0 (the card recipe included) whenever the k-th candidate had non-negligible mass. Fix (commit `53733f9ce0c`,
   `generator.set_sampling`): top_p >= 1 is sent as 2.0, i.e. no nucleus cut, as in vLLM. After it, rank 32 is drawn 25 times
-  (24.7 expected); chi2 25.3 on 31 dof (job `topp_fix`). Other users of TTSampling with top_p = 1.0 have the same exposure;
-  the fix belongs in `TTSampling.reset_params` too (not changed here: shared code).
+  (24.7 expected); chi2 25.3 on 31 dof (job `topp_fix`). Other users of TTSampling with top_p = 1.0 have the same exposure.
+  The same mapping is now in the shared `TTSampling.reset_params` (lead decision 15:15; commit `cccbc600de1`). Under the HEAD rule it
+  is opt-in (`TT_SAMPLING_TOP_P_ONE_NO_CUT=1`, commit `8a898443583`) until job `topp_shared` passes (flag off: rank 32 never drawn; flag
+  on: about 25).
 * My first wide-min_p test (and the first 64 verdict, "inexact") was wrong. Its four rows per configuration had overlapping seed ranges
   (777 + 13 r, advancing by 1 per draw), so they repeated each other's draws. With fresh seeds, min_p 0, min_p 0.005 and unset k give
   identical draws and chi2 25.3 (`diag_rng3`). With non-overlapping seeds the test passes at 32 and at 64.
@@ -338,3 +340,55 @@ over the full 65536-token shard on every step.
 | tt-metal `models/common/sampling/tt_sampling.py` | `5a7f4920cf5` | `enable_min_p()`, `reset_params(min_p=)`, `_apply_min_p` (fp32 cut on the gathered candidates, persistent per-row offsets) |
 | tt-metal `models/common/sampling/tt_sampling.py` | `bcad671f5b9` | `max_top_k=64` enables ttnn.sampling's 64-candidate variant (opt-in env, set when such a sampler is built); not used by default (cost) |
 | tt-metal `models/common/sampling/tt_sampling.py` | `cde5f67830e` | min_p bound watch: per-row watch flag, persistent counters updated in the sampler step, `min_p_bound_counts()`, `reset_params(min_p_watch=)` |
+| tt-metal `models/common/sampling/tt_sampling.py` | `cccbc600de1`, `8a898443583` | `reset_params`: top_p >= 1 sent to ttnn.sampling as 2.0 (no nucleus cut; with 1.0 the bf16 cumulative sum drops the k-th candidate). Opt-in `TT_SAMPLING_TOP_P_ONE_NO_CUT=1` until job `topp_shared` passes. NemoChonk's generator already does this mapping itself (`53733f9ce0c`) |
+
+## Sampler step speed (lead request 15:15; serving-sampling)
+The traced sampler step (`QB2Sampling`: grammar mask, per-chip top-32, gather, min_p, tie-break, draw; 32 rows, 4 x 65536 vocab)
+took **1.65 ms**. The decode step is about 6.1 ms (B=1, 32K), so sampling was about 21% of every served token.
+
+### Profile (job `prof_sampler`, commit `b394a6f96e4`, `tests/prof_sampler.py`)
+Each segment is traced on its own and replayed 200 times. The device profiler covers one replay of the full step on chip 0.
+`results/sampling/prof_sampler.txt` has the per-program table.
+
+| segment | traced replay | programs (profiler, chip 0) |
+|---|---|---|
+| full step, grammar on | 1648 us | 49 programs; kernels busy 1581 us; gaps 64.5 us over 48 boundaries |
+| full step, grammar off | 550 us | |
+| grammar mask (`_apply_grammar_bitmask`) | 1106 us | programs 0-8: 185 + 452 + 154 + 178 + 52 + 29 + 22 + 30 + 26 = 1128 us |
+| per-chip `ttnn.topk` (k=32 of 65536) | 334 us | program 9: 279 us (multi-core bitonic) |
+| all-gather values + indices | 17 us | |
+| global indices (typecast, add, to_memory_config, untilize) | 14 us | |
+| min_p (11 ops incl. the bound watch) | 57 us | |
+| tie-break (about 17 ops) | 80 us | |
+| manual_seed + ttnn.sampling | 83 us | programs 47-48: 18 + 26 us, with a 31 us gap between them |
+
+**Which ops, and dispatch vs real work:**
+* **Real work (or near it): 1.41 ms of the 1.65 ms.** It is two things: the grammar mask (1.13 ms) and the top-k (0.28 ms).
+* **Many small programs: about 0.24 ms.** Programs 10-48 are 39 programs. They work on [32, 128] candidates, so their compute is
+  negligible. Their spans (1-7 us each, about 175 us in all) are per-program fixed cost: kernel launch, CB setup and tiny DRAM
+  round trips. Gaps add about 60 us more, including 31 us before ttnn.sampling (32 single-core ranges with many CBs).
+
+**The grammar-mask expansion guess is confirmed.** The mask is
+reshape → `bitwise_right_shift` by arange → `bitwise_and` → reshape → `to_layout` → typecast → `where` → `add_`. Its first four
+programs (968 us) push [32, 2048, 32] int32 row-major tensors (8 MB per chip each) through the shift, the and and the tilize. That is
+65% of the step, and it serves a mask whose packed form is 256 KB per chip.
+
+### Options and expected gains (written before building)
+Expected step time after each, cumulative:
+
+| # | option | expected | gain | status |
+|---|---|---|---|---|
+| 1 | **Grammar mask as one sparse in-place program** (`tt/sampler_fast.GrammarMask`, `tt/sampler_kernels/gmask.cpp`). Both RISCs of 64 cores take 16 tiles each. Each reads its mask words and fetches only the logits tiles some row restricts; it sets -inf for the 0 bits (fast paths for all-allowed and all-disallowed words) and writes those tiles back. Exact: the same -inf positions; kept logits keep their bits | mask 1128 → ≤ 15 us for llguidance-like masks, ≤ about 40 us when every tile is restricted on every row (dense random). Step → about 0.53 ms | **about 1.1 ms** | built; opt-in `NEMOCHONK_SAMPLER_GMASK=fused`; job `gmask` |
+| 2 | **Block top-k from ttnn ops.** View each row as G blocks (a free reshape: same tile order), take the top-32 per block (G tile rows in parallel), view the candidates as [32, 32G], add the block offsets, take the top-32 of those, and gather their indices. Exact: the global top-32 lies in the union of the block top-32s | top-k 279 → 60-90 us. Step → about 0.33 ms | about 0.2 ms | bench `bench_topk` queued |
+| 3 | **Candidate stage in fewer programs.** min_p (11 ops), tie-break (17 ops), global indices and untilize become one or two generic_ops on the [32, 128] candidates; ttnn.sampling stays | 240 → 60-80 us. Step → about 0.15-0.18 ms | about 0.17 ms | after 1 and 2 |
+| 4 | Custom per-chip top-k generic_op, with the mask folded in (one pass over the 4 MB shard; floor about 8 us) | top-k + mask 20-40 us | 40-60 us over 1 + 2 | only if 1-3 miss 0.2 ms |
+| 5 | LM head emits its per-chip top-32 (framework agent's `tt/fused/lm_head.py`). This removes the logits write and read and the top-k program; the grammar mask (256 KB per chip) must then be applied inside the LM head | the top-k plus the logits round trip: 60-90 us over 1 + 2 | | a proposal for the framework agent; not built here |
+
+**Rejected:**
+* **Mask on the top-k candidates, with an exact fallback.** I measured the llguidance masks the stub receives (card check, temp0:
+  2474 mask rows). A restricted row excludes about 2k tokens spread over the whole vocab (restricted words from 0 to 8191), and some
+  rows allow only 0-1k tokens. A candidate-only mask is exact only when the excluded set misses the top candidates. That is
+  data-dependent, so its fallback cannot live in a trace. Option 1 has the same cost and is always exact.
+* **Only the B active rows.** The 32 rows are one tile row, so tile ops cost the same for 1 or 32 rows. Option 1 already skips
+  all-allowed (inactive) rows. Building ttnn.sampling for B cores instead of 32 would save a few us at most.
+

@@ -1,0 +1,64 @@
+[devjob] waiting for device lock (prof_sampler, lane all)
+[devjob] start prof_sampler at 2026-12-18T15:41:50Z commit b394a6f96e4 lane all log /home/ttuser/bringup-nemochonk-claude/runs/nemochonk-claude/joblogs/prof_sampler.20261218T150045Z.log
+SEG full_grammar        1648.1 us per traced replay
+SEG full_nogrammar       550.3 us per traced replay
+SEG grammar_mask        1105.7 us per traced replay
+SEG topk                 333.9 us per traced replay
+SEG gather                16.9 us per traced replay
+SEG indices               13.6 us per traced replay
+SEG min_p                 57.3 us per traced replay
+SEG tiebreak              79.5 us per traced replay
+SEG draw                  82.6 us per traced replay
+PROFILE chip 0: 49 programs in one replay (trace counter 3)
+PROG   0 run 124928 span    184.60 us  gap after     0.15 us
+PROG   1 run 125952 span    452.35 us  gap after     0.58 us
+PROG   2 run 126976 span    153.51 us  gap after     0.50 us
+PROG   3 run 128000 span    177.69 us  gap after     0.20 us
+PROG   4 run 129024 span     52.14 us  gap after     0.40 us
+PROG   5 run 130048 span     29.41 us  gap after     0.35 us
+PROG   6 run 131072 span     21.97 us  gap after     0.32 us
+PROG   7 run 132096 span     29.72 us  gap after     0.31 us
+PROG   8 run 133120 span     26.32 us  gap after     0.30 us
+PROG   9 run 134144 span    278.68 us  gap after     1.37 us
+PROG  10 run 135168 span     20.57 us  gap after     0.40 us
+PROG  11 run 136192 span      6.70 us  gap after     0.39 us
+PROG  12 run 137216 span      6.80 us  gap after     0.67 us
+PROG  13 run 138240 span      1.84 us  gap after     0.16 us
+PROG  14 run 139264 span      3.11 us  gap after     0.41 us
+PROG  15 run 140288 span      3.26 us  gap after     1.43 us
+PROG  16 run 141312 span      1.54 us  gap after     1.42 us
+PROG  17 run 142336 span      0.93 us  gap after     0.15 us
+PROG  18 run 143360 span      2.99 us  gap after     0.63 us
+PROG  19 run 144384 span      1.73 us  gap after     0.15 us
+PROG  20 run 145408 span      7.22 us  gap after     0.18 us
+PROG  21 run 146432 span      2.51 us  gap after     1.44 us
+PROG  22 run 147456 span      2.34 us  gap after     0.16 us
+PROG  23 run 148480 span      4.84 us  gap after     0.15 us
+PROG  24 run 149504 span      3.04 us  gap after     0.15 us
+PROG  25 run 150528 span      2.89 us  gap after     0.17 us
+PROG  26 run 151552 span      2.81 us  gap after     0.63 us
+PROG  27 run 152576 span      2.06 us  gap after     0.17 us
+PROG  28 run 153600 span      2.42 us  gap after     0.16 us
+PROG  29 run 154624 span      2.57 us  gap after     1.40 us
+PROG  30 run 155648 span      1.53 us  gap after     0.15 us
+PROG  31 run 156672 span      3.41 us  gap after     0.14 us
+PROG  32 run 157696 span      3.30 us  gap after     0.16 us
+PROG  33 run 158720 span      2.33 us  gap after     0.14 us
+PROG  34 run 159744 span      3.76 us  gap after     0.15 us
+PROG  35 run 160768 span      3.19 us  gap after     0.61 us
+PROG  36 run 161792 span      1.85 us  gap after     0.15 us
+PROG  37 run 162816 span      3.71 us  gap after     0.61 us
+PROG  38 run 163840 span      2.13 us  gap after     1.22 us
+PROG  39 run 164864 span      2.22 us  gap after     1.47 us
+PROG  40 run 165888 span      2.42 us  gap after     2.48 us
+PROG  41 run 166912 span      6.51 us  gap after     0.62 us
+PROG  42 run 167936 span      1.92 us  gap after     0.16 us
+PROG  43 run 168960 span      3.23 us  gap after     1.38 us
+PROG  44 run 169984 span      2.72 us  gap after     2.51 us
+PROG  45 run 171008 span      2.63 us  gap after     2.50 us
+PROG  46 run 172032 span      1.71 us  gap after     4.04 us
+PROG  47 run 173056 span     17.74 us  gap after    31.14 us
+PROG  48 run 174080 span     26.38 us  gap after     0.00 us
+PROFILE one replay: 1645.8 us first start to last end; kernels busy 1581.3 us; gaps 64.5 us over 48 program boundaries
+RESULT PASS (0 failures)
+[devjob] end prof_sampler rc=0
