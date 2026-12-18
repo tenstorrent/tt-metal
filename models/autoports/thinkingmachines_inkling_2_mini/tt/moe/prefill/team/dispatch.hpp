@@ -1,0 +1,191 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "layout.hpp"
+
+namespace ink::moe::prefill::resident {
+#ifdef INK_MOE_RECORDS
+constexpr uint32_t coords_arg = 6;
+#else
+constexpr uint32_t coords_arg = 5;
+#endif
+inline uint32_t xy(uint32_t i) { return get_arg_val<uint32_t>(coords_arg + i); }
+
+// The host checks the translated map before entering this program.
+// Rectangles contain worker cores only, even across skipped columns.
+class Grid {
+    const Noc noc;
+    const uint32_t worker;
+    const uint32_t origin;
+    Semaphore<> epoch{6}, arrivals{7};
+
+    template <typename Fn>
+    void for_each_region(Fn send) const {
+        const uint32_t regions = get_arg_val<uint32_t>(coords_arg + workers);
+        for (uint32_t i = 0; i < regions; ++i) {
+            const uint32_t rect = get_arg_val<uint32_t>(coords_arg + workers + 1 + i);
+            const uint32_t l = rect & 255, t = rect >> 8 & 255, r = rect >> 16 & 255, b = rect >> 24;
+            const uint32_t x = origin & 255, y = origin >> 8;
+            const bool local = l <= x && x <= r && t <= y && y <= b;
+            const uint32_t count = (r - l + 1) * (b - t + 1) - local;
+            if (count) {
+                send(l, t, r, b, count);
+            }
+        }
+    }
+
+public:
+    explicit Grid(uint32_t id) : worker(id), origin(xy(0)) {}
+
+    void publish(const DataflowBuffer& source, uint32_t bytes) {
+        auto copy = [&](uint32_t target) {
+            noc.async_write(
+                source,
+                UnicastEndpoint{},
+                bytes,
+                {},
+                {.noc_x = target & 255, .noc_y = target >> 8, .addr = source.get_write_ptr()});
+        };
+#ifdef INK_MOE_UNICAST
+        for (uint32_t i = 1; i < workers; ++i) {
+            copy(xy(i));
+        }
+#else
+        for_each_region([&](uint32_t l, uint32_t t, uint32_t r, uint32_t b, uint32_t count) {
+            if (count == 1) {
+                const uint32_t first = l | (t << 8);
+                copy(first == origin ? (r | (b << 8)) : first);
+                return;
+            }
+            constexpr bool reverse = noc_index != 0;
+            noc.async_write_multicast(
+                source,
+                MulticastEndpoint{},
+                bytes,
+                count,
+                {},
+                {.noc_x_start = reverse ? r : l,
+                 .noc_y_start = reverse ? b : t,
+                 .noc_x_end = reverse ? l : r,
+                 .noc_y_end = reverse ? t : b,
+                 .addr = source.get_write_ptr()});
+        });
+#endif
+        noc.async_write_barrier();
+    }
+    template <typename Fn>
+    void barrier(uint32_t phase, Fn finish) {
+        arrivals.up(noc, origin & 255, origin >> 8, 1);
+        if (worker != 0) {
+            epoch.wait_min(phase);
+            return;
+        }
+        arrivals.wait_min(workers * phase);
+        finish();
+        epoch.set(phase);
+#ifdef INK_MOE_UNICAST
+        for (uint32_t i = 1; i < workers; ++i) {
+            const uint32_t dst = xy(i);
+            epoch.up(noc, dst & 255, dst >> 8, 1);
+        }
+#else
+        for_each_region([&](uint32_t l, uint32_t t, uint32_t r, uint32_t b, uint32_t count) {
+            if (count == 1) {
+                const uint32_t first = l | (t << 8);
+                const uint32_t dst = first == origin ? (r | (b << 8)) : first;
+                epoch.up(noc, dst & 255, dst >> 8, 1);
+                return;
+            }
+            constexpr bool reverse = noc_index != 0;
+            epoch.set_multicast(noc, reverse ? r : l, reverse ? b : t, reverse ? l : r, reverse ? t : b, count);
+        });
+#endif
+        noc.async_write_barrier();
+        noc.async_atomic_barrier();
+    }
+};
+
+inline void assign(volatile tt_l1_ptr Full* schedule, Words counts, uint32_t blocks) {
+    const auto bases = counts + 128 * blocks;
+    for (uint32_t p = 0; p < partitions * 128; ++p) {
+        bases[p] = 0;
+    }
+    for (uint32_t i = 0; i < blocks; ++i) {
+        const auto owner = bases + (i % 3) * 128;
+        const auto data = counts + i * 128;
+#pragma GCC unroll 8
+        for (uint32_t e = 0; e < 128; ++e) {
+            const auto old = owner[e];
+            owner[e] = old + data[e];
+            data[e] = old;
+        }
+    }
+    uint32_t sizes[3] = {};
+    uint32_t slot = 0;
+    // The list for each partition is a subsequence of the full table.
+    // The global ordering keeps each pair of W13 stripes resident across
+    // all three partitions. Within a partition, W2 is likewise ordered.
+    for (uint32_t e = 0; e < 128; ++e) {
+        for (uint32_t p = 0; p < partitions; ++p) {
+            const auto index = 128 * p + e;
+            const auto n = bases[index];
+            bases[index] = slot * 16;
+            for (uint32_t j = 0; j < n; j += 16) {
+                schedule->expert[slot] = e;
+                schedule->length[slot] = n - j < 16 ? n - j : 16;
+                schedule->list[p][sizes[p]++] = slot++;
+            }
+        }
+    }
+    for (uint32_t p = 0; p < partitions; ++p) {
+        schedule->count[p] = sizes[p];
+    }
+    while (slot % teams != 0) {
+        schedule->expert[slot] = schedule->expert[slot - 1];
+        schedule->length[slot++] = 0;
+    }
+    schedule->waves = slot / teams;
+}
+
+inline void distribute(
+    uint32_t worker, uint32_t rows, uint32_t blocks, volatile tt_l1_ptr Full* schedule, Words data, Grid& grid) {
+    const Noc noc;
+    DataflowBuffer dispatch(47), meta(50);
+    const auto counts = reinterpret_cast<Words>(dispatch.get_write_ptr());
+    grid.barrier(1, [&]() {
+        assign(schedule, counts, blocks);
+        grid.publish(dispatch, (blocks + 3) * 512);
+    });
+    if (worker < blocks) {
+        const auto base = counts + (blocks + worker % 3) * 128;
+        for (uint32_t e = 0; e < 128; ++e) {
+            data[e] = base[e] + counts[worker * 128 + e];
+        }
+        const uint32_t origin = xy(0);
+        auto put = [&](auto& cell, uint32_t value) {
+            cell = value;
+            if (worker != 0) {
+                const auto addr = reinterpret_cast<uint32_t>(&cell);
+                noc.async_write(
+                    UnicastEndpoint{},
+                    UnicastEndpoint{},
+                    sizeof(cell),
+                    {.addr = addr},
+                    {.noc_x = origin & 255, .noc_y = origin >> 8, .addr = addr});
+            }
+        };
+        for (uint32_t i = 0; i < 32 && worker * 32 + i < rows; ++i) {
+            for (uint32_t j = 0; j < 8; ++j) {
+                const uint32_t e = data[256 + 16 * i + j];
+                const uint32_t pos = data[e];
+                data[e] = pos + 1;
+                put(schedule->token[pos / 16][pos % 16], worker * 32 + i);
+                put(schedule->weight[pos / 16][pos % 16], data[256 + 16 * i + j + 8]);
+            }
+        }
+        noc.async_write_barrier();
+    }
+    grid.barrier(2, [&]() { grid.publish(meta, header + teams * schedule->waves * 32); });
+}
+}  // namespace ink::moe::prefill::resident

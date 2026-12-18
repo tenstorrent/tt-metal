@@ -56,6 +56,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 19:42 | Resident weights on hardware | 0.08 | 0.01 | 701bd7cad4 passed all ten comparisons across visits 0 and 5. See timing below. |
 | 19:44 | Diagnostic integration | 0.06 | 0.02 | 5a0856a8481 preserved mode 3 through 1024 and on non-XA. Mode 4 uses resident kernels on larger XA. |
 | 19:46 | Packed routing and projection overlap | 0.40 | 0.12 | Native compilation and CPU checks passed, including prefetch safety on 216 schedules. Device checks pending. |
+| 19:54 | Assign expert projections across 108 workers | 0.70 | 0.12 | Native compilation for both unicast and multicast control and 224 host schedules passed. Awaiting device validation. |
 
 ### Device results on 8f3296e606b
 
@@ -285,3 +286,22 @@ The optional prefill.scaled_probe --resident --experiments base P PM PMX PMXA --
 - A begins restoring the next W2 batch while PACK waits for the previous result. This only happens within the same expert. The token sets must be disjoint, which is checked by resident_check.py. Pending batches are consumed before the next gather.
 
 These changes leave the 72-core FPU and DRAM floors unchanged. The budget is 0.1–0.25 ms less dispatch time, 0.5–1 ms less W13 time and 0.35–0.8 ms less W2 time. These are estimates before device validation. All five programs compiled offline with PMXA, and 250 original descriptor configurations matched 5a0856a8481. The 108-worker grid code also passed host checks on three simulated rectangular topologies.
+
+### 108 workers
+
+The T experiment in tt.moe.prefill.scaled_probe uses 12 groups of nine workers for gate and up, then 36 groups of three for the down projection. Each trio owns two adjacent output stripes, and each of its three workers owns every third 32-token output tile. W13 assignments are sorted by expert and then partition. Each worker's local sequence for W2 is a subsequence of that table. The high and low sums for each token and both output stripes remain on one worker in FP32 across all eight experts. When adjacent blocks have the same expert and fit the destination, one operation restores, multiplies and scatters two token blocks by two output columns. This preserves the per-token K order. T uses multicast for schedule distribution and unicast for activations. TU also uses unicast for control. TM, TMX and TMXA enable the projection and transfer diagnostics described above.
+
+The L1 budget stays at 1236 KiB including timestamps. Double buffering two high and low 144 KiB row slabs uses 288 KiB. The input cache shrinks from 29 to 19 rows per worker, and the activation store has 116 pages distributed with a 12-way stripe. A 60 KiB compact plan stores all token IDs and the local weights. CB49 and CB51 use the same eight slots. Their producers advance in lockstep, so PACK can replace the current prior with the current result after its dot products. Only the following disjoint positions may be prefetched.
+
+CPU route schedules in tt.moe.prefill.team_check cover the 48 micro visits at four lengths, two long visits at four lengths and 24 skewed or uniform synthetic cases. They verify unique output ownership, exact per-token expert order, scratch alignment and non-overlapping prefetches. The following floors use distinct long-prompt prefixes. Weight reads include W13 repeated at boundaries and one W2 load per active partition. Inputs, router projections and outputs are also counted. Sharing W2 would lower DRAM traffic, as shown in the last column. Earlier contiguous partition estimates predicted lower traffic than this cyclic implementation.
+
+| Rows | Visit | W13 blocks per worker | Max W2 blocks per worker | Compute ms | DRAM ms | With W2 sharing ms |
+|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 0 | 20 | 109 | 0.257 | 1.183 | 0.898 |
+| 128 | 5 | 22 | 109 | 0.271 | 1.326 | 0.983 |
+| 1024 | 0 | 57 | 236 | 0.618 | 1.637 | 1.101 |
+| 1024 | 5 | 59 | 241 | 0.636 | 1.723 | 1.153 |
+| 2048 | 0 | 100 | 413 | 1.062 | 1.789 | 1.240 |
+| 2048 | 5 | 102 | 419 | 1.081 | 1.872 | 1.299 |
+
+A first-order extrapolation from the measured resident projections at 2048 gives 2.9–3.1 ms for W13 at 100–102 blocks and 2.6–2.7 ms for W2 at 826–838 output tiles. Including setup gives a target near 6.5 ms before the individual micro-optimizations. The short case remains bandwidth bound.

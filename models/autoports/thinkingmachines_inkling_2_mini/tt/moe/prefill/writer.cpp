@@ -3,7 +3,9 @@
 #include "../writer.hpp"
 #include "api/tensor/noc_traits.h"
 #include "layout.hpp"
-#ifdef INK_MOE_RESIDENT
+#ifdef INK_MOE_TEAM
+#include "team/writer.hpp"
+#elif defined(INK_MOE_RESIDENT)
 #include "long/writer.hpp"
 #endif
 
@@ -87,7 +89,9 @@ void kernel_main() {
     DataflowBuffer weights(48);
 #endif
     const Noc noc;
+#ifndef INK_MOE_TEAM
     Semaphore<> epoch(6), arrivals(7);
+#endif
     DataflowBuffer dense(7), output(16), scratch(42), scores(44), scales(45), source(46), gathered(47), meta(50);
     auto mark = []([[maybe_unused]] uint32_t i) {
 #ifdef INK_MOE_TIMES
@@ -96,6 +100,10 @@ void kernel_main() {
     };
     mark(2);
     const auto storage = reinterpret_cast<Words>(scratch.get_write_ptr());
+#ifdef INK_MOE_TEAM
+    const uint32_t x0 = resident::xy(0) & 255;
+    const uint32_t y0 = resident::xy(0) >> 8;
+#else
     auto column = [](uint32_t i) { return i % 9 + (i % 9 >= 7 ? 2 : 0); };
     const uint32_t x0 = my_x[0] - column(worker);
     const uint32_t y0 = my_y[0] - worker / 9;
@@ -108,6 +116,7 @@ void kernel_main() {
         epoch.set_multicast(noc, reverse ? x0 + 10 : x0 + 9, sy, reverse ? x0 + 9 : x0 + 10, ey, 16);
         noc.async_write_barrier();
     };
+#endif
 
 #ifdef INK_MOE_LOW_X
 #ifdef INK_MOE_RECORDS
@@ -295,6 +304,10 @@ void kernel_main() {
     }
 #endif
     mark(3);
+#ifdef INK_MOE_TEAM
+    [[maybe_unused]] const uint32_t waves = resident::write(worker, rows, blocks, plan, storage, mark);
+    constexpr uint32_t out_pages = resident::output_pages;
+#else
 #ifdef INK_MOE_PARALLEL
     const auto prefixes = reinterpret_cast<Words>(dispatch.get_write_ptr());
     const auto bases = prefixes + blocks * 128;
@@ -632,6 +645,7 @@ void kernel_main() {
     }
     const uint32_t out_pages = terms * blocks;
 #endif
+#endif
     output.wait_front(out_pages);
     mark(5);
 #ifdef INK_MOE_TIMES
@@ -644,9 +658,17 @@ void kernel_main() {
         {},
         {.page_id = blocks + worker});
 #endif
+#ifdef INK_MOE_TEAM
+    const uint32_t part = worker % 3;
+    for (uint32_t i = 0; i < resident::local_pages(blocks, part); ++i) {
+        const uint32_t dst = (i / 2 * 3 + part) * 72 + worker / 3 * 2 + i % 2;
+        noc.async_write(output, out, 4096, {.offset_bytes = i * 4096}, {.page_id = dst});
+    }
+#else
     for (uint32_t i = 0; i < blocks; ++i) {
         noc.async_write(output, out, 4096, {.offset_bytes = i * 4096}, {.page_id = i * 72 + worker});
     }
+#endif
     noc.async_write_barrier();
     output.pop_front(out_pages);
     noc.async_atomic_barrier();

@@ -3,7 +3,9 @@
 #include "../../kernels/stream.hpp"
 #include "api/semaphore.h"
 #include "layout.hpp"
-#ifdef INK_MOE_RESIDENT
+#ifdef INK_MOE_TEAM
+#include "team/reader.hpp"
+#elif defined(INK_MOE_RESIDENT)
 #include "long/reader.hpp"
 #endif
 

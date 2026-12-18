@@ -1,0 +1,94 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "layout.hpp"
+
+namespace ink::moe::prefill::resident {
+template <typename Pair, typename Down, typename Mark>
+inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBuffer& factors, Mark mark) {
+    const Noc noc;
+    Semaphore<> epoch(6);
+    epoch.wait_min(3);
+    const auto* plan = reinterpret_cast<volatile tt_l1_ptr Compact*>(DataflowBuffer(54).get_read_ptr());
+    const uint32_t waves = plan->waves;
+    const uint32_t start = worker / 9 * waves;
+    const uint32_t part = worker % 3;
+    const uint32_t count = plan->count[part];
+    const auto f = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(factors.get_write_ptr());
+    for (uint32_t i = 0; i < waves; ++i) {
+        const uint32_t e = plan->expert[start + i];
+        f[2 * i] = f[512 + 2 * e];
+        f[2 * i + 1] = f[513 + 2 * e];
+        f[factors_flags + i] = (i + 1 == waves || e != plan->expert[start + i + 1]) ? 256u : 0u;
+    }
+    auto expert = [&](uint32_t j) { return plan->expert[plan->list[part][j]]; };
+    for (uint32_t g = 0; g < count; g += 4) {
+        uint32_t mask = 0;
+        for (uint32_t j = g; j < g + 4 && j < count; ++j) {
+            if (j + 1 == count || expert(j) != expert(j + 1)) {
+                mask |= 1u << (j - g);
+            }
+        }
+        f[flags_base + g / 4] = mask;
+    }
+    factors.push_back(1);
+    for (uint32_t i = 0; i < waves; ++i) {
+        const uint32_t b = start + i;
+        const uint32_t e = plan->expert[b];
+        mark(16 + 6 * i);
+        if (i == 0 || e != plan->expert[b - 1]) {
+            ink::stream<1, 144, 16>(pair, (e * 9 + worker % 9) * 144);
+        }
+#ifdef INK_MOE_SPLIT_X
+        else {
+            Semaphore<>(3).wait_min(i + 1);
+            DataflowBuffer raw(7);
+            // Worker arguments 7..114 are the same validated coordinates as on the writer.
+            const uint32_t cache = DataflowBuffer(6).get_write_ptr();
+            const uint32_t rows = get_arg_val<uint32_t>(5);
+            const uint32_t half = 32 * worker < rows && 32 * worker + 16 >= rows ? 1 : 0;
+            const uint32_t offset = ((i + half) % 2) * 72 * 2048;
+            const uint32_t n = plan->length[b];
+            for (uint32_t j = 0; j < n; ++j) {
+                const uint32_t index = (j + worker + 8) % n;
+                const uint32_t token = plan->token[b][index];
+                const uint32_t src = cache + token / workers * 9216;
+                const uint32_t xy = get_arg_val<uint32_t>(7 + token % workers);
+                noc.async_read(
+                    UnicastEndpoint{},
+                    raw,
+                    4608,
+                    {.noc_x = xy & 255, .noc_y = xy >> 8, .addr = src + 4608},
+                    {.offset_bytes = offset + (16 + index) * 4608});
+            }
+            noc.async_read_barrier();
+            Semaphore<>(4).set(i + 1);
+        }
+#endif
+        mark(17 + 6 * i);
+    }
+    mark(8);
+    epoch.wait_min(4);
+    DataflowBuffer weights(48);
+    for (uint32_t j = 0; j < count; ++j) {
+        const uint32_t e = expert(j);
+        if (j > 0 && e == expert(j - 1)) {
+            continue;
+        }
+        // Interleave the two output columns so a single block matmul
+        // retains the same K order as two independent projections.
+        const uint32_t base = (e * 72 + (worker / 3) * 2) * 9;
+        weights.reserve_back(18);
+        for (uint32_t k = 0; k < 9; ++k) {
+            for (uint32_t c = 0; c < 2; ++c) {
+                noc.async_read(
+                    down, weights, 2048, {.page_id = base + 9 * c + k}, {.offset_bytes = (2 * k + c) * 2048});
+            }
+        }
+        noc.async_read_barrier();
+        weights.push_back(18);
+    }
+    mark(11);
+}
+}  // namespace ink::moe::prefill::resident

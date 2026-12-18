@@ -9,7 +9,7 @@ from ...layer import buffer, kernel, workers
 from ..program import FP32_COPIES
 
 
-def resident_buffers(cores, times):
+def resident_buffers(cores, times, team=False):
     """Reuse dead CB storage across router, resident W13 and ordered W2 phases."""
 
     def shared(kib, *, bf=(), fp=()):
@@ -23,15 +23,17 @@ def resident_buffers(cores, times):
     return [
         shared(144, bf=(0, 56)),  # tilized input, W2 activation
         shared(288, bf=(1,), fp=(50, 17)),  # router projection, dispatch plan, W13, low accumulator
-        shared(264, bf=(6,), fp=(16,)),  # interleaved input cache, high accumulator
-        shared(144, bf=(7, 48)),  # row-major input, W2 weights
+        shared(176 if team else 264, bf=(6,), fp=(16,)),  # interleaved input cache, high accumulator
+        shared(288 if team else 144, bf=(7, 48)),  # row-major input, W2 weights
         buffer(cores, 42, ttnn.float32, 1),
-        shared(16, fp=(43, 45, 49)),  # bias, routing weights, four partials
-        shared(32, bf=(46,), fp=(44, 51)),  # router scores, outgoing activation, four prior partials
-        buffer(cores, 47, ttnn.bfloat16, 144),  # dispatch scratch, distributed activation store
+        # In the 108-worker path the partial overwrites the prior in exactly
+        # the same slot after it has been loaded into the destination.
+        shared(4, fp=(43, 45)) if team else shared(16, fp=(43, 45, 49)),
+        shared(32, bf=(46,), fp=(44, 51, 49) if team else (44, 51)),
+        buffer(cores, 47, ttnn.bfloat16, 116 if team else 144),
         buffer(cores, 52, ttnn.float32, 1),
         *([buffer(cores, 53, ttnn.uint32, 1)] if times else []),
-        buffer(cores, 54, ttnn.float32, 12),  # compact schedule
+        buffer(cores, 54, ttnn.float32, 15 if team else 12),  # compact schedule
     ]
 
 
@@ -55,6 +57,7 @@ def program(
     precise_norm=False,
     resident=False,
     experiment="",
+    team_mesh=None,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -71,11 +74,23 @@ def program(
         factor = weights[4]
         if tuple(factor.shape) != (32, 32) or factor.dtype != ttnn.float32 or factor.layout != ttnn.TILE_LAYOUT:
             raise ValueError("Expected packed [32,32] FP32 tiled outer factors")
-    coords, cores = workers(72)
+    team = "T" in experiment
+    routes = []
+    if team:
+        from .grid import extended_grid
+
+        if team_mesh is None:
+            raise ValueError("Provide a mesh with a validated 108-worker grid for T")
+        coords, cores, routes = extended_grid(team_mesh)
+        experiment += "P"
+    else:
+        if "U" in experiment:
+            raise ValueError("The unicast control diagnostic requires T")
+        coords, cores = workers(72)
     flags = [("INK_MOE_OUTER", "1")] if scaled else []
-    test_flags = {"P": "PACKED", "M": "ROW_MOP", "X": "SPLIT_X", "A": "PRIOR"}
+    test_flags = {"P": "PACKED", "M": "ROW_MOP", "X": "SPLIT_X", "A": "PRIOR", "T": "TEAM", "U": "UNICAST"}
     if experiment and (not resident or set(experiment) - test_flags.keys()):
-        raise ValueError("P, M, X and A are resident XA diagnostics")
+        raise ValueError("Expected resident XA diagnostics P, M, X, A, T or U")
     if resident:
         if not (low_x is not None and low_a and exact and scaled):
             raise ValueError("The resident expert diagnostic requires exact XA")
@@ -121,7 +136,7 @@ def program(
         sem_ids.append(5)
     if pair:
         sem_ids.extend((3, 4))
-    times = records is not None and tuple(records.shape) == (blocks + 72, 32, 32)
+    times = records is not None and tuple(records.shape) == (blocks + len(coords), 32, 32)
     if times:
         flags.append(("INK_MOE_TIMES", "1"))
     compute = fp32_compute_config(
@@ -156,7 +171,7 @@ def program(
                 cores,
                 weights[:4],
                 ttnn.ReaderConfigDescriptor(),
-                [(c, [*addresses[:4], i, rows, *addresses[4:]]) for i, c in enumerate(coords)],
+                [(c, [*addresses[:4], i, rows, *addresses[4:], *routes]) for i, c in enumerate(coords)],
                 flags,
             ),
             kernel(
@@ -164,7 +179,10 @@ def program(
                 cores,
                 [x, out, *debug],
                 ttnn.WriterConfigDescriptor(),
-                [(c, [x.buffer_address(), out.buffer_address(), i, rows, *extra]) for i, c in enumerate(coords)],
+                [
+                    (c, [x.buffer_address(), out.buffer_address(), i, rows, *extra, *routes])
+                    for i, c in enumerate(coords)
+                ],
                 flags + ([("INK_MOE_RECORDS", "1")] if records is not None else []),
             ),
             kernel(
@@ -177,7 +195,7 @@ def program(
             ),
         ],
         cbs=(
-            resident_buffers(cores, times)
+            resident_buffers(cores, times, team)
             if resident
             else [
                 buffer(cores, 0, ttnn.bfloat16, 72),

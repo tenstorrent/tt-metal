@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#ifdef INK_MOE_TEAM
+#include "../team/down.hpp"
+#else
 #include "compact.hpp"
+#endif
 
 namespace ink::moe::prefill::resident {
 #ifdef TRISC_PACK
@@ -91,6 +95,9 @@ inline void compute([[maybe_unused]] uint32_t blocks) {
     for (uint32_t i = 0; i < waves; ++i) {
         next_pair = gate_up(factors, i, next_pair);
     }
+#ifdef INK_MOE_TEAM
+    project_pair(meta, factors, plan_addr, blocks);
+#else
     DataflowBuffer activation(56), weights(48), prior(51), partial(49), result(16), residual(17);
     result.reserve_back(output_pages);
     residual.reserve_back(72);
@@ -208,5 +215,6 @@ inline void compute([[maybe_unused]] uint32_t blocks) {
     }
 #endif
     result.push_back(output_pages);
+#endif
 }
 }  // namespace ink::moe::prefill::resident

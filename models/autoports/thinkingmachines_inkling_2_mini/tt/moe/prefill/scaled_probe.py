@@ -79,13 +79,14 @@ def report(profile, dual):
 
 
 def resident_times(profile):
-    raw = profile.reshape(4, 72, 2, 16, 2, 16).transpose(3, 4).reshape(4, 72, 1024).long()
+    workers = profile.shape[1]
+    raw = profile.reshape(4, workers, 2, 16, 2, 16).transpose(3, 4).reshape(4, workers, 1024).long()
     waves = int(raw[0, 0, 6])
     assert 1 <= waves <= 144 and (raw[:, :, 6] == waves).all()
     t = ((raw - raw[:, :1, [2]] + 2**31) % 2**32 - 2**31).float() / 1350
     last = t.amax(1)
     elapsed = last - t[:, :, 2].amin(1)[:, None]
-    w = t[:, :, 16 : 16 + 6 * waves].reshape(4, 72, waves, 6)
+    w = t[:, :, 16 : 16 + 6 * waves].reshape(4, workers, waves, 6)
     reserve, inputs, activated, sent = w[:, :, :, 2:].unbind(-1)
     loaded = w[:, :, :, 1] - w[:, :, :, 0]
     activation_gather = raw[:, :, 14].float() / 1350
@@ -97,9 +98,10 @@ def resident_times(profile):
         "all W2 gathers": activation_gather.median(),
         "latest worker gathers": activation_gather.amax(1).median(),
     }
-    if waves > 1:
+    ahead = 2 if workers == 108 else 1
+    if waves > ahead:
         writer["wait input space"] = (reserve[:, :, 1:] - inputs[:, :, :-1]).median()
-        writer["wait issued"] = (activated[:, :, :-1] - inputs[:, :, 1:]).median()
+        writer["wait issued"] = (activated[:, :, :-ahead] - inputs[:, :, ahead:]).median()
     print("resident stages us", {name: round(float(v), 2) for name, v in writer.items()}, flush=True)
     tags = {
         3: "routing",
@@ -176,6 +178,7 @@ def check(
             variants, exchanges, range(len(experiments))
         ):
             experiment = experiments[run_id]
+            workers = 108 if "T" in experiment else 72
             print("variant", dual, reuse, share, spread, exchange, experiment, flush=True)
             for rows in sizes:
                 padded = (rows + 31) // 32 * 32
@@ -199,7 +202,7 @@ def check(
                     ttnn.Shape([padded, 2304]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
                 )
                 records = ttnn.allocate_tensor_on_device(
-                    ttnn.Shape([padded // 32 + 72, 32, 32]),
+                    ttnn.Shape([padded // 32 + workers, 32, 32]),
                     ttnn.uint32,
                     ttnn.TILE_LAYOUT,
                     mesh,
@@ -246,16 +249,17 @@ def check(
                     precise_norm=precise_norm,
                     resident=resident,
                     experiment=experiment,
+                    team_mesh=mesh,
                 )
                 tensors = [inputs, *weights, *extra, records, out]
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
                 partials = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
                 routes = torch.stack([ttnn.to_torch(t).view(torch.int32) for t in ttnn.get_device_tensors(records)])
                 if resident:
-                    resident_times(routes[:, -72:])
+                    resident_times(routes[:, -workers:])
                 else:
-                    report(routes[:, -72:], dual)
-                routes = routes[:, :-72]
+                    report(routes[:, -workers:], dual)
+                routes = routes[:, :-workers]
                 actual = (
                     routes.reshape(4, -1, 2, 16, 2, 16)
                     .transpose(3, 4)
@@ -299,7 +303,9 @@ def main():
     ap.add_argument("--precise-norm", action="store_true")
     ap.add_argument("--resident", action="store_true")
     ap.add_argument("--wide-grid", action="store_true")
-    ap.add_argument("--experiments", nargs="+", default=["base"], help="Resident options P M X A, e.g. base PM PMXA")
+    ap.add_argument(
+        "--experiments", nargs="+", default=["base"], help="Resident options P M X A T U, e.g. base PMXA T TMXA TU"
+    )
     args = ap.parse_args()
     if args.long and any(visit not in (0, 5) for visit in args.visits):
         ap.error("Long MoE goldens cover visits 0 and 5")
@@ -310,7 +316,7 @@ def main():
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
     )
     try:
-        validate_grid(mesh, root, extended=args.wide_grid)
+        validate_grid(mesh, root, extended=args.wide_grid or any("T" in code for code in args.experiments))
         for visit in args.visits:
             check(
                 mesh,

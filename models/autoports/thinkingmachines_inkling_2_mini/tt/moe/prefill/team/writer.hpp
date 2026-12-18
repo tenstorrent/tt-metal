@@ -1,0 +1,178 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "dispatch.hpp"
+
+namespace ink::moe::prefill::resident {
+template <typename Input>
+inline void cache_input(uint32_t worker, uint32_t rows, const Input& x, const Input& low) {
+    DataflowBuffer cache(6);
+    cache.reserve_back(x_pages);
+    const Noc noc;
+    for (uint32_t t = worker; t < rows; t += workers) {
+        const uint32_t offset = t / workers * 9216;
+        noc.async_read(x, cache, 4608, {.page_id = t}, {.offset_bytes = offset});
+        noc.async_read(low, cache, 4608, {.page_id = t}, {.offset_bytes = offset + 4608});
+    }
+    noc.async_read_barrier();
+}
+
+template <typename Mark>
+inline uint32_t write(
+    uint32_t worker, uint32_t rows, uint32_t blocks, volatile tt_l1_ptr Full* full, Words data, Mark mark) {
+    Grid grid(worker);
+    distribute(worker, rows, blocks, full, data, grid);
+    mark(4);
+    const Noc noc;
+    DataflowBuffer compact(54), dense(7), scales(45), source(46), stash(47), activation(56);
+    compact.reserve_back(compact_pages);
+    const uint32_t addr = reinterpret_cast<uint32_t>(full);
+    const uint32_t waves = full->waves;
+    const uint32_t start = worker / 9 * waves;
+    const uint32_t origin = xy(0);
+    auto* plan = reinterpret_cast<volatile tt_l1_ptr Compact*>(compact.get_write_ptr());
+    noc.async_read(
+        UnicastEndpoint{},
+        compact,
+        header + teams * waves * 32,
+        {.noc_x = my_x[0], .noc_y = my_y[0], .addr = addr},
+        {});
+    noc.async_read(
+        UnicastEndpoint{},
+        compact,
+        waves * 64,
+        {.noc_x = origin & 255, .noc_y = origin >> 8, .addr = addr + prefix + start * 64},
+        {.offset_bytes = prefix});
+    noc.async_read_barrier();
+    compact.push_back(compact_pages);
+    grid.barrier(3, []() {});
+    mark(7);
+    const uint32_t cache = DataflowBuffer(6).get_write_ptr();
+    const uint32_t stash_base = stash.get_write_ptr();
+    auto send = [&](uint32_t i) {
+        source.wait_front(1);
+        mark(20 + 6 * i);
+        const uint32_t b = start + i;
+        const uint32_t peer = xy((b % teams) * 9 + worker % 9);
+        noc.async_write(
+            source,
+            UnicastEndpoint{},
+            2048,
+            {},
+            {.noc_x = peer & 255, .noc_y = peer >> 8, .addr = stash_base + b / teams * 2048});
+        noc.async_write_barrier();
+        source.pop_front(1);
+        mark(21 + 6 * i);
+    };
+    for (uint32_t i = 0; i < waves; ++i) {
+        const uint32_t b = start + i;
+        const uint32_t n = plan->length[b];
+        dense.reserve_back(72);
+        mark(18 + 6 * i);
+#ifdef INK_MOE_SPLIT_X
+        const bool split = i && plan->expert[b] == plan->expert[b - 1];
+        if (split) {
+            Semaphore<>(3).set(i + 1);
+        }
+#endif
+        if (n < 16) {
+            noc.async_write_zeros(dense, (16 - n) * 4608, {.offset_bytes = n * 4608});
+            noc.async_write_zeros(dense, (16 - n) * 4608, {.offset_bytes = (16 + n) * 4608});
+            noc.write_zeros_l1_barrier();
+        }
+        for (uint32_t j = 0; j < n; ++j) {
+            const uint32_t index = (j + worker) % n;
+            const uint32_t token = plan->token[b][index];
+            const uint32_t peer = xy(token % workers);
+            const uint32_t src = cache + token / workers * 9216;
+            noc.async_read(
+                UnicastEndpoint{},
+                dense,
+                4608,
+                {.noc_x = peer & 255, .noc_y = peer >> 8, .addr = src},
+                {.offset_bytes = index * 4608});
+#ifdef INK_MOE_SPLIT_X
+            if (split) {
+                continue;
+            }
+#endif
+            noc.async_read(
+                UnicastEndpoint{},
+                dense,
+                4608,
+                {.noc_x = peer & 255, .noc_y = peer >> 8, .addr = src + 4608},
+                {.offset_bytes = (16 + index) * 4608});
+        }
+        noc.async_read_barrier();
+#ifdef INK_MOE_SPLIT_X
+        if (split) {
+            Semaphore<>(4).wait_min(i + 1);
+        }
+#endif
+        dense.push_back(72);
+        mark(19 + 6 * i);
+        if (i >= 2) {
+            send(i - 2);
+        }
+        scales.reserve_back(1);
+        auto* dst = reinterpret_cast<Words>(scales.get_write_ptr());
+        for (uint32_t j = 0; j < 16; ++j) {
+            const uint32_t weight = j < n ? plan->weight[i][j] : 0;
+#pragma GCC unroll 16
+            for (uint32_t k = 0; k < 16; ++k) {
+                dst[16 * j + k] = weight;
+                dst[16 * j + k + 256] = weight;
+            }
+        }
+        scales.push_back(1);
+    }
+    if (waves >= 2) {
+        send(waves - 2);
+    }
+    send(waves - 1);
+    mark(9);
+    grid.barrier(4, []() {});
+    mark(10);
+    const uint32_t part = worker % 3;
+    const uint32_t pages = local_pages(blocks, part);
+    if (pages) {
+        noc.async_write_zeros(DataflowBuffer(16), pages * 4096);
+        noc.async_write_zeros(DataflowBuffer(17), pages * 4096);
+        noc.write_zeros_l1_barrier();
+    }
+    mark(13);
+    const uint32_t count = plan->count[part];
+#ifdef INK_MOE_TIMES
+    uint32_t elapsed = 0;
+#endif
+    for (uint32_t group = 0; group < count; group += 4) {
+        activation.reserve_back(36);
+#ifdef INK_MOE_TIMES
+        const auto begin = get_timestamp_32b();
+#endif
+        const uint32_t live = count - group >= 4 ? 36 : (count - group) * 9;
+        for (uint32_t j = 0; j < live; ++j) {
+            const uint32_t index = (j + worker / 3) % live;
+            const uint32_t block = plan->list[part][group + index / 9];
+            const uint32_t peer = xy(block % teams * 9 + index % 9);
+            noc.async_read(
+                UnicastEndpoint{},
+                activation,
+                2048,
+                {.noc_x = peer & 255, .noc_y = peer >> 8, .addr = stash_base + block / teams * 2048},
+                {.offset_bytes = index * 2048});
+        }
+        noc.async_read_barrier();
+        activation.push_back(36);
+#ifdef INK_MOE_TIMES
+        elapsed += get_timestamp_32b() - begin;
+#endif
+    }
+    mark(12);
+#ifdef INK_MOE_TIMES
+    reinterpret_cast<Words>(DataflowBuffer(53).get_write_ptr())[14] = elapsed;
+#endif
+    return waves;
+}
+}  // namespace ink::moe::prefill::resident
