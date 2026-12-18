@@ -134,6 +134,8 @@ constexpr uint32_t s_meta = NAMED("s_meta");      // NCRISC -> BRISC: meta copy 
 constexpr uint32_t s_patch = NAMED("s_patch");    // BRISC -> NCRISC: patched key tiles written back
 constexpr uint32_t s_sel = NAMED("s_sel");        // BRISC -> NCRISC: selected list ready
 constexpr uint32_t s_stat = NAMED("s_stat");      // leader: h-statistics partials landed (NW)
+constexpr uint32_t s_kln = NAMED("s_kln");        // owner: the new indexer key landed in I_KLN (kI split)
+constexpr uint32_t cb_kln = NAMED("cb_kln");      // kI split, TRISC -> NCRISC: the normalized new indexer key
 constexpr uint32_t s_qln = NAMED("s_qln");        // group: normalized indexer q / key tiles landed (1)
 constexpr uint32_t s_cq = NAMED("s_cq");          // CCL core: q heads staged (NB)
 constexpr uint32_t s_ch0 = NAMED("s_ch0");        // CCL core: round-1 chip histograms staged (NB)
@@ -142,6 +144,9 @@ constexpr uint32_t s_cp = NAMED("s_cp");          // CCL core: partial rows stag
 // switchable paths (decode.py NEMO_MQA_EXP): lscale default on (checked), mask opt-in until checked
 constexpr bool EXP_LSCALE = NAMED("EXP_LSCALE") != 0;  // core partials: O scaled by bf16(l) / l
 constexpr bool EXP_MASK = NAMED("EXP_MASK") != 0;      // attention mask by doubling NoC copies
+// kI split: the leader multicasts qI alone (right after it); the new indexer key is normalized by the core holding
+// position t (core 1 when that is the leader), off the leader's chain, and written to the owner's I_KLN tile
+constexpr bool EXP_KSPLIT = NAMED("EXP_KSPLIT") != 0;
 constexpr uint32_t s_entry = NAMED("s_entry");    // CCL core: leaders entered the program (NB; entry handshake)
 
 // common runtime args (per chip)
@@ -317,14 +322,20 @@ void kernel_main() {
         noc_async_read(cg.get_noc_addr(K_ZERO), cbase + K_ZERO * 2048, 2048);
         noc_async_read(cg.get_noc_addr(K_ONES), cbase + K_ONES * 2048, 2048);
         if (IN_LAND && g == 0) {
-            for (const uint32_t i : {K_C1, K_C2, K_KG, K_KB}) {
+            for (const uint32_t i : {K_C1, K_C2}) {
+                noc_async_read(cg.get_noc_addr(i), cbase + i * 2048, 2048);
+            }
+        }
+        if (IN_LAND && (g == 0 || EXP_KSPLIT)) {
+            for (const uint32_t i : {K_KG, K_KB}) {
                 noc_async_read(cg.get_noc_addr(i), cbase + i * 2048, 2048);
             }
         }
         noc_async_read_barrier();
         const uint32_t zt = cbase + K_ZERO * 2048;
         for (uint32_t i = 0; i < N_CONST; ++i) {
-            const bool loaded = i == K_ZERO || i == K_ONES || (IN_LAND && g == 0 && (i == K_C1 || i == K_C2 || i == K_KG || i == K_KB));
+            const bool loaded = i == K_ZERO || i == K_ONES || (IN_LAND && g == 0 && (i == K_C1 || i == K_C2)) ||
+                                (IN_LAND && (g == 0 || EXP_KSPLIT) && (i == K_KG || i == K_KB));
             if (!loaded && !(i == K_SELR && RR == 1)) {
                 l1copy(cbase + i * 2048, zt, 2048);
             }
@@ -376,12 +387,16 @@ void kernel_main() {
     const uint32_t owner = (active && ob / 32 == rank && jb % G == g) ? 1 : 0;  // holds position t
     const uint32_t ngroups = (nloc > g) ? (nloc - 1 - g) / G + 1 : 0;
     const uint32_t npush = dense ? 0 : (ngroups + 7) / 8;  // pushes of 8 key groups
+    const uint32_t g_own = jb % G;                             // owner core of position t (on the chip holding it)
+    const uint32_t kc = !IN_LAND ? 0
+                        : EXP_KSPLIT ? ((active && ob / 32 == rank && g == ((g_own != 0 || G == 1) ? g_own : 1)) ? 1 : 0)
+                                     : (g == 0 ? 1 : 0);   // this core normalizes the new indexer key
     {
         cb_reserve_back(cb_meta, 1);
         volatile tt_l1_ptr uint32_t* mt = L1W(get_write_ptr(cb_meta));
         volatile tt_l1_ptr uint32_t* mb = L1W(dm(o_xchg) + 4 * X_META);
-        const uint32_t vals[7] = {ngroups, dense, owner, t, jlast, npush, lim};
-        for (uint32_t i = 0; i < 7; ++i) {
+        const uint32_t vals[8] = {ngroups, dense, owner, t, jlast, npush, lim, kc};
+        for (uint32_t i = 0; i < 8; ++i) {
             mt[i] = vals[i];
             mb[i] = vals[i];
         }
@@ -413,14 +428,14 @@ void kernel_main() {
         const uint32_t lidx = carg(A_LIDX) + rt * LIDX_RT + r * 64;  // + n RR 128: face 0 of tile n, + RR 64: face 1
         // ---- leader: qi_raw (tiles 0..15: head h, d chunk k = tile 4h + k) as rows 4k + h of one fp32 tile, ki_raw
         //      (tiles 16..19) as rows 0..3 of a 2nd; TRISC normalizes them and the leader multicasts the result
-        if (g == 0) {
+        if (g == 0 || kc) {
             cb_reserve_back(cb_x, 2);
             const uint32_t xt = get_write_ptr(cb_x);
             for (uint32_t i = 0; i < 4; ++i) {
                 l1copy(xt + i * 2048, zero_tile, 2048);
             }
             noc_async_read_barrier();
-            for (uint32_t n = 0; n < 20; ++n) {
+            for (uint32_t n = (g == 0 ? 0 : 16); n < (kc ? 20 : 16); ++n) {
                 const uint32_t dst = (n < 16) ? xt + tofs(4 * (n & 3) + (n >> 2), 0, 4) : xt + 4096 + tofs(n - 16, 0, 4);
                 l1copy(dst, lidx + n * RR * 128, 64);
                 l1copy(dst + 1024, lidx + n * RR * 128 + RR * 64, 64);  // face 1 = face 0 + 256 fp32
@@ -443,10 +458,24 @@ void kernel_main() {
                 L1H(ib + I_WT * 2048 + tofs(0, h, 2))[0] = (uint16_t)((v + 0x7FFFu + ((v >> 16) & 1u)) >> 16);
             }
         }
+        if (EXP_KSPLIT && kc) {  // the new key (rows 0..3 of faces 0, 1) -> the owner's I_KLN tile
+            cb_wait_front(cb_kln, 1);
+            const uint32_t kb = get_read_ptr(cb_kln);
+            const uint32_t dst = ib + I_KLN * 2048;
+            noc_async_write(kb, peer_addr(g_own, dst), 128);
+            noc_async_write(kb + 512, peer_addr(g_own, dst + 512), 128);
+            noc_async_write_barrier();
+            noc_semaphore_inc(peer_addr(g_own, get_semaphore(s_kln)), 1);
+            noc_async_atomic_barrier();
+            cb_pop_front(cb_kln, 1);
+        }
         noc_semaphore_wait_min(L1W(get_semaphore(s_qln)), 1);  // the leader's normalized tiles landed
         tr.mark(0x13);
         const uint32_t r_new = t & 31;
         if (owner) {
+            if constexpr (EXP_KSPLIT) {
+                noc_semaphore_wait_min(L1W(get_semaphore(s_kln)), 1);
+            }
             for (uint32_t k = 0; k < 4; ++k) {  // key [32k + c] = I_KLN row k -> I_KNEW tile k, row t % 32
                 l1copy(ib + (I_KNEW + k) * 2048 + tofs(r_new, 0, 2), ib + I_KLN * 2048 + tofs(k, 0, 2), 32);
                 l1copy(ib + (I_KNEW + k) * 2048 + tofs(r_new, 16, 2), ib + I_KLN * 2048 + tofs(k, 16, 2), 32);
@@ -693,7 +722,7 @@ void kernel_main() {
             // normalized indexer q (4 tiles) and new key (1 tile) from TRISC -> every core's cb_in
             cb_wait_front(cb_cout, COUT_PAGES);
             tr.mark(0x13);
-            group_put(get_read_ptr(cb_cout), base_of(cb_in), N_LN * 2048, s_qln);
+            group_put(get_read_ptr(cb_cout), base_of(cb_in), (EXP_KSPLIT ? 4 : N_LN) * 2048, s_qln);
             cb_pop_front(cb_cout, COUT_PAGES);
         }
     }
@@ -1228,6 +1257,13 @@ void kernel_main() {
     compute_kernel_hw_startup(cb_const, cb_in, cb_qsel);
     NL_cb_wait_front(cb_const, N_CONST);
     tr.mark(0x10);
+    NL_cb_wait_front(cb_meta, 1);
+    const uint32_t ngroups = read_tile_value(cb_meta, 0, M_NGROUPS);
+    const uint32_t dense = read_tile_value(cb_meta, 0, M_DENSE);
+    const uint32_t owner = read_tile_value(cb_meta, 0, M_OWNER);
+    const uint32_t npush = read_tile_value(cb_meta, 0, M_NPUSH);
+    const uint32_t kc = read_tile_value(cb_meta, 0, M_KC);
+    NL_cb_pop_front(cb_meta, 1);
     if constexpr (IN_LAND) {
         const uint32_t nst = (g < T3) ? (T3 - 1 - g) / G + 1 : 0;
         if (nst) {
@@ -1372,6 +1408,14 @@ void kernel_main() {
             NL_tile_regs_release();
             NL_cb_pop_front(cb_p, 2);
             tr.mark(0x13);
+            if constexpr (EXP_KSPLIT) {
+                NL_cb_push_back(cb_cout, COUT_PAGES);
+            }
+        }
+        if (kc) {
+            if (EXP_KSPLIT && g != 0) {
+                NL_cb_wait_front(cb_x, 2);
+            }
             // ---- kI = LN(ki_raw) gamma + beta over the 128 values (rows 0..3 of x tile 1)
             //      T1 = X x ONES, T2 = (X (.) X) x ONES (row sums), ONES x T -> totals in every element
             //      cb_x unpacks to DST in fp32 (exact; srcA / srcB would truncate it to tf32): X and X (.) X on the
@@ -1440,21 +1484,28 @@ void kernel_main() {
             NL_round_bf16(2);
             NL_tile_regs_commit();
             NL_tile_regs_wait();
-            NL_pack_reconfig_data_format(cb_cout);  // the packer was last set for cb_p (fp32): kI went out as fp32
-            NL_pack_tile(2, cb_cout, 4);
+            if constexpr (EXP_KSPLIT) {
+                NL_cb_reserve_back(cb_kln, 1);
+                NL_pack_reconfig_data_format(cb_kln);
+                NL_pack_tile(2, cb_kln, 0);
+            } else {
+                NL_pack_reconfig_data_format(cb_cout);  // the packer was last set for cb_p (fp32): kI went out as fp32
+                NL_pack_tile(2, cb_cout, 4);
+            }
             NL_tile_regs_release();
             NL_cb_pop_front(cb_p, 2);
+            if constexpr (EXP_KSPLIT) {
+                NL_cb_push_back(cb_kln, 1);
+            }
+        }
+        if (g == 0 || kc) {
             NL_cb_pop_front(cb_x, 2);
+        }
+        if (!EXP_KSPLIT && g == 0) {
             NL_cb_push_back(cb_cout, COUT_PAGES);
         }
     }
     NL_cb_wait_front(cb_in, N_IN);
-    NL_cb_wait_front(cb_meta, 1);
-    const uint32_t ngroups = read_tile_value(cb_meta, 0, M_NGROUPS);
-    const uint32_t dense = read_tile_value(cb_meta, 0, M_DENSE);
-    const uint32_t owner = read_tile_value(cb_meta, 0, M_OWNER);
-    const uint32_t npush = read_tile_value(cb_meta, 0, M_NPUSH);
-    NL_cb_pop_front(cb_meta, 1);
     tr.mark(1);
 
     // ---- owner: patch the last key group's tiles: old * keep + new

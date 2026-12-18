@@ -313,14 +313,14 @@ class MQADecode:
             ("x", f32, 2), ("o", f32, 16), ("mx", f32, 2), ("M", f32, 5), ("ofin", bf, 16), ("qrm", bf, N_QA),
             # stackrm: the combiners' (O | l) stack tiles, written by the cores as tile faces; stack: the leader's landing
             ("stackrm", bf, ndt_max * RT * 2), ("stack", bf, LPAGES),
-            ("cout", bf, ndt_max + 8),
+            ("cout", bf, ndt_max + 8), ("kln", bf, 1),
         ):
             cb["cb_" + name] = P.cb(pfx + name, cores, dt, pages)
         # the CCL core holds dm and land too, so it resolves their (common) addresses for its packets
         cb["cb_dm"] = P.cb(pfx + "dm", cores + [cc], ttnn.uint32, 1, page=dm_bytes)
         cb["cb_land"] = P.cb(pfx + "land", cores + [cc], bf, LPAGES)
         sems = {f"s_{n}": P.sem(pfx + n, cores)
-                for n in ("const", "in", "merged", "glob", "comb", "meta", "patch", "sel", "stat", "qln")}
+                for n in ("const", "in", "merged", "glob", "comb", "meta", "patch", "sel", "stat", "qln", "kln")}
         sems.update({f"s_{n}": P.sem(pfx + n, [cc]) for n in ("cq", "ch0", "ch1", "cp", "entry", "entok")})
         # ---- landing mode: landings, their semaphores, the output landing
         self.lands = None
@@ -348,7 +348,7 @@ class MQADecode:
         vout = virt(lw["out_core"].x, lw["out_core"].y)
         exp = set(filter(None, os.environ.get("NEMO_MQA_EXP", "").split(",")))  # opt-in paths (kernel EXP_*)
         # lscale: default since mqa_decode_test at b4ce6093d78 (NEMO_MQA_EXP=nolscale for the old path)
-        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("mask" in exp), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
+        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("mask" in exp), EXP_KSPLIT=int("ksplit" in exp), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
                      G=G, GX=GX, ND=nd, NB=batch, SELCAP=SELCAP, SROWS=SROWS, KEYCAP=self.keycap, o_pt=o_pt,
                      o_xchg=o_xchg, o_keys=o_keys, o_sel=o_sel, o_stage=o_stage, o_lq=o_lq, o_lh=o_lh, **cb, **sems)
 

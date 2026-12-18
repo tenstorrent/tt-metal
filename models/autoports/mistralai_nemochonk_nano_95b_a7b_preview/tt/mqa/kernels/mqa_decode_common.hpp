@@ -37,7 +37,7 @@ constexpr uint32_t NBINS = 256;
 constexpr uint32_t NH = 16;      // attention heads (all, on every chip)
 
 // meta words (cb_meta, NCRISC -> TRISC; copy in xchg for BRISC)
-constexpr uint32_t M_NGROUPS = 0, M_DENSE = 1, M_OWNER = 2, M_T = 3, M_JLAST = 4, M_NPUSH = 5, M_LIM = 6;
+constexpr uint32_t M_NGROUPS = 0, M_DENSE = 1, M_OWNER = 2, M_T = 3, M_JLAST = 4, M_NPUSH = 5, M_LIM = 6, M_KC = 7;
 // meta2 words (cb_meta2, BRISC -> TRISC)
 constexpr uint32_t M2_NCHUNK = 0, M2_LASTVALID = 1;
 
