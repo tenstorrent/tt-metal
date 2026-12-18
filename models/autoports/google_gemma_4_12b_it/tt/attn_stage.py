@@ -664,6 +664,8 @@ class AttnStage:
                 _cb(CB_V, rc, d * CT, kvdt, tensor=self.arena, offset=start + d * CT * KV_TILE, page=KV_TILE),
             ]
         W = HDTR + 2  # reducer stack tiles per 32-slot block
+        m_exact = os.environ.get("ATTN_M_EXACT", "0") == "1"
+        mdt = ttnn.bfloat16 if m_exact else f32
         WF = HDT + 2 * RPH  # finalized partial (all reducer segments)
         nblk = pmax // 32
         cbs = [
@@ -677,8 +679,9 @@ class AttnStage:
             _cb(
                 CB_P, crs, KB, f32 if os.environ.get("ATTN_P_FP32", "0") == "1" else ttnn.bfloat16
             ),  # P = exp(S - m) for PV and l
-            _cb(CB_MA, crs, 1, f32),
-            _cb(CB_MB, crs, 1, f32),
+            # ATTN_M_EXACT=1: m rounded to bf16 before any use, so the bf16 partial rows hold it exactly
+            _cb(CB_MA, crs, 1, mdt),
+            _cb(CB_MB, crs, 1, mdt),
             _cb(CB_LA, crs, 1, f32),
             _cb(CB_LB, crs, 1, f32),
             _cb(CB_CORR, crs, 1, f32),
@@ -705,7 +708,7 @@ class AttnStage:
             _cb(CB_SEL, rcrs, 2),
             _cb(CB_E, rcrs, 1, f32),
             _cb(CB_ET, rcrs, 1, f32),
-            _cb(CB_W, rcrs, 1),
+            _cb(CB_W, rcrs, 1, f32 if m_exact else ttnn.bfloat16),  # combine weights
             _cb(CB_LINV, rcrs, 1, f32),
             _cb(CB_ACC, rcrs, HDTR + 1, f32),
             _cb(CB_ROUT, rcrs, HDTR),
