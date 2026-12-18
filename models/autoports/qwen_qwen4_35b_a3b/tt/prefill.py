@@ -35,6 +35,7 @@ from qwen4_ref import Qwen4Ref, ngram_ids, rope_cos_sin  # noqa: E402
 from weights import TP, Qwen4Weights  # noqa: E402
 
 sys.path.insert(0, os.path.join(HERE, "..", "..", "..", ".."))  # tt-metal root (models.demos helpers)
+from prefill_combine import PrefillCombine  # noqa: E402
 from prefill_conv import PrefillConv  # noqa: E402
 from prefill_hc import PrefillHC  # noqa: E402
 from prefill_moe import PrefillMoE, route_layout  # noqa: E402
@@ -169,6 +170,7 @@ class Qwen4Prefill:
         # HC as custom programs (tt/prefill_hc.py) with QWEN4_PF_HC=1 (default after validation)
         self.hcp = PrefillHC(mesh, self.cfg, self.cfg.eps) if os.environ.get("QWEN4_PF_HC", "0") == "1" else None
         # routed experts as one program per layer (tt/prefill_moe.py) with QWEN4_PF_MOEK=1
+        self.combk = PrefillCombine(mesh, self.cfg.topk) if os.environ.get("QWEN4_PF_COMBK", "0") == "1" else None
         self.moek = PrefillMoE(mesh) if os.environ.get("QWEN4_PF_MOEK", "0") == "1" else None
         # GDN conv + silu as one program (tt/prefill_conv.py) with QWEN4_PF_CONVK=1
         c = self.cfg
@@ -764,7 +766,8 @@ class Qwen4Prefill:
         return self._combine(dn, pos_of, wts, T, Tp, R, sh)
 
     def _combine(self, dn, pos_of, wts, T, Tp, R, sh):
-        """Each token's K expert rows gathered back (bf16), routing-weighted sum in fp32 (3 programs)."""
+        """Each token's K expert rows gathered back (bf16, one embedding program), then sh + routing-weighted
+        sum in exact fp32 in one program (prefill_combine)."""
         c = self.cfg
         K = c.topk
         dn_rm = ttnn.reshape(ttnn.to_layout(dn, RM), [R, c.hidden])
@@ -772,16 +775,27 @@ class Qwen4Prefill:
         inv[:, :T] = pos_of.reshape(T, K).T
         ii = self.up(torch.as_tensor(inv, dtype=torch.int32).reshape(1, K * Tp), ttnn.uint32, RM)
         g = ttnn.reshape(ttnn.embedding(ii, dn_rm, layout=TILE, dtype=BF16), [K, 1, Tp, c.hidden])
-        wk = np.zeros((K, 1, Tp, 1), dtype=np.float32)
-        wk[:, 0, :T, 0] = wts.T
+        if self.combk is None:  # the ttnn loop: K slices, typecast, multiply, add
+            wk = np.zeros((K, 1, Tp, 1), dtype=np.float32)
+            wk[:, 0, :T, 0] = wts.T
+            wkd = self.up(torch.as_tensor(wk), FP32)
+            self.T("moe_e_sum")
+            routed = None
+            for k in range(K):
+                gk = ttnn.slice(g, [k, 0, 0, 0], [k + 1, 1, Tp, c.hidden])
+                wkk = ttnn.slice(wkd, [k, 0, 0, 0], [k + 1, 1, Tp, 1])
+                term = ttnn.multiply(ttnn.typecast(gk, FP32), wkk)
+                routed = term if routed is None else ttnn.add(routed, term)
+            self.T("moe_post")
+            return ttnn.add(routed, sh)
+        wk = np.zeros((1, 1, Tp, 32), dtype=np.float32)
+        wk[0, 0, :T, :K] = wts
         wkd = self.up(torch.as_tensor(wk), FP32)
         self.T("moe_e_sum")
-        prod = ttnn.multiply(ttnn.typecast(g, FP32), wkd)
-        routed = ttnn.sum(prod, dim=0, keepdim=True, compute_kernel_config=self.cc_norm)
-        for t in (dn_rm, g, prod):
+        out = self.combk.run(g, wkd, sh)
+        for t in (dn_rm, g, wkd):
             ttnn.deallocate(t)
-        self.T("moe_post")
-        return ttnn.add(routed, sh)
+        return out
 
     def _moe_kernel(self, m, xm, ids, wts, T, Tp, sh):
         """Routed experts in one program (expert-grouped rows), weighted sum via post_combine_reduce."""
@@ -877,11 +891,22 @@ class Qwen4Prefill:
             return None
         return self.head(h, ctx, all_logits)
 
+    # padded chunk lengths: with QWEN4_PF_BUCKET=1 a fixed set (128, 256, 512, then multiples of 512), so the
+    # programs of a chunk compile once per bucket instead of once per 32-row length (first-request compile time)
+    BUCKETS = (128, 256, 512) + tuple(range(1024, 65536 + 1, 512))
+
+    def padded_len(self, T):
+        if os.environ.get("QWEN4_PF_BUCKET", "0") == "1":
+            for b in self.BUCKETS:
+                if b >= T:
+                    return b
+        return ceil_to(T, 32)
+
     def prepare(self, tokens, slot, p0, ctx):
         """Host side of a chunk (embedding, PLE ids/rows, RoPE tables) -> h [1,1,Tp,8192] fp32 on device."""
         c = self.cfg
         T = len(tokens)
-        Tp = ceil_to(T, 32)
+        Tp = self.padded_len(T)
         fresh = p0 == 0
         ctx.update(T=T, Tp=Tp, slot=slot, p0=p0, fresh=fresh, pt_row=self.S.page_table[slot])
         self.T("embed_host")
