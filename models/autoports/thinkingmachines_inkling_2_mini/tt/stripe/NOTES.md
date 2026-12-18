@@ -642,3 +642,33 @@ Without dense or gate flags, all thirty offline RISC instruction streams
 matched across c46c2a08f0c and 7a51c055251. The gate changes also retained
 all 35 compiled instruction streams against 23e05c167b3 without
 INK_CTRL_APPLY, including the six-option distributed build.
+
+## WO mask reuse in L1
+
+Start 22:51 UTC. Estimate 0.085 agent h and 0.018 device h for
+tt.controller.local_probe. The initial dense experiment loads 192
+tiles per worker at n=8, with weights alone imposing 55.30 µs at
+512 GB/s across 72 workers. Reuse the row scatter from
+tests/local_planes.cpp. Initialize each set of eight mask tiles
+once and overwrite its nonzero rows at each contraction tile.
+A second set allows publication of one tile group while the FPU
+consumes the previous eight. The dense source takes 6.91 µs to
+read. Zeroing 32 KiB and moving 24 × 4 KiB on PACK has a lower
+bound of 6.07 µs at 16 bytes per cycle. The 192 tile products
+per destination require at least 9.10 µs. Target a complete
+one-tile projection under 100 µs including input and output.
+
+The diagnostic reads both activations and weights from DRAM on each
+worker. Its local versus expanded DRAM floors are 14.40 versus 62.78
+µs for one tile with 16 high and 16 low rows, and 36.86 versus 85.25
+µs for a wave of four full tiles. The wide test uses 32 rows each
+from two high and two low tiles with independent row orders. Each
+test compares expanded and local projection terms in K-major order,
+including the optional narrow four-way destination split with SFPU
+pair sums. Compare both terms to the FP64 dot reference and their
+sum to unrounded inputs. This experiment has no serving call site.
+
+Checkpoint checks on visits 0, 5, 18, 23 and 47 covered the masks
+and both input layouts on each rank. All forty native builds passed,
+including both destination schedules, with no whole-vector PACK
+spills. About 0.055 agent h to the offline check. Hardware pending.
