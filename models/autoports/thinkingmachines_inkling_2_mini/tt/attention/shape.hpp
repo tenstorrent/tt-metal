@@ -111,4 +111,17 @@ inline uint32_t kv_tile(uint32_t page, uint32_t head, uint32_t offset, uint32_t 
 inline uint32_t tile_offset(uint32_t row, uint32_t half) {
     return ((row % 32) / 16 * 2 + half) * 256 + (row % 16) * 16;
 }
+// SDPA consumes three live query rows per KV group. Keep the prologue,
+// cache, reducer and output at their normal geometry even on this path.
+#ifdef INK_TINY_HEADS
+#if !defined(INK_FLOAT_ATTN) || !defined(INK_HEAD_PLANES)
+#error "Tiny decode requires three-row high planes and the precision control"
+#endif
+constexpr unsigned head_elements = 8 * 32;
+constexpr unsigned head_face = 8 * 16;
+#else
+constexpr unsigned head_elements = 32 * 32;
+constexpr unsigned head_face = 16 * 16;
+#endif
+inline uint32_t head_offset(uint32_t row, uint32_t half) { return half * head_face + row * 16; }
 }  // namespace ink::attn

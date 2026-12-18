@@ -27,21 +27,22 @@ inline void read_query(const Grid& grid, unsigned user, unsigned group, bool sin
         }
         unsigned head = group * 3 + h;
         for (unsigned j = 0; j < 8; ++j) {
-            noc_async_read(grid.remote(head, row + j * 32), base + (j / 2) * 2048 + tile_offset(h, j % 2) * 2, 32);
+            noc_async_read(
+                grid.remote(head, row + j * 32), base + (j / 2) * (head_elements * 2) + head_offset(h, j % 2) * 2, 32);
 #ifdef INK_PAIRED_ATTN
             noc_async_read(
                 grid.remote(head, row + __builtin_offsetof(Output, low) + j * 32),
-                base + (4 + j / 2) * 2048 + tile_offset(h, j % 2) * 2,
+                base + (4 + j / 2) * (head_elements * 2) + head_offset(h, j % 2) * 2,
                 32);
 #endif
         }
         // High and low terms occupy matching rows in two 16-column faces.
-        unsigned r = base + vector_tiles * 2048;
-        noc_async_read(grid.remote(head + 6, row), r + tile_offset(h, 0) * 2, 32);
+        unsigned r = base + vector_tiles * (head_elements * 2);
+        noc_async_read(grid.remote(head + 6, row), r + head_offset(h, 0) * 2, 32);
 #ifdef INK_LOW_REL
-        noc_async_read(grid.remote(head + 6, row + 32), r + tile_offset(h, 1) * 2, 32);
+        noc_async_read(grid.remote(head + 6, row + 32), r + head_offset(h, 1) * 2, 32);
 #else
-        auto t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(r + tile_offset(h, 1) * 2);
+        auto t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(r + head_offset(h, 1) * 2);
         for (unsigned j = 0; j < 8; ++j) {
             t[j] = 0;
         }

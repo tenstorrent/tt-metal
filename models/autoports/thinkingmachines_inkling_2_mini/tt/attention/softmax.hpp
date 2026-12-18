@@ -67,6 +67,8 @@ inline void unmasked_heads(PartialSet& state, const float* logits, uint16_t* pro
 }
 #endif
 
+inline unsigned head_index(unsigned h, unsigned j) { return (j / 32) * head_elements + head_offset(h, (j / 16) % 2); }
+
 // One group of three query heads. Four QK tiles followed by four bias tiles
 // if the page overlaps the learned relative extent.
 inline void probabilities(
@@ -90,10 +92,10 @@ inline void probabilities(
         auto max_score = fresh ? splat(-1.e30f) : read(row.maximum);
 #pragma GCC unroll 1
         for (unsigned j = 0; j < 128; j += lanes) {
-            unsigned idx = offset(h, j);
+            unsigned idx = head_index(h, j);
             auto score = mul(read(logits + idx), splat(qk_scale));
             if (relative) {
-                score = add(score, read(logits + 4096 + idx));
+                score = add(score, read(logits + 4 * head_elements + idx));
             }
             if (j < begin || j + lanes > end) {
                 auto keys = __riscv_vadd_vx_u32m4(__riscv_vid_v_u32m4(lanes), j, lanes);
@@ -111,7 +113,7 @@ inline void probabilities(
         Vec den = splat(0);
 #pragma GCC unroll 1
         for (unsigned j = 0; j < 128; j += lanes) {
-            unsigned idx = offset(h, j);
+            unsigned idx = head_index(h, j);
             auto p = attention_exp(sub(read(logits + idx), m));
             store_page_probability(prob + idx, p, j, begin, end);
             den = add(den, p);
@@ -136,7 +138,7 @@ inline void accumulate(PartialSet& state, const float* current, unsigned first_h
         auto factor = fresh ? splat(0) : read(state.rescale[h]);
         for (unsigned j = 0; j < 128; j += lanes) {
             auto y = state.h[h].y + j;
-            auto v = read(current + offset(h, j));
+            auto v = read(current + head_index(h, j));
             if (!fresh) {
                 v = madd(read(y), factor, v);
             }

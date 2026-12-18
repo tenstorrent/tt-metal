@@ -7,24 +7,45 @@ import ttnn
 from ..layer import buffer
 
 
-def attention_buffers(cores, *, fixed=False, low_gate=False, paired=False, float_ring=False):
+def attention_buffers(cores, *, fixed=False, low_gate=False, paired=False, float_ring=False, tiny_heads=False):
+    if tiny_heads and not (paired and float_ring and low_gate and fixed):
+        raise ValueError("Tiny-head buffers require paired precision control")
+    tile = ttnn.TileDescriptor(ttnn.Tile((8, 32))) if tiny_heads else None
+
+    def heads(i, dtype, n):
+        if not tiny_heads or i not in (18, 24, 25):
+            return buffer(cores, i, dtype, n)
+        size = 1024 if i == 24 else 512
+        return ttnn.CBDescriptor(
+            total_size=n * size,
+            core_ranges=cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size, tile=tile)],
+        )
+
     def pv():
         if not (paired and float_ring):
             return buffer(cores, 27, ttnn.float32, 4)
         # PACK finishes reading the previous PV before splitting the
         # next operands. All plane reads retire before PV packing.
         return ttnn.CBDescriptor(
-            total_size=4 * 4096,
+            total_size=4 * (1024 if tiny_heads else 4096),
             core_ranges=cores,
-            format_descriptors=[
-                ttnn.CBFormatDescriptor(buffer_index=27, data_format=ttnn.float32, page_size=4096),
-                ttnn.CBFormatDescriptor(buffer_index=59, data_format=ttnn.bfloat16, page_size=2048),
-            ],
+            format_descriptors=(
+                [
+                    ttnn.CBFormatDescriptor(buffer_index=27, data_format=ttnn.float32, page_size=1024, tile=tile),
+                    ttnn.CBFormatDescriptor(buffer_index=59, data_format=ttnn.bfloat16, page_size=512, tile=tile),
+                ]
+                if tiny_heads
+                else [
+                    ttnn.CBFormatDescriptor(buffer_index=27, data_format=ttnn.float32, page_size=4096),
+                    ttnn.CBFormatDescriptor(buffer_index=59, data_format=ttnn.bfloat16, page_size=2048),
+                ]
+            ),
         )
 
     return (
         [
-            buffer(cores, i, ttnn.bfloat16, n)
+            heads(i, ttnn.bfloat16, n)
             for i, n in (
                 (18, 9 if paired else 5),
                 (21, 32),
@@ -36,7 +57,7 @@ def attention_buffers(cores, *, fixed=False, low_gate=False, paired=False, float
             )
         ]
         + [
-            pv() if i == 27 else buffer(cores, i, ttnn.float32, n)
+            pv() if i == 27 else heads(i, ttnn.float32, n)
             for i, n in (
                 (19, 9 if float_ring else 6),
                 (24, 8),

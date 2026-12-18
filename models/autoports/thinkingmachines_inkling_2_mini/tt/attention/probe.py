@@ -103,7 +103,14 @@ def build(
         cbs=[
             buffer(cores, 16, ttnn.float32, 1),
             buffer(cores, 3, ttnn.bfloat16, 24),
-            *attention_buffers(cores, fixed=fixed, low_gate=low_gate, paired=paired, float_ring=float_ring),
+            *attention_buffers(
+                cores,
+                fixed=fixed,
+                low_gate=low_gate,
+                paired=paired,
+                float_ring=float_ring,
+                tiny_heads="INK_TINY_HEADS" in extra,
+            ),
             *([buffer(cores, 29, ttnn.uint32, 1)] if clocks else []),
         ],
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)],

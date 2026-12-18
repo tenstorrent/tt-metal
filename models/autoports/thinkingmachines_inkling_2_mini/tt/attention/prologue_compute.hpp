@@ -64,7 +64,7 @@ inline void store_pair(uint16_t* high, uint16_t* low, Vec x) {
 #endif
 inline void store_probability(uint16_t* dst, Vec p) {
 #ifdef INK_FLOAT_ATTN
-    store_half_pair<false, true>(dst, dst + 4096, p);
+    store_half_pair<false, true>(dst, dst + 4 * head_elements, p);
 #elif defined(INK_PAIRED_ATTN)
     store_pair(dst, dst + 4096, p);
 #elif defined(INKLING_FP16_KV)

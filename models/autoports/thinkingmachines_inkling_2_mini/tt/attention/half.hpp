@@ -10,7 +10,13 @@ inline void half_inputs() {
     constexpr ckernel::TensorShape shape{16, 16, 2, 2};
     using Half = ckernel::experimental::LLKOperand<DataFormat::Float16, shape>;
     ckernel::experimental::reconfig_data_format_srca(Half(0));
+#ifdef INK_TINY_HEADS
+    constexpr ckernel::TensorShape heads{8, 16, 1, 2};
+    using Heads = ckernel::experimental::LLKOperand<DataFormat::Float16, heads>;
+    ckernel::experimental::reconfig_data_format_srcb(Heads(0));
+#else
     ckernel::experimental::reconfig_data_format_srcb(Half(0));
+#endif
 }
 }  // namespace ink::attn
 

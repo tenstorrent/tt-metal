@@ -77,15 +77,16 @@ __attribute__((noinline)) inline void split_heads_input(const uint32_t* __restri
     const auto columns = __riscv_vand_vx_u32m8(__riscv_vid_v_u32m8(vl), 3, vl);
     auto mask = [&](unsigned p) { return __riscv_vmsne_vx_u32m8_b4(columns, p, vl); };
     const auto a = mask(0), b = mask(1), c = mask(2), d = mask(3);
-    unsigned end = 256;
+    unsigned end = head_face;
     asm volatile("" : "+r"(end));
 #pragma GCC unroll 1
-    for (unsigned i = 0; i < end; i += 128) {
+    for (unsigned i = 0; i < end; i += head_face / 2) {
         auto x = __riscv_vle32_v_u32m8(src + i, vl);
         auto put = [&](unsigned p, vbool4_t use) {
             auto two = __riscv_vmerge_vxm_u32m8(x, 0, use, vl);
-            __riscv_vse32_v_u32m8(dst + i + p * 512, __riscv_vand_vx_u32m8(two, 65535, vl), vl);
-            __riscv_vse32_v_u32m8(dst + i + (p + 1) * 512, __riscv_vand_vx_u32m8(two, 0xffff0000, vl), vl);
+            __riscv_vse32_v_u32m8(dst + i + p * (head_elements / 2), __riscv_vand_vx_u32m8(two, 65535, vl), vl);
+            __riscv_vse32_v_u32m8(
+                dst + i + (p + 1) * (head_elements / 2), __riscv_vand_vx_u32m8(two, 0xffff0000, vl), vl);
         };
         put(0, a);
         put(2, b);
@@ -102,10 +103,10 @@ __attribute__((noinline)) inline void split_heads_input(const uint32_t* __restri
     const auto a = mask(0), b = mask(1), c = mask(2), d = mask(3);
     const auto e = mask(4), f = mask(5), g = mask(6), h = mask(7);
     for (unsigned t = 0; t < 6; ++t) {
-        unsigned i = t / 3 * 128 + (t % 3) * 8;
+        unsigned i = t / 3 * (head_face / 2) + (t % 3) * 8;
         auto x = __riscv_vle32_v_u32m2(src + i, vl);
         auto put = [&](unsigned p, vuint32m2_t m) {
-            __riscv_vse32_v_u32m2(dst + i + p * 512, __riscv_vand_vv_u32m2(x, m, vl), vl);
+            __riscv_vse32_v_u32m2(dst + i + p * (head_elements / 2), __riscv_vand_vv_u32m2(x, m, vl), vl);
         };
         put(0, a);
         put(1, b);
