@@ -1,4 +1,4 @@
-Current item: Balance and stripe long BF16 prefill, check pilot bins | Started 2026-12-18T20:18:07Z | Next: Integrate the tested DSA layout in the million-token server | B1 32768 decode DRAM utilization: 66.448% forward, 66.261% sampled (1797624368, split, protected W1)
+Current item: Check protected shared W1 accuracy on split experts and BF16 KV | Started 2026-12-18T20:19:09Z | Next: Model the serving tradeoff for interleaving ongoing decode and new prompts | B1 32768 decode DRAM utilization: 66.448% forward, 66.261% sampled (1797624368, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2044,3 +2044,5 @@ Paired generator comparisons, 0.18 h implementation estimate. C32768 native took
 20:18 UTC. Route capacity fix 0.015 h through host tests, 199+7 passed. 1797624887 eliminated 85 µs from list build and release at 4096 (1825→1740 µs) but L5 total 11487.5→11550.9 and L27 9670.6→9700.2 µs for planner 2→4. Keep 2. At C32768 L5 1797624953 read-ahead 0/2/4/8/12/16 yielded 130.90/138.75/139.92/142.91/148.17/152.52 µs. Leave off. All pages and outputs verified. Scheduler model from 1797624622 projects 1 prefill to 16 decode steps at B16 4096/32768 yields 28.11/28.89 tokens/s/user, 5.86/43.1 s TTFT and 13.07/82.73 s wall. 1 to 8 projection 20.06/14.72 vs measured 20.34/14.61, 5.19/41.36 vs 5.18/41.83 s.
 
 20:18 UTC. Estimate 0.09 h to check and integrate striped BF16 long attention. Bound from P811008 compact 1.9 µs/query balancing and BF16 1.18 µs/query pilot. If fully additive and proportional to context length, up to 16.8 s saving over 1048576 tokens with 8 DSA blocks. Confirm combined on recorded BF16. Keep unsupported window shapes on existing schedules.
+
+20:19 UTC. Long scan plumbing through two queued device checks took 0.009 h. 1797624985 ee9f44adaa, B1 in a 16-user server with split experts, mixed GDP and all 28 shared W1 matrices sorted and in BFP8_B. Means 0.001520/0.001249/0.003041/0.002416 and p95 0.004328/0.004525/0.007585/0.011365, top-1 98.34/98.31/98.34/99.41% on short, after 128, 32768 and agent. Fails agent p95 even though 1797622586 with single-plane experts passed. Reject this combination. Recheck protected W1, restoring 4 matrices (23.04 µs DRAM floor), at 73K capacity and in BF16 million geometry with the combined overlap schedule. Estimate 0.02 h to set up, 0.09 h device for both.
