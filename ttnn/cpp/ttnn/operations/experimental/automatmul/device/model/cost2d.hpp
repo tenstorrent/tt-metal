@@ -69,6 +69,8 @@ struct Cfg {
     bool sp_res = false;      // SPM: sparse_matmul's resident activation (AutomatmulSparse::res)
     uint32_t sp_s1 = 0;       // SPM2: sparse_matmul's weight read-ahead slots (AutomatmulSparse::in1_slots)
     bool sp_mc = false;       // SPM2: sparse_matmul's activation multicast (AutomatmulSparse::mc)
+    uint32_t sp_vc = 0;       // SPM4: sparse_matmul's weight read VCs: 0 VC 1, 1 bank & 3, 2 crossing-free (AutomatmulSparse::vc)
+    bool sp_frd = false;      // SPM4: sparse_matmul's grouped stateful weight reads (AutomatmulSparse::frd)
     // R2D (DESIGN 2.49): an in-place interleaved weight read in natural column order (il read, out_perm 0); planned
     // only behind 2D_NATW for an L1-sharded output (Planner::plan2d_kw), carried to Automatmul2DChunk::natw
     bool natw = false;
@@ -142,6 +144,9 @@ struct CandKw {
     // GCL3 (DESIGN.md 2.55): one chunk only (no M / N chunking, no uneven split): the fused all-gather prices a
     // one-program plan against the chunked one (a later chunk's program starts only after the whole gather)
     bool one_chunk = false;
+    // GCL4 (C8): output chunks of ochunk tiles (tt-metal's chunks): one output block per core no wider than a chunk
+    // (its writes then reach at most two chunks, amm_och.h), one N part (0: none)
+    uint32_t ochunk = 0;
 };
 // ISR-7 (_cost2d.out_write_pages): pages of the busiest link or DRAM door of one 2D program's DRAM output writes
 int64_t out_write_pages(
