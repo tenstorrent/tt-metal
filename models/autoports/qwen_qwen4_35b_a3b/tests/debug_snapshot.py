@@ -36,7 +36,7 @@ def main():
         pt = torch.arange(1, 129, dtype=torch.int32).reshape(1, 128)
         ad.prefill_forward(torch.tensor([A]), np.array([0]), np.array([256]), pt, None, empty_slots=[9])
         print("store", G._STORE.stats, G._STORE.lengths())
-        snap = G._STORE.get(G.prefix_key(A, 256))[1]
+        snap = next(e[2] for e in G._STORE.entries.values() if e[1] == G.prefix_key(A, 256))
         ad.slots.restore(7, snap)
         for li in list(S.gdn_rec)[:3]:
             r = h(S.gdn_rec[li])

@@ -101,42 +101,53 @@ def prefix_key(tokens, m):
     return hashlib.blake2b(a.tobytes(), digest_size=16).digest() + m.to_bytes(8, "little")
 
 
+def snap_key(tokkey, blocks):
+    """Snapshot identity: token prefix + the physical K/V blocks the state was computed against."""
+    return tokkey + hashlib.blake2b(np.asarray(blocks, dtype=np.int64).tobytes(), digest_size=8).digest()
+
+
 class SnapshotStore:
-    """LRU of {key: (m, device tensors)}. Keys/lengths are read by prefix_hit_clip (scheduler thread)."""
+    """LRU of {snap_key: (m, prefix_key, device tensors)}. Several snapshots of one token prefix can coexist (one per
+    block set: concurrent requests that computed the same prefix independently). prefix_hit_clip (scheduler thread)
+    reads only the token keys and lengths."""
 
     def __init__(self, capacity):
         self.capacity = capacity
         self.lock = threading.Lock()
-        self.entries = OrderedDict()  # key -> (m, payload)
-        self.stats = dict(saved=0, restored=0, evicted=0, clip_calls=0, clip_hits=0, clip_tokens=0, recompute=0)
+        self.entries = OrderedDict()  # snap_key -> (m, prefix_key, payload)
+        self.stats = dict(saved=0, restored=0, evicted=0, clip_calls=0, clip_hits=0, clip_tokens=0)
 
     def lengths(self):
         with self.lock:
-            return sorted({m for m, _ in self.entries.values()}, reverse=True)
+            return sorted({e[0] for e in self.entries.values()}, reverse=True)
 
-    def has(self, key, touch=False):
+    def has(self, skey):
         with self.lock:
-            if key in self.entries:
-                if touch:
-                    self.entries.move_to_end(key)
-                return True
-            return False
+            return skey in self.entries
 
-    def get(self, key):
+    def has_prefix(self, tokkey):
+        """True if any snapshot of this token prefix exists; refreshes them (a clip hit is restored next)."""
         with self.lock:
-            e = self.entries.get(key)
+            hit = [k for k, e in self.entries.items() if e[1] == tokkey]
+            for k in hit:
+                self.entries.move_to_end(k)
+            return bool(hit)
+
+    def get(self, skey):
+        with self.lock:
+            e = self.entries.get(skey)
             if e is not None:
-                self.entries.move_to_end(key)
+                self.entries.move_to_end(skey)
             return e
 
-    def put(self, key, m, payload, free):
+    def put(self, skey, m, tokkey, payload, free):
         evict = []
         with self.lock:
-            if key in self.entries:
-                evict.append(self.entries.pop(key)[1])
-            self.entries[key] = (m, payload)
+            if skey in self.entries:
+                evict.append(self.entries.pop(skey)[2])
+            self.entries[skey] = (m, tokkey, payload)
             while len(self.entries) > self.capacity:
-                evict.append(self.entries.popitem(last=False)[1][1])
+                evict.append(self.entries.popitem(last=False)[1][2])
                 self.stats["evicted"] += 1
             self.stats["saved"] += 1
         for p in evict:
@@ -146,15 +157,15 @@ class SnapshotStore:
         with self.lock:
             items = list(self.entries.values())
             self.entries.clear()
-        for _, p in items:
-            free(p)
+        for e in items:
+            free(e[2])
 
     def clip(self, token_ids, n):
         """Longest snapshotted prefix m <= n (block aligned), else 0."""
         self.stats["clip_calls"] += 1
         toks = list(token_ids)
         for m in self.lengths():
-            if m <= n and self.has(prefix_key(toks, m), touch=True):
+            if m <= n and self.has_prefix(prefix_key(toks, m)):
                 self.stats["clip_hits"] += 1
                 self.stats["clip_tokens"] += m
                 return m
@@ -353,7 +364,7 @@ class ScaffoldDecodeBackend(DecodeBackend):
 class FusedDecodeBackend(DecodeBackend):
     """Traced, device-sampled decode through tt.fused.decoder.Qwen4Decoder (buckets B=1 and B=32).
 
-    Decoder API used (existing): Qwen4Decoder(md, L, state, B, qsa_factory=...), .tokens/.params/.ple_emb,
+    Decoder API used (existing): Qwen4Decoder(md, L, state, B), .tokens/.params/.ple_emb,
     write_tokens(toks[32]), read_tokens() -> [32], capture(), exec_a(), exec_b(), run_a(), run_b(), release().
     Additions this backend needs (REQUIRED, checked at construction):
       write_positions(pos[32] int)   host -> device decode positions (qsa_pos and anything position-indexed);
@@ -381,15 +392,8 @@ class FusedDecodeBackend(DecodeBackend):
         missing = [m for m in self.REQUIRED if not hasattr(Qwen4Decoder, m)]
         if missing:
             raise NotImplementedError(f"Qwen4Decoder lacks {missing} (see FusedDecodeBackend docstring)")
-        from tt.fused.qsa_layer import QsaAttnLayer
-
-        qsa_layers = [li for li, t in enumerate(ad.cfg.layer_types) if t != "linear_attention"]
-        last_qsa = qsa_layers[-1]
-
-        def qsa_factory(sh, L, li, B, hin, hout, state):
-            return QsaAttnLayer(sh, L, li, B, hin, hout, state, advance=(li == last_qsa))
-
-        self.dec = {B: Qwen4Decoder(ad.mesh, ad.W.L, ad.state, B=B, qsa_factory=qsa_factory) for B in (1, SLOTS)}
+        # the decoder builds its QSA layers itself (advance=True on the last one)
+        self.dec = {B: Qwen4Decoder(ad.mesh, ad.W.L, ad.state, B=B) for B in (1, SLOTS)}
         self.ple = PleHost(ad.ref, li=ad.cfg.ple_layers[0], ctx=ad.state.ple_ctx)
         self.decode_batch_sizes = (1, SLOTS)
         self.step_id = 0
@@ -578,7 +582,9 @@ class Qwen4ForCausalLM:
         self.backend = None
         self.hist = [None] * SLOTS  # tokens whose effect the slot's recurrent state holds
         self.decode_snapshots = os.environ.get("QWEN4_DECODE_SNAPSHOTS", "1") == "1"
-        self.stats = dict(prefill_rows=0, prefill_tokens=0, prefill_s=0.0, continuations=0, restores=0, recompute=0)
+        self.stats = dict(
+            prefill_rows=0, prefill_tokens=0, prefill_s=0.0, continuations=0, restores=0, recompute=0, block_mismatch=0
+        )
         self.host_decode_steps = 0
         self.decode_steps = 0
 
@@ -651,10 +657,14 @@ class Qwen4ForCausalLM:
         pt[slot, :w] = np.asarray(row[:w], dtype=np.int32)
 
     def save_snapshot(self, slot, m):
-        key = prefix_key(self.hist[slot], m)
-        if _STORE.has(key, touch=True):
+        tokkey = prefix_key(self.hist[slot], m)
+        # the K/V blocks this state was computed against: a restore must read the same physical blocks (prefill K/V of
+        # a position differs between runs of different lengths, and a state paired with another run's K/V gives wrong
+        # output: SERVING_NOTES section 7)
+        skey = snap_key(tokkey, self.state.page_table[slot, : m // BLOCK])
+        if _STORE.has(skey):
             return
-        _STORE.put(key, m, self.slots.snapshot(slot), self.slots.free)
+        _STORE.put(skey, m, tokkey, self.slots.snapshot(slot), self.slots.free)
 
     def _run(self, toks, slot, p0):
         """Prefill toks at positions p0.. into slot; snapshot at the last block boundary inside the run."""
@@ -708,9 +718,12 @@ class Qwen4ForCausalLM:
             elif h is not None and len(h) == s and h == toks[:s]:
                 self.stats["continuations"] += 1
             else:
-                snap = _STORE.get(prefix_key(toks, s))
+                tokkey = prefix_key(toks, s)
+                snap = _STORE.get(snap_key(tokkey, self.state.page_table[slot, : s // BLOCK]))
+                if snap is None and _STORE.has_prefix(tokkey):
+                    self.stats["block_mismatch"] += 1  # snapshots of this prefix exist, but for other K/V blocks
                 if snap is not None:
-                    self.slots.restore(slot, snap[1])
+                    self.slots.restore(slot, snap[2])
                     self.hist[slot] = toks[:s]
                     self.stats["restores"] += 1
                     _STORE.stats["restored"] += 1

@@ -130,11 +130,24 @@ def main():
             toks_tensor([A2], 306), np.array([256]), np.array([306]), pt_rows(1700), None, empty_slots=[15]
         )
         check("control: 2-chunk continuation == one-shot", o[0, 0], ref2)
-        pt = pt_rows(260)
+        # 3a: hit served from the blocks the snapshot's own run wrote (refA, slot 9, blocks 1..4): restore
+        pt = pt_rows(1)
         pt[0, 4:] = torch.arange(900, 900 + W - 4)
         o = ad.prefill_forward(toks_tensor([A2], 306), np.array([256]), np.array([306]), pt, None, empty_slots=[7])
-        check("prefix hit (restore at 256) == one-shot", o[0, 0], ref2)
+        check("prefix hit, snapshot's own blocks (restore) == one-shot", o[0, 0], ref2)
         ok &= ad.stats["restores"] == 1
+        # 3b: same prefix, K/V blocks written by another run (A chunked in slot 3, blocks 260..): that run's own
+        # snapshot (same tokens, its blocks) must be the one restored
+        pt = pt_rows(260)
+        pt[0, 4:] = torch.arange(1040, 1040 + W - 4)
+        o = ad.prefill_forward(toks_tensor([A2], 306), np.array([256]), np.array([306]), pt, None, empty_slots=[8])
+        check("prefix hit, chunked run's blocks (its snapshot) vs one-shot", o[0, 0], ref2, kl_max=0.1)
+        ok &= ad.stats["restores"] == 2
+        # 3c: blocks no snapshot was computed against (not a real vLLM hit; exercises the fallback): recompute from 0
+        pt = pt_rows(1900)
+        o = ad.prefill_forward(toks_tensor([A2], 306), np.array([256]), np.array([306]), pt, None, empty_slots=[6])
+        check("prefix hit, unknown blocks (recompute) == one-shot", o[0, 0], ref2)
+        ok &= ad.stats["block_mismatch"] == 1 and ad.stats["recompute"] == 1
         # 4: scaffold decode, greedy, on slot 5 (B: 77 tokens, blocks from 390) vs teacher-forced one-shot
         seq = list(Bp)
         nxt = int(refB.argmax())
