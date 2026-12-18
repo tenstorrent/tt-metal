@@ -71,7 +71,7 @@ since automatmul plans those itself. A config with a smaller grid is refused (be
   tt-metal refuses it), a preallocated output of another dtype / placement / layout (copy; tt-metal refuses it),
   `untilize_out` / a ROW_MAJOR output_tensor outside the row-major programs' reach (sharded I/O, tiny tiles,
   batched weights, SwiGLU, transpose_a, block-float out; to_layout, listed in last_info()["io"]). Elsewhere it is
-  native (NAT12b / NAT17, DESIGN.md 2.81): the BANDS, ROWS, 1D and 2D programs write row-major pages, or, where the
+  native (NAT12b / NAT17, DESIGN.md 2.82): the BANDS, ROWS, 1D and 2D programs write row-major pages, or, where the
   planner prices it lower, the best tiled plan + to_layout runs (io says so). tt-metal's own untilize_out returns wrong data on BH (T-10);
 * epilogue: a full `[M, N]` bias, a row-major bias, or a row bias with a batched weight (one ttnn.add after the call
   with the activation, selu / softplus included, as its post-op; tt-metal adds these after too, then runs its

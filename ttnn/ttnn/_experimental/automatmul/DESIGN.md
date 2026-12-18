@@ -14520,7 +14520,7 @@ the same subblock-size assumption as ACT_LM_TILES_PER_CALL). Table source (NAT13
 
 **Device.** NAT12_DEVICE.
 
-### 2.81 Row-major output native in 1D / 2D; the row-major call priced on both routes (NAT12b / NAT13, 2026-12-18)
+### 2.82 Row-major output native in 1D / 2D; the row-major call priced on both routes (NAT12b / NAT13, 2026-12-18)
 
 **The gap.** `program_config.untilize_out` (ttnn.matmul; ttnn.linear builds its MatmulParams with untilize_out false
 and ignores it, and so does amm.linear) and a ROW_MAJOR `output_tensor` ran as the tiled call plus ttnn.to_layout
@@ -16967,7 +16967,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   so it has no one-tile SFPU form; ttnn.linear runs it (as every activation) by unary_chain too, so this is parity, not
   a loss. Native form (coordinator, 2026-12-18): a plan with 1-tile final subblocks, leaving 4 Dst tiles of scratch for
   tt-metal's LLK sequence per output tile (planner flag like tiles_only; priced by the probe on that sequence).
-- **NAT13-2 (2026-12-18, §2.81; native on tcheda/automatmul-nat17, device check pending): row-major output from BANDS and ROWS.** A row-major call whose best plan is BANDS / ROWS
+- **NAT13-2 (2026-12-18, §2.82; native on tcheda/automatmul-nat17, device check pending): row-major output from BANDS and ROWS.** A row-major call whose best plan is BANDS / ROWS
   runs that plan and ttnn.to_layout (priced cheaper than the 1D / 2D row-major plan): one op after the call. Native:
   row-major page writers in astream_out (BANDS) and the ROWS writer, the untilize pass in compute.cpp (GCB's
   amm_epi::untilize_rows), priced by the same rm tail.
