@@ -84,7 +84,7 @@ def measure_waits(r, s):
     s = patch_once(
         s,
         "const uint32_t head = (get_read_ptr(2)",
-        "if (!wave && !m && g==1) first=wait; const uint32_t head = (get_read_ptr(2)",
+        "if (!wave && !m && g==1) {first=wait;} const uint32_t head = (get_read_ptr(2)",
     )
     s = patch_once(s, "for (uint32_t j = 0; j < previous;", "rows+=previous; for (uint32_t j = 0; j < previous;")
     s = patch_once(
@@ -134,7 +134,7 @@ def configure(mode, patch):
             c = patch_once(
                 c,
                 key,
-                "for(uint32_t j=0;j<8*1088/4;++j) reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tiles)[j]=0; " + key,
+                "for(uint32_t j=0;j<8*1088/4;++j) {reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tiles)[j]=0;} " + key,
             )
             start = c.index("// Read a row once")
             end = c.index("\n        for (uint32_t k = 0; k < 8; ++k)", start)
@@ -165,7 +165,7 @@ def configure(mode, patch):
                 s = patch_once(
                     s,
                     key,
-                    "for(uint32_t j=0;j<PKT/4;++j) reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf+PKT)[j]=0; "
+                    "for(uint32_t j=0;j<PKT/4;++j) {reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf+PKT)[j]=0;} "
                     + key,
                 )
                 s = patch_once(
