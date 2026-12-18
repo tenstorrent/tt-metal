@@ -406,6 +406,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
                     ("QSA_ATTN_FID", os.environ.get("QSA_ATTN_FID", "4")),  # q.K and P.V matmul fidelity (exp.)
                     ("QSA_FOLD_FID", os.environ.get("QSA_FOLD_FID", "4")),  # fold matmul fidelity (exp.)
                     ("QSA_KV_SPLIT", os.environ.get("QSA_KV_SPLIT", "0")),  # K/V row reads on both NOCs (exp.)
+                    ("QSA_GRP_MCAST", os.environ.get("QSA_GRP_MCAST", "1")),  # leader -> group: rows by multicast
                     ("QSA_XNOREAD", os.environ.get("QSA_XNOREAD", "0")),  # bound experiments only (wrong results)
                     ("QSA_XNOCOMP", os.environ.get("QSA_XNOCOMP", "0")),
                     ("QSA_XREAD640", os.environ.get("QSA_XREAD640", "0")),

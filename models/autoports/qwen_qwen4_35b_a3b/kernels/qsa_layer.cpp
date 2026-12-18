@@ -303,8 +303,42 @@ FORCE_INLINE Att att_ctx(uint32_t idx, uint32_t pl) {
     return c;
 }
 
+#ifndef QSA_GRP_MCAST
+#define QSA_GRP_MCAST 1
+#endif
 FORCE_INLINE uint32_t att_x(uint32_t a) { return core_x(ATT0 + a); }
 FORCE_INLINE uint32_t att_y(uint32_t a) { return core_y(ATT0 + a); }
+
+// leader -> all cores of its group (attention indices a0 .. a0 + n - 1, the leader last): `bytes` from local `src`
+// to `dst` on each, then +1 on semaphore `sem`. Whole grid rows of the group (not the leader's row) by one multicast
+// rect, the rest by unicast (QSA_GRP_MCAST=0: all unicast). B=1: 33 cores by multicast + 10 unicast instead of 43.
+FORCE_INLINE void grp_send(uint32_t src, uint32_t bytes, uint32_t dst, uint32_t sem, uint32_t a0, uint32_t n) {
+    const uint32_t i0 = ATT0 + a0, i1 = i0 + n;
+    uint32_t r0 = (i0 + 10) / 11 * 11, r1 = (i1 - 1) / 11 * 11;  // rect rows [r0, r1) exclude the leader's row
+    const bool mc = QSA_GRP_MCAST && r1 >= r0 + 22;
+    if (!mc) {
+        r0 = r1 = i1;
+    }
+    if (mc) {
+        noc_async_write_multicast(
+            src, mc_addr(core_x(r0), core_y(r0), core_x(r1 - 1), core_y(r1 - 1), dst), bytes, r1 - r0);
+    }
+    for (uint32_t i = i0; i < i1; i++) {
+        if (i < r0 || i >= r1) {
+            noc_async_write(src, get_noc_addr(core_x(i), core_y(i), dst), bytes);
+        }
+    }
+    noc_async_write_barrier();
+    if (mc) {
+        noc_semaphore_inc_multicast(mc_addr(core_x(r0), core_y(r0), core_x(r1 - 1), core_y(r1 - 1), sem), 1, r1 - r0);
+    }
+    for (uint32_t i = i0; i < i1; i++) {
+        if (i < r0 || i >= r1) {
+            noc_semaphore_inc(get_noc_addr(core_x(i), core_y(i), sem), 1);
+        }
+    }
+    noc_async_atomic_barrier();
+}
 
 // row u of projection tile n (fp32, on proj core n % NPROJ) -> row r of the local fp32 tile at `dst`
 FORCE_INLINE void pull_row(uint32_t n, uint32_t u, uint32_t dst, uint32_t r) {
@@ -1029,16 +1063,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                     rm[1] = Tn;
                     rm[2] = prefix;
                     rm[3] = need;
-                    for (uint32_t s2 = 0; s2 < c.G; s2++) {
-                        const uint32_t a = c.u * c.G + s2;
-                        noc_async_write(rmsg, get_noc_addr(att_x(a), att_y(a), res), 16);
-                    }
-                    noc_async_write_barrier();
-                    for (uint32_t s2 = 0; s2 < c.G; s2++) {
-                        const uint32_t a = c.u * c.G + s2;
-                        noc_semaphore_inc(get_noc_addr(att_x(a), att_y(a), s_cr), 1);
-                    }
-                    noc_async_atomic_barrier();
+                    grp_send(rmsg, 16, res, s_cr, c.u * c.G, c.G);
                 }
             }
             if (c.G > 1) {
@@ -1128,17 +1153,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 p32(out + h * 64 + col * 4)[0] = best;
             }
         }
-        const uint32_t mdst = raddr(NCT("off_M"));
-        for (uint32_t s = 0; s < c.G; s++) {
-            const uint32_t a = c.u * c.G + s;
-            noc_async_write(out, get_noc_addr(att_x(a), att_y(a), mdst), 512);
-        }
-        noc_async_write_barrier();
-        for (uint32_t s = 0; s < c.G; s++) {
-            const uint32_t a = c.u * c.G + s;
-            noc_semaphore_inc(get_noc_addr(att_x(a), att_y(a), s_cr), 1);
-        }
-        noc_async_atomic_barrier();
+        grp_send(out, 512, raddr(NCT("off_M")), s_cr, c.u * c.G, c.G);
     }
     wait_sem(s_cr, cr_radix + 1);
     cb_reserve_back(cb_M, 1);
