@@ -15,6 +15,7 @@ import ttnn
 from models.autoports.google_gemma_4_12b_it.reference import accuracy as acc
 from models.autoports.google_gemma_4_12b_it.tt import decode as dm
 from models.autoports.google_gemma_4_12b_it.tt import kv_cache as kvc
+from models.autoports.google_gemma_4_12b_it.tt.model_config import RING_EXTRA_KB
 
 GOLD = "/home/ttuser/bringup-gemma4-12b-p300/goldens"
 
@@ -55,7 +56,7 @@ def main():
     steps = os.environ.get("DM_STEPS", "")
     timing = os.environ.get("DM_TIME", "1:4096,1:32768,16:4096")
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    ring_kb = int(os.environ.get("DM_RING_EXTRA_KB", "0"))  # enlarge the kernel-config ring by shrinking worker L1
+    ring_kb = int(os.environ.get("DM_RING_EXTRA_KB", str(RING_EXTRA_KB)))  # kernel-config ring growth (served: 32)
     # the ring is the L1 between KERNEL_CONFIG and the worker L1 region: default 69 KB (bh_hal_tensix.cpp)
     kw = {"worker_l1_size": ttnn.get_max_worker_l1_unreserved_size() - ((69 + ring_kb) << 10)} if ring_kb else {}
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=256 << 20, **kw)

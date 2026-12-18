@@ -22,6 +22,7 @@ import ttnn
 from models.autoports.google_gemma_4_12b_it.reference import accuracy as acc
 from models.autoports.google_gemma_4_12b_it.tt import kv_cache as kvc
 from models.autoports.google_gemma_4_12b_it.tt.generator_vllm import Gemma4ForCausalLM
+from models.autoports.google_gemma_4_12b_it.tt.model_config import WORKER_L1_SIZE
 
 GOLD = "/home/ttuser/bringup-gemma4-12b-p300/goldens"
 
@@ -39,7 +40,9 @@ def main():
     ref = f.get_tensor("logits")
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
-        ttnn.MeshShape(1, 2), trace_region_size=int(os.environ.get("AD_TRACE_MB", "256")) << 20
+        ttnn.MeshShape(1, 2),
+        trace_region_size=int(os.environ.get("AD_TRACE_MB", "256")) << 20,
+        worker_l1_size=WORKER_L1_SIZE,
     )
     try:
         t0 = time.time()

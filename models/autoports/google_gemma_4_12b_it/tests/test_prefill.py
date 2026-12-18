@@ -23,7 +23,7 @@ sys.path.insert(0, HERE)
 
 from models.autoports.google_gemma_4_12b_it.tt import prefill as P  # noqa: E402
 from models.autoports.google_gemma_4_12b_it.tt.kv_cache import allocate, vllm_layer_groups  # noqa: E402
-from models.autoports.google_gemma_4_12b_it.tt.model_config import Gemma4Config  # noqa: E402
+from models.autoports.google_gemma_4_12b_it.tt.model_config import WORKER_L1_SIZE, Gemma4Config  # noqa: E402
 
 GOLD = "/home/ttuser/bringup-gemma4-12b-p300/goldens"
 OUT = "/home/ttuser/bringup-gemma4-12b-p300/logs/prefill"
@@ -33,7 +33,9 @@ CFG = Gemma4Config()
 
 def open_mesh():
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    return ttnn.open_mesh_device(ttnn.MeshShape(1, 2), l1_small_size=24576, trace_region_size=64 << 20)
+    return ttnn.open_mesh_device(
+        ttnn.MeshShape(1, 2), l1_small_size=24576, trace_region_size=64 << 20, worker_l1_size=WORKER_L1_SIZE
+    )
 
 
 def to_host(t, mesh, check_replicas=True):

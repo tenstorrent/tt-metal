@@ -49,3 +49,11 @@ class Gemma4Config:
 
     def head_dim(self, i):
         return self.g_head_dim if self.is_global(i) else self.s_head_dim
+
+
+# Device worker L1 size the model is served with (vLLM override_tt_config "worker_l1_size"; every test that opens the
+# mesh uses it too). The kernel-config ring is the L1 between KERNEL_CONFIG and the worker region: the default 69 KB
+# made a large program (P2, P4) wait 6-9 us for its setup after the previous one; +32 KB removes the wait (decode
+# -0.63 ms/step at b1 and b16; +96 KB gives no more). 1530976 = ttnn.get_max_worker_l1_unreserved_size() on Blackhole.
+RING_EXTRA_KB = 32
+WORKER_L1_SIZE = 1530976 - ((69 + RING_EXTRA_KB) << 10)

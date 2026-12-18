@@ -21,6 +21,7 @@ import ttnn
 from models.autoports.google_gemma_4_12b_it.reference import accuracy as acc
 from models.autoports.google_gemma_4_12b_it.tt import kv_cache as kvc
 from models.autoports.google_gemma_4_12b_it.tt.generator_vllm import Gemma4ForCausalLM
+from models.autoports.google_gemma_4_12b_it.tt.model_config import WORKER_L1_SIZE
 
 GOLD = "/home/ttuser/bringup-gemma4-12b-p300/goldens"
 BLK = 64
@@ -92,7 +93,7 @@ def main():
     replay = [t for t in os.environ.get("SA_REPLAY", "").split(",") if t]  # goldens/replay/<name> (replay_ref.py)
     max_len = int(os.environ.get("SA_MAXLEN", 33280 if (do_long or replay) else 4096))
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=512 << 20)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=512 << 20, worker_l1_size=WORKER_L1_SIZE)
     report = {"p0": p0, "chunk": chunk}
     try:
         M = Gemma4ForCausalLM.initialize_vllm_model(None, mesh, 1, max_len)
