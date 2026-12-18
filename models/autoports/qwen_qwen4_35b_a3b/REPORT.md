@@ -487,3 +487,7 @@
   window costs +2.05 ms/step at B=32 32K (+4.2 %; B=1 +0.04 ms), so it is enabled at build time only when
   max-model-len > 122880. The 1M context (decode_contexts) needs > 1M KV tokens against the 395K-token pool and is
   not run.
+- 01:15 not built, with reason: extra attention cores per user at B=32 (2 chunk-only helpers per user on the idle
+  ATT and HC/PROJ cores; selection unchanged, softmax fold 3-way). Bound −350 µs per QSA program at 32K / −265 at 4K
+  (≈ −3.5 / −2.65 ms per B=32 step, ~7 %), estimated 20–26 h plus accuracy gating, in the last day before long
+  evals; B=1 (the headline target) gains nothing from it. Effort went to B=1 instead.
