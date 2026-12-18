@@ -119,6 +119,15 @@ class Fpu:
         wide = torch.float64 if srcB_rows.dtype.is_floating_point else torch.int64
         return srcB_rows.to(wide) @ srcA_cols.to(wide)
 
+    @staticmethod
+    def column_max(srcA_face: torch.Tensor) -> torch.Tensor:
+        """GMPOOL: the largest datum down each column of one SrcA face.
+
+        A face pools to one row. It compares and never multiplies, so it has
+        no fidelity phases and returns datums SrcA already holds.
+        """
+        return srcA_face.amax(dim=-2, keepdim=True)
+
     # ------------------------------------------------------------------
     # The multiplier's fidelity decomposition
     # ------------------------------------------------------------------
