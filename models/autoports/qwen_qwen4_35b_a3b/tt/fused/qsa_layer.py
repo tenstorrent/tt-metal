@@ -485,7 +485,10 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0, res=(0, 0, 0)):
                     ("QSA_XREAD2K", os.environ.get("QSA_XREAD2K", "0")),  # bound experiment only
                     ("QSA_KVPROF", os.environ.get("QSA_KVPROF", "0")),  # profiling: K/V chunk loop split
                     # stateful K/V block-run reads: r80 bit-identical, B=32 32K 1110 -> 1024 us, 4K 767 -> 684; B=1 +1.5 us
-                    ("QSA_KVSTATE", os.environ.get("QSA_KVSTATE", "1" if G == 1 else "0")),
+                    (
+                        "QSA_KVSTATE",
+                        os.environ.get("QSA_KVSTATE", "1" if G <= 21 else "0"),
+                    ),  # B >= 2 (r81: B2 -3, B8 -15, B16 -64, B24 -153 us; B1 +1.5)
                     ("QSA_HUBZLATE", os.environ.get("QSA_HUBZLATE", "1")),  # hub zero fill after GO
                 ],  # opt_level is not in the JIT hash
                 runtime_args=k.runtime_args,
