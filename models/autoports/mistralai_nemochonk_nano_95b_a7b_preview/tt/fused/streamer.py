@@ -63,6 +63,18 @@ class Dest:
         return w
 
 
+KIND_DRAM_TILES = 2
+
+
+def dram_tiles_dest(tensor, first_global_tile, first, count, mesh):
+    """Dest writing output tiles [first, first+count) of a producer to a DRAM-interleaved TILE tensor (32x32 tiles,
+    the out CB's dtype): output tile t goes to tile column first_global_tile + (t - first), batch row b to tile row b
+    (B <= 16). For the LM head logits [32, V/4] per chip."""
+    page = 4096 if tensor.dtype == ttnn.float32 else 2048
+    return Dest(KIND_DRAM_TILES, first_global_tile, mesh.dram_grid_size().x, page, 0, tensor.buffer_address(),
+                0xFFFFFFFF, 1, 0, first, count, 0)
+
+
 @dataclass
 class Job:
     """One matvec job of the table: out[B, N] = act[B, K] @ W^T, W the nn.Linear weight [N, K] (this chip's slice)."""
@@ -181,58 +193,42 @@ class Streamers:
         return kt * nt * max(1, job.experts)
 
     def _core_stream(self, job, chip, ci):
+        """This core's stream of the job as a [tiles * 32, 32] tensor (tile order of the reader)."""
         if job.experts:
-            out = []
-            for e in range(job.experts):
-                out += self._core_stream_w(job, job.expert_weight(chip, e), ci)
-            return out
+            return torch.cat([self._core_stream_w(job, job.expert_weight(chip, e), ci) for e in range(job.experts)])
         return self._core_stream_w(job, self._chip_weight(job, chip), ci)
 
     def _core_stream_w(self, job, w, ci):
-        w = w.float()
         kt, nt, ct, kb = self._job_shape(job)
-        tiles = []
         n0 = ci * nt
-        for g in range(nt // ct):
-            for kblk in range(kt // kb):
-                for kk in range(kb):
-                    k = kblk * kb + kk
-                    for c in range(ct):
-                        n = n0 + g * ct + c
-                        t = w[n * 32 : (n + 1) * 32, k * 32 : (k + 1) * 32]
-                        tiles.append(t if self.transposed else t.t())
-        return tiles
+        wc = w[n0 * 32:(n0 + nt) * 32].float()
+        # [G, ct, 32 rows, KB, kb, 32 cols] -> [G, KB, kb, ct, 32, 32]: for group g, for K block, kb x ct tiles [k][c]
+        t = wc.reshape(nt // ct, ct, 32, kt // kb, kb, 32).permute(0, 3, 4, 1, 2, 5)
+        if not self.transposed:
+            t = t.transpose(-1, -2)
+        return t.reshape(-1, 32)
 
     def build_weights(self):
         """One DRAM HEIGHT_SHARDED tensor holding every job's weights for every streamer core (per chip)."""
         nbanks = self.mesh.dram_grid_size().x
         chips = len(self.prog.chips)
-        per_chip = []
         self.core_offset = {}  # core index -> tile offset in its bank
         bank_tiles = [0] * nbanks
-        # tiles per core (same for every chip)
-        counts = []
-        for ci in range(len(self.cores)):
-            cnt = 0
-            for j in self.jobs:
-                cnt += self._job_tiles(j)
-            counts.append(cnt)
+        cnt = sum(self._job_tiles(j) for j in self.jobs)  # tiles per core (same for every core and chip)
         for ci, (b, c) in enumerate(self.placement):
             self.core_offset[ci] = bank_tiles[b]
-            bank_tiles[b] += counts[ci]
+            bank_tiles[b] += cnt
         T = max(bank_tiles)
         self.bank_tiles = T
+        full = torch.zeros(chips, nbanks, T * 32, 32, dtype=torch.float32)
         for chip in range(chips):
-            banks = [[] for _ in range(nbanks)]
             for ci, (b, c) in enumerate(self.placement):
+                off = self.core_offset[ci]
                 for j in self.jobs:
-                    banks[b] += self._core_stream(j, chip, ci)
-            rows = []
-            for b in range(nbanks):
-                t = banks[b] + [torch.zeros(32, 32)] * (T - len(banks[b]))
-                rows.append(torch.cat(t, 0))
-            per_chip.append(torch.cat(rows, 0))
-        full = torch.cat(per_chip, 0)  # [chips * nbanks * T * 32, 32]
+                    st = self._core_stream(j, chip, ci)
+                    full[chip, b, off * 32:off * 32 + st.shape[0]] = st
+                    off += st.shape[0] // 32
+        full = full.reshape(-1, 32)  # [chips * nbanks * T * 32, 32]
         dram = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nbanks - 1, 0))])
         mc = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.HEIGHT_SHARDED,

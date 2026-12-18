@@ -160,6 +160,22 @@ FORCE_INLINE void writer(ArgCursor jobs, ArgCursor pc, Tracer& tr) {
                 if (t0 < e.first || t0 >= e.first + e.count) {
                     continue;
                 }
+                if (e.kind == KIND_DRAM_TILES) {
+                    // [R,32] output tile = face0 (R x 16) then face1 (R x 16): two runs into the 32x32 tile
+                    const uint32_t run = out_tile_bytes / 2;  // R * 16 elements; face1 of a 32x32 tile at page / 4
+                    for (uint32_t c = 0; c < job.ct; ++c) {
+                        const uint32_t n = e.x0 + (t0 - e.first) + c;
+                        const uint32_t a = e.addr + (n / e.y0) * e.x1;
+                        for (uint32_t rt = 0; rt < RT; ++rt) {
+                            const uint32_t s0 = src + (rt * job.ct + c) * out_tile_bytes;
+                            const uint32_t roff = rt * run;  // rows rt*R.. of the 32x32 tile (16 elements per row)
+                            noc_async_write(s0, get_noc_addr_from_bank_id<true>(n % e.y0, a + roff), run);
+                            noc_async_write(s0 + run, get_noc_addr_from_bank_id<true>(n % e.y0, a + e.x1 / 4 + roff),
+                                            run);
+                        }
+                    }
+                    continue;
+                }
                 const uint32_t off = (t0 - e.first) * out_tile_bytes;
                 for (uint32_t rt = 0; rt < RT; ++rt) {
                     e.write(src + rt * job.ct * out_tile_bytes, off + rt * e.row_stride, job.ct * out_tile_bytes);

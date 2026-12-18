@@ -115,7 +115,12 @@ FORCE_INLINE uint64_t mcast_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t
 //   NOC0 order; unicast uses x0,y0), 5 data address (resolve_addr; already offset to this producer's slice),
 //   6 semaphore on the destination(s) (resolve_sem), 7 number of destinations (multicast) | (loopback << 16), 8 first tile (of this
 //   producer's output) the entry covers, 9 tile count, 10 row-tile stride on the destination in bytes.
+// Kind 2 (KIND_DRAM_TILES, streamer only): the output goes to a DRAM-interleaved TILE tensor of 32x32 tiles
+// (fp32/bf16 as the producer's out CB): addr = the tensor's base, x0 = the global tile index of the entry's first tile,
+// y0 = number of DRAM banks, x1 = page (tile) bytes; batch row rt*R + r lands on row rt*R + r of the 32x32 tile
+// (B <= 16); no semaphore (the consumer is a later program).
 constexpr uint32_t DEST_WORDS = 11;
+constexpr uint32_t KIND_DRAM_TILES = 2;
 struct Dest {
     uint32_t kind, x0, y0, x1, y1, addr, sem, ndest, first, count, row_stride;
     FORCE_INLINE void load(ArgCursor& c) {
@@ -124,7 +129,10 @@ struct Dest {
         y0 = c.next();
         x1 = c.next();
         y1 = c.next();
-        addr = resolve_addr(c.next());
+        addr = c.next();
+        if (kind != KIND_DRAM_TILES) {
+            addr = resolve_addr(addr);
+        }
         sem = resolve_sem(c.next());
         ndest = c.next();
         first = c.next();
