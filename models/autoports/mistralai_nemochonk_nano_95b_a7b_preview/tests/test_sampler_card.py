@@ -86,6 +86,7 @@ class Harness:
         self.trace = None
 
     def set_logits(self, x):
+        self.last_x = x  # the grammar mask is added to the logits buffer in place: re-upload before a new mask
         host = ttnn.from_torch(x.reshape(1, 1, ROWS, V).to(torch.bfloat16), dtype=ttnn.bfloat16,
                                layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=3))
         ttnn.copy_host_to_device_tensor(host, self.logits)
@@ -274,11 +275,15 @@ def main():
         check(bool((t == 7).all()), f"traced replay with a new mask (only token 7): {sorted(set(t.tolist()))}")
         bound_watch(h, traced=False, label="eager")
         bound_watch(h, traced=True, label="traced")  # replays the trace captured in scenario()
-        # the same replay with the bound-watch logits and parameters (rows of 4: kinds of bound_watch)
+        # the same replay with the bound-watch logits and parameters (rows of 4: kinds of bound_watch). The logits are
+        # re-uploaded: _apply_grammar_bitmask adds the mask to the logits buffer in place, so rows 20-23 still carry
+        # the bound-watch 5-token mask (token 7 at -inf) otherwise; serving writes fresh logits before every sample
+        h.set_logits(h.last_x)
         h.s.update_grammar_bitmask(pack(only7))
         t = h.sample(grammar=True, traced=True)
         wrong = {r: int(t[r]) for r in range(ROWS) if int(t[r]) != 7}
         check(not wrong, f"traced replay, only token 7, after the bound-watch parameters: wrong rows {wrong}")
+        h.set_logits(h.last_x)
         e = h.sample(grammar=True, traced=False)
         wrong = {r: int(e[r]) for r in range(ROWS) if int(e[r]) != 7}
         check(not wrong, f"eager, only token 7, bound-watch parameters: wrong rows {wrong}")
