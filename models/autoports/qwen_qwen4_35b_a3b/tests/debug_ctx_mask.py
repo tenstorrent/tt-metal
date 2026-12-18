@@ -61,6 +61,22 @@ def main():
                     flush=True,
                 )
             cap.setdefault("sb", {})[Lv] = sb
+            iqh, alh = both(iq)[:, 0], both(ttnn.to_layout(allc, ttnn.TILE_LAYOUT))[:, 0, 0]
+            neq = (sb[0] != sb[1]) & ~(torch.isnan(sb[0]) & torch.isnan(sb[1]))
+            print(
+                f"  [Lv={Lv}] exact: scores chip0 != chip1 at {int(neq.sum())} (rows<T: {int(neq[:T_].sum())}); "
+                f"nan per chip {[int(torch.isnan(sb[c_]).sum()) for c_ in range(2)]}, "
+                f"-inf per chip {[int(torch.isneginf(sb[c_]).sum()) for c_ in range(2)]}, "
+                f"+inf per chip {[int(torch.isposinf(sb[c_]).sum()) for c_ in range(2)]}; "
+                f"iq chip0 vs chip1 {int((iqh[0] != iqh[1]).sum())}, allc chip0 vs chip1 {int((alh[0] != alh[1]).sum())}",
+                flush=True,
+            )
+            if int(neq[:T_].sum()):
+                r_, c2 = torch.nonzero(neq[:T_])[0].tolist()
+                print(
+                    f"    first: row {r_} col {c2}: chip0 {sb[0, r_, c2].item()} chip1 {sb[1, r_, c2].item()}",
+                    flush=True,
+                )
             thr = ttnn.to_layout(
                 P.cols(ttnn.to_layout(vals, ttnn.ROW_MAJOR_LAYOUT), k_top - 1, k_top), ttnn.TILE_LAYOUT
             )
