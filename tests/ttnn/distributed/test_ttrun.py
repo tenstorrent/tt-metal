@@ -3622,8 +3622,9 @@ class TestRankReport:
 
 
 class TestRoceTransport:
-    """--transport: one Transport chosen in main(); RoCE is the UCX PML on the launch line, UCX_TLS in each rank's
-    environment, and no ULFM; TCP is the ob1 PML over the TCP BTL."""
+    """--transport: one Transport chosen in main(). RoCE is ob1 over the UCT BTL with ULFM on (the default), or the
+    UCX PML with UCX_TLS in each rank's environment and no ULFM when the job turns fault tolerance off; TCP is the ob1
+    PML over the TCP BTL."""
 
     @pytest.fixture(autouse=True)
     def tcp_after(self, monkeypatch):
@@ -3646,7 +3647,7 @@ class TestRoceTransport:
     @staticmethod
     def _rdma(m, nic="mlx5_0:1 (Ethernet)", ucx=True):
         return patch.object(m.RoceTransport, "detect_nic", return_value=nic), patch.object(
-            m.RoceTransport, "has_ucx_pml", return_value=ucx
+            m.RoceTransport, "has_component", return_value=ucx
         )
 
     def test_tcp_is_ob1_over_the_tcp_btl(self):
@@ -3657,24 +3658,43 @@ class TestRoceTransport:
         assert args[:6] == ["--mca", "pml", "ob1", "--mca", "btl", "self,tcp"], args
 
     @pytest.mark.parametrize(
-        "nic,ucx,ulfm,why",
+        "mpi_args,ucx_pml",
         [
-            ("mlx5_0:1 (Ethernet)", True, True, "ULFM"),
-            ("mlx5_0:1 (Ethernet)", True, "mca", "ULFM"),
+            ([], False),  # unsaid: tt-run turns ULFM on for wrapped ob1 ranks, so RoCE is ob1 over UCT
+            (["--with-ft", "ulfm"], False),
+            (["--mca", "mpi_ft_enable", "1"], False),
+            (["--mca", "mpi_ft_enable", "0"], True),  # fault tolerance off: the UCX PML
+            (["--with-ft", "no"], True),
+            (["--mca", "mpi_ft_enable", "1", "--mca", "mpi_ft_enable", "0"], True),  # the last one wins
         ],
-        ids=["ulfm", "ulfm_mca"],
+        ids=["unsaid", "with_ft", "ft_enable_1", "ft_enable_0", "with_ft_no", "last_wins"],
     )
-    def test_without_roce_auto_takes_tcp_and_an_explicit_roce_stops(self, nic, ucx, ulfm, why, expect_error):
-        """auto takes TCP quietly when the job cannot run RoCE; an explicit --transport roce never runs over TCP:
-        it stops, naming the problem."""
+    def test_a_ulfm_job_runs_roce_over_the_uct_btl_and_a_non_ulfm_job_over_the_ucx_pml(self, mpi_args, ucx_pml):
+        """ULFM never keeps a job off RoCE: it runs ob1 over the UCT BTL (Open MPI's fault-tolerant PML over UCX's
+        transports), the UCX PML (which ULFM crashes) only when the job turns fault tolerance off."""
         from ttnn.distributed import ttrun as m
 
-        mpi_args = {True: ["--with-ft", "ulfm"], "mca": ["--mca", "mpi_ft_enable", "1"]}.get(ulfm, [])
-        a, b = self._rdma(m, nic, ucx)
+        a, b = self._rdma(m)
         with a, b:
-            assert self._warned(lambda: m.Transport.resolve("auto", None, mpi_args)) == (m.TcpTransport(), "")
+            for choice in ("auto", "roce"):
+                t, warned = self._warned(lambda: m.Transport.resolve(choice, None, mpi_args))
+                assert (t, warned) == (m.RoceTransport(ucx_pml=ucx_pml), ""), (choice, t, warned)
+                assert t.ulfm is not ucx_pml and t.pml == ("ucx" if ucx_pml else "ob1")
+
+    @pytest.mark.parametrize("ucx", [True, False], ids=["component", "no_component"])
+    def test_auto_warns_when_this_host_could_carry_roce_but_tt_run_cannot_use_it(self, ucx, expect_error):
+        """A fallback the user can act on (a wrapper problem on an RDMA host) is a WARNING; a host without RDMA or a
+        launcher without the component is plain INFO. An explicit roce stops either way."""
+        from ttnn.distributed import ttrun as m
+
+        a, b = self._rdma(m, ucx=ucx)
+        with a, b:
+            why = "tt-run-rank was not found, so ranks cannot run the RoCE host checks"
+            t, warned = self._warned(lambda: m.Transport.resolve("auto", None, [], preflight_problem=why))
+            assert t == m.TcpTransport()
+            assert ("RoCE is disabled for this job" in warned and why in warned) is ucx, warned
             with expect_error(m.TransportUnavailable, why):
-                m.Transport.resolve("roce", None, mpi_args)
+                m.Transport.resolve("roce", None, [], preflight_problem=why)
 
     @pytest.mark.parametrize(
         "choice,mca,outcome",
@@ -3712,12 +3732,12 @@ class TestRoceTransport:
         a, b = self._rdma(m)
         with a, b:
             t, warned = self._warned(lambda: m.Transport.resolve("auto", None, [], preflight_problem=problem))
-            assert t == m.TcpTransport() and warned == ""
+            assert t == m.TcpTransport() and "RoCE is disabled for this job" in warned and problem in warned, warned
             with expect_error(m.TransportUnavailable, "without PMIx"):
                 m.Transport.resolve("roce", None, [], preflight_problem=problem)
 
     @pytest.mark.parametrize("choice", ["auto", "roce"])
-    def test_roce_puts_the_ucx_pml_on_the_line_and_ucx_tls_in_each_rank(self, monkeypatch, choice):
+    def test_roce_puts_ob1_and_the_uct_btl_on_the_line_and_keeps_ulfm(self, monkeypatch, choice):
         from ttnn.distributed import ttrun as m
 
         a, b = self._rdma(m)
@@ -3725,9 +3745,27 @@ class TestRoceTransport:
             t = m.Transport.resolve(choice)
         assert t == m.RoceTransport()
         monkeypatch.setattr(transports, "active", t)
-        assert m.default_multihost_mpi_args("eth0", []) == ["--mca", "pml", "ucx"]  # no BTL, no TCP interface
+        line = m.default_multihost_mpi_args("eth0", [])
+        assert line == ["--mca", "pml", "ob1", "--mca", "btl", "self,sm,uct"], line  # no TCP interface
+        assert t.rank_env("/lib") == {}, "the wrapper names each host's own RDMA device as the UCT memory domain"
+        assert m.peer_failure_mca_args([], "tt-run-rank") == ["--mca", "mpi_ft_enable", "1"], "ULFM stays on"
+        assert m.default_multihost_mpi_args("eth0", ["--mca", "btl", "self,uct"]) == ["--mca", "pml", "ob1"]
+
+    @pytest.mark.parametrize("choice", ["auto", "roce"])
+    def test_roce_without_fault_tolerance_puts_the_ucx_pml_on_the_line_and_ucx_tls_in_each_rank(
+        self, monkeypatch, choice
+    ):
+        from ttnn.distributed import ttrun as m
+
+        off = ["--mca", "mpi_ft_enable", "0"]
+        a, b = self._rdma(m)
+        with a, b:
+            t = m.Transport.resolve(choice, None, off)
+        assert t == m.RoceTransport(ucx_pml=True) and t != m.RoceTransport()
+        monkeypatch.setattr(transports, "active", t)
+        assert m.default_multihost_mpi_args("eth0", off) == ["--mca", "pml", "ucx"]  # no BTL, no TCP interface
         assert t.rank_env("/lib") == {"UCX_TLS": "rc,sm,self"}
-        assert m.peer_failure_mca_args([], "tt-run-rank") == [], "ULFM crashes the UCX PML"
+        assert m.peer_failure_mca_args(off, "tt-run-rank") == [], "ULFM crashes the UCX PML"
 
     @pytest.mark.parametrize("choice,debug", [("auto", False), ("roce", False), ("auto", True), ("roce", True)])
     def test_both_phases_use_tcp_without_rank_preflight(
@@ -3837,21 +3875,26 @@ class TestRoceTransport:
         assert detect() is None
 
     @pytest.mark.parametrize("mca", [["--mca", "pml", "ucx"], ["--mca", "btl", "self,tcp"]], ids=["pml", "btl"])
-    def test_a_pml_or_btl_in_mpi_args_keeps_auto_off_roce(self, mca):
-        """The job chose its own MPI transport: auto neither picks RoCE nor reruns it over TCP."""
+    def test_a_pml_or_btl_in_mpi_args_keeps_auto_off_roce_with_a_warning(self, mca):
+        """The job chose its own MPI transport: auto neither picks RoCE nor reruns it over TCP, and says so."""
         from ttnn.distributed import ttrun as m
 
         a, b = self._rdma(m)
         with a, b:
-            assert m.Transport.resolve("auto", None, mca) == m.TcpTransport()
+            t, warned = self._warned(lambda: m.Transport.resolve("auto", None, mca))
+        assert t == m.TcpTransport()
+        assert "RoCE is disabled for this job" in warned and f"--mca {mca[1]} {mca[2]}" in warned, warned
 
     def test_without_a_port_here_auto_takes_tcp_and_roce_leaves_it_to_the_ranks(self):
         from ttnn.distributed import ttrun as m
 
-        for nic, ucx in ((None, True), ("mlx5_0:1 (Ethernet)", False)):  # no port here; a launcher without the UCX PML
+        for nic, ucx in ((None, True), ("mlx5_0:1 (Ethernet)", False)):  # no port here; a launcher without the UCT BTL
             a, b = self._rdma(m, nic=nic, ucx=ucx)
             with a, b:
-                assert m.Transport.resolve("auto") == m.TcpTransport()
+                assert self._warned(lambda: m.Transport.resolve("auto")) == (
+                    m.TcpTransport(),
+                    "",
+                ), "INFO, not a warning"
                 assert self._warned(lambda: m.Transport.resolve("roce")) == (m.RoceTransport(), "")
 
     _STOP_LINE = (

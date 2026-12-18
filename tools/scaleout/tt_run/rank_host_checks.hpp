@@ -44,6 +44,8 @@ private:
     std::vector<char> have_all_;
 };
 
-void raise_ucx_memlock_limit();
+// Before the program runs on a RoCE rank: raise the soft locked-memory limit to the hard one, and for ob1 over the
+// UCT BTL name this host's RDMA device as the memory domain (OMPI_MCA_btl_uct_memory_domains) unless one is set.
+void prepare_roce_rank_env();
 
 }  // namespace tt::scaleout

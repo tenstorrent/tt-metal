@@ -34,7 +34,8 @@ const char* report_label(RankReportCode code) {
         case RankReportCode::ROCE_NO_RDMA_PORT:
             return "ROCE_NO_RDMA_PORT: no ACTIVE RDMA port with its verbs device (/dev/infiniband)";
         case RankReportCode::ROCE_NO_UCX: return "ROCE_NO_UCX: UCX (libucp.so.0) cannot be loaded";
-        case RankReportCode::ROCE_NO_UCX_PML: return "ROCE_NO_UCX_PML: the Open MPI this rank loads has no UCX PML";
+        case RankReportCode::ROCE_NO_UCX_PML:
+            return "ROCE_NO_UCX_PML: the Open MPI this rank loads has no UCX PML or UCT BTL for RoCE";
         case RankReportCode::ROCE_MEMLOCK:
             return "ROCE_MEMLOCK: the locked-memory limit (ulimit -l) is too small for RDMA buffers; it needs "
                    "unlimited";
@@ -82,9 +83,15 @@ RankReport memlock_problem() {
             "; at least " + std::to_string(kMinMemlockBytes >> 20) + " MiB"};
 }
 
-// A RoCE rank: the UCX PML (the launch line's --mca pml, which mpirun hands every rank) with an RDMA transport in
-// UCX_TLS (tt-run --transport roce). A TCP job's inherited UCX_TLS means nothing.
+bool btl_has_uct();
+
+// A RoCE rank: the UCT BTL on the line (ob1 over UCT, tt-run --transport roce's default), or the UCX PML (the launch
+// line's --mca pml, which mpirun hands every rank) with an RDMA transport in UCX_TLS (--transport roce with fault
+// tolerance off). A TCP job's inherited UCX_TLS means nothing.
 bool on_roce() {
+    if (btl_has_uct()) {
+        return true;
+    }
     const char* pml = std::getenv("OMPI_MCA_pml");
     if (pml == nullptr || std::strcmp(pml, "ucx") != 0) {
         return false;
@@ -99,18 +106,38 @@ bool on_roce() {
     return rdma;
 }
 
-// Whether the Open MPI this rank will load has the UCX PML: built in (mca_pml_ucx_component in libmpi) or as a plugin
-// (openmpi/mca_pml_ucx.so next to it). The launcher's own Open MPI may differ (SC4's), so this is the check that
-// counts. A libmpi the wrapper cannot find on its library path is not reported: the program may find it by RUNPATH.
-RankReport ucx_pml_problem() {
+// The launch line's BTL list (--mca btl, which mpirun hands every rank as OMPI_MCA_btl) names the UCT BTL: tt-run
+// --transport roce's default, ob1 over UCT, which keeps ULFM.
+bool btl_has_uct() {
+    const char* btl = std::getenv("OMPI_MCA_btl");
+    const std::string list = std::string(",") + (btl != nullptr ? btl : "") + ",";
+    return list.find(",uct,") != std::string::npos;
+}
+
+// The RDMA device roce_problem() found usable on this host (empty before the check, or when none is): the UCT BTL's
+// memory domain, exported to the program by prepare_roce_rank_env().
+std::string g_roce_device;
+
+// Whether the Open MPI this rank will load has the RoCE component the line asks for: the UCT BTL (ob1 over UCT) or
+// the UCX PML, built in (mca_<kind>_<name>_component in libmpi) or as a plugin (openmpi/mca_<kind>_<name>.so next to
+// it). The launcher's own Open MPI may differ (SC4's), so this is the check that counts. A libmpi the wrapper cannot
+// find on its library path is not reported: the program may find it by RUNPATH.
+RankReport roce_component_problem() {
+    const bool uct = btl_has_uct();
+    const char* symbol = uct ? "mca_btl_uct_component" : "mca_pml_ucx_component";
+    const char* plugin_name = uct ? "/openmpi/mca_btl_uct.so" : "/openmpi/mca_pml_ucx.so";
     void* mpi = ::dlopen("libmpi.so.40", RTLD_LAZY | RTLD_LOCAL);
-    if (mpi == nullptr || ::dlsym(mpi, "mca_pml_ucx_component") != nullptr) {
+    if (mpi == nullptr || ::dlsym(mpi, symbol) != nullptr) {
         return {};
     }
     char dir[PATH_MAX] = {};
-    const bool plugin = ::dlinfo(mpi, RTLD_DI_ORIGIN, dir) == 0 &&
-                        ::access((std::string(dir) + "/openmpi/mca_pml_ucx.so").c_str(), R_OK) == 0;
-    return plugin ? RankReport{} : RankReport{RankReportCode::ROCE_NO_UCX_PML, "", std::string(dir) + "/libmpi.so.40"};
+    const bool plugin =
+        ::dlinfo(mpi, RTLD_DI_ORIGIN, dir) == 0 && ::access((std::string(dir) + plugin_name).c_str(), R_OK) == 0;
+    return plugin ? RankReport{}
+                  : RankReport{
+                        RankReportCode::ROCE_NO_UCX_PML,
+                        "",
+                        std::string(dir) + "/libmpi.so.40 has no " + (uct ? "btl/uct" : "pml/ucx")};
 }
 
 // Whether this host can carry RoCE: an ACTIVE RDMA port whose own verbs device is in /dev/infiniband (tt-run's
@@ -127,6 +154,7 @@ RankReport roce_problem() {
     ::globfree(&verbs);
     bool usable = false;
     std::string seen;
+    g_roce_device.clear();
     glob_t ports{};
     if (::glob("/sys/class/infiniband/*/ports/*/state", 0, nullptr, &ports) == 0) {
         for (size_t i = 0; i < ports.gl_pathc; ++i) {
@@ -137,6 +165,9 @@ RankReport roce_problem() {
                 state.substr(state.find("/ports/") + 7, state.rfind('/') - state.find("/ports/") - 7);
             const bool has_verbs = std::find(exposed.begin(), exposed.end(), nic) != exposed.end();
             const std::string now = first_line(state);
+            if (now.find("ACTIVE") != std::string::npos && has_verbs && !usable) {
+                g_roce_device = nic;
+            }
             usable = usable || (now.find("ACTIVE") != std::string::npos && has_verbs);
             seen += (seen.empty() ? "" : ", ") + nic + "/" + port + ": " + now.substr(now.find(' ') + 1) +
                     (has_verbs ? "" : " (no verbs device)");
@@ -150,7 +181,7 @@ RankReport roce_problem() {
         const char* why = ::dlerror();
         return {RankReportCode::ROCE_NO_UCX, "", why != nullptr ? why : "libucp.so.0"};
     }
-    if (RankReport r = ucx_pml_problem(); r.code != RankReportCode::NONE) {
+    if (RankReport r = roce_component_problem(); r.code != RankReportCode::NONE) {
         return r;
     }
     return memlock_problem();
@@ -332,12 +363,20 @@ bool RankHostChecks::passed(
     return false;
 }
 
-void raise_ucx_memlock_limit() {
-    // A rank on UCX (tt-run --transport roce sets UCX_TLS) registers its RDMA buffers in locked memory: a soft
-    // limit below the hard one (Slurm propagates the submitting shell's, often 8 MB) only makes that fail.
-    if (struct rlimit lim{}; std::getenv("UCX_TLS") != nullptr && ::getrlimit(RLIMIT_MEMLOCK, &lim) == 0) {
+void prepare_roce_rank_env() {
+    if (!on_roce()) {
+        return;
+    }
+    // A RoCE rank registers its RDMA buffers in locked memory: a soft limit below the hard one (Slurm propagates the
+    // submitting shell's, often 8 MB) only makes that fail.
+    if (struct rlimit lim{}; ::getrlimit(RLIMIT_MEMLOCK, &lim) == 0) {
         lim.rlim_cur = lim.rlim_max;
         ::setrlimit(RLIMIT_MEMLOCK, &lim);
+    }
+    // ob1 over UCT: the BTL's memory domain is this host's usable RDMA device (the launch line cannot name it, the
+    // devices differ between hosts), unless the line or the environment already chose one.
+    if (btl_has_uct() && !g_roce_device.empty() && std::getenv("OMPI_MCA_btl_uct_memory_domains") == nullptr) {
+        ::setenv("OMPI_MCA_btl_uct_memory_domains", g_roce_device.c_str(), 0);
     }
 }
 

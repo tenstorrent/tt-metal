@@ -8,14 +8,18 @@
 #   raw_mpi_ucx     one host, with the UCX PML: mpirun (pml ucx, UCX_TLS=sm,self), the UCX path without RDMA
 #   tt_metal_tcp    tt-run --transport tcp runs mpi_transport_distributed_context_tests (two ranks)
 #   raw_mpi_roce    mpirun (pml ucx, UCX_TLS=rc,self: only RDMA can carry it) runs mpi_transport_raw_tests
-#   tt_metal_roce   tt-run --transport roce runs mpi_transport_distributed_context_tests, and must stay on RoCE
+#   raw_mpi_roce_ulfm  mpirun (pml ob1, btl self,sm,uct on the RDMA devices, mpi_ft_enable 1): RDMA with ULFM
+#   tt_metal_roce   tt-run --transport roce (ob1 over the UCT BTL, ULFM on) runs
+#                   mpi_transport_distributed_context_tests, and must stay on RoCE
+#   tt_metal_roce_ucx  the same with --mpi-args "--mca mpi_ft_enable 0": the UCX PML, fault tolerance off
 # On one host, each transport it has is tested: roce only when it has an ACTIVE RDMA port and the Open MPI has the UCX
 # PML. Across hosts roce is required: a host without an RDMA port or one the check cannot reach fails the run, and so
 # does a rank whose own Open MPI has no UCX PML (the launcher's may differ and is not checked). --roce-optional reports
 # hosts without RoCE as not tested instead (a host the check cannot reach still fails).
 # The tests are gtest binaries: every rank checks every byte it receives (tests/tt_metal/multihost/mpi_transport).
 # Every case also checks the transport it ran on, from MPI's own report (pml_base_verbose: the PML each rank selected;
-# UCX_PROTO_INFO: the UCX transport of each send): ob1 for tcp, ucx with rc (rc_mlx5/rc_verbs) for roce.
+# UCX_PROTO_INFO: the UCX transport of each send; btl_base_verbose: the BTL of each send): ob1 over the tcp BTL for
+# tcp, ob1 over the uct BTL for roce, ucx with rc (rc_mlx5/rc_verbs) for roce without fault tolerance.
 #
 # Run it from the repository root:
 #   ./tests/scripts/multihost/run_mpi_transport_tests.sh [--hosts host1,host2[,...]] [--roce-optional] [--dry-run]
@@ -80,14 +84,17 @@ else
   TTRUN_MPI_ARGS="$ROOT --rankfile $RANKFILE --oversubscribe --tag-output"  # the rankfile sets the binding
 fi
 # each rank reports its PML and each UCX send its transport (what the cases check)
-REPORT="--mca pml_base_verbose 10 -x UCX_PROTO_INFO=y"
+REPORT="--mca pml_base_verbose 10 --mca btl_base_verbose 10 -x UCX_PROTO_INFO=y"
 TTRUN_MPI_ARGS="$TTRUN_MPI_ARGS $REPORT"
 RAW_ARGS=($ROOT --oversubscribe --host "$SLOTS" -np "$NP" --bind-to none --tag-output $REPORT)
 OB1="component ob1 selected" UCX="component ucx selected" RC="rc_(mlx5|verbs)/"
+UCT_SEND="Using uct btl for send" TCP_SEND="Using tcp btl for send" UCT_UP="init of component uct returned success"
 BINDING=tests/tt_metal/distributed/config/dual_bh_galaxy_rank_binding.yaml
 # tcp's interface: the site's (OMPI_MCA_btl_tcp_if_*) when it chose one, else everything but docker0 and lo
 TCP_IFACE=(); env | grep -q '^OMPI_MCA_btl_tcp_if_' || TCP_IFACE=(--mca btl_tcp_if_exclude docker0,lo)
 
+# The usable RDMA device of each host that has one (comma-separated, duplicates folded: the UCT BTL's memory domains).
+ROCE_DEVICES=""
 # The hosts that cannot carry RoCE (space-separated; empty when every host can): no ACTIVE RDMA port, or a hard
 # locked-memory limit below 64 MiB, noted as host(memlock=<KiB>), as the ranks' account sees it (tt-run-rank reports the
 # same as E101 / E104 and the job would otherwise hang in UCX's first registration). Exits non-zero, naming it, on a host
@@ -98,7 +105,7 @@ hosts_without_rdma() {
   local check='l=$(ulimit -Hl); { [ "$l" = unlimited ] || [ "$l" -ge 65536 ] 2>/dev/null; } || { echo "$l"; exit 4; }
   for s in /sys/class/infiniband/*/ports/*/state; do [ "$(cat "${s%/state}/link_layer" 2>/dev/null)" = Ethernet ] && grep -qw ACTIVE "$s" 2>/dev/null || continue
     d=${s#/sys/class/infiniband/}; d=${d%%/*}
-    for u in /dev/infiniband/uverbs*; do [ -e "$u" ] && [ "$(cat "/sys/class/infiniband_verbs/${u##*/}/ibdev" 2>/dev/null)" = "$d" ] && exit 0; done
+    for u in /dev/infiniband/uverbs*; do [ -e "$u" ] && [ "$(cat "/sys/class/infiniband_verbs/${u##*/}/ibdev" 2>/dev/null)" = "$d" ] && { echo "$d"; exit 0; }; done
   done; exit 3'
   local h rc out missing=""
   for h in ${HOST_LIST:-$(hostname)}; do
@@ -106,9 +113,10 @@ hosts_without_rdma() {
     elif [ "${MPI_TRANSPORT_REMOTE:-ssh}" = srun ]; then out=$(srun --overlap -N1 -n1 -w "$h" bash -c "$check" 2>/dev/null)
     else out=$(ssh "${opts[@]}" "${MPI_TRANSPORT_REMOTE_USER:+$MPI_TRANSPORT_REMOTE_USER@}$h" "$check"); fi
     rc=$?
-    case $rc in 0) ;; 3) missing="$missing $h" ;; 4) missing="$missing $h(memlock=${out}KiB)" ;;
+    case $rc in 0) ROCE_DEVICES="${ROCE_DEVICES:+$ROCE_DEVICES,}$out" ;; 3) missing="$missing $h" ;; 4) missing="$missing $h(memlock=${out}KiB)" ;;
       *) echo "cannot reach $h to check for RDMA (exit $rc)"; return 1 ;; esac
   done
+  ROCE_DEVICES=$(tr ',' '\n' <<<"$ROCE_DEVICES" | awk '!seen[$0]++' | paste -sd, -)
   echo "${missing# }"
 }
 
@@ -162,6 +170,16 @@ raw_mpi_roce() {
     -x UCX_TLS=rc,self -x UCX_PROTO_ENABLE=y "${net_devices[@]}" -x LD_LIBRARY_PATH "${RAW_ARGS[@]}" "$TESTS/mpi_transport_raw_tests"
 }
 
+# ob1 over the UCT BTL with ULFM on (tt-run --transport roce's default line): the ranks' sends go through uct, on
+# the RDMA devices the probe found (one host: the two ranks share memory, so uct only has to come up).
+raw_mpi_roce_ulfm() {
+  local cross="$UCT_SEND"; [ "$NUM_HOSTS" -gt 0 ] || cross="$UCT_UP"
+  run_case raw_mpi_roce_ulfm --require "$OB1" --require "$cross" --require '\[  PASSED  \]' --reject "$TCP_SEND" \
+    env LD_LIBRARY_PATH="$ROCE_LD" "$ROCE_MPIRUN" --mca pml ob1 --mca btl self,sm,uct \
+    --mca btl_uct_memory_domains "${ROCE_DEVICES:-all}" --mca mpi_ft_enable 1 -x LD_LIBRARY_PATH "${RAW_ARGS[@]}" \
+    "$TESTS/mpi_transport_raw_tests"
+}
+
 echo "=== hosts: ${HOSTS:-$(hostname) (this host alone)}  mpirun: $MPIRUN  tt-run: ${TTRUN[*]}"
 
 # Each CI container runs one transport. A missing device or library fails the selected test.
@@ -210,11 +228,21 @@ elif [ -n "$WHY_NOT" ]; then
   fail "roce: $WHY_NOT"
 else
   raw_mpi_roce
+  raw_mpi_roce_ulfm
 
-  # across hosts its sends go over rc; on one host its two ranks share memory (UCX_TLS=rc,sm,self), so only the PML counts
-  [ "$NUM_HOSTS" -eq 0 ] && CROSS="$UCX" || CROSS="$RC"
-  run_case tt_metal_roce --require "$UCX" --require "$CROSS" --reject "$OB1" --reject "runs over TCP instead" "${TTRUN[@]}" \
+  # tt-run's default RoCE: ob1 over the UCT BTL with ULFM on. Across hosts its sends go through uct; on one host its
+  # two ranks share memory, so uct only has to come up.
+  [ "$NUM_HOSTS" -eq 0 ] && CROSS="$UCT_UP" || CROSS="$UCT_SEND"
+  run_case tt_metal_roce --require "$OB1" --require "$CROSS" --require "mpi_ft_enable" --reject "$TCP_SEND" \
+    --reject "runs over TCP instead" "${TTRUN[@]}" \
     --transport roce --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS" "$TESTS/mpi_transport_distributed_context_tests"
+
+  # fault tolerance off: the UCX PML. Across hosts its sends go over rc; on one host its two ranks share memory
+  # (UCX_TLS=rc,sm,self), so only the PML counts.
+  [ "$NUM_HOSTS" -eq 0 ] && CROSS="$UCX" || CROSS="$RC"
+  run_case tt_metal_roce_ucx --require "$UCX" --require "$CROSS" --reject "$OB1" --reject "runs over TCP instead" "${TTRUN[@]}" \
+    --transport roce --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS --mca mpi_ft_enable 0" \
+    "$TESTS/mpi_transport_distributed_context_tests"
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then echo "=== dry run: nothing was run"

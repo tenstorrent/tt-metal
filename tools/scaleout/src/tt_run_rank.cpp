@@ -855,7 +855,7 @@ int main(int argc, char** argv) {
                 ::_exit(1);  // The parent failed its preflight or closed the gate.
             }
         }
-        raise_ucx_memlock_limit();
+        prepare_roce_rank_env();
         ::execvp(argv[first], argv + first);
         const int err = errno;
         if (exec_pipe[1] >= 0) {

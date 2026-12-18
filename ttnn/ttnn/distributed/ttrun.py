@@ -2342,11 +2342,12 @@ def normalize_rankfile_mpi_args(
 
 
 def peer_failure_mca_args(mpi_args: Optional[List[str]], rank_wrapper: Optional[str]) -> List[str]:
-    """Enable ULFM for wrapped ob1 ranks so a survivor can use MPI after a peer dies."""
+    """Enable ULFM for wrapped ob1 ranks so a survivor can use MPI after a peer dies: over TCP and over RoCE (ob1 over
+    the UCT BTL) alike; only RoCE through the UCX PML, which ULFM crashes, goes without."""
     args = mpi_args or []
     if (
         rank_wrapper is None
-        or not transports.active.ulfm  # ULFM crashes the UCX PML (a segfault in MPI_Init)
+        or not transports.active.ulfm  # the UCX PML: ULFM segfaults in MPI_Init
         or any(
             a in ("--mca", "-mca") and i + 2 < len(args) and args[i + 1] == "pml" and args[i + 2] != "ob1"
             for i, a in enumerate(args)

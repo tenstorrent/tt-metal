@@ -61,13 +61,16 @@ class Transport:
     ) -> "Transport":
         """--transport auto|roce|tcp.
 
-        auto: RoCE when this host and the job can run it, else TCP, and the log says why (INFO); a host that fails its
+        auto: RoCE whenever this host and the job can run it, else TCP. Falling back is logged at WARNING when RoCE
+        was within reach (this host has an RDMA port but a pml/btl in --mpi-args, a missing or PMIx-less tt-run-rank or
+        --debug-gdbserver disables it) and at INFO when this host simply has no RDMA port or UCX. A host that fails its
         rank check later makes the whole job run again over TCP (run_flow). A pml or btl in --mpi-args is left alone.
 
         roce and tcp are strict: the job runs on that transport or not at all (TransportUnavailable), and a pml in
         --mpi-args that contradicts the choice is an error, so a line that asks for RoCE never runs over TCP."""
         user = list(mpi_args or [])
         pml = mca_param_value(user, "pml")
+        ucx_pml = RoceTransport.ulfm_disabled(user)  # fault tolerance off: the UCX PML; on (the default): ob1 + UCT
         if choice == "tcp":
             if pml not in (None, TcpTransport.pml):
                 raise TransportUnavailable(f"--transport tcp contradicts --mpi-args' pml {pml}: drop one of the two")
@@ -80,28 +83,39 @@ class Transport:
                     f"--transport roce sets the PML itself: drop {' and '.join(overrides)} from --mpi-args, or use "
                     "--transport auto, which leaves them to --mpi-args"
                 )
-            roce = RoceTransport(roce_home, explicit=True)
-            problems = [preflight_problem] if preflight_problem else roce.problems(user, this_host=False)
+            roce = RoceTransport(roce_home, explicit=True, ucx_pml=ucx_pml)
+            problems = [preflight_problem] if preflight_problem else roce.problems(this_host=False)
             if problems:
                 raise TransportUnavailable(
                     f"--transport roce cannot run this job: {'; '.join(problems)}. Resolve that, or pass --transport "
                     "tcp (or auto, which takes TCP by itself)"
                 )
-            logger.info(f"{TT_RUN_PREFIX} MPI transport: roce (--transport roce; {roce_home or 'installed Open MPI'})")
+            logger.info(f"{TT_RUN_PREFIX} MPI transport: roce ({roce.describe()}; {roce_home or 'installed Open MPI'})")
             return roce
-        if prrte.has_mca_param(user, "pml") or prrte.has_mca_param(user, "btl"):
+        overrides = [k for k in ("pml", "btl") if prrte.has_mca_param(user, k)]
+        if overrides:
             # The job picks its own PML or BTL (--mpi-args wins): tt-run neither switches to RoCE nor reruns it.
-            logger.info(
-                f"{TT_RUN_PREFIX} MPI transport: as --mpi-args sets it (its pml/btl); --transport auto not applied"
+            names = " and ".join(f"--mca {k} {mca_param_value(user, k)}" for k in overrides)
+            logger.warning(
+                f"{TT_RUN_PREFIX} WARNING: RoCE is disabled for this job: --mpi-args sets {names}, so tt-run adds no "
+                "transport of its own and the job runs as written (no fallback either). Drop it from --mpi-args to let "
+                "--transport auto choose RoCE, or pass --transport roce."
             )
             return TcpTransport()
-        roce = RoceTransport(roce_home)
-        problems = [preflight_problem] if preflight_problem else roce.problems(user, this_host=True)
+        roce = RoceTransport(roce_home, ucx_pml=ucx_pml)
+        problems = [preflight_problem] if preflight_problem else roce.problems(this_host=True)
         if problems:
-            logger.info(f"{TT_RUN_PREFIX} MPI transport: tcp (RoCE not available: {'; '.join(problems)})")
+            if roce.detect_nic() is None or not roce.has_component(roce.launcher_path()):
+                logger.info(f"{TT_RUN_PREFIX} MPI transport: tcp (RoCE not available: {'; '.join(problems)})")
+            else:  # this host could carry RoCE: something on the tt-run side disables it, which deserves attention
+                logger.warning(
+                    f"{TT_RUN_PREFIX} WARNING: RoCE is disabled for this job and it runs over TCP: "
+                    f"{'; '.join(problems)}. Resolve that to run over RoCE."
+                )
             return TcpTransport()
         logger.info(
-            f"{TT_RUN_PREFIX} MPI transport: roce (port {roce.detect_nic() or 'checked on each host'}, {roce_home or 'installed Open MPI'})"
+            f"{TT_RUN_PREFIX} MPI transport: roce ({roce.describe()}; port {roce.detect_nic() or 'checked on each host'}, "
+            f"{roce_home or 'installed Open MPI'})"
         )
         return roce
 
@@ -175,16 +189,40 @@ class TcpTransport(Transport):
 
 @dataclass(frozen=True)
 class RoceTransport(Transport):
-    """The UCX PML over RC verbs, from the installed Open MPI when it was built with UCX
-    (dockerfile/scripts/install-openmpi.sh), or from a separate install (home: --roce-home / TT_RUN_ROCE_HOME, holding
-    ompi-ucx/ and ucx/). The line carries only the PML: UCX picks its transports from UCX_TLS, set per rank. ULFM
-    crashes the UCX PML (a segfault in MPI_Init), so it never gets mpi_ft_enable."""
+    """RDMA between the hosts, one of two ways, from the installed Open MPI when it was built with UCX
+    (dockerfile/scripts/install-openmpi.sh) or from a separate install (home: --roce-home / TT_RUN_ROCE_HOME, holding
+    ompi-ucx/ and ucx/):
+
+    - ob1 over the UCT BTL (the default): Open MPI's fault-tolerant PML with UCX's transport layer under it, so ULFM,
+      which tt-run turns on for wrapped ranks (peer_failure_mca_args), keeps working over RoCE. The line carries the PML
+      and the BTL list; each rank's tt-run-rank names its own RDMA device as the BTL's memory domain
+      (OMPI_MCA_btl_uct_memory_domains) unless the line already does, since the devices differ between hosts.
+    - the UCX PML (ucx_pml): when the job turns fault tolerance off (mpi_ft_enable 0, --with-ft no). ULFM crashes the
+      UCX PML (a segfault in MPI_Init; Open MPI disables pml/ucx under --with-ft ulfm), so this one never gets
+      mpi_ft_enable. UCX picks its transports from UCX_TLS, set per rank."""
 
     home: Optional[Path] = None
     explicit: bool = False  # --transport roce: no fallback to TCP, at selection or at the ranks' host checks
-    pml = "ucx"
-    ulfm = False
+    ucx_pml: bool = False  # the UCX PML without fault tolerance, instead of ob1 over the UCT BTL with it
     UCX_TLS = "rc,sm,self"  # RC verbs between hosts, shared memory within one
+    UCT_BTLS = "self,sm,uct"  # shared memory within a host, UCT (RDMA) between hosts
+
+    @property
+    def pml(self) -> str:  # type: ignore[override]
+        return "ucx" if self.ucx_pml else "ob1"
+
+    @property
+    def ulfm(self) -> bool:  # type: ignore[override]
+        return not self.ucx_pml
+
+    def describe(self) -> str:
+        return "UCX PML, fault tolerance off as asked" if self.ucx_pml else "ob1 over the UCT BTL, ULFM on"
+
+    def mpi_args(self, tcp_interface: Optional[str], user: List[str]) -> List[str]:
+        args = super().mpi_args(tcp_interface, user)
+        if not self.ucx_pml and not prrte.has_mca_param(user, "btl"):
+            args += ["--mca", "btl", self.UCT_BTLS]
+        return args
 
     @staticmethod
     def preflight_problem(wrapper: Optional[str], debug_gdbserver: bool) -> Optional[str]:
@@ -227,10 +265,10 @@ class RoceTransport(Transport):
         return ["--transport", "roce", *(["--roce-home", str(self.home)] if self.home else [])]
 
     def __eq__(self, other: object) -> bool:  # the same transport whether chosen by auto or asked for
-        return isinstance(other, RoceTransport) and other.home == self.home
+        return isinstance(other, RoceTransport) and (other.home, other.ucx_pml) == (self.home, self.ucx_pml)
 
     def __hash__(self) -> int:
-        return hash((RoceTransport, self.home))
+        return hash((RoceTransport, self.home, self.ucx_pml))
 
     def launcher(self) -> Optional[str]:
         return str(self.home / "ompi-ucx" / "bin" / "mpirun") if self.home else None
@@ -241,7 +279,7 @@ class RoceTransport(Transport):
         return f"{self.home}/ucx/lib:{self.home}/ompi-ucx/lib:{ld_library_path}" if self.home else ld_library_path
 
     def rank_env(self, ld_library_path: str) -> Dict[str, str]:
-        env = {"UCX_TLS": self.UCX_TLS}
+        env = {"UCX_TLS": self.UCX_TLS} if self.ucx_pml else {}
         if self.home:
             env["LD_LIBRARY_PATH"] = self.library_path(ld_library_path)
         return env
@@ -271,16 +309,23 @@ class RoceTransport(Transport):
             pass
         return None
 
-    def has_ucx_pml(self, launcher: str) -> bool:
-        """Whether this launcher's Open MPI was built with the UCX PML (its ompi_info lists pml/ucx), with the
-        libraries the launcher will run with."""
+    def launcher_path(self) -> str:
+        return self.launcher() or prrte.default_mpi_launcher()
+
+    def component(self) -> str:
+        """The Open MPI component this flavour needs: pml/ucx, or btl/uct."""
+        return "UCX PML" if self.ucx_pml else "UCT BTL"
+
+    def has_component(self, launcher: str) -> bool:
+        """Whether this launcher's Open MPI was built with the component this flavour needs (its ompi_info lists
+        pml/ucx or btl/uct; both come with --with-ucx), with the libraries the launcher will run with."""
         ompi_info = Path(shutil.which(launcher) or launcher).resolve().parent / "ompi_info"
         env = {**os.environ, "LD_LIBRARY_PATH": self.library_path(os.environ.get("LD_LIBRARY_PATH", ""))}
         try:
             out = subprocess.run([str(ompi_info), "--parsable"], capture_output=True, text=True, timeout=30, env=env)
         except (OSError, subprocess.SubprocessError):
             return False
-        return "mca:pml:ucx:" in out.stdout
+        return ("mca:pml:ucx:" if self.ucx_pml else "mca:btl:uct:") in out.stdout
 
     @staticmethod
     def ulfm_requested(mpi_args: List[str]) -> bool:
@@ -294,19 +339,32 @@ class RoceTransport(Transport):
                 value = mpi_args[i + 2]
         return value is not None and value.strip().lower() not in ("0", "false", "no", "off")
 
-    def problems(self, mpi_args: Optional[List[str]] = None, this_host: bool = True) -> List[str]:
-        """Why the job cannot run it (none when it can). this_host: also this host's RDMA port and the launcher's UCX
-        PML; an explicit --transport roce leaves both to every rank's own check (the ranks' Open MPI is what counts:
-        on SC4 the launcher runs its own)."""
+    @staticmethod
+    def ulfm_disabled(mpi_args: List[str]) -> bool:
+        """Whether the job turns fault tolerance off: mpi_ft_enable 0/false/no/off on the line (which wins) or in the
+        environment, or --with-ft no/none/off. Unsaid means on: tt-run enables ULFM for wrapped ob1 ranks."""
+        off = ("0", "false", "no", "off", "none")
+        value = os.environ.get("OMPI_MCA_mpi_ft_enable")
+        for i, a in enumerate(mpi_args):
+            if a in ("--mca", "-mca") and i + 2 < len(mpi_args) and mpi_args[i + 1] == "mpi_ft_enable":
+                value = mpi_args[i + 2]
+            elif a == "--with-ft" and i + 1 < len(mpi_args):
+                value = "0" if mpi_args[i + 1].strip().lower() in off else "1"
+            elif a.startswith("--with-ft="):
+                value = "0" if a.partition("=")[2].strip().lower() in off else "1"
+        return value is not None and value.strip().lower() in off
+
+    def problems(self, this_host: bool = True) -> List[str]:
+        """Why the job cannot run it (none when it can). this_host: this host's RDMA port and the launcher's UCX
+        component; an explicit --transport roce leaves both to every rank's own check (the ranks' Open MPI is what
+        counts: on SC4 the launcher runs its own)."""
         problems = []
         if this_host and self.detect_nic() is None:
             problems.append("no ACTIVE RDMA port with a verbs device (/dev/infiniband) on this host")
-        if self.ulfm_requested(mpi_args or []):
-            problems.append("ULFM (--with-ft or mpi_ft_enable) does not run over the UCX PML")
         if this_host and not problems:  # explicit roce: the ranks check their own Open MPI (E103)
-            launcher = self.launcher() or prrte.default_mpi_launcher()
-            if not self.has_ucx_pml(launcher):
-                problems.append(f"{launcher} has no UCX PML (install-openmpi.sh builds one; or --roce-home)")
+            launcher = self.launcher_path()
+            if not self.has_component(launcher):
+                problems.append(f"{launcher} has no {self.component()} (install-openmpi.sh builds one; or --roce-home)")
         return problems
 
 
