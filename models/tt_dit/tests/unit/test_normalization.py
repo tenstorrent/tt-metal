@@ -1166,9 +1166,16 @@ def test_distributed_group_norm_image_padding(*, mesh_device: ttnn.MeshDevice, h
     # its own ratio.
     added = []
     # (real H, real W, padded H, padded W), the padded sizes rounded up to the split.
-    big_sizes = (
-        [(100, 64, 136, 64), (150, 64, 152, 64)] if not two_axes else [(100, 96, 136, 128), (150, 126, 152, 126)]
-    )
+    # On 4x8 the H split is 8 ways, so the 2x4 sizes leave 17 and 19 tile rows per
+    # device. A group column on a Blackhole Galaxy can have more cores than that
+    # (gn_choose_grid), so each size would pick its own grid; there the sizes are
+    # taller, 34 and 38 tile rows per device.
+    if not two_axes:
+        big_sizes = [(100, 64, 136, 64), (150, 64, 152, 64)]
+    elif h_parts < 8:
+        big_sizes = [(100, 96, 136, 128), (150, 126, 152, 126)]
+    else:
+        big_sizes = [(180, 96, 272, 128), (300, 126, 304, 126)]
     for h, w, padded_h, padded_w in big_sizes:
         padded_h, padded_w = -(-padded_h // h_parts) * h_parts, -(-padded_w // w_parts) * w_parts
         ratio = (padded_h * padded_w) / (h * w)
