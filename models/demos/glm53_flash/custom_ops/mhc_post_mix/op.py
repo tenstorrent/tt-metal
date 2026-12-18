@@ -279,6 +279,8 @@ class MhcPostMix:
         self.version = version
         self.split = split
         self.prefetch = prefetch
+        # Keep the last address-free program for each of h_mix and the post-block.
+        self._templates = {}
 
     # ------------------------------------------------------------------ reference
     @staticmethod
@@ -462,11 +464,39 @@ class MhcPostMix:
         grid = x.device().compute_with_storage_grid_size()
         # the extras split serves the streams mode only (a collapsed / h-mode position has one output tile)
         use_extras = self.split == "extras" and not collapse and not hmode
+        pf = self.prefetch == "mcast"
+        reader_ct = [self.CB_X, self.CB_Y, self.CB_RAW, self.CB_COEF, n, Ct, int(expand), int(hmode)]
+        if pf:
+            reader_ct += [SEM_READY, SEM_VALID]
+        for t in (x, y, post, comb):
+            reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        writer_ct = [self.CB_OUT, n, Ct, int(collapse)] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+        compute_ct = [
+            self.CB_X,
+            self.CB_Y,
+            self.CB_RAW,
+            self.CB_COEF,
+            self.CB_OUT,
+            n,
+            Ct,
+            int(collapse),
+            f32_bits(1.0 / n),
+            int(expand),
+            int(hmode),
+        ]
+
+        # The prefetch reader has additional per-core NoC arguments and semaphores.
+        # Only the ordinary reader and writer share the compute kernel's work suffix.
+        if not pf:
+            key = (R, grid.x, grid.y, self.split, self.fidelity, y.dtype, reader_ct, writer_ct, compute_ct)
+            cached = self._templates.get(hmode)
+            if cached is not None and cached[0] == key:
+                return self._launch_template(cached[1], x, y, post, comb, out)
+
         work, _crit = plan_positions(R * Ct, grid, n, self.split, allow_extras=use_extras)
         cores = core_range_set([w[0] for w in work], grid)
         defines = [("MHC_MAX_EXTRA", str(POST_MAX_EXTRA))] if use_extras else []
         # the prefetch reader: one coefficient set multicast from the leader, so one token-tile only
-        pf = self.prefetch == "mcast"
         if pf and R != 1:
             raise ValueError(
                 f"mhc_post_mix: prefetch='mcast' serves one token-tile (T = {TILE}, the decode shape); got T = {T} "
@@ -489,44 +519,16 @@ class MhcPostMix:
             cb(self.CB_OUT, 2 * out_tiles),
         ]
 
-        reader_ct = [self.CB_X, self.CB_Y, self.CB_RAW, self.CB_COEF, n, Ct, int(expand), int(hmode)]
-        if pf:
-            reader_ct += [SEM_READY, SEM_VALID]
-        for t in (x, y, post, comb):
-            reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
-        writer_ct = [self.CB_OUT, n, Ct, int(collapse)] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-        compute_ct = [
-            self.CB_X,
-            self.CB_Y,
-            self.CB_RAW,
-            self.CB_COEF,
-            self.CB_OUT,
-            n,
-            Ct,
-            int(collapse),
-            f32_bits(1.0 / n),
-            int(expand),
-            int(hmode),
-        ]
-
-        reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        reader_rt, writer_rt, compute_rt = [], [], []
+        inputs = [t.buffer_address() for t in (x, y, post, comb)] if pf else []
+        output = [out.buffer_address()] if pf else []
         for core, start, count, extras in work:
             tail = extra_args(extras, POST_MAX_EXTRA) if use_extras else []
             pf_tail = prefetch_args((core.x, core.y) == (0, 0), *pf_plan) if pf else []
-            reader_rt[core.x][core.y] = (
-                [
-                    x.buffer_address(),
-                    y.buffer_address(),
-                    post.buffer_address(),
-                    comb.buffer_address(),
-                    start,
-                    count,
-                ]
-                + tail
-                + pf_tail
-            )
-            writer_rt[core.x][core.y] = [out.buffer_address(), start, count] + tail
-            compute_rt[core.x][core.y] = [start, count] + tail
+            span = [start, count] + tail
+            reader_rt.append((core, inputs + span + pf_tail if pf else []))
+            writer_rt.append((core, output + span if pf else []))
+            compute_rt.append((core, span))
 
         # fp32 operands unpack straight into the fp32 dest (SrcA holds 19 bits); dst_full_sync_en: the whole
         # 8-slot fp32 dest per acquire, kept resident across the per-stream packs
@@ -574,4 +576,18 @@ class MhcPostMix:
             [ttnn.SemaphoreDescriptor(s, ttnn.CoreType.WORKER, cores, 0) for s in (SEM_READY, SEM_VALID)] if pf else []
         )
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+        if pf:
+            return ttnn.generic_op([x, y, post, comb, out], program)
+        self._templates[hmode] = (key, program)
+        return self._launch_template(program, x, y, post, comb, out)
+
+    @staticmethod
+    def _launch_template(template, x, y, post, comb, out):
+        # Accessing template.kernels gives references. Copy before binding this call's buffers.
+        program = ttnn.ProgramDescriptor(kernels=template.kernels, cbs=template.cbs)
+        reader, writer, compute = program.kernels
+        reader.extend_runtime_args_uniform([t.buffer_address() for t in (x, y, post, comb)])
+        reader.append_runtime_args_from(compute)
+        writer.extend_runtime_args_uniform([out.buffer_address()])
+        writer.append_runtime_args_from(compute)
         return ttnn.generic_op([x, y, post, comb, out], program)

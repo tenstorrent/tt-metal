@@ -432,6 +432,15 @@
         [ "$status" -eq 0 ] || exit "$status"
         grep -qE "[0-9]+ passed" /tmp/k3_moe_perf.out || { echo "::error::k3_moe_perf: no test passed (skipped?): $*"; exit 1; }
       }
+      # DeepSeek V4.1 Flash mHC shares this allocation. All five checks must run, including the real checkpoint.
+      gated timeout -k 30s 5m env DSV41_GATE_MHC=1 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 HF_HUB_OFFLINE=1 \
+        python3 -m pytest -vvv --tb=short \
+        "$T/pcc/test_mhc.py::test_hc_pre[C256-s1.0-T32]" \
+        "$T/pcc/test_mhc.py::test_v41_pre_handoff" \
+        "$T/pcc/test_mhc.py::test_v41_checkpoint_handoff" \
+        "$T/v4/test_mhc_measure.py::test_mhc_is_deterministic" \
+        "$T/v4/test_mhc_measure.py::test_mhc_performance"
+      grep -qE "(^|[^0-9])5 passed" /tmp/k3_moe_perf.out || { echo "::error::dsv41_mhc: expected all five checks to pass"; exit 1; }
       gated python3 -m pytest $T/perf/test_moe_block_host_perf.py -k "kimi_k3-8x4-5120" -vvv --tb=short
       gated python3 -m pytest $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3-8x4-5120 and not weka and not real" -vvv --tb=short
       $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 $T/perf/test_moe_block_host_perf.py $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3_1-xy4-2560 or (kimi_k3-xy4-5120-packed and not 1800) or (kimi_k3-xy4-10240-packed and not 1600)" || exit $?
@@ -440,11 +449,11 @@
     # mpirun exits 0 when it loses its remote daemon (a test killed on the device host): pass only on the marker.
     grep -q K3_MOE_PERF_OK /tmp/k3_moe_job.out || { echo "::error::k3_moe_perf: mpirun ended without the success marker (killed or lost daemon)"; exit 1; }
   test_type: k3_moe_perf
-  test_tags: [kimi_k3, kimi_k3_1, moe, k3_mla_perf]
+  test_tags: [kimi_k3, kimi_k3_1, moe, k3_mla_perf, dsv41_mhc]
   test_group: module
   skus:
     bh_sc1_high_power:
-      # The job takes ~15 min (three pytest runs, eight tests, plus fabric bring-up); 25 leaves 1.5x.
+      # K3 takes ~15 min including fabric bring-up. The mHC invocation is bounded at 5 min.
       timeout: 25
       tier: 2
       release_ready: false
