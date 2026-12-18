@@ -58,6 +58,7 @@ FORCE_INLINE void ar_send_rows(
     uint32_t sx,
     uint32_t sy,
     size_t arg_idx) {
+    arg_idx += 2;  // per-core args: [dst_mesh, dst_chip (unused: 1D, one hop)], then the fabric connection args
     auto conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(arg_idx);
     conn.open();
     auto rid = PacketHeaderPool::allocate_header_n(1);
