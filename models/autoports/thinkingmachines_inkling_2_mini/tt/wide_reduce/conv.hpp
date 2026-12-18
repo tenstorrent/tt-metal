@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#ifdef INK_PACK_PROMPTS
+#include "../wide/segments.hpp"
+#endif
 #ifdef COMPILE_FOR_TRISC
 #include "../kernels/residual.hpp"
 #endif
@@ -38,6 +41,11 @@ inline void convolve(uint32_t block) {
     const uint32_t start = a->control[14], valid = a->control[15];
     auto* y = reinterpret_cast<Result*>(result.get_write_ptr() << 4);
     const auto* raw = reinterpret_cast<const float*>(src);
+#ifdef INK_PACK_PROMPTS
+    const unsigned base_pos = segments::base(a->control[12], block * 32);
+#else
+    constexpr unsigned base_pos = 0;
+#endif
     const auto* base = reinterpret_cast<const float*>(residual);
     for (uint32_t j = 0; j < 32; j += 16) {
         auto p1 = read(a->prior[0] + j);
@@ -49,7 +57,7 @@ inline void convolve(uint32_t block) {
                 save(y->sum[i] + j, splat(0));
                 continue;
             }
-            const uint32_t pos = start + token;
+            const uint32_t pos = start + token - base_pos;
             auto v = read(raw + (i / 16) * 512 + (i % 16) * 16 + j * 16);
             auto c = mul(v, read(a->taps[0] + j));
             if (pos >= 1) {
@@ -103,6 +111,7 @@ inline void write_rows(const Out& out, uint32_t worker, uint32_t blocks) {
         noc.async_read(pages, meta, 64, {.page_id = 0, .offset_bytes = (table_size - 16) * 4}, {.offset_bytes = 1088});
         noc.async_read_barrier();
     } else {
+        window->control[12] = 0;
         window->control[14] = get_arg_val<uint32_t>(7);
         window->control[15] = get_arg_val<uint32_t>(8);
     }
@@ -153,7 +162,13 @@ inline void write_rows(const Out& out, uint32_t worker, uint32_t blocks) {
         for (uint32_t i = 0; i < 32; ++i) {
             const uint32_t token = block * 32 + i;
             const uint32_t pos = start + token;
-            if (token < valid && (token + 3 >= valid || pos % 128 >= 125)) {
+            uint32_t limit = valid;
+#ifdef INK_PACK_PROMPTS
+            if (window->control[12]) {
+                limit = segments::page_end(window->control + 8, token);
+            }
+#endif
+            if (token < limit && (token + 3 >= limit || pos % 128 >= 125)) {
                 noc.async_write(
                     result, history, 128, {.offset_bytes = i * 128}, {.page_id = slot(pos), .offset_bytes = stripe});
             }

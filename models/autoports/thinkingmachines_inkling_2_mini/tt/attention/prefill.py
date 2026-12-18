@@ -50,6 +50,7 @@ def run(
     twin_pv=False,
     wide_four=False,
     wide_block_k=False,
+    packed=False,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -172,6 +173,7 @@ def run(
             twin_pv,
             wide_four,
             wide_block_k,
+            packed=packed,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]

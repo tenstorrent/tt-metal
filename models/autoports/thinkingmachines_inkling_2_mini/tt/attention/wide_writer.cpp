@@ -22,6 +22,9 @@ void kernel_main() {
 #ifdef INKLING_DYNAMIC
     p.start = state->start;
     p.length = state->length;
+#ifdef INK_PACK_PROMPTS
+    p.starts = state->starts;
+#endif
     if (!p.length) {
         meta.pop_front(metadata_pages);
         return;
@@ -37,7 +40,16 @@ void kernel_main() {
         for (unsigned i = t.first; i < t.last; ++i) {
             unsigned pos = p.start + t.row(i);
             unsigned page = state->pages[pos / 128];
-            if (t.row(i) + 3 >= p.length || pos % 128 >= 125) {
+            unsigned limit = p.length;
+#ifdef INK_PACK_PROMPTS
+            if (p.starts) {
+                limit = ink::segments::page_end(state->pad, t.row(i));
+                if (t.row(i) >= limit) {
+                    continue;
+                }
+            }
+#endif
+            if (t.row(i) + 3 >= limit || pos % 128 >= 125) {
                 noc_async_write(
                     reinterpret_cast<uint32_t>(&y->raw[i][0]),
                     raw.get_noc_addr(state_row(page, t.head, pos)),

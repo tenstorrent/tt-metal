@@ -431,6 +431,9 @@ void kernel_main() {
     control.wait_front(1);
     p.start = read_tile_value(25, 0, 0);
     p.length = read_tile_value(25, 0, 1);
+#ifdef INK_PACK_PROMPTS
+    p.starts = read_tile_value(25, 0, 2);
+#endif
     control.pop_front(1);
     if (!p.length) {
         return;

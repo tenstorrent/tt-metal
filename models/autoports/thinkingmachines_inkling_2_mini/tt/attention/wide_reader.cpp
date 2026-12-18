@@ -42,6 +42,14 @@ void kernel_main() {
     }
     state->start = p.start;
     state->length = p.length;
+#ifdef INK_PACK_PROMPTS
+    p.starts = words[lane + 4];
+    state->starts = p.starts;
+    for (unsigned i = 0; i < 4; ++i) {
+        state->pad[i] = words[lane + i];
+    }
+    words[2] = p.starts;
+#endif
     words[0] = p.start;
     words[1] = p.length;
     control.push_back(1);
@@ -94,6 +102,18 @@ void kernel_main() {
                 noc_async_read(
                     x.get_noc_addr(tile, tile_offset(row, 0) * 4), reinterpret_cast<uint32_t>(&src->dynamic[i][0]), 64);
             }
+#ifdef INK_PACK_PROMPTS
+            if (p.starts) {
+                // A new request has no lagged values before its first
+                // tile. The staging worker need not be the head owner.
+                for (unsigned lag = i + 1; lag <= 3; ++lag) {
+                    noc.async_write_zeros(
+                        CoreLocalMem<uint32_t>(reinterpret_cast<uint32_t>(&src->history[i][lag - 1][0])),
+                        history_bytes);
+                }
+                continue;
+            }
+#endif
             for (unsigned lag = row + 1; lag <= 3; ++lag) {
                 auto addr = reinterpret_cast<uint32_t>(&state->previous[t.head][lag - row - 1][0]);
                 noc_async_read(
@@ -101,6 +121,11 @@ void kernel_main() {
             }
         }
         noc_async_read_barrier();
+#ifdef INK_PACK_PROMPTS
+        if (p.starts) {
+            noc.write_zeros_l1_barrier();
+        }
+#endif
         cb.push_back(input_tiles);
     }
     DataflowBuffer unit(ones);

@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "shape.hpp"
+#ifdef INK_PACK_PROMPTS
+#include "../wide/segments.hpp"
+#endif
 
 namespace ink::attn::wide {
 constexpr unsigned cores = 96;
@@ -40,6 +43,9 @@ enum Buffers : unsigned {
 struct Parameters {
     unsigned worker, start, length;
     bool full;
+#ifdef INK_PACK_PROMPTS
+    unsigned starts = 0;
+#endif
     unsigned kv_count() const { return 4 * ((length + kv_height - 1) / kv_height); }
     unsigned q_count() const { return 6 * ((length + 31) / 32); }
 };
@@ -48,8 +54,13 @@ struct CacheTask {
     CacheTask(const Parameters& p, unsigned i) :
         head(i % 4),
         offset(i / 4 * kv_height),
+#ifdef INK_PACK_PROMPTS
+        first(offset && !segments::begins(p.starts, offset) ? 3 : 0),
+#else
         first(offset ? 3 : 0),
-        last(first + (p.length - offset < kv_height ? p.length - offset : kv_height)) {}
+#endif
+        last(first + (p.length - offset < kv_height ? p.length - offset : kv_height)) {
+    }
     unsigned row(unsigned i) const { return offset + i - first; }
 };
 struct QueryTask {
@@ -64,6 +75,17 @@ struct QueryTask {
         masked = pos < 1024 ? 0 : (pos - 1023) / 128;
         first = p.full ? 0 : masked;
         last = (pos + rows - 1) / 128;
+#ifdef INK_PACK_PROMPTS
+        // Use the concatenated indices for both Q and KV, so all
+        // relative distances and mask offsets stay unchanged.
+        unsigned page = segments::base(p.starts, offset) / 128;
+        if (page > masked) {
+            masked = page;
+        }
+        if (page > first) {
+            first = page;
+        }
+#endif
     }
 };
 // If the block straddles two logical pages, the newer rows' stripe 0
@@ -94,6 +116,9 @@ struct alignas(64) State {
     HistoryElement previous[4][3][128];
 #ifdef INKLING_DYNAMIC
     uint32_t start, length;
+#ifdef INK_PACK_PROMPTS
+    uint32_t starts, pad[4];
+#endif
 #endif
 };
 constexpr unsigned metadata_pages = (sizeof(State) + 4095) / 4096;

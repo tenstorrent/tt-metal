@@ -43,7 +43,12 @@ class Workspace:
             raise ValueError("Overlapped projection needs grouped reduction and two input planes")
         if "INK_ROW_PLAIN" in variant and ("INK_DISTRIBUTE_ROWS" not in variant or "INK_ROW_CAST" in variant):
             raise ValueError("Plain three-input projection needs the unicast row exchange")
-        self.reduce = WideReduce(mesh, group=groups[0] if groups else 0, coalesce="INK_SUM_ACK" in variant)
+        self.reduce = WideReduce(
+            mesh,
+            group=groups[0] if groups else 0,
+            coalesce="INK_SUM_ACK" in variant,
+            packed="INK_PACK_PROMPTS" in variant,
+        )
         self.exchange = (
             RowExchange(mesh, multicast="INK_ROW_CAST" in variant)
             if rows >= 128 and "INK_DISTRIBUTE_ROWS" in variant
@@ -146,6 +151,7 @@ class Workspace:
             start=start,
             valid_rows=valid,
             dynamic=dynamic,
+            packed=dynamic and "INK_PACK_PROMPTS" in self.variant,
             full=index % 6 == 5,
             wide=True,
             grouped=grouped,
@@ -261,7 +267,7 @@ class Prompt:
         self.pages = self.tables[0]
         self.logits = backbone.tail.allocate(1, LOCAL)
 
-    def update(self, ids, start, table):
+    def update(self, ids, start, table, *, segments=None):
         rows = self.workspace.rows
         valid = ids.numel()
         if (
@@ -272,6 +278,12 @@ class Prompt:
             or 128 * table.shape[-1] < start + valid
         ):
             raise ValueError((rows, valid, start, self.context, table.shape))
+        if segments is not None:
+            if start or valid % 128 or not self.dynamic or "INK_PACK_PROMPTS" not in self.workspace.variant:
+                raise ValueError("Packing requires a fresh page-aligned dynamic trace")
+            from .segments import controls
+
+            metadata = controls(segments, valid, table)
         self.start = start
         self.valid = valid
         sources = table.unbind() if self.hybrid else (table,)
@@ -280,6 +292,10 @@ class Prompt:
             n = min(data.numel(), dest.shape[1])
             values[0, :n] = data.flatten()[:n]
             if self.dynamic and dest is not self.tokens:
+                if "INK_PACK_PROMPTS" in self.workspace.variant:
+                    values[0, -8:-2] = 0
+                if segments is not None:
+                    values[0, -8:-3] = metadata
                 values[0, -2] = start
                 values[0, -1] = valid
             host = ttnn.from_torch(

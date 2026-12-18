@@ -347,7 +347,11 @@ inline void combine_ordered(
             }
             continue;
         }
+#ifdef INK_PACK_PROMPTS
+        unsigned splits = active_splits(p.start + t.offset + i - segments::base(p.starts, t.offset), p.full);
+#else
         unsigned splits = active_splits(p.start + t.offset + i, p.full);
+#endif
         unsigned shift = stripe_shift(p, t, i);
 #ifdef INK_RESIDENT_ATTN
         if (shift) {

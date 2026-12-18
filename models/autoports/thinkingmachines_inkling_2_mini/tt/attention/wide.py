@@ -47,7 +47,10 @@ def launch(
     twin_pv=False,
     wide_four=False,
     wide_block_k=False,
+    packed=False,
 ):
+    if packed and not (dynamic and fixed and start == 0 and valid <= 2048):
+        raise ValueError("Packed prompts require dynamic fixed-order attention")
     grouped = grouped or shared_pages
     coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(coords[0], coords[87]), ttnn.CoreRange(coords[88], coords[95])])
@@ -136,6 +139,8 @@ def launch(
             flags.append(("INKLING_LOW_GATE", "1"))
         if poly_exp:
             flags.append(("INKLING_POLY_EXP", "1"))
+        if packed:
+            flags.append(("INK_PACK_PROMPTS", "1"))
         if dynamic:
             flags.append(("INKLING_DYNAMIC", "1"))
         if profile:
