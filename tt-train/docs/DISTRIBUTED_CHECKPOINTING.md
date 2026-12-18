@@ -84,7 +84,9 @@ if latest is not None:
   MPI with `MPI_Comm_create_from_group`; elsewhere `ranks=` takes a single rank or every rank. Only the listed ranks
   call them, each with the same list, which holds the calling rank; the other ranks are left alone. A listed rank must
   not share its mesh with an unlisted one. The ranks that load need not be the ones that saved, nor as many
-  ([section 5](#rank-numbers)).
+  ([section 5](#rank-numbers)). `assign_canonical` takes no `ranks=` yet: it runs over every rank of the current
+  context, so in a world with ranks that do not train, the trainers cannot call it alone. Tracked in
+  [#70078](https://github.com/tenstorrent/tt-metal/issues/70078).
 - **Errors.** Every failure of `save` and `load`, on one process as on many, is a `CheckpointError` or one of its
   subclasses. An error from outside the package (an `OSError` for a full disk, a `TypeError` for a bad argument) is
   raised as a `CheckpointError` that names the step that failed, with the original error as its cause. A
