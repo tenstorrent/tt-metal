@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
-// automatmul PIPE (GCB3, DESIGN.md 2.65): the weight side of a matmul whose weight arrives over tt-metal PrefetcherPipes
+// automatmul PIPE (GCB3, DESIGN.md 2.69): the weight side of a matmul whose weight arrives over tt-metal PrefetcherPipes
 // (ttnn.dram_prefetcher(prefetcher_pipes=...) or the tensor prefetcher, worker or DRAM senders). Metal 2.0 kernel: the
 // pipe is bound as accessor "in1" (one accessor over every pipe; the one whose receiver this core is), and in1 is the
 // host-declared relay DFB over the pipe's ring (one entry = one K block of this core's columns, [KB][W] tiles, which

@@ -10,7 +10,7 @@
 // each. A block is pushed to compute once it and every block before it in K order have landed (compute consumes K
 // order, as the weight arrives from the prefetcher). L1 reads only: no DRAM traffic (the door / lock rules do not
 // apply; DESIGN.md 2.41's audit lists this kernel as DRAM-free). RISCV_1 on NoC1, the GCB consumer RISCV_0 on NoC0 (K1).
-// AMM_IN0_ROT (host define, GCB3 2026-12-18, DESIGN.md 2.65: tt-metal's stream_in1 ring order over a PrefetcherPipe):
+// AMM_IN0_ROT (host define, GCB3 2026-12-18, DESIGN.md 2.69: tt-metal's stream_in1 ring order over a PrefetcherPipe):
 // the CB holds the shards in this core's read order instead (slot j = shard (i + j) % R), each pushed as it lands, so
 // compute walks K blocks i, i + 1, ... as the pipe delivers them. The same kernel serves the Metal 2.0 pipe programs
 // (positional ct / rt varargs; cb_in0 = the in0 DFB's id).

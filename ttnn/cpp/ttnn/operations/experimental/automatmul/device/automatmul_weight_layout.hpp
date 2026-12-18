@@ -78,6 +78,10 @@ struct WeightLayout {
     uint32_t batch = 1;
     // NAT-14: a batched weight DRAM HEIGHT_SHARDED with whole batches per bank: bpb batches in each bank (0: interleaved)
     uint32_t bpb = 0;
+    // NAT6 (F15 / F16): a DRAM-sharded weight read tile by tile (il) whose pages are not interleaved (an ND shard spec,
+    // HEIGHT / BLOCK_SHARDED, a WIDTH_SHARDED layout other than tt-metal's 8 in-order banks, [N, K]): read through its
+    // TensorAccessor only (no K-strip read: AMM_IN1_TRB8 assumes interleaved pages); priced as interleaved (DESIGN §4)
+    bool dsh = false;
     // NAT-4: a weight in L1 (interleaved or sharded; il, read tile by tile through its TensorAccessor): the number of
     // L1 banks its interleaved pages rotate over (the planner prices their serving instead of the DRAM channels);
     // 0: in DRAM

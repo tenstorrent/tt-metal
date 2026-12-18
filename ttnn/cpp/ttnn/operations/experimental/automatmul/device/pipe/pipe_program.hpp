@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// automatmul PIPE (GCB3, DESIGN.md 2.65): a matmul whose weight arrives over tt-metal PrefetcherPipes (the transport
+// automatmul PIPE (GCB3, DESIGN.md 2.69): a matmul whose weight arrives over tt-metal PrefetcherPipes (the transport
 // ttnn.dram_prefetcher(prefetcher_pipes=...) and the tensor prefetcher write into: worker- or DRAM-sender pipes, one
 // pipe entry = one K block of a receiver's columns). The call semantics are tt-metal's matmul with prefetcher_pipes, a
 // MatmulMultiCoreReuseMultiCast1DProgramConfig and either form:
@@ -62,7 +62,7 @@ struct PipeShape {
     Epilogue epi;
 };
 
-// The plan and its price (closed form; DESIGN.md 2.65 "Price").
+// The plan and its price (closed form; DESIGN.md 2.69 "Price").
 struct PipePlan {
     uint32_t spill = 0, sbh = 1, sbw = 1, win = 2;
     double f_ghz = 1.35;

@@ -69,6 +69,8 @@ ones this package applies (the ops' arguments):
                       (5 / 7) instead of the largest over the 5- and 7-west variants (DESIGN.md 2.48 FIT2 piece 9; A / B only)
   1D_DUTY=0           C++: the 1D TDP activity before FIT2c: il plans at their FPU duty, every other plan at full activity
                       x power_ratio (PR_LOFI_1x1) instead of clk::duty_k for every plan (DESIGN.md 2.48 FIT2 piece 10; A / B only)
+  1D_SDOY=0           C++: a sub-device view's 1D response routes and near hops on die row y + 2 instead of
+                      y + 2 + oy (the view's origin row; DESIGN.md 2.68 HANG1-1; A / B only)
   2D_CBLK=1|old       C++: FASTBLK's per-block cost and the remainder switch: 1 = FIT2c's stamped 95 / 97 / 79 / 80 and 0;
                       old = MEAS_cp s10's 60 / 130 / 75 and the [NM] 60; default = the stamped 95 at 1 tile, the rest old
                       (DESIGN.md 2.48 FIT2 pieces 7 / 11 / 13; A / B only)
@@ -79,6 +81,9 @@ ones this package applies (the ops' arguments):
   1D_TRAOV=1          C++: the 1D price with transpose_a's pass before the in1 wait (FIT4, DESIGN 2.48 piece 1; held,
                       A / B only)
   2D_TRAOV=0          C++: the 2D price without it (a block from the later of in0 and in1; A / B only)
+  2D_BLKMAX=1         C++: a 2D K block = max(math chain, unpack chain + the per-block fixed work) where the math binds
+                      (FIT4, DESIGN 2.48 piece 2; held until its exposed misses land, section 4 FIT4-1)
+  1D_BLKMAX=1         C++: the same for the 1D price (held)
   1D_FIT3=0           C++: the 1D price without FIT-3's mechanisms (the reader's preamble, the last-served reader on a
                       binding response link, the serial writer tail; DESIGN.md 2.48 FIT-3; A / B only)
   OUT_POSTED=0        C++ (offline audit only): the acked DRAM output writes of the tree before the KRN hang fix; the
@@ -117,6 +122,10 @@ ones this package applies (the ops' arguments):
                       link or port of every sender's shard pages of a K block bounds the block's read; default off:
                       the shard core's port alone; its QB2 move measured slower prepared; DESIGN.md 2.56 R2D2, 2.60
                       R2D3, 2.62 R2D4; A / B only)
+  2D_I1VC=1|2         C++ program: the 2D strip readers' requests on per-door static VCs (AMM_IN1_VCMAP from
+                      cost::door_vcs over the program's request routes: no request queues behind another door's
+                      unaccepted requests on a shared VC); 1 transposed programs, 2 every strip program; default off
+                      until its device A / B (DESIGN.md 2.67 R2D6)
   CMO=0               C++: the compute priced as before CMO (math only per subblock, no 1D partials handshake;
                       DESIGN.md 2.32): the old pick on any die (A / B only)
   2D_SIM=1            C++: the 2D estimate by the block simulation (simulate, its rho loop and clock solve) instead of
@@ -125,11 +134,16 @@ ones this package applies (the ops' arguments):
   BANDS_GSND=1        C++: a BANDS plan over an L1-sharded input (GATHER) priced with the GATHER program's own senders
                       (one per band at P <= 2, 32-row tiles) and that sender's chunk landing serial with its multicast
                       (DESIGN.md 2.62 R2D3; held off: it moves GATHER variants on L1-sharded decode calls, unmeasured)
+  BANDS_GPROG=1       C++: a GATHER plan priced as program_gather runs it: the band's own rectangles multicast in turn (no
+                      onerect / aside regrouping), one read per shard-row run, and the single-sender variant at P >= 3
+                      (s_force 1; DESIGN.md 2.66 R2D5; held off: it exposes P = 2's own under-price)
   IN0_PFWAIT=0        C++: the 2D in0 sender checks its own slot for the next block's prefetch at one instant (the earlier
                       kernel) instead of polling it through block k's read barrier and the receivers' wait (the default
                       since INT4; DESIGN.md 2.37; A / B only)
   K6=0                C++: the K5 / K6 / K7 broadcast checks off (BANDS candidate filter and launch check): only to
                       measure a plan the rule refuses (DESIGN.md §1.2 K6); such a plan can hang the NoC
+  BIAS_NOFUSE=1       C++: every plan runs without its bias and activation and matmul_io adds both after (one ttnn.add,
+                      into an output_tensor in place): exercises the unfused-bias paths on plans that fuse (NAT6, tests)
   SKIPMM=1            C++: the 1D compute without the matmul (data movement and packing only; an experiment)
   TOUT=raw|reconf     C++: BANDS output slots unaligned / the packer reconfigured before the final pack (the
                       block-float tiny-output probe)
@@ -139,7 +153,7 @@ ones this package applies (the ops' arguments):
                       it (the race test must fail with it; never for use)
   GCB_KCB2=1          C++ (GCBFIX, DESIGN.md 2.64 "KCB"): the old spill pair pick (two GCB pages per partials pass),
                       which reads past the ring when a pair starts on its last page (the A/B test; never for use)
-  PIPE_SWAP=1         C++ (GCB3, DESIGN.md 2.65): the prefetcher_pipes program's RISCs swapped (activation reads on NoC0,
+  PIPE_SWAP=1         C++ (GCB3, DESIGN.md 2.69): the prefetcher_pipes program's RISCs swapped (activation reads on NoC0,
                       the pipe consumer and output writer on NoC1): the race test's second arm
   PIPE_PLANT=1        C++ (GCB3): the planted race: compute pops each weight block (its pipe entry handed back) before
                       the unpacker reads it (unspilled blocks only; the race test must fail with it; never for use)
@@ -161,10 +175,10 @@ KNOWN = frozenset({"SP_FORCE", "ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "A
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
-                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "BANDS_GSND", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_TRAOV", "2D_TRAOV", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY",
+                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "2D_I1VC", "BANDS_GSND", "BANDS_GPROG", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_TRAOV", "2D_TRAOV", "2D_BLKMAX", "1D_BLKMAX", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY", "1D_SDOY",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
-                   "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "PIPE_PLANT", "PIPE_SWAP"})
+                   "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "PIPE_PLANT", "PIPE_SWAP"})
 
 
 def _check(names, where):

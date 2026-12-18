@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// automatmul PIPE device operation, program and host entry (pipe_device_operation.hpp; DESIGN.md 2.65).
+// automatmul PIPE device operation, program and host entry (pipe_device_operation.hpp; DESIGN.md 2.69).
 //
 // The program is first written as a ProgramDescriptor (the form the DRAM audit, guard::dram, reads: kernels, NoCs,
 // compile-time and runtime args, defines, CBs), checked like every native program, and then lowered one to one into a

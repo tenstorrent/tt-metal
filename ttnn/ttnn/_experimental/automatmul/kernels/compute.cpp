@@ -32,10 +32,10 @@
 // first min(KB, max(0, AMM_KV - b KB)) K tiles (the global CB's padded K rows hold whatever the prefetcher read past the
 // weight's shard, as tt-metal's gathered program skips them by its unpadded in0 shard widths); a block with none is
 // still waited for and popped. Without it every block is KB deep (the other programs: unchanged).
-// AMM_KROT (host define, GCB3 2026-12-18, DESIGN.md 2.65): the blocks arrive rotated by this core's ring index
+// AMM_KROT (host define, GCB3 2026-12-18, DESIGN.md 2.69): the blocks arrive rotated by this core's ring index
 // (runtime arg 4): stream block b is K block (b + ring) % NB (tt-metal's stream_in1 ring order), so AMM_KV's real
 // depth is taken at that K block.
-// AMM_PIPE (host define, GCB3, DESIGN.md 2.65): a Metal 2.0 program whose weight arrives over a PrefetcherPipe: in1 is
+// AMM_PIPE (host define, GCB3, DESIGN.md 2.69): a Metal 2.0 program whose weight arrives over a PrefetcherPipe: in1 is
 // the pipe's relay DFB (accessor "in1"), whose TRISC-side pointers must be aligned to the pipe's durable cursor by
 // constructing it once before use (DataflowBuffer(dfb::in1)); every DFB id equals its CB index ct arg (checked).
 // AMM_PIPE_PLANT (race-test hook, pipe programs only, SPILL 0): the planted race: each weight block is popped (its

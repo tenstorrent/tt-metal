@@ -109,51 +109,31 @@ bool out_native(const MemoryConfig& mc, uint32_t Mt, uint32_t out_Nt, uint32_t t
     return shards_ok(mc, Mt, out_Nt, th);
 }
 
-// the activation string / key of matmul() -> the unary op ttnn::add applies after a bias (act(x W + b), as ttnn.linear)
+// the activation string / key of matmul() -> the unary op ttnn::add applies after a bias (act(x W + b), as ttnn.linear).
+// NAT6 (F7): parsed by hw::act_key (the kernels' own parser: strings and KEY:op:p0:p1:p2 alike), so every activation the
+// kernels fuse has its post-add form (selu / softplus included: binary_ng runs them as post-activations through the
+// unary op's SFPU kernels). Called before any device work: a refusal never follows a launched matmul.
 operations::unary::EltwiseUnaryWithParam unary_of(const std::string& act) {
     using operations::unary::UnaryOpType;
     using U = operations::unary::EltwiseUnaryWithParam;
-    auto bits = [](int64_t v) {
-        const uint32_t u = static_cast<uint32_t>(v);
+    auto bits = [](uint32_t u) {
         float f;
         std::memcpy(&f, &u, sizeof f);
         return f;
     };
-    std::string op = act;
-    std::vector<int64_t> p;
-    if (act.rfind("KEY:", 0) == 0) {  // KEY:op:p0:p1:p2 (the Python layer's form of a parameterised activation)
-        std::vector<std::string> parts;
-        size_t at = 4;
-        while (at <= act.size()) {
-            const auto c = act.find(':', at);
-            parts.push_back(act.substr(at, c == std::string::npos ? std::string::npos : c - at));
-            if (c == std::string::npos) {
-                break;
-            }
-            at = c + 1;
-        }
-        op = parts.at(0);
-        for (size_t i = 1; i < parts.size(); ++i) {
-            p.push_back(std::stoll(parts[i]));
-        }
-        for (auto& ch : op) {
-            ch = static_cast<char>(std::tolower(ch));
-        }
-    }
-    auto P = [&](size_t i) { return i < p.size() ? p[i] : int64_t(0); };
-    if (op == "relu") return U(UnaryOpType::RELU);
-    if (op == "silu") return U(UnaryOpType::SILU);
-    if (op == "gelu") return U(UnaryOpType::GELU, static_cast<float>(P(0)));
-    if (op == "gelu_approx") return U(UnaryOpType::GELU, 1.0f);
-    if (op == "gelu_tanh") return U(UnaryOpType::GELU_TANH);
-    if (op == "tanh") return U(UnaryOpType::TANH, static_cast<float>(P(0)));
-    if (op == "sigmoid") return U(UnaryOpType::SIGMOID, static_cast<float>(P(0)), static_cast<float>(P(1)));
-    if (op == "sigmoid_approx") return U(UnaryOpType::SIGMOID, 0.0f, 1.0f);
-    if (op == "relu6") return U(UnaryOpType::RELU6);
-    if (op == "hardsigmoid") return U(UnaryOpType::HARDSIGMOID);
-    if (op == "hardtanh") {
-        return p.empty() ? U(UnaryOpType::HARDTANH, -1.0f, 1.0f) : U(UnaryOpType::HARDTANH, bits(P(0)), bits(P(1)));
-    }
+    const auto k = prim::hw::act_key(act);  // (throws std::invalid_argument for an unknown activation)
+    const std::string& op = k->op;
+    if (op == "RELU") return U(UnaryOpType::RELU);
+    if (op == "SILU") return U(UnaryOpType::SILU);
+    if (op == "GELU") return U(UnaryOpType::GELU, static_cast<float>(k->p0));
+    if (op == "GELU_TANH") return U(UnaryOpType::GELU_TANH);
+    if (op == "TANH") return U(UnaryOpType::TANH, static_cast<float>(k->p0));
+    if (op == "SIGMOID") return U(UnaryOpType::SIGMOID, static_cast<float>(k->p0), static_cast<float>(k->p1));
+    if (op == "RELU6") return U(UnaryOpType::RELU6);
+    if (op == "HARDSIGMOID") return U(UnaryOpType::HARDSIGMOID);
+    if (op == "HARDTANH") return U(UnaryOpType::HARDTANH, bits(k->p0), bits(k->p1));
+    if (op == "SELU") return U(UnaryOpType::SELU, bits(k->p0), bits(k->p1));          // NAT6: (scale, alpha)
+    if (op == "SOFTPLUS") return U(UnaryOpType::SOFTPLUS, bits(k->p0), bits(k->p1));  // NAT6: (beta, threshold)
     refuse("activation " + act + " cannot follow a bias");
 }
 
@@ -268,6 +248,12 @@ Tensor io_impl(
     const bool pair = activation.has_value() && prim::hw::is_pair(prim::hw::act_key(activation));
     if (bias.has_value() && pair) {
         refuse("a bias with activation='swiglu' is not supported (the bias would have to precede the pair's fold)");
+    }
+    // NAT6 (F7): the activation a bias added after the call carries (act(x W + b)), resolved before any device work, so
+    // a call is refused before its matmul runs, never after (it leaked the result before)
+    std::vector<operations::unary::EltwiseUnaryWithParam> post_acts;
+    if (bias.has_value() && activation.has_value()) {
+        post_acts.push_back(unary_of(*activation));
     }
     if (coff.has_value() && (transpose_a || sharded(a_in.memory_config()) || a_in.layout() != Layout::TILE)) {
         // NAT5: as tt-metal's validate_matmul_in0_column_window (an interleaved TILE input, no transpose_a)
@@ -458,13 +444,51 @@ Tensor io_impl(
             lead *= bs[i];
         }
         const auto bt = bias->tensor_spec().tile();
-        bias_try = th == 32 && !pair && lead == 1 && layout->batch == 1 && bs[-1] == (pair ? layout->n_half : layout->N) &&
-                   bias->layout() == Layout::TILE && bt.get_height() == 32 && bt.get_width() == 32 &&
+        // NAT6 (R9b): with th-row input tiles (th < 32) the bias in the same th x 32 tiles is fused too (the tiny-tile
+        // BANDS plans' bias CB in the input's tiles), as tt-metal fuses it (get_post_process_bias: padded[-2] == th)
+        bias_try = !pair && lead == 1 && layout->batch == 1 && bs[-1] == (pair ? layout->n_half : layout->N) &&
+                   bias->layout() == Layout::TILE && bt.get_height() == th && bt.get_width() == 32 &&
                    // NAT: any float bias dtype (its CB format), interleaved or sharded (the kernels read it through
                    // its TensorAccessor), with any output placement
                    (bias->dtype() == DataType::BFLOAT16 || bias->dtype() == DataType::BFLOAT8_B ||
                     bias->dtype() == DataType::BFLOAT4_B || bias->dtype() == DataType::FLOAT32) &&
-                   bias->is_allocated() && bias->storage_type() == StorageType::DEVICE;
+                   bias->is_allocated() && bias->storage_type() == StorageType::DEVICE &&
+                   // (NAT6: tiny-tile bias pages in bf16 / fp32; block-float tiny pages are not validated)
+                   (th == 32 || bias->dtype() == DataType::BFLOAT16 || bias->dtype() == DataType::FLOAT32);
+    }
+    // NAT6 (R9b / R9d): a bias added after the call goes through ttnn::add (binary_ng), which takes 32x32 tiles only and
+    // adds an integer bias wrongly; refused here, before anything runs (it failed inside ttnn::add after the matmul had
+    // run). tt-metal's linear fails on the same configurations (binary_ng 32x32 TT_FATAL; integer bias: PCC 0.40 / nan,
+    // exabox 291640)
+    if (bias.has_value() && !bias_try) {
+        if (!is_float(bias->dtype())) {
+            refuse(std::string("bias dtype must be a float type (bfloat16, float32, bfloat8_b, bfloat4_b), got ") +
+                   dt_name(bias->dtype()) + " (tt-metal's linear adds it wrongly on Blackhole)");
+        }
+        const auto bt = bias->tensor_spec().tile();
+        if (th != 32) {
+            if (th == 16 && allow_tiny && !force.has_value() && a.dtype() == DataType::BFLOAT16) {
+                // the add after needs 32x32 tiles: the call on 32x32 tiles (the 16x32 retile is exact; as R13 below).
+                // Beyond tt-metal, whose linear fails here (binary_ng's 32x32-tile check)
+                Tensor a32 = ttnn::to_layout(ttnn::to_layout(a, Layout::ROW_MAJOR), Layout::TILE);
+                for (auto& t : temps) {
+                    t.deallocate(true);
+                }
+                io.push_back("in0: 16x32 tiles with a bias added after the call -> 32x32 (to_layout x2)");
+                Tensor r = io_impl(a32, w, layout, activation, out_dt, memory_config, output, bias, false, force,
+                                   kernel_dir, arg_tables, io, false, coff);
+                a32.deallocate(true);
+                return r;
+            }
+            refuse("a bias with " + std::to_string(th) + "x32-tile input is fused only as a [1, N] row in the input's " +
+                   std::to_string(th) + "x32 tiles (as tt-metal); any other bias would be added after the call, which "
+                   "ttnn's eltwise add refuses for tiny tiles (tt-metal's linear fails the same way)");
+        }
+        if (bias->layout() == Layout::TILE && (bt.get_height() != 32 || bt.get_width() != 32)) {
+            refuse("a bias in " + std::to_string(bt.get_height()) + "x" + std::to_string(bt.get_width()) +
+                   " tiles with 32x32-tile input: ttnn's eltwise add takes 32x32 tiles only (tt-metal's linear fails the "
+                   "same way); pass the bias in 32x32 tiles or row-major");
+        }
     }
     // (NAT-4: a block-float output in 16-row tiles is packed by the tiny-tile plans in 64 B-aligned CB slots; 8-row
     // block-float outputs stay bf16 + typecast)
@@ -498,7 +522,9 @@ Tensor io_impl(
             refuse(std::string("output_tensor dtype must be a float type, got ") + dt_name(output->dtype()));
         }
         const auto ot = output->tensor_spec().tile();
-        out_inplace = !bias.has_value() && output->layout() == Layout::TILE && output->dtype() == core_dt &&
+        // NAT6 (R12a): with a bias the kernels fuse (bias_try: every plan family fuses a row bias) the call writes in
+        // place too; a bias added after (not fusable) is added into output_tensor in place (below)
+        out_inplace = (!bias.has_value() || bias_try) && output->layout() == Layout::TILE && output->dtype() == core_dt &&
                       ot.get_height() == th && ot.get_width() == 32 && mc_native && out_dt == output->dtype();
     }
     const bool post0 = !dt_native || !mc_native || (output.has_value() && !out_inplace);
@@ -544,9 +570,18 @@ Tensor io_impl(
             t.deallocate(true);
         }
         io.push_back("in0: " + std::to_string(th) + "x32 tiles without a tiny-tile plan -> 32x32 (to_layout x2)");
-        Tensor r = io_impl(a32, w, layout, activation, out_dt, memory_config, output, bias, false, force, kernel_dir,
-                           arg_tables, io, false, coff);
+        // NAT6: a bias in the input's 16x32 tiles goes to 32x32 tiles with it (the retile of 16x32 tiles is exact)
+        std::optional<Tensor> b32;
+        if (bias.has_value() && bias->layout() == Layout::TILE && bias->tensor_spec().tile().get_height() == th) {
+            b32 = ttnn::to_layout(ttnn::to_layout(*bias, Layout::ROW_MAJOR), Layout::TILE);
+            io.push_back("bias: " + std::to_string(th) + "x32 tiles -> 32x32 (to_layout x2, with the input)");
+        }
+        Tensor r = io_impl(a32, w, layout, activation, out_dt, memory_config, output, b32 ? b32 : bias, false, force,
+                           kernel_dir, arg_tables, io, false, coff);
         a32.deallocate(true);
+        if (b32) {
+            b32->deallocate(true);
+        }
         return r;
     }
     Tensor y = *yc;
@@ -556,6 +591,11 @@ Tensor io_impl(
     if (out_inplace) {
         for (auto& t : temps) {
             t.deallocate(true);
+        }
+        if (bias_after) {  // NAT6 (R12a): a plan that did not fuse the bias: added into output_tensor in place
+            ttnn::add(*output, *bias, std::nullopt, output->memory_config(), *output, post_acts);
+            io.push_back(std::string("bias: added after the matmul into output_tensor (add") +
+                         (post_acts.empty() ? ")" : " with the activation)"));
         }
         set_last_io(*layout, io);
         return *output;
@@ -574,10 +614,7 @@ Tensor io_impl(
         return y;
     }
     if (bias_after) {
-        std::vector<operations::unary::EltwiseUnaryWithParam> acts;
-        if (activation.has_value()) {
-            acts.push_back(unary_of(*activation));
-        }
+        const auto& acts = post_acts;
         // (a sharded result the plan wrote without its bias: the add on an interleaved copy, then back)
         const bool y_sh = sharded(y.memory_config());
         Tensor yi = y_sh ? ttnn::to_memory_config(y, interleaved(y.memory_config().buffer_type())) : y;

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""automatmul PIPE (GCB3, DESIGN.md 2.65): tt-metal's matmul / linear with prefetcher_pipes, served natively.
+"""automatmul PIPE (GCB3, DESIGN.md 2.69): tt-metal's matmul / linear with prefetcher_pipes, served natively.
 
 The calls are tt-metal's own prefetcher-pipe tests' calls (tests/ttnn/unit_tests/operations/transformers/
 test_prefetcher_worker_pipes.py, test_prefetcher_BH_tensor_large.py: their layouts, weights, pipes and program configs),

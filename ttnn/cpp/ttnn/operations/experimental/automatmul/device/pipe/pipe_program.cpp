@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// automatmul PIPE: plan and price (pipe_program.hpp; DESIGN.md 2.65).
+// automatmul PIPE: plan and price (pipe_program.hpp; DESIGN.md 2.69).
 
 #include "pipe_program.hpp"
 
@@ -64,7 +64,7 @@ PipePlan plan_pipe(const PipeShape& s) {
     // a deeper window only delays the acks (each entry goes back once compute has drained it either way)
     p.win = 2;
 
-    // ---- price (DESIGN.md 2.65 "Price"), cycles at the price clock (the pinned clock, else F_MAX) ----
+    // ---- price (DESIGN.md 2.69 "Price"), cycles at the price clock (the pinned clock, else F_MAX) ----
     const double f = clk::price_clock();
     p.f_ghz = f;
     // one NoC round trip (a request and its reply cover each torus ring once; the target's service; injection /

@@ -27,6 +27,10 @@ double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::
 double pack_sub_cycles(int64_t tiles, bool dst16);
 double sub_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth,
                   bool dst16, bool mmb = false);
+// FIT4 (DESIGN.md 2.48, FIT2-2): a K block's compute: max(math chain, unpack chain + the per-block fixed work) where the
+// math binds and on (debug hooks 2D_BLKMAX / 1D_BLKMAX = 1), else pairs x cyc + fixed
+double blk_compute_cycles(const std::string& dtype, int64_t pairs, double cyc, int64_t sh, int64_t sw, const std::string& fid,
+                          uint32_t w_tb, int64_t kdepth, bool dst16, bool mmb, double fixed, bool on);
 double eff_pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
                        int64_t kdepth, bool dst16, bool mmb = false);
 double handshake_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,

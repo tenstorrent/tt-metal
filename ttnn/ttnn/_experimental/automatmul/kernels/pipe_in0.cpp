@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
-// automatmul PIPE (GCB3, DESIGN.md 2.65), mcast_in0 form: every worker computes all of M for its own columns, so every
+// automatmul PIPE (GCB3, DESIGN.md 2.69), mcast_in0 form: every worker computes all of M for its own columns, so every
 // worker needs the whole activation, [MR][Kt] tiles, resident in its in0 DFB as NB blocks of [MR][KB] tiles (block b =
 // K tiles b KB .. b KB + KB - 1, rows row-major inside the block: compute.cpp's A_RES layout). tt-metal multicasts it
 // from sender cores; here every worker reads it directly, so no core waits on another's credit.

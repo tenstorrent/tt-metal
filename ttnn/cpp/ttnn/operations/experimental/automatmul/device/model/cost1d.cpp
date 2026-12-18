@@ -196,20 +196,25 @@ private:
     std::map<K, std::shared_ptr<const V>> m_;
 };
 
-using LayKey = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool>;
+using LayKey = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, int>;
+
+// HANG1-1 (DESIGN.md §2.68): a sub-device view's local row y is die row y + oy, so the response routes (bank endpoint ->
+// slice core) and the near placement's hops run to die row y + 2 + oy, as Geo::phys and the link terms do. Debug hook
+// 1D_SDOY=0: the earlier y + 2 (A / B only). The full die (oy 0) is unchanged either way.
+bool sdoy_enabled() { return debug::get_or("1D_SDOY", "1") != "0"; }
 
 std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place,
-                                  bool corner) {
+                                  bool corner, int oyr) {
     const int64_t gxg = geo.gx, gyg = geo.gy;
     const int64_t n = cdiv(Nt, pcn);
     if (n > gxg * gyg) {
         return std::nullopt;
     }
     const auto px = phys_cols(geo);
-    auto phys = [&](const Core& c) { return XY{px[c.first], int(c.second) + 2}; };
+    auto phys = [&](const Core& c) { return XY{px[c.first], int(c.second) + 2 + oyr}; };  // oyr: HANG1-1
     // FIT2 piece 8: the placement's own columns (the model's under the harvest margin), the routes on px
     const std::vector<int> pxp = geo.place_x && int(geo.place_x->size()) >= geo.gx ? *geo.place_x : px;
-    auto phys_pl = [&](const Core& c) { return XY{pxp[c.first], int(c.second) + 2}; };
+    auto phys_pl = [&](const Core& c) { return XY{pxp[c.first], int(c.second) + 2 + oyr}; };
     std::vector<std::vector<std::pair<int, int64_t>>> sl(n);  // (bank, width) per slice
     for (int64_t i = 0; i < n; ++i) {
         const int64_t n0 = i * pcn, n1 = std::min(Nt, (i + 1) * pcn);
@@ -356,8 +361,9 @@ std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64
 std::shared_ptr<const std::optional<Layout>> layout_ptr(
     const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner) {
     thread_local Memo<LayKey, std::optional<Layout>> memo;
-    return memo.get(LayKey{geo, Nt, pcn, w_tb, segs, place, corner},
-                    [&] { return layout_impl(geo, Nt, pcn, w_tb, segs, place, corner); });
+    const int oyr = sdoy_enabled() ? geo.oy : 0;  // HANG1-1
+    return memo.get(LayKey{geo, Nt, pcn, w_tb, segs, place, corner, oyr},
+                    [&] { return layout_impl(geo, Nt, pcn, w_tb, segs, place, corner, oyr); });
 }
 
 const Layout& need_layout(const std::shared_ptr<const std::optional<Layout>>& p) {
@@ -526,7 +532,8 @@ double in0_page_cyc(const Cfg& cfg) { return noc::c_iss(!cfg.in0_amm ? "in0_tt" 
 // banks loaded evenly (occ = block bytes x n / 8: tt-metal's interleaved page map, DRM-16)
 bool trb8_weight(const WeightLayout& w) {
     // BLK (DESIGN.md 2.46): see cost1d.hpp
-    return w.il && w.trb && w.tr_tiles() && w.l1_banks == 0 && w.batch == 1 && w.tb % 64 == 0 &&
+    // (NAT6: not on a DRAM-sharded weight read tile by tile: its pages are not interleaved, WeightLayout::dsh)
+    return w.il && w.trb && w.tr_tiles() && w.l1_banks == 0 && w.batch == 1 && w.tb % 64 == 0 && !w.dsh &&
            debug::get_or("1D_TRB8", "") != "0";
 }
 uint32_t trb8_q(bool weight_ok, uint32_t ibw, uint32_t sw, uint32_t tb) {
@@ -2813,7 +2820,9 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double cyc = c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb);
     const double cblk = blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16, cfg.mmb);
     // a block: Mt x pcn x ibw tile pairs at cyc each (cost2d eff_pair_cycles) + c_blk / handshake + C_NOCW (FITTED, C)
-    const double t_blk = (double(Mt * pcn * ibw) * cyc + cblk + C::C_NOCW +
+    // FIT4 (1D_BLKMAX=1, held): the 2D form's twin (mm2d_compute): the fixed work in the unpack thread's slack
+    const double t_blk = (c2::blk_compute_cycles(dtype, Mt * pcn * ibw, cyc, sh, sw, fid, uint32_t(w_tb), ibw, cfg.dst16,
+                                                 cfg.mmb, cblk + C::C_NOCW, debug::get_or("1D_BLKMAX", "") == "1") +
                           (cfg.tra ? cost2d::tra_pass_cycles(double(Mt * ibw)) : 0.0)) / fk;  // NAT-4: transpose_a
     // the last block's partials reload (L1 accumulation, nb >= 2): cost2d reload_cycles, paid once
     const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) : 0.0;

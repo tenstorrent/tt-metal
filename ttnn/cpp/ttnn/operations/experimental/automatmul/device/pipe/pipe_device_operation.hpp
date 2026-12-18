@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// automatmul PIPE device operation (DESIGN.md 2.65): a Metal 2.0 spec factory (a pipe binds a Program only through the
+// automatmul PIPE device operation (DESIGN.md 2.69): a Metal 2.0 spec factory (a pipe binds a Program only through the
 // Metal 2.0 host API). One program per call signature (the plan, the io specs, the workers and the pipes' geometry and
 // addresses in the key); a cache hit rebinds the pipes (the adapter, from prefetcher_pipes), the output tensor and the
 // activation / output addresses (override_runtime_arguments).
