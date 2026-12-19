@@ -45,7 +45,7 @@ inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBu
 #endif
 #if defined(INK_MOE_FOLD_COLUMNS) || defined(INK_MOE_FOLD_WORK)
     const unsigned start = plan->pad[19];
-#elif defined(INK_MOE_BALANCE)
+#elif defined(INK_MOE_BALANCE) || defined(INK_MOE_W13_ROWS)
     const uint32_t start = plan->pad[worker / 9];
 #else
     const uint32_t start = worker / 9 * waves;
@@ -138,7 +138,7 @@ inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBu
             ink::stream<1, 144, 16>(pair, (e * 9 + worker % 9) * 144);
 #endif
         }
-#if defined(INK_MOE_SPLIT_X) && !defined(INK_MOE_FOLD_GRID)
+#if defined(INK_MOE_SPLIT_X) && !defined(INK_MOE_FOLD_GRID) && !defined(INK_MOE_W13_ROWS)
         else {
             Semaphore<>(3).wait_min(i + 1);
             DataflowBuffer raw(7);

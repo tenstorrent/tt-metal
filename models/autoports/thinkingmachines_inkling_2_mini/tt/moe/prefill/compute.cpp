@@ -4,6 +4,9 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/tilize.h"
 #include "layout.hpp"
+#ifdef INK_MOE_W13_ROWS
+#include "team/paired_gate.hpp"
+#endif
 
 #ifdef TRISC_PACK
 #include <riscv_vector.h>

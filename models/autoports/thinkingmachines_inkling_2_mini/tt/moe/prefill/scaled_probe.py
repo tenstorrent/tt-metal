@@ -132,7 +132,7 @@ def report(profile, dual):
     )
 
 
-def resident_times(profile, experiment="", fold_clocks=False, fold_columns=0, fold_work=False):
+def resident_times(profile, experiment="", fold_clocks=False, fold_columns=0, fold_work=False, w13_rows=False):
     workers = profile.shape[1]
     raw = profile.reshape(4, workers, 2, 16, 2, 16).transpose(3, 4).reshape(4, workers, 1024).long()
     sizes = raw[:, :, 6]
@@ -155,12 +155,17 @@ def resident_times(profile, experiment="", fold_clocks=False, fold_columns=0, fo
             expected += [total * (i + 1) // n - total * i // n for i in range(n)]
         assert (sizes == torch.tensor(expected)[None, :]).all()
         waves = int(sizes.max())
-    elif "B" in experiment or fold_work:
+    elif "B" in experiment or fold_work or w13_rows:
         assert workers == 108 and sizes.min() >= 1 and sizes.max() <= 116
         assert (sizes.reshape(4, 12, 9) == sizes[0, ::9].reshape(1, 12, 1)).all()
         assert sizes[0, ::9].sum() % 12 == 0
         waves = int(sizes.max())
         print("resident spans", sizes[0, ::9].tolist(), flush=True)
+        if w13_rows:
+            products = raw[:, :, 15]
+            assert (products.reshape(4, 12, 9) == products[0, ::9].reshape(1, 12, 1)).all()
+            assert (products <= sizes).all() and (sizes <= 2 * products).all()
+            print("W13 products", products[0, ::9].tolist(), flush=True)
     else:
         waves = int(raw[0, 0, 6])
         assert 1 <= waves <= 144 and (raw[:, :, 6] == waves).all()
@@ -181,7 +186,16 @@ def resident_times(profile, experiment="", fold_clocks=False, fold_columns=0, fo
         "latest worker gathers": activation_gather.amax(1).median(),
     }
     ahead = 2 if workers == 108 else 1
-    if waves > ahead:
+    if w13_rows:
+        # The partner starts gathering before the first slot's input
+        # is ready. Only compare wait times across product boundaries.
+        gap = reserve[:, :, 1:] - inputs[:, :, :-1]
+        boundary = mask[:, :, 1:] & (gap > 0)
+        assert torch.equal(boundary.sum(2) + 1, products)
+        if boundary.any():
+            writer["between products"] = gap[boundary].median()
+            writer["wait issued"] = (activated[:, :, :-1] - inputs[:, :, 1:])[boundary].median()
+    elif waves > ahead:
         writer["wait input space"] = (reserve[:, :, 1:] - inputs[:, :, :-1])[mask[:, :, 1:]].median()
         writer["wait issued"] = (activated[:, :, :-ahead] - inputs[:, :, ahead:])[mask[:, :, ahead:]].median()
     if fold_clocks:
@@ -241,13 +255,15 @@ def resident_times(profile, experiment="", fold_clocks=False, fold_columns=0, fo
         12: "last gather",
         5: "result",
     }
-    print(
-        "resident blocks per row",
-        waves,
-        "last arrivals us",
-        {name: round(float(elapsed[:, i].median()), 2) for i, name in tags.items()},
-        flush=True,
-    )
+    times = {name: round(float(elapsed[:, i].median()), 2) for i, name in tags.items()}
+    print("resident blocks per row", waves, "last arrivals us", times, flush=True)
+    if w13_rows:
+        times["slots"] = int(sizes[0, ::9].sum())
+        times["peak products"] = int(products.max())
+    elif workers == 108 and not (fold_columns or fold_work or "B" in experiment):
+        times["slots"] = waves * 12
+        times["peak products"] = waves
+    return times
 
 
 def check(
@@ -293,6 +309,7 @@ def check(
     router_copies=(0,),
     router_short=False,
     router_block=False,
+    compare_w13_rows=False,
 ):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
@@ -433,7 +450,9 @@ def check(
                 print("mask batch", int(mask_batch), "wide loads", int(wide_load), flush=True)
             workers = 108 if "T" in experiment else 72
             print("variant", dual, reuse, share, spread, exchange, experiment, flush=True)
-            for rows in sizes:
+            for rows, w13_rows in itertools.product(sizes, (False, True) if compare_w13_rows else (False,)):
+                if compare_w13_rows:
+                    print("ordered W13", "paired" if w13_rows else "direct", flush=True)
                 padded = (rows + 31) // 32 * 32
                 select = torch.arange(rows) % len(x)
 
@@ -484,6 +503,7 @@ def check(
                             separate_low=separate_low,
                             first_low=first_low,
                             direct_low=direct_low,
+                            w13_rows=w13_rows,
                             mask_batch=mask_batch,
                             wide_load=wide_load,
                             signed_w13=signed_w13,
@@ -519,6 +539,8 @@ def check(
                     assert torch.equal(partials[:, :rows].view(torch.int32), expected[:, select].view(torch.int32))
                     assert not torch.count_nonzero(partials[:, rows:])
                     print(f"fast rows {rows} trace {us:.2f} us delta 0", flush=True)
+                    if compare_w13_rows:
+                        fast_us = us
                 desc = program(
                     inputs,
                     weights,
@@ -548,6 +570,7 @@ def check(
                     separate_low=separate_low,
                     first_low=first_low,
                     direct_low=direct_low,
+                    w13_rows=w13_rows,
                     mask_batch=mask_batch,
                     wide_load=wide_load,
                     signed_w13=signed_w13,
@@ -577,7 +600,9 @@ def check(
                 partials = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
                 routes = torch.stack([ttnn.to_torch(t).view(torch.int32) for t in ttnn.get_device_tensors(records)])
                 if resident:
-                    resident_times(routes[:, -workers:], experiment, fold_clocks, fold_columns, fold_work)
+                    stages = resident_times(
+                        routes[:, -workers:], experiment, fold_clocks, fold_columns, fold_work, w13_rows
+                    )
                 else:
                     report(routes[:, -workers:], dual)
                 routes = routes[:, :-workers]
@@ -605,6 +630,29 @@ def check(
                 torch.testing.assert_close(data, expected[:, select], rtol=0, atol=0)
                 assert torch.equal(data.view(torch.int32), expected[:, select].view(torch.int32))
                 assert aligned < 0.015
+                if compare_w13_rows:
+                    # Both launches already matched the same narrow raw
+                    # bits independently. Check recorded control vs paired
+                    # again, including every route and scale before timing.
+                    times = {
+                        "fast": fast_us,
+                        "recorded": us,
+                        "compact": stages["compact"],
+                        "W13": stages["W13 fence"] - stages["compact"],
+                        "W2": stages["result"] - stages["W13 fence"],
+                    }
+                    assert all(times[key] > 0 for key in ("fast", "recorded", "W13", "W2"))
+                    if w13_rows:
+                        assert stages["slots"] == slots
+                        assert torch.equal(data.view(torch.int32), control)
+                        assert torch.equal(actual, control_routes)
+                        saved = {k: round(baseline[k] - v, 2) for k, v in times.items()}
+                        print("W13 comparison", rows, "delta 0 saved us", saved, flush=True)
+                    else:
+                        control = data.view(torch.int32).clone()
+                        control_routes = actual.clone()
+                        slots = stages["slots"]
+                        baseline = times
                 if planes == 8:
                     print(
                         "same-route ppm relative/gain/orthogonal",
@@ -639,6 +687,11 @@ def main():
     ap.add_argument("--weight-mask", action="store_true")
     ap.add_argument("--separate-low", action="store_true")
     ap.add_argument("--direct-low", action="store_true")
+    ap.add_argument(
+        "--compare-w13-rows",
+        action="store_true",
+        help="Compare direct and paired ordered W13 in both fast and instrumented prefill",
+    )
     ap.add_argument(
         "--compare-ordered-low",
         action="store_true",
@@ -781,6 +834,22 @@ def main():
         ap.error(
             "Ordered low comparison requires optimized XA controls with --weight-mask --separate-low --wide-load --compare-decode"
         )
+    if args.compare_w13_rows and not (
+        args.direct_low
+        and args.wide_load
+        and args.compare_decode
+        and args.fast5
+        and args.resident
+        and args.experiments == ["TMXACDO89"]
+        and args.modes == ["XA"]
+        and args.planes == 8
+        and args.route_planes == 8
+        and args.route_sum
+        and args.precise_situ
+        and args.precise_norm
+        and not (args.sweep or args.mask_bench or args.mask_batch or args.fold)
+    ):
+        ap.error("W13 row pairing needs fast5, resident TMXACDO89, precise XA, direct low and decoder checks")
     if args.fold_schedules and not args.fold:
         ap.error("--fold-schedules requires --fold")
     if args.direct_low and (not args.weight_mask or args.mask_low or args.separate_low or args.expert_sum):
@@ -874,6 +943,7 @@ def main():
                 args.router_copies,
                 args.router_short,
                 args.router_block,
+                args.compare_w13_rows,
             )
     finally:
         ttnn.close_mesh_device(mesh)

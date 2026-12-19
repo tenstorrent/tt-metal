@@ -19,6 +19,7 @@ def resident_buffers(
     fold_publish=False,
     fold_coop=False,
     fold_assist=False,
+    w13_rows=False,
 ):
     """Reuse dead CB storage across router, resident W13 and ordered W2 phases."""
 
@@ -34,9 +35,14 @@ def resident_buffers(
         shared(144, bf=(0, 56, 59) if fold_coop else (0, 56)),  # tilized input, W2 activation
         shared(288, bf=(1,), fp=(50, 17)),  # router projection, dispatch plan, W13, low accumulator
         shared(176 if team else 264, bf=(6,), fp=(16,)),  # interleaved input cache, high accumulator
-        shared(
-            288 if team else 144, bf=(7, 48, 57) if router_pair or fold_publish or fold_coop else (7, 48)
-        ),  # raw input, W2 weights
+        # Paired W13 consumes one raw input slab at a time. The second
+        # slab holds tilized low rows. W2 reuses the first for four
+        # 18-page weight slots, with the matching modulo in dispatch.
+        *(
+            [shared(144, bf=(7, 48)), shared(144, bf=(57,))]
+            if w13_rows
+            else [shared(288 if team else 144, bf=(7, 48, 57) if router_pair or fold_publish or fold_coop else (7, 48))]
+        ),
         # Paired assist uses the old selection page for one activation
         # and reserves the full score storage for expanded inputs.
         (
@@ -93,6 +99,7 @@ def program(
     separate_low=False,
     first_low=False,
     direct_low=False,
+    w13_rows=False,
     mask_batch=False,
     wide_load=False,
     signed_w13=False,
@@ -178,6 +185,8 @@ def program(
         raise ValueError("Batched masks require weight masks")
     if signed_w13 and expert_sum not in (2, 3):
         raise ValueError("Signed W13 requires quarter sums")
+    if w13_rows and not (direct_low and wide_load and not (fold or mask_batch or half_mlp)):
+        raise ValueError("Paired W13 rows need ordered direct low products and wide weight loads")
     if direct_low and (not weight_mask or mask_low or separate_low or expert_sum):
         raise ValueError("Direct low products need high masks and all four matrix destinations")
     if first_low and not separate_low:
@@ -276,6 +285,8 @@ def program(
             flags.append(("INK_MOE_FOLD_SPARSE", "1"))
     if direct_low:
         flags.append(("INK_MOE_DIRECT_LOW", "1"))
+    if w13_rows:
+        flags.append(("INK_MOE_W13_ROWS", "1"))
     if first_low:
         flags.append(("INK_MOE_FIRST_LOW", "1"))
     if separate_low:
@@ -475,6 +486,7 @@ def program(
                 bool(fold_publish),
                 bool(fold_coop),
                 bool(fold_assist),
+                w13_rows,
             )
             + (
                 [
@@ -552,6 +564,7 @@ def launch(
     separate_low=False,
     first_low=False,
     direct_low=False,
+    w13_rows=False,
     mask_batch=False,
     wide_load=False,
     signed_w13=False,
@@ -637,6 +650,7 @@ def launch(
         separate_low=separate_low,
         first_low=first_low,
         direct_low=direct_low,
+        w13_rows=w13_rows,
         mask_batch=mask_batch,
         wide_load=wide_load,
         signed_w13=signed_w13,

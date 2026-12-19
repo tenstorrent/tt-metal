@@ -372,7 +372,13 @@ inline void packed_weights(uint32_t x, uint32_t w, uint32_t dst) {
 #ifdef INK_MOE_DIRECT_LOW
     // The two RHS buffers have the same BF16 format. Preserve one
     // dense dot per step without copying either activation face.
+#ifdef INK_MOE_W13_ROWS
+    // Paired W13 uses both row halves. W2 keeps its normal input.
+    constexpr uint32_t low_cb = X == 0 ? 57 : X;
+    matmul_block<true>(low_cb, W, x, w, dst + 2, 0, Columns, 1, 1);
+#else
     matmul_block<true>(X, W, x, w, dst + 2, 0, Columns, 1, 1);
+#endif
 #endif
 #ifdef INK_MOE_SEPARATE_LOW
     // Preserve the original high-only order. One unmasked weight

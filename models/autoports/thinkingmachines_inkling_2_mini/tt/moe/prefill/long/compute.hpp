@@ -35,7 +35,10 @@ inline void move(const volatile Compact* plan, uint32_t block, uint32_t n, float
 #endif
 
 inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
-#ifndef INK_MOE_FOLD_GRID
+#ifdef INK_MOE_W13_ROWS
+    tilize_rows<7, 0>();
+    tilize_rows<7, 57>();
+#elif !defined(INK_MOE_FOLD_GRID)
     tilize_rows<7>();
 #endif
 #ifdef INK_MOE_PHASES
@@ -152,38 +155,53 @@ inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
 #endif
 #endif
 #ifdef INK_MOE_PHASES
-    lap<2>();
+        lap<2>();
 #endif
+#ifdef INK_MOE_W13_ROWS
+        // The two high products and two low products cover all 32 rows.
+        add_binary_tile_init();
+        add_binary_tile(0, 2, 0);
+        add_binary_tile(1, 3, 1);
+#else
 #ifdef INK_MOE_DIRECT_LOW
     ink_select_low_tile(0);
     ink_select_low_tile(1);
 #endif
     merge_input_tile<false>(0);
     merge_input_tile<false>(1);
-    const auto gate_factor = factors.read_tile_value<uint32_t>(0, 2 * i);
-    binop_with_scalar_tile_init();
-    mul_unary_tile(0, gate_factor);
-    mul_unary_tile(1, gate_factor);
-#ifdef INK_MOE_SITU
+#endif
+        const auto gate_factor = factors.read_tile_value<uint32_t>(0, 2 * i);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, gate_factor);
+        mul_unary_tile(1, gate_factor);
+#ifdef INK_MOE_W13_ROWS
+        paired_situ_tile();
+#elif defined(INK_MOE_SITU)
     ink_situ_tile();
 #else
     situ_glu_tile_init();
     situ_glu_tile(0, 1, 0);
 #endif
 #ifdef INK_MOE_FOLD_COLUMNS
-    reconfig_data_format_srca(45);
-    copy_init(45);
-    copy_tile(45, 0, 2);
+        reconfig_data_format_srca(45);
+        copy_init(45);
+        copy_tile(45, 0, 2);
 #else
     load_scalar_tile<45>(2);
 #endif
-    mul_binary_tile_init();
-    mul_binary_tile(0, 2, 0);
-    const auto down_factor = factors.read_tile_value<uint32_t>(0, 2 * i + 1);
-    binop_with_scalar_tile_init();
-    mul_unary_tile(0, down_factor);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 2, 0);
+        const auto down_factor = factors.read_tile_value<uint32_t>(0, 2 * i + 1);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, down_factor);
+#ifdef INK_MOE_W13_ROWS
+        paired_terms_tile();
+        store_tiles<46, 2>();
+        DataflowBuffer(57).pop_front(72);
+#else
     ink_residual_tile<true>(0);
     store_tiles<46>();
+#endif
 #ifdef INK_MOE_FOLD_COLUMNS
     }
     scales.pop_front(1);
@@ -221,6 +239,14 @@ inline void compute([[maybe_unused]] uint32_t blocks) {
 #endif
     bool next_pair = true;
     for (uint32_t i = 0; i < waves; ++i) {
+#ifdef INK_MOE_W13_ROWS
+        // Flag 256 marks the last slot of each expert, including
+        // a run split across teams. Use the last slot of the pair
+        // for both the shared scales and the weight release.
+        if (!(factors.read_tile_value<uint32_t>(0, factors_flags + i) & 256u)) {
+            ++i;
+        }
+#endif
         next_pair = gate_up(factors, i, next_pair);
     }
 #ifdef INK_MOE_FOLD

@@ -29,6 +29,13 @@ struct ColumnSpan {
 };
 #endif
 constexpr uint32_t partitions = 3;
+#ifdef INK_MOE_W13_ROWS
+// CB7/48 owns one raw slab. CB57 owns the other half of the
+// original allocation and holds the 32 low input rows during W13.
+constexpr uint32_t down_slots = 4;
+#else
+constexpr uint32_t down_slots = 8;
+#endif
 constexpr uint32_t max_span = 116;
 constexpr uint32_t max_slots = teams * max_span;
 #ifdef INK_MOE_FOLD_WORK
@@ -74,6 +81,51 @@ inline FoldSpan fold_span(
     return {start, next - start};
 }
 #endif
+#ifdef INK_MOE_W13_ROWS
+// Two adjacent 16-row slots from one expert can share a set of
+// masked weights. Never borrow a slot from another team's slice.
+inline uint32_t row_slots(const volatile tt_l1_ptr uint8_t* ids, uint32_t i, uint32_t end) {
+    return i + 1 < end && ids[i] == ids[i + 1] ? 2u : 1u;
+}
+
+// Divide the original contiguous list by the number of products.
+// A clipped boundary may split a pair. Each team then groups the
+// remaining slots independently, without shifting any stash address.
+inline void divide_rows(const volatile tt_l1_ptr uint8_t* ids, uint32_t total, volatile tt_l1_ptr uint32_t* cuts) {
+    uint32_t products = 0;
+    for (uint32_t i = 0; i < total; i += row_slots(ids, i, total)) {
+        ++products;
+    }
+    uint32_t cursor = 0;
+    uint32_t done = 0;
+    uint32_t previous = 0;
+    cuts[0] = 0;
+    for (uint32_t j = 1; j < teams; ++j) {
+        const uint32_t goal = j * products / teams;
+        while (done < goal) {
+            cursor += row_slots(ids, cursor, total);
+            ++done;
+        }
+        const uint32_t left = teams - j;
+        uint32_t end = cursor;
+        if (end <= previous) {
+            end = previous + 1;
+        }
+        if (total - end > left * max_span) {
+            end = total - left * max_span;
+        }
+        if (end > previous + max_span) {
+            end = previous + max_span;
+        }
+        if (total - end < left) {
+            end = total - left;
+        }
+        cuts[j] = previous = end;
+    }
+    cuts[teams] = total;
+}
+#endif
+
 constexpr uint32_t max_partition = 480;
 constexpr uint32_t factors_flags = 768;
 constexpr uint32_t x_pages = 88;

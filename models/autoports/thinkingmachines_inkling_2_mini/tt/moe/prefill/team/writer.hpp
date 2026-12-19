@@ -3,6 +3,9 @@
 #pragma once
 
 #include "dispatch.hpp"
+#ifdef INK_MOE_W13_ROWS
+#include "paired_inputs.hpp"
+#endif
 #if defined(INK_MOE_FOLD_GRID) || defined(INK_MOE_FOLD_LOCAL)
 #include "fold_grid.hpp"
 #endif
@@ -90,7 +93,7 @@ inline uint32_t write(
 #elif defined(INK_MOE_FOLD_COLUMNS)
     const unsigned start = span.boundary(average * teams, 0);
     const unsigned waves = span.boundary(average * teams, 1) - start;
-#elif defined(INK_MOE_BALANCE)
+#elif defined(INK_MOE_BALANCE) || defined(INK_MOE_W13_ROWS)
     const uint32_t start = full->pad[worker / 9];
     const uint32_t waves = full->pad[worker / 9 + 1] - start;
 #else
@@ -115,7 +118,7 @@ inline uint32_t write(
 #if defined(INK_MOE_FOLD_COLUMNS) || defined(INK_MOE_FOLD_WORK)
     plan->waves = waves;
     plan->pad[19] = start;
-#elif defined(INK_MOE_BALANCE)
+#elif defined(INK_MOE_BALANCE) || defined(INK_MOE_W13_ROWS)
     plan->waves = waves;
 #endif
     compact.push_back(compact_pages);
@@ -123,6 +126,9 @@ inline uint32_t write(
     mark(7);
     const uint32_t cache = DataflowBuffer(6).get_write_ptr();
     const uint32_t stash_base = stash.get_write_ptr();
+#ifdef INK_MOE_W13_ROWS
+    paired_inputs(worker, plan, start, waves, cache, stash_base, mark);
+#else
     auto send = [&](uint32_t i) {
 #ifdef INK_MOE_FOLD_COLUMNS
         const unsigned pages = span.columns();
@@ -261,6 +267,7 @@ inline uint32_t write(
     }
 #endif
     send(waves - 1);
+#endif
 #ifdef INK_MOE_FOLD_GRID
     noc.async_atomic_barrier();
 #endif

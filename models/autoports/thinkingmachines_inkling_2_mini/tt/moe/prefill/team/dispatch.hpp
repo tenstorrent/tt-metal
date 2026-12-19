@@ -144,10 +144,10 @@ inline void assign(volatile tt_l1_ptr Full* schedule, Words counts, uint32_t blo
             const auto n = bases[index];
             bases[index] = slot * 16;
 #ifdef INK_MOE_SHARE_W2
-            // CB48 has eight 18-tile slots. Only participating workers
+            // Each CB48 slot holds 18 tiles. Only participating workers
             // advance, so each may receive this expert at a different slot.
             if (n != 0) {
-                targets |= (128u + positions[p]++ % 8 * 18) << (8 * p);
+                targets |= (128u + positions[p]++ % down_slots * 18) << (8 * p);
             }
 #endif
             for (uint32_t j = 0; j < n; j += 16) {
@@ -177,7 +177,9 @@ inline void assign(volatile tt_l1_ptr Full* schedule, Words counts, uint32_t blo
         schedule->length[slot++] = 0;
     }
     schedule->waves = slot / teams;
-#ifdef INK_MOE_BALANCE
+#ifdef INK_MOE_W13_ROWS
+    divide_rows(schedule->expert, slot, schedule->pad);
+#elif defined(INK_MOE_BALANCE)
     // Count each new 288 KiB W13 stripe like two 144 KiB input blocks.
     // Bound both ends of each span so the remaining teams can always
     // fit the suffix, including uniform and highly concentrated routes.
