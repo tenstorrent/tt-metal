@@ -441,21 +441,23 @@ to repair it was denied by the permission system and was not retried. The SDPA u
 alone and `_ttnncpp.so` relinked from the existing objects (original kept in the session scratchpad).
 
 ## Hours and API-equivalent cost (bringup/run_cost.py; running total, updated at checkpoints)
-At 09:55Z on 12-19: **$352 over 31.9 h** (4838 model calls; output 4.6M tokens, cache read 1000M, input + cache
-write 12.0M). By agent: attention-stage subagent 115.0, main 92.4, prefill (ttnn ops) 42.1, prefill speed (this
-round) 28.2, prefill tracing 25.0, vLLM stand-in 16.5, SDPA chains 14.2, KL-spike debugging 12.9, eval harness 3.1,
-fp32 reference 3.0. By status-line item ($, wall h, active h): setup 25.6 / 0.6 / 0.6; fused decode layer v1 58.6 /
-2.1 / 2.0; decode core 8.6 / 0.3 / 0.3; 48-layer decode vs goldens 4.7 / 0.2 / 0.2; accuracy spikes + b1 37.9 / 1.8
-/ 1.4; bf16 KV + served path 58.1 / 3.3 / 3.0; bf16 layers 33.1 / 1.7 / 1.6; precision choice + GPQA-198 52.1 / 5.5
-/ 2.9; long eval tau2 5.8 / 4.4 / 0.5; served prefill cache misses + tau2 vs fp32 13.8 / 2.1 / 1.1; attention b16
-tail + final run 12.9 / 1.6 / 0.9; attention long-context window 4.1 / 1.1 / 0.5; final commit checks 1.3 / 0.6 /
-0.1; GPQA-198 second run 15.9 / 2.4 / 0.3; prefill speed window 15.5 / 2.7 / 1.1; release-commit measurements 3.3 /
-1.3 / 0.2; all-bf16 GPQA subset (running).
+At 14:50Z on 12-19: **$385 over 36.9 h** (5174 model calls; output 4.8M tokens, cache read 1079M, input + cache
+write 14.2M; opus $379, sonnet $6). By agent ($): attention-stage subagent 128.0, main 102.4, prefill (ttnn ops)
+43.1, prefill speed (windows 1–3) 37.2, prefill tracing 25.0, vLLM stand-in 16.5, SDPA chains 14.2, KL-spike
+debugging 12.9, eval harness 3.1, fp32 reference 3.0. By status-line item ($ / wall h / active h): setup 25.6 / 0.6 /
+0.6; fused decode layer v1 58.6 / 2.1 / 2.0; decode core 8.6 / 0.3 / 0.3; 48-layer decode vs goldens 4.7 / 0.2 / 0.2;
+accuracy spikes + b1 37.9 / 1.8 / 1.4; bf16 KV + served path 58.1 / 3.3 / 3.0; bf16 layers 33.1 / 1.7 / 1.6;
+precision choice + GPQA-198 52.1 / 5.5 / 2.9; long eval tau2 5.8 / 4.4 / 0.5; served prefill cache misses + tau2 vs
+fp32 13.8 / 2.1 / 1.1; attention b16 tail + final run 12.9 / 1.6 / 0.9; attention long-context window 4.1 / 1.1 / 0.5;
+final commit checks 1.3 / 0.6 / 0.1; GPQA-198 second run 15.9 / 2.4 / 0.3; prefill speed window 15.5 / 2.7 / 1.1;
+release-commit measurements (ab8a44d1adb) 3.3 / 1.3 / 0.2; all-bf16 GPQA subset + prefill window 3 + kernel-config
+ring (P1) 30.3 / 4.2 / 0.4; release-commit measurements (35a9412f66b) 1.8 / 1.0 / 0.0; bfp8 control + prefill window
+4 (running). Subagent cost lands on the item running when the subagent spends it.
 
 ## Versions
 Claude Code 2.1.352, model claude-opus-5-5 (subagents: opus; one sonnet helper). tt-metal bringup-base 59554af9 +
-the commits above on branch `bringup`; vllm-tt-plugin 9af1a57 (stack base) + 284d5dc; vLLM 0.32.0. Release commit ab8a44d1adb (model folder; tt-metal
-changes after bringup-base: SDPA chunked K/V chains, P18, and sliding K-loop narrowing 79b1364e21d, the latter
+the commits above on branch `bringup`; vllm-tt-plugin 9af1a57 (stack base) + 284d5dc; vLLM 0.32.0. Release commit 35a9412f66b (model folder; worker L1
+1,386,560 B from tt/l1cfg.py, passed to vLLM as override_tt_config worker_l1_size; tt-metal changes after bringup-base: SDPA chunked K/V chains, P18, and sliding K-loop narrowing 79b1364e21d, the latter
 installed as build_Release/lib/_ttnncpp.so sha256 97c63bff…01c8). Host: Linux
 7.0.0-44-generic, 16 cores, 249 GB RAM, shared with another run on chips 0–1. Board firmware bundle 19.8.1.0 (all 4
 chips). Target: p150 = chip 2 of a p300c card (TT_VISIBLE_DEVICES=2; card 2,3 reset together). run_spec.json copied
