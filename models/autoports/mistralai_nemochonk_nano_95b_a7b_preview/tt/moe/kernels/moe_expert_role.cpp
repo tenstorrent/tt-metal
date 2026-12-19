@@ -297,12 +297,17 @@ void kernel_main() {
 #ifdef MOE_PHASE_PROF
     // per-thread phase cycles (value records after the weight wait): W1 + activation + pack a, y += a W2, time in
     // tile_regs_acquire (math waiting for the packer), time in tile_regs_wait (packer waiting for math)
-    uint32_t p_w1 = 0, p_w2 = 0, p_acq = 0, p_rw = 0, p_t = 0;
+    uint32_t p_w1 = 0, p_w2 = 0, p_acq = 0, p_rw = 0, p_t = 0, p_pk = 0, p_post = 0, p_q = 0;
 #define MOE_T0() (p_t = ncf::wall_clock_lo())
 #define MOE_ACC(v) (v += ncf::wall_clock_lo() - p_t)
 #define MOE_ACQ() do { const uint32_t q0 = ncf::wall_clock_lo(); tile_regs_acquire(); p_acq += ncf::wall_clock_lo() - q0; } while (0)
 #define MOE_RWAIT() do { const uint32_t q0 = ncf::wall_clock_lo(); tile_regs_wait(); p_rw += ncf::wall_clock_lo() - q0; } while (0)
+// LoFi W2 split (packer thread): y pack loop + release, and the l1_acc(0) + uninit epilogue
+#define MOE_Q0() (p_q = ncf::wall_clock_lo())
+#define MOE_QACC(v) (v += ncf::wall_clock_lo() - p_q)
 #else
+#define MOE_Q0() ((void)0)
+#define MOE_QACC(v) ((void)0)
 #define MOE_T0() ((void)0)
 #define MOE_ACC(v) ((void)0)
 #define MOE_ACQ() tile_regs_acquire()
@@ -403,6 +408,7 @@ void kernel_main() {
                     }
                     tile_regs_commit();
                     MOE_RWAIT();
+                    MOE_Q0();
 #ifdef MOE_YBLOCK
                     PACK((moe_pack_y_block(0, cb_y, rt * K + hf * HALF, HALF)));
 #else
@@ -411,9 +417,12 @@ void kernel_main() {
                     }
 #endif
                     tile_regs_release();
+                    MOE_QACC(p_pk);
                 }
+                MOE_Q0();
                 pack_reconfig_l1_acc(0);
                 custom_mm_block_uninit<CMP>(cb_y);
+                MOE_QACC(p_post);
             }
         }
 #ifdef MOE_YBLOCK
@@ -435,6 +444,8 @@ void kernel_main() {
     tr.mark(0x10000000u | (p_w2 >> 4));
     tr.mark(0x10000000u | (p_acq >> 4));
     tr.mark(0x10000000u | (p_rw >> 4));
+    tr.mark(0x10000000u | (p_pk >> 4));
+    tr.mark(0x10000000u | (p_post >> 4));
 #endif
 #endif
 }
