@@ -671,3 +671,9 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   −6.6 µs at 4K, out-proj read after projection weights −6 µs at B ≤ 2, exact sample-bracket select −0.5 µs at 32K
   and −2.6 µs at 43.9K; the same select on the 4K gather leader was slower (+4 µs) and is off (QSA_FRSEL_G=0). The
   leader's in-LDM quickselect of ≤ 1024 keys still costs ~24 µs (~23 cycles/key): bound by BRISC local-memory access.
+- 02:15Z GDN B=1 critical path probed (job34): the HC cores' projection weights are in by ~35 µs, the projection
+  is gated by the hub's mixed-x multicast at ~52 µs, then serial compute (projection 15 µs, GDN core 26 µs: qk-norm
+  4.3, recurrence 12.4, out-norm 6.1; out-proj + all-reduce ~9 µs). Reading conv inputs at GO (GDN_CONV_EARLY):
+  end 110.0 → 109.8 µs; delaying the out-proj weight reads until mixed x lands (GDN_WO_AFTER_XF): xf 52.1 → 47.3 µs
+  on chip 0 but end only −1 µs. Both below the 5 µs bar, off. Remaining GDN B=1 levers need compute-kernel work
+  (hub bin→xf hop ~9 µs, GDN core, projection compute): not done, est. 3–5 h.
