@@ -1,0 +1,103 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Full 4x8 mesh, one boot: greedy rounds as the single trace (stock all-greedy round) vs as the split round with temperature 0 on every row
+(DSV41_SRV292_GSPLIT), same inputs, plus same-path repeats as the determinism control.
+
+Setup as tests/test_spec2_round.py (test_fusedec_round_prof._setup, synthetic GSM8K windows at fixed positions, no prefill; every run starts
+from the same restored state). Per k in the runner set, ``SpecRunner.run`` for GSR_TOK tokens per user, in this order:
+  n1, n2   sample_cfg None: the mono trace (A + drafter in one), as the served all-greedy round
+  g1, g2   the split round A | S | B1 | B2 with the GSPLIT config (temperature 0 / top_k 0 / top_p 1 per row, own generator)
+Compared per round: accepted tokens a, accept counts m (and drafts d). GSR lines in the log, json at GSR_OUT:
+  n1 vs n2 and g1 vs g2: the device's run-to-run determinism on each path; n1 vs g1: GSPLIT changes no token / count.
+"""
+
+import json
+import os
+
+import pytest
+import torch
+
+import ttnn
+from models.demos.blackhole.deepseek_v41_flash.tests import test_fusedec_round_prof as RP
+from models.demos.blackhole.deepseek_v41_flash.tests.test_spec2_round import _first_diff
+
+NTOK = int(os.environ.get("GSR_TOK", "144"))
+KS = [int(k) for k in os.environ.get("GSR_KS", "3,5").split(",")]
+OUT = os.environ.get("GSR_OUT", os.path.join(RP.OUT, "gsplit_round.json"))
+
+
+def _log(m):
+    print(f"GSR {m}", flush=True)
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", RP.PARAMS, indirect=True)
+@pytest.mark.timeout(10800)
+@torch.no_grad()
+def test_srv292_gsplit_round(mesh_device):
+    md = mesh_device
+    B = RP.B
+    gen, runner0, X0, base0 = RP._setup(md, None)
+    spec = gen.spec
+    master = spec.seedr if hasattr(spec, "seedr") else runner0
+    assert not RP.REAL, "synthetic setup (FD_REAL=0)"
+    Xw = torch.cat([X0, X0[:, :1].repeat(1, 8)], dim=1)[:, :8]
+    snaps = None
+
+    def fresh(k):
+        nonlocal snaps
+        if master.tid is None:
+            master._capture_all(lambda nn: Xw[:, :nn], base0)
+            snaps = master.dec.snapshot_states()
+        master.dec.restore_states(snaps)
+        for r_ in spec.runners.values():
+            if r_.s2 is not None:
+                r_.s2.qok[:] = False
+        ttnn.synchronize_device(md)
+        return Xw[:, : k + 1].clone(), base0.clone()
+
+    res = {"B": B, "runs": {}}
+    for k in KS:
+        r = spec.runners[k]
+        got = {}
+        for kind in ("n1", "g1", "n2", "g2"):
+            X, base = fresh(k)
+            rounds = []
+            orig = r._round
+
+            def rec(Xr, b_, force=None, lazy_tail=False, _o=orig):
+                a, mm, d = _o(Xr, b_, force, lazy_tail)
+                rounds.append((a.clone(), mm.clone(), None if d is None else d.clone(), None))
+                return a, mm, d
+
+            r._round = rec
+            r.sample_cfg = (
+                None
+                if kind[0] == "n"
+                else dict(temperature=[0.0] * B, top_k=[0] * B, top_p=[1.0] * B, gens=torch.Generator().manual_seed(0))
+            )
+            try:
+                r.run(X, base, NTOK)
+            finally:
+                r.sample_cfg = None
+                del r._round
+            got[kind] = rounds
+        users = list(range(B))
+        cmp = {}
+        for a, b in (("n1", "n2"), ("g1", "g2"), ("n1", "g1"), ("n2", "g2")):
+            fd = _first_diff(got[a], got[b], users)
+            tok_same = fd is None or fd[2] in ("drafts d", "conf")
+            cmp[f"{a}_vs_{b}"] = dict(
+                exact=fd is None, tokens_m_same=tok_same, first_diff=None if fd is None else [str(x) for x in fd]
+            )
+            _log(
+                f"B={B} k={k} {a} vs {b}: rounds {len(got[a])}/{len(got[b])}, tokens + accept counts identical {tok_same}, all identical {fd is None}"
+                + ("" if fd is None else f", first difference round {fd[0]} user {fd[1]} {fd[2]}")
+            )
+        res["runs"][k] = cmp
+        json.dump(res, open(OUT, "w"), indent=1)
+    ok = all(c["n1_vs_g1"]["tokens_m_same"] for c in res["runs"].values())
+    det = all(c["n1_vs_n2"]["tokens_m_same"] for c in res["runs"].values())
+    _log(f"SUMMARY B={B}: mono run-to-run tokens identical {det}; GSPLIT (split greedy) tokens identical to mono {ok}")
+    assert det, "the mono path is not deterministic run to run (see GSR lines)"
+    assert ok, "split greedy differs from mono"
