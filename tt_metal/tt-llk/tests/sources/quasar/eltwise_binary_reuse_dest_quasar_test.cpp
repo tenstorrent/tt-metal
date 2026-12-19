@@ -71,8 +71,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                // Phase 1 datacopy consumes SrcA once per output tile.
-                _perf_unpack_loop_set_valid<true /*set_a*/, false /*set_b*/>(OUTPUT_TILE_CNT);
+                // Phase 1 datacopy consumes SrcA once per output tile, and SrcB too with a 32-bit Dest (see IS_32B_DEST_EN).
+                _perf_unpack_loop_set_valid<true /*set_a*/, IS_32B_DEST_EN /*set_b*/>(OUTPUT_TILE_CNT);
                 // Phase 2 reuse-dest binary consumes both sources per face.
                 _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(TILE_CNT * num_faces);
             }
@@ -171,7 +171,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                _perf_math_loop_clear_valid<true /*clear_a*/, false /*clear_b*/>(OUTPUT_TILE_CNT);
+                // A 32-bit Dest datacopy is an ELWADD, so unpack phase 1 also feeds SrcB.
+                _perf_math_loop_clear_valid<true /*clear_a*/, is_fp32_dest_acc_en /*clear_b*/>(OUTPUT_TILE_CNT);
                 _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(TILE_CNT * num_faces);
             }
         }
