@@ -79,12 +79,13 @@ def check(job, plugin):
         data = json.loads((job / "offline.json").read_text())
         compare(expected, data["command"], "measurement parameters")
         actual = data["worker"]
-    elif module in ("spec_sweep", "evaluate"):
+    elif module in ("spec_sweep", "evaluate", "check_api", "check_turns", "check_long"):
         serve = release.options(["serve", "--profile", action.profile, "--root", str(action.root)])
         serve.cache = action.cache
         options = launch.options(release.command(serve)[1])
         options.stats = job / "steps.jsonl"
-        options.log_replies = module == "evaluate"
+        options.log_replies = module in ("evaluate", "check_api")
+        options.dev_mode = module in ("check_turns", "check_long")
         actual, argv = server_log(job)
     else:
         raise ValueError(f"Unsupported measurement {module}")
@@ -94,7 +95,7 @@ def check(job, plugin):
         if options.log_replies:
             env["NEMO_REPLY_DIR"] = str(job / "replies")
         compare(command_line(command), command_line(argv), "vLLM arguments")
-        for field in ("MESH_DEVICE", "TT_MODEL_CLASS_OVERRIDES", "VLLM_PLUGINS"):
+        for field in ("MESH_DEVICE", "TT_MODEL_CLASS_OVERRIDES", "VLLM_PLUGINS", "VLLM_SERVER_DEV_MODE"):
             compare(env[field], actual[field], field)
     compare(worker(env), worker(actual), "model settings")
     return (job.name, rev, action.profile, action.action, len(worker(actual)))

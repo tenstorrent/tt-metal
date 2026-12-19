@@ -2,6 +2,7 @@
 """Release audit rejects failed, incomplete and drifted measurements."""
 
 import json
+import shlex
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -51,6 +52,33 @@ class RecordedRun(unittest.TestCase):
         self.log.write_text(self.line + f"end {self.job.name} -9\n")
         with self.assertRaisesRegex(ValueError, "exited"):
             self.run_check()
+
+    def test_validators(self):
+        for action, profile in (("api", "standard"), ("turns", "conversation"), ("stagger", "conversation")):
+            with self.subTest(action=action):
+                replay = ["--load-log", str(self.root)] if action == "turns" else []
+                command = ["python", "-m", release.__name__, action, *replay]
+                self.log.write_text(f"now {'a'*40} {self.job.name} {command}\nend {self.job.name} 0\n")
+                profile_options = release.options(["serve", "--profile", profile])
+                _, args = release.command(profile_options)
+                extra = "--log-replies" if action == "api" else "--dev-mode"
+                options = launch.options([*args, extra])
+                options.stats = self.job / "steps.jsonl"
+                with TemporaryDirectory() as view:
+                    env, argv = launch.command(options, view)
+                if options.log_replies:
+                    env["NEMO_REPLY_DIR"] = str(self.job / "replies")
+
+                def write_log():
+                    tokens = ["env", *(f"{k}={v}" for k, v in env.items()), *map(str, argv)]
+                    (self.job / "output.log").write_text(shlex.join(tokens) + "\n")
+
+                write_log()
+                self.assertEqual(self.run_check()[2:4], (profile, action))
+                env["VLLM_SERVER_DEV_MODE"] = "1" if action == "api" else "0"
+                write_log()
+                with self.assertRaisesRegex(ValueError, "VLLM_SERVER_DEV_MODE"):
+                    self.run_check()
 
     def test_view(self):
         def plan(model, tokenizer, port, pages=32):

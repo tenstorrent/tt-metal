@@ -45,7 +45,7 @@ class Profile:
             "4096",
             "--local-plans",
             "--expert-read",
-            "hidden4_pack",
+            "hidden4_reader_both_pack",
             "--short-read",
             "full64_one",
             "--ring-kib",

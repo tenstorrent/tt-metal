@@ -1406,3 +1406,40 @@ rotations on entry and two MATH-cleared rotations on exit. Separate
 that from restoring matmul initialization per pair. Neither fix is
 verified. Favor the six-worker test first. Diagnostic CPU time
 0.09 h (00:44–00:49 UTC).
+
+### Starting six projection workers at relay registration
+
+The first projection check 1797641936 stopped on a host assertion.
+DRAM accessors encode aligned page size, so the correction groups
+the three 3072-element BF16 tensors and handles 2304 and 1024
+separately, retaining DRAM and layout checks. Host fix 0.012 h.
+
+1797642851 matched both projections on all ranks and all existing
+cache, residual, normalization and update checks. Values below are
+µs per query for a 512-row BF16 launch. Gross is the sum of the
+ordinary W1 and W2 durations minus the measured slowdown when the
+spare workers execute an independent pair concurrently.
+
+| Prefix | W1+W2 | Attention | Six cores | Together | Gross |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 32768 | 1.853 | 5.103 | 3.420 | 5.388 | 1.568 |
+| 262144 | 1.868 | 9.430 | 3.414 | 10.301 | 0.997 |
+| 811008 | 1.857 | 14.349 | 3.426 | 15.402 | 0.804 |
+| 1044480 | 1.854 | 16.278 | 3.420 | 17.243 | 0.889 |
+
+The immediate schedule fell below 1.6 µs/query at long prefixes.
+The full pilot adds 8192 private keys per scanner at 262144 and up.
+With `--six-core --gate-six`, each relay signals one spare worker
+after all 16 consumers register for that shard. The signal is a
+single increment at the existing REGISTER address on the disjoint
+projection core. Both DM processors wait for it before reading any
+activations or weights. Standalone timing omits this dependency.
+Partial, empty and short scans signal immediately. No attention
+processor waits for any projection worker.
+
+Use the 1797642851 command plus `--gate-six`. Allow about 0.25
+µs/query interference at long prefixes to justify trying adjacent
+windows. The CPU checks verified 512 placements, one million
+registration paths and 384 randomized CB schedules. This trial adds
+no production work or buffers. CPU estimate 0.08–0.15 h, actual
+0.04 h (01:15–01:17 UTC).

@@ -39,6 +39,9 @@ static inline void project(InputArgs input_args, OutputArgs output_args) {
 }
 
 void kernel_main() {
+#ifdef DSA_GATE_SIX
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(DSA_GATE_SIX)), 1);
+#endif
     constexpr auto wide = TensorAccessorArgs<0>();
     constexpr auto projected = TensorAccessorArgs<wide.next_compile_time_args_offset()>();
     constexpr auto mixed = TensorAccessorArgs<projected.next_compile_time_args_offset()>();

@@ -170,7 +170,7 @@ def check(mesh, ckpt, args):
         if six:
             from .overlay import Probe
 
-            probe = pair.stage.overlay = Probe(pair, rt)
+            probe = pair.stage.overlay = Probe(pair, rt, gate=args.gate_six)
         src, dst = [allocate(mesh, 3 * n, 3072) for _ in range(2)]
         kv_buffer = compressed_cache(mesh, arena // 32, 32) if args.compressed else allocate(mesh, arena, 512)
         cache = kv_buffer, allocate(mesh, arena, 128), 32
@@ -320,6 +320,7 @@ def main():
     p.add_argument(
         "--paired-scatter", action="store_true", help="Check and time the two-mover baseline on the same full window"
     )
+    p.add_argument("--gate-six", action="store_true", help="Wait for the index pilot before starting projections")
     p.add_argument("--six-core", action="store_true", help="Probe two projections on idle attention workers")
     p.add_argument("--piece", type=int, choices=(128, 256, 512), default=WINDOW)
     p.add_argument("--table-width", type=int, default=0)
@@ -329,6 +330,8 @@ def main():
     p.add_argument("--prefix", type=int, nargs="+", default=[2027, 30720])
     p.add_argument("--parts", action="store_true", help="time individual programs on one 384-row window")
     args = p.parse_args()
+    if args.gate_six and not args.six_core:
+        p.error("--gate-six requires --six-core")
     if args.parts and (args.rows != 384 or args.piece != 128 or not DSA.windows384 or DSA.long_shards):
         p.error("--parts needs the standard --rows 384 --piece 128 layout")
     torch.set_num_threads(4)

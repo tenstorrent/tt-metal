@@ -971,6 +971,8 @@ def bind(
         if record is not None and name == "read.cpp":
             defines.append(("NEMO_RECORD_KEYS", str(record.buffer_address())))
         if name == "multicast.cpp":
+            if gate_peers:
+                defines.append(("DSA_GATE_SIX", "12"))
             if pipeline_ready:
                 defines.append(("PIPELINE_READY", "1"))
             if shared_tiles:
@@ -991,11 +993,20 @@ def bind(
         bfp8_pack_precise=kv.shape[-1] == 272,
     )
 
+    gate_peers = []
     if overlay is not None:
         assert relay_ring and peer_signals and dual_sender and kv.shape[-1] == 512
         assert tokens == 512 and queries == 8 and shards == 6 and n == 96
         extra_kernels, extra_cbs, extra_tensors = overlay.fragment(shared)
         cbs.extend(extra_cbs)
+        if overlay.gate:
+            assert not (relay_pilot or dual_ring) and len(loaders) == len(overlay.spare) == shards
+            assert len(sems) == 13 and multicast_index and shared_tiles
+            # The relay's REGISTER address is also valid on the disjoint
+            # projection workers, where slot 12 is a single ready bit.
+            gate_grid = staging.merge(ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in overlay.spare]))
+            sems[12] = ttnn.SemaphoreDescriptor(12, ttnn.CoreType.WORKER, gate_grid, 0)
+            gate_peers = [(c.x << 16) | c.y for c in map(mesh.worker_core_from_logical_core, overlay.spare)]
 
     def build(rank):
         # Runtime args are indexed over each kernel's own bounding box.
@@ -1067,6 +1078,7 @@ def bind(
                         len(packets),
                         *(v for packet in packets for v in packet),
                         *(peers[j::shards] if relay_ring else []),
+                        *([gate_peers[j]] if gate_peers else []),
                     ]
                 if shared_tiles:
                     # Each feeder uses the NoC opposite its multicast

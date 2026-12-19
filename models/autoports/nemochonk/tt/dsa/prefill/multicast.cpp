@@ -93,6 +93,20 @@ void kernel_main() {
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, count_pairs);
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, count_pairs);
 #endif
+#ifdef DSA_GATE_SIX
+    static_assert(READERS == 16 && REGISTER == DSA_GATE_SIX);
+    auto release = [&]() {
+        const auto xy = get_arg_val<uint32_t>(6 + 3 * packets + READERS);
+        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(REGISTER)), 1);
+        noc_async_atomic_barrier();
+    };
+    // No registration occurs on an empty stream. A short scan without
+    // the full pilot benefits from starting both projections immediately.
+    const bool defer = count_pairs && start >= 262144;
+    if (!defer) {
+        release();
+    }
+#endif
     // No final pair exists on an empty or partial window.
     if (count_pairs == 0) {
         return;
@@ -108,6 +122,11 @@ void kernel_main() {
     ring::alternate<odd>(count_pairs, shard, stream_keys, source, pt, send);
 #else
     noc_semaphore_wait(words(get_semaphore(REGISTER)), READERS);
+#ifdef DSA_GATE_SIX
+    if (defer) {
+        release();
+    }
+#endif
 #ifdef RELAY_RING
     relay::publish(2 * count_pairs, 6 + 3 * packets, send);
 #else

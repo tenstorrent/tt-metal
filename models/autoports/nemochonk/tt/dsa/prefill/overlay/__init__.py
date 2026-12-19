@@ -15,7 +15,8 @@ from ..stage import allocate
 class Overlay:
     """Independent W1 for the next window and W2 for the previous window."""
 
-    def __init__(self, pair, tensors):
+    def __init__(self, pair, tensors, *, gate=False):
+        self.gate = gate
         self.pair = pair
         self.tensors = tensors
         assert pair.dsa and not pair.decode.bfp8 and pair.decode.readers == 3
@@ -25,11 +26,12 @@ class Overlay:
         assert all(t.shape[-2] == 512 and t.dtype == ttnn.bfloat16 for t in tensors)
         assert len({t.buffer_address() for t in tensors}) == len(tensors)
 
-    def fragment(self, busy):
+    def fragment(self, busy, *, standalone=False):
         size = self.pair.mesh.compute_with_storage_grid_size()
         cores = [ttnn.CoreCoord(x, y) for y in range(size.y) for x in range(size.x)]
         spare = [c for c in cores if not busy.contains(c)]
         assert len(spare) == 6 and (size.x, size.y) == (11, 10)
+        self.spare = spare
         grid = core_set(spare)
         vc = {(b, r): v for _, b, r, v in self.pair.layout.assignments}
         weights = self.pair.decode.weights
@@ -58,6 +60,7 @@ class Overlay:
                 compile_time_args=list(ct),
                 runtime_args=rt,
                 config=cfg,
+                defines=[("DSA_GATE_SIX", "12")] if self.gate and not standalone and name != "compute" else [],
             )
 
         config = ttnn.ComputeConfigDescriptor(
@@ -74,11 +77,11 @@ class Overlay:
 
 
 class Probe(Overlay):
-    def __init__(self, pair, rt):
+    def __init__(self, pair, rt, *, gate=False):
         self.rt = rt
         mesh = pair.mesh
         x, nx, up, mixed, down = buffers = [allocate(mesh, 512, n) for n in (3072, 3072, 2304, 1024, 3072)]
-        super().__init__(pair, buffers)
+        super().__init__(pair, buffers, gate=gate)
         for t in (x, nx, mixed):
             rt.put(t, torch.randn(512, t.shape[-1], dtype=torch.bfloat16))
         self.reference = [allocate(mesh, 512, n) for n in (2304, 3072)]
@@ -92,9 +95,11 @@ class Probe(Overlay):
         rt.sync()
 
     def fragment(self, busy):
-        kernels, cbs, tensors = super().fragment(busy)
+        kernels, cbs, tensors = super().fragment(busy, standalone=True)
         program = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
         self.alone = lambda: ttnn.generic_op(tensors, program)
+        if self.gate:
+            return super().fragment(busy)
         return kernels, cbs, tensors
 
     def poison(self):
