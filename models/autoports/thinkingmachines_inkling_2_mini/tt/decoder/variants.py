@@ -38,6 +38,7 @@ VARIANTS = (
     "INK_GROUP_AHEAD",
     "INK_MOE_PLANES",
     "INK_MOE_FOLD",
+    "INK_MOE_ALL_ACT",
     "INK_MOE_FINE_A",
     "INK_MOE_MASK_LOW",
     "INK_MOE_WEIGHT_MASK",
@@ -493,6 +494,7 @@ EXPERT_MASKS = frozenset(
     {
         "INK_MOE_PLANES",
         "INK_MOE_FOLD",
+        "INK_MOE_ALL_ACT",
         "INK_MOE_CACHE",
         "INK_MOE_AHEAD",
         "INK_MOE_SUM",

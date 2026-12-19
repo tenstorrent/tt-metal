@@ -102,6 +102,69 @@ def exercise(net, cache, opts, fixture):
 
         observed.append(torch.cat((relative(residual, "residual"), relative(out, "output")), dim=1))
 
+    def diagnose():
+        # Every comparison starts at a private page boundary. Only the
+        # first token is live in that page, so repetition leaves all
+        # historical attention and convolution inputs unchanged.
+        def states(plan):
+            return torch.stack(
+                [
+                    ttnn.to_torch(ttnn.get_device_tensors(t)[0])[0].clone()
+                    for pair in zip(plan.residuals, plan.outputs, strict=True)
+                    for t in pair
+                ]
+            )
+
+        batch.execute()
+        reference = host(batch.logits)[0]
+        expected = states(batch)
+        print("fork batch vs prompt", int((reference != logits[at]).sum()), flush=True)
+
+        def difference(label, plan):
+            plan.execute()
+            output = host(plan.logits)[0]
+            delta = (states(plan) - expected).abs()
+            mismatch = (delta != 0).any(dim=1).nonzero().flatten()
+            first = int(mismatch[0]) if len(mismatch) else -1
+            print(
+                "fork drift",
+                label,
+                "first",
+                (first // 2, ("attention", "expert")[first % 2]) if first >= 0 else None,
+                "max",
+                float(delta[first].max()),
+                "count",
+                int((delta[first] != 0).sum()),
+                "logits",
+                int((output != reference).sum()),
+                "vs prompt",
+                int((output != logits[at]).sum()),
+                flush=True,
+            )
+
+        difference("primary", solo)
+        for trial in opts.fork_trials:
+            flags = opts.variant
+            if trial in ("full", "both"):
+                skip = {"INK_TINY_HEADS", "INK_HEAD_CACHE", "INK_DENSE_HEADS", "INK_PREFETCH_HEAD_PLANES"}
+                flags = (*(k for k in flags if k not in skip), "INK_TYPED_PLANES")
+            if trial in ("activation", "both"):
+                flags = (*flags, "INK_MOE_ALL_ACT")
+            if trial == "plain":
+                skip = {"INK_FOLD_QKV", "INK_EXPAND_UNROLL", "INK_QKV_PAIR", "INK_QKV_LOAD"}
+                flags = tuple(k for k in flags if k not in skip)
+            print("fork warm", trial, flush=True)
+            control = Plan(net, cache, 1, 2048, variant=schedule(flags, 1), hybrid=True)
+            try:
+                control.update(ids[at : at + 1], positions[at : at + 1], forks[:1])
+                control.eager()
+                ttnn.synchronize_device(mesh)
+                control.capture()
+                difference(trial, control)
+            finally:
+                control.close()
+        torch.testing.assert_close(reference, logits[at], atol=0, rtol=0)
+
     try:
         if diagnostic:
             gold = [load(diagnostic / f"layer_{v:02d}.pt") for v in range(len(VISITS))]
@@ -169,6 +232,8 @@ def exercise(net, cache, opts, fixture):
             torch.testing.assert_close(routes, expected[:, i : i + k], atol=0, rtol=0)
             torch.testing.assert_close(got, logits[i : i + k], atol=0, rtol=0)
         print("all routes and logits exact", n, flush=True)
+        if opts.fork_trials:
+            diagnose()
         results = []
         for plan in (solo, batch):
             step = timer(mesh, plan.execute, 5)
@@ -230,6 +295,7 @@ if __name__ == "__main__":
         p.add_argument(f"--{name}-planes", type=int, default=1, choices=(1, 2, 4, 8))
     p.add_argument("--datasets", nargs="+", choices=("short", "agent_first"), default=["short", "agent_first"])
     p.add_argument("--layers", type=Path, help="First SWE request layer records from tests.agent_drift")
+    p.add_argument("--fork-trials", nargs="+", choices=("full", "activation", "plain", "both"))
     opts = p.parse_args()
     logging.basicConfig(level=logging.INFO)
     torch.set_num_threads(4)

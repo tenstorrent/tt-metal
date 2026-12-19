@@ -1,4 +1,4 @@
-Current item: qualify folded expert projections against all routes and independent branches | started 2026-12-19 02:39:38 UTC | next: compare measured batch costs against asynchronous SWE deadlines | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
+Current item: trace the first B1 divergence at position 512 | started 2026-12-19 02:41:14 UTC | next: compare short expert variants and corrected router transfer | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3600,3 +3600,5 @@ Use direct placement in the next comparison for its improvement on the 40 local 
 At c97e3aa884e measured step costs, 7 widths give B1/B2/B4 28.35/30.71/24.85 h with p90 agent times of 1072/2501/4420 s. The extra widths save .279/.310/.266 h. The B4 case exceeds 3000 seconds on half the simulated tasks. This older configuration cannot meet the B4 objective. Calibration and replay took ~1 s CPU per configuration. The final forecast will use the joint measurements and the new short eval.
 
 At a1a38dfb1d5 the standalone correction window run failed the optional native conversion comparison after passing physical pages. Native changed about 1.1% of outputs. Exclude it. The exact 32768+512 wide trials measured 13.721 ms baseline, 12.730 ms deferring softmax work, 12.802 ms using the shared base for PV, 12.215 ms with staging and both options. Retain only after full coverage.
+
+**Single-row mismatch.** a1a38dfb1d5 measured .699 s for 579 rows in the full folded expert test. KL .000001418/.000008400, top-1 100%, zero expert set changes. All 579 rows matched narrow B16 chunks exactly, then all 200058 B1 logits differed from the first fork at 512, peak 2.552. Reject until fixed. The new test records the first mismatched attention or expert branch against a simultaneous independent B16 fork before performing the same strict checks. Independently vary the expert handoff, head operand shape and QKV tile construction without changing arithmetic. Estimate .06 h agent, .06 h device. e055f7dd3ac (.0051 h) stopped at the B8 assertion for options meant for B2 and B4. Its single-layer harness passed the options directly. Repeat with per-batch scheduling, keeping the guard.

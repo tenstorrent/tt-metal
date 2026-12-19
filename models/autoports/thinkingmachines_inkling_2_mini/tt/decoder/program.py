@@ -377,7 +377,7 @@ def descriptor(
         compute_flags.append(("INK_MOE_OUTER", "1"))
     if fold:
         compute_flags.append(("INK_MOE_FOLD_PAIR", "1"))
-        if batch > 1:
+        if batch > 1 or "INK_MOE_ALL_ACT" in variant:
             compute_flags.append(("INK_MOE_FOLD_ACT", "1"))
     if dual:
         compute_flags.append(("INK_MOE_WRITER_ROWS", "3"))
