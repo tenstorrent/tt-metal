@@ -104,10 +104,10 @@ the pass count (stable_rows). Measured:
   201.1 / 127.2 (R 1024 / 128 / 512); 40000+5000 55.9 / 61.9 / 55.9; 16397+3000 20.0 / 22.5 / 19.9; 3037+263 7.5 /
   7.3 / 7.3. Its peak lines read 0 ops (memwatch hooks dead in fast runtime mode; fixed in bfd4af40096), so no
   measured peak yet.
-- Default 64M elements (lead's bound: <= +12 % at 64K; 32M is +16-22 %): no change at Lb <= 64K (R <= 1024 gives
-  R x Lb <= 64M there), R 512 at Lb 128K; Lb > 128K goes to the key-chunked path once KCHUNK flips. Peak at 64M
-  elements estimated ~0.5-0.6 GiB per chip (4 bf16 [R, Lb] temporaries of 128 MiB + K / V / kI) vs >= 1.17 GiB free
-  after the pool; to be measured (peaks job after rc_served).
+- Default 32M elements (lead, for the RC; 2107c5dc6c6 had 64M for 10 minutes): serving headroom is 1.06 GiB after
+  traces, served_diag3 died at 48M elements (old pool) and 64M's peak is unmeasured; +16-22 % only on large chunks at
+  48-64K keys. R 1024 up to Lb 32K, 640 at 48K, 512 at 64K, 256 at 128K. 64M (0 % at Lb <= 64K) to be revisited
+  with the measured peaks (job after rc_served).
 
 ## Accuracy found on the way (vs the fp32 golden)
 - Dense prefill y gain 0.978-0.989 on every case (p0b_card3), both paths. mqa_fid (card, fresh 1100): PROJ / SDPA

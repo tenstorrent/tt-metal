@@ -597,10 +597,10 @@ def stable_rows(T: int, nd: int, max_rows_per_chip: int = 1024):
 def _st_elems() -> int:
     """NEMOCHONK_MQA_ST_ELEMS: cap on rows per chip x Lb of the shape-stable path's [R, Lb] temporaries (scores, finite,
     ge, keep, mask: each R Lb elements; served_diag3 died in warm-up on a 96 MiB one at T0 6144, Lb 65536 with a
-    9232-block KV pool). 0 = no cap (R from max_rows_per_chip only). Default 64M (stcap_t2, 73a136faa9c: y chip sum
-    and caches bit-identical at 8M and 32M; per layer at Lb 64K 8M +83-91 %, 32M +16-22 %): binds only past Lb 64K
-    (R <= 1024 there already), so every shape up to 64K keys is the uncapped one; Lb 128K: R 512."""
-    return int(os.environ.get("NEMOCHONK_MQA_ST_ELEMS", str(64 << 20)))
+    9232-block KV pool). 0 = no cap (R from max_rows_per_chip only). Default 32M (lead, for the RC: serving headroom
+    1.06 GiB after traces, 64M's peak unmeasured; stcap_t2, 73a136faa9c: y chip sum and caches bit-identical at 8M and
+    32M; per layer at Lb 64K 8M +83-91 %, 32M +16-22 %): R 1024 up to Lb 32K, 640 at 48K, 512 at 64K, 256 at 128K."""
+    return int(os.environ.get("NEMOCHONK_MQA_ST_ELEMS", str(32 << 20)))
 
 
 def stable_row_cap(Lb: int, max_rows_per_chip: int = 1024) -> int:
