@@ -1827,7 +1827,6 @@ class GLM53StackForCausalLM:
         "supports_device_grammar": DEVICE_GRAMMAR,
         "supports_async_decode": ASYNC_DECODE,
         "supports_async_spec_decode": SPEC_ASYNC,
-        "supports_compact_host_logits": False,
         "supports_selective_host_readback": False,
         # MODEL_CAPABILITIES.md:126 device setup: worker.py:274-281 reads the class attribute before it opens the mesh
         "fabric_config": _fabric_capability(),

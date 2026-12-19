@@ -32,6 +32,7 @@ except ImportError:
 
 import ttnn
 from models.common.llama_models import create_vision_mask
+from models.common.sampling.vocab_sampler import configure_vllm_sampling
 from models.common.utility_functions import is_wormhole_b0, nearest_32
 from models.ttt_compat.tt.generator import Generator, create_submeshes
 from models.ttt_compat.tt.model import Transformer
@@ -495,7 +496,9 @@ class Mistral3ForConditionalGeneration(Generator, SupportsMultiModal):
             model_args.append(model_args_i)
             model.append(model_i)
 
-        return cls(model, model_args, mesh_device)
+        generator = cls(model, model_args, mesh_device)
+        configure_vllm_sampling(generator, model, max_batch_size, decode_only=True)
+        return generator
 
     @property
     def cache_path(self):
@@ -678,7 +681,53 @@ class MllamaForConditionalGeneration(Generator, SupportsMultiModal):
         return allocate_vllm_kv_cache(*args, **kwargs, dp_model=self.model, tt_cache_path=self.cache_path)
 
 
-class LlamaForCausalLM(Generator):
+class _TextGenerator(Generator):
+    """Shared initialization and execution for text-only transformer adapters."""
+
+    @classmethod
+    def initialize_vllm_model(
+        cls,
+        hf_config,
+        mesh_device,
+        max_batch_size,
+        max_seq_len,
+        n_layers=None,
+        tt_data_parallel=1,
+        optimizations: str = "performance",
+    ):
+        tt_model, model_args = initialize_vllm_text_transformer(
+            hf_config,
+            tt_data_parallel,
+            mesh_device,
+            max_batch_size,
+            max_seq_len=max_seq_len,
+            n_layers=n_layers,
+            dtype=ttnn.bfloat8_b,
+            optimizations=(
+                DecodersPrecision.from_string(optimizations)
+                if optimizations is not None
+                else DecodersPrecision.performance
+            ),
+        )
+        generator = cls(tt_model, model_args, mesh_device)
+        configure_vllm_sampling(generator, generator.model, max_batch_size)
+        return generator
+
+    @property
+    def cache_path(self):
+        return self.model_args[0].model_cache_path
+
+    def prefill_forward(self, *args, **kwargs):
+        return super().prefill_forward_text(*args, **kwargs)
+
+    def decode_forward(self, *args, **kwargs):
+        return super().decode_forward(*args, **kwargs)
+
+    def allocate_kv_cache(self, *args, **kwargs):
+        return allocate_vllm_kv_cache(*args, **kwargs, dp_model=self.model, tt_cache_path=self.cache_path)
+
+
+class _ChunkedTextGenerator(_TextGenerator):
     decode_input_update_contract = 1
 
     # Class-level capabilities
@@ -694,6 +743,8 @@ class LlamaForCausalLM(Generator):
         "supports_chunked_prefill": True,
     }
 
+
+class LlamaForCausalLM(_ChunkedTextGenerator):
     @classmethod
     def get_max_tokens_all_users(
         cls,
@@ -715,9 +766,6 @@ class LlamaForCausalLM(Generator):
             tt_data_parallel=tt_data_parallel,
             **kwargs,
         )
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
 
     @classmethod
     def initialize_vllm_model(
@@ -743,52 +791,18 @@ class LlamaForCausalLM(Generator):
                     f"(received {max_seq_len}). Set --max_model_len to {MAX_PROMPT_LEN} or lower in vLLM."
                 )
 
-        tt_model, model_args = initialize_vllm_text_transformer(
+        return super().initialize_vllm_model(
             hf_config,
-            tt_data_parallel,
             mesh_device,
             max_batch_size,
-            max_seq_len=max_seq_len,
+            max_seq_len,
             n_layers=n_layers,
-            dtype=ttnn.bfloat8_b,
-            optimizations=(
-                DecodersPrecision.from_string(optimizations)
-                if optimizations is not None
-                else DecodersPrecision.performance
-            ),
+            tt_data_parallel=tt_data_parallel,
+            optimizations=optimizations,
         )
-        return cls(tt_model, model_args, mesh_device)
-
-    @property
-    def cache_path(self):
-        return self.model_args[0].model_cache_path
-
-    def prefill_forward(self, *args, **kwargs):
-        return super().prefill_forward_text(*args, **kwargs)
-
-    def decode_forward(self, *args, **kwargs):
-        return super().decode_forward(*args, **kwargs)
-
-    def allocate_kv_cache(self, *args, **kwargs):
-        return allocate_vllm_kv_cache(*args, **kwargs, dp_model=self.model, tt_cache_path=self.cache_path)
 
 
-class QwenForCausalLM(Generator):
-    decode_input_update_contract = 1
-
-    # Class-level capabilities
-    model_capabilities = {
-        "supports_prefix_caching": True,
-        "supports_async_decode": True,
-        "supports_sample_on_device": True,
-        "supports_device_grammar": True,
-        "max_device_top_k": 32,
-        # prefill_forward_single_user_text already routes a nonzero start_pos to
-        # the chunked SDPA, and the generator floors the offset to what that op
-        # needs, so a prompt split across engine steps needs no new prefill code.
-        "supports_chunked_prefill": True,
-    }
-
+class QwenForCausalLM(_ChunkedTextGenerator):
     @classmethod
     def get_max_tokens_all_users(
         cls,
@@ -818,51 +832,8 @@ class QwenForCausalLM(Generator):
             **kwargs,
         )
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
 
-    @classmethod
-    def initialize_vllm_model(
-        cls,
-        hf_config,
-        mesh_device,
-        max_batch_size,
-        max_seq_len,
-        n_layers=None,
-        tt_data_parallel=1,
-        optimizations: str = "performance",
-    ):
-        tt_model, model_args = initialize_vllm_text_transformer(
-            hf_config,
-            tt_data_parallel,
-            mesh_device,
-            max_batch_size,
-            max_seq_len=max_seq_len,
-            n_layers=n_layers,
-            dtype=ttnn.bfloat8_b,
-            optimizations=(
-                DecodersPrecision.from_string(optimizations)
-                if optimizations is not None
-                else DecodersPrecision.performance
-            ),
-        )
-        return cls(tt_model, model_args, mesh_device)
-
-    @property
-    def cache_path(self):
-        return self.model_args[0].model_cache_path
-
-    def prefill_forward(self, *args, **kwargs):
-        return super().prefill_forward_text(*args, **kwargs)
-
-    def decode_forward(self, *args, **kwargs):
-        return super().decode_forward(*args, **kwargs)
-
-    def allocate_kv_cache(self, *args, **kwargs):
-        return allocate_vllm_kv_cache(*args, **kwargs, dp_model=self.model, tt_cache_path=self.cache_path)
-
-
-class CohereForCausalLM(Generator):
+class CohereForCausalLM(_TextGenerator):
     """Command-R / Command-A family (HF model_type "cohere").
 
     Minimal text-only dense wrapper, same shape as QwenForCausalLM. All
@@ -880,64 +851,8 @@ class CohereForCausalLM(Generator):
         "max_device_top_k": 32,
     }
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
 
-    @classmethod
-    def initialize_vllm_model(
-        cls,
-        hf_config,
-        mesh_device,
-        max_batch_size,
-        max_seq_len,
-        n_layers=None,
-        tt_data_parallel=1,
-        optimizations: str = "performance",
-    ):
-        tt_model, model_args = initialize_vllm_text_transformer(
-            hf_config,
-            tt_data_parallel,
-            mesh_device,
-            max_batch_size,
-            max_seq_len=max_seq_len,
-            n_layers=n_layers,
-            dtype=ttnn.bfloat8_b,
-            optimizations=DecodersPrecision.from_string(optimizations)
-            if optimizations is not None
-            else DecodersPrecision.performance,
-        )
-        return cls(tt_model, model_args, mesh_device)
-
-    @property
-    def cache_path(self):
-        return self.model_args[0].model_cache_path
-
-    def prefill_forward(self, *args, **kwargs):
-        return super().prefill_forward_text(*args, **kwargs)
-
-    def decode_forward(self, *args, **kwargs):
-        return super().decode_forward(*args, **kwargs)
-
-    def allocate_kv_cache(self, *args, **kwargs):
-        return allocate_vllm_kv_cache(*args, **kwargs, dp_model=self.model, tt_cache_path=self.cache_path)
-
-
-class MistralForCausalLM(Generator):
-    decode_input_update_contract = 1
-
-    # Class-level capabilities
-    model_capabilities = {
-        "supports_prefix_caching": True,
-        "supports_async_decode": True,
-        "supports_sample_on_device": True,
-        "supports_device_grammar": True,
-        "max_device_top_k": 32,
-        # prefill_forward_single_user_text already routes a nonzero start_pos to
-        # the chunked SDPA, and the generator floors the offset to what that op
-        # needs, so a prompt split across engine steps needs no new prefill code.
-        "supports_chunked_prefill": True,
-    }
-
+class MistralForCausalLM(_ChunkedTextGenerator):
     @classmethod
     def get_max_tokens_all_users(
         cls,
@@ -959,49 +874,6 @@ class MistralForCausalLM(Generator):
             tt_data_parallel=tt_data_parallel,
             **kwargs,
         )
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-    @classmethod
-    def initialize_vllm_model(
-        cls,
-        hf_config,
-        mesh_device,
-        max_batch_size,
-        max_seq_len,
-        n_layers=None,
-        tt_data_parallel=1,
-        optimizations: str = "performance",
-    ):
-        tt_model, model_args = initialize_vllm_text_transformer(
-            hf_config,
-            tt_data_parallel,
-            mesh_device,
-            max_batch_size,
-            max_seq_len=max_seq_len,
-            n_layers=n_layers,
-            dtype=ttnn.bfloat8_b,
-            optimizations=(
-                DecodersPrecision.from_string(optimizations)
-                if optimizations is not None
-                else DecodersPrecision.performance
-            ),
-        )
-        return cls(tt_model, model_args, mesh_device)
-
-    @property
-    def cache_path(self):
-        return self.model_args[0].model_cache_path
-
-    def prefill_forward(self, *args, **kwargs):
-        return super().prefill_forward_text(*args, **kwargs)
-
-    def decode_forward(self, *args, **kwargs):
-        return super().decode_forward(*args, **kwargs)
-
-    def allocate_kv_cache(self, *args, **kwargs):
-        return allocate_vllm_kv_cache(*args, **kwargs, dp_model=self.model, tt_cache_path=self.cache_path)
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -1102,7 +974,9 @@ class Gemma3ForConditionalGeneration(HybridAttentionForCausalLM, SupportsMultiMo
             model_args.append(model_args_i)
             model.append(model_i)
 
-        return cls(model, model_args, mesh_device)
+        generator = cls(model, model_args, mesh_device)
+        configure_vllm_sampling(generator, generator.model, max_batch_size)
+        return generator
 
     @property
     def cache_path(self):
@@ -1222,7 +1096,9 @@ class Exaone4_5_ForConditionalGeneration(HybridAttentionForCausalLM):
             if optimizations is not None
             else DecodersPrecision.performance,
         )
-        return cls(tt_model, model_args, mesh_device)
+        generator = cls(tt_model, model_args, mesh_device)
+        configure_vllm_sampling(generator, generator.model, max_batch_size)
+        return generator
 
     @property
     def cache_path(self):
@@ -1290,6 +1166,7 @@ class GptOssForCausalLM(HybridAttentionForCausalLM):
         "supports_async_decode": True,
         "supports_sample_on_device": True,
         "max_device_top_k": 32,
+        # Older plugins need both declarations to process the same rows they read.
         "supports_compact_host_logits": True,
         "supports_selective_host_readback": True,
     }

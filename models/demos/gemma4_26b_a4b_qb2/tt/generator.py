@@ -8,10 +8,13 @@ import time
 from types import SimpleNamespace
 
 import torch
+from loguru import logger
 from transformers import AutoTokenizer
 
 import ttnn
 from models.common.sampling.generator import (
+    DEVICE_SEED_MAX,
+    FULL_VOCAB_SEED_MAX,
     SamplingGenerator,
     SamplingParams,
     _hash_request_seed_to_device_seed,
@@ -128,7 +131,7 @@ class Gemma4Generator:
         self.counters[counter] = self.counters.get(counter, 0) + 1
 
     def _validate_sampling(self, params):
-        formatted = format_sampling_params(params, 32)
+        formatted = format_sampling_params(params, 32, clamp_top_k=self.sampler.tt_sampling.ttnn_sampler is None)
         if any(formatted.enable_log_probs) or any(value > 0 for value in formatted.num_logprobs):
             raise ValueError("The common log-probability implementation does not support this TP4 mesh")
         if self.host_sampling and (
@@ -145,9 +148,9 @@ class Gemma4Generator:
         """Set request sampling state before binding/capturing a decode trace.
 
         Per-slot parameter lists use the common sampler's 32-lane padding.
-        Device-owned seeds advance in the model trace, so the common sampler's
-        host request-seed manager remains inactive. Optional seed offsets restore
-        that device increment sequence when a scheduler rebuilds the batch.
+        TTNN advances full-vocabulary counters in the sampling trace. The
+        bounded sampler advances seeds in the model trace. Scheduler positions
+        restore the appropriate stream after a batch change.
         """
         formatted = self._validate_sampling(params)
         if not _reuse_trace:
@@ -163,36 +166,43 @@ class Gemma4Generator:
         ):
             self._release_trace()
             self.prefill_prepared = None
-        self._reset_sampling_seeds(formatted.seed, seed_offsets)
         self.sampler.reset_sampling_params(formatted)
+        self._reset_sampling_seeds(formatted.seed, seed_offsets)
         if prompt_tokens is not None:
             self.sampler.reset_prompt_tokens(prompt_tokens, slots=slots)
         self.sampler.reset_output_state()
 
     def _reset_sampling_seeds(self, request_seeds, seed_offsets=None):
+        wide = getattr(self.sampler.tt_sampling, "ttnn_sampler", None)
         if seed_offsets is not None:
             seed_offsets = torch.as_tensor(seed_offsets)
+            minimum = -1 if wide is not None else 0
             if (
                 seed_offsets.ndim != 1
                 or seed_offsets.numel() > len(request_seeds)
                 or seed_offsets.dtype not in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
-                or (seed_offsets < 0).any()
+                or (seed_offsets.long() < minimum).any()
             ):
-                raise ValueError("seed_offsets must be a nonnegative integer vector within the sampler batch")
-        seeds = torch.tensor(
-            [
-                _hash_request_seed_to_device_seed(int(seed) if seed is not None else secrets.randbits(63), 0)
-                for seed in request_seeds
-            ],
-            dtype=torch.int32,
-        )
+                raise ValueError("Invalid seed offsets for the sampler batch")
+        limit = FULL_VOCAB_SEED_MAX if wide is not None else DEVICE_SEED_MAX
+        seeds = [
+            _hash_request_seed_to_device_seed(int(seed) if seed is not None else secrets.randbits(63), 0, limit=limit)
+            for seed in request_seeds
+        ]
+        if wide is not None:
+            positions = seed_offsets.tolist() if seed_offsets is not None else [0] * len(request_seeds)
+            active = [i for i, pos in enumerate(positions) if pos >= 0]
+            counters = [max(pos, 0) for pos in positions] + [0] * (len(request_seeds) - len(positions))
+            wide.prepare(seeds, active, counters=counters)
+            return
+        seeds = torch.tensor(seeds, dtype=torch.int32)
         if seed_offsets is not None:
             seeds[: seed_offsets.numel()] += seed_offsets.to(dtype=torch.int32)
         self._copy(seeds, self.sampler.tt_sampling.seeds_tt_tensor, "request_seed_refreshes")
 
     def restore_sampling_state(self, params, *, prompt_tokens=None, output_tokens=None, seed_offsets=None):
         """Restore scheduler row state with unchanged parameters and trace bindings."""
-        if self.sampled_mode:
+        if self.sampled_mode or self.sampler.tt_sampling.ttnn_sampler is not None:
             self._reset_sampling_seeds(self._validate_sampling(params).seed, seed_offsets)
         if prompt_tokens is not None:
             self.sampler.reset_prompt_tokens(prompt_tokens)
@@ -296,8 +306,8 @@ class Gemma4Generator:
 
         Prefill has compact parameter rows; decode pads them to max_num_seqs.
         Their repr differs even when the live request has unchanged sampling.
-        The model graph also fixes whether device seeds advance, so that mode
-        must match independently of the sampler's persistent parameter values.
+        Only the bounded model graph fixes whether device seeds advance.
+        Full-vocabulary sampling owns both programs outside the model graph.
         """
         if (
             (self.prefill_prepared is None and not allow_eager_prefill)
@@ -307,8 +317,9 @@ class Gemma4Generator:
             return False
         formatted = self._validate_sampling(params)
         temperatures = params.temperature if isinstance(params.temperature, list) else [params.temperature]
+        same_mode = self._trace_sampled_mode == any(value != 0 for value in temperatures)
         return (
-            self._trace_sampled_mode == any(value != 0 for value in temperatures)
+            (self.sampler.tt_sampling.ttnn_sampler is not None or same_mode)
             and not self.sampler._penalties_active
             and not self.sampler._log_probs_active
             and all(value == 0 for value in formatted.presence_penalty)
@@ -379,6 +390,9 @@ class Gemma4Generator:
         else:
             ttnn.execute_trace(self.mesh, self.prefill_trace_id, cq_id=0, blocking=False)
             ttnn.execute_trace(self.mesh, self.prefill_sampling_trace_id, cq_id=0, blocking=False)
+            wide = self.sampler.tt_sampling.ttnn_sampler
+            if wide is not None and ttnn.CONFIG.enable_comparison_mode:
+                wide.state.check_errors()
             self.counters["prefill_replays"] = self.counters.get("prefill_replays", 0) + 1
         self.last_log_probs = None
         return state["output"]
@@ -531,7 +545,7 @@ class Gemma4Generator:
         )
         ttnn.plus_one(self.positions, skip_negative_entries=True)
         ttnn.plus_one(self.cache_positions, skip_negative_entries=True)
-        if self.sampled_mode and not self._trace_returns_logits:
+        if self.sampled_mode and not self._trace_returns_logits and self.sampler.tt_sampling.ttnn_sampler is None:
             ttnn.plus_one(self.sampler.tt_sampling.seeds_tt_tensor)
         return self._sampler_logits(logits)
 
@@ -587,6 +601,23 @@ class Gemma4Generator:
     def _format_tokens(self):
         self.sampler.format_public_tokens()
 
+    def _prepare_sampling_traces(self, logits, *, capture):
+        # Warm both programs before the model trace owns allocator addresses.
+        # The common sampler uses separate warmup controls and keys traces by short.
+        wide = self.sampler.tt_sampling.ttnn_sampler
+        selected = wide.state if wide is not None else None
+        try:
+            for state in wide.states.values() if wide is not None else (None,):
+                if wide is not None:
+                    wide.state = state
+                if capture:
+                    self.sampler.capture_trace(logits, tt_out_tok=self.tokens, skip_precompile=True)
+                else:
+                    self.sampler.precompile(logits, tt_out_tok=self.tokens)
+        finally:
+            if wide is not None:
+                wide.state = selected
+
     def _capture(self, *, return_logits=False):
         self._trace_returns_logits = return_logits
         self._trace_sampled_mode = self.sampled_mode
@@ -595,10 +626,11 @@ class Gemma4Generator:
         initial_tokens = ttnn.clone(self.tokens)
         initial_positions = ttnn.clone(self.positions)
         initial_cache_positions = ttnn.clone(self.cache_positions)
-        initial_seeds = None if return_logits else ttnn.clone(self.sampler.tt_sampling.seeds_tt_tensor)
+        bounded = not return_logits and self.sampler.tt_sampling.ttnn_sampler is None
+        initial_seeds = ttnn.clone(self.sampler.tt_sampling.seeds_tt_tensor) if bounded else None
         warmed = self._forward()
         if not return_logits:
-            self.sampler.precompile(warmed, tt_out_tok=self.tokens)
+            self._prepare_sampling_traces(warmed, capture=False)
         ttnn.copy(initial_tokens, self.tokens)
         ttnn.copy(initial_positions, self.positions)
         ttnn.copy(initial_cache_positions, self.cache_positions)
@@ -609,7 +641,7 @@ class Gemma4Generator:
         self.trace_logits = self._forward()
         ttnn.end_trace_capture(self.mesh, self.trace_id, cq_id=0)
         if not return_logits:
-            self.sampler.capture_trace(self.trace_logits, tt_out_tok=self.tokens, skip_precompile=True)
+            self._prepare_sampling_traces(self.trace_logits, capture=True)
             self._capture_prefill()
         ttnn.copy(initial_tokens, self.tokens)
         ttnn.copy(initial_positions, self.positions)
@@ -697,6 +729,13 @@ class Gemma4Generator:
             sampled = self.sampler.sample(self.trace_logits, tt_out_tok=self.tokens, enable_trace=True)
             self.last_log_probs = sampled[1] if isinstance(sampled, tuple) else None
             self.counters["sampling_replays"] = self.counters.get("sampling_replays", 0) + 1
+            if self.counters["sampling_replays"] == 1:
+                wide = self.sampler.tt_sampling.ttnn_sampler
+                if wide is not None:
+                    program = "short" if wide.state.short else "general"
+                    active_k = (k for k, active in zip(wide.k, wide.active, strict=True) if active)
+                    max_k = max(active_k, default=0)
+                    logger.info(f"Gemma4 26B first decode sampling replay: program={program} max_top_k={max_k}")
         return self.tokens
 
     def _record_token(self):

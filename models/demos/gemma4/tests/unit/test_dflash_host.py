@@ -140,16 +140,36 @@ def test_declares_the_contract_rail(adapter):
             assert dflash["supports_async_decode"] is False and dflash["supports_async_spec_decode"] is False
 
 
-def _plugin_sampling_router():
-    """The plugin's ``SamplingInputBatch`` and ``TTModelRunner``, or a skip.
-
-    The routing under test is plugin code. The tt-metal unit-test image has
-    only the conftest's ``vllm_tt_plugin`` stub, so these tests run where the
-    plugin is installed or on PYTHONPATH.
-    """
+def _contract_samples_on_device(adapter, temperature, top_k, presence_penalty=0.0):
+    """Route one real plugin batch when the plugin is installed alongside TT-Metal."""
     input_batch = pytest.importorskip("vllm_tt_plugin.input_batch")
     model_runner = pytest.importorskip("vllm_tt_plugin.model_runner")
-    return input_batch.SamplingInputBatch, model_runner.TTModelRunner
+    from vllm.sampling_params import SamplingParams
+    from vllm_tt_plugin.request_state import CachedRequestState
+
+    batch = input_batch.InputBatch(max_num_reqs=1, max_model_len=32, vocab_size=262144, block_sizes=[32])
+    batch.add_request(
+        CachedRequestState(
+            req_id="request",
+            prompt_token_ids=[1],
+            output_token_ids=[],
+            mm_features=None,
+            block_ids=([0],),
+            num_computed_tokens=1,
+            sampling_params=SamplingParams(temperature=temperature, top_k=top_k, presence_penalty=presence_penalty),
+            generator=None,
+        )
+    )
+    runner = SimpleNamespace(
+        seeded_sampling_policy=None,
+        sample_on_device_mode="decode_only",
+        num_devices=8,
+        tt_data_parallel_size=1,
+        model=SimpleNamespace(model_capabilities=adapter.Gemma4DFlashContractForCausalLM.model_capabilities),
+        model_config=SimpleNamespace(logits_processors=[]),
+        input_batch=batch,
+    )
+    return model_runner.TTModelRunner.check_perform_device_sampling(runner, True, False)
 
 
 @pytest.mark.parametrize(
@@ -163,55 +183,11 @@ def _plugin_sampling_router():
     ],
 )
 def test_contract_sampled_top_k_uses_host_when_the_device_cannot_honor_it(adapter, temperature, top_k, device_sampling):
-    SamplingInputBatch, TTModelRunner = _plugin_sampling_router()
-
-    sampling = SamplingInputBatch(1)
-    sampling.temperature[0] = temperature
-    sampling.top_k[0] = top_k
-    runner = SimpleNamespace(
-        # The plugin runner reads its seeded-sampling policy before the top-k rule (None = device default).
-        seeded_sampling_policy=None,
-        sample_on_device_mode="decode_only",
-        num_devices=8,
-        tt_data_parallel_size=1,
-        model=SimpleNamespace(model_capabilities=adapter.Gemma4DFlashContractForCausalLM.model_capabilities),
-        model_config=SimpleNamespace(logits_processors=[]),
-        input_batch=SimpleNamespace(
-            sampling=sampling,
-            req_id_to_index={"request": 0},
-            no_penalties=True,
-            no_allowed_token_ids=True,
-            max_num_logprobs=None,
-        ),
-    )
-
-    assert TTModelRunner.check_perform_device_sampling(runner, True, False) is device_sampling
+    assert _contract_samples_on_device(adapter, temperature, top_k) is device_sampling
 
 
 def test_contract_penalty_request_uses_host_sampler(adapter):
-    SamplingInputBatch, TTModelRunner = _plugin_sampling_router()
-
-    sampling = SamplingInputBatch(1)
-    sampling.temperature[0] = 0.7
-    sampling.top_k[0] = 2
-    runner = SimpleNamespace(
-        # The plugin runner reads its seeded-sampling policy before the top-k rule (None = device default).
-        seeded_sampling_policy=None,
-        sample_on_device_mode="decode_only",
-        num_devices=8,
-        tt_data_parallel_size=1,
-        model=SimpleNamespace(model_capabilities=adapter.Gemma4DFlashContractForCausalLM.model_capabilities),
-        model_config=SimpleNamespace(logits_processors=[]),
-        input_batch=SimpleNamespace(
-            sampling=sampling,
-            req_id_to_index={"request": 0},
-            no_penalties=False,
-            no_allowed_token_ids=True,
-            max_num_logprobs=None,
-        ),
-    )
-
-    assert TTModelRunner.check_perform_device_sampling(runner, True, False) is False
+    assert not _contract_samples_on_device(adapter, 0.7, 2, presence_penalty=0.5)
 
 
 @pytest.mark.parametrize("value", ["1", "true"])

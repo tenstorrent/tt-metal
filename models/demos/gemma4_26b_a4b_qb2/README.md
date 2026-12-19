@@ -41,6 +41,10 @@ Set `EXTRA_MODELS_DIR` to `models/demos` and select architecture
 `TTGemma4A4BForCausalLM`. The model entrypoint is
 `models.demos.gemma4_26b_a4b_qb2.tt.generator_vllm:Gemma4ForCausalLM`.
 
+With device sampling enabled, vLLM can use the full vocabulary. Greedy requests and batches with top_k up to 64 use the short sampling program. One larger or unrestricted draw selects the general program. Standalone generation retains its existing sampler.
+
+Set `GEMMA4_26B_ALLOW_HOST_SAMPLING=1` for `sample_on_device_mode="decode_only"`, CPU sampling or any request that can fall back to the CPU, including requests with penalties. In decode-only mode vLLM needs host logits on the first token of every request.
+
 The selected BFP8 precision policy is fixed by `config/precision.json`.
 Experiment logs and bring-up artifacts remain in the Agentic Research
 repository.

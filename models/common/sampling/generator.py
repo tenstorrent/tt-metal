@@ -20,10 +20,12 @@ from .full_vocab import NO_TOP_K, has_request_seed
 from .tt_log_probs import LogProbsResult
 from .tt_penalties import TTPenalties
 from .tt_sampling import TTSampling
+from .vocab_sampler import FullVocabSampler, clamp_top_k
 
 MAX_UINT32 = 2**32 - 1
 # MAX_UINT32 is reserved as the device skip sentinel; keep real seeds in a bounded positive range.
 DEVICE_SEED_MAX = 1_000_000
+FULL_VOCAB_SEED_MAX = MAX_UINT32 - 1
 _UINT64_MASK = (1 << 64) - 1
 
 
@@ -38,7 +40,7 @@ def _acknowledge_trace_buffers_corruptible(bucket, value):
     trace_allocation_tracker.acknowledge_corruptible(value)
 
 
-def _hash_request_seed_to_device_seed(seed: int, counter: int, salt: int = 0) -> int:
+def _hash_request_seed_to_device_seed(seed: int, counter: int, salt: int = 0, *, limit: int = DEVICE_SEED_MAX) -> int:
     """Derive a stable per-token device seed from a request seed.
 
     The device sampling op accepts bounded positive seeds, while vLLM
@@ -58,7 +60,7 @@ def _hash_request_seed_to_device_seed(seed: int, counter: int, salt: int = 0) ->
     value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & _UINT64_MASK
     value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & _UINT64_MASK
     value = (value ^ (value >> 31)) & _UINT64_MASK
-    return (value % DEVICE_SEED_MAX) + 1
+    return (value % limit) + 1
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,7 @@ class _TraceKey:
     full_vocab: bool
     grammar_on: bool
     bucket: int | None = None
+    full_vocab_short: bool | None = None
 
 
 # ``all_configs`` sweeps the ordinary sampler axes for one selected grammar
@@ -154,6 +157,41 @@ class SamplingGenerator:
         )
         self._slot_state_requires_authoritative_reload = False
 
+    def can_sample_full_vocab(self) -> bool:
+        """Check the loaded sampler before allocating any trace workspaces."""
+        sampler = self.tt_sampling
+        if getattr(sampler, "full_vocab_enabled", False):
+            reason = "Gumbel sampling is already enabled"
+        elif sampler.max_batch_size != 32:
+            reason = f"expected 32 sampling slots, got {sampler.max_batch_size}"
+        elif sampler._sampling_dp != 1:
+            reason = f"sampling spans {sampler._sampling_dp} data parallel groups"
+        elif sampler.sub_core_grids is not None:
+            reason = "sampling uses a restricted core grid"
+        elif sampler.log_probs_calculator._use_topk_logprobs:
+            reason = "device top-k logprobs require the candidate sampler"
+        elif not FullVocabSampler.supports_layout(
+            self.mesh_device, vocab_size=sampler.vocab_size, padded_vocab_size=sampler.padded_vocab_size
+        ):
+            reason = (
+                f"unsupported mesh {self.mesh_device.shape}, grid {self.mesh_device.compute_with_storage_grid_size()}, "
+                f"vocabulary {sampler.vocab_size} padded to {sampler.padded_vocab_size}"
+            )
+        else:
+            return True
+        logger.info(f"FullVocabSampler unavailable: {reason}")
+        return False
+
+    def enable_full_vocab_sampling(self):
+        """Install both TTNN workspaces before capturing any model traces."""
+        sampler = self.tt_sampling
+        if self._trace_states or sampler.ttnn_sampler is not None:
+            raise RuntimeError("Enable full-vocabulary sampling once, before trace capture")
+        if not self.can_sample_full_vocab():
+            raise ValueError("The loaded sampler layout does not support full-vocabulary sampling")
+        sampler.ttnn_sampler = FullVocabSampler(self.mesh_device, sampler.vocab_size, sampler.padded_vocab_size)
+        sampler._force_argmax_sampling = False
+
     def _new_trace_state(self):
         return {"id": None, "input": None, "output": None, "kwargs": {}}
 
@@ -171,6 +209,7 @@ class SamplingGenerator:
         grammar_on: bool = False,
         full_vocab: bool = False,
     ):
+        wide = getattr(getattr(self, "tt_sampling", None), "ttnn_sampler", None)
         key = _TraceKey(
             penalties_on=penalties_on,
             log_probs_on=log_probs_on,
@@ -178,6 +217,7 @@ class SamplingGenerator:
             full_vocab=full_vocab,
             grammar_on=grammar_on,
             bucket=self._active_trace_bucket,
+            full_vocab_short=wide.state.short if wide is not None else None,
         )
         slot = self._trace_states.get(key)
         if slot is None:
@@ -284,7 +324,10 @@ class SamplingGenerator:
         # assert on condition that seed is not None
         assert seed is not None, "sampling_params must be formatted (seed should be a list, not None)"
         self.seed_manager.reset_seed(seed, empty_slots)
-        self.seed_manager.get_new_values(empty_slots, replicate_seeds=replicate_seeds)
+        seeds = self.seed_manager.get_new_values(empty_slots, replicate_seeds=replicate_seeds)
+        full_vocab = getattr(self.tt_sampling, "ttnn_sampler", None)
+        if full_vocab is not None:
+            full_vocab.prepare(seeds, None if replicate_seeds else empty_slots, prefill=True)
         if prompt_tokens is not None:
             self.reset_prompt_tokens(prompt_tokens)
         self.reset_output_state()
@@ -324,18 +367,15 @@ class SamplingGenerator:
             max_batch_size = self.tt_sampling.max_batch_size
 
             # The full-vocab path needs to see which rows ask for no top-k filter.
-            clamp_top_k = not getattr(self.tt_sampling, "full_vocab_enabled", False)
+            clamp = clamp_top_k(self.tt_sampling)
             if chunks_per_model == 1:
-                formatted_params = format_sampling_params(
-                    sampling_params_chunks[0], max_batch_size, clamp_top_k=clamp_top_k
-                )
+                formatted_params = format_sampling_params(sampling_params_chunks[0], max_batch_size, clamp_top_k=clamp)
                 self.reset_sampling_params(formatted_params)
             else:
                 # Row-sharded case: format each chunk to max_batch_size,
                 # concatenate, then upload one merged parameter set.
                 formatted_chunks = [
-                    format_sampling_params(chunk, max_batch_size, clamp_top_k=clamp_top_k)
-                    for chunk in sampling_params_chunks
+                    format_sampling_params(chunk, max_batch_size, clamp_top_k=clamp) for chunk in sampling_params_chunks
                 ]
                 concat_fields = {}
                 for field in SAMPLING_PARAM_FIELDS:
@@ -519,16 +559,24 @@ class SamplingGenerator:
         if all_configs or self._penalties_active:
             logits = self._copy_warmup_logits(logits)
 
+        wide = getattr(self.tt_sampling, "ttnn_sampler", None)
+        saved_state = wide.state if wide is not None else None
         if not all_configs:
-            self._run_sampling(
-                logits,
-                penalties_on=self._penalties_active,
-                grammar_on=grammar_on,
-                tt_out_tok=tt_out_tok,
-                count_tokens=compile_token_update,
-            )
-            if compile_token_update:
-                self.reset_penalty_counts()
+            try:
+                if wide is not None:
+                    wide.state = wide.warmup[saved_state.short]
+                self._run_sampling(
+                    logits,
+                    penalties_on=self._penalties_active,
+                    grammar_on=grammar_on,
+                    tt_out_tok=tt_out_tok,
+                    count_tokens=compile_token_update,
+                )
+                if compile_token_update:
+                    self.reset_penalty_counts()
+            finally:
+                if wide is not None:
+                    wide.state = saved_state
             return
 
         log_probs = self.tt_sampling.log_probs_calculator
@@ -552,7 +600,7 @@ class SamplingGenerator:
                     continue
                 # Models that disable force-argmax never reach that program, and it is not runnable
                 # under their sub-device config (untilize with sub_core_grids=None).
-                if force_argmax and not self.tt_sampling._allow_force_argmax_sampling:
+                if wide is None and force_argmax and not self.tt_sampling._allow_force_argmax_sampling:
                     continue
                 # A model whose mesh layout the penalty program does not support
                 # sets _allow_penalties_sampling=False (default True elsewhere).
@@ -565,11 +613,14 @@ class SamplingGenerator:
                 ):
                     continue
                 self._penalties_active = penalties_on
-                # Set the flags directly: reset_params() would re-derive them from k/p/temp and overwrite
-                # the live request params, and only the flags select the program being compiled.
-                self.tt_sampling._force_argmax_sampling = force_argmax
-                if hasattr(self.tt_sampling, "_full_vocab_sampling"):
-                    self.tt_sampling._full_vocab_sampling = full_vocab
+                # Both samplers have two programs. For full vocabulary, sweep
+                # general and short in place of legacy top-k and force-argmax.
+                if wide is not None:
+                    wide.state = wide.warmup[force_argmax]
+                else:
+                    self.tt_sampling._force_argmax_sampling = force_argmax
+                    if hasattr(self.tt_sampling, "_full_vocab_sampling"):
+                        self.tt_sampling._full_vocab_sampling = full_vocab
                 log_probs.set_log_probs_mode(log_probs_on, num_logprobs=0)
                 self._run_sampling(
                     logits,
@@ -583,11 +634,20 @@ class SamplingGenerator:
         finally:
             self._penalties_active = saved_penalties
             self.tt_sampling._force_argmax_sampling = saved_force_argmax
+            if wide is not None:
+                wide.state = saved_state
             if hasattr(self.tt_sampling, "_full_vocab_sampling"):
                 self.tt_sampling._full_vocab_sampling = saved_full_vocab
             # Restore through the setter that owns the derived flags rather than re-deriving them here.
             log_probs.set_log_probs_mode(saved_enabled, num_logprobs=saved_num_logprobs)
             self._log_probs_active = log_probs.enable_log_probs
+
+    def _prepare_pending_controls(self):
+        # The serving adapter stages seeds and active slots itself. Direct
+        # callers can also reset parameters and immediately capture or sample.
+        full_vocab = getattr(self.tt_sampling, "ttnn_sampler", None)
+        if full_vocab is not None and full_vocab.dirty:
+            full_vocab.prepare(None, None)
 
     def capture_trace(
         self,
@@ -600,13 +660,14 @@ class SamplingGenerator:
         """
         Capture a trace of the sampling pipeline for the given configuration.
         """
+        self._prepare_pending_controls()
         penalties_on = self._penalties_active
         log_probs_on = getattr(self, "_log_probs_active", False)
         force_argmax = self.tt_sampling.force_argmax_sampling
         full_vocab = getattr(self.tt_sampling, "full_vocab_sampling", False)
         grammar_on = grammar_bitmask is not None
 
-        if grammar_on:
+        if grammar_on and skip_precompile:
             self.tt_sampling.update_grammar_bitmask(grammar_bitmask)
 
         _, slot = self._trace_slot(
@@ -623,18 +684,9 @@ class SamplingGenerator:
                 f"(penalties={penalties_on}, log_probs={log_probs_on}, "
                 f"force_argmax={force_argmax}, full_vocab={full_vocab}, grammar={grammar_on})"
             )
-            # TTPenalties.apply() rewrites its input in place, so compiling on `logits` itself would
-            # leave the capture buffer already penalized and make the first replay penalize it twice.
-            scratch = self._copy_warmup_logits(logits) if penalties_on else logits
-            self._run_sampling(
-                scratch,
-                penalties_on=penalties_on,
-                grammar_on=grammar_on,
-                tt_out_tok=tt_out_tok,
-                count_tokens=False,
-            )
-            if scratch is not logits:
-                ttnn.deallocate(scratch)
+            # Compile on separate controls so first capture does not consume
+            # a request draw. Precompile also protects logits from penalties.
+            self.precompile(logits, tt_out_tok=tt_out_tok, grammar_bitmask=grammar_bitmask)
 
         # Whatever sampling allocates inside the capture window (e.g. the argmax output when no
         # feedback buffer is supplied) belongs to the trace being recorded and must stay allocated
@@ -675,6 +727,8 @@ class SamplingGenerator:
             raise RuntimeError("Trace has not been captured yet.")
 
         ttnn.execute_trace(self.mesh_device, slot["id"], cq_id=self.cq_id, blocking=False)
+        if key.full_vocab_short is not None and ttnn.CONFIG.enable_comparison_mode:
+            self.tt_sampling.ttnn_sampler.state.check_errors()
         return slot["output"]
 
     def sample(
@@ -698,15 +752,19 @@ class SamplingGenerator:
         the trace at capture time, so a replay always performs it.
         """
 
+        self._prepare_pending_controls()
         penalties_on = self._penalties_active
         log_probs_on = getattr(self, "_log_probs_active", False)
         force_argmax = self.tt_sampling.force_argmax_sampling
         full_vocab = getattr(self.tt_sampling, "full_vocab_sampling", False)
         grammar_on = grammar_bitmask is not None
 
-        # Explicit request seeds update a persistent seed tensor every token;
-        # run them directly so trace replay cannot observe stale seed state.
-        use_internal_trace = enable_trace and not self.seed_manager.has_active_request_seed()
+        # Full-vocabulary controls include the per-step seed and are updated
+        # before replay. The legacy sampler keeps its existing eager seed path.
+        use_internal_trace = enable_trace and (
+            getattr(self.tt_sampling, "ttnn_sampler", None) is not None
+            or not self.seed_manager.has_active_request_seed()
+        )
         if use_internal_trace and not count_tokens:
             raise ValueError("count_tokens=False cannot be honoured on a traced sample(); pass enable_trace=False.")
         if not use_internal_trace:
@@ -890,7 +948,6 @@ def format_sampling_params(sampling_params, max_batch_size, *, clamp_top_k: bool
         else:
             temperature[i] = 1 / temperature[i]
 
-        # top_k contract: TT sampling supports up to 32 today.
         # k < 1 means "no restriction" → max (32); k > 32 → capped to 32.
         # Without clamping: "no restriction" → NO_TOP_K and k > 32 stays (TTSampling caps its top-k path itself).
         if top_k[i] < 1:
@@ -1231,18 +1288,26 @@ class SeedManager:
     def _next_unseeded_rng_seed(self) -> int:
         return secrets.randbits(64)
 
+    @property
+    def _uses_full_vocab(self) -> bool:
+        return isinstance(getattr(self.tt_sampling, "ttnn_sampler", None), FullVocabSampler)
+
+    @property
+    def _seed_limit(self) -> int:
+        return FULL_VOCAB_SEED_MAX if self._uses_full_vocab else DEVICE_SEED_MAX
+
     def _next_unseeded_device_seed(self) -> int:
-        return secrets.randbelow(DEVICE_SEED_MAX) + 1
+        return secrets.randbelow(self._seed_limit) + 1
 
     def _next_device_seed_from_rng(self, rng: random.Random) -> int:
-        return rng.randint(1, DEVICE_SEED_MAX)
+        return rng.randint(1, self._seed_limit)
 
     def _next_device_seed_for_slot(self, slot: int) -> int:
         request_seed = self.seeds[slot]
         if request_seed is None:
             return self._next_device_seed_from_rng(self.rngs[slot])
         device_seed = _hash_request_seed_to_device_seed(
-            int(request_seed), self.seed_counters[slot], self.seed_salts[slot]
+            int(request_seed), self.seed_counters[slot], self.seed_salts[slot], limit=self._seed_limit
         )
         self.seed_counters[slot] += 1
         return device_seed
@@ -1508,6 +1573,10 @@ class SeedManager:
     def get_new_values(self, empty_slots=None, replicate_seeds=False):
         """Generate and push new seed values to the device.
 
+        FullVocabSampler receives the returned values directly. Its control
+        pages carry seeds up to MAX_UINT32 - 1 and reserve MAX_UINT32 for SKIP.
+        The separate device copies below apply to the legacy sampler only.
+
         **Seeded path** (``_seed_active=True``):
         Advances each active slot seed state and copies the new values to
         the device every step. Explicit request seeds produce slot-independent
@@ -1557,6 +1626,9 @@ class SeedManager:
                 assert len(empty_slots) == 1, "Cannot replicate seeds if empty_slots is not length 1"
                 new_seeds = self.max_batch_size * [new_seeds[empty_slots[0]]]
 
-        self.write_device_seed_values(new_seeds)
+        # FullVocabSampler.prepare uploads these values in its control pages.
+        # Only the legacy manual_seed path consumes a separate seed tensor.
+        if not self._uses_full_vocab:
+            self.write_device_seed_values(new_seeds)
         self._reseted = False
         return tuple(new_seeds)

@@ -240,10 +240,7 @@ pytest models/demos/gpt_oss/tests/unit/test_model.py -v       # Full model accur
 
 ### Host sampling readback
 
-GPT-OSS declares `supports_compact_host_logits` and
-`supports_selective_host_readback` for the vLLM plugin. The plugin supplies
-`sample_rows` in scheduled request order. Host processing preserves this order
-and returns independently owned FP32 logits without vocabulary padding.
+GPT-OSS declares `supports_selective_host_readback` for the vLLM plugin. The plugin supplies the same `sample_rows` in scheduled request order to both readback and host processing. GPT-OSS returns independently owned FP32 logits in this order without vocabulary padding. GPT-OSS also declares `supports_compact_host_logits` for older plugins that check host processing separately.
 
 Model construction prepares the selective readback programs before any trace
 is captured. Reads use aligned power-of-two slot ranges, clipped at the batch

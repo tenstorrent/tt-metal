@@ -8,6 +8,7 @@ import torch
 
 import ttnn
 from models.common.hf_layer_type_attention import layer_type_attention
+from models.common.sampling.vocab_sampler import log_sampler_selection, vllm_sampling_mode
 from models.demos.gemma4_26b_a4b_qb2.tt.generator import Gemma4Generator
 
 
@@ -62,7 +63,20 @@ class Gemma4ForCausalLM:
             raise ValueError("Expected the Gemma 4 26B A4B checkpoint")
         generator = Gemma4Generator(mesh_device, max_seq_len=max_seq_len)
         generator.model.precision_summary()
-        return cls(generator, max_batch_size)
+        adapter = cls(generator, max_batch_size)
+        mode = vllm_sampling_mode()
+        if mode is None:
+            reason = "device sampling mode unset or vLLM configuration unavailable"
+        elif not generator.sampler.can_sample_full_vocab():
+            reason = "unsupported sampling layout"
+        else:
+            generator.sampler.enable_full_vocab_sampling()
+            adapter.model_capabilities = adapter.model_capabilities.copy()
+            del adapter.model_capabilities["max_device_top_k"]
+            log_sampler_selection(adapter, mode, "FullVocabSampler", "eligible TP4 layout")
+            return adapter
+        log_sampler_selection(adapter, mode, "bounded", reason)
+        return adapter
 
     @classmethod
     def get_max_tokens_all_users(cls, max_model_len=262144, max_num_seqs=32, **kwargs):
@@ -311,8 +325,8 @@ class Gemma4ForCausalLM:
                 gen.sampler.reset_output_state(output_tokens)
             else:
                 prompt_tokens = tokens.masked_fill(positions >= prompt_lengths, -1)
-                # Seed each sample by its absolute logit position. The pinned
-                # plugin supplies positions, but not generated-token counts.
+                # Seed each sample by its absolute logit position, including
+                # when the plugin supplies no generated-token counts.
                 gen.configure_sampling(
                     sampling_params,
                     prompt_tokens=prompt_tokens,
@@ -382,12 +396,14 @@ class Gemma4ForCausalLM:
             return self._read_host_logits(logits, len(start_pos))
         signature = repr(sampling_params)
         if reset_batch or signature != self._sampling_signature:
-            # _forward increments before sampling. Reanchor at position - 1
-            # when scheduler rows change; steady-state traces advance on device.
-            # This also handles preemption without per-request host RNG state.
-            seed_offsets = (torch.as_tensor(start_pos).flatten() - 1).clamp_min(0)
+            # TTNN draws at the current position. Only the bounded model trace
+            # increments the seed before sampling and needs a one-step offset.
+            wide = getattr(gen.sampler.tt_sampling, "ttnn_sampler", None)
+            seed_offsets = torch.as_tensor(start_pos).flatten()
+            if wide is None:
+                seed_offsets = (seed_offsets - 1).clamp_min(0)
             if signature != self._sampling_signature:
-                eager_decode = self._has_eager_decode_trace()
+                eager_decode = self._has_eager_decode_trace() or wide is not None
                 reuse_trace = (gen.prefill_prepared is not None or eager_decode) and gen.can_reuse_serving_decode(
                     sampling_params, allow_eager_prefill=eager_decode
                 )

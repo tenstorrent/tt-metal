@@ -88,6 +88,9 @@ class WarmupForwardMixin:
 
         return sampling_configs
 
+    def _create_decode_sampling_params(self, can_sample_on_device, batch_size, greedy_only=False):
+        return self._create_sampling_params(can_sample_on_device, batch_size, greedy_only=greedy_only)
+
     def _create_decode_warmup_inputs(self, max_batch_size, num_blocks):
         tokens = torch.zeros(max_batch_size, 1, dtype=torch.int32)
         start_pos = torch.zeros(max_batch_size, dtype=torch.int32)
@@ -109,7 +112,9 @@ class WarmupForwardMixin:
         """
         This function is called by vLLM
         """
-        sampling_params = self._create_sampling_params(can_sample_on_device, max_batch_size, greedy_only=greedy_only)
+        sampling_params = self._create_decode_sampling_params(
+            can_sample_on_device, max_batch_size, greedy_only=greedy_only
+        )
 
         tokens, start_pos, page_table = self._create_decode_warmup_inputs(max_batch_size, num_blocks)
 
