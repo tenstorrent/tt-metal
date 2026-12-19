@@ -224,6 +224,9 @@ def test_lossy_candidates(mesh_device, precision, mode, refine, index, tmp_path)
     def record(name: str, result: dict, info: dict, ref: dict | None, base_t: dict | None) -> None:
         out_dir = output_dir(tmp_path, f"lossy_{tag}_{name}")
         write_video(result["video"], result["fps"], out_dir, result["audio"], result["audio_sample_rate"])
+        # the latents, for comparisons across runs (e.g. low precision against lossless)
+        torch.save({k: result[k] for k in ("video_latent", "audio_latent", "preview_latent") if k in result},
+                   os.path.join(out_dir, "latents.pt"))  # fmt: skip
         t = info["timings"]
         line = {"config": name, "tag": tag, "mode": mode, "precision": precision, "refine": refine,
                 "settings": {k: str(v) for k, v in _settings(name).items()},
