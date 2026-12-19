@@ -1005,3 +1005,13 @@ Setup: root 8aff7cec027, `QWEN4_DECODE_BUCKETS=1,32`, concurrency 2. Run dir: ev
   42 resumptions at positions 2,042-172,192; all at > 2K belong to the 25 answers longer than 20K tokens. Those score 15/25 (60%) vs
   159/173 (91.9%) for the rest, but length tracks difficulty (hard graduate: 8/17 long vs 59/65 short), so this does not separate a
   preemption effect; recompute re-prefills the same tokens (prefill path, KL-bounded vs decode-built KV).
+
+### 7.17 API suite with MOE_RT_STATIC=1 (apitest1, 2026-12-19 19:05-19:29Z, device 24 min, logs/apitest1.log)
+- Root 9374bd2b5c1, eval env (7.15) + `MOE_RT_STATIC=1`, 262144, buckets 1,8,32, `--enable-prompt-embeds`; tt-inference-server
+  024254b, llm_module/test_vllm_chat_completions.py, `enable_thinking: false` (setup of 7.6).
+- **22/22 pass** with MOE_RT_STATIC=1 (686 s; report logs/api_params_st1). test_non_uniform_seeding alone 3/3 pass.
+  Baseline MOE_RT_STATIC=0 on the same root: test_non_uniform_seeding alone **fails** (as in 7.6).
+- Accuracy vs fp32 (acc_text, free routes, P=128), STATIC=1 vs STATIC=0 on the same root:
+  B=1 headline KL 0.0379 vs 0.0423, p95 0.115 vs 0.124, top-1 95.1% vs 94.4%; B=32 pooled (39,360 positions) KL 0.0275 vs
+  0.0285, p95 0.0743 vs 0.0749, top-1 95.95% vs 95.94%; no slot out of bounds. STATIC=1 is not worse.
+- The long evals (gpqa198, deepswe113 incl. its resume) ran / run with MOE_RT_STATIC=0 (one setup for all 113 tasks).
