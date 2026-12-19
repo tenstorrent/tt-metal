@@ -38,7 +38,21 @@ def combine(tensor, rows):
 
 
 def program(
-    x, w, out, rows, depth, single, local, quad, *, decoder=False, block=False, fold=False, gather=False, half=False
+    x,
+    w,
+    out,
+    rows,
+    depth,
+    single,
+    local,
+    quad,
+    *,
+    decoder=False,
+    block=False,
+    fold=False,
+    gather=False,
+    half=False,
+    expansion=None,
 ):
     import ttnn
 
@@ -69,6 +83,9 @@ def program(
             flags.append(("INK_FOLD_FEW", "1"))
         if gather:
             flags.append(("INK_FOLD_GATHER", "1"))
+    if expansion:
+        assert fold and not gather and expansion in ("bits", "rows")
+        flags.append((f"INK_FOLD_{expansion.upper()}", "1"))
     if half:
         assert decoder and depth == 24
         flags.append(("INK_HALF_WO", "1"))

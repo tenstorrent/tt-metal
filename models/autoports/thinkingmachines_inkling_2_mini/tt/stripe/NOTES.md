@@ -1199,3 +1199,32 @@ of 128-, 512- and 2048-row inputs, including the signed zero encodings.
 The extra 20 offline builds covered the three wide and one narrow
 grouped kernels in half mode without whole-vector PACK spills. About
 0.055 agent h for the extension and host checks.
+
+## Signed decoder replay and vectorized row experiment
+
+The 93906cfac5-1797645375 decoder probe took 0.0119 device h.
+With the 2039f6f991d comparison flags plus --half-wo and INK_TP_SIGNS,
+all 30 comparisons passed at visits 0, 5, 18, 23 and 47 for B1 and
+B16, with full rank and trace checks. The two B1 folds saved 68.64
+and 66.95 µs on controlled visits 18 and 23, and 10.37, 16.19 and
+1.50 µs on 0, 5 and 47. The median per type projects to 1.88 ms per
+B1 step. Including INK_GROUP_AHEAD saved 71.13 µs on the controlled
+median and 14.23 µs on the plain median. Direct B16 comparison with
+the unused B1 code present lost 4.18 and 1.15 µs. The schedule drops
+both options above one row.
+
+The next stage estimate is 0.09 agent h and 0.025 device h.
+INK_FOLD_BITS precomputes eight BF16 masks once per block of six or
+eight K tiles. This avoids copying a different vector predicate
+into v0 before every merge. INK_FOLD_ROWS handles up to four active
+rows in one vector, writing the active rows of lane d consecutively
+before the next lane. The reduction stride changes but its FP32
+ordering stays fixed. At B4 this cuts 32 stores per face to eight
+while the WO and down traffic floors remain 5.12 and 7.68 µs.
+Target 4–10 µs per B4 call against single-row mask expansion and
+0.5–2 µs per B1 call from reusing the mask words. Both modes remain
+isolated in the stage probe. All four widths matched in host checks
+of lane selection, output addressing and inactive rows, including
+random 16-bit payloads in the same bitwise operations. Forty
+offline RISC checks passed without whole-vector PACK spills. About
+0.05 agent h through the offline checks.

@@ -28,28 +28,65 @@ inline vuint16m4_t fold_indices() {
 template <unsigned Tiles>
 static __attribute__((noinline)) void fold_terms(
     const uint16_t* __restrict__ x, uint16_t* __restrict__ masks, unsigned rows) {
-#ifdef INK_FOLD_GATHER
+#if defined(INK_FOLD_GATHER)
     const auto a = fold_indices<0>(), b = fold_indices<2>(), c = fold_indices<4>(), d = fold_indices<6>();
+#elif defined(INK_FOLD_ROWS)
+    const unsigned n = 16 * rows;
+    const auto col = __riscv_vand_vx_u16m8(__riscv_vid_v_u16m8(n), 7, n);
+#elif defined(INK_FOLD_BITS)
+    const auto col = __riscv_vand_vx_u16m2(__riscv_vid_v_u16m2(16), 7, 16);
+    const auto zero = __riscv_vmv_v_x_u16m2(0, 16);
+    const auto mask = [&](unsigned i) {
+        return __riscv_vmerge_vxm_u16m2(zero, 65535, __riscv_vmseq_vx_u16m2_b8(col, i, 16), 16);
+    };
+    const auto m0 = mask(0), m1 = mask(1), m2 = mask(2), m3 = mask(3);
+    const auto m4 = mask(4), m5 = mask(5), m6 = mask(6), m7 = mask(7);
 #else
     const auto col = __riscv_vand_vx_u16m2(__riscv_vid_v_u16m2(16), 7, 16);
 #endif
     for (unsigned j = 0; j < Tiles; ++j) {
         // Faces 0 and 1 carry the leading term. Faces 2 and 3 carry
-        // the correction. Every token occupies four consecutive rows.
+        // the correction. Each token occupies four rows of each face.
+#if defined(INK_FOLD_ROWS) || defined(INK_FOLD_BITS)
+#pragma GCC unroll 1
+#endif
         for (unsigned face = 0; face < 4; ++face) {
+#ifdef INK_FOLD_ROWS
+            // Keep the active tokens together across each mask. A full
+            // four-token group fits one 64-element vector per face.
+            auto dst = masks + j * 2048 + face * 256;
+            auto v = __riscv_vle16_v_u16m8(x + j * 1024 + face * 256, n);
+#pragma GCC unroll 8
+            for (unsigned lane = 0; lane < 8; ++lane) {
+                auto skip = __riscv_vmsne_vx_u16m8_b2(col, lane, n);
+                auto data = __riscv_vmerge_vxm_u16m8(v, 0, skip, n);
+                __riscv_vse16_v_u16m8(dst + lane / 4 * 1024 + lane % 4 * n, data, n);
+            }
+#else
             for (unsigned r = 0; r < rows; ++r) {
                 auto src = x + j * 1024 + face * 256 + r * 16;
                 auto dst = masks + j * 2048 + face * 256 + r * 64;
 #ifdef INK_FOLD_GATHER
-            auto v = __riscv_vle16_v_u16m4(src, 16);
-            __riscv_vse16_v_u16m4(dst, __riscv_vrgather_vv_u16m4(v, a, 32), 32);
-            __riscv_vse16_v_u16m4(dst + 32, __riscv_vrgather_vv_u16m4(v, b, 32), 32);
-            __riscv_vse16_v_u16m4(dst + 1024, __riscv_vrgather_vv_u16m4(v, c, 32), 32);
-            __riscv_vse16_v_u16m4(dst + 1056, __riscv_vrgather_vv_u16m4(v, d, 32), 32);
+                auto v = __riscv_vle16_v_u16m4(src, 16);
+                __riscv_vse16_v_u16m4(dst, __riscv_vrgather_vv_u16m4(v, a, 32), 32);
+                __riscv_vse16_v_u16m4(dst + 32, __riscv_vrgather_vv_u16m4(v, b, 32), 32);
+                __riscv_vse16_v_u16m4(dst + 1024, __riscv_vrgather_vv_u16m4(v, c, 32), 32);
+                __riscv_vse16_v_u16m4(dst + 1056, __riscv_vrgather_vv_u16m4(v, d, 32), 32);
+#elif defined(INK_FOLD_BITS)
+                auto v = __riscv_vle16_v_u16m2(src, 16);
+                __riscv_vse16_v_u16m2(dst, __riscv_vand_vv_u16m2(v, m0, 16), 16);
+                __riscv_vse16_v_u16m2(dst + 16, __riscv_vand_vv_u16m2(v, m1, 16), 16);
+                __riscv_vse16_v_u16m2(dst + 32, __riscv_vand_vv_u16m2(v, m2, 16), 16);
+                __riscv_vse16_v_u16m2(dst + 48, __riscv_vand_vv_u16m2(v, m3, 16), 16);
+                __riscv_vse16_v_u16m2(dst + 1024, __riscv_vand_vv_u16m2(v, m4, 16), 16);
+                __riscv_vse16_v_u16m2(dst + 1040, __riscv_vand_vv_u16m2(v, m5, 16), 16);
+                __riscv_vse16_v_u16m2(dst + 1056, __riscv_vand_vv_u16m2(v, m6, 16), 16);
+                __riscv_vse16_v_u16m2(dst + 1072, __riscv_vand_vv_u16m2(v, m7, 16), 16);
 #else
-            local::split_row(dst, dst + 1024, __riscv_vle16_v_u16m2(src, 16), col);
+                local::split_row(dst, dst + 1024, __riscv_vle16_v_u16m2(src, 16), col);
 #endif
             }
+#endif
         }
     }
 }
@@ -111,7 +148,14 @@ inline void folded_projection(unsigned active) {
     auto sums = reinterpret_cast<const float*>(partials);
     for (unsigned face = 0; face < 4; ++face) {
         for (unsigned r = 0; r < rows; ++r) {
+#ifdef INK_FOLD_ROWS
+            auto src = sums + face * 256 + r * 16;
+            auto low = rv::add(rv::read(src), rv::read(src + rows * 16));
+            auto high = rv::add(rv::read(src + rows * 32), rv::read(src + rows * 48));
+            rv::save(out + face * 256 + r * 16, rv::add(low, high));
+#else
             rv::save(out + face * 256 + r * 16, local::reduce_rows(sums + face * 256 + r * 64));
+#endif
         }
     }
 #endif

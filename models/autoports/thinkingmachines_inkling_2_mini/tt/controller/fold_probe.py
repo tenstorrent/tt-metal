@@ -41,16 +41,28 @@ def half_input(value):
     return torch.cat(half_pair(value[:16])).view(32, 24, 32).transpose(0, 1).contiguous()
 
 
-def compare(mesh, visit, depth, inputs, weights, expected, widths, *, half=False, merged=None):
+def compare(mesh, visit, depth, inputs, weights, expected, widths, *, half=False, merged=None, expand=False):
     bank = put(mesh, weights, tile=True)
     count = 24 if depth == 36 else 72
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([count, 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
 
-    def run(x, *, fold=False, gather=False, trace=True):
+    def run(x, *, fold=False, mode="merge", trace=True):
         desc = program(
-            x, bank, out, 1, depth, False, True, True, decoder=depth == 24, fold=fold, gather=gather, half=half
+            x,
+            bank,
+            out,
+            1,
+            depth,
+            False,
+            True,
+            True,
+            decoder=depth == 24,
+            fold=fold,
+            gather=mode == "gather",
+            half=half,
+            expansion=mode if mode in ("bits", "rows") else None,
         )
 
         def launch():
@@ -84,13 +96,13 @@ def compare(mesh, visit, depth, inputs, weights, expected, widths, *, half=False
         assert rel < 1e-5
     for n in widths:
         active = [base + i for base in (0, 16) for i in range(n)]
-        for gather in (False, True):
+        for mode in ("merge", "gather", "bits", "rows") if expand else ("merge", "gather"):
             elapsed = None
             for row in range(16):
                 # Both terms rotate together. Each micro row appears in
                 # every live position, including across the wrap point.
                 rotated = [v.unflatten(1, (2, 16)).roll(-row, 2).flatten(1, 2) for v in inputs]
-                actual, us = run(put(mesh, rotated, tile=True), fold=n, gather=gather, trace=row == 0)
+                actual, us = run(put(mesh, rotated, tile=True), fold=n, mode=mode, trace=row == 0)
                 if us is not None:
                     elapsed = us
                 indices = [base + (i + row) % 16 for base in (0, 16) for i in range(n)]
@@ -100,7 +112,7 @@ def compare(mesh, visit, depth, inputs, weights, expected, widths, *, half=False
                 visit,
                 name,
                 n,
-                "gather" if gather else "merge",
+                mode,
                 round(elapsed, 2),
                 "exact",
                 n * ref.numel(),
@@ -108,7 +120,7 @@ def compare(mesh, visit, depth, inputs, weights, expected, widths, *, half=False
             )
 
 
-def check(mesh, visits, widths, half):
+def check(mesh, visits, widths, half, expand):
     ckpt = Checkpoint(CHECKPOINT)
     golden = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/micro_fp32"
     for visit in visits:
@@ -123,7 +135,7 @@ def check(mesh, visits, widths, half):
                 for x, w in zip(terms, weights, strict=True)
             ]
         )
-        compare(mesh, visit, 24, terms, weights, expected, widths)
+        compare(mesh, visit, 24, terms, weights, expected, widths, expand=expand)
         if half:
             # Alternate TP column signs exactly as in configure_output.
             dense = [output(params, rank) * (-1 if rank % 2 else 1) for rank in range(4)]
@@ -142,12 +154,12 @@ def check(mesh, visits, widths, half):
             merged = torch.cat(
                 [torch.einsum("rk,nkc->nrc", x[:16].double(), w.double()) for x, w in zip(values, dense, strict=True)]
             )
-            compare(mesh, visit, 24, terms, weights, expected, widths, half=True, merged=merged)
+            compare(mesh, visit, 24, terms, weights, expected, widths, half=True, merged=merged, expand=expand)
         if 18 <= visit < 42:
             source, _ = controller_inputs(ckpt, params, saved)
             bank = controller_weights(params).view(4, 576, 32, 32)
             inputs, dense, expected, _ = controller_case(source, bank[:, :288].reshape(4, 8, 1, 1152, 32))
-            compare(mesh, visit, 36, inputs, dense, expected[:, 0], widths)
+            compare(mesh, visit, 36, inputs, dense, expected[:, 0], widths, expand=expand)
 
 
 if __name__ == "__main__":
@@ -155,12 +167,13 @@ if __name__ == "__main__":
     parser.add_argument("--visits", nargs="+", type=int, default=[18, 23, 41, 0, 47])
     parser.add_argument("--widths", nargs="+", type=int, choices=(1, 2, 3, 4), default=[1])
     parser.add_argument("--half", action="store_true")
+    parser.add_argument("--expand", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=33554432)
     try:
-        check(device, args.visits, args.widths, args.half)
+        check(device, args.visits, args.widths, args.half, args.expand)
     finally:
         ttnn.close_mesh_device(device)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
