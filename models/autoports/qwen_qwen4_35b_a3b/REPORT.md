@@ -689,3 +689,6 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   validated with a B=2 bucket (after the evals). Buckets 1,8,32 at 262144: static CB end 0x1727c0 (GDN), lowest
   buffer ≥ 0x176680 → margin ≥ 15.7 KB, so the long evals use buckets 1,8,32 (the earlier 1.7 KB estimate used the
   B=2 CB end).
+- 02:30Z QSA B=1 options c (fold tree) and d (drop the M exchange) closed without building: the leader's fold
+  (~27 µs) is bound by per-tile op overhead, not matmul count or fidelity (LoFi −3 µs, 1×4 block matmuls 0 µs), and
+  dropping the 12.5 µs exchange needs one rescale op per partial tile (99 at B=1) in that same fold, net ≈ 0.
