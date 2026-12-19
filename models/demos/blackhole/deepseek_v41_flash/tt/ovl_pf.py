@@ -131,6 +131,21 @@ def signature(jobs, cores_of):
     ) + (os.environ.get("DSV41_OVL_PF_DELAY_NS", "0"), os.environ.get("DSV41_OVL_PF_INFLIGHT", "0"))
 
 
+def _pad(md):
+    """a DSV41_OVL_PF_PAD_KB (default 32) KiB-per-bank L1 block taken right above the buffers and freed right after them: the L1 tensors
+    the attention allocates after this point (and keeps past moe_compute) land in that hole, above the buffers, where they would sit
+    without the switch. Under the buffers they would push moe_compute's output shard into its static CBs once the buffers are gone.
+    """
+    kb = int(os.environ.get("DSV41_OVL_PF_PAD_KB", "32") or 0)
+    if kb <= 0:
+        return None
+    g = md.compute_with_storage_grid_size()
+    tiles = (kb * 1024 // 2048) * int(g.x) * int(g.y)  # bf16 tiles, interleaved over every bank
+    return ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, 32, 32 * tiles]), ttnn.bfloat16, ttnn.TILE_LAYOUT, md, ttnn.L1_MEMORY_CONFIG
+    )
+
+
 def host(md, progs):
     """the host program (one ProgramDescriptor per chip coordinate in ``progs``) takes the posted jobs: their L1 buffers are allocated
     here and each job's idle cores get the guest kernel. -> (progs with the guest merged in, extra io tensors) or (progs, []) when
@@ -148,6 +163,7 @@ def host(md, progs):
     jobs = [j if (j is not None and parts[k][0]) else None for k, j in enumerate(st["jobs"])]
     if all(j is None for j in jobs):
         return progs, []
+    pad = _pad(md)
     for k, j in enumerate(jobs):
         if j is not None:
             buf = kft_fpf.new_buffer(
@@ -157,6 +173,8 @@ def host(md, progs):
             st["jobs"][k] = dict(j, buf=buf)
             jobs[k] = st["jobs"][k]
             st["hosted"][k] = parts[k][0]
+    if pad is not None:
+        ttnn.deallocate(pad)
     cores_of = [parts[k][0] if j is not None else set() for k, j in enumerate(jobs)]
     g, _ = guest(jobs, cores_of)
     sig = signature(jobs, cores_of)

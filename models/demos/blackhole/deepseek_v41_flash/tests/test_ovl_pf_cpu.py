@@ -90,6 +90,7 @@ def fake(monkeypatch):
     monkeypatch.setattr(ovl_pf, "_acc", lambda t: [7, 0])
     monkeypatch.setattr(kft_fpf, "new_buffer", lambda md, job: Buf())
     monkeypatch.setattr(ttnn, "deallocate", lambda t: setattr(t, "freed", True))
+    monkeypatch.setattr(ttnn, "allocate_tensor_on_device", lambda *a, **k: Buf())  # the L1 pad
     kft_fpf._ARMED.clear()
     ovl_pf._POSTED.clear()
     for k in ("DSV41_OVL_PF_DELAY_NS", "DSV41_OVL_PF_INFLIGHT"):
