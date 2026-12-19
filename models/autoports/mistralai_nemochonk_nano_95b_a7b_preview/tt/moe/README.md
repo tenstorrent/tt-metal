@@ -427,6 +427,17 @@ estimates (latency or compute of the part alone).
 | stats, stats all-gather, rs + norm | -> rn | 14.9 | ~5 | MoE |
 | rn relay, W2s / W_up, z, CCL | -> end | 15-20 | ~6 | framework (W2s could run during the experts) |
 
+Early in-order combine (`NEMO_MOE_COMB_EARLY=1`, 873e2ab; job moe_comb at 39225384b18): measured slower, so it
+stays off. The combine NCRISC releases each worker's partial to the TRISC in worker order as its flag word arrives.
+Expected -5 to -10 us/program. Measured:
+- in-step B=16: partials sent -> combined 15.6 -> 18.6 us, MoE 351.1 -> 356.2 us/program, timeline 18.90 -> 19.08 ms;
+- test_moe_ffn B=16: TIME 383.8 -> 388.6 us;
+- z lines identical, PASS at B=16 and B=1.
+
+The per-worker handoff (flag poll and invalidate, one CB wait and pop per worker, 32 handoffs) costs more than the
+overlap it buys. Only a lower handoff count can help, for example the 4 workers of a bank pre-summing their partials
+(32 -> 8 at the combine) or more combine cores.
+
 Whole step (moe_stepab, test_decode_step at b404fa1, both flags vs off): B=1 5.469 -> 5.309 ms/step (-0.16 ms, about
 28 x 5.7 us); B=16 20.92 -> 20.94 ms/step, so the standalone -12.7 us/program gives nothing in the step. KL and top-1
 were identical on every row (B=1 KL max 2.18e-3; B=16 KL mean 1.09e-3, max 9.28e-3, top-1 248/256).
