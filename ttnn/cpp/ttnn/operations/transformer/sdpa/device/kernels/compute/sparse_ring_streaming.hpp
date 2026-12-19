@@ -269,6 +269,9 @@ static SR_WH_UNPACK_INLINE void res_s1_flush(ResidentStepState<kDst, kMaxMembers
     st.uu_tiles = 0;
 }
 
+// S5's exp: the fast exp with its headroom constant on a 16-bit DEST, the accurate exp on an fp32 DEST.
+constexpr bool kResidentAccurateExp = DST_ACCUM_MODE;
+
 // S5 flush of the compact step: commit the open subtract batch, exp it in DEST on the pack thread (packer ReLU
 // zero, so the subtracted-max underflow packs as 0), pack the units back in place, post the batch's PACK_DONE
 // token if it holds some member's last unit, then issue the P@V (S6) of every member whose completion batch is at
@@ -282,7 +285,8 @@ template <
     uint32_t kMaxMembers,
     uint32_t cb_qkt_im,
     uint32_t cb_v_in,
-    uint32_t cb_prev_out>
+    uint32_t cb_prev_out,
+    uint16_t scale_bf16>
 static SR_WH_UNPACK_INLINE void res_s5_flush(ResidentStepState<kDst, kMaxMembers>& st, const bool final) {
     if (st.uu > 0) {
         tile_regs_commit();
@@ -291,7 +295,11 @@ static SR_WH_UNPACK_INLINE void res_s5_flush(ResidentStepState<kDst, kMaxMembers
         constexpr int iterations = 32;
         constexpr VectorMode vector_mode_exp = VectorMode::None;
         for (uint32_t i = 0; i < st.uu_tiles; ++i) {
-            exp_packthread_tile<true, false, InputClamping::None, iterations>(i, vector_mode_exp);
+            if constexpr (kResidentAccurateExp) {
+                exp_packthread_tile<false, true, InputClamping::None, iterations>(i, vector_mode_exp, scale_bf16);
+            } else {
+                exp_packthread_tile<true, false, InputClamping::None, iterations>(i, vector_mode_exp);
+            }
         }
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         res_pack_units<Sq_chunk_t, cb_qkt_im>(st.unit_g, st.unit_c0, st.unit_cw, st.uu, st.off, st.W, st.pk_w);
@@ -508,7 +516,9 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
     constexpr uint32_t alpha_slots_per_acq = kDst / (2 * Sq_chunk_t);
     static_assert(alpha_slots_per_acq >= 1, "the alpha and the new max of one slot must fit DEST together");
     static_assert(Sq_chunk_t <= kDst, "salad_correct_fused needs one Q chunk column in DEST");
-    constexpr uint16_t scale_bf16 = scale_fp32 >> 16;
+    // bf16 scale multiplier of S3's alpha exp and of S5's accurate exp; rounded to nearest only with the accurate exp.
+    constexpr uint16_t scale_bf16 =
+        kResidentAccurateExp ? (scale_fp32 + 0x7FFFu + ((scale_fp32 >> 16) & 1u)) >> 16 : scale_fp32 >> 16;
 
     ASSERT(n_slots >= 1 && n_slots <= kMaxMembers);
     const auto slot_init = [&](uint32_t g) -> bool { return ((initialized_mask >> slots[g]) & 1u) != 0; };
@@ -672,9 +682,10 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
     // scratch. The step rescales (S3 alpha + S4) only when some initialized row's max grew by more than
     // kLazyThrRaw raw logit units; otherwise the stored max stays and S5 subtracts it, so the exp's input
     // (score - stored max) * scale is <= 16 ln 2, inside the shifted exp's range (see kExpOctaves). A rescale
-    // rounds every member's Float32 slots to bf16 (they pass through the 16-bit DEST), so the threshold makes it
-    // rare: in practice only a row's first steps move its max that far. A slot's first step (uninitialized) only
-    // copies its new max into the slot. Either way S5 subtracts cb_max_in, after the S3 packs are drained.
+    // rounds every member's Float32 slots to bf16 (they pass through the 16-bit DEST; to tf32 with an fp32 DEST),
+    // so the threshold makes it rare: in practice only a row's first steps move its max that far. A slot's first
+    // step (uninitialized) only copies its new max into the slot. Either way S5 subtracts cb_max_in, after the S3
+    // packs are drained.
     constexpr float kScale = __builtin_bit_cast(float, scale_fp32);
     // The host rejects scales that are not finite and positive, so the threshold is positive: the unsigned compare
     // of bf16 bits below orders positive values. A scale so small that the quotient would overflow (below ~3e-38)
@@ -915,22 +926,36 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
     //      member's last unit, so it overlaps the next batch's exp. PACK posts one PACK_DONE token per such batch and
     //      UNPACK takes it before that batch's first P@V, so few tokens are outstanding (capacity 15). The MOPs and
     //      the unpacker's srcA format are re-issued on every stage switch. ----
-    exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
-    // Exp headroom: lowering the fast exp's constant (LREG13) by 256 per octave scales P by exactly 2^-kExpOctaves
-    // (cancelled at normalization) and moves its saturation from 0.72 to kExpOctaves ln 2 + 0.72 above the stored
-    // max, past the rescale threshold.
-    PACK({
-        constexpr uint32_t kExpOctaves = 28;
-        constexpr float exp_c = 32500.818359375f - 256.0f * kExpOctaves;
-        constexpr uint32_t exp_c_bits = __builtin_bit_cast(uint32_t, exp_c);
-        TTI_SFPLOADI(0, 0xA, exp_c_bits & 0xFFFF);
-        TTI_SFPLOADI(0, 0x8, exp_c_bits >> 16);
-        TTI_SFPCONFIG(0, 13, 0);
-    })
+    if constexpr (kResidentAccurateExp) {
+        // The accurate exp covers the scores' range (at most 16 ln 2 above the stored max).
+        exp_packthread_tile_init<false, scale_fp32, InputClamping::None>();
+    } else {
+        exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
+        // Exp headroom: lowering the fast exp's constant (LREG13) by 256 per octave scales P by exactly
+        // 2^-kExpOctaves (cancelled at normalization) and moves its saturation from 0.72 to kExpOctaves ln 2 + 0.72
+        // above the stored max, past the rescale threshold.
+        PACK({
+            constexpr uint32_t kExpOctaves = 28;
+            constexpr float exp_c = 32500.818359375f - 256.0f * kExpOctaves;
+            constexpr uint32_t exp_c_bits = __builtin_bit_cast(uint32_t, exp_c);
+            TTI_SFPLOADI(0, 0xA, exp_c_bits & 0xFFFF);
+            TTI_SFPLOADI(0, 0x8, exp_c_bits >> 16);
+            TTI_SFPCONFIG(0, 13, 0);
+        })
+    }
     CircularBuffer(cb_sum_identity).wait_front(1);
     {
-        constexpr auto s5_flush =
-            res_s5_flush<Sq_chunk_t, vDHt, pv_w, kMaxRuns, kDst, kMaxMembers, cb_qkt_im, cb_v_in, cb_prev_out>;
+        constexpr auto s5_flush = res_s5_flush<
+            Sq_chunk_t,
+            vDHt,
+            pv_w,
+            kMaxRuns,
+            kDst,
+            kMaxMembers,
+            cb_qkt_im,
+            cb_v_in,
+            cb_prev_out,
+            scale_bf16>;
         st.pk_w = 0;  // S2/S3 packed at width 1 through configure_single_tile_pack: unknown to the shared tracker
         for (uint32_t g = 0; g < n_slots; ++g) {
             const uint32_t w = W[g];
