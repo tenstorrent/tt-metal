@@ -30,7 +30,6 @@ from models.tt_dit.pipelines.magi2.step_cache_magi2 import PreviewCacheConfig
 from models.tt_dit.tests.models.magi2.common import FULL_SIZE, checkpoint_dir
 from models.tt_dit.tests.models.magi2.test_performance_magi2 import MESH_PRODUCTION, RUN_PARTS
 from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
-    PROMPT,
     SEED,
     check_frames,
     count_stage_programs,
@@ -147,20 +146,43 @@ def av_offset_ms(frames: np.ndarray, audio: np.ndarray, fps: float, sr: int) -> 
     return {"offset_ms": round(lag * 1000 / fps), "corr": round(c, 4)}
 
 
-def _inputs(mode: str):
+def _prompt_file(name: str) -> str:
+    with open(os.path.join(os.path.dirname(__file__), "prompts", name)) as f:
+        return f.read().strip()
+
+
+REVIEW_PROMPTS = ["fox_t2v.txt", "lighthouse_t2v.txt"] + [
+    f"review_{n}.txt" for n in ("speaker", "drummer", "city_rain", "waves", "cat", "chef", "mountain_car", "fireworks")
+]
+# image-to-video: (image, prompt) — the reference repo's two samples with their prompts, then the ref10 frames
+# ($MAGI2_REF_FRAMES, frames of other MAGI-2 clips) with the prompt of the clip each came from
+REF_FRAME_PROMPTS = {"t2v1": "fox_t2v.txt", "t2v2": "lighthouse_t2v.txt", "i2v": "sample_000", "ref2vid": "sample_000"}
+
+
+def _inputs(mode: str, index: int):
+    """(prompt, images) of review input `index` (0: the full-size test's input)."""
     if mode == "t2v":
-        return PROMPT, None
-    if mode == "i2v":
-        return ref2vid_inputs(1, 1)
-    raise ValueError(mode)
+        return _prompt_file(REVIEW_PROMPTS[index]), None
+    if mode != "i2v":
+        raise ValueError(mode)
+    if index < 2:
+        return ref2vid_inputs(index + 1, 1)
+    frames_dir = os.environ.get("MAGI2_REF_FRAMES")
+    assert frames_dir, "image-to-video inputs 2-9 need MAGI2_REF_FRAMES"
+    frames = sorted(f for f in os.listdir(frames_dir) if f.endswith((".jpeg", ".jpg")))
+    image = frames[index - 2]
+    source = next(v for k, v in REF_FRAME_PROMPTS.items() if f"_{k}_" in image)
+    prompt = _prompt_file(source) if source.endswith(".txt") else ref2vid_inputs(1, 1)[0]
+    return prompt, {"<Figure 1>": os.path.join(frames_dir, image)}
 
 
 @MESH_PRODUCTION
 @pytest.mark.timeout(900)
+@pytest.mark.parametrize("index", range(10), ids=[f"p{i}" for i in range(10)])
 @pytest.mark.parametrize("refine", [True, False], ids=["refine", "preview"])
 @pytest.mark.parametrize("mode", ["t2v", "i2v"])
 @pytest.mark.parametrize("precision", ["low_precision", "lossless"])
-def test_lossy_candidates(mesh_device, precision, mode, refine, tmp_path):
+def test_lossy_candidates(mesh_device, precision, mode, refine, index, tmp_path):
     names = [n for n in os.environ.get("MAGI2_CANDIDATES", "c0.05_w4_mc2_t0").split(",") if n and n != "base"]
     timed = os.environ.get("MAGI2_LOSSY_TIME", "1") == "1"
     base_cfg, base_rcfg = Magi2Config(), Magi2RefinerConfig()
@@ -170,8 +192,8 @@ def test_lossy_candidates(mesh_device, precision, mode, refine, tmp_path):
                          refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"),
                          low_precision=precision == "low_precision")  # fmt: skip
     count_stage_programs(pipe, mesh_device, dram=True)  # logs the DRAM use after each stage
-    prompt, images = _inputs(mode)
-    tag = f"{mode}-{precision}-{'refine' if refine else 'preview'}"
+    prompt, images = _inputs(mode, index)
+    tag = f"{mode}-{precision}-{'refine' if refine else 'preview'}-p{index}"
     results_path = os.path.join(os.environ.get("MAGI2_OUTPUT") or str(tmp_path), "results.jsonl")
 
     def run(name: str) -> tuple[dict, dict]:
