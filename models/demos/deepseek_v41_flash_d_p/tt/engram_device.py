@@ -58,6 +58,8 @@ PAGE = ROW * ROWS_PER_PAGE  # 17408 B
 PAGE_WORDS = PAGE // 4
 STAGE = 320  # staging row stride (64 B aligned DRAM pages)
 BLOCK_ROWS = 1 << 19  # upload block a chip
+BALANCE_TIES = False
+SWAP_NOC = False
 SPLIT_SLOTS = 4  # Reader publishes groups in pairs, so the depth must be even.
 HASH_CORES = 32
 CONVERT_CORES = 24
@@ -1682,6 +1684,14 @@ class EngramLookup:
     def _io(self, ids_in, hist, tail):
         return [ids_in, hist, tail] + [self.out[i] for i in self.layers] + [self.emb_ids, self.status]
 
+    def _port_config(self, proc):
+        if self.fast and SWAP_NOC:
+            return ttnn.DataMovementConfigDescriptor(
+                processor=ttnn.DataMovementProcessor.RISCV_0 if proc == 0 else ttnn.DataMovementProcessor.RISCV_1,
+                noc=ttnn.NOC.NOC_1 if proc == 0 else ttnn.NOC.NOC_0,
+            )
+        return _dm(proc)
+
     def _sender_cores(self):
         return [ttnn.CoreCoord(1 + i, 0) for i in range(1 + 4 * self.links)]
 
@@ -1700,7 +1710,7 @@ class EngramLookup:
             if dc == ch:
                 key = "local"
             else:
-                hops = route(ch, dc, R, C, self.wraps[0], self.wraps[1], 0)
+                hops = route(ch, dc, R, C, self.wraps[0], self.wraps[1], 0, self.fast and BALANCE_TIES)
                 k0 = per_dir.get(hops[0][1], 0)
                 per_dir[hops[0][1]] = k0 + 1
                 key = (hops[0][1], k0 % self.links)  # (the direction's links take its destinations in turn)
@@ -2023,7 +2033,7 @@ class EngramLookup:
                             core_ranges=sender_set,
                             compile_time_args=[self.pkt, self.region] + ta(tabs[0]) + ta(tabs[1]) + ta(self.inbox),
                             runtime_args=rt,
-                            config=_dm(1),
+                            config=self._port_config(1),
                         )
                     )
                 # Sender kernels carry no per-call scalar arguments.
@@ -2089,7 +2099,7 @@ class EngramLookup:
                             + ta(tabs[1])
                             + ta(self.inbox),
                             runtime_args=rt,
-                            config=_dm(0),
+                            config=self._port_config(0),
                         )
                     )
                 prog.kernels = kernels

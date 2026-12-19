@@ -90,7 +90,7 @@ def test_link_assignment() -> None:
 
     from .link_trials import layout
 
-    plan = SimpleNamespace(R=8, C=4, n=32, wraps=(True, True), links=2, split_sender=True)
+    plan = SimpleNamespace(R=8, C=4, n=32, wraps=(True, True), links=2, split_sender=True, fast=True)
     loads = {name: Counter() for name in ("base", "hot", "stripe", "hot:flip", "stripe:flip")}
     for q in range(plan.n):
         chip = divmod(q, plan.C)

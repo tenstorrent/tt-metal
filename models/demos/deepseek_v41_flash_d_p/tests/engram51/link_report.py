@@ -31,7 +31,7 @@ def traffic(cache: Path):
     return demand.sum(2).T.tolist(), packets.tolist()
 
 
-def audit(chips, rows, packets):
+def audit(chips, rows, packets, tie=False):
     assert sorted(chips) == list(range(32))
     loads, injection = Counter(), Counter()
     remote, count = 0, 0
@@ -39,7 +39,7 @@ def audit(chips, rows, packets):
         ch = divmod(q, 4)
         assert tuple(item["chip"]) == ch
         ports, groups = item["ports"], item["destinations"]
-        assert sorted(map(len, groups)) == [1, 1, 1, 1, 6, 6, 8, 8]
+        assert sorted(map(len, groups)) == ([1, 1, 1, 1, 7, 7, 7, 7] if tie else [1, 1, 1, 1, 6, 6, 8, 8])
         assert sorted(d for ds in groups for d in ds) == list(range(32))
         assert len(ports) == len(set(map(tuple, ports))) == 8
         for port, ds in zip(ports, groups):
@@ -48,7 +48,7 @@ def audit(chips, rows, packets):
                 continue
             direction, lane = port
             for d in ds:
-                path = route(ch, divmod(d, 4), 8, 4, True, True, lane)
+                path = route(ch, divmod(d, 4), 8, 4, True, True, lane, tie)
                 assert path[0][1] == direction
                 volume = rows[q][d] * 320 + 128
                 remote += rows[q][d] * 320
@@ -105,12 +105,12 @@ def summarize(path: Path, volumes):
             chips = {}
         if e["kind"] == "layout":
             q = 4 * e["chip"][0] + e["chip"][1]
-            assert q not in chips
-            chips[q] = e
+            # Wait probes also query the plan to identify live records.
+            assert chips.setdefault(q, e) == e
         if e["kind"] == "waits":
             run.setdefault("north_mean_us", []).append(counters(chips, e["metrics"], *volumes))
         if e["kind"] == "checked":
-            run["traffic"] = audit(chips, *volumes)
+            run["traffic"] = audit(chips, *volumes, tie=run["mode"].startswith("tie"))
             key = run["mode"].removesuffix("+waits")
             assert layouts.setdefault(key, chips) == chips
             if key == "base":

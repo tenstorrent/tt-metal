@@ -15,7 +15,16 @@ def layout(groups, ch, name):
     assert len(ports) == 8
     a, b = [ports.index((NORTH, i)) for i in (0, 1)]
     mode, _, placement = name.partition(":")
-    if mode in ("hot", "stripe", "pair"):
+    if mode.startswith("tie"):
+        for k, port in enumerate(ports):
+            if port != "local" and port[0].startswith("Y"):
+                assert len(lists[k]) == 7
+                if mode in ("tiealt", "tiefar", "tie8", "tiediag", "tienear"):
+                    flip = (row + col if mode == "tiediag" else row) % 2
+                    ports[k] = (port[0], port[1] ^ flip)
+                if mode == "tiefar" and port[0] == "Y+" or mode == "tienear" and port[0] == "Y-":
+                    lists[k].reverse()
+    elif mode in ("hot", "stripe", "pair"):
         # Keep all four destinations at the same distance together. In hot
         # and stripe the worker's entire list stays identical across cases.
         ds = lists[a] + lists[b]
@@ -54,6 +63,14 @@ def layout(groups, ch, name):
 def install(patch, name, emit):
     from .probe import ed
 
+    if name.endswith(":swap"):
+        patch.setattr(ed, "SWAP_NOC", True)
+        name = name.removesuffix(":swap")
+    if name.startswith("tie"):
+        assert name in ("tie", "tiealt", "tiefar", "tie8", "tiediag", "tienear")
+        patch.setattr(ed, "BALANCE_TIES", True)
+        if name == "tie8":
+            patch.setattr(ed, "SPLIT_SLOTS", 8)
     if name == "side":
         # Hash cores occupy columns 0..7, rows 1..4. These eight workers
         # use the remaining two columns, on the same 10 x 10 grid.
