@@ -121,7 +121,7 @@ NC = 8  # default number of combine cores (24 / NC latent tiles each; any diviso
 # cb_w tiles: NEMO_MOE_WRING x 96 bfp8 tiles (experts of 2 units; 2 x that many at 4 workers per bank). With 2 the
 # reader can issue expert i only once compute has popped expert i-2, so at B=1 reads and compute (~3.25 us each per
 # expert) alternate instead of overlapping (experts phase 42 us vs a 32.6 us floor); 3 keeps two reads in flight.
-W_RING = int(os.environ.get("NEMO_MOE_WRING", "2")) * 96
+W_RING = int(os.environ.get("NEMO_MOE_WRING", "3")) * 96
 
 
 def f32_bits(v):
