@@ -7,12 +7,12 @@
 #include "create_qkv_heads_device_operation_types.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
-#include <tt-metalium/program_descriptors.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::experimental::prim {
 
 struct CreateQKVHeadsProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const CreateQKVHeadsParams& operation_attributes,
         const CreateQKVHeadsInputs& tensor_args,
         CreateQKVHeadsResult& output);

@@ -145,6 +145,13 @@ void kernel_main() {
     constexpr uint32_t d_out_subblock_w_tail = get_compile_time_arg_val(32);
     using GuRuns = unified_routed_expert_ffn::WeightRuns<GU_SHARD_W>;
     using DRuns = unified_routed_expert_ffn::WeightRuns<D_SHARD_W>;
+    // Weight page addressing, the reader's args 37-40 (see there): stacked weights put expert e's up tiles at
+    // tile-row e * K_gate_tiles, K-row stride GU_ROW_STRIDE, column UP_COL_OFF, and its down tiles at tile-row
+    // e * K_down_tiles of the stacked buffers; per-expert tensors: 0, N_gate_tiles_full, 0.
+    constexpr bool w_stacked = get_compile_time_arg_val(33) != 0;
+    constexpr uint32_t GU_ROW_STRIDE = get_compile_time_arg_val(34);
+    constexpr uint32_t UP_COL_OFF = get_compile_time_arg_val(35);
+    static_assert(!w_stacked || (GU_SHARD_W == 0 && D_SHARD_W == 0), "stacked weights must be DRAM-interleaved");
 
     // This core's weight tile-column window, clipped to the tensor's real N. Both weight reads
     // below walk the same window on every K-row, so it is computed once.
@@ -155,7 +162,7 @@ void kernel_main() {
     const uint32_t down_col_end =
         (down_col0 + per_core_N_d < N_down_tiles_full) ? down_col0 + per_core_N_d : N_down_tiles_full;
 
-    constexpr uint32_t out_accessor_offset = 33;
+    constexpr uint32_t out_accessor_offset = 36;
     constexpr auto out_args = TensorAccessorArgs<out_accessor_offset>();
     const auto out_acc = TensorAccessor(out_args, output_addr, cb_out_buf.get_tile_size());
 
@@ -244,6 +251,9 @@ void kernel_main() {
     for (uint32_t local_expert_id = 0; local_expert_id < experts_per_chip; ++local_expert_id) {
         const auto up_acc =
             TensorAccessor(up_args, get_common_arg_val<uint32_t>(COMMON_UP + local_expert_id), up_tile_bytes);
+        // This expert's first weight tile-row inside the stacked tensors (0 for per-expert tensors).
+        const uint32_t gu_row_base = w_stacked ? local_expert_id * K_gate_tiles : 0;
+        const uint32_t d_row_base = w_stacked ? local_expert_id * K_down_tiles : 0;
         const uint32_t global_expert_id = idx_ptr[local_expert_id];
         // Hybrid dispatch: experts outside this op's band belong to the other routed-expert
         // op and are dropped here exactly like a zero count.
@@ -279,13 +289,12 @@ void kernel_main() {
                     // K-block, so the live slot is base + (up_seq-1)%2 * slot.
                     constexpr uint32_t kUpNumSlots = 2;
                     CircularBuffer cb_in1_up_buf(cb_in1_up);
-                    const uint32_t up_cb_base = cb_in1_up_buf.get_write_ptr();
                     const uint32_t up_slot_bytes = g_in1_block_num_tiles * up_tile_bytes;
                     for (uint32_t kb = 0; kb < num_blocks_gu; ++kb) {
                         ++up_seq;
                         up_go_sem.wait_min(up_seq);
-                        const uint32_t l1_w_up_block_start = up_cb_base + ((up_seq - 1) % kUpNumSlots) * up_slot_bytes;
-                        uint32_t l1_w_up = l1_w_up_block_start;
+                        const uint32_t up_slot_offset = ((up_seq - 1) % kUpNumSlots) * up_slot_bytes;
+                        uint32_t l1_w_up = cb_in1_up_buf.get_write_ptr() + up_slot_offset;
                         // N-OOB hidden padding columns left UNWRITTEN: their up output lands on
                         // a down K position the down matmul never reduces (the compute bounds
                         // its K-loop by real_k_tiles), so stale L1 is dropped.
@@ -293,10 +302,10 @@ void kernel_main() {
                             GuRuns::read(
                                 noc_up,
                                 up_acc,
-                                kb * in0_block_w_gu + k,
-                                N_gate_tiles_full,
-                                up_col0,
-                                up_col_end,
+                                gu_row_base + kb * in0_block_w_gu + k,
+                                GU_ROW_STRIDE,
+                                UP_COL_OFF + up_col0,
+                                UP_COL_OFF + up_col_end,
                                 l1_w_up,
                                 up_tile_bytes);
                             l1_w_up += per_core_N_gu * up_tile_bytes;
@@ -318,14 +327,13 @@ void kernel_main() {
                             CircularBuffer cb_in1_gate_buf(cb_in1_gate);
                             const uint32_t gate_tile_bytes = get_tile_size(cb_in1_gate);
                             const uint32_t gate_slot_bytes = g_in1_block_num_tiles * gate_tile_bytes;
-                            const uint32_t gate_block_start =
-                                cb_in1_gate_buf.get_write_ptr() + ((up_seq - 1) % kUpNumSlots) * gate_slot_bytes;
+                            const uint32_t gate_slot_offset = ((up_seq - 1) % kUpNumSlots) * gate_slot_bytes;
                             // linked=true on both data multicasts and the sem, so the posted
                             // valid-sem write cannot overtake the data (same rationale as the
                             // reader's NoC-0 version this replaces).
                             noc_up.async_write_multicast(
-                                CoreLocalMem<uint32_t>(gate_block_start),
-                                MulticastEndpoint{},
+                                CoreLocalMem<uint32_t>(cb_in1_gate_buf.get_write_ptr() + gate_slot_offset),
+                                cb_in1_gate_buf,
                                 gate_slot_bytes,
                                 in1_num_receivers,
                                 {.offset_bytes = 0},
@@ -333,11 +341,11 @@ void kernel_main() {
                                  .noc_y_start = in1_mc_ny_start,
                                  .noc_x_end = in1_mc_nx_end,
                                  .noc_y_end = in1_mc_ny_end,
-                                 .addr = gate_block_start},
+                                 .offset_bytes = gate_slot_offset},
                                 /*linked=*/true);
                             noc_up.async_write_multicast(
-                                CoreLocalMem<uint32_t>(l1_w_up_block_start),
-                                MulticastEndpoint{},
+                                CoreLocalMem<uint32_t>(cb_in1_up_buf.get_write_ptr() + up_slot_offset),
+                                cb_in1_up_buf,
                                 up_slot_bytes,
                                 in1_num_receivers,
                                 {.offset_bytes = 0},
@@ -345,7 +353,7 @@ void kernel_main() {
                                  .noc_y_start = in1_mc_ny_start,
                                  .noc_x_end = in1_mc_nx_end,
                                  .noc_y_end = in1_mc_ny_end,
-                                 .addr = l1_w_up_block_start},
+                                 .offset_bytes = up_slot_offset},
                                 /*linked=*/true);
                             noc_up.async_writes_flushed();
                             in1_valid_sem.set(1);
@@ -400,7 +408,7 @@ void kernel_main() {
                                 DRuns::read(
                                     noc_up,
                                     down_acc,
-                                    row,
+                                    d_row_base + row,
                                     N_down_tiles_full,
                                     down_col0,
                                     down_col_end,

@@ -71,18 +71,20 @@ static uint32_t compute_L1_usage_for_slice_config(
             continue;
         }
 
-        // EMPTY_SLICE_FIX: a window that receives no input (conv_transpose2d gap rows when the stride exceeds the dilated
-        // kernel, conv2d rows that lie entirely in padding) used to be skipped without advancing the output cursor, so every
-        // later window recomputed the same empty range and the rest of the output was never written (and the L1 estimate
-        // never saw those windows). Grow the window, in steps of the slice rounding, until it reaches an input row or
-        // column (forward first, then backward for a trailing window), so the op computes the gap rows itself.
+        // EMPTY_SLICE_FIX: a window that receives no input (conv_transpose2d gap rows when the stride exceeds the
+        // dilated kernel, conv2d rows that lie entirely in padding) used to be skipped without advancing the output
+        // cursor, so every later window recomputed the same empty range and the rest of the output was never written
+        // (and the L1 estimate never saw those windows). Grow the window, in steps of the slice rounding, until it
+        // reaches an input row or column (forward first, then backward for a trailing window), so the op computes the
+        // gap rows itself.
         const bool slice_by_height = dram_slice_config.slice_type == Op2DSliceConfig::SliceType::DRAM_HEIGHT;
         auto window_has_input = [&](uint32_t ws, uint32_t we) {
-            auto [in_start, in_end] = slice_by_height
-                                          ? op_slice_attr->get_input_slice({ws, 0}, {we, output_width})
-                                          : op_slice_attr->get_input_slice({0, ws}, {output_height, we});
-            const int s = slice_by_height ? static_cast<int>(std::get<0>(in_start)) : static_cast<int>(std::get<1>(in_start));
-            const int e = slice_by_height ? static_cast<int>(std::get<0>(in_end)) : static_cast<int>(std::get<1>(in_end));
+            auto [in_start, in_end] = slice_by_height ? op_slice_attr->get_input_slice({ws, 0}, {we, output_width})
+                                                      : op_slice_attr->get_input_slice({0, ws}, {output_height, we});
+            const int s =
+                slice_by_height ? static_cast<int>(std::get<0>(in_start)) : static_cast<int>(std::get<1>(in_start));
+            const int e =
+                slice_by_height ? static_cast<int>(std::get<0>(in_end)) : static_cast<int>(std::get<1>(in_end));
             const int limit = slice_by_height ? static_cast<int>(input_height) : static_cast<int>(input_width);
             return std::max(0, s) < std::min(limit, e);
         };
@@ -422,18 +424,20 @@ void run_sliced_op(
             continue;
         }
 
-        // EMPTY_SLICE_FIX: a window that receives no input (conv_transpose2d gap rows when the stride exceeds the dilated
-        // kernel, conv2d rows that lie entirely in padding) used to be skipped without advancing the output cursor, so every
-        // later window recomputed the same empty range and the rest of the output was never written (and the L1 estimate
-        // never saw those windows). Grow the window, in steps of the slice rounding, until it reaches an input row or
-        // column (forward first, then backward for a trailing window), so the op computes the gap rows itself.
+        // EMPTY_SLICE_FIX: a window that receives no input (conv_transpose2d gap rows when the stride exceeds the
+        // dilated kernel, conv2d rows that lie entirely in padding) used to be skipped without advancing the output
+        // cursor, so every later window recomputed the same empty range and the rest of the output was never written
+        // (and the L1 estimate never saw those windows). Grow the window, in steps of the slice rounding, until it
+        // reaches an input row or column (forward first, then backward for a trailing window), so the op computes the
+        // gap rows itself.
         const bool slice_by_height = dram_slice_config.slice_type == Op2DSliceConfig::SliceType::DRAM_HEIGHT;
         auto window_has_input = [&](uint32_t ws, uint32_t we) {
-            auto [in_start, in_end] = slice_by_height
-                                          ? op_slice_attr->get_input_slice({ws, 0}, {we, output_width})
-                                          : op_slice_attr->get_input_slice({0, ws}, {output_height, we});
-            const int s = slice_by_height ? static_cast<int>(std::get<0>(in_start)) : static_cast<int>(std::get<1>(in_start));
-            const int e = slice_by_height ? static_cast<int>(std::get<0>(in_end)) : static_cast<int>(std::get<1>(in_end));
+            auto [in_start, in_end] = slice_by_height ? op_slice_attr->get_input_slice({ws, 0}, {we, output_width})
+                                                      : op_slice_attr->get_input_slice({0, ws}, {output_height, we});
+            const int s =
+                slice_by_height ? static_cast<int>(std::get<0>(in_start)) : static_cast<int>(std::get<1>(in_start));
+            const int e =
+                slice_by_height ? static_cast<int>(std::get<0>(in_end)) : static_cast<int>(std::get<1>(in_end));
             const int limit = slice_by_height ? static_cast<int>(input_height) : static_cast<int>(input_width);
             return std::max(0, s) < std::min(limit, e);
         };

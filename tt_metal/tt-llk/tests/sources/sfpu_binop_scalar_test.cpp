@@ -106,15 +106,15 @@ void run_kernel(RUNTIME_PARAMETERS)
 
     auto run_scalar_binop = [](std::uint32_t dst_index)
     {
-        // VectorMode::RC drives four faces (eight rows each), matching the
-        // production add_unary_tile / sub_unary_tile / ... APIs.
+        // VECTOR_MODE selects the faces, as the production add_unary_tile / mul_unary_tile
+        // vector_mode argument does: RC all four, R faces 0 and 1, C faces 0 and 2.
         SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             calculate_binop_with_scalar,
             (APPROX_MODE, SFPU_BINOP_MODE, 8 /* ITERATIONS */, is_fp32_dest_acc_en),
             dst_index,
-            VectorMode::RC,
+            VECTOR_MODE,
             SFPU_UNARY_SCALAR);
     };
 
@@ -132,9 +132,16 @@ void run_kernel(RUNTIME_PARAMETERS)
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
         }
-        else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE && perf_mock_mop<PERF_RUN_TYPE>() && !unpack_to_dest) // Wormhole: one MOP stream (perf.h)
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE && perf_mock_mop<PERF_RUN_TYPE>()) // Wormhole: one MOP stream (perf.h)
         {
-            _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(num_faces * TILE_CNT * LOOP_FACTOR);
+            if (unpack_to_dest && is_32bit_input(formats.math, formats.math))
+            {
+                _perf_math_unpack_to_dest_handshakes(LOOP_FACTOR /*loops*/, TILE_CNT /*tiles*/, MAX_TILES_DEST /*dst_count*/);
+            }
+            else
+            {
+                _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(num_faces * TILE_CNT * LOOP_FACTOR);
+            }
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
@@ -235,6 +242,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         LLK_ASSERT((block_tile < MAX_TILES_DEST), "block_tile exceeds max dest tiles");
                         _llk_pack_<DST_SYNC_MODE, is_fp32_dest_acc_en>(block_tile, L1_ADDRESS(buffer_Res[block_start + block_tile]));
+                    }
+                    // Wormhole: release the dest section as production's tile_regs_release does, so every section starts with drained packers
+                    if constexpr (PERF_PACK_SECTION_RELEASE)
+                    {
+                        _llk_pack_dest_section_done_<DST_SYNC_MODE, is_fp32_dest_acc_en>();
                     }
                 }
             }

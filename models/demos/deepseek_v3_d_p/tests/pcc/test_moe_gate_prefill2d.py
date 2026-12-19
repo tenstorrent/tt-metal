@@ -15,20 +15,16 @@ from loguru import logger
 import ttnn
 from models.demos.deepseek_v3.reference.modeling_deepseek import MoEGate as ReferenceMoEGate
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_flash_config import DeepSeekV4FlashConfig
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
-from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.gpt_oss.modeling_gpt_oss import GptOssTopKRouter
 from models.demos.deepseek_v3_d_p.reference.gpt_oss_120b_config import GptOss120BConfig
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
-from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
-from models.demos.deepseek_v3_d_p.reference.minimax_m2_7.modeling_minimax_m2 import MiniMaxM2SparseMoeBlock
-from models.demos.deepseek_v3_d_p.reference.minimax_m2_7_config import MiniMaxM27Config
-from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
+    fabric2d_device_params,
+    torus_x_device_params,
+    torus_xy_device_params,
+)
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape, ProShape
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     GATE_KEY_PREFIX_DEEPSEEK,
-    GATE_KEY_PREFIX_KIMI_K3,
     create_fabric_router_config,
     create_gate_weights,
     get_max_payload_size,
@@ -60,23 +56,15 @@ from models.demos.deepseek_v3_d_p.utils.transformer_helpers import GOLDEN_LONGBO
 # SCORE_FUNC, so each model is fully described by its config class.
 GATE_MODELS = {
     "dsv3": DeepSeekV3Config,
-    "kimi_k2_7": KimiK27Config,
-    "kimi_k3": KimiK3Config,
-    "glm_5_3": GLM53Config,
-    "minimax_m2_7": MiniMaxM27Config,
     "gpt_oss_120b": GptOss120BConfig,
-    "dsv4_pro": DeepSeekV4ProConfig,
-    "dsv4_flash": DeepSeekV4FlashConfig,
-    "mistral_small_4": MistralSmall4Config,
+    "dsv4_pro": ProShape,
+    "dsv4_flash": FlashShape,
 }
 
 
 def _zero_bias_if_bias_free(gate_model: str, gate_w: dict) -> dict:
     """Zero the correction bias for a router that has none, so the golden matches the real model.
-
-    create_gate_weights always synthesizes a random bias. With a nonzero one the GPT_* path
-    validates GPT-OSS routing (top-k on BIASED logits) rather than Mistral's softmax -> top-k ->
-    renormalize; zeroing it makes the two coincide, which is why Mistral can reuse the GPT modes.
+    A synthetic nonzero correction bias would change the selected experts.
     """
     if not getattr(GATE_MODELS[gate_model], "ROUTER_HAS_CORRECTION_BIAS", True):
         gate_w["e_score_correction_bias"] = torch.zeros_like(gate_w["e_score_correction_bias"])
@@ -137,13 +125,6 @@ _REAL_GATE_SOURCES = {
         ),
         hf_repo="deepseek-ai/DeepSeek-V3",
         key_prefix_template=GATE_KEY_PREFIX_DEEPSEEK,
-    ),
-    # K3's router is the one MoE tensor group the checkpoint leaves unquantized.
-    "kimi_k3": _RealGateSource(
-        env_var="KIMI_K3_HF_MODEL",
-        fallbacks=("/mnt/weka/model-weights/llm/moonshotai/Kimi-K3-mxfp4-2496450e",),
-        hf_repo="moonshotai/Kimi-K3",
-        key_prefix_template=GATE_KEY_PREFIX_KIMI_K3,
     ),
 }
 
@@ -223,6 +204,27 @@ MESH_CONFIGS = [
     ),
 ]
 
+# test_forward_pass also runs the 4x4-stage layout.
+FORWARD_PASS_MESH_CONFIGS = [pytest.param(*p.values, 0, marks=p.marks, id=p.id) for p in MESH_CONFIGS] + [
+    # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-0 line, TP=4 on the axis-1 ring.
+    pytest.param(
+        (4, 4),
+        torus_x_device_params(),
+        2,
+        0,
+        marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+        id="torus-x-4x4",
+    ),
+    pytest.param(
+        (4, 4),
+        torus_xy_device_params(),
+        2,
+        0,
+        marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+        id="torus-xy-4x4",
+    ),
+]
+
 # Blackhole LoudBox puts all 8 P150s on the SP axis, so TP is 1 and the gate does no TP all-reduce.
 LOUDBOX_TP1_MESH_CONFIG = pytest.param(
     (8, 1),
@@ -257,24 +259,10 @@ GALAXY_TP4_MESH_CONFIG = pytest.param(
 REGULAR_GATE_CASES = [
     pytest.param("dsv3", GateComputeMode.HOST_ALL, id="dsv3-host_all"),
     pytest.param("dsv3", GateComputeMode.DEVICE_FP32, id="dsv3-device_fp32"),
-    pytest.param("kimi_k2_7", GateComputeMode.HOST_ALL, id="kimi_k2_7-host_all"),
-    pytest.param("kimi_k2_7", GateComputeMode.DEVICE_FP32, id="kimi_k2_7-device_fp32"),
-    pytest.param("kimi_k3", GateComputeMode.HOST_ALL, id="kimi_k3-host_all"),
-    pytest.param("kimi_k3", GateComputeMode.DEVICE_FP32, id="kimi_k3-device_fp32"),
-    pytest.param("glm_5_3", GateComputeMode.HOST_ALL, id="glm_5_3-host_all"),
-    pytest.param("glm_5_3", GateComputeMode.DEVICE_FP32, id="glm_5_3-device_fp32"),
-    pytest.param("minimax_m2_7", GateComputeMode.HOST_ALL, id="minimax_m2_7-host_all"),
-    pytest.param("minimax_m2_7", GateComputeMode.DEVICE_FP32, id="minimax_m2_7-device_fp32"),
     pytest.param("gpt_oss_120b", GateComputeMode.GPT_HOST, id="gpt_oss_120b-gpt_host"),
     pytest.param("gpt_oss_120b", GateComputeMode.GPT_DEVICE, id="gpt_oss_120b-gpt_device"),
     pytest.param("dsv4_pro", GateComputeMode.DEVICE_FP32, id="dsv4_pro-device_fp32"),
     pytest.param("dsv4_flash", GateComputeMode.DEVICE_FP32, id="dsv4_flash-device_fp32"),
-    # Mistral's router is softmax -> top-4 -> renormalize, which is the GPT-OSS rule: softmax is
-    # monotonic, so top-k on logits equals top-k on softmax, and renormalizing the selected k equals
-    # softmaxing them. The sigmoid device gate cannot express it (moe_grouped_topk.cpp's
-    # parse_score_func takes only sigmoid/sqrtsoftplus), which is why the adapter picks GPT_DEVICE.
-    pytest.param("mistral_small_4", GateComputeMode.GPT_HOST, id="mistral_small_4-gpt_host"),
-    pytest.param("mistral_small_4", GateComputeMode.GPT_DEVICE, id="mistral_small_4-gpt_device"),
 ]
 
 
@@ -287,6 +275,11 @@ def _make_gate_input(config, total_seq_len, allow_real_input: bool) -> torch.Ten
     return torch_input
 
 
+def _gate_input_dims(config) -> tuple:
+    """Tokens (dim 0) sharded over the SP axis, emb dim (-1) over the TP axis."""
+    return (0, -1) if config.ccl_config["DISPATCH_AXIS"] == 0 else (-1, 0)
+
+
 def _shard_gate_input(config, mesh_device, torch_input: torch.Tensor) -> ttnn.Tensor:
     sharded_mem_config = get_input_mem_config(config, mesh_device.shape)
     return ttnn.from_torch(
@@ -297,7 +290,7 @@ def _shard_gate_input(config, mesh_device, torch_input: torch.Tensor) -> ttnn.Te
         layout=ttnn.TILE_LAYOUT,
         mesh_mapper=ttnn.ShardTensor2dMesh(
             mesh_device,
-            dims=(0, -1),  # tensor parallel
+            dims=_gate_input_dims(config),  # tensor parallel
             mesh_shape=mesh_device.shape,
         ),
     )
@@ -330,12 +323,13 @@ def _validate_gate(
     recall_threshold,
     logits_pcc_threshold,
     scores_pcc_threshold,
+    sp_axis: int = 0,
 ):
     """Shared SP-composed recall/PCC validation for indices, logits and weights."""
-    n_sp_devices = mesh_device.shape[0]
-    n_tp_devices = mesh_device.shape[1]
+    n_sp_devices = mesh_device.shape[sp_axis]
+    n_tp_devices = mesh_device.shape[1 - sp_axis]
     seq_len_per_device = reference_logits.shape[0] // n_sp_devices
-    sp_composer = get_sp_mesh_composer(mesh_device)
+    sp_composer = get_sp_mesh_composer(mesh_device, sp_axis)
 
     # SP-replicated checks: compose into [1, n_sp_devices, ...] for validate_composed. Keep the topk
     # indices and their gate scores position-aligned (do NOT sort the indices) so the tie-aware recall
@@ -446,24 +440,6 @@ def _reference_topk(config, gate_model, gate_fallback_mode, gate_w, torch_input)
         router.eval()
         with torch.no_grad():
             _, reference_topk_scores, reference_topk_indices = router(torch_input.float())
-    elif gate_model == "minimax_m2_7":
-        # MiniMax golden from the actual reference routing (route_tokens_to_experts): sigmoid, add
-        # correction bias for selection, top-k, gather unbiased sigmoid, sum-normalize (no route scale).
-        # Called unbound with a duck-typed self so the 256-expert block is never constructed.
-        router_logits = torch_input.float() @ gate_w["weight"].float().T  # gate is bias-free
-        router_shim = SimpleNamespace(
-            top_k=config.n_activated_experts,
-            e_score_correction_bias=gate_w["e_score_correction_bias"].float(),
-        )
-        minimax_indices, minimax_scores = MiniMaxM2SparseMoeBlock.route_tokens_to_experts(router_shim, router_logits)
-        # route_tokens_to_experts uses topk(sorted=False); reorder to descending selection score so the
-        # weights line up with the device/golden order for the position-wise scores PCC.
-        selection_scores = (torch.sigmoid(router_logits) + router_shim.e_score_correction_bias).gather(
-            1, minimax_indices
-        )
-        order = selection_scores.argsort(dim=-1, descending=True)
-        reference_topk_indices = minimax_indices.gather(1, order)
-        reference_topk_scores = minimax_scores.gather(1, order)
     elif config.score_func == "sqrtsoftplus":
         logits_fp32 = torch_input.float() @ gate_w["weight"].float().T
         reference_topk_indices, reference_topk_scores = grouped_gate_golden_act(
@@ -502,8 +478,8 @@ def _reference_topk(config, gate_model, gate_fallback_mode, gate_w, torch_input)
 @pytest.mark.uncollect_if(pred=_ci_unsupported_param_combos_forward_pass)
 @pytest.mark.parametrize("gate_model, gate_fallback_mode", REGULAR_GATE_CASES)
 @pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    MESH_CONFIGS,
+    "mesh_device, device_params, num_links, sp_axis",
+    FORWARD_PASS_MESH_CONFIGS,
     indirect=["mesh_device", "device_params"],
 )
 def test_forward_pass(
@@ -511,6 +487,7 @@ def test_forward_pass(
     mesh_device,
     device_params,
     num_links,
+    sp_axis,
     gate_fallback_mode,
 ):
     """Gate PCC across model variants and compute modes. The gate picks grouped vs plain top-k from
@@ -520,15 +497,15 @@ def test_forward_pass(
     torch.manual_seed(42)
 
     config = _gate_config(gate_model)
+    config.ccl_config["DISPATCH_AXIS"] = sp_axis
+    config.ccl_config["TP_AXIS"] = 1 - sp_axis
     config.ccl_config["NUM_LINKS"] = num_links
     config.ccl_config["TOPOLOGY"] = per_axis_topology(device_params["fabric_config"])[config.ccl_config["TP_AXIS"]]
     adjust_shapes_for_testing(config, mesh_device)
 
     # DeepSeek-V3's weights can't be reshaped to other expert counts or activations, so that path
-    # stays pinned to 256 experts + sigmoid; K3 loads its own 896-expert router.
-    use_real_weights = (
-        gate_model == "dsv3" and config.n_routed_experts == 256 and config.score_func == "sigmoid"
-    ) or gate_model == "kimi_k3"
+    # stays pinned to 256 experts + sigmoid.
+    use_real_weights = gate_model == "dsv3" and config.n_routed_experts == 256 and config.score_func == "sigmoid"
     gate_w = _try_load_real_gate_weights(gate_model, config.n_routed_experts, config.dim) if use_real_weights else None
     if gate_w is None:
         gate_w = create_gate_weights(config.n_routed_experts, config.dim)
@@ -537,7 +514,7 @@ def test_forward_pass(
     # The real gate input is a DeepSeek-V3 prefill trace, so it is only meaningful for that model.
     use_real = gate_model == "dsv3" and use_real_weights
 
-    n_sp_devices = mesh_device.shape[0]
+    n_sp_devices = mesh_device.shape[sp_axis]
     total_seq_len = config.sp_dim * n_sp_devices
     torch_input = _make_gate_input(config, total_seq_len, allow_real_input=use_real)
 
@@ -590,6 +567,7 @@ def test_forward_pass(
         recall_threshold,
         logits_pcc_threshold,
         scores_pcc_threshold,
+        sp_axis=sp_axis,
     )
 
 

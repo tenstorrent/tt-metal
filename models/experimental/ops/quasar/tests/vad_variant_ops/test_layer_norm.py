@@ -43,12 +43,15 @@ def test_layer_norm(ttnn_mesh_device, reset_seeds, shape, dt, in_mem, out_mem):
     gamma = U.torch_rand((1, 1, 1, w))
     beta = U.torch_rand((1, 1, 1, w))
 
+    # The model's gamma/beta are bfloat8_b, run as the ``TTNN_GRAPH_OPS_BF8_AS_*`` stand-in when one is set.
+    U.xfail_bf8_on_quasar("bfp8")
     x = U.to_tt_mem(x_torch, mesh, in_mem, dtype=U.DTYPES[dt])
-    tt_gamma = U.to_tt(gamma, mesh, dtype=ttnn.bfloat8_b)
-    tt_beta = U.to_tt(beta, mesh, dtype=ttnn.bfloat8_b)
+    gb_dtype = U.bf8_dtype("bfp8")
+    tt_gamma = U.to_tt(gamma, mesh, dtype=gb_dtype)
+    tt_beta = U.to_tt(beta, mesh, dtype=gb_dtype)
     out = ttnn.layer_norm(x, epsilon=EPS, weight=tt_gamma, bias=tt_beta, memory_config=U.resolve_memcfg(out_mem, mesh))
 
-    # Reference uses the bfp8-quantized gamma/beta the device saw.
+    # Reference uses the quantised gamma/beta the device saw.
     g = U.from_tt(tt_gamma, mesh).reshape(-1)[:w]
     b = U.from_tt(tt_beta, mesh).reshape(-1)[:w]
     ref = torch.nn.functional.layer_norm(x_torch.float(), (w,), g, b, EPS)
