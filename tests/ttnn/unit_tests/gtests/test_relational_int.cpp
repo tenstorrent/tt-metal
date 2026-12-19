@@ -22,6 +22,7 @@
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
+#include "ttnn/operations/experimental/quasar/binary/binary.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/functions.hpp"
 #include "ttnn/tensor/shape/shape.hpp"
@@ -257,6 +258,29 @@ TEST_P(RelationalUnaryFloatScalarFixture, ScalarFirstLt) {
         *device_, p, [](const auto& t, float v) { return ttnn::lt(v, t); }, s < p.scalar_input, "lt(scalar, tensor)");
 }
 
+// ge/le/eq with the scalar first compare directly. A subtract would wrap INT32_MIN and, for UINT32,
+// gez is constantly true and lez is equality.
+TEST_P(RelationalUnaryFloatScalarFixture, ScalarFirstGe) {
+    auto p = GetParam();
+    const auto s = static_cast<int64_t>(p.scalar_param);
+    test_relational_float_scalar_impl(
+        *device_, p, [](const auto& t, float v) { return ttnn::ge(v, t); }, s >= p.scalar_input, "ge(scalar, tensor)");
+}
+
+TEST_P(RelationalUnaryFloatScalarFixture, ScalarFirstLe) {
+    auto p = GetParam();
+    const auto s = static_cast<int64_t>(p.scalar_param);
+    test_relational_float_scalar_impl(
+        *device_, p, [](const auto& t, float v) { return ttnn::le(v, t); }, s <= p.scalar_input, "le(scalar, tensor)");
+}
+
+TEST_P(RelationalUnaryFloatScalarFixture, ScalarFirstEq) {
+    auto p = GetParam();
+    const auto s = static_cast<int64_t>(p.scalar_param);
+    test_relational_float_scalar_impl(
+        *device_, p, [](const auto& t, float v) { return ttnn::eq(v, t); }, s == p.scalar_input, "eq(scalar, tensor)");
+}
+
 INSTANTIATE_TEST_SUITE_P(
     RelationalUnaryFloatScalarTests,
     RelationalUnaryFloatScalarFixture,
@@ -265,7 +289,86 @@ INSTANTIATE_TEST_SUITE_P(
         RelationalUnaryFloatScalarParam{DataType::INT32, 1088421888, 7.0f, 32, 32},  // input is the bits of 7.0f
         RelationalUnaryFloatScalarParam{DataType::INT32, -5, -5.0f, 32, 32},         // equal, negative
         RelationalUnaryFloatScalarParam{DataType::INT32, 3, 2.0f, 32, 32},           // gt, ge, ne
-        RelationalUnaryFloatScalarParam{DataType::UINT32, 5, 7.0f, 32, 32}));        // lt, le, ne
+        RelationalUnaryFloatScalarParam{DataType::UINT32, 5, 7.0f, 32, 32},          // lt, le, ne
+        // 5 >= 9 is false. Unsigned gez is constantly true, so the old subtract path returned true.
+        RelationalUnaryFloatScalarParam{DataType::UINT32, 9, 5.0f, 32, 32},
+        // 0 <= INT32_MIN is false. 0 - INT32_MIN does not fit in int32, so the old subtract path returned true.
+        RelationalUnaryFloatScalarParam{DataType::INT32, -2147483647 - 1, 0.0f, 32, 32}));
+
+// An int32_t or uint32_t scalar must reach the compare unchanged. A float cannot hold 16777217 or
+// INT32_MAX, so the old float parameter either rounded or was rejected.
+TEST_F(RelationalUnaryFloatScalarFixture, ScalarFirstIntegerScalarKeepsItsValue) {
+    using ttnn::operations::unary::ScalarVariant;
+    namespace qsr = ttnn::operations::experimental::quasar::binary;
+    constexpr std::int32_t int32_min = -2147483647 - 1;
+    constexpr std::int32_t int32_max = 2147483647;
+
+    const auto check = [&](DataType dtype,
+                           int64_t tensor_value,
+                           ScalarVariant scalar,
+                           int64_t expect_ge,
+                           int64_t expect_le,
+                           int64_t expect_eq,
+                           auto ge_op,
+                           auto le_op,
+                           auto eq_op,
+                           const char* api) {
+        auto input = make_int_tensor(*device_, dtype, 32, 32, tensor_value);
+        const auto match = [&](const Tensor& output, int64_t expected, const char* op) {
+            auto expected_tensor = make_int_tensor(*device_, dtype, 32, 32, expected);
+            TT_FATAL(
+                int_tensors_match(dtype, ttnn::from_device(expected_tensor), ttnn::from_device(output)),
+                "{} {}(scalar, {})",
+                api,
+                op,
+                tensor_value);
+        };
+        match(ge_op(scalar, input), expect_ge, "ge");
+        match(le_op(scalar, input), expect_le, "le");
+        match(eq_op(scalar, input), expect_eq, "eq");
+    };
+    const auto both = [&](DataType dtype,
+                          int64_t tensor_value,
+                          ScalarVariant scalar,
+                          int64_t expect_ge,
+                          int64_t expect_le,
+                          int64_t expect_eq) {
+        check(
+            dtype,
+            tensor_value,
+            scalar,
+            expect_ge,
+            expect_le,
+            expect_eq,
+            [](ScalarVariant s, const Tensor& t) { return ttnn::ge(s, t); },
+            [](ScalarVariant s, const Tensor& t) { return ttnn::le(s, t); },
+            [](ScalarVariant s, const Tensor& t) { return ttnn::eq(s, t); },
+            "ttnn");
+        check(
+            dtype,
+            tensor_value,
+            scalar,
+            expect_ge,
+            expect_le,
+            expect_eq,
+            [](ScalarVariant s, const Tensor& t) { return qsr::ge(s, t); },
+            [](ScalarVariant s, const Tensor& t) { return qsr::le(s, t); },
+            [](ScalarVariant s, const Tensor& t) { return qsr::eq(s, t); },
+            "quasar");
+    };
+
+    both(DataType::INT32, int32_min, ScalarVariant{std::int32_t{0}}, 1, 0, 0);
+    both(DataType::INT32, 1, ScalarVariant{int32_min}, 0, 1, 0);
+    both(DataType::INT32, int32_min, ScalarVariant{int32_min}, 1, 1, 1);
+    both(DataType::INT32, int32_max, ScalarVariant{int32_max}, 1, 1, 1);
+    both(DataType::INT32, 0, ScalarVariant{int32_max}, 1, 0, 0);
+    // 16777217 is not a float32 value; the old parameter compared it as 16777216.
+    both(DataType::INT32, 16777216, ScalarVariant{std::int32_t{16777217}}, 1, 0, 0);
+    both(DataType::INT32, 16777217, ScalarVariant{std::int32_t{16777217}}, 1, 1, 1);
+    both(DataType::UINT32, 9, ScalarVariant{std::uint32_t{5}}, 0, 1, 0);
+    both(DataType::UINT32, 5, ScalarVariant{std::uint32_t{5}}, 1, 1, 1);
+    both(DataType::UINT32, 0, ScalarVariant{std::uint32_t{5}}, 1, 0, 0);
+}
 
 // Host side only: the scalar word the generator emits for the int32 compare kernels is the
 // scalar's value, not its float bit pattern.
@@ -409,7 +512,7 @@ TEST_P(RelationalUnaryRejectFixture, UnrepresentableFloatScalarIsRejected) {
     EXPECT_THAT([&] { ttnn::ne(s, t); }, ThrowsMessage<std::runtime_error>(HasSubstr(reason)));
     EXPECT_THAT([&] { ttnn::gt(s, t); }, ThrowsMessage<std::runtime_error>(HasSubstr(reason)));
     EXPECT_THAT([&] { ttnn::lt(s, t); }, ThrowsMessage<std::runtime_error>(HasSubstr(reason)));
-    // ge, le and eq with the scalar first subtract the tensor from the scalar (RSUB) and compare to zero.
+    // Scalar-first ge, le and eq use the same unary compare, so an unrepresentable float is still rejected.
     EXPECT_THAT([&] { ttnn::ge(s, t); }, ThrowsMessage<std::runtime_error>(HasSubstr(reason)));
     EXPECT_THAT([&] { ttnn::le(s, t); }, ThrowsMessage<std::runtime_error>(HasSubstr(reason)));
     EXPECT_THAT([&] { ttnn::eq(s, t); }, ThrowsMessage<std::runtime_error>(HasSubstr(reason)));
