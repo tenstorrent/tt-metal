@@ -189,9 +189,10 @@ def att_off(B, G):
     """First attention core of user 0's group, relative to ATT0. The fold buffer (xo) sits on top of the reducer
     stack on any leader that is also an HC-mix reducer (RED), and being one CB it raises every leader to that height:
     B=2 at 262144 (STREAM) peaked at 1314 KB on core 86 (CB end 0x175fc0, val13). With the spare cores first, the
-    leaders move off RED where that clears all of them (B=2, 3, 4). QSA_AOFF=n forces n."""
-    if "QSA_AOFF" in os.environ:
-        return int(os.environ["QSA_AOFF"])
+    leaders move off RED where that clears all of them (B=2, 3, 4). QSA_AOFF=auto enables it, n forces n."""
+    mode = os.environ.get("QSA_AOFF", "0")  # default off (not verified on the served path); "auto" or n
+    if mode != "auto":
+        return int(mode)
     spare = NATT - B * G
     ld = [ATT0 + u * G + G - 1 for u in range(B)]
     if spare and any(c in RED for c in ld) and not any(c + spare in RED for c in ld):
