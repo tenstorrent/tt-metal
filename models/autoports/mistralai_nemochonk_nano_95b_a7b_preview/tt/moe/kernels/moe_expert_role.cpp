@@ -195,6 +195,7 @@ void kernel_main() {
     for (uint32_t q = 0; q < WT_SLOTS; ++q) {
         held[q] = 0;
     }
+    uint32_t touches = 0;  // (expert, row tile) pairs computed: the TRISC's work; nu experts: the DRAM work
     for (uint32_t k = 0; k < nu; ++k) {
         const uint32_t e = list[k];
         const uint32_t slot = k % WT_SLOTS;
@@ -224,11 +225,13 @@ void kernel_main() {
             }
         }
         held[slot] = now;
+        touches += __builtin_popcount(mask);
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctl))[0] = mask;
         cb_push_back(cb_ctl, 1);
         cb_push_back(cb_wt, RT);
     }
     tr.mark(0x202);
+    tr.mark(0x10000000u | (touches << 12) | nu);  // value record: row-tile touches (bits 12..27) | experts (0..11)
     cb_wait_front(cb_y, RT * K);
     tr.mark(0x203);
     const uint32_t y = get_read_ptr(cb_y);
