@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Batched DFlash (vllm_batched.py) settings: the DFLASH_* environment variables every vllm_batched_* module reads,
-read once at import, and the plugin / vLLM patches some of them install at import (DFLASH_FASTBT, DFLASH_TOPK_ONLY,
+read once at import, and the plugin / vLLM patches some of them install at import (DFLASH_TOPK_ONLY,
 DFLASH_LOOKAHEAD, DFLASH_PREFILL_HOLD_MS)."""
 
 import os
@@ -99,50 +99,6 @@ PSEED = os.environ.get("DFLASH_SAMPLE_PSEED", "1") == "1"  # (measurement) per-r
 # per round device copies staging -> inputs and the trace: no host write waits behind a running round
 B1STAGE = os.environ.get("DFLASH_B1STAGE", "0") == "1"
 TABSTAT = B1TAB
-# (lv) DFLASH_FASTBT: vllm_tt_plugin InputBatch.block_tables_for_rows (every step, every KV group: a clone of
-# [rows, max blocks] and a full-width mask) replaced by zeros + each row's live prefix: the same tensors. The first
-# DFLASH_FASTBT_CHECK calls also run the original and raise on any difference.
-FASTBT = os.environ.get("DFLASH_FASTBT", "0") == "1"
-
-
-def _fastbt_install():
-    import numpy as _np
-    from vllm_tt_plugin.input_batch import InputBatch as _IB
-
-    orig = _IB.block_tables_for_rows
-    left = [int(os.environ.get("DFLASH_FASTBT_CHECK", "300"))]
-
-    def fast(self, rows, width):
-        rl = [int(x) for x in (rows.reshape(-1).tolist() if isinstance(rows, torch.Tensor) else rows)]
-        out = []
-        for bt in self.block_table.block_tables:
-            src = bt.get_cpu_tensor()
-            live = _np.asarray(bt.num_blocks_per_row)
-            w = min(int(src.shape[1]), int(width))
-            o = torch.zeros(len(rl), max(int(width), 0) if src.shape[1] >= width else int(width), dtype=src.dtype)
-            for i, r in enumerate(rl):
-                n = min(int(live[r]), w)
-                if n > 0:
-                    o[i, :n] = src[r, :n]
-            out.append(o)
-        if left[0] > 0:
-            left[0] -= 1
-            ref = orig(self, rows, width)
-            if len(ref) != len(out) or any(
-                x.shape != y.shape or x.dtype != y.dtype or not torch.equal(x, y) for x, y in zip(ref, out)
-            ):
-                raise RuntimeError(f"DFLASH_FASTBT differs from block_tables_for_rows: rows {rl} width {width}")
-            if left[0] == 0:
-                logger.info("gpt-oss batched DFlash: DFLASH_FASTBT matched the original on every checked call")
-        return out
-
-    _IB.block_tables_for_rows = fast
-    logger.info("gpt-oss batched DFlash: DFLASH_FASTBT installed")
-
-
-if FASTBT:
-    _fastbt_install()
-
 # (lv) DFLASH_TOPK_ONLY: vLLM's host sampler (prefill first tokens: sample_on_device_mode decode_only) applies top-k
 # (override-generation-config top_k 32, no top-p) by sorting the whole 201K vocab because the TT platform is not "cpu";
 # its own apply_top_k_only (topk threshold, the same mask) is used instead for CPU logits with top-k only. Bitwise the
