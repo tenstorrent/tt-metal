@@ -12,7 +12,6 @@
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
-#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 
 #include <algorithm>
@@ -23,7 +22,10 @@
 
 namespace ttnn::operations::unary {
 
-RmPageUnits get_rm_page_units(const tt::tt_metal::TensorSpec& input_spec, const tt::tt_metal::TensorSpec& output_spec) {
+RmPageUnits get_rm_page_units(
+    const tt::tt_metal::TensorSpec& input_spec,
+    const tt::tt_metal::TensorSpec& output_spec,
+    const tt::tt_metal::MetalDeviceProperties& device_properties) {
     const uint32_t in_elem = tt::datum_size(tt::tt_metal::datatype_to_dataformat_converter(input_spec.data_type()));
     const uint32_t out_elem = tt::datum_size(tt::tt_metal::datatype_to_dataformat_converter(output_spec.data_type()));
     const uint32_t in_width = input_spec.compute_page_size_bytes() / in_elem;
@@ -39,10 +41,10 @@ RmPageUnits get_rm_page_units(const tt::tt_metal::TensorSpec& input_spec, const 
         .input_unit_bytes = unit_width * in_elem,
         .output_unit_bytes = unit_width * out_elem,
     };
-    auto alignment = [](const tt::tt_metal::TensorSpec& spec) {
+    auto alignment = [&](const tt::tt_metal::TensorSpec& spec) {
         return spec.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
-                   ? tt::tt_metal::hal::get_dram_alignment()
-                   : tt::tt_metal::hal::get_l1_alignment();
+                   ? device_properties.dram_alignment()
+                   : device_properties.node_local_mem_alignment();
     };
     units.aligned = (units.input_units_per_page == 1 || units.input_unit_bytes % alignment(input_spec) == 0) &&
                     (units.output_units_per_page == 1 || units.output_unit_bytes % alignment(output_spec) == 0);

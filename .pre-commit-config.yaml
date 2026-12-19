@@ -57,6 +57,15 @@ repos:
       # Override on the same line:  with pytest.raises(...):  # allow-pytest.raises: <why>
 - repo: local
   hooks:
+    - id: ttnn-op-device-alignment
+      name: "ttnn ops: take the L1/DRAM alignment from the op's device, not hal::"
+      language: pygrep
+      files: ^ttnn/cpp/ttnn/operations/.*\.(cpp|hpp)$
+      # hal:: reads the default context, which can be another arch than a device opened from its own MetalEnv.
+      # Override on the same line:  hal::get_l1_alignment();  // hal-allow: <why>
+      entry: '^(?:(?!//).)*hal::get_(l1|dram)_alignment\b(?!.*hal-allow)'
+- repo: local
+  hooks:
     # models/tt_transformers moved to models/ttt_compat. Its import path is aliased
     # (models/tt_transformers/__init__.py), but nothing else is: a file path into the old
     # folder fails at run time, or in pytest with exit code 4.
