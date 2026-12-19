@@ -1,6 +1,6 @@
 # Qwen/Qwen4-35B-A3B on p300 (1×2 Blackhole, TP=2)
 
-**Status:** current: final verification of QSA B=1 select/out-proj changes (QSA agent, r87/r88) and fp32 reference at ~100K (harness agent); eval root freeze at 03:40Z (adapter) | started 2026-12-19T01:25Z | next: re-validation, then long evals gpqa198 (conc 32) and deepswe113 (conc 6) at 262144 | decode DRAM util @ b1/32K: 0.353 (11.68 ms, root b11ae9ee7d0)
+**Status:** current: eval-root freeze and re-validation prep (adapter); GDN B=1 compute (MoE/GDN agent); prefill route-tile probe (prefill agent); fp32 reference at ~100K (harness agent) | started 2026-12-19T02:10Z | next: final served validation 04:05Z, gpqa198 (conc 32) from 04:46Z, then deepswe113 (conc 6), root 9374bd2b5c1, 262144, buckets 1,8,32 | decode DRAM util @ b1/32K: 0.361 (11.42 ms)
 
 (Full report is filled in as the run progresses; outcome sections below are current, running notes at the end.)
 
@@ -696,3 +696,6 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   (GDN_BA_FIRST), alone or together: bit-identical, end −0.4 µs at B=1, −2 µs at B=4 / B=32 (job37) → off. The GDN
   core's start equals the projection send in every run: after mixed x lands, the critical path is the projection's
   compute (~15 µs, ~65 ticks per tile matmul at B=1) and then the norms' per-tile init overhead.
+- 02:10Z **eval root 9374bd2b5c1** (adds the adapter's L1-margin refusal and default-off experiment code after
+  79b08a1cbf3): whole model HOST=300 bit-identical to the verified GDN-flags-on state at B=1 and B=32 (job38).
+  **B=1 32K 11.42 ms, DRAM util 0.361**; B=1 4K 11.08 ms (0.370); B=32 4K 44.40 ms (0.553, ROUTES=text).
