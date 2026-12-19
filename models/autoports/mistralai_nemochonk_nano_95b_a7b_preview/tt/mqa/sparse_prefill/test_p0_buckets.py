@@ -251,6 +251,29 @@ def main():
             e0 = entries(mesh)
             y1, t1 = run(p0, n, "1")
             e1 = entries(mesh)
+            if p0 + n > G.I_TOPK and os.environ.get("P0B_OVERLAP", "1") != "0":
+                P.DEBUG_KEEP = []  # the stable path's selection, rerun (same caches, same result) for the overlap
+                run(p0, n, "1")
+                sel = {}
+                for first, m in P.DEBUG_KEEP:
+                    for i in range(m.shape[0]):
+                        sel[first + i] = m[i]
+                P.DEBUG_KEEP = None
+                ov = []
+                for c0 in range(0, n, 256):
+                    c1 = min(n, c0 + 256)
+                    pos = torch.arange(p0 + c0, p0 + c1)
+                    L_ = p0 + c1
+                    g8 = G.select(G.index_scores(Pr8["qI"][p0 + c0:p0 + c1], Pr8["wI"][p0 + c0:p0 + c1],
+                                                 Pr8["kI"][:L_]), pos)
+                    for j, ps in enumerate(pos.tolist()):
+                        if ps + 1 > G.I_TOPK and ps in sel:
+                            d = sel[ps][:L_]
+                            ov.append(float((d & g8[j]).sum()) / float(g8[j].sum()))
+                if ov:
+                    ovt = torch.tensor(ov)
+                    print(f"OVERLAP {tag}: device (stable) selection vs the fp8-indexer golden's, rows {len(ov)}: "
+                          f"mean {ovt.mean():.5f} min {ovt.min():.5f} p01 {ovt.quantile(0.01):.5f}", flush=True)
             c1 = cache_rows(p0 + n)
             y0, t0c = run(p0, n, "0")
             y0b, t0 = run(p0, n, "0")

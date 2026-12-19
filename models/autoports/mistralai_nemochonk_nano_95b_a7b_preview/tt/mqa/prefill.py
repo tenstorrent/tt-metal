@@ -140,6 +140,15 @@ def _q_dtype():
     return ttnn.float32 if C.IDX_FP8 else ttnn.bfloat16  # the reference quantizes qI from fp32
 
 
+DEBUG_KEEP = None  # tests: a list -> every sub-chunk's key selection is appended (see _debug_keep)
+
+
+def _debug_keep(keep, first_pos, R):
+    """Append (positions, bool [rows, keys]) of a sub-chunk's selection: chip c holds rows first_pos + c R + i."""
+    parts = [ttnn.to_torch(t).reshape(R, -1) != 0 for t in ttnn.get_device_tensors(keep)]
+    DEBUG_KEEP.append((first_pos, torch.cat(parts, 0)))
+
+
 def _sdpa_cfg(mesh, q_rows, L):
     g = mesh.compute_with_storage_grid_size()
     qc = 64 if q_rows % 64 == 0 else 32
@@ -263,6 +272,8 @@ def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, 
             keep = ttnn.logical_and(finite, ttnn.ge(sc, tau))
         else:
             keep = finite
+        if DEBUG_KEEP is not None:
+            _debug_keep(keep, p0 + s0, R)
         mask = ttnn.where(keep, 0.0, NEG_INF)
         mask = ttnn.typecast(mask, ttnn.bfloat16)
         Kq = K if Lq == L else ttnn.slice(K, [0, 0, 0, 0], [1, 1, Lq, A_D])
@@ -554,6 +565,8 @@ def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *
             keep = ttnn.logical_and(finite, ttnn.ge(sc, tau))
         else:
             keep = finite
+        if DEBUG_KEEP is not None:
+            _debug_keep(keep, p0 + s0, R)
         mask = ttnn.typecast(ttnn.where(keep, 0.0, NEG_INF), ttnn.bfloat16)
         o = ttnn.transformer.scaled_dot_product_attention(
             q, K, V, attn_mask=mask, is_causal=False, scale=A_D**-0.5,
