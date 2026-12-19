@@ -347,11 +347,13 @@ void kernel_main() {
             }
 #endif
 
-            // Wait to receive in0 block
+            // For partial K the reader publishes the shard after padding.
+#ifndef IN0_UNALIGNED_K
             if (block == 0) {
                 input0_dfb.reserve_back(in0_block_num_tiles);
                 input0_dfb.push_back(in0_block_num_tiles);
             }
+#endif
             input0_dfb.wait_front(in0_block_num_tiles);
 
 #if defined(ENABLE_GLOBAL_CB) && !defined(STREAMING_IN1)

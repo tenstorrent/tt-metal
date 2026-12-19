@@ -5,7 +5,7 @@
 import pytest
 from loguru import logger
 import ttnn
-from tt_py_test_utils_common.utility_functions import is_wormhole_b0, is_blackhole
+from tt_py_test_utils_common.utility_functions import is_wormhole_b0, is_blackhole, skip_for_slow_dispatch
 import torch
 import itertools
 from tests.ttnn.utils_for_testing import assert_numeric_metrics
@@ -1242,6 +1242,128 @@ def test_matmul_1d_ring_llama_lm_head(
         in1_is_dram_interleaved=in1_is_dram_interleaved,
         in1_is_in_dram=in1_is_in_dram,
     )
+
+
+@pytest.mark.parametrize(
+    "k, a_pad, m, shard_w, ring_size",
+    [
+        pytest.param(33, 1024, 32, 32, 2, id="a-large"),
+        pytest.param(33, float("nan"), 32, 32, 2, id="a-nan"),
+        pytest.param(48, float("nan"), 32, 32, 2, id="face-boundary"),
+        pytest.param(57, 1024, 32, 32, 2, id="partial-face"),
+        pytest.param(64, 1, 32, 32, 2, id="aligned"),
+        # Three workers consume the tail at the first, middle and last ring steps.
+        pytest.param(176, float("nan"), 64, 64, 3, id="multi-row-rem16"),
+        pytest.param(185, 1024, 32, 64, 3, id="two-tiles-rem25"),
+        pytest.param(57, 1024, 32, 32, 3, id="empty-shard-hop"),
+    ],
+)
+def test_matmul_1d_gather_in0_k_padding(device, k, a_pad, m, shard_w, ring_size):
+    padded_k = round_up(k, ttnn.TILE_SIZE)
+    n = ring_size * shard_w
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(ring_size - 1, 0))})
+
+    def width_sharded(height):
+        return ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(grid, [height, shard_w], ttnn.ShardOrientation.ROW_MAJOR),
+        )
+
+    def padded_view(physical, shape, memory_config):
+        full = ttnn.from_torch(
+            physical, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config, preserve_nan_values=True
+        )
+        return ttnn.reshape(full, shape, padded_shape=physical.shape)
+
+    hop_cores = ttnn.CoreRangeSet([])
+    b_mem = ttnn.DRAM_MEMORY_CONFIG
+    if padded_k < ring_size * shard_w:
+        # The last worker has no K tiles and receives the tail through the hop.
+        hop = ttnn.CoreCoord(0, 1)
+        hop_cores = ttnn.CoreRangeSet({ttnn.CoreRange(hop, hop)})
+        b_mem = width_sharded(padded_k)
+
+    config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=(ring_size, 1),
+        in0_block_w=1,
+        out_subblock_h=m // ttnn.TILE_SIZE,
+        out_subblock_w=shard_w // ttnn.TILE_SIZE,
+        per_core_M=m // ttnn.TILE_SIZE,
+        per_core_N=shard_w // ttnn.TILE_SIZE,
+        fuse_batch=True,
+        mcast_in0=False,
+        gather_in0=True,
+        hop_cores=hop_cores,
+    )
+    # Leave B's padding at one so any uncleared A padding contributes to the dot product.
+    a = torch.ones(m, padded_k, dtype=torch.bfloat16)
+    a[:, k:] = a_pad
+    b = torch.ones(padded_k, n, dtype=torch.bfloat16)
+    x = padded_view(a, (m, k), width_sharded(m))
+    y = padded_view(b, (k, n), b_mem)
+    output = ttnn.matmul(x, y, program_config=config, memory_config=width_sharded(m))
+    expected = a[:, :k].float() @ b[:k].float()
+    torch.testing.assert_close(ttnn.to_torch(output).float(), expected, atol=0, rtol=0)
+    torch.testing.assert_close(ttnn.to_torch(x), a[:, :k], atol=0, rtol=0)
+
+
+@skip_for_slow_dispatch("sub-device managers need fast dispatch")
+@pytest.mark.parametrize("a_pad", [1024, float("nan")], ids=["a-large", "a-nan"])
+@pytest.mark.parametrize("stream_in1", [False, True], ids=["whole", "stream"])
+def test_matmul_1d_gather_in0_k_padding_global_cb(device, a_pad, stream_in1):
+    # prefetcher_common imports this module.
+    from tests.ttnn.unit_tests.operations.prefetcher_common import make_krow_major_weight
+    from tests.ttnn.unit_tests.operations.transformers import test_prefetcher_worker_pipes_minimal as prefetch
+
+    layout = prefetch._MinimalLayout(device, num_receivers=2)
+    m, k, padded_k, n = 32, 97, 128, 128
+    shard_w = layout.in0_block_w * ttnn.TILE_SIZE
+    mem = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(layout.receiver_cores, [m, shard_w], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    a = torch.ones(m, padded_k, dtype=torch.bfloat16)
+    a[:, k:] = a_pad
+    x = ttnn.from_torch(a, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mem, preserve_nan_values=True)
+    x = ttnn.reshape(x, (m, k), padded_shape=a.shape)
+
+    # Repeat each weight's K block so the sender's K order also matches the streaming ring order.
+    torch_weights = [torch.ones(padded_k, n, dtype=torch.bfloat16) for _ in range(2)]
+    torch_weights[1][::shard_w] = 2
+    weights = []
+    for b in torch_weights:
+        weight = make_krow_major_weight(device, b, layout.num_banks, ttnn.bfloat16)
+        weights.append(ttnn.reshape(weight, (k, n), padded_shape=b.shape))
+    addrs = prefetch._make_addrs(device, layout, [w.buffer_address() for w in weights])
+    # The sender stages three blocks, each spanning both receivers.
+    gcb_size = 3 * layout.num_receivers * layout.entry_size
+    gcb = ttnn.create_global_circular_buffer(device, layout.sender_receiver_mapping(), gcb_size)
+    config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=(layout.num_receivers, 1),
+        in0_block_w=layout.in0_block_w,
+        out_subblock_h=1,
+        out_subblock_w=2,
+        per_core_M=1,
+        per_core_N=2,
+        fuse_batch=True,
+        mcast_in0=False,
+        gather_in0=True,
+        num_global_cb_receivers=layout.num_receivers,
+        stream_in1=stream_in1,
+    )
+    with prefetch._Isolation(device, layout) as ctx:
+        ttnn.dram_prefetcher(weights + [addrs], num_layers=1, global_cb=gcb)
+        ctx.stall_on_workers()
+        outputs = ttnn.matmul_batched_weights(
+            x, weights, program_config=config, memory_config=mem, global_cb=gcb, sub_device_id=ctx.worker_sub_device_id
+        )
+        ttnn.synchronize_device(device)
+
+    assert len(outputs) == len(torch_weights)
+    for output, b in zip(outputs, torch_weights):
+        torch.testing.assert_close(ttnn.to_torch(output).float(), a[:, :k].float() @ b[:k].float(), atol=0, rtol=0)
 
 
 def test_matmul_gather_in0_fp32_crossblock_reload_precision(device):

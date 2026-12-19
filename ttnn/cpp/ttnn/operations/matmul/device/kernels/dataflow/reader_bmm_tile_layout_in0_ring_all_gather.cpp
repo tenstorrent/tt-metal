@@ -12,6 +12,9 @@
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
+#ifdef IN0_UNALIGNED_K
+#include "ttnn/operations/matmul/device/kernels/dataflow/in0_ring_forward.hpp"
+#endif
 
 enum class CORE_TYPE : uint8_t { IDLE_CORE = 0, WORKER_CORE = 1, HOP_CORE = 2 };
 
@@ -49,17 +52,30 @@ void kernel_main() {
     constexpr uint32_t dfb_id_in0 = get_named_compile_time_arg_val("cb_in0");
     constexpr uint32_t dfb_id_in2 = get_named_compile_time_arg_val("cb_in2");
 
+#ifdef IN0_UNALIGNED_K
+    DataflowBuffer dfb_in0(dfb_id_in0);
+#else
     const DataflowBuffer dfb_in0(dfb_id_in0);
+#endif
     DataflowBuffer dfb_in2(dfb_id_in2);
 
     constexpr uint32_t in0_single_tile_size_bytes = get_tile_size(dfb_id_in0);
     constexpr uint32_t shard_size_in_tiles = shard_width_in_tiles * shard_height_in_tiles;
     constexpr uint32_t shard_size_bytes = shard_size_in_tiles * in0_single_tile_size_bytes;
 
-    // Reserving/pushing the local shard is done in compute
     dfb_in2.reserve_back((ring_size - 1) * shard_size_in_tiles);
 
+#ifdef IN0_UNALIGNED_K
+    uint32_t local_shard_read_addr = 0;
+    if (!is_hop_core) {
+        dfb_in0.reserve_back(shard_size_in_tiles);
+        local_shard_read_addr = dfb_in0.get_write_ptr();
+        pad_in0_ring_shard<dfb_id_in0, shard_width_in_tiles>(local_shard_read_addr, ring_idx, shard_height_in_tiles);
+        dfb_in0.push_back(shard_size_in_tiles);
+    }
+#else
     const uint32_t local_shard_read_addr = dfb_in0.get_read_ptr();
+#endif
     const uint32_t l1_write_addr_in0 = dfb_in2.get_write_ptr();
 
     const uint32_t hop_core_offset = static_cast<uint32_t>(is_hop_core);
@@ -104,6 +120,10 @@ void kernel_main() {
 
     if (!is_hop_core) {
         for (uint32_t b = 0; b < batch - 1; ++b) {  // for rest batches, not need to gather in0 anymore
+#ifdef IN0_UNALIGNED_K
+            dfb_in0.reserve_back(shard_size_in_tiles);
+            dfb_in0.push_back(shard_size_in_tiles);
+#endif
             dfb_in2.reserve_back((ring_size - 1) * shard_size_in_tiles);
             dfb_in2.push_back((ring_size - 1) * shard_size_in_tiles);
         }

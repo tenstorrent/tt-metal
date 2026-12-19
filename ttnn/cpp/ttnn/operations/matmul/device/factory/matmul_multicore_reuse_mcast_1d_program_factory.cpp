@@ -2043,6 +2043,21 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
 
 enum class CORE_TYPE : uint32_t { IDLE_CORE = 0, WORKER_CORE = 1, HOP_CORE = 2 };
 
+static std::map<std::string, std::string> gather_in0_defines(const MeshTensor& in0) {
+    const auto k = in0.logical_shape()[-1];
+    const auto& tile = in0.tensor_spec().tile();
+    if (k % tile.get_width() == 0) {
+        return {};
+    }
+    TT_FATAL(in0.memory_config().is_l1(), "gather_in0 with partial K requires input A shards in L1");
+    const auto [face_h, face_w] = tile.get_face_shape();
+    TT_FATAL(
+        face_h == tt::constants::FACE_HEIGHT && face_w == tt::constants::FACE_WIDTH && !tile.get_transpose_of_faces() &&
+            !tile.get_transpose_within_face(),
+        "gather_in0 with partial K requires untransposed input A tiles with 16x16 faces");
+    return {{"IN0_UNALIGNED_K", std::to_string(k)}};
+}
+
 // ttnn/cpp/ttnn/operations/experimental/matmul/ccl_fusion/device/ccl_fusion_gather_in0.cpp is the ProgramDescriptor
 // form of this builder (llama_reduce_scatter_matmul). A fix here (CB indices, formats, work split) belongs there too.
 MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0_program_and_create_override_variables(
@@ -2436,8 +2451,9 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
     }
 
     /* Kernel defines */
+    const auto mm_in0_kernel_defines = gather_in0_defines(in0_tensor);
     std::map<std::string, std::string> mm_in1_kernel_defines;
-    std::map<std::string, std::string> mm_kernel_defines;
+    auto mm_kernel_defines = mm_in0_kernel_defines;
 
     if (use_global_cb) {
         mm_in1_kernel_defines["ENABLE_GLOBAL_CB"] = "1";
@@ -2511,6 +2527,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
             .noc = in0_noc,
             .noc_mode = noc_mode,
             .compile_args = in0_sender_compile_time_args,
+            .defines = mm_in0_kernel_defines,
             .named_compile_args = {{"cb_in0", src0_cb_index}, {"cb_in2", src2_cb_index}}});
     // Each core needs to signal to all RS cores, need to get a count of how many cores are in all_cores
     auto mm_kernel_in1_sender_writer_id = tt_metal::CreateKernel(
@@ -4903,6 +4920,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
         .unique_id = IN0_RING,
         .source = "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
                   "reader_bmm_tile_layout_in0_ring_all_gather_metal2.cpp",
+        .compiler_options = {.defines = KernelSpec::CompilerOptions::Defines(gather_in0_defines(in0_tensor))},
         .dfb_bindings =
             {
                 DFBBinding{
