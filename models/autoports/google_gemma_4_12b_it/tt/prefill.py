@@ -79,6 +79,10 @@ PREFILL_RS = os.environ.get("GEMMA4_PREFILL_RS", "0") == "1" and not _INV
 # chunk length.
 # prefill all-reduces in bfp8 for chunks of >= 512 rows (opt-in: see REPORT.md attempts)
 PREFILL_AR_BF8 = os.environ.get("GEMMA4_PREFILL_AR_BF8", "0") == "1"
+# chunks of <= AR_AG_MAX rows sum the two chips' partials as all_gather + local reduce: one Ethernet phase instead of
+# reduce-scatter + all-gather; at 256 rows 68 vs 95 µs per call (latency-bound; at 128 and >= 512 all_reduce is
+# faster: tests/probe_ar.py AR_MODE, logs/par_*.log)
+AR_AG_MAX = int(os.environ.get("GEMMA4_PREFILL_AR_AG_MAX", "0" if _INV else "256"))
 ORDER_BY_START = True  # rows of one prefill call run writers first (see prefill_forward); False only in a test
 PREFILL_MMCFG = os.environ.get("GEMMA4_PREFILL_MMCFG", "0") == "1"  # off: no in-model gain (see REPORT)
 MM_BLOCKS = {
@@ -459,6 +463,11 @@ class PrefillModel:
             ttnn.deallocate(x8)
             r = ttnn.typecast(r8, ttnn.bfloat16)
             ttnn.deallocate(r8)
+            return r
+        if x.shape[-2] <= AR_AG_MAX:
+            g = ttnn.all_gather(x, dim=1, cluster_axis=1, topology=ttnn.Topology.Linear)  # [1, 2, S, H]
+            r = ttnn.experimental.fast_reduce_nc(g, dims=[1], output=None, compute_kernel_config=None)
+            ttnn.deallocate(g)
             return r
         return ttnn.all_reduce(x, cluster_axis=1, topology=ttnn.Topology.Linear)
 
