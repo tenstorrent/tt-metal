@@ -730,3 +730,8 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   all-reduce semaphores on, route-tile off): prefill curve (847 positions) and 300-step decode at 100352
   **bit-identical** to the a23cd945fec run above, so its numbers (non-tool KL 0.0093, top-1 97.5 %; 64K–100K KL
   0.0050, top-1 98.5 %) are the served-configuration numbers too (logs/acc_long_swe100k_eval.log).
+- 04:24Z **long-eval root 9374bd2b5c1 re-validated served** (262144, buckets 1,8,32, quiet host; final1): decode
+  time_decoder B=1 at 44100 11.61 ms traced / 11.90 served loop, B=1 at 200000 12.23 / 12.60, B=32 4K 39.38 / 36.38;
+  **128/128 TTFT 0.16 s, 11.28 ms/token = 88.6 tok/s/user**; cold TTFT 2048 → 0.75 s, 8192 → 2.77 s, 100K fresh
+  62.4 s (needle correct), 100K resume 0.54 s; tokenization parity 0 mismatches; churn coherent; burst of 28 × 500
+  tokens in 23.1 s (607 tok/s aggregate), all coherent; L1 margin 16064 B after warm-up and after the burst.
