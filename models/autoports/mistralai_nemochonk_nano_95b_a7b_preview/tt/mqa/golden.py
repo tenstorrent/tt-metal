@@ -69,6 +69,15 @@ def index_scores(qI, wI, kI):
     return torch.einsum("ths,th->ts", torch.einsum("thd,sd->ths", qI, kI).relu(), wI)
 
 
+def fp8_indexer(qI, kI):
+    """The checkpoint config's deployed indexer inputs (reference/model.py Reference.mqa with act_quant): qI e4m3 with
+    a pow2 scale per head (128), kI rounded to bf16 then e4m3 with a pow2 scale per token (128). Everything else of
+    the golden stays fp32; this is the selection the per-sublayer bound past I_TOPK keys is scored against (lead)."""
+    from ...reference.model import fp8_qdq_groups
+
+    return fp8_qdq_groups(qI, I_D, floor=1e-10), fp8_qdq_groups(kI.bfloat16().float(), I_D, floor=1e-10)
+
+
 def select(scores, qpos, topk=I_TOPK):
     """Causal top-k mask [T, L]: row r keeps the top-k of positions <= qpos[r] (all of them when qpos[r] < topk)."""
     L = scores.shape[1]

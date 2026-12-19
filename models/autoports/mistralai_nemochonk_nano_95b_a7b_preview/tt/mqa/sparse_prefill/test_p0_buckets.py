@@ -7,6 +7,8 @@ the same buckets (chunk rows, key bucket, shift family) runs with the flag on; t
   (b) padded == unpadded: the caches of [0, p0 + n) vs the flag-off call (within test_mqa_prefill's chunked-vs-one
       bounds); y (per-chip partials summed) vs the fp32 reference (golden): PCC no lower than the flag-off call's
       - 1e-4, |gain - 1| <= max(1e-3, the flag-off call's); the PCC between the two calls is printed;
+  (c) past 2048 keys: |gain - 1| < 1e-3 for both calls vs the golden with the checkpoint config's fp8 e4m3 indexer
+      (golden.fp8_indexer, reference act_quant); the fp32-selection golden is printed alongside (REF8 / RES lines);
   timing: the flag-on call (warm) vs the flag-off call run twice (first = compile, second = warm), per layer.
 Mode "pad:N:T0a,T0b,..." (in the default run: pad:1100:1120,1280,2048): fresh prefill of N rows padded to each T0,
 default and stable path, with auto and forced-equal (32, 32) SDPA chunks, each vs fp32; padded must be no worse vs
@@ -170,6 +172,8 @@ def main():
         h_all = G.synthetic_h(W, total, seed=11).bfloat16()
         with torch.no_grad():
             Pr = G.projections(W, h_all.float())  # fp32 reference inputs of every position
+            Pr8 = dict(Pr)  # the checkpoint config's fp8 e4m3 indexer (act_quant), everything else fp32
+            Pr8["qI"], Pr8["kI"] = G.fp8_indexer(Pr["qI"], Pr["kI"])
 
         def run(p0, n, flag, T0=None):
             os.environ[FLAG] = flag
@@ -261,6 +265,15 @@ def main():
             print(f"REFSEL {tag}: vs fp32 with bf16-score selection (ties kept): stable pcc {pcc(y1, yb):.6f} gain "
                   f"{gain(y1, yb):.5f} | default pcc {pcc(y0, yb):.6f} gain {gain(y0, yb):.5f}; the two goldens: pcc "
                   f"{pcc(yb, yr):.6f} gain {gain(yb, yr):.5f}", flush=True)
+            y8 = ref_y(W, Pr8, p0, n)
+            ac8 = {"stable": (pcc(y1, y8), gain(y1, y8)), "default": (pcc(y0, y8), gain(y0, y8))}
+            print(f"REF8 {tag}: vs golden with the fp8 indexer: stable pcc {ac8['stable'][0]:.6f} gain "
+                  f"{ac8['stable'][1]:.5f} | default pcc {ac8['default'][0]:.6f} gain {ac8['default'][1]:.5f}; fp8 vs "
+                  f"fp32-selection golden: pcc {pcc(y8, yr):.6f} gain {gain(y8, yr):.5f}", flush=True)
+            if p0 + n > G.I_TOPK:  # the bound past I_TOPK keys: |gain - 1| < 1e-3 vs the fp8-indexer golden
+                for k, (pc, g) in ac8.items():
+                    if abs(g - 1) >= 1e-3:
+                        fails.append(f"{tag} {k} vs fp8-indexer golden gain {g:.5f} pcc {pc:.6f}")
             fam = family(p0, n, nd)
             print(f"RES {tag} (warm-up at {q}; T0 {fam[0]} T {fam[2]} Lb {fam[3]}): new programs {e1 - e0}; "
                   f"y pcc {p_:.6f} rel {r_:.2e}; caches max|diff| kv {dkv:.3g} kI {dki:.3g}; vs fp32: stable pcc "
