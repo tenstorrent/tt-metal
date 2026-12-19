@@ -190,6 +190,7 @@ def descriptor(
                 "INK_PIPE_BYTES",
                 "INK_WIDE_BYTES",
                 "INK_CARRY_BYTES",
+                "INK_SAT_BYTES",
                 "INK_FLOAT_ATTN",
                 "INK_TYPED_PLANES",
                 "INK_TINY_HEADS",

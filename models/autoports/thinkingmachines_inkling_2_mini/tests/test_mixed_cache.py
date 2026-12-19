@@ -189,6 +189,21 @@ class MixedCache(unittest.TestCase):
             with self.assertRaises(ValueError):
                 paired_visits(tuple(k for k in current if k != required))
 
+    def test_saturating_expansion(self):
+        for extent, start in (("INK_PAIR_FIVE", 18), ("INK_PAIR_SIX", 12), ("INK_PAIR_SEVEN", 6)):
+            base = (*self.base, extent, "INK_PIPE_BYTES", "INK_WIDE_BYTES", "INK_CARRY_BYTES")
+            signed = (*base, "INK_SAT_BYTES")
+            for v in range(48):
+                old, new = visit_schedule(base, v), visit_schedule(signed, v)
+                self.assertEqual("INK_SAT_BYTES" in new, start <= v < 48 - start)
+                self.assertEqual(old, tuple(k for k in new if k != "INK_SAT_BYTES"))
+                self.assertEqual(cache_planes(old, v), cache_planes(new, v))
+                self.assertEqual(
+                    wide_attention_options(old, v < 48 - start), wide_attention_options(new, v < 48 - start)
+                )
+            with self.assertRaises(ValueError):
+                paired_visits(tuple(k for k in signed if k != "INK_CARRY_BYTES"))
+
     def test_independent_products(self):
         physical = ("INK_PAIR_SIX", "INK_LOCAL_WO", "INK_LOCAL_CTRL", "INK_MOE_PLANES", "INK_MOE_CACHE")
         for expert in ((), ("INK_POST_EXPERT",)):

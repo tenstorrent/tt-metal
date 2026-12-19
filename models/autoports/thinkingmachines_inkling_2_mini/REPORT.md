@@ -1,4 +1,4 @@
-Current item: audit the 1M allocation and five resumed fixture comparisons | started 2026-12-19 05:36:46 UTC | next: compare saturation against the existing offset-nine carry | latest B1 32768 DRAM utilization: 36.41% mixed at 3b861876e8d, 50.92% fast real text at a92f48f87c6
+Current item: integrate saturating byte corrections into the twelve-visit candidate | started 2026-12-19 05:43:04 UTC | next: profile signed routing with six ordered visits on real text | latest B1 32768 DRAM utilization: 36.41% mixed at 3b861876e8d, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3517,3 +3517,25 @@ The staged byte expansion passed all 12 mixed-cache tests including 144 visit co
 **Terminal-Bench preflight.** All nine subset manifests named the expected alexgshaw task image at tag 20251031. All were absent locally and pulled once. Docker storage free 651.68 → 650.32 GiB. Actual serial pulls from 05:35:34 through 05:35:49 UTC (.0042 h). Harbor 0.29.0 assigns the agent's trial identifier before installation. Passing a synthetic endpoint through the installed Pi config builder and the model's adapter verified the chat API, session header, reasoning, 16,384 output cap, 1M context and streamed usage settings. This checks configuration only.
 
 Use one task at a time. At the measured 3b861876e8d 32K decode latencies and 6b37d53f71f prompt rate, allow 120 s for tool calls, setup and overhead, and 30K fresh prompt tokens each. In 900 s about 46711/26472/16676 generated tokens fit per task at concurrency 1/2/4. Two 16K generations with prefill and this overhead take ~674/1075/1566 s. At the recipe's 13K tokens per task, nine serial tasks project .88 h against .66 h at two or .47 h at four before rounding partial batches. Prefer the longer timeout margin. No changes to the task timeouts. Setup and checks .023 h.
+
+### Full-pool validation at 3310ea4c600
+
+.1234 device h. Five inputs with independent page leases passed teacher, resumed and cold controls with zero maximum logit difference. Every bucket and overall score matched 643740188b9 exactly, including the separate matched and model-written masks. The [earlier table](#adapter-at-643740188b9-with-12-ordered-expert-visits) applies unchanged. 32K prefill 23.617 s vs 28.063, a 15.84% reduction. From the first to 385th teacher step at 32K the observed host roundtrip averaged 19.62 ms including all logit readback vs 20.49 ms.
+
+The 9,232-page pool used 19,058,393,088 B per rank and plans added 802,733,056 B. Final free DRAM 155,127,808 B, largest free region per bank 19,390,464 B. TRACE used 141,967,360 B of 201,326,592. The 16 × 128 packed prompt finished in 1.2785 s vs 2.6345 for serial and 1.4515 packed previously. Every next-token distribution and all nine individual and combined suffix cases agreed. At 96/160/192/224/480/736/960/1472/1984 rows the combined schedules saved 64/59/68/148/167/245/164/197/194 ms vs base widths. Analysis .021 h including cross-checks while the hardware ran.
+
+Compare expanded, compact carry and compact carry plus saturation on exactly the same K and V. Require exact output on all three and use measured local and global timing differences to project per-step savings. Estimate .02 h analysis.
+
+**Saturating expansion result.** 9e6325bdad0 passed all 21 exact comparisons (.0302 device h). The figures below are isolated attention µs on repeated timing replays. First and last rows of the compare use the same correction bits.
+
+| Attention | Batch | History | Expanded | Carry | Saturating |
+|---|---:|---:|---:|---:|---:|
+| Sliding | 1 | 2048 | 59.918 | 91.300 | 88.938 |
+| Sliding | 16 | 2048 | 236.818 | 383.871 | 367.142 |
+| Global | 4 | 4096 | 214.424 | 369.634 | 356.538 |
+| Global | 16 | 4096 | 477.279 | 1075.927 | 1012.979 |
+| Global | 1 | 32768 | 245.858 | 565.054 | 536.935 |
+| Global | 16 | 32768 | 2749.160 | 7464.685 | 7021.674 |
+| Global | 1 | 1048448 | 5233.862 | 14685.273 | 13810.539 |
+
+At 20 compact sliding and four compact global visits the projected B1/B16 gain at 32K is .160/2.107 ms per step vs the .17/1.87 forecast. At B1 on the last physical page the saving projects to 3.55 ms. .016 h analysis including waiting for the edge measurements. Keep the exact faster mode in the candidate. Estimate .02 h to combine with direct ordered experts and single-load compact local prefill, .06 h hardware to compare all 48 visits and prompt logits on short reasoning and the first SWE request. Leave the production generator unchanged until the final measurements.
