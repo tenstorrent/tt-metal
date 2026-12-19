@@ -94,6 +94,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         // Pack-only phase: L1_TO_L1 times it from unpack's start to pack's end, so every thread opens it.
+        // START_PERF_MEASURE also rendezvous all threads on entry in every run type, so this empty zone
+        // keeps that barrier balanced; gating it to L1_TO_L1 would hang the isolates.
         START_PERF_MEASURE("UNTILIZE_INIT")
         PROFILER_SYNC();
     }
@@ -135,9 +137,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
     {
-        // Pack-only phase: L1_TO_L1 times it from unpack's start to pack's end, so every thread opens it.
+        // Pack-only phase: L1_TO_L1 times it from unpack's start to pack's end, so every thread opens it,
+        // and pack closes it only after unpack has opened it: the uninit is a few cycles long.
         ZONE_SCOPED("UNINIT")
         PROFILER_SYNC();
+#if defined(LLK_PROFILER)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            llk_profiler::sync_threads();
+        }
+#endif
     }
 }
 #endif
@@ -171,6 +180,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         // Pack-only phase: L1_TO_L1 times it from unpack's start to pack's end, so every thread opens it.
+        // START_PERF_MEASURE also rendezvous all threads on entry in every run type, so this empty zone
+        // keeps that barrier balanced; gating it to L1_TO_L1 would hang the isolates.
         START_PERF_MEASURE("UNTILIZE_INIT")
         PROFILER_SYNC();
     }
@@ -249,9 +260,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
     {
-        // Pack-only phase: L1_TO_L1 times it from unpack's start to pack's end, so every thread opens it.
+        // Pack-only phase: L1_TO_L1 times it from unpack's start to pack's end, so every thread opens it,
+        // and pack closes it only after unpack has opened it: the uninit is a few cycles long.
         ZONE_SCOPED("UNINIT")
         PROFILER_SYNC();
+#if defined(LLK_PROFILER)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            llk_profiler::sync_threads();
+        }
+#endif
     }
 }
 
@@ -341,9 +359,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
 
     {
+        // The L1_TO_L1 sync makes pack close UNINIT only after unpack has opened it: on Wormhole the uninit is empty.
         ZONE_SCOPED("UNINIT")
         _llk_pack_untilize_uninit_wrapper_(formats.pack_src, TEST_FACE_R_DIM);
         PROFILER_SYNC();
+#if defined(LLK_PROFILER)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            llk_profiler::sync_threads();
+        }
+#endif
     }
 }
 
