@@ -18,7 +18,7 @@ while QKV runs) with the rows sharing the reads:
     of the partial into the parent's L1); slice 0 (with the sink logits) writes out = O / l as its tile of the packed
     output, which o_proj reads with spec_tt.
 
-  - tq2 (DFLASH_BA_TQ2=1 in dflash/batched.py; M = 8, the verify's full-attention layers): both packed Q tiles of a
+  - tq2 (dflash/batched.py, lanes of 16+ users; M = 8, the verify's full-attention layers): both packed Q tiles of a
     (kv head, slice) on one core (ba_compute_ba3.cpp): each K / V tile is read once and unpacked once for both tiles (no
     partner copy), and the freed cores take more users / slices (cores_needed halves). G_BA3 = 4 chunks
     per group.
@@ -214,7 +214,7 @@ class BlockAttention:
         cap, S, G = (0, self.S, G_BA3) if self.tq2 else (CAP, self.S, globals()["G"])
         lane_pipe = getattr(
             self, "lane_pipe", False
-        )  # (DFLASH_BA_LANE_PIPE: narrow lanes use the FIXM / PIPE base kernel)
+        )  # (set by dflash/batched.py: narrow lanes use the FIXM / PIPE base kernel)
         # (fixed score reference after group 0, raised by a margin of 32, partials re-referenced before the merge
         # tree; pipelined: group g + 1's scores / exps before group g's P . V)
         fixm = pipe = lane_pipe

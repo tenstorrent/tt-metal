@@ -56,7 +56,7 @@ void kernel_main() {
 #ifndef BA_TQC
 #define BA_TQC 1
 #endif
-// BA_DYN (DFLASH_BA_DYN, multi-user full-attention verify blocks): the users of each (kv head, tile group) share their
+// BA_DYN (multi-user full-attention verify blocks): the users of each (kv head, tile group) share their
 // BA_DYN_N x S cores as one pool split by history length at run time (below); the writer reads the split from BA_CB_POS
 #if defined(BA_DYN) && (!defined(BA_USER_ARG) || defined(BA_TT_USERS) || defined(BA_SPEC_TREE) || defined(BA_UNIFORM) || \
                         defined(BA_SWIN) || BA_TQ == 4)
