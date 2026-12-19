@@ -9,13 +9,6 @@ set -euo pipefail
 # CI uses mirror.gcr.io for reliable Docker Hub access:
 #   LLK_UBUNTU_BASE_IMAGE=mirror.gcr.io/ubuntu:22.04
 LLK_UBUNTU_BASE_IMAGE="${LLK_UBUNTU_BASE_IMAGE:-ubuntu:22.04}"
-# FORCE_REBUILD=true rebuilds and pushes both images even if the tag exists.
-#
-# This script only prepares the build: it patches the Dockerfiles, works out which images
-# are missing, and moves :latest on main for images that already exist. The build and push
-# is done by the build-llk-images action through tenstorrent/.github's docker-publish.
-# Writes to $GITHUB_OUTPUT: base-dockerfile, ci-dockerfile, base-tags, ci-tags,
-# build-base, build-ci, base-cache-from, ci-cache-from, docker-tag, ci-image.
 
 LLK_PATH="tt_metal/tt-llk"
 if [[ ! -d "$LLK_PATH" || ! -f "$LLK_PATH/.github/Dockerfile.base" ]]; then
@@ -27,10 +20,9 @@ REPO="${GITHUB_REPOSITORY:-tenstorrent/tt-metal}"
 BASE_IMAGE_NAME=ghcr.io/$REPO/tt-llk-base-ubuntu-22-04
 CI_IMAGE_NAME=ghcr.io/$REPO/tt-llk-ci-ubuntu-22-04
 
-# The patched Dockerfiles must outlive this script: the build steps read them.
-OUT_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/llk-dockerfiles.XXXXXX")
-LLK_BASE_DOCKERFILE_PATCHED="$OUT_DIR/Dockerfile.base"
-LLK_CI_DOCKERFILE_PATCHED="$OUT_DIR/Dockerfile.ci"
+LLK_BASE_DOCKERFILE_PATCHED=$(mktemp)
+LLK_CI_DOCKERFILE_PATCHED=$(mktemp)
+trap 'rm -f "${LLK_BASE_DOCKERFILE_PATCHED}" "${LLK_CI_DOCKERFILE_PATCHED}"' EXIT
 
 # Patch Dockerfile.base to use the specified Ubuntu base image
 awk -v img="$LLK_UBUNTU_BASE_IMAGE" '
@@ -58,20 +50,17 @@ else
     ON_MAIN=$(git branch --show-current 2>/dev/null | grep -q main && echo "true" || echo "false")
 fi
 
-# Decides what to build for one image. Sets BUILD_<name>=true/false, TAGS_<name> (newline
-# separated) and CACHE_FROM_<name>. An image that already exists is not rebuilt, but on
-# main its :latest tag still moves to it.
-prepare_image() {
-    local name=$1
-    local image_name=$2
+export DOCKER_BUILDKIT=1
+
+build_and_push() {
+    local image_name=$1
+    local dockerfile=$2
     local on_main=$3
 
     local prefixed_image="${HARBOR_PREFIX:-}${image_name}"
-    local build=true tags cache_from=""
 
-    if [ "${FORCE_REBUILD:-false}" != "true" ] && docker manifest inspect "${prefixed_image}:${DOCKER_TAG}" > /dev/null 2>&1; then
+    if docker manifest inspect "${prefixed_image}:${DOCKER_TAG}" > /dev/null 2>&1; then
         echo "Image $image_name:$DOCKER_TAG already exists"
-        build=false
 
         # If we're on main, update the latest tag even if the image exists
         if [ "$on_main" = "true" ]; then
@@ -81,44 +70,47 @@ prepare_image() {
 
             if [ "$latest_digest" != "$current_digest" ]; then
                 echo "Updating latest tag for $image_name"
-                docker buildx imagetools create -t "$image_name:latest" "$image_name:$DOCKER_TAG"
+                docker buildx imagetools create -t $image_name:latest $image_name:$DOCKER_TAG
             else
                 echo "Latest tag already points to $DOCKER_TAG"
             fi
         fi
-    else
-        echo "Image $image_name:$DOCKER_TAG will be built and pushed"
+        return
     fi
 
-    tags="$image_name:$DOCKER_TAG"
+    echo "Building and pushing image $image_name:$DOCKER_TAG"
+
     if [ "$on_main" = "true" ]; then
-        tags+=$'\n'"$image_name:latest"
+        tags="-t $image_name:$DOCKER_TAG -t $image_name:latest"
+    else
+        tags="-t $image_name:$DOCKER_TAG"
     fi
 
+    local cache_from_flags=""
     if [ -n "${HARBOR_PREFIX:-}" ]; then
-        cache_from="type=registry,ref=${prefixed_image}:${DOCKER_TAG}"
+        cache_from_flags="--cache-from type=registry,ref=${prefixed_image}:${DOCKER_TAG}"
     fi
 
-    {
-        echo "build-${name}=${build}"
-        echo "${name}-cache-from=${cache_from}"
-        echo "${name}-tags<<EOF_TAGS"
-        echo "$tags"
-        echo "EOF_TAGS"
-    } >> "${GITHUB_OUTPUT:-/dev/stdout}"
+    docker buildx build \
+        --output type=image,compression=zstd,oci-mediatypes=true,push=true \
+        --build-arg FROM_TAG=$DOCKER_TAG \
+        $cache_from_flags \
+        $tags \
+        -f $dockerfile \
+        $LLK_PATH
 }
 
-# Base image (patched Dockerfile: see LLK_UBUNTU_BASE_IMAGE above), then the CI image
-# (patched Dockerfile.ci with the correct base image reference).
-prepare_image base "$BASE_IMAGE_NAME" "$ON_MAIN"
-prepare_image ci "$CI_IMAGE_NAME" "$ON_MAIN"
+# Build base image (patched Dockerfile: see LLK_UBUNTU_BASE_IMAGE above)
+build_and_push "$BASE_IMAGE_NAME" "$LLK_BASE_DOCKERFILE_PATCHED" "$ON_MAIN"
 
-{
-    echo "base-dockerfile=$LLK_BASE_DOCKERFILE_PATCHED"
-    echo "ci-dockerfile=$LLK_CI_DOCKERFILE_PATCHED"
-    echo "docker-tag=$DOCKER_TAG"
-    echo "docker-image=$CI_IMAGE_NAME:$DOCKER_TAG"
-} >> "${GITHUB_OUTPUT:-/dev/stdout}"
+# Build CI image (using patched Dockerfile.ci with correct base image reference)
+build_and_push "$CI_IMAGE_NAME" "$LLK_CI_DOCKERFILE_PATCHED" "$ON_MAIN"
 
+echo "All LLK images built and pushed successfully"
 echo "CI_IMAGE_NAME:"
 echo "$CI_IMAGE_NAME:$DOCKER_TAG"
+
+# Output for GitHub Actions (if running in GHA)
+if [ -n "${GITHUB_OUTPUT-}" ]; then
+    echo "docker-image=$CI_IMAGE_NAME:$DOCKER_TAG" >> "$GITHUB_OUTPUT"
+fi
