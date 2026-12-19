@@ -59,7 +59,12 @@ struct Geometry {
     uint32_t row_blocks = 1;
 };
 // TT_FATALs the planner asserts (mt_block, Nt <= DEST, tiles_per_packet >= 1, row_blocks | Mt).
-Geometry make_geometry(const Tensor& input_tensor, const Tensor& weight, uint32_t ring_size, uint32_t row_blocks = 1);
+Geometry make_geometry(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    const Tensor& input_tensor,
+    const Tensor& weight,
+    uint32_t ring_size,
+    uint32_t row_blocks = 1);
 
 // One stream leaving a chip: heads sent to one destination over one (direction, link).
 struct Stream {

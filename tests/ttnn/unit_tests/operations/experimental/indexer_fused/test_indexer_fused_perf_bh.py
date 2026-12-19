@@ -165,7 +165,7 @@ def gate(label, median_ns, durations, expected_ns):
 def test_indexer_fused_perf(mesh_device, tp, case_name):
     require_realtime_profiler("indexer_fused perf checks")
     inputs, variant, model = PERF_CASES[case_name]
-    payload = ttnn._ttnn.fabric.get_tt_fabric_max_payload_size_bytes()
+    payload = ttnn._ttnn.fabric.get_tt_fabric_max_payload_size_bytes(mesh_device)
     assert payload == model_fabric_payload(
         model
     ), f"fabric opened at {payload} B, {model} runs at {model_fabric_payload(model)} B"

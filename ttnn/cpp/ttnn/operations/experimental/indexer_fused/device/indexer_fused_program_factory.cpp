@@ -166,7 +166,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     const uint32_t xtile = dtype_tile_bytes(pl::kExchangeDtype);
     const uint32_t rope_tile = bf16_tile;
     const uint32_t T_local_tiles = cache.logical_shape()[2] / tt::constants::TILE_HEIGHT;
-    const uint32_t payload = static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes());
+    const uint32_t payload = static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes(*mesh));
     const uint32_t eps_bits = std::bit_cast<uint32_t>(static_cast<float>(attrs.epsilon));
     const auto st = pl::st_of(coord[0], coord[1], plan.in.sp_axis);
     const uint32_t s = st[0];

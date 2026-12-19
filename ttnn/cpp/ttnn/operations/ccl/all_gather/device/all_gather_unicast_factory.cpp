@@ -335,7 +335,7 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
     // A slot (all_gather_walk::slot_offsets): up to packets_per_slot packets with their records and the writer's
     // fabric headers.
     const uint32_t total_slices = num_links * workers_per_dir;
-    const uint32_t packet_header_size = tt::tt_fabric::get_tt_fabric_packet_header_size_bytes();
+    const uint32_t packet_header_size = tt::tt_fabric::get_tt_fabric_packet_header_size_bytes(*mesh_device);
     const uint32_t packets_per_slot = compute_packets_per_slot(
         geo, packet_cap, total_slices, packet_header_size, input_tensor, min_slots, max_packets_per_slot);
     const uint32_t slot_bytes =
