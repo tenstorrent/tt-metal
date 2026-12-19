@@ -108,6 +108,11 @@ def check(exchange, ckpt, visit, w, rows, mlp, variant, profile):
     grouped = "INK_WIDE_QKV_TILE" in variant and not mlp
     reference = tuple(flag for flag in variant if flag != "INK_WIDE_QKV_TILE")
     replicated = output() if grouped else []
+    # Preserve the independent grouped-QKV comparison. Also verify that
+    # moving pairs of controller lanes to other workers, blocking their
+    # products or reusing the mask ring leaves both front ends unchanged.
+    options = {"INK_CTRL_SPLIT_DOWN", "INK_CTRL_BLOCK", "INK_CTRL_REUSE"}
+    original = output() if prior and options.intersection(variant) else []
 
     def base():
         front(mesh, *args, expected[0], low_x=expected[1] if mlp else None, mlp=mlp, variant=reference)
@@ -120,6 +125,10 @@ def check(exchange, ckpt, visit, w, rows, mlp, variant, profile):
     if grouped:
         other = traced_us(mesh, lambda: front(mesh, *args, replicated[0], **opts), repeats=8)
         print("replicated_us", visit, rows, round(before, 2), round(other, 2), flush=True)
+    if original:
+        plain = tuple(flag for flag in reference if flag not in options)
+        front(mesh, *args, original[0], low_x=original[1] if mlp else None, mlp=mlp, variant=plain)
+        ttnn.synchronize_device(mesh)
     weights = ckpt.layer(index, experts=None)
     errors = []
     for rank in range(4):
@@ -131,6 +140,10 @@ def check(exchange, ckpt, visit, w, rows, mlp, variant, profile):
             torch.testing.assert_close(copy(x), copy(y), rtol=0, atol=0)
         if grouped:
             torch.testing.assert_close(copy(replicated[0]), copy(expected[0]), rtol=0, atol=0)
+        if original:
+            for result in (actual, replicated or expected):
+                for x, y in zip(result, original, strict=True):
+                    torch.testing.assert_close(copy(x), copy(y), rtol=0, atol=0)
         data = sum(copy(x)[:32] for x in actual)
         ref = (
             g["mlp_input"]

@@ -1555,3 +1555,24 @@ and both multirow layouts. There were 2,880 valid schedules and two
 missing dependency cases. Thirty final offline RISC builds passed
 without whole-vector PACK spills. Both row-mask binaries avoided
 predicate spills and full m8 copies. About 0.10 agent h to this point.
+
+## Controller contribution to 128-token prefill
+
+Estimate 0.06 agent h and 0.025 device h. At 128 tokens, a controlled
+QKV uses twelve 32-row groups spread over sixteen groups on four chips.
+The replicated MLP uses four, one per group on each chip. Both require
+two sequential mixes of 16 rows. Eighteen masked controller visits
+therefore put 72 mixes on the critical path with a visit 36 cutoff.
+
+At the previously measured 36.11 µs per down projection the ceiling
+from moving to the 6.83 µs paired math floor is 2.11 ms. Subtracting
+17.53 µs for measured paired projection and 4.07 µs for added scatter
+gives a target of 1.04 ms across the prompt. A visit 24 cutoff leaves
+one third of this saving. These are bounds for controller work alone.
+
+Extend the distributed probe's existing replicated and grouped checks
+by comparing both results to an additional replicated reference without
+INK_CTRL_SPLIT_DOWN, INK_CTRL_BLOCK or INK_CTRL_REUSE. Keep the same
+signed scaled QKV, input masks and nonrepeating rows. In 64 simulated
+runs the extra check caught a forced mismatch shared by both candidate
+kernels. Preserve all prior tolerances and instrumented replays.
