@@ -133,22 +133,64 @@ SAME_TILE_AXES = {
 }
 
 
-def narrowing_int_spec(formats: FormatConfig, num_partials: int):
-    """Int32 stimuli for an 8-bit integer output whose sum of *num_partials* partials still fits it.
+INT32_MAX = 2**31 - 1
 
-    The default Int32 range saturates every packed 8-bit value, which makes the l1_acc=No
-    golden equal to the accumulated one. With every partial and the running sum in range,
-    nothing saturates and the two goldens differ. UInt8 stays non-negative: its packer keeps
-    the magnitude, so a negative partial would not subtract. Other pairs keep the default.
+
+def narrowing_int_spec(formats: FormatConfig, num_partials: int):
+    """Integer stimuli whose sum of *num_partials* partials still fits the output format.
+
+    A saturated output hides a missing accumulation: the partial sum reaches the same limit as
+    the full one, and the l1_acc=No golden equals the accumulated one. With every partial and
+    the running sum in range, nothing saturates. The defaults saturate an 8-bit output from any
+    integer input ([0, 62] Int8, [0, 126] UInt8 over 16 same-tile partials) and an Int32 output
+    from Int32 input. UInt8 outputs stay non-negative: their packer keeps the magnitude, so a
+    negative partial would not subtract. The generator clamps a UInt8 input to non-negative.
+    8-bit inputs into Int32 cannot saturate and keep the default.
     """
-    if formats.input_format != DataFormat.Int32:
-        return None
-    if formats.output_format == DataFormat.Int8:
+    out_fmt = formats.output_format
+    if out_fmt == DataFormat.Int8:
         bound = 127 // num_partials  # sign-magnitude Int8 holds [-127, 127]
         return StimuliSpec.uniform(low=-bound, high=bound)
-    if formats.output_format == DataFormat.UInt8:
+    if out_fmt == DataFormat.UInt8:
         return StimuliSpec.uniform(low=0, high=255 // num_partials)
+    if out_fmt == DataFormat.Int32 and formats.input_format == DataFormat.Int32:
+        return StimuliSpec.uniform(low=0, high=INT32_MAX // num_partials)
     return None
+
+
+class SeededResultStimuli(StimuliConfig):
+    """Write ``result_seed`` over the Res region after the stimuli (perf passes None: no seed).
+
+    The first pack into each output tile must overwrite the seed, so a lost overwrite adds the
+    seed to the result and fails the golden instead of accumulating onto zeroed or stale L1.
+    """
+
+    def __init__(self, *args, result_seed, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.result_seed = result_seed
+
+    def write(self, location="0,0"):
+        super().write(location)
+        StimuliConfig.write_matrix_w_tile_dimensions(
+            self.result_seed,
+            self.tile_count_res,
+            StimuliConfig.get_packer(self.stimuli_res_format),
+            self.buf_res_addr,
+            self.buf_res_tile_size,
+            self.num_faces,
+            self.face_r_dim,
+            self.tile_dimensions,
+            location,
+        )
+
+
+def overwrite_seed(golden: torch.Tensor, output_format: DataFormat) -> torch.Tensor:
+    """-golden, so a lost overwrite turns a tile into ~0; UInt8 cannot hold it, so it gets golden
+    and a lost overwrite doubles every nonzero sum. Negation only flips the sign, so it is exact.
+    """
+    if output_format == DataFormat.UInt8:
+        return golden.clone()
+    return -golden
 
 
 @pytest.mark.quasar
@@ -229,22 +271,15 @@ def test_pack_l1_acc_quasar(
         elements_per_tile = num_faces * face_r_dim * FACE_C_DIM
         elements_per_block = output_tiles_in_block * elements_per_tile
         if same_tile:
-            # L1 tile b holds block b's tiles summed in pack order.
-            golden_tensor = torch.cat(
+            # L1 tile b holds block b's tiles summed in pack order. One proxied call (partial t is
+            # tile t of every block) so --stimuli-only caches the whole golden, not the last block.
+            tiles = full_golden.reshape(-1, elements_per_tile)
+            golden_tensor = generate_golden.accumulate_l1(
                 [
-                    generate_golden.accumulate_l1(
-                        [
-                            full_golden[start : start + elements_per_tile]
-                            for start in range(
-                                block * elements_per_block,
-                                (block + 1) * elements_per_block,
-                                elements_per_tile,
-                            )
-                        ],
-                        data_format=formats.output_format,
-                    )
-                    for block in range(output_num_blocks)
-                ]
+                    tiles[tile::output_tiles_in_block].flatten()
+                    for tile in range(output_tiles_in_block)
+                ],
+                data_format=formats.output_format,
             )
         else:
             # Block b's tiles accumulate onto the same output tiles as every other block.
@@ -291,7 +326,7 @@ def test_pack_l1_acc_quasar(
             RELU_CONFIG(ReluConfig.NoRelu.value),
             L1_ACC(l1_acc),
         ],
-        "variant_stimuli": StimuliConfig(
+        "variant_stimuli": SeededResultStimuli(
             src_A,
             formats.input_format,
             src_B,
@@ -304,6 +339,11 @@ def test_pack_l1_acc_quasar(
             face_r_dim=face_r_dim,
             tile_dimensions=TILE_DIMENSIONS,
             use_dense_tile_dimensions=True,
+            result_seed=(
+                None
+                if is_perf
+                else overwrite_seed(golden_tensor, formats.output_format)
+            ),
         ),
         "unpack_to_dest": unpack_to_dest,
         "dest_acc": dest_acc,
