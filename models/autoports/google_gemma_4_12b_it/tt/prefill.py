@@ -172,7 +172,9 @@ class Gemma4Prefill:
             "hifi4": ttnn.MathFidelity.HiFi4,
         }
         mm_fidelity = mm_fidelity or fid[os.environ.get("GEMMA4_PREFILL_MM_FID", "hifi2")]
-        sdpa_fidelity = sdpa_fidelity or fid[os.environ.get("GEMMA4_PREFILL_SDPA_FID", "hifi2")]
+        # SDPA HiFi3 (P25): with the fused q/k/v epilogue (exact q/k gain) HiFi2 SDPA raised KL on all four texts
+        # (agentic 0.0265 -> 0.0365); HiFi3 brings it to 0.0195 (base HiFi2 0.0265), +0.36 s at 32K
+        sdpa_fidelity = sdpa_fidelity or fid[os.environ.get("GEMMA4_PREFILL_SDPA_FID", "hifi3")]
         self.mm_fidelity = mm_fidelity
         if sdpa_fp32_acc is None:
             sdpa_fp32_acc = os.environ.get("GEMMA4_PREFILL_SDPA_ACC", "1")
@@ -227,10 +229,19 @@ class Gemma4Prefill:
             for full in (False, True)
         }
         self.grid = dev.compute_with_storage_grid_size()
+        # sliding SDPA K-loop narrowing (ttnn TTNN_SDPA_LEGACY_SLIDING_NARROW; P24): the fp32-accumulating kernel
+        # starts each Q chunk's K loop at the first K chunk its window reaches, so one call per segment walks about
+        # one window per Q chunk; the skipped chunks are fully masked (outputs bit-identical). With it, the segment is
+        # one SDPA call (no 1024-row q parts) at q chunk 128 (q256 overflows L1 for 4096-row segments). ttnn reads the
+        # switch when it builds a program (not in the program hash: one setting per process). A ttnn build without
+        # the switch runs the stock kernel on the same calls (same outputs, slower).
+        self.sliding_narrow = os.environ.get("GEMMA4_PREFILL_SL_NARROW", "1") == "1"
+        os.environ["TTNN_SDPA_LEGACY_SLIDING_NARROW"] = "1" if self.sliding_narrow else "0"
         # SDPA chunk sizes per layer kind (q x k), fixed (resumed == fresh prefill). Sweep (prefill_sdpa_sweep.py):
-        # sliding 256x256 beats 128x128; full (head dim 512) fits L1 only at q128.
+        # sliding 256x256 beats 128x128 (1024-row parts); full (head dim 512) fits L1 only at q128.
+        sl_chunks = "128x256" if self.sliding_narrow else "256x256"
         self.sdpa_chunks = {
-            False: tuple(int(v) for v in os.environ.get("GEMMA4_PREFILL_SL_CHUNKS", "256x256").split("x")),
+            False: tuple(int(v) for v in os.environ.get("GEMMA4_PREFILL_SL_CHUNKS", sl_chunks).split("x")),
             True: tuple(int(v) for v in os.environ.get("GEMMA4_PREFILL_FA_CHUNKS", "128x128").split("x")),
         }
         self.sdpa_exp_approx = os.environ.get("GEMMA4_PREFILL_EXP_APPROX", "0") == "1"
@@ -241,13 +252,6 @@ class Gemma4Prefill:
         # sliding layers: SDPA page table starts one window before the segment (the fp32-accumulating kernel walks
         # every K chunk up to the diagonal; the streaming one narrows to the window itself)
         self.sliding_shift = os.environ.get("GEMMA4_PREFILL_SL_SHIFT", "1") == "1"
-        # sliding SDPA K-loop narrowing (ttnn TTNN_SDPA_LEGACY_SLIDING_NARROW, off by default): the fp32-accumulating
-        # kernel starts each Q chunk's K loop at the first K chunk its window reaches, so one call per segment walks
-        # about one window per Q chunk; the skipped chunks are fully masked (outputs unchanged). With it, the segment
-        # is one SDPA call (no 1024-row q parts). ttnn reads the switch when it builds a program (not in the program
-        # hash: one setting per process).
-        self.sliding_narrow = os.environ.get("GEMMA4_PREFILL_SL_NARROW", "0") == "1"
-        os.environ["TTNN_SDPA_LEGACY_SLIDING_NARROW"] = "1" if self.sliding_narrow else "0"
         self.sliding_qsplit = int(os.environ.get("GEMMA4_PREFILL_SL_QSPLIT", "0" if self.sliding_narrow else "1024"))
         # segment start alignment: SDPA needs chunk_start % q_chunk == chunk_start % k_chunk == 0
         self.align = max([ALIGN] + [c for qk in self.sdpa_chunks.values() for c in qk])
@@ -277,14 +281,15 @@ class Gemma4Prefill:
                 for L in self.w.layers
             ]
         # q/k/v epilogue as one row-local op (tt/pf_qkv.py, kernels/pf_qkv_*): heads, per-head RMSNorm, RoPE in fp32,
-        # one rounding to bf16; replaces nlp_create_qkv_heads, 3 rms_norms, 2 rotary_embedding_hf and the casts. Off by
-        # default (GEMMA4_PREFILL_PF_QKV=1); needs bf16 q/k/v and a bf16 KV cache (falls back otherwise)
+        # one rounding to bf16; replaces nlp_create_qkv_heads, 3 rms_norms, 2 rotary_embedding_hf and the casts (P25).
+        # On by default (GEMMA4_PREFILL_PF_QKV=0 restores the ttnn chain); needs bf16 q/k/v and a bf16 KV cache (falls
+        # back otherwise). Pairs with HiFi3 SDPA (see sdpa_fidelity).
         # GEMMA4_PREFILL_PF_QKV_MIN_ROWS (diagnostic only, default 0): passes below it take the ttnn chain. Any value > 0
         # breaks bit-exact resume (a row's q/k/v would depend on the pass length), so it must stay 0 when served. The
         # pass's rope tables are fp32 exactly when the fused op is used (self.pf_qkv_rows), which is what layer() keys on.
         self.pf_qkv = None
         self.pf_qkv_min_rows = int(os.environ.get("GEMMA4_PREFILL_PF_QKV_MIN_ROWS", "0"))
-        if os.environ.get("GEMMA4_PREFILL_PF_QKV", "0") == "1" and self.qkv_dtype == ttnn.bfloat16:
+        if os.environ.get("GEMMA4_PREFILL_PF_QKV", "1") == "1" and self.qkv_dtype == ttnn.bfloat16:
             from .pf_qkv import PrefillQKV
 
             self.pf_qkv = PrefillQKV(dev, self.cfg.eps)
