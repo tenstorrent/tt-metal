@@ -105,14 +105,21 @@ def check(exchange, ckpt, visit, w, rows, mlp, variant, profile):
     args = (visit, w, states, prior)
     opts = dict(mlp=mlp, variant=variant)
 
+    grouped = "INK_WIDE_QKV_TILE" in variant and not mlp
+    reference = tuple(flag for flag in variant if flag != "INK_WIDE_QKV_TILE")
+    replicated = output() if grouped else []
+
     def base():
-        front(mesh, *args, expected[0], low_x=expected[1] if mlp else None, **opts)
+        front(mesh, *args, expected[0], low_x=expected[1] if mlp else None, mlp=mlp, variant=reference)
 
     def candidate(counters=None):
         exchange.front(*args, actual[0], low_x=actual[1] if mlp else None, counters=counters, **opts)
 
     before = traced_us(mesh, base, repeats=8)
     after = traced_us(mesh, candidate, repeats=8)
+    if grouped:
+        other = traced_us(mesh, lambda: front(mesh, *args, replicated[0], **opts), repeats=8)
+        print("replicated_us", visit, rows, round(before, 2), round(other, 2), flush=True)
     weights = ckpt.layer(index, experts=None)
     errors = []
     for rank in range(4):
@@ -122,6 +129,8 @@ def check(exchange, ckpt, visit, w, rows, mlp, variant, profile):
 
         for x, y in zip(actual, expected, strict=True):
             torch.testing.assert_close(copy(x), copy(y), rtol=0, atol=0)
+        if grouped:
+            torch.testing.assert_close(copy(replicated[0]), copy(expected[0]), rtol=0, atol=0)
         data = sum(copy(x)[:32] for x in actual)
         ref = (
             g["mlp_input"]
@@ -169,13 +178,19 @@ if __name__ == "__main__":
             for visit in args.visits:
                 index = VISITS[visit]
                 w = load(mesh, ckpt, index)
-                if "INK_HALF_QKV" in flags:
-                    from ..decoder.planes import half_weights
+                if "INK_HALF_QKV" in flags or "INK_QKV_SIGNS" in flags:
+                    from ..decoder.planes import half_weights, signed_projection
                     from ..packing import projection
 
                     params = ckpt.layer(index, experts=None)
-                    w["qkv"] = put(mesh, [half_weights(projection(params, rank)) for rank in range(4)], tile=True)
-                    w["half_qkv"] = True
+                    packed = [projection(params, rank) for rank in range(4)]
+                    if "INK_QKV_SIGNS" in flags:
+                        packed = [signed_projection(x) for x in packed]
+                        w["qkv_signs"] = True
+                    if "INK_HALF_QKV" in flags:
+                        packed = [half_weights(x) for x in packed]
+                        w["half_qkv"] = True
+                    w["qkv"] = put(mesh, packed, tile=True)
                     if not 6 <= index < 18:
                         w["controllers"] = w["qkv"]
                 for rows in args.rows:

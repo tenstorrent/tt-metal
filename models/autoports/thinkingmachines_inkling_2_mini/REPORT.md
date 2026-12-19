@@ -1,4 +1,4 @@
-Current item: fit the 108-worker projection to the physical worker grid | started 2026-12-19 03:58:57 UTC | next: group four QKV mask columns per issue | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
+Current item: issue the wide QKV masks in groups of four | started 2026-12-19 03:59:32 UTC | next: check full-pool traces, resumed prompts and generation buckets | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2591,3 +2591,5 @@ The 12-visit prefix reduced mean KL 71.3% in the split case and 56.5% in the mix
 **Per-bank reporting.** Estimate .03 h CPU, actual .015 h through local tests. Reconcile the 48 visits aggregated by bank with stage totals, including both attention types and each independent 128-token or 2048-token prefill. Tests cover the cold prompt and two consecutive chunks, truncated logs, repeated chunks and inconsistent times. Prompt totals keep the entry and projection cost separate. The eight six-visit banks are indexed by logical visit to make the repeated middle layers visible.
 
 d27c293580e, 43.8 s on device, passed 240 wide and 8 narrow checks. Fused waves took 1.365 ms vs 2.143 ms at 2048 BF16, 1.363 vs 2.135 ms in half, about 85% of the 72-worker arithmetic limit. Equivalent 32K saving ~0.6 s if used on all visits. 5c7c4b90edf failed in 11.3 s before launching the 108-way kernel. The 9-wide helper created a nonexistent eleventh row. Use 99 + 9 workers on the actual 11 by 10 layout, the same coordinates as distributed teams. Estimate 0.015 h of work and 0.018 h on device, same bound.
+
+**QKV issue width.** At 20483a46a98 the 32K input projection and control stage took 4.6966 s across 768 visits (6.115 ms each). A 2048-row masked projection takes at least 64 × 70 × 72 × 16 × 64 / (96 × 1350) = 2548.6 µs if perfectly balanced. The controller, transfers and tail split consume some of the remaining 2.74 s. Try reducing dispatches fourfold in each two-term product using four columns, leaving expansion, ring rotation, signs and reduction order intact. Estimate 0.075 h work plus 0.045 h device, potential 0.4–0.7 s at 32K. Compare every output on all ranks to single-column replication and check the first 32 rows with fp32.

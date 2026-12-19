@@ -62,6 +62,7 @@ VARIANTS = (
     "INK_SIX_QKV",
     "INK_QKV_SIGNS",
     "INK_QKV_PAIR",
+    "INK_WIDE_QKV_TILE",
     "INK_QKV_LOAD",
     "INK_HALF_MLP",
     "INK_HALF_WO",
@@ -87,6 +88,8 @@ VARIANTS = (
     "INK_WO_MASK_PAIR",
     "INK_WO_MASK_WAVE",
     "INK_WO_MASK_PIPE",
+    "INK_WO_FUSE",
+    "INK_WO_GRID",
     "INK_LOW_REL",
     "INK_POST_RESIDENT",
     "INK_WIDE_SFEXP",
@@ -325,6 +328,14 @@ def schedule(variant, rows):
             raise ValueError("Independent head arrivals require direct broadcast and the dual KV streams")
     if "INK_ROUTE_SIGNS" in variant and ("INK_ROUTE_SUM" not in variant or "INK_HALF_MLP" in variant):
         raise ValueError("Router signs require four BF16 lane pairs")
+    if "INK_WO_GRID" in variant and "INK_WO_FUSE" not in variant:
+        raise ValueError("An extended output grid requires paired high and low terms")
+    if "INK_WO_FUSE" in variant and (
+        not {"INK_LOCAL_WO", "INKLING_LOW_WO"}.issubset(variant) or "INK_WO_MASK_PIPE" in variant
+    ):
+        raise ValueError("The fused output needs local masks and a dedicated input ring")
+    if "INK_WIDE_QKV_TILE" in variant and not {"INK_LANE_QKV", "INK_LOCAL_QKV", "INK_LOW_QKV"}.issubset(variant):
+        raise ValueError("Four-column QKV requires local lane products for both input terms")
     if "INK_QKV_SIGNS" in variant:
         required = {"INK_LANE_QKV", "INK_LOCAL_QKV", "INK_LOW_QKV"}
         if not required.issubset(variant) or "INK_LIGHT_LATE" in variant:
@@ -638,6 +649,8 @@ def visit_schedule(variant, visit):
         "INK_WO_MASK_PAIR",
         "INK_WO_MASK_WAVE",
         "INK_WO_MASK_PIPE",
+        "INK_WO_FUSE",
+        "INK_WO_GRID",
         "INK_FLOAT_ATTN",
         "INK_HEAD_PLANES",
         "INK_HEAD_VECTOR",
@@ -656,7 +669,18 @@ def visit_schedule(variant, visit):
     if "INK_POST_EXPERT" not in variant:
         drop.update(EXPERT_MASKS)
     if "INK_POST_WO" in variant:
-        drop.difference_update(("INK_LOCAL_WO", "INK_WO_FOLD"))
+        drop.difference_update(
+            (
+                "INK_LOCAL_WO",
+                "INK_WO_FOLD",
+                "INK_WO_MASK_BLOCK",
+                "INK_WO_MASK_PAIR",
+                "INK_WO_MASK_WAVE",
+                "INK_WO_MASK_PIPE",
+                "INK_WO_FUSE",
+                "INK_WO_GRID",
+            )
+        )
     if "INK_POST_CTRL" in variant:
         drop.difference_update(("INK_LOCAL_CTRL", "INK_CTRL_FOLD", "INK_CTRL_UP_INPUT", "INK_CTRL_UP_VECTOR"))
     if not any(k in variant and k not in drop for k in ("INK_CTRL_FOLD", "INK_WO_FOLD")):
@@ -673,6 +697,7 @@ def visit_schedule(variant, visit):
                 "INK_EXPAND_MASK",
                 "INK_EXPAND_UNROLL",
                 "INK_QKV_PAIR",
+                "INK_WIDE_QKV_TILE",
                 "INK_QKV_LOAD",
                 "INK_ROW_LOCAL",
             }

@@ -4,6 +4,9 @@
 #include "../wide/planes.hpp"
 #include "shape.hpp"
 #ifdef INK_LOCAL_QKV
+#ifdef INK_WIDE_QKV_TILE
+#define INK_GROUP_QKV
+#endif
 #include "../decoder/local.hpp"
 #endif
 
@@ -42,7 +45,11 @@ void kernel_main() {
     // CB60 belongs to controller masks until every local task retires.
     // Both streams consume full two-slot rings.
     reconfig_data_format<SrcOrder::Reverse>(0, 60);
-#if defined(INK_QKV_PAIR) && defined(INK_ROW_PULL)
+#if defined(INK_GROUP_QKV) && defined(INK_ROW_PULL)
+    matmul_block_init(0, 60, 0, 4, 2, 1);
+#elif defined(INK_GROUP_QKV)
+    matmul_block_init<true>(0, 60, 0, 4, 1, 1);
+#elif defined(INK_QKV_PAIR) && defined(INK_ROW_PULL)
     matmul_block_init<true>(0, 60, 0, 1, 2, 1);
 #else
     matmul_block_init(0, 60);

@@ -66,6 +66,25 @@ inline void product(uint32_t src, uint32_t k, bool init) {
 #endif
     split.push_back(8);
     split.wait_front(8);
+#ifdef INK_GROUP_QKV
+#ifndef INK_LANE_QKV
+#error Four-column products require lane partial sums
+#endif
+    // Low terms use the second row of DST, even for adjacent inputs.
+    // Each destination receives lane l then l+4, as in the scalar loop.
+    if constexpr (Wide) {
+        for (unsigned lane = 0; lane < 8; lane += 4) {
+            if constexpr (Interleaved) {
+                matmul_block(0, 60, 2 * k, lane, 0, 0, 4, 2, 1);
+            } else {
+                matmul_block<true>(0, 60, k, lane, 0, 0, 4, 1, 1);
+                matmul_block<true>(0, 60, k + 72, lane, 4, 0, 4, 1, 1);
+            }
+        }
+        split.pop_front(8);
+        return;
+    }
+#endif
     for (unsigned lane = 0; lane < 8; ++lane) {
         // The distributed pull reads high and low faces in adjacent
         // tiles. The replicated path uses two contiguous 72-tile banks.
@@ -132,7 +151,7 @@ inline void resident(unsigned slot, bool init) {
     for (unsigned k = 0; k < 72; ++k) {
         product<true, Interleaved>(address + k * 2048, k, init && k < 2);
     }
-#ifdef INK_QKV_PAIR
+#if defined(INK_QKV_PAIR) && !defined(INK_GROUP_QKV)
     if constexpr (Interleaved) {
         finish<2>(0, 0);
         finish<2>(1, 1);

@@ -4,6 +4,9 @@
 #include "shape.hpp"
 #include "planes.hpp"
 #ifdef INK_LOCAL_QKV
+#ifdef INK_WIDE_QKV_TILE
+#define INK_GROUP_QKV
+#endif
 #include "../decoder/local.hpp"
 #endif
 void kernel_main() {
@@ -70,7 +73,11 @@ void kernel_main() {
 #endif
 #ifdef INK_LOCAL_QKV
         reconfig_data_format<SrcOrder::Reverse>(0, 60);
+#ifdef INK_GROUP_QKV
+        matmul_block_init<true>(0, 60, 0, 4, 1, 1);
+#else
         matmul_block_init(0, 60);
+#endif
 #ifdef INK_HALF_QKV
         ink::attn::half_inputs<false>();
 #endif
