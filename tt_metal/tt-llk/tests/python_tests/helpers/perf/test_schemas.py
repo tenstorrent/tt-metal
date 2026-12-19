@@ -247,7 +247,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_eltwise_binary": {
-        "version": 10,
+        "version": 11,
         "columns": [
             "acc_to_dest",
             "block_ct_dim",
@@ -285,6 +285,7 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
+            "per_tile_reconfig",
             "reuse_dest_type",
             "tile_cnt",
             "unpack_to_dest",
@@ -296,6 +297,8 @@ PERF_TEST_SCHEMAS = {
             "perf_eltwise_binary": "perf_eltwise_binary",
             "perf_eltwise_binary_fpu": "perf_eltwise_binary",
         },
+        # A baseline without this column ran without the per-tile reconfig.
+        "column_defaults": {"per_tile_reconfig": False},
     },
     "perf_eltwise_binary_reuse_dest": {
         "version": 1,
@@ -348,7 +351,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_eltwise_binary_broadcast": {
-        "version": 3,
+        "version": 4,
         "columns": [
             "acc_to_dest",
             "block_ct_dim",
@@ -386,6 +389,7 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
+            "per_tile_reconfig",
             "reuse_dest_type",
             "tile_cnt",
             "unpack_to_dest",
