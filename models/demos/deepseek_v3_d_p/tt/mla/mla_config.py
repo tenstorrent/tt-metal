@@ -32,9 +32,6 @@ _GLM_TAGS = {"num_heads": 64, "q_lora_rank": 2048, "chunked_only": True}
 _GLM_INDEXER_TAGS = {"num_heads": 64, "q_lora_rank": 2048}
 # Kimi-K3.1's indexer has GLM's 32 x 128 index heads, and in0_block_w 8 / 16 divide its wq_b K_t (48): GLM's tilings.
 _K31_INDEXER_TAGS = {"num_heads": 96, "q_lora_rank": 1536}
-# Mistral-Small-4 at 8x4. tp_factor keeps these off its PP=4 [8,1] stages, which hit the same 640-row
-# slot at TP=1 where these tilings do not fit. fp32_dest_acc (set per entry, not a tag) selects ttMLA's
-# fp32-dest compute config for that matmul: HiFi2, or the entry's math_fidelity (HiFi3 only).
 # Kimi-K3 / K3.1 entries tuned at TP=4; at TP=2 they overflow the 11-column grid, so the default runs.
 _K3_TAGS = {"num_heads": 96, "q_lora_rank": 1536, "tp_factor": 4, "chunked_only": True}
 # K3.1 early-Q at TP=2 only: dense_head_cap_non_dsa=0 keeps non-DSA models (dense K3) on the default.
@@ -45,7 +42,6 @@ _K3_TP2_TAGS = {
     "chunked_only": True,
     "dense_head_cap_non_dsa": 0,
 }
-_MISTRAL4_TAGS = {"num_heads": 32, "q_lora_rank": 1024, "tp_factor": 4, "chunked_only": True}
 
 MLA_MATMUL_CONFIG = {
     # tt_q @ q_b_proj_weight (after layernorm)
@@ -101,27 +97,6 @@ MLA_MATMUL_CONFIG = {
                     out_subblock_w=6,
                     per_core_M=2,
                     per_core_N=12,
-                    transpose_mcast=False,
-                    fuse_batch=False,
-                    fused_activation=None,
-                ),
-                "act_mem_config": ttnn.L1_MEMORY_CONFIG,
-                "out_mem_config": ttnn.L1_MEMORY_CONFIG,
-                "out_dtype": ttnn.bfloat16,
-            },
-            # Mistral-Small-4: same [640,1024]x[1024,1024] per-device shape as its q_a_proj. L1 both sides:
-            # in0 is the q_a_layernorm output (act_mem_config), out feeds nlp_create_q_heads_split, which
-            # pins DRAM itself. 12.1 us L1->L1 vs 16.8 DRAM->DRAM.
-            {
-                **_MISTRAL4_TAGS,
-                "fp32_dest_acc": True,
-                "program_config": ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-                    compute_with_storage_grid_size=COMPUTE_GRID,
-                    in0_block_w=8,
-                    out_subblock_h=1,
-                    out_subblock_w=3,
-                    per_core_M=2,
-                    per_core_N=3,
                     transpose_mcast=False,
                     fuse_batch=False,
                     fused_activation=None,
@@ -229,23 +204,6 @@ MLA_MATMUL_CONFIG = {
                 "out_mem_config": ttnn.L1_MEMORY_CONFIG,
                 "out_dtype": ttnn.bfloat16,
             },
-            # Mistral-Small-4: batch 8 heads, Mt 20, Kt 2, Nt 8 (kv_lora_rank 256) -> 80 blocks. The 1D
-            # batched fallback leaves heads unsplit on 20 cores: 16.8 us vs 41.3, bit-identical error.
-            # DRAM out: the concat after it inherits in0's placement and feeds ring_mla, which needs DRAM.
-            {
-                **_MISTRAL4_TAGS,
-                "program_config": ttnn.MatmulMultiCoreReuseProgramConfig(
-                    compute_with_storage_grid_size=COMPUTE_GRID,
-                    in0_block_w=2,
-                    out_subblock_h=2,
-                    out_subblock_w=4,
-                    per_core_M=2,
-                    per_core_N=8,
-                ),
-                "act_mem_config": ttnn.DRAM_MEMORY_CONFIG,
-                "out_mem_config": ttnn.DRAM_MEMORY_CONFIG,
-                "out_dtype": ttnn.bfloat16,
-            },
         ],
         4096: {
             "program_config": ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
@@ -343,26 +301,6 @@ MLA_MATMUL_CONFIG = {
                 "out_mem_config": ttnn.L1_MEMORY_CONFIG,
                 "out_dtype": ttnn.bfloat16,
             },
-            # Mistral-Small-4: [640,1024]x[1024,320] per device, one N tile per core on a 10x10 grid.
-            # 12.5 us vs 29.3 default, rel. err 0.44% vs 0.86%. Output is forced to DRAM by _kv_stem.
-            {
-                **_MISTRAL4_TAGS,
-                "fp32_dest_acc": True,
-                "program_config": ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-                    compute_with_storage_grid_size=(10, 10),
-                    in0_block_w=8,
-                    out_subblock_h=2,
-                    out_subblock_w=1,
-                    per_core_M=2,
-                    per_core_N=1,
-                    transpose_mcast=False,
-                    fuse_batch=False,
-                    fused_activation=None,
-                ),
-                "act_mem_config": ttnn.DRAM_MEMORY_CONFIG,
-                "out_mem_config": ttnn.DRAM_MEMORY_CONFIG,
-                "out_dtype": ttnn.bfloat16,
-            },
         ],
         4096: {
             "program_config": ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
@@ -427,7 +365,7 @@ MLA_MATMUL_CONFIG = {
                     per_core_M=5,
                     per_core_N=4,
                 ),
-                "act_mem_config": ttnn.DRAM_MEMORY_CONFIG,
+                "act_mem_config": ttnn.L1_MEMORY_CONFIG,
                 "out_mem_config": ttnn.L1_MEMORY_CONFIG,
                 "out_dtype": ttnn.bfloat8_b,
             },
@@ -443,23 +381,6 @@ MLA_MATMUL_CONFIG = {
                 ),
                 "act_mem_config": ttnn.L1_MEMORY_CONFIG,
                 "out_mem_config": ttnn.L1_MEMORY_CONFIG,
-                "out_dtype": ttnn.bfloat8_b,
-            },
-            # Mistral-Small-4: batch 8, Mt 20, Kt 8, Nt 4 -> 80 blocks (fallback: 20 cores).
-            # 17.7 us vs 38.9, rel. err 0.81% vs 1.67% (bfp8 out).
-            {
-                **_MISTRAL4_TAGS,
-                "fp32_dest_acc": True,
-                "program_config": ttnn.MatmulMultiCoreReuseProgramConfig(
-                    compute_with_storage_grid_size=COMPUTE_GRID,
-                    in0_block_w=8,
-                    out_subblock_h=1,
-                    out_subblock_w=4,
-                    per_core_M=2,
-                    per_core_N=4,
-                ),
-                "act_mem_config": ttnn.DRAM_MEMORY_CONFIG,
-                "out_mem_config": ttnn.DRAM_MEMORY_CONFIG,
                 "out_dtype": ttnn.bfloat8_b,
             },
         ],
@@ -496,7 +417,7 @@ MLA_MATMUL_CONFIG = {
             "out_dtype": ttnn.bfloat8_b,
         },
     },
-    # GLM DSA indexer: Q is TP-sequence-sharded before projection (160 rows at SP8/TP4, chunk5120).
+    # GLM DSA indexer: Q is TP-sequence-sharded before projection (chunk / (SP * TP) rows per chip, 160 at the tuned chunk).
     # The 640-row entries remain useful for larger chunks / smaller TP and the unchanged K stem (k_hadamard).
     "indexer.wq_b": {
         160: [
@@ -588,20 +509,6 @@ MLA_MATMUL_CONFIG = {
                     fused_activation=None,
                 ),
             },
-            {
-                **_K31_INDEXER_TAGS,
-                "program_config": ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-                    compute_with_storage_grid_size=COMPUTE_GRID,
-                    in0_block_w=4,
-                    out_subblock_h=2,
-                    out_subblock_w=1,
-                    per_core_M=2,
-                    per_core_N=1,
-                    transpose_mcast=False,
-                    fuse_batch=False,
-                    fused_activation=None,
-                ),
-            },
         ],
     },
     "indexer.q_hadamard": {
@@ -621,36 +528,10 @@ MLA_MATMUL_CONFIG = {
                     mcast_in0=False,
                 ),
             },
-            {
-                **_K31_INDEXER_TAGS,
-                "program_config": ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-                    compute_with_storage_grid_size=COMPUTE_GRID,
-                    in0_block_w=2,
-                    out_subblock_h=2,
-                    out_subblock_w=4,
-                    per_core_M=2,
-                    per_core_N=4,
-                    fuse_batch=True,
-                    mcast_in0=False,
-                ),
-            },
         ],
         640: [
             {
                 **_GLM_INDEXER_TAGS,
-                "program_config": ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-                    compute_with_storage_grid_size=COMPUTE_GRID,
-                    in0_block_w=2,
-                    out_subblock_h=2,
-                    out_subblock_w=4,
-                    per_core_M=8,
-                    per_core_N=4,
-                    fuse_batch=True,
-                    mcast_in0=False,
-                ),
-            },
-            {
-                **_K31_INDEXER_TAGS,
                 "program_config": ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
                     compute_with_storage_grid_size=COMPUTE_GRID,
                     in0_block_w=2,
@@ -691,6 +572,50 @@ MLA_MATMUL_CONFIG = {
     },
 }
 
+# Kimi-K3 output gate fused with its TP all-gather (all_gather_minimal_matmul_async, gathering K): the same
+# sigmoid(hidden @ g_proj) as the g_proj entry above, on the grid beside the fabric-mux column. Measured on Galaxy 8x4
+# (K = 7168 gathered from 1792 per chip, N = 3072): 170.8 us device against 230.9 for the gather + g_proj. K blocks of
+# 14 tiles beat 8 (173.0) and 28 (174.3); fp32 dest costs ~7 us over bf16 and tightens the result against an fp32
+# golden (PCC 0.99999 vs 0.99993, max abs error 0.008 vs 0.028 for the unfused gate). On a 4x4 stage (TP over a line)
+# the gather dominates: ~295 us against 315.
+MLA_AGMM_CONFIG = {
+    "g_proj": {
+        640: {
+            **_K3_TAGS,
+            "config": {
+                "M_block_size": 2,
+                "K_block_size": 14,
+                "N_block_size": 9,
+                "subblock_h": 1,
+                "subblock_w": 3,
+                "compute_with_storage_grid_size": COMPUTE_GRID,
+            },
+            "fused_activation": ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID, 4.0, 0.0),
+            "fp32_dest_acc": True,
+            "out_mem_config": ttnn.L1_MEMORY_CONFIG,
+            "out_dtype": ttnn.bfloat16,
+        },
+    },
+}
+
+
+# The chunked-prefill 5k-chunk candidates, shared by every SP that splits a 5120 chunk (see 640 / 1280).
+_CHUNKED_5K_SDPA = [
+    {
+        "q_chunk_size": 32,
+        "k_chunk_size": 640,
+        "num_heads": None,
+        "dense_head_cap_non_dsa": 64,
+        "chunked_only": True,
+    },
+    {
+        "q_chunk_size": 32,
+        "k_chunk_size": 640,
+        "num_heads": 96,
+        "chunked_only": True,
+    },
+]
+
 
 MLA_SDPA_CONFIG = {
     # Tuned for the Galaxy balanced MLA PCC path. The 8x4 max-sl cases hit the issue #45521 fallback.
@@ -714,7 +639,7 @@ MLA_SDPA_CONFIG = {
         "q_chunk_size": 160,
         "k_chunk_size": 320,
     },
-    # 5k total seq_len → 640 per device on 8x4.
+    # 5k total seq_len → 640 per device on 8x4 (SP=8), 1280 on a 4x4 prefill stage (SP=4).
     # Two candidates (first tag match wins, see ttMLA._select_cfg):
     #   1. the original catch-all, kept exactly as-is, with its empirical non-DSA head cap;
     #   2. Kimi-K3 at 96 heads, which the cap would otherwise send to the k=32 default.
@@ -731,22 +656,91 @@ MLA_SDPA_CONFIG = {
     # k_chunk=640 at 24 heads/device over 56320 tokens with no L1 OOM. Note the sweep test itself
     # cannot corroborate that on a wider mesh -- it forces FABRIC_1D_RING, which does not map beyond
     # 2 SP for any variant (K2.6's case fails identically), so the sweep is small-mesh-only.
-    640: [
-        {
-            "q_chunk_size": 32,
-            "k_chunk_size": 640,
-            "num_heads": None,
-            "dense_head_cap_non_dsa": 64,
-            "chunked_only": True,
-        },
-        {
-            "q_chunk_size": 32,
-            "k_chunk_size": 640,
-            "num_heads": 96,
-            "chunked_only": True,
-        },
-    ],
+    640: _CHUNKED_5K_SDPA,
+    # SP=4 keeps the SP=8 tiling (k=640, two k-chunks per slab): at the k=32 default ring_mla's output
+    # scale drifts with every prior chunk, on SP=4 and SP=8 alike, and fails the chunked-prefill gate.
+    1280: _CHUNKED_5K_SDPA,
 }
+
+
+def _glm_tuned_entry(weight_name: str, seq_len_local: int) -> dict:
+    """The GLM-5.3 (64 heads, q_lora_rank 2048) candidate in an existing slot."""
+    slot = MLA_MATMUL_CONFIG[weight_name][seq_len_local]
+    candidates = slot if isinstance(slot, list) else [slot]
+    return next(c for c in candidates if c.get("num_heads") == 64 and c.get("q_lora_rank") == 2048)
+
+
+def _mm2d(in0_block_w, out_subblock_h, out_subblock_w, per_core_M, per_core_N):
+    return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=COMPUTE_GRID,
+        in0_block_w=in0_block_w,
+        out_subblock_h=out_subblock_h,
+        out_subblock_w=out_subblock_w,
+        per_core_M=per_core_M,
+        per_core_N=per_core_N,
+        transpose_mcast=False,
+        fuse_batch=False,
+        fused_activation=None,
+    )
+
+
+def _mm_batched(in0_block_w, out_subblock_h, out_subblock_w, per_core_M, per_core_N):
+    return ttnn.MatmulMultiCoreReuseProgramConfig(
+        compute_with_storage_grid_size=COMPUTE_GRID,
+        in0_block_w=in0_block_w,
+        out_subblock_h=out_subblock_h,
+        out_subblock_w=out_subblock_w,
+        per_core_M=per_core_M,
+        per_core_N=per_core_N,
+    )
+
+
+def _mm1d(in0_block_w, out_subblock_h, out_subblock_w, per_core_M, per_core_N, mcast_in0):
+    return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=COMPUTE_GRID,
+        in0_block_w=in0_block_w,
+        out_subblock_h=out_subblock_h,
+        out_subblock_w=out_subblock_w,
+        per_core_M=per_core_M,
+        per_core_N=per_core_N,
+        fuse_batch=True,
+        mcast_in0=mcast_in0,
+    )
+
+
+# GLM-5.3 at PREFILL_CHUNK_SIZE 4096 and 2048 (SP=8 x TP=4): 512 / 256 rows per chip for the MLA stem and the
+# indexer K stem, 128 / 64 for the TP-split indexer Q stem. Each entry is the GLM tuning at 640 / 160 rows with
+# its tiling refitted to the smaller M; tags, memory configs and output dtypes are copied from that entry.
+# Without them these shapes fall back to TTNN's auto configs, which measured 2-12x slower per matmul. A sweep of
+# in0_block_w, subblocks, per_core_N and 1D/2D variants around each kept them, except wq_b's narrower K block.
+# Per-chip device time of the seven matmuls (Blackhole 8x4, warm sparse layer): 4096 484 -> 197 us,
+# 2048 434 -> 168 us; the GLM 640-row ones are 213 us.
+_GLM_SMALL_CHUNK_PROGRAMS = {
+    # (weight, tuned slot it derives from, new slot): program config
+    ("q_b_proj", 640, 512): _mm2d(8, 1, 6, 2, 12),
+    ("q_b_proj", 640, 256): _mm2d(8, 1, 6, 1, 12),
+    ("wkv_b1", 640, 512): _mm_batched(6, 1, 8, 4, 16),
+    ("wkv_b1", 640, 256): _mm_batched(6, 1, 8, 2, 16),
+    ("kv_a_proj_with_mqa", 640, 512): _mm2d(8, 2, 1, 2, 2),
+    ("kv_a_proj_with_mqa", 640, 256): _mm2d(8, 1, 2, 1, 2),
+    ("wkv_b2", 640, 512): _mm_batched(2, 1, 8, 4, 8),
+    ("wkv_b2", 640, 256): _mm_batched(2, 1, 8, 2, 8),
+    ("indexer.k_hadamard", 640, 512): _mm2d(4, 2, 1, 2, 1),
+    ("indexer.k_hadamard", 640, 256): _mm2d(4, 1, 1, 1, 1),
+    ("indexer.wq_b", 160, 128): _mm1d(8, 1, 2, 4, 2, mcast_in0=True),
+    ("indexer.wq_b", 160, 64): _mm1d(4, 1, 2, 2, 2, mcast_in0=True),
+    ("indexer.q_hadamard", 160, 128): _mm1d(2, 2, 4, 2, 4, mcast_in0=False),
+    ("indexer.q_hadamard", 160, 64): _mm1d(2, 1, 4, 1, 4, mcast_in0=False),
+}
+
+for (_weight, _tuned_slot, _slot), _program in _GLM_SMALL_CHUNK_PROGRAMS.items():
+    _existing = MLA_MATMUL_CONFIG[_weight].get(_slot)
+    _existing = [] if _existing is None else (_existing if isinstance(_existing, list) else [_existing])
+    # First: GLM's tags are its own, so it cannot shadow another model's entry in the same slot.
+    MLA_MATMUL_CONFIG[_weight][_slot] = [
+        {**_glm_tuned_entry(_weight, _tuned_slot), "program_config": _program},
+        *_existing,
+    ]
 
 
 def get_matmul_config(weight_name: str, seq_len_local: int) -> dict | list | None:
@@ -771,14 +765,15 @@ def get_sdpa_config(seq_len_local: int) -> dict | list | None:
     return MLA_SDPA_CONFIG.get(seq_len_local)
 
 
-# DSA lightning-indexer scoring config, keyed by resident index-head count (index_n_heads). The
-# indexer runs indexer_score with head_group_size=0, so ALL index heads stay on-chip and the key
-# chunk is L1-bound, scaling ~1/heads. Values are measured per-model optima on Blackhole.
-# DeepSeek is flat at 64. GLM's fused ring path uses five-tile block-cyclic runs, so KC=10 avoids
-# splitting a run across work units while remaining fast at both 55K and 512K prefixes. The 320 value
-# is L1-validated for the fused 32-head Ring Indexer; revalidate L1 before reusing it in a classic path.
+# DSA lightning-indexer scoring config, keyed by resident index-head count (index_n_heads). indexer_score
+# keeps ALL index heads on-chip (q plus a bf16 gated copy), so L1 bounds the q chunk and the key chunk.
+# Values are measured per-model optima on Blackhole. DeepSeek's 64 heads fit only one q tile-row
+# (q_chunk 32); its k_chunk 256 runs 8 key tiles per matmul pass. GLM's fused ring path uses five-tile
+# block-cyclic runs, so KC=10 avoids splitting a run across work units while remaining fast at both 55K and
+# 512K prefixes. The 320 value is L1-validated for the fused 32-head Ring Indexer; revalidate L1 before
+# reusing it in a classic path.
 DSA_INDEXER_CONFIG: dict[int, dict[str, int]] = {
-    64: {"k_chunk_size": 64},  # DeepSeek V3.2
+    64: {"k_chunk_size": 256, "max_q_chunk_size": 32},  # DeepSeek V3.2
     32: {"k_chunk_size": 320},  # GLM 5.2
 }
 
@@ -794,3 +789,8 @@ def get_indexer_key_chunk(index_n_heads: int) -> int:
             f"L1-safe k_chunk and add it to DSA_INDEXER_CONFIG (tuned: {sorted(DSA_INDEXER_CONFIG)})."
         )
     return cfg["k_chunk_size"]
+
+
+def get_indexer_q_chunk(index_n_heads: int, q_chunk: int) -> int:
+    """``q_chunk`` capped at the largest indexer_score q_chunk_size that fits L1 at this head count."""
+    return min(q_chunk, DSA_INDEXER_CONFIG.get(index_n_heads, {}).get("max_q_chunk_size", q_chunk))

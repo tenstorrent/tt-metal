@@ -33,7 +33,7 @@ For a fabric payload of `P` bytes behind a header of `H`:
 payload efficiency = P / ( P + H + 50 * ceil((P + H) / 1500) )
 ```
 
-This lands near **96%** across the useful range of payload sizes. The payload ceiling is therefore ~12.0 GB/s on Wormhole and ~48 GB/s on Blackhole.
+Currently, this efficiency is ~96% across the useful range of payload sizes.
 
 ### Packets and slots
 
@@ -149,7 +149,7 @@ bus_bandwidth       = algorithm_bandwidth * (N-1)/N        (2(N-1)/N for all_red
 
 Bus bandwidth says how fast the collective runs, and compares directly to `nccl-tests` output on other hardware. Its ceiling grows with the links in use.
 
-Each curve's peak also carries its link utilization, stated as a percentage of the per-link line rate:
+Each curve's peak also carries its link utilization, stated as a percentage of the machine's per-link line rate:
 
 ```
 per_link_bandwidth = bottleneck_bytes / ( kernel_time * num_links * num_directions )
@@ -188,44 +188,50 @@ The following was run to generate the data in this report:
 CCL_TOPOLOGY=ring CCL_MEMORY=dram,l1 CCL_SUBMESHES=1x8 CCL_OPS=all_gather ./tech_reports/CCLs/run_bench.sh loudbox
 ```
 
-Each run lands in `data/runs/<timestamp>/`. The runs are merged, keeping the latest measurement of each cell, into the tables in `results/` and the figures in `images/`.
+Each run lands in `data/runs/<timestamp>/`. The runs are merged per machine, keeping the latest measurement of each cell, into the tables in `results/` and the figures in `images/`.
 
 ## Results
 
 ### Bandwidth
 
-Wormhole LoudBox:
+Wormhole LoudBox (rated 12.5 GB/s per link per direction):
 
-![](images/bw_wormhole_b0_bfloat16_6144_n8.png)
+![](images/bw_wormhole_b0_loudbox_bfloat16_6144_n8.png)
 
-Blackhole Galaxy links currently run at half their rated speed, so its figures and tables normalize against 25 GB/s per link per direction:
+Blackhole LoudBox (rated 50 GB/s per link per direction):
 
-![](images/bw_blackhole_bfloat16_8192_n8.png)
+![](images/bw_blackhole_loudbox_bfloat16_8192_n8.png)
 
-Figures for two and four devices: Wormhole [`n2`](images/bw_wormhole_b0_bfloat16_6144_n2.png), [`n4`](images/bw_wormhole_b0_bfloat16_6144_n4.png); Blackhole [`n2`](images/bw_blackhole_bfloat16_8192_n2.png), [`n4`](images/bw_blackhole_bfloat16_8192_n4.png). They have no ring panel, because the wraparound link exists only across all eight devices.
+Blackhole Galaxy (links currently run at 25 GB/s per link per direction, half the rated speed):
+
+![](images/bw_blackhole_galaxy_bfloat16_8192_n8.png)
+
+Figures for two and four devices: Wormhole LoudBox [`n2`](images/bw_wormhole_b0_loudbox_bfloat16_6144_n2.png), [`n4`](images/bw_wormhole_b0_loudbox_bfloat16_6144_n4.png); Blackhole LoudBox [`n2`](images/bw_blackhole_loudbox_bfloat16_8192_n2.png), [`n4`](images/bw_blackhole_loudbox_bfloat16_8192_n4.png); Blackhole Galaxy [`n2`](images/bw_blackhole_galaxy_bfloat16_8192_n2.png), [`n4`](images/bw_blackhole_galaxy_bfloat16_8192_n4.png). They have no ring panel, because the wraparound link exists only across all eight devices.
 
 ### L1 versus DRAM
 
-![](images/memcfg_wormhole_b0_bfloat16_6144_n8.png)
+![](images/memcfg_wormhole_b0_loudbox_bfloat16_6144_n8.png)
 
-![](images/memcfg_blackhole_bfloat16_8192_n8.png)
+![](images/memcfg_blackhole_loudbox_bfloat16_8192_n8.png)
 
-Moving the tensors from DRAM into L1 does not change collective bandwidth. In our data, the two curves overlay wherever both exist, on either machine. L1 cannot hold the largest tensors, so its sweep stops earlier.
+![](images/memcfg_blackhole_galaxy_bfloat16_8192_n8.png)
+
+Moving the tensors from DRAM into L1 barely changes collective bandwidth. On the Blackhole LoudBox, L1 is 2–4% faster from 4 MiB up. On the other two machines the curves overlay. L1 cannot hold the largest tensors, so its sweep stops at 128 MiB.
 
 ### Kernel time
 
 `N` is the number of devices and `input_bytes` the size of the tensor each device passes in. The first two terms are the startup latency, fitted over lines of two, four and eight devices. A ring keeps the line's constant, with its cost per hop set from the eight-device ring, the only ring measured. The last term is the bytes through the busiest link over the peak rate they reach on eight devices. "Within" gives the typical and the worst miss against every size measured on eight devices. The worst lands in the ramp.
 
-| Collective | Topology | Wormhole | Blackhole |
-| --- | --- | --- | --- |
-| `all_gather` | line | 4.5 µs + 1.9 µs × (N−1) + (N−1) × input_bytes ÷ 11.8 GB/s, within 0–9% | 3.7 µs + 1.3 µs × (N−1) + (N−1) × input_bytes ÷ 48 GB/s, within 3–11% |
-| | ring | 4.5 µs + 2.5 µs × N/2 + (N−1) × input_bytes ÷ 20.8 GB/s, within 1–19% | 3.7 µs + 1.6 µs × N/2 + (N−1) × input_bytes ÷ 95 GB/s, within 10–22% |
-| `reduce_scatter` | line | 3.2 µs + 4.0 µs × (N−1) + (N−1)/N × input_bytes ÷ 11.1 GB/s, within 3–16% | 1.3 µs + 3.0 µs × (N−1) + (N−1)/N × input_bytes ÷ 40 GB/s, within 2–13% |
-| | ring | 3.2 µs + 3.1 µs × N/2 + (N−1)/N × input_bytes ÷ 16.7 GB/s, within 2–58% | 1.3 µs + 2.1 µs × N/2 + (N−1)/N × input_bytes ÷ 82 GB/s, within 9–43% |
-| `all_reduce` | line | 9.1 µs + 5.8 µs × (N−1) + 2(N−1)/N × input_bytes ÷ 10.9 GB/s, within 4–12% | 4.4 µs + 4.4 µs × (N−1) + 2(N−1)/N × input_bytes ÷ 44 GB/s, within 3–12% |
-| | ring | 9.1 µs + 5.3 µs × N/2 + 2(N−1)/N × input_bytes ÷ 18.4 GB/s, within 3–47% | 4.4 µs + 3.9 µs × N/2 + 2(N−1)/N × input_bytes ÷ 86 GB/s, within 8–30% |
-| `all_to_all` | line | 3.0 µs + 2.1 µs × (N−1) + ⌊N/2⌋⌈N/2⌉/N × input_bytes ÷ 7.6 GB/s, within 2–28% | 1.8 µs + 1.4 µs × (N−1) + ⌊N/2⌋⌈N/2⌉/N × input_bytes ÷ 33 GB/s, within 6–21% |
-| | ring | 3.0 µs + 3.4 µs × N/2 + ⌊N/2⌋⌈N/2⌉/N × input_bytes ÷ 16.5 GB/s, within 0–12% | 1.8 µs + 2.2 µs × N/2 + ⌊N/2⌋⌈N/2⌉/N × input_bytes ÷ 68 GB/s, within 1–14% |
+| Collective | Topology | Wormhole LoudBox | Blackhole LoudBox | Blackhole Galaxy |
+| --- | --- | --- | --- | --- |
+| `all_gather` | line | 4.5 µs + 1.9 µs × (N−1) + (N−1) × input_bytes ÷ 11.8 GB/s, within 0–9% | 2.5 µs + 1.1 µs × (N−1) + (N−1) × input_bytes ÷ 89 GB/s, within 4–33% | 3.7 µs + 1.3 µs × (N−1) + (N−1) × input_bytes ÷ 48 GB/s, within 3–11% |
+| | ring | 4.5 µs + 2.5 µs × N/2 + (N−1) × input_bytes ÷ 20.8 GB/s, within 1–19% | 2.5 µs + 1.3 µs × N/2 + (N−1) × input_bytes ÷ 148 GB/s, within 8–46% | 3.7 µs + 1.6 µs × N/2 + (N−1) × input_bytes ÷ 95 GB/s, within 10–22% |
+| `reduce_scatter` | line | 3.2 µs + 4.0 µs × (N−1) + (N−1)/N × input_bytes ÷ 11.1 GB/s, within 3–16% | 0.8 µs + 3.1 µs × (N−1) + (N−1)/N × input_bytes ÷ 44 GB/s, within 1–13% | 1.3 µs + 3.0 µs × (N−1) + (N−1)/N × input_bytes ÷ 40 GB/s, within 2–13% |
+| | ring | 3.2 µs + 3.1 µs × N/2 + (N−1)/N × input_bytes ÷ 16.7 GB/s, within 2–58% | 0.8 µs + 2.0 µs × N/2 + (N−1)/N × input_bytes ÷ 104 GB/s, within 6–52% | 1.3 µs + 2.1 µs × N/2 + (N−1)/N × input_bytes ÷ 82 GB/s, within 9–43% |
+| `all_reduce` | line | 9.1 µs + 5.8 µs × (N−1) + 2(N−1)/N × input_bytes ÷ 10.9 GB/s, within 4–12% | 3.1 µs + 4.1 µs × (N−1) + 2(N−1)/N × input_bytes ÷ 58 GB/s, within 3–21% | 4.4 µs + 4.4 µs × (N−1) + 2(N−1)/N × input_bytes ÷ 44 GB/s, within 3–12% |
+| | ring | 9.1 µs + 5.3 µs × N/2 + 2(N−1)/N × input_bytes ÷ 18.4 GB/s, within 3–47% | 3.1 µs + 3.3 µs × N/2 + 2(N−1)/N × input_bytes ÷ 121 GB/s, within 7–40% | 4.4 µs + 3.9 µs × N/2 + 2(N−1)/N × input_bytes ÷ 86 GB/s, within 8–30% |
+| `all_to_all` | line | 3.0 µs + 2.1 µs × (N−1) + ⌊N/2⌋⌈N/2⌉/N × input_bytes ÷ 7.6 GB/s, within 2–28% | 2.3 µs + 1.1 µs × (N−1) + ⌊N/2⌋⌈N/2⌉/N × input_bytes ÷ 56 GB/s, within 1–27% | 1.8 µs + 1.4 µs × (N−1) + ⌊N/2⌋⌈N/2⌉/N × input_bytes ÷ 33 GB/s, within 6–21% |
+| | ring | 3.0 µs + 3.4 µs × N/2 + ⌊N/2⌋⌈N/2⌉/N × input_bytes ÷ 16.5 GB/s, within 0–12% | 2.3 µs + 1.7 µs × N/2 + ⌊N/2⌋⌈N/2⌉/N × input_bytes ÷ 105 GB/s, within 2–29% | 1.8 µs + 2.2 µs × N/2 + ⌊N/2⌋⌈N/2⌉/N × input_bytes ÷ 68 GB/s, within 1–14% |
 
 ## Interpreting the curve
 
@@ -237,15 +243,15 @@ Poor packet fill produces a flat plateau instead. At a given fill, neither data 
 
 In our data, every curve keeps falling as size shrinks, and none of them flatten. Hence per-invocation cost sets the small-size behavior, not packet fill.
 
-**The ramp.** Fixed costs amortize as the payload grows. In our data, the floor-plus-ceiling model predicts `all_gather` on a line within about 2% at typical sizes, and within 13% in the ramp, on both machines. `reduce_scatter` runs slower than `all_gather`'s model: up to 35% at large sizes, and up to 90% at small sizes on a line. On a line, it passes data through a worker at every hop, which adds and forwards it. So each hop costs about twice as much as in `all_gather`.
+**The ramp.** Fixed costs amortize as the payload grows. In our data, the floor-plus-ceiling model predicts `all_gather` on a line within about 2% at typical sizes, and within 13% in the ramp, on the Wormhole LoudBox and the Blackhole Galaxy. On the Blackhole LoudBox the ramp misses by up to 33%: small sizes multicast, and the model assumes the unicast peak. `reduce_scatter` runs slower than `all_gather`'s model. On the Wormhole LoudBox and the Blackhole Galaxy, that is up to 35% at large sizes, and up to 90% at small sizes on a line. On the Blackhole LoudBox, its line takes about twice the model's time at large sizes. On a line, it passes data through a worker at every hop, which adds and forwards it. So each hop costs two to three times as much as in `all_gather`.
 
 **Steps in the ramp.** Worker cores per link, synchronization granularity and, for some ops, the algorithm itself are chosen by size-thresholded heuristics, so bandwidth can step or dip where a threshold sits.
 
-**The asymptote.** Fixed costs are negligible here. In our data, on Wormhole, lines flatten at 84–94% of line rate, close to the payload ceiling, and rings at 66–83%. On Blackhole topology makes no difference: lines reach 66–96% and rings 68–95%. L1 versus DRAM rules out memory hierarchy, which leaves the transfer pipeline: packet fill, worker count, and how well the implementation keeps the link fed.
+**The asymptote.** Fixed costs are negligible here. In our data, on the Wormhole LoudBox, lines flatten at 84–94% of line rate, close to the payload ceiling, and rings at 66–83%. On the Blackhole LoudBox lines reach 44–89% and rings 52–74%. On the Blackhole Galaxy topology makes no difference: lines reach 66–96% and rings 68–95%. L1 versus DRAM rules out memory hierarchy, which leaves the transfer pipeline: packet fill, worker count, and how well the implementation keeps the link fed.
 
-**Line versus ring.** A ring halves both the bytes per link and the distance, so at eight devices it should finish twice as fast. In our data, Blackhole reaches that: every collective lands within a few percent of 2×. Wormhole does not, running 1.5 to 1.8 times faster. Besides the fabric cost of a ring, the ops behave differently there:
+**Line versus ring.** A ring halves both the bytes per link and the distance, so at eight devices it should finish twice as fast. In our data, the Blackhole LoudBox runs 1.7× faster for `all_gather` up to 2.3× for `reduce_scatter`, whose line run is held back by the op rather than its links. The Blackhole Galaxy lands within a few percent of 2× for every collective. The Wormhole LoudBox runs 1.5× to 1.8× faster. Besides the fabric cost of a ring, the ops behave differently there:
 
-- On a ring, `all_gather` relays each chunk through worker cores, hop by hop, past the smallest sizes. On a line it multicasts, and the routers forward.
+- `all_gather` multicasts small tensors, and the routers forward. Past a size threshold it unicasts, relaying each chunk through worker cores hop by hop. On Wormhole, a line on a 1D fabric multicasts at every size.
 - `reduce_scatter` synchronizes with its neighbor every 4 chunks or fewer on a ring, against 20 or fewer on a line. For small tensors on a ring, it runs a one-shot direct algorithm instead.
 - `all_reduce` is a reduce-scatter followed by an all-gather, so it inherits both.
 
@@ -253,5 +259,6 @@ In our data, every curve keeps falling as size shrinks, and none of them flatten
 
 Every measured cell is tabulated in `results/`. `SUMMARY` keeps one configuration per collective and device count, ring over line and DRAM over L1, under each collective's kernel time formula. `FULL` has every topology and memory configuration, and the latency pass.
 
-- Wormhole LoudBox: [`SUMMARY`](results/SUMMARY_wormhole_b0_bfloat16_6144.md), [`FULL`](results/FULL_wormhole_b0_bfloat16_6144.md)
-- Blackhole Galaxy: [`SUMMARY`](results/SUMMARY_blackhole_bfloat16_8192.md), [`FULL`](results/FULL_blackhole_bfloat16_8192.md)
+- Wormhole LoudBox: [`SUMMARY`](results/SUMMARY_wormhole_b0_loudbox_bfloat16_6144.md), [`FULL`](results/FULL_wormhole_b0_loudbox_bfloat16_6144.md)
+- Blackhole LoudBox: [`SUMMARY`](results/SUMMARY_blackhole_loudbox_bfloat16_8192.md), [`FULL`](results/FULL_blackhole_loudbox_bfloat16_8192.md)
+- Blackhole Galaxy: [`SUMMARY`](results/SUMMARY_blackhole_galaxy_bfloat16_8192.md), [`FULL`](results/FULL_blackhole_galaxy_bfloat16_8192.md)

@@ -28,6 +28,8 @@ namespace sfpu {
 // _softsign_x2_ in ckernel_sfpu_softsign.h carries a two-row interleaved copy of this
 // algorithm (seed, scale, Newton-Raphson steps) on values scaled by -1/2; keep it in sync
 // with changes here.
+// calculate_erfc in ckernel_sfpu_erfc.h open-codes the seed, the scale and one residual step.
+// It reads the fp32 seed that sfpu_reciprocal_init loads.
 template <int max_iter = 2, bool round_to_bf16 = false, bool normalized = false>
 sfpi_inline sfpi::vFloat sfpu_reciprocal_iter(const sfpi::vFloat in) {
     // Combines the sign and exponent of -1.0 with the mantissa of `in`.
@@ -169,12 +171,11 @@ inline void calculate_reciprocal() {
 // is_fp32_dest_acc_en even when their reciprocal intermediate is FP32.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en /*maybe_unused*/, bool round_to_bf16 = false>
 void recip_init() {
-    // Common SFPU init inlined (SFPU config register + ADDR_MOD_7 + counter reset), then the op-specific
+    // Common SFPU init (SFPU config register + counter reset), then the op-specific
     // reciprocal setup below -- one self-contained init, matching exp_init. SDPA runs reciprocal in its
     // softmax after matmul/exp, so the general SFPU state is re-established here, not just reset.
-    // Reciprocal uses only ADDR_MOD_7 on Wormhole (no op-specific ADDR_MOD_6).
+    // Reciprocal uses ADDR_MOD_7 on Wormhole at its zero-advance invariant.
     sfpu::_init_sfpu_config_reg();
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
     math::reset_counters(p_setrwc::SET_ABD_F);
     sfpu_reciprocal_init<APPROXIMATION_MODE, round_to_bf16>();
 }

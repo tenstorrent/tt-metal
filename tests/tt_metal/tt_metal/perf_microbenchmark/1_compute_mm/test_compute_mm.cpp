@@ -7,23 +7,24 @@
 #include <cerrno>
 #include <fmt/base.h>
 #include <cstdlib>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/bfloat8.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tilize_utils.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/bfloat8.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/observability/profiler/device_profiler.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "common/work_split_internal.hpp"
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/tensor/host_tensor.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
-#include <tt-metalium/tensor/spec/tensor_spec.hpp>
-#include <tt-metalium/mesh_workload.hpp>
-#include <tt-metalium/mesh_command_queue.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/memory/tensor/host_tensor.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <hostdevcommon/common_values.hpp>
 #include <algorithm>
 #include <array>
@@ -43,20 +44,20 @@
 #include <vector>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/base_types.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "hostdevcommon/kernel_structs.h"
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
 #include "test_common.hpp"
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/deprecated/tensor.hpp"
 #include "tt_metal/tt_metal/perf_microbenchmark/common/util.hpp"
 #include <tt-umd/types/arch.hpp>
@@ -254,7 +255,7 @@ tt::tt_metal::MeshTensor create_and_transfer_data_sharded_cb(
 // Reads the tensor back and returns the contents of its shard on device (0, 0).
 template <typename T>
 std::vector<T> read_shard_as(tt::tt_metal::distributed::MeshDevice& device, const tt::tt_metal::MeshTensor& tensor) {
-    const auto host_tensor = device.mesh_command_queue().enqueue_read_tensor(tensor);
+    const auto host_tensor = device.mesh_command_queue(0).enqueue_read_tensor(tensor);
     const auto shard = host_tensor.buffer().get_shard(tt::tt_metal::distributed::MeshCoordinate(0, 0));
     TT_FATAL(shard.has_value(), "Tensor has no shard on device (0, 0)");
     const auto values = shard->view_as<T>();
@@ -624,7 +625,7 @@ int main(int argc, char** argv) {
         for (uint32_t i = 0; i < num_tests; ++i) {
             if (!fast_dispatch_mode) {
                 log_debug(LogTest, "calling EnqueueMeshWorkload");
-                tt_metal::distributed::EnqueueMeshWorkload(device->mesh_command_queue(), mesh_workload, true);
+                tt_metal::distributed::EnqueueMeshWorkload(device->mesh_command_queue(0), mesh_workload, true);
                 log_debug(LogTest, "EnqueueMeshWorkload done");
 
                 uint64_t t0_to_any_riscfw_end =
@@ -645,8 +646,8 @@ int main(int argc, char** argv) {
                 log_debug(LogTest, "calling EnqueueMeshWorkload");
                 std::chrono::duration<double, std::nano> duration{};
                 auto t_begin = std::chrono::high_resolution_clock::now();
-                tt_metal::distributed::EnqueueMeshWorkload(device->mesh_command_queue(), mesh_workload, false);
-                tt_metal::distributed::Finish(device->mesh_command_queue());
+                tt_metal::distributed::EnqueueMeshWorkload(device->mesh_command_queue(0), mesh_workload, false);
+                tt_metal::distributed::Finish(device->mesh_command_queue(0));
                 auto t_end = std::chrono::high_resolution_clock::now();
                 log_debug(LogTest, "EnqueueMeshWorkload done");
                 tt_metal::ReadMeshDeviceProfilerResults(*device);
@@ -1676,7 +1677,7 @@ tt::tt_metal::MeshTensor create_and_transfer_data_sharded_cb(
 
     auto tensor = tt::tt_metal::MeshTensor::allocate_on_device(device, spec);
     const auto host_tensor = tt::tt_metal::HostTensor::from_buffer(tt::tt_metal::HostBuffer(packed_tiles), spec);
-    device.mesh_command_queue().enqueue_write_tensor(host_tensor, tensor);
-    tt::tt_metal::distributed::Finish(device.mesh_command_queue());
+    device.mesh_command_queue(0).enqueue_write_tensor(host_tensor, tensor);
+    tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
     return tensor;
 }

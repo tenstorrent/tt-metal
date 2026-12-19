@@ -4,8 +4,8 @@
 
 #include "reduce_scatter_minimal_direct_factory.hpp"
 
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/experimental/fabric/pipeline_builder.hpp>
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
@@ -279,7 +279,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
     const uint32_t interm_tiles_per_packet = geom.interm_tiles_per_packet;  // tiles per fabric packet
     const uint32_t chunks_per_slice = geom.chunks_per_slice;
     TT_FATAL(interm_tiles_per_packet >= 1, "a tile must fit in a fabric packet");
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(*mesh_device).dram_alignment();
     TT_FATAL(
         geom.page_bytes % dram_alignment == 0,
         "staging page_bytes {} must be a multiple of DRAM alignment {}",
@@ -347,7 +347,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
         .core_ranges = worker_core_range,
         .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
             .buffer_index = static_cast<uint8_t>(direct_cb_reduce_id), .data_format = df, .page_size = cb_page_size}}},
-        .buffer = arrivals_in_cb ? staging.buffer() : nullptr,
+        .tensor = arrivals_in_cb ? &staging.mesh_tensor() : nullptr,
     });
 
     // --- Kernels ---
@@ -363,8 +363,8 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
         direct_cb_reduce_id,
         (uint32_t)arrivals_in_cb,
         parity_stride_tiles};
-    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_ct_args);  // tiled
-    tt::tt_metal::TensorAccessorArgs(staging.buffer()).append_to(reader_ct_args);       // chunk-paged
+    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_ct_args);  // tiled
+    tt::tt_metal::TensorAccessorArgs(staging.mesh_tensor()).append_to(reader_ct_args);       // chunk-paged
 
     std::vector<uint32_t> writer_ct_args = {
         single_tile_bytes,
@@ -378,8 +378,8 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
         (uint32_t)arrivals_in_cb,
         parity_stride_tiles,
         (uint32_t)needs_init_sync};
-    tt::tt_metal::TensorAccessorArgs(staging.buffer()).append_to(writer_ct_args);        // chunk-paged
-    tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_ct_args);  // tiled
+    tt::tt_metal::TensorAccessorArgs(staging.mesh_tensor()).append_to(writer_ct_args);        // chunk-paged
+    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_ct_args);  // tiled
 
     std::vector<uint32_t> compute_ct_args = {
         tile_granularity, num_devices, direct_cb_reduce_id, direct_cb_out_id, parity_stride_tiles};
@@ -448,10 +448,10 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
     // computed, since 2D ignores it and 1D never reaches this block.
     if (::tt::tt_fabric::is_2d_fabric_config(operation_attributes.fabric_config)) {
         const auto self_node = mesh_device->get_fabric_node_id(sender_device_coord);
-        const auto fwd_dir =
-            tt::tt_fabric::pipeline_get_forwarding_direction(self_node, mesh_device->get_fabric_node_id(*fwd_coord));
-        const auto bwd_dir =
-            tt::tt_fabric::pipeline_get_forwarding_direction(self_node, mesh_device->get_fabric_node_id(*bwd_coord));
+        const auto fwd_dir = tt::tt_fabric::pipeline_get_forwarding_direction(
+            *mesh_device, self_node, mesh_device->get_fabric_node_id(*fwd_coord));
+        const auto bwd_dir = tt::tt_fabric::pipeline_get_forwarding_direction(
+            *mesh_device, self_node, mesh_device->get_fabric_node_id(*bwd_coord));
 
         auto assert_single_hop = [&](const ttnn::MeshCoordinate& neighbor_coord,
                                      const std::optional<tt::tt_fabric::RoutingDirection>& dir,
@@ -462,7 +462,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
                 "reduce_scatter_minimal_direct: no fabric route to the {} ring neighbour (chip {})",
                 which,
                 neighbor.chip_id);
-            const auto neighbors = tt::tt_fabric::pipeline_get_chip_neighbors(self_node, *dir);
+            const auto neighbors = tt::tt_fabric::pipeline_get_chip_neighbors(*mesh_device, self_node, *dir);
             const auto it = neighbors.find(*neighbor.mesh_id);
             const bool adjacent = it != neighbors.end() &&
                                   std::find(it->second.begin(), it->second.end(), neighbor.chip_id) != it->second.end();
@@ -482,7 +482,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
 
         for (auto& d : dests) {
             const auto dir = tt::tt_fabric::pipeline_get_forwarding_direction(
-                self_node, tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{d.mesh_id}, d.chip_id));
+                *mesh_device, self_node, tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{d.mesh_id}, d.chip_id));
             TT_FATAL(
                 dir.has_value(),
                 "no fabric route from this device to ring member {} (chip {}) on a 2D fabric",
@@ -574,8 +574,8 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
         }
         tt::tt_metal::KernelDescriptor::RTArgList reader_rt_args;
         reader_rt_args.reserve(reader_rt.size());
-        reader_rt_args.push_back(input_tensor.buffer());
-        reader_rt_args.push_back(staging.buffer());
+        reader_rt_args.push_back(input_tensor.mesh_tensor());
+        reader_rt_args.push_back(staging.mesh_tensor());
         for (size_t i = 2; i < reader_rt.size(); ++i) {
             reader_rt_args.push_back(reader_rt[i]);
         }
@@ -646,8 +646,8 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
 
         tt::tt_metal::KernelDescriptor::RTArgList writer_rt_args;
         writer_rt_args.reserve(writer_rt.size());
-        writer_rt_args.push_back(staging.buffer());
-        writer_rt_args.push_back(output_tensor.buffer());
+        writer_rt_args.push_back(staging.mesh_tensor());
+        writer_rt_args.push_back(output_tensor.mesh_tensor());
         for (size_t i = 2; i < writer_rt.size(); ++i) {
             writer_rt_args.push_back(writer_rt[i]);
         }
