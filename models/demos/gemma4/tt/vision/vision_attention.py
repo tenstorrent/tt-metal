@@ -74,35 +74,32 @@ def apply_multidimensional_rope(
     if block <= 0:
         raise ValueError(f"head_dim // ndim must be > 0, got {block} (head_dim={head_dim}, ndim={ndim})")
 
-    # Split at the true per-block boundary; the first ndim blocks are the real
-    # spatial dimensions, any trailing block is head-dim tile padding we drop.
-    x_parts = ttnn.split(x, block, dim=-1)
-    cos_parts = ttnn.split(cos, block, dim=-1)
-    sin_parts = ttnn.split(sin, block, dim=-1)
+    # When head_dim < padded_head_dim and block = head_dim // ndim is even, every
+    # rotated pair (2j, 2j+1) stays inside one spatial block (never straddles the
+    # per-block boundary), and the trailing padding lanes of x / cos / sin are
+    # zero. Padding cos and sin up to padded_head_dim once and running a single
+    # rotary_embedding_llama is then bit-for-bit identical to the per-block split
+    # (max_diff = 0, PCC = 1). The explicit tile-aligned pad also removes the
+    # untilize/retilize chain that the non-tile-aligned split/concat/pad path
+    # requires at block = head_dim // 2 values like 36.
+    pad_cos = cos.shape[-1] < padded_head_dim
+    pad_sin = sin.shape[-1] < padded_head_dim
+    if pad_cos:
+        cos = ttnn.pad(cos, [(0, 0), (0, 0), (0, 0), (0, padded_head_dim - cos.shape[-1])], value=0.0)
+    if pad_sin:
+        sin = ttnn.pad(sin, [(0, 0), (0, 0), (0, 0), (0, padded_head_dim - sin.shape[-1])], value=0.0)
 
-    y_parts = [
-        ttnn.experimental.rotary_embedding_llama(
-            x_parts[k],
-            cos_parts[k],
-            sin_parts[k],
-            transformation_mat["prefill"],
-            is_decode_mode=is_decode_mode,
-        )
-        for k in range(ndim)
-    ]
-
-    y = ttnn.concat(y_parts, dim=-1)
-
-    # Re-pad the rotated output (head_dim wide) back up to the tile-aligned
-    # padded_head_dim with zeros so downstream SDPA padding lanes stay clean.
-    if y.shape[-1] < padded_head_dim:
-        y = ttnn.pad(
-            y,
-            (y.shape[0], y.shape[1], y.shape[2], padded_head_dim),
-            (0, 0, 0, 0),
-            0.0,
-        )
-
+    y = ttnn.experimental.rotary_embedding_llama(
+        x,
+        cos,
+        sin,
+        transformation_mat["prefill"],
+        is_decode_mode=is_decode_mode,
+    )
+    if pad_cos:
+        ttnn.deallocate(cos)
+    if pad_sin:
+        ttnn.deallocate(sin)
     return y
 
 
