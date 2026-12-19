@@ -622,7 +622,7 @@ def test_hf_load_multirank_mapped_buffers_and_coverage_failure(tmp_path, monkeyp
         tls.model.placed[lt.key[len("model/") :]] = carrier_arr.view(logical).copy()
 
     monkeypatch.setattr(dcp, "model_parameter_aliases", _fake_aliases)
-    monkeypatch.setattr(canon_mod, "current_group", lambda: tls.group)
+    monkeypatch.setattr(canon_mod, "current_group", lambda ranks=None: tls.group)
     monkeypatch.setattr(canon_mod, "collect_model", _fake_collect_model)
     monkeypatch.setattr(canon_mod, "reshard_fsdp_modules", lambda _m: [])
     monkeypatch.setattr(canon_mod, "mesh_device", lambda: SimpleNamespace(shape=(1,)))
