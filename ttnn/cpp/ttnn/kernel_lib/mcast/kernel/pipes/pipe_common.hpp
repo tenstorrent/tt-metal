@@ -24,15 +24,15 @@ FORCE_INLINE void l1_stores_landed(uint32_t last_store_l1) {
 
 namespace detail {
 
-// Returns once the NoC has read the L1 source of every untagged (trid 0) write this core issued,
-// so the source can be reused. On Wormhole the NIU has been seen reading a source after
-// NIU_MST_WRITE_REQS_OUTGOING_ID drops (see #63951), so wait for write acks there.
+// Returns once the NoC has read the L1 source of every non-posted write this RISC issued, so the
+// source can be reused. On Wormhole the NIU has been seen reading a source after the write was sent
+// (see #63951), so wait for write acks there.
 template <typename NocT>
 FORCE_INLINE void wait_write_sources_read(NocT& noc) {
 #ifdef ARCH_WORMHOLE
     noc.async_write_barrier();
 #else
-    noc.template async_writes_flushed<NocOptions::TXN_ID>({.trid = 0});
+    noc.async_writes_flushed();
 #endif
 }
 

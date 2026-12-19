@@ -115,8 +115,9 @@ void kernel_main() {
         const uint32_t dst = destination_addr + (dynamic && (r % 2) ? 2048 * max_pages : 0);
         const bool in_place = !alternating || (r / mc.num_senders) % 2 == 0;
         const bool control_event = control || (mixed_events && (r % 2));
+        // Rotating Flag senders send only VALID.
         const uint32_t signal_value =
-            mc.signal == DataReadySignal::Counter ? VALID : control_value + (mixed_events ? r % 3 : 0);
+            mc.signal == DataReadySignal::Counter || mc.rotating ? VALID : control_value + (mixed_events ? r % 3 : 0);
         if (mc.should_send(r)) {
 #ifdef MCAST_TEST_STRESS_FLAG_SOURCE_LIFETIME
             // Keep writes ahead of the flag multicast so a premature source clear is observable.

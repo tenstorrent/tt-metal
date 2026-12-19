@@ -69,12 +69,11 @@ constexpr const char* kKernelDirectory = "ttnn/cpp/ttnn/operations/experimental/
 // the matmul cores' (shared expert's) constants
 constexpr uint32_t kWSlots = 3;
 constexpr uint32_t kXReadySemaphore = 0, kWValidSemaphore = 1, kWFreeSemaphore = 1 + kWSlots;
-constexpr uint32_t kXLoadedSemaphore = 1 + 2 * kWSlots;
-constexpr uint32_t kNumOwnSemaphores = 2 + 2 * kWSlots;
+constexpr uint32_t kNumOwnSemaphores = kWFreeSemaphore + kWSlots;
 // (the matmul cores' phase words, the "ewords" persistent words: byte offsets, a flag each, kFlagBytes apart; the
 // kernels get them as the *_flag_id named args, router_go_flag_id on the router cores)
-constexpr uint32_t kRouterXReadyFlag = 0, kRouterWReadyFlag = 16, kRouterXSentFlag = 32, kXReadLocalFlag = 96,
-                   kXAckFlag = 128, kWAckFlag = 144;
+constexpr uint32_t kRouterXReadyFlag = 0, kRouterWReadyFlag = 16, kRouterXSentFlag = 32, kXLoadedFlag = 48,
+                   kXReadLocalFlag = 96, kXAckFlag = 128, kWAckFlag = 144;
 // (router iterations: router core 0's go count; skip_padding_chunks: the BRISC's live row chunks - the named arg
 // live_chunks_flag_id)
 constexpr uint32_t kRouterGoFlag = 160, kLiveChunksFlag = 240;
@@ -82,8 +81,8 @@ constexpr uint32_t kRouterGoFlag = 160, kLiveChunksFlag = 240;
 constexpr uint32_t kEngineWordsBytes = kLiveChunksFlag + kFlagBytes;
 static_assert(
     kRouterXReadyFlag < kLiveChunksFlag && kRouterWReadyFlag < kLiveChunksFlag && kRouterXSentFlag < kLiveChunksFlag &&
-        kXReadLocalFlag < kLiveChunksFlag && kXAckFlag < kLiveChunksFlag && kWAckFlag < kLiveChunksFlag &&
-        kRouterGoFlag < kLiveChunksFlag,
+        kXLoadedFlag < kLiveChunksFlag && kXReadLocalFlag < kLiveChunksFlag && kXAckFlag < kLiveChunksFlag &&
+        kWAckFlag < kLiveChunksFlag && kRouterGoFlag < kLiveChunksFlag,
     "the ewords region ends at its last flag, kLiveChunksFlag");
 static_assert(kEngineWordsBytes == 256, "the ewords region: 64 words");
 // (a port's mailbox, the "mbox" persistent words - bytes from its base: the reduce-scatter hand-off words
