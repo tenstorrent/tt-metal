@@ -1,4 +1,4 @@
-STATUS: current item: RC hold: B=16 short-user divergence check (mqa_sel24m3, rc_decode3: default vs default, interim, nokring at 2800-7000 tokens); no long eval running | started 2026-12-19T06:45Z | next: RC served job (API, bench, gpqa198, swe100 at B=16) at RC commit 9b84ca68c38 once the check passes | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
+STATUS: current item: RC served job rc_served (API tests, bench, gpqa198, swe100 at B=16, WORKERS=16) at RC commit 9b84ca68c38, queued 07:27Z behind rc_decode3 | started 2026-12-19T07:27Z | next: fix what the evals find; qlnx; B=1 MoE packer; batched prefill (ROWINV); served re-captures (served_diag3) | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -264,6 +264,14 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 07:27Z RC hold released; rc_served queued at 9b84ca68c38. mqa_sel24m3 (one snapshot, whole model, teacher-forced, 200
+  steps; B=1 long 32K+ n=200, B=16 long n=200, B=16 short users 2800-7000 tokens n=3000), each vs the default run:
+  default again KL exactly 0 / top-1 100% (deterministic); interim B=16 MQA KL mean 9.83e-4, p95 3.98e-3, top-1 99.03%
+  (short users flat over steps 3.6e-4..1.05e-3, next-token acc 71.12 vs 71.32%); nokring bit-identical on all 3400 rows
+  (B=1 spill path active); sel24 KL mean 9.89e-4, top-1 98.79%, next-token acc equal, so sel24 stays opt-in. The earlier
+  0.120 (snapshot c466286, before s_ch2/qfast/klnx) did not reproduce. The worst positions are the same under every
+  perturbation (slot 5 pos 4106 ~5e-2): sensitive positions, not one faulty layer. rc_decode3 (decode vs prefill at
+  2800-7000, 1M buckets and build) still running; rc_served stops if it fails.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
