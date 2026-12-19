@@ -26,12 +26,21 @@ constexpr uint32_t EPS_B = get_named_compile_time_arg_val("eps_bits");
 constexpr uint32_t S = NQ + 2 * NKV;
 constexpr uint32_t H = HDT / 2;
 constexpr uint32_t CH = 4;            // tiles per DST round
-constexpr uint32_t D_T = 6, D_S = 7;  // DST slots: temporary, row scale
+constexpr uint32_t D_S = 7;           // DST slot of the row scale
 
 static inline void copy_in(uint32_t cb, uint32_t t, uint32_t d) {
     reconfig_data_format_srca(cb);
     copy_init(cb);
     copy_tile(cb, t, d);
+}
+
+// n tiles cb[t0 ..] -> DST d0 .. (one unpack reconfig and copy init)
+static inline void copy_run(uint32_t cb, uint32_t t0, uint32_t n, uint32_t d0) {
+    reconfig_data_format_srca(cb);
+    copy_init(cb);
+    for (uint32_t i = 0; i < n; ++i) {
+        copy_tile(cb, t0 + i, d0 + i);
+    }
 }
 
 // CB_S <- rsqrt(sum_j rowsum(x_j^2) / hd + eps)
@@ -40,9 +49,7 @@ static void row_scale() {
     cb_reserve_back(CB_SQ, HDT);
     for (uint32_t c0 = 0; c0 < HDT; c0 += CH) {
         tile_regs_acquire();
-        for (uint32_t i = 0; i < CH; ++i) {
-            copy_in(CB_X, c0 + i, i);
-        }
+        copy_run(CB_X, c0, CH, 0);
         mul_binary_tile_init();
         for (uint32_t i = 0; i < CH; ++i) {
             mul_binary_tile(i, i, i);
@@ -90,22 +97,24 @@ static void row_scale() {
     cb_pop_front(CB_PART, 1);
 }
 
-// out[j] = x[j] * s [* g[j]]  (HDT tiles)
+// out[j] = x[j] * s [* g[j]]  (HDT tiles; 4 per DST round: x in 0..3, s then g in 4..7)
 static void apply(uint32_t g, uint32_t out) {
     cb_wait_front(CB_S, 1);
     pack_reconfig_data_format<true>(out);
     cb_reserve_back(out, HDT);
     for (uint32_t c0 = 0; c0 < HDT; c0 += CH) {
         tile_regs_acquire();
-        copy_in(CB_S, 0, D_S);
+        copy_run(CB_S, 0, 1, D_S);
+        copy_run(CB_X, c0, CH, 0);
+        mul_binary_tile_init();
         for (uint32_t i = 0; i < CH; ++i) {
-            copy_in(CB_X, c0 + i, i);
-            mul_binary_tile_init();
             mul_binary_tile(i, D_S, i);
-            if (g != 0xFFFFFFFFu) {
-                copy_in(g, c0 + i, D_T);
-                mul_binary_tile_init();
-                mul_binary_tile(i, D_T, i);
+        }
+        if (g != 0xFFFFFFFFu) {
+            copy_run(g, c0, CH, CH);
+            mul_binary_tile_init();
+            for (uint32_t i = 0; i < CH; ++i) {
+                mul_binary_tile(i, CH + i, i);
             }
         }
         tile_regs_commit();
@@ -119,35 +128,40 @@ static void apply(uint32_t g, uint32_t out) {
     cb_pop_front(CB_S, 1);
 }
 
-// CB_OUT[j] = n_j * cos_j -/+ n_pair(j) * sin_j
+// CB_OUT[j] = n_j * cos_j -/+ n_pair(j) * sin_j; 2 tiles per DST round (j, j + 1 on the same side of H):
+// n in 0, 1; n_pair in 2, 3; cos in 4, 5; sin in 6, 7
 static void rope() {
     cb_wait_front(CB_N, HDT);
     pack_reconfig_data_format<true>(CB_OUT);
     cb_reserve_back(CB_OUT, HDT);
     for (uint32_t j = 0; j < HDT; j += 2) {
+        const uint32_t pair = j < H ? j + H : j - H;
         tile_regs_acquire();
-        for (uint32_t i = 0; i < 2; ++i) {
-            const uint32_t t = j + i, d = 4 * i;
-            const uint32_t pair = t < H ? t + H : t - H;
-            copy_in(CB_N, t, d);
-            copy_in(CB_COS, t, d + 1);
-            copy_in(CB_N, pair, d + 2);
-            copy_in(CB_SIN, t, d + 3);
-            mul_binary_tile_init();
-            mul_binary_tile(d, d + 1, d);
-            mul_binary_tile(d + 2, d + 3, d + 2);
-            if (t < H) {
-                sub_binary_tile_init();
-                sub_binary_tile(d, d + 2, d);
-            } else {
-                add_binary_tile_init();
-                add_binary_tile(d, d + 2, d);
-            }
+        reconfig_data_format_srca(CB_N);
+        copy_init(CB_N);
+        copy_tile(CB_N, j, 0);
+        copy_tile(CB_N, j + 1, 1);
+        copy_tile(CB_N, pair, 2);
+        copy_tile(CB_N, pair + 1, 3);
+        copy_run(CB_COS, j, 2, 4);
+        copy_run(CB_SIN, j, 2, 6);
+        mul_binary_tile_init();
+        for (uint32_t i = 0; i < 4; ++i) {
+            mul_binary_tile(i, 4 + i, i);
+        }
+        if (j < H) {
+            sub_binary_tile_init();
+            sub_binary_tile(0, 2, 0);
+            sub_binary_tile(1, 3, 1);
+        } else {
+            add_binary_tile_init();
+            add_binary_tile(0, 2, 0);
+            add_binary_tile(1, 3, 1);
         }
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, CB_OUT);
-        pack_tile(4, CB_OUT);
+        pack_tile(1, CB_OUT);
         tile_regs_release();
     }
     cb_push_back(CB_OUT, HDT);
@@ -155,7 +169,7 @@ static void rope() {
 }
 
 void kernel_main() {
-    static_assert(HDT % CH == 0 && HDT % 2 == 0, "head tiles");
+    static_assert(HDT % CH == 0 && H % 2 == 0, "head tiles");
     const uint32_t u0 = get_arg_val<uint32_t>(0);
     const uint32_t u1 = get_arg_val<uint32_t>(1);
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_SQ, CB_ONES, CB_PART);
