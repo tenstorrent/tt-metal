@@ -1,4 +1,4 @@
-Current item: Retain sparse K and V rows across adjacent prompt windows | Started 2026-12-19T16:22:59Z | Next: Measure long attention and T4096 expert overlap | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Recover ascending attention IDs after the last shard ranks its tail | Started 2026-12-19T16:25:44Z | Next: Split expert output reads and weighted sums | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2129,3 +2129,11 @@ Use the existing 80-page early-weight allocation while decode is idle for the fi
 1797697290 (.0253 device h) P811008, twin-pack relay depth 1 without resident-four. Eight exact heads and rank ID checks. Mean host 12.5361 µs/token and latest index arrival 8.6501. Adding resident-four alone in 1797690784 yielded 11.0320 and 7.1749. Confirm on rolling prefixes.
 
 d0acb661cb1 accepted. Both held and whole-prompt probe patches applied with recorded SHA256s. An interpolation mistake in the local command string dropped the end quote of the unit-test discovery expression. No tests started from that line. Using the intact discovery function gave 462+8 tests passed, including all twelve mandatory extra edges in held-window reports. Estimated .06 h integration, actual .033 h.
+
+1797697382 (.0150 h). Paired split projection over ordinary adjacent with profiling. All required edges, caches and outputs passed. The change lost 67.45/81.49/21.67 µs per layer at 0/12288/28672, estimated +3.8 ms at 32K. Do not enable.
+
+### Recover source order after ranking
+
+Dry-run of the original patch found three conflicting host hunks after adding the held workspace. Apply the regenerated patch against this tree. Two read-only tool calls (sum header inspection and patch comparison) aborted before dispatch as agent updates arrived. No command ran in either case.
+
+Estimate .4–.9 agent h (.13 h to first patch) plus .05 h integration and .12–.17 device h. At P811008 the modeled instruction count on 1024 rows falls 107038→49624, including mapping, compaction and local copy. Conditional gain .082–.189 µs/query or .52–1.19 s after 262144 over eight layers. Preserve the original tail positions in the unused end of ID memory only when ≤5120 total candidates. Check order and cardinality before committing. The radix fallback still handles inversion, repeated ranks and insufficient space. P811008 proxy reproduced 8388608 IDs on 4096 rows, including the two inversions, and 57176 rescores. 311 negative configs, 26 CLI cases and 432×3 descriptors. Disabled ordinary and resident builds identical for all 14 objects.

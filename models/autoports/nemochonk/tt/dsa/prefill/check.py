@@ -309,6 +309,7 @@ def run(
     dense_pages=False,
     resident_bins=False,
     hold_kv=False,
+    tail_order=False,
 ):
     q, kv, iq, ik, mix = data
     if dump_row is not None and refine is None:
@@ -569,6 +570,7 @@ def run(
         resident_four=resident_four,
         resident_early=resident_early,
         resident_bins=resident_bins,
+        tail_order=tail_order,
         relay_depth=relay_depth,
         relay_workspace=relay_workspace,
         score_ahead=score_ahead,
@@ -853,6 +855,7 @@ def run(
                     "resident_four": False,
                     "resident_early": False,
                     "resident_bins": False,
+                    "tail_order": False,
                     "hit_path": False,
                     "idle_bins": False,
                     "pilot_lanes": False,
@@ -1228,6 +1231,7 @@ def check_case(mesh, args, ckpt, path):
                 hold_kv=a.hold_kv,
                 resident_early=a.resident_early,
                 resident_bins=a.resident_bins,
+                tail_order=a.tail_order,
             )
 
 
@@ -1334,6 +1338,7 @@ def main():
     parser.add_argument("--resident-four", action="store_true")
     parser.add_argument("--resident-early", action="store_true")
     parser.add_argument("--resident-bins", action="store_true")
+    parser.add_argument("--tail-order", action="store_true")
     parser.add_argument("--relay-ring", action="store_true")
     parser.add_argument("--peer-signals", action="store_true")
     parser.add_argument("--twin-score", action="store_true")
@@ -1432,6 +1437,14 @@ def main():
     parser.add_argument("--expand-replay", action="store_true", help="Store recorded K/V values as BF16")
     parser.add_argument("--pad-to", type=int)
     a = parser.parse_args()
+    if a.tail_order:
+        if not (
+            a.shards == 6 and a.rank_window and a.handoff_tail and a.ordered_bits and a.split_merge and a.trim_merge
+        ):
+            parser.error("--tail-order requires the trimmed six-shard rank window with ordered tail handoff")
+        if a.source_order or a.fused_window or a.direct_rank or a.pair_digits:
+            parser.error("--tail-order needs the ordinary rank window and sort fallback")
+        a.check_transport = True
     if a.resident_bins:
         if not (a.resident_four and a.idle_bins):
             parser.error("--resident-bins requires --resident-four --idle-bins")

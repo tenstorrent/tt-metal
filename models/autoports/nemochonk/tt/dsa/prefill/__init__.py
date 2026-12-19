@@ -222,6 +222,7 @@ def bind(
     resident_bins=False,
     kv_workspace=None,
     carry_kv=False,
+    tail_order=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -1170,6 +1171,9 @@ def bind(
     if pair_digits:
         assert split_merge and ordered_bits and canonical and shards in (4, 6) and own_queries
         cache_options.append(("NEMO_PAIR_DIGITS", "1"))
+    if tail_order:
+        assert rank_window and handoff_tail and split_merge and trim_merge and ordered_bits
+        assert not (source_order or fused_window or direct_rank or pair_digits)
     if source_order:
         assert fused_window and ordered_bits
     if direct_rank:
@@ -1365,6 +1369,8 @@ def bind(
             defines.append(("RETAINED_PAIRS", "1"))
         if sparse_table and name == "read.cpp":
             defines.append(("NEMO_SPARSE_TABLE", "1"))
+        if tail_order and name in ("read.cpp", "write.cpp"):
+            defines.append(("NEMO_TAIL_ORDER", "1"))
         if source_order and name in ("read.cpp", "write.cpp"):
             defines.append(("NEMO_SOURCE_ORDER", "1"))
         if direct_rank and name in ("read.cpp", "write.cpp"):

@@ -110,6 +110,7 @@ def main():
         "resident_four",
         "resident_early",
         "resident_bins",
+        "tail_order",
         "peer_signals",
         "twin_score",
         "twin_pack",
@@ -244,6 +245,12 @@ def main():
     DSA.exit_workers = a.dsa_exit_workers
     DSA.local_index = a.local_index
     DSA.kv_slots = a.kv_slots
+    if a.tail_order and not (
+        a.long_shards == 6 and a.rank_window and a.handoff_tail and a.ordered_bits and a.split_merge
+    ):
+        p.error("--tail-order requires --rank-window --handoff-tail --ordered-bits --split-merge with six shards")
+    if a.tail_order and (a.source_order or a.fused_window or a.direct_rank or a.pair_digits):
+        p.error("--tail-order needs the ordinary rank window and sort fallback")
     if a.resident_bins and not (a.resident_four and a.idle_bins and a.long_shards == 6):
         p.error("--resident-bins requires --resident-four --idle-bins with six shards")
     if a.resident_early and not (a.resident_four and a.long_shards == 6):

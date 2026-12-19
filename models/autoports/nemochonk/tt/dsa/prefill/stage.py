@@ -126,6 +126,7 @@ class DSA:
     resident_four = False
     resident_early = False
     resident_bins = False
+    tail_order = False
     peer_signals = False
     twin_score = False
     twin_pack = False
@@ -375,6 +376,7 @@ class DSA:
                     resident_four=self.resident_four,
                     resident_early=self.resident_early,
                     resident_bins=self.resident_bins,
+                    tail_order=self.tail_order,
                     peer_signals=self.peer_signals,
                     twin_score=self.twin_score,
                     twin_pack=self.twin_pack,

@@ -238,6 +238,18 @@ inline void merge_rows(uint32_t id, uint32_t first, uint32_t nr, uint32_t local)
         if (!ready) {
             rank_merge<Offset>(scores, result, scratch, count, hist);
         }
+#ifdef NEMO_TAIL_ORDER
+        if (handoff && first + r < 0x7fffffffu) {
+            // The first five lists each span at least TOP causal
+            // positions, so count - tail is the prefix in select_tail.
+            // With a longer tail the map covers exactly count inputs.
+            const auto raw = words(lengths(SHARDS - 1))[r];
+            if (raw <= TOP ? source_order::attempt(result, ids, scores, count)
+                           : source_order::attempt<true>(result, ids, scores, count - tail + raw)) {
+                continue;
+            }
+        }
+#endif
 #ifdef NEMO_SOURCE_ORDER
         // With a short tail the regular rank also sees the original
         // sequence before any terminal reordering on the last shard.
