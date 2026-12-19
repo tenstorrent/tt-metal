@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 from functools import cached_property
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
@@ -52,8 +53,10 @@ def base_device_params() -> dict:
     return params
 
 
-def fabric_config_for(topology: ttnn.Topology) -> ttnn.FabricConfig:
-    """The fabric a pipeline config's CCL topology runs on."""
+def fabric_config_for(topology: ttnn.Topology, mesh_shape: tuple[int, ...] | None = None) -> ttnn.FabricConfig | None:
+    """The fabric a pipeline config's CCL topology runs on; a single-device `mesh_shape` opens none (None)."""
+    if mesh_shape is not None and math.prod(mesh_shape) == 1:
+        return None
     fabrics = {ttnn.Topology.Linear: ttnn.FabricConfig.FABRIC_1D, ttnn.Topology.Ring: ttnn.FabricConfig.FABRIC_1D_RING}
     if topology not in fabrics:
         raise ValueError(f"no fabric for topology {topology}")
