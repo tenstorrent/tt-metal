@@ -1,4 +1,4 @@
-STATUS: current item: long evals on snapshot 419d82ec779 (tau2 3 domains, GPQA-198, swe-short; model = 31a8c0ad66d, validated by val23) | started at: 2026-12-19T05:32Z | next item: decode b16 / prefill gaps after the evals, then final served check | latest decode DRAM util @ b1/32K: 0.80 (80% of the DRAM floor; target 40%)
+STATUS: current item: decode b16 gap (P2 fused KV write at B > 4, then P4/P2 at b16), long evals moved to the end | started at: 2026-12-19T05:50Z | next item: prefill all-reduce overlap and program gaps, then final served validation and long evals from ~2026-12-20T03:00Z | latest decode DRAM util @ b1/32K: 80.4% (of floor; target 40%)
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -300,6 +300,12 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
   served max_model_len 65536.
 - Max batch 16 (run spec upper bound): fits at 4K and 32K; at 262K one user's KV is 2.4 GB/chip so the pool holds ~5
   users at full length.
+
+- Long evals started 05:32Z Dec 19 on snapshot 419d82ec779 and stopped by me at 05:47Z (tau2 airline 23/50 done, no hang,
+  0 preemptions, 3.47M prompt / 246K generated tokens). Why: from then on, speed changes would have had to be
+  bit-identical to keep those results valid, which rules out the largest remaining gaps (prefill FPU 0.30, decode b16
+  0.78). With ~31 h left and ~6-8 h of device time for the long evals, they run once, on the final model, from ~03:00Z
+  Dec 20.
 
 ## Known limits
 - Denied actions (recorded, not retried): `TT_VISIBLE_DEVICES=0,1 tt-smi -r` after stopping the eval server g11 with SIGTERM (2026-12-18 ~12:00Z); the next device job opened the chips without it.

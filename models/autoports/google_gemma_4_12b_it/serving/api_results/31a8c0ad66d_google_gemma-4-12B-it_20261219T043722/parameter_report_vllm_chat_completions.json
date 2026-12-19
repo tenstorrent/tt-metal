@@ -1,0 +1,202 @@
+{
+  "endpoint_url": "http://127.0.0.1:8011/v1/chat/completions",
+  "model_name": "google/gemma-4-12B-it",
+  "model_impl": "unknown-impl",
+  "task_name": "vllm_chat_completions",
+  "results": {
+    "test_n": [
+      {
+        "test_start_ts": "2026-12-19T04:37:22.806467",
+        "test_end_ts": "2026-12-19T04:37:23.162485",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_n[2]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_n[2]"
+      },
+      {
+        "test_start_ts": "2026-12-19T04:37:23.162876",
+        "test_end_ts": "2026-12-19T04:37:23.561475",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_n[3]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_n[3]"
+      }
+    ],
+    "test_max_tokens": [
+      {
+        "test_start_ts": "2026-12-19T04:37:23.561867",
+        "test_end_ts": "2026-12-19T04:37:23.693411",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_max_tokens[5]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_max_tokens[5]"
+      },
+      {
+        "test_start_ts": "2026-12-19T04:37:23.693762",
+        "test_end_ts": "2026-12-19T04:37:23.894311",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_max_tokens[10]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_max_tokens[10]"
+      }
+    ],
+    "test_stop": [
+      {
+        "test_start_ts": "2026-12-19T04:37:23.894714",
+        "test_end_ts": "2026-12-19T04:37:24.171921",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_stop[stop_seq0]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_stop[stop_seq0]"
+      },
+      {
+        "test_start_ts": "2026-12-19T04:37:24.172271",
+        "test_end_ts": "2026-12-19T04:37:24.509025",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_stop[stop_seq1]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_stop[stop_seq1]"
+      }
+    ],
+    "test_seed_reproducibility": [
+      {
+        "test_start_ts": "2026-12-19T04:37:24.509408",
+        "test_end_ts": "2026-12-19T04:37:24.681607",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_seed_reproducibility",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_seed_reproducibility"
+      }
+    ],
+    "test_coherence_verbatim_echo": [
+      {
+        "test_start_ts": "2026-12-19T04:37:24.681970",
+        "test_end_ts": "2026-12-19T04:37:24.906752",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_coherence_verbatim_echo",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_coherence_verbatim_echo"
+      }
+    ],
+    "test_non_uniform_seeding": [
+      {
+        "test_start_ts": "2026-12-19T04:37:24.907166",
+        "test_end_ts": "2026-12-19T04:37:28.182712",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_non_uniform_seeding",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_non_uniform_seeding"
+      }
+    ],
+    "test_logprobs": [
+      {
+        "test_start_ts": "2026-12-19T04:37:28.183104",
+        "test_end_ts": "2026-12-19T04:37:29.154049",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_logprobs",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_logprobs"
+      }
+    ],
+    "test_determinism_parameters": [
+      {
+        "test_start_ts": "2026-12-19T04:37:29.154441",
+        "test_end_ts": "2026-12-19T04:37:29.360238",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_determinism_parameters[temperature-0.0]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_determinism_parameters[temperature-0.0]"
+      },
+      {
+        "test_start_ts": "2026-12-19T04:37:29.360611",
+        "test_end_ts": "2026-12-19T04:37:29.534544",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_determinism_parameters[top_k-1]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_determinism_parameters[top_k-1]"
+      },
+      {
+        "test_start_ts": "2026-12-19T04:37:29.534900",
+        "test_end_ts": "2026-12-19T04:37:29.708484",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_determinism_parameters[top_p-0.01]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_determinism_parameters[top_p-0.01]"
+      }
+    ],
+    "test_penalties": [
+      {
+        "test_start_ts": "2026-12-19T04:37:29.708851",
+        "test_end_ts": "2026-12-19T04:38:02.787185",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[presence_penalty-1.2-repeat_trap-messages0]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_penalties[presence_penalty-1.2-repeat_trap-messages0]"
+      },
+      {
+        "test_start_ts": "2026-12-19T04:38:02.787573",
+        "test_end_ts": "2026-12-19T04:38:10.480433",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[presence_penalty-1.2-natural_repetition-messages1]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_penalties[presence_penalty-1.2-natural_repetition-messages1]"
+      },
+      {
+        "test_start_ts": "2026-12-19T04:38:10.480855",
+        "test_end_ts": "2026-12-19T04:39:38.382555",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[presence_penalty-1.2-semantic_repetition-messages2]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_penalties[presence_penalty-1.2-semantic_repetition-messages2]"
+      },
+      {
+        "test_start_ts": "2026-12-19T04:39:38.382904",
+        "test_end_ts": "2026-12-19T04:40:29.855960",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[frequency_penalty-1.2-repeat_trap-messages0]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_penalties[frequency_penalty-1.2-repeat_trap-messages0]"
+      },
+      {
+        "test_start_ts": "2026-12-19T04:40:29.856382",
+        "test_end_ts": "2026-12-19T04:40:37.674647",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[frequency_penalty-1.2-natural_repetition-messages1]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_penalties[frequency_penalty-1.2-natural_repetition-messages1]"
+      },
+      {
+        "test_start_ts": "2026-12-19T04:40:37.675105",
+        "test_end_ts": "2026-12-19T04:42:08.995587",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[frequency_penalty-1.2-semantic_repetition-messages2]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_penalties[frequency_penalty-1.2-semantic_repetition-messages2]"
+      },
+      {
+        "test_start_ts": "2026-12-19T04:42:08.995967",
+        "test_end_ts": "2026-12-19T04:43:27.721178",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[repetition_penalty-1.5-repeat_trap-messages0]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_penalties[repetition_penalty-1.5-repeat_trap-messages0]"
+      },
+      {
+        "test_start_ts": "2026-12-19T04:43:27.721535",
+        "test_end_ts": "2026-12-19T04:43:36.470037",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[repetition_penalty-1.5-natural_repetition-messages1]",
+        "status": "failed",
+        "message": "Traceback:\nAssertionError: Test failed: repetition_penalty=1.5 on natural_repetition: repetition_penalty did not increase diversity: mean unique ratio 0.7527 -> 0.7487 (seed 1234: unique ratio 0.7568 -> 0.7363, top-word share 0.0541 -> 0.0549; seed 1: unique ratio 0.7260 -> 0.7363, top-word share 0.0685 -> 0.0549; seed 2: unique ratio 0.7671 -> 0.7792, top-word share 0.0548 -> 0.0519; seed 3: unique ratio 0.7568 -> 0.7556, top-word share 0.0541 -> 0.0444; seed 4: unique ratio 0.7568 -> 0.7363, top-word share 0.0541 -> 0.0549)\n    seed 1234: baseline 'Bananas are a very popular and healthy fruit. They are long and curved, with a yellow skin that is easy to peel. Inside, the fruit is soft, sweet, and creamy. Many people like to eat them as a quick snack because they give you lots of energy. You can eat them plain, put them in cereal, or blend them... (384 chars)' | penalized 'Bananas are very popular fruits that many people love to eat. They grow in warm places and have a long, curved shape. Most bananas have a yellow skin, but they start out green when they are not ready to eat. Inside, the fruit is soft, creamy, and sweet. Bananas are healthy because they give you lots... (483 chars)'\n    seed 1: baseline 'Bananas are a very popular and healthy fruit. They are long and curved, with a yellow skin that is easy to peel. Inside, the fruit is soft, sweet, and creamy. Many people like to eat them as a quick snack because they give you lots of energy. You can eat them plain, put them in cereal, or blend them... (381 chars)' | penalized 'Bananas are very popular fruits that many people love to eat. They grow in warm places and have a long, curved shape. Most bananas have a yellow skin, but they start out green when they are not ready to eat. Inside, the fruit is soft, creamy, and sweet. Bananas are healthy because they give you lots... (483 chars)'\n    seed 2: baseline 'Bananas are a very popular and healthy fruit. They are long and curved, with a yellow skin that is easy to peel. Inside, the fruit is soft, sweet, and creamy. Many people like to eat them as a quick snack because they give you lots of energy. You can eat them plain, put them in smoothies, or slice t... (383 chars)' | penalized 'Bananas are very popular fruits that many people love to eat. They grow in warm places and have a long, curved shape. Most bananas have a yellow skin, but they start out green when they are not ready to eat. Inside, the fruit is soft, creamy, and sweet. Bananas are healthy because they give you lots... (403 chars)'\n    seed 3: baseline 'Bananas are a very popular and healthy fruit. They are long and curved, with a yellow skin that is easy to peel. Inside, the fruit is soft, sweet, and creamy. Many people like to eat them as a quick snack because they give you lots of energy. You can eat them plain, put them in cereal, or blend them... (384 chars)' | penalized 'Bananas are very popular fruits that many people love to eat. They grow in warm places and have a long, curved shape. Most bananas have a yellow skin, but they start out green when they are not ready to eat. Inside, the fruit is soft, creamy, and sweet. Bananas are healthy because they give you lots... (471 chars)'\n    seed 4: baseline 'Bananas are a very popular and healthy fruit. They are long and curved, with a yellow skin that is easy to peel. Inside, the fruit is soft, sweet, and creamy. Many people like to eat them as a quick snack because they give you lots of energy. You can eat them plain, put them in cereal, or blend them... (384 chars)' | penalized 'Bananas are very popular fruits that many people love to eat. They grow in warm places and have a long, curved shape. Most bananas have a yellow skin, but they start out green when they are not ready to eat. Inside, the fruit is soft, creamy, and sweet. Bananas are healthy because they give you lots... (483 chars)'\nassert \"repetition_penalty did not increase diversity: mean unique ratio 0.7527 -> 0.7487 (seed 1234: unique ratio 0.7568 -> ...y to eat. Inside, the fruit is soft, creamy, and sweet. Bananas are healthy because they give you lots... (483 chars)'\" is None",
+        "test_node_name": "test_penalties[repetition_penalty-1.5-natural_repetition-messages1]"
+      },
+      {
+        "test_start_ts": "2026-12-19T04:43:36.470512",
+        "test_end_ts": "2026-12-19T04:45:06.573529",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[repetition_penalty-1.5-semantic_repetition-messages2]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_penalties[repetition_penalty-1.5-semantic_repetition-messages2]"
+      }
+    ]
+  }
+}
