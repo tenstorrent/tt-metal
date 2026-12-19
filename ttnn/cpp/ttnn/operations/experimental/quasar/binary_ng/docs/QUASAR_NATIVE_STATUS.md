@@ -22,6 +22,34 @@ and the emulator.**
 
 # ► Week of 2026-12-14 — one bfloat16 and one MX operand take an activation
 
+## Float32 broadcast through `unary_bcast` (#69203) — validated on ttsim v1.19.0
+
+- The native factory no longer selects reader fill for Float32 ROW, COL or SCALAR operands. ROW broadcasts
+  directly into its SFPU Dest slot; COL and SCALAR expand once per page change into their held ring. VALUE
+  operands still use the reader fill. The `A_FILLED` / `B_FILLED` route and fill helpers remain available.
+- Float32 uses unpack-to-Dest on a 32-bit Dest. The SFPU batch holds at most two tiles; beside a bfloat16
+  operand this contributes at most two SrcA-path tiles. The SrcB format retag in that operand's datacopy
+  is not a SrcB tile transfer, so the code does not introduce the SrcB tile path forbidden after a
+  from-Dest broadcast by #63990.
+- Held Float32 expansion configures SrcA only, because Float32 is not a valid SrcB gasket format. The SFPU
+  kernel finishes both operands' transfers before running the binary operation, whose address modifiers
+  can overwrite the broadcast setup. Credit-only held inputs and VALUE inputs on idle SFPU threads poll
+  tile counters from the RISC before retirement, avoiding a WAIT_TILES/POP_TILES pair without an unpack
+  (TEN-4746). The oracle tests enable LLK assertions to exercise these checks.
+- `TensixComputeUnaryBroadcastQuasarDfbToDest` excludes Int8 and UInt8, whose SrcB route hangs under
+  unpack-to-Dest (#69202). Float32, Int32 and Float16_b still cover ROW, COL and SCALAR at one tile
+  SyncHalf and four tiles SyncHalf / SyncFull.
+- Validation on ttsim v1.19.0, with LLK assertions enabled: all 27 configurations in the LLK test passed;
+  all five configurations of `test_native_filled_broadcast_matches_the_oracle` and all four of
+  `test_native_mixed_dtype_broadcast_matches_the_oracle` passed, with no skips. All six bfloat16
+  `test_native_held_broadcast_matches_the_oracle` configurations also passed. The default configuration
+  of both oracle tests also passed with Watcher enabled.
+- Negative control before the full passing matrix: replacing ROW broadcasts with copies made both
+  default oracle tests fail on numerical mismatches (13 float32 cases and two mixed-dtype cases), with
+  no compilation, environment or device-crash failures. The production kernel was restored before
+  rerunning the passing matrix. The Release C++ build and applicable pre-commit hooks passed.
+  No emulator, silicon or performance results are claimed.
+
 ## 1. TL;DR
 
 - **A bfloat16 + MX pair takes an activation** (tt-metal#69692). The native gate admitted one bfloat16 and one MX

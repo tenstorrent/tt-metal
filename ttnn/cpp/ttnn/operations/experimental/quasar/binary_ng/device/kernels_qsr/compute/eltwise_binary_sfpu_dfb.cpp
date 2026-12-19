@@ -11,8 +11,8 @@
 // assignment. Each tile takes two DST slots, the operands' copies, so a batch holds at most 4 tiles in a 16-bit DST
 // and 2 in a 32-bit DST. A ROW operand goes from its row tile straight into its DST slot with unary_bcast<ROW>, in
 // place of the copy. A held operand (COL, SCALAR) is expanded once per page change into its held ring, and a VALUE
-// operand is one ring entry; each is copied from entry 0 for every tile. In fp32 the reader expands a ROW, COL or
-// SCALAR operand in software (A_FILLED, B_FILLED), and this kernel copies it where it would expand it. The where branch
+// operand is one ring entry; each is copied from entry 0 for every tile. Float32 broadcasts unpack to a 32-bit DST;
+// the reader-fill fallback (A_FILLED, B_FILLED) copies an already expanded tile instead. The where branch
 // (WHERE_TST, WHERE_TTS) takes three DST slots per tile, so its batch holds at most 2 tiles in a 16-bit DST. The native
 // gate decides which ops run here.
 
@@ -141,7 +141,9 @@ FORCE_INLINE void process_sfpu_tiles(
     tile_regs_acquire();
     // Startup and preprocessing preserve the physical-LHS SrcA format. An activation chain on a ROW operand ran on its
     // row tiles, and the broadcast copies their row 0, so the bits are those of the activation after the broadcast. A
-    // filled ROW operand is a whole tile already, and is copied.
+    // filled ROW operand is a whole tile already, and is copied. On a 32-bit DST n <= 2, so the other operand can
+    // contribute at most two SrcA-path tiles. Its datacopy uses SrcA (with a SrcB format retag), not the SrcB tile
+    // path forbidden after a from-Dest broadcast in the same section (#63990).
 #if A_ROW && !A_FILLED
     unary_bcast_init<BroadcastType::ROW>(dfb_post_lhs_id);
     for (uint32_t i = 0; i < n; ++i) {
@@ -170,6 +172,10 @@ FORCE_INLINE void process_sfpu_tiles(
         copy_tile(dfb_post_rhs_id, b_one_entry ? 0u : i, i * 2 + 1);
         tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
 #endif
+    }
+    // SFPU operations can overwrite the broadcast's address modifiers and replay program. Finish all
+    // operand transfers before running them, as for the LHS above.
+    for (uint32_t i = 0; i < n; ++i) {
 #if HAS_ACTIVATIONS(POST)
         // Each tile's post activation runs its own SFPU init, which can overwrite what the binary op set up (a
         // TANH init rewrites the constant that divide's reciprocal reads), so the binary init runs before every tile.
@@ -273,21 +279,29 @@ void kernel_main() {
     auto& dfb_bin_rhs = dfb_post_rhs;
 #endif
 
-    // A VALUE operand is one entry for the whole op: wait for it once, and pop it at the end. Its activation chain runs
-    // once, into its post ring. Every compute thread takes its entry, also with no tiles.
-#if A_VALUE
-    PREPROCESS(LHS, dfb_pre_lhs, dfb_post_lhs, dfb_out_id, 1);
-    dfb_post_lhs.wait_front(1);
-#endif
-#if B_VALUE
-    PREPROCESS(RHS, dfb_pre_rhs, dfb_post_rhs, dfb_out_id, 1);
-    dfb_post_rhs.wait_front(1);
-#endif
-
     // Thread c of C consumes its own share, as in the native FPU kernel: the DFB hands consumer thread c the
     // sub-stream {c, c+C, ...}, whose length is floor(n/C) + (c < n mod C).
     const uint32_t num_threads = get_num_threads();
     const uint32_t my_tiles = num_tiles / num_threads + (get_my_thread_id() < num_tiles % num_threads ? 1u : 0u);
+
+    // A VALUE operand is one entry for the whole op: wait for it once, and pop it at the end. Its activation chain runs
+    // once, into its post ring. Every compute thread takes its entry, also with no tiles.
+#if A_VALUE
+    PREPROCESS(LHS, dfb_pre_lhs, dfb_post_lhs, dfb_out_id, 1);
+    if (my_tiles != 0) {
+        dfb_post_lhs.wait_front(1);
+    } else {
+        wait_input_credits(dfb_post_lhs_id, 1);
+    }
+#endif
+#if B_VALUE
+    PREPROCESS(RHS, dfb_pre_rhs, dfb_post_rhs, dfb_out_id, 1);
+    if (my_tiles != 0) {
+        dfb_post_rhs.wait_front(1);
+    } else {
+        wait_input_credits(dfb_post_rhs_id, 1);
+    }
+#endif
 
 #if A_HELD || B_HELD
     // As in the native FPU kernel: a cursor follows this thread's tiles, and a batch ends at the next multiple of the

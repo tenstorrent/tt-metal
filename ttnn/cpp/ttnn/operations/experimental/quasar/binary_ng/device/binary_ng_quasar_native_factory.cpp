@@ -1006,11 +1006,9 @@ ProgramArtifacts create_native_artifacts(
         (*defines)["HAS_MAIN_RING"] = has_main_ring ? "1" : "0";
     }
 
-    // A ROW, COL or SCALAR operand in fp32 is filled: the reader expands it in software and the compute copies it.
-    // Quasar's unary_bcast takes a 32-bit operand that unpacks to Dest, but this path does not use it yet.
-    const auto filled = [](OperandMode mode, tt::DataFormat df) {
-        return mode != OperandMode::FULL && mode != OperandMode::VALUE && df == tt::DataFormat::Float32;
-    };
+    // ROW, COL and SCALAR use unary_bcast in compute, including Float32 unpacked to a 32-bit Dest (#63990).
+    // Keep the reader-fill route available for formats that may need it in the future; none need it today.
+    const auto filled = [](OperandMode, tt::DataFormat) { return false; };
     const bool filled_a = filled(modes[0], a_df);
     const bool filled_b = filled(modes[1], b_df);
     // fp32 runs only the SFPU kernel, which has the copy; the FPU kernel has none.
