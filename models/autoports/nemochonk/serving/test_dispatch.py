@@ -183,6 +183,39 @@ class TestDispatch(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options([*flags, "--context", str(c)])
 
+    def test_expert_pipelines(self):
+        from ..tt.read_channels import short_schedules
+        from . import sweep
+
+        flags = "--context 73728 --users 16 --dual --batch-unpack --overlap-decode --shadow-v".split()
+        for name in short_schedules():
+            for mask in range(1, 8):
+                setting = [
+                    "--batch-route",
+                    "both14",
+                    "--route-input",
+                    "2",
+                    "--early-tp",
+                    str(mask),
+                    "--short-read",
+                    name,
+                ]
+                config = options(sweep.flags(options(flags + setting)))
+                self.assertEqual((config.short_read, config.early_tp, config.route_input), (name, mask, 2))
+                with TemporaryDirectory() as tmp:
+                    env, _ = command(config, tmp)
+                self.assertEqual(
+                    (env["NEMO_EARLY_TP"], env["NEMO_ROUTE_INPUT"], env["NEMO_SHORT_READ"]), (str(mask), "2", name)
+                )
+        for invalid in (
+            "--route-input 2",
+            "--early-tp 7",
+            "--short-read lag --short-fourth",
+            "--short-read full --no-dual",
+        ):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(flags + invalid.split())
+
     def test_candidate_routes(self):
         from . import shadow, sweep
 
@@ -243,6 +276,18 @@ class TestDispatch(unittest.TestCase):
             self.assertTrue(modules[tt + ".moe.prompt.front"].Prompt.local_plans)
             self.assertEqual(modules[tt + ".moe.prompt.front"].Prompt.short_fourth, 3)
             self.assertEqual(moe.batch_unpack, 3)
+            with patch.dict(
+                os.environ, NEMO_SHORT_FOURTH="0", NEMO_SHORT_READ="full", NEMO_ROUTE_INPUT="2", NEMO_EARLY_TP="7"
+            ):
+                adapter.configure_weights()
+                self.assertEqual((moe.route_input, moe.early_tp), (2, 7))
+                self.assertEqual(
+                    modules[tt + ".moe.prompt.front"].Prompt.short_reads,
+                    dict(parallel_input=True, planner=True, lag=True, pack=True, plane_issue=2),
+                )
+            adapter.configure_weights()
+            self.assertEqual((moe.route_input, moe.early_tp), (0, 0))
+            self.assertIsNone(modules[tt + ".moe.prompt.front"].Prompt.short_reads)
             self.assertEqual((moe.dual_phases, pipe.phases, pipe.balance), (2, 2, 0))
             model = object()
             adapter.verify_weights(model)

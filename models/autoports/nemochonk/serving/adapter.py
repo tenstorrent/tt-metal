@@ -108,6 +108,13 @@ def configure_weights():
         split_experts(Model, MoE, Pipeline, Prompt, bf16_million=os.getenv("NEMO_BF16_MILLION") == "1")
         Model.conversation_pool = os.getenv("NEMO_CONVERSATION_POOL") == "1"
         Prompt.local_plans = os.getenv("NEMO_LOCAL_PLANS") == "1"
+        Prompt.short_reads = None
+        if short := os.getenv("NEMO_SHORT_READ"):
+            from ..tt.read_channels import short_schedules
+
+            Prompt.short_reads = short_schedules()[short]
+        MoE.route_input = int(os.getenv("NEMO_ROUTE_INPUT", "0"))
+        MoE.early_tp = int(os.getenv("NEMO_EARLY_TP", "0"))
         Prompt.short_fourth = 3 if os.getenv("NEMO_SHORT_FOURTH") == "1" else 0
         Prompt.local_reads = {}
         if read := os.getenv("NEMO_EXPERT_READ"):

@@ -1356,3 +1356,53 @@ mocks under UBSan simulated 384 worker schedules. They checked all
 output stripe writes, including the nonzero W2 weight ring offset
 at the next wave. Arithmetic and device timing remain for the board.
 Estimate 0.4–0.7 h. Actual CPU work 0.09 h (00:33–00:38 UTC).
+
+### Retained score pairs stalled on captured input
+
+The first L12 BF16 replay of P811008 with paired masks and retained
+metadata (1797640995) stalled before validating the heads. Keep
+retention disabled. No check was bypassed. The isolated 45.36 cycle
+saving bounds this case at about 0.27 µs/query. Over 2048 windows of a cold million-token request,
+the longest shared interval averages 2509 pages, counting zero
+below the 262144 mask threshold. At 1.35 GHz that bounds the saving
+at 0.165 µs/query if the isolated cost change applies. With 15%
+overlap this would expose 0.14 µs/query, about 1.2 s across eight
+layers. The overlap allowance is an estimate. The probe did not demonstrate an integrated saving.
+
+A CPU reconstruction matched all 384 queue records in the watchdog
+dump. The transposed worker placement skips logical column 6. For
+group g and shard s the scan ends at 811008 + 32g + 8(rank + 1).
+Expected score pages are 256 for the pilot plus the difference between
+successive shard boundaries rounded up to pages. Every worker pushed
+and consumed that count on both CB7 and CB34. The combined raw and
+shared inputs, CB5 and CB43, published exactly four tiles per page.
+Both CB41 and CB42 published four threshold tiles on every worker.
+First complete pairs start at pages 322–336. The three in-stream
+threshold changes occur at 528, 1296 and 2832. The last exclusive
+boundary is 4466–4480. Every worker thus requires exactly four
+metadata installations, each writing both destination halves.
+The counts exclude a missing threshold publication or a missing
+shared key page.
+
+On the 128 workers without subsequent QK/PV (shards 4 and 5), MATH
+and PACK had returned to firmware. UNPACK remained in the score
+path, with one threshold left on each queue. Relative to all scores
+published, 120 of these workers still had one input page pending, four
+had two and four had four. On the 256 active workers both threshold
+queues drained. The snapshot showed 224 MATH threads at the softmax
+exponential, with their PACK threads at the ordinary destination
+clear. Groups 7 and 9 accounted for the other 32, waiting for selected
+IDs. Eight of their BRISCs were in the high-digit histogram in
+`selection.hpp`. Those program counters alone cannot establish an
+invalid winner ID or which instruction caused the stall.
+
+Suspect mismatched UNPACK and MATH progress across the retained epoch.
+The resident probe used stationary, prefilled IQ/IK queues and did
+not test returning to ordinary DST clear or tilize/exp. A follow-up
+would first reproduce the streamed inputs with a final ordinary
+matrix operation, verify every result and inspect operand counts.
+Test replacing the raw transition drains with two non-writing half
+rotations on entry and two MATH-cleared rotations on exit. Separate
+that from restoring matmul initialization per pair. Neither fix is
+verified. Favor the six-worker test first. Diagnostic CPU time
+0.09 h (00:44–00:49 UTC).

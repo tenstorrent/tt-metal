@@ -106,6 +106,23 @@ def interleave_options(parser):
         help="Reorder local 4096-row expert activations before DRAM reads",
     )
     parser.add_argument(
+        "--short-read",
+        choices=tuple(read_channels.short_schedules()),
+        help="T128 expert plan and delayed W1 activation schedule",
+    )
+    parser.add_argument(
+        "--route-input",
+        type=int,
+        choices=(2, 6),
+        help="Publish eight-row gate and latent inputs separately (2) or only gate inputs (6)",
+    )
+    parser.add_argument(
+        "--early-tp",
+        type=int,
+        choices=range(1, 8),
+        help="Release expert results after rows 8, 12, 14 (mask bits 0, 1, 2) during batch 16 decode",
+    )
+    parser.add_argument(
         "--short-fourth",
         action=argparse.BooleanOptionalAction,
         help="Use four expert streams after the first three groups on the T128 trace",
@@ -285,6 +302,10 @@ def options(argv=None):
         parser.error("--local-plans requires split weights and 4096-row prefill")
     if args.expert_read and not args.local_plans:
         parser.error("--expert-read requires --local-plans")
+    if args.short_read and (not args.dual or args.short_fourth):
+        parser.error("--short-read requires split weights with three streams at T128")
+    if (args.route_input or args.early_tp) and not args.batch_route:
+        parser.error("--route-input and --early-tp need --batch-route")
     if args.short_fourth and not args.dual:
         parser.error("--short-fourth requires split expert storage")
     if args.four_scatter and not (
@@ -394,6 +415,9 @@ def weight_environment(args):
         NEMO_ROLLING_GDP=str(int(bool(getattr(args, "rolling_gdp", False)))),
         NEMO_EXPERT_READ=getattr(args, "expert_read", None) or "",
         NEMO_LOCAL_PLANS=str(int(bool(args.local_plans))),
+        NEMO_SHORT_READ=getattr(args, "short_read", None) or "",
+        NEMO_ROUTE_INPUT=str(getattr(args, "route_input", None) or 0),
+        NEMO_EARLY_TP=str(getattr(args, "early_tp", None) or 0),
         NEMO_SHORT_FOURTH=str(int(bool(getattr(args, "short_fourth", False)))),
         NEMO_FOUR_SCATTER=str(int(bool(getattr(args, "four_scatter", False)))),
         NEMO_SHORT_PROJECTION=str(int(bool(getattr(args, "short_projection", False)))),

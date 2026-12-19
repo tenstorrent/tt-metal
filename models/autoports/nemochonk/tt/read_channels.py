@@ -63,6 +63,12 @@ def pipeline_schedules():
     }
 
 
+def short_schedules():
+    pack = dict(lag=True, planner=True, pack=True)
+    queue = dict(pack, plane_issue=2)
+    return {"lag": dict(lag=True), "pack": pack, "queue": queue, "full": dict(queue, parallel_input=True)}
+
+
 def hidden_schedules():
     base = pipeline_schedules()["prefer4"]
     return {

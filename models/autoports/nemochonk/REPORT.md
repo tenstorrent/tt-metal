@@ -1,8 +1,8 @@
-Current item: Profile release decode across batches after watchdog recovery | Started 2026-12-19T00:47:29Z | Next: Check standard cold prompt stages and full B16 router overlap | B1 32768 decode DRAM utilization: 70.647% forward, 70.414% sampled (1797640488 unmarked, 117 KiB, best 72.246% at 149 KiB)
+Current item: Connect exact short prompt and split B16 schedules to the launcher | Started 2026-12-19T00:49:53Z | Next: Evaluate 128-row overlap and ring capacity | B1 32768 decode DRAM utilization: 70.652% forward, 70.400% sampled (1797641306 unmarked, 117 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 00:33 UTC, 19 December
+## Checkpoint at 00:50 UTC, 19 December
 
 Validation is in progress on four Blackhole chips. These checkpoints span different commits. Each decoder block is one program. Prompt attention overlaps adjacent projections where specified. The standard and million-token profiles have different KV budgets. Final checks must use the selected defaults for each profile.
 
@@ -10,8 +10,8 @@ Validation is in progress on four Blackhole chips. These checkpoints span differ
 |---|---|---|
 | Sampled decode on seeded KV | B1 at 32768 took 6.4643 ms (72.246%) on 1797637038 with split experts and full BF16 shared W1. B16 at 32768 took 21.1478 ms (62.524%) on 1797637928. Earlier one-million-position BF16 KV took 8.3678 ms (65.13%) with mixed shared W1 on 1797627213. | Verify marker-free timings, choose the faster equivalent B16 schedule and repeat on selected weights. |
 | Cold prompt through adapter | 1797631472 B16 capacity and BF16 shared W1. T128/4096/32768 took 0.05689/0.48010/4.15605 s (4.27/16.46/15.44% FPU). 1797633366 B1 T1048576 took 260.153 s. 1797635264 on the new ring took 236.742 s to prefill 1048064 rows. | Historical FPU floors omit GDP recurrence. Recheck with release profiles. |
-| Served | HTTP 1797638279 at 45c5e7dc69 with 128 output tokens. B1 T128/4096/32768 161.26/157.94/153.55 tokens/s and TTFT 0.05792/0.46727/4.03468 s. Three TTFT targets met. COMPLETE at 128/128. B16 50.16/28.92/30.69 tokens/s/user during interleave, 802.40/167.68/27.35 total decode tokens/s. No host sampling across 4431 timed steps. | Recheck interleave after kernel selection and measure million-token TTFT. |
-| FP32 comparison | Standard 1797639210, conversation 1797639862 and million 1797639987 pass at 33811, agent p95 .006983/.008177/.007298 respectively. All five restored turns exactly equal cold (2017 logits). Near 1M, 1797635264 mean .001912, p95 .006748, top1 99.17%. | Repeat after changing relay transport, compare all 16 lanes with solo and verify final prefill schedule. |
+| Served | HTTP 1797640670 at 90b49c0180 with 128 outputs, 117 KiB, 16 slots. B1 T128/4096/32768 153.37/152.46/149.89 t/s and TTFT .05772/.45036/3.87796 s. All three targets met. B16 48.35/29.00/31.52 t/s/user and TTFT .26791/5.47755/39.61664 s. All timed decode sampled on device. | Repeat after ring and panel selection. Measure the new relay over the entire million-token prompt. |
+| FP32 comparison | Standard 1797639210, conversation 1797639862 and million 1797639987 pass at 33811, agent p95 .006983/.008177/.007298 respectively. All five restored turns exactly equal cold (2017 logits). Near 1M, 1797635264 mean .001912, p95 .006748, top1 99.17%. | 1797640612 all 1920 concurrent rows exactly equal solo. Repeat on final prefill schedule. |
 | Served evaluations | GPQA 10/10 in 457 s (95% Wilson 72.25–100%), SWE Verified 1/2 (9.45–90.55%) in 341.80 s plus 191.38 s verification, both submitted. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
 
 The [board ledger](#time-and-api-equivalent-cost) links job IDs below to model commits, command lines, exit status and measured device hours. See the experiments [through 11:29 UTC](EXPERIMENTS_01.md) and [11:30–20:27 UTC](EXPERIMENTS_02.md) for plans, comparisons, failures and remaining risks. The item ledger below includes overlapping work.
@@ -2061,3 +2061,22 @@ for after the isolated check, .02 h estimate, .007 h coding, .045 h
 board. Compare all five masks plus input pipeline and unmodified
 controls under identical routing. The latent expansion starts after
 output exchange, so inspect its start against marks 4–6.
+
+00:50 UTC. 1797641306 9401a6316e, 53 s B1, 117 KiB, audited
+worker flags and exact route replays. Sampled step 6.5294 ms at
+4096 (69.77%) and 6.6338 at 32768 (70.40%), profiler added
+.0037/.0015 ms. At 32768 GDP gap .925 ms, DSA .448, MoE .392,
+head .101, dense .068, sampling .040, embedding .007. Retained
+metadata diagnosis .09 h in tt/dsa/prefill/MULTICAST.md. All score
+pages accounted for but UNPACK incomplete on two of six shards.
+Expected opportunity .14 µs/query on average, keep off. Launch
+settings for short prompts, router input and early TP estimate
+.06 h and .04 h validation. Subsequent shared FFN trial estimates
+.10–.15 h CPU and .04 h device. Delivering expansion directly to
+the receiving helpers avoids 50.33 MB at 512 GB/s (98.30 µs)
+plus 32 turnarounds, .12–.30 ms per T4096 layer. Also test early
+gate releases at 56 rows, T128 (.10 h, target 75–105 µs).
+
+00:50 UTC. Short read and pipelined route selectors .025 h. 267+7
+CPU checks passed including combinations through sweep flags,
+adapter and worker initialization. None enabled until verification.

@@ -87,20 +87,10 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
     # with the lane-local records. Compare against the active control.
     p.expert_schedules = local_schedules() if Prompt.local_plans else schedules()
     if short:
-        from .moe.prompt.pipeline_cases import short_schedules
+        from .read_channels import short_schedules
 
         assert not (pipeline or channels or Prompt.short_reads or Prompt.short_fourth)
-        plan = short_schedules()
-        pack = dict(lag=True, planner=True, pack=True)
-        p.expert_schedules = {
-            k: dict(short_reads=v)
-            for k, v in {
-                "lag": plan["lag"],
-                "pack": pack,
-                "queue": dict(pack, plane_issue=2),
-                "full": plan["full-pack"],
-            }.items()
-        }
+        p.expert_schedules = {k: dict(short_reads=v) for k, v in short_schedules().items()}
     if pipeline:
         from .read_channels import pipeline_schedules
 
