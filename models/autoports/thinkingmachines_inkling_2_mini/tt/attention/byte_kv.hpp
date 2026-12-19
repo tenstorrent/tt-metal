@@ -23,9 +23,19 @@ inline void expand_byte_group(const uint16_t* high, const int8_t* packed, uint16
     auto doubled = __riscv_vsll_vx_u16m8(h, 1, group_size);
     auto tiny = __riscv_vmsltu_vx_u16m8_b2(doubled, 10 << 11, group_size);
     // Adding 23 modulo 64 flips the sign and lowers the exponent by 9.
+#ifdef INK_CARRY_BYTES
+#ifndef INK_NINTH_BIT
+#error "Carrying a correction bit requires offset-nine codes"
+#endif
+    // SrcA truncates bit 0 on the Blackhole HiFi4 RHS. Adding 1
+    // propagates the spare high-word bit into low-word bit 1.
+    // The physical six-plane cache is unchanged.
+    auto base = __riscv_vadd_vx_u16m8(__riscv_vand_vx_u16m8(h, 0xfc01, group_size), (23 << 10) + 1, group_size);
+#else
     auto base = __riscv_vadd_vx_u16m8(__riscv_vand_vx_u16m8(h, 0xfc00, group_size), 23 << 10, group_size);
 #ifdef INK_NINTH_BIT
     base = __riscv_vor_vv_u16m8(base, __riscv_vand_vx_u16m8(doubled, 2, group_size), group_size);
+#endif
 #endif
     auto value = __riscv_vwmaccu_vx_u16m8(base, 4, code, group_size);
     value = __riscv_vmerge_vxm_u16m8(value, 0, tiny, group_size);

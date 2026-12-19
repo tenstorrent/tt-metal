@@ -119,6 +119,21 @@ def test_offset():
         assert torch.equal(result.flatten(0, 1).view(torch.int16), reference.view(torch.int16))
 
 
+def test_carry():
+    from .packing import offset_low
+
+    # Both signs, every finite high word, every low byte. Check the
+    # operand presented to SrcA after it truncates the spare bit.
+    for sign in (0, 32768):
+        high = torch.arange(31 << 10, dtype=torch.int32)[:, None] + sign
+        byte = torch.arange(256, dtype=torch.int32)[None, :]
+        base = (high & 0xFC01) + (23 << 10) + 1
+        expanded = (base + 4 * byte).masked_fill((high & 0x7C00) < (10 << 10), 0)
+        code = (byte << 1) | (high & 1)
+        low = offset_low(high.short().view(torch.float16), code, ninth_bit=True)
+        assert torch.equal((expanded & 0xFFFE).short(), low.view(torch.int16))
+
+
 if __name__ == "__main__":
     torch.set_num_threads(1)
     test_all_codes()
@@ -127,4 +142,5 @@ if __name__ == "__main__":
     test_pages()
     test_ninth_bit()
     test_offset()
+    test_carry()
     print("All cache byte checks passed")
