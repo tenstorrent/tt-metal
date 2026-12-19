@@ -3488,6 +3488,13 @@ class ModelArgs:
         hidden_dim = getattr(self, "hidden_dim", None)
         if hidden_dim != getattr(self, "table_padded_hidden_dim", hidden_dim):
             variant["hidden_dim"] = int(hidden_dim)
+        # mlp.py names the Walsh-Hadamard-transformed MLP weights .wht{block} (tt/wht.py): they are different tensors
+        # under different filenames, so a marker from the untransformed cache must not certify them (the warm path
+        # would build them from a dataless placeholder, i.e. zeros).
+        from models.ttt_compat.tt.wht import mlp_wht_block
+
+        if mlp_wht_block() > 0:
+            variant["mlp_wht_block"] = mlp_wht_block()
         return variant
 
     def _weight_cache_identity(self, components=None):
