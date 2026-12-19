@@ -103,6 +103,43 @@ class MixedCache(unittest.TestCase):
         with self.assertRaises(ValueError):
             visit_schedule((*flags, "INK_ORDERED_EXPERTS_12"), 0)
 
+    def test_wide_stage_selection(self):
+        base = self.base + (
+            "INK_PAIR_SIX",
+            "INK_PRECISE_TAU",
+            "INK_WIDE_FLOAT_PIPE",
+            "INK_WIDE_FLOAT_TILED",
+            "INK_WIDE_FLOAT_ROW",
+            "INK_BYTE_WINDOW",
+        )
+        word = base + ("INK_WIDE_FLOAT_WORD8",)
+        prefix = wide_attention_options(word, True)["float_options"]
+        ordered = ("three", "edge", "edge4")
+        optional = ("mass", "early_gate", "early_query", "cache_rows", "once", "vector_update", "share")
+
+        def flags(stages):
+            return tuple("INK_WIDE_FLOAT_" + stage.upper() for stage in stages)
+
+        for extra in (("edge",), ("edge4",), ("three", "edge4")):
+            with self.assertRaises(ValueError):
+                paired_visits(word + flags(extra))
+        with self.assertRaises(ValueError):
+            paired_visits(base + flags(("three",)))
+        with self.assertRaises(ValueError):
+            paired_visits(tuple(k for k in word if k != "INK_BYTE_WINDOW") + flags(("once",)))
+        for stages in [ordered[:i] for i in range(4)] + [(s,) for s in optional] + [ordered + optional]:
+            variant = word + flags(reversed(stages))
+            for visit in (0, 11, 12, 35, 36, 47):
+                active = visit_schedule(variant, visit)
+                self.assertEqual(cache_planes(variant, visit), cache_planes(word, visit))
+                opts = wide_attention_options(active, visit < 36)
+                if visit < 36:
+                    expected = tuple(k for k in stages if k != "once" or visit >= 12)
+                    self.assertEqual(opts["float_options"], prefix + expected)
+                else:
+                    self.assertFalse(set(active).intersection(flags(stages)))
+                    self.assertEqual(opts, {})
+
     def test_late_attention(self):
         flags = (*self.base, "INK_PAIR_SIX", "INK_POST_RESIDENT", "INK_DENSE_PAGES")
         for i in range(48):

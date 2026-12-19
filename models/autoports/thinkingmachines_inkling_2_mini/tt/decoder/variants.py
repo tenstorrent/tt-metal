@@ -2,6 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Explicitly selectable diagnostic builds for full and isolated decoder probes."""
 
+# Only paired wide visits consume these stages. Keep their order stable
+# across command lines and drop them together at the unpaired boundary.
+WIDE_FLOAT_STAGES = {
+    "INK_WIDE_FLOAT_THREE": "three",
+    "INK_WIDE_FLOAT_EDGE": "edge",
+    "INK_WIDE_FLOAT_EDGE4": "edge4",
+    "INK_WIDE_FLOAT_MASS": "mass",
+    "INK_WIDE_FLOAT_EARLY_GATE": "early_gate",
+    "INK_WIDE_FLOAT_EARLY_QUERY": "early_query",
+    "INK_WIDE_FLOAT_CACHE_ROWS": "cache_rows",
+    "INK_WIDE_FLOAT_ONCE": "once",
+    "INK_WIDE_FLOAT_VECTOR_UPDATE": "vector_update",
+    "INK_WIDE_FLOAT_SHARE": "share",
+}
+
 VARIANTS = (
     "INK_COMBINE_FOUR",
     "INK_TP_SIGNS",
@@ -34,6 +49,7 @@ VARIANTS = (
     "INK_WIDE_FLOAT_TILED",
     "INK_WIDE_FLOAT_ROW",
     "INK_WIDE_FLOAT_WORD8",
+    *WIDE_FLOAT_STAGES,
     "INK_FLOAT_ATTN",
     "INK_PRECISE_TAU",
     "INK_WIDE_FLOAT_PIPE",
@@ -485,7 +501,7 @@ def wide_attention_options(variant, paired):
             stages += ("row", "defer", "ahead_pv")
         if "INK_WIDE_FLOAT_WORD8" in variant:
             stages += ("word8",)
-        options["float_options"] = stages
+        options["float_options"] = stages + tuple(stage for flag, stage in WIDE_FLOAT_STAGES.items() if flag in variant)
     if "INK_BYTE_KV" in variant:
         options["byte_kv"] = True
         options["ninth_bit"] = "INK_NINTH_BIT" in variant
@@ -525,6 +541,15 @@ def paired_visits(variant):
         required = {"INK_TINY_HEADS", "INK_HEAD_CACHE", "INKLING_DUAL_KV", "INKLING_PIPELINED_QK"}
         if not required.issubset(variant) or "INK_STREAM_QK" in variant:
             raise ValueError("Narrow page scheduling needs independent reads and cached small heads")
+    if WIDE_FLOAT_STAGES.keys() & set(variant):
+        if not selected or not {"INK_FLOAT_ATTN", "INK_WIDE_FLOAT_WORD8"}.issubset(variant):
+            raise ValueError("The extra wide stages require the paired WORD8 schedule")
+        if "INK_WIDE_FLOAT_EDGE" in variant and "INK_WIDE_FLOAT_THREE" not in variant:
+            raise ValueError("Edge masks require three direct probability tiles")
+        if "INK_WIDE_FLOAT_EDGE4" in variant and "INK_WIDE_FLOAT_EDGE" not in variant:
+            raise ValueError("The fourth mask needs the first three edge masks")
+        if "INK_WIDE_FLOAT_ONCE" in variant and "INK_BYTE_WINDOW" not in variant:
+            raise ValueError("Expansion reuse requires the compact correction workspace")
     if "INK_WIDE_FLOAT_WORD8" in variant and "INK_WIDE_FLOAT_ROW" not in variant:
         raise ValueError("Word loads require pipelined probability products")
     if "INK_WIDE_FLOAT_ROW" in variant and "INK_WIDE_FLOAT_TILED" not in variant:
@@ -676,7 +701,7 @@ def visit_schedule(variant, visit):
                 return tuple(k for k in variant if k not in EXPERT_MASKS)
             return variant
         # Both outer segments use standard paired and unpaired kernels.
-        compact = {"INK_MIXED_CACHE", "INK_BYTE_KV", "INK_BYTE_WINDOW", *BYTE_OPTIONS}
+        compact = {"INK_MIXED_CACHE", "INK_BYTE_KV", "INK_BYTE_WINDOW", "INK_WIDE_FLOAT_ONCE", *BYTE_OPTIONS}
         variant = (*(k for k in variant if k not in compact), "INK_LIGHT_POST")
     retain = "INK_LIGHT_POST" in variant
     if not retain and "INK_LIGHT_LATE" not in variant:
@@ -721,6 +746,7 @@ def visit_schedule(variant, visit):
         "INK_WIDE_FLOAT_TILED",
         "INK_WIDE_FLOAT_ROW",
         "INK_WIDE_FLOAT_WORD8",
+        *WIDE_FLOAT_STAGES,
     }
     if "INK_POST_EXPERT" not in variant:
         drop.update(EXPERT_MASKS)
