@@ -66,7 +66,7 @@ void kernel_main() {
 // BA_DYN (DFLASH_BA_DYN, multi-user full-attention verify blocks): the users of each (kv head, tile group) share their
 // BA_DYN_N x S cores as one pool split by history length at run time (below); the writer reads the split from BA_CB_POS
 #if defined(BA_DYN) && (!defined(BA_USER_ARG) || defined(BA_TT_USERS) || defined(BA_SPEC_TREE) || defined(BA_UNIFORM) || \
-                        defined(BA_SWIN) || BA_TQ == 4 || defined(BA_V_NOC1))
+                        defined(BA_SWIN) || BA_TQ == 4)
 #error "BA_DYN: multi-user full-attention verify blocks only (no two-user, tree, uniform, sliding-window or 16-row)"
 #endif
     // BA_TQC (BA_TQ2: 2): packed Q tiles per core, NTG = BA_TQ / BA_TQC tile groups with their own cores (1: one core
@@ -504,9 +504,6 @@ void kernel_main() {
     auto issue_group = [&](uint32_t gi) {
         const uint32_t slot = gi % cap_groups;
         noc_async_read_set_trid(1 + slot);
-#ifdef BA_V_NOC1
-        noc_async_read_set_trid(1 + slot, 1);
-#endif
         const uint32_t kl1 = k_base + slot * group_pages * kv_tile_bytes,
                        vl1 = v_base + slot * group_pages * kv_tile_bytes;
         const uint32_t j0 = gi * G, j1 = j0 + G < nc ? j0 + G : nc;
@@ -523,18 +520,11 @@ void kernel_main() {
 #endif
 #endif
 #if !defined(BA_SKIP_KV)
-#ifdef BA_V_NOC1  // (img_b1att) the V reads on NOC 1 (the writer, BRISC, owns NOC 1 but reads nothing in the K / V phase)
-                noc_async_read(s_v.get_noc_addr(t0 + d, 0, 1), vl1 + (2 * (j - j0) + d) * kv_tile_bytes, kv_tile_bytes, 1);
-#else
                 noc_async_read(s_v.get_noc_addr(t0 + d), vl1 + (2 * (j - j0) + d) * kv_tile_bytes, kv_tile_bytes);
-#endif
 #endif
             }
         }
         noc_async_read_set_trid(0);
-#ifdef BA_V_NOC1
-        noc_async_read_set_trid(0, 1);
-#endif
     };
 #ifdef BA_PATCH
     const uint32_t kv_c0 = (hi + 1 - Mp) / 32;  // the block's first chunk
@@ -774,9 +764,6 @@ void kernel_main() {
         }
         if (issued > pushed) {
             noc_async_read_barrier_with_trid(1 + pushed % cap_groups);
-#ifdef BA_V_NOC1
-            noc_async_read_barrier_with_trid(1 + pushed % cap_groups, 1);
-#endif
 #ifdef BA_PATCH
             if (block_chunks(pushed)) {
                 if (!q_done) {
@@ -830,11 +817,6 @@ void kernel_main() {
     // to be counted in the NOC's received count at kernel exit leaves the next kernel's global read barrier waiting
     // forever (the same race hung the grouped MoE, gmoe_gu_reader.cpp)
     noc_async_read_barrier();
-#ifdef BA_V_NOC1
-    for (uint32_t i = 0; i < cap_groups; ++i) {  // (every NOC 1 read landed before exit)
-        noc_async_read_barrier_with_trid(1 + i, 1);
-    }
-#endif
     // the children's partials (their writers fill slot r of cb_recv and set bit r of the tree semaphore)
     volatile tt_l1_ptr uint32_t* tree_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(BA_TREE_SEM));
 #if defined(BA_TREE_TILE) && !defined(BA_DYN)

@@ -395,28 +395,6 @@ class BlockAttention:
             reader_common += [pn[w] | (pn[w + 1] << 16) for w in range(0, len(pn), 2)]
         writer_common = [out.buffer_address()] + idx_words + noc_words
         defines = [("BA_WAIT_SEM", str(wait[0])), ("BA_WAIT_N", str(wait[1])), ("BA_TREE_SEM", str(TREE_SEM))]
-        # (img_b1att) DFLASH_B1ATT_VNOC=1: V reads on NOC 1 (K on NOC 0): one tile group per (kv head, slice) only (no
-        # leader / partner copy), no BA_Q_SPLIT (the writer reads nothing on NOC 1 then)
-        if (
-            os.environ.get("DFLASH_B1ATT_VNOC", "0") == "1"
-            and self.Tt // (2 if self.tq2 else 1) == 1
-            and user is None
-            and patch is None
-        ):
-            defines.append(("BA_V_NOC1", "1"))
-        # (img_b1att) DFLASH_B1ATT_SKEW=D: merge-tree parents get D chunks fewer per receive round (ba_common.hpp
-        # BA_SKEW); the 4-row (or fewer) verify instance only (one packed Q tile, static split, causal + sinks)
-        if (
-            os.environ.get("DFLASH_B1ATT_SKEW", "0") != "0"
-            and self.M <= 4
-            and user is None
-            and patch is None
-            and not self.uniform
-            and not self.swin
-            and not self.tt_users
-            and not self.tq2
-        ):
-            defines.append(("BA_SKEW", str(int(os.environ["DFLASH_B1ATT_SKEW"]))))
         if os.environ.get("BA_NOSHARE", "0") == "1":  # (no leader / partner K / V sharing: both cores read DRAM)
             defines.append(("BA_NOSHARE", "1"))
         if os.environ.get("BA_MMBLOCK", "0") == "1":  # (matmul_block QK / PV; K groups laid out [d][j])
