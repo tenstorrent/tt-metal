@@ -11,8 +11,8 @@
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/debug/inspector/inspector.hpp"
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include "tt_metal/fabric/topology_mapper.hpp"
 
 using namespace tt::tt_metal::distributed::multihost;
 

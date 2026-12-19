@@ -31,7 +31,7 @@ class LaunchMessageRingBufferState;
 class MetalContext;
 class Program;
 class Semaphore;
-class SystemMemoryManager;
+class HostCq;
 enum class ProgramBinaryStatus : uint8_t;
 struct KernelGroup;
 struct ProgramCommandSequence;
@@ -201,6 +201,15 @@ void update_program_dispatch_commands(
     const ProgramDispatchMetadata& dispatch_md,
     ProgramBinaryStatus program_binary_status);
 
+// As above, without RecordProgramMetadata: for a caller that records the metadata itself.
+void update_program_dispatch_commands_without_metadata(
+    detail::ProgramImpl& program,
+    ProgramCommandSequence& cached_program_command_sequence,
+    uint32_t multicast_cores_launch_message_wptr,
+    uint32_t expected_num_workers_completed,
+    const ProgramDispatchMetadata& dispatch_md,
+    ProgramBinaryStatus program_binary_status);
+
 void update_traced_program_dispatch_commands(
     const TraceNode& node,
     ProgramCommandSequence& cached_program_command_sequence,
@@ -282,18 +291,14 @@ void reset_config_buf_mgrs_and_expected_workers(
 
 void reset_worker_dispatch_state_on_device(
     distributed::MeshDevice* mesh_device,
-    SystemMemoryManager& manager,
-    uint8_t cq_id,
+    HostCq& cq,
     const DispatchArray<uint32_t>& expected_num_workers_completed,
     const DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state,
     bool reset_launch_msg_state,
     ttsl::Span<const vector_aligned<uint32_t>> setup_commands);
 
 void set_num_worker_sems_on_dispatch(
-    SystemMemoryManager& manager,
-    uint8_t cq_id,
-    uint32_t num_worker_sems,
-    ttsl::Span<const uint32_t> workers_per_sub_device);
+    HostCq& cq, uint32_t num_worker_sems, ttsl::Span<const uint32_t> workers_per_sub_device);
 
 // Wait for number of workers to complete and then reset the counter on the device
 void reset_expected_num_workers_completed_on_device(

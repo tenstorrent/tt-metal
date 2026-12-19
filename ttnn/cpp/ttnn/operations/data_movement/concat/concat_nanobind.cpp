@@ -30,9 +30,11 @@ void bind_concat(nb::module_& mod) {
         ROW_MAJOR input is not tile-aligned. A TILE input that is padded along `dim` needs every input to be TILE.
         Sharded inputs must also have the same layout, shard grid, sharding scheme and shard orientation.
 
-        Aliasing: inputs with `logical_shape[dim] == 0` are dropped (torch.cat-lenient); if exactly one survivor
-        remains and its memory_config already matches the output, the result aliases that input's buffer — do not
-        deallocate or in-place write the surviving input until the concat result is no longer read.
+        Inputs whose size along `dim` is 0 are dropped. Dropping any needs an interleaved output and `groups` of 1. If
+        one input remains, or all of them are empty (the first input then stands in), the output is that input in the
+        output's memory configuration. When the input already has that memory configuration, the output is the input
+        tensor itself and shares its buffer: don't deallocate the input or write to it in place while the output is in
+        use.
 
         Args:
             tensors (List[ttnn.Tensor]): the tensors to concatenate.

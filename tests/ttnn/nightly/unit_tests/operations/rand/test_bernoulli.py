@@ -236,3 +236,13 @@ def test_bernoulli_rejects_output_with_different_shape(in_shape, out_shape, devi
     npu_output = ttnn.from_torch(torch.zeros(out_shape, dtype=torch.bfloat16), device=device, layout=ttnn.TILE_LAYOUT)
     with expect_error(RuntimeError, "Output and input tensor shape must be equal"):
         ttnn.bernoulli(npu_input, 42, output=npu_output)
+
+
+def test_bernoulli_does_not_depend_on_work_split(device):
+    """A tile's draws must not change with the number of tiles each core is given."""
+    seed = 4321
+    small = ttnn.from_torch(torch.full((7 * 32, 32), 0.5), device=device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+    large = ttnn.from_torch(torch.full((300 * 32, 32), 0.5), device=device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+    out_small = ttnn.to_torch(ttnn.bernoulli(small, seed, dtype=ttnn.float32))
+    out_large = ttnn.to_torch(ttnn.bernoulli(large, seed, dtype=ttnn.float32))
+    assert torch.equal(out_small, out_large[: 7 * 32])

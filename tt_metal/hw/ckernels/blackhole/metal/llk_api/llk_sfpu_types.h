@@ -181,4 +181,6 @@ enum class SfpuType {
     softcap,
     situ_glu,
     quick_gelu,
+    // Only the LLK test harness dispatches on it; rand_tile_init seeds under SfpuType::unused.
+    rand,
 };

@@ -10,12 +10,12 @@
 #include <fmt/format.h>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 
 #include "impl/context/metal_context.hpp"
 #include "kernels/tt_fabric_test_pattern.hpp"
 #include "llrt/hal.hpp"
+#include "tt_metal/fabric/control_plane.hpp"
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
@@ -48,24 +48,6 @@ void advance(uint32_t& offset, uint32_t request_bytes, uint32_t ring_bytes) {
     }
 }
 
-// The first DRAM core metal takes on `chip` whose NIU is in stream mode on the NoC the fabric routers credit the
-// service on.
-tt_metal::CoreCoord service_core(ChipId chip) {
-    auto& context = tt_metal::MetalContext::instance();
-    const auto& soc_desc = context.get_cluster().get_soc_desc(chip);
-    const auto& router_config =
-        context.get_control_plane().get_fabric_context().get_builder_context().get_fabric_router_config();
-    const uint32_t credit_noc = router_config.requires_forced_assignment_to_noc1() ? 1 : 0;
-    for (const tt_metal::CoreCoord& logical : soc_desc.get_metal_dram_cores(tt::CoordSystem::LOGICAL)) {
-        const uint8_t noc2axi_nius =
-            soc_desc.get_dram_endpoint_noc_mask(soc_desc.get_physical_dram_core_from_logical(logical));
-        if (((noc2axi_nius >> credit_noc) & 1u) == 0) {
-            return logical;
-        }
-    }
-    TT_THROW("Chip {} has no DRAM core for the host_rdma service on NOC{}", chip, credit_noc);
-}
-
 }  // namespace
 
 std::optional<std::string> host_rdma_unsupported_reason(
@@ -79,9 +61,6 @@ std::optional<std::string> host_rdma_unsupported_reason(
     }
     if (fabric_tensix_config != tt::tt_fabric::FabricTensixConfig::DISABLED) {
         return "the host_rdma channel is not built with a fabric Tensix extension";
-    }
-    if (context.rtoptions().get_fabric_graph_builder()) {
-        return "the host_rdma channel is not built with TT_METAL_FABRIC_GRAPH_BUILDER";
     }
     if (needs_service && !context.hal().has_programmable_core_type(tt_metal::HalProgrammableCoreType::DRAM)) {
         return "the host_rdma service runs on a DRAM programmable core, and they are off";
@@ -97,27 +76,33 @@ HostRdmaDriver::HostRdmaDriver() = default;
 HostRdmaDriver::~HostRdmaDriver() = default;
 
 void HostRdmaDriver::start_services(tt_metal::distributed::MeshDevice& mesh_device) {
-    for (const HostRdmaFlow& flow : flows_) {
-        if (services_.contains(flow.src_chip)) {
-            continue;
+    if (flows_.empty()) {
+        return;
+    }
+    if (services_.empty()) {
+        for (auto& [chip, service] : host_rdma::HostRdmaService::create(mesh_device.shared_from_this())) {
+            log_info(tt::LogTest, "host_rdma: started {}", service->describe());
+            services_.emplace(chip, Service{.service = std::move(service)});
         }
-        Service entry;
-        entry.submesh = mesh_device.create_submesh(tt_metal::distributed::MeshShape(1, 1), flow.src_coord);
-        entry.service = host_rdma::HostRdmaService::create(
-            entry.submesh, service_core(flow.src_chip), host_rdma::ServiceCore::Dram);
-        log_info(tt::LogTest, "host_rdma: started {}", entry.service->describe());
-        services_.emplace(flow.src_chip, std::move(entry));
+    }
+    std::map<ChipId, uint32_t> flows_into;
+    for (HostRdmaFlow& flow : flows_) {
+        TT_FATAL(
+            services_.contains(flow.src_chip) && services_.contains(flow.dst_chip),
+            "host_rdma flow {} -> {} has a chip this process does not hold",
+            flow.src_chip,
+            flow.dst_chip);
+        uint32_t& next = flows_into[flow.dst_chip];
+        TT_FATAL(
+            next < host_rdma::FLOWS_PER_DOMAIN,
+            "More than {} host_rdma flows go into chip {}",
+            host_rdma::FLOWS_PER_DOMAIN,
+            flow.dst_chip);
+        flow.completion_flow = next++;
     }
 }
 
-void HostRdmaDriver::stop_services() {
-    for (auto& [chip, entry] : services_) {
-        // The service goes before the submesh it runs on.
-        entry.service.reset();
-        entry.submesh.reset();
-    }
-    services_.clear();
-}
+void HostRdmaDriver::stop_services() { services_.clear(); }
 
 void HostRdmaDriver::reset() {
     stop_services();
@@ -169,10 +154,7 @@ void HostRdmaDriver::drive() {
                         .dst = flow.dst_node,
                         .dst_at = {flow.receiver_core, flow.receiver_ring_base + flow.receiver_offset},
                         .size = flow.request_bytes,
-                        .completion = host_rdma::Completion{
-                            .virtual_core = flow.receiver_core,
-                            .addr = flow.counter_addr,
-                            .increment = flow.counter_increment}});
+                        .flow = flow.completion_flow});
                     advance(flow.stimulus_offset, flow.request_bytes, flow.stimulus_ring_bytes);
                     advance(flow.receiver_offset, flow.request_bytes, flow.receiver_ring_bytes);
                     flow.issued++;
@@ -184,16 +166,18 @@ void HostRdmaDriver::drive() {
             }
         }
 
-        // A request has completed once its increment shows in the receiver's counter. Its slot in the stimulus ring is
-        // then free.
+        // A request has completed once it shows in its flow's counter at the destination. Its slot in the stimulus
+        // ring is then free.
         for (HostRdmaFlow& flow : flows_) {
             if (flow.completed == flow.num_requests) {
                 continue;
             }
             const uint32_t completed =
-                read_word(cluster, flow.dst_chip, flow.receiver_core, flow.counter_addr) / flow.counter_increment;
+                services_.at(flow.dst_chip).service->completions(/*source=*/0, flow.completion_flow);
             if (completed != flow.completed) {
                 flow.completed = completed;
+                write_word(
+                    cluster, flow.dst_chip, flow.receiver_core, flow.counter_addr, completed * flow.counter_increment);
                 write_word(cluster, flow.src_chip, flow.stimulus_core, flow.rdptr_addr, completed);
                 progressed = true;
             }
