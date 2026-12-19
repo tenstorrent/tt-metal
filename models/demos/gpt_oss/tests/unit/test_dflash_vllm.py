@@ -199,26 +199,10 @@ def _batched(dflash, rows_allocated=4):
     return m, batched
 
 
-def test_batched_has_no_sampled_ids_capability(dflash, monkeypatch):
+def test_batched_has_sampled_ids_capability(dflash):
     _, batched = dflash
-    assert not batched.GptOssBatchedDFlashForCausalLM.model_capabilities.get("spec_ids_are_sampled", False)
-    # SAMPLE: the rounds' verify ids are the device's draws
-    sampled = _reimport_batched()
-    assert sampled.GptOssBatchedDFlashForCausalLM.model_capabilities["spec_ids_are_sampled"] is True
-
-
-def test_batched_sampled_row_runs_the_plain_decode(dflash, monkeypatch):
-    m, batched = _batched(dflash)
-    monkeypatch.setattr(m, "_round", lambda rows: pytest.fail("no round on a step with a sampled row"))
-    p = dflash[0].RetainedProposal(5, 10, list(range(K)), list(range(K + 1)))
-    m._props[0] = p
-    sampling = types.SimpleNamespace(temperature=[0.0, 0.8])
-    out = m.decode_forward(tokens=torch.tensor([[5], [6]]), start_pos=torch.tensor([10, 20]), sampling_params=sampling)
-    assert m.calls == ["plain"] and out.tolist() == [99, 99]
-    assert m._props[0] is None, "the plain decode moved every row past its proposal"
-    # vLLM offers that step's requests no drafts: no round at the proposal either
-    out = m.propose_draft_tokens(K, torch.tensor([[7], [8]]), torch.tensor([[11], [21]]), torch.tensor([1, 1]))
-    assert int(out.num_valid.sum()) == 0
+    # the rounds' verify ids are the device's draws (sampling on device is always on)
+    assert batched.GptOssBatchedDFlashForCausalLM.model_capabilities["spec_ids_are_sampled"] is True
 
 
 def test_batched_sample_rounds_answer_a_sampled_row(dflash, monkeypatch):
