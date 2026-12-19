@@ -12,6 +12,9 @@
   sends G2 the loop handoff (``tt/loop_handoff.py``) after the activation.
 * Caches: a stage running loop pass 2 (one rank, or G2) keeps pass 2's window in a ring past each slot's pass-1
   positions (``kv_cache_slot_rows``, ``tt.mla.two_bank``).
+* Media (``supports_media``): the first rank splices image rows from the media embedding store over the token
+  embeddings (``TtGlm54Transformer.forward``), eager and without MTP. The rows are GLM-5.3-Flash's vision tower at 6144
+  on synthetic weights (``glm53_flash/multimodal``), and the image token is Flash's, until GLM-5.4's are published.
 * Not supported yet: a packed forward (the loop runs per chunk) and KV migration (the decode handoff of a looped model
   is deferred, Q2.3; ``prefill_runner`` builds no chunk table for a looped model).
 """
@@ -22,6 +25,8 @@ import json
 import os
 from functools import cached_property
 from pathlib import Path
+
+from loguru import logger
 
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config, glm_5_4_hf_config
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
@@ -46,6 +51,7 @@ class GLM54Adapter(GLM53Adapter):
     supports_packed_forward_d2h_acks = False
     supports_packed_forward_indexer_indices = False
     supports_packed_forward_mtp = False
+    supports_media = True
 
     def __init__(self):
         # GLM-5.3 remains the explicit synthetic-weight baseline for the existing benchmark.
@@ -154,7 +160,22 @@ class GLM54Adapter(GLM53Adapter):
         config = TtGlm54RuntimeConfig.extend(
             runtime_config, loop_passes=params.loop_passes, loop_gates=self.loop_gate_weights(hf_config)
         )
-        return TtGlm54Runtime(mesh_device=mesh_device, hf_config=hf_config, state_dict={}, config=config)
+        reader = _open_media_reader(hf_config, params)
+        try:
+            return TtGlm54Runtime(
+                mesh_device=mesh_device,
+                hf_config=hf_config,
+                state_dict={},
+                config=config,
+                media_embedding_reader=reader,
+            )
+        except BaseException:
+            if reader is not None:
+                try:
+                    reader.close()
+                except Exception:
+                    logger.exception("[glm54] closing the media embedding reader after a failed build")
+            raise
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params) -> MlaKvCaches:
         """GLM-5.3's caches, sized for the stage: a stage running the loop only in passes >= 2 (G2) has no indexer,
@@ -187,3 +208,27 @@ class GLM54Adapter(GLM53Adapter):
         if rows == params.max_seq_len:
             return super().kv_cache_slot_rows(hf_config, params)
         return rows, False
+
+
+def _open_media_reader(hf_config, params):
+    """The first rank's media embedding reader, or None when this run takes no media: with PREFILL_MEDIA_MAX_REFS > 0
+    on the first rank, the Mooncake reader when PREFILL_MEDIA_STORE_MASTER is set, else the stub reader with
+    PREFILL_MEDIA_STUB_EMBEDDINGS=1, else refuse (as KimiK3Adapter's)."""
+    if not (params.is_first_rank and params.media_max_refs):
+        return None
+    from models.common.multimedia_store.config import MediaEmbeddingStoreConfig
+
+    media_store_config = MediaEmbeddingStoreConfig.from_env()
+    if media_store_config is not None:  # imports Mooncake only when the store is on
+        from models.common.multimedia_store.mooncake_store import MooncakeEmbeddingReader
+
+        return MooncakeEmbeddingReader.open(media_store_config)
+    if os.environ.get("PREFILL_MEDIA_STUB_EMBEDDINGS") == "1":
+        from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
+        from models.demos.glm53_flash.multimodal import format as media_format
+
+        return StubEmbeddingReader(media_format, hf_config.hidden_size)
+    raise ValueError(
+        "PREFILL_MEDIA_MAX_REFS > 0 needs the media embedding store (PREFILL_MEDIA_STORE_MASTER) "
+        "or PREFILL_MEDIA_STUB_EMBEDDINGS=1"
+    )
