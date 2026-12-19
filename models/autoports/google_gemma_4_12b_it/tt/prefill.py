@@ -265,6 +265,13 @@ class Gemma4Prefill:
         # sliding layers: SDPA page table starts one window before the segment (the fp32-accumulating kernel walks
         # every K chunk up to the diagonal; the streaming one narrows to the window itself)
         self.sliding_shift = os.environ.get("GEMMA4_PREFILL_SL_SHIFT", "1") == "1"
+        # exact running softmax row sum in the legacy SDPA kernel (ttnn TTNN_SDPA_LEGACY_FP32_ROW_SUM; P33): the stock
+        # kernel rescales and adds its fp32 row sum on the FPU every K chunk, which truncates it to tf32, so the sum
+        # shrinks with the number of K chunks and the output comes out too large (full-layer gain 1.045 at 32K keys,
+        # measured on device and reproduced by a CPU model of the kernel, scripts/probe/sdpa_state_emu2.py). With the
+        # switch the row sum stays fp32 (SFPU update). Read when a program is built (one setting per process).
+        self.sdpa_row_sum = os.environ.get("GEMMA4_PREFILL_SDPA_ROW_SUM", "0") == "1"
+        os.environ["TTNN_SDPA_LEGACY_FP32_ROW_SUM"] = "1" if self.sdpa_row_sum else "0"
         self.sliding_qsplit = int(os.environ.get("GEMMA4_PREFILL_SL_QSPLIT", "0" if self.sliding_narrow else "1024"))
         # segment start alignment: SDPA needs chunk_start % q_chunk == chunk_start % k_chunk == 0
         self.align = max([ALIGN] + [c for qk in self.sdpa_chunks.values() for c in qk])

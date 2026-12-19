@@ -525,7 +525,7 @@ def run_perf(args):
             f"L={L}: {t:.3f}s {L / t:.0f} tok/s | FPU floor {ftot:.3f}s (AICLK {aiclk:.0f} MHz, {cyc} cyc/tile) "
             f"util {ftot / t:.3f} | aiclk samples {samples[:6]}"
         )
-        if args.ops and L <= 32768:
+        if args.ops and (L <= 32768 or args.ops_long):
             acc = {}
             last = [None]
 
@@ -703,6 +703,7 @@ def main():
     ap.add_argument("--chunk", type=int, default=None)
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--ops", action="store_true")
+    ap.add_argument("--ops-long", action="store_true", help="per-op breakdown also above 32768 (one extra pass)")
     ap.add_argument("--tag", default="")
     ap.add_argument("--variants", default="base")
     ap.add_argument("--verbose", action="store_true")
