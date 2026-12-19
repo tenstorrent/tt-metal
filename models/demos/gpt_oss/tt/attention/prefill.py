@@ -300,27 +300,6 @@ def prefill_forward(
                     )
                 ] + candidates
                 break
-    if chunk is not None and not config.sliding_window and os.environ.get("DFLASH_RESUME_QODD", "0") == "1":
-        # (the chunked SDPA hands out q chunks in pairs when their count is even (sdpa_program_factory.cpp
-        # global_q_pair_distribute): with every chunk over the same long cached prefix that only halves the cores in
-        # use, e.g. 2048 rows x q256 = 8 chunks -> 64 pairs, 2x the time of 7 chunks. An odd count of at most
-        # cores / heads chunks, q a multiple of 32; the k chunk (the accumulation order) is unchanged)
-        g_ = mesh_device.compute_with_storage_grid_size()
-        C_, H_ = g_.x * g_.y, max(1, tt_q.shape[1])
-        q0_, k0_ = candidates[0].q_chunk_size, candidates[0].k_chunk_size
-
-        def _cost(q):  # (rows the busiest core runs: chunks per core x q; pairs when the chunk count is even)
-            n = -(-seq_len // q)
-            per = 2 * -(-(n * H_ // 2) // C_) if n % 2 == 0 else -(-(n * H_) // C_)
-            return per * q
-
-        best_ = min(range(256, 513, 32), key=lambda q: (_cost(q), q))
-        if _cost(best_) < _cost(q0_):
-            candidates = [
-                ttnn.SDPAProgramConfig(
-                    compute_with_storage_grid_size=g_, exp_approx_mode=False, q_chunk_size=best_, k_chunk_size=k0_
-                )
-            ] + candidates
     c0 = candidates[0]
     l1_floor = program_config.prefill_l1_floor(mesh_device)
     fit_key = (seq_len, config.sliding_window, l1_floor, c0.q_chunk_size, c0.k_chunk_size, c0.exp_approx_mode)
