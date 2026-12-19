@@ -105,8 +105,8 @@ ones this package applies (the ops' arguments):
                       binding response link, the serial writer tail; DESIGN.md 2.48 FIT-3; A / B only)
   1D_OVH=1            C++: the 1D period with the per-op overhead lump OVH_A + OVH_B x cores instead of FIT-3b's parts
                       (the 1D launch gap + the replay boundary's share; DESIGN.md 2.48 FIT-3b; A / B only)
-  1D_DEDPUB=0         C++: the dedicated in0 sender (fabric bit) priced with block g published at its own landing, not
-                      after block g + 1's issue as in0d_rd.cpp does (DESIGN.md 2.48 FIT6; A / B only)
+  1D_DEDPUB=0         C++: the dedicated in0 sender (fabric bit) priced with each block landing at its own read, without
+                      the strip block queued ahead of it at the NoC0 doors (DESIGN.md 2.48 FIT6; A / B only)
   OUT_POSTED=0        C++ (offline audit only): the acked DRAM output writes of the tree before the KRN hang fix; the
                       launch check refuses every such program, so none reaches a device (DESIGN.md 2.41)
   RD1_SPLIT=1|2       C++ (KRN pricing study, DESIGN.md 2.41 item 4): every NoC1 DRAM read <= 1 KiB per command (1);

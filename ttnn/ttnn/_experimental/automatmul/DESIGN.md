@@ -11390,38 +11390,60 @@ cycles; sub84 in place d0 leaves 0.09-0.39 k. The re-stamp needs BSM's call-slot
 kernel start / end per call into a CB, copied out every 16th call; no profiler) on a current 1D L1-output and DRAM-output
 program: still open (FIT-3c).
 
-**FIT6 (2026-12-19; debug hook 1D_DEDPUB=0 for the A / B): the dedicated in0 sender's lagged publication.** Under the
-fabric bit, Galaxy 293527 (bh-glx-110-a09u02, tree abee598f987) measured FIT-3b's pick, the 1D program with the
-dedicated in0 sender (pcn 2 ibw 32 1x2 near, 56 cores + the sender), at 43.14-45.06 us. The head's BANDS P2 measured
-40.75-42.63 on the same dies. Priced at each arm's own device clock, BANDS came out 1.4-1.7 % light but the 1D program
-8.2-8.8 % light (39.39 at 1.165 GHz against 43.14). The miss was in the existing dedicated-sender price (FAB, §2.41
-item 4), not in FIT-3b's terms. Mechanism, from in0d_rd.cpp's own order:
-- RISCV_0's loop at block g waits for its slot (block g - IN0_NSLOT sent), issues block g, then waits for block
-  g - 1's transaction id and writes the landed count. Block g is therefore published only after block g + 1's issue.
-- The multicaster (RISCV_1) sees block 0 at max(two block issues, block 0's landing) plus one poll, not at its landing.
-  With nb >= 2 that is 2 iss0, iss0 = C_ISS0_BLK + Mt ibw x C_ISS0_PG = 106 + 128 x 34 = 4458 cycles (3.83 us at
-  1.165 GHz) on this cell. The price had block 0 at its landing (L0 + rd0, about one issue).
-- In steady state block g's issue waits for block g + 1 - IN0_NSLOT's multicast, so sent(g) >= sent(g - (IN0_NSLOT -
-  1)) + iss0 + poll + multicast: a loop of IN0_NSLOT - 1 blocks. It joins the in0 chain's period (cl[1]); the
-  existing landing loop (iss0 + L0 + R0 + poll + multicast) / IN0_NSLOT stays.
-Both terms are closed form from existing constants (no new constant, no fitted term); planning is unchanged in cost
-(max 63 ms in the gate). Priced at 293527's own device clocks the 1D program is now -0.10 .. -0.73 % (6 runs, 3 dies);
-the BANDS arm is unchanged.
+**FIT6 (2026-12-19; debug hook 1D_DEDPUB=0 for the A / B): the dedicated in0 sender's pages queue behind the strip
+reads at the NoC0 doors.** Under the fabric bit, Galaxy 293527 (bh-glx-110-a09u02, tree abee598f987) measured FIT-3b's
+pick, the 1D program with the dedicated in0 sender (pcn 2 ibw 32 1x2 near, 56 cores + the sender), at 43.14-45.06 us.
+The head's BANDS P2 measured 40.75-42.63 on the same dies. Priced at each arm's own device clock, BANDS came out 1.4-1.7 %
+light and the 1D program 8.2-8.8 % light (39.39 at 1.165 GHz against 43.14). The miss was in the existing
+dedicated-sender price (FAB, §2.41 item 4), not in FIT-3b's terms.
+- Zones, Galaxy 295798 (bh-glx-110-a09u20 die 0; tree 376a7da1b49; in0d_rd / in0d_mc's own zones + D0_ISS, PLN3's strip
+  and compute zones; each core's own clock, the last of 6 profiled calls; scratchpad/fit6/an/zan.py):
+  - The sender's block 0: issued 0.2-6.4 k cycles (48 cycles a page; later blocks 4.0 k, 31 a page). It landed at
+    11.6 k, 5.2 k after its last request. The strips' block 0 landed at 6.9 k (median) and 9.0 k (max).
+  - Blocks 1-3 landed 10.1-11.1 k cycles after their issue started.
+  - The multicasts started at 11.7, 17.8, 23.9, 30.4 and 36.9 k: after block 0 the multicast chain binds (5.0-5.4 k a
+    multicast plus about 1 k of receiver credits).
+  - The price had put block 0's landing at L0 + rd0 (about 5 k) and its multicast's end at 11.0 k; the measured end is
+    16.8 k.
+- **Mechanism:** the sender reads its pages through the MRISC (NoC0) doors, the doors the 56 slices' strips use, and a
+  door serves requests in arrival order. The strip readers keep a block of requests at their doors (each re-issues as
+  soon as its block lands), so each sender block lands one strip block after its own read. The block's latency from
+  its issue start is lat = max(iss0, rd0) + max(L0, rd1ch), where rd1ch is the busiest door's strip block at the
+  channel, already priced; the queue covers the latency.
+  - Block 0's multicast starts at lat.
+  - RISCV_0 keeps two blocks in flight: cl >= lat / 2.
+  - A block's read waits for the multicast of block g - IN0_NSLOT: (lat + poll + multicast) / IN0_NSLOT.
+  - There is no wait for an L1 weight, which sends no strip request to a DRAM door. The il (in-place interleaved)
+    closed form is not changed (open: FAB's 288962 measured il_q27_inproj_m128 in place with the sender 7 % over its
+    price).
+  - No new constant and no fitted term.
+  - At 1.182 GHz the multicast 0 end prices 16.57 k against the measured 16.8 k, and the chain from compute block 0 to
+    compute block 4 prices 25.2 k against 25.4 k.
+  - Priced at the device clocks, the 1D arms of 293527 and 295798 (10 runs, 4 dies) are +2.1 .. +2.4 % against the
+    sustained time (was -8.2 .. -8.9 %). The rest is outside the sender's chain: the period's launch / tail parts,
+    FIT-3c.
+- **Refuted first reading (kept for the record):** in0d_rd publishes block g - 1 only after it has issued block g, so
+  the publication lags by one issue. A first FIT6 price (376a7da1b49) priced that lag (block 0 at two issues, a loop
+  of IN0_NSLOT - 1 blocks). It matched the totals (-0.1 .. -0.7 %), but for the wrong reason. 295798's experiment P1
+  (in0d_rd patched in the job to publish block g - 1 before issuing block g) did not speed up: 42.61 / 42.69 against
+  42.53 / 42.58 on die 0, 45.13 against 42.12 / 42.18 on die 10. The zones show why: block 0 lands at 11.6 k, after the
+  two issues (10.5 k), so the publication never bound. Publishing earlier is no kernel fix.
+- Device, 295798 ABBA (us, a / b; BANDS = the pick of this change and of the head; 1D = forced ded with 1D_DEDPUB=0):
+  die 0 BANDS 40.09 / 40.20 vs 1D 42.53 / 42.58, die 10 BANDS 39.62 / 39.72 vs 1D 42.12 / 42.18. BANDS is 5.7-6.0 %
+  faster, as 293527 measured on its three dies (5.6-5.8 %). PCC 0.993304 every arm.
 Offline gates (model mode, head 4407d8f6235 + fit3 merged = 00ee84f0021 vs this change; harness scratchpad/fit6/h):
-- Fabric off: 332 / 498 prices and picks identical (the dedicated sender is offered only under the bit); 551 identical
+- Fabric off: 332 / 498 prices and picks identical (the dedicated sender is offered only under the bit). 551 identical
   (raw stamped -0.015 / 0.067, solved -0.001 / 0.056; scorer +0.001 / 0.066, +0.015 / 0.058).
-- fabric=1: 7 of 830 prices change, all dedicated-sender programs: Galaxy il_q27_inproj_m128 in place +0.7 %, prep
-  +2.0 % (picks unchanged); q27_qkvg_p128 prep **1D ded 41.46 -> BANDS 41.98** (FIT-3b's fabric-on move undone: the
-  head's pick, measured 5.6-5.8 % faster in 293527); QB2 il_q27_inproj_m128 prep (d0-d3) **ded ibw 8 58.34 -> ded ibw
-  16 58.66** (ibw 8 now 58.82: its 20 blocks pay the block-0 lag; 0.3 % apart; device check below).
-- Determinism: 830 runs x 3 reps on fresh threads with fabric=1, bit-identical to the main-thread run. Harness note:
-  the fabric bit is thread-local (lock_detail::t_fabric), and pharn's thr=1 reps ran without it until FIT6 set the bit on
-  the body's own thread. Earlier "fresh threads, fabric on" determinism runs were fabric-off runs.
+- fabric=1: 3 + 3 prices change (all dedicated-sender programs on DRAM strips); 2 picks move:
+  - Galaxy q27_qkvg_p128 prep **1D ded 41.46 -> BANDS 41.98**: FIT-3b's fabric-on move is undone (the head's pick,
+    measured faster above).
+  - Galaxy il_q27_inproj_m128 prep, ded pcn 2 ibw 16: **in1 slots 2 -> 3** (75.01 vs 74.76; device ABBA in FIT6's
+    next job).
+  - QB2 il_q27_inproj_m128 prep (d0-d3) 58.34 -> 60.38, pick unchanged.
+- Determinism: 830 runs x 3 reps on fresh threads with fabric=1, bit-identical to the main-thread run; planning max
+  73 ms. Harness note: the fabric bit is thread-local (lock_detail::t_fabric), and pharn's thr=1 reps ran without it
+  until FIT6 set it on the body's thread. Earlier "fresh threads, fabric on" determinism runs were fabric-off runs.
 - krn audit (INT's krn_audit_hall): 857 programs OK, 0 exposed, fabric off and fabric=1. No kernel changed.
-- Build 376a7da1b49 (gated sandbox build, -Werror): 0 automatmul warnings.
-Kernel follow-up (open, FIT6-1): if in0d_rd published block g - 1 before issuing block g, block 0 would reach the
-multicaster at its landing. The cost is one block in flight on RISCV_0, which is not binding where the multicast binds.
-On q27_qkvg_p128 prep that is about 3.4 us, enough to make the 1D program faster than BANDS there.
 
 - **Landed (this branch): FE_READ_CYC = C_ISS_FLOOR** (derived, replacing the stamped 45). FE_ROUND_CYC stays stamped
   (class K) until the lines are counted. Offline (830 runs against 491ebfadc3f): 0 picks, 0 prices move (every
