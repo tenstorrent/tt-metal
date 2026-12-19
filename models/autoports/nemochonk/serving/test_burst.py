@@ -173,6 +173,28 @@ class BurstTests(unittest.TestCase):
                 scheduler._schedule_default_mode(True, True)
             self.assertEqual(policy._decode_steps, 16)
 
+    def test_cohort_sweep(self):
+        from . import spec_sweep
+
+        flags = [
+            "spec_sweep",
+            str(self.root),
+            "--dry-run",
+            "--chunk",
+            "4096",
+            "--interleave",
+            "1",
+            "16",
+            "--finish-burst",
+            "--cohort-decode",
+        ]
+        with patch.object(sys, "argv", flags), redirect_stdout(io.StringIO()) as stream:
+            spec_sweep.main()
+        args = json.loads(stream.getvalue())["flags"]
+        self.assertTrue(launch.options(args).cohort_decode)
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            launch.options([a for a in args if a != "--finish-burst"])
+
     def test_finish_sweep(self):
         from . import spec_sweep
 

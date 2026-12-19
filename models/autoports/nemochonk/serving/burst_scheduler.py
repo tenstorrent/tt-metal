@@ -7,6 +7,7 @@ import time
 from vllm_tt_plugin.scheduler import TTScheduler, TTSchedulingMode
 
 from .burst import BurstWindow, counter, finish_limit
+from .cohort import Admission
 
 
 class BurstScheduler(TTScheduler):
@@ -39,13 +40,31 @@ class BurstScheduler(TTScheduler):
 class FinishScheduler(BurstScheduler):
     """Keep the plugin's phase selection, async handoff and progress tracking."""
 
+    def insertion(self, default, issued):
+        return finish_limit(self.running, default, issued)
+
     def _schedule_default_mode(self, has_pending_prefill, has_running_decode):
         if not has_pending_prefill or not has_running_decode:
             return super()._schedule_default_mode(has_pending_prefill, has_running_decode)
         policy = self._decode_interleave
         original = policy._decode_steps
-        policy._decode_steps = finish_limit(self.running, original, policy._decode_run)
+        policy._decode_steps = self.insertion(original, policy._decode_run)
         try:
             return super()._schedule_default_mode(has_pending_prefill, has_running_decode)
         finally:
             policy._decode_steps = original
+
+
+class CohortScheduler(FinishScheduler):
+    """Vary decode steps between admissions using an ordered snapshot of the waiting queue."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.admission = Admission()
+
+    def insertion(self, default, issued):
+        fallback = super().insertion(default, issued)
+        if self.kv_holding_waiting or fallback != default:
+            self.admission = Admission()
+            return fallback
+        return self.admission.allowance(self.running, self.waiting, default, issued)

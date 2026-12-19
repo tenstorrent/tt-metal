@@ -244,6 +244,12 @@ def interleave_options(parser):
         help="Let one response finish using its budget across remaining chunks of an in-progress prompt",
     )
 
+    parser.add_argument(
+        "--cohort-decode",
+        action=argparse.BooleanOptionalAction,
+        help="Plan short decode intervals across queued single-chunk prompts",
+    )
+
     def steps(raw):
         value = int(raw)
         if value < 1:
@@ -444,6 +450,10 @@ def options(argv=None):
         args.coalesce_ms and args.chunk == 4096 and args.interleave and args.interleave[0] == 1
     ):
         parser.error("--finish-burst requires coalescing, --chunk 4096 and one prefill step per burst")
+    if args.cohort_decode and not (
+        args.finish_burst and args.users == 16 and list(args.interleave) == [1, 16] and not args.prefix_slots
+    ):
+        parser.error("--cohort-decode requires --finish-burst, 16 users, --interleave 1 16 and no prefix slots")
     if args.chunk < args.users:
         parser.error("chunk must cover at least one token per user")
     if args.kv_tokens < args.context:
@@ -676,7 +686,13 @@ def command(args, directory):
         argv += [
             "--scheduler-cls",
             "models.autoports.nemochonk.serving.burst_scheduler."
-            + ("FinishScheduler" if args.finish_burst else "BurstScheduler"),
+            + (
+                "CohortScheduler"
+                if args.cohort_decode
+                else "FinishScheduler"
+                if args.finish_burst
+                else "BurstScheduler"
+            ),
             "--middleware",
             "models.autoports.nemochonk.serving.burst.PendingReplies",
         ]
