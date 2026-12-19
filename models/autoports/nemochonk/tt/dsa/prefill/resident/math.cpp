@@ -2,6 +2,9 @@
 #define kernel_main full_prefill_attention
 #include "../compute.cpp"
 #undef kernel_main
+#if defined(NEMO_TWIN_SCORE) && (defined(TRISC_MATH) || (defined(TRISC_PACK) && defined(NEMO_PROBE_PACK_BLEND)))
+#include "../twin.hpp"
+#endif
 #include "layout.hpp"
 #ifdef RETAINED_PAIRS
 #include "../retained.hpp"
@@ -88,7 +91,9 @@ ALWI void finish_on_pack() {
     TTI_SEMWAIT(p_stall::STALL_THREAD, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO);
     TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset());
     SFPU_UNARY_INIT(unused);
-#ifdef NEMO_PROBE_META
+#ifdef NEMO_TWIN_SCORE
+    _llk_math_eltwise_unary_sfpu_params_(twin::scores, 0, VectorMode::RC_custom);
+#elif defined(NEMO_PROBE_META)
     _llk_math_eltwise_unary_sfpu_params_(blend_and_mask<64, true>, 0, VectorMode::RC_custom);
     _llk_math_eltwise_unary_sfpu_params_(blend_and_mask<32, true>, 1, VectorMode::RC_custom);
 #else
@@ -182,7 +187,9 @@ void kernel_main() {
                 }
 #endif
                 binop_with_scalar_tile_init();
-#ifdef NEMO_PROBE_META
+#ifdef NEMO_TWIN_SCORE
+                MATH((_llk_math_eltwise_unary_sfpu_params_(twin::scores, 0, VectorMode::RC_custom)));
+#elif defined(NEMO_PROBE_META)
                 MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask<64, true>, 0, VectorMode::RC_custom)));
                 MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask<32, true>, 1, VectorMode::RC_custom)));
 #else

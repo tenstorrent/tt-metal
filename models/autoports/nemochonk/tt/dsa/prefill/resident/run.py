@@ -55,7 +55,7 @@ def plan(mesh, x, y, mode, rounds, retained=False, *, pack_blend=False, switch=F
     assert not retained or mode == 0
     assert not pack_blend or (mode == 0 and not retained)
     assert not switch or pack_blend
-    assert packet in (0, 1, 2)
+    assert packet in (0, 1, 2, 3)
     assert not packet or (mode == 0 and not retained and not fold)
     workers = [[ttnn.CoreCoord(j % 8, 2 * s + j // 8) for j in range(LANES)] for s in range(SHARDS - 1)]
     workers.append([ttnn.CoreCoord(8 + j % 2, j // 2) for j in range(LANES)])
@@ -71,8 +71,10 @@ def plan(mesh, x, y, mode, rounds, retained=False, *, pack_blend=False, switch=F
         defines = ("OWN_QUERIES", "SPLIT_INDEX", "MAX_SCORES", "BLEND_AND_SCREEN", "KEY_MASKS")
         if packet:
             defines += ("NEMO_PROBE_PACKET",)
-            if packet == 2:
+            if packet >= 2:
                 defines += ("NEMO_PROBE_META",)
+            if packet == 3 and name == "math.cpp":
+                defines += ("NEMO_TWIN_SCORE",)
         if fold and name == "math.cpp":
             assert not (mode or retained or pack_blend)
             defines += ("NEMO_FOLD_MASK",)
@@ -173,8 +175,17 @@ def verify(output, expected, mode, rounds, reference):
     return reference, error
 
 
-def run(mesh, retained_pairs=False, pack_blend=False, fold_mask=False, short_packet=False, short_pack_blend=False):
-    assert sum((retained_pairs, pack_blend, fold_mask, short_packet, short_pack_blend)) <= 1
+def run(
+    mesh,
+    retained_pairs=False,
+    pack_blend=False,
+    fold_mask=False,
+    short_packet=False,
+    short_pack_blend=False,
+    twin_score=False,
+    twin_pack=False,
+):
+    assert sum((retained_pairs, pack_blend, fold_mask, short_packet, short_pack_blend, twin_score, twin_pack)) <= 1
     host, expected = data()
     x = ttnn.from_torch(
         host, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, device=mesh
@@ -207,6 +218,22 @@ def run(mesh, retained_pairs=False, pack_blend=False, fold_mask=False, short_pac
                 ]
             )
             layout.update({3: 2, 4: 2})
+        cases.append(cases[0])
+    if twin_score or twin_pack:
+        cases = [
+            cases[0],
+            (0, "two-face + combined metadata", False, False, False),
+            (0, "two-face + twin score", False, False, False),
+        ]
+        layout = {1: 2, 2: 3}
+        if twin_pack:
+            cases.extend(
+                [
+                    (0, "two-face + twin PACK", False, True, False),
+                    (0, "two-face + twin PACK with transitions", False, True, True),
+                ]
+            )
+            layout.update({3: 3, 4: 3})
         cases.append(cases[0])
     for index, (mode, name, retained, packed, switch) in enumerate(cases):
         times = []
@@ -250,11 +277,22 @@ if __name__ == "__main__":
     probe.add_argument("--fold-mask", action="store_true")
     probe.add_argument("--short-packet", action="store_true")
     probe.add_argument("--short-pack-blend", action="store_true")
+    probe.add_argument("--twin-score", action="store_true")
+    probe.add_argument("--twin-pack", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     device = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
-        run(device, args.retained_pairs, args.pack_blend, args.fold_mask, args.short_packet, args.short_pack_blend)
+        run(
+            device,
+            args.retained_pairs,
+            args.pack_blend,
+            args.fold_mask,
+            args.short_packet,
+            args.short_pack_blend,
+            args.twin_score,
+            args.twin_pack,
+        )
     finally:
         ttnn.close_mesh_device(device)

@@ -1,4 +1,4 @@
-Current item: Verify conversation teacher logits, then schedule T4096 input and output overlap | Started 2026-12-19T04:08:10Z | Next: Run cold versus restored checks on staggered replies | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Masked DSA twin score blend and resident proof | Started 2026-12-19T04:12:12Z | Next: Check prefix replay and staggered sessions | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3109,3 +3109,24 @@ randomized four-rank schedules with 20.8M events, host
 W1 address checks, sanitizer and synthetic Blackhole
 compilation passed. 305 + 7 CPU tests clean. Require
 isolated checks and uninterrupted paired replays.
+
+**Partial batches, 04:09 UTC.** Estimated .025 h, actual .045 h.
+In 1797648519, excluding the first four intervals per steady run,
+B16 means at 9 through 16 active rows were 17.836, 18.174, 18.458,
+18.806, 19.275, 19.542, 19.802 and 20.156 ms. Inactive expert work
+is already skipped. Only 9,151 intervals had 9–12 rows (2,073,
+2,035, 3,928, 1,115), vs 174,127 at 16. Even assigning the entire
+1.858 ms jump from full B8 to B9 to a removable cost in each such
+interval gives 17.0 s (0.41% of GPQA wall). Linear interpolation
+between 15.978 ms at B8 and full B16 suggests ~0.74 ms at 12.
+These are estimates confounded by context. No gain at either spec
+batch. Recheck for SWE concurrency before building a 12-row path.
+
+**DSA twin blend.** 44 fewer SFPU instructions per pair of
+vector halves per masked page (272 to 228, vs 244 fold) with
+no immediate swap hazards in the emitted trace. At ~2,509
+pages/window, 44 cycles on the critical path could save
+1.34 s in the million-token prompt, before other bottlenecks.
+All 24 symbolic score and mask vectors checked including replay.
+Estimate .02 h integration, actual .01 h plus agent design and
+queued resident trial. Keep PACK separate pending its control.
