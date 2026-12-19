@@ -148,6 +148,20 @@ def replica_schedules():
     }
 
 
+def peer_schedules():
+    base = prefix_schedules()["prefix32"]
+    mixed = replica_schedules()["front_mix"]
+    return {
+        "prefix32": base,
+        "prefix_peer": dict(base, peer_reads=(3, 3, 2)),
+        "prefix_guard": dict(base, peer_reads=(4, 4, 2), peer_guard=True),
+        "front_mix": mixed,
+        "front_peer": dict(mixed, peer_reads=(3, 3, 2)),
+        "front_guard": dict(mixed, peer_reads=(4, 4, 2), peer_guard=True),
+        "prefix_repeat": base.copy(),
+    }
+
+
 def odd_schedules():
     base = prefix_schedules()["prefix32"]
     return {
@@ -207,5 +221,6 @@ def available():
         **drain_schedules(),
         **odd_schedules(),
         **replica_schedules(),
+        **peer_schedules(),
         **split_expansion_schedules(),
     }

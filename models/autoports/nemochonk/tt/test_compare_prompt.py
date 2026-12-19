@@ -161,6 +161,20 @@ class ComparePrompt(unittest.TestCase):
             )
             self.assertEqual(cases[name], available()[name])
 
+    def test_peer_reads(self):
+        from .read_channels import available, peer_schedules
+
+        cases = peer_schedules()
+        self.assertEqual(cases["prefix32"], cases["prefix_repeat"])
+        self.assertEqual(len(cases), 7)
+        for key, value in cases.items():
+            self.assertEqual(available()[key], value)
+            ref = cases["front_mix" if key.startswith("front") else "prefix32"]
+            if key.endswith("_guard"):
+                self.assertEqual(value, dict(ref, peer_reads=(4, 4, 2), peer_guard=True))
+            if key.endswith("_peer"):
+                self.assertEqual(value, dict(ref, peer_reads=(3, 3, 2)))
+
     def test_replicas(self):
         from .read_channels import available, replica_schedules
 
