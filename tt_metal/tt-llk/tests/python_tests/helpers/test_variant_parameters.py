@@ -12,7 +12,7 @@ from enum import IntEnum
 from typing import ClassVar
 
 from .chip_architecture import ChipArchitecture, get_chip_architecture, quasar_variant
-from .format_config import DataFormat
+from .format_config import DataFormat, is_dest_acc_needed
 from .golden_generators import TILE_DIMENSIONS
 from .llk_params import (
     FPU_BINARY_OPERATIONS,
@@ -24,6 +24,7 @@ from .llk_params import (
     BroadcastType,
     CustomMmDestLayout,
     DataCopyType,
+    DestAccumulation,
     DestSync,
     DstRoundingMode,
     EltwiseBinaryReuseDestType,
@@ -112,6 +113,51 @@ class THROTTLE_LEVEL(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr int THROTTLE_LEVEL = {self.throttle_level};"
+
+
+@dataclass
+class MATMUL_ROW_END_FOLD(TemplateParameter):
+    """Blackhole math: the default row form of a block that walks down the held operand (rt_dim > ct_dim) ends each row on a MVMUL that frees both sources and clears the counters, no SETRWC per row."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_ROW_END_FOLD"
+
+    @staticmethod
+    def for_block(ct_dim: int, rt_dim: int) -> list:
+        """[MATMUL_ROW_END_FOLD()] for blocks with rt_dim > ct_dim (the harness shapes never run SFPU ops between init and call), else []."""
+        if get_chip_architecture() != ChipArchitecture.BLACKHOLE:
+            return []
+        return [MATMUL_ROW_END_FOLD()] if rt_dim > ct_dim else []
+
+
+@dataclass
+class MATMUL_IN1_ALT(TemplateParameter):
+    """Blackhole matmul with in1 32x16 tiles whose body alternates the DEST row groups (in1_order 1)."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_IN1_ALT"
+
+    @staticmethod
+    def for_tiles(
+        formats,
+        dest_acc,
+        math_fidelity,
+        in0_r_dim: int,
+        in0_c_dim: int,
+        in1_r_dim: int,
+        in1_c_dim: int,
+    ) -> list:
+        """[MATMUL_IN1_ALT()] for in1 32x16 with in0 other than 16x32, except LoFi with 32-bit DEST, else []."""
+        if get_chip_architecture() != ChipArchitecture.BLACKHOLE:
+            return []
+        if not (in1_r_dim > 16 and in1_c_dim <= 16):
+            return []
+        if in0_r_dim <= 16 and in0_c_dim > 16:
+            return []
+        fp32_dest = dest_acc == DestAccumulation.Yes or is_dest_acc_needed(formats)
+        if math_fidelity == MathFidelity.LoFi and fp32_dest:
+            return []
+        return [MATMUL_IN1_ALT()]
 
 
 @dataclass

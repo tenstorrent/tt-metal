@@ -86,6 +86,9 @@ kt_dims = [
     4,
 ]
 PERF_KT_DIMS = [1, 4]
+# The K values of the portable Blackhole math-matmul rows (perf_matmul.py: PERF_KT_DIMS on Blackhole); kt 2 is the most common K of the
+# production matmul blocks there.
+BH_PARITY_KT_DIMS = [1, 2, 4]
 
 
 class IndependentMatmulStimuliConfig(StimuliConfig):
@@ -644,7 +647,7 @@ def _bh_parity_short_matmul_cases():
                     for rt_dim, ct_dim in _dest_fill_rt_ct_pairs(
                         max_dest_tiles(dest_acc, dest_sync)
                     ):
-                        for kt_dim in PERF_KT_DIMS:
+                        for kt_dim in BH_PARITY_KT_DIMS:
                             for transpose in (Transpose.No, Transpose.Yes):
                                 cases.append(
                                     _case(
