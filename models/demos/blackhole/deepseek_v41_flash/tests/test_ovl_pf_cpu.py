@@ -224,3 +224,12 @@ def test_off_leaves_front_untouched(fake):
     ovl_pf._POSTED.clear()
     out, extra = ovl_pf.host(md, progs)
     assert out is progs and extra == []
+
+
+def test_warm_first_call_per_layer_and_rows():
+    ovl_pf._SEEN.clear()
+    assert not ovl_pf.warm((1, 8))
+    assert ovl_pf.warm((1, 8))
+    assert not ovl_pf.warm((1, 12))  # a new row count compiles new programs: first call stock again
+    assert not ovl_pf.warm((2, 8))
+    assert ovl_pf.warm((2, 8))

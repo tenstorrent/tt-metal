@@ -347,7 +347,7 @@ class DSV41Layer:
         if _ft_on:
             self.attention._ft_defer = True
         _ovl = None
-        if _ft_on and fuse_pre and _OVL.enabled():
+        if _ft_on and fuse_pre and _OVL.enabled() and _OVL.warm((id(self), T)):
             # DSV41_OVL_PFHOST: the attention-side call_post's prefetch jobs go to the attention front's idle cores (tt/ovl_pf.py);
             # the FFN front's L1 outputs first, above the buffers the front allocates (as for the call_post below)
             _ovl = [_kft_front_job(self.mhc_ffn, xp), self._kft_router_job(T, forced_routing)]

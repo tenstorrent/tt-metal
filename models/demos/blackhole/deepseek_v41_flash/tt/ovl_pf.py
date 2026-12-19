@@ -48,6 +48,20 @@ def used_cores(prog):
     return used
 
 
+_SEEN = set()
+
+
+def warm(key):
+    """False on the first call of ``key`` (a layer at a row count), True after. The first forward of a layer allocates its programs'
+    persistent L1 (fused-tail landing / receive buffers, QKS state, ...) where it would without this switch: buffers this module
+    allocates earlier than the call_post would push those below them, and with them the moe_compute output shard (CB clash).
+    """
+    if key in _SEEN:
+        return True
+    _SEEN.add(key)
+    return False
+
+
 def post(md, jobs):
     """the layer: these call_post jobs (None entries kept for position) may be hosted by the next host program"""
     drop(md)
