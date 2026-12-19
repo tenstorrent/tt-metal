@@ -107,6 +107,11 @@ std::vector<Core> default_cores(uint32_t L, uint32_t y = 9, uint32_t x0 = 0);
 // GCL9 (DESIGN.md 2.89): the gather ring slot's payload offset (xag_common.h POFF): 1D 64 (1- / 2-tile) / 128 (4-tile);
 // under a 2D fabric (hdr2d > 0: the fabric's header bytes) the header and the slot words, 64 B aligned (XAG_POFF)
 uint32_t gather_poff(uint32_t tpp, uint32_t hdr2d);
+// GCL11 (DESIGN.md 2.90): the multicast line gather's pace (xag_wr.cpp XAG_PACE): the lag, in packets, by which a worker
+// may lead its farthest upstream source on its own die; 0 = unpaced. Default: paced under a 2D fabric (GAG_PACE packets),
+// unpaced under 1D; debug hook CCL_PACE=0 / <lag> (A / B: off, or on at that lag under either fabric)
+inline constexpr uint32_t GAG_PACE = 32;
+uint32_t gather_pace(bool mc_line, bool f2d, uint32_t ch);
 
 // ------------------------------------------------------------------------------------------------ plans (constructors)
 struct AgPlan {  // FusedAG.__init__

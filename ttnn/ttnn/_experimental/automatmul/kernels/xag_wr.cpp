@@ -303,6 +303,24 @@ void kernel_main() {
             if (j == SEQ_PHB) {
                 DeviceTimestampedData("XG_PHB", j);
             }
+#if defined(XAG_MC) && defined(XAG_PACE)
+            // GCL11 (DESIGN.md 2.90): the paced line multicast. This worker's own packet j leaves only once the
+            // farthest upstream source of its direction (MC_SRC[NSR - 1], counted on this core) has landed j - PACE
+            // packets here, so every slice crosses the busiest link at about its fair share. Unpaced, a router serves
+            // its worker channel first in each pass (router_sender.hpp), which starves the far slices until the near
+            // workers finish; every die's first K block needs every slice, so the matmul waited for the far slices'
+            // first half until the gather's end
+            if constexpr (NSR > 0) {
+                const uint32_t need = j > PACE ? j - PACE : 0u;
+                const uint32_t cap = mc_total(NSR - 1);
+                const uint32_t lim = need < cap ? need : cap;
+                while (*src_cnt(NSR - 1) < lim) {
+                    if constexpr (GATES) {
+                        poll_gates();
+                    }
+                }
+            }
+#endif
             while (*filled <= j) {
                 if constexpr (GATES) {
                     poll_gates();
