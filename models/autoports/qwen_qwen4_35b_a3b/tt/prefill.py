@@ -223,7 +223,7 @@ class Qwen4Prefill:
         self.ar_sems = self.make_ar_sems() if os.environ.get("QWEN4_PF_ARSEM", "1") == "1" else None
         self._ar_i = 0
         # route program reads the router's uint16 top-k tiles (no typecast / to_layout); QWEN4_PF_ROUTE_TILE
-        self.route_tile = os.environ.get("QWEN4_PF_ROUTE_TILE", "0") == "1"
+        self.route_tile = os.environ.get("QWEN4_PF_ROUTE_TILE", "1") == "1"  # default on: identical (pf_job89)
         # the sparse mask at long contexts is built in row slices (_mask_from_keys); slice i is written at page
         # offset i * pages-per-slice, read from these (allocated once here: nothing a request creates outlives it)
         self._slice_off = [self.dc.offset_tensor(i) for i in range(MASK_MAX_SLICES)]
