@@ -1,4 +1,4 @@
-Status: current item: attention-stage b16 tail (attention agent window: reader balance, reducer end) | started: 2026-12-19T00:05Z | next item: final measurement run on one frozen commit (decode sweep, prefill 128-262144, long accuracy, served bench + API tests, GPQA-10) at 01:30Z | decode DRAM util at batch 1, context 32768: 0.909 (91% of the DRAM floor; 29.03 ms/step) | long evals: GPQA-198 and tau2 done
+Status: current item: attention stage b1 full-layer rate at long context + b16 sliding tail (attention agent device window) | started: 2026-12-19T01:43Z | next item: GPQA-198 second run on the final commit (03:45Z) | decode DRAM util at batch 1, context 32768: 0.909 (91% of the DRAM floor; 29.06 ms/step, final commit dcf77205c21) | final tables for outcomes 1-4 and GPQA-10 done on dcf77205c21
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
@@ -363,12 +363,14 @@ to repair it was denied by the permission system and was not retried. The SDPA u
 alone and `_ttnncpp.so` relinked from the existing objects (original kept in the session scratchpad).
 
 ## Hours and API-equivalent cost (bringup/run_cost.py; running total, updated at checkpoints)
-At 19:45Z on 12-18: **$282 over 17.6 h** (3874 model calls; output 3.8M tokens, cache read 800M, input + cache
-write 9.1M). opus $277, sonnet $6. By agent: attention-stage subagent 98.8, main 68.7, prefill (ttnn ops) 42.1,
+At 01:45Z on 12-19: **$311 over 23.6 h** (4262 model calls; output 4.1M tokens, cache read 884M, input + cache
+write 10.3M). opus $305, sonnet $6. By agent: attention-stage subagent 110.9, main 84.7, prefill (ttnn ops) 42.1,
 prefill tracing 25.0, vLLM stand-in 15.1, SDPA chains 14.2, KL-spike debugging 12.9, eval harness 3.1, fp32
-reference 2.5. By status-line item: setup 25.6 (0.6 h), fused decode layer v1 58.6 (2.1 h), decode core 8.6 (0.3 h),
-48-layer decode vs goldens 4.7 (0.2 h), accuracy spikes + b1 37.9 (1.8 h), bf16 KV + served path 58.1 (3.3 h),
-bf16 layers 33.1 (1.7 h), precision choice + GPQA-198 52.1 (5.5 h wall, 2.9 active), tau2 3.4 (2.1 h so far).
+reference 3.0. By status-line item ($, wall h, active h): setup 25.6 / 0.6 / 0.6; fused decode layer v1 58.6 / 2.1 /
+2.0; decode core 8.6 / 0.3 / 0.3; 48-layer decode vs goldens 4.7 / 0.2 / 0.2; accuracy spikes + b1 37.9 / 1.8 / 1.4;
+bf16 KV + served path 58.1 / 3.3 / 3.0; bf16 layers 33.1 / 1.7 / 1.6; precision choice + GPQA-198 52.1 / 5.5 / 2.9;
+long eval tau2 5.8 / 4.4 / 0.5; served prefill cache misses + tau2 vs fp32 13.8 / 2.1 / 1.1; attention b16 tail +
+final measurement run 12.5 / 1.6 / 0.9.
 
 ## Versions
 Claude Code 2.1.352, model claude-opus-5-5 (subagents: opus; one sonnet helper). tt-metal bringup-base 59554af9 +
