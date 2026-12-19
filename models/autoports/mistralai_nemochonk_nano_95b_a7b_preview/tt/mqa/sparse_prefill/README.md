@@ -109,6 +109,24 @@ the pass count (stable_rows). Measured:
   48-64K keys. R <= 1024 up to Lb 32K, 672 at 48K, 512 at 64K, 256 at 128K. 64M (0 % at Lb <= 64K) to be revisited
   with the measured peaks (job after rc_served).
 
+Row cap: peak and time per MQA layer (8192-row chunk; stkc_t1 part 1, b75d1eff866; stcap_t2 for 59392+6144). Peak =
+DRAM transient per chip over the call's end state (memwatch post-op hook, max at topk_large_indices; scratch inside an
+op is not seen). y chip sum, owned-row partials and caches bit-identical to uncapped in every capped row.
+
+| case | Lb | cap | R per chip | passes | peak MiB per chip | ms per layer | vs uncapped |
+|---|---|---|---|---|---|---|---|
+| 57344+8192 | 65536 | none = 64M | 1024 | 2 | 507 | 109.7 | - |
+| 57344+8192 | 65536 | 32M (default) | 512 | 4 | 294 | 127.2 | +16 % |
+| 59392+6144 | 65536 | none | 768 | 2 | - | 79.4 | - |
+| 59392+6144 | 65536 | 32M (default) | 512 | 3 | - | 96.6 | +22 % |
+| 122880+8192 | 131072 | none | 1024 | 2 | 971 | 207.2 | - |
+| 122880+8192 | 131072 | 64M | 512 | 4 | 566 | 242.1 | +17 % |
+| 122880+8192 | 131072 | 32M (default) | 256 | 8 | 363 | 242.6 | +17 % |
+
+32M stays the default (lead): serving headroom 1.06 GiB after traces; 64M buys -14 % at 64K for +213 MiB, nothing at
+128K. At Lb <= 32K nothing changes (R 1024).
+
+
 ## Accuracy found on the way (vs the fp32 golden)
 - Dense prefill y gain 0.978-0.989 on every case (p0b_card3), both paths. mqa_fid (card, fresh 1100): PROJ / SDPA
   fidelity hifi2/hifi2 gain 0.98465 PCC 0.999929; hifi2/hifi4 0.99329; hifi4/hifi2 0.99136; hifi4/hifi4 1.00034
