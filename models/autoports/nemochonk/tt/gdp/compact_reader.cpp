@@ -312,7 +312,13 @@ void kernel_main() {
         if (!u)
 #endif
         {
+#ifdef NEMO_HEAD_NOTIFY
+            static_assert(get_compile_time_arg_val(0) == 1);
+            const auto producers = (head * 784 + 783) / 160 - head * 784 / 160 + 1;
+            noc_semaphore_wait(ready, producers);
+#else
             noc_semaphore_wait(ready, 1);
+#endif
             noc_semaphore_set(ready, 0);
         }
         stamps.mark(2 + u * 3);

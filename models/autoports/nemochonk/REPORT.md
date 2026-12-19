@@ -1,4 +1,4 @@
-Current item: Pin and audit the extended GPQA cohort on the conversation server | Started 2026-12-19T03:36:59Z | Next: Recompute all token lengths and check profile equivalence | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Check W1 write ordering and head consumer counts on all 32 workers | Started 2026-12-19T03:44:05Z | Next: Time full projection vs partial head release, then prepare zero-cutoff selection | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2724,3 +2724,28 @@ corruptions to the recorded configuration. For the final
 extended runs use serving.release gpqa10 or gpqa198 with
 --profile conversation. Run all questions once at each cap
 on release settings and keep these runs distinct.
+
+#### Recurrent head release, Dec 19 03:42 UTC
+
+1797647431 B1 32K shows mean GDP events at 8.51, 38.04,
+49.73, 55.09 and 55.15 µs with 4.336 µs to residual
+and 1.584 to the next program. 61.01 vs 42.74 µs across
+32 GDP layers leaves 0.585 ms. The 11.69 µs W1 completion
+through recurrence includes a central join across all 32 workers
+and six serialized head starts. Each head needs just five
+or six writers. Signal those reads from their producers after
+the BF16 writes drain, leaving the layer-wide join for timing
+and the second projection. Only 35 increments vs six at the
+leader, now spread over 30 senders. At most 374 µs per step
+can be hidden here, expect 1–2 µs/layer (32–64 µs per step)
+from earlier starts, less if the tail waits for one slow
+writer or the extra atomics delay W2. Estimate 0.15–0.35 h.
+
+03:44 UTC. Preparation took 0.09 h including the marker
+inspection. Compare whole-stripe signals and splitting the
+five crossing stripes after a head's last rotated tile.
+C++ simulation under ASan and UBSan checked both writer
+variants across 32 stripes. Every increment observed all
+its head's inputs behind a completed write barrier, exactly
+5, 6, 6, 6, 6, 6 increments. All 303 + 7 CPU tests pass.
+Device gain pending.

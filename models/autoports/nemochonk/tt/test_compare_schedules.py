@@ -50,6 +50,7 @@ class Compare(unittest.TestCase):
             ("sparse_ahead", 1, 32768),
             ("projection_ahead", 1, 32768),
             ("paired_leads", 1, 32768),
+            ("direct_notify", 1, 32768),
             ("direct_ahead", 1, 32768),
             ("paired_direct", 1, 32768),
             ("sparse_unmarked", 1, 32768),
@@ -91,7 +92,8 @@ class Compare(unittest.TestCase):
                 for _ in range(28)
             ]
             mixers = [
-                SimpleNamespace(single_state_vc=-1, single_w1_vc=0, single_row=False, readout_mode=0) for _ in range(32)
+                SimpleNamespace(single_notify=0, single_state_vc=-1, single_w1_vc=0, single_row=False, readout_mode=0)
+                for _ in range(32)
             ]
             model = SimpleNamespace(
                 pattern="*" * 8 + "M" * 32 + "E" * 28,

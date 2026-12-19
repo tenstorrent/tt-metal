@@ -43,11 +43,13 @@ void kernel_main() {
     // All packed head projections have arrived. Release the mixer workers.
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), workers);
     clock.mark(2);
+#ifndef NEMO_HEAD_NOTIFY
     for (uint32_t i = 0; i < MIXER; ++i) {
         const auto xy = get_arg_val<uint32_t>(3 + workers + i);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(3)), 1);
     }
     noc_async_atomic_barrier();
+#endif
     auto done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4));
     noc_semaphore_wait(done, MIXER_DONE);
     clock.mark(3);

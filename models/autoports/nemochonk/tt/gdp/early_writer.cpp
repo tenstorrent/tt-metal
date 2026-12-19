@@ -55,13 +55,30 @@ void kernel_main() {
             noc_async_write_one_packet(get_read_ptr(output), dst + first * 64, 64);
             noc_async_write_barrier();
             noc_semaphore_inc(get_noc_addr(peer >> 16, peer & 65535, get_semaphore(5)), 1);
-            cb_wait_front(output, cols);
-            uint32_t after = cols - 1 - first;
-            if (after) {
-                noc_async_write_one_packet(get_read_ptr(output) + 64, dst + (first + 1) * 64, after * 64);
-            }
-            if (first) {
-                noc_async_write_one_packet(get_read_ptr(output) + (1 + after) * 64, dst, first * 64);
+#if NEMO_HEAD_NOTIFY == 2
+            const auto partial = get_arg_val<uint32_t>(11);
+            if (partial) {
+                const auto count = get_arg_val<uint32_t>(12);
+                for (uint32_t i = 1; i < cols; ++i) {
+                    cb_wait_front(output, i + 1);
+                    const auto tile = (first + i) % up;
+                    noc_async_write_one_packet(get_read_ptr(output) + 64 * i, dst + 64 * tile, 64);
+                    if (i + 1 == count) {
+                        noc_async_write_barrier();
+                        noc_semaphore_inc(get_noc_addr(partial >> 16, partial & 65535, get_semaphore(3)), 1);
+                    }
+                }
+            } else
+#endif
+            {
+                cb_wait_front(output, cols);
+                uint32_t after = cols - 1 - first;
+                if (after) {
+                    noc_async_write_one_packet(get_read_ptr(output) + 64, dst + (first + 1) * 64, after * 64);
+                }
+                if (first) {
+                    noc_async_write_one_packet(get_read_ptr(output) + (1 + after) * 64, dst, first * 64);
+                }
             }
 #endif
         } else {
@@ -69,6 +86,16 @@ void kernel_main() {
             noc_async_write_one_packet(get_read_ptr(output), dst, cols * 64);
         }
         noc_async_write_barrier();
+#ifdef NEMO_HEAD_NOTIFY
+        if (!pass) {
+            for (uint32_t i = 13; i < 15; ++i) {
+                const auto head = get_arg_val<uint32_t>(i);
+                if (head) {
+                    noc_semaphore_inc(get_noc_addr(head >> 16, head & 65535, get_semaphore(3)), 1);
+                }
+            }
+        }
+#endif
 #ifdef NEMO_BANK_TIMER
         if (!pass) {
             const uint32_t stamp = *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L);

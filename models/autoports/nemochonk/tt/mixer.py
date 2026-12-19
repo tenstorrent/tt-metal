@@ -50,6 +50,7 @@ class GDP:
     single_state_vc = -1  # Inherit the channel on each of the six recurrent readers.
     single_w1_vc = 0  # Keep the placement's channels on the projection readers.
     single_row = False
+    single_notify = 0
     defer_w2 = True
     readout_mode = 0
     batch_rebalance = True
@@ -333,6 +334,13 @@ class Mixer(stream._BankStreamOp):
         )
         # Restrict the placement and channel experiments to single-user GDP.
         # Use physical reader ordinals before assigning the protected columns.
+        notify = 0 if indexer else self.stage.single_notify
+        if notify:
+            from .gdp.notify import notifications
+
+            assert notify in (1, 2) and early is not None and self.cols == 5 and len(early) == 6
+            assert not (self.head_waves or split or rebalance)
+            direct_flag = ("NEMO_HEAD_NOTIFY", str(notify))
         row_layout = early is not None and self.stage.single_row
         if row_layout or (early is not None and self.stage.single_w1_vc):
             from .dsa.projection import channel
@@ -376,6 +384,10 @@ class Mixer(stream._BankStreamOp):
                 gate = [(column + 3) % self.cols, 0] if aux else [column, peer]
                 timer = self.wide.substep + 64 * (1 + bank * layout.readers + r) if bank_profile else 0
                 gate.extend([input_columns(bank, r, split, rebalance), int(not aux), timer])
+                if notify:
+                    signals_at = notifications(idx, column, self.stage.ready, notify == 2)
+                    assert not signals_at[0] or peer
+                    gate.extend(signals_at)
                 if rebalance:
                     # Real output coordinates of this worker's five logical columns.
                     gate.extend(c if c < 147 else SPARE_COLUMNS[c - 147] for c in range(idx * 5, idx * 5 + 5))
@@ -449,6 +461,9 @@ class Mixer(stream._BankStreamOp):
                 ),
             )
             extra, kernels = self.wide.program(b, site, targets, res, x, out, update, self.stage.ready, self.stage.done)
+            if notify:
+                for desc in (writer, fragment[0], kernels[0]):
+                    desc.defines = [*desc.defines, direct_flag]
             participants = peers
             if getattr(ahead, "precomputed", False):
                 assert not indexer and early is not None
