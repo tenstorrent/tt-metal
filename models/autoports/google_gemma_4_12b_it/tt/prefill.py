@@ -60,8 +60,9 @@ DOWN_BW = int(os.environ.get("GEMMA4_PREFILL_DOWN_BW", "8"))
 # instead of minimal_matmul + all_reduce. tests/probe_mmrs.py, ms (o M=512/1024/2048/3072/4096): 0.201 -> 0.176,
 # 0.365 -> 0.261, 0.703 -> 0.488, 0.971 -> 0.646, 1.274 -> 0.841; down M=512: 0.363 -> 0.369, 1024: 0.631 -> 0.522,
 # 2048: 1.270 -> 0.853, 3072: 1.687 -> 1.296, 4096: 1.877 -> 1.897 (kept for 4096 too: one summation order for every
-# chunk of 1024+ rows). Off in the batch-invariant mode (a row's result would depend on its chunk's size).
-PREFILL_RS = os.environ.get("GEMMA4_PREFILL_RS", "0" if _INV else "1") == "1"
+# chunk of 1024+ rows). In the model it gained ~1% at 4096 (0.487 -> 0.482 s) and moved the prefill logits vs fp32
+# both ways (gpqa KL mean 0.0076 -> 0.0120, p95 0.0245 -> 0.0238; code top-1 0.9894 -> 0.9871): off by default.
+PREFILL_RS = os.environ.get("GEMMA4_PREFILL_RS", "0") == "1" and not _INV
 RS_O_MIN = int(os.environ.get("GEMMA4_PREFILL_RS_O_MIN", "512"))
 RS_D_MIN = int(os.environ.get("GEMMA4_PREFILL_RS_D_MIN", "1024"))
 
