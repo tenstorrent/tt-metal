@@ -361,9 +361,10 @@ def _ring_perf_case(shape: tuple[int, int], sp_axis: int, case_id: str, referenc
     )
 
 
+# Median per-call times from Blackhole E2E #3175 and #3176 on each ring.
 _PERF_CASES = [
-    _ring_perf_case((8, 1), 0, "loudbox-SP8xTP1-ring", 58.7),
-    _ring_perf_case((4, 1), 0, "quietbox-SP4xTP1-ring", 58.8),
+    _ring_perf_case((8, 1), 0, "loudbox-SP8xTP1-ring", 55.2),
+    _ring_perf_case((4, 1), 0, "quietbox-SP4xTP1-ring", 55.1),
 ]
 
 
