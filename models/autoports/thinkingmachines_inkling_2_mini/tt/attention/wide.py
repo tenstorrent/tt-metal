@@ -180,6 +180,10 @@ def launch(
         for word in ("word4", "word8", "lane4"):
             if word in float_options:
                 flags.append(("INK_" + word.upper(), "1"))
+        if "edge4" in float_options:
+            flags.append(("INK_EDGE4_PV", "1"))
+        if "edge" in float_options:
+            flags.append(("INK_EDGE_PV", "1"))
         if "three" in float_options:
             flags.append(("INK_THREE_PV", "1"))
         if "stride" in float_options:
@@ -320,6 +324,19 @@ def launch(
         cbs.append(buffer(cores, 24, f32, 131))
     if dynamic:
         cbs.append(buffer(cores, 25, ttnn.uint32, 1))
+    if "edge" in float_options:
+        # Cross-page attention copies the entire learned bias into
+        # ordered storage before the first softmax. Query and relative
+        # planes use CB58. CB27 retires in full before the next task.
+        assert buffers[7] == (f32, 32)
+        cbs[7] = ttnn.CBDescriptor(
+            total_size=32 * 4096,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=7, data_format=f32, page_size=4096),
+                ttnn.CBFormatDescriptor(buffer_index=27, data_format=b16, page_size=2048),
+            ],
+        )
     if "ahead" in float_options:
         # Cache construction finishes before attention reads the first
         # query. Reuse the 72 KiB projection input for query planes.

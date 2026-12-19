@@ -96,7 +96,18 @@ inline void ink_row_peak() {
                     dst_reg[delta + 160] = as<vFloat>(pair << 16);
                     dst_reg[delta] = as<vFloat>(pair & 0xffff0000u);
                 } else {
+#ifdef INK_EDGE4_PV
+                    // Keep the packed tail strictly below half a BF16
+                    // ulp, so the high probability also packs directly.
+                    // 0x4000..0x4400 can occur only when the high term
+                    // is large enough that 1..0x0401 are unused.
+                    vUInt mag = pair & 0x7fffu;
+                    vUInt code = (mag & 0x3fffu) + (mag >> 14);
+                    vUInt sign = (pair >> 1) & 0x4000u;
+                    dst_reg[delta] = as<vFloat>((pair & 0xffff0000u) | sign | code);
+#else
                     dst_reg[delta] = as<vFloat>(pair);
+#endif
                 }
 #else
                 dst_reg[delta] = ink_probability_word(p);

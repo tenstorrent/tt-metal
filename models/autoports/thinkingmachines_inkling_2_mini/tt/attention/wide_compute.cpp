@@ -21,7 +21,31 @@ constexpr unsigned first_split_word = 3072;
 #else
 constexpr unsigned first_split_word = 0;
 #endif
-#if defined(INK_WORD4) || defined(INK_WORD8)
+#ifdef INK_EDGE4_PV
+#ifndef INK_EDGE_PV
+#error "Four directly masked operands require hardware edge masking"
+#endif
+// Recover the signed correction from the final FP32 tile only. For
+// a scaled high >= 2048, the smallest nonzero error comes from one
+// FP32 step of at least 2^-13 (binary16 0x0800). This leaves room to
+// encode the largest corrections without changing the packed high.
+__attribute__((noinline)) inline void split_probability_words(
+    const uint32_t* __restrict__ words, uint16_t* __restrict__ out) {
+#pragma GCC unroll 1
+    for (unsigned j = first_split_word; j < 4096; j += 32) {
+        auto both = __riscv_vle32_v_u32m8(words + j, 32);
+        auto large = __riscv_vmsgeu_vx_u32m8_b4(both, 0x68000000u, 32);
+        auto low = __riscv_vnsrl_wx_u16m4(both, 0, 32);
+        auto mag = __riscv_vand_vx_u16m4(low, 0x3fff, 32);
+        auto range = __riscv_vmsltu_vx_u16m4_b4(__riscv_vsub_vx_u16m4(mag, 1, 32), 0x401, 32);
+        auto recover = __riscv_vmand_mm_b4(large, range, 32);
+        auto tail = __riscv_vmerge_vxm_u16m4(__riscv_vmv_v_x_u16m4(0, 32), 0x3fff, recover, 32);
+        auto abs_low = __riscv_vadd_vv_u16m4(mag, tail, 32);
+        auto sign = __riscv_vsll_vx_u16m4(__riscv_vand_vx_u16m4(low, 0x4000, 32), 1, 32);
+        __riscv_vse16_v_u16m4(out + j + 4096, __riscv_vor_vv_u16m4(abs_low, sign, 32), 32);
+    }
+}
+#elif defined(INK_WORD4) || defined(INK_WORD8)
 // Each input contains the scaled high and low FP16 probability words.
 // Launch independent loads first to overlap memory and integer narrowing.
 __attribute__((noinline)) inline void split_probability_words(

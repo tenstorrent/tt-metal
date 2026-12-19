@@ -322,6 +322,19 @@ inline void high_product(unsigned activation, unsigned weights, unsigned base) {
         return;
     }
 #endif
+#ifdef INK_EDGE_PV
+    if constexpr (A == 8 && !Transpose) {
+#ifdef INK_EDGE4_PV
+        constexpr unsigned direct_tiles = 4;
+#else
+        constexpr unsigned direct_tiles = 3;
+#endif
+        if (activation < direct_tiles) {
+            matmul_block_k<plane_mop>(27, B, activation * 8, weights, 0, Transpose, Columns, 1, 8, 8, 0);
+            return;
+        }
+    }
+#endif
     DataflowBuffer planes(59);
     [[maybe_unused]] auto source = PlaneInput<A, B, Transpose>::address(base, activation);
     planes.reserve_back(8);

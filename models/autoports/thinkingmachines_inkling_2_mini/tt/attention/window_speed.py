@@ -142,7 +142,22 @@ def main():
     parser.add_argument(
         "--stages",
         nargs="+",
-        choices=("row", "defer", "staged", "native", "scaled", "coeff", "keep", "ahead_pv", "word4", "word8", "lane4"),
+        choices=(
+            "row",
+            "defer",
+            "staged",
+            "native",
+            "scaled",
+            "coeff",
+            "keep",
+            "ahead_pv",
+            "word4",
+            "word8",
+            "lane4",
+            "three",
+            "edge",
+            "edge4",
+        ),
     )
     parser.add_argument("--controls", action="store_true")
     parser.add_argument("--sweep", action="store_true")
@@ -155,7 +170,11 @@ def main():
     directory = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/prefill_34816"
     gold = torch.load(directory / "layer_05.pt", weights_only=True, mmap=True, map_location="cpu")
     options = dict(ninth_bit=not args.eight, offset_kv=not args.signed, float_options=TILED + tuple(args.stages or ()))
-    if args.sparse and (not args.stages or not {"ahead_pv", "defer"}.issubset(args.stages) or "staged" in args.stages):
+    if args.sparse and (
+        not args.stages
+        or not {"ahead_pv", "defer"}.issubset(args.stages)
+        or {"staged", "edge", "three", "edge4"}.intersection(args.stages)
+    ):
         parser.error("--sparse starts from separate conversion, ahead_pv and defer")
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(

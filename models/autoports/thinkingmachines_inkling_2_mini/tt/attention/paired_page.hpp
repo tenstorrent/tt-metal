@@ -7,6 +7,38 @@
 #if (defined(INK_SPLIT_PV) || defined(INK_DEFER_STATS)) && (!defined(INK_CROSS_PAGES) || !defined(INK_FLOAT_CASTS))
 #error "Pipelined probability terms require all pages to use the tiled path"
 #endif
+#if defined(INK_EDGE_PV)
+#if !defined(INK_THREE_PV) || !defined(INK_CROSS_PAGES) || !defined(INK_BIAS_TILES)
+#error "Direct sparse PV uses retired projection tiles and resident high terms"
+#endif
+#ifdef TRISC_PACK
+namespace ckernel {
+// Default tilized packing selects mask zero for every row of every
+// face. Wait for the last pack using the previous mask before changing
+// the configuration, as in _llk_pack_reduce_mask_clear_.
+template <unsigned Mask>
+inline void probability_columns() {
+    TTI_SETDMAREG(0, Mask, 0, LO_16(p_gpr_pack::TMP0));
+    TTI_SETDMAREG(0, 0, 0, HI_16(p_gpr_pack::TMP0));
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
+    TTI_WRCFG(p_gpr_pack::TMP0, p_cfg::WRCFG_32b, PCK_EDGE_OFFSET_SEC0_mask_ADDR32);
+    TTI_NOP;
+    TTI_NOP;
+}
+template <unsigned Plane>
+inline void sparse_probability() {
+    probability_columns<0x101u << Plane>();
+    pack_tile<true>(0, 27, Plane);
+    pack_tile<true>(1, 27, 8 + Plane);
+    pack_tile<true>(2, 27, 16 + Plane);
+#ifdef INK_EDGE4_PV
+    pack_tile<true>(3, 27, 24 + Plane);
+#endif
+}
+}  // namespace ckernel
+#endif
+#endif
+
 namespace ink::attn::wide {
 #if defined(INK_DEFER_STATS) && defined(TRISC_PACK) && defined(__riscv_vector)
 __attribute__((noinline)) inline void delayed_statistics(
@@ -138,6 +170,10 @@ inline unsigned paired_probabilities(
     tile_regs_commit();
     pr.reserve_back(vector_tiles);
     totals.reserve_back(5);
+#ifdef INK_EDGE_PV
+    DataflowBuffer sparse(27);
+    sparse.reserve_back(32);
+#endif
     tile_regs_wait();
     meter.stage(4);
 #ifdef INK_THREE_PV
@@ -151,6 +187,22 @@ inline unsigned paired_probabilities(
         pack_tile<true>(j, masks, j);
         pack_tile<true>(j + 5, masks, j + 4);
     }
+#ifdef INK_EDGE4_PV
+    pack_tile<true>(3, masks, 3);
+#endif
+#if defined(INK_EDGE_PV) && defined(TRISC_PACK)
+    // The first three high tiles are still in DST0..2. Produce eight
+    // independent column masks for each, then restore default packing.
+    ckernel::sparse_probability<0>();
+    ckernel::sparse_probability<1>();
+    ckernel::sparse_probability<2>();
+    ckernel::sparse_probability<3>();
+    ckernel::sparse_probability<4>();
+    ckernel::sparse_probability<5>();
+    ckernel::sparse_probability<6>();
+    ckernel::sparse_probability<7>();
+    ckernel::probability_columns<0xffff>();
+#endif
     pack_reconfig_data_format(acc_b);
     pack_tile<true>(3, acc_b, 3);
     pack_tile<true>(4, acc_b, 4);
@@ -160,6 +212,11 @@ inline unsigned paired_probabilities(
     }
 #endif
     tile_regs_release();
+#ifdef INK_EDGE_PV
+    // Eight masks per high tile. Reserve a fourth group even when unused.
+    sparse.push_back(32);
+    sparse.wait_front(32);
+#endif
     totals.push_back(5);
     totals.wait_front(5);
     [[maybe_unused]] auto base = totals.get_tile_address(0);
@@ -300,6 +357,9 @@ inline void paired_values(
         tile_regs_release();
     }
 #if defined(INK_SPLIT_PV) || defined(INK_DEFER_STATS)
+#ifdef INK_EDGE_PV
+    DataflowBuffer(27).pop_front(32);
+#endif
     DataflowBuffer(acc_b).pop_front(5);
 #endif
     pr.pop_front(vector_tiles);

@@ -140,6 +140,11 @@ def run(
             "three" not in float_options
             or ({"row", "defer", "ahead_pv"}.issubset(float_options) and "staged" not in float_options)
         )
+        and (
+            "edge" not in float_options
+            or ({"three", "cross", "bias", "cache", "rel"}.issubset(float_options) and "stride" not in float_options)
+        )
+        and ("edge4" not in float_options or "edge" in float_options)
         and ("row" not in float_options or {"tile", "cast"}.issubset(float_options))
         and not {"merge32", "merge64"}.issubset(float_options)
         and set(float_options).issubset(
@@ -173,6 +178,8 @@ def run(
                 "lane4",
                 "stride",
                 "three",
+                "edge",
+                "edge4",
             }
         )
     ):
