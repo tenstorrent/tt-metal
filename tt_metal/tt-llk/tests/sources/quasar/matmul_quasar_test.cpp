@@ -50,6 +50,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // An output taller than one Dest section runs as blocks of rt_block rows, one section each.
     const std::uint32_t rt_block    = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
     const std::uint32_t dest_blocks = RT_DIM / rt_block;
+    // MATMUL_TILE_MODE unpacks one A tile and one B tile per call, as the per-tile matmul_tiles path does.
+    const std::uint32_t call_ct_dim = MATMUL_TILE_MODE ? 1 : CT_DIM;
+    const std::uint32_t call_rt_dim = MATMUL_TILE_MODE ? 1 : rt_block;
 
     {
         START_PERF_MEASURE("INIT")
@@ -62,7 +65,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_B>(static_cast<DataFormat>(formats.unpack_A_dst));
         _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_A>(static_cast<DataFormat>(formats.unpack_B_dst));
 
-        _llk_unpack_matmul_init_<UNPACK_TRANSPOSE_FACES>(bfd_a, bfd_b, CT_DIM, rt_block, KT_DIM, tensor_shape_A, tensor_shape_B);
+        _llk_unpack_matmul_init_<UNPACK_TRANSPOSE_FACES>(bfd_a, bfd_b, call_ct_dim, call_rt_dim, KT_DIM, tensor_shape_A, tensor_shape_B);
         PROFILER_SYNC();
     }
     {
@@ -72,7 +75,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            _perf_unpack_matmul_mock<PERF_RUN_TYPE>(LOOP_FACTOR * REPEAT_BLOCKS * dest_blocks, rt_block, KT_DIM, CT_DIM);
+            const std::uint32_t calls = MATMUL_TILE_MODE ? rt_block * CT_DIM : 1;
+            _perf_unpack_matmul_mock<PERF_RUN_TYPE>(LOOP_FACTOR * REPEAT_BLOCKS * dest_blocks * calls, call_rt_dim, KT_DIM, call_ct_dim);
         }
         else
         {
@@ -85,7 +89,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         for (std::uint32_t j = 0; j < KT_DIM; j++)
                         {
-                            _llk_unpack_matmul_(CT_DIM, rt_block, KT_DIM, block * rt_block * KT_DIM + j, j * CT_DIM, tensor_shape_A, tensor_shape_B);
+                            if constexpr (MATMUL_TILE_MODE)
+                            {
+                                for (std::uint32_t r = 0; r < rt_block; r++)
+                                {
+                                    for (std::uint32_t c = 0; c < CT_DIM; c++)
+                                    {
+                                        _llk_unpack_matmul_(1, 1, KT_DIM, (block * rt_block + r) * KT_DIM + j, j * CT_DIM + c, tensor_shape_A, tensor_shape_B);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                _llk_unpack_matmul_(CT_DIM, rt_block, KT_DIM, block * rt_block * KT_DIM + j, j * CT_DIM, tensor_shape_A, tensor_shape_B);
+                            }
                         }
                     }
                 }
@@ -102,6 +119,28 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_math_common.h"
 #include "llk_math_matmul.h"
 #include "params.h"
+
+// The test sweeps tile mode with the standard MOP only; the direct-indexing and 2x inits stay on the block path here.
+static_assert(!MATMUL_TILE_MODE || (!ENABLE_DIRECT_INDEXING && !ENABLE_2X_FORMAT), "MATMUL_TILE_MODE runs the standard MOP only");
+
+// One K step into the rt_dim x ct_dim block of output tiles, Dest index r * ct_dim + c.
+inline void matmul_kt_step(const std::uint32_t ct_dim, const std::uint32_t rt_dim)
+{
+    if constexpr (MATMUL_TILE_MODE)
+    {
+        for (std::uint32_t r = 0; r < rt_dim; r++)
+        {
+            for (std::uint32_t c = 0; c < ct_dim; c++)
+            {
+                _llk_math_matmul_tile_(r * ct_dim + c);
+            }
+        }
+    }
+    else
+    {
+        _llk_math_matmul_block_(ct_dim, rt_dim);
+    }
+}
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -125,6 +164,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // An output taller than one Dest section runs as blocks of rt_block rows, one section each.
     const std::uint32_t rt_block    = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
     const std::uint32_t dest_blocks = RT_DIM / rt_block;
+    // MATMUL_TILE_MODE configures a 1x1 block and writes each output tile at its own Dest index.
+    const std::uint32_t call_ct_dim = MATMUL_TILE_MODE ? 1 : CT_DIM;
+    const std::uint32_t call_rt_dim = MATMUL_TILE_MODE ? 1 : rt_block;
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
     {
@@ -147,7 +189,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // ENABLE_DIRECT_INDEXING selects the DI variant (MVMULDI with explicit indices) vs
         // the auto-increment-addr_mod MVMUL variant.
         _llk_math_matmul_init_<(ckernel::MathFidelity)MATH_FIDELITY, ENABLE_DIRECT_INDEXING, ENABLE_2X_FORMAT>(
-            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), CT_DIM, rt_block, tensor_shape_A, tensor_shape_B);
+            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), call_ct_dim, call_rt_dim, tensor_shape_A, tensor_shape_B);
         PROFILER_SYNC();
     }
     {
@@ -157,7 +199,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            _perf_math_matmul_mock<PERF_RUN_TYPE>(LOOP_FACTOR * REPEAT_BLOCKS * dest_blocks, rt_block, KT_DIM, CT_DIM);
+            const std::uint32_t calls = MATMUL_TILE_MODE ? rt_block * CT_DIM : 1;
+            _perf_math_matmul_mock<PERF_RUN_TYPE>(LOOP_FACTOR * REPEAT_BLOCKS * dest_blocks * calls, call_rt_dim, KT_DIM, call_ct_dim);
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
@@ -165,7 +208,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t i = 0; i < KT_DIM; i++)
                 {
-                    _llk_math_matmul_block_(CT_DIM, rt_block);
+                    matmul_kt_step(CT_DIM, rt_block);
                 }
             }
         }
@@ -177,7 +220,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 _llk_math_wait_for_dest_available_();
                 for (std::uint32_t i = 0; i < KT_DIM; i++)
                 {
-                    _llk_math_matmul_block_(CT_DIM, rt_block);
+                    matmul_kt_step(CT_DIM, rt_block);
                 }
                 _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
             }

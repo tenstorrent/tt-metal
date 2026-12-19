@@ -3195,7 +3195,7 @@ PERF_TEST_SCHEMAS_QSR = {
         },
     },
     "perf_matmul_quasar": {
-        "version": 7,
+        "version": 8,
         "columns": [
             "c_dimm",
             "dest_acc",
@@ -3217,6 +3217,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "loop_factor",
             "marker",
             "math_fidelity",
+            "matmul_tile_mode",
             "num_faces",
             "num_faces_A",
             "num_faces_B",
@@ -3234,9 +3235,11 @@ PERF_TEST_SCHEMAS_QSR = {
             "unpack_transpose_faces",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
-        # Reports before the dest handoff cases ran every row once.
+        # Reports before the dest handoff cases ran every row once, and before the
+        # tile-mode cases ran every row as one matmul block per K step.
         "column_defaults": {
             "input_num_blocks": 1,
+            "matmul_tile_mode": False,
             "num_blocks": 1,
             "output_num_blocks": 1,
         },

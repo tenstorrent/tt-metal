@@ -120,6 +120,7 @@ DB_SCHEMA = [
     Column("math_fidelity", "string", True, "configuration"),
     Column("math_transpose_faces", "string", True, "configuration"),
     Column("mathop", "string", True, "configuration"),
+    Column("matmul_tile_mode", "bool", True, "configuration"),
     Column("num_blocks", "int64", True, "configuration"),
     Column("num_chunks", "int64", True, "configuration"),
     Column("num_faces", "int64", True, "configuration"),

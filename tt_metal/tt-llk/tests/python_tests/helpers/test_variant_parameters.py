@@ -1572,6 +1572,18 @@ class ENABLE_DIRECT_INDEXING(TemplateParameter):
 
 
 @dataclass
+class MATMUL_TILE_MODE(TemplateParameter):
+    """Run matmul one output tile per call at its own Dest index, as matmul_tiles does, instead of one block per call."""
+
+    matmul_tile_mode: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr bool MATMUL_TILE_MODE = {str(self.matmul_tile_mode).lower()};"
+        )
+
+
+@dataclass
 class UNPACKER_ENGINE_SEL(TemplateParameter):
     unpacker_engine_sel: UnpackerEngine = UnpackerEngine.UnpA
 
