@@ -20,7 +20,12 @@ constexpr uint32_t batch = get_compile_time_arg_val(2);
 constexpr uint32_t helpers = get_compile_time_arg_val(3);
 constexpr uint32_t links = get_compile_time_arg_val(4);
 // Use the existing 16 ready counters and the same 512-row tiler ring.
+#ifdef NEMO_SHORT_PANEL
+constexpr uint32_t input_panel = NEMO_SHORT_PANEL;
+static_assert(role != 0 && batch == 128 && (input_panel == 32 || input_panel == 64));
+#else
 constexpr uint32_t input_panel = role != 0 && batch > 2048 ? 256 : 128;
+#endif
 constexpr uint32_t blocks = role == 0 ? 2 / shared_pairs : 1;
 constexpr auto accessor = TensorAccessorArgs<5>();
 // After the 36 expert arguments: x, intermediate, partial, normalized,
@@ -603,6 +608,25 @@ void run() {
                     continue;
                 }
 #endif
+#ifdef NEMO_EXPANDED_L1
+                static_assert(NEMO_SPLIT_SHARED == 1 && NEMO_NORM_L1 == 24 && NEMO_EXPAND_ROWS == 64);
+                static_assert(helpers == 16 && norm_rows == 128 && blocks == 1 && shared_pairs == 2);
+                if (pass == 2) {
+                    // Each worker owns six columns, written in two packed
+                    // triplets. Keep the helper's existing BF16 row layout.
+                    const auto address = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7));
+                    const auto base = *address + output_row % norm_rows / helpers * 6144 + (index * 6 + c) * 64;
+                    for (uint32_t j = 0; j < 32; ++j) {
+                        const auto row = (j + index) % 32;
+                        const auto xy = arg(workers + row % helpers);
+                        const auto dst = get_noc_addr(xy >> 16, xy & 65535, base + row / helpers * 6144);
+                        noc_async_write_one_packet(tile + row * 192, dst, 192);
+                    }
+                    noc_async_write_barrier();
+                    cb_pop_front(output, 3);
+                    continue;
+                }
+#endif
                 for (uint32_t r = 0; r < blocks * 32 && start + r < batch; ++r) {
                     auto dst = y.get_noc_addr(output_row + r) + (index * cols + c) * 2 * half;
 #ifdef NEMO_FAST_PROMPT_PROJECTION
@@ -646,7 +670,7 @@ void run() {
             if constexpr (role == 24) {
                 // Release each newly complete slice. A partial final tile
                 // may cross one boundary and finish a second short slice.
-                constexpr uint32_t n = route_slice::rows;
+                constexpr uint32_t n = route_slice::release;
 #if defined(NEMO_DIAGONALS) && (NEMO_DIAGONALS & 2)
                 // Rows are emitted out of order inside a 128-row block.
                 // Never expose a partially populated routing slice.

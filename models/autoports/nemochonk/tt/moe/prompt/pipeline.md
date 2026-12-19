@@ -215,3 +215,52 @@ so the writer cannot signal reuse before the reader has drained.
 The host test exercises each reader as an independent slow participant.
 Use the T4096 payload with
 `--expert-pipeline all_late2 hidden4 hidden4-pack reader4 reader4-pack hidden-pack reader-pack`.
+
+## Direct expansion and residual gains
+
+In job 1797640844 the final TP receipts for `hidden4-pack` trailed the
+final sums by 425 and 526 µs. Each 128-row window spent another
+20–29 µs on normalization, about 55–72 µs on expansion and 24–43 µs
+finishing the residual. Direct delivery removes two transfers of
+4,096 × 6,144 B per chip. The DRAM floor falls by 98.304 µs at
+512 GB/s. Combined with 5–10 µs per panel from faster residual
+processing, the target is 120–300 µs per layer before the last
+sums become limiting.
+
+* `hidden4-direct` adds `expanded_l1` to `hidden4-pack`. The 16 W1
+  workers write two 192-byte stripes per row into the helper's CB14.
+  The first helper publishes the common base through semaphore 7.
+  Each half retains its 16-producer completion fence. No producer
+  can overwrite a row before all helpers consume both halves and
+  publish the next normalized panel through semaphore 6. CB14 grows
+  from six to 24 pages. Only separate weighted-sum workers still
+  allocate CB18 and CB19. Helpers now use 737,280 B before profiling,
+  below the unchanged 747,648 B profiled maximum.
+* `hidden4-gains` enables the existing GDP pairwise FP32 sum and
+  residual gain functions. They retain the order of additions and
+  separate multiplication roundings. `hidden4-both` also enables
+  direct expansion. The same suffixes apply to `reader4`, `reader`
+  and `hidden`.
+
+## Shorter routing panels
+
+In job 1797640329 the T128 planner finished at 226 µs on layer 5,
+including about 80 µs from the final gate scores to complete routes.
+The target is to advance the first expert work by 75–105 µs.
+`lag-pack` keeps the three-stage reader and uses planner 4 and PACK
+activation. `panel32` and `panel64` release tiled shortcuts in smaller
+chunks, keeping the existing reader acknowledgements. `gate` divides
+the routes into 56, 56 and 16 rows. After the second gate tile, all
+56 selectors can begin their first row. The fourth tile releases
+the remaining two groups, and all selectors still contribute to
+every planner fence. `gate32` and `gate64` include the smaller
+shortcut chunks. `full64` adds both changes to `full-pack`.
+
+Run `python3 -I -B -S tt/moe/prompt/verify_panels.py` for delayed
+producer and consumer checks, including an induced overwrite.
+Use the paired jobs above with the following schedule arguments.
+
+```sh
+--expert-pipeline all_late2 hidden4-pack hidden4-direct hidden4-gains hidden4-both
+--short-pipeline lag-pack panel32 panel64 gate gate32 gate64 full-pack full64
+```

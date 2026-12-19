@@ -65,7 +65,7 @@ void kernel_main() {
     lane_plan::Cursor local;
 #endif
 #ifdef NEMO_STREAM_PLAN
-    constexpr uint32_t chunk = route_slice::rows;
+    constexpr uint32_t chunk = route_slice::release;
 #else
     constexpr uint32_t chunk = rows;
 #endif

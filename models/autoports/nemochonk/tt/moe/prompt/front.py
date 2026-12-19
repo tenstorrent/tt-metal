@@ -58,6 +58,8 @@ class Prompt:
     norm_l1 = 0
     hidden_l1 = False
     hidden_reader = False
+    expanded_l1 = False
+    combine_gains = False
     local_pack = False
     feed = 0
     packed_shared = None
@@ -137,6 +139,8 @@ class Prompt:
             "norm_l1",
             "hidden_l1",
             "hidden_reader",
+            "expanded_l1",
+            "combine_gains",
             "local_pack",
         ):
             value = (self.local_reads or {}).get(name, getattr(self, name))
@@ -187,6 +191,8 @@ class Prompt:
             if self.paired_shared and rows >= 512:
                 self.paired_shared = 2
         self.short_lag = self.short_pack = False
+        self.short_panel = 0
+        self.short_gate = False
         if rows == 128 and self.short_reads:
             assert not self.short_fourth and self.paired_shared == 1 and self.stage_mix == 4
             assert layer.dual and Pipeline.small_groups == 32 and Pipeline.fast_dual and Pipeline.phases == 2
@@ -196,12 +202,17 @@ class Prompt:
             assert not (Pipeline.assemble_up or Pipeline.stages or Pipeline.latent_push or Pipeline.w1_lag)
             assert not (Pipeline.pack_activation or Pipeline.defer_scatter or Pipeline.dual_rows)
             assert Pipeline.prompt_activation == 1 and Pipeline.packed(32) and Pipeline.ahead == 8
-            assert set(self.short_reads) <= {"plane_issue", "lag", "pack", "planner", "parallel_input"}
+            assert set(self.short_reads) <= {"plane_issue", "lag", "pack", "planner", "parallel_input", "panel", "gate"}
             self.plane_issue = self.short_reads.get("plane_issue", 0)
             self.short_lag = self.short_reads.get("lag", False)
             self.short_pack = self.short_reads.get("pack", False)
             if self.short_reads.get("planner"):
                 self.planner = 4
+            self.short_panel = self.short_reads.get("panel", 0)
+            self.short_gate = self.short_reads.get("gate", False)
+            if self.short_panel or self.short_gate:
+                assert self.short_panel in (0, 32, 64) and self.planner == 4 and self.route_rows == 224
+                assert self.l1 and self.partitioned and not (self.diagonals or self.gate_readers or self.early_shared)
             if self.short_reads.get("parallel_input"):
                 self.paired_shared, self.stage_mix = 2, 6
         if self.plane_issue:
@@ -286,6 +297,9 @@ class Prompt:
             assert not (self.normalize_half or self.half_credit or self.steady_projection)
         if self.hidden_reader:
             assert self.hidden_l1
+        if self.expanded_l1 or self.combine_gains:
+            assert self.hidden_l1 and self.lane_reuse and self.parallel and self.precise_read
+            assert self.overlap_sum and self.stream_tail and self.expand_rows == 64
         if self.prefer_lane:
             assert self.prefer_lane in (2, 4, 8) and self.lane_reuse and not self.lane_bias
         if self.shared_prefix or self.norm_l1:
@@ -602,7 +616,7 @@ class Prompt:
             (11, 3),
             (12, 18 if self.stage_mix & 4 else 9),
             (13, 6 if self.stage_mix & 4 else 3),
-            (14, 6 if self.stage_mix & 4 else 3),
+            (14, 24 if self.expanded_l1 else (6 if self.stage_mix & 4 else 3)),
             (15, 8 if self.norm_l1 else 1),
             (16, 1),
             (17, 1),
@@ -659,6 +673,13 @@ class Prompt:
                 for k in ks:
                     k.defines = [*k.defines, ("NEMO_FOURTH_START", str(extra))]
             return ks, space
+        if self.expanded_l1:
+            # Only the separate sum workers use products and partials.
+            # Their private CB18 and CB19 remain in place.
+            assert self.overlap_sum and self.stream_tail and not shortcut
+            sizes = [(i, count) for i, count in sizes if i not in (18, 19)]
+        if self.combine_gains:
+            ks[1].defines = [*ks[1].defines, ("NEMO_PROMPT_GAINS", "1")]
         cbs = [recv] + [cb(grid, [i], count, ttnn.float32 if i in fp32 else BF16) for i, count in sizes]
         if self.precise_stat:
             cbs.append(cb(grid, [22], 1, ttnn.float32))
@@ -760,6 +781,8 @@ class Prompt:
                         k.defines = [*k.defines, ("NEMO_SHARED_PREFIX", str(self.shared_prefix))]
                     if self.norm_l1 and dict(k.defines).get("NEMO_SPLIT_SHARED") != "2":
                         k.defines = [*k.defines, ("NEMO_NORM_L1", str(self.norm_l1))]
+                        if self.expanded_l1 and role(k) != "shared_compute.cpp":
+                            k.defines = [*k.defines, ("NEMO_EXPANDED_L1", "1")]
         if self.w2_quarters:
             assert self.rows in (2048, 4096, 8192) and self.stream_tail and self.panels
             assert self.stage_shared and self.packed_shared and not self.split_shared
@@ -825,6 +848,8 @@ class Prompt:
             for k in ks:
                 if role(k) in {"wide_io.cpp", "exchange.cpp"}:
                     k.defines = [*k.defines, ("NEMO_SHORTCUT_PANELS", "1")]
+                    if self.short_panel:
+                        k.defines = [*k.defines, ("NEMO_SHORT_PANEL", str(self.short_panel))]
         if self.stage_mix & 1 and panels:
             for k in ks:
                 if role(k) in {"wide_io.cpp", "shared_io.cpp"}:
@@ -858,6 +883,10 @@ class Prompt:
                     k.defines = [*k.defines, ("NEMO_STREAM_PLAN", "1")]
         if self.gate_panels and (self.rows > 512 or self.partitioned):
             assert Pipeline.partition and early
+            if self.short_gate:
+                for k in ks:
+                    if role(k) in {"exchange.cpp", "weights.cpp", "plan.cpp"}:
+                        k.defines = [*k.defines, ("NEMO_SHORT_GATE", "1")]
             if self.route_rows != 224:
                 assert self.route_rows in (112, 168, 280) or (self.route_rows == 448 and self.rows == 8192)
                 for k in ks:

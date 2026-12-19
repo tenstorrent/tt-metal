@@ -46,6 +46,8 @@ class Profile:
             "--local-plans",
             "--expert-read",
             "prefer4",
+            "--short-read",
+            "lag",
             "--ring-kib",
             "117",
             "--rolling-gdp",

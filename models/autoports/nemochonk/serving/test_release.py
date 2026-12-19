@@ -56,6 +56,7 @@ class Release(unittest.TestCase):
             self.assertEqual(opt.shared_w1, 0)
             self.assertTrue(opt.row_decode and opt.early_experts and opt.short_projection and opt.rolling_gdp)
             self.assertEqual(opt.expert_read, "prefer4")
+            self.assertEqual(opt.short_read, "lag")
             self.assertEqual(opt.gate_fraction, 3)
             self.assertEqual(opt.rms_scale, "both")
             self.assertEqual(opt.ring_kib, 117)

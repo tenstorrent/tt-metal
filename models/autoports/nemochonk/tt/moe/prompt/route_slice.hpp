@@ -14,6 +14,15 @@ constexpr uint32_t slots = rows == 224 ? 4 : 5;
 constexpr uint32_t digits = rows == 224 ? 8 : 6;
 static_assert(rows % 56 == 0 && rows * 4 * slots >= 2048);
 
+#ifdef NEMO_SHORT_GATE
+// Keep the standard four-byte counters. At T128 each of the 56
+// workers can retire its first row as soon as two gate tiles finish.
+static_assert(rows == 224 && slots == 4);
+constexpr uint32_t release = 56;
+#else
+constexpr uint32_t release = rows;
+#endif
+
 constexpr uint32_t shift(uint32_t panel) { return digits * (slots - 1 - panel % slots); }
 
 constexpr uint32_t prefix(uint32_t panel) {

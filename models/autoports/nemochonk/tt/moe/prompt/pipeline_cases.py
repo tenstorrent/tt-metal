@@ -5,6 +5,7 @@
 def short_schedules():
     front = dict(planner=True, parallel_input=True)
     both = dict(front, lag=True)
+    packed = dict(planner=True, lag=True, pack=True)
     return {
         "planner": dict(planner=True),
         "front": front,
@@ -18,6 +19,15 @@ def short_schedules():
         "full": dict(both, plane_issue=2),
         "full-pack": dict(both, plane_issue=2, pack=True),
         "full-large": dict(both, plane_issue=3),
+        "lag-pack": packed,
+        "lag-gate32": dict(planner=True, lag=True, panel=32, gate=True),
+        "lag-gate64": dict(planner=True, lag=True, panel=64, gate=True),
+        "panel32": dict(packed, panel=32),
+        "panel64": dict(packed, panel=64),
+        "gate": dict(packed, gate=True),
+        "gate32": dict(packed, gate=True, panel=32),
+        "gate64": dict(packed, gate=True, panel=64),
+        "full64": dict(both, plane_issue=2, pack=True, panel=64, gate=True),
     }
 
 
@@ -59,6 +69,23 @@ def schedules():
             )
             for skew in (0, 4, 8)
             for suffix, pack in (("", 0), ("-pack", 2))
+        },
+        **{
+            f"{base}{skew or ''}-{mode}": (
+                dict(
+                    local,
+                    hidden_l1=True,
+                    hidden_reader=base == "reader",
+                    prefer_lane=skew,
+                    expanded_l1=mode != "gains",
+                    combine_gains=mode != "direct",
+                ),
+                2,
+                128,
+            )
+            for base in ("hidden", "reader")
+            for skew in (0, 4)
+            for mode in ("direct", "gains", "both")
         },
         **{
             f"prefer{skew}{suffix}": (dict(local, prefer_lane=skew), pack, 128)

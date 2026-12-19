@@ -122,7 +122,12 @@ void kernel_main() {
 #ifdef NEMO_SHORTCUT_PANELS
             // The final producer for a partial panel need not have index
             // input_workers-1. Notify once per helper whose stripe is nonempty.
+#ifdef NEMO_SHORT_PANEL
+            constexpr uint32_t input_panel = NEMO_SHORT_PANEL;
+            static_assert(rows == 128 && helpers == 16 && (input_panel == 32 || input_panel == 64));
+#else
             constexpr uint32_t input_panel = rows > 2048 ? 256 : 128;
+#endif
 #ifdef NEMO_EARLY_SHARED
             // Spares own counters 4..7 for incoming readout panels.
             // Counters 8..11 acknowledge W1 delivery separately.
@@ -227,11 +232,18 @@ void kernel_main() {
     static_assert(helpers == 16 && shared_workers == 16 && NEMO_MOE_WINDOW == 128 && rows == 4096);
     if (!first) {
         notify(shared, shared_workers, 2, get_read_ptr(15));
+#ifdef NEMO_EXPANDED_L1
+        // CB14 holds all eight 6144-byte rows for this helper. W1's
+        // semaphore 7 is unused in the single normalization schedule.
+        notify(shared, shared_workers, 7, get_write_ptr(14));
+#endif
     }
 #else
     auto normed = TensorAccessor(a, get_arg_val<uint32_t>(12), 2048);
 #endif
+#ifndef NEMO_EXPANDED_L1
     auto routed = TensorAccessor(a, get_arg_val<uint32_t>(13), 6144);
+#endif
     auto update = TensorAccessor(a, get_arg_val<uint32_t>(14), 6144);
     auto out = TensorAccessor(a, get_arg_val<uint32_t>(15), 6144);
     const uint32_t scratch = get_write_ptr(21);
@@ -367,7 +379,14 @@ void kernel_main() {
 #endif
         auto load = [&](uint32_t row) {
             cb_reserve_back(14, 3);
+#ifdef NEMO_EXPANDED_L1
+            // All 16 producers have drained both writes for every
+            // stripe in this half. No producer can enter the next panel
+            // until all helpers complete this combine and normalize again.
+            static_assert(panel == 128 && release == 64 && rows == 4096);
+#else
             noc_async_read(routed.get_noc_addr(row), get_write_ptr(14), 6144);
+#endif
             read_res(get_arg_val<uint32_t>(2), row);
             cb_push_back(14, 3);
         };
