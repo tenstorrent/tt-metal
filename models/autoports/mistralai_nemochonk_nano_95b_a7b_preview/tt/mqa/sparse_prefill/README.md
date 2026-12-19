@@ -127,6 +127,31 @@ op is not seen). y chip sum, owned-row partials and caches bit-identical to unca
 128K. At Lb <= 32K nothing changes (R 1024).
 
 
+## Key-chunked stable path (`NEMOCHONK_MQA_ST_KCHUNK`, prefill._st_attn_kchunk), default 131072 (lead)
+Lb > 131072 reads K / V / kI per 8K key chunk from the paged caches: pass 1 running top-2048 -> tau (ties kept),
+pass 2 masked SDPA with stats per chunk + fp32 online combine (LSE = scale M + ln L). Keys <= 128K: whole-Lb path,
+unchanged. stkc_t1 died on a mixed-dtype where (fixed 3f9b926f60e); stkc_t2 (3f9b926f60e, rc 0, test_st_kchunk at
+the 32M cap):
+
+| case | path | rel err vs fp8 golden | gain | ms per layer |
+|---|---|---|---|---|
+| 24576+8192 | whole | 1.150e-1 | 1.00063 | 61.2 |
+| 24576+8192 | kchunk (forced, Kc 8192) | 1.136e-1 | 0.99380 | 84.7 |
+| 24581+8000 | whole | 1.154e-1 | 1.00033 | 63.9 |
+| 24581+8000 | kchunk (forced) | 1.140e-1 | 0.99350 | 87.9 |
+
+kchunk vs whole: rel 1.7e-2, PCC 0.999883. Peak per chip over the start / ms per layer per 8192-row chunk:
+
+| Lb | whole | kchunk |
+|---|---|---|
+| 32768 | 0.316 GiB / 60.8 | 0.167 GiB / 84.8 |
+| 131072 | 0.401 GiB / 242.7 | 0.167 GiB / 318.5 |
+| 1048576 | 2.250 GiB / 5225 | 0.168 GiB / 2511 |
+
+- OPEN DEFECT (>128K path): y gain 0.994 vs the fp8 golden where the whole path gives 1.0006 (bound 1e-3); a
+  systematic 0.6 % shrink, not rounding. Diagnostic in progress (Kc = Lb single chunk vs chunks: selection vs combine).
+- SEL32 has no key-chunked path (asserts): with SEL32 on, Lb > 128K needs KCHUNK=0.
+
 ## Accuracy found on the way (vs the fp32 golden)
 - Dense prefill y gain 0.978-0.989 on every case (p0b_card3), both paths. mqa_fid (card, fresh 1100): PROJ / SDPA
   fidelity hifi2/hifi2 gain 0.98465 PCC 0.999929; hifi2/hifi4 0.99329; hifi4/hifi2 0.99136; hifi4/hifi4 1.00034

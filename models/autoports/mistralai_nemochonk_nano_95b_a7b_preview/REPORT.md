@@ -229,6 +229,9 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
 - **B=16 fused MQA fits 1M max context with 20.6 KB to spare** (l1ctx3: highest static-CB end 1199552 vs the
   1220608 line, mqa.land on the MQA mixer cores): further MQA L1 growth at 1M needs trims first. The build-time
   check asserts on any overrun (no silent L1 overlap); NEMO_DECODE_MQA=interim is the fallback (19.40 ms/step).
+- **MQA prefill past 128K keys** (key-chunked stable path, default above Lb 131072 since the stkc_t2 flip): y gain
+  0.994 vs the fp8 golden at 32K (forced; the whole-key path gives 1.0006, bound 1e-3), an open defect under
+  diagnosis. Below 128K keys nothing changes; past it the whole-key path would need 2.25 GiB per chip at 1M (OOM).
 - **Penalties** (presence / frequency / repetition) run on the host sampler.
 - **The model always reasons**: reasoning_effort accepts only low / high / max.
 - **fp32 reference**: CPU, layer-streamed; long-context references are limited by CPU time.

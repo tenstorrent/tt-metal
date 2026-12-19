@@ -614,8 +614,11 @@ def stable_row_cap(Lb: int, max_rows_per_chip: int = 1024) -> int:
 def kchunk_len(Lb: int) -> int:
     """NEMOCHONK_MQA_ST_KCHUNK = L (0 / unset: off): key buckets Lb > L run the key-chunked stable path
     (_st_attn_kchunk: no [Lb, *] gather, peak independent of Lb). -> the key chunk Kc (the largest power of 2
-    dividing Lb, <= 8192), or 0 for the whole-Lb path."""
-    lim = int(os.environ.get("NEMOCHONK_MQA_ST_KCHUNK", "0"))
+    dividing Lb, <= 8192), or 0 for the whole-Lb path. Default 131072 (stkc_t2, 3f9b926f60e): keys <= 128K stay on
+    the whole-Lb path (unchanged); past 128K the whole path's [Lb, *] gathers exceed the serving headroom (Lb 1M: 2.25
+    GiB per chip, 5.2 s per layer per 8K chunk) while the chunked one stays at 0.17 GiB (2.5 s at 1M). Open defect:
+    y gain 0.994 vs the fp8 golden at 32K (whole 1.0006; rel err 0.114 vs 0.115), see sparse_prefill/README.md."""
+    lim = int(os.environ.get("NEMOCHONK_MQA_ST_KCHUNK", "131072"))
     if lim <= 0 or Lb <= lim:
         return 0
     kc = 8192
