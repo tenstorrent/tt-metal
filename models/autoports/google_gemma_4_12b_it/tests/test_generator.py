@@ -244,6 +244,37 @@ def test_miss_real(c):
     return ok, res
 
 
+def test_miss_long(c):
+    """Served-style long prompts: 4096 and 32768 tokens prefilled in vLLM's 2048-token chunks, decode traces live
+    before every chunk (as while other requests decode). After the eager warmup (head patch and SDPA page-table width
+    classes up to max_seq_len) no chunk may miss the program cache. The 4096 prompt must also equal a one-call
+    prefill bit-exactly. Needs a pool of about 6100 blocks for 32768 (TEST_NUM_BLOCKS=6400)."""
+    g = torch.Generator().manual_seed(1)
+    res, ok = {}, True
+    for n in (4096, 32768):
+        if n > c.layout.max_seq_len:
+            res[n] = dict(skipped=f"max_seq_len {c.layout.max_seq_len}")
+            ok = False
+            continue
+        text = torch.randint(10, 200000, (n,), generator=g)
+        req = c.req()
+        misses0 = c.gen.stats["prefill_cache_misses"]
+        t0 = time.time()
+        last = None
+        for s in range(0, n, 2048):
+            if not c.gen.traces:
+                c.gen.capture()
+            last = c.prefill_logits([(req, text, s, min(n, s + 2048))])
+        r = dict(misses=c.gen.stats["prefill_cache_misses"] - misses0, seconds=round(time.time() - t0, 2))
+        if n == 4096:
+            ref = c.prefill_logits([(c.req(), text, 0, n)])
+            r["chunked_vs_one_call"] = compare(last[0], ref[0])
+            ok &= r["chunked_vs_one_call"]["max_abs"] == 0.0
+        ok &= r["misses"] == 0
+        res[n] = r
+    return ok, res
+
+
 def test_decode_vs_prefill(c):
     text = c.text
     res = {}
@@ -634,6 +665,7 @@ TESTS = dict(
     resume=test_resume,
     miss_retry=test_miss_retry,
     miss_real=test_miss_real,
+    miss_long=test_miss_long,
     decode_vs_prefill=test_decode_vs_prefill,
     positions=test_positions,
     reference=test_reference,

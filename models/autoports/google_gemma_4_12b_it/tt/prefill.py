@@ -517,6 +517,30 @@ class Gemma4Prefill:
             return page_tables["full" if self.cfg.is_full(layer) else "sliding"][row]
         return page_tables[layout.layer_group[layer]][row]
 
+    def _sdpa_geoms(self, c0, P, bs, window):
+        """SDPA calls of a segment at c0 with P padded rows: [(q0, q1, first table block, table width, chunk start)].
+
+        One call per query part [q0, q1) (sliding layers: parts of `sliding_qsplit` rows when set), over native blocks
+        covering [base, c0 + q1). Sliding layers start the table at `base` (a multiple of the alignment, at most
+        window + align before the part), so the kernel walks only keys the window reaches. The table width is a power
+        of two (>= 32), so a program serves a class of positions; it is part of the SDPA program key."""
+        qs = P
+        if window is not None and self.sliding_qsplit:
+            qs = self.sliding_qsplit
+        out = []
+        for q0 in range(0, P, qs):
+            q1 = min(P, q0 + qs)
+            base = 0
+            if window is not None and self.sliding_shift:
+                base = max(0, (c0 + q0 - window) // self.align * self.align)
+            b0 = base // bs
+            need = -(-(c0 + q1) // bs) - b0
+            width = _pow2_at_least(need)
+            if self.flex_start:
+                width = max(width, 8)  # the flexible-start kernel reads whole 32-byte table rows
+            out.append((q0, q1, b0, width, c0 + q0 - base))
+        return out
+
     def _seg_tables(self, seg, pt, bs, window=None, spare=None):
         """Device tables for one segment of one KV group: fill (32-token blocks), restore head, SDPA.
 
@@ -534,30 +558,13 @@ class Gemma4Prefill:
         if seg.start > seg.c0:
             h1 = -(-seg.start // TILE)
             head = fill[: h1 - t0]
-        # SDPA: one call per query part [q0, q1) of the segment, over native blocks covering [base, c0 + q1); blocks
-        # past the row's allocation point at a valid block. Sliding layers start the table at `base` (a multiple of
-        # the alignment, at most window + align before the part), so the kernel walks only keys the window reaches,
-        # and split long segments into parts of `sliding_qsplit` rows (the fp32-accumulating kernel walks every K
-        # chunk from the table start to the diagonal).
-        qs = seg.P
-        if window is not None and self.sliding_qsplit:
-            qs = self.sliding_qsplit
+        # SDPA: one call per query part (_sdpa_geoms); table entries past the row's allocation point at a valid block
         parts = []
-        for q0 in range(0, seg.P, qs):
-            q1 = min(seg.P, q0 + qs)
-            base = 0
-            if window is not None and self.sliding_shift:
-                base = max(0, (seg.c0 + q0 - window) // self.align * self.align)
-            b0 = base // bs
-            need = -(-(seg.c0 + q1) // bs) - b0
-            width = _pow2_at_least(need)
-            if self.flex_start:
-                width = max(width, 8)  # the flexible-start kernel reads whole 32-byte table rows
+        for q0, q1, b0, width, start in self._sdpa_geoms(seg.c0, seg.P, bs, window):
             sd = torch.empty(width, dtype=torch.int64)
             n_own = min(n_alloc, b0 + width) - b0
             sd[:n_own] = pt[b0 : b0 + n_own]
             sd[n_own:] = pt[n_alloc - 1]
-            start = seg.c0 + q0 - base
             if self.flex_start:
                 start = self._i32(torch.tensor([start]))
             parts.append((q0, q1, self._i32(sd[None]), start))
@@ -1015,7 +1022,12 @@ class Gemma4Prefill:
         if self.tracer is not None:
             self.tracer.warmup(kv, layout, capture_now=capture_now)
         if os.environ.get("GEMMA4_PREFILL_WARM_EAGER", "1") == "1" and layout is not None:
-            self.warmup_eager(kv, layout)
+            n_pass, n_hp, n_sdpa, sec = self.warmup_eager(kv, layout)
+            print(
+                f"Gemma4Prefill.warmup_eager: {n_pass} passes, {n_hp} head-patch and {n_sdpa} SDPA programs "
+                f"(max_seq_len {getattr(layout, 'max_seq_len', None)}) in {sec:.1f} s",
+                flush=True,
+            )
 
     def warmup_eager(self, kv, layout):
         """Compile the eager prefill programs of every one-row pass length (the _bucket sizes up to the chunk), so a
@@ -1023,9 +1035,12 @@ class Gemma4Prefill:
         (each miss releases and recaptures them and reruns the prefill). One aligned pass per length, with every
         page-table entry at the KV pool's spare block (K/V writes land only there; outputs are discarded), then the
         head-patch program of every unaligned start class (1 .. align/32 head tiles) per length and layer kind,
-        called directly on a zero tensor (the only program an unaligned start adds). Not covered: multi-row passes
-        (other total lengths) and SDPA page-table widths of later positions (pow2 classes of the prefix), which
-        compile on first use. Returns (passes, head-patch programs, seconds)."""
+        called directly on a zero tensor (the only program an unaligned start adds), then the SDPA program of every
+        (layer kind, query rows, page-table width) class a segment of those lengths reaches at any aligned start up
+        to the layout's max_seq_len (the width is a power of two of the prefix blocks: full layers grow with the
+        position, sliding layers with the window), called directly with chunk start 0 and the spare block in every
+        table entry. Not covered: multi-row passes whose segments take other lengths, which compile on first use.
+        Returns (passes, head-patch programs, SDPA programs, seconds)."""
         import time
 
         t0 = time.perf_counter()
@@ -1061,8 +1076,73 @@ class Gemma4Prefill:
                         n_hp += 1
                     ttnn.deallocate(src)
             ttnn.deallocate(keep)
+        n_sdpa = self._warm_sdpa(kv, layout, lens)
         ttnn.synchronize_device(self.dev)
-        return len(lens), n_hp, time.perf_counter() - t0
+        return len(lens), n_hp, n_sdpa, time.perf_counter() - t0
+
+    def sdpa_classes(self, lens, max_len, bs_of):
+        """{(full, rows, width)}: SDPA program classes of one-row segments of `lens` rows at every aligned start below
+        max_len (bs_of[full]: KV block size of the layer kind)."""
+        keys = set()
+        for full in (False, True):
+            window = None if full else self.cfg.window
+            for c0 in range(0, max_len, self.align):
+                # a segment's padded length is at most the bucket of the tokens left before max_len
+                cap = -(-_bucket(max_len - c0, self.chunk) // ALIGN) * ALIGN
+                for P in lens:
+                    if P > cap:
+                        continue
+                    for q0, q1, _b0, width, _st in self._sdpa_geoms(c0, P, bs_of[full], window):
+                        keys.add((full, q1 - q0, width))
+        return keys
+
+    def _warm_sdpa(self, kv, layout, lens):
+        if not self.flex_start:  # a host chunk start is a program argument: nothing position-free to warm
+            return 0
+        layer_of = {}
+        for i in range(self.n_layers):
+            layer_of.setdefault(self.cfg.is_full(i), i)
+        views = {full: self._views_for(kv[i], full) for full, i in layer_of.items()}
+        max_len = int(getattr(layout, "max_seq_len", 0) or self.chunk)
+        keys = sorted(self.sdpa_classes(lens, max_len, {full: v[4] for full, v in views.items()}))
+        start = self._i32(torch.tensor([0]))
+        q_by_shape = {}
+        for full, rows, width in keys:
+            kc, vc = views[full][0], views[full][1]
+            hd = self.cfg.head_dim(layer_of[full])
+            q = q_by_shape.get((full, rows))
+            if q is None:
+                for t in q_by_shape.values():
+                    ttnn.deallocate(t)
+                q_by_shape = {}
+                q = ttnn.zeros(
+                    (1, self.cfg.n_heads, rows, hd),
+                    dtype=self.qkv_dtype,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.dev,
+                    memory_config=DRAM,
+                )
+                q_by_shape[(full, rows)] = q
+            table = self._i32(torch.full((1, width), int(kc.shape[0]) - 1))  # the spare block
+            a = ttnn.transformer.chunked_scaled_dot_product_attention(
+                q,
+                kc,
+                vc,
+                table,
+                None,
+                chunk_start_idx_tensor=start,
+                scale=1.0,
+                sliding_window_size=None if full else self.cfg.window,
+                program_config=self._sdpa_prog(full, rows),
+                compute_kernel_config=self.sdpa_cfg[full],
+                memory_config=DRAM,
+            )
+            ttnn.deallocate(a)
+            ttnn.deallocate(table)
+        for t in q_by_shape.values():
+            ttnn.deallocate(t)
+        ttnn.deallocate(start)
+        return len(keys)
 
 
 def contiguous_page_tables(rows, max_len, layout, first_block=1):
