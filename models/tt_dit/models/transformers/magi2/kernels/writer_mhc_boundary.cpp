@@ -1,0 +1,215 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// MAGI-2 mHC sublayer boundary in one op (mhc_boundary.mhc_boundary), writer. Per iteration i of the group's rows
+// (r(i) = j + i J; the leader of a row is group core i % NQ), in compute_mhc_boundary.cpp's stage order:
+//   P(i)      the chunk's new stream tiles (CB_OUT2) to s' (pages (r N + o) CT + c); its U partial tiles (CB_PART) into
+//             the leader's CB_GP at slot q, then the leader's GP semaphore + 1.
+//   C(i - 1)  leader: h_pre | h_post (CB_HP, bf16) and the Sinkhorn logits (CB_HR, fp32, moved to columns 0-15 as
+//             writer_mhc_coef.cpp) to page r of hp / hr; the hp
+//             tile into every group core's CB_HPRE ring slot (i - 1) % 3, then their HP semaphore of that slot + 1.
+//   M(i - 2)  the chunk's CC pre-mix tiles (CB_XSEND) into the leader's CB_GX at tiles q CC ..., GX semaphore + 1.
+//   S(i - 3)  leader: the row sums of squares (CB_SS, column 0) broadcast over the columns into CB_RB; then rs
+//             (CB_RSOUT) into every group core's CB_RS ring slot (i - 3) % 3, their RS semaphore of that slot + 1.
+//   A(i - 4)  the chunk's normed tiles (CB_OUTN) to x (pages r CT + c).
+// Every remote data write is flushed (write barrier) before its semaphore increment. The remote CB addresses are this
+// core's (the CBs are allocated alike on every core; this kernel never moves those CBs' pointers).
+
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/circular_buffer.h"
+#include "api/tensor/noc_traits.h"
+#include "api/debug/kernel_profiler.hpp"
+#include "work_split.hpp"
+
+namespace {
+FORCE_INLINE uint32_t tile_word(uint32_t t, uint32_t c) {
+    return ((t >> 4) * 2 + (c >> 4)) * 256 + (t & 15) * 16 + (c & 15);
+}
+}  // namespace
+
+void kernel_main() {
+    const uint32_t s_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t hp_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t hr_addr = get_common_arg_val<uint32_t>(2);
+    const uint32_t xn_addr = get_common_arg_val<uint32_t>(3);
+
+    constexpr uint32_t cb_out2 = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_part = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_gp = get_compile_time_arg_val(2);
+    constexpr uint32_t cb_hp = get_compile_time_arg_val(3);
+    constexpr uint32_t cb_hr = get_compile_time_arg_val(4);
+    constexpr uint32_t cb_hpre = get_compile_time_arg_val(5);
+    constexpr uint32_t cb_xsend = get_compile_time_arg_val(6);
+    constexpr uint32_t cb_gx = get_compile_time_arg_val(7);
+    constexpr uint32_t cb_ss = get_compile_time_arg_val(8);
+    constexpr uint32_t cb_rb = get_compile_time_arg_val(9);
+    constexpr uint32_t cb_rsout = get_compile_time_arg_val(10);
+    constexpr uint32_t cb_rs = get_compile_time_arg_val(11);
+    constexpr uint32_t cb_outn = get_compile_time_arg_val(12);
+    constexpr uint32_t N = get_compile_time_arg_val(13);
+    constexpr uint32_t CT = get_compile_time_arg_val(14);
+    constexpr uint32_t CC = get_compile_time_arg_val(15);
+    constexpr uint32_t WT = get_compile_time_arg_val(16);
+    constexpr uint32_t RT = get_compile_time_arg_val(17);
+    constexpr uint32_t J = get_compile_time_arg_val(18);
+    constexpr uint32_t NQ = get_compile_time_arg_val(19);
+    constexpr uint32_t SEM_GP = get_compile_time_arg_val(20);
+    constexpr uint32_t SEM_GX = get_compile_time_arg_val(21);
+    constexpr uint32_t SEM_HP = get_compile_time_arg_val(22);
+    constexpr uint32_t SEM_RS = get_compile_time_arg_val(23);
+    constexpr auto s_args = TensorAccessorArgs<24>();
+    constexpr auto hp_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
+    constexpr auto hr_args = TensorAccessorArgs<hp_args.next_compile_time_args_offset()>();
+    constexpr auto xn_args = TensorAccessorArgs<hr_args.next_compile_time_args_offset()>();
+    constexpr uint32_t U = 1 + WT;
+
+    const uint32_t core_i = core_index();
+    const uint32_t q = core_i / J, j = core_i - (core_i / J) * J;
+    const uint32_t rows = RT > j ? (RT - j + J - 1) / J : 0;
+
+    const uint32_t out_page = get_local_cb_interface(cb_out2).fifo_page_size;
+    const uint32_t part_page = get_local_cb_interface(cb_part).fifo_page_size;
+    const uint32_t hp_page = get_local_cb_interface(cb_hp).fifo_page_size;
+    const uint32_t hr_page = get_local_cb_interface(cb_hr).fifo_page_size;
+    const uint32_t x_page = get_local_cb_interface(cb_xsend).fifo_page_size;
+    const uint32_t rs_page = get_local_cb_interface(cb_rsout).fifo_page_size;
+    const uint32_t outn_page = get_local_cb_interface(cb_outn).fifo_page_size;
+    const auto s_s = TensorAccessor(s_args, s_addr);
+    const auto s_hp = TensorAccessor(hp_args, hp_addr);
+    const auto s_hr = TensorAccessor(hr_args, hr_addr);
+    const auto s_xn = TensorAccessor(xn_args, xn_addr);
+
+    // the receive buffers' base addresses (identical on every core of the program)
+    const uint32_t gp_base = get_write_ptr(cb_gp);
+    const uint32_t hpre_base = get_write_ptr(cb_hpre);
+    const uint32_t gx_base = get_write_ptr(cb_gx);
+    const uint32_t rs_base = get_write_ptr(cb_rs);
+    const uint32_t sem_gp = get_semaphore(SEM_GP);
+    const uint32_t sem_gx = get_semaphore(SEM_GX);
+
+    // NoC coordinates of the group's cores (group core g = core g J + j of the column-major order)
+    uint8_t gx[NQ], gy[NQ];
+    for (uint32_t g = 0; g < NQ; ++g) {
+        const uint32_t ci = g * J + j + MHC_CORE_OFF;
+        const coord_t v = get_virtual_coord_from_worker_logical_coord(ci / MHC_GRID_Y, ci % MHC_GRID_Y);
+        gx[g] = v.x;
+        gy[g] = v.y;
+    }
+
+    Noc noc;
+    CircularBuffer cbo(cb_out2), cbp(cb_part), cbhp(cb_hp), cbhr(cb_hr), cbxs(cb_xsend), cbss(cb_ss), cbrb(cb_rb),
+        cbro(cb_rsout), cbon(cb_outn);
+    for (uint32_t i = 0; i < rows + 4; ++i) {
+        DeviceZoneScopedN("MBW-IT");
+        // ---- P(i)
+        if (i < rows) {
+            const uint32_t r = j + i * J, L = i % NQ;
+            cbo.wait_front(CC * N);
+            for (uint32_t cl = 0; cl < CC; ++cl) {
+                const uint32_t c = q * CC + cl;
+                for (uint32_t o = 0; o < N; ++o) {
+                    noc.async_write(cbo, s_s, out_page, {.offset_bytes = (cl * N + o) * out_page},
+                                    {.page_id = (r * N + o) * CT + c});
+                }
+            }
+            cbp.wait_front(U);
+            noc_async_write(get_read_ptr(cb_part), get_noc_addr(gx[L], gy[L], gp_base + q * U * part_page),
+                            U * part_page);
+            noc_async_write_barrier();
+            noc_semaphore_inc(get_noc_addr(gx[L], gy[L], sem_gp), 1);
+            cbo.pop_front(CC * N);
+            cbp.pop_front(U);
+        }
+        // ---- C(i - 1): leader
+        if (i >= 1 && i - 1 < rows && (i - 1) % NQ == q) {
+            const uint32_t m = i - 1, r = j + m * J, slot = m % 3;
+            cbhp.wait_front(1);
+            cbhr.wait_front(1);
+            {
+                // the Sinkhorn logits (columns 8-23) to columns 0-15, zeros in 16-31 (writer_mhc_coef.cpp)
+                volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_hr));
+                for (uint32_t hf = 0; hf < 2; ++hf) {
+                    volatile tt_l1_ptr uint32_t* lo = t + (2 * hf) * 256;
+                    volatile tt_l1_ptr uint32_t* hi = lo + 256;
+                    for (uint32_t row = 0; row < 16; ++row) {
+                        for (uint32_t c = 0; c < 8; ++c) {
+                            lo[row * 16 + c] = lo[row * 16 + 8 + c];
+                            lo[row * 16 + 8 + c] = hi[row * 16 + c];
+                        }
+                        for (uint32_t c = 0; c < 16; ++c) {
+                            hi[row * 16 + c] = 0;
+                        }
+                    }
+                }
+            }
+            noc.async_write(cbhp, s_hp, hp_page, {.offset_bytes = 0}, {.page_id = r});
+            noc.async_write(cbhr, s_hr, hr_page, {.offset_bytes = 0}, {.page_id = r});
+            const uint32_t src = get_read_ptr(cb_hp);
+            for (uint32_t g = 0; g < NQ; ++g) {
+                noc_async_write(src, get_noc_addr(gx[g], gy[g], hpre_base + slot * hp_page), hp_page);
+            }
+            noc_async_write_barrier();
+            const uint32_t sem_hp = get_semaphore(SEM_HP + slot);
+            for (uint32_t g = 0; g < NQ; ++g) {
+                noc_semaphore_inc(get_noc_addr(gx[g], gy[g], sem_hp), 1);
+            }
+            cbhp.pop_front(1);
+            cbhr.pop_front(1);
+        }
+        // ---- M(i - 2)
+        if (i >= 2 && i - 2 < rows) {
+            const uint32_t L = (i - 2) % NQ;
+            cbxs.wait_front(CC);
+            noc_async_write(get_read_ptr(cb_xsend), get_noc_addr(gx[L], gy[L], gx_base + q * CC * x_page),
+                            CC * x_page);
+            noc_async_write_barrier();
+            noc_semaphore_inc(get_noc_addr(gx[L], gy[L], sem_gx), 1);
+            cbxs.pop_front(CC);
+        }
+        // ---- S(i - 3): leader
+        if (i >= 3 && i - 3 < rows && (i - 3) % NQ == q) {
+            const uint32_t slot = (i - 3) % 3;
+            cbss.wait_front(1);
+            cbrb.reserve_back(1);
+            {
+                volatile tt_l1_ptr uint32_t* ss = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_ss));
+                volatile tt_l1_ptr uint32_t* rb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_rb));
+                for (uint32_t t = 0; t < 32; ++t) {
+                    const uint32_t v = ss[tile_word(t, 0)];
+                    const uint32_t b0 = ((t >> 4) * 2) * 256 + (t & 15) * 16;
+                    for (uint32_t k = 0; k < 16; ++k) {
+                        rb[b0 + k] = v;
+                        rb[b0 + 256 + k] = v;
+                    }
+                }
+            }
+            cbrb.push_back(1);
+            cbss.pop_front(1);
+            cbro.wait_front(1);
+            const uint32_t src = get_read_ptr(cb_rsout);
+            for (uint32_t g = 0; g < NQ; ++g) {
+                noc_async_write(src, get_noc_addr(gx[g], gy[g], rs_base + slot * rs_page), rs_page);
+            }
+            noc_async_write_barrier();
+            const uint32_t sem_rs = get_semaphore(SEM_RS + slot);
+            for (uint32_t g = 0; g < NQ; ++g) {
+                noc_semaphore_inc(get_noc_addr(gx[g], gy[g], sem_rs), 1);
+            }
+            cbro.pop_front(1);
+        }
+        // ---- A(i - 4)
+        if (i >= 4 && i - 4 < rows) {
+            const uint32_t r = j + (i - 4) * J;
+            cbon.wait_front(CC);
+            for (uint32_t cl = 0; cl < CC; ++cl) {
+                noc.async_write(cbon, s_xn, outn_page, {.offset_bytes = cl * outn_page},
+                                {.page_id = r * CT + q * CC + cl});
+            }
+            noc_async_write_barrier();
+            cbon.pop_front(CC);
+        }
+    }
+    noc_async_atomic_barrier();
+}
