@@ -7,27 +7,41 @@ Work in progress. Sections below are filled as items finish.
 ## Outcomes (working numbers; final tables at the end of the run)
 
 ### 1. Decode (traced, ms per step (DRAM util); util = (weights + KV bytes per step / 512 GB/s) / step)
-Commit 97057586361: bf16 KV cache (default), bfp8 weights, batch-invariant attention, cross-layer carry 1024 tiles.
+**Final, commit dcf77205c21** (work/final/dcf77205c21/decode*.log, 00:20Z on 12-19): bf16 KV cache, bfp8 weights,
+batch-invariant attention (ATTN_M_EXACT, ATTN_DYN, ATTN_EAGER on), cross-layer carry 1024 tiles, config-ring fix.
 
 | batch \ context | 4096 | 32768 | 262144 |
 |---|---|---|---|
-| 1 | 27.79 (0.917) | 29.04 (0.910) | 38.00 (0.888) |
-| 16 | 46.49 (0.802) | 65.77 (0.790) | does not fit (16 × 262144 bf16 KV = 74 GB) |
+| 1 | **27.83 (0.916)** | **29.06 (0.909)** | **38.14 (0.885)** |
+| 16 | **45.00 (0.829)** | **61.56 (0.844)** | does not fit (16 × 4.6 GB KV); **4 users: 68.19 (0.893)**, 3 users: 58.89 (0.880) |
 
-Floors (ms): b1 25.49 / 26.41 / 33.75; b16 37.29 / 51.97. Part by part (scripts/roofline.py on the chain stamps):
+At 262144 the largest batch that fits is 4 (KV 18.5 GB + weights 12.65 GB of the 32 GB device); it is reported in
+place of 16. Floors (ms): b1 25.49 / 26.41 / 33.75; b16 37.29 / 51.97; b4 at 262144 60.88.
+Tokens/s at these steps: b1 35.9 / 34.4 / 26.2 per user; b16 355.5 / 259.9 total; b4 262144 58.7 total.
 
-| part | b1 4K meas / floor | b1 262K meas / floor | b16 32K meas / floor |
-|---|---|---|---|
-| sliding layers (40) | 20.14 / 19.26 | 20.08 / 19.26 | 35.79 / 29.09 |
-| full layers (8) | 4.48 / 4.15 | 14.74 / 12.40 | 26.57 / 20.79 |
-| program gaps (47) | 0.94 / 0 | 0.94 / 0 | 0.91 / 0 |
-| LM head | 2.12 / 2.09 | 2.12 / 2.09 | 2.13 / 2.09 |
-| outside device stamps | 0.11 | 0.12 | 0.38 |
+Part by part (scripts/roofline.py on the per-layer M-core stamps of the same runs; measured / floor ms):
 
-Where the gap is: b1 — weight stream runs at ~485 GB/s (sliding stream drained at 487 µs/layer vs 465 floor), a
-17 µs/layer tail, the sliding↔full program changes (43–66 µs each, 16 per step; same-kind gaps 1.1 µs).
-b16 — the attention window: attention output arrives ~+260–340 µs after the last QKV tile for sliding layers while
-the M engine's ring holds only ~20 µs of weights, so the weight stream stalls.
+| part | b1 4K | b1 32K | b1 262K | b16 4K | b16 32K | b4 262K |
+|---|---|---|---|---|---|---|
+| sliding layers (40) | 20.14 / 19.26 | 20.11 / 19.26 | 20.09 / 19.26 | 34.48 / 29.09 | 34.31 / 29.09 | 23.68 / 21.22 |
+| full layers (8) | 4.50 / 4.15 | 5.75 / 5.06 | 14.85 / 12.40 | 7.28 / 6.11 | 23.85 / 20.79 | 41.16 / 37.57 |
+| program gaps (47) | 0.97 / 0 | 0.97 / 0 | 0.97 / 0 | 0.93 / 0 | 0.94 / 0 | 0.99 / 0 |
+| LM head | 2.11 / 2.09 | 2.11 / 2.09 | 2.12 / 2.09 | 2.13 / 2.09 | 2.12 / 2.09 | 2.12 / 2.09 |
+| outside device stamps | 0.11 | 0.12 | 0.11 | 0.19 | 0.34 | 0.23 |
+
+Where the gap is (M-core and attention-core stamps; attention agent's analysis 00:40Z):
+- **b1, sliding layers** (+0.88 ms): the M weight stream runs at ~485 GB/s (drained at 487 µs per layer against a 465 µs
+  floor); attention (21 µs) fits inside the 25 µs weight ring, so the reader does not stall.
+- **b1, full layers** (+0.35 ms at 4K, +0.69 at 32K, +2.44 at 262K): the O segment (2048 tiles per core) is ~3× the ring,
+  so the M reader stalls until attention returns; the attention stage reads the full layer's KV at ~69% of the DRAM
+  rate in its window at 32K.
+- **program gaps** (~0.95 ms at every point): the switches between sliding and full attention programs (16 per step,
+  44–70 µs each); same-kind gaps are 1–3 µs (tripwire in test_decode_sweep). A larger kernel-config ring was tried and
+  does not fit (attempt 32).
+- **b16** (+5.4 ms sliding, +1.2–3.1 ms full): the phases of a layer run in series (QKV → attention → O/MLP) and the M
+  ring holds ~20 µs of weights, so DRAM is under-used while attention runs: attention reads its KV at ~91% of the rate
+  in its window, then a ~34 µs tail (reducer, last pieces) leaves DRAM idle; the M engine itself is within 1.2 ms of its
+  floor (M-only chain 27.16 ms at b16 4K).
 
 ### 2. Prefill (seconds; FPU util = tile-matmul FPU floor at HiFi2, 110 cores, 1350 MHz / wall)
 Commit 5f4d6bb8efc, bf16 KV cache, pmm off, 4096-row chunks. Eager is the default path; traced is
