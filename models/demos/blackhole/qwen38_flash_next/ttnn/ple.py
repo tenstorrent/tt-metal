@@ -996,16 +996,20 @@ class Qwen38TTNNPLE:
         )
         _deallocate(stats)
         self.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
-        normalized = ttnn.rms_norm_post_all_gather(
+        # Each branch row has its own norm weight (the checkpoint's [4 * 2560] norm_key / norm_query / norm_conv), but
+        # rms_norm_post_all_gather's gamma broadcasts its row 0 over every row: it would scale all four branches by
+        # branch 0's weight. Take the unit RMS norm and apply the [1,1,4,local] weight elementwise, as the GR read does.
+        unit = ttnn.rms_norm_post_all_gather(
             tensor,
             gathered,
             epsilon=RMS_NORM_EPS,
-            weight=weight,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             compute_kernel_config=self.compute_config,
             dtype=ttnn.bfloat16,
         )
         _deallocate(gathered)
+        normalized = ttnn.multiply(unit, weight, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        _deallocate(unit)
         self._validate_residual(normalized, label="PLE group-norm output")
         return normalized
 
@@ -1249,8 +1253,7 @@ class Qwen38TTNNPLE:
     # ``forward_prepared_rows`` runs the 1-row device PLE on token-major ``[1,rows,4,640]``. The dilated conv reads the
     # window ``[9 history rows | rows new rows]`` with four slices (taps at offsets 0, 3, 6, 9); ``commit_rows``
     # selects the next history ``window[c : c + 9]``, ``c = accepted + 1``, by an exact one-hot multiply/add. The
-    # [1,1,4,640] per-branch norm weight is reused for every token (assumes rms_norm_post_all_gather applies it per
-    # tile row).
+    # [1,1,4,640] per-branch norm weight is multiplied elementwise after the unit norm and broadcast over the tokens.
 
     def allocate_rows_state(self, rows: int, *, history=None) -> Qwen38TTNNPLERowsState:
         return Qwen38TTNNPLERowsState.allocate(self.mesh_device, self.mesh_contract, rows=rows, history=history)
@@ -1338,16 +1341,19 @@ class Qwen38TTNNPLE:
         gathered = ttnn.all_gather(stats, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(stats)
         self.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
-        normalized = ttnn.rms_norm_post_all_gather(
+        # The per-branch weight applied elementwise after the unit norm (see _distributed_group_norm); the
+        # [1,1,4,local] weight broadcasts over the rows (dim 1).
+        unit = ttnn.rms_norm_post_all_gather(
             tensor,
             gathered,
             epsilon=RMS_NORM_EPS,
-            weight=weight,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             compute_kernel_config=self.compute_config,
             dtype=ttnn.bfloat16,
         )
         _deallocate(gathered)
+        normalized = ttnn.multiply(unit, weight, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        _deallocate(unit)
         self._validate_rows_residual(normalized, rows, label="PLE rows group-norm output")
         return normalized
 
