@@ -13,8 +13,10 @@ import tempfile
 from pathlib import Path
 
 from . import launch
+from .profiles import DECODE_AUX
 
 MODULES = {
+    **dict.fromkeys(DECODE_AUX, "tt.bench"),
     "decode": "tt.bench",
     "prompt": "tt.bench_prompt",
     "gdp": "tt.bench_prompt",
@@ -83,12 +85,14 @@ def resolve(argv):
         if not (opt.shadow_v and opt.dual and opt.prefill_4096 and opt.chunk == 4096 and "--parts" in rest):
             raise ValueError("Rolling projection comparison requires mixed GDP, split experts and T4096 profiling")
         rest.extend(["--paired-mode", str(MODE | (1 << 36) | (1 << 62))])
-    if kind == "decode":
+    if kind == "decode" or kind in DECODE_AUX:
+        if kind in DECODE_AUX and opt.users != 16:
+            raise ValueError("Intermediate traces require the 16-slot release worker")
         if striped or opt.users not in (1, 2, 4, 8, 16):
             raise ValueError("Seeded decode uses one physical batch and no long prompt options")
         # The generator reserves enough seeded KV for the measured
         # contexts, replay steps and guard. No prompt or prefix slots.
-        flags = dict(batch=opt.users, trace_bytes=opt.trace_bytes, ring_kib=opt.ring_kib)
+        flags = dict(batch=DECODE_AUX.get(kind, opt.users), trace_bytes=opt.trace_bytes, ring_kib=opt.ring_kib)
         rest.append("--server-weights")
         if opt.page_order:
             flags["page_order"] = opt.page_order

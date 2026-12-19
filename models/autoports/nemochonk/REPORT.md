@@ -1,4 +1,4 @@
-Current item: Check T16 GDP schedule and run release suite with split expansion | Started 2026-12-19T02:07:03Z | Next: Audit per-layer residuals, accuracy, cold prompt and HTTP | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
+Current item: Validate current release layers, add batch-specific device timings | Started 2026-12-19T02:09:54Z | Next: Inspect prefix32 accuracy and cold latency then HTTP | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1794,3 +1794,33 @@ best forward at 17.4036 vs 17.5737 ms. Hardware gain .174 ms.
 For prefill use prefix32 (.034 ms ahead of prefix64 over 28
 layers) on the next accuracy and HTTP checks. Reconsider if the
 new expansion trial wins. CPU 283+7 pass, integration .020 h.
+
+02:07 UTC. 1797646014 061c5cfc34, 21 s. Mean B16 GDP layer
+over L70/36/7 row12 108.093 µs, deeper 107.536, 16-row tile
+101.485, both 103.897. Expect .205 ms across 31 mixed layers
+from the single 16-row tile, near the previous .2–.3 ms estimate.
+Queue paired 149 KiB test with the selected split expansion.
+The queued layer job 1797646036 took the prior commit immediately
+before 150c04e8f2 landed. Keep the numbers separate and repeat
+with the active profile.
+
+02:08 UTC. Eval wall time accounting, estimate .14 h CPU
+development and .06 h board for B2/4/8 combined. The two
+prescribed seeded batches leave intermediate occupancy
+unmatched against the device. Use the same physical decode
+traces at 4096 and 32768 and additionally 65536 for these
+three buckets. Pair these with the unmarked prescribed B1
+and B16 measurements. Differences in context, active expert
+unions, inactive rows and asynchronous dispatch make this
+a host gap estimate, with signed residuals.
+
+02:10 UTC. 1797646036 061c5cfc34, 100 s. Prior controls
+all 504 layer points passed, minimum PCC .9998723 and maximum
+relative residual error 1.41345%. Repeat on selected prefix32.
+Interval measurement and accounting changes .022 h through
+285+7 CPU tests. With B1/B16 only, 18066/47759 GPQA steady
+intervals matched, −.164 ms estimated gap. SWE 29820/40661
+and +.222 ms. Dispatch time share from prompt calls .20%
+and 6.88%. Use the unmarked passes of timing pairs to avoid
+including the cycle-counter overhead. These are preliminary
+controls until the missing buckets are measured.

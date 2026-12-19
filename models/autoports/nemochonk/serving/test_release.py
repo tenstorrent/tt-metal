@@ -107,6 +107,19 @@ class Release(unittest.TestCase):
                     with self.assertRaises(SystemExit):
                         launch.options(args)
 
+    def test_intermediate_replays(self):
+        standard = launch.options(release.STANDARD.server())
+        for b in (2, 4, 8):
+            mod, cmd = release.command(release.options([f"decode-b{b}"]))
+            self.assertEqual(mod, "offline")
+            opt, args = offline.resolve(cmd)
+            self.assertEqual(launch.weight_environment(opt), launch.weight_environment(standard))
+            self.assertEqual(args[0], "tt.bench")
+            self.assertEqual(args[args.index("--batch") + 1], str(b))
+            self.assertIn("65536", args)
+            self.assertIn("--server-weights", args)
+            self.assertNotIn("--profile", args)
+
     def test_commands(self):
         for action, profiles in release.ACTIONS.items():
             for name in profiles:

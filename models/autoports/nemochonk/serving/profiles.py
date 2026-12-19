@@ -109,6 +109,7 @@ class Profile:
         return self.geometry() + self.scheduler() + self.model()
 
 
+DECODE_AUX = {f"decode-b{n}": n for n in (2, 4, 8)}
 STANDARD = Profile("standard", 16, 73728, 589312)
 CONVERSATION = Profile("conversation", 16, 131072, 983040, 32)
 MILLION = Profile("million", 1, 1048576, 1048576)

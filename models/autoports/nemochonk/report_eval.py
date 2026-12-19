@@ -4,7 +4,7 @@
 import argparse
 from pathlib import Path
 
-from .serving.analyze import analyze, read
+from .serving.analyze import analyze, benchmark, read
 from .serving.review import review
 from .serving.scan import scan
 
@@ -29,8 +29,17 @@ def breakdown(raw, audited):
         yield level, original, score
 
 
-def measurements(root):
-    report = analyze(root, {})
+def device_table(jobs):
+    """Resolve controls explicitly to avoid counting the two sides of a marker comparison."""
+    logs = []
+    for job in jobs:
+        control = job / "unmarked"
+        logs.append((control if control.is_dir() else job) / "output.log")
+    return benchmark(logs) if logs else {}
+
+
+def measurements(root, table=None):
+    report = analyze(root, table or {})
     task = report["task"]
     data = read(root / task / "summary.json")
     if not data or not report["complete_metrics"]:
@@ -67,6 +76,7 @@ def measurements(root):
     return dict(
         name=root.name,
         task=task,
+        calls=flags["captures"],
         score=score,
         original=original,
         levels=list(breakdown(data["raw"], data["audited"]) if swe else breakdown(data, data)),
@@ -118,8 +128,40 @@ def render(items):
             f"| {r['excess_prefill_tokens']} | {r['preemptions']:.0f} | {r['http']['wall_without_http_s']:.2f} | {flags} |"
         )
 
+    yield ""
+    yield "| Run | Calls | Cached tokens/call | Prefill calls (s) | Share of wall | Share of dispatch time | Steady steps matched | Served ms | Device ms | Est. gap ms |"
+    yield "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+    for row in items:
+        r = row["report"]
+        b = r["benchmark"]
+        matched = b["matched_steps"]
+        steady = sum(c.get("steady_steps", 0) for c in r["buckets"].values())
+        intervals = r["intervals_s"]
+        prefill = intervals.get("prefill_to_next", 0)
+        fraction = prefill / sum(intervals.values())
+        per_call = r["cached_prompt_tokens"] / row["calls"]
+        times = " | ".join(
+            f"{b[k]:.4f}" if matched else "—"
+            for k in ("matched_step_ms", "estimated_device_step_ms", "estimated_gap_ms")
+        )
+        yield (
+            f"| {row['task']} {row['name']} | {row['calls']} | {per_call:.1f} | {r['prefill']['call_s']:.2f} "
+            f"| {r['prefill_call_wall_fraction']:.2%} | {fraction:.2%} | {matched}/{steady} | {times} |"
+        )
+    yield ""
+    yield (
+        "Prefill calls measure adapter wall time. Dispatch share estimates device occupancy from step starts, including any waits before the next dispatch. "
+        "The estimated host gap subtracts the nearest measured seeded decode at the same physical batch and sampling path from steady server intervals. "
+        "The signed difference includes context, routing, padding and overlap effects. Missing matches are excluded."
+    )
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("jobs", nargs="+", type=Path)
-    print("\n".join(render([measurements(root) for root in parser.parse_args().jobs])))
+    parser.add_argument(
+        "--bench", type=Path, nargs="+", default=[], help="Release decode job folders for the host gap estimate"
+    )
+    args = parser.parse_args()
+    table = device_table(args.bench)
+    print("\n".join(render([measurements(root, table) for root in args.jobs])))
