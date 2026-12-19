@@ -138,6 +138,21 @@ inline void store_tiles() {
 
 template <uint32_t Id, uint32_t Block = 8>
 inline void gate_and_up() {
+#ifdef INK_MOE_ORDER_PAIR
+    // Gate and up at the same K share a copy of the input faces.
+    // Each read burst contains four adjacent K pairs.
+    static_assert(Block == 8 && (Id == 1 || Id == 51));
+    DataflowBuffer weights(Id);
+    init_precise<0, Id, 2>();
+    tile_regs_acquire();
+    for (unsigned k = 0; k < 72; k += 4) {
+        weights.wait_front(8);
+        for (unsigned j = 0; j < 4; ++j) {
+            precise_product<0, Id, 2>(k + j, 2 * j, 0);
+        }
+        weights.pop_front(8);
+    }
+#else
 #ifdef INK_MOE_PLANES
     init_precise<0, Id>();
 #else
@@ -147,6 +162,7 @@ inline void gate_and_up() {
     tile_regs_acquire();
     project_into<0, Id, Block, true>(0);
     project_into<0, Id, Block, true>(1);
+#endif
 }
 
 inline void compute(uint32_t worker) {
@@ -238,7 +254,9 @@ inline void compute(uint32_t worker) {
 #ifndef INK_MOE_OUTER
     count.pop_front(1);
 #endif
-#ifdef INK_MOE_CACHE
+#ifdef INK_MOE_ORDER_PAIR
+    clear_masks<32>();
+#elif defined(INK_MOE_CACHE)
     clear_masks<24>();
 #endif
     for (uint32_t wave = 0; wave < waves; ++wave) {

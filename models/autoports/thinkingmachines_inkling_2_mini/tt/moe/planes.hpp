@@ -42,6 +42,15 @@ __attribute__((noinline)) inline void ink_select_low_tile([[maybe_unused]] unsig
 #if defined(INK_MOE_SEPARATE_LOW) && !defined(INK_MOE_WEIGHT_MASK)
 #error "Separate low terms require sparse weight masks"
 #endif
+#ifdef INK_MOE_ORDER_PAIR
+#if !defined(INK_MOE_WEIGHT_MASK) || !defined(INK_MOE_FOLD_PAIR) || defined(INK_MOE_RESIDENT) || \
+    defined(INK_MOE_MASK_BATCH) || defined(INK_MOE_FOLD) || defined(INK_MOE_W13)
+#error "Ordered column pairs use the decoder interleaved stream and individual RHS masks"
+#endif
+#if !defined(INK_MOE_FIRST_LOW) && !defined(INK_MOE_DIRECT_LOW)
+#error "Ordered column pairs require a 16-page mask slot"
+#endif
+#endif
 #ifdef INK_MOE_MASK_BATCH
 namespace ckernel {
 // matmul_block_k keeps the RHS stationary. Here each group of
@@ -214,6 +223,16 @@ __attribute__((noinline)) void masked_input(const uint32_t* __restrict__ src, ui
 #if defined(INK_MOE_RESIDENT) && !defined(INK_MOE_W13_COLUMNS)
 #error "The two-column ring layout is fixed through W13 and W2"
 #endif
+// The paired decoder uses the same 16-page layout through W13 and
+// W2. For the single-column W2 only the even RHS pages are live.
+template <unsigned Columns>
+constexpr unsigned mask_stride =
+#ifdef INK_MOE_ORDER_PAIR
+    2;
+#else
+    Columns;
+#endif
+
 #ifdef TRISC_PACK
 // CB60 was cleared once. Its nonzero rows always follow the same
 // pattern. Refresh exactly 2 KiB for each 16 KiB of sparse tiles.
@@ -227,7 +246,7 @@ __attribute__((noinline)) void weight_masks(const uint32_t* __restrict__ src, ui
             auto lo = __riscv_vle32_v_u32m8(src + c * 512 + base, 32);
             auto hi = __riscv_vle32_v_u32m8(src + c * 512 + base + 32, 32);
             auto* p = dst + c * 512 + base;
-            constexpr unsigned step = Columns * 512 + 8;
+            constexpr unsigned step = mask_stride<Columns> * 512 + 8;
 #ifndef INK_MOE_FIRST_LOW
             __riscv_vse32_v_u32m2(p + 0 * step, __riscv_vget_v_u32m8_u32m2(lo, 0), 8);
 #endif
@@ -248,7 +267,7 @@ __attribute__((noinline)) void weight_masks(const uint32_t* __restrict__ src, ui
 #endif
                 const unsigned row = base + 8 * k;
                 auto v = __riscv_vle32_v_u32m2(src + c * 512 + row, 8);
-                __riscv_vse32_v_u32m2(dst + (Columns * k + c) * 512 + row, v, 8);
+                __riscv_vse32_v_u32m2(dst + (mask_stride<Columns> * k + c) * 512 + row, v, 8);
             }
 #endif
         }
@@ -273,7 +292,7 @@ inline void packed_weights(uint32_t x, uint32_t w, uint32_t dst) {
 #endif
     // Two weight columns free the first two slots for input faces.
 #if defined(INK_MOE_FIRST_LOW)
-    constexpr bool reuse = Columns == 2;
+    constexpr bool reuse = mask_stride<Columns> == 2;
 #else
     constexpr bool reuse = false;
 #endif
@@ -289,7 +308,7 @@ inline void packed_weights(uint32_t x, uint32_t w, uint32_t dst) {
         input = DataflowBuffer(X).get_tile_address(x);
     }
 #else
-    constexpr unsigned pages = 8 * Columns;
+    constexpr unsigned pages = 8 * mask_stride<Columns>;
 #endif
     split.reserve_back(pages);
 #ifdef TRISC_PACK
@@ -338,14 +357,14 @@ inline void packed_weights(uint32_t x, uint32_t w, uint32_t dst) {
     constexpr unsigned start = 0;
 #endif
     for (unsigned k = start; k < 8; ++k) {
-        matmul_block<true>(60, 60, high, k * Columns, dst, 0, Columns, 1, 1);
+        matmul_block<true>(60, 60, high, k * mask_stride<Columns>, dst, 0, Columns, 1, 1);
     }
 #endif
 #elif defined(INK_MOE_MASK_BATCH)
     masked_block<X, Columns>(x, dst);
 #else
     for (unsigned k = 0; k < 8; ++k) {
-        matmul_block<true>(X, 60, x, k * Columns, dst, 0, Columns, 1, 1);
+        matmul_block<true>(X, 60, x, k * mask_stride<Columns>, dst, 0, Columns, 1, 1);
     }
 #endif
     split.pop_front(pages);

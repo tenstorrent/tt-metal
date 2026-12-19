@@ -173,6 +173,23 @@ def program(
     if early and writer_rows:
         flags.append(("INK_MOE_EARLY", "1"))
     flags.extend(("INK_MOE_" + name, "1") for name in diagnostic)
+    pair = "ORDER_PAIR" in diagnostic
+    if pair:
+        need = {"CACHE", "AHEAD", "WEIGHT_MASK", "WIDE_LOAD"}
+        incompatible = {"FOLD", "MASK_BATCH", "W13", "FOLD_PAIR", "PUSH", "TWIN", "TANDEM"}
+        if (
+            not early
+            or not writer_rows
+            or mask_low
+            or planes != 8
+            or expert_sum
+            or fine_a
+            or not need.issubset(diagnostic)
+            or incompatible.intersection(diagnostic)
+            or not {"FIRST_LOW", "DIRECT_LOW"}.intersection(diagnostic)
+        ):
+            raise ValueError("Ordered pairs require early wide-load weight masks with first or direct low terms")
+        flags.append(("INK_MOE_FOLD_PAIR", "1"))
     if "FOLD_LINE" in diagnostic:
         flags.append(("INK_MOE_LINE_ROWS", str(min(rows, 3))))
     extra = [addresses[2]] if writer_rows else []
@@ -224,12 +241,13 @@ def program(
             raise ValueError("Expert planes require XA and unsplit gate/up readers")
         compute.enable_trisc2_rvv = True
         flags.append(("INK_MOE_PLANES", "8"))
-        scratch.append(buffer(cores, 60, ttnn.bfloat16, 24))
+        scratch.append(buffer(cores, 60, ttnn.bfloat16, 32 if pair else 24))
     if {"ROWCAST", "ROWSEND"}.intersection(diagnostic) and "FORWARD" not in diagnostic:
         if not writer_rows:
             raise ValueError("Row exchange requires trimmed waves")
-        # Masked experts already occupy the CB3 scratch.
-        scratch.append(buffer(cores, 55 if planes == 8 else 3, ttnn.bfloat16, 32 if planes == 8 else 24))
+        # Pairs place sparse masks on the 32-page ring instead.
+        pages = 32 if planes == 8 and not pair else 24
+        scratch.append(buffer(cores, 55 if planes == 8 else 3, ttnn.bfloat16, pages))
     return ttnn.ProgramDescriptor(
         kernels=[
             kernel(

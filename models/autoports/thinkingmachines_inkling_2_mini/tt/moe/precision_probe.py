@@ -412,6 +412,15 @@ def main():
             or not {"CACHE", "AHEAD"}.issubset(flags)
         ):
             ap.error("WEIGHT_MASK requires --planes 8, CACHE+AHEAD, and --mask-low, SEPARATE_LOW or DIRECT_LOW")
+        if "ORDER_PAIR" in flags and (
+            not {"FIRST_LOW", "DIRECT_LOW"}.intersection(flags)
+            or "WIDE_LOAD" not in flags
+            or {"MASK_BATCH", "W13", "PUSH"}.intersection(flags)
+            or args.parts
+            or args.expert_sum
+            or args.fold
+        ):
+            ap.error("ORDER_PAIR needs direct or first low terms with wide loads")
         readers = {"TANDEM", "TWIN"}
         if len(flags & readers) > 1:
             ap.error("Select only one of TANDEM and TWIN")
@@ -445,6 +454,7 @@ def main():
                 "SEPARATE_LOW",
                 "FIRST_LOW",
                 "DIRECT_LOW",
+                "ORDER_PAIR",
             }
             - {
                 "AHEAD",

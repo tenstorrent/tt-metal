@@ -159,6 +159,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 04:02 | Pair consecutive decoder W2 products | 0.07 | 0.06 | Ordered host checks passed for 1,320,547 additions under both schedules. Ordinary narrow and wide instruction streams unchanged. |
 | 04:06 | Add lane-zero control after ordered baselines | 0.03 | 0.02 | All 12 planned prefill cases bound to the expected low modes, plus narrow CLI validity. |
 | 04:10 | Exchange only expanded B1 rows | 0.06 | 0.03 | Probe only. The host checked 224M active BF16 lanes and all five processor images remain identical with this option off. |
+| 04:13 | Pair ordered decoder gate and up | 0.08 | 0.04 | Probe only. All five processors compiled for first-lane and direct low products. The host checked 87,750 masked tiles and disabled instruction streams. |
 
 ### Device results on 8f3296e606b
 
@@ -1036,3 +1037,9 @@ The ordered comparison now appends FIRST_LOW to SEPARATE_LOW and DIRECT_LOW. The
 On the isolated folded probe, `FOLD_ONE` moves the dense low correction from row 24 to row 8 of each W2 activation tile. Its addition still follows the balanced eight-way reduction. W13 keeps its ordinary layout. The compact B1 transfers require one token and a single wave, so each worker may publish into its own slot after the initial fence retires the earlier user of CB47. A pull costs 800 B per stripe, `ONE_SPLIT` reads two 288 B face fragments, and `ONE_SEND` sends 800 B to each consumer before the same publication fence. Inactive activation rows cannot affect any consumed matrix row.
 
 Each receiver needs 57,600 or 41,472 B instead of 147,456 B. At 43.2 GB/s per endpoint the payload bounds are 1.33 or 0.96 µs versus 3.41 µs, excluding requests and congestion. Even an ideal gain of 2.45 µs across 36 folded visits removes only 0.088 ms from a token. A host address sweep with sentinels checked 223,948,800 active BF16 lanes, the reduction order and all 72 worker locations. All five processors compile for all three options, with no change to ordinary folded instruction words. Board timings and exactness remain pending.
+
+### Sharing ordered gate and up inputs
+
+In the decoder probe, ORDER_PAIR reuses the folded four-pair gate/up layout while retaining the original serial K order. The 32-page mask ring holds two slots of 16 pages apiece. The FIRST_LOW layout uses pages 0 and 1 for the two input tiles. DIRECT_LOW instead uses two independent destinations. Every W2 block retains the same stride between mask planes, accessing only the even RHS pages. The probe swaps the 32 and 24-page allocations when ROWSEND is active to keep the original total scratch size.
+
+Per active expert wave this halves W13 mask handoffs from 144 to 72 and removes 144 KiB of input reads and 216 KiB of input writes in FIRST_LOW. An ideal 32-byte/cycle L1 port saves 5.12 µs of writes per wave. The matrix floors stay at 81.92 µs for FIRST_LOW or 92.16 µs for DIRECT_LOW. Target a 15 µs gain per wave plus a separately measured reduction from the existing row exchange. A host address sweep checked both starting slot parities, W13, live tails of one to eight W2 slots and 87,750 alternating sparse weight pages without intermediate clearing. Native compilation retained all five ordinary FIRST_LOW instruction streams. No graph changes are enabled.
