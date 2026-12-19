@@ -19,8 +19,6 @@ class _StepMixin:
     """GptOssBatchedDFlashForCausalLM (vllm_batched.py) methods: decode-step bookkeeping and the round queued ahead."""
 
     def _drop_ahead(self, why="other"):
-        if self._ahead is not None and self._ahead.get("dl") and self._dlh is not None:
-            self._dlh.dropped(self, self._ahead)  # (DFLASH_DEV_LOOK: its history writes are unknown to the host)
         if self._ahead is not None:
             k_ = f"drop_{why}_{'b1' if self._ahead.get('b1') else 'L%d' % len(self._ahead.get('rows') or ())}"
             self._lstat[k_] = self._lstat.get(k_, 0) + 1
@@ -88,9 +86,6 @@ class _StepMixin:
                         b_["b2"] = [inv[u] for u in b_["b2"]]
                     if ah.get("col"):
                         ah["col"] = {inv[u]: v for u, v in ah["col"].items()}
-                    for k_ in ("dl_lo", "dl_looks"):
-                        if ah.get(k_):
-                            ah[k_] = {inv[u]: v for u, v in ah[k_].items()}
                     if ah.get("looks"):
                         ah["looks"] = {inv[u]: v for u, v in ah["looks"].items() if u in inv}
                     if ah.get("fold"):

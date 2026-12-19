@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The model's construction and warmup: the 32-user runner and its lanes, the batch-1 / two-user runners and their
-seeding, DFLASH_KVX / DFLASH_L1_FENCE / DFLASH_DEV_LOOK setup, round-trace capture and the prefill warmups."""
+seeding, DFLASH_KVX / DFLASH_L1_FENCE setup, round-trace capture and the prefill warmups."""
 
 import os
 
@@ -11,25 +11,16 @@ from loguru import logger
 
 import ttnn
 
-from . import devlook as _dl
 from .vllm import DRAFT_WINDOW, K
 from .vllm_batched_config import (
     B1,
     B1TAB,
     B2,
-    DEV_LOOK,
     KQ,
     KVX,
     L1_FENCE,
     LANE4,
-    LANE4_LOOK,
-    LANE_LOOK,
     LANES,
-    LOOKUP,
-    LOOKUP_EXPLORE,
-    LOOKUP_MIN,
-    LOOKUP_N,
-    LOOKUP_SURE,
     MAX_USERS,
     RING,
     SEL,
@@ -79,8 +70,6 @@ class _BuildMixin:
                 self._lanes[L] = BatchedDFlashRunner(self, model, self._pt[:L].clone(), kv, users=L,
                                                      window=DRAFT_WINDOW, block=r.block, share=r)  # fmt: skip
                 logger.info(f"gpt-oss batched DFlash: lowest resident L1 after the {L}-user lane: {low()}")
-        if DEV_LOOK:
-            self._dev_look_setup(model, args)
         if os.environ.get("DFLASH_FASTADD", "1") == "1":
             _install_fastadd()
         self._spare = USERS  # the spare drafter cache (rows that hold no request)
@@ -350,31 +339,6 @@ class _BuildMixin:
                                    mesh_mapper=ttnn.ReplicateTensorToMesh(v.mesh))  # fmt: skip
             ttnn.copy_host_to_device_tensor(host, v.swa_page_table)
             self._b1_swp = None
-
-    def _dev_look_setup(self, model, args):
-        """(DFLASH_DEV_LOOK) the device histories / gate state and each eligible lane's lookup tensors (before any lane
-        round runs: the eager rounds and the traces include the lookup programs)."""
-        from .batched import SAMPLE as _samp_
-
-        why = [n for n, c in (("DFLASH_LOOKUP", LOOKUP), ("DFLASH_LANE_LOOK", LANE_LOOK),
-                              ("DFLASH_LOOKUP_N 4", LOOKUP_N == 4)) if not c]  # fmt: skip
-        lanes = {L: ln for L, ln in self._lanes.items()
-                 if (ln.block == K + 1 and getattr(ln.lane, "tail_ok", False))
-                 or (_samp_ and not getattr(ln.lane, "tail_ok", False) and 1 < ln.block <= K + 1
-                     and (ln.block == K + 1 or LANE4_LOOK))}  # fmt: skip
-        if why or not lanes:
-            logger.warning(f"gpt-oss batched DFlash: DFLASH_DEV_LOOK off (needs {why or 'an eligible lane'})")
-            return
-        assert LOOKUP_MIN == _dl.LOOKUP_MIN and LOOKUP_SURE == _dl.LOOKUP_SURE and LOOKUP_EXPLORE == _dl.LOOKUP_EXPLORE
-        shared = _dl.DevLookShared(model.mesh_device, USERS, int(args.max_seq_len) + 16)
-        for ln in lanes.values():
-            _dl.lane_enable(ln, shared)
-        self._dlh = _dl.DevLookHost(shared)
-        self._lstat["dlk"] = self._dlh.stats  # (printed with the lookup stats)
-        logger.info(
-            f"gpt-oss batched DFlash: DFLASH_DEV_LOOK on lanes {sorted(lanes)}: {USERS} histories of "
-            f"{shared.hmax} positions, patch {_dl.PW} words/row, scan {_dl.SCAN or 'all'}"
-        )
 
     def _seed_round_inputs(self):
         """Every row a padding row (position 0, the null KV block, the spare drafter cache), in every lane."""

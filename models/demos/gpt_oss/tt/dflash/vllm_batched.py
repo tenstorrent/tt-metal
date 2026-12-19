@@ -169,7 +169,6 @@ class GptOssBatchedDFlashForCausalLM(
         self._le_block = (
             False  # (LANE_EARLY) a lookup candidate at the early round's anchors: next round the host's way
         )
-        self._dlh = None  # (DFLASH_DEV_LOOK) the host's view of the device lookup state (devlook.DevLookHost)
         self._pf_n = 0  # (LANE_EARLY) prefill calls so far
         self._lanes = {}  # users per pass -> BatchedDFlashRunner (the 32-user one owns the drafter)
         self._prefill_queue = None  # (slot, prompt length) per single-user prefill of the current prefill call

@@ -95,7 +95,6 @@ from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 from models.tt_transformers.tt.load_checkpoints import reverse_permute, reverse_permute_1d
 
 from ..weight_source import dense_rounded_tag
-from . import devlook as _devlook
 from .draft import draft_snapshot, load_draft_config
 
 TILE = ttnn.TILE_SIZE
@@ -2632,11 +2631,10 @@ def _tail_draft(r, pk):
                        memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     v_tokens = ttnn.empty([1, rows], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
                           memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
-    # (DFLASH_DEV_LOOK: the lookup drafts from the round's device lookup result rows, not the host-written look)
-    look, dfs = (r.lane.dl_res, [("TAIL_DEVLOOK", "1")]) if getattr(r.lane, "dl", None) is not None else (r.look, [])
+    look = r.look
     rt = [g[0].buffer_address(), look.buffer_address(), r.d_tokens.buffer_address(), d_tok.buffer_address(),
           v_tokens.buffer_address(), g[1].buffer_address()] + thr  # fmt: skip
-    _tail_op(1, r, am, [*g, look, r.d_tokens, d_tok, v_tokens], g[0], rt, 2 * 2048 + 4096 + 2048 + rows * 8 + 128, dfs)
+    _tail_op(1, r, am, [*g, look, r.d_tokens, d_tok, v_tokens], g[0], rt, 2 * 2048 + 4096 + 2048 + rows * 8 + 128)
     for t in g:
         t.deallocate(True)
     return d_tok, v_tokens
@@ -3002,9 +3000,6 @@ class BatchedDFlashRunner:
         if getattr(self.lane, "tail_ok", False):
             return self._round_pass_fused()
         self._unpack()
-        dl = getattr(self.lane, "dl", None) is not None
-        if dl:  # (DFLASH_DEV_LOOK on the unfused / DFLASH_SAMPLE path: the device lookup writes the look tile itself)
-            _devlook.start(self)
         rot = self._rot_mats()  # (the draft block's positions are the verify block's: one cos / sin for the round)
         d_out = self.draft.draft(self.d_tokens, self.pos, rot, self.bound)
         d_tok, v_tokens = self._draft_tail(d_out)
@@ -3054,8 +3049,6 @@ class BatchedDFlashRunner:
             _lane_tree_walk(self, d_tok, v_tok)
             _lane_kv_move(self)
         self._next_inputs(d_tok, v_tok)
-        if dl:  # (DFLASH_DEV_LOOK: the emitted tokens (sampled or argmax) into the history, the gate EMAs)
-            _devlook.end(self, d_tok, v_tok, self.kcap if LANE_KCAP else None)
         return d_tok, v_tok
 
     def _draft_tail(self, d_out, free=True):
@@ -3096,9 +3089,6 @@ class BatchedDFlashRunner:
         """_round_pass with DFLASH_TAIL_FUSE: the unpack, each argmax combine (+ the glue / the acceptance) in one
         program each (one all-gather of the packed (value, index) per combine); the same outputs bit for bit."""
         _tail_unpack(self)
-        dl = getattr(self.lane, "dl", None) is not None
-        if dl:  # (DFLASH_DEV_LOOK: this round's lookup from the device history, before the draft tail reads it)
-            _devlook.start(self)
         rot = self._rot_mats()
         pk = self.draft.draft(self.d_tokens, self.pos, rot, self.bound)
         d_tok, v_tokens = _tail_draft(self, pk)
@@ -3113,8 +3103,6 @@ class BatchedDFlashRunner:
         v_tok = _tail_accept(self, pk, d_tok)
         for t in pk:
             t.deallocate(True)
-        if dl:  # (DFLASH_DEV_LOOK: the accepted tokens into the history, the gate EMAs)
-            _devlook.end(self, d_tok, v_tok, self.kcap if LANE_KCAP else None)
         return d_tok, v_tok
 
     def _next_inputs(self, d_tok, v_tok):

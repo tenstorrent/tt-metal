@@ -8,7 +8,6 @@ import os
 
 from loguru import logger
 
-from . import devlook as _dl
 from .vllm import DRAFT_WINDOW, K
 
 USERS = 32  # the runner's users per pass (8-row blocks, 256-row passes)
@@ -64,14 +63,6 @@ LANE_EARLY = os.environ.get("DFLASH_LANE_EARLY", "1") == "1"
 # round, the last one enqueued on any lane since no prefill, had every row live and wrote on the device exactly the
 # (token, position) each row starts from now (as the early round would use them; rows keep that round's lane order)
 INSKIP = os.environ.get("DFLASH_INSKIP", "1") == "1"
-# (DFLASH_DEV_LOOK, with DFLASH_LOOKUP) lane rounds take their prompt-lookup drafts from a lookup on the device
-# (dflash/devlook.py: a token history per request on the device, appended by each round's acceptance; the lookup and its
-# acceptance gate run at the start of each round) instead of the host's _lookup: a round queued early (LANE_EARLY) has
-# them too, so lookup rows no longer hold early enqueue back. The host reads which rows took a lookup from the round's
-# drafts (a flag in the rows no one reads) and keeps its bookkeeping from them. TAIL_FUSE lanes (8-row blocks) and the
-# unfused DFLASH_SAMPLE round (blocks <= 8 rows; the start program writes the look tile; the end program appends the
-# emitted tokens, sampled or argmax). Batch-1 / two-user rounds keep the host lookup. Off by default. devlook_design.md
-DEV_LOOK = _dl.DEV_LOOK
 # the KV cache's token budget over all users (the plugin's default is one 131K user, ~14 users at 8K + 1K: the rest
 # queue for blocks and wait seconds for their first token)
 KV_TOKENS = int(os.environ.get("DFLASH_KV_TOKENS", "0"))

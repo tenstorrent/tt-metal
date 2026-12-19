@@ -117,11 +117,6 @@ class _B1Mixin:
         if TABSTAT:
             self._tabstat("tab_dt", t_)
 
-    def _dl_b1(self, us):
-        """(DFLASH_DEV_LOOK) rows run batch-1 / two-user rounds: their host gate state moves on without the device's."""
-        if self._dlh is not None:
-            self._dlh.st_stale.update(self._phys[u] for u in us)
-
     def _collect_b2(self, pending):
         """{row: RetainedProposal} of a two-user round (its event already waited for)."""
         from .two_user import R as R2
@@ -186,7 +181,6 @@ class _B1Mixin:
         tokens} of the rows that verify lookup tokens this round."""
         b2 = self._b2
         us = sorted(rows)
-        self._dl_b1(us)
         tables = ([self._pt[u].clone() for u in us], [self._phys[u] for u in us])
         old = self._b2_tables
         if old is None or any(not torch.equal(a, b) for a, b in zip(tables[0], old[0])):
@@ -255,7 +249,6 @@ class _B1Mixin:
     def _launch_b1(self, u, anchor, pos):
         """Queue row u's round on the batch-1 runner. Returns (row, host result, event)."""
         r = self._b1
-        self._dl_b1((u,))
         self._b1_page_table(self._pt[u], u)
         self._b1_draft_table(self._phys[u])
         self._b1_swa(self._phys[u])

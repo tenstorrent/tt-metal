@@ -135,7 +135,6 @@ class _RoundsMixin:
         if self._b1 is not None and len(rows) <= B1_ROWS:
             subs = [self._launch_b1(u, *rows[u]) for u in sorted(rows)]
             return dict(rows=dict(rows), subs=subs, event=subs[-1][2], users=1, b1=True, t0=time.perf_counter())
-        dl_lo = dl_seq = None
         isk_order = None
         if COMPACT:  # lane row j runs slot order[j]: the smallest lane holding as many rows as are live
             # (DFLASH_BA_SORT: longest context first, so each block-attention program's users have similar
@@ -167,16 +166,7 @@ class _RoundsMixin:
         else:
             r._set_inputs(starts, lasts)
         looks = {}
-        if self._dlh is not None and getattr(r.lane, "dl", None) is not None:
-            # (DFLASH_DEV_LOOK: the round looks up on the device; the host uploads the lane's row -> history map and
-            # what the device histories lack)
-            sl_ = (
-                (list(order) + [None] * (U - len(order)))
-                if COMPACT
-                else [u if live[u] else None for u in range(U)]
-            )
-            dl_lo, dl_seq = self._dlh.prepare(self, r, sl_, rows)
-        elif LOOKUP and LANE_LOOK and (r.block == K + 1 or (LANE4_LOOK and r.block > 1)):
+        if LOOKUP and LANE_LOOK and (r.block == K + 1 or (LANE4_LOOK and r.block > 1)):
             lk = None
             for u in rows:
                 if self._hist[u] is None:
@@ -212,8 +202,6 @@ class _RoundsMixin:
             pf=self._pf_n,
             lseq=self._lseq,
         )
-        if dl_lo is not None:
-            out_.update(dl=True, dl_lo=dl_lo, dl_seq=dl_seq)
         return out_
 
     def _collect(self, pending, cb=None):
@@ -406,17 +394,10 @@ class _RoundsMixin:
             d_ = [dr[i * U + col[u]] for i in range(1, B_)]
             p_ = [post[i * U + col[u]] for i in range(B_)]
             out[u] = RetainedProposal(rows[u][0], rows[u][1], d_, p_)
-        dl_looks = None
-        if (
-            pending.get("dl") and self._dlh is not None
-        ):  # (DFLASH_DEV_LOOK: the device's lookup choices, history writes)
-            from .batched import LANE_KCAP as _lk_
-
-            dl_looks = self._dlh.collect(self, pending, out, dr, col, U, B_, _lk_ and pending.get("kcap") is not None)
         if INSKIP and LANE_EARLY:
             self._inskip_note(pending, out, U, col, B_)
         if LOOKUP and LANE_LOOK:
-            looks = dl_looks if dl_looks is not None else (pending.get("looks") or {})
+            looks = pending.get("looks") or {}
             for u, p in out.items():
                 a = p.accepted() + 1
                 look = looks.get(u)
@@ -552,11 +533,6 @@ class _RoundsMixin:
             return None
         self._b2_dev = None  # (as _launch_impl: any other launch invalidates the two-user round's device inputs)
         r.set_look(None)
-        dl_ = (
-            self._dlh.early(ahead)
-            if self._dlh is not None and getattr(r.lane, "dl", None) is not None and ahead.get("dl")
-            else None
-        )  # (DFLASH_DEV_LOOK: the early round looks up on the device too)
         self._lseq = getattr(self, "_lseq", 0) + 1  # (DFLASH_INSKIP: lane rounds enqueued)
         host, event = r._enqueue_round()
         s["rounds"] += 1
@@ -577,8 +553,6 @@ class _RoundsMixin:
             early=True,
             lseq=self._lseq,
         )
-        if dl_ is not None:
-            pending.update(dl=True, dl_lo=dl_[0], dl_seq=dl_[1])
         self._last_launch = pending
         return pending
 
@@ -614,8 +588,7 @@ class _RoundsMixin:
             LOOKUP
             and LANE_LOOK
             and (r.block == K + 1 or (LANE4_LOOK and r.block > 1))
-            and getattr(r.lane, "dl", None) is None
-        ):  # (DFLASH_DEV_LOOK: the device looks up for the early round)
+        ):
             # (would the host's round have had lookup drafts? then the next round goes the host's way; the probe
             # leaves the lookup gate's state as it was)
             for u, (tok, pos) in nxt.items():

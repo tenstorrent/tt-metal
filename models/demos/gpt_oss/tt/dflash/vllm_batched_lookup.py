@@ -122,8 +122,6 @@ class _LookupMixin:
     def _hist_set(self, u, p0, toks):
         """Row u's tokens from position p0 on are toks (drops what followed); index the new end positions."""
         h = self._hist[u]
-        if self._dlh is not None:
-            self._dlh.touch(self._phys[u], p0)
         if p0 > len(h):  # (a gap: positions the host never saw; stop looking up for this request)
             self._hist[u] = self._lidx[u] = None
             return
