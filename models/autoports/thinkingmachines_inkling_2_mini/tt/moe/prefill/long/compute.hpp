@@ -35,7 +35,9 @@ inline void move(const volatile Compact* plan, uint32_t block, uint32_t n, float
 #endif
 
 inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
+#ifndef INK_MOE_FOLD_GRID
     tilize_rows<7>();
+#endif
 #ifdef INK_MOE_PHASES
     lap<1>();
 #endif
@@ -160,7 +162,9 @@ inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
     mul_unary_tile(0, down_factor);
     ink_residual_tile<true>(0);
     store_tiles<46>();
+#ifndef INK_MOE_FOLD_GRID
     DataflowBuffer(0).pop_front(72);
+#endif
 #ifdef INK_MOE_PHASES
     lap<3>();
 #endif

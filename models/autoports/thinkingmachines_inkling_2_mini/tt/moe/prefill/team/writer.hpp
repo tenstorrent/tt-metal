@@ -3,6 +3,9 @@
 #pragma once
 
 #include "dispatch.hpp"
+#if defined(INK_MOE_FOLD_GRID) || defined(INK_MOE_FOLD_LOCAL)
+#include "fold_grid.hpp"
+#endif
 #if defined(INK_MOE_RESTORE_DM) || defined(INK_MOE_SCATTER_DM)
 #include "exchange.hpp"
 #endif
@@ -119,9 +122,17 @@ inline uint32_t write(
         source.pop_front(1);
         mark(21 + 6 * i);
     };
+#ifdef INK_MOE_FOLD_GRID
+    FoldGrid input{.noc = {}, .worker = worker};
+    input.init();
+#endif
     for (uint32_t i = 0; i < waves; ++i) {
         const uint32_t b = start + wave_index(i, worker, waves);
         const uint32_t n = plan->length[b];
+#ifdef INK_MOE_FOLD_GRID
+        mark(18 + 6 * i);
+        input.gather(dense, plan, b, blocks, cache);
+#else
         dense.reserve_back(72);
         mark(18 + 6 * i);
 #ifdef INK_MOE_SPLIT_X
@@ -169,6 +180,7 @@ inline uint32_t write(
         }
 #endif
         dense.push_back(72);
+#endif
         mark(19 + 6 * i);
         if (i >= 2) {
             send(i - 2);
@@ -189,6 +201,9 @@ inline uint32_t write(
         send(waves - 2);
     }
     send(waves - 1);
+#ifdef INK_MOE_FOLD_GRID
+    noc.async_atomic_barrier();
+#endif
     mark(9);
     grid.barrier(4, []() {});
     mark(10);
@@ -204,6 +219,16 @@ inline uint32_t write(
 #ifdef INK_MOE_TIMES
     uint32_t elapsed = 0;
 #endif
+#ifdef INK_MOE_FOLD_LOCAL
+    noc.async_write_zeros(activation, 72 * 2048);
+    noc.write_zeros_l1_barrier();
+    for (unsigned i = 0; i < count; ++i) {
+        [[maybe_unused]] auto interval = gather_down(activation, plan, worker, plan->list[part][i], stash_base);
+#ifdef INK_MOE_TIMES
+        elapsed += interval;
+#endif
+    }
+#else
     for (uint32_t group = 0; group < count; group += 4) {
         activation.reserve_back(36);
 #ifdef INK_MOE_TIMES
@@ -230,6 +255,7 @@ inline uint32_t write(
         exchange(plan, part, group, count);
 #endif
     }
+#endif
     mark(12);
 #ifdef INK_MOE_TIMES
     reinterpret_cast<Words>(DataflowBuffer(53).get_write_ptr())[14] = elapsed;

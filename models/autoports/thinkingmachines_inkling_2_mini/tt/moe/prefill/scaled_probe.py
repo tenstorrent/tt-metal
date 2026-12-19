@@ -360,6 +360,8 @@ def check(
                 print("fold schedule", fold_schedule, flush=True)
             fold_width = 4 if fold_schedule in ("quads", "sparse4") else 3
             sparse_rows = fold_schedule in ("sparse", "sparse4")
+            fold_grid = fold_schedule in ("grid", "both")
+            fold_local = fold_schedule in ("local", "both")
             experiment = experiments[run_id]
             if weight_mask:
                 print("mask batch", int(mask_batch), "wide loads", int(wide_load), flush=True)
@@ -421,6 +423,8 @@ def check(
                             fold=fold,
                             fold_width=fold_width,
                             sparse_rows=sparse_rows,
+                            fold_grid=fold_grid,
+                            fold_local=fold_local,
                             router_copies=copies,
                             router_short=router_short,
                             mask_cache=planes == 8 and "8" in experiment,
@@ -470,6 +474,8 @@ def check(
                     fold=fold,
                     fold_width=fold_width,
                     sparse_rows=sparse_rows,
+                    fold_grid=fold_grid,
+                    fold_local=fold_local,
                     router_copies=copies,
                     router_short=router_short,
                 )
@@ -563,7 +569,9 @@ def main():
     ap.add_argument("--router-short", action="store_true")
     ap.add_argument("--router-copies", type=int, choices=(0, 1, 2, 4), nargs="+", default=(0,))
     ap.add_argument("--fold", action="store_true")
-    ap.add_argument("--fold-schedules", nargs="+", choices=("triples", "quads", "sparse", "sparse4"))
+    ap.add_argument(
+        "--fold-schedules", nargs="+", choices=("triples", "quads", "sparse", "sparse4", "grid", "local", "both")
+    )
     ap.add_argument("--group", action="store_true", help="Use the 16-worker router in the optimized decode comparison")
     ap.add_argument("--both-signs", action="store_true", help="Compare both ordinary and signed TP weights")
     ap.add_argument(

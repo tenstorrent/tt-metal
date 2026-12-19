@@ -75,6 +75,8 @@ def program(
     fold=False,
     fold_width=3,
     sparse_rows=False,
+    fold_grid=False,
+    fold_local=False,
     router_copies=0,
     router_short=False,
 ):
@@ -100,6 +102,8 @@ def program(
     modes = {"TMXACD" + x + y for x in ("", "O") for y in ("", "8", "9", "89")}
     if planes == 8 and not (resident and experiment in modes and precise_norm and precise_situ):
         raise ValueError("Eight expert planes require resident TMXACD with corrected SiTU and normalization")
+    if (fold_grid or fold_local) and (not fold or fold_width != 3 or sparse_rows):
+        raise ValueError("DM expansion requires folded triples with ordinary dense storage")
     if fold_width not in (3, 4) or ((fold_width == 4 or sparse_rows) and not fold):
         raise ValueError("Three or four token rows require folded experts")
     if fold and (planes != 8 or experiment != "TMXACDO" or fine_a or expert_sum or mask_low or weight_mask):
@@ -168,6 +172,10 @@ def program(
         flags.append(("INK_MOE_FOLD", "1"))
         if fold_width == 4:
             flags.append(("INK_MOE_QUADS", "1"))
+        if fold_grid:
+            flags.append(("INK_MOE_FOLD_GRID", "1"))
+        if fold_local:
+            flags.append(("INK_MOE_FOLD_LOCAL", "1"))
         if sparse_rows:
             flags.append(("INK_MOE_FOLD_SPARSE", "1"))
     if first_low:
@@ -428,6 +436,8 @@ def launch(
     fold=False,
     fold_width=3,
     sparse_rows=False,
+    fold_grid=False,
+    fold_local=False,
     router_copies=0,
     router_short=False,
     mask_cache=False,
@@ -497,6 +507,8 @@ def launch(
         fold=fold,
         fold_width=fold_width,
         sparse_rows=sparse_rows,
+        fold_grid=fold_grid,
+        fold_local=fold_local,
         router_copies=router_copies,
         router_short=router_short,
         low_x=low_x,

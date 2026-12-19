@@ -32,9 +32,15 @@ inline bool folded_gate(DataflowBuffer& factors, unsigned i, bool load) {
 #else
     DataflowBuffer(62).reserve_back(2);
 #endif
+#ifdef INK_MOE_FOLD_GRID
+    DataflowBuffer expanded(7);
+    reconfig_data_format<SrcOrder::Reverse>(7, 1);
+    matmul_block_init<true>(7, 1, 0, 2, 1, 72);
+#else
     const auto input = DataflowBuffer(0).get_tile_address(0);
     reconfig_data_format<SrcOrder::Reverse>(60, 1);
     matmul_block_init<true>(60, 1, 0, 2, 1, 8);
+#endif
     const unsigned n = flags & 31;
 #ifdef INK_MOE_QUADS
     const bool full = n == 16;
@@ -66,6 +72,15 @@ inline bool folded_gate(DataflowBuffer& factors, unsigned i, bool load) {
 #else
         const unsigned code = triple(first, n);
 #endif
+#ifdef INK_MOE_FOLD_GRID
+        expanded.wait_front(72);
+        tile_regs_acquire();
+        if (load && !first) {
+            weights.wait_front(144);
+        }
+        matmul_block_k<true>(7, 1, 0, 0, 0, 0, 2, 1, 72, 72, 2);
+        expanded.pop_front(72);
+#else
         tile_regs_acquire();
         for (unsigned k = 0; k < 72; k += 8) {
             if (load && !first) {
@@ -73,6 +88,7 @@ inline bool folded_gate(DataflowBuffer& factors, unsigned i, bool load) {
             }
             fold::product<false, 8, 2, 1>(input + k * 2048, code, k * 2, 0);
         }
+#endif
         fold::gate_ready(code, first);
         first += step;
     } while (first < n);
@@ -90,13 +106,22 @@ inline void folded_down(
     const unsigned count = meta.read_tile_value<uint32_t>(0, 1 + part);
     const auto* plan = reinterpret_cast<const volatile Compact*>(addr);
     out.reserve_back(output_pages);
+#ifdef INK_MOE_FOLD_LOCAL
+    reconfig_data_format<SrcOrder::Reverse>(56, 48);
+    matmul_block_init<true>(56, 48, 0, 2, 1, 9);
+#else
     reconfig_data_format<SrcOrder::Reverse>(60, 48);
     matmul_block_init<true>(60, 48, 0, 2, 1, 3);
+#endif
     bool load = true;
     for (unsigned g = 0; g < count; g += 4) {
+#ifndef INK_MOE_FOLD_LOCAL
         activation.wait_front(36);
+#endif
         const auto retire = factors.read_tile_value<uint32_t>(0, flags_base + g / 4);
+#ifndef INK_MOE_FOLD_LOCAL
         const auto input = activation.get_tile_address(0);
+#endif
         for (unsigned j = 0; j < 4 && g + j < count; ++j) {
             const unsigned b = plan->list[part][g + j];
             const unsigned n = plan->length[b];
@@ -126,10 +151,17 @@ inline void folded_down(
 #else
                 const unsigned code = triple(first, n);
 #endif
+#ifdef INK_MOE_FOLD_LOCAL
+                activation.wait_front(9);
+                tile_regs_acquire();
+                matmul_block_k<true>(56, 48, 0, 0, 0, 0, 2, 1, 9, 9, 2);
+                activation.pop_front(9);
+#else
                 tile_regs_acquire();
                 for (unsigned k = 0; k < 9; k += 3) {
                     fold::product<false, 3, 2, 48>(input + (j * 9 + k) * 2048, code, 2 * k, 0);
                 }
+#endif
                 [[maybe_unused]] const unsigned src = fold::capture<2>();
 #ifdef TRISC_PACK
                 auto* dest = reinterpret_cast<float*>(out.get_write_ptr() << 4);
@@ -162,7 +194,9 @@ inline void folded_down(
                 weights.pop_front(18);
             }
         }
+#ifndef INK_MOE_FOLD_LOCAL
         activation.pop_front(36);
+#endif
     }
     factors.pop_front(1);
     meta.pop_front(compact_pages);
