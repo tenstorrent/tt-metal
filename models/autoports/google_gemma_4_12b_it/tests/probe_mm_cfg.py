@@ -106,6 +106,23 @@ def main():
                     msg = str(e).split("\n")[0][:90]
                     print(f"   {mb:2d}:{kb:2d}:{nb:2d}:{sh}x{sw}  failed: {msg}", flush=True)
 
+            if stage == "rounds":  # interleaved rounds (clock throttling moves single runs by ~10%): min / median
+                cfgs = [None] + [tuple(int(v) for v in c.split(":")) for c in os.environ["MMC_CFGS"].split(",")]
+                ts = {c: [] for c in cfgs}
+                for _ in range(int(os.environ.get("MMC_ROUNDS", "4"))):
+                    for c in cfgs:
+                        try:
+                            ts[c].append(run(None if c is None else mk(*c))[0])
+                        except Exception as e:  # noqa
+                            ts[c].append(float("nan"))
+                for c in cfgs:
+                    v = sorted(ts[c])
+                    lab = "default" if c is None else ":".join(map(str, c))
+                    print(
+                        f"   {lab:14s} min {v[0]*1e3:7.3f}  median {v[len(v)//2]*1e3:7.3f} ms  util(min) {fpu/v[0]:.2f}",
+                        flush=True,
+                    )
+                continue
             if stage == "list":
                 for s in os.environ["MMC_CFGS"].split(","):
                     trial(tuple(int(v) for v in s.split(":")))
