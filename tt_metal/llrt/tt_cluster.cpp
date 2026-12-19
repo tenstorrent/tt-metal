@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <tuple>  // for get
@@ -284,7 +285,11 @@ void Cluster::detect_arch_and_target() {
     this->arch_ = tt_metal::get_platform_architecture(rtoptions_);
 
     if (this->target_type_ == tt::TargetDevice::Mock) {
-        log_warning(tt::LogDevice, "Currently using mock cluster descriptor, all device driver calls will be mocked");
+        // Mock mode is process-wide, but a Cluster is re-created per MetalContext re-initialization.
+        static std::once_flag mock_cluster_warned;
+        std::call_once(mock_cluster_warned, [] {
+            log_warning(tt::LogDevice, "Currently using mock cluster descriptor, all device driver calls will be mocked");
+        });
     }
     if (this->target_type_ == tt::TargetDevice::Emule) {
         log_warning(tt::LogDevice, "Using emulated device mode with memory-backed I/O");
