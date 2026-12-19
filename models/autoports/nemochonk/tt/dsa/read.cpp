@@ -87,6 +87,28 @@ void kernel_main() {
     const auto table = TensorAccessor(ta, get_arg_val<uint32_t>(74), table_bytes);
     const auto cache = TensorAccessor(ka, get_arg_val<uint32_t>(75), packed_kv::bytes);
     const auto keys = TensorAccessor(ia, get_arg_val<uint32_t>(76), 256);
+#ifdef NEMO_DSA_DIRECT_TILES
+    // After the normal W1 join, all 24 projection readers have finished
+    // with their input shards. The next expert program runs only after
+    // both this reader and its final DMA have completed.
+    static_assert(batch == 1 && N == 64 && QUERY_GROUP == 8);
+    constexpr uint32_t prefix = NEMO_DSA_DIRECT_TILES;
+    static_assert(prefix <= 80 && prefix % 4 == 0);
+    auto expert = [](uint32_t first, uint32_t stop) {
+        if (first == stop || !get_arg_val<uint32_t>(79)) {
+            return false;
+        }
+        const auto dst = get_arg_val<uint32_t>(80);
+        const auto bank = get_arg_val<uint32_t>(81);
+        const auto slot = get_arg_val<uint32_t>(82);
+        const auto base = get_arg_val<uint32_t>(83);
+        const auto src = get_noc_addr_from_bank_id<true>(bank, base) + slot * 96 * 2048;
+        for (uint32_t off = first * 2048; off < stop * 2048; off += 8192) {
+            noc_async_read_one_packet(src + off, dst + off, 8192, noc_index, slot);
+        }
+        return true;
+    };
+#endif
     const auto id = get_arg_val<uint32_t>(0) % N;
     const auto group = get_arg_val<uint32_t>(0) / N;
     const auto bx = get_arg_val<uint32_t>(1);
@@ -547,6 +569,10 @@ void kernel_main() {
             // local selection and attention, before waiting for IDs.
             release_down(id);
 #endif
+#ifdef NEMO_DSA_DIRECT_TILES
+            // The query barrier below retires these reads before KV.
+            expert(0, prefix);
+#endif
             cb_wait_front(SELECTED, 1);
             invalidate_l1_cache();
             selected = get_read_ptr(SELECTED);
@@ -631,5 +657,11 @@ void kernel_main() {
         if (local && count > TOPK) {
             cb_pop_front(SELECTED, 1);
         }
+#ifdef NEMO_DSA_DIRECT_TILES
+        // Dense and inactive positions have no selector interval.
+        if (expert(local && count > TOPK ? prefix : 0, 80)) {
+            noc_async_read_barrier();
+        }
+#endif
     }
 }

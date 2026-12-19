@@ -79,13 +79,16 @@ class NextProjection:
             config=ttnn.ReaderConfigDescriptor(),
         )
 
-    def handoff(self, streams, peers, targets, region):
+    def handoff(self, streams, peers, targets, region, *, joined=()):
         """Map reused L1 shards to their final reader and the relay about to write them."""
         owners = {xy: i for i, shards in self.sources.items() for xy in shards}
         assert owners and len(owners) == sum(map(len, self.sources.values()))
         assert len(peers) == len(set(peers)) == len(streams)
         assert len(targets) == len(set(targets)) == 40
-        assert sorted(i for _, left, right in streams for i in left + right) == list(range(40))
+        # Active scan workers have the global projection join already.
+        # The remaining destinations still need a per-reader handoff.
+        sent = [i for _, left, right in streams for i in left + right]
+        assert sorted([*joined, *sent]) == list(range(40))
         releases = [[] for _ in range(24)]
         waits = {}
         for (core, left, right), peer in zip(streams, peers, strict=True):

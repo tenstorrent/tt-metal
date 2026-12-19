@@ -31,6 +31,30 @@ def batch_streams(size, reserved, targets):
     return [(free[k], permutation[k :: 2 * count], permutation[count + k :: 2 * count]) for k in range(count)]
 
 
+def index_targets(workers, targets, cap):
+    """Assign local prefixes where the DSA and expert worker sets overlap."""
+    assert len(workers) == len(set(workers)) == 64
+    assert len(targets) == len(set(targets)) == 40 and cap in (4, 5)
+    available = set(workers)
+    joined = []
+    for b in range(8):
+        # Two gate readers and three latent readers per DRAM bank.
+        group = [2 * b, 2 * b + 1, 16 + 3 * b, 17 + 3 * b, 18 + 3 * b]
+        joined.extend([i for i in group if targets[i] in available][:cap])
+    return joined
+
+
+def remaining_streams(size, reserved, targets, joined):
+    """Give each remaining stripe one dedicated mover, local whenever possible."""
+    assert len(targets) == len(set(targets)) == 40
+    assert len(joined) == len(set(joined)) and all(0 <= i < 40 and targets[i] in reserved for i in joined)
+    indices = [i for i in range(40) if i not in joined]
+    workers = assign(size, reserved, [targets[i] for i in indices])
+    return [
+        (core, [i], []) if core == targets[i] else (core, [], [i]) for core, i in zip(workers, indices, strict=True)
+    ]
+
+
 def prior_roles(size, reserved, gates, latent):
     """Select disjoint shortcut workers for one single-token GDP program."""
     assert len(gates) == 16 and len(latent) == 24

@@ -19,6 +19,14 @@ void kernel_main() {
     auto src = get_noc_addr_from_bank_id<true>(bank, wt) + slot * 96 * 2048;
     while (now() - start < delay) {
     }
+#ifdef NEMO_DSA_HANDOFF
+    // A local expert destination may still hold an input stripe for
+    // one projection reader. Wait before the first direct overwrite.
+    if (get_arg_val<uint32_t>(7)) {
+        const auto sem = get_semaphore(NEMO_DSA_HANDOFF);
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), 1);
+    }
+#endif
     for (uint32_t off = 0; off < size; off += packet) {
         noc_async_read_one_packet(src + off, addr + off, packet, noc_index, slot & 3);
     }

@@ -50,6 +50,8 @@ class Compare(unittest.TestCase):
             ("sparse_ahead", 1, 32768),
             ("projection_ahead", 1, 32768),
             ("paired_leads", 1, 32768),
+            ("direct_ahead", 1, 32768),
+            ("paired_direct", 1, 32768),
             ("sparse_unmarked", 1, 32768),
         ]:
             stages = [
@@ -84,6 +86,7 @@ class Compare(unittest.TestCase):
                     prior=None,
                     next_input=None,
                     sparse_ahead=None,
+                    sparse_direct=None,
                 )
                 for _ in range(28)
             ]

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import ttnn
 
-from ..ahead_layout import assign
+from ..ahead_layout import assign, index_targets
 from ..dense import BF16, ring
 from . import GATE, LATENT, READERS, ranges
 
@@ -33,6 +33,11 @@ class Ahead:
         self.mesh = moe.mesh
         self.delay, self.pages, last = moe.sparse_ahead if sparse else moe.ahead
         assert self.pages in (48, 64, 80) and last in (GATE, LATENT)
+        self.direct = moe.sparse_direct if sparse else None
+        self.joined = None
+        if self.direct is not None:
+            prefix, cap = self.direct
+            assert self.pages == 80 and last == LATENT and prefix in (0, 48, 80) and cap in (4, 5)
         self.roles = range(GATE, last + 1)
         self.weights = [moe.dense[i] for i in self.roles]
         self.lanes = [
@@ -59,8 +64,17 @@ class Ahead:
             config=ttnn.ReaderConfigDescriptor(),
         )
 
+    def on_index(self, workers):
+        targets = [c for c, *_ in self.lanes]
+        self.joined = index_targets(workers, targets, self.direct[1])
+        stripes = {}
+        for i in self.joined:
+            target, _, (bank, slot), wt = self.lanes[i]
+            stripes[target] = [1, self.buf.buffer_address(), bank, slot, wt]
+        return stripes
+
     def from_attention(self, spare, projection=None):
-        from .batch_ahead import relays
+        from .batch_ahead import individual, relays
 
         grid = self.mesh.compute_with_storage_grid_size()
         size = (grid.x, grid.y)
@@ -69,6 +83,9 @@ class Ahead:
         records = [[bank, slot, wt, xy] for _, xy, (bank, slot), wt in self.lanes]
         if projection is not None:
             assert projection.buf is self.buf
+        if self.direct is not None:
+            assert self.joined is not None
+            return individual(self.mesh, size, reserved, targets, records, self, projection)
         return relays(size, reserved, targets, records, self.buf, self.delay, self.pages, projection)
 
     def consumer(self, worker, cbs):

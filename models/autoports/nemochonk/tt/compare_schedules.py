@@ -29,6 +29,8 @@ MODES = (
     "sparse_ahead",
     "projection_ahead",
     "paired_leads",
+    "direct_ahead",
+    "paired_direct",
     "sparse_unmarked",
     "late",
     "networks",
@@ -197,6 +199,22 @@ def plan(mode, batch, contexts):
         return [
             ("control", {}),
             *((f"early{t}", {"E.sparse_ahead": (t * 1000, 80, 2)}) for t in (48, 44, 40, 36, 32, 28, 24, 20, 16, 52)),
+            ("repeat", {}),
+        ]
+    if mode in ("direct_ahead", "paired_direct"):
+        if batch != 1 or max(contexts) > 1048576:
+            raise ValueError("Direct expert reads require B1")
+        base = {"E.sparse_ahead": (48000, 80, 2)}
+        if mode == "paired_direct":
+            base["*.projection_ahead"] = (52000, "tail")
+        return [
+            ("control", {}),
+            ("relays", base),
+            ("during", {**base, "E.sparse_direct": (80, 5)}),
+            ("split", {**base, "E.sparse_direct": (48, 5)}),
+            ("cap", {**base, "E.sparse_direct": (80, 4)}),
+            ("after", {**base, "E.sparse_direct": (0, 5)}),
+            ("relays_again", base),
             ("repeat", {}),
         ]
     if mode == "paired_leads":

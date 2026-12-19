@@ -63,6 +63,7 @@ def bind(
     batch_digits=0,
     scan_trial=0,
     projection_peers=(),
+    direct=None,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
@@ -388,6 +389,13 @@ def bind(
             return int(x >= 5)
         return int(dual and (x + y) % 3 != 0)
 
+    if direct is not None:
+        assert batch == groups == 1 and norm is None and not scan_trial
+        assert requested_index_mode in ("all_digits", "tp_bitmap_pad") and query_group == 8
+        assert not (tagged or stream or cache.TILED_INDEX)
+        stripes = direct.on_index([(c.x, c.y) for c in workers])
+        cache_options.append(("NEMO_DSA_DIRECT_TILES", str(direct.direct[0])))
+
     read_rt = (ttnn.RuntimeArgs(), ttnn.RuntimeArgs())
     write_rt = (ttnn.RuntimeArgs(), ttnn.RuntimeArgs())
     compute_rt = ttnn.RuntimeArgs()
@@ -410,6 +418,7 @@ def bind(
             exchange.xy if exchange else 0,
             *norm_args[i],
             *([projection_peers[i]] if scan_trial & 2 and i < 24 else []),
+            *(stripes.get((core.x, core.y), [0] * 5) if direct is not None else []),
         ]
         write_rt[group(core)][core.x][core.y] = [
             i,

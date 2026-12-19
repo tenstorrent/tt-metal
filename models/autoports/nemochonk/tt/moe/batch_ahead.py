@@ -5,7 +5,7 @@ from pathlib import Path
 
 import ttnn
 
-from ..ahead_layout import batch_streams
+from ..ahead_layout import batch_streams, remaining_streams
 from ..dense import BF16, coords
 from . import GATE, LATENT, ranges
 from .ahead import PAGES
@@ -46,6 +46,54 @@ class BatchAhead:
             (c.x, c.y, b, r) for c, b, r in self.targets[group.role]
         ]
         return ttnn.cb_descriptor_from_sharded_tensor(31, self.buf, 0, 2048 * self.pages, group.cores)
+
+
+def individual(mesh, size, reserved, targets, records, ahead, projection):
+    """Serve destinations outside the 64 index workers on unused DSA cores."""
+    streams = remaining_streams(size, reserved, targets, ahead.joined)
+    cores = [ttnn.CoreCoord(*point) for point, *_ in streams]
+    handoff = projection is not None
+    if handoff:
+        waits = projection.handoff(
+            streams, coords(mesh, cores), [r[3] for r in records], ranges(cores), joined=ahead.joined
+        )
+    kernels, storage = [], []
+    for port, config in enumerate((ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())):
+        args = ttnn.RuntimeArgs()
+        subset = []
+        for core, ((x, y), *ports) in zip(cores, streams, strict=True):
+            if not ports[port]:
+                continue
+            subset.append(core)
+            (index,) = ports[port]
+            bank, slot, base, xy = records[index]
+            if port == 0:
+                # This spare worker also owns the expert destination.
+                data = [bank, slot, base, ahead.buf.buffer_address(), xy, 0, ahead.delay]
+            else:
+                data = [ahead.delay, ahead.buf.buffer_address(), 1, bank, slot, base, xy]
+            if handoff:
+                data.append(waits[x, y][port])
+            args[x][y] = data
+        if not subset:
+            continue
+        region = ranges(subset)
+        if port:
+            fmt = ttnn.CBFormatDescriptor(buffer_index=55, data_format=BF16, page_size=2048)
+            storage.append(
+                ttnn.CBDescriptor(total_size=ahead.pages * 2048, core_ranges=region, format_descriptors=[fmt])
+            )
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=str(Path(__file__).with_name("batch_ahead.cpp" if port else "ahead.cpp")),
+                core_ranges=region,
+                compile_time_args=[ahead.pages, 55] if port else [ahead.pages],
+                defines=[("NEMO_DSA_HANDOFF", "6")] if handoff else [],
+                runtime_args=args,
+                config=config,
+            )
+        )
+    return kernels, storage
 
 
 def relays(size, reserved, targets, records, buf, delay, pages, projection=None):

@@ -1,4 +1,4 @@
-Current item: Overlap T384 gather mapping and skip unused sparse softmax rows | Started 2026-12-19T03:33:19Z | Next: Integrate B1 direct expert columns and evaluate longer GPQA cap | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Load B1 expert columns directly on DSA workers after the W1 join | Started 2026-12-19T03:33:57Z | Next: Audit compact T128 lists then assess GPQA generation capacity | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2655,3 +2655,17 @@ mock matched 52.58 million events, 1,024 descriptors unaffected
 without the options. The 3 control compute objects matched. Time
 .08 agent h and .004 h integration, .025 h device expected.
 Total short DSA trial engineering .47 h vs .7–1.2 estimated.
+
+03:34 UTC. Load 28 of the next 40 expert columns directly in
+B1 DSA. Prior 1797648419 spent 20.85 µs of expert savings in
+the DSA stage. The busiest bank needs 12.8 µs to read its
+five local 80-page columns. A 48/32 split needs 7.68/5.12 µs
+at peak within 13.66 µs of selection and 8.64 µs estimated
+tail slack. Expect .05–.10 ms over relays if these reads
+overlap. The W1 join orders writes to each active scanner's
+L1 shard. The 12 other destinations keep explicit handoffs
+when paired with projection reads. ASan/UBSan replay verified
+40,874,168 prior events, 1,126,400 new packets, 192 paired
+launches and 384 descriptor cases. Time .29 agent h vs .60
+estimated and .007 h integration. Budget .07 h device. Keep
+disabled until the unmarked trace and accuracy checks.

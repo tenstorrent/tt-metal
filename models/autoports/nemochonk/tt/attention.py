@@ -117,15 +117,19 @@ class Attention:
         )
         return torch.stack([torch.cat((q, shared)) for q in w("wq.weight").chunk(4)]), w("wo.weight").chunk(4, 1)
 
-    def fragment(self, excluded, projected, mixed, x, peers):
-        return self._fragment(excluded, projected, mixed, x, peers, self.normalized, ())
+    def fragment(self, excluded, projected, mixed, x, peers, direct=None):
+        # The direct expert reads rely on the ordinary W1 completion
+        # signal. Early index release can precede the last W1 fetch.
+        if direct is not None:
+            assert self.single_projection in (None, 2)
+        return self._fragment(excluded, projected, mixed, x, peers, self.normalized, (), direct)
 
     def fragment_batch(self, excluded, projected, mixed, boundary, peers, batch):
         assert batch in (2, 4, 8, 16) and batch <= boundary.capacity
         normalized = boundary.scratch("index_norm", 3)
         return self._fragment(excluded, projected, mixed, boundary.x, peers, normalized, boundary.rows[:batch])
 
-    def _fragment(self, excluded, projected, mixed, x, peers, normalized, rows):
+    def _fragment(self, excluded, projected, mixed, x, peers, normalized, rows, direct=None):
         batch = len(rows) or 1
         assert len(peers) == 24
         assert self.cache is not None
@@ -183,6 +187,7 @@ class Attention:
             key_wave=self.key_wave,
             scan_trial=self.scan_trial,
             projection_peers=peers,
+            direct=direct,
             kv_pipeline=7 if overlap else self.kv_pipeline,
             batch_digits=1 if compact else self.batch_digits,
             log_key_vc=self.log_key_vc,
