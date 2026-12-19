@@ -1,6 +1,6 @@
 # Qwen/Qwen4-35B-A3B on p300 (1×2 Blackhole, TP=2)
 
-**Status:** current: final verification of QSA B=1 select/out-proj changes (QSA agent, r87/r88) and fp32 reference at ~100K (harness agent); eval root freeze at 03:40Z (adapter) | started 2026-12-19T01:25Z | next: re-validation, then long evals gpqa198 (conc 32) and deepswe113 (conc 6) at 262144 | decode DRAM util @ b1/32K: 0.341 (12.12 ms; GDN_WO_LATE −0.27 ms not yet remeasured at 32K)
+**Status:** current: final verification of QSA B=1 select/out-proj changes (QSA agent, r87/r88) and fp32 reference at ~100K (harness agent); eval root freeze at 03:40Z (adapter) | started 2026-12-19T01:25Z | next: re-validation, then long evals gpqa198 (conc 32) and deepswe113 (conc 6) at 262144 | decode DRAM util @ b1/32K: 0.353 (11.68 ms, root b11ae9ee7d0)
 
 (Full report is filled in as the run progresses; outcome sections below are current, running notes at the end.)
 
@@ -665,3 +665,9 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   prompt (99,712 cached) TTFT 129.8 s, needle correct; resume at 99.7K 0.56 s; parity 0; churn coherent. Buckets
   1,2,8,32 fail at build (static CB clash; QSA's page-table row grows with context and one L1 buffer sits 8.4 KB below
   what check_l1 sees); 1,8,32 serves but leaves ~1.7 KB, below the 2 KB rule → **long evals at 262144, buckets 1,32**.
+- 01:55Z eval root **b11ae9ee7d0** verified (QSA r89): whole model bit-identical to the r87 baseline at B=1 4K / 32K
+  and B=32 4K. **B=1 32K 11.68 ms, DRAM util 0.353** (was 12.12 / 0.341); B=1 4K 11.35 ms (0.361); B=32 4K 44.76 ms
+  (ROUTES=text). QSA B=1 select work (item e) gained less than predicted (−15 to −20 µs expected): gather unroll
+  −6.6 µs at 4K, out-proj read after projection weights −6 µs at B ≤ 2, exact sample-bracket select −0.5 µs at 32K
+  and −2.6 µs at 43.9K; the same select on the 4K gather leader was slower (+4 µs) and is off (QSA_FRSEL_G=0). The
+  leader's in-LDM quickselect of ≤ 1024 keys still costs ~24 µs (~23 cycles/key): bound by BRISC local-memory access.
