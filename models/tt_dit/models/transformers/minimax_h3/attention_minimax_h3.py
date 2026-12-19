@@ -806,6 +806,7 @@ class MiniMaxH3Attention(Module):
                 q_chunk_size=SOL_BLOCK,
                 k_chunk_size=self.sol_config.k_chunk_for(rows),
                 exp_approx_mode=False,
+                min_blocked_pack_tiles=2,
             ),
             compute_kernel_config=self.sdpa_compute_kernel_config,
             dim=2,
