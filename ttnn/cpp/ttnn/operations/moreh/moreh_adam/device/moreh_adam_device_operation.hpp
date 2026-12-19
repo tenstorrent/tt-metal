@@ -12,8 +12,8 @@
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/tensor/types.hpp"
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/experimental/program_descriptor_patching.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::operations::moreh::moreh_adam {
 struct MorehAdamOperation {
@@ -44,15 +44,13 @@ struct MorehAdamOperation {
     using tensor_return_value_t = std::vector<std::optional<Tensor>>;
 
     struct MorehAdamProgramFactory {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& output_tensor);
 
-        // Cache-hit re-apply of all per-dispatch state (per-core args incl. hash-excluded lr/step +
-        // tensor-backed CB/buffer addresses), since the hash excludes lr/step. See the .cpp.
-        static void override_runtime_arguments(
-            tt::tt_metal::Program& program,
+        // Cache-hit re-apply of the hash-excluded lr/step and every tensor binding. See the .cpp.
+        static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& output_tensor,

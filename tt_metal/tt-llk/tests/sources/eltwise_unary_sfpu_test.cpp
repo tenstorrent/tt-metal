@@ -37,7 +37,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t num_faces   = params.num_faces;
 
     const std::uint32_t TILE_CNT = params.TILE_CNT;
@@ -101,6 +100,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_math_eltwise_unary_sfpu.h"
 #include "sfpu_operations.h"
 
+// A per-face mode (RC, R, C) calls the functor once per face, so each call must walk one face's 8 rows;
+// more would run into the next face or tile.
+static_assert(
+    (VECTOR_MODE != VectorMode::RC && VECTOR_MODE != VectorMode::R && VECTOR_MODE != VectorMode::C) || ITERATIONS <= 8,
+    "a per-face VECTOR_MODE needs ITERATIONS <= 8");
+
+// call_unary_sfpu_operation's own fill_const_value default; passed only to reach vector_mode.
+constexpr float FILL_CONST_VALUE = 5.0f;
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -108,7 +116,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t num_faces   = params.num_faces;
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
 #endif
@@ -133,14 +140,26 @@ void run_kernel(RUNTIME_PARAMETERS params)
             DataFormat::Invalid /* TYPECAST_IN */,
             DataFormat::Invalid /* TYPECAST_OUT */,
             FUSED_SORT>(formats.math);
+#if defined(MM_THROTTLE) && MM_THROTTLE > 0
+        // A throttled matmul reprograms ADDR_MOD_6 between the op's init and its body; a hostile value here
+        // breaks any body that still advances Dest through it.
+        ckernel::addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0, .clr = 1}}.set(ADDR_MOD_6);
+#endif
         PROFILER_SYNC();
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
 
-        if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE && perf_mock_mop<PERF_RUN_TYPE>() && !unpack_to_dest) // Wormhole: one MOP stream (perf.h)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE && perf_mock_mop<PERF_RUN_TYPE>()) // Wormhole: one MOP stream (perf.h)
         {
-            _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(num_faces * TILE_CNT * LOOP_FACTOR);
+            if (unpack_to_dest && is_32bit_input(formats.math, formats.math))
+            {
+                _perf_math_unpack_to_dest_handshakes(LOOP_FACTOR /*loops*/, TILE_CNT /*tiles*/, MAX_TILES_DEST /*dst_count*/);
+            }
+            else
+            {
+                _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(num_faces * TILE_CNT * LOOP_FACTOR);
+            }
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
@@ -194,7 +213,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             CLAMP_NEGATIVE,
                             DataFormat::Invalid /* TYPECAST_IN */,
                             DataFormat::Invalid /* TYPECAST_OUT */,
-                            FUSED_SORT>(block_tile, formats.math);
+                            FUSED_SORT>(block_tile, formats.math, FILL_CONST_VALUE, VECTOR_MODE);
                     }
                 }
             }
@@ -229,7 +248,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             CLAMP_NEGATIVE,
                             DataFormat::Invalid /* TYPECAST_IN */,
                             DataFormat::Invalid /* TYPECAST_OUT */,
-                            FUSED_SORT>(block_tile, formats.math);
+                            FUSED_SORT>(block_tile, formats.math, FILL_CONST_VALUE, VECTOR_MODE);
                     }
 
                     _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
@@ -254,7 +273,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t num_faces   = params.num_faces;
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
     const auto& buffer_Res          = params.buffer_Res;

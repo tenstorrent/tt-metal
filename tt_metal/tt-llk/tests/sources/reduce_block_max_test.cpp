@@ -34,6 +34,11 @@
 //                     producer and posts the tokens. Requires an even BLOCK_CT_DIM.
 //   * OVERLAP_FIRST_HALF - runtime family only: gate the first half on the early
 //                     UNPACK_MATH_DONE token instead of FPU_SFPU.
+//   * REDUCE_ROWS_PER_DEST - block reduces per dest section. Reduce r reads operand A
+//                     tiles [r * REDUCE_BLOCK_CT_DIM, (r + 1) * REDUCE_BLOCK_CT_DIM) into
+//                     DEST[r], with no dest sync between the reduces, as the SDPA and
+//                     indexer_score kernels do. Pack writes DEST[0..ROWS) to result tiles 0..ROWS.
+//   * dest_sync     - DEST_SYNC template: SyncHalf or SyncFull math/pack handshake.
 //
 // The compile-time short/minimal reinit lib fns are Blackhole-only, so the driver
 // only requests those on Blackhole; the runtime reinit fns exist on both arches
@@ -67,9 +72,13 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
-static constexpr DstSync DST_SYNC = DstSync::SyncHalf;
-
 // RESPECT_TRIGGER / OVERLAP_FIRST_HALF are supplied by the Python driver (params.h).
+
+// Math and pack use the reduce index as the DEST tile index, and neither the reduce LLKs
+// nor _llk_pack_ bounds-check it. Keep all reduces inside one dest section.
+static_assert(
+    REDUCE_ROWS_PER_DEST >= 1 && REDUCE_ROWS_PER_DEST <= get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>(),
+    "REDUCE_ROWS_PER_DEST must fit in one dest section");
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -83,7 +92,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_SIZE_UNPACK_A = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B = params.TILE_SIZE_UNPACK_B;
     const int num_faces_r_dim_A            = params.num_faces_r_dim_A;
@@ -130,11 +138,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // One scaler face for the whole block, then one full operand tile per UNPACR.
             if constexpr (perf_mock_mop<PERF_RUN_TYPE>()) // Wormhole: the same handshakes as one MOP stream
             {
-                _perf_mock_srcb_reuse_<true>(REDUCE_BLOCK_CT_DIM, LOOP_FACTOR);
+                _perf_mock_srcb_reuse_<true>(REDUCE_BLOCK_CT_DIM, LOOP_FACTOR * REDUCE_ROWS_PER_DEST);
             }
             else
             {
-                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
+                for (std::uint32_t loop = 0; loop < LOOP_FACTOR * REDUCE_ROWS_PER_DEST; ++loop)
                 {
                     _perf_unpack_loop_set_valid<false /*set_a*/, true /*set_b*/>(1 /*iterations*/);
                     _perf_unpack_loop_set_valid<true /*set_a*/, false /*set_b*/>(REDUCE_BLOCK_CT_DIM /*iterations*/);
@@ -145,14 +153,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
-                // Operand A is REDUCE_BLOCK_CT_DIM contiguous tiles; scaler B is a single tile of 1.0.
-                if constexpr (USE_RUNTIME)
+                // Block r of operand A is REDUCE_BLOCK_CT_DIM contiguous tiles; scaler B is a single tile of 1.0.
+                for (std::uint32_t row = 0; row < REDUCE_ROWS_PER_DEST; ++row)
                 {
-                    _llk_unpack_AB_reduce_block_max_row_runtime_(L1_ADDRESS(buffer_A[0]), L1_ADDRESS(buffer_B[0]), RESPECT_TRIGGER, OVERLAP_FIRST_HALF);
-                }
-                else
-                {
-                    _llk_unpack_AB_reduce_block_max_row_<RESPECT_TRIGGER>(L1_ADDRESS(buffer_A[0]), L1_ADDRESS(buffer_B[0]));
+                    const std::uint32_t address_a = L1_ADDRESS(buffer_A[row * REDUCE_BLOCK_CT_DIM]);
+                    if constexpr (USE_RUNTIME)
+                    {
+                        _llk_unpack_AB_reduce_block_max_row_runtime_(address_a, L1_ADDRESS(buffer_B[0]), RESPECT_TRIGGER, OVERLAP_FIRST_HALF);
+                    }
+                    else
+                    {
+                        _llk_unpack_AB_reduce_block_max_row_<RESPECT_TRIGGER>(address_a, L1_ADDRESS(buffer_B[0]));
+                    }
                 }
             }
         }
@@ -183,10 +195,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 //   0 = none.
 //   1 = eltwise binary (ELWADD) init: reprograms ALL of ADDR_MOD_0..3 + the MOP — the
 //       full escape that reinit_short (reprogram MOP + reconfigure all addrmods) restores.
-//   2 = scramble ONLY ADDR_MOD_1/2/6, preserving ADDR_MOD_3 + the MOP — the narrow escape
-//       reinit_minimal expects (it restores 1/2/6 and relies on 3 + MOP being intact, as
+//   2 = scramble ONLY ADDR_MOD_1/2, preserving ADDR_MOD_3 + the MOP — the narrow escape
+//       reinit_minimal expects (it restores 1/2 and relies on 3 + MOP being intact, as
 //       the real SDPA predecessors matmul / sub_exp / copy_tile_custom leave them).
-//   3 = scramble ADDR_MOD_1/2/3/6 (every addrmod the reduce consumes), but preserve the MOP
+//   3 = scramble ADDR_MOD_1/2/3 (every addrmod the reduce consumes), but preserve the MOP
 //       and the replay buffer, which is the escape the addrmod-only reinit (mode 3) expects.
 //       Unlike clobber 2 this also destroys ADDR_MOD_3.
 static inline void clobber_reduce_config([[maybe_unused]] const ckernel::TensorShape& tensor_shape)
@@ -206,12 +218,11 @@ static inline void clobber_reduce_config([[maybe_unused]] const ckernel::TensorS
     }
     else if constexpr (CLOBBER_OP == 2)
     {
-        // Overwrite ADDR_MOD_1/2/6; leave ADDR_MOD_3 and the reduce MOP intact, matching
-        // reinit_minimal's contract. reinit_minimal must then restore 1/2/6 for the reduce
+        // Overwrite ADDR_MOD_1/2; leave ADDR_MOD_3 and the reduce MOP intact, matching
+        // reinit_minimal's contract. reinit_minimal must then restore 1/2 for the reduce
         // to produce the correct row-max.
         zeroed.set(ckernel::ADDR_MOD_1);
         zeroed.set(ckernel::ADDR_MOD_2);
-        zeroed.set(ckernel::ADDR_MOD_6);
     }
     else if constexpr (CLOBBER_OP == 3)
     {
@@ -219,7 +230,6 @@ static inline void clobber_reduce_config([[maybe_unused]] const ckernel::TensorS
         zeroed.set(ckernel::ADDR_MOD_1);
         zeroed.set(ckernel::ADDR_MOD_2);
         zeroed.set(ckernel::ADDR_MOD_3);
-        zeroed.set(ckernel::ADDR_MOD_6);
     }
 }
 
@@ -282,7 +292,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const int num_faces_r_dim_A     = params.num_faces_r_dim_A;
 #endif
     TEST_TENSOR_SHAPE(tensor_shape, FACE_R_DIM, FACE_C_DIM, num_faces_r_dim_A, MAX_NUM_FACES_C_DIM);
@@ -291,7 +300,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         // compute_kernel_hw_startup
-        _llk_math_pack_sync_init_<DST_SYNC, is_fp32_dest_acc_en>();
+        _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         init_block_max_reduce(tensor_shape);
         PROFILER_SYNC();
@@ -306,11 +315,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // The reduce clears SrcA after every tile and the scaler SrcB once per block.
             if constexpr (perf_mock_mop<PERF_RUN_TYPE>()) // Wormhole UNPACK_ISOLATE: the same handshakes as one MOP stream
             {
-                _perf_mock_srcb_reuse_<false>(REDUCE_BLOCK_CT_DIM, LOOP_FACTOR);
+                _perf_mock_srcb_reuse_<false>(REDUCE_BLOCK_CT_DIM, LOOP_FACTOR * REDUCE_ROWS_PER_DEST);
             }
             else
             {
-                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
+                for (std::uint32_t loop = 0; loop < LOOP_FACTOR * REDUCE_ROWS_PER_DEST; ++loop)
                 {
                     _perf_math_loop_clear_valid<true /*clear_a*/, false /*clear_b*/>(REDUCE_BLOCK_CT_DIM /*iterations*/);
                     _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(1 /*iterations*/);
@@ -323,19 +332,23 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 if constexpr (sync_with_pack)
                 {
-                    _llk_math_wait_for_dest_available_<DST_SYNC>();
+                    _llk_math_wait_for_dest_available_<dest_sync>();
                 }
-                if constexpr (USE_RUNTIME)
+                // Back-to-back reduces into consecutive DEST tiles inside one dest section.
+                for (std::uint32_t row = 0; row < REDUCE_ROWS_PER_DEST; ++row)
                 {
-                    _llk_math_reduce_block_max_row_runtime_<is_fp32_dest_acc_en>(0 /* dst_index */, tensor_shape);
-                }
-                else
-                {
-                    _llk_math_reduce_block_max_row_<REDUCE_BLOCK_CT_DIM, is_fp32_dest_acc_en>(0 /* dst_index */, tensor_shape);
+                    if constexpr (USE_RUNTIME)
+                    {
+                        _llk_math_reduce_block_max_row_runtime_<is_fp32_dest_acc_en>(row /* dst_index */, tensor_shape);
+                    }
+                    else
+                    {
+                        _llk_math_reduce_block_max_row_<REDUCE_BLOCK_CT_DIM, is_fp32_dest_acc_en>(row /* dst_index */, tensor_shape);
+                    }
                 }
                 if constexpr (sync_with_pack)
                 {
-                    _llk_math_dest_section_done_<DST_SYNC, is_fp32_dest_acc_en>();
+                    _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
             }
         }
@@ -365,7 +378,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const int num_faces_r_dim_A     = params.num_faces_r_dim_A;
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
@@ -388,7 +400,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // reduce_block_max_row_init: mask so only the reduced row-max column [0] is packed.
         _llk_pack_reduce_mask_config_<ReduceDim::REDUCE_ROW>(tensor_shape);
 
-        _llk_pack_dest_init_wrapper_<DST_SYNC, is_fp32_dest_acc_en, PackMode::Default>(tensor_shape.face_r_dim, narrow_tile);
+        _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PackMode::Default>(tensor_shape.face_r_dim, narrow_tile);
         PROFILER_SYNC();
     }
 
@@ -419,16 +431,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
             constexpr bool sync_with_math = PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE;
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
-                // Single output tile: the per-row maxima live in column [0] of DEST[0].
+                // One output tile per block reduce: block r's row maxima live in column [0] of DEST[r].
                 if constexpr (sync_with_math)
                 {
                     _llk_packer_wait_for_math_done_();
                 }
-                _llk_pack_<DST_SYNC, is_fp32_dest_acc_en, ckernel::PackMode::Default>(0 /* dst_index */, L1_ADDRESS(buffer_Res[0]));
+                for (std::uint32_t row = 0; row < REDUCE_ROWS_PER_DEST; ++row)
+                {
+                    _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(row /* dst_index */, L1_ADDRESS(buffer_Res[row]));
+                }
                 // Wormhole PACK_ISOLATE also releases every section to drain the packers.
                 if constexpr (sync_with_math || PERF_PACK_SECTION_RELEASE)
                 {
-                    _llk_pack_dest_section_done_<DST_SYNC, is_fp32_dest_acc_en>();
+                    _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
             }
         }

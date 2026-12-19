@@ -5,61 +5,49 @@
 
 #include "api/alignment.h"
 #include "api/dataflow/dataflow_api.h"
+#include "experimental/kernel_args.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "api/core_local_mem.h"
-#include "api/dataflow/endpoints.h"
+#if defined(ROW_BCAST_CACHE_BYTES)
+#include "api/scratchpad.h"
+#endif
 #include "ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fill_tile_utils.hpp"
 #include "ttnn/operations/eltwise/binary_ng/device/kernels_ng/dataflow/reader_rm_stride.hpp"
 
-#ifndef ROW_BCAST_CACHE
-#define ROW_BCAST_CACHE 0
-#endif
-
 void kernel_main() {
-    uint32_t index = 0;
-    const uint32_t src_addr = get_arg_val<uint32_t>(index++);
-    const uint32_t dst_num_tiles = get_arg_val<uint32_t>(index++);
+    const uint32_t dst_num_tiles = get_arg(args::dst_num_tiles);
 
-    const uint32_t aD = get_arg_val<uint32_t>(index++);
-    const uint32_t aN = get_arg_val<uint32_t>(index++);
-    const uint32_t aC = get_arg_val<uint32_t>(index++);
-    const uint32_t aHt = get_arg_val<uint32_t>(index++);
-    const uint32_t aND = get_arg_val<uint32_t>(index++);
+    const uint32_t aD = get_arg(args::aD);
+    const uint32_t aN = get_arg(args::aN);
+    const uint32_t aC = get_arg(args::aC);
+    const uint32_t aHt = get_arg(args::aHt);
+    const uint32_t aND = get_arg(args::aND);
 
-    const uint32_t src_addr_b = get_arg_val<uint32_t>(index++);
-    const uint32_t bD = get_arg_val<uint32_t>(index++);
-    const uint32_t bN = get_arg_val<uint32_t>(index++);
-    const uint32_t bC = get_arg_val<uint32_t>(index++);
-    const uint32_t bHt = get_arg_val<uint32_t>(index++);
-    const uint32_t bND = get_arg_val<uint32_t>(index++);
+    const uint32_t bD = get_arg(args::bD);
+    const uint32_t bN = get_arg(args::bN);
+    const uint32_t bC = get_arg(args::bC);
+    const uint32_t bHt = get_arg(args::bHt);
+    const uint32_t bND = get_arg(args::bND);
 
-    const uint32_t cHt = get_arg_val<uint32_t>(index++);
-    const uint32_t cC = get_arg_val<uint32_t>(index++);
-    const uint32_t cND = get_arg_val<uint32_t>(index++);
-    const uint32_t current_block_start = get_arg_val<uint32_t>(index++);
-    const uint32_t rows_per_tile = get_arg_val<uint32_t>(index++);
-    const uint32_t row_width_elements = get_arg_val<uint32_t>(index++);
-    const uint32_t page_size_a_arg = get_arg_val<uint32_t>(index++);
-    const uint32_t page_size_b_arg = get_arg_val<uint32_t>(index++);
-    const uint32_t alignment_a = get_arg_val<uint32_t>(index++);
-    const uint32_t alignment_b = get_arg_val<uint32_t>(index++);
-    const uint32_t tiles_per_row = get_arg_val<uint32_t>(index++);
-    const uint32_t stride_size_bytes = get_arg_val<uint32_t>(index++);
+    const uint32_t cHt = get_arg(args::cHt);
+    const uint32_t cC = get_arg(args::cC);
+    const uint32_t cND = get_arg(args::cND);
+    const uint32_t current_block_start = get_arg(args::current_block_start);
+    const uint32_t rows_per_tile = get_arg(args::rows_per_tile);
+    const uint32_t row_width_elements = get_arg(args::row_width_elements);
+    const uint32_t alignment_a = get_arg(args::alignment_a);
+    const uint32_t alignment_b = get_arg(args::alignment_b);
+    const uint32_t tiles_per_row = get_arg(args::tiles_per_row);
+    const uint32_t stride_size_bytes = get_arg(args::stride_size_bytes);
 
-    constexpr auto cb_id_src = tt::CBIndex::c_0;
-    constexpr auto cb_id_src_b = tt::CBIndex::c_1;
-    constexpr auto src_args = TensorAccessorArgs<0, 0>();
-    constexpr auto src_b_args =
-        TensorAccessorArgs<src_args.next_compile_time_args_offset(), src_args.next_common_runtime_args_offset()>();
+    constexpr auto cb_id_src = dfb::in_a;
+    constexpr auto cb_id_src_b = dfb::in_b;
 
     Noc noc;
-#if ROW_BCAST_CACHE
-    PrecomposedUnicastEndpoint self_ep;
-#endif
-    CircularBuffer cb_src(cb_id_src);
-    CircularBuffer cb_src_b(cb_id_src_b);
+    DataflowBuffer cb_src(cb_id_src);
+    DataflowBuffer cb_src_b(cb_id_src_b);
 
     constexpr uint32_t tile_hw = get_tile_hw(cb_id_src);
     constexpr uint32_t element_size_a = get_tile_size(cb_id_src) / tile_hw;
@@ -72,18 +60,9 @@ void kernel_main() {
     const uint32_t outD = (aD > bD) ? aD : bD;
     const uint32_t outND = cND;
 
-#if SRC_BCAST
-    const uint32_t page_size_a = align(page_size_a_arg, alignment_a);
-    const uint32_t page_size_b = align(page_size_b_arg, alignment_b);
-#else
-    const uint32_t page_size_a = align(page_size_a_arg, alignment_a);
-    const uint32_t page_size_b = align(page_size_b_arg, alignment_b);
-#endif
-
-    // Third argument page_size from runtime args overrides TensorAccessorArgs::AlignedPageSize, which may be stale on
-    // program cache hits.
-    const auto src = TensorAccessor(src_args, src_addr, page_size_a);
-    const auto src_b = TensorAccessor(src_b_args, src_addr_b, page_size_b);
+    // The tensor bindings carry each row-major operand's aligned page size, refreshed on every dispatch.
+    const auto src = TensorAccessor(tensor::src_a);
+    const auto src_b = TensorAccessor(tensor::src_b);
 
     const uint32_t s_h_a = (aHt == 1) ? 0 : 1;
     const uint32_t s_c_a = (aC == 1) ? 0 : aHt;
@@ -97,24 +76,52 @@ void kernel_main() {
     const uint32_t s_d_b = (bD == 1) ? 0 : bN * bC * bHt;
     const uint32_t s_nd_b = (bND == 1) ? 0 : bD * bN * bC * bHt;
 
-    const uint32_t row_blocks_per_channel = (outHt + rows_per_tile - 1) / rows_per_tile;
-
-#if ROW_BCAST_CACHE
-    // The broadcast operand is one page per (nd, d, n, c) that every row block of this core re-reads. Fetch it once
-    // into a dedicated CB and serve the per-chunk tiles from L1, so the cores do not all hit one DRAM bank per row.
-    CircularBuffer cb_row_cache(tt::CBIndex::c_7);
-    const uint32_t row_cache_addr = cb_row_cache.get_write_ptr();
 #if SRC_BCAST
-    const uint32_t bcast_page_size = page_size_a;
-    const uint32_t bcast_s_h = s_h_a;
+    const auto& bcast_src = src;
 #else
-    const uint32_t bcast_page_size = page_size_b;
-    const uint32_t bcast_s_h = s_h_b;
+    const auto& bcast_src = src_b;
 #endif
-    const bool use_row_cache = (bcast_s_h == 0) && (bcast_page_size <= ROW_BCAST_CACHE_BYTES);
+
+#if defined(ROW_BCAST_CACHE_BYTES)
+    const Scratchpad<uint32_t> row_cache(scratch::rm_row_cache);
+    const uint32_t row_cache_addr =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(row_cache.local_mem()));
+    const uint32_t bcast_page_size = bcast_src.get_aligned_page_size();
+#if SRC_BCAST
+    const bool use_row_cache = s_h_a == 0 && bcast_page_size <= ROW_BCAST_CACHE_BYTES;
+#else
+    const bool use_row_cache = s_h_b == 0 && bcast_page_size <= ROW_BCAST_CACHE_BYTES;
+#endif
     uint32_t cached_page = 0xFFFFFFFFu;
-    const uint8_t noc_id = noc.get_noc_id();
 #endif
+
+    const auto read_bcast = [&](uint32_t page_id, uint32_t offset_bytes, uint32_t read_bytes, uint32_t dst_addr) {
+#if defined(ROW_BCAST_CACHE_BYTES)
+        if (use_row_cache) {
+            // Refill only when the broadcast page changes. All chunks use the same L1 copy.
+            if (cached_page != page_id) {
+                noc.async_read(bcast_src, row_cache, bcast_page_size, {.page_id = page_id}, {});
+                noc.async_read_barrier();
+                cached_page = page_id;
+            }
+            noc.async_read(
+                CoreLocalMem<uint32_t>(row_cache_addr + offset_bytes),
+                CoreLocalMem<uint32_t>(dst_addr),
+                read_bytes,
+                {},
+                {});
+            return;
+        }
+#endif
+        noc.async_read(
+            bcast_src,
+            CoreLocalMem<uint32_t>(dst_addr),
+            read_bytes,
+            {.page_id = page_id, .offset_bytes = offset_bytes},
+            {});
+    };
+
+    const uint32_t row_blocks_per_channel = (outHt + rows_per_tile - 1) / rows_per_tile;
 
     uint32_t tmp = current_block_start;
     uint32_t start_th = (tmp % row_blocks_per_channel) * rows_per_tile;
@@ -170,34 +177,7 @@ void kernel_main() {
                             const uint32_t l1_write_addr_src_b = cb_src_b.get_write_ptr();
 
 #if SRC_BCAST
-#if ROW_BCAST_CACHE
-                            if (use_row_cache) {
-                                if (cached_page != row_block_a) {
-                                    noc.async_read(
-                                        src,
-                                        CoreLocalMem<uint32_t>(row_cache_addr),
-                                        page_size_a,
-                                        {.page_id = row_block_a},
-                                        {});
-                                    noc.async_read_barrier();
-                                    cached_page = row_block_a;
-                                }
-                                noc.async_read(
-                                    self_ep,
-                                    CoreLocalMem<uint32_t>(l1_write_addr_src),
-                                    chunk.read_len_a,
-                                    {.noc_addr = get_noc_addr(row_cache_addr + chunk.offset_a, noc_id)},
-                                    {});
-                            } else
-#endif
-                            {
-                                noc.async_read(
-                                    src,
-                                    CoreLocalMem<uint32_t>(l1_write_addr_src),
-                                    chunk.read_len_a,
-                                    {.page_id = row_block_a, .offset_bytes = chunk.offset_a},
-                                    {});
-                            }
+                            read_bcast(row_block_a, chunk.offset_a, chunk.read_len_a, l1_write_addr_src);
 
                             uint32_t curr_l1_b = l1_write_addr_src_b;
                             for (uint32_t k = 0; k < limit; ++k) {
@@ -225,34 +205,7 @@ void kernel_main() {
                                 curr_l1_a += chunk.bytes_a;
                             }
 
-#if ROW_BCAST_CACHE
-                            if (use_row_cache) {
-                                if (cached_page != row_block_b) {
-                                    noc.async_read(
-                                        src_b,
-                                        CoreLocalMem<uint32_t>(row_cache_addr),
-                                        page_size_b,
-                                        {.page_id = row_block_b},
-                                        {});
-                                    noc.async_read_barrier();
-                                    cached_page = row_block_b;
-                                }
-                                noc.async_read(
-                                    self_ep,
-                                    CoreLocalMem<uint32_t>(l1_write_addr_src_b),
-                                    chunk.read_len_b,
-                                    {.noc_addr = get_noc_addr(row_cache_addr + chunk.offset_b, noc_id)},
-                                    {});
-                            } else
-#endif
-                            {
-                                noc.async_read(
-                                    src_b,
-                                    CoreLocalMem<uint32_t>(l1_write_addr_src_b),
-                                    chunk.read_len_b,
-                                    {.page_id = row_block_b, .offset_bytes = chunk.offset_b},
-                                    {});
-                            }
+                            read_bcast(row_block_b, chunk.offset_b, chunk.read_len_b, l1_write_addr_src_b);
 
                             noc.async_read_barrier();
                             FILL_TILE_WITH_FIRST_ROW_RM_B(l1_write_addr_src_b, chunk.elements, limit);

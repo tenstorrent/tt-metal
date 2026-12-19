@@ -11,11 +11,11 @@
 #include <tt-umd/types/core_coordinates.hpp>
 #include <unordered_map>
 
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 namespace tt::tt_metal {
@@ -135,8 +135,8 @@ void SetRuntimeArgsPerDevice(
     uint32_t num_words,
     ttsl::Span<const uint32_t> values_in_range_order);
 // Whether per-device args can be used for a program on `program_range` of `mesh_device`, for legacy and Metal 2.0
-// programs alike. Currently false for a wraparound range, during light-metal capture and on emulated devices; service
-// workloads are rejected at enqueue. Callers that can fall back (one program per device) check it first; setting or
-// enqueue fails otherwise.
+// programs alike. Currently false for a wraparound range, during light-metal capture and on emulated devices in slow
+// dispatch; service workloads are rejected at enqueue. Callers that can fall back (one program per device) check it
+// first; setting or enqueue fails otherwise.
 bool ArePerDeviceRuntimeArgsSupported(MeshDevice& mesh_device, const MeshCoordinateRange& program_range);
 }  // namespace tt::tt_metal::distributed

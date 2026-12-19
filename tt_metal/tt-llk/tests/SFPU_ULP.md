@@ -78,17 +78,17 @@ gates the `Float16` binary rows: re-measure before relying on one.
 
 ## Lanes the sweep does not count
 
-`ulp_sweep.measurable_mask` drops the lanes no step count can describe: either side NaN,
+`ulp_sweep.Swept.measurable` drops the lanes no step count can describe: either side NaN,
 the two sides disagreeing about being non-finite, an input the unpack flushes or
 saturates (a `Float32` input into a `Float16` Dest, below 2^-14 or past 65504), an
-answer an fp16 Dest lost under a wider output (`dest_holds`: NaN or the golden's sign in
+answer an fp16 Dest lost under a wider output (`Swept.dest_holds`: NaN or the golden's sign in
 the Dest's top binade where the golden is past 65504, or a flush across 2^-14), and the
-tensor's zero padding. `claimed_lanes` then keeps only where the op claims an answer: the
+tensor's zero padding. `Swept.claimed` then keeps only where the op claims an answer: the
 whole format less the undefined side of each singularity in
 `sfpu_domains._OP_SINGULARITIES`, the non-positive integers for the gamma family, and
 `Sin`/`Cos`/`Tan` past 65504, where the range reduction breaks.
 
-A non-finite disagreement is a *failure*, not a non-question: `nonfinite_failures`
+A non-finite disagreement is a *failure*, not a non-question: `Swept.nonfinite_failures`
 reports it over the claimed lanes, and the cell is written `not measurable` instead of
 measured. Excused there: a NaN golden, a golden past the output's range answered by a
 saturated store (NaN, an infinity of the golden's sign, or the fp16 pack's clamp to
@@ -229,7 +229,7 @@ bfloat16's ceiling of 6: that entry is why the cell as a whole is not gated, whi
 two others are gated at 3. `log` answers nothing below 0 and is 1 step from 0 up.
 
 - An entry holds the lanes whose input, *as the kernel received it*
-  (`ulp_sweep.received_inputs`: truncated to the 16-bit Dest for a `Float32` input at
+  (`ulp_sweep.Swept.received`: truncated to the 16-bit Dest for a `Float32` input at
   `dest: "No"`), satisfies `L <= x < H`; `U` is the worst ranked lane there outside the
   row's floor. An entry with no `ulp` has fewer than `DOMAIN_MIN_BIN_LANES` ranked lanes
   in each of its binades; its strays are held to the row's largest figure.
@@ -287,8 +287,8 @@ two others are gated at 3. `log` answers nothing below 0 and is 1 step from 0 up
 | `python_tests/helpers/ulp.py` | the metric: `ulp_distance`, the elementwise verdict, the near-zero floor |
 | `python_tests/helpers/ulp_sweep.py` | what the sweep feeds, what it masks, and the emitter |
 | `python_tests/helpers/sfpu_accuracy_budget_wh.yaml`, `_bh.yaml` | the table, per architecture |
-| `python_tests/helpers/ulp_table.py` | the table as typed rows, its reader and writer, and the `--ulp-measure` records |
-| `python_tests/helpers/sfpu_accuracy_budget.py` | how a row is resolved |
+| `python_tests/helpers/ulp_table.py` | the table as typed rows, how a variant resolves to one (`resolve`), its reader and writer, and the `--ulp-measure` records |
+| `python_tests/helpers/sfpu_accuracy_budget.py` | the loaded table the drivers ask (`accuracy_contract`) |
 | `python_tests/helpers/ulp_domains.py` | the `domains` list and the rule that draws it; `Problem` and `TableError` |
 | `python_tests/helpers/ulp_budget_diff.py` | the PR guard and the headroom report |
 | `python_tests/helpers/ulp_affected.py` | the cells a change can move, for PR Gate's sweep |
@@ -303,9 +303,11 @@ do not say.
   Dest, not the op. The narrowing rows carry exactly that measured step.
 - **`SfpuElwpow` and `SfpuXlogy`** stay on the tolerance metric: their error is a
   property of the op's composition and grows with the operands however the domain is
-  drawn. pow's error is relative and flat, so one `rtol` suits every float column;
-  xlogy's is absolute and linear in x and splits nearly 5x between formats, so each is
-  keyed per output.
+  drawn. pow's error is relative and flat, so one `rtol` per Dest width suits every
+  float column: a 16-bit Dest runs `_sfpu_binary_power_21f_` (under 0.017 relative), a
+  32-bit Dest `_sfpu_binary_power_f32_` (about one fp32 step). The `Float16` row
+  keeps the old 0.15, since no driver reaches it. xlogy's is absolute and linear in x
+  and splits nearly 5x between formats, so each is keyed per output.
 - **`GeluAppx` and `SigmoidAppx`** share one op-wide `atol: 0.13` row: a coarse
   3-segment LUT with one cause, so a retune that moves one should move the other in the
   same diff. Their per-cell rows are numberless and do not shadow that anchor.

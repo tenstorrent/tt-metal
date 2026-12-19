@@ -59,7 +59,8 @@ constexpr uint32_t NOC_OVERLAY_WR_RESP_VC = 13;
 constexpr uint32_t NOC_OVERLAY_MCAST_REQ_VC = 8;
 constexpr uint32_t NOC_OVERLAY_MCAST_RESP_VC = 14;
 
-// Quasar-only: NIU write-path deadlock; read data and write acks must use different response VCs.
+// AIHWE-6383: the NIU deadlocks when read data and non-posted write acks share a response VC, so they use
+// different response VCs.
 static_assert(
     NOC_OVERLAY_RD_RESP_VC != NOC_OVERLAY_WR_RESP_VC && NOC_OVERLAY_RD_RESP_VC != NOC_OVERLAY_MCAST_RESP_VC,
     "read data and write acks must use different response VCs");
@@ -69,9 +70,6 @@ static_assert(
 
 // Static transaction ID used for all command buffers
 constexpr uint32_t NOC_OVERLAY_TRID_STATIC = 0;
-
-// Per-cmd-buf packetization limit programmed at boot. 8KB; lower than the 64KB HW default to avoid NOC congestion.
-constexpr uint32_t NOC_OVERLAY_MAX_BYTES_IN_PACKET = 8 * 1024;
 
 // ============================================================================
 // CMD_BUF_MISC Register Bit Definitions (TT_ROCC_CMD_BUF_MISC_reg_t)
@@ -88,7 +86,7 @@ constexpr uint64_t CMD_BUF_MISC_SCATTER_TO_DEST = (1 << 7);     // bit 7:  scatt
 constexpr uint64_t CMD_BUF_MISC_WRAPPING_EN = (1 << 8);         // bit 8:  address wrapping
 constexpr uint64_t CMD_BUF_MISC_WRITE_TRANS = (1 << 9);         // bit 9:  write transaction
 constexpr uint64_t CMD_BUF_MISC_ATOMIC_TRANS = (1 << 10);       // bit 10: atomic transaction
-// Quasar-only: never set; the security fence checks only 64 B of a byte-enable write that can touch 256 B.
+// AIHWE-6388: never set; the security fence checks only 64 B of a byte-enable write that can touch 256 B.
 constexpr uint64_t CMD_BUF_MISC_BYTE_ENABLE = (1 << 11);        // bit 11: byte enable trans
 constexpr uint64_t CMD_BUF_MISC_DIS_LINKED_PER_TR = (1 << 12);  // bit 12: disable linked per trans
 constexpr uint64_t CMD_BUF_MISC_SCATTER_HAS_SIZE = (1 << 13);   // bit 13: scatter list has size
@@ -157,7 +155,7 @@ inline __attribute__((always_inline)) uint64_t NOC_CMD_BUF_READ_OVERLAY_REG(uint
     return __builtin_riscv_ttrocc_cmdbuf_rd_reg(buf, reg_offset / 8);
 }
 
-// Quasar-only: NIU write-path deadlock; a buffer armed for stateful reads must answer on the read-data VC.
+// AIHWE-6383: NIU write-path deadlock; a buffer armed for stateful reads must answer on the read-data VC.
 inline __attribute__((always_inline)) void noc_cmd_buf_assert_rd_resp_vc(uint32_t cmd_buf) {
 #if WATCHER_ASSERT_ENABLED
     ASSERT(
@@ -367,6 +365,8 @@ inline __attribute__((always_inline)) uint64_t noc_local_xy() {
 // on this buffer.
 //
 // Writes the whole register, so a call overwrites the other caller's bit as well as its own.
+//
+// snoop has two rules that nothing here checks (AIHWE-6502, AIHWE-4616): see overlay::PacketTags::snoop.
 template <uint32_t cmd_buf>
 inline __attribute__((always_inline)) void noc_set_packet_tags(bool snoop, bool flush) {
     static_assert(

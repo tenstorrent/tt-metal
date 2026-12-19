@@ -10,9 +10,9 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/global_circular_buffer.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/memory/cross_program/global_circular_buffer.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/experimental/tensor_prefetcher/tensor_prefetcher.hpp"
@@ -92,8 +92,9 @@ void test_dram_prefetcher_validator(
 // through the device-side experimental::PrefetcherPipe. `bank_to_receivers` is the plan the pipes
 // were created from (create_prefetcher_pipes_for_tensor_prefetcher); it fixes which slab each
 // receiver expects, so `prefetcher_pipes` may be in any order. For a grouped weight (its dim -3 counts the
-// groups, at most 32), `groups` lists the groups the prefetcher delivers, ascending, as a group selector picks
-// them; empty means every group. `compare_word_stride` above 1 compares only every compare_word_stride'th word of
+// groups), `groups` lists the groups the prefetcher delivers, in delivery order, as a group selector picks them
+// (ascending for a mask, list order for an index list, which may repeat a group; at most 256 entries); empty
+// means every group, ascending. `compare_word_stride` above 1 compares only every compare_word_stride'th word of
 // each block, from its first; 1 compares them all.
 //
 // Unlike the GlobalCircularBuffer path this is not a ttnn device operation: it builds and enqueues

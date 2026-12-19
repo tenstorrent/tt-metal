@@ -5,13 +5,13 @@
 #include "common/device_fixture.hpp"
 #include "context/metal_context.hpp"
 
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include <numeric>
 
@@ -22,14 +22,7 @@
 using namespace tt;
 using namespace tt::tt_metal;
 
-// This test requires simulator environment
 TEST_F(QuasarMeshDeviceSingleCardFixture, SingleDmL1Write) {
-    // Skip if simulator is not available
-    char* env_var = std::getenv("TT_METAL_SIMULATOR");
-    if (env_var == nullptr) {
-        GTEST_SKIP() << "This test can only be run using a simulator. Set TT_METAL_SIMULATOR environment variable.";
-    }
-
     auto mesh_device = devices_[0];
 
     // Single-core L1 MeshBuffer on node {0,0}: the kernel writes `value` to buf->address() and we
@@ -50,7 +43,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, SingleDmL1Write) {
     auto buf = distributed::MeshBuffer::create(global_cfg, local_cfg, mesh_device.get());
     const uint32_t address = buf->address();
     const uint32_t value = 0x12345678;
-    env_var = std::getenv("TT_METAL_DPRINT_CORES");
+    char* env_var = std::getenv("TT_METAL_DPRINT_CORES");
     if (env_var == nullptr) {
         std::cerr << "WARNING: Please set the environment variable TT_METAL_DPRINT_CORES to 0,0 to see the output of "
                      "the Data Movement kernels."
@@ -61,7 +54,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, SingleDmL1Write) {
     // We are going to use the first device (0) and the first core (0, 0) on the device.
     const NodeCoord node{0, 0};
     // Command queue lets us submit work (execute programs and read/write buffers) to the device.
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     // Prepare a workload and a device coordinate range that spans the mesh.
     distributed::MeshWorkload workload;
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
@@ -116,9 +109,6 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, SingleDmL1Write) {
 // read back L1 on every node from origin {0,0}. Proves the grid size and that every node's L1 is
 // reachable, printing which node failed if any.
 TEST_F(QuasarMeshDeviceSingleCardFixture, GridProbeStep0) {
-    if (std::getenv("TT_METAL_SIMULATOR") == nullptr) {
-        GTEST_SKIP() << "This test can only be run using a simulator.";
-    }
     auto mesh_device = devices_[0];
 
     const auto grid = mesh_device->compute_with_storage_grid_size();
@@ -148,7 +138,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, GridProbeStep0) {
 
     std::vector<uint32_t> src(num_nodes);
     std::iota(src.begin(), src.end(), 0u);
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     distributed::EnqueueWriteMeshBuffer(cq, buf, src);
     std::vector<uint32_t> dst;
     distributed::EnqueueReadMeshBuffer(cq, dst, buf, /*blocking=*/true);
@@ -175,9 +165,6 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, GridProbeStep0) {
 // every node back and print a PASS/FAIL grid map. Checks that the kernel and per-node runtime
 // args fan out correctly across the whole grid.
 TEST_F(QuasarMeshDeviceSingleCardFixture, FullGridDmL1Write_L1a) {
-    if (std::getenv("TT_METAL_SIMULATOR") == nullptr) {
-        GTEST_SKIP() << "This test can only be run using a simulator.";
-    }
     auto mesh_device = devices_[0];
     const auto grid = mesh_device->compute_with_storage_grid_size();
     // Skip on the smaller 1x3/2x3 configs; this suite targets the 8x4 Quasar grid.
@@ -197,7 +184,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, FullGridDmL1Write_L1a) {
         }
     }
 
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     distributed::MeshWorkload workload;
     distributed::MeshCoordinateRange device_range(mesh_device->shape());
 
@@ -262,9 +249,6 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, FullGridDmL1Write_L1a) {
 // every node must produce the same fixed 16-value output. Exercises the compute pipeline
 // (unpack/math/pack) across the whole grid.
 TEST_F(QuasarMeshDeviceSingleCardFixture, FullGridCompute_L1c) {
-    if (std::getenv("TT_METAL_SIMULATOR") == nullptr) {
-        GTEST_SKIP() << "This test can only be run using a simulator.";
-    }
     auto mesh_device = devices_[0];
     const auto grid = mesh_device->compute_with_storage_grid_size();
     // Skip on the smaller 1x3/2x3 configs; this suite targets the 8x4 Quasar grid.
@@ -286,7 +270,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, FullGridCompute_L1c) {
         }
     }
 
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     distributed::MeshWorkload workload;
     distributed::MeshCoordinateRange device_range(mesh_device->shape());
 
@@ -347,9 +331,6 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, FullGridCompute_L1c) {
 // pre-seeds a sentinel on every node and reads all 32 back, printing a PASS/FAIL grid map: a
 // dropped row or column shows up as a node that never updated.
 TEST_F(QuasarMeshDeviceSingleCardFixture, GridMulticastFanOut) {
-    if (std::getenv("TT_METAL_SIMULATOR") == nullptr) {
-        GTEST_SKIP() << "This test can only be run using a simulator.";
-    }
     auto mesh_device = devices_[0];
     const auto grid = mesh_device->compute_with_storage_grid_size();
     if (grid.x != 8u || grid.y != 4u) {
@@ -375,7 +356,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, GridMulticastFanOut) {
     const CoreCoord p_hi = mesh_device->worker_core_from_logical_core(NodeCoord{grid.x - 1, grid.y - 1});
     const uint32_t num_dests = grid.x * grid.y - 1;  // rectangle minus the (auto-excluded) source
 
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     distributed::MeshWorkload workload;
     distributed::MeshCoordinateRange device_range(mesh_device->shape());
 

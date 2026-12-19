@@ -15,14 +15,12 @@ namespace ttnn::operations::experimental::indexer_score::detail {
 void bind_indexer_score(nb::module_& mod) {
     nb::class_<IndexerScoreProgramConfig>(mod, "IndexerScoreProgramConfig")
         .def(
-            nb::init<std::size_t, std::size_t, std::size_t>(),
+            nb::init<std::size_t, std::size_t>(),
             nb::kw_only(),
             nb::arg("q_chunk_size") = 32,
-            nb::arg("k_chunk_size") = 32,
-            nb::arg("head_group_size") = 1)
+            nb::arg("k_chunk_size") = 256)
         .def_rw("q_chunk_size", &IndexerScoreProgramConfig::q_chunk_size)
-        .def_rw("k_chunk_size", &IndexerScoreProgramConfig::k_chunk_size)
-        .def_rw("head_group_size", &IndexerScoreProgramConfig::head_group_size);
+        .def_rw("k_chunk_size", &IndexerScoreProgramConfig::k_chunk_size);
 
     ttnn::bind_function<"indexer_score_dsa", "ttnn.experimental.">(
         mod,
@@ -37,7 +35,7 @@ void bind_indexer_score(nb::module_& mod) {
 
         Args:
             q: [B, Hi, Sq, D] bf16 or bfp8_b tiled (post non-interleaved RoPE)
-            k: [B, 1, T, D] bf16 or bfp8_b tiled, single shared head
+            k: [B, 1, T, D] bf16, bfp8_b or bfp4_b tiled, single shared head
             weights: [B, 1, Sq, Hi] bf16 tiled learned per-head gates (scale
                 pre-folded).
             chunk_start_idx: absolute global position of rank 0's query row 0
@@ -50,12 +48,13 @@ void bind_indexer_score(nb::module_& mod) {
                 (default) preserves legacy behavior; 4 enables compressed-key DSA.
                 K sequence/output/kv_len are compressed rows, while query and
                 chunk_start_idx geometry remain token units.
-            program_config: work-unit knobs (q_chunk_size, k_chunk_size,
-                head_group_size; elements, tile-aligned). Defaults always fit
-                L1; raise head_group_size (0 = all resident) for performance.
+            program_config: work-unit knobs (q_chunk_size, k_chunk_size;
+                elements, tile-aligned). All heads stay resident in L1. Larger
+                k_chunk_size (default 256, capped at T, or at one SP shard on the fused
+                ring) runs fewer, wider matmul passes.
             compute_kernel_config: optional DeviceComputeKernelConfig. Only
                 math_fidelity is honored (default: HiFi2, or LoFi when q and k
-                are both bfloat8_b); fp32_dest_acc_en / dst_full_sync_en must
+                are both block float); fp32_dest_acc_en / dst_full_sync_en must
                 stay false (the custom LLK is validated for bf16 DEST half-sync).
             cache_batch_idx: optional int. Selects the batch slot of a shared
                 [B, 1, T, D] k cache (which may then be ND-sharded across DRAM
@@ -137,7 +136,7 @@ void bind_indexer_score(nb::module_& mod) {
 
         Args:
             q: [B, Hi, Sq, D] bf16 or bfp8_b tiled (post non-interleaved RoPE)
-            k: [B, 1, T, D] bf16 or bfp8_b tiled, single shared head
+            k: [B, 1, T, D] bf16, bfp8_b or bfp4_b tiled, single shared head
             chunk_start_idx: absolute global position of rank 0's query row 0
                 (causality: key t visible to query s iff t <= chunk_start + s).
                 OMIT on a mesh -> deduced as T - sp_ring*Sq; single device: set to
@@ -146,18 +145,17 @@ void bind_indexer_score(nb::module_& mod) {
             num_groups: REQUIRED (no default). 1 sums all Hi heads into one plane
                 (the TP=4 group-aligned deployment, Hi=1/device). G>1 partitions the heads into G groups
                 of Hi/G and sums within each group -> output [B, G, Sq, T] (multiple
-                GQA groups on one chip). G>1 needs all heads resident
-                (head_group_size 0 or Hi) and k_chunk_size >= 64.
+                GQA groups on one chip).
             block_size: 0 (default) = no pooling -> score [B, G, Sq, T]. >0 =
                 block-max-pool over block_size keys -> score [B, G, Sq, T/block_size]
                 (block selection; the downstream topk then picks per-group top-k
                 blocks). Requires block_size a multiple of 32, T % block_size == 0,
                 and k_chunk_size % block_size == 0.
-            program_config: work-unit knobs (q_chunk_size, k_chunk_size,
-                head_group_size; elements, tile-aligned). Defaults always fit L1.
+            program_config: work-unit knobs (q_chunk_size, k_chunk_size;
+                elements, tile-aligned). All heads stay resident in L1.
             compute_kernel_config: optional DeviceComputeKernelConfig. Only
                 math_fidelity is honored (default: HiFi2, or LoFi when q and k
-                are both bfloat8_b); fp32_dest_acc_en / dst_full_sync_en must
+                are both block float); fp32_dest_acc_en / dst_full_sync_en must
                 stay false (the custom LLK is validated for bf16 DEST half-sync).
             cache_batch_idx: optional int. Selects the batch slot of a shared
                 [B, 1, T, D] k cache (which may then be ND-sharded across DRAM
@@ -243,10 +241,10 @@ void bind_indexer_score(nb::module_& mod) {
 
         Args:
             q: [B, Hi, Sq, D] bf16/bfp8_b tiled (post non-interleaved RoPE); see indexer_score_dsa
-            k: [B, 1, T, D] bf16/bfp8_b tiled PERSISTENT all-gather OUTPUT buffer, T = sp*sll. B must be 1
+            k: [B, 1, T, D] bf16/bfp8_b/bfp4_b tiled PERSISTENT all-gather OUTPUT buffer, T = sp*sll. B must be 1
                 when cache_batch_idx is set; the gather fills remote SP shards in place
             weights: [B, 1, Sq, Hi] bf16 tiled learned per-head gates (scale pre-folded)
-            k_local: [B, 1, sll, D] bf16/bfp8_b tiled, interleaved or ND-sharded DRAM -- this chip's SP
+            k_local: [B, 1, sll, D] bf16/bfp8_b/bfp4_b tiled, interleaved or ND-sharded DRAM -- this chip's SP
                 shard and the all-gather INPUT; sll = T/sp; must match k's dtype
             ag_multi_device_global_semaphore: list of the all-gather's out-ready global semaphores; requires
                 >= 2 (the forward and backward ring directions)
@@ -264,8 +262,8 @@ void bind_indexer_score(nb::module_& mod) {
                 Query/chunk geometry is in token units; k, k_local, output width, and
                 kv_len are compressed-key rows.
             program_config: IndexerScoreProgramConfig work-unit knobs; see indexer_score_dsa.
-                head_group_size must be 0 (all Hi resident) or Hi -- head streaming is not supported here
-            compute_kernel_config: optional DeviceComputeKernelConfig (only math_fidelity honored)
+            compute_kernel_config: optional DeviceComputeKernelConfig. Only math_fidelity is honored.
+                Defaults to LoFi when q and k are both block float, otherwise HiFi2.
             cache_batch_idx: optional int selecting one k_local cache slot; only that slot is gathered into
                 k slot 0. See indexer_score_dsa.
             kv_len: optional int, valid tile-aligned key prefix in (0, T]. With block-cyclic K, transport is
@@ -290,6 +288,12 @@ void bind_indexer_score(nb::module_& mod) {
             full_mesh_outer_axis: optional int (default 0). ``cluster_axis=None`` only: the mesh axis that is
                 outermost in the K-ownership and causal rank order, ``0`` row-major, ``1`` column-major. Pass
                 the SP axis when Q, K and the cache are SP-major (e.g. a TP-deduplicated cache, SP on axis 1).
+            block_max_output: optional [B, 1, Sq, T/32] BFLOAT16 row-major DRAM tensor that also receives the
+                maximum of each 32-key block of every score row, the block maxima ``topk_large_indices`` takes
+                as ``block_max_tensor``. Entries past kv_len/32 are not written.
+            block_max_from_length: optional int (default 0). block_max_output is written only for dispatches whose
+                valid length, rounded up to whole tiles, is at least this: the length from which its consumer reads
+                it (topk_large_indices' two-level cutover). Decided on device, so a traced replay follows it.
 
         Returns: score [B, 1, Sq, T] bf16 row-major; future/pad columns -inf.
         )doc",
@@ -319,7 +323,9 @@ void bind_indexer_score(nb::module_& mod) {
         nb::arg("cache_batch_idx_tensor") = nb::none(),
         nb::arg("index_cache_num_layers") = 1,
         nb::arg("index_cache_layer_idx") = 0,
-        nb::arg("full_mesh_outer_axis") = 0);
+        nb::arg("full_mesh_outer_axis") = 0,
+        nb::arg("block_max_output") = nb::none(),
+        nb::arg("block_max_from_length") = 0);
 }
 
 }  // namespace ttnn::operations::experimental::indexer_score::detail

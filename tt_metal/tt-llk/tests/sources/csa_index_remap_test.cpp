@@ -27,7 +27,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
 #endif
     {
@@ -46,12 +45,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
             // Service math's unpack-to-dest handshake without running the measured unpack.
-            for (std::uint32_t tile = 0; tile < LOOP_FACTOR * SECTIONS * TILES; ++tile)
-            {
-                (void)mailbox_read(ThreadId::MathThreadId);
-                wait_for_dest_available();
-                t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
-            }
+            _perf_unpack_to_dest_handshakes(LOOP_FACTOR * SECTIONS * TILES);
         }
         else
         {
@@ -83,7 +77,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t DST_INDEX   = params.DST_INDEX;
 #endif
     {
@@ -125,8 +118,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_math_eltwise_unary_datacopy_<DataCopyType::A2D, dest_sync, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
                             tile, formats.math, formats.math);
                     }
-                    // Model a prior fused operation that changed the shared address modifier.
-                    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 32}}.set(ADDR_MOD_7);
+                    // ADDR_MOD_7 is invariant (zero advance): every op that needs a different stride sets and restores it
+                    // in its own execute. A missing restore fails the step 5 Reciprocal of fuser/tests/sdpa_inner_loop_step.yaml.
                     llk_math_eltwise_unary_sfpu_init<SfpuType::unused, is_fp32_dest_acc_en>();
                     _llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::_csa_index_remap_<32, CSA_ROW_OFFSET>, DST_INDEX, VectorMode::RC_custom);
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
@@ -151,7 +144,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
     {

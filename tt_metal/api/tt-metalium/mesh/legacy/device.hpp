@@ -18,13 +18,13 @@
 
 // Not used here, but leaked to programming examples
 #include <hostdevcommon/kernel_structs.h>  // IWYU pragma: keep
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/sub_device_types.hpp>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 
 // UMD: re-exports tt::ARCH
 #include <tt-umd/types/arch.hpp>
-#include <tt-metalium/device_types.hpp>
+#include <tt-metalium/vocabulary/device_types.hpp>
 // UMD: re-exports CoreType (used in IDevice::virtual_core_from_logical_core parameter).
 #include <tt-umd/types/core_coordinates.hpp>
 
@@ -138,6 +138,9 @@ public:
     virtual uint32_t get_noc_unicast_encoding(uint8_t noc_index, const CoreCoord& core) const = 0;
     virtual uint32_t get_noc_multicast_encoding(uint8_t noc_index, const CoreRange& cores) const = 0;
 
+    [[deprecated(
+        "SystemMemoryManager was removed (tt-metal#64081); host command queues are internal to tt_metal and have no "
+        "public replacement. sysmem_manager() throws and will be removed four weeks after tt-metal#65577 merges.")]]
     virtual SystemMemoryManager& sysmem_manager() = 0;
 
     virtual uint32_t get_trace_buffers_size() const = 0;

@@ -9,11 +9,13 @@
 #include <string>
 #include <utility>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/experimental/quasar/upsample/device/upsample_common.hpp"
 #include "ttnn/operations/reduction/generic/device/reduce_op.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
@@ -21,6 +23,7 @@
 namespace ttnn::prim::qsr {
 
 using namespace tt::tt_metal;
+namespace metal2 = tt::tt_metal;
 
 using FixedPoint = int32_t;
 constexpr int32_t FIXED_POINT_SHIFT = 16;
@@ -28,8 +31,20 @@ constexpr int32_t FIXED_ONE = 1 << FIXED_POINT_SHIFT;
 
 static FixedPoint float_to_fixed(float value) { return static_cast<FixedPoint>(value * FIXED_ONE); }
 
-ProgramDescriptor UpsampleBilinearProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts UpsampleBilinearProgramFactory::create_program_artifacts(
     const UpsampleParams& operation_attributes, const Tensor& input_tensor, Tensor& output_tensor) {
+    const metal2::KernelSpecName READER{"upsample_bilinear_reader"};
+    const metal2::KernelSpecName WRITER{"upsample_bilinear_writer"};
+    const metal2::KernelSpecName COMPUTE{"upsample_bilinear_compute"};
+    const metal2::DFBSpecName HALO{"upsample_bilinear_halo"};
+    const metal2::DFBSpecName TILIZE_REDUCE_0{"upsample_bilinear_tilize_reduce_0"};
+    const metal2::DFBSpecName TILIZE_REDUCE_1{"upsample_bilinear_tilize_reduce_1"};
+    const metal2::DFBSpecName SCALAR_1{"upsample_bilinear_scalar_1"};
+    const metal2::DFBSpecName SCALAR_2{"upsample_bilinear_scalar_2"};
+    const metal2::DFBSpecName OUT{"upsample_bilinear_out"};
+    const metal2::TensorParamName INPUT{"upsample_bilinear_input"};
+    const metal2::TensorParamName OUTPUT{"upsample_bilinear_output"};
+
     const ttnn::Tensor& input = input_tensor;
     const ttnn::Tensor& output = output_tensor;
     // This factory only supports integer scale factors
@@ -92,9 +107,8 @@ ProgramDescriptor UpsampleBilinearProgramFactory::create_descriptor(
     const std::vector<uint32_t> op_trace_metadata =
         ttnn::operations::sliding_window::generate_op_trace_metadata_bilinear(sliding_window_config);
 
-    ProgramDescriptor desc;
+    metal2::ProgramSpec spec{.name = "upsample_bilinear_multicore"};
 
-    uint32_t next_cb_index = tt::CBIndex::c_0;
     constexpr uint32_t buffering_factor = 2;
 
     // input data is in a sharded CB
@@ -102,91 +116,67 @@ ProgramDescriptor UpsampleBilinearProgramFactory::create_descriptor(
     const uint32_t in_cb_npages = halo_shard_shape[0];
     const uint32_t in_ntiles_c = tt::div_up(in_channels, tt::constants::TILE_WIDTH);
 
-    const uint32_t halo_cb_id = next_cb_index++;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = in_cb_pagesize * in_cb_npages,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(halo_cb_id),
-            .data_format = input_cb_data_format,
-            .page_size = in_cb_pagesize,
-        }}},
-        .buffer = halo_in.buffer(),
+    spec.dataflow_buffers.push_back(metal2::DataflowBufferSpec{
+        .unique_id = HALO,
+        .entry_size = in_cb_pagesize,
+        .num_entries = in_cb_npages,
+        .data_format_metadata = input_cb_data_format,
+        .borrowed_from = INPUT,
     });
 
     // first intermediate CB (4 pixels per page are needed for intermediate tensor)
     const uint32_t in1_cb_pagesize =
         std::min(tt::constants::TILE_WIDTH * input.element_size() * MAX_TILES_PER_REDUCTION, input_stick_nbytes);
-    const uint32_t tilize_reduce_cb_0 = next_cb_index++;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = in1_cb_pagesize * 4 * buffering_factor,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tilize_reduce_cb_0),
-            .data_format = input_cb_data_format,
-            .page_size = in1_cb_pagesize,
-            .face_geometry = FaceGeometry{.face_r_dim = 4, .num_faces = 2},
-        }}},
+    spec.dataflow_buffers.push_back(metal2::DataflowBufferSpec{
+        .unique_id = TILIZE_REDUCE_0,
+        .entry_size = in1_cb_pagesize,
+        .num_entries = 4 * buffering_factor,
+        .data_format_metadata = input_cb_data_format,
+        .tile_format_metadata = Tile({4, tt::constants::TILE_WIDTH}),
     });
 
     // second intermediate CB
-    const uint32_t tilize_reduce_cb_1 = next_cb_index++;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = in_cb_pagesize * 4 * buffering_factor,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tilize_reduce_cb_1),
-            .data_format = input_cb_data_format,
-            .page_size = in_cb_pagesize,
-            .face_geometry = FaceGeometry{.face_r_dim = 4, .num_faces = 2},
-        }}},
+    spec.dataflow_buffers.push_back(metal2::DataflowBufferSpec{
+        .unique_id = TILIZE_REDUCE_1,
+        .entry_size = in_cb_pagesize,
+        .num_entries = 4 * buffering_factor,
+        .data_format_metadata = input_cb_data_format,
+        .tile_format_metadata = Tile({4, tt::constants::TILE_WIDTH}),
     });
 
     // scalar intermediate CBs
     const uint32_t in_scalar_cb_pagesize = tt::tile_size(input_cb_data_format);
     const uint32_t in_scalar_cb_npages = 1 * buffering_factor;
 
-    const uint32_t in_scalar_cb_id1 = next_cb_index++;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = in_scalar_cb_pagesize * in_scalar_cb_npages,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(in_scalar_cb_id1),
-            .data_format = input_cb_data_format,
-            .page_size = in_scalar_cb_pagesize,
-        }}},
+    spec.dataflow_buffers.push_back(metal2::DataflowBufferSpec{
+        .unique_id = SCALAR_1,
+        .entry_size = in_scalar_cb_pagesize,
+        .num_entries = in_scalar_cb_npages,
+        .data_format_metadata = input_cb_data_format,
     });
 
-    const uint32_t in_scalar_cb_id2 = next_cb_index++;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = in_scalar_cb_pagesize * in_scalar_cb_npages,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(in_scalar_cb_id2),
-            .data_format = input_cb_data_format,
-            .page_size = in_scalar_cb_pagesize,
-        }}},
+    spec.dataflow_buffers.push_back(metal2::DataflowBufferSpec{
+        .unique_id = SCALAR_2,
+        .entry_size = in_scalar_cb_pagesize,
+        .num_entries = in_scalar_cb_npages,
+        .data_format_metadata = input_cb_data_format,
     });
 
     // output sharded CB with upsampled data
     const uint32_t out_cb_pagesize = tt::constants::TILE_WIDTH * output.element_size();
     const uint32_t out_cb_npages = output.shard_spec().value().shape[0] * in_ntiles_c;
 
-    const uint32_t out_cb_id = next_cb_index++;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = out_cb_pagesize * out_cb_npages,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(out_cb_id),
-            .data_format = output_cb_data_format,
-            .page_size = out_cb_pagesize,
-            .face_geometry = FaceGeometry{.face_r_dim = 1, .num_faces = 2},
-        }}},
-        .buffer = output.buffer(),
+    spec.dataflow_buffers.push_back(metal2::DataflowBufferSpec{
+        .unique_id = OUT,
+        .entry_size = out_cb_pagesize,
+        .num_entries = out_cb_npages,
+        .data_format_metadata = output_cb_data_format,
+        .tile_format_metadata = Tile({1, tt::constants::TILE_WIDTH}),
+        .borrowed_from = OUTPUT,
     });
 
-    log_debug(tt::LogOp, "input_cb: {}, npages: {}, pagesize: {}", halo_cb_id, in_cb_npages, in_cb_pagesize);
-    log_debug(tt::LogOp, "output_cb: {}, npages: {}, pagesize: {}", out_cb_id, out_cb_npages, out_cb_pagesize);
+    log_debug(tt::LogOp, "input_cb: {}, npages: {}, pagesize: {}", HALO, in_cb_npages, in_cb_pagesize);
+    log_debug(tt::LogOp, "output_cb: {}, npages: {}, pagesize: {}", OUT, out_cb_npages, out_cb_pagesize);
     log_debug(tt::LogOp, "input_stick_nbytes: {}, output_stick_nbytes: {}", input_stick_nbytes, output_stick_nbytes);
     log_debug(tt::LogOp, "ncores: {}", ncores);
 
@@ -204,43 +194,24 @@ ProgramDescriptor UpsampleBilinearProgramFactory::create_descriptor(
     const uint32_t num_input_width_blocks = static_cast<uint32_t>(
         std::ceil(static_cast<float>(in_channels) / (MAX_TILES_PER_REDUCTION * tt::constants::TILE_WIDTH)));
 
-    KernelDescriptor::CompileTimeArgs reader_compile_time_args = {
-        input_stick_nbytes,                            // [0] stick_nbytes
-        scale_factor_h,                                // [1] scale_h
-        scale_factor_w,                                // [2] scale_w
-        in_w,                                          // [3] in_w (from sliding_window_config)
-        out_w,                                         // [4] out_w
-        in_h,                                          // [5] in_h (from sliding_window_config)
-        halo_cb_id,                                    // [6] halo_cb_id
-        tilize_reduce_cb_0,                            // [7] tilize_reduce_cb_0
-        in_scalar_cb_id1,                              // [8] in_scalar_cb_id
-        static_cast<uint32_t>(scale_h_inv_fixed),      // [9] scale_h_inv_comp
-        static_cast<uint32_t>(scale_w_inv_fixed),      // [10] scale_w_inv_comp
-        static_cast<uint32_t>(y_index_fixed),          // [11] y_starting_coordinate_u32
-        static_cast<uint32_t>(x_index_compute_fixed),  // [12] x_starting_coordinate_u32
-        1,                                             // [13] is_reader
-        num_input_width_blocks,                        // [14] blocks
-        input_block_size_bytes,                        // [15] input_block_size_bytes
+    metal2::KernelSpec::CompileTimeArgs reader_compile_time_args = {
+        {"stick_nbytes", input_stick_nbytes},
+        {"scale_h", scale_factor_h},
+        {"scale_w", scale_factor_w},
+        {"in_w", in_w},  // from sliding_window_config
+        {"out_w", out_w},
+        {"in_h", in_h},  // from sliding_window_config
+        {"scale_h_inv_comp", static_cast<uint32_t>(scale_h_inv_fixed)},
+        {"scale_w_inv_comp", static_cast<uint32_t>(scale_w_inv_fixed)},
+        {"y_starting_coordinate_u32", static_cast<uint32_t>(y_index_fixed)},
+        {"x_starting_coordinate_u32", static_cast<uint32_t>(x_index_compute_fixed)},
+        {"is_reader", 1},
+        {"blocks", num_input_width_blocks},
+        {"input_block_size_bytes", input_block_size_bytes},
     };
 
-    KernelDescriptor::CompileTimeArgs writer_compile_time_args = {
-        input_stick_nbytes,
-        scale_factor_h,
-        scale_factor_w,
-        in_w,
-        out_w,
-        in_h,
-        halo_cb_id,
-        tilize_reduce_cb_1,
-        in_scalar_cb_id2,
-        static_cast<uint32_t>(scale_h_inv_fixed),
-        static_cast<uint32_t>(scale_w_inv_fixed),
-        static_cast<uint32_t>(y_index_fixed),
-        static_cast<uint32_t>(x_index_compute_fixed),
-        0,  // is_reader (0 for writer)
-        num_input_width_blocks,
-        input_block_size_bytes,
-    };
+    metal2::KernelSpec::CompileTimeArgs writer_compile_time_args = reader_compile_time_args;
+    writer_compile_time_args["is_reader"] = 0;
 
     const std::string reader_kernel_fname =
         "ttnn/cpp/ttnn/operations/experimental/quasar/upsample/device/kernels/dataflow/"
@@ -252,33 +223,53 @@ ProgramDescriptor UpsampleBilinearProgramFactory::create_descriptor(
     const std::string compute_kernel_fname =
         "ttnn/cpp/ttnn/operations/experimental/quasar/upsample/device/kernels/compute/bilinear.cpp";
 
-    KernelDescriptor::CompileTimeArgs compute_compile_time_args = {
-        tilize_reduce_cb_0,
-        tilize_reduce_cb_1,
-        in_scalar_cb_id1,
-        in_scalar_cb_id2,
-        out_cb_id,
-        in_ntiles_c,
-        1 * in_ntiles_c,
-        4,
-        tt::div_up(in_channels, tt::constants::TILE_WIDTH),
-        num_input_width_blocks,
-        input_block_size_bytes,
+    metal2::KernelSpec::CompileTimeArgs compute_compile_time_args = {
+        {"in_ntiles_c", in_ntiles_c},
+        {"in_ntiles_hwc", 1 * in_ntiles_c},
+        {"window_size_hw", 4},
+        {"out_ntiles_c", tt::div_up(in_channels, tt::constants::TILE_WIDTH)},
+        {"blocks", num_input_width_blocks},
+        {"input_block_size_bytes", input_block_size_bytes},
     };
 
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source = reader_kernel_fname;
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = all_cores;
-    reader_desc.compile_time_args = std::move(reader_compile_time_args);
-    reader_desc.config = ReaderConfigDescriptor{};
+    // The halo DFB is the borrowed input shard, which both data-movement kernels only read.
+    spec.kernels.push_back(metal2::KernelSpec{
+        .unique_id = READER,
+        .source = std::filesystem::path{reader_kernel_fname},
+        .dfb_bindings =
+            {metal2::DFBBinding{
+                 .dfb_spec_name = HALO, .accessor_name = "halo", .endpoint_type = metal2::DFBEndpointType::PRODUCER},
+             metal2::DFBBinding{
+                 .dfb_spec_name = TILIZE_REDUCE_0,
+                 .accessor_name = "tilize_reduce",
+                 .endpoint_type = metal2::DFBEndpointType::PRODUCER},
+             metal2::DFBBinding{
+                 .dfb_spec_name = SCALAR_1,
+                 .accessor_name = "scalar",
+                 .endpoint_type = metal2::DFBEndpointType::PRODUCER}},
+        .compile_time_args = std::move(reader_compile_time_args),
+        .runtime_arg_schema = {.runtime_arg_names = {"start_output_idx", "min_input_offset", "output_shard_height"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    });
 
-    KernelDescriptor writer_desc;
-    writer_desc.kernel_source = writer_kernel_fname;
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = all_cores;
-    writer_desc.compile_time_args = std::move(writer_compile_time_args);
-    writer_desc.config = WriterConfigDescriptor{};
+    spec.kernels.push_back(metal2::KernelSpec{
+        .unique_id = WRITER,
+        .source = std::filesystem::path{writer_kernel_fname},
+        .dfb_bindings =
+            {metal2::DFBBinding{
+                 .dfb_spec_name = HALO, .accessor_name = "halo", .endpoint_type = metal2::DFBEndpointType::CONSUMER},
+             metal2::DFBBinding{
+                 .dfb_spec_name = TILIZE_REDUCE_1,
+                 .accessor_name = "tilize_reduce",
+                 .endpoint_type = metal2::DFBEndpointType::PRODUCER},
+             metal2::DFBBinding{
+                 .dfb_spec_name = SCALAR_2,
+                 .accessor_name = "scalar",
+                 .endpoint_type = metal2::DFBEndpointType::PRODUCER}},
+        .compile_time_args = std::move(writer_compile_time_args),
+        .runtime_arg_schema = {.runtime_arg_names = {"start_output_idx", "min_input_offset", "output_shard_height"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    });
 
     TT_FATAL(fp32_dest_acc_en == false, "fp32_dest_acc_en as true not supported for upsample bilinear");
 
@@ -286,19 +277,54 @@ ProgramDescriptor UpsampleBilinearProgramFactory::create_descriptor(
     constexpr ReduceOpDim reduce_dim = ReduceOpDim::H;
 
     const std::map<std::string, std::string> reduce_defines_map = reduce_op_utils::get_defines(reduce_op, reduce_dim);
-    KernelDescriptor::Defines compute_defines(reduce_defines_map.begin(), reduce_defines_map.end());
+    metal2::KernelSpec::CompilerOptions::Defines compute_defines;
+    for (const auto& [name, value] : reduce_defines_map) {
+        compute_defines[name] = value;
+    }
 
-    KernelDescriptor compute_desc;
-    compute_desc.kernel_source = compute_kernel_fname;
-    compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc.core_ranges = all_cores;
-    compute_desc.compile_time_args = std::move(compute_compile_time_args);
-    compute_desc.defines = std::move(compute_defines);
-    compute_desc.config = ComputeConfigDescriptor{
-        .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
-        .math_approx_mode = math_approx_mode,
+    // The output DFB is the borrowed output shard: compute packs into it and nothing drains it, so compute is also
+    // its consumer.
+    spec.kernels.push_back(metal2::KernelSpec{
+        .unique_id = COMPUTE,
+        .source = std::filesystem::path{compute_kernel_fname},
+        .compiler_options = {.defines = std::move(compute_defines), .opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {metal2::DFBBinding{
+                 .dfb_spec_name = TILIZE_REDUCE_0,
+                 .accessor_name = "tilize_reduce_0",
+                 .endpoint_type = metal2::DFBEndpointType::CONSUMER},
+             metal2::DFBBinding{
+                 .dfb_spec_name = TILIZE_REDUCE_1,
+                 .accessor_name = "tilize_reduce_1",
+                 .endpoint_type = metal2::DFBEndpointType::CONSUMER},
+             metal2::DFBBinding{
+                 .dfb_spec_name = SCALAR_1,
+                 .accessor_name = "scalar_1",
+                 .endpoint_type = metal2::DFBEndpointType::CONSUMER},
+             metal2::DFBBinding{
+                 .dfb_spec_name = SCALAR_2,
+                 .accessor_name = "scalar_2",
+                 .endpoint_type = metal2::DFBEndpointType::CONSUMER},
+             metal2::DFBBinding{
+                 .dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = metal2::DFBEndpointType::PRODUCER},
+             metal2::DFBBinding{
+                 .dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = metal2::DFBEndpointType::CONSUMER}},
+        .compile_time_args = std::move(compute_compile_time_args),
+        .runtime_arg_schema = {.runtime_arg_names = {"nsticks_per_core_by_nblocks"}},
+        .hw_config =
+            metal2::ComputeHardwareConfig{
+                .fpu_math_fidelity = math_fidelity,
+                .sfpu_precision_mode = math_approx_mode ? Precision::Approximate : Precision::Precise,
+                .enable_32_bit_dest = fp32_dest_acc_en,
+            },
+    });
+
+    spec.tensor_parameters = {
+        {.unique_id = INPUT, .spec = input.mesh_tensor().tensor_spec()},
+        {.unique_id = OUTPUT, .spec = output.mesh_tensor().tensor_spec()},
     };
+    spec.work_units = {
+        metal2::WorkUnitSpec{.name = "main", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores}};
 
     // Calculate work distribution based on output sticks
     const uint32_t total_output_sticks = in_batch_size * output.logical_shape()[1] * output.logical_shape()[2];
@@ -313,6 +339,10 @@ ProgramDescriptor UpsampleBilinearProgramFactory::create_descriptor(
     const std::vector<CoreCoord> logical_cores = corerange_to_cores(
         shard_spec.grid, shard_spec.num_cores(), shard_spec.orientation == ShardOrientation::ROW_MAJOR);
 
+    metal2::KernelRunArgs reader_run_args{.kernel = READER};
+    metal2::KernelRunArgs writer_run_args{.kernel = WRITER};
+    metal2::KernelRunArgs compute_run_args{.kernel = COMPUTE};
+
     uint32_t start_output_idx = 0;
     uint32_t total_sticks_processed = 0;
 
@@ -323,10 +353,16 @@ ProgramDescriptor UpsampleBilinearProgramFactory::create_descriptor(
 
         if (out_sticks_this_core == 0) {
             // No work for this core
-            const KernelDescriptor::CoreRuntimeArgs no_work_args = {start_output_idx, 0, 0};
-            reader_desc.runtime_args.emplace_back(core_coord, no_work_args);
-            writer_desc.runtime_args.emplace_back(core_coord, no_work_args);
-            compute_desc.runtime_args.emplace_back(core_coord, KernelDescriptor::CoreRuntimeArgs{0});
+            metal2::AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values,
+                core_coord,
+                {{"start_output_idx", start_output_idx}, {"min_input_offset", 0}, {"output_shard_height", 0}});
+            metal2::AddRuntimeArgsForNode(
+                writer_run_args.runtime_arg_values,
+                core_coord,
+                {{"start_output_idx", start_output_idx}, {"min_input_offset", 0}, {"output_shard_height", 0}});
+            metal2::AddRuntimeArgsForNode(
+                compute_run_args.runtime_arg_values, core_coord, {{"nsticks_per_core_by_nblocks", 0}});
             continue;
         }
 
@@ -342,21 +378,34 @@ ProgramDescriptor UpsampleBilinearProgramFactory::create_descriptor(
         const uint32_t min_trace_idx = minmax_indices.first;
         const uint32_t min_input_offset = op_trace_metadata[min_trace_idx];
 
-        const KernelDescriptor::CoreRuntimeArgs rw_args = {start_output_idx, min_input_offset, out_sticks_this_core};
-        reader_desc.runtime_args.emplace_back(core_coord, rw_args);
-        writer_desc.runtime_args.emplace_back(core_coord, rw_args);
-        compute_desc.runtime_args.emplace_back(core_coord, KernelDescriptor::CoreRuntimeArgs{out_sticks_this_core});
+        metal2::AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            core_coord,
+            {{"start_output_idx", start_output_idx},
+             {"min_input_offset", min_input_offset},
+             {"output_shard_height", out_sticks_this_core}});
+        metal2::AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core_coord,
+            {{"start_output_idx", start_output_idx},
+             {"min_input_offset", min_input_offset},
+             {"output_shard_height", out_sticks_this_core}});
+        metal2::AddRuntimeArgsForNode(
+            compute_run_args.runtime_arg_values, core_coord, {{"nsticks_per_core_by_nblocks", out_sticks_this_core}});
 
         // Next core starts where this core ends
         start_output_idx += out_sticks_this_core;
         total_sticks_processed += out_sticks_this_core;
     }
 
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(writer_desc));
-    desc.kernels.push_back(std::move(compute_desc));
+    metal2::ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args), std::move(compute_run_args)};
+    run_args.tensor_args = {
+        {INPUT, metal2::TensorArgument{input.mesh_tensor()}},
+        {OUTPUT, metal2::TensorArgument{output.mesh_tensor()}},
+    };
 
-    return desc;
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::prim::qsr

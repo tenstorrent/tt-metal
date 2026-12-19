@@ -29,6 +29,25 @@ def configure_fabric(*, payload_bytes=8192):
     )
 
 
+def sampling_args(vocab_size, *, sampling_strategy="split"):
+    """Arguments of the TP4 decode sampler, shared with its device tests."""
+    if sampling_strategy not in ("split", "argmax"):
+        raise ValueError("Unknown common sampling strategy")
+    return SimpleNamespace(
+        vocab_size=vocab_size,
+        padded_vocab_size=vocab_size,
+        cluster_shape=(1, 4),
+        max_batch_size=32,
+        max_top_k=32,
+        pad_logits_to_power_of_2=False,
+        model_config={
+            "SAMPLING_AG_CONFIG": dict(
+                allow_force_argmax=sampling_strategy == "argmax", num_links=2, topology=ttnn.Topology.Ring
+            )
+        },
+    )
+
+
 class Qwen38Generator:
     def __init__(self, model, *, host_sampling=False, sampling_strategy="split"):
         self.model, self.mesh = model, model.mesh
@@ -37,21 +56,7 @@ class Qwen38Generator:
         self.batched_prefill = os.getenv("QWEN_BATCHED_PREFILL", "0") == "1"
         self.skip_intermediate_prefill_head = os.getenv("QWEN_PREFILL_SKIP_INTERMEDIATE_HEAD", "0") == "1"
         self.seed = 0
-        args = SimpleNamespace(
-            vocab_size=model.config.vocab_size,
-            padded_vocab_size=model.config.vocab_size,
-            cluster_shape=(1, 4),
-            max_batch_size=32,
-            max_top_k=32,
-            pad_logits_to_power_of_2=False,
-        )
-        if sampling_strategy not in ("split", "argmax"):
-            raise ValueError("Unknown common sampling strategy")
-        args.model_config = {
-            "SAMPLING_AG_CONFIG": dict(
-                allow_force_argmax=sampling_strategy == "argmax", num_links=2, topology=ttnn.Topology.Ring
-            )
-        }
+        args = sampling_args(model.config.vocab_size, sampling_strategy=sampling_strategy)
         self.sampling_strategy = sampling_strategy
         self.active_slots = None
         self.reset_active_slots = False
@@ -60,7 +65,7 @@ class Qwen38Generator:
         self.remaining_steps = None
         self.owns_cache = True
         self.cache = None
-        self.trace = self.sample_trace = None
+        self.trace = self.sample_trace = self.grammar_sample_trace = None
         self.prefill_trace = None
         self.prefill_sample_trace = None
         self.prefill_sample_input = None
@@ -125,10 +130,17 @@ class Qwen38Generator:
         return history[: self.history_count, 0, 0, :].long()
 
     def _release_traces(self, *, keep_prefill=False):
-        for trace in (self.trace, self.sample_trace, self.prefill_trace, self.prefill_sample_trace):
+        for trace in (
+            self.trace,
+            self.sample_trace,
+            self.grammar_sample_trace,
+            self.prefill_trace,
+            self.prefill_sample_trace,
+        ):
             if trace is not None:
                 ttnn.release_trace(self.mesh, trace)
-        self.trace = self.sample_trace = self.prefill_trace = self.prefill_sample_trace = None
+        self.trace = self.sample_trace = self.grammar_sample_trace = None
+        self.prefill_trace = self.prefill_sample_trace = None
         if getattr(self.model, "_resident_decode_bucket", None) is not None:
             self.model.flush_decode_bucket()
         self.trace_records_history = None
@@ -508,9 +520,28 @@ class Qwen38Generator:
         ttnn.plus_one(self.rope_indices)
         return logits
 
-    def _sampling_step(self, logits):
-        self.sampler(logits, tt_out_tok=self.tokens)
+    def _sampling_step(self, logits, *, apply_grammar=False):
+        self.sampler(logits, tt_out_tok=self.tokens, apply_grammar=apply_grammar)
         ttnn.plus_one(self.sampler.seeds_tt_tensor)
+
+    def warm_grammar_sampler(self):
+        """Compile the masked decode sampler so a later capture only records it.
+
+        Writes a token into the decode buffer; the next decode must reload its inputs.
+        """
+        if self.sampler.grammar_bitmask_tensor is None:
+            raise ValueError("Enable device grammar before warming its sampler")
+        # Matches the decode head's output: DRAM, padded to 32 rows, vocab-sharded.
+        self._release_traces(keep_prefill=True)
+        logits = self.model.upload(
+            torch.zeros(1, 1, 32, self.model.config.vocab_size),
+            dtype=getattr(ttnn, self.model.precision["logits_dtype"]),
+            shard=3,
+        )
+        self.sampler(logits, tt_out_tok=self.tokens, apply_grammar=True)
+        ttnn.synchronize_device(self.mesh)
+        ttnn.deallocate(logits)
+        self.counters["grammar_sampler_warmups"] += 1
 
     def sample_prefill(self, logits):
         """Sample packed prompt results with the canonical token-feedback sampler."""
@@ -601,8 +632,11 @@ class Qwen38Generator:
         rope_backup = ttnn.clone(self.rope_indices)
         seed_backup = ttnn.clone(self.sampler.seeds_tt_tensor)
         cursor_backup = ttnn.clone(self.history_cursor) if record_history else None
+        grammar = self.sampler.grammar_bitmask_tensor is not None
         warm = self._model_step()
         self._sampling_step(warm)
+        if grammar:
+            self._sampling_step(warm, apply_grammar=True)
         if record_history:
             self._append_history()
         for state, name, tensor in backups:
@@ -621,7 +655,7 @@ class Qwen38Generator:
         ttnn.synchronize_device(self.mesh)
         captured = []
         open_trace = None
-        prefill_trace = prefill_sample_trace = None
+        grammar_sample_trace = prefill_trace = prefill_sample_trace = None
         try:
             open_trace = ttnn.begin_trace_capture(self.mesh, cq_id=0)
             captured.append(open_trace)
@@ -635,6 +669,16 @@ class Qwen38Generator:
                 self._append_history()
             ttnn.end_trace_capture(self.mesh, open_trace, cq_id=0)
             open_trace = None
+            if grammar:
+                # Masking can write into ``logits``; each decode step replays only one of the two samplers.
+                open_trace = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+                captured.append(open_trace)
+                grammar_sample_trace = open_trace
+                self._sampling_step(logits, apply_grammar=True)
+                if record_history:
+                    self._append_history()
+                ttnn.end_trace_capture(self.mesh, open_trace, cq_id=0)
+                open_trace = None
             if self.prefill_prepared is not None:
                 # Record only after decode logits have acquired a stable address.
                 # The real prefill already warmed this exact graph. Recording it
@@ -666,11 +710,13 @@ class Qwen38Generator:
                 ttnn.release_trace(self.mesh, trace)
             raise
         self.trace, self.sample_trace = captured[:2]
+        self.grammar_sample_trace = grammar_sample_trace
         self.prefill_trace = prefill_trace
         self.prefill_sample_trace = prefill_sample_trace
         self.trace_records_history = record_history
         self.logits = logits
         self.counters["trace_captures"] += 2
+        self.counters["grammar_sampling_trace_captures"] += int(grammar)
         self.counters["prefill_trace_captures"] += int(self.prefill_trace is not None)
         self.counters["prefill_sampling_trace_captures"] += int(self.prefill_sample_trace is not None)
 
@@ -686,11 +732,14 @@ class Qwen38Generator:
         record_history=False,
         host_sampling=None,
         active_slots=None,
+        defer_sampling=False,
         **kwargs,
     ):
         if kv_cache is not self.cache:
             raise ValueError("Bind external cache with bind_cache before traced decode")
         compat = self.host_sampling if host_sampling is None else host_sampling
+        if defer_sampling and (compat or record_history):
+            raise ValueError("Deferred sampling requires device sampling without token history")
         if record_history:
             if compat:
                 raise ValueError("Token history requires device sampling")
@@ -774,12 +823,24 @@ class Qwen38Generator:
             # Explicit test-only compatibility boundary. Never used in token-out timings.
             logits = self._host_logits(self.logits)[0, 0, : kv_cache.batch_size]
             return logits
-        ttnn.execute_trace(self.mesh, self.sample_trace, cq_id=0, blocking=False)
-        self.counters["sampling_replays"] += 1
-        if record_history:
+        if defer_sampling:
+            return None
+        return self.sample_decode(read_from_device=read_from_device)
+
+    def sample_decode(self, *, grammar=False, read_from_device=False):
+        """Sample the logits of the last model replay into the decode token buffer.
+
+        ``grammar`` replays the masked sampler over the mask last staged in the sampler.
+        """
+        trace = self.grammar_sample_trace if grammar else self.sample_trace
+        if trace is None:
+            raise ValueError(f"No captured decode sampler for grammar={grammar}")
+        ttnn.execute_trace(self.mesh, trace, cq_id=0, blocking=False)
+        self.counters["grammar_sampling_replays" if grammar else "sampling_replays"] += 1
+        if self.trace_records_history:
             self.history_count += 1
             self.counters["history_appends"] += 1
-        return self._read_tokens()[: kv_cache.batch_size] if read_from_device else self.tokens
+        return self._read_tokens()[: self.cache.batch_size] if read_from_device else self.tokens
 
     def bind_cache(self, cache, page_table):
         if not 1 <= cache.batch_size <= 32 or not 1 <= cache.capacity <= self.model.context:
