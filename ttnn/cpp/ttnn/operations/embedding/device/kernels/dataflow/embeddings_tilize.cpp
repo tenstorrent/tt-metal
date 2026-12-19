@@ -26,6 +26,7 @@ void kernel_main() {
 
     constexpr uint32_t input_page_size = get_arg(args::input_page_size);
     constexpr uint32_t weight_block_size = get_arg(args::weight_block_size);
+    constexpr uint32_t num_embeddings = get_arg(args::num_embeddings);
     constexpr uint32_t tiles_per_chunk = get_arg(args::tiles_per_chunk);
     constexpr uint32_t input_block_size_bytes = get_arg(args::input_block_size_bytes);
     constexpr uint32_t num_chunks = get_arg(args::num_chunks);
@@ -106,7 +107,14 @@ void kernel_main() {
                     any_follower = true;
                 } else {
                     read_token_async(
-                        noc, token, weights, l1_write_addr, weight_chunk_size, weight_chunk_offset, weight_offset);
+                        noc,
+                        token,
+                        weights,
+                        num_embeddings,
+                        l1_write_addr,
+                        weight_chunk_size,
+                        weight_chunk_offset,
+                        weight_offset);
                 }
                 prev_token = token;
                 l1_write_addr += weight_chunk_size;
@@ -147,7 +155,14 @@ void kernel_main() {
                     token = index_scratch[k];
                 }
                 read_token_async(
-                    noc, token, weights, l1_write_addr, weight_chunk_size, weight_chunk_offset, weight_offset);
+                    noc,
+                    token,
+                    weights,
+                    num_embeddings,
+                    l1_write_addr,
+                    weight_chunk_size,
+                    weight_chunk_offset,
+                    weight_offset);
                 l1_write_addr += weight_chunk_size;
             }
             noc.async_read_barrier();

@@ -23,6 +23,7 @@ void kernel_main() {
 
     constexpr uint32_t weight_stick_size = get_arg(args::weight_stick_size);
     constexpr uint32_t row_length = get_arg(args::row_length);
+    constexpr uint32_t num_embeddings = get_arg(args::num_embeddings);
 
     const auto input = TensorAccessor(tensor::input);
     const auto weights = TensorAccessor(tensor::weights);
@@ -62,7 +63,7 @@ void kernel_main() {
             auto index_lock = index_scratch.scoped_lock(token_idx + offset, 1);
             token = static_cast<input_token_t>(index_scratch[token_idx + offset]);
         }
-        read_token_async(noc, token, weights, weight_l1_addr, width_size);
+        read_token_async(noc, token, weights, num_embeddings, weight_l1_addr, width_size);
         noc.async_read_barrier();
         dfb_in0.push_back(1);
     };

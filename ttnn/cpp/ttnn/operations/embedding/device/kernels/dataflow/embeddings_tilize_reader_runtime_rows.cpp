@@ -31,6 +31,7 @@ void kernel_main() {
     // RUNTIME ARGS
     const uint32_t core_idx = get_arg(args::core_idx);
     const uint32_t blocks_per_batch = get_arg(args::blocks_per_batch);
+    const uint32_t num_embeddings = get_arg(args::num_embeddings);
 
     const auto [start_block, end_block] =
         ttnn::runtime_length::balanced_range(core_idx, batch * blocks_per_batch, num_cores);
@@ -111,7 +112,14 @@ void kernel_main() {
                     token = index_scratch[k];
                 }
                 read_token_async(
-                    noc, token, weights, l1_write_addr, weight_chunk_size, weight_chunk_offset, weight_offset);
+                    noc,
+                    token,
+                    weights,
+                    num_embeddings,
+                    l1_write_addr,
+                    weight_chunk_size,
+                    weight_chunk_offset,
+                    weight_offset);
                 l1_write_addr += weight_chunk_size;
             }
             noc.async_read_barrier();
