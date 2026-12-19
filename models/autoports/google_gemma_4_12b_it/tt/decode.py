@@ -98,8 +98,9 @@ FUSED_ATTN = os.environ.get("GEMMA4_FUSED_ATTN", "1") == "1"  # P2 (fused/attn.p
 # its bf16 k/v outputs to bfp8 (kv8 tensors, same packer quantization as the stock op), P2 copies user u's row bytes
 # into the cache tile it holds for attention and writes the tile back.
 P2_KVUPD = os.environ.get("GEMMA4_P2_KVUPD", "1") == "1"
-# largest batch bucket using it (larger buckets keep the stock programs; chosen by measured step time, REPORT.md)
-P2_KVUPD_MAXB = int(os.environ.get("GEMMA4_P2_KVUPD_MAXB", "4"))
+# largest batch bucket using it (larger buckets keep the stock programs; chosen by measured step time, REPORT.md:
+# at 72113b5e0a1 b8/4K 18.34 -> 18.21 ms with it, b16/4K 21.11 -> 21.16)
+P2_KVUPD_MAXB = int(os.environ.get("GEMMA4_P2_KVUPD_MAXB", "8"))
 
 
 def kv_fused(B):
