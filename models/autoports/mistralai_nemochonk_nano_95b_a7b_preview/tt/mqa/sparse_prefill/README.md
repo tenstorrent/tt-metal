@@ -105,6 +105,31 @@ the pass count (stable_rows). Measured:
 - tt-metal #61385 rejects a cached program whose per-core runtime-arg count changes: the per-core list width is the
   named compile-time arg LISTW (sp_acc / sp_bench died on it before).
 
+## fp8 indexer (`NEMOCHONK_MQA_FP8IDX`, cache.IDX_FP8; ../fp8idx.py) and exact selection (`NEMOCHONK_MQA_SEL32`)
+- fp8idx: qI / kI as the checkpoint's act_quant (e4m3, pow2 scale per 128 group, exact ceil; reference fp32 log2
+  rounding REFLOG2 is a known reference difference). Bit rounding on the SFPU (ttnn FP8_E4M3 is ROW_MAJOR only),
+  subnormals by the 1.5 * 2^23 magic add. kI cache bf16 holding e4m3 values (IDX_TILE_BYTES 2048, +10 % MQA DRAM).
+  fp8idx_t4 (b3c7fa38c4b): e4m3 0/69632 differ, qdq bit-exact on all shapes, fp32 qI 0/2048 rows differ; 1.87 ms
+  [1,1,8192,128], 2.79 ms [1,4,8192,128].
+- fp8idx_p2 (flag on, vs the fp8 golden past 2048; stable gain / PCC): 3037+263 0.99613 / 0.99649, 5120+640 0.99225 /
+  0.99381, 9000+700 0.99280 / 0.99233, 32768+1000 0.99809 / 0.99206 (flag off: 0.99011, 0.99002, 0.99554); all
+  better, all still outside 1e-3. Cost +2.3..+4.6 ms per layer (5120+640 stable 5.1 -> 8.5 ms, 32768+1000 22.6 ->
+  24.9). 0 new programs, caches identical.
+- fp8idx_p3 overlap vs the fp8 golden's selection (mean / min / p01): 0.99340 / 0.98535 / 0.98907 (3037+263) ..
+  0.97742 / 0.00000 / 0.96240 (32768+1000: one row with 0 overlap, ovl_off / ovl_on pending).
+- Known defect, bf16 selection: indexer_score_dsa accumulates the 4 heads in bf16 DEST (fp32_dest_acc_en TT_FATAL)
+  and returns bf16; topk_large_indices takes bf16 only. Sized by the CPU bound in test_p0_buckets (fp8 inputs,
+  bf16-rounded scores, ties kept) in ovl_off / ovl_on.
+- SEL32 (sel32.py, kernels/sel32.cpp; opt-in, needs FP8IDX): fp32 scores from 4 ttnn matmuls of the e4m3-valued qI /
+  kI (exact products, fp32 accumulation) times the fp32 head weights (h @ the unscaled bf16 checkpoint weights_proj,
+  W_SCALE in fp32: bf16(W * W_SCALE) would round), causal -inf; tau_b by topk_large on bf16(sc32); the kernel finds
+  the fp32 2048th largest among the scores within one bf16 step of tau_b (monotone rounding: the fp32 2048th is
+  there), radix select on 32-bit order keys, rescan when more than CAP = 4096 candidates (exact either way, counted);
+  keep = finite & sc32 >= tau32 (ties kept, counted against the golden's exactly-2048 topk). Host simulation of the
+  algorithm vs torch on crafted rows: 0 mismatches. Device: sel32_t1 (unit), sel32_p1 (test_p0_buckets), then the
+  whole-model TT vs TT measurement test_sel32_model.py (lead's decision rule: KL mean < ~1e-4 and top-1 > 99.5 %
+  past 2048 keeps bf16 selection, else SEL32 becomes the default).
+
 ## Speed vs dense (sp_bench2, hifi4, per layer, under the decode L1 reservation)
 Fresh 8K: sparse 132 ms, dense 26.3 ms. 32K as 4 x 8K chunks: sparse 138 / 183 / 318 / 215 ms (indexer 96-220 ms a
 chunk, attention 24-91, combine 9.6), dense 26 / 49 / 81 / 104. 32K in one call: sparse 530, dense 258. Sparse stays
@@ -119,3 +144,4 @@ opt-in; the indexer is the item.
 - `sparse.py`: `Indexer` (5 programs + all-gathers), `Attention`, `combine`, `sparse_attention` (the entry).
 - `kernels/idx_pass.cpp`, `kernels/sp_sfpu.h`, `kernels/attn_unit.cpp`.
 - `test_sparse_prefill.py`: card test vs fp32 (selection margin check, attention PCC / gain).
+- `sel32.py`, `kernels/sel32.cpp`, `test_sel32.py` (unit), `test_sel32_model.py` (whole model, SEL32 on vs off).
