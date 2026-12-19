@@ -26,19 +26,22 @@ inline Vec row_max(Vec x) {
 
 inline unsigned offset(unsigned h, unsigned j) { return (j / 32) * 1024 + tile_offset(h, (j / 16) % 2); }
 
-#if defined(INK_DENSE_DECODE) && defined(INKLING_FP16_KV) && !defined(INK_PAIRED_ATTN)
+inline unsigned head_index(unsigned h, unsigned j) { return (j / 32) * head_elements + head_offset(h, (j / 16) % 2); }
+
+#if (defined(INK_DENSE_DECODE) && defined(INKLING_FP16_KV) && !defined(INK_PAIRED_ATTN)) || \
+    (defined(INK_DENSE_HEADS) && defined(INK_FLOAT_ATTN))
 // All keys are visible and outside the relative bank. Max commutes with
 // the positive scale. Keep the dot products untouched, avoiding one 128x3
 // writeback and repeated per-face endpoint and bias tests.
 inline void unmasked_heads(PartialSet& state, const float* logits, uint16_t* prob, bool fresh) {
     for (unsigned h = 0; h < 3; ++h) {
         auto& row = state.h[h];
-        auto a = read(logits + offset(h, 0));
-        auto b = read(logits + offset(h, 16));
+        auto a = read(logits + head_index(h, 0));
+        auto b = read(logits + head_index(h, 16));
 #pragma GCC unroll 3
         for (unsigned j = 32; j < 128; j += 32) {
-            a = maximum(a, read(logits + offset(h, j)));
-            b = maximum(b, read(logits + offset(h, j + 16)));
+            a = maximum(a, read(logits + head_index(h, j)));
+            b = maximum(b, read(logits + head_index(h, j + 16)));
         }
         auto m = mul(row_max(maximum(a, b)), splat(qk_scale));
         if (!fresh) {
@@ -50,7 +53,7 @@ inline void unmasked_heads(PartialSet& state, const float* logits, uint16_t* pro
         Vec den = splat(0);
 #pragma GCC unroll 1
         for (unsigned j = 0; j < 128; j += lanes) {
-            const auto idx = offset(h, j);
+            const auto idx = head_index(h, j);
             auto p = attention_exp(sub(mul(read(logits + idx), splat(qk_scale)), m));
             store_probability(prob + idx, p);
             den = add(den, p);
@@ -67,8 +70,6 @@ inline void unmasked_heads(PartialSet& state, const float* logits, uint16_t* pro
 }
 #endif
 
-inline unsigned head_index(unsigned h, unsigned j) { return (j / 32) * head_elements + head_offset(h, (j / 16) % 2); }
-
 // One group of three query heads. Four QK tiles followed by four bias tiles
 // if the page overlaps the learned relative extent.
 inline void probabilities(
@@ -81,7 +82,8 @@ inline void probabilities(
     unsigned first_head,
     unsigned end_head,
     bool fresh) {
-#if defined(INK_DENSE_DECODE) && defined(INKLING_FP16_KV) && !defined(INK_PAIRED_ATTN)
+#if (defined(INK_DENSE_DECODE) && defined(INKLING_FP16_KV) && !defined(INK_PAIRED_ATTN)) || \
+    (defined(INK_DENSE_HEADS) && defined(INK_FLOAT_ATTN))
     if (!relative && begin == 0 && end == 128 && first_head == 0 && end_head == 3) {
         unmasked_heads(state, logits, prob, fresh);
         return;

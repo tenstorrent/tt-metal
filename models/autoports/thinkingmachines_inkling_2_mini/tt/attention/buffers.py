@@ -7,13 +7,17 @@ import ttnn
 from ..layer import buffer
 
 
-def attention_buffers(cores, *, fixed=False, low_gate=False, paired=False, float_ring=False, tiny_heads=False):
+def attention_buffers(
+    cores, *, fixed=False, low_gate=False, paired=False, float_ring=False, tiny_heads=False, cache_heads=False
+):
     if tiny_heads and not (paired and float_ring and low_gate and fixed):
         raise ValueError("Tiny-head buffers require paired precision control")
+    if cache_heads and not tiny_heads:
+        raise ValueError("Cached query heads require 8x32 operands")
     tile = ttnn.TileDescriptor(ttnn.Tile((8, 32))) if tiny_heads else None
 
     def heads(i, dtype, n):
-        if not tiny_heads or i not in (18, 24, 25):
+        if not tiny_heads or i not in (18, 24, 25, 58):
             return buffer(cores, i, dtype, n)
         size = 1024 if i == 24 else 512
         return ttnn.CBDescriptor(
@@ -67,4 +71,5 @@ def attention_buffers(cores, *, fixed=False, low_gate=False, paired=False, float
             )
         ]
         + [buffer(cores, 20, ttnn.uint32, 9)]
+        + ([heads(58, ttnn.bfloat16, 40)] if cache_heads else [])
     )

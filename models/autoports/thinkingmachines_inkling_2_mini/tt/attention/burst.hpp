@@ -1,11 +1,17 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#ifdef INK_BURST_PAIR
+#if !defined(INK_FLOAT_ATTN) || !defined(INK_TYPED_PLANES) || !defined(INK_BURST_KV)
+#error "Paired 4 KiB reads require paired control and grouped K steps"
+#endif
+#endif
+
 namespace ink::attn::burst {
 // On an eight-bank interleaved tensor, tile j and tile j+8 are
 // contiguous in DRAM. Keep that order within each 4 KiB read.
 inline constexpr bool keys([[maybe_unused]] bool full) {
-#if defined(INK_BURST_KV) && !defined(INK_PAIRED_ATTN)
+#if (defined(INK_BURST_KV) && !defined(INK_PAIRED_ATTN)) || defined(INK_BURST_PAIR)
     return full;
 #else
     return false;

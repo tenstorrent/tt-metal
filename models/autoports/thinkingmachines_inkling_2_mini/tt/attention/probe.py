@@ -110,6 +110,7 @@ def build(
                 paired=paired,
                 float_ring=float_ring,
                 tiny_heads="INK_TINY_HEADS" in extra,
+                cache_heads="INK_HEAD_CACHE" in extra,
             ),
             *([buffer(cores, 29, ttnn.uint32, 1)] if clocks else []),
         ],
@@ -166,6 +167,7 @@ def check(
     edge_pages=edge.PAGES,
     final_page_start=False,
     physical_kv=False,
+    paired_physical=False,
     float_attn=False,
 ):
     if float_attn:
@@ -247,6 +249,10 @@ def check(
         assert final_page_start and batch == 1 and not paired
         logical, total = edge.physical_table(pages, n_pages)
         print("physical KV pages", logical.unique().numel(), flush=True)
+    if paired_physical:
+        assert final_page_start and batch == 1 and paired and not physical_kv
+        logical, total = edge.physical_table(pages, n_pages)
+        print("physical paired KV pages", logical.unique().numel(), flush=True)
     table = upload(logical, ttnn.int32)
     kv = upload(
         [paged_kv(g, r, prefix, pages, n_pages, fp16_kv, paired, float_attn=float_attn) for r in range(4)],
@@ -255,6 +261,8 @@ def check(
     compact = kv
     if physical_kv:
         kv = spread.expand(mesh, compact, n_pages, total, int(pages[0, 0]))
+    if paired_physical:
+        kv = spread.expand(mesh, compact, n_pages, total, int(pages[0, 0]), paired=True)
     profiles = upload(relative_bank(w["attn.rel_logits_proj.proj"], paired=low_rel), layout=ttnn.TILE_LAYOUT)
     gated = upload(torch.zeros(72 * 24, 32, 32, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
     out = upload(torch.zeros(22 * batch + (72 if clocks else 0), 128, dtype=torch.bfloat16))
@@ -291,6 +299,8 @@ def check(
     values = host(out)[:, : 22 * batch].reshape(4, 22, batch, 128)
     if physical_kv:
         spread.transfer(kv, compact, n_pages, n_pages)
+    if paired_physical:
+        spread.transfer(kv, compact, n_pages, n_pages, paired=True)
     cached = host(compact).view(4, n_pages, 8 if paired else 4, 128, 128)
     updated = host(raw).view(4, n_pages, 4, 3, 128)
     inactive = [i for i in range(batch) if i not in rows]

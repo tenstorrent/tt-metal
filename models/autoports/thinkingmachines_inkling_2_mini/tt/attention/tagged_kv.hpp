@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#if !defined(INKLING_FIXED_SPLITS) || !defined(INKLING_DUAL_KV) || defined(INK_PAIRED_ATTN)
-#error "Tagged DMA requires fixed unpaired K and V streams"
+#if !defined(INKLING_FIXED_SPLITS) || !defined(INKLING_DUAL_KV) || \
+    (defined(INK_PAIRED_ATTN) && !defined(INK_BURST_PAIR))
+#error "Tagged DMA requires fixed K and V streams and paired burst mode for dual terms"
 #endif
 
 namespace ink::attn {
@@ -20,9 +21,11 @@ inline void older_pages(const KV& kv, const Schedule& plan, unsigned worker, vol
     constexpr unsigned packet_bytes = 32768 / packets;
     DataflowBuffer stream(Index);
     const auto& layout = get_local_cb_interface(Index);
-    for (unsigned i = 1; i < plan.count; ++i) {
-        unsigned page = plan.page(i);
-        unsigned first = kv_tile(pages[page], worker / 32 + 2 * value, 0, 0);
+    // The first page, including both terms, has already been submitted.
+    const unsigned groups = (plan.count - 1) * kv_terms;
+    for (unsigned i = 1; i <= groups; ++i) {
+        unsigned page = plan.page(1 + (i - 1) / kv_terms);
+        unsigned first = kv_tile(pages[page], worker / 32 + 2 * value, 0, (i - 1) % kv_terms);
         const bool second = i > 1;
         stream.reserve_back(second ? 32 : 16);
         unsigned dst = stream.get_write_ptr();

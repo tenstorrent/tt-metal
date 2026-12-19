@@ -54,6 +54,12 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
     {
         reconfig_data_format(B, A);
     }
+#ifdef INK_BURST_PAIR
+    const bool burst_values = paired_tiles && B == 22 && !Transpose;
+    if (burst_values) {
+        matmul_set_in1_column_stride(B, 2);
+    }
+#endif
     pack_reconfig_data_format(Out);
     b.wait_front(K * 4);
     if constexpr (!direct_store && !Keep) {
@@ -72,7 +78,11 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
     {
         for (unsigned k = 0; k < K; ++k) {
 #if defined(INK_FLOAT_ATTN) && !defined(INK_UNSPLIT_QK)
+#ifdef INK_BURST_PAIR
+            high_product<A, B, Transpose>(direct_store ? k : start + k, burst_values ? burst::value_row(k) : k * 4);
+#else
             high_product<A, B, Transpose>(direct_store ? k : start + k, k * 4);
+#endif
 #else
             matmul_block(A, B, start + k, k * 4, 0, Transpose, 4, 1, K);
 #endif
@@ -80,6 +90,23 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
     }
 #ifdef INK_PAIRED_ATTN
     if constexpr (K == 4) {
+#ifdef INK_BURST_PAIR
+        // For V, DRAM tiles j and j+8 arrive side by side. Rows are at
+        // indices 0,8,1,9 and column stride two restores the output order.
+        auto lower_term = [&](unsigned first) {
+            if (burst_values) {
+                matmul_block_k<true>(A, B, first, 0, 0, Transpose, 4, 1, 4, 2, 8);
+                matmul_block_k<true>(A, B, first + 2, 1, 0, Transpose, 4, 1, 4, 2, 8);
+            } else {
+                matmul_block_k<true>(A, B, first, 0, 0, Transpose, 4, 1, 4, 4, 4);
+            }
+        };
+        lower_term(4);
+        b.pop_front(16);
+        b.wait_front(16);
+        lower_term(0);
+        lower_term(4);
+#else
         // A and B each have a second tile group. Keep the same FP32
         // destination across high×high, low×high, high×low. Release each
         // 16-tile group individually for the 48-page resident alias.
@@ -107,6 +134,7 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
         for (unsigned k = 0; k < 4; ++k) {
             matmul_block(A, B, 4 + k, k * 4, 0, Transpose, 4, 1, 4);
         }
+#endif
 #endif
 #endif
     }
@@ -238,6 +266,9 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
 #endif
     if (plan.count) {
         query.wait_front(query_tiles);
+#ifdef INK_HEAD_CACHE
+        cache_head_planes();
+#endif
         clock_mark(3);
 #ifdef INKLING_PIPELINED_QK
         bool prefetched = false;
@@ -378,6 +409,9 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
             scores.wait_front(4);
             scores.pop_front(4);
         }
+#endif
+#ifdef INK_HEAD_CACHE
+        DataflowBuffer(58).pop_front(head_cache_tiles);
 #endif
         query.pop_front(query_tiles);
     }

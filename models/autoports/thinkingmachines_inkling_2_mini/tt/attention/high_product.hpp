@@ -123,6 +123,30 @@ __attribute__((noinline)) inline void split_heads_input(const uint32_t* __restri
 
 #endif
 
+#ifdef INK_HEAD_CACHE
+#ifndef INK_TINY_HEADS
+#error "Narrow cached query masks require 8x32 operands"
+#endif
+// Twenty KiB per worker, including the relative operand. Keep the four
+// query tiles and their relative tile packed until the last page retires.
+constexpr unsigned head_cache_tiles = 5 * 8;
+inline void cache_head_planes() {
+    DataflowBuffer cached(58);
+    cached.reserve_back(head_cache_tiles);
+    [[maybe_unused]] auto address = DataflowBuffer(18).get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    auto src = reinterpret_cast<const uint32_t*>(address);
+    auto dst = reinterpret_cast<uint32_t*>(cached.get_write_ptr() << 4);
+    for (unsigned j = 0; j < 5; ++j) {
+        unsigned tile = j < 4 ? j : vector_tiles;
+        split_heads_input(src + tile * (head_elements / 2), dst + 8 * j * (head_elements / 2));
+    }
+#endif
+    cached.push_back(head_cache_tiles);
+    cached.wait_front(head_cache_tiles);
+}
+#endif
+
 #ifdef INK_CACHE_PLANES
 // Every visible page uses the same four query tiles. Expand their high
 // terms once per query block before the first QK and retire them together.
@@ -158,6 +182,13 @@ constexpr bool plane_mop = false;
 #endif
 template <unsigned A, unsigned B, bool Transpose, unsigned Columns = 4>
 inline void high_product(unsigned activation, unsigned weights) {
+#ifdef INK_HEAD_CACHE
+    if constexpr (A == 18 && Transpose) {
+        const unsigned index = B == 23 ? 4 : activation;
+        matmul_block_k<plane_mop>(58, B, index * 8, weights, 0, Transpose, Columns, 1, 8, 8, 0);
+        return;
+    }
+#endif
 #ifdef INK_CACHE_PLANES
 #ifdef INK_CACHE_REL
     if constexpr ((A == 4 || A == 5) && Transpose) {

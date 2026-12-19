@@ -16,23 +16,31 @@ void kernel_main() {
     DataflowBuffer block(0);
     block.reserve_back(1);
     unsigned slot = block.get_write_ptr();
-    for (unsigned i = 0; i < count; ++i) {
-        unsigned tile = 64 * i + worker;
-        noc_async_read(input.get_noc_addr(tile), slot, 2048);
-        noc_async_read_barrier();
-        noc_async_write(slot, output.get_noc_addr(tile), 2048);
-        noc_async_write_barrier();
-    }
-    if (count < total) {
-        noc_async_read(input.get_noc_addr(64 * repeat + worker), slot, 2048);
-        noc_async_read_barrier();
-        for (unsigned i = count; i < total; ++i) {
-            noc_async_write(slot, output.get_noc_addr(64 * i + worker), 2048);
-            if (i % 32 == 31) {
-                noc_async_write_barrier();
-            }
+#ifdef INK_PAIRED_ATTN
+    constexpr unsigned terms = 2;
+#else
+    constexpr unsigned terms = 1;
+#endif
+    for (unsigned term = 0; term < terms; ++term) {
+        auto tile_of = [&](unsigned index) { return 64 * (index * terms + term) + worker; };
+        for (unsigned i = 0; i < count; ++i) {
+            unsigned tile = tile_of(i);
+            noc_async_read(input.get_noc_addr(tile), slot, 2048);
+            noc_async_read_barrier();
+            noc_async_write(slot, output.get_noc_addr(tile), 2048);
+            noc_async_write_barrier();
         }
-        noc_async_write_barrier();
+        if (count < total) {
+            noc_async_read(input.get_noc_addr(tile_of(repeat)), slot, 2048);
+            noc_async_read_barrier();
+            for (unsigned i = count; i < total; ++i) {
+                noc_async_write(slot, output.get_noc_addr(tile_of(i)), 2048);
+                if (i % 32 == 31) {
+                    noc_async_write_barrier();
+                }
+            }
+            noc_async_write_barrier();
+        }
     }
     block.push_back(1);
 }

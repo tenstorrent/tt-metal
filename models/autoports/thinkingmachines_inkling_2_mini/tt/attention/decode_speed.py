@@ -22,10 +22,14 @@ MOP = (*VECTOR, "INK_TYPED_PLANES")
 ALIGNED = (*MOP, "INK_HALF_RNE", "INK_ALIGNED_HALF_RNE")
 
 
-def compare(mesh, checkpoint, directory, failures, tiny):
+def compare(mesh, checkpoint, directory, failures, tiny, transfers, large):
     common = {k: v for k, v in CONTROL.items() if k not in ("wide", "dynamic", "dense")}
     common.update(timing=True, repeated=True, fast=True, teams=True, pipeline=True, dual=True, grouped_prologue=True)
-    for visit, position in ((0, 128), (0, 2048), (5, 4096), (5, 32768)):
+    cases = ((0, 128), (0, 2048), (5, 4096), (5, 32768))
+    if large:
+        cases += ((5, 128),)
+    for visit, position in cases:
+        edge = visit == 5 and position == 128
         batches = (1, 16) if position in (2048, 4096) else (1,)
         original = None
         for batch in batches:
@@ -35,6 +39,20 @@ def compare(mesh, checkpoint, directory, failures, tiny):
                 compact = (*ALIGNED, "INK_TINY_HEADS")
                 old_compact = (*HEADS, "INK_TINY_HEADS")
                 modes = ((), ALIGNED, old_compact, compact) if sweep else ((), compact)
+            if transfers:
+                small = (*ALIGNED, "INK_TINY_HEADS") if tiny else ALIGNED
+                cached = (*small, "INK_HEAD_CACHE") if tiny else small
+                dense = (*cached, "INK_DENSE_HEADS")
+                packet = (*dense, "INK_BURST_KV", "INK_BURST_PAIR")
+                rotate = (*packet, "INK_ROTATE_KV")
+                tagged = (*packet, "INK_TAGGED_KV")
+                if visit == 0:
+                    modes = ((), small, cached) if tiny else ((), small)
+                elif sweep or edge:
+                    modes = ((), small, cached, dense, packet, rotate, tagged, (*rotate, "INK_TAGGED_KV"))
+                else:
+                    modes = ((), dense, packet, tagged)
+                modes = tuple(dict.fromkeys(modes))
             for flags in modes:
                 print("paired schedule", visit, position, batch, flags, flush=True)
                 try:
@@ -46,6 +64,8 @@ def compare(mesh, checkpoint, directory, failures, tiny):
                         [position] * batch,
                         True,
                         **common,
+                        paired_physical=edge,
+                        final_page_start=edge,
                         extra=BASE + flags,
                         clocks=sweep and (flags in ((), ALIGNED) or "INK_TINY_HEADS" in flags),
                     )
@@ -63,6 +83,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--inner", action="store_true")
     parser.add_argument("--tiny", action="store_true")
+    parser.add_argument("--transfers", action="store_true")
+    parser.add_argument("--large", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
@@ -74,7 +96,7 @@ def main():
     )
     failures = []
     try:
-        compare(mesh, checkpoint, directory / "short", failures, args.tiny)
+        compare(mesh, checkpoint, directory / "short", failures, args.tiny, args.transfers, args.large)
         if args.inner:
             for visit in (5, 0):
                 data = torch.load(
