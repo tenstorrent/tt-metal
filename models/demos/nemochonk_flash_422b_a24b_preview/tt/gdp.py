@@ -32,6 +32,9 @@ The served state (TtGdpState) lives on the device: gdp_state [10, 128, 64] fp32 
 conv_state [1, 3, 7040] bf16 ROW_MAJOR (TP-sharded by channel), identical on the 8 SP rows; forward() replaces both.
 Chunk starts must be multiples of the SP row length (640): a start inside a row would split that row's sequence
 into a head and a tail, which the per-row transform does not model.
+Pad rows (positions >= ``end``, the server's actual_end) never enter the state: g = 0 and beta = 0 there (an identity
+transform), and the conv tail is the last three pre-conv rows before ``end``. ``pos`` is the position the state
+stands at (None after a harness load_state without a length).
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ import torch
 
 import ttnn
 
+from .positions import RowOffsets
 from .settings import settings
 
 CONV_HISTORY = 3  # kernel 4: three preceding pre-conv rows
@@ -321,17 +325,21 @@ class TtGdpAttention:
         )
         self.mm_cfg = compute_config(mesh, settings.get("GDP_FIDELITY"), settings.get("GDP_FP32_ACC"))
         self.wy = getattr(ttnn.ChunkGdnWyInverse, settings.get("GDP_WY_INVERSE"))
+        self.offsets = RowOffsets(mesh, chunk, sp_axis)
         self.zero = TtGdpState.from_torch(mesh, g, None)
         self.state = None
+        self.pos = 0
 
     # ------------------------------------------------------------------ state
     def reset(self) -> None:
         """Start a new sequence: the state is the zero state."""
         self._set_state(None)
+        self.pos = 0
 
-    def load_state(self, tensors: dict) -> None:
-        """Harness boundary: the reference-layout state as of the chunk start."""
+    def load_state(self, tensors: dict, length: int | None = None) -> None:
+        """Harness boundary: the reference-layout state as of position ``length`` (the chunk start)."""
         self._set_state(TtGdpState.from_torch(self.mesh, self.geo, tensors))
+        self.pos = length
 
     def _set_state(self, st) -> None:
         if self.state is not None and self.state is not self.zero:
@@ -339,13 +347,21 @@ class TtGdpAttention:
         self.state = st
 
     # ------------------------------------------------------------------ forward
-    def __call__(self, x: ttnn.Tensor, start: int) -> ttnn.Tensor:
+    def __call__(self, x: ttnn.Tensor, start: int, end: int | None = None) -> ttnn.Tensor:
         """x: attn_norm [1, 1, rows, H] bf16 (the SP row's positions, full width). Returns attn_out [1, 1, rows, H/TP]
-        bf16 and replaces self.state with the state after the chunk. start 0 starts from the zero state."""
+        bf16 and replaces self.state with the state as of ``end`` (default: the chunk's end). start 0 starts from the
+        zero state; any other start must be the position the state stands at."""
         g, dram = self.geo, ttnn.DRAM_MEMORY_CONFIG
         rows = x.shape[2]
         assert rows == self.rows, f"{rows} rows per SP row, built for {self.rows}"
         assert start % self.rows == 0, f"start {start}: not a multiple of the SP row length {self.rows}"
+        n = self.chunk if end is None else end - start
+        assert 0 < n <= self.chunk, f"chunk [{start}, {end}): not inside one chunk of {self.chunk}"
+        if start != 0 and self.pos is not None and start != self.pos:
+            raise NotImplementedError(
+                f"chunk start {start} but the GDP state stands at {self.pos}: a pulled-back chunk (rows below the "
+                "state position not fed again) is not built; the server sends none with prefix reuse off"
+            )
         if start == 0 or self.state is None:
             self.reset()
         st = self.state if self.state is not None else self.zero
@@ -366,11 +382,15 @@ class TtGdpAttention:
         table = ttnn.reshape(table, (self.sp * 32, g.conv_w))
         pred = ttnn.embedding(self.pred_idx, table, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
         pred = ttnn.reshape(pred, (1, CONV_HISTORY, g.conv_w))
-        # the chunk's last three pre-conv rows (the tail row's): the next chunk's conv_state, on every SP row
-        new_conv = ttnn.slice(
-            table, [32 * tail + 32 - CONV_HISTORY, 0], [32 * (tail + 1), g.conv_w], memory_config=dram
-        )
-        new_conv = ttnn.reshape(new_conv, (1, CONV_HISTORY, g.conv_w))
+        # the chunk's last three pre-conv rows (the tail row's): the next chunk's conv_state, on every SP row; a short
+        # chunk's are the three before its end
+        if n == self.chunk:
+            new_conv = ttnn.slice(
+                table, [32 * tail + 32 - CONV_HISTORY, 0], [32 * (tail + 1), g.conv_w], memory_config=dram
+            )
+            new_conv = ttnn.reshape(new_conv, (1, CONV_HISTORY, g.conv_w))
+        else:
+            new_conv = self._conv_tail(proj, table, st.conv, n, first)
         ttnn.deallocate(table)
 
         proj3 = ttnn.reshape(proj, (1, rows, self.main_w))
@@ -420,6 +440,14 @@ class TtGdpAttention:
             gg = ttnn.maximum(gg, float(self.lower), memory_config=dram)
         beta = ttnn.sigmoid(b, memory_config=dram)
         ttnn.deallocate(b)
+        valid = self.offsets.valid(start, n)  # pad rows: g = 0, beta = 0 (an identity step)
+        if valid is not None:
+            gm = ttnn.multiply(gg, valid, memory_config=dram)
+            bm = ttnn.multiply(beta, valid, memory_config=dram)
+            for t in (gg, beta, valid):
+                ttnn.deallocate(t)
+            gg, beta = gm, bm
+        self.pos = start + n
         g_s = ttnn.slice(interleave(gg, 32), [0, 0, 0], [1, steps, g.nh], memory_config=dram)
         beta_s = ttnn.slice(interleave(beta, 32), [0, 0, 0], [1, steps, g.nh], memory_config=dram)
 
@@ -492,6 +520,44 @@ class TtGdpAttention:
         ttnn.deallocate(o0)
         ttnn.deallocate(us)
         return self._output(o, gate, final, new_conv)
+
+    def _conv_tail(self, proj, table, conv, n: int, first: int):
+        """The last three pre-conv rows before the chunk's position n (chunk-relative) -> [1, 3, conv_w] on every SP
+        row. A row comes from the gathered last tile rows ``table`` [SP x 32, C], from a gathered window of the rows
+        around n, or, before the chunk, from the served ``conv`` state."""
+        g, dram, rows = self.geo, ttnn.DRAM_MEMORY_CONFIG, self.rows
+        need = []
+        for rel in range(n - CONV_HISTORY, n):
+            if rel < 0:
+                need.append(("conv", CONV_HISTORY + rel))
+                continue
+            r, l = (rel // rows + first) % self.sp, rel % rows
+            need.append(("last", 32 * r + l - (rows - 32)) if l >= rows - 32 else ("win", r, l))
+        win, w0, ww = None, 0, 0
+        ls = [x[2] for x in need if x[0] == "win"]
+        if ls:
+            w0 = (min(ls) // 32) * 32
+            ww = min(64, rows - w0)
+            part = ttnn.slice(proj, [0, 0, w0, 0], [1, 1, w0 + ww, g.conv_w], memory_config=dram)
+            gat = ttnn.all_gather(part, dim=2, cluster_axis=self.sp_axis, memory_config=dram)
+            ttnn.deallocate(part)
+            win = ttnn.to_layout(gat, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
+            ttnn.deallocate(gat)
+            win = ttnn.reshape(win, (self.sp * ww, g.conv_w))
+        hist = ttnn.reshape(conv, (CONV_HISTORY, g.conv_w))
+        picks = []
+        for x in need:
+            if x[0] == "win":
+                src, i = win, x[1] * ww + x[2] - w0
+            else:
+                src, i = (hist if x[0] == "conv" else table), x[1]
+            picks.append(ttnn.slice(src, [i, 0], [i + 1, g.conv_w], memory_config=dram))
+        out = ttnn.concat(picks, dim=0, memory_config=dram)
+        for t in picks:
+            ttnn.deallocate(t)
+        if win is not None:
+            ttnn.deallocate(win)
+        return ttnn.reshape(out, (1, CONV_HISTORY, g.conv_w))
 
     def _output(self, o, gate, final, new_conv):
         """o [1, nh, rows, dv] bf16 -> attn_out [1, 1, rows, H/TP]; the state after the chunk becomes self.state."""

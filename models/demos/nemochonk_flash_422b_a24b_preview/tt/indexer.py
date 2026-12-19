@@ -22,6 +22,8 @@ Per chip: attn_norm's full row for the SP row's 640 positions [1, 1, 640, 5632] 
 
 The fused indexer_score_dsa sums the heads in bf16 (known issue), so the heads are scored one by one with fp32 sums.
 Chunk starts must be multiples of the SP row length (640), as tt/gdp.py: the query position table is per row block.
+Pad rows (positions >= ``end``, the server's actual_end) write zero keys, so the record holding end ships zero past it;
+a real query never selects them (they lie past it, causal mask).
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ import torch
 import ttnn
 
 from .gdp import compute_config
+from .positions import RowOffsets
 from .settings import settings
 
 CACHE_RECORD = 32  # tokens per DRAM bank record (serving contract: [1, 1, 32, width] ND shards)
@@ -117,6 +120,7 @@ class TtDsaIndexer:
         self.cfg = compute_config(mesh, settings.get("INDEXER_FIDELITY"), settings.get("INDEXER_FP32_ACC"))
         self.cache_mc = cache_memory_config(mesh, self.dim)
         self.pos = block_cyclic_positions(sp, self.local, self.blk)
+        self.offsets = RowOffsets(mesh, chunk, sp_axis)
         self.cache = None
         self.reset()
 
@@ -156,12 +160,14 @@ class TtDsaIndexer:
         return out[:length]
 
     # ---------------------------------------------------------------- forward
-    def __call__(self, x: ttnn.Tensor, start: int) -> ttnn.Tensor:
-        """x [1, 1, blk, H] bf16 (the SP row's positions of the chunk at ``start``) -> [1, 1, 160, topk] uint32."""
+    def __call__(self, x: ttnn.Tensor, start: int, actual_end: int | None = None) -> ttnn.Tensor:
+        """x [1, 1, blk, H] bf16 (the SP row's positions of the chunk at ``start``) -> [1, 1, 160, topk] uint32.
+        Keys of positions >= actual_end (default: the chunk's end) are written as zeros."""
         assert start % self.blk == 0, f"chunk start {start} not a multiple of the SP row length {self.blk}"
         dram, cfg = ttnn.DRAM_MEMORY_CONFIG, self.cfg
         end = start + self.chunk
         assert end <= self.max_seq
+        n_valid = self.chunk if actual_end is None else actual_end - start
 
         # keys of the SP row -> the served cache
         kl = ttnn.linear(x, self.wk, dtype=ttnn.float32, memory_config=dram, compute_kernel_config=cfg)
@@ -171,6 +177,12 @@ class TtDsaIndexer:
         ttnn.deallocate(kl)
         k = ttnn.typecast(kn, ttnn.bfloat16, memory_config=dram)
         ttnn.deallocate(kn)
+        valid = self.offsets.valid(start, n_valid, ttnn.bfloat16)
+        if valid is not None:
+            km = ttnn.multiply(k, valid, memory_config=dram)
+            ttnn.deallocate(k)
+            ttnn.deallocate(valid)
+            k = km
         ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
             self.cache,
             k,

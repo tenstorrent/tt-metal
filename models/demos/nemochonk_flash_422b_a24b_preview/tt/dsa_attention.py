@@ -25,7 +25,8 @@ and the indexer's top-k of the chip's 160 query rows [1, 1, 160, 2048] uint32 (b
 
 The explicit gather path (the plan's fallback) is used because stock sparse_sdpa keeps its flash running state in bf16
 with an approximate exp (known issue: GLM-5.3 rel 0.0076 vs a 0.003 bf16 model), and this tt-metal has no fork of it.
-Chunk starts must be multiples of the SP row length (640), as tt/indexer.py.
+Chunk starts must be multiples of the SP row length (640), as tt/indexer.py. Pad rows (positions >= ``actual_end``)
+write zero keys / values, so the record holding actual_end ships zero past it.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ import ttnn
 
 from .gdp import compute_config
 from .indexer import block_cyclic_positions, cache_memory_config
+from .positions import RowOffsets
 from .settings import settings
 
 PAD_SCORE = -1e9  # added to a pad column's score (fp32): exp underflows to exactly 0
@@ -83,6 +85,7 @@ class TtDsaAttention:
         self.cfg = compute_config(mesh, settings.get("DSA_FIDELITY"), settings.get("DSA_FP32_ACC"))
         self.k_mc, self.v_mc = cache_memory_config(mesh, self.dim), cache_memory_config(mesh, self.vdim)
         self.pos = block_cyclic_positions(sp, self.local, self.blk)
+        self.offsets = RowOffsets(mesh, chunk, sp_axis)
         self.key = self.value = None
         self.reset()
 
@@ -134,9 +137,13 @@ class TtDsaAttention:
         return out[:length]
 
     # ---------------------------------------------------------------- forward
-    def _write(self, x: ttnn.Tensor, w: ttnn.Tensor, cache: ttnn.Tensor, start: int) -> None:
+    def _write(self, x: ttnn.Tensor, w: ttnn.Tensor, cache: ttnn.Tensor, start: int, valid) -> None:
         dram = ttnn.DRAM_MEMORY_CONFIG
         y = ttnn.linear(x, w, dtype=ttnn.bfloat16, memory_config=dram, compute_kernel_config=self.cfg)
+        if valid is not None:  # pad rows -> zero rows
+            ym = ttnn.multiply(y, valid, memory_config=dram)
+            ttnn.deallocate(y)
+            y = ym
         yb = ttnn.typecast(y, ttnn.bfloat8_b, memory_config=dram)  # the op needs the cache's dtype
         ttnn.deallocate(y)
         ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
@@ -151,17 +158,21 @@ class TtDsaAttention:
         ttnn.deallocate(mine)
         return out
 
-    def __call__(self, x: ttnn.Tensor, top: ttnn.Tensor, start: int) -> ttnn.Tensor:
+    def __call__(self, x: ttnn.Tensor, top: ttnn.Tensor, start: int, actual_end: int | None = None) -> ttnn.Tensor:
         """x [1, 1, blk, H] bf16 (the SP row's positions of the chunk at ``start``), top [1, 1, 160, topk] uint32
-        ROW_MAJOR (the chip's query rows) -> [1, 1, blk, hid / tp] bf16."""
+        ROW_MAJOR (the chip's query rows) -> [1, 1, blk, hid / tp] bf16. Keys / values of positions >= actual_end
+        (default: the chunk's end) are written as zeros."""
         assert start % self.blk == 0, f"chunk start {start} not a multiple of the SP row length {self.blk}"
         dram, cfg = ttnn.DRAM_MEMORY_CONFIG, self.cfg
         end = start + self.chunk
         assert end <= self.max_seq
 
         # keys / values of the SP row -> the served caches
-        self._write(x, self.wk, self.key, start)
-        self._write(x, self.wv, self.value, start)
+        valid = self.offsets.valid(start, self.chunk if actual_end is None else actual_end - start, ttnn.bfloat16)
+        self._write(x, self.wk, self.key, start, valid)
+        self._write(x, self.wv, self.value, start, valid)
+        if valid is not None:
+            ttnn.deallocate(valid)
 
         # the [v | k] table of the prefix [0, C x chunk) in natural order on every chip
         C = -(-end // self.chunk)

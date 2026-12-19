@@ -272,3 +272,62 @@
 - Not done: the remaining 0.0114 vs the 0.0026 prototype floor is in the scan / chain / U S_entry matmuls (each
   ~3e-4); speed of `exact` vs `chunk` not measured (it adds ~250 ops per call).
 - Re-run: `bfw job check --task S.linear_moe.03 --gate-only`.
+
+## M.1 (assemble: all-device model)
+
+- `tt/model.py:TtNemoChonkModel` (`hooks.device_model`): `embed(tokens, start=)` uploads the chunk's ids in the SP row
+  order, runs `ttnn.embedding` on the TP column's [262144, 1408] bf16 slice, zeroes the pad rows (PAD_ID past the
+  prompt) and copies the result into the 3 streams. `layer(i, h, start, state, end=)` runs `TtBlock` through
+  `run_block`, using the reference's own `block_graph`, which is called on a namespace holding the config. Every
+  boundary except in / out is freed at the block end. `final_norm` is a `TtWideRead` on the readout. `logits`
+  (lm_head=True only) uses output.weight vocab-sharded over the 32 chips. `build_module` is the one place that builds
+  every step's module. `device_component` now wraps it with the same boundaries.
+- State (`TtModelState`): the modules own the served buffers (one slot). These are DSA key / value bfp8 and index_key
+  bf16, ND [1, 1, 32, w] ROUND_ROBIN_1D, and GDP gdp_state fp32 / conv_state bf16 in DRAM. It provides `formats`,
+  `cache`, `to_torch`, `load_prefix`, and `new_state` resets every module.
+- actual_end: `tt/positions.py:RowOffsets` builds, at load time, each local row's offset from the chunk start for the
+  8 SP rotations. `valid(start, n)` is one `ttnn.lt`. GDP multiplies g and beta by it (pad steps are identity
+  transforms), and the conv tail is taken from the 3 pre-conv rows before end (`_conv_tail`: gathered last tiles, a
+  gathered 64-row window, or the served conv_state). The indexer and the DSA attention zero their K / V / index_key
+  rows past end before `update_padded_kv_cache`. GDP keeps `pos`, the position its state stands at. A start that is
+  neither 0 nor pos raises NotImplementedError (pulled-back chunk; the server sends none with prefix reuse off).
+- Ladder s10240: layer PCC >= 0.99995, rel 0.0067-0.0102, bias <= 3.2e-4, state min 0.99978, 0 host transfers,
+  481 ops min per layer, chunks 11.5 s / 8.3 s. Contract: test_state_resume short_last_chunk and
+  cold_mid_record_then_restart PASS (state PCC >= 0.99978, pad records zero), resume_pulled_back skipped.
+  test_kv_layout fails only on index_key dtype: the frozen test wants kv_dtype (bfp8), but the owner's
+  index_key_dtype answer and the gate's state_bits_index_key == 16 want bf16.
+- Re-run: `bfw job check --task M.1 --gate-only`.
+
+## M.1 attempt 2 (assemble)
+- No code change. The ladder passes (pcc >= 0.99995 per layer, 0 host transfers, state_bits key/value 8, index_key 16).
+  test_state_resume passes when run alone (resume_pulled_back skipped by contract).
+- The gate fails only in contract test_kv_layout: it wants index_key in kv_dtype (bfp8). The owner's index_key_dtype
+  answer and the ladder (state_bits_index_key == 16) want bf16. These frozen gates contradict each other; the contract
+  test needs regenerating. index_key stays bf16.
+- Re-run: `bfw job check --task M.1 --gate-only`; contract tests alone: `scripts/run_safe_pytest.sh models/demos/nemochonk_flash_422b_a24b_preview/tests/bringup/contract/test_state_resume.py`.
+
+## M.1 debugger (attempt 4)
+- Hypothesis: the model code is right and the gate is self-contradictory. Evidence: the ladder passes every metric,
+  including `state_bits_index_key == 16` (read from `state.formats()`, ladder.py:106). The frozen
+  `contract/test_kv_layout.py` builds `want = {n: answer("kv_dtype") for n in KV_NAMES}`, so it also wants
+  `index_key` in bfp8. That ignores the owner's `index_key_dtype: bf16` answer, which the serving brief and the
+  ladder threshold both follow. Experiment: re-ran the unchanged gate. The ladder passed again, and the only fails
+  were `state.formats()['index_key'] = BFLOAT16, the answer is BFLOAT8_B` and `layer 3 index_key: dtype BFLOAT16`.
+  Switching index_key to bfp8 would fail the ladder's frozen `state_bits_index_key == 16` and go against the
+  owner's answer, so no code change can pass both tests.
+- Framework commit 538e37f6 already fixed this in ledger_gen (per-tensor `<name>_dtype` answers). The contract
+  test generator still needs the same fix, and this model's test_kv_layout.py needs regenerating.
+- BLOCKED: test. No code change in this attempt.
+
+## M.1 (attempt 5)
+- The overseer regenerated contract test_kv_layout.py (and _common.py / test_runner_contract.py) so each state tensor
+  is gated on its own `<name>_dtype` answer: index_key bf16, key/value bfp8. No model code changed.
+- Re-ran `bfw job check --task M.1 --gate-only`: PASS. Ladder pcc_layer >= 0.99995, host transfers 0,
+  test_kv_layout passes, test_state_resume 2 passed / 1 skipped (resume-inside-chunk is unreachable with reuse off).
+
+## M.1 (attempt 6)
+- No model code changed. Re-ran `bfw job check --task M.1 --gate-only`: the ladder passes every metric, but
+  contract test_kv_layout fails on index_key (model bf16, test wants bfloat8_b). The committed test is still the SC.1
+  version (`2c0166b5`), which gates index_key on `kv_dtype`. The overseer's per-tensor `<name>_dtype` fix was never
+  committed, and attempt 5's settle reverted it as out of scope. The fix has to land in the workspace's git
+  history; the model keeps index_key bf16 (owner answer `index_key_dtype: bf16`).
